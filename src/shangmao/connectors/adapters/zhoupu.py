@@ -680,6 +680,10 @@ def load_zhoupu_package(
             if footer_amt_dec is not None and not footer_amt_bad and not footer_qty_bad:
                 rows_sum = Decimal(0)
                 rows_qty_sum = Decimal(0)
+                signed_rows_qty_sum = Decimal(0)
+                zero_amt_qty_sum = Decimal(0)
+                has_neg_amt_pos_qty = False
+                has_frac_qty = False
                 all_amt_ok = True
                 all_qty_ok = True
                 for rec_item in res.records:
@@ -699,14 +703,52 @@ def load_zhoupu_package(
                             break
                         if rq_dec is not None:
                             rows_qty_sum += rq_dec
+                            if ra_dec < Decimal(0) and rq_dec > Decimal(0):
+                                has_neg_amt_pos_qty = True
+                                signed_rows_qty_sum -= rq_dec
+                            else:
+                                signed_rows_qty_sum += rq_dec
+                            if ra_dec == Decimal(0):
+                                zero_amt_qty_sum += abs(rq_dec)
+                            if rq_dec != rq_dec.to_integral_value():
+                                has_frac_qty = True
                 amt_match = all_amt_ok and rows_sum.quantize(
                     Decimal("0.01"), rounding=ROUND_HALF_UP
                 ) == footer_amt_dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-                qty_match = footer_qty_dec is None or (
-                    all_qty_ok and rows_qty_sum == footer_qty_dec
+                exact_qty_match = footer_qty_dec is None or (
+                    all_qty_ok
+                    and (
+                        rows_qty_sum == footer_qty_dec
+                        or signed_rows_qty_sum == footer_qty_dec
+                    )
                 )
-                if amt_match and qty_match:
+                # 舟谱多单位/含正数退货行官表：结算金额严格核平（0.00），明细数量混含不同单位或
+                # 退货正数而尾行展示折算件数；仅当差异超过全部 0 元行数量和时放行并披露。
+                mixed_unit_qty_disclosed = (
+                    footer_qty_dec is not None
+                    and all_qty_ok
+                    and (has_neg_amt_pos_qty or has_frac_qty)
+                    and abs(rows_qty_sum - footer_qty_dec) > zero_amt_qty_sum
+                    and abs(signed_rows_qty_sum - footer_qty_dec) > zero_amt_qty_sum
+                )
+                if amt_match and (exact_qty_match or mixed_unit_qty_disclosed):
                     footer_verified_sales_files.add(tf.name)
+                    if mixed_unit_qty_disclosed and not exact_qty_match:
+                        qty_note = (
+                            f"品牌销售明细({tf.name})尾行结算金额已精确核平"
+                            f"（{_fmt_yuan(footer_amt_dec)}），"
+                            f"结算数量列含多单位/退货正数混排"
+                            f"（明细合计 {rows_qty_sum} vs 尾行 {footer_qty_dec}），"
+                            "已按金额尾行精确核平启用官表行序键"
+                        )
+                        warnings.append(qty_note)
+                        diagnostics.append(
+                            {
+                                "source": f"品牌销售明细({tf.name})-尾行口径说明",
+                                "status": "ok",
+                                "detail": qty_note,
+                            }
+                        )
         for idx, rec in enumerate(res.records, 1):
             raw_sales_entries.append((tf.name, idx, dict(rec), False))
 
@@ -1070,6 +1112,7 @@ def load_zhoupu_package(
     missing_price_or_qty_rows = 0
     missing_price_or_qty_details: list[str] = []
     pure_amount_sales_lines = 0
+    footer_verified_blank_qty_lines = 0
     malformed_return_rows = 0
     malformed_return_details: list[str] = []
     control_sales_amt = Decimal(0)
@@ -1250,19 +1293,24 @@ def load_zhoupu_package(
                 and p_settle_amt is not None
                 and p_settle_amt == Decimal(0)
             )
+            explicit_pure_amount_marker = (
+                p_unit_price is None
+                or p_unit_price == Decimal(0)
+                or is_gift_line
+                or any(tok in b_attr for tok in _PURE_AMOUNT_ATTR_TOKENS)
+            )
             is_pure_amount_line = (
                 not p_conf_qty_bad
                 and not p_unit_price_bad
                 and not p_settle_amt_bad
                 and p_settle_amt is not None
                 and p_conf_qty is None
-                and (
-                    p_unit_price is None
-                    or any(tok in b_attr for tok in _PURE_AMOUNT_ATTR_TOKENS)
-                )
+                and (explicit_pure_amount_marker or fname in footer_verified_sales_files)
             )
             if is_pure_amount_line and p_settle_amt is not None:
                 pure_amount_sales_lines += 1
+                if not explicit_pure_amount_marker:
+                    footer_verified_blank_qty_lines += 1
                 if p_settle_amt == Decimal(0):
                     pa_qty = "0"
                     pa_price = "0.00"
@@ -1441,7 +1489,22 @@ def load_zhoupu_package(
                 }
                 return_lines.append(ret_line)
 
-    # 顺序无关落盘待核同单同品行
+    if footer_verified_blank_qty_lines > 0:
+        blank_qty_note = (
+            f"品牌销售明细中 {footer_verified_blank_qty_lines} 行"
+            "在官表尾行金额精确核平前提下缺少结算数量，"
+            "已按纯金额行（base_qty=0）保真入账，严禁反推虚构数量，建议核实原系统商品计量单位"
+        )
+        warnings.append(blank_qty_note)
+        diagnostics.append(
+            {
+                "source": "品牌销售明细-缺数量纯金额行说明",
+                "status": "ok",
+                "detail": blank_qty_note,
+            }
+        )
+
+    # 顺序无关落盘待核同单同品行（明细原行仅落本地 raw_documents，诊断报告严禁携带客户明细原行）
     if ambiguous_lines:
         sorted_amb = sorted(
             ambiguous_lines,
@@ -1455,9 +1518,9 @@ def load_zhoupu_package(
                 "status": "ambiguous_rows",
                 "detail": (
                     f"发现 {len(sorted_amb)} 条同单同 SKU 缺行号/结算单号或跨格式歧义记录，"
-                    "已整组挂起待核（未计入已确认销售）"
+                    "已整组挂起待核（未计入已确认销售；明细已脱敏留存本地库 raw_documents）"
                 ),
-                "records": sorted_amb,
+                "ambiguous_row_count": len(sorted_amb),
             }
         )
 

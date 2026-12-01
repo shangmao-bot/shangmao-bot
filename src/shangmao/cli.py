@@ -49,7 +49,7 @@ def doctor(config: Path | None = None) -> int:
     except ArgumentError:
         pass
     checks.append(("SMB_DATABASE_URL", valid, "unset SMB_DATABASE_URL  # 使用本地开发连接"))
-    connected = migrated = seeded = False
+    connected = migrated = seeded = real_loaded = False
     if valid:
         engine = create_engine(url, connect_args={"connect_timeout": 2})
         try:
@@ -66,6 +66,18 @@ def doctor(config: Path | None = None) -> int:
                         migration.execute(text("SELECT version_num FROM alembic_version")).scalar()
                         == head
                     )
+                    if migrated:
+                        real_loaded = bool(
+                            migration.execute(
+                                text("SELECT 1 FROM sync_batches WHERE tenant_id <> 'demo' LIMIT 1")
+                            ).scalar()
+                            or migration.execute(
+                                text(
+                                    "SELECT 1 FROM std_sales_orders"
+                                    " WHERE tenant_id <> 'demo' LIMIT 1"
+                                )
+                            ).scalar()
+                        )
             if migrated:
                 with rls_session(*DEMO_IDENTITY, engine=engine) as session:
                     seeded = bool(session.scalar(text("SELECT 1 FROM std_sales_orders LIMIT 1")))
@@ -83,9 +95,12 @@ def doctor(config: Path | None = None) -> int:
         [
             ("PostgreSQL", connected, "docker compose up -d --wait"),
             ("迁移版本", migrated, "alembic upgrade head"),
-            ("演示种子", seeded, "smb seed-demo"),
         ]
     )
+    if real_loaded:
+        checks.append(("业务数据（已接入真实账套）", True, ""))
+    elif seeded:
+        checks.append(("演示种子", True, ""))
     from shangmao.security.startup_guard import validate_database_passwords
 
     pw_errors = validate_database_passwords(settings)
@@ -104,6 +119,11 @@ def doctor(config: Path | None = None) -> int:
         )
     for name, ok, fix in checks:
         print(f"{'PASS' if ok else 'FAIL'}  {name}" + ("" if ok else f"  → {fix}"))
+    if migrated and not real_loaded and not seeded:
+        print(
+            "INFO  数据初始化（当前为空库；快速体验可运行 smb seed-demo，"
+            "正式自装请直接用 smb connectors 导入企业账套）"
+        )
     return int(any(not ok for _, ok, _ in checks))
 
 

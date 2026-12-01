@@ -15,13 +15,13 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import text
 
-from shangmao.api.auth_routes import build_auth_router
+from shangmao.api.auth_routes import build_auth_router, is_mobile_user_agent
 from shangmao.api.cockpit_auth import require_same_origin, resolve_viewer, try_resolve_viewer
 from shangmao.api.cockpit_queries import round_cents_decimal
 from shangmao.api.cockpit_routes import build_cockpit_router
@@ -144,7 +144,7 @@ def create_app(
     )
     app.include_router(build_v2_router(config_dir=config_dir, local_identity=local_identity))
 
-    @app.get("/", response_class=HTMLResponse)
+    @app.get("/", response_class=HTMLResponse, response_model=None)
     def home(
         request: Request,
         credentials: LocalCredentials,
@@ -154,7 +154,23 @@ def create_app(
         selector: str = "",
         route: str = "",
         local: int = 0,
-    ) -> str:
+        classic: int = 0,
+    ) -> Response | str:
+        if (
+            not page
+            and not doc_no
+            and not selector
+            and not route
+            and not local
+            and not classic
+            and is_mobile_user_agent(request.headers.get("User-Agent", ""))
+        ):
+            target = "/m?demo=1" if demo else "/m"
+            return RedirectResponse(
+                url=target,
+                status_code=302,
+                headers={"Cache-Control": "no-store"},
+            )
         status = "尚未接入数据"
         rows = []
         facts = ""
