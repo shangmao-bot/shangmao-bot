@@ -1468,12 +1468,16 @@ def _map_to_std(
         summary.rows_per_table["customers"] = len(pkg.tables["customers"])
 
     for r in pkg.tables.get("products", []):
-        res_p = session.execute(
+        was_inserted_p = session.execute(
             text(
                 "INSERT INTO std_products"
                 " (tenant_id, sku, name, base_category, channel_scope, attr_tags, unit_cost_cents)"
                 " VALUES (:t, :sku, :n, :bc, :cs, :tags, :cost)"
-                " ON CONFLICT (tenant_id, sku) DO NOTHING"
+                " ON CONFLICT (tenant_id, sku) DO UPDATE"
+                " SET unit_cost_cents = EXCLUDED.unit_cost_cents"
+                " WHERE EXCLUDED.unit_cost_cents IS NOT NULL"
+                "   AND std_products.unit_cost_cents IS DISTINCT FROM EXCLUDED.unit_cost_cents"
+                " RETURNING (xmax = 0) AS inserted"
             ),
             {
                 "t": t,
@@ -1488,8 +1492,8 @@ def _map_to_std(
                     else None
                 ),
             },
-        )
-        _record_non_reconciled("products", int(getattr(res_p, "rowcount", 0) or 0) > 0)
+        ).scalar()
+        _record_non_reconciled("products", bool(was_inserted_p))
     for r in pkg.tables.get("warehouses", []):
         res_w = session.execute(
             text(
@@ -2154,7 +2158,9 @@ def _map_to_std(
                 " VALUES (:t, :sd, :w, :p, :oh, :al, :av, :exp)"
                 " ON CONFLICT (tenant_id, snapshot_date, warehouse_id, product_id)"
                 " DO UPDATE SET on_hand = EXCLUDED.on_hand, allocated = EXCLUDED.allocated,"
-                "               available = EXCLUDED.available"
+                "               available = EXCLUDED.available,"
+                "               expiry_date = COALESCE("
+                "                   EXCLUDED.expiry_date, std_inventory_snapshots.expiry_date)"
                 " RETURNING (xmax = 0) AS inserted"
             ),
             {

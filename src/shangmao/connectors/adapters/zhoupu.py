@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
@@ -56,6 +57,28 @@ _PRODUCT_MASTER_HEADER_SETS: tuple[tuple[str, ...], ...] = (
     ("商品名称", "单位换算"),
     ("商品名称", "大单位换算"),
 )
+_SALES_COST_HEADER_SETS: tuple[tuple[str, ...], ...] = (
+    ("单据编号", "商品名称", "结算金额", "成本金额"),
+    ("单据编号", "商品", "结算金额", "成本金额"),
+)
+_EXPIRY_HEADER_SETS: tuple[tuple[str, ...], ...] = (
+    ("商品名称", "仓库", "到期日期", "预警库存数量"),
+    ("商品名称", "仓库", "到期日期"),
+)
+_AR_HEADER_SETS: tuple[tuple[str, ...], ...] = (
+    ("结算单位", "期末余额"),
+    ("客户名称", "期末余额"),
+)
+_PO_HEADER_SETS: tuple[tuple[str, ...], ...] = (
+    ("单据", "商品名称", "供应商", "单据时间"),
+    ("采购单号", "商品名称", "供应商"),
+)
+_DELIVERY_HEADER_SETS: tuple[tuple[str, ...], ...] = (
+    ("出库单号", "源订单号", "订单类型", "状态"),
+    ("出库单号", "源订单号", "仓库"),
+)
+_QTY_WITH_UNIT_RE = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?)\s*([^\d\s,]+)?\s*$")
+_SINGLE_ISO_DATE_RE = re.compile(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})")
 _VOIDED_RETURN_STATUSES: frozenset[str] = frozenset(
     {"已作废", "已取消", "已驳回", "已拒绝", "已关闭", "已撤销", "作废", "取消", "驳回"}
 )
@@ -131,6 +154,50 @@ _RETURN_UNFILTERED_FILTER_LABELS: frozenset[str] = frozenset(
     }
 )
 _RETURN_UNFILTERED_VALUES: frozenset[str] = frozenset({"", "全部", "不限", "所有", "all"})
+
+
+def _parse_qty_with_unit(raw: str | None) -> tuple[Decimal | None, str]:
+    """解析带单位后缀的数量（如 '50袋' -> (50, '袋')，'12.5kg' -> (12.5, 'kg')）。"""
+    if raw is None:
+        return None, "个"
+    cleaned = str(raw).replace(",", "").strip()
+    if not cleaned:
+        return None, "个"
+    m = _QTY_WITH_UNIT_RE.match(cleaned)
+    if not m:
+        return None, "个"
+    dec, bad = parse_optional_decimal(m.group(1))
+    if bad or dec is None:
+        return None, "个"
+    unit = (m.group(2) or "个").strip() or "个"
+    return dec, unit
+
+
+def _extract_preamble_end_date(preamble_rows: list[list[str]]) -> str | None:
+    """从官表表头前筛选区提取区间止日或导出日期（YYYY-MM-DD）。"""
+    fallback_date: str | None = None
+    for row in preamble_rows:
+        for cell in row:
+            s = str(cell or "").strip()
+            if not s:
+                continue
+            kv = _split_kv_cell(s)
+            candidate = kv[1] if kv else s
+            rng = _parse_iso_date_range(candidate)
+            if rng is not None:
+                return rng[1]
+            dates_found = _SINGLE_ISO_DATE_RE.findall(s)
+            if len(dates_found) >= 2:
+                y, mo, dy = dates_found[-1]
+                try:
+                    return date(int(y), int(mo), int(dy)).isoformat()
+                except ValueError:
+                    pass
+            elif len(dates_found) == 1 and fallback_date is None:
+                y, mo, dy = dates_found[0]
+                with contextlib.suppress(ValueError):
+                    fallback_date = date(int(y), int(mo), int(dy)).isoformat()
+    return fallback_date
 
 
 def _parse_iso_date_range(raw_val: str) -> tuple[str, str] | None:
@@ -501,29 +568,54 @@ def load_zhoupu_package(
     stock_json_files = collect_unique_files(source_dir, ("*库存查询*.json",))
     return_json_files = collect_unique_files(source_dir, ("*退单*.json", "*退货*.json"))
     sales_tab_files = collect_unique_files(source_dir, ("*销售明细*.csv", "*销售明细*.xlsx"))
+    sales_cost_tab_files = collect_unique_files(
+        source_dir, ("*销售结算明细*.csv", "*销售结算明细*.xlsx")
+    )
     stock_tab_files = collect_unique_files(source_dir, ("*库存查询*.csv", "*库存查询*.xlsx"))
+    expiry_tab_files = collect_unique_files(
+        source_dir,
+        ("*临期库存明细*.csv", "*临期库存明细*.xlsx", "*临期预警*.csv", "*临期预警*.xlsx"),
+    )
     return_tab_files = collect_unique_files(
         source_dir, ("*访销退单*.csv", "*访销退单*.xlsx", "*退单*.csv", "*退单*.xlsx")
     )
     product_master_files = collect_unique_files(
         source_dir, ("*商品档案*.csv", "*商品档案*.xlsx")
     )
+    ar_tab_files = collect_unique_files(
+        source_dir, ("*应收款汇总*.csv", "*应收款汇总*.xlsx", "*客户应收*.csv", "*客户应收*.xlsx")
+    )
+    po_tab_files = collect_unique_files(
+        source_dir,
+        ("*采购订货明细*.csv", "*采购订货明细*.xlsx", "*采购明细*.csv", "*采购明细*.xlsx"),
+    )
+    delivery_tab_files = collect_unique_files(source_dir, ("*出库单*.csv", "*出库单*.xlsx"))
 
     has_sales_files = bool(sales_json_files or sales_tab_files)
     has_stock_files = bool(stock_json_files or stock_tab_files)
     has_standalone_returns = bool(return_json_files or return_tab_files)
+    has_extra_tables = bool(
+        ar_tab_files or po_tab_files or expiry_tab_files or delivery_tab_files
+    )
 
-    if not has_sales_files and not has_stock_files and not has_standalone_returns:
+    if (
+        not has_sales_files
+        and not has_stock_files
+        and not has_standalone_returns
+        and not has_extra_tables
+    ):
         diagnostics.append(
             {
                 "source": "品牌销售明细",
                 "status": "missing_table",
-                "detail": "未找到 *销售明细*、*库存查询* 或 *访销退单* 导出文件",
+                "detail": "未找到 *销售明细*、*库存查询*、*访销退单* 或补充业务导出文件",
             }
         )
         return AdapterResult(
             package=None,
-            pre_errors=["舟谱接入缺少可识别来源：未发现 *销售明细*、*库存查询* 或 *访销退单* 文件"],
+            pre_errors=[
+                "舟谱接入缺少可识别来源：未发现 *销售明细*、*库存查询*、*访销退单* 或补充表文件"
+            ],
             source_diagnostics=diagnostics,
         )
 
@@ -535,11 +627,14 @@ def load_zhoupu_package(
     returns_hdr: dict[str, dict[str, Any]] = {}
     return_lines: list[dict[str, Any]] = []
     inventory_snapshots: list[dict[str, Any]] = []
+    ar_snapshots: list[dict[str, Any]] = []
+    purchase_orders: dict[str, dict[str, Any]] = {}
+    purchase_order_lines: list[dict[str, Any]] = []
     extra_raw_docs: list[tuple[str, dict[str, Any]]] = []
     files_read_meta: list[dict[str, Any]] = []
     warnings: list[str] = []
 
-    # 可选加载同目录官表《商品档案》，仅提取已核实大/中/小单位换算用于多档库存折算
+    # 可选加载同目录官表《商品档案》，提取大/中/小单位换算、标准条码与参考进价
     product_conv_map: dict[str, dict[str, Any]] = {}
     for pmf in product_master_files:
         pm_res = load_tabular_with_meta(
@@ -554,7 +649,7 @@ def load_zhoupu_package(
             _file_entry_meta(
                 pm_res,
                 grain="product_master",
-                key_columns=["商品名称", "小单位条码", "大单位条码", "大单位换算"],
+                key_columns=["商品名称", "小单位条码", "大单位条码", "大单位换算", "进价(大单位)"],
             )
         )
         _record_empty_tail_notice(
@@ -566,21 +661,95 @@ def load_zhoupu_package(
             b_code = str(prec.get("大单位条码") or "").strip()
             big_f_dec = _parse_zhoupu_conv_factor(_pick_zp_opt(prec, ("大单位换算",)))
             mid_f_dec = _parse_zhoupu_conv_factor(_pick_zp_opt(prec, ("单位换算",)))
-            has_big_unit = bool(str(prec.get("大单位") or "").strip())
+            small_unit = str(prec.get("小单位") or "").strip()
+            big_unit = str(prec.get("大单位") or "").strip()
+            has_big_unit = bool(big_unit)
             has_mid_unit = bool(str(prec.get("中单位") or "").strip())
             if big_f_dec is None and mid_f_dec is not None and has_big_unit and not has_mid_unit:
                 big_f_dec = mid_f_dec
+            # 从《商品档案》提取基础单位参考进价（仅作库存实物成本缺失时的兜底）
+            small_cost_dec, small_cost_bad = parse_optional_decimal(
+                _pick_zp_opt(prec, ("进价(小单位)", "进价（小单位）", "小单位进价", "参考进价"))
+            )
+            big_cost_dec, big_cost_bad = parse_optional_decimal(
+                _pick_zp_opt(prec, ("进价(大单位)", "进价（大单位）", "大单位进价"))
+            )
+            master_unit_cost: Decimal | None = None
+            if not small_cost_bad and small_cost_dec is not None and small_cost_dec > 0:
+                master_unit_cost = small_cost_dec
+            elif not big_cost_bad and big_cost_dec is not None and big_cost_dec > 0:
+                if big_f_dec is not None and big_f_dec > 0:
+                    master_unit_cost = big_cost_dec / big_f_dec
+                elif not has_big_unit or small_unit == big_unit:
+                    master_unit_cost = big_cost_dec
             entry_conv = {
                 "big_factor": big_f_dec,
                 "mid_factor": mid_f_dec,
-                "small_unit": str(prec.get("小单位") or "").strip(),
-                "big_unit": str(prec.get("大单位") or "").strip(),
+                "small_unit": small_unit,
+                "big_unit": big_unit,
                 "category": str(prec.get("类别") or "").strip(),
                 "brand": str(prec.get("品牌") or "").strip(),
+                "preferred_sku": s_code or b_code or pname,
+                "master_unit_cost": master_unit_cost,
             }
             for k in (s_code, b_code, pname):
                 if k:
                     product_conv_map.setdefault(k, entry_conv)
+
+    # 可选加载同目录官表《销售结算明细表》，按精确结算单号+商品+金额补齐逐行记账成本价
+    settle_cost_exact: dict[tuple[str, str, int], list[Decimal]] = {}
+    settle_cost_doc_prod: dict[tuple[str, str], list[Decimal]] = {}
+    sales_cost_rows_loaded = 0
+    for scf in sales_cost_tab_files:
+        sc_res = load_tabular_with_meta(
+            scf, expected_header_sets=_SALES_COST_HEADER_SETS, file_role="舟谱销售结算明细"
+        )
+        if sc_res.blocking_error:
+            warnings.append(
+                f"销售结算明细 {scf.name} 未能识别表头，已跳过逐行成本补全：{sc_res.blocking_error}"
+            )
+            continue
+        files_read_meta.append(
+            _file_entry_meta(
+                sc_res,
+                grain="sales_settlement_cost",
+                key_columns=["单据编号", "商品名称", "结算金额", "成本金额"],
+            )
+        )
+        _record_empty_tail_notice(
+            sc_res, role="销售结算明细", warnings=warnings, diagnostics=diagnostics
+        )
+        for srec in sc_res.records:
+            s_doc = str(_pick_zp_opt(srec, ("单据编号", "结算单编号", "结算单号")) or "").strip()
+            s_prod = str(_pick_zp_opt(srec, ("商品名称", "商品")) or "").strip()
+            if not s_doc or not s_prod:
+                continue
+            amt_raw = _pick_zp_opt(srec, ("结算金额",))
+            cost_raw = _pick_zp_opt(srec, ("成本金额",))
+            amt_clean = amt_raw.lstrip("¥￥").strip() if amt_raw is not None else None
+            cost_clean = cost_raw.lstrip("¥￥").strip() if cost_raw is not None else None
+            s_amt_dec, s_amt_bad = parse_optional_decimal(amt_clean)
+            s_cost_dec, s_cost_bad = parse_optional_decimal(cost_clean)
+            if s_amt_bad or s_cost_bad or s_amt_dec is None or s_cost_dec is None:
+                continue
+            s_amt_cents = int(
+                (s_amt_dec * Decimal(100)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+            )
+            settle_cost_exact.setdefault((s_doc, s_prod, s_amt_cents), []).append(s_cost_dec)
+            settle_cost_doc_prod.setdefault((s_doc, s_prod), []).append(s_cost_dec)
+            sales_cost_rows_loaded += 1
+    if sales_cost_rows_loaded > 0:
+        diagnostics.append(
+            {
+                "source": "销售结算明细（逐行记账成本）",
+                "status": "ok",
+                "detail": (
+                    f"加载 {sales_cost_rows_loaded} 条官方记账成本明细，"
+                    "用于按结算单精准补齐销售成本"
+                ),
+            }
+        )
+    sales_cost_matched_lines = 0
 
     raw_sales_entries: list[tuple[str, int, dict[str, Any], bool]] = []
     sales_json_payloads: dict[str, dict[str, Any]] = {}
@@ -1493,6 +1662,31 @@ def load_zhoupu_package(
                         eff_trade_unit = unit_label
                         eff_trade_qty = _fmt_qty(p_conf_qty)
                         eff_trade_price = _fmt_price_preserve(p_unit_price)
+                    matched_unit_cost_str: str | None = None
+                    if (
+                        not is_gift_line
+                        and p_conf_qty > Decimal(0)
+                        and settlement_no
+                        and (settle_cost_exact or settle_cost_doc_prod)
+                    ):
+                        eff_amt_cents = int(
+                            settle_amt_cents
+                            if settle_amt_cents is not None
+                            else sql_amt_cents.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+                        )
+                        exact_bucket = settle_cost_exact.get(
+                            (settlement_no, goods_name, eff_amt_cents)
+                        )
+                        matched_cost_dec: Decimal | None = None
+                        if exact_bucket:
+                            matched_cost_dec = exact_bucket.pop(0)
+                        else:
+                            dp_bucket = settle_cost_doc_prod.get((settlement_no, goods_name))
+                            if dp_bucket:
+                                matched_cost_dec = dp_bucket.pop(0)
+                        if matched_cost_dec is not None and matched_cost_dec >= Decimal(0):
+                            matched_unit_cost_str = _fmt_yuan(matched_cost_dec / p_conf_qty)
+                            sales_cost_matched_lines += 1
                     sol_row = {
                         "doc_no": doc_no,
                         "line_no": cur_line_no,
@@ -1503,6 +1697,7 @@ def load_zhoupu_package(
                         "base_unit": unit_label,
                         "base_qty": _fmt_qty(p_conf_qty),
                         "ordered_base_qty": _fmt_qty(ordered_qty),
+                        **({"unit_cost": matched_unit_cost_str} if matched_unit_cost_str else {}),
                         **({"is_free_gift": True} if is_gift_line else {}),
                     }
                     for rk, rv in rec.items():
@@ -2140,6 +2335,7 @@ def load_zhoupu_package(
                     "available": _fmt_qty(avail_dec) if avail_dec is not None else None,
                 }
             )
+    stock_cost_acc: dict[str, list[Decimal]] = {}
     for tf in stock_tab_files:
         file_date = datetime.fromtimestamp(tf.stat().st_mtime, tz=timezone.utc).date().isoformat()
         res = load_tabular_with_meta(
@@ -2264,6 +2460,15 @@ def load_zhoupu_package(
                 missing_avail_cnt += 1
             elif avail_dec == 0:
                 zero_avail_cnt += 1
+            raw_scost = _pick_zp_opt(
+                srec, ("实物成本金额", "财务库存金额（元）", "财务库存金额", "库存成本金额")
+            )
+            if raw_scost is not None and phys_dec > Decimal(0):
+                sc_dec, sc_bad = parse_optional_decimal(raw_scost.lstrip("¥￥").strip())
+                if not sc_bad and sc_dec is not None and sc_dec >= Decimal(0):
+                    acc = stock_cost_acc.setdefault(sku, [Decimal(0), Decimal(0)])
+                    acc[0] += sc_dec
+                    acc[1] += phys_dec
             inventory_snapshots.append(
                 {
                     "snapshot_date": snap_date,
@@ -2304,10 +2509,424 @@ def load_zhoupu_package(
             {"source": "库存查询", "status": "missing_table", "detail": "未提供库存查询快照"}
         )
 
-    if not sales_orders and not inventory_snapshots and not extra_raw_docs and not returns_hdr:
+    # 商品名称 -> 标准 SKU 索引（统一商品档案、销售明细、库存查询的条码口径）
+    name_to_sku: dict[str, str] = {}
+    for _sk, _pinfo in products.items():
+        _pn = str(_pinfo.get("name") or "").strip()
+        if _pn:
+            name_to_sku.setdefault(_pn, _sk)
+    for _pm_key, _pm_val in product_conv_map.items():
+        _pref = str(_pm_val.get("preferred_sku") or "").strip()
+        if _pref:
+            name_to_sku.setdefault(_pm_key, _pref)
+
+    # 临期预警 / 临期库存明细：将最早到期日期精准挂接到同仓同品库存快照（不重复累加库存量）
+    expiry_by_wh_sku: dict[tuple[str, str], str] = {}
+    expiry_by_wh_name: dict[tuple[str, str], str] = {}
+    expiry_rows_loaded = 0
+    expiry_enriched_snapshots = 0
+    standalone_expiry_rows: list[dict[str, Any]] = []
+    for exf in expiry_tab_files:
+        ex_date_fb = datetime.fromtimestamp(exf.stat().st_mtime, tz=timezone.utc).date().isoformat()
+        ex_res = load_tabular_with_meta(
+            exf, expected_header_sets=_EXPIRY_HEADER_SETS, file_role="舟谱临期库存明细"
+        )
+        if ex_res.blocking_error:
+            warnings.append(
+                f"临期库存明细 {exf.name} 未能识别表头，已忽略：{ex_res.blocking_error}"
+            )
+            continue
+        files_read_meta.append(
+            _file_entry_meta(
+                ex_res,
+                grain="inventory_expiry",
+                key_columns=["商品名称", "小单位条码", "仓库", "到期日期", "预警库存数量"],
+            )
+        )
+        _record_empty_tail_notice(
+            ex_res, role="临期库存明细", warnings=warnings, diagnostics=diagnostics
+        )
+        ex_snap_date = _extract_preamble_end_date(ex_res.preamble_rows) or ex_date_fb
+        for erec in ex_res.records:
+            e_name = str(_pick_zp_opt(erec, ("商品名称", "商品")) or "").strip()
+            e_wh = str(_pick_zp_opt(erec, ("仓库", "仓库名称")) or "").strip()
+            e_exp_raw = str(_pick_zp_opt(erec, ("到期日期", "失效日期", "效期")) or "").strip()[:10]
+            if not e_name or not e_wh or len(e_exp_raw) < 10:
+                continue
+            try:
+                e_exp = date.fromisoformat(e_exp_raw).isoformat()
+            except ValueError:
+                continue
+            e_sku = str(
+                _pick_zp_opt(erec, ("小单位条码", "条形码", "条码", "商品编码"))
+                or name_to_sku.get(e_name)
+                or e_name
+            ).strip()
+            expiry_rows_loaded += 1
+            prev_ws = expiry_by_wh_sku.get((e_wh, e_sku))
+            if prev_ws is None or e_exp < prev_ws:
+                expiry_by_wh_sku[(e_wh, e_sku)] = e_exp
+            prev_wn = expiry_by_wh_name.get((e_wh, e_name))
+            if prev_wn is None or e_exp < prev_wn:
+                expiry_by_wh_name[(e_wh, e_name)] = e_exp
+            standalone_expiry_rows.append(
+                {
+                    "snapshot_date": ex_snap_date,
+                    "warehouse_name": e_wh,
+                    "sku": e_sku,
+                    "name": e_name,
+                    "category": str(_pick_zp_opt(erec, ("类别",)) or "日配饮品"),
+                    "expiry_date": e_exp,
+                    "raw_qty": _pick_zp_opt(erec, ("预警库存数量", "库存数量")),
+                }
+            )
+    if expiry_rows_loaded > 0:
+        if inventory_snapshots:
+            for snap_item in inventory_snapshots:
+                s_wh = str(snap_item["warehouse_name"])
+                s_sku = str(snap_item["sku"])
+                s_pname = str(products.get(s_sku, {}).get("name") or "")
+                matched_exp = expiry_by_wh_sku.get((s_wh, s_sku)) or (
+                    expiry_by_wh_name.get((s_wh, s_pname)) if s_pname else None
+                )
+                if matched_exp:
+                    snap_item["expiry_date"] = matched_exp
+                    expiry_enriched_snapshots += 1
+        else:
+            seen_exp_keys: set[tuple[str, str, str]] = set()
+            for er in standalone_expiry_rows:
+                ek = (er["snapshot_date"], er["warehouse_name"], er["sku"])
+                if ek in seen_exp_keys:
+                    continue
+                q_dec, _ = _parse_qty_with_unit(er["raw_qty"])
+                if q_dec is None:
+                    continue
+                seen_exp_keys.add(ek)
+                warehouses.setdefault(
+                    er["warehouse_name"], {"name": er["warehouse_name"], "warehouse_type": "main"}
+                )
+                products.setdefault(
+                    er["sku"],
+                    {"sku": er["sku"], "name": er["name"], "base_category": er["category"]},
+                )
+                inventory_snapshots.append(
+                    {
+                        "snapshot_date": er["snapshot_date"],
+                        "warehouse_name": er["warehouse_name"],
+                        "sku": er["sku"],
+                        "on_hand": _fmt_qty(q_dec),
+                        "allocated": "0",
+                        "available": _fmt_qty(q_dec),
+                        "expiry_date": er["expiry_date"],
+                    }
+                )
+                expiry_enriched_snapshots += 1
+        diagnostics.append(
+            {
+                "source": "临期库存明细",
+                "status": "ok",
+                "detail": (
+                    f"读取 {expiry_rows_loaded} 条临期批次记录，"
+                    f"已为 {expiry_enriched_snapshots} 条仓品库存补齐最早到期日期"
+                ),
+            }
+        )
+
+    # 客户应收款汇总表 -> std_ar_snapshots
+    seen_ar_keys: set[tuple[str, str]] = set()
+    ar_total_yuan = Decimal(0)
+    for arf in ar_tab_files:
+        ar_date_fb = datetime.fromtimestamp(arf.stat().st_mtime, tz=timezone.utc).date().isoformat()
+        ar_res = load_tabular_with_meta(
+            arf, expected_header_sets=_AR_HEADER_SETS, file_role="舟谱应收款汇总表"
+        )
+        if ar_res.blocking_error:
+            warnings.append(
+                f"应收款汇总表 {arf.name} 未能识别表头，已忽略：{ar_res.blocking_error}"
+            )
+            continue
+        files_read_meta.append(
+            _file_entry_meta(
+                ar_res,
+                grain="ar_snapshot",
+                key_columns=["结算单位", "期末余额"],
+            )
+        )
+        _record_empty_tail_notice(
+            ar_res, role="应收款汇总表", warnings=warnings, diagnostics=diagnostics
+        )
+        ar_snap_date = _extract_preamble_end_date(ar_res.preamble_rows) or ar_date_fb
+        for arec in ar_res.records:
+            c_name = str(_pick_zp_opt(arec, ("结算单位", "客户名称", "客户")) or "").strip()
+            bal_raw = _pick_zp_opt(arec, ("期末余额", "应收余额", "当前应收"))
+            if not c_name or bal_raw is None:
+                continue
+            bal_dec, bal_bad = parse_optional_decimal(bal_raw.lstrip("¥￥").strip())
+            if bal_bad or bal_dec is None:
+                continue
+            c_code = str(
+                _pick_zp_opt(arec, ("客户编码", "结算单位编码")) or c_name
+            ).strip()
+            customers.setdefault(
+                c_name,
+                {"external_code": c_code, "name": c_name, "customer_role": "terminal"},
+            )
+            ak = (ar_snap_date, c_name)
+            if ak in seen_ar_keys:
+                continue
+            seen_ar_keys.add(ak)
+            ar_snapshots.append(
+                {
+                    "snapshot_date": ar_snap_date,
+                    "customer_name": c_name,
+                    "balance": _fmt_yuan(bal_dec),
+                }
+            )
+            ar_total_yuan += bal_dec
+    if ar_snapshots:
+        diagnostics.append(
+            {
+                "source": "应收款汇总表",
+                "status": "ok",
+                "detail": (
+                    f"读取 {len(ar_snapshots)} 家客户应收快照"
+                    f"（期末合计 {_fmt_yuan(ar_total_yuan)} 元）"
+                ),
+            }
+        )
+
+    # 采购订货明细表 -> std_purchase_orders + std_purchase_order_lines
+    po_unit_cost_fallback: dict[str, Decimal] = {}
+    po_line_seq_by_doc: dict[str, int] = {}
+    po_total_yuan = Decimal(0)
+    for pof in po_tab_files:
+        po_res = load_tabular_with_meta(
+            pof, expected_header_sets=_PO_HEADER_SETS, file_role="舟谱采购订货明细"
+        )
+        if po_res.blocking_error:
+            warnings.append(
+                f"采购订货明细 {pof.name} 未能识别表头，已忽略：{po_res.blocking_error}"
+            )
+            continue
+        files_read_meta.append(
+            _file_entry_meta(
+                po_res,
+                grain="purchase_order_line",
+                key_columns=["单据", "商品名称", "供应商", "单据时间", "采购入库金额"],
+            )
+        )
+        _record_empty_tail_notice(
+            po_res, role="采购订货明细", warnings=warnings, diagnostics=diagnostics
+        )
+        for porec in po_res.records:
+            po_doc = str(_pick_zp_opt(porec, ("单据", "采购单号", "单据编号")) or "").strip()
+            po_prod = str(_pick_zp_opt(porec, ("商品名称", "商品")) or "").strip()
+            po_supp = str(_pick_zp_opt(porec, ("供应商", "供应商名称")) or "").strip()
+            po_dt_raw = str(_pick_zp_opt(porec, ("单据时间", "单据日期", "业务日期")) or "").strip()
+            if not po_doc or not po_prod or not po_supp or len(po_dt_raw) < 10:
+                continue
+            po_status_raw = str(_pick_zp_opt(porec, ("订单状态", "状态")) or "").strip()
+            if any(tok in po_status_raw for tok in ("取消", "作废", "驳回")):
+                continue
+            po_bdate = po_dt_raw[:10].replace("/", "-")
+            try:
+                po_bdate = date.fromisoformat(po_bdate).isoformat()
+            except ValueError:
+                continue
+            po_posted = (
+                f"{po_dt_raw.replace('/', '-')}+08:00"
+                if len(po_dt_raw) >= 19
+                else f"{po_bdate}T12:00:00+08:00"
+            )
+            po_qty_dec, po_unit = _parse_qty_with_unit(
+                _pick_zp_opt(porec, ("采购入库数量", "订单数量", "采购数量"))
+            )
+            amt_raw = _pick_zp_opt(porec, ("采购入库金额", "订单金额", "采购结算金额"))
+            price_raw = _pick_zp_opt(porec, ("采购价", "成本价", "参考成本价"))
+            po_amt_dec, po_amt_bad = parse_optional_decimal(
+                amt_raw.lstrip("¥￥").strip() if amt_raw is not None else None
+            )
+            po_price_dec, po_price_bad = parse_optional_decimal(
+                price_raw.lstrip("¥￥").strip() if price_raw is not None else None
+            )
+            if po_amt_bad or po_price_bad:
+                continue
+            if po_qty_dec is None or po_qty_dec <= Decimal(0):
+                if po_amt_dec is None or po_amt_dec == Decimal(0):
+                    continue
+                po_qty_dec = Decimal(1)
+            if po_amt_dec is None:
+                if po_price_dec is None:
+                    continue
+                po_amt_dec = po_qty_dec * po_price_dec
+            if po_price_dec is None:
+                po_price_dec = po_amt_dec / po_qty_dec
+
+            po_sku = name_to_sku.get(po_prod) or po_prod
+            conv_entry = product_conv_map.get(po_sku) or product_conv_map.get(po_prod) or {}
+            po_cat = str(conv_entry.get("category") or "日配饮品") or "日配饮品"
+            products.setdefault(
+                po_sku, {"sku": po_sku, "name": po_prod, "base_category": po_cat}
+            )
+            po_wh = str(_pick_zp_opt(porec, ("仓库", "仓库名称")) or "").strip()
+            if po_wh:
+                warehouses.setdefault(po_wh, {"name": po_wh, "warehouse_type": "main"})
+            purchase_orders.setdefault(
+                po_doc,
+                {
+                    "doc_no": po_doc,
+                    "business_date": po_bdate,
+                    "posted_at": po_posted,
+                    "supplier_name": po_supp,
+                    "po_status": "confirmed",
+                },
+            )
+            po_seq = po_line_seq_by_doc.get(po_doc, 0) + 1
+            po_line_seq_by_doc[po_doc] = po_seq
+
+            # 确保 trade_qty * round(trade_unit_price_cents) 精确等于采购入库金额（0 分误差）
+            po_price_q = (po_price_dec * Decimal(100)).quantize(
+                Decimal("1"), rounding=ROUND_HALF_UP
+            )
+            po_amt_q = (po_amt_dec * Decimal(100)).quantize(
+                Decimal("1"), rounding=ROUND_HALF_UP
+            )
+            if po_qty_dec * po_price_q != po_amt_q:
+                po_trade_unit = f"采购({po_unit})"
+                po_trade_qty = "1"
+                po_trade_price = _fmt_yuan(po_amt_dec)
+            else:
+                po_trade_unit = po_unit
+                po_trade_qty = _fmt_qty(po_qty_dec)
+                po_trade_price = _fmt_yuan(po_price_dec)
+
+            purchase_order_lines.append(
+                {
+                    "doc_no": po_doc,
+                    "line_no": f"PO-{po_seq}",
+                    "sku": po_sku,
+                    "trade_unit": po_trade_unit,
+                    "trade_qty": po_trade_qty,
+                    "trade_unit_price": po_trade_price,
+                    "base_unit": po_unit,
+                    "base_qty": _fmt_qty(po_qty_dec),
+                }
+            )
+            po_total_yuan += po_amt_dec
+            cost_p_raw = _pick_zp_opt(porec, ("成本价", "参考成本价", "采购价"))
+            cp_dec, cp_bad = parse_optional_decimal(
+                cost_p_raw.lstrip("¥￥").strip() if cost_p_raw is not None else None
+            )
+            if not cp_bad and cp_dec is not None and cp_dec > Decimal(0):
+                po_unit_cost_fallback.setdefault(po_sku, cp_dec)
+    if purchase_orders:
+        diagnostics.append(
+            {
+                "source": "采购订货明细",
+                "status": "ok",
+                "detail": (
+                    f"读取 {len(purchase_orders)} 张采购单 / {len(purchase_order_lines)} 行明细"
+                    f"（入库金额合计 {_fmt_yuan(po_total_yuan)} 元）"
+                ),
+            }
+        )
+
+    # 出库单单头（若仅含单头不含 SKU 行，按 Fail-Closed 留存 raw_documents，不虚开缺行履约看板）
+    delivery_headers_loaded = 0
+    for dlf in delivery_tab_files:
+        dl_res = load_tabular_with_meta(
+            dlf, expected_header_sets=_DELIVERY_HEADER_SETS, file_role="舟谱出库单"
+        )
+        if dl_res.blocking_error:
+            warnings.append(f"出库单 {dlf.name} 未能识别表头，已忽略：{dl_res.blocking_error}")
+            continue
+        files_read_meta.append(
+            _file_entry_meta(
+                dl_res,
+                grain="delivery_header",
+                key_columns=["出库单号", "源订单号", "订单类型", "状态", "仓库"],
+            )
+        )
+        _record_empty_tail_notice(
+            dl_res, role="出库单", warnings=warnings, diagnostics=diagnostics
+        )
+        for drec in dl_res.records:
+            d_doc = str(_pick_zp_opt(drec, ("出库单号",)) or "").strip()
+            d_type = str(_pick_zp_opt(drec, ("订单类型",)) or "").strip()
+            d_stat = str(_pick_zp_opt(drec, ("状态",)) or "").strip()
+            if not d_doc or "取消" in d_stat or "作废" in d_stat:
+                continue
+            if d_type and "销售" not in d_type:
+                continue
+            extra_raw_docs.append(
+                (
+                    "zhoupu_delivery_header",
+                    {
+                        "doc_no": d_doc,
+                        "source_order_no": str(_pick_zp_opt(drec, ("源订单号",)) or "").strip(),
+                        "warehouse": str(_pick_zp_opt(drec, ("仓库",)) or "").strip(),
+                        "status": d_stat,
+                        "out_time": str(_pick_zp_opt(drec, ("出库时间", "创建时间")) or "").strip(),
+                    },
+                )
+            )
+            delivery_headers_loaded += 1
+    if delivery_headers_loaded > 0:
+        diagnostics.append(
+            {
+                "source": "出库单（单头）",
+                "status": "partial_grain",
+                "detail": (
+                    f"已留存 {delivery_headers_loaded} 张销售出库单头至原始凭据；"
+                    "因出库单表头不含商品明细行，仓配履约数量保持待核"
+                ),
+            }
+        )
+
+    # 统一回填商品档案单位成本：优先库存查询实物加权移动成本 -> 商品档案进价 -> 采购成本兜底
+    product_cost_filled = 0
+    for _sku, _pdict in products.items():
+        if _pdict.get("unit_cost") not in (None, ""):
+            continue
+        sku_acc = stock_cost_acc.get(_sku)
+        if sku_acc is not None and sku_acc[1] > Decimal(0):
+            _pdict["unit_cost"] = _fmt_yuan(sku_acc[0] / sku_acc[1])
+            product_cost_filled += 1
+            continue
+        _pname = str(_pdict.get("name") or "").strip()
+        _conv = product_conv_map.get(_sku) or product_conv_map.get(_pname) or {}
+        _mc = _conv.get("master_unit_cost")
+        if isinstance(_mc, Decimal) and _mc > Decimal(0):
+            _pdict["unit_cost"] = _fmt_yuan(_mc)
+            product_cost_filled += 1
+            continue
+        _pc = po_unit_cost_fallback.get(_sku)
+        if _pc is not None and _pc > Decimal(0):
+            _pdict["unit_cost"] = _fmt_yuan(_pc)
+            product_cost_filled += 1
+    if product_cost_filled > 0:
+        diagnostics.append(
+            {
+                "source": "商品单位成本",
+                "status": "ok",
+                "detail": (
+                    f"已为 {product_cost_filled} 个商品补齐已核实单位成本"
+                    "（用于库存估值与成本校验）"
+                ),
+            }
+        )
+
+    if (
+        not sales_orders
+        and not inventory_snapshots
+        and not ar_snapshots
+        and not purchase_orders
+        and not extra_raw_docs
+        and not returns_hdr
+    ):
         return AdapterResult(
             package=None,
-            pre_errors=["舟谱本次未读取到有效销售、库存或退单数据"],
+            pre_errors=["舟谱本次未读取到有效销售、库存、退单、应收或采购数据"],
             source_diagnostics=diagnostics,
         )
 
@@ -2403,6 +3022,12 @@ def load_zhoupu_package(
         tables["return_lines"] = return_lines
     if inventory_snapshots:
         tables["inventory_snapshots"] = inventory_snapshots
+    if ar_snapshots:
+        tables["ar_snapshots"] = ar_snapshots
+    if purchase_orders:
+        tables["purchase_orders"] = list(purchase_orders.values())
+    if purchase_order_lines:
+        tables["purchase_order_lines"] = purchase_order_lines
 
     cutoff_at = datetime.now(timezone.utc).isoformat()
     official_ctrl = source_meta.get("official_control_total")
@@ -2453,15 +3078,22 @@ def load_zhoupu_package(
             *all_sales_dates,
             *[str(s["snapshot_date"]) for s in inventory_snapshots],
             *[str(r["business_date"]) for r in returns_hdr.values()],
+            *[str(a["snapshot_date"]) for a in ar_snapshots],
+            *[str(po["business_date"]) for po in purchase_orders.values()],
         ],
         cutoff_at=cutoff_at,
         source_totals={
-            "unique_headers": len(sales_orders) + len(returns_hdr),
+            "unique_headers": len(sales_orders) + len(returns_hdr) + len(purchase_orders),
             "sales_orders": len(sales_orders),
             "sales_order_lines": len(sales_order_lines),
             "return_headers": len(returns_hdr),
             "return_lines": len(return_lines),
             "inventory_snapshots": len(inventory_snapshots),
+            "ar_snapshots": len(ar_snapshots),
+            "purchase_orders": len(purchase_orders),
+            "purchase_order_lines": len(purchase_order_lines),
+            "sales_cost_matched_lines": sales_cost_matched_lines,
+            "expiry_enriched_snapshots": expiry_enriched_snapshots,
             "control_sales_amount_yuan": ctrl_sales_str,
             "control_return_amount_yuan": ctrl_ret_str,
             "official_control_total": official_ctrl,

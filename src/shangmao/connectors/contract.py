@@ -103,6 +103,9 @@ def evaluate_contract(
         and manifest.entrypoint.adapter is not None
         and (
             pkg.tables.get("inventory_snapshots")
+            or pkg.tables.get("ar_snapshots")
+            or pkg.tables.get("purchase_orders")
+            or pkg.tables.get("deliveries")
             or pkg.extra_raw_docs
         )
     )
@@ -206,7 +209,11 @@ def evaluate_contract(
                 )
                 continue
             if has_minimal_adapter_data and (
-                row_counts.get("inventory_snapshots", 0) > 0 or len(pkg.extra_raw_docs) > 0
+                row_counts.get("inventory_snapshots", 0) > 0
+                or row_counts.get("ar_snapshots", 0) > 0
+                or row_counts.get("purchase_orders", 0) > 0
+                or row_counts.get("deliveries", 0) > 0
+                or len(pkg.extra_raw_docs) > 0
             ):
                 report_warnings.append(
                     f"最小单表模式：未包含 {out.table}（仅开放已导出范围，销售指标暂不启用）"
