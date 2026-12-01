@@ -2067,7 +2067,11 @@
     const hasExpiry = stockList.some((it) => it.expiry_status && !String(it.expiry_status).includes("缺效期依据"));
     const stockRows = stockList.map((it) => {
       const label = STOCK_STATUS_LABELS[it.stock_status] || it.stock_status;
-      return `<tr>${clipCell(it.warehouse_name, "cell-clip-sm")}${skuCellHtml(it.sku, it.product_name)}<td>${it.available != null ? esc(it.available) : "—"}</td><td>${it.daily_avg_base_qty != null ? esc(it.daily_avg_base_qty) : "—"}</td><td title="${it.days_of_supply == null ? "近30天无销量" : ""}">${it.days_of_supply != null ? it.days_of_supply + " 天" : "—"}</td><td><span class="pill ${it.stock_status === "stockout_risk" ? "p-r" : it.stock_status === "overstock_risk" ? "p-o" : "p-g"}">${esc(label)}</span></td>${hasExpiry ? `<td class="l">${esc(it.expiry_status)}</td>` : ""}</tr>`;
+      const expRaw = String(it.expiry_status || "");
+      const expCell = !expRaw || expRaw.includes("缺效期依据")
+        ? `<td class="l" style="color:var(--muted)">—</td>`
+        : `<td class="l"><span class="pill ${expRaw.includes("过期") || expRaw.includes("-") ? "p-r" : expRaw.includes("临期") ? "p-o" : "p-g"}">${esc(expRaw)}</span></td>`;
+      return `<tr>${clipCell(it.warehouse_name, "cell-clip-sm")}${skuCellHtml(it.sku, it.product_name)}<td>${it.available != null ? esc(it.available) : "—"}</td><td>${it.daily_avg_base_qty != null ? esc(it.daily_avg_base_qty) : "—"}</td><td title="${it.days_of_supply == null ? "近30天无销量" : ""}">${it.days_of_supply != null ? it.days_of_supply + " 天" : "—"}</td><td><span class="pill ${it.stock_status === "stockout_risk" ? "p-r" : it.stock_status === "overstock_risk" ? "p-o" : "p-g"}">${esc(label)}</span></td>${hasExpiry ? expCell : ""}</tr>`;
     }).join("");
     const poRows = (d.purchase_orders || []).map((p) => `<tr><td>${docLinkHtml(p.doc_no, p.detail_url, "evidence")}</td><td>${esc(p.business_date)}</td>${clipCell(p.supplier_name)}<td>${p.line_count}</td><td>${p.total_base_qty}</td>${k.cost_visible ? `<td>${C.fmtYuan(p.amount_cents)}</td><td>${C.fmtYuan(p.min_unit_price_cents)}~${C.fmtYuan(p.max_unit_price_cents)}</td>` : ""}</tr>`).join("");
 

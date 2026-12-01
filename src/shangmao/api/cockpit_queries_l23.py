@@ -193,6 +193,10 @@ def query_finance(
     ar_date: str | None = None
     if has_ar:
         ar_cents, ar_date = ar_balance_cents(session, viewer.tenant_id, filters.as_of_date)
+        if ar_date is None:
+            ar_cents, ar_date = ar_balance_cents(session, viewer.tenant_id, None)
+        if ar_date is None:
+            ar_cents = None
 
     # 损益瀑布桥（严格按实算 SQL 汇总拆桶，并保持累计桥连贯；全缺成本或退货缺覆盖时不画假 0.00 柱）
     waterfall: list[dict[str, Any]] = [
@@ -447,7 +451,7 @@ def query_finance(
 
     # 应收与收款核销
     ar_top: list[dict[str, Any]] = []
-    if has_ar:
+    if has_ar and ar_date is not None:
         ar_top = [
             {
                 "customer_name": str(r["name"]),
@@ -460,13 +464,10 @@ def query_finance(
                     " FROM std_ar_snapshots a"
                     " JOIN std_customers c ON c.customer_id = a.customer_id"
                     " WHERE a.tenant_id = :t"
-                    "   AND a.snapshot_date = ("
-                    "       SELECT MAX(snapshot_date) FROM std_ar_snapshots"
-                    "       WHERE tenant_id = :t AND snapshot_date <= CAST(:as_of AS date)"
-                    "   )"
+                    "   AND a.snapshot_date = CAST(:ar_date AS date)"
                     " ORDER BY a.balance_cents DESC LIMIT 20"
                 ),
-                {"t": viewer.tenant_id, "as_of": filters.as_of_date},
+                {"t": viewer.tenant_id, "ar_date": ar_date},
             )
             .mappings()
             .all()

@@ -2015,7 +2015,9 @@ def query_overview(
         from shangmao.reconcile.metrics import ar_balance_cents
 
         ar_cents, ar_date = ar_balance_cents(session, viewer.tenant_id, filters.as_of_date)
-        kpi["ar_balance_cents"] = ar_cents
+        if ar_date is None:
+            ar_cents, ar_date = ar_balance_cents(session, viewer.tenant_id, None)
+        kpi["ar_balance_cents"] = ar_cents if ar_date is not None else None
         kpi["ar_snapshot_date"] = ar_date
 
     # 维度/线路分布，缺维度时降级为 TOP 终端门店分布
