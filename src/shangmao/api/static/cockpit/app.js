@@ -2420,8 +2420,28 @@
       }
     } catch (err) {
       if (seq !== tabRequestSeq || state.activeTab !== tab) return;
+      if (redirectToLoginIfUnauth(err)) return;
       main.innerHTML = `<div class="miss-box"><h4>无法加载 ${esc(tab)}</h4><p>${esc(err.message)}</p></div>`;
     }
+  }
+
+  function redirectToLoginIfUnauth(err) {
+    const isUnauth =
+      err &&
+      (err.status === 401 ||
+        (err.status === 403 &&
+          (!state.boot || /需要已认证|尚未登录|会话/.test(String(err.message || "")))));
+    if (
+      !API.isDemoQuery &&
+      isUnauth &&
+      global.location &&
+      typeof global.location.replace === "function"
+    ) {
+      const next = (global.location.pathname || "/cockpit") + (global.location.search || "");
+      global.location.replace(`/login?next=${encodeURIComponent(next)}`);
+      return true;
+    }
+    return false;
   }
 
   async function boot() {
@@ -2521,6 +2541,12 @@
     });
 
     $("btn-apply").addEventListener("click", () => {
+      if (!state.boot) {
+        if (!redirectToLoginIfUnauth({ status: 401 })) {
+          $("ck-main").innerHTML = '<div class="miss-box"><h4>尚未登录或会话已过期</h4><p>请先登录员工账号后再刷新看板。</p><p style="margin-top:10px"><a class="btn-primary" href="/login?next=/cockpit">前往员工账号登录</a></p></div>';
+        }
+        return;
+      }
       state.filters.period_start = $("flt-ps").value;
       state.filters.period_end = $("flt-pe").value;
       state.filters.dim_key = $("flt-dim").value;
@@ -2534,6 +2560,10 @@
     });
 
     $("btn-reset").addEventListener("click", () => {
+      if (!state.boot) {
+        redirectToLoginIfUnauth({ status: 401 });
+        return;
+      }
       $("flt-month").value = "";
       $("flt-dim").value = "";
       syncDimNodes();
@@ -2615,6 +2645,8 @@
         });
       }
     } catch (err) {
+      if ($("hd-identity")) $("hd-identity").textContent = "未登录";
+      if (redirectToLoginIfUnauth(err)) return;
       $("ck-main").innerHTML = `<div class="miss-box"><h4>尚未登录或会话已过期</h4><p>${esc(err.message)}。</p><p style="margin-top:10px;display:flex;gap:10px;flex-wrap:wrap"><a class="btn-primary" href="/login?next=/cockpit">前往员工账号登录</a><a class="btn-ghost" href="/setup">首次开箱初始化</a><a class="btn-ghost" href="/cockpit?demo=1">打开只读演示数据</a></p></div>`;
     }
   }

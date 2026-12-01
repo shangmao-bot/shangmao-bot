@@ -46,6 +46,7 @@ from shangmao.modules.spec import (
     HeatmapRowOut,
     KpiItemOut,
     KpiStripPayload,
+    LockedWidgetPayload,
     ParetoPayload,
     ParetoRowOut,
     PayloadUnit,
@@ -1085,19 +1086,28 @@ def _proj_finance_margin_waterfall(
     _params: BaseModel,
 ) -> tuple[dict[str, Any], WidgetPayload, AvailabilityBlock]:
     kpi = env.data.get("kpi") or {}
+    blocks = env.data.get("blocks") or {}
+    gp1 = kpi.get("gross_profit_one_cents")
+    gp1_pct = kpi.get("gross_margin_one_pct")
+    gp2 = kpi.get("gross_profit_two_cents")
+    ar_c = kpi.get("ar_balance_cents")
+    pay_c = kpi.get("payment_total_cents")
+    ledger_ready = bool(blocks.get("fee_ledger_ready"))
+    pay_ready = bool(blocks.get("payments_ready"))
+    fin_avail = (
+        AvailabilityBlock(status="ready")
+        if (gp1 is not None and env.availability.status != "locked")
+        else _locked_empty_availability(env)
+    )
     if wtype == "kpi_strip":
         raw_proj = {
             "net_sales_cents": kpi.get("net_sales_cents"),
-            "gross_profit_one_cents": kpi.get("gross_profit_one_cents"),
-            "gross_margin_one_pct": kpi.get("gross_margin_one_pct"),
-            "gross_profit_two_cents": kpi.get("gross_profit_two_cents"),
-            "ar_balance_cents": kpi.get("ar_balance_cents"),
+            "gross_profit_one_cents": gp1,
+            "gross_margin_one_pct": gp1_pct,
+            "gross_profit_two_cents": gp2,
+            "ar_balance_cents": ar_c,
             "missing_cost_rows": kpi.get("missing_cost_rows"),
         }
-        gp1 = kpi.get("gross_profit_one_cents")
-        gp1_pct = kpi.get("gross_margin_one_pct")
-        gp2 = kpi.get("gross_profit_two_cents")
-        ar_c = kpi.get("ar_balance_cents")
         miss_r = int(kpi.get("missing_cost_rows") or 0)
         items = [
             KpiItemOut(
@@ -1123,46 +1133,68 @@ def _proj_finance_margin_waterfall(
                 unit="pct",
                 pending=gp1_pct is None,
             ),
-            KpiItemOut(
-                key="gross_profit_two_cents",
-                label="净额毛利二",
-                value=gp2,
-                unit="cents",
-                sub="含确认返利与实垫费用" if gp2 is not None else "待导入费用返利台账",
-                pending=gp2 is None,
-            ),
-            KpiItemOut(
-                key="ar_balance_cents",
-                label="客户应收余额",
-                value=ar_c,
-                unit="cents",
-                sub=f"快照 {kpi.get('ar_snapshot_date')}"
-                if ar_c is not None
-                else "待导入应收余额表",
-                pending=ar_c is None,
-            ),
         ]
-        return raw_proj, KpiStripPayload(items=items), _locked_empty_availability(env)
+        if ledger_ready or gp2 is not None:
+            items.append(
+                KpiItemOut(
+                    key="gross_profit_two_cents",
+                    label="净额毛利二",
+                    value=gp2,
+                    unit="cents",
+                    sub="含确认返利与实垫费用" if gp2 is not None else "仅整月全盘口径可算",
+                    pending=gp2 is None,
+                )
+            )
+        if ar_c is not None:
+            ar_sub = f"快照 {kpi.get('ar_snapshot_date')}"
+            if pay_ready and pay_c is not None:
+                ar_sub = f"{ar_sub} · 实收 {pay_c / 100:,.2f} 元"
+            items.append(
+                KpiItemOut(
+                    key="ar_balance_cents",
+                    label="客户应收余额",
+                    value=ar_c,
+                    unit="cents",
+                    sub=ar_sub,
+                    pending=False,
+                )
+            )
+        elif not ledger_ready:
+            items.append(
+                KpiItemOut(
+                    key="ar_balance_cents",
+                    label="客户应收余额",
+                    value=None,
+                    unit="cents",
+                    sub="待导入应收余额表",
+                    pending=True,
+                )
+            )
+        return raw_proj, KpiStripPayload(items=items), fin_avail
 
     wf_src = list(env.data.get("waterfall") or [])
-    steps = [
-        WaterfallStepOut(
-            label=str(s.get("label") or ""),
-            value=s.get("value"),
-            kind=(
-                "pending"
-                if (s.get("pending") or s.get("value") is None)
-                else ("total" if s.get("total") else "delta")
-            ),
+    steps: list[WaterfallStepOut] = []
+    for s in wf_src:
+        is_pend = bool(s.get("pending") or s.get("value") is None)
+        if is_pend and not ledger_ready and gp1 is not None:
+            continue
+        steps.append(
+            WaterfallStepOut(
+                label=str(s.get("label") or ""),
+                value=s.get("value"),
+                kind=(
+                    "pending"
+                    if is_pend
+                    else ("total" if s.get("total") else "delta")
+                ),
+            )
         )
-        for s in wf_src
-    ]
     raw_proj = {
-        "gross_profit_one_cents": kpi.get("gross_profit_one_cents"),
-        "gross_profit_two_cents": kpi.get("gross_profit_two_cents"),
+        "gross_profit_one_cents": gp1,
+        "gross_profit_two_cents": gp2,
         "steps": [{"label": s.label, "value": s.value, "kind": s.kind} for s in steps],
     }
-    return raw_proj, WaterfallPayload(unit="cents", steps=steps), _locked_empty_availability(env)
+    return raw_proj, WaterfallPayload(unit="cents", steps=steps), fin_avail
 
 
 def _proj_finance_ar_top_balances(
@@ -1197,6 +1229,7 @@ def _proj_finance_ar_top_balances(
         for r in src
     ]
     raw_proj = {"rows": rows_raw}
+    ar_avail = AvailabilityBlock(status="ready")
     if wtype == "data_table":
         cols = [
             TableColumnOut(key="customer_name", label="客户名称", unit="text"),
@@ -1206,7 +1239,7 @@ def _proj_finance_ar_top_balances(
         return (
             raw_proj,
             DataTablePayload(columns=cols, rows=rows_raw, total_count=len(rows_raw)),
-            _locked_empty_availability(env),
+            ar_avail,
         )
     return (
         raw_proj,
@@ -1221,7 +1254,7 @@ def _proj_finance_ar_top_balances(
                 for r in rows_raw
             ],
         ),
-        _locked_empty_availability(env),
+        ar_avail,
     )
 
 
@@ -1231,13 +1264,23 @@ def _proj_fulfillment_gap_funnel(
     wtype: WidgetType,
     _params: BaseModel,
 ) -> tuple[dict[str, Any], WidgetPayload, AvailabilityBlock]:
-    if env.availability.status == "locked":
+    blocks = env.data.get("blocks") or {}
+    if env.availability.status == "locked" or not blocks.get("deliveries_ready"):
+        avail = AvailabilityBlock(
+            status="locked",
+            missing_tables=["std_deliveries"],
+            unlock_hint=(
+                "需导入商品级出库/签收明细解锁订发签漏斗；"
+                "盘盈盘亏请改选「库存盈亏与移动流水」积木"
+            ),
+        )
         return (
             {"locked": True},
-            FunnelComparePayload(unit="qty", stages=[])
-            if wtype == "funnel_compare"
-            else KpiStripPayload(items=[]),
-            _locked_empty_availability(env),
+            LockedWidgetPayload(
+                reason="暂未接入商品级出库/签收明细",
+                unlock_hint=avail.unlock_hint,
+            ),
+            avail,
         )
     kpi = env.data.get("kpi") or {}
     if wtype == "kpi_strip":
@@ -1301,6 +1344,240 @@ def _proj_fulfillment_gap_funnel(
         {"stages": [{"label": s.label, "value": s.value} for s in stages]},
         FunnelComparePayload(unit="qty", stages=stages),
         _locked_empty_availability(env),
+    )
+
+
+_MOVE_KIND_LABELS_ZH: dict[str, str] = {
+    "delivery": "发货出库",
+    "return": "退货入库",
+    "sale_out": "销售出库",
+    "return_in": "退货入仓",
+    "transfer": "仓间调拨",
+    "adjust": "盘点调整",
+    "purchase_in": "采购入库",
+}
+
+
+def _proj_fulfillment_inventory_moves(
+    env: TabEnvelope,
+    _viewer: ViewerContext,
+    wtype: WidgetType,
+    params: BaseModel,
+) -> tuple[dict[str, Any], WidgetPayload, AvailabilityBlock]:
+    assert isinstance(params, LimitParams)
+    blocks = env.data.get("blocks") or {}
+    if env.availability.status == "locked" or not blocks.get("moves_ready"):
+        avail = AvailabilityBlock(
+            status="locked",
+            missing_tables=["std_inventory_moves"],
+            unlock_hint="导入库存移动表或盈亏汇总表后解锁盘盈盘亏与库存调整明细",
+        )
+        return (
+            {"moves_ready": False},
+            LockedWidgetPayload(reason="暂未接入库存盈亏或移动流水", unlock_hint=avail.unlock_hint),
+            avail,
+        )
+    kpi = env.data.get("kpi") or {}
+    moves = list(env.data.get("inventory_moves") or [])
+    total_cnt = int(kpi.get("inventory_moves_count") or len(moves))
+    gain_cnt = int(kpi.get("adjust_gain_count") or 0)
+    loss_cnt = int(kpi.get("adjust_loss_count") or 0)
+    ready_avail = AvailabilityBlock(status="ready")
+
+    if wtype == "kpi_strip":
+        ord_qty = kpi.get("ordered_base_qty")
+        raw_proj = {
+            "ordered_base_qty": ord_qty,
+            "inventory_moves_count": total_cnt,
+            "adjust_gain_count": gain_cnt,
+            "adjust_loss_count": loss_cnt,
+        }
+        items = [
+            KpiItemOut(
+                key="inventory_moves_count",
+                label="库存盈亏与移动流水",
+                value=total_cnt,
+                unit="count",
+                sub=f"盘盈 {gain_cnt} 笔 · 盘亏 {loss_cnt} 笔"
+                if (gain_cnt or loss_cnt)
+                else "库存移动记录笔数",
+            ),
+            KpiItemOut(
+                key="adjust_gain_count",
+                label="盘盈入仓笔数",
+                value=gain_cnt,
+                unit="count",
+                tone="pos",
+            ),
+            KpiItemOut(
+                key="adjust_loss_count",
+                label="盘亏出仓笔数",
+                value=loss_cnt,
+                unit="count",
+                tone="warn" if loss_cnt > 0 else "neutral",
+            ),
+        ]
+        if ord_qty is not None:
+            items.append(
+                KpiItemOut(
+                    key="ordered_base_qty",
+                    label="期间订货基础量",
+                    value=ord_qty,
+                    unit="qty",
+                    sub="销售订单汇总基础量",
+                )
+            )
+        return raw_proj, KpiStripPayload(items=items), ready_avail
+
+    rows_raw = []
+    for m in moves[: params.limit]:
+        mk = str(m.get("move_kind") or "")
+        to_wh = m.get("to_warehouse")
+        from_wh = m.get("from_warehouse")
+        kind_lbl = (
+            ("盘盈入仓" if to_wh else "盘亏出仓")
+            if mk == "adjust"
+            else _MOVE_KIND_LABELS_ZH.get(mk, mk)
+        )
+        rows_raw.append(
+            {
+                "business_date": str(m.get("business_date") or ""),
+                "move_label": kind_lbl,
+                "product_display": _display_product(m),
+                "from_warehouse": str(from_wh or "—"),
+                "to_warehouse": str(to_wh or "—"),
+                "base_qty": float(m.get("base_qty") or 0),
+            }
+        )
+    cols = [
+        TableColumnOut(key="business_date", label="日期", unit="text", align="center"),
+        TableColumnOut(key="move_label", label="类型", unit="text", align="center"),
+        TableColumnOut(key="product_display", label="商品名称", unit="text"),
+        TableColumnOut(key="from_warehouse", label="出仓", unit="text", align="center"),
+        TableColumnOut(key="to_warehouse", label="入仓", unit="text", align="center"),
+        TableColumnOut(key="base_qty", label="基础量", unit="qty", align="right"),
+    ]
+    return (
+        {"rows": rows_raw, "inventory_moves_count": total_cnt},
+        DataTablePayload(columns=cols, rows=rows_raw, total_count=total_cnt),
+        ready_avail,
+    )
+
+
+def _proj_expenses_fee_and_bank_summary(
+    env: TabEnvelope,
+    _viewer: ViewerContext,
+    wtype: WidgetType,
+    _params: BaseModel,
+) -> tuple[dict[str, Any], WidgetPayload, AvailabilityBlock]:
+    blocks = env.data.get("blocks") or {}
+    if env.availability.status == "locked" or not blocks.get("fees_ready"):
+        avail = AvailabilityBlock(
+            status="locked",
+            missing_tables=["std_fee_items"],
+            unlock_hint="导入费用单汇总表或费用明细表后解锁费用与银行入账回单总览",
+        )
+        return (
+            {"fees_ready": False},
+            LockedWidgetPayload(reason="暂未接入费用明细单", unlock_hint=avail.unlock_hint),
+            avail,
+        )
+    kpi = env.data.get("kpi") or {}
+    ready_avail = AvailabilityBlock(status="ready")
+    total_fee = kpi.get("total_fee_cents")
+    unalloc_fee = kpi.get("unallocated_fee_cents")
+    net_sales = kpi.get("net_sales_cents")
+    br_cnt = kpi.get("bank_receipts_count")
+    br_total = kpi.get("bank_receipts_total_cents")
+
+    if wtype == "kpi_strip":
+        raw_proj = {
+            "total_fee_cents": total_fee,
+            "unallocated_fee_cents": unalloc_fee,
+            "net_sales_cents": net_sales,
+            "bank_receipts_total_cents": br_total,
+            "bank_receipts_count": br_cnt,
+        }
+        fee_rate = kpi.get("fee_rate_pct")
+        items = [
+            KpiItemOut(
+                key="total_fee_cents",
+                label="已确认费用总额",
+                value=total_fee,
+                unit="cents",
+                sub=f"占净销售 {float(fee_rate):.2f}%"
+                if fee_rate is not None
+                else "ERP 已登记费用合计",
+                pending=total_fee is None,
+            ),
+            KpiItemOut(
+                key="unallocated_fee_cents",
+                label="未分配公司级费用",
+                value=unalloc_fee,
+                unit="cents",
+                sub="按原表单列，不强行均摊",
+                pending=unalloc_fee is None,
+            ),
+        ]
+        if net_sales is not None:
+            items.append(
+                KpiItemOut(
+                    key="net_sales_cents",
+                    label="期间净销售额",
+                    value=net_sales,
+                    unit="cents",
+                    sub="费用占比基准",
+                )
+            )
+        if blocks.get("receipts_ready") and br_total is not None:
+            items.append(
+                KpiItemOut(
+                    key="bank_receipts_total_cents",
+                    label="银行账户入账回单",
+                    value=br_total,
+                    unit="cents",
+                    sub=f"期间银行入账 {int(br_cnt or 0)} 笔",
+                    tone="pos",
+                )
+            )
+        return raw_proj, KpiStripPayload(items=items), ready_avail
+
+    if wtype == "donut":
+        mix = list(env.data.get("fee_mix") or [])
+        slices = [
+            DonutSliceOut(label=str(m.get("label") or "未分类"), value=int(m.get("value") or 0))
+            for m in mix
+        ]
+        return (
+            {"slices": [{"label": s.label, "value": s.value} for s in slices]},
+            DonutPayload(unit="cents", center_label="费用合计", slices=slices),
+            ready_avail,
+        )
+
+    unalloc_rows = [
+        {
+            "doc_no": str(u.get("doc_no") or ""),
+            "business_date": str(u.get("business_date") or ""),
+            "charge_type": str(u.get("charge_type") or ""),
+            "amount_cents": int(u.get("amount_cents") or 0),
+        }
+        for u in (env.data.get("unallocated_fees") or [])
+    ]
+    cols = [
+        TableColumnOut(key="doc_no", label="费用单号", unit="text"),
+        TableColumnOut(key="business_date", label="日期", unit="text", align="center"),
+        TableColumnOut(key="charge_type", label="费用类型", unit="text"),
+        TableColumnOut(key="amount_cents", label="金额", unit="cents", align="right"),
+    ]
+    return (
+        {"rows": unalloc_rows},
+        DataTablePayload(
+            columns=cols,
+            rows=unalloc_rows,
+            total_count=len(unalloc_rows),
+            empty_text="暂无期间公司级费用明细",
+        ),
+        ready_avail,
     )
 
 
@@ -1550,8 +1827,8 @@ _SPECS: tuple[DatasetSpec, ...] = (
     ),
     DatasetSpec(
         dataset_id="team.order_taker_ranking",
-        title="业务员 / 开单人业绩排行（无正式归属时只读派生）",
-        description="企业全团队业绩对比；未导入片区归属表时自动只读展示开单人产出，不含毛利成本",
+        title="业务员片区与业绩排行",
+        description="企业全团队业绩对比；已接管辖表按片区统计，未接管辖表时只读展示开单人产出",
         category_group="团队人效",
         source_tab="efficiency",
         fact_domain="sales_orders",
@@ -1654,6 +1931,53 @@ _SPECS: tuple[DatasetSpec, ...] = (
         supported_widgets=frozenset({"hbar", "data_table"}),
         default_widget="hbar",
         projector=_proj_finance_ar_top_balances,
+    ),
+    DatasetSpec(
+        dataset_id="fulfillment.inventory_moves",
+        title="库存盈亏与移动流水（盘盈/盘亏明细）",
+        description="展示已核对的盘盈入仓、盘亏出仓及库存调整明细，按商品中文品名展示",
+        category_group="仓配履约",
+        source_tab="fulfillment",
+        fact_domain="inventory_moves",
+        stage="L2",
+        required_tables=("std_inventory_moves",),
+        scope_semantics=ScopeSemantics.TENANT_GLOBAL,
+        fields=(
+            FieldSpec("business_date", "日期", Sensitivity.STAFF, "text"),
+            FieldSpec("move_label", "调整类型", Sensitivity.STAFF, "text"),
+            FieldSpec("product_display", "商品名称", Sensitivity.STAFF, "text"),
+            FieldSpec("from_warehouse", "出仓", Sensitivity.STAFF, "text"),
+            FieldSpec("to_warehouse", "入仓", Sensitivity.STAFF, "text"),
+            FieldSpec("base_qty", "基础量", Sensitivity.STAFF, "qty"),
+        ),
+        param_schema=LimitParams,
+        supported_widgets=frozenset({"kpi_strip", "data_table"}),
+        default_widget="data_table",
+        projector=_proj_fulfillment_inventory_moves,
+    ),
+    DatasetSpec(
+        dataset_id="expenses.fee_and_bank_summary",
+        title="ERP 费用与银行入账回单总览",
+        description=(
+            "展示 ERP 已登记费用总额、未分配公司级费用及银行账户入账回单；"
+            "仅限老板、财务、管理员可见"
+        ),
+        category_group="财务毛利与应收",
+        source_tab="expenses-roi",
+        fact_domain="fee_items",
+        stage="L3",
+        required_tables=("std_fee_items",),
+        scope_semantics=ScopeSemantics.TENANT_GLOBAL,
+        fields=(
+            FieldSpec("total_fee_cents", "已确认费用总额", Sensitivity.FIN_COST, "cents"),
+            FieldSpec("unallocated_fee_cents", "未分配公司级费用", Sensitivity.FIN_COST, "cents"),
+            FieldSpec("net_sales_cents", "期间净销售额", Sensitivity.FIN_COST, "cents"),
+            FieldSpec("bank_receipts_total_cents", "银行入账回单", Sensitivity.FIN_COST, "cents"),
+        ),
+        param_schema=EmptyParams,
+        supported_widgets=frozenset({"kpi_strip", "donut", "data_table"}),
+        default_widget="kpi_strip",
+        projector=_proj_expenses_fee_and_bank_summary,
     ),
     DatasetSpec(
         dataset_id="fulfillment.gap_funnel",

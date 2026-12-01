@@ -24,6 +24,7 @@ from shangmao.api.cockpit_queries import (
     query_products,
 )
 from shangmao.api.cockpit_queries_l23 import (
+    query_expenses_roi,
     query_finance,
     query_fulfillment,
     query_procurement,
@@ -38,6 +39,7 @@ SourceTab = Literal[
     "finance",
     "procurement",
     "fulfillment",
+    "expenses-roi",
 ]
 
 _SOURCE_QUERY_FNS: dict[
@@ -50,6 +52,7 @@ _SOURCE_QUERY_FNS: dict[
     "finance": query_finance,
     "procurement": query_procurement,
     "fulfillment": query_fulfillment,
+    "expenses-roi": query_expenses_roi,
 }
 
 DEFAULT_REQUEST_BUDGET_SECONDS = 15.0

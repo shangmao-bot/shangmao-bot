@@ -541,6 +541,22 @@ _KEYWORD_RULES: tuple[tuple[tuple[str, ...], str, str, str, dict[str, Any], int]
         6,
     ),
     (
+        ("盈亏", "盘盈", "盘亏", "盘点", "库存调整", "移动流水"),
+        "fulfillment.inventory_moves",
+        "data_table",
+        "库存盈亏与移动流水明细",
+        {"limit": 20},
+        12,
+    ),
+    (
+        ("费用", "费销比", "回单", "银行入账", "报销"),
+        "expenses.fee_and_bank_summary",
+        "kpi_strip",
+        "ERP 费用与银行入账回单总览",
+        {},
+        12,
+    ),
+    (
         ("履约", "发货", "签收", "短缺", "出库", "配送", "漏斗"),
         "fulfillment.gap_funnel",
         "funnel_compare",

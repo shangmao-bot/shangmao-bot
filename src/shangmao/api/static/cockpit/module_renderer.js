@@ -183,7 +183,7 @@
     if (widgetRes.availability && widgetRes.availability.status === "partial") {
       const p2 = document.createElement("span");
       p2.className = "pill p-w";
-      p2.textContent = "部分口径待核";
+      p2.textContent = "部分数据已接入";
       metaWrap.appendChild(p2);
     } else if (widgetRes.availability && widgetRes.availability.status === "locked") {
       const p3 = document.createElement("span");
@@ -202,7 +202,13 @@
     card.appendChild(body);
 
     const hint = widgetRes.availability && widgetRes.availability.unlock_hint;
-    if (hint && widgetRes.payload && widgetRes.payload.kind !== "locked") {
+    if (
+      hint &&
+      widgetRes.availability &&
+      widgetRes.availability.status !== "ready" &&
+      widgetRes.payload &&
+      widgetRes.payload.kind !== "locked"
+    ) {
       const tip = document.createElement("div");
       tip.className = "card-foot";
       tip.textContent = String(hint);

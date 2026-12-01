@@ -56,7 +56,11 @@
       ].includes(ds.dataset_id)
     ) {
       params.limit = 15;
-    } else if (["stores.warning_list", "stores.reorder_overdue"].includes(ds.dataset_id)) {
+    } else if (
+      ["stores.warning_list", "stores.reorder_overdue", "fulfillment.inventory_moves"].includes(
+        ds.dataset_id
+      )
+    ) {
       params.limit = 20;
     } else if (ds.dataset_id === "products.pareto_abc") {
       params.limit = 15;
@@ -497,8 +501,10 @@
       }
     }
 
-    function renderBody() {
+    function renderBody(renderOpts) {
       if (!isBuilderActive()) return;
+      const opts = renderOpts || {};
+      const prevScrollTop = drawerBody.scrollTop || 0;
       disposeDrawerCharts(drawerBody);
       const root = el("div", "mb-root");
 
@@ -514,7 +520,7 @@
       btnAi.dataset.subtab = "ai";
       btnAi.addEventListener("click", () => {
         draftState.activeSubTab = "ai";
-        renderBody();
+        renderBody({ resetScroll: true });
       });
       tabs.appendChild(btnAi);
 
@@ -527,7 +533,7 @@
       btnCompose.dataset.subtab = "compose";
       btnCompose.addEventListener("click", () => {
         draftState.activeSubTab = "compose";
-        renderBody();
+        renderBody({ resetScroll: true });
       });
       tabs.appendChild(btnCompose);
 
@@ -540,7 +546,7 @@
       btnManage.dataset.subtab = "manage";
       btnManage.addEventListener("click", () => {
         draftState.activeSubTab = "manage";
-        renderBody();
+        renderBody({ resetScroll: true });
       });
       tabs.appendChild(btnManage);
       root.appendChild(tabs);
@@ -560,7 +566,7 @@
           applyCompiledSpecToDraft(draftState.pendingAiResult);
           draftState.statusMessage = "已应用 AI 方案并同步真实预览，请核对后上架。";
           draftState.statusTone = "ok";
-          renderBody();
+          renderBody({ scrollToPreview: true });
         });
         pBar.appendChild(applyBtn);
         root.appendChild(pBar);
@@ -588,6 +594,22 @@
         if (pvBox && R) {
           R.renderModuleEnvelope(pvBox, draftState.previewResult.envelope, { previewMode: true });
         }
+      }
+
+      if (opts.scrollToPreview && showPreview) {
+        const pvTarget = root.querySelector(".mb-preview-box") || root.querySelector("#mb-live-preview");
+        if (pvTarget && typeof pvTarget.scrollIntoView === "function") {
+          const doScroll = () => pvTarget.scrollIntoView({ behavior: "smooth", block: "start" });
+          if (typeof global.requestAnimationFrame === "function") {
+            global.requestAnimationFrame(doScroll);
+          } else {
+            doScroll();
+          }
+        }
+      } else if (opts.resetScroll) {
+        drawerBody.scrollTop = 0;
+      } else {
+        drawerBody.scrollTop = prevScrollTop;
       }
     }
 
@@ -919,10 +941,17 @@
       widHd.appendChild(el("h4", "mb-sec-hd", `2. 选择可信数据积木（${flatWidgets.length}/8）`));
       const addRow = el("div", "mb-add-row");
       const dsSel = document.createElement("select");
-      datasets.forEach((ds) => {
+      const usedDsIds = new Set(flatWidgets.map((entry) => entry.widget.dataset_id));
+      const orderedDatasets = [...datasets].sort((a, b) => Number(Boolean(b.ready)) - Number(Boolean(a.ready)));
+      let defaultSelectedDs = null;
+      orderedDatasets.forEach((ds) => {
         const o = document.createElement("option");
         o.value = ds.dataset_id;
-        o.textContent = `[${ds.category_group}] ${ds.title}${ds.ready ? "" : "（待补表）"}`;
+        o.textContent = `[${ds.category_group}] ${ds.title}${ds.ready ? "" : "（缺明细表，待补导）"}`;
+        if (!defaultSelectedDs && ds.ready && !usedDsIds.has(ds.dataset_id)) {
+          defaultSelectedDs = ds.dataset_id;
+          o.selected = true;
+        }
         dsSel.appendChild(o);
       });
       const btnAdd = el("button", "btn-ghost", "＋ 添加积木");
@@ -1084,7 +1113,7 @@
           draftState.statusMessage =
             res.readiness_warnings && res.readiness_warnings.length
               ? `预览完成（提示：${res.readiness_warnings.join("；")}）`
-              : "预览通过全部 6 道安全门禁，以下为真实数据效果：";
+              : "预览通过全部 6 道安全门禁，已自动定位至下方真实数据预览：";
           draftState.statusTone = "ok";
         } catch (err) {
           if (!isBuilderActive()) return;
@@ -1092,7 +1121,7 @@
           draftState.statusMessage = `编译预览未通过：${err.message || err}`;
           draftState.statusTone = "err";
         }
-        if (isBuilderActive()) renderBody();
+        if (isBuilderActive()) renderBody({ scrollToPreview: Boolean(draftState.previewResult) });
       });
       actBar.appendChild(btnPreview);
 
