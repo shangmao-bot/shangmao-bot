@@ -54,7 +54,7 @@ def test_zhoupu_v215_adjustments_3tier_assignments_and_v2_waterfall(
         ],
         [
             [
-                "C-01", "合成门店甲", "某老板", "13900001111", "合成地址1号",
+                "1884.0", "合成门店甲", "某老板", "13900001111", "合成地址1号",
                 "北区", "超市", "正常", "业务员甲",
             ]
         ],
@@ -130,9 +130,10 @@ def test_zhoupu_v215_adjustments_3tier_assignments_and_v2_waterfall(
     # 三档库存精准折算为 12 kg（不再落入 multiunit_pending）
     assert len(t["inventory_snapshots"]) == 1
     assert t["inventory_snapshots"][0]["on_hand"] == "12"
-    # 客户管辖表已提取，且未泄露手机号
+    # 客户管辖表已提取，且 Excel 浮点客户序号已规范化为纯文本、未泄露手机号
     assert len(t["assignments"]) == 1
     assert t["assignments"][0]["rep_user_id"] == "业务员甲"
+    assert all(not str(c.get("external_code", "")).endswith(".0") for c in t["customers"])
     assert "13900001111" not in str(t["customers"])
     assert "13900001111" not in str(t["assignments"])
     # 调差负金额行拆入 return_lines (amount_only, base_qty=0)，销售行零负单价

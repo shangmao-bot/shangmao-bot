@@ -3009,7 +3009,8 @@ def load_zhoupu_package(
             c_status = str(_pick_zp_opt(crec, ("门店状态", "状态")) or "").strip()
             if any(tok in c_status for tok in ("停用", "禁用", "删除", "作废")):
                 continue
-            c_code = str(_pick_zp_opt(crec, ("客户唯一序号", "客户编码")) or c_name).strip()
+            raw_c_code = str(_pick_zp_opt(crec, ("客户唯一序号", "客户编码")) or c_name).strip()
+            c_code = re.sub(r"^(\d+)\.0+$", r"\1", raw_c_code)
             customers.setdefault(
                 c_name,
                 {"external_code": c_code, "name": c_name, "customer_role": "terminal"},
