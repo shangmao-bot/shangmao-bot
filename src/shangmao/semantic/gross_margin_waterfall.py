@@ -1039,6 +1039,12 @@ def _load_period_buckets(
                 eff_cost = line_cost_d
             elif prod_cost_d is not None and prod_cost_d > 0:
                 eff_cost = prod_cost_d
+            elif base_qty == 0:
+                # 纯金额折让/调差行（基础物理数量为 0），无实物出库成本，COGS 确定为 0
+                eff_cost = Decimal("0")
+            elif line_cost_d is not None and line_cost_d == 0 and price == 0:
+                # 官表已显式核实 0 价且 0 成本（如 0 元包材/试用品），非缺成本行
+                eff_cost = Decimal("0")
 
             is_gift = bool(r["is_free_gift"])
             line_sales = Decimal("0") if is_gift else (qty * price)

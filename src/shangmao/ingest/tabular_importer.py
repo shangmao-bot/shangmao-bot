@@ -1510,6 +1510,40 @@ def _map_to_std(
             },
         )
         _record_non_reconciled("warehouses", int(getattr(res_w, "rowcount", 0) or 0) > 0)
+    for r in pkg.tables.get("assignments", []):
+        cid = _customer_id(session, t, r["customer_name"], cust_cache)
+        if cid is None:
+            raise ImportRejected(f"业务员归属引用了不存在的客户: {r['customer_name']}")
+        rep_uid = str(r["rep_user_id"]).strip()
+        pl_id = str(r.get("product_line_id") or "ALL").strip() or "ALL"
+        exists_a = session.scalar(
+            text(
+                "SELECT 1 FROM std_assignments"
+                " WHERE tenant_id = :t AND customer_id = :c"
+                "   AND product_line_id = :pl AND rep_user_id = :rep"
+                "   AND valid_to IS NULL LIMIT 1"
+            ),
+            {"t": t, "c": cid, "pl": pl_id, "rep": rep_uid},
+        )
+        if exists_a:
+            _record_non_reconciled("assignments", False)
+            continue
+        session.execute(
+            text(
+                "INSERT INTO std_assignments"
+                " (tenant_id, customer_id, product_line_id, rep_user_id, valid_from, valid_to)"
+                " VALUES (:t, :c, :pl, :rep, CAST(:vf AS date), CAST(:vt AS date))"
+            ),
+            {
+                "t": t,
+                "c": cid,
+                "pl": pl_id,
+                "rep": rep_uid,
+                "vf": str(r["valid_from"])[:10],
+                "vt": str(r["valid_to"])[:10] if r.get("valid_to") else None,
+            },
+        )
+        _record_non_reconciled("assignments", True)
 
     order_ids: dict[str, int] = {}
     order_dates: dict[str, str] = {}

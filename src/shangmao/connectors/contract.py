@@ -106,6 +106,7 @@ def evaluate_contract(
             or pkg.tables.get("ar_snapshots")
             or pkg.tables.get("purchase_orders")
             or pkg.tables.get("deliveries")
+            or pkg.tables.get("assignments")
             or pkg.extra_raw_docs
         )
     )
@@ -213,6 +214,7 @@ def evaluate_contract(
                 or row_counts.get("ar_snapshots", 0) > 0
                 or row_counts.get("purchase_orders", 0) > 0
                 or row_counts.get("deliveries", 0) > 0
+                or row_counts.get("assignments", 0) > 0
                 or len(pkg.extra_raw_docs) > 0
             ):
                 report_warnings.append(

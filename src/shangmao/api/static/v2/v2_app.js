@@ -929,14 +929,30 @@
     try {
       if ($("hd-home")) $("hd-home").href = withDemo("/");
       if ($("hd-cockpit")) $("hd-cockpit").href = withDemo("/cockpit");
-      setVal("wf-base", prevMonth());
-      setVal("wf-curr", currMonth());
-      setVal("va-period", currMonth());
-      setVal("roi-camp", currMonth());
-      setVal("roi-base", prevMonth());
-      setVal("inv2-period", currMonth());
-      setVal("sh-period", currMonth());
-      setVal("sb-period", currMonth());
+      let defaultCurr = currMonth();
+      let defaultBase = prevMonth();
+      try {
+        const boot = await get("/api/workbench/bootstrap");
+        const ms = (boot && boot.filters && Array.isArray(boot.filters.months))
+          ? boot.filters.months
+          : [];
+        if (ms.length >= 2) {
+          defaultCurr = ms[0];
+          defaultBase = ms[1];
+        } else if (ms.length === 1) {
+          defaultCurr = ms[0];
+        }
+      } catch (_e) {
+        // 保持自然月默认
+      }
+      setVal("wf-base", defaultBase);
+      setVal("wf-curr", defaultCurr);
+      setVal("va-period", defaultCurr);
+      setVal("roi-camp", defaultCurr);
+      setVal("roi-base", defaultBase);
+      setVal("inv2-period", defaultCurr);
+      setVal("sh-period", defaultCurr);
+      setVal("sb-period", defaultCurr);
       setVal("today-asof", todayIso());
       setVal("hf-asof", todayIso());
       setVal("rt-asof", todayIso());

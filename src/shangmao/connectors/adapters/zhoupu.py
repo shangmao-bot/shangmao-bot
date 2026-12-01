@@ -77,7 +77,15 @@ _DELIVERY_HEADER_SETS: tuple[tuple[str, ...], ...] = (
     ("出库单号", "源订单号", "订单类型", "状态"),
     ("出库单号", "源订单号", "仓库"),
 )
+_CUSTOMER_MASTER_HEADER_SETS: tuple[tuple[str, ...], ...] = (
+    ("客户名称", "专属员工"),
+    ("客户名称", "片区", "渠道"),
+)
 _QTY_WITH_UNIT_RE = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?)\s*([^\d\s,]+)?\s*$")
+_CONV_3TIER_RE = re.compile(
+    r"^\s*(\d+(?:\.\d+)?)\D+=\s*(\d+(?:\.\d+)?)\D+=\s*(\d+(?:\.\d+)?)\D*\s*$"
+)
+_REP_SPLIT_RE = re.compile(r"[,，、;/；\s]+")
 _SINGLE_ISO_DATE_RE = re.compile(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})")
 _VOIDED_RETURN_STATUSES: frozenset[str] = frozenset(
     {"已作废", "已取消", "已驳回", "已拒绝", "已关闭", "已撤销", "作废", "取消", "驳回"}
@@ -409,6 +417,21 @@ def _record_empty_tail_notice(
     )
 
 
+def _parse_zhoupu_3tier_conv(raw: str | None) -> tuple[Decimal | None, Decimal | None]:
+    """解析舟谱三档等式换算（如 '1件=20袋=5kg' -> (big_factor=5, mid_factor=0.25)）。"""
+    if raw is None:
+        return None, None
+    m = _CONV_3TIER_RE.fullmatch(str(raw).strip())
+    if not m:
+        return None, None
+    a, b_a = parse_optional_decimal(m.group(1))
+    b, b_b = parse_optional_decimal(m.group(2))
+    c, b_c = parse_optional_decimal(m.group(3))
+    if b_a or b_b or b_c or a is None or b is None or c is None or a <= 0 or b <= 0 or c <= 0:
+        return None, None
+    return c / a, c / b
+
+
 def _parse_zhoupu_conv_factor(raw: str | None) -> Decimal | None:
     """解析舟谱商品档案换算值（纯正数或 '1箱=12瓶' 明确等式），无法确定返回 None。"""
     if raw is None:
@@ -590,12 +613,19 @@ def load_zhoupu_package(
         ("*采购订货明细*.csv", "*采购订货明细*.xlsx", "*采购明细*.csv", "*采购明细*.xlsx"),
     )
     delivery_tab_files = collect_unique_files(source_dir, ("*出库单*.csv", "*出库单*.xlsx"))
+    customer_master_files = collect_unique_files(
+        source_dir, ("*客户档案*.csv", "*客户档案*.xlsx")
+    )
 
     has_sales_files = bool(sales_json_files or sales_tab_files)
     has_stock_files = bool(stock_json_files or stock_tab_files)
     has_standalone_returns = bool(return_json_files or return_tab_files)
     has_extra_tables = bool(
-        ar_tab_files or po_tab_files or expiry_tab_files or delivery_tab_files
+        ar_tab_files
+        or po_tab_files
+        or expiry_tab_files
+        or delivery_tab_files
+        or customer_master_files
     )
 
     if (
@@ -628,6 +658,7 @@ def load_zhoupu_package(
     return_lines: list[dict[str, Any]] = []
     inventory_snapshots: list[dict[str, Any]] = []
     ar_snapshots: list[dict[str, Any]] = []
+    assignments: list[dict[str, Any]] = []
     purchase_orders: dict[str, dict[str, Any]] = {}
     purchase_order_lines: list[dict[str, Any]] = []
     extra_raw_docs: list[tuple[str, dict[str, Any]]] = []
@@ -660,11 +691,15 @@ def load_zhoupu_package(
             s_code = str(prec.get("小单位条码") or "").strip()
             b_code = str(prec.get("大单位条码") or "").strip()
             big_f_dec = _parse_zhoupu_conv_factor(_pick_zp_opt(prec, ("大单位换算",)))
-            mid_f_dec = _parse_zhoupu_conv_factor(_pick_zp_opt(prec, ("单位换算",)))
+            raw_unit_conv = _pick_zp_opt(prec, ("单位换算",))
+            t3_big, t3_mid = _parse_zhoupu_3tier_conv(raw_unit_conv)
+            mid_f_dec = t3_mid if t3_mid is not None else _parse_zhoupu_conv_factor(raw_unit_conv)
+            if big_f_dec is None and t3_big is not None:
+                big_f_dec = t3_big
             small_unit = str(prec.get("小单位") or "").strip()
             big_unit = str(prec.get("大单位") or "").strip()
             has_big_unit = bool(big_unit)
-            has_mid_unit = bool(str(prec.get("中单位") or "").strip())
+            has_mid_unit = bool(str(prec.get("中单位") or "").strip()) or (t3_mid is not None)
             if big_f_dec is None and mid_f_dec is not None and has_big_unit and not has_mid_unit:
                 big_f_dec = mid_f_dec
             # 从《商品档案》提取基础单位参考进价（仅作库存实物成本缺失时的兜底）
@@ -1290,16 +1325,22 @@ def load_zhoupu_package(
     control_sales_valid = True
     control_return_amt = Decimal(0)
 
-    # 若品牌销售明细官表自身包含「常规退货」等退货业务属性行（负结算金额），
-    # 表明该表内置完整已结算销退明细，可将退货属性行拆分入 std_returns/std_return_lines
+    # 若品牌销售明细官表自身包含「常规退货」等退货业务属性行或 TD/TH/THJS 退货结算单负金额行，
+    # 表明该表内置完整已结算销退明细，可将退货/换货退回行拆分入 std_returns/std_return_lines
     # 并认定该文件覆盖全部所含业务日的退货核查。
     files_with_inline_attr_returns: set[str] = set()
     for _e in parsed_sales:
         _sa: Decimal | None = _e["settle_amt_dec"]
         _ba = str(_e.get("business_attr") or "")
+        _dn = str(_e.get("doc_no") or "").upper()
+        _sn = str(_e.get("settlement_no") or "").upper()
         if (
             not bool(_e["is_pending"])
-            and "退货" in _ba
+            and (
+                "退货" in _ba
+                or _dn.startswith(("TD", "TH"))
+                or _sn.startswith(("THJS", "TDJS"))
+            )
             and not bool(_e["settle_amt_bad"])
             and _sa is not None
             and _sa < Decimal(0)
@@ -1428,22 +1469,42 @@ def load_zhoupu_package(
         else:
             cur_line_no = str(order_line_seq[doc_no])
 
-        # 舟谱《品牌销售明细》内置「常规退货」等退货业务属性行（负结算金额）：
-        # 原生拆入 std_returns + std_return_lines（正退货额），避免当成负单价销售污染毛利与净销。
+        # 舟谱《品牌销售明细》内置「常规退货」/「换货退回（TD/THJS）」退单行，
+        # 以及带数量的负金额调差行：原生拆入 std_returns/std_return_lines，防负单价锁瀑布。
+        doc_no_upper = doc_no.upper()
+        settle_no_upper = settlement_no.upper()
+        is_return_doc_marker = (
+            "退货" in b_attr
+            or doc_no_upper.startswith(("TD", "TH"))
+            or settle_no_upper.startswith(("THJS", "TDJS"))
+        )
+        is_inline_credit_adj = (
+            not is_pending
+            and p_conf_qty is not None
+            and any(tok in b_attr for tok in _PURE_AMOUNT_ATTR_TOKENS)
+            and not p_settle_amt_bad
+            and p_settle_amt is not None
+            and p_settle_amt < Decimal(0)
+        )
         is_inline_attr_return = (
             fname in files_with_inline_attr_returns
             and not is_pending
-            and "退货" in b_attr
+            and is_return_doc_marker
             and not p_settle_amt_bad
             and not p_conf_qty_bad
             and not p_unit_price_bad
             and p_settle_amt is not None
             and p_settle_amt <= Decimal(0)
         )
-        if is_inline_attr_return and p_settle_amt is not None:
+        if (is_inline_attr_return or is_inline_credit_adj) and p_settle_amt is not None:
             abs_amt = abs(p_settle_amt)
             abs_qty = abs(p_conf_qty) if p_conf_qty is not None else None
-            if abs_qty is not None and abs_qty > Decimal(0) and p_unit_price is not None:
+            if (
+                not is_inline_credit_adj
+                and abs_qty is not None
+                and abs_qty > Decimal(0)
+                and p_unit_price is not None
+            ):
                 abs_price = abs(p_unit_price)
                 price_cents_q = (abs_price * Decimal(100)).quantize(
                     Decimal("1"), rounding=ROUND_HALF_UP
@@ -1664,8 +1725,7 @@ def load_zhoupu_package(
                         eff_trade_price = _fmt_price_preserve(p_unit_price)
                     matched_unit_cost_str: str | None = None
                     if (
-                        not is_gift_line
-                        and p_conf_qty > Decimal(0)
+                        p_conf_qty > Decimal(0)
                         and settlement_no
                         and (settle_cost_exact or settle_cost_doc_prod)
                     ):
@@ -2916,17 +2976,87 @@ def load_zhoupu_package(
             }
         )
 
+    # 客户档案（仅提取业务字段，严禁读取/留存老板姓名、电话、详细地址等个人隐私）-> std_assignments
+    seen_assign_keys: set[tuple[str, str]] = set()
+    assign_valid_from_default = (
+        min(confirmed_dates)
+        if confirmed_dates
+        else datetime.now(timezone.utc).date().isoformat()
+    )
+    for cmf in customer_master_files:
+        cm_res = load_tabular_with_meta(
+            cmf, expected_header_sets=_CUSTOMER_MASTER_HEADER_SETS, file_role="舟谱客户档案"
+        )
+        if cm_res.blocking_error:
+            warnings.append(
+                f"客户档案 {cmf.name} 未能识别表头，已忽略片区管辖补全：{cm_res.blocking_error}"
+            )
+            continue
+        files_read_meta.append(
+            _file_entry_meta(
+                cm_res,
+                grain="customer_master",
+                key_columns=["客户名称", "片区", "渠道", "专属员工"],
+            )
+        )
+        _record_empty_tail_notice(
+            cm_res, role="客户档案", warnings=warnings, diagnostics=diagnostics
+        )
+        for crec in cm_res.records:
+            c_name = str(_pick_zp_opt(crec, ("客户名称", "客户")) or "").strip()
+            if not c_name:
+                continue
+            c_status = str(_pick_zp_opt(crec, ("门店状态", "状态")) or "").strip()
+            if any(tok in c_status for tok in ("停用", "禁用", "删除", "作废")):
+                continue
+            c_code = str(_pick_zp_opt(crec, ("客户唯一序号", "客户编码")) or c_name).strip()
+            customers.setdefault(
+                c_name,
+                {"external_code": c_code, "name": c_name, "customer_role": "terminal"},
+            )
+            raw_reps = str(_pick_zp_opt(crec, ("专属员工", "专属业务员", "业务员")) or "").strip()
+            if not raw_reps:
+                continue
+            for rep_tok in _REP_SPLIT_RE.split(raw_reps):
+                rep = rep_tok.strip()
+                if not rep or rep in ("无", "-", "—"):
+                    continue
+                ak = (c_name, rep)
+                if ak in seen_assign_keys:
+                    continue
+                seen_assign_keys.add(ak)
+                assignments.append(
+                    {
+                        "customer_name": c_name,
+                        "rep_user_id": rep,
+                        "product_line_id": "ALL",
+                        "valid_from": assign_valid_from_default,
+                    }
+                )
+    if assignments:
+        diagnostics.append(
+            {
+                "source": "客户档案（专属员工管辖）",
+                "status": "ok",
+                "detail": (
+                    f"读取 {len(assignments)} 条门店-专属业务员管辖归属"
+                    "（已自动忽略手机号/地址等个人隐私列）"
+                ),
+            }
+        )
+
     if (
         not sales_orders
         and not inventory_snapshots
         and not ar_snapshots
         and not purchase_orders
+        and not assignments
         and not extra_raw_docs
         and not returns_hdr
     ):
         return AdapterResult(
             package=None,
-            pre_errors=["舟谱本次未读取到有效销售、库存、退单、应收或采购数据"],
+            pre_errors=["舟谱本次未读取到有效销售、库存、退单、应收、采购或管辖数据"],
             source_diagnostics=diagnostics,
         )
 
@@ -2998,6 +3128,24 @@ def load_zhoupu_package(
                     "reason": "品牌销售明细未含退货列且未导出对应日访销退单",
                 }
             )
+        if bd in confirmed_dates and bd not in ambiguous_dates:
+            coverage.append(
+                {
+                    "domain": "sales_lines",
+                    "business_date": bd,
+                    "status": "complete",
+                    "reason": "该业务日已导入官方确认销售商品明细行",
+                }
+            )
+            if sales_cost_rows_loaded > 0:
+                coverage.append(
+                    {
+                        "domain": "cost",
+                        "business_date": bd,
+                        "status": "complete",
+                        "reason": "该业务日已按官方《销售结算明细表》补齐逐行记账成本",
+                    }
+                )
 
     expected_dates: list[str] = []
     for d in source_meta.get("expected_dates") or []:
@@ -3008,6 +3156,8 @@ def load_zhoupu_package(
     tables: dict[str, list[dict[str, Any]]] = {}
     if customers:
         tables["customers"] = list(customers.values())
+    if assignments:
+        tables["assignments"] = assignments
     if products:
         tables["products"] = list(products.values())
     if warehouses:
@@ -3090,6 +3240,7 @@ def load_zhoupu_package(
             "return_lines": len(return_lines),
             "inventory_snapshots": len(inventory_snapshots),
             "ar_snapshots": len(ar_snapshots),
+            "assignments": len(assignments),
             "purchase_orders": len(purchase_orders),
             "purchase_order_lines": len(purchase_order_lines),
             "sales_cost_matched_lines": sales_cost_matched_lines,

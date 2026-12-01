@@ -16,6 +16,7 @@ from typing import Any
 # 允许进包的表与必需列（其余列原样保留进 raw_documents.payload）
 REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
     "customers": ("external_code", "name", "customer_role"),
+    "assignments": ("customer_name", "rep_user_id", "valid_from"),
     "products": ("sku", "name", "base_category"),
     "warehouses": ("name", "warehouse_type"),
     "sales_orders": ("doc_no", "business_date", "customer_name"),
