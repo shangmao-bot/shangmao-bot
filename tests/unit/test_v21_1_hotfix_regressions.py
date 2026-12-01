@@ -124,13 +124,18 @@ def test_zhoupu_multiunit_footer_and_blank_qty_and_privacy_redaction(tmp_path: P
     assert bd["ambiguous_pending_rows"] == 0
     assert bd["missing_price_or_qty_rows"] == 0
     assert bd["pure_amount_sales_lines"] == 2
-    assert res_ok.reconciliation_receipt["source_totals"]["control_sales_amount_yuan"] == "146.50"
-    sql_cents = sum(
+    assert res_ok.reconciliation_receipt["source_totals"]["control_sales_amount_yuan"] == "176.50"
+    assert res_ok.reconciliation_receipt["source_totals"]["control_return_amount_yuan"] == "30.00"
+    sales_cents = sum(
         parse_qty(ln["trade_qty"], "q") * Decimal(parse_cents(ln["trade_unit_price"], "p"))
         for ln in res_ok.package.tables["sales_order_lines"]
         if not ln.get("is_free_gift")
     )
-    assert sql_cents == Decimal(14650)
+    ret_cents = sum(
+        parse_qty(ln["trade_qty"], "q") * Decimal(parse_cents(ln["trade_unit_price"], "p"))
+        for ln in res_ok.package.tables["return_lines"]
+    )
+    assert sales_cents - ret_cents == Decimal(14650)
     assert any("尾行结算金额已精确核平" in w for w in res_ok.warnings)
     assert any("缺少结算数量" in w for w in res_ok.warnings)
 

@@ -609,6 +609,7 @@ def query_procurement(
     sku_chart_rows: list[dict[str, Any]] = []
     inv_val: int | None = None
     miss_cost_skus: int | None = None
+    stock_chart_uses_qty = not can_cost
 
     if has_snap:
         sh = stock_health_alerts(session, viewer.tenant_id, filters.as_of_date)
@@ -684,6 +685,11 @@ def query_procurement(
                                    SUM(CASE WHEN p.unit_cost_cents IS NULL AND l.on_hand <> 0
                                             THEN 1 ELSE 0 END),
                                    0
+                               ),
+                               COALESCE(
+                                   SUM(CASE WHEN p.unit_cost_cents IS NOT NULL AND l.on_hand <> 0
+                                            THEN 1 ELSE 0 END),
+                                   0
                                )
                         FROM latest l
                         JOIN std_warehouses w ON w.warehouse_id = l.warehouse_id
@@ -700,10 +706,26 @@ def query_procurement(
                         "sku": filters.sku,
                     },
                 ).one()
-                inv_val = int(iv_row[0] or 0)
                 miss_cost_skus = int(iv_row[1] or 0)
+                covered_cost_skus = int(iv_row[2] or 0)
+                inv_val = None if (covered_cost_skus == 0 and miss_cost_skus > 0) else int(
+                    iv_row[0] or 0
+                )
             else:
-                inv_val, miss_cost_skus = inventory_value_cents(session, viewer.tenant_id)
+                raw_inv_val, miss_cost_skus = inventory_value_cents(session, viewer.tenant_id)
+                covered_cost_skus = sum(
+                    1
+                    for it in filtered_items
+                    if cost_map.get(str(it["sku"])) is not None
+                    and it.get("on_hand") is not None
+                    and Decimal(str(it["on_hand"])) != 0
+                )
+                inv_val = (
+                    None
+                    if (covered_cost_skus == 0 and miss_cost_skus > 0)
+                    else raw_inv_val
+                )
+            stock_chart_uses_qty = inv_val is None
             for it in filtered_items[:20]:
                 uc = cost_map.get(str(it["sku"]))
                 val_c = (
@@ -712,15 +734,25 @@ def query_procurement(
                     else None
                 )
                 it["stock_value_cents"] = val_c
+                bar_val: Any = (
+                    (
+                        float(Decimal(str(it["available"])))
+                        if it["available"] is not None
+                        else None
+                    )
+                    if stock_chart_uses_qty
+                    else val_c
+                )
                 sku_chart_rows.append(
                     {
                         "label": str(it["sku"]),
                         "display_label": str(it["product_name"]),
-                        "barValue": val_c,
+                        "barValue": bar_val,
                         "lineValue": it["days_of_supply"],
                     }
                 )
         else:
+            stock_chart_uses_qty = True
             for it in filtered_items[:20]:
                 sku_chart_rows.append(
                     {
@@ -852,6 +884,7 @@ def query_procurement(
         "po_count": total_po_count,
         "supplier_count": total_supplier_count,
         "cost_visible": can_cost,
+        "stock_chart_uses_qty": stock_chart_uses_qty,
     }
     if can_cost:
         kpi["inventory_value_cents"] = inv_val

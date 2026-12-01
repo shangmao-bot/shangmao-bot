@@ -527,9 +527,9 @@
       if (k.gross_profit_one_cents == null) {
         kpiItems.push({
           label: "毛利一",
-          value: "毛利待核",
-          sub: (k.missing_cost_rows || 0) > 0 ? `全部 ${k.missing_cost_rows} 行缺进价成本` : "暂无已确认销售行",
-          stripe: "y",
+          value: "未接入",
+          sub: (k.missing_cost_rows || 0) > 0 ? "待补商品进价" : "暂无销售行",
+          stripe: "n",
         });
       } else {
         kpiItems.push({
@@ -568,7 +568,6 @@
     frag.appendChild(
       UI().makeCard("", {
         bodyNode: buildOverviewHealthList(d, ctx),
-        footText: "每张体检卡均由已核对账目实时汇总生成，缺依据处明确标「待核 / 待接入」，绝不估算。",
       }).card,
     );
 
@@ -1784,11 +1783,11 @@
         costVisible
           ? {
               label: "最新库存估值",
-              value: k.inventory_value_cents != null ? UI().fmtYuan(k.inventory_value_cents) : "待核",
-              sub: `缺进价商品 ${k.missing_cost_skus || 0} 个`,
-              stripe: "y",
+              value: k.inventory_value_cents != null ? UI().fmtYuan(k.inventory_value_cents) : "未接入",
+              sub: k.inventory_value_cents != null ? (k.missing_cost_skus ? `另有 ${k.missing_cost_skus} 品缺进价` : "成本齐全") : "待补商品进价",
+              stripe: k.inventory_value_cents != null ? "b" : "n",
             }
-          : { label: "库存估值", value: "已脱敏", sub: "当前岗位不展示进价估值", stripe: "n" },
+          : { label: "库存估值", value: "已脱敏", sub: "当前岗位不展示进价", stripe: "n" },
         {
           label: "采购订单 / 供应商",
           value: `${k.po_count || 0} 单`,
@@ -1796,11 +1795,11 @@
           stripe: "b",
         },
         costVisible && b.po_ready
-          ? { label: "期间采购金额", value: UI().fmtYuan(k.total_po_amount_cents), sub: "按采购订单成交价汇总", stripe: "b" }
+          ? { label: "期间采购金额", value: UI().fmtYuan(k.total_po_amount_cents), sub: "按采购订单汇总", stripe: "b" }
           : {
               label: "采购金额",
-              value: b.po_ready ? "已脱敏" : "待开通",
-              sub: b.po_ready ? "当前岗位不展示进价" : "导入采购订单后开通",
+              value: b.po_ready ? "已脱敏" : "未接入",
+              sub: b.po_ready ? "当前岗位不展示进价" : "待补采购订单",
               stripe: "n",
             },
       ]),
@@ -1810,9 +1809,10 @@
     frag.appendChild(UI().makeCard("仓库可用库存分布", { bodyNode: whHost }).card);
 
     const dosHost = UI().el("div", "m-chart-box");
+    const useQtyChart = Boolean(k.stock_chart_uses_qty || !costVisible || k.inventory_value_cents == null);
     frag.appendChild(
       UI().makeCard("重点商品库存与可售天数", {
-        sub: costVisible ? "柱=库存估值 · 线=可售天数" : "柱=可售数量 · 线=可售天数",
+        sub: useQtyChart ? "柱=可售数量 · 线=可售天数" : "柱=库存估值 · 线=可售天数",
         bodyNode: dosHost,
       }).card,
     );
@@ -1910,11 +1910,11 @@
           lineValue: r.lineValue,
         };
       }),
-      barName: costVisible ? "库存估值" : "可售数量",
+      barName: useQtyChart ? "可售数量" : "库存估值",
       lineName: "可售天数",
       lineUnit: "天",
-      formatBar: costVisible ? UI().fmtYuan : (v) => String(v),
-      barShort: costVisible ? (v) => UI().fmtShortYuan(v) : (v) => String(Math.round(Number(v))),
+      formatBar: useQtyChart ? (v) => String(v) : UI().fmtYuan,
+      barShort: useQtyChart ? (v) => String(Math.round(Number(v))) : (v) => UI().fmtShortYuan(v),
     });
   }
 

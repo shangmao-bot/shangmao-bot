@@ -241,17 +241,30 @@ class GrossMarginWaterfallReport:
     def to_internal_payload(self) -> dict[str, Any]:
         """内部财务/老板端全量字典；严禁直接发往 LLM，出网必须走 to_llm_safe_payload。"""
         miss = self.excluded_missing_cost_disclosure
+        # 锁定且无任何已核成本销售额时，金额字段输出 None 而非 0 占位（严守 NULL ≠ 0）
+        hide_zero_placeholders = (
+            not self.computable
+            and self.baseline_sales_cents == 0
+            and self.current_sales_cents == 0
+            and (miss.missing_cost_line_count > 0 or self.invalid_line_count > 0)
+        )
         return {
             "split_dimension": self.split_dimension,
             "baseline_period": self.baseline_period,
             "current_period": self.current_period,
             "computable": self.computable,
             "status": self.status,
-            "baseline_sales_cents": self.baseline_sales_cents,
-            "current_sales_cents": self.current_sales_cents,
-            "baseline_gross_margin_cents": self.baseline_gross_margin_cents,
-            "current_gross_margin_cents": self.current_gross_margin_cents,
-            "delta_gross_margin_cents": self.delta_gross_margin_cents,
+            "baseline_sales_cents": None if hide_zero_placeholders else self.baseline_sales_cents,
+            "current_sales_cents": None if hide_zero_placeholders else self.current_sales_cents,
+            "baseline_gross_margin_cents": (
+                None if hide_zero_placeholders else self.baseline_gross_margin_cents
+            ),
+            "current_gross_margin_cents": (
+                None if hide_zero_placeholders else self.current_gross_margin_cents
+            ),
+            "delta_gross_margin_cents": (
+                None if hide_zero_placeholders else self.delta_gross_margin_cents
+            ),
             "baseline_margin_rate": (
                 str(self.baseline_margin_rate) if self.baseline_margin_rate is not None else None
             ),
@@ -261,7 +274,9 @@ class GrossMarginWaterfallReport:
             "scale_effect_cents": self.scale_effect_cents,
             "mix_effect_cents": self.mix_effect_cents,
             "margin_rate_effect_cents": self.margin_rate_effect_cents,
-            "rounding_adjustment_cents": self.rounding_adjustment_cents,
+            "rounding_adjustment_cents": (
+                None if hide_zero_placeholders else self.rounding_adjustment_cents
+            ),
             "cross_period_reversal_count": self.cross_period_reversal_count,
             "cross_period_reversal_cents": self.cross_period_reversal_cents,
             "unlinked_reversal_count": self.unlinked_reversal_count,

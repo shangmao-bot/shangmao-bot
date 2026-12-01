@@ -90,10 +90,12 @@ def return_coverage_for_period(
                 "reasons": [],
                 "note": "",
             }
-        note = (
-            f"以下业务日尚未核验售后/退货覆盖（未登记退货覆盖证明）：{', '.join(sales_dates)}，"
-            "销退金额、净销售额与销退率待核"
+        span_sales = (
+            f"{sales_dates[0]}~{sales_dates[-1]}（共 {len(sales_dates)} 天）"
+            if len(sales_dates) > 3
+            else "、".join(sales_dates)
         )
+        note = f"未接入售后/退货表（{span_sales}），销退与净销待核"
         return {
             "complete": False,
             "status": "unverified",
@@ -130,11 +132,13 @@ def return_coverage_for_period(
             if covered_dates
             else ("unverified" if (not rows and unverified_sales_dates) else "missing")
         )
-        reason_tail = f"（{reasons[0]}）" if reasons else ""
-        note = (
-            f"以下业务日缺少售后/退货资料覆盖：{', '.join(missing_dates)}，"
-            f"销退金额、净销售额与销退率待核{reason_tail}"
+        span_miss = (
+            f"{missing_dates[0]}~{missing_dates[-1]}（共 {len(missing_dates)} 天）"
+            if len(missing_dates) > 3
+            else ", ".join(missing_dates)
         )
+        reason_tail = f"（{reasons[0]}）" if reasons else ""
+        note = f"缺少售后/退货覆盖（{span_miss}），销退与净销待核{reason_tail}"
         return {
             "complete": False,
             "status": status,

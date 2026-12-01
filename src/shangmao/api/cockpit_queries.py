@@ -2301,43 +2301,51 @@ def query_overview(
     gs_c = int(kpi.get("gross_sales_cents") or 0)
     if ns_c is None:
         if kpi.get("return_coverage_status") == "unallocated_header_returns":
-            ret_reason_str = (
-                kpi.get("return_coverage_note")
-                or "存在无 SKU 单头退单，当前筛选下销退与净销待核"
-            )
+            ret_reason_str = "存在未拆分单头退单"
         else:
-            miss_dates_str = "、".join(kpi.get("return_coverage_missing_dates") or []) or "当前期间"
-            ret_reason_str = f"缺 {miss_dates_str} 售后资料覆盖"
+            miss_list = list(kpi.get("return_coverage_missing_dates") or [])
+            if len(miss_list) > 3:
+                miss_dates_str = f"{miss_list[0]}~{miss_list[-1]} 共 {len(miss_list)} 天"
+            elif miss_list:
+                miss_dates_str = "、".join(miss_list)
+            else:
+                miss_dates_str = "当前期间"
+            ret_reason_str = f"未接售后表 {miss_dates_str}"
         verdict = (
-            f"期间 {filters.period_start} 至 {filters.period_end}："
-            f"退前销售额 {gs_c / 100:.2f} 元，"
-            f"销退与净销售额待核（{ret_reason_str}），"
-            f"有效订单 {kpi['valid_order_count']} 单，活跃终端 {kpi['active_store_count']} 家，"
-            f"终端铺货率 {dist_pct_str}%（动销 {kpi['active_sku_count']} 品）。"
+            f"{filters.period_start}~{filters.period_end}："
+            f"退前销售 {gs_c / 100:,.2f} 元（净销待核：{ret_reason_str}），"
+            f"{kpi['valid_order_count']} 单 · {kpi['active_store_count']} 店 · "
+            f"铺货率 {dist_pct_str}%（{kpi['active_sku_count']} 品动销）。"
         )
     else:
+        ret_c = int(kpi.get("returns_cents") or 0)
+        ret_rate = kpi.get("return_rate_pct")
+        ret_bit = (
+            f"（销退 {ret_c / 100:,.2f} 元 / {ret_rate:.1f}%）"
+            if (ret_c > 0 and ret_rate is not None)
+            else ""
+        )
         verdict = (
-            f"期间 {filters.period_start} 至 {filters.period_end}："
-            f"净销售额 {int(ns_c) / 100:.2f} 元，"
-            f"有效订单 {kpi['valid_order_count']} 单，活跃终端 {kpi['active_store_count']} 家，"
-            f"终端铺货率 {dist_pct_str}%（动销 {kpi['active_sku_count']} 品）。"
+            f"{filters.period_start}~{filters.period_end}："
+            f"净销售 {int(ns_c) / 100:,.2f} 元{ret_bit}，"
+            f"{kpi['valid_order_count']} 单 · {kpi['active_store_count']} 店 · "
+            f"铺货率 {dist_pct_str}%（{kpi['active_sku_count']} 品动销）。"
         )
     if int(kpi.get("pending_confirmation_order_count") or 0) > 0:
         pend_y = int(kpi.get("pending_confirmation_amount_cents") or 0) / 100
-        verdict += f" 待财务确认要货 {pend_y:.2f} 元已单列。"
+        verdict += f" 另待确认要货 {pend_y:,.2f} 元。"
     if can_cost and "gross_profit_one_cents" in kpi:
         gp1_out = kpi["gross_profit_one_cents"]
         cov_status = kpi.get("cost_coverage_status")
         if gp1_out is None:
-            verdict += f" 毛利待核（全部 {kpi.get('missing_cost_rows', 0)} 行销售缺成本）。"
+            verdict += " 毛利待核（未接商品进价）。"
         elif cov_status == "partial":
             verdict += (
-                f" 已核部分毛利一 {gp1_out / 100:.2f} 元"
-                f"（覆盖 {kpi.get('covered_cost_rows', 0)}/{kpi.get('total_cost_rows', 0)} 行，"
-                f"缺成本 {kpi.get('missing_cost_rows', 0)} 行）。"
+                f" 已核部分毛利一 {gp1_out / 100:,.2f} 元"
+                f"（覆盖 {kpi.get('covered_cost_rows', 0)}/{kpi.get('total_cost_rows', 0)} 行）。"
             )
         else:
-            verdict += f" 已核毛利一 {gp1_out / 100:.2f} 元。"
+            verdict += f" 已核毛利一 {gp1_out / 100:,.2f} 元。"
 
     return TabEnvelope(
         tab="overview",

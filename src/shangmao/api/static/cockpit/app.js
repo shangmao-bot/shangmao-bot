@@ -315,24 +315,12 @@
     });
     const rawDims = (av && av.missing_dimensions) || [];
     const bizDims = rawDims.map((d) => BIZ_DIM_LABELS[d] || d);
-    const needParts = [];
-    if (bizTables.length) {
-      needParts.push(`需补充报表：${bizTables.map((x) => `<code>${esc(x)}</code>`).join(" · ")}`);
-    }
-    if (bizDims.length) {
-      needParts.push(`需补充维度：${bizDims.map((x) => `<code>${esc(x)}</code>`).join(" · ")}`);
-    }
-    const hintText = hints.length
-      ? `导出准备：${hints.slice(0, 3).join("；")}。`
-      : bizSanitizeText((av && av.unlock_hint) || "补充对应业务报表导入后自动开通。");
+    const needStr = [...bizTables, ...bizDims].slice(0, 3).join("、");
     return `
       <div class="miss-box">
-        <h4>⚪ 暂未开通 · ${esc(title)}</h4>
-        ${needParts.length ? `<p>${needParts.join(" ｜ ")}</p>` : ""}
-        <p style="margin-top:4px">${esc(hintText)}</p>
-        <div class="wb-inline-bar">
-          <span class="sub">导入路径：本页不直接上传文件，请把导出的表格交给你们自己的 <b>WorkBuddy</b> 按规范校验入库。</span>
-          <button type="button" class="btn-ghost btn-sm" data-wb-open-guide="1" data-wb-title="${esc(title)}" data-wb-tables="${esc(rawTables.join(","))}">📋 查看 WorkBuddy 开通路径与指令</button>
+        <div class="wb-inline-bar" style="margin-top:0">
+          <span><b>未接入 · ${esc(title)}</b>${needStr ? ` <span class="sub">（缺 ${esc(needStr)}）</span>` : ""}</span>
+          <button type="button" class="btn-ghost btn-sm" data-wb-open-guide="1" data-wb-title="${esc(title)}" data-wb-tables="${esc(rawTables.join(","))}">如何接入</button>
         </div>
       </div>
     `;
@@ -875,22 +863,22 @@
       const gpMargin = gpReady ? Number(k.gross_margin_one_pct) : null;
       cards.push({
         tab: "finance",
-        name: "毛利与成本核对",
+        name: "毛利与成本",
         badge: gpReady
           ? { text: gpMargin >= 20 ? "毛利良好" : gpMargin >= 12 ? "毛利稳健" : gpMargin >= 0 ? "毛利偏薄" : "毛利倒挂", cls: gpMargin >= 20 ? "p-g" : gpMargin >= 12 ? "p-b" : gpMargin >= 0 ? "p-o" : "p-r" }
-          : { text: totCost > 0 ? "缺成本待核" : "暂无销售行", cls: "p-y" },
+          : { text: covCost > 0 ? "部分覆盖" : "未接进价", cls: "p-n" },
         valueText: gpReady
           ? `${gpMargin.toFixed(1)}%`
-          : covPct != null
+          : covPct != null && covCost > 0
             ? `${covPct.toFixed(1)}%`
-            : "待核",
+            : "未接入",
         pct: gpReady ? Math.min(100, Math.max(6, (Math.max(0, gpMargin) / 40) * 100)) : covPct != null ? covPct : 0,
-        color: gpReady ? marginColor(gpMargin) : covPct != null && covPct > 0 ? scoreColor(covPct) : "#94a3b8",
+        color: gpReady ? marginColor(gpMargin) : covPct != null && covCost > 0 ? scoreColor(covPct) : "#94a3b8",
         rule: gpReady
-          ? `已核毛利率（快消参考标尺 0~40%）· 成本核对 ${covCost}/${totCost} 行`
-          : totCost > 0
-            ? `成本已核对 ${covCost}/${totCost} 行 · 补齐商品进价解锁毛利`
-            : "暂无已确认销售明细，成本与毛利待核",
+          ? `成本覆盖 ${covCost}/${totCost} 行`
+          : covCost > 0
+            ? `成本覆盖 ${covCost}/${totCost} 行`
+            : "导入商品进价后解锁",
       });
     }
 
@@ -928,7 +916,7 @@
         <div class="nd ${st}" data-goto="${esc(target)}">
           <div class="a"><span>${esc(stageName)}</span>${badge}</div>
           <div class="b">${esc(m.title)}</div>
-          <div class="c">${st === "ready" ? "数据齐全，可直接查看与查原单" : st === "partial" ? "已有核心指标，补齐台账后更完整" : "导出对应 ERP 报表后自动开通"}</div>
+          <div class="c">${st === "ready" ? "已就绪" : st === "partial" ? "核心可用" : "补报表开通"}</div>
         </div>
       `;
     }).join("")}</div>`;
@@ -1009,14 +997,12 @@
     ];
     if (k.gross_profit_one_cents !== undefined) {
       if (k.gross_profit_one_cents == null) {
-        const gpSub = (k.missing_cost_rows || 0) > 0
-          ? `全部 ${k.missing_cost_rows} 行销售缺成本 · 毛利率待核`
-          : "暂无已确认销售行 · 毛利率待核";
-        kpiCards.push(kpiBox("毛利一", "毛利待核", gpSub, "", "y"));
+        const gpSub = (k.missing_cost_rows || 0) > 0 ? "待补商品进价" : "暂无销售行";
+        kpiCards.push(kpiBox("毛利一", "未接入", gpSub, "", "n"));
       } else if (k.cost_coverage_status === "partial") {
-        kpiCards.push(kpiBox("已核毛利一(部分)", C.fmtYuan(k.gross_profit_one_cents), `覆盖 ${k.covered_cost_rows || 0}/${k.total_cost_rows || 0} 行 · 毛利率 ${fmtPct(k.gross_margin_one_pct)} · 缺成本 ${k.missing_cost_rows || 0} 行`, k.gross_profit_one_cents < 0 ? "neg" : "pos", k.gross_profit_one_cents < 0 ? "r" : "g"));
+        kpiCards.push(kpiBox("毛利一（部分）", C.fmtYuan(k.gross_profit_one_cents), `毛利率 ${fmtPct(k.gross_margin_one_pct)} · 覆盖 ${k.covered_cost_rows || 0}/${k.total_cost_rows || 0}`, k.gross_profit_one_cents < 0 ? "neg" : "pos", k.gross_profit_one_cents < 0 ? "r" : "g"));
       } else {
-        kpiCards.push(kpiBox("已核毛利一", C.fmtYuan(k.gross_profit_one_cents), `毛利率 ${fmtPct(k.gross_margin_one_pct)} · 成本齐全`, k.gross_profit_one_cents < 0 ? "neg" : "pos", k.gross_profit_one_cents < 0 ? "r" : "g"));
+        kpiCards.push(kpiBox("毛利一", C.fmtYuan(k.gross_profit_one_cents), `毛利率 ${fmtPct(k.gross_margin_one_pct)}`, k.gross_profit_one_cents < 0 ? "neg" : "pos", k.gross_profit_one_cents < 0 ? "r" : "g"));
       }
     }
     if (k.gross_profit_two_cents !== undefined) {
@@ -1048,10 +1034,8 @@
     }
 
     const hasCostSankey = k.gross_profit_one_cents != null && Number(k.covered_cost_rows || 0) > 0;
-    const sankeyMeta = hasCostSankey ? "退前毛销售 → 成本 / 毛利一（守恒校验）" : "毛销售 → 净销售 → 头部贡献分布";
-    const sankeySo = hasCostSankey
-      ? `<b>口径说明</b>：仅在无退货冲减、非负毛利且流入流出误差 ≤ ¥0.01 时绘流向图；含退货扣减或负毛利时请前往「财务」查看损益瀑布桥。`
-      : `<b>口径说明</b>：按实绩净销售守恒拆解头部与长尾流向（误差 > ¥0.01 或净销 ≤ 0 时停绘）；补齐商品进价成本后可解锁成本与毛利流向。`;
+    const sankeyMeta = hasCostSankey ? "毛销售 → 成本 / 毛利一" : "毛销售 → 净销售 → 头部贡献";
+    const sankeySo = "";
 
     const isRouteDist = d.distribution_mode === "dimension" || d.distribution_mode === "order_route";
     const routeTitle = isRouteDist ? "区域 / 线路净销售排行" : "TOP 终端门店净销售排行";
@@ -1078,7 +1062,7 @@
 
       ${sec("02", "经营板块体检与客户结构")}
       <div class="grid g12">
-        ${card("核心经营板块体检", buildHealthCards(d), "点击卡片直达对应视角", "", "<b>口径说明</b>：每张体检卡均由已核对账目实时汇总生成，缺依据处明确标「待核 / 待接入」，绝不估算。")}
+        ${card("核心经营板块体检", buildHealthCards(d), "点击卡片直达对应视角")}
         ${card("铺货达成仪与终端生命周期", '<div class="dual-viz"><div id="ov-gauge" class="ch s"></div><div class="dual-viz-sub">客户生命周期分布（新开 / 活跃 / 沉默 / 流失）</div><div id="ov-life-donut" class="ch s"></div></div>', "核心健康锚点")}
       </div>
 
@@ -1309,15 +1293,15 @@
     const d = env.data;
     const lk = d.latest_week_kpi || {};
     const weeks = d.weeks || [];
-    const hasGp = weeks.some((w) => w.gross_profit_one_cents !== undefined);
+    const hasGp = weeks.some((w) => w.gross_profit_one_cents != null);
+    const missingCostHint = !hasGp && weeks.some((w) => w.gross_profit_one_cents !== undefined) ? " · 未接进价" : "";
 
-    const wTable = `<div class="tw"><table class="sticky-col"><thead><tr><th>自然周</th><th>起止日期</th><th>天数</th><th>毛销售</th><th>销退</th><th>净销售额</th><th>日均净销</th><th>退货率</th><th>订单数</th><th>有单门店</th>${hasGp ? "<th>毛利一</th><th>毛利率</th>" : ""}</tr></thead><tbody>${weeks.map((w) => `<tr><td><b>${esc(w.week_label)}</b>${w.is_partial_week ? ' <span class="pill p-o">残周</span>' : ""}</td><td>${esc(w.week_start)}~${esc(w.week_end)}</td><td>${w.days_in_week}</td><td>${fmtYuanOrPending(w.gross_sales_cents)}</td><td>${fmtYuanOrPending(w.returns_cents)}</td><td><b>${fmtYuanOrPending(w.net_sales_cents)}</b></td><td>${fmtYuanOrPending(w.daily_avg_net_sales_cents)}</td><td>${fmtPct(w.return_rate_pct)}</td><td>${w.order_count}</td><td>${w.store_count}</td>${hasGp ? `<td>${w.gross_profit_one_cents != null ? C.fmtYuan(w.gross_profit_one_cents) : "毛利待核"}</td><td>${fmtPct(w.gross_margin_one_pct)}</td>` : ""}</tr>`).join("")}</tbody></table></div>`;
+    const wTable = `<div class="tw"><table class="sticky-col"><thead><tr><th>自然周</th><th>起止日期</th><th>天数</th><th>毛销售</th><th>销退</th><th>净销售额</th><th>日均净销</th><th>退货率</th><th>订单数</th><th>有单门店</th>${hasGp ? "<th>毛利一</th><th>毛利率</th>" : ""}</tr></thead><tbody>${weeks.map((w) => `<tr><td><b>${esc(w.week_label)}</b>${w.is_partial_week ? ' <span class="pill p-o">残周</span>' : ""}</td><td>${esc(w.week_start)}~${esc(w.week_end)}</td><td>${w.days_in_week}</td><td>${fmtYuanOrPending(w.gross_sales_cents)}</td><td>${fmtYuanOrPending(w.returns_cents)}</td><td><b>${fmtYuanOrPending(w.net_sales_cents)}</b></td><td>${fmtYuanOrPending(w.daily_avg_net_sales_cents)}</td><td>${fmtPct(w.return_rate_pct)}</td><td>${w.order_count}</td><td>${w.store_count}</td>${hasGp ? `<td>${w.gross_profit_one_cents != null ? C.fmtYuan(w.gross_profit_one_cents) : "—"}</td><td>${w.gross_margin_one_pct != null ? fmtPct(w.gross_margin_one_pct) : "—"}</td>` : ""}</tr>`).join("")}</tbody></table></div>`;
 
     const dimRows = d.dimension_week_matrix || [];
     const dimStreak = dimRows.filter((r) => r.consecutive_drop_weeks > 0).map((r) => `<span class="pill p-r">${esc(r.name)} 连续下滑 ${r.consecutive_drop_weeks} 周</span>`).join(" ");
 
-    const qoqTxt = lk.qoq_daily_avg_pct != null ? `周环比 ${lk.qoq_daily_avg_pct > 0 ? "+" : ""}${lk.qoq_daily_avg_pct}%` : "首周无环比或待核";
-    const wkSo = `<b>周节奏口径</b>：按自然周（周一至周日）汇总，不足 7 天的残周自动折算日均净销对比，各周合计与期间总额分毫不差。`;
+    const qoqTxt = lk.qoq_daily_avg_pct != null ? `周环比 ${lk.qoq_daily_avg_pct > 0 ? "+" : ""}${lk.qoq_daily_avg_pct}%` : "首周无环比";
     const isRouteMat = d.matrix_mode === "dimension" || d.matrix_mode === "order_route";
     const dimHeatTitle = isRouteMat ? "区域 / 线路 × 自然周净销售热力图" : "头部门店 × 自然周热力图";
     const dimHeatMeta = d.matrix_mode === "order_route" ? "来自销售单区域" : "";
@@ -1327,12 +1311,12 @@
       <div class="grid g4">
         ${kpiBox("最新周净销售", fmtYuanOrPending(lk.net_sales_cents), `${lk.week_label || "—"} (${lk.days_in_week || 0}天)`, "", "b")}
         ${kpiBox("最新周日均净销", fmtYuanOrPending(lk.daily_avg_net_sales_cents), qoqTxt, lk.qoq_daily_avg_pct == null ? "" : (lk.qoq_daily_avg_pct < 0 ? "neg" : "pos"), lk.qoq_daily_avg_pct == null ? "b" : (lk.qoq_daily_avg_pct < 0 ? "r" : "g"))}
-        ${kpiBox("期间净销售总计", fmtYuanOrPending(d.period_net_sales_cents), d.period_net_sales_cents != null ? "各周汇总与期间总额分毫不差" : "售后资料未完整覆盖，期间净销待核", "", "g")}
+        ${kpiBox("期间净销售总计", fmtYuanOrPending(d.period_net_sales_cents), d.period_net_sales_cents != null ? `共 ${weeks.length} 周汇总` : "未接完整售后表", "", "g")}
         ${kpiBox("最新周有单门店", `${lk.store_count || 0} 家`, `有效订单 ${lk.order_count || 0} 单`, "", "b")}
       </div>
       ${sec("02", "周度趋势与明细对照")}
-      ${card("周节奏双轴图（日均净销 vs 有单门店数）", '<div id="wk-chart" class="ch"></div>', "残周已按实际天数折算日均", "", wkSo)}
-      <div style="margin-top:14px">${card("自然周经营明细表", wTable, `共 ${weeks.length} 周`)}</div>
+      ${card("周节奏双轴图（日均净销 vs 有单门店数）", '<div id="wk-chart" class="ch"></div>', "残周按实际天数折算日均")}
+      <div style="margin-top:14px">${card("自然周经营明细表", wTable, `共 ${weeks.length} 周${missingCostHint}`)}</div>
       ${sec("03", "区域 / 门店与热销商品周度热力")}
       <div class="grid g2">
         ${card(dimHeatTitle, '<div id="wk-dim-heat" class="ch l"></div>', dimHeatMeta, dimStreak || "暂无连续下滑预警")}
@@ -1462,7 +1446,7 @@
     if (!filtered.length) {
       return `<tr><td colspan="${colSpan}" class="l">暂无动销商品</td></tr>`;
     }
-    return filtered.map((x) => `<tr>${skuCellHtml(x.sku, x.product_name)}${clipCell(x.base_category, "cell-clip-sm")}<td><span class="pill ${x.abc_class === "A" ? "p-g" : x.abc_class === "B" ? "p-b" : x.abc_class === "待核" ? "p-o" : "p-n"}">${esc(x.abc_class)}</span></td><td>${x.net_sales_cents != null ? C.fmtYuan(x.net_sales_cents) : "待核"}</td><td>${x.share_pct != null ? fmtPct(x.share_pct) : "待核"}</td><td>${x.ordered_terminals}</td><td>${fmtPct(x.distribution_pct)}</td><td>${x.recent_7d_daily_cents != null && x.period_daily_cents != null ? `${C.fmtYuan(x.recent_7d_daily_cents)} / ${C.fmtYuan(x.period_daily_cents)}` : "待核"}</td>${hasGp ? `<td>${x.gross_profit_one_cents != null ? C.fmtYuan(x.gross_profit_one_cents) : "毛利待核"}</td><td>${fmtPct(x.gross_margin_one_pct)}</td>` : ""}<td><button type="button" class="btn-ghost btn-sm btn-sku-attr" data-sku="${esc(x.sku)}" data-name="${esc(x.product_name || x.sku)}">波动归因</button></td></tr>`).join("");
+    return filtered.map((x) => `<tr>${skuCellHtml(x.sku, x.product_name)}${clipCell(x.base_category, "cell-clip-sm")}<td><span class="pill ${x.abc_class === "A" ? "p-g" : x.abc_class === "B" ? "p-b" : x.abc_class === "待核" ? "p-o" : "p-n"}">${esc(x.abc_class)}</span></td><td>${x.net_sales_cents != null ? C.fmtYuan(x.net_sales_cents) : "—"}</td><td>${x.share_pct != null ? fmtPct(x.share_pct) : "—"}</td><td>${x.ordered_terminals}</td><td>${fmtPct(x.distribution_pct)}</td><td>${x.recent_7d_daily_cents != null && x.period_daily_cents != null ? `${C.fmtYuan(x.recent_7d_daily_cents)} / ${C.fmtYuan(x.period_daily_cents)}` : "—"}</td>${hasGp ? `<td>${x.gross_profit_one_cents != null ? C.fmtYuan(x.gross_profit_one_cents) : "—"}</td><td>${x.gross_margin_one_pct != null ? fmtPct(x.gross_margin_one_pct) : "—"}</td>` : ""}<td><button type="button" class="btn-ghost btn-sm btn-sku-attr" data-sku="${esc(x.sku)}" data-name="${esc(x.product_name || x.sku)}">波动归因</button></td></tr>`).join("");
   }
 
   function renderProducts(env) {
@@ -1470,7 +1454,8 @@
     const d = env.data;
     const k = d.kpi || {};
     const items = d.sku_items || [];
-    const hasGp = items.some((x) => x.gross_profit_one_cents !== undefined);
+    const hasGp = items.some((x) => x.gross_profit_one_cents != null);
+    const skuMissingCostHint = !hasGp && items.some((x) => x.gross_profit_one_cents !== undefined) ? "未接进价（暂不显示毛利）" : "";
     const zeroCount = items.filter((x) => x.net_sales_cents != null && Number(x.net_sales_cents) === 0).length;
     const hasPos = items.some((x) => x.net_sales_cents != null && Number(x.net_sales_cents) > 0);
     const skuRows = buildProductSkuRowsHtml(items, hasGp, state.showZeroSkus);
@@ -1512,7 +1497,7 @@
         ${card("商品贡献与铺货四象限", '<div id="pr-scatter" class="ch"></div>', "气泡大小=有单门店数", pqFoot)}
       </div>
       ${sec("03", "商品动销明细与机会门店")}
-      <div>${card("商品动销明细表（含近7日日均 vs 期间日均）", `${toggleHtml}<div class="tw"><table class="sticky-col"><thead><tr><th>商品名称</th><th>品类</th><th>ABC</th><th>净销售额</th><th>销售占比</th><th>有单店</th><th>铺货率</th><th>近7日/期间日均</th>${hasGp ? "<th>毛利一</th><th>毛利率</th>" : ""}<th>归因</th></tr></thead><tbody id="pr-sku-tbody">${skuRows}</tbody></table></div>`)}</div>
+      <div>${card("商品动销明细表（近7日 vs 期间日均）", `${toggleHtml}<div class="tw"><table class="sticky-col"><thead><tr><th>商品名称</th><th>品类</th><th>ABC</th><th>净销售额</th><th>销售占比</th><th>有单店</th><th>铺货率</th><th>近7日/期间日均</th>${hasGp ? "<th>毛利一</th><th>毛利率</th>" : ""}<th>归因</th></tr></thead><tbody id="pr-sku-tbody">${skuRows}</tbody></table></div>`, skuMissingCostHint)}</div>
       <div class="grid g21" style="margin-top:14px">
         ${card("未铺货机会门店", `<div class="tw"><table><thead><tr><th>门店</th><th class="l">区域/线路</th><th>状态</th></tr></thead><tbody>${oppRows || '<tr><td colspan="3" class="l">全部门店已铺货</td></tr>'}</tbody></table></div>`)}
         ${card(prHeatTitle, '<div id="pr-heat" class="ch"></div>', prHeatMeta)}
@@ -1524,7 +1509,7 @@
     if (env.availability.status === "locked") return;
     const d = env.data;
     const items = d.sku_items || [];
-    const hasGp = items.some((x) => x.gross_profit_one_cents !== undefined);
+    const hasGp = items.some((x) => x.gross_profit_one_cents != null);
     const hasPos = items.some((x) => x.net_sales_cents != null && Number(x.net_sales_cents) > 0);
     C.pareto($("pr-pareto"), { rows: d.pareto || [], height: 340 });
 
@@ -1620,36 +1605,30 @@
     if (d.scope === "order_taker_derived") {
       const tk = d.team_kpi || {};
       const reps = d.rep_rows || [];
-      const hasGp = reps.some((r) => r.gross_profit_one_cents !== undefined);
-      const otRankSub = reps.length > 15 ? `退前开单销售额 Top 15（共 ${reps.length} 位）` : "退前开单销售额";
+      const hasGp = reps.some((r) => r.gross_profit_one_cents != null);
+      const missingCostTag = !hasGp && reps.some((r) => r.gross_profit_one_cents !== undefined) ? " · 未接进价" : "";
+      const otRankSub = reps.length > 15 ? `开单销售额 Top 15（共 ${reps.length} 位）` : "开单销售额";
       const otShown = reps.slice(0, 100);
       const otRows = otShown
         .map(
           (r) =>
-            `<tr><td><b>${esc(r.rep_name || r.rep_user_id)}</b></td><td><b>${C.fmtYuan(r.gross_sales_cents)}</b></td><td>${r.order_count}</td><td>${r.ordered_terminals}</td><td>${r.active_skus}</td><td>${r.avg_order_cents != null ? C.fmtYuan(r.avg_order_cents) : "-"}</td><td>${r.avg_store_output_cents != null ? C.fmtYuan(r.avg_store_output_cents) : "-"}</td>${hasGp ? `<td>${r.gross_profit_one_cents != null ? C.fmtYuan(r.gross_profit_one_cents) : "毛利待核"}</td><td>${fmtPct(r.gross_margin_one_pct)}</td>` : ""}</tr>`,
+            `<tr><td><b>${esc(r.rep_name || r.rep_user_id)}</b></td><td><b>${C.fmtYuan(r.gross_sales_cents)}</b></td><td>${r.order_count}</td><td>${r.ordered_terminals}</td><td>${r.active_skus}</td><td>${r.avg_order_cents != null ? C.fmtYuan(r.avg_order_cents) : "—"}</td><td>${r.avg_store_output_cents != null ? C.fmtYuan(r.avg_store_output_cents) : "—"}</td>${hasGp ? `<td>${r.gross_profit_one_cents != null ? C.fmtYuan(r.gross_profit_one_cents) : "—"}</td><td>${r.gross_margin_one_pct != null ? fmtPct(r.gross_margin_one_pct) : "—"}</td>` : ""}</tr>`,
         )
         .join("");
       return `
-        <div class="verdict org">
-          <div class="verdict-body">
-            <div class="lb">开单人业绩只读视图（按销售单「业务员」字段统计）</div>
-            <div class="tx">当前按每张销售单上的开单人统计开单产出，不等同于正式片区管辖考核；导入「业务员片区管辖表」后自动升级为完整片区人效（含管辖开单率与个人片区视图）。</div>
-          </div>
-          <span class="pill p-o">只读派生</span>
-        </div>
-        ${sec("01", "团队开单产出概览")}
+        ${sec("01", "团队开单产出概览（按销售单开单人统计）")}
         <div class="grid g4">
-          ${kpiBox("参与开单人数", `${tk.active_rep_count || 0} 人`, "按期间销售单开单人去重统计", "", "b")}
-          ${kpiBox("期间团队净销售", fmtYuanOrPending(tk.team_net_sales_cents), tk.team_gross_sales_cents != null ? `退前开单总额 ${C.fmtYuan(tk.team_gross_sales_cents)}` : "待核", "", "b")}
-          ${kpiBox("有效开单笔数", `${tk.valid_order_count || 0} 单`, "已确认销售订单", "", "g")}
-          ${kpiBox("覆盖有单门店", `${tk.active_store_count || 0} 家`, "期间产生开单的门店总数", "", "g")}
+          ${kpiBox("参与开单人数", `${tk.active_rep_count || 0} 人`, "按销售单开单人统计", "", "b")}
+          ${kpiBox("期间团队净销售", fmtYuanOrPending(tk.team_net_sales_cents), tk.team_gross_sales_cents != null ? `退前开单 ${C.fmtYuan(tk.team_gross_sales_cents)}` : "未接完整售后", "", "b")}
+          ${kpiBox("有效开单笔数", `${tk.valid_order_count || 0} 单`, "已确认销售单", "", "g")}
+          ${kpiBox("覆盖有单门店", `${tk.active_store_count || 0} 家`, "产生开单的门店", "", "g")}
         </div>
         ${sec("02", "开单人产出四象限与排行")}
         <div class="grid g2">
           ${card("开单人产出四象限（覆盖门店 × 开单金额）", '<div id="ef-quad" class="ch"></div>', "气泡大小=动销品数")}
           ${card("开单人销售额排行", '<div id="ef-rank" class="ch"></div>', otRankSub)}
         </div>
-        <div style="margin-top:14px">${card("开单人产出明细表", `<div class="tw"><table class="sticky-col"><thead><tr><th>开单人</th><th>开单销售额</th><th>订单数</th><th>覆盖门店</th><th>动销品数</th><th>单均金额</th><th>店均产出</th>${hasGp ? "<th>毛利一</th><th>毛利率</th>" : ""}</tr></thead><tbody>${otRows || '<tr><td colspan="7" class="l">暂无开单记录</td></tr>'}</tbody></table></div>`, reps.length > 100 ? `展示前 100 位（共 ${reps.length} 位），只读统计` : "只读统计，未修改业务员权限表")}</div>
+        <div style="margin-top:14px">${card("开单人产出明细表", `<div class="tw"><table class="sticky-col"><thead><tr><th>开单人</th><th>开单销售额</th><th>订单数</th><th>覆盖门店</th><th>动销品数</th><th>单均金额</th><th>店均产出</th>${hasGp ? "<th>毛利一</th><th>毛利率</th>" : ""}</tr></thead><tbody>${otRows || '<tr><td colspan="7" class="l">暂无开单记录</td></tr>'}</tbody></table></div>`, `共 ${reps.length} 位${missingCostTag} · 补片区管辖表后升级完整考核`)}</div>
       `;
     }
     if (d.scope === "self") {
@@ -1669,7 +1648,7 @@
 
     const tk = d.team_kpi || {};
     const reps = d.rep_rows || [];
-    const hasGp = reps.some((r) => r.gross_profit_one_cents !== undefined);
+    const hasGp = reps.some((r) => r.gross_profit_one_cents != null);
     const rankTotal = (d.ranking || []).length;
     const rankSub = rankTotal > 15 ? `按净销售额 Top 15（共 ${rankTotal} 位业务员）` : "按净销售额排序";
     const heatTotal = (d.weekly_matrix || []).length;
@@ -2008,22 +1987,34 @@
     const d = env.data;
     const k = d.kpi || {};
     const b = d.blocks || {};
-    const dimRows = (d.dimension_margins || []).map((r) => `<tr>${clipCell(r.node_name)}<td>${fmtYuanOrPending(r.net_sales_cents)}</td><td>${r.gross_profit_one_cents != null ? C.fmtYuan(r.gross_profit_one_cents) : "毛利待核"}</td><td>${fmtPct(r.gross_margin_one_pct)}</td><td>${r.missing_cost_rows}</td><td>${C.fmtYuan(r.missing_cost_revenue_cents)}</td></tr>`).join("");
+    const dimMargins = d.dimension_margins || [];
+    const hasDimGp = dimMargins.some((r) => r.gross_profit_one_cents != null);
+    const dimRows = dimMargins
+      .map((r) =>
+        hasDimGp
+          ? `<tr>${clipCell(r.node_name)}<td>${fmtYuanOrPending(r.net_sales_cents)}</td><td>${r.gross_profit_one_cents != null ? C.fmtYuan(r.gross_profit_one_cents) : "—"}</td><td>${r.gross_margin_one_pct != null ? fmtPct(r.gross_margin_one_pct) : "—"}</td><td>${r.missing_cost_rows}</td><td>${C.fmtYuan(r.missing_cost_revenue_cents)}</td></tr>`
+          : `<tr>${clipCell(r.node_name)}<td><b>${fmtYuanOrPending(r.net_sales_cents)}</b></td><td>${r.missing_cost_rows}</td></tr>`,
+      )
+      .join("");
     const diffRows = (d.recalc_diffs || []).map((r) => `<tr><td>${esc(r.metric_name)}</td><td>${esc(r.period)}</td><td>${C.fmtYuan(r.old_value_cents)}</td><td>${C.fmtYuan(r.new_value_cents)}</td><td class="${r.delta_cents < 0 ? "neg" : "pos"}">${C.fmtYuan(r.delta_cents)}</td><td class="l">${renderMultiDocLinks(r.changed_docs, "evidence")}</td></tr>`).join("");
     const frozenRows = (d.frozen_snapshots || []).map((f) => `<tr><td>${esc(f.metric_name)}</td><td>${esc(f.period)}</td><td><b>${C.fmtYuan(f.value_cents)}</b></td><td>${esc(f.cutoff_at)}</td></tr>`).join("");
     const arRows = (d.ar_customers || []).map((a) => `<tr>${clipCell(a.customer_name)}<td>${esc(a.snapshot_date)}</td><td><b>${C.fmtYuan(a.balance_cents)}</b></td></tr>`).join("");
     const gp1Card = k.gross_profit_one_cents == null
-      ? kpiBox("毛利一", "毛利待核", (k.missing_cost_rows || 0) > 0 ? `全部 ${k.missing_cost_rows} 行销售缺进价成本 · 毛利率待核` : "暂无已确认销售行 · 毛利率待核", "", "y")
+      ? kpiBox("毛利一", "未接入", "待补商品进价", "", "n")
       : (k.cost_coverage_status === "partial"
-        ? kpiBox("已核毛利一(部分)", C.fmtYuan(k.gross_profit_one_cents), `覆盖 ${k.covered_cost_rows || 0}/${k.total_cost_rows || 0} 行 · 毛利率 ${fmtPct(k.gross_margin_one_pct)} · 缺成本 ${k.missing_cost_rows || 0} 行`, k.gross_profit_one_cents < 0 ? "neg" : "pos", k.gross_profit_one_cents < 0 ? "r" : "g")
-        : kpiBox("已核毛利一", C.fmtYuan(k.gross_profit_one_cents), `毛利率 ${fmtPct(k.gross_margin_one_pct)} · 成本齐全`, k.gross_profit_one_cents < 0 ? "neg" : "pos", k.gross_profit_one_cents < 0 ? "r" : "g"));
+        ? kpiBox("毛利一（部分）", C.fmtYuan(k.gross_profit_one_cents), `毛利率 ${fmtPct(k.gross_margin_one_pct)} · 覆盖 ${k.covered_cost_rows || 0}/${k.total_cost_rows || 0}`, k.gross_profit_one_cents < 0 ? "neg" : "pos", k.gross_profit_one_cents < 0 ? "r" : "g")
+        : kpiBox("毛利一", C.fmtYuan(k.gross_profit_one_cents), `毛利率 ${fmtPct(k.gross_margin_one_pct)}`, k.gross_profit_one_cents < 0 ? "neg" : "pos", k.gross_profit_one_cents < 0 ? "r" : "g"));
     const gp2Card = k.gross_profit_one_cents == null && b.fee_ledger_ready
-      ? kpiBox("扣费后毛利二", "毛利待核", "毛利一待核（缺已确认销售或进价成本）", "", "y")
+      ? kpiBox("扣费后毛利二", "未接入", "待补商品进价", "", "n")
       : ((b.fee_ledger_ready && k.gp2_applicable !== false)
-        ? kpiBox("扣费后毛利二", C.fmtYuan(k.gross_profit_two_cents), `补偿 ${C.fmtYuan(k.confirmed_comp_cents)} · 垫付 ${C.fmtYuan(k.advanced_cents)} · 冲减披露 ${C.fmtYuan(k.cost_offset_cents)}`, k.gross_profit_two_cents < 0 ? "neg" : "pos", k.gross_profit_two_cents < 0 ? "r" : "g")
-        : kpiBox("扣费后毛利二", b.fee_ledger_ready ? "不适用当前筛选" : "待开通", b.fee_ledger_ready ? "公司级按月返利台账仅适用于无局部筛选的整月" : "补充费用与返利台账后开通", "", "n"));
-    const dimTitle = d.dimension_margin_mode === "order_route" ? "区域 / 线路经营毛利表" : "维度 / 线路已核毛利表";
-    const dimMeta = d.dimension_margin_mode === "order_route" ? "来自销售单区域" : "";
+        ? kpiBox("扣费后毛利二", C.fmtYuan(k.gross_profit_two_cents), `补偿 ${C.fmtYuan(k.confirmed_comp_cents)} · 垫付 ${C.fmtYuan(k.advanced_cents)}`, k.gross_profit_two_cents < 0 ? "neg" : "pos", k.gross_profit_two_cents < 0 ? "r" : "g")
+        : kpiBox("扣费后毛利二", b.fee_ledger_ready ? "仅整月可算" : "未接入", b.fee_ledger_ready ? "切回整月全盘查看" : "待补费用与返利台账", "", "n"));
+    const dimTitle = hasDimGp
+      ? (d.dimension_margin_mode === "order_route" ? "区域 / 线路经营毛利" : "维度 / 线路已核毛利")
+      : "区域 / 线路销售分布";
+    const dimMeta = hasDimGp
+      ? (d.dimension_margin_mode === "order_route" ? "来自销售单区域" : "")
+      : "未接进价（暂不显示毛利）";
     const feeMixBlock = (d.fee_mix || []).length
       ? `<div style="margin-top:14px">${card("期间费用构成", '<div id="fn-feemix" class="ch s"></div>')}</div>`
       : (d.fee_mix_scope_note
@@ -2031,18 +2022,18 @@
         : "");
 
     return `
-      ${env.availability.status === "partial" ? missBox("部分财务报表尚未接入", env.availability) : ""}
+      ${env.availability.status === "partial" ? missBox("部分财务报表", env.availability) : ""}
       ${sec("01", "核心财务损益与应收")}
       <div class="grid g4">
-        ${kpiBox("净销售额", fmtYuanOrPending(k.net_sales_cents), `退前毛销售 ${fmtYuanOrPending(k.gross_sales_cents)} · 退货 ${fmtYuanOrPending(k.returns_cents)}`, "", "b")}
+        ${kpiBox("净销售额", fmtYuanOrPending(k.net_sales_cents), `退前 ${fmtYuanOrPending(k.gross_sales_cents)} · 退货 ${fmtYuanOrPending(k.returns_cents)}`, "", "b")}
         ${gp1Card}
         ${gp2Card}
-        ${b.ar_ready ? kpiBox("最新应收余额", C.fmtYuan(k.ar_balance_cents), `快照 ${k.ar_snapshot_date || "—"}` + (b.payments_ready ? ` · 本期收款 ${C.fmtYuan(k.payment_total_cents)}` : ""), "", "o") : kpiBox("应收余额", "待开通", "补充客户应收账款表后开通", "", "n")}
+        ${b.ar_ready ? kpiBox("最新应收余额", C.fmtYuan(k.ar_balance_cents), `快照 ${k.ar_snapshot_date || "—"}` + (b.payments_ready ? ` · 收款 ${C.fmtYuan(k.payment_total_cents)}` : ""), "", "o") : kpiBox("应收余额", "未接入", "待补客户应收表", "", "n")}
       </div>
-      ${sec("02", "损益瀑布桥与区域毛利")}
+      ${sec("02", "损益瀑布桥与区域分布")}
       <div class="grid g2">
-        ${card("损益瀑布桥（毛销售 → 毛利一 → 毛利二）", '<div id="fn-waterfall" class="ch"></div>', "缺成本处严格标待核")}
-        ${card(dimTitle, `<div class="tw"><table><thead><tr><th>区域 / 维度</th><th>净销售额</th><th>毛利一</th><th>毛利率</th><th>缺成本行</th><th>缺成本收入</th></tr></thead><tbody>${dimRows || '<tr><td colspan="6" class="l">导入含区域字段的销售单或配置线路维度后展示</td></tr>'}</tbody></table></div>`, dimMeta)}
+        ${card("损益瀑布桥（毛销售 → 毛利一 → 毛利二）", '<div id="fn-waterfall" class="ch"></div>', "")}
+        ${card(dimTitle, `<div class="tw"><table><thead><tr>${hasDimGp ? "<th>区域 / 维度</th><th>净销售额</th><th>毛利一</th><th>毛利率</th><th>缺成本行</th><th>缺成本收入</th>" : "<th>区域 / 维度</th><th>净销售额</th><th>销售行数</th>"}</tr></thead><tbody>${dimRows || `<tr><td colspan="${hasDimGp ? 6 : 3}" class="l">暂无区域数据</td></tr>`}</tbody></table></div>`, dimMeta)}
       </div>
       ${feeMixBlock}
       ${sec("03", "冻结对账差异与客户应收")}
@@ -2071,41 +2062,47 @@
     const k = d.kpi || {};
     const b = d.blocks || {};
     const hasFilterScope = Boolean(state.filters.warehouse || state.filters.sku);
-    const scopeTag = hasFilterScope ? "（已按所选仓库/商品同步统计）" : "";
-    const stockRows = (d.stock_items || []).map((it) => {
+    const scopeTag = hasFilterScope ? "（已按筛选同步）" : "";
+    const stockList = d.stock_items || [];
+    const hasExpiry = stockList.some((it) => it.expiry_status && !String(it.expiry_status).includes("缺效期依据"));
+    const stockRows = stockList.map((it) => {
       const label = STOCK_STATUS_LABELS[it.stock_status] || it.stock_status;
-      return `<tr>${clipCell(it.warehouse_name, "cell-clip-sm")}${skuCellHtml(it.sku, it.product_name)}<td>${it.available != null ? esc(it.available) : "待核"}</td><td>${it.daily_avg_base_qty != null ? esc(it.daily_avg_base_qty) : "-"}</td><td>${it.days_of_supply != null ? it.days_of_supply + " 天" : "缺日销依据"}</td><td><span class="pill ${it.stock_status === "stockout_risk" ? "p-r" : it.stock_status === "overstock_risk" ? "p-o" : "p-g"}">${esc(label)}</span></td><td class="l">${esc(it.expiry_status)}</td></tr>`;
+      return `<tr>${clipCell(it.warehouse_name, "cell-clip-sm")}${skuCellHtml(it.sku, it.product_name)}<td>${it.available != null ? esc(it.available) : "—"}</td><td>${it.daily_avg_base_qty != null ? esc(it.daily_avg_base_qty) : "—"}</td><td title="${it.days_of_supply == null ? "近30天无销量" : ""}">${it.days_of_supply != null ? it.days_of_supply + " 天" : "—"}</td><td><span class="pill ${it.stock_status === "stockout_risk" ? "p-r" : it.stock_status === "overstock_risk" ? "p-o" : "p-g"}">${esc(label)}</span></td>${hasExpiry ? `<td class="l">${esc(it.expiry_status)}</td>` : ""}</tr>`;
     }).join("");
     const poRows = (d.purchase_orders || []).map((p) => `<tr><td>${docLinkHtml(p.doc_no, p.detail_url, "evidence")}</td><td>${esc(p.business_date)}</td>${clipCell(p.supplier_name)}<td>${p.line_count}</td><td>${p.total_base_qty}</td>${k.cost_visible ? `<td>${C.fmtYuan(p.amount_cents)}</td><td>${C.fmtYuan(p.min_unit_price_cents)}~${C.fmtYuan(p.max_unit_price_cents)}</td>` : ""}</tr>`).join("");
 
-    const stockTotalCnt = Number(d.stock_items_total_count || (d.stock_items || []).length);
-    const stockMeta = stockTotalCnt > (d.stock_items || []).length
-      ? `展示前 ${(d.stock_items || []).length} 项 / 共 ${stockTotalCnt} 项（上方指标按全量计算）`
-      : `共 ${stockTotalCnt} 项`;
+    const stockTotalCnt = Number(d.stock_items_total_count || stockList.length);
+    const expiryTag = hasExpiry ? "" : " · 未接批次效期";
+    const stockMeta = stockTotalCnt > stockList.length
+      ? `前 ${stockList.length} / 共 ${stockTotalCnt} 项${expiryTag}`
+      : `共 ${stockTotalCnt} 项${expiryTag}`;
+    const useQtyChart = Boolean(k.stock_chart_uses_qty || !k.cost_visible || k.inventory_value_cents == null);
     return `
       ${sec("01", `库存风险与采购概览${scopeTag}`)}
       <div class="grid g4">
         ${b.stock_ready && k.stockout_risk != null
-          ? kpiBox("缺货 / 积压 / 临期项", `${k.stockout_risk} / ${k.overstock_risk} / ${k.near_expiry}`, `健康项 ${k.healthy}` + (k.pending_available > 0 ? ` · 可售待核 ${k.pending_available}` : ""), "", k.stockout_risk > 0 ? "r" : "g")
-          : kpiBox("缺货 / 积压 / 临期项", "待开通", "导入仓库库存快照后开通", "", "n")}
-        ${k.cost_visible ? kpiBox("最新库存估值", k.inventory_value_cents != null ? C.fmtYuan(k.inventory_value_cents) : "待核", `缺进价商品 ${k.missing_cost_skus || 0} 个`, "", "y") : kpiBox("库存估值", "已脱敏", "当前岗位不展示进价估值", "", "n")}
+          ? kpiBox("缺货 / 积压 / 临期", `${k.stockout_risk} / ${k.overstock_risk} / ${k.near_expiry}`, `健康 ${k.healthy} 项` + (k.pending_available > 0 ? ` · 可售待核 ${k.pending_available}` : ""), "", k.stockout_risk > 0 ? "r" : "g")
+          : kpiBox("库存预警", "未接入", "待补仓库库存快照", "", "n")}
+        ${k.cost_visible ? kpiBox("最新库存估值", k.inventory_value_cents != null ? C.fmtYuan(k.inventory_value_cents) : "未接入", k.inventory_value_cents != null ? (k.missing_cost_skus ? `另有 ${k.missing_cost_skus} 品缺进价` : "成本齐全") : "待补商品进价", "", k.inventory_value_cents != null ? "b" : "n") : kpiBox("库存估值", "已脱敏", "当前岗位不展示进价", "", "n")}
         ${kpiBox("采购订单 / 供应商", `${k.po_count} 单`, `供应商 ${k.supplier_count} 家`, "", "b")}
-        ${k.cost_visible && b.po_ready ? kpiBox("期间采购金额", C.fmtYuan(k.total_po_amount_cents), "按采购订单成交价汇总", "", "b") : kpiBox("采购金额", b.po_ready ? "已脱敏" : "待开通", b.po_ready ? "当前岗位不展示进价" : "导入采购订单后开通", "", "n")}
+        ${k.cost_visible && b.po_ready ? kpiBox("期间采购金额", C.fmtYuan(k.total_po_amount_cents), "按采购订单汇总", "", "b") : kpiBox("采购金额", b.po_ready ? "已脱敏" : "未接入", b.po_ready ? "当前岗位不展示进价" : "待补采购订单", "", "n")}
       </div>
       ${sec("02", "分仓结构与可售天数诊断")}
       <div class="grid g2">
         ${card("仓库可用库存分布", '<div id="pr-wh" class="ch s"></div>')}
-        ${card("重点商品库存与可售天数", '<div id="pr-dos" class="ch s"></div>', "柱=库存量/估值 · 线=可售天数")}
+        ${card("重点商品库存与可售天数", '<div id="pr-dos" class="ch s"></div>', useQtyChart ? "柱=可售数量 · 线=可售天数" : "柱=库存估值 · 线=可售天数")}
       </div>
       ${sec("03", "仓 × 品库存明细与采购追踪")}
-      <div>${b.stock_ready ? card("仓 × 品库存周转与效期明细", `<div class="tw"><table class="sticky-col"><thead><tr><th>仓库</th><th class="l">商品名称</th><th>可售量</th><th>日均销</th><th>可售天数</th><th>状态</th><th class="l">效期判断</th></tr></thead><tbody>${stockRows || '<tr><td colspan="7" class="l">暂无库存快照</td></tr>'}</tbody></table></div>`, stockMeta) : missBox("仓库库存快照", { missing_tables: ["std_inventory_snapshots"], missing_dimensions: [], unlock_hint: "导入库存查询表解锁周转分析" })}</div>
-      <div style="margin-top:14px">${b.po_ready ? card("采购订单与供应商明细", `<div class="tw"><table><thead><tr><th>采购单号</th><th>业务日期</th><th>供应商</th><th>明细行</th><th>基础数量</th>${k.cost_visible ? "<th>订单金额</th><th>进价区间</th>" : ""}</tr></thead><tbody>${poRows || '<tr><td colspan="7" class="l">期间暂无采购单</td></tr>'}</tbody></table></div>`) : missBox("采购订单明细", { missing_tables: ["std_purchase_orders"], missing_dimensions: [], unlock_hint: "导入采购订单解锁进价追踪" })}</div>
+      <div>${b.stock_ready ? card("仓 × 品库存周转明细", `<div class="tw"><table class="sticky-col"><thead><tr><th>仓库</th><th class="l">商品名称</th><th>可售量</th><th>日均销</th><th>可售天数</th><th>状态</th>${hasExpiry ? '<th class="l">效期判断</th>' : ""}</tr></thead><tbody>${stockRows || `<tr><td colspan="${hasExpiry ? 7 : 6}" class="l">暂无库存快照</td></tr>`}</tbody></table></div>`, stockMeta) : missBox("仓库库存快照", { missing_tables: ["std_inventory_snapshots"], missing_dimensions: [], unlock_hint: "导入库存查询表解锁周转分析" })}</div>
+      <div style="margin-top:14px">${b.po_ready ? card("采购订单与供应商明细", `<div class="tw"><table><thead><tr><th>采购单号</th><th>业务日期</th><th>供应商</th><th>明细行</th><th>基础数量</th>${k.cost_visible ? "<th>订单金额</th><th>进价区间</th>" : ""}</tr></thead><tbody>${poRows || '<tr><td colspan="7" class="l">期间暂无采购单</td></tr>'}</tbody></table></div>`) : missBox("采购订单", { missing_tables: ["std_purchase_orders"], missing_dimensions: [], unlock_hint: "导入采购订单解锁进价追踪" })}</div>
     `;
   }
 
   function mountProcurementCharts(env) {
     if (env.availability.status === "locked") return;
     C.donut($("pr-wh"), { rows: env.data.warehouse_distribution || [], centerTitle: "总可用量", height: 280 });
+    const k = env.data.kpi || {};
+    const useQty = Boolean(k.stock_chart_uses_qty || !k.cost_visible || k.inventory_value_cents == null);
     const dosRows = (env.data.sku_chart || []).map((r) => {
       const disp = String(r.display_label || r.label || "").trim();
       return {
@@ -2117,10 +2114,10 @@
     });
     C.barLine($("pr-dos"), {
       rows: dosRows,
-      barName: env.data.kpi.cost_visible ? "库存估值" : "可售数量",
+      barName: useQty ? "可售数量" : "库存估值",
       lineName: "可售天数(天)",
       lineUnit: "天",
-      formatBar: env.data.kpi.cost_visible ? C.fmtYuan : (v) => String(v),
+      formatBar: useQty ? (v) => String(v) : C.fmtYuan,
       height: 280,
     });
   }

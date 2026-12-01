@@ -725,7 +725,21 @@ class ShangmaoMcpToolset:
         remote_cfg = load_remote_access_config(self._config_root)
         public_base = (remote_cfg.public_base_url or "").rstrip("/")
         primary_base = public_base or self._default_web_base_url
-        lan_ips = detect_lan_ipv4_addresses()
+        from ipaddress import ip_address
+        from urllib.parse import urlparse
+
+        parsed_default = urlparse(self._default_web_base_url)
+        lan_port = parsed_default.port or (443 if parsed_default.scheme == "https" else 8000)
+        lan_ips: list[str] = []
+        for raw_ip in detect_lan_ipv4_addresses():
+            try:
+                addr = ip_address(raw_ip)
+                # 排除代理虚拟网段（198.18.0.0/15）及链路本地地址（169.254.0.0/16）
+                if addr.is_link_local or raw_ip.startswith(("198.18.", "198.19.")):
+                    continue
+                lan_ips.append(raw_ip)
+            except ValueError:
+                continue
 
         allowed_tabs = [t for t, roles in TAB_ROLES.items() if viewer.role in roles]
         clean_tab = (tab or "").strip()
@@ -750,8 +764,8 @@ class ShangmaoMcpToolset:
             "v2_today_actions_url": f"{primary_base}/v2",
             "classic_workbench_url": f"{primary_base}/",
             "allowed_tabs": allowed_tabs,
-            "lan_urls": [f"http://{ip}:8000/cockpit" for ip in lan_ips[:3]],
-            "lan_mobile_urls": [f"http://{ip}:8000/m" for ip in lan_ips[:3]],
+            "lan_urls": [f"http://{ip}:{lan_port}/cockpit" for ip in lan_ips[:3]],
+            "lan_mobile_urls": [f"http://{ip}:{lan_port}/m" for ip in lan_ips[:3]],
         }
         return _wrap_envelope("get_cockpit_links", viewer, {"links": links})
 

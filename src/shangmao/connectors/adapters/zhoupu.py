@@ -1113,11 +1113,29 @@ def load_zhoupu_package(
     missing_price_or_qty_details: list[str] = []
     pure_amount_sales_lines = 0
     footer_verified_blank_qty_lines = 0
+    inline_attr_return_lines = 0
+    inline_attr_return_amt = Decimal(0)
     malformed_return_rows = 0
     malformed_return_details: list[str] = []
     control_sales_amt = Decimal(0)
     control_sales_valid = True
     control_return_amt = Decimal(0)
+
+    # 若品牌销售明细官表自身包含「常规退货」等退货业务属性行（负结算金额），
+    # 表明该表内置完整已结算销退明细，可将退货属性行拆分入 std_returns/std_return_lines
+    # 并认定该文件覆盖全部所含业务日的退货核查。
+    files_with_inline_attr_returns: set[str] = set()
+    for _e in parsed_sales:
+        _sa: Decimal | None = _e["settle_amt_dec"]
+        _ba = str(_e.get("business_attr") or "")
+        if (
+            not bool(_e["is_pending"])
+            and "退货" in _ba
+            and not bool(_e["settle_amt_bad"])
+            and _sa is not None
+            and _sa < Decimal(0)
+        ):
+            files_with_inline_attr_returns.add(str(_e["fname"]))
 
     # 第二遍：确定性入湖，整组待核记录绝不因文件或格式差异进入已确认销售
     for entry in parsed_sales:
@@ -1225,8 +1243,100 @@ def load_zhoupu_package(
         p_conf_qty_bad = bool(entry["confirmed_qty_bad"])
         p_unit_price: Decimal | None = entry["unit_price_dec"]
         p_unit_price_bad = bool(entry["unit_price_bad"])
+        p_settle_amt: Decimal | None = entry["settle_amt_dec"]
         p_settle_amt_bad = bool(entry["settle_amt_bad"])
         p_plan_amt: Decimal | None = entry["plan_amt_dec"]
+        b_attr = str(entry.get("business_attr") or "")
+
+        unit_label = str(rec.get("specifications") or rec.get("规格") or "件").lstrip("每") or "件"
+        order_line_seq[doc_no] = order_line_seq.get(doc_no, 0) + 1
+        if raw_line_id and settlement_no:
+            cur_line_no = f"{settlement_no}-{raw_line_id}"
+        elif raw_line_id:
+            cur_line_no = raw_line_id
+        elif settlement_no:
+            cur_line_no = f"{settlement_no}-{order_line_seq[doc_no]}"
+        else:
+            cur_line_no = str(order_line_seq[doc_no])
+
+        # 舟谱《品牌销售明细》内置「常规退货」等退货业务属性行（负结算金额）：
+        # 原生拆入 std_returns + std_return_lines（正退货额），避免当成负单价销售污染毛利与净销。
+        is_inline_attr_return = (
+            fname in files_with_inline_attr_returns
+            and not is_pending
+            and "退货" in b_attr
+            and not p_settle_amt_bad
+            and not p_conf_qty_bad
+            and not p_unit_price_bad
+            and p_settle_amt is not None
+            and p_settle_amt <= Decimal(0)
+        )
+        if is_inline_attr_return and p_settle_amt is not None:
+            abs_amt = abs(p_settle_amt)
+            abs_qty = abs(p_conf_qty) if p_conf_qty is not None else None
+            if abs_qty is not None and abs_qty > Decimal(0) and p_unit_price is not None:
+                abs_price = abs(p_unit_price)
+                price_cents_q = (abs_price * Decimal(100)).quantize(
+                    Decimal("1"), rounding=ROUND_HALF_UP
+                )
+                amt_cents_q = (abs_amt * Decimal(100)).quantize(
+                    Decimal("1"), rounding=ROUND_HALF_UP
+                )
+                if abs_qty * price_cents_q == amt_cents_q:
+                    r_trade_unit = unit_label
+                    r_trade_qty = _fmt_qty(abs_qty)
+                    r_trade_price = _fmt_price_preserve(abs_price)
+                else:
+                    r_trade_unit = f"结算({unit_label})"
+                    r_trade_qty = "1"
+                    r_trade_price = _fmt_yuan(abs_amt)
+                r_base_qty = _fmt_qty(abs_qty)
+                r_rec_qty: str | None = None
+                r_kind = "qty_and_amount"
+            else:
+                r_trade_unit = "项"
+                r_trade_qty = "0" if abs_amt == Decimal(0) else "1"
+                r_trade_price = "0.00" if abs_amt == Decimal(0) else _fmt_yuan(abs_amt)
+                r_base_qty = "0"
+                r_rec_qty = "0"
+                r_kind = "amount_only"
+            ret_doc_no = (
+                f"ZP-RET-{doc_no}-{settlement_no}" if settlement_no else f"ZP-RET-{doc_no}"
+            )
+            returns_hdr.setdefault(
+                ret_doc_no,
+                {
+                    "doc_no": ret_doc_no,
+                    "business_date": bdate,
+                    "posted_at": posted_at,
+                    "customer_name": cust_name,
+                    "return_status": "confirmed",
+                },
+            )
+            ret_line_row: dict[str, Any] = {
+                "doc_no": ret_doc_no,
+                "line_no": cur_line_no,
+                "sku": sku,
+                "trade_unit": r_trade_unit,
+                "trade_qty": r_trade_qty,
+                "trade_unit_price": r_trade_price,
+                "base_unit": unit_label if r_kind == "qty_and_amount" else "项",
+                "base_qty": r_base_qty,
+                "received_base_qty": r_rec_qty,
+                "refund_kind": r_kind,
+            }
+            for rk, rv in rec.items():
+                if rk not in ret_line_row and rv not in (None, ""):
+                    ret_line_row[rk] = str(rv)
+            return_lines.append(ret_line_row)
+            q_abs = abs_amt.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            control_return_amt += q_abs
+            inline_attr_return_lines += 1
+            inline_attr_return_amt += q_abs
+            if bdate:
+                confirmed_dates.add(bdate)
+                dates_with_explicit_ret.add(bdate)
+            continue
 
         if doc_no not in sales_orders:
             route_val = str(
@@ -1245,17 +1355,6 @@ def load_zhoupu_package(
                 "header_amount_source": "舟谱待财务确认计划额" if is_pending else None,
                 **{k: str(v) for k, v in rec.items() if v is not None},
             }
-
-        unit_label = str(rec.get("specifications") or rec.get("规格") or "件").lstrip("每") or "件"
-        order_line_seq[doc_no] = order_line_seq.get(doc_no, 0) + 1
-        if raw_line_id and settlement_no:
-            cur_line_no = f"{settlement_no}-{raw_line_id}"
-        elif raw_line_id:
-            cur_line_no = raw_line_id
-        elif settlement_no:
-            cur_line_no = f"{settlement_no}-{order_line_seq[doc_no]}"
-        else:
-            cur_line_no = str(order_line_seq[doc_no])
 
         if is_pending:
             pend_qty = p_plan_qty if p_plan_qty is not None else p_conf_qty
@@ -1286,8 +1385,6 @@ def load_zhoupu_package(
                 # 待财务确认单缺单价或计划数量时保留原始待核证据，绝不捏造 0.00 商品行
                 extra_raw_docs.append(("zhoupu_pending_sales_line", dict(rec)))
         else:
-            p_settle_amt: Decimal | None = entry["settle_amt_dec"]
-            b_attr = str(entry.get("business_attr") or "")
             is_gift_line = (
                 any(tok in b_attr for tok in ("赠品", "搭赠", "赠送"))
                 and p_settle_amt is not None
@@ -1428,7 +1525,7 @@ def load_zhoupu_package(
 
         has_ret_key = bool(canonical_has_ret_key.get(entry_idx, entry["has_ret_key"]))
         if not is_pending and bdate:
-            if has_ret_key:
+            if has_ret_key or fname in files_with_inline_attr_returns:
                 dates_with_explicit_ret.add(bdate)
             else:
                 dates_missing_explicit_ret.add(bdate)
@@ -1488,6 +1585,18 @@ def load_zhoupu_package(
                     "refund_kind": ret_kind,
                 }
                 return_lines.append(ret_line)
+
+    if inline_attr_return_lines > 0:
+        diagnostics.append(
+            {
+                "source": "品牌销售明细-内置退货行",
+                "status": "ok",
+                "detail": (
+                    f"识别并拆分 {inline_attr_return_lines} 条内置退货明细行"
+                    f"（合计 {_fmt_yuan(inline_attr_return_amt)} 元）至标准退货单"
+                ),
+            }
+        )
 
     if footer_verified_blank_qty_lines > 0:
         blank_qty_note = (
