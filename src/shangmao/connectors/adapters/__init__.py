@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import re
+import warnings
 import zipfile
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -272,7 +273,13 @@ def load_tabular_with_meta(
         )
 
     try:
-        book = load_workbook(path, read_only=True, data_only=True)
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message=r"Workbook contains no default style.*",
+                category=UserWarning,
+            )
+            book = load_workbook(path, read_only=True, data_only=True)
     except (OSError, ValueError, zipfile.BadZipFile, InvalidFileException) as exc:
         return TabularReadResult(
             file=path.name,

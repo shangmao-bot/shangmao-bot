@@ -94,6 +94,9 @@ def _seed_tenant_sales_data(seed) -> str:
 
 def test_setup_login_pages_zero_external_links_and_strict_csp(admin_engine, seed) -> None:
     """/setup 与 /login 页面零外链、无内联脚本、含 AGPL 页脚与严格安全响应头。"""
+    with seed.session() as s:
+        s.execute(text("DELETE FROM sys_users"))
+        s.commit()
     app = create_app()
     with TestClient(app) as client:
         for path in ("/setup", "/login", "/cockpit"):

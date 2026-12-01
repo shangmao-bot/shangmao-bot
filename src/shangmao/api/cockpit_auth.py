@@ -6,11 +6,14 @@ import os
 from dataclasses import dataclass
 from secrets import compare_digest
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from fastapi import HTTPException, Request
+from fastapi.responses import RedirectResponse
 from fastapi.security import HTTPBasicCredentials
+from sqlalchemy.exc import SQLAlchemyError
 
+from shangmao.auth.service import has_any_admin
 from shangmao.auth.sessions import SESSION_COOKIE_NAME, validate_token
 from shangmao.db.engine import app_engine
 from shangmao.db.session import STAFF_ROLES, system_session
@@ -264,6 +267,41 @@ def try_resolve_viewer(
         if exc.status_code == 401 and cookie_token and bearer_token is None and credentials is None:
             return None
         raise
+
+
+def needs_login_redirect(
+    request: Request,
+    credentials: HTTPBasicCredentials | None,
+    local_identity: tuple[str, str, str] | None,
+    *,
+    demo: int,
+) -> bool:
+    """已初始化本地多账号且当前未认证时，受保护 HTML 入口页返回服务端 302 跳转至 /login。"""
+    if local_identity is not None:
+        return False
+    if demo == 1 and os.getenv("SMB_DEMO_MODE") == "1":
+        return False
+    viewer = try_resolve_viewer(request, demo, credentials, local_identity)
+    if viewer is not None:
+        return False
+    try:
+        return has_any_admin()
+    except SQLAlchemyError:
+        return False
+
+
+def build_login_redirect(request: Request, *, fallback_path: str = "/cockpit") -> RedirectResponse:
+    """构造安全的站内 302 登录跳转响应（保留原路径与查询参数，禁用缓存）。"""
+    path = request.url.path or fallback_path
+    if not path.startswith("/") or path.startswith("//") or "\\" in path:
+        path = fallback_path
+    query = request.url.query
+    target = f"{path}?{query}" if query else path
+    return RedirectResponse(
+        url=f"/login?next={quote(target, safe='/')}",
+        status_code=302,
+        headers={"Cache-Control": "no-store, private", "Pragma": "no-cache"},
+    )
 
 
 def require_roles(viewer: ViewerContext, allowed: frozenset[str], *, label: str = "该视角") -> None:

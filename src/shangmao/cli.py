@@ -57,10 +57,9 @@ def doctor(config: Path | None = None) -> int:
                 connected = conn.execute(text("SELECT 1")).scalar_one() == 1
                 has_version = conn.execute(text("SELECT to_regclass('alembic_version')")).scalar()
             if has_version:
-                from alembic.config import Config
-                from alembic.script import ScriptDirectory
+                from shangmao.db.migrations import get_head_revision
 
-                head = ScriptDirectory.from_config(Config("alembic.ini")).get_current_head()
+                head = get_head_revision()
                 with create_engine(settings.migration_database_url).connect() as migration:
                     migrated = (
                         migration.execute(text("SELECT version_num FROM alembic_version")).scalar()
@@ -94,7 +93,7 @@ def doctor(config: Path | None = None) -> int:
     checks.extend(
         [
             ("PostgreSQL", connected, "docker compose up -d --wait"),
-            ("迁移版本", migrated, "alembic upgrade head"),
+            ("迁移版本", migrated, "smb db upgrade"),
         ]
     )
     if real_loaded:
@@ -1484,6 +1483,79 @@ def _run_users_cmd(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
     from shangmao.db.session import owner_session
 
     cmd = args.users_command
+    if cmd == "list" and not getattr(args, "tenant", None):
+        try:
+            with owner_session() as session:
+                tenant_rows = [
+                    str(r[0])
+                    for r in session.execute(
+                        text("SELECT DISTINCT tenant_id FROM sys_users ORDER BY tenant_id")
+                    ).all()
+                ]
+                if not tenant_rows:
+                    if args.json:
+                        print(
+                            json.dumps(
+                                {"tenant_id": None, "users": []}, ensure_ascii=False, indent=2
+                            )
+                        )
+                    else:
+                        print(
+                            "当前尚无本地账号（可使用 smb users create --tenant <租户> ... 创建）"
+                        )
+                    return 0
+                if len(tenant_rows) == 1:
+                    resolved_t = tenant_rows[0]
+                    accounts = list_user_accounts(session, tenant_id=resolved_t)
+                    if args.json:
+                        print(
+                            json.dumps(
+                                {
+                                    "tenant_id": resolved_t,
+                                    "users": [a.to_public_dict() for a in accounts],
+                                },
+                                ensure_ascii=False,
+                                indent=2,
+                            )
+                        )
+                    else:
+                        for a in accounts:
+                            state = "启用" if a.is_active else "停用"
+                            rep = f" [业务员={a.sales_rep_id}]" if a.sales_rep_id else ""
+                            print(
+                                f"  #{a.user_pk:<3d} {a.username:<18s} {a.role:<8s}"
+                                f" {state}  {a.display_name}{rep}"
+                            )
+                    return 0
+                all_accounts = [
+                    acct
+                    for t_id in tenant_rows
+                    for acct in list_user_accounts(session, tenant_id=t_id)
+                ]
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "tenant_id": None,
+                            "tenants": tenant_rows,
+                            "users": [a.to_public_dict() for a in all_accounts],
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+            else:
+                for a in all_accounts:
+                    state = "启用" if a.is_active else "停用"
+                    rep = f" [业务员={a.sales_rep_id}]" if a.sales_rep_id else ""
+                    print(
+                        f"  [{a.tenant_id}] #{a.user_pk:<3d} {a.username:<18s} {a.role:<8s}"
+                        f" {state}  {a.display_name}{rep}"
+                    )
+            return 0
+        except AuthError as exc:
+            parser.exit(2, f"{exc}\n")
+
     try:
         tenant = normalize_tenant_id(args.tenant)
     except AuthError as exc:
@@ -1748,6 +1820,7 @@ def main() -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     for name in (
         "init",
+        "db",
         "doctor",
         "seed-demo",
         "serve",
@@ -1762,6 +1835,18 @@ def main() -> int:
     ):
         command = sub.add_parser(name)
         command.add_argument("--config-dir", type=Path, default=argparse.SUPPRESS)
+        if name == "init":
+            command.add_argument(
+                "--migrate",
+                action="store_true",
+                help="初始化配置目录后自动执行数据库迁移至最新版本（等价于 smb db upgrade）",
+            )
+        if name == "db":
+            db_sub = command.add_subparsers(dest="db_command", required=True)
+            p_du = db_sub.add_parser("upgrade")
+            p_du.add_argument("--revision", default="head")
+            p_dc = db_sub.add_parser("current")
+            p_dc.add_argument("--json", action="store_true")
         if name == "mapping":
             command.add_argument("action", choices=["check"])
             command.add_argument("path", type=Path)
@@ -2069,7 +2154,9 @@ def main() -> int:
             u_sub = command.add_subparsers(dest="users_command", required=True)
 
             p_ul = u_sub.add_parser("list")
-            p_ul.add_argument("--tenant", required=True)
+            p_ul.add_argument(
+                "--tenant", default=None, help="可选：缺省自动列出单租户或全部租户账号"
+            )
             p_ul.add_argument("--json", action="store_true")
 
             p_uc = u_sub.add_parser("create")
@@ -2138,6 +2225,54 @@ def main() -> int:
     args = parser.parse_args()
     if args.command == "doctor":
         return doctor(args.config_dir)
+    if args.command == "db":
+        from sqlalchemy import create_engine, text
+
+        from shangmao.config import Settings
+        from shangmao.db.migrations import get_head_revision, upgrade_database
+
+        try:
+            if args.db_command == "upgrade":
+                head = upgrade_database(args.revision)
+                print(f"数据库迁移已完成（head={head}）")
+                return 0
+            if args.db_command == "current":
+                head = get_head_revision()
+                settings = Settings()
+                eng = create_engine(
+                    settings.migration_database_url, connect_args={"connect_timeout": 3}
+                )
+                try:
+                    with eng.connect() as db_conn:
+                        has_ver = db_conn.execute(
+                            text("SELECT to_regclass('alembic_version')")
+                        ).scalar()
+                        current = (
+                            db_conn.execute(
+                                text("SELECT version_num FROM alembic_version")
+                            ).scalar()
+                            if has_ver
+                            else None
+                        )
+                finally:
+                    eng.dispose()
+                if args.json:
+                    print(
+                        json.dumps(
+                            {
+                                "current": current,
+                                "head": head,
+                                "up_to_date": bool(current and current == head),
+                            },
+                            ensure_ascii=False,
+                            indent=2,
+                        )
+                    )
+                else:
+                    print(f"当前迁移版本={current or '未初始化'}  目标头版本={head}")
+                return 0
+        except Exception as exc:
+            parser.exit(2, f"数据库迁移命令失败：{exc}\n")
     if args.command == "users":
         return _run_users_cmd(args, parser)
     from shangmao.config import config_directory, template_dir
@@ -2160,6 +2295,14 @@ def main() -> int:
         if folder == template_dir() and args.config_dir is None and not os.getenv("SHANGMAO_HOME"):
             folder = Path.home() / ".shangmao"
         init_instance(folder)
+        if getattr(args, "migrate", False):
+            from shangmao.db.migrations import upgrade_database
+
+            try:
+                head = upgrade_database("head")
+                print(f"数据库迁移已完成（head={head}）", flush=True)
+            except Exception as exc:
+                parser.exit(2, f"数据库迁移失败：{exc}\n")
     if not getattr(args, "json", False):
         print(f"配置目录 {folder}", flush=True)
     manifest = folder / "manifest.json"

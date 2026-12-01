@@ -20,7 +20,7 @@
 ```sh
 uv sync   # 离线/无外网环境可用：uv sync --offline --no-build-isolation
 docker compose up -d --wait
-uv run alembic upgrade head
+uv run smb db upgrade   # 跨任意工作目录自动定位迁移脚本（等价于仓库根目录执行 uv run alembic upgrade head）
 ```
 
 > 同机启动第二套隔离实例时，为避免容器名（`shangmao-pg`）与默认端口（`5433`）冲突，请改用独立项目名与端口，例如：`COMPOSE_PROJECT_NAME=smb_trial SMB_PG_PORT=5434 docker compose -p smb_trial up -d --wait`，并用 `SMB_PG_PORT=5434` 执行迁移与启动。
@@ -38,7 +38,7 @@ CREATE EXTENSION IF NOT EXISTS pg_trgm;
 
 ```sh
 psql -d <你的库名> -f deploy/pg-init/10_roles.sql
-SMB_DB_HOST=127.0.0.1 SMB_DB_PORT=<端口> SMB_DB_NAME=<库名> uv run alembic upgrade head
+SMB_DB_HOST=127.0.0.1 SMB_DB_PORT=<端口> SMB_DB_NAME=<库名> uv run smb db upgrade
 ```
 
 ### 路径 C：初始化实例、启动工作台并开箱建号（V2.1 多账号 + 局域网/外网扫码）

@@ -24,7 +24,7 @@ from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import text
@@ -44,7 +44,9 @@ from shangmao.api.cockpit_auth import (
     SENSITIVE_SALES_KEY_FRAGMENTS,
     STAFF_ROLE_SET,
     ViewerContext,
+    build_login_redirect,
     contains_sensitive_sales_keys,
+    needs_login_redirect,
     require_roles,
     resolve_viewer,
     try_resolve_viewer,
@@ -411,7 +413,7 @@ def build_v2_router(
         credentials: LocalCredentials,
         demo: int = 0,
         local: int = 0,
-    ) -> HTMLResponse:
+    ) -> Response:
         if local and local_identity and not credentials:
             raise HTTPException(
                 401, "输入本机工作台账号与口令", headers={"WWW-Authenticate": "Basic"}
@@ -421,6 +423,8 @@ def build_v2_router(
             raise HTTPException(
                 401, "输入本机工作台账号与口令", headers={"WWW-Authenticate": "Basic"}
             )
+        if needs_login_redirect(request, credentials, local_identity, demo=demo):
+            return build_login_redirect(request, fallback_path="/v2")
         html = inject_agpl_footer((_STATIC_V2 / "index.html").read_text(encoding="utf-8"))
         return HTMLResponse(content=html)
 

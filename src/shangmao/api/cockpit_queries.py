@@ -989,6 +989,7 @@ def query_bootstrap(session: Session, viewer: ViewerContext) -> BootstrapRespons
     has_fee = table_has_rows(session, viewer, "std_fee_items")
     has_ledger = table_has_rows(session, viewer, "fin_fee_ledger")
     has_ar = table_has_rows(session, viewer, "std_ar_snapshots")
+    has_receipts = table_has_rows(session, viewer, "std_bank_receipts")
 
     # 预警角标计算
     silent_cnt = 0
@@ -1049,14 +1050,14 @@ def query_bootstrap(session: Session, viewer: ViewerContext) -> BootstrapRespons
         elif tab_id == "finance":
             if not l1_ok:
                 status = "partial" if _has_orders_without_lines(session, viewer) else "locked"
-            elif has_ledger or has_ar or has_settle:
+            elif has_ledger and has_ar and has_settle:
                 status = "ready"
             else:
                 status = "partial"
         elif tab_id == "procurement":
-            if not has_snap:
+            if not (has_snap or has_po):
                 status = "locked"
-            elif not has_po:
+            elif not (has_snap and has_po):
                 status = "partial"
             if stock_alert_cnt > 0:
                 badge_count = stock_alert_cnt
@@ -1064,12 +1065,12 @@ def query_bootstrap(session: Session, viewer: ViewerContext) -> BootstrapRespons
         elif tab_id == "fulfillment":
             if not (has_deliv or has_counts or has_moves):
                 status = "locked"
-            elif not (has_deliv and has_counts):
+            elif not (has_deliv and has_counts and has_moves):
                 status = "partial"
         elif tab_id == "expenses-roi":
             if not (has_fee or has_ledger or has_settle):
                 status = "locked"
-            elif not (has_fee and has_settle):
+            elif not (has_fee and has_ledger and has_settle and has_receipts):
                 status = "partial"
 
         tabs.append(

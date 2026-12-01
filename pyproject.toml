@@ -1,6 +1,6 @@
 [project]
 name = "shangmao-bot"
-version = "2.1.8"
+version = "2.1.9"
 license = "AGPL-3.0-only"
 license-files = ["LICENSE"]
 description = "商贸Bot：面向快消经销商的六岗 AI 影子团队（确定性底座）"

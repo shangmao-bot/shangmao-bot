@@ -60,6 +60,9 @@ class ConnectorRunResult:
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
+            "contract_status": self.report.contract_status,
+            "blocking_errors": list(self.report.blocking_errors),
+            "warnings": list(self.report.warnings),
             "contract_report": self.report.to_dict(),
             "skipped_subtotals": self.skipped_subtotals,
             "imported": self.import_summary is not None,
@@ -411,9 +414,24 @@ def _finalize_import(
         receipt=report.reconciliation_receipt,
     )
     if report.reconciliation_receipt:
-        persist_batch_reconciliation_receipt(
-            session, pkg.tenant_id, summary.batch_id, report.reconciliation_receipt
-        )
+        should_persist = True
+        if summary.skipped_as_duplicate:
+            has_existing_receipt = bool(
+                session.execute(
+                    text(
+                        "SELECT 1 FROM raw_documents"
+                        " WHERE tenant_id = :t AND batch_id = :b"
+                        "   AND doc_type = 'batch_reconciliation_receipt'"
+                        " LIMIT 1"
+                    ),
+                    {"t": pkg.tenant_id, "b": summary.batch_id},
+                ).scalar()
+            )
+            should_persist = not has_existing_receipt
+        if should_persist:
+            persist_batch_reconciliation_receipt(
+                session, pkg.tenant_id, summary.batch_id, report.reconciliation_receipt
+            )
     return ConnectorRunResult(
         report=report,
         package=pkg,

@@ -21,7 +21,7 @@ pytestmark = pytest.mark.unit
 
 def test_version_unified_to_2_1_2() -> None:
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "2.1.8"
+    assert pyproject["project"]["version"] == "2.1.9"
     assert shangmao.__version__ == pyproject["project"]["version"]
 
 

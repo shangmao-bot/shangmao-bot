@@ -73,18 +73,23 @@ def test_qr_login_page_and_mobile_qr_offline_svg_end_to_end(
     assert "script-src 'self'" in qr_page.headers.get("content-security-policy", "")
     assert not re.search(r"<script(?![^>]*\bsrc=)[^>]*>", qr_page.text, re.I)
 
-    # /cockpit 含手机扫码按钮与离线二维码脚本
-    ck_html = boss_client.get("/cockpit", headers=lan_hdr).text
-    assert 'id="btn-mobile-qr"' in ck_html
-    assert "/static/cockpit/mobile_qr.js" in ck_html
+    # 未登录访问 /cockpit 服务端 302 跳转至 /login
+    unauth_ck = boss_client.get("/cockpit", headers=lan_hdr, follow_redirects=False)
+    assert unauth_ck.status_code == 302
+    assert unauth_ck.headers["location"] == "/login?next=/cockpit"
 
-    # 3) 老板登录 -> 获取局域网离线 SVG 二维码
+    # 3) 老板登录 -> 检查 /cockpit 手机扫码入口 -> 获取局域网离线 SVG 二维码
     login_r = boss_client.post(
         "/api/auth/login",
         headers={**lan_hdr, **_CSRF},
         json={"username": "boss_qr", "password": "BossQrPass2026!"},
     )
     assert login_r.status_code == 200
+
+    # /cockpit 含手机扫码按钮与离线二维码脚本
+    ck_html = boss_client.get("/cockpit", headers=lan_hdr).text
+    assert 'id="btn-mobile-qr"' in ck_html
+    assert "/static/cockpit/mobile_qr.js" in ck_html
 
     mq = boss_client.get("/api/access/mobile-qr", headers=lan_hdr)
     assert mq.status_code == 200

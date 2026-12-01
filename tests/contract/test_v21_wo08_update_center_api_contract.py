@@ -133,15 +133,13 @@ def test_update_center_api_rbac_hot_install_offline_upgrade_and_rollback(
 
     app = create_app(updater_http_client_factory=_client_factory)
 
-    # 1) /cockpit 挂载更新中心入口且无内联脚本
+    # 1) 未登录访问 /cockpit 服务端 302 跳转至 /login
     boss_c = TestClient(app)
-    ck = boss_c.get("/cockpit")
-    assert ck.status_code == 200
-    assert 'id="btn-updates-center"' in ck.text
-    assert "/static/cockpit/updates_center.js" in ck.text
-    assert not re.search(r"<script(?![^>]*\bsrc=)[^>]*>", ck.text, re.I)
+    ck_unauth = boss_c.get("/cockpit", follow_redirects=False)
+    assert ck_unauth.status_code == 302
+    assert ck_unauth.headers["location"] == "/login?next=/cockpit"
 
-    # 2) 登录 boss 与 finance；非 boss/admin 与 Demo 一律 403
+    # 2) 登录 boss 与 finance；登录后 /cockpit 挂载更新中心入口；非 boss/admin 与 Demo 一律 403
     assert (
         boss_c.post(
             "/api/auth/login",
@@ -150,6 +148,11 @@ def test_update_center_api_rbac_hot_install_offline_upgrade_and_rollback(
         ).status_code
         == 200
     )
+    ck = boss_c.get("/cockpit")
+    assert ck.status_code == 200
+    assert 'id="btn-updates-center"' in ck.text
+    assert "/static/cockpit/updates_center.js" in ck.text
+    assert not re.search(r"<script(?![^>]*\bsrc=)[^>]*>", ck.text, re.I)
     fin_c = TestClient(app)
     assert (
         fin_c.post(

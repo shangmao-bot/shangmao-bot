@@ -8,6 +8,7 @@ import io
 import json
 import logging
 import re
+import warnings
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -142,7 +143,13 @@ def file_rows(path: Path, sheet: str | None) -> list[list[str]]:
         return list(csv.reader(io.StringIO(decoded, newline=""), delimiter=delimiter))
     if path.suffix.lower() != ".xlsx":
         raise ValueError(f"{path.name} 需要 CSV 或 XLSX")
-    book = load_workbook(path, read_only=True, data_only=True)
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r"Workbook contains no default style.*",
+            category=UserWarning,
+        )
+        book = load_workbook(path, read_only=True, data_only=True)
     try:
         if sheet and sheet not in book.sheetnames:
             raise ValueError(f"{path.name} 缺工作表 {sheet}")

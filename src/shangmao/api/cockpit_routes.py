@@ -14,6 +14,8 @@ from shangmao.api.cockpit_auth import (
     ALL_ROLES,
     STAFF_ROLE_SET,
     TAB_ROLES,
+    build_login_redirect,
+    needs_login_redirect,
     require_not_demo,
     require_roles,
     require_same_origin,
@@ -135,11 +137,13 @@ def build_cockpit_router(
         credentials: LocalCredentials,
         demo: int = 0,
         local: int = 0,
-    ) -> HTMLResponse:
+    ) -> Response:
         if _needs_basic_challenge(request, credentials, demo=demo, local=local):
             raise HTTPException(
                 401, "输入本机工作台账号与口令", headers=_BASIC_CHALLENGE
             )
+        if needs_login_redirect(request, credentials, local_identity, demo=demo):
+            return build_login_redirect(request, fallback_path="/cockpit")
         html = inject_agpl_footer((_STATIC_COCKPIT / "index.html").read_text(encoding="utf-8"))
         return HTMLResponse(content=html)
 
@@ -165,6 +169,8 @@ def build_cockpit_router(
             raise HTTPException(
                 401, "输入本机工作台账号与口令", headers=_BASIC_CHALLENGE
             )
+        if needs_login_redirect(request, credentials, local_identity, demo=demo):
+            return build_login_redirect(request, fallback_path="/m")
         html = inject_agpl_footer(
             (_STATIC_COCKPIT / "mobile" / "index.html").read_text(encoding="utf-8")
         )

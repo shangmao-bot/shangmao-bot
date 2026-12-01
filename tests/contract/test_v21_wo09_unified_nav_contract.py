@@ -53,11 +53,20 @@ def test_is_mobile_user_agent_detection() -> None:
 def test_four_workbenches_unified_nav_zero_cdn_zero_inline_js_and_xss_safe(monkeypatch) -> None:
     monkeypatch.setenv("SMB_ENVIRONMENT", "local")
     monkeypatch.setenv("SMB_DEMO_MODE", "1")
+    monkeypatch.setenv("SMB_LINK_SECRET", "wo09-unified-nav-test-secret-32b!")
     app = create_app()
     client = TestClient(app)
 
-    # 1. 四套主前端 + 认证页面均零外链、零内联脚本、严格 script-src 'self' CSP
-    for path in ("/", "/cockpit", "/v2", "/m", "/cockpit/m", "/login", "/setup"):
+    # 1. 四套主前端（Demo 放行态）+ 认证页面均零外链、零内联脚本、严格 script-src 'self' CSP
+    for path in (
+        "/",
+        "/cockpit?demo=1",
+        "/v2?demo=1",
+        "/m?demo=1",
+        "/cockpit/m?demo=1",
+        "/login",
+        "/setup",
+    ):
         resp = client.get(path)
         assert resp.status_code == 200, f"{path} 返回非 200: {resp.status_code}"
         csp = resp.headers.get("content-security-policy", "")
@@ -71,7 +80,7 @@ def test_four_workbenches_unified_nav_zero_cdn_zero_inline_js_and_xss_safe(monke
             assert body == "", f"{path} 存在内联脚本内容: {body[:60]}"
 
     # 2. 桌面三套工作台（/、/cockpit、/v2）均挂载统一顶栏容器与样式/脚本 + AGPL 页脚
-    for path, active_key in (("/", "home"), ("/cockpit", "cockpit"), ("/v2", "v2")):
+    for path, active_key in (("/", "home"), ("/cockpit?demo=1", "cockpit"), ("/v2?demo=1", "v2")):
         html = client.get(path).text
         assert f'id="smb-unified-bar" data-active="{active_key}"' in html
         assert "/static/cockpit/unified_nav.css" in html
@@ -79,7 +88,7 @@ def test_four_workbenches_unified_nav_zero_cdn_zero_inline_js_and_xss_safe(monke
         assert "AGPL-3.0" in html
 
     # 3. 手机端（/m、/cockpit/m）加载 unified_nav.js 并保留 #m-role-pill / #m-sheet 与 AGPL 页脚
-    for path in ("/m", "/cockpit/m"):
+    for path in ("/m?demo=1", "/cockpit/m?demo=1"):
         html = client.get(path).text
         assert 'id="m-role-pill"' in html
         assert 'id="m-sheet"' in html

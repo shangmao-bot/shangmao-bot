@@ -2,6 +2,18 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 约定记录商贸Bot 公开版的重要变更。
 
+## [2.1.9] - 2026-12-02（从零盲测开箱体验打磨：服务端 302 跳登录、留痕表严格幂等、跨目录一键迁移与视角状态对齐）
+
+### 修复与优化
+- **受保护工作台入口真正服务端 HTTP 302 跳转登录**：完成首次建号后，未登录访问 `/cockpit`、`/v2`、`/m`、`/cockpit/m` 由服务端直接返回 `302 Found`（`Location: /login?next=...`、`Cache-Control: no-store, private`），同时保留前端会话过期兜底跳转，兼顾浏览器与健康探针/命令行体验。
+- **原样复导全表（含 `raw_documents` 留痕表）严格零增行幂等**：重复导入同一批次时，除 26 张业务标准表继续保持零翻倍外，若该批次已留存对账回执，不再向 `raw_documents` 追加重复回执行，实现真正全库零增量幂等。
+- **顶栏视角状态与逐页接口 `availability.status` 完全对齐**：统一 `bootstrap.tabs` 与 `/api/workbench/finance`、`procurement`、`fulfillment`、`expenses-roi` 的就绪/半就绪判定口径，消除顶栏报 `ready` 而单页接口报 `partial` 的口径偏差。
+- **跨目录安全迁移与 CLI/JSON 顺手度提升**：
+  - 新增 `smb db upgrade` / `smb db current` 与 `smb init --migrate`，`smb doctor` 亦自动定位包内/仓库 `alembic.ini` 与 `migrations/`，即使通过 `uv --project <路径>` 在仓库外运行也不再报 `No 'script_location' key`；
+  - `smb users list` 支持省略 `--tenant`（单租户自动选中、多租户分组展示）；
+  - `smb connectors run --dry-run --json` 在顶层直接透出 `contract_status`、`blocking_errors` 与 `warnings`（保留原 `contract_report` 完全向后兼容）；
+  - 静默过滤 `openpyxl` 读取无默认样式 ERP 导出表时的良性 `UserWarning` 噪音。
+
 ## [2.1.8] - 2026-12-01（自定义积木手工拼装体验升级、新增库存盈亏与费用回单积木、未登录自动跳登录页）
 
 ### 修复与优化
