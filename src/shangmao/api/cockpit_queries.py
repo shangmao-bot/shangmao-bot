@@ -984,6 +984,7 @@ def query_bootstrap(session: Session, viewer: ViewerContext) -> BootstrapRespons
     has_deliv = table_has_rows(session, viewer, "std_deliveries")
     has_po = table_has_rows(session, viewer, "std_purchase_orders")
     has_counts = table_has_rows(session, viewer, "std_stock_counts")
+    has_moves = table_has_rows(session, viewer, "std_inventory_moves")
     has_settle = table_has_rows(session, viewer, "std_settlements")
     has_fee = table_has_rows(session, viewer, "std_fee_items")
     has_ledger = table_has_rows(session, viewer, "fin_fee_ledger")
@@ -1061,7 +1062,7 @@ def query_bootstrap(session: Session, viewer: ViewerContext) -> BootstrapRespons
                 badge_count = stock_alert_cnt
                 badge_level = "warn"
         elif tab_id == "fulfillment":
-            if not (has_deliv or has_counts):
+            if not (has_deliv or has_counts or has_moves):
                 status = "locked"
             elif not (has_deliv and has_counts):
                 status = "partial"

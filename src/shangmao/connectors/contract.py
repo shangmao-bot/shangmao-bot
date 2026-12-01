@@ -107,6 +107,12 @@ def evaluate_contract(
             or pkg.tables.get("purchase_orders")
             or pkg.tables.get("deliveries")
             or pkg.tables.get("assignments")
+            or pkg.tables.get("inventory_moves")
+            or pkg.tables.get("stock_counts")
+            or pkg.tables.get("fee_items")
+            or pkg.tables.get("payments")
+            or pkg.tables.get("bank_receipts")
+            or pkg.tables.get("settlements")
             or pkg.extra_raw_docs
         )
     )
@@ -215,6 +221,12 @@ def evaluate_contract(
                 or row_counts.get("purchase_orders", 0) > 0
                 or row_counts.get("deliveries", 0) > 0
                 or row_counts.get("assignments", 0) > 0
+                or row_counts.get("inventory_moves", 0) > 0
+                or row_counts.get("stock_counts", 0) > 0
+                or row_counts.get("fee_items", 0) > 0
+                or row_counts.get("payments", 0) > 0
+                or row_counts.get("bank_receipts", 0) > 0
+                or row_counts.get("settlements", 0) > 0
                 or len(pkg.extra_raw_docs) > 0
             ):
                 report_warnings.append(

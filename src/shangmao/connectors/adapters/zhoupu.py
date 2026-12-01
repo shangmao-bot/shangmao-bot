@@ -81,6 +81,36 @@ _CUSTOMER_MASTER_HEADER_SETS: tuple[tuple[str, ...], ...] = (
     ("客户名称", "专属员工"),
     ("客户名称", "片区", "渠道"),
 )
+_PROFIT_LOSS_HEADER_SETS: tuple[tuple[str, ...], ...] = (
+    ("商品名称", "盈亏类型", "盈亏数量（小）"),
+    ("商品名称", "盈亏类型", "盈亏数量"),
+    ("商品名称", "盈亏数量（小）"),
+)
+_FEE_SUMMARY_HEADER_SETS: tuple[tuple[str, ...], ...] = (
+    ("单据类型", "费用类别", "费用金额(元)"),
+    ("单据类型", "费用类别", "费用金额"),
+    ("费用类别", "费用金额(元)"),
+    ("费用类别", "费用金额"),
+    ("费用类别", "金额"),
+)
+_CASHFLOW_HEADER_SETS: tuple[tuple[str, ...], ...] = (
+    ("账户名称", "单据编号", "单据类型", "收入", "支出"),
+    ("单据编号", "单据类型", "收入", "结算单位"),
+)
+_STOCK_COUNT_HEADER_SETS: tuple[tuple[str, ...], ...] = (
+    ("盘点盈亏单编号", "单据时间", "仓库", "状态"),
+    ("盘点盈亏单编号", "仓库", "状态"),
+)
+_DISPATCH_HEADER_SETS: tuple[tuple[str, ...], ...] = (
+    ("配送单号", "源订单号", "仓库", "状态"),
+    ("配送单号", "源订单号", "状态"),
+)
+_TRANSFER_SUMMARY_HEADER_SETS: tuple[tuple[str, ...], ...] = (
+    ("商品名称", "条形码", "入库数量"),
+    ("商品名称", "商品编号", "入库数量"),
+)
+_DOC_NO_DATE_RE = re.compile(r"^[A-Za-z]{2,6}(\d{2})(\d{2})(\d{2})")
+_BANK_ACCOUNT_TOKENS: tuple[str, ...] = ("银行", "对公", "网银", "支付宝", "微信", "公户")
 _QTY_WITH_UNIT_RE = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?)\s*([^\d\s,]+)?\s*$")
 _CONV_3TIER_RE = re.compile(
     r"^\s*(\d+(?:\.\d+)?)\D+=\s*(\d+(?:\.\d+)?)\D+=\s*(\d+(?:\.\d+)?)\D*\s*$"
@@ -179,6 +209,52 @@ def _parse_qty_with_unit(raw: str | None) -> tuple[Decimal | None, str]:
         return None, "个"
     unit = (m.group(2) or "个").strip() or "个"
     return dec, unit
+
+
+def _extract_period_end_date(preamble_rows: list[list[str]]) -> str | None:
+    """优先从表头前筛选区提取业务区间止日（自动跳过导出/制表/打印时间行）。"""
+    found: list[str] = []
+    for row in preamble_rows:
+        row_joined = " ".join(str(c or "") for c in row)
+        if any(tok in row_joined for tok in ("导出时间", "导出日期", "制表时间", "打印时间")):
+            continue
+        for cell in row:
+            for y, mo, dy in _SINGLE_ISO_DATE_RE.findall(str(cell or "")):
+                with contextlib.suppress(ValueError):
+                    found.append(date(int(y), int(mo), int(dy)).isoformat())
+    if found:
+        return max(found)
+    return _extract_preamble_end_date(preamble_rows)
+
+
+def _extract_preamble_warehouse(preamble_rows: list[list[str]]) -> str:
+    """从官表筛选区提取明确筛选的仓库名；若为「全部」或未筛选则返回「全仓汇总」。"""
+    for row in preamble_rows:
+        for i, cell in enumerate(row):
+            s = str(cell or "").strip()
+            if not s:
+                continue
+            kv = _split_kv_cell(s)
+            if kv and kv[0] in ("仓库", "盘点仓库"):
+                val = kv[1].strip()
+                if val and val not in ("全部", "不限", "所有", "all"):
+                    return val
+            if s.rstrip("：:") in ("仓库", "盘点仓库") and i + 1 < len(row):
+                val = str(row[i + 1] or "").strip()
+                if val and val not in ("全部", "不限", "所有", "all"):
+                    return val
+    return "全仓汇总"
+
+
+def _extract_doc_date(doc_no: str) -> str | None:
+    """从舟谱标准单号（如 SK261101000001 / YS261101...）解析业务日期。"""
+    m = _DOC_NO_DATE_RE.match(doc_no.strip())
+    if not m:
+        return None
+    try:
+        return date(2000 + int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat()
+    except ValueError:
+        return None
 
 
 def _extract_preamble_end_date(preamble_rows: list[list[str]]) -> str | None:
@@ -616,6 +692,33 @@ def load_zhoupu_package(
     customer_master_files = collect_unique_files(
         source_dir, ("*客户档案*.csv", "*客户档案*.xlsx")
     )
+    profit_loss_tab_files = collect_unique_files(
+        source_dir, ("*盈亏汇总*.csv", "*盈亏汇总*.xlsx")
+    )
+    fee_tab_files = collect_unique_files(
+        source_dir,
+        (
+            "*费用单汇总*.csv",
+            "*费用单汇总*.xlsx",
+            "*按费用类别*.csv",
+            "*按费用类别*.xlsx",
+            "*费用明细*.csv",
+            "*费用明细*.xlsx",
+        ),
+    )
+    cashflow_tab_files = collect_unique_files(
+        source_dir, ("*账户收支*.csv", "*账户收支*.xlsx")
+    )
+    stock_count_hdr_files = collect_unique_files(
+        source_dir, ("*盘点盈亏单*.csv", "*盘点盈亏单*.xlsx")
+    )
+    dispatch_hdr_files = collect_unique_files(
+        source_dir, ("*配送单*.csv", "*配送单*.xlsx")
+    )
+    transfer_summary_files = collect_unique_files(
+        source_dir,
+        ("*调拨汇总*.csv", "*调拨汇总*.xlsx", "*调拨报表汇总*.csv", "*调拨报表汇总*.xlsx"),
+    )
 
     has_sales_files = bool(sales_json_files or sales_tab_files)
     has_stock_files = bool(stock_json_files or stock_tab_files)
@@ -626,6 +729,12 @@ def load_zhoupu_package(
         or expiry_tab_files
         or delivery_tab_files
         or customer_master_files
+        or profit_loss_tab_files
+        or fee_tab_files
+        or cashflow_tab_files
+        or stock_count_hdr_files
+        or dispatch_hdr_files
+        or transfer_summary_files
     )
 
     if (
@@ -657,8 +766,12 @@ def load_zhoupu_package(
     returns_hdr: dict[str, dict[str, Any]] = {}
     return_lines: list[dict[str, Any]] = []
     inventory_snapshots: list[dict[str, Any]] = []
+    inventory_moves: list[dict[str, Any]] = []
     ar_snapshots: list[dict[str, Any]] = []
     assignments: list[dict[str, Any]] = []
+    fee_items: list[dict[str, Any]] = []
+    payments: list[dict[str, Any]] = []
+    bank_receipts: list[dict[str, Any]] = []
     purchase_orders: dict[str, dict[str, Any]] = {}
     purchase_order_lines: list[dict[str, Any]] = []
     extra_raw_docs: list[tuple[str, dict[str, Any]]] = []
@@ -3046,12 +3159,353 @@ def load_zhoupu_package(
             }
         )
 
+    # 盈亏汇总表（按商品盘盈/盘亏小单位数量）-> std_inventory_moves (move_kind='adjust')
+    prod_name_to_sku = {
+        str(p.get("name") or "").strip(): sk
+        for sk, p in products.items()
+        if str(p.get("name") or "").strip()
+    }
+    fallback_period_date = (
+        max(confirmed_dates)
+        if confirmed_dates
+        else datetime.now(timezone.utc).date().isoformat()
+    )
+    for plf in profit_loss_tab_files:
+        pl_res = load_tabular_with_meta(
+            plf, expected_header_sets=_PROFIT_LOSS_HEADER_SETS, file_role="舟谱盈亏汇总表"
+        )
+        if pl_res.blocking_error:
+            warnings.append(f"盈亏汇总表 {plf.name} 未能识别表头，已跳过：{pl_res.blocking_error}")
+            continue
+        files_read_meta.append(
+            _file_entry_meta(
+                pl_res,
+                grain="inventory_adjust_move",
+                key_columns=["商品名称", "盈亏类型", "盈亏数量（小）"],
+            )
+        )
+        _record_empty_tail_notice(
+            pl_res, role="盈亏汇总表", warnings=warnings, diagnostics=diagnostics
+        )
+        pl_bdate = _extract_period_end_date(pl_res.preamble_rows) or fallback_period_date
+        pl_wh = _extract_preamble_warehouse(pl_res.preamble_rows)
+        pl_wh_type = "virtual" if pl_wh == "全仓汇总" else "main"
+        for plrec in pl_res.records:
+            pname = str(_pick_zp_opt(plrec, ("商品名称", "商品")) or "").strip()
+            if not pname or any(tok in pname for tok in ("合计", "总计")):
+                continue
+            pl_type = str(_pick_zp_opt(plrec, ("盈亏类型", "类型")) or "").strip()
+            raw_qty = _pick_zp_opt(plrec, ("盈亏数量（小）", "盈亏数量(小)", "盈亏数量"))
+            q_dec, q_bad = parse_optional_decimal(raw_qty)
+            if q_bad or q_dec is None or q_dec == Decimal(0):
+                continue
+            row_wh = str(_pick_zp_opt(plrec, ("仓库",)) or "").strip() or pl_wh
+            row_wh_type = "virtual" if row_wh == "全仓汇总" else pl_wh_type
+            warehouses.setdefault(row_wh, {"name": row_wh, "warehouse_type": row_wh_type})
+            conv = product_conv_map.get(pname) or {}
+            raw_sku = str(
+                _pick_zp_opt(plrec, ("条形码", "条码", "商品编号"))
+                or conv.get("preferred_sku")
+                or prod_name_to_sku.get(pname)
+                or pname
+            ).strip()
+            sku = re.sub(r"^(\d+)\.0+$", r"\1", raw_sku)
+            products.setdefault(
+                sku,
+                {
+                    "sku": sku,
+                    "name": pname,
+                    "base_category": str(conv.get("category") or "未分类"),
+                },
+            )
+            is_loss = ("亏" in pl_type) or (q_dec < Decimal(0))
+            inventory_moves.append(
+                {
+                    "doc_no": f"ZP-ADJ-{pl_bdate}",
+                    "line_no": str(len(inventory_moves) + 1),
+                    "business_date": pl_bdate,
+                    "source_doc_no": f"ZP-YK-{pl_bdate}",
+                    "move_kind": "adjust",
+                    "sku": sku,
+                    "base_qty": _fmt_qty(abs(q_dec)),
+                    "from_warehouse": row_wh if is_loss else None,
+                    "to_warehouse": None if is_loss else row_wh,
+                }
+            )
+    if inventory_moves:
+        diagnostics.append(
+            {
+                "source": "盈亏汇总表（库存盈亏调整流水）",
+                "status": "ok",
+                "detail": f"读取 {len(inventory_moves)} 条盘盈/盘亏商品级库存调整流水",
+            }
+        )
+
+    # 费用单汇总表 / 费用明细 -> std_fee_items
+    for ff in fee_tab_files:
+        f_res = load_tabular_with_meta(
+            ff, expected_header_sets=_FEE_SUMMARY_HEADER_SETS, file_role="舟谱费用单汇总表"
+        )
+        if f_res.blocking_error:
+            warnings.append(f"费用单汇总表 {ff.name} 未能识别表头，已跳过：{f_res.blocking_error}")
+            continue
+        files_read_meta.append(
+            _file_entry_meta(
+                f_res,
+                grain="fee_item",
+                key_columns=["单据类型", "费用类别", "费用金额(元)"],
+            )
+        )
+        _record_empty_tail_notice(
+            f_res, role="费用单汇总表", warnings=warnings, diagnostics=diagnostics
+        )
+        f_bdate_default = _extract_period_end_date(f_res.preamble_rows) or fallback_period_date
+        for frec in f_res.records:
+            f_doc_type = str(_pick_zp_opt(frec, ("单据类型",)) or "").strip()
+            f_cat = str(_pick_zp_opt(frec, ("费用类别", "费用类型", "费用项目")) or "").strip()
+            if not (f_doc_type or f_cat) or any(
+                tok in (f_doc_type + f_cat) for tok in ("合计", "总计")
+            ):
+                continue
+            amt_raw = _pick_zp_opt(frec, ("费用金额(元)", "费用金额（元）", "费用金额", "金额"))
+            amt_clean = amt_raw.lstrip("¥￥").strip() if amt_raw is not None else None
+            amt_dec, amt_bad = parse_optional_decimal(amt_clean)
+            if amt_bad or amt_dec is None or amt_dec == Decimal(0):
+                continue
+            row_date = str(_pick_zp_opt(frec, ("单据时间", "业务日期", "日期")) or "").strip()[:10]
+            bdate = row_date if len(row_date) == 10 and row_date[4:5] == "-" else f_bdate_default
+            row_doc = str(_pick_zp_opt(frec, ("单据编号", "费用单号")) or "").strip()
+            charge_lbl = (
+                f"{f_doc_type} · {f_cat}" if (f_doc_type and f_cat) else (f_cat or f_doc_type)
+            )
+            fee_items.append(
+                {
+                    "doc_no": row_doc or f"ZP-FEE-{bdate}",
+                    "line_no": str(len(fee_items) + 1),
+                    "business_date": bdate,
+                    "charge_type": charge_lbl,
+                    "amount": _fmt_yuan(amt_dec),
+                }
+            )
+    if fee_items:
+        diagnostics.append(
+            {
+                "source": "费用单汇总表（已确认费用）",
+                "status": "ok",
+                "detail": f"读取 {len(fee_items)} 条官方费用记录入湖标准费用表",
+            }
+        )
+
+    # 账户收支明细表 -> std_payments（客户收款/预收款）+ std_bank_receipts（银行账户入账）
+    seen_payment_docs: set[str] = set()
+    seen_bank_docs: set[str] = set()
+    for cff in cashflow_tab_files:
+        cf_res = load_tabular_with_meta(
+            cff, expected_header_sets=_CASHFLOW_HEADER_SETS, file_role="舟谱账户收支明细"
+        )
+        if cf_res.blocking_error:
+            warnings.append(
+                f"账户收支明细 {cff.name} 未能识别表头，已跳过：{cf_res.blocking_error}"
+            )
+            continue
+        files_read_meta.append(
+            _file_entry_meta(
+                cf_res,
+                grain="cashflow_receipt",
+                key_columns=["账户名称", "单据编号", "单据类型", "收入", "结算单位"],
+            )
+        )
+        _record_empty_tail_notice(
+            cf_res, role="账户收支明细", warnings=warnings, diagnostics=diagnostics
+        )
+        cf_bdate_default = _extract_period_end_date(cf_res.preamble_rows) or fallback_period_date
+        for crec in cf_res.records:
+            c_doc = str(_pick_zp_opt(crec, ("单据编号",)) or "").strip()
+            c_type = str(_pick_zp_opt(crec, ("单据类型",)) or "").strip()
+            c_status = str(_pick_zp_opt(crec, ("单据状态", "状态")) or "").strip()
+            c_acct = str(_pick_zp_opt(crec, ("账户名称",)) or "").strip()
+            if (
+                not c_doc
+                or not c_type
+                or c_type == "期初余额"
+                or any(tok in (c_acct + c_doc) for tok in ("小计", "合计", "总计"))
+                or any(tok in c_status for tok in ("作废", "取消", "驳回"))
+            ):
+                continue
+            in_raw = _pick_zp_opt(crec, ("收入", "收款金额"))
+            in_clean = in_raw.lstrip("¥￥").strip() if in_raw is not None else None
+            in_dec, in_bad = parse_optional_decimal(in_clean)
+            if in_bad or in_dec is None or in_dec <= Decimal(0):
+                continue
+            c_bdate = _extract_doc_date(c_doc) or cf_bdate_default
+            c_cust = str(_pick_zp_opt(crec, ("结算单位", "客户名称", "客户")) or "").strip()
+            if c_type in ("收款单", "预收款单") and c_cust and c_doc not in seen_payment_docs:
+                seen_payment_docs.add(c_doc)
+                customers.setdefault(
+                    c_cust,
+                    {"external_code": c_cust, "name": c_cust, "customer_role": "terminal"},
+                )
+                payments.append(
+                    {
+                        "doc_no": c_doc,
+                        "business_date": c_bdate,
+                        "customer_name": c_cust,
+                        "amount": _fmt_yuan(in_dec),
+                    }
+                )
+            if any(tok in c_acct for tok in _BANK_ACCOUNT_TOKENS):
+                br_doc = f"BR-{c_doc}"
+                if br_doc not in seen_bank_docs:
+                    seen_bank_docs.add(br_doc)
+                    bank_receipts.append(
+                        {
+                            "doc_no": br_doc,
+                            "business_date": c_bdate,
+                            "amount": _fmt_yuan(in_dec),
+                        }
+                    )
+    if payments or bank_receipts:
+        diagnostics.append(
+            {
+                "source": "账户收支明细（实收回款与银行入账）",
+                "status": "ok",
+                "detail": (
+                    f"读取 {len(payments)} 笔客户实收/预收款及 {len(bank_receipts)} 笔银行账户入账"
+                ),
+            }
+        )
+
+    # 盘点盈亏单（单头）、配送单（单头）、调拨汇总表（无双向仓明细）按 Fail-Closed 留存原始凭据
+    sc_hdr_cnt = 0
+    for scf in stock_count_hdr_files:
+        sc_res = load_tabular_with_meta(
+            scf, expected_header_sets=_STOCK_COUNT_HEADER_SETS, file_role="舟谱盘点盈亏单"
+        )
+        if sc_res.blocking_error:
+            continue
+        files_read_meta.append(
+            _file_entry_meta(
+                sc_res,
+                grain="stock_count_header",
+                key_columns=["盘点盈亏单编号", "单据时间", "仓库", "状态"],
+            )
+        )
+        for srec in sc_res.records:
+            sdn = str(_pick_zp_opt(srec, ("盘点盈亏单编号",)) or "").strip()
+            sst = str(_pick_zp_opt(srec, ("状态",)) or "").strip()
+            if not sdn or any(tok in sst for tok in ("作废", "取消")):
+                continue
+            extra_raw_docs.append(
+                (
+                    "zhoupu_stock_count_header",
+                    {
+                        "doc_no": sdn,
+                        "doc_time": str(_pick_zp_opt(srec, ("单据时间", "盘点时间")) or "").strip(),
+                        "warehouse": str(_pick_zp_opt(srec, ("仓库",)) or "").strip(),
+                        "status": sst,
+                        "cost_amount": str(_pick_zp_opt(srec, ("记账成本金额",)) or "").strip(),
+                    },
+                )
+            )
+            sc_hdr_cnt += 1
+    if sc_hdr_cnt:
+        diagnostics.append(
+            {
+                "source": "盘点盈亏单（单头凭据）",
+                "status": "partial_grain",
+                "detail": f"已留存 {sc_hdr_cnt} 张已审核盘点单头凭据（明细由盈亏汇总表承载）",
+            }
+        )
+
+    disp_hdr_cnt = 0
+    for dpf in dispatch_hdr_files:
+        dp_res = load_tabular_with_meta(
+            dpf, expected_header_sets=_DISPATCH_HEADER_SETS, file_role="舟谱配送单"
+        )
+        if dp_res.blocking_error:
+            continue
+        files_read_meta.append(
+            _file_entry_meta(
+                dp_res,
+                grain="dispatch_header",
+                key_columns=["配送单号", "源订单号", "仓库", "状态", "签收时间"],
+            )
+        )
+        for drec in dp_res.records:
+            ddn = str(_pick_zp_opt(drec, ("配送单号",)) or "").strip()
+            dst = str(_pick_zp_opt(drec, ("状态",)) or "").strip()
+            if not ddn or "取消" in dst or "作废" in dst:
+                continue
+            extra_raw_docs.append(
+                (
+                    "zhoupu_dispatch_header",
+                    {
+                        "doc_no": ddn,
+                        "source_order_no": str(_pick_zp_opt(drec, ("源订单号",)) or "").strip(),
+                        "warehouse": str(_pick_zp_opt(drec, ("仓库",)) or "").strip(),
+                        "status": dst,
+                        "signed_time": str(_pick_zp_opt(drec, ("签收时间",)) or "").strip(),
+                    },
+                )
+            )
+            disp_hdr_cnt += 1
+    if disp_hdr_cnt:
+        diagnostics.append(
+            {
+                "source": "配送单（签收单头凭据）",
+                "status": "partial_grain",
+                "detail": f"已留存 {disp_hdr_cnt} 张配送签收单头（缺商品级行量不虚构履约行）",
+            }
+        )
+
+    tr_sum_cnt = 0
+    for trf in transfer_summary_files:
+        tr_res = load_tabular_with_meta(
+            trf, expected_header_sets=_TRANSFER_SUMMARY_HEADER_SETS, file_role="舟谱调拨汇总表"
+        )
+        if tr_res.blocking_error:
+            continue
+        files_read_meta.append(
+            _file_entry_meta(
+                tr_res,
+                grain="transfer_summary",
+                key_columns=["商品名称", "条形码", "入库数量"],
+            )
+        )
+        for trec in tr_res.records:
+            tname = str(_pick_zp_opt(trec, ("商品名称",)) or "").strip()
+            if not tname or any(tok in tname for tok in ("合计", "总计")):
+                continue
+            extra_raw_docs.append(
+                (
+                    "zhoupu_transfer_summary",
+                    {
+                        "sku": str(_pick_zp_opt(trec, ("条形码", "商品编号")) or tname).strip(),
+                        "qty": str(_pick_zp_opt(trec, ("入库数量",)) or "").strip(),
+                        "unit": str(_pick_zp_opt(trec, ("单位名称",)) or "").strip(),
+                    },
+                )
+            )
+            tr_sum_cnt += 1
+    if tr_sum_cnt:
+        diagnostics.append(
+            {
+                "source": "调拨汇总表（汇总凭据）",
+                "status": "partial_grain",
+                "detail": f"已留存 {tr_sum_cnt} 条商品调拨汇总凭据（无双向仓明细不虚构调入调出仓）",
+            }
+        )
+
     if (
         not sales_orders
         and not inventory_snapshots
+        and not inventory_moves
         and not ar_snapshots
         and not purchase_orders
         and not assignments
+        and not fee_items
+        and not payments
+        and not bank_receipts
         and not extra_raw_docs
         and not returns_hdr
     ):
@@ -3173,8 +3627,16 @@ def load_zhoupu_package(
         tables["return_lines"] = return_lines
     if inventory_snapshots:
         tables["inventory_snapshots"] = inventory_snapshots
+    if inventory_moves:
+        tables["inventory_moves"] = inventory_moves
     if ar_snapshots:
         tables["ar_snapshots"] = ar_snapshots
+    if fee_items:
+        tables["fee_items"] = fee_items
+    if payments:
+        tables["payments"] = payments
+    if bank_receipts:
+        tables["bank_receipts"] = bank_receipts
     if purchase_orders:
         tables["purchase_orders"] = list(purchase_orders.values())
     if purchase_order_lines:
@@ -3231,6 +3693,10 @@ def load_zhoupu_package(
             *[str(r["business_date"]) for r in returns_hdr.values()],
             *[str(a["snapshot_date"]) for a in ar_snapshots],
             *[str(po["business_date"]) for po in purchase_orders.values()],
+            *[str(mv["business_date"]) for mv in inventory_moves],
+            *[str(fi["business_date"]) for fi in fee_items],
+            *[str(pm["business_date"]) for pm in payments],
+            *[str(br["business_date"]) for br in bank_receipts],
         ],
         cutoff_at=cutoff_at,
         source_totals={
@@ -3240,8 +3706,12 @@ def load_zhoupu_package(
             "return_headers": len(returns_hdr),
             "return_lines": len(return_lines),
             "inventory_snapshots": len(inventory_snapshots),
+            "inventory_moves": len(inventory_moves),
             "ar_snapshots": len(ar_snapshots),
             "assignments": len(assignments),
+            "fee_items": len(fee_items),
+            "payments": len(payments),
+            "bank_receipts": len(bank_receipts),
             "purchase_orders": len(purchase_orders),
             "purchase_order_lines": len(purchase_order_lines),
             "sales_cost_matched_lines": sales_cost_matched_lines,

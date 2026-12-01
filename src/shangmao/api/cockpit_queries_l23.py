@@ -1364,23 +1364,56 @@ def query_fulfillment(
 
     # 库存移动凭据
     moves: list[dict[str, Any]] = []
+    moves_total_count = 0
+    adjust_gain_count = 0
+    adjust_loss_count = 0
     if has_moves:
-        m_raw = (
+        move_params = {"t": viewer.tenant_id, "sku": filters.sku, "wh": filters.warehouse}
+        mc_row = (
             session.execute(
                 text(
                     """
-                    SELECT doc_no, source_doc_no, business_date::text AS bdate, move_kind,
-                           sku, from_warehouse, to_warehouse, base_qty
+                    SELECT COUNT(*) AS total_cnt,
+                           COUNT(*) FILTER (
+                               WHERE move_kind = 'adjust' AND to_warehouse IS NOT NULL
+                           ) AS gain_cnt,
+                           COUNT(*) FILTER (
+                               WHERE move_kind = 'adjust' AND from_warehouse IS NOT NULL
+                           ) AS loss_cnt
                     FROM std_inventory_moves
                     WHERE tenant_id = :t
                       AND (CAST(:sku AS text) IS NULL OR sku = CAST(:sku AS text))
                       AND (CAST(:wh AS text) IS NULL OR from_warehouse = CAST(:wh AS text)
                            OR to_warehouse = CAST(:wh AS text))
-                    ORDER BY business_date DESC, doc_no, line_no
+                    """
+                ),
+                move_params,
+            )
+            .mappings()
+            .one()
+        )
+        moves_total_count = int(mc_row["total_cnt"] or 0)
+        adjust_gain_count = int(mc_row["gain_cnt"] or 0)
+        adjust_loss_count = int(mc_row["loss_cnt"] or 0)
+        m_raw = (
+            session.execute(
+                text(
+                    """
+                    SELECT m.doc_no, m.source_doc_no, m.business_date::text AS bdate, m.move_kind,
+                           m.sku, p.name AS product_name, m.from_warehouse, m.to_warehouse,
+                           m.base_qty
+                    FROM std_inventory_moves m
+                    LEFT JOIN std_products p
+                      ON p.tenant_id = m.tenant_id AND p.sku = m.sku
+                    WHERE m.tenant_id = :t
+                      AND (CAST(:sku AS text) IS NULL OR m.sku = CAST(:sku AS text))
+                      AND (CAST(:wh AS text) IS NULL OR m.from_warehouse = CAST(:wh AS text)
+                           OR m.to_warehouse = CAST(:wh AS text))
+                    ORDER BY m.business_date DESC, m.doc_no, m.line_no
                     LIMIT 100
                     """
                 ),
-                {"t": viewer.tenant_id, "sku": filters.sku, "wh": filters.warehouse},
+                move_params,
             )
             .mappings()
             .all()
@@ -1397,6 +1430,7 @@ def query_fulfillment(
                     "business_date": str(mr["bdate"]),
                     "move_kind": str(mr["move_kind"]),
                     "sku": str(mr["sku"]),
+                    "product_name": str(mr["product_name"]) if mr["product_name"] else None,
                     "from_warehouse": mr["from_warehouse"],
                     "to_warehouse": mr["to_warehouse"],
                     "base_qty": float(Decimal(str(mr["base_qty"]))),
@@ -1539,6 +1573,9 @@ def query_fulfillment(
                 ),
                 "carrier_conflict_count": conflict_count,
                 "deliveries_missing_warehouse_count": deliveries_missing_warehouse_count,
+                "inventory_moves_count": moves_total_count,
+                "adjust_gain_count": adjust_gain_count,
+                "adjust_loss_count": adjust_loss_count,
             },
             "blocks": {
                 "deliveries_ready": has_deliv,
@@ -1783,6 +1820,25 @@ def query_expenses_roi(
             ledger_rows.append(row_d)
 
     settlements = _settlement_rows_with_links(session, viewer) if has_settle else []
+    bank_receipts_count: int | None = None
+    bank_receipts_total_cents: int | None = None
+    if has_receipts:
+        br_row = (
+            session.execute(
+                text(
+                    "SELECT COUNT(*) AS cnt,"
+                    "       CAST(COALESCE(SUM(amount_cents), 0) AS BIGINT) AS total_cents"
+                    " FROM std_bank_receipts"
+                    " WHERE tenant_id = :t"
+                    "   AND business_date >= :ps AND business_date < :pe"
+                ),
+                {"t": viewer.tenant_id, "ps": filters.period_start, "pe": filters.period_end},
+            )
+            .mappings()
+            .one()
+        )
+        bank_receipts_count = int(br_row["cnt"] or 0)
+        bank_receipts_total_cents = int(br_row["total_cents"] or 0)
     missing_tables = []
     if not has_fee:
         missing_tables.append("std_fee_items")
@@ -1824,6 +1880,8 @@ def query_expenses_roi(
                 ),
                 "unallocated_fee_cents": unallocated_cents,
                 "net_sales_cents": net_sales_opt,
+                "bank_receipts_count": bank_receipts_count,
+                "bank_receipts_total_cents": bank_receipts_total_cents,
                 **ledger_totals,
             },
             "blocks": {
