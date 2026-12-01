@@ -1,0 +1,11 @@
+role: boss
+title: 总裁助理（经营总览与重点会谈沉淀）
+duties:
+  - 经营三数与趋势
+  - 录音卡会谈 -> 个人库 -> 5 秒确认入公司档
+  - 议事状态机结论呈批（三种合法结论）
+boundaries:
+  - 个人库只本人可见，连另一个老板账号也穿不透
+  - 议事只能给 INSUFFICIENT_EVIDENCE / PENDING_DECISION / APPROVED_DECISION
+allowed_templates: [period_net_sales, customer_ar_detail, recent_orders, warehouse_stock, active_policies]
+quiz: []

@@ -1,0 +1,179 @@
+"""Host 请求头白名单校验中间件（防 DNS Rebinding / Host Header Injection，V21-WO-04/06）。"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import re
+from collections.abc import Awaitable, Callable, Iterable, MutableMapping
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from shangmao.auth.network_info import load_remote_access_config
+
+ASGIApp = Callable[
+    [
+        MutableMapping[str, Any],
+        Callable[[], Awaitable[MutableMapping[str, Any]]],
+        Callable[[MutableMapping[str, Any]], Awaitable[None]],
+    ],
+    Awaitable[None],
+]
+
+_HOST_CHAR_RE = re.compile(r"^[a-z0-9.\-:\[\]]+$")
+
+
+def normalize_hostname(raw_host: str) -> str | None:
+    """解析并归一化 Host 头（去除端口，校验合法主机名/IP），非法返回 None。"""
+    cleaned = (raw_host or "").strip().lower()
+    if not cleaned or len(cleaned) > 255:
+        return None
+    if not _HOST_CHAR_RE.fullmatch(cleaned):
+        return None
+    # IPv6 字面量，如 [::1]:8000
+    if cleaned.startswith("["):
+        end = cleaned.find("]")
+        if end < 0:
+            return None
+        host_part = cleaned[1:end]
+        rest = cleaned[end + 1 :]
+        if rest and (not rest.startswith(":") or not rest[1:].isdigit()):
+            return None
+        try:
+            return str(ipaddress.ip_address(host_part))
+        except ValueError:
+            return None
+
+    # IPv4 或域名，可选 :port
+    if cleaned.count(":") > 1:
+        return None
+    host_part, sep, port_part = cleaned.partition(":")
+    if sep and (not port_part.isdigit() or not (1 <= int(port_part) <= 65535)):
+        return None
+    if not host_part or host_part.startswith(".") or host_part.endswith(".") or ".." in host_part:
+        return None
+    return host_part
+
+
+def parse_allowed_hosts(explicit: Iterable[str] | None = None) -> set[str]:
+    """合并显式参数、SMB_ALLOWED_HOSTS 与 SMB_PUBLIC_BASE_URL 中的合法主机名白名单。"""
+    hosts: set[str] = set()
+    sources: list[str] = []
+    if explicit:
+        sources.extend(explicit)
+    env_raw = (os.getenv("SMB_ALLOWED_HOSTS") or "").strip()
+    if env_raw:
+        sources.extend(item.strip() for item in env_raw.split(",") if item.strip())
+    pub_url = (os.getenv("SMB_PUBLIC_BASE_URL") or "").strip()
+    if pub_url:
+        parsed = urlparse(pub_url)
+        if parsed.hostname:
+            sources.append(parsed.hostname)
+    for item in sources:
+        if item == "*":
+            continue
+        if item.startswith("*.") and len(item) > 2:
+            norm_sub = normalize_hostname(item[2:])
+            if norm_sub:
+                hosts.add(f"*.{norm_sub}")
+            continue
+        norm = normalize_hostname(item)
+        if norm:
+            hosts.add(norm)
+    return hosts
+
+
+def is_host_allowed(raw_host: str, *, allowed_hosts: set[str] | None) -> bool:
+    """校验单个 Host 头；若配置了白名单则必须命中白名单，否则仅拒绝格式畸形 Host。"""
+    norm = normalize_hostname(raw_host)
+    if norm is None:
+        return False
+    if not allowed_hosts:
+        return True
+    if norm in allowed_hosts:
+        return True
+    # 支持通配子域（如 *.example.com）
+    for pattern in allowed_hosts:
+        if pattern.startswith("*.") and len(pattern) > 2:
+            suffix = pattern[1:]
+            if norm.endswith(suffix) and len(norm) > len(suffix):
+                return True
+    return False
+
+
+class HostGuardMiddleware:
+    """原生 ASGI Host 白名单中间件（防 DNS Rebinding 攻击）。"""
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        allowed_hosts: Iterable[str] | None = None,
+        config_dir: Path | None = None,
+    ) -> None:
+        self.app = app
+        self._explicit = tuple(allowed_hosts) if allowed_hosts is not None else None
+        self._config_dir = config_dir
+
+    async def __call__(
+        self,
+        scope: MutableMapping[str, Any],
+        receive: Callable[[], Awaitable[MutableMapping[str, Any]]],
+        send: Callable[[MutableMapping[str, Any]], Awaitable[None]],
+    ) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        host_values = [
+            v.decode("latin-1", errors="ignore")
+            for k, v in (scope.get("headers") or ())
+            if k.lower() == b"host"
+        ]
+        # 拒绝缺失或多 Host 头（HTTP 请求走私常见手法）
+        if len(host_values) != 1:
+            await self._reject(send, status=400, detail="Host 请求头缺失或重复")
+            return
+
+        configured = parse_allowed_hosts(self._explicit)
+        # 启用白名单（如局域网/生产模式）时，始终允许回环与后台已保存的外网 HTTPS 域名
+        if configured:
+            configured.update({"127.0.0.1", "localhost", "::1"})
+            remote_cfg = load_remote_access_config(self._config_dir)
+            if remote_cfg.public_base_url:
+                parsed_pub = urlparse(remote_cfg.public_base_url)
+                if parsed_pub.hostname:
+                    configured.add(parsed_pub.hostname.lower())
+
+        if not is_host_allowed(host_values[0], allowed_hosts=configured or None):
+            await self._reject(
+                send,
+                status=400,
+                detail="请求 Host 不在允许白名单内（已阻断潜在 DNS Rebinding）",
+            )
+            return
+
+        await self.app(scope, receive, send)
+
+    @staticmethod
+    async def _reject(
+        send: Callable[[MutableMapping[str, Any]], Awaitable[None]],
+        *,
+        status: int,
+        detail: str,
+    ) -> None:
+        body = json.dumps({"detail": detail}, ensure_ascii=False).encode("utf-8")
+        await send(
+            {
+                "type": "http.response.start",
+                "status": status,
+                "headers": [
+                    (b"content-type", b"application/json; charset=utf-8"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                    (b"cache-control", b"no-store"),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body, "more_body": False})

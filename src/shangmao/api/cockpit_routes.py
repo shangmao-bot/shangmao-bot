@@ -1,0 +1,558 @@
+"""FastAPI 驾驶舱工作台路由（/cockpit 与 /api/workbench/*）。"""
+
+from __future__ import annotations
+
+from datetime import date
+from pathlib import Path
+from typing import Annotated, Any, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+
+from shangmao.api.cockpit_auth import (
+    ALL_ROLES,
+    STAFF_ROLE_SET,
+    TAB_ROLES,
+    require_not_demo,
+    require_roles,
+    require_same_origin,
+    require_write_allowed,
+    resolve_viewer,
+    try_resolve_viewer,
+)
+from shangmao.api.cockpit_queries import (
+    CockpitFilters,
+    issue_detail_link,
+    query_bootstrap,
+    query_data_ontology,
+    query_efficiency,
+    query_operations,
+    query_overview,
+    query_products,
+    query_weekly,
+    resolve_filters,
+)
+from shangmao.api.cockpit_queries_interactive import (
+    execute_confirm_rule,
+    execute_replay_quarantine,
+    execute_revoke_rule,
+    query_attribution,
+    query_discover,
+    query_preview_rule,
+    query_quarantine,
+)
+from shangmao.api.cockpit_queries_l23 import (
+    query_expenses_roi,
+    query_finance,
+    query_fulfillment,
+    query_procurement,
+)
+from shangmao.api.cockpit_schemas import (
+    BootstrapResponse,
+    ConfirmRuleRequest,
+    DetailLinkResponse,
+    PreviewRuleRequest,
+    ReplayQuarantineRequest,
+    RevokeRuleRequest,
+    TabEnvelope,
+)
+from shangmao.api.legal import inject_agpl_footer
+from shangmao.db.engine import app_engine
+from shangmao.db.session import rls_session
+from shangmao.modules.routes import register_module_routes
+
+LocalCredentials = Annotated[HTTPBasicCredentials | None, Depends(HTTPBasic(auto_error=False))]
+_STATIC_COCKPIT = Path(__file__).parent / "static" / "cockpit"
+
+
+def _common_filters(
+    period_start: date | None = None,
+    period_end: date | None = None,
+    preset: Literal["7d", "30d"] | None = None,
+    as_of_date: date | None = None,
+    dim_key: str | None = None,
+    dim_node: str | None = None,
+    dimension_as_of: Literal["event_date", "current"] = "event_date",
+    warehouse: str | None = None,
+    sku: str | None = None,
+    category: str | None = None,
+) -> dict[str, str | None]:
+    return {
+        "period_start": period_start.isoformat() if period_start else None,
+        "period_end": period_end.isoformat() if period_end else None,
+        "preset": preset,
+        "as_of_date": as_of_date.isoformat() if as_of_date else None,
+        "dim_key": dim_key,
+        "dim_node": dim_node,
+        "dimension_as_of": dimension_as_of,
+        "warehouse": warehouse,
+        "sku": sku,
+        "category": category,
+    }
+
+
+FilterDep = Annotated[dict[str, str | None], Depends(_common_filters)]
+
+
+def build_cockpit_router(
+    *,
+    config_dir: Path | None = None,
+    local_identity: tuple[str, str, str] | None = None,
+) -> APIRouter:
+    """构建驾驶舱静态入口与只读/受控交互 JSON API 路由器。"""
+    router = APIRouter()
+
+    _BASIC_CHALLENGE = {"WWW-Authenticate": 'Basic realm="ShangmaoBot"'}
+
+    def _needs_basic_challenge(
+        request: Request,
+        credentials: LocalCredentials,
+        *,
+        demo: int,
+        local: int,
+    ) -> bool:
+        if local and local_identity and not credentials:
+            return True
+        try:
+            viewer = try_resolve_viewer(request, demo, credentials, local_identity)
+        except HTTPException as exc:
+            # 浏览器自动填充了同主机其他端口的旧 Basic 口令或输错口令时，
+            # HTML 入口页应按 RFC 7617 重新返回 401 Basic 弹窗，避免用户卡死在 403 JSON。
+            if (
+                exc.status_code == 403
+                and exc.detail == "本机工作台身份验证失败"
+                and credentials is not None
+                and local_identity is not None
+            ):
+                return True
+            raise
+        return bool(viewer is None and local_identity and not demo)
+
+    @router.get("/cockpit", response_class=HTMLResponse)
+    def cockpit_shell(
+        request: Request,
+        credentials: LocalCredentials,
+        demo: int = 0,
+        local: int = 0,
+    ) -> HTMLResponse:
+        if _needs_basic_challenge(request, credentials, demo=demo, local=local):
+            raise HTTPException(
+                401, "输入本机工作台账号与口令", headers=_BASIC_CHALLENGE
+            )
+        html = inject_agpl_footer((_STATIC_COCKPIT / "index.html").read_text(encoding="utf-8"))
+        return HTMLResponse(content=html)
+
+    def _serve_mobile_shell(
+        request: Request,
+        credentials: LocalCredentials,
+        *,
+        demo: int,
+        local: int,
+        redirect_to_root: bool,
+    ) -> Response:
+        # RFC 7617 Basic Auth 保护空间按路径父目录生效：未带凭据访问 /cockpit/m 时
+        # 若原地 401，浏览器仅在 /cockpit/ 缓存凭据，随后调用 /api/workbench/* 会 403。
+        # 先 302 到根路径层级 /m 完成 401 鉴权，即可覆盖 "/" 下全部 API 与 /d/* 短链。
+        if _needs_basic_challenge(request, credentials, demo=demo, local=local):
+            if redirect_to_root:
+                target = "/m?local=1" if local else "/m"
+                return RedirectResponse(
+                    url=target,
+                    status_code=302,
+                    headers={"Cache-Control": "no-store"},
+                )
+            raise HTTPException(
+                401, "输入本机工作台账号与口令", headers=_BASIC_CHALLENGE
+            )
+        html = inject_agpl_footer(
+            (_STATIC_COCKPIT / "mobile" / "index.html").read_text(encoding="utf-8")
+        )
+        return HTMLResponse(content=html, headers={"Cache-Control": "no-store"})
+
+    @router.get("/m", response_class=HTMLResponse)
+    def cockpit_mobile_root_shell(
+        request: Request,
+        credentials: LocalCredentials,
+        demo: int = 0,
+        local: int = 0,
+    ) -> Response:
+        return _serve_mobile_shell(
+            request, credentials, demo=demo, local=local, redirect_to_root=False
+        )
+
+    @router.get("/cockpit/m", response_class=HTMLResponse)
+    def cockpit_mobile_shell(
+        request: Request,
+        credentials: LocalCredentials,
+        demo: int = 0,
+        local: int = 0,
+    ) -> Response:
+        return _serve_mobile_shell(
+            request, credentials, demo=demo, local=local, redirect_to_root=True
+        )
+
+    @router.get("/api/workbench/bootstrap", response_model=BootstrapResponse)
+    def api_bootstrap(
+        request: Request,
+        credentials: LocalCredentials,
+        demo: int = 0,
+    ) -> BootstrapResponse:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        with rls_session(
+            viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+        ) as session:
+            return query_bootstrap(session, viewer)
+
+    def _resolve_from_query(
+        session: object, viewer: object, raw: dict[str, str | None]
+    ) -> CockpitFilters:
+        from sqlalchemy.orm import Session
+
+        from shangmao.api.cockpit_auth import ViewerContext
+
+        assert isinstance(session, Session)
+        assert isinstance(viewer, ViewerContext)
+        ps_raw = raw["period_start"]
+        pe_raw = raw["period_end"]
+        if bool(ps_raw) != bool(pe_raw):
+            raise HTTPException(422, "period_start 与 period_end 必须成对传入")
+        if ps_raw and pe_raw and date.fromisoformat(ps_raw) >= date.fromisoformat(pe_raw):
+            raise HTTPException(422, "period_start 必须早于 period_end")
+        dim_as_of: Literal["event_date", "current"] = (
+            "current" if raw["dimension_as_of"] == "current" else "event_date"
+        )
+        filters = resolve_filters(
+            session,
+            viewer,
+            period_start=ps_raw,
+            period_end=pe_raw,
+            preset=raw["preset"],
+            as_of_date=raw["as_of_date"],
+            dim_key=raw["dim_key"],
+            dim_node=raw["dim_node"],
+            dimension_as_of=dim_as_of,
+            warehouse=raw["warehouse"],
+            sku=raw["sku"],
+            category=raw["category"],
+        )
+        ps_d = date.fromisoformat(filters.period_start)
+        pe_d = date.fromisoformat(filters.period_end)
+        as_of_d = date.fromisoformat(filters.as_of_date)
+        if ps_d >= pe_d:
+            raise HTTPException(422, "period_start 必须早于 period_end")
+        if not (ps_d <= as_of_d < pe_d):
+            raise HTTPException(422, "as_of_date 必须落在 [period_start, period_end) 期间内")
+        return filters
+
+    @router.get("/api/workbench/overview", response_model=TabEnvelope)
+    def api_overview(
+        request: Request,
+        credentials: LocalCredentials,
+        f: FilterDep,
+        demo: int = 0,
+    ) -> TabEnvelope:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, TAB_ROLES["overview"], label="经营总览")
+        with rls_session(
+            viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+        ) as session:
+            return query_overview(session, viewer, _resolve_from_query(session, viewer, f))
+
+    @router.get("/api/workbench/weekly", response_model=TabEnvelope)
+    def api_weekly(
+        request: Request,
+        credentials: LocalCredentials,
+        f: FilterDep,
+        demo: int = 0,
+    ) -> TabEnvelope:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, TAB_ROLES["weekly"], label="周度看板")
+        with rls_session(
+            viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+        ) as session:
+            return query_weekly(session, viewer, _resolve_from_query(session, viewer, f))
+
+    @router.get("/api/workbench/operations", response_model=TabEnvelope)
+    def api_operations(
+        request: Request,
+        credentials: LocalCredentials,
+        f: FilterDep,
+        demo: int = 0,
+    ) -> TabEnvelope:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, TAB_ROLES["operations"], label="运营视角")
+        with rls_session(
+            viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+        ) as session:
+            return query_operations(session, viewer, _resolve_from_query(session, viewer, f))
+
+    @router.get("/api/workbench/products", response_model=TabEnvelope)
+    def api_products(
+        request: Request,
+        credentials: LocalCredentials,
+        f: FilterDep,
+        demo: int = 0,
+    ) -> TabEnvelope:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, TAB_ROLES["products"], label="商品视角")
+        with rls_session(
+            viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+        ) as session:
+            return query_products(session, viewer, _resolve_from_query(session, viewer, f))
+
+    @router.get("/api/workbench/efficiency", response_model=TabEnvelope)
+    def api_efficiency(
+        request: Request,
+        credentials: LocalCredentials,
+        f: FilterDep,
+        demo: int = 0,
+    ) -> TabEnvelope:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, TAB_ROLES["efficiency"], label="人效视角")
+        with rls_session(
+            viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+        ) as session:
+            return query_efficiency(session, viewer, _resolve_from_query(session, viewer, f))
+
+    @router.get("/api/workbench/data-ontology", response_model=TabEnvelope)
+    def api_data_ontology(
+        request: Request,
+        credentials: LocalCredentials,
+        f: FilterDep,
+        demo: int = 0,
+    ) -> TabEnvelope:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, TAB_ROLES["data-ontology"], label="数据接入与本体")
+        with rls_session(
+            viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+        ) as session:
+            return query_data_ontology(
+                session,
+                viewer,
+                _resolve_from_query(session, viewer, f),
+                config_dir=config_dir,
+            )
+
+    @router.get("/api/workbench/finance", response_model=TabEnvelope)
+    def api_finance(
+        request: Request,
+        credentials: LocalCredentials,
+        f: FilterDep,
+        demo: int = 0,
+    ) -> TabEnvelope:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, TAB_ROLES["finance"], label="财务视角")
+        with rls_session(
+            viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+        ) as session:
+            return query_finance(session, viewer, _resolve_from_query(session, viewer, f))
+
+    @router.get("/api/workbench/procurement", response_model=TabEnvelope)
+    def api_procurement(
+        request: Request,
+        credentials: LocalCredentials,
+        f: FilterDep,
+        demo: int = 0,
+    ) -> TabEnvelope:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, TAB_ROLES["procurement"], label="采购与库存健康")
+        with rls_session(
+            viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+        ) as session:
+            return query_procurement(session, viewer, _resolve_from_query(session, viewer, f))
+
+    @router.get("/api/workbench/fulfillment", response_model=TabEnvelope)
+    def api_fulfillment(
+        request: Request,
+        credentials: LocalCredentials,
+        f: FilterDep,
+        demo: int = 0,
+    ) -> TabEnvelope:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, TAB_ROLES["fulfillment"], label="仓配履约与盘点")
+        with rls_session(
+            viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+        ) as session:
+            return query_fulfillment(session, viewer, _resolve_from_query(session, viewer, f))
+
+    @router.get("/api/workbench/expenses-roi", response_model=TabEnvelope)
+    def api_expenses_roi(
+        request: Request,
+        credentials: LocalCredentials,
+        f: FilterDep,
+        demo: int = 0,
+    ) -> TabEnvelope:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, TAB_ROLES["expenses-roi"], label="费用与投产")
+        with rls_session(
+            viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+        ) as session:
+            return query_expenses_roi(session, viewer, _resolve_from_query(session, viewer, f))
+
+    @router.get("/api/workbench/detail-link", response_model=DetailLinkResponse)
+    def api_detail_link(
+        request: Request,
+        credentials: LocalCredentials,
+        doc_ref: str = Query(min_length=3),
+        demo: int = 0,
+    ) -> DetailLinkResponse:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        with rls_session(
+            viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+        ) as session:
+            try:
+                url = issue_detail_link(session, viewer, doc_ref)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from None
+            except PermissionError as exc:
+                raise HTTPException(404, str(exc)) from None
+            except LookupError as exc:
+                raise HTTPException(404, str(exc)) from None
+        return DetailLinkResponse(doc_ref=doc_ref, detail_url=url)
+
+    # ── WO-28C 轻交互本体闭环与波动归因 ──
+
+    @router.get("/api/workbench/ontology/quarantine")
+    def api_quarantine(
+        request: Request,
+        credentials: LocalCredentials,
+        status: str = "pending",
+        limit: int = Query(default=50, ge=1, le=200),
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, STAFF_ROLE_SET, label="挂起区样本")
+        with rls_session(
+            viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+        ) as session:
+            return query_quarantine(session, viewer, status=status, limit=limit)
+
+    @router.get("/api/workbench/ontology/discover")
+    def api_discover(
+        request: Request,
+        credentials: LocalCredentials,
+        focus: Literal["quarantine", "merges", "links", "parties"] | None = None,
+        limit: int = Query(default=10, ge=1, le=50),
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, STAFF_ROLE_SET, label="本体规则发现")
+        with rls_session(
+            viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+        ) as session:
+            return query_discover(session, viewer, focus=focus, limit=limit)
+
+    @router.post("/api/workbench/ontology/preview-rule")
+    def api_preview_rule(
+        request: Request,
+        credentials: LocalCredentials,
+        body: PreviewRuleRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_not_demo(viewer, label="规则预演")
+        require_roles(viewer, STAFF_ROLE_SET, label="规则预演")
+        require_same_origin(request, require_csrf_header=True)
+        with rls_session(
+            viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+        ) as session:
+            try:
+                return query_preview_rule(session, viewer, body)
+            except (ValueError, PermissionError) as exc:
+                raise HTTPException(400, str(exc)) from None
+
+    @router.post("/api/workbench/ontology/confirm-rule")
+    def api_confirm_rule(
+        request: Request,
+        credentials: LocalCredentials,
+        body: ConfirmRuleRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_write_allowed(request, viewer)
+        with rls_session(
+            viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+        ) as session:
+            try:
+                return execute_confirm_rule(session, viewer, config_dir, body)
+            except (ValueError, PermissionError) as exc:
+                raise HTTPException(400, str(exc)) from None
+
+    @router.post("/api/workbench/ontology/revoke-rule")
+    def api_revoke_rule(
+        request: Request,
+        credentials: LocalCredentials,
+        body: RevokeRuleRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_write_allowed(request, viewer)
+        with rls_session(
+            viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+        ) as session:
+            try:
+                return execute_revoke_rule(session, viewer, config_dir, body)
+            except (ValueError, PermissionError) as exc:
+                raise HTTPException(400, str(exc)) from None
+
+    @router.post("/api/workbench/ontology/replay-quarantine")
+    def api_replay_quarantine(
+        request: Request,
+        credentials: LocalCredentials,
+        body: ReplayQuarantineRequest | None = None,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        _ = body
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_write_allowed(request, viewer)
+        with rls_session(
+            viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+        ) as session:
+            try:
+                return execute_replay_quarantine(session, viewer, config_dir=config_dir)
+            except (ValueError, PermissionError) as exc:
+                raise HTTPException(400, str(exc)) from None
+
+    @router.get("/api/workbench/attribution")
+    def api_attribution(
+        request: Request,
+        credentials: LocalCredentials,
+        f: FilterDep,
+        current_start: date | None = None,
+        current_end: date | None = None,
+        baseline_start: date | None = None,
+        baseline_end: date | None = None,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, ALL_ROLES, label="波动归因")
+        if bool(current_start) != bool(current_end):
+            raise HTTPException(422, "current_start 与 current_end 必须成对传入")
+        if bool(baseline_start) != bool(baseline_end):
+            raise HTTPException(422, "baseline_start 与 baseline_end 必须成对传入")
+        if current_start and current_end and current_start >= current_end:
+            raise HTTPException(422, "current_start 必须早于 current_end")
+        if baseline_start and baseline_end and baseline_start >= baseline_end:
+            raise HTTPException(422, "baseline_start 必须早于 baseline_end")
+        with rls_session(
+            viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+        ) as session:
+            return query_attribution(
+                session,
+                viewer,
+                _resolve_from_query(session, viewer, f),
+                current_start=current_start.isoformat() if current_start else None,
+                current_end=current_end.isoformat() if current_end else None,
+                baseline_start=baseline_start.isoformat() if baseline_start else None,
+                baseline_end=baseline_end.isoformat() if baseline_end else None,
+            )
+
+    register_module_routes(
+        router,
+        local_identity=local_identity,
+        resolve_filters_fn=_resolve_from_query,
+        config_dir=config_dir,
+    )
+
+    return router

@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>员工登录 · 商贸Bot</title>
+  <link rel="stylesheet" href="/static/auth/auth.css">
+</head>
+<body>
+  <main class="auth-shell">
+    <section class="auth-card" aria-label="员工账号登录">
+      <div class="auth-brand">
+        <div class="auth-logo" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 32 32" xmlns="http://www.w3.org/2000/svg">
+            <rect x="6" y="17" width="4" height="9" rx="1.5" fill="#9bb3f7"/>
+            <rect x="14" y="12" width="4" height="14" rx="1.5" fill="#ffd76a"/>
+            <rect x="22" y="7" width="4" height="19" rx="1.5" fill="#ffffff"/>
+          </svg>
+        </div>
+        <div>
+          <h1>商贸Bot 经营工作台</h1>
+          <p>按岗位分权登录 · 数据权限由数据库层强隔离</p>
+        </div>
+      </div>
+
+      <div id="login-setup-tip" class="auth-banner info hidden">
+        系统尚未创建首位管理员，请先前往 <a href="/setup">首次初始化设置</a>。
+      </div>
+      <div id="login-error" class="auth-banner err hidden" role="alert"></div>
+
+      <form id="login-form" novalidate>
+        <div class="field">
+          <label for="login-username">员工账号</label>
+          <input id="login-username" name="username" type="text" placeholder="请输入账号" autocomplete="username" required>
+        </div>
+        <div class="field">
+          <label for="login-password">密码</label>
+          <input id="login-password" name="password" type="password" placeholder="请输入登录密码" autocomplete="current-password" required>
+        </div>
+        <details class="adv-box">
+          <summary>多公司账套选项（单公司可留空）</summary>
+          <div class="field">
+            <label for="login-tenant">企业账套标识（可选）</label>
+            <input id="login-tenant" name="tenant_id" type="text" placeholder="单公司实例留空自动识别">
+          </div>
+        </details>
+        <button id="login-submit" class="btn-submit" type="submit">登录</button>
+      </form>
+
+      <div class="auth-links">
+        <a href="/m">📱 手机版入口</a>
+        <a id="login-demo-link" class="hidden" href="/cockpit?demo=1">打开只读演示数据</a>
+        <a id="login-setup-link" class="hidden" href="/setup">首次初始化</a>
+      </div>
+    </section>
+
+    <footer class="auth-footer">
+      <!--SMB_AGPL_FOOTER-->
+    </footer>
+  </main>
+
+  <script src="/static/auth/login.js"></script>
+</body>
+</html>

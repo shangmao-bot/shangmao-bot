@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>商贸Bot 经营驾驶舱工作台</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%231e3a8a'/><rect x='6' y='17' width='4' height='9' rx='1.5' fill='%239bb3f7'/><rect x='14' y='12' width='4' height='14' rx='1.5' fill='%23ffd76a'/><rect x='22' y='7' width='4' height='19' rx='1.5' fill='%23ffffff'/></svg>">
+  <link rel="stylesheet" href="/static/cockpit/cockpit.css">
+  <link rel="stylesheet" href="/static/cockpit/unified_nav.css">
+</head>
+<body>
+  <div id="smb-unified-bar" data-active="cockpit"></div>
+  <div id="ck-mobile-banner" class="ck-mobile-banner hidden" role="region" aria-label="手机版切换提示">
+    <span class="ck-mobile-banner-txt">📱 检测到手机窄屏，切到手机版单手看数更清晰</span>
+    <div class="ck-mobile-banner-ops">
+      <a id="btn-goto-mobile" class="ck-mobile-banner-go" href="/cockpit/m">切换手机版</a>
+      <button id="btn-dismiss-mobile-banner" class="ck-mobile-banner-close" type="button" aria-label="关闭提示">×</button>
+    </div>
+  </div>
+  <header class="ck-header">
+    <div class="hd-top">
+      <div>
+        <h1>商贸Bot 经营驾驶舱 <small id="hd-sub">门店 × 线路 / 仓库多维经营分析</small></h1>
+      </div>
+      <div class="hd-meta">
+        <div id="hd-summary" class="hd-summary"></div>
+        <div class="hd-ident">
+          <span id="hd-identity">身份校验中…</span>
+          <button id="btn-mobile-qr" class="hd-action-btn hidden" type="button">📱 手机扫码</button>
+          <button id="btn-ai-workbench" class="hd-action-btn hidden" type="button">🤖 AI工作台</button>
+          <button id="btn-updates-center" class="hd-action-btn hidden" type="button">📦 看板更新<span id="updates-dot" class="hd-dot hidden"></span></button>
+          <button id="btn-admin-users" class="hd-action-btn hidden" type="button">👥 账号与权限</button>
+          <button id="btn-auth-passwd" class="hd-action-btn hidden" type="button">修改密码</button>
+          <button id="btn-auth-logout" class="hd-action-btn hidden" type="button">退出</button>
+          ｜
+          <a id="hd-v2-link" href="/v2">V2.0 行动闭环</a> ｜
+          <a id="hd-mobile-link" href="/cockpit/m">📱 手机版</a> ｜
+          <a id="hd-legacy-link" href="/">经典单据工作台</a>
+        </div>
+      </div>
+    </div>
+    <nav id="ck-nav" class="ck-nav" aria-label="驾驶舱视角"></nav>
+  </header>
+
+  <section class="ck-filter-bar" aria-label="全局筛选">
+    <div class="flt-primary">
+      <label>月份/快捷
+        <select id="flt-month"><option value="">默认最近有数月</option><option value="7d">近7天</option><option value="30d">近30天</option></select>
+      </label>
+      <label>起日 <input id="flt-ps" type="date"></label>
+      <label>止日(不含) <input id="flt-pe" type="date"></label>
+      <div class="flt-actions">
+        <button id="btn-apply" class="btn-primary" type="button">刷新看板</button>
+        <button id="btn-reset" class="btn-ghost" type="button">重置</button>
+        <button id="btn-more-filters" class="btn-filter-toggle" type="button" aria-expanded="false">更多筛选 <span id="flt-active-dot" class="flt-dot hidden">0</span> ▾</button>
+      </div>
+    </div>
+    <div id="flt-advanced" class="flt-advanced collapsed">
+      <label>分析维度
+        <select id="flt-dim"><option value="">全量（不分组）</option></select>
+      </label>
+      <label>节点筛选
+        <select id="flt-node"><option value="">全部节点</option></select>
+      </label>
+      <label>归属口径
+        <select id="flt-dim-asof">
+          <option value="event_date">按业务发生日归属</option>
+          <option value="current">按现行归属重分类</option>
+        </select>
+      </label>
+      <label>仓库
+        <select id="flt-wh"><option value="">全部仓库</option></select>
+      </label>
+      <label>品类
+        <select id="flt-cat"><option value="">全部品类</option></select>
+      </label>
+      <label>商品 SKU
+        <select id="flt-sku"><option value="">全部商品</option></select>
+      </label>
+    </div>
+  </section>
+
+  <main id="ck-main" class="ck-main">
+    <div class="loading-box">正在加载经营驾驶舱数据…</div>
+  </main>
+
+  <aside id="ck-drawer" class="ck-drawer hidden" aria-hidden="true">
+    <div class="drawer-backdrop" id="drawer-close-bg"></div>
+    <div class="drawer-panel">
+      <div class="drawer-head">
+        <h3 id="drawer-title">详情</h3>
+        <button id="drawer-close" class="btn-ghost" type="button">关闭</button>
+      </div>
+      <div id="drawer-body" class="drawer-body"></div>
+    </div>
+  </aside>
+
+  <footer id="ck-disclosure" class="ck-disclosure">
+    <span id="disc-cutoff">截数时点：—</span>
+    <span id="disc-caliber">口径：—</span>
+    <span id="disc-note"></span>
+    <span id="disc-license" class="smb-agpl-inline"><!--SMB_AGPL_FOOTER--></span>
+  </footer>
+
+  <script src="/static/cockpit/echarts.min.js"></script>
+  <script src="/static/cockpit/charts.js"></script>
+  <script src="/static/cockpit/api.js"></script>
+  <script src="/static/cockpit/widgets.js"></script>
+  <script src="/static/cockpit/module_renderer.js"></script>
+  <script src="/static/cockpit/module_builder.js"></script>
+  <script src="/static/cockpit/admin_users.js"></script>
+  <script src="/static/cockpit/mobile_qr.js"></script>
+  <script src="/static/cockpit/ai_workbench.js"></script>
+  <script src="/static/cockpit/updates_center.js"></script>
+  <script src="/static/cockpit/app.js"></script>
+  <script src="/static/cockpit/unified_nav.js"></script>
+</body>
+</html>

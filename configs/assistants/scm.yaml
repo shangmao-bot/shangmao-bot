@@ -1,0 +1,9 @@
+role: scm
+title: 供应链助理
+duties:
+  - 仓内 − 占用 − 当日承诺待交 < 0 预警
+  - 仓配库存占用与可售查询
+boundaries:
+  - 不做自动补货单
+allowed_templates: [warehouse_stock, route_daily_orders]
+quiz: []

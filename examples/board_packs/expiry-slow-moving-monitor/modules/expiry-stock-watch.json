@@ -1,0 +1,58 @@
+{
+  "schema_version": "1.0",
+  "title": "临期与滞销专项监控",
+  "subtitle": "官方看板包：仓库临期、滞销与可售仓存估值一目了然",
+  "icon": "alert-triangle",
+  "menu_group": "ops_board",
+  "pinned": false,
+  "default_filters": {
+    "preset": "30d",
+    "enabled": ["period", "warehouse", "category"]
+  },
+  "sections": [
+    {
+      "id": "sec_stock_kpi",
+      "title": "库存风险与估值总览",
+      "widgets": [
+        {
+          "id": "w_stock_alerts",
+          "widget_type": "kpi_strip",
+          "title": "缺货与临期风险概览",
+          "dataset_id": "stock.health_alerts",
+          "params": {},
+          "layout": { "pc_cols": 6, "mobile_priority": 1, "mobile_default_rows": 6 }
+        },
+        {
+          "id": "w_stock_val",
+          "widget_type": "kpi_strip",
+          "title": "可售仓存估值与采购额",
+          "dataset_id": "stock.valuation_summary",
+          "params": {},
+          "layout": { "pc_cols": 6, "mobile_priority": 2, "mobile_default_rows": 6 }
+        }
+      ]
+    },
+    {
+      "id": "sec_slow_sku",
+      "title": "临期明细与滞销商品排查",
+      "widgets": [
+        {
+          "id": "w_expiry_table",
+          "widget_type": "data_table",
+          "title": "风险商品清单（缺货/积压/临期）",
+          "dataset_id": "stock.health_alerts",
+          "params": {},
+          "layout": { "pc_cols": 12, "mobile_priority": 2, "mobile_default_rows": 10 }
+        },
+        {
+          "id": "w_sku_quad",
+          "widget_type": "scatter_quadrant",
+          "title": "商品动销 × 铺货率四象限",
+          "dataset_id": "products.quadrant_matrix",
+          "params": {},
+          "layout": { "pc_cols": 12, "mobile_priority": 3, "mobile_default_rows": 8 }
+        }
+      ]
+    }
+  ]
+}

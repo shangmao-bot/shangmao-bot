@@ -1,0 +1,26 @@
+# 本地与单机自装数据库：PostgreSQL 16 + pgvector。
+# 默认仅绑定 127.0.0.1:5433，可通过 SMB_PG_PORT / SMB_DB_NAME / SMB_PG_*_PASSWORD 覆盖。
+# 默认口令仅用于本机开发容器，不是任何生产凭据；生产与局域网部署请务必通过环境变量覆盖。
+name: shangmao-bot
+
+services:
+  pg:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${SMB_PG_SUPER_PASSWORD:-shangmao_local_dev}
+      POSTGRES_DB: ${SMB_DB_NAME:-shangmao}
+      SMB_PG_APP_PASSWORD: ${SMB_PG_APP_PASSWORD:-smb_app_local_dev}
+    ports:
+      - "127.0.0.1:${SMB_PG_PORT:-5433}:5432"
+    volumes:
+      - shangmao_pgdata:/var/lib/postgresql/data
+      - ./deploy/pg-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-postgres} -d $${POSTGRES_DB:-shangmao}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+volumes:
+  shangmao_pgdata:

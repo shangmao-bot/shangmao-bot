@@ -1,0 +1,20 @@
+{
+  "pack_id": "expiry-slow-moving-monitor",
+  "version": "1.0.0",
+  "title": "临期与滞销专项监控包",
+  "summary": "聚焦仓库临期风险、缺货积压预警、仓存估值与商品动销四象限（含成本视角，仅向老板/财务/供应链开放）。",
+  "changelog": "首发 v1.0.0：内置临期滞销商品监控主看板。",
+  "min_app_version": "2.1.0",
+  "modules": [
+    {
+      "module_key": "expiry-stock-watch",
+      "path": "modules/expiry-stock-watch.json",
+      "requested_roles": ["boss", "finance", "scm", "admin"],
+      "menu_group": "ops_board",
+      "pinned": false,
+      "sort_order": 110
+    }
+  ],
+  "strategy_cards": [],
+  "insight_cards": []
+}

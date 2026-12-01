@@ -1,0 +1,293 @@
+"""确定性指标：全部 SQL 聚合，金额一律 cents（整数）。
+
+口径（本仓单一基线）：
+- 净销售额 = Σ(销售行 trade_qty × trade_unit_price_cents)
+             − Σ(退货行 trade_qty × trade_unit_price_cents)；
+  赠品行不计（is_free_gift）；红冲单按负向计入；
+  期间按 business_date 归属。
+- 毛利一 = 净销售额 − Σ(行 base_qty × unit_cost_cents)（缺成本行记 NULL 并单列披露，
+  不得按 0 估算）。
+- 应收余额 = std_ar_snapshots 最近快照日余额合计。
+- 库存金额 = Σ(on_hand × unit_cost_cents)（缺成本品同样单列披露）。
+"""
+
+from __future__ import annotations
+
+from decimal import ROUND_HALF_UP, Decimal
+from typing import Any
+
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+
+def return_coverage_for_period(
+    session: Session, tenant: str, period_start: str, period_end: str
+) -> dict[str, Any]:
+    """检查期间内各业务日售后/退货覆盖是否完整；缺任意日覆盖或存在待核退单即返回 complete=False。"""
+    rows = (
+        session.execute(
+            text(
+                """
+                SELECT DISTINCT ON (business_date)
+                    business_date::text AS bdate,
+                    status,
+                    reason
+                FROM sync_batch_coverage
+                WHERE tenant_id = :t
+                  AND domain = 'returns'
+                  AND business_date >= CAST(:ps AS date)
+                  AND business_date < CAST(:pe AS date)
+                ORDER BY business_date, coverage_id DESC
+                """
+            ),
+            {"t": tenant, "ps": period_start, "pe": period_end},
+        )
+        .mappings()
+        .all()
+    )
+    pending_ret_dates = [
+        str(d)
+        for d in session.scalars(
+            text(
+                """
+                SELECT DISTINCT business_date::text
+                FROM std_returns
+                WHERE tenant_id = :t
+                  AND return_status = 'pending'
+                  AND business_date >= CAST(:ps AS date)
+                  AND business_date < CAST(:pe AS date)
+                ORDER BY 1
+                """
+            ),
+            {"t": tenant, "ps": period_start, "pe": period_end},
+        ).all()
+    ]
+    sales_dates = [
+        str(d)
+        for d in session.scalars(
+            text(
+                """
+                SELECT DISTINCT o.business_date::text
+                FROM std_sales_orders o
+                JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                WHERE o.tenant_id = :t
+                  AND o.order_status <> 'pending_confirmation'
+                  AND o.business_date >= CAST(:ps AS date)
+                  AND o.business_date < CAST(:pe AS date)
+                ORDER BY 1
+                """
+            ),
+            {"t": tenant, "ps": period_start, "pe": period_end},
+        ).all()
+    ]
+    if not rows and not pending_ret_dates:
+        if not sales_dates:
+            return {
+                "complete": True,
+                "status": "complete",
+                "missing_dates": [],
+                "covered_dates": [],
+                "reasons": [],
+                "note": "",
+            }
+        note = (
+            f"以下业务日尚未核验售后/退货覆盖（未登记退货覆盖证明）：{', '.join(sales_dates)}，"
+            "销退金额、净销售额与销退率待核"
+        )
+        return {
+            "complete": False,
+            "status": "unverified",
+            "missing_dates": sales_dates,
+            "covered_dates": [],
+            "reasons": [
+                "期间存在已确认销售日但 sync_batch_coverage 无退货覆盖证明，不可视为零退货"
+            ],
+            "note": note,
+        }
+    covered_dates_all = {str(r["bdate"]) for r in rows}
+    unverified_sales_dates = [d for d in sales_dates if d not in covered_dates_all]
+    missing_set = {str(r["bdate"]) for r in rows if str(r["status"]) != "complete"}
+    missing_set.update(pending_ret_dates)
+    missing_set.update(unverified_sales_dates)
+    covered_dates = sorted(
+        str(r["bdate"])
+        for r in rows
+        if str(r["status"]) == "complete" and str(r["bdate"]) not in missing_set
+    )
+    missing_dates = sorted(missing_set)
+    reasons = [
+        str(r["reason"])
+        for r in rows
+        if str(r["status"]) != "complete" and str(r["reason"] or "").strip()
+    ]
+    if unverified_sales_dates:
+        reasons.append("部分已确认销售日缺少售后/退货覆盖校验记录")
+    if pending_ret_dates and not any("退单" in rs or "待核" in rs for rs in reasons):
+        reasons.append("存在状态或金额性质待核的退单记录")
+    if missing_dates:
+        status = (
+            "partial"
+            if covered_dates
+            else ("unverified" if (not rows and unverified_sales_dates) else "missing")
+        )
+        reason_tail = f"（{reasons[0]}）" if reasons else ""
+        note = (
+            f"以下业务日缺少售后/退货资料覆盖：{', '.join(missing_dates)}，"
+            f"销退金额、净销售额与销退率待核{reason_tail}"
+        )
+        return {
+            "complete": False,
+            "status": status,
+            "missing_dates": missing_dates,
+            "covered_dates": covered_dates,
+            "reasons": reasons,
+            "note": note,
+        }
+    return {
+        "complete": True,
+        "status": "complete",
+        "missing_dates": [],
+        "covered_dates": covered_dates,
+        "reasons": [],
+        "note": "",
+    }
+
+
+def net_sales_by_customer(
+    session: Session, tenant: str, start: str, end: str,
+    *, customer_roles: tuple[str, ...] | None = None,
+) -> dict[str, int]:
+    """按履约门店归集，按开票客户角色筛选。所有出口共用同一组期间流水。"""
+    rows = session.execute(text("""
+        SELECT area.name, SUM(m.amount)
+        FROM (
+            SELECT COALESCE(o.delivery_store_id,o.billing_customer_id) AS area_id,
+                   o.billing_customer_id AS customer_id,
+                   (CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
+                     * l.trade_qty * l.trade_unit_price_cents AS amount
+            FROM std_sales_orders o JOIN std_sales_order_lines l USING(order_id)
+            WHERE o.tenant_id=:t AND o.business_date>=:start AND o.business_date<:end
+              AND o.order_status <> 'pending_confirmation'
+              AND NOT l.is_free_gift
+            UNION ALL
+            SELECT r.customer_id, r.customer_id,
+                   (CASE WHEN r.is_reversal THEN 1 ELSE -1 END)
+                     * l.trade_qty * l.trade_unit_price_cents
+            FROM std_returns r JOIN std_return_lines l USING(return_id)
+            WHERE r.tenant_id=:t AND r.business_date>=:start AND r.business_date<:end
+              AND r.return_status = 'confirmed'
+              AND NOT l.is_free_gift
+            UNION ALL
+            SELECT r.customer_id, r.customer_id,
+                   (CASE WHEN r.is_reversal THEN 1 ELSE -1 END)
+                     * r.header_return_amount_cents
+            FROM std_returns r
+            WHERE r.tenant_id=:t AND r.business_date>=:start AND r.business_date<:end
+              AND r.return_status = 'confirmed'
+              AND r.header_return_amount_cents IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM std_return_lines rl WHERE rl.return_id = r.return_id)
+        ) m JOIN std_customers area ON area.customer_id=m.area_id
+            LEFT JOIN std_customers bill ON bill.customer_id=m.customer_id
+        WHERE CAST(:roles AS text[]) IS NULL OR bill.customer_role=ANY(CAST(:roles AS text[]))
+        GROUP BY area.customer_id, area.name ORDER BY area.customer_id
+    """), {"t": tenant, "start": start, "end": end,
+           "roles": list(customer_roles) if customer_roles is not None else None})
+    # 拆零销售可能产生不足一分的金额。按稳定顺序累计取整，门店合计等于期间取整额。
+    result = {}
+    total = Decimal(0)
+    previous_cents = 0
+    for area, amount in rows:
+        total += amount
+        cents = int(total.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+        result[area] = cents - previous_cents
+        previous_cents = cents
+    return result
+
+
+def net_sales_cents(
+    session: Session, tenant: str, period_start: str, period_end: str,
+    *, customer_roles: tuple[str, ...] | None = None,
+) -> int:
+    return sum(net_sales_by_customer(session, tenant, period_start, period_end,
+                                     customer_roles=customer_roles).values())
+
+
+def gross_profit_one_cents(
+    session: Session, tenant: str, period_start: str, period_end: str
+) -> tuple[int, int, int]:
+    """返回 (毛利一, 缺成本行数, 缺成本行收入)。
+
+    缺成本行的收入与成本一并剔除（毛利在缺成本处不可计算，fail-closed），
+    缺成本收入单列披露，绝不按 0 成本高估毛利。
+    """
+    row = session.execute(
+        text(
+            """
+SELECT
+  CAST(COALESCE(SUM(
+    CASE WHEN l.unit_cost_cents IS NULL THEN 0
+         ELSE (CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
+              * (l.trade_qty * l.trade_unit_price_cents
+                 - l.base_qty * l.unit_cost_cents) END
+  ), 0) AS BIGINT),
+  COALESCE(SUM(CASE WHEN l.unit_cost_cents IS NULL THEN 1 ELSE 0 END), 0),
+  CAST(COALESCE(SUM(
+    CASE WHEN l.unit_cost_cents IS NULL THEN
+        (CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
+        * l.trade_qty * l.trade_unit_price_cents ELSE 0 END
+  ), 0) AS BIGINT)
+FROM std_sales_order_lines l
+JOIN std_sales_orders o ON o.order_id = l.order_id
+WHERE o.tenant_id = :t AND o.business_date >= :ps AND o.business_date < :pe
+  AND o.order_status <> 'pending_confirmation'
+  AND NOT l.is_free_gift
+"""
+        ),
+        {"t": tenant, "ps": period_start, "pe": period_end},
+    ).one()
+    return int(row[0] or 0), int(row[1] or 0), int(row[2] or 0)
+
+
+def ar_balance_cents(
+    session: Session, tenant: str, as_of: str | None = None
+) -> tuple[int, str | None]:
+    """应收余额。as_of 给定时取该日（含）之前最近快照，可重做历史日结。"""
+    row = session.execute(
+        text(
+            """
+SELECT CAST(COALESCE(SUM(balance_cents), 0) AS BIGINT), MAX(snapshot_date)
+FROM std_ar_snapshots s
+WHERE tenant_id = :t
+  AND snapshot_date = (SELECT MAX(snapshot_date) FROM std_ar_snapshots
+                       WHERE tenant_id = :t
+                       AND (CAST(:as_of AS date) IS NULL
+                            OR snapshot_date <= CAST(:as_of AS date)))
+"""
+        ),
+        {"t": tenant, "as_of": as_of},
+    ).one()
+    return int(row[0] or 0), (str(row[1]) if row[1] else None)
+
+
+def inventory_value_cents(session: Session, tenant: str) -> tuple[int, int]:
+    """返回 (库存金额, 缺成本品项数)。每仓每品只取最新一张快照。"""
+    row = session.execute(
+        text(
+            """
+WITH latest AS (
+    SELECT DISTINCT ON (warehouse_id, product_id)
+        warehouse_id, product_id, on_hand
+    FROM std_inventory_snapshots
+    WHERE tenant_id = :t
+    ORDER BY warehouse_id, product_id, snapshot_date DESC
+)
+SELECT CAST(COALESCE(SUM(l.on_hand * p.unit_cost_cents), 0) AS BIGINT),
+       COALESCE(SUM(CASE WHEN p.unit_cost_cents IS NULL AND l.on_hand <> 0
+                         THEN 1 ELSE 0 END), 0)
+FROM latest l
+JOIN std_products p ON p.product_id = l.product_id
+"""
+        ),
+        {"t": tenant},
+    ).one()
+    return int(row[0] or 0), int(row[1] or 0)

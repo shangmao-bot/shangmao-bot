@@ -1,0 +1,86 @@
+# 从这里开始：让 AI 为这家经销商搭建工作台
+
+把商贸Bot 项目文件夹设为 AI 的工作目录。可以对 AI 说：
+
+> 请读这个项目。我们用【系统名称】管理【业务】，我最想看清【一个经营问题】。请找出仓库里可以复用的部分，接入我们授权的数据，为我们搭建一个能刷新、能追原单的本地工作台。字段或商品含义拿不准时，告诉我要核哪张单。
+
+## 给接手项目的 AI
+
+1. **先了解这家企业。** 从用户的话中提取角色、经营问题和可用来源，缺什么再问什么。把问题落成一个可以验收的页面，例如“按线路看本周实发、退货和净发，并能打开原单”。
+2. **看仓库已有哪些能力。** 阅读[企业 AI 接入与贡献说明](docs/for-agents.md)、[经营事实与取数口径](经营事实与取数口径_V0.1.md)和[商品识别与业务术语](商品识别与业务术语共建方案.md)。对照[标准包](src/shangmao/ingest/standard_package.py)与[查询注册表](src/shangmao/semantic/registry.py)，列明可以直接复用的入口和本次缺少的一段。
+3. **从一个现有来源接一笔业务。** 先对照已有连接器的样例，用这家公司的列名填写映射，导入一张合成或脱敏样单。逐项对照原单号、商品、单位和金额。例如碰到“出库金额”，金额性质须以来源说明或经办人核对为准。样单对上后再刷新下一批。若现有连接器不支持该来源，指出缺哪种接口、哪份规格或哪个字段，作为单独的适配任务。企业凭据由管理员在本机配置，原始记录由本地程序处理。
+4. **把工作台做出来。** 按岗位选择页面、筛选维度和指标，调用受限查询。交给用户本机入口、已接的数据范围、实际可用的页面，以及一条能从数字追到原单的分析。只要展示演示数据，就在页面清楚标注。接入新一批数据后，用同一个本地配置再刷新一次。
+
+## 先在本机跑通一张合成销售原单
+
+在仓库根目录打开终端，使用 Python 3.11 或更新版本。每行单独执行（三选一完成本机数据库准备）：
+
+### 路径 A：官方 Docker Compose（推荐首装）
+
+```sh
+uv sync   # 离线/无外网环境可用：uv sync --offline --no-build-isolation
+docker compose up -d --wait
+uv run alembic upgrade head
+```
+
+> 同机启动第二套隔离实例时，为避免容器名（`shangmao-pg`）与默认端口（`5433`）冲突，请改用独立项目名与端口，例如：`COMPOSE_PROJECT_NAME=smb_trial SMB_PG_PORT=5434 docker compose -p smb_trial up -d --wait`，并用 `SMB_PG_PORT=5434` 执行迁移与启动。
+
+### 路径 B：复用已有本机 PostgreSQL（含扩展与角色检查）
+
+若本机已运行 PostgreSQL 16+，确认服务端已安装 `pgvector` 与 `pg_trgm` 扩展包后按序执行：
+
+```sql
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+```
+
+接着导入应用角色定义（[10_roles.sql](deploy/pg-init/10_roles.sql)）再执行迁移：
+
+```sh
+psql -d <你的库名> -f deploy/pg-init/10_roles.sql
+SMB_DB_HOST=127.0.0.1 SMB_DB_PORT=<端口> SMB_DB_NAME=<库名> uv run alembic upgrade head
+```
+
+### 路径 C：初始化实例、启动工作台并开箱建号（V2.1 多账号 + 局域网/外网扫码）
+
+```sh
+export SHANGMAO_HOME="$HOME/.shangmao"
+uv run smb init
+uv run smb seed-demo
+uv run smb doctor
+# 1) 快速体验只读演示数据（默认仅本机回环访问）：
+SMB_DEMO_MODE=1 uv run smb serve --port 8000
+
+# 2) 企业正式单机/局域网运行（请先设置强口令与 >=32 字节 SMB_LINK_SECRET）：
+# SMB_LINK_SECRET="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')" \
+#   uv run smb serve --lan --port 8000
+```
+
+在浏览器可按需打开全套零外链本地工作台（已打通统一顶栏导航，电脑默认直达 `/cockpit`，手机访问自动进 `/m`）：
+- `http://127.0.0.1:8000/setup` — 首次开箱初始化首位老板/管理员账号（`boss`/`admin`），随后在驾驶舱右上角「👥 账号与权限」中为财务/运营/供应链/业务员开号分权、配置企微/飞书/钉钉群早晚报
+- `http://127.0.0.1:8000/login` — 员工账号登录页（支持防爆破锁定与安全会话 Cookie）
+- `http://127.0.0.1:8000/cockpit?demo=1` — PC 十视角经营驾驶舱（离线 ECharts 6.1.0、积木/AI 自定义模块、「📦 看板更新」免重启签名热更新、「🤖 AI工作台」只读密钥、「📱 手机扫码」60 秒免密授权）
+- `http://127.0.0.1:8000/m`（或 `/cockpit/m`） — 单手竖屏移动端经营驾驶舱
+- `http://127.0.0.1:8000/v2` — V2.0 决策与核验工作台（今日要办 A/B/C 结案、L1 毛利瀑布、业财核验、资金安全带与主数据体检、历史只读 What-If 沙盘）
+- `http://127.0.0.1:8000/` — 经典原单与商贸本体工作台（支持单次签名 `/d` 原单明细下钻）
+
+常用 V2.1 运维与生态接入命令：
+- **WorkBuddy / Claude / Cursor 只读直连**：在驾驶舱点「🤖 AI工作台」生成个人只读密钥，复制 3 行配置运行 `smb mcp-serve --transport stdio`（或 `--transport streamable-http --port 8100`），详见 [WorkBuddy 只读 MCP 直连指南](docs/workbuddy-mcp-guide.md)。
+- **外网手机 5G 扫码访问**：支持 Cloudflare Tunnel / Tailscale / Nginx HTTPS，详见 [3 分钟免费外网穿透指南](docs/remote-access-guide.md)。
+- **核心版本安全检测与升级**：`uv run smb update check` / `uv run smb update apply`（升级前自动 `pg_dump` 备份数据库并校验 Ed25519 签名与哈希）。
+- **命令行账号运维兜底**：`uv run smb users list / create / reset-password / disable / create-token`。
+
+用 Ctrl+C 停止本机服务。
+
+## 连接器底座、商贸本体与 V2.0 命令行工作流（先导 L1 三表，再按需连 L2/L3）
+
+- **连接器接入（路线 A 通用及舟谱/勤策/拉卡拉内置适配器 / 路线 E 本机自助只读 MCP）**：`smb connectors list` → `smb connectors validate --all` → `smb connectors configure <连接器> --verify-unit "<核实依据>"` → `smb connectors run <连接器> --tenant <租户> --dir <目录> --dry-run`（详见[三系统经销商接入手册](docs/vendor-onboarding.md)与[连接器底座与自助接入指南](docs/connectors-guide.md)；路线 E 本机演练：`python examples/demo_local_mcp_connector.py --dry-run`）。
+0. 一键生成合成试装数据包（可选体验）：`python examples/make_ontology_trial.py /tmp/shangmao-trial` → 检查映射与目录文件：`smb mapping check /tmp/shangmao-trial/mapping.yaml --dir /tmp/shangmao-trial/erp_export`
+1. 导入来源表（未确认货号/客户自动行级挂起，不污染已确认指标）：`smb import <数据目录> --tenant <租户> --quarantine-unresolved`
+2. 体检当前覆盖度、挂起样本与可启用场景：`smb ontology inspect --tenant <租户>`（启动工作台后管理岗可访问 `/?page=_ontology`）
+3. 批量导入企业管理 Excel/CSV（线路、箱规、别名、门店属性、厂家主体）：`smb ontology import <dimensions|packs|aliases|attributes|parties> <表格.xlsx|csv> --tenant <租户>`；随后回放解挂：`smb ontology replay-quarantine --tenant <租户>`
+4. 规则级跨源关系确认：`smb ontology discover --tenant <租户>`（含挂起明细样本与 `suggested_rule_id`）→ `preview-rule` 抽样预览 → `confirm-rule <rule_spec> --evidence <业务依据> --tenant <租户>` 批量确认 → 例外逐条 `confirm` / `reject` → `lint` 一致性巡检
+5. 按阶段启用预置经营场景与变动归因：`smb ontology scenario enable <模板ID> --tenant <租户>`、`smb ontology attribute --tenant <租户> --current 2026-10-01:2026-11-01 --baseline 2026-09-01:2026-10-01`
+6. **V2.0 行业分析与体检工具链（`smb v2`）**：支持 `compile-config` / `explain-config`（配置编译与说明）、`check-dirty`（8 类主数据脏点）、`safety-floor`（6 项资金安全带）、`today-actions`（岗位今日要办）、`waterfall`（L1 三因子毛利瀑布）、`expiry-clearance`（临期分级清库）、`whatif-sandbox`（只读历史沙盘）与 `shadow-report`（影子运行五门禁，详见[V2.0 发布说明](docs/RELEASE_NOTES_v2.0.md)）。
+
+接入自己的账套、设置本机登录或复验两种来源，见[本机接入手册](docs/local-workbench.md)与[进场安装问卷](docs/进场安装问卷_WorkBuddy自动校正版.md)。代码采用 [AGPL-3.0-only](LICENSE)。独立试装验收题见[试装记录](docs/independent-trial.md)。

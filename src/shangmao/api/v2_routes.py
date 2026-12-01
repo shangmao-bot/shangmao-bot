@@ -1,0 +1,1123 @@
+"""V2.0 产品入口路由：/v2 工作台外壳 + /api/v2/*（V2-WO-04.5）。
+
+安全铁律：
+1. 复用驾驶舱三条认证链（企微中间件 / 本机 Basic / 合成 Demo），身份三元组只来自服务端绑定；
+2. 全部取数与写入都在 viewer 自己的 rls_session 内执行，
+   actor / closed_by / user_id 恒取 viewer.user_id，绝不信任请求体或查询参数伪造的用户与岗位；
+3. 写操作三重门禁：Demo 只读 + 岗位白名单 + 严格同源 CSRF（与 require_write_allowed 同口径）；
+4. sales 载荷强制剥离敏感键；财务视角仅限 boss / finance / admin；
+5. 锁文件 Fail-Closed：存在但完整性校验失败直接阻断，绝不静默回落 V1.2。
+"""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from collections.abc import Mapping
+from dataclasses import fields, is_dataclass
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
+from enum import Enum
+from pathlib import Path
+from typing import Annotated, Any, NoReturn
+from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from shangmao.actions.loop import (
+    MAX_DAILY_PUSH_CAP,
+    create_action_from_signal,
+    get_role_home_today_todos,
+    transition_action_status,
+    verify_and_close_action,
+)
+from shangmao.api.cockpit_auth import (
+    ALL_ROLES,
+    FINANCE_ROLES,
+    SENSITIVE_SALES_KEY_FRAGMENTS,
+    STAFF_ROLE_SET,
+    ViewerContext,
+    contains_sensitive_sales_keys,
+    require_roles,
+    resolve_viewer,
+    try_resolve_viewer,
+)
+from shangmao.api.legal import inject_agpl_footer
+from shangmao.config import config_directory
+from shangmao.db.engine import app_engine
+from shangmao.db.session import rls_session
+from shangmao.eval_v2.blind_ab_and_shadow import evaluate_shadow_run_acceptance_db
+from shangmao.finance.inversion_wave2 import scan_three_level_inversions_db
+from shangmao.finance.rebate_tier_tracker import (
+    BrandRebateProtocol,
+    RebateTierStep,
+    evaluate_brand_rebate_tiers_db,
+)
+from shangmao.finance.v2_wave1 import (
+    audit_promo_subsidy_double_counting,
+    audit_voucher_conservation,
+    evaluate_self_funded_campaign_roi,
+)
+from shangmao.im.v2_commands import ACK_TARGET_STATUS, IGNORE_TARGET_STATUS
+from shangmao.inventory.expiry_clearance_estimator import evaluate_expiry_clearance
+from shangmao.reconcile.master_dirty_checks import MASTER_DIRTY_CHECKS, scan_master_dirty_db
+from shangmao.reconcile.safety_floor import (
+    SAFETY_FLOOR_INVARIANTS,
+    SafetyFloorAlert,
+    evaluate_safety_floor,
+)
+from shangmao.sandbox_whatif.engine import WhatIfLevers, run_historical_whatif_sandbox
+from shangmao.sandbox_whatif.guard import SANDBOX_ALLOWED_ROLES
+from shangmao.semantic.gross_margin_waterfall import (
+    compute_gross_margin_waterfall_db,
+    render_waterfall_summary,
+)
+from shangmao.v2_config import (
+    SAFETY_FLOOR_IDS,
+    CompiledConfig,
+    ConfigCandidate,
+    ConfigLintError,
+    compile_config,
+    load_v2_config_or_none,
+)
+from shangmao.v2_config.compiler import render_explanation_sheet
+from shangmao.v2_runtime import (
+    SALES_SAFE_TODO_DETAIL,
+    V2RuntimeContext,
+    load_v2_runtime_context,
+    sanitize_safety_floor_for_role,
+    sanitize_sales_todo_text,
+)
+
+LocalCredentials = Annotated[HTTPBasicCredentials | None, Depends(HTTPBasic(auto_error=False))]
+_STATIC_V2 = Path(__file__).parent / "static" / "v2"
+
+_LOCK_FILENAME = "effective_config.lock.yaml"
+_TENANT_DIR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_MONTH_RE = re.compile(r"^\d{4}-(?:0[1-9]|1[0-2])$")
+_HARD_MAX_MISSING_COST_RATIO = Decimal("0.05")
+_DEFAULT_SPLIT_DIMENSION = "brand_x_channel"
+_VALID_DIRTY_CHECK_IDS: frozenset[str] = frozenset(c[0] for c in MASTER_DIRTY_CHECKS)
+_VALID_SAFETY_INVARIANT_IDS: frozenset[str] = frozenset(inv[0] for inv in SAFETY_FLOOR_INVARIANTS)
+_VALID_EXPIRY_TIERS: frozenset[str] = frozenset(
+    {"expired", "ratio_breach", "tier_30d", "tier_45d", "tier_60d"}
+)
+_ALERT_SEVERITY_RANK: dict[str, int] = {"critical": 0, "high": 1, "warning": 2, "medium": 2}
+
+
+def _safety_alert_sort_key(alert: SafetyFloorAlert) -> tuple[int, int, int, str, str]:
+    sev_rank = _ALERT_SEVERITY_RANK.get(alert.severity, 9)
+    has_amt = 0 if alert.amount_cents is not None else 1
+    neg_amt = -(alert.amount_cents) if alert.amount_cents is not None else 0
+    first_doc = alert.evidence_docs[0] if alert.evidence_docs else ""
+    return (sev_rank, has_amt, neg_amt, alert.invariant_id, first_doc)
+_SALES_MD_SENSITIVE_RE = re.compile(
+    "|".join(re.escape(frag) for frag in SENSITIVE_SALES_KEY_FRAGMENTS)
+    + r"|成本|毛利|返利|出网|补贴|费用",
+    re.IGNORECASE,
+)
+_NO_LOCK_MARKDOWN = "当前租户尚未编译 V2.0 参数锁文件，沿用 V1.2 默认口径。"
+_SALES_REDACTED_MARKDOWN = (
+    "当前岗位（sales）仅可见基础表达口径参数；成本、毛利、返利与出网等敏感参数不对业务员开放。"
+)
+
+
+class _StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class CreateActionRequest(_StrictModel):
+    signal_id: int = Field(gt=0)
+    card_id: str = Field(min_length=1)
+    selected_option: str = Field(min_length=1)
+    owner_user_id: str = Field(min_length=1)
+    due_date: date
+    as_of_date: date | None = None
+    owner_role_override: str | None = None
+    billing_customer_id: int | None = Field(default=None, gt=0)
+
+
+class AckActionRequest(_StrictModel):
+    as_of_date: date | None = None
+
+
+class IgnoreActionRequest(_StrictModel):
+    reason: str
+    as_of_date: date | None = None
+
+    @field_validator("reason")
+    @classmethod
+    def _reason_not_blank(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("reason 不能为空")
+        return cleaned
+
+
+class VerifyCloseActionRequest(_StrictModel):
+    evidence: dict[str, Any]
+    as_of_date: date | None = None
+
+
+class RebateTierStepIn(_StrictModel):
+    threshold_cents: int = Field(gt=0)
+    rate: str = Field(min_length=1)
+
+
+class RebateProtocolIn(_StrictModel):
+    brand: str = Field(min_length=1)
+    period: str = Field(min_length=7, max_length=7)
+    written_protocol_ref: str | None = None
+    valid_from: date | None = None
+    valid_to: date | None = None
+    tier_mode: str = "cliff_all_units"
+    protocol_basis: str = "erp_net_purchase"
+    tiers: list[RebateTierStepIn] = Field(default_factory=list, max_length=12)
+    max_local_sell_through_days: int = Field(default=30, ge=1, le=180)
+    alert_gap_ratio: str | None = None
+
+    @field_validator("period")
+    @classmethod
+    def _period_valid(cls, value: str) -> str:
+        if not _MONTH_RE.fullmatch(value):
+            raise ValueError(f"period 必须为严格 YYYY-MM 格式，收到 {value!r}")
+        return value
+
+
+class RebateTierEvalRequest(_StrictModel):
+    as_of_date: date | None = None
+    near_expiry_days: int = Field(default=45, ge=1, le=365)
+    protocols: list[RebateProtocolIn] = Field(min_length=1, max_length=20)
+
+
+class WhatIfSandboxRequest(_StrictModel):
+    period: str = Field(min_length=7, max_length=7)
+    price_change_bps: int = Field(default=0, ge=-5000, le=5000)
+    free_gift_ratio: str = "0"
+    extra_promo_fee_cents: int = Field(default=0, ge=0)
+    commission_delta_bps: int = Field(default=0, ge=-2000, le=2000)
+    volume_grid_bps: tuple[int, int, int] = (-1000, 0, 1000)
+    brand_or_category: str | None = None
+
+
+class ConfigCandidateIn(_StrictModel):
+    key: str = Field(min_length=1)
+    value: Any = None
+    layer: str = Field(min_length=1)
+    source: str = "ui_lint_preview"
+    signoff_owner: str | None = None
+    evidence_ref: str | None = None
+
+
+class ConfigLintPreviewRequest(_StrictModel):
+    candidates: list[ConfigCandidateIn] = Field(max_length=100)
+    available_evidence_refs: list[str] = Field(default_factory=list, max_length=50)
+    allowed_signoff_owners: list[str] = Field(default_factory=list, max_length=50)
+    as_of_date: date | None = None
+
+
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _today_shanghai() -> date:
+    return datetime.now(_SHANGHAI_TZ).date()
+
+
+def _parse_finite_decimal(raw: str, name: str) -> Decimal:
+    try:
+        dec = Decimal(raw.strip())
+    except InvalidOperation as exc:
+        raise ValueError(f"{name} 不是合法小数: {raw!r}") from exc
+    if not dec.is_finite():
+        raise ValueError(f"{name} 不能为 NaN 或 Inf")
+    return dec
+
+
+def _lock_readonly_tx(session: Session) -> None:
+    """在当前事务内激活并校验 PG 内核只读锁（严禁写操作逃逸）。"""
+    session.execute(text("SELECT set_config('transaction_read_only', 'on', true)"))
+    mode = str(session.execute(text("SHOW transaction_read_only")).scalar() or "").strip().lower()
+    if mode != "on":
+        raise PermissionError(f"只读事务内核锁未生效（transaction_read_only={mode!r}）")
+
+
+def _json_safe(value: Any) -> Any:
+    """安全序列化：Decimal 转 str、date/datetime 转 isoformat、枚举转值、dataclass 展开为字典。"""
+    if isinstance(value, Enum):
+        return _json_safe(value.value)
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if is_dataclass(value) and not isinstance(value, type):
+        return {f.name: _json_safe(getattr(value, f.name)) for f in fields(value)}
+    if isinstance(value, Mapping):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_json_safe(v) for v in value]
+    return value
+
+
+def _is_sensitive_key(key: Any) -> bool:
+    return bool(contains_sensitive_sales_keys({str(key): None}))
+
+
+def _strip_sensitive_keys(payload: Any) -> Any:
+    """递归移除 sales 禁止出现的敏感键（与 contains_sensitive_sales_keys 同一判定口径）。"""
+    if isinstance(payload, dict):
+        return {
+            k: _strip_sensitive_keys(v) for k, v in payload.items() if not _is_sensitive_key(k)
+        }
+    if isinstance(payload, list):
+        return [_strip_sensitive_keys(v) for v in payload]
+    return payload
+
+
+def _raise_http(exc: Exception) -> NoReturn:
+    """把领域层异常映射为 HTTP 状态：403 无权 / 404 不存在 / 409 冲突 / 422 校验失败。"""
+    if isinstance(exc, HTTPException):
+        raise exc
+    if isinstance(exc, PermissionError):
+        raise HTTPException(403, str(exc)) from None
+    if isinstance(exc, IntegrityError):
+        first_line = str(getattr(exc, "orig", exc)).splitlines()[0]
+        raise HTTPException(409, f"数据冲突：{first_line}") from exc
+    if isinstance(exc, (ValueError, KeyError, TypeError, InvalidOperation)):
+        raise HTTPException(422, str(exc)) from None
+    if isinstance(exc, LookupError):
+        raise HTTPException(404, str(exc)) from None
+    raise exc
+
+
+def _require_same_origin_csrf(request: Request) -> None:
+    csrf_hdr = request.headers.get("X-SMB-CSRF", "")
+    origin = request.headers.get("Origin", "")
+    host = request.headers.get("Host", "")
+    if origin:
+        parsed = urlparse(origin)
+        if not host or parsed.scheme not in ("http", "https") or parsed.netloc != host:
+            raise HTTPException(403, "跨站写请求已被拒绝")
+    elif csrf_hdr != "1":
+        raise HTTPException(403, "缺少同源校验头（X-SMB-CSRF）")
+
+
+def _require_v2_action_write(
+    request: Request, viewer: ViewerContext, allowed_roles: frozenset[str]
+) -> None:
+    """V2 写操作门禁：Demo/只读令牌只读 + 岗位白名单 + 严格同源 CSRF。"""
+    if viewer.is_demo:
+        raise HTTPException(403, "演示模式只读，禁止提交 V2.0 行动操作")
+    if viewer.read_only_token:
+        raise HTTPException(403, "只读 API 令牌禁止提交 V2.0 行动操作")
+    require_roles(viewer, allowed_roles, label="V2.0 行动闭环写入")
+    _require_same_origin_csrf(request)
+
+
+def _require_v2_readonly_post(
+    request: Request, viewer: ViewerContext, allowed_roles: frozenset[str], *, label: str
+) -> None:
+    """纯只读试算/预演 POST 门禁：岗位白名单 + 同源 CSRF（零数据库写入，支持 Demo 只读体验）。"""
+    require_roles(viewer, allowed_roles, label=label)
+    _require_same_origin_csrf(request)
+
+
+def _lock_tenant_dir(root: Path, tenant_id: str) -> Path | None:
+    """定位锁文件目录（优先 <root>/<tenant_id>/，含断链符号链接亦触发 Fail-Closed）。"""
+    candidates: list[Path] = []
+    if _TENANT_DIR_RE.fullmatch(tenant_id):
+        candidates.append(root / tenant_id)
+    candidates.append(root)
+    for candidate in candidates:
+        lock_file = candidate / _LOCK_FILENAME
+        if lock_file.exists() or lock_file.is_symlink():
+            return candidate
+    return None
+
+
+def _load_runtime(root: Path, tenant_id: str) -> V2RuntimeContext | None:
+    """加载租户 V2 运行时；无锁文件返回 None，篡改/越界/租户不匹配直接阻断。"""
+    tenant_dir = _lock_tenant_dir(root, tenant_id)
+    if tenant_dir is None:
+        return None
+    try:
+        return load_v2_runtime_context(
+            tenant_dir, allowed_root=root, expected_tenant_id=tenant_id
+        )
+    except (ValueError, TypeError):
+        raise HTTPException(500, "V2.0 参数锁文件校验失败，拒绝静默降级") from None
+
+
+def _load_lock_doc(root: Path, tenant_id: str) -> dict[str, Any] | None:
+    """读取合法锁文件字典；无锁文件返回 None，篡改/越界/租户不匹配直接阻断。"""
+    tenant_dir = _lock_tenant_dir(root, tenant_id)
+    if tenant_dir is None:
+        return None
+    lock_doc = load_v2_config_or_none(tenant_dir, allowed_root=root)
+    if lock_doc is None:
+        raise HTTPException(500, "V2.0 参数锁文件存在但完整性校验失败，拒绝静默降级")
+    lock_tid = str(lock_doc.get("tenant_id") or "").strip()
+    if lock_tid != tenant_id:
+        raise HTTPException(500, "V2.0 参数锁文件租户不匹配，拒绝加载")
+    return lock_doc
+
+
+def _compiled_from_lock(lock_doc: Mapping[str, Any]) -> CompiledConfig:
+    entries_raw = lock_doc.get("effective_entries")
+    entries: dict[str, dict[str, Any]] = {}
+    if isinstance(entries_raw, Mapping):
+        for key, val in entries_raw.items():
+            if isinstance(val, Mapping):
+                entries[str(key)] = dict(val)
+    bits_raw = lock_doc.get("capability_bits")
+    bits = (
+        {str(k): str(v) for k, v in bits_raw.items()} if isinstance(bits_raw, Mapping) else {}
+    )
+    sf_raw = lock_doc.get("safety_floor_enabled")
+    safety_ids = (
+        tuple(str(x) for x in sf_raw) if isinstance(sf_raw, (list, tuple)) else SAFETY_FLOOR_IDS
+    )
+    return CompiledConfig(
+        tenant_id=str(lock_doc.get("tenant_id") or ""),
+        effective_entries=entries,
+        capability_bits=bits,
+        config_hash=str(lock_doc.get("config_hash") or ""),
+        safety_floor_enabled=safety_ids,
+    )
+
+
+def build_v2_router(
+    *,
+    config_dir: Path | None = None,
+    local_identity: tuple[str, str, str] | None = None,
+) -> APIRouter:
+    """构建 V2.0 工作台外壳与 /api/v2/* 路由器（全部在 viewer 自己的 RLS 会话内执行）。"""
+    router = APIRouter()
+    config_root = config_directory(config_dir)
+
+    @router.get("/v2", response_class=HTMLResponse)
+    def v2_shell(
+        request: Request,
+        credentials: LocalCredentials,
+        demo: int = 0,
+        local: int = 0,
+    ) -> HTMLResponse:
+        if local and local_identity and not credentials:
+            raise HTTPException(
+                401, "输入本机工作台账号与口令", headers={"WWW-Authenticate": "Basic"}
+            )
+        viewer = try_resolve_viewer(request, demo, credentials, local_identity)
+        if viewer is None and local_identity and not demo:
+            raise HTTPException(
+                401, "输入本机工作台账号与口令", headers={"WWW-Authenticate": "Basic"}
+            )
+        html = inject_agpl_footer((_STATIC_V2 / "index.html").read_text(encoding="utf-8"))
+        return HTMLResponse(content=html)
+
+    @router.get("/api/v2/today-actions")
+    def api_today_actions(
+        request: Request,
+        credentials: LocalCredentials,
+        demo: int = 0,
+        as_of_date: date | None = None,
+        daily_push_cap: int = MAX_DAILY_PUSH_CAP,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, ALL_ROLES, label="今日要办")
+        eff_day = as_of_date or _today_shanghai()
+        cap = min(max(daily_push_cap, 1), MAX_DAILY_PUSH_CAP)
+        try:
+            with rls_session(
+                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            ) as session:
+                _lock_readonly_tx(session)
+                runtime = _load_runtime(config_root, viewer.tenant_id)
+                if runtime is not None:
+                    cap = min(cap, runtime.daily_push_cap)
+                report = get_role_home_today_todos(
+                    session,
+                    viewer.tenant_id,
+                    role=viewer.role,
+                    user_id=viewer.user_id,
+                    as_of_date=eff_day,
+                    daily_push_cap=cap,
+                    unlocked_capability_bits=(
+                        runtime.unlocked_card_bits if runtime is not None else None
+                    ),
+                )
+        except (PermissionError, ValueError, LookupError) as exc:
+            _raise_http(exc)
+        payload: dict[str, Any] = dict(_json_safe(report))
+        payload["v2_lock_applied"] = runtime is not None
+        if viewer.role == "sales":
+            for item in payload.get("items") or []:
+                if isinstance(item, dict):
+                    item.pop("amount_cents", None)
+                    item["detail"] = SALES_SAFE_TODO_DETAIL
+                    if isinstance(item.get("title"), str):
+                        item["title"] = sanitize_sales_todo_text(item["title"])
+            hits = contains_sensitive_sales_keys(payload)
+            if hits:
+                payload = dict(_strip_sensitive_keys(payload))
+                payload["disclosures"] = [
+                    *(payload.get("disclosures") or []),
+                    f"已按业务员权限剥离敏感字段：{hits}",
+                ]
+        return payload
+
+    @router.post("/api/v2/actions")
+    def api_create_action(
+        request: Request,
+        credentials: LocalCredentials,
+        body: CreateActionRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        _require_v2_action_write(request, viewer, STAFF_ROLE_SET)
+        eff_day = body.as_of_date or _today_shanghai()
+        try:
+            with rls_session(
+                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            ) as session:
+                runtime = _load_runtime(config_root, viewer.tenant_id)
+                record = create_action_from_signal(
+                    session,
+                    viewer.tenant_id,
+                    signal_id=body.signal_id,
+                    card_id=body.card_id,
+                    selected_option=body.selected_option,
+                    owner_user_id=body.owner_user_id,
+                    due_date=body.due_date,
+                    as_of_date=eff_day,
+                    unlocked_capability_bits=(
+                        runtime.unlocked_card_bits if runtime is not None else None
+                    ),
+                    owner_role_override=body.owner_role_override,
+                    billing_customer_id=body.billing_customer_id,
+                )
+        except (PermissionError, ValueError, LookupError, IntegrityError) as exc:
+            _raise_http(exc)
+        return dict(_json_safe(record))
+
+    @router.post("/api/v2/actions/{action_id}/ack")
+    def api_ack_action(
+        request: Request,
+        credentials: LocalCredentials,
+        action_id: int,
+        body: AckActionRequest | None = None,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        _require_v2_action_write(request, viewer, ALL_ROLES)
+        eff_day = (body.as_of_date if body is not None else None) or _today_shanghai()
+        try:
+            with rls_session(
+                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            ) as session:
+                record = transition_action_status(
+                    session,
+                    viewer.tenant_id,
+                    action_id=action_id,
+                    new_status=ACK_TARGET_STATUS,
+                    actor_user_id=viewer.user_id,
+                    as_of_date=eff_day,
+                )
+        except (PermissionError, ValueError, LookupError, IntegrityError) as exc:
+            _raise_http(exc)
+        return dict(_json_safe(record))
+
+    @router.post("/api/v2/actions/{action_id}/ignore")
+    def api_ignore_action(
+        request: Request,
+        credentials: LocalCredentials,
+        action_id: int,
+        body: IgnoreActionRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        _require_v2_action_write(request, viewer, ALL_ROLES)
+        eff_day = body.as_of_date or _today_shanghai()
+        try:
+            with rls_session(
+                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            ) as session:
+                record = transition_action_status(
+                    session,
+                    viewer.tenant_id,
+                    action_id=action_id,
+                    new_status=IGNORE_TARGET_STATUS,
+                    actor_user_id=viewer.user_id,
+                    reason=body.reason,
+                    as_of_date=eff_day,
+                )
+        except (PermissionError, ValueError, LookupError, IntegrityError) as exc:
+            _raise_http(exc)
+        return dict(_json_safe(record))
+
+    @router.post("/api/v2/actions/{action_id}/verify-close")
+    def api_verify_close_action(
+        request: Request,
+        credentials: LocalCredentials,
+        action_id: int,
+        body: VerifyCloseActionRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        _require_v2_action_write(request, viewer, ALL_ROLES)
+        eff_day = body.as_of_date or _today_shanghai()
+        try:
+            with rls_session(
+                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            ) as session:
+                result = verify_and_close_action(
+                    session,
+                    viewer.tenant_id,
+                    action_id=action_id,
+                    closed_by=viewer.user_id,
+                    evidence=body.evidence,
+                    as_of_date=eff_day,
+                )
+        except (PermissionError, ValueError, LookupError, IntegrityError) as exc:
+            _raise_http(exc)
+        return dict(_json_safe(result))
+
+    @router.get("/api/v2/gross-margin-waterfall")
+    def api_gross_margin_waterfall(
+        request: Request,
+        credentials: LocalCredentials,
+        demo: int = 0,
+        baseline_period: str = Query(min_length=1),
+        current_period: str = Query(min_length=1),
+        split_dimension: str | None = None,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, FINANCE_ROLES, label="L1 毛利瀑布")
+        try:
+            with rls_session(
+                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            ) as session:
+                session.execute(text("SELECT set_config('transaction_read_only', 'on', true)"))
+                runtime = _load_runtime(config_root, viewer.tenant_id)
+                dimension = split_dimension or (
+                    runtime.waterfall_split_dimension
+                    if runtime is not None
+                    else _DEFAULT_SPLIT_DIMENSION
+                )
+                ratio_max = (
+                    min(runtime.missing_cost_sales_ratio_max, _HARD_MAX_MISSING_COST_RATIO)
+                    if runtime is not None
+                    else _HARD_MAX_MISSING_COST_RATIO
+                )
+                report = compute_gross_margin_waterfall_db(
+                    session,
+                    viewer.tenant_id,
+                    baseline_period=baseline_period,
+                    current_period=current_period,
+                    split_dimension=dimension,
+                    max_missing_cost_sales_ratio=ratio_max,
+                )
+        except (PermissionError, ValueError, LookupError) as exc:
+            _raise_http(exc)
+        payload: dict[str, Any] = dict(report.to_internal_payload())
+        payload["summary_text"] = render_waterfall_summary(report)
+        payload["v2_lock_applied"] = runtime is not None
+        return payload
+
+    @router.get("/api/v2/finance/voucher-audit")
+    def api_voucher_audit(
+        request: Request,
+        credentials: LocalCredentials,
+        demo: int = 0,
+        period: str = Query(min_length=1),
+        gross_profit_one_cents: int | None = None,
+        voucher_no: str | None = None,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, FINANCE_ROLES, label="Wave 1 业财核验")
+        if not _MONTH_RE.fullmatch(period):
+            raise HTTPException(422, "period 必须为严格 YYYY-MM 格式（如 2026-06）")
+        try:
+            with rls_session(
+                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            ) as session:
+                _lock_readonly_tx(session)
+                voucher_report = audit_voucher_conservation(
+                    session, viewer.tenant_id, period=period, voucher_no=(voucher_no or None)
+                )
+                double_counting = (
+                    audit_promo_subsidy_double_counting(
+                        session, viewer.tenant_id, period, gross_profit_one_cents
+                    )
+                    if gross_profit_one_cents is not None
+                    else None
+                )
+        except (PermissionError, ValueError, InvalidOperation) as exc:
+            _raise_http(exc)
+        return {
+            "period": period,
+            "voucher_conservation": _json_safe(voucher_report),
+            "double_counting": _json_safe(double_counting),
+        }
+
+    @router.get("/api/v2/finance/self-funded-roi")
+    def api_self_funded_roi(
+        request: Request,
+        credentials: LocalCredentials,
+        demo: int = 0,
+        campaign_id: str = Query(min_length=1),
+        campaign_period: str = Query(min_length=1),
+        baseline_period: str = Query(min_length=1),
+        t_plus_days: int = 3,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, FINANCE_ROLES, label="Wave 1 业财核验")
+        try:
+            with rls_session(
+                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            ) as session:
+                _lock_readonly_tx(session)
+                report = evaluate_self_funded_campaign_roi(
+                    session,
+                    viewer.tenant_id,
+                    campaign_id=campaign_id,
+                    campaign_period=campaign_period,
+                    baseline_period=baseline_period,
+                    t_plus_days=t_plus_days,
+                )
+        except (PermissionError, ValueError, InvalidOperation) as exc:
+            _raise_http(exc)
+        return dict(_json_safe(report))
+
+    @router.get("/api/v2/health/safety-floor")
+    def api_safety_floor(
+        request: Request,
+        credentials: LocalCredentials,
+        demo: int = 0,
+        as_of_date: date | None = None,
+        limit: int | None = Query(default=None, ge=1, le=5000),
+        invariant_id: str | None = None,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, STAFF_ROLE_SET, label="资金安全带体检")
+        norm_inv = (
+            invariant_id.strip() if isinstance(invariant_id, str) and invariant_id.strip() else None
+        )
+        if norm_inv is not None and norm_inv not in _VALID_SAFETY_INVARIANT_IDS:
+            raise HTTPException(
+                422,
+                f"invariant_id 不在资金安全带 6 项白名单内：{norm_inv!r}",
+            )
+        try:
+            with rls_session(
+                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            ) as session:
+                _lock_readonly_tx(session)
+                raw_report = evaluate_safety_floor(
+                    session, viewer.tenant_id, as_of_date=as_of_date or _today_shanghai()
+                )
+                report = sanitize_safety_floor_for_role(raw_report, viewer.role)
+        except (PermissionError, ValueError, InvalidOperation) as exc:
+            _raise_http(exc)
+        # 在按岗位脱敏后再排序与分页，避免对 ops/scm 形成金额排序侧信道
+        all_alerts = list(report.alerts)
+        total_alerts = len(all_alerts)
+        counts_by_invariant = dict(sorted(Counter(a.invariant_id for a in all_alerts).items()))
+        critical_count = sum(1 for a in all_alerts if a.severity == "critical")
+        warning_count = sum(1 for a in all_alerts if a.severity == "warning")
+        matching = (
+            [a for a in all_alerts if a.invariant_id == norm_inv]
+            if norm_inv is not None
+            else all_alerts
+        )
+        matching_sorted = sorted(matching, key=_safety_alert_sort_key)
+        matching_count = len(matching_sorted)
+        truncated = limit is not None and matching_count > limit
+        sliced = matching_sorted[:limit] if limit is not None else matching_sorted
+        return {
+            "as_of_date": report.as_of_date.isoformat(),
+            "alerts": _json_safe(sliced),
+            "disclosures": list(report.disclosures),
+            "cannot_be_disabled": report.cannot_be_disabled,
+            "total_alerts": total_alerts,
+            "matching_alerts": matching_count,
+            "returned_count": len(sliced),
+            "truncated": truncated,
+            "counts_by_invariant": counts_by_invariant,
+            "critical_count": critical_count,
+            "warning_count": warning_count,
+        }
+
+    @router.get("/api/v2/health/master-dirty")
+    def api_master_dirty(
+        request: Request,
+        credentials: LocalCredentials,
+        demo: int = 0,
+        as_of_date: date | None = None,
+        limit: int | None = Query(default=None, ge=1, le=5000),
+        check_id: str | None = None,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, STAFF_ROLE_SET, label="主数据体检")
+        norm_check = check_id.strip() if isinstance(check_id, str) and check_id.strip() else None
+        if norm_check is not None and norm_check not in _VALID_DIRTY_CHECK_IDS:
+            raise HTTPException(
+                422,
+                f"check_id 不在主数据 8 类白名单内：{norm_check!r}",
+            )
+        try:
+            with rls_session(
+                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            ) as session:
+                _lock_readonly_tx(session)
+                report = scan_master_dirty_db(
+                    session, viewer.tenant_id, as_of_date=as_of_date or _today_shanghai()
+                )
+        except (PermissionError, ValueError, InvalidOperation) as exc:
+            _raise_http(exc)
+        counts_by_check = dict(sorted(Counter(f.check_id for f in report.findings).items()))
+        total_findings = len(report.findings)
+        ranked_objs = (
+            [f for f in report.todo_ranked if f.check_id == norm_check]
+            if norm_check is not None
+            else list(report.todo_ranked)
+        )
+        matching_count = len(ranked_objs)
+        truncated = limit is not None and matching_count > limit
+        if limit is not None:
+            ranked_objs = ranked_objs[:limit]
+            finding_objs = ranked_objs
+        elif norm_check is not None:
+            finding_objs = [f for f in report.findings if f.check_id == norm_check]
+        else:
+            finding_objs = list(report.findings)
+        return {
+            "findings": _json_safe(finding_objs),
+            "blocking_count": report.blocking_count,
+            "todo_ranked": _json_safe(ranked_objs),
+            "disclosures": list(report.disclosures),
+            "unconfirmed_checks": list(report.unconfirmed_checks),
+            "data_complete": report.data_complete,
+            "total_findings": total_findings,
+            "matching_findings": matching_count,
+            "returned_count": len(ranked_objs),
+            "truncated": truncated,
+            "counts_by_check": counts_by_check,
+        }
+
+    @router.get("/api/v2/config/explanation")
+    def api_config_explanation(
+        request: Request,
+        credentials: LocalCredentials,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, ALL_ROLES, label="生效参数解释单")
+        lock_doc = _load_lock_doc(config_root, viewer.tenant_id)
+        if lock_doc is None:
+            return {"configured": False, "role": viewer.role, "markdown": _NO_LOCK_MARKDOWN}
+        compiled = _compiled_from_lock(lock_doc)
+        markdown = render_explanation_sheet(compiled, viewer.role)
+        payload: dict[str, Any] = {
+            "configured": True,
+            "role": viewer.role,
+            "config_hash": compiled.config_hash,
+            "markdown": markdown,
+        }
+        if viewer.role == "sales" and (
+            _SALES_MD_SENSITIVE_RE.search(markdown) or contains_sensitive_sales_keys(payload)
+        ):
+            payload = dict(_strip_sensitive_keys(payload))
+            payload["markdown"] = _SALES_REDACTED_MARKDOWN
+        return payload
+
+    @router.get("/api/v2/health/expiry-clearance")
+    def api_expiry_clearance(
+        request: Request,
+        credentials: LocalCredentials,
+        demo: int = 0,
+        as_of_date: date | None = None,
+        tier: str | None = None,
+        limit: int | None = Query(default=None, ge=1, le=2000),
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, STAFF_ROLE_SET, label="临期分级与清库测算")
+        norm_tier = tier.strip() if isinstance(tier, str) and tier.strip() else None
+        if norm_tier is not None and norm_tier not in _VALID_EXPIRY_TIERS:
+            raise HTTPException(422, f"tier 不在允许枚举 {sorted(_VALID_EXPIRY_TIERS)} 内")
+        try:
+            with rls_session(
+                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            ) as session:
+                _lock_readonly_tx(session)
+                runtime = _load_runtime(config_root, viewer.tenant_id)
+                report = evaluate_expiry_clearance(
+                    session,
+                    viewer.tenant_id,
+                    as_of_date=as_of_date or _today_shanghai(),
+                    rule=(runtime.expiry_tier_rule if runtime is not None else None),
+                    discount_assumptions=(
+                        runtime.clearance_discount_assumptions if runtime is not None else None
+                    ),
+                )
+        except (PermissionError, ValueError, InvalidOperation) as exc:
+            _raise_http(exc)
+        batches = list(report.sellable_near_expiry)
+        if norm_tier is not None:
+            batches = [b for b in batches if b.tier == norm_tier]
+        matching = len(batches)
+        truncated = limit is not None and matching > limit
+        sliced = batches[:limit] if limit is not None else batches
+        payload: dict[str, Any] = dict(_json_safe(report))
+        payload["sellable_near_expiry"] = _json_safe(sliced)
+        payload["total_sellable_batches"] = len(report.sellable_near_expiry)
+        payload["matching_batches"] = matching
+        payload["returned_count"] = len(sliced)
+        payload["truncated"] = truncated
+        return payload
+
+    @router.get("/api/v2/finance/inversion-wave2")
+    def api_inversion_wave2(
+        request: Request,
+        credentials: LocalCredentials,
+        demo: int = 0,
+        period: str = Query(min_length=7, max_length=7),
+        review_threshold: str | None = None,
+        limit: int = Query(default=100, ge=1, le=2000),
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, FINANCE_ROLES, label="Wave 2 三级倒挂监控")
+        if not _MONTH_RE.fullmatch(period):
+            raise HTTPException(422, "period 必须为严格 YYYY-MM 格式")
+        thresh: Decimal | None = None
+        if review_threshold is not None and review_threshold.strip():
+            try:
+                thresh = _parse_finite_decimal(review_threshold, "review_threshold")
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
+        try:
+            with rls_session(
+                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            ) as session:
+                _lock_readonly_tx(session)
+                runtime = _load_runtime(config_root, viewer.tenant_id)
+                eff_thresh = (
+                    thresh
+                    if thresh is not None
+                    else (runtime.inversion_review_threshold if runtime is not None else None)
+                )
+                report = scan_three_level_inversions_db(
+                    session,
+                    viewer.tenant_id,
+                    period=period,
+                    review_threshold=eff_thresh,
+                    limit=limit,
+                )
+        except (PermissionError, ValueError, InvalidOperation) as exc:
+            _raise_http(exc)
+        return dict(_json_safe(report))
+
+    @router.post("/api/v2/finance/rebate-tiers/evaluate")
+    def api_rebate_tiers_eval(
+        request: Request,
+        credentials: LocalCredentials,
+        body: RebateTierEvalRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        _require_v2_readonly_post(request, viewer, FINANCE_ROLES, label="品牌返利坎级三本账")
+        eff_day = body.as_of_date or _today_shanghai()
+        try:
+            with rls_session(
+                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            ) as session:
+                _lock_readonly_tx(session)
+                runtime = _load_runtime(config_root, viewer.tenant_id)
+                default_gap = (
+                    runtime.rebate_tier_alert_gap_ratio if runtime is not None else None
+                )
+                protocols: list[BrandRebateProtocol] = []
+                for p in body.protocols:
+                    steps = tuple(
+                        RebateTierStep(
+                            threshold_cents=st.threshold_cents,
+                            rate=_parse_finite_decimal(st.rate, "rate"),
+                        )
+                        for st in p.tiers
+                    )
+                    agr = (
+                        _parse_finite_decimal(p.alert_gap_ratio, "alert_gap_ratio")
+                        if p.alert_gap_ratio is not None and p.alert_gap_ratio.strip()
+                        else default_gap
+                    )
+                    protocols.append(
+                        BrandRebateProtocol(
+                            brand=p.brand,
+                            period=p.period,
+                            written_protocol_ref=p.written_protocol_ref,
+                            valid_from=p.valid_from,
+                            valid_to=p.valid_to,
+                            tier_mode=p.tier_mode,
+                            protocol_basis=p.protocol_basis,
+                            tiers=steps,
+                            max_local_sell_through_days=p.max_local_sell_through_days,
+                            alert_gap_ratio=agr,
+                        )
+                    )
+                ranked = evaluate_brand_rebate_tiers_db(
+                    session,
+                    viewer.tenant_id,
+                    protocols=protocols,
+                    as_of_date=eff_day,
+                    near_expiry_days=body.near_expiry_days,
+                )
+        except (PermissionError, ValueError, InvalidOperation) as exc:
+            _raise_http(exc)
+        return {
+            "as_of_date": eff_day.isoformat(),
+            "accrued_only": True,
+            "ranked_results": _json_safe(ranked),
+        }
+
+    @router.post("/api/v2/sandbox/whatif")
+    def api_whatif_sandbox(
+        request: Request,
+        credentials: LocalCredentials,
+        body: WhatIfSandboxRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        _require_v2_readonly_post(
+            request, viewer, SANDBOX_ALLOWED_ROLES, label="历史账套 What-If 只读试算沙盘"
+        )
+        if not _MONTH_RE.fullmatch(body.period):
+            raise HTTPException(422, "period 必须为严格 YYYY-MM 格式")
+        try:
+            g_ratio = _parse_finite_decimal(body.free_gift_ratio, "free_gift_ratio")
+            levers = WhatIfLevers(
+                price_change_bps=body.price_change_bps,
+                free_gift_ratio=g_ratio,
+                extra_promo_fee_cents=body.extra_promo_fee_cents,
+                commission_delta_bps=body.commission_delta_bps,
+                volume_grid_bps=body.volume_grid_bps,
+            )
+            with rls_session(
+                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            ) as session:
+                _lock_readonly_tx(session)
+                runtime = _load_runtime(config_root, viewer.tenant_id)
+                ratio_max = (
+                    min(runtime.missing_cost_sales_ratio_max, _HARD_MAX_MISSING_COST_RATIO)
+                    if runtime is not None
+                    else _HARD_MAX_MISSING_COST_RATIO
+                )
+                report = run_historical_whatif_sandbox(
+                    session,
+                    viewer.tenant_id,
+                    period=body.period,
+                    levers=levers,
+                    brand_or_category=body.brand_or_category,
+                    max_missing_cost_ratio=ratio_max,
+                )
+        except (PermissionError, ValueError, InvalidOperation) as exc:
+            _raise_http(exc)
+        return dict(_json_safe(report))
+
+    @router.get("/api/v2/shadow-acceptance")
+    def api_shadow_acceptance(
+        request: Request,
+        credentials: LocalCredentials,
+        demo: int = 0,
+        period: str = Query(min_length=7, max_length=7),
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, FINANCE_ROLES, label="影子运行月度验收")
+        if not _MONTH_RE.fullmatch(period):
+            raise HTTPException(422, "period 必须为严格 YYYY-MM 格式")
+        try:
+            with rls_session(
+                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            ) as session:
+                _lock_readonly_tx(session)
+                report = evaluate_shadow_run_acceptance_db(
+                    session, viewer.tenant_id, period=period
+                )
+        except (PermissionError, ValueError, InvalidOperation) as exc:
+            _raise_http(exc)
+        return dict(_json_safe(report))
+
+    @router.post("/api/v2/config/lint-preview")
+    def api_config_lint_preview(
+        request: Request,
+        credentials: LocalCredentials,
+        body: ConfigLintPreviewRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        _require_v2_readonly_post(request, viewer, FINANCE_ROLES, label="V2.0 参数配置只读预演")
+        eff_day = body.as_of_date or _today_shanghai()
+        cands = [
+            ConfigCandidate(
+                key=c.key,
+                value=c.value,
+                layer=c.layer,
+                source=c.source,
+                signoff_owner=c.signoff_owner,
+                evidence_ref=c.evidence_ref,
+            )
+            for c in body.candidates
+        ]
+        preview_disc = (
+            "本预演采用请求附带凭据列表做纯内存编译校验（未写盘生效），"
+            "正式签认锁文件必须经离线审批并走 smb v2 compile-config 落盘"
+        )
+        try:
+            compiled = compile_config(
+                viewer.tenant_id,
+                cands,
+                available_evidence_refs=(
+                    frozenset(body.available_evidence_refs)
+                    if body.available_evidence_refs
+                    else None
+                ),
+                allowed_signoff_owners=(
+                    frozenset(body.allowed_signoff_owners)
+                    if body.allowed_signoff_owners
+                    else None
+                ),
+                as_of_date=eff_day,
+            )
+        except ConfigLintError as exc:
+            return {
+                "valid": False,
+                "dry_run_only": True,
+                "self_attested_preview_only": True,
+                "disclosure": preview_disc,
+                "violations": [
+                    {"rule_id": v.rule_id, "key": v.key, "message": v.message}
+                    for v in exc.violations
+                ],
+            }
+        except ValueError as exc:
+            _raise_http(exc)
+        return {
+            "valid": True,
+            "dry_run_only": True,
+            "self_attested_preview_only": True,
+            "disclosure": preview_disc,
+            "config_hash": compiled.config_hash,
+            "explanation_markdown": render_explanation_sheet(compiled, viewer.role),
+            "capability_bits": dict(compiled.capability_bits),
+            "violations": [],
+        }
+
+    return router

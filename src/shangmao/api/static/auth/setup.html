@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>首次初始化 · 商贸Bot</title>
+  <link rel="stylesheet" href="/static/auth/auth.css">
+</head>
+<body>
+  <main class="auth-shell">
+    <section class="auth-card" aria-label="首次初始化管理员账号">
+      <div class="auth-brand">
+        <div class="auth-logo" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 32 32" xmlns="http://www.w3.org/2000/svg">
+            <rect x="6" y="17" width="4" height="9" rx="1.5" fill="#9bb3f7"/>
+            <rect x="14" y="12" width="4" height="14" rx="1.5" fill="#ffd76a"/>
+            <rect x="22" y="7" width="4" height="19" rx="1.5" fill="#ffffff"/>
+          </svg>
+        </div>
+        <div>
+          <h1>欢迎使用商贸Bot</h1>
+          <p>第 1 步：创建首位老板 / 管理员账号</p>
+        </div>
+      </div>
+
+      <div id="setup-notice" class="auth-banner info">
+        正在检查系统初始化状态…
+      </div>
+      <div id="setup-error" class="auth-banner err hidden" role="alert"></div>
+
+      <form id="setup-form" novalidate>
+        <div class="field">
+          <label for="setup-tenant">企业账套标识（英文/数字，单公司保持 default 即可）</label>
+          <input id="setup-tenant" name="tenant_id" type="text" value="default" autocomplete="organization" required>
+          <p class="field-hint">若此前已通过命令行导入企业数据，请填写对应的 <code>--tenant</code> 名称。</p>
+        </div>
+        <div class="field">
+          <label for="setup-username">管理员登录账号</label>
+          <input id="setup-username" name="username" type="text" placeholder="例如 boss 或 admin" autocomplete="username" required>
+        </div>
+        <div class="field">
+          <label for="setup-name">姓名 / 称呼</label>
+          <input id="setup-name" name="display_name" type="text" placeholder="例如 王老板" autocomplete="name" required>
+        </div>
+        <div class="field">
+          <label for="setup-role">初始岗位</label>
+          <select id="setup-role" name="role">
+            <option value="boss">老板（全公司经营 + 财务 + 账号管理）</option>
+            <option value="admin">系统管理员（全公司数据 + 账号与系统管理）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="setup-password">登录密码</label>
+          <input id="setup-password" name="password" type="password" placeholder="至少 10 位，需包含字母和数字" autocomplete="new-password" required>
+        </div>
+        <div class="field">
+          <label for="setup-password2">再次确认密码</label>
+          <input id="setup-password2" name="password2" type="password" placeholder="请再输入一次密码" autocomplete="new-password" required>
+        </div>
+        <button id="setup-submit" class="btn-submit" type="submit">创建管理员并进入驾驶舱</button>
+      </form>
+
+      <div class="auth-links">
+        <a href="/login">已有账号？前往登录</a>
+        <a id="setup-demo-link" class="hidden" href="/cockpit?demo=1">先看演示数据</a>
+      </div>
+    </section>
+
+    <footer class="auth-footer">
+      <!--SMB_AGPL_FOOTER-->
+    </footer>
+  </main>
+
+  <script src="/static/auth/setup.js"></script>
+</body>
+</html>

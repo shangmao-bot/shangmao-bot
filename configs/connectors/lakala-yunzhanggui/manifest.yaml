@@ -1,0 +1,72 @@
+schema_version: "1.0"
+connector_id: lakala-yunzhanggui
+system_code: lakala-yunzhanggui
+display_name: 拉卡拉（云掌柜 B2B 订单/退款/交接单 + 云收银库存出库）
+version: "1.0.0"
+route: A
+mode: file_import
+read_only: true
+description: >
+  面向拉卡拉的内置适配器：分别识别云收银商户后台（商品库存/仓储出库）与云掌柜 B2B
+  （分页订单去重、分->元换算、行标识 id、按退款日提取售后与无仓库名交接单据留痕）。
+capabilities:
+  - connector.file.import
+  - connector.dry_run
+  - connector.contract_report
+entrypoint:
+  adapter: lakala
+  mapping_file: mapping.yaml
+outputs:
+  - table: customers
+    stage: L1
+    grain: master
+    required: true
+    amount_unit: none
+  - table: products
+    stage: L1
+    grain: master
+    required: true
+    amount_unit: none
+  - table: sales_orders
+    stage: L1
+    grain: header
+    required: true
+    amount_unit: none
+  - table: sales_order_lines
+    stage: L1
+    grain: line
+    required: true
+    amount_unit: yuan
+    amount_unit_verified: false
+  - table: returns
+    stage: L1
+    grain: header
+    required: false
+    amount_unit: none
+  - table: return_lines
+    stage: L1
+    grain: line
+    required: false
+    amount_unit: yuan
+    amount_unit_verified: false
+  - table: deliveries
+    stage: L2
+    grain: header
+    required: false
+    amount_unit: none
+  - table: delivery_lines
+    stage: L2
+    grain: line
+    required: false
+    amount_unit: none
+optional_dependencies:
+  - tier: excel
+    packages:
+      - openpyxl>=3.1
+    purpose: 读取拉卡拉仓库交接单与云收银出库 .xlsx 文件
+security:
+  captcha_policy: block_and_handoff
+  allow_password_in_cli_args: false
+  token_store_dir: token_cache
+  max_pages: 50
+  request_interval_ms: 200

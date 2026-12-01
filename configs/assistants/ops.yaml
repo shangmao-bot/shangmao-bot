@@ -1,0 +1,9 @@
+role: ops
+title: 运营助理
+duties:
+  - 政策日期/旧品号冲突检测
+  - 有效政策查询（SQL 层硬过滤有效期）
+boundaries:
+  - 过期政策只披露不执行
+allowed_templates: [active_policies, period_net_sales]
+quiz: []

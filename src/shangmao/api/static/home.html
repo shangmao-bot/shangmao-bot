@@ -1,0 +1,7 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>商贸工作台</title><link rel="stylesheet" href="/static/workbench.css"><link rel="stylesheet" href="/static/cockpit/unified_nav.css"></head>
+<body><div id="smb-unified-bar" data-active="home"></div><main><header><h1>商贸工作台</h1>$status $cockpit_link</header>
+$hero_banner
+<form method="get">$hidden<label>销售线路 <input name="route" value="$route"></label><label>单据号 <input name="doc_no" value="$filter"></label><label>商品编码或结算单号 <input name="selector" value="$selector"></label><button>查询</button></form>
+<table><caption>销售原单</caption><thead><tr><th>业务日期</th><th>单据号</th><th>开票客户</th><th>线路</th><th>金额口径</th></tr></thead><tbody>$rows</tbody></table>
+$facts<footer class="agpl-footer">$agpl_footer</footer></main><script src="/static/cockpit/unified_nav.js"></script></body></html>

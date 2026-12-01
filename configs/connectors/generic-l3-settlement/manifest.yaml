@@ -1,0 +1,53 @@
+schema_version: "1.0"
+connector_id: generic-l3-settlement
+system_code: generic-l3-settlement
+display_name: 通用 L3 平台结算与回单导出模板（路线 A）
+version: "1.0.0"
+route: A
+mode: file_import
+read_only: true
+description: >
+  面向平台结算单、费用扣减明细与银行回单的文件接入模板。缺银行回单时严格保留“到账待核”状态，
+  并保留 settlement_doc_no 与 benefit_ref 追溯键。
+capabilities:
+  - connector.file.import
+  - connector.dry_run
+  - connector.contract_report
+entrypoint:
+  mapping_file: mapping.yaml
+outputs:
+  - table: settlements
+    stage: L3
+    grain: header
+    required: true
+    amount_unit: none
+  - table: settlement_lines
+    stage: L3
+    grain: line
+    required: true
+    amount_unit: yuan
+    # 企业实例副本经办人核对原单金额单位后，改为 true 并填写 amount_unit_evidence
+    amount_unit_verified: false
+  - table: fee_items
+    stage: L3
+    grain: line
+    required: true
+    amount_unit: yuan
+    amount_unit_verified: false
+  - table: bank_receipts
+    stage: L3
+    grain: header
+    required: false
+    amount_unit: yuan
+    amount_unit_verified: false
+optional_dependencies:
+  - tier: excel
+    packages:
+      - openpyxl>=3.1
+    purpose: 读取 .xlsx 格式平台对账单与银行回单导出表
+security:
+  captcha_policy: block_and_handoff
+  allow_password_in_cli_args: false
+  token_store_dir: token_cache
+  max_pages: 50
+  request_interval_ms: 200

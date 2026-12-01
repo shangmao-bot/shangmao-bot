@@ -1,0 +1,272 @@
+"""局域网本机 IP 发现、外网 HTTPS 入口持久化配置与防 SSRF 连通性自检（V21-WO-06）。"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import socket
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import httpx
+
+from shangmao.config import template_dir
+
+_REMOTE_ACCESS_FILENAME = "remote_access.json"
+
+
+@dataclass(frozen=True)
+class RemoteAccessConfig:
+    public_base_url: str
+    source: str  # "env" | "saved" | "unset"
+    config_path: str
+
+
+def _is_lan_ipv4(ip_str: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    if not isinstance(addr, ipaddress.IPv4Address):
+        return False
+    if addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_unspecified:
+        return False
+    # 接受 RFC1918 私网段 + Tailscale CGNAT (100.64.0.0/10)
+    cgnat = ipaddress.ip_network("100.64.0.0/10")
+    return bool(addr.is_private or addr in cgnat)
+
+
+def detect_lan_ipv4_addresses() -> list[str]:
+    """探测本机局域网 IPv4 地址（不发出真实网络包，纯本地路由表与网卡探测）。"""
+    found: list[str] = []
+
+    def _add(candidate: str) -> None:
+        if _is_lan_ipv4(candidate) and candidate not in found:
+            found.append(candidate)
+
+    # 1) UDP connect 到 RFC 5737 TEST-NET 地址，仅查询 OS 出站路由表，不发送任何数据包
+    for probe in ("192.0.2.1", "10.255.255.1", "192.168.1.1"):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect((probe, 80))
+            _add(str(sock.getsockname()[0]))
+        except OSError:
+            pass
+        finally:
+            sock.close()
+
+    # 2) 解析本机主机名关联的 IPv4 地址
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            _add(str(info[4][0]))
+    except OSError:
+        pass
+
+    return found
+
+
+def resolve_remote_config_path(config_dir: Path | None = None) -> Path:
+    """定位外网访问配置文件路径，绝不写入包内只读 configs/ 模板目录。"""
+    if config_dir is not None:
+        resolved = config_dir.resolve()
+        if resolved != template_dir().resolve():
+            return resolved / _REMOTE_ACCESS_FILENAME
+    env_home = (os.getenv("SHANGMAO_HOME") or "").strip()
+    if env_home:
+        return Path(env_home).expanduser() / _REMOTE_ACCESS_FILENAME
+    return Path.home() / ".shangmao" / _REMOTE_ACCESS_FILENAME
+
+
+def validate_public_base_url(raw_url: str) -> str:
+    """校验外网手机访问域名：为空（清空）或严格 https:// 公网域名（禁止明文 HTTP 与内网）。"""
+    cleaned = (raw_url or "").strip().rstrip("/")
+    if not cleaned:
+        return ""
+    if len(cleaned) > 256:
+        raise ValueError("外网访问地址过长（最多 256 字符）")
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() != "https":
+        raise ValueError("外网手机访问入口必须使用 https:// 加密地址，严禁暴露明文 HTTP 公网端口")
+    if not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError("外网访问地址格式不合法，请填写如 https://bot.example.com")
+    if parsed.query or parsed.fragment:
+        raise ValueError("外网访问地址仅填写协议与域名（可选端口），不要包含查询参数")
+    if parsed.path not in {"", "/"}:
+        raise ValueError("外网访问地址请填写根地址（如 https://bot.example.com），不要带子路径")
+    host = parsed.hostname.lower()
+    if host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".local"):
+        raise ValueError("外网入口不能填写本机回环或 .local 地址；局域网访问请直接使用局域网扫码页")
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None and (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+    ):
+        raise ValueError("外网入口不能填写内网或保留 IP 地址")
+    port_part = f":{parsed.port}" if parsed.port and parsed.port != 443 else ""
+    return f"https://{host}{port_part}"
+
+
+def load_remote_access_config(config_dir: Path | None = None) -> RemoteAccessConfig:
+    """读取外网 HTTPS 入口（优先实例保存的配置，其次 SMB_PUBLIC_BASE_URL 环境变量）。"""
+    path = resolve_remote_config_path(config_dir)
+    saved_url = ""
+    if path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            cand = str(raw.get("public_base_url") or "").strip()
+            if cand:
+                saved_url = validate_public_base_url(cand)
+        except (OSError, ValueError, TypeError):
+            saved_url = ""
+    if saved_url:
+        return RemoteAccessConfig(public_base_url=saved_url, source="saved", config_path=str(path))
+
+    env_url = (os.getenv("SMB_PUBLIC_BASE_URL") or "").strip()
+    if env_url:
+        try:
+            valid_env = validate_public_base_url(env_url)
+            if valid_env:
+                return RemoteAccessConfig(
+                    public_base_url=valid_env, source="env", config_path=str(path)
+                )
+        except ValueError:
+            pass
+    return RemoteAccessConfig(public_base_url="", source="unset", config_path=str(path))
+
+
+def save_remote_access_config(
+    public_base_url: str,
+    *,
+    config_dir: Path | None = None,
+) -> RemoteAccessConfig:
+    """持久化保存或清空管理员配置的外网 HTTPS 入口。"""
+    normalized = validate_public_base_url(public_base_url)
+    path = resolve_remote_config_path(config_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"public_base_url": normalized}
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return load_remote_access_config(config_dir)
+
+
+def _assert_public_dns_target(hostname: str, port: int) -> None:
+    """SSRF 阻断：解析目标域名全部 A/AAAA 记录，任何一条指向内网/回环/元数据段一律拒绝。"""
+    try:
+        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError(f"域名解析失败（{hostname}）：{exc}") from None
+    if not infos:
+        raise ValueError(f"域名 {hostname} 未解析到任何可用 IP")
+    for info in infos:
+        ip_str = str(info[4][0])
+        addr = ipaddress.ip_address(ip_str)
+        if not addr.is_global:
+            raise ValueError(
+                f"安全拦截：域名 {hostname} 解析到了非公网地址（{ip_str}），"
+                "已阻断连通性探测以防 SSRF"
+            )
+
+
+def check_remote_https_connectivity(
+    public_base_url: str,
+    *,
+    timeout_seconds: float = 4.0,
+) -> dict[str, Any]:
+    """安全探测外网 HTTPS 入口的 /healthz 连通性（仅 HTTPS、禁重定向、防 SSRF）。"""
+    normalized = validate_public_base_url(public_base_url)
+    if not normalized:
+        return {
+            "ok": False,
+            "status_code": None,
+            "latency_ms": None,
+            "message": "尚未配置外网 HTTPS 域名",
+            "warnings": ["如需员工外出时用手机查看看板，请先按外网穿透手册配置 HTTPS 隧道。"],
+        }
+
+    parsed = urlparse(normalized)
+    host = parsed.hostname or ""
+    port = parsed.port or 443
+    try:
+        _assert_public_dns_target(host, port)
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "status_code": None,
+            "latency_ms": None,
+            "message": str(exc),
+            "warnings": ["请确认外网域名已正确解析到 Cloudflare Tunnel / 公网 HTTPS 反代。"],
+        }
+
+    health_url = f"{normalized}/healthz"
+    t0 = time.monotonic()
+    try:
+        with httpx.Client(
+            timeout=timeout_seconds,
+            follow_redirects=False,
+            verify=True,
+            trust_env=False,
+        ) as client:
+            resp = client.get(health_url)
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        ok = resp.status_code == 200 and resp.json().get("status") == "ok"
+        warnings: list[str] = []
+        if "strict-transport-security" not in {k.lower() for k in resp.headers}:
+            warnings.append(
+                "响应未包含 HSTS 安全头，请确认反向代理已透传 X-Forwarded-Proto: https。"
+            )
+        return {
+            "ok": ok,
+            "status_code": resp.status_code,
+            "latency_ms": latency_ms,
+            "message": (
+                f"HTTPS 连通性检测通过（{latency_ms}ms），手机外网扫码可用。"
+                if ok
+                else f"已连上外网域名，但 /healthz 返回异常状态码 HTTP {resp.status_code}。"
+            ),
+            "warnings": warnings,
+        }
+    except Exception as exc:
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        return {
+            "ok": False,
+            "status_code": None,
+            "latency_ms": latency_ms,
+            "message": f"外网 HTTPS 连通性检测失败：{exc}",
+            "warnings": ["请检查 Cloudflare Tunnel / 反向代理是否正在运行并指向本机商贸Bot 端口。"],
+        }
+
+
+def build_lan_allowed_hosts(
+    *,
+    config_dir: Path | None = None,
+    extra_hosts: list[str] | None = None,
+) -> list[str]:
+    """收集局域网模式下默认允许的 Host 白名单（回环 + 局域网 IP + 主机名 + 外网 HTTPS 域名）。"""
+    hosts: list[str] = ["127.0.0.1", "localhost", "::1"]
+    for ip in detect_lan_ipv4_addresses():
+        if ip not in hosts:
+            hosts.append(ip)
+    try:
+        hname = socket.gethostname().strip().lower()
+        if hname and hname not in hosts:
+            hosts.append(hname)
+    except OSError:
+        pass
+    remote_cfg = load_remote_access_config(config_dir)
+    if remote_cfg.public_base_url:
+        parsed = urlparse(remote_cfg.public_base_url)
+        if parsed.hostname and parsed.hostname not in hosts:
+            hosts.append(parsed.hostname)
+    for item in extra_hosts or []:
+        if item and item not in hosts:
+            hosts.append(item)
+    return hosts

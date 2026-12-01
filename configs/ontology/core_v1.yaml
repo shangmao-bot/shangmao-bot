@@ -1,0 +1,335 @@
+version: "1.0"
+objects:
+  Customer:
+    group: 参与方与组织
+    table: std_customers
+    natural_key: "cust:{source_system}:{external_code}"
+    description: 明确区分开票主体、实际收货门店、二批商与散客池
+  Warehouse:
+    group: 参与方与组织
+    table: std_warehouses
+    natural_key: "wh:{source_system}:{name}"
+    description: 区分主仓、车销仓、残次仓与虚拟仓
+  Party:
+    group: 参与方与组织
+    table: ont_parties
+    natural_key: "party:{party_kind}:{party_code}"
+    description: 厂家、供应商、平台方与物流方规范主体
+  Rep:
+    group: 参与方与组织
+    table: std_assignments
+    natural_key: "rep:{rep_user_id}"
+    description: 业务员或经办人（N:M 片区与品线归属）
+  Product:
+    group: 商品与包装
+    table: std_products
+    natural_key: "sku:{sku}"
+    description: 本企业规范商品档案
+  ProductPack:
+    group: 商品与包装
+    table: ont_product_packs
+    natural_key: "pack:{canonical_sku}:{unit_name}:{base_unit}:{units_per_trade}"
+    description: 贸易包装、箱规换算与 GTIN（带有效日期）
+  SourceCodeMap:
+    group: 商品与包装
+    table: ont_product_source_maps
+    natural_key: "ssku:{source_system}:{source_sku}@{source_unit}"
+    description: 来源系统货号到规范商品与包装的历史有效映射
+  SalesOrder:
+    group: 经营事实事件
+    table: std_sales_orders
+    natural_key: "doc:sales_order:{source_system}:{doc_no}"
+    description: 销售订单（含四时间戳与红冲链）
+  Delivery:
+    group: 经营事实事件
+    table: std_deliveries
+    natural_key: "doc:delivery:{source_system}:{doc_no}"
+    description: 销售出库单与签收数量
+  SalesReturn:
+    group: 经营事实事件
+    table: std_returns
+    natural_key: "doc:return:{source_system}:{doc_no}"
+    description: 客户退货验收单
+  PurchaseOrder:
+    group: 经营事实事件
+    table: std_purchase_orders
+    natural_key: "doc:purchase_order:{source_system}:{doc_no}"
+    description: 采购订单
+  InventorySnapshot:
+    group: 经营事实事件
+    table: std_inventory_snapshots
+    natural_key: "snap:inv:{snapshot_date}:{warehouse}:{sku}"
+    description: 仓品库存快照（在库/占用/可售/效期）
+  InventoryMove:
+    group: 经营事实事件
+    table: std_inventory_moves
+    natural_key: "doc:inv_move:{source_system}:{doc_no}:{line_no}"
+    description: 库存移动流水（期初/入库/调拨/退供/调整）
+  StockCount:
+    group: 经营事实事件
+    table: std_stock_counts
+    natural_key: "doc:stock_count:{source_system}:{doc_no}"
+    description: 仓库实盘单
+  Payment:
+    group: 经营事实事件
+    table: std_payments
+    natural_key: "doc:payment:{source_system}:{doc_no}"
+    description: 收款单及一收多单分摊
+  Settlement:
+    group: 经营事实事件
+    table: std_settlements
+    natural_key: "doc:settlement:{source_system}:{doc_no}"
+    description: 平台或渠道结算单
+  FeeItem:
+    group: 经营事实事件
+    table: std_fee_items
+    natural_key: "doc:fee:{source_system}:{doc_no}:{line_no}"
+    description: 平台扣费、陈列费及厂家返利凭据行
+  BankReceipt:
+    group: 经营事实事件
+    table: std_bank_receipts
+    natural_key: "doc:receipt:{source_system}:{doc_no}"
+    description: 银行到账回单
+  ARSnapshot:
+    group: 经营事实事件
+    table: std_ar_snapshots
+    natural_key: "snap:ar:{snapshot_date}:{customer}"
+    description: 客户应收余额快照
+  Policy:
+    group: 政策、知识与维度
+    table: std_policies
+    natural_key: "policy:{source_system}:{name}:{valid_from}"
+    description: 销售与促销政策（严格有效区间过滤）
+  CustomerMatter:
+    group: 政策、知识与维度
+    table: kb_customer_matters
+    natural_key: "matter:{created_by}:{matter_id}"
+    description: 经确认进档前的客户跟进事项
+  CompanyFact:
+    group: 政策、知识与维度
+    table: kb_company_customer_facts
+    natural_key: "fact:{fact_id}"
+    description: 经 5 秒确认卡沉淀的公司级客户事实
+  DimensionNode:
+    group: 政策、知识与维度
+    table: ont_dimension_nodes
+    natural_key: "dim:{dim_key}:{code}"
+    description: 企业自定义业务维度树节点（战区/线路/品牌等）
+
+links:
+  BILLED_TO:
+    from_type: SalesOrder
+    to_type: Customer
+    carrier: fk_only
+    target: std_sales_orders.billing_customer_id
+    sales_visible: true
+  DELIVERED_TO:
+    from_type: SalesOrder
+    to_type: Customer
+    carrier: fk_only
+    target: std_sales_orders.delivery_store_id
+    sales_visible: true
+  ASSIGNED_TO:
+    from_type: Customer
+    to_type: Rep
+    carrier: fk_only
+    target: std_assignments
+    sales_visible: true
+  CANONICAL_OF:
+    from_type: Customer
+    to_type: Customer
+    carrier: link_table_only
+    target: ont_canonical_merges
+    sales_visible: true
+  FULFILLS_ORDER_LINE:
+    from_type: Delivery
+    to_type: SalesOrder
+    carrier: coalesce_view
+    target: v_link_fulfillment
+    sales_visible: true
+  SETTLES_DOCUMENT:
+    from_type: Settlement
+    to_type: Delivery
+    carrier: link_table_only
+    target: ont_settlement_links
+    sales_visible: false
+  FEE_FOR_ENTITY:
+    from_type: FeeItem
+    to_type: Settlement
+    carrier: coalesce_view
+    target: v_link_fee_attribution
+    sales_visible: false
+  PAID_BY_RECEIPT:
+    from_type: BankReceipt
+    to_type: Settlement
+    carrier: coalesce_view
+    target: v_link_receipt_allocation
+    sales_visible: false
+  PARTY_OF:
+    from_type: Product
+    to_type: Party
+    carrier: link_table_only
+    target: ont_party_links
+    sales_visible: true
+  EXTERNAL_ID_OF:
+    from_type: Customer
+    to_type: Customer
+    carrier: link_table_only
+    target: ont_external_id_links
+    sales_visible: true
+  MATTER_RELATES_TO_ORDER:
+    from_type: CustomerMatter
+    to_type: SalesOrder
+    carrier: link_table_only
+    target: kb_matter_order_links
+    sales_visible: true
+
+concepts:
+  store_lifecycle:
+    title: 门店生命周期状态
+    description: 按终端门店口径区分新开、活跃、沉默预警与流失预警店（自动剔除二批/总部/散客池）
+    defaults:
+      d_new: 30
+      d_active: 30
+      d_churn: 90
+    requires:
+      tables: [std_customers, std_sales_orders, std_sales_order_lines]
+      optional_dimensions: [route]
+  distribution_and_active_skus:
+    title: 铺货率与动销 SKU
+    description: 指定维度或产品范围内有非赠品有效单终端数占有效终端基数比例及动销 SKU 数
+    defaults:
+      window_days: 30
+      active_base_days: 180
+    requires:
+      tables: [std_customers, std_products, std_sales_orders, std_sales_order_lines]
+      optional_dimensions: [route, brand]
+  reorder_cycle_alerts:
+    title: 复购周期与超期未订
+    description: 基于历史下单间隔中位数检测超期未订；历史有效单不足最小样本数时降级不猜周期
+    defaults:
+      min_orders: 4
+      overdue_multiplier: 1.5
+    requires:
+      tables: [std_customers, std_products, std_sales_orders, std_sales_order_lines]
+      min_history_days: 30
+  stock_health_alerts:
+    title: 库存周转、缺货与临期预警
+    description: 最新库存快照对比日均净销基础量识别缺货与积压；缺效期依据明确标注待核
+    defaults:
+      avg_window_days: 30
+      stockout_days: 7
+      overstock_days: 60
+      near_expiry_days: 30
+    requires:
+      tables: [std_products, std_warehouses, std_inventory_snapshots, std_sales_orders, std_sales_order_lines]
+  fact_attribution:
+    title: 波动归因与现场反馈联动
+    description: 关联销量波动与客户/商品级已确认公司事实，严格区分已核证据与待核原因
+    defaults:
+      drop_threshold_pct: 15
+    requires:
+      tables: [std_sales_orders, kb_company_customer_facts, kb_fact_product_tags]
+
+primitives:
+  net_sales_cents:
+    title: 期间净销售额
+    fact_domain: sales_and_returns
+    unit: cents
+    requires:
+      tables: [std_customers, std_sales_orders, std_sales_order_lines]
+  gross_profit_one_cents:
+    title: 毛利一（含缺成本披露）
+    fact_domain: sales_orders
+    unit: cents
+    requires:
+      tables: [std_sales_orders, std_sales_order_lines]
+  inventory_value_cents:
+    title: 最新库存金额
+    fact_domain: inventory_snapshots
+    unit: cents
+    requires:
+      tables: [std_products, std_inventory_snapshots]
+  ordered_base_qty:
+    title: 订货基础量
+    fact_domain: sales_orders
+    unit: base_qty
+    requires:
+      tables: [std_sales_orders, std_sales_order_lines]
+  shipped_base_qty:
+    title: 实发基础量
+    fact_domain: deliveries
+    unit: base_qty
+    requires:
+      tables: [std_deliveries, std_delivery_lines]
+  signed_base_qty:
+    title: 签收基础量
+    fact_domain: deliveries
+    unit: base_qty
+    requires:
+      tables: [std_deliveries, std_delivery_lines]
+  net_shipped_base_qty:
+    title: 净发货基础量
+    fact_domain: deliveries_and_returns
+    unit: base_qty
+    requires:
+      tables: [std_deliveries, std_delivery_lines, std_returns, std_return_lines]
+
+scenarios:
+  route_weekly:
+    stage: L1
+    title: 线路/片区周度经营
+    allowed_roles: [boss, finance, ops, scm, admin, sales]
+    requires:
+      tables: [std_customers, std_sales_orders, std_sales_order_lines]
+      dimensions: [route]
+    cards: [net_sales_by_dimension, store_lifecycle]
+  brand_distribution:
+    stage: L1
+    title: 品牌/品线铺货与动销
+    allowed_roles: [boss, finance, ops, scm, admin, sales]
+    requires:
+      tables: [std_customers, std_products, std_sales_orders, std_sales_order_lines]
+    cards: [distribution_and_active_skus]
+  silent_stores:
+    stage: L1
+    title: 沉默与流失预警门店
+    allowed_roles: [boss, finance, ops, scm, admin, sales]
+    requires:
+      tables: [std_customers, std_sales_orders, std_sales_order_lines]
+    cards: [store_lifecycle, reorder_cycle_alerts]
+  stock_health:
+    stage: L1
+    title: 库存健康与效期预警
+    allowed_roles: [boss, finance, ops, scm, admin, sales]
+    requires:
+      tables: [std_products, std_warehouses, std_inventory_snapshots, std_sales_orders, std_sales_order_lines]
+    cards: [stock_health_alerts]
+  fulfillment_gap:
+    stage: L2
+    title: 订/发/签/净发履约对照
+    allowed_roles: [boss, finance, ops, scm, admin]
+    requires:
+      tables: [std_sales_orders, std_sales_order_lines, std_deliveries, std_delivery_lines, std_returns, std_return_lines]
+    cards: [ordered_base_qty, shipped_base_qty, signed_base_qty, net_shipped_base_qty]
+  inventory_audit:
+    stage: L2
+    title: 单仓盘点与应存差异
+    allowed_roles: [boss, finance, ops, scm, admin]
+    requires:
+      tables: [std_inventory_moves, std_stock_counts, std_stock_count_lines]
+    cards: [inventory_audit_legacy]
+  settlement_trace:
+    stage: L3
+    title: 平台结算、扣费与到账
+    allowed_roles: [boss, finance, ops, scm, admin]
+    requires:
+      tables: [std_settlements, std_settlement_lines, std_fee_items, std_bank_receipts]
+    cards: [settlement_trace_legacy]
+  brand_margin_ledger:
+    stage: L3
+    title: 品牌/厂家毛利与返利台账
+    allowed_roles: [boss, finance, ops, scm, admin]
+    requires:
+      tables: [std_sales_orders, std_sales_order_lines, fin_fee_ledger]
+    cards: [gross_profit_one_cents, fee_ledger_summary]

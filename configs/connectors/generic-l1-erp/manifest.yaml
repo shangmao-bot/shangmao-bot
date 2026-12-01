@@ -1,0 +1,82 @@
+schema_version: "1.0"
+connector_id: generic-l1-erp
+system_code: generic-l1-erp
+display_name: 通用 L1 进销存导出模板（路线 A）
+version: "1.0.0"
+route: A
+mode: file_import
+read_only: true
+description: >
+  面向通用进销存系统后台导出的 L1 文件接入模板（客户、商品、仓库、销售订单头/行、库存快照，
+  可选出库与退货）。复制到企业实例目录后，请核对原单金额单位并将 amount_unit_verified 改为 true。
+capabilities:
+  - connector.file.import
+  - connector.dry_run
+  - connector.contract_report
+entrypoint:
+  mapping_file: mapping.yaml
+outputs:
+  - table: customers
+    stage: L1
+    grain: master
+    required: true
+    amount_unit: none
+  - table: products
+    stage: L1
+    grain: master
+    required: true
+    amount_unit: none
+  - table: warehouses
+    stage: L1
+    grain: master
+    required: true
+    amount_unit: none
+  - table: sales_orders
+    stage: L1
+    grain: header
+    required: true
+    amount_unit: none
+  - table: sales_order_lines
+    stage: L1
+    grain: line
+    required: true
+    amount_unit: yuan
+    # 企业实例副本经办人核对原单金额单位后，改为 true 并填写 amount_unit_evidence
+    amount_unit_verified: false
+  - table: inventory_snapshots
+    stage: L1
+    grain: snapshot
+    required: true
+    amount_unit: none
+  - table: deliveries
+    stage: L1
+    grain: header
+    required: false
+    amount_unit: none
+  - table: delivery_lines
+    stage: L1
+    grain: line
+    required: false
+    amount_unit: none
+  - table: returns
+    stage: L1
+    grain: header
+    required: false
+    amount_unit: none
+  - table: return_lines
+    stage: L1
+    grain: line
+    required: false
+    amount_unit: yuan
+    amount_unit_verified: false
+optional_dependencies:
+  - tier: excel
+    packages:
+      - openpyxl>=3.1
+    purpose: 读取 .xlsx 多工作表及双行表头导出文件
+security:
+  captcha_policy: block_and_handoff
+  allow_password_in_cli_args: false
+  token_store_dir: token_cache
+  max_pages: 50
+  request_interval_ms: 200

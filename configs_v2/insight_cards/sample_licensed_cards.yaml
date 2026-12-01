@@ -1,0 +1,225 @@
+# 商贸Bot V2.0：正向白名单授权行业洞见卡样例库（纯合成合规样例）
+# 硬红线：
+# 1. source_kind 仅允许 wx_original / ar_card / nc_licensed_ppt 三类正向白名单；
+# 2. 每张卡必须命中 license_registry 授权登记表，并具备适用条件、可检验指标信号、反例与待核单据；
+# 3. card_kind 强制为 framing_only，is_fact_override 恒为 false，绝不改写账本数字、口径或拒答锁定；
+# 4. allowed_roles 强制显式声明（缺省即阻断），严禁向业务员暴露成本/底价/返利框架。
+
+schema_version: "2.0.0"
+library_name: "v2_licensed_insight_cards_sample"
+
+license_registry:
+  XJX-LIC-2026-WX-001:
+    source_kind: "wx_original"
+    licensor: "xjx_editorial_original"
+    valid_until: "2027-12-31"
+  XJX-LIC-2026-AR-002:
+    source_kind: "ar_card"
+    licensor: "xjx_research_cards"
+    valid_until: "2027-12-31"
+  XJX-LIC-2026-NC-003:
+    source_kind: "nc_licensed_ppt"
+    licensor: "xjx_neican_authorized_deck"
+    valid_until: "2027-12-31"
+  XJX-LIC-2026-NC-004:
+    source_kind: "nc_licensed_ppt"
+    licensor: "xjx_neican_authorized_deck"
+    valid_until: "2027-12-31"
+  XJX-LIC-2026-WX-005:
+    source_kind: "wx_original"
+    licensor: "xjx_editorial_original"
+    valid_until: "2027-12-31"
+  XJX-LIC-2026-AR-006:
+    source_kind: "ar_card"
+    licensor: "xjx_research_cards"
+    valid_until: "2027-12-31"
+
+cards:
+  - item_id: "XJX-INS-AR-CREDIT"
+    source_kind: "wx_original"
+    license_ref: "XJX-LIC-2026-WX-001"
+    source_ref: "wx_original://fmcg_distribution_ar_governance_framing"
+    title: "赊销客户超期挂账的分层核查框架"
+    card_kind: "framing_only"
+    is_fact_override: false
+    signal_codes:
+      - "sf_01"
+      - "safety_floor"
+    allowed_roles:
+      - "boss"
+      - "finance"
+      - "ops"
+    framing_hypothesis: "先区分结算主体真实回款意愿恶化与业务员代收未交账，再决定是否收紧赊销条件。"
+    applicable_conditions:
+      - "存在连续未核销应收挂账且已核对结算主体归集关系"
+      - "客户具备历史回款记录与合同账期档案"
+    verifiable_metric_signals:
+      - "结算主体级应收账龄跳档记录"
+      - "开票回款时间差是否持续拉长"
+    counter_examples:
+      - "商超总部集中对账延迟导致系统账龄偏长，实为对账节奏问题而非恶意拖欠"
+      - "旺季铺货期间经财务签批的临时延长账期不可直接视为违约"
+    required_verify_docs:
+      - "客户签收送货单原件"
+      - "财务收款回单与对账确认函"
+      - "有效期内合同账期协议"
+    maintainer: "v2_knowledge_governance"
+    review_by_date: "2027-07-31"
+
+  - item_id: "XJX-INS-NEG-STOCK"
+    source_kind: "ar_card"
+    license_ref: "XJX-LIC-2026-AR-002"
+    source_ref: "ar_card://warehouse_negative_stock_audit_lens"
+    title: "大额负库存成因排查与盘点前置框架"
+    card_kind: "framing_only"
+    is_fact_override: false
+    signal_codes:
+      - "sf_03"
+      - "master_dirty"
+      - "action_loop"
+    allowed_roles:
+      - "boss"
+      - "finance"
+      - "ops"
+      - "scm"
+      - "sales"
+    framing_hypothesis: "负库存优先排查先出库后补录采购入库、大小包装换算错配与串仓发货，不可跳过实盘直接做账面调平。"
+    applicable_conditions:
+      - "ERP 库存台账出现账面负数或出库与入库时间倒挂"
+      - "商品同时存在整箱与散装多单位交易"
+    verifiable_metric_signals:
+      - "商品包装换算关系缺失或异常告警"
+      - "同仓库近期采购入库滞后于销售出库的单据记录"
+    counter_examples:
+      - "直配或越库转运单据尚未完成补录时，账面短暂负库存并非真实丢货"
+      - "赠品与正品错挂同商品档案导致的账面负数需先修主数据再核实物"
+    required_verify_docs:
+      - "仓库实物盘点表"
+      - "近期采购入库单与销售出库单"
+      - "商品单位换算主数据核对表"
+    maintainer: "v2_knowledge_governance"
+    review_by_date: "2027-08-31"
+
+  - item_id: "XJX-INS-FEE-DOUBLE"
+    source_kind: "nc_licensed_ppt"
+    license_ref: "XJX-LIC-2026-NC-003"
+    source_ref: "nc_licensed_ppt://dealer_rebate_and_subsidy_reconciliation"
+    title: "厂家补贴与票面折让防重复抵扣核查框架"
+    card_kind: "framing_only"
+    is_fact_override: false
+    signal_codes:
+      - "fee_double_count"
+      - "wave1_finance"
+    allowed_roles:
+      - "boss"
+      - "finance"
+    framing_hypothesis: "核对票面折让与费用台账前，先确认折让属于当单价格支持还是前置折让池兑现，避免相同补贴同时冲减进价与费用。"
+    applicable_conditions:
+      - "存在厂家搭赠、票面直折或事后返利冲抵货款业务"
+      - "财务同时维护采购入库成本与费用返利台账"
+    verifiable_metric_signals:
+      - "采购入库单票面折让来源标记是否完整"
+      - "费用台账与凭证守恒校验是否存在不平记录"
+    counter_examples:
+      - "部分品牌按季度后返开具红字发票，当月账面毛利偏低属正常跨期确认节奏"
+      - "共同卖场年度进场与条码费须单列核算，不可强行分摊到单品倒推倒挂"
+    required_verify_docs:
+      - "厂家盖章返利与搭赠确认函"
+      - "采购入库发票与折让明细单"
+      - "财务凭证与费用台账核对表"
+    maintainer: "v2_knowledge_governance"
+    review_by_date: "2027-09-30"
+
+  - item_id: "XJX-INS-PROMO-ROI"
+    source_kind: "nc_licensed_ppt"
+    license_ref: "XJX-LIC-2026-NC-004"
+    source_ref: "nc_licensed_ppt://self_funded_promo_post_mortem_lens"
+    title: "经销商自费促销复盘与囤货前置透支核查框架"
+    card_kind: "framing_only"
+    is_fact_override: false
+    signal_codes:
+      - "promo_roi"
+      - "wave1_finance"
+    allowed_roles:
+      - "boss"
+      - "finance"
+      - "ops"
+    framing_hypothesis: "自费促销复盘须将活动期放量与活动后复购回落合并观察，区分真实终端动销增量与门店提前压货透支。"
+    applicable_conditions:
+      - "经销商自担费用开展终端搭赠、特价或陈列促销"
+      - "基期与活动期均具备可核验已确认销售订单"
+    verifiable_metric_signals:
+      - "活动期增量毛利与实际投入费用对比结果"
+      - "活动结束后同批门店补货频次与退货单变化"
+    counter_examples:
+      - "新品首铺阶段的自费陈列投入重在建立网点铺货，当期直接投入产出可能偏低"
+      - "临期商品清仓止损活动应按减少报废损失评估，不可套用常规拉新指标"
+    required_verify_docs:
+      - "活动费用核销单与门店陈列照片"
+      - "基期与活动期已确认销售及退货明细"
+      - "财务签认的活动投入归集台账"
+    maintainer: "v2_knowledge_governance"
+    review_by_date: "2027-10-31"
+
+  - item_id: "XJX-INS-WF-MIX"
+    source_kind: "wx_original"
+    license_ref: "XJX-LIC-2026-WX-005"
+    source_ref: "wx_original://gross_margin_waterfall_diagnosis_guide"
+    title: "毛利变动结构迁移与单品降价拆解框架"
+    card_kind: "framing_only"
+    is_fact_override: false
+    signal_codes:
+      - "waterfall_mix"
+      - "gross_margin_waterfall"
+    allowed_roles:
+      - "boss"
+      - "finance"
+    framing_hypothesis: "当整体毛利走低时，先从已核毛利瀑布区分是高毛利渠道占比收缩带来的结构变化，还是同渠道内成交价下移。"
+    applicable_conditions:
+      - "基期与本期均完成已确认销售、退货与有效进价核对"
+      - "已按签认固定维度输出完整毛利变动拆解"
+    verifiable_metric_signals:
+      - "渠道与品类销售结构迁移方向"
+      - "同渠道内成交单价与进货成本差额变化"
+    counter_examples:
+      - "低毛利流通大单放量会拉低综合毛利率，但毛利总额仍可能净增加，不宜机械否定大单"
+      - "存在缺有效进价或跨期红冲时，必须先补齐基础台账再做结构解读"
+    required_verify_docs:
+      - "基期与本期已确认销售及退货清单"
+      - "有效进价核对台账与缺成本隔离清单"
+      - "红冲原单关联核对记录"
+    maintainer: "v2_knowledge_governance"
+    review_by_date: "2027-11-30"
+
+  - item_id: "XJX-INS-CHURN-VISIT"
+    source_kind: "ar_card"
+    license_ref: "XJX-LIC-2026-AR-006"
+    source_ref: "ar_card://terminal_reorder_gap_field_checklist"
+    title: "终端门店复购中断现场核查框架"
+    card_kind: "framing_only"
+    is_fact_override: false
+    signal_codes:
+      - "action_loop"
+      - "sf_05"
+      - "sf_06"
+    allowed_roles:
+      - "boss"
+      - "ops"
+      - "sales"
+      - "scm"
+    framing_hypothesis: "终端停购先核对上次拜访记录、竞品切货情况与库存积压原因，避免仅凭单次未下单盲目给特价。"
+    applicable_conditions:
+      - "活跃终端门店超出常规补货间隔未产生新订单"
+      - "客户归属与历史订单记录明确"
+    verifiable_metric_signals:
+      - "门店最近已确认出库与退货时间记录"
+      - "对应片区在售商品缺货或临期告警状态"
+    counter_examples:
+      - "门店更换采购负责人或短期装修歇业会导致补货暂停，无需盲目让利"
+      - "季节性品项进入淡季自然减速不应误判为客情流失"
+    required_verify_docs:
+      - "门店近期历史订单与退货记录"
+      - "业务员现场拜访与货架拍照回执"
+      - "门店当前授信与对账状态记录"
+    maintainer: "v2_knowledge_governance"
+    review_by_date: "2027-12-31"

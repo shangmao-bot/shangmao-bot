@@ -1,0 +1,452 @@
+# 商贸Bot V2.0：经销商启动前精简配置问卷 Schema（封存定稿）
+# 版本：2.1.0-frozen（与 README.md、00_商贸Bot_V2行业专属分析与调优规划_V2.0.md、param_registry_v2.yaml 严格一致）
+# 五级状态：本地已做（V2.0 封存草案，待一期 V1.2 落地与开源完成后启动）
+# 核心原则：
+#   1. 反转流程：探针先跑（含 8 类主数据高频脏点扫描）-> 预填客观事实 -> FDE 仅问探针测不出来的 12 道 Tier-0 题；
+#   2. 严禁无消费方字段：每题 compile_targets 全部登记在 param_registry_v2.yaml 且有明确代码消费方；
+#   3. 权限/安全/部署严格 Fail-Closed：无宽松默认，出网禁列只允许 union 追加；
+#   4. 零隐蔽出域：本问卷不包含任何直接写入公共虚拟画像（SSR）的目标路径。
+
+schema_version: "2.1.0-frozen"
+target_release: "V2.0"
+collection_mode: "probe_first_then_fde_interview"
+output_isolation_dir: "industry_kit/configs_v2/<tenant_id>/"
+interview_budget_gate:
+  tier_0_question_count: 12
+  tier_0_target_p50_minutes: 30
+  tier_0_hard_p90_minutes: 45
+  tracked_in: "fde_effort_logs"
+
+fail_closed_policy:
+  unknown_numeric_or_rate: "must_be_null_and_degrade"
+  unknown_permission_or_egress: "strictest_or_block_activation"
+  never_guess_defaults_for:
+    - unit_cost
+    - credit_term_days
+    - rebate_rate
+    - policy_valid_dates
+    - gross_profit_target
+    - sales_assignment_scope
+    - deployment_topology
+
+# 9 大类客观事实由探针与体检自动采集（含新增 8 类主数据高频脏点扫描），禁止在 Tier-0 访谈中口头询问
+probe_auto_collected_facts:
+  - fact_id: sync_cutoff_and_lag
+    probe: "probe_erp_sample.py"
+    purpose: "按来源与单据种类实测截数时间与入库滞后"
+  - fact_id: order_vs_delivery_availability
+    probe: "probe_erp_sample.py"
+    purpose: "核实销售订单、出库单、退货单、收款单各自是否可得"
+  - fact_id: non_terminal_role_ratio
+    probe: "probe_erp_sample.py"
+    purpose: "统计二批商、连锁总部与散客池占比（未识别终端自动不入终端基线）"
+  - fact_id: main_sku_cost_coverage
+    probe: "probe_erp_sample.py + quality.py"
+    purpose: "按品项与销售额占比核实主销品成本覆盖，自动决定毛利能力位"
+  - fact_id: master_data_8_dirty_checks
+    probe: "probe_erp_sample.py + quality.py"
+    purpose: "只读扫描 8 类高频脏点（大小包装换算缺失、一码多品、件箱>=3x混用、规格族、离职遗留客户[blocking]、重档、缺账期/类型、过期协议仍交易）并生成价值排序待办"
+  - fact_id: active_terminal_90d_count
+    probe: "ontology inspect"
+    purpose: "按 90 天去重有效终端数与分线路分母判定样本量门槛"
+  - fact_id: rep_route_warehouse_counts
+    probe: "ontology inspect"
+    purpose: "从已授权主数据预填业务员、线路与仓库数量"
+  - fact_id: negative_stock_and_expiry_coverage
+    probe: "quality.py"
+    purpose: "核查负库存与批次效期覆盖，驱动资金安全带与库存能力位"
+  - fact_id: wecom_and_audio_mcp_capability
+    probe: "probe_wecom.py + probe_audio_mcp.py"
+    purpose: "实测企微接口能力模式与录音卡转译粒度/账号隔离能力"
+
+# 100% 向后兼容 V1.2 全部 8 大品类原型（商贸bot/configs/categories/prototypes_v1.yaml）
+v1_2_prototype_map:
+  粮油: { v1_2_prototype: "粮油调味", behavior_family: "staple_turnover" }
+  调味: { v1_2_prototype: "粮油调味", behavior_family: "staple_turnover" }
+  水饮酒水: { v1_2_prototype: "酒水饮料", behavior_family: "seasonal_cold_chain" }
+  常温乳制品: { v1_2_prototype: "乳品冷饮", behavior_family: "seasonal_cold_chain" }
+  低温乳品短保: { v1_2_prototype: "乳品冷饮", behavior_family: "seasonal_cold_chain" }
+  冻品速冻: { v1_2_prototype: "速冻生鲜", behavior_family: "seasonal_cold_chain" }
+  休闲食品: { v1_2_prototype: "休闲食品", behavior_family: "impulse_long_tail" }
+  副食: { v1_2_prototype: "休闲食品", behavior_family: "impulse_long_tail" }
+  纸品家清: { v1_2_prototype: "纸品家清", behavior_family: "fee_and_slow_moving" }
+  个人护理: { v1_2_prototype: "个人护理", behavior_family: "fee_and_slow_moving" }
+  母婴保健: { v1_2_prototype: "母婴保健", behavior_family: "fee_and_slow_moving" }
+  日用百货: { v1_2_prototype: "纸品家清", behavior_family: "fee_and_slow_moving" }
+  other: { v1_2_prototype: null, behavior_family: null }
+
+sections:
+  - id: T0_prelaunch_core
+    title: "Tier-0：启动前必问核心集（共 12 题，总访谈预算 26 分钟）"
+    description: "仅采集探针无法直接测出的商业范围、口径、权限与隐私硬决策。"
+    questions:
+      - id: q01_pilot_scope_and_mode
+        tier: tier_0_prelaunch_core
+        fde_minutes_budget: 3
+        respondent_role: boss
+        must_ask: true
+        blocking_if_missing: true
+        question: "本次试点的单一业务单元名称与核心商业模式是什么？（V2.0 首期默认单试点单元；多 BU 切片需待 RLS 扩展后另行启用）"
+        answer_type: map
+        fields:
+          - pilot_unit_name
+          - business_type # traditional_trade | b2b | ecommerce | o2o_operations | retail_pos
+          - delivery_mode # visit_sales | van_sales | warehouse_direct | platform_fulfillment | pos_store
+        default_when_unknown: null
+        compile_targets:
+          - { file: "configs_v2/<tenant>/pilot_profile.yaml", path: "pilot_unit", op: "explicit_set", registry_key: "pilot.unit_spec" }
+
+      - id: q02_primary_industries
+        tier: tier_0_prelaunch_core
+        fde_minutes_budget: 2
+        respondent_role: boss
+        must_ask: true
+        blocking_if_missing: false
+        question: "该试点单元主营哪些细分快消行业？（可多选；映射至 V1.2 八大原型及四大可执行行为族）"
+        answer_type: multi_choice
+        options:
+          - { value: "粮油", label: "粮油" }
+          - { value: "调味", label: "调味" }
+          - { value: "水饮酒水", label: "水饮 / 酒水" }
+          - { value: "常温乳制品", label: "常温乳制品" }
+          - { value: "低温乳品短保", label: "低温乳品 / 短保" }
+          - { value: "冻品速冻", label: "冻品 / 速冻" }
+          - { value: "休闲食品", label: "休闲食品" }
+          - { value: "副食", label: "副食" }
+          - { value: "纸品家清", label: "纸品家清" }
+          - { value: "个人护理", label: "个人护理" }
+          - { value: "母婴保健", label: "母婴保健" }
+          - { value: "日用百货", label: "日用百货" }
+          - { value: "other", label: "其他（不做品类权重放大）" }
+        default_when_unknown: null
+        compile_targets:
+          - { file: "configs_v2/<tenant>/pilot_profile.yaml", path: "industries", op: "explicit_set", registry_key: "pilot.industries" }
+
+      - id: q03_erp_sources_and_facts
+        tier: tier_0_prelaunch_core
+        fde_minutes_budget: 2
+        respondent_role: finance
+        must_ask: true
+        blocking_if_missing: true
+        question: "该试点单元使用的连接器/数据来源及各业务事实（订单、出库、退货、结算、费用台账）的权威来源分别是哪里？"
+        answer_type: list_of_maps
+        fields:
+          - connector_id
+          - authoritative_facts # [sales_orders, deliveries, returns, settlements, fee_ledger, inventory]
+          - handoff_mode # readonly_api | local_mcp | scheduled_file_export
+        default_when_unknown: null
+        compile_targets:
+          - { file: "configs_v2/<tenant>/pilot_profile.yaml", path: "data_sources", op: "explicit_set", registry_key: "pilot.data_sources" }
+
+      - id: q04_tax_caliber
+        tier: tier_0_prelaunch_core
+        fde_minutes_budget: 2
+        respondent_role: finance
+        must_ask: true
+        blocking_if_missing: true
+        question: "该试点单元管理口径（销售、进价、返利、费用）采用含税还是不含税？两端单据是否一致？"
+        answer_type: single_choice
+        options:
+          - { value: tax_inclusive, label: "两端统一含税" }
+          - { value: tax_exclusive, label: "两端统一不含税" }
+          - { value: mixed_unreconciled, label: "目前混杂未对齐（停用毛利与倒挂计算，待先出调节表）" }
+        default_when_unknown: null
+        degrade_behavior: "为 null 或 mixed_unreconciled 时强制关闭毛利及倒挂能力位。"
+        compile_targets:
+          - { file: "configs_v2/<tenant>/finance_rules_v2.yaml", path: "tax_caliber", op: "explicit_set", registry_key: "finance.tax_caliber" }
+
+      - id: q05_rebate_and_promo_presence
+        tier: tier_0_prelaunch_core
+        fde_minutes_budget: 2
+        respondent_role: finance
+        must_ask: true
+        blocking_if_missing: false
+        question: "该试点单元是否存在厂家返利、折扣池或按案号核销的活动补贴？（仅确认有无；具体能否启用以实际导入凭据为准）"
+        answer_type: multi_choice
+        mutually_exclusive_values: ["none"]
+        options:
+          - { value: none, label: "无复杂返利与活动补贴（买断一单一结）" }
+          - { value: monthly_rebate, label: "月返（含折扣池或现金返）" }
+          - { value: promo_subsidy_by_case, label: "按案号/核销编码申请的活动补贴、陈列费、促销费" }
+          - { value: free_gift_bundle, label: "进货搭赠（满 X 赠 Y）" }
+          - { value: quarterly_or_conditional_bonus, label: "季返 / 阶梯坎级返利 / 不退货奖励（Wave 2）" }
+        default_when_unknown: null
+        compile_targets:
+          - { file: "configs_v2/<tenant>/finance_rules_v2.yaml", path: "declared_rebate_types", op: "explicit_set", registry_key: "finance.declared_rebate_types" }
+
+      - id: q06_role_owners_binding
+        tier: tier_0_prelaunch_core
+        fde_minutes_budget: 2
+        respondent_role: boss
+        must_ask: true
+        blocking_if_missing: true
+        question: "请明确各启用岗位的实名对口负责人与企微 UserId（未绑定真人的岗位一律不激活）。"
+        answer_type: list_of_maps
+        fields:
+          - role # boss | finance | sales | ops | scm | marketing
+          - owner_name
+          - wecom_user_id
+        default_when_unknown: []
+        degrade_behavior: "默认空列表（Fail-Closed）；无实名负责人时禁止任何主动推送。"
+        compile_targets:
+          - { file: "configs_v2/<tenant>/access_and_roles_v2.yaml", path: "role_owners", op: "explicit_set", registry_key: "access.role_owners" }
+
+      - id: q07_sales_assignment_scope
+        tier: tier_0_prelaunch_core
+        fde_minutes_budget: 2
+        respondent_role: sales_lead
+        must_ask: true
+        blocking_if_missing: true
+        question: "一线业务员是如何划分客户可见归属的？（权限决策题，未知时暂不授权业务员查单）"
+        answer_type: single_choice
+        options:
+          - { value: by_store_route, label: "按门店 / 固定线路归属（一人管一组店全品）" }
+          - { value: by_store_and_product_line, label: "同店按品线/品牌分人（需先补齐数据库品线级 RLS 迁移，就绪前阻断业务员侧上线）" }
+          - { value: no_sales_rep_in_pilot, label: "本次试点仅限老板与财务，暂不开放业务员" }
+        default_when_unknown: null
+        degrade_behavior: "未知或选 by_store_and_product_line（在品线级 RLS 迁移未完成前）阻断业务员角色激活。"
+        compile_targets:
+          - { file: "configs_v2/<tenant>/access_and_roles_v2.yaml", path: "sales_assignment_scope", op: "explicit_set", registry_key: "access.sales_assignment_scope" }
+
+      - id: q08_has_mixed_group
+        tier: tier_0_prelaunch_core
+        fde_minutes_budget: 1
+        respondent_role: boss
+        must_ask: true
+        blocking_if_missing: false
+        question: "试点使用范围中是否存在跨岗位或跨线路的混合企业微信群？"
+        answer_type: boolean
+        default_when_unknown: true
+        degrade_behavior: "默认 true（Fail-Closed）：一律启用群聊白名单摘要脱敏与点开鉴权短链。"
+        compile_targets:
+          - { file: "configs_v2/<tenant>/access_and_roles_v2.yaml", path: "has_mixed_group", op: "strictest_bool_true", registry_key: "access.has_mixed_group" }
+
+      - id: q09_deployment_and_external_llm
+        tier: tier_0_prelaunch_core
+        fde_minutes_budget: 2
+        respondent_role: boss
+        must_ask: true
+        blocking_if_missing: true
+        question: "请明确数据落点与是否允许经白名单脱敏后调用国内合规外部大模型 API？（必选，无默认）"
+        answer_type: single_choice
+        options:
+          - { value: pure_on_premise_template_only, label: "纯内网部署，严禁调用任何外部模型（先跑本地确定性模板或开源本地模型）" }
+          - { value: local_db_masked_domestic_api, label: "客户本地/专属库 + 经白名单脱敏后调用指定国内合规 API" }
+          - { value: dedicated_cloud_masked_domestic_api, label: "客户专属云实例 + 经白名单脱敏后调用指定国内合规 API" }
+        default_when_unknown: null
+        degrade_behavior: "未明确选择前，阻断一切外部 LLM 路由，仅允许本地已授权确定性查单。"
+        compile_targets:
+          - { file: "configs_v2/<tenant>/security_v2.yaml", path: "deployment_mode", op: "explicit_set", registry_key: "security.deployment_mode" }
+
+      - id: q10_additional_egress_deny_fields
+        tier: tier_0_prelaunch_core
+        fde_minutes_budget: 2
+        respondent_role: finance
+        must_ask: true
+        blocking_if_missing: false
+        question: "在平台不可削减默认禁出网字段（unit_cost_cents、bank_account、id_number 及全部成本/比率派生字段）之外，贵司需额外禁止哪些字段发往外部模型？"
+        answer_type: multi_choice
+        platform_immutable_defaults:
+          - unit_cost_cents
+          - bank_account
+          - id_number
+          - derived_cost_and_margin_ratios
+        options:
+          - { value: store_real_name, label: "门店真实名称（强烈建议：用假名代号出网，本地已由 pg_trgm 完成消歧）" }
+          - { value: phone, label: "客户/店主手机号" }
+          - { value: rebate_rate, label: "厂家返利率与折扣池余额" }
+          - { value: bottom_price, label: "特批底价" }
+        default_when_unknown: ["store_real_name", "phone", "rebate_rate", "bottom_price"]
+        compile_targets:
+          - { file: "configs_v2/<tenant>/security_v2.yaml", path: "egress_additional_deny_llm", op: "union", registry_key: "security.egress_deny_llm" }
+
+      - id: q11_feedback_and_eval_opt_in
+        tier: tier_0_prelaunch_core
+        fde_minutes_budget: 2
+        respondent_role: boss
+        must_ask: true
+        blocking_if_missing: false
+        question: "贵司是否书面授权将脱敏后的交互问法、偏好反馈或粗粒度行业统计用于商贸Bot 评测改进？（覆盖全部派生画像与研究用途）"
+        answer_type: map
+        fields:
+          - granted # boolean, default false
+          - written_consent_ref
+          - allowed_purposes # [internal_eval_only | anonymized_benchmark]
+          - valid_until
+          - revocation_contact
+        default_when_unknown:
+          granted: false
+          written_consent_ref: null
+          allowed_purposes: []
+          valid_until: null
+          revocation_contact: null
+        degrade_behavior: "默认 granted=false；任何情况下客户问卷字段不得自动派生进入跨客户虚拟画像面板。"
+        compile_targets:
+          - { file: "configs_v2/<tenant>/security_v2.yaml", path: "eval_consent", op: "explicit_set", registry_key: "security.eval_consent" }
+
+      - id: q12_first_month_pilot_goal
+        tier: tier_0_prelaunch_core
+        fde_minutes_budget: 4
+        respondent_role: boss
+        must_ask: true
+        blocking_if_missing: true
+        question: "首月最想验证并签收的 1 项核心可量化任务是什么？由哪位财务或业务负责人最终验收？"
+        answer_type: map
+        fields:
+          - primary_pilot_task # rebate_double_offset_audit | sales_daily_companion | ar_and_stock_safety_floor | action_loop_pilot
+          - acceptance_owner_name
+          - acceptance_owner_role
+          - baseline_manual_effort_note
+        default_when_unknown: null
+        degrade_behavior: "老板勾选高阶分析目标不能越过数据凭据与能力位强行开启缺失指标。"
+        compile_targets:
+          - { file: "configs_v2/<tenant>/pilot_profile.yaml", path: "first_month_goal", op: "explicit_set", registry_key: "pilot.first_month_goal" }
+
+  - id: T1_conditional_rules
+    title: "Tier-1：按条件展开的财务、归因、效期与表达细化题（共 8 题，均带机器可读 show_if）"
+    description: "仅当 Tier-0 确认存在对应业务且具备凭据时才展开，避免对普通批零客户造成负担。"
+    questions:
+      - id: q13_invoice_discount_policy_type
+        tier: tier_1_conditional
+        show_if: "'monthly_rebate' in q05_rebate_and_promo_presence or 'promo_subsidy_by_case' in q05_rebate_and_promo_presence"
+        fde_minutes_budget: 3
+        respondent_role: finance
+        must_ask: true
+        blocking_if_missing: false
+        question: "进货订单上的票面折扣属于哪种性质？（可按品牌/政策分别声明；不做全司一刀切）"
+        answer_type: single_choice
+        options:
+          - { value: prior_discount_pool_redemption, label: "往期返利折扣池兑现（冲减预付池，不降当期进货成本）" }
+          - { value: current_order_price_support, label: "当单随货价格支持（降低当期进货成本）" }
+          - { value: mixed_by_policy, label: "按单条政策/品牌区分（须在返利政策表逐条标注）" }
+          - { value: source_unverified, label: "暂未核清（挂待核，暂停依赖净成本的倒挂计算）" }
+        default_when_unknown: "source_unverified"
+        compile_targets:
+          - { file: "configs_v2/<tenant>/finance_rules_v2.yaml", path: "default_invoice_discount_type", op: "explicit_set", registry_key: "finance.invoice_discount_type" }
+
+      - id: q14_promo_fee_unique_allocation
+        tier: tier_1_conditional
+        show_if: "'promo_subsidy_by_case' in q05_rebate_and_promo_presence"
+        fde_minutes_budget: 3
+        respondent_role: finance
+        must_ask: true
+        blocking_if_missing: true
+        question: "厂家按案号批复的活动补贴/促销费，在管理报表中唯一归属冲减哪一项？（严禁同一笔既冲成本又冲费用）"
+        answer_type: single_choice
+        options:
+          - { value: platform_or_promo_expense, label: "冲减对应平台/活动费用（仅此一处，绝不重复冲进货成本）" }
+          - { value: purchase_cost, label: "冲减商品进货成本（仅此一处，毛利二不重复加回）" }
+          - { value: split_by_voucher_evidence, label: "按凭据明细比例分摊（强制校验分摊之和等于凭据金额）" }
+        default_when_unknown: null
+        degrade_behavior: "未签认唯一归属前，仅输出补贴明细与疑似重复冲抵核查提示，不计入自动毛利二汇总。"
+        compile_targets:
+          - { file: "configs_v2/<tenant>/finance_rules_v2.yaml", path: "promo_subsidy_unique_target", op: "explicit_set", registry_key: "finance.promo_subsidy_unique_target" }
+
+      - id: q15_return_post_close_policy
+        tier: tier_1_conditional
+        show_if: "q04_tax_caliber != 'mixed_unreconciled'"
+        fde_minutes_budget: 2
+        respondent_role: finance
+        must_ask: false
+        blocking_if_missing: false
+        question: "月结定版后的跨月退货或红冲，采用哪种披露方式？"
+        answer_type: single_choice
+        options:
+          - { value: freeze_and_prior_period_adj, label: "冻结历史月报不改，差额单列下月「以前期间调整」" }
+          - { value: freeze_and_diff_report, label: "保留已冻结快照不变，同时生成带原单号的跨期重算差异单" }
+        default_when_unknown: "freeze_and_prior_period_adj"
+        compile_targets:
+          - { file: "configs_v2/<tenant>/finance_rules_v2.yaml", path: "post_close_reversal_mode", op: "explicit_set", registry_key: "finance.post_close_reversal_mode" }
+
+      - id: q16_inversion_breakeven_threshold
+        tier: tier_1_conditional
+        show_if: "q01_pilot_scope_and_mode.business_type in ['ecommerce', 'o2o_operations'] and 'monthly_rebate' in q05_rebate_and_promo_presence"
+        fde_minutes_budget: 2
+        respondent_role: boss
+        must_ask: false
+        blocking_if_missing: false
+        question: "（Wave 2 预留，仅具备凭据时生效）票面保本返利率超过多少比例时需财务复核后再补货？"
+        answer_type: number
+        unit: "ratio_0_to_1"
+        range: [0.01, 0.50]
+        default_when_unknown: null
+        degrade_behavior: "为 null 时只展示票面保本返利率供人工复核，不自动给出放行或拦截结论。"
+        compile_targets:
+          - { file: "configs_v2/<tenant>/finance_rules_v2.yaml", path: "inversion_review_threshold", op: "strictest_threshold", registry_key: "finance.inversion_review_threshold" }
+
+      - id: q17_expiry_tier_rule
+        tier: tier_1_conditional
+        show_if: "any(x in q02_primary_industries for x in ['低温乳品短保', '冻品速冻', '常温乳制品', '休闲食品', '副食'])"
+        fde_minutes_budget: 2
+        respondent_role: sales_lead
+        must_ask: false
+        blocking_if_missing: false
+        question: "临期预警采用「剩余保质期占比（推荐，如 1/3 以内）」还是「绝对天数三档（如 30/45/60 天）」？（需以库存快照具备批次效期为前提）"
+        answer_type: map
+        fields:
+          - mode # remaining_shelf_life_ratio | absolute_days_tiers
+          - remaining_ratio_threshold # e.g. 0.333
+          - days_tiers # e.g. [30, 45, 60]
+        default_when_unknown:
+          mode: "remaining_shelf_life_ratio"
+          remaining_ratio_threshold: 0.333
+          days_tiers: [30, 45, 60]
+        degrade_behavior: "若快照缺 expiry_date，该能力位关闭并明确提示待核效期；清库去向须先核品牌临期条款。"
+        compile_targets:
+          - { file: "configs_v2/<tenant>/behavior_params_v2.yaml", path: "expiry_tier_rule", op: "strictest_threshold", registry_key: "inventory.expiry_tier_rule" }
+
+      - id: q18_special_guardrails_for_pilot
+        tier: tier_1_conditional
+        show_if: "q12_first_month_pilot_goal.primary_pilot_task != null"
+        fde_minutes_budget: 3
+        respondent_role: boss
+        must_ask: false
+        blocking_if_missing: false
+        question: "仅影响本次首月试点的硬性例外或禁碰红线有哪些？（由 FDE 负责归类，必须写明复核日与维护人）"
+        answer_type: list_of_maps
+        fields:
+          - summary
+          - fde_classification # hard_config_rule | expiring_context_card (filled by FDE)
+          - evidence_ref
+          - review_by_date
+          - owner_name
+        default_when_unknown: []
+        compile_targets:
+          - { file: "configs_v2/<tenant>/special_cards_v2.yaml", path: "cards", op: "union", registry_key: "pilot.special_cards" }
+
+      - id: q19_expression_and_cadence
+        tier: tier_1_conditional
+        show_if: "len(q06_role_owners_binding) > 0"
+        fde_minutes_budget: 2
+        respondent_role: boss
+        must_ask: false
+        blocking_if_missing: false
+        question: "已启用岗位的表达风格与「今日要办」每日推送上限？（纯表达旋钮，永不关闭资金安全带）"
+        answer_type: map
+        fields:
+          - language_style # plain_vernacular | professional_accounting
+          - daily_push_cap # integer 1..3
+          - weekly_data_hygiene_tip_limit # integer 0..2
+        default_when_unknown:
+          language_style: "plain_vernacular"
+          daily_push_cap: 3
+          weekly_data_hygiene_tip_limit: 1
+        compile_targets:
+          - { file: "configs_v2/<tenant>/role_expression_v2.yaml", path: "knobs", op: "min_budget", registry_key: "expression.role_knobs" }
+
+      - id: q20_waterfall_split_dimension
+        tier: tier_1_conditional
+        show_if: "q04_tax_caliber != 'mixed_unreconciled'"
+        fde_minutes_budget: 1
+        respondent_role: finance
+        must_ask: false
+        blocking_if_missing: false
+        question: "若启用「毛利变动三因子瀑布」，固定使用哪一种跨月可比切分维度？（更改须财务重新签认）"
+        answer_type: single_choice
+        options:
+          - { value: brand_x_channel, label: "品牌 × 渠道（默认推荐）" }
+          - { value: category_x_channel, label: "品类 × 渠道" }
+          - { value: category_x_region, label: "品类 × 区域/线路" }
+        default_when_unknown: "brand_x_channel"
+        compile_targets:
+          - { file: "configs_v2/<tenant>/finance_rules_v2.yaml", path: "waterfall_split_dimension", op: "explicit_set", registry_key: "finance.waterfall_split_dimension" }

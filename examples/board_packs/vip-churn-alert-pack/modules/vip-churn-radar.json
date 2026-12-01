@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "title": "高价值客户流失雷达",
+  "subtitle": "官方看板包：识别沉默门店与复购超期客户，按业务员片区自动隔离",
+  "icon": "users",
+  "menu_group": "ops_board",
+  "pinned": false,
+  "default_filters": {
+    "preset": "30d",
+    "enabled": ["period", "dim", "category"]
+  },
+  "sections": [
+    {
+      "id": "sec_churn_overview",
+      "title": "门店活跃结构与流失预警",
+      "widgets": [
+        {
+          "id": "w_lifecycle",
+          "widget_type": "kpi_strip",
+          "title": "终端门店生命周期结构",
+          "dataset_id": "stores.lifecycle_summary",
+          "params": {},
+          "layout": { "pc_cols": 12, "mobile_priority": 1, "mobile_default_rows": 6 }
+        },
+        {
+          "id": "w_warn_stores",
+          "widget_type": "data_table",
+          "title": "沉默与流失预警门店清单",
+          "dataset_id": "stores.warning_list",
+          "params": {},
+          "layout": { "pc_cols": 12, "mobile_priority": 2, "mobile_default_rows": 10 }
+        },
+        {
+          "id": "w_overdue",
+          "widget_type": "data_table",
+          "title": "门店 × 商品复购超期未订表",
+          "dataset_id": "stores.reorder_overdue",
+          "params": {},
+          "layout": { "pc_cols": 12, "mobile_priority": 3, "mobile_default_rows": 10 }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,1491 @@
+{
+  "schema_version": 1,
+  "diagram_type": "erd",
+  "meta": {
+    "title": "商贸Bot 核心数据模型与 RLS 隔离域（迁移 0001–0007）",
+    "locale": "zh-CN",
+    "output": "docs/architecture/02-core-schema.erd.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/shangmao-bot/shangmao-bot.git",
+      "revision": "541c01d98849ee8186700ccb490f00e66e3f3f9a",
+      "link_mode": "local-only"
+    },
+    "views": [
+      {
+        "id": "raw_to_std_chain",
+        "label": "原始留痕到标准单据链",
+        "focus": [
+          "sync_batches",
+          "raw_documents",
+          "std_customers",
+          "std_products",
+          "std_sales_orders",
+          "std_sales_order_lines"
+        ],
+        "note": "批次幂等与原始 JSONB 留痕贯穿销售单据链，商品与订单行成本列对 smb_sales 遮蔽。"
+      },
+      {
+        "id": "rls_and_kb_boundary",
+        "label": "片区归属与知识库隔离",
+        "focus": [
+          "std_customers",
+          "std_assignments",
+          "kb_personal_records",
+          "kb_customer_matters",
+          "kb_company_customer_facts",
+          "kb_matter_order_links"
+        ],
+        "note": "std_assignments 控制业务员片区可见性；个人库锁死 owner_user_id，经 5 秒确认触发器晋级公司档。"
+      },
+      {
+        "id": "freeze_finance_ops",
+        "label": "指标冻结、结算与治理层",
+        "focus": [
+          "std_settlements",
+          "std_fee_items",
+          "metric_frozen_snapshots",
+          "metric_recalc_diffs",
+          "fin_fee_ledger",
+          "meeting_approvers",
+          "im_message_dedup",
+          "telemetry_events"
+        ],
+        "note": "冻结快照禁覆写且记录成本覆盖与差异单号，净额台账核算毛利二，观测事件 56 天硬删。"
+      }
+    ]
+  },
+  "layout": {
+    "mode": "grid",
+    "gapX": 56,
+    "gapY": 36
+  },
+  "entities": [
+    {
+      "id": "sync_batches",
+      "label": "sync_batches",
+      "sublabel": "导入批次幂等与截数（tenant RLS）",
+      "tag": "raw 原始层",
+      "row": 0,
+      "col": 0,
+      "attributes": [
+        {
+          "name": "batch_id",
+          "type": "bigint｜主键",
+          "key": "pk"
+        },
+        {
+          "name": "tenant_id",
+          "type": "text｜租户RLS",
+          "key": "uk"
+        },
+        {
+          "name": "data_cutoff_at",
+          "type": "timestamptz｜截数"
+        },
+        {
+          "name": "exporter_name",
+          "type": "text｜导出器"
+        },
+        {
+          "name": "batch_hash",
+          "type": "text｜幂等哈希",
+          "key": "uk"
+        },
+        {
+          "name": "created_at",
+          "type": "timestamptz｜创建"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/versions/0001_core_erp_schema.py",
+          "line": 27,
+          "end_line": 35,
+          "label": "sync_batches定义"
+        },
+        {
+          "path": "migrations/versions/0002_rls_and_egress.py",
+          "line": 41,
+          "end_line": 48,
+          "label": "FORCE RLS"
+        }
+      ]
+    },
+    {
+      "id": "raw_documents",
+      "label": "raw_documents",
+      "sublabel": "原始报文留痕（tenant RLS / 仅 smb_staff）",
+      "tag": "raw 原始层",
+      "row": 1,
+      "col": 0,
+      "attributes": [
+        {
+          "name": "id",
+          "type": "bigint｜主键",
+          "key": "pk"
+        },
+        {
+          "name": "tenant_id",
+          "type": "text｜租户(职员)"
+        },
+        {
+          "name": "batch_id",
+          "type": "bigint｜来源批次",
+          "key": "fk",
+          "references": "sync_batches.batch_id"
+        },
+        {
+          "name": "doc_type",
+          "type": "text｜标准表名"
+        },
+        {
+          "name": "payload",
+          "type": "jsonb｜原始报文"
+        },
+        {
+          "name": "ingested_at",
+          "type": "timestamptz｜入库"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/versions/0001_core_erp_schema.py",
+          "line": 37,
+          "end_line": 46,
+          "label": "raw_documents定义"
+        },
+        {
+          "path": "migrations/versions/0005_audit_fixes.py",
+          "line": 165,
+          "end_line": 166,
+          "label": "回补索引"
+        }
+      ]
+    },
+    {
+      "id": "metric_frozen_snapshots",
+      "label": "metric_frozen_snapshots",
+      "sublabel": "期间冻结指标快照（tenant RLS / 仅 smb_staff）",
+      "tag": "metric 指标冻结层",
+      "row": 2,
+      "col": 0,
+      "attributes": [
+        {
+          "name": "snapshot_id",
+          "type": "bigint｜主键",
+          "key": "pk"
+        },
+        {
+          "name": "tenant_id",
+          "type": "text｜租户(职员)",
+          "key": "uk"
+        },
+        {
+          "name": "metric_name",
+          "type": "text｜指标名",
+          "key": "uk"
+        },
+        {
+          "name": "period",
+          "type": "text｜账期",
+          "key": "uk"
+        },
+        {
+          "name": "value_cents",
+          "type": "bigint｜冻结分"
+        },
+        {
+          "name": "cutoff_at",
+          "type": "timestamptz｜截数"
+        },
+        {
+          "name": "frozen_at",
+          "type": "timestamptz｜冻结"
+        },
+        {
+          "name": "cost_coverage",
+          "type": "jsonb｜成本覆盖"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/versions/0001_core_erp_schema.py",
+          "line": 279,
+          "end_line": 288,
+          "label": "冻结快照表"
+        },
+        {
+          "path": "migrations/versions/0006_confirmation_and_freeze.py",
+          "line": 59,
+          "end_line": 60,
+          "label": "成本覆盖字段"
+        }
+      ]
+    },
+    {
+      "id": "metric_recalc_diffs",
+      "label": "metric_recalc_diffs",
+      "sublabel": "跨月重算差异披露（tenant RLS / 仅 smb_staff）",
+      "tag": "metric 指标冻结层",
+      "row": 3,
+      "col": 0,
+      "attributes": [
+        {
+          "name": "diff_id",
+          "type": "bigint｜主键",
+          "key": "pk"
+        },
+        {
+          "name": "tenant_id",
+          "type": "text｜租户(职员)"
+        },
+        {
+          "name": "metric_name",
+          "type": "text｜指标名"
+        },
+        {
+          "name": "period",
+          "type": "text｜账期"
+        },
+        {
+          "name": "old_value_cents",
+          "type": "bigint｜旧值分"
+        },
+        {
+          "name": "new_value_cents",
+          "type": "bigint｜新值分"
+        },
+        {
+          "name": "changed_doc_ids",
+          "type": "bigint[]｜单ID"
+        },
+        {
+          "name": "disclosed_at",
+          "type": "timestamptz｜披露"
+        },
+        {
+          "name": "old_cost_coverage",
+          "type": "jsonb｜旧覆盖"
+        },
+        {
+          "name": "new_cost_coverage",
+          "type": "jsonb｜新覆盖"
+        },
+        {
+          "name": "changed_doc_refs",
+          "type": "text[]｜变动单号"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/versions/0001_core_erp_schema.py",
+          "line": 290,
+          "end_line": 299,
+          "label": "重算差异表"
+        },
+        {
+          "path": "migrations/versions/0006_confirmation_and_freeze.py",
+          "line": 61,
+          "end_line": 62,
+          "label": "覆盖与单号溯源"
+        }
+      ]
+    },
+    {
+      "id": "std_sales_orders",
+      "label": "std_sales_orders",
+      "sublabel": "销售订单头（tenant + 业务员片区 RLS）",
+      "tag": "std 标准事实层",
+      "row": 0,
+      "col": 1,
+      "attributes": [
+        {
+          "name": "order_id",
+          "type": "bigint｜主键",
+          "key": "pk"
+        },
+        {
+          "name": "tenant_id",
+          "type": "text｜片区RLS",
+          "key": "uk"
+        },
+        {
+          "name": "doc_no",
+          "type": "text｜订单号",
+          "key": "uk"
+        },
+        {
+          "name": "business_date",
+          "type": "date｜业务日"
+        },
+        {
+          "name": "posted_at",
+          "type": "timestamptz｜过账"
+        },
+        {
+          "name": "synced_at",
+          "type": "timestamptz｜同步"
+        },
+        {
+          "name": "corrected_at",
+          "type": "timestamptz｜更正"
+        },
+        {
+          "name": "billing_customer_id",
+          "type": "bigint｜开票户",
+          "key": "fk",
+          "references": "std_customers.customer_id"
+        },
+        {
+          "name": "delivery_store_id",
+          "type": "bigint｜履约店",
+          "key": "fk",
+          "references": "std_customers.customer_id"
+        },
+        {
+          "name": "is_reversal",
+          "type": "bool｜红冲"
+        },
+        {
+          "name": "original_doc_id",
+          "type": "bigint｜自引原单"
+        },
+        {
+          "name": "batch_id",
+          "type": "bigint｜批次",
+          "key": "fk",
+          "references": "sync_batches.batch_id"
+        },
+        {
+          "name": "route_name",
+          "type": "text｜线路(0007)"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/versions/0001_core_erp_schema.py",
+          "line": 115,
+          "end_line": 130,
+          "label": "销售订单表"
+        },
+        {
+          "path": "migrations/versions/0002_rls_and_egress.py",
+          "line": 23,
+          "end_line": 71,
+          "label": "片区RESTRICTIVE策略"
+        },
+        {
+          "path": "migrations/versions/0007_business_facts.py",
+          "line": 71,
+          "end_line": 73,
+          "label": "route_name扩展"
+        }
+      ]
+    },
+    {
+      "id": "std_sales_order_lines",
+      "label": "std_sales_order_lines",
+      "sublabel": "订单明细（随父片区 RLS / sales 遮蔽成本列）",
+      "tag": "std 标准事实层",
+      "row": 4,
+      "col": 1,
+      "attributes": [
+        {
+          "name": "line_id",
+          "type": "bigint｜主键",
+          "key": "pk"
+        },
+        {
+          "name": "tenant_id",
+          "type": "text｜随父RLS"
+        },
+        {
+          "name": "order_id",
+          "type": "bigint｜订单",
+          "key": "fk",
+          "references": "std_sales_orders.order_id"
+        },
+        {
+          "name": "product_id",
+          "type": "bigint｜商品",
+          "key": "fk",
+          "references": "std_products.product_id"
+        },
+        {
+          "name": "trade_unit",
+          "type": "text｜交易单位"
+        },
+        {
+          "name": "trade_qty",
+          "type": "numeric｜交易数"
+        },
+        {
+          "name": "trade_unit_price_cents",
+          "type": "bigint｜成交分"
+        },
+        {
+          "name": "base_unit",
+          "type": "text｜基础单位"
+        },
+        {
+          "name": "base_qty",
+          "type": "numeric｜基础数"
+        },
+        {
+          "name": "unit_cost_cents",
+          "type": "bigint｜成本(遮蔽)"
+        },
+        {
+          "name": "is_free_gift",
+          "type": "bool｜赠品"
+        },
+        {
+          "name": "gift_promo_id",
+          "type": "bigint｜赠品活动"
+        },
+        {
+          "name": "batch_expiry_date",
+          "type": "date｜效期"
+        },
+        {
+          "name": "source_order_id",
+          "type": "bigint｜来源单"
+        },
+        {
+          "name": "source_line_id",
+          "type": "bigint｜来源行"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/versions/0001_core_erp_schema.py",
+          "line": 132,
+          "end_line": 149,
+          "label": "销售订单行"
+        },
+        {
+          "path": "migrations/versions/0002_rls_and_egress.py",
+          "line": 74,
+          "end_line": 115,
+          "label": "随父RLS与成本遮蔽"
+        }
+      ]
+    },
+    {
+      "id": "std_customers",
+      "label": "std_customers",
+      "sublabel": "客户主数据与四角色（tenant RLS）",
+      "tag": "std 标准事实层",
+      "row": 1,
+      "col": 1,
+      "attributes": [
+        {
+          "name": "customer_id",
+          "type": "bigint｜主键",
+          "key": "pk"
+        },
+        {
+          "name": "tenant_id",
+          "type": "text｜租户RLS",
+          "key": "uk"
+        },
+        {
+          "name": "external_code",
+          "type": "text｜外部码"
+        },
+        {
+          "name": "name",
+          "type": "text｜客户名",
+          "key": "uk"
+        },
+        {
+          "name": "customer_role",
+          "type": "text｜四角色"
+        },
+        {
+          "name": "billing_customer_id",
+          "type": "bigint｜自引开票"
+        },
+        {
+          "name": "parent_hq_id",
+          "type": "bigint｜自引总部"
+        },
+        {
+          "name": "platform_store_id",
+          "type": "text｜平台店号"
+        },
+        {
+          "name": "aliases",
+          "type": "text[]｜别名GIN"
+        },
+        {
+          "name": "has_cooler",
+          "type": "bool｜冰柜(NULL)"
+        },
+        {
+          "name": "has_freezer",
+          "type": "bool｜冻柜(NULL)"
+        },
+        {
+          "name": "payment_term_days",
+          "type": "int｜账期(NULL)"
+        },
+        {
+          "name": "synced_at",
+          "type": "timestamptz｜同步"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/versions/0001_core_erp_schema.py",
+          "line": 49,
+          "end_line": 67,
+          "label": "客户主数据与别名索引"
+        }
+      ]
+    },
+    {
+      "id": "std_assignments",
+      "label": "std_assignments",
+      "sublabel": "N:M 客户-业务员归属（片区 RLS 依据表）",
+      "tag": "std 标准事实层",
+      "row": 2,
+      "col": 1,
+      "attributes": [
+        {
+          "name": "assignment_id",
+          "type": "bigint｜主键",
+          "key": "pk"
+        },
+        {
+          "name": "tenant_id",
+          "type": "text｜RLS依据"
+        },
+        {
+          "name": "customer_id",
+          "type": "bigint｜归属客户",
+          "key": "fk",
+          "references": "std_customers.customer_id"
+        },
+        {
+          "name": "product_line_id",
+          "type": "text｜产线(ALL)"
+        },
+        {
+          "name": "rep_user_id",
+          "type": "text｜业务员ID"
+        },
+        {
+          "name": "valid_from",
+          "type": "date｜生效日"
+        },
+        {
+          "name": "valid_to",
+          "type": "date｜失效日"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/versions/0001_core_erp_schema.py",
+          "line": 92,
+          "end_line": 101,
+          "label": "N:M归属表"
+        },
+        {
+          "path": "migrations/versions/0002_rls_and_egress.py",
+          "line": 57,
+          "end_line": 88,
+          "label": "片区RLS判定"
+        }
+      ]
+    },
+    {
+      "id": "std_ar_snapshots",
+      "label": "std_ar_snapshots",
+      "sublabel": "客户应收快照（tenant + 业务员片区 RLS）",
+      "tag": "std 标准事实层",
+      "row": 3,
+      "col": 1,
+      "attributes": [
+        {
+          "name": "snapshot_id",
+          "type": "bigint｜主键",
+          "key": "pk"
+        },
+        {
+          "name": "tenant_id",
+          "type": "text｜片区RLS",
+          "key": "uk"
+        },
+        {
+          "name": "snapshot_date",
+          "type": "date｜快照日",
+          "key": "uk"
+        },
+        {
+          "name": "customer_id",
+          "type": "bigint｜客户",
+          "key": "fk",
+          "references": "std_customers.customer_id"
+        },
+        {
+          "name": "balance_cents",
+          "type": "bigint｜应收分"
+        },
+        {
+          "name": "synced_at",
+          "type": "timestamptz｜同步"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/versions/0001_core_erp_schema.py",
+          "line": 268,
+          "end_line": 276,
+          "label": "应收快照表"
+        },
+        {
+          "path": "migrations/versions/0005_audit_fixes.py",
+          "line": 33,
+          "end_line": 52,
+          "label": "片区策略修复"
+        }
+      ]
+    },
+    {
+      "id": "std_products",
+      "label": "std_products",
+      "sublabel": "商品主数据（tenant RLS / sales 遮蔽成本列）",
+      "tag": "std 标准事实层",
+      "row": 5,
+      "col": 1,
+      "attributes": [
+        {
+          "name": "product_id",
+          "type": "bigint｜主键",
+          "key": "pk"
+        },
+        {
+          "name": "tenant_id",
+          "type": "text｜租户RLS",
+          "key": "uk"
+        },
+        {
+          "name": "sku",
+          "type": "text｜商品编码",
+          "key": "uk"
+        },
+        {
+          "name": "name",
+          "type": "text｜商品名称"
+        },
+        {
+          "name": "base_category",
+          "type": "text｜基础品类"
+        },
+        {
+          "name": "channel_scope",
+          "type": "text｜渠道范围"
+        },
+        {
+          "name": "attr_tags",
+          "type": "text[]｜属性标签"
+        },
+        {
+          "name": "unit_cost_cents",
+          "type": "bigint｜成本(遮蔽)"
+        },
+        {
+          "name": "synced_at",
+          "type": "timestamptz｜同步"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/versions/0001_core_erp_schema.py",
+          "line": 69,
+          "end_line": 81,
+          "label": "商品主数据"
+        },
+        {
+          "path": "migrations/versions/0002_rls_and_egress.py",
+          "line": 105,
+          "end_line": 109,
+          "label": "业务员列级授权"
+        }
+      ]
+    },
+    {
+      "id": "std_fee_items",
+      "label": "std_fee_items",
+      "sublabel": "费用与返利凭据（0007 / 仅 smb_staff RLS）",
+      "tag": "std 标准事实层",
+      "row": 6,
+      "col": 1,
+      "attributes": [
+        {
+          "name": "tenant_id",
+          "type": "text｜租户(职员)",
+          "key": "uk"
+        },
+        {
+          "name": "doc_no",
+          "type": "text｜费用单号",
+          "key": "uk"
+        },
+        {
+          "name": "line_no",
+          "type": "text｜行号",
+          "key": "uk"
+        },
+        {
+          "name": "business_date",
+          "type": "date｜业务日"
+        },
+        {
+          "name": "batch_id",
+          "type": "bigint｜批次",
+          "key": "fk",
+          "references": "sync_batches.batch_id"
+        },
+        {
+          "name": "posted_at",
+          "type": "timestamptz｜过账"
+        },
+        {
+          "name": "synced_at",
+          "type": "timestamptz｜同步"
+        },
+        {
+          "name": "corrected_at",
+          "type": "timestamptz｜更正"
+        },
+        {
+          "name": "charge_type",
+          "type": "text｜费用类型"
+        },
+        {
+          "name": "amount_cents",
+          "type": "bigint｜金额分"
+        },
+        {
+          "name": "sku",
+          "type": "text｜商品SKU",
+          "key": "fk",
+          "references": "std_products.sku"
+        },
+        {
+          "name": "settlement_doc_no",
+          "type": "text｜结算单号",
+          "key": "fk",
+          "references": "std_settlements.doc_no"
+        },
+        {
+          "name": "benefit_ref",
+          "type": "text｜返利唯一号",
+          "key": "uk"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/versions/0007_business_facts.py",
+          "line": 42,
+          "end_line": 70,
+          "label": "费用与返利表及RLS"
+        }
+      ]
+    },
+    {
+      "id": "std_settlements",
+      "label": "std_settlements",
+      "sublabel": "经营结算单（0007 / 仅 smb_staff RLS）",
+      "tag": "std 标准事实层",
+      "row": 7,
+      "col": 1,
+      "attributes": [
+        {
+          "name": "tenant_id",
+          "type": "text｜租户(职员)",
+          "key": "uk"
+        },
+        {
+          "name": "doc_no",
+          "type": "text｜结算单号",
+          "key": "uk"
+        },
+        {
+          "name": "business_date",
+          "type": "date｜业务日"
+        },
+        {
+          "name": "batch_id",
+          "type": "bigint｜批次",
+          "key": "fk",
+          "references": "sync_batches.batch_id"
+        },
+        {
+          "name": "posted_at",
+          "type": "timestamptz｜过账"
+        },
+        {
+          "name": "synced_at",
+          "type": "timestamptz｜同步"
+        },
+        {
+          "name": "corrected_at",
+          "type": "timestamptz｜更正"
+        },
+        {
+          "name": "counterparty",
+          "type": "text｜结算方"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/versions/0007_business_facts.py",
+          "line": 38,
+          "end_line": 70,
+          "label": "结算单表及RLS"
+        }
+      ]
+    },
+    {
+      "id": "kb_personal_records",
+      "label": "kb_personal_records",
+      "sublabel": "个人原始库（FORCE RLS 锁死 owner_user_id）",
+      "tag": "kb 知识库层",
+      "row": 0,
+      "col": 2,
+      "attributes": [
+        {
+          "name": "record_id",
+          "type": "bigint｜主键",
+          "key": "pk"
+        },
+        {
+          "name": "tenant_id",
+          "type": "text｜锁本人RLS",
+          "key": "uk"
+        },
+        {
+          "name": "owner_user_id",
+          "type": "text｜所有者",
+          "key": "uk"
+        },
+        {
+          "name": "source",
+          "type": "text｜来源通道"
+        },
+        {
+          "name": "content_text",
+          "type": "text｜个人原文"
+        },
+        {
+          "name": "recorded_at",
+          "type": "timestamptz｜记录"
+        },
+        {
+          "name": "speaker_label",
+          "type": "text｜说话人"
+        },
+        {
+          "name": "consent_status",
+          "type": "text｜同意状态"
+        },
+        {
+          "name": "retention_days",
+          "type": "int｜留存90天"
+        },
+        {
+          "name": "external_ref",
+          "type": "text｜外部引用"
+        },
+        {
+          "name": "idempotency_key",
+          "type": "text｜幂等键",
+          "key": "uk"
+        },
+        {
+          "name": "created_at",
+          "type": "timestamptz｜创建"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/versions/0003_knowledge_and_links.py",
+          "line": 22,
+          "end_line": 38,
+          "label": "个人库表"
+        },
+        {
+          "path": "migrations/versions/0003_knowledge_and_links.py",
+          "line": 92,
+          "end_line": 102,
+          "label": "锁死本人RLS"
+        }
+      ]
+    },
+    {
+      "id": "kb_matter_order_links",
+      "label": "kb_matter_order_links",
+      "sublabel": "事项-订单行关联（UNIQUE 防重复计数）",
+      "tag": "kb 知识库层",
+      "row": 3,
+      "col": 2,
+      "attributes": [
+        {
+          "name": "link_id",
+          "type": "bigint｜主键",
+          "key": "pk"
+        },
+        {
+          "name": "tenant_id",
+          "type": "text｜租户RLS"
+        },
+        {
+          "name": "matter_id",
+          "type": "bigint｜事项",
+          "key": [
+            "fk",
+            "uk"
+          ],
+          "references": "kb_customer_matters.matter_id"
+        },
+        {
+          "name": "erp_order_line_id",
+          "type": "bigint｜订单行",
+          "key": [
+            "fk",
+            "uk"
+          ],
+          "references": "std_sales_order_lines.line_id"
+        },
+        {
+          "name": "link_status",
+          "type": "text｜确认/候选"
+        },
+        {
+          "name": "created_at",
+          "type": "timestamptz｜创建"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/versions/0003_knowledge_and_links.py",
+          "line": 70,
+          "end_line": 79,
+          "label": "关联表与防重约束"
+        }
+      ]
+    },
+    {
+      "id": "kb_customer_matters",
+      "label": "kb_customer_matters",
+      "sublabel": "5秒确认卡事项（本人读写+触发器晋级）",
+      "tag": "kb 知识库层",
+      "row": 1,
+      "col": 2,
+      "attributes": [
+        {
+          "name": "matter_id",
+          "type": "bigint｜主键",
+          "key": "pk"
+        },
+        {
+          "name": "tenant_id",
+          "type": "text｜本人+片区"
+        },
+        {
+          "name": "customer_id",
+          "type": "bigint｜客户",
+          "key": "fk",
+          "references": "std_customers.customer_id"
+        },
+        {
+          "name": "matter_text",
+          "type": "text｜事项摘录"
+        },
+        {
+          "name": "speaker_role",
+          "type": "text｜发言角色"
+        },
+        {
+          "name": "status",
+          "type": "text｜待核/确认/拒"
+        },
+        {
+          "name": "source_record_id",
+          "type": "bigint｜个人记录",
+          "key": "fk",
+          "references": "kb_personal_records.record_id"
+        },
+        {
+          "name": "created_by",
+          "type": "text｜发起本人"
+        },
+        {
+          "name": "created_at",
+          "type": "timestamptz｜创建"
+        },
+        {
+          "name": "confirmed_at",
+          "type": "timestamptz｜确认"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/versions/0003_knowledge_and_links.py",
+          "line": 40,
+          "end_line": 53,
+          "label": "客户事项表"
+        },
+        {
+          "path": "migrations/versions/0006_confirmation_and_freeze.py",
+          "line": 13,
+          "end_line": 43,
+          "label": "本人校验与晋级触发器"
+        }
+      ]
+    },
+    {
+      "id": "kb_company_customer_facts",
+      "label": "kb_company_customer_facts",
+      "sublabel": "公司档事实（片区 RLS / vector 检索）",
+      "tag": "kb 知识库层",
+      "row": 2,
+      "col": 2,
+      "attributes": [
+        {
+          "name": "fact_id",
+          "type": "bigint｜主键",
+          "key": "pk"
+        },
+        {
+          "name": "tenant_id",
+          "type": "text｜片区RLS"
+        },
+        {
+          "name": "customer_id",
+          "type": "bigint｜客户",
+          "key": "fk",
+          "references": "std_customers.customer_id"
+        },
+        {
+          "name": "fact_text",
+          "type": "text｜事实文本"
+        },
+        {
+          "name": "fact_kind",
+          "type": "text｜事实类型"
+        },
+        {
+          "name": "speaker_role",
+          "type": "text｜发言角色"
+        },
+        {
+          "name": "supersedes_fact_id",
+          "type": "bigint｜自引旧事实"
+        },
+        {
+          "name": "source_matter_id",
+          "type": "bigint｜来源事项",
+          "key": "fk",
+          "references": "kb_customer_matters.matter_id"
+        },
+        {
+          "name": "created_by",
+          "type": "text｜确认本人"
+        },
+        {
+          "name": "created_at",
+          "type": "timestamptz｜创建"
+        },
+        {
+          "name": "embedding",
+          "type": "vector(1536)｜向量"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/versions/0003_knowledge_and_links.py",
+          "line": 55,
+          "end_line": 68,
+          "label": "公司事实表"
+        },
+        {
+          "path": "migrations/versions/0003_knowledge_and_links.py",
+          "line": 122,
+          "end_line": 138,
+          "label": "片区RLS"
+        }
+      ]
+    },
+    {
+      "id": "fin_fee_ledger",
+      "label": "fin_fee_ledger",
+      "sublabel": "五金额净额台账（tenant RLS / 仅 smb_staff）",
+      "tag": "财务与观测层",
+      "row": 4,
+      "col": 2,
+      "attributes": [
+        {
+          "name": "entry_id",
+          "type": "bigint｜主键",
+          "key": "pk"
+        },
+        {
+          "name": "tenant_id",
+          "type": "text｜租户(职员)",
+          "key": "uk"
+        },
+        {
+          "name": "period",
+          "type": "text｜账期",
+          "key": "uk"
+        },
+        {
+          "name": "counterparty",
+          "type": "text｜对手方",
+          "key": "uk"
+        },
+        {
+          "name": "item_name",
+          "type": "text｜费用事项",
+          "key": "uk"
+        },
+        {
+          "name": "receivable_cents",
+          "type": "bigint｜应收分"
+        },
+        {
+          "name": "received_cents",
+          "type": "bigint｜实收分"
+        },
+        {
+          "name": "confirmed_comp_cents",
+          "type": "bigint｜补偿分"
+        },
+        {
+          "name": "advanced_cents",
+          "type": "bigint｜垫付分"
+        },
+        {
+          "name": "cost_offset_cents",
+          "type": "bigint｜冲成本分"
+        },
+        {
+          "name": "due_date",
+          "type": "date｜到期日"
+        },
+        {
+          "name": "owner_dept",
+          "type": "text｜责任部门"
+        },
+        {
+          "name": "evidence_status",
+          "type": "text｜凭据状态"
+        },
+        {
+          "name": "created_at",
+          "type": "timestamptz｜创建"
+        },
+        {
+          "name": "updated_at",
+          "type": "timestamptz｜更新"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/versions/0004_finance_and_telemetry.py",
+          "line": 23,
+          "end_line": 42,
+          "label": "净额费用台账"
+        },
+        {
+          "path": "migrations/versions/0004_finance_and_telemetry.py",
+          "line": 89,
+          "end_line": 93,
+          "label": "台账RLS"
+        }
+      ]
+    },
+    {
+      "id": "meeting_approvers",
+      "label": "meeting_approvers",
+      "sublabel": "议事审批授权表（RLS 锁本人仅读）",
+      "tag": "财务与观测层",
+      "row": 5,
+      "col": 2,
+      "attributes": [
+        {
+          "name": "tenant_id",
+          "type": "text｜锁本人RLS",
+          "key": "pk"
+        },
+        {
+          "name": "user_id",
+          "type": "text｜审批人",
+          "key": "pk"
+        },
+        {
+          "name": "intent",
+          "type": "text｜审批意图",
+          "key": "pk"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/versions/0006_confirmation_and_freeze.py",
+          "line": 46,
+          "end_line": 57,
+          "label": "议事授权表与RLS"
+        }
+      ]
+    },
+    {
+      "id": "im_message_dedup",
+      "label": "im_message_dedup",
+      "sublabel": "企微回调与短链单次幂等（tenant RLS）",
+      "tag": "财务与观测层",
+      "row": 6,
+      "col": 2,
+      "attributes": [
+        {
+          "name": "dedup_id",
+          "type": "bigint｜主键",
+          "key": "pk"
+        },
+        {
+          "name": "tenant_id",
+          "type": "text｜租户RLS",
+          "key": "uk"
+        },
+        {
+          "name": "channel",
+          "type": "text｜通道",
+          "key": "uk"
+        },
+        {
+          "name": "msg_id",
+          "type": "text｜消息/签名",
+          "key": "uk"
+        },
+        {
+          "name": "received_at",
+          "type": "timestamptz｜接收"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/versions/0004_finance_and_telemetry.py",
+          "line": 79,
+          "end_line": 86,
+          "label": "幂等防重表"
+        },
+        {
+          "path": "migrations/versions/0005_audit_fixes.py",
+          "line": 218,
+          "end_line": 219,
+          "label": "业务员写权限"
+        }
+      ]
+    },
+    {
+      "id": "telemetry_events",
+      "label": "telemetry_events",
+      "sublabel": "无感观测台账（tenant RLS / 56天清理）",
+      "tag": "财务与观测层",
+      "row": 7,
+      "col": 2,
+      "attributes": [
+        {
+          "name": "event_id",
+          "type": "bigint｜主键",
+          "key": "pk"
+        },
+        {
+          "name": "tenant_id",
+          "type": "text｜租户RLS"
+        },
+        {
+          "name": "event_type",
+          "type": "text｜事件类型"
+        },
+        {
+          "name": "actor_user_id",
+          "type": "text｜触发人"
+        },
+        {
+          "name": "payload",
+          "type": "jsonb｜载荷"
+        },
+        {
+          "name": "occurred_at",
+          "type": "timestamptz｜发生"
+        }
+      ],
+      "sources": [
+        {
+          "path": "migrations/versions/0004_finance_and_telemetry.py",
+          "line": 58,
+          "end_line": 66,
+          "label": "无感观测表"
+        },
+        {
+          "path": "migrations/versions/0005_audit_fixes.py",
+          "line": 220,
+          "end_line": 221,
+          "label": "业务员写入权"
+        }
+      ]
+    }
+  ],
+  "relationships": [
+    {
+      "id": "raw_to_batch",
+      "from": "raw_documents",
+      "to": "sync_batches",
+      "label": "batch_id",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "orders_to_batch",
+      "from": "std_sales_orders",
+      "to": "sync_batches",
+      "label": "batch_id",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "orders_to_customer",
+      "from": "std_sales_orders",
+      "to": "std_customers",
+      "label": "开票/履约户",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "order_lines_to_orders",
+      "from": "std_sales_order_lines",
+      "to": "std_sales_orders",
+      "label": "order_id",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "order_lines_to_products",
+      "from": "std_sales_order_lines",
+      "to": "std_products",
+      "label": "product_id",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "assignments_to_customer",
+      "from": "std_assignments",
+      "to": "std_customers",
+      "label": "归属片区",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "ar_to_customer",
+      "from": "std_ar_snapshots",
+      "to": "std_customers",
+      "label": "customer_id",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "fee_items_to_products",
+      "from": "std_fee_items",
+      "to": "std_products",
+      "label": "sku",
+      "fromCardinality": "many",
+      "fromOptional": true,
+      "toCardinality": "one",
+      "identifying": false
+    },
+    {
+      "id": "fee_items_to_settlements",
+      "from": "std_fee_items",
+      "to": "std_settlements",
+      "label": "settlement_doc",
+      "fromCardinality": "many",
+      "fromOptional": true,
+      "toCardinality": "one",
+      "identifying": false
+    },
+    {
+      "id": "matters_to_personal",
+      "from": "kb_customer_matters",
+      "to": "kb_personal_records",
+      "label": "source_record",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "matters_to_customer",
+      "from": "kb_customer_matters",
+      "to": "std_customers",
+      "label": "customer_id",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "facts_to_matters",
+      "from": "kb_company_customer_facts",
+      "to": "kb_customer_matters",
+      "label": "触发器晋级",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "links_to_matters",
+      "from": "kb_matter_order_links",
+      "to": "kb_customer_matters",
+      "label": "matter_id",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    },
+    {
+      "id": "links_to_order_lines",
+      "from": "kb_matter_order_links",
+      "to": "std_sales_order_lines",
+      "label": "order_line",
+      "fromCardinality": "many",
+      "toCardinality": "one"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "rose",
+      "title": "PostgreSQL FORCE RLS 分域矩阵",
+      "items": [
+        "租户+片区 RESTRICTIVE：std_sales_orders/lines、std_returns/lines、std_deliveries/lines、std_payments/allocations、std_ar_snapshots 经 std_assignments 限业务员可见",
+        "严格锁本人：kb_personal_records 锁 owner_user_id；meeting_approvers 锁本人仅读；kb_customer_matters 仅本人可建/可改待确认行",
+        "列级成本遮蔽：smb_sales 对 std_products 与 std_sales_order_lines 仅具无 unit_cost_cents 的列级 SELECT；0007 事实表与 raw/metric/fin 仅 smb_staff 可见"
+      ]
+    },
+    {
+      "dot": "cyan",
+      "title": "0001–0007 其余配套明细表（省略连线防拥挤）",
+      "items": [
+        "std 单据与仓配：std_warehouses、std_policies、std_purchase_orders/lines、std_deliveries/lines（0005 补 source_line_id，0007 补 signed_base_qty）、std_returns/lines（0007 补 is_free_gift）、std_payments/allocations（0005 补 UNIQUE）、std_inventory_snapshots",
+        "0007 业务事实配套：std_inventory_moves、std_stock_counts/lines、std_settlement_lines、std_bank_receipts（均带 tenant_scope 仅职员 RLS 与 batch_id 外键）",
+        "知识与治理配套：kb_training_materials、fin_caliber_notifications、fde_effort_logs、im_user_bindings（身份解析读放行）、im_note_state"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "自引用、复合外键与触发器契约",
+      "items": [
+        "自引用外键留在列定义中：std_customers(billing_customer_id/parent_hq_id)、std_sales_orders(original_doc_id)、kb_company_customer_facts(supersedes_fact_id)",
+        "0006 SECURITY DEFINER 触发器 publish_confirmed_matter 校验会话人一致后，将 confirmed 事项同事务写入 kb_company_customer_facts",
+        "std_fee_items 与 std_settlements 亦持 batch_id 外键指向 sync_batches（图内以列 FK 标注避免跨列长线交叉）"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,86 @@
+schema_version: "1.0"
+connector_id: local-mcp-readonly-demo
+system_code: local-mcp-readonly-demo
+display_name: 本机自助只读 MCP 参考样板（路线 E）
+version: "1.0.0"
+route: E
+mode: local_mcp
+read_only: true
+description: >
+  基于 mcp SDK 的经销商本机自助只读连接器参考样板（接合成/本地只读数据源演练）：
+  带外终端交互登录（密码仅驻内存）、令牌写入受控 token_cache、验证码阻断不绕过、分页限速与导出 StandardPackage。
+capabilities:
+  - connector.mcp.local
+  - connector.dry_run
+  - connector.contract_report
+entrypoint:
+  module: shangmao.connectors.local_mcp_demo
+  transport: stdio
+  tools:
+    - token_status
+    - query_customers
+    - query_products
+    - query_sales_orders
+    - query_inventory
+    - export_standard_package
+outputs:
+  - table: customers
+    stage: L1
+    grain: master
+    required: true
+    amount_unit: none
+  - table: products
+    stage: L1
+    grain: master
+    required: true
+    amount_unit: none
+  - table: warehouses
+    stage: L1
+    grain: master
+    required: true
+    amount_unit: none
+  - table: sales_orders
+    stage: L1
+    grain: header
+    required: true
+    amount_unit: none
+  - table: sales_order_lines
+    stage: L1
+    grain: line
+    required: true
+    amount_unit: yuan
+    amount_unit_verified: true
+    amount_unit_evidence: 纯合成只读演练数据源，金额固定为人民币元
+  - table: inventory_snapshots
+    stage: L1
+    grain: snapshot
+    required: true
+    amount_unit: none
+credentials:
+  - key: account
+    label: 本机源系统账号
+    secret: false
+    required: true
+    storage: memory_only
+  - key: password
+    label: 本机源系统登录密码（仅内存换取令牌，严禁进命令行或聊天记录）
+    secret: true
+    required: true
+    storage: memory_only
+  - key: session_token
+    label: 只读会话令牌
+    secret: true
+    required: false
+    storage: instance_token_store
+    ttl_hint_seconds: 3600
+optional_dependencies:
+  - tier: mcp
+    packages:
+      - mcp>=1.2
+    purpose: 提供本机 stdio MCP 服务端与只读工具注册
+security:
+  captcha_policy: block_and_handoff
+  allow_password_in_cli_args: false
+  token_store_dir: token_cache
+  max_pages: 50
+  request_interval_ms: 50

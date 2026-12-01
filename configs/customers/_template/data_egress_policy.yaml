@@ -1,0 +1,22 @@
+# 出网字段策略模板：任何数据发往 LLM 或企微前按此剥离
+deny_fields:
+  llm:
+    - unit_cost_cents
+    - bank_account
+    - id_number
+  wecom_private:
+    - phone
+    - bank_account
+    - id_number
+  wecom_group:
+    - phone
+    - bank_account
+    - id_number
+    - unit_cost_cents
+
+# 群聊只放行这些聚合指标；明细一律走鉴权短链
+group_allow_metrics:
+  - net_sales_cents
+  - order_count
+  - period
+  - trend_delta_cents

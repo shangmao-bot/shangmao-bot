@@ -1,0 +1,258 @@
+{
+  "schema_version": 3,
+  "diagram_type": "lifecycle",
+  "meta": {
+    "title": "商贸Bot 六步议事状态机与双库知识晋级流转",
+    "locale": "zh-CN",
+    "output": "docs/architecture/03-orchestrator-kb.lifecycle.html",
+    "quality_profile": "showcase",
+    "parentHref": "00-system-architecture.html",
+    "repository": {
+      "url": "https://github.com/shangmao-bot/shangmao-bot.git",
+      "revision": "541c01d98849ee8186700ccb490f00e66e3f3f9a",
+      "link_mode": "local-only"
+    },
+    "views": [
+      {
+        "id": "meeting_happy_path",
+        "label": "六步议事主路径",
+        "focus": [
+          "intake",
+          "prefetch_analyze",
+          "conclude",
+          "approved"
+        ],
+        "note": "硬预算 MAX_STEPS=6 无环 DAG：预取三域事实 → 销/库/信分析 → 拟案审裁 → 有权批准执行。"
+      },
+      {
+        "id": "meeting_outcomes",
+        "label": "三种合法结论与纯查询",
+        "focus": [
+          "intake",
+          "query_only",
+          "prefetch_analyze",
+          "conclude",
+          "approved",
+          "pending",
+          "insufficient"
+        ],
+        "note": "议事只允许产出 INSUFFICIENT_EVIDENCE / PENDING_DECISION / APPROVED_DECISION；纯查询直出不编结论。"
+      },
+      {
+        "id": "kb_promotion",
+        "label": "录音卡到公司档拦截流",
+        "focus": [
+          "intake",
+          "personal_kb",
+          "note_withdrawn",
+          "confirm_card",
+          "company_fact",
+          "matter_rejected"
+        ],
+        "note": "录音卡 MCP 与留言先锁个人库，仅本人可通过 5 秒确认卡由触发器晋级公司档，越权或拒绝均拦截。"
+      }
+    ]
+  },
+  "mainPath": [
+    "intake",
+    "prefetch_analyze",
+    "conclude",
+    "approved"
+  ],
+  "states": [
+    {
+      "id": "intake",
+      "type": "start",
+      "label": "请求接入分流",
+      "sublabel": "议事 / 查询 / 留言",
+      "tag": "身份绑定",
+      "step": "01",
+      "explanation": "入口身份三元组 (tenant_id, user_id, role) 仅由服务端 im_user_bindings 解析。按意图分流：approve_order / apply_policy 进入六步议事 DAG，query 走白名单纯查询直出，录音卡 MCP 与企微留言进入个人知识库。",
+      "sources": [
+        { "path": "src/shangmao/orchestrator/meeting_fsm.py", "line": 39, "end_line": 53, "label": "MeetingRequest" },
+        { "path": "src/shangmao/orchestrator/meeting_fsm.py", "line": 121, "end_line": 134, "label": "议事与纯查询分流" },
+        { "path": "src/shangmao/im/notes.py", "line": 26, "end_line": 40, "label": "服务端身份解析" }
+      ]
+    },
+    {
+      "id": "prefetch_analyze",
+      "type": "active",
+      "label": "预取与三域核验",
+      "sublabel": "步1-4: 预取→销→库→信",
+      "tag": "MAX_STEPS=6",
+      "step": "02",
+      "explanation": "按硬预算无环执行前四步：step 1（prefetch_facts）一次性预取库存/应收/政策三域事实，随后顺序执行 analyze_sales、analyze_stock、analyze_credit（每步最多 1 次）。缺单据量价、政策、库存或应收快照时立即早退为证据不足。",
+      "sources": [
+        { "path": "src/shangmao/orchestrator/meeting_fsm.py", "line": 28, "end_line": 36, "label": "六步常量与预算" },
+        { "path": "src/shangmao/orchestrator/meeting_fsm.py", "line": 79, "end_line": 118, "label": "三域事实预取" },
+        { "path": "src/shangmao/orchestrator/meeting_fsm.py", "line": 145, "end_line": 174, "label": "三域证据校验" }
+      ]
+    },
+    {
+      "id": "conclude",
+      "type": "decision",
+      "label": "拟案与有权审裁",
+      "sublabel": "步5-6: 拟案 + 审批鉴权",
+      "tag": "approvers",
+      "step": "03",
+      "explanation": "执行 draft_options 与 conclude：核验 approver_user_id 是否命中 meeting_approvers 且等于当前会话 app.user_id，结合现货量、信用额度与政策生效区间作出三种合法结论之一。",
+      "sources": [
+        { "path": "src/shangmao/orchestrator/meeting_fsm.py", "line": 175, "end_line": 222, "label": "拟案与结论裁定" },
+        { "path": "migrations/versions/0006_confirmation_and_freeze.py", "line": 46, "end_line": 57, "label": "审批授权RLS表" }
+      ]
+    },
+    {
+      "id": "approved",
+      "type": "success",
+      "label": "APPROVED_DECISION",
+      "sublabel": "条件满足且有权批准",
+      "tag": "合法结论",
+      "step": "04",
+      "explanation": "订单现货充足、应收加本单不超信用额度（或政策在有效期内），且当前登录人命中 meeting_approvers 授权时输出 APPROVED_DECISION，附批准人留痕。",
+      "sources": [
+        { "path": "src/shangmao/orchestrator/meeting_fsm.py", "line": 22, "end_line": 26, "label": "Conclusion枚举" },
+        { "path": "src/shangmao/orchestrator/meeting_fsm.py", "line": 201, "end_line": 210, "label": "批准结论分支" }
+      ]
+    },
+    {
+      "id": "personal_kb",
+      "type": "active",
+      "label": "个人知识库",
+      "sublabel": "RLS锁本人 / 幂等落库",
+      "tag": "录音MCP/留言",
+      "explanation": "录音卡 MCP 转译（badge_mcp）、口述（voice_memo）与企微留言（wecom_note）按 (tenant_id, owner_user_id, idempotency_key) 幂等写入 kb_personal_records，FORCE RLS 锁死 owner_user_id（连老板不可跨看他人原文）。",
+      "sources": [
+        { "path": "src/shangmao/knowledge/personal_kb.py", "line": 25, "end_line": 79, "label": "个人库幂等读写" },
+        { "path": "migrations/versions/0003_knowledge_and_links.py", "line": 92, "end_line": 102, "label": "锁死本人RLS" },
+        { "path": "src/shangmao/im/notes.py", "line": 100, "end_line": 121, "label": "企微留言入个人库" }
+      ]
+    },
+    {
+      "id": "query_only",
+      "type": "neutral",
+      "label": "纯查询直出",
+      "sublabel": "conclusion=None",
+      "tag": "白名单查询",
+      "explanation": "intent == 'query' 时只调用白名单 registry.run_query 返回事实行数与结果，不进入后续议事步骤、不编造决策结论。",
+      "sources": [
+        { "path": "src/shangmao/orchestrator/meeting_fsm.py", "line": 123, "end_line": 133, "label": "纯查询直出" }
+      ]
+    },
+    {
+      "id": "insufficient",
+      "type": "failure",
+      "label": "INSUFFICIENT_EVIDENCE",
+      "sublabel": "缺快照/缺额度/未知意图",
+      "tag": "合法结论",
+      "explanation": "任一必需证据缺失（无单据量价、无政策、无库存或应收快照、缺信用额度）或未知意图时返回 INSUFFICIENT_EVIDENCE，拒绝拍脑袋决策。",
+      "sources": [
+        { "path": "src/shangmao/orchestrator/meeting_fsm.py", "line": 150, "end_line": 173, "label": "缺证据早退" },
+        { "path": "src/shangmao/orchestrator/meeting_fsm.py", "line": 190, "end_line": 192, "label": "缺额度分支" },
+        { "path": "src/shangmao/orchestrator/meeting_fsm.py", "line": 219, "end_line": 221, "label": "未知意图分支" }
+      ]
+    },
+    {
+      "id": "pending",
+      "type": "waiting",
+      "label": "PENDING_DECISION",
+      "sublabel": "缺货/超额/政策失效/待批",
+      "tag": "合法结论",
+      "explanation": "当现货不足需调拨、应收超信用额度需特批、政策未生效/已过期，或条件满足但未获有权人明确批准时，返回 PENDING_DECISION 等待人工决策。",
+      "sources": [
+        { "path": "src/shangmao/orchestrator/meeting_fsm.py", "line": 186, "end_line": 200, "label": "订单待决分支" },
+        { "path": "src/shangmao/orchestrator/meeting_fsm.py", "line": 210, "end_line": 218, "label": "政策待决分支" }
+      ]
+    },
+    {
+      "id": "confirm_card",
+      "type": "waiting",
+      "label": "5秒确认卡",
+      "sublabel": "pending_confirm 唯一门",
+      "tag": "仅本人建/改",
+      "explanation": "create_matter 与 rls_matter_owner_create 双重校验 source_record_id 归属本人，将摘录落入 kb_customer_matters（status=pending_confirm）；同事不可见未确认事项，非本人更新直接被 RLS 与 SQL 拦截。",
+      "sources": [
+        { "path": "src/shangmao/knowledge/confirmation.py", "line": 19, "end_line": 46, "label": "发起确认卡" },
+        { "path": "migrations/versions/0006_confirmation_and_freeze.py", "line": 13, "end_line": 23, "label": "本人建改RLS策略" }
+      ]
+    },
+    {
+      "id": "note_withdrawn",
+      "type": "neutral",
+      "label": "撤回或越权拦截",
+      "sublabel": "withdrawn / 非本人拒",
+      "tag": "留个人库",
+      "explanation": "回复「撤回」在 im_note_state 标记 withdrawn=TRUE 停止流转；若他人试图对非本人个人库记录发起确认卡，create_matter 与 RLS 直接抛错拦截。",
+      "sources": [
+        { "path": "src/shangmao/im/notes.py", "line": 72, "end_line": 80, "label": "本人撤回留言" },
+        { "path": "src/shangmao/knowledge/confirmation.py", "line": 30, "end_line": 35, "label": "非本人发起拦截" }
+      ]
+    },
+    {
+      "id": "company_fact",
+      "type": "success",
+      "label": "公司档事实",
+      "sublabel": "触发器晋级 + 订单关联",
+      "tag": "片区RLS",
+      "explanation": "confirm_matter 校验本人与会话一致后更新为 confirmed，触发 SECURITY DEFINER 触发器 publish_confirmed_matter 同事务写入 kb_company_customer_facts（不复制个人原文）；后续可保守关联订单行（confirmed_by_ref / candidate_unconfirmed）并受 UNIQUE 防重。",
+      "sources": [
+        { "path": "src/shangmao/knowledge/confirmation.py", "line": 49, "end_line": 63, "label": "本人确认晋级" },
+        { "path": "migrations/versions/0006_confirmation_and_freeze.py", "line": 26, "end_line": 43, "label": "自动晋级触发器" },
+        { "path": "src/shangmao/knowledge/order_linker.py", "line": 47, "end_line": 120, "label": "保守订单关联" }
+      ]
+    },
+    {
+      "id": "matter_rejected",
+      "type": "failure",
+      "label": "拒绝入公司档",
+      "sublabel": "rejected 留在个人库",
+      "tag": "原文不外泄",
+      "explanation": "本人点击拒绝后 reject_matter 将事项置为 rejected，触发器不触发，记录仅保留在个人库内，公司档与同事视角均不出现。",
+      "sources": [
+        { "path": "src/shangmao/knowledge/confirmation.py", "line": 66, "end_line": 74, "label": "本人拒绝入档" }
+      ]
+    }
+  ],
+  "transitions": [
+    { "id": "t-intake-prefetch", "from": "intake", "to": "prefetch_analyze", "label": "议事意图" },
+    { "id": "t-analyze-conclude", "from": "prefetch_analyze", "to": "conclude", "label": "证据齐全" },
+    { "id": "t-conclude-approved", "from": "conclude", "to": "approved", "label": "有权批准", "variant": "emphasis" },
+    { "id": "t-intake-query", "from": "intake", "to": "query_only", "label": "纯查询" },
+    { "id": "t-intake-kb", "from": "intake", "to": "personal_kb", "label": "录音/留言", "variant": "emphasis" },
+    { "id": "t-analyze-insuff", "from": "prefetch_analyze", "to": "insufficient", "label": "证据不足", "variant": "security" },
+    { "id": "t-conclude-insuff", "from": "conclude", "to": "insufficient", "label": "证据不足", "variant": "security" },
+    { "id": "t-conclude-pending", "from": "conclude", "to": "pending", "label": "待批/受阻", "variant": "dashed" },
+    { "id": "t-kb-confirm", "from": "personal_kb", "to": "confirm_card", "label": "本人抽事项", "variant": "security" },
+    { "id": "t-kb-withdraw", "from": "personal_kb", "to": "note_withdrawn", "label": "撤回/越权拒", "variant": "security" },
+    { "id": "t-card-fact", "from": "confirm_card", "to": "company_fact", "label": "本人确认", "variant": "emphasis" },
+    { "id": "t-card-reject", "from": "confirm_card", "to": "matter_rejected", "label": "本人拒绝", "variant": "security" }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "六步议事硬约束（orchestrator）",
+      "items": [
+        "固定无环 DAG：prefetch_facts → analyze_sales → analyze_stock → analyze_credit → draft_options → conclude，MAX_STEPS=6",
+        "只允许三种合法结论：INSUFFICIENT_EVIDENCE / PENDING_DECISION / APPROVED_DECISION；纯查询返回 conclusion=None",
+        "APPROVED_DECISION 必须命中 meeting_approvers 且匹配当前会话 app.user_id，杜绝越权代批"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "双库隐私与 5 秒确认拦截规则",
+      "items": [
+        "kb_personal_records 启用 FORCE RLS 锁死 owner_user_id，任何他人（含老板）不可读取原文",
+        "5 秒确认卡是个人库进入公司档的唯一通道：rls_matter_owner_create/update 与 confirm_matter 双重校验本人",
+        "确认后由 SECURITY DEFINER 触发器 publish_confirmed_matter 写入摘录事实，个人原文永不外泄"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "保守订单关联与防重计数",
+      "items": [
+        "明确采购/ERP 单号 + 客户一致 + SKU/品名核对一致 → confirmed_by_ref",
+        "仅门店 + 规格 + ±3 天窗口相近 → candidate_unconfirmed（如实标注待确认，不当实锤）",
+        "kb_matter_order_links 受 UNIQUE(matter_id, erp_order_line_id) 约束，从库层防重复计数"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,443 @@
+{
+  "schema_version": 1,
+  "diagram_type": "dataflow",
+  "meta": {
+    "title": "商贸Bot 数据血缘、两道对账与鉴权追单流",
+    "locale": "zh-CN",
+    "output": "docs/architecture/01-erp-reconcile-flow.html",
+    "quality_profile": "showcase",
+    "parentHref": "00-system-architecture.html",
+    "repository": {
+      "url": "https://github.com/shangmao-bot/shangmao-bot.git",
+      "revision": "541c01d98849ee8186700ccb490f00e66e3f3f9a",
+      "link_mode": "local-only"
+    },
+    "views": [
+      {
+        "id": "ingest_gate",
+        "label": "Fail-Closed 校验入库",
+        "focus": [
+          "readonly_export",
+          "offline_files",
+          "pkg_contract",
+          "tabular_import",
+          "raw_layer",
+          "std_layer"
+        ],
+        "note": "所有只读快照先转标准包并全量预解析金额数量，遇非法值整包拒收，先留 raw 再映射 std。"
+      },
+      {
+        "id": "reconcile_freeze",
+        "label": "两道对账与冻结披露",
+        "focus": [
+          "raw_layer",
+          "std_layer",
+          "reconcile_check",
+          "metric_frozen"
+        ],
+        "note": "三数零容差对平、单号穿透至 raw/batch、两级体检分流，以及冻结快照跨月差异披露。"
+      },
+      {
+        "id": "signed_trace",
+        "label": "工作台追原单与权限边界",
+        "focus": [
+          "reconcile_check",
+          "metric_frozen",
+          "workbench_ui",
+          "signed_detail"
+        ],
+        "note": "工作台为每张单据签发一次性 HMAC 短链，/d 入口叠加验签、rls_session 岗位鉴权与防重放。"
+      }
+    ]
+  },
+  "stages": [
+    {
+      "label": "只读数据来源"
+    },
+    {
+      "label": "契约与导入门禁"
+    },
+    {
+      "label": "原始与标准落库"
+    },
+    {
+      "label": "对账体检与冻结"
+    },
+    {
+      "label": "工作台鉴权追单"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "readonly_export",
+      "type": "external",
+      "label": "只读导出进程",
+      "sublabel": "白名单 GET 脱敏",
+      "tag": "物理隔离",
+      "stage": 0,
+      "row": 0,
+      "explanation": "独立运行于 extract_readonly/，仅允许登记过的只读 GET 前缀并拦截写操作关键词，出盘前剥离 deny_fields 敏感列，默认 dry-run 不触碰生产系统。",
+      "sources": [
+        {
+          "path": "extract_readonly/whitelist.py",
+          "line": 58,
+          "end_line": 80,
+          "label": "白名单守门员"
+        },
+        {
+          "path": "extract_readonly/exporter.py",
+          "line": 42,
+          "end_line": 86,
+          "label": "脱敏只读导出"
+        }
+      ]
+    },
+    {
+      "id": "offline_files",
+      "type": "external",
+      "label": "离线快照表格",
+      "sublabel": "CSV / XLSX 授权导出",
+      "tag": "生产零接触",
+      "stage": 0,
+      "row": 2,
+      "explanation": "企业授权导出的离线 CSV（UTF-8/GB18030 自动解码）或 XLSX 文件，经 erp_mapping.yaml 表列与箱规目录映射后进入标准数据包，原表不入代码仓。",
+      "sources": [
+        {
+          "path": "src/shangmao/ingest/source_reader.py",
+          "line": 84,
+          "end_line": 147,
+          "label": "映射加载与解码"
+        },
+        {
+          "path": "src/shangmao/ingest/source_reader.py",
+          "line": 149,
+          "end_line": 241,
+          "label": "转标准包与箱规校验"
+        }
+      ]
+    },
+    {
+      "id": "pkg_contract",
+      "type": "security",
+      "label": "标准包契约",
+      "sublabel": "standard_package",
+      "tag": "Fail-Closed",
+      "stage": 1,
+      "row": 0,
+      "explanation": "validate_package 校验 manifest（tenant_id/batch_hash/data_cutoff_at）、23 张已登记标准表的必需列，以及 customer_role 与 warehouse_type 枚举，任一不合约即整包拒收。",
+      "sources": [
+        {
+          "path": "src/shangmao/ingest/standard_package.py",
+          "line": 17,
+          "end_line": 83,
+          "label": "契约表与整包校验"
+        }
+      ]
+    },
+    {
+      "id": "tabular_import",
+      "type": "backend",
+      "label": "表格导入器",
+      "sublabel": "tabular_importer",
+      "tag": "幂等+回补",
+      "stage": 1,
+      "row": 2,
+      "explanation": "按 (tenant_id, batch_hash) 幂等去重；先验后写全量预解析金额为整数分（ROUND_HALF_UP）与数量，出现 NaN/±Infinity 抛 ImportRejected 零写入；对 30 天回补窗口内字段变化记差异清单。",
+      "sources": [
+        {
+          "path": "src/shangmao/ingest/tabular_importer.py",
+          "line": 48,
+          "end_line": 72,
+          "label": "整数分与禁NaN"
+        },
+        {
+          "path": "src/shangmao/ingest/tabular_importer.py",
+          "line": 99,
+          "end_line": 182,
+          "label": "幂等回补与入库"
+        }
+      ]
+    },
+    {
+      "id": "raw_layer",
+      "type": "database",
+      "label": "raw_* 原始层",
+      "sublabel": "sync_batches + raw",
+      "tag": "仅职员可见",
+      "stage": 2,
+      "row": 0,
+      "explanation": "sync_batches 记录每批截数时点与 batch_hash，raw_documents 以 JSONB 原样留痕每行原始报文；启用 FORCE RLS 且 smb_sales 无 raw_documents 读权限。",
+      "sources": [
+        {
+          "path": "migrations/versions/0001_core_erp_schema.py",
+          "line": 27,
+          "end_line": 46,
+          "label": "批次与原始留痕表"
+        },
+        {
+          "path": "src/shangmao/ingest/tabular_importer.py",
+          "line": 85,
+          "end_line": 96,
+          "label": "raw留痕写入"
+        }
+      ]
+    },
+    {
+      "id": "std_layer",
+      "type": "database",
+      "label": "std_* 标准事实",
+      "sublabel": "单据/进销存/结算",
+      "tag": "FORCE RLS",
+      "stage": 2,
+      "row": 2,
+      "explanation": "标准化主数据、四时间戳单据链（销售/出库/退货/收款核销）、库存与应收快照，以及 0007 进销存移动/盘点/结算/费用/回单；业务员受 std_assignments 限片区且成本列被遮蔽。",
+      "sources": [
+        {
+          "path": "migrations/versions/0001_core_erp_schema.py",
+          "line": 49,
+          "end_line": 276,
+          "label": "主数据与单据链"
+        },
+        {
+          "path": "migrations/versions/0007_business_facts.py",
+          "line": 11,
+          "end_line": 78,
+          "label": "进销存与结算事实表"
+        },
+        {
+          "path": "src/shangmao/ingest/tabular_importer.py",
+          "line": 209,
+          "end_line": 320,
+          "label": "标准层映射写入"
+        }
+      ]
+    },
+    {
+      "id": "reconcile_check",
+      "type": "backend",
+      "label": "两道对账与事实",
+      "sublabel": "reconcile / quality",
+      "tag": "零容差SQL",
+      "stage": 3,
+      "row": 0,
+      "explanation": "第一道对账以整数分 SQL 聚合净销售额/库存金额/应收余额与报表 0 容差比对；第二道 drill_through 从单号穿透至订单行、raw_documents 与 sync_batches；叠加两级体检（blocking/tolerable）与盘点/结算事实核算。",
+      "sources": [
+        {
+          "path": "src/shangmao/reconcile/reconcile.py",
+          "line": 48,
+          "end_line": 116,
+          "label": "两道对账与穿透"
+        },
+        {
+          "path": "src/shangmao/reconcile/quality.py",
+          "line": 30,
+          "end_line": 90,
+          "label": "两级体检分级"
+        },
+        {
+          "path": "src/shangmao/reconcile/business_facts.py",
+          "line": 59,
+          "end_line": 105,
+          "label": "盘点差异与结算凭据"
+        }
+      ]
+    },
+    {
+      "id": "metric_frozen",
+      "type": "database",
+      "label": "metric_* 冻结层",
+      "sublabel": "冻结快照 / 差异披露",
+      "tag": "禁静默改数",
+      "stage": 3,
+      "row": 2,
+      "explanation": "metric_frozen_snapshots 按期间冻结净销售额与毛利一（附 cost_coverage 缺成本披露），已冻结期间禁止直接覆盖；跨月反过账重算经 recalc_and_disclose 先落 metric_recalc_diffs 留痕变动原单再更新。",
+      "sources": [
+        {
+          "path": "migrations/versions/0001_core_erp_schema.py",
+          "line": 279,
+          "end_line": 299,
+          "label": "冻结与差异表"
+        },
+        {
+          "path": "migrations/versions/0006_confirmation_and_freeze.py",
+          "line": 59,
+          "end_line": 63,
+          "label": "成本覆盖与单号溯源"
+        },
+        {
+          "path": "src/shangmao/reconcile/freeze.py",
+          "line": 24,
+          "end_line": 133,
+          "label": "冻结与重算披露"
+        }
+      ]
+    },
+    {
+      "id": "signed_detail",
+      "type": "security",
+      "label": "一次性签名短链",
+      "sublabel": "/d HMAC+TTL+dedup",
+      "tag": "防重放+RLS",
+      "stage": 4,
+      "row": 0,
+      "explanation": "sign_detail_link 生成带随机 nonce 与 900 秒 TTL 的 HMAC-SHA256 短链；访问 /d 时依次验身份、验签名、按 rls_session 查表（evidence 类型对 sales 直接 404 拒读），并通过 im_message_dedup 单次核销防重放。",
+      "sources": [
+        {
+          "path": "src/shangmao/security/signed_link.py",
+          "line": 26,
+          "end_line": 50,
+          "label": "短链签发与验签"
+        },
+        {
+          "path": "src/shangmao/api/app.py",
+          "line": 207,
+          "end_line": 266,
+          "label": "/d 鉴权与单次核销"
+        }
+      ]
+    },
+    {
+      "id": "workbench_ui",
+      "type": "frontend",
+      "label": "本机工作台",
+      "sublabel": "进销存/结算/单据页",
+      "tag": "按岗控权",
+      "stage": 4,
+      "row": 2,
+      "explanation": "FastAPI 工作台强制经已认证身份打开 rls_session：职员可浏览盘点差异、库存移动与结算/费用/回单凭据并点击追原单，业务员仅见归属线路销售单且不可见全公司事实页与原始凭据。",
+      "sources": [
+        {
+          "path": "src/shangmao/api/app.py",
+          "line": 83,
+          "end_line": 162,
+          "label": "工作台首页与鉴权"
+        },
+        {
+          "path": "src/shangmao/api/workbench.py",
+          "line": 36,
+          "end_line": 160,
+          "label": "进销存与结算页渲染"
+        }
+      ]
+    }
+  ],
+  "flows": [
+    {
+      "id": "export-to-contract",
+      "from": "readonly_export",
+      "to": "pkg_contract",
+      "label": "脱敏快照",
+      "classification": "只读隔离导出",
+      "variant": "security"
+    },
+    {
+      "id": "files-to-contract",
+      "from": "offline_files",
+      "to": "pkg_contract",
+      "label": "映射成包",
+      "classification": "CSV/XLSX 映射",
+      "variant": "emphasis"
+    },
+    {
+      "id": "contract-to-importer",
+      "from": "pkg_contract",
+      "to": "tabular_import",
+      "label": "合约校验",
+      "classification": "Fail-Closed",
+      "variant": "security"
+    },
+    {
+      "id": "importer-to-raw",
+      "from": "tabular_import",
+      "to": "raw_layer",
+      "label": "原始留痕",
+      "classification": "JSONB 原文",
+      "variant": "dashed"
+    },
+    {
+      "id": "importer-to-std",
+      "from": "tabular_import",
+      "to": "std_layer",
+      "label": "整数分落库",
+      "classification": "标准化事实",
+      "variant": "emphasis"
+    },
+    {
+      "id": "raw-to-reconcile",
+      "from": "raw_layer",
+      "to": "reconcile_check",
+      "label": "抽核穿透",
+      "classification": "第二道对账",
+      "variant": "dashed"
+    },
+    {
+      "id": "std-to-reconcile",
+      "from": "std_layer",
+      "to": "reconcile_check",
+      "label": "SQL 核验",
+      "classification": "第一道对账与事实",
+      "variant": "emphasis"
+    },
+    {
+      "id": "reconcile-to-metric",
+      "from": "reconcile_check",
+      "to": "metric_frozen",
+      "label": "冻结披露",
+      "classification": "防静默改数",
+      "variant": "emphasis"
+    },
+    {
+      "id": "reconcile-to-signed",
+      "from": "reconcile_check",
+      "to": "signed_detail",
+      "label": "凭据追单",
+      "classification": "原单溯源",
+      "variant": "security"
+    },
+    {
+      "id": "metric-to-workbench",
+      "from": "metric_frozen",
+      "to": "workbench_ui",
+      "label": "冻结报数",
+      "classification": "一致口径",
+      "variant": "default"
+    },
+    {
+      "id": "workbench-to-signed",
+      "from": "workbench_ui",
+      "to": "signed_detail",
+      "label": "签发核销",
+      "classification": "单次鉴权",
+      "variant": "security"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "rose",
+      "title": "Fail-Closed 门禁与幂等",
+      "items": [
+        "缺失必需列、非法枚举、NaN/±Infinity 或引用未建档主数据一律整包拒收",
+        "batch_hash 重复导入直接跳过，30 天回补窗口内原单内容变动自动记入差异清单",
+        "所有金额统一转为整数分（cents，ROUND_HALF_UP），缺成本与账期保留 NULL"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "两道对账与冻结机制",
+      "items": [
+        "第一道对账：净销售额 / 库存金额 / 应收余额与财务报表 0 容差对平",
+        "第二道对账：任意单号可沿 std_sales_orders → 行 → raw_documents → sync_batches 穿透",
+        "已冻结期间拒绝覆写，跨月重算先落 metric_recalc_diffs 与 changed_doc_refs 再刷新"
+      ]
+    },
+    {
+      "dot": "cyan",
+      "title": "工作台追单权限边界",
+      "items": [
+        "短链采用 HMAC-SHA256 + 16 字节 nonce + 900s TTL，打开即登记 dedup 一次性失效",
+        "签名仅证未被篡改且未过期，/d 读取仍强制叠加登录身份的 PostgreSQL FORCE RLS",
+        "evidence 原始凭据追查仅向 smb_staff 开放，smb_sales 访问直接返回 404"
+      ]
+    }
+  ]
+}

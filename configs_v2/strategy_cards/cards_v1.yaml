@@ -1,0 +1,265 @@
+# 商贸Bot V2.0：策略卡库 V1（12 张标准行动卡）
+# 严格遵守 param_registry_v2.yaml strategy_card_contract：
+# - 必填 11 项齐全；
+# - 严禁出现无出处预期收益金额（如“预计净利+X万”）；
+# - 严禁出现伪精确多因子归因比例（如“策略70%/执行22%/季节8%”）；
+# - 严禁写“必须”强指令，给出 2-3 个带利弊说明的候选动作，由责任岗位决策；
+# - 核验等级分为 A_direct_erp_doc / B_indirect_observation / C_owner_report。
+
+schema_version: "2.0.0"
+cards:
+  - card_id: SC-01
+    title: 高动销主品缺货补货与调拨评估
+    business_goal: 增量
+    trigger_signal_ref: S1
+    required_capability_bits:
+      - net_sales_ready
+      - inventory_ready
+    candidate_actions:
+      - option_id: opt_emergency_po
+        label: 按近14天日均销量补下紧急采购单
+        tradeoff: 止损缺货最快，但需核对在途采购单与厂家起订量，避免到货叠加压仓
+      - option_id: opt_inter_warehouse_transfer
+        label: 从周转较慢分仓调拨至主售仓
+        tradeoff: 不增加资金占用，但会产生仓间运费并需核对剩余效期
+      - option_id: opt_temp_allocation_cap
+        label: 对大客户先保供核心规格，非重点门店暂缓配货
+        tradeoff: 守住核心出货基本盘，但可能短期影响边缘门店铺货率
+    decision_owner_role: scm
+    verification_level: A_direct_erp_doc
+    counter_examples:
+      - 仅因单次团购或促销备货冲高导致的假性缺货，应先核对历史异常单据再决定是否补采
+      - 厂家即将停产或换新包装的老规格，不宜继续按历史日均补采
+    source_ref: "v2_baseline:action_loop_v1#SC-01"
+    review_by_date: "2027-06-30"
+
+  - card_id: SC-02
+    title: 短保临期批次分级清仓与退换协商
+    business_goal: 降本
+    trigger_signal_ref: S2
+    required_capability_bits:
+      - inventory_expiry_ready
+    candidate_actions:
+      - option_id: opt_vendor_swap
+        label: 依据经销合同向厂家申请近效期调换或补差
+        tradeoff: 损耗最低，但需在合同效期窗口内提交批次照片与入库原单
+      - option_id: opt_channel_markdown
+        label: 定向推送给高周转特渠或社区团购做折价出清
+        tradeoff: 现金回笼快，但需隔离主渠道价格体系，防止串货冲击正价门店
+      - option_id: opt_bundle_gift
+        label: 搭配高毛利主品做满赠消化，且单独登记费用归属
+        tradeoff: 减少直接折价冲击，但赠品成本须按唯一归属入账避免虚增毛利
+    decision_owner_role: ops
+    verification_level: A_direct_erp_doc
+    counter_examples:
+      - 已划入残次仓或待报损仓的批次不可混入可售临期清单二次销售
+      - 缺单位成本的临期批次只展示数量与效期，不推算亏损额或回收率
+    source_ref: "v2_baseline:action_loop_v1#SC-02"
+    review_by_date: "2027-06-30"
+
+  - card_id: SC-03
+    title: 滞销品清库与门店陈列复盘
+    business_goal: 增效
+    trigger_signal_ref: S3
+    required_capability_bits:
+      - net_sales_ready
+      - inventory_ready
+    candidate_actions:
+      - option_id: opt_store_display_check
+        label: 安排片区业务员核查门店陈列位、价签与竞品切货情况
+        tradeoff: 先定位是动销差还是门店未上货，耗时短但依赖现场拜访记录
+      - option_id: opt_sku_prune
+        label: 对连续多周零动销规格暂停采购并设只出不进标记
+        tradeoff: 减少后续资金占用，但需先确认不触碰厂家年度任务捆绑条款
+    decision_owner_role: ops
+    verification_level: B_indirect_observation
+    counter_examples:
+      - 季节性商品处于淡季的自然回落，不适合直接按滞销清退
+      - 刚完成新品铺货尚在观察期内的规格，应按观察窗口跟进而非过早下架
+    source_ref: "v2_baseline:action_loop_v1#SC-03"
+    review_by_date: "2027-06-30"
+
+  - card_id: SC-04
+    title: 费用垫付失衡与毛利二偏离核账
+    business_goal: 增利
+    trigger_signal_ref: S4
+    required_capability_bits:
+      - fee_ledger_ready
+      - gross_profit_ready
+    candidate_actions:
+      - option_id: opt_voucher_reconcile
+        label: 逐笔核对活动凭证总额、冲减成本与费用台账唯一归属
+        tradeoff: 能及时发现重复抵扣或错入账，需财务与运营联合查原凭证
+      - option_id: opt_pause_unconfirmed_promo
+        label: 暂缓尚未取得厂家书面确认的新增垫付活动
+        tradeoff: 控制现金流继续外流，但可能影响当期冲量节奏，需老板拍板
+    decision_owner_role: finance
+    verification_level: A_direct_erp_doc
+    counter_examples:
+      - 季度末集中确认的厂家返利存在跨期入账时间差，应先核对凭证期间再判定真实亏损
+      - KA 共同费用未具备可核分摊依据时应单列披露，不宜硬摊到单一商品
+    source_ref: "v2_baseline:action_loop_v1#SC-04"
+    review_by_date: "2027-07-31"
+
+  - card_id: SC-05
+    title: 活跃客户复购中断回访与流失拦截
+    business_goal: 增量
+    trigger_signal_ref: S5
+    required_capability_bits:
+      - net_sales_ready
+      - customer_assignment_ready
+    candidate_actions:
+      - option_id: opt_rep_visit
+        label: 由归属业务员在48小时内回访门店并登记停购原因
+        tradeoff: 响应快且能带回现场信息，但若存在价格或客情纠纷需主管介入
+      - option_id: opt_order_and_ar_check
+        label: 先核对客户是否因超期欠款被锁单或近期有未闭环客诉退货
+        tradeoff: 避免盲目催单引发冲突，需结合应收与退货原单交叉复核
+    decision_owner_role: sales
+    verification_level: B_indirect_observation
+    counter_examples:
+      - 门店因装修停业、寒暑假闭店或节后高库存消化期导致的暂缓进货，不应误判为竞品切走
+      - 多门店连锁由总部统一周期下单时，应按结算主体而非单门店口径判断是否断单
+    source_ref: "v2_baseline:action_loop_v1#SC-05"
+    review_by_date: "2027-06-30"
+
+  - card_id: SC-06
+    title: 新品铺货达标与首单复购跟踪
+    business_goal: 增量
+    trigger_signal_ref: S6
+    required_capability_bits:
+      - net_sales_ready
+    candidate_actions:
+      - option_id: opt_focus_seed_stores
+        label: 先聚焦高匹配度样板门店跟踪二次进货而非盲目铺全网
+        tradeoff: 控制退货与临期风险，但铺市覆盖面爬坡相对较慢
+      - option_id: opt_pack_and_price_review
+        label: 复核新品包装规格、供货价与终端零售价带是否匹配当前渠道
+        tradeoff: 从源头识别不适配原因，需结合已进货门店的实销与退货反馈
+    decision_owner_role: ops
+    verification_level: B_indirect_observation
+    counter_examples:
+      - 仅看首单铺货家数不看复购容易被压货假象误导，需结合退货单与二次下单核验
+      - 试用装或搭赠试销未单独建单时，不宜直接并入新品正常动销率
+    source_ref: "v2_baseline:action_loop_v1#SC-06"
+    review_by_date: "2027-06-30"
+
+  - card_id: SC-07
+    title: 结算主体超授信与超账期应收催收处置
+    business_goal: 降本
+    trigger_signal_ref: sf_01
+    required_capability_bits: []
+    candidate_actions:
+      - option_id: opt_credit_hold_review
+        label: 财务发起对账单确认并评估是否暂停新增赊销发货
+        tradeoff: 止损坏账风险最直接，但需提前通知业务主管沟通大客户节奏
+      - option_id: opt_installment_plan
+        label: 约定分期回款计划并绑定现款现货发新货条件
+        tradeoff: 兼顾老客户维系与回款推进，但需老板签认额度上限与截止日期
+    decision_owner_role: finance
+    verification_level: A_direct_erp_doc
+    counter_examples:
+      - 客户已打款但财务尚未完成收款核销入账时，需先核对银行回单再决定是否锁单
+      - 存在未处理质量退货争议款项时，应先将争议金额与无争议余额拆分对账
+    source_ref: "v2_baseline:safety_floor_v1#sf_01"
+    review_by_date: "2027-08-31"
+
+  - card_id: SC-08
+    title: 收款流水与应收核销缺口逐笔清查
+    business_goal: 增效
+    trigger_signal_ref: sf_02
+    required_capability_bits: []
+    candidate_actions:
+      - option_id: opt_match_unallocated
+        label: 导出未核销收款单并与原销售单、扣费通知单逐笔勾稽
+        tradeoff: 彻底消除挂账黑箱，但涉及跨月扣点或费用抵货时核对工时较高
+      - option_id: opt_customer_statement_confirm
+        label: 向对方财务发送期间对账函确认差额明细
+        tradeoff: 权责清晰可留档，但等待对方回函需要数个工作日
+    decision_owner_role: finance
+    verification_level: A_direct_erp_doc
+    counter_examples:
+      - 预收定金或尚未开单的代收货款在短期内呈现未核销状态，核验时需与欠款区分
+      - 业务员代收现结尚未交账的款项应单独转入对账异常排查，不可直接冲平应收
+    source_ref: "v2_baseline:safety_floor_v1#sf_02"
+    review_by_date: "2027-06-30"
+
+  - card_id: SC-09
+    title: 大额负库存实物盘点与单据补录核查
+    business_goal: 降本
+    trigger_signal_ref: sf_03
+    required_capability_bits: []
+    candidate_actions:
+      - option_id: opt_spot_inventory_count
+        label: 立即安排仓管对涉事仓库和规格执行抽盘并核对实物结存
+        tradeoff: 最快区分真丢货还是单据漏录，需要暂停对应库位短暂出入库
+      - option_id: opt_trace_inbound_lag
+        label: 排查近7天采购入库单、调拨单及包装单位换算是否延迟或录错
+        tradeoff: 线上排查成本低，但不能替代实物盘点确认真实结存
+    decision_owner_role: scm
+    verification_level: A_direct_erp_doc
+    counter_examples:
+      - 业务先发货后补录采购入库单造成的日内短暂负库存，补单后可核销但仍须留痕防常态化
+      - 大小包装单位换算错配导致的账面负库存，须先修主数据换算再重算库存
+    source_ref: "v2_baseline:safety_floor_v1#sf_03"
+    review_by_date: "2027-06-30"
+
+  - card_id: SC-10
+    title: 大额退货与跨月红冲原单溯源复核
+    business_goal: 降本
+    trigger_signal_ref: sf_04
+    required_capability_bits: []
+    candidate_actions:
+      - option_id: opt_verify_original_doc
+        label: 发起退货原销售单号、质检客诉凭据及仓管签收单补录核验
+        tradeoff: 堵住无原单虚退和串货退回漏洞，但财务审批链路会增加一步核验
+      - option_id: opt_prior_period_diff_freeze
+        label: 对跨月红冲单据按已冻结期间差异留痕披露，不覆盖历史口径
+        tradeoff: 保持月报可追溯与审计一致，但需向老板同步当期差异说明
+    decision_owner_role: finance
+    verification_level: A_direct_erp_doc
+    counter_examples:
+      - 厂家召回或整批质量瑕疵引发的集中退货，需同步关联厂家索赔台账避免重复扣减业务员业绩
+      - 仅改抬头重开的对冲单据在核验原单与新单金额一致后可标注为开票纠错闭环
+    source_ref: "v2_baseline:safety_floor_v1#sf_04"
+    review_by_date: "2027-06-30"
+
+  - card_id: SC-11
+    title: 过期促销及价格政策停用与续签确认
+    business_goal: 增利
+    trigger_signal_ref: sf_05
+    required_capability_bits: []
+    candidate_actions:
+      - option_id: opt_freeze_expired_policy
+        label: 在 ERP 内停用过期政策编号并复核过期后已开单据是否需补差
+        tradeoff: 防止继续按旧政策误让利，但正在谈判续签的客户可能短暂受影响
+      - option_id: opt_renew_written_policy
+        label: 限期补齐厂家或客户书面续签协议后再启用新档期编号
+        tradeoff: 保证业务连贯且口径有据可查，需运营在截止日前拿回书面凭据
+    decision_owner_role: ops
+    verification_level: A_direct_erp_doc
+    counter_examples:
+      - 政策约定按发运日期而非开票日期执行时，过期后补开的在途订单需按发运日原单复核
+      - 未填写有效期的历史常驻协议应补录截止与复核日期，而非默认永久有效
+    source_ref: "v2_baseline:safety_floor_v1#sf_05"
+    review_by_date: "2027-06-30"
+
+  - card_id: SC-12
+    title: 费用漏跟与已证单品倒挂专项纠偏
+    business_goal: 增利
+    trigger_signal_ref: sf_06
+    required_capability_bits: []
+    candidate_actions:
+      - option_id: opt_check_discount_source
+        label: 复核开票价低于成本的单品是否属于厂家前置折让池核销或真实错价倒挂
+        tradeoff: 区分账面假倒挂与真实亏本卖，需先核对票面折让政策口径与原单
+      - option_id: opt_price_floor_guard
+        label: 对已确认无补贴覆盖的真实倒挂规格调回开单底价并追核垫付费用
+        tradeoff: 直接止住失血，但需评估该品是否为引流特价品并经老板确认
+    decision_owner_role: boss
+    verification_level: A_direct_erp_doc
+    counter_examples:
+      - 缺真实采购成本或票面折让来源未核验的商品，只做单列披露与人工复核，不直接判定真实亏损
+      - 临期清仓特批折价单据经审批留痕后应与常规倒挂拆分统计
+    source_ref: "v2_baseline:safety_floor_v1#sf_06"
+    review_by_date: "2027-06-30"

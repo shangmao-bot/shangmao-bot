@@ -1,0 +1,29 @@
+# 本地工具标记与系统文件
+.v2c/
+.DS_Store
+
+# 06 开发执行规划红线：凭据、原始快照与令牌缓存不得入库
+.env
+.env.*
+private/
+token_cache/
+snapshots/
+*.xlsx
+*.csv
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+*.egg-info/
+
+# 企业实例留在本机
+shangmao-instance/
+
+# Archify 校验回执与本地架构诊断缓存
+.archify/
+docs/architecture/.code-analysis/
+docs/architecture/*.delivery.json

@@ -1,0 +1,9 @@
+role: marketing
+title: 市场营销助理
+duties:
+  - 物料日期与政策冲突检测
+  - 授权素材库（培训储备表，前台后期再建）
+boundaries:
+  - 素材未授权不出库
+allowed_templates: [active_policies]
+quiz: []

@@ -1,0 +1,18 @@
+商贸Bot（ShangmaoBot）
+Copyright (c) 2026 ShangmaoBot Contributors
+
+本软件依据 GNU Affero General Public License v3.0 only（AGPL-3.0-only）授权发布。
+完整许可条款见仓库根目录 LICENSE 文件。
+
+AGPL-3.0 第 13 条网络交互声明：
+若您修改本软件并允许其他用户通过网络与修改版交互，您必须向所有通过网络与该服务交互的用户
+显著提供免费获取该修改版完整对应源代码（Corresponding Source）的途径。本软件内建页脚默认
+展示源码获取链接，部署方可通过环境变量 SMB_SOURCE_URL 配置其修改版对应的公开源码地址。
+
+第三方开源组件归属声明（节选）：
+- Apache ECharts (https://echarts.apache.org/) — Apache License 2.0，离线构建物随附于
+  src/shangmao/api/static/cockpit/echarts.min.js，完整第三方声明见
+  src/shangmao/api/static/cockpit/THIRD_PARTY_NOTICES.txt。
+- FastAPI / Starlette / Pydantic / SQLAlchemy / Alembic / psycopg / Uvicorn / APScheduler /
+  httpx / openpyxl / PyYAML / mcp / pgvector — 各自遵循其原始开源许可证（MIT / BSD /
+  Apache-2.0 / LGPL-3.0 / PostgreSQL License）。

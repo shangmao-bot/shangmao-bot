@@ -1,0 +1,380 @@
+# 商贸Bot V2.0：最小核参数注册表与配置合并规范（封存定稿）
+# 版本：2.1.0-frozen（已吸收外部标杆看板对标中的行动闭环、毛利瀑布、临期占比分档、休食5参数包与V2.1沙盘权限约束）
+# 作用：彻底消除多层配置叠加打架黑盒。任何未在本文件登记的键、越层写入、或无代码消费方的死配置均被 Config Lint 阻断。
+
+schema_version: "2.1.0-frozen"
+target_release: "V2.0"
+
+isolation_contract:
+  v2_output_root: "industry_kit/configs_v2/<tenant_id>/"
+  v1_2_protected_root: "商贸bot/configs/customers/_template/"
+  pre_import_ci_rule: "未通过 V2 导入门禁前，商贸bot/configs/ 目录下所有文件哈希必须保持零变化。"
+  backward_compatibility: "V2 配置文件全部缺失时，系统行为必须与 V1.2 逐字节一致。"
+
+# 严格 6 级优先级（每个参数只允许单一归口层写入，彻底禁止隐式跨层打架）
+precedence_layers:
+  - { rank: 1, id: "L1_security_and_safety_floor", description: "安全/RLS/出网底线、沙盘权限锁与 6 项不可降级资金安全带（永不可被下层关闭或削弱）" }
+  - { rank: 2, id: "L2_customer_finance_signoff", description: "客户财务与老板显式签认的口径、唯一归属、假设参数与固定切分维度" }
+  - { rank: 3, id: "L3_capability_bits", description: "由探针（含8类主数据脏点扫描）+ ontology inspect + quality.py 自动推出的按指标能力位（仅降不升，升级须人工确认+滞回）" }
+  - { rank: 4, id: "L4_behavior_family_and_mode", description: "4 大行业行为族与商业模式参数（硬红线：每个行为族进代码参数 <= 5 个）" }
+  - { rank: 5, id: "L5_role_expression", description: "岗位表达深度、「今日要办」推送上限与轻补数引导（绝不开关财务或安全能力）" }
+  - { rank: 6, id: "L6_platform_default", description: "平台保守默认值" }
+
+merge_operators:
+  union: "集合并集，单调只增不减（用于安全禁列与审计规则）"
+  strictest_bool_true: "布尔逻辑 OR：任一来源为 true 则生效最严限制（如混合群脱敏）"
+  strictest_threshold: "数值阈值取最严（如预警天数取更早、容忍差额取更小）"
+  min_budget: "打扰/推送配额取最小值（防刷屏）"
+  explicit_set: "单层独占写入；同层出现两个不同值时 Config Lint 直接报错停用并点名冲突来源"
+
+# 6 项不可降级资金安全带（无论能力位或表达旋钮如何降级，均永不关闭；小额多笔按结算主体累计）
+safety_floor_invariants:
+  - id: sf_01_ar_overdue_or_credit_breach
+    description: "单客户（按结算主体累计）应收绝对额超授信或合同账期逾期跳档"
+    when_data_missing: "若缺合同账期，仍列应收余额与原单并标注待核账期，绝不报平安"
+    delivery_channel: "finance_private"
+  - id: sf_02_payment_vs_ar_gap
+    description: "收款回单/流水与应收余额对不平缺口"
+    when_data_missing: "批次中断时单列无法核对的期间与单数"
+    delivery_channel: "finance_private"
+  - id: sf_03_large_negative_stock
+    description: "大额负库存（金额或基础量越线，防掩盖丢货/串货）"
+    when_data_missing: "无最近实盘记录时显式标注账面未盘点"
+    delivery_channel: "finance_and_scm_private"
+  - id: sf_04_large_return_or_reversal
+    description: "大额退货单或跨月红冲单据异常"
+    when_data_missing: "单列未关联原单的红冲行数"
+    delivery_channel: "finance_private"
+  - id: sf_05_expired_policy_in_use
+    description: "已过有效期的促销/价格/结算协议仍在被当前单据或活动引用"
+    when_data_missing: "缺有效日期的政策拒绝自动生效"
+    delivery_channel: "ops_and_finance_private"
+  - id: sf_06_verified_cost_inversion_and_near_expiry
+    description: "有可靠成本行的已证单品倒挂，以及具备批次效期的短保临期预警（残次仓隔离，缺成本只报数量）"
+    when_data_missing: "仅对具备可靠成本/效期的行触发；缺失行单列披露，不推算亏损额或回收率"
+    delivery_channel: "finance_and_ops_private"
+
+# 策略卡库强制契约（industry_kit/strategy_cards/）
+strategy_card_contract:
+  required_fields:
+    - card_id
+    - title
+    - business_goal # 增量 | 增利 | 降本 | 增效
+    - trigger_signal_ref # S1..S6 | sf_01..sf_06 | leak_detector
+    - required_capability_bits
+    - candidate_actions # 2..3 items with explicit tradeoffs, never "must"
+    - decision_owner_role
+    - verification_level # A_direct_erp_doc | B_indirect_observation | C_owner_report
+    - counter_examples
+    - source_ref
+    - review_by_date
+  forbidden_claims:
+    - "严禁写无出处预期收益金额（如预计净利+X万），只写本次涉及金额与本公司历史使用核验率"
+    - "严禁写伪精确多因子归因比例（如策略70%/执行22%/季节8%）"
+
+# 注册参数表（最小核 + 分波次显式标记；每个键绑定唯一归口层与真实代码消费路径）
+parameters:
+  # --- L1 安全与权限（问卷驱动或平台锁死） ---
+  security.egress_deny_llm:
+    activation_wave: wave1
+    source_mode: questionnaire
+    type: list[string]
+    writable_by: L1_security_and_safety_floor
+    merge_op: union
+    safe_default: ["unit_cost_cents", "bank_account", "id_number", "derived_cost_and_margin_ratios", "store_real_name", "phone", "rebate_rate", "bottom_price"]
+    consumer: "shangmao.security.egress.DataEgressGuard"
+
+  security.deployment_mode:
+    activation_wave: wave1
+    source_mode: questionnaire
+    type: enum[pure_on_premise_template_only, local_db_masked_domestic_api, dedicated_cloud_masked_domestic_api]
+    writable_by: L1_security_and_safety_floor
+    merge_op: explicit_set
+    safe_default: null
+    consumer: "shangmao.llm.gateway.LLMGateway"
+
+  security.eval_consent:
+    activation_wave: wave1
+    source_mode: questionnaire
+    type: object
+    writable_by: L1_security_and_safety_floor
+    merge_op: explicit_set
+    safe_default: { granted: false }
+    consumer: "shangmao.eval_v2.toggle_and_holdout.validate_eval_consent"
+
+  access.role_owners:
+    activation_wave: wave1
+    source_mode: questionnaire
+    type: list[object]
+    writable_by: L1_security_and_safety_floor
+    merge_op: explicit_set
+    safe_default: []
+    consumer: "shangmao.im.gateway.IMGateway"
+
+  access.sales_assignment_scope:
+    activation_wave: wave1
+    source_mode: questionnaire
+    type: enum[by_store_route, by_store_and_product_line, no_sales_rep_in_pilot]
+    writable_by: L1_security_and_safety_floor
+    merge_op: explicit_set
+    safe_default: null
+    consumer: "shangmao.db.session.rls_session"
+
+  access.has_mixed_group:
+    activation_wave: wave1
+    source_mode: questionnaire
+    type: boolean
+    writable_by: L1_security_and_safety_floor
+    merge_op: strictest_bool_true
+    safe_default: true
+    consumer: "shangmao.security.egress.DataEgressGuard.group_digest"
+
+  sandbox.allowed_roles:
+    activation_wave: v2_1
+    source_mode: platform_immutable
+    type: list[string]
+    writable_by: L1_security_and_safety_floor
+    merge_op: explicit_set
+    safe_default: ["boss", "finance"]
+    consumer: "shangmao.sandbox_whatif.guard"
+
+  # --- L2 客户财务与试点签认口径 ---
+  finance.tax_caliber:
+    activation_wave: wave1
+    source_mode: questionnaire
+    type: enum[tax_inclusive, tax_exclusive, mixed_unreconciled]
+    writable_by: L2_customer_finance_signoff
+    merge_op: explicit_set
+    safe_default: null
+    consumer: "shangmao.finance.report_alignment.active_caliber"
+
+  finance.declared_rebate_types:
+    activation_wave: wave1
+    source_mode: questionnaire
+    type: list[string]
+    writable_by: L2_customer_finance_signoff
+    merge_op: explicit_set
+    safe_default: null
+    consumer: "shangmao.finance.fee_ledger.upsert_fee_entry"
+
+  finance.invoice_discount_type:
+    activation_wave: wave1
+    source_mode: questionnaire
+    type: enum[prior_discount_pool_redemption, current_order_price_support, mixed_by_policy, source_unverified]
+    writable_by: L2_customer_finance_signoff
+    merge_op: explicit_set
+    safe_default: "source_unverified"
+    consumer: "shangmao.finance.v2_wave1.upsert_v2_fee_entry"
+
+  finance.promo_subsidy_unique_target:
+    activation_wave: wave1
+    source_mode: questionnaire
+    type: enum[platform_or_promo_expense, purchase_cost, split_by_voucher_evidence]
+    writable_by: L2_customer_finance_signoff
+    merge_op: explicit_set
+    safe_default: null
+    consumer: "shangmao.finance.v2_wave1.audit_promo_subsidy_double_counting"
+
+  finance.post_close_reversal_mode:
+    activation_wave: wave1
+    source_mode: questionnaire
+    type: enum[freeze_and_prior_period_adj, freeze_and_diff_report]
+    writable_by: L2_customer_finance_signoff
+    merge_op: explicit_set
+    safe_default: "freeze_and_prior_period_adj"
+    consumer: "shangmao.reconcile.freeze.recalc_and_disclose"
+
+  finance.waterfall_split_dimension:
+    activation_wave: wave1
+    source_mode: questionnaire
+    type: enum[brand_x_channel, category_x_channel, category_x_region]
+    writable_by: L2_customer_finance_signoff
+    merge_op: explicit_set
+    safe_default: "brand_x_channel"
+    consumer: "shangmao.semantic.gross_margin_waterfall.compute_gross_margin_waterfall_db"
+
+  finance.missing_cost_sales_ratio_max:
+    activation_wave: wave1
+    source_mode: finance_signoff_form
+    type: number
+    unit: "ratio_0_to_1"
+    range: [0.0, 0.05]
+    writable_by: L2_customer_finance_signoff
+    merge_op: strictest_threshold
+    strict_direction: min
+    safe_default: 0.05
+    consumer: "shangmao.semantic.gross_margin_waterfall.compute_gross_margin_waterfall_db"
+
+  finance.self_funded_roi_health_line:
+    activation_wave: wave1
+    source_mode: finance_signoff_form
+    type: number
+    unit: "ratio"
+    range: [0.1, 10.0]
+    writable_by: L2_customer_finance_signoff
+    merge_op: strictest_threshold
+    safe_default: null
+    consumer: "shangmao.finance.v2_wave1.evaluate_self_funded_campaign_roi"
+
+  finance.inversion_review_threshold:
+    activation_wave: wave2
+    source_mode: questionnaire
+    type: number
+    unit: "ratio_0_to_1"
+    range: [0.01, 0.50]
+    writable_by: L2_customer_finance_signoff
+    merge_op: strictest_threshold
+    safe_default: null
+    consumer: "shangmao.finance.inversion_wave2"
+
+  finance.rebate_tier_alert_gap_ratio:
+    activation_wave: wave2
+    source_mode: finance_signoff_form
+    type: number
+    unit: "ratio_0_to_1"
+    range: [0.01, 0.25]
+    writable_by: L2_customer_finance_signoff
+    merge_op: strictest_threshold
+    safe_default: null
+    consumer: "shangmao.finance.rebate_tier_tracker"
+
+  inventory.clearance_discount_assumptions:
+    activation_wave: wave2
+    source_mode: finance_signoff_form
+    type: object
+    writable_by: L2_customer_finance_signoff
+    merge_op: explicit_set
+    safe_default: null
+    consumer: "shangmao.inventory.expiry_clearance_estimator"
+
+  pilot.unit_spec:
+    activation_wave: wave1
+    source_mode: questionnaire
+    type: object
+    writable_by: L2_customer_finance_signoff
+    merge_op: explicit_set
+    safe_default: null
+    consumer: "shangmao.v2_config.compiler.compile_config"
+
+  pilot.data_sources:
+    activation_wave: wave1
+    source_mode: questionnaire
+    type: list[object]
+    writable_by: L2_customer_finance_signoff
+    merge_op: explicit_set
+    safe_default: null
+    consumer: "shangmao.connectors.runner.run_connector"
+
+  pilot.first_month_goal:
+    activation_wave: wave1
+    source_mode: questionnaire
+    type: object
+    writable_by: L2_customer_finance_signoff
+    merge_op: explicit_set
+    safe_default: null
+    consumer: "shangmao.telemetry.pilot_metrics.log_event"
+
+  pilot.special_cards:
+    activation_wave: wave1
+    source_mode: questionnaire
+    type: list[object]
+    writable_by: L2_customer_finance_signoff
+    merge_op: union
+    safe_default: []
+    consumer: "shangmao.v2_config.compiler.run_config_lint"
+
+  # --- L4 行业行为族参数（严守每行为族 <= 5 参数红线；以下为通用 + 休食行为族 V2.1 预留5参） ---
+  pilot.industries:
+    activation_wave: wave1
+    source_mode: questionnaire
+    type: list[string]
+    writable_by: L4_behavior_family_and_mode
+    merge_op: explicit_set
+    safe_default: null
+    consumer: "shangmao.sales.category_scoring.score_lead"
+
+  inventory.expiry_tier_rule:
+    activation_wave: wave1
+    source_mode: questionnaire
+    behavior_family_slot: "impulse_long_tail:1/5"
+    type: object
+    writable_by: L4_behavior_family_and_mode
+    merge_op: strictest_threshold
+    safe_default: { mode: "remaining_shelf_life_ratio", remaining_ratio_threshold: 0.333, days_tiers: [30, 45, 60] }
+    consumer: "shangmao.ontology.concepts.stock_health_alerts"
+
+  behavior_snack.stagnant_days:
+    activation_wave: v2_1
+    source_mode: behavior_family_pack
+    behavior_family_slot: "impulse_long_tail:2/5"
+    type: integer
+    unit: "days"
+    range: [15, 180]
+    writable_by: L4_behavior_family_and_mode
+    merge_op: strictest_threshold
+    safe_default: 45
+    consumer: "shangmao.ontology.concepts.stock_health_alerts"
+
+  behavior_snack.new_sku_watch_days:
+    activation_wave: v2_1
+    source_mode: behavior_family_pack
+    behavior_family_slot: "impulse_long_tail:3/5"
+    type: integer
+    unit: "days"
+    range: [30, 180]
+    writable_by: L4_behavior_family_and_mode
+    merge_op: explicit_set
+    safe_default: 90
+    consumer: "shangmao.sales.new_sku_survival"
+
+  behavior_snack.sku_health_weights:
+    activation_wave: v2_1
+    source_mode: behavior_family_pack
+    behavior_family_slot: "impulse_long_tail:4/5"
+    type: object
+    writable_by: L4_behavior_family_and_mode
+    merge_op: explicit_set
+    safe_default: { active_rate: 0.25, gross_margin: 0.25, turnover: 0.25, distribution: 0.25 }
+    consumer: "shangmao.ops.sku_health_score"
+
+  behavior_snack.promo_baseline_window_days:
+    activation_wave: v2_1
+    source_mode: behavior_family_pack
+    behavior_family_slot: "impulse_long_tail:5/5"
+    type: integer
+    unit: "days"
+    range: [7, 90]
+    writable_by: L4_behavior_family_and_mode
+    merge_op: explicit_set
+    safe_default: 30
+    consumer: "shangmao.finance.self_funded_roi"
+
+  # --- L5 岗位表达与行动推送预算 ---
+  expression.role_knobs:
+    activation_wave: wave1
+    source_mode: questionnaire
+    type: object
+    writable_by: L5_role_expression
+    merge_op: min_budget
+    safe_default:
+      language_style: "plain_vernacular"
+      daily_push_cap: 3
+      weekly_data_hygiene_tip_limit: 1
+    consumer: "shangmao.actions.loop.get_role_home_today_todos"
+
+# 8 条 Config Lint 静态阻断规则（CI 与编译入口强制执行）
+config_lint_rules:
+  - { id: lint_01_unregistered_key, action: block, rule: "出现未在 param_registry_v2.yaml 登记的参数键" }
+  - { id: lint_02_layer_violation, action: block, rule: "低优先级层尝试改写高优先级层独占参数" }
+  - { id: lint_03_same_layer_conflict, action: block, rule: "同层出现不同候选值且 merge_op 为 explicit_set，停用该项并点名冲突源" }
+  - { id: lint_04_safety_regression, action: block, rule: "安全禁列（deny）相对平台默认或上一版本发生缩减，或尝试关闭 6 项资金安全带/扩大沙盘角色越权" }
+  - { id: lint_05_dead_config, action: block, rule: "参数未声明有效 consumer 代码路径，或单个行为族进代码参数超过 5 个" }
+  - { id: lint_06_unsatisfied_requires, action: block, rule: "尝试启用某指标/原语/策略卡，但 probe/ontology inspect 能力位或书面凭据未满足" }
+  - { id: lint_07_expired_special_card, action: block, rule: "special_cards 或 strategy_cards 中存在已过 review_by_date 或缺维护人的条目" }
+  - { id: lint_08_never_guess_populated, action: block, rule: "never_guess_defaults_for 清单字段在客户未提供凭据时被填入非 null 默认值" }
+
+compiler_artifacts:
+  lock_file: "industry_kit/configs_v2/<tenant_id>/effective_config.lock.yaml"
+  lock_fields: ["key", "effective_value", "winning_layer", "source_file_and_question_id", "overridden_candidates", "signoff_owner", "config_hash"]
+  explanation_sheet: "industry_kit/configs_v2/<tenant_id>/生效参数解释单_<role>.md"
+  explanation_rule: "由编译器自动生成，禁止手改；对外严禁暴露 M/D 评级字样，只说明当前可用能力、依据数据及待补项（按补齐价值排序）。"

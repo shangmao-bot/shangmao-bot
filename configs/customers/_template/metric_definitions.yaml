@@ -1,0 +1,16 @@
+# 指标口径定义模板（与 src/shangmao/reconcile/metrics.py 的 SQL 实现一一对应）
+net_sales:
+  caliber: 净销售额（销售-退货，赠品不计，红冲负向，按业务日归属）
+  unit: cents
+gross_profit_one:
+  caliber: 毛利一 = 净销售额 - Σ(行基础量 × 单位成本)；缺成本行不计并单列披露
+  unit: cents
+gross_profit_two:
+  caliber: 毛利二 = 毛利一 + 确认补偿 − 实际垫付（已冲减成本返利不重复计入）
+  unit: cents
+ar_balance:
+  caliber: 应收余额（最近快照日）
+  unit: cents
+inventory_value:
+  caliber: 库存金额 = Σ(在库 × 单位成本)；缺成本品项单列披露
+  unit: cents

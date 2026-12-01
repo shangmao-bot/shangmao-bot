@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>手机扫码确认登录 · 商贸Bot</title>
+  <link rel="stylesheet" href="/static/auth/auth.css">
+</head>
+<body>
+  <main class="auth-shell">
+    <section class="auth-card" aria-label="手机扫码登录确认">
+      <div class="auth-brand">
+        <div class="auth-logo" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 32 32" xmlns="http://www.w3.org/2000/svg">
+            <rect x="6" y="17" width="4" height="9" rx="1.5" fill="#9bb3f7"/>
+            <rect x="14" y="12" width="4" height="14" rx="1.5" fill="#ffd76a"/>
+            <rect x="22" y="7" width="4" height="19" rx="1.5" fill="#ffffff"/>
+          </svg>
+        </div>
+        <div>
+          <h1>手机扫码快速登录</h1>
+          <p>60 秒一次性安全授权 · 核销后自动失效</p>
+        </div>
+      </div>
+
+      <div id="qr-status" class="auth-banner info">
+        请确认本次登录为您本人在公司电脑驾驶舱发起，点击下方按钮即可进入手机看板。
+      </div>
+      <div id="qr-error" class="auth-banner err hidden" role="alert"></div>
+
+      <button id="btn-qr-confirm" class="btn-submit" type="button">确认授权并进入手机看板</button>
+
+      <div class="auth-links">
+        <a href="/login?next=/m">改用账号密码登录</a>
+        <a href="/m">返回手机版</a>
+      </div>
+    </section>
+
+    <footer class="auth-footer">
+      <!--SMB_AGPL_FOOTER-->
+    </footer>
+  </main>
+
+  <script src="/static/auth/qr_login.js"></script>
+</body>
+</html>

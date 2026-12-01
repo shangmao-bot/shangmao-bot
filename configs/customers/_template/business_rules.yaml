@@ -1,0 +1,8 @@
+# 业务规则阈值模板（两级体检与降级矩阵用）
+quality:
+  top_sales_limit_cents: 1000000    # 主销品判定阈值（累计销售）
+  negative_stock_limit: 100         # 大额负库存判定（基础单位）
+reconcile:
+  diff_disclose_threshold_cents: 1  # 冻结后重算差异披露阈值
+credit:
+  default_credit_limit_cents: null  # 无账期客户留 NULL，严禁填默认额度

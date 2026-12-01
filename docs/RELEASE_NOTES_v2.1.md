@@ -1,0 +1,69 @@
+# 商贸Bot V2.1 开源自装版发布说明
+
+- **版本号**：`2.1.0`
+- **许可证**：`AGPL-3.0-only`（详见根目录 [LICENSE](../LICENSE) 与 [NOTICE](../NOTICE)）
+- **状态诚实声明**：V2.1 开源自装完整首发版全部 4 个波次（Wave 1 ~ Wave 4A，`V21-WO-01` ~ `12`）已完成开发、独立对抗安全复审、全量内仓门禁与导出公开树从零装机双门禁验证；尚未在真实客户生产现场完成蓝图 7.2 连续 7 天手工签收，不宣称“客户可交付”或“真实使用已验证”。
+
+---
+
+## Wave 1 核心变更（开源合规、安全加固与数据库纵深）
+
+1. **开源合规与公开仓 CI 绿灯（`V21-WO-01`）**
+   - 统一 `pyproject.toml`、`shangmao.__version__` 与 `uv.lock` 为 `2.1.0`，新增 `CHANGELOG.md`、`CODE_OF_CONDUCT.md`、`NOTICE`，更新 `SECURITY.md`、`CONTRIBUTING.md` 与公开 `README.md`。
+   - 四套前端工作台（`/`、`/cockpit`、`/m`、`/v2`）页脚统一提供 AGPL-3.0 源码获取链接，支持 `SMB_SOURCE_URL` 环境变量覆盖。
+   - 优化 `docker-compose.yml`（移除硬编码容器名、端口支持 `SMB_PG_PORT`）与 `deploy/pg-init/10_roles.sql`（幂等且支持动态库名与 `SMB_PG_APP_PASSWORD`），补齐 `alembic.ini` 的 `path_separator = os` 与 GitHub Actions Python 3.11/3.13 矩阵测试。
+   - 公开候选树内全量 `ruff`、`mypy`、`pytest` 与 `check_public_surface.py`（0 项需处理）验证全绿。
+
+2. **Web/API 安全、ECharts 6.1.0 升级与 AI 零外传强检（`V21-WO-02`）**
+   - 全局安全响应头（含严格 `script-src 'self'` CSP 与反代 HTTPS HSTS）、请求体上限（413）、生产默认关闭 `/openapi.json`、演示模式远端收敛、默认/弱数据库口令生产与局域网阻断、AI 对话组页 V2 `pure_on_premise_template_only` 零外传 Fail-Closed 强检、`preview-rule` Demo/CSRF/白名单/ReDoS 防护、`/d` 强制 32 字节密钥与 nonce 及防预取误消费，离线 Apache ECharts 升级至 `6.1.0` 并补全图表转义。
+
+3. **数据库纵深防线、高频复合索引与金额舍入统一（`V21-WO-03`）**
+   - 迁移 `0018`：收紧 `im_user_bindings`（新增 `corp_id` 与全局渠道唯一约束，撤销 `USING(true)` 全表读策略，改用受限 `SECURITY DEFINER` 函数 `fn_resolve_im_binding` + `.one()` 精确解析）；为 9 张高频业务表补齐 13 个 `tenant_id` 复合索引；在 `10_roles.sql` 与 `0018` 将 `smb_app` 收紧为 `NOINHERIT`（并显式关闭 PG16 `inherit_option`）。
+   - 新增 `tests/contract/test_all_tables_force_rls.py` 全表 `FORCE RLS` 自动守门测试；统一金额舍入为 `Decimal` + `ROUND_HALF_UP`（`shangmao.money.round_cents_decimal`）；修复 `0005` 降级残留，验证 `alembic downgrade base && alembic upgrade head` 完整往返无报错。
+
+---
+
+## Wave 2 核心变更（单机多账号分权后台与局域网/外网手机扫码）
+
+1. **本地多账号、强哈希、安全会话与防爆破底座（`V21-WO-04`）**
+   - 新增迁移 `0019`（`sys_users`、`sys_sessions`、`sys_qr_login_tokens`、`sys_auth_audit_logs` 全表 `FORCE RLS` 及最小化 `SECURITY DEFINER` 认证函数），并统一 `cockpit_auth.py` 与 `app.py` 认证链（支持 Session Cookie、受控只读 API Bearer Token、企微中间件、回环本机 Basic Auth 与受控 Demo 模式）。
+   - 落地 `scrypt` 加盐强哈希、IP+用户名双维度防爆破限流（429 锁定）与可信反代真实 IP 解析、Host 白名单防 DNS Rebinding 中间件，以及 `smb users` 命令行运维兜底命令（防管理员忘密锁死）。
+
+2. **开箱初始化页、登录页与管理员分权后台 UI（`V21-WO-05`）**
+   - 新增零外链 `/setup`（咨询锁防并发抢注）、`/login`（防开放重定向）及 `/cockpit` 内置「👥 账号与权限」管理抽屉，完成老板/管理员/财务/运营/供应链/业务员真实登录后权限隔离矩阵、离职停用秒踢下线与 6 次暴力破解触发 429 验证。
+
+3. **受保护局域网模式与外网手机扫码访问向导（`V21-WO-06`）**
+   - `smb serve --lan` 强制口令/密钥/混库三道安全闸门、开启 Host 白名单防 DNS Rebinding 并打印本机局域网入口；内置零外链标准离线 SVG 二维码生成器、PC 驾驶舱「📱 手机扫码」弹窗（局域网/外网 HTTPS 扫码 + 60 秒一次性免输密扫码授权码与即时撤销）、管理员后台「外网与扫码设置」（含防 SSRF 连通性自检）与《3 分钟外网穿透指南》（[remote-access-guide.md](remote-access-guide.md)）。
+
+---
+
+## Wave 3 核心变更（签名看板包热更新、核心升级工具与四套工作台统一导航）
+
+1. **签名看板包（Board Pack）真·热更新引擎（`V21-WO-07`）**
+   - 新增迁移 `0020`（`hotfix_update_sources`、`hotfix_installed_packs`、`hotfix_pack_revisions` 全表 `FORCE RLS` 及 `cockpit_custom_modules` 包来源列）。
+   - 落地 `shangmao.updater`：Ed25519 数字签名 Fail-Closed 验签（内置官方公钥 + `SMB_EXTRA_TRUSTED_PUBKEY` 企业扩展）、防 Zip Slip 与逐文件 SHA-256 核验、全量 `ModuleSpec` 通过 6 道 `compile_module_spec()` 安全门禁、免重启单事务原子热发布与按历史修订一键回滚；附带 2 个示例看板包（`expiry-slow-moving-monitor` 与 `vip-churn-alert-pack`）用于端到端权限隔离与回滚验证。
+
+2. **核心程序版本检测、一键安全升级工具与更新中心 UI（`V21-WO-08`）**
+   - 新增 `smb update check` / `smb update apply`：校验官方签名发布清单与 wheel SHA-256、升级前强制 `pg_dump` 自动落盘备份（`0600` 权限）、受控安装并跑通 `alembic upgrade head` 与 `smb doctor` 自检，任一步失败自动输出回滚恢复命令。
+   - 在 `/cockpit` 内置仅限 `boss`/`admin` 操作的「📦 看板市场与热更新」中心：红点提醒、官方/国内镜像源切换、在线检查与免重启热安装/升级、离线 `.smbpack.zip` 上传安装、一键回滚与卸载。
+
+3. **四套工作台统一顶栏导航与经营全貌体验打磨（`V21-WO-09`）**
+   - 打通 `/`、`/cockpit`、`/v2`、`/m` 四套入口的统一导航与会话展示（零外链、零内联脚本、零 DOM XSS）：桌面顶栏一键切换「经营全貌驾驶舱 / 今日要办与核验 / 原单与本体 / 权限管理 / 看板热更新」并集成登录身份徽章、手机扫码、改密与登出；手机端点击顶部身份胶囊可弹出账号与工作台切换面板。
+   - 登录与首次初始化自动识别手机 UA（直达 `/m`）与电脑 UA（直达 `/cockpit`），首页 `/` 提供醒目的一键直达经营全貌入口。
+
+---
+
+## Wave 4A 核心变更（WorkBuddy 只读 MCP 直连、三平台群早晚报与安全终审）
+
+1. **个人只读 API Token 与商贸Bot 只读 MCP 服务（`V21-WO-10`）**
+   - 新增迁移 `0021`（`sys_api_tokens` 全表 `FORCE RLS` + `fn_auth_lookup_api_token` 等受限认证函数，只存 SHA-256 摘要，仅限 `readonly` 作用域，离职停用同步秒级失效）。
+   - 新增 `src/shangmao/mcp_server/` 与 `smb mcp-serve`（支持本机零网络 `stdio` 与局域网/隧道 `streamable-http` Bearer 鉴权）：暴露 9 个确定性只读工具（`get_company_overview`、`get_weekly_trend`、`get_gross_margin_waterfall`、`get_top_products_and_customers`、`get_inventory_and_expiry_alerts`、`get_safety_floor_and_dirty_check`、`get_today_actions`、`list_and_query_custom_boards`、`get_cockpit_links`），与网页驾驶舱 100% 同口径同数字，严格执行岗位隔离与 `NULL ≠ 0` 披露。
+   - 在 `/cockpit` 集成「🤖 AI工作台」抽屉（一键生成个人密钥 + 复制 3 行 WorkBuddy/Claude/Cursor 配置 + 管理员全员密钥审计与吊销），新增《WorkBuddy 只读 MCP 直连指南》（[workbuddy-mcp-guide.md](workbuddy-mcp-guide.md)）。
+
+2. **企微 / 飞书 / 钉钉群机器人早晚报定时推送（`V21-WO-11`）**
+   - 新增迁移 `0022`（`im_webhook_subscriptions` 与 `im_webhook_delivery_logs`，全表 `FORCE RLS`）。
+   - 新增 `src/shangmao/im/webhooks.py`、`webhook_routes.py` 与调度周期 `run_im_webhook_briefs_cycle`：严格 HTTPS 官方域名白名单（`qyapi.weixin.qq.com` / `open.feishu.cn` / `open.larksuite.com` / `oapi.dingtalk.com`）+ DNS 防私网 SSRF + 禁重定向；支持飞书/钉钉加签与失败指数退避重试留痕；`sales_team` 业务群发前强制 `contains_sensitive_keys` 与敏感关键词双层扫雷；管理员后台提供「📢 群早晚报」配置与「发送一条测试日报」即时验通。
+
+3. **独立对抗安全复审与干净公开版发布包验证（`V21-WO-12`）**
+   - 完成全量代码与前端安全复审：零外部 CDN、零内联 `<script>`、零未转义 DOM XSS、零 `shell=True`/`eval`/`exec`、全业务表与新增认证/热更新/群推送表 100% 开启 `ENABLE + FORCE ROW LEVEL SECURITY`、单线性迁移链 `0001..0022` 完整升降级往返无报错、公开面严扫 `--strict-clean` 返回 `0 项需处理`。
+   - 在独立导出的无历史公开候选树内完整通过从零装机、全量自动化门禁与零到一开箱闭环演练。

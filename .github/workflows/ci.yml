@@ -1,0 +1,42 @@
+name: Community checks
+on:
+  push:
+    branches: [main, 'zcode/**']
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.11', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Scan the entire public candidate and verify UTF-8 ZIP flags
+        run: |
+          if test -f scripts/build_public_tree.py; then
+            python3 scripts/build_public_tree.py "$RUNNER_TEMP/community" --zip "$RUNNER_TEMP/community.zip" --ref HEAD
+            python3 -c '
+          import zipfile, sys
+          with zipfile.ZipFile(sys.argv[1]) as zf:
+              bad = [i.filename for i in zf.infolist() if any(ord(c) > 127 for c in i.filename) and not (i.flag_bits & 0x800)]
+              assert not bad, f"Non-UTF8 zip entries: {bad}"
+          ' "$RUNNER_TEMP/community.zip"
+            python3 scripts/check_public_surface.py --strict-clean "$RUNNER_TEMP/community"
+          else
+            python3 scripts/check_public_surface.py --strict-clean .
+          fi
+      - run: docker compose up -d --wait
+      - run: uv sync --frozen
+      - run: uv run alembic upgrade head
+      - run: uv run alembic downgrade -1 && uv run alembic upgrade head
+      - run: uv run ruff check src tests probes extract_readonly scripts
+      - run: uv run mypy src
+      - run: uv run smb connectors validate --all
+      - run: uv run pytest tests/unit tests/contract tests/e2e -q
+      - run: uv run pytest extract_readonly/tests -q

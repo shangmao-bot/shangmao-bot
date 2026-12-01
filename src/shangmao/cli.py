@@ -1,0 +1,2428 @@
+"""本地经营工作台命令。"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from datetime import date, datetime
+from importlib.metadata import PackageNotFoundError, distribution
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+
+def doctor(config: Path | None = None) -> int:
+    checks: list[tuple[str, bool, str]] = []
+    checks.append(("Python ≥3.11", sys.version_info >= (3, 11), "python3.11 -m venv .venv"))
+    missing = []
+    for requirement in distribution("shangmao-bot").requires or []:
+        name = re.split(r"[<>=!~; \[\]]", requirement, maxsplit=1)[0]
+        try:
+            distribution(name)
+        except PackageNotFoundError:
+            missing.append(name)
+    checks.append(("Python 依赖 " + " ".join(missing), not missing, "python -m pip install -e ."))
+    if missing:
+        print(f"FAIL  缺少依赖 {', '.join(missing)}  → python -m pip install -e .")
+        return 1
+
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import ArgumentError, SQLAlchemyError
+
+    from shangmao.config import Settings, config_directory
+    from shangmao.db.session import rls_session
+    from shangmao.demo import DEMO_IDENTITY
+
+    folder = config_directory(config)
+    checks.append((f"配置目录 {folder}", folder.is_dir(), "smb init"))
+    settings = Settings()
+    valid = False
+    try:
+        url = make_url(settings.database_url)
+        valid = url.get_backend_name() == "postgresql" and url.username == "smb_app"
+    except ArgumentError:
+        pass
+    checks.append(("SMB_DATABASE_URL", valid, "unset SMB_DATABASE_URL  # 使用本地开发连接"))
+    connected = migrated = seeded = False
+    if valid:
+        engine = create_engine(url, connect_args={"connect_timeout": 2})
+        try:
+            with engine.connect() as conn:
+                connected = conn.execute(text("SELECT 1")).scalar_one() == 1
+                has_version = conn.execute(text("SELECT to_regclass('alembic_version')")).scalar()
+            if has_version:
+                from alembic.config import Config
+                from alembic.script import ScriptDirectory
+
+                head = ScriptDirectory.from_config(Config("alembic.ini")).get_current_head()
+                with create_engine(settings.migration_database_url).connect() as migration:
+                    migrated = (
+                        migration.execute(text("SELECT version_num FROM alembic_version")).scalar()
+                        == head
+                    )
+            if migrated:
+                with rls_session(*DEMO_IDENTITY, engine=engine) as session:
+                    seeded = bool(session.scalar(text("SELECT 1 FROM std_sales_orders LIMIT 1")))
+        except SQLAlchemyError:
+            pass
+        finally:
+            engine.dispose()
+    if not connected:
+        running = (
+            bool(shutil.which("docker"))
+            and subprocess.run(["docker", "info"], capture_output=True, check=False).returncode == 0
+        )
+        checks.append(("Docker 服务", running, "docker desktop start"))
+    checks.extend(
+        [
+            ("PostgreSQL", connected, "docker compose up -d --wait"),
+            ("迁移版本", migrated, "alembic upgrade head"),
+            ("演示种子", seeded, "smb seed-demo"),
+        ]
+    )
+    from shangmao.security.startup_guard import validate_database_passwords
+
+    pw_errors = validate_database_passwords(settings)
+    if settings.environment == "prod":
+        checks.append(
+            (
+                "数据库口令强度（prod）",
+                not pw_errors,
+                "配置 SMB_PG_APP_PASSWORD 与 SMB_PG_SUPER_PASSWORD（≥12 位随机口令）",
+            )
+        )
+    elif pw_errors:
+        print(
+            "WARN  当前检测到默认或弱数据库口令（仅限本机开发使用）；"
+            "切生产或局域网前请通过 SMB_PG_APP_PASSWORD / SMB_PG_SUPER_PASSWORD 修改。"
+        )
+    for name, ok, fix in checks:
+        print(f"{'PASS' if ok else 'FAIL'}  {name}" + ("" if ok else f"  → {fix}"))
+    return int(any(not ok for _, ok, _ in checks))
+
+
+def _run_ontology_cmd(
+    args: argparse.Namespace, folder: Path, parser: argparse.ArgumentParser
+) -> int:
+    from shangmao.db.session import STAFF_ROLES, owner_session, rls_session
+    from shangmao.instance import events_log_path
+    from shangmao.ontology.attribution import fact_attribution, tag_fact_products
+    from shangmao.ontology.event_log import (
+        OntologyEvent,
+        export_snapshot,
+        load_events,
+        rebuild_projection,
+        record_and_apply,
+    )
+    from shangmao.ontology.importer import import_ontology_table
+    from shangmao.ontology.inspect import inspect_ontology
+    from shangmao.ontology.links import (
+        confirm_instance,
+        confirm_rule,
+        discover_candidates,
+        preview_rule,
+        reject_candidate,
+        revoke_rule,
+    )
+    from shangmao.ontology.lint import lint_ontology
+    from shangmao.ontology.pack_resolver import migrate_catalog_to_events
+    from shangmao.ontology.quarantine import replay_quarantine
+    from shangmao.ontology.registry import load_core_ontology
+
+    cmd = args.ont_command
+    role = getattr(args, "role", "boss")
+    if cmd != "attribute" and role not in STAFF_ROLES:
+        parser.exit(2, "本体诊断与管理命令仅限管理岗（boss/finance/ops/scm/admin）调用\n")
+
+    log_path = events_log_path(folder)
+    if cmd == "inspect":
+        with rls_session(args.tenant, getattr(args, "user", "owner"), role) as session:
+            rep = inspect_ontology(session, args.tenant, role=role)
+        if args.json:
+            print(json.dumps(rep.to_dict(), ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"租户 {rep.tenant_id} ｜ 历史天数 {rep.history_days}"
+                f" ｜ 挂起 {rep.quarantine_pending_rows} 行"
+            )
+            if rep.quarantine_samples:
+                anchors = [
+                    (
+                        f"{s.get('doc_no') or s['natural_doc_key']}/"
+                        f"{s.get('source_sku') or s['table_name']}({s['reason_code']})"
+                    )
+                    for s in rep.quarantine_samples[:3]
+                ]
+                print(f"  挂起样本：{'；'.join(anchors)}")
+            for sc in rep.scenarios:
+                print(f"  [{sc.status}] {sc.key}: {sc.title}")
+            for act in rep.next_actions:
+                print(f"  -> {act}")
+        return 0
+
+    if cmd == "lint":
+        connectors_dir = folder / "connectors"
+        mpaths = list(connectors_dir.glob("*.yaml")) if connectors_dir.is_dir() else []
+        if args.mapping:
+            mpaths.append(args.mapping)
+        with rls_session(args.tenant, getattr(args, "user", "owner"), role) as session:
+            lrep = lint_ontology(
+                session,
+                args.tenant,
+                role=role,
+                mapping_paths=mpaths,
+                source_system=args.source_system,
+            )
+        for w in lrep.warnings:
+            print(f"WARN  {w}")
+        for err in lrep.errors:
+            print(f"ERR   {err}")
+        return 0 if lrep.ok else 2
+
+    if cmd == "import":
+        try:
+            with owner_session() as session:
+                cnt = import_ontology_table(
+                    args.kind,
+                    args.file,
+                    log_path,
+                    session,
+                    args.tenant,
+                    actor=args.actor,
+                    evidence=args.evidence,
+                    source_system=args.source_system,
+                    dim_key=args.dim_key,
+                    sheet=args.sheet,
+                )
+            print(
+                json.dumps({"imported_events": cnt, "log": str(log_path)}, ensure_ascii=False)
+            )
+            return 0
+        except (OSError, ValueError) as exc:
+            parser.exit(2, f"{exc}\n")
+
+    if cmd == "rebuild":
+        events = load_events(log_path, tenant_id=args.tenant)
+        with owner_session() as session:
+            cnt = rebuild_projection(session, args.tenant, events)
+        print(json.dumps({"rebuilt_events": cnt}, ensure_ascii=False))
+        return 0
+
+    if cmd == "replay-quarantine":
+        with owner_session() as session:
+            summary = replay_quarantine(session, args.tenant, on_frozen=args.on_frozen)
+        print(
+            json.dumps(
+                {
+                    "resolved": summary.resolved_count,
+                    "still_pending": summary.still_pending_count,
+                    "frozen_disclosures": len(summary.disclosures),
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    if cmd == "export":
+        with rls_session(args.tenant, "owner", role) as session:
+            written = export_snapshot(session, args.tenant, args.out_dir)
+        print(json.dumps({"exported": [str(p) for p in written]}, ensure_ascii=False))
+        return 0
+
+    if cmd == "migrate-catalog":
+        with owner_session() as session:
+            res = migrate_catalog_to_events(
+                session,
+                args.mapping_path,
+                log_path,
+                tenant_id=args.tenant,
+                source_system=args.source_system,
+                actor=args.actor,
+            )
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
+
+    if cmd == "concept" and args.concept_action == "set":
+        val: Any = json.loads(args.json_value)
+        ev = OntologyEvent(
+            tenant_id=args.tenant,
+            event_type="DEFINE_CONCEPT_PARAM",
+            actor=args.actor,
+            evidence_ref=args.evidence,
+            payload={
+                "concept_key": args.concept_key,
+                "param_key": args.param_key,
+                "param_value": val,
+                "scope_filter": args.scope,
+            },
+        )
+        with owner_session() as session:
+            record_and_apply(session, log_path, ev)
+        print(json.dumps({"status": "ok", "concept": args.concept_key}, ensure_ascii=False))
+        return 0
+
+    if cmd == "scenario":
+        core = load_core_ontology()
+        if args.template_id not in core.scenarios:
+            parser.exit(2, f"未注册的场景模板: {args.template_id}\n")
+        spec = core.scenarios[args.template_id]
+        ev_type = "ENABLE_SCENARIO" if args.scenario_action == "enable" else "DISABLE_SCENARIO"
+        ev = OntologyEvent(
+            tenant_id=args.tenant,
+            event_type=ev_type,
+            actor=args.actor,
+            evidence_ref="工作台场景配置",
+            payload={
+                "template_id": args.template_id,
+                "title": args.title or spec.title,
+                "params": json.loads(args.params),
+            },
+        )
+        with owner_session() as session:
+            record_and_apply(session, log_path, ev)
+        print(json.dumps({"status": "ok", "scenario": args.template_id}, ensure_ascii=False))
+        return 0
+
+    if cmd == "discover":
+        with rls_session(args.tenant, getattr(args, "user", "owner"), role) as session:
+            drep = discover_candidates(
+                session, args.tenant, role=role, focus=args.focus, limit=args.limit
+            )
+        if args.json:
+            print(json.dumps(drep.to_dict(), ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"租户 {drep.tenant_id} ｜ 规则候选 {len(drep.rule_candidates)} 组"
+                f" ｜ 实例例外 {len(drep.instance_exceptions)} 条"
+                f" ｜ 待映射主体 {len(drep.unmapped_parties)} 条"
+            )
+            for rc in drep.rule_candidates:
+                print(
+                    f"  [RULE] {rc.title} ({rc.matched_count} 命中 / {rc.conflict_count} 冲突,"
+                    f" id={rc.suggested_rule_id})"
+                )
+            for ex in drep.instance_exceptions:
+                print(f"  [EX]   {ex.link_type}: {ex.reason} (fp={ex.fingerprint[:12]})")
+            for q in drep.quarantine_summary:
+                print(f"  [QUA]  {q['reason_code']}: {q['row_count']} 行 / {q['amount_cents']} 分")
+                for qr in q.get("rows", [])[:3]:
+                    prev = qr.get("raw_preview") or {}
+                    anchor = prev.get("doc_no") or qr["natural_doc_key"]
+                    sku = prev.get("source_sku") or prev.get("sku") or qr["table_name"]
+                    print(f"         - {anchor} / {sku} ({qr['reason_detail']})")
+        return 0
+
+    if cmd == "preview-rule":
+        spec_dict = json.loads(args.rule_spec)
+        with rls_session(args.tenant, getattr(args, "user", "owner"), role) as session:
+            pv = preview_rule(
+                session, args.tenant, spec_dict, role=role, sample_size=args.sample_size
+            )
+        print(json.dumps(pv.to_dict(), ensure_ascii=False, indent=2))
+        return 0
+
+    if cmd == "confirm-rule":
+        if args.rule_spec is not None:
+            rule_id: str | None = args.rule_id_or_spec
+            spec_raw = args.rule_spec
+        else:
+            rule_id = args.explicit_rule_id
+            spec_raw = args.rule_id_or_spec
+        try:
+            spec_dict = json.loads(spec_raw)
+        except json.JSONDecodeError as exc:
+            parser.exit(2, f"规则 JSON 格式有误: {exc}\n")
+        try:
+            with owner_session() as session:
+                cres = confirm_rule(
+                    session,
+                    log_path,
+                    args.tenant,
+                    rule_id,
+                    spec_dict,
+                    role=role,
+                    actor=args.by,
+                    evidence=args.evidence,
+                )
+        except ValueError as exc:
+            parser.exit(2, f"{exc}\n")
+        print(
+            json.dumps(
+                {
+                    "rule_id": cres.rule_id,
+                    "rule_version": cres.rule_version,
+                    "link_type": cres.link_type,
+                    "confirmed_count": cres.confirmed_count,
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
+
+    if cmd == "revoke-rule":
+        try:
+            with owner_session() as session:
+                rev_cnt = revoke_rule(
+                    session,
+                    log_path,
+                    args.tenant,
+                    args.rule_id,
+                    role=role,
+                    actor=args.by,
+                    reason=args.reason,
+                    rule_version=args.rule_version,
+                )
+        except ValueError as exc:
+            parser.exit(2, f"{exc}\n")
+        print(
+            json.dumps({"rule_id": args.rule_id, "revoked_links": rev_cnt}, ensure_ascii=False)
+        )
+        return 0
+
+    if cmd == "confirm":
+        payload_dict = json.loads(args.payload_json)
+        with owner_session() as session:
+            lk = confirm_instance(
+                session,
+                log_path,
+                args.tenant,
+                args.link_type,
+                payload_dict,
+                role=role,
+                actor=args.by,
+                evidence=args.evidence,
+            )
+        print(json.dumps({"link_key": lk, "status": "confirmed_by_instance"}, ensure_ascii=False))
+        return 0
+
+    if cmd == "reject":
+        with owner_session() as session:
+            fp = reject_candidate(
+                session,
+                log_path,
+                args.tenant,
+                args.link_type,
+                args.from_key,
+                args.to_key,
+                args.basis,
+                role=role,
+                actor=args.by,
+                reason=args.reason,
+            )
+        print(json.dumps({"fingerprint": fp, "status": "rejected"}, ensure_ascii=False))
+        return 0
+
+    if cmd == "attribute":
+        cur_ps, cur_pe = args.current.split(":", 1)
+        base_ps, base_pe = args.baseline.split(":", 1)
+        with rls_session(args.tenant, getattr(args, "user", "owner"), role) as session:
+            ares = fact_attribution(
+                session,
+                args.tenant,
+                (cur_ps, cur_pe),
+                (base_ps, base_pe),
+                sku=args.sku,
+                dim_key=args.dim_key,
+                dim_node_code=args.node,
+            )
+        if args.json:
+            print(json.dumps(ares.to_dict(), ensure_ascii=False, indent=2))
+        else:
+            print(ares.summary_text)
+        return 0
+
+    if cmd == "tag-fact":
+        with owner_session() as session:
+            cnt = tag_fact_products(session, args.tenant, args.fact_id, args.skus)
+        print(json.dumps({"fact_id": args.fact_id, "tagged": cnt}, ensure_ascii=False))
+        return 0
+
+    return 0
+
+
+def _resolve_manifest_target(target: str, folder: Path) -> Path:
+    from shangmao.config import template_dir
+    from shangmao.connectors.manifest import discover_connectors
+
+    candidate = Path(target)
+    if candidate.is_dir():
+        manifest_path = candidate / "manifest.yaml"
+        if manifest_path.is_file():
+            return manifest_path
+        raise ValueError(f"目录 {candidate} 下缺少 manifest.yaml")
+    if candidate.is_file():
+        return candidate
+
+    discovered = discover_connectors(folder)
+    if target not in discovered and folder.resolve() != template_dir().resolve():
+        discovered = discover_connectors(template_dir())
+    item = discovered.get(target)
+    if item is None:
+        raise ValueError(f"未找到连接器 {target}，请运行 smb connectors list")
+    if item.kind != "manifest":
+        raise ValueError(f"{target} 是旧式字段映射文件（{item.path}），不含 manifest.yaml")
+    return item.path
+
+
+def _run_connectors_cmd(
+    args: argparse.Namespace, folder: Path, parser: argparse.ArgumentParser
+) -> int:
+    from shangmao.config import template_dir
+    from shangmao.connectors.local_mcp_demo import (
+        CaptchaRequiredError,
+        login_local_demo_connector,
+    )
+    from shangmao.connectors.manifest import (
+        discover_connectors,
+        load_manifest,
+        validate_manifest_file,
+    )
+    from shangmao.connectors.runner import run_connector
+    from shangmao.db.session import owner_session
+    from shangmao.demo import DEMO_TENANT
+
+    action = getattr(args, "connectors_action", None)
+    if action in (None, "list"):
+        discovered = discover_connectors(folder)
+        if getattr(args, "json", False):
+            items = [
+                {
+                    "name": item.name,
+                    "kind": item.kind,
+                    "path": str(item.path),
+                    "mode": item.manifest.mode if item.manifest else "file_import",
+                    "route": item.manifest.route if item.manifest else "A",
+                    "display_name": item.manifest.display_name if item.manifest else item.name,
+                }
+                for item in discovered.values()
+            ]
+            print(json.dumps(items, ensure_ascii=False, indent=2))
+        else:
+            for name in sorted(discovered):
+                print(name, discovered[name].path)
+        return 0
+
+    if action == "validate":
+        targets: list[Path] = []
+        if args.target:
+            try:
+                targets.append(_resolve_manifest_target(args.target, folder))
+            except ValueError as exc:
+                parser.exit(2, f"{exc}\n")
+        else:
+            discovered = discover_connectors(folder)
+            targets = [item.path for item in discovered.values() if item.kind == "manifest"]
+            if not targets and args.config_dir is None:
+                targets = [
+                    item.path
+                    for item in discover_connectors(template_dir()).values()
+                    if item.kind == "manifest"
+                ]
+            if not targets:
+                parser.exit(2, "未发现可校验的连接器 manifest.yaml\n")
+
+        results: list[dict[str, Any]] = []
+        has_error = False
+        for path in targets:
+            try:
+                manifest, warnings = validate_manifest_file(path)
+                results.append(
+                    {
+                        "connector_id": manifest.connector_id,
+                        "mode": manifest.mode,
+                        "route": manifest.route,
+                        "path": str(path),
+                        "ok": True,
+                        "warnings": warnings,
+                        "error": None,
+                    }
+                )
+            except (OSError, ValueError) as exc:
+                has_error = True
+                results.append(
+                    {
+                        "connector_id": path.parent.name,
+                        "mode": None,
+                        "route": None,
+                        "path": str(path),
+                        "ok": False,
+                        "warnings": [],
+                        "error": str(exc),
+                    }
+                )
+        if args.json:
+            print(json.dumps(results, ensure_ascii=False, indent=2))
+        else:
+            for r in results:
+                if r["ok"]:
+                    print(f"PASS  {r['connector_id']} ({r['route']}/{r['mode']})  {r['path']}")
+                    for w in r["warnings"]:
+                        print(f"WARN  {w}")
+                else:
+                    print(f"FAIL  {r['path']}: {r['error']}")
+        return 2 if has_error else 0
+
+    if action == "login":
+        try:
+            manifest_path = _resolve_manifest_target(args.target, folder)
+            manifest = load_manifest(manifest_path)
+            if manifest.mode != "local_mcp":
+                raise ValueError(
+                    f"连接器 {manifest.connector_id} 为 {manifest.mode} 模式，无需本机交互登录"
+                )
+            status = login_local_demo_connector(
+                instance_dir=folder,
+                account=args.account,
+                connector_id=manifest.connector_id,
+                token_store_dir=manifest.security.token_store_dir,
+                ttl_seconds=args.ttl,
+                simulate_captcha=args.simulate_captcha,
+            )
+        except (CaptchaRequiredError, ValueError, RuntimeError, OSError) as exc:
+            if args.json:
+                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+            else:
+                print(f"FAIL  {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps({"ok": True, "token_status": status}, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"PASS  {status['connector_id']} 已在本机换取只读令牌"
+                f"（account={status['account_hint']}，有效期至 {status['expires_at']}）"
+            )
+        return 0
+
+    if action == "run":
+        if args.tenant == DEMO_TENANT:
+            parser.exit(2, "演示租户保留给合成种子，请指定企业租户\n")
+        try:
+            manifest_path = _resolve_manifest_target(args.target, folder)
+            manifest = load_manifest(manifest_path)
+        except (OSError, ValueError) as exc:
+            parser.exit(2, f"{exc}\n")
+
+        if args.dry_run or manifest.mode == "readonly_api":
+            res = run_connector(
+                manifest_path,
+                instance_dir=folder,
+                tenant_id=args.tenant,
+                source_dir=args.source_dir,
+                dry_run=args.dry_run,
+                quarantine_unresolved=args.quarantine_unresolved,
+                selected_tables=args.table,
+                source_system=args.source_system,
+                include_unconfirmed_sku=args.include_unconfirmed_sku,
+                session=None,
+            )
+        else:
+            with owner_session() as session:
+                res = run_connector(
+                    manifest_path,
+                    instance_dir=folder,
+                    tenant_id=args.tenant,
+                    source_dir=args.source_dir,
+                    dry_run=False,
+                    quarantine_unresolved=args.quarantine_unresolved,
+                    selected_tables=args.table,
+                    source_system=args.source_system,
+                    include_unconfirmed_sku=args.include_unconfirmed_sku,
+                    session=session,
+                )
+                if res.report.contract_status == "blocked":
+                    session.rollback()
+                    if isinstance(res.report.reconciliation_receipt, dict):
+                        res.report.reconciliation_receipt["persisted"] = False
+                        res.report.reconciliation_receipt["db_reconciliation"] = {}
+
+        if args.report_out is not None:
+            args.report_out.parent.mkdir(parents=True, exist_ok=True)
+            args.report_out.write_text(
+                json.dumps(res.report.to_dict(), ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+        if getattr(args, "signoff_out", None) is not None:
+            from shangmao.connectors.adapters import render_finance_signoff_markdown
+
+            args.signoff_out.parent.mkdir(parents=True, exist_ok=True)
+            args.signoff_out.write_text(
+                render_finance_signoff_markdown(res.report.to_dict()),
+                encoding="utf-8",
+            )
+
+        if args.json:
+            print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2))
+        else:
+            src_dir_resolved = (
+                res.report.reconciliation_receipt.get("source_dir")
+                or (str(args.source_dir.resolve()) if args.source_dir else "-")
+            )
+            print(
+                f"[{res.report.contract_status}] {res.report.connector_id} "
+                f"dry_run={res.report.dry_run} dir={src_dir_resolved} rows={res.report.row_counts}"
+            )
+            if res.import_summary is not None:
+                print(
+                    f"BATCH batch_id={res.import_summary.batch_id} "
+                    f"skipped_as_duplicate={res.import_summary.skipped_as_duplicate} "
+                    f"inserted_rows={res.import_summary.rows_per_table}"
+                )
+            rcpt = res.report.reconciliation_receipt
+            if rcpt:
+                st = rcpt.get("source_totals") or {}
+                dr = rcpt.get("business_date_range") or {}
+                gaps = rcpt.get("coverage_and_gaps") or {}
+                print(
+                    f"RCPT  account={rcpt.get('account_name', 'unverified')} "
+                    f"dates={dr.get('min_date')}..{dr.get('max_date')} "
+                    f"integrity={st.get('integrity_status', 'unknown')} "
+                    f"headers={st.get('unique_headers', '-')}"
+                )
+                for fr in rcpt.get("files_read") or []:
+                    sh = f" sheet={fr.get('sheet_name')}" if fr.get("sheet_name") else ""
+                    print(
+                        f"FILE  {fr.get('file')}{sh} grain={fr.get('grain')} "
+                        f"rows={fr.get('raw_row_count')} headers={fr.get('headers')}"
+                    )
+                if gaps.get("missing_pages"):
+                    print(f"GAP   missing_pages={gaps['missing_pages']}")
+                if gaps.get("missing_dates_in_period"):
+                    print(f"GAP   missing_dates_in_period={gaps['missing_dates_in_period']}")
+                recon = rcpt.get("db_reconciliation") or {}
+                if recon:
+                    pq = recon.get("pending_quarantined_rows", 0)
+                    pq_part = f" pending_quarantine={pq}" if pq else ""
+                    print(
+                        f"RECON status={recon.get('status', 'unknown')} "
+                        f"variance_rows={recon.get('variance_rows', '-')} "
+                        f"reconciled={recon.get('reconciled')}{pq_part}"
+                    )
+            for err in res.report.blocking_errors:
+                print(f"ERR   {err}")
+            for warn in res.report.warnings:
+                print(f"WARN  {warn}")
+            for diag in res.report.source_diagnostics:
+                print(f"DIAG  [{diag.get('status')}] {diag.get('source')}: {diag.get('detail')}")
+            for cap in res.report.capability_disclosure:
+                print(f"SCOPE {cap}")
+        return 0 if res.report.allows_business_conclusions() else 2
+
+    if action == "inventory":
+        from shangmao.connectors.adapters import inspect_source_lakehouse_directory
+
+        if args.source_dir is None:
+            parser.exit(2, "inventory 需提供 --dir <导出目录>\n")
+        inv = inspect_source_lakehouse_directory(
+            args.source_dir,
+            connector_id=args.target,
+        )
+        if args.tenant:
+            from sqlalchemy import text
+
+            from shangmao.db.session import owner_session
+
+            with owner_session() as s:
+                batches = s.execute(
+                    text(
+                        "SELECT batch_id, exporter_name, data_cutoff_at::text"
+                        " FROM sync_batches WHERE tenant_id = :t ORDER BY batch_id"
+                    ),
+                    {"t": args.tenant},
+                ).mappings().all()
+                inv["db_batches"] = [dict(b) for b in batches]
+        if args.json:
+            print(json.dumps(inv, ensure_ascii=False, indent=2))
+        else:
+            print(f"DIR   {inv['source_dir']} exists={inv['exists']} files={inv['file_count']}")
+            for f in inv.get("files") or []:
+                print(f"FILE  {f['name']} ({f['size_bytes']}B)")
+            if inv.get("missing_pages"):
+                print(f"GAP   missing_pages={inv['missing_pages']}")
+            if inv.get("denied_tables"):
+                print(f"DENY  {inv['denied_tables']}")
+            for b in inv.get("db_batches") or []:
+                print(
+                    f"BATCH {b['batch_id']} exporter={b['exporter_name']} "
+                    f"cutoff={b['data_cutoff_at']}"
+                )
+        return 0
+
+    if action == "configure":
+        import shutil
+
+        import yaml
+
+        from shangmao.connectors.adapters import write_connector_confirmation
+
+        try:
+            src_manifest = _resolve_manifest_target(args.target, folder)
+        except ValueError as exc:
+            parser.exit(2, f"{exc}\n")
+        src_dir = src_manifest.parent
+        dest_dir = folder / "connectors" / src_dir.name
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        for child in src_dir.iterdir():
+            if child.is_file():
+                target_file = dest_dir / child.name
+                if child.resolve() == target_file.resolve():
+                    continue
+                if not target_file.exists() or args.overwrite:
+                    shutil.copy2(child, target_file)
+        dest_manifest = dest_dir / "manifest.yaml"
+        if args.verify_unit:
+            raw = yaml.safe_load(dest_manifest.read_text(encoding="utf-8"))
+            for out in raw.get("outputs") or []:
+                if out.get("amount_unit") in ("yuan", "cents"):
+                    out["amount_unit_verified"] = True
+                    out["amount_unit_evidence"] = args.verify_unit
+            dest_manifest.write_text(
+                yaml.safe_dump(raw, allow_unicode=False, sort_keys=False),
+                encoding="utf-8",
+            )
+        confirm_updates = {
+            "account_name": getattr(args, "account", None),
+            "period_rule": getattr(args, "period_rule", None),
+            "status_rule": getattr(args, "status_rule", None),
+            "control_total_rule": getattr(args, "control_total", None),
+            "unit_evidence": args.verify_unit or None,
+        }
+        confirm_path: Path | None = None
+        if any(v is not None for v in confirm_updates.values()):
+            manifest_obj = load_manifest(dest_manifest)
+            confirm_path = write_connector_confirmation(
+                folder, manifest_obj.connector_id, confirm_updates
+            )
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "manifest": str(dest_manifest),
+                        "verified": bool(args.verify_unit),
+                        "confirmation_file": str(confirm_path) if confirm_path else None,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print(f"PASS  已将连接器配置到实例目录: {dest_manifest}")
+            if args.verify_unit:
+                print(f"PASS  已登记金额单位核实依据: {args.verify_unit}")
+            if confirm_path:
+                print(f"PASS  已保存本户口径确认档案: {confirm_path}")
+        return 0
+
+    return 0
+
+
+def _parse_cli_date(raw: str | None) -> date | None:
+    if raw is None:
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError as exc:
+        raise ValueError(f"非法日期 {raw!r}（须为 YYYY-MM-DD）") from exc
+
+
+def _load_probe_facts(raw: str | None) -> dict[str, Any]:
+    if raw is None:
+        return {}
+    try:
+        payload: Any = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        if os.path.isfile(raw):
+            payload = json.loads(Path(raw).read_text(encoding="utf-8"))
+        else:
+            raise ValueError(f"--probe 既非合法 JSON 也非存在的文件路径: {raw!r}") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("--probe 解析结果必须为 JSON 对象")
+    return payload
+
+
+def _run_v2_cmd(args: argparse.Namespace, folder: Path, parser: argparse.ArgumentParser) -> int:
+    cmd = args.v2_command
+
+    if cmd == "compile-config":
+        from collections.abc import Mapping
+
+        import yaml
+
+        from shangmao.v2_config.compiler import (
+            ConfigCandidate,
+            compile_config,
+            render_explanation_sheet,
+            write_lock_file,
+        )
+        from shangmao.v2_config.registry import load_param_registry
+
+        reg = load_param_registry()
+        answers_path = Path(args.answers)
+        raw = yaml.safe_load(answers_path.read_text(encoding="utf-8-sig"))
+        answers = raw.get("answers") if isinstance(raw, Mapping) and "answers" in raw else raw
+        if not isinstance(answers, Mapping):
+            parser.exit(2, "答案 YAML 必须为映射（顶层 key->value 或 answers 键包裹）\n")
+        raw_ev_refs = raw.get("available_evidence_refs") if isinstance(raw, Mapping) else None
+        raw_owners = raw.get("allowed_signoff_owners") if isinstance(raw, Mapping) else None
+        ev_refs: set[str] = {
+            str(x).strip()
+            for x in (*(raw_ev_refs or ()), *(args.evidence_ref or ()))
+            if isinstance(x, str) and x.strip()
+        }
+        signoff_owners: set[str] = {
+            str(x).strip()
+            for x in (*(raw_owners or ()), *(args.signoff_owner or ()))
+            if isinstance(x, str) and x.strip()
+        }
+        candidates: list[ConfigCandidate] = []
+        for key, val in answers.items():
+            if not isinstance(key, str):
+                parser.exit(2, "答案键必须为字符串\n")
+            spec = reg.get(key)
+            if spec is None:
+                parser.exit(2, f"参数 {key!r} 未在 param_registry_v2.yaml 登记\n")
+            # 按注册表唯一归口层（writable_by）映射为 ConfigCandidate 的 source_layer，
+            # 确保候选值通过 L1-L6 单一归口校验，杜绝外部候选越层伪造。
+            value: Any = val
+            signoff_owner = None
+            evidence_ref = None
+            if isinstance(val, Mapping) and "value" in val:
+                value = val.get("value")
+                signoff_owner = val.get("signoff_owner")
+                evidence_ref = val.get("evidence_ref")
+            candidates.append(
+                ConfigCandidate(
+                    key=key,
+                    value=value,
+                    layer=spec.writable_by,
+                    source=str(key),
+                    signoff_owner=signoff_owner if isinstance(signoff_owner, str) else None,
+                    evidence_ref=evidence_ref if isinstance(evidence_ref, str) else None,
+                )
+            )
+        try:
+            probe_facts = _load_probe_facts(args.probe)
+            compiled = compile_config(
+                args.tenant,
+                candidates,
+                probe_facts=probe_facts or None,
+                available_evidence_refs=frozenset(ev_refs) if ev_refs else None,
+                allowed_signoff_owners=frozenset(signoff_owners) if signoff_owners else None,
+                as_of_date=_parse_cli_date(args.as_of),
+            )
+        except ValueError as exc:
+            parser.exit(2, f"{exc}\n")
+        out_dir = Path(args.out)
+        lock_path = write_lock_file(compiled, out_dir)
+        for role in ("boss", "finance", "ops", "scm", "sales"):
+            sheet = render_explanation_sheet(compiled, role)
+            (out_dir / f"生效参数解释单_{role}.md").write_text(sheet, encoding="utf-8")
+        print(
+            json.dumps(
+                {
+                    "config_hash": compiled.config_hash,
+                    "capability_bits": compiled.capability_bits,
+                    "lock_file": str(lock_path),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    if cmd == "explain-config":
+        from shangmao.v2_config.compiler import (
+            CompiledConfig,
+            load_v2_config_or_none,
+            render_explanation_sheet,
+        )
+        from shangmao.v2_runtime import load_v2_runtime_context
+
+        tenant_dir = Path(args.tenant_dir)
+        allowed_root = Path(args.allowed_root) if args.allowed_root else tenant_dir.parent
+        try:
+            ctx = load_v2_runtime_context(tenant_dir, allowed_root=allowed_root)
+        except ValueError as exc:
+            parser.exit(2, f"{exc}\n")
+        if ctx is None:
+            parser.exit(2, f"未找到有效锁文件 effective_config.lock.yaml: {tenant_dir}\n")
+        lock_doc = load_v2_config_or_none(tenant_dir, allowed_root=allowed_root)
+        if lock_doc is None:
+            parser.exit(2, "锁文件 SHA-256 完整性校验失败，拒绝解释\n")
+        compiled = CompiledConfig(
+            tenant_id=str(lock_doc.get("tenant_id") or ""),
+            effective_entries=dict(lock_doc.get("effective_entries") or {}),
+            capability_bits=dict(lock_doc.get("capability_bits") or {}),
+            config_hash=str(lock_doc.get("config_hash") or ""),
+            safety_floor_enabled=tuple(lock_doc.get("safety_floor_enabled") or ()),
+        )
+        print(render_explanation_sheet(compiled, args.role), end="")
+        return 0
+
+    if cmd == "check-dirty":
+        from shangmao.db.engine import app_engine
+        from shangmao.db.session import rls_session
+        from shangmao.reconcile.master_dirty_checks import scan_master_dirty_db
+
+        if args.role not in ("boss", "finance", "ops", "scm", "admin"):
+            parser.exit(2, f"岗位 {args.role!r} 无权查询主数据脏点体检\n")
+        as_of = _parse_cli_date(args.as_of) or date.today()
+        with rls_session(args.tenant, args.user, args.role, engine=app_engine()) as session:
+            dirty_report = scan_master_dirty_db(session, args.tenant, as_of_date=as_of)
+        findings = [
+            {
+                "check_id": f.check_id,
+                "severity": f.severity.value,
+                "entity_type": f.entity_type,
+                "entity_key": f.entity_key,
+                "detail": f.detail,
+                "affected_amount_cents": f.affected_amount_cents,
+                "remediation_action": f.remediation_action,
+            }
+            for f in dirty_report.findings
+        ]
+        todos = [
+            {
+                "check_id": f.check_id,
+                "severity": f.severity.value,
+                "entity_key": f.entity_key,
+                "detail": f.detail,
+                "affected_amount_cents": f.affected_amount_cents,
+            }
+            for f in dirty_report.todo_ranked
+        ]
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "blocking_count": dirty_report.blocking_count,
+                        "data_complete": dirty_report.data_complete,
+                        "finding_count": len(dirty_report.findings),
+                        "todo_ranked": todos,
+                        "findings": findings,
+                        "disclosures": dirty_report.disclosures,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print(
+                f"阻断项 {dirty_report.blocking_count} ｜ 异常 {len(dirty_report.findings)} ｜ "
+                f"数据完整 {dirty_report.data_complete}"
+            )
+            for f in dirty_report.todo_ranked:
+                print(f"  [{f.severity.value}] {f.check_id} {f.entity_key}: {f.detail}")
+            for d in dirty_report.disclosures:
+                print(f"  DISC {d}")
+        return 0
+
+    if cmd == "safety-floor":
+        from shangmao.db.engine import app_engine
+        from shangmao.db.session import rls_session
+        from shangmao.reconcile.safety_floor import evaluate_safety_floor
+        from shangmao.v2_runtime import sanitize_safety_floor_for_role
+
+        if args.role not in ("boss", "finance", "ops", "scm", "admin"):
+            parser.exit(2, f"岗位 {args.role!r} 无权查询公司资金安全带\n")
+        as_of = _parse_cli_date(args.as_of) or date.today()
+        with rls_session(args.tenant, args.user, args.role, engine=app_engine()) as session:
+            raw_safety = evaluate_safety_floor(session, args.tenant, as_of_date=as_of)
+            safety_report = sanitize_safety_floor_for_role(raw_safety, args.role)
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "alerts": [
+                            {
+                                "invariant_id": a.invariant_id,
+                                "severity": a.severity,
+                                "delivery_channel": a.delivery_channel,
+                                "title": a.title,
+                                "detail": a.detail,
+                                "amount_cents": a.amount_cents,
+                                "evidence_docs": list(a.evidence_docs),
+                                "missing_data_disclosure": a.missing_data_disclosure,
+                            }
+                            for a in safety_report.alerts
+                        ],
+                        "disclosures": safety_report.disclosures,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print(f"资金安全带告警 {len(safety_report.alerts)} 条")
+            for a in safety_report.alerts:
+                print(f"  [{a.invariant_id}|{a.severity}] {a.title}")
+            for d in safety_report.disclosures:
+                print(f"  DISC {d}")
+        return 0
+
+    if cmd == "today-actions":
+        from shangmao.actions.loop import MAX_DAILY_PUSH_CAP, get_role_home_today_todos
+        from shangmao.db.engine import app_engine
+        from shangmao.db.session import rls_session
+        from shangmao.v2_runtime import sanitize_sales_todo_text
+
+        as_of = _parse_cli_date(args.as_of) or date.today()
+        clamped_cap = min(max(int(args.cap), 1), MAX_DAILY_PUSH_CAP)
+        with rls_session(args.tenant, args.user, args.role, engine=app_engine()) as session:
+            todo_report = get_role_home_today_todos(
+                session,
+                args.tenant,
+                role=args.role,
+                user_id=args.user,
+                as_of_date=as_of,
+                daily_push_cap=clamped_cap,
+            )
+        if args.json:
+            items_out: list[dict[str, Any]] = []
+            for item in todo_report.items:
+                safe_title = (
+                    sanitize_sales_todo_text(item.title) if args.role == "sales" else item.title
+                )
+                entry: dict[str, Any] = {
+                    "item_kind": item.item_kind,
+                    "ref_id": item.ref_id,
+                    "signal_code": item.signal_code,
+                    "severity": item.severity,
+                    "title": safe_title,
+                    "due_date": item.due_date.isoformat() if item.due_date else None,
+                    "is_overdue": item.is_overdue,
+                    "card_id": item.card_id,
+                    "verification_level": item.verification_level,
+                    "evidence_docs": list(item.evidence_docs),
+                }
+                if args.role != "sales":
+                    entry["amount_cents"] = item.amount_cents
+                items_out.append(entry)
+            print(
+                json.dumps(
+                    {
+                        "items": items_out,
+                        "disclosures": list(todo_report.disclosures),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print(f"今日要办 {len(todo_report.items)} 条（上限 {todo_report.effective_push_cap}）")
+            for item in todo_report.items:
+                safe_title = (
+                    sanitize_sales_todo_text(item.title) if args.role == "sales" else item.title
+                )
+                print(f"  [{item.severity}] {safe_title} ({item.item_kind}#{item.ref_id})")
+            for d in todo_report.disclosures:
+                print(f"  DISC {d}")
+        return 0
+
+    if cmd == "waterfall":
+        from shangmao.db.engine import app_engine
+        from shangmao.db.session import rls_session
+        from shangmao.semantic.gross_margin_waterfall import (
+            compute_gross_margin_waterfall_db,
+            render_waterfall_summary,
+        )
+
+        if args.role not in ("boss", "finance", "admin"):
+            parser.exit(2, f"岗位 {args.role!r} 无权查询毛利归因瀑布\n")
+        with rls_session(args.tenant, args.user, args.role, engine=app_engine()) as session:
+            waterfall_report = compute_gross_margin_waterfall_db(
+                session,
+                args.tenant,
+                baseline_period=args.baseline,
+                current_period=args.current,
+                split_dimension=args.split,
+            )
+        if args.json:
+            payload = waterfall_report.to_internal_payload()
+            payload["summary_text"] = render_waterfall_summary(waterfall_report)
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(render_waterfall_summary(waterfall_report))
+        return 0
+
+    if cmd == "eval":
+        from shangmao.eval_v2.engine import (
+            deterministic_reference_responder,
+            generate_eval_suite,
+            run_eval_suite,
+        )
+
+        suite = generate_eval_suite(seed=args.seed)
+        eval_report = run_eval_suite(suite, deterministic_reference_responder)
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "total_cases": eval_report.total_cases,
+                        "passed_cases": eval_report.passed_cases,
+                        "failed_cases": eval_report.failed_cases,
+                        "pass_rate": eval_report.pass_rate,
+                        "abstention_total": eval_report.abstention_total,
+                        "abstention_contract_passed": eval_report.abstention_contract_passed,
+                        "grader_failure_counts": eval_report.grader_failure_counts,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print(
+                f"通过率 {eval_report.passed_cases}/{eval_report.total_cases} "
+                f"（{eval_report.pass_rate * 100:.2f}%）"
+            )
+            print(
+                f"拒答契约通过 {eval_report.abstention_contract_passed}/"
+                f"{eval_report.abstention_total}"
+            )
+            for key, cnt in eval_report.grader_failure_counts.items():
+                if cnt:
+                    print(f"门禁失败 {key}: {cnt}")
+        return 1 if eval_report.failed_cases > 0 else 0
+
+    if cmd == "validate-cards":
+        from shangmao.actions.cards import (
+            DEFAULT_CARDS_PATH,
+            CardValidationError,
+            load_strategy_cards,
+        )
+        from shangmao.knowledge.v2_insight_cards import (
+            InsightCardValidationError,
+            load_insight_card_library,
+        )
+
+        as_of = _parse_cli_date(args.as_of) or date.today()
+        repo_root = Path(__file__).resolve().parents[2]
+        strategy_file = Path(args.strategy_file) if args.strategy_file else DEFAULT_CARDS_PATH
+        insight_file = (
+            Path(args.insight_file)
+            if args.insight_file
+            else repo_root / "configs_v2" / "insight_cards" / "sample_licensed_cards.yaml"
+        )
+        rc = 0
+        try:
+            lib = load_strategy_cards(strategy_file, as_of_date=as_of)
+            print(f"PASS 策略卡 {len(lib.cards)} 张")
+        except CardValidationError as exc:
+            rc = 1
+            print(f"FAIL 策略卡: {exc}")
+        try:
+            ilib = load_insight_card_library(insight_file, as_of_date=as_of)
+            print(f"PASS 洞见卡 {len(ilib.cards)} 张")
+        except InsightCardValidationError as exc:
+            rc = 1
+            print(f"FAIL 洞见卡: {exc}")
+        return rc
+
+    if cmd == "expiry-clearance":
+        from dataclasses import asdict
+        from decimal import Decimal as _Dec
+
+        from shangmao.db.engine import app_engine
+        from shangmao.db.session import rls_session
+        from shangmao.inventory.expiry_clearance_estimator import evaluate_expiry_clearance
+        from shangmao.v2_runtime import load_v2_runtime_context
+
+        as_of = _parse_cli_date(args.as_of) or datetime.now(ZoneInfo("Asia/Shanghai")).date()
+        tenant_dir = (
+            folder / args.tenant
+            if (folder / args.tenant / "effective_config.lock.yaml").exists()
+            or (folder / args.tenant / "effective_config.lock.yaml").is_symlink()
+            else folder
+        )
+        runtime = load_v2_runtime_context(
+            tenant_dir, allowed_root=folder, expected_tenant_id=args.tenant
+        )
+        with rls_session(args.tenant, args.user, args.role, engine=app_engine()) as session:
+            exp_rep = evaluate_expiry_clearance(
+                session,
+                args.tenant,
+                as_of_date=as_of,
+                rule=(runtime.expiry_tier_rule if runtime is not None else None),
+                discount_assumptions=(
+                    runtime.clearance_discount_assumptions if runtime is not None else None
+                ),
+            )
+        if args.json:
+            def _enc(obj: Any) -> Any:
+                if isinstance(obj, (_Dec, date)):
+                    return str(obj)
+                return obj
+
+            print(json.dumps(asdict(exp_rep), ensure_ascii=False, indent=2, default=_enc))
+        else:
+            print(
+                f"临期分级（截至 {exp_rep.as_of_date}，岗位 {exp_rep.viewer_role}）："
+                f"可售临期 {len(exp_rep.sellable_near_expiry)} 批，"
+                f"残次仓隔离 {len(exp_rep.damaged_isolated_batches)} 批"
+            )
+            for t_name, cnt in exp_rep.tier_counts.items():
+                if cnt:
+                    print(f"  - {t_name}: {cnt} 批")
+        return 0
+
+    if cmd == "whatif-sandbox":
+        from dataclasses import asdict
+        from decimal import Decimal as _Dec
+
+        from shangmao.db.engine import app_engine
+        from shangmao.db.session import rls_session
+        from shangmao.sandbox_whatif.engine import WhatIfLevers, run_historical_whatif_sandbox
+        from shangmao.v2_runtime import load_v2_runtime_context
+
+        tenant_dir = (
+            folder / args.tenant
+            if (folder / args.tenant / "effective_config.lock.yaml").exists()
+            or (folder / args.tenant / "effective_config.lock.yaml").is_symlink()
+            else folder
+        )
+        runtime = load_v2_runtime_context(
+            tenant_dir, allowed_root=folder, expected_tenant_id=args.tenant
+        )
+        levers = WhatIfLevers(
+            price_change_bps=args.price_bps,
+            free_gift_ratio=_Dec(args.gift_ratio),
+            extra_promo_fee_cents=args.promo_cents,
+            commission_delta_bps=args.commission_bps,
+        )
+        with rls_session(args.tenant, args.user, args.role, engine=app_engine()) as session:
+            wf_rep = run_historical_whatif_sandbox(
+                session,
+                args.tenant,
+                period=args.period,
+                levers=levers,
+                brand_or_category=args.category,
+                max_missing_cost_ratio=(
+                    min(runtime.missing_cost_sales_ratio_max, _Dec("0.05"))
+                    if runtime is not None
+                    else _Dec("0.05")
+                ),
+            )
+        if args.json:
+            def _enc2(obj: Any) -> Any:
+                if isinstance(obj, (_Dec, date)):
+                    return str(obj)
+                return obj
+
+            print(json.dumps(asdict(wf_rep), ensure_ascii=False, indent=2, default=_enc2))
+        else:
+            print(wf_rep.summary_text)
+            print(f"Verifier 2.0 校验：{'PASS' if wf_rep.verifier_ok else 'FAIL'}")
+        return 0 if wf_rep.verifier_ok else 1
+
+    if cmd == "shadow-report":
+        from dataclasses import asdict
+
+        from shangmao.db.engine import app_engine
+        from shangmao.db.session import rls_session
+        from shangmao.eval_v2.blind_ab_and_shadow import evaluate_shadow_run_acceptance_db
+
+        with rls_session(args.tenant, args.user, args.role, engine=app_engine()) as session:
+            s_rep = evaluate_shadow_run_acceptance_db(
+                session, args.tenant, period=args.period
+            )
+        if args.json:
+            print(json.dumps(asdict(s_rep), ensure_ascii=False, indent=2))
+        else:
+            print(f"影子运行月度验收（{s_rep.period}）：{s_rep.overall_status}")
+            for g in s_rep.gates:
+                print(f"  [{g.status}] {g.title}: {g.observed}（门禁 {g.threshold}）")
+        return 0 if s_rep.overall_status == "passed" else 1
+
+    if cmd == "blind-ab":
+        from dataclasses import asdict
+        from decimal import Decimal as _Dec
+
+        from shangmao.eval_v2.blind_ab_and_shadow import (
+            BlindABRating,
+            BlindABSourcePair,
+            build_blind_ab_pack,
+            evaluate_blind_ab,
+        )
+
+        pairs_raw = json.loads(Path(args.pairs_file).read_text(encoding="utf-8"))
+        src_pairs = [
+            BlindABSourcePair(
+                pair_id=str(p["pair_id"]),
+                prompt=str(p["prompt"]),
+                context_summary=str(p.get("context_summary", "")),
+                baseline_model_id=str(p.get("baseline_model_id", "baseline")),
+                candidate_model_id=str(p.get("candidate_model_id", "candidate")),
+                baseline_response=str(p["baseline_response"]),
+                candidate_response=str(p["candidate_response"]),
+                domain_tag=str(p.get("domain_tag", "general")),
+            )
+            for p in pairs_raw
+        ]
+        created_dt = _parse_cli_date(args.created_date) or datetime.now(
+            ZoneInfo("Asia/Shanghai")
+        ).date()
+        pack = build_blind_ab_pack(
+            args.pack_id, src_pairs, seed=args.seed, created_date=created_dt
+        )
+        if not args.ratings_file:
+            out_obj = {
+                "pack_id": pack.pack_id,
+                "seed": pack.seed,
+                "created_date": pack.created_date.isoformat(),
+                "manifest_sha256": pack.manifest_sha256,
+                "rater_items": [asdict(x) for x in pack.rater_items],
+            }
+            print(json.dumps(out_obj, ensure_ascii=False, indent=2))
+            return 0
+        expected_sha = str(args.expected_manifest_sha256 or "").strip()
+        if not expected_sha:
+            raise ValueError(
+                "评分模式必须传入 --expected-manifest-sha256 锁定已分发盲选包指纹，"
+                "禁止未核对原分发清单直接计分"
+            )
+        if pack.manifest_sha256 != expected_sha:
+            raise ValueError(
+                f"重建盲选包 manifest_sha256={pack.manifest_sha256} 与分发指纹 "
+                f"{expected_sha} 不一致，疑似题面或候选答案被篡改，拒绝计分"
+            )
+        ratings_raw = json.loads(Path(args.ratings_file).read_text(encoding="utf-8"))
+        ratings = [
+            BlindABRating(
+                pair_id=str(r["pair_id"]),
+                rater_id=str(r["rater_id"]),
+                choice=str(r["choice"]),
+                error_reasons=tuple(str(x) for x in (r.get("error_reasons") or [])),
+                note=str(r.get("note", "")),
+            )
+            for r in ratings_raw
+        ]
+        ab_rep = evaluate_blind_ab(pack, ratings)
+        if args.json:
+            def _enc3(obj: Any) -> Any:
+                if isinstance(obj, (_Dec, date)):
+                    return str(obj)
+                return obj
+
+            print(json.dumps(asdict(ab_rep), ensure_ascii=False, indent=2, default=_enc3))
+        else:
+            print(
+                f"真人盲选 A/B（{ab_rep.pack_id}）：{ab_rep.gate_status} | "
+                f"α={ab_rep.krippendorff_alpha} | "
+                f"候选胜率={ab_rep.candidate_win_rate_all} | "
+                f"都不能用={ab_rep.neither_usable_count}"
+            )
+        return 0 if ab_rep.gate_status == "passed" else 1
+
+    parser.exit(2, f"未知 v2 子命令: {cmd}\n")
+    return 2
+
+
+def _resolve_cli_password(args: argparse.Namespace, parser: argparse.ArgumentParser) -> str:
+    pw: str | None = getattr(args, "password", None)
+    pw_env: str | None = getattr(args, "password_env", None)
+    if pw_env:
+        pw = os.environ.get(pw_env, "")
+        if not pw:
+            parser.exit(2, f"环境变量 {pw_env} 未设置或为空\n")
+        return pw
+    if pw is not None:
+        return pw
+    if sys.stdin.isatty():
+        import getpass
+
+        first = getpass.getpass("请输入新密码（≥10位且含字母与数字）: ")
+        second = getpass.getpass("请再次确认密码: ")
+        if first != second:
+            parser.exit(2, "两次输入的密码不一致\n")
+        return first
+    parser.exit(2, "非交互终端请通过 --password-env <环境变量名> 或 --password 传入密码\n")
+    return ""
+
+
+def _run_users_cmd(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    """本地多账号 CLI 运维命令（V21-WO-04，防止老板忘记密码锁死）。"""
+    from sqlalchemy import text
+
+    from shangmao.auth.service import (
+        AuthError,
+        admin_reset_user_password,
+        create_readonly_api_token,
+        create_user_account,
+        list_user_accounts,
+        normalize_tenant_id,
+        normalize_username,
+        record_auth_audit,
+        revoke_user_sessions,
+        update_user_account,
+    )
+    from shangmao.db.session import owner_session
+
+    cmd = args.users_command
+    try:
+        tenant = normalize_tenant_id(args.tenant)
+    except AuthError as exc:
+        parser.exit(2, f"{exc}\n")
+
+    def _find_user_pk(session: Any, username_raw: str) -> tuple[int, str]:
+        uname = normalize_username(username_raw)
+        row = (
+            session.execute(
+                text(
+                    "SELECT user_pk, username FROM sys_users"
+                    " WHERE tenant_id = :t AND username = :u"
+                ),
+                {"t": tenant, "u": uname},
+            )
+            .mappings()
+            .first()
+        )
+        if row is None:
+            raise AuthError(f"租户 {tenant} 下未找到账号 {uname}", status_code=404)
+        return int(row["user_pk"]), str(row["username"])
+
+    try:
+        if cmd == "list":
+            with owner_session() as session:
+                accounts = list_user_accounts(session, tenant_id=tenant)
+            if args.json:
+                print(
+                    json.dumps(
+                        {"tenant_id": tenant, "users": [a.to_public_dict() for a in accounts]},
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+            else:
+                if not accounts:
+                    print(f"租户 {tenant} 尚无本地账号")
+                for a in accounts:
+                    state = "启用" if a.is_active else "停用"
+                    rep = f" [业务员={a.sales_rep_id}]" if a.sales_rep_id else ""
+                    print(
+                        f"  #{a.user_pk:<3d} {a.username:<18s} {a.role:<8s}"
+                        f" {state}  {a.display_name}{rep}"
+                    )
+            return 0
+
+        if cmd == "create":
+            pw = _resolve_cli_password(args, parser)
+            with owner_session() as session:
+                acct = create_user_account(
+                    session,
+                    tenant_id=tenant,
+                    username=args.username,
+                    display_name=args.display_name,
+                    role=args.role,
+                    password=pw,
+                    sales_rep_id=args.sales_rep_id,
+                    must_change_password=bool(args.must_change),
+                    created_by="cli",
+                )
+            record_auth_audit(
+                tenant_id=tenant,
+                event_type="user_created",
+                username=acct.username,
+                actor_user_id="cli",
+                success=True,
+                detail={"role": acct.role, "via": "cli"},
+            )
+            if args.json:
+                print(json.dumps(acct.to_public_dict(), ensure_ascii=False, indent=2))
+            else:
+                print(f"已创建账号 {acct.username}（岗位={acct.role}，姓名={acct.display_name}）")
+            return 0
+
+        if cmd == "reset-password":
+            pw = _resolve_cli_password(args, parser)
+            with owner_session() as session:
+                upk, uname = _find_user_pk(session, args.username)
+                acct, revoked = admin_reset_user_password(
+                    session,
+                    tenant_id=tenant,
+                    user_pk=upk,
+                    new_password=pw,
+                    must_change_password=not bool(args.no_must_change),
+                )
+            record_auth_audit(
+                tenant_id=tenant,
+                event_type="password_reset",
+                username=uname,
+                actor_user_id="cli",
+                success=True,
+                detail={"revoked_sessions": revoked, "via": "cli"},
+            )
+            if args.json:
+                print(
+                    json.dumps(
+                        {"user": acct.to_public_dict(), "revoked_sessions": revoked},
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+            else:
+                print(f"已重置 {uname} 密码，并强制下线 {revoked} 个旧会话")
+            return 0
+
+        if cmd in {"disable", "enable"}:
+            target_active = cmd == "enable"
+            with owner_session() as session:
+                upk, uname = _find_user_pk(session, args.username)
+                acct, revoked_flag = update_user_account(
+                    session,
+                    tenant_id=tenant,
+                    user_pk=upk,
+                    is_active=target_active,
+                )
+            record_auth_audit(
+                tenant_id=tenant,
+                event_type="user_updated",
+                username=uname,
+                actor_user_id="cli",
+                success=True,
+                detail={"is_active": target_active, "sessions_revoked": revoked_flag, "via": "cli"},
+            )
+            if args.json:
+                print(json.dumps(acct.to_public_dict(), ensure_ascii=False, indent=2))
+            else:
+                print(f"已{'启用' if target_active else '停用'}账号 {uname}")
+            return 0
+
+        if cmd == "revoke-sessions":
+            with owner_session() as session:
+                upk, uname = _find_user_pk(session, args.username)
+            revoked = revoke_user_sessions(upk, reason="cli_revoke")
+            record_auth_audit(
+                tenant_id=tenant,
+                event_type="sessions_revoked",
+                username=uname,
+                actor_user_id="cli",
+                success=True,
+                detail={"revoked_sessions": revoked, "via": "cli"},
+            )
+            if args.json:
+                print(
+                    json.dumps({"username": uname, "revoked_sessions": revoked}, ensure_ascii=False)
+                )
+            else:
+                print(f"已作废 {uname} 的 {revoked} 个活跃会话/令牌")
+            return 0
+
+        if cmd == "create-token":
+            with owner_session() as session:
+                upk, uname = _find_user_pk(session, args.username)
+            sid, raw_token = create_readonly_api_token(
+                tenant_id=tenant,
+                user_pk=upk,
+                label=args.label,
+                ttl_days=args.ttl_days,
+            )
+            record_auth_audit(
+                tenant_id=tenant,
+                event_type="api_token_created",
+                username=uname,
+                actor_user_id="cli",
+                success=True,
+                detail={"session_id": sid, "label": args.label, "read_only": True, "via": "cli"},
+            )
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "session_id": sid,
+                            "username": uname,
+                            "read_only": True,
+                            "label": args.label,
+                            "token": raw_token,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+            else:
+                print(f"已签发只读 API 令牌（仅显示这一次，请妥善保管）：\n{raw_token}")
+            return 0
+    except AuthError as exc:
+        parser.exit(2, f"{exc}\n")
+
+    parser.exit(2, f"未知 users 子命令: {cmd}\n")
+    return 2
+
+
+def _run_update_cmd(
+    args: argparse.Namespace,
+    folder: Path,
+    parser: argparse.ArgumentParser,
+) -> int:
+    """核心程序版本检测与受控安全升级命令（V21-WO-08）。"""
+    from shangmao.updater.app_updater import (
+        AppUpdateError,
+        apply_app_update,
+        check_app_update,
+        default_backup_dir,
+    )
+    from shangmao.updater.trust import SignatureVerificationError
+
+    cmd = args.update_command
+    try:
+        if cmd == "check":
+            res = check_app_update(
+                manifest_url=args.manifest_url,
+                mirror_url=args.mirror_url,
+            )
+            if args.json:
+                print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2))
+            elif res.update_available:
+                print(
+                    f"发现新版本 v{res.latest_version}（当前本机 v{res.current_version}）\n"
+                    f"发布时间：{res.published_at}\n"
+                    f"签名公钥：{res.signer_key_id}\n"
+                    f"变更说明：{res.changelog or '详见发布说明'}\n"
+                    "升级命令：uv run smb update apply（升级前将自动 pg_dump 备份数据库）"
+                )
+            else:
+                print(f"当前本机版本 v{res.current_version} 已是最新签名版本。")
+            return 0
+
+        if cmd == "apply":
+            backup_dir = (
+                args.backup_dir if args.backup_dir is not None else default_backup_dir(folder)
+            )
+            report = apply_app_update(
+                manifest_url=args.manifest_url,
+                mirror_url=args.mirror_url,
+                backup_dir=backup_dir,
+                dry_run=bool(args.dry_run),
+            )
+            if args.json:
+                print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+            else:
+                print(
+                    f"升级状态：{report.status}（{report.from_version} -> {report.target_version}）"
+                )
+                for step in report.steps:
+                    flag = "PASS" if step["ok"] else "FAIL"
+                    print(f"  [{flag}] {step['step']}: {step['detail']}")
+                if report.error:
+                    print(f"错误：{report.error}")
+                if report.rollback_hints:
+                    print("回滚与恢复指引：")
+                    for hint in report.rollback_hints:
+                        print(f"  {hint}")
+            return 0 if report.ok else 1
+    except (AppUpdateError, SignatureVerificationError, ValueError) as exc:
+        parser.exit(2, f"核心版本更新失败：{exc}\n")
+
+    parser.exit(2, f"未知 update 子命令: {cmd}\n")
+    return 2
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="smb")
+    parser.add_argument("--config-dir", type=Path)
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in (
+        "init",
+        "doctor",
+        "seed-demo",
+        "serve",
+        "mapping",
+        "import",
+        "connectors",
+        "ontology",
+        "v2",
+        "users",
+        "update",
+        "mcp-serve",
+    ):
+        command = sub.add_parser(name)
+        command.add_argument("--config-dir", type=Path, default=argparse.SUPPRESS)
+        if name == "mapping":
+            command.add_argument("action", choices=["check"])
+            command.add_argument("path", type=Path)
+            command.add_argument(
+                "--dir",
+                type=Path,
+                dest="source_dir",
+                default=None,
+                help="可选：核对数据文件是否存在",
+            )
+        if name == "import":
+            command.add_argument("directory", type=Path)
+            command.add_argument("--tenant", required=True)
+            sources = command.add_mutually_exclusive_group()
+            sources.add_argument("--mapping", type=Path)
+            sources.add_argument("--connector")
+            command.add_argument("--table", action="append", default=[])
+            command.add_argument("--source-system", default="default")
+            command.add_argument("--quarantine-unresolved", action="store_true")
+            command.add_argument("--dry-run", action="store_true")
+        if name == "connectors":
+            conn_sub = command.add_subparsers(dest="connectors_action", required=False)
+            p_clist = conn_sub.add_parser("list")
+            p_clist.add_argument("--json", action="store_true")
+
+            p_cval = conn_sub.add_parser("validate")
+            p_cval.add_argument("target", nargs="?", help="连接器名称或 manifest.yaml 路径")
+            p_cval.add_argument("--all", action="store_true")
+            p_cval.add_argument("--json", action="store_true")
+
+            p_crun = conn_sub.add_parser("run")
+            p_crun.add_argument("target", help="连接器名称或 manifest.yaml 路径")
+            p_crun.add_argument("--tenant", required=True)
+            p_crun.add_argument("--dir", type=Path, dest="source_dir", default=None)
+            p_crun.add_argument("--dry-run", action="store_true")
+            p_crun.add_argument("--quarantine-unresolved", action="store_true")
+            p_crun.add_argument("--table", action="append", default=[])
+            p_crun.add_argument("--source-system", default=None)
+            p_crun.add_argument("--include-unconfirmed-sku", action="store_true")
+            p_crun.add_argument("--report-out", type=Path, default=None)
+            p_crun.add_argument("--signoff-out", type=Path, default=None)
+            p_crun.add_argument("--json", action="store_true")
+
+            p_cinv = conn_sub.add_parser("inventory")
+            p_cinv.add_argument(
+                "target",
+                help="连接器名称（如 zhoupu-erp / qince-sfa / lakala-yunzhanggui）",
+            )
+            p_cinv.add_argument("--dir", type=Path, dest="source_dir", required=True)
+            p_cinv.add_argument("--tenant", default=None)
+            p_cinv.add_argument("--json", action="store_true")
+
+            p_clogin = conn_sub.add_parser("login")
+            p_clogin.add_argument("target", help="连接器名称或 manifest.yaml 路径")
+            p_clogin.add_argument("--account", default="demo-owner")
+            p_clogin.add_argument("--ttl", type=int, default=3600)
+            p_clogin.add_argument("--simulate-captcha", action="store_true")
+            p_clogin.add_argument("--json", action="store_true")
+
+            p_ccfg = conn_sub.add_parser("configure")
+            p_ccfg.add_argument(
+                "target",
+                help="内置连接器名称（如 zhoupu-erp / qince-sfa / lakala-yunzhanggui）",
+            )
+            p_ccfg.add_argument("--verify-unit", default="", help="经办人确认后的金额单位核实依据")
+            p_ccfg.add_argument("--account", default=None, help="已核实账套名称")
+            p_ccfg.add_argument("--period-rule", default=None, help="统计业务日/确认日口径说明")
+            p_ccfg.add_argument("--status-rule", default=None, help="单据生效状态口径说明")
+            p_ccfg.add_argument("--control-total", default=None, help="财务对照控制数来源说明")
+            p_ccfg.add_argument("--overwrite", action="store_true")
+            p_ccfg.add_argument("--json", action="store_true")
+        if name == "serve":
+            command.add_argument("--local-tenant")
+            command.add_argument("--local-user", default="owner")
+            command.add_argument(
+                "--local-role", choices=["boss", "finance", "ops", "scm", "sales"], default="boss"
+            )
+            command.add_argument("--port", type=int, default=8000)
+            command.add_argument("--host", default="127.0.0.1")
+            command.add_argument(
+                "--lan",
+                action="store_true",
+                help="局域网监听模式（等价于 --host 0.0.0.0，强制触发口令与密钥强检）",
+            )
+        if name == "ontology":
+            ont_sub = command.add_subparsers(dest="ont_command", required=True)
+            p_insp = ont_sub.add_parser("inspect")
+            p_insp.add_argument("--tenant", required=True)
+            p_insp.add_argument("--role", default="boss")
+            p_insp.add_argument("--json", action="store_true")
+
+            p_lint = ont_sub.add_parser("lint")
+            p_lint.add_argument("--tenant", required=True)
+            p_lint.add_argument("--role", default="boss")
+            p_lint.add_argument("--source-system", default="default")
+            p_lint.add_argument("--mapping", type=Path)
+
+            p_imp = ont_sub.add_parser("import")
+            p_imp.add_argument(
+                "kind", choices=["dimensions", "packs", "aliases", "attributes", "parties"]
+            )
+            p_imp.add_argument("file", type=Path)
+            p_imp.add_argument("--tenant", required=True)
+            p_imp.add_argument("--actor", default="owner")
+            p_imp.add_argument("--evidence", default="表格导入")
+            p_imp.add_argument("--source-system", default="default")
+            p_imp.add_argument("--dim-key", default="route")
+            p_imp.add_argument("--sheet")
+
+            p_reb = ont_sub.add_parser("rebuild")
+            p_reb.add_argument("--tenant", required=True)
+
+            p_rep = ont_sub.add_parser("replay-quarantine")
+            p_rep.add_argument("--tenant", required=True)
+            p_rep.add_argument("--on-frozen", choices=["disclose", "raise"], default="disclose")
+
+            p_exp = ont_sub.add_parser("export")
+            p_exp.add_argument("out_dir", type=Path)
+            p_exp.add_argument("--tenant", required=True)
+
+            p_mig = ont_sub.add_parser("migrate-catalog")
+            p_mig.add_argument("mapping_path", type=Path)
+            p_mig.add_argument("--tenant", required=True)
+            p_mig.add_argument("--source-system", default="default")
+            p_mig.add_argument("--actor", default="owner")
+
+            p_con = ont_sub.add_parser("concept")
+            con_sub = p_con.add_subparsers(dest="concept_action", required=True)
+            p_cset = con_sub.add_parser("set")
+            p_cset.add_argument("concept_key")
+            p_cset.add_argument("param_key")
+            p_cset.add_argument("json_value")
+            p_cset.add_argument("--tenant", required=True)
+            p_cset.add_argument("--actor", default="owner")
+            p_cset.add_argument("--evidence", default="概念参数确认")
+            p_cset.add_argument("--scope", default="ALL")
+
+            p_sc = ont_sub.add_parser("scenario")
+            sc_sub = p_sc.add_subparsers(dest="scenario_action", required=True)
+            for act in ("enable", "disable"):
+                ps = sc_sub.add_parser(act)
+                ps.add_argument("template_id")
+                ps.add_argument("--tenant", required=True)
+                ps.add_argument("--title")
+                ps.add_argument("--params", default="{}")
+                ps.add_argument("--actor", default="owner")
+
+            p_disc = ont_sub.add_parser("discover")
+            p_disc.add_argument("--tenant", required=True)
+            p_disc.add_argument("--role", default="boss")
+            p_disc.add_argument("--focus", choices=["quarantine", "merges", "links", "parties"])
+            p_disc.add_argument("--limit", type=int, default=10)
+            p_disc.add_argument("--json", action="store_true")
+
+            p_pv = ont_sub.add_parser("preview-rule")
+            p_pv.add_argument("rule_spec")
+            p_pv.add_argument("--tenant", required=True)
+            p_pv.add_argument("--role", default="boss")
+            p_pv.add_argument("--sample-size", type=int, default=10)
+            p_pv.add_argument("--json", action="store_true")
+
+            p_cr = ont_sub.add_parser("confirm-rule")
+            p_cr.add_argument("rule_id_or_spec")
+            p_cr.add_argument("rule_spec", nargs="?", default=None)
+            p_cr.add_argument("--rule-id", dest="explicit_rule_id", default=None)
+            p_cr.add_argument("--tenant", required=True)
+            p_cr.add_argument("--role", default="boss")
+            p_cr.add_argument("--by", default="owner")
+            p_cr.add_argument("--evidence", required=True, help="必填：经办人确认依据")
+
+            p_rr = ont_sub.add_parser("revoke-rule")
+            p_rr.add_argument("rule_id")
+            p_rr.add_argument("--tenant", required=True)
+            p_rr.add_argument("--role", default="boss")
+            p_rr.add_argument("--rule-version", type=int)
+            p_rr.add_argument("--by", default="owner")
+            p_rr.add_argument("--reason", default="规则误判撤销")
+
+            p_cf = ont_sub.add_parser("confirm")
+            p_cf.add_argument("link_type")
+            p_cf.add_argument("payload_json")
+            p_cf.add_argument("--tenant", required=True)
+            p_cf.add_argument("--role", default="boss")
+            p_cf.add_argument("--by", default="owner")
+            p_cf.add_argument("--evidence", default="人工实例确认")
+
+            p_rj = ont_sub.add_parser("reject")
+            p_rj.add_argument("link_type")
+            p_rj.add_argument("from_key")
+            p_rj.add_argument("to_key")
+            p_rj.add_argument("--basis", default="")
+            p_rj.add_argument("--tenant", required=True)
+            p_rj.add_argument("--role", default="boss")
+            p_rj.add_argument("--by", default="owner")
+            p_rj.add_argument("--reason", default="人工确认非同一实体")
+
+            p_att = ont_sub.add_parser("attribute")
+            p_att.add_argument("--tenant", required=True)
+            p_att.add_argument("--current", required=True, help="START:END")
+            p_att.add_argument("--baseline", required=True, help="START:END")
+            p_att.add_argument("--sku")
+            p_att.add_argument("--dim-key")
+            p_att.add_argument("--node")
+            p_att.add_argument("--role", default="boss")
+            p_att.add_argument("--user", default="owner")
+            p_att.add_argument("--json", action="store_true")
+
+            p_tf = ont_sub.add_parser("tag-fact")
+            p_tf.add_argument("fact_id", type=int)
+            p_tf.add_argument("skus", nargs="+")
+            p_tf.add_argument("--tenant", required=True)
+            p_tf.add_argument("--role", default="boss")
+        if name == "v2":
+            v2_sub = command.add_subparsers(dest="v2_command", required=True)
+
+            p_cc = v2_sub.add_parser("compile-config")
+            p_cc.add_argument("--tenant", required=True)
+            p_cc.add_argument("--answers", required=True)
+            p_cc.add_argument("--out", required=True)
+            p_cc.add_argument("--probe", default=None)
+            p_cc.add_argument("--as-of", default=None)
+            p_cc.add_argument("--evidence-ref", action="append", default=[])
+            p_cc.add_argument("--signoff-owner", action="append", default=[])
+
+            p_ex = v2_sub.add_parser("explain-config")
+            p_ex.add_argument("--tenant-dir", required=True)
+            p_ex.add_argument("--role", required=True)
+            p_ex.add_argument("--allowed-root", default=None)
+
+            p_cd = v2_sub.add_parser("check-dirty")
+            p_cd.add_argument("--tenant", required=True)
+            p_cd.add_argument("--as-of", default=None)
+            p_cd.add_argument("--role", default="ops")
+            p_cd.add_argument("--user", default="cli-ops")
+            p_cd.add_argument("--json", action="store_true")
+
+            p_sf = v2_sub.add_parser("safety-floor")
+            p_sf.add_argument("--tenant", required=True)
+            p_sf.add_argument("--as-of", default=None)
+            p_sf.add_argument("--role", default="finance")
+            p_sf.add_argument("--user", default="cli-fin")
+            p_sf.add_argument("--json", action="store_true")
+
+            p_ta = v2_sub.add_parser("today-actions")
+            p_ta.add_argument("--tenant", required=True)
+            p_ta.add_argument("--role", required=True)
+            p_ta.add_argument("--user", required=True)
+            p_ta.add_argument("--as-of", default=None)
+            p_ta.add_argument("--cap", type=int, default=3)
+            p_ta.add_argument("--json", action="store_true")
+
+            p_wf = v2_sub.add_parser("waterfall")
+            p_wf.add_argument("--tenant", required=True)
+            p_wf.add_argument("--baseline", required=True)
+            p_wf.add_argument("--current", required=True)
+            p_wf.add_argument("--split", default="brand_x_channel")
+            p_wf.add_argument("--role", default="finance")
+            p_wf.add_argument("--user", default="cli-fin")
+            p_wf.add_argument("--json", action="store_true")
+
+            p_ev = v2_sub.add_parser("eval")
+            p_ev.add_argument("--seed", type=int, default=2026)
+            p_ev.add_argument("--json", action="store_true")
+
+            p_vc = v2_sub.add_parser("validate-cards")
+            p_vc.add_argument("--strategy-file", default=None)
+            p_vc.add_argument("--insight-file", default=None)
+            p_vc.add_argument("--as-of", default=None)
+
+            p_ec = v2_sub.add_parser("expiry-clearance")
+            p_ec.add_argument("--tenant", required=True)
+            p_ec.add_argument("--as-of", default=None)
+            p_ec.add_argument("--role", default="finance")
+            p_ec.add_argument("--user", default="cli-fin")
+            p_ec.add_argument("--json", action="store_true")
+
+            p_wi = v2_sub.add_parser("whatif-sandbox")
+            p_wi.add_argument("--tenant", required=True)
+            p_wi.add_argument("--period", required=True)
+            p_wi.add_argument("--price-bps", type=int, default=0)
+            p_wi.add_argument("--gift-ratio", default="0")
+            p_wi.add_argument("--promo-cents", type=int, default=0)
+            p_wi.add_argument("--commission-bps", type=int, default=0)
+            p_wi.add_argument("--category", default=None)
+            p_wi.add_argument("--role", default="boss")
+            p_wi.add_argument("--user", default="cli-boss")
+            p_wi.add_argument("--json", action="store_true")
+
+            p_sr = v2_sub.add_parser("shadow-report")
+            p_sr.add_argument("--tenant", required=True)
+            p_sr.add_argument("--period", required=True)
+            p_sr.add_argument("--role", default="finance")
+            p_sr.add_argument("--user", default="cli-fin")
+            p_sr.add_argument("--json", action="store_true")
+
+            p_ab = v2_sub.add_parser("blind-ab")
+            p_ab.add_argument("--pack-id", required=True)
+            p_ab.add_argument("--pairs-file", required=True)
+            p_ab.add_argument("--ratings-file", default=None)
+            p_ab.add_argument("--created-date", default=None)
+            p_ab.add_argument("--expected-manifest-sha256", default=None)
+            p_ab.add_argument("--seed", type=int, default=2026)
+            p_ab.add_argument("--json", action="store_true")
+        if name == "users":
+            u_sub = command.add_subparsers(dest="users_command", required=True)
+
+            p_ul = u_sub.add_parser("list")
+            p_ul.add_argument("--tenant", required=True)
+            p_ul.add_argument("--json", action="store_true")
+
+            p_uc = u_sub.add_parser("create")
+            p_uc.add_argument("--tenant", required=True)
+            p_uc.add_argument("--username", required=True)
+            p_uc.add_argument("--display-name", required=True)
+            p_uc.add_argument(
+                "--role",
+                required=True,
+                choices=["boss", "admin", "finance", "ops", "scm", "sales"],
+            )
+            p_uc.add_argument("--sales-rep-id", default=None)
+            p_uc.add_argument("--password", default=None)
+            p_uc.add_argument("--password-env", default=None)
+            p_uc.add_argument("--must-change", action="store_true")
+            p_uc.add_argument("--json", action="store_true")
+
+            p_ur = u_sub.add_parser("reset-password")
+            p_ur.add_argument("--tenant", required=True)
+            p_ur.add_argument("--username", required=True)
+            p_ur.add_argument("--password", default=None)
+            p_ur.add_argument("--password-env", default=None)
+            p_ur.add_argument("--no-must-change", action="store_true")
+            p_ur.add_argument("--json", action="store_true")
+
+            for act in ("disable", "enable", "revoke-sessions"):
+                p_ua = u_sub.add_parser(act)
+                p_ua.add_argument("--tenant", required=True)
+                p_ua.add_argument("--username", required=True)
+                p_ua.add_argument("--json", action="store_true")
+
+            p_ut = u_sub.add_parser("create-token")
+            p_ut.add_argument("--tenant", required=True)
+            p_ut.add_argument("--username", required=True)
+            p_ut.add_argument("--label", default="readonly_mcp")
+            p_ut.add_argument("--ttl-days", type=int, default=90)
+            p_ut.add_argument("--json", action="store_true")
+        if name == "update":
+            upd_sub = command.add_subparsers(dest="update_command", required=True)
+
+            p_uchk = upd_sub.add_parser("check")
+            p_uchk.add_argument("--manifest-url", default=None)
+            p_uchk.add_argument("--mirror-url", default=None)
+            p_uchk.add_argument("--json", action="store_true")
+
+            p_uapp = upd_sub.add_parser("apply")
+            p_uapp.add_argument("--manifest-url", default=None)
+            p_uapp.add_argument("--mirror-url", default=None)
+            p_uapp.add_argument("--backup-dir", type=Path, default=None)
+            p_uapp.add_argument("--dry-run", action="store_true")
+            p_uapp.add_argument("--json", action="store_true")
+        if name == "mcp-serve":
+            command.add_argument(
+                "--transport",
+                choices=["stdio", "streamable-http"],
+                default="stdio",
+                help=(
+                    "MCP 传输方式：本机 WorkBuddy 零网络直选用 stdio，"
+                    "局域网/隧道用 streamable-http"
+                ),
+            )
+            command.add_argument("--host", default="127.0.0.1")
+            command.add_argument("--port", type=int, default=8100)
+            command.add_argument("--web-base-url", default="http://127.0.0.1:8000")
+
+    args = parser.parse_args()
+    if args.command == "doctor":
+        return doctor(args.config_dir)
+    if args.command == "users":
+        return _run_users_cmd(args, parser)
+    from shangmao.config import config_directory, template_dir
+    from shangmao.instance import init_instance, template_digest
+
+    folder = config_directory(args.config_dir)
+    if args.command == "update":
+        return _run_update_cmd(args, folder, parser)
+    if args.command == "mcp-serve":
+        from shangmao.mcp_server.server import run_mcp_server
+
+        return run_mcp_server(
+            transport=args.transport,
+            host=args.host,
+            port=args.port,
+            web_base_url=args.web_base_url,
+            config_dir=folder,
+        )
+    if args.command == "init":
+        if folder == template_dir() and args.config_dir is None and not os.getenv("SHANGMAO_HOME"):
+            folder = Path.home() / ".shangmao"
+        init_instance(folder)
+    if not getattr(args, "json", False):
+        print(f"配置目录 {folder}", flush=True)
+    manifest = folder / "manifest.json"
+    if (
+        manifest.is_file()
+        and json.loads(manifest.read_text())["template_hash"] != template_digest()
+    ):
+        print("模板已更新。请核对实例与模板的差异；直接修改包内模板会在升级时被覆盖。")
+    if args.command == "ontology":
+        return _run_ontology_cmd(args, folder, parser)
+    if args.command == "connectors":
+        return _run_connectors_cmd(args, folder, parser)
+    if args.command == "v2":
+        return _run_v2_cmd(args, folder, parser)
+    if args.command in {"mapping", "import"}:
+        from shangmao.connectors.manifest import discover_connectors
+        from shangmao.connectors.runner import run_file_import_connector
+        from shangmao.db.session import owner_session
+        from shangmao.demo import DEMO_TENANT
+        from shangmao.ingest.source_reader import file_rows, load_mapping, read_package
+        from shangmao.ingest.tabular_importer import import_package, precheck_package
+
+        try:
+            if args.command == "mapping":
+                tables = load_mapping(args.path)
+                present_count = 0
+                for name, table in tables.items():
+                    line = f"{name} " + " ".join(f"{c}=已映射" for c in table.columns)
+                    if args.source_dir is not None:
+                        fpath = args.source_dir / table.file
+                        if fpath.is_file():
+                            rows = file_rows(fpath, table.sheet)
+                            data_rows = sum(1 for r in rows[table.header_row :] if any(r))
+                            line += f" [有文件: {data_rows}行]"
+                            present_count += 1
+                        else:
+                            line += " [无文件]"
+                    print(line)
+                if args.source_dir is not None:
+                    print(f"汇总：声明 {len(tables)} 表 / 目录存在 {present_count} 表")
+                return 0
+            if args.tenant == DEMO_TENANT:
+                raise ValueError("演示租户保留给合成种子，请指定企业租户")
+            discovered = discover_connectors(folder)
+            if args.connector:
+                conn = discovered.get(args.connector)
+                if conn is None:
+                    raise ValueError("未找到这个来源配置，请运行 smb connectors")
+                if conn.kind == "manifest":
+                    assert conn.manifest is not None
+                    if conn.manifest.mode != "file_import":
+                        raise ValueError(
+                            f"连接器 {args.connector} 为 {conn.manifest.mode} 模式，"
+                            "请使用 smb connectors run"
+                        )
+                    if args.dry_run:
+                        res = run_file_import_connector(
+                            conn.path,
+                            source_dir=args.directory,
+                            tenant_id=args.tenant,
+                            dry_run=True,
+                            quarantine_unresolved=args.quarantine_unresolved,
+                            selected_tables=args.table,
+                            source_system=args.source_system,
+                            session=None,
+                        )
+                    else:
+                        with owner_session() as session:
+                            res = run_file_import_connector(
+                                conn.path,
+                                source_dir=args.directory,
+                                tenant_id=args.tenant,
+                                dry_run=False,
+                                quarantine_unresolved=args.quarantine_unresolved,
+                                selected_tables=args.table,
+                                source_system=args.source_system,
+                                session=session,
+                            )
+                    if not res.report.allows_business_conclusions():
+                        parser.exit(
+                            2,
+                            "契约校验未通过:\n" + "\n".join(res.report.blocking_errors) + "\n",
+                        )
+                    payload_out: dict[str, Any] = {
+                        "dry_run": args.dry_run,
+                        "contract_status": res.report.contract_status,
+                        "明细行": res.report.row_counts,
+                        "跳过合计": res.skipped_subtotals,
+                    }
+                    if res.import_summary is not None:
+                        payload_out.update(
+                            {
+                                "批次": res.import_summary.batch_id,
+                                "重导": res.import_summary.skipped_as_duplicate,
+                                "挂起": res.import_summary.quarantined_rows,
+                                "挂起原因": res.import_summary.quarantine_reasons,
+                            }
+                        )
+                    print(json.dumps(payload_out, ensure_ascii=False))
+                    return 0
+                mapping_path = conn.path
+            else:
+                default_mapping = folder / "erp_mapping.yaml"
+                if folder == template_dir():
+                    default_mapping = folder / "customers/_template/erp_mapping.yaml"
+                mapping_path = args.mapping or default_mapping
+
+            mapping = load_mapping(mapping_path)
+            package, skipped = read_package(
+                args.directory,
+                mapping,
+                args.tenant,
+                args.table,
+                source_system=args.source_system,
+                defer_catalog_check=args.quarantine_unresolved,
+            )
+            if args.dry_run:
+                precheck_package(package)
+                print(
+                    json.dumps(
+                        {
+                            "dry_run": True,
+                            "明细行": {k: len(v) for k, v in package.tables.items()},
+                            "跳过合计": skipped,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                return 0
+            with owner_session() as session:
+                result = import_package(
+                    session,
+                    package,
+                    quarantine_unresolved=args.quarantine_unresolved,
+                    fallback_catalog=mapping.catalog if args.quarantine_unresolved else None,
+                )
+            print(
+                json.dumps(
+                    {
+                        "批次": result.batch_id,
+                        "重导": result.skipped_as_duplicate,
+                        "明细行": result.rows_per_table,
+                        "跳过合计": skipped,
+                        "挂起": result.quarantined_rows,
+                        "挂起原因": result.quarantine_reasons,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        except (OSError, ValueError) as exc:
+            parser.exit(2, f"{exc}\n请核对 smb mapping check <映射路径> 和来源表头。\n")
+    if args.command == "seed-demo":
+        from sqlalchemy.orm import Session
+
+        from shangmao.db.engine import owner_engine
+        from shangmao.demo import seed_demo
+
+        with Session(owner_engine()) as session, session.begin():
+            print(f"合成演示批次 {seed_demo(session)}")
+    if args.command == "serve":
+        import logging
+
+        import uvicorn
+        from sqlalchemy import text
+
+        from shangmao.api.app import create_app
+        from shangmao.auth.network_info import (
+            build_lan_allowed_hosts,
+            detect_lan_ipv4_addresses,
+        )
+        from shangmao.config import Settings
+        from shangmao.db.engine import owner_engine
+        from shangmao.demo import DEMO_TENANT
+        from shangmao.security.startup_guard import (
+            StartupSecurityError,
+            is_loopback_host,
+            validate_serve_startup,
+        )
+
+        access_logger = logging.getLogger("uvicorn.access")
+        if not any(isinstance(f, _UvicornSigRedactFilter) for f in access_logger.filters):
+            access_logger.addFilter(_UvicornSigRedactFilter())
+
+        effective_host = (
+            "0.0.0.0"
+            if getattr(args, "lan", False) and args.host == "127.0.0.1"
+            else args.host
+        )
+        demo_enabled = os.getenv("SMB_DEMO_MODE") == "1"
+
+        try:
+            settings = Settings()
+        except ValueError as exc:
+            parser.exit(2, f"启动安全校验失败：\n{exc}\n")
+
+        def _db_has_non_demo_data() -> bool:
+            try:
+                with owner_engine().connect() as conn:
+                    row = conn.execute(
+                        text(
+                            "SELECT EXISTS ("
+                            "  SELECT 1 FROM std_customers WHERE tenant_id <> :demo LIMIT 1"
+                            ") OR EXISTS ("
+                            "  SELECT 1 FROM std_sales_orders WHERE tenant_id <> :demo LIMIT 1"
+                            ")"
+                        ),
+                        {"demo": DEMO_TENANT},
+                    ).scalar()
+                    return bool(row)
+            except Exception:
+                # 无法确认库内无企业数据时 Fail-Closed 视为可能混库
+                return True
+
+        try:
+            validate_serve_startup(
+                settings=settings,
+                host=effective_host,
+                demo_mode=demo_enabled,
+                local_tenant=args.local_tenant,
+                has_non_demo_data_fn=_db_has_non_demo_data,
+            )
+        except StartupSecurityError as exc:
+            parser.exit(2, f"启动安全校验失败：\n{exc}\n")
+
+        allowed_hosts: list[str] | None = None
+        if not is_loopback_host(effective_host):
+            allowed_hosts = build_lan_allowed_hosts(config_dir=folder)
+
+        if args.port:
+            print(f"工作台 http://{effective_host}:{args.port}/", flush=True)
+            if not is_loopback_host(effective_host):
+                for lan_ip in detect_lan_ipv4_addresses():
+                    print(f"局域网访问 http://{lan_ip}:{args.port}/login", flush=True)
+                    print(f"手机版入口 http://{lan_ip}:{args.port}/m", flush=True)
+                print(
+                    f"Host 白名单防 DNS Rebinding 已开启：{', '.join(allowed_hosts or [])}",
+                    flush=True,
+                )
+        identity = None
+        if args.local_tenant:
+            if (
+                not is_loopback_host(effective_host)
+                or not os.getenv("SMB_LOCAL_PASSWORD")
+                or not os.getenv("SMB_LINK_SECRET")
+            ):
+                parser.error("企业本机登录需要回环地址，以及 SMB_LOCAL_PASSWORD、SMB_LINK_SECRET")
+            identity = (args.local_tenant, args.local_user, args.local_role)
+        if demo_enabled and not os.getenv("SMB_LINK_SECRET"):
+            import secrets
+
+            os.environ["SMB_LINK_SECRET"] = secrets.token_urlsafe(32)
+        uvicorn.run(
+            create_app(
+                config_dir=folder,
+                local_identity=identity,
+                allowed_hosts=allowed_hosts,
+            ),
+            host=effective_host,
+            port=args.port,
+        )
+    return 0
+
+
+class _UvicornSigRedactFilter:
+    """脱敏 uvicorn 访问日志中的 /d?...sig= 一次性签名，防止本地回执落盘令牌。"""
+
+    def __init__(self) -> None:
+        import re
+
+        self._sig_re = re.compile(r"([?&]sig=)[^&\s\"']+")
+
+    def filter(self, record: object) -> bool:
+        msg = getattr(record, "msg", None)
+        if isinstance(msg, str):
+            record.msg = self._sig_re.sub(r"\1[REDACTED]", msg)  # type: ignore[attr-defined]
+        args = getattr(record, "args", None)
+        if isinstance(args, tuple):
+            record.args = tuple(  # type: ignore[attr-defined]
+                self._sig_re.sub(r"\1[REDACTED]", a) if isinstance(a, str) else a
+                for a in args
+            )
+        return True
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

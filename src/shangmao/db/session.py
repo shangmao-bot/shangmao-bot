@@ -1,0 +1,139 @@
+"""带行级安全上下文的会话。
+
+所有业务取数必须经由 rls_session：它在同一个事务里写入四个会话参数，
+PostgreSQL 的行级安全策略据此过滤，会话结束时自动失效。
+
+    app.tenant_id  租户
+    app.user_id    提问人的外部用户标识（企微 UserId 等）
+    app.role       业务角色：boss / finance / ops / scm / admin / sales
+    role           库内组角色：smb_staff（可见全部列）或 smb_sales（按列授权）
+
+身份只来自服务端已认证的绑定关系，绝不取自用户输入或模型输出。
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+
+from sqlalchemy import Engine, text
+from sqlalchemy.orm import Session
+
+from shangmao.db.engine import app_engine, owner_engine
+
+STAFF_ROLES = ("boss", "finance", "ops", "scm", "admin")
+SALES_ROLE = "sales"
+DB_ROLE_STAFF = "smb_staff"
+DB_ROLE_SALES = "smb_sales"
+
+# 身份标识：Unicode 字母/数字/下划线/点/冒号/@/连字符。
+# 真实业务员是中文名，值一律走绑定参数，这里只拦空白、引号与注入符号。
+_IDENTIFIER = re.compile(r"^[\w.:@-]{1,64}$", re.UNICODE)
+
+_SET_APP_CONTEXT = text(
+    "SELECT set_config('app.tenant_id', :tenant_id, true),"
+    " set_config('app.user_id', :user_id, true),"
+    " set_config('app.role', :role, true)"
+)
+_SET_DB_ROLE = text("SELECT set_config('role', :db_role, true)")
+
+
+def db_role_for(role: str) -> str:
+    """业务角色映射到库内组角色。未知角色直接拒绝，不放行。"""
+    if role in STAFF_ROLES:
+        return DB_ROLE_STAFF
+    if role == SALES_ROLE:
+        return DB_ROLE_SALES
+    raise ValueError(f"未知业务角色: {role!r}")
+
+
+def _check_identifier(value: str, name: str) -> str:
+    if not _IDENTIFIER.fullmatch(value):
+        raise ValueError(f"{name} 含非法字符")
+    return value
+
+
+@contextmanager
+def rls_session(
+    tenant_id: str,
+    user_id: str,
+    role: str,
+    *,
+    engine: Engine | None = None,
+    read_only: bool = False,
+    statement_timeout_ms: int | None = None,
+    idle_in_transaction_timeout_ms: int | None = None,
+) -> Iterator[Session]:
+    """打开一个带行级安全上下文的会话。正常退出时提交，异常时回滚。"""
+    _check_identifier(tenant_id, "tenant_id")
+    _check_identifier(user_id, "user_id")
+    db_role = db_role_for(role)
+    session = Session(engine if engine is not None else app_engine())
+    try:
+        if read_only:
+            session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+        if statement_timeout_ms is not None and statement_timeout_ms > 0:
+            session.execute(
+                text("SELECT set_config('statement_timeout', :ms, true)"),
+                {"ms": f"{int(statement_timeout_ms)}ms"},
+            )
+        idle_ms = (
+            idle_in_transaction_timeout_ms
+            if idle_in_transaction_timeout_ms is not None
+            else (15_000 if read_only else None)
+        )
+        if idle_ms is not None and idle_ms > 0:
+            session.execute(
+                text("SELECT set_config('idle_in_transaction_session_timeout', :ms, true)"),
+                {"ms": f"{int(idle_ms)}ms"},
+            )
+        session.execute(
+            _SET_APP_CONTEXT, {"tenant_id": tenant_id, "user_id": user_id, "role": role}
+        )
+        session.execute(text("SELECT set_config('jit', 'off', true)"))
+        session.execute(_SET_DB_ROLE, {"db_role": db_role})
+        # 参数是事务内的，必须确认库内身份确实切换成功，否则后面的取数不可信。
+        if session.scalar(text("SELECT current_user")) != db_role:
+            raise RuntimeError(f"库内角色切换失败，期望 {db_role}")
+        yield session
+        session.commit()
+    except BaseException:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
+@contextmanager
+def system_session(*, engine: Engine | None = None) -> Iterator[Session]:
+    """系统级上下文：仅用于身份绑定解析等无租户中立表。
+
+    业务数据一律走 rls_session；这里只设库内角色，不设租户。
+    """
+    session = Session(engine if engine is not None else app_engine())
+    try:
+        session.execute(_SET_DB_ROLE, {"db_role": DB_ROLE_STAFF})
+        if session.scalar(text("SELECT current_user")) != DB_ROLE_STAFF:
+            raise RuntimeError("库内角色切换失败")
+        yield session
+        session.commit()
+    except BaseException:
+        session.rollback()
+        raise
+    finally:
+        session.close()
+
+
+@contextmanager
+def owner_session(*, engine: Engine | None = None) -> Iterator[Session]:
+    """表所有者会话，不受行级安全约束。只用于迁移、对账修复和测试造数。"""
+    session = Session(engine if engine is not None else owner_engine())
+    try:
+        yield session
+        session.commit()
+    except BaseException:
+        session.rollback()
+        raise
+    finally:
+        session.close()

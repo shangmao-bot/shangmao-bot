@@ -1,0 +1,654 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "商贸Bot 系统总体架构与安全红线",
+    "locale": "zh-CN",
+    "output": "docs/architecture/00-system-architecture.html",
+    "quality_profile": "showcase",
+    "repository": {
+      "url": "https://github.com/shangmao-bot/shangmao-bot.git",
+      "revision": "541c01d98849ee8186700ccb490f00e66e3f3f9a",
+      "link_mode": "local-only"
+    },
+    "views": [
+      {
+        "id": "deterministic_base",
+        "label": "确定性底座与隔离",
+        "focus": [
+          "extract_readonly",
+          "ingest",
+          "reconcile",
+          "postgres_rls"
+        ],
+        "note": "只读导出物理隔离，标准包 Fail-Closed 入库与两道 SQL 对账均不经模型计算。"
+      },
+      {
+        "id": "thin_assistants",
+        "label": "六大薄壳助理与 RLS",
+        "focus": [
+          "postgres_rls",
+          "semantic",
+          "sales",
+          "finance",
+          "roles",
+          "orchestrator",
+          "knowledge"
+        ],
+        "note": "全部助理强制经 rls_session 读写，按 smb_staff/smb_sales 隔离片区并遮蔽成本列。"
+      },
+      {
+        "id": "egress_safety",
+        "label": "防幻觉与出网闸门",
+        "focus": [
+          "semantic",
+          "llm_gateway",
+          "egress_guard",
+          "im_workbench",
+          "telemetry"
+        ],
+        "note": "裸数字校验不通过即回落确定性模板，出网经字段掩码与一次性签名短链控制。"
+      }
+    ]
+  },
+  "layout": {
+    "mode": "auto"
+  },
+  "components": [
+    {
+      "id": "extract_readonly",
+      "type": "external",
+      "label": "只读导出进程",
+      "sublabel": "extract_readonly/ 白名单GET",
+      "tag": "物理隔离",
+      "href": "01-erp-reconcile-flow.html",
+      "explanation": "独立只读导出进程，src/ 与 tests/ 禁止导入。WhitelistGuard 硬拦截非 GET 方法与新增/修改/审核等写关键词，凭据仅从环境变量读取且默认 dry-run 不触碰生产系统。",
+      "sources": [
+        {
+          "path": "extract_readonly/whitelist.py",
+          "line": 58,
+          "end_line": 80,
+          "label": "只读白名单拦截"
+        },
+        {
+          "path": "extract_readonly/exporter.py",
+          "line": 47,
+          "end_line": 86,
+          "label": "只读导出执行器"
+        }
+      ],
+      "pos": [
+        148,
+        48
+      ]
+    },
+    {
+      "id": "ingest",
+      "type": "backend",
+      "label": "标准包导入 ingest",
+      "sublabel": "Fail-Closed / batch_hash幂等",
+      "tag": "下钻数据流",
+      "href": "01-erp-reconcile-flow.html",
+      "explanation": "将离线快照或表格映射为 StandardPackage，先做必需列与枚举合约校验，再预解析全部金额与数量（遇 NaN/±Infinity 整包拒收），按 batch_hash 幂等写入 raw_documents 与 std_*，并做 30 天回补差异检测。",
+      "sources": [
+        {
+          "path": "src/shangmao/ingest/standard_package.py",
+          "line": 57,
+          "end_line": 83,
+          "label": "标准包契约"
+        },
+        {
+          "path": "src/shangmao/ingest/tabular_importer.py",
+          "line": 124,
+          "end_line": 182,
+          "label": "Fail-Closed导入"
+        },
+        {
+          "path": "src/shangmao/ingest/source_reader.py",
+          "line": 149,
+          "end_line": 241,
+          "label": "表格映射读取"
+        }
+      ],
+      "pos": [
+        145,
+        218
+      ]
+    },
+    {
+      "id": "reconcile",
+      "type": "backend",
+      "label": "对账与体检 reconcile",
+      "sublabel": "两道对账 / 两级体检 / 冻结",
+      "tag": "下钻数据流",
+      "href": "01-erp-reconcile-flow.html",
+      "explanation": "确定性 SQL 聚合引擎：第一道对账要求净销售额/库存金额/应收余额与报表分毫不差，第二道对账按单号穿透至 raw_documents 与 sync_batches；两级体检区分 blocking 暂停与 tolerable 隔离；冻结指标跨月重算必写差异披露。",
+      "sources": [
+        {
+          "path": "src/shangmao/reconcile/reconcile.py",
+          "line": 48,
+          "end_line": 116,
+          "label": "两道对账"
+        },
+        {
+          "path": "src/shangmao/reconcile/quality.py",
+          "line": 30,
+          "end_line": 90,
+          "label": "两级数据体检"
+        },
+        {
+          "path": "src/shangmao/reconcile/freeze.py",
+          "line": 24,
+          "end_line": 133,
+          "label": "冻结与差异披露"
+        }
+      ],
+      "pos": [
+        996,
+        218
+      ]
+    },
+    {
+      "id": "postgres_rls",
+      "type": "database",
+      "label": "PostgreSQL 16",
+      "sublabel": "FORCE RLS / 角色列级授权",
+      "tag": "下钻库表ERD",
+      "href": "02-core-schema.erd.html?from=00-system-architecture.html",
+      "explanation": "应用统一以 NOBYPASSRLS 的 smb_app 连接，在事务内经 rls_session 注入 app.tenant_id/app.user_id/app.role 并切换组角色：职员走 smb_staff 全列可见，业务员走 smb_sales 经 std_assignments 限片区且在列级遮蔽 unit_cost_cents 等成本列。",
+      "sources": [
+        {
+          "path": "deploy/pg-init/10_roles.sql",
+          "line": 8,
+          "end_line": 25,
+          "label": "库内角色分工"
+        },
+        {
+          "path": "src/shangmao/db/session.py",
+          "line": 42,
+          "end_line": 85,
+          "label": "RLS事务会话"
+        },
+        {
+          "path": "migrations/versions/0002_rls_and_egress.py",
+          "line": 41,
+          "end_line": 116,
+          "label": "FORCE RLS与列授权"
+        }
+      ],
+      "pos": [
+        520,
+        218
+      ]
+    },
+    {
+      "id": "semantic",
+      "type": "backend",
+      "label": "语义查数 semantic",
+      "sublabel": "白名单模板 / 实体消歧",
+      "explanation": "关闭自由 SQL，模型只能选定 REGISTRY 参数化模板并传绑定变量；口语店名经精确/别名/pg_trgm 相似度消歧，候选接近时返回 Ambiguous 强制反问不猜店。",
+      "sources": [
+        {
+          "path": "src/shangmao/semantic/registry.py",
+          "line": 43,
+          "end_line": 200,
+          "label": "白名单查询注册表"
+        },
+        {
+          "path": "src/shangmao/semantic/entity_resolver.py",
+          "line": 41,
+          "end_line": 101,
+          "label": "口语实体消歧"
+        },
+        {
+          "path": "src/shangmao/semantic/answer.py",
+          "line": 42,
+          "end_line": 70,
+          "label": "受控问答总装"
+        }
+      ],
+      "pos": [
+        48,
+        440
+      ]
+    },
+    {
+      "id": "sales",
+      "type": "backend",
+      "label": "销售助理 sales",
+      "sublabel": "双层早会 / 品类加权降级",
+      "explanation": "基于确定性净销售额构建片区环比与晚间小结，线索评分受可售闸门与防单分项退化护栏约束：可售为 0 直接排除，有效分项少于 2 项时单列降级披露且不混排。",
+      "sources": [
+        {
+          "path": "src/shangmao/sales/briefing.py",
+          "line": 42,
+          "end_line": 96,
+          "label": "早会与晚间小结"
+        },
+        {
+          "path": "src/shangmao/sales/category_scoring.py",
+          "line": 49,
+          "end_line": 91,
+          "label": "品类加权护栏"
+        }
+      ],
+      "pos": [
+        1043,
+        440
+      ]
+    },
+    {
+      "id": "finance",
+      "type": "backend",
+      "label": "财务助理 finance",
+      "sublabel": "净额台账 / 漏跟 / 口径对齐",
+      "explanation": "维护五金额字段费用台账并确定性计算毛利二（毛利一 + 确认补偿 − 实际垫付，已冲减成本仅披露防重计）；自动检测到期未收与缺件漏跟，口径变更须经双方确认才生效。",
+      "sources": [
+        {
+          "path": "src/shangmao/finance/fee_ledger.py",
+          "line": 14,
+          "end_line": 71,
+          "label": "净额费用台账"
+        },
+        {
+          "path": "src/shangmao/finance/leak_detector.py",
+          "line": 28,
+          "end_line": 52,
+          "label": "跨部门漏跟检测"
+        },
+        {
+          "path": "src/shangmao/finance/report_alignment.py",
+          "line": 16,
+          "end_line": 57,
+          "label": "口径双向确认"
+        }
+      ],
+      "pos": [
+        469,
+        440
+      ]
+    },
+    {
+      "id": "roles",
+      "type": "backend",
+      "label": "角色规则 roles",
+      "sublabel": "供应链缺口 / 政策冲突",
+      "explanation": "封装供应链与运营两类确定性 SQL 巡检：供应链按公司级可售仓核算仓内减占用减当日承诺待交缺口，运营检测同名政策有效期重叠冲突。",
+      "sources": [
+        {
+          "path": "src/shangmao/roles/scm.py",
+          "line": 19,
+          "end_line": 61,
+          "label": "供应链缺口预警"
+        },
+        {
+          "path": "src/shangmao/roles/ops.py",
+          "line": 17,
+          "end_line": 38,
+          "label": "运营政策冲突检测"
+        }
+      ],
+      "pos": [
+        869,
+        440
+      ]
+    },
+    {
+      "id": "orchestrator",
+      "type": "backend",
+      "label": "六步议事 orchestrator",
+      "sublabel": "无环DAG / 三种合法结论",
+      "tag": "下钻状态机",
+      "href": "03-orchestrator-kb.lifecycle.html",
+      "explanation": "六步无环状态机（MAX_STEPS=6 硬预算）：先预取库存/应收/政策三域事实，再顺序校验，结合 meeting_approvers 权限表只允许产出 INSUFFICIENT_EVIDENCE、PENDING_DECISION 或 APPROVED_DECISION；纯查询直出不编结论。",
+      "sources": [
+        {
+          "path": "src/shangmao/orchestrator/meeting_fsm.py",
+          "line": 22,
+          "end_line": 36,
+          "label": "结论枚举与步数预算"
+        },
+        {
+          "path": "src/shangmao/orchestrator/meeting_fsm.py",
+          "line": 79,
+          "end_line": 118,
+          "label": "三域事实预取"
+        },
+        {
+          "path": "src/shangmao/orchestrator/meeting_fsm.py",
+          "line": 121,
+          "end_line": 222,
+          "label": "六步议事执行"
+        }
+      ],
+      "pos": [
+        244,
+        440
+      ]
+    },
+    {
+      "id": "knowledge",
+      "type": "backend",
+      "label": "双库知识 knowledge",
+      "sublabel": "个人库 / 5秒确认 / 关联",
+      "tag": "下钻状态机",
+      "href": "03-orchestrator-kb.lifecycle.html",
+      "explanation": "录音卡 MCP 与企微留言先幂等写入个人库（RLS 锁死 owner_user_id）；进公司档必须由本人发起并确认 5 秒确认卡，经数据库触发器晋级；事项关联订单行受 UNIQUE 约束防重复计数。",
+      "sources": [
+        {
+          "path": "src/shangmao/knowledge/personal_kb.py",
+          "line": 25,
+          "end_line": 79,
+          "label": "个人库幂等写入"
+        },
+        {
+          "path": "src/shangmao/knowledge/confirmation.py",
+          "line": 19,
+          "end_line": 74,
+          "label": "5秒确认卡晋级"
+        },
+        {
+          "path": "src/shangmao/knowledge/order_linker.py",
+          "line": 47,
+          "end_line": 120,
+          "label": "保守事项订单关联"
+        }
+      ],
+      "pos": [
+        666,
+        440
+      ]
+    },
+    {
+      "id": "llm_gateway",
+      "type": "cloud",
+      "label": "模型网关与核数 llm",
+      "sublabel": "OpenAI兼容 / 裸数校验回落",
+      "tag": "不算账",
+      "explanation": "LLMGateway 密钥仅来自环境变量，异常时抛 GatewayError fail-closed；verify_text 将模型文本中的金额、数量、日期逐项核对工具原始结果，凡无出处或网关失败均直接回落确定性模板。",
+      "sources": [
+        {
+          "path": "src/shangmao/llm/gateway.py",
+          "line": 22,
+          "end_line": 58,
+          "label": "模型网关"
+        },
+        {
+          "path": "src/shangmao/llm/verifier.py",
+          "line": 46,
+          "end_line": 117,
+          "label": "裸数字校验器"
+        },
+        {
+          "path": "src/shangmao/semantic/answer.py",
+          "line": 60,
+          "end_line": 70,
+          "label": "确定性模板回落"
+        }
+      ],
+      "pos": [
+        45,
+        660
+      ]
+    },
+    {
+      "id": "egress_guard",
+      "type": "security",
+      "label": "出网守卫与短链",
+      "sublabel": "DataEgressGuard / HMAC短链",
+      "tag": "安全红线",
+      "explanation": "按 llm / wecom_group / wecom_private 三类出口递归剥离敏感字段并对手机号/银行卡做掩码（缺策略文件按最严 fail-closed）；群聊仅出白名单摘要，明细由带 nonce+TTL 的一次性 HMAC 签名短链承载并在访问时叠加 RLS 鉴权。",
+      "sources": [
+        {
+          "path": "src/shangmao/security/egress.py",
+          "line": 22,
+          "end_line": 116,
+          "label": "出网字段掩码守卫"
+        },
+        {
+          "path": "src/shangmao/security/signed_link.py",
+          "line": 26,
+          "end_line": 50,
+          "label": "HMAC一次性短链"
+        }
+      ],
+      "pos": [
+        630,
+        660
+      ]
+    },
+    {
+      "id": "im_workbench",
+      "type": "frontend",
+      "label": "企微与本机工作台",
+      "sublabel": "FastAPI / 企微回调 / 追原单",
+      "explanation": "统一出口与交互面：企微回调执行 SHA-1 验签、im_user_bindings 绑定解析与 msg_id 幂等去重后回发轻量回执；本机工作台提供进销存与结算核验视图，点击单号经 /d 验签+RLS+单次核销追查原单。",
+      "sources": [
+        {
+          "path": "src/shangmao/im/wecom_app.py",
+          "line": 15,
+          "end_line": 30,
+          "label": "企微回调验签"
+        },
+        {
+          "path": "src/shangmao/api/app.py",
+          "line": 83,
+          "end_line": 266,
+          "label": "工作台与回调路由"
+        },
+        {
+          "path": "src/shangmao/api/workbench.py",
+          "line": 65,
+          "end_line": 160,
+          "label": "确定性工作台页面"
+        }
+      ],
+      "pos": [
+        626,
+        830
+      ]
+    },
+    {
+      "id": "telemetry",
+      "type": "database",
+      "label": "无感观测 telemetry",
+      "sublabel": "56天留存 / 到期硬删",
+      "explanation": "后台静默记录企微留言与短链打开等主动使用事件到 telemetry_events，仅记录不推送骚扰用户；留存 56 天（覆盖 30 天转化观察期）后经 purge_expired 硬删除。",
+      "sources": [
+        {
+          "path": "src/shangmao/telemetry/pilot_metrics.py",
+          "line": 14,
+          "end_line": 54,
+          "label": "无感观测与清理"
+        },
+        {
+          "path": "migrations/versions/0004_finance_and_telemetry.py",
+          "line": 58,
+          "end_line": 66,
+          "label": "观测事件表"
+        }
+      ],
+      "pos": [
+        627,
+        960
+      ]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "确定性底座（零模型算账）",
+      "wraps": [
+        "ingest",
+        "reconcile",
+        "postgres_rls"
+      ]
+    },
+    {
+      "kind": "region",
+      "label": "薄壳业务助理（强制 rls_session）",
+      "wraps": [
+        "semantic",
+        "sales",
+        "finance",
+        "roles",
+        "orchestrator",
+        "knowledge"
+      ]
+    },
+    {
+      "kind": "security-group",
+      "label": "模型核数与出网安全闸门",
+      "wraps": [
+        "llm_gateway",
+        "egress_guard"
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "id": "extract-to-ingest",
+      "from": "extract_readonly",
+      "to": "ingest",
+      "label": "脱敏快照",
+      "variant": "security"
+    },
+    {
+      "id": "ingest-to-pg",
+      "from": "ingest",
+      "to": "postgres_rls",
+      "label": "写 raw/std",
+      "variant": "emphasis"
+    },
+    {
+      "id": "pg-to-reconcile",
+      "from": "postgres_rls",
+      "to": "reconcile",
+      "label": "对账/写冻结",
+      "variant": "emphasis"
+    },
+    {
+      "id": "pg-to-semantic",
+      "from": "postgres_rls",
+      "to": "semantic",
+      "label": "白名单查询"
+    },
+    {
+      "id": "reconcile-to-sales",
+      "from": "reconcile",
+      "to": "sales",
+      "label": "确定性指标"
+    },
+    {
+      "id": "pg-to-finance",
+      "from": "postgres_rls",
+      "to": "finance",
+      "label": "台账与口径"
+    },
+    {
+      "id": "pg-to-roles",
+      "from": "postgres_rls",
+      "to": "roles",
+      "label": "库存与政策"
+    },
+    {
+      "id": "pg-to-orchestrator",
+      "from": "postgres_rls",
+      "to": "orchestrator",
+      "label": "三域预取"
+    },
+    {
+      "id": "pg-to-knowledge",
+      "from": "postgres_rls",
+      "to": "knowledge",
+      "label": "双库读写"
+    },
+    {
+      "id": "semantic-to-llm",
+      "from": "semantic",
+      "to": "llm_gateway",
+      "label": "脱敏后润色",
+      "variant": "emphasis"
+    },
+    {
+      "id": "llm-to-egress",
+      "from": "llm_gateway",
+      "to": "egress_guard",
+      "label": "校验后出网",
+      "variant": "security"
+    },
+    {
+      "id": "sales-to-egress",
+      "from": "sales",
+      "to": "egress_guard",
+      "label": "早晚报"
+    },
+    {
+      "id": "finance-to-egress",
+      "from": "finance",
+      "to": "egress_guard",
+      "label": "漏跟私信"
+    },
+    {
+      "id": "roles-to-egress",
+      "from": "roles",
+      "to": "egress_guard",
+      "label": "预警摘要"
+    },
+    {
+      "id": "orchestrator-to-egress",
+      "from": "orchestrator",
+      "to": "egress_guard",
+      "label": "议事结论"
+    },
+    {
+      "id": "knowledge-to-egress",
+      "from": "knowledge",
+      "to": "egress_guard",
+      "label": "确认卡回执"
+    },
+    {
+      "id": "egress-to-im",
+      "from": "egress_guard",
+      "to": "im_workbench",
+      "label": "掩码与短链",
+      "variant": "security"
+    },
+    {
+      "id": "im-to-telemetry",
+      "from": "im_workbench",
+      "to": "telemetry",
+      "label": "无感事件",
+      "variant": "dashed"
+    }
+  ],
+  "cards": [
+    {
+      "dot": "rose",
+      "title": "安全与隔离红线",
+      "items": [
+        "extract_readonly/ 物理隔离：仅白名单 GET，严禁写路径与 src/ 导入",
+        "PostgreSQL FORCE RLS + smb_sales 按列授权，业务员无法读取成本列",
+        "出网必经 DataEgressGuard 掩码，群聊仅出摘要，明细走一次性签名短链"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "确定性优先原则",
+      "items": [
+        "所有金额以整数分（cents）入库，NaN/±Infinity 整包 Fail-Closed 拒收",
+        "全部财务与经营指标由 SQL 聚合，模型输出裸数字校验失败即回落模板",
+        "点击「标准包导入 / PostgreSQL 16 / 六步议事 / 双库知识」可下钻子图"
+      ]
+    },
+    {
+      "dot": "cyan",
+      "title": "身份与入站治理",
+      "items": [
+        "身份三元组 (tenant_id, user_id, role) 仅来自服务端 im_user_bindings",
+        "企微回调经 SHA-1 验签与 im_message_dedup 幂等去重后写入个人库",
+        "telemetry_events 后台静默记录，56 天留存到期硬删除"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,36 @@
+{
+  "schema_version": "1.0",
+  "title": "重点客户毛利与应收守门板",
+  "subtitle": "官方看板包：毛利瀑布桥与应收账款 Top20 风险监控（仅老板与财务可见）",
+  "icon": "wallet",
+  "menu_group": "finance_board",
+  "pinned": false,
+  "default_filters": {
+    "preset": "30d",
+    "enabled": ["period", "dim"]
+  },
+  "sections": [
+    {
+      "id": "sec_fin_guard",
+      "title": "毛利与回款风险",
+      "widgets": [
+        {
+          "id": "w_margin_wf",
+          "widget_type": "waterfall",
+          "title": "毛利瀑布桥（毛销售→毛利一→毛利二）",
+          "dataset_id": "finance.margin_waterfall",
+          "params": {},
+          "layout": { "pc_cols": 12, "mobile_priority": 1, "mobile_default_rows": 6 }
+        },
+        {
+          "id": "w_ar_top",
+          "widget_type": "data_table",
+          "title": "客户应收账款余额 Top 20",
+          "dataset_id": "finance.ar_top_balances",
+          "params": {},
+          "layout": { "pc_cols": 12, "mobile_priority": 2, "mobile_default_rows": 10 }
+        }
+      ]
+    }
+  ]
+}

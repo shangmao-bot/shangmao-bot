@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="format-detection" content="telephone=no">
+  <title>商贸Bot 经营驾驶舱 · 手机版</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%231e3a8a'/><rect x='6' y='17' width='4' height='9' rx='1.5' fill='%239bb3f7'/><rect x='14' y='12' width='4' height='14' rx='1.5' fill='%23ffd76a'/><rect x='22' y='7' width='4' height='19' rx='1.5' fill='%23ffffff'/></svg>">
+  <link rel="stylesheet" href="/static/cockpit/mobile/mobile.css">
+</head>
+<body>
+  <header class="m-header">
+    <div class="m-top-row">
+      <div class="m-title-wrap">
+        <button id="m-back-btn" class="m-back-btn hidden" type="button" aria-label="返回上一级">‹ 返回</button>
+        <div class="m-title-text">
+          <h1 id="m-page-title">商贸Bot 驾驶舱</h1>
+          <div id="m-period-sub" class="m-period-sub">数据加载中…</div>
+        </div>
+      </div>
+      <div class="m-top-right">
+        <span id="m-role-pill" class="m-role-pill">校验中</span>
+      </div>
+    </div>
+
+    <div id="m-filter-strip" class="m-filter-strip" aria-label="快捷期间与筛选">
+      <div class="m-preset-group" role="group" aria-label="期间切换">
+        <button type="button" class="m-preset-btn on" data-preset="default">最近有数月</button>
+        <button type="button" class="m-preset-btn" data-preset="7d">近7天</button>
+        <button type="button" class="m-preset-btn" data-preset="30d">近30天</button>
+      </div>
+      <button id="m-btn-filter" class="m-filter-btn" type="button" aria-label="打开高级筛选">
+        <span>筛选</span>
+        <span id="m-filter-dot" class="m-badge-dot hidden">0</span>
+      </button>
+    </div>
+  </header>
+
+  <main id="m-main" class="m-main" aria-live="polite">
+    <div class="m-loading">正在加载经营驾驶舱数据…</div>
+  </main>
+
+  <footer id="m-disclosure" class="m-disclosure hidden">
+    <div id="m-disc-cutoff" class="m-disc-line"></div>
+    <div id="m-disc-caliber" class="m-disc-line"></div>
+    <div id="m-disc-note" class="m-disc-line"></div>
+  </footer>
+  <div id="m-license-bar" class="m-license-bar"><!--SMB_AGPL_FOOTER--></div>
+
+  <nav id="m-tabbar" class="m-tabbar" aria-label="手机端主导航">
+    <button type="button" class="m-tab-btn on" data-nav="overview">
+      <span class="m-tab-ico" aria-hidden="true">🏛</span>
+      <span class="m-tab-lbl">总览</span>
+    </button>
+    <button type="button" class="m-tab-btn" data-nav="operations">
+      <span class="m-tab-ico" aria-hidden="true">🏪</span>
+      <span class="m-tab-lbl">门店</span>
+      <span id="m-nav-badge-ops" class="m-nav-badge hidden"></span>
+    </button>
+    <button type="button" class="m-tab-btn" data-nav="products">
+      <span class="m-tab-ico" aria-hidden="true">📦</span>
+      <span class="m-tab-lbl">商品</span>
+    </button>
+    <button type="button" class="m-tab-btn" data-nav="modules">
+      <span class="m-tab-ico" aria-hidden="true">★</span>
+      <span class="m-tab-lbl">我的模块</span>
+    </button>
+    <button type="button" class="m-tab-btn" data-nav="more">
+      <span class="m-tab-ico" aria-hidden="true">☰</span>
+      <span class="m-tab-lbl">更多</span>
+      <span id="m-nav-badge-more" class="m-nav-badge hidden"></span>
+    </button>
+  </nav>
+
+  <div id="m-sheet" class="m-sheet hidden" aria-hidden="true" role="dialog" aria-modal="true">
+    <div id="m-sheet-backdrop" class="m-sheet-backdrop"></div>
+    <div id="m-sheet-panel" class="m-sheet-panel">
+      <div class="m-sheet-handle" aria-hidden="true"></div>
+      <div class="m-sheet-head">
+        <h2 id="m-sheet-title">详情</h2>
+        <button id="m-sheet-close" class="m-sheet-close" type="button" aria-label="关闭">关闭</button>
+      </div>
+      <div id="m-sheet-body" class="m-sheet-body"></div>
+      <div id="m-sheet-foot" class="m-sheet-foot hidden"></div>
+    </div>
+  </div>
+
+  <div id="m-toast" class="m-toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="/static/cockpit/echarts.min.js"></script>
+  <script src="/static/cockpit/api.js"></script>
+  <script src="/static/cockpit/mobile/mobile_ui.js"></script>
+  <script src="/static/cockpit/mobile/mobile_charts.js"></script>
+  <script src="/static/cockpit/mobile/mobile_views.js"></script>
+  <script src="/static/cockpit/mobile/mobile_modules.js"></script>
+  <script src="/static/cockpit/mobile/mobile_app.js"></script>
+  <script src="/static/cockpit/unified_nav.js"></script>
+</body>
+</html>

@@ -1,0 +1,100 @@
+# 通用 L1 进销存导出映射模板（路线 A）。
+# 重要提醒：
+# 1. 导出表格时请将单据号、商品编码、客户编码列设为“文本”格式，避免前导零丢失。
+# 2. 单据头（sales_orders）与明细行（sales_order_lines）分表导出，切勿将明细行数当作订单数。
+# 3. 确认金额列（如成交单价）是元（yuan）还是分（cents），区分成本金额与成交金额。
+tables:
+  customers:
+    file: customers.csv
+    header_row: 1
+    amount_unit: yuan
+    columns:
+      external_code: {source: 客户编码}
+      name: {source: 名称}
+      customer_role: {source: 客户类型}
+  products:
+    file: products.csv
+    header_row: 1
+    amount_unit: yuan
+    columns:
+      sku: {source: 商品编码}
+      name: {source: 名称}
+      base_category: {source: 品类}
+  warehouses:
+    file: warehouses.csv
+    header_row: 1
+    amount_unit: yuan
+    columns:
+      name: {source: 名称}
+      warehouse_type: {source: 仓库类型}
+  sales_orders:
+    file: sales_orders.csv
+    header_row: 1
+    amount_unit: yuan
+    columns:
+      doc_no: {source: 单据号}
+      business_date: {source: 业务日期}
+      customer_name: {source: 客户名称}
+      route_name: {source: 线路}
+  sales_order_lines:
+    file: sales_order_lines.csv
+    header_row: 1
+    amount_unit: yuan
+    columns:
+      doc_no: {source: 单据号}
+      line_no: {source: 行号}
+      sku: {source: 商品编码}
+      trade_unit: {source: 交易单位}
+      trade_qty: {source: 交易数量}
+      trade_unit_price: {source: 成交单价, convert: amount}
+      base_unit: {source: 基础单位}
+      base_qty: {source: 基础数量}
+  inventory_snapshots:
+    file: inventory_snapshots.csv
+    header_row: 1
+    amount_unit: yuan
+    columns:
+      snapshot_date: {source: 快照日期}
+      warehouse_name: {source: 仓库名称}
+      sku: {source: 商品编码}
+      on_hand: {source: 现存数量}
+  deliveries:
+    file: deliveries.csv
+    header_row: 1
+    amount_unit: yuan
+    columns:
+      doc_no: {source: 单据号}
+      business_date: {source: 业务日期}
+      warehouse_name: {source: 仓库名称}
+      sales_order_doc: {source: 关联订单号}
+  delivery_lines:
+    file: delivery_lines.csv
+    header_row: 1
+    amount_unit: yuan
+    columns:
+      doc_no: {source: 单据号}
+      line_no: {source: 行号}
+      sku: {source: 商品编码}
+      base_qty: {source: 基础数量}
+      signed_base_qty: {source: 签收数量}
+  returns:
+    file: returns.csv
+    header_row: 1
+    amount_unit: yuan
+    columns:
+      doc_no: {source: 单据号}
+      business_date: {source: 业务日期}
+      customer_name: {source: 客户名称}
+  return_lines:
+    file: return_lines.csv
+    header_row: 1
+    amount_unit: yuan
+    columns:
+      doc_no: {source: 单据号}
+      line_no: {source: 行号}
+      sku: {source: 商品编码}
+      trade_unit: {source: 交易单位}
+      trade_qty: {source: 交易数量}
+      trade_unit_price: {source: 成交单价, convert: amount}
+      base_unit: {source: 基础单位}
+      base_qty: {source: 基础数量}

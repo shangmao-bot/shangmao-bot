@@ -1,0 +1,19 @@
+# 8 大品类原型 + 初始信号权重（首期骨架值，首客实测后按真实分布修正）
+signal_weights:
+  availability: 0.40   # 可售闸门：仓内-占用-承诺可售
+  exclusivity: 0.20    # 专供/渠道限定
+  expiry: 0.20         # 效期压力
+  facility: 0.20       # 门店设施匹配（冷柜/冰柜）
+
+category_prototypes:
+  乳品冷饮:     { attr_tags: [cold_chain, high_freq],  weight_class: A }
+  酒水饮料:     { attr_tags: [heavy, seasonal],        weight_class: A }
+  休闲食品:     { attr_tags: [impulse, long_shelf],    weight_class: B }
+  粮油调味:     { attr_tags: [staple, heavy],          weight_class: B }
+  纸品家清:     { attr_tags: [bulky, stable],          weight_class: C }
+  个人护理:     { attr_tags: [margin, low_freq],       weight_class: C }
+  母婴保健:     { attr_tags: [trust, specialty],       weight_class: D }
+  速冻生鲜:     { attr_tags: [freezer, expiry_risk],   weight_class: D }
+
+guardrails:
+  min_valid_signals: 2   # 有效分项 < 2 -> 单信号降级，不做权重放大、不跨组混排

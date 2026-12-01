@@ -1,0 +1,79 @@
+[project]
+name = "shangmao-bot"
+version = "2.1.0"
+license = "AGPL-3.0-only"
+license-files = ["LICENSE"]
+description = "商贸Bot：面向快消经销商的六岗 AI 影子团队（确定性底座）"
+requires-python = ">=3.11"
+dependencies = [
+    "alembic>=1.14",
+    "apscheduler>=3.10,<4",
+    "cryptography>=43.0",
+    "fastapi>=0.115",
+    "httpx>=0.27",
+    "mcp>=1.2",
+    "openpyxl>=3.1",
+    "pgvector>=0.3.6",
+    "psycopg[binary]>=3.2",
+    "pydantic>=2.9",
+    "pydantic-settings>=2.6",
+    "pyyaml>=6.0",
+    "sqlalchemy>=2.0.36",
+    "uvicorn>=0.32",
+]
+
+[project.scripts]
+smb = "shangmao.cli:main"
+smb-doctor = "shangmao.cli:doctor"
+
+[dependency-groups]
+dev = [
+    "mypy>=1.14",
+    "pytest>=8.3",
+    "ruff>=0.9",
+    "types-PyYAML",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/shangmao"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"configs" = "shangmao/templates"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests", "probes", "extract_readonly"]
+extend-exclude = ["private", ".v2c", "99_*"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "C4", "SIM", "RUF"]
+# 本项目文档与注释以中文书写，全角标点（），"" 等是正常用法，
+# RUF001/002/003 的"易混淆 Unicode"提示对中文项目是噪音，予以关闭。
+ignore = ["RUF001", "RUF002", "RUF003"]
+
+[tool.mypy]
+python_version = "3.11"
+mypy_path = "src"
+strict = true
+warn_return_any = false
+disallow_untyped_decorators = false
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["mcp.*", "apscheduler.*", "openpyxl.*", "pgvector.*", "uvicorn.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "unit: 不依赖外部服务的单元测试",
+    "contract: 契约与权限测试，需要本地 PostgreSQL",
+    "e2e: 端到端场景测试，需要本地 PostgreSQL",
+]
+xfail_strict = true
+filterwarnings = ["error::DeprecationWarning:shangmao.*"]

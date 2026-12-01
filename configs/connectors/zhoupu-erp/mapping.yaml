@@ -1,0 +1,35 @@
+# 舟谱云管家 / ERP 字段对照参考（由内置 zhoupu 适配器自动读取官方或合成导出，金额单位：元）
+tables:
+  customers:
+    file: 销售明细查询_第1页.json
+    amount_unit: yuan
+    columns:
+      external_code: {source: consumerId}
+      name: {source: consumerName}
+      customer_role: {default: terminal}
+  products:
+    file: 销售明细查询_第1页.json
+    amount_unit: yuan
+    columns:
+      sku: {source: goodsId}
+      name: {source: goodsName}
+      base_category: {default: 日配饮品}
+  sales_orders:
+    file: 销售明细查询_第1页.json
+    amount_unit: yuan
+    columns:
+      doc_no: {source: orderId}
+      business_date: {source: submitTime}
+      customer_name: {source: consumerName}
+  sales_order_lines:
+    file: 销售明细查询_第1页.json
+    amount_unit: yuan
+    columns:
+      doc_no: {source: orderId}
+      sku: {source: goodsId}
+      trade_unit: {source: specifications}
+      trade_qty: {source: financeSalesBaseQuantity}
+      trade_unit_price: {source: baseSalesPrice, convert: amount}
+      base_unit: {source: specifications}
+      base_qty: {source: financeSalesBaseQuantity}
+      ordered_base_qty: {source: planBaseQuantity}

@@ -1,0 +1,1810 @@
+"""驾驶舱工作台 L2/L3 四大进阶视角确定性查询（WO-28B）。
+
+包含：
+- finance：损益瀑布桥、毛利一/二、冻结差异披露、应收核销与结算到账（仅 boss/finance/admin）
+- procurement：L1 库存健康 + L2 采购单据（ops 剥离单价与估值金额，sales 403）
+- fulfillment：订/发/签/净发四段漏斗、唯一载体链路、盘点应存差异与库存移动（staff 403 sales）
+- expenses-roi：费用结构、厂家返利台账、未分配公司级费用与三单对账（仅 boss/finance/admin）
+"""
+
+from __future__ import annotations
+
+from decimal import Decimal
+from typing import Any
+
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from shangmao.api.cockpit_auth import SCM_COST_ROLES, ViewerContext
+from shangmao.api.cockpit_queries import (
+    _STORE_LATEST_ROUTE_CTE,
+    CockpitFilters,
+    _compute_period_summary,
+    _dim_filter_join_and_where,
+    _disclosure_out,
+    _filtered_sales_base_sql,
+    _l1_ready,
+    _meta,
+    compute_period_gp2_components,
+    has_scope_filters,
+    is_whole_calendar_months,
+    make_detail_issuer_url,
+    round_cents_decimal,
+    safe_ratio_pct,
+    table_has_rows,
+)
+from shangmao.api.cockpit_schemas import AvailabilityBlock, TabEnvelope
+from shangmao.ontology.concepts import _same_session_disclosure, stock_health_alerts
+from shangmao.ontology.primitives import customer_dim_join_sql, run_primitive
+from shangmao.reconcile.business_facts import (
+    count_differences,
+    return_receipt_summary,
+    settlement_evidence,
+)
+from shangmao.reconcile.metrics import (
+    ar_balance_cents,
+    inventory_value_cents,
+    return_coverage_for_period,
+)
+
+
+def _settlement_rows_with_links(
+    session: Session, viewer: ViewerContext
+) -> list[dict[str, Any]]:
+    records = settlement_evidence(session, "")
+    out: list[dict[str, Any]] = []
+    for r in records:
+        doc_no = str(r["doc_no"])
+        sources = [str(x) for x in (r.get("sources") or []) if x]
+        fee_docs = [str(x) for x in (r.get("fee_docs") or []) if x]
+        bank_docs = [str(x) for x in (r.get("bank_docs") or []) if x]
+        out.append(
+            {
+                "doc_no": doc_no,
+                "detail_url": make_detail_issuer_url(f"evidence:{doc_no}", is_demo=viewer.is_demo),
+                "counterparty": str(r["counterparty"]),
+                "settled_cents": int(r["settled"] or 0),
+                "fees_cents": int(r["fees"] or 0),
+                "bank_cents": int(r["bank"]) if r.get("bank") is not None else None,
+                "bank_status": "已到账" if r.get("bank") is not None else "到账待核",
+                "sources": [
+                    {
+                        "doc_no": sdoc,
+                        "detail_url": make_detail_issuer_url(
+                            f"evidence:{sdoc}", is_demo=viewer.is_demo
+                        ),
+                    }
+                    for sdoc in sources
+                ],
+                "fee_docs": [
+                    {
+                        "doc_no": fdoc,
+                        "detail_url": make_detail_issuer_url(
+                            f"evidence:{fdoc}", is_demo=viewer.is_demo
+                        ),
+                    }
+                    for fdoc in fee_docs
+                ],
+                "bank_docs": [
+                    {
+                        "doc_no": bdoc,
+                        "detail_url": make_detail_issuer_url(
+                            f"evidence:{bdoc}", is_demo=viewer.is_demo
+                        ),
+                    }
+                    for bdoc in bank_docs
+                ],
+            }
+        )
+    return out
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Tab 6: Finance (财务：毛利与应收)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def query_finance(
+    session: Session, viewer: ViewerContext, filters: CockpitFilters
+) -> TabEnvelope:
+    from shangmao.api.cockpit_queries import _has_orders_without_lines
+
+    l1_ok, missing = _l1_ready(session, viewer)
+    disc = _same_session_disclosure(
+        session,
+        viewer.tenant_id,
+        caliber_note=(
+            f"财务损益与应收台账（期间 {filters.period_start}~{filters.period_end}；"
+            "毛利二 = 毛利一 + 确认补偿 − 实际垫付，已冲减成本返利只披露防重计）"
+        ),
+        dim_key=filters.dim_key,
+    )
+    orders_without_lines = (not l1_ok) and _has_orders_without_lines(session, viewer)
+    if not l1_ok and not orders_without_lines:
+        return TabEnvelope(
+            tab="finance",
+            meta=_meta(viewer, filters),
+            availability=AvailabilityBlock(
+                status="locked",
+                missing_tables=missing,
+                unlock_hint="请先导入 L1 基础销售与客户表以计算期间净销售与毛利",
+            ),
+            data={},
+            disclosure=_disclosure_out(disc, viewer),
+        )
+
+    if orders_without_lines:
+        summary: dict[str, Any] = {
+            "gross_sales_cents": None,
+            "returns_cents": None,
+            "net_sales_cents": None,
+            "return_rate_pct": None,
+            "return_coverage_status": "pending",
+            "return_coverage_missing_dates": [],
+            "gross_profit_one_cents": None,
+            "gross_margin_one_pct": None,
+            "covered_cost_rows": 0,
+            "total_cost_rows": 0,
+            "cost_coverage_status": "none",
+            "missing_cost_rows": 0,
+            "missing_cost_revenue_cents": 0,
+            "covered_sales_cents": 0,
+            "confirmed_cost_cents": 0,
+            "gp1_rounding_diff_cents": 0,
+        }
+        gross_sales_opt: int | None = None
+    else:
+        summary = _compute_period_summary(session, viewer, filters)
+        gross_sales_opt = int(summary["gross_sales_cents"])
+    returns_opt: int | None = summary["returns_cents"]
+    net_sales_opt: int | None = summary["net_sales_cents"]
+    gp1_opt: int | None = summary.get("gross_profit_one_cents")
+    cov_cost_rows = int(summary.get("covered_cost_rows", 0))
+    tot_cost_rows = int(summary.get("total_cost_rows", 0))
+    cost_cov_status = str(summary.get("cost_coverage_status") or "none")
+    miss_cost_rows = int(summary.get("missing_cost_rows", 0))
+    miss_cost_rev = int(summary.get("missing_cost_revenue_cents", 0))
+    covered_sales = int(summary.get("covered_sales_cents", 0))
+    confirmed_cost = int(summary.get("confirmed_cost_cents", 0))
+    gp1_rounding_diff = int(summary.get("gp1_rounding_diff_cents", 0))
+
+    has_ledger = table_has_rows(session, viewer, "fin_fee_ledger")
+    has_ar = table_has_rows(session, viewer, "std_ar_snapshots")
+    has_payments = table_has_rows(session, viewer, "std_payments")
+    has_settle = table_has_rows(session, viewer, "std_settlements")
+    has_fee = table_has_rows(session, viewer, "std_fee_items")
+    gp2_applicable = (
+        (not orders_without_lines)
+        and (not has_scope_filters(filters))
+        and is_whole_calendar_months(filters.period_start, filters.period_end, filters.as_of_date)
+        and (gp1_opt is not None)
+    )
+
+    comp_cents = 0
+    adv_cents = 0
+    gp2: int | None = gp1_opt
+    offset_cents = 0
+    if has_ledger and gp2_applicable and gp1_opt is not None:
+        comp_cents, adv_cents, gp2, offset_cents = compute_period_gp2_components(
+            session, viewer.tenant_id, filters.period_start, filters.as_of_date, gp1_opt
+        )
+
+    ar_cents: int | None = None
+    ar_date: str | None = None
+    if has_ar:
+        ar_cents, ar_date = ar_balance_cents(session, viewer.tenant_id, filters.as_of_date)
+
+    # 损益瀑布桥（严格按实算 SQL 汇总拆桶，并保持累计桥连贯；全缺成本或退货缺覆盖时不画假 0.00 柱）
+    waterfall: list[dict[str, Any]] = [
+        (
+            {"label": "毛销售额", "value": gross_sales_opt, "total": True}
+            if gross_sales_opt is not None
+            else {"label": "毛销售额(待核)", "value": None, "total": True, "pending": True}
+        ),
+        (
+            {"label": "销退扣减", "value": -returns_opt, "total": False}
+            if returns_opt is not None
+            else {"label": "销退扣减(待核)", "value": None, "total": False, "pending": True}
+        ),
+        (
+            {"label": "净销售额", "value": net_sales_opt, "total": True}
+            if net_sales_opt is not None
+            else {"label": "净销售额(待核)", "value": None, "total": True, "pending": True}
+        ),
+    ]
+    if gp1_opt is None:
+        waterfall.append({"label": "毛利一(待核)", "value": None, "total": True, "pending": True})
+    else:
+        if returns_opt:
+            waterfall.append({"label": "销退不计GP1口径调回", "value": returns_opt, "total": False})
+        waterfall.extend(
+            [
+                {"label": "缺成本销售收入剔除", "value": -miss_cost_rev, "total": False},
+                {"label": "已核成本销售收入", "value": covered_sales, "total": True},
+                {"label": "已核销售成本", "value": -confirmed_cost, "total": False},
+                *(
+                    [{"label": "四舍五入尾差披露", "value": -gp1_rounding_diff, "total": False}]
+                    if gp1_rounding_diff != 0
+                    else []
+                ),
+                {"label": "毛利一(已核)", "value": gp1_opt, "total": True},
+            ]
+        )
+        if has_ledger and gp2_applicable:
+            waterfall.extend(
+                [
+                    {"label": "确认补偿", "value": comp_cents, "total": False},
+                    {"label": "实际垫付", "value": -adv_cents, "total": False},
+                    {"label": "净额毛利二", "value": gp2, "total": True},
+                ]
+            )
+
+    fee_mix: list[dict[str, Any]] = []
+    fee_mix_scope_note = ""
+    if has_fee and gp2_applicable:
+        fm_raw = (
+            session.execute(
+                text(
+                    "SELECT charge_type, CAST(COALESCE(SUM(amount_cents), 0) AS BIGINT) AS amt"
+                    " FROM v_link_fee_attribution"
+                    " WHERE tenant_id = :t AND business_date >= :ps AND business_date < :pe"
+                    " GROUP BY charge_type ORDER BY amt DESC"
+                ),
+                {"t": viewer.tenant_id, "ps": filters.period_start, "pe": filters.period_end},
+            )
+            .mappings()
+            .all()
+        )
+        fee_mix = [{"label": str(mr["charge_type"]), "value": int(mr["amt"] or 0)} for mr in fm_raw]
+    elif has_fee and not gp2_applicable:
+        fee_mix_scope_note = (
+            "当前尚无已确认销售明细，费用台账暂不拆算"
+            if orders_without_lines
+            else "当前为非整月或局部筛选，全公司费用台账不拆算至局部"
+        )
+
+    # 维度/线路毛利表（优先本体维度绑定，缺绑定且视角为线路时只读降级为销售单自带区域/线路）
+    eff_dim = filters.dim_key or "route"
+    has_dim = bool(
+        session.scalar(
+            text(
+                "SELECT 1 FROM ont_entity_dimension_bindings"
+                " WHERE tenant_id = :t AND dim_key = :dk LIMIT 1"
+            ),
+            {"t": viewer.tenant_id, "dk": eff_dim},
+        )
+    )
+    dim_gp_rows: list[dict[str, Any]] = []
+    dim_margin_mode = "none"
+    if has_dim:
+        dim_margin_mode = "dimension"
+        gp_prim = run_primitive(
+            session,
+            viewer.tenant_id,
+            "gross_profit_one_cents",
+            period=(filters.period_start, filters.period_end),
+            group_by_dim=eff_dim,
+            filter_dim_node=filters.dim_node,
+            entity_filter=filters.sku,
+            dimension_as_of=filters.dimension_as_of,
+            as_of_date=filters.as_of_date,
+        )
+        ns_prim = run_primitive(
+            session,
+            viewer.tenant_id,
+            "net_sales_cents",
+            period=(filters.period_start, filters.period_end),
+            group_by_dim=eff_dim,
+            filter_dim_node=filters.dim_node,
+            entity_filter=filters.sku,
+            dimension_as_of=filters.dimension_as_of,
+            as_of_date=filters.as_of_date,
+        )
+        ns_map: dict[str, int | None] = {
+            str(r["node_code"]): (int(r["value"]) if r["value"] is not None else None)
+            for r in ns_prim.rows
+        }
+        for r in gp_prim.rows:
+            nc = str(r["node_code"])
+            ns_v = ns_map.get(nc)
+            m_rev = int(r["missing_cost_revenue_cents"])
+            gp_val = int(r["value"]) if r["value"] is not None else None
+            dim_gp_rows.append(
+                {
+                    "node_code": nc,
+                    "node_name": str(r["node_name"]),
+                    "net_sales_cents": ns_v,
+                    "gross_profit_one_cents": gp_val,
+                    "gross_margin_one_pct": (
+                        safe_ratio_pct(gp_val, ns_v - m_rev)
+                        if (gp_val is not None and ns_v is not None)
+                        else None
+                    ),
+                    "covered_cost_rows": int(r.get("covered_cost_rows") or 0),
+                    "missing_cost_rows": int(r["missing_cost_rows"]),
+                    "missing_cost_revenue_cents": m_rev,
+                }
+            )
+    elif eff_dim == "route" and not orders_without_lines:
+        ret_complete = summary.get("return_coverage_status") == "complete"
+        cte_f, params_f = _filtered_sales_base_sql(viewer, filters, include_cost=True)
+        ord_route_rows = session.execute(
+            text(
+                f"""
+                {cte_f},
+                {_STORE_LATEST_ROUTE_CTE}
+                SELECT COALESCE(
+                           NULLIF(TRIM(o.route_name), ''),
+                           sr.route_name,
+                           '未填区域'
+                       ) AS route_label,
+                       SUM(fl.net_amount) AS net_dec,
+                       CAST(COALESCE(SUM(CASE WHEN fl.kind='sale' AND fl.missing_cost_flag=0
+                            THEN fl.net_amount - fl.cost_amount ELSE 0 END), 0) AS BIGINT)
+                         AS gp1_cents,
+                       CAST(COALESCE(SUM(CASE WHEN fl.kind='sale' AND fl.missing_cost_flag=0
+                            THEN fl.net_amount ELSE 0 END), 0) AS BIGINT) AS cov_rev_cents,
+                       COALESCE(SUM(CASE WHEN fl.kind='sale' AND fl.missing_cost_flag=0
+                            THEN 1 ELSE 0 END), 0) AS cov_rows,
+                       COALESCE(SUM(CASE WHEN fl.kind='sale'
+                            THEN fl.missing_cost_flag ELSE 0 END), 0) AS miss_rows,
+                       CAST(COALESCE(SUM(CASE WHEN fl.kind='sale' AND fl.missing_cost_flag=1
+                            THEN fl.net_amount ELSE 0 END), 0) AS BIGINT) AS miss_rev_cents
+                FROM filtered_lines fl
+                LEFT JOIN std_sales_orders o
+                  ON o.tenant_id = :t AND o.order_id = fl.doc_id AND fl.kind = 'sale'
+                LEFT JOIN store_latest_route sr ON sr.store_id = fl.store_id
+                GROUP BY route_label
+                ORDER BY net_dec DESC
+                """
+            ),
+            params_f,
+        ).mappings().all()
+        if any(str(rr["route_label"]) != "未填区域" for rr in ord_route_rows):
+            dim_margin_mode = "order_route"
+            for rr in ord_route_rows:
+                ns_v = (
+                    round_cents_decimal(Decimal(str(rr["net_dec"] or 0)))
+                    if ret_complete
+                    else None
+                )
+                cov_r = int(rr["cov_rows"] or 0)
+                miss_r = int(rr["miss_rows"] or 0)
+                gp_val = None if (miss_r > 0 and cov_r == 0) else int(rr["gp1_cents"] or 0)
+                cov_rev = int(rr["cov_rev_cents"] or 0)
+                dim_gp_rows.append(
+                    {
+                        "node_code": str(rr["route_label"]),
+                        "node_name": str(rr["route_label"]),
+                        "net_sales_cents": ns_v,
+                        "gross_profit_one_cents": gp_val,
+                        "gross_margin_one_pct": (
+                            safe_ratio_pct(gp_val, cov_rev)
+                            if (gp_val is not None and cov_rev > 0)
+                            else None
+                        ),
+                        "covered_cost_rows": cov_r,
+                        "missing_cost_rows": miss_r,
+                        "missing_cost_revenue_cents": int(rr["miss_rev_cents"] or 0),
+                    }
+                )
+
+    # 冻结快照与跨月反过账差异披露
+    frozen_rows = [
+        {
+            "metric_name": str(r["metric_name"]),
+            "period": str(r["period"]),
+            "value_cents": int(r["value_cents"]),
+            "cutoff_at": str(r["cutoff_at"]),
+            "frozen_at": str(r["frozen_at"]),
+        }
+        for r in session.execute(
+            text(
+                "SELECT metric_name, period, value_cents, cutoff_at::text, frozen_at::text"
+                " FROM metric_frozen_snapshots WHERE tenant_id = :t"
+                " ORDER BY period DESC, metric_name LIMIT 20"
+            ),
+            {"t": viewer.tenant_id},
+        )
+        .mappings()
+        .all()
+    ]
+    diff_raw = (
+        session.execute(
+            text(
+                "SELECT metric_name, period, old_value_cents, new_value_cents,"
+                "       changed_doc_refs, disclosed_at::text"
+                " FROM metric_recalc_diffs WHERE tenant_id = :t"
+                " ORDER BY disclosed_at DESC LIMIT 20"
+            ),
+            {"t": viewer.tenant_id},
+        )
+        .mappings()
+        .all()
+    )
+    diff_rows = []
+    for dr in diff_raw:
+        refs = [str(x) for x in (dr["changed_doc_refs"] or []) if x]
+        diff_rows.append(
+            {
+                "metric_name": str(dr["metric_name"]),
+                "period": str(dr["period"]),
+                "old_value_cents": int(dr["old_value_cents"]),
+                "new_value_cents": int(dr["new_value_cents"]),
+                "delta_cents": int(dr["new_value_cents"]) - int(dr["old_value_cents"]),
+                "disclosed_at": str(dr["disclosed_at"]),
+                "changed_docs": [
+                    {
+                        "ref": ref,
+                        "detail_url": make_detail_issuer_url(
+                            ref if ":" in ref else f"evidence:{ref}", is_demo=viewer.is_demo
+                        ),
+                    }
+                    for ref in refs
+                ],
+            }
+        )
+
+    # 应收与收款核销
+    ar_top: list[dict[str, Any]] = []
+    if has_ar:
+        ar_top = [
+            {
+                "customer_name": str(r["name"]),
+                "snapshot_date": str(r["snapshot_date"]),
+                "balance_cents": int(r["balance_cents"]),
+            }
+            for r in session.execute(
+                text(
+                    "SELECT c.name, a.snapshot_date::text, a.balance_cents"
+                    " FROM std_ar_snapshots a"
+                    " JOIN std_customers c ON c.customer_id = a.customer_id"
+                    " WHERE a.tenant_id = :t"
+                    "   AND a.snapshot_date = ("
+                    "       SELECT MAX(snapshot_date) FROM std_ar_snapshots"
+                    "       WHERE tenant_id = :t AND snapshot_date <= CAST(:as_of AS date)"
+                    "   )"
+                    " ORDER BY a.balance_cents DESC LIMIT 20"
+                ),
+                {"t": viewer.tenant_id, "as_of": filters.as_of_date},
+            )
+            .mappings()
+            .all()
+        ]
+
+    payment_total_cents = 0
+    allocated_total_cents = 0
+    if has_payments:
+        pay_row = session.execute(
+            text(
+                "SELECT CAST(COALESCE(SUM(amount_cents), 0) AS BIGINT)"
+                " FROM std_payments WHERE tenant_id = :t"
+                "  AND business_date >= :ps AND business_date < :pe"
+            ),
+            {"t": viewer.tenant_id, "ps": filters.period_start, "pe": filters.period_end},
+        ).scalar()
+        alloc_row = session.execute(
+            text(
+                "SELECT CAST(COALESCE(SUM(pa.amount_cents), 0) AS BIGINT)"
+                " FROM std_payment_allocations pa"
+                " JOIN std_payments p ON p.payment_id = pa.payment_id"
+                " WHERE p.tenant_id = :t AND p.business_date >= :ps AND p.business_date < :pe"
+            ),
+            {"t": viewer.tenant_id, "ps": filters.period_start, "pe": filters.period_end},
+        ).scalar()
+        payment_total_cents = int(pay_row or 0)
+        allocated_total_cents = int(alloc_row or 0)
+
+    settlements = _settlement_rows_with_links(session, viewer) if has_settle else []
+    missing_blocks = []
+    if orders_without_lines:
+        missing_blocks.append("std_sales_order_lines")
+    if not has_ledger:
+        missing_blocks.append("fin_fee_ledger")
+    if not has_ar:
+        missing_blocks.append("std_ar_snapshots")
+    if not has_settle:
+        missing_blocks.append("std_settlements")
+
+    return TabEnvelope(
+        tab="finance",
+        meta=_meta(viewer, filters),
+        availability=AvailabilityBlock(
+            status="ready" if not missing_blocks else "partial",
+            missing_tables=missing_blocks,
+            unlock_hint=(
+                "当前订单均处于待核/待财务确认或挂起状态，无已确认销售明细行，销售额与毛利一均保持待核"
+                if orders_without_lines
+                else (
+                    ""
+                    if not missing_blocks
+                    else "部分财务模块尚未接入，已按实际有数区块展示，缺数模块呈待接入状态"
+                )
+            ),
+        ),
+        data={
+            "kpi": {
+                "gross_sales_cents": gross_sales_opt,
+                "returns_cents": returns_opt,
+                "net_sales_cents": net_sales_opt,
+                "return_rate_pct": summary.get("return_rate_pct"),
+                "return_coverage_status": summary.get("return_coverage_status"),
+                "return_coverage_missing_dates": summary.get("return_coverage_missing_dates"),
+                "gross_profit_one_cents": gp1_opt,
+                "gross_margin_one_pct": summary.get("gross_margin_one_pct"),
+                "covered_cost_rows": cov_cost_rows,
+                "total_cost_rows": tot_cost_rows,
+                "cost_coverage_status": cost_cov_status,
+                "missing_cost_rows": miss_cost_rows,
+                "missing_cost_revenue_cents": miss_cost_rev,
+                "gp1_rounding_diff_cents": gp1_rounding_diff,
+                "gp2_applicable": gp2_applicable,
+                "confirmed_comp_cents": comp_cents if (has_ledger and gp2_applicable) else None,
+                "advanced_cents": adv_cents if (has_ledger and gp2_applicable) else None,
+                "gross_profit_two_cents": gp2 if (has_ledger and gp2_applicable) else None,
+                "cost_offset_cents": offset_cents if (has_ledger and gp2_applicable) else None,
+                "ar_balance_cents": ar_cents,
+                "ar_snapshot_date": ar_date,
+                "payment_total_cents": payment_total_cents if has_payments else None,
+                "allocated_total_cents": allocated_total_cents if has_payments else None,
+            },
+            "blocks": {
+                "fee_ledger_ready": has_ledger,
+                "ar_ready": has_ar,
+                "payments_ready": has_payments,
+                "settlements_ready": has_settle,
+            },
+            "waterfall": waterfall,
+            "fee_mix": fee_mix,
+            "fee_mix_scope_note": fee_mix_scope_note,
+            "dimension_margins": dim_gp_rows,
+            "dimension_margin_mode": dim_margin_mode,
+            "frozen_snapshots": frozen_rows,
+            "recalc_diffs": diff_rows,
+            "ar_customers": ar_top,
+            "settlements": settlements,
+        },
+        disclosure=_disclosure_out(disc, viewer),
+    )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Tab 7: Procurement & Stock Health (采购与库存健康)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def query_procurement(
+    session: Session, viewer: ViewerContext, filters: CockpitFilters
+) -> TabEnvelope:
+    has_snap = table_has_rows(session, viewer, "std_inventory_snapshots")
+    has_po = table_has_rows(session, viewer, "std_purchase_orders")
+    can_cost = viewer.role in SCM_COST_ROLES
+
+    disc = _same_session_disclosure(
+        session,
+        viewer.tenant_id,
+        caliber_note=(
+            f"采购与库存健康（快照截至 {filters.as_of_date}；"
+            "缺货<7天，积压>60天；缺效期依据明确标注待核）"
+        ),
+        dim_key=filters.dim_key,
+    )
+    if not has_snap and not has_po:
+        return TabEnvelope(
+            tab="procurement",
+            meta=_meta(viewer, filters),
+            availability=AvailabilityBlock(
+                status="locked",
+                missing_tables=["std_inventory_snapshots", "std_purchase_orders"],
+                unlock_hint="请先导入仓品库存快照（std_inventory_snapshots）或采购订单解锁",
+            ),
+            data={},
+            disclosure=_disclosure_out(disc, viewer),
+        )
+
+    stock_summary: dict[str, Any] = {}
+    stock_items: list[dict[str, Any]] = []
+    filtered_items: list[dict[str, Any]] = []
+    warehouse_dist: list[dict[str, Any]] = []
+    sku_chart_rows: list[dict[str, Any]] = []
+    inv_val: int | None = None
+    miss_cost_skus: int | None = None
+
+    if has_snap:
+        sh = stock_health_alerts(session, viewer.tenant_id, filters.as_of_date)
+        disc = sh.disclosure
+        filtered_items = [
+            dict(it)
+            for it in sh.items
+            if (not filters.warehouse or it["warehouse_name"] == filters.warehouse)
+            and (not filters.sku or it["sku"] == filters.sku)
+        ]
+        # P0-9: 仓库/商品筛选生效时，顶部 KPI 计数严格与下方明细表同口径重算
+        if filters.warehouse or filters.sku:
+            stock_summary = {
+                "stockout_risk": sum(
+                    1 for x in filtered_items if x.get("stock_status") == "stockout_risk"
+                ),
+                "overstock_risk": sum(
+                    1 for x in filtered_items if x.get("stock_status") == "overstock_risk"
+                ),
+                "near_expiry": sum(
+                    1
+                    for x in filtered_items
+                    if str(x.get("expiry_status") or "").startswith("临期")
+                ),
+                "healthy": sum(1 for x in filtered_items if x.get("stock_status") == "healthy"),
+                "no_sales": sum(1 for x in filtered_items if x.get("stock_status") == "no_sales"),
+                "pending_available": sum(
+                    1 for x in filtered_items if x.get("stock_status") == "pending_available"
+                ),
+                "scope_filtered": True,
+            }
+        else:
+            stock_summary = dict(sh.summary)
+
+        for it in filtered_items:
+            if not it.get("product_name"):
+                it["product_name"] = str(it["sku"])
+        stock_items = filtered_items
+
+        wh_qty: dict[str, float] = {}
+        for it in filtered_items:
+            if it["available"] is None:
+                continue
+            wn = str(it["warehouse_name"])
+            wh_qty[wn] = wh_qty.get(wn, 0.0) + float(Decimal(str(it["available"])))
+        warehouse_dist = [
+            {"label": k, "value": round(v, 2)}
+            for k, v in sorted(wh_qty.items(), key=lambda kv: kv[1], reverse=True)
+        ]
+
+        if can_cost:
+            cost_map = {
+                str(s): (int(c) if c is not None else None)
+                for s, c in session.execute(
+                    text("SELECT sku, unit_cost_cents FROM std_products WHERE tenant_id = :t"),
+                    {"t": viewer.tenant_id},
+                ).all()
+            }
+            if filters.warehouse or filters.sku:
+                iv_row = session.execute(
+                    text(
+                        """
+                        WITH latest AS (
+                            SELECT DISTINCT ON (s.warehouse_id, s.product_id)
+                                   s.warehouse_id, s.product_id, s.on_hand
+                            FROM std_inventory_snapshots s
+                            WHERE s.tenant_id = :t
+                              AND s.snapshot_date <= CAST(:as_of AS date)
+                            ORDER BY s.warehouse_id, s.product_id, s.snapshot_date DESC
+                        )
+                        SELECT CAST(COALESCE(SUM(l.on_hand * p.unit_cost_cents), 0) AS BIGINT),
+                               COALESCE(
+                                   SUM(CASE WHEN p.unit_cost_cents IS NULL AND l.on_hand <> 0
+                                            THEN 1 ELSE 0 END),
+                                   0
+                               )
+                        FROM latest l
+                        JOIN std_warehouses w ON w.warehouse_id = l.warehouse_id
+                        JOIN std_products p ON p.product_id = l.product_id
+                        WHERE w.is_sellable
+                          AND (CAST(:wh AS text) IS NULL OR w.name = CAST(:wh AS text))
+                          AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
+                        """
+                    ),
+                    {
+                        "t": viewer.tenant_id,
+                        "as_of": filters.as_of_date,
+                        "wh": filters.warehouse,
+                        "sku": filters.sku,
+                    },
+                ).one()
+                inv_val = int(iv_row[0] or 0)
+                miss_cost_skus = int(iv_row[1] or 0)
+            else:
+                inv_val, miss_cost_skus = inventory_value_cents(session, viewer.tenant_id)
+            for it in filtered_items[:20]:
+                uc = cost_map.get(str(it["sku"]))
+                val_c = (
+                    round_cents_decimal(Decimal(str(it["available"])) * Decimal(uc))
+                    if (uc is not None and it["available"] is not None)
+                    else None
+                )
+                it["stock_value_cents"] = val_c
+                sku_chart_rows.append(
+                    {
+                        "label": str(it["sku"]),
+                        "display_label": str(it["product_name"]),
+                        "barValue": val_c,
+                        "lineValue": it["days_of_supply"],
+                    }
+                )
+        else:
+            for it in filtered_items[:20]:
+                sku_chart_rows.append(
+                    {
+                        "label": str(it["sku"]),
+                        "display_label": str(it["product_name"]),
+                        "barValue": (
+                            float(Decimal(str(it["available"])))
+                            if it["available"] is not None
+                            else None
+                        ),
+                        "lineValue": it["days_of_supply"],
+                    }
+                )
+
+    po_rows: list[dict[str, Any]] = []
+    po_total_cents: int | None = 0 if can_cost else None
+    total_po_count = 0
+    total_supplier_count = 0
+    if has_po:
+        po_agg = (
+            session.execute(
+                text(
+                    """
+                    SELECT COUNT(DISTINCT po.po_id) AS po_count,
+                           COUNT(DISTINCT po.supplier_name) AS supplier_count,
+                           CAST(COALESCE(SUM(
+                               (CASE WHEN po.is_reversal THEN -1 ELSE 1 END)
+                               * pol.trade_qty * pol.trade_unit_price_cents
+                           ), 0) AS BIGINT) AS total_amount_cents
+                    FROM std_purchase_orders po
+                    JOIN std_purchase_order_lines pol ON pol.po_id = po.po_id
+                    JOIN std_products p ON p.product_id = pol.product_id
+                    WHERE po.tenant_id = :t
+                      AND po.business_date >= :ps AND po.business_date < :pe
+                      AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
+                      AND (CAST(:cat AS text) IS NULL OR p.base_category = CAST(:cat AS text))
+                    """
+                ),
+                {
+                    "t": viewer.tenant_id,
+                    "ps": filters.period_start,
+                    "pe": filters.period_end,
+                    "sku": filters.sku,
+                    "cat": filters.category,
+                },
+            )
+            .mappings()
+            .one()
+        )
+        total_po_count = int(po_agg["po_count"] or 0)
+        total_supplier_count = int(po_agg["supplier_count"] or 0)
+        if can_cost:
+            po_total_cents = int(po_agg["total_amount_cents"] or 0)
+
+        amt_sql = (
+            ", CAST(COALESCE(SUM((CASE WHEN po.is_reversal THEN -1 ELSE 1 END)"
+            " * pol.trade_qty * pol.trade_unit_price_cents), 0) AS BIGINT) AS amount_cents"
+            ", MIN(pol.trade_unit_price_cents) AS min_unit_price_cents"
+            ", MAX(pol.trade_unit_price_cents) AS max_unit_price_cents"
+            if can_cost
+            else ""
+        )
+        raw_pos = (
+            session.execute(
+                text(
+                    f"""
+                    SELECT po.doc_no, po.business_date::text AS bdate, po.supplier_name,
+                           po.is_reversal,
+                           SUM((CASE WHEN po.is_reversal THEN -1 ELSE 1 END) * pol.base_qty)
+                             AS total_base_qty,
+                           COUNT(*) AS line_count
+                           {amt_sql}
+                    FROM std_purchase_orders po
+                    JOIN std_purchase_order_lines pol ON pol.po_id = po.po_id
+                    JOIN std_products p ON p.product_id = pol.product_id
+                    WHERE po.tenant_id = :t
+                      AND po.business_date >= :ps AND po.business_date < :pe
+                      AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
+                      AND (CAST(:cat AS text) IS NULL OR p.base_category = CAST(:cat AS text))
+                    GROUP BY po.po_id, po.doc_no, po.business_date, po.supplier_name, po.is_reversal
+                    ORDER BY po.business_date DESC, po.doc_no
+                    LIMIT 100
+                    """
+                ),
+                {
+                    "t": viewer.tenant_id,
+                    "ps": filters.period_start,
+                    "pe": filters.period_end,
+                    "sku": filters.sku,
+                    "cat": filters.category,
+                },
+            )
+            .mappings()
+            .all()
+        )
+        for rp in raw_pos:
+            doc_no = str(rp["doc_no"])
+            item_po: dict[str, Any] = {
+                "doc_no": doc_no,
+                "detail_url": make_detail_issuer_url(f"evidence:{doc_no}", is_demo=viewer.is_demo),
+                "business_date": str(rp["bdate"]),
+                "supplier_name": str(rp["supplier_name"]),
+                "is_reversal": bool(rp["is_reversal"]),
+                "line_count": int(rp["line_count"] or 0),
+                "total_base_qty": float(Decimal(str(rp["total_base_qty"] or 0))),
+            }
+            if can_cost:
+                item_po["amount_cents"] = int(rp["amount_cents"] or 0)
+                item_po["min_unit_price_cents"] = int(rp["min_unit_price_cents"] or 0)
+                item_po["max_unit_price_cents"] = int(rp["max_unit_price_cents"] or 0)
+            po_rows.append(item_po)
+
+    missing_tables = []
+    if not has_snap:
+        missing_tables.append("std_inventory_snapshots")
+    if not has_po:
+        missing_tables.append("std_purchase_orders")
+
+    pending_available_cnt: int | None = (
+        sum(1 for it in filtered_items if it["available"] is None) if has_snap else None
+    )
+
+    kpi: dict[str, Any] = {
+        "stockout_risk": int(stock_summary.get("stockout_risk", 0)) if has_snap else None,
+        "overstock_risk": int(stock_summary.get("overstock_risk", 0)) if has_snap else None,
+        "near_expiry": int(stock_summary.get("near_expiry", 0)) if has_snap else None,
+        "healthy": int(stock_summary.get("healthy", 0)) if has_snap else None,
+        "pending_available": pending_available_cnt,
+        "po_count": total_po_count,
+        "supplier_count": total_supplier_count,
+        "cost_visible": can_cost,
+    }
+    if can_cost:
+        kpi["inventory_value_cents"] = inv_val
+        kpi["missing_cost_skus"] = miss_cost_skus
+        kpi["total_po_amount_cents"] = po_total_cents if has_po else None
+
+    return TabEnvelope(
+        tab="procurement",
+        meta=_meta(viewer, filters),
+        availability=AvailabilityBlock(
+            status="ready" if not missing_tables else "partial",
+            missing_tables=missing_tables,
+            unlock_hint="" if has_po else "⚪ 等待采购单据接入（std_purchase_orders）",
+        ),
+        data={
+            "kpi": kpi,
+            "blocks": {"stock_ready": has_snap, "po_ready": has_po},
+            "warehouse_distribution": warehouse_dist,
+            "sku_chart": sku_chart_rows,
+            "stock_items": stock_items[:100],
+            "stock_items_total_count": len(stock_items),
+            "purchase_orders": po_rows,
+        },
+        disclosure=_disclosure_out(disc, viewer),
+    )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Tab 8: Fulfillment & Audit (仓配履约与盘点)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def query_fulfillment(
+    session: Session, viewer: ViewerContext, filters: CockpitFilters
+) -> TabEnvelope:
+    has_deliv = table_has_rows(session, viewer, "std_deliveries")
+    has_counts = table_has_rows(session, viewer, "std_stock_counts")
+    has_moves = table_has_rows(session, viewer, "std_inventory_moves")
+
+    disc = _same_session_disclosure(
+        session,
+        viewer.tenant_id,
+        caliber_note=(
+            f"仓配履约与盘点核对（期间 {filters.period_start}~{filters.period_end}；"
+            "任一出库行缺签收时签收量标待核，唯一载体视图防止 FK/Link 重复计数）"
+        ),
+        dim_key=filters.dim_key,
+    )
+    if not (has_deliv or has_counts or has_moves):
+        return TabEnvelope(
+            tab="fulfillment",
+            meta=_meta(viewer, filters),
+            availability=AvailabilityBlock(
+                status="locked",
+                missing_tables=["std_deliveries", "std_stock_counts", "std_inventory_moves"],
+                unlock_hint="请先导入 L2 出库单、库存移动流水或仓库盘点单解锁",
+            ),
+            data={},
+            disclosure=_disclosure_out(disc, viewer),
+        )
+
+    period = (filters.period_start, filters.period_end)
+    eff_dim = filters.dim_key
+    ordered_res = run_primitive(
+        session,
+        viewer.tenant_id,
+        "ordered_base_qty",
+        period=period,
+        group_by_dim=eff_dim,
+        filter_dim_node=filters.dim_node,
+        entity_filter=filters.sku,
+        dimension_as_of=filters.dimension_as_of,
+        as_of_date=filters.as_of_date,
+    )
+
+    ordered_qty: float | None = float(ordered_res.total) if ordered_res.total is not None else None
+    shipped_qty: float | None = None
+    evidenced_shipped_qty: float | None = None
+    signed_qty: float | None = None
+    net_shipped_qty: float | None = None
+    shortage_qty: float | None = None
+    total_ol = 0
+    covered_ol = 0
+    uncov_docs: list[str] = []
+    after_ret_qty: float | None = None
+    ver_ret_qty: float | None = None
+    unver_ret_lines = 0
+    if has_deliv:
+        shipped_res = run_primitive(
+            session,
+            viewer.tenant_id,
+            "shipped_base_qty",
+            period=period,
+            group_by_dim=eff_dim,
+            filter_dim_node=filters.dim_node,
+            entity_filter=filters.sku,
+            dimension_as_of=filters.dimension_as_of,
+            as_of_date=filters.as_of_date,
+        )
+        signed_res = run_primitive(
+            session,
+            viewer.tenant_id,
+            "signed_base_qty",
+            period=period,
+            group_by_dim=eff_dim,
+            filter_dim_node=filters.dim_node,
+            entity_filter=filters.sku,
+            dimension_as_of=filters.dimension_as_of,
+            as_of_date=filters.as_of_date,
+        )
+        net_res = run_primitive(
+            session,
+            viewer.tenant_id,
+            "net_shipped_base_qty",
+            period=period,
+            group_by_dim=eff_dim,
+            filter_dim_node=filters.dim_node,
+            entity_filter=filters.sku,
+            dimension_as_of=filters.dimension_as_of,
+            as_of_date=filters.as_of_date,
+        )
+        shipped_qty = float(shipped_res.total) if shipped_res.total is not None else None
+        ev_ship = shipped_res.extra_metrics.get("evidenced_shipped_base_qty")
+        evidenced_shipped_qty = float(ev_ship) if ev_ship is not None else None
+        total_ol = int(shipped_res.extra_metrics.get("total_order_lines") or 0)
+        covered_ol = int(shipped_res.extra_metrics.get("covered_order_lines") or 0)
+        uncov_docs = list(shipped_res.extra_metrics.get("uncovered_order_docs") or [])
+        signed_qty = float(signed_res.total) if signed_res.total is not None else None
+        net_shipped_qty = float(net_res.total) if net_res.total is not None else None
+        if shipped_qty is not None and signed_qty is not None:
+            shortage_qty = round(shipped_qty - signed_qty, 3)
+        after_raw = net_res.extra_metrics.get("after_sales_return_base_qty")
+        ver_raw = net_res.extra_metrics.get("verified_return_received_base_qty")
+        after_ret_qty = float(after_raw) if after_raw is not None else None
+        ver_ret_qty = float(ver_raw) if ver_raw is not None else None
+        unver_ret_lines = int(net_res.extra_metrics.get("unverified_return_lines") or 0)
+    else:
+        ret_info = return_receipt_summary(session, filters.sku or "", period=period)
+        after_ret_qty = float(ret_info["after_sales_return_base_qty"])
+        ver_raw = ret_info["verified_return_received_base_qty"]
+        ver_ret_qty = float(ver_raw) if ver_raw is not None else None
+        unver_ret_lines = int(ret_info["unverified_return_lines"])
+
+    funnel = [
+        {"label": "订货基础量", "value": ordered_qty, "pending": ordered_qty is None},
+        {
+            "label": (
+                "实发基础量"
+                if shipped_qty is not None
+                else (
+                    f"全量实发待核（已证 {evidenced_shipped_qty:g}）"
+                    if evidenced_shipped_qty is not None
+                    else "实发基础量"
+                )
+            ),
+            "value": shipped_qty,
+            "pending": shipped_qty is None,
+        },
+        {
+            "label": "签收基础量",
+            "value": signed_qty,
+            "pending": signed_qty is None,
+        },
+        {
+            "label": "净发货基础量",
+            "value": net_shipped_qty,
+            "pending": net_shipped_qty is None,
+        },
+    ]
+
+    uncovered_orders: list[dict[str, Any]] = []
+    if uncov_docs:
+        u_raw = (
+            session.execute(
+                text(
+                    """
+                    WITH vf_del AS MATERIALIZED (
+                        SELECT source_line_id_pk, resolved_order_line_id
+                        FROM v_link_fulfillment
+                        WHERE tenant_id = :t
+                          AND source_kind = 'delivery_line'
+                          AND business_date >= :ps AND business_date < :pe
+                    ),
+                    del_in_period AS MATERIALIZED (
+                        SELECT d.sales_order_id,
+                               dl.product_id,
+                               dl.source_line_id,
+                               vf.resolved_order_line_id
+                        FROM std_delivery_lines dl
+                        JOIN std_deliveries d ON d.delivery_id = dl.delivery_id
+                        LEFT JOIN vf_del vf ON vf.source_line_id_pk = dl.line_id
+                        WHERE d.tenant_id = :t
+                          AND d.business_date >= :ps AND d.business_date < :pe
+                    ),
+                    covered_exact AS (
+                        SELECT DISTINCT COALESCE(source_line_id, resolved_order_line_id) AS line_id
+                        FROM del_in_period
+                        WHERE source_line_id IS NOT NULL
+                           OR resolved_order_line_id IS NOT NULL
+                    ),
+                    covered_unlinked_pair AS (
+                        SELECT DISTINCT sales_order_id AS order_id, product_id
+                        FROM del_in_period
+                        WHERE source_line_id IS NULL
+                          AND resolved_order_line_id IS NULL
+                          AND sales_order_id IS NOT NULL
+                    ),
+                    covered_fallback AS (
+                        SELECT MIN(l2.line_id) AS line_id
+                        FROM std_sales_order_lines l2
+                        JOIN covered_unlinked_pair p
+                          ON p.order_id = l2.order_id AND p.product_id = l2.product_id
+                        WHERE l2.tenant_id = :t
+                        GROUP BY l2.order_id, l2.product_id
+                        HAVING COUNT(*) = 1
+                    ),
+                    covered_all AS (
+                        SELECT line_id FROM covered_exact
+                        UNION
+                        SELECT line_id FROM covered_fallback
+                    )
+                    SELECT o.doc_no,
+                           o.business_date::text AS bdate,
+                           c.name AS customer_name,
+                           COUNT(*) AS line_cnt,
+                           SUM(COALESCE(l.ordered_base_qty, l.base_qty)) AS ordered_qty
+                    FROM std_sales_orders o
+                    JOIN std_customers c ON c.customer_id = o.billing_customer_id
+                    JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                    LEFT JOIN covered_all ca ON ca.line_id = l.line_id
+                    WHERE o.tenant_id = :t
+                      AND o.doc_no = ANY(:docs)
+                      AND o.order_status <> 'pending_confirmation'
+                      AND ca.line_id IS NULL
+                    GROUP BY o.order_id, o.doc_no, o.business_date, c.name
+                    ORDER BY o.business_date DESC, o.doc_no
+                    LIMIT 200
+                    """
+                ),
+                {
+                    "t": viewer.tenant_id,
+                    "docs": uncov_docs,
+                    "ps": filters.period_start,
+                    "pe": filters.period_end,
+                },
+            )
+            .mappings()
+            .all()
+        )
+        uncovered_orders = [
+            {
+                "doc_no": str(ur["doc_no"]),
+                "detail_url": make_detail_issuer_url(
+                    f"sales_order:{ur['doc_no']}", is_demo=viewer.is_demo
+                ),
+                "business_date": str(ur["bdate"]),
+                "customer_name": str(ur["customer_name"]),
+                "ordered_base_qty": float(Decimal(str(ur["ordered_qty"] or 0))),
+                "uncovered_lines": int(ur["line_cnt"] or 0),
+            }
+            for ur in u_raw
+        ]
+
+    dim_join_ol, dim_where_ol = _dim_filter_join_and_where(
+        filters, "COALESCE(o.delivery_store_id, o.billing_customer_id)", "o.business_date"
+    )
+    ol_raw = (
+        session.execute(
+            text(
+                f"""
+                WITH vf_del AS MATERIALIZED (
+                    SELECT source_line_id_pk, resolved_order_line_id
+                    FROM v_link_fulfillment
+                    WHERE tenant_id = :t
+                      AND source_kind = 'delivery_line'
+                      AND business_date >= :ps AND business_date < :pe
+                ),
+                del_rows AS MATERIALIZED (
+                    SELECT d.tenant_id,
+                           d.sales_order_id,
+                           d.is_reversal,
+                           dl.product_id,
+                           dl.source_line_id,
+                           dl.base_qty,
+                           dl.signed_base_qty,
+                           vf.resolved_order_line_id
+                    FROM std_delivery_lines dl
+                    JOIN std_deliveries d ON d.delivery_id = dl.delivery_id
+                    LEFT JOIN vf_del vf ON vf.source_line_id_pk = dl.line_id
+                    WHERE d.tenant_id = :t
+                      AND d.business_date >= :ps AND d.business_date < :pe
+                ),
+                top_lines AS (
+                    SELECT o.tenant_id,
+                           o.order_id,
+                           o.doc_no,
+                           o.business_date,
+                           l.line_id,
+                           l.product_id,
+                           p.sku,
+                           p.name AS product_name,
+                           COALESCE(l.ordered_base_qty, l.base_qty) AS ordered_base_qty,
+                           l.base_qty AS billed_base_qty
+                    FROM std_sales_order_lines l
+                    JOIN std_sales_orders o ON o.order_id = l.order_id
+                    JOIN std_products p ON p.product_id = l.product_id
+                    {dim_join_ol}
+                    WHERE o.tenant_id = :t
+                      AND NOT o.is_reversal
+                      AND o.order_status <> 'pending_confirmation'
+                      AND o.business_date >= :ps AND o.business_date < :pe
+                      AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
+                      {dim_where_ol}
+                    ORDER BY o.business_date DESC, o.doc_no, l.line_id
+                    LIMIT 100
+                )
+                SELECT tl.doc_no,
+                       tl.business_date::text AS bdate,
+                       tl.sku,
+                       tl.product_name,
+                       tl.ordered_base_qty,
+                       tl.billed_base_qty,
+                       COALESCE(dl_agg.shipped_qty, 0) AS evidenced_shipped_base_qty,
+                       dl_agg.signed_qty AS signed_base_qty,
+                       CASE WHEN dl_agg.signed_qty IS NOT NULL
+                            THEN COALESCE(dl_agg.shipped_qty, 0) - dl_agg.signed_qty
+                       END AS shortage_base_qty,
+                       (dl_agg.line_cnt > 0) AS delivery_covered
+                FROM top_lines tl
+                LEFT JOIN LATERAL (
+                    SELECT COUNT(*) AS line_cnt,
+                           SUM((CASE WHEN dr.is_reversal THEN -1 ELSE 1 END) * dr.base_qty)
+                             AS shipped_qty,
+                           CASE WHEN COUNT(dr.signed_base_qty) = COUNT(*) AND COUNT(*) > 0
+                                THEN SUM((CASE WHEN dr.is_reversal THEN -1 ELSE 1 END)
+                                         * dr.signed_base_qty)
+                           END AS signed_qty
+                    FROM del_rows dr
+                    WHERE dr.tenant_id = tl.tenant_id
+                      AND (
+                          dr.source_line_id = tl.line_id
+                          OR dr.resolved_order_line_id = tl.line_id
+                          OR (
+                              dr.source_line_id IS NULL
+                              AND dr.resolved_order_line_id IS NULL
+                              AND dr.sales_order_id = tl.order_id
+                              AND dr.product_id = tl.product_id
+                              AND (
+                                  SELECT COUNT(*)
+                                  FROM std_sales_order_lines l2
+                                  WHERE l2.order_id = tl.order_id
+                                    AND l2.product_id = tl.product_id
+                              ) = 1
+                          )
+                      )
+                ) dl_agg ON TRUE
+                ORDER BY tl.business_date DESC, tl.doc_no, tl.line_id
+                """
+            ),
+            {
+                "t": viewer.tenant_id,
+                "ps": filters.period_start,
+                "pe": filters.period_end,
+                "as_of": filters.as_of_date,
+                "dk": filters.dim_key,
+                "dnode": filters.dim_node,
+                "sku": filters.sku,
+            },
+        )
+        .mappings()
+        .all()
+    )
+    order_line_fulfillment = [
+        {
+            "doc_no": str(ol["doc_no"]),
+            "detail_url": make_detail_issuer_url(
+                f"sales_order:{ol['doc_no']}", is_demo=viewer.is_demo
+            ),
+            "business_date": str(ol["bdate"]),
+            "sku": str(ol["sku"]),
+            "product_name": str(ol["product_name"]),
+            "ordered_base_qty": float(Decimal(str(ol["ordered_base_qty"] or 0))),
+            "billed_base_qty": float(Decimal(str(ol["billed_base_qty"] or 0))),
+            "evidenced_shipped_base_qty": float(
+                Decimal(str(ol["evidenced_shipped_base_qty"] or 0))
+            ),
+            "signed_base_qty": (
+                float(Decimal(str(ol["signed_base_qty"])))
+                if ol["signed_base_qty"] is not None
+                else None
+            ),
+            "shortage_base_qty": (
+                float(Decimal(str(ol["shortage_base_qty"])))
+                if ol["shortage_base_qty"] is not None
+                else None
+            ),
+            "delivery_covered": bool(ol["delivery_covered"]),
+        }
+        for ol in ol_raw
+    ]
+
+    # 唯一载体履约明细
+    vlink_rows: list[dict[str, Any]] = []
+    conflict_count = 0
+    if has_deliv:
+        v_raw = (
+            session.execute(
+                text(
+                    """
+                    SELECT v.source_kind, v.source_doc_no, v.business_date::text AS bdate,
+                           p.sku, p.name AS product_name, v.base_qty, v.carrier_used,
+                           v.effective_order_line_key, v.has_conflict
+                    FROM v_link_fulfillment v
+                    JOIN std_products p ON p.product_id = v.product_id
+                    WHERE v.tenant_id = :t
+                      AND v.business_date >= :ps AND v.business_date < :pe
+                      AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
+                    ORDER BY v.business_date DESC, v.source_doc_no
+                    LIMIT 100
+                    """
+                ),
+                {
+                    "t": viewer.tenant_id,
+                    "ps": filters.period_start,
+                    "pe": filters.period_end,
+                    "sku": filters.sku,
+                },
+            )
+            .mappings()
+            .all()
+        )
+        for vr in v_raw:
+            if vr["has_conflict"]:
+                conflict_count += 1
+            sdoc = str(vr["source_doc_no"])
+            vlink_rows.append(
+                {
+                    "source_kind": str(vr["source_kind"]),
+                    "source_doc_no": sdoc,
+                    "detail_url": make_detail_issuer_url(
+                        f"evidence:{sdoc}", is_demo=viewer.is_demo
+                    ),
+                    "business_date": str(vr["bdate"]),
+                    "sku": str(vr["sku"]),
+                    "product_name": str(vr["product_name"]),
+                    "base_qty": float(Decimal(str(vr["base_qty"]))),
+                    "carrier_used": str(vr["carrier_used"]),
+                    "effective_order_line_key": vr["effective_order_line_key"],
+                    "has_conflict": bool(vr["has_conflict"]),
+                }
+            )
+
+    # 盘点差异（count_differences）
+    count_diffs: list[dict[str, Any]] = []
+    if has_counts:
+        for cd in count_differences(session, filters.sku or ""):
+            if filters.warehouse and cd["warehouse_name"] != filters.warehouse:
+                continue
+            doc_no = str(cd["doc_no"])
+            count_diffs.append(
+                {
+                    "doc_no": doc_no,
+                    "detail_url": make_detail_issuer_url(
+                        f"evidence:{doc_no}", is_demo=viewer.is_demo
+                    ),
+                    "business_date": str(cd["business_date"]),
+                    "warehouse_name": str(cd["warehouse_name"]),
+                    "sku": str(cd["sku"]),
+                    "expected": float(cd["expected"]) if cd["expected"] is not None else None,
+                    "counted_qty": float(cd["counted_qty"]),
+                    "difference": float(cd["difference"])
+                    if cd["difference"] is not None
+                    else None,
+                }
+            )
+
+    # 库存移动凭据
+    moves: list[dict[str, Any]] = []
+    if has_moves:
+        m_raw = (
+            session.execute(
+                text(
+                    """
+                    SELECT doc_no, source_doc_no, business_date::text AS bdate, move_kind,
+                           sku, from_warehouse, to_warehouse, base_qty
+                    FROM std_inventory_moves
+                    WHERE tenant_id = :t
+                      AND (CAST(:sku AS text) IS NULL OR sku = CAST(:sku AS text))
+                      AND (CAST(:wh AS text) IS NULL OR from_warehouse = CAST(:wh AS text)
+                           OR to_warehouse = CAST(:wh AS text))
+                    ORDER BY business_date DESC, doc_no, line_no
+                    LIMIT 100
+                    """
+                ),
+                {"t": viewer.tenant_id, "sku": filters.sku, "wh": filters.warehouse},
+            )
+            .mappings()
+            .all()
+        )
+        for mr in m_raw:
+            mdoc = str(mr["doc_no"])
+            moves.append(
+                {
+                    "doc_no": mdoc,
+                    "detail_url": make_detail_issuer_url(
+                        f"evidence:{mdoc}", is_demo=viewer.is_demo
+                    ),
+                    "source_doc_no": str(mr["source_doc_no"]),
+                    "business_date": str(mr["bdate"]),
+                    "move_kind": str(mr["move_kind"]),
+                    "sku": str(mr["sku"]),
+                    "from_warehouse": mr["from_warehouse"],
+                    "to_warehouse": mr["to_warehouse"],
+                    "base_qty": float(Decimal(str(mr["base_qty"]))),
+                }
+            )
+
+    missing_tables = []
+    if not has_deliv:
+        missing_tables.append("std_deliveries")
+    if not has_counts:
+        missing_tables.append("std_stock_counts")
+    if not has_moves:
+        missing_tables.append("std_inventory_moves")
+
+    fulfill_rate = (
+        safe_ratio_pct(Decimal(str(shipped_qty)), Decimal(str(ordered_qty)))
+        if (shipped_qty is not None and ordered_qty is not None and ordered_qty > 0)
+        else None
+    )
+
+    # 退货率排行（按线路维度，缺绑定时降级为客户；缺售后覆盖时置空不伪报 0%）
+    ret_cov_ful = return_coverage_for_period(
+        session, viewer.tenant_id, filters.period_start, filters.period_end
+    )
+    return_rate_ranking: list[dict[str, Any]] = []
+    if ret_cov_ful["complete"]:
+        ret_cte, ret_params = _filtered_sales_base_sql(viewer, filters, include_cost=False)
+        has_rdim = bool(
+            session.scalar(
+                text(
+                    "SELECT 1 FROM ont_entity_dimension_bindings"
+                    " WHERE tenant_id = :t AND dim_key = :dk LIMIT 1"
+                ),
+                {"t": viewer.tenant_id, "dk": eff_dim or "route"},
+            )
+        )
+        if has_rdim:
+            ful_dim_date = (
+                "fl.bdate" if filters.dimension_as_of == "event_date" else "CAST(:as_of AS date)"
+            )
+            ful_dim_join = customer_dim_join_sql(
+                ful_dim_date, "fl.store_id", alias="mn", dim_param=":rdk"
+            )
+            rr_raw = session.execute(
+                text(
+                    f"""
+                    {ret_cte}
+                    SELECT COALESCE(mn.name, '未绑定线路') AS gname,
+                           COALESCE(SUM(fl.gross_sale_amount), 0) AS gross_dec,
+                           COALESCE(SUM(fl.return_amount), 0) AS ret_dec
+                    FROM filtered_lines fl
+                    {ful_dim_join}
+                    GROUP BY gname
+                    """
+                ),
+                {**ret_params, "rdk": eff_dim or "route"},
+            ).mappings().all()
+        else:
+            rr_raw = session.execute(
+                text(
+                    f"""
+                    {ret_cte}
+                    SELECT c.name AS gname,
+                           COALESCE(SUM(fl.gross_sale_amount), 0) AS gross_dec,
+                           COALESCE(SUM(fl.return_amount), 0) AS ret_dec
+                    FROM filtered_lines fl
+                    JOIN std_customers c ON c.customer_id = fl.store_id
+                    GROUP BY c.name
+                    """
+                ),
+                ret_params,
+            ).mappings().all()
+
+        for rr in rr_raw:
+            gv = round_cents_decimal(Decimal(str(rr["gross_dec"] or 0)))
+            rv = round_cents_decimal(Decimal(str(rr["ret_dec"] or 0)))
+            if gv <= 0 and rv <= 0:
+                continue
+            return_rate_ranking.append(
+                {
+                    "name": str(rr["gname"]),
+                    "gross_sales_cents": gv,
+                    "returns_cents": rv,
+                    "return_rate_pct": safe_ratio_pct(rv, gv),
+                }
+            )
+        return_rate_ranking.sort(
+            key=lambda x: (float(x["return_rate_pct"] or 0.0), int(x["returns_cents"])),
+            reverse=True,
+        )
+
+    deliveries_missing_warehouse_count = int(
+        session.scalar(
+            text(
+                "SELECT COUNT(*) FROM std_deliveries"
+                " WHERE tenant_id = :t AND warehouse_id IS NULL"
+                "   AND business_date >= :ps AND business_date < :pe"
+            ),
+            {"t": viewer.tenant_id, "ps": filters.period_start, "pe": filters.period_end},
+        )
+        or 0
+    )
+    if deliveries_missing_warehouse_count > 0:
+        disc = _same_session_disclosure(
+            session,
+            viewer.tenant_id,
+            caliber_note=(
+                f"{disc.caliber_note}；含 {deliveries_missing_warehouse_count} 张"
+                "「仓库未知」交接单据（已保留原单行关联，未虚构仓库）"
+            ),
+            dim_key=filters.dim_key,
+        )
+
+    return TabEnvelope(
+        tab="fulfillment",
+        meta=_meta(viewer, filters),
+        availability=AvailabilityBlock(
+            status="ready" if not missing_tables else "partial",
+            missing_tables=missing_tables,
+            unlock_hint="" if not missing_tables else "部分 L2 仓配或盘点表尚未接入，已按区块展示",
+        ),
+        data={
+            "kpi": {
+                "ordered_base_qty": ordered_qty,
+                "shipped_base_qty": shipped_qty,
+                "evidenced_shipped_base_qty": evidenced_shipped_qty,
+                "signed_base_qty": signed_qty,
+                "shortage_base_qty": shortage_qty,
+                "net_shipped_base_qty": net_shipped_qty,
+                "fulfill_rate_pct": fulfill_rate,
+                "delivery_coverage_complete": len(uncov_docs) == 0 and has_deliv,
+                "covered_order_lines": covered_ol,
+                "total_order_lines": total_ol,
+                "uncovered_order_count": len(uncov_docs),
+                "after_sales_return_base_qty": after_ret_qty,
+                "verified_return_received_base_qty": ver_ret_qty,
+                "unverified_return_lines": unver_ret_lines,
+                "count_diff_items": len(
+                    [c for c in count_diffs if c["difference"] not in (None, 0)]
+                ),
+                "carrier_conflict_count": conflict_count,
+                "deliveries_missing_warehouse_count": deliveries_missing_warehouse_count,
+            },
+            "blocks": {
+                "deliveries_ready": has_deliv,
+                "counts_ready": has_counts,
+                "moves_ready": has_moves,
+            },
+            "funnel": funnel,
+            "uncovered_orders": uncovered_orders,
+            "order_line_fulfillment": order_line_fulfillment,
+            "return_rate_ranking": return_rate_ranking[:12],
+            "fulfillment_links": vlink_rows,
+            "count_differences": count_diffs,
+            "inventory_moves": moves,
+        },
+        disclosure=_disclosure_out(disc, viewer),
+    )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Tab 9: Expenses & ROI (费用与投产)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def query_expenses_roi(
+    session: Session, viewer: ViewerContext, filters: CockpitFilters
+) -> TabEnvelope:
+    has_fee = table_has_rows(session, viewer, "std_fee_items")
+    has_ledger = table_has_rows(session, viewer, "fin_fee_ledger")
+    has_settle = table_has_rows(session, viewer, "std_settlements")
+    has_receipts = table_has_rows(session, viewer, "std_bank_receipts")
+
+    disc = _same_session_disclosure(
+        session,
+        viewer.tenant_id,
+        caliber_note=(
+            f"费用与投产对账（期间 {filters.period_start}~{filters.period_end}；"
+            "未分配到商品的费用严格单列披露，绝不强行均摊；缺回单时标到账待核）"
+        ),
+        dim_key=filters.dim_key,
+    )
+    if not (has_fee or has_ledger or has_settle):
+        return TabEnvelope(
+            tab="expenses-roi",
+            meta=_meta(viewer, filters),
+            availability=AvailabilityBlock(
+                status="locked",
+                missing_tables=["std_fee_items", "fin_fee_ledger", "std_settlements"],
+                unlock_hint="请先导入 L3 费用明细、净额费用台账或渠道结算单解锁",
+            ),
+            data={},
+            disclosure=_disclosure_out(disc, viewer),
+        )
+
+    summary = _compute_period_summary(session, viewer, filters)
+    net_sales_opt: int | None = summary["net_sales_cents"]
+    fee_rate_applicable = (
+        has_fee and (not has_scope_filters(filters)) and (net_sales_opt is not None)
+    )
+
+    fee_mix: list[dict[str, Any]] = []
+    sku_roi_rows: list[dict[str, Any]] = []
+    unallocated_fees: list[dict[str, Any]] = []
+    daily_fee_series: list[dict[str, Any]] = []
+    total_fee_cents: int | None = 0 if has_fee else None
+    unallocated_cents: int | None = 0 if has_fee else None
+
+    if has_fee:
+        assert total_fee_cents is not None
+        mix_raw = (
+            session.execute(
+                text(
+                    "SELECT charge_type, CAST(COALESCE(SUM(amount_cents), 0) AS BIGINT) AS amt"
+                    " FROM v_link_fee_attribution"
+                    " WHERE tenant_id = :t AND business_date >= :ps AND business_date < :pe"
+                    " GROUP BY charge_type ORDER BY amt DESC"
+                ),
+                {"t": viewer.tenant_id, "ps": filters.period_start, "pe": filters.period_end},
+            )
+            .mappings()
+            .all()
+        )
+        for mr in mix_raw:
+            amt = int(mr["amt"] or 0)
+            total_fee_cents += amt
+            fee_mix.append({"label": str(mr["charge_type"]), "value": amt})
+
+        # 按 SKU 汇总净销售额，用于计算单品费销比
+        sales_cte, sales_params = _filtered_sales_base_sql(viewer, filters, include_cost=False)
+        sku_sales_raw = session.execute(
+            text(
+                f"""
+                {sales_cte}
+                SELECT fl.sku, MAX(fl.product_name) AS product_name,
+                       COALESCE(SUM(fl.net_amount), 0) AS net_dec
+                FROM filtered_lines fl
+                WHERE fl.sku IS NOT NULL
+                GROUP BY fl.sku
+                """
+            ),
+            sales_params,
+        ).mappings().all()
+        sku_sales_map = {
+            str(r["sku"]): (
+                str(r["product_name"]),
+                round_cents_decimal(Decimal(str(r["net_dec"] or 0))),
+            )
+            for r in sku_sales_raw
+        }
+
+        sku_raw = (
+            session.execute(
+                text(
+                    "SELECT COALESCE(effective_sku, '__UNALLOCATED__') AS sku_key,"
+                    "       COUNT(*) AS line_cnt,"
+                    "       CAST(COALESCE(SUM(amount_cents), 0) AS BIGINT) AS amt"
+                    " FROM v_link_fee_attribution"
+                    " WHERE tenant_id = :t AND business_date >= :ps AND business_date < :pe"
+                    "   AND (CAST(:sku AS text) IS NULL OR effective_sku IS NULL"
+                    "        OR effective_sku = CAST(:sku AS text))"
+                    " GROUP BY sku_key ORDER BY amt DESC"
+                ),
+                {
+                    "t": viewer.tenant_id,
+                    "ps": filters.period_start,
+                    "pe": filters.period_end,
+                    "sku": filters.sku,
+                },
+            )
+            .mappings()
+            .all()
+        )
+        sku_scope_ok = not bool(filters.dim_node)
+        for sr in sku_raw:
+            sk = str(sr["sku_key"])
+            amt = int(sr["amt"] or 0)
+            if sk == "__UNALLOCATED__":
+                unallocated_cents = amt
+            else:
+                if sk not in sku_sales_map and has_scope_filters(filters):
+                    continue
+                pname, s_net = sku_sales_map.get(sk, ("", 0))
+                sku_roi_rows.append(
+                    {
+                        "sku": sk,
+                        "product_name": pname,
+                        "line_count": int(sr["line_cnt"] or 0),
+                        "fee_cents": amt,
+                        "net_sales_cents": s_net if sku_scope_ok else None,
+                        "fee_rate_pct": safe_ratio_pct(amt, s_net) if sku_scope_ok else None,
+                    }
+                )
+
+        daily_raw = (
+            session.execute(
+                text(
+                    "SELECT business_date::text AS bdate,"
+                    "       CAST(COALESCE(SUM(amount_cents), 0) AS BIGINT) AS amt"
+                    " FROM v_link_fee_attribution"
+                    " WHERE tenant_id = :t AND business_date >= :ps AND business_date < :pe"
+                    " GROUP BY business_date ORDER BY business_date"
+                ),
+                {"t": viewer.tenant_id, "ps": filters.period_start, "pe": filters.period_end},
+            )
+            .mappings()
+            .all()
+        )
+        daily_fee_series = [
+            {"date": str(dr["bdate"]), "amount_cents": int(dr["amt"] or 0)} for dr in daily_raw
+        ]
+
+        unalloc_raw = (
+            session.execute(
+                text(
+                    "SELECT doc_no, line_no, charge_type, amount_cents,"
+                    "       business_date::text AS bdate"
+                    " FROM v_link_fee_attribution"
+                    " WHERE tenant_id = :t AND effective_sku IS NULL"
+                    "   AND business_date >= :ps AND business_date < :pe"
+                    " ORDER BY business_date DESC, doc_no, line_no LIMIT 100"
+                ),
+                {"t": viewer.tenant_id, "ps": filters.period_start, "pe": filters.period_end},
+            )
+            .mappings()
+            .all()
+        )
+        for ur in unalloc_raw:
+            fdoc = str(ur["doc_no"])
+            unallocated_fees.append(
+                {
+                    "doc_no": fdoc,
+                    "detail_url": make_detail_issuer_url(
+                        f"evidence:{fdoc}", is_demo=viewer.is_demo
+                    ),
+                    "line_no": str(ur["line_no"]),
+                    "charge_type": str(ur["charge_type"]),
+                    "amount_cents": int(ur["amount_cents"]),
+                    "business_date": str(ur["bdate"]),
+                }
+            )
+
+    ledger_rows: list[dict[str, Any]] = []
+    ledger_totals: dict[str, int | None] = {
+        "receivable_cents": 0 if has_ledger else None,
+        "received_cents": 0 if has_ledger else None,
+        "confirmed_comp_cents": 0 if has_ledger else None,
+        "advanced_cents": 0 if has_ledger else None,
+        "cost_offset_cents": 0 if has_ledger else None,
+    }
+    if has_ledger:
+        p_start_ym = filters.period_start[:7]
+        p_end_ym = filters.as_of_date[:7]
+        l_raw = (
+            session.execute(
+                text(
+                    "SELECT period, counterparty, item_name, receivable_cents, received_cents,"
+                    "       confirmed_comp_cents, advanced_cents, cost_offset_cents,"
+                    "       evidence_status"
+                    " FROM fin_fee_ledger"
+                    " WHERE tenant_id = :t AND period >= :pstart AND period <= :pend"
+                    " ORDER BY period DESC, counterparty, item_name"
+                ),
+                {"t": viewer.tenant_id, "pstart": p_start_ym, "pend": p_end_ym},
+            )
+            .mappings()
+            .all()
+        )
+        for lr in l_raw:
+            row_d: dict[str, Any] = {
+                "period": str(lr["period"]),
+                "counterparty": str(lr["counterparty"]),
+                "item_name": str(lr["item_name"]),
+                "receivable_cents": int(lr["receivable_cents"]),
+                "received_cents": int(lr["received_cents"]),
+                "confirmed_comp_cents": int(lr["confirmed_comp_cents"]),
+                "advanced_cents": int(lr["advanced_cents"]),
+                "cost_offset_cents": int(lr["cost_offset_cents"]),
+                "evidence_status": str(lr["evidence_status"]),
+            }
+            for k in ledger_totals:
+                cur_val = ledger_totals[k]
+                ledger_totals[k] = (cur_val or 0) + int(lr[k])
+            ledger_rows.append(row_d)
+
+    settlements = _settlement_rows_with_links(session, viewer) if has_settle else []
+    missing_tables = []
+    if not has_fee:
+        missing_tables.append("std_fee_items")
+    if not has_ledger:
+        missing_tables.append("fin_fee_ledger")
+    if not has_settle:
+        missing_tables.append("std_settlements")
+    if not has_receipts:
+        missing_tables.append("std_bank_receipts")
+
+    sku_roi_scope_note = (
+        ""
+        if not bool(filters.dim_node)
+        else "费用无门店/线路维度，按节点筛选时仅列全司单品费用，不拼接局部净销"
+    )
+    return TabEnvelope(
+        tab="expenses-roi",
+        meta=_meta(viewer, filters),
+        availability=AvailabilityBlock(
+            status="ready" if not missing_tables else "partial",
+            missing_tables=missing_tables,
+            unlock_hint=""
+            if not missing_tables
+            else "缺银行回单时仅到账显示「到账待核」，不影响结算与费用明细展示",
+        ),
+        data={
+            "kpi": {
+                "total_fee_cents": total_fee_cents,
+                "fee_total_scope": "company",
+                "fee_rate_applicable": fee_rate_applicable,
+                "fee_rate_pct": (
+                    safe_ratio_pct(total_fee_cents, net_sales_opt)
+                    if (
+                        fee_rate_applicable
+                        and total_fee_cents is not None
+                        and net_sales_opt is not None
+                    )
+                    else None
+                ),
+                "unallocated_fee_cents": unallocated_cents,
+                "net_sales_cents": net_sales_opt,
+                **ledger_totals,
+            },
+            "blocks": {
+                "fees_ready": has_fee,
+                "ledger_ready": has_ledger,
+                "settlements_ready": has_settle,
+                "receipts_ready": has_receipts,
+            },
+            "fee_mix": fee_mix,
+            "daily_fee_series": daily_fee_series,
+            "sku_roi": sku_roi_rows,
+            "sku_roi_scope_note": sku_roi_scope_note,
+            "unallocated_fees": unallocated_fees,
+            "ledger_entries": ledger_rows,
+            "settlements": settlements,
+        },
+        disclosure=_disclosure_out(disc, viewer),
+    )

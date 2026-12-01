@@ -1,0 +1,36 @@
+# 拉卡拉（云掌柜 B2B / 云收银）字段对照参考（内置 lakala 适配器自动完成分->元换算与翻页去重）
+tables:
+  customers:
+    file: 订单查询_第1页.json
+    amount_unit: yuan
+    columns:
+      external_code: {source: customerId}
+      name: {source: customerName}
+      customer_role: {default: terminal}
+  products:
+    file: 订单查询_第1页.json
+    amount_unit: yuan
+    columns:
+      sku: {source: skuCode}
+      name: {source: skuName}
+      base_category: {default: 日配食品}
+  sales_orders:
+    file: 订单查询_第1页.json
+    amount_unit: yuan
+    columns:
+      doc_no: {source: dataNumber}
+      business_date: {source: creationTime}
+      customer_name: {source: customerName}
+  sales_order_lines:
+    file: 订单查询_第1页.json
+    amount_unit: yuan
+    columns:
+      doc_no: {source: dataNumber}
+      line_no: {source: id}
+      sku: {source: skuCode}
+      trade_unit: {source: salesUnit}
+      trade_qty: {source: quantity}
+      trade_unit_price: {source: actualUnitPrice, convert: amount}
+      base_unit: {source: salesUnit}
+      base_qty: {source: quantity}
+      ordered_base_qty: {source: quantity}

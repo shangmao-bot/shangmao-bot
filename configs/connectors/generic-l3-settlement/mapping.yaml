@@ -1,0 +1,46 @@
+# 通用 L3 平台结算、扣费与银行回单映射模板（路线 A）。
+# 重要提醒：
+# 1. 单据号、来源单号、结算单号及商品编码须设为文本格式，保留前导零。
+# 2. 缺 bank_receipts.csv 时仍可导入结算与扣费，工作台将严格标记“到账待核”。
+# 3. 厂家返利先确认后抵扣时，请在两份来源的费用行映射一致的 benefit_ref 以防重复计入。
+tables:
+  settlements:
+    file: settlements.csv
+    header_row: 1
+    amount_unit: yuan
+    columns:
+      doc_no: {source: 单据号}
+      business_date: {source: 业务日期}
+      counterparty: {source: 结算方}
+  settlement_lines:
+    file: settlement_lines.csv
+    header_row: 1
+    amount_unit: yuan
+    columns:
+      doc_no: {source: 单据号}
+      line_no: {source: 行号}
+      business_date: {source: 业务日期}
+      source_doc_no: {source: 来源单号}
+      amount: {source: 金额, convert: amount}
+  fee_items:
+    file: fee_items.csv
+    header_row: 1
+    amount_unit: yuan
+    columns:
+      doc_no: {source: 单据号}
+      line_no: {source: 行号}
+      business_date: {source: 业务日期}
+      charge_type: {source: 费用性质}
+      amount: {source: 金额, convert: amount}
+      settlement_doc_no: {source: 结算单号}
+      sku: {source: 商品编码}
+      benefit_ref: {source: 返利凭据号}
+  bank_receipts:
+    file: bank_receipts.csv
+    header_row: 1
+    amount_unit: yuan
+    columns:
+      doc_no: {source: 单据号}
+      business_date: {source: 业务日期}
+      amount: {source: 金额, convert: amount}
+      settlement_doc_no: {source: 结算单号}

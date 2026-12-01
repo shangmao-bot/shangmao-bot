@@ -1,0 +1,636 @@
+/* 商贸Bot 移动端经营驾驶舱主控制器（375px–430px 竖屏单手看数，纯 DOM 零 innerHTML） */
+(function (global) {
+  "use strict";
+
+  const API = () => global.SMBAPI;
+  const UI = () => global.SMBMobileUI;
+  const MC = () => global.SMBMobileCharts;
+  const Views = () => global.SMBMobileViews;
+  const Mods = () => global.SMBMobileModules;
+
+  const PRIMARY_NAV_IDS = new Set(["overview", "operations", "products", "modules", "more"]);
+  const MORE_SUBVIEWS = new Set([
+    "weekly",
+    "efficiency",
+    "finance",
+    "procurement",
+    "fulfillment",
+    "expenses-roi",
+    "data-ontology",
+  ]);
+  const WH_SUPPORTED_TABS = new Set(["procurement", "fulfillment"]);
+
+  function isWarehouseSupported(viewId) {
+    return WH_SUPPORTED_TABS.has(viewId) || String(viewId || "").startsWith("m:");
+  }
+
+  const state = {
+    boot: null,
+    activeView: "overview",
+    parentNav: "overview",
+    showZeroSkus: false,
+    periodMode: "default", // default | 7d | 30d | custom
+    filters: {
+      period_start: "",
+      period_end: "",
+      preset: "",
+      dim_key: "",
+      dim_node: "",
+      dimension_as_of: "event_date",
+      warehouse: "",
+      sku: "",
+      category: "",
+    },
+  };
+
+  let requestSeq = 0;
+
+  function $(id) {
+    return document.getElementById(id);
+  }
+
+  function countAdvancedFilters() {
+    let n = 0;
+    if (state.filters.dim_node) n += 1;
+    if (state.filters.dimension_as_of === "current") n += 1;
+    if (state.filters.warehouse) n += 1;
+    if (state.filters.category) n += 1;
+    if (state.filters.sku) n += 1;
+    if (state.periodMode === "custom") n += 1;
+    return n;
+  }
+
+  function updateHeaderAndFilterBar() {
+    const titleEl = $("m-page-title");
+    const subEl = $("m-period-sub");
+    const backBtn = $("m-back-btn");
+    const stripEl = $("m-filter-strip");
+    const dotEl = $("m-filter-dot");
+
+    const v = state.activeView;
+    const isSubPage = MORE_SUBVIEWS.has(v) || v.startsWith("m:");
+    if (backBtn) backBtn.classList.toggle("hidden", !isSubPage);
+
+    if (titleEl) {
+      if (v === "modules") titleEl.textContent = "我的模块";
+      else if (v === "more") titleEl.textContent = "更多经营视角";
+      else if (v.startsWith("m:")) {
+        const slug = v.slice(2);
+        const mod = ((state.boot && state.boot.custom_modules) || []).find((m) => m.slug === slug);
+        titleEl.textContent = mod ? String(mod.title) : "自定义专题";
+      } else {
+        titleEl.textContent = UI().bizTabTitle(v);
+      }
+    }
+
+    if (subEl) {
+      if (state.periodMode === "7d") subEl.textContent = "统计范围：近 7 天";
+      else if (state.periodMode === "30d") subEl.textContent = "统计范围：近 30 天";
+      else if (state.filters.period_start && state.filters.period_end) {
+        subEl.textContent = `统计范围：${state.filters.period_start} 至 ${state.filters.period_end}（不含止日）`;
+      } else {
+        const cov = state.boot && state.boot.coverage_summary;
+        subEl.textContent =
+          cov && cov.history_days > 0 && Array.isArray(cov.date_range) && cov.date_range.length === 2
+            ? `${cov.date_range[0]} 至 ${cov.date_range[1]}（${cov.history_days}天）`
+            : "默认最近有数月";
+      }
+    }
+
+    if (stripEl) {
+      stripEl.classList.toggle("hidden", v === "more" || v === "modules");
+    }
+
+    document.querySelectorAll(".m-preset-btn").forEach((btn) => {
+      btn.classList.toggle("on", btn.dataset.preset === state.periodMode);
+    });
+
+    if (dotEl) {
+      const cnt = countAdvancedFilters();
+      dotEl.textContent = String(cnt);
+      dotEl.classList.toggle("hidden", cnt === 0);
+    }
+
+    // 底部 5 格高亮
+    const activeBottom = MORE_SUBVIEWS.has(v) ? "more" : v.startsWith("m:") ? "modules" : v;
+    document.querySelectorAll(".m-tab-btn").forEach((btn) => {
+      btn.classList.toggle("on", btn.dataset.nav === activeBottom);
+    });
+  }
+
+  function updateNavBadges() {
+    const tabs = (state.boot && state.boot.tabs) || [];
+    const opsTab = tabs.find((t) => t.id === "operations");
+    const opsBadge = $("m-nav-badge-ops");
+    if (opsBadge) {
+      const cnt = opsTab ? Number(opsTab.badge_count || 0) : 0;
+      opsBadge.textContent = cnt > 99 ? "99+" : String(cnt);
+      opsBadge.classList.toggle("hidden", cnt <= 0);
+    }
+
+    let moreAlerts = 0;
+    tabs.forEach((t) => {
+      if (MORE_SUBVIEWS.has(t.id)) moreAlerts += Number(t.badge_count || 0);
+    });
+    const moreBadge = $("m-nav-badge-more");
+    if (moreBadge) {
+      moreBadge.textContent = moreAlerts > 99 ? "99+" : String(moreAlerts);
+      moreBadge.classList.toggle("hidden", moreAlerts <= 0);
+    }
+  }
+
+  function renderDisclosure(disc) {
+    const box = $("m-disclosure");
+    if (!box) return;
+    if (!disc) {
+      box.classList.add("hidden");
+      return;
+    }
+    $("m-disc-cutoff").textContent = `截数时点：${disc.cutoff_at || "—"}`;
+    $("m-disc-caliber").textContent = `口径：${UI().bizSanitizeText(disc.caliber_note || "—")}`;
+    const notes = [];
+    if (disc.quarantine_pending_rows != null && disc.quarantine_pending_rows > 0) {
+      notes.push(
+        `挂起待核 ${disc.quarantine_pending_rows} 行` +
+          (disc.quarantine_pending_amount_cents != null
+            ? `（${UI().fmtYuan(disc.quarantine_pending_amount_cents)}）`
+            : ""),
+      );
+    }
+    if (disc.unbound_dimension_rows > 0) notes.push(`未归属区域/维度 ${disc.unbound_dimension_rows} 行`);
+    if (disc.missing_expiry_rows > 0) notes.push(`缺效期批次 ${disc.missing_expiry_rows} 条`);
+    if (disc.note) notes.push(UI().bizSanitizeText(disc.note));
+    $("m-disc-note").textContent = notes.join(" · ");
+    box.classList.remove("hidden");
+  }
+
+  function openFilterSheet() {
+    const f = (state.boot && state.boot.filters) || {};
+    const draft = Object.assign({}, state.filters);
+    let draftMode = state.periodMode;
+    const whAllowed = isWarehouseSupported(state.activeView);
+
+    const nodes = [];
+
+    // 1. 按月快捷
+    const monthField = UI().el("label", "m-field", "月份快捷选择");
+    const monthSel = document.createElement("select");
+    const defOpt = document.createElement("option");
+    defOpt.value = "";
+    defOpt.textContent = "自定义日期 / 保持当前";
+    monthSel.appendChild(defOpt);
+    (f.months || []).forEach((m) => {
+      const opt = document.createElement("option");
+      opt.value = m;
+      opt.textContent = `${m} 整月`;
+      monthSel.appendChild(opt);
+    });
+    monthField.appendChild(monthSel);
+    nodes.push(monthField);
+
+    // 2. 起止日期
+    const dateRow = UI().el("div", "m-field-row");
+    const psField = UI().el("label", "m-field", "起日");
+    const psInp = document.createElement("input");
+    psInp.type = "date";
+    psInp.value = draft.period_start || "";
+    psField.appendChild(psInp);
+
+    const peField = UI().el("label", "m-field", "止日（不含）");
+    const peInp = document.createElement("input");
+    peInp.type = "date";
+    peInp.value = draft.period_end || "";
+    peField.appendChild(peInp);
+
+    dateRow.appendChild(psField);
+    dateRow.appendChild(peField);
+    nodes.push(dateRow);
+
+    monthSel.addEventListener("change", () => {
+      const m = monthSel.value;
+      if (!m) return;
+      const parts = m.split("-").map(Number);
+      if (parts.length !== 2) return;
+      const y = parts[0];
+      const mo = parts[1];
+      const start = `${y}-${String(mo).padStart(2, "0")}-01`;
+      const ny = mo === 12 ? y + 1 : y;
+      const nm = mo === 12 ? 1 : mo + 1;
+      const end = `${ny}-${String(nm).padStart(2, "0")}-01`;
+      psInp.value = start;
+      peInp.value = end;
+      draft.preset = "";
+      draftMode = "custom";
+    });
+    psInp.addEventListener("change", () => {
+      draft.preset = "";
+      draftMode = "custom";
+    });
+    peInp.addEventListener("change", () => {
+      draft.preset = "";
+      draftMode = "custom";
+    });
+
+    // 3. 区域/分析维度与节点
+    const dimField = UI().el("label", "m-field", "分析维度");
+    const dimSel = document.createElement("select");
+    const dimAll = document.createElement("option");
+    dimAll.value = "";
+    dimAll.textContent = "全量（不分组）";
+    dimSel.appendChild(dimAll);
+    (f.dimensions || []).forEach((d) => {
+      const opt = document.createElement("option");
+      opt.value = d.dim_key;
+      opt.textContent = d.name || UI().BIZ_DIM_LABELS[d.dim_key] || d.dim_key;
+      if (d.dim_key === draft.dim_key) opt.selected = true;
+      dimSel.appendChild(opt);
+    });
+    dimField.appendChild(dimSel);
+    nodes.push(dimField);
+
+    const nodeField = UI().el("label", "m-field", "区域 / 节点筛选");
+    const nodeSel = document.createElement("select");
+    function refillNodes() {
+      nodeSel.replaceChildren();
+      const allOpt = document.createElement("option");
+      allOpt.value = "";
+      allOpt.textContent = "全部节点";
+      nodeSel.appendChild(allOpt);
+      const dim = (f.dimensions || []).find((d) => d.dim_key === dimSel.value);
+      if (dim) {
+        (dim.nodes || []).forEach((nd) => {
+          const opt = document.createElement("option");
+          opt.value = nd.code;
+          opt.textContent = nd.name;
+          if (nd.code === draft.dim_node) opt.selected = true;
+          nodeSel.appendChild(opt);
+        });
+      }
+    }
+    refillNodes();
+    dimSel.addEventListener("change", () => {
+      draft.dim_node = "";
+      refillNodes();
+    });
+    nodeField.appendChild(nodeSel);
+    nodes.push(nodeField);
+
+    // 4. 归属口径
+    const asofField = UI().el("label", "m-field", "归属口径");
+    const asofSel = document.createElement("select");
+    [
+      ["event_date", "按业务发生日归属"],
+      ["current", "按现行归属重分类"],
+    ].forEach(([val, lbl]) => {
+      const opt = document.createElement("option");
+      opt.value = val;
+      opt.textContent = lbl;
+      if (val === draft.dimension_as_of) opt.selected = true;
+      asofSel.appendChild(opt);
+    });
+    asofField.appendChild(asofSel);
+    nodes.push(asofField);
+
+    // 5. 仓库（采购/仓配及自定义模块视角生效）
+    const whField = UI().el(
+      "label",
+      "m-field",
+      whAllowed ? "仓库" : "仓库（仅库存与采购/仓配/自定义专题生效）",
+    );
+    const whSel = document.createElement("select");
+    whSel.disabled = !whAllowed;
+    const whAll = document.createElement("option");
+    whAll.value = "";
+    whAll.textContent = "全部仓库";
+    whSel.appendChild(whAll);
+    (f.warehouses || []).forEach((w) => {
+      const opt = document.createElement("option");
+      opt.value = w;
+      opt.textContent = w;
+      if (w === draft.warehouse && whAllowed) opt.selected = true;
+      whSel.appendChild(opt);
+    });
+    whField.appendChild(whSel);
+    nodes.push(whField);
+
+    // 6. 品类与商品
+    const catField = UI().el("label", "m-field", "商品品类");
+    const catSel = document.createElement("select");
+    const catAll = document.createElement("option");
+    catAll.value = "";
+    catAll.textContent = "全部品类";
+    catSel.appendChild(catAll);
+    (f.categories || []).forEach((c) => {
+      const opt = document.createElement("option");
+      opt.value = c;
+      opt.textContent = c;
+      if (c === draft.category) opt.selected = true;
+      catSel.appendChild(opt);
+    });
+    catField.appendChild(catSel);
+    nodes.push(catField);
+
+    const skuField = UI().el("label", "m-field", "指定商品");
+    const skuSel = document.createElement("select");
+    const skuAll = document.createElement("option");
+    skuAll.value = "";
+    skuAll.textContent =
+      f.skus_total_count && f.skus && f.skus_total_count > f.skus.length
+        ? `全部商品（热销前 ${f.skus.length} / 共 ${f.skus_total_count} 品）`
+        : "全部商品";
+    skuSel.appendChild(skuAll);
+    (f.skus || []).forEach((s) => {
+      const opt = document.createElement("option");
+      opt.value = s.sku;
+      const nm = String(s.name || "").trim();
+      opt.textContent = nm && nm !== s.sku ? `${nm}（${s.sku}）` : s.sku;
+      if (s.sku === draft.sku) opt.selected = true;
+      skuSel.appendChild(opt);
+    });
+    skuField.appendChild(skuSel);
+    nodes.push(skuField);
+
+    const resetBtn = UI().el("button", "m-btn m-btn-ghost", "重置");
+    resetBtn.type = "button";
+    resetBtn.style.flex = "1";
+    resetBtn.addEventListener("click", () => {
+      state.periodMode = "default";
+      state.filters.preset = "";
+      state.filters.period_start = f.default_period_start || "";
+      state.filters.period_end = f.default_period_end || "";
+      state.filters.dim_key = (f.dimensions || []).some((d) => d.dim_key === "route") ? "route" : "";
+      state.filters.dim_node = "";
+      state.filters.dimension_as_of = "event_date";
+      state.filters.warehouse = "";
+      state.filters.category = "";
+      state.filters.sku = "";
+      UI().closeSheet();
+      loadActiveView();
+    });
+
+    const applyBtn = UI().el("button", "m-btn m-btn-primary", "应用筛选");
+    applyBtn.type = "button";
+    applyBtn.id = "m-btn-filter-apply";
+    applyBtn.style.flex = "2";
+    applyBtn.addEventListener("click", () => {
+      if (draftMode === "custom") {
+        if (!psInp.value || !peInp.value) {
+          UI().showToast("请同时填写起日与止日");
+          return;
+        }
+        if (psInp.value >= peInp.value) {
+          UI().showToast("起日必须早于止日");
+          return;
+        }
+        state.periodMode = "custom";
+        state.filters.preset = "";
+        state.filters.period_start = psInp.value;
+        state.filters.period_end = peInp.value;
+      }
+      state.filters.dim_key = dimSel.value;
+      state.filters.dim_node = nodeSel.value;
+      state.filters.dimension_as_of = asofSel.value;
+      state.filters.warehouse = whAllowed ? whSel.value : "";
+      state.filters.category = catSel.value;
+      state.filters.sku = skuSel.value;
+      UI().closeSheet();
+      loadActiveView();
+    });
+
+    UI().openSheet("高级筛选条件", nodes, [resetBtn, applyBtn]);
+  }
+
+  function makeViewContext() {
+    return {
+      boot: state.boot,
+      filters: state.filters,
+      get showZeroSkus() {
+        return state.showZeroSkus;
+      },
+      set showZeroSkus(v) {
+        state.showZeroSkus = Boolean(v);
+      },
+      goTab: (tabId) => goView(tabId),
+      reload: () => loadActiveView(),
+      refreshModules: async (targetSlug, openTarget) => {
+        const res = await API().get("/api/workbench/modules");
+        if (state.boot) {
+          state.boot.custom_modules = res.modules || [];
+          if (res.capabilities) state.boot.module_caps = res.capabilities;
+        }
+        if (openTarget && targetSlug) {
+          goView(`m:${targetSlug}`);
+        } else if (state.activeView === "modules" || state.activeView.startsWith("m:")) {
+          goView(targetSlug && openTarget ? `m:${targetSlug}` : "modules");
+        }
+      },
+    };
+  }
+
+  function goView(viewId) {
+    if (!viewId.startsWith("m:") && viewId !== "modules" && viewId !== "more" && state.boot && Array.isArray(state.boot.tabs)) {
+      const targetTab = state.boot.tabs.find((t) => t.id === viewId);
+      if (!targetTab) {
+        UI().showToast("当前岗位无权访问该视角");
+        return;
+      }
+      if (targetTab.status === "locked") {
+        UI().openLockedTabGuide(targetTab);
+        return;
+      }
+    }
+    if (PRIMARY_NAV_IDS.has(viewId)) {
+      state.parentNav = viewId;
+    } else if (MORE_SUBVIEWS.has(viewId)) {
+      state.parentNav = "more";
+    } else if (viewId.startsWith("m:")) {
+      state.parentNav = "modules";
+    }
+    if (!isWarehouseSupported(viewId) && state.filters.warehouse) {
+      state.filters.warehouse = "";
+    }
+    state.activeView = viewId;
+    global.scrollTo({ top: 0, behavior: "auto" });
+    loadActiveView();
+  }
+
+  async function loadActiveView() {
+    const view = state.activeView;
+    const seq = ++requestSeq;
+    const main = $("m-main");
+    if (!main) return;
+
+    updateHeaderAndFilterBar();
+    MC().disposeAll();
+
+    const ctx = makeViewContext();
+    if (view === "more") {
+      renderDisclosure(null);
+      Views().renderMoreHub(main, ctx);
+      return;
+    }
+    if (view === "modules") {
+      renderDisclosure(null);
+      Mods().renderModulesHome(main, ctx);
+      return;
+    }
+
+    main.replaceChildren(UI().el("div", "m-loading", "正在计算确定性经营指标…"));
+    try {
+      if (view.startsWith("m:")) {
+        const slug = view.slice(2);
+        const modEnv = await API().get(`/api/workbench/modules/${encodeURIComponent(slug)}/data`, state.filters);
+        if (seq !== requestSeq || state.activeView !== view) return;
+        const firstDisc = modEnv.widgets && modEnv.widgets.length ? modEnv.widgets[0].disclosure : null;
+        renderDisclosure(firstDisc);
+
+        const caps = (state.boot && state.boot.module_caps) || {};
+        const mod = modEnv.module || {};
+        const actions = [];
+        const canEditThis =
+          caps.can_publish ||
+          (caps.can_create && mod.created_by === (state.boot && state.boot.user_id) && mod.status !== "published");
+        if (canEditThis && typeof Mods().openAiComposer === "function") {
+          actions.push({
+            label: "✨ AI 调整此页",
+            primary: true,
+            onClick: () => Mods().openAiComposer(ctx, slug),
+          });
+        }
+        if (caps.can_publish && mod.status !== "archived") {
+          actions.push({
+            label: "下架模块",
+            danger: true,
+            onClick: async () => {
+              if (
+                typeof global.confirm === "function" &&
+                !global.confirm(`确认将「${mod.title || slug}」下架吗？（可在电脑版版本记录中随时回滚恢复）`)
+              ) {
+                return;
+              }
+              try {
+                await API().post(
+                  `/api/workbench/modules/${encodeURIComponent(slug)}/archive`,
+                  { expected_version: mod.spec_version, reason: "手机端快捷下架" },
+                  { "If-Match": String(mod.spec_version) },
+                );
+                UI().showToast("模块已下架");
+                await ctx.refreshModules(null, false);
+              } catch (err) {
+                UI().showToast(`下架失败：${err && err.message ? err.message : err}`, 3000);
+              }
+            },
+          });
+        }
+        Mods().renderModuleEnvelope(main, modEnv, { actions });
+        return;
+      }
+
+      const env = await API().get(`/api/workbench/${view}`, state.filters);
+      if (seq !== requestSeq || state.activeView !== view) return;
+      renderDisclosure(env.disclosure);
+
+      const v = Views();
+      if (view === "overview") v.renderOverview(main, env, ctx);
+      else if (view === "operations") v.renderOperations(main, env, ctx);
+      else if (view === "products") v.renderProducts(main, env, ctx);
+      else if (view === "weekly" && v.renderWeekly) v.renderWeekly(main, env, ctx);
+      else if (view === "efficiency" && v.renderEfficiency) v.renderEfficiency(main, env, ctx);
+      else if (view === "finance" && v.renderFinance) v.renderFinance(main, env, ctx);
+      else if (view === "procurement" && v.renderProcurement) v.renderProcurement(main, env, ctx);
+      else if (view === "fulfillment" && v.renderFulfillment) v.renderFulfillment(main, env, ctx);
+      else if (view === "expenses-roi" && v.renderExpensesRoi) v.renderExpensesRoi(main, env, ctx);
+      else if (view === "data-ontology" && v.renderDataOntology) v.renderDataOntology(main, env, ctx);
+      else main.replaceChildren(UI().el("div", "m-empty", `视角 ${view} 暂未就绪`));
+    } catch (err) {
+      if (seq !== requestSeq || state.activeView !== view) return;
+      const box = UI().el("div", "m-miss-box");
+      box.appendChild(UI().el("h4", "", `无法加载「${UI().bizTabTitle(view)}」`));
+      box.appendChild(UI().el("p", "", err && err.message ? err.message : String(err)));
+      main.replaceChildren(box);
+    }
+  }
+
+  function bindEvents() {
+    const closeBtn = $("m-sheet-close");
+    const backdrop = $("m-sheet-backdrop");
+    if (closeBtn) closeBtn.addEventListener("click", UI().closeSheet);
+    if (backdrop) backdrop.addEventListener("click", UI().closeSheet);
+
+    const backBtn = $("m-back-btn");
+    if (backBtn) {
+      backBtn.addEventListener("click", () => {
+        if (state.activeView.startsWith("m:")) goView("modules");
+        else if (MORE_SUBVIEWS.has(state.activeView)) goView("more");
+        else goView("overview");
+      });
+    }
+
+    document.querySelectorAll(".m-tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nav = btn.dataset.nav;
+        if (nav) goView(nav);
+      });
+    });
+
+    document.querySelectorAll(".m-preset-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mode = btn.dataset.preset || "default";
+        const f = (state.boot && state.boot.filters) || {};
+        state.periodMode = mode;
+        if (mode === "7d" || mode === "30d") {
+          state.filters.preset = mode;
+          state.filters.period_start = "";
+          state.filters.period_end = "";
+        } else {
+          state.filters.preset = "";
+          state.filters.period_start = f.default_period_start || "";
+          state.filters.period_end = f.default_period_end || "";
+        }
+        loadActiveView();
+      });
+    });
+
+    const fltBtn = $("m-btn-filter");
+    if (fltBtn) fltBtn.addEventListener("click", openFilterSheet);
+  }
+
+  async function boot() {
+    bindEvents();
+    try {
+      state.boot = await API().get("/api/workbench/bootstrap");
+      const roleLbl = UI().ROLE_LABELS[state.boot.role] || state.boot.role || "";
+      const pill = $("m-role-pill");
+      if (pill && pill.dataset.smbUnifiedBound !== "1") {
+        pill.textContent = state.boot.is_demo ? `演示 · ${roleLbl} ▾` : `${roleLbl} ▾`;
+      }
+      const f = state.boot.filters || {};
+      state.filters.period_start = f.default_period_start || "";
+      state.filters.period_end = f.default_period_end || "";
+      if ((f.dimensions || []).some((d) => d.dim_key === "route")) {
+        state.filters.dim_key = "route";
+      }
+      updateNavBadges();
+      loadActiveView();
+    } catch (err) {
+      const box = UI().el("div", "m-miss-box");
+      box.appendChild(UI().el("h4", "", "尚未登录或会话已失效"));
+      box.appendChild(
+        UI().el(
+          "p",
+          "",
+          `${err && err.message ? err.message : String(err)}。请先使用员工账号登录，或打开只读演示模式。`,
+        ),
+      );
+      const loginLink = UI().el("a", "m-btn-primary", "前往员工登录");
+      loginLink.setAttribute("href", "/login?next=/m");
+      loginLink.style.display = "inline-block";
+      loginLink.style.marginTop = "10px";
+      loginLink.style.textDecoration = "none";
+      box.appendChild(loginLink);
+      $("m-main").replaceChildren(box);
+    }
+  }
+
+  document.addEventListener("DOMContentLoaded", boot);
+})(window);

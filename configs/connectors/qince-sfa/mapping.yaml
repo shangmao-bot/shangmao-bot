@@ -1,0 +1,18 @@
+# 勤策 SFA 字段对照参考（内置 qince 适配器按粒度分别处理单头订单、拜访日报、发货单与月报）
+tables:
+  customers:
+    file: 直营订单页面快照.json
+    amount_unit: yuan
+    columns:
+      external_code: {source: 客户名称}
+      name: {source: 客户名称}
+      customer_role: {default: terminal}
+  sales_orders:
+    file: 直营订单页面快照.json
+    amount_unit: yuan
+    columns:
+      doc_no: {source: 订单号}
+      business_date: {source: 订单日期}
+      customer_name: {source: 客户名称}
+      header_order_amount: {source: 订货金额（元）, convert: amount}
+      order_status: {default: header_only}

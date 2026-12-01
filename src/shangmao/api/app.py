@@ -1,0 +1,617 @@
+"""FastAPI 应用：企微回调、鉴权明细页、健康检查。
+
+回调链：验签 -> 身份绑定（im_user_bindings）-> 幂等 -> 留言管道 -> 1 行回执。
+明细页：签名链接 + 认证中间件提供的企微身份 -> 绑定身份 -> RLS 会话按权限读取 -> 单次使用留痕。
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Callable, Iterable
+from datetime import datetime, timezone
+from decimal import Decimal
+from html import escape
+from pathlib import Path
+from typing import Annotated, Any
+
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+from sqlalchemy import text
+
+from shangmao.api.auth_routes import build_auth_router
+from shangmao.api.cockpit_auth import require_same_origin, resolve_viewer, try_resolve_viewer
+from shangmao.api.cockpit_queries import round_cents_decimal
+from shangmao.api.cockpit_routes import build_cockpit_router
+from shangmao.api.legal import render_agpl_footer_html
+from shangmao.api.security_headers import SecurityHeadersAndBodyLimitMiddleware
+from shangmao.api.updater_routes import build_updater_router
+from shangmao.api.v2_routes import build_v2_router
+from shangmao.api.webhook_routes import build_webhook_router
+from shangmao.api.workbench import load_pages, render_page
+from shangmao.auth.host_guard import HostGuardMiddleware
+from shangmao.auth.service import has_any_admin
+from shangmao.config import config_directory
+from shangmao.db.engine import app_engine
+from shangmao.db.session import rls_session, system_session
+from shangmao.demo import DEMO_IDENTITY
+from shangmao.im.gateway import IMGateway, InboundMessage, dedup_check
+from shangmao.im.notes import IdentityUnknown, handle_note_message, resolve_identity
+from shangmao.im.v2_commands import handle_v2_command
+from shangmao.im.wecom_app import WeComAppAdapter
+from shangmao.ontology.scenarios import (
+    list_enabled_scenarios,
+    render_ontology_coverage_page,
+    render_scenario_page,
+)
+from shangmao.security.signed_link import sign_detail_link, verify_detail_link
+from shangmao.telemetry.pilot_metrics import log_event
+
+LocalCredentials = Annotated[HTTPBasicCredentials | None, Depends(HTTPBasic(auto_error=False))]
+
+
+class CallbackMessage(BaseModel):
+    msg_id: str
+    from_user: str
+    text: str
+
+
+class CallbackBody(BaseModel):
+    encrypt_msg: str
+
+
+_PREFETCH_BOT_TOKENS: tuple[str, ...] = (
+    "slackbot",
+    "twitterbot",
+    "facebookexternalhit",
+    "telegrambot",
+    "whatsapp",
+    "discordbot",
+    "linkedinbot",
+    "wechatshareextension",
+    "larkurlpreview",
+    "feishu-preview",
+    "dingtalk-preview",
+    "googlebot",
+    "bingbot",
+    "baiduspider",
+)
+
+
+def _is_prefetch_or_preview_request(request: Request) -> bool:
+    """识别浏览器预取或 IM 链接卡片预览爬虫，避免误触发消费一次性 /d 短链。"""
+    purpose = (
+        request.headers.get("Purpose")
+        or request.headers.get("X-Purpose")
+        or request.headers.get("X-Moz")
+        or ""
+    ).strip().lower()
+    if purpose in {"prefetch", "preview", "prerender"}:
+        return True
+    sec_purpose = request.headers.get("Sec-Purpose", "").strip().lower()
+    if any(tok in sec_purpose for tok in ("prefetch", "prerender", "preview")):
+        return True
+    if request.headers.get("X-Link-Preview", "").strip() == "1":
+        return True
+    ua = request.headers.get("User-Agent", "").strip().lower()
+    return bool(ua and any(bot in ua for bot in _PREFETCH_BOT_TOKENS))
+
+
+def create_app(
+    *,
+    im: IMGateway | None = None,
+    config_dir: Path | None = None,
+    local_identity: tuple[str, str, str] | None = None,
+    decode_callback: Callable[[str], CallbackMessage] | None = None,
+    max_body_bytes: int | None = None,
+    allowed_hosts: Iterable[str] | None = None,
+    updater_http_client_factory: Callable[[], Any] | None = None,
+    webhook_http_client_factory: Callable[[], Any] | None = None,
+) -> FastAPI:
+    env_mode = (os.getenv("SMB_ENVIRONMENT") or "local").strip().lower()
+    enable_openapi = os.getenv("SMB_ENABLE_OPENAPI") == "1" and env_mode != "prod"
+    app = FastAPI(
+        title="商贸Bot",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url="/openapi.json" if enable_openapi else None,
+    )
+    app.add_middleware(SecurityHeadersAndBodyLimitMiddleware, max_body_bytes=max_body_bytes)
+    app.add_middleware(HostGuardMiddleware, allowed_hosts=allowed_hosts, config_dir=config_dir)
+    verifier = WeComAppAdapter()
+    outbox = im  # 依赖注入：测试用内存适配器，生产接真实企微
+
+    static = Path(__file__).parent / "static"
+    app.mount("/static", StaticFiles(directory=static), name="static")
+    app.include_router(build_auth_router(local_identity=local_identity, config_dir=config_dir))
+    app.include_router(
+        build_updater_router(
+            local_identity=local_identity,
+            http_client_factory=updater_http_client_factory,
+        )
+    )
+    app.include_router(
+        build_webhook_router(
+            config_dir=config_dir,
+            local_identity=local_identity,
+            http_client_factory=webhook_http_client_factory,
+        )
+    )
+    app.include_router(
+        build_cockpit_router(config_dir=config_dir, local_identity=local_identity)
+    )
+    app.include_router(build_v2_router(config_dir=config_dir, local_identity=local_identity))
+
+    @app.get("/", response_class=HTMLResponse)
+    def home(
+        request: Request,
+        credentials: LocalCredentials,
+        demo: int = 0,
+        doc_no: str = "",
+        page: str = "",
+        selector: str = "",
+        route: str = "",
+        local: int = 0,
+    ) -> str:
+        status = "尚未接入数据"
+        rows = []
+        facts = ""
+        hidden = ""
+        if local and local_identity and not credentials:
+            raise HTTPException(
+                401, "输入本机工作台账号与口令", headers={"WWW-Authenticate": "Basic"}
+            )
+        ctx = try_resolve_viewer(request, demo, credentials, local_identity)
+        if ctx is not None:
+            identity = (ctx.tenant_id, ctx.user_id, ctx.role)
+            is_demo = ctx.is_demo
+            status = "演示数据" if is_demo else "企业数据"
+            if is_demo:
+                hidden = '<input type="hidden" name="demo" value="1">'
+            with rls_session(*identity, engine=app_engine()) as session:
+                pages = load_pages(config_directory(config_dir))
+                scenarios = {
+                    s["template_id"]: s
+                    for s in list_enabled_scenarios(session, identity[0], role=identity[2])
+                }
+                suffix = "&amp;demo=1" if is_demo else ""
+                nav_items: list[str] = []
+                if identity[2] != "sales":
+                    nav_items.append(
+                        f"<a href='/?page=_ontology{suffix}'>本体覆盖度地图</a>"
+                    )
+                    nav_items.extend(
+                        f"<a href='/?page={escape(key, quote=True)}{suffix}'>{escape(p.title)}</a>"
+                        for key, p in pages.items()
+                    )
+                nav_items.extend(
+                    f"<a href='/?page={escape(tid, quote=True)}{suffix}'>"
+                    f"{escape(sc['title'])}</a>"
+                    for tid, sc in scenarios.items()
+                )
+                if nav_items:
+                    facts = "<nav>" + " · ".join(nav_items) + "</nav>"
+                if page:
+                    if page == "_ontology" and identity[2] != "sales":
+                        hidden += "<input type='hidden' name='page' value='_ontology'>"
+                        facts += render_ontology_coverage_page(
+                            session, identity[0], role=identity[2], demo=is_demo
+                        )
+                    elif identity[2] != "sales" and page in pages:
+                        hidden += f"<input type='hidden' name='page' value='{escape(page)}'>"
+                        facts += render_page(session, pages[page], selector, is_demo)
+                    elif page in scenarios:
+                        hidden += f"<input type='hidden' name='page' value='{escape(page)}'>"
+                        facts += render_scenario_page(
+                            session,
+                            identity[0],
+                            page,
+                            scenarios[page]["params"],
+                            selector=selector,
+                            demo=is_demo,
+                        )
+                    else:
+                        raise HTTPException(404, "实例中没有这个页面")
+                orders = session.execute(
+                    text(
+                        "SELECT o.business_date, o.doc_no, c.name, o.route_name,"
+                        "       o.order_status, o.header_order_amount_cents,"
+                        "       o.header_amount_source,"
+                        "       (SELECT COUNT(*) FROM std_sales_order_lines l"
+                        "        WHERE l.order_id = o.order_id) AS line_count,"
+                        "       (SELECT SUM(l.trade_qty * l.trade_unit_price_cents)"
+                        "        FROM std_sales_order_lines l WHERE l.order_id = o.order_id)"
+                        "         AS lines_amount_cents"
+                        " FROM std_sales_orders o"
+                        " JOIN std_customers c ON c.customer_id = o.billing_customer_id"
+                        " WHERE (:doc='' OR o.doc_no=:doc) AND (:route='' OR o.route_name=:route)"
+                        " ORDER BY o.business_date DESC, o.doc_no"
+                        " LIMIT 100"
+                    ),
+                    {"doc": doc_no, "route": route},
+                )
+                for (
+                    day,
+                    number,
+                    customer,
+                    route_name,
+                    order_status,
+                    hdr_amt,
+                    hdr_src,
+                    line_cnt,
+                    lines_amt,
+                ) in orders:
+                    link = sign_detail_link("/d", f"sales_order:{number}")
+                    if is_demo:
+                        link += "&demo=1"
+                    if order_status == "pending_confirmation":
+                        if hdr_amt is not None:
+                            amt_text = f"{int(hdr_amt) / 100:.2f} 元（待财务确认）"
+                        else:
+                            amt_text = "待财务确认"
+                    elif int(line_cnt or 0) > 0 and lines_amt is not None:
+                        lines_cents = round_cents_decimal(Decimal(str(lines_amt)))
+                        amt_text = f"{lines_cents / 100:.2f} 元（明细）"
+                    elif hdr_amt is not None:
+                        src_tag = hdr_src or "单头订货金额"
+                        amt_text = f"{int(hdr_amt) / 100:.2f} 元（{escape(str(src_tag))}）"
+                    else:
+                        amt_text = "金额待核"
+                    rows.append(
+                        f"<tr><td>{day}</td><td><a href='{escape(link)}'>"
+                        f"{escape(number)}</a></td><td>{escape(customer)}</td>"
+                        f"<td>{escape(route_name or '待核')}</td>"
+                        f"<td>{amt_text}</td></tr>"
+                    )
+        elif local_identity:
+            status = '<a href="/?local=1">登录本机工作台</a> · <a href="/login">多账号登录</a>'
+        else:
+            auth_parts: list[str] = ['<a href="/login">员工账号登录</a>']
+            try:
+                if not has_any_admin():
+                    auth_parts.append('<a href="/setup">首次初始化</a>')
+            except Exception:
+                pass
+            if os.getenv("SMB_DEMO_MODE") == "1":
+                auth_parts.append('<a href="/?demo=1">打开演示数据</a>')
+            status = " · ".join(auth_parts)
+        from string import Template
+
+        template = Template((static / "home.html").read_text())
+        is_demo_q = demo and os.getenv("SMB_DEMO_MODE") == "1"
+        cockpit_href = "/cockpit?demo=1" if is_demo_q else "/cockpit"
+        v2_href = "/v2?demo=1" if is_demo_q else "/v2"
+        mobile_href = "/m?demo=1" if is_demo_q else "/m"
+        if ctx is not None:
+            hero_sub = (
+                "查看本人辖区业绩看板、门店动销与今日跟进；下方可按单号/线路核查原始单据。"
+                if ctx.role == "sales"
+                else (
+                    "3 秒看清公司全盘经营全貌、毛利趋势、核心指标与热更新看板；"
+                    "下方用于查原始单据与商贸本体。"
+                )
+            )
+            hero_banner = (
+                '<section class="smb-home-hero" aria-label="经营全貌直达">'
+                "<div><strong>📊 一键直达经营全貌驾驶舱</strong>"
+                f"<p>{hero_sub}</p></div>"
+                f'<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
+                f'<a class="smb-home-cta" href="{cockpit_href}">进入经营全貌驾驶舱 →</a>'
+                f'<a href="{v2_href}">今日要办与核验</a>'
+                f'<a href="{mobile_href}">📱 手机版</a>'
+                "</div></section>"
+            )
+        else:
+            hero_banner = (
+                '<section class="smb-home-hero" aria-label="工作台快速入口">'
+                "<div><strong>📊 商贸Bot 经营决策与数据工作台</strong>"
+                "<p>登录后默认直达经营全貌驾驶舱，手机访问自动切换单手竖屏手机版。</p></div>"
+                '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
+                '<a class="smb-home-cta" href="/login">登录进入经营全貌 →</a>'
+                "</div></section>"
+            )
+        return template.substitute(
+            status=status,
+            cockpit_link=(
+                f'<a href="{cockpit_href}">经营驾驶舱</a>'
+                f' <a href="{v2_href}">V2.0 行动闭环</a>'
+            ),
+            hero_banner=hero_banner,
+            hidden=hidden,
+            filter=escape(doc_no),
+            rows="".join(rows) or '<tr><td colspan="5">暂无单据</td></tr>',
+            facts=facts,
+            selector=escape(selector),
+            route=escape(route),
+            agpl_footer=render_agpl_footer_html(),
+        )
+
+    @app.get("/healthz")
+    def healthz() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    def favicon() -> Response:
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+            '<rect width="32" height="32" rx="8" fill="#1e3a8a"/>'
+            '<rect x="6" y="17" width="4" height="9" rx="1.5" fill="#9bb3f7"/>'
+            '<rect x="14" y="12" width="4" height="14" rx="1.5" fill="#ffd76a"/>'
+            '<rect x="22" y="7" width="4" height="19" rx="1.5" fill="#ffffff"/>'
+            "</svg>"
+        )
+        return Response(content=svg, media_type="image/svg+xml")
+
+    @app.post("/im/wecom/callback")
+    def wecom_callback(
+        body: CallbackBody,
+        msg_signature: str = "",
+        timestamp: str = "",
+        nonce: str = "",
+    ) -> dict[str, str]:
+        if not verifier.verify_callback(msg_signature, timestamp, nonce, body.encrypt_msg):
+            raise HTTPException(status_code=401, detail="signature invalid")
+        if decode_callback is None:
+            raise HTTPException(status_code=503, detail="callback decoder not configured")
+        message = decode_callback(body.encrypt_msg)
+        engine = app_engine()
+        with system_session(engine=engine) as s:
+            try:
+                tenant, user, role = resolve_identity(s, "wecom_app", message.from_user)
+            except IdentityUnknown:
+                raise HTTPException(status_code=403, detail="user not bound") from None
+        with rls_session(tenant, user, role, engine=engine) as s:
+            msg = InboundMessage(
+                tenant_id=tenant,
+                channel="wecom_app",
+                msg_id=message.msg_id,
+                from_user=message.from_user,
+                text=message.text,
+                timestamp=datetime.now(timezone.utc).isoformat(),
+            )
+            cmd_res = handle_v2_command(s, msg, user_id=user, role=role)
+            if cmd_res is None:
+                result = handle_note_message(s, msg, user_id=user)
+                log_event(
+                    s,
+                    tenant,
+                    "wecom_note",
+                    actor=user,
+                    payload={"msg_id": message.msg_id, "duplicated": result.duplicated},
+                )
+                receipt_text = result.receipt_text
+                duplicated = result.duplicated
+            else:
+                log_event(
+                    s,
+                    tenant,
+                    "wecom_v2_command",
+                    actor=user,
+                    payload={
+                        "msg_id": message.msg_id,
+                        "command": cmd_res.command,
+                        "duplicated": cmd_res.duplicated,
+                    },
+                )
+                receipt_text = cmd_res.receipt_text
+                duplicated = cmd_res.duplicated
+        if outbox is not None and not duplicated:
+            outbox.send_text(tenant, message.from_user, receipt_text)
+        return {"status": "accepted", "reply": receipt_text}
+
+    @app.get("/d")
+    @app.post("/d")
+    def detail_page(
+        request: Request,
+        response: Response,
+        credentials: LocalCredentials,
+        doc: str = "",
+        exp: int = 0,
+        sig: str = "",
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store, private"
+        response.headers["X-Robots-Tag"] = "noindex, nofollow"
+        if request.method == "GET" and _is_prefetch_or_preview_request(request):
+            raise HTTPException(
+                status_code=403,
+                detail="prefetch or link preview blocked without consuming link",
+            )
+        if request.method == "POST":
+            require_same_origin(request, require_csrf_header=False)
+        ctx = resolve_viewer(request, demo, credentials, local_identity)
+        tenant, user, role = ctx.tenant_id, ctx.user_id, ctx.role
+        if not verify_detail_link(doc, exp, sig):
+            raise HTTPException(status_code=403, detail="link invalid or expired")
+        engine = app_engine()
+        # doc 形如 sales_order:S-217；按当前登录人 RLS 读取，越权即空
+        kind, _, ref = doc.partition(":")
+        if kind not in ("sales_order", "return", "evidence") or not ref:
+            raise HTTPException(status_code=400, detail="unsupported doc kind")
+        with rls_session(tenant, user, role, engine=engine) as s:
+            detail_out: dict[str, Any] | None = None
+            if kind == "evidence":
+                if role == "sales":
+                    raise HTTPException(404, "该岗位不可读原始凭据")
+                ev_row = (
+                    s.execute(
+                        text(
+                            "SELECT jsonb_agg(jsonb_build_object('table',doc_type,'batch',batch_id,"
+                            "'row',payload) ORDER BY batch_id,id) AS records FROM raw_documents "
+                            "WHERE tenant_id=:tenant AND payload->>'doc_no'=:ref HAVING COUNT(*)>0"
+                        ),
+                        {"tenant": tenant, "ref": ref},
+                    )
+                    .mappings()
+                    .first()
+                )
+                detail_out = dict(ev_row) if ev_row is not None else None
+            elif kind == "return":
+                ret_row = (
+                    s.execute(
+                        text(
+                            "SELECT r.return_id, r.doc_no, r.business_date,"
+                            "       c.name AS customer_name,"
+                            "       r.header_return_amount_cents, r.header_amount_source,"
+                            "       r.return_status,"
+                            "       (SELECT COUNT(*) FROM std_return_lines l"
+                            "        WHERE l.return_id = r.return_id) AS line_count,"
+                            "       (SELECT SUM(l.trade_qty * l.trade_unit_price_cents)"
+                            "        FROM std_return_lines l WHERE l.return_id = r.return_id)"
+                            "         AS lines_amount_cents"
+                            " FROM std_returns r"
+                            " JOIN std_customers c ON c.customer_id = r.customer_id"
+                            " WHERE r.doc_no = :ref"
+                        ),
+                        {"ref": ref},
+                    )
+                    .mappings()
+                    .first()
+                )
+                if ret_row is not None:
+                    r_cnt = int(ret_row["line_count"] or 0)
+                    r_lines_amt = ret_row["lines_amount_cents"]
+                    r_hdr_amt = ret_row["header_return_amount_cents"]
+                    r_hdr_src = ret_row["header_amount_source"]
+                    r_st = str(ret_row["return_status"] or "confirmed")
+                    if r_st != "confirmed":
+                        r_amt_cents = None
+                        r_amt_label = "退货金额待核"
+                        r_amt_src = str(r_hdr_src or "退货状态或归属待核")
+                        r_amt_status = "pending"
+                    elif r_cnt > 0 and r_lines_amt is not None:
+                        r_amt_cents = round_cents_decimal(Decimal(str(r_lines_amt)))
+                        r_amt_label = "已确认销退金额"
+                        r_amt_src = "退货商品明细行"
+                        r_amt_status = "from_lines"
+                    elif r_hdr_amt is not None:
+                        r_amt_cents = int(r_hdr_amt)
+                        r_amt_label = "已确认销退金额"
+                        r_amt_src = str(r_hdr_src or "退货单头已结款金额")
+                        r_amt_status = "header_only"
+                    else:
+                        r_amt_cents = None
+                        r_amt_label = "退货金额待核"
+                        r_amt_src = str(r_hdr_src or "退货单缺金额与明细行")
+                        r_amt_status = "pending"
+                    detail_out = {
+                        "doc_no": ret_row["doc_no"],
+                        "business_date": ret_row["business_date"],
+                        "customer_name": ret_row["customer_name"],
+                        "amount_cents": r_amt_cents,
+                        "amount_label": r_amt_label,
+                        "amount_source": r_amt_src,
+                        "amount_status": r_amt_status,
+                        "return_status": r_st,
+                        "line_count": r_cnt,
+                    }
+            else:
+                raw_row = (
+                    s.execute(
+                        text(
+                            "SELECT o.order_id, o.doc_no, o.business_date, c.name AS customer_name,"
+                            "       o.header_order_amount_cents, o.header_amount_source,"
+                            "       o.order_status,"
+                            "       (SELECT COUNT(*) FROM std_sales_order_lines l"
+                            "        WHERE l.order_id = o.order_id) AS line_count,"
+                            "       (SELECT SUM(l.trade_qty * l.trade_unit_price_cents)"
+                            "        FROM std_sales_order_lines l WHERE l.order_id = o.order_id)"
+                            "         AS lines_amount_cents"
+                            " FROM std_sales_orders o"
+                            " JOIN std_customers c ON c.customer_id = o.billing_customer_id"
+                            " WHERE o.doc_no = :ref"
+                        ),
+                        {"ref": ref},
+                    )
+                    .mappings()
+                    .first()
+                )
+                if raw_row is not None:
+                    line_cnt = int(raw_row["line_count"] or 0)
+                    lines_amt = raw_row["lines_amount_cents"]
+                    hdr_amt = raw_row["header_order_amount_cents"]
+                    hdr_src = raw_row["header_amount_source"]
+                    o_status = str(raw_row["order_status"] or "confirmed")
+                    if o_status == "pending_confirmation":
+                        amt_cents = (
+                            int(hdr_amt)
+                            if hdr_amt is not None
+                            else (
+                                round_cents_decimal(Decimal(str(lines_amt)))
+                                if lines_amt is not None
+                                else None
+                            )
+                        )
+                        amt_label = (
+                            "待审批订货金额"
+                            if (hdr_src and "待审批" in str(hdr_src))
+                            else "待财务确认计划金额"
+                        )
+                        amt_source = str(hdr_src or "待确认单据（不计入退前销售）")
+                        amt_status = "pending_confirmation"
+                        net_status = "待财务确认/未审批，不计入正式退前销售与净销售"
+                    elif line_cnt > 0 and lines_amt is not None:
+                        amt_cents = round_cents_decimal(Decimal(str(lines_amt)))
+                        amt_label = "退前销售金额"
+                        amt_source = "商品明细行"
+                        amt_status = "from_lines"
+                        net_status = "以退前明细行及关联销退核算"
+                    elif hdr_amt is not None:
+                        amt_cents = int(hdr_amt)
+                        amt_label = "订货金额"
+                        amt_source = str(hdr_src or "订单单头快照（无商品明细行）")
+                        amt_status = "header_only"
+                        net_status = "净销售待核（缺商品明细行与退货凭据）"
+                    else:
+                        amt_cents = None
+                        amt_label = "金额待核"
+                        amt_source = str(hdr_src or "订单单头缺少金额且无商品明细行")
+                        amt_status = "pending"
+                        net_status = "净销售待核（缺金额与商品明细行）"
+                    amb_rows = []
+                    if role != "sales" and line_cnt == 0 and o_status == "pending_confirmation":
+                        amb_raw = s.execute(
+                            text(
+                                "SELECT payload FROM raw_documents"
+                                " WHERE tenant_id = :t"
+                                "   AND doc_type = 'zhoupu_ambiguous_sales_line'"
+                                "   AND payload->>'doc_no' = :dn"
+                                " ORDER BY id"
+                            ),
+                            {"t": tenant, "dn": ref},
+                        ).scalars().all()
+                        amb_rows = [dict(r) for r in amb_raw if r]
+                        if amb_rows:
+                            amt_status = "ambiguous_pending"
+                            amt_label = "待核金额（同单同品多行无行号/结算号）"
+                            net_status = (
+                                "同单同 SKU 多行缺少行号与结算单号，整组待核不计入已确认销售"
+                            )
+                    detail_out = {
+                        "doc_no": raw_row["doc_no"],
+                        "business_date": raw_row["business_date"],
+                        "customer_name": raw_row["customer_name"],
+                        "amount_cents": amt_cents,
+                        "amount_label": amt_label,
+                        "amount_source": amt_source,
+                        "amount_status": amt_status,
+                        "order_status": o_status,
+                        "line_count": line_cnt,
+                        "net_sales_status": net_status,
+                    }
+                    if amb_rows:
+                        detail_out["ambiguous_rows"] = amb_rows
+            if detail_out is None:
+                raise HTTPException(status_code=404, detail="not found or not permitted")
+            if not dedup_check(s, tenant, "detail_link", sig):
+                raise HTTPException(status_code=410, detail="link already used")
+            log_event(s, tenant, "detail_link_open", actor=user, payload={"doc": doc})
+            return {
+                "doc": doc,
+                "detail": detail_out,
+                "source": "演示数据" if (tenant, user, role) == DEMO_IDENTITY else "企业数据",
+            }
+
+    return app

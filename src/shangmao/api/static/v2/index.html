@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>商贸Bot V2.0 行动闭环与业财工作台</title>
+  <link rel="stylesheet" href="/static/cockpit/cockpit.css">
+  <link rel="stylesheet" href="/static/cockpit/unified_nav.css">
+  <style>
+    .ck-nav button.locked { opacity: .45; cursor: not-allowed; }
+    .v2-panel.hidden, .v2-msg.hidden { display: none; }
+    .v2-form { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: flex-end; margin-bottom: 12px; }
+    .v2-form label { display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; color: var(--muted); }
+    .v2-form input, .v2-form select, .v2-form textarea {
+      font: inherit; font-size: 13px; padding: 5px 8px; border: 1px solid #cbd5e1;
+      border-radius: 6px; background: #fff; color: var(--ink); min-width: 130px;
+    }
+    .v2-form textarea { min-width: 320px; min-height: 82px; font-family: ui-monospace, monospace; font-size: 12px; }
+    .v2-note { font-size: 11.5px; color: var(--muted); }
+    .v2-msg { padding: 10px 14px; border-radius: 8px; margin-bottom: 12px; font-size: 13px; }
+    .v2-msg.err { background: #fee2e2; color: #991b1b; }
+    .v2-msg.ok { background: #dcfce7; color: #166534; }
+    .v2-pre {
+      white-space: pre-wrap; word-break: break-word; background: #f8fafc;
+      border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; font-size: 12.5px;
+    }
+    .v2-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+    .v2-actions input, .v2-actions select {
+      font: inherit; font-size: 12.5px; padding: 4px 8px; border: 1px solid #cbd5e1;
+      border-radius: 6px; background: #fff; color: var(--ink);
+    }
+    .v2-chart-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 14px; margin: 12px 0; }
+    .v2-chart-card { background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+    .v2-chart-card h4 { margin: 0 0 8px; font-size: 13px; color: var(--ink); }
+    .v2-chart { width: 100%; height: 280px; }
+    .v2-sim-banner {
+      background: #fef3c7; border: 2px solid #d97706; color: #92400e;
+      border-radius: 8px; padding: 10px 14px; margin-bottom: 12px;
+      font-weight: 700; font-size: 13.5px;
+    }
+    .v2-close-box {
+      margin-top: 8px; padding: 10px 12px; background: #f8fafc;
+      border: 1px dashed #cbd5e1; border-radius: 8px;
+    }
+    .v2-close-box .v2-form { margin-bottom: 4px; }
+    .todo-item { margin-bottom: 10px; }
+    .todo-item p { margin: 6px 0; }
+    .todo-item details { margin-top: 6px; font-size: 12.5px; }
+    .todo-item ul, .v2-disc ul { margin: 6px 0 0 18px; }
+    .v2-disc { margin-top: 12px; font-size: 12.5px; }
+    .v2-disc summary { cursor: pointer; color: var(--muted); }
+    .v2-sub { margin-top: 14px; }
+  </style>
+</head>
+<body>
+  <div id="smb-unified-bar" data-active="v2"></div>
+  <header class="ck-header">
+    <div class="hd-top">
+      <div>
+        <h1>商贸Bot V2.0 工作台 <small>信号 → 策略卡 → A/B/C 核验 → 业财原语 → 临期清库 → 历史沙盘</small></h1>
+      </div>
+      <div class="hd-meta">
+        <span id="hd-identity">身份校验中…</span> ｜
+        <a id="hd-home" href="/">返回首页</a> ｜
+        <a id="hd-cockpit" href="/cockpit">经营驾驶舱</a>
+      </div>
+    </div>
+    <nav id="v2-nav" class="ck-nav" aria-label="V2.0 工作台面板"></nav>
+  </header>
+
+  <main id="v2-main" class="ck-main">
+    <div id="v2-msg" class="v2-msg hidden" role="status"></div>
+
+    <!-- 1. 今日要办 + A/B/C 三级核验结案 -->
+    <section id="panel-today" class="v2-panel hidden" aria-label="今日要办">
+      <div class="v2-form">
+        <label>截至日期 <input id="today-asof" type="date"></label>
+        <label>每日展示上限（1~3） <input id="today-cap" type="number" min="1" max="3" step="1" value="3"></label>
+        <button id="btn-today" class="btn-primary" type="button">刷新今日要办</button>
+      </div>
+      <div id="today-body" class="loading-box">正在加载今日要办…</div>
+    </section>
+
+    <!-- 2. L1 毛利瀑布（含离线 ECharts 5 瀑布桥接图） -->
+    <section id="panel-waterfall" class="v2-panel hidden" aria-label="L1 毛利瀑布">
+      <div class="v2-form">
+        <label>基期（YYYY-MM） <input id="wf-base" type="month"></label>
+        <label>当期（YYYY-MM） <input id="wf-curr" type="month"></label>
+        <label>切分维度
+          <select id="wf-dim">
+            <option value="">跟随锁文件默认</option>
+            <option value="brand_x_channel">品牌 × 渠道</option>
+            <option value="category_x_channel">品类 × 渠道</option>
+            <option value="category_x_region">品类 × 片区</option>
+          </select>
+        </label>
+        <button id="btn-wf" class="btn-primary" type="button">计算三因子瀑布</button>
+      </div>
+      <div id="wf-body" class="loading-box">仅限 boss / finance / admin；输入基期与当期后点击计算。</div>
+    </section>
+
+    <!-- 3. Wave 1/2 业财核验 + 坎级三本账 + 三级倒挂 + 影子验收 -->
+    <section id="panel-finance" class="v2-panel hidden" aria-label="Wave 1/2 业财与验收">
+      <div class="card">
+        <div class="card-hd">
+          <h3>Wave 1：凭据守恒 / 防双算审计</h3>
+          <small>按凭证号校验分摊守恒；填写毛利一（整数分）时同步审计补贴重复抵扣</small>
+        </div>
+        <div class="v2-form">
+          <label>期间（YYYY-MM） <input id="va-period" type="month"></label>
+          <label>毛利一（整数分，可选） <input id="va-gp1" type="number" step="1" min="0" placeholder="如 1250000"></label>
+          <label>凭证号（可选） <input id="va-voucher" type="text" placeholder="留空 = 全量"></label>
+          <button id="btn-va" class="btn-primary" type="button">开始审计</button>
+        </div>
+        <div id="va-body"></div>
+      </div>
+
+      <div class="card v2-sub">
+        <div class="card-hd">
+          <h3>Wave 1：活动自担 ROI</h3>
+          <small>T+N 复盘期对比基期日均；缺成本 / 空窗口 / 跨期红冲一律锁定，恒不施加季节系数</small>
+        </div>
+        <div class="v2-form">
+          <label>活动 ID <input id="roi-cid" type="text" placeholder="如 CP-2026-11"></label>
+          <label>活动期（YYYY-MM） <input id="roi-camp" type="month"></label>
+          <label>基期（YYYY-MM） <input id="roi-base" type="month"></label>
+          <label>T+N 天数 <input id="roi-tn" type="number" min="1" step="1" value="3"></label>
+          <button id="btn-roi" class="btn-primary" type="button">评估 ROI</button>
+        </div>
+        <div id="roi-body"></div>
+      </div>
+
+      <div class="card v2-sub">
+        <div class="card-hd">
+          <h3>Wave 2：三级倒挂与票面保本返利率</h3>
+          <small>扫描当期非赠品 L1 账面倒挂与票面保本返利率；可填财务签认复核阈值（如 0.05）</small>
+        </div>
+        <div class="v2-form">
+          <label>期间（YYYY-MM） <input id="inv2-period" type="month"></label>
+          <label>复核阈值（0.01~0.50，可选） <input id="inv2-thresh" type="text" placeholder="如 0.05"></label>
+          <button id="btn-inv2" class="btn-primary" type="button">扫描倒挂</button>
+        </div>
+        <div id="inv2-body"></div>
+      </div>
+
+      <div class="card v2-sub">
+        <div class="card-hd">
+          <h3>Wave 2：品牌返利坎级凑单「三本账」多品牌资金统筹排序</h3>
+          <small>必须附书面协议凭据；按「每万元占压资金换取返利」统一排序，严禁一键下单与越过防窜货上限</small>
+        </div>
+        <div class="v2-form">
+          <label>截至日期 <input id="rt-asof" type="date"></label>
+          <label>书面协议清单（JSON 数组）
+            <textarea id="rt-json">[
+  {
+    "brand": "饮料",
+    "period": "2026-11",
+    "written_protocol_ref": "PROTO-2026-Q4",
+    "valid_from": "2026-11-01",
+    "valid_to": "2026-11-30",
+    "tier_mode": "cliff_all_units",
+    "protocol_basis": "erp_net_purchase",
+    "tiers": [{"threshold_cents": 5000000, "rate": "0.03"}, {"threshold_cents": 8000000, "rate": "0.05"}],
+    "max_local_sell_through_days": 30
+  }
+]</textarea>
+          </label>
+          <button id="btn-rt" class="btn-primary" type="button">测算三本账并排序</button>
+        </div>
+        <div id="rt-body"></div>
+      </div>
+
+      <div class="card v2-sub">
+        <div class="card-hd">
+          <h3>V2-WO-05：首客影子运行月度五门禁验收</h3>
+          <small>对平与凭证守恒 / A 级自动关闭率 ≥80% / 忽略附原因 ≥90% / FDE 人时 / 真人盲选 α</small>
+        </div>
+        <div class="v2-form">
+          <label>验收月度（YYYY-MM） <input id="sh-period" type="month"></label>
+          <button id="btn-sh" class="btn-primary" type="button">生成月度验收报告</button>
+        </div>
+        <div id="sh-body"></div>
+      </div>
+    </section>
+
+    <!-- 4. 安全带、主数据与临期分级清库（含 3 张离线 ECharts 5 图表） -->
+    <section id="panel-health" class="v2-panel hidden" aria-label="安全带、主数据与临期清库">
+      <div class="v2-form">
+        <label>截至日期（可选） <input id="hf-asof" type="date"></label>
+        <label>安全带分类筛选
+          <select id="hf-inv">
+            <option value="">全部 6 项</option>
+            <option value="sf_01_ar_overdue_or_credit_breach">sf_01 应收超账期/授信</option>
+            <option value="sf_02_payment_vs_ar_gap">sf_02 收款与核销缺口</option>
+            <option value="sf_03_large_negative_stock">sf_03 大额负库存</option>
+            <option value="sf_04_large_return_or_reversal">sf_04 大额退货/跨月红冲</option>
+            <option value="sf_05_expired_policy_in_use">sf_05 过期政策成交</option>
+            <option value="sf_06_verified_cost_inversion_and_near_expiry">sf_06 成本倒挂/临期</option>
+          </select>
+        </label>
+        <label>主数据检查项筛选
+          <select id="hf-check">
+            <option value="">全部 8 类</option>
+            <option value="md_01_pack_conversion_missing">md_01 换算缺失</option>
+            <option value="md_02_multi_sku_single_barcode">md_02 一码多品</option>
+            <option value="md_03_unit_price_3x_mismatch">md_03 单价3倍异常</option>
+            <option value="md_04_spec_family_unmerged">md_04 规格族未归并</option>
+            <option value="md_05_terminated_rep_orphan_customer">md_05 孤儿客户</option>
+            <option value="md_06_duplicate_customer_candidate">md_06 疑似重复客户</option>
+            <option value="md_07_missing_payment_term_or_role">md_07 缺账期或角色</option>
+            <option value="md_08_expired_policy_still_transacting">md_08 过期政策成交</option>
+          </select>
+        </label>
+        <label>临期档位筛选
+          <select id="hf-tier">
+            <option value="">全部可售临期档</option>
+            <option value="expired">已过期（≤0天）</option>
+            <option value="ratio_breach">剩余保质期占比越线</option>
+            <option value="tier_30d">紧急（≤30天）</option>
+            <option value="tier_45d">关注（31-45天）</option>
+            <option value="tier_60d">预警（46-60天）</option>
+          </select>
+        </label>
+        <label>列表展示条数
+          <select id="hf-limit">
+            <option value="100" selected>前 100 条（按优先序）</option>
+            <option value="300">前 300 条</option>
+            <option value="1000">前 1000 条</option>
+          </select>
+        </label>
+        <button id="btn-hf" class="btn-primary" type="button">运行全量体检与临期测算</button>
+      </div>
+      <div id="sf-body" class="loading-box">点击「运行全量体检与临期测算」评估资金安全带、主数据脏点与临期清库。</div>
+      <div id="exp-body"></div>
+      <div id="md-body"></div>
+    </section>
+
+    <!-- 5. 历史账套 What-If 只读试算沙盘（L1 硬锁 boss / finance） -->
+    <section id="panel-sandbox" class="v2-panel hidden" aria-label="历史账套 What-If 试算沙盘">
+      <div class="v2-sim-banner">[沙盘试算｜未生效｜未写回系统] —— 仅限 boss / finance；PostgreSQL 内核只读事务锁；强制三档情景敏感度矩阵，经 Verifier 2.0 校验</div>
+      <div class="card">
+        <div class="v2-form">
+          <label>历史月份（YYYY-MM） <input id="sb-period" type="month"></label>
+          <label>品类筛选（可选） <input id="sb-cat" type="text" placeholder="留空 = 全账套"></label>
+          <label>调价基点（-5000~5000） <input id="sb-price" type="number" step="50" value="-300"></label>
+          <label>买赠成本比例（0~0.50） <input id="sb-gift" type="text" value="0.05"></label>
+          <label>额外促销费（整数分） <input id="sb-promo" type="number" step="1000" min="0" value="0"></label>
+          <label>提成变动基点 <input id="sb-comm" type="number" step="25" value="0"></label>
+          <button id="btn-sb" class="btn-primary" type="button">运行三档情景试算</button>
+        </div>
+        <div id="sb-body" class="loading-box">设置试算参数后点击「运行三档情景试算」。</div>
+      </div>
+    </section>
+
+    <!-- 6. 生效参数解释单 + Config Lint 只读预演 -->
+    <section id="panel-config" class="v2-panel hidden" aria-label="生效参数与配置预演">
+      <div id="cfg-body" class="loading-box">正在加载生效参数解释单…</div>
+      <div id="cfg-lint-card" class="card v2-sub hidden">
+        <div class="card-hd">
+          <h3>Config Lint 8 条红线只读预演</h3>
+          <small>仅内存编译校验（零写盘）；可即时检测跨层冲突、安全禁列退化、未签认参数猜测与行为族超 5 参</small>
+        </div>
+        <div class="v2-form">
+          <label>候选参数列表（JSON 数组）
+            <textarea id="lint-json">[
+  {"key": "security.deployment_mode", "value": "pure_on_premise_template_only", "layer": "L1_security_and_safety_floor", "source": "q1_1", "signoff_owner": "boss", "evidence_ref": "PILOT-01"},
+  {"key": "finance.tax_caliber", "value": "tax_inclusive", "layer": "L2_customer_finance_signoff", "source": "q3_1", "signoff_owner": "finance", "evidence_ref": "FIN-01"},
+  {"key": "finance.waterfall_split_dimension", "value": "brand_x_channel", "layer": "L2_customer_finance_signoff", "source": "q3_5", "signoff_owner": "finance", "evidence_ref": "FIN-02"}
+]</textarea>
+          </label>
+          <label>已登记凭据号（逗号分隔）<input id="lint-ev" type="text" value="PILOT-01,FIN-01,FIN-02"></label>
+          <label>已授权签认人（逗号分隔）<input id="lint-own" type="text" value="boss,finance"></label>
+          <button id="btn-lint" class="btn-primary" type="button">执行 Config Lint 预演</button>
+        </div>
+        <div id="lint-body"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer id="v2-license-footer" class="ck-disclosure smb-agpl-footer"><!--SMB_AGPL_FOOTER--></footer>
+
+  <script src="/static/cockpit/echarts.min.js"></script>
+  <script src="/static/cockpit/api.js"></script>
+  <script src="/static/v2/v2_app.js"></script>
+  <script src="/static/cockpit/unified_nav.js"></script>
+</body>
+</html>

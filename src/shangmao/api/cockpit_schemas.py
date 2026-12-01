@@ -1,0 +1,200 @@
+"""驾驶舱工作台强类型响应与请求模型（WO-28）。"""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+)
+
+
+class DisclosureOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    cutoff_at: str
+    caliber_note: str
+    quarantine_pending_rows: int | None = None
+    quarantine_pending_amount_cents: int | None = None
+    unbound_dimension_rows: int = 0
+    missing_expiry_rows: int = 0
+    note: str = ""
+    _hide_quarantine: bool = PrivateAttr(default=False)
+
+    @model_serializer(mode="wrap")
+    def _omit_null_quarantine(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if self._hide_quarantine:
+            data.pop("quarantine_pending_rows", None)
+            data.pop("quarantine_pending_amount_cents", None)
+        return data
+
+
+class AvailabilityBlock(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["ready", "partial", "locked"]
+    missing_tables: list[str] = Field(default_factory=list)
+    missing_dimensions: list[str] = Field(default_factory=list)
+    unlock_hint: str = ""
+
+
+class CockpitMeta(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    tenant_source: Literal["演示数据", "企业数据"]
+    role: str
+    user_id: str
+    period_start: str
+    period_end: str
+    as_of_date: str
+    dim_key: str | None = None
+    dim_node: str | None = None
+    dimension_as_of: Literal["event_date", "current"] = "event_date"
+    warehouse: str | None = None
+    sku: str | None = None
+    category: str | None = None
+
+
+class TabDescriptor(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    title: str
+    stage: Literal["L1", "L2", "L3"]
+    status: Literal["ready", "partial", "locked"]
+    badge_count: int = 0
+    badge_level: Literal["none", "info", "warn", "danger"] = "none"
+
+
+class DimensionNodeOption(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: str
+    name: str
+
+
+class DimensionOption(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dim_key: str
+    name: str
+    target_entity_type: str
+    nodes: list[DimensionNodeOption] = Field(default_factory=list)
+
+
+class SkuOption(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    sku: str
+    name: str
+    base_category: str
+
+
+class FilterOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    default_period_start: str
+    default_period_end: str
+    default_as_of_date: str
+    months: list[str] = Field(default_factory=list)
+    dimensions: list[DimensionOption] = Field(default_factory=list)
+    warehouses: list[str] = Field(default_factory=list)
+    categories: list[str] = Field(default_factory=list)
+    skus: list[SkuOption] = Field(default_factory=list)
+    skus_total_count: int = 0
+
+
+class ModuleDescriptor(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    module_id: str
+    slug: str
+    title: str
+    subtitle: str = ""
+    icon: str = "layers"
+    menu_group: Literal["custom", "boss_topic", "ops_board", "finance_board"] = "custom"
+    pinned: bool = False
+    sort_order: int = 100
+    visibility_scope: Literal["private_owner", "role_shared"] = "private_owner"
+    allowed_roles: list[str] = Field(default_factory=list)
+    compiled_effective_roles: list[str] = Field(default_factory=list)
+    status: Literal["draft", "published", "archived"] = "draft"
+    spec_version: int = 1
+    created_by: str = ""
+    updated_at: str = ""
+    published_at: str | None = None
+
+
+class ModuleCapabilities(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    can_create: bool = False
+    can_publish: bool = False
+    can_reorder: bool = False
+    max_modules_per_tenant: int = 30
+    max_pinned: int = 2
+
+
+class BootstrapResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    tenant_source: Literal["演示数据", "企业数据"]
+    role: str
+    user_id: str
+    is_demo: bool
+    can_write_ontology: bool
+    tabs: list[TabDescriptor]
+    filters: FilterOptions
+    coverage_summary: dict[str, Any] | None = None
+    custom_modules: list[ModuleDescriptor] = Field(default_factory=list)
+    module_caps: ModuleCapabilities | None = None
+
+
+class TabEnvelope(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    tab: str
+    meta: CockpitMeta
+    availability: AvailabilityBlock
+    data: dict[str, Any]
+    disclosure: DisclosureOut
+
+
+class DetailLinkResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    doc_ref: str
+    detail_url: str
+
+
+class PreviewRuleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    rule_spec: dict[str, Any]
+    sample_size: int = Field(default=10, ge=1, le=50)
+
+
+class ConfirmRuleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    rule_id: str | None = None
+    rule_spec: dict[str, Any]
+    evidence: str = Field(min_length=1, max_length=500)
+
+
+class RevokeRuleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    rule_id: str = Field(min_length=1, max_length=120)
+    rule_version: int | None = Field(default=None, ge=1)
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class ReplayQuarantineRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")

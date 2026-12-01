@@ -1,0 +1,72 @@
+schema_version: "1.0"
+connector_id: zhoupu-erp
+system_code: zhoupu-erp
+display_name: 舟谱云管家 / ERP（路线 A 授权离线导出）
+version: "1.0.0"
+route: A
+mode: file_import
+read_only: true
+description: >
+  面向舟谱云管家（品牌销售明细、库存查询、访销退单）的内置适配器。
+  一户一授权，滑块与账套核对由经办人在本机完成；缺失售后资料时自动标示期间退货与净销售待核。
+capabilities:
+  - connector.file.import
+  - connector.dry_run
+  - connector.contract_report
+entrypoint:
+  adapter: zhoupu
+  mapping_file: mapping.yaml
+outputs:
+  - table: customers
+    stage: L1
+    grain: master
+    required: true
+    amount_unit: none
+  - table: products
+    stage: L1
+    grain: master
+    required: true
+    amount_unit: none
+  - table: warehouses
+    stage: L1
+    grain: master
+    required: false
+    amount_unit: none
+  - table: sales_orders
+    stage: L1
+    grain: header
+    required: true
+    amount_unit: none
+  - table: sales_order_lines
+    stage: L1
+    grain: line
+    required: true
+    amount_unit: yuan
+    amount_unit_verified: false
+  - table: inventory_snapshots
+    stage: L1
+    grain: snapshot
+    required: false
+    amount_unit: none
+  - table: returns
+    stage: L1
+    grain: header
+    required: false
+    amount_unit: none
+  - table: return_lines
+    stage: L1
+    grain: line
+    required: false
+    amount_unit: yuan
+    amount_unit_verified: false
+optional_dependencies:
+  - tier: excel
+    packages:
+      - openpyxl>=3.1
+    purpose: 读取舟谱官方导出的 .xlsx 品牌销售明细与库存查询文件
+security:
+  captcha_policy: block_and_handoff
+  allow_password_in_cli_args: false
+  token_store_dir: token_cache
+  max_pages: 50
+  request_interval_ms: 200

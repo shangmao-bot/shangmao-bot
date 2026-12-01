@@ -1,0 +1,168 @@
+/* 商贸Bot 四套工作台统一顶栏导航样式（V21-WO-09，零外链，适配 PC 与手机竖屏） */
+.smb-ubar {
+  position: relative;
+  z-index: 40;
+  background: #0f172a;
+  color: #f8fafc;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+  font-size: 13px;
+}
+
+.smb-ubar[data-active="home"] {
+  position: sticky;
+  top: 0;
+}
+
+.smb-ubar-inner {
+  max-width: 1440px;
+  margin: 0 auto;
+  padding: 8px 18px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  flex-wrap: wrap;
+}
+
+.smb-ubar-left,
+.smb-ubar-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.smb-ubar-brand {
+  font-weight: 700;
+  font-size: 13.5px;
+  color: #ffffff;
+  text-decoration: none;
+  margin-right: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.smb-ubar-link,
+.smb-ubar-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #cbd5e1;
+  text-decoration: none;
+  font-size: 12.5px;
+  cursor: pointer;
+  line-height: 1.2;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.smb-ubar-link:hover,
+.smb-ubar-btn:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: #ffffff;
+}
+
+.smb-ubar-link.active {
+  background: #1e3a8a;
+  color: #ffffff;
+  border-color: rgba(147, 197, 253, 0.45);
+  font-weight: 600;
+}
+
+.smb-ubar-btn.subtle {
+  border-color: rgba(148, 163, 184, 0.3);
+  background: rgba(255, 255, 255, 0.06);
+  color: #e2e8f0;
+}
+
+.smb-ubar-btn.danger:hover {
+  background: rgba(220, 38, 38, 0.25);
+  border-color: rgba(248, 113, 113, 0.5);
+  color: #fecaca;
+}
+
+.smb-ubar-user {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #f1f5f9;
+  font-size: 12px;
+}
+
+.smb-ubar-role {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.smb-ubar-role.demo {
+  background: #d97706;
+}
+
+.smb-ubar-role.sales {
+  background: #0d9488;
+}
+
+.smb-ubar-hidden {
+  display: none !important;
+}
+
+.smb-home-hero {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 14px 16px;
+  margin-bottom: 16px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, #eff6ff 0%, #f0fdf4 100%);
+  border: 1px solid #bfdbfe;
+}
+
+.smb-home-hero p {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: #475569;
+}
+
+.smb-home-cta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border-radius: 8px;
+  background: #1e3a8a;
+  color: #ffffff !important;
+  text-decoration: none;
+  font-weight: 600;
+  font-size: 13.5px;
+}
+
+.smb-home-cta:hover {
+  background: #1d4ed8;
+}
+
+@media (max-width: 720px) {
+  .smb-ubar-inner {
+    padding: 7px 10px;
+    gap: 6px;
+  }
+  .smb-ubar-link,
+  .smb-ubar-btn {
+    padding: 4px 8px;
+    font-size: 12px;
+  }
+}
