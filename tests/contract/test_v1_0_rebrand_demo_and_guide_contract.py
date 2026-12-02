@@ -19,7 +19,7 @@ pytestmark = pytest.mark.contract
 
 def test_v1_brand_logo_and_dual_reader_guide_surface() -> None:
     """校验 v1.0.0 品牌名、智谋罗盘矢量 Logo、全前端去旧名及双读者部署手册完整无占位符。"""
-    assert shangmao.__version__ == "1.0.1"
+    assert shangmao.__version__ == "1.0.2"
     assert shangmao.BRAND_NAME == "经销商AI参谋"
 
     guide = REPO_ROOT / "经销商AI参谋_项目说明与AI自动部署指南.md"
@@ -105,14 +105,43 @@ def test_v1_rich_anonymized_demo_lights_up_all_tabs_alerts_and_waterfall(
         assert wf_data["status"] == "computed"
         assert wf_data["computable"] is True
 
+        # 校验首页 6 板块体检、仓配时效实数、机会门店、盘点差异、冻结快照与 8/8 场景全亮
+        ov = client.get("/api/workbench/overview?demo=1").json()["data"]
+        assert ov["fulfillment_summary"] and ov["fulfillment_summary"]["delivery_count"] > 0
+        assert ov["fee_summary"] and ov["fee_summary"]["total_fee_cents"] > 0
+        assert ov["stock_summary"]["expired_dead_stock_lots"] >= 3
+
+        op = client.get("/api/workbench/operations?demo=1").json()["data"]
+        fc = op["fulfillment_card"]
+        assert fc["available"] is True
+        assert fc["delivery_count"] > 0 and fc["same_day_rate_pct"] is not None
+        assert len(fc["delay_buckets"]) == 4 and len(fc["warehouse_breakdown"]) >= 2
+
+        pr = client.get("/api/workbench/products?demo=1").json()["data"]
+        assert len(pr["opportunity_stores"]) >= 4
+        assert all(o.get("dim_node_name") for o in pr["opportunity_stores"])
+        assert len(pr["sku_gap_opportunity_stores"]) >= 5
+
+        fn = client.get("/api/workbench/finance?demo=1").json()["data"]
+        assert len(fn["frozen_snapshots"]) >= 4
+        assert len(fn["recalc_diffs"]) >= 1
+
+        proc = client.get("/api/workbench/procurement?demo=1").json()["data"]
+        assert all(
+            it["product_name"] != it["sku"]
+            for it in proc["expired_dead_stock"]["items"]
+        )
+
         # 校验仓配履约、单品费用 ROI、本体维度、归因现场事实与 V2 今日要办全部无缺失
         ful = client.get("/api/workbench/fulfillment?demo=1").json()["data"]
         assert ful["kpi"]["shipped_base_qty"] is not None
         assert ful["kpi"]["fulfill_rate_pct"] is not None
+        assert all(c["expected"] is not None for c in ful["count_differences"])
         exp = client.get("/api/workbench/expenses-roi?demo=1").json()["data"]
         assert len(exp["sku_roi"]) >= 6
         ont = client.get("/api/workbench/data-ontology?demo=1").json()["data"]
-        assert len(ont["dimensions"]) >= 1
+        assert len(ont["dimensions"]) >= 2
+        assert all(s["status"] == "ready" for s in ont["scenarios"]), ont["scenarios"]
         attr = client.get("/api/workbench/attribution?demo=1").json()
         assert len(attr["verified_facts"]) >= 2
         v2_today = client.get("/api/v2/today-actions?demo=1").json()

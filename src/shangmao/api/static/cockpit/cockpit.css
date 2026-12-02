@@ -526,6 +526,8 @@ body {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
+  flex: 1;
+  align-content: stretch;
 }
 @media (max-width: 720px) { .hgrid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .hc {
@@ -534,6 +536,9 @@ body {
   background: #f8f9fc;
   border: 1px solid #ebeef5;
   cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
   transition: border-color .15s, background .15s, transform .15s;
 }
 .hc:hover {
@@ -1485,3 +1490,158 @@ a.doc-link:hover { text-decoration: underline; }
   margin-bottom: 10px;
 }
 .ar-ov-hd h3 { margin: 0; font-size: 15px; color: var(--ink); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+/* ── 仓配发货时效 / 数据健康体检 / 人效节奏辅助组件（消灭留白与对齐失衡） ── */
+.ful-mini-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.ful-mini {
+  background: #f8f9fc;
+  border: 1px solid #ebeef5;
+  border-radius: 9px;
+  padding: 9px 11px;
+}
+.ful-mini .k { font-size: 11.5px; color: var(--sub); font-weight: 500; }
+.ful-mini .v {
+  font-size: 19px;
+  font-weight: 800;
+  color: var(--ink);
+  margin: 2px 0;
+  font-variant-numeric: tabular-nums;
+}
+.ful-mini .s { font-size: 11px; color: var(--muted); }
+.ful-wh-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+}
+.ful-wh-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--sub);
+}
+.ful-wh-row b { color: var(--ink); }
+.ful-foot-bar {
+  margin-top: auto;
+  padding-top: 10px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.dh-score-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.dh-score-item {
+  background: #f8f9fc;
+  border: 1px solid #ebeef5;
+  border-radius: 9px;
+  padding: 9px 11px;
+}
+.dh-score-hd {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--sub);
+  font-weight: 600;
+}
+.dh-score-val {
+  font-size: 17px;
+  font-weight: 800;
+  color: var(--ink);
+  margin: 3px 0;
+  font-variant-numeric: tabular-nums;
+}
+.dh-score-bar {
+  height: 4px;
+  background: #e6e9f0;
+  border-radius: 3px;
+  overflow: hidden;
+  margin: 4px 0;
+}
+.dh-score-bar i { display: block; height: 100%; border-radius: 3px; }
+.dh-score-sub { font-size: 11px; color: var(--muted); }
+.dh-tag-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0 10px;
+}
+.dh-box {
+  background: #f6f8fc;
+  border: 1px solid #e6ebf5;
+  border-radius: 9px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+}
+.dh-box-t {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--brand);
+  margin-bottom: 6px;
+}
+
+.ef-side-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1;
+  justify-content: space-between;
+}
+.ef-side-item {
+  background: #f8f9fc;
+  border: 1px solid #ebeef5;
+  border-radius: 9px;
+  padding: 7px 11px;
+}
+.ef-side-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+}
+.ef-side-top b { color: var(--ink); }
+.ef-side-bar {
+  height: 5px;
+  background: #e6e9f0;
+  border-radius: 3px;
+  overflow: hidden;
+  margin: 6px 0 5px;
+}
+.ef-side-bar i { display: block; height: 100%; border-radius: 3px; }
+.ef-side-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.opp-sub {
+  display: block;
+  font-size: 11px;
+  color: var(--muted);
+  font-weight: 400;
+  margin-top: 1px;
+  max-width: 195px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

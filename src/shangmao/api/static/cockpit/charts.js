@@ -1112,23 +1112,37 @@
     const rows = (opts && opts.rows) || [];
     const cols = (opts && opts.cols) || [];
     if (!rows.length || !cols.length) return emptyState(container, opts && opts.emptyText);
-    const rowH = 30;
-    const maxRowW = Math.max(...rows.map((r) => visualWidth(r.name || "")));
-    const padL = Math.max(132, Math.min(196, Math.ceil(maxRowW) + 22));
-    const needRotate = cols.some((c) => visualWidth(c) > 46) || cols.length >= 9;
-    const padT = needRotate ? 60 : 34;
-    const padR = needRotate ? 48 : 18;
+    const showTotal = Boolean(opts && opts.showTotal);
+    const showColTotals = Boolean(opts && opts.showColTotals);
     const availW = container && Number(container.clientWidth) ? Number(container.clientWidth) : 0;
-    const targetW = availW > 0 ? Math.min(Math.max(availW - 12, 560), 1080) : 760;
-    const cellW = Math.max(64, Math.min(112, Math.floor((targetW - padL - padR) / cols.length)));
-    const w = Math.max(420, padL + cols.length * cellW + padR);
-    const h = padT + rows.length * rowH + 16;
+    const rowH = availW > 0 && rows.length <= 8 ? 38 : 32;
+    const maxRowW = Math.max(...rows.map((r) => visualWidth(r.name || "")));
+    const padL = Math.max(124, Math.min(182, Math.ceil(maxRowW) + 20));
+    const needRotate = cols.some((c) => visualWidth(c) > 46) || cols.length >= 9;
+    const padT = needRotate ? 56 : 34;
+    const totalColW = showTotal ? 88 : 0;
+    const padR = needRotate ? (showTotal ? 16 : 32) : 14;
+    const minCell = cols.length >= 10 ? 44 : 64;
+    const maxCell = showTotal ? 150 : 128;
+    let cellW;
+    if (availW > 0) {
+      const usableW = Math.max(availW - 6, 480) - padL - padR - totalColW;
+      const fitCell = Math.floor(usableW / cols.length);
+      cellW = Math.max(minCell, Math.min(maxCell, fitCell));
+    } else {
+      const targetW = 760;
+      cellW = Math.max(64, Math.min(112, Math.floor((targetW - padL - padR - totalColW) / cols.length)));
+    }
+    const w = Math.max(420, padL + cols.length * cellW + totalColW + padR);
+    const extraFootH = showColTotals ? rowH + 8 : 0;
+    const h = padT + rows.length * rowH + extraFootH + 16;
     disposeChart(container);
     container.innerHTML = "";
     if (container.style) {
       container.style.height = "";
-      container.style.maxHeight = rows.length > 14 ? "460px" : "";
-      container.style.overflowY = rows.length > 14 ? "auto" : "";
+      const customMaxH = opts && opts.maxHeight ? String(opts.maxHeight) : "";
+      container.style.maxHeight = customMaxH || (rows.length > 14 ? "460px" : "");
+      container.style.overflowY = customMaxH || rows.length > 14 ? "auto" : "";
     }
     const svg = svgEl(
       "svg",
@@ -1172,14 +1186,31 @@
       bindHover(t, () => `<b>${escHtml(c)}</b>`);
     });
 
+    if (showTotal) {
+      const totX = padL + cols.length * cellW + totalColW / 2 + 4;
+      const th = svgEl(
+        "text",
+        {
+          x: totX,
+          y: padT - (needRotate ? 12 : 12),
+          "text-anchor": "middle",
+          "font-size": 11,
+          "font-weight": 700,
+          fill: THEME.brand,
+        },
+        svg,
+      );
+      th.textContent = "期间合计";
+    }
+
     rows.forEach((r, i) => {
       const y = padT + i * rowH;
       const rl = svgEl(
         "text",
-        { x: padL - 10, y: y + 19, "text-anchor": "end", "font-size": 11.5, fill: THEME.ink },
+        { x: padL - 10, y: y + 20, "text-anchor": "end", "font-size": 11.5, fill: THEME.ink },
         svg,
       );
-      rl.textContent = clipVisual(String(r.name || ""), padL - 18);
+      rl.textContent = clipVisual(String(r.name || ""), padL - 16);
       bindHover(
         rl,
         () =>
@@ -1188,6 +1219,8 @@
             ? `<br><span style="color:#64748b">商品条码：${escHtml(r.sku)}</span>`
             : ""),
       );
+      let rowSum = 0;
+      let hasAnyVal = false;
       (r.values_cents || []).forEach((v, j) => {
         const isPending = v == null || Number.isNaN(Number(v));
         const x = padL + j * cellW + 2;
@@ -1212,7 +1245,7 @@
             "text",
             {
               x: x + cw / 2,
-              y: y + 19,
+              y: y + 20,
               "text-anchor": "middle",
               "font-size": 10.5,
               fill: THEME.mute,
@@ -1227,12 +1260,17 @@
           return;
         }
         const nv = Number(v);
+        rowSum += nv;
+        hasAnyVal = true;
         let fill = "#f8fafc";
-        let textColor = "#cbd5e1";
+        let stroke = "#edf2f7";
+        let textColor = "#94a3b8";
         if (nv < 0) {
           fill = "#fdeeee";
+          stroke = "#fecaca";
           textColor = THEME.red;
         } else if (nv > 0) {
+          stroke = "none";
           const ratio = Math.min(1, nv / maxV);
           if (ratio > 0.72) {
             fill = "#1e3a8a";
@@ -1248,14 +1286,26 @@
             textColor = "#1e3a8a";
           }
         }
-        const rect = svgEl("rect", { x, y: y + 2.5, width: cw, height: ch, rx: 5, fill }, svg);
+        const rect = svgEl(
+          "rect",
+          {
+            x,
+            y: y + 2.5,
+            width: cw,
+            height: ch,
+            rx: 5,
+            fill,
+            stroke: stroke === "none" ? undefined : stroke,
+          },
+          svg,
+        );
         const txt = svgEl(
           "text",
           {
             x: x + cw / 2,
-            y: y + 19,
+            y: y + 20,
             "text-anchor": "middle",
-            "font-size": 10.5,
+            "font-size": cellW < 52 ? 9.5 : 10.5,
             "font-weight": nv > 0 ? 600 : 400,
             fill: textColor,
             "data-cell": "value",
@@ -1268,7 +1318,96 @@
         bindHover(rect, tipFn);
         bindHover(txt, tipFn);
       });
+
+      if (showTotal) {
+        const totalVal = r.total_cents != null ? Number(r.total_cents) : hasAnyVal ? rowSum : null;
+        const tx = padL + cols.length * cellW + 8;
+        const tw = totalColW - 8;
+        const thBox = rowH - 5;
+        const tRect = svgEl(
+          "rect",
+          {
+            x: tx,
+            y: y + 2.5,
+            width: tw,
+            height: thBox,
+            rx: 5,
+            fill: "#f1f5fb",
+            stroke: "#dbe4f8",
+          },
+          svg,
+        );
+        const tTxt = svgEl(
+          "text",
+          {
+            x: tx + tw / 2,
+            y: y + 20,
+            "text-anchor": "middle",
+            "font-size": 10.5,
+            "font-weight": 700,
+            fill: THEME.brand,
+          },
+          svg,
+        );
+        tTxt.textContent = totalVal != null ? fmtWan(totalVal) : "待核";
+        const totTip = () =>
+          `<b>${escHtml(r.name)} · 期间合计</b><br><b style="color:#1e3a8a">${escHtml(totalVal != null ? fmtYuan(totalVal) : "待核")}</b>`;
+        bindHover(tRect, totTip);
+        bindHover(tTxt, totTip);
+      }
     });
+
+    if (showColTotals) {
+      const fy = padT + rows.length * rowH + 6;
+      svgEl("line", { x1: padL, y1: fy - 3, x2: padL + cols.length * cellW + totalColW, y2: fy - 3, stroke: "#dbe4f8", "stroke-dasharray": "3,2" }, svg);
+      const fl = svgEl(
+        "text",
+        { x: padL - 10, y: fy + rowH / 2 + 4, "text-anchor": "end", "font-size": 11.5, "font-weight": 700, fill: THEME.brand },
+        svg,
+      );
+      fl.textContent = "合计";
+      let grandTot = 0;
+      cols.forEach((c, j) => {
+        let cSum = 0;
+        let hasAny = false;
+        rows.forEach((r) => {
+          const v = (r.values_cents || [])[j];
+          if (v != null && !Number.isNaN(Number(v))) {
+            cSum += Number(v);
+            hasAny = true;
+          }
+        });
+        grandTot += cSum;
+        const x = padL + j * cellW + 2;
+        const cw = cellW - 4;
+        const ch = rowH - 6;
+        const rBox = svgEl("rect", { x, y: fy + 2, width: cw, height: ch, rx: 5, fill: "#f1f5fb", stroke: "#dbe4f8" }, svg);
+        const rTxt = svgEl(
+          "text",
+          { x: x + cw / 2, y: fy + rowH / 2 + 4, "text-anchor": "middle", "font-size": 10.5, "font-weight": 700, fill: THEME.brand },
+          svg,
+        );
+        rTxt.textContent = hasAny ? fmtWan(cSum) : "待核";
+        const tipFn = () => `<b>${escHtml(c)} · 合计</b><br><b style="color:#1e3a8a">${escHtml(hasAny ? fmtYuan(cSum) : "待核")}</b>`;
+        bindHover(rBox, tipFn);
+        bindHover(rTxt, tipFn);
+      });
+      if (showTotal) {
+        const tx = padL + cols.length * cellW + 8;
+        const tw = totalColW - 8;
+        const ch = rowH - 6;
+        const gBox = svgEl("rect", { x: tx, y: fy + 2, width: tw, height: ch, rx: 5, fill: "#1e3a8a" }, svg);
+        const gTxt = svgEl(
+          "text",
+          { x: tx + tw / 2, y: fy + rowH / 2 + 4, "text-anchor": "middle", "font-size": 10.5, "font-weight": 700, fill: "#ffffff" },
+          svg,
+        );
+        gTxt.textContent = fmtWan(grandTot);
+        const gTip = () => `<b>全部合计</b><br><b style="color:#1e3a8a">${escHtml(fmtYuan(grandTot))}</b>`;
+        bindHover(gBox, gTip);
+        bindHover(gTxt, gTip);
+      }
+    }
   }
 
   // ── 6. 现代环形结构图 ──
@@ -1729,6 +1868,20 @@
       nodeTotals[opts.rootName] = Number(opts.rootValue);
     }
 
+    const nodeColorMap = {
+      "退前毛销售": THEME.brand,
+      "期间净销售": THEME.blue,
+      "已核销售成本": "#3b82f6",
+      "已核毛利一": THEME.grn,
+      "销退冲减": THEME.red,
+      "缺成本待核销售": "#94a3b8",
+    };
+    const coloredNodes = activeNodes.map((n) =>
+      nodeColorMap[n.name]
+        ? Object.assign({}, n, { itemStyle: { color: nodeColorMap[n.name] } })
+        : n,
+    );
+
     mountEChart(
       container,
       {
@@ -1744,23 +1897,26 @@
         series: [
           {
             type: "sankey",
-            left: 12,
-            right: 164,
-            top: 12,
-            bottom: 12,
-            nodeGap: 12,
-            nodeWidth: 14,
+            animation: false,
+            left: 10,
+            right: 172,
+            top: 14,
+            bottom: 14,
+            nodeGap: 14,
+            nodeWidth: 16,
+            nodeAlign: "justify",
             emphasis: { focus: "adjacency" },
-            data: activeNodes,
+            data: coloredNodes,
             links,
-            lineStyle: { color: "gradient", curveness: 0.5, opacity: 0.34 },
+            lineStyle: { color: "gradient", curveness: 0.45, opacity: 0.36 },
             label: {
               color: THEME.ink,
               fontSize: 11.5,
+              fontWeight: 600,
               formatter: (p) => {
                 const tv = nodeTotals[p.name];
-                const nm = clipVisual(p.name, 132);
-                return tv != null ? `${nm}  ${fmtWan(tv)}` : nm;
+                const nm = clipVisual(p.name, 108);
+                return tv != null ? `${nm} ${fmtWan(tv)}` : nm;
               },
             },
             levels: [
@@ -1772,7 +1928,7 @@
           },
         ],
       },
-      (opts && opts.height) || 320,
+      (opts && opts.height) || 300,
     );
   }
 

@@ -451,6 +451,7 @@ def query_finance(
                 "changed_docs": [
                     {
                         "ref": ref,
+                        "doc_no": ref.split(":", 1)[-1],
                         "detail_url": make_detail_issuer_url(
                             ref if ":" in ref else f"evidence:{ref}", is_demo=viewer.is_demo
                         ),
@@ -831,6 +832,11 @@ def query_procurement(
             ),
             {"t": viewer.tenant_id},
         ).scalars().all()
+        prod_name_rows = session.execute(
+            text("SELECT sku, name FROM std_products WHERE tenant_id = :t"),
+            {"t": viewer.tenant_id},
+        ).all()
+        prod_name_map = {str(r[0]): str(r[1]) for r in prod_name_rows if r[0] and r[1]}
         for pl in raw_dead_rows:
             if not isinstance(pl, dict):
                 continue
@@ -846,7 +852,12 @@ def query_procurement(
             lot_item: dict[str, Any] = {
                 "warehouse_name": wh_n,
                 "sku": sku_c,
-                "product_name": str(pl.get("sku_name") or sku_c),
+                "product_name": str(
+                    pl.get("sku_name")
+                    or pl.get("product_name")
+                    or prod_name_map.get(sku_c)
+                    or sku_c
+                ),
                 "category": str(pl.get("category") or "未分类"),
                 "batch_no": str(pl.get("batch_no") or ""),
                 "production_date": pl.get("production_date"),
@@ -1492,10 +1503,16 @@ def query_fulfillment(
     # 盘点差异（count_differences）
     count_diffs: list[dict[str, Any]] = []
     if has_counts:
+        cd_prod_rows = session.execute(
+            text("SELECT sku, name FROM std_products WHERE tenant_id = :t"),
+            {"t": viewer.tenant_id},
+        ).all()
+        cd_prod_map = {str(r[0]): str(r[1]) for r in cd_prod_rows if r[0] and r[1]}
         for cd in count_differences(session, filters.sku or ""):
             if filters.warehouse and cd["warehouse_name"] != filters.warehouse:
                 continue
             doc_no = str(cd["doc_no"])
+            sku_code = str(cd["sku"])
             count_diffs.append(
                 {
                     "doc_no": doc_no,
@@ -1504,7 +1521,8 @@ def query_fulfillment(
                     ),
                     "business_date": str(cd["business_date"]),
                     "warehouse_name": str(cd["warehouse_name"]),
-                    "sku": str(cd["sku"]),
+                    "sku": sku_code,
+                    "product_name": cd_prod_map.get(sku_code) or sku_code,
                     "expected": float(cd["expected"]) if cd["expected"] is not None else None,
                     "counted_qty": float(cd["counted_qty"]),
                     "difference": float(cd["difference"])

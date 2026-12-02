@@ -235,7 +235,6 @@
     if (useCostFlow) {
       const gp1Num = Number(gp1);
       const costConserves =
-        ret === 0 &&
         gp1Num >= 0 &&
         confCost >= 0 &&
         missRev >= 0 &&
@@ -243,7 +242,7 @@
       if (!costConserves) {
         return {
           stages: [],
-          emptyText: "含退货冲减、负毛利或跨口径尾差，请前往「毛利与应收」查看精确损益瀑布桥",
+          emptyText: "含负毛利或跨口径尾差，请前往「毛利与应收」查看精确损益瀑布桥",
         };
       }
       const segs = [];
@@ -253,7 +252,10 @@
       return {
         stages: [
           {
-            title: "退前毛销售 → 成本与毛利拆解（守恒校验通过）",
+            title:
+              ret > 0
+                ? `退前毛销售 → 成本与毛利拆解（同期销退 ${UI().fmtYuan(ret)}）`
+                : "退前毛销售 → 成本与毛利拆解（守恒校验通过）",
             totalText: UI().fmtYuan(gross),
             totalValue: gross,
             segments: segs,

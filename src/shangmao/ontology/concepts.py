@@ -363,11 +363,76 @@ def distribution_and_active_skus(
     total_base = len(terminals)
     covered = len(ordered_stores)
     rate = round(covered / total_base, 4) if total_base > 0 else 0.0
+
+    # 未按特定维度过滤时，为未铺货机会门店补齐线路/片区名称（优先本体维度绑定，次选历史订单线路）
+    fallback_node_map: dict[str, str] = {}
+    missing_node_keys = [
+        str(t["canonical_key"])
+        for t in terminals
+        if str(t["canonical_key"]) not in ordered_stores and not t.get("dim_node_name")
+    ]
+    if missing_node_keys:
+        dim_rows = session.execute(
+            text(
+                """
+                SELECT DISTINCT ON (b.entity_key)
+                       b.entity_key,
+                       n.name
+                FROM ont_entity_dimension_bindings b
+                JOIN ont_dimension_nodes n
+                  ON n.tenant_id = b.tenant_id AND n.node_key = b.node_key
+                WHERE b.tenant_id = :t
+                  AND b.entity_type = 'customer'
+                  AND b.entity_key = ANY(CAST(:keys AS text[]))
+                  AND b.valid_from <= :d
+                  AND (b.valid_to IS NULL OR :d <= b.valid_to)
+                ORDER BY b.entity_key,
+                         CASE b.dim_key
+                           WHEN 'route' THEN 0
+                           WHEN 'sales_region' THEN 1
+                           ELSE 2
+                         END,
+                         b.valid_from DESC
+                """
+            ),
+            {"t": tenant_id, "keys": missing_node_keys, "d": as_of},
+        ).all()
+        for ek, nm in dim_rows:
+            if nm:
+                fallback_node_map[str(ek)] = str(nm)
+
+        still_missing = [k for k in missing_node_keys if k not in fallback_node_map]
+        if still_missing:
+            route_rows = session.execute(
+                text(
+                    """
+                    SELECT v.canonical_key,
+                           (ARRAY_AGG(o.route_name ORDER BY o.business_date DESC, o.order_id DESC)
+                            FILTER (
+                              WHERE NULLIF(TRIM(COALESCE(o.route_name, '')), '') IS NOT NULL
+                            ))[1] AS latest_route
+                    FROM std_sales_orders o
+                    JOIN v_canonical_customers v
+                      ON v.tenant_id = o.tenant_id
+                     AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
+                    WHERE o.tenant_id = :t
+                      AND NOT o.is_reversal
+                      AND v.canonical_key = ANY(CAST(:keys AS text[]))
+                    GROUP BY v.canonical_key
+                    """
+                ),
+                {"t": tenant_id, "keys": still_missing},
+            ).all()
+            for ck, rt in route_rows:
+                if rt:
+                    fallback_node_map[str(ck)] = str(rt)
+
     uncovered_items = [
         {
             "canonical_key": t["canonical_key"],
             "customer_name": t["display_name"],
-            "dim_node_name": t.get("dim_node_name"),
+            "dim_node_name": t.get("dim_node_name")
+            or fallback_node_map.get(str(t["canonical_key"])),
             "status": "uncovered_in_window",
         }
         for t in terminals

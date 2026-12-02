@@ -1991,6 +1991,181 @@ def _query_orders_without_lines_overview(
     )
 
 
+def _compute_delivery_timeliness(
+    session: Session, viewer: ViewerContext, filters: CockpitFilters
+) -> dict[str, Any]:
+    """按销售单与关联出库单核算确定性仓配发货时效与分仓签收达成。"""
+    params: dict[str, Any] = {
+        "t": viewer.tenant_id,
+        "ps": filters.period_start,
+        "pe": filters.period_end,
+        "wh": filters.warehouse,
+    }
+    order_stats = (
+        session.execute(
+            text(
+                """
+                WITH period_orders AS (
+                    SELECT o.order_id, o.business_date AS order_date
+                    FROM std_sales_orders o
+                    WHERE o.tenant_id = :t
+                      AND o.business_date >= CAST(:ps AS date)
+                      AND o.business_date < CAST(:pe AS date)
+                      AND NOT o.is_reversal
+                      AND COALESCE(o.order_status, 'confirmed') = 'confirmed'
+                ),
+                first_deliv AS (
+                    SELECT d.sales_order_id,
+                           MIN(d.business_date) AS first_ship_date
+                    FROM std_deliveries d
+                    JOIN std_warehouses w ON w.warehouse_id = d.warehouse_id
+                    WHERE d.tenant_id = :t
+                      AND NOT d.is_reversal
+                      AND d.sales_order_id IS NOT NULL
+                      AND (CAST(:wh AS text) IS NULL OR w.name = CAST(:wh AS text))
+                    GROUP BY d.sales_order_id
+                )
+                SELECT COUNT(*) AS total_orders,
+                       COUNT(fd.first_ship_date) AS covered_orders,
+                       COUNT(*) FILTER (
+                           WHERE fd.first_ship_date IS NOT NULL
+                             AND (fd.first_ship_date - po.order_date) <= 0
+                       ) AS same_day_cnt,
+                       COUNT(*) FILTER (
+                           WHERE fd.first_ship_date IS NOT NULL
+                             AND (fd.first_ship_date - po.order_date) = 1
+                       ) AS next_day_cnt,
+                       COUNT(*) FILTER (
+                           WHERE fd.first_ship_date IS NOT NULL
+                             AND (fd.first_ship_date - po.order_date) = 2
+                       ) AS two_day_cnt,
+                       COUNT(*) FILTER (
+                           WHERE fd.first_ship_date IS NOT NULL
+                             AND (fd.first_ship_date - po.order_date) >= 3
+                       ) AS slow_cnt,
+                       AVG(
+                           GREATEST(0, (fd.first_ship_date - po.order_date))
+                       ) FILTER (WHERE fd.first_ship_date IS NOT NULL) AS avg_lead_days
+                FROM period_orders po
+                LEFT JOIN first_deliv fd ON fd.sales_order_id = po.order_id
+                """
+            ),
+            params,
+        )
+        .mappings()
+        .one()
+    )
+    deliv_wh_rows = (
+        session.execute(
+            text(
+                """
+                SELECT w.name AS warehouse_name,
+                       COUNT(DISTINCT d.delivery_id) AS delivery_cnt,
+                       COALESCE(SUM(dl.base_qty), 0) AS shipped_qty,
+                       COALESCE(SUM(dl.signed_base_qty), 0) AS signed_qty,
+                       COUNT(*) FILTER (WHERE dl.signed_base_qty IS NOT NULL) AS signed_lines,
+                       COUNT(*) AS total_lines
+                FROM std_deliveries d
+                JOIN std_warehouses w ON w.warehouse_id = d.warehouse_id
+                LEFT JOIN std_delivery_lines dl
+                  ON dl.tenant_id = d.tenant_id AND dl.delivery_id = d.delivery_id
+                WHERE d.tenant_id = :t
+                  AND d.business_date >= CAST(:ps AS date)
+                  AND d.business_date < CAST(:pe AS date)
+                  AND NOT d.is_reversal
+                  AND (CAST(:wh AS text) IS NULL OR w.name = CAST(:wh AS text))
+                GROUP BY w.name
+                ORDER BY shipped_qty DESC, w.name
+                """
+            ),
+            params,
+        )
+        .mappings()
+        .all()
+    )
+    total_orders = int(order_stats["total_orders"] or 0)
+    covered_orders = int(order_stats["covered_orders"] or 0)
+    same_day = int(order_stats["same_day_cnt"] or 0)
+    next_day = int(order_stats["next_day_cnt"] or 0)
+    two_day = int(order_stats["two_day_cnt"] or 0)
+    slow_cnt = int(order_stats["slow_cnt"] or 0)
+    avg_lead = (
+        round(float(order_stats["avg_lead_days"]), 2)
+        if order_stats["avg_lead_days"] is not None
+        else None
+    )
+
+    delivery_cnt = sum(int(r["delivery_cnt"] or 0) for r in deliv_wh_rows)
+    shipped_dec = sum((Decimal(str(r["shipped_qty"] or 0)) for r in deliv_wh_rows), Decimal(0))
+    signed_dec = sum((Decimal(str(r["signed_qty"] or 0)) for r in deliv_wh_rows), Decimal(0))
+    total_dlines = sum(int(r["total_lines"] or 0) for r in deliv_wh_rows)
+    signed_dlines = sum(int(r["signed_lines"] or 0) for r in deliv_wh_rows)
+    signed_complete = total_dlines > 0 and signed_dlines == total_dlines
+    shortage_qty = (
+        round(float(max(Decimal(0), shipped_dec - signed_dec)), 2) if signed_complete else None
+    )
+    signed_rate_pct = (
+        safe_ratio_pct(signed_dec, shipped_dec)
+        if (signed_complete and shipped_dec > 0)
+        else None
+    )
+    wh_breakdown = [
+        {
+            "warehouse": str(r["warehouse_name"]),
+            "deliveries": int(r["delivery_cnt"] or 0),
+            "shipped_qty": round(float(Decimal(str(r["shipped_qty"] or 0))), 2),
+            "signed_rate_pct": (
+                safe_ratio_pct(
+                    Decimal(str(r["signed_qty"] or 0)),
+                    Decimal(str(r["shipped_qty"] or 0)),
+                )
+                if (
+                    int(r["total_lines"] or 0) > 0
+                    and int(r["signed_lines"] or 0) == int(r["total_lines"] or 0)
+                    and Decimal(str(r["shipped_qty"] or 0)) > 0
+                )
+                else None
+            ),
+        }
+        for r in deliv_wh_rows
+    ]
+    delay_buckets = [
+        {"label": "当日发货", "value": same_day, "color": "#1f9d55"},
+        {"label": "次日发货", "value": next_day, "color": "#2f6fde"},
+        {"label": "2日发货", "value": two_day, "color": "#e8780c"},
+        {"label": "3日及以上", "value": slow_cnt, "color": "#d9363e"},
+    ]
+    order_deliv_rate = safe_ratio_pct(covered_orders, total_orders)
+    same_day_rate = safe_ratio_pct(same_day, covered_orders)
+    within_48h_rate = safe_ratio_pct(same_day + next_day, covered_orders)
+    msg = (
+        f"期间共出库 {delivery_cnt} 单，订单出库覆盖率 "
+        f"{f'{order_deliv_rate:.1f}%' if order_deliv_rate is not None else '待核'}，"
+        f"当日发货率 {f'{same_day_rate:.1f}%' if same_day_rate is not None else '待核'}。"
+    )
+    return {
+        "available": True,
+        "delivery_count": delivery_cnt,
+        "total_order_count": total_orders,
+        "covered_order_count": covered_orders,
+        "order_delivery_rate_pct": order_deliv_rate,
+        "same_day_count": same_day,
+        "next_day_count": next_day,
+        "two_day_count": two_day,
+        "slow_count": slow_cnt,
+        "same_day_rate_pct": same_day_rate,
+        "within_48h_rate_pct": within_48h_rate,
+        "avg_lead_days": avg_lead,
+        "shipped_qty": round(float(shipped_dec), 2),
+        "signed_qty": round(float(signed_dec), 2) if signed_complete else None,
+        "shortage_qty": shortage_qty,
+        "signed_rate_pct": signed_rate_pct,
+        "delay_buckets": delay_buckets,
+        "warehouse_breakdown": wh_breakdown,
+        "message": msg,
+    }
+
+
 def query_overview(
     session: Session, viewer: ViewerContext, filters: CockpitFilters
 ) -> TabEnvelope:
@@ -2228,7 +2403,32 @@ def query_overview(
     stock_summary: dict[str, Any] | None = None
     if has_snap and is_staff:
         sh = stock_health_alerts(session, viewer.tenant_id, filters.as_of_date)
-        stock_summary = sh.summary
+        stock_summary = dict(sh.summary)
+        dead_lots_cnt = int(
+            session.scalar(
+                text(
+                    """
+                    WITH latest_b AS (
+                        SELECT MAX(batch_id) AS bid
+                        FROM raw_documents
+                        WHERE tenant_id = :t
+                          AND doc_type = 'lakala_expired_inventory_lot'
+                    )
+                    SELECT COUNT(*)
+                    FROM raw_documents r
+                    JOIN latest_b b ON b.bid = r.batch_id
+                    WHERE r.tenant_id = :t
+                      AND r.doc_type = 'lakala_expired_inventory_lot'
+                    """
+                ),
+                {"t": viewer.tenant_id},
+            )
+            or 0
+        )
+        stock_summary["expired_dead_stock_lots"] = max(
+            int(stock_summary.get("expired_dead_stock", 0) or 0),
+            dead_lots_cnt,
+        )
         so_n = int(sh.summary.get("stockout_risk", 0))
         os_n = int(sh.summary.get("overstock_risk", 0))
         ne_n = int(sh.summary.get("near_expiry", 0))
@@ -2395,6 +2595,37 @@ def query_overview(
         else:
             verdict += f" 已核毛利一 {gp1_out / 100:,.2f} 元。"
 
+    fulfillment_summary: dict[str, Any] | None = (
+        _compute_delivery_timeliness(session, viewer, filters)
+        if (has_deliv and is_staff)
+        else None
+    )
+    fee_summary: dict[str, Any] | None = None
+    if can_cost and table_has_rows(session, viewer, "std_fee_items"):
+        fee_tot = int(
+            session.scalar(
+                text(
+                    "SELECT COALESCE(SUM(amount_cents), 0) FROM std_fee_items"
+                    " WHERE tenant_id = :t"
+                    "   AND business_date >= CAST(:ps AS date)"
+                    "   AND business_date < CAST(:pe AS date)"
+                ),
+                {"t": viewer.tenant_id, "ps": filters.period_start, "pe": filters.period_end},
+            )
+            or 0
+        )
+        ns_for_fee = kpi.get("net_sales_cents")
+        fee_rate = (
+            safe_ratio_pct(fee_tot, int(ns_for_fee))
+            if (ns_for_fee is not None and int(ns_for_fee) > 0)
+            else None
+        )
+        fee_summary = {
+            "total_fee_cents": fee_tot,
+            "fee_rate_pct": fee_rate,
+            "ar_balance_cents": kpi.get("ar_balance_cents"),
+        }
+
     return TabEnvelope(
         tab="overview",
         meta=_meta(viewer, filters),
@@ -2405,6 +2636,8 @@ def query_overview(
             "distribution_summary": dist_sku.summary,
             "lifecycle_summary": lc.summary,
             "stock_summary": stock_summary,
+            "fulfillment_summary": fulfillment_summary,
+            "fee_summary": fee_summary,
             "modules": modules,
             "route_distribution": route_dist,
             "distribution_mode": dist_mode,
@@ -3202,12 +3435,14 @@ def query_operations(
             "excluded_internal_warning_count": excluded_internal_warning_count,
             "reorder_summary": rc.summary,
             "reorder_alerts": [x for x in rc.items if x["status"] != "normal"][:50],
-            "fulfillment_card": {
-                "available": has_deliv and viewer.role in STAFF_ROLE_SET,
-                "message": "发货履约时效数据已就绪，可在「仓配与盘点」视角核查"
+            "fulfillment_card": (
+                _compute_delivery_timeliness(session, viewer, filters)
                 if (has_deliv and viewer.role in STAFF_ROLE_SET)
-                else "导入发货出库单后自动展示发货时效",
-            },
+                else {
+                    "available": False,
+                    "message": "导入发货出库单后自动展示发货时效",
+                }
+            ),
         },
         disclosure=_disclosure_out(disc, viewer),
     )
@@ -3657,6 +3892,113 @@ def query_products(
     if can_cost:
         kpi["missing_cost_sku_count"] = missing_cost_skus
 
+    # 补齐未铺货机会门店的历史采购额与末单日期，按历史采购额降序排（大户优先唤回）
+    opp_raw = [dict(x) for x in dist_res.items[:50]]
+    opp_keys = [str(x.get("canonical_key") or "") for x in opp_raw if x.get("canonical_key")]
+    if opp_keys:
+        opp_hist = session.execute(
+            text(
+                """
+                SELECT v.canonical_key,
+                       MAX(o.business_date)::text AS last_order_date,
+                       COALESCE(SUM(l.trade_qty * l.trade_unit_price_cents), 0) AS hist_sales_dec
+                FROM std_sales_orders o
+                JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                JOIN v_canonical_customers v
+                  ON v.tenant_id = o.tenant_id
+                 AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
+                WHERE o.tenant_id = :t
+                  AND NOT o.is_reversal
+                  AND NOT l.is_free_gift
+                  AND v.canonical_key = ANY(CAST(:keys AS text[]))
+                GROUP BY v.canonical_key
+                """
+            ),
+            {"t": viewer.tenant_id, "keys": opp_keys},
+        ).all()
+        opp_hist_map = {
+            str(r[0]): (
+                str(r[1]) if r[1] else None,
+                round_cents_decimal(Decimal(str(r[2] or 0))),
+            )
+            for r in opp_hist
+        }
+        for item in opp_raw:
+            ck_o = str(item.get("canonical_key") or "")
+            ld, hs = opp_hist_map.get(ck_o, (None, 0))
+            item["last_order_date"] = ld
+            item["hist_sales_cents"] = hs
+        opp_raw.sort(
+            key=lambda x: (
+                -int(x.get("hist_sales_cents") or 0),
+                str(x.get("customer_name") or ""),
+            )
+        )
+
+    # 主力 A 类爆品铺货缺口机会店（已开单但尚未铺齐头部主力 A 类品的活跃终端，供业务员精准加品）
+    top_a_specs = [
+        (str(x["sku"]), str(x.get("product_name") or x["sku"]))
+        for x in sku_items
+        if x.get("abc_class") == "A"
+    ][:6]
+    if not top_a_specs:
+        top_a_specs = [
+            (str(x["sku"]), str(x.get("product_name") or x["sku"])) for x in sku_items[:6]
+        ]
+    sku_gap_stores: list[dict[str, Any]] = []
+    if top_a_specs:
+        top_a_codes = [s[0] for s in top_a_specs]
+        top_a_name_map = dict(top_a_specs)
+        store_sku_rows = session.execute(
+            text(
+                f"""
+                {cte},
+                {_STORE_LATEST_ROUTE_CTE}
+                SELECT v.canonical_key,
+                       MIN(v.name) AS customer_name,
+                       COALESCE(
+                           MAX(sr.route_name),
+                           MAX(fl.route_name),
+                           '未分配区域'
+                       ) AS route_label,
+                       SUM(fl.gross_sale_amount) AS period_gross_dec,
+                       COUNT(DISTINCT fl.sku) AS active_sku_cnt,
+                       ARRAY_AGG(DISTINCT fl.sku) FILTER (WHERE fl.sku IS NOT NULL) AS bought_skus
+                FROM filtered_lines fl
+                JOIN v_canonical_customers v
+                  ON v.tenant_id = :t AND v.customer_id = fl.store_id
+                LEFT JOIN store_latest_route sr ON sr.store_id = fl.store_id
+                WHERE fl.kind = 'sale'
+                  AND NOT fl.is_reversal
+                  AND v.customer_role = 'terminal'
+                GROUP BY v.canonical_key
+                ORDER BY period_gross_dec DESC
+                LIMIT 60
+                """
+            ),
+            params,
+        ).mappings().all()
+        for r in store_sku_rows:
+            bought_set = {str(s) for s in (r["bought_skus"] or [])}
+            missing_codes = [c for c in top_a_codes if c not in bought_set]
+            if not missing_codes:
+                continue
+            sku_gap_stores.append(
+                {
+                    "canonical_key": str(r["canonical_key"]),
+                    "customer_name": str(r["customer_name"]),
+                    "dim_node_name": str(r["route_label"] or "未分配区域"),
+                    "period_sales_cents": round_cents_decimal(
+                        Decimal(str(r["period_gross_dec"] or 0))
+                    ),
+                    "active_sku_count": int(r["active_sku_cnt"] or 0),
+                    "missing_a_count": len(missing_codes),
+                    "missing_a_names": [top_a_name_map[c] for c in missing_codes[:3]],
+                }
+            )
+            if len(sku_gap_stores) >= 15:
+                break
+
     return TabEnvelope(
         tab="products",
         meta=_meta(viewer, filters),
@@ -3681,7 +4023,8 @@ def query_products(
             },
             "category_summary": category_summary,
             "return_coverage": ret_cov_prod,
-            "opportunity_stores": dist_res.items[:50],
+            "opportunity_stores": opp_raw,
+            "sku_gap_opportunity_stores": sku_gap_stores,
             "heatmap_mode": heatmap_mode,
             "heatmap_cols": top_skus,
             "heatmap_col_labels": heatmap_col_labels,

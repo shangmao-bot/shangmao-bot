@@ -248,15 +248,15 @@ _SHIM_TEMPLATE = """/* 经销商AI参谋 v1.0 离线单文件交互演示适配�
       + '<h4 style="margin:14px 0 8px">1. 老板今日要办（' + items.length + ' 项待决策）</h4>'
       + cardsHtml
       + '<h4 style="margin:16px 0 8px">2. L1 三因子毛利瀑布（2026-08 对比 2026-09）</h4>'
-      + '<div class="grid g4" style="margin-bottom:10px">'
-      + '<div class="kpi b"><div class="k">基期毛利（8月）</div>'
-      + '<div class="v">' + fmtY(wf.baseline_gross_margin_cents) + '</div></div>'
-      + '<div class="kpi b"><div class="k">本期毛利（9月）</div>'
-      + '<div class="v">' + fmtY(wf.current_gross_margin_cents) + '</div></div>'
-      + '<div class="kpi g"><div class="k">销量规模因子</div>'
-      + '<div class="v">' + fmtY(wf.scale_effect_cents) + '</div></div>'
-      + '<div class="kpi r"><div class="k">毛利率变动因子</div>'
-      + '<div class="v">' + fmtY(wf.margin_rate_effect_cents) + '</div></div>'
+      + '<div class="grid g2" style="margin-bottom:10px">'
+      + '<div class="kpi b"><div class="lbl">基期毛利（8月）</div>'
+      + '<div class="val">' + fmtY(wf.baseline_gross_margin_cents) + '</div></div>'
+      + '<div class="kpi b"><div class="lbl">本期毛利（9月）</div>'
+      + '<div class="val">' + fmtY(wf.current_gross_margin_cents) + '</div></div>'
+      + '<div class="kpi g"><div class="lbl">销量规模因子</div>'
+      + '<div class="val">' + fmtY(wf.scale_effect_cents) + '</div></div>'
+      + '<div class="kpi r"><div class="lbl">毛利率变动因子</div>'
+      + '<div class="val">' + fmtY(wf.margin_rate_effect_cents) + '</div></div>'
       + '</div>'
       + '<h4 style="margin:16px 0 8px">3. 价格倒挂与临期资金体检</h4>'
       + '<div class="card"><p style="line-height:1.8;font-size:13px">'
@@ -377,6 +377,7 @@ def export_standalone_demo_html(output_path: Path) -> dict[str, Any]:
         "/api/workbench/fulfillment",
         "/api/workbench/expenses-roi",
         "/api/workbench/data-ontology",
+        "/api/workbench/ontology/discover",
         "/api/workbench/modules",
         "/api/workbench/attribution",
     ]

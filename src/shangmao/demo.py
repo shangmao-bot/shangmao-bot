@@ -24,7 +24,7 @@ from shangmao.ingest.tabular_importer import import_package
 
 DEMO_TENANT = "smb-synthetic-demo"
 DEMO_IDENTITY = (DEMO_TENANT, "demo-viewer", "boss")
-DEMO_BATCH_HASH = "demo-showcase-v1.0.1"
+DEMO_BATCH_HASH = "demo-showcase-v1.0.2"
 DEMO_AS_OF = date(2026, 9, 30)
 
 # 6 名虚构业务员 × 6 条配送线路（零真实人名/地名）
@@ -278,18 +278,42 @@ def build_demo_package() -> StandardPackage:
                 )
             cur += timedelta(days=7)
 
-    # 2b) 其余 32 家常规活跃门店在 4 个月内持续铺货与复购（含 9 月局部倒挂、城西五线环比掉单）
+    # 2b) 其余 32 家常规活跃门店 4 个月铺货复购（含 2 家 9 月新开店、2 家沉默店与片区掉单）
+    new_sep_codes = {"S006", "S012"}
+    silent_sep_codes = {"S028", "S030"}
     active_stores = [s for s in _STORE_SPECS if not s[4]]
     for day_offset in range(0, total_days, 1):
         bdate = start_day + timedelta(days=day_offset)
-        # 6~8月每天 1~2 单，9月旺季每天 2~3 单；9 月跳过大部分城西五线以真实呈现片区环比掉单预警
-        pool = (
-            [s for s in active_stores if s[3] != 4 or day_offset % 5 == 0]
-            if bdate.month == 9
-            else active_stores
-        )
-        n_orders = rng.choice([2, 3]) if bdate.month == 9 else rng.choice([1, 2])
-        picked_stores = rng.sample(pool, n_orders)
+        # 6~8月排除 9 月新开店，9 月排除 2 家沉默机会店，确保生命周期与机会店列表饱满真实
+        if bdate.month == 9:
+            pool = [
+                s
+                for s in active_stores
+                if s[0] not in silent_sep_codes and (s[3] != 4 or day_offset % 3 == 0)
+            ]
+            n_orders = rng.choice([4, 5])
+        else:
+            pool = [s for s in active_stores if s[0] not in new_sep_codes]
+            n_orders = rng.choice([2, 3])
+        picked_stores = rng.sample(pool, min(n_orders, len(pool)))
+        # 保障 9 月末残周（W40: 9/28~9/30）6 条线路均保持活跃开单，城西五线仍明显低于 8 月基线
+        if bdate == date(2026, 9, 28):
+            must_routes = {0, 1, 2, 3, 5}
+            have_routes = {s[3] for s in picked_stores}
+            for r_need in sorted(must_routes - have_routes):
+                cand = [s for s in active_stores if s[3] == r_need and s[0] not in silent_sep_codes]
+                if cand:
+                    picked_stores.append(cand[0])
+        elif bdate == date(2026, 9, 29):
+            if not any(s[3] == 4 for s in picked_stores):
+                west_cand = [s for s in active_stores if s[3] == 4 and s[0] not in silent_sep_codes]
+                if west_cand:
+                    picked_stores.append(west_cand[0])
+            for new_c in new_sep_codes:
+                if not any(s[0] == new_c for s in picked_stores):
+                    nc = [s for s in active_stores if s[0] == new_c]
+                    if nc:
+                        picked_stores.append(nc[0])
         for _code, store_name, role, rep_idx, _ in picked_stores:
             route_name = _REPS[rep_idx][1]
             doc_no = f"SO-{bdate.strftime('%Y%m%d')}-{order_seq}"
@@ -302,7 +326,7 @@ def build_demo_package() -> StandardPackage:
                     "route_name": route_name,
                 }
             )
-            line_cnt = rng.choice([2, 3, 4])
+            line_cnt = rng.choice([3, 4]) if bdate.month == 9 else rng.choice([2, 3])
             chosen_skus = rng.sample(_SKU_SPECS, line_cnt)
             order_total = Decimal("0.00")
             deliv_no = f"DL-{bdate.strftime('%Y%m%d')}-{delivery_seq}"
@@ -310,10 +334,20 @@ def build_demo_package() -> StandardPackage:
             if make_delivery:
                 delivery_seq += 1
                 wh_name = "二号冷链分仓" if any(s[2] == "乳品" for s in chosen_skus) else "一号总仓"
+                lead_roll = rng.random()
+                if lead_roll < 0.68:
+                    lead_d = 0
+                elif lead_roll < 0.90:
+                    lead_d = 1
+                elif lead_roll < 0.97:
+                    lead_d = 2
+                else:
+                    lead_d = 3
+                ship_date = min(DEMO_AS_OF, bdate + timedelta(days=lead_d))
                 deliveries.append(
                     {
                         "doc_no": deliv_no,
-                        "business_date": bdate.isoformat(),
+                        "business_date": ship_date.isoformat(),
                         "warehouse_name": wh_name,
                         "sales_order_doc": doc_no,
                     }
@@ -322,6 +356,8 @@ def build_demo_package() -> StandardPackage:
                 sku, _nm, _cat, tu, bu, cost_s, price_s, _pf = spec
                 base_mult = 2 if role in {"chain_hq", "sub_distributor"} else 1
                 qty = rng.randint(4, 14) * base_mult
+                if bdate.month == 9 and rep_idx == 4:
+                    qty = max(2, qty // 2)
                 price_d = Decimal(price_s)
                 cost_d = Decimal(cost_s)
                 # 9月人为制造两款爆品在部分订单“促销击穿进价”倒挂，供预警雷达与 V2 倒挂体检抓取
@@ -514,7 +550,11 @@ def build_demo_package() -> StandardPackage:
             {
                 "warehouse_name": "一号总仓",
                 "sku": "DM-SNK-06",
+                "sku_name": "混合果干 150g×20",
                 "product_name": "混合果干 150g×20",
+                "category": "休闲食品",
+                "batch_no": "LOT-20251102",
+                "production_date": "2025-11-02",
                 "expired_qty": "42",
                 "expired_value_yuan": "3696.00",
                 "expiry_date": "2026-09-02",
@@ -526,7 +566,11 @@ def build_demo_package() -> StandardPackage:
             {
                 "warehouse_name": "一号总仓",
                 "sku": "DM-BEV-04",
+                "sku_name": "鲜榨橙汁 1L×12",
                 "product_name": "鲜榨橙汁 1L×12",
+                "category": "饮品",
+                "batch_no": "LOT-20260315",
+                "production_date": "2026-03-15",
                 "expired_qty": "56",
                 "expired_value_yuan": "3024.00",
                 "expiry_date": "2026-09-15",
@@ -538,7 +582,11 @@ def build_demo_package() -> StandardPackage:
             {
                 "warehouse_name": "二号冷链分仓",
                 "sku": "DM-DRY-03",
+                "sku_name": "燕麦植物奶 1L×10",
                 "product_name": "燕麦植物奶 1L×10",
+                "category": "乳品",
+                "batch_no": "LOT-20260618",
+                "production_date": "2026-06-18",
                 "expired_qty": "24",
                 "expired_value_yuan": "1584.00",
                 "expiry_date": "2026-09-18",
@@ -679,6 +727,67 @@ def build_demo_package() -> StandardPackage:
         },
     ]
     inventory_moves: list[dict[str, Any]] = [
+        # 9 月初盘点基准期初结存（点亮「单仓盘点与应存差异」真实应存/差异核算，不再全部标待核）
+        {
+            "doc_no": "OPEN-202609-01",
+            "line_no": "1",
+            "business_date": "2026-09-01",
+            "source_doc_no": "INIT-202609",
+            "move_kind": "opening",
+            "sku": "000123",
+            "to_warehouse": "一号总仓",
+            "base_qty": "130",
+        },
+        {
+            "doc_no": "OPEN-202609-01",
+            "line_no": "2",
+            "business_date": "2026-09-01",
+            "source_doc_no": "INIT-202609",
+            "move_kind": "opening",
+            "sku": "DM-SNK-01",
+            "to_warehouse": "一号总仓",
+            "base_qty": "95",
+        },
+        {
+            "doc_no": "OPEN-202609-01",
+            "line_no": "3",
+            "business_date": "2026-09-01",
+            "source_doc_no": "INIT-202609",
+            "move_kind": "opening",
+            "sku": "DM-BEV-05",
+            "to_warehouse": "一号总仓",
+            "base_qty": "120",
+        },
+        {
+            "doc_no": "OPEN-202609-01",
+            "line_no": "4",
+            "business_date": "2026-09-01",
+            "source_doc_no": "INIT-202609",
+            "move_kind": "opening",
+            "sku": "DM-OIL-02",
+            "to_warehouse": "一号总仓",
+            "base_qty": "68",
+        },
+        {
+            "doc_no": "OPEN-202609-02",
+            "line_no": "1",
+            "business_date": "2026-09-01",
+            "source_doc_no": "INIT-202609",
+            "move_kind": "opening",
+            "sku": "DM-DRY-01",
+            "to_warehouse": "二号冷链分仓",
+            "base_qty": "86",
+        },
+        {
+            "doc_no": "OPEN-202609-02",
+            "line_no": "2",
+            "business_date": "2026-09-01",
+            "source_doc_no": "INIT-202609",
+            "move_kind": "opening",
+            "sku": "DM-DRY-02",
+            "to_warehouse": "二号冷链分仓",
+            "base_qty": "256",
+        },
         {
             "doc_no": "MV-202609-01",
             "line_no": "1",
@@ -1027,7 +1136,30 @@ def _seed_demo_ontology_v2_and_facts(session: Session) -> None:
     session.execute(text("SELECT set_config('app.tenant_id', :t, true)"), {"t": DEMO_TENANT})
     session.execute(text("SELECT set_config('app.role', 'boss', true)"))
 
-    # 1) 商贸本体：片区与配送线路维度树（点亮顶部「分析维度」与数据健康维度地图）
+    # 1) 商贸本体：配送线路(route) + 片区与配送线路(sales_region) 维度树（全 8 预置场景就绪）
+    session.execute(
+        text(
+            "INSERT INTO ont_dimensions (tenant_id, dim_key, name, target_entity_type)"
+            " VALUES (:t, 'route', '配送线路', 'customer')"
+            " ON CONFLICT (tenant_id, dim_key) DO NOTHING"
+        ),
+        {"t": DEMO_TENANT},
+    )
+    flat_route_node_by_idx: dict[int, str] = {}
+    for ridx, (_rep_label, route_name, _area_name) in enumerate(_REPS):
+        rcode = f"route_{ridx + 1}"
+        rnk = f"route:{rcode}"
+        flat_route_node_by_idx[ridx] = rnk
+        session.execute(
+            text(
+                "INSERT INTO ont_dimension_nodes"
+                " (tenant_id, node_key, dim_key, code, name, parent_node_key, depth)"
+                " VALUES (:t, :nk, 'route', :c, :n, NULL, 0)"
+                " ON CONFLICT (tenant_id, node_key) DO NOTHING"
+            ),
+            {"t": DEMO_TENANT, "nk": rnk, "c": rcode, "n": route_name},
+        )
+
     dim_key = "sales_region"
     session.execute(
         text(
@@ -1100,6 +1232,22 @@ def _seed_demo_ontology_v2_and_facts(session: Session) -> None:
                 "INSERT INTO ont_entity_dimension_bindings"
                 " (tenant_id, binding_key, entity_type, entity_key, dim_key, node_key,"
                 "  valid_from, source, evidence_ref, confirmed_by)"
+                " VALUES (:t, :bk, 'customer', :ek, 'route', :nk,"
+                "  '2026-01-01', 'manual', '演示配送线路台账', 'demo-seed')"
+                " ON CONFLICT (tenant_id, binding_key) DO NOTHING"
+            ),
+            {
+                "t": DEMO_TENANT,
+                "bk": f"demo_route:{code}",
+                "ek": ckey,
+                "nk": flat_route_node_by_idx[ridx],
+            },
+        )
+        session.execute(
+            text(
+                "INSERT INTO ont_entity_dimension_bindings"
+                " (tenant_id, binding_key, entity_type, entity_key, dim_key, node_key,"
+                "  valid_from, source, evidence_ref, confirmed_by)"
                 " VALUES (:t, :bk, 'customer', :ek, :dk, :nk,"
                 "  '2026-01-01', 'manual', '演示片区线路台账', 'demo-seed')"
                 " ON CONFLICT (tenant_id, binding_key) DO NOTHING"
@@ -1111,6 +1259,28 @@ def _seed_demo_ontology_v2_and_facts(session: Session) -> None:
                 "dk": dim_key,
                 "nk": route_node_by_idx[ridx],
             },
+        )
+
+    # 启用全部 8 个预置经营场景，避免数据健康页出现「待接入」缺口
+    enabled_scenarios = (
+        ("route_weekly", "线路/片区周度经营"),
+        ("brand_distribution", "品牌/品线铺货与动销"),
+        ("silent_stores", "沉默与流失预警门店"),
+        ("stock_health", "库存健康与效期预警"),
+        ("fulfillment_gap", "订/发/签/净发履约对照"),
+        ("inventory_audit", "单仓盘点与应存差异"),
+        ("settlement_trace", "平台结算、扣费与到账"),
+        ("brand_margin_ledger", "品牌/厂家毛利与返利台账"),
+    )
+    for tpl_id, sc_title in enabled_scenarios:
+        session.execute(
+            text(
+                "INSERT INTO ont_enabled_scenarios"
+                " (tenant_id, template_id, title, enabled, confirmed_by)"
+                " VALUES (:t, :tid, :ttl, TRUE, 'demo-seed')"
+                " ON CONFLICT (tenant_id, template_id) DO NOTHING"
+            ),
+            {"t": DEMO_TENANT, "tid": tpl_id, "ttl": sc_title},
         )
 
     # 2) 商品箱规表（全部 24 个通用快消品，点亮数据健康箱规覆盖）
@@ -1343,4 +1513,43 @@ def _seed_demo_ontology_v2_and_facts(session: Session) -> None:
                 "bc": bcid,
                 "vl": vlevel,
             },
+        )
+
+    # 5) 历史月结冻结快照与 1 笔跨月反过账差异披露（点亮「毛利与应收」月结冻结对账卡片）
+    frozen_rows = (
+        ("net_sales_cents", "2026-06", 24865000, "2026-07-02T22:00:00+08:00"),
+        ("gross_profit_one_cents", "2026-06", 5967600, "2026-07-02T22:00:00+08:00"),
+        ("net_sales_cents", "2026-07", 27428000, "2026-08-02T22:00:00+08:00"),
+        ("gross_profit_one_cents", "2026-07", 6527900, "2026-08-02T22:00:00+08:00"),
+        ("net_sales_cents", "2026-08", 29642000, "2026-09-02T22:00:00+08:00"),
+        ("gross_profit_one_cents", "2026-08", 7054800, "2026-09-02T22:00:00+08:00"),
+    )
+    for m_name, m_period, m_val, m_cut in frozen_rows:
+        session.execute(
+            text(
+                "INSERT INTO metric_frozen_snapshots"
+                " (tenant_id, metric_name, period, value_cents, cutoff_at)"
+                " VALUES (:t, :mn, :pd, :val, :cut)"
+                " ON CONFLICT (tenant_id, metric_name, period) DO NOTHING"
+            ),
+            {"t": DEMO_TENANT, "mn": m_name, "pd": m_period, "val": m_val, "cut": m_cut},
+        )
+    has_diff = session.scalar(
+        text(
+            "SELECT 1 FROM metric_recalc_diffs"
+            " WHERE tenant_id = :t AND metric_name = 'net_sales_cents' AND period = '2026-08'"
+            " LIMIT 1"
+        ),
+        {"t": DEMO_TENANT},
+    )
+    if not has_diff:
+        session.execute(
+            text(
+                "INSERT INTO metric_recalc_diffs"
+                " (tenant_id, metric_name, period, old_value_cents, new_value_cents,"
+                "  changed_doc_refs)"
+                " VALUES (:t, 'net_sales_cents', '2026-08', 29642000, 29590000,"
+                "  ARRAY['sales_order:DEMO-001'])"
+            ),
+            {"t": DEMO_TENANT},
         )
