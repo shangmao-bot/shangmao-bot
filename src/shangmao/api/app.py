@@ -512,6 +512,39 @@ def create_app(
                         r_amt_label = "退货金额待核"
                         r_amt_src = str(r_hdr_src or "退货单缺金额与明细行")
                         r_amt_status = "pending"
+                    ret_lines_raw = (
+                        s.execute(
+                            text(
+                                "SELECT l.source_line_no, p.sku, p.name AS product_name,"
+                                "       l.trade_unit, l.trade_qty, l.trade_unit_price_cents,"
+                                "       l.is_free_gift"
+                                " FROM std_return_lines l"
+                                " JOIN std_products p ON p.product_id = l.product_id"
+                                " WHERE l.return_id = :rid"
+                                " ORDER BY l.line_id"
+                                " LIMIT 100"
+                            ),
+                            {"rid": ret_row["return_id"]},
+                        )
+                        .mappings()
+                        .all()
+                    )
+                    ret_lines_out = [
+                        {
+                            "line_no": str(rl["source_line_no"] or idx),
+                            "sku": str(rl["sku"]),
+                            "product_name": str(rl["product_name"] or rl["sku"]),
+                            "trade_unit": str(rl["trade_unit"] or ""),
+                            "trade_qty": float(Decimal(str(rl["trade_qty"] or 0))),
+                            "trade_unit_price_cents": int(rl["trade_unit_price_cents"] or 0),
+                            "line_amount_cents": round_cents_decimal(
+                                Decimal(str(rl["trade_qty"] or 0))
+                                * Decimal(str(rl["trade_unit_price_cents"] or 0))
+                            ),
+                            "is_free_gift": bool(rl["is_free_gift"]),
+                        }
+                        for idx, rl in enumerate(ret_lines_raw, 1)
+                    ]
                     detail_out = {
                         "doc_no": ret_row["doc_no"],
                         "business_date": ret_row["business_date"],
@@ -522,12 +555,15 @@ def create_app(
                         "amount_status": r_amt_status,
                         "return_status": r_st,
                         "line_count": r_cnt,
+                        "lines": ret_lines_out,
+                        "lines_truncated": r_cnt > len(ret_lines_out),
                     }
             else:
                 raw_row = (
                     s.execute(
                         text(
                             "SELECT o.order_id, o.doc_no, o.business_date, c.name AS customer_name,"
+                            "       o.route_name,"
                             "       o.header_order_amount_cents, o.header_amount_source,"
                             "       o.order_status,"
                             "       (SELECT COUNT(*) FROM std_sales_order_lines l"
@@ -605,16 +641,75 @@ def create_app(
                             net_status = (
                                 "同单同 SKU 多行缺少行号与结算单号，整组待核不计入已确认销售"
                             )
+                    # 严守列级授权：仅查 smb_sales 允许列（绝对不查 unit_cost_cents）
+                    order_lines_raw = (
+                        s.execute(
+                            text(
+                                "SELECT l.source_line_no, p.sku, p.name AS product_name,"
+                                "       l.trade_unit, l.trade_qty, l.trade_unit_price_cents,"
+                                "       l.is_free_gift"
+                                " FROM std_sales_order_lines l"
+                                " JOIN std_products p ON p.product_id = l.product_id"
+                                " WHERE l.order_id = :oid"
+                                " ORDER BY l.line_id"
+                                " LIMIT 100"
+                            ),
+                            {"oid": raw_row["order_id"]},
+                        )
+                        .mappings()
+                        .all()
+                    )
+                    order_lines_out = [
+                        {
+                            "line_no": str(ol["source_line_no"] or idx),
+                            "sku": str(ol["sku"]),
+                            "product_name": str(ol["product_name"] or ol["sku"]),
+                            "trade_unit": str(ol["trade_unit"] or ""),
+                            "trade_qty": float(Decimal(str(ol["trade_qty"] or 0))),
+                            "trade_unit_price_cents": int(ol["trade_unit_price_cents"] or 0),
+                            "line_amount_cents": round_cents_decimal(
+                                Decimal(str(ol["trade_qty"] or 0))
+                                * Decimal(str(ol["trade_unit_price_cents"] or 0))
+                            ),
+                            "is_free_gift": bool(ol["is_free_gift"]),
+                        }
+                        for idx, ol in enumerate(order_lines_raw, 1)
+                    ]
+                    linked_ret_dec = s.scalar(
+                        text(
+                            "SELECT COALESCE(SUM(rl.trade_qty * rl.trade_unit_price_cents), 0)"
+                            " FROM std_return_lines rl"
+                            " JOIN std_returns r ON r.return_id = rl.return_id"
+                            " WHERE r.return_status = 'confirmed'"
+                            "   AND (rl.source_order_id = :oid"
+                            "        OR rl.source_line_id IN ("
+                            "            SELECT l2.line_id FROM std_sales_order_lines l2"
+                            "            WHERE l2.order_id = :oid"
+                            "        ))"
+                        ),
+                        {"oid": raw_row["order_id"]},
+                    )
+                    linked_ret_cents = round_cents_decimal(Decimal(str(linked_ret_dec or 0)))
+                    net_amt_cents = (
+                        amt_cents - linked_ret_cents
+                        if (amt_cents is not None and amt_status == "from_lines")
+                        else None
+                    )
                     detail_out = {
                         "doc_no": raw_row["doc_no"],
                         "business_date": raw_row["business_date"],
                         "customer_name": raw_row["customer_name"],
+                        "route_name": raw_row["route_name"],
                         "amount_cents": amt_cents,
                         "amount_label": amt_label,
                         "amount_source": amt_source,
                         "amount_status": amt_status,
+                        "returns_cents": linked_ret_cents if linked_ret_cents > 0 else 0,
+                        "net_amount_cents": net_amt_cents,
                         "order_status": o_status,
                         "line_count": line_cnt,
+                        "lines": order_lines_out,
+                        "lines_truncated": line_cnt > len(order_lines_out),
                         "net_sales_status": net_status,
                     }
                     if amb_rows:

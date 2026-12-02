@@ -1,0 +1,1245 @@
+"""数据自适应经营预警雷达与一键处置闭环引擎（V21-WO-17 / v2.1.12）。
+
+设计原则（响应规模化经销商老板痛点：不拍脑袋配阈值，由底层利润与行为分布自动推导）：
+1. 100% 确定性 PostgreSQL SQL 核算，零 LLM 算账，严格在调用者 rls_session 内执行；
+2. 五大高价值预警均由企业自身数据分布推导阈值，并附带白话「数据推导依据」与原单电子小票穿透：
+   - core_customer_drop：核心利润/销售大户掉单预警（帕累托 80% 贡献盘 × 单店中位复购节拍 × 2）；
+   - near_expiry_unsellable：动销测算真临期抢救预警（按近 30 日流速卖不完才报，按压货损失排）；
+   - price_inversion_margin_bleed：价格倒挂 / 核心品毛利骤降预警（仅成本可见岗位可见）；
+   - expired_dead_stock_writeoff：账面已过期未核销死货隔离提醒；
+   - rep_performance_anomaly：团队片区业绩/开单率异动预警（对比团队中位与上期基线）；
+3. 严守岗位权限红线：sales 角色绝不接触成本/毛利/估值字段，且仅看本人管辖片区内的客户掉单预警；
+4. 一键处置闭环（派人跟进 / 已处理 / 忽略30天 / 永久加白名单 / 撤销恢复）持久化在已有 FORCE RLS 表
+   `ont_concept_params` + `ont_entity_attributes` 与审计日志，零额外迁移冲突。
+"""
+
+from __future__ import annotations
+
+import json
+import statistics
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any, Literal
+
+from sqlalchemy import text
+from sqlalchemy.orm import Session
+
+from shangmao.api.cockpit_auth import (
+    COST_VISIBLE_ROLES,
+    SCM_COST_ROLES,
+    STAFF_ROLE_SET,
+    ViewerContext,
+)
+from shangmao.api.cockpit_queries import (
+    CockpitFilters,
+    is_likely_internal_account,
+    load_alert_excluded_customer_keys,
+    make_detail_issuer_url,
+    table_has_rows,
+)
+from shangmao.money import round_cents_decimal
+from shangmao.telemetry.pilot_metrics import log_event
+
+AlertCategory = Literal[
+    "core_customer_drop",
+    "near_expiry_unsellable",
+    "price_inversion_margin_bleed",
+    "expired_dead_stock_writeoff",
+    "rep_performance_anomaly",
+]
+AlertActionKind = Literal[
+    "follow_up",
+    "resolved",
+    "dismissed",
+    "whitelist_customer",
+    "reopen",
+]
+
+_DISPOSITION_CONCEPT_KEY = "alert_radar_disposition"
+_DISPOSITION_SCOPE = "ACTIVE"
+
+_CATEGORY_LABELS_ZH: dict[str, str] = {
+    "core_customer_drop": "核心利润大户掉单",
+    "near_expiry_unsellable": "真临期卖不完抢救",
+    "price_inversion_margin_bleed": "价格倒挂与毛利骤降",
+    "expired_dead_stock_writeoff": "账面过期死货核销",
+    "rep_performance_anomaly": "团队片区掉单异动",
+}
+
+
+def _fmt_yuan_zh(cents: int | None) -> str:
+    if cents is None:
+        return "待核"
+    return f"¥{cents / 100:,.2f}"
+
+
+def _load_dispositions(session: Session, tenant_id: str) -> dict[str, dict[str, Any]]:
+    rows = session.execute(
+        text(
+            "SELECT param_key, param_value, confirmed_by, confirmed_at"
+            " FROM ont_concept_params"
+            " WHERE tenant_id = :t"
+            "   AND concept_key = :ck"
+            "   AND scope_filter = :sc"
+        ),
+        {"t": tenant_id, "ck": _DISPOSITION_CONCEPT_KEY, "sc": _DISPOSITION_SCOPE},
+    ).all()
+    out: dict[str, dict[str, Any]] = {}
+    today_iso = date.today().isoformat()
+    for pkey, pval, cby, cat in rows:
+        data = dict(pval) if isinstance(pval, dict) else {}
+        action = str(data.get("action") or "")
+        exp = data.get("expires_at")
+        if action == "dismissed" and exp and str(exp)[:10] < today_iso:
+            continue
+        data.setdefault("updated_by", str(cby or ""))
+        if cat is not None and "updated_at" not in data:
+            data["updated_at"] = cat.isoformat()
+        out[str(pkey)] = data
+    return out
+
+
+def _detect_core_customer_drops(
+    session: Session,
+    viewer: ViewerContext,
+    as_of: date,
+    excluded_keys: set[str],
+    *,
+    can_cost: bool,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """引擎 1：核心利润/销售贡献大户掉单预警（帕累托 80% 贡献盘 × 单店自身复购中位周期）。"""
+    hist_start = as_of - timedelta(days=180)
+    cost_expr = (
+        ", COALESCE(SUM(CASE WHEN l.unit_cost_cents IS NOT NULL AND l.unit_cost_cents > 0"
+        " THEN (l.trade_qty * l.trade_unit_price_cents) - (l.base_qty * l.unit_cost_cents)"
+        " ELSE 0 END), 0) AS order_gp_dec"
+        ", COALESCE(SUM(CASE WHEN l.unit_cost_cents IS NOT NULL AND l.unit_cost_cents > 0"
+        " THEN 1 ELSE 0 END), 0) AS cost_line_cnt"
+        if can_cost
+        else ""
+    )
+    gp_agg_select = (
+        ", SUM(oa.order_gp_dec) AS total_gp_dec, SUM(oa.cost_line_cnt) AS total_cost_lines"
+        if can_cost
+        else ""
+    )
+    rows = session.execute(
+        text(
+            f"""
+            WITH order_agg AS (
+                SELECT o.order_id,
+                       o.doc_no,
+                       o.business_date AS bdate,
+                       o.route_name,
+                       v.canonical_key,
+                       v.name AS customer_name,
+                       COALESCE(SUM(
+                           (CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
+                           * l.trade_qty * l.trade_unit_price_cents
+                       ), 0) AS order_sales_dec
+                       {cost_expr}
+                FROM std_sales_orders o
+                JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                JOIN v_canonical_customers v
+                  ON v.tenant_id = o.tenant_id
+                 AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
+                WHERE o.tenant_id = :t
+                  AND o.order_status = 'confirmed'
+                  AND NOT o.is_reversal
+                  AND o.business_date BETWEEN :hs AND :as_of
+                  AND NOT l.is_free_gift
+                  AND v.customer_role = 'terminal'
+                GROUP BY o.order_id, o.doc_no, o.business_date, o.route_name,
+                         v.canonical_key, v.name
+            ),
+            cust_day_gaps AS (
+                SELECT canonical_key,
+                       bdate,
+                       (bdate - LAG(bdate) OVER (
+                           PARTITION BY canonical_key ORDER BY bdate
+                       )) AS gap_days
+                FROM (
+                    SELECT DISTINCT canonical_key, bdate FROM order_agg
+                ) d
+            ),
+            gap_stats AS (
+                SELECT canonical_key,
+                       PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY gap_days) AS med_gap
+                FROM cust_day_gaps
+                WHERE gap_days IS NOT NULL AND gap_days > 0
+                GROUP BY canonical_key
+            ),
+            cust_summary AS (
+                SELECT oa.canonical_key,
+                       MAX(oa.customer_name) AS customer_name,
+                       MIN(oa.bdate) AS first_date,
+                       MAX(oa.bdate) AS last_date,
+                       COUNT(DISTINCT oa.order_id) AS order_cnt,
+                       SUM(oa.order_sales_dec) AS total_sales_dec,
+                       (ARRAY_AGG(oa.doc_no ORDER BY oa.bdate DESC, oa.order_id DESC))[1]
+                         AS last_doc_no,
+                       (ARRAY_AGG(oa.route_name ORDER BY oa.bdate DESC, oa.order_id DESC)
+                        FILTER (WHERE NULLIF(TRIM(COALESCE(oa.route_name, '')), '') IS NOT NULL))[1]
+                         AS latest_route
+                       {gp_agg_select}
+                FROM order_agg oa
+                GROUP BY oa.canonical_key
+            )
+            SELECT cs.*, gs.med_gap
+            FROM cust_summary cs
+            LEFT JOIN gap_stats gs ON gs.canonical_key = cs.canonical_key
+            WHERE cs.total_sales_dec > 0
+            """
+        ),
+        {"t": viewer.tenant_id, "hs": hist_start, "as_of": as_of},
+    ).mappings().all()
+
+    if not rows:
+        return [], {
+            "basis": "暂无足够交易记录",
+            "pareto_core_stores": 0,
+            "company_median_reorder_days": None,
+            "company_p75_reorder_days": None,
+            "excluded_internal_count": 0,
+        }
+
+    # 拉取门店负责业务员（单次轻量查询，受 RLS 保护）
+    rep_rows = session.execute(
+        text(
+            """
+            SELECT v.canonical_key,
+                   STRING_AGG(DISTINCT a.rep_user_id, ' / ' ORDER BY a.rep_user_id) AS reps
+            FROM std_assignments a
+            JOIN v_canonical_customers v
+              ON v.tenant_id = a.tenant_id
+             AND v.customer_id = a.customer_id
+            WHERE a.tenant_id = :t
+              AND a.valid_to IS NULL
+            GROUP BY v.canonical_key
+            """
+        ),
+        {"t": viewer.tenant_id},
+    ).all()
+    rep_map = {str(r[0]): str(r[1]) for r in rep_rows if r[1]}
+
+    # 剔除内部/业务员/测试账号与老板白名单
+    clean_rows: list[dict[str, Any]] = []
+    excluded_internal = 0
+    for r in rows:
+        ck = str(r["canonical_key"])
+        cname = str(r["customer_name"] or "")
+        if is_likely_internal_account(cname) or ck in excluded_keys or cname in excluded_keys:
+            excluded_internal += 1
+            continue
+        sales_c = round_cents_decimal(Decimal(str(r["total_sales_dec"] or 0)))
+        gp_c: int | None = None
+        if can_cost and int(r.get("total_cost_lines") or 0) > 0:
+            gp_c = round_cents_decimal(Decimal(str(r.get("total_gp_dec") or 0)))
+        clean_rows.append(
+            {
+                "canonical_key": ck,
+                "customer_name": cname,
+                "first_date": r["first_date"],
+                "last_date": r["last_date"],
+                "order_cnt": int(r["order_cnt"] or 0),
+                "sales_cents": sales_c,
+                "gp_cents": gp_c,
+                "last_doc_no": str(r["last_doc_no"] or ""),
+                "route_name": str(r["latest_route"] or "").strip() or "未分配区域",
+                "rep_name": rep_map.get(ck) or "",
+                "med_gap": float(r["med_gap"]) if r["med_gap"] is not None else None,
+            }
+        )
+
+    if not clean_rows:
+        return [], {
+            "basis": "已自动剔除内部/测试账号，暂无外部核心终端记录",
+            "pareto_core_stores": 0,
+            "company_median_reorder_days": None,
+            "company_p75_reorder_days": None,
+            "excluded_internal_count": excluded_internal,
+        }
+
+    # 判断按「毛利贡献」还是「净销贡献」划分帕累托 80% 核心盘
+    use_profit_basis = bool(
+        can_cost
+        and sum(1 for x in clean_rows if (x["gp_cents"] or 0) > 0) >= max(1, len(clean_rows) // 3)
+    )
+    metric_key = "gp_cents" if use_profit_basis else "sales_cents"
+    clean_rows.sort(key=lambda x: -(int(x[metric_key] or 0)))
+    total_metric = sum(max(0, int(x[metric_key] or 0)) for x in clean_rows)
+
+    # 核算公司整体复购间隔分布（P50 / P75），无需人工拍脑袋填“30天”
+    all_gaps = sorted(float(x["med_gap"]) for x in clean_rows if x["med_gap"] is not None)
+    company_p50 = round(statistics.median(all_gaps), 1) if all_gaps else 14.0
+    p75_idx = min(len(all_gaps) - 1, int(len(all_gaps) * 0.75)) if all_gaps else 0
+    company_p75 = round(all_gaps[p75_idx], 1) if all_gaps else 21.0
+
+    # 划定帕累托前 80% 贡献盘（小样本至少保留前 5 名）
+    core_rows: list[dict[str, Any]] = []
+    cum = 0
+    for rank, x in enumerate(clean_rows, 1):
+        val = max(0, int(x[metric_key] or 0))
+        cum += val
+        x["contrib_rank"] = rank
+        x["contrib_pct"] = round((val / total_metric) * 100, 2) if total_metric > 0 else 0.0
+        x["cum_contrib_pct"] = round((cum / total_metric) * 100, 2) if total_metric > 0 else 0.0
+        if x["cum_contrib_pct"] <= 80.0 or rank <= 5:
+            core_rows.append(x)
+
+    # 数据窗口跨度（月），用于把历史贡献折算成“预计每月流失影响额”
+    global_first = min(x["first_date"] for x in clean_rows)
+    span_days = max(14, (as_of - global_first).days + 1)
+    span_months = Decimal(span_days) / Decimal(30)
+
+    alerts: list[dict[str, Any]] = []
+    for x in core_rows:
+        # 至少历史复购 2 单才算稳定老客（偶发一次性采购不误报）
+        if x["order_cnt"] < 2:
+            continue
+        days_since = (as_of - x["last_date"]).days
+        if days_since <= 0 or days_since > 150:
+            continue
+        own_gap = x["med_gap"] if x["med_gap"] is not None else company_p50
+        # 严格由自身中位复购间隔 × 2 与公司中位间隔 + 7 天联合推导阈值（底线 10 天防周末波动）
+        derived_threshold = max(
+            10,
+            round(own_gap * 2.0),
+            round(company_p50 + 7.0),
+        )
+        if days_since <= derived_threshold:
+            continue
+
+        monthly_sales_c = round_cents_decimal(Decimal(x["sales_cents"]) / span_months)
+        if use_profit_basis and x["gp_cents"] is not None and x["gp_cents"] > 0:
+            impact_c = round_cents_decimal(Decimal(x["gp_cents"]) / span_months)
+            impact_lbl = "预计月毛利流失"
+            contrib_desc = (
+                f"近 {span_days} 天贡献毛利 {_fmt_yuan_zh(x['gp_cents'])}"
+                f"（采买 {_fmt_yuan_zh(x['sales_cents'])}，共 {x['order_cnt']} 单）"
+            )
+            tier_desc = "公司前 80% 核心毛利盘"
+        else:
+            impact_c = monthly_sales_c
+            impact_lbl = "预计月销流失"
+            contrib_desc = (
+                f"近 {span_days} 天累计采买 {_fmt_yuan_zh(x['sales_cents'])}"
+                f"（共 {x['order_cnt']} 单）"
+            )
+            tier_desc = "公司前 80% 核心销售盘"
+
+        ratio_x = round(days_since / max(1.0, own_gap), 1)
+        severity = (
+            "critical"
+            if (x["contrib_rank"] <= max(20, len(core_rows) // 5) or ratio_x >= 3.5)
+            else "high"
+        )
+        rep_target = f"负责业务员「{x['rep_name']}」" if x["rep_name"] else "片区主管"
+        doc_no = x["last_doc_no"]
+        alert_item: dict[str, Any] = {
+            "alert_key": f"core_drop:customer:{x['canonical_key']}",
+            "category": "core_customer_drop",
+            "category_label": _CATEGORY_LABELS_ZH["core_customer_drop"],
+            "severity": severity,
+            "entity_type": "customer",
+            "entity_key": x["canonical_key"],
+            "entity_name": x["customer_name"],
+            "route_name": x["route_name"],
+            "owner_hint": x["rep_name"] or "待分配业务员",
+            "title": f"核心大户「{x['customer_name']}」已连续 {days_since} 天未下单",
+            "impact_cents": impact_c,
+            "impact_label": impact_lbl,
+            "derivation_note": (
+                f"数据自动推导：该店属{tier_desc}（排名第 {x['contrib_rank']}），"
+                f"{contrib_desc}；该店自身正常每 {own_gap:.0f} 天进货 1 次"
+                f"（公司中位 {company_p50:.0f} 天），现已停单 {days_since} 天"
+                f"（达自身节拍 {ratio_x} 倍，超过自动阈值 {derived_threshold} 天）。"
+            ),
+            "suggested_action": (
+                f"建议立即提醒{rep_target}"
+                "核实停单原因（竞品切入/账期纠纷/缺货/闭店），先点原单核对上次拿货品项。"
+            ),
+            "last_order_date": x["last_date"].isoformat(),
+            "days_since_last": days_since,
+            "own_median_cycle_days": round(own_gap, 1),
+            "derived_threshold_days": derived_threshold,
+            "doc_no": doc_no or None,
+            "detail_url": (
+                make_detail_issuer_url(f"sales_order:{doc_no}", is_demo=viewer.is_demo)
+                if doc_no
+                else None
+            ),
+            "target_tab": "operations",
+            "can_whitelist": viewer.role in STAFF_ROLE_SET,
+        }
+        alerts.append(alert_item)
+
+    alerts.sort(key=lambda a: (-int(a["impact_cents"] or 0), -int(a["days_since_last"] or 0)))
+    meta = {
+        "basis": "毛利贡献前 80% 核心盘" if use_profit_basis else "净销贡献前 80% 核心盘",
+        "pareto_core_stores": len(core_rows),
+        "total_active_stores": len(clean_rows),
+        "company_median_reorder_days": company_p50,
+        "company_p75_reorder_days": company_p75,
+        "excluded_internal_count": excluded_internal,
+    }
+    return alerts[:40], meta
+
+
+def _detect_near_expiry_unsellable(
+    session: Session,
+    viewer: ViewerContext,
+    as_of: date,
+    *,
+    can_scm_cost: bool,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """引擎 2：动销测算真临期抢救预警（仅对到期前按当前日销卖不完的批次报警）。"""
+    horizon_date = as_of + timedelta(days=120)
+    win_start = as_of - timedelta(days=29)
+    cost_col = ", p.unit_cost_cents" if can_scm_cost else ""
+    rows = session.execute(
+        text(
+            f"""
+            WITH latest_snap AS (
+                SELECT DISTINCT ON (s.warehouse_id, s.product_id)
+                       s.warehouse_id, s.product_id, s.snapshot_date,
+                       s.available, s.expiry_date
+                FROM std_inventory_snapshots s
+                WHERE s.tenant_id = :t
+                  AND s.snapshot_date <= :as_of
+                ORDER BY s.warehouse_id, s.product_id, s.snapshot_date DESC
+            ),
+            cand AS (
+                SELECT w.name AS warehouse_name,
+                       p.product_id,
+                       p.sku,
+                       p.name AS product_name,
+                       p.base_category,
+                       ls.available,
+                       ls.expiry_date
+                       {cost_col}
+                FROM latest_snap ls
+                JOIN std_warehouses w ON w.warehouse_id = ls.warehouse_id
+                JOIN std_products p ON p.product_id = ls.product_id
+                WHERE w.is_sellable
+                  AND ls.available IS NOT NULL
+                  AND ls.available > 0
+                  AND ls.expiry_date IS NOT NULL
+                  AND ls.expiry_date >= :as_of
+                  AND ls.expiry_date <= :horizon
+            ),
+            vel AS (
+                SELECT l.product_id,
+                       COALESCE(SUM(
+                           (CASE WHEN o.is_reversal THEN -1 ELSE 1 END) * l.base_qty
+                       ), 0) AS qty_30d
+                FROM std_sales_orders o
+                JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                WHERE o.tenant_id = :t
+                  AND o.order_status = 'confirmed'
+                  AND o.business_date BETWEEN :ws AND :as_of
+                  AND NOT l.is_free_gift
+                  AND l.product_id IN (SELECT product_id FROM cand)
+                GROUP BY l.product_id
+            )
+            SELECT c.*, COALESCE(v.qty_30d, 0) AS qty_30d
+            FROM cand c
+            LEFT JOIN vel v ON v.product_id = c.product_id
+            """
+        ),
+        {"t": viewer.tenant_id, "as_of": as_of, "horizon": horizon_date, "ws": win_start},
+    ).mappings().all()
+
+    alerts: list[dict[str, Any]] = []
+    skipped_fast_movers = 0
+    for r in rows:
+        avail = Decimal(str(r["available"] or 0))
+        if avail <= Decimal(0):
+            continue
+        exp_d: date = r["expiry_date"]
+        days_left = max(1, (exp_d - as_of).days)
+        qty_30d = max(Decimal(0), Decimal(str(r["qty_30d"] or 0)))
+        daily_vel = qty_30d / Decimal(30)
+        projected_sell = daily_vel * Decimal(days_left)
+        unsellable = avail - projected_sell
+        if unsellable <= Decimal("0.5"):
+            # 当前动销流速在到期前可以自然卖完 -> 绝不误报！
+            skipped_fast_movers += 1
+            continue
+        unsellable_ratio = float(unsellable / avail)
+        # 90~120 天窗口仅在滞留比例 >= 50% 时提前预警；<= 90 天只要卖不完即预警
+        if days_left > 90 and unsellable_ratio < 0.5:
+            continue
+
+        impact_c: int | None = None
+        impact_lbl = "预计到期压货损失"
+        if can_scm_cost and r.get("unit_cost_cents") is not None:
+            uc = int(r["unit_cost_cents"])
+            impact_c = round_cents_decimal(unsellable * Decimal(uc))
+        else:
+            impact_lbl = "预计到期滞留量"
+
+        severity = (
+            "critical"
+            if (days_left <= 30 or (impact_c is not None and impact_c >= 300000))
+            else "high"
+            if days_left <= 60
+            else "medium"
+        )
+        wh = str(r["warehouse_name"])
+        sku = str(r["sku"])
+        pname = str(r["product_name"] or sku)
+        vel_desc = (
+            f"按近 30 天实际日均动销 {daily_vel:.1f} 件/天，"
+            f"到期前最多自然售出 {projected_sell:.0f} 件"
+            if daily_vel > 0
+            else "近 30 天动销为 0（滞销状态）"
+        )
+        loss_tail = (
+            f"，潜在报损货值约 {_fmt_yuan_zh(impact_c)}" if impact_c is not None else ""
+        )
+        alerts.append(
+            {
+                "alert_key": f"near_expiry:{wh}:{sku}",
+                "category": "near_expiry_unsellable",
+                "category_label": _CATEGORY_LABELS_ZH["near_expiry_unsellable"],
+                "severity": severity,
+                "entity_type": "product",
+                "entity_key": sku,
+                "entity_name": pname,
+                "route_name": wh,
+                "owner_hint": "采购 / 仓配 / 销售主管",
+                "title": f"「{pname}」剩 {days_left} 天到期，预计 {unsellable:.0f} 件卖不完",
+                "impact_cents": impact_c,
+                "impact_label": impact_lbl,
+                "unsellable_qty": round(float(unsellable), 1),
+                "available_qty": round(float(avail), 1),
+                "daily_velocity": round(float(daily_vel), 2),
+                "days_to_expiry": days_left,
+                "expiry_date": exp_d.isoformat(),
+                "derivation_note": (
+                    f"数据自动推导：仓库「{wh}」真实到期日 {exp_d.isoformat()}"
+                    f"（剩 {days_left} 天），当前可售 {avail:.0f} 件；{vel_desc}，"
+                    f"预计到期将滞留 {unsellable:.0f} 件"
+                    f"（占库存 {unsellable_ratio * 100:.0f}%{loss_tail}）。"
+                ),
+                "suggested_action": (
+                    "建议立即启动特价搭赠、捆绑清货或优先调拨给高频大店消化，"
+                    "避免过期后全额报损。"
+                ),
+                "doc_no": None,
+                "detail_url": None,
+                "target_tab": "procurement",
+                "can_whitelist": False,
+            }
+        )
+
+    alerts.sort(
+        key=lambda a: (
+            -(int(a["impact_cents"] or 0)),
+            -float(a.get("unsellable_qty") or 0),
+            int(a.get("days_to_expiry") or 999),
+        )
+    )
+    return alerts[:30], {
+        "evaluated_batches": len(rows),
+        "filtered_fast_movers": skipped_fast_movers,
+    }
+
+
+def _detect_price_inversion_and_margin_bleed(
+    session: Session,
+    viewer: ViewerContext,
+    filters: CockpitFilters,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """引擎 3：真实价格倒挂（赔钱卖货）+ 核心品毛利率骤降预警（严格仅 COST_VISIBLE_ROLES）。"""
+    ps = date.fromisoformat(filters.period_start)
+    pe = date.fromisoformat(filters.period_end)
+    period_days = max(1, (pe - ps).days)
+    prior_start = ps - timedelta(days=period_days)
+
+    # 3A: 真实价格倒挂（成交额 < 进价成本额）
+    inv_rows = session.execute(
+        text(
+            """
+            SELECT p.sku,
+                   p.name AS product_name,
+                   p.base_category,
+                   COUNT(DISTINCT o.order_id) AS order_cnt,
+                   SUM(l.trade_qty * l.trade_unit_price_cents) AS sales_dec,
+                   SUM(l.base_qty * l.unit_cost_cents) AS cost_dec,
+                   SUM(
+                       (l.base_qty * l.unit_cost_cents)
+                       - (l.trade_qty * l.trade_unit_price_cents)
+                   ) AS loss_dec,
+                   (ARRAY_AGG(o.doc_no ORDER BY
+                       (l.base_qty * l.unit_cost_cents)
+                       - (l.trade_qty * l.trade_unit_price_cents) DESC
+                   ))[1] AS worst_doc_no,
+                   (ARRAY_AGG(c.name ORDER BY
+                       (l.base_qty * l.unit_cost_cents)
+                       - (l.trade_qty * l.trade_unit_price_cents) DESC
+                   ))[1] AS worst_customer
+            FROM std_sales_orders o
+            JOIN std_sales_order_lines l ON l.order_id = o.order_id
+            JOIN std_products p ON p.product_id = l.product_id
+            JOIN std_customers c
+              ON c.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
+            WHERE o.tenant_id = :t
+              AND o.order_status = 'confirmed'
+              AND NOT o.is_reversal
+              AND o.business_date >= :ps AND o.business_date < :pe
+              AND NOT l.is_free_gift
+              AND l.unit_cost_cents IS NOT NULL
+              AND l.unit_cost_cents > 0
+              AND (l.trade_qty * l.trade_unit_price_cents) < (l.base_qty * l.unit_cost_cents)
+            GROUP BY p.sku, p.name, p.base_category
+            HAVING SUM(
+                (l.base_qty * l.unit_cost_cents)
+                - (l.trade_qty * l.trade_unit_price_cents)
+            ) >= 5000
+            ORDER BY loss_dec DESC
+            LIMIT 25
+            """
+        ),
+        {"t": viewer.tenant_id, "ps": ps, "pe": pe},
+    ).mappings().all()
+
+    alerts: list[dict[str, Any]] = []
+    seen_skus: set[str] = set()
+    for r in inv_rows:
+        sku = str(r["sku"])
+        seen_skus.add(sku)
+        pname = str(r["product_name"] or sku)
+        loss_c = round_cents_decimal(Decimal(str(r["loss_dec"] or 0)))
+        sales_c = round_cents_decimal(Decimal(str(r["sales_dec"] or 0)))
+        cost_c = round_cents_decimal(Decimal(str(r["cost_dec"] or 0)))
+        ocnt = int(r["order_cnt"] or 0)
+        wdoc = str(r["worst_doc_no"] or "")
+        wcust = str(r["worst_customer"] or "")
+        margin_pct = round(((sales_c - cost_c) / sales_c) * 100, 1) if sales_c > 0 else -100.0
+        alerts.append(
+            {
+                "alert_key": f"price_inversion:{sku}",
+                "category": "price_inversion_margin_bleed",
+                "category_label": _CATEGORY_LABELS_ZH["price_inversion_margin_bleed"],
+                "severity": "critical" if loss_c >= 50000 else "high",
+                "entity_type": "product",
+                "entity_key": sku,
+                "entity_name": pname,
+                "route_name": str(r["base_category"] or "未分类"),
+                "owner_hint": "财务 / 业务主管",
+                "title": f"「{pname}」出现价格倒挂，{ocnt} 笔订单累计亏损 {_fmt_yuan_zh(loss_c)}",
+                "impact_cents": loss_c,
+                "impact_label": "期间倒挂亏损",
+                "derivation_note": (
+                    f"数据自动推导：本期共有 {ocnt} 笔已确认销售单成交价低于记账进价，"
+                    f"倒挂订单合计成交 {_fmt_yuan_zh(sales_c)}、成本 {_fmt_yuan_zh(cost_c)}"
+                    f"（倒挂毛利率 {margin_pct:.1f}%），最大一笔发生在「{wcust}」。"
+                ),
+                "suggested_action": (
+                    "点右侧原单核查是否为特批清货、赠品误录成低价，还是业务员越权低价放货或进价录入错误。"
+                ),
+                "doc_no": wdoc or None,
+                "detail_url": (
+                    make_detail_issuer_url(f"sales_order:{wdoc}", is_demo=viewer.is_demo)
+                    if wdoc
+                    else None
+                ),
+                "target_tab": "finance",
+                "can_whitelist": False,
+            }
+        )
+
+    # 3B: 核心品毛利率环比骤降（当上期有可比数据时自动运行）
+    drop_rows = session.execute(
+        text(
+            """
+            WITH cur AS (
+                SELECT p.sku,
+                       p.name AS product_name,
+                       p.base_category,
+                       SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
+                           * l.trade_qty * l.trade_unit_price_cents) AS sales_dec,
+                       SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
+                           * l.base_qty * l.unit_cost_cents) AS cost_dec
+                FROM std_sales_orders o
+                JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                JOIN std_products p ON p.product_id = l.product_id
+                WHERE o.tenant_id = :t
+                  AND o.order_status = 'confirmed'
+                  AND o.business_date >= :ps AND o.business_date < :pe
+                  AND NOT l.is_free_gift
+                  AND l.unit_cost_cents IS NOT NULL AND l.unit_cost_cents > 0
+                GROUP BY p.sku, p.name, p.base_category
+                HAVING SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
+                           * l.trade_qty * l.trade_unit_price_cents) >= 100000
+            ),
+            prev AS (
+                SELECT p.sku,
+                       SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
+                           * l.trade_qty * l.trade_unit_price_cents) AS sales_dec,
+                       SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
+                           * l.base_qty * l.unit_cost_cents) AS cost_dec
+                FROM std_sales_orders o
+                JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                JOIN std_products p ON p.product_id = l.product_id
+                WHERE o.tenant_id = :t
+                  AND o.order_status = 'confirmed'
+                  AND o.business_date >= :prior_s AND o.business_date < :ps
+                  AND NOT l.is_free_gift
+                  AND l.unit_cost_cents IS NOT NULL AND l.unit_cost_cents > 0
+                GROUP BY p.sku
+                HAVING SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
+                           * l.trade_qty * l.trade_unit_price_cents) >= 100000
+            )
+            SELECT cur.sku, cur.product_name, cur.base_category,
+                   cur.sales_dec AS cur_sales, cur.cost_dec AS cur_cost,
+                   prev.sales_dec AS prev_sales, prev.cost_dec AS prev_cost
+            FROM cur
+            JOIN prev ON prev.sku = cur.sku
+            """
+        ),
+        {"t": viewer.tenant_id, "ps": ps, "pe": pe, "prior_s": prior_start},
+    ).mappings().all()
+
+    margin_drop_cnt = 0
+    for r in drop_rows:
+        sku = str(r["sku"])
+        if sku in seen_skus:
+            continue
+        cs = Decimal(str(r["cur_sales"] or 0))
+        cc = Decimal(str(r["cur_cost"] or 0))
+        ps_d = Decimal(str(r["prev_sales"] or 0))
+        pc = Decimal(str(r["prev_cost"] or 0))
+        if cs <= 0 or ps_d <= 0:
+            continue
+        cur_m = float((cs - cc) / cs * Decimal(100))
+        prev_m = float((ps_d - pc) / ps_d * Decimal(100))
+        drop_pp = prev_m - cur_m
+        erosion_c = round_cents_decimal(cs * Decimal(str(drop_pp / 100.0)))
+        if drop_pp < 5.0 or erosion_c < 50000:
+            continue
+        margin_drop_cnt += 1
+        pname = str(r["product_name"] or sku)
+        alerts.append(
+            {
+                "alert_key": f"margin_drop:{sku}",
+                "category": "price_inversion_margin_bleed",
+                "category_label": _CATEGORY_LABELS_ZH["price_inversion_margin_bleed"],
+                "severity": "high" if erosion_c >= 200000 else "medium",
+                "entity_type": "product",
+                "entity_key": sku,
+                "entity_name": pname,
+                "route_name": str(r["base_category"] or "未分类"),
+                "owner_hint": "采购 / 财务",
+                "title": f"主力品「{pname}」毛利率骤降 {drop_pp:.1f} 个百分点",
+                "impact_cents": erosion_c,
+                "impact_label": "毛利环比缩水",
+                "derivation_note": (
+                    f"数据自动推导：该品本期销售额 {_fmt_yuan_zh(round_cents_decimal(cs))}，"
+                    f"毛利率由上期 {prev_m:.1f}% 跌至本期 {cur_m:.1f}%（下降 {drop_pp:.1f} pct），"
+                    f"按本期销额折算直接少赚毛利 {_fmt_yuan_zh(erosion_c)}。"
+                ),
+                "suggested_action": (
+                    "建议核查进货成本上涨是否未及时调价，或渠道促销折扣力度超标。"
+                ),
+                "doc_no": None,
+                "detail_url": None,
+                "target_tab": "products",
+                "can_whitelist": False,
+            }
+        )
+
+    alerts.sort(key=lambda a: -int(a["impact_cents"] or 0))
+    return alerts[:25], {
+        "inverted_skus": len(inv_rows),
+        "margin_drop_skus": margin_drop_cnt,
+    }
+
+
+def _detect_expired_dead_stock(
+    session: Session,
+    viewer: ViewerContext,
+    *,
+    can_scm_cost: bool,
+) -> list[dict[str, Any]]:
+    """引擎 4：账面已过期未核销死货隔离提醒（按仓库汇总，避免刷屏）。"""
+    rows = session.execute(
+        text(
+            """
+            WITH latest_b AS (
+                SELECT MAX(batch_id) AS bid
+                FROM raw_documents
+                WHERE tenant_id = :t
+                  AND doc_type = 'lakala_expired_inventory_lot'
+            )
+            SELECT r.payload
+            FROM raw_documents r
+            JOIN latest_b b ON b.bid = r.batch_id
+            WHERE r.tenant_id = :t
+              AND r.doc_type = 'lakala_expired_inventory_lot'
+            """
+        ),
+        {"t": viewer.tenant_id},
+    ).scalars().all()
+
+    by_wh: dict[str, dict[str, Any]] = {}
+    for pl in rows:
+        if not isinstance(pl, dict):
+            continue
+        wh = str(pl.get("warehouse_name") or "默认仓")
+        b = by_wh.setdefault(
+            wh,
+            {"lots": 0, "skus": set(), "qty": Decimal(0), "val_cents": 0, "has_val": False},
+        )
+        b["lots"] += 1
+        b["skus"].add(str(pl.get("sku") or ""))
+        b["qty"] += Decimal(str(pl.get("expired_qty") or "0"))
+        if can_scm_cost and pl.get("expired_value_yuan") not in (None, ""):
+            b["val_cents"] += round_cents_decimal(
+                Decimal(str(pl["expired_value_yuan"])) * Decimal(100)
+            )
+            b["has_val"] = True
+
+    alerts: list[dict[str, Any]] = []
+    for wh, info in sorted(by_wh.items(), key=lambda kv: -kv[1]["val_cents"]):
+        impact_c = int(info["val_cents"]) if (can_scm_cost and info["has_val"]) else None
+        val_txt = f"，账面挂账货值约 {_fmt_yuan_zh(impact_c)}" if impact_c is not None else ""
+        alerts.append(
+            {
+                "alert_key": f"dead_stock:{wh}",
+                "category": "expired_dead_stock_writeoff",
+                "category_label": _CATEGORY_LABELS_ZH["expired_dead_stock_writeoff"],
+                "severity": "medium",
+                "entity_type": "warehouse",
+                "entity_key": wh,
+                "entity_name": wh,
+                "route_name": wh,
+                "owner_hint": "仓管 / 财务",
+                "title": f"「{wh}」有 {info['lots']} 批过期死货仍在账面未核销",
+                "impact_cents": impact_c,
+                "impact_label": "账面死货待核销" if impact_c is not None else "待核销死货批次",
+                "derivation_note": (
+                    f"数据自动推导：按真实到期日核算，该仓有 {info['lots']} 个批次"
+                    f"（涉及 {len(info['skus'])} 个商品，合计 {info['qty']:.0f} 件{val_txt}）"
+                    "已过保质期但尚未在 ERP 做报损核销。系统已将其自动剥离，不污染正常可售库存。"
+                ),
+                "suggested_action": (
+                    "点击进入「库存与采购」查看待核销过期死货明细清单，"
+                    "安排仓管实物复核并在 ERP 报损核销。"
+                ),
+                "doc_no": None,
+                "detail_url": None,
+                "target_tab": "procurement",
+                "can_whitelist": False,
+            }
+        )
+    return alerts
+
+
+def _detect_rep_anomalies(
+    session: Session,
+    viewer: ViewerContext,
+    filters: CockpitFilters,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """引擎 5：团队片区掉单异动预警（对比团队自身分布与上期业绩，不拍脑袋定 KPI）。"""
+    if not table_has_rows(session, viewer, "std_assignments"):
+        return [], {"team_median_sales_cents": None}
+    ps = date.fromisoformat(filters.period_start)
+    pe = date.fromisoformat(filters.period_end)
+    period_days = max(1, (pe - ps).days)
+    prior_start = ps - timedelta(days=period_days)
+
+    rows = session.execute(
+        text(
+            """
+            WITH cur AS (
+                SELECT a.rep_user_id,
+                       COUNT(DISTINCT o.billing_customer_id) AS cur_stores,
+                       SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
+                           * l.trade_qty * l.trade_unit_price_cents) AS cur_sales
+                FROM std_sales_orders o
+                JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                JOIN std_assignments a
+                  ON a.tenant_id = o.tenant_id
+                 AND a.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
+                 AND a.valid_to IS NULL
+                WHERE o.tenant_id = :t
+                  AND o.order_status = 'confirmed'
+                  AND o.business_date >= :ps AND o.business_date < :pe
+                  AND NOT l.is_free_gift
+                GROUP BY a.rep_user_id
+            ),
+            prev AS (
+                SELECT a.rep_user_id,
+                       COUNT(DISTINCT o.billing_customer_id) AS prev_stores,
+                       SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
+                           * l.trade_qty * l.trade_unit_price_cents) AS prev_sales
+                FROM std_sales_orders o
+                JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                JOIN std_assignments a
+                  ON a.tenant_id = o.tenant_id
+                 AND a.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
+                 AND a.valid_to IS NULL
+                WHERE o.tenant_id = :t
+                  AND o.order_status = 'confirmed'
+                  AND o.business_date >= :prior_s AND o.business_date < :ps
+                  AND NOT l.is_free_gift
+                GROUP BY a.rep_user_id
+            )
+            SELECT prev.rep_user_id,
+                   prev.prev_sales,
+                   prev.prev_stores,
+                   COALESCE(cur.cur_sales, 0) AS cur_sales,
+                   COALESCE(cur.cur_stores, 0) AS cur_stores
+            FROM prev
+            LEFT JOIN cur ON cur.rep_user_id = prev.rep_user_id
+            WHERE prev.prev_sales > 0
+            """
+        ),
+        {"t": viewer.tenant_id, "ps": ps, "pe": pe, "prior_s": prior_start},
+    ).mappings().all()
+
+    if not rows:
+        return [], {"team_median_sales_cents": None}
+
+    prev_vals = [round_cents_decimal(Decimal(str(r["prev_sales"] or 0))) for r in rows]
+    team_med = int(statistics.median(prev_vals)) if prev_vals else 0
+    # 至少达到团队中位一半或 ¥5,000 基数才预警，避免实习生/兼职噪音
+    min_base = max(500000, team_med // 2)
+
+    alerts: list[dict[str, Any]] = []
+    for r in rows:
+        rep = str(r["rep_user_id"])
+        prev_c = round_cents_decimal(Decimal(str(r["prev_sales"] or 0)))
+        cur_c = round_cents_decimal(Decimal(str(r["cur_sales"] or 0)))
+        if prev_c < min_base or cur_c >= prev_c:
+            continue
+        drop_c = prev_c - cur_c
+        drop_pct = round((drop_c / prev_c) * 100, 1)
+        if drop_pct < 30.0:
+            continue
+        prev_st = int(r["prev_stores"] or 0)
+        cur_st = int(r["cur_stores"] or 0)
+        alerts.append(
+            {
+                "alert_key": f"rep_drop:{rep}",
+                "category": "rep_performance_anomaly",
+                "category_label": _CATEGORY_LABELS_ZH["rep_performance_anomaly"],
+                "severity": "high" if drop_pct >= 50.0 else "medium",
+                "entity_type": "rep",
+                "entity_key": rep,
+                "entity_name": rep,
+                "route_name": "业务团队",
+                "owner_hint": "销售经理 / 老板",
+                "title": f"业务员「{rep}」本期业绩环比下滑 {drop_pct:.1f}%",
+                "impact_cents": drop_c,
+                "impact_label": "环比业绩下滑",
+                "derivation_note": (
+                    f"数据自动推导：团队上期中位业绩 {_fmt_yuan_zh(team_med)}；"
+                    f"该业务员由上期 {_fmt_yuan_zh(prev_c)}（开单 {prev_st} 店）"
+                    f"跌至本期 {_fmt_yuan_zh(cur_c)}（开单 {cur_st} 店），"
+                    f"单期少做 {_fmt_yuan_zh(drop_c)}（跌幅 {drop_pct:.1f}%）。"
+                ),
+                "suggested_action": (
+                    "建议进入「人效排行」核查该片区头部门店掉单明细，确认是人员异动、区域调整还是跑店松懈。"
+                ),
+                "doc_no": None,
+                "detail_url": None,
+                "target_tab": "efficiency",
+                "can_whitelist": False,
+            }
+        )
+
+    alerts.sort(key=lambda a: -int(a["impact_cents"] or 0))
+    return alerts[:15], {"team_median_sales_cents": team_med}
+
+
+def query_alert_radar(
+    session: Session,
+    viewer: ViewerContext,
+    filters: CockpitFilters,
+) -> dict[str, Any]:
+    """计算全量数据自适应经营预警雷达（自动合入已跟进/已处理/已忽略状态）。"""
+    as_of = date.fromisoformat(filters.as_of_date)
+    can_cost = viewer.role in COST_VISIBLE_ROLES
+    can_scm_cost = viewer.role in SCM_COST_ROLES
+    is_staff = viewer.role in STAFF_ROLE_SET
+
+    excluded_keys = load_alert_excluded_customer_keys(session, viewer.tenant_id)
+    dispositions = _load_dispositions(session, viewer.tenant_id)
+
+    all_raw: list[dict[str, Any]] = []
+    drop_alerts, drop_meta = _detect_core_customer_drops(
+        session, viewer, as_of, excluded_keys, can_cost=can_cost
+    )
+    all_raw.extend(drop_alerts)
+
+    expiry_meta: dict[str, Any] = {"evaluated_batches": 0, "filtered_fast_movers": 0}
+    margin_meta: dict[str, Any] = {"inverted_skus": 0, "margin_drop_skus": 0}
+    rep_meta: dict[str, Any] = {"team_median_sales_cents": None}
+
+    if is_staff:
+        exp_alerts, expiry_meta = _detect_near_expiry_unsellable(
+            session, viewer, as_of, can_scm_cost=can_scm_cost
+        )
+        all_raw.extend(exp_alerts)
+
+        if can_cost:
+            m_alerts, margin_meta = _detect_price_inversion_and_margin_bleed(
+                session, viewer, filters
+            )
+            all_raw.extend(m_alerts)
+
+        dead_alerts = _detect_expired_dead_stock(
+            session, viewer, can_scm_cost=can_scm_cost
+        )
+        all_raw.extend(dead_alerts)
+
+        rep_alerts, rep_meta = _detect_rep_anomalies(session, viewer, filters)
+        all_raw.extend(rep_alerts)
+
+    # 合入持久化处置状态（open / follow_up 保留在活跃流；resolved / dismissed 移入已处置流）
+    active_alerts: list[dict[str, Any]] = []
+    handled_alerts: list[dict[str, Any]] = []
+    sev_weight = {"critical": 3, "high": 2, "medium": 1, "info": 0}
+
+    for item in all_raw:
+        disp = dispositions.get(item["alert_key"])
+        if disp:
+            act = str(disp.get("action") or "open")
+            item["disposition"] = {
+                "action": act,
+                "assignee": disp.get("assignee") or "",
+                "note": disp.get("note") or "",
+                "expires_at": disp.get("expires_at"),
+                "updated_by": disp.get("updated_by") or "",
+                "updated_at": disp.get("updated_at") or "",
+            }
+            if act in ("resolved", "dismissed"):
+                handled_alerts.append(item)
+                continue
+        else:
+            item["disposition"] = None
+        active_alerts.append(item)
+
+    active_alerts.sort(
+        key=lambda a: (
+            0 if (a.get("disposition") and a["disposition"].get("action") == "follow_up") else -1,
+            -sev_weight.get(str(a.get("severity")), 0),
+            -int(a.get("impact_cents") or 0),
+        )
+    )
+
+    by_category: dict[str, dict[str, Any]] = {}
+    for cat_key, cat_lbl in _CATEGORY_LABELS_ZH.items():
+        if not is_staff and cat_key != "core_customer_drop":
+            continue
+        if not can_cost and cat_key == "price_inversion_margin_bleed":
+            continue
+        cat_items = [a for a in active_alerts if a["category"] == cat_key]
+        cat_impact = sum(int(a["impact_cents"] or 0) for a in cat_items)
+        by_category[cat_key] = {
+            "key": cat_key,
+            "label": cat_lbl,
+            "count": len(cat_items),
+            "impact_cents": (
+                cat_impact if any(a["impact_cents"] is not None for a in cat_items) else None
+            ),
+        }
+
+    total_impact = sum(int(a["impact_cents"] or 0) for a in active_alerts)
+    has_any_impact = any(a["impact_cents"] is not None for a in active_alerts)
+    critical_cnt = sum(1 for a in active_alerts if a["severity"] == "critical")
+    followup_cnt = sum(
+        1
+        for a in active_alerts
+        if a.get("disposition") and a["disposition"].get("action") == "follow_up"
+    )
+
+    return {
+        "as_of_date": filters.as_of_date,
+        "period_start": filters.period_start,
+        "period_end": filters.period_end,
+        "can_action": is_staff and not viewer.is_demo and not viewer.read_only_token,
+        "summary": {
+            "active_count": len(active_alerts),
+            "critical_count": critical_cnt,
+            "follow_up_count": followup_cnt,
+            "handled_count": len(handled_alerts),
+            "total_impact_cents": total_impact if has_any_impact else None,
+            "whitelisted_customers_count": len(excluded_keys),
+        },
+        "thresholds_derived": {
+            "core_customer_drop": drop_meta,
+            "near_expiry_unsellable": expiry_meta,
+            "price_inversion_margin_bleed": margin_meta if can_cost else None,
+            "rep_performance_anomaly": rep_meta if is_staff else None,
+            "methodology_note": (
+                "所有预警阈值均由本企业真实交易与库存动销分布自动核算生成，无需老板拍脑袋设定："
+                f"核心大户按「{drop_meta['basis']}」与单店自身复购中位周期 × 2 倍判定；"
+                "临期预警按真实到期日结合近 30 天实际日均流速测算滞留量，畅销能卖完绝不误报。"
+            ),
+        },
+        "categories": list(by_category.values()),
+        "active_alerts": active_alerts,
+        "handled_alerts": handled_alerts,
+    }
+
+
+def execute_alert_action(
+    session: Session,
+    viewer: ViewerContext,
+    *,
+    alert_key: str,
+    action: AlertActionKind,
+    entity_type: str = "",
+    entity_key: str = "",
+    assignee: str = "",
+    note: str = "",
+    suppress_days: int = 30,
+) -> dict[str, Any]:
+    """执行预警闭环处置动作（写入 FORCE RLS 参数/属性表并留审计日志）。"""
+    clean_key = alert_key.strip()
+    if not clean_key or len(clean_key) > 180:
+        raise ValueError("alert_key 不能为空且长度不得超过 180 字符")
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    if action == "reopen":
+        session.execute(
+            text(
+                "DELETE FROM ont_concept_params"
+                " WHERE tenant_id = :t"
+                "   AND concept_key = :ck"
+                "   AND param_key = :pk"
+                "   AND scope_filter = :sc"
+            ),
+            {
+                "t": viewer.tenant_id,
+                "ck": _DISPOSITION_CONCEPT_KEY,
+                "pk": clean_key,
+                "sc": _DISPOSITION_SCOPE,
+            },
+        )
+        if entity_type == "customer" and entity_key.strip():
+            session.execute(
+                text(
+                    "DELETE FROM ont_entity_attributes"
+                    " WHERE tenant_id = :t"
+                    "   AND attr_record_key = :ark"
+                ),
+                {
+                    "t": viewer.tenant_id,
+                    "ark": f"alert_exclude:customer:{entity_key.strip()}",
+                },
+            )
+        log_event(
+            session,
+            viewer.tenant_id,
+            "alert_radar_action",
+            actor=viewer.user_id,
+            payload={"alert_key": clean_key, "action": "reopen", "entity_key": entity_key},
+        )
+        return {"ok": True, "alert_key": clean_key, "action": "reopen"}
+
+    if action == "whitelist_customer":
+        ckey = entity_key.strip()
+        if not ckey:
+            raise ValueError("加入白名单必须指定客户标识 entity_key")
+        ark = f"alert_exclude:customer:{ckey}"
+        session.execute(
+            text(
+                """
+                INSERT INTO ont_entity_attributes (
+                    tenant_id, attr_record_key, entity_type, entity_key,
+                    attr_key, value_type, value_bool, evidence_ref, confirmed_by
+                )
+                VALUES (
+                    :t, :ark, 'customer', :ek,
+                    'alert_exclude', 'bool', TRUE, :ev, :by
+                )
+                ON CONFLICT (tenant_id, attr_record_key) DO UPDATE SET
+                    value_bool = TRUE,
+                    valid_to = NULL,
+                    evidence_ref = EXCLUDED.evidence_ref,
+                    confirmed_by = EXCLUDED.confirmed_by,
+                    confirmed_at = now()
+                """
+            ),
+            {
+                "t": viewer.tenant_id,
+                "ark": ark,
+                "ek": ckey,
+                "ev": note.strip() or "驾驶舱一键标记为非终端/白名单账号（永久免预警）",
+                "by": viewer.user_id,
+            },
+        )
+        log_event(
+            session,
+            viewer.tenant_id,
+            "alert_radar_action",
+            actor=viewer.user_id,
+            payload={
+                "alert_key": clean_key,
+                "action": "whitelist_customer",
+                "entity_key": ckey,
+                "note": note.strip(),
+            },
+        )
+        return {
+            "ok": True,
+            "alert_key": clean_key,
+            "action": "whitelist_customer",
+            "entity_key": ckey,
+        }
+
+    expires_at: str | None = None
+    if action == "dismissed":
+        days = max(1, min(365, int(suppress_days or 30)))
+        expires_at = (date.today() + timedelta(days=days)).isoformat()
+
+    payload_obj = {
+        "action": action,
+        "assignee": assignee.strip()[:80],
+        "note": note.strip()[:300],
+        "expires_at": expires_at,
+        "updated_by": viewer.user_id,
+        "updated_at": now_iso,
+    }
+    session.execute(
+        text(
+            """
+            INSERT INTO ont_concept_params (
+                tenant_id, concept_key, param_key, param_value,
+                scope_filter, evidence_ref, confirmed_by
+            )
+            VALUES (
+                :t, :ck, :pk, CAST(:pv AS jsonb),
+                :sc, :ev, :by
+            )
+            ON CONFLICT (tenant_id, concept_key, param_key, scope_filter) DO UPDATE SET
+                param_value = EXCLUDED.param_value,
+                evidence_ref = EXCLUDED.evidence_ref,
+                confirmed_by = EXCLUDED.confirmed_by,
+                confirmed_at = now()
+            """
+        ),
+        {
+            "t": viewer.tenant_id,
+            "ck": _DISPOSITION_CONCEPT_KEY,
+            "pk": clean_key,
+            "pv": json.dumps(payload_obj, ensure_ascii=False),
+            "sc": _DISPOSITION_SCOPE,
+            "ev": f"alert_radar:{action}",
+            "by": viewer.user_id,
+        },
+    )
+    log_event(
+        session,
+        viewer.tenant_id,
+        "alert_radar_action",
+        actor=viewer.user_id,
+        payload={"alert_key": clean_key, **payload_obj},
+    )
+    return {"ok": True, "alert_key": clean_key, **payload_obj}

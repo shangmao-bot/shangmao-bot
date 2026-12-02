@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
+from shangmao.api.alert_radar import execute_alert_action, query_alert_radar
 from shangmao.api.cockpit_auth import (
     ALL_ROLES,
     STAFF_ROLE_SET,
@@ -51,6 +52,7 @@ from shangmao.api.cockpit_queries_l23 import (
     query_procurement,
 )
 from shangmao.api.cockpit_schemas import (
+    AlertActionRequest,
     BootstrapResponse,
     ConfirmRuleRequest,
     DetailLinkResponse,
@@ -395,6 +397,49 @@ def build_cockpit_router(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
         ) as session:
             return query_expenses_roi(session, viewer, _resolve_from_query(session, viewer, f))
+
+    @router.get("/api/workbench/alerts")
+    def api_alert_radar(
+        request: Request,
+        credentials: LocalCredentials,
+        f: FilterDep,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, ALL_ROLES, label="经营预警雷达")
+        with rls_session(
+            viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+        ) as session:
+            return query_alert_radar(session, viewer, _resolve_from_query(session, viewer, f))
+
+    @router.post("/api/workbench/alerts/action")
+    def api_alert_radar_action(
+        request: Request,
+        credentials: LocalCredentials,
+        body: AlertActionRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_not_demo(viewer, label="预警闭环处置")
+        require_roles(viewer, STAFF_ROLE_SET, label="预警闭环处置")
+        require_same_origin(request, require_csrf_header=True)
+        with rls_session(
+            viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+        ) as session:
+            try:
+                return execute_alert_action(
+                    session,
+                    viewer,
+                    alert_key=body.alert_key,
+                    action=body.action,
+                    entity_type=body.entity_type,
+                    entity_key=body.entity_key,
+                    assignee=body.assignee,
+                    note=body.note,
+                    suppress_days=body.suppress_days,
+                )
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from None
 
     @router.get("/api/workbench/detail-link", response_model=DetailLinkResponse)
     def api_detail_link(

@@ -7,6 +7,7 @@
 
   const TAB_ICONS = {
     overview: "🏛",
+    alerts: "🚨",
     weekly: "📅",
     operations: "🏪",
     products: "📦",
@@ -20,6 +21,7 @@
 
   const BIZ_TAB_TITLES = {
     overview: "总览",
+    alerts: "经营预警",
     weekly: "周度",
     operations: "门店与区域",
     products: "商品动销",
@@ -139,6 +141,7 @@
     stockout_risk: "缺货风险",
     overstock_risk: "积压风险",
     near_expiry: "临期预警",
+    expired_dead_stock: "已过期死货",
     healthy: "库存健康",
     no_sales: "缺日销依据",
     pending_available: "可售待核",
@@ -150,6 +153,10 @@
     activeTab: "overview",
     showZeroSkus: false,
     showAllReps: false,
+    alertRadarData: null,
+    alertRadarCount: null,
+    alertRadarCategory: "all",
+    alertRadarView: "active",
     filters: {
       period_start: "",
       period_end: "",
@@ -479,6 +486,13 @@
 
   function goTab(tabId) {
     if (!state.boot) return;
+    if (tabId === "alerts") {
+      state.activeTab = "alerts";
+      renderNav();
+      loadActiveTab();
+      if (typeof global.scrollTo === "function") global.scrollTo({ top: 0, behavior: "smooth" });
+      return;
+    }
     const hit = (state.boot.tabs || []).find((t) => t.id === tabId);
     if (!hit) return;
     if (hit.status === "locked") {
@@ -561,16 +575,25 @@
     const lockedTabs = activeTabs.length ? allTabs.filter((t) => t.status === "locked") : [];
     const primaryTabs = activeTabs.length ? activeTabs : allTabs;
 
-    const primaryHtml = primaryTabs
-      .map((t) => {
-        const icon = TAB_ICONS[t.id] ? `${TAB_ICONS[t.id]} ` : "";
-        const dot =
-          t.badge_count > 0
-            ? `<span class="dot ${esc(t.badge_level)}">${esc(t.badge_count)}</span>`
-            : "";
-        return `<button type="button" data-tab="${esc(t.id)}" class="${t.id === state.activeTab ? "on" : ""}">${icon}${esc(bizTabTitle(t))}${dot}</button>`;
-      })
-      .join("");
+    const alertBadge =
+      state.alertRadarCount != null && Number(state.alertRadarCount) > 0
+        ? `<span class="dot danger">${esc(state.alertRadarCount)}</span>`
+        : "";
+    const alertTabBtn = `<button type="button" data-tab="alerts" class="${state.activeTab === "alerts" ? "on" : ""}">🚨 经营预警${alertBadge}</button>`;
+    const primaryParts = primaryTabs.map((t) => {
+      const icon = TAB_ICONS[t.id] ? `${TAB_ICONS[t.id]} ` : "";
+      const dot =
+        t.badge_count > 0
+          ? `<span class="dot ${esc(t.badge_level)}">${esc(t.badge_count)}</span>`
+          : "";
+      return `<button type="button" data-tab="${esc(t.id)}" class="${t.id === state.activeTab ? "on" : ""}">${icon}${esc(bizTabTitle(t))}${dot}</button>`;
+    });
+    if (primaryParts.length) {
+      primaryParts.splice(1, 0, alertTabBtn);
+    } else {
+      primaryParts.push(alertTabBtn);
+    }
+    const primaryHtml = primaryParts.join("");
 
     const customMods = (state.boot && state.boot.custom_modules) || [];
     const moduleCaps = (state.boot && state.boot.module_caps) || {};
@@ -1060,6 +1083,10 @@
       ${sec("01", "核心经营指标")}
       <div class="grid ${kpiGridClass(kpiCards.length)}">${kpiCards.join("")}</div>
 
+      <div id="ov-alert-radar-slot" style="margin-top:14px">
+        <div class="ar-ov-banner"><div class="sub">🚨 正在按企业利润贡献与动销流速核算高价值经营预警…</div></div>
+      </div>
+
       ${sec("02", "经营板块体检与客户结构")}
       <div class="grid g12">
         ${card("核心经营板块体检", buildHealthCards(d), "点击卡片直达对应视角")}
@@ -1277,6 +1304,313 @@
         if (hdr.parentNode) hdr.parentNode.classList.toggle("open");
       });
     });
+    loadOverviewAlertRadar();
+  }
+
+  function updateAlertRadarNavBadge(cnt) {
+    state.alertRadarCount = Number(cnt || 0);
+    const btn = document.querySelector('#ck-nav button[data-tab="alerts"]');
+    if (!btn) return;
+    const oldDot = btn.querySelector(".dot");
+    if (state.alertRadarCount > 0) {
+      if (oldDot) {
+        oldDot.textContent = String(state.alertRadarCount);
+      } else {
+        const dot = document.createElement("span");
+        dot.className = "dot danger";
+        dot.textContent = String(state.alertRadarCount);
+        btn.appendChild(dot);
+      }
+    } else if (oldDot) {
+      oldDot.remove();
+    }
+  }
+
+  function renderAlertCardHtml(a, canAction, isHandled) {
+    const sevCls = a.severity === "critical" ? "sev-critical" : a.severity === "high" ? "sev-high" : "sev-medium";
+    const sevPillCls = a.severity === "critical" ? "p-r" : a.severity === "high" ? "p-o" : "p-b";
+    const sevTxt = a.severity === "critical" ? "高危红线" : a.severity === "high" ? "重点预警" : "经营关注";
+    const impactHtml =
+      a.impact_cents != null
+        ? `<div class="ar-impact"><div class="ar-impact-lbl">${esc(a.impact_label || "预计影响")}</div><div class="ar-impact-val ${a.severity === "medium" ? "warn" : ""}">${C.fmtYuan(a.impact_cents)}</div></div>`
+        : a.unsellable_qty != null
+          ? `<div class="ar-impact"><div class="ar-impact-lbl">${esc(a.impact_label || "预计滞留")}</div><div class="ar-impact-val warn">${esc(a.unsellable_qty)} 件</div></div>`
+          : "";
+    const disp = a.disposition;
+    let dispBadge = "";
+    if (disp && disp.action === "follow_up") {
+      dispBadge = `<span class="pill p-g">📌 跟进中${disp.assignee ? ` · ${esc(disp.assignee)}` : ""}</span>`;
+    } else if (disp && disp.action === "resolved") {
+      dispBadge = `<span class="pill p-g">✅ 已处理${disp.updated_by ? ` · ${esc(disp.updated_by)}` : ""}</span>`;
+    } else if (disp && disp.action === "dismissed") {
+      dispBadge = `<span class="pill p-n">🔕 已忽略${disp.expires_at ? `（至 ${esc(disp.expires_at)}）` : ""}</span>`;
+    }
+    const dispNoteHtml =
+      disp && disp.note
+        ? `<div style="margin-top:6px;font-size:12px;color:var(--green)"><b>跟进/处置备注：</b>${esc(disp.note)}</div>`
+        : "";
+    const docBtn =
+      a.doc_no && a.detail_url
+        ? `<span style="font-size:12.5px">原单：${docLinkHtml(a.doc_no, a.detail_url, "sales_order")}</span>`
+        : "";
+    const gotoBtn = a.target_tab
+      ? `<button type="button" class="ar-btn" data-goto="${esc(a.target_tab)}">前往「${esc(bizTabTitle(a.target_tab))}」→</button>`
+      : "";
+
+    let opsHtml = "";
+    if (canAction) {
+      if (isHandled) {
+        opsHtml = `<button type="button" class="ar-btn" data-ar-act="reopen" data-ar-key="${esc(a.alert_key)}">↩ 撤销恢复为待处理</button>`;
+      } else {
+        const wlBtn = a.can_whitelist
+          ? `<button type="button" class="ar-btn mute" data-ar-act="whitelist_customer" data-ar-key="${esc(a.alert_key)}" title="永久不再将该内部/测试/非终端账号列为预警">🛡 非终端加白名单</button>`
+          : "";
+        opsHtml = `
+          <button type="button" class="ar-btn primary" data-ar-act="follow_up" data-ar-key="${esc(a.alert_key)}">${disp && disp.action === "follow_up" ? "📌 更新跟进" : "📌 派人跟进"}</button>
+          <button type="button" class="ar-btn ok" data-ar-act="resolved" data-ar-key="${esc(a.alert_key)}">✅ 已处理</button>
+          <button type="button" class="ar-btn mute" data-ar-act="dismissed" data-ar-key="${esc(a.alert_key)}">🔕 忽略30天</button>
+          ${wlBtn}
+        `;
+      }
+    }
+
+    return `
+      <div class="ar-card ${sevCls}">
+        <div class="ar-card-top">
+          <div class="ar-badges">
+            <span class="pill ${sevPillCls}">${sevTxt}</span>
+            <span class="pill p-b">${esc(a.category_label || a.category)}</span>
+            ${a.route_name ? `<span class="pill p-n">${esc(a.route_name)}</span>` : ""}
+            ${a.owner_hint ? `<span class="sub" style="font-size:11.5px">责任人参考：${esc(a.owner_hint)}</span>` : ""}
+            ${dispBadge}
+          </div>
+          ${impactHtml}
+        </div>
+        <div class="ar-title">${esc(a.title)}</div>
+        <div class="ar-derive"><b>🧠 算法推导依据：</b>${esc(a.derivation_note)}</div>
+        ${a.suggested_action ? `<div class="ar-suggest"><b>🧭 建议动作：</b>${esc(a.suggested_action)}</div>` : ""}
+        ${dispNoteHtml}
+        <div class="ar-foot">
+          <div class="ar-links">${docBtn}${gotoBtn}</div>
+          <div class="ar-ops">${opsHtml}</div>
+        </div>
+      </div>
+    `;
+  }
+
+  function openFollowUpDrawer(alertObj, onDone) {
+    openDrawer(
+      "派人跟进预警",
+      `
+        <div class="verdict"><div class="verdict-body"><div class="lb">${esc(alertObj.category_label || "经营预警")}</div><div class="tx">${esc(alertObj.title)}</div></div></div>
+        <div class="card" style="margin-top:12px">
+          <div style="display:flex;flex-direction:column;gap:10px">
+            <label style="font-size:13px;font-weight:600">跟进责任人（业务员 / 仓管 / 主管）
+              <input type="text" id="ar-fu-assignee" value="${esc(alertObj.owner_hint || "")}" placeholder="如：王业务 / 仓管主管" style="width:100%;margin-top:5px;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;box-sizing:border-box">
+            </label>
+            <label style="font-size:13px;font-weight:600">跟进要求与核查备注（可选）
+              <textarea id="ar-fu-note" rows="3" placeholder="例如：今天下午回访核实是否切竞品或缺货，周四前反馈" style="width:100%;margin-top:5px;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;box-sizing:border-box;font-family:inherit"></textarea>
+            </label>
+            <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:4px">
+              <button type="button" class="btn-ghost btn-sm" id="ar-fu-cancel">取消</button>
+              <button type="button" class="btn-primary btn-sm" id="ar-fu-submit">✅ 确认派发跟进</button>
+            </div>
+          </div>
+        </div>
+      `,
+    );
+    const cancelBtn = $("ar-fu-cancel");
+    if (cancelBtn) cancelBtn.addEventListener("click", closeDrawer);
+    const submitBtn = $("ar-fu-submit");
+    if (submitBtn) {
+      submitBtn.addEventListener("click", async () => {
+        submitBtn.disabled = true;
+        try {
+          await API.post("/api/workbench/alerts/action", {
+            alert_key: alertObj.alert_key,
+            action: "follow_up",
+            entity_type: alertObj.entity_type || "",
+            entity_key: alertObj.entity_key || "",
+            assignee: ($("ar-fu-assignee") && $("ar-fu-assignee").value) || "",
+            note: ($("ar-fu-note") && $("ar-fu-note").value) || "",
+          });
+          closeDrawer();
+          if (typeof onDone === "function") await onDone();
+        } catch (err) {
+          submitBtn.disabled = false;
+          openDrawer("派发失败", `<p class="neg">${esc(err && err.message ? err.message : String(err))}</p>`);
+        }
+      });
+    }
+  }
+
+  function bindAlertRadarActions(container, alertPool, onRefresh) {
+    if (!container) return;
+    const byKey = new Map();
+    (alertPool || []).forEach((a) => byKey.set(a.alert_key, a));
+
+    container.querySelectorAll("[data-goto]").forEach((el) => {
+      el.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        goTab(el.dataset.goto);
+      });
+    });
+
+    container.querySelectorAll("button[data-ar-act]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const act = btn.dataset.arAct;
+        const akey = btn.dataset.arKey;
+        const alertObj = byKey.get(akey);
+        if (!alertObj) return;
+        if (act === "follow_up") {
+          openFollowUpDrawer(alertObj, onRefresh);
+          return;
+        }
+        if (
+          act === "whitelist_customer" &&
+          typeof global.confirm === "function" &&
+          !global.confirm(
+            `确认将「${alertObj.entity_name}」加入白名单吗？\n加入后该账号将被视为内部/非终端账号，永久不再出现在掉单预警与沉默门店清单中。`,
+          )
+        ) {
+          return;
+        }
+        btn.disabled = true;
+        try {
+          await API.post("/api/workbench/alerts/action", {
+            alert_key: alertObj.alert_key,
+            action: act,
+            entity_type: alertObj.entity_type || "",
+            entity_key: alertObj.entity_key || "",
+            suppress_days: 30,
+          });
+          if (typeof onRefresh === "function") await onRefresh();
+        } catch (err) {
+          btn.disabled = false;
+          openDrawer("操作失败", `<p class="neg">${esc(err && err.message ? err.message : String(err))}</p>`);
+        }
+      });
+    });
+  }
+
+  async function loadOverviewAlertRadar() {
+    const slot = $("ov-alert-radar-slot");
+    if (!slot) return;
+    try {
+      const data = await API.get("/api/workbench/alerts", state.filters);
+      if (state.activeTab !== "overview") return;
+      state.alertRadarData = data;
+      const sum = data.summary || {};
+      const active = data.active_alerts || [];
+      updateAlertRadarNavBadge(sum.active_count || 0);
+      if (!active.length) {
+        slot.innerHTML = `
+          <div class="card" style="border-left:4px solid var(--green)">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+              <div><b style="color:var(--green)">✅ 数据自适应经营预警雷达：当前无待处理高价值异常</b><div class="sub" style="margin-top:4px">${esc((data.thresholds_derived && data.thresholds_derived.methodology_note) || "")}</div></div>
+              <button type="button" class="btn-ghost btn-sm" data-goto="alerts">查看预警雷达详情 →</button>
+            </div>
+          </div>
+        `;
+        bindAlertRadarActions(slot, [], loadOverviewAlertRadar);
+        return;
+      }
+      const top5 = active.slice(0, 5);
+      const impactBadge =
+        sum.total_impact_cents != null && Number(sum.total_impact_cents) > 0
+          ? `<span class="pill p-r">核算涉及 ${C.fmtYuan(sum.total_impact_cents)}</span>`
+          : "";
+      slot.innerHTML = `
+        <div class="ar-ov-banner">
+          <div class="ar-ov-hd">
+            <h3>🚨 今日高价值经营预警（按数据核算影响额排序 · 非拍脑袋阈值）<span class="pill p-o">待处置 ${sum.active_count} 项</span>${impactBadge}</h3>
+            <button type="button" class="btn-primary btn-sm" data-goto="alerts">进入完整预警雷达（全部 ${sum.active_count} 项）→</button>
+          </div>
+          <div class="sub" style="margin-bottom:10px;line-height:1.6">${esc((data.thresholds_derived && data.thresholds_derived.methodology_note) || "")}</div>
+          <div class="ar-list">${top5.map((a) => renderAlertCardHtml(a, Boolean(data.can_action), false)).join("")}</div>
+        </div>
+      `;
+      bindAlertRadarActions(slot, top5, loadOverviewAlertRadar);
+    } catch (_err) {
+      if (slot) slot.innerHTML = "";
+    }
+  }
+
+  function renderAlertRadarPage(data) {
+    const sum = data.summary || {};
+    const th = data.thresholds_derived || {};
+    const cd = th.core_customer_drop || {};
+    const ne = th.near_expiry_unsellable || {};
+    const cats = data.categories || [];
+    const active = data.active_alerts || [];
+    const handled = data.handled_alerts || [];
+    const showingHandled = state.alertRadarView === "handled";
+    const pool = showingHandled ? handled : active;
+    const filtered =
+      !showingHandled && state.alertRadarCategory !== "all"
+        ? pool.filter((a) => a.category === state.alertRadarCategory)
+        : pool;
+
+    const kpiHtml = `
+      <div class="grid g4">
+        ${kpiBox("待处置高价值预警", `${sum.active_count || 0} 项`, `其中高危红线 ${sum.critical_count || 0} 项`, (sum.critical_count || 0) > 0 ? "neg" : "", (sum.critical_count || 0) > 0 ? "r" : "o")}
+        ${kpiBox("数据核算潜在影响额", sum.total_impact_cents != null ? C.fmtYuan(sum.total_impact_cents) : "按量排序", "按月毛利流失 / 压货损失 / 倒挂亏损汇总", sum.total_impact_cents > 0 ? "warn" : "", "r")}
+        ${kpiBox("跟进中 / 已处置", `${sum.follow_up_count || 0} / ${sum.handled_count || 0}`, `已加入白名单账号 ${sum.whitelisted_customers_count || 0} 个`, "", "g")}
+        ${kpiBox("企业自动复购中位周期", cd.company_median_reorder_days != null ? `${cd.company_median_reorder_days} 天` : "自动测算", `核心盘 ${cd.pareto_core_stores || 0} / ${cd.total_active_stores || 0} 家 · 已过滤畅销临期 ${ne.filtered_fast_movers || 0} 批`, "", "b")}
+      </div>
+    `;
+
+    const methodHtml = `
+      <div class="ar-hero-note">
+        <b>🧠 背后算法如何自动算出来（不用老板拍脑袋设参数）：</b>
+        ${esc(th.methodology_note || "")}
+        ${Number(cd.excluded_internal_count || 0) > 0 ? ` 系统已自动剔除 <b>${cd.excluded_internal_count}</b> 个内部业务员/测试/白名单账号，不产生垃圾提醒。` : ""}
+      </div>
+    `;
+
+    const catChips = [
+      `<button type="button" class="ar-chip${!showingHandled && state.alertRadarCategory === "all" ? " on" : ""}" data-ar-cat="all">全部活跃预警 <span class="ar-cnt">${active.length}</span></button>`,
+      ...cats.map(
+        (c) =>
+          `<button type="button" class="ar-chip${!showingHandled && state.alertRadarCategory === c.key ? " on" : ""}" data-ar-cat="${esc(c.key)}">${esc(c.label)} <span class="ar-cnt">${c.count}</span></button>`,
+      ),
+      `<button type="button" class="ar-chip${showingHandled ? " on" : ""}" data-ar-view="handled" style="margin-left:auto">已处理 / 已忽略 <span class="ar-cnt">${handled.length}</span></button>`,
+    ].join("");
+
+    const listHtml = filtered.length
+      ? `<div class="ar-list">${filtered.map((a) => renderAlertCardHtml(a, Boolean(data.can_action), showingHandled)).join("")}</div>`
+      : `<div class="card" style="text-align:center;padding:28px;color:var(--sub)">${showingHandled ? "暂无已处理或已忽略的预警记录。" : "✅ 当前分类下暂无需要处理的异常预警。"}</div>`;
+
+    return `
+      ${sec("01", "数据自适应经营预警雷达（自动推导阈值 · 按影响金额排序）")}
+      ${kpiHtml}
+      ${methodHtml}
+      <div class="ar-chips">${catChips}</div>
+      ${listHtml}
+    `;
+  }
+
+  function mountAlertRadarPage(data) {
+    const main = $("ck-main");
+    if (!main) return;
+    main.querySelectorAll("button[data-ar-cat]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.alertRadarView = "active";
+        state.alertRadarCategory = btn.dataset.arCat || "all";
+        main.innerHTML = renderAlertRadarPage(data);
+        mountAlertRadarPage(data);
+      });
+    });
+    const handledBtn = main.querySelector("button[data-ar-view='handled']");
+    if (handledBtn) {
+      handledBtn.addEventListener("click", () => {
+        state.alertRadarView = "handled";
+        main.innerHTML = renderAlertRadarPage(data);
+        mountAlertRadarPage(data);
+      });
+    }
+    const allPool = [...(data.active_alerts || []), ...(data.handled_alerts || [])];
+    bindAlertRadarActions(main, allPool, () => loadActiveTab());
   }
 
   function filterZeroHeatmapRows(rows) {
@@ -1349,7 +1683,10 @@
     if (env.availability.status === "locked") return missBox("门店与区域", env.availability);
     const d = env.data;
     const k = d.kpi || {};
-    const warnRows = (d.warning_stores || []).map((w) => `<tr>${clipCell(w.customer_name)}${clipCell(w.dim_node_name, "cell-clip-sm")}<td><span class="pill ${w.status === "churn_risk" ? "p-r" : "p-o"}">${w.status === "churn_risk" ? "流失预警" : "沉默预警"}</span></td><td>${esc(w.last_order_date || "-")}</td><td>${docLinkHtml(w.last_doc_no, w.detail_url, "sales_order")}</td><td>${w.days_since_last != null ? w.days_since_last + " 天" : "-"}</td></tr>`).join("");
+    const warnRows = (d.warning_stores || []).map((w) => `<tr>${clipCell(w.customer_name)}${clipCell(w.dim_node_name, "cell-clip-sm")}<td>${w.hist_sales_cents != null ? C.fmtYuan(w.hist_sales_cents) : "—"}</td><td><span class="pill ${w.status === "churn_risk" ? "p-r" : "p-o"}">${w.status === "churn_risk" ? "流失预警" : "沉默预警"}</span></td><td>${esc(w.last_order_date || "-")}</td><td>${docLinkHtml(w.last_doc_no, w.detail_url, "sales_order")}</td><td>${w.days_since_last != null ? w.days_since_last + " 天" : "-"}</td></tr>`).join("");
+    const warnMeta = Number(d.excluded_internal_warning_count || 0) > 0
+      ? `按历史采购额排序 · 已自动剔除 ${d.excluded_internal_warning_count} 个内部/测试号 · 点击单号看电子小票`
+      : "按历史采购额排序 · 点击单号看电子小票";
     const reRows = (d.reorder_alerts || []).map((r) => `<tr>${clipCell(r.customer_name, "cell-clip-sm")}${skuCellHtml(r.sku, r.product_name, "cell-clip-sm")}<td>${r.order_count}</td><td>${r.median_cycle_days != null ? r.median_cycle_days + " 天" : "下单较少"}</td><td>${r.days_since_last} 天</td><td><span class="pill ${r.status === "overdue" ? "p-r" : "p-n"}">${r.status === "overdue" ? "超期未订" : "下单较少"}</span></td></tr>`).join("");
     const opRetBanner = k.return_coverage_status && k.return_coverage_status !== "complete"
       ? `<div class="verdict org"><div class="verdict-body"><div class="lb">口径披露</div><div class="tx">${esc(k.return_coverage_note || "部分日期缺售后资料，缺售后日的日净销售与四象限净销标待核")}</div></div></div>`
@@ -1388,7 +1725,7 @@
       ${sec("03", "近14日日销热力与重点回访清单")}
       <div>${card("近14日区域 / 头部门店日销热力图", '<div id="op-heat" class="ch"></div>', (d.daily_heatmap && d.daily_heatmap.mode === "dimension") ? "按归属线路" : "按头部门店")}</div>
       <div class="grid g2" style="margin-top:14px">
-        ${card("沉默与流失预警门店清单", `<div class="tw"><table><thead><tr><th>门店</th><th>区域/线路</th><th>状态</th><th>末单日期</th><th>末单号(可查原单)</th><th>距今天数</th></tr></thead><tbody>${warnRows || '<tr><td colspan="6" class="l">暂无预警门店</td></tr>'}</tbody></table></div>`, "点击单号可查原单")}
+        ${card("沉默与流失预警门店清单", `<div class="tw"><table><thead><tr><th>门店</th><th>区域/线路</th><th>历史采购</th><th>状态</th><th>末单日期</th><th>末单号(可查原单)</th><th>距今天数</th></tr></thead><tbody>${warnRows || '<tr><td colspan="7" class="l">暂无预警门店</td></tr>'}</tbody></table></div>`, warnMeta)}
         ${card("门店复购提醒清单", `<div class="tw"><table><thead><tr><th>门店</th><th class="l">商品</th><th>单数</th><th>周期</th><th>距上次</th><th>状态</th></tr></thead><tbody>${reRows || '<tr><td colspan="6" class="l">暂无超期记录</td></tr>'}</tbody></table></div>`, "按门店历史复购间隔判断")}
       </div>
     `;
@@ -1465,7 +1802,22 @@
       : "";
     const pq = d.product_quadrant || {};
     const pqPop = pq.median_population_count || (pq.items || []).length;
-    const pqFoot = `销售占比分母按正贡献商品净销合计计算；中位线按全部 <b>${pqPop}</b> 个商品计算；${zeroCount > 0 && hasPos && !state.showZeroSkus ? `散点已隐藏 <b>${zeroCount}</b> 个 0 动销品以防压扁，可点下方按钮切换含 0 动销品。` : "支持切换「聚焦主体 / 排名分位」查看分布。"}`;
+    const pqDisp = pq.display_count || (pq.items || []).length;
+    const pqOmit = Number(pq.omitted_count || 0);
+    const pqFoot = pqOmit > 0
+      ? `横轴为连续「期间净销售额」，纵轴为「终端铺货率(%)」。散点展示头部 <b>${pqDisp}</b> 个核心贡献品（合计 ${C.fmtWan(pq.display_net_cents)}）；其余 <b>${pqOmit}</b> 个长尾品（合计 ${C.fmtWan(pq.omitted_net_cents)}）未逐点堆叠；中位线仍按全部 <b>${pqPop}</b> 个动销品计算。`
+      : `横轴为连续「期间净销售额」，纵轴为「终端铺货率(%)」，气泡大小代表有单门店数；中位线按全部 <b>${pqPop}</b> 个动销品计算，支持切换「聚焦主体 / 排名分位」。`;
+    const catSummary = Array.isArray(d.category_summary) ? d.category_summary : [];
+    const catHasGp = catSummary.some((c) => c.gross_profit_one_cents != null);
+    const catRows = catSummary
+      .map(
+        (c) =>
+          `<tr>${clipCell(c.category, "cell-clip")}<td>${c.sku_count} 品</td><td>${c.net_sales_cents != null ? C.fmtYuan(c.net_sales_cents) : "—"}</td><td>${c.share_pct != null ? fmtPct(c.share_pct) : "—"}</td><td>${c.ordered_terminals} 家</td><td>${fmtPct(c.distribution_pct)}</td>${catHasGp ? `<td>${c.gross_profit_one_cents != null ? C.fmtYuan(c.gross_profit_one_cents) : "—"}</td><td>${c.gross_margin_one_pct != null ? fmtPct(c.gross_margin_one_pct) : "—"}</td>` : ""}</tr>`,
+      )
+      .join("");
+    const catCardHtml = catSummary.length
+      ? `<div style="margin-top:14px">${card("品类贡献与终端铺货总览（先看品类再钻单品）", `<div class="tw"><table class="sticky-col"><thead><tr><th class="l">商品品类</th><th>动销品数</th><th>净销售额</th><th>销售占比</th><th>有单终端</th><th>品类铺货率</th>${catHasGp ? "<th>毛利一</th><th>毛利率</th>" : ""}</tr></thead><tbody>${catRows}</tbody></table></div>`, `前 ${catSummary.length} 大主力品类`)}</div>`
+      : "";
     const useTrendHeat =
       d.heatmap_mode !== "dimension" &&
       d.sku_trend_heatmap &&
@@ -1494,8 +1846,9 @@
       ${sec("02", "热销贡献与铺货四象限")}
       <div class="grid g2">
         ${card("热销商品贡献榜（ABC 分类）", '<div id="pr-pareto" class="ch"></div>', "蓝柱=净销售，红线=累计占比%")}
-        ${card("商品贡献与铺货四象限", '<div id="pr-scatter" class="ch"></div>', "气泡大小=有单门店数", pqFoot)}
+        ${card("核心商品贡献与铺货四象限", '<div id="pr-scatter" class="ch"></div>', "X=期间净销 · Y=铺货率 · 气泡=门店数", pqFoot)}
       </div>
+      ${catCardHtml}
       ${sec("03", "商品动销明细与机会门店")}
       <div>${card("商品动销明细表（近7日 vs 期间日均）", `${toggleHtml}<div class="tw"><table class="sticky-col"><thead><tr><th>商品名称</th><th>品类</th><th>ABC</th><th>净销售额</th><th>销售占比</th><th>有单店</th><th>铺货率</th><th>近7日/期间日均</th>${hasGp ? "<th>毛利一</th><th>毛利率</th>" : ""}<th>归因</th></tr></thead><tbody id="pr-sku-tbody">${skuRows}</tbody></table></div>`, skuMissingCostHint)}</div>
       <div class="grid g21" style="margin-top:14px">
@@ -1514,6 +1867,7 @@
     C.pareto($("pr-pareto"), { rows: d.pareto || [], height: 340 });
 
     const pq = d.product_quadrant || {};
+    const useNetX = pq.x_metric === "net_sales_cents";
     const renderProductScatter = () => {
       const qItems = pq.items || [];
       const filteredQ = (!state.showZeroSkus && hasPos)
@@ -1522,8 +1876,12 @@
       const sc = filteredQ.map((x) => ({
         label: x.product_name || x.sku,
         fullLabel: x.product_name || x.sku,
-        subtitle: x.sku && x.product_name && x.sku !== x.product_name ? `商品条码：${x.sku}` : "",
-        x: x.share_pct,
+        subtitle: [
+          x.base_category ? `品类：${x.base_category}` : "",
+          x.ordered_terminals != null ? `有单门店：${x.ordered_terminals} 家` : "",
+          x.share_pct != null ? `占总销：${fmtPct(x.share_pct)}` : "",
+        ].filter(Boolean).join(" · "),
+        x: useNetX ? x.net_sales_cents : x.share_pct,
         y: x.distribution_pct,
         size: x.ordered_terminals,
         quadrant: x.quadrant,
@@ -1532,8 +1890,10 @@
         rows: sc.filter((x) => x.x != null && x.y != null),
         xMedian: pq.x_median,
         yMedian: pq.y_median,
-        xLabel: "销售占比(%)",
+        xLabel: useNetX ? "期间净销售额" : "销售占比(%)",
         yLabel: "终端铺货率(%)",
+        formatX: useNetX ? C.fmtYuan : (v) => fmtPct(v),
+        formatY: (v) => fmtPct(v),
         quadLabels: ["核心主力品", "高铺低占品", "集中高单品", "长尾待核品"],
         height: 340,
       });
@@ -1820,18 +2180,41 @@
     const tabs = (state.boot && state.boot.tabs) || [];
     const activeTabCnt = tabs.filter((t) => t.status !== "locked").length;
     const contracts = d.table_contracts || [];
-    const bizReportRows = contracts
-      .filter(
-        (c) =>
-          !String(c.table_name || "").startsWith("ont_") &&
-          !String(c.table_name || "").startsWith("kb_") &&
-          c.table_name !== "std_policies",
-      )
-      .map(
-        (c) =>
-          `<tr><td><b>${esc(bizTableName(c.table_name))}</b></td><td>${esc(BIZ_STAGE_LABELS[c.stage] || c.stage)}</td><td><span class="pill ${c.status === "已接入" ? "p-g" : "p-n"}">${esc(c.status)}</span></td><td>${c.row_count}</td><td class="l">${esc(bizSanitizeText((c.affected_tabs || []).join("、")))}</td></tr>`,
-      )
-      .join("");
+    const bizContracts = contracts.filter(
+      (c) =>
+        !String(c.table_name || "").startsWith("ont_") &&
+        !String(c.table_name || "").startsWith("kb_") &&
+        c.table_name !== "std_policies",
+    );
+    const connectedBiz = bizContracts
+      .filter((c) => c.status === "已接入")
+      .sort((a, b) => Number(b.row_count || 0) - Number(a.row_count || 0));
+    const optionalBiz = bizContracts.filter((c) => c.status !== "已接入");
+    const fmtBizRow = (c) =>
+      `<tr><td><b>${esc(bizTableName(c.table_name))}</b></td><td>${esc(BIZ_STAGE_LABELS[c.stage] || c.stage)}</td><td><span class="pill ${c.status === "已接入" ? "p-g" : "p-n"}">${esc(c.status === "已接入" ? "已接入生效" : "可选扩展")}</span></td><td>${Number(c.row_count || 0).toLocaleString("zh-CN")}</td><td class="l">${esc(bizSanitizeText((c.affected_tabs || []).join("、")))}</td></tr>`;
+    const connectedBizRows = connectedBiz.map(fmtBizRow).join("");
+    const optionalBizRows = optionalBiz.map(fmtBizRow).join("");
+    const bizListHtml = `
+      <div class="tw">
+        <table>
+          <thead><tr><th>已接入的核心经营报表</th><th>所属阶段</th><th>状态</th><th>已入库行数</th><th class="l">点亮的看板视角</th></tr></thead>
+          <tbody>${connectedBizRows || '<tr><td colspan="5" class="l">暂未接入业务报表</td></tr>'}</tbody>
+        </table>
+      </div>
+      ${
+        optionalBiz.length
+          ? `<details style="margin-top:12px;border:1px solid var(--line);border-radius:8px;padding:8px 12px;background:#fafbfe">
+               <summary style="cursor:pointer;font-size:13px;font-weight:600;color:var(--sub);user-select:none">➕ 可选进阶扩展报表（${optionalBiz.length} 张 · 不影响当前已开通视角，按需补充即可解锁仓配/财务进阶分析）</summary>
+               <div class="tw" style="margin-top:8px">
+                 <table>
+                   <thead><tr><th>进阶扩展报表</th><th>所属阶段</th><th>状态</th><th>行数</th><th class="l">补充后解锁视角</th></tr></thead>
+                   <tbody>${optionalBizRows}</tbody>
+                 </table>
+               </div>
+             </details>`
+          : ""
+      }
+    `;
     const pendingHints = [];
     const pendingTableKeys = [];
     contracts.forEach((c) => {
@@ -1885,7 +2268,7 @@
       </div>
       ${sec("02", "业务报表接入进度与补充建议")}
       <div class="grid g12">
-        ${card("ERP 业务报表接入清单", `<div class="tw"><table><thead><tr><th>业务报表</th><th>所属阶段</th><th>状态</th><th>已入库行数</th><th class="l">影响的看板视角</th></tr></thead><tbody>${bizReportRows}</tbody></table></div>`, "补充导出即可自动点亮对应视角")}
+        ${card(`ERP 业务报表接入状态（已生效 ${connectedBiz.length} 张）`, bizListHtml, optionalBiz.length ? `另有 ${optionalBiz.length} 张可选扩展折叠在下方` : "全部业务报表已接入")}
         ${card("怎么继续补齐报表（交给 WorkBuddy 导入）", `<ul style="padding-left:18px;font-size:13px;line-height:2">${bossGuideHtml}</ul>${wbHealthBar}<hr style="margin:10px 0;border:0;border-top:1px dashed var(--line)"><ul style="padding-left:18px;font-size:12px;color:var(--sub);line-height:1.9"><li>本系统不走网页上传，所有补表与口径校正均由 WorkBuddy 按规范自动完成。</li><li>净销售额严格扣减销退单、剔除赠品、红冲单自动反向抵减；缺进价商品一律标「待核」。</li></ul>`, "WorkBuddy 导入后刷新即点亮")}
       </div>
       <details class="tech-fold">
@@ -2086,16 +2469,53 @@
     const stockTotalCnt = Number(d.stock_items_total_count || stockList.length);
     const expiryTag = hasExpiry ? "" : " · 未接批次效期";
     const stockMeta = stockTotalCnt > stockList.length
-      ? `前 ${stockList.length} / 共 ${stockTotalCnt} 项${expiryTag}`
-      : `共 ${stockTotalCnt} 项${expiryTag}`;
+      ? `前 ${stockList.length} / 共 ${stockTotalCnt} 项正常可售${expiryTag}`
+      : `共 ${stockTotalCnt} 项正常可售${expiryTag}`;
     const useQtyChart = Boolean(k.stock_chart_uses_qty || !k.cost_visible || k.inventory_value_cents == null);
+    const dead = d.expired_dead_stock || { lot_count: 0, sku_count: 0, total_qty: 0, items: [] };
+    const deadLots = Number(dead.lot_count || 0);
+    const deadItems = Array.isArray(dead.items) ? dead.items : [];
+    const hasSellableVal = k.cost_visible && k.sellable_inventory_value_cents != null;
+    const invValDisplay = hasSellableVal
+      ? C.fmtYuan(k.sellable_inventory_value_cents)
+      : (k.inventory_value_cents != null ? C.fmtYuan(k.inventory_value_cents) : "未接入");
+    const invValTitle = deadLots > 0 && k.expired_dead_stock_value_cents != null ? "有效可售库存货值" : "最新库存估值";
+    const invValSubParts = [];
+    if (deadLots > 0 && k.expired_dead_stock_value_cents != null && k.inventory_value_cents != null) {
+      invValSubParts.push(`账面总值 ${C.fmtYuan(k.inventory_value_cents)}，已剔除过期死货 ${C.fmtYuan(k.expired_dead_stock_value_cents)}`);
+    } else if (k.inventory_value_cents != null) {
+      invValSubParts.push(k.missing_cost_skus ? `另有 ${k.missing_cost_skus} 品缺进价` : "成本齐全");
+    } else {
+      invValSubParts.push("待补商品进价");
+    }
+    const deadRows = deadItems.map((it) => {
+      const valTd = k.cost_visible
+        ? `<td class="neg" style="font-weight:600">${it.expired_value_cents != null ? C.fmtYuan(it.expired_value_cents) : "待核"}</td>`
+        : "";
+      return `<tr>${clipCell(it.warehouse_name, "cell-clip-sm")}${skuCellHtml(it.sku, it.product_name)}<td>${esc(it.production_date || "—")}</td><td>${esc(it.expiry_date || "—")}</td><td><span class="pill p-r">已过期 ${esc(it.days_expired)} 天</span></td><td>${esc(it.expired_qty)}</td>${valTd}</tr>`;
+    }).join("");
+    const deadCardHtml = deadLots > 0
+      ? `
+        <div style="margin-top:14px">
+          ${card(
+            "⚠️ 账面已过期未核销死货清单（已自动隔离，不污染可售库存）",
+            `<div style="margin-bottom:10px;padding:9px 12px;border-radius:8px;background:#fff5f5;border:1px solid #fecaca;color:#991b1b;font-size:12.5px">以下 <b>${deadLots}</b> 个批次（涉及 <b>${dead.sku_count || 0}</b> 个商品，合计 <b>${dead.total_qty || 0}</b> 件${k.cost_visible && dead.total_value_cents != null ? `，账面估值 <b>${C.fmtYuan(dead.total_value_cents)}</b>` : ""}）已超过真实保质期但仍在 ERP 账面上未做报损核销。系统已将其自动剥离，避免影响正常在售库存的效期判断与周转测算。</div>
+            <details${deadLots <= 15 ? " open" : ""}>
+              <summary style="cursor:pointer;font-size:13px;font-weight:600;color:var(--brand);margin-bottom:8px">展开 / 收起待核销过期死货明细（共 ${deadLots} 批${dead.truncated ? "，展示前 100 批" : ""}）</summary>
+              <div class="tw"><table class="sticky-col"><thead><tr><th>仓库</th><th class="l">商品名称</th><th>生产日期</th><th>到期日期</th><th>过期天数</th><th>过期数量</th>${k.cost_visible ? "<th>待核销账面额</th>" : ""}</tr></thead><tbody>${deadRows}</tbody></table></div>
+            </details>`,
+            `${deadLots} 批待报损核销`
+          )}
+        </div>
+      `
+      : "";
     return `
       ${sec("01", `库存风险与采购概览${scopeTag}`)}
       <div class="grid g4">
         ${b.stock_ready && k.stockout_risk != null
-          ? kpiBox("缺货 / 积压 / 临期", `${k.stockout_risk} / ${k.overstock_risk} / ${k.near_expiry}`, `健康 ${k.healthy} 项` + (k.pending_available > 0 ? ` · 可售待核 ${k.pending_available}` : ""), "", k.stockout_risk > 0 ? "r" : "g")
+          ? kpiBox("缺货 / 积压 / 临期", `${k.stockout_risk} / ${k.overstock_risk} / ${k.near_expiry}`, `健康 ${k.healthy} 项` + (deadLots > 0 ? ` · 已隔离过期死货 ${deadLots} 批` : "") + (k.pending_available > 0 ? ` · 可售待核 ${k.pending_available}` : ""), "", k.stockout_risk > 0 ? "r" : "g")
           : kpiBox("库存预警", "未接入", "待补仓库库存快照", "", "n")}
-        ${k.cost_visible ? kpiBox("最新库存估值", k.inventory_value_cents != null ? C.fmtYuan(k.inventory_value_cents) : "未接入", k.inventory_value_cents != null ? (k.missing_cost_skus ? `另有 ${k.missing_cost_skus} 品缺进价` : "成本齐全") : "待补商品进价", "", k.inventory_value_cents != null ? "b" : "n") : kpiBox("库存估值", "已脱敏", "当前岗位不展示进价", "", "n")}
+        ${k.cost_visible ? kpiBox(invValTitle, invValDisplay, invValSubParts.join(" · "), "", k.inventory_value_cents != null ? "b" : "n") : kpiBox("库存估值", "已脱敏", "当前岗位不展示进价", "", "n")}
         ${kpiBox("采购订单 / 供应商", `${k.po_count} 单`, `供应商 ${k.supplier_count} 家`, "", "b")}
         ${k.cost_visible && b.po_ready ? kpiBox("期间采购金额", C.fmtYuan(k.total_po_amount_cents), "按采购订单汇总", "", "b") : kpiBox("采购金额", b.po_ready ? "已脱敏" : "未接入", b.po_ready ? "当前岗位不展示进价" : "待补采购订单", "", "n")}
       </div>
@@ -2105,7 +2525,8 @@
         ${card("重点商品库存与可售天数", '<div id="pr-dos" class="ch s"></div>', useQtyChart ? "柱=可售数量 · 线=可售天数" : "柱=库存估值 · 线=可售天数")}
       </div>
       ${sec("03", "仓 × 品库存明细与采购追踪")}
-      <div>${b.stock_ready ? card("仓 × 品库存周转明细", `<div class="tw"><table class="sticky-col"><thead><tr><th>仓库</th><th class="l">商品名称</th><th>可售量</th><th>日均销</th><th>可售天数</th><th>状态</th>${hasExpiry ? '<th class="l">效期判断</th>' : ""}</tr></thead><tbody>${stockRows || `<tr><td colspan="${hasExpiry ? 7 : 6}" class="l">暂无库存快照</td></tr>`}</tbody></table></div>`, stockMeta) : missBox("仓库库存快照", { missing_tables: ["std_inventory_snapshots"], missing_dimensions: [], unlock_hint: "导入库存查询表解锁周转分析" })}</div>
+      ${deadCardHtml}
+      <div style="margin-top:14px">${b.stock_ready ? card("仓 × 品正常可售库存周转明细", `<div class="tw"><table class="sticky-col"><thead><tr><th>仓库</th><th class="l">商品名称</th><th>可售量</th><th>日均销</th><th>可售天数</th><th>状态</th>${hasExpiry ? '<th class="l">效期判断</th>' : ""}</tr></thead><tbody>${stockRows || `<tr><td colspan="${hasExpiry ? 7 : 6}" class="l">暂无库存快照</td></tr>`}</tbody></table></div>`, stockMeta) : missBox("仓库库存快照", { missing_tables: ["std_inventory_snapshots"], missing_dimensions: [], unlock_hint: "导入库存查询表解锁周转分析" })}</div>
       <div style="margin-top:14px">${b.po_ready ? card("采购订单与供应商明细", `<div class="tw"><table><thead><tr><th>采购单号</th><th>业务日期</th><th>供应商</th><th>明细行</th><th>基础数量</th>${k.cost_visible ? "<th>订单金额</th><th>进价区间</th>" : ""}</tr></thead><tbody>${poRows || '<tr><td colspan="7" class="l">期间暂无采购单</td></tr>'}</tbody></table></div>`) : missBox("采购订单", { missing_tables: ["std_purchase_orders"], missing_dimensions: [], unlock_hint: "导入采购订单解锁进价追踪" })}</div>
     `;
   }
@@ -2382,6 +2803,21 @@
         if (global.SMBModuleRenderer) {
           global.SMBModuleRenderer.renderModuleEnvelope(main, modEnv, { actions });
         }
+        return;
+      }
+      if (tab === "alerts") {
+        const radarData = await API.get("/api/workbench/alerts", state.filters);
+        if (seq !== tabRequestSeq || state.activeTab !== tab) return;
+        state.alertRadarData = radarData;
+        updateAlertRadarNavBadge((radarData.summary && radarData.summary.active_count) || 0);
+        renderDisclosure({
+          cutoff_at: radarData.as_of_date,
+          caliber_note:
+            "数据自适应经营预警雷达（严格基于企业真实交易利润分布、单店自身复购中位周期与近30天动销流速确定性核算，零拍脑袋阈值）",
+          note: "所有处置与白名单均受租户 RLS 保护并记入审计日志",
+        });
+        main.innerHTML = renderAlertRadarPage(radarData);
+        mountAlertRadarPage(radarData);
         return;
       }
       const env = await API.get(`/api/workbench/${tab}`, state.filters);

@@ -747,8 +747,27 @@
       const isSkewed =
         rows.length >= 10 &&
         ((p92x > 0 && maxX > p92x * 2.2) || (p92y > 0 && maxY > p92y * 2.2));
-      const focusMaxX = isSkewed && p92x > 0 && maxX > p92x * 2.2 ? Math.max(p92x * 1.18, (xMed || 0) * 1.6) : null;
-      const focusMaxY = isSkewed && p92y > 0 && maxY > p92y * 2.2 ? Math.max(p92y * 1.18, (yMed || 0) * 1.6) : null;
+      const cleanBound = (v) => {
+        if (v == null || !Number.isFinite(Number(v))) return null;
+        const n = Number(v);
+        if (Math.abs(n) >= 100) return Math.ceil(n);
+        if (Math.abs(n) >= 10) return Math.ceil(n * 10) / 10;
+        return Math.ceil(n * 100) / 100;
+      };
+      const fmtAxisNum = (v) => {
+        const n = Number(v);
+        if (!Number.isFinite(n)) return "";
+        if (Math.abs(n) >= 1000) return n.toLocaleString("zh-CN", { maximumFractionDigits: 1 });
+        return String(Number(n.toFixed(2)));
+      };
+      const focusMaxX =
+        isSkewed && p92x > 0 && maxX > p92x * 2.2
+          ? cleanBound(Math.max(p92x * 1.18, (xMed || 0) * 1.6))
+          : null;
+      const focusMaxY =
+        isSkewed && p92y > 0 && maxY > p92y * 2.2
+          ? cleanBound(Math.max(p92y * 1.18, (yMed || 0) * 1.6))
+          : null;
       const outlierCount = isSkewed
         ? rows.filter(
             (r) =>
@@ -930,7 +949,11 @@
               color: THEME.sub,
               fontSize: 10.5,
               formatter: (v) =>
-                isRank ? `${v}%` : opts && opts.formatX === fmtYuan ? fmtShortYuan(v) : String(v),
+                isRank
+                  ? `${fmtAxisNum(v)}%`
+                  : opts && opts.formatX === fmtYuan
+                    ? fmtShortYuan(v)
+                    : fmtAxisNum(v),
             },
           }),
           yAxis: Object.assign({}, baseAxis, {
@@ -944,7 +967,11 @@
               color: THEME.sub,
               fontSize: 10.5,
               formatter: (v) =>
-                isRank ? `${v}%` : opts && opts.formatY === fmtYuan ? fmtShortYuan(v) : String(v),
+                isRank
+                  ? `${fmtAxisNum(v)}%`
+                  : opts && opts.formatY === fmtYuan
+                    ? fmtShortYuan(v)
+                    : fmtAxisNum(v),
             },
           }),
           series,

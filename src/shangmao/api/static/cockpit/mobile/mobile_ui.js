@@ -155,6 +155,7 @@
     stockout_risk: "缺货风险",
     overstock_risk: "积压风险",
     near_expiry: "临期预警",
+    expired_dead_stock: "已过期死货",
     healthy: "库存健康",
     no_sales: "缺日销依据",
     pending_available: "可售待核",
@@ -165,8 +166,11 @@
     doc_no: "单据编号",
     business_date: "业务日期",
     customer_name: "客户名称",
+    route_name: "区域 / 线路",
     amount_label: "金额口径",
     amount_cents: "金额",
+    returns_cents: "关联销退",
+    net_amount_cents: "退后净额",
     amount_source: "金额来源",
     order_status: "订单状态",
     return_status: "退单状态",
@@ -824,21 +828,43 @@
       const kv = el("div", "m-kv-list");
       const shownKeys = new Set();
       Object.entries(DETAIL_FIELD_LABELS).forEach(([k, lbl]) => {
-        if (det[k] === undefined) return;
+        if (det[k] === undefined || det[k] === null) return;
+        if (k === "returns_cents" && Number(det[k]) === 0) return;
         shownKeys.add(k);
         const row = el("div", "m-kv-row");
         row.appendChild(el("span", "m-kv-k", lbl));
-        const val = k === "amount_cents" ? fmtYuan(det[k]) : String(det[k] == null ? "待核" : det[k]);
+        const val =
+          k === "amount_cents" || k === "returns_cents" || k === "net_amount_cents"
+            ? fmtYuan(det[k])
+            : String(det[k]);
         row.appendChild(el("span", "m-kv-v", val));
         kv.appendChild(row);
       });
       if (kv.childNodes.length) {
-        const c = makeCard("核心原单信息", { bodyNode: kv });
+        const c = makeCard("电子小票摘要", { bodyNode: kv });
         nodes.push(c.card);
       }
 
+      if (Array.isArray(det.lines) && det.lines.length) {
+        shownKeys.add("lines");
+        shownKeys.add("lines_truncated");
+        const lineWrap = el("div", "m-card-list");
+        det.lines.forEach((ln) => {
+          lineWrap.appendChild(
+            makeBizCard({
+              title: ln.product_name || ln.sku || "-",
+              sub: `${ln.trade_qty} ${ln.trade_unit || ""} × ${fmtYuan(ln.trade_unit_price_cents)}`,
+              badge: ln.is_free_gift
+                ? { text: "赠品", cls: "p-b" }
+                : { text: fmtYuan(ln.line_amount_cents), cls: "p-g" },
+            }),
+          );
+        });
+        nodes.push(makeCard(`商品明细（${det.lines.length} 行）`, { bodyNode: lineWrap }).card);
+      }
+
       const extraKeys = Object.keys(det).filter((k) => !shownKeys.has(k));
-      if (extraKeys.length || !kv.childNodes.length) {
+      if (extraKeys.length && !kv.childNodes.length) {
         const rawPre = el("pre", "m-wb-pre", JSON.stringify(det, null, 2));
         const rawCard = makeCard("完整鉴权载荷", { bodyNode: rawPre });
         nodes.push(rawCard.card);

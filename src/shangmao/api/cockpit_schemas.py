@@ -198,3 +198,15 @@ class RevokeRuleRequest(BaseModel):
 
 class ReplayQuarantineRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+
+class AlertActionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    alert_key: str = Field(min_length=1, max_length=180)
+    action: Literal["follow_up", "resolved", "dismissed", "whitelist_customer", "reopen"]
+    entity_type: str = Field(default="", max_length=40)
+    entity_key: str = Field(default="", max_length=160)
+    assignee: str = Field(default="", max_length=80)
+    note: str = Field(default="", max_length=300)
+    suppress_days: int = Field(default=30, ge=1, le=365)

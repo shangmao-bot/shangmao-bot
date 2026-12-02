@@ -351,6 +351,25 @@ def build_group_brief(
             f"净销售 {_fmt_yuan(kpi.get('net_sales_cents'))}，"
             f"活跃门店 {stores_str} 家"
         )
+        # 注入数据自适应大户掉单预警（严格过滤为非成本项，杜绝任何毛利/进价字样）
+        try:
+            from shangmao.api.alert_radar import query_alert_radar
+
+            radar = query_alert_radar(session, viewer, filters)
+            drop_top = [
+                a
+                for a in (radar.get("active_alerts") or [])
+                if a.get("category") == "core_customer_drop"
+            ][:3]
+            if drop_top:
+                names = "、".join(
+                    f"{a['entity_name']}({a.get('days_since_last', '?')}天未下单)"
+                    for a in drop_top
+                )
+                highlights.append(f"大户掉单提醒（按复购节拍自动识别）：{names}")
+                structured["radar_core_drop_count"] = len(drop_top)
+        except Exception:
+            pass
         highlights.append("说明：本群为业务动销播报，按权限仅展示单量、销售额与门店动销进度。")
     else:
         sf_report = evaluate_safety_floor(session, tenant_id, as_of_date=report_date)
@@ -373,6 +392,27 @@ def build_group_brief(
             f"资金安全带体检：严重红线 {crit_cnt} 条，一般预警 {warn_cnt} 条"
             "（详见 V2.0 行动闭环工作台）"
         )
+        try:
+            from shangmao.api.alert_radar import query_alert_radar
+
+            radar = query_alert_radar(session, viewer, filters)
+            top_alerts = (radar.get("active_alerts") or [])[:3]
+            if top_alerts:
+                structured["radar_active_count"] = int(
+                    (radar.get("summary") or {}).get("active_count") or len(top_alerts)
+                )
+                top_lines = "；".join(
+                    f"[{a['category_label']}] {a['title']}"
+                    + (
+                        f"（{a['impact_label']} {_fmt_yuan(a['impact_cents'])}）"
+                        if a.get("impact_cents") is not None
+                        else ""
+                    )
+                    for a in top_alerts
+                )
+                highlights.append(f"经营预警雷达 TOP{len(top_alerts)}：{top_lines}")
+        except Exception:
+            pass
 
     footnote = f"截数时点：{cutoff_at} ｜ 缺失数据标示为「待核」（NULL ≠ 0，绝不补零）"
     return GroupBriefContent(

@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import contextlib
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -85,8 +86,41 @@ _SALES_READABLE_TABLES: frozenset[str] = frozenset(
         "ont_dimensions",
         "ont_dimension_nodes",
         "ont_entity_dimension_bindings",
+        "ont_entity_attributes",
+        "ont_concept_params",
     }
 )
+
+# 自动识别 ERP 客户档中的内部/业务员/测试/样品虚拟账号，避免污染客户流失与经营预警
+_INTERNAL_ACCOUNT_RE = re.compile(
+    r"(?:^业务员[-—_\s]|^员工[-—_\s]|^内部[-—_\s]|测试账号|测试门店|测试客户|^测试[-—_\s]?"
+    r"|内部自用|公司自用|公司自购|样品领用|免费样品|试吃样品|赠品户|报损户|盘亏户|虚拟客户)",
+    re.IGNORECASE,
+)
+
+
+def is_likely_internal_account(name: str | None) -> bool:
+    """判断客户名是否为内部业务员/测试/样品等非外部终端账号。"""
+    s = str(name or "").strip()
+    if not s:
+        return False
+    return bool(_INTERNAL_ACCOUNT_RE.search(s))
+
+
+def load_alert_excluded_customer_keys(session: Session, tenant_id: str) -> set[str]:
+    """读取租户内老板已加入白名单（永久免预警）的客户标识集合（受 FORCE RLS 保护）。"""
+    rows = session.execute(
+        text(
+            "SELECT entity_key FROM ont_entity_attributes"
+            " WHERE tenant_id = :t"
+            "   AND entity_type = 'customer'"
+            "   AND attr_key = 'alert_exclude'"
+            "   AND COALESCE(value_bool, FALSE) = TRUE"
+            "   AND valid_to IS NULL"
+        ),
+        {"t": tenant_id},
+    ).scalars().all()
+    return {str(k) for k in rows if k is not None}
 
 _TAB_META: tuple[tuple[str, str, Literal["L1", "L2", "L3"]], ...] = (
     ("overview", "总览", "L1"),
@@ -3030,26 +3064,84 @@ def query_operations(
         "rows": daily_heatmap_rows,
     }
 
-    # 沉默/流失门店清单（带 /d 签名原单链接）
-    warning_stores: list[dict[str, Any]] = []
-    for item in lc.items:
-        if item["status"] in ("silent", "churn_risk"):
-            doc = item.get("last_doc_no")
-            warning_stores.append(
-                {
-                    "customer_name": item["customer_name"],
-                    "dim_node_name": item.get("dim_node_name") or "-",
-                    "status": item["status"],
-                    "last_order_date": item.get("last_order_date"),
-                    "last_doc_no": doc,
-                    "detail_url": make_detail_issuer_url(
-                        f"sales_order:{doc}", is_demo=viewer.is_demo
-                    )
-                    if doc
-                    else None,
-                    "days_since_last": item.get("days_since_last"),
-                }
+    # 沉默/流失门店清单（带 /d 签名原单链接 + 历史贡献金额排序 + 自动剔除内部/测试/白名单账号）
+    raw_warn_items = [item for item in lc.items if item["status"] in ("silent", "churn_risk")]
+    excluded_keys = load_alert_excluded_customer_keys(session, viewer.tenant_id)
+    warn_ckeys = [
+        str(item["canonical_key"]) for item in raw_warn_items if item.get("canonical_key")
+    ]
+    warn_hist_map: dict[str, tuple[int, int]] = {}
+    if warn_ckeys:
+        hist_rows = session.execute(
+            text(
+                """
+                SELECT v.canonical_key,
+                       COALESCE(SUM(
+                           (CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
+                           * l.trade_qty * l.trade_unit_price_cents
+                       ), 0) AS hist_sales_dec,
+                       COUNT(DISTINCT o.order_id) AS hist_orders
+                FROM std_sales_orders o
+                JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                JOIN v_canonical_customers v
+                  ON v.tenant_id = o.tenant_id
+                 AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
+                WHERE o.tenant_id = :t
+                  AND o.order_status = 'confirmed'
+                  AND o.business_date <= CAST(:as_of AS date)
+                  AND NOT l.is_free_gift
+                  AND v.canonical_key = ANY(:ckeys)
+                GROUP BY v.canonical_key
+                """
+            ),
+            {"t": viewer.tenant_id, "as_of": filters.as_of_date, "ckeys": warn_ckeys},
+        ).all()
+        for ck_v, s_dec, ocnt in hist_rows:
+            warn_hist_map[str(ck_v)] = (
+                round_cents_decimal(Decimal(str(s_dec or 0))),
+                int(ocnt or 0),
             )
+
+    warning_stores: list[dict[str, Any]] = []
+    excluded_internal_warning_count = 0
+    for item in raw_warn_items:
+        ck = str(item.get("canonical_key") or "")
+        cname = str(item.get("customer_name") or "")
+        if (
+            is_likely_internal_account(cname)
+            or ck in excluded_keys
+            or cname in excluded_keys
+        ):
+            excluded_internal_warning_count += 1
+            continue
+        doc = item.get("last_doc_no")
+        hist_sales_c, hist_ord_c = warn_hist_map.get(ck, (0, int(item.get("order_count") or 0)))
+        warning_stores.append(
+            {
+                "canonical_key": ck,
+                "customer_name": cname,
+                "dim_node_name": item.get("dim_node_name") or "未分配区域",
+                "status": item["status"],
+                "last_order_date": item.get("last_order_date"),
+                "last_doc_no": doc,
+                "detail_url": make_detail_issuer_url(
+                    f"sales_order:{doc}", is_demo=viewer.is_demo
+                )
+                if doc
+                else None,
+                "days_since_last": item.get("days_since_last"),
+                "hist_sales_cents": hist_sales_c,
+                "hist_order_count": hist_ord_c,
+            }
+        )
+    # 按历史采购额降序排列，高价值大户掉单排在最前（不再按任意建档顺序排到 63 元小单）
+    warning_stores.sort(
+        key=lambda x: (
+            -int(x.get("hist_sales_cents") or 0),
+            -int(x.get("days_since_last") or 0),
+            str(x.get("customer_name") or ""),
+        )
+    )
 
     period_days = max(
         1,
@@ -3106,6 +3198,8 @@ def query_operations(
                 "omitted_net_cents": omitted_net_cents,
             },
             "warning_stores": warning_stores[:50],
+            "warning_stores_total_count": len(warning_stores),
+            "excluded_internal_warning_count": excluded_internal_warning_count,
             "reorder_summary": rc.summary,
             "reorder_alerts": [x for x in rc.items if x["status"] != "normal"][:50],
             "fulfillment_card": {
@@ -3295,18 +3389,34 @@ def query_products(
         top3_share: float | None = round(
             sum(float(x["share_pct"]) for x in sku_items[:3] if x.get("share_pct") is not None), 2
         )
-        prod_quad_items, pq_x_med, pq_y_med = median_quadrant(
-            sku_items,
-            "share_pct",
+        # 用连续「期间净销售额」替代两位小数 share_pct 作 X 轴，消除大目录“6根竖条”失真
+        pos_skus = [x for x in sku_items if (x.get("net_sales_cents") or 0) > 0]
+        quad_pop = pos_skus if pos_skus else sku_items
+        prod_quad_all, pq_x_med, pq_y_med = median_quadrant(
+            quad_pop,
+            "net_sales_cents",
             "distribution_pct",
             ("核心主力品", "高铺低占品", "集中高单品", "长尾待核品"),
         )
         pq_x_med_out: float | None = pq_x_med
+        pq_x_metric = "net_sales_cents"
+        prod_quad_pop_count = len(prod_quad_all)
+        # 超过 120 品时展示前 120 核心品（中位线基于全量动销品计算），保证散点图可读
+        prod_quad_items = prod_quad_all[:120]
+        prod_quad_omitted = prod_quad_all[120:]
+        prod_quad_display_net = sum(int(x.get("net_sales_cents") or 0) for x in prod_quad_items)
+        prod_quad_omitted_net = sum(int(x.get("net_sales_cents") or 0) for x in prod_quad_omitted)
     else:
         pareto_rows = []
         top3_share = None
-        prod_quad_items = [{**item, "quadrant": "待核"} for item in sku_items]
+        prod_quad_all = [{**item, "quadrant": "待核"} for item in sku_items]
+        prod_quad_pop_count = len(prod_quad_all)
+        prod_quad_items = prod_quad_all[:120]
+        prod_quad_omitted = prod_quad_all[120:]
+        prod_quad_display_net = 0
+        prod_quad_omitted_net = 0
         pq_x_med_out = None
+        pq_x_metric = "net_sales_cents"
         ys_p = sorted(
             float(item["distribution_pct"])
             for item in sku_items
@@ -3322,6 +3432,58 @@ def query_products(
             if ys_p
             else None
         )
+
+    # 品类级贡献与铺货汇总（应对数千 SKU 目录，先看品类大盘再钻单品）
+    cat_agg_rows = session.execute(
+        text(
+            f"""
+            {cte}
+            SELECT fl.base_category AS category,
+                   COUNT(DISTINCT fl.sku) AS sku_count,
+                   COUNT(DISTINCT CASE WHEN fl.kind='sale' AND NOT fl.is_reversal
+                                            AND c.customer_role='terminal'
+                                       THEN fl.store_id END) AS ordered_terminals,
+                   SUM(fl.gross_sale_amount) AS gross_dec,
+                   SUM(fl.net_amount) AS net_dec
+                   {gp_cols}
+            FROM filtered_lines fl
+            JOIN std_customers c ON c.customer_id = fl.store_id
+            WHERE fl.sku IS NOT NULL
+            GROUP BY fl.base_category
+            ORDER BY net_dec DESC, gross_dec DESC
+            LIMIT 20
+            """
+        ),
+        params,
+    ).mappings().all()
+    category_summary: list[dict[str, Any]] = []
+    for cr in cat_agg_rows:
+        c_net = round_cents_decimal(Decimal(str(cr["net_dec"] or 0))) if sku_net_ok else None
+        c_ord = int(cr["ordered_terminals"] or 0)
+        c_item: dict[str, Any] = {
+            "category": str(cr["category"] or "未分类"),
+            "sku_count": int(cr["sku_count"] or 0),
+            "ordered_terminals": c_ord,
+            "distribution_pct": safe_ratio_pct(c_ord, term_base) or 0.0,
+            "net_sales_cents": c_net,
+            "share_pct": (
+                safe_ratio_pct(max(0, c_net), total_net)
+                if (c_net is not None and total_net > 0)
+                else None
+            ),
+        }
+        if can_cost:
+            c_gp1 = int(cr["gp1_cents"] or 0)
+            c_cov = int(cr["cov_cents"] or 0)
+            c_cov_r = int(cr["cov_cost_rows"] or 0)
+            c_miss_r = int(cr["miss_cost_rows"] or 0)
+            if c_miss_r > 0 and c_cov_r == 0:
+                c_item["gross_profit_one_cents"] = None
+                c_item["gross_margin_one_pct"] = None
+            else:
+                c_item["gross_profit_one_cents"] = c_gp1
+                c_item["gross_margin_one_pct"] = safe_ratio_pct(c_gp1, c_cov)
+        category_summary.append(c_item)
 
     # 线路(或维度) × 商品热力图 + 头部热销商品 × 近期日动销热力图（避免品类×SKU 95% 全零稀疏）
     top_skus = [x["sku"] for x in sku_items[:10]]
@@ -3505,13 +3667,19 @@ def query_products(
             "sku_items": sku_items,
             "product_quadrant": {
                 "items": prod_quad_items,
+                "x_metric": pq_x_metric,
                 "x_median": pq_x_med_out,
                 "y_median": pq_y_med,
-                "median_population_count": len(prod_quad_items),
+                "median_population_count": prod_quad_pop_count,
+                "display_count": len(prod_quad_items),
+                "display_net_cents": prod_quad_display_net,
+                "omitted_count": len(prod_quad_omitted),
+                "omitted_net_cents": prod_quad_omitted_net,
                 "positive_sku_count": sum(
-                    1 for x in prod_quad_items if (x.get("net_sales_cents") or 0) > 0
+                    1 for x in prod_quad_all if (x.get("net_sales_cents") or 0) > 0
                 ),
             },
+            "category_summary": category_summary,
             "return_coverage": ret_cov_prod,
             "opportunity_stores": dist_res.items[:50],
             "heatmap_mode": heatmap_mode,

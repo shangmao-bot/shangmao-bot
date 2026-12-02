@@ -7,7 +7,7 @@ import csv
 import json
 import re
 from collections.abc import Iterator
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any
@@ -200,6 +200,24 @@ def _normalize_posted_at(raw: Any, fallback_date: str) -> str:
                 tz = m.group(3) or "+08:00"
                 return f"{d_ok}T{m.group(2)}{tz}"
     return f"{fallback_date}T12:00:00+08:00"
+
+
+def _parse_expiration_days(raw: Any) -> int | None:
+    """解析保质期天数（仅接受 1~3650 天的合理正整数，防 0/异常值污染效期）。"""
+    dec, bad = parse_optional_decimal(raw)
+    if bad or dec is None or dec <= Decimal(0):
+        return None
+    days = int(dec.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    if days < 1 or days > 3650:
+        return None
+    return days
+
+
+def _add_days_to_iso_date(iso_date: str, days: int) -> str | None:
+    try:
+        return (date.fromisoformat(iso_date) + timedelta(days=days)).isoformat()
+    except ValueError:
+        return None
 
 
 def _extract_date_from_filename(path: Path) -> str | None:
@@ -839,6 +857,10 @@ def load_lakala_package(
     raw_inv_lot_rows = 0
     inv_expiry_parsed_lots = 0
     inv_expiry_zero_or_invalid = 0
+    inv_expiry_recomputed_lots = 0
+    inv_expired_dead_lots = 0
+    inv_expired_dead_qty = Decimal(0)
+    inv_expired_dead_value_yuan = Decimal(0)
 
     # =========================================================================
     # A. 门店档案与专属业务员（优先标准化 stores*.csv，其次 stores_*.jsonl；严格脱敏）
@@ -1929,8 +1951,14 @@ def load_lakala_package(
         occupied: Decimal | None,
         lot_value_yuan: Decimal | None,
         raw_expiry: Any,
+        raw_production_date: Any = None,
+        raw_expiration_days: Any = None,
+        batch_no: str = "",
+        treat_expiry_col_as_prod: bool = False,
     ) -> None:
         nonlocal raw_inv_lot_rows, inv_expiry_parsed_lots, inv_expiry_zero_or_invalid
+        nonlocal inv_expiry_recomputed_lots, inv_expired_dead_lots
+        nonlocal inv_expired_dead_qty, inv_expired_dead_value_yuan
         raw_inv_lot_rows += 1
         inv_dates.add(snap_date)
         warehouses.setdefault(wh_name, {"name": wh_name, "warehouse_type": "main"})
@@ -1944,37 +1972,116 @@ def load_lakala_package(
         elif products[sku].get("base_category") == "未分类" and cat_clean != "未分类":
             products[sku]["base_category"] = cat_clean
 
-        exp_date = _normalize_lakala_date(raw_expiry)
+        exp_days = _parse_expiration_days(raw_expiration_days)
+        parsed_prod = _normalize_lakala_date(raw_production_date)
+        parsed_exp = _normalize_lakala_date(raw_expiry)
+        prod_date: str | None = parsed_prod
+        exp_date: str | None = None
+        if treat_expiry_col_as_prod:
+            if parsed_exp and exp_days is not None:
+                prod_date = parsed_exp
+                exp_date = _add_days_to_iso_date(parsed_exp, exp_days)
+                if exp_date:
+                    inv_expiry_recomputed_lots += 1
+            elif parsed_prod and exp_days is not None:
+                prod_date = parsed_prod
+                exp_date = _add_days_to_iso_date(parsed_prod, exp_days)
+                if exp_date:
+                    inv_expiry_recomputed_lots += 1
+            else:
+                exp_date = None
+        else:
+            if (
+                parsed_prod
+                and exp_days is not None
+                and (parsed_exp is None or parsed_exp == parsed_prod)
+            ):
+                exp_date = _add_days_to_iso_date(parsed_prod, exp_days)
+                if exp_date:
+                    inv_expiry_recomputed_lots += 1
+            else:
+                exp_date = parsed_exp
+
         if exp_date:
             inv_expiry_parsed_lots += 1
-        elif str(raw_expiry or "").strip():
+        elif str(raw_expiry or "").strip() or str(raw_production_date or "").strip():
             inv_expiry_zero_or_invalid += 1
+
+        is_expired_lot = bool(exp_date is not None and exp_date < snap_date and qty > Decimal(0))
 
         k = (snap_date, wh_name, sku)
         bucket = inv_agg.get(k)
         if bucket is None:
             bucket = {
                 "on_hand": Decimal(0),
+                "sellable_on_hand": Decimal(0),
                 "available": Decimal(0),
+                "sellable_available": Decimal(0),
                 "has_available": False,
                 "allocated": Decimal(0),
                 "has_allocated": False,
                 "expiry_date": None,
+                "sellable_min_expiry": None,
+                "expired_min_expiry": None,
+                "expired_qty": Decimal(0),
+                "expired_lot_count": 0,
                 "lot_count": 0,
             }
             inv_agg[k] = bucket
         bucket["on_hand"] += qty
         bucket["lot_count"] += 1
-        if usable is not None:
-            bucket["available"] += usable
-            bucket["has_available"] = True
         if occupied is not None:
             bucket["allocated"] += occupied
             bucket["has_allocated"] = True
-        if exp_date is not None:
-            prev_exp = bucket["expiry_date"]
-            if prev_exp is None or exp_date < prev_exp:
-                bucket["expiry_date"] = exp_date
+
+        if is_expired_lot:
+            assert exp_date is not None
+            inv_expired_dead_lots += 1
+            inv_expired_dead_qty += qty
+            if lot_value_yuan is not None and lot_value_yuan > Decimal(0):
+                inv_expired_dead_value_yuan += lot_value_yuan
+            bucket["expired_qty"] += qty
+            bucket["expired_lot_count"] += 1
+            prev_dead_exp = bucket["expired_min_expiry"]
+            if prev_dead_exp is None or exp_date < prev_dead_exp:
+                bucket["expired_min_expiry"] = exp_date
+            if usable is not None:
+                bucket["available"] += usable
+                bucket["has_available"] = True
+            days_expired = (date.fromisoformat(snap_date) - date.fromisoformat(exp_date)).days
+            extra_raw_docs.append(
+                (
+                    "lakala_expired_inventory_lot",
+                    {
+                        "snapshot_date": snap_date,
+                        "warehouse_name": wh_name,
+                        "sku": sku,
+                        "sku_name": sku_name.strip() or sku,
+                        "category": cat_clean,
+                        "batch_no": batch_no.strip(),
+                        "production_date": prod_date,
+                        "expiry_date": exp_date,
+                        "expiration_days": exp_days,
+                        "days_expired": days_expired,
+                        "expired_qty": _fmt_qty(qty),
+                        "expired_value_yuan": (
+                            _fmt_yuan(lot_value_yuan)
+                            if (lot_value_yuan is not None and lot_value_yuan > Decimal(0))
+                            else None
+                        ),
+                    },
+                )
+            )
+        else:
+            bucket["sellable_on_hand"] += qty
+            if usable is not None:
+                bucket["available"] += usable
+                bucket["sellable_available"] += usable
+                bucket["has_available"] = True
+            if exp_date is not None:
+                prev_exp = bucket["sellable_min_expiry"]
+                if prev_exp is None or exp_date < prev_exp:
+                    bucket["sellable_min_expiry"] = exp_date
 
         if lot_value_yuan is not None and lot_value_yuan > Decimal(0) and qty > Decimal(0):
             prev_v, prev_q = inv_sku_val_qty.get(sku, (Decimal(0), Decimal(0)))
@@ -2016,7 +2123,57 @@ def load_lakala_package(
                 or default_sales_max_date
                 or datetime.fromtimestamp(ivf.stat().st_mtime, tz=timezone.utc).date().isoformat()
             )
-            for irec in i_iter:
+            csv_rows = list(i_iter)
+            # 自动检测拉卡拉导出中把 WMS 生产日期(x14)误标到 expiry_date 列的情形：
+            # 若 production_date 为空/'0' 且存在保质期天数(expiration_days>0)，
+            # 且 >=85% 的 expiry_date 早于或等于快照日（<5% 在快照日 30 天以后），
+            # 则自动按「生产日期 + 保质期天数」还原真实到期日，杜绝全盘假过期。
+            n_exp_with_days = 0
+            n_exp_le_snap = 0
+            n_exp_gt_snap_30 = 0
+            for irec in csv_rows:
+                p_days = _parse_expiration_days(
+                    irec.get("expiration_days")
+                    or irec.get("shelf_life_days")
+                    or irec.get("保质期天数")
+                )
+                p_prod = _normalize_lakala_date(
+                    irec.get("production_date") or irec.get("生产日期")
+                )
+                p_exp = _normalize_lakala_date(irec.get("expiry_date"))
+                if p_exp and p_days is not None and p_prod is None:
+                    n_exp_with_days += 1
+                    row_snap = (
+                        _normalize_lakala_date(
+                            irec.get("stocktake_at")
+                            or irec.get("snapshot_date")
+                            or irec.get("快照日期")
+                        )
+                        or file_fallback_date
+                    )
+                    if p_exp <= row_snap:
+                        n_exp_le_snap += 1
+                    snap_plus_30 = _add_days_to_iso_date(row_snap, 30)
+                    if snap_plus_30 and p_exp > snap_plus_30:
+                        n_exp_gt_snap_30 += 1
+            csv_expiry_is_prod = bool(
+                n_exp_with_days >= 3
+                and (n_exp_le_snap / n_exp_with_days) >= 0.85
+                and (n_exp_gt_snap_30 / n_exp_with_days) < 0.05
+            )
+            if csv_expiry_is_prod:
+                diagnostics.append(
+                    {
+                        "source": f"拉卡拉库存效期字段自动纠偏({ivf.name})",
+                        "status": "ok",
+                        "detail": (
+                            f"检测到 {ivf.name} 中 expiry_date 列实为 WMS 生产日期"
+                            f"（{n_exp_le_snap}/{n_exp_with_days} 批早于快照日且含保质期天数），"
+                            "已自动按「生产日期 + 保质期天数」还原真实到期日"
+                        ),
+                    }
+                )
+            for irec in csv_rows:
                 sku = (irec.get("sku_code") or irec.get("sku_id") or "").strip()
                 wh_name = (irec.get("warehouse") or "").strip() or "默认仓"
                 if not sku:
@@ -2052,6 +2209,14 @@ def load_lakala_package(
                     occupied=None if occ_bad else occ_dec,
                     lot_value_yuan=lot_val,
                     raw_expiry=irec.get("expiry_date"),
+                    raw_production_date=irec.get("production_date") or irec.get("生产日期"),
+                    raw_expiration_days=(
+                        irec.get("expiration_days")
+                        or irec.get("shelf_life_days")
+                        or irec.get("保质期天数")
+                    ),
+                    batch_no=str(irec.get("batch_no") or ""),
+                    treat_expiry_col_as_prod=csv_expiry_is_prod,
                 )
     elif inv_mode == "jsonl":
         for ivf in active_inv_files:
@@ -2086,7 +2251,20 @@ def load_lakala_package(
                         lot_val = amt_dec
                     elif not up_bad and up_dec is not None and up_dec > Decimal(0) and qty_dec > 0:
                         lot_val = up_dec * qty_dec
-                    raw_exp = irec.get("expiryDate") or irec.get("expiry_date") or irec.get("x14")
+                    explicit_exp = irec.get("expiryDate") or irec.get("expiry_date")
+                    raw_exp_days = (
+                        irec.get("expirationDays")
+                        or irec.get("shelfLifeDays")
+                        or irec.get("shelfLife")
+                        or irec.get("expiration_days")
+                    )
+                    raw_exp: Any
+                    if explicit_exp not in (None, "", "0", 0):
+                        raw_exp = explicit_exp
+                        jsonl_x14_is_prod = False
+                    else:
+                        raw_exp = irec.get("x14")
+                        jsonl_x14_is_prod = _parse_expiration_days(raw_exp_days) is not None
                     _accumulate_inv_lot(
                         snap_date=file_fallback_date,
                         wh_name=wh_name,
@@ -2098,6 +2276,11 @@ def load_lakala_package(
                         occupied=occ_v,
                         lot_value_yuan=lot_val,
                         raw_expiry=raw_exp,
+                        raw_production_date=irec.get("productionDate")
+                        or irec.get("production_date"),
+                        raw_expiration_days=raw_exp_days,
+                        batch_no=str(irec.get("batchNo") or irec.get("batch_no") or ""),
+                        treat_expiry_col_as_prod=jsonl_x14_is_prod,
                     )
             except (OSError, ValueError, json.JSONDecodeError) as exc:
                 err_msg = f"拉卡拉原始库存 JSONL {ivf.name} 解析失败: {exc}"
@@ -2128,6 +2311,7 @@ def load_lakala_package(
             )
 
     for (snap_date, wh_name, sku), bucket in sorted(inv_agg.items()):
+        has_sellable = bucket["sellable_on_hand"] > Decimal(0) or bucket["expired_lot_count"] == 0
         snap_row: dict[str, Any] = {
             "snapshot_date": snap_date,
             "warehouse_name": wh_name,
@@ -2136,10 +2320,18 @@ def load_lakala_package(
             "allocated": _fmt_qty(bucket["allocated"]) if bucket["has_allocated"] else "0",
             "lot_count": bucket["lot_count"],
         }
-        if bucket["has_available"]:
-            snap_row["available"] = _fmt_qty(bucket["available"])
-        if bucket["expiry_date"]:
-            snap_row["expiry_date"] = bucket["expiry_date"]
+        if has_sellable:
+            if bucket["has_available"]:
+                snap_row["available"] = _fmt_qty(bucket["sellable_available"])
+            elif bucket["expired_lot_count"] > 0:
+                snap_row["available"] = _fmt_qty(bucket["sellable_on_hand"])
+            if bucket["sellable_min_expiry"]:
+                snap_row["expiry_date"] = bucket["sellable_min_expiry"]
+        else:
+            # 整品全部批次均已过期：可售量严格归 0，保留到期日以标记「已过期死货（待核销）」
+            snap_row["available"] = "0"
+            if bucket["expired_min_expiry"]:
+                snap_row["expiry_date"] = bucket["expired_min_expiry"]
         inventory_snapshots.append(snap_row)
 
     inv_multi_lot_merged = max(0, raw_inv_lot_rows - len(inventory_snapshots))
@@ -2158,6 +2350,18 @@ def load_lakala_package(
             pdict["unit_cost"] = _fmt_yuan(sales_pair[0] / sales_pair[1])
 
     if inventory_snapshots:
+        dead_note = (
+            f"，隔离账面已过期未核销死货 {inv_expired_dead_lots} 批"
+            f"（共 {_fmt_qty(inv_expired_dead_qty)} 件，"
+            f"账面值约 ¥{_fmt_yuan(inv_expired_dead_value_yuan)}，已从可售库存中剔除）"
+            if inv_expired_dead_lots > 0
+            else ""
+        )
+        recomp_note = (
+            f"，按「生产日期+保质期」还原真实到期日 {inv_expiry_recomputed_lots} 批"
+            if inv_expiry_recomputed_lots > 0
+            else ""
+        )
         diagnostics.append(
             {
                 "source": "拉卡拉多批次仓库库存快照",
@@ -2167,8 +2371,8 @@ def load_lakala_package(
                     f"{len(inventory_snapshots)} 条快照"
                     f"（合并多批次 {inv_multi_lot_merged} 行，"
                     f"解析效期 {inv_expiry_parsed_lots} 批 / "
-                    f"覆盖 {inv_snaps_with_expiry} 条仓品，"
-                    f"清洗 '0'/异常日期 {inv_expiry_zero_or_invalid} 处）"
+                    f"覆盖 {inv_snaps_with_expiry} 条仓品{recomp_note}，"
+                    f"清洗 '0'/异常日期 {inv_expiry_zero_or_invalid} 处{dead_note}）"
                 ),
             }
         )
@@ -2644,6 +2848,9 @@ def load_lakala_package(
             "inventory_snapshots": len(inventory_snapshots),
             "inventory_multi_lot_merged_rows": inv_multi_lot_merged,
             "inventory_expiry_dates_parsed": inv_expiry_parsed_lots,
+            "inventory_expiry_recomputed_from_prod_days": inv_expiry_recomputed_lots,
+            "inventory_expired_dead_stock_lots": inv_expired_dead_lots,
+            "inventory_expired_dead_stock_value_yuan": _fmt_yuan(inv_expired_dead_value_yuan),
             "inventory_snapshots_with_expiry": inv_snaps_with_expiry,
             "cost_lines_loaded": sales_cost_rows_loaded,
             "assignments_loaded": len(assignments),

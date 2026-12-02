@@ -226,6 +226,9 @@ def store_lifecycle(
                    MAX(o.business_date) AS last_date,
                    (ARRAY_AGG(o.doc_no ORDER BY o.business_date DESC, o.order_id DESC))[1]
                      AS last_doc_no,
+                   (ARRAY_AGG(o.route_name ORDER BY o.business_date DESC, o.order_id DESC)
+                    FILTER (WHERE NULLIF(TRIM(COALESCE(o.route_name, '')), '') IS NOT NULL))[1]
+                     AS latest_route_name,
                    COUNT(DISTINCT o.doc_no) AS order_cnt
             FROM std_sales_orders o
             JOIN v_canonical_customers v
@@ -257,12 +260,17 @@ def store_lifecycle(
             last_date = None
             last_doc = None
             days_since = None
+            latest_route = None
+            hist_order_cnt = 0
         else:
             first_d: date = st["first_date"]
             last_d: date = st["last_date"]
             last_date = last_d.isoformat()
             last_doc = str(st["last_doc_no"])
             days_since = (as_of - last_d).days
+            raw_route = st.get("latest_route_name")
+            latest_route = str(raw_route).strip() if raw_route else None
+            hist_order_cnt = int(st.get("order_cnt") or 0)
             if (as_of - first_d).days <= d_new:
                 status = "new"
             elif days_since <= d_active:
@@ -276,8 +284,9 @@ def store_lifecycle(
             {
                 "canonical_key": ck,
                 "customer_name": t_info["display_name"],
-                "dim_node_name": t_info.get("dim_node_name"),
+                "dim_node_name": t_info.get("dim_node_name") or latest_route,
                 "status": status,
+                "order_count": hist_order_cnt,
                 "last_order_date": last_date,
                 "last_doc_no": last_doc,
                 "days_since_last": days_since,
@@ -558,6 +567,7 @@ def stock_health_alerts(
         "stockout_risk": 0,
         "overstock_risk": 0,
         "near_expiry": 0,
+        "expired_dead_stock": 0,
         "healthy": 0,
         "no_sales": 0,
         "pending_available": 0,
@@ -572,16 +582,27 @@ def stock_health_alerts(
             float(avail / daily) if (avail is not None and daily > 0) else None
         )
         exp = snap["expiry_date"]
+        is_expired = False
+        is_near_expiry = False
+        days_to_expiry: int | None = None
         if exp is None:
             missing_expiry += 1
             expiry_status = "待核（缺效期依据）"
         else:
             rem = (exp - as_of).days
-            expiry_status = (
-                f"临期（剩余 {rem} 天）" if rem <= near_exp_days else f"正常（剩余 {rem} 天）"
-            )
+            days_to_expiry = rem
+            if rem < 0:
+                is_expired = True
+                expiry_status = f"已过期 {abs(rem)} 天（待核销）"
+            elif rem <= near_exp_days:
+                is_near_expiry = True
+                expiry_status = f"临期（剩余 {rem} 天）"
+            else:
+                expiry_status = f"正常（剩余 {rem} 天）"
 
-        if avail is None:
+        if is_expired:
+            risk = "expired_dead_stock"
+        elif avail is None:
             risk = "pending_available"
         elif dos is None:
             risk = "no_sales"
@@ -592,7 +613,7 @@ def stock_health_alerts(
         else:
             risk = "healthy"
         counts[risk] += 1
-        if exp is not None and (exp - as_of).days <= near_exp_days:
+        if is_near_expiry:
             counts["near_expiry"] += 1
 
         items.append(
@@ -605,6 +626,9 @@ def stock_health_alerts(
                 "days_of_supply": round(dos, 1) if dos is not None else None,
                 "stock_status": risk,
                 "expiry_status": expiry_status,
+                "expiry_date": exp.isoformat() if exp is not None else None,
+                "days_to_expiry": days_to_expiry,
+                "is_expired": is_expired,
             }
         )
 

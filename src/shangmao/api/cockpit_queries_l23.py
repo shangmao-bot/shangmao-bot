@@ -15,7 +15,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from shangmao.api.cockpit_auth import SCM_COST_ROLES, ViewerContext
+from shangmao.api.cockpit_auth import SCM_COST_ROLES, STAFF_ROLE_SET, ViewerContext
 from shangmao.api.cockpit_queries import (
     _STORE_LATEST_ROUTE_CTE,
     CockpitFilters,
@@ -646,6 +646,9 @@ def query_procurement(
                     for x in filtered_items
                     if str(x.get("expiry_status") or "").startswith("临期")
                 ),
+                "expired_dead_stock": sum(
+                    1 for x in filtered_items if x.get("stock_status") == "expired_dead_stock"
+                ),
                 "healthy": sum(1 for x in filtered_items if x.get("stock_status") == "healthy"),
                 "no_sales": sum(1 for x in filtered_items if x.get("stock_status") == "no_sales"),
                 "pending_available": sum(
@@ -659,10 +662,17 @@ def query_procurement(
         for it in filtered_items:
             if not it.get("product_name"):
                 it["product_name"] = str(it["sku"])
-        stock_items = filtered_items
+        # 正常可售周转明细表严格隔离 100% 已过期死货，防止过期账面货污染日常库存阅览
+        sellable_items = [
+            it for it in filtered_items if it.get("stock_status") != "expired_dead_stock"
+        ]
+        expired_snapshot_items = [
+            it for it in filtered_items if it.get("stock_status") == "expired_dead_stock"
+        ]
+        stock_items = sellable_items
 
         wh_qty: dict[str, float] = {}
-        for it in filtered_items:
+        for it in sellable_items:
             if it["available"] is None:
                 continue
             wn = str(it["warehouse_name"])
@@ -755,7 +765,7 @@ def query_procurement(
                     else raw_inv_val
                 )
             stock_chart_uses_qty = inv_val is None
-            for it in filtered_items[:20]:
+            for it in sellable_items[:20]:
                 uc = cost_map.get(str(it["sku"]))
                 val_c = (
                     round_cents_decimal(Decimal(str(it["available"])) * Decimal(uc))
@@ -782,7 +792,7 @@ def query_procurement(
                 )
         else:
             stock_chart_uses_qty = True
-            for it in filtered_items[:20]:
+            for it in sellable_items[:20]:
                 sku_chart_rows.append(
                     {
                         "label": str(it["sku"]),
@@ -795,6 +805,96 @@ def query_procurement(
                         "lineValue": it["days_of_supply"],
                     }
                 )
+
+    # 账面已过期未核销死货隔离明细（来自最新批次 lakala_expired_inventory_lot + 整品已过期快照）
+    expired_lots_out: list[dict[str, Any]] = []
+    expired_total_qty = Decimal(0)
+    expired_total_val_cents = 0
+    expired_val_known = False
+    expired_sku_set: set[tuple[str, str]] = set()
+    if has_snap and viewer.role in STAFF_ROLE_SET:
+        raw_dead_rows = session.execute(
+            text(
+                """
+                WITH latest_b AS (
+                    SELECT MAX(batch_id) AS bid
+                    FROM raw_documents
+                    WHERE tenant_id = :t
+                      AND doc_type = 'lakala_expired_inventory_lot'
+                )
+                SELECT r.payload
+                FROM raw_documents r
+                JOIN latest_b b ON b.bid = r.batch_id
+                WHERE r.tenant_id = :t
+                  AND r.doc_type = 'lakala_expired_inventory_lot'
+                """
+            ),
+            {"t": viewer.tenant_id},
+        ).scalars().all()
+        for pl in raw_dead_rows:
+            if not isinstance(pl, dict):
+                continue
+            wh_n = str(pl.get("warehouse_name") or "")
+            sku_c = str(pl.get("sku") or "")
+            if filters.warehouse and wh_n != filters.warehouse:
+                continue
+            if filters.sku and sku_c != filters.sku:
+                continue
+            qty_d = Decimal(str(pl.get("expired_qty") or "0"))
+            expired_total_qty += qty_d
+            expired_sku_set.add((wh_n, sku_c))
+            lot_item: dict[str, Any] = {
+                "warehouse_name": wh_n,
+                "sku": sku_c,
+                "product_name": str(pl.get("sku_name") or sku_c),
+                "category": str(pl.get("category") or "未分类"),
+                "batch_no": str(pl.get("batch_no") or ""),
+                "production_date": pl.get("production_date"),
+                "expiry_date": pl.get("expiry_date"),
+                "days_expired": int(pl.get("days_expired") or 0),
+                "expired_qty": str(pl.get("expired_qty") or "0"),
+            }
+            if can_cost:
+                val_y = pl.get("expired_value_yuan")
+                if val_y not in (None, ""):
+                    vc = round_cents_decimal(Decimal(str(val_y)) * Decimal(100))
+                    lot_item["expired_value_cents"] = vc
+                    expired_total_val_cents += vc
+                    expired_val_known = True
+                else:
+                    lot_item["expired_value_cents"] = None
+            expired_lots_out.append(lot_item)
+
+        # 补充非拉卡拉来源（或其他适配器）中整品已过期的库存快照，避免漏报
+        if has_snap:
+            for it in expired_snapshot_items:
+                pair = (str(it["warehouse_name"]), str(it["sku"]))
+                if pair in expired_sku_set:
+                    continue
+                expired_sku_set.add(pair)
+                d_exp = abs(int(it.get("days_to_expiry") or 0))
+                lot_item = {
+                    "warehouse_name": pair[0],
+                    "sku": pair[1],
+                    "product_name": str(it.get("product_name") or pair[1]),
+                    "category": "未分类",
+                    "batch_no": "",
+                    "production_date": None,
+                    "expiry_date": it.get("expiry_date"),
+                    "days_expired": d_exp,
+                    "expired_qty": str(it.get("available") or "0"),
+                }
+                if can_cost:
+                    lot_item["expired_value_cents"] = None
+                expired_lots_out.append(lot_item)
+
+        expired_lots_out.sort(
+            key=lambda x: (
+                -(int(x.get("expired_value_cents") or 0) if can_cost else 0),
+                -int(x.get("days_expired") or 0),
+                str(x.get("sku") or ""),
+            )
+        )
 
     po_rows: list[dict[str, Any]] = []
     po_total_cents: int | None = 0 if can_cost else None
@@ -908,6 +1008,8 @@ def query_procurement(
         "stockout_risk": int(stock_summary.get("stockout_risk", 0)) if has_snap else None,
         "overstock_risk": int(stock_summary.get("overstock_risk", 0)) if has_snap else None,
         "near_expiry": int(stock_summary.get("near_expiry", 0)) if has_snap else None,
+        "expired_dead_stock_lots": len(expired_lots_out) if has_snap else 0,
+        "expired_dead_stock_skus": len(expired_sku_set) if has_snap else 0,
         "healthy": int(stock_summary.get("healthy", 0)) if has_snap else None,
         "pending_available": pending_available_cnt,
         "po_count": total_po_count,
@@ -919,6 +1021,26 @@ def query_procurement(
         kpi["inventory_value_cents"] = inv_val
         kpi["missing_cost_skus"] = miss_cost_skus
         kpi["total_po_amount_cents"] = po_total_cents if has_po else None
+        if expired_val_known and inv_val is not None:
+            kpi["expired_dead_stock_value_cents"] = expired_total_val_cents
+            kpi["sellable_inventory_value_cents"] = max(0, inv_val - expired_total_val_cents)
+        else:
+            kpi["expired_dead_stock_value_cents"] = (
+                expired_total_val_cents if expired_val_known else None
+            )
+            kpi["sellable_inventory_value_cents"] = inv_val
+
+    dead_stock_payload: dict[str, Any] = {
+        "lot_count": len(expired_lots_out),
+        "sku_count": len(expired_sku_set),
+        "total_qty": float(expired_total_qty),
+        "items": expired_lots_out[:100],
+        "truncated": len(expired_lots_out) > 100,
+    }
+    if can_cost:
+        dead_stock_payload["total_value_cents"] = (
+            expired_total_val_cents if expired_val_known else None
+        )
 
     return TabEnvelope(
         tab="procurement",
@@ -935,6 +1057,7 @@ def query_procurement(
             "sku_chart": sku_chart_rows,
             "stock_items": stock_items[:100],
             "stock_items_total_count": len(stock_items),
+            "expired_dead_stock": dead_stock_payload,
             "purchase_orders": po_rows,
         },
         disclosure=_disclosure_out(disc, viewer),
