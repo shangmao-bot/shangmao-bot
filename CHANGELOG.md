@@ -2,6 +2,19 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 约定记录商贸Bot 公开版的重要变更。
 
+## [2.1.10] - 2026-12-02（拉卡拉适配器全面升级：原生识别离线快照 CSV 与原始 JSONL、内嵌退款 0 分误差拆分、多批次库存聚合与脏值清洗）
+
+### 新增与升级
+- **拉卡拉 `lakala-yunzhanggui` 原生支持三形态只读离线导出**：
+  - 除原有云掌柜 B2B 分页 JSON（`*订单查询*.json`）与云收银导出外，新增原生识别标准化离线快照 CSV（`sales.csv` / `inventory.csv` / `stores.csv` / `promotions.csv`，流式低内存读取）与原始 JSONL 归档（`sales_orders_*.jsonl` / `inventory_*.jsonl` / `stores_*.jsonl` / `promotions_*.jsonl`），无需手写 `erp_mapping.yaml` 即可开箱即用。
+- **内嵌退款守恒拆分与取消单严格隔离**：
+  - 自动隔离 `order_status_code=8` 或含 `canceledTime` 的已取消订单（去隐私留痕，严禁混入已确认销售或重复扣减退款）；
+  - 按 `退前折后销售额 = 净额 + 退款额` 守恒拆分行内退款（兼容 `qty_and_amount` 退货退款与 `amount_only` 仅退款），采用 0 分误差行价策略，同步写入 `returns`、`sales_lines` 与 `cost` 全域覆盖声明，彻底消除净销/退货率/毛利误报「待核」并直接解锁 V2 `L1 毛利瀑布`。
+- **多批次库存聚合、最小单位成本对齐与脏日期清洗**：
+  - 按 `(仓库, 商品, 快照日)` 聚合多批次库存（累加以总库存/可用量/占用量、按批次金额加权计算最小单位进价并同步规整大单位销售 `unit_conversion`/`unitChangeRatio` 至最小单位，消除多批次互相覆盖与大/小单位混算 12 倍估值偏差）；
+  - 原生解析 8 位 `YYYYMMDD` 效期（兼容 `inventory.csv` 的 `expiry_date` 与 `inventory_*.jsonl` 的 `x14`），按仓品取最早有效效期解锁真实临期/过期预警，并自动将 `"0"` 与非法日期清洗为 `NULL`；
+  - 将 4 位小数单品成本按 `ROUND_HALF_UP` 进位至分（0 成本付费行绝不伪造 0）；自动从门店档案与订单提取片区与专属业务员入湖 `std_assignments`（解锁团队人效），并全程严格剥离手机号、联系人、详细地址与个人备注等隐私列。
+
 ## [2.1.9] - 2026-12-02（从零盲测开箱体验打磨：服务端 302 跳登录、留痕表严格幂等、跨目录一键迁移与视角状态对齐）
 
 ### 修复与优化

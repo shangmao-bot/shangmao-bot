@@ -1,14 +1,17 @@
 schema_version: "1.0"
 connector_id: lakala-yunzhanggui
 system_code: lakala-yunzhanggui
-display_name: 拉卡拉（云掌柜 B2B 订单/退款/交接单 + 云收银库存出库）
-version: "1.0.0"
+display_name: 拉卡拉（云掌柜 B2B / 离线快照 CSV / 原始 JSONL + 云收银库存出库）
+version: "1.1.0"
 route: A
 mode: file_import
 read_only: true
 description: >
-  面向拉卡拉的内置适配器：分别识别云收银商户后台（商品库存/仓储出库）与云掌柜 B2B
-  （分页订单去重、分->元换算、行标识 id、按退款日提取售后与无仓库名交接单据留痕）。
+  面向拉卡拉的内置适配器：原生支持三种只读离线导出形态——(1) 云掌柜 B2B 分页 JSON 订单
+  （分页去重、分->元换算、行标识 id、内嵌退款提取与无仓库名交接单据留痕）+ 云收银库存出库；
+  (2) 标准化离线快照 CSV（sales.csv / inventory.csv / stores.csv / promotions.csv，自动过滤
+  order_status_code=8 取消单、拆分内嵌退款、4 位小数成本进位、多批次库存聚合与 YYYYMMDD 效期解析）；
+  (3) 拉卡拉原始 JSONL 归档（sales_orders_*.jsonl / inventory_*.jsonl / stores_*.jsonl），全程自动剥离个人隐私列。
 capabilities:
   - connector.file.import
   - connector.dry_run
@@ -57,6 +60,21 @@ outputs:
   - table: delivery_lines
     stage: L2
     grain: line
+    required: false
+    amount_unit: none
+  - table: warehouses
+    stage: L2
+    grain: master
+    required: false
+    amount_unit: none
+  - table: inventory_snapshots
+    stage: L2
+    grain: snapshot
+    required: false
+    amount_unit: none
+  - table: assignments
+    stage: L1
+    grain: master
     required: false
     amount_unit: none
 optional_dependencies:
