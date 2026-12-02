@@ -1,9 +1,9 @@
 [project]
 name = "shangmao-bot"
-version = "2.1.12"
+version = "1.0.0"
 license = "AGPL-3.0-only"
 license-files = ["LICENSE"]
-description = "商贸Bot：面向快消经销商的六岗 AI 影子团队（确定性底座）"
+description = "经销商AI参谋：面向快消经销商的开源本地化经营预警雷达与业财决策工作台"
 requires-python = ">=3.11"
 dependencies = [
     "alembic>=1.14",

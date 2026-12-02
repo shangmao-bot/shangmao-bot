@@ -41,7 +41,15 @@
   margin-right: 6px;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
+}
+
+.smb-ubar-logo {
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  display: block;
+  flex-shrink: 0;
 }
 
 .smb-ubar-link,

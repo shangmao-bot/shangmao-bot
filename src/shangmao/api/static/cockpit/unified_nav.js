@@ -68,14 +68,22 @@
     const active = host.getAttribute("data-active") || "";
     host.className = "smb-ubar";
     host.setAttribute("role", "navigation");
-    host.setAttribute("aria-label", "商贸Bot 全局工作台导航");
+    host.setAttribute("aria-label", "经销商AI参谋 全局工作台导航");
 
     const inner = el("div", "smb-ubar-inner");
     const left = el("div", "smb-ubar-left");
     const right = el("div", "smb-ubar-right");
 
-    const brand = el("a", "smb-ubar-brand", "📊 商贸Bot");
+    const brand = el("a", "smb-ubar-brand");
     brand.href = withDemo("/cockpit");
+    const brandImg = document.createElement("img");
+    brandImg.className = "smb-ubar-logo";
+    brandImg.src = "/static/brand/logo-mark.svg";
+    brandImg.alt = "";
+    brandImg.width = 20;
+    brandImg.height = 20;
+    brand.appendChild(brandImg);
+    brand.appendChild(el("span", "", "经销商AI参谋"));
     left.appendChild(brand);
 
     const navItems = [
@@ -112,7 +120,7 @@
           ? "smb-ubar-role sales"
           : "smb-ubar-role";
       const roleTxt = me.is_demo
-        ? `演示 · ${ROLE_SHORT[me.role] || me.role}`
+        ? "脱敏演示版 · 零真实企业信息"
         : ROLE_SHORT[me.role] || me.role;
       userBox.appendChild(el("span", roleCls, roleTxt));
       right.appendChild(userBox);

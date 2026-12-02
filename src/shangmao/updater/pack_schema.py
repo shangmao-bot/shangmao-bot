@@ -51,7 +51,7 @@ def parse_semver(ver: str) -> tuple[int, int, int]:
 
 
 def is_version_compatible(current_app_version: str, min_app_version: str) -> bool:
-    """判断本机商贸Bot 版本是否满足看板包声明的最低引擎版本要求。"""
+    """判断本机经销商AI参谋版本是否满足看板包声明的最低引擎版本要求。"""
     return parse_semver(current_app_version) >= parse_semver(min_app_version)
 
 
@@ -117,7 +117,7 @@ class PackManifest(_StrictModel):
     title: str = Field(min_length=1, max_length=80)
     summary: str = Field(default="", max_length=300)
     changelog: str = Field(default="", max_length=1000)
-    min_app_version: str = Field(default="2.1.0", min_length=5, max_length=32)
+    min_app_version: str = Field(default="1.0.0", min_length=5, max_length=32)
     key_id: str = Field(min_length=2, max_length=64)
     published_at: str = Field(min_length=10, max_length=40)
     modules: list[PackModuleEntry] = Field(min_length=1, max_length=10)
@@ -179,7 +179,7 @@ class PackCatalogItem(_StrictModel):
     title: str = Field(min_length=1, max_length=80)
     summary: str = Field(default="", max_length=300)
     changelog: str = Field(default="", max_length=1000)
-    min_app_version: str = Field(default="2.1.0", min_length=5, max_length=32)
+    min_app_version: str = Field(default="1.0.0", min_length=5, max_length=32)
     download_url: str = Field(min_length=12, max_length=512)
     mirror_download_url: str | None = Field(default=None, max_length=512)
     sha256: str = Field(min_length=64, max_length=64)

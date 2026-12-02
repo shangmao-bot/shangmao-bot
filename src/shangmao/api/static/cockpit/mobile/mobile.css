@@ -79,6 +79,13 @@ body.sheet-open {
   min-width: 0;
   flex: 1;
 }
+.m-brand-mark {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  flex: none;
+  box-shadow: 0 2px 6px rgba(7, 17, 38, 0.28);
+}
 
 .m-back-btn {
   flex: none;

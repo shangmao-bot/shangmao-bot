@@ -1,6 +1,6 @@
 # 手机局域网与外网扫码访问指南（3 分钟安全配置）
 
-本手册面向自装「商贸Bot」的经销企业老板与管理员，介绍如何安全地让公司同事在**公司 Wi-Fi 局域网内**或**外出拜访门店时通过手机外网**扫码查看各自岗位的经营看板。
+本手册面向自装「经销商AI参谋」的经销企业老板与管理员，介绍如何安全地让公司同事在**公司 Wi-Fi 局域网内**或**外出拜访门店时通过手机外网**扫码查看各自岗位的经营看板。
 
 > **安全铁律（必读）**
 > 1. **严禁直接把本机 HTTP `8000` 端口通过路由器端口映射到公网！** 明文 HTTP 在公网传输存在密码窃听与中间人劫持风险。
@@ -69,9 +69,9 @@ uv run smb serve --lan --port 8000
   1. 在 Cloudflare Zero Trust 控制台创建 Tunnel，将公网域名（例如 `https://bot.yourcompany.com`）指向本机 `http://127.0.0.1:8000`；
   2. 按控制台提示在本机注册并启动 `cloudflared` 服务。
 
-### 第 3 步：在商贸Bot 后台填入外网 HTTPS 地址并自检
+### 第 3 步：在经销商AI参谋后台填入外网 HTTPS 地址并自检
 
-1. 建议启动商贸Bot 时声明可信本机反代网段，使防爆破限流准确识别真实手机 IP，并让浏览器 Cookie 自动附加 `Secure` 属性：
+1. 建议启动经销商AI参谋时声明可信本机反代网段，使防爆破限流准确识别真实手机 IP，并让浏览器 Cookie 自动附加 `Secure` 属性：
    ```bash
    export SMB_TRUSTED_PROXY_CIDRS="127.0.0.1/32,::1/128"
    export SMB_PUBLIC_BASE_URL="https://bot.yourcompany.com"
@@ -88,7 +88,7 @@ uv run smb serve --lan --port 8000
 | 方案 | 适用场景 | 关键配置要点 |
 |---|---|---|
 | **Tailscale** | 老板与核心高管少数几台手机内部直连，不对外暴露公网域名 | 电脑与手机装 Tailscale 同账号组网，启用 Tailscale Serve HTTPS 或直接通过 `100.x.y.z:8000` 局域网段访问（`smb serve --lan` 已自动放行 `100.64.0.0/10`） |
-| **自有服务器 Nginx + frp HTTPS** | 企业已有云主机与备案域名 | 在云主机 Nginx 终止 TLS 1.2/1.3，转发 `Host`、`X-Forwarded-Proto: https`、`X-Forwarded-For` 到内网 frp 通道，并在商贸Bot 配置 `SMB_TRUSTED_PROXY_CIDRS` 与 `SMB_ALLOWED_HOSTS` |
+| **自有服务器 Nginx + frp HTTPS** | 企业已有云主机与备案域名 | 在云主机 Nginx 终止 TLS 1.2/1.3，转发 `Host`、`X-Forwarded-Proto: https`、`X-Forwarded-For` 到内网 frp 通道，并在经销商AI参谋配置 `SMB_TRUSTED_PROXY_CIDRS` 与 `SMB_ALLOWED_HOSTS` |
 
 ---
 

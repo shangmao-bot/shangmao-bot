@@ -1,5 +1,6 @@
-"""商贸Bot 确定性底座。"""
+"""经销商AI参谋（原商贸Bot）确定性底座。"""
 
-__all__ = ["__version__"]
+__all__ = ["BRAND_NAME", "__version__"]
 
-__version__ = "2.1.12"
+BRAND_NAME = "经销商AI参谋"
+__version__ = "1.0.0"

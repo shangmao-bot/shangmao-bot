@@ -1,26 +1,60 @@
-# 商贸Bot
+<p align="center">
+  <img src="docs/assets/logo-banner.svg" alt="经销商AI参谋 v1.0" width="640">
+</p>
 
-商贸公司可以将本项目下载到本机，用自己的 AI 接入获授权的数据，构建经营工作台。第一次打开项目请读 [START_HERE.md](START_HERE.md)，选择一笔能回查到原单的收货、销售或库存业务开始核对。
+<p align="center">
+  <strong>给快消经销商装在自己电脑里的 24 小时经营预警雷达与业财工作台</strong><br>
+  100% 本地运行 · 数据不出机 · 只读不碰生产 ERP · 业务员零进价/毛利权限 · AGPL-3.0 免费开源
+</p>
 
-项目使用 Python 和 PostgreSQL。经营事实按来源单号、商品、包装单位和业务日期核对。订单、销售实发、销退、费用核销和银行到账有各自的凭据；某项证据缺失时，保留该项待核状态。企业资料由本地实例保管，公开问题单和代码贡献只使用合成样例。
+---
 
-商品和包装的对应方法见[商品识别与业务术语](商品识别与业务术语共建方案.md)，经营定义见[取数口径](经营事实与取数口径_V0.1.md)。提交问题或合并请求前请阅读[贡献约定](CONTRIBUTING.md)。
+## 三步极简上手（放进文件夹，让你的 AI 自动装好）
 
-## 六大核心能力（V2.1 开源自装完整首发版）
+> **你是经销商老板或经办人？** 直接下载根目录这份双读者说明书：**[《经销商AI参谋_项目说明与AI自动部署指南.md》](经销商AI参谋_项目说明与AI自动部署指南.md)**。
+>
+> 1. 在电脑桌面建一个文件夹，把这份说明书（和你的 ERP 导表）放进去；
+> 2. 用 WorkBuddy / Cursor / Claude Code / Codex 等 AI 助手打开该文件夹，让它阅读说明书；
+> 3. AI 会自动拉取本仓库最新代码、搭好本地数据库并给出本地网页，**你自己在浏览器输入系统账号密码**即可看到经营看板——后续官方出新版本可一句话自动热更新，遇到代码报错可自动脱敏回传本仓库让开发者修复！
 
-- **单机多账号分权、局域网与外网手机扫码**：开箱 `/setup` 建老板账号，后台按 `boss`/`admin`/`finance`/`ops`/`scm`/`sales` 六岗开号并由 PostgreSQL `FORCE RLS` 强制隔离（业务员仅见本人门店且零成本/毛利列权限，离职停用秒踢下线）；支持 `smb serve --lan` 受保护局域网模式、离线 SVG 二维码与 60 秒一次性免输密手机扫码，配套 [3 分钟外网穿透指南](docs/remote-access-guide.md)。
-- **签名看板包免重启热更新与核心安全升级**：内置 Ed25519 数字签名校验与 6 道安全门禁编译，后台「📦 看板更新」一键在线/离线热安装官方行业看板包并支持任意版本原子回滚；核心主程序提供 `smb update check/apply`（验签 + 自动 `pg_dump` 备份 + 迁移自检 + 失败回滚指引）。
-- **WorkBuddy / AI 工作台只读 MCP 直连 & 三平台群早晚报**：内置 `smb mcp-serve`（`stdio` 与 `streamable-http` Bearer 鉴权）暴露 9 个确定性只读经营工具，员工在「🤖 AI工作台」自助发钥并复制 3 行配置即可直连查数（模型永不算账，详见 [WorkBuddy MCP 指南](docs/workbuddy-mcp-guide.md)）；支持零公网门槛的企微/飞书/钉钉群机器人早晚报定时推送（严格官方域名防 SSRF + 业务群二次防泄密扫雷）。
-- **连接器底座与自助接入层**：提供统一连接器清单契约、标准契约报告（`ContractReport`）、《财务批次对账签收单》与 `--dry-run` 门禁，内置通用 L1/L3 与舟谱/勤策/拉卡拉离线只读适配器（路线 A），以及基于 `mcp` SDK 的本机自助只读 MCP 参考样板（路线 E，密码仅驻内存、令牌写入受控 `token_cache/`、验证码只阻断不绕过），详见 [连接器接入指南](docs/connectors-guide.md) 与 [三系统接入手册](docs/vendor-onboarding.md)。
-- **商贸本体基座（L1–L3 渐进接入）**：
-  - 只接“销售、库存、门店”三张表即可起步；未确认货号或箱规的行级记录进入待归属挂起区，不污染已确认指标。
-  - 用 `python examples/make_ontology_trial.py <目录>` 生成纯合成试装数据包，并通过 `smb mapping check`、`smb import --quarantine-unresolved`、`smb ontology inspect / import / replay-quarantine / discover / confirm-rule / lint` 跑通跨源关联与波动归因。
-- **多端统一经营驾驶舱与 V2.0 业财闭环**：打通 `/`、`/cockpit`（PC 十视角 + 积木/AI 自定义模块）、`/m`（单手手机版，手机登录自动分流）与 `/v2`（今日要办 A/B/C 核验、L1 三因子毛利瀑布、凭证守恒与自担 ROI、三级倒挂与返利三本账、临期分级清库、6 项资金安全带、8 类主数据脏点、只读历史 What-If 沙盘）四套零外链工作台，离线 Apache ECharts 6.1.0，全链路维持 `NULL ≠ 0` 三态口径，详见 [V2.1 发布说明](docs/RELEASE_NOTES_v2.1.md)。
+---
 
-## 开源许可证（AGPL-3.0-only）
+## 一键体验：去公司名全功能可视化演示版（免导表秒开）
 
-本项目源代码采用 **GNU Affero General Public License v3.0 only（AGPL-3.0-only）** 开源发布，完整条款见 [LICENSE](LICENSE)，版权与第三方开源组件归属见 [NOTICE](NOTICE)。
+没有现成 ERP 导表，想先看完整可视化效果？100% 虚构通用快消数据（零真实公司名/品牌名/隐私），一条命令点亮**全部 10 大驾驶舱视角 + 5 大预警雷达引擎 + V2 毛利瀑布 + 手机版**：
 
-- **自用与商用**：企业可自由下载、部署到自有服务器、按需定制并在内部经营中免费使用。
-- **网络交互源码义务（AGPL v3 第 13 条）**：若您修改本项目并向用户提供网络交互访问，须向所有交互用户显著提供免费获取该修改版对应源码的途径。四套工作台页脚默认展示 AGPL-3.0 源码链接，可通过环境变量 `SMB_SOURCE_URL` 配置为您维护的源码仓库地址。
-- **安全与社区规范**：安全漏洞请按 [SECURITY.md](SECURITY.md) 私密上报；社区协作请遵守 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) 与 [CONTRIBUTING.md](CONTRIBUTING.md)；版本变更见 [CHANGELOG.md](CHANGELOG.md)。
+```sh
+uv sync
+docker compose up -d --wait
+uv run smb db upgrade
+uv run smb seed-demo
+SMB_DEMO_MODE=1 SMB_LINK_SECRET=demo-local-only-secret-0123456789 uv run smb serve --host 127.0.0.1 --port 8000
+```
+
+启动后浏览器打开：
+- PC 经营驾驶舱：`http://127.0.0.1:8000/cockpit?demo=1`
+- 手机单手竖屏版：`http://127.0.0.1:8000/m?demo=1`
+- 业财核验与毛利瀑布：`http://127.0.0.1:8000/v2?demo=1`
+
+> 完整开发与生产实例接入步骤见 [START_HERE.md](START_HERE.md)、[企业 AI 接入说明](docs/for-agents.md) 与 [三系统接入手册](docs/vendor-onboarding.md)。
+
+---
+
+## 核心能力全景（v1.0 开源正式版）
+
+- **数据自适应「🚨 经营预警雷达」与一键闭环**：拒绝老板拍脑袋拍死阈值，直接按企业历史贡献、进货周期、日均销量与记账成本自动推导 **5 类核心出血点预警**——① 核心利润大户掉单、② 真临期卖不完抢救、③ 价格倒挂与毛利骤降、④ 账面过期死货核销（自动隔离不污染正常库存）、⑤ 团队片区掉单异动；支持老板一键跟进/已处置/测试户加白，所有原单号点击直出**中文电子回单**。
+- **10 大经营驾驶舱 + 手机版 + V2 业财闭环（零外链离线渲染）**：打通 `/cockpit`（总览、经营预警、周度、门店与区域、商品与铺货四象限、团队人效、财务、库存与采购、仓配履约、费用与投产、数据接入与本体、自定义积木模块）、`/m`（375px–430px 单手手机版，手机登录自动分流）、`/v2`（今日要办 A/B/C 核验、L1 三因子毛利瀑布、凭证守恒与自担 ROI、三级倒挂、临期分级清库、6 项资金安全带、8 类主数据脏点、只读历史 What-If 沙盘）与经典 `/` 原单页，内置离线 Apache ECharts，全链路严守 `NULL ≠ 0` 三态口径。
+- **单机多账号分权、PostgreSQL `FORCE RLS` 与手机扫码**：开箱 `/setup` 建老板账号，后台按 `boss`/`admin`/`finance`/`ops`/`scm`/`sales` 六岗开号，数据库底层强隔离——业务员仅见本人片区门店且**零成本/毛利列权限**，离职停用秒踢下线；支持 `smb serve --lan` 局域网受保护模式、离线 SVG 二维码 60 秒一次性扫码免密登录，配套 [3 分钟外网穿透指南](docs/remote-access-guide.md)。
+- **代码安全热更新 + Ed25519 签名看板包免重启热更**：后台「📦 看板更新」支持官方签名看板包一键热装与原子回滚；核心代码提供 `smb update check/apply` 与双读者手册热更新闭环（升级前强制 `pg_dump` 备份，失败自动回滚）。
+- **WorkBuddy / AI 助手只读 MCP 直连 & 三平台群早晚报**：内置 `smb mcp-serve`（`stdio` / `streamable-http` Bearer 鉴权）暴露 9 个确定性只读查数工具（模型永不算账，详见 [WorkBuddy MCP 指南](docs/workbuddy-mcp-guide.md)）；支持企微 / 飞书 / 钉钉群机器人早晚报定时推送（严格防 SSRF + 业务群防泄密二次扫雷）。
+- **多 ERP 只读连接器底座与渐进本体（L1–L3）**：内置 **舟谱云管家（`zhoupu-erp`）**、**拉卡拉云掌柜/云收银/离线 CSV & JSONL（`lakala-yunzhanggui`）**、**勤策 SFA（`qince-sfa`）**、**通用 L1/L3 进销存模板**与路线 E 本机只读 MCP 参考样板，先 `--dry-run` 契约体检再入库；仅接“销售、库存、门店”三张表即可起步，详见 [连接器指南](docs/connectors-guide.md) 与 [三系统接入手册](docs/vendor-onboarding.md)。
+
+---
+
+## 工程口径与开源合规（AGPL-3.0-only）
+
+- 商品与箱规核对见 [商品识别与业务术语](商品识别与业务术语共建方案.md)，经营定义见 [取数口径](经营事实与取数口径_V0.1.md)，完整变更见 [v1.0 发布说明](docs/RELEASE_NOTES_v1.0.md) 与 [CHANGELOG.md](CHANGELOG.md)。
+- 本项目源代码采用 **GNU Affero General Public License v3.0 only（AGPL-3.0-only）** 开源发布，完整条款见 [LICENSE](LICENSE)，第三方归属见 [NOTICE](NOTICE)。
+  - **自用与商用**：经销商与企业可自由下载、本地部署、按需定制并在内部经营中免费使用。
+  - **网络交互源码义务（AGPL v3 第 13 条）**：若您修改本项目并向用户提供网络交互访问，须向所有交互用户显著提供免费获取该修改版对应源码的途径。四套工作台页脚默认展示 AGPL-3.0 源码链接，可通过环境变量 `SMB_SOURCE_URL` 配置为您维护的源码仓库地址。
+- **安全与社区协作**：安全漏洞请按 [SECURITY.md](SECURITY.md) 私密上报；代码故障与新 ERP 表头适配请按 [贡献约定](CONTRIBUTING.md) 或双读者手册脱敏后提交 Issue；社区行为准则见 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。

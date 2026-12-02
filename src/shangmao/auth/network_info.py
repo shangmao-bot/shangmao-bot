@@ -241,7 +241,9 @@ def check_remote_https_connectivity(
             "status_code": None,
             "latency_ms": latency_ms,
             "message": f"外网 HTTPS 连通性检测失败：{exc}",
-            "warnings": ["请检查 Cloudflare Tunnel / 反向代理是否正在运行并指向本机商贸Bot 端口。"],
+            "warnings": [
+                "请检查 Cloudflare Tunnel / 反向代理是否正在运行并指向本机经销商AI参谋端口。"
+            ],
         }
 
 

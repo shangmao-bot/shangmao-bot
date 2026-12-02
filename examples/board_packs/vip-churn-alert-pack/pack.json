@@ -4,7 +4,7 @@
   "title": "高价值客户流失预警包",
   "summary": "双视角防流失套装：前端沉默/复购超期雷达（全员按管辖片区可见）+ 后端毛利应收守门板（仅老板/财务可见）。",
   "changelog": "首发 v1.0.0：包含客户流失雷达与重点客户毛利应收守门两张联动看板。",
-  "min_app_version": "2.1.0",
+  "min_app_version": "1.0.0",
   "modules": [
     {
       "module_key": "vip-churn-radar",

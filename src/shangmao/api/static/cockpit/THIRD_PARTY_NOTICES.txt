@@ -1,4 +1,4 @@
-Third-Party Software Notices (商贸Bot Local Offline Cockpit)
+Third-Party Software Notices (经销商AI参谋 Local Offline Cockpit)
 ============================================================
 
 1. Apache ECharts 6.1.0 (`echarts.min.js`)

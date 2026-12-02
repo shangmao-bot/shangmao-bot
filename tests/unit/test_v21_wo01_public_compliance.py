@@ -19,10 +19,11 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 pytestmark = pytest.mark.unit
 
 
-def test_version_unified_to_2_1_2() -> None:
+def test_version_unified_to_1_0_0() -> None:
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "2.1.12"
+    assert pyproject["project"]["version"] == "1.0.0"
     assert shangmao.__version__ == pyproject["project"]["version"]
+    assert shangmao.BRAND_NAME == "经销商AI参谋"
 
 
 def test_open_source_compliance_and_install_files() -> None:
@@ -33,7 +34,11 @@ def test_open_source_compliance_and_install_files() -> None:
         "SECURITY.md",
         "CONTRIBUTING.md",
         "CHANGELOG.md",
+        "经销商AI参谋_项目说明与AI自动部署指南.md",
+        "docs/RELEASE_NOTES_v1.0.md",
         "docs/RELEASE_NOTES_v2.1.md",
+        "docs/assets/logo-mark.svg",
+        "docs/assets/logo-banner.svg",
     ):
         assert (REPO_ROOT / rel).is_file(), f"缺少开源合规文件: {rel}"
 

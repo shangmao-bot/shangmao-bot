@@ -41,7 +41,7 @@
     } catch (_err) {
       if (notice) {
         notice.className = "auth-banner err";
-        notice.textContent = "无法连接本地服务，请确认商贸Bot 服务与 PostgreSQL 正在运行。";
+        notice.textContent = "无法连接本地服务，请确认经销商AI参谋服务与 PostgreSQL 正在运行。";
       }
     }
 

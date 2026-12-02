@@ -53,13 +53,20 @@ body {
 }
 
 .auth-logo {
-  width: 40px;
-  height: 40px;
-  border-radius: 10px;
-  background: var(--primary);
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: transparent;
   display: grid;
   place-items: center;
   flex-shrink: 0;
+  overflow: hidden;
+  box-shadow: 0 4px 12px rgba(15, 41, 74, 0.18);
+}
+.auth-logo img {
+  display: block;
+  width: 44px;
+  height: 44px;
 }
 
 .auth-brand h1 {

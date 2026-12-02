@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="经销商AI参谋 智谋罗盘标识">
+  <defs>
+    <linearGradient id="advisor-bg" x1="8%" y1="92%" x2="92%" y2="8%">
+      <stop offset="0%" stop-color="#0B1E3D"/>
+      <stop offset="52%" stop-color="#173B7A"/>
+      <stop offset="100%" stop-color="#2553DF"/>
+    </linearGradient>
+    <linearGradient id="advisor-gold" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#advisor-bg)"/>
+  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="14.25" fill="none" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="1.2"/>
+  <path d="M 22.8 46.0 A 18.5 18.5 0 1 1 46.2 41.9" fill="none" stroke="#FFFFFF" stroke-width="3.8" stroke-linecap="round"/>
+  <g stroke="#FFFFFF" stroke-width="2.1" stroke-linecap="round">
+    <line x1="32" y1="11.5" x2="32" y2="15.4"/>
+    <line x1="13.5" y1="30" x2="17.4" y2="30"/>
+    <line x1="50.5" y1="30" x2="46.6" y2="30"/>
+    <line x1="18.9" y1="16.9" x2="21.6" y2="19.6"/>
+    <line x1="45.1" y1="16.9" x2="42.4" y2="19.6"/>
+    <line x1="18.9" y1="43.1" x2="21.6" y2="40.4"/>
+  </g>
+  <path d="M 27.4 29.2 L 32 18.4 L 36.6 29.2 L 33.9 29.2 L 32 24.3 L 30.1 29.2 Z" fill="url(#advisor-gold)"/>
+  <path d="M 27.4 31.6 L 30.1 31.6 L 32 36.5 L 33.9 31.6 L 36.6 31.6 L 32 42.2 Z" fill="#FFFFFF"/>
+  <rect x="21.2" y="48.5" width="5.4" height="5.0" rx="1.4" fill="#FFFFFF"/>
+  <rect x="29.3" y="43.8" width="5.4" height="9.7" rx="1.4" fill="#FFFFFF"/>
+  <rect x="37.4" y="36.2" width="6.2" height="17.3" rx="1.5" fill="url(#advisor-gold)"/>
+</svg>

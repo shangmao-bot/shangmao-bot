@@ -199,7 +199,8 @@ def ensure_default_official_source(session: Session, viewer: ViewerContext) -> d
                 "INSERT INTO hotfix_update_sources ("
                 "  tenant_id, source_id, name, manifest_url, mirror_url, is_official, is_enabled"
                 ") VALUES ("
-                "  :t, 'official', '商贸Bot 官方看板源（GitHub Releases）', :murl, :mir, TRUE, TRUE"
+                "  :t, 'official', '经销商AI参谋 官方看板源（GitHub Releases）',"
+                "  :murl, :mir, TRUE, TRUE"
                 ") RETURNING source_id, name, manifest_url, mirror_url, public_key_b64,"
                 "            is_official, is_enabled, last_checked_at, last_check_status"
             ),
@@ -789,7 +790,7 @@ def install_or_upgrade_pack_bytes(
     app_ver = current_app_version or shangmao.__version__
     if not is_version_compatible(app_ver, verified.manifest.min_app_version):
         raise PackInstallError(
-            f"看板包 {verified.manifest.pack_id}@{verified.manifest.version} 需要商贸Bot "
+            f"看板包 {verified.manifest.pack_id}@{verified.manifest.version} 需要经销商AI参谋 "
             f"≥{verified.manifest.min_app_version}（当前本机版本 {app_ver}），请先升级核心程序"
         )
 

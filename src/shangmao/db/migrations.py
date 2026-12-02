@@ -34,7 +34,8 @@ def find_alembic_paths() -> tuple[Path, Path]:
         if ini_path.is_file() and mig_dir.is_dir():
             return ini_path, mig_dir
     raise FileNotFoundError(
-        "未找到 alembic.ini 与 migrations/ 目录；请在商贸Bot 仓库内执行或设置 SHANGMAO_REPO_ROOT"
+        "未找到 alembic.ini 与 migrations/ 目录；"
+        "请在经销商AI参谋仓库内执行或设置 SHANGMAO_REPO_ROOT"
     )
 
 

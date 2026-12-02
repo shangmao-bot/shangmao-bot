@@ -47,7 +47,7 @@ class _StrictModel(BaseModel):
 
 class UpdateSourceRequest(_StrictModel):
     source_id: str = Field(default="official", min_length=2, max_length=32)
-    name: str = Field(default="商贸Bot 官方看板源", min_length=1, max_length=80)
+    name: str = Field(default="经销商AI参谋 官方看板源", min_length=1, max_length=80)
     manifest_url: str = Field(min_length=12, max_length=512)
     mirror_url: str = Field(default="", max_length=512)
     public_key_b64: str | None = Field(default=None, max_length=256)

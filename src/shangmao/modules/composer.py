@@ -202,7 +202,7 @@ def _build_system_prompt(
     actor_role: str,
 ) -> str:
     return (
-        "你是商贸Bot 经营驾驶舱的声明式模块编排器。你的唯一职责是把用户的经营看数诉求"
+        "你是经销商AI参谋经营驾驶舱的声明式模块编排器。你的唯一职责是把用户的经营看数诉求"
         "转换为严格符合 Schema 的 ModuleSpec JSON，绝不编写 SQL、代码或估算任何数字。\n"
         f"当前发起人岗位：{actor_role}。\n"
         "可选白名单数据集目录（只能从中选取 dataset_id、widgets 与 params）：\n"

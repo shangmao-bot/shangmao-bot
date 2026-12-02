@@ -116,13 +116,13 @@ python3 extract_readonly/verify_authorized_views.py --space 4 --vendor qince --a
 
 ---
 
-## 四、旧实例升级与重导步骤（以昆明中科旧映射补齐 `demandNum` 为例）
+## 四、旧实例升级与重导步骤（以旧映射补齐 `demandNum` 订货量字段为例）
 
-若已有企业实例在早先版本使用旧版 `mapping.yaml` 导入，导致中科 `demandNum` 未映射进 `ordered_base_qty`（或直接映射后未留存原字段名），无需删库重建，按以下 3 步原地无损升级：
+若已有企业实例在早先版本使用旧版 `mapping.yaml` 导入，导致原表 `demandNum` 未映射进 `ordered_base_qty`（或直接映射后未留存原字段名），无需删库重建，按以下 3 步原地无损升级：
 
 1. **更新代码并执行数据库迁移**：
    ```sh
-   alembic upgrade head   # 确保迁移至最新版本（含 0010 ordered_base_qty 与 0011 覆盖度/单头列）
+   uv run smb db upgrade   # 确保迁移至最新版本（含 0010 ordered_base_qty 与 0011 覆盖度/单头列）
    ```
 2. **在企业实例的 `mapping.yaml` 中为 `sales_order_lines` 增补 `ordered_base_qty` 映射**：
    ```yaml
@@ -134,9 +134,9 @@ python3 extract_readonly/verify_authorized_views.py --space 4 --vendor qince --a
    先执行 `--dry-run` 确认表头校验通过。
 3. **按原导出文件重新执行一次正式导入（Batch 1、Batch 2）**：
    ```sh
-   smb import <中科原批目录> --mapping <实例mapping.yaml> --tenant <原租户ID>
+   smb import <原批导表目录> --mapping <实例mapping.yaml> --tenant <原租户ID>
    ```
-   系统会识别新 `batch_hash` 并只对库内 `ordered_base_qty IS NULL` 的已有订单行原地补齐 `ordered_base_qty`、更新单头 `corrected_at` 并追加 `raw_documents(doc_type='batch_correction')`，**绝不重复插行，也不改变已确认销售金额（242.75 / 215.75 元）**；完成后复查 `order_line_fulfillment` 与驾驶舱仓配页即可看到订 34 / 发 31 / 签 29 / 短 2 / 达成率 91.18%。
+   系统会识别新 `batch_hash` 并只对库内 `ordered_base_qty IS NULL` 的已有订单行原地补齐 `ordered_base_qty`、更新单头 `corrected_at` 并追加 `raw_documents(doc_type='batch_correction')`，**绝不重复插行，也不改变已确认销售金额**；完成后复查 `order_line_fulfillment` 与驾驶舱仓配页即可看到完整订货/实发/签收达成率。
 
 ---
 
@@ -144,7 +144,7 @@ python3 extract_readonly/verify_authorized_views.py --space 4 --vendor qince --a
 
 将以下整段话复制给本机 WorkBuddy（替换【】内信息即可）：
 
-> 请阅读项目里的 `START_HERE.md`、`docs/connectors-guide.md` 和 `docs/vendor-onboarding.md`。我们是一家商贸经销商，现在需要在本机接入【舟谱云管家 / 勤策 SFA / 拉卡拉云掌柜与云收银】的数据到商贸Bot，账套名称是【账套/企业名称】，本机租户代号用【my-tenant】，导出文件目录在【导出目录路径】。
+> 请阅读项目里的 `经销商AI参谋_项目说明与AI自动部署指南.md`、`START_HERE.md`、`docs/connectors-guide.md` 和 `docs/vendor-onboarding.md`。我们是一家商贸经销商，现在需要在本机接入【舟谱云管家 / 勤策 SFA / 拉卡拉云掌柜与云收银】的数据到经销商AI参谋，账套名称是【账套/企业名称】，本机租户代号用【my-tenant】，导出文件目录在【导出目录路径】。
 > 请你按以下要求直接工作，不要自己重写临时适配脚本：
 > 1. **先盘点目录并对齐业务链**：先运行 `smb connectors inventory <连接器> --dir <目录> --tenant <租户>` 盘点现有导出文件；告诉我这批现有报表能证明哪些业务事实（订货、实际发货、已确认销售、退款后净销还是可售库存）。列出本账套的来源菜单、实际读取的工作表（含是否跳过封面）、期间和筛选、单头或商品行粒度、单号和结算号、单位、日期及生效状态。即便我目前只有库存查询、发货单、月报或云收银库存/出库单表，也告诉我现在能看什么、还缺什么、补导出该点系统哪张表。
 > 2. **用正常单 + 例外单先核后配**：用一张正常单和一张相关例外单让我或财务核实；销售涉及售后时，再核一张退单及缺售后的日期。经我确认后，再执行 `smb connectors configure <连接器> --account "<账套名>" --verify-unit "<依据>" --period-rule "<日期口径>" --status-rule "<状态口径>"` 完成实例配置，不要改动源码模板。

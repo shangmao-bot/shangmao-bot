@@ -300,7 +300,7 @@ def build_group_brief(
 
     kind_label = {"morning": "早报", "evening": "晚报", "test": "测试日报"}[report_kind]
     aud_tag = "经营管理" if audience_level == "executive" else "业务动销"
-    title = f"商贸Bot {aud_tag}{kind_label}（{report_date.isoformat()}）"
+    title = f"经销商AI参谋 {aud_tag}{kind_label}（{report_date.isoformat()}）"
 
     cutoff_row = session.scalar(
         text(
