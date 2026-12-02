@@ -19,9 +19,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 pytestmark = pytest.mark.unit
 
 
-def test_version_unified_to_1_0_0() -> None:
+def test_version_unified_to_1_0_1() -> None:
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.0.0"
+    assert pyproject["project"]["version"] == "1.0.1"
     assert shangmao.__version__ == pyproject["project"]["version"]
     assert shangmao.BRAND_NAME == "经销商AI参谋"
 

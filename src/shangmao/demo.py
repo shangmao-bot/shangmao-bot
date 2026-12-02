@@ -15,6 +15,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any
 
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from shangmao.finance.fee_ledger import upsert_fee_entry
@@ -23,7 +24,7 @@ from shangmao.ingest.tabular_importer import import_package
 
 DEMO_TENANT = "smb-synthetic-demo"
 DEMO_IDENTITY = (DEMO_TENANT, "demo-viewer", "boss")
-DEMO_BATCH_HASH = "demo-showcase-v1.0"
+DEMO_BATCH_HASH = "demo-showcase-v1.0.1"
 DEMO_AS_OF = date(2026, 9, 30)
 
 # 6 名虚构业务员 × 6 条配送线路（零真实人名/地名）
@@ -166,7 +167,7 @@ def build_demo_package() -> StandardPackage:
     payments: list[dict[str, Any]] = []
     payment_allocations: list[dict[str, Any]] = []
 
-    # 1) 保留 DEMO-001 兼容既有安全与详情页契约测试
+    # 1) 保留 DEMO-001 兼容既有安全与详情页契约测试，同时补齐 9 月发货单保证仓配履约 100% 闭环
     sales_orders.append(
         {
             "doc_no": "DEMO-001",
@@ -184,6 +185,7 @@ def build_demo_package() -> StandardPackage:
             "base_unit": "箱",
             "trade_qty": "6",
             "base_qty": "6",
+            "ordered_base_qty": "6",
             "trade_unit_price": "42.00",
             "unit_cost": "32.00",
         }
@@ -197,9 +199,40 @@ def build_demo_package() -> StandardPackage:
             "base_unit": "箱",
             "trade_qty": "4",
             "base_qty": "4",
+            "ordered_base_qty": "4",
             "trade_unit_price": "76.00",
             "unit_cost": "58.00",
         }
+    )
+    deliveries.append(
+        {
+            "doc_no": "DL-DEMO-001",
+            "business_date": "2026-09-28",
+            "warehouse_name": "一号总仓",
+            "sales_order_doc": "DEMO-001",
+        }
+    )
+    delivery_lines.extend(
+        [
+            {
+                "doc_no": "DL-DEMO-001",
+                "line_no": "1",
+                "sku": "000123",
+                "base_qty": "6",
+                "signed_base_qty": "6",
+                "order_doc_no": "DEMO-001",
+                "order_line_no": "1",
+            },
+            {
+                "doc_no": "DL-DEMO-001",
+                "line_no": "2",
+                "sku": "DM-SNK-01",
+                "base_qty": "4",
+                "signed_base_qty": "4",
+                "order_doc_no": "DEMO-001",
+                "order_line_no": "2",
+            },
+        ]
     )
 
     # 2) 生成 2026-06-01 ~ 2026-09-30 共约 210 张真实感快消销售单
@@ -273,7 +306,7 @@ def build_demo_package() -> StandardPackage:
             chosen_skus = rng.sample(_SKU_SPECS, line_cnt)
             order_total = Decimal("0.00")
             deliv_no = f"DL-{bdate.strftime('%Y%m%d')}-{delivery_seq}"
-            make_delivery = bdate.month == 9 and rng.random() < 0.78
+            make_delivery = bdate.month == 9
             if make_delivery:
                 delivery_seq += 1
                 wh_name = "二号冷链分仓" if any(s[2] == "乳品" for s in chosen_skus) else "一号总仓"
@@ -307,6 +340,7 @@ def build_demo_package() -> StandardPackage:
                         "base_unit": bu,
                         "trade_qty": str(qty),
                         "base_qty": str(qty),
+                        "ordered_base_qty": str(qty),
                         "trade_unit_price": f"{price_d:.2f}",
                         "unit_cost": f"{cost_d:.2f}",
                     }
@@ -355,8 +389,30 @@ def build_demo_package() -> StandardPackage:
                 "base_unit": "箱",
                 "trade_qty": str(s_qty),
                 "base_qty": str(s_qty),
+                "ordered_base_qty": str(s_qty),
                 "trade_unit_price": "65.00",
                 "unit_cost": "49.00",
+            }
+        )
+        dl_dry = f"DL-DRY-{delivery_seq}"
+        delivery_seq += 1
+        deliveries.append(
+            {
+                "doc_no": dl_dry,
+                "business_date": s_date,
+                "warehouse_name": "二号冷链分仓",
+                "sales_order_doc": so_no,
+            }
+        )
+        delivery_lines.append(
+            {
+                "doc_no": dl_dry,
+                "line_no": "1",
+                "sku": "DM-DRY-02",
+                "base_qty": str(s_qty),
+                "signed_base_qty": str(s_qty),
+                "order_doc_no": so_no,
+                "order_line_no": "1",
             }
         )
         rt_no = f"RT-{r_date.replace('-', '')}-{return_seq}"
@@ -721,39 +777,79 @@ def build_demo_package() -> StandardPackage:
         {
             "doc_no": "FEE-202609-01",
             "line_no": "1",
+            "business_date": "2026-09-05",
+            "charge_type": "终端陈列费",
+            "amount": "2400.00",
+            "sku": "000123",
+            "settlement_doc_no": "ST-202609-01",
+        },
+        {
+            "doc_no": "FEE-202609-01",
+            "line_no": "2",
             "business_date": "2026-09-08",
             "charge_type": "终端陈列费",
-            "amount": "4800.00",
+            "amount": "2200.00",
+            "sku": "DM-BEV-02",
             "settlement_doc_no": "ST-202609-01",
         },
         {
             "doc_no": "FEE-202609-02",
             "line_no": "1",
+            "business_date": "2026-09-10",
+            "charge_type": "节日促销折让",
+            "amount": "3400.00",
+            "sku": "DM-SNK-02",
+            "settlement_doc_no": "ST-202609-02",
+        },
+        {
+            "doc_no": "FEE-202609-02",
+            "line_no": "2",
             "business_date": "2026-09-12",
             "charge_type": "节日促销折让",
-            "amount": "6200.00",
+            "amount": "2600.00",
+            "sku": "DM-SNK-01",
             "settlement_doc_no": "ST-202609-02",
         },
         {
             "doc_no": "FEE-202609-03",
             "line_no": "1",
-            "business_date": "2026-09-16",
-            "charge_type": "物流运费补贴",
-            "amount": "3100.00",
+            "business_date": "2026-09-15",
+            "charge_type": "商超进场条码费",
+            "amount": "2800.00",
+            "sku": "DM-OIL-02",
+            "settlement_doc_no": "ST-202609-03",
+        },
+        {
+            "doc_no": "FEE-202609-03",
+            "line_no": "2",
+            "business_date": "2026-09-18",
+            "charge_type": "商超进场条码费",
+            "amount": "1900.00",
+            "sku": "DM-HHC-01",
             "settlement_doc_no": "ST-202609-03",
         },
         {
             "doc_no": "FEE-202609-04",
             "line_no": "1",
-            "business_date": "2026-09-20",
-            "charge_type": "商超进场条码费",
-            "amount": "3500.00",
+            "business_date": "2026-09-21",
+            "charge_type": "临期清库搭赠费",
+            "amount": "2100.00",
+            "sku": "DM-DRY-01",
+            "settlement_doc_no": "ST-202609-04",
+        },
+        {
+            "doc_no": "FEE-202609-04",
+            "line_no": "2",
+            "business_date": "2026-09-23",
+            "charge_type": "临期清库搭赠费",
+            "amount": "1800.00",
+            "sku": "DM-BEV-05",
             "settlement_doc_no": "ST-202609-04",
         },
         {
             "doc_no": "FEE-202609-05",
             "line_no": "1",
-            "business_date": "2026-09-24",
+            "business_date": "2026-09-25",
             "charge_type": "业务员激励奖金",
             "amount": "2900.00",
         },
@@ -761,8 +857,8 @@ def build_demo_package() -> StandardPackage:
             "doc_no": "FEE-202609-06",
             "line_no": "1",
             "business_date": "2026-09-28",
-            "charge_type": "临期清库搭赠费",
-            "amount": "2400.00",
+            "charge_type": "物流运费补贴",
+            "amount": "3100.00",
         },
     ]
     # 故意留 ST-202609-04 缺银行回单，真实示范“到账待核”三态业财口径
@@ -922,4 +1018,329 @@ def seed_demo(session: Session) -> int:
             evidence_status=status,
         )
 
+    _seed_demo_ontology_v2_and_facts(session)
     return batch_id
+
+
+def _seed_demo_ontology_v2_and_facts(session: Session) -> None:
+    """幂等补齐演示租户的片区线路维度树、商品箱规、已核现场事实与 V2 今日要办行动卡。"""
+    session.execute(text("SELECT set_config('app.tenant_id', :t, true)"), {"t": DEMO_TENANT})
+    session.execute(text("SELECT set_config('app.role', 'boss', true)"))
+
+    # 1) 商贸本体：片区与配送线路维度树（点亮顶部「分析维度」与数据健康维度地图）
+    dim_key = "sales_region"
+    session.execute(
+        text(
+            "INSERT INTO ont_dimensions (tenant_id, dim_key, name, target_entity_type)"
+            " VALUES (:t, :dk, '片区与配送线路', 'customer')"
+            " ON CONFLICT (tenant_id, dim_key) DO NOTHING"
+        ),
+        {"t": DEMO_TENANT, "dk": dim_key},
+    )
+    areas = (
+        ("area_east", "城东片区"),
+        ("area_south", "城南片区"),
+        ("area_west", "城西片区"),
+        ("area_north", "城北片区"),
+    )
+    area_key_by_name = {name: f"{dim_key}:{code}" for code, name in areas}
+    for code, name in areas:
+        session.execute(
+            text(
+                "INSERT INTO ont_dimension_nodes"
+                " (tenant_id, node_key, dim_key, code, name, parent_node_key, depth)"
+                " VALUES (:t, :nk, :dk, :c, :n, NULL, 0)"
+                " ON CONFLICT (tenant_id, node_key) DO NOTHING"
+            ),
+            {"t": DEMO_TENANT, "nk": f"{dim_key}:{code}", "dk": dim_key, "c": code, "n": name},
+        )
+    route_node_by_idx: dict[int, str] = {}
+    for ridx, (_rep_label, route_name, area_name) in enumerate(_REPS):
+        rcode = f"route_{ridx + 1}"
+        rnk = f"{dim_key}:{rcode}"
+        route_node_by_idx[ridx] = rnk
+        session.execute(
+            text(
+                "INSERT INTO ont_dimension_nodes"
+                " (tenant_id, node_key, dim_key, code, name, parent_node_key, depth)"
+                " VALUES (:t, :nk, :dk, :c, :n, :pnk, 1)"
+                " ON CONFLICT (tenant_id, node_key) DO NOTHING"
+            ),
+            {
+                "t": DEMO_TENANT,
+                "nk": rnk,
+                "dk": dim_key,
+                "c": rcode,
+                "n": route_name,
+                "pnk": area_key_by_name[area_name],
+            },
+        )
+
+    canon_rows = (
+        session.execute(
+            text(
+                "SELECT customer_id, name, canonical_key FROM v_canonical_customers"
+                " WHERE tenant_id = :t"
+            ),
+            {"t": DEMO_TENANT},
+        )
+        .mappings()
+        .all()
+    )
+    cust_by_name = {
+        str(r["name"]): (int(r["customer_id"]), str(r["canonical_key"])) for r in canon_rows
+    }
+    for code, sname, _role, ridx, _vip in _STORE_SPECS:
+        info = cust_by_name.get(sname)
+        if info is None:
+            continue
+        _cid, ckey = info
+        session.execute(
+            text(
+                "INSERT INTO ont_entity_dimension_bindings"
+                " (tenant_id, binding_key, entity_type, entity_key, dim_key, node_key,"
+                "  valid_from, source, evidence_ref, confirmed_by)"
+                " VALUES (:t, :bk, 'customer', :ek, :dk, :nk,"
+                "  '2026-01-01', 'manual', '演示片区线路台账', 'demo-seed')"
+                " ON CONFLICT (tenant_id, binding_key) DO NOTHING"
+            ),
+            {
+                "t": DEMO_TENANT,
+                "bk": f"demo_dim:{code}",
+                "ek": ckey,
+                "dk": dim_key,
+                "nk": route_node_by_idx[ridx],
+            },
+        )
+
+    # 2) 商品箱规表（全部 24 个通用快消品，点亮数据健康箱规覆盖）
+    pack_units: dict[str, tuple[str, str]] = {
+        "饮品": ("瓶", "15"),
+        "休闲食品": ("袋", "20"),
+        "乳品": ("盒", "12"),
+        "粮油调味": ("瓶", "12"),
+        "日化家清": ("件", "6"),
+    }
+    for sku, _nm, cat, tu, _bu, _cost, _price, _pf in _SKU_SPECS:
+        base_u, upt = pack_units.get(cat, ("件", "12"))
+        if "×24" in _nm:
+            upt = "24"
+        elif "×4" in _nm:
+            upt = "4"
+        elif "×10" in _nm:
+            upt = "10"
+        elif "×16" in _nm:
+            upt = "16"
+        session.execute(
+            text(
+                "INSERT INTO ont_product_packs"
+                " (tenant_id, pack_key, canonical_sku, unit_name, base_unit, units_per_trade,"
+                "  valid_from, status, evidence_ref, confirmed_by)"
+                " VALUES (:t, :pk, :sku, :tu, :bu, :upt,"
+                "  '2026-01-01', 'confirmed', '演示商品箱规台账', 'demo-seed')"
+                " ON CONFLICT (tenant_id, pack_key) DO NOTHING"
+            ),
+            {
+                "t": DEMO_TENANT,
+                "pk": f"demo_pack:{sku}:{tu}",
+                "sku": sku,
+                "tu": tu,
+                "bu": base_u,
+                "upt": upt,
+            },
+        )
+
+    # 3) 已核现场业务事实（点亮「🔍 经营波动归因」抽屉里的已核实业务事实与原单关联）
+    demo_facts = (
+        (
+            "demo_fact_vip_drop_01",
+            "城东·悦邻旗舰超市",
+            "DM-OIL-02",
+            "9 月初巡店核实：该旗舰店附近新开一家硬折扣店，"
+            "店长暂缓粮油补货并要求节前给一次堆头让利支持。",
+        ),
+        (
+            "demo_fact_promo_inv_02",
+            "城东·青禾便利店",
+            "000123",
+            "9 月下旬终端反馈：清润绿茶与脆薯片中秋连带陈列动销良好，"
+            "但气泡水竞品降价引发局部特批价倒挂。",
+        ),
+    )
+    first_line_id = session.execute(
+        text(
+            "SELECT l.line_id FROM std_sales_order_lines l"
+            " JOIN std_sales_orders o ON o.order_id = l.order_id"
+            " WHERE o.tenant_id = :t AND o.doc_no = 'DEMO-001' ORDER BY l.line_id LIMIT 1"
+        ),
+        {"t": DEMO_TENANT},
+    ).scalar()
+
+    for ikey, cname, tag_sku, ftxt in demo_facts:
+        cinfo = cust_by_name.get(cname)
+        if cinfo is None:
+            continue
+        cid, _ckey = cinfo
+        rec_id = session.execute(
+            text(
+                "INSERT INTO kb_personal_records"
+                " (tenant_id, owner_user_id, source, content_text, recorded_at,"
+                "  speaker_label, consent_status, idempotency_key)"
+                " VALUES (:t, 'demo-viewer', 'wecom_note', :txt, '2026-09-26T10:30:00+08:00',"
+                "  '业务主管巡店记录', 'consented', :ik)"
+                " ON CONFLICT (tenant_id, owner_user_id, idempotency_key) DO NOTHING"
+                " RETURNING record_id"
+            ),
+            {"t": DEMO_TENANT, "txt": ftxt, "ik": ikey},
+        ).scalar()
+        if rec_id is None:
+            continue
+        matter_id = session.execute(
+            text(
+                "INSERT INTO kb_customer_matters"
+                " (tenant_id, customer_id, matter_text, speaker_role, status,"
+                "  source_record_id, created_by, confirmed_at)"
+                " VALUES (:t, :cid, :txt, 'ops', 'confirmed', :rid, 'demo-viewer', now())"
+                " RETURNING matter_id"
+            ),
+            {"t": DEMO_TENANT, "cid": cid, "txt": ftxt, "rid": int(rec_id)},
+        ).scalar()
+        if matter_id is None:
+            continue
+        fact_id = session.execute(
+            text(
+                "INSERT INTO kb_company_customer_facts"
+                " (tenant_id, customer_id, fact_text, fact_kind, speaker_role,"
+                "  source_matter_id, created_by)"
+                " VALUES (:t, :cid, :txt, 'market_feedback', 'ops', :mid, 'demo-viewer')"
+                " RETURNING fact_id"
+            ),
+            {"t": DEMO_TENANT, "cid": cid, "txt": ftxt, "mid": int(matter_id)},
+        ).scalar()
+        if fact_id is None:
+            continue
+        session.execute(
+            text(
+                "INSERT INTO kb_fact_product_tags (tenant_id, fact_id, canonical_sku)"
+                " VALUES (:t, :fid, :sku) ON CONFLICT DO NOTHING"
+            ),
+            {"t": DEMO_TENANT, "fid": int(fact_id), "sku": tag_sku},
+        )
+        if first_line_id is not None:
+            session.execute(
+                text(
+                    "INSERT INTO kb_matter_order_links"
+                    " (tenant_id, matter_id, erp_order_line_id, link_status)"
+                    " VALUES (:t, :mid, :lid, 'confirmed_by_ref')"
+                    " ON CONFLICT DO NOTHING"
+                ),
+                {"t": DEMO_TENANT, "mid": int(matter_id), "lid": int(first_line_id)},
+            )
+
+    # 4) V2 行动闭环：预置 3 条高价值信号与老板「今日要办」待核验行动卡（告别 /v2 首屏空白）
+    vip_cid = cust_by_name.get("城东·悦邻旗舰超市", (None, ""))[0]
+    v2_demo_items = (
+        (
+            "demo_v2_sig_s2_yogurt",
+            "S2",
+            "product",
+            "DM-DRY-02",
+            None,
+            "critical",
+            "短保临期预警：「低温发酵酸奶 200g×12」剩余 14 天到期，预计 144 箱自然卖不完",
+            "按近 30 天实际日均流速测算，到期前仍有约 144 箱无法自然出清，"
+            "涉及记账货值 ¥7,056.00，建议立即启动渠道折价或厂家调换评估。",
+            705600,
+            "SC-02",
+            "opt_channel_markdown",
+            "A_direct_erp_doc",
+        ),
+        (
+            "demo_v2_sig_s5_vip",
+            "S5",
+            "customer",
+            "S002",
+            vip_cid,
+            "critical",
+            "核心大户断单预警：「城东·悦邻旗舰超市」已连续 37 天未下单",
+            "该店历史每 7 天稳定补货一次，9 月完全静默，按历史毛利贡献折算"
+            "潜在月度毛利流失 ¥4,699.92，建议片区主管 48 小时内带方案回访。",
+            469992,
+            "SC-05",
+            "opt_rep_visit",
+            "B_indirect_observation",
+        ),
+        (
+            "demo_v2_sig_s4_oil_inv",
+            "S4",
+            "product",
+            "DM-OIL-02",
+            None,
+            "high",
+            "价盘倒挂与费用垫付核账：「压榨花生油 5L×4」9 月多笔订单成交价低于进价",
+            "9 月共有 7 笔已确认订单以 ¥274.00/箱放货（低于进价 ¥288.00/箱），"
+            "累计倒挂亏损 ¥1,456.00；请财务核对是否有厂家价保核销凭据。",
+            145600,
+            "SC-04",
+            "opt_voucher_reconcile",
+            "A_direct_erp_doc",
+        ),
+    )
+    for (
+        dkey,
+        scode,
+        etype,
+        eid,
+        bcid,
+        sev,
+        title,
+        detail,
+        amt,
+        card_id,
+        opt_id,
+        vlevel,
+    ) in v2_demo_items:
+        sig_id = session.execute(
+            text(
+                "INSERT INTO sig_signal_events"
+                " (tenant_id, dedup_key, signal_code, entity_type, entity_id,"
+                "  billing_customer_id, severity, title, detail, amount_cents,"
+                "  evidence_docs, status)"
+                " VALUES (:t, :dk, :sc, :et, :eid, :bc, :sev, :ttl, :det, :amt,"
+                "  '[\"DEMO-001\"]'::jsonb, 'open')"
+                " ON CONFLICT (tenant_id, dedup_key) DO NOTHING"
+                " RETURNING signal_id"
+            ),
+            {
+                "t": DEMO_TENANT,
+                "dk": dkey,
+                "sc": scode,
+                "et": etype,
+                "eid": eid,
+                "bc": bcid,
+                "sev": sev,
+                "ttl": title,
+                "det": detail,
+                "amt": amt,
+            },
+        ).scalar()
+        if sig_id is None:
+            continue
+        session.execute(
+            text(
+                "INSERT INTO act_action_records"
+                " (tenant_id, signal_id, card_id, selected_option,"
+                "  owner_role, owner_user_id, billing_customer_id,"
+                "  status, verification_level, due_date)"
+                " VALUES (:t, :sid, :cid, :opt, 'boss', 'demo-viewer', :bc,"
+                "  'open', :vl, '2026-12-15')"
+            ),
+            {
+                "t": DEMO_TENANT,
+                "sid": int(sig_id),
+                "cid": card_id,
+                "opt": opt_id,
+                "bc": bcid,
+                "vl": vlevel,
+            },
+        )

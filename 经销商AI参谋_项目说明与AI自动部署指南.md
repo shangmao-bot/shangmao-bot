@@ -1,196 +1,230 @@
-# 经销商AI参谋（v1.0 正式开源版）
+# 经销商AI参谋（v1.0 开源正式版）
 
-> **一份文档，两位读者**：
-> - **给经销商老板 / 经办人**：花 2 分钟看完「第一部分」，把这份文档放进电脑里的一个文件夹，交给你的 AI 助手即可自动装好并运行。
-> - **给 AI 助手（WorkBuddy / Cursor / Claude Code / Codex / Antigravity 等）**：直接按「第二部分：AI 自动执行协议」逐步落地——自动拉取官方仓库代码、隔离建库、引导用户在本机自输账号密码、导入导表或开启脱敏演示版、后续自动拉取代码热更新，并在遇到程序 Bug 时自动脱敏回传给开发者维护。
+> **一份文档，两位读者；Windows 与苹果 Mac 电脑通用**：
+> - **给经销商老板 / 经办人**：花 2 分钟看完「第一部分」。想先看效果，直接双击同文件夹里的 **`打开看演示_经销商AI参谋_v1.0.html`**（不联网、不装软件、不需要任何 IP 地址）；想接自己公司 ERP 真正用起来，把这个文件夹交给你的 AI 助手即可全自动装好。
+> - **给 AI 助手（WorkBuddy / Cursor / Claude Code / Codex / Antigravity 等）**：直接按「第二部分：跨平台 AI 自动执行协议」逐步落地——自动识别 Windows / macOS 与当前文件夹路径，自动拉取官方代码、隔离建库、引导用户在本机自输账号密码、导入导表、后续自动拉取热更新，并在代码报错时自动脱敏回传开发者维护。
 
 ---
 
 ## 第一部分：给经销商老板 / 经办人看（2 分钟大白话）
 
-### 1. 「经销商AI参谋」能帮你管什么？
+### 1. 两种用法一眼分清（零门槛，不挑电脑）
 
-生意做到一定规模以后，头部大数其实都在老板脑子里，真正让人睡不好觉的是**藏在几万条单据里的“悄悄出血点”**：
-- **老客户悄悄流失**：哪些历史贡献高的主力门店，已经明显超过平时进货周期没下单了？
-- **临期与账面过期死货**：仓库里哪些货按当前日均销量肯定卖不完、马上要过期？哪些货**早已过期还挂在账面上**，把库存总额和周转天数全部带偏？
-- **价格倒挂与毛利缩水**：哪些爆品表面卖得热闹，算上记账进价和退货其实在亏钱？
-- **团队片区掉单异动**：哪条线路、哪位业务员的业绩突然大幅下滑？
-- **业财对账一团麻**：应收、回款、厂家返利、费用投产、仓配发货和签收差异，到底差在哪一张原单？
+| 你现在想干什么 | 怎么做（Windows 和苹果 Mac 电脑都一样） | 需要装软件或看懂技术吗？ |
+|---|---|---|
+| **① 先看效果、体验全部看板与预警** | 直接双击本文件夹里的 **`打开看演示_经销商AI参谋_v1.0.html`**，用浏览器直接打开就能点！ | **完全不用！** 离线单文件，不依赖任何人电脑的 IP，零真实公司名，10 大视角 + 5 类预警雷达 + 电子小票全可交互体验。 |
+| **② 接入自己公司的 ERP 真正用起来** | 把本文件夹放到你电脑任意位置（Windows 比如 `D:\我的AI参谋` 或桌面都行，**不用管路径**），连同你的 ERP 导表放一起，交给你的 AI 助手读本说明书即可。 | **不用懂代码！** AI 会自动适配你的 Windows / Mac 电脑，从官方开源仓库拉取代码并在你本机搭好，你只需要在弹出的本地网页里**自己输入账号密码**。 |
 
-「经销商AI参谋」就是装在你自己电脑里的 **24 小时经营预警雷达 + 多端可视化驾驶舱**：
-- **不用老板拍脑袋定阈值**：系统直接从你的历史销售、利润贡献和进货周期里自动算基线，把最急着要管的钱和事推到「🚨 经营预警」第一屏，点一下即可标记跟进、已处置或排除测试户干扰。
-- **每一笔数都能点开原单**：看板上看到任何异常单号，点一下弹出中文电子回单，清清楚楚对账。
-- **电脑 + 手机都能看**：电脑看 10 大经营驾驶舱与业财核验，手机扫本机二维码即可单手竖屏看数。
+> **大白话提醒关于 `http://127.0.0.1:8000`**：装好后 AI 给你的 `127.0.0.1` 网址是**只运行在你自己这台电脑里的专属地址**——别人从外面打不开它，这正是为什么你的进价、毛利和客户名单 100% 不会外泄！如果想让同公司同事或手机扫码看，让 AI 帮你开局域网或手机扫码模式即可。
 
-### 2. 四条让你彻底放心的安全底线
+### 2. 「经销商AI参谋」能帮你管什么？
 
-1. **100% 装在你自己电脑里，数据绝不上传**：代码按 AGPL-3.0 协议免费开源，你的客户名单、进价、毛利、订单全部存在你自己电脑的数据库里，不进任何第三方云端。
+生意做到一定规模以后，头部大数老板心里其实有数，真正让人睡不好觉的是**藏在几万条单据里的“悄悄出血点”**：
+- **核心利润大户掉单**：哪些历史贡献高的主力门店，已经明显超过平时下单周期没声音了？
+- **真临期卖不完抢救**：哪些货按近 30 天实际销量在到期前根本卖不完？（畅销能卖完的不乱报警）
+- **账面过期死货核销**：哪些货早已过保质期还挂在账面上把库存总额和周转天数带偏？（自动剥离隔离）
+- **价格倒挂与毛利骤降**：哪些爆品表面卖得热闹，算上记账进价其实在亏钱？
+- **团队片区掉单异动**：哪条线路、哪位业务员的业绩突然环比大幅下滑？
+
+系统把这些预警全部统一收口在首页和「🚨 经营预警」雷达里，**不用老板拍脑袋拍死阈值**，全部根据你自己的历史利润贡献和动销速度自动核算；任何异常单号点一下直接弹出**中文电子回单**对账。
+
+### 3. 四条让你彻底放心的安全底线
+
+1. **100% 装在你自己电脑里，数据绝不上传**：代码按 AGPL-3.0 协议免费开源，你的客户名单、进价、毛利、订单全部存在你本机数据库里，绝不上传第三方云端。
 2. **只读不写，绝不碰你的生产 ERP**：只读取你导出的表格或本机授权的只读查询，绝不修改、不写入你的 ERP / 进销存系统。
-3. **账号密码只由你自己在本机输入**：不管是「经销商AI参谋」的管理员密码，还是你 ERP 系统的登录密码，**千万不要发到 AI 聊天窗口里**——系统启动后会弹出你本机的浏览器网页，由你亲自输入、亲自保管。
-4. **老板与业务员严格分权，算账绝不靠 AI 瞎猜**：业务员登录只能看到自己片区的门店与销量，**数据库底层强锁死进价、成本与毛利列，绝对看不到也查不到**；所有数字全部由数据库精准计算，缺报表就老实标“待核”，绝不胡乱填 0。
+3. **账号密码只由你自己在本机输入**：不管是「经销商AI参谋」的管理员密码，还是你 ERP 的登录密码，**千万不要发到 AI 聊天窗口里**——系统启动后会打开你电脑自己的浏览器网页，由你亲自输入、亲自保管。
+4. **老板与业务员严格分权，算账绝不靠 AI 瞎猜**：业务员登录只能看到自己片区的门店与销量，**数据库底层强锁死进价、成本与毛利列，绝对看不到也查不到**；所有数字由数据库精准硬算，缺报表就老实标“待核”，绝不胡乱填 0。
 
-### 3. 三步极简上手（把这份文档放进文件夹就行）
+### 4. 三步极简上手（放进电脑任意文件夹就能跑）
 
-> **准备动作**：在电脑桌面新建一个空文件夹（比如 `我的AI参谋`），把**这份文档**放进去。
-> - 如果手头已经有 ERP 导出的报表（支持舟谱云管家、拉卡拉云掌柜/云收银、勤策 SFA，以及任意可导出 Excel/CSV 的进销存系统），一并放进这个文件夹；
-> - 如果手头暂时没有导表，也可以让 AI 先打开**去公司名全功能可视化演示版**，1 分钟体验全部 10 大看板与预警雷达。
+1. **第一步**：把本文件夹放到你电脑任意位置（Windows 或 Mac 均可，路径里有没有中文都没关系）；如果你手头已有 ERP 导出的销售/库存/客户表（舟谱、拉卡拉、勤策或任意进销存导出的 Excel/CSV），也直接放进这个文件夹。
+2. **第二步**：打开你电脑上的 AI 助手（WorkBuddy / Cursor / Claude Code / Codex / Antigravity 等），把这个文件夹设为工作目录，复制下面这句话发给它：
+   > 请完整阅读当前文件夹里的《经销商AI参谋_项目说明与AI自动部署指南.md》，自动识别我的电脑系统（Windows 或 Mac）和当前文件夹路径，按里面的「AI 自动执行协议」帮我拉取最新代码、搭好本地环境并启动看板。
+3. **第三步**：AI 会自动从官方仓库拉取代码、建好本地数据库并给出你电脑的本地网址（如 `http://127.0.0.1:8000/setup`）；你在浏览器打开后**自己设置老板账号和密码**，如需导 ERP 报表按提示在你自己电脑导出即可，几分钟就能看到全套经营看板！
 
-1. **第一步：把文件夹设为你的 AI 助手工作目录**
-   打开你常用的 AI 助手（WorkBuddy / Cursor / Claude Code / Codex / Antigravity 等），选择刚才新建的文件夹。
-2. **第二步：复制下面这句话发给 AI**
-   > 请完整阅读当前文件夹里的《经销商AI参谋_项目说明与AI自动部署指南.md》，按里面的「AI 自动执行协议」帮我自动拉取最新代码、搭好本地环境并启动看板。
-3. **第三步：自己设账号密码，立刻看看板**
-   - AI 会自动从官方开源仓库拉取代码、启动本机数据库并给出一个本机网址（例如 `http://127.0.0.1:8000/setup`）；
-   - 你在浏览器打开网址，**自己输入管理员账号和密码**；
-   - 如需接入你自己的 ERP，AI 会按系统类型告诉你导出哪几张表（或给出本机只读入口），你自己在电脑上登录导出即可，导完 AI 自动清洗入库、给你对账单并点亮看板。
+### 5. 日常怎么刷新、热更新和自动找开发者修 Bug？
 
-### 4. 日常怎么刷新、热更新和反馈问题？
-
-只需把下面对应的话直接告诉你的 AI 助手：
-- **加新导表刷新数据**：`我把最新导出的表放进文件夹了，帮我增量导入并核对。`
-- **拉取官方热更新（获取新功能与修复）**：`帮我检查并热更新到最新版经销商AI参谋。`（AI 会先自动备份你的本地数据库再升级，失败自动回滚，零数据丢失风险。）
-- **代码跑出问题自动找开发者修**：`按说明书把刚才的报错彻底脱敏后反馈给开发者。`（AI 会把你的公司名、客户名、商品、金额、单号、路径全部抹干净，给你预览确认后发给开发者；开发者修完发新版，你再让 AI 热更新拉回来即可！）
+只需把对应的一句话发给你的 AI 助手：
+- **导了新表刷新数据**：`我把最新导出的表放进文件夹了，帮我增量导入并核对。`
+- **拉取官方热更新（获取新功能与修复）**：`帮我检查并热更新到最新版经销商AI参谋。`（升级前 AI 会先自动备份你的本地数据库，失败自动恢复，零数据丢失风险。）
+- **遇到代码报错自动找开发者维护**：`按说明书把刚才的报错彻底脱敏后反馈给开发者。`（AI 会把你的公司名、客户名、商品、金额、单号、电脑路径全部抹干净，给你预览确认后发给开发者；修完发版后你再让 AI 拉一次热更新就自动好了！）
 
 ---
 
-## 第二部分：给 AI 助手看（AI 自动执行、热更新与故障回传协议）
+## 第二部分：给 AI 助手看（跨平台 Windows + macOS 自动执行与维护协议）
 
-> **致执行本说明书的 AI 代理**：请将下文视作标准作业程序（SOP），按顺序完成代码拉取、隔离部署、人机分离鉴权、数据导入、热更新及脱敏报障。每完成一个阶段，用大白话向用户汇报当前进度与下一步需用户亲自配合的动作。
+> **致执行本说明书的 AI 代理**：请将下文视作标准作业程序（SOP）。你必须**先检测当前操作系统与当前工作目录**，绝不假定用户是 macOS，也绝不写死任何路径或外机 IP。每完成一个阶段，用简洁大白话向用户汇报进度和需要用户亲自在浏览器完成的步骤。
 
-### 0. AI 不可逾越的 5 条工程红线
+### 0. AI 不可逾越的 6 条工程红线
 
-1. **凭据人机分离（`SECRET_ZERO_LEAK`）**：
-   - 严禁向用户索要任何明文密码（包括 ERP 密码、系统登录密码、数据库密码），严禁在聊天输出、命令行历史、日志或 Issue 中出现明文密码或密钥。
-   - 初始化管理员账号必须由用户亲自在浏览器打开 `/setup` 输入；ERP 导出或路线 E 登录必须由用户在本机浏览器或交互终端亲自完成（含滑块/短信验证）。
-2. **生产零接触（`NO_PROD_WRITE`）**：严禁直连生产 ERP 写入或修改数据；仅消费本机只读导出或经授权的只读连接器。
-3. **数字确定性（`NO_LLM_MATH`）**：严禁 LLM 自行算账、补数或估算任何金额、毛利、退货率或库存估值；一切数字必须通过 `smb` CLI / 本地 API / MCP 只读工具查询，缺证严格保留“待核”（`NULL ≠ 0`）。
-4. **隐私不出本机（`SANITIZE_BEFORE_FEEDBACK`）**：任何提交给开发者的故障反馈，严禁包含真实企业名、客户名、商品名、人员姓名、手机号、真实金额、订单号、凭据或本机用户名绝对路径（如 macOS/Linux/Windows 家目录路径）。
-5. **诚实汇报（`HONEST_STATUS`）**：交付时必须如实说明：已接入表清单、覆盖业务日期、已点亮视角、待核/锁定视角，绝不夸大。
+1. **跨平台零路径假设（`CROSS_PLATFORM_CWD`）**：
+   - 开始前必须先探测当前 OS（Windows vs macOS/Linux）和**当前工作目录**（Windows PowerShell: `(Get-Location).Path`；macOS/Linux: `pwd`）。
+   - 所有子目录、导表扫描、备份与 `.env` 一律基于**当前工作目录相对路径**，严禁写死他人机器的绝对路径或把 `127.0.0.1` 当成可发给外人的公网地址。
+2. **凭据人机分离（`SECRET_ZERO_LEAK`）**：
+   - 严禁向用户索要明文密码（ERP 密码、系统管理员密码、数据库密码），严禁在对话、日志或 Issue 中出现密码或密钥。
+   - 初始化建号必须由用户在自己浏览器打开 `/setup` 输入；ERP 导出或路线 E 登录必须由用户在本机浏览器/终端亲自完成（含滑块与短信验证）。
+3. **生产零接触（`NO_PROD_WRITE`）**：严禁直连生产 ERP 写库；只消费只读导出表或受控只读连接器。
+4. **数字确定性（`NO_LLM_MATH`）**：严禁由大模型心算金额、毛利、退货率或库存估值；全部通过 `smb` CLI / 本地 API / MCP 只读工具查询，缺证严格保留“待核”（`NULL ≠ 0`）。
+5. **隐私不出本机（`SANITIZE_BEFORE_FEEDBACK`）**：任何提交给开发者的故障单，严禁包含真实公司名、门店名、商品名、人名、手机号、真实金额、订单号、凭据或本机家目录路径。
+6. **诚实汇报（`HONEST_STATUS`）**：交付时如实说明已接入表清单、覆盖日期、已点亮视角与待核/锁定项，绝不夸大。
 
 ---
 
-### 阶段 1：前置巡检与自动拉取官方代码
+### 阶段 1：探测系统环境与自动拉取官方代码
 
 - **官方开源仓库地址**：`https://github.com/shangmao-bot/shangmao-bot.git`
 - **官方维护与自动报障仓库**：`shangmao-bot/shangmao-bot`
-- **默认拉取目标**：最新稳定发布 Tag（优先 `v1.*`，若无则 `main` 最新稳定发布提交）。
+- **默认检出版本**：最新稳定发布 Tag（优先 `v1.*`，若无则拉取默认主分支最新稳定提交）。
 
-执行步骤：
-1. 检查本机前置依赖：`git`、`python3`（>= 3.11）、`uv`、`docker`（或本机已运行 PostgreSQL 16+ 且安装 `pgvector` 与 `pg_trgm`）。若缺任一工具，先用一句话给出对应系统最简安装命令，待用户安装后继续。
-2. 检查当前目录是否已存在代码仓库（`./shangmao-bot/.git` 或 `./.git`）：
-   - **首次安装（不存在）**：
-     ```sh
-     git clone https://github.com/shangmao-bot/shangmao-bot.git shangmao-bot
-     cd shangmao-bot
-     LATEST_TAG=$(git tag -l "v1.*" --sort=-v:refname | head -n 1)
-     [ -n "$LATEST_TAG" ] && git checkout "$LATEST_TAG"
-     ```
-   - **已安装（存在）**：进入代码目录，执行「阶段 4」检查官方是否有新版本热更新，再执行用户当前指令。
+1. **检查当前操作系统与依赖**：确认已安装 `git`、`python`（>= 3.11）、`uv`、以及 `docker`（Docker Desktop 或本机 PostgreSQL 16 + `pgvector` + `pg_trgm`）。若缺少某工具：
+   - **Windows 推荐一条命令补装**：`winget install Git.Git astral-sh.uv Docker.DockerDesktop`（装完重开终端并启动 Docker Desktop）；
+   - **macOS 推荐**：`brew install git uv` 并启动 Docker Desktop。
+2. **检查当前工作目录下是否已有 `./shangmao-bot/.git`（或当前目录本身就是 `.git`）**：
+   - **若已存在**：进入代码目录，先执行「阶段 4」检查官方是否有新版本热更新。
+   - **若不存在（首次拉取）**：
+     - **Windows（PowerShell）**：
+       ```powershell
+       git clone https://github.com/shangmao-bot/shangmao-bot.git shangmao-bot
+       Set-Location shangmao-bot
+       $LATEST_TAG = (git tag -l "v1.*" --sort=-v:refname | Select-Object -First 1)
+       if ($LATEST_TAG) { git checkout $LATEST_TAG }
+       ```
+     - **macOS / Linux（bash / zsh）**：
+       ```sh
+       git clone https://github.com/shangmao-bot/shangmao-bot.git shangmao-bot
+       cd shangmao-bot
+       LATEST_TAG=$(git tag -l "v1.*" --sort=-v:refname | head -n 1)
+       [ -n "$LATEST_TAG" ] && git checkout "$LATEST_TAG"
+       ```
 
 ---
 
-### 阶段 2：隔离建库、本机随机密钥与立即呈现
+### 阶段 2：隔离建库、跨平台随机密钥与立即呈现
 
-1. **探测本机空闲端口**：选择不冲突的 PostgreSQL 端口（默认 `5433`）和 Web 端口（默认 `8000`），并为 Docker Compose 分配独立项目名（如 `dealer_ai_advisor`），避免与同机其他服务冲突。
-2. **写入 `chmod 600 .env`（密钥仅本机生成，严禁打印到对话中）**：
-   - 生成 >=32 字节随机十六进制密钥作为 `SMB_APP_SECRET`、`SMB_LINK_SECRET` 与本地数据库密码；
-   - 设置 `SMB_AUTH_MODE=session`、`SMB_DB_HOST=127.0.0.1`、`SMB_DB_PORT=<PG_PORT>`、`SMB_TENANT_ID=<企业英文简称或 default>`。
-3. **装依赖 + 起数据库 + 跑迁移**：
+1. **自动探测空闲本机端口**：检测 `5433`（PG）与 `8000`（Web）是否空闲，若被占用自动顺延至空闲端口，并为 Docker Compose 使用独立项目名 `dealer_ai_advisor`。
+2. **用 Python 跨平台生成高熵本地 `.env`（Windows & macOS 通用，绝不向对话打印密钥）**：
    ```sh
-   uv sync   # 离线环境追加 --offline --no-build-isolation
-   COMPOSE_PROJECT_NAME=dealer_ai_advisor SMB_PG_PORT=<PG_PORT> docker compose -p dealer_ai_advisor up -d --wait
-   uv run smb db upgrade
-   uv run smb init
+   uv run python -c "import secrets, pathlib; p = pathlib.Path('.env'); p.exists() or p.write_text('\n'.join(['SMB_AUTH_MODE=session', 'SMB_DB_HOST=127.0.0.1', 'SMB_DB_PORT=5433', 'SMB_TENANT_ID=default', f'SMB_APP_SECRET={secrets.token_hex(32)}', f'SMB_LINK_SECRET={secrets.token_hex(32)}']) + '\n', encoding='utf-8')"
    ```
-4. **按用户当前资料分流呈现**：
-   - **模式 A（先看去公司名全功能可视化演示版，免导表秒开）**：
-     ```sh
-     uv run smb seed-demo
-     SMB_DEMO_MODE=1 uv run smb serve --host 127.0.0.1 --port <WEB_PORT>
+   （macOS/Linux 可追加 `chmod 600 .env`；如 PG 端口非 `5433`，同步把 `.env` 中的 `SMB_DB_PORT` 改为探测到的空闲端口。）
+3. **装依赖、起数据库并执行迁移**：
+   - **Windows（PowerShell）**：
+     ```powershell
+     uv sync
+     $env:COMPOSE_PROJECT_NAME = "dealer_ai_advisor"
+     $env:SMB_PG_PORT = "5433"
+     docker compose -p dealer_ai_advisor up -d --wait
+     uv run smb db upgrade
+     uv run smb init
      ```
-     告知用户直接打开 `http://127.0.0.1:<WEB_PORT>/cockpit?demo=1`（手机竖屏 `/m?demo=1`、业财核验 `/v2?demo=1`），即可看到**零真实公司名、10 大视角全亮、5 类预警雷达全激活**的完整演示看板。
+   - **macOS / Linux（bash / zsh）**：
+     ```sh
+     uv sync
+     COMPOSE_PROJECT_NAME=dealer_ai_advisor SMB_PG_PORT=5433 docker compose -p dealer_ai_advisor up -d --wait
+     uv run smb db upgrade
+     uv run smb init
+     ```
+4. **按用户意图启动呈现**：
+   - **模式 A（本机交互演示模式，零公司名全功能数据）**：
+     - **Windows（PowerShell）**：
+       ```powershell
+       uv run smb seed-demo
+       $env:SMB_DEMO_MODE = "1"
+       uv run smb serve --host 127.0.0.1 --port 8000
+       ```
+     - **macOS / Linux**：
+       ```sh
+       uv run smb seed-demo
+       SMB_DEMO_MODE=1 uv run smb serve --host 127.0.0.1 --port 8000
+       ```
+     - 提示用户用本机浏览器打开 `http://127.0.0.1:8000/cockpit?demo=1`（同时可按需用 `uv run python scripts/export_standalone_demo_html.py` 导出离线单文件 HTML 发给客户双击查看）。
    - **模式 B（接入真实企业，人机分离设密码）**：
-     ```sh
-     uv run smb serve --host 127.0.0.1 --port <WEB_PORT>   # 如需同 Wi-Fi 手机扫码则加 --lan
-     ```
-     立即告知用户打开 `http://127.0.0.1:<WEB_PORT>/setup`，**请用户在浏览器中亲自输入并保存老板账号密码**（AI 不经手密码）；完成后进入「阶段 3」。
+     - 运行 `uv run smb serve --host 127.0.0.1 --port 8000`（需要同公司 Wi-Fi 手机扫码则加 `--lan`）；
+     - 告知用户在自己电脑浏览器打开 `http://127.0.0.1:8000/setup`，**亲自输入老板账号密码**，完成后进入「阶段 3」。
 
 ---
 
-### 阶段 3：扫描导表 / 引导 ERP 接入与对账交付
+### 阶段 3：扫描当前文件夹导表 / 引导 ERP 只读接入与对账交付
 
-1. **扫描当前工作目录**：自动检查用户放入的 `.xlsx` / `.csv` / `.json` / `.jsonl` 文件，运行 `uv run smb connectors list` 匹配最佳内置连接器：
+1. **自动扫描上级工作文件夹**（排除 `shangmao-bot/` 代码目录）中的 `.xlsx` / `.csv` / `.json` / `.jsonl`，执行 `uv run smb connectors list` 自动匹配内置适配器：
    - 舟谱云管家 / ERP → `zhoupu-erp`
    - 拉卡拉（云掌柜 B2B / 云收银 / 离线快照 CSV / 原始 JSONL）→ `lakala-yunzhanggui`
    - 勤策 SFA → `qince-sfa`
-   - 其他任意进销存导出表（管家婆 / 金蝶 / 畅捷通 / 订货宝等）→ `generic-l1-erp` / `generic-l3-settlement`（基于表头生成企业实例映射副本）
-2. **如用户尚未导出报表**：参照 `docs/vendor-onboarding.md` 告知最简只读导出步骤（先导“销售明细 + 库存查询 + 客户档案”即可点亮核心经营驾驶舱与预警雷达）；若使用本机只读连接器（路线 E），引导用户在本机终端执行 `uv run smb connectors login <id>` 自行完成登录与验证码，绝不经手密码。
+   - 管家婆 / 金蝶 / 畅捷通 / 订货宝等任意可导表系统 → `generic-l1-erp` / `generic-l3-settlement`
+2. **若暂无导表**：参照 `docs/vendor-onboarding.md` 告知经办人先导出“销售明细 + 库存查询 + 客户档案”放进当前文件夹即可起步；路线 E 连接器则引导用户在本机终端执行 `uv run smb connectors login <id>` 自行登录，AI 绝不经手密码。
 3. **强制契约三步入库**：
    - ① 抽 1 张正常原单与 1 张退货/例外原单请经办人核对账套与金额单位（元/分）→ 执行 `smb connectors configure` 落盘确认；
-   - ② 先运行 `uv run smb connectors run <connector_id> --tenant <tenant_id> --dir <导表目录> --dry-run`，确认 `ContractReport` 非 `blocked`；
-   - ③ 正式执行导入（去掉 `--dry-run`），复核入库批次号、表行数与待核披露。
-4. **交付前自检与汇报**：
-   - 验证 `/healthz` 返回 `ok`、驾驶舱与预警接口无 500 错误、日志无 traceback；
-   - 用大白话向老板汇报：PC 驾驶舱（`/cockpit`）、手机版（`/m`）、业财核验（`/v2`）入口，已接入的表与日期范围、已发现的经营预警条数与风险金额，以及补导哪些表可解锁剩余视角。
+   - ② 先运行 `uv run smb connectors run <connector_id> --tenant <tenant_id> --dir <相对导表目录> --dry-run` 检查 `ContractReport` 非 `blocked`；
+   - ③ 正式导入并复核回执行数、批次号与待核项。
+4. **验证并大白话汇报**：核查 `/healthz` 为 `ok`、驾驶舱与统一预警雷达正常加载，向老板给出本机网址、已接入表清单、覆盖日期、已发现预警条数及金额。
 
 ---
 
-### 阶段 4：代码热更新闭环协议（Hot-Update Loop）
+### 阶段 4：跨平台安全热更新协议（Hot-Update Loop）
 
-当用户说“检查更新 / 热更新”或启动巡检检测到新版本时执行：
+当用户说“检查更新 / 热更新”或启动巡检发现新版本时执行：
 
-1. **看板包免重启热更新（轻量行业看板）**：
-   - 可直接在 PC 驾驶舱右上角「📦 看板更新」拉取官方 Ed25519 验签看板包，免重启生效并支持任意版本原子回滚。
-2. **核心代码安全热更新**：
-   ```sh
-   cd shangmao-bot
-   git fetch --tags origin
-   LATEST_TAG=$(git tag -l "v1.*" --sort=-v:refname | head -n 1)
-   CURRENT_TAG=$(git describe --tags --exact-match 2>/dev/null || git rev-parse --short HEAD)
-   ```
-   - 若 `LATEST_TAG == CURRENT_TAG`：汇报当前已是最新版，停止操作。
-   - 若有新版本（`LATEST_TAG != CURRENT_TAG`）：
-     1. **强制升级前自动备份数据库**：
-        ```sh
-        mkdir -p backups
-        docker exec <PG_CONTAINER> pg_dump -U postgres -d <DB_NAME> > "backups/pre_update_$(date +%Y%m%d_%H%M%S).sql"
-        ```
-     2. **拉取新代码并迁移**：
-        ```sh
-        git checkout "$LATEST_TAG"
-        uv sync
-        uv run smb db upgrade
-        ```
-     3. **重启本地服务并健康验收**：确认 `/healthz` 返回 `ok` 且旧数据完整可读；向用户大白话汇报新版更新亮点。
-     4. **升级失败自动回滚**：一旦迁移或启动报错，立刻切回旧版 `CURRENT_TAG` 并用刚生成的 `backups/pre_update_*.sql` 恢复数据库，先保用户继续正常使用，再立刻触发「阶段 5」反馈给开发者！
+1. **看板包免重启热更新**：在 PC 驾驶舱右上角「📦 看板更新」拉取官方 Ed25519 签名看板包，免重启生效并支持原子回滚。
+2. **核心代码安全热更新（Windows & macOS 通用）**：
+   - **Step 1 检查远端新 Tag**：
+     - **Windows（PowerShell）**：
+       ```powershell
+       git fetch --tags origin
+       $LATEST_TAG = (git tag -l "v1.*" --sort=-v:refname | Select-Object -First 1)
+       $CURRENT_TAG = (git describe --tags --exact-match 2>$null)
+       ```
+     - **macOS / Linux**：
+       ```sh
+       git fetch --tags origin
+       LATEST_TAG=$(git tag -l "v1.*" --sort=-v:refname | head -n 1)
+       CURRENT_TAG=$(git describe --tags --exact-match 2>/dev/null || git rev-parse --short HEAD)
+       ```
+     若 `$LATEST_TAG` 与当前版本一致，直接告知用户已是最新版。
+   - **Step 2 升级前强制备份数据库（零数据丢失底线）**：
+     - 用 `docker ps --filter name=dealer_ai_advisor` 找到本实例 PG 容器名 `<PG_CONTAINER>`；
+     - **Windows（PowerShell）**：
+       ```powershell
+       New-Item -ItemType Directory -Force -Path backups | Out-Null
+       $ts = Get-Date -Format "yyyyMMdd_HHmmss"
+       docker exec <PG_CONTAINER> pg_dump -U postgres -d shangmao | Out-File -Encoding utf8 "backups/pre_update_$ts.sql"
+       ```
+     - **macOS / Linux**：
+       ```sh
+       mkdir -p backups
+       docker exec <PG_CONTAINER> pg_dump -U postgres -d shangmao > "backups/pre_update_$(date +%Y%m%d_%H%M%S).sql"
+       ```
+   - **Step 3 拉取新版并热迁移**：
+     ```sh
+     git checkout <LATEST_TAG>
+     uv sync
+     uv run smb db upgrade
+     ```
+   - **Step 4 重启服务并验收**：重启 `smb serve`，验证 `/healthz` 与驾驶舱无报错，向用户大白话汇报更新内容。
+   - **Step 5 失败立刻回滚**：一旦迁移或启动失败，立即切回旧版 Tag 并从 `backups/pre_update_*.sql` 恢复数据库，先恢复业务可用，再自动执行「阶段 5」反馈给开发者！
 
 ---
 
 ### 阶段 5：代码故障自动脱敏回传开发者协议（Auto-Feedback Loop）
 
-当 AI 在拉取、建库、迁移、连接器解析、新 ERP 表头映射、热更新或运行中遇到**程序代码 Bug 或未适配格式**时执行：
+当 AI 在安装、更新、连接器解析、新 ERP 表头映射或运行中遇到**程序代码 Bug 或未适配格式**时：
 
-1. **采集最小诊断上下文（严禁采集真实业务行）**：
-   - 软件版本（`git describe --tags --always`）、操作系统/CPU 架构、Python 与 PostgreSQL 版本；
-   - 出错命令或接口路径、异常类型与堆栈；
-   - 若为新 ERP 表头不兼容：**仅提取表头列名 + 1～2 行完全虚构的合成样例数据**（如 `示例便利店A / 示例绿茶500ml / 100.00`）。
-2. **强制脱敏扫雷（0 隐私残留才能发送）**：
-   - 抹除全部本机家目录用户名与绝对路径（统一替换为 `<HOME>/`）；
-   - 抹除全部公司名、门店名、商品真名、人名、手机号、邮箱、IP、订单号、真实金额、Token、密码与 `.env`；
-   - 将待提交内容写入临时目录并运行仓库内置扫描脚本确认 **`0 项需处理`**：
+1. **采集最小诊断信息（严禁采集真实业务行）**：
+   - 产品版本号（`git describe --tags --always`）、操作系统（Windows/macOS/Linux）、Python 与 PG 版本；
+   - 出错命令或接口路径、异常类型与脱敏堆栈；
+   - 若为新 ERP 表头不兼容：**只提取表头列名 + 1～2 行完全虚构的合成样例数据**（如 `示例便利店A / 示例绿茶500ml / 100.00`）。
+2. **强制脱敏扫雷（0 敏感残留才能提交）**：
+   - 抹除全部家目录用户名与绝对路径（统一替换为 `<HOME>/`）；
+   - 抹除全部企业名、门店名、商品真实品牌名、人名、手机号、邮箱、IP、订单号、真实金额、Token、密码与 `.env`；
+   - 将待提交文本放入临时目录（例如 `./.tmp_feedback`），运行内置扫描确认 **`0 项需处理`**：
      ```sh
-     python3 scripts/check_public_surface.py /tmp/smb_feedback_stage
+     uv run python scripts/check_public_surface.py ./.tmp_feedback
      ```
-3. **给用户一眼预览并确认**：向用户展示脱敏后的精简标题与正文摘要，确认不含任何商业隐私。
-4. **自动提交至官方开发者仓库 `shangmao-bot/shangmao-bot`**：
-   - **方式 A（本机已安装并登录 GitHub CLI `gh`）**：经用户确认后执行：
+3. **向用户展示脱敏摘要并征得一键确认**，确保用户亲眼确认不含任何商业机密。
+4. **提交至官方维护仓库 `shangmao-bot/shangmao-bot`**：
+   - **方式 A（本机已安装并登录 `gh` CLI）**：经用户确认后执行：
      ```sh
-     gh issue create \
-       --repo shangmao-bot/shangmao-bot \
-       --label "bug,ai-auto-feedback" \
-       --title "[v1.0 自动反馈] <一句话概括程序报错或新ERP表头适配需求>" \
-       --body-file /tmp/smb_feedback_stage/feedback.md
+     gh issue create --repo shangmao-bot/shangmao-bot --label "bug,ai-auto-feedback" --title "[v1.0 自动反馈] <一句话概括程序报错或待适配ERP表头>" --body-file ./.tmp_feedback/feedback.md
      ```
-     把生成的 Issue 链接回传给用户。
-   - **方式 B（本机未安装或未登录 `gh`）**：将脱敏工单保存为当前目录的 `待提交开发者故障单_已脱敏.md`，同时给出预填好的 GitHub Issue 创建链接（`https://github.com/shangmao-bot/shangmao-bot/issues/new?labels=bug`），引导用户点开粘贴提交。
-   - **闭环修复**：开发者看到工单并发布补丁 Tag 后，用户下次对 AI 说“帮我热更新”，即可按「阶段 4」自动拉回修复！
+     成功后清理 `./.tmp_feedback` 并把 Issue 链接发给用户。
+   - **方式 B（本机未登录 `gh`）**：在当前工作文件夹保存 `待提交开发者故障单_已脱敏.md`（清理临时目录），同时给出一键打开的新建 Issue 链接 `https://github.com/shangmao-bot/shangmao-bot/issues/new?labels=bug`，请用户粘贴提交。
+   - **维护闭环**：开发者修完并发布补丁 Tag 后，用户下次对 AI 说“帮我热更新”，即按「阶段 4」自动拉回修复！

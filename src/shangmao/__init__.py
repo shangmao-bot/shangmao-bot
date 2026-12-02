@@ -3,4 +3,4 @@
 __all__ = ["BRAND_NAME", "__version__"]
 
 BRAND_NAME = "经销商AI参谋"
-__version__ = "1.0.0"
+__version__ = "1.0.1"

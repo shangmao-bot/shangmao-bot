@@ -619,11 +619,44 @@
       }).card,
     );
 
-    // 重点预警
-    frag.appendChild(UI().makeSecTitle(`重点预警（${alerts.length} 项）`, "点击展开排查"));
-    frag.appendChild(buildAlertAccordion(alerts, ctx));
+    // 统一经营预警雷达（与 PC 首页同源，绝不拆分两套预警）
+    frag.appendChild(UI().makeSecTitle("🚨 经营预警雷达", "数据自动推导 · 按风险金额排序"));
+    const radarSlot = UI().el("div", "");
+    radarSlot.appendChild(buildAlertAccordion(alerts, ctx));
+    frag.appendChild(radarSlot);
 
     container.replaceChildren(frag);
+
+    // 异步拉取与 PC 同源的 /api/workbench/alerts 替换静态预警，统一成单一真实预警列表
+    const apiMod = global.SmbCockpitApi;
+    if (apiMod && typeof apiMod.get === "function") {
+      apiMod
+        .get("/api/workbench/alerts", (ctx && ctx.filters) || {})
+        .then((radarData) => {
+          const active = (radarData && radarData.active_alerts) || [];
+          const sum = (radarData && radarData.summary) || {};
+          if (!active.length) return;
+          const mapped = active.slice(0, 6).map((a) => ({
+            level: a.severity === "critical" ? "danger" : a.severity === "high" ? "warn" : "info",
+            title: `${a.category_label ? `【${a.category_label}】` : ""}${a.title}`,
+            detail: [a.derivation_note, a.suggested_action].filter(Boolean).join(" "),
+            tab: a.target_tab || "operations",
+          }));
+          const box = UI().el("div", "");
+          if (sum.total_impact_cents != null && Number(sum.total_impact_cents) > 0) {
+            const sub = UI().el(
+              "div",
+              "m-disc-line",
+              `待处置 ${sum.active_count || active.length} 项 · 核算涉及 ${UI().fmtYuan(sum.total_impact_cents)}`,
+            );
+            sub.style.marginBottom = "8px";
+            box.appendChild(sub);
+          }
+          box.appendChild(buildAlertAccordion(mapped, ctx));
+          radarSlot.replaceChildren(box);
+        })
+        .catch(() => {});
+    }
 
     // DOM 挂载后渲染图表，保证容器尺寸准确
     MC().donut(lifeHost, {

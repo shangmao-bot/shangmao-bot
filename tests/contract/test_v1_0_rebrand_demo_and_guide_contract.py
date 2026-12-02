@@ -19,7 +19,7 @@ pytestmark = pytest.mark.contract
 
 def test_v1_brand_logo_and_dual_reader_guide_surface() -> None:
     """校验 v1.0.0 品牌名、智谋罗盘矢量 Logo、全前端去旧名及双读者部署手册完整无占位符。"""
-    assert shangmao.__version__ == "1.0.0"
+    assert shangmao.__version__ == "1.0.1"
     assert shangmao.BRAND_NAME == "经销商AI参谋"
 
     guide = REPO_ROOT / "经销商AI参谋_项目说明与AI自动部署指南.md"
@@ -27,11 +27,19 @@ def test_v1_brand_logo_and_dual_reader_guide_surface() -> None:
     guide_txt = guide.read_text(encoding="utf-8")
     assert "第一部分：给经销商老板" in guide_txt
     assert "第二部分：给 AI 助手看" in guide_txt
+    assert "Windows" in guide_txt and "PowerShell" in guide_txt
     assert "https://github.com/shangmao-bot/shangmao-bot.git" in guide_txt
     assert "shangmao-bot/shangmao-bot" in guide_txt
     assert "热更新" in guide_txt
     assert "自动脱敏" in guide_txt
     assert "PLACEHOLDER" not in guide_txt
+
+    # 校验首页总览已统一预警入口，不再渲染重复的旧版「重点预警」手风琴
+    cockpit_app_js = (
+        REPO_ROOT / "src" / "shangmao" / "api" / "static" / "cockpit" / "app.js"
+    ).read_text(encoding="utf-8")
+    assert "经营预警雷达（统一入口" in cockpit_app_js
+    assert "${buildAlertAccordion(alerts)}" not in cockpit_app_js
 
     for asset in (
         "src/shangmao/api/static/brand/logo-mark.svg",
@@ -96,6 +104,19 @@ def test_v1_rich_anonymized_demo_lights_up_all_tabs_alerts_and_waterfall(
         wf_data = wf.json()
         assert wf_data["status"] == "computed"
         assert wf_data["computable"] is True
+
+        # 校验仓配履约、单品费用 ROI、本体维度、归因现场事实与 V2 今日要办全部无缺失
+        ful = client.get("/api/workbench/fulfillment?demo=1").json()["data"]
+        assert ful["kpi"]["shipped_base_qty"] is not None
+        assert ful["kpi"]["fulfill_rate_pct"] is not None
+        exp = client.get("/api/workbench/expenses-roi?demo=1").json()["data"]
+        assert len(exp["sku_roi"]) >= 6
+        ont = client.get("/api/workbench/data-ontology?demo=1").json()["data"]
+        assert len(ont["dimensions"]) >= 1
+        attr = client.get("/api/workbench/attribution?demo=1").json()
+        assert len(attr["verified_facts"]) >= 2
+        v2_today = client.get("/api/v2/today-actions?demo=1").json()
+        assert len(v2_today["items"]) >= 3
 
         # 核对演示数据与双读者手册本身 100% 通过公开面脱敏扫描
         checker = REPO_ROOT / "scripts" / "check_public_surface.py"

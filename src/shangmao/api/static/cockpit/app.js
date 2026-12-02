@@ -1083,25 +1083,24 @@
       ${sec("01", "核心经营指标")}
       <div class="grid ${kpiGridClass(kpiCards.length)}">${kpiCards.join("")}</div>
 
-      <div id="ov-alert-radar-slot" style="margin-top:14px">
+      ${sec("02", "经营预警雷达（统一入口 · 数据自动推导）")}
+      <div id="ov-alert-radar-slot">
         <div class="ar-ov-banner"><div class="sub">🚨 正在按企业利润贡献与动销流速核算高价值经营预警…</div></div>
       </div>
 
-      ${sec("02", "经营板块体检与客户结构")}
+      ${sec("03", "经营板块体检与客户结构")}
       <div class="grid g12">
         ${card("核心经营板块体检", buildHealthCards(d), "点击卡片直达对应视角")}
         ${card("铺货达成仪与终端生命周期", '<div class="dual-viz"><div id="ov-gauge" class="ch s"></div><div class="dual-viz-sub">客户生命周期分布（新开 / 活跃 / 沉默 / 流失）</div><div id="ov-life-donut" class="ch s"></div></div>', "核心健康锚点")}
       </div>
 
-      ${sec("03", "营收结构与头部贡献")}
+      ${sec("04", "营收结构与头部贡献")}
       <div class="grid g12">
         ${card(routeTitle, '<div id="ov-route" class="ch"></div>', routeMeta, "", routeSoHtml)}
         ${card("期间营收与结构流向", '<div id="ov-sankey" class="ch"></div>', sankeyMeta, "", sankeySo)}
       </div>
 
-      ${sec("04", `重点预警（${alerts.length} 项）与模块开通情况`)}
-      ${buildAlertAccordion(alerts)}
-      ${(d.modules || []).length ? `<div style="margin-top:14px">${card("已开通与待扩展经营模块", buildModuleChain(d.modules), "按需导入 ERP 报表自动开通")}</div>` : ""}
+      ${(d.modules || []).length ? `${sec("05", "经营模块开通与数据就绪总览")}${card("已开通与待扩展经营模块", buildModuleChain(d.modules), "按需导入 ERP 报表自动开通")}` : ""}
     `;
   }
 
