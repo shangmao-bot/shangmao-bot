@@ -222,7 +222,7 @@ def median_quadrant(
 
 
 _STORE_LATEST_ROUTE_CTE = """
-store_latest_route AS (
+store_latest_route AS MATERIALIZED (
     SELECT DISTINCT ON (COALESCE(delivery_store_id, billing_customer_id))
            COALESCE(delivery_store_id, billing_customer_id) AS store_id,
            NULLIF(TRIM(route_name), '') AS route_name
@@ -555,7 +555,8 @@ def _filtered_sales_base_sql(
                (CASE WHEN r.is_reversal THEN -1 ELSE 1 END)
                  * r.header_return_amount_cents AS return_amount,
                CAST(NULL AS numeric) AS cost_amount,
-               0 AS missing_cost_flag
+               0 AS missing_cost_flag,
+               CAST(NULL AS TEXT) AS route_name
         FROM std_returns r
         {dim_join_r}
         WHERE r.tenant_id = :t
@@ -586,7 +587,8 @@ def _filtered_sales_base_sql(
                  * l.trade_qty * l.trade_unit_price_cents AS gross_sale_amount,
                CAST(0 AS numeric) AS return_amount,
                {cost_expr_o} AS cost_amount,
-               (CASE WHEN {cost_expr_o} IS NULL THEN 1 ELSE 0 END) AS missing_cost_flag
+               (CASE WHEN {cost_expr_o} IS NULL THEN 1 ELSE 0 END) AS missing_cost_flag,
+               NULLIF(TRIM(o.route_name), '') AS route_name
         FROM std_sales_orders o
         JOIN std_sales_order_lines l ON l.order_id = o.order_id
         JOIN std_products p ON p.product_id = l.product_id
@@ -617,7 +619,8 @@ def _filtered_sales_base_sql(
                (CASE WHEN r.is_reversal THEN -1 ELSE 1 END)
                  * l.trade_qty * l.trade_unit_price_cents AS return_amount,
                {cost_expr_r} AS cost_amount,
-               0 AS missing_cost_flag
+               0 AS missing_cost_flag,
+               CAST(NULL AS TEXT) AS route_name
         FROM std_returns r
         JOIN std_return_lines l ON l.return_id = r.return_id
         JOIN std_products p ON p.product_id = l.product_id
@@ -2074,19 +2077,26 @@ def query_overview(
                 text(
                     f"""
                     {cte},
-                    {_STORE_LATEST_ROUTE_CTE}
+                    {_STORE_LATEST_ROUTE_CTE},
+                    fl_store_agg AS MATERIALIZED (
+                        SELECT fl.store_id,
+                               fl.route_name,
+                               COUNT(DISTINCT CASE WHEN fl.kind = 'sale' THEN fl.doc_no END)
+                                 AS order_cnt,
+                               SUM(fl.net_amount) AS net_dec
+                        FROM filtered_lines fl
+                        GROUP BY fl.store_id, fl.route_name
+                    )
                     SELECT COALESCE(
-                               NULLIF(TRIM(o.route_name), ''),
+                               a.route_name,
                                sr.route_name,
                                '未填区域'
                            ) AS route_label,
-                           COUNT(DISTINCT CASE WHEN fl.kind = 'sale' THEN fl.doc_no END)
-                             AS order_cnt,
-                           SUM(fl.net_amount) AS net_dec
-                    FROM filtered_lines fl
-                    LEFT JOIN std_sales_orders o
-                      ON o.tenant_id = :t AND o.order_id = fl.doc_id AND fl.kind = 'sale'
-                    LEFT JOIN store_latest_route sr ON sr.store_id = fl.store_id
+                           SUM(a.order_cnt) AS order_cnt,
+                           SUM(a.net_dec) AS net_dec
+                    FROM fl_store_agg a
+                    LEFT JOIN store_latest_route sr
+                      ON a.route_name IS NULL AND sr.store_id = a.store_id
                     GROUP BY route_label
                     ORDER BY net_dec DESC
                     LIMIT 12
@@ -2569,20 +2579,27 @@ def query_weekly(
             text(
                 f"""
                 {cte},
-                {_STORE_LATEST_ROUTE_CTE}
+                {_STORE_LATEST_ROUTE_CTE},
+                fl_week_agg AS MATERIALIZED (
+                    SELECT fl.store_id,
+                           fl.route_name,
+                           to_char(date_trunc('week', fl.bdate)::date, 'IYYY-"W"IW') AS week_label,
+                           SUM(fl.net_amount) AS net_dec
+                    FROM filtered_lines fl
+                    GROUP BY fl.store_id, fl.route_name, week_label
+                )
                 SELECT COALESCE(
-                           NULLIF(TRIM(o.route_name), ''),
+                           a.route_name,
                            sr.route_name,
                            '未填区域'
                        ) AS row_name,
-                       to_char(date_trunc('week', fl.bdate)::date, 'IYYY-"W"IW') AS week_label,
-                       SUM(fl.net_amount) AS net_dec
-                FROM filtered_lines fl
-                LEFT JOIN std_sales_orders o
-                  ON o.tenant_id = :t AND o.order_id = fl.doc_id AND fl.kind = 'sale'
-                LEFT JOIN store_latest_route sr ON sr.store_id = fl.store_id
-                GROUP BY row_name, week_label
-                ORDER BY row_name, week_label
+                       a.week_label,
+                       SUM(a.net_dec) AS net_dec
+                FROM fl_week_agg a
+                LEFT JOIN store_latest_route sr
+                  ON a.route_name IS NULL AND sr.store_id = a.store_id
+                GROUP BY row_name, a.week_label
+                ORDER BY row_name, a.week_label
                 """
             ),
             params,

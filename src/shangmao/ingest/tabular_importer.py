@@ -885,16 +885,34 @@ def _upsert_customer_record(
                 list(existing[2] or []),
             )
             if old_name != name:
-                if old_name not in old_aliases:
-                    old_aliases.append(old_name)
-                session.execute(
+                name_taken = session.execute(
                     text(
-                        "UPDATE std_customers"
-                        " SET name = :n, aliases = :al, key_quality = 'external_code'"
-                        " WHERE customer_id = :cid"
+                        "SELECT 1 FROM std_customers"
+                        " WHERE tenant_id = :t AND name = :n AND customer_id <> :cid LIMIT 1"
                     ),
-                    {"n": name, "al": old_aliases, "cid": cid},
-                )
+                    {"t": tenant, "n": name, "cid": cid},
+                ).first()
+                if name_taken is not None:
+                    # 目标名称已被另一客户占用（跨月更名/同店多码），追加别名防唯一键冲突
+                    if name not in old_aliases:
+                        old_aliases.append(name)
+                        session.execute(
+                            text(
+                                "UPDATE std_customers SET aliases = :al WHERE customer_id = :cid"
+                            ),
+                            {"al": old_aliases, "cid": cid},
+                        )
+                else:
+                    if old_name not in old_aliases:
+                        old_aliases.append(old_name)
+                    session.execute(
+                        text(
+                            "UPDATE std_customers"
+                            " SET name = :n, aliases = :al, key_quality = 'external_code'"
+                            " WHERE customer_id = :cid"
+                        ),
+                        {"n": name, "al": old_aliases, "cid": cid},
+                    )
             return
     session.execute(
         text(

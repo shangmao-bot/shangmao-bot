@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import csv
 import json
 import re
@@ -257,12 +258,15 @@ def _is_csv_subtotal_row(values: list[str]) -> bool:
 
 
 def _detect_csv_encoding_and_delimiter(path: Path) -> tuple[str, str]:
+    chunk_size = 65536
     with path.open("rb") as fb:
-        sample_bytes = fb.read(65536)
+        sample_bytes = fb.read(chunk_size)
+        is_eof = len(fb.read(1)) == 0
     encoding = "utf-8-sig"
     for enc in ("utf-8-sig", "gb18030"):
         try:
-            decoded = sample_bytes.decode(enc)
+            # 固定块末尾可能恰好切在多字节中文字符中间，非文件尾时以 final=False 避免误判
+            decoded = codecs.getincrementaldecoder(enc)().decode(sample_bytes, final=is_eof)
             encoding = enc
             break
         except UnicodeDecodeError:

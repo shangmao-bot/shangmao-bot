@@ -2,6 +2,16 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 约定记录商贸Bot 公开版的重要变更。
 
+## [2.1.11] - 2026-12-02（35 万行实盘热修：修复 64KB UTF-8 跨界解码、局部缺进价库存估值误归零与 30 万行区域排行慢查询）
+
+### 修复与性能优化
+- **修复跨月回补时客户历史更名撞名触发唯一键崩溃**：`_upsert_customer_record` 在按 `external_code` 同步客户名变更前，检查目标店名是否已被同租户另一客户编码占用；若已占用则安全追加进 `aliases` 而不覆盖主名，杜绝跨月多批次导入 `UniqueViolation` 崩溃。
+- **修复大 CSV 64KB 编码探测切中汉字误报**：拉卡拉流式 CSV 编码探测改用增量解码器（`final=is_eof`），消除超过 64KB 的 UTF-8/GB18030 中文文件在块尾恰好切在多字节字符中间时误报「无法解码」的问题。
+- **修复「采购与库存健康」局部缺进价时总库存估值误隐藏**：`query_procurement` 直接按库内最新库存快照统计已覆成本品项数（修复此前读取 `stock_items` 不存在的 `on_hand` 键导致存在 1 个缺成本品项即整项估值降级为 `None` 的缺陷），全缺成本时继续严格保持 `None`（未接入）。
+- **根治 30 万行级真实账套区域排行与门店生命周期慢查询**：
+  - `_filtered_sales_base_sql` 直接带出 `o.route_name`，`overview`/`weekly`/`finance` 按 `(store_id, route_name)` 先聚合再关联物化后的 `store_latest_route`，消除 RLS 下对 30 万+明细行重复嵌套连接 `std_sales_orders` 触发的数十亿次比较；
+  - `store_lifecycle` 将 `JOIN std_sales_order_lines` 改为半连接 `EXISTS`，消除 30MB 级外部磁盘排序，33 万行冷启动提速超 30 倍。
+
 ## [2.1.10] - 2026-12-02（拉卡拉适配器全面升级：原生识别离线快照 CSV 与原始 JSONL、内嵌退款 0 分误差拆分、多批次库存聚合与脏值清洗）
 
 ### 新增与升级

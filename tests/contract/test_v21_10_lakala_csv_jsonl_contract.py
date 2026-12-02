@@ -503,6 +503,24 @@ def test_v2110_lakala_standardized_csv_e2e_zero_pending_and_v2_waterfall(
                 "0",
                 "",
             ],
+            # 局部缺成本在库商品 SKU-NOCOST：确保有成本品项仍正常汇总估值（不得误降为 None）
+            [
+                "ID-D",
+                "INV-4",
+                "缺成本赠品装",
+                "赠品",
+                "合成牌",
+                "5",
+                "0",
+                "0",
+                "5",
+                "0",
+                "SKU-NOCOST",
+                "合成总仓",
+                "B04",
+                "",
+                "",
+            ],
         ],
     )
 
@@ -565,7 +583,7 @@ def test_v2110_lakala_standardized_csv_e2e_zero_pending_and_v2_waterfall(
     assert st["control_refund_amount_yuan"] == "45.00"
     assert st["control_net_amount_yuan"] == "655.00"
     assert st["cancelled_orders"] == 1
-    assert st["inventory_snapshots"] == 2
+    assert st["inventory_snapshots"] == 3
     assert st["assignments"] == 2
     assert rcpt["ingestion_breakdown"]["inventory_multi_lot_merged_rows"] == 1
     assert rcpt["ingestion_breakdown"]["inventory_expiry_dates_parsed"] == 2
@@ -619,7 +637,7 @@ def test_v2110_lakala_standardized_csv_e2e_zero_pending_and_v2_waterfall(
             {"t": tid},
         ).all()
         inv_by_sku = {r[0]: r for r in inv_rows}
-        assert set(inv_by_sku) == {"SKU-BOX", "SKU-ONLY"}
+        assert set(inv_by_sku) == {"SKU-BOX", "SKU-ONLY", "SKU-NOCOST"}
         # SKU-BOX: 150 瓶，可用 140，占用 10，加权成本 500 分(5.00元)，最早效期 2026-10-20
         assert inv_by_sku["SKU-BOX"][1] == 500
         assert Decimal(str(inv_by_sku["SKU-BOX"][2])) == Decimal("150")
@@ -630,6 +648,8 @@ def test_v2110_lakala_standardized_csv_e2e_zero_pending_and_v2_waterfall(
         # SKU-ONLY: 脏效期 "0" 已清洗为 NULL，4位成本进位 333 分(3.33元)
         assert inv_by_sku["SKU-ONLY"][1] == 333
         assert inv_by_sku["SKU-ONLY"][5] is None
+        # SKU-NOCOST: 0 成本不伪造进价，保持 NULL
+        assert inv_by_sku["SKU-NOCOST"][1] is None
 
         # 验证已停用门店被过滤、status=2 门店保留
         cust_names = {
@@ -691,8 +711,10 @@ def test_v2110_lakala_standardized_csv_e2e_zero_pending_and_v2_waterfall(
 
         proc = query_procurement(s, viewer, flt_oct)
         assert proc.data["blocks"]["stock_ready"] is True
-        # 库存估值 = 150*500 + 10*333 = 75000 + 3330 = 78330 分 (783.30 元)，绝不 12 倍放大！
+        # 库存估值 = 150*500 + 10*333 = 78330 分（存在 1 缺成本品项仍正常汇总，绝不归 None）
         assert proc.data["kpi"]["inventory_value_cents"] == 78330
+        assert proc.data["kpi"]["missing_cost_skus"] == 1
+        assert proc.data["kpi"]["stock_chart_uses_qty"] is False
         assert proc.data["kpi"]["near_expiry"] >= 1
 
         fin = query_finance(s, viewer, flt_oct)
@@ -951,3 +973,159 @@ def test_v2110_lakala_raw_jsonl_streaming_and_csv_precedence(tmp_path: Path) -> 
     assert res_mixed.reconciliation_receipt["source_totals"]["source_mode"] == "standardized_csv"
     assert len(res_mixed.package.tables["sales_orders"]) == 1
     assert res_mixed.package.tables["sales_orders"][0]["doc_no"] == "CSV-ONLY-1"
+
+
+def test_v2111_csv_utf8_multibyte_char_split_across_64k_boundary(tmp_path: Path) -> None:
+    """超过 64KB 的 UTF-8 中文 CSV 在第 65536 字节恰好切在 3 字节汉字中间时不得误报解码失败。"""
+    manifest = load_manifest(REPO_ROOT / "configs/connectors/lakala-yunzhanggui/manifest.yaml")
+    src = tmp_path / "split_utf8"
+    src.mkdir()
+    inv_path = src / "inventory.csv"
+    header = (
+        "sku_code,sku_name,warehouse,quantity,usable_quantity,"
+        "unit_cost,total_value,expiry_date\n"
+    )
+    buf = bytearray(header.encode("utf-8-sig"))
+    # 填充 ASCII 前缀使下一行汉字恰好跨过 65536 字节边界（第 65535 字节为汉字首字节）
+    idx = 0
+    while len(buf) < 65490:
+        idx += 1
+        line = f"S{idx:05d},ITEM{idx:05d},W1,10,10,2.00,20.00,20261231\n"
+        buf.extend(line.encode("utf-8"))
+    pad_len = max(0, 65535 - len(buf) - len("S99999,"))
+    split_line = f"S99999,{'A' * pad_len}中文跨界商品,主仓,5,5,4.00,20.00,20261115\n"
+    buf.extend(split_line.encode("utf-8"))
+    assert len(buf) > 65536
+    inv_path.write_bytes(bytes(buf))
+
+    res = load_lakala_package(src, tenant_id="t_v2111_utf8", manifest=manifest)
+    assert res.package is not None, res.pre_errors
+    assert res.pre_errors == []
+    prods = {p["sku"]: p for p in res.package.tables["products"]}
+    assert "中文跨界商品" in prods["S99999"]["name"]
+
+
+def test_v2111_cross_batch_customer_rename_name_collision_safe(
+    admin_engine: Any, tmp_path: Path
+) -> None:
+    """跨批次门店更名且目标名称已被另一客户编码占用时，追加别名而不触发 UniqueViolation 崩溃。"""
+    tid = f"t_v2111_rename_{uuid4().hex[:6]}"
+    inst_dir, mpath = _prepare_lakala_instance(tmp_path, "inst_rename")
+
+    # 批次 1：EXT-1 为新店名「甲店新名」，EXT-2 恰好占用了「甲店旧名」
+    src1 = tmp_path / "batch1"
+    src1.mkdir()
+    _write_csv(
+        src1 / "sales.csv",
+        [
+            [
+                "order_id",
+                "order_line_id",
+                "order_date",
+                "store_id",
+                "store_name",
+                "sku_code",
+                "sku_name",
+                "category",
+                "quantity",
+                "amount",
+                "line_refund_amount",
+                "line_refund_quantity",
+                "cost_price",
+                "order_status_code",
+            ],
+            [
+                "B1-1",
+                "L1",
+                "2026-09-10",
+                "EXT-1",
+                "甲店新名",
+                "SKU-R1",
+                "测试品",
+                "饮品",
+                "1",
+                "10.00",
+                "0.00",
+                "0",
+                "6.00",
+                "5",
+            ],
+            [
+                "B1-2",
+                "L2",
+                "2026-09-10",
+                "EXT-2",
+                "甲店旧名",
+                "SKU-R1",
+                "测试品",
+                "饮品",
+                "1",
+                "10.00",
+                "0.00",
+                "0",
+                "6.00",
+                "5",
+            ],
+        ],
+    )
+    # 批次 2（回补上月）：EXT-1 历史上曾叫「甲店旧名」
+    src2 = tmp_path / "batch2"
+    src2.mkdir()
+    _write_csv(
+        src2 / "sales.csv",
+        [
+            [
+                "order_id",
+                "order_line_id",
+                "order_date",
+                "store_id",
+                "store_name",
+                "sku_code",
+                "sku_name",
+                "category",
+                "quantity",
+                "amount",
+                "line_refund_amount",
+                "line_refund_quantity",
+                "cost_price",
+                "order_status_code",
+            ],
+            [
+                "B2-1",
+                "L3",
+                "2026-08-10",
+                "EXT-1",
+                "甲店旧名",
+                "SKU-R1",
+                "测试品",
+                "饮品",
+                "2",
+                "20.00",
+                "0.00",
+                "0",
+                "6.00",
+                "5",
+            ],
+        ],
+    )
+    with Session(admin_engine) as s:
+        r1 = run_file_import_connector(
+            mpath, source_dir=src1, tenant_id=tid, dry_run=False, session=s, instance_dir=inst_dir
+        )
+        s.commit()
+        assert r1.to_dict()["contract_status"] == "passed"
+        r2 = run_file_import_connector(
+            mpath, source_dir=src2, tenant_id=tid, dry_run=False, session=s, instance_dir=inst_dir
+        )
+        s.commit()
+        assert r2.to_dict()["contract_status"] == "passed"
+        aliases = s.scalar(
+            text(
+                "SELECT aliases FROM std_customers"
+                " WHERE tenant_id = :t AND external_code = 'EXT-1'"
+            ),
+            {"t": tid},
+        )
+        assert "甲店旧名" in list(aliases or [])
+
+

@@ -228,15 +228,18 @@ def store_lifecycle(
                      AS last_doc_no,
                    COUNT(DISTINCT o.doc_no) AS order_cnt
             FROM std_sales_orders o
-            JOIN std_sales_order_lines l ON l.order_id = o.order_id
             JOIN v_canonical_customers v
               ON v.tenant_id = o.tenant_id
              AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
             WHERE o.tenant_id = :t
               AND o.business_date <= :d
               AND NOT o.is_reversal
-              AND NOT l.is_free_gift
               AND v.customer_role = 'terminal'
+              AND EXISTS (
+                  SELECT 1 FROM std_sales_order_lines l
+                  WHERE l.order_id = o.order_id
+                    AND NOT l.is_free_gift
+              )
             GROUP BY v.canonical_key
             """
         ),

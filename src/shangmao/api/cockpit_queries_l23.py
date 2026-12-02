@@ -336,28 +336,39 @@ def query_finance(
             text(
                 f"""
                 {cte_f},
-                {_STORE_LATEST_ROUTE_CTE}
+                {_STORE_LATEST_ROUTE_CTE},
+                fl_fin_agg AS MATERIALIZED (
+                    SELECT fl.store_id,
+                           fl.route_name,
+                           SUM(fl.net_amount) AS net_dec,
+                           CAST(COALESCE(SUM(CASE WHEN fl.kind='sale' AND fl.missing_cost_flag=0
+                                THEN fl.net_amount - fl.cost_amount ELSE 0 END), 0) AS BIGINT)
+                             AS gp1_cents,
+                           CAST(COALESCE(SUM(CASE WHEN fl.kind='sale' AND fl.missing_cost_flag=0
+                                THEN fl.net_amount ELSE 0 END), 0) AS BIGINT) AS cov_rev_cents,
+                           COALESCE(SUM(CASE WHEN fl.kind='sale' AND fl.missing_cost_flag=0
+                                THEN 1 ELSE 0 END), 0) AS cov_rows,
+                           COALESCE(SUM(CASE WHEN fl.kind='sale'
+                                THEN fl.missing_cost_flag ELSE 0 END), 0) AS miss_rows,
+                           CAST(COALESCE(SUM(CASE WHEN fl.kind='sale' AND fl.missing_cost_flag=1
+                                THEN fl.net_amount ELSE 0 END), 0) AS BIGINT) AS miss_rev_cents
+                    FROM filtered_lines fl
+                    GROUP BY fl.store_id, fl.route_name
+                )
                 SELECT COALESCE(
-                           NULLIF(TRIM(o.route_name), ''),
+                           a.route_name,
                            sr.route_name,
                            '未填区域'
                        ) AS route_label,
-                       SUM(fl.net_amount) AS net_dec,
-                       CAST(COALESCE(SUM(CASE WHEN fl.kind='sale' AND fl.missing_cost_flag=0
-                            THEN fl.net_amount - fl.cost_amount ELSE 0 END), 0) AS BIGINT)
-                         AS gp1_cents,
-                       CAST(COALESCE(SUM(CASE WHEN fl.kind='sale' AND fl.missing_cost_flag=0
-                            THEN fl.net_amount ELSE 0 END), 0) AS BIGINT) AS cov_rev_cents,
-                       COALESCE(SUM(CASE WHEN fl.kind='sale' AND fl.missing_cost_flag=0
-                            THEN 1 ELSE 0 END), 0) AS cov_rows,
-                       COALESCE(SUM(CASE WHEN fl.kind='sale'
-                            THEN fl.missing_cost_flag ELSE 0 END), 0) AS miss_rows,
-                       CAST(COALESCE(SUM(CASE WHEN fl.kind='sale' AND fl.missing_cost_flag=1
-                            THEN fl.net_amount ELSE 0 END), 0) AS BIGINT) AS miss_rev_cents
-                FROM filtered_lines fl
-                LEFT JOIN std_sales_orders o
-                  ON o.tenant_id = :t AND o.order_id = fl.doc_id AND fl.kind = 'sale'
-                LEFT JOIN store_latest_route sr ON sr.store_id = fl.store_id
+                       SUM(a.net_dec) AS net_dec,
+                       CAST(SUM(a.gp1_cents) AS BIGINT) AS gp1_cents,
+                       CAST(SUM(a.cov_rev_cents) AS BIGINT) AS cov_rev_cents,
+                       SUM(a.cov_rows) AS cov_rows,
+                       SUM(a.miss_rows) AS miss_rows,
+                       CAST(SUM(a.miss_rev_cents) AS BIGINT) AS miss_rev_cents
+                FROM fl_fin_agg a
+                LEFT JOIN store_latest_route sr
+                  ON a.route_name IS NULL AND sr.store_id = a.store_id
                 GROUP BY route_label
                 ORDER BY net_dec DESC
                 """
@@ -714,12 +725,29 @@ def query_procurement(
                 )
             else:
                 raw_inv_val, miss_cost_skus = inventory_value_cents(session, viewer.tenant_id)
-                covered_cost_skus = sum(
-                    1
-                    for it in filtered_items
-                    if cost_map.get(str(it["sku"])) is not None
-                    and it.get("on_hand") is not None
-                    and Decimal(str(it["on_hand"])) != 0
+                covered_cost_skus = int(
+                    session.execute(
+                        text(
+                            """
+                            WITH latest AS (
+                                SELECT DISTINCT ON (warehouse_id, product_id)
+                                       product_id, on_hand
+                                FROM std_inventory_snapshots
+                                WHERE tenant_id = :t
+                                ORDER BY warehouse_id, product_id, snapshot_date DESC
+                            )
+                            SELECT COALESCE(
+                                SUM(CASE WHEN p.unit_cost_cents IS NOT NULL AND l.on_hand <> 0
+                                         THEN 1 ELSE 0 END),
+                                0
+                            )
+                            FROM latest l
+                            JOIN std_products p ON p.product_id = l.product_id
+                            """
+                        ),
+                        {"t": viewer.tenant_id},
+                    ).scalar_one()
+                    or 0
                 )
                 inv_val = (
                     None
