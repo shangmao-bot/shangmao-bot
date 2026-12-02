@@ -1,106 +1,196 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>经销商AI参谋 · 经营驾驶舱</title>
-  <link rel="icon" type="image/svg+xml" href="/static/brand/logo-mark.svg">
+  <title>啄客AI · 经营驾驶舱</title>
+  <link rel="icon" type="image/svg+xml" href="/static/brand/logo-favicon.svg">
   <link rel="stylesheet" href="/static/cockpit/cockpit.css">
   <link rel="stylesheet" href="/static/cockpit/unified_nav.css">
 </head>
 <body>
   <div id="smb-unified-bar" data-active="cockpit"></div>
+
   <div id="ck-mobile-banner" class="ck-mobile-banner hidden" role="region" aria-label="手机版切换提示">
-    <span class="ck-mobile-banner-txt">📱 检测到手机窄屏，切到手机版单手看数更清晰</span>
+    <span class="ck-mobile-banner-txt">检测到手机窄屏，切到手机版单手看数更清晰</span>
     <div class="ck-mobile-banner-ops">
       <a id="btn-goto-mobile" class="ck-mobile-banner-go" href="/cockpit/m">切换手机版</a>
       <button id="btn-dismiss-mobile-banner" class="ck-mobile-banner-close" type="button" aria-label="关闭提示">×</button>
     </div>
   </div>
-  <header class="ck-header">
-    <div class="hd-top">
-      <div>
-        <h1 class="hd-brand-h1"><img class="hd-brand-mark" src="/static/brand/logo-mark.svg" alt="" width="30" height="30"><span>经销商AI参谋</span> <small id="hd-sub">经营驾驶舱 · 门店 × 线路 / 仓库多维经营分析</small></h1>
+
+  <div class="ck-shell" id="ck-shell">
+    <div class="sb-backdrop" id="sb-backdrop"></div>
+
+    <aside class="ck-sidebar" id="ck-sidebar" aria-label="主导航侧边栏">
+      <div class="sb-brand">
+        <a class="sb-brand-link" href="/cockpit" id="sb-brand-home">
+          <img class="sb-brand-mark" src="/static/brand/logo-mark.svg" alt="" width="34" height="34">
+          <div class="sb-brand-txt">
+            <span class="sb-brand-name">啄客AI</span>
+            <span class="sb-brand-sub">经销商生意洞察管家</span>
+          </div>
+        </a>
       </div>
-      <div class="hd-meta">
-        <div id="hd-summary" class="hd-summary"></div>
-        <div class="hd-ident">
-          <span id="hd-identity">身份校验中…</span>
-          <button id="btn-mobile-qr" class="hd-action-btn hidden" type="button">📱 手机扫码</button>
-          <button id="btn-ai-workbench" class="hd-action-btn hidden" type="button">🤖 AI工作台</button>
-          <button id="btn-updates-center" class="hd-action-btn hidden" type="button">📦 看板更新<span id="updates-dot" class="hd-dot hidden"></span></button>
-          <button id="btn-admin-users" class="hd-action-btn hidden" type="button">👥 账号与权限</button>
-          <button id="btn-auth-passwd" class="hd-action-btn hidden" type="button">修改密码</button>
-          <button id="btn-auth-logout" class="hd-action-btn hidden" type="button">退出</button>
-          ｜
-          <a id="hd-v2-link" href="/v2">V2.0 行动闭环</a> ｜
-          <a id="hd-mobile-link" href="/cockpit/m">📱 手机版</a> ｜
-          <a id="hd-legacy-link" href="/">经典单据工作台</a>
+
+      <div class="sb-scroll">
+        <nav id="ck-nav" class="ck-nav" aria-label="驾驶舱视角"></nav>
+
+        <div class="sb-divider"></div>
+        <div class="sb-group-lbl">协同工作台</div>
+        <div class="sb-ext-links">
+          <a id="hd-v2-link" class="sb-ext-link" href="/v2"><span class="sb-ic"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg></span><span>今日要办与核验</span></a>
+          <a id="hd-legacy-link" class="sb-ext-link" href="/"><span class="sb-ic"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg></span><span>原单与本体</span></a>
+          <a id="hd-mobile-link" class="sb-ext-link" href="/cockpit/m"><span class="sb-ic"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="12" height="20" rx="2.5"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg></span><span>手机竖屏版</span></a>
         </div>
       </div>
-    </div>
-    <nav id="ck-nav" class="ck-nav" aria-label="驾驶舱视角"></nav>
-  </header>
 
-  <section class="ck-filter-bar" aria-label="全局筛选">
-    <div class="flt-primary">
-      <label>月份/快捷
-        <select id="flt-month"><option value="">默认最近有数月</option><option value="7d">近7天</option><option value="30d">近30天</option></select>
-      </label>
-      <label>起日 <input id="flt-ps" type="date"></label>
-      <label>止日(不含) <input id="flt-pe" type="date"></label>
-      <div class="flt-actions">
-        <button id="btn-apply" class="btn-primary" type="button">刷新看板</button>
-        <button id="btn-reset" class="btn-ghost" type="button">重置</button>
-        <button id="btn-more-filters" class="btn-filter-toggle" type="button" aria-expanded="false">更多筛选 <span id="flt-active-dot" class="flt-dot hidden">0</span> ▾</button>
+      <div class="sb-footer">
+        <div class="sb-role-box" id="sb-role-box">
+          <div class="sb-user-row">
+            <span class="sb-avatar" id="sb-avatar" aria-hidden="true">总</span>
+            <div class="sb-user-info">
+              <div class="sb-user-name" id="hd-identity">身份校验中…</div>
+              <div class="sb-user-scope" id="sb-user-scope">正在核对数据权限…</div>
+            </div>
+          </div>
+          <div class="sb-demo-role-wrap hidden" id="sb-demo-role-wrap">
+            <label class="sb-role-lbl" for="sb-role-select">演示岗位视角</label>
+            <select id="sb-role-select" class="sb-role-select" aria-label="切换演示岗位视角">
+              <option value="boss">老板全局 · 全盘经营与风控</option>
+              <option value="ops">运营经理 · 门店动销与人效</option>
+              <option value="finance">财务主管 · 毛利应收与费用</option>
+              <option value="scm">仓配采购 · 库存临期与履约</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="sb-tool-row">
+          <button id="btn-mobile-qr" class="sb-tool-btn hidden" type="button" title="手机扫码访问"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="12" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>手机扫码</button>
+          <button id="btn-ai-workbench" class="sb-tool-btn hidden" type="button" title="AI 工作台与 MCP 接入"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z"/></svg>AI工作台</button>
+          <button id="btn-updates-center" class="sb-tool-btn hidden" type="button" title="看板市场与热更新"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>看板更新<span id="updates-dot" class="hd-dot hidden"></span></button>
+          <button id="btn-admin-users" class="sb-tool-btn hidden" type="button" title="账号与分权管理"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/></svg>账号权限</button>
+          <button id="btn-auth-passwd" class="sb-tool-btn hidden" type="button" title="修改登录密码"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>改密</button>
+          <button id="btn-auth-logout" class="sb-tool-btn sb-tool-danger hidden" type="button" title="退出登录">退出</button>
+        </div>
       </div>
-    </div>
-    <div id="flt-advanced" class="flt-advanced collapsed">
-      <label>分析维度
-        <select id="flt-dim"><option value="">全量（不分组）</option></select>
-      </label>
-      <label>节点筛选
-        <select id="flt-node"><option value="">全部节点</option></select>
-      </label>
-      <label>归属口径
-        <select id="flt-dim-asof">
-          <option value="event_date">按业务发生日归属</option>
-          <option value="current">按现行归属重分类</option>
-        </select>
-      </label>
-      <label>仓库
-        <select id="flt-wh"><option value="">全部仓库</option></select>
-      </label>
-      <label>品类
-        <select id="flt-cat"><option value="">全部品类</option></select>
-      </label>
-      <label>商品 SKU
-        <select id="flt-sku"><option value="">全部商品</option></select>
-      </label>
-    </div>
-  </section>
+    </aside>
 
-  <main id="ck-main" class="ck-main">
-    <div class="loading-box">正在加载经营驾驶舱数据…</div>
-  </main>
+    <div class="ck-workspace">
+      <header class="ck-topbar" id="ck-topbar">
+        <div class="tb-left">
+          <button id="btn-sb-toggle" class="tb-icon-btn" type="button" aria-label="收起或展开导航栏" title="收起/展开导航"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg></button>
+          <div class="tb-crumb" aria-label="当前位置">
+            <span class="tb-crumb-root" id="tb-crumb-root">首页</span>
+            <span class="tb-crumb-sep">/</span>
+            <span class="tb-crumb-cur" id="tb-crumb-cur">总览</span>
+          </div>
+
+          <div class="tb-time-pills" id="tb-time-pills" role="group" aria-label="快捷时间区间">
+            <button type="button" class="tb-pill on" data-time-preset="default">默认账期</button>
+            <button type="button" class="tb-pill" data-time-preset="30d">近30天</button>
+            <button type="button" class="tb-pill" data-time-preset="90d">近90天</button>
+            <button type="button" class="tb-pill" data-time-preset="all">全部区间</button>
+          </div>
+
+          <button id="btn-more-filters" class="tb-btn tb-filter-btn" type="button" aria-expanded="false" title="展开精确日期、区域、仓库、品类与商品筛选">
+            <svg viewBox="0 0 24 24" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="6" x2="20" y2="6"/><line x1="7" y1="12" x2="17" y2="12"/><line x1="10" y1="18" x2="14" y2="18"/></svg>
+            <span>筛选</span>
+            <span id="flt-active-dot" class="flt-dot hidden">0</span>
+          </button>
+        </div>
+
+        <div class="tb-right">
+          <span id="hd-sub" class="tb-date-chip" title="当前数据覆盖周期">—</span>
+          <span id="hd-summary" class="tb-summary-chip hidden"></span>
+
+          <div class="tb-popover-wrap" id="caliber-pop-wrap">
+            <button id="btn-caliber-info" class="tb-btn tb-btn-subtle" type="button" aria-expanded="false" title="查看截数时点与核算口径">
+              <svg viewBox="0 0 24 24" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+              <span>口径</span>
+            </button>
+            <div id="caliber-popover" class="tb-popover hidden" role="dialog" aria-label="截数时点与核算口径">
+              <div class="tb-pop-hd">
+                <strong>数据截数与核算口径</strong>
+                <button type="button" class="tb-pop-x" id="btn-caliber-close" aria-label="关闭">×</button>
+              </div>
+              <div class="tb-pop-row"><span>截数时点</span><b id="pop-cutoff">—</b></div>
+              <div class="tb-pop-row"><span>口径说明</span><b id="pop-caliber">—</b></div>
+              <div class="tb-pop-note" id="pop-note"></div>
+            </div>
+          </div>
+
+          <button id="btn-tb-ai" class="tb-btn tb-btn-ai" type="button" title="打开 AI 经营参谋与波动归因"><svg viewBox="0 0 24 24" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.6 4.8L18.5 9.5l-4.9 1.7L12 16l-1.6-4.8L5.5 9.5l4.9-1.7L12 3z"/><path d="M19 16l.7 2 2 .7-2 .7-.7 2-.7-2-2-.7 2-.7.7-2z"/></svg><span>AI 参谋</span></button>
+          <button id="btn-tb-demo" class="tb-btn tb-btn-demo hidden" type="button" title="查看演示说明与自有 ERP 接入部署指南"><span class="tb-demo-dot" aria-hidden="true"></span><span>演示 · 部署指南</span></button>
+          <button id="btn-theme-toggle" class="tb-btn tb-theme-btn" type="button" title="切换浅色 / 深色作战大屏主题" aria-label="切换深浅主题"><svg viewBox="0 0 24 24" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg><span>深色</span></button>
+        </div>
+      </header>
+
+      <section id="flt-advanced" class="ck-adv-panel collapsed" aria-label="高级筛选">
+        <div class="adv-grid">
+          <label>快捷月份
+            <select id="flt-month"><option value="">默认最近有数月</option><option value="7d">近7天</option><option value="30d">近30天</option></select>
+          </label>
+          <label>起日
+            <input id="flt-ps" type="date">
+          </label>
+          <label>止日(不含)
+            <input id="flt-pe" type="date">
+          </label>
+          <label>分析维度
+            <select id="flt-dim"><option value="">全量（不分组）</option></select>
+          </label>
+          <label>节点筛选
+            <select id="flt-node"><option value="">全部节点</option></select>
+          </label>
+          <label>归属口径
+            <select id="flt-dim-asof">
+              <option value="event_date">按业务发生日归属</option>
+              <option value="current">按现行归属重分类</option>
+            </select>
+          </label>
+          <label>仓库
+            <select id="flt-wh"><option value="">全部仓库</option></select>
+          </label>
+          <label>品类
+            <select id="flt-cat"><option value="">全部品类</option></select>
+          </label>
+          <label>商品 SKU
+            <select id="flt-sku"><option value="">全部商品</option></select>
+          </label>
+        </div>
+        <div class="adv-actions">
+          <span class="adv-hint">提示：顶栏时间胶囊可一键切期；下方选择精确条件后点「应用筛选」。</span>
+          <div class="adv-btns">
+            <button id="btn-reset" class="btn-ghost btn-sm" type="button">重置</button>
+            <button id="btn-apply" class="btn-primary btn-sm" type="button">应用筛选</button>
+          </div>
+        </div>
+      </section>
+
+      <main id="ck-main" class="ck-main">
+        <div class="loading-box">正在加载经营驾驶舱数据…</div>
+      </main>
+
+      <footer id="ck-disclosure" class="ck-disclosure">
+        <span id="disc-cutoff">截数时点：—</span>
+        <span id="disc-caliber">口径：—</span>
+        <span id="disc-note"></span>
+        <span id="disc-license" class="smb-agpl-inline"><!--SMB_AGPL_FOOTER--></span>
+      </footer>
+    </div>
+  </div>
 
   <aside id="ck-drawer" class="ck-drawer hidden" aria-hidden="true">
     <div class="drawer-backdrop" id="drawer-close-bg"></div>
     <div class="drawer-panel">
       <div class="drawer-head">
         <h3 id="drawer-title">详情</h3>
-        <button id="drawer-close" class="btn-ghost" type="button">关闭</button>
+        <button id="drawer-close" class="drawer-x-btn" type="button" aria-label="关闭" title="关闭"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
       </div>
       <div id="drawer-body" class="drawer-body"></div>
     </div>
   </aside>
-
-  <footer id="ck-disclosure" class="ck-disclosure">
-    <span id="disc-cutoff">截数时点：—</span>
-    <span id="disc-caliber">口径：—</span>
-    <span id="disc-note"></span>
-    <span id="disc-license" class="smb-agpl-inline"><!--SMB_AGPL_FOOTER--></span>
-  </footer>
 
   <script src="/static/cockpit/echarts.min.js"></script>
   <script src="/static/cockpit/charts.js"></script>

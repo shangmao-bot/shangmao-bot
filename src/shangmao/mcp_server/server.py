@@ -22,7 +22,7 @@ from shangmao.demo import DEMO_IDENTITY
 from shangmao.mcp_server.tools import ShangmaoMcpToolset
 
 _SERVER_INSTRUCTIONS = (
-    "你是经销商AI参谋的只读经营数据分析助手。"
+    "你是啄客AI的只读经营数据分析助手。"
     "严禁自行推算或虚构任何财务数字、毛利、成本或单据金额，必须调用本服务提供的确定性只读工具获取数据；"
     "工具返回 null 表示未提供或待核实（NULL ≠ 0），向老板汇报时必须如实披露缺失项与截数口径。"
 )
@@ -132,7 +132,7 @@ def create_shangmao_mcp_server(
 
     server = MCPServer(
         name="shangmao-bot",
-        title="经销商AI参谋 只读经营数据 MCP",
+        title="啄客AI 只读经营数据 MCP",
         description="面向快消经销商的确定性只读经营看板、毛利瀑布、资金安全带与热更新看板查询服务",
         instructions=_SERVER_INSTRUCTIONS,
         version=__version__,
@@ -406,7 +406,7 @@ def run_mcp_server(
         transport_security=transport_sec,
         host=host,
     )
-    print(f"经销商AI参谋 只读 MCP（streamable-http）监听 {resource_url}", flush=True)
+    print(f"啄客AI 只读 MCP（streamable-http）监听 {resource_url}", flush=True)
     uvicorn.run(starlette_app, host=host, port=port)
     return 0
 

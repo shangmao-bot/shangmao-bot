@@ -3,31 +3,140 @@
   "use strict";
 
   const NS = "http://www.w3.org/2000/svg";
-  const THEME = {
-    brand: "#1e3a8a",
-    brand2: "#3b5bdb",
-    blue: "#2f6fde",
-    sky: "#0ea5e9",
-    grn: "#1f9d55",
-    org: "#e8780c",
-    yel: "#c99a06",
-    red: "#d9363e",
-    ink: "#1d2433",
-    sub: "#5b6577",
-    mute: "#8a93a3",
-    line: "#e6e9f0",
-    gridLine: "#f0f2f6",
+  const LIGHT_THEME = {
+    brand: "#4f46e5",
+    brand2: "#4338ca",
+    blue: "#3b82f6",
+    sky: "#0284c7",
+    grn: "#059669",
+    org: "#d97706",
+    yel: "#ca8a04",
+    red: "#e11d48",
+    ink: "#0f172a",
+    sub: "#475569",
+    mute: "#8492a6",
+    line: "rgba(15,23,42,0.08)",
+    gridLine: "rgba(15,23,42,0.055)",
+    surface: "#ffffff",
+    surfaceSoft: "#f8fafc",
+    tipBg: "#ffffff",
+    tipBorder: "rgba(15,23,42,0.10)",
+    tipShadow: "0 12px 32px -6px rgba(15,23,42,0.14), 0 2px 6px rgba(15,23,42,0.05)",
+    shadowPointer: "rgba(79,70,229,0.055)",
+    barStart: "#818cf8",
+    barEnd: "#4338ca",
+    barTop: "#4f46e5",
+    barBot: "#818cf8",
+    pendingBg: "#f8fafc",
+    pendingStroke: "#cbd5e1",
+    heatZeroBg: "#f8fafc",
+    heatZeroBorder: "#eef2f6",
+    heatZeroText: "#94a3b8",
+    heatNegBg: "#fff1f2",
+    heatNegBorder: "#fecdd3",
+    heatRamp: [
+      { bg: "#eef2ff", fg: "#3730a3" },
+      { bg: "#c7d2fe", fg: "#312e81" },
+      { bg: "#6366f1", fg: "#ffffff" },
+      { bg: "#4338ca", fg: "#ffffff" },
+    ],
+    heatTotBg: "#f4f6fb",
+    heatTotBorder: "#e2e8f4",
+    heatGrandBg: "#3730a3",
+    radarArea: ["#fbfcfe", "#f4f6fb"],
   };
-  const COLORS = [
-    "#1e3a8a",
+  const DARK_THEME = {
+    brand: "#818cf8",
+    brand2: "#6366f1",
+    blue: "#60a5fa",
+    sky: "#38bdf8",
+    grn: "#34d399",
+    org: "#fbbf24",
+    yel: "#facc15",
+    red: "#fb7185",
+    ink: "#f1f5f9",
+    sub: "#94a3b8",
+    mute: "#64748b",
+    line: "rgba(255,255,255,0.08)",
+    gridLine: "rgba(255,255,255,0.055)",
+    surface: "#101521",
+    surfaceSoft: "#151c2c",
+    tipBg: "#0d121d",
+    tipBorder: "rgba(255,255,255,0.12)",
+    tipShadow: "0 16px 36px rgba(0,0,0,0.62)",
+    shadowPointer: "rgba(129,140,248,0.12)",
+    barStart: "#4f46e5",
+    barEnd: "#818cf8",
+    barTop: "#818cf8",
+    barBot: "#4f46e5",
+    pendingBg: "#141c2c",
+    pendingStroke: "#334155",
+    heatZeroBg: "#131a28",
+    heatZeroBorder: "rgba(255,255,255,0.06)",
+    heatZeroText: "#64748b",
+    heatNegBg: "rgba(244,63,94,0.16)",
+    heatNegBorder: "rgba(251,113,133,0.34)",
+    heatRamp: [
+      { bg: "rgba(99,102,241,0.18)", fg: "#c7d2fe" },
+      { bg: "rgba(99,102,241,0.38)", fg: "#e0e7ff" },
+      { bg: "#4f46e5", fg: "#ffffff" },
+      { bg: "#6366f1", fg: "#ffffff" },
+    ],
+    heatTotBg: "#161f32",
+    heatTotBorder: "rgba(255,255,255,0.09)",
+    heatGrandBg: "#4f46e5",
+    radarArea: ["#101521", "#151c2c"],
+  };
+  const COLORS_LIGHT = [
+    "#4f46e5",
     "#3b82f6",
-    "#14b8a6",
-    "#f59e0b",
-    "#8b5cf6",
     "#0ea5e9",
-    "#ec4899",
+    "#14b8a6",
+    "#10b981",
+    "#d97706",
+    "#8b5cf6",
     "#64748b",
   ];
+  const COLORS_DARK = [
+    "#818cf8",
+    "#60a5fa",
+    "#38bdf8",
+    "#2dd4bf",
+    "#34d399",
+    "#fbbf24",
+    "#a78bfa",
+    "#94a3b8",
+  ];
+
+  function isDark() {
+    try {
+      return (
+        typeof document !== "undefined" &&
+        document.documentElement &&
+        document.documentElement.getAttribute("data-theme") === "dark"
+      );
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function getTheme() {
+    return isDark() ? DARK_THEME : LIGHT_THEME;
+  }
+
+  function getColors() {
+    return isDark() ? COLORS_DARK : COLORS_LIGHT;
+  }
+
+  function resizeAll() {
+    ecInstances.forEach((inst) => {
+      try {
+        if (inst && !inst.isDisposed()) inst.resize();
+      } catch (_e) {
+        /* ignore */
+      }
+    });
+  }
 
   const ecInstances = new Map();
   let resizeBound = false;
@@ -125,7 +234,7 @@
     if (/^#[0-9a-fA-F]{3,8}$/.test(s) || /^rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)$/.test(s)) {
       return s;
     }
-    return fallback || THEME.brand;
+    return fallback || getTheme().brand;
   }
 
   function sanitizeRichText(v) {
@@ -158,16 +267,18 @@
       container.style.height = typeof minHeight === "number" ? `${minHeight}px` : minHeight;
     }
     ensureResizeListener();
+    const T = getTheme();
     const chart = global.echarts.init(container, null, { renderer: "canvas" });
     const safeOpt = hardenEChartOption(option);
     chart.setOption(
       Object.assign(
         {
+          backgroundColor: "transparent",
           textStyle: {
             fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif',
-            color: THEME.ink,
+            color: T.ink,
           },
-          animationDuration: 520,
+          animationDuration: 420,
           animationEasing: "cubicOut",
         },
         safeOpt,
@@ -231,6 +342,29 @@
     return fmtYuan(cents);
   }
 
+  function fmtCompactMoney(cents) {
+    if (cents == null || Number.isNaN(Number(cents))) {
+      return { main: "待核", unit: "", exact: "待核（缺依据）", text: "待核" };
+    }
+    const y = Number(cents) / 100;
+    const exact = fmtYuan(cents);
+    const absY = Math.abs(y);
+    if (absY >= 100000000) {
+      const m = (y / 100000000).toFixed(2);
+      return { main: m, unit: "亿", exact, text: `${m}亿` };
+    }
+    if (absY >= 10000) {
+      const m = (y / 10000).toFixed(2);
+      return { main: m, unit: "万", exact, text: `${m}万` };
+    }
+    const isWholeYuan = Math.abs(Math.round(y * 100) % 100) === 0;
+    const formatted =
+      absY >= 100 && isWholeYuan
+        ? "¥" + Math.round(y).toLocaleString("zh-CN")
+        : exact;
+    return { main: formatted, unit: "", exact, text: formatted };
+  }
+
   function svgEl(tag, attrs, parent) {
     const node = document.createElementNS(NS, tag);
     for (const [k, v] of Object.entries(attrs || {})) {
@@ -268,24 +402,28 @@
   }
 
   function baseTooltip(trigger) {
+    const T = getTheme();
     return {
       trigger: trigger || "axis",
       confine: true,
-      backgroundColor: "#ffffff",
-      borderColor: THEME.line,
+      backgroundColor: T.tipBg,
+      borderColor: T.tipBorder,
       borderWidth: 1,
-      padding: [8, 12],
-      textStyle: { color: THEME.ink, fontSize: 12 },
-      extraCssText: "box-shadow:0 8px 24px rgba(20,30,60,.12);border-radius:8px;",
+      padding: [9, 13],
+      textStyle: { color: T.ink, fontSize: 12 },
+      extraCssText: `box-shadow:${T.tipShadow};border-radius:10px;`,
     };
   }
 
-  const baseAxis = {
-    axisLine: { lineStyle: { color: THEME.line } },
-    axisTick: { show: false },
-    axisLabel: { color: THEME.sub, fontSize: 11 },
-    splitLine: { lineStyle: { color: THEME.gridLine } },
-  };
+  function baseAxis() {
+    const T = getTheme();
+    return {
+      axisLine: { lineStyle: { color: T.line } },
+      axisTick: { show: false },
+      axisLabel: { color: T.sub, fontSize: 11 },
+      splitLine: { lineStyle: { color: T.gridLine } },
+    };
+  }
 
   function linearGrad(x0, y0, x1, y1, c0, c1) {
     if (hasECharts() && global.echarts.graphic && global.echarts.graphic.LinearGradient) {
@@ -299,6 +437,8 @@
 
   // ── 1. 水平条形排行图 ──
   function hbar(container, opts) {
+    const T = getTheme();
+    const COLORS = getColors();
     const rawRows = (opts && opts.rows) || [];
     if (!rawRows.length) return emptyState(container, opts && opts.emptyText);
     const maxBars = Math.max(1, Number((opts && opts.maxBars) || 20));
@@ -322,9 +462,9 @@
               formatter: "{p|待核（缺依据）}",
               rich: {
                 p: {
-                  color: THEME.mute,
-                  backgroundColor: "#f8fafc",
-                  borderColor: "#cbd5e1",
+                  color: T.mute,
+                  backgroundColor: T.pendingBg,
+                  borderColor: T.pendingStroke,
                   borderWidth: 1,
                   borderType: "dashed",
                   borderRadius: 4,
@@ -339,10 +479,10 @@
         const valText = opts.formatValue ? opts.formatValue(val, r) : fmtWan(val);
         const barColor =
           val < 0
-            ? linearGrad(0, 0, 1, 0, "#fca5a5", THEME.red)
+            ? linearGrad(0, 0, 1, 0, "#fca5a5", T.red)
             : r.color
               ? r.color
-              : linearGrad(0, 0, 1, 0, "#9bb3f7", THEME.brand);
+              : linearGrad(0, 0, 1, 0, T.barStart, T.barEnd);
         return {
           value: val,
           _pending: false,
@@ -354,9 +494,9 @@
           },
           label: {
             show: true,
-            position: val < 0 ? "right" : "right",
+            position: "right",
             formatter: () => valText,
-            color: val < 0 ? THEME.red : THEME.ink,
+            color: val < 0 ? T.red : T.ink,
             fontSize: 11.5,
             fontWeight: 600,
           },
@@ -371,7 +511,7 @@
         container,
         {
           tooltip: Object.assign(baseTooltip("axis"), {
-            axisPointer: { type: "shadow", shadowStyle: { color: "rgba(30,58,138,.05)" } },
+            axisPointer: { type: "shadow", shadowStyle: { color: T.shadowPointer } },
             formatter: (params) => {
               const p = Array.isArray(params) ? params[0] : params;
               if (!p || !p.data) return "";
@@ -379,18 +519,18 @@
               const raw = d._raw || {};
               const name = escHtml(raw.fullLabel || raw.label);
               const sub = raw.subtitle
-                ? `<div style="color:#8a93a3;font-size:11px;margin-bottom:2px">${escHtml(raw.subtitle)}</div>`
+                ? `<div style="color:${T.mute};font-size:11px;margin-bottom:2px">${escHtml(raw.subtitle)}</div>`
                 : "";
-              if (d._pending) return `<b>${name}</b>${sub}<span style="color:#8a93a3">待核（缺依据）</span>`;
+              if (d._pending) return `<b>${name}</b>${sub}<span style="color:${T.mute}">待核（缺依据）</span>`;
               const fullTxt = opts.formatValue ? opts.formatValue(d.value, raw) : fmtYuan(d.value);
-              return `<b>${name}</b>${sub}<span style="color:#1e3a8a;font-weight:700">${escHtml(fullTxt)}</span>`;
+              return `<b>${name}</b>${sub}<span style="color:${T.brand2};font-weight:700">${escHtml(fullTxt)}</span>`;
             },
           }),
           grid: { left: 12, right: 92, top: 12, bottom: 16, containLabel: true },
-          xAxis: Object.assign({}, baseAxis, {
+          xAxis: Object.assign({}, baseAxis(), {
             type: "value",
             axisLabel: {
-              color: THEME.mute,
+              color: T.mute,
               fontSize: 10.5,
               formatter: (v) =>
                 opts && opts.axisFormat
@@ -403,10 +543,10 @@
           yAxis: {
             type: "category",
             data: labels,
-            axisLine: { onZero: false, lineStyle: { color: THEME.line } },
+            axisLine: { onZero: false, lineStyle: { color: T.line } },
             axisTick: { show: false },
             axisLabel: {
-              color: THEME.ink,
+              color: T.ink,
               fontSize: 11.5,
               width: 148,
               overflow: "truncate",
@@ -442,21 +582,21 @@
 
     rows.forEach((r, idx) => {
       const y = padT + idx * rowH;
-      const lbl = svgEl("text", { x: padL - 8, y: y + 17, "text-anchor": "end", "font-size": 12, fill: "#334155" }, svg);
+      const lbl = svgEl("text", { x: padL - 8, y: y + 17, "text-anchor": "end", "font-size": 12, fill: T.sub }, svg);
       lbl.textContent = String(r.label || "").slice(0, 18);
       const isPending = Boolean(r.pending) || r.value == null || Number.isNaN(Number(r.value));
       if (isPending) {
-        const txt = svgEl("text", { x: padL + 4, y: y + 17, "font-size": 12, "font-style": "italic", fill: "#64748b" }, svg);
+        const txt = svgEl("text", { x: padL + 4, y: y + 17, "font-size": 12, "font-style": "italic", fill: T.mute }, svg);
         txt.textContent = "待核";
         bindHover(txt, () => `<b>${escHtml(r.label)}</b><br>待核（缺依据）`);
         return;
       }
       const val = Number(r.value);
       const bw = Math.max(2, (Math.abs(val) / maxV) * barW);
-      const color = val < 0 ? THEME.red : r.color || COLORS[0];
+      const color = val < 0 ? T.red : r.color || COLORS[0];
       const rect = svgEl("rect", { x: padL, y: y + 5, width: bw, height: 16, rx: 4, fill: color }, svg);
       const valText = opts.formatValue ? opts.formatValue(val, r) : fmtYuan(val);
-      const txt = svgEl("text", { x: padL + bw + 6, y: y + 17, "font-size": 11.5, fill: "#1e293b" }, svg);
+      const txt = svgEl("text", { x: padL + bw + 6, y: y + 17, "font-size": 11.5, fill: T.ink }, svg);
       txt.textContent = valText;
       bindHover(rect, () => `<b>${escHtml(r.label)}</b><br>${escHtml(valText)}`);
     });
@@ -464,6 +604,7 @@
 
   // ── 2. 双轴柱线组合图 ──
   function barLine(container, opts) {
+    const T = getTheme();
     const rows = (opts && opts.rows) || [];
     if (!rows.length) return emptyState(container, opts && opts.emptyText);
 
@@ -486,7 +627,7 @@
           _pending: false,
           _raw: r,
           itemStyle: {
-            color: linearGrad(0, 0, 0, 1, "#3b5bdb", "#9bb3f7"),
+            color: linearGrad(0, 0, 0, 1, T.barTop, T.barBot),
             borderRadius: [5, 5, 0, 0],
           },
         };
@@ -497,10 +638,10 @@
       const rotateX = labels.length > 9 ? 28 : 0;
 
       const yAxes = [
-        Object.assign({}, baseAxis, {
+        Object.assign({}, baseAxis(), {
           type: "value",
           axisLabel: {
-            color: THEME.sub,
+            color: T.sub,
             fontSize: 11,
             formatter: (v) =>
               opts && opts.barShort
@@ -513,11 +654,11 @@
       ];
       if (hasLine) {
         yAxes.push(
-          Object.assign({}, baseAxis, {
+          Object.assign({}, baseAxis(), {
             type: "value",
             splitLine: { show: false },
             axisLabel: {
-              color: THEME.sub,
+              color: T.sub,
               fontSize: 11,
               formatter: (v) => (opts && opts.lineUnit ? `${v}${opts.lineUnit}` : String(v)),
             },
@@ -532,12 +673,12 @@
           data: barData,
           barMaxWidth: 34,
           emphasis: {
-            itemStyle: { color: THEME.brand },
+            itemStyle: { color: T.brand },
           },
         },
       ];
       if (hasLine) {
-        const lineColor = (opts && opts.lineColor) || THEME.org;
+        const lineColor = (opts && opts.lineColor) || T.org;
         const lineSeries = {
           name: lineName,
           type: "line",
@@ -547,7 +688,7 @@
           symbol: "circle",
           symbolSize: 7,
           lineStyle: { width: 2.5, color: lineColor },
-          itemStyle: { color: lineColor, borderColor: "#fff", borderWidth: 1.5 },
+          itemStyle: { color: lineColor, borderColor: T.surface, borderWidth: 1.5 },
           label:
             rows.length <= 14
               ? {
@@ -561,16 +702,17 @@
               : { show: false },
         };
         if (opts && opts.markLineY != null) {
+          const mlColor = (opts && opts.markLineColor) || T.mute;
           lineSeries.markLine = {
             silent: true,
             symbol: "none",
-            lineStyle: { color: THEME.red, type: "dashed", width: 1.4 },
+            lineStyle: { color: mlColor, type: "dashed", width: 1.2 },
             label: {
               position: "insideEndTop",
               distance: 4,
               formatter: opts.markLineLabel || `${opts.markLineY}${opts.lineUnit || ""}`,
-              color: THEME.red,
-              backgroundColor: "rgba(255,255,255,0.9)",
+              color: T.sub,
+              backgroundColor: T.surface,
               padding: [1, 5],
               borderRadius: 3,
               fontSize: 10.5,
@@ -585,7 +727,7 @@
         container,
         {
           tooltip: Object.assign(baseTooltip("axis"), {
-            axisPointer: { type: "cross", lineStyle: { color: "#cbd5e1" } },
+            axisPointer: { type: "cross", lineStyle: { color: T.line } },
             formatter: (params) => {
               const list = Array.isArray(params) ? params : [params];
               if (!list.length) return "";
@@ -596,12 +738,12 @@
               const bFmt = bv == null ? "待核" : opts && opts.formatBar ? opts.formatBar(bv) : fmtYuan(bv);
               let html = `<div style="font-weight:700;margin-bottom:2px">${escHtml(row.fullLabel || row.label)}</div>`;
               if (row.subtitle) {
-                html += `<div style="color:#8a93a3;font-size:11px;margin-bottom:4px">${escHtml(row.subtitle)}</div>`;
+                html += `<div style="color:${T.mute};font-size:11px;margin-bottom:4px">${escHtml(row.subtitle)}</div>`;
               }
-              html += `<div><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:#3b5bdb;margin-right:6px"></span>${escHtml(barName)}：<b>${escHtml(bFmt)}</b></div>`;
+              html += `<div><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${T.barTop};margin-right:6px"></span>${escHtml(barName)}：<b>${escHtml(bFmt)}</b></div>`;
               if (hasLine) {
                 const lFmt = lv == null ? "待核" : opts && opts.lineUnit ? `${lv}${opts.lineUnit}` : String(lv);
-                const safeLineCol = safeColor(opts && opts.lineColor, THEME.org);
+                const safeLineCol = safeColor(opts && opts.lineColor, T.org);
                 html += `<div><span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${safeLineCol};margin-right:6px"></span>${escHtml(lineName)}：<b>${escHtml(lFmt)}</b></div>`;
               }
               return html;
@@ -612,7 +754,7 @@
             right: 12,
             itemWidth: 12,
             itemHeight: 8,
-            textStyle: { fontSize: 11.5, color: THEME.sub },
+            textStyle: { fontSize: 11.5, color: T.sub },
           },
           grid: {
             left: 16,
@@ -621,11 +763,11 @@
             bottom: rotateX ? 28 : 16,
             containLabel: true,
           },
-          xAxis: Object.assign({}, baseAxis, {
+          xAxis: Object.assign({}, baseAxis(), {
             type: "category",
             data: labels,
             axisLabel: {
-              color: THEME.sub,
+              color: T.sub,
               fontSize: 11,
               rotate: rotateX,
               interval: labels.length > 22 ? "auto" : 0,
@@ -721,6 +863,7 @@
   }
 
   function scatterQuadrant(container, opts) {
+    const T = getTheme();
     const rawRows = (opts && opts.rows) || [];
     const rows = rawRows.filter(
       (r) => r.x != null && r.y != null && !Number.isNaN(Number(r.x)) && !Number.isNaN(Number(r.y)),
@@ -730,7 +873,7 @@
     }
 
     const qLabels = (opts && opts.quadLabels) || ["明星核心", "高潜培育", "走量低效", "待核收缩"];
-    const qColors = [THEME.grn, THEME.blue, THEME.org, THEME.red];
+    const qColors = [T.grn, T.blue, T.org, T.red];
     const maxSize = Math.max(1, ...rows.map((r) => Math.max(0, Number(r.size || 0))));
 
     if (hasECharts()) {
@@ -816,9 +959,9 @@
           show: true,
           position: "insideEndTop",
           distance: 6,
-          color: "#475569",
-          backgroundColor: "rgba(255,255,255,0.92)",
-          borderColor: "#cbd5e1",
+          color: T.sub,
+          backgroundColor: T.surface,
+          borderColor: T.line,
           borderWidth: 1,
           borderRadius: 4,
           padding: [2, 6],
@@ -848,8 +991,8 @@
           symbolSize: (val) => 7 + Math.sqrt(Math.max(0, Number(val[2] || 0)) / maxSize) * 11,
           itemStyle: {
             color: qColors[idx],
-            opacity: 0.78,
-            borderColor: "#ffffff",
+            opacity: 0.82,
+            borderColor: T.surface,
             borderWidth: 1.2,
           },
           emphasis: { scale: 1.3 },
@@ -862,9 +1005,9 @@
             data: pendingPts,
             symbolSize: (val) => 7 + Math.sqrt(Math.max(0, Number(val[2] || 0)) / maxSize) * 8,
             itemStyle: {
-              color: "#94a3b8",
-              opacity: 0.75,
-              borderColor: "#ffffff",
+              color: T.mute,
+              opacity: 0.78,
+              borderColor: T.surface,
               borderWidth: 1.2,
             },
             emphasis: { scale: 1.25 },
@@ -876,7 +1019,7 @@
           anchor.markLine = {
             silent: true,
             symbol: "none",
-            lineStyle: { color: "#94a3b8", type: "dashed", width: 1.2 },
+            lineStyle: { color: T.mute, type: "dashed", width: 1.2 },
             data: markLines,
           };
         }
@@ -914,13 +1057,13 @@
               const xv = opts && opts.formatX ? opts.formatX(r.x) : r.x;
               const yv = opts && opts.formatY ? opts.formatY(r.y) : r.y;
               const sub = r.subtitle
-                ? `<div style="color:#8a93a3;font-size:11px;margin-bottom:3px">${escHtml(r.subtitle)}</div>`
+                ? `<div style="color:${T.mute};font-size:11px;margin-bottom:3px">${escHtml(r.subtitle)}</div>`
                 : "";
               const rankLine = isRank
-                ? `<div style="color:#64748b;font-size:11px;margin-top:3px">排名分位：X ${escHtml(p.data._rx)}% · Y ${escHtml(p.data._ry)}%</div>`
+                ? `<div style="color:${T.sub};font-size:11px;margin-top:3px">排名分位：X ${escHtml(p.data._rx)}% · Y ${escHtml(p.data._ry)}%</div>`
                 : "";
               return (
-                `<div style="font-weight:700;margin-bottom:2px">${escHtml(r.fullLabel || r.label)} <span style="font-weight:500;color:#5b6577">(${escHtml(r.quadrant || "待核")})</span></div>` +
+                `<div style="font-weight:700;margin-bottom:2px">${escHtml(r.fullLabel || r.label)} <span style="font-weight:500;color:${T.sub}">(${escHtml(r.quadrant || "待核")})</span></div>` +
                 sub +
                 `<div>${escHtml((opts && opts.xLabel) || "X")}：<b>${escHtml(xv)}</b></div>` +
                 `<div>${escHtml((opts && opts.yLabel) || "Y")}：<b>${escHtml(yv)}</b></div>` +
@@ -933,20 +1076,20 @@
             left: "center",
             itemWidth: 10,
             itemHeight: 10,
-            textStyle: { fontSize: 11.5, color: THEME.sub },
+            textStyle: { fontSize: 11.5, color: T.sub },
           },
           grid: { left: 22, right: 40, top: 56, bottom: 38, containLabel: true },
           dataZoom,
-          xAxis: Object.assign({}, baseAxis, {
+          xAxis: Object.assign({}, baseAxis(), {
             type: "value",
             min: isRank ? 0 : undefined,
             max: isRank ? 100 : undefined,
             name: isRank ? `${(opts && opts.xLabel) || "X"} · 排名分位(%)` : (opts && opts.xLabel) || "",
             nameLocation: "middle",
             nameGap: 26,
-            nameTextStyle: { color: THEME.sub, fontSize: 11 },
+            nameTextStyle: { color: T.sub, fontSize: 11 },
             axisLabel: {
-              color: THEME.sub,
+              color: T.sub,
               fontSize: 10.5,
               formatter: (v) =>
                 isRank
@@ -956,15 +1099,15 @@
                     : fmtAxisNum(v),
             },
           }),
-          yAxis: Object.assign({}, baseAxis, {
+          yAxis: Object.assign({}, baseAxis(), {
             type: "value",
             min: isRank ? 0 : undefined,
             max: isRank ? 100 : undefined,
             name: isRank ? `${(opts && opts.yLabel) || "Y"} · 排名分位(%)` : (opts && opts.yLabel) || "",
             nameGap: 16,
-            nameTextStyle: { color: THEME.sub, fontSize: 11, align: "left" },
+            nameTextStyle: { color: T.sub, fontSize: 11, align: "left" },
             axisLabel: {
-              color: THEME.sub,
+              color: T.sub,
               fontSize: 10.5,
               formatter: (v) =>
                 isRank
@@ -1079,17 +1222,19 @@
 
   // ── 4. 帕累托 ABC 贡献图（优先中文品名 + 剔除全 0 柱） ──
   function pareto(container, opts) {
+    const T = getTheme();
     const rawRows = (opts && opts.rows) || [];
     if (!rawRows.length) return emptyState(container, opts && opts.emptyText);
     const hasPos = rawRows.some((r) => r.net_sales_cents != null && Number(r.net_sales_cents) > 0);
-    const rows = hasPos
+    const filtered = hasPos
       ? rawRows.filter((r) => r.net_sales_cents == null || Number(r.net_sales_cents) > 0)
       : rawRows;
+    const rows = filtered.length > 12 ? filtered.slice(0, 12) : filtered;
     barLine(container, {
       rows: rows.map((r) => {
         const cleanName = String(r.product_name || r.label || r.sku || "").trim();
         return {
-          label: clipVisual(cleanName, 74),
+          label: clipVisual(cleanName, 64),
           fullLabel: cleanName,
           subtitle: r.sku && String(r.sku) !== cleanName ? `商品条码：${r.sku}` : "",
           barValue: r.net_sales_cents,
@@ -1099,7 +1244,7 @@
       barName: "净销售额",
       lineName: "累计占比",
       lineUnit: "%",
-      lineColor: THEME.red,
+      lineColor: T.sub,
       markLineY: 80,
       markLineLabel: "80% 核心线",
       formatBar: fmtYuan,
@@ -1109,6 +1254,7 @@
 
   // ── 5. 三态热力图（升级版高质感原生 SVG：严格保留 data-cell="pending"/"value" 与 .svg-tip） ──
   function heatmap(container, opts) {
+    const T = getTheme();
     const rows = (opts && opts.rows) || [];
     const cols = (opts && opts.cols) || [];
     if (!rows.length || !cols.length) return emptyState(container, opts && opts.emptyText);
@@ -1170,7 +1316,7 @@
             "text-anchor": "start",
             "font-size": 11,
             "font-weight": 600,
-            fill: THEME.sub,
+            fill: T.sub,
             transform: `rotate(-28 ${cx - 6} ${padT - 10})`,
           }
         : {
@@ -1179,7 +1325,7 @@
             "text-anchor": "middle",
             "font-size": 11,
             "font-weight": 600,
-            fill: THEME.sub,
+            fill: T.sub,
           };
       const t = svgEl("text", attrs, svg);
       t.textContent = clipVisual(String(c), needRotate ? 72 : cellW - 4);
@@ -1196,7 +1342,7 @@
           "text-anchor": "middle",
           "font-size": 11,
           "font-weight": 700,
-          fill: THEME.brand,
+          fill: T.brand,
         },
         svg,
       );
@@ -1207,7 +1353,7 @@
       const y = padT + i * rowH;
       const rl = svgEl(
         "text",
-        { x: padL - 10, y: y + 20, "text-anchor": "end", "font-size": 11.5, fill: THEME.ink },
+        { x: padL - 10, y: y + 20, "text-anchor": "end", "font-size": 11.5, fill: T.ink },
         svg,
       );
       rl.textContent = clipVisual(String(r.name || ""), padL - 16);
@@ -1216,7 +1362,7 @@
         () =>
           `<b>${escHtml(r.name)}</b>` +
           (r.sku && String(r.sku) !== String(r.name)
-            ? `<br><span style="color:#64748b">商品条码：${escHtml(r.sku)}</span>`
+            ? `<br><span style="color:${T.mute}">商品条码：${escHtml(r.sku)}</span>`
             : ""),
       );
       let rowSum = 0;
@@ -1235,8 +1381,8 @@
               width: cw,
               height: ch,
               rx: 5,
-              fill: "#f8fafc",
-              stroke: "#cbd5e1",
+              fill: T.pendingBg,
+              stroke: T.pendingStroke,
               "stroke-dasharray": "3,2",
             },
             svg,
@@ -1248,13 +1394,13 @@
               y: y + 20,
               "text-anchor": "middle",
               "font-size": 10.5,
-              fill: THEME.mute,
+              fill: T.mute,
               "data-cell": "pending",
             },
             svg,
           );
           txt.textContent = "待核";
-          const tipFn = () => `<b>${escHtml(r.name)} · ${escHtml(cols[j])}</b><br><span style="color:#8a93a3">待核（缺依据）</span>`;
+          const tipFn = () => `<b>${escHtml(r.name)} · ${escHtml(cols[j])}</b><br><span style="color:${T.mute}">待核（缺依据）</span>`;
           bindHover(rect, tipFn);
           bindHover(txt, tipFn);
           return;
@@ -1262,29 +1408,19 @@
         const nv = Number(v);
         rowSum += nv;
         hasAnyVal = true;
-        let fill = "#f8fafc";
-        let stroke = "#edf2f7";
-        let textColor = "#94a3b8";
+        let fill = T.heatZeroBg;
+        let stroke = T.heatZeroBorder;
+        let textColor = T.heatZeroText;
         if (nv < 0) {
-          fill = "#fdeeee";
-          stroke = "#fecaca";
-          textColor = THEME.red;
+          fill = T.heatNegBg;
+          stroke = T.heatNegBorder;
+          textColor = T.red;
         } else if (nv > 0) {
           stroke = "none";
           const ratio = Math.min(1, nv / maxV);
-          if (ratio > 0.72) {
-            fill = "#1e3a8a";
-            textColor = "#ffffff";
-          } else if (ratio > 0.45) {
-            fill = "#3b5bdb";
-            textColor = "#ffffff";
-          } else if (ratio > 0.2) {
-            fill = "#9bb3f7";
-            textColor = "#132a6b";
-          } else {
-            fill = "#e3ecff";
-            textColor = "#1e3a8a";
-          }
+          const idxR = ratio > 0.72 ? 3 : ratio > 0.45 ? 2 : ratio > 0.2 ? 1 : 0;
+          fill = T.heatRamp[idxR].bg;
+          textColor = T.heatRamp[idxR].fg;
         }
         const rect = svgEl(
           "rect",
@@ -1314,7 +1450,7 @@
         );
         txt.textContent = fmtShortYuan(nv);
         const tipFn = () =>
-          `<b>${escHtml(r.name)} · ${escHtml(cols[j])}</b><br><b style="color:${nv === 0 ? "#64748b" : "#1e3a8a"}">${escHtml(fmtYuan(nv))}</b>`;
+          `<b>${escHtml(r.name)} · ${escHtml(cols[j])}</b><br><b style="color:${nv === 0 ? T.mute : T.brand2}">${escHtml(fmtYuan(nv))}</b>`;
         bindHover(rect, tipFn);
         bindHover(txt, tipFn);
       });
@@ -1332,8 +1468,8 @@
             width: tw,
             height: thBox,
             rx: 5,
-            fill: "#f1f5fb",
-            stroke: "#dbe4f8",
+            fill: T.heatTotBg,
+            stroke: T.heatTotBorder,
           },
           svg,
         );
@@ -1345,13 +1481,13 @@
             "text-anchor": "middle",
             "font-size": 10.5,
             "font-weight": 700,
-            fill: THEME.brand,
+            fill: T.brand,
           },
           svg,
         );
         tTxt.textContent = totalVal != null ? fmtWan(totalVal) : "待核";
         const totTip = () =>
-          `<b>${escHtml(r.name)} · 期间合计</b><br><b style="color:#1e3a8a">${escHtml(totalVal != null ? fmtYuan(totalVal) : "待核")}</b>`;
+          `<b>${escHtml(r.name)} · 期间合计</b><br><b style="color:${T.brand2}">${escHtml(totalVal != null ? fmtYuan(totalVal) : "待核")}</b>`;
         bindHover(tRect, totTip);
         bindHover(tTxt, totTip);
       }
@@ -1359,10 +1495,10 @@
 
     if (showColTotals) {
       const fy = padT + rows.length * rowH + 6;
-      svgEl("line", { x1: padL, y1: fy - 3, x2: padL + cols.length * cellW + totalColW, y2: fy - 3, stroke: "#dbe4f8", "stroke-dasharray": "3,2" }, svg);
+      svgEl("line", { x1: padL, y1: fy - 3, x2: padL + cols.length * cellW + totalColW, y2: fy - 3, stroke: T.heatTotBorder, "stroke-dasharray": "3,2" }, svg);
       const fl = svgEl(
         "text",
-        { x: padL - 10, y: fy + rowH / 2 + 4, "text-anchor": "end", "font-size": 11.5, "font-weight": 700, fill: THEME.brand },
+        { x: padL - 10, y: fy + rowH / 2 + 4, "text-anchor": "end", "font-size": 11.5, "font-weight": 700, fill: T.brand },
         svg,
       );
       fl.textContent = "合计";
@@ -1381,14 +1517,14 @@
         const x = padL + j * cellW + 2;
         const cw = cellW - 4;
         const ch = rowH - 6;
-        const rBox = svgEl("rect", { x, y: fy + 2, width: cw, height: ch, rx: 5, fill: "#f1f5fb", stroke: "#dbe4f8" }, svg);
+        const rBox = svgEl("rect", { x, y: fy + 2, width: cw, height: ch, rx: 5, fill: T.heatTotBg, stroke: T.heatTotBorder }, svg);
         const rTxt = svgEl(
           "text",
-          { x: x + cw / 2, y: fy + rowH / 2 + 4, "text-anchor": "middle", "font-size": 10.5, "font-weight": 700, fill: THEME.brand },
+          { x: x + cw / 2, y: fy + rowH / 2 + 4, "text-anchor": "middle", "font-size": 10.5, "font-weight": 700, fill: T.brand },
           svg,
         );
         rTxt.textContent = hasAny ? fmtWan(cSum) : "待核";
-        const tipFn = () => `<b>${escHtml(c)} · 合计</b><br><b style="color:#1e3a8a">${escHtml(hasAny ? fmtYuan(cSum) : "待核")}</b>`;
+        const tipFn = () => `<b>${escHtml(c)} · 合计</b><br><b style="color:${T.brand2}">${escHtml(hasAny ? fmtYuan(cSum) : "待核")}</b>`;
         bindHover(rBox, tipFn);
         bindHover(rTxt, tipFn);
       });
@@ -1396,14 +1532,14 @@
         const tx = padL + cols.length * cellW + 8;
         const tw = totalColW - 8;
         const ch = rowH - 6;
-        const gBox = svgEl("rect", { x: tx, y: fy + 2, width: tw, height: ch, rx: 5, fill: "#1e3a8a" }, svg);
+        const gBox = svgEl("rect", { x: tx, y: fy + 2, width: tw, height: ch, rx: 5, fill: T.heatGrandBg }, svg);
         const gTxt = svgEl(
           "text",
           { x: tx + tw / 2, y: fy + rowH / 2 + 4, "text-anchor": "middle", "font-size": 10.5, "font-weight": 700, fill: "#ffffff" },
           svg,
         );
         gTxt.textContent = fmtWan(grandTot);
-        const gTip = () => `<b>全部合计</b><br><b style="color:#1e3a8a">${escHtml(fmtYuan(grandTot))}</b>`;
+        const gTip = () => `<b>全部合计</b><br><b style="color:${T.brand2}">${escHtml(fmtYuan(grandTot))}</b>`;
         bindHover(gBox, gTip);
         bindHover(gTxt, gTip);
       }
@@ -1412,6 +1548,8 @@
 
   // ── 6. 现代环形结构图 ──
   function donut(container, opts) {
+    const T = getTheme();
+    const COLORS = getColors();
     const items = ((opts && opts.rows) || []).filter((x) => Number(x.value || 0) > 0);
     if (!items.length) return emptyState(container, opts && opts.emptyText);
     const total = items.reduce((a, b) => a + Number(b.value || 0), 0);
@@ -1440,7 +1578,7 @@
             itemWidth: 10,
             itemHeight: 10,
             icon: "circle",
-            textStyle: { fontSize: 12, color: THEME.sub },
+            textStyle: { fontSize: 12, color: T.sub },
             formatter: (name) => {
               const safeName = sanitizeRichText(name);
               const hit = items.find((x) => String(x.label) === name);
@@ -1455,16 +1593,16 @@
             left: "33%",
             top: "40%",
             textAlign: "center",
-            textStyle: { fontSize: 18, fontWeight: 800, color: THEME.ink },
-            subtextStyle: { fontSize: 11, color: THEME.mute },
+            textStyle: { fontSize: 18, fontWeight: 800, color: T.ink },
+            subtextStyle: { fontSize: 11, color: T.mute },
           },
           series: [
             {
               type: "pie",
-              radius: ["54%", "78%"],
+              radius: ["64%", "80%"],
               center: ["34%", "50%"],
               avoidLabelOverlap: true,
-              itemStyle: { borderRadius: 6, borderColor: "#ffffff", borderWidth: 2 },
+              itemStyle: { borderRadius: 5, borderColor: T.surface, borderWidth: 2.5 },
               label: { show: false },
               emphasis: { scale: true, scaleSize: 6 },
               data: items.map((it, idx) => ({
@@ -1509,6 +1647,7 @@
 
   // ── 7. 浮动损益瀑布桥（custom 精确区间绘制，跨零线与负合计严格保真） ──
   function waterfall(container, opts) {
+    const T = getTheme();
     const steps = (opts && opts.rows) || [];
     if (!steps.length) return emptyState(container, opts && opts.emptyText);
 
@@ -1550,38 +1689,38 @@
         container,
         {
           tooltip: Object.assign(baseTooltip("axis"), {
-            axisPointer: { type: "shadow", shadowStyle: { color: "rgba(30,58,138,.05)" } },
+            axisPointer: { type: "shadow", shadowStyle: { color: T.shadowPointer } },
             formatter: (params) => {
               const list = Array.isArray(params) ? params : [params];
               const idx = list[0] ? list[0].dataIndex : 0;
               const m = meta[idx];
               if (!m) return "";
-              if (m.pending) return `<b>${escHtml(m.label)}</b><br><span style="color:#8a93a3">待核（缺依据）</span>`;
+              if (m.pending) return `<b>${escHtml(m.label)}</b><br><span style="color:${T.mute}">待核（缺依据）</span>`;
               const col =
                 m.kind === 3
-                  ? THEME.mute
+                  ? T.mute
                   : m.value < 0
-                    ? THEME.red
+                    ? T.red
                     : m.kind === 0
-                      ? THEME.brand
-                      : THEME.grn;
-              return `<b>${escHtml(m.label)}</b><br><b style="color:${safeColor(col, THEME.brand)}">${escHtml(fmtYuan(m.value))}</b>`;
+                      ? T.brand2
+                      : T.grn;
+              return `<b>${escHtml(m.label)}</b><br><b style="color:${safeColor(col, T.brand2)}">${escHtml(fmtYuan(m.value))}</b>`;
             },
           }),
           grid: { left: 22, right: 20, top: 36, bottom: 38, containLabel: true },
-          xAxis: Object.assign({}, baseAxis, {
+          xAxis: Object.assign({}, baseAxis(), {
             type: "category",
             data: labels,
             axisLabel: {
-              color: THEME.sub,
+              color: T.sub,
               fontSize: 11,
               interval: 0,
               rotate: labels.length > 5 ? 20 : 0,
             },
           }),
-          yAxis: Object.assign({}, baseAxis, {
+          yAxis: Object.assign({}, baseAxis(), {
             type: "value",
-            axisLabel: { color: THEME.sub, fontSize: 11, formatter: (v) => fmtShortYuan(v) },
+            axisLabel: { color: T.sub, fontSize: 11, formatter: (v) => fmtShortYuan(v) },
           }),
           series: [
             {
@@ -1610,8 +1749,8 @@
                         type: "rect",
                         shape: { x, y: py, width: bw, height: ph, r: 4 },
                         style: {
-                          fill: "#f8fafc",
-                          stroke: "#94a3b8",
+                          fill: T.pendingBg,
+                          stroke: T.pendingStroke,
                           lineWidth: 1.2,
                           lineDash: [4, 3],
                         },
@@ -1624,7 +1763,7 @@
                           text: "待核",
                           textAlign: "center",
                           textVerticalAlign: allNonPositive ? "top" : "bottom",
-                          fill: THEME.mute,
+                          fill: T.mute,
                           font: "italic 11px sans-serif",
                         },
                       },
@@ -1650,7 +1789,7 @@
                           text: "0",
                           textAlign: "center",
                           textVerticalAlign: "bottom",
-                          fill: THEME.mute,
+                          fill: T.mute,
                           font: "500 11px sans-serif",
                         },
                       },
@@ -1665,11 +1804,11 @@
                 const fillColor =
                   kind === 0
                     ? val < 0
-                      ? THEME.red
-                      : linearGrad(0, 0, 0, 1, THEME.brand, "#3b5bdb")
+                      ? T.red
+                      : linearGrad(0, 0, 0, 1, T.barTop, T.barBot)
                     : kind > 0
-                      ? THEME.grn
-                      : THEME.red;
+                      ? T.grn
+                      : T.red;
                 const txt = kind === 0 ? fmtShortYuan(val) : (val > 0 ? "+" : "") + fmtShortYuan(val);
                 const isNeg = val < 0;
                 const labelY = isNeg ? y + h + 6 : y - 6;
@@ -1689,7 +1828,7 @@
                         text: txt,
                         textAlign: "center",
                         textVerticalAlign: isNeg ? "top" : "bottom",
-                        fill: isNeg ? THEME.red : kind === 0 ? THEME.brand : THEME.grn,
+                        fill: isNeg ? T.red : kind === 0 ? T.brand2 : T.grn,
                         font: "600 11px sans-serif",
                       },
                     },
@@ -1730,12 +1869,12 @@
 
     bars.forEach((b, idx) => {
       const x = padL + stepW * (idx + 0.5) - bw / 2;
-      const xl = svgEl("text", { x: x + bw / 2, y: h - 14, "text-anchor": "middle", "font-size": 11, fill: "#475569" }, svg);
+      const xl = svgEl("text", { x: x + bw / 2, y: h - 14, "text-anchor": "middle", "font-size": 11, fill: T.sub }, svg);
       xl.textContent = clipVisual(String(b.label), 72);
       if (b.pending) {
         const yMid = padT + ch * 0.55;
-        const rect = svgEl("rect", { x, y: yMid, width: bw, height: Math.max(16, yOf(0) - yMid), rx: 3, fill: "none", stroke: "#94a3b8", "stroke-dasharray": "4,3" }, svg);
-        const pt = svgEl("text", { x: x + bw / 2, y: yMid - 6, "text-anchor": "middle", "font-size": 11, fill: "#64748b" }, svg);
+        const rect = svgEl("rect", { x, y: yMid, width: bw, height: Math.max(16, yOf(0) - yMid), rx: 3, fill: "none", stroke: T.mute, "stroke-dasharray": "4,3" }, svg);
+        const pt = svgEl("text", { x: x + bw / 2, y: yMid - 6, "text-anchor": "middle", "font-size": 11, fill: T.mute }, svg);
         pt.textContent = "待核";
         bindHover(rect, () => `<b>${escHtml(b.label)}</b><br>待核（缺依据）`);
         return;
@@ -1743,7 +1882,7 @@
       const y1 = yOf(Math.max(b.start, b.end));
       const y2 = yOf(Math.min(b.start, b.end));
       const nv = Number(b.value || 0);
-      const color = b.total ? THEME.brand : nv === 0 ? "#94a3b8" : nv > 0 ? THEME.grn : THEME.red;
+      const color = b.total ? T.brand : nv === 0 ? T.mute : nv > 0 ? T.grn : T.red;
       const rect = svgEl("rect", { x, y: y1, width: bw, height: Math.max(2, y2 - y1), rx: 3, fill: color }, svg);
       bindHover(rect, () => `<b>${escHtml(b.label)}</b><br>${escHtml(fmtYuan(b.value))}`);
     });
@@ -1751,6 +1890,7 @@
 
   // ── 8. 履约四段对照图 ──
   function funnelCompare(container, opts) {
+    const T = getTheme();
     const items = (opts && opts.rows) || [];
     if (!items.length) return emptyState(container, opts && opts.emptyText);
     hbar(container, {
@@ -1759,7 +1899,7 @@
         value: x.value == null ? 0 : x.value,
         rawValue: x.value,
         pending: x.value == null || Boolean(x.pending),
-        color: x.value == null ? "#94a3b8" : x.color || THEME.blue,
+        color: x.value == null ? T.mute : x.color || T.blue,
       })),
       formatValue: (v, r) => (r.pending || r.rawValue == null ? "待核" : String(v)),
       axisFormat: (v) => String(v),
@@ -1768,6 +1908,7 @@
 
   // ── 9. 半圆健康度仪表盘 ──
   function gauge(container, opts) {
+    const T = getTheme();
     const rawVal = opts ? opts.value : null;
     const isPending = rawVal == null || Number.isNaN(Number(rawVal));
 
@@ -1775,7 +1916,7 @@
       const pct = isPending ? 0 : Math.max(0, Math.min(100, Number(rawVal)));
       const unit = (opts && opts.unit) != null ? opts.unit : "%";
       const label = (opts && opts.label) || (pct >= 80 ? "良好" : pct >= 60 ? "关注" : pct >= 40 ? "警戒" : "偏低");
-      const valColor = isPending ? THEME.mute : pct >= 80 ? THEME.grn : pct >= 60 ? THEME.yel : pct >= 40 ? THEME.org : THEME.red;
+      const valColor = isPending ? T.mute : pct >= 80 ? T.grn : pct >= 60 ? T.yel : pct >= 40 ? T.org : T.red;
       mountEChart(
         container,
         {
@@ -1792,10 +1933,10 @@
                 lineStyle: {
                   width: 13,
                   color: [
-                    [0.4, THEME.red],
-                    [0.6, THEME.org],
-                    [0.8, THEME.yel],
-                    [1, THEME.grn],
+                    [0.4, T.red],
+                    [0.6, T.org],
+                    [0.8, T.yel],
+                    [1, T.grn],
                   ],
                 },
               },
@@ -1803,11 +1944,11 @@
                 show: !isPending,
                 width: 4.5,
                 length: "54%",
-                itemStyle: { color: THEME.brand },
+                itemStyle: { color: T.brand2 },
               },
               axisTick: { show: false },
-              splitLine: { length: 7, lineStyle: { color: "#fff", width: 2 } },
-              axisLabel: { distance: -26, color: THEME.mute, fontSize: 10 },
+              splitLine: { length: 7, lineStyle: { color: T.surface, width: 2 } },
+              axisLabel: { distance: -26, color: T.mute, fontSize: 10 },
               detail: {
                 fontSize: 24,
                 fontWeight: 800,
@@ -1818,7 +1959,7 @@
                     ? "待核"
                     : `${pct.toFixed(opts && opts.decimals != null ? opts.decimals : 1)}${sanitizeRichText(unit)}\n{s|${sanitizeRichText(label)}}`,
                 rich: {
-                  s: { fontSize: 12, color: THEME.sub, fontWeight: 500, padding: [4, 0, 0, 0] },
+                  s: { fontSize: 12, color: T.sub, fontWeight: 500, padding: [4, 0, 0, 0] },
                 },
               },
               data: [{ value: pct }],
@@ -1833,22 +1974,23 @@
     // SVG 降级路径
     const w = 260, h = 150, cx = 130, cy = 120, rad = 84;
     const svg = mountSvg(container, w, h);
-    svgEl("path", { d: `M${cx - rad},${cy} A${rad},${rad} 0 0,1 ${cx + rad},${cy}`, fill: "none", stroke: "#e2e8f0", "stroke-width": 16, "stroke-linecap": "round" }, svg);
+    svgEl("path", { d: `M${cx - rad},${cy} A${rad},${rad} 0 0,1 ${cx + rad},${cy}`, fill: "none", stroke: T.line, "stroke-width": 16, "stroke-linecap": "round" }, svg);
     if (isPending) {
-      const t = svgEl("text", { x: cx, y: cy - 10, "text-anchor": "middle", "font-size": 20, "font-weight": 700, fill: "#64748b" }, svg);
+      const t = svgEl("text", { x: cx, y: cy - 10, "text-anchor": "middle", "font-size": 20, "font-weight": 700, fill: T.mute }, svg);
       t.textContent = "待核";
       return;
     }
     const pct = Math.max(0, Math.min(100, Number(rawVal)));
     const endA = Math.PI - (pct / 100) * Math.PI;
     const ex = cx + rad * Math.cos(endA), ey = cy - rad * Math.sin(endA);
-    svgEl("path", { d: `M${cx - rad},${cy} A${rad},${rad} 0 0,1 ${ex},${ey}`, fill: "none", stroke: pct >= 70 ? THEME.grn : pct >= 40 ? THEME.org : THEME.red, "stroke-width": 16, "stroke-linecap": "round" }, svg);
-    const t = svgEl("text", { x: cx, y: cy - 10, "text-anchor": "middle", "font-size": 22, "font-weight": 700, fill: "#1e293b" }, svg);
+    svgEl("path", { d: `M${cx - rad},${cy} A${rad},${rad} 0 0,1 ${ex},${ey}`, fill: "none", stroke: pct >= 70 ? T.grn : pct >= 40 ? T.org : T.red, "stroke-width": 16, "stroke-linecap": "round" }, svg);
+    const t = svgEl("text", { x: cx, y: cy - 10, "text-anchor": "middle", "font-size": 22, "font-weight": 700, fill: T.ink }, svg);
     t.textContent = pct.toFixed(1) + "%";
   }
 
   // ── 10. 资金 / 销售流向桑基图（仅 ECharts 模式，零外链） ──
   function sankey(container, opts) {
+    const T = getTheme();
     const nodes = (opts && opts.nodes) || [];
     const links = ((opts && opts.links) || []).filter((l) => Number(l.value || 0) > 0);
     if (!nodes.length || !links.length) return emptyState(container, opts && opts.emptyText);
@@ -1869,12 +2011,12 @@
     }
 
     const nodeColorMap = {
-      "退前毛销售": THEME.brand,
-      "期间净销售": THEME.blue,
-      "已核销售成本": "#3b82f6",
-      "已核毛利一": THEME.grn,
-      "销退冲减": THEME.red,
-      "缺成本待核销售": "#94a3b8",
+      "退前毛销售": T.brand,
+      "期间净销售": T.blue,
+      "已核销售成本": T.sky,
+      "已核毛利一": T.grn,
+      "销退冲减": T.red,
+      "缺成本待核销售": T.mute,
     };
     const coloredNodes = activeNodes.map((n) =>
       nodeColorMap[n.name]
@@ -1888,10 +2030,10 @@
         tooltip: Object.assign(baseTooltip("item"), {
           formatter: (p) => {
             if (p.dataType === "edge") {
-              return `<b>${escHtml(p.data.source)} → ${escHtml(p.data.target)}</b><br><b style="color:#1e3a8a">${escHtml(fmtYuan(p.data.value))}</b>`;
+              return `<b>${escHtml(p.data.source)} → ${escHtml(p.data.target)}</b><br><b style="color:${T.brand2}">${escHtml(fmtYuan(p.data.value))}</b>`;
             }
             const tv = nodeTotals[p.name];
-            return `<b>${escHtml(p.name)}</b>` + (tv != null ? `<br><b style="color:#1e3a8a">${escHtml(fmtYuan(tv))}</b>` : "");
+            return `<b>${escHtml(p.name)}</b>` + (tv != null ? `<br><b style="color:${T.brand2}">${escHtml(fmtYuan(tv))}</b>` : "");
           },
         }),
         series: [
@@ -1908,9 +2050,9 @@
             emphasis: { focus: "adjacency" },
             data: coloredNodes,
             links,
-            lineStyle: { color: "gradient", curveness: 0.45, opacity: 0.36 },
+            lineStyle: { color: "gradient", curveness: 0.45, opacity: isDark() ? 0.44 : 0.36 },
             label: {
-              color: THEME.ink,
+              color: T.ink,
               fontSize: 11.5,
               fontWeight: 600,
               formatter: (p) => {
@@ -1920,10 +2062,10 @@
               },
             },
             levels: [
-              { depth: 0, itemStyle: { color: THEME.brand } },
-              { depth: 1, itemStyle: { color: THEME.blue } },
-              { depth: 2, itemStyle: { color: THEME.grn } },
-              { depth: 3, itemStyle: { color: THEME.org } },
+              { depth: 0, itemStyle: { color: T.brand } },
+              { depth: 1, itemStyle: { color: T.blue } },
+              { depth: 2, itemStyle: { color: T.grn } },
+              { depth: 3, itemStyle: { color: T.org } },
             ],
           },
         ],
@@ -1934,6 +2076,7 @@
 
   // ── 11. 多维能力雷达图（仅 ECharts 模式） ──
   function radar(container, opts) {
+    const T = getTheme();
     const indicators = (opts && opts.indicators) || [];
     const values = (opts && opts.values) || [];
     if (!indicators.length || !values.length) return emptyState(container, opts && opts.emptyText);
@@ -1943,18 +2086,18 @@
       {
         value: values,
         name: (opts && opts.name) || "当前表现",
-        areaStyle: { color: "rgba(59, 91, 219, 0.22)" },
-        lineStyle: { color: THEME.brand2, width: 2 },
-        itemStyle: { color: THEME.brand2 },
-        label: { show: true, fontSize: 10, color: THEME.ink },
+        areaStyle: { color: isDark() ? "rgba(99, 102, 241, 0.28)" : "rgba(79, 70, 229, 0.18)" },
+        lineStyle: { color: T.brand2, width: 2 },
+        itemStyle: { color: T.brand2 },
+        label: { show: true, fontSize: 10, color: T.ink },
       },
     ];
     if (opts && opts.reference != null) {
       seriesData.push({
         value: indicators.map(() => Number(opts.reference)),
         name: (opts && opts.referenceName) || "健康线",
-        lineStyle: { color: THEME.grn, type: "dashed", width: 1.4 },
-        itemStyle: { color: THEME.grn },
+        lineStyle: { color: T.grn, type: "dashed", width: 1.4 },
+        itemStyle: { color: T.grn },
         symbol: "none",
       });
     }
@@ -1975,10 +2118,10 @@
           indicator: indicators,
           radius: "64%",
           center: ["50%", "54%"],
-          axisName: { color: THEME.sub, fontSize: 11 },
-          splitArea: { areaStyle: { color: ["#fbfcfe", "#f4f6fb"] } },
-          splitLine: { lineStyle: { color: THEME.line } },
-          axisLine: { lineStyle: { color: THEME.line } },
+          axisName: { color: T.sub, fontSize: 11 },
+          splitArea: { areaStyle: { color: T.radarArea } },
+          splitLine: { lineStyle: { color: T.line } },
+          axisLine: { lineStyle: { color: T.line } },
         },
         series: [{ type: "radar", data: seriesData }],
       },
@@ -1993,6 +2136,9 @@
     fmtYuan,
     fmtShortYuan,
     fmtWan,
+    fmtCompactMoney,
+    isDark,
+    resizeAll,
     disposeAll,
     disposeInside,
     hbar,

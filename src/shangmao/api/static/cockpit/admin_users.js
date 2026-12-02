@@ -226,7 +226,7 @@
             <ul class="wb-steps">${tipsHtml}</ul>
           </div>
         `;
-      } else {
+      } else if (activeSubTab === "logs") {
         const logRows = logsCache
           .map((lg) => {
             const evLabel = EVENT_LABELS[lg.event_type] || lg.event_type;

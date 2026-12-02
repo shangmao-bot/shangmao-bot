@@ -23,7 +23,7 @@ pytestmark = pytest.mark.unit
 def _sample_brief(audience: str = "executive") -> GroupBriefContent:
     if audience == "sales_team":
         return GroupBriefContent(
-            title="经销商AI参谋 业务动销晚报（2026-06-15）",
+            title="啄客AI 业务动销晚报（2026-06-15）",
             report_kind="evening",
             report_date="2026-06-15",
             audience_level="sales_team",
@@ -37,7 +37,7 @@ def _sample_brief(audience: str = "executive") -> GroupBriefContent:
             structured_metrics={"order_count": 12, "today_gross_sales_cents": 1500000},
         )
     return GroupBriefContent(
-        title="经销商AI参谋 经营管理早报（2026-06-15）",
+        title="啄客AI 经营管理早报（2026-06-15）",
         report_kind="morning",
         report_date="2026-06-15",
         audience_level="executive",
@@ -119,7 +119,7 @@ def test_three_platform_card_rendering_and_signing() -> None:
     # 1. 企微 Markdown
     wc_body, wc_q = render_webhook_payload("wecom_webhook", brief, now_ts=1700000000.0)
     assert wc_body["msgtype"] == "markdown"
-    assert "经销商AI参谋 经营管理早报" in wc_body["markdown"]["content"]
+    assert "啄客AI 经营管理早报" in wc_body["markdown"]["content"]
     assert "https://bot.example.com/m" in wc_body["markdown"]["content"]
     assert wc_q == {}
 

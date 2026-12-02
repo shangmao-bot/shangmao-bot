@@ -113,7 +113,7 @@ def create_app(
     env_mode = (os.getenv("SMB_ENVIRONMENT") or "local").strip().lower()
     enable_openapi = os.getenv("SMB_ENABLE_OPENAPI") == "1" and env_mode != "prod"
     app = FastAPI(
-        title="经销商AI参谋",
+        title="啄客AI",
         docs_url=None,
         redoc_url=None,
         openapi_url="/openapi.json" if enable_openapi else None,
@@ -322,7 +322,7 @@ def create_app(
         else:
             hero_banner = (
                 '<section class="smb-home-hero" aria-label="工作台快速入口">'
-                "<div><strong>经销商AI参谋 · 经营决策与数据工作台</strong>"
+                "<div><strong>啄客AI · 经销商生意洞察管家</strong>"
                 "<p>登录后默认直达经营全貌驾驶舱，手机访问自动切换单手竖屏手机版。</p></div>"
                 '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
                 '<a class="smb-home-cta" href="/login">登录进入经营全貌 →</a>'
@@ -350,7 +350,7 @@ def create_app(
 
     @app.get("/favicon.ico", include_in_schema=False)
     def favicon() -> Response:
-        logo_path = static / "brand" / "logo-mark.svg"
+        logo_path = static / "brand" / "logo-favicon.svg"
         svg = logo_path.read_text(encoding="utf-8")
         return Response(content=svg, media_type="image/svg+xml")
 

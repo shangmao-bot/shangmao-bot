@@ -144,7 +144,7 @@ python3 extract_readonly/verify_authorized_views.py --space 4 --vendor qince --a
 
 将以下整段话复制给本机 WorkBuddy（替换【】内信息即可）：
 
-> 请阅读项目里的 `经销商AI参谋_项目说明与AI自动部署指南.md`、`START_HERE.md`、`docs/connectors-guide.md` 和 `docs/vendor-onboarding.md`。我们是一家商贸经销商，现在需要在本机接入【舟谱云管家 / 勤策 SFA / 拉卡拉云掌柜与云收银】的数据到经销商AI参谋，账套名称是【账套/企业名称】，本机租户代号用【my-tenant】，导出文件目录在【导出目录路径】。
+> 请阅读项目里的 `啄客AI_项目说明与AI自动部署指南.md`、`START_HERE.md`、`docs/connectors-guide.md` 和 `docs/vendor-onboarding.md`。我们是一家商贸经销商，现在需要在本机接入【舟谱云管家 / 勤策 SFA / 拉卡拉云掌柜与云收银】的数据到啄客AI，账套名称是【账套/企业名称】，本机租户代号用【my-tenant】，导出文件目录在【导出目录路径】。
 > 请你按以下要求直接工作，不要自己重写临时适配脚本：
 > 1. **先盘点目录并对齐业务链**：先运行 `smb connectors inventory <连接器> --dir <目录> --tenant <租户>` 盘点现有导出文件；告诉我这批现有报表能证明哪些业务事实（订货、实际发货、已确认销售、退款后净销还是可售库存）。列出本账套的来源菜单、实际读取的工作表（含是否跳过封面）、期间和筛选、单头或商品行粒度、单号和结算号、单位、日期及生效状态。即便我目前只有库存查询、发货单、月报或云收银库存/出库单表，也告诉我现在能看什么、还缺什么、补导出该点系统哪张表。
 > 2. **用正常单 + 例外单先核后配**：用一张正常单和一张相关例外单让我或财务核实；销售涉及售后时，再核一张退单及缺售后的日期。经我确认后，再执行 `smb connectors configure <连接器> --account "<账套名>" --verify-unit "<依据>" --period-rule "<日期口径>" --status-rule "<状态口径>"` 完成实例配置，不要改动源码模板。

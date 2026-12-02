@@ -59,7 +59,7 @@ def prompt_password_native_or_terminal(prompt: str = "请输入本机源系统�
         return getpass.getpass(prompt)
     if sys.platform == "darwin" and shutil.which("osascript"):
         script = (
-            'display dialog "经销商AI参谋 本机连接器只读登录（密码仅在内存换取令牌，不会落盘）" '
+            'display dialog "啄客AI 本机连接器只读登录（密码仅在内存换取令牌，不会落盘）" '
             'default answer "" with hidden answer'
         )
         proc = subprocess.run(

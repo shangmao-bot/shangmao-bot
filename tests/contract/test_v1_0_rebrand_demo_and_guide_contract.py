@@ -1,4 +1,4 @@
-"""经销商AI参谋 v1.0.0 契约测试：品牌升级、智谋罗盘矢量 Logo、去公司名全功能演示版与双读者手册。"""
+"""啄客AI v1.0 契约测试：品牌升级、参谋鸟矢量 Logo、去公司名全功能演示版与双读者手册。"""
 
 from __future__ import annotations
 
@@ -18,11 +18,13 @@ pytestmark = pytest.mark.contract
 
 
 def test_v1_brand_logo_and_dual_reader_guide_surface() -> None:
-    """校验 v1.0.0 品牌名、智谋罗盘矢量 Logo、全前端去旧名及双读者部署手册完整无占位符。"""
-    assert shangmao.__version__ == "1.0.2"
-    assert shangmao.BRAND_NAME == "经销商AI参谋"
+    """校验啄客AI品牌名、参谋鸟矢量 Logo、全前端去旧名及双读者部署手册完整无占位符。"""
+    assert shangmao.__version__ == "1.1.0"
+    assert shangmao.BRAND_NAME == "啄客AI"
+    assert shangmao.BRAND_SLOGAN == "经销商生意洞察管家"
+    assert shangmao.BRAND_ENDORSEMENT == "新经销旗下AI产品"
 
-    guide = REPO_ROOT / "经销商AI参谋_项目说明与AI自动部署指南.md"
+    guide = REPO_ROOT / "啄客AI_项目说明与AI自动部署指南.md"
     assert guide.is_file()
     guide_txt = guide.read_text(encoding="utf-8")
     assert "第一部分：给经销商老板" in guide_txt
@@ -43,7 +45,9 @@ def test_v1_brand_logo_and_dual_reader_guide_surface() -> None:
 
     for asset in (
         "src/shangmao/api/static/brand/logo-mark.svg",
+        "src/shangmao/api/static/brand/logo-favicon.svg",
         "docs/assets/logo-mark.svg",
+        "docs/assets/logo-favicon.svg",
         "docs/assets/logo-banner.svg",
     ):
         svg_txt = (REPO_ROOT / asset).read_text(encoding="utf-8")
@@ -51,7 +55,11 @@ def test_v1_brand_logo_and_dual_reader_guide_surface() -> None:
 
     app = create_app()
     with TestClient(app) as client:
-        for path in ("/favicon.ico", "/static/brand/logo-mark.svg"):
+        for path in (
+            "/favicon.ico",
+            "/static/brand/logo-mark.svg",
+            "/static/brand/logo-favicon.svg",
+        ):
             resp = client.get(path)
             assert resp.status_code == 200, path
             assert "image/svg+xml" in resp.headers.get("content-type", "")
@@ -60,8 +68,10 @@ def test_v1_brand_logo_and_dual_reader_guide_surface() -> None:
         for page in ("/login", "/setup", "/qr-login", "/cockpit?demo=1", "/m?demo=1", "/v2?demo=1"):
             resp = client.get(page)
             assert resp.status_code == 200, page
-            assert "经销商AI参谋" in resp.text, page
+            assert "啄客AI" in resp.text, page
             assert "商贸Bot" not in resp.text, page
+            assert "经销商AI参谋" not in resp.text, page
+            assert "/static/brand/logo-favicon.svg" in resp.text, page
             assert "/static/brand/logo-mark.svg" in resp.text, page
 
 

@@ -35,7 +35,7 @@ def find_alembic_paths() -> tuple[Path, Path]:
             return ini_path, mig_dir
     raise FileNotFoundError(
         "未找到 alembic.ini 与 migrations/ 目录；"
-        "请在经销商AI参谋仓库内执行或设置 SHANGMAO_REPO_ROOT"
+        "请在啄客AI仓库内执行或设置 SHANGMAO_REPO_ROOT"
     )
 
 

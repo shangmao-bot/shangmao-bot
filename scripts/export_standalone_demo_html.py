@@ -1,10 +1,11 @@
-"""导出 100% 离线零依赖单文件全功能交互演示 HTML（经销商AI参谋 v1.0）。
+"""导出 100% 离线零依赖单文件全功能交互演示 HTML（啄客AI UI 2.0）。
 
 原理：
 1. 在内存中启动真实的 FastAPI 应用连接合成演示租户（smb-synthetic-demo）；
 2. 完整抓取 10 大经营驾驶舱视角、统一经营预警雷达、经营波动归因、可点击中文原单电子小票、
-   以及 V2 今日要办 / L1 三因子毛利瀑布 / 价格倒挂 / 资金安全带的真实 JSON 响应；
-3. 内联离线 ECharts、智谋罗盘矢量 SVG、完整前端样式与脚本，加上纯内存 fetch 适配层，
+   多时间窗口（默认有数月 / 近30天 / 近90天 / 全部区间）以及 V2 今日要办 / L1 三因子毛利瀑布 /
+   价格倒挂 / 资金安全带的真实确定性 SQL JSON 响应；
+3. 内联离线 ECharts、啄客AI 参谋鸟矢量 SVG、UI 2.0 深浅双主题样式与脚本，加上纯内存 fetch 适配层，
    输出单个 HTML 文件：Windows / macOS 双击即开，零服务器、零本机 IP、零外网 CDN、零真实公司名。
 """
 
@@ -15,6 +16,7 @@ import base64
 import json
 import os
 import re
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
@@ -57,10 +59,11 @@ def _safe_json_for_script(obj: Any) -> str:
     return raw.replace("</", r"<\/").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
 
 
-_SHIM_TEMPLATE = """/* 经销商AI参谋 v1.0 离线单文件交互演示适配层（零服务器、零本机IP、零外链） */
+_SHIM_TEMPLATE = """/* 啄客AI UI 2.0 离线单文件交互演示适配层（零服务器、零本机IP、零外链） */
 (function (global) {
   "use strict";
   const OFFLINE_API = __SNAPSHOTS_JSON__;
+  const OFFLINE_PERIODS = __PERIODS_JSON__;
   const OFFLINE_RECEIPTS = __RECEIPTS_JSON__;
   const OFFLINE_V2 = __V2_JSON__;
   const LOGO_URI = __LOGO_JSON__;
@@ -86,12 +89,35 @@ _SHIM_TEMPLATE = """/* 经销商AI参谋 v1.0 离线单文件交互演示适配�
     });
   }
 
-  function handleAlertAction(bodyObj) {
-    const al = OFFLINE_API["/api/workbench/alerts"];
-    if (!al) return jsonResp({ ok: true });
-    const key = String(bodyObj.alert_key || "");
-    const action = String(bodyObj.action || "");
-    const note = String(bodyObj.note || "");
+  function resolvePeriodBucket(qs) {
+    const preset = qs.get("preset") || "";
+    if (preset === "30d" && OFFLINE_PERIODS["30d"]) return "30d";
+    const ps = qs.get("period_start") || "";
+    const pe = qs.get("period_end") || "";
+    if (ps && pe) {
+      const meta = OFFLINE_PERIODS.__meta || {};
+      if (
+        meta.all_start &&
+        ps === meta.all_start &&
+        pe === meta.all_end &&
+        OFFLINE_PERIODS.all
+      ) {
+        return "all";
+      }
+      if (
+        meta.p90_start &&
+        ps === meta.p90_start &&
+        pe === meta.p90_end &&
+        OFFLINE_PERIODS["90d"]
+      ) {
+        return "90d";
+      }
+    }
+    return "default";
+  }
+
+  function applyAlertActionToPayload(al, key, action, assignee, note) {
+    if (!al) return null;
     const active = al.active_alerts || [];
     const handled = al.handled_alerts || [];
     const findIn = function (arr) {
@@ -103,20 +129,34 @@ _SHIM_TEMPLATE = """/* 经销商AI参谋 v1.0 离线单文件交互演示适配�
         const item = handled.splice(idx, 1)[0];
         item.action_status = null;
         item.action_note = "";
+        item.disposition = null;
         active.unshift(item);
       }
     } else if (action === "follow_up") {
       const idx = findIn(active);
       if (idx >= 0) {
+        const noteTxt = note || "已指派负责人跟进核实（离线演示交互态）";
         active[idx].action_status = "follow_up";
-        active[idx].action_note = note || "已指派负责人跟进（离线演示交互态）";
+        active[idx].action_note = noteTxt;
+        active[idx].disposition = {
+          action: "follow_up",
+          assignee: assignee || active[idx].owner_hint || "责任主管",
+          note: noteTxt,
+          updated_by: "演示体验",
+        };
       }
     } else {
       const idx = findIn(active);
       if (idx >= 0) {
         const item = active.splice(idx, 1)[0];
+        const noteTxt = note || (action === "resolved" ? "已确认处理完毕" : "已忽略 30 天");
         item.action_status = action;
-        item.action_note = note || (action === "resolved" ? "已确认处理完毕" : "已归档");
+        item.action_note = noteTxt;
+        item.disposition = {
+          action: action,
+          note: noteTxt,
+          updated_by: "演示体验",
+        };
         handled.unshift(item);
       }
     }
@@ -126,14 +166,31 @@ _SHIM_TEMPLATE = """/* 经销商AI参谋 v1.0 离线单文件交互演示适配�
       return x.severity === "critical";
     }).length;
     sum.follow_up_count = active.filter(function (x) {
-      return x.action_status === "follow_up";
+      return (
+        x.action_status === "follow_up" ||
+        (x.disposition && x.disposition.action === "follow_up")
+      );
     }).length;
     sum.handled_count = handled.length;
     sum.total_impact_cents = active.reduce(function (acc, x) {
       return acc + Number(x.impact_cents || 0);
     }, 0);
     al.summary = sum;
-    return jsonResp({ ok: true, alert_key: key, action: action, summary: sum });
+    return sum;
+  }
+
+  function handleAlertAction(bodyObj) {
+    const key = String(bodyObj.alert_key || "");
+    const action = String(bodyObj.action || "");
+    const assignee = String(bodyObj.assignee || "");
+    const note = String(bodyObj.note || "");
+    const baseAl = OFFLINE_API["/api/workbench/alerts"];
+    const sum = applyAlertActionToPayload(baseAl, key, action, assignee, note);
+    ["30d", "90d", "all"].forEach(function (bk) {
+      const pAl = OFFLINE_PERIODS[bk] && OFFLINE_PERIODS[bk]["/api/workbench/alerts"];
+      if (pAl) applyAlertActionToPayload(pAl, key, action, assignee, note);
+    });
+    return jsonResp({ ok: true, alert_key: key, action: action, summary: sum || {} });
   }
 
   global.fetch = function (input, init) {
@@ -154,6 +211,10 @@ _SHIM_TEMPLATE = """/* 经销商AI参谋 v1.0 离线单文件交互演示适配�
       let bodyObj = {};
       try { bodyObj = JSON.parse((init && init.body) || "{}"); } catch (_e) {}
       return handleAlertAction(bodyObj);
+    }
+
+    if (path === "/api/v2/today-actions") {
+      return jsonResp(OFFLINE_V2.today_actions || { items: [] });
     }
 
     if (path === "/api/workbench/detail-link") {
@@ -181,6 +242,12 @@ _SHIM_TEMPLATE = """/* 经销商AI参谋 v1.0 离线单文件交互演示适配�
       return jsonResp(OFFLINE_API["/api/workbench/attribution"] || {});
     }
 
+    const bucket = resolvePeriodBucket(qs);
+    const pMap = bucket !== "default" ? OFFLINE_PERIODS[bucket] : null;
+    if (pMap && Object.prototype.hasOwnProperty.call(pMap, path)) {
+      return jsonResp(pMap[path]);
+    }
+
     if (Object.prototype.hasOwnProperty.call(OFFLINE_API, path)) {
       return jsonResp(OFFLINE_API[path]);
     }
@@ -195,6 +262,13 @@ _SHIM_TEMPLATE = """/* 经销商AI参谋 v1.0 离线单文件交互演示适配�
       minimumFractionDigits: 2,
       maximumFractionDigits: 2,
     });
+  }
+
+  function fmtW(cents) {
+    if (cents == null || Number.isNaN(Number(cents))) return "待核";
+    const num = Number(cents) / 100;
+    if (Math.abs(num) >= 10000) return (num / 10000).toFixed(2) + "万";
+    return fmtY(cents);
   }
 
   function esc(v) {
@@ -231,59 +305,71 @@ _SHIM_TEMPLATE = """/* 经销商AI参谋 v1.0 离线单文件交互演示适配�
     const cardsHtml = items.map(function (it) {
       const vl = vLevelZh[it.verification_level] || "待核验";
       const ttl = esc(it.card_id || "") + " · " + esc(it.title || it.signal_title || "经营待办");
-      return '<div class="card" style="margin-bottom:10px;border-left:4px solid #d9363e">'
+      return '<div class="card" style="margin-bottom:10px;border-left:4px solid var(--red)">'
         + '<div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">'
         + '<b>' + ttl + '</b>'
         + '<span class="pill p-r">' + esc(vl) + '</span></div>'
-        + '<p style="margin:6px 0;color:#475569;font-size:13px">'
+        + '<p style="margin:6px 0;color:var(--sub);font-size:13px">'
         + esc(it.detail || it.signal_detail || "") + '</p>'
         + '<div class="sub">截止日期：' + esc(it.due_date || "—")
-        + ' ｜ 核算影响：' + fmtY(it.amount_cents) + '</div></div>';
+        + ' ｜ 核算影响：<b title="' + esc(fmtY(it.amount_cents)) + '">'
+        + esc(fmtW(it.amount_cents)) + '</b></div></div>';
     }).join("") || '<p class="sub">暂无待办</p>';
+
+    function miniKpi(tone, titleTxt, valCents, valCls) {
+      return '<div class="kpi ' + tone + '">'
+        + '<div class="kpi-top"><div class="lbl"><span class="kpi-dot"></span>'
+        + esc(titleTxt) + '</div></div>'
+        + '<div class="val ' + (valCls || "") + '" title="' + esc(fmtY(valCents)) + '">'
+        + esc(fmtW(valCents)) + '</div></div>';
+    }
 
     return '<div class="verdict grn"><div class="verdict-body">'
       + '<div class="lb">V2 业财闭环离线预览</div>'
       + '<div class="tx">以下为同一套去公司名演示库实时核算出的'
-      + '今日要办、L1 三因子毛利瀑布与风险体检快照。</div></div></div>'
+      + '今日要办、三因子毛利瀑布与风险体检快照。</div></div></div>'
       + '<h4 style="margin:14px 0 8px">1. 老板今日要办（' + items.length + ' 项待决策）</h4>'
       + cardsHtml
-      + '<h4 style="margin:16px 0 8px">2. L1 三因子毛利瀑布（2026-08 对比 2026-09）</h4>'
+      + '<h4 style="margin:16px 0 8px">2. 三因子毛利瀑布（2026-08 对比 2026-09）</h4>'
       + '<div class="grid g2" style="margin-bottom:10px">'
-      + '<div class="kpi b"><div class="lbl">基期毛利（8月）</div>'
-      + '<div class="val">' + fmtY(wf.baseline_gross_margin_cents) + '</div></div>'
-      + '<div class="kpi b"><div class="lbl">本期毛利（9月）</div>'
-      + '<div class="val">' + fmtY(wf.current_gross_margin_cents) + '</div></div>'
-      + '<div class="kpi g"><div class="lbl">销量规模因子</div>'
-      + '<div class="val">' + fmtY(wf.scale_effect_cents) + '</div></div>'
-      + '<div class="kpi r"><div class="lbl">毛利率变动因子</div>'
-      + '<div class="val">' + fmtY(wf.margin_rate_effect_cents) + '</div></div>'
+      + miniKpi("b", "基期毛利（8月）", wf.baseline_gross_margin_cents, "")
+      + miniKpi("b", "本期毛利（9月）", wf.current_gross_margin_cents, "")
+      + miniKpi("g", "销量规模因子", wf.scale_effect_cents, "pos")
+      + miniKpi("r", "毛利率变动因子", wf.margin_rate_effect_cents, "neg")
       + '</div>'
       + '<h4 style="margin:16px 0 8px">3. 价格倒挂与临期资金体检</h4>'
-      + '<div class="card"><p style="line-height:1.8;font-size:13px">'
+      + '<div class="card"><p style="line-height:1.85;font-size:13px;color:var(--ink)">'
       + '• <b>9 月价格倒挂扫描</b>：检出 <b>' + esc(inv.l1_inverted_count || 0)
-      + '</b> 条成交价低于进价的订单行，累计直接倒挂亏损 <b>'
-      + fmtY(inv.l1_total_loss_cents) + '</b>。<br>'
+      + '</b> 条成交价低于进价的订单行，累计直接倒挂亏损 <b class="neg">'
+      + esc(fmtY(inv.l1_total_loss_cents)) + '</b>。<br>'
       + '• <b>短保临期库存</b>：在库临期批次 <b>'
       + esc((exp.sellable_near_expiry || []).length)
-      + '</b> 批，涉及账面成本 <b>' + fmtY(exp.total_known_book_cost_cents) + '</b>。<br>'
+      + '</b> 批，涉及账面成本 <b>' + esc(fmtW(exp.total_known_book_cost_cents)) + '</b>。<br>'
       + '• <b>6 项资金安全带体检</b>：共触发 <b>' + esc(sf.total_alerts || 0)
       + '</b> 条风险检查记录（高危 ' + esc(sf.critical_count || 0) + ' 条）。'
       + '</p></div>';
   }
 
   function renderInstallTipHtml() {
-    return '<div class="card" style="line-height:1.8;font-size:13.5px">'
-      + '<h4 style="margin-bottom:8px">把「经销商AI参谋」装到你自己的电脑并接入自家 ERP</h4>'
-      + '<p>当前打开的是<b>零依赖离线演示 HTML</b>'
-      + '（不含任何真实公司数据，不连接任何本机或外网服务器）。</p>'
-      + '<p style="margin-top:8px">如需接入自己公司的舟谱 / 拉卡拉 / 勤策 / 管家婆 / '
-      + '金蝶导表、启用多员工分权与手机扫码：</p>'
-      + '<ol style="padding-left:20px;margin-top:6px">'
-      + '<li>保持本文件夹内的 <code>经销商AI参谋_项目说明与AI自动部署指南.md</code> 完整；</li>'
+    return '<div class="verdict"><div class="verdict-body">'
+      + '<div class="lb">离线零依赖独立演示版 · UI 2.0</div>'
+      + '<div class="tx">当前打开的是纯离线单文件演示版（零公司名、零外网 CDN、无需服务器），'
+      + '全部 11 个视角、多时间窗口、深浅双主题、预警处置与中文电子小票均可自由体验。</div>'
+      + '</div></div>'
+      + '<div class="card" style="line-height:1.85;font-size:13px">'
+      + '<h4 style="margin-bottom:8px;color:var(--brand2)">如何安装到自己电脑并接入自家 ERP</h4>'
+      + '<p>如需接入自己公司的舟谱 / 拉卡拉 / 勤策 / 管家婆 / 金蝶导表，'
+      + '启用数据库行级权限多员工分权与手机扫码：</p>'
+      + '<ol style="padding-left:20px;margin-top:8px">'
+      + '<li>保持本文件夹内的 <code>啄客AI_项目说明与AI自动部署指南.md</code> 完整；</li>'
       + '<li>把本文件夹放到你的 Windows 或 Mac 电脑任意位置（把 ERP 导表也放进去）；</li>'
       + '<li>用 WorkBuddy / Cursor / Claude Code / Codex 打开本文件夹，'
-      + '让 AI 阅读该说明即可全自动拉取官方代码并启动。</li>'
-      + '</ol></div>';
+      + '让 AI 阅读该说明即可全自动拉取官方代码、初始化数据库并启动。</li>'
+      + '</ol>'
+      + '<div class="rc-note-box" style="margin-top:12px"><b>权限说明：</b>'
+      + '离线演示左下角可切换「老板 / 运营 / 财务 / 仓配」岗位焦点体验；'
+      + '正式部署后，员工分权与进价屏蔽由底层 PostgreSQL 行级安全（FORCE RLS）强制执行。'
+      + '</div></div>';
   }
 
   document.addEventListener("DOMContentLoaded", function () {
@@ -291,14 +377,18 @@ _SHIM_TEMPLATE = """/* 经销商AI参谋 v1.0 离线单文件交互演示适配�
       document.querySelectorAll('img[src="/static/brand/logo-mark.svg"]').forEach(function (img) {
         img.src = LOGO_URI;
       });
-      const idEl = document.getElementById("hd-identity");
-      if (idEl && idEl.textContent && idEl.textContent.includes("demo-viewer")) {
-        idEl.textContent = "脱敏演示视图（老板视角 · 零真实企业信息）";
-      }
     };
     syncStaticUi();
     const obs = new MutationObserver(syncStaticUi);
     obs.observe(document.body, { childList: true, subtree: true });
+
+    const demoBtn = document.getElementById("btn-tb-demo");
+    if (demoBtn) {
+      demoBtn.classList.remove("hidden");
+      demoBtn.addEventListener("click", function () {
+        openOfflineDrawer("离线演示说明 · 本机部署与接入自家 ERP", renderInstallTipHtml());
+      });
+    }
 
     document.addEventListener("click", function (ev) {
       const sel = "a[href], button#btn-mobile-qr";
@@ -315,12 +405,13 @@ _SHIM_TEMPLATE = """/* 经销商AI参谋 v1.0 离线单文件交互演示适配�
       if (href.includes("/v2")) {
         ev.preventDefault();
         ev.stopImmediatePropagation();
-        openOfflineDrawer("✅ 今日要办与业财核验（V2 离线演示）", renderV2SummaryHtml());
+        openOfflineDrawer("今日要办与业财核验（V2 离线演示）", renderV2SummaryHtml());
       } else if (
         href.includes("/m") ||
         href === "/" ||
         href.startsWith("/?") ||
-        href.includes("/login")
+        href.includes("/login") ||
+        href.includes("/radar")
       ) {
         ev.preventDefault();
         ev.stopImmediatePropagation();
@@ -339,20 +430,27 @@ _SHIM_TEMPLATE = """/* 经销商AI参谋 v1.0 离线单文件交互演示适配�
 def _build_offline_shim_js(
     *,
     api_snapshots: dict[str, Any],
+    period_snapshots: dict[str, Any],
     receipts: dict[str, Any],
     v2_bundle: dict[str, Any],
     logo_data_uri: str,
 ) -> str:
     return (
         _SHIM_TEMPLATE.replace("__SNAPSHOTS_JSON__", _safe_json_for_script(api_snapshots))
+        .replace("__PERIODS_JSON__", _safe_json_for_script(period_snapshots))
         .replace("__RECEIPTS_JSON__", _safe_json_for_script(receipts))
         .replace("__V2_JSON__", _safe_json_for_script(v2_bundle))
         .replace("__LOGO_JSON__", json.dumps(logo_data_uri))
     )
 
 
+def _enable_offline_alert_actions(payload: dict[str, Any]) -> None:
+    if isinstance(payload, dict) and "active_alerts" in payload:
+        payload["can_action"] = True
+
+
 def export_standalone_demo_html(output_path: Path) -> dict[str, Any]:
-    """从当前演示库抓取全量真实数据并生成单文件离线交互演示 HTML。"""
+    """从当前演示库抓取全量真实数据并生成单文件离线交互演示 HTML（UI 2.0）。"""
     os.environ["SMB_DEMO_MODE"] = "1"
     os.environ.setdefault("SMB_LINK_SECRET", "standalone-demo-export-secret-0123456789")
 
@@ -361,6 +459,7 @@ def export_standalone_demo_html(output_path: Path) -> dict[str, Any]:
 
     app = create_app()
     api_snapshots: dict[str, Any] = {}
+    period_snapshots: dict[str, Any] = {}
     doc_refs: set[str] = {"sales_order:DEMO-001"}
 
     cockpit_endpoints = [
@@ -382,6 +481,19 @@ def export_standalone_demo_html(output_path: Path) -> dict[str, Any]:
         "/api/workbench/attribution",
     ]
 
+    period_aware_endpoints = [
+        "/api/workbench/overview",
+        "/api/workbench/alerts",
+        "/api/workbench/weekly",
+        "/api/workbench/operations",
+        "/api/workbench/products",
+        "/api/workbench/efficiency",
+        "/api/workbench/finance",
+        "/api/workbench/procurement",
+        "/api/workbench/fulfillment",
+        "/api/workbench/expenses-roi",
+    ]
+
     receipts: dict[str, Any] = {}
     v2_bundle: dict[str, Any] = {}
 
@@ -391,10 +503,54 @@ def export_standalone_demo_html(output_path: Path) -> dict[str, Any]:
             if resp.status_code != 200:
                 raise RuntimeError(f"导出演示数据失败：{ep} 返回 {resp.status_code}")
             payload = resp.json()
+            if ep == "/api/workbench/alerts":
+                _enable_offline_alert_actions(payload)
             api_snapshots[ep] = payload
             _collect_doc_refs(payload, doc_refs)
 
-        for ref in sorted(doc_refs)[:120]:
+        # 抓取近30天 / 近90天 / 全部区间三套真实 SQL 快照，支撑顶栏快捷时间胶囊真实切换
+        boot_data = api_snapshots.get("/api/workbench/bootstrap") or {}
+        boot_cov = boot_data.get("coverage_summary") or {}
+        date_range = boot_cov.get("date_range") or []
+        period_meta: dict[str, str] = {}
+        period_queries: list[tuple[str, str]] = [("30d", "preset=30d&demo=1")]
+        if isinstance(date_range, list) and len(date_range) == 2:
+            d0 = date.fromisoformat(str(date_range[0]))
+            d1 = date.fromisoformat(str(date_range[1]))
+            end_excl = (d1 + timedelta(days=1)).isoformat()
+            p90_start = (d1 - timedelta(days=89)).isoformat()
+            period_meta = {
+                "all_start": d0.isoformat(),
+                "all_end": end_excl,
+                "p90_start": p90_start,
+                "p90_end": end_excl,
+            }
+            q90 = f"period_start={p90_start}&period_end={end_excl}&demo=1"
+            qall = f"period_start={d0.isoformat()}&period_end={end_excl}&demo=1"
+            period_queries.append(("90d", q90))
+            period_queries.append(("all", qall))
+
+        period_snapshots["__meta"] = period_meta
+        for bucket_key, qstr in period_queries:
+            bucket_map: dict[str, Any] = {}
+            for ep in period_aware_endpoints:
+                r = client.get(f"{ep}?{qstr}")
+                if r.status_code == 200:
+                    pl = r.json()
+                    if ep == "/api/workbench/alerts":
+                        _enable_offline_alert_actions(pl)
+                    bucket_map[ep] = pl
+                    _collect_doc_refs(pl, doc_refs)
+            period_snapshots[bucket_key] = bucket_map
+
+        def _ref_priority(ref: str) -> tuple[int, str]:
+            if ref.startswith("sales_order:"):
+                return (0, ref)
+            if ref.startswith("return:"):
+                return (1, ref)
+            return (2, ref)
+
+        for ref in sorted(doc_refs, key=_ref_priority)[:500]:
             issued = client.get(f"/api/workbench/detail-link?doc_ref={ref}&demo=1")
             if issued.status_code != 200:
                 continue
@@ -423,6 +579,10 @@ def export_standalone_demo_html(output_path: Path) -> dict[str, Any]:
 
     logo_bytes = (STATIC_BRAND / "logo-mark.svg").read_bytes()
     logo_data_uri = "data:image/svg+xml;base64," + base64.b64encode(logo_bytes).decode("ascii")
+    favicon_bytes = (STATIC_BRAND / "logo-favicon.svg").read_bytes()
+    favicon_data_uri = (
+        "data:image/svg+xml;base64," + base64.b64encode(favicon_bytes).decode("ascii")
+    )
 
     css_cockpit = (STATIC_COCKPIT / "cockpit.css").read_text(encoding="utf-8")
     css_nav = (STATIC_COCKPIT / "unified_nav.css").read_text(encoding="utf-8")
@@ -443,6 +603,7 @@ def export_standalone_demo_html(output_path: Path) -> dict[str, Any]:
     ]
     shim_js = _build_offline_shim_js(
         api_snapshots=api_snapshots,
+        period_snapshots=period_snapshots,
         receipts=receipts,
         v2_bundle=v2_bundle,
         logo_data_uri=logo_data_uri,
@@ -456,30 +617,18 @@ def export_standalone_demo_html(output_path: Path) -> dict[str, Any]:
     body_html = body_html.replace("<!--SMB_AGPL_FOOTER-->", render_agpl_footer_html())
     body_html = body_html.replace("/static/brand/logo-mark.svg", logo_data_uri)
 
-    offline_banner = (
-        '<div style="background:#fffbeb;border-bottom:1px solid #fde68a;color:#92400e;'
-        'padding:8px 18px;font-size:12.5px;text-align:center;line-height:1.5">'
-        "<strong>📌 离线独立演示版"
-        "（零公司名 · 无需服务器或本机 IP · Windows / Mac 双击即看）</strong>："
-        "全部 10 大经营看板、统一经营预警雷达、图表与中文电子小票均可自由点击交互；"
-        "如需接入自家 ERP 数据，请把本文件夹交给 AI 助手读取同目录下的"
-        " <code>经销商AI参谋_项目说明与AI自动部署指南.md</code>。"
-        "</div>"
-    )
-
     inlined_js_str = "\n".join(inlined_js_blocks)
     final_html = (
         "<!doctype html>\n"
-        '<html lang="zh-CN">\n'
+        '<html lang="zh-CN" data-theme="light">\n'
         "<head>\n"
         '  <meta charset="utf-8">\n'
         '  <meta name="viewport" content="width=device-width,initial-scale=1">\n'
-        "  <title>经销商AI参谋 v1.0 · 离线全功能可视化演示版</title>\n"
-        f'  <link rel="icon" type="image/svg+xml" href="{logo_data_uri}">\n'
+        "  <title>啄客AI · 经营驾驶舱（离线全功能演示版）</title>\n"
+        f'  <link rel="icon" type="image/svg+xml" href="{favicon_data_uri}">\n'
         f"  <style>\n{css_cockpit}\n{css_nav}\n  </style>\n"
         "</head>\n"
         "<body>\n"
-        f"{offline_banner}\n"
         f"{body_html}\n"
         f"  <script>\n{shim_js}\n  </script>\n"
         f"  <script>\n{js_echarts}\n  </script>\n"
@@ -493,6 +642,7 @@ def export_standalone_demo_html(output_path: Path) -> dict[str, Any]:
         "output_path": str(output_path),
         "size_bytes": len(final_html.encode("utf-8")),
         "captured_endpoints": len(api_snapshots),
+        "captured_periods": len([k for k in period_snapshots if k != "__meta"]),
         "captured_receipts": len(receipts),
         "v2_today_actions": len((v2_bundle.get("today_actions") or {}).get("items", [])),
     }
@@ -504,7 +654,7 @@ def main() -> None:
         "output",
         type=Path,
         nargs="?",
-        default=Path("打开看演示_经销商AI参谋_v1.0.html"),
+        default=Path("打开看演示_啄客AI_v1.1.0.html"),
         help="输出的离线单文件演示 HTML 路径",
     )
     args = parser.parse_args()
@@ -512,6 +662,7 @@ def main() -> None:
     print(
         f"已导出离线单文件演示 HTML：{stats['output_path']} "
         f"({stats['size_bytes'] / 1024:.1f} KB, 接口 {stats['captured_endpoints']} 个, "
+        f"快捷时间快照 {stats['captured_periods']} 套, "
         f"可点原单回单 {stats['captured_receipts']} 张, V2 今日要办 {stats['v2_today_actions']} 项)"
     )
 

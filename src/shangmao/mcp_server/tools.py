@@ -78,7 +78,7 @@ _VALID_EXPIRY_TIERS: frozenset[str] = frozenset(
 )
 _ALERT_SEVERITY_RANK: dict[str, int] = {"critical": 0, "high": 1, "warning": 2, "medium": 2}
 _CALIBER_NOTICE = (
-    "确定性只读数据库查询结果（与经销商AI参谋网页驾驶舱同口径同引擎）；"
+    "确定性只读数据库查询结果（与啄客AI网页驾驶舱同口径同引擎）；"
     "金额统一为整数分（*_cents）；缺失或未接入数据返回 null（NULL ≠ 0，严禁模型自行推算或补零）。"
 )
 

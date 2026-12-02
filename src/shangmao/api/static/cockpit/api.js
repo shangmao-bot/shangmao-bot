@@ -138,10 +138,10 @@
     if (d.amount_source) metaRows.push(["金额依据", d.amount_source]);
 
     const kvHtml = metaRows
-      .map(
-        ([k, v]) =>
-          `<div style="display:flex;justify-content:space-between;gap:12px;padding:7px 0;border-bottom:1px dashed var(--line)"><span style="color:var(--muted);flex-shrink:0">${escHtml(k)}</span><span style="font-weight:600;text-align:right;word-break:break-all">${escHtml(v)}</span></div>`,
-      )
+      .map(([k, v]) => {
+        const monoCls = k === "单据编号" || k === "业务日期" ? " rc-mono" : "";
+        return `<div class="rc-kv-row"><span class="rc-kv-k">${escHtml(k)}</span><span class="rc-kv-v${monoCls}">${escHtml(v)}</span></div>`;
+      })
       .join("");
 
     const lines = Array.isArray(d.lines) ? d.lines : [];
@@ -152,7 +152,7 @@
           const giftTag = ln.is_free_gift ? ' <span class="pill p-b" style="margin-left:4px">赠品</span>' : "";
           const skuSub =
             ln.sku && ln.product_name && ln.sku !== ln.product_name
-              ? `<div style="font-size:11px;color:var(--muted)">条码：${escHtml(ln.sku)}</div>`
+              ? `<div class="rc-sku-sub">条码：${escHtml(ln.sku)}</div>`
               : "";
           return `<tr><td class="l"><div style="font-weight:600">${escHtml(ln.product_name || ln.sku || "-")}${giftTag}</div>${skuSub}</td><td>${escHtml(fmtQtyNum(ln.trade_qty))} ${escHtml(ln.trade_unit || "")}</td><td>${fmtYuanCents(ln.trade_unit_price_cents)}</td><td style="font-weight:600">${fmtYuanCents(ln.line_amount_cents)}</td></tr>`;
         })
@@ -173,26 +173,31 @@
         </div>
       `;
     } else if (isSales || isReturn) {
-      linesHtml = `<div style="margin-top:10px;padding:10px 12px;border-radius:8px;background:#f8fafc;color:var(--muted);font-size:12.5px">本单据当前仅有单头记录，暂未关联逐行商品明细。</div>`;
+      linesHtml = `<div class="rc-note-box">本单据当前仅有单头记录，暂未关联逐行商品明细。</div>`;
     }
 
     const noteHtml = d.net_sales_status
-      ? `<div style="margin-top:10px;padding:9px 12px;border-radius:8px;background:#f8fafc;border:1px solid var(--line);font-size:12.5px;color:var(--sub)"><b>核算口径：</b>${escHtml(d.net_sales_status)}</div>`
+      ? `<div class="rc-note-box"><b>核算口径：</b>${escHtml(d.net_sales_status)}</div>`
       : "";
+
+    const amtDisplayHtml =
+      primaryAmtVal.startsWith("¥")
+        ? `<span class="rc-cur">¥</span>${escHtml(primaryAmtVal.slice(1))}`
+        : escHtml(primaryAmtVal);
 
     const amtBlock =
       isSales || isReturn || d.amount_cents != null
         ? `
-          <div style="margin-top:12px;padding:14px 16px;border-radius:10px;background:linear-gradient(135deg,#f8faff,#eef3ff);border:1px solid #dbe5ff;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px">
+          <div class="rc-amt-box">
             <div>
-              <div style="font-size:12px;color:var(--sub)">${escHtml(primaryAmtLabel)}</div>
-              <div style="font-size:24px;font-weight:800;color:var(--brand);margin-top:2px">${escHtml(primaryAmtVal)}</div>
+              <div class="rc-amt-lbl">${escHtml(primaryAmtLabel)}</div>
+              <div class="rc-amt-val">${amtDisplayHtml}</div>
             </div>
             ${
               hasReturns
                 ? `<div style="text-align:right;font-size:12.5px;line-height:1.7">
                      <div>关联销退：<b style="color:var(--red)">-${escHtml(fmtYuanCents(d.returns_cents))}</b></div>
-                     ${hasNet ? `<div>退后净额：<b style="color:var(--green)">${escHtml(fmtYuanCents(d.net_amount_cents))}</b></div>` : ""}
+                     ${hasNet ? `<div>退后净额：<b style="color:var(--grn)">${escHtml(fmtYuanCents(d.net_amount_cents))}</b></div>` : ""}
                    </div>`
                 : ""
             }
@@ -208,10 +213,10 @@
         .slice(0, 20)
         .map(
           ([k, v]) =>
-            `<div style="display:flex;justify-content:space-between;gap:12px;padding:6px 0;border-bottom:1px dashed var(--line)"><span style="color:var(--muted)">${escHtml(k)}</span><span style="font-weight:600;text-align:right">${escHtml(v)}</span></div>`,
+            `<div class="rc-kv-row"><span class="rc-kv-k">${escHtml(k)}</span><span class="rc-kv-v">${escHtml(v)}</span></div>`,
         )
         .join("");
-      if (pairs) fallbackBlock = `<div style="margin-top:10px">${pairs}</div>`;
+      if (pairs) fallbackBlock = `<div class="rc-kv-box">${pairs}</div>`;
     }
 
     return `
@@ -221,11 +226,11 @@
         ${statusPill}
       </div>
       ${amtBlock}
-      ${kvHtml ? `<div style="margin-top:12px;padding:4px 12px;border-radius:10px;border:1px solid var(--line);background:#fff;font-size:13px">${kvHtml}</div>` : fallbackBlock}
+      ${kvHtml ? `<div class="rc-kv-box">${kvHtml}</div>` : fallbackBlock}
       ${noteHtml}
       ${linesHtml}
-      <details style="margin-top:14px;border:1px solid var(--line);border-radius:8px;padding:8px 12px;background:#fafbfe">
-        <summary style="cursor:pointer;font-size:12px;color:var(--muted);user-select:none">查看技术原始字段（供实施与财务对账核查）</summary>
+      <details class="rc-raw-fold">
+        <summary>查看技术原始字段（供实施与财务对账核查）</summary>
         <pre style="margin-top:8px;font-size:11.5px;max-height:240px;overflow:auto">${escHtml(JSON.stringify(d, null, 2))}</pre>
       </details>
     `;

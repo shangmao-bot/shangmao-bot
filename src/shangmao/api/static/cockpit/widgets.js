@@ -59,18 +59,38 @@
       const valCls = tone === "neutral" ? "" : tone;
       const box = document.createElement("div");
       box.className = `kpi ${stripe}`;
+      const top = document.createElement("div");
+      top.className = "kpi-top";
       const lbl = document.createElement("div");
       lbl.className = "lbl";
-      lbl.textContent = String(it.label || "");
+      const dot = document.createElement("span");
+      dot.className = "kpi-dot";
+      lbl.appendChild(dot);
+      lbl.appendChild(document.createTextNode(String(it.label || "")));
+      top.appendChild(lbl);
+      box.appendChild(top);
       const val = document.createElement("div");
       val.className = `val ${valCls}`;
-      val.textContent = formatByUnit(it.value, it.unit || "count", Boolean(it.pending));
-      box.appendChild(lbl);
+      const unit = it.unit || "count";
+      if (unit === "cents" && !it.pending && it.value != null && !Number.isNaN(Number(it.value)) && global.SMBCharts && typeof global.SMBCharts.fmtCompactMoney === "function") {
+        const cm = global.SMBCharts.fmtCompactMoney(Number(it.value));
+        val.appendChild(document.createTextNode(cm.main));
+        if (cm.unit) {
+          const uSpan = document.createElement("span");
+          uSpan.className = "unit";
+          uSpan.textContent = cm.unit;
+          val.appendChild(uSpan);
+        }
+        val.title = `精确原值：${cm.exact}`;
+      } else {
+        val.textContent = formatByUnit(it.value, unit, Boolean(it.pending));
+      }
       box.appendChild(val);
       if (it.sub) {
         const sub = document.createElement("div");
         sub.className = "sub";
         sub.textContent = String(it.sub);
+        sub.title = String(it.sub);
         box.appendChild(sub);
       }
       grid.appendChild(box);

@@ -5,18 +5,29 @@
   const C = global.SMBCharts;
   const API = global.SMBAPI;
 
+  function svgIc(inner, size) {
+    const s = size || 15;
+    return `<svg viewBox="0 0 24 24" width="${s}" height="${s}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${inner}</svg>`;
+  }
+
+  const ICON_MOON = svgIc('<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>', 13.5);
+  const ICON_SUN = svgIc('<circle cx="12" cy="12" r="4.2"/><line x1="12" y1="2.5" x2="12" y2="4.5"/><line x1="12" y1="19.5" x2="12" y2="21.5"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="2.5" y1="12" x2="4.5" y2="12"/><line x1="19.5" y1="12" x2="21.5" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>', 13.5);
+  const ICON_SPARK = svgIc('<path d="M12 3l1.6 4.8L18.5 9.5l-4.9 1.7L12 16l-1.6-4.8L5.5 9.5l4.9-1.7L12 3z"/>', 13);
+  const ICON_ACTIVITY = svgIc('<polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>', 13.5);
+  const ICON_BELL = svgIc('<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>', 13.5);
+
   const TAB_ICONS = {
-    overview: "🏛",
-    alerts: "🚨",
-    weekly: "📅",
-    operations: "🏪",
-    products: "📦",
-    efficiency: "👥",
-    "data-ontology": "📋",
-    finance: "💰",
-    procurement: "🛒",
-    fulfillment: "🚚",
-    "expenses-roi": "📈",
+    overview: svgIc('<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/>'),
+    alerts: svgIc('<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>'),
+    weekly: svgIc('<rect x="3" y="4" width="18" height="17" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/>'),
+    operations: svgIc('<path d="M3 9l2-5h14l2 5"/><path d="M3 9a3 3 0 0 0 6 0 3 3 0 0 0 6 0 3 3 0 0 0 6 0"/><path d="M5 12v8h14v-8"/>'),
+    products: svgIc('<path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/>'),
+    efficiency: svgIc('<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>'),
+    "data-ontology": svgIc('<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/>'),
+    finance: svgIc('<rect x="2" y="5" width="20" height="14" rx="2"/><line x1="2" y1="10" x2="22" y2="10"/><line x1="6" y1="15" x2="10" y2="15"/>'),
+    procurement: svgIc('<path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"/><line x1="3" y1="6" x2="21" y2="6"/><path d="M16 10a4 4 0 0 1-8 0"/>'),
+    fulfillment: svgIc('<rect x="1" y="3" width="15" height="13" rx="1"/><polygon points="16 8 20 8 23 11 23 16 16 16 16 8"/><circle cx="5.5" cy="18.5" r="2.5"/><circle cx="18.5" cy="18.5" r="2.5"/>'),
+    "expenses-roi": svgIc('<polyline points="23 6 13.5 15.5 8.5 10.5 1 18"/><polyline points="17 6 23 6 23 12"/>'),
   };
 
   const BIZ_TAB_TITLES = {
@@ -101,6 +112,11 @@
   };
 
   const BIZ_CARRIER_LABELS = {
+    fk: "原单直连",
+    key: "主键匹配",
+    rule: "规则匹配",
+    fuzzy: "智能匹配",
+    manual: "人工核对",
     linked: "已关联出库",
     unlinked: "未关联订单",
     conflict: "口径冲突",
@@ -152,15 +168,73 @@
     pending: "待核",
   };
 
+  const TAB_GROUPS = [
+    { label: "经营总览", ids: ["overview", "alerts", "weekly"] },
+    { label: "业务分析", ids: ["operations", "products", "efficiency"] },
+    { label: "财务与供应链", ids: ["finance", "procurement", "fulfillment", "expenses-roi"] },
+    { label: "数据与底座", ids: ["data-ontology"] },
+  ];
+
+  const DEMO_ROLES = {
+    boss: {
+      name: "老板全局",
+      short: "老板",
+      avatar: "总",
+      scope: "全盘经营与风控 · 演示切换",
+      greeting: "老板",
+      focusTabs: ["overview", "alerts", "finance"],
+      focusHint: "聚焦全盘毛利、现金回款、高危预警与行动闭环",
+    },
+    ops: {
+      name: "运营经理",
+      short: "运营",
+      avatar: "运",
+      scope: "门店动销与人效 · 演示切换",
+      greeting: "运营经理",
+      focusTabs: ["operations", "products", "efficiency", "alerts"],
+      focusHint: "优先盯防大户掉单、终端铺货缺口与业务员开单率",
+    },
+    finance: {
+      name: "财务主管",
+      short: "财务",
+      avatar: "财",
+      scope: "毛利应收与费用 · 演示切换",
+      greeting: "财务主管",
+      focusTabs: ["finance", "expenses-roi", "alerts"],
+      focusHint: "优先核查价格倒挂亏损、客户应收敞口与返利核销",
+    },
+    scm: {
+      name: "仓配采购",
+      short: "仓配",
+      avatar: "仓",
+      scope: "库存临期与履约 · 演示切换",
+      greeting: "仓配负责人",
+      focusTabs: ["procurement", "fulfillment", "alerts"],
+      focusHint: "优先处理临期滞销抢救、缺货补采与出库签收差异",
+    },
+  };
+
   const state = {
     boot: null,
     activeTab: "overview",
+    theme: "light",
+    timePreset: "default",
+    demoRole: "boss",
+    ovAlertSev: "all",
+    opsWarnFilter: "all",
+    prodAbcFilter: "all",
+    prodCatFilter: "all",
+    procStatusFilter: "all",
+    procWhFilter: "all",
+    effPaceFilter: "all",
     showZeroSkus: false,
     showAllReps: false,
     alertRadarData: null,
     alertRadarCount: null,
     alertRadarCategory: "all",
     alertRadarView: "active",
+    v2TodayActions: null,
+    lastTabPayload: null,
     filters: {
       period_start: "",
       period_end: "",
@@ -205,6 +279,9 @@
       .replace(/\bL[123]\s+/g, "")
       .replace(/（?RLS\s*硬隔离）?/g, "")
       .replace(/业务员片区RLS/g, "业务员片区权限")
+      .replace(/单事实域\s*sales_and_returns/g, "销售与销退统一口径")
+      .replace(/\bsales_and_returns\b/g, "销售与销退台账")
+      .replace(/^原语\s+/g, "")
       .replace(/（严格仅计终端门店\s*customer_role='terminal'；/g, "（按当前客户台账统计；")
       .replace(/customer_role='terminal'/g, "当前客户台账")
       .replace(/仅统计\s*terminal\s*角色/g, "按当前客户台账统计")
@@ -230,8 +307,36 @@
     return v == null || Number.isNaN(Number(v)) ? "待核" : Number(v).toFixed(2) + "%";
   }
 
+  function fmtPct1(v) {
+    return v == null || Number.isNaN(Number(v)) ? "待核" : Number(v).toFixed(1) + "%";
+  }
+
   function fmtYuanOrPending(v) {
     return v == null || Number.isNaN(Number(v)) ? "待核" : C.fmtYuan(v);
+  }
+
+  function compactMoneyParts(cents) {
+    if (cents == null || Number.isNaN(Number(cents))) {
+      return { main: "待核", unit: "", exact: "待核（缺依据）", text: "待核" };
+    }
+    if (C && typeof C.fmtCompactMoney === "function") {
+      return C.fmtCompactMoney(Number(cents));
+    }
+    const y = Number(cents) / 100;
+    const exact = C.fmtYuan(cents);
+    if (Math.abs(y) >= 100000000) {
+      const m = (y / 100000000).toFixed(2);
+      return { main: m, unit: "亿", exact, text: `${m}亿` };
+    }
+    if (Math.abs(y) >= 10000) {
+      const m = (y / 10000).toFixed(2);
+      return { main: m, unit: "万", exact, text: `${m}万` };
+    }
+    return { main: exact, unit: "", exact, text: exact };
+  }
+
+  function fmtMoneyText(cents) {
+    return compactMoneyParts(cents).text;
   }
 
   function scoreColor(pct) {
@@ -246,8 +351,8 @@
     return n >= 20 ? "#1f9d55" : n >= 12 ? "#2f6fde" : n >= 5 ? "#c99a06" : "#d9363e";
   }
 
-  function sec(layer, title) {
-    return `<div class="sec-t"><span class="layer">${esc(layer)}</span>${esc(title)}</div>`;
+  function sec(_layer, title, subText) {
+    return `<div class="sec-t"><span>${esc(title)}</span>${subText ? `<span class="sec-sub">${esc(subText)}</span>` : ""}</div>`;
   }
 
   function kpiGridClass(count) {
@@ -258,11 +363,35 @@
     return "g4";
   }
 
-  function kpiBox(label, value, sub, valCls, stripeCls) {
+  function kpiBox(label, value, sub, valCls, stripeCls, opt) {
+    const o = opt || {};
     const tone =
       stripeCls ||
       (valCls === "neg" ? "r" : valCls === "pos" ? "g" : valCls === "warn" ? "o" : "b");
-    return `<div class="kpi ${esc(tone)}"><div class="lbl">${esc(label)}</div><div class="val ${esc(valCls || "")}">${esc(value)}</div>${sub ? `<div class="sub">${esc(sub)}</div>` : ""}</div>`;
+    const badgeHtml = o.badgeText
+      ? `<span class="pill ${esc(o.badgeCls || "p-n")}">${esc(o.badgeText)}</span>`
+      : "";
+    const valInner = o.rawValHtml != null ? o.rawValHtml : esc(value);
+    const titleAttr = o.exactTitle ? ` title="${esc(o.exactTitle)}"` : "";
+    const extraCls = o.activeFilter ? " is-active-filter" : "";
+    const clickAttrs = o.clickAttrs ? ` ${o.clickAttrs}` : "";
+    return `<div class="kpi ${esc(tone)}${extraCls}"${clickAttrs}><div class="kpi-top"><div class="lbl"><span class="kpi-dot"></span>${esc(label)}</div>${badgeHtml}</div><div class="val ${esc(valCls || "")}"${titleAttr}>${valInner}</div>${sub ? `<div class="sub" title="${esc(sub)}">${esc(sub)}</div>` : ""}</div>`;
+  }
+
+  function moneyKpiBox(label, cents, sub, valCls, stripeCls, opt) {
+    const cm = compactMoneyParts(cents);
+    const rawValHtml = cm.unit
+      ? `${esc(cm.main)}<span class="unit">${esc(cm.unit)}</span>`
+      : esc(cm.main);
+    const exactTitle = cents != null && !Number.isNaN(Number(cents)) ? `精确原值：${cm.exact}` : cm.exact;
+    return kpiBox(
+      label,
+      cm.text,
+      sub,
+      valCls,
+      stripeCls,
+      Object.assign({}, opt || {}, { rawValHtml, exactTitle }),
+    );
   }
 
   function card(title, body, rightMeta, foot, soHtml) {
@@ -279,7 +408,7 @@
       ? uniqueTables.join("、")
       : "对应未接入的 ERP 业务报表";
     return [
-      `请帮我为经销商AI参谋经营驾驶舱开通/补充「${targetTitle}」功能。`,
+      `请帮我为啄客AI经营驾驶舱开通/补充「${targetTitle}」功能。`,
       `我已让同事从 ERP 导出了相关报表（${tablePart}），文件位置：我马上发给你或直接拖进对话框。`,
       "请严格按照项目内的《docs/WorkBuddy进场自动校正执行手册.md》执行：",
       "1. 先核对字段映射、金额单位（严禁把分与元混用）及退货/赠品口径，拿不准的先出选择题让我确认；",
@@ -509,17 +638,99 @@
     if (typeof global.scrollTo === "function") global.scrollTo({ top: 0, behavior: "smooth" });
   }
 
+  function isDemoContext() {
+    return Boolean(
+      global.__SMB_OFFLINE_STANDALONE__ ||
+        (API && API.isDemoQuery) ||
+        (state.boot && state.boot.user_id && String(state.boot.user_id).includes("demo")),
+    );
+  }
+
+  function getActiveRoleCfg() {
+    return DEMO_ROLES[state.demoRole] || DEMO_ROLES.boss;
+  }
+
+  function applyTheme(nextTheme, rerender) {
+    const t = nextTheme === "dark" ? "dark" : "light";
+    state.theme = t;
+    if (document.documentElement && typeof document.documentElement.setAttribute === "function") {
+      document.documentElement.setAttribute("data-theme", t);
+    }
+    try {
+      if (typeof global.localStorage !== "undefined" && global.localStorage) {
+        global.localStorage.setItem("smb_cockpit_theme", t);
+      }
+    } catch (_e) {
+      /* ignore */
+    }
+    const btn = $("btn-theme-toggle");
+    if (btn) {
+      btn.innerHTML = t === "dark" ? `${ICON_SUN}<span>浅色</span>` : `${ICON_MOON}<span>深色</span>`;
+      btn.title = t === "dark" ? "切换回精致浅色主题" : "切换到深曜石高对比作战大屏";
+    }
+    if (rerender && state.lastTabPayload) {
+      remountCachedTabCharts();
+    }
+  }
+
+  function remountCachedTabCharts() {
+    const cache = state.lastTabPayload;
+    if (!cache || cache.tab !== state.activeTab) return;
+    if (C && typeof C.disposeAll === "function") C.disposeAll();
+    const { tab, env } = cache;
+    if (tab === "overview") mountOverviewCharts(env, true);
+    else if (tab === "weekly") mountWeeklyCharts(env);
+    else if (tab === "operations") mountOperationsCharts(env);
+    else if (tab === "products") mountProductsCharts(env);
+    else if (tab === "efficiency") mountEfficiencyCharts(env);
+    else if (tab === "finance") mountFinanceCharts(env);
+    else if (tab === "procurement") mountProcurementCharts(env);
+    else if (tab === "fulfillment") mountFulfillmentCharts(env);
+    else if (tab === "expenses-roi") mountExpensesRoiCharts(env);
+  }
+
+  function closeMobileSidebar() {
+    const shell = $("ck-shell");
+    if (shell && shell.classList) shell.classList.remove("sb-open-mobile");
+  }
+
+  function updateBreadcrumb() {
+    const curEl = $("tb-crumb-cur");
+    const rootEl = $("tb-crumb-root");
+    if (!curEl) return;
+    const tid = state.activeTab;
+    if (tid.startsWith("m:")) {
+      const slug = tid.slice(2);
+      const hit = ((state.boot && state.boot.custom_modules) || []).find((m) => m.slug === slug);
+      if (rootEl) rootEl.textContent = "自定义专题";
+      curEl.textContent = hit ? hit.title : slug;
+      return;
+    }
+    let grpLbl = "首页";
+    TAB_GROUPS.forEach((g) => {
+      if (g.ids.includes(tid)) grpLbl = g.label;
+    });
+    if (rootEl) rootEl.textContent = tid === "overview" ? "首页" : grpLbl;
+    curEl.textContent = bizTabTitle(tid);
+  }
+
   function renderDisclosure(disc) {
     if (!disc) return;
-    $("disc-cutoff").textContent = `截数时点：${disc.cutoff_at || "—"}`;
-    $("disc-caliber").textContent = `口径：${bizSanitizeText(disc.caliber_note || "—")}`;
+    const cutoffVal = disc.cutoff_at || "—";
+    const caliberVal = bizSanitizeText(disc.caliber_note || "—");
     const parts = [];
     if (disc.note) parts.push(bizSanitizeText(disc.note));
     if (disc.quarantine_pending_rows != null && disc.quarantine_pending_rows > 0) {
       const qAmt = disc.quarantine_pending_amount_cents != null ? C.fmtYuan(disc.quarantine_pending_amount_cents) : "金额待核";
       parts.push(`待核单据 ${disc.quarantine_pending_rows} 行（${qAmt}）`);
     }
-    $("disc-note").textContent = parts.join(" ｜ ");
+    const noteStr = parts.join(" ｜ ");
+    if ($("disc-cutoff")) $("disc-cutoff").textContent = `截数时点：${cutoffVal}`;
+    if ($("disc-caliber")) $("disc-caliber").textContent = `口径：${caliberVal}`;
+    if ($("disc-note")) $("disc-note").textContent = noteStr;
+    if ($("pop-cutoff")) $("pop-cutoff").textContent = cutoffVal;
+    if ($("pop-caliber")) $("pop-caliber").textContent = caliberVal;
+    if ($("pop-note")) $("pop-note").textContent = noteStr || "所有经营指标均由数据库确定性核算生成，缺依据处严格标「待核」。";
   }
 
   function syncFilterAvailability() {
@@ -540,7 +751,7 @@
     const f = state.filters;
     const allowWh = state.activeTab === "procurement" || state.activeTab === "fulfillment";
     let cnt = 0;
-    if (f.dim_key) cnt += 1;
+    if (f.dim_key && f.dim_key !== "route") cnt += 1;
     if (f.dim_node) cnt += 1;
     if (f.dimension_as_of && f.dimension_as_of !== "event_date") cnt += 1;
     if (allowWh && f.warehouse) cnt += 1;
@@ -548,9 +759,36 @@
     if (f.sku) cnt += 1;
     if (cnt > 0) {
       dot.textContent = String(cnt);
-      dot.classList.remove("hidden");
-    } else {
+      if (dot.classList) dot.classList.remove("hidden");
+    } else if (dot.classList) {
       dot.classList.add("hidden");
+    }
+  }
+
+  function updateRoleSidebarUi() {
+    const demoMode = isDemoContext();
+    const roleWrap = $("sb-demo-role-wrap");
+    const demoBtn = $("btn-tb-demo");
+    if (roleWrap && roleWrap.classList) roleWrap.classList.toggle("hidden", !demoMode);
+    if (demoBtn && demoBtn.classList) demoBtn.classList.toggle("hidden", !demoMode);
+
+    const avatarEl = $("sb-avatar");
+    const scopeEl = $("sb-user-scope");
+    const idEl = $("hd-identity");
+
+    if (demoMode) {
+      const cfg = getActiveRoleCfg();
+      if (avatarEl) avatarEl.textContent = cfg.avatar;
+      if (idEl) idEl.textContent = `${cfg.name}（脱敏演示）`;
+      if (scopeEl) scopeEl.textContent = cfg.scope;
+      const sel = $("sb-role-select");
+      if (sel && sel.value !== state.demoRole) sel.value = state.demoRole;
+    } else if (state.boot) {
+      const roleMap = { boss: "老板", admin: "管理员", finance: "财务", ops: "运营", scm: "供应链", sales: "业务员" };
+      const rLbl = roleMap[state.boot.role] || state.boot.role || "成员";
+      if (avatarEl) avatarEl.textContent = rLbl.slice(0, 1);
+      if (idEl) idEl.textContent = `${state.boot.user_id || "已登录"} · ${rLbl}`;
+      if (scopeEl) scopeEl.textContent = `${state.boot.tenant_source || "企业数据"} · 数据库行级权限保护`;
     }
   }
 
@@ -565,39 +803,138 @@
     }
     const cov = state.boot.coverage_summary;
     const subEl = $("hd-sub");
-    if (subEl && cov && cov.history_days > 0 && Array.isArray(cov.date_range) && cov.date_range.length === 2) {
-      subEl.textContent = `${cov.date_range[0]} 至 ${cov.date_range[1]}（${cov.history_days}天）`;
+    if (subEl) {
+      if (state.filters.period_start && state.filters.period_end) {
+        subEl.textContent = `${state.filters.period_start} ~ ${state.filters.period_end}`;
+      } else if (state.filters.preset === "30d") {
+        subEl.textContent = "近 30 天滚动窗口";
+      } else if (state.filters.preset === "7d") {
+        subEl.textContent = "近 7 天滚动窗口";
+      } else if (cov && cov.history_days > 0 && Array.isArray(cov.date_range) && cov.date_range.length === 2) {
+        subEl.textContent = `${cov.date_range[0]} ~ ${cov.date_range[1]}（${cov.history_days}天）`;
+      }
     }
+    updateRoleSidebarUi();
+    updateBreadcrumb();
+  }
+
+  function syncTimePillsUi() {
+    const host = $("tb-time-pills");
+    if (!host || typeof host.querySelectorAll !== "function") return;
+    host.querySelectorAll("button[data-time-preset]").forEach((btn) => {
+      if (btn.classList) btn.classList.toggle("on", btn.dataset.timePreset === state.timePreset);
+    });
+  }
+
+  function applyQuickTimePreset(preset) {
+    if (!state.boot || !state.boot.filters) return;
+    const f = state.boot.filters;
+    const cov = state.boot.coverage_summary || {};
+    const range = Array.isArray(cov.date_range) && cov.date_range.length === 2 ? cov.date_range : null;
+    state.timePreset = preset;
+
+    const addDays = (iso, delta) => {
+      const d = new Date(`${iso}T00:00:00Z`);
+      if (Number.isNaN(d.getTime())) return iso;
+      d.setUTCDate(d.getUTCDate() + delta);
+      return d.toISOString().slice(0, 10);
+    };
+
+    if (preset === "default") {
+      state.filters.preset = "";
+      state.filters.period_start = f.default_period_start || "";
+      state.filters.period_end = f.default_period_end || "";
+      if ($("flt-month")) $("flt-month").value = "";
+    } else if (preset === "30d") {
+      state.filters.preset = "30d";
+      state.filters.period_start = "";
+      state.filters.period_end = "";
+      if ($("flt-month")) $("flt-month").value = "30d";
+    } else if (preset === "90d") {
+      const endIso = range ? addDays(range[1], 1) : (f.default_period_end || "");
+      const startIso = range ? addDays(range[1], -89) : (f.default_period_start || "");
+      state.filters.preset = "";
+      state.filters.period_start = startIso;
+      state.filters.period_end = endIso;
+      if ($("flt-month")) $("flt-month").value = "";
+    } else if (preset === "all") {
+      const startIso = range ? range[0] : (f.default_period_start || "");
+      const endIso = range ? addDays(range[1], 1) : (f.default_period_end || "");
+      state.filters.preset = "";
+      state.filters.period_start = startIso;
+      state.filters.period_end = endIso;
+      if ($("flt-month")) $("flt-month").value = "";
+    }
+
+    if ($("flt-ps")) $("flt-ps").value = state.filters.period_start;
+    if ($("flt-pe")) $("flt-pe").value = state.filters.period_end;
+    syncTimePillsUi();
+    updateHeaderMeta();
+    loadActiveTab();
   }
 
   function renderNav() {
     syncFilterAvailability();
     updateAdvancedFilterDot();
+    updateBreadcrumb();
     const nav = $("ck-nav");
     const allTabs = (state.boot && state.boot.tabs) || [];
     const activeTabs = allTabs.filter((t) => t.status !== "locked");
     const lockedTabs = activeTabs.length ? allTabs.filter((t) => t.status === "locked") : [];
     const primaryTabs = activeTabs.length ? activeTabs : allTabs;
+    const byId = {};
+    primaryTabs.forEach((t) => {
+      byId[t.id] = t;
+    });
 
-    const alertBadge =
-      state.alertRadarCount != null && Number(state.alertRadarCount) > 0
-        ? `<span class="dot danger">${esc(state.alertRadarCount)}</span>`
-        : "";
-    const alertTabBtn = `<button type="button" data-tab="alerts" class="${state.activeTab === "alerts" ? "on" : ""}">🚨 经营预警${alertBadge}</button>`;
-    const primaryParts = primaryTabs.map((t) => {
-      const icon = TAB_ICONS[t.id] ? `${TAB_ICONS[t.id]} ` : "";
+    const roleFocusSet = new Set(
+      isDemoContext() && state.demoRole !== "boss" ? getActiveRoleCfg().focusTabs : [],
+    );
+
+    const makeTabBtn = (id) => {
+      if (id === "alerts") {
+        const alertBadge =
+          state.alertRadarCount != null && Number(state.alertRadarCount) > 0
+            ? `<span class="dot danger">${esc(state.alertRadarCount)}</span>`
+            : "";
+        const focusCls = roleFocusSet.has("alerts") ? " nav-role-focus" : "";
+        return `<button type="button" data-tab="alerts" class="${state.activeTab === "alerts" ? "on" : ""}${focusCls}"><span class="nav-ic">${TAB_ICONS.alerts}</span><span class="nav-lbl">经营预警</span>${alertBadge}</button>`;
+      }
+      const t = byId[id];
+      if (!t) return "";
+      const icon = TAB_ICONS[t.id] || svgIc('<circle cx="12" cy="12" r="4"/>');
       const dot =
         t.badge_count > 0
           ? `<span class="dot ${esc(t.badge_level)}">${esc(t.badge_count)}</span>`
           : "";
-      return `<button type="button" data-tab="${esc(t.id)}" class="${t.id === state.activeTab ? "on" : ""}">${icon}${esc(bizTabTitle(t))}${dot}</button>`;
+      const focusCls = roleFocusSet.has(t.id) ? " nav-role-focus" : "";
+      return `<button type="button" data-tab="${esc(t.id)}" class="${t.id === state.activeTab ? "on" : ""}${focusCls}"><span class="nav-ic">${icon}</span><span class="nav-lbl">${esc(bizTabTitle(t))}</span>${dot}</button>`;
+    };
+
+    const usedIds = new Set(["alerts"]);
+    const groupBlocks = [];
+    TAB_GROUPS.forEach((grp) => {
+      const items = [];
+      grp.ids.forEach((id) => {
+        if (id === "alerts" || byId[id]) {
+          const btnHtml = makeTabBtn(id);
+          if (btnHtml) {
+            items.push(btnHtml);
+            usedIds.add(id);
+          }
+        }
+      });
+      if (items.length) {
+        groupBlocks.push(`<div class="sb-group-lbl">${esc(grp.label)}</div>${items.join("")}`);
+      }
     });
-    if (primaryParts.length) {
-      primaryParts.splice(1, 0, alertTabBtn);
-    } else {
-      primaryParts.push(alertTabBtn);
-    }
-    const primaryHtml = primaryParts.join("");
+
+    // 兜底渲染未在分组表里的新视角
+    const extraBtns = primaryTabs
+      .filter((t) => !usedIds.has(t.id))
+      .map((t) => makeTabBtn(t.id))
+      .join("");
+    const primaryHtml = groupBlocks.join("") + extraBtns;
 
     const customMods = (state.boot && state.boot.custom_modules) || [];
     const moduleCaps = (state.boot && state.boot.module_caps) || {};
@@ -609,14 +946,14 @@
     const pinnedHtml = pinnedMods
       .map((m) => {
         const tid = `m:${m.slug}`;
-        return `<button type="button" class="nav-pin-btn ${tid === state.activeTab ? "on" : ""}" data-tab="${esc(tid)}" title="${esc(m.title)}">★ ${esc(m.title)}</button>`;
+        return `<button type="button" class="nav-pin-btn ${tid === state.activeTab ? "on" : ""}" data-tab="${esc(tid)}" title="${esc(m.title)}"><span class="nav-ic">★</span><span class="nav-lbl">${esc(m.title)}</span></button>`;
       })
       .join("");
 
     const customMenuHtml = customMods.length
       ? `
         <div class="nav-more-wrap" id="nav-custom-wrap">
-          <button type="button" class="nav-more-btn ${state.activeTab.startsWith("m:") && !pinnedMods.some((m) => `m:${m.slug}` === state.activeTab) ? "on" : ""}" id="btn-nav-custom">★ 我的模块 (${customMods.length}) ▾</button>
+          <button type="button" class="nav-more-btn ${state.activeTab.startsWith("m:") && !pinnedMods.some((m) => `m:${m.slug}` === state.activeTab) ? "on" : ""}" id="btn-nav-custom"><span>★ 我的模块 (${customMods.length})</span><span>▾</span></button>
           <div class="nav-more-menu" id="nav-custom-menu">
             <div class="nav-more-hd">已创建的自定义经营专题</div>
             ${customMods
@@ -632,19 +969,19 @@
       : "";
 
     const addModHtml = moduleCaps.can_create
-      ? '<button type="button" class="nav-add-btn" id="btn-add-module">＋ 自定义模块</button>'
+      ? '<button type="button" class="nav-add-btn" id="btn-add-module">＋ 自定义专题模块</button>'
       : "";
 
     const moreHtml = lockedTabs.length
       ? `
         <div class="nav-more-wrap" id="nav-more-wrap">
-          <button type="button" class="nav-more-btn" id="btn-nav-more">待开通 (${lockedTabs.length}) ▾</button>
+          <button type="button" class="nav-more-btn" id="btn-nav-more"><span>待开通 (${lockedTabs.length})</span><span>▾</span></button>
           <div class="nav-more-menu" id="nav-more-menu">
             <div class="nav-more-hd">交给 WorkBuddy 导入报表后自动开通</div>
             ${lockedTabs
               .map((t) => {
                 const icon = TAB_ICONS[t.id] ? `${TAB_ICONS[t.id]} ` : "";
-                return `<button type="button" class="nav-more-item" data-locked-tab="${esc(t.id)}"><span>${icon}${esc(bizTabTitle(t))}</span><span class="pill p-n">查看开通指引</span></button>`;
+                return `<button type="button" class="nav-more-item" data-locked-tab="${esc(t.id)}"><span>${icon}${esc(bizTabTitle(t))}</span><span class="pill p-n">开通指引</span></button>`;
               })
               .join("")}
           </div>
@@ -661,6 +998,7 @@
     nav.querySelectorAll("button[data-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.activeTab = btn.dataset.tab;
+        closeMobileSidebar();
         renderNav();
         loadActiveTab();
       });
@@ -678,6 +1016,7 @@
     nav.querySelectorAll("button[data-custom-slug]").forEach((btn) => {
       btn.addEventListener("click", () => {
         if (customWrap) customWrap.classList.remove("open");
+        closeMobileSidebar();
         state.activeTab = `m:${btn.dataset.customSlug}`;
         renderNav();
         loadActiveTab();
@@ -687,12 +1026,16 @@
     if (manageBtn) {
       manageBtn.addEventListener("click", () => {
         if (customWrap) customWrap.classList.remove("open");
+        closeMobileSidebar();
         openModuleBuilder(null, "manage");
       });
     }
     const addBtn = $("btn-add-module");
     if (addBtn) {
-      addBtn.addEventListener("click", () => openModuleBuilder(null, "ai"));
+      addBtn.addEventListener("click", () => {
+        closeMobileSidebar();
+        openModuleBuilder(null, "ai");
+      });
     }
     const moreBtn = $("btn-nav-more");
     const moreWrap = $("nav-more-wrap");
@@ -706,9 +1049,77 @@
     nav.querySelectorAll("button[data-locked-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
         if (moreWrap) moreWrap.classList.remove("open");
+        closeMobileSidebar();
         const tabObj = allTabs.find((t) => t.id === btn.dataset.lockedTab);
         if (tabObj) openLockedTabGuide(tabObj);
       });
+    });
+  }
+
+  function openAiAdvisorDrawer() {
+    const aiBtn = $("btn-ai-workbench");
+    const hasMcpBtn = aiBtn && aiBtn.classList && !aiBtn.classList.contains("hidden");
+    const alSum = (state.alertRadarData && state.alertRadarData.summary) || {};
+    const actCnt = Number(alSum.active_count || 0);
+    const critCnt = Number(alSum.critical_count || 0);
+    const impText = alSum.total_impact_cents ? fmtMoneyText(alSum.total_impact_cents) : "按量排序";
+    openDrawer(
+      "AI 经营参谋 · 快捷诊断与工作台",
+      `
+        <div class="verdict">
+          <div class="verdict-body">
+            <div class="lb">确定性数据引擎 · 零模型幻觉算账</div>
+            <div class="tx">所有经营结论、毛利拆解与预警金额均由底层 SQL 实时核算，点击下方场景直达归因、核验或接入 WorkBuddy / Cursor / Claude。</div>
+          </div>
+        </div>
+        <div class="ai-qa-grid">
+          <button type="button" class="ai-qa-card" id="ai-qa-attr">
+            <b>本期营收波动归因</b>
+            <span>自动对比基期与本期净销变化，关联已核客户现场记录与待查清单。</span>
+          </button>
+          <button type="button" class="ai-qa-card" id="ai-qa-alerts">
+            <b>高危预警处置雷达（${actCnt} 项）</b>
+            <span>高危 ${critCnt} 项 · 核算涉及 ${esc(impText)}，支持派人跟进与原单核查。</span>
+          </button>
+          <button type="button" class="ai-qa-card" id="ai-qa-v2">
+            <b>今日要办与三因子毛利瀑布</b>
+            <span>查看老板今日待决策项、销量/毛利率因子拆解与价格倒挂明细。</span>
+          </button>
+          <button type="button" class="ai-qa-card" id="ai-qa-wb">
+            <b>${hasMcpBtn ? "打开 AI 工作台 (MCP 密钥)" : "接入自有 ERP / AI 助手指南"}</b>
+            <span>${hasMcpBtn ? "签发只读密钥，直连 WorkBuddy / Cursor / Claude 提问查数。" : "复制标准化指引，让 WorkBuddy / Cursor 自动导入自家 ERP 导表。"}</span>
+          </button>
+        </div>
+      `,
+    );
+    const bind = (id, fn) => {
+      const el = $(id);
+      if (el) el.addEventListener("click", fn);
+    };
+    bind("ai-qa-attr", () => openAttributionDrawer(""));
+    bind("ai-qa-alerts", () => {
+      closeDrawer();
+      goTab("alerts");
+    });
+    bind("ai-qa-v2", () => {
+      const v2Link = $("hd-v2-link");
+      if (v2Link) v2Link.click();
+    });
+    bind("ai-qa-wb", () => {
+      if (hasMcpBtn && aiBtn) {
+        aiBtn.click();
+      } else {
+        const demoBtn = $("btn-tb-demo");
+        if (demoBtn && !demoBtn.classList.contains("hidden")) {
+          demoBtn.click();
+        } else {
+          openWorkBuddyGuide(
+            "接入自家 ERP 与扩展经营报表",
+            "通过 WorkBuddy 按规范核对表头与口径后安全导入，全视角自动点亮。",
+            ["std_sales_orders", "std_sales_order_lines", "std_inventory_snapshots"],
+          );
+        }
+      }
     });
   }
 
@@ -1010,6 +1421,56 @@
     }).join("")}</div>`;
   }
 
+  function getTimeGreeting() {
+    try {
+      const h = new Date().getHours();
+      if (h < 12) return "早上好";
+      if (h < 18) return "下午好";
+      return "晚上好";
+    } catch (_e) {
+      return "您好";
+    }
+  }
+
+  function buildMorningBriefHtml(d, alertSummary) {
+    const k = (d && d.kpi) || {};
+    const parts = [];
+    if (k.net_sales_cents != null) {
+      parts.push(`本期净销 <b>${esc(fmtMoneyText(k.net_sales_cents))}</b>`);
+    }
+    if (k.gross_profit_one_cents != null) {
+      const gmStr = k.gross_margin_one_pct != null ? `（毛利率 ${Number(k.gross_margin_one_pct).toFixed(1)}%）` : "";
+      const hl = k.gross_profit_one_cents < 0 ? "hero-hl-neg" : "hero-hl-pos";
+      parts.push(`已核毛利一 <b class="${hl}">${esc(fmtMoneyText(k.gross_profit_one_cents))}</b>${esc(gmStr)}`);
+    }
+    if (k.return_rate_pct != null) {
+      const retCls = Number(k.return_rate_pct) > 5 ? "hero-hl-neg" : "hero-hl-pos";
+      parts.push(`退货率 <b class="${retCls}">${Number(k.return_rate_pct).toFixed(1)}%</b>`);
+    }
+    if (k.active_store_count != null && k.valid_order_count != null) {
+      parts.push(`覆盖 <b>${esc(k.active_store_count)}</b> 家店 / <b>${esc(k.valid_order_count)}</b> 单`);
+    }
+
+    let riskSentence = "";
+    if (alertSummary && Number(alertSummary.active_count || 0) > 0) {
+      const impStr =
+        alertSummary.total_impact_cents != null && Number(alertSummary.total_impact_cents) > 0
+          ? `涉及 <b class="hero-hl-warn">${esc(fmtMoneyText(alertSummary.total_impact_cents))}</b>`
+          : "";
+      const critStr = Number(alertSummary.critical_count || 0) > 0 ? `（含 <b class="hero-hl-neg">${alertSummary.critical_count} 项高危</b>）` : "";
+      riskSentence = `；当前待处置预警 <b class="hero-hl-warn">${alertSummary.active_count} 项</b>${critStr}${impStr ? `，${impStr}` : ""}，建议早会优先跟进处置。`;
+    } else if (alertSummary && Number(alertSummary.active_count || 0) === 0) {
+      riskSentence = `；<b class="hero-hl-pos">当前无高危经营异常</b>，重点关注铺货拓店与毛利优化。`;
+    } else {
+      riskSentence = `；${esc(getActiveRoleCfg().focusHint)}。`;
+    }
+
+    if (!parts.length) {
+      return esc(bizSanitizeText((d && d.verdict) || "正在汇总当前统计区间经营表现。"));
+    }
+    return parts.join("，") + riskSentence;
+  }
+
   // ── 视角渲染器 ──
   function renderOverview(env) {
     if (env.availability.status === "locked") return missBox("经营总览", env.availability);
@@ -1034,8 +1495,8 @@
         ${missBox("最小单表起步模式（仅开放已有报表范围）", env.availability)}
         <div class="verdict org"><div class="verdict-body"><div class="lb">一句话经营结论</div><div class="tx">${esc(d.verdict)}</div></div></div>
         <div class="grid g4">
-          ${kpiBox("期间净销售额", "待核", "未导出销售明细与退货凭据", "warn", "o")}
-          ${kpiBox("库存快照条数", `${k.stock_row_count || 0} 条`, `时点快照（${snapDates}）`, "", "b")}
+          ${kpiBox("期间净销售额", "待核", "未导出销售明细与退货凭据", "warn", "o", { badgeText: "待补表", badgeCls: "p-o" })}
+          ${kpiBox("库存快照条数", `${k.stock_row_count || 0} 条`, `时点快照（${snapDates}）`, "", "b", { badgeText: "已接入", badgeCls: "p-b" })}
           ${kpiBox("发货单头 / 月报", `${k.delivery_header_count || 0} / ${k.monthly_report_count || 0}`, "已按期间过滤 · 保留原始粒度", "", "b")}
           ${kpiBox("云收银库存/出库/汇总", `${k.pos_stock_count || 0} / ${k.pos_outbound_count || 0} / ${k.sales_summary_count || 0}`, "出库与汇总按所选期间过滤", "", "b")}
         </div>
@@ -1053,17 +1514,17 @@
       const execRows = (d.execution_records || []).map((r) => `<tr><td><b>${esc(r.title)}</b></td><td>${r.row_count} 条</td><td class="l">${esc(r.note)}</td></tr>`).join("");
       const capNotes = (d.capability_notes || []).map((n) => `<li>${esc(n)}</li>`).join("");
       const hdrCards = [
-        kpiBox("期间净销售额", "待核", "缺销售商品明细行与退货凭据", "warn", "o"),
-        kpiBox("直营订单单头数", `${k.header_order_count || 0} 单`, d.header_orders_truncated ? `列表分页展示前 ${d.header_orders_display_limit || 100} 单 · 覆盖客户 ${k.active_store_count || 0} 家` : `覆盖客户 ${k.active_store_count || 0} 家`, "", "b"),
-        kpiBox("单头订货总额", k.header_order_amount_cents != null ? C.fmtYuan(k.header_order_amount_cents) : "金额待核", [k.missing_header_amount_count ? `另有 ${k.missing_header_amount_count} 单金额待核` : "", k.pending_header_order_count ? `已排除 ${k.pending_header_order_count} 单待审批` : ""].filter(Boolean).join(" · ") || "按已确认直营订单汇总（非净销售）", "", "g"),
-        kpiBox("毛利一", "待核", "缺商品明细与成本列", "", "n"),
+        kpiBox("期间净销售额", "待核", "缺销售商品明细行与退货凭据", "warn", "o", { badgeText: "待核", badgeCls: "p-o" }),
+        kpiBox("直营订单单头数", `${k.header_order_count || 0} 单`, d.header_orders_truncated ? `展示前 ${d.header_orders_display_limit || 100} 单 · 客户 ${k.active_store_count || 0} 家` : `覆盖客户 ${k.active_store_count || 0} 家`, "", "b", { badgeText: `${k.active_store_count || 0} 家店`, badgeCls: "p-b" }),
+        moneyKpiBox("单头订货总额", k.header_order_amount_cents, [k.missing_header_amount_count ? `另有 ${k.missing_header_amount_count} 单金额待核` : "", k.pending_header_order_count ? `已排除 ${k.pending_header_order_count} 单待审批` : ""].filter(Boolean).join(" · ") || "按已确认直营订单汇总（非净销售）", "", "g", { badgeText: "单头口径", badgeCls: "p-g" }),
+        kpiBox("毛利一", "待核", "缺商品明细与成本列", "", "n", { badgeText: "未接进价", badgeCls: "p-n" }),
       ];
       return `
         ${missBox("单头订货与执行口径（缺商品明细行）", env.availability)}
         <div class="verdict org"><div class="verdict-body"><div class="lb">一句话经营结论</div><div class="tx">${esc(d.verdict)}</div></div></div>
         <div class="grid g4">${hdrCards.join("")}</div>
         <div class="grid g2" style="margin-top:14px">
-          ${card("直营订单单头明细（点击原单查订货金额）", `<div class="tw"><table><thead><tr><th>原单号(/d)</th><th>业务日期</th><th>客户</th><th>订货金额</th><th>来源口径</th><th>状态</th></tr></thead><tbody>${hdrRows || '<tr><td colspan="6" class="l">暂无单头订单</td></tr>'}</tbody></table></div>`)}
+          ${card("直营订单单头明细（点击原单查订货金额）", `<div class="tw"><table><thead><tr><th>原单号</th><th>业务日期</th><th>客户</th><th>订货金额</th><th>来源口径</th><th>状态</th></tr></thead><tbody>${hdrRows || '<tr><td colspan="6" class="l">暂无单头订单</td></tr>'}</tbody></table></div>`)}
           ${card("已接入执行与月报记录（能回答什么）", `<ul style="padding-left:18px;line-height:1.8;margin-bottom:10px">${capNotes}</ul><div class="tw"><table><thead><tr><th>来源记录</th><th>行数</th><th class="l">口径说明</th></tr></thead><tbody>${execRows || '<tr><td colspan="3" class="l">暂无辅助记录</td></tr>'}</tbody></table></div>`)}
         </div>
       `;
@@ -1071,41 +1532,64 @@
 
     const retTitle = k.gross_sales_cents == null
       ? "尚无已确认销售行 · 净销与毛销待核"
-      : (k.return_coverage_status && k.return_coverage_status !== "complete" ? "缺售后覆盖 · 净销待核" : `退前毛销售 ${C.fmtYuan(k.gross_sales_cents)}`);
+      : (k.return_coverage_status && k.return_coverage_status !== "complete" ? "缺售后覆盖 · 净销待核" : `退前毛销 ${fmtMoneyText(k.gross_sales_cents)} · 悬停看精确原值`);
     const distRatePct = d.distribution_summary && d.distribution_summary.distribution_rate != null
       ? Number(d.distribution_summary.distribution_rate) * 100
       : null;
 
     const kpiCards = [
-      kpiBox("期间净销售额", fmtYuanOrPending(k.net_sales_cents), retTitle, k.net_sales_cents == null ? "warn" : "", k.net_sales_cents == null ? "o" : "b"),
-      kpiBox("退前毛销售", fmtYuanOrPending(k.gross_sales_cents), k.pending_confirmation_order_count ? `另有待财务确认 ${k.pending_confirmation_order_count} 单 (${fmtYuanOrPending(k.pending_confirmation_amount_cents)})` : (k.gross_sales_cents == null ? "待核（无已确认销售明细行）" : "已财务确认订单行"), k.gross_sales_cents == null ? "warn" : "", "b"),
-      kpiBox("销退金额 / 退货率", fmtYuanOrPending(k.returns_cents), k.return_rate_pct != null ? `退货率 ${fmtPct(k.return_rate_pct)}` : (k.return_coverage_note || "售后资料待核"), (k.return_rate_pct || 0) > 5 ? "warn" : "", (k.return_rate_pct || 0) > 5 ? "r" : "g"),
-      kpiBox("有效订单 / 活跃终端", `${k.valid_order_count || 0} 单`, `活跃终端 ${k.active_store_count || 0} 家 · 动销 ${k.active_sku_count || 0} 品`, "", "b"),
-      kpiBox("终端铺货率", distRatePct != null ? `${distRatePct.toFixed(1)}%` : "待核", `基数 ${(d.distribution_summary && d.distribution_summary.terminal_base_count) || 0} 家终端`, distRatePct != null && distRatePct >= 80 ? "pos" : "", distRatePct != null && distRatePct >= 80 ? "g" : "y"),
+      moneyKpiBox("期间净销售额", k.net_sales_cents, retTitle, k.net_sales_cents == null ? "warn" : "", k.net_sales_cents == null ? "o" : "b", {
+        badgeText: k.return_rate_pct != null ? `退货率 ${Number(k.return_rate_pct).toFixed(1)}%` : "净销售",
+        badgeCls: (k.return_rate_pct || 0) > 5 ? "p-r" : "p-b",
+      }),
+      moneyKpiBox("退前毛销售", k.gross_sales_cents, k.pending_confirmation_order_count ? `另有待审 ${k.pending_confirmation_order_count} 单 (${fmtMoneyText(k.pending_confirmation_amount_cents)})` : (k.gross_sales_cents == null ? "待核（无已确认销售明细行）" : "已财务确认订单行汇总"), k.gross_sales_cents == null ? "warn" : "", "b", {
+        badgeText: `${k.valid_order_count || 0} 单`,
+        badgeCls: "p-b",
+      }),
+      moneyKpiBox("销退金额", k.returns_cents, k.return_rate_pct != null ? `占退前毛销售 ${fmtPct(k.return_rate_pct)}` : (k.return_coverage_note || "售后资料待核"), (k.return_rate_pct || 0) > 5 ? "warn" : "", (k.return_rate_pct || 0) > 5 ? "r" : "g", {
+        badgeText: k.return_rate_pct != null ? ((k.return_rate_pct || 0) > 5 ? "退货偏高" : "退货受控") : "待核",
+        badgeCls: (k.return_rate_pct || 0) > 5 ? "p-r" : "p-g",
+      }),
+      kpiBox("活跃终端 / 订单", `${k.active_store_count || 0}`, `有效订单 ${k.valid_order_count || 0} 单 · 动销 ${k.active_sku_count || 0} 品`, "", "b", {
+        rawValHtml: `${esc(k.active_store_count || 0)}<span class="unit">家</span>`,
+        badgeText: `${k.active_sku_count || 0} 品动销`,
+        badgeCls: "p-p",
+      }),
+      kpiBox("终端铺货率", distRatePct != null ? `${distRatePct.toFixed(1)}%` : "待核", `基数 ${(d.distribution_summary && d.distribution_summary.terminal_base_count) || 0} 家终端门店`, distRatePct != null && distRatePct >= 80 ? "pos" : "", distRatePct != null && distRatePct >= 80 ? "g" : "y", {
+        rawValHtml: distRatePct != null ? `${distRatePct.toFixed(1)}<span class="unit">%</span>` : "待核",
+        badgeText: distRatePct == null ? "待核" : distRatePct >= 80 ? "铺货优秀" : distRatePct >= 65 ? "铺货良好" : "待拓展",
+        badgeCls: distRatePct == null ? "p-n" : distRatePct >= 80 ? "p-g" : distRatePct >= 65 ? "p-b" : "p-o",
+      }),
     ];
     if (k.gross_profit_one_cents !== undefined) {
       if (k.gross_profit_one_cents == null) {
         const gpSub = (k.missing_cost_rows || 0) > 0 ? "待补商品进价" : "暂无销售行";
-        kpiCards.push(kpiBox("毛利一", "未接入", gpSub, "", "n"));
+        kpiCards.push(kpiBox("毛利一", "未接入", gpSub, "", "n", { badgeText: "缺进价", badgeCls: "p-n" }));
       } else if (k.cost_coverage_status === "partial") {
-        kpiCards.push(kpiBox("毛利一（部分）", C.fmtYuan(k.gross_profit_one_cents), `毛利率 ${fmtPct(k.gross_margin_one_pct)} · 覆盖 ${k.covered_cost_rows || 0}/${k.total_cost_rows || 0}`, k.gross_profit_one_cents < 0 ? "neg" : "pos", k.gross_profit_one_cents < 0 ? "r" : "g"));
+        kpiCards.push(moneyKpiBox("毛利一（部分）", k.gross_profit_one_cents, `成本覆盖 ${k.covered_cost_rows || 0}/${k.total_cost_rows || 0} 行`, k.gross_profit_one_cents < 0 ? "neg" : "pos", k.gross_profit_one_cents < 0 ? "r" : "g", {
+          badgeText: `毛利率 ${fmtPct1(k.gross_margin_one_pct)}`,
+          badgeCls: k.gross_profit_one_cents < 0 ? "p-r" : "p-g",
+        }));
       } else {
-        kpiCards.push(kpiBox("毛利一", C.fmtYuan(k.gross_profit_one_cents), `毛利率 ${fmtPct(k.gross_margin_one_pct)}`, k.gross_profit_one_cents < 0 ? "neg" : "pos", k.gross_profit_one_cents < 0 ? "r" : "g"));
+        kpiCards.push(moneyKpiBox("毛利一", k.gross_profit_one_cents, `已核成本销售毛利 · 悬停看分`, k.gross_profit_one_cents < 0 ? "neg" : "pos", k.gross_profit_one_cents < 0 ? "r" : "g", {
+          badgeText: `毛利率 ${fmtPct1(k.gross_margin_one_pct)}`,
+          badgeCls: k.gross_profit_one_cents < 0 ? "p-r" : "p-g",
+        }));
       }
     }
     if (k.gross_profit_two_cents !== undefined) {
-      kpiCards.push(kpiBox("净额毛利二", C.fmtYuan(k.gross_profit_two_cents), `已冲减成本披露 ${C.fmtYuan(k.cost_offset_cents)}`, k.gross_profit_two_cents < 0 ? "neg" : "pos", k.gross_profit_two_cents < 0 ? "r" : "g"));
+      kpiCards.push(moneyKpiBox("净额毛利二", k.gross_profit_two_cents, `已冲减成本披露 ${fmtMoneyText(k.cost_offset_cents)}`, k.gross_profit_two_cents < 0 ? "neg" : "pos", k.gross_profit_two_cents < 0 ? "r" : "g", {
+        badgeText: "含返利费净",
+        badgeCls: k.gross_profit_two_cents < 0 ? "p-r" : "p-g",
+      }));
     }
     if (k.ar_balance_cents !== undefined) {
-      kpiCards.push(kpiBox("最新应收余额", C.fmtYuan(k.ar_balance_cents), `快照日 ${k.ar_snapshot_date || "—"}`, "", "o"));
+      kpiCards.push(moneyKpiBox("最新应收余额", k.ar_balance_cents, `快照日 ${k.ar_snapshot_date || "—"}`, "", "o", {
+        badgeText: "应收敞口",
+        badgeCls: "p-o",
+      }));
     }
 
-    const alerts = d.alerts || [];
-    const hasDanger = alerts.some((a) => a.level === "danger");
-    const hasWarn = alerts.some((a) => a.level === "warn");
-    const verdictTone = hasDanger ? "red" : hasWarn ? "org" : "grn";
-
-    // 计算头部贡献解读文案（仅在无负值项且非重叠守恒时展示，避免 >100% 失真）
     const topList = d.route_distribution || [];
     const netTotal = Number(k.net_sales_cents || 0);
     let routeSoHtml = "";
@@ -1132,7 +1616,7 @@
       const netV = k.net_sales_cents != null ? Number(k.net_sales_cents) : null;
       const costPct = ((costV / grossV) * 100).toFixed(1);
       const gp1Pct = ((gp1V / grossV) * 100).toFixed(1);
-      sankeySo = `<b>营收拆解</b>：退前毛销 <b>${C.fmtWan(grossV)}</b> = 已核成本 <b>${C.fmtWan(costV)}</b>（${costPct}%）+ 毛利一 <b>${C.fmtWan(gp1V)}</b>（${gp1Pct}%）` + (retV > 0 && netV != null ? `；扣减销退 <b>${C.fmtYuan(retV)}</b> 后净销 <b>${C.fmtWan(netV)}</b>。` : "。");
+      sankeySo = `<b>营收拆解</b>：退前毛销 <b>${C.fmtWan(grossV)}</b> = 已核成本 <b>${C.fmtWan(costV)}</b>（${costPct}%）+ 毛利一 <b>${C.fmtWan(gp1V)}</b>（${gp1Pct}%）` + (retV > 0 && netV != null ? `；扣减销退 <b>${fmtMoneyText(retV)}</b> 后净销 <b>${C.fmtWan(netV)}</b>。` : "。");
     }
 
     const stSum = d.stock_summary || {};
@@ -1157,38 +1641,63 @@
           ? BIZ_DIM_LABELS[d.effective_dim_key] || d.effective_dim_key || "区域维度"
           : "门店排行";
 
-    return `
-      <div class="verdict ${verdictTone}">
-        <div class="verdict-body">
-          <div class="lb">一句话经营结论</div>
-          <div class="tx">${esc(bizSanitizeText(d.verdict))}</div>
-        </div>
-        <div class="verdict-ops">
-          <button type="button" class="btn-primary btn-sm" id="btn-ov-attr">🔍 经营波动归因</button>
-        </div>
-      </div>
+    const roleCfg = getActiveRoleCfg();
+    const whoGreet = isDemoContext()
+      ? `${getTimeGreeting()}，${roleCfg.greeting}`
+      : `${getTimeGreeting()}，${(state.boot && state.boot.user_id) || "老板"}`;
+    const activeTabsCnt = ((state.boot && state.boot.tabs) || []).filter((t) => t.status !== "locked").length;
+    const totalTabsCnt = ((state.boot && state.boot.tabs) || []).length;
+    const heroEyebrowTxt = `${roleCfg.name} · 已开通 ${activeTabsCnt}/${totalTabsCnt} 经营视角`;
+    const heroMetaTxt = roleCfg.focusHint;
 
-      ${sec("01", "核心经营指标")}
+    return `
+      <section class="hero-brief" aria-label="AI 经营晨报">
+        <div class="hero-left">
+          <div class="hero-eyebrow"><span class="hero-live-dot" aria-hidden="true"></span><span>${esc(heroEyebrowTxt)}</span></div>
+          <div>
+            <div class="hero-title">${esc(whoGreet)}</div>
+            <div class="hero-meta">${esc(heroMetaTxt)}</div>
+          </div>
+          <div class="hero-actions">
+            <button type="button" class="hero-btn-glass" id="btn-ov-attr">${ICON_ACTIVITY}<span>经营波动归因</span></button>
+            <button type="button" class="hero-btn-accent" data-goto="alerts" id="btn-ov-go-alerts">${ICON_BELL}<span>今日预警处置 →</span></button>
+          </div>
+        </div>
+        <div class="hero-right">
+          <div class="hero-ai-head">
+            <span class="hero-ai-badge">${ICON_SPARK}<span>AI 经营晨报</span></span>
+            <span class="hero-ai-tag">确定性单据核算</span>
+          </div>
+          <div class="hero-verdict-txt" id="ov-brief-text">${buildMorningBriefHtml(d, state.alertRadarData && state.alertRadarData.summary)}</div>
+        </div>
+      </section>
+
       <div class="grid ${kpiGridClass(kpiCards.length)}">${kpiCards.join("")}</div>
 
-      ${sec("02", "经营预警雷达（统一入口 · 数据自动推导）")}
-      <div id="ov-alert-radar-slot">
-        <div class="ar-ov-banner"><div class="sub">🚨 正在按企业利润贡献与动销流速核算高价值经营预警…</div></div>
-      </div>
+      <section class="grid g-battle" aria-label="早会预警与今日行动闭环">
+        <div id="ov-alert-radar-slot" class="battle-panel" aria-label="经营预警雷达（统一入口 · 数据自动推导）">
+          <div class="battle-hd"><div class="battle-title">预警中心</div></div>
+          <div class="sub">正在按利润贡献与库存动销流速核算高价值经营预警…</div>
+        </div>
+        <div id="ov-action-board-slot" class="battle-panel">
+          <div class="battle-hd"><div class="battle-title">今日要办与行动追踪</div></div>
+          <div class="sub">正在同步今日待决策任务与核验闭环进度…</div>
+        </div>
+      </section>
 
-      ${sec("03", "经营板块体检与客户结构")}
+      ${sec("03", "经营板块体检与客户结构", "点击任意板块卡片直达明细核查")}
       <div class="grid g12">
         ${card("核心经营板块体检", buildHealthCards(d), "点击卡片直达对应视角", "", healthSoHtml)}
         ${card("铺货达成仪与终端生命周期", '<div class="dual-viz"><div id="ov-gauge" class="ch s"></div><div class="dual-viz-sub">客户生命周期分布（新开 / 活跃 / 沉默 / 流失）</div><div id="ov-life-donut" class="ch s"></div></div>', "核心健康锚点")}
       </div>
 
-      ${sec("04", "营收结构与头部贡献")}
+      ${sec("04", "营收结构与头部贡献", "按确定性单据核算")}
       <div class="grid g12">
         ${card(routeTitle, '<div id="ov-route" class="ch"></div>', routeMeta, "", routeSoHtml)}
         ${card("期间营收与结构流向", '<div id="ov-sankey" class="ch"></div>', sankeyMeta, "", sankeySo)}
       </div>
 
-      ${(d.modules || []).length ? `${sec("05", "经营模块开通与数据就绪总览")}${card("已开通与待扩展经营模块", buildModuleChain(d.modules), "按需导入 ERP 报表自动开通")}` : ""}
+      ${(d.modules || []).length ? `${sec("05", "经营模块开通与数据就绪总览", "按需补齐报表自动点亮")}${card("已开通与待扩展经营模块", buildModuleChain(d.modules), "点击模块直达对应视角")}` : ""}
     `;
   }
 
@@ -1208,9 +1717,9 @@
       openDrawer(dispTitle ? `商品波动归因 · ${dispTitle}` : "经营波动归因", `
         <div class="verdict"><div class="verdict-body"><div class="lb">归因判定</div><div class="tx"><span class="pill ${badgeCls}">${esc(conclText)}</span> <span style="margin-left:6px">${esc(bizSanitizeText(res.summary_text))}</span></div></div></div>
         <div class="grid g3">
-          ${kpiBox("本期净销售", C.fmtYuan(res.current_cents), `${res.current_period[0]}~${res.current_period[1]}`, "", "b")}
-          ${kpiBox("基期净销售", C.fmtYuan(res.baseline_cents), `${res.baseline_period[0]}~${res.baseline_period[1]}`, "", "n")}
-          ${kpiBox("变动额 / 幅度", C.fmtYuan(res.delta_cents), res.change_pct != null ? `${res.change_pct}%` : "基期为0", res.delta_cents < 0 ? "neg" : "pos", res.delta_cents < 0 ? "r" : "g")}
+          ${moneyKpiBox("本期净销售", res.current_cents, `${res.current_period[0]}~${res.current_period[1]}`, "", "b")}
+          ${moneyKpiBox("基期净销售", res.baseline_cents, `${res.baseline_period[0]}~${res.baseline_period[1]}`, "", "n")}
+          ${moneyKpiBox("变动额 / 幅度", res.delta_cents, res.change_pct != null ? `${res.change_pct}%` : "基期为0", res.delta_cents < 0 ? "neg" : "pos", res.delta_cents < 0 ? "r" : "g")}
         </div>
         <div class="attr-cols">
           <div><h4 style="margin-bottom:8px">已核实业务事实</h4>${factsHtml}</div>
@@ -1222,7 +1731,7 @@
     }
   }
 
-  function mountOverviewCharts(env) {
+  function mountOverviewCharts(env, skipSideLoad) {
     if (env.availability.status === "locked") return;
     const d = env.data;
     if (d.mode === "header_only" || d.mode === "partial_scope") return;
@@ -1245,9 +1754,9 @@
       C.donut($("ov-life-donut"), {
         rows: [
           { label: "新开店", value: lc.new || 0, color: "#0ea5e9" },
-          { label: "活跃店", value: lc.active || 0, color: "#1f9d55" },
-          { label: "沉默预警", value: lc.silent || 0, color: "#e8780c" },
-          { label: "流失预警", value: lc.churn_risk || 0, color: "#d9363e" },
+          { label: "活跃店", value: lc.active || 0, color: "#16a34a" },
+          { label: "沉默预警", value: lc.silent || 0, color: "#ea580c" },
+          { label: "流失预警", value: lc.churn_risk || 0, color: "#e11d48" },
           { label: "从未下单", value: lc.never_ordered || 0, color: "#94a3b8" },
         ],
         centerTitle: "监控终端",
@@ -1262,7 +1771,6 @@
       C.hbar($("ov-route"), { rows, emptyText: ovRetMiss ? "缺售后资料覆盖，净销售排行待核" : "暂无维度或门店销售记录" });
     }
 
-    // 期间营收与结构流向（桑基图严格守恒：退前毛销售 = 已核成本 + 已核毛利一 + 缺成本待核；若含负毛利/尾差则自动降级为微型损益瀑布桥，绝不留白）
     if ($("ov-sankey")) {
       const gross = k.gross_sales_cents != null ? Number(k.gross_sales_cents) : null;
       const net = k.net_sales_cents != null ? Number(k.net_sales_cents) : null;
@@ -1288,7 +1796,6 @@
         const useCostFlow = gp1 != null && Number(k.covered_cost_rows || 0) > 0 && covSales > 0;
         if (useCostFlow) {
           const gp1Num = Number(gp1);
-          // 成本与毛利一按退前已核销售行守恒（gross = confCost + gp1 + missRev），销退冲减在下方摘要条透明披露
           const costConserves =
             gp1Num >= 0 &&
             confCost >= 0 &&
@@ -1383,24 +1890,27 @@
       }
     }
 
-    const attrBtn = $("btn-ov-attr");
-    if (attrBtn) attrBtn.addEventListener("click", () => openAttributionDrawer(""));
-    document.querySelectorAll("[data-goto]").forEach((el) => {
-      el.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        goTab(el.dataset.goto);
+    if (!skipSideLoad) {
+      const attrBtn = $("btn-ov-attr");
+      if (attrBtn) attrBtn.addEventListener("click", () => openAttributionDrawer(""));
+      document.querySelectorAll("[data-goto]").forEach((el) => {
+        el.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          goTab(el.dataset.goto);
+        });
       });
-    });
-    document.querySelectorAll("[data-toggle-alert]").forEach((hdr) => {
-      hdr.addEventListener("click", () => {
-        if (hdr.parentNode) hdr.parentNode.classList.toggle("open");
+      document.querySelectorAll("[data-toggle-alert]").forEach((hdr) => {
+        hdr.addEventListener("click", () => {
+          if (hdr.parentNode) hdr.parentNode.classList.toggle("open");
+        });
       });
-    });
-    loadOverviewAlertRadar();
+      loadOverviewAlertRadar(d);
+    }
   }
 
   function updateAlertRadarNavBadge(cnt) {
     state.alertRadarCount = Number(cnt || 0);
+    if (typeof document.querySelector !== "function") return;
     const btn = document.querySelector('#ck-nav button[data-tab="alerts"]');
     if (!btn) return;
     const oldDot = btn.querySelector(".dot");
@@ -1418,28 +1928,191 @@
     }
   }
 
+  function renderCompactOverviewAlertHtml(a, canAction) {
+    const sevCls = a.severity === "critical" ? "sev-critical" : a.severity === "high" ? "sev-high" : "sev-medium";
+    const sevPillCls = a.severity === "critical" ? "p-r" : a.severity === "high" ? "p-o" : "p-b";
+    const sevTxt = a.severity === "critical" ? "高危" : a.severity === "high" ? "重点" : "关注";
+    const amtHtml =
+      a.impact_cents != null
+        ? `<span class="ov-al-amt ${a.severity === "medium" ? "warn" : ""}" title="精确原值：${esc(C.fmtYuan(a.impact_cents))}">${esc(fmtMoneyText(a.impact_cents))}</span>`
+        : a.unsellable_qty != null
+          ? `<span class="ov-al-amt warn">${esc(a.unsellable_qty)} 件</span>`
+          : "";
+    const disp = a.disposition || (a.action_status ? { action: a.action_status, note: a.action_note } : null);
+    const dispBadge =
+      disp && disp.action === "follow_up"
+        ? `<span class="pill p-g">跟进中${disp.assignee ? ` · ${esc(disp.assignee)}` : ""}</span>`
+        : "";
+    const docPart = a.doc_no && a.detail_url ? `原单 ${docLinkHtml(a.doc_no, a.detail_url, "sales_order")}` : "";
+    const metaParts = [a.category_label || a.category, a.route_name, a.owner_hint].filter(Boolean);
+    const opsHtml = canAction
+      ? `
+        <button type="button" class="ar-btn primary" data-ar-act="follow_up" data-ar-key="${esc(a.alert_key)}">${disp && disp.action === "follow_up" ? "更新跟进" : "派人跟进"}</button>
+        <button type="button" class="ar-btn ok" data-ar-act="resolved" data-ar-key="${esc(a.alert_key)}">已处理</button>
+      `
+      : "";
+    const gotoHtml = a.target_tab
+      ? `<button type="button" class="ar-btn" data-goto="${esc(a.target_tab)}">去${esc(bizTabTitle(a.target_tab))} →</button>`
+      : "";
+
+    return `
+      <div class="ov-al-item ${sevCls}">
+        <div class="ov-al-top">
+          <div class="ov-al-head">
+            <span class="pill ${sevPillCls}">${sevTxt}</span>
+            <span class="ov-al-title">${esc(a.title)}</span>
+            ${dispBadge}
+          </div>
+          ${amtHtml}
+        </div>
+        <div class="ov-al-desc">${esc(a.suggested_action || a.derivation_note || "")}</div>
+        <div class="ov-al-foot">
+          <div class="ov-al-meta">
+            ${metaParts.map((m) => `<span>${esc(m)}</span>`).join("<span>·</span>")}
+            ${docPart ? `<span>·</span><span>${docPart}</span>` : ""}
+          </div>
+          <div class="ov-al-ops">${opsHtml}${gotoHtml}</div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderOverviewActionBoard(alertData, v2Data) {
+    const slot = $("ov-action-board-slot");
+    if (!slot) return;
+    const sum = (alertData && alertData.summary) || {};
+    const active = (alertData && alertData.active_alerts) || [];
+    const v2Items = (v2Data && Array.isArray(v2Data.items) && v2Data.items) || [];
+    const followUps = active.filter(
+      (a) => (a.disposition && a.disposition.action === "follow_up") || a.action_status === "follow_up",
+    );
+    const handledCnt = Number(sum.handled_count || 0) + followUps.length;
+    const activeCnt = Number(sum.active_count || active.length || 0);
+    const v2Cnt = v2Items.length;
+    const impactTxt = sum.total_impact_cents ? fmtMoneyText(sum.total_impact_cents) : "—";
+
+    const vLevelMap = {
+      A_direct_erp_doc: { txt: "A级 · 原单直证", cls: "p-r" },
+      B_indirect_observation: { txt: "B级 · 经营佐证", cls: "p-o" },
+      C_owner_report: { txt: "C级 · 回执核验", cls: "p-b" },
+    };
+
+    const taskCards = [];
+    followUps.slice(0, 2).forEach((f) => {
+      const disp = f.disposition || { note: f.action_note };
+      taskCards.push(`
+        <div class="act-card">
+          <div class="act-card-top">
+            <span class="pill p-g">跟进中</span>
+            <div class="act-card-title" title="${esc(f.title)}">${esc(f.title)}</div>
+            ${f.impact_cents != null ? `<span class="pill p-r">${esc(fmtMoneyText(f.impact_cents))}</span>` : ""}
+          </div>
+          <div class="act-card-desc">${esc(disp.note || f.suggested_action || "已派发责任人核实跟进")}</div>
+          <div class="act-card-meta">
+            <span>责任人：${esc(disp.assignee || f.owner_hint || "待指定")}</span>
+            <button type="button" class="ar-btn" data-goto="${esc(f.target_tab || "alerts")}">核查进展 →</button>
+          </div>
+          <div class="act-prog"><i style="width:65%"></i></div>
+        </div>
+      `);
+    });
+
+    v2Items.slice(0, Math.max(2, 4 - taskCards.length)).forEach((it) => {
+      const lv = vLevelMap[it.verification_level] || { txt: "待核验", cls: "p-b" };
+      const ttl = it.title || it.signal_title || "经营待办任务";
+      const amtStr = it.amount_cents != null ? fmtMoneyText(it.amount_cents) : "";
+      taskCards.push(`
+        <div class="act-card">
+          <div class="act-card-top">
+            <span class="pill ${lv.cls}">${esc(lv.txt)}</span>
+            <div class="act-card-title" title="${esc(ttl)}">${esc(ttl)}</div>
+            ${amtStr ? `<span class="pill p-o">${esc(amtStr)}</span>` : ""}
+          </div>
+          <div class="act-card-desc">${esc(it.detail || it.signal_detail || "由确定性规则检出，待确认处置")}</div>
+          <div class="act-card-meta">
+            <span>截止：${esc(it.due_date || "本周内")}</span>
+            <a class="doc-link" href="${esc(API.withDemo("/v2"))}">打开核验闭环 →</a>
+          </div>
+          <div class="act-prog"><i style="width:35%"></i></div>
+        </div>
+      `);
+    });
+
+    if (taskCards.length < 4 && active.length) {
+      active
+        .filter((a) => !((a.disposition && a.disposition.action === "follow_up") || a.action_status === "follow_up"))
+        .slice(0, 4 - taskCards.length)
+        .forEach((a) => {
+          taskCards.push(`
+            <div class="act-card">
+              <div class="act-card-top">
+                <span class="pill p-b">待派发</span>
+                <div class="act-card-title" title="${esc(a.title)}">${esc(a.title)}</div>
+                ${a.impact_cents != null ? `<span class="pill p-r">${esc(fmtMoneyText(a.impact_cents))}</span>` : ""}
+              </div>
+              <div class="act-card-desc">${esc(a.suggested_action || "点左侧「派人跟进」即可纳入今日行动追踪")}</div>
+              <div class="act-card-meta">
+                <span>建议责任人：${esc(a.owner_hint || "业务主管")}</span>
+                <button type="button" class="ar-btn" data-goto="${esc(a.target_tab || "alerts")}">前往核查 →</button>
+              </div>
+              <div class="act-prog"><i style="width:18%"></i></div>
+            </div>
+          `);
+        });
+    }
+
+    slot.innerHTML = `
+      <div class="battle-hd">
+        <div>
+          <div class="battle-title">今日要办与行动追踪</div>
+          <div class="battle-sub">左侧派发或处置预警后，右侧进度实时同步</div>
+        </div>
+        <a class="btn-ghost btn-sm" href="${esc(API.withDemo("/v2"))}">完整闭环 →</a>
+      </div>
+      <div class="act-kpi-grid">
+        <div class="act-mini grn"><div class="v">${handledCnt}</div><div class="k">跟进 / 已闭环</div></div>
+        <div class="act-mini red"><div class="v">${activeCnt}</div><div class="k">待处置预警</div></div>
+        <div class="act-mini"><div class="v">${v2Cnt}</div><div class="k">今日待办</div></div>
+        <div class="act-mini org"><div class="v" title="${sum.total_impact_cents ? esc(C.fmtYuan(sum.total_impact_cents)) : ""}">${esc(impactTxt)}</div><div class="k">核算影响额</div></div>
+      </div>
+      <div class="act-list">
+        ${taskCards.join("") || '<div class="sub" style="padding:18px 8px;text-align:center">✅ 当前暂无积压待办，可在左侧对新预警一键派人跟进。</div>'}
+      </div>
+      <div class="act-foot-cta">
+        <span>含 <b>三因子毛利瀑布</b>、价格倒挂扫描与 6 项资金安全带</span>
+        <a class="doc-link" href="${esc(API.withDemo("/v2"))}">打开业财核验工作台 →</a>
+      </div>
+    `;
+    slot.querySelectorAll("[data-goto]").forEach((el) => {
+      el.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        goTab(el.dataset.goto);
+      });
+    });
+  }
+
   function renderAlertCardHtml(a, canAction, isHandled) {
     const sevCls = a.severity === "critical" ? "sev-critical" : a.severity === "high" ? "sev-high" : "sev-medium";
     const sevPillCls = a.severity === "critical" ? "p-r" : a.severity === "high" ? "p-o" : "p-b";
     const sevTxt = a.severity === "critical" ? "高危红线" : a.severity === "high" ? "重点预警" : "经营关注";
     const impactHtml =
       a.impact_cents != null
-        ? `<div class="ar-impact"><div class="ar-impact-lbl">${esc(a.impact_label || "预计影响")}</div><div class="ar-impact-val ${a.severity === "medium" ? "warn" : ""}">${C.fmtYuan(a.impact_cents)}</div></div>`
+        ? `<div class="ar-impact"><div class="ar-impact-lbl">${esc(a.impact_label || "预计影响")}</div><div class="ar-impact-val ${a.severity === "medium" ? "warn" : ""}" title="精确原值：${esc(C.fmtYuan(a.impact_cents))}">${esc(fmtMoneyText(a.impact_cents))}</div></div>`
         : a.unsellable_qty != null
           ? `<div class="ar-impact"><div class="ar-impact-lbl">${esc(a.impact_label || "预计滞留")}</div><div class="ar-impact-val warn">${esc(a.unsellable_qty)} 件</div></div>`
           : "";
-    const disp = a.disposition;
+    const disp = a.disposition || (a.action_status ? { action: a.action_status, note: a.action_note } : null);
     let dispBadge = "";
     if (disp && disp.action === "follow_up") {
-      dispBadge = `<span class="pill p-g">📌 跟进中${disp.assignee ? ` · ${esc(disp.assignee)}` : ""}</span>`;
+      dispBadge = `<span class="pill p-g">跟进中${disp.assignee ? ` · ${esc(disp.assignee)}` : ""}</span>`;
     } else if (disp && disp.action === "resolved") {
-      dispBadge = `<span class="pill p-g">✅ 已处理${disp.updated_by ? ` · ${esc(disp.updated_by)}` : ""}</span>`;
+      dispBadge = `<span class="pill p-g">已处理${disp.updated_by ? ` · ${esc(disp.updated_by)}` : ""}</span>`;
     } else if (disp && disp.action === "dismissed") {
-      dispBadge = `<span class="pill p-n">🔕 已忽略${disp.expires_at ? `（至 ${esc(disp.expires_at)}）` : ""}</span>`;
+      dispBadge = `<span class="pill p-n">已忽略${disp.expires_at ? `（至 ${esc(disp.expires_at)}）` : ""}</span>`;
     }
     const dispNoteHtml =
       disp && disp.note
-        ? `<div style="margin-top:6px;font-size:12px;color:var(--green)"><b>跟进/处置备注：</b>${esc(disp.note)}</div>`
+        ? `<div style="margin-top:6px;font-size:12px;color:var(--grn)"><b>跟进/处置备注：</b>${esc(disp.note)}</div>`
         : "";
     const docBtn =
       a.doc_no && a.detail_url
@@ -1452,15 +2125,15 @@
     let opsHtml = "";
     if (canAction) {
       if (isHandled) {
-        opsHtml = `<button type="button" class="ar-btn" data-ar-act="reopen" data-ar-key="${esc(a.alert_key)}">↩ 撤销恢复为待处理</button>`;
+        opsHtml = `<button type="button" class="ar-btn" data-ar-act="reopen" data-ar-key="${esc(a.alert_key)}">撤销恢复为待处理</button>`;
       } else {
         const wlBtn = a.can_whitelist
-          ? `<button type="button" class="ar-btn mute" data-ar-act="whitelist_customer" data-ar-key="${esc(a.alert_key)}" title="永久不再将该内部/测试/非终端账号列为预警">🛡 非终端加白名单</button>`
+          ? `<button type="button" class="ar-btn mute" data-ar-act="whitelist_customer" data-ar-key="${esc(a.alert_key)}" title="永久不再将该内部/测试/非终端账号列为预警">非终端加白名单</button>`
           : "";
         opsHtml = `
-          <button type="button" class="ar-btn primary" data-ar-act="follow_up" data-ar-key="${esc(a.alert_key)}">${disp && disp.action === "follow_up" ? "📌 更新跟进" : "📌 派人跟进"}</button>
-          <button type="button" class="ar-btn ok" data-ar-act="resolved" data-ar-key="${esc(a.alert_key)}">✅ 已处理</button>
-          <button type="button" class="ar-btn mute" data-ar-act="dismissed" data-ar-key="${esc(a.alert_key)}">🔕 忽略30天</button>
+          <button type="button" class="ar-btn primary" data-ar-act="follow_up" data-ar-key="${esc(a.alert_key)}">${disp && disp.action === "follow_up" ? "更新跟进" : "派人跟进"}</button>
+          <button type="button" class="ar-btn ok" data-ar-act="resolved" data-ar-key="${esc(a.alert_key)}">已处理</button>
+          <button type="button" class="ar-btn mute" data-ar-act="dismissed" data-ar-key="${esc(a.alert_key)}">忽略30天</button>
           ${wlBtn}
         `;
       }
@@ -1479,8 +2152,8 @@
           ${impactHtml}
         </div>
         <div class="ar-title">${esc(a.title)}</div>
-        <div class="ar-derive"><b>🧠 算法推导依据：</b>${esc(a.derivation_note)}</div>
-        ${a.suggested_action ? `<div class="ar-suggest"><b>🧭 建议动作：</b>${esc(a.suggested_action)}</div>` : ""}
+        <div class="ar-derive"><b>数据核算依据：</b>${esc(a.derivation_note)}</div>
+        ${a.suggested_action ? `<div class="ar-suggest"><b>建议动作：</b>${esc(a.suggested_action)}</div>` : ""}
         ${dispNoteHtml}
         <div class="ar-foot">
           <div class="ar-links">${docBtn}${gotoBtn}</div>
@@ -1498,10 +2171,10 @@
         <div class="card" style="margin-top:12px">
           <div style="display:flex;flex-direction:column;gap:10px">
             <label style="font-size:13px;font-weight:600">跟进责任人（业务员 / 仓管 / 主管）
-              <input type="text" id="ar-fu-assignee" value="${esc(alertObj.owner_hint || "")}" placeholder="如：王业务 / 仓管主管" style="width:100%;margin-top:5px;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;box-sizing:border-box">
+              <input type="text" id="ar-fu-assignee" value="${esc(alertObj.owner_hint || "")}" placeholder="如：王业务 / 仓管主管" style="width:100%;margin-top:5px">
             </label>
             <label style="font-size:13px;font-weight:600">跟进要求与核查备注（可选）
-              <textarea id="ar-fu-note" rows="3" placeholder="例如：今天下午回访核实是否切竞品或缺货，周四前反馈" style="width:100%;margin-top:5px;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;box-sizing:border-box;font-family:inherit"></textarea>
+              <textarea id="ar-fu-note" rows="3" placeholder="例如：今天下午回访核实是否切竞品或缺货，周四前反馈" style="width:100%;margin-top:5px;font-family:inherit"></textarea>
             </label>
             <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:4px">
               <button type="button" class="btn-ghost btn-sm" id="ar-fu-cancel">取消</button>
@@ -1585,44 +2258,82 @@
     });
   }
 
-  async function loadOverviewAlertRadar() {
+  function paintOverviewAlertSlot(data, overviewData) {
+    const slot = $("ov-alert-radar-slot");
+    if (!slot || !data) return;
+    const sum = data.summary || {};
+    const active = data.active_alerts || [];
+    const critCnt = active.filter((x) => x.severity === "critical").length;
+    const highCnt = active.filter((x) => x.severity === "high").length;
+    const medCnt = active.filter((x) => x.severity === "medium").length;
+
+    const sev = state.ovAlertSev || "all";
+    const filtered = sev === "all" ? active : active.filter((x) => x.severity === sev);
+    const shown = filtered.slice(0, 4);
+    const canAct = Boolean(data.can_action || global.__SMB_OFFLINE_STANDALONE__);
+
+    const briefEl = $("ov-brief-text");
+    if (briefEl && overviewData) {
+      briefEl.innerHTML = buildMorningBriefHtml(overviewData, sum);
+    }
+
+    const tabsHtml = `
+      <div class="battle-tabs" role="tablist" aria-label="预警级别筛选">
+        <button type="button" class="battle-tab${sev === "all" ? " on" : ""}" data-ov-sev="all">全部 ${active.length}</button>
+        <button type="button" class="battle-tab${sev === "critical" ? " on" : ""}" data-ov-sev="critical">高危 ${critCnt}</button>
+        <button type="button" class="battle-tab${sev === "high" ? " on" : ""}" data-ov-sev="high">重点 ${highCnt}</button>
+        <button type="button" class="battle-tab${sev === "medium" ? " on" : ""}" data-ov-sev="medium">关注 ${medCnt}</button>
+      </div>
+    `;
+
+    const bodyHtml = shown.length
+      ? `<div class="ov-al-list">${shown.map((a) => renderCompactOverviewAlertHtml(a, canAct)).join("")}</div>`
+      : `<div class="sub" style="padding:26px 10px;text-align:center">✅ 当前筛选下暂无待处置高价值异常预警。</div>`;
+
+    const moreFoot =
+      filtered.length > shown.length
+        ? `<div style="display:flex;justify-content:space-between;align-items:center;padding-top:4px;font-size:12px;color:var(--muted)"><span>当前展示影响最大的前 ${shown.length} 项（共 ${filtered.length} 项）</span><button type="button" class="ar-btn primary" data-goto="alerts">查看全部 ${active.length} 项预警 →</button></div>`
+        : "";
+
+    slot.innerHTML = `
+      <div class="battle-hd">
+        <div>
+          <div class="battle-title">预警中心 <span class="pill p-r">${sum.active_count || 0} 待处置</span></div>
+          <div class="battle-sub">按利润流失 / 压货损失 / 倒挂亏损自动排序 · 点按钮直接处置</div>
+        </div>
+        ${tabsHtml}
+      </div>
+      ${bodyHtml}
+      ${moreFoot}
+    `;
+
+    slot.querySelectorAll("button[data-ov-sev]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.ovAlertSev = btn.dataset.ovSev || "all";
+        paintOverviewAlertSlot(data, overviewData);
+      });
+    });
+    bindAlertRadarActions(slot, shown, () => loadOverviewAlertRadar(overviewData));
+  }
+
+  async function loadOverviewAlertRadar(overviewData) {
     const slot = $("ov-alert-radar-slot");
     if (!slot) return;
     try {
-      const data = await API.get("/api/workbench/alerts", state.filters);
+      const [alertRes, v2Res] = await Promise.all([
+        API.get("/api/workbench/alerts", state.filters).catch(() => null),
+        API.get("/api/v2/today-actions").catch(() => null),
+      ]);
       if (state.activeTab !== "overview") return;
-      state.alertRadarData = data;
-      const sum = data.summary || {};
-      const active = data.active_alerts || [];
-      updateAlertRadarNavBadge(sum.active_count || 0);
-      if (!active.length) {
-        slot.innerHTML = `
-          <div class="card" style="border-left:4px solid var(--green)">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
-              <div><b style="color:var(--green)">✅ 数据自适应经营预警雷达：当前无待处理高价值异常</b><div class="sub" style="margin-top:4px">${esc((data.thresholds_derived && data.thresholds_derived.methodology_note) || "")}</div></div>
-              <button type="button" class="btn-ghost btn-sm" data-goto="alerts">查看预警雷达详情 →</button>
-            </div>
-          </div>
-        `;
-        bindAlertRadarActions(slot, [], loadOverviewAlertRadar);
-        return;
+      if (alertRes) {
+        state.alertRadarData = alertRes;
+        updateAlertRadarNavBadge((alertRes.summary && alertRes.summary.active_count) || 0);
+        paintOverviewAlertSlot(alertRes, overviewData);
+      } else {
+        slot.innerHTML = '<div class="battle-hd"><div class="battle-title">预警中心</div></div><div class="sub">当前模式暂未启用预警接口</div>';
       }
-      const top5 = active.slice(0, 5);
-      const impactBadge =
-        sum.total_impact_cents != null && Number(sum.total_impact_cents) > 0
-          ? `<span class="pill p-r">核算涉及 ${C.fmtYuan(sum.total_impact_cents)}</span>`
-          : "";
-      slot.innerHTML = `
-        <div class="ar-ov-banner">
-          <div class="ar-ov-hd">
-            <h3>🚨 今日高价值经营预警（按数据核算影响额排序 · 非拍脑袋阈值）<span class="pill p-o">待处置 ${sum.active_count} 项</span>${impactBadge}</h3>
-            <button type="button" class="btn-primary btn-sm" data-goto="alerts">进入完整预警雷达（全部 ${sum.active_count} 项）→</button>
-          </div>
-          <div class="sub" style="margin-bottom:10px;line-height:1.6">${esc((data.thresholds_derived && data.thresholds_derived.methodology_note) || "")}</div>
-          <div class="ar-list">${top5.map((a) => renderAlertCardHtml(a, Boolean(data.can_action), false)).join("")}</div>
-        </div>
-      `;
-      bindAlertRadarActions(slot, top5, loadOverviewAlertRadar);
+      state.v2TodayActions = v2Res;
+      renderOverviewActionBoard(alertRes, v2Res);
     } catch (_err) {
       if (slot) slot.innerHTML = "";
     }
@@ -1645,39 +2356,42 @@
 
     const kpiHtml = `
       <div class="grid g4">
-        ${kpiBox("待处置高价值预警", `${sum.active_count || 0} 项`, `其中高危红线 ${sum.critical_count || 0} 项`, (sum.critical_count || 0) > 0 ? "neg" : "", (sum.critical_count || 0) > 0 ? "r" : "o")}
-        ${kpiBox("数据核算潜在影响额", sum.total_impact_cents != null ? C.fmtYuan(sum.total_impact_cents) : "按量排序", "按月毛利流失 / 压货损失 / 倒挂亏损汇总", sum.total_impact_cents > 0 ? "warn" : "", "r")}
-        ${kpiBox("跟进中 / 已处置", `${sum.follow_up_count || 0} / ${sum.handled_count || 0}`, `已加入白名单账号 ${sum.whitelisted_customers_count || 0} 个`, "", "g")}
-        ${kpiBox("企业自动复购中位周期", cd.company_median_reorder_days != null ? `${cd.company_median_reorder_days} 天` : "自动测算", `核心盘 ${cd.pareto_core_stores || 0} / ${cd.total_active_stores || 0} 家 · 已过滤畅销临期 ${ne.filtered_fast_movers || 0} 批`, "", "b")}
+        ${kpiBox("待处置高价值预警", `${sum.active_count || 0}`, `其中高危红线 ${sum.critical_count || 0} 项`, (sum.critical_count || 0) > 0 ? "neg" : "", (sum.critical_count || 0) > 0 ? "r" : "o", { rawValHtml: `${esc(sum.active_count || 0)}<span class="unit">项</span>`, badgeText: `高危 ${sum.critical_count || 0}`, badgeCls: (sum.critical_count || 0) > 0 ? "p-r" : "p-g" })}
+        ${moneyKpiBox("数据核算潜在影响额", sum.total_impact_cents, "按月毛利流失 / 压货损失 / 倒挂亏损汇总", sum.total_impact_cents > 0 ? "warn" : "", "r", { badgeText: "风险敞口", badgeCls: "p-r" })}
+        ${kpiBox("跟进中 / 已处置", `${sum.follow_up_count || 0} / ${sum.handled_count || 0}`, `已加入白名单账号 ${sum.whitelisted_customers_count || 0} 个`, "", "g", { badgeText: "闭环进度", badgeCls: "p-g" })}
+        ${kpiBox("企业自动复购周期", cd.company_median_reorder_days != null ? `${cd.company_median_reorder_days} 天` : "自动测算", `核心盘 ${cd.pareto_core_stores || 0}/${cd.total_active_stores || 0} 店 · 过滤畅销临期 ${ne.filtered_fast_movers || 0} 批`, "", "b", { badgeText: "自适应阈值", badgeCls: "p-b" })}
       </div>
     `;
 
-    const methodHtml = `
-      <div class="ar-hero-note">
-        <b>🧠 背后算法如何自动算出来（不用老板拍脑袋设参数）：</b>
-        ${esc(th.methodology_note || "")}
-        ${Number(cd.excluded_internal_count || 0) > 0 ? ` 系统已自动剔除 <b>${cd.excluded_internal_count}</b> 个内部业务员/测试/白名单账号，不产生垃圾提醒。` : ""}
-      </div>
-    `;
-
-    const catChips = [
-      `<button type="button" class="ar-chip${!showingHandled && state.alertRadarCategory === "all" ? " on" : ""}" data-ar-cat="all">全部活跃预警 <span class="ar-cnt">${active.length}</span></button>`,
-      ...cats.map(
-        (c) =>
-          `<button type="button" class="ar-chip${!showingHandled && state.alertRadarCategory === c.key ? " on" : ""}" data-ar-cat="${esc(c.key)}">${esc(c.label)} <span class="ar-cnt">${c.count}</span></button>`,
-      ),
-      `<button type="button" class="ar-chip${showingHandled ? " on" : ""}" data-ar-view="handled" style="margin-left:auto">已处理 / 已忽略 <span class="ar-cnt">${handled.length}</span></button>`,
+    // 卡片即筛选：分类预警小卡（直接点击筛选下方清单）
+    const catImpactMap = {};
+    active.forEach((a) => {
+      catImpactMap[a.category] = (catImpactMap[a.category] || 0) + Number(a.impact_cents || 0);
+    });
+    const cafCards = [
+      `<button type="button" class="caf-card${!showingHandled && state.alertRadarCategory === "all" ? " on" : ""}" data-ar-cat="all"><span class="caf-k">全部待处置预警</span><span class="caf-v">${active.length} 项</span><span class="caf-s">涉及 ${esc(fmtMoneyText(sum.total_impact_cents))}</span></button>`,
+      ...cats.map((c) => {
+        const imp = catImpactMap[c.key] || 0;
+        const toneCls = c.count >= 4 ? "c-red" : c.count >= 2 ? "c-org" : "c-yel";
+        return `<button type="button" class="caf-card ${toneCls}${!showingHandled && state.alertRadarCategory === c.key ? " on" : ""}" data-ar-cat="${esc(c.key)}"><span class="caf-k">${esc(c.label)}</span><span class="caf-v">${c.count} 项</span><span class="caf-s">${imp > 0 ? `涉及 ${esc(fmtMoneyText(imp))}` : "点击查看明细"}</span></button>`;
+      }),
+      `<button type="button" class="caf-card c-grn${showingHandled ? " on" : ""}" data-ar-view="handled"><span class="caf-k">已处理 / 已忽略</span><span class="caf-v">${handled.length} 项</span><span class="caf-s">可随时撤销恢复</span></button>`,
     ].join("");
 
+    const methodHtml = th.methodology_note
+      ? `<details class="rc-raw-fold" style="margin:0 0 12px"><summary>查看自动阈值核算逻辑（非拍脑袋设参）</summary><div style="margin-top:8px;font-size:12.5px;color:var(--sub);line-height:1.65">${esc(th.methodology_note)}${Number(cd.excluded_internal_count || 0) > 0 ? ` 系统已自动剔除 <b>${cd.excluded_internal_count}</b> 个内部业务员/测试/白名单账号。` : ""}</div></details>`
+      : "";
+
+    const canAct = Boolean(data.can_action || global.__SMB_OFFLINE_STANDALONE__);
     const listHtml = filtered.length
-      ? `<div class="ar-list">${filtered.map((a) => renderAlertCardHtml(a, Boolean(data.can_action), showingHandled)).join("")}</div>`
+      ? `<div class="ar-list">${filtered.map((a) => renderAlertCardHtml(a, canAct, showingHandled)).join("")}</div>`
       : `<div class="card" style="text-align:center;padding:28px;color:var(--sub)">${showingHandled ? "暂无已处理或已忽略的预警记录。" : "✅ 当前分类下暂无需要处理的异常预警。"}</div>`;
 
     return `
-      ${sec("01", "数据自适应经营预警雷达（自动推导阈值 · 按影响金额排序）")}
+      ${sec("01", "经营预警雷达", "点击任意分类卡片立即筛选清单")}
       ${kpiHtml}
+      <div class="caf-strip">${cafCards}</div>
       ${methodHtml}
-      <div class="ar-chips">${catChips}</div>
       ${listHtml}
     `;
   }
@@ -1733,12 +2447,12 @@
     const dimHeatMeta = d.matrix_mode === "order_route" ? "来自销售单区域" : "";
 
     return `
-      ${sec("01", `最近自然周表现：${lk.week_label || "—"}`)}
+      ${sec("01", `最近自然周表现 · ${lk.week_label || "—"}`, "残周按实际天数折算日均")}
       <div class="grid g4">
-        ${kpiBox("最新周净销售", fmtYuanOrPending(lk.net_sales_cents), `${lk.week_label || "—"} (${lk.days_in_week || 0}天)`, "", "b")}
-        ${kpiBox("最新周日均净销", fmtYuanOrPending(lk.daily_avg_net_sales_cents), qoqTxt, lk.qoq_daily_avg_pct == null ? "" : (lk.qoq_daily_avg_pct < 0 ? "neg" : "pos"), lk.qoq_daily_avg_pct == null ? "b" : (lk.qoq_daily_avg_pct < 0 ? "r" : "g"))}
-        ${kpiBox("期间净销售总计", fmtYuanOrPending(d.period_net_sales_cents), d.period_net_sales_cents != null ? `共 ${weeks.length} 周汇总` : "未接完整售后表", "", "g")}
-        ${kpiBox("最新周有单门店", `${lk.store_count || 0} 家`, `有效订单 ${lk.order_count || 0} 单`, "", "b")}
+        ${moneyKpiBox("最新周净销售", lk.net_sales_cents, `${lk.week_label || "—"}（${lk.days_in_week || 0} 天）`, "", "b", { badgeText: `${lk.days_in_week || 0} 天`, badgeCls: "p-b" })}
+        ${moneyKpiBox("最新周日均净销", lk.daily_avg_net_sales_cents, qoqTxt, lk.qoq_daily_avg_pct == null ? "" : (lk.qoq_daily_avg_pct < 0 ? "neg" : "pos"), lk.qoq_daily_avg_pct == null ? "b" : (lk.qoq_daily_avg_pct < 0 ? "r" : "g"), { badgeText: lk.qoq_daily_avg_pct != null ? `${lk.qoq_daily_avg_pct > 0 ? "▲ +" : "▼ "}${lk.qoq_daily_avg_pct}%` : "首周", badgeCls: lk.qoq_daily_avg_pct == null ? "p-n" : lk.qoq_daily_avg_pct < 0 ? "p-r" : "p-g" })}
+        ${moneyKpiBox("期间净销售总计", d.period_net_sales_cents, d.period_net_sales_cents != null ? `共 ${weeks.length} 周汇总 · 悬停看精确原值` : "未接完整售后表", "", "g", { badgeText: `${weeks.length} 周`, badgeCls: "p-g" })}
+        ${kpiBox("最新周有单门店", `${lk.store_count || 0}`, `有效订单 ${lk.order_count || 0} 单`, "", "b", { rawValHtml: `${esc(lk.store_count || 0)}<span class="unit">家</span>`, badgeText: `${lk.order_count || 0} 单`, badgeCls: "p-p" })}
       </div>
       ${sec("02", "周度趋势与明细对照")}
       ${card("周节奏双轴图（日均净销 vs 有单门店数）", '<div id="wk-chart" class="ch"></div>', "残周按实际天数折算日均")}
@@ -1746,7 +2460,7 @@
       ${sec("03", "区域 / 门店与热销商品周度热力")}
       <div class="grid g2">
         ${card(dimHeatTitle, '<div id="wk-dim-heat" class="ch l"></div>', dimHeatMeta, dimStreak || "暂无连续下滑预警")}
-        ${card("热销商品 × 自然周动销热力图", '<div id="wk-sku-heat" class="ch l"></div>', "TOP 15 热销品")}
+        ${card("热销商品 × 自然周动销热力图", '<div id="wk-sku-heat" class="ch l"></div>', "TOP 10 热销品")}
       </div>
     `;
   }
@@ -1769,17 +2483,34 @@
     });
     C.heatmap($("wk-sku-heat"), {
       cols: wLabels,
-      rows: filterZeroHeatmapRows(env.data.sku_week_matrix || []),
+      rows: filterZeroHeatmapRows(env.data.sku_week_matrix || []).slice(0, 10),
       showTotal: true,
-      maxHeight: "360px",
     });
+  }
+
+  function buildOpsWarnRowsHtml(list, filterStatus) {
+    const filtered = !filterStatus || filterStatus === "all"
+      ? list
+      : list.filter((w) => w.status === filterStatus);
+    if (!filtered.length) {
+      return '<tr><td colspan="6" class="l">当前筛选下暂无预警门店</td></tr>';
+    }
+    return filtered
+      .map((w) => `<tr>${clipCell(w.customer_name, "cell-clip-sm")}${clipCell(w.dim_node_name, "cell-clip-sm")}<td title="${w.hist_sales_cents != null ? esc(C.fmtYuan(w.hist_sales_cents)) : ""}">${w.hist_sales_cents != null ? esc(fmtMoneyText(w.hist_sales_cents)) : "—"}</td><td><span class="pill ${w.status === "churn_risk" ? "p-r" : "p-o"}">${w.status === "churn_risk" ? "流失" : "沉默"}</span></td><td>${docLinkHtml(w.last_doc_no, w.detail_url, "sales_order")}</td><td>${w.days_since_last != null ? w.days_since_last + " 天" : "-"}</td></tr>`)
+      .join("");
   }
 
   function renderOperations(env) {
     if (env.availability.status === "locked") return missBox("门店与区域", env.availability);
     const d = env.data;
     const k = d.kpi || {};
-    const warnRows = (d.warning_stores || []).map((w) => `<tr>${clipCell(w.customer_name)}${clipCell(w.dim_node_name, "cell-clip-sm")}<td>${w.hist_sales_cents != null ? C.fmtYuan(w.hist_sales_cents) : "—"}</td><td><span class="pill ${w.status === "churn_risk" ? "p-r" : "p-o"}">${w.status === "churn_risk" ? "流失预警" : "沉默预警"}</span></td><td>${esc(w.last_order_date || "-")}</td><td>${docLinkHtml(w.last_doc_no, w.detail_url, "sales_order")}</td><td>${w.days_since_last != null ? w.days_since_last + " 天" : "-"}</td></tr>`).join("");
+    const warnList = d.warning_stores || [];
+    const churnCnt = warnList.filter((w) => w.status === "churn_risk").length;
+    const silentCnt = warnList.filter((w) => w.status !== "churn_risk").length;
+    const warnRows = buildOpsWarnRowsHtml(warnList, state.opsWarnFilter);
+    const warnFilterBar = warnList.length
+      ? `<div class="ar-chips" style="margin:0 0 8px"><button type="button" class="ar-chip${state.opsWarnFilter === "all" ? " on" : ""}" data-ops-wf="all">全部预警 <span class="ar-cnt">${warnList.length}</span></button><button type="button" class="ar-chip${state.opsWarnFilter === "churn_risk" ? " on" : ""}" data-ops-wf="churn_risk">流失预警 <span class="ar-cnt">${churnCnt}</span></button><button type="button" class="ar-chip${state.opsWarnFilter === "silent" ? " on" : ""}" data-ops-wf="silent">沉默预警 <span class="ar-cnt">${silentCnt}</span></button></div>`
+      : "";
     const warnMeta = Number(d.excluded_internal_warning_count || 0) > 0
       ? `按历史采购额排序 · 已自动剔除 ${d.excluded_internal_warning_count} 个内部/测试号 · 点击单号看电子小票`
       : "按历史采购额排序 · 点击单号看电子小票";
@@ -1852,17 +2583,17 @@
 
     return `
       ${opRetBanner}
-      ${sec("01", "客户活跃与复购健康")}
+      ${sec("01", "客户活跃与复购健康", "点击预警门店状态标签即时筛选清单")}
       <div class="grid g5">
-        ${kpiBox("客户开单率", fmtPct(k.terminal_order_rate_pct), `有单 ${k.ordered_terminal_count} / 建档 ${k.total_terminals} 家`, "", "b")}
-        ${kpiBox("新开 / 活跃客户", `${k.new_terminals} / ${k.active_terminals}`, "按当前客户台账统计", "", "g")}
-        ${kpiBox("沉默 / 流失预警", `${k.silent_terminals} / ${k.churn_risk_terminals}`, "建议业务员优先回访", (k.silent_terminals + k.churn_risk_terminals) > 0 ? "warn" : "", (k.silent_terminals + k.churn_risk_terminals) > 0 ? "r" : "g")}
-        ${kpiBox("复购超期提醒", `${k.overdue_reorder_count} 组`, "仅对有规律复购的门店预警", "", k.overdue_reorder_count > 0 ? "o" : "b")}
-        ${kpiBox("单品依赖店占比", fmtPct(k.single_sku_store_ratio_pct), "仅进过 1 个单品的客户占比", "", "y")}
+        ${kpiBox("客户开单率", fmtPct(k.terminal_order_rate_pct), `有单 ${k.ordered_terminal_count} / 建档 ${k.total_terminals} 家`, "", "b", { badgeText: `${k.ordered_terminal_count} 家有单`, badgeCls: "p-b" })}
+        ${kpiBox("新开 / 活跃客户", `${k.new_terminals} / ${k.active_terminals}`, "按当前客户台账统计", "", "g", { badgeText: "健康主力", badgeCls: "p-g" })}
+        ${kpiBox("沉默 / 流失预警", `${k.silent_terminals} / ${k.churn_risk_terminals}`, "建议业务员优先回访", (k.silent_terminals + k.churn_risk_terminals) > 0 ? "warn" : "", (k.silent_terminals + k.churn_risk_terminals) > 0 ? "r" : "g", { badgeText: (k.silent_terminals + k.churn_risk_terminals) > 0 ? "需回访" : "稳定", badgeCls: (k.silent_terminals + k.churn_risk_terminals) > 0 ? "p-r" : "p-g" })}
+        ${kpiBox("复购超期提醒", `${k.overdue_reorder_count} 组`, "仅对有规律复购的门店预警", "", k.overdue_reorder_count > 0 ? "o" : "b", { badgeText: k.overdue_reorder_count > 0 ? "超期未订" : "正常", badgeCls: k.overdue_reorder_count > 0 ? "p-o" : "p-g" })}
+        ${kpiBox("单品依赖店占比", fmtPct(k.single_sku_store_ratio_pct), "仅进过 1 个单品的客户占比", "", "y", { badgeText: "连带空间", badgeCls: "p-y" })}
       </div>
       ${sec("02", "客户结构与每日下单节奏")}
       <div class="grid g2">
-        ${card("客户生命周期分布", '<div id="op-life" class="ch s"></div>', "按当前客户台账统计（二批/总部角色分类待确认）")}
+        ${card("客户生命周期分布", '<div id="op-life" class="ch s"></div>', "按当前客户台账统计")}
         ${card("每日下单节奏（净销 vs 门店数）", '<div id="op-daily" class="ch s"></div>', "柱=日净销售 · 线=下单门店数")}
       </div>
       <div class="grid g12">
@@ -1872,7 +2603,7 @@
       ${sec("03", "近14日日销热力与重点回访清单")}
       <div>${card("近14日区域 / 头部门店日销热力图", '<div id="op-heat" class="ch"></div>', (d.daily_heatmap && d.daily_heatmap.mode === "dimension") ? "按归属线路" : "按头部门店")}</div>
       <div class="grid g2" style="margin-top:14px">
-        ${card("沉默与流失预警门店清单", `<div class="tw"><table><thead><tr><th>门店</th><th>区域/线路</th><th>历史采购</th><th>状态</th><th>末单日期</th><th>末单号(可查原单)</th><th>距今天数</th></tr></thead><tbody>${warnRows || '<tr><td colspan="7" class="l">暂无预警门店</td></tr>'}</tbody></table></div>`, warnMeta)}
+        ${card("沉默与流失预警门店清单", `${warnFilterBar}<div class="tw"><table><thead><tr><th>门店</th><th>线路</th><th>历史额</th><th>状态</th><th>末单号(查小票)</th><th>距今</th></tr></thead><tbody id="op-warn-tbody">${warnRows}</tbody></table></div>`, warnMeta)}
         ${card("门店复购提醒清单", `<div class="tw"><table><thead><tr><th>门店</th><th class="l">商品</th><th>单数</th><th>周期</th><th>距上次</th><th>状态</th></tr></thead><tbody>${reRows || '<tr><td colspan="6" class="l">暂无超期记录</td></tr>'}</tbody></table></div>`, "按门店历史复购间隔判断")}
       </div>
     `;
@@ -1939,18 +2670,35 @@
         goTab(el.dataset.goto);
       });
     });
+    const warnList = env.data.warning_stores || [];
+    document.querySelectorAll("button[data-ops-wf]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.opsWarnFilter = btn.dataset.opsWf || "all";
+        document.querySelectorAll("button[data-ops-wf]").forEach((b) => {
+          if (b.classList) b.classList.toggle("on", b === btn);
+        });
+        const tbody = $("op-warn-tbody");
+        if (tbody) tbody.innerHTML = buildOpsWarnRowsHtml(warnList, state.opsWarnFilter);
+      });
+    });
   }
 
-  function buildProductSkuRowsHtml(items, hasGp, showZero) {
+  function buildProductSkuRowsHtml(items, hasGp, showZero, abcFilter, catFilter) {
     const hasPos = items.some((x) => x.net_sales_cents != null && Number(x.net_sales_cents) > 0);
-    const filtered = (!showZero && hasPos)
+    let filtered = (!showZero && hasPos)
       ? items.filter((x) => x.net_sales_cents == null || Number(x.net_sales_cents) !== 0)
       : items;
+    if (abcFilter && abcFilter !== "all") {
+      filtered = filtered.filter((x) => String(x.abc_class || "") === abcFilter);
+    }
+    if (catFilter && catFilter !== "all") {
+      filtered = filtered.filter((x) => String(x.base_category || "") === catFilter);
+    }
     const colSpan = hasGp ? 11 : 9;
     if (!filtered.length) {
-      return `<tr><td colspan="${colSpan}" class="l">暂无动销商品</td></tr>`;
+      return `<tr><td colspan="${colSpan}" class="l">当前筛选下暂无匹配商品</td></tr>`;
     }
-    return filtered.map((x) => `<tr>${skuCellHtml(x.sku, x.product_name)}${clipCell(x.base_category, "cell-clip-sm")}<td><span class="pill ${x.abc_class === "A" ? "p-g" : x.abc_class === "B" ? "p-b" : x.abc_class === "待核" ? "p-o" : "p-n"}">${esc(x.abc_class)}</span></td><td>${x.net_sales_cents != null ? C.fmtYuan(x.net_sales_cents) : "—"}</td><td>${x.share_pct != null ? fmtPct(x.share_pct) : "—"}</td><td>${x.ordered_terminals}</td><td>${fmtPct(x.distribution_pct)}</td><td>${x.recent_7d_daily_cents != null && x.period_daily_cents != null ? `${C.fmtYuan(x.recent_7d_daily_cents)} / ${C.fmtYuan(x.period_daily_cents)}` : "—"}</td>${hasGp ? `<td>${x.gross_profit_one_cents != null ? C.fmtYuan(x.gross_profit_one_cents) : "—"}</td><td>${x.gross_margin_one_pct != null ? fmtPct(x.gross_margin_one_pct) : "—"}</td>` : ""}<td><button type="button" class="btn-ghost btn-sm btn-sku-attr" data-sku="${esc(x.sku)}" data-name="${esc(x.product_name || x.sku)}">波动归因</button></td></tr>`).join("");
+    return filtered.map((x) => `<tr>${skuCellHtml(x.sku, x.product_name)}${clipCell(x.base_category, "cell-clip-sm")}<td><span class="pill ${x.abc_class === "A" ? "p-g" : x.abc_class === "B" ? "p-b" : x.abc_class === "待核" ? "p-o" : "p-n"}">${esc(x.abc_class)}</span></td><td>${x.net_sales_cents != null ? C.fmtYuan(x.net_sales_cents) : "—"}</td><td>${x.share_pct != null ? fmtPct(x.share_pct) : "—"}</td><td>${x.ordered_terminals}</td><td>${fmtPct(x.distribution_pct)}</td><td>${x.recent_7d_daily_cents != null && x.period_daily_cents != null ? `${C.fmtYuan(x.recent_7d_daily_cents)}<span class="num-sub"> / ${C.fmtYuan(x.period_daily_cents)}</span>` : "—"}</td>${hasGp ? `<td>${x.gross_profit_one_cents != null ? C.fmtYuan(x.gross_profit_one_cents) : "—"}</td><td>${x.gross_margin_one_pct != null ? fmtPct(x.gross_margin_one_pct) : "—"}</td>` : ""}<td><button type="button" class="btn-ghost btn-sm btn-sku-attr" data-sku="${esc(x.sku)}" data-name="${esc(x.product_name || x.sku)}">波动归因</button></td></tr>`).join("");
   }
 
   function renderProducts(env) {
@@ -1962,19 +2710,19 @@
     const skuMissingCostHint = !hasGp && items.some((x) => x.gross_profit_one_cents !== undefined) ? "未接进价（暂不显示毛利）" : "";
     const zeroCount = items.filter((x) => x.net_sales_cents != null && Number(x.net_sales_cents) === 0).length;
     const hasPos = items.some((x) => x.net_sales_cents != null && Number(x.net_sales_cents) > 0);
-    const skuRows = buildProductSkuRowsHtml(items, hasGp, state.showZeroSkus);
+    const skuRows = buildProductSkuRowsHtml(items, hasGp, state.showZeroSkus, state.prodAbcFilter, state.prodCatFilter);
     const rawOppList = d.opportunity_stores || [];
     const skuGapList = d.sku_gap_opportunity_stores || [];
     const unopenedRows = rawOppList
       .map(
         (o) =>
-          `<tr><td><span class="sku-main">${esc(o.customer_name)}</span>${o.last_order_date ? `<span class="opp-sub">末单 ${esc(o.last_order_date)}</span>` : ""}</td>${clipCell(o.dim_node_name || "未分配区域", "cell-clip-sm")}<td>${o.hist_sales_cents ? C.fmtWan(o.hist_sales_cents) : "—"}</td><td><span class="pill p-r">未开单</span></td></tr>`,
+          `<tr><td class="cell-clip"><span class="sku-main">${esc(o.customer_name)}</span>${o.last_order_date ? `<span class="opp-sub">末单 ${esc(o.last_order_date)}</span>` : ""}</td>${clipCell(o.dim_node_name || "未分配", "cell-clip-sm")}<td>${o.hist_sales_cents ? esc(fmtMoneyText(o.hist_sales_cents)) : "—"}</td><td><span class="pill p-r">未开单</span></td></tr>`,
       )
       .join("");
     const gapRows = skuGapList
       .map(
         (g) =>
-          `<tr><td><span class="sku-main">${esc(g.customer_name)}</span><span class="opp-sub" title="${esc((g.missing_a_names || []).join("、"))}">缺：${esc((g.missing_a_names || []).join("、"))}</span></td>${clipCell(g.dim_node_name || "未分配区域", "cell-clip-sm")}<td>${g.period_sales_cents ? C.fmtWan(g.period_sales_cents) : "—"}</td><td><span class="pill p-b">缺 ${g.missing_a_count} 个A品</span></td></tr>`,
+          `<tr><td class="cell-clip"><span class="sku-main">${esc(g.customer_name)}</span><span class="opp-sub" title="${esc((g.missing_a_names || []).join("、"))}">缺：${esc((g.missing_a_names || []).join("、"))}</span></td>${clipCell(g.dim_node_name || "未分配", "cell-clip-sm")}<td>${g.period_sales_cents ? esc(fmtMoneyText(g.period_sales_cents)) : "—"}</td><td><span class="pill p-b">缺 ${g.missing_a_count} 个A品</span></td></tr>`,
       )
       .join("");
     const oppRows = unopenedRows + gapRows;
@@ -2011,30 +2759,42 @@
         : useTrendHeat
           ? "热销商品 × 近期日动销热力图"
           : "品类 × 热销商品动销热力图";
-    const prHeatMeta = useTrendHeat ? "TOP 12 热销品 · 近期交易日" : "按商品中文名称展示";
+    const prHeatMeta = useTrendHeat ? "TOP 12 热销品 · 近期交易日" : "TOP 6 热销品 · 按商品中文名称展示";
     const toggleHtml = zeroCount > 0 && hasPos
       ? `<div class="tbl-bar"><span>当前展示有动销商品（共 <b>${items.length - (state.showZeroSkus ? 0 : zeroCount)}</b> / ${items.length} 品）</span><button type="button" id="btn-toggle-zero-sku" class="tbl-toggle${state.showZeroSkus ? " on" : ""}">${state.showZeroSkus ? `仅看有动销品（隐藏 ${zeroCount} 个 0 动销品）` : `显示 0 动销 / 滞销品（已隐藏 ${zeroCount} 品）`}</button></div>`
       : "";
 
+    // 卡片即筛选：ABC 等级 + 主力品类一键联动筛选商品明细表
+    const abcCafHtml = `
+      <div class="caf-strip" id="pr-caf-strip">
+        <button type="button" class="caf-card${state.prodAbcFilter === "all" && state.prodCatFilter === "all" ? " on" : ""}" data-pr-abc="all"><span class="caf-k">全部动销商品</span><span class="caf-v">${k.active_sku_count || items.length} 品</span><span class="caf-s">点击重置筛选</span></button>
+        <button type="button" class="caf-card c-grn${state.prodAbcFilter === "A" ? " on" : ""}" data-pr-abc="A"><span class="caf-k">主力 A 类品</span><span class="caf-v">${k.a_count || 0} 品</span><span class="caf-s">头部 80% 核心营收</span></button>
+        <button type="button" class="caf-card${state.prodAbcFilter === "B" ? " on" : ""}" data-pr-abc="B"><span class="caf-k">腰部 B 类品</span><span class="caf-v">${k.b_count || 0} 品</span><span class="caf-s">稳健补充贡献</span></button>
+        <button type="button" class="caf-card c-mut${state.prodAbcFilter === "C" ? " on" : ""}" data-pr-abc="C"><span class="caf-k">长尾 C 类品</span><span class="caf-v">${k.c_count || 0} 品</span><span class="caf-s">排查滞销与淘汰</span></button>
+        ${catSummary.slice(0, 6).map((c) => `<button type="button" class="caf-card${state.prodCatFilter === c.category ? " on" : ""}" data-pr-cat="${esc(c.category)}"><span class="caf-k">${esc(c.category)}</span><span class="caf-v">${esc(fmtMoneyText(c.net_sales_cents))}</span><span class="caf-s">${c.sku_count} 品 · 铺货 ${fmtPct1(c.distribution_pct)}</span></button>`).join("")}
+      </div>
+    `;
+
     return `
       ${retBanner}
-      ${sec("01", "商品动销与 ABC 结构")}
+      ${sec("01", "商品动销与 ABC 结构", "点击下方 ABC 或品类小卡直接筛选单品明细")}
       <div class="grid g4">
-        ${kpiBox("动销商品数", `${k.active_sku_count} 品`, k.pending_abc_count ? `分级待核 ${k.pending_abc_count} 品` : `主力A ${k.a_count} · 腰部B ${k.b_count} · 长尾C ${k.c_count}`, "", "b")}
-        ${kpiBox("前 3 热销品占比", k.top3_concentration_pct != null ? fmtPct(k.top3_concentration_pct) : "待核", k.top3_concentration_pct != null ? "头部商品集中度" : "缺售后或无单品归属", "", "b")}
-        ${kpiBox("整体终端铺货率", fmtPct(k.overall_distribution_pct), `未铺货机会门店 ${k.opportunity_store_count} 家`, "", "g")}
-        ${k.missing_cost_sku_count !== undefined ? kpiBox("缺进价成本商品", `${k.missing_cost_sku_count} 个`, "缺成本处绝不按 0 估算", "", k.missing_cost_sku_count > 0 ? "y" : "g") : kpiBox("权限范围", "不含进价成本", "当前岗位不展示进价与毛利", "", "n")}
+        ${kpiBox("动销商品数", `${k.active_sku_count}`, k.pending_abc_count ? `分级待核 ${k.pending_abc_count} 品` : `主力A ${k.a_count} · 腰部B ${k.b_count} · 长尾C ${k.c_count}`, "", "b", { rawValHtml: `${esc(k.active_sku_count)}<span class="unit">品</span>`, badgeText: `A类 ${k.a_count} 品`, badgeCls: "p-g" })}
+        ${kpiBox("前 3 热销品占比", k.top3_concentration_pct != null ? fmtPct(k.top3_concentration_pct) : "待核", k.top3_concentration_pct != null ? "头部商品集中度" : "缺售后或无单品归属", "", "b", { badgeText: "集中度", badgeCls: "p-b" })}
+        ${kpiBox("整体终端铺货率", fmtPct(k.overall_distribution_pct), `未铺货机会门店 ${k.opportunity_store_count} 家`, "", "g", { badgeText: `机会店 ${k.opportunity_store_count}`, badgeCls: "p-o" })}
+        ${k.missing_cost_sku_count !== undefined ? kpiBox("缺进价成本商品", `${k.missing_cost_sku_count} 个`, "缺成本处绝不按 0 估算", "", k.missing_cost_sku_count > 0 ? "y" : "g", { badgeText: k.missing_cost_sku_count > 0 ? "待补进价" : "成本齐全", badgeCls: k.missing_cost_sku_count > 0 ? "p-y" : "p-g" }) : kpiBox("权限范围", "不含进价成本", "当前岗位不展示进价与毛利", "", "n")}
       </div>
       ${sec("02", "热销贡献与铺货四象限")}
       <div class="grid g2">
-        ${card("热销商品贡献榜（ABC 分类）", '<div id="pr-pareto" class="ch"></div>', "蓝柱=净销售，红线=累计占比%")}
+        ${card("热销商品贡献榜（ABC 分类）", '<div id="pr-pareto" class="ch"></div>', "蓝柱=TOP 12 净销 · 灰线=累计占比%")}
         ${card("核心商品贡献与铺货四象限", '<div id="pr-scatter" class="ch"></div>', "X=期间净销 · Y=铺货率 · 气泡=门店数", pqFoot)}
       </div>
       ${catCardHtml}
-      ${sec("03", "商品动销明细与机会门店")}
+      ${sec("03", "商品动销明细与机会门店", "点选小卡快速钻取对应分类单品")}
+      ${abcCafHtml}
       <div>${card("商品动销明细表（近7日 vs 期间日均）", `${toggleHtml}<div class="tw"><table class="sticky-col"><thead><tr><th>商品名称</th><th>品类</th><th>ABC</th><th>净销售额</th><th>销售占比</th><th>有单店</th><th>铺货率</th><th>近7日/期间日均</th>${hasGp ? "<th>毛利一</th><th>毛利率</th>" : ""}<th>归因</th></tr></thead><tbody id="pr-sku-tbody">${skuRows}</tbody></table></div>`, skuMissingCostHint)}</div>
-      <div class="grid g21" style="margin-top:14px">
-        ${card("铺货机会门店（未开单 + 缺主力 A 品）", `<div class="tw"><table><thead><tr><th>门店 / 缺品线索</th><th class="l">区域/线路</th><th>采购规模</th><th>机会类型</th></tr></thead><tbody>${oppRows || '<tr><td colspan="4" class="l">全部门店已铺齐主力商品</td></tr>'}</tbody></table></div>`, oppMeta)}
+      <div class="grid g2" style="margin-top:14px">
+        ${card("铺货机会门店（未开单 + 缺主力 A 品）", `<div class="tw"><table class="tbl-compact"><thead><tr><th>门店 / 缺品线索</th><th class="l">线路</th><th>历史规模</th><th>机会</th></tr></thead><tbody>${oppRows || '<tr><td colspan="4" class="l">全部门店已铺齐主力商品</td></tr>'}</tbody></table></div>`, oppMeta)}
         ${card(prHeatTitle, '<div id="pr-heat" class="ch"></div>', prHeatMeta)}
       </div>
     `;
@@ -2093,8 +2853,17 @@
         rows: d.sku_trend_heatmap.rows || [],
       });
     } else {
-      const heatCols = d.heatmap_col_labels && d.heatmap_col_labels.length ? d.heatmap_col_labels : d.heatmap_cols || [];
-      const heatRows = filterZeroHeatmapRows(d.heatmap_rows || d.category_sku_heatmap || []);
+      const rawCols = d.heatmap_col_labels && d.heatmap_col_labels.length ? d.heatmap_col_labels : d.heatmap_cols || [];
+      const rawRows = filterZeroHeatmapRows(d.heatmap_rows || d.category_sku_heatmap || []);
+      const maxCols = 6;
+      const heatCols = rawCols.length > maxCols ? rawCols.slice(0, maxCols) : rawCols;
+      const heatRows = rawCols.length > maxCols
+        ? rawRows.map((r) => ({
+            ...r,
+            values_cents: Array.isArray(r.values_cents) ? r.values_cents.slice(0, maxCols) : r.values_cents,
+            values: Array.isArray(r.values) ? r.values.slice(0, maxCols) : r.values,
+          }))
+        : rawRows;
       C.heatmap($("pr-heat"), { cols: heatCols, rows: heatRows });
     }
 
@@ -2105,15 +2874,51 @@
     };
     bindAttrBtns();
 
+    const refreshSkuRows = () => {
+      const tbody = $("pr-sku-tbody");
+      if (tbody) {
+        tbody.innerHTML = buildProductSkuRowsHtml(items, hasGp, state.showZeroSkus, state.prodAbcFilter, state.prodCatFilter);
+        bindAttrBtns();
+      }
+      const strip = $("pr-caf-strip");
+      if (strip && typeof strip.querySelectorAll === "function") {
+        strip.querySelectorAll("button[data-pr-abc]").forEach((b) => {
+          const isAll = b.dataset.prAbc === "all";
+          const active = isAll
+            ? state.prodAbcFilter === "all" && state.prodCatFilter === "all"
+            : state.prodAbcFilter === b.dataset.prAbc;
+          if (b.classList) b.classList.toggle("on", active);
+        });
+        strip.querySelectorAll("button[data-pr-cat]").forEach((b) => {
+          if (b.classList) b.classList.toggle("on", state.prodCatFilter === b.dataset.prCat);
+        });
+      }
+    };
+
+    const cafStrip = $("pr-caf-strip");
+    if (cafStrip && typeof cafStrip.querySelectorAll === "function") {
+      cafStrip.querySelectorAll("button[data-pr-abc]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const v = btn.dataset.prAbc || "all";
+          state.prodAbcFilter = v;
+          if (v === "all") state.prodCatFilter = "all";
+          refreshSkuRows();
+        });
+      });
+      cafStrip.querySelectorAll("button[data-pr-cat]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const v = btn.dataset.prCat || "all";
+          state.prodCatFilter = state.prodCatFilter === v ? "all" : v;
+          refreshSkuRows();
+        });
+      });
+    }
+
     const toggleBtn = $("btn-toggle-zero-sku");
     if (toggleBtn) {
       toggleBtn.addEventListener("click", () => {
         state.showZeroSkus = !state.showZeroSkus;
-        const tbody = $("pr-sku-tbody");
-        if (tbody) {
-          tbody.innerHTML = buildProductSkuRowsHtml(items, hasGp, state.showZeroSkus);
-          bindAttrBtns();
-        }
+        refreshSkuRows();
         const zeroCount = items.filter((x) => x.net_sales_cents != null && Number(x.net_sales_cents) === 0).length;
         toggleBtn.classList.toggle("on", state.showZeroSkus);
         toggleBtn.textContent = state.showZeroSkus
@@ -2249,12 +3054,12 @@
       : "";
 
     return `
-      ${sec("01", "团队人效核心指标")}
+      ${sec("01", "团队人效核心指标", "共管门店独立核算 · 团队总额严格去重")}
       <div class="grid g4">
-        ${kpiBox("在岗业务员 / 团队净销售", `${tk.active_rep_count} 人`, `去重总额 ${C.fmtYuan(tk.team_net_sales_cents)}`, "", "b")}
-        ${kpiBox("人均净销售额", C.fmtYuan(tk.avg_net_sales_per_rep_cents), `人均订单 ${tk.avg_orders_per_rep} 单 · 人均管店 ${tk.avg_terminals_per_rep} 家`, "", "b")}
-        ${kpiBox("团队终端开单率", fmtPct(tk.team_terminal_open_rate_pct), `单店产出 ${tk.avg_store_output_cents != null ? C.fmtYuan(tk.avg_store_output_cents) : "待核"} · 共管店 ${tk.shared_terminal_count} 家`, "", "g")}
-        ${tk.team_gross_profit_one_cents !== undefined ? kpiBox("人均已核毛利一", tk.avg_gross_profit_one_per_rep_cents != null ? C.fmtYuan(tk.avg_gross_profit_one_per_rep_cents) : "毛利待核", tk.team_gross_profit_one_cents != null ? `团队毛利一 ${C.fmtYuan(tk.team_gross_profit_one_cents)}` : `全部 ${tk.missing_cost_rows || 0} 行缺成本`, "", "y") : kpiBox("人均新开店", `${tk.avg_new_stores_per_rep} 家`, "当前岗位不展示进价与毛利", "", "n")}
+        ${kpiBox("在岗业务员 / 团队净销", `${tk.active_rep_count}`, `去重总额 ${fmtMoneyText(tk.team_net_sales_cents)}`, "", "b", { rawValHtml: `${esc(tk.active_rep_count)}<span class="unit">人</span>`, badgeText: `净销 ${fmtMoneyText(tk.team_net_sales_cents)}`, badgeCls: "p-b" })}
+        ${moneyKpiBox("人均净销售额", tk.avg_net_sales_per_rep_cents, `人均订单 ${tk.avg_orders_per_rep} 单 · 人均管店 ${tk.avg_terminals_per_rep} 家`, "", "b", { badgeText: `人均 ${tk.avg_orders_per_rep} 单`, badgeCls: "p-p" })}
+        ${kpiBox("团队终端开单率", fmtPct(tk.team_terminal_open_rate_pct), `单店产出 ${tk.avg_store_output_cents != null ? fmtMoneyText(tk.avg_store_output_cents) : "待核"} · 共管店 ${tk.shared_terminal_count} 家`, "", "g", { badgeText: "开单达成", badgeCls: "p-g" })}
+        ${tk.team_gross_profit_one_cents !== undefined ? moneyKpiBox("人均已核毛利一", tk.avg_gross_profit_one_per_rep_cents, tk.team_gross_profit_one_cents != null ? `团队毛利一 ${fmtMoneyText(tk.team_gross_profit_one_cents)}` : `全部 ${tk.missing_cost_rows || 0} 行缺成本`, "", "y", { badgeText: tk.team_gross_profit_one_cents != null ? "已核成本" : "缺成本", badgeCls: tk.team_gross_profit_one_cents != null ? "p-g" : "p-n" }) : kpiBox("人均新开店", `${tk.avg_new_stores_per_rep} 家`, "当前岗位不展示进价与毛利", "", "n")}
       </div>
       ${sec("02", "人效四象限与排行")}
       <div class="grid g2">
@@ -2430,8 +3235,8 @@
       </div>
       ${
         optionalBiz.length
-          ? `<details style="margin-top:12px;border:1px solid var(--line);border-radius:8px;padding:8px 12px;background:#fafbfe">
-               <summary style="cursor:pointer;font-size:13px;font-weight:600;color:var(--sub);user-select:none">➕ 可选进阶扩展报表（${optionalBiz.length} 张 · 不影响当前已开通视角，按需补充即可解锁仓配/财务进阶分析）</summary>
+          ? `<details class="rc-raw-fold" style="margin-top:12px">
+               <summary>➕ 可选进阶扩展报表（${optionalBiz.length} 张 · 不影响当前已开通视角，按需补充即可解锁仓配/财务进阶分析）</summary>
                <div class="tw" style="margin-top:8px">
                  <table>
                    <thead><tr><th>进阶扩展报表</th><th>所属阶段</th><th>状态</th><th>行数</th><th class="l">补充后解锁视角</th></tr></thead>
@@ -2702,35 +3507,54 @@
     const frozenRows = (d.frozen_snapshots || []).map((f) => `<tr><td>${esc(metricLabel(f.metric_name))}</td><td>${esc(f.period)}</td><td><b>${C.fmtYuan(f.value_cents)}</b></td><td>${esc(String(f.cutoff_at || "").slice(0, 16).replace("T", " "))}</td></tr>`).join("");
     const arRows = (d.ar_customers || []).map((a) => `<tr>${clipCell(a.customer_name)}<td>${esc(a.snapshot_date)}</td><td><b>${C.fmtYuan(a.balance_cents)}</b></td></tr>`).join("");
     const gp1Card = k.gross_profit_one_cents == null
-      ? kpiBox("毛利一", "未接入", "待补商品进价", "", "n")
+      ? kpiBox("毛利一", "未接入", "待补商品进价", "", "n", { badgeText: "缺进价", badgeCls: "p-n" })
       : (k.cost_coverage_status === "partial"
-        ? kpiBox("毛利一（部分）", C.fmtYuan(k.gross_profit_one_cents), `毛利率 ${fmtPct(k.gross_margin_one_pct)} · 覆盖 ${k.covered_cost_rows || 0}/${k.total_cost_rows || 0}`, k.gross_profit_one_cents < 0 ? "neg" : "pos", k.gross_profit_one_cents < 0 ? "r" : "g")
-        : kpiBox("毛利一", C.fmtYuan(k.gross_profit_one_cents), `毛利率 ${fmtPct(k.gross_margin_one_pct)}`, k.gross_profit_one_cents < 0 ? "neg" : "pos", k.gross_profit_one_cents < 0 ? "r" : "g"));
+        ? moneyKpiBox("毛利一（部分）", k.gross_profit_one_cents, `成本覆盖 ${k.covered_cost_rows || 0}/${k.total_cost_rows || 0} 行`, k.gross_profit_one_cents < 0 ? "neg" : "pos", k.gross_profit_one_cents < 0 ? "r" : "g", { badgeText: `毛利率 ${fmtPct1(k.gross_margin_one_pct)}`, badgeCls: k.gross_profit_one_cents < 0 ? "p-r" : "p-g" })
+        : moneyKpiBox("毛利一", k.gross_profit_one_cents, `已核成本销售毛利 · 悬停看精确原值`, k.gross_profit_one_cents < 0 ? "neg" : "pos", k.gross_profit_one_cents < 0 ? "r" : "g", { badgeText: `毛利率 ${fmtPct1(k.gross_margin_one_pct)}`, badgeCls: k.gross_profit_one_cents < 0 ? "p-r" : "p-g" }));
     const gp2Card = k.gross_profit_one_cents == null && b.fee_ledger_ready
-      ? kpiBox("扣费后毛利二", "未接入", "待补商品进价", "", "n")
+      ? kpiBox("扣费后毛利二", "未接入", "待补商品进价", "", "n", { badgeText: "缺进价", badgeCls: "p-n" })
       : ((b.fee_ledger_ready && k.gp2_applicable !== false)
-        ? kpiBox("扣费后毛利二", C.fmtYuan(k.gross_profit_two_cents), `补偿 ${C.fmtYuan(k.confirmed_comp_cents)} · 垫付 ${C.fmtYuan(k.advanced_cents)}`, k.gross_profit_two_cents < 0 ? "neg" : "pos", k.gross_profit_two_cents < 0 ? "r" : "g")
-        : kpiBox("扣费后毛利二", b.fee_ledger_ready ? "仅整月可算" : "未接入", b.fee_ledger_ready ? "切回整月全盘查看" : "待补费用与返利台账", "", "n"));
+        ? moneyKpiBox("扣费后毛利二", k.gross_profit_two_cents, `补偿 ${fmtMoneyText(k.confirmed_comp_cents)} · 垫付 ${fmtMoneyText(k.advanced_cents)}`, k.gross_profit_two_cents < 0 ? "neg" : "pos", k.gross_profit_two_cents < 0 ? "r" : "g", { badgeText: "净额毛利二", badgeCls: k.gross_profit_two_cents < 0 ? "p-r" : "p-g" })
+        : kpiBox("扣费后毛利二", b.fee_ledger_ready ? "仅整月可算" : "未接入", b.fee_ledger_ready ? "切回整月全盘查看" : "待补费用与返利台账", "", "n", { badgeText: "口径受限", badgeCls: "p-n" }));
     const dimTitle = hasDimGp
       ? (d.dimension_margin_mode === "order_route" ? "区域 / 线路经营毛利" : "维度 / 线路已核毛利")
       : "区域 / 线路销售分布";
     const dimMeta = hasDimGp
       ? (d.dimension_margin_mode === "order_route" ? "来自销售单区域" : "")
       : "未接进价（暂不显示毛利）";
-    const feeMixBlock = (d.fee_mix || []).length
-      ? `<div style="margin-top:14px">${card("期间费用构成", '<div id="fn-feemix" class="ch s"></div>')}</div>`
+    const feeMixList = d.fee_mix || [];
+    const feeMixTotal = feeMixList.reduce((acc, x) => acc + Number(x.value || 0), 0);
+    const feeColors = ["#4f46e5", "#2563eb", "#0ea5e9", "#16a34a", "#f59e0b", "#8b5cf6", "#ec4899"];
+    const feeBarsHtml = feeMixList
+      .map((item, idx) => {
+        const val = Number(item.value || 0);
+        const pct = feeMixTotal > 0 ? (val / feeMixTotal) * 100 : 0;
+        const col = feeColors[idx % feeColors.length];
+        return `
+          <div class="fee-bar-row">
+            <div class="fee-bar-top">
+              <span><b>${esc(item.label)}</b></span>
+              <span><b>${esc(C.fmtYuan(val))}</b> <span class="sub">(${pct.toFixed(1)}%)</span></span>
+            </div>
+            <div class="fee-bar-track"><i style="width:${Math.max(4, pct).toFixed(1)}%;background:${col}"></i></div>
+          </div>
+        `;
+      })
+      .join("");
+    const feeMixBlock = feeMixList.length
+      ? `<div class="grid g2" style="margin-top:14px">${card("期间费用构成", '<div id="fn-feemix" class="ch s"></div>', `合计 ${fmtMoneyText(feeMixTotal)}`)}${card("费用项目金额与占比明细", `<div class="fee-bar-list">${feeBarsHtml}</div>`, `共 ${feeMixList.length} 项费用`)}</div>`
       : (d.fee_mix_scope_note
         ? `<div style="margin-top:14px">${card("期间费用构成", `<p class="sub" style="padding:10px 4px">${esc(d.fee_mix_scope_note)}</p>`, "整月全盘口径")}</div>`
         : "");
 
     return `
       ${env.availability.status === "partial" ? missBox("部分财务报表", env.availability) : ""}
-      ${sec("01", "核心财务损益与应收")}
+      ${sec("01", "核心财务损益与应收", "金额按万规整 · 悬停查看精确到分原值")}
       <div class="grid g4">
-        ${kpiBox("净销售额", fmtYuanOrPending(k.net_sales_cents), `退前 ${fmtYuanOrPending(k.gross_sales_cents)} · 退货 ${fmtYuanOrPending(k.returns_cents)}`, "", "b")}
+        ${moneyKpiBox("净销售额", k.net_sales_cents, `退前 ${fmtMoneyText(k.gross_sales_cents)} · 退货 ${fmtMoneyText(k.returns_cents)}`, "", "b", { badgeText: "净销口径", badgeCls: "p-b" })}
         ${gp1Card}
         ${gp2Card}
-        ${b.ar_ready ? kpiBox("最新应收余额", C.fmtYuan(k.ar_balance_cents), `快照 ${k.ar_snapshot_date || "—"}` + (b.payments_ready ? ` · 收款 ${C.fmtYuan(k.payment_total_cents)}` : ""), "", "o") : kpiBox("应收余额", "未接入", "待补客户应收表", "", "n")}
+        ${b.ar_ready ? moneyKpiBox("最新应收余额", k.ar_balance_cents, `快照 ${k.ar_snapshot_date || "—"}` + (b.payments_ready ? ` · 收款 ${fmtMoneyText(k.payment_total_cents)}` : ""), "", "o", { badgeText: "应收敞口", badgeCls: "p-o" }) : kpiBox("应收余额", "未接入", "待补客户应收表", "", "n", { badgeText: "未接入", badgeCls: "p-n" })}
       </div>
       ${sec("02", "损益瀑布桥与区域分布")}
       <div class="grid g2">
@@ -2740,7 +3564,7 @@
       ${feeMixBlock}
       ${sec("03", "冻结对账差异与客户应收")}
       <div class="grid g2">
-        ${card("月结冻结快照与跨月反过账差异", `<div class="tw"><table><thead><tr><th>指标</th><th>期间</th><th>原冻结</th><th>重算值</th><th>差异</th><th class="l">变动原单</th></tr></thead><tbody>${diffRows || '<tr><td colspan="6" class="l">暂无跨月反过账差异</td></tr>'}</tbody></table></div>` + (frozenRows ? `<div class="tw" style="margin-top:10px"><table><thead><tr><th>已冻结指标</th><th>期间</th><th>冻结值</th><th>截数时点</th></tr></thead><tbody>${frozenRows}</tbody></table></div>` : ""))}
+        ${card("月结冻结快照与跨月反过账差异", `<div class="tw"><table class="tbl-compact"><thead><tr><th>指标</th><th>期间</th><th>原冻结</th><th>重算值</th><th>差异</th><th class="l">变动原单</th></tr></thead><tbody>${diffRows || '<tr><td colspan="6" class="l">暂无跨月反过账差异</td></tr>'}</tbody></table></div>` + (frozenRows ? `<div class="tw" style="margin-top:10px"><table class="tbl-compact"><thead><tr><th>已冻结指标</th><th>期间</th><th>冻结值</th><th>截数时点</th></tr></thead><tbody>${frozenRows}</tbody></table></div>` : ""))}
         ${b.ar_ready ? card("客户应收余额排行", `<div class="tw"><table><thead><tr><th>客户</th><th>快照日</th><th>应收余额</th></tr></thead><tbody>${arRows || '<tr><td colspan="3" class="l">暂无应收明细</td></tr>'}</tbody></table></div>`) : missBox("客户应收账款", { missing_tables: ["std_ar_snapshots"], missing_dimensions: [], unlock_hint: "导入客户应收余额表后展示客户欠款排行" })}
       </div>
     `;
@@ -2758,6 +3582,32 @@
     }
   }
 
+  function buildProcStockRowsHtml(stockList, hasExpiry, statusFilter, whFilter) {
+    let filtered = stockList || [];
+    if (statusFilter && statusFilter !== "all") {
+      filtered = filtered.filter((it) => {
+        if (statusFilter === "near_expiry") {
+          return it.stock_status === "near_expiry" || String(it.expiry_status || "").includes("临期");
+        }
+        return String(it.stock_status || "") === statusFilter;
+      });
+    }
+    if (whFilter && whFilter !== "all") {
+      filtered = filtered.filter((it) => String(it.warehouse_name || "") === whFilter);
+    }
+    if (!filtered.length) {
+      return `<tr><td colspan="${hasExpiry ? 7 : 6}" class="l">当前筛选下暂无匹配库存项</td></tr>`;
+    }
+    return filtered.map((it) => {
+      const label = STOCK_STATUS_LABELS[it.stock_status] || it.stock_status;
+      const expRaw = String(it.expiry_status || "");
+      const expCell = !expRaw || expRaw.includes("缺效期依据")
+        ? `<td class="l" style="color:var(--muted)">—</td>`
+        : `<td class="l"><span class="pill ${expRaw.includes("过期") || expRaw.includes("-") ? "p-r" : expRaw.includes("临期") ? "p-o" : "p-g"}">${esc(expRaw)}</span></td>`;
+      return `<tr>${clipCell(it.warehouse_name, "cell-clip-sm")}${skuCellHtml(it.sku, it.product_name)}<td>${it.available != null ? esc(it.available) : "—"}</td><td>${it.daily_avg_base_qty != null ? esc(it.daily_avg_base_qty) : "—"}</td><td title="${it.days_of_supply == null ? "近30天无销量" : ""}">${it.days_of_supply != null ? it.days_of_supply + " 天" : "—"}</td><td><span class="pill ${it.stock_status === "stockout_risk" ? "p-r" : it.stock_status === "overstock_risk" ? "p-o" : "p-g"}">${esc(label)}</span></td>${hasExpiry ? expCell : ""}</tr>`;
+    }).join("");
+  }
+
   function renderProcurement(env) {
     if (env.availability.status === "locked") return missBox("库存与采购", env.availability);
     const d = env.data;
@@ -2767,14 +3617,7 @@
     const scopeTag = hasFilterScope ? "（已按筛选同步）" : "";
     const stockList = d.stock_items || [];
     const hasExpiry = stockList.some((it) => it.expiry_status && !String(it.expiry_status).includes("缺效期依据"));
-    const stockRows = stockList.map((it) => {
-      const label = STOCK_STATUS_LABELS[it.stock_status] || it.stock_status;
-      const expRaw = String(it.expiry_status || "");
-      const expCell = !expRaw || expRaw.includes("缺效期依据")
-        ? `<td class="l" style="color:var(--muted)">—</td>`
-        : `<td class="l"><span class="pill ${expRaw.includes("过期") || expRaw.includes("-") ? "p-r" : expRaw.includes("临期") ? "p-o" : "p-g"}">${esc(expRaw)}</span></td>`;
-      return `<tr>${clipCell(it.warehouse_name, "cell-clip-sm")}${skuCellHtml(it.sku, it.product_name)}<td>${it.available != null ? esc(it.available) : "—"}</td><td>${it.daily_avg_base_qty != null ? esc(it.daily_avg_base_qty) : "—"}</td><td title="${it.days_of_supply == null ? "近30天无销量" : ""}">${it.days_of_supply != null ? it.days_of_supply + " 天" : "—"}</td><td><span class="pill ${it.stock_status === "stockout_risk" ? "p-r" : it.stock_status === "overstock_risk" ? "p-o" : "p-g"}">${esc(label)}</span></td>${hasExpiry ? expCell : ""}</tr>`;
-    }).join("");
+    const stockRows = buildProcStockRowsHtml(stockList, hasExpiry, state.procStatusFilter, state.procWhFilter);
     const poRows = (d.purchase_orders || []).map((p) => `<tr><td>${docLinkHtml(p.doc_no, p.detail_url, "evidence")}</td><td>${esc(p.business_date)}</td>${clipCell(p.supplier_name)}<td>${p.line_count}</td><td>${p.total_base_qty}</td>${k.cost_visible ? `<td>${C.fmtYuan(p.amount_cents)}</td><td>${C.fmtYuan(p.min_unit_price_cents)}~${C.fmtYuan(p.max_unit_price_cents)}</td>` : ""}</tr>`).join("");
 
     const stockTotalCnt = Number(d.stock_items_total_count || stockList.length);
@@ -2787,15 +3630,13 @@
     const deadLots = Number(dead.lot_count || 0);
     const deadItems = Array.isArray(dead.items) ? dead.items : [];
     const hasSellableVal = k.cost_visible && k.sellable_inventory_value_cents != null;
-    const invValDisplay = hasSellableVal
-      ? C.fmtYuan(k.sellable_inventory_value_cents)
-      : (k.inventory_value_cents != null ? C.fmtYuan(k.inventory_value_cents) : "未接入");
+    const invValCents = hasSellableVal ? k.sellable_inventory_value_cents : k.inventory_value_cents;
     const invValTitle = deadLots > 0 && k.expired_dead_stock_value_cents != null ? "有效可售库存货值" : "最新库存估值";
     const invValSubParts = [];
     if (deadLots > 0 && k.expired_dead_stock_value_cents != null && k.inventory_value_cents != null) {
-      invValSubParts.push(`账面总值 ${C.fmtYuan(k.inventory_value_cents)}，已剔除过期死货 ${C.fmtYuan(k.expired_dead_stock_value_cents)}`);
+      invValSubParts.push(`账面总值 ${fmtMoneyText(k.inventory_value_cents)}，已剔除过期死货 ${fmtMoneyText(k.expired_dead_stock_value_cents)}`);
     } else if (k.inventory_value_cents != null) {
-      invValSubParts.push(k.missing_cost_skus ? `另有 ${k.missing_cost_skus} 品缺进价` : "成本齐全");
+      invValSubParts.push(k.missing_cost_skus ? `另有 ${k.missing_cost_skus} 品缺进价` : "成本齐全 · 悬停看精确原值");
     } else {
       invValSubParts.push("待补商品进价");
     }
@@ -2810,9 +3651,9 @@
         <div style="margin-top:14px">
           ${card(
             "⚠️ 账面已过期未核销死货清单（已自动隔离，不污染可售库存）",
-            `<div style="margin-bottom:10px;padding:9px 12px;border-radius:8px;background:#fff5f5;border:1px solid #fecaca;color:#991b1b;font-size:12.5px">以下 <b>${deadLots}</b> 个批次（涉及 <b>${dead.sku_count || 0}</b> 个商品，合计 <b>${dead.total_qty || 0}</b> 件${k.cost_visible && dead.total_value_cents != null ? `，账面估值 <b>${C.fmtYuan(dead.total_value_cents)}</b>` : ""}）已超过真实保质期但仍在 ERP 账面上未做报损核销。系统已将其自动剥离，避免影响正常在售库存的效期判断与周转测算。</div>
+            `<div class="dead-alert-box">以下 <b>${deadLots}</b> 个批次（涉及 <b>${dead.sku_count || 0}</b> 个商品，合计 <b>${dead.total_qty || 0}</b> 件${k.cost_visible && dead.total_value_cents != null ? `，账面估值 <b>${C.fmtYuan(dead.total_value_cents)}</b>` : ""}）已超过真实保质期但仍在 ERP 账面上未做报损核销。系统已将其自动剥离，避免影响正常在售库存的效期判断与周转测算。</div>
             <details${deadLots <= 15 ? " open" : ""}>
-              <summary style="cursor:pointer;font-size:13px;font-weight:600;color:var(--brand);margin-bottom:8px">展开 / 收起待核销过期死货明细（共 ${deadLots} 批${dead.truncated ? "，展示前 100 批" : ""}）</summary>
+              <summary style="cursor:pointer;font-size:13px;font-weight:600;color:var(--brand2);margin-bottom:8px">展开 / 收起待核销过期死货明细（共 ${deadLots} 批${dead.truncated ? "，展示前 100 批" : ""}）</summary>
               <div class="tw"><table class="sticky-col"><thead><tr><th>仓库</th><th class="l">商品名称</th><th>生产日期</th><th>到期日期</th><th>过期天数</th><th>过期数量</th>${k.cost_visible ? "<th>待核销账面额</th>" : ""}</tr></thead><tbody>${deadRows}</tbody></table></div>
             </details>`,
             `${deadLots} 批待报损核销`
@@ -2820,15 +3661,35 @@
         </div>
       `
       : "";
+
+    // 卡片即筛选：库存风险状态 + 分仓一键筛选明细表
+    const whNames = [];
+    stockList.forEach((it) => {
+      if (it.warehouse_name && !whNames.includes(it.warehouse_name)) whNames.push(it.warehouse_name);
+    });
+    const procCafHtml = b.stock_ready && stockList.length
+      ? `<div class="caf-strip" id="proc-caf-strip">
+          <button type="button" class="caf-card${state.procStatusFilter === "all" && state.procWhFilter === "all" ? " on" : ""}" data-proc-st="all"><span class="caf-k">全部可售仓品</span><span class="caf-v">${stockList.length} 项</span><span class="caf-s">点击重置筛选</span></button>
+          <button type="button" class="caf-card c-red${state.procStatusFilter === "stockout_risk" ? " on" : ""}" data-proc-st="stockout_risk"><span class="caf-k">缺货风险</span><span class="caf-v">${k.stockout_risk || 0} 项</span><span class="caf-s">优先安排补采</span></button>
+          <button type="button" class="caf-card c-org${state.procStatusFilter === "near_expiry" ? " on" : ""}" data-proc-st="near_expiry"><span class="caf-k">临期预警</span><span class="caf-v">${k.near_expiry || 0} 项</span><span class="caf-s">启动搭赠清库</span></button>
+          <button type="button" class="caf-card c-yel${state.procStatusFilter === "overstock_risk" ? " on" : ""}" data-proc-st="overstock_risk"><span class="caf-k">积压风险</span><span class="caf-v">${k.overstock_risk || 0} 项</span><span class="caf-s">控制进货节奏</span></button>
+          <button type="button" class="caf-card c-grn${state.procStatusFilter === "healthy" ? " on" : ""}" data-proc-st="healthy"><span class="caf-k">库存健康</span><span class="caf-v">${k.healthy || 0} 项</span><span class="caf-s">周转正常</span></button>
+          ${whNames.slice(0, 4).map((wh) => {
+            const cnt = stockList.filter((x) => x.warehouse_name === wh).length;
+            return `<button type="button" class="caf-card c-pur${state.procWhFilter === wh ? " on" : ""}" data-proc-wh="${esc(wh)}"><span class="caf-k">${esc(wh)}</span><span class="caf-v">${cnt} 项</span><span class="caf-s">按仓库筛选</span></button>`;
+          }).join("")}
+        </div>`
+      : "";
+
     return `
-      ${sec("01", `库存风险与采购概览${scopeTag}`)}
+      ${sec("01", `库存风险与采购概览${scopeTag}`, "点击状态或仓库小卡立即筛选库存周转明细")}
       <div class="grid g4">
         ${b.stock_ready && k.stockout_risk != null
-          ? kpiBox("缺货 / 积压 / 临期", `${k.stockout_risk} / ${k.overstock_risk} / ${k.near_expiry}`, `健康 ${k.healthy} 项` + (deadLots > 0 ? ` · 已隔离过期死货 ${deadLots} 批` : "") + (k.pending_available > 0 ? ` · 可售待核 ${k.pending_available}` : ""), "", k.stockout_risk > 0 ? "r" : "g")
-          : kpiBox("库存预警", "未接入", "待补仓库库存快照", "", "n")}
-        ${k.cost_visible ? kpiBox(invValTitle, invValDisplay, invValSubParts.join(" · "), "", k.inventory_value_cents != null ? "b" : "n") : kpiBox("库存估值", "已脱敏", "当前岗位不展示进价", "", "n")}
-        ${kpiBox("采购订单 / 供应商", `${k.po_count} 单`, `供应商 ${k.supplier_count} 家`, "", "b")}
-        ${k.cost_visible && b.po_ready ? kpiBox("期间采购金额", C.fmtYuan(k.total_po_amount_cents), "按采购订单汇总", "", "b") : kpiBox("采购金额", b.po_ready ? "已脱敏" : "未接入", b.po_ready ? "当前岗位不展示进价" : "待补采购订单", "", "n")}
+          ? kpiBox("缺货 / 积压 / 临期", `${k.stockout_risk} / ${k.overstock_risk} / ${k.near_expiry}`, `健康 ${k.healthy} 项` + (deadLots > 0 ? ` · 已隔离过期死货 ${deadLots} 批` : "") + (k.pending_available > 0 ? ` · 可售待核 ${k.pending_available}` : ""), "", k.stockout_risk > 0 ? "r" : "g", { badgeText: deadLots > 0 ? `死货 ${deadLots} 批` : "效期监控", badgeCls: deadLots > 0 || k.near_expiry > 0 ? "p-r" : "p-g" })
+          : kpiBox("库存预警", "未接入", "待补仓库库存快照", "", "n", { badgeText: "未接入", badgeCls: "p-n" })}
+        ${k.cost_visible ? (invValCents != null ? moneyKpiBox(invValTitle, invValCents, invValSubParts.join(" · "), "", "b", { badgeText: "货值监控", badgeCls: "p-b" }) : kpiBox(invValTitle, "未接入", invValSubParts.join(" · "), "", "n")) : kpiBox("库存估值", "已脱敏", "当前岗位不展示进价", "", "n")}
+        ${kpiBox("采购订单 / 供应商", `${k.po_count}`, `供应商 ${k.supplier_count} 家`, "", "b", { rawValHtml: `${esc(k.po_count)}<span class="unit">单</span>`, badgeText: `${k.supplier_count} 家供应商`, badgeCls: "p-p" })}
+        ${k.cost_visible && b.po_ready ? moneyKpiBox("期间采购金额", k.total_po_amount_cents, "按采购订单汇总 · 悬停看精确原值", "", "b", { badgeText: "采买总额", badgeCls: "p-b" }) : kpiBox("采购金额", b.po_ready ? "已脱敏" : "未接入", b.po_ready ? "当前岗位不展示进价" : "待补采购订单", "", "n")}
       </div>
       ${sec("02", "分仓结构与可售天数诊断")}
       <div class="grid g2">
@@ -2837,7 +3698,8 @@
       </div>
       ${sec("03", "仓 × 品库存明细与采购追踪")}
       ${deadCardHtml}
-      <div style="margin-top:14px">${b.stock_ready ? card("仓 × 品正常可售库存周转明细", `<div class="tw"><table class="sticky-col"><thead><tr><th>仓库</th><th class="l">商品名称</th><th>可售量</th><th>日均销</th><th>可售天数</th><th>状态</th>${hasExpiry ? '<th class="l">效期判断</th>' : ""}</tr></thead><tbody>${stockRows || `<tr><td colspan="${hasExpiry ? 7 : 6}" class="l">暂无库存快照</td></tr>`}</tbody></table></div>`, stockMeta) : missBox("仓库库存快照", { missing_tables: ["std_inventory_snapshots"], missing_dimensions: [], unlock_hint: "导入库存查询表解锁周转分析" })}</div>
+      ${procCafHtml}
+      <div style="margin-top:10px">${b.stock_ready ? card("仓 × 品正常可售库存周转明细", `<div class="tw"><table class="sticky-col"><thead><tr><th>仓库</th><th class="l">商品名称</th><th>可售量</th><th>日均销</th><th>可售天数</th><th>状态</th>${hasExpiry ? '<th class="l">效期判断</th>' : ""}</tr></thead><tbody id="proc-stock-tbody">${stockRows}</tbody></table></div>`, stockMeta) : missBox("仓库库存快照", { missing_tables: ["std_inventory_snapshots"], missing_dimensions: [], unlock_hint: "导入库存查询表解锁周转分析" })}</div>
       <div style="margin-top:14px">${b.po_ready ? card("采购订单与供应商明细", `<div class="tw"><table><thead><tr><th>采购单号</th><th>业务日期</th><th>供应商</th><th>明细行</th><th>基础数量</th>${k.cost_visible ? "<th>订单金额</th><th>进价区间</th>" : ""}</tr></thead><tbody>${poRows || '<tr><td colspan="7" class="l">期间暂无采购单</td></tr>'}</tbody></table></div>`) : missBox("采购订单", { missing_tables: ["std_purchase_orders"], missing_dimensions: [], unlock_hint: "导入采购订单解锁进价追踪" })}</div>
     `;
   }
@@ -2847,7 +3709,11 @@
     C.donut($("pr-wh"), { rows: env.data.warehouse_distribution || [], centerTitle: "总可用量", height: 280 });
     const k = env.data.kpi || {};
     const useQty = Boolean(k.stock_chart_uses_qty || !k.cost_visible || k.inventory_value_cents == null);
-    const dosRows = (env.data.sku_chart || []).map((r) => {
+    const rawDos = env.data.sku_chart || [];
+    const topDos = rawDos.length > 12
+      ? [...rawDos].sort((a, b) => Number(b.barValue || 0) - Number(a.barValue || 0)).slice(0, 12)
+      : rawDos;
+    const dosRows = topDos.map((r) => {
       const disp = String(r.display_label || r.label || "").trim();
       return {
         ...r,
@@ -2864,6 +3730,46 @@
       formatBar: useQty ? (v) => String(v) : C.fmtYuan,
       height: 280,
     });
+
+    const stockList = env.data.stock_items || [];
+    const hasExpiry = stockList.some((it) => it.expiry_status && !String(it.expiry_status).includes("缺效期依据"));
+    const refreshProcRows = () => {
+      const tbody = $("proc-stock-tbody");
+      if (tbody) {
+        tbody.innerHTML = buildProcStockRowsHtml(stockList, hasExpiry, state.procStatusFilter, state.procWhFilter);
+      }
+      const strip = $("proc-caf-strip");
+      if (strip && typeof strip.querySelectorAll === "function") {
+        strip.querySelectorAll("button[data-proc-st]").forEach((b) => {
+          const isAll = b.dataset.procSt === "all";
+          const on = isAll
+            ? state.procStatusFilter === "all" && state.procWhFilter === "all"
+            : state.procStatusFilter === b.dataset.procSt;
+          if (b.classList) b.classList.toggle("on", on);
+        });
+        strip.querySelectorAll("button[data-proc-wh]").forEach((b) => {
+          if (b.classList) b.classList.toggle("on", state.procWhFilter === b.dataset.procWh);
+        });
+      }
+    };
+    const strip = $("proc-caf-strip");
+    if (strip && typeof strip.querySelectorAll === "function") {
+      strip.querySelectorAll("button[data-proc-st]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const v = btn.dataset.procSt || "all";
+          state.procStatusFilter = v;
+          if (v === "all") state.procWhFilter = "all";
+          refreshProcRows();
+        });
+      });
+      strip.querySelectorAll("button[data-proc-wh]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const v = btn.dataset.procWh || "all";
+          state.procWhFilter = state.procWhFilter === v ? "all" : v;
+          refreshProcRows();
+        });
+      });
+    }
   }
 
   function renderFulfillment(env) {
@@ -2944,16 +3850,14 @@
         ${kpiBox("盘点差异 / 单据冲突", `${k.count_diff_items} / ${k.carrier_conflict_count}`, "同一履约环节防重复计数", "", k.carrier_conflict_count > 0 ? "r" : "y")}
       </div>
       ${uncovRows ? `<div style="margin-top:14px">${card("缺出库交接凭据的订单", `<div class="tw"><table><thead><tr><th>原单号</th><th>业务日期</th><th>客户</th><th>订货量</th><th>状态</th></tr></thead><tbody>${uncovRows}</tbody></table></div>`)}</div>` : ""}
-      <div style="margin-top:14px">${card("按原单商品行履约对照（订 / 发 / 签 / 短缺）", `<div class="tw"><table class="sticky-col"><thead><tr><th>原单号</th><th>日期</th><th>商品名称</th><th>订货量</th><th>已证实发</th><th>签收量</th><th>发后短缺</th><th>交接状态</th></tr></thead><tbody>${olRows || '<tr><td colspan="8" class="l">暂无期间订单行</td></tr>'}</tbody></table></div>`)}</div>
-      <div class="grid g12" style="margin-top:14px">
-        ${card("订 / 发 / 签 / 净发四段对照", '<div id="fl-funnel" class="ch s"></div>')}
-        ${card("出库与退货履约链路明细", `<div class="tw"><table><thead><tr><th>类型</th><th>单号</th><th>日期</th><th>商品名称</th><th>基础量</th><th>关联状态</th><th class="l">订单匹配</th></tr></thead><tbody>${flRows || '<tr><td colspan="7" class="l">暂无出库/退货履约流水</td></tr>'}</tbody></table></div>`)}
-      </div>
-      <div style="margin-top:14px">${card("退货率排行（按区域 / 客户）", '<div id="fl-retrank" class="ch s"></div>', "按销退 ÷ 毛销售额计算")}</div>
       <div class="grid g2" style="margin-top:14px">
-        ${b.counts_ready ? card("单仓盘点与应存差异", `<div class="tw"><table><thead><tr><th>盘点单</th><th>日期</th><th>仓库</th><th>商品</th><th>应存</th><th>实盘</th><th>差异</th></tr></thead><tbody>${cdRows || '<tr><td colspan="7" class="l">暂无盘点单</td></tr>'}</tbody></table></div>`) : missBox("仓库盘点单", { missing_tables: ["std_stock_counts"], missing_dimensions: [], unlock_hint: "导入盘点单解锁应存差异核对" })}
-        ${b.moves_ready ? card("库存出入库移动流水", `<div class="tw"><table><thead><tr><th>流水单</th><th>日期</th><th>类型</th><th>商品名称</th><th>出仓</th><th>入仓</th><th>基础量</th><th>来源单</th></tr></thead><tbody>${mvRows || '<tr><td colspan="8" class="l">暂无库存移动流水</td></tr>'}</tbody></table></div>`) : missBox("库存出入库流水", { missing_tables: ["std_inventory_moves"], missing_dimensions: [], unlock_hint: "导入库存移动表解锁出入库追溯" })}
+        ${card("订 / 发 / 签 / 净发四段对照", '<div id="fl-funnel" class="ch s"></div>', "按订单、出库、签收、净发四阶段核对")}
+        ${card("退货率排行（按区域 / 客户）", '<div id="fl-retrank" class="ch s"></div>', "按销退 ÷ 毛销售额计算")}
       </div>
+      <div style="margin-top:14px">${card("按原单商品行履约对照（订 / 发 / 签 / 短缺）", `<div class="tw"><table class="sticky-col"><thead><tr><th>原单号</th><th>日期</th><th>商品名称</th><th>订货量</th><th>已证实发</th><th>签收量</th><th>发后短缺</th><th>交接状态</th></tr></thead><tbody>${olRows || '<tr><td colspan="8" class="l">暂无期间订单行</td></tr>'}</tbody></table></div>`)}</div>
+      <div style="margin-top:14px">${card("出库与退货履约链路明细", `<div class="tw"><table class="sticky-col"><thead><tr><th>类型</th><th>单号</th><th>日期</th><th>商品名称</th><th>基础量</th><th>关联状态</th><th class="l">订单匹配</th></tr></thead><tbody>${flRows || '<tr><td colspan="7" class="l">暂无出库/退货履约流水</td></tr>'}</tbody></table></div>`)}</div>
+      <div style="margin-top:14px">${b.counts_ready ? card("单仓盘点与应存差异", `<div class="tw"><table class="sticky-col"><thead><tr><th>盘点单</th><th>日期</th><th>仓库</th><th>商品</th><th>应存</th><th>实盘</th><th>差异</th></tr></thead><tbody>${cdRows || '<tr><td colspan="7" class="l">暂无盘点单</td></tr>'}</tbody></table></div>`) : missBox("仓库盘点单", { missing_tables: ["std_stock_counts"], missing_dimensions: [], unlock_hint: "导入盘点单解锁应存差异核对" })}</div>
+      <div style="margin-top:14px">${b.moves_ready ? card("库存出入库移动流水", `<div class="tw"><table class="sticky-col"><thead><tr><th>流水单</th><th>日期</th><th>类型</th><th>商品名称</th><th>出仓</th><th>入仓</th><th>基础量</th><th>来源单</th></tr></thead><tbody>${mvRows || '<tr><td colspan="8" class="l">暂无库存移动流水</td></tr>'}</tbody></table></div>`) : missBox("库存出入库流水", { missing_tables: ["std_inventory_moves"], missing_dimensions: [], unlock_hint: "导入库存移动表解锁出入库追溯" })}</div>
     `;
   }
 
@@ -2973,7 +3877,7 @@
     const d = env.data;
     const k = d.kpi || {};
     const skuRows = (d.sku_roi || []).map((r) => `<tr>${skuCellHtml(r.sku, r.product_name)}<td>${r.line_count}</td><td>${r.net_sales_cents != null ? C.fmtYuan(r.net_sales_cents) : "不适用"}</td><td>${C.fmtYuan(r.fee_cents)}</td><td>${fmtPct(r.fee_rate_pct)}</td></tr>`).join("");
-    const unallocRows = (d.unallocated_fees || []).map((u) => `<tr><td>${docLinkHtml(u.doc_no, u.detail_url, "evidence")}</td><td>${esc(u.line_no)}</td><td>${esc(u.business_date)}</td><td>${esc(u.charge_type)}</td><td>${C.fmtYuan(u.amount_cents)}</td></tr>`).join("");
+    const unallocRows = (d.unallocated_fees || []).map((u) => `<tr><td>${docLinkHtml(u.doc_no, u.detail_url, "evidence")}${u.line_no ? `<span class="sub" style="margin-left:4px">#${esc(u.line_no)}</span>` : ""}</td><td>${esc(u.business_date)}</td><td>${esc(u.charge_type)}</td><td>${C.fmtYuan(u.amount_cents)}</td></tr>`).join("");
     const ldRows = (d.ledger_entries || []).map((l) => {
       const evLbl = BIZ_EVIDENCE_LABELS[l.evidence_status] || l.evidence_status;
       return `<tr><td>${esc(l.period)}</td>${clipCell(l.counterparty, "cell-clip-sm")}${clipCell(l.item_name, "cell-clip-sm")}<td>${C.fmtYuan(l.receivable_cents)}</td><td>${C.fmtYuan(l.received_cents)}</td><td>${C.fmtYuan(l.confirmed_comp_cents)}</td><td>${C.fmtYuan(l.advanced_cents)}</td><td>${C.fmtYuan(l.cost_offset_cents)}</td><td><span class="pill ${l.evidence_status === "complete" ? "p-g" : "p-o"}">${esc(evLbl)}</span></td></tr>`;
@@ -2991,9 +3895,9 @@
       const kpiGridCls = b.receipts_ready ? "grid g4" : "grid g3";
       const rightCard = skuRows
         ? card("分商品费用投产表", `<div class="tw"><table class="sticky-col"><thead><tr><th>商品名称</th><th>费用行数</th><th>净销售额</th><th>归属费用额</th><th>费销比</th></tr></thead><tbody>${skuRows}</tbody></table></div>`, d.sku_roi_scope_note || "")
-        : card("未分配到商品的公司级费用（单列）", `<div class="tw"><table><thead><tr><th>费用单</th><th>行</th><th>日期</th><th>费用类型</th><th>金额</th></tr></thead><tbody>${unallocRows || '<tr><td colspan="5" class="l">暂无期间公司级费用</td></tr>'}</tbody></table></div>`, "按原表如实单列，不强行均摊");
+        : card("未分配到商品的公司级费用（单列）", `<div class="tw"><table class="tbl-compact"><thead><tr><th>费用单</th><th>日期</th><th>费用类型</th><th>金额</th></tr></thead><tbody>${unallocRows || '<tr><td colspan="4" class="l">暂无期间公司级费用</td></tr>'}</tbody></table></div>`, "按原表如实单列，不强行均摊");
       const extraUnalloc = skuRows
-        ? `<div style="margin-top:14px">${card("未分配到商品的公司级费用（单列）", `<div class="tw"><table><thead><tr><th>费用单</th><th>行</th><th>日期</th><th>费用类型</th><th>金额</th></tr></thead><tbody>${unallocRows || '<tr><td colspan="5" class="l">暂无未分配费用</td></tr>'}</tbody></table></div>`)}</div>`
+        ? `<div style="margin-top:14px">${card("未分配到商品的公司级费用（单列）", `<div class="tw"><table class="tbl-compact"><thead><tr><th>费用单</th><th>日期</th><th>费用类型</th><th>金额</th></tr></thead><tbody>${unallocRows || '<tr><td colspan="4" class="l">暂无未分配费用</td></tr>'}</tbody></table></div>`)}</div>`
         : "";
       return `
         ${sec("01", "ERP 已登记费用与回款概览")}
@@ -3016,23 +3920,23 @@
 
     return `
       ${env.availability.status === "partial" ? missBox("部分费用与结算报表尚未接入", env.availability) : ""}
-      ${sec("01", "费用与厂家返利总览")}
+      ${sec("01", "费用与厂家返利总览", "金额按万规整 · 悬停查看精确到分原值")}
       <div class="grid g4">
-        ${kpiBox(k.fee_rate_applicable === false ? "已确认费用总额（全司）" : "已确认费用总额", b.fees_ready ? fmtYuanOrPending(k.total_fee_cents) : "待开通", !b.fees_ready ? "导入费用明细单后开通" : (k.fee_rate_applicable === false ? "局部筛选下不计算全盘费销比" : `费用率 ${fmtPct(k.fee_rate_pct)}`), "", "o")}
-        ${kpiBox("未分配公司级费用", b.fees_ready ? fmtYuanOrPending(k.unallocated_fee_cents) : "待开通", b.fees_ready ? "绝不强行均摊到单品" : "导入费用明细单后开通", "", "y")}
-        ${kpiBox("厂家确认补偿 / 垫付", b.ledger_ready ? `${fmtYuanOrPending(k.confirmed_comp_cents)} / ${fmtYuanOrPending(k.advanced_cents)}` : "待开通", b.ledger_ready ? `应收 ${fmtYuanOrPending(k.receivable_cents)} · 实收 ${fmtYuanOrPending(k.received_cents)}` : "导入费用与返利台账后开通", "", "g")}
-        ${kpiBox("已冲减成本返利披露", b.ledger_ready ? fmtYuanOrPending(k.cost_offset_cents) : "待开通", b.ledger_ready ? "已冲减成本部分不重复计入毛利二" : "导入费用与返利台账后开通", "", "b")}
+        ${b.fees_ready ? moneyKpiBox(k.fee_rate_applicable === false ? "已确认费用总额（全司）" : "已确认费用总额", k.total_fee_cents, k.fee_rate_applicable === false ? "局部筛选下不计算全盘费销比" : `占净销售费用率 ${fmtPct(k.fee_rate_pct)}`, "", "o", { badgeText: k.fee_rate_applicable === false ? "全司口径" : `费率 ${fmtPct1(k.fee_rate_pct)}`, badgeCls: "p-o" }) : kpiBox("已确认费用总额", "待开通", "导入费用明细单后开通", "", "n")}
+        ${b.fees_ready ? moneyKpiBox("未分配公司级费用", k.unallocated_fee_cents, "绝不强行均摊到单品", "", "y", { badgeText: "公司级单列", badgeCls: "p-y" }) : kpiBox("未分配公司级费用", "待开通", "导入费用明细单后开通", "", "n")}
+        ${b.ledger_ready ? moneyKpiBox("厂家确认补偿", k.confirmed_comp_cents, `垫付 ${fmtMoneyText(k.advanced_cents)} · 应收 ${fmtMoneyText(k.receivable_cents)} · 实收 ${fmtMoneyText(k.received_cents)}`, "", "g", { badgeText: "返利补偿", badgeCls: "p-g" }) : kpiBox("厂家确认补偿 / 垫付", "待开通", "导入费用与返利台账后开通", "", "n")}
+        ${b.ledger_ready ? moneyKpiBox("已冲减成本返利披露", k.cost_offset_cents, "已冲减成本部分不重复计入毛利二", "", "b", { badgeText: "防重复计数", badgeCls: "p-b" }) : kpiBox("已冲减成本返利披露", "待开通", "导入费用与返利台账后开通", "", "n")}
       </div>
       ${sec("02", "费用构成与商品投产比")}
       <div class="grid g2">
         ${card("费用结构构成（按费用类型）", '<div id="ex-mix" class="ch s"></div>')}
         ${card("分商品费用投产表", `<div class="tw"><table class="sticky-col"><thead><tr><th>商品名称</th><th>费用行数</th><th>净销售额</th><th>归属费用额</th><th>费销比</th></tr></thead><tbody>${skuRows || '<tr><td colspan="5" class="l">暂无归属到商品的费用</td></tr>'}</tbody></table></div>`, d.sku_roi_scope_note || "")}
       </div>
-      <div style="margin-top:14px">${card("期间费用发生日序走势", '<div id="ex-daily" class="ch s"></div>')}</div>
       <div class="grid g2" style="margin-top:14px">
-        ${card("未分配到商品的公司级费用（单列）", `<div class="tw"><table><thead><tr><th>费用单</th><th>行</th><th>日期</th><th>费用类型</th><th>金额</th></tr></thead><tbody>${unallocRows || '<tr><td colspan="5" class="l">暂无未分配费用</td></tr>'}</tbody></table></div>`)}
-        ${card("厂家返利与净额费用台账", `<div class="tw"><table class="sticky-col"><thead><tr><th>期间</th><th>交易方</th><th>事项</th><th>应收</th><th>实收</th><th>确认补偿</th><th>实际垫付</th><th>已冲减成本</th><th>凭据</th></tr></thead><tbody>${ldRows || '<tr><td colspan="9" class="l">暂无台账记录</td></tr>'}</tbody></table></div>`)}
+        ${card("期间费用发生日序走势", '<div id="ex-daily" class="ch s"></div>')}
+        ${card("未分配到商品的公司级费用（单列）", `<div class="tw"><table class="tbl-compact"><thead><tr><th>费用单</th><th>日期</th><th>费用类型</th><th>金额</th></tr></thead><tbody>${unallocRows || '<tr><td colspan="4" class="l">暂无未分配费用</td></tr>'}</tbody></table></div>`, "按原表如实单列，不强行均摊")}
       </div>
+      <div style="margin-top:14px">${card("厂家返利与净额费用台账", `<div class="tw"><table class="sticky-col"><thead><tr><th>期间</th><th>交易方</th><th>事项</th><th>应收</th><th>实收</th><th>确认补偿</th><th>实际垫付</th><th>已冲减成本</th><th>凭据</th></tr></thead><tbody>${ldRows || '<tr><td colspan="9" class="l">暂无台账记录</td></tr>'}</tbody></table></div>`)}</div>
       <div style="margin-top:14px">${card("结算 — 扣费 — 银行回单三单追踪表", `<div class="tw"><table class="sticky-col"><thead><tr><th>结算单</th><th>结算方</th><th>结算额</th><th>费用额</th><th>到账额</th><th class="l">业务凭据</th><th class="l">费用单</th><th class="l">银行回单</th></tr></thead><tbody>${stRows || '<tr><td colspan="8" class="l">暂无结算单</td></tr>'}</tbody></table></div>`)}</div>
     `;
   }
@@ -3133,6 +4037,7 @@
       }
       const env = await API.get(`/api/workbench/${tab}`, state.filters);
       if (seq !== tabRequestSeq || state.activeTab !== tab) return;
+      state.lastTabPayload = { tab, env };
       renderDisclosure(env.disclosure);
       if (tab === "overview") {
         main.innerHTML = renderOverview(env);
@@ -3192,10 +4097,111 @@
   }
 
   async function boot() {
+    // 1. 恢复用户偏好的深浅主题（默认浅色商业 SaaS 主题）
+    let savedTheme = "light";
+    try {
+      if (typeof global.localStorage !== "undefined" && global.localStorage) {
+        const stored = global.localStorage.getItem("smb_cockpit_theme");
+        if (stored === "dark" || stored === "light") savedTheme = stored;
+      }
+    } catch (_e) {
+      savedTheme = "light";
+    }
+    applyTheme(savedTheme, false);
+
+    const themeBtn = $("btn-theme-toggle");
+    if (themeBtn) {
+      themeBtn.addEventListener("click", () => {
+        applyTheme(state.theme === "dark" ? "light" : "dark", true);
+      });
+    }
+
+    const sbToggleBtn = $("btn-sb-toggle");
+    const shellEl = $("ck-shell");
+    const sbBackdrop = $("sb-backdrop");
+    if (sbToggleBtn && shellEl && shellEl.classList) {
+      sbToggleBtn.addEventListener("click", () => {
+        const isNarrow = typeof global.innerWidth === "number" && global.innerWidth <= 960;
+        if (isNarrow) {
+          shellEl.classList.toggle("sb-open-mobile");
+        } else {
+          shellEl.classList.toggle("sb-collapsed");
+          setTimeout(() => {
+            if (C && typeof C.resizeAll === "function") C.resizeAll();
+          }, 240);
+        }
+      });
+    }
+    if (sbBackdrop) {
+      sbBackdrop.addEventListener("click", closeMobileSidebar);
+    }
+
+    const brandHome = $("sb-brand-home");
+    if (brandHome) {
+      brandHome.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        goTab("overview");
+        closeMobileSidebar();
+      });
+    }
+
+    // 口径与截数顶栏弹窗
+    const calBtn = $("btn-caliber-info");
+    const calPop = $("caliber-popover");
+    const calClose = $("btn-caliber-close");
+    if (calBtn && calPop && calPop.classList) {
+      calBtn.addEventListener("click", (ev) => {
+        if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+        const isHidden = calPop.classList.toggle("hidden");
+        calBtn.setAttribute("aria-expanded", String(!isHidden));
+      });
+    }
+    if (calClose && calPop && calPop.classList) {
+      calClose.addEventListener("click", () => {
+        calPop.classList.add("hidden");
+        if (calBtn) calBtn.setAttribute("aria-expanded", "false");
+      });
+    }
+
+    // AI 参谋快捷按钮
+    const tbAiBtn = $("btn-tb-ai");
+    if (tbAiBtn) {
+      tbAiBtn.addEventListener("click", openAiAdvisorDrawer);
+    }
+
+    // 快捷时间胶囊（点击即切期）
+    const timePillsHost = $("tb-time-pills");
+    if (timePillsHost && typeof timePillsHost.querySelectorAll === "function") {
+      timePillsHost.querySelectorAll("button[data-time-preset]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          applyQuickTimePreset(btn.dataset.timePreset || "default");
+        });
+      });
+    }
+
+    // 演示岗位视角切换
+    const roleSel = $("sb-role-select");
+    if (roleSel) {
+      roleSel.addEventListener("change", () => {
+        state.demoRole = roleSel.value || "boss";
+        updateRoleSidebarUi();
+        renderNav();
+        if (state.activeTab === "overview" && state.lastTabPayload && state.lastTabPayload.tab === "overview") {
+          $("ck-main").innerHTML = renderOverview(state.lastTabPayload.env);
+          mountOverviewCharts(state.lastTabPayload.env);
+        }
+      });
+    }
+
     $("drawer-close").addEventListener("click", closeDrawer);
     $("drawer-close-bg").addEventListener("click", closeDrawer);
     document.addEventListener("click", async (e) => {
       const target = e.target;
+      const calWrap = $("caliber-pop-wrap");
+      if (calPop && calPop.classList && calWrap && (!target || !target.closest || !target.closest("#caliber-pop-wrap"))) {
+        calPop.classList.add("hidden");
+        if (calBtn) calBtn.setAttribute("aria-expanded", "false");
+      }
       const moreWrap = $("nav-more-wrap");
       if (moreWrap && (!target || !target.closest || !target.closest("#nav-more-wrap"))) {
         moreWrap.classList.remove("open");
@@ -3258,7 +4264,8 @@
       moreBtn.addEventListener("click", () => {
         const isCollapsed = advEl.classList.toggle("collapsed");
         moreBtn.setAttribute("aria-expanded", String(!isCollapsed));
-        moreBtn.innerHTML = `${isCollapsed ? "更多筛选" : "收起筛选"} <span id="flt-active-dot" class="flt-dot hidden">0</span> ${isCollapsed ? "▾" : "▴"}`;
+        if (moreBtn.classList) moreBtn.classList.toggle("active", !isCollapsed);
+        moreBtn.innerHTML = `<span>${isCollapsed ? "筛选" : "收起"}</span><span id="flt-active-dot" class="flt-dot hidden">0</span><span class="tb-caret">${isCollapsed ? "▾" : "▴"}</span>`;
         updateAdvancedFilterDot();
       });
     }
@@ -3278,10 +4285,14 @@
         $("flt-ps").value = start;
         $("flt-pe").value = end;
         state.filters.preset = "";
+        state.timePreset = "";
+        syncTimePillsUi();
       } else if (v === "7d" || v === "30d") {
         state.filters.preset = v;
+        state.timePreset = v === "30d" ? "30d" : "";
         $("flt-ps").value = "";
         $("flt-pe").value = "";
+        syncTimePillsUi();
       } else {
         state.filters.preset = "";
       }
@@ -3303,6 +4314,14 @@
       state.filters.category = $("flt-cat").value;
       state.filters.sku = $("flt-sku").value;
       updateAdvancedFilterDot();
+      updateHeaderMeta();
+      if (advEl && advEl.classList) advEl.classList.add("collapsed");
+      if (moreBtn && moreBtn.classList) {
+        moreBtn.classList.remove("active");
+        moreBtn.setAttribute("aria-expanded", "false");
+        moreBtn.innerHTML = '<span>筛选</span><span id="flt-active-dot" class="flt-dot hidden">0</span><span class="tb-caret">▾</span>';
+        updateAdvancedFilterDot();
+      }
       loadActiveTab();
     });
 
@@ -3322,6 +4341,7 @@
       const f = state.boot.filters;
       $("flt-ps").value = f.default_period_start;
       $("flt-pe").value = f.default_period_end;
+      state.timePreset = "default";
       state.filters.preset = "";
       state.filters.period_start = f.default_period_start;
       state.filters.period_end = f.default_period_end;
@@ -3331,7 +4351,9 @@
       state.filters.category = "";
       state.filters.sku = "";
       state.filters.dimension_as_of = "event_date";
+      syncTimePillsUi();
       updateAdvancedFilterDot();
+      updateHeaderMeta();
       loadActiveTab();
     });
 
@@ -3372,8 +4394,8 @@
       $("hd-identity").textContent = `${state.boot.tenant_source} · ${state.boot.user_id} (${state.boot.role})`;
       if ($("hd-v2-link")) $("hd-v2-link").href = API.withDemo("/v2");
       $("hd-legacy-link").href = API.withDemo("/");
-      updateHeaderMeta();
       populateFilters();
+      updateHeaderMeta();
       renderNav();
       loadActiveTab();
       if (global.SMBAdminUsers && typeof global.SMBAdminUsers.initHeader === "function") {

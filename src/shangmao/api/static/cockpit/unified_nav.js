@@ -66,9 +66,13 @@
 
   function renderDesktopUnifiedBar(host, me) {
     const active = host.getAttribute("data-active") || "";
+    if (active === "cockpit") {
+      host.className = "smb-ubar smb-ubar-hidden";
+      return;
+    }
     host.className = "smb-ubar";
     host.setAttribute("role", "navigation");
-    host.setAttribute("aria-label", "经销商AI参谋 全局工作台导航");
+    host.setAttribute("aria-label", "啄客AI 全局工作台导航");
 
     const inner = el("div", "smb-ubar-inner");
     const left = el("div", "smb-ubar-left");
@@ -83,7 +87,7 @@
     brandImg.width = 20;
     brandImg.height = 20;
     brand.appendChild(brandImg);
-    brand.appendChild(el("span", "", "经销商AI参谋"));
+    brand.appendChild(el("span", "", "啄客AI"));
     left.appendChild(brand);
 
     const navItems = [

@@ -51,7 +51,7 @@ def parse_semver(ver: str) -> tuple[int, int, int]:
 
 
 def is_version_compatible(current_app_version: str, min_app_version: str) -> bool:
-    """判断本机经销商AI参谋版本是否满足看板包声明的最低引擎版本要求。"""
+    """判断本机啄客AI版本是否满足看板包声明的最低引擎版本要求。"""
     return parse_semver(current_app_version) >= parse_semver(min_app_version)
 
 

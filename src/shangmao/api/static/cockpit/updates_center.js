@@ -202,7 +202,7 @@
               ${
                 appUpdate.update_available
                   ? `发现新核心版本 <strong>v${esc(appUpdate.latest_version)}</strong>（当前本机 v${esc(appUpdate.current_version)}）！变更：${esc(appUpdate.changelog || "详见发布说明")}<br>安全升级命令（升级前自动 pg_dump 备份数据库）：<code>uv run smb update apply</code>`
-                  : `本机经销商AI参谋核心引擎 <strong>v${esc(appUpdate.current_version)}</strong> 已是最新签名版本（验签公钥：${esc(appUpdate.signer_key_id)}）。`
+                  : `本机啄客AI核心引擎 <strong>v${esc(appUpdate.current_version)}</strong> 已是最新签名版本（验签公钥：${esc(appUpdate.signer_key_id)}）。`
               }
             </div>
           `
@@ -211,7 +211,7 @@
         bodyHtml = `
           <div class="mb-card">
             <div class="mb-card-hd">
-              <h4 class="mb-sec-hd">经销商AI参谋核心引擎版本状态</h4>
+              <h4 class="mb-sec-hd">啄客AI核心引擎版本状态</h4>
               <button type="button" class="btn-mini" id="upd-btn-check-core" ${checking ? "disabled" : ""}>检测核心新版本</button>
             </div>
             ${appCard}
@@ -363,7 +363,7 @@
           try {
             await API.put("/api/admin/updates/source", {
               source_id: "official",
-              name: "经销商AI参谋官方看板源",
+              name: "啄客AI官方看板源",
               manifest_url: mUrl,
               mirror_url: mirUrl,
               public_key_b64: pubVal || null,

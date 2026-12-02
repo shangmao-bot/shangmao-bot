@@ -28,7 +28,7 @@ def render_agpl_footer_html() -> str:
     url = escape(resolve_source_url(), quote=True)
     ver = escape(__version__)
     return (
-        f"经销商AI参谋 v{ver} · 遵循 AGPL-3.0-only 开源许可 · "
+        f"啄客AI（新经销旗下AI产品）v{ver} · 遵循 AGPL-3.0-only 开源许可 · "
         f'<a class="smb-source-link" href="{url}" target="_blank" '
         f'rel="noopener noreferrer">获取对应源代码</a>'
     )
