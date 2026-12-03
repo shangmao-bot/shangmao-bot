@@ -11,10 +11,15 @@
 
 ## 三步极简上手（只给 AI 一个仓库地址即可按协议装好）
 
+> **🇨🇳 国内用户高速免翻墙入口（推荐）**：如果直连 GitHub 较慢或下载易断，请直接访问官方国内高速镜像站 **[https://xinjingxiao.com/zhuoke/?from=github](https://xinjingxiao.com/zhuoke/?from=github)**（HTTPS 绿锁，微信/浏览器直开，与 GitHub Release 字节级一致并附 SHA-256 校验）：
+> - **零门槛在线看效果**：[离线可视化演示版](https://xinjingxiao.com/zhuoke/latest/offline-demo.html)（免安装、零隐私数据，已预压缩秒开）
+> - **高速下载最新完整包**：[zhuoke-ai-latest.zip](https://xinjingxiao.com/zhuoke/latest/zhuoke-ai-latest.zip)（含校验清单 [latest.json](https://xinjingxiao.com/zhuoke/latest/latest.json) 与 [双读者装机说明书](https://xinjingxiao.com/zhuoke/latest/guide-zh.md)）
+> - *隐私承诺：国内镜像仅提供 GitHub 官方发布包的缓存加速与下载计数，软件安装后仍 100% 本地运行、零业务数据回传。*
+
 > **你是经销商老板或经办人？** 仓库已内置公开版 [AGENTS.md](AGENTS.md)、[CLAUDE.md](CLAUDE.md) 与唯一权威双读者说明书 **[《啄客AI_项目说明与AI自动部署指南.md》](啄客AI_项目说明与AI自动部署指南.md)**：
 >
-> 1. 把本仓库地址（`https://github.com/shangmao-bot/shangmao-bot`）发给 WorkBuddy / Cursor / Claude Code / Codex 等 AI 助手（或把说明书与 ERP 导表放进同一个文件夹打开）；
-> 2. AI 会先运行只读前置体检（`scripts/preflight.sh` / `scripts/preflight.ps1`），经你确认补齐环境后自动拉取最新 `v1.*` 代码、执行 `uv run smb setup-security` 安全建库并启动看板；
+> 1. 把本仓库地址（`https://github.com/shangmao-bot/shangmao-bot`）或国内高速镜像站（`https://xinjingxiao.com/zhuoke/?from=github`）发给 WorkBuddy / Cursor / Claude Code / Codex 等 AI 助手（或把说明书与 ERP 导表放进同一个文件夹打开）；
+> 2. AI 会先运行只读前置体检（`scripts/preflight.sh` / `scripts/preflight.ps1`），经你确认补齐环境后自动拉取最新 `v1.*` 代码（直连 GitHub 慢时可自动切换国内镜像压缩包并校验 SHA-256）、执行 `uv run smb setup-security` 安全建库并启动看板；
 > 3. **你在自己电脑浏览器打开 `http://127.0.0.1:8000/setup` 亲自输入管理员账号密码**即可看到经营看板——后台自动挂载群早晚报定时推送，后续官方出新版本可安全热更新，遇到报错可自动脱敏回传修复！
 
 ---

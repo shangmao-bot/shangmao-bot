@@ -12,8 +12,8 @@
 
 | 你现在想干什么 | 怎么做（Windows 和苹果 Mac 电脑都一样） | 需要装软件或看懂技术吗？ |
 |---|---|---|
-| **① 先看效果、体验全部看板与预警** | 直接双击本文件夹里的 **`打开看演示_啄客AI_v1.2.0.html`**，用浏览器直接打开就能点！ | **完全不用！** 离线单文件，不依赖任何人电脑的 IP，零真实公司名，内置「啄客AI 参谋鸟」对话机器人、UI 2.0 浅/深双主题、10 大视角 + 5 类预警雷达 + 电子小票全可交互体验。 |
-| **② 接入自己公司的 ERP 真正用起来** | 把本文件夹放到你电脑任意位置（Windows 比如 `D:\我的AI参谋` 或桌面都行，**不用管路径**），连同你的 ERP 导表放一起，交给你的 AI 助手读本说明书即可。 | **不用懂代码！** AI 会自动适配你的 Windows / Mac 电脑，从官方开源仓库拉取代码并在你本机搭好，你只需要在弹出的本地网页里**自己输入账号密码**。 |
+| **① 先看效果、体验全部看板与预警** | 直接打开国内高速镜像站 **[https://xinjingxiao.com/zhuoke/](https://xinjingxiao.com/zhuoke/)** 点「在线打开演示」，或双击下载包里的 **`打开看演示_啄客AI_v1.2.0.html`**，用浏览器直接打开就能点！ | **完全不用！** 离线单文件，不依赖任何人电脑的 IP，零真实公司名，内置「啄客AI 参谋鸟」对话机器人、UI 2.0 浅/深双主题、10 大视角 + 5 类预警雷达 + 电子小票全可交互体验。 |
+| **② 接入自己公司的 ERP 真正用起来** | 把本文件夹放到你电脑任意位置（Windows 比如 `D:\我的AI参谋` 或桌面都行，**不用管路径**），连同你的 ERP 导表放一起，交给你的 AI 助手读本说明书即可（国内打不开 GitHub 时 AI 会自动走官方国内镜像站 `https://xinjingxiao.com/zhuoke/` 下载）。 | **不用懂代码！** AI 会自动适配你的 Windows / Mac 电脑，从官方开源仓库或国内镜像站拉取代码并在你本机搭好，你只需要在弹出的本地网页里**自己输入账号密码**。 |
 
 > **大白话提醒关于 `http://127.0.0.1:8000`**：装好后 AI 给你的 `127.0.0.1` 网址是**只运行在你自己这台电脑里的专属地址**——别人从外面打不开它，这正是为什么你的进价、毛利和客户名单 100% 不会外泄！如果想让同公司同事或手机扫码看，让 AI 帮你开局域网或手机扫码模式即可。
 
@@ -74,24 +74,46 @@
 ### 阶段 1：零依赖环境体检与自动拉取官方代码
 
 - **官方开源仓库地址**：`https://github.com/shangmao-bot/shangmao-bot.git`
+- **官方国内高速镜像站（直连 GitHub 慢或超时时优先使用，免翻墙 HTTPS 直连）**：`https://xinjingxiao.com/zhuoke/`
+  - 最新完整包直链：`https://xinjingxiao.com/zhuoke/latest/zhuoke-ai-latest.zip`
+  - 版本与 SHA-256 校验清单：`https://xinjingxiao.com/zhuoke/latest/latest.json`
+  - 在线/离线演示页：`https://xinjingxiao.com/zhuoke/latest/offline-demo.html`
 - **官方维护与自动报障仓库**：`shangmao-bot/shangmao-bot`
 - **默认检出版本**：最新稳定发布 Tag（必须筛选 **`v1.*`**，不要误切历史 `v2.1.*` 标签）。
 
-1. **先拉取官方代码（若当前目录尚无 `./shangmao-bot/.git` 且当前目录本身不是 `.git`）**：
-   - **Windows（PowerShell）**：
-     ```powershell
-     git clone https://github.com/shangmao-bot/shangmao-bot.git shangmao-bot
-     Set-Location shangmao-bot
-     $LATEST_TAG = (git tag -l "v1.*" --sort=-v:refname | Select-Object -First 1)
-     if ($LATEST_TAG) { git checkout $LATEST_TAG }
-     ```
-   - **macOS / Linux（bash / zsh）**：
-     ```sh
-     git clone https://github.com/shangmao-bot/shangmao-bot.git shangmao-bot
-     cd shangmao-bot
-     LATEST_TAG=$(git tag -l "v1.*" --sort=-v:refname | head -n 1)
-     [ -n "$LATEST_TAG" ] && git checkout "$LATEST_TAG"
-     ```
+1. **先拉取官方代码（若当前目录尚无 `./shangmao-bot/.git` 且当前目录本身不是代码根目录）**：
+   - **优先方式 A（可顺畅访问 GitHub 时）**：
+     - **Windows（PowerShell）**：
+       ```powershell
+       git clone https://github.com/shangmao-bot/shangmao-bot.git shangmao-bot
+       Set-Location shangmao-bot
+       $LATEST_TAG = (git tag -l "v1.*" --sort=-v:refname | Select-Object -First 1)
+       if ($LATEST_TAG) { git checkout $LATEST_TAG }
+       ```
+     - **macOS / Linux（bash / zsh）**：
+       ```sh
+       git clone https://github.com/shangmao-bot/shangmao-bot.git shangmao-bot
+       cd shangmao-bot
+       LATEST_TAG=$(git tag -l "v1.*" --sort=-v:refname | head -n 1)
+       [ -n "$LATEST_TAG" ] && git checkout "$LATEST_TAG"
+       ```
+   - **国内高速兜底方式 B（若 `git clone` 慢或超时，直接拉取官方国内镜像并校验 SHA-256）**：
+     - **Windows（PowerShell）**：
+       ```powershell
+       $meta = Invoke-RestMethod "https://xinjingxiao.com/zhuoke/latest/latest.json"
+       Invoke-WebRequest "https://xinjingxiao.com/zhuoke/latest/zhuoke-ai-latest.zip" -OutFile "zhuoke-ai-latest.zip"
+       if ((Get-FileHash "zhuoke-ai-latest.zip" -Algorithm SHA256).Hash.ToLower() -ne $meta.latest_files."zhuoke-ai-latest.zip".sha256) { throw "SHA-256 校验失败" }
+       Expand-Archive -Path "zhuoke-ai-latest.zip" -DestinationPath "shangmao-bot" -Force
+       Set-Location shangmao-bot
+       ```
+     - **macOS / Linux（bash / zsh）**：
+       ```sh
+       curl -fsSL "https://xinjingxiao.com/zhuoke/latest/zhuoke-ai-latest.zip" -o zhuoke-ai-latest.zip
+       EXPECTED=$(curl -fsSL "https://xinjingxiao.com/zhuoke/latest/latest.json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["latest_files"]["zhuoke-ai-latest.zip"]["sha256"])')
+       ACTUAL=$(shasum -a 256 zhuoke-ai-latest.zip 2>/dev/null | awk '{print $1}' || sha256sum zhuoke-ai-latest.zip | awk '{print $1}')
+       [ "$ACTUAL" = "$EXPECTED" ] || { echo "SHA-256 校验失败"; exit 1; }
+       unzip -q -o zhuoke-ai-latest.zip -d shangmao-bot && cd shangmao-bot
+       ```
    - 若代码已存在，先执行「阶段 4」检查是否有新版本热更新。
 2. **运行零依赖只读环境体检脚本（绝不静默装软件，先出体检 JSON 再向老板确认补装）**：
    - **Windows（PowerShell）**：`powershell -ExecutionPolicy Bypass -File scripts/preflight.ps1`
