@@ -148,8 +148,11 @@
 
   function buildAlertAccordion(alerts, ctx) {
     if (!alerts || !alerts.length) {
+      const okBox = UI().el("div", "m-status-box ok");
+      okBox.appendChild(UI().makeIcon("check", 15));
+      okBox.appendChild(UI().el("span", "", "当前统计范围内暂无规则触发的异常预警。"));
       return UI().makeCard("重点预警", {
-        bodyNode: UI().el("div", "m-status-box ok", "✅ 当前统计范围内暂无规则触发的异常预警。"),
+        bodyNode: okBox,
       }).card;
     }
     const tabMap = {};
@@ -479,11 +482,10 @@
     const hasWarn = alerts.some((a) => a.level === "warn");
     const verdictTone = hasDanger ? "red" : hasWarn ? "org" : "grn";
 
-    const attrBtn = UI().el("button", "m-btn m-btn-primary m-btn-sm", "🔍 波动归因");
-    attrBtn.type = "button";
+    const attrBtn = UI().makeIconBtn("m-btn m-btn-hero m-btn-sm", "pulse", "波动归因", 13);
     attrBtn.id = "m-btn-ov-attr";
     attrBtn.addEventListener("click", () => UI().openAttributionSheet(ctx.filters, ""));
-    frag.appendChild(UI().makeVerdict("一句话经营摘要", d.verdict, verdictTone, attrBtn));
+    frag.appendChild(UI().makeVerdict("AI 经营晨报 · 一句话摘要", d.verdict, verdictTone, attrBtn));
 
     const retTitle =
       k.gross_sales_cents == null
@@ -622,7 +624,7 @@
     );
 
     // 统一经营预警雷达（与 PC 首页同源，绝不拆分两套预警）
-    frag.appendChild(UI().makeSecTitle("🚨 经营预警雷达", "数据自动推导 · 按风险金额排序"));
+    frag.appendChild(UI().makeSecTitle("经营预警雷达", "数据自动推导 · 按风险金额排序"));
     const radarSlot = UI().el("div", "");
     radarSlot.appendChild(buildAlertAccordion(alerts, ctx));
     frag.appendChild(radarSlot);
@@ -630,7 +632,7 @@
     container.replaceChildren(frag);
 
     // 异步拉取与 PC 同源的 /api/workbench/alerts 替换静态预警，统一成单一真实预警列表
-    const apiMod = global.SmbCockpitApi;
+    const apiMod = global.SMBAPI || global.SmbCockpitApi;
     if (apiMod && typeof apiMod.get === "function") {
       apiMod
         .get("/api/workbench/alerts", (ctx && ctx.filters) || {})
@@ -934,7 +936,7 @@
     const paretoHost = UI().el("div", "m-chart-box");
     frag.appendChild(
       UI().makeCard("热销商品贡献榜（TOP 10）", {
-        sub: "蓝柱=净销售 · 红线=累计占比%",
+        sub: "蓝柱=净销售 · 折线=累计占比%",
         bodyNode: paretoHost,
       }).card,
     );
@@ -1028,8 +1030,7 @@
                     : "毛利待核",
               });
             }
-            const attrBtn = UI().el("button", "m-btn m-btn-ghost m-btn-sm", "🔍 波动归因");
-            attrBtn.type = "button";
+            const attrBtn = UI().makeIconBtn("m-btn m-btn-ghost m-btn-sm", "pulse", "波动归因", 13);
             attrBtn.addEventListener("click", () =>
               UI().openAttributionSheet(ctx.filters, x.sku, x.product_name || x.sku),
             );
@@ -1131,7 +1132,9 @@
       tile.dataset.moreTab = t.id;
 
       const top = UI().el("div", "m-more-tile-top");
-      top.appendChild(UI().el("span", "m-more-ico", UI().TAB_ICONS[t.id] || "📊"));
+      const icoSpan = UI().el("span", "m-more-ico");
+      icoSpan.appendChild(UI().makeIcon(UI().TAB_ICONS[t.id] || t.id || "chart", 18));
+      top.appendChild(icoSpan);
       if (isLocked) {
         top.appendChild(UI().makePill("待开通", "p-n"));
       } else if (t.badge_count > 0) {
@@ -1175,7 +1178,9 @@
       infoKv.appendChild(r);
     });
 
-    const pcBtn = UI().el("a", "m-btn m-btn-ghost m-btn-full", "💻 切回电脑版完整驾驶舱");
+    const pcBtn = UI().el("a", "m-btn m-btn-ghost m-btn-full");
+    pcBtn.appendChild(UI().makeIcon("monitor", 15));
+    pcBtn.appendChild(UI().el("span", "", "切回电脑版完整驾驶舱"));
     pcBtn.id = "m-switch-desktop";
     const pcHref =
       global.SMBAPI && typeof global.SMBAPI.buildSwitchUrl === "function"
@@ -2289,7 +2294,7 @@
         r.appendChild(UI().el("span", "m-kv-v", it.hint));
         guideBody.appendChild(r);
       });
-      const wbBtn = UI().el("button", "m-btn m-btn-primary m-btn-full", "📋 一键复制给 WorkBuddy 补表指令");
+      const wbBtn = UI().makeIconBtn("m-btn m-btn-primary m-btn-full", "copy", "一键复制给 WorkBuddy 补表指令", 15);
       wbBtn.type = "button";
       wbBtn.style.marginTop = "10px";
       wbBtn.addEventListener("click", () => {

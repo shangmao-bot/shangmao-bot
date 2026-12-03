@@ -26,6 +26,7 @@
 
   const state = {
     boot: null,
+    theme: "light",
     activeView: "overview",
     parentNav: "overview",
     showZeroSkus: false,
@@ -492,7 +493,7 @@
           (caps.can_create && mod.created_by === (state.boot && state.boot.user_id) && mod.status !== "published");
         if (canEditThis && typeof Mods().openAiComposer === "function") {
           actions.push({
-            label: "✨ AI 调整此页",
+            label: "AI 调整此页",
             primary: true,
             onClick: () => Mods().openAiComposer(ctx, slug),
           });
@@ -551,7 +552,54 @@
     }
   }
 
+  function applyTheme(theme, reloadCharts) {
+    const t = theme === "dark" ? "dark" : "light";
+    state.theme = t;
+    if (document.documentElement) {
+      document.documentElement.setAttribute("data-theme", t);
+    }
+    try {
+      if (typeof global.localStorage !== "undefined" && global.localStorage) {
+        global.localStorage.setItem("smb_cockpit_theme", t);
+      }
+    } catch (_e) {
+      /* ignore */
+    }
+    const moon = $("m-theme-ico-moon");
+    const sun = $("m-theme-ico-sun");
+    if (moon) moon.classList.toggle("hidden", t === "dark");
+    if (sun) sun.classList.toggle("hidden", t !== "dark");
+    const btn = $("m-btn-theme");
+    if (btn) {
+      btn.title = t === "dark" ? "切换浅色主题" : "切换深色主题";
+      btn.setAttribute("aria-label", btn.title);
+    }
+    if (reloadCharts && state.boot) {
+      loadActiveView();
+    }
+  }
+
+  function initTheme() {
+    let initial = "light";
+    try {
+      if (typeof global.localStorage !== "undefined" && global.localStorage) {
+        const stored = global.localStorage.getItem("smb_cockpit_theme");
+        if (stored === "dark" || stored === "light") initial = stored;
+      }
+    } catch (_e) {
+      /* ignore */
+    }
+    applyTheme(initial, false);
+  }
+
   function bindEvents() {
+    const themeBtn = $("m-btn-theme");
+    if (themeBtn) {
+      themeBtn.addEventListener("click", () => {
+        applyTheme(state.theme === "dark" ? "light" : "dark", true);
+      });
+    }
+
     const closeBtn = $("m-sheet-close");
     const backdrop = $("m-sheet-backdrop");
     if (closeBtn) closeBtn.addEventListener("click", UI().closeSheet);
@@ -596,6 +644,7 @@
   }
 
   async function boot() {
+    initTheme();
     bindEvents();
     try {
       state.boot = await API().get("/api/workbench/bootstrap");

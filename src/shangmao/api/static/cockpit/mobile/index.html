@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
@@ -12,14 +12,21 @@
   <header class="m-header">
     <div class="m-top-row">
       <div class="m-title-wrap">
-        <button id="m-back-btn" class="m-back-btn hidden" type="button" aria-label="返回上一级">‹ 返回</button>
-        <img class="m-brand-mark" src="/static/brand/logo-mark.svg" alt="" width="26" height="26">
+        <button id="m-back-btn" class="m-back-btn hidden" type="button" aria-label="返回上一级">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>
+          <span>返回</span>
+        </button>
+        <img class="m-brand-mark" src="/static/brand/logo-mark.svg" alt="" width="28" height="28">
         <div class="m-title-text">
           <h1 id="m-page-title">啄客AI</h1>
           <div id="m-period-sub" class="m-period-sub">数据加载中…</div>
         </div>
       </div>
       <div class="m-top-right">
+        <button id="m-btn-theme" class="m-icon-btn" type="button" aria-label="切换浅色或深色主题" title="切换深浅主题">
+          <svg id="m-theme-ico-moon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          <svg id="m-theme-ico-sun" class="hidden" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+        </button>
         <span id="m-role-pill" class="m-role-pill">校验中</span>
       </div>
     </div>
@@ -31,6 +38,7 @@
         <button type="button" class="m-preset-btn" data-preset="30d">近30天</button>
       </div>
       <button id="m-btn-filter" class="m-filter-btn" type="button" aria-label="打开高级筛选">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><line x1="7" y1="12" x2="17" y2="12"/><line x1="10" y1="18" x2="14" y2="18"/></svg>
         <span>筛选</span>
         <span id="m-filter-dot" class="m-badge-dot hidden">0</span>
       </button>
@@ -50,24 +58,24 @@
 
   <nav id="m-tabbar" class="m-tabbar" aria-label="手机端主导航">
     <button type="button" class="m-tab-btn on" data-nav="overview">
-      <span class="m-tab-ico" aria-hidden="true">🏛</span>
+      <span class="m-tab-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg></span>
       <span class="m-tab-lbl">总览</span>
     </button>
     <button type="button" class="m-tab-btn" data-nav="operations">
-      <span class="m-tab-ico" aria-hidden="true">🏪</span>
+      <span class="m-tab-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9l1.5-5h15L21 9"/><path d="M3 9a3 3 0 0 0 6 0 3 3 0 0 0 6 0 3 3 0 0 0 6 0"/><path d="M5 12v8h14v-8"/><path d="M10 20v-5h4v5"/></svg></span>
       <span class="m-tab-lbl">门店</span>
       <span id="m-nav-badge-ops" class="m-nav-badge hidden"></span>
     </button>
     <button type="button" class="m-tab-btn" data-nav="products">
-      <span class="m-tab-ico" aria-hidden="true">📦</span>
+      <span class="m-tab-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg></span>
       <span class="m-tab-lbl">商品</span>
     </button>
     <button type="button" class="m-tab-btn" data-nav="modules">
-      <span class="m-tab-ico" aria-hidden="true">★</span>
+      <span class="m-tab-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg></span>
       <span class="m-tab-lbl">我的模块</span>
     </button>
     <button type="button" class="m-tab-btn" data-nav="more">
-      <span class="m-tab-ico" aria-hidden="true">☰</span>
+      <span class="m-tab-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg></span>
       <span class="m-tab-lbl">更多</span>
       <span id="m-nav-badge-more" class="m-nav-badge hidden"></span>
     </button>

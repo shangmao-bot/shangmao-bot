@@ -326,7 +326,10 @@
 
     if (caps.can_create && typeof global.SMBMobileModules.openAiComposer === "function") {
       const cta = UI().el("section", "m-ai-cta");
-      cta.appendChild(UI().el("h3", "", "✨ AI 一句话定制经营专题"));
+      const ctaH3 = UI().el("h3");
+      ctaH3.appendChild(UI().makeIcon("sparkle", 16));
+      ctaH3.appendChild(UI().el("span", "", "AI 一句话定制经营专题"));
+      cta.appendChild(ctaH3);
       cta.appendChild(
         UI().el(
           "p",
@@ -334,8 +337,7 @@
           "说你想看的门店/商品/库存/毛利看板，系统自动本地脱敏并在白名单数据积木内生成真实预览，绝不瞎算数字。",
         ),
       );
-      const btn = UI().el("button", "m-ai-cta-btn", "✨ 立即用 AI 定制新看板");
-      btn.type = "button";
+      const btn = UI().makeIconBtn("m-ai-cta-btn", "sparkle", "立即用 AI 定制新看板", 15);
       btn.id = "m-btn-open-ai-composer";
       btn.addEventListener("click", () => global.SMBMobileModules.openAiComposer(ctx, null));
       cta.appendChild(btn);
@@ -389,7 +391,7 @@
     container.replaceChildren(frag);
   }
 
-  // ── 手机端「✨ AI 一句话定制」底部弹层（WO-48B：复用 /compose + 脱敏绿标 + 最小权限默认 + 1A 轻微调）──
+  // ── 手机端「AI 一句话定制」底部弹层（WO-48B：复用 /compose + 脱敏绿标 + 最小权限默认 + 1A 轻微调）──
   const MENU_GROUP_LABELS = {
     custom: "我的专题",
     boss_topic: "老板经营专题",
@@ -471,7 +473,7 @@
 
   async function openAiComposer(ctx, editSlug) {
     const API = global.SMBAPI;
-    const sheetTitle = editSlug ? "✨ AI 微调经营专题" : "✨ AI 一句话定制看板";
+    const sheetTitle = editSlug ? "AI 微调经营专题" : "AI 一句话定制看板";
     const sheetToken = UI().openSheet(sheetTitle, [
       UI().el("div", "m-loading", "正在加载当前岗位可用的可信数据积木目录…"),
     ]);
@@ -769,7 +771,9 @@
       const frag = document.createDocumentFragment();
 
       // 隐私防线胶囊提示
-      const privPill = UI().makePill("🛡 隐私保护：已知实体/敏感数字本地脱敏，绝不发业务明细行", "p-g");
+      const privPill = UI().el("span", "m-pill p-g");
+      privPill.appendChild(UI().makeIcon("shield", 13));
+      privPill.appendChild(UI().el("span", "", "隐私保护：已知实体/敏感数字本地脱敏，绝不发业务明细行"));
       privPill.style.whiteSpace = "normal";
       privPill.style.borderRadius = "9px";
       privPill.style.padding = "6px 9px";
@@ -808,10 +812,11 @@
       });
       frag.appendChild(ta);
 
-      const genBtn = UI().el(
-        "button",
+      const genBtn = UI().makeIconBtn(
         "m-btn m-btn-primary m-btn-full",
-        st.loading ? "正在脱敏并生成预览…" : "✨ AI 生成预览（零写库）",
+        st.loading ? "" : "sparkle",
+        st.loading ? "正在脱敏并生成预览…" : "AI 生成预览（零写库）",
+        15,
       );
       genBtn.id = "m-btn-ai-run";
       genBtn.type = "button";
@@ -1089,7 +1094,9 @@
         cfgBody.appendChild(UI().el("div", "m-card-sub", "已选卡片（可删减或上移顺序，更复杂的参数微调可去电脑版）："));
         cfgBody.appendChild(tweakList);
 
-        const pcTweak = UI().el("a", "m-btn m-btn-ghost m-btn-sm", "🧱 去电脑版精调完整积木 ›");
+        const pcTweak = UI().el("a", "m-btn m-btn-ghost m-btn-sm");
+        pcTweak.appendChild(UI().makeIcon("blocks", 14));
+        pcTweak.appendChild(UI().el("span", "", "去电脑版精调完整积木 ›"));
         const pcHref =
           typeof API.buildSwitchUrl === "function" ? API.buildSwitchUrl("/cockpit") : API.withDemo("/cockpit");
         pcTweak.setAttribute("href", pcHref);

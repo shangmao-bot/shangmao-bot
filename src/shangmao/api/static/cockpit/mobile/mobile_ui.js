@@ -12,17 +12,142 @@
   };
 
   const TAB_ICONS = {
-    overview: "🏛",
-    weekly: "📅",
-    operations: "🏪",
-    products: "📦",
-    efficiency: "👥",
-    "data-ontology": "📋",
-    finance: "💰",
-    procurement: "🛒",
-    fulfillment: "🚚",
-    "expenses-roi": "📈",
+    overview: "overview",
+    weekly: "weekly",
+    operations: "operations",
+    products: "products",
+    efficiency: "efficiency",
+    "data-ontology": "data-ontology",
+    finance: "finance",
+    procurement: "procurement",
+    fulfillment: "fulfillment",
+    "expenses-roi": "expenses-roi",
   };
+
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const ICON_SPECS = {
+    overview: [
+      ["rect", { x: "3", y: "3", width: "7", height: "7", rx: "1.5" }],
+      ["rect", { x: "14", y: "3", width: "7", height: "7", rx: "1.5" }],
+      ["rect", { x: "3", y: "14", width: "7", height: "7", rx: "1.5" }],
+      ["rect", { x: "14", y: "14", width: "7", height: "7", rx: "1.5" }],
+    ],
+    weekly: [
+      ["rect", { x: "3", y: "4", width: "18", height: "18", rx: "2" }],
+      ["line", { x1: "16", y1: "2", x2: "16", y2: "6" }],
+      ["line", { x1: "8", y1: "2", x2: "8", y2: "6" }],
+      ["line", { x1: "3", y1: "10", x2: "21", y2: "10" }],
+    ],
+    operations: [
+      ["path", { d: "M3 9l1.5-5h15L21 9" }],
+      ["path", { d: "M3 9a3 3 0 0 0 6 0 3 3 0 0 0 6 0 3 3 0 0 0 6 0" }],
+      ["path", { d: "M5 12v8h14v-8" }],
+      ["path", { d: "M10 20v-5h4v5" }],
+    ],
+    products: [
+      ["path", { d: "M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" }],
+      ["polyline", { points: "3.27 6.96 12 12.01 20.73 6.96" }],
+      ["line", { x1: "12", y1: "22.08", x2: "12", y2: "12" }],
+    ],
+    efficiency: [
+      ["path", { d: "M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" }],
+      ["circle", { cx: "9", cy: "7", r: "4" }],
+      ["path", { d: "M23 21v-2a4 4 0 0 0-3-3.87" }],
+      ["path", { d: "M16 3.13a4 4 0 0 1 0 7.75" }],
+    ],
+    "data-ontology": [
+      ["ellipse", { cx: "12", cy: "5", rx: "9", ry: "3" }],
+      ["path", { d: "M21 12c0 1.66-4 3-9 3s-9-1.34-9-3" }],
+      ["path", { d: "M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5" }],
+    ],
+    finance: [
+      ["rect", { x: "2", y: "5", width: "20", height: "14", rx: "2" }],
+      ["line", { x1: "2", y1: "10", x2: "22", y2: "10" }],
+    ],
+    procurement: [
+      ["path", { d: "M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z" }],
+      ["line", { x1: "3", y1: "6", x2: "21", y2: "6" }],
+      ["path", { d: "M16 10a4 4 0 0 1-8 0" }],
+    ],
+    fulfillment: [
+      ["rect", { x: "1", y: "3", width: "15", height: "13", rx: "1.5" }],
+      ["polygon", { points: "16 8 20 8 23 11 23 16 16 16 16 8" }],
+      ["circle", { cx: "5.5", cy: "18.5", r: "2.5" }],
+      ["circle", { cx: "18.5", cy: "18.5", r: "2.5" }],
+    ],
+    "expenses-roi": [
+      ["polyline", { points: "22 7 13.5 15.5 8.5 10.5 2 17" }],
+      ["polyline", { points: "16 7 22 7 22 13" }],
+    ],
+    pulse: [
+      ["polyline", { points: "22 12 18 12 15 21 9 3 6 12 2 12" }],
+    ],
+    sparkle: [
+      ["path", { d: "M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z" }],
+    ],
+    shield: [
+      ["path", { d: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" }],
+    ],
+    copy: [
+      ["rect", { x: "9", y: "9", width: "13", height: "13", rx: "2" }],
+      ["path", { d: "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" }],
+    ],
+    check: [
+      ["polyline", { points: "20 6 9 17 4 12" }],
+    ],
+    monitor: [
+      ["rect", { x: "2", y: "3", width: "20", height: "14", rx: "2" }],
+      ["line", { x1: "8", y1: "21", x2: "16", y2: "21" }],
+      ["line", { x1: "12", y1: "17", x2: "12", y2: "21" }],
+    ],
+    blocks: [
+      ["rect", { x: "3", y: "3", width: "8", height: "8", rx: "1.5" }],
+      ["rect", { x: "13", y: "3", width: "8", height: "8", rx: "1.5" }],
+      ["rect", { x: "3", y: "13", width: "8", height: "8", rx: "1.5" }],
+      ["path", { d: "M17 13v8M13 17h8" }],
+    ],
+    lock: [
+      ["rect", { x: "3", y: "11", width: "18", height: "11", rx: "2" }],
+      ["path", { d: "M7 11V7a5 5 0 0 1 10 0v4" }],
+    ],
+    chart: [
+      ["line", { x1: "18", y1: "20", x2: "18", y2: "10" }],
+      ["line", { x1: "12", y1: "20", x2: "12", y2: "4" }],
+      ["line", { x1: "6", y1: "20", x2: "6", y2: "14" }],
+    ],
+  };
+
+  function makeIcon(name, size) {
+    const px = Number(size || 16);
+    if (typeof document.createElementNS !== "function") {
+      return el("span", "m-svg-fallback");
+    }
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", String(px));
+    svg.setAttribute("height", String(px));
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.8");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    const shapes = ICON_SPECS[name] || ICON_SPECS.chart;
+    shapes.forEach(([tag, attrs]) => {
+      const node = document.createElementNS(SVG_NS, tag);
+      Object.keys(attrs).forEach((k) => node.setAttribute(k, attrs[k]));
+      svg.appendChild(node);
+    });
+    return svg;
+  }
+
+  function makeIconBtn(cls, iconName, label, iconSize) {
+    const btn = el("button", cls);
+    btn.type = "button";
+    if (iconName) btn.appendChild(makeIcon(iconName, iconSize || 14));
+    if (label) btn.appendChild(el("span", "", label));
+    return btn;
+  }
 
   const BIZ_TAB_TITLES = {
     overview: "总览",
@@ -402,7 +527,10 @@
   function makeVerdict(label, text, tone, actionBtn) {
     const box = el("section", `m-verdict${tone ? ` tone-${tone}` : ""}`);
     const top = el("div", "m-verdict-top");
-    top.appendChild(el("span", "m-verdict-lbl", label || "一句话经营摘要"));
+    const lblWrap = el("span", "m-verdict-lbl-wrap");
+    lblWrap.appendChild(el("span", "m-verdict-dot"));
+    lblWrap.appendChild(el("span", "m-verdict-lbl", label || "AI 经营晨报"));
+    top.appendChild(lblWrap);
     if (actionBtn) top.appendChild(actionBtn);
     box.appendChild(top);
     box.appendChild(el("div", "m-verdict-tx", bizSanitizeText(text || "")));
@@ -414,7 +542,10 @@
     (items || []).forEach((it) => {
       const tone = it.stripe || (it.valCls === "neg" ? "r" : it.valCls === "pos" ? "g" : it.valCls === "warn" ? "o" : "b");
       const box = el("div", `m-kpi tone-${tone}`);
-      box.appendChild(el("div", "m-kpi-lbl", it.label || ""));
+      const head = el("div", "m-kpi-head");
+      head.appendChild(el("div", "m-kpi-lbl", it.label || ""));
+      head.appendChild(el("span", "m-kpi-dot"));
+      box.appendChild(head);
       const valStr = String(it.value == null ? "待核" : it.value);
       const sizeCls = valStr.length >= 14 ? "val-tight" : valStr.length >= 11 ? "val-compact" : "";
       const valEl = el("div", `m-kpi-val ${sizeCls} ${it.valCls || ""}`.trim(), valStr);
@@ -650,15 +781,18 @@
     step2Card.body.appendChild(pre);
     nodes.push(step2Card.card);
 
-    const copyBtn = el("button", "m-btn m-btn-primary m-btn-full", "📋 一键复制给 WorkBuddy");
-    copyBtn.type = "button";
+    const copyBtn = makeIconBtn("m-btn m-btn-primary m-btn-full", "copy", "一键复制给 WorkBuddy", 15);
     copyBtn.id = "m-wb-copy-btn";
     copyBtn.addEventListener("click", async () => {
       const ok = await copyTextToClipboard(promptText);
-      copyBtn.textContent = ok ? "✅ 已复制，粘贴给 WorkBuddy" : "请长按上方指令手动复制";
+      copyBtn.replaceChildren();
+      if (ok) copyBtn.appendChild(makeIcon("check", 15));
+      copyBtn.appendChild(el("span", "", ok ? "已复制，粘贴给 WorkBuddy" : "请长按上方指令手动复制"));
       showToast(ok ? "已复制 WorkBuddy 开通指令" : "当前浏览器限制自动复制，请长按指令复制");
       setTimeout(() => {
-        if (copyBtn.isConnected) copyBtn.textContent = "📋 一键复制给 WorkBuddy";
+        if (copyBtn.isConnected) {
+          copyBtn.replaceChildren(makeIcon("copy", 15), el("span", "", "一键复制给 WorkBuddy"));
+        }
       }, 2500);
     });
 
@@ -749,7 +883,10 @@
     const bizDims = rawDims.map((d) => BIZ_DIM_LABELS[d] || d);
 
     const box = el("section", "m-miss-box");
-    box.appendChild(el("h4", "", `⚪ 暂未开通 · ${title}`));
+    const h4 = el("h4");
+    h4.appendChild(makeIcon("lock", 15));
+    h4.appendChild(el("span", "", `暂未开通 · ${title}`));
+    box.appendChild(h4);
     if (bizTables.length || bizDims.length) {
       const parts = [];
       if (bizTables.length) parts.push(`需补充报表：${bizTables.join("、")}`);
@@ -764,7 +901,7 @@
       el("p", "", "本页不提供网页传表，请将导出表格交给你们自己的 WorkBuddy 按规范核对入库。"),
     );
 
-    const btn = el("button", "m-btn m-btn-ghost m-btn-sm", "📋 查看 WorkBuddy 开通路径与指令");
+    const btn = makeIconBtn("m-btn m-btn-ghost m-btn-sm", "copy", "查看 WorkBuddy 开通路径与指令", 14);
     btn.type = "button";
     btn.addEventListener("click", () => {
       openWorkBuddySheet(
@@ -997,6 +1134,8 @@
     BIZ_STAGE_LABELS,
     STOCK_STATUS_LABELS,
     el,
+    makeIcon,
+    makeIconBtn,
     isSafeInternalPath,
     bizTabTitle,
     bizTableName,

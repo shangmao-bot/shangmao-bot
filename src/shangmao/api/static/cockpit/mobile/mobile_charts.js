@@ -3,29 +3,73 @@
   "use strict";
 
   const UI = () => global.SMBMobileUI;
-  const THEME = {
-    brand: "#1e3a8a",
-    brand2: "#3b5bdb",
-    blue: "#2f6fde",
-    sky: "#0ea5e9",
-    grn: "#1f9d55",
-    org: "#e8780c",
-    yel: "#c99a06",
-    red: "#d9363e",
-    ink: "#1d2433",
-    sub: "#5b6577",
-    mute: "#8a93a3",
-    line: "#e6e9f0",
-    gridLine: "#f0f2f6",
+  const LIGHT_THEME = {
+    brand: "#3b5bff",
+    brand2: "#4f6bff",
+    blue: "#2563eb",
+    sky: "#0284c7",
+    grn: "#059669",
+    org: "#d97706",
+    yel: "#b45309",
+    red: "#dc2626",
+    ink: "#0f172a",
+    sub: "#475569",
+    mute: "#64748b",
+    line: "#e2e8f0",
+    gridLine: "#eef2f6",
+    cardBg: "#ffffff",
+    tooltipBg: "#ffffff",
+    surfaceSubtle: "#f8f9fc",
+    orgBg: "#fffbeb",
+    redBg: "#fef2f2",
   };
+  const DARK_THEME = {
+    brand: "#6366f1",
+    brand2: "#818cf8",
+    blue: "#60a5fa",
+    sky: "#38bdf8",
+    grn: "#34d399",
+    org: "#fbbf24",
+    yel: "#facc15",
+    red: "#f87171",
+    ink: "#f1f5f9",
+    sub: "#cbd5e1",
+    mute: "#94a3b8",
+    line: "rgba(255,255,255,0.12)",
+    gridLine: "rgba(255,255,255,0.07)",
+    cardBg: "#111827",
+    tooltipBg: "#182135",
+    surfaceSubtle: "#182135",
+    orgBg: "rgba(245,158,11,0.18)",
+    redBg: "rgba(239,68,68,0.16)",
+  };
+  const THEME = Object.assign({}, LIGHT_THEME);
+
+  function isDarkMode() {
+    try {
+      return (
+        typeof document !== "undefined" &&
+        document.documentElement &&
+        document.documentElement.getAttribute("data-theme") === "dark"
+      );
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function syncTheme() {
+    Object.assign(THEME, isDarkMode() ? DARK_THEME : LIGHT_THEME);
+    return THEME;
+  }
+
   const COLORS = [
-    "#1e3a8a",
-    "#3b82f6",
-    "#14b8a6",
+    "#3b5bff",
+    "#0ea5e9",
+    "#10b981",
     "#f59e0b",
     "#8b5cf6",
-    "#0ea5e9",
     "#ec4899",
+    "#14b8a6",
     "#64748b",
   ];
 
@@ -154,6 +198,7 @@
 
   /* ECharts 5 原生 DOM Tooltip 构造器（零 HTML 字符串拼接，杜绝 XSS） */
   function makeTooltipDom(title, rows, subLine) {
+    syncTheme();
     const wrap = document.createElement("div");
     wrap.style.fontSize = "12px";
     wrap.style.lineHeight = "1.5";
@@ -192,15 +237,18 @@
   }
 
   function baseTooltip(trigger, formatter) {
+    syncTheme();
     return {
       trigger: trigger || "axis",
       confine: true,
-      backgroundColor: "#ffffff",
+      backgroundColor: THEME.tooltipBg,
       borderColor: THEME.line,
       borderWidth: 1,
       padding: [7, 10],
       textStyle: { color: THEME.ink, fontSize: 12 },
-      extraCssText: "box-shadow:0 6px 18px rgba(20,30,60,.14);border-radius:8px;",
+      extraCssText: isDarkMode()
+        ? "box-shadow:0 8px 24px rgba(0,0,0,.45);border-radius:10px;"
+        : "box-shadow:0 6px 18px rgba(15,23,42,.12);border-radius:10px;",
       formatter,
     };
   }
@@ -228,6 +276,7 @@
   }
 
   function mountEChart(container, option, heightPx) {
+    syncTheme();
     disposeChart(container);
     container.replaceChildren();
     if (heightPx && container.style) {
@@ -471,7 +520,7 @@
               radius: ["54%", "80%"],
               center: ["50%", "50%"],
               avoidLabelOverlap: true,
-              itemStyle: { borderRadius: 5, borderColor: "#ffffff", borderWidth: 2 },
+              itemStyle: { borderRadius: 5, borderColor: THEME.cardBg, borderWidth: 2 },
               label: { show: false },
               data: items.map((it, idx) => ({
                 name: String(it.label),
@@ -497,6 +546,7 @@
       showEmpty(container, "图表组件加载中");
       return;
     }
+    syncTheme();
 
     const barName = (opts && opts.barName) || "销售额";
     const lineName = (opts && opts.lineName) || "单数";
@@ -540,16 +590,17 @@
       ),
     };
     if (opts && opts.markLineY != null) {
+      const mlColor = opts.markLineColor || THEME.mute;
       lineSeries.markLine = {
         silent: true,
         symbol: "none",
-        lineStyle: { color: THEME.red, type: "dashed", width: 1.1 },
+        lineStyle: { color: mlColor, type: "dashed", width: 1.1 },
         label: {
           show: true,
           position: "insideEndTop",
           formatter:
             opts.markLineLabel || formatLineByUnit(Number(opts.markLineY), lineUnit),
-          color: THEME.red,
+          color: mlColor,
           fontSize: 10,
         },
         data: [{ yAxis: Number(opts.markLineY) }],
@@ -570,7 +621,7 @@
         symbolOffset: [0, -10],
         silent: true,
         itemStyle: {
-          color: "#fff3e6",
+          color: THEME.orgBg,
           borderColor: THEME.org,
           borderWidth: 1,
         },
@@ -711,8 +762,9 @@
       barName: "净销售额",
       lineName: "累计占比",
       lineUnit: "%",
-      lineColor: THEME.red,
+      lineColor: THEME.org,
       markLineY: 80,
+      markLineColor: THEME.mute,
       markLineLabel: "80%核心线",
       formatBar: UI().fmtYuan,
       height: (opts && opts.height) || 235,
@@ -721,6 +773,7 @@
 
   // ── 6. 窄屏损益瀑布桥（精确跨零、0 增量灰线、缺成本标待核）──
   function waterfall(container, opts) {
+    syncTheme();
     const steps = (opts && opts.rows) || [];
     if (!steps.length) {
       showEmpty(container, (opts && opts.emptyText) || "暂无损益瀑布数据");
@@ -730,6 +783,7 @@
       showEmpty(container, "图表组件加载中");
       return;
     }
+    syncTheme();
     let running = 0;
     const labels = steps.map((s) => clipChars(s.displayLabel || s.label || "", 6));
     const meta = [];
@@ -824,7 +878,7 @@
                     {
                       type: "rect",
                       shape: { x, y: py, width: bw, height: ph, r: 3 },
-                      style: { fill: "#f8fafc", stroke: "#94a3b8", lineWidth: 1, lineDash: [3, 2] },
+                      style: { fill: THEME.surfaceSubtle, stroke: THEME.mute, lineWidth: 1, lineDash: [3, 2] },
                     },
                     {
                       type: "text",
@@ -929,7 +983,10 @@
       Array.isArray(opts && opts.quadLabels) && opts.quadLabels.length >= 4
         ? opts.quadLabels
         : ["明星核心", "高潜培育", "走量低效", "待核收缩"];
-    const qColors = [THEME.grn, THEME.blue, THEME.org, THEME.red];
+    const qColors = (() => {
+      syncTheme();
+      return [THEME.grn, THEME.blue, THEME.org, THEME.red];
+    })();
     const xUnit = (opts && opts.xUnit) || "";
     const yUnit = (opts && opts.yUnit) || "";
     const fmtX = (opts && opts.formatX) || (xUnit ? (v) => UI().formatByUnit(v, xUnit, false) : (v) => String(v));
@@ -1055,7 +1112,7 @@
           _raw: r,
         })),
         symbolSize: (val) => 7 + Math.sqrt(Math.max(0, Number(val[2] || 0)) / maxSize) * 10,
-        itemStyle: { color: qColors[idx], opacity: 0.8, borderColor: "#fff", borderWidth: 1 },
+        itemStyle: { color: qColors[idx], opacity: 0.85, borderColor: THEME.cardBg, borderWidth: 1 },
       }));
       if (pendingList.length) {
         series.push({
@@ -1155,6 +1212,7 @@
 
   // ── 9. 紧凑热力矩阵卡（左列固定 + 局部可滑 + 顶部下滑预警胶囊，整页 0 溢出）──
   function heatmapCard(container, opts) {
+    syncTheme();
     const rawRows = (opts && opts.rows) || [];
     const cols = (opts && opts.cols) || [];
     if (!rawRows.length || !cols.length) {
@@ -1253,27 +1311,28 @@
             const nv = Number(v);
             span.textContent = formatCompactByUnit(nv, unit);
             span.dataset.cell = "value";
+            const dark = isDarkMode();
             if (nv < 0) {
-              span.style.background = "#fdeeee";
+              span.style.background = THEME.redBg;
               span.style.color = THEME.red;
             } else if (nv > 0) {
               const ratio = Math.min(1, nv / maxV);
               if (ratio > 0.72) {
-                span.style.background = "#1e3a8a";
+                span.style.background = dark ? "#4f46e5" : "#2541d8";
                 span.style.color = "#ffffff";
               } else if (ratio > 0.45) {
-                span.style.background = "#3b5bdb";
+                span.style.background = dark ? "rgba(99,102,241,0.58)" : "#4f6bff";
                 span.style.color = "#ffffff";
               } else if (ratio > 0.2) {
-                span.style.background = "#9bb3f7";
-                span.style.color = "#132a6b";
+                span.style.background = dark ? "rgba(99,102,241,0.3)" : "#c7d2fe";
+                span.style.color = dark ? "#e0e7ff" : "#1e3a8a";
               } else {
-                span.style.background = "#e3ecff";
-                span.style.color = "#1e3a8a";
+                span.style.background = dark ? "rgba(99,102,241,0.16)" : "#eef2ff";
+                span.style.color = dark ? "#c7d2fe" : "#3b5bff";
               }
             } else {
-              span.style.background = "#f8fafc";
-              span.style.color = "#cbd5e1";
+              span.style.background = THEME.surfaceSubtle;
+              span.style.color = THEME.mute;
             }
             span.addEventListener("click", () => {
               UI().showToast(`${r.name} · ${cLabel}：${UI().formatByUnit(nv, unit, false)}`);
