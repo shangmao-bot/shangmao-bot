@@ -654,7 +654,7 @@ def main() -> None:
         "output",
         type=Path,
         nargs="?",
-        default=Path("打开看演示_啄客AI_v1.1.2.html"),
+        default=Path("打开看演示_啄客AI_v1.1.3.html"),
         help="输出的离线单文件演示 HTML 路径",
     )
     args = parser.parse_args()

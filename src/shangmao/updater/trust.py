@@ -2,7 +2,7 @@
 
 说明：
 - 公开版仅依赖本模块执行只读验签，不内置任何私钥；
-- 内置官方发布公钥（正式首次对外发版前由维护团队替换为离线冷存签发公钥）；
+- 内置官方发布公钥（对应离线冷存签发私钥 `official-v21-2026`，私钥绝不入库）；
 - 支持通过环境变量 SMB_EXTRA_TRUSTED_PUBKEY 扩展企业私有看板源公钥（支持单把 base64 或
   `key_id:base64` 逗号分隔列表），所有验签失败一律 Fail-Closed 拒绝。
 """
@@ -30,7 +30,7 @@ from cryptography.hazmat.primitives.serialization import (
 # 官方默认发布公钥（32 字节原始 Ed25519 公钥的 Base64 编码；私钥绝不入库）
 OFFICIAL_DEFAULT_KEY_ID = "official-v21-2026"
 OFFICIAL_TRUSTED_PUBKEYS: dict[str, str] = {
-    OFFICIAL_DEFAULT_KEY_ID: "kecgz2Rl43wLGIao+MX3oOTQ6wznFSFIcBRDHAgD9Is=",
+    OFFICIAL_DEFAULT_KEY_ID: "XCIPhLRmKVq0mF0OXZkzgzA7OQ0PK99V/fIQVbv3H2k=",
 }
 
 

@@ -2,6 +2,11 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 约定记录「啄客AI」（原经销商AI参谋 / 商贸Bot）公开版的重要变更。
 
+## [1.1.3] - 2026-12-03（启用公司正式 Ed25519 官方签名公钥，全面打通在线安全热更新验签）
+
+### 安全热更新验签就绪
+- **正式替换内置官方 Ed25519 发布公钥（`official-v21-2026`）**：淘汰开发期占位测试公钥，正式写入离线冷存维护公钥（私钥严格离线保管、绝不入库）；客户端 `smb update check/apply` 与 `/cockpit`「📦 看板更新」中心即日起可对官方 GitHub Release 发布的签名 `releases-manifest.json`、`packs-manifest.json`、wheel 安装包与 `.smbpack.zip` 看板包执行端到端真实验签与防篡改校验。
+
 ## [1.1.2] - 2026-12-03（WorkBuddy 零起步一键装机闭环 + 后台定时调度接通 + Claude 安全审计全量加固）
 
 ### 零起步自装与安全闭环

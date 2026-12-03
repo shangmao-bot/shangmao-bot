@@ -19,7 +19,7 @@ pytestmark = pytest.mark.contract
 
 def test_v1_brand_logo_and_dual_reader_guide_surface() -> None:
     """校验啄客AI品牌名、参谋鸟矢量 Logo、全前端去旧名及双读者部署手册完整无占位符。"""
-    assert shangmao.__version__ == "1.1.2"
+    assert shangmao.__version__ == "1.1.3"
     assert shangmao.BRAND_NAME == "啄客AI"
     assert shangmao.BRAND_SLOGAN == "经销商生意洞察管家"
     assert shangmao.BRAND_ENDORSEMENT == "新经销旗下AI产品"
