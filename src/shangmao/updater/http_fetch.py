@@ -20,7 +20,9 @@ from urllib.parse import urljoin, urlparse
 import httpx
 
 MAX_MANIFEST_BYTES = 1 * 1024 * 1024  # 1 MiB
-MAX_REDIRECT_HOPS = 3
+MAX_REDIRECT_HOPS = 5
+MAX_SOURCE_URL_LENGTH = 512
+MAX_REDIRECT_URL_LENGTH = 4096
 DEFAULT_HTTP_TIMEOUT_SECONDS = 12.0
 
 # 硬编码官方更新域名白名单（仅这些域名可享受 TUN Fake-IP 198.18.0.0/15 例外与显式更新代理）
@@ -51,14 +53,19 @@ def is_official_update_host(hostname: str) -> bool:
     return (hostname or "").strip().lower() in OFFICIAL_UPDATE_HOSTS
 
 
-def validate_https_source_url(raw_url: str, *, allow_empty: bool = False) -> str:
+def validate_https_source_url(
+    raw_url: str,
+    *,
+    allow_empty: bool = False,
+    max_length: int = MAX_SOURCE_URL_LENGTH,
+) -> str:
     """校验更新源 URL：必须为严格 https://（443 端口）、无凭据片段且非内网/回环地址。"""
     cleaned = (raw_url or "").strip()
     if not cleaned:
         if allow_empty:
             return ""
         raise UnsafeSourceUrlError("更新源地址不能为空")
-    if len(cleaned) > 512:
+    if len(cleaned) > max_length:
         raise UnsafeSourceUrlError("更新源地址过长")
     parsed = urlparse(cleaned)
     if parsed.scheme.lower() != "https" or not parsed.hostname:
@@ -196,7 +203,9 @@ def safe_https_fetch_bytes(
                     if not loc:
                         raise RemoteFetchError("更新源返回重定向但缺少 Location 头")
                     next_url = urljoin(current_url, loc)
-                    current_url = validate_https_source_url(next_url)
+                    current_url = validate_https_source_url(
+                        next_url, max_length=MAX_REDIRECT_URL_LENGTH
+                    )
                     continue
                 if resp.status_code != 200:
                     raise RemoteFetchError(f"拉取更新源失败（HTTP {resp.status_code}）")

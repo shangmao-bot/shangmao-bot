@@ -208,7 +208,9 @@ def test_http_fetch_fakeip_and_proxy_policy(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("SMB_UPDATE_HTTPS_PROXY", "http://127.0.0.1:7890")
     import httpx
 
-    class _RedirectClient(httpx.Client):
+    orig_client_cls = httpx.Client
+
+    class _RedirectClient(orig_client_cls):
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             super().__init__(
                 transport=httpx.MockTransport(
@@ -224,6 +226,33 @@ def test_http_fetch_fakeip_and_proxy_policy(monkeypatch: pytest.MonkeyPatch) -> 
             "https://github.com/shangmao-bot/shangmao-bot/releases/latest",
             max_bytes=1024,
         )
+
+    # 6) GitHub Release 302 跳转至 ~950 字符云存储预签名 CDN 地址应放行，超 4096 字符仍拦截
+    monkeypatch.setattr(httpx, "Client", orig_client_cls)
+    monkeypatch.delenv("SMB_UPDATE_HTTPS_PROXY", raising=False)
+    long_sas = "https://release-assets.githubusercontent.com/asset/123?sig=" + ("a" * 900)
+    too_long_sas = "https://release-assets.githubusercontent.com/asset/123?sig=" + ("b" * 4100)
+
+    def _cdn_handler(req: httpx.Request) -> httpx.Response:
+        if str(req.url).endswith("/releases-manifest.json"):
+            return httpx.Response(302, headers={"Location": long_sas})
+        if str(req.url).endswith("/too-long.json"):
+            return httpx.Response(302, headers={"Location": too_long_sas})
+        return httpx.Response(200, content=b'{"ok":true}')
+
+    with orig_client_cls(transport=httpx.MockTransport(_cdn_handler)) as cdn_client:
+        body = safe_https_fetch_bytes(
+            "https://github.com/shangmao-bot/shangmao-bot/releases/latest/download/releases-manifest.json",
+            max_bytes=1024,
+            http_client=cdn_client,
+        )
+        assert body == b'{"ok":true}'
+        with pytest.raises(UnsafeSourceUrlError, match="更新源地址过长"):
+            safe_https_fetch_bytes(
+                "https://github.com/shangmao-bot/shangmao-bot/releases/latest/download/too-long.json",
+                max_bytes=1024,
+                http_client=cdn_client,
+            )
 
 
 def test_setup_security_idempotent_charset_and_rollback(
