@@ -21,6 +21,12 @@ RECEIVABLES_ALERTS_FILE = os.path.join(REPORTS_DIR, "receivables_alerts.json")
 SALES_CSV = os.path.join(DATA_DIR, "sales.csv")
 INVENTORY_CSV = os.path.join(DATA_DIR, "inventory.csv")
 STORES_CSV = os.path.join(DATA_DIR, "stores.csv")
+# 扩展财务/采购/仓配标准文件（可选，由具备对应只读权限的 ERP 抓取器生成）
+RECEIVABLES_CSV = os.path.join(DATA_DIR, "receivables.csv")
+PAYMENTS_CSV = os.path.join(DATA_DIR, "payments.csv")
+PURCHASES_CSV = os.path.join(DATA_DIR, "purchases.csv")
+FEES_CSV = os.path.join(DATA_DIR, "fees.csv")
+INVENTORY_MOVES_CSV = os.path.join(DATA_DIR, "inventory_moves.csv")
 
 # 标准 sales.csv 字段（v2.4 扩展：增加订单级、人员、时间、退货、签收差异等字段）
 SALES_COLUMNS = [
@@ -36,6 +42,7 @@ SALES_COLUMNS = [
     "deliver_id", "deliver_name",        # 配送员
     "business_attr", "business_attr_name",  # CX=促销 / SX=常规
     "area_id", "area_name",              # 门店所在区域
+    "warehouse",                         # 出库仓库（如舟谱 warehouseName）
     "store_group", "store_grade",        # 门店分组、等级
     "settle_method",                     # 结算方式（现结/月结）
     "bill_from",                         # 订单来源（线下/店管家）
@@ -57,7 +64,7 @@ SALES_COLUMNS = [
 # 标准 inventory.csv 字段
 INVENTORY_COLUMNS = [
     "sku_id", "sku_name", "category", "brand",
-    "quantity", "unit_cost", "total_value",
+    "quantity", "available_quantity", "unit_cost", "total_value",
     "expiry_date", "last_sale_date", "avg_daily_sales",
     "days_of_stock", "warehouse",
     # —— 数据置信字段（可选） ——
@@ -68,6 +75,40 @@ INVENTORY_COLUMNS = [
 STORES_COLUMNS = [
     "store_id", "store_name", "area", "store_type",
     "tier", "salesperson", "monthly_target"
+]
+
+# 扩展标准 CSV 字段（应收快照 / 资金流水与回款 / 采购入库 / 费用支出 / 库存调整异动）
+RECEIVABLES_COLUMNS = [
+    "snapshot_date", "store_id", "store_name",
+    "begin_balance", "period_ar", "period_paid", "balance",
+    "days_since_last_sale", "salesman_name", "area_name",
+]
+
+PAYMENTS_COLUMNS = [
+    "doc_no", "business_date", "posted_at",
+    "bill_type", "trader_type", "trader_id", "trader_name",
+    "account_name", "income", "expenditure", "fee_amount",
+    "related_doc_no", "salesman_name", "dept_name", "note",
+]
+
+PURCHASES_COLUMNS = [
+    "doc_no", "business_date", "supplier_id", "supplier_name", "warehouse",
+    "sku_id", "sku_name", "category", "brand", "unit_basis",
+    "quantity", "amount", "return_quantity", "return_amount", "po_status",
+]
+
+FEES_COLUMNS = [
+    "doc_no", "line_no", "business_date",
+    "charge_type", "bill_type_name",
+    "amount", "no_tax_amount", "tax_amount",
+    "counterparty", "note",
+]
+
+INVENTORY_MOVES_COLUMNS = [
+    "doc_no", "line_no", "business_date", "source_doc_no",
+    "move_kind", "direction", "warehouse",
+    "sku_id", "sku_name", "category", "brand", "unit_basis",
+    "quantity", "cost_amount", "reason",
 ]
 
 # 列名映射（管家婆/金蝶/通用 → 标准字段）

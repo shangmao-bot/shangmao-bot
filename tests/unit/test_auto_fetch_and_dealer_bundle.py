@@ -1108,3 +1108,347 @@ def test_dealer_bundle_emits_assignments_deliveries_sales_lines_and_zhoupu_expli
         ln for ln in pkg.tables["sales_order_lines"] if ln["doc_no"] == "XD20261201002"
     )
     assert gift_line["is_free_gift"] is True
+
+
+def test_v137_zhoupu_five_modules_and_empty_string_returns_and_readonly_guard(
+    tmp_path: Path,
+) -> None:
+    """v1.3.7 回归：
+    1) 舟谱 sales/detail 空串 "" 退货列归一化为 "0.00"/"0" 并保留 warehouseName；
+    2) 批次效期合并仅取在库正数量批次最早效期，且不篡改主库存移动平均成本；
+    3) ZhoupuClient.request_json 运行时强制执行只读守卫（拦截写动词路径）；
+    4) 应收/回款/采购/费用/盘点调整 5 类扩展模块完整转译为 StandardPackage 并通过 precheck_package。
+    """
+    from shangmao.ingest.tabular_importer import precheck_package
+
+    mod = _load_module("zhoupu_import_v137", REPO_ROOT / "fetchers" / "zhoupu" / "import_data.py")
+
+    # 1. 空串 "" 退货列 + warehouseName
+    s_rows = mod.normalize_sales_rows(
+        [
+            {
+                "originStr": "XD20261203001",
+                "submitTime": "2026-12-03 09:00:00",
+                "stockTime": "2026-12-03 10:00:00",
+                "consumerId": "C100",
+                "consumerName": "华联超市",
+                "goodsId": "G100",
+                "goodsName": "矿泉水550ml",
+                "warehouseName": "一号主仓",
+                "financeSalesBaseQuantity": 24,
+                "baseSalesPrice": 2.0,
+                "baseCostPrice": 1.2,
+                "financeSalesAmount": "48.00",
+                "financeReturnAmount": "",
+                "financeReturnBaseQuantity": "",
+                "salesmanName": "王业务",
+            }
+        ],
+        {},
+        {},
+        "",
+    )
+    assert s_rows[0]["warehouse"] == "一号主仓"
+    assert s_rows[0]["return_amount"] == "0.00"
+    assert s_rows[0]["return_quantity"] == "0"
+    assert s_rows[0]["return_source"] == "zhoupu_sales_detail_inline"
+
+    # 2. 批次效期合并（忽略 0 库存旧批，取正库存最早效期；保留主库存移动平均成本与可售库存）
+    exp_id, exp_name = mod.build_batch_expiry_index(
+        [
+            {
+                "warehouseId": 1,
+                "warehouseName": "一号主仓",
+                "goodsId": 100,
+                "physicalAllBaseQuantity": "0",
+                "expiredDate": "2025-01-01",
+            },
+            {
+                "warehouseId": 1,
+                "warehouseName": "一号主仓",
+                "goodsId": 100,
+                "physicalAllBaseQuantity": "10",
+                "expiredDate": "2027-06-01",
+            },
+            {
+                "warehouseId": 1,
+                "warehouseName": "一号主仓",
+                "goodsId": 100,
+                "physicalAllBaseQuantity": "5",
+                "expiredDate": "2027-02-15",
+            },
+        ]
+    )
+    inv_rows = mod.normalize_inventory_rows(
+        [
+            {
+                "warehouseId": 1,
+                "warehouseName": "一号主仓",
+                "goodsId": 100,
+                "goodsName": "矿泉水550ml",
+                "physicalQuantity": 15,
+                "availableQuantity": 12,
+                "baseCostPrice": "1.20",
+                "physicalCostAmount": "18.00",
+                "baseUnitName": "瓶",
+            },
+            {
+                "warehouseId": 1,
+                "warehouseName": "一号主仓",
+                "goodsId": 101,
+                "goodsName": "无移动平均成本品",
+                "physicalQuantity": 10,
+                "availableQuantity": 8,
+                "baseReferenceCostPrice": "9.99",
+                "physicalReferenceCostAmount": "99.90",
+                "baseUnitName": "瓶",
+            },
+        ],
+        {},
+        {},
+        batch_expiry_by_id=exp_id,
+        batch_expiry_by_name=exp_name,
+    )
+    assert inv_rows[0]["expiry_date"] == "2027-02-15"
+    assert inv_rows[0]["available_quantity"] == "12.0"
+    assert inv_rows[0]["unit_cost"] == "1.2"
+    assert inv_rows[0]["total_value"] == "18.0"
+    # 绝不拿参考成本冒充移动平均记账成本
+    assert inv_rows[1]["unit_cost"] == ""
+    assert inv_rows[1]["total_value"] == ""
+
+    # 3. 运行时只读守卫阻断含写动词（如 pay）或 DELETE 方法
+    valid_jwt = _make_test_jwt({"cid": "889900", "uid": "1", "exp": 2_000_000_000})
+    client = mod.ZhoupuClient(valid_jwt, cid="889900", uid="1")
+    with pytest.raises(Exception, match="只读守卫"):
+        client.request_json("POST", "/saas/pro/report/pay-record/summary", data={})
+    with pytest.raises(Exception, match="只读守卫"):
+        client.request_json("DELETE", "/toliman/report/sales/detail")
+
+    # 4. 5 类新模块规范化 + 落盘 CSV + dealer_bundle 转译 + precheck_package
+    ar_rows = mod.normalize_receivables_rows(
+        [
+            {
+                "settlerId": "C100",
+                "settlerName": "华联超市",
+                "beginAmount": "1,000.00",
+                "receiptAmount": "500.00",
+                "receiptPaidAmount": "300.00",
+                "leftAmount": "1,200.00",
+                "daysSinceLastSale": 3,
+                "salesmanName": "王业务",
+                "areaName": "城东",
+            },
+            {"settlerId": "C101", "settlerName": "预付门店", "leftAmount": "-200.00"},
+        ],
+        snapshot_date="2026-12-03",
+    )
+    pay_rows = mod.normalize_payments_rows(
+        [
+            {"billId": 1, "billType": "INIT", "accountName": "期初", "income": "9999"},
+            {
+                "billId": 2,
+                "billStr": "SK20261203001",
+                "billType": "CONSUMER_PAID",
+                "traderType": "STORE",
+                "traderId": "C100",
+                "traderName": "华联超市",
+                "accountName": "微信收款",
+                "workTime": "2026-12-03 10:00:00",
+                "income": "100.00",
+                "feeAmount": "0.60",
+            },
+            {
+                "billId": 3,
+                "billStr": "SK20261203001",
+                "billType": "CONSUMER_PAID",
+                "traderType": "STORE",
+                "traderId": "C100",
+                "traderName": "华联超市",
+                "accountName": "现金账户",
+                "workTime": "2026-12-03 10:05:00",
+                "income": "200.00",
+            },
+            {
+                "billId": 4,
+                "billStr": "FK20261203001",
+                "billType": "SUPPLIER_PAID",
+                "traderType": "SUPPLIER",
+                "traderId": "S1",
+                "traderName": "供应商甲",
+                "workTime": "2026-12-03 11:00:00",
+                "expenditure": "500.00",
+            },
+        ]
+    )
+    po_rows = mod.normalize_purchases_rows(
+        [
+            (
+                "2026-12-03",
+                {
+                    "supplierId": "S1",
+                    "supplierName": "康师傅厂方",
+                    "warehouseName": "一号主仓",
+                    "goodsId": "G100",
+                    "goodsName": "矿泉水550ml",
+                    "goodsBaseUnitName": "瓶",
+                    "financePurchaseBaseQuantity": "7",
+                    "financePurchaseAmount": "1,180.50",
+                    "financeReturnBaseQuantity": "20",
+                    "financeReturnAmount": "23.61",
+                },
+            ),
+            (
+                "2026-12-03",
+                {
+                    "supplierId": "S2",
+                    "supplierName": "待审供应商",
+                    "warehouseName": "一号主仓",
+                    "goodsId": "G100",
+                    "goodsName": "矿泉水550ml",
+                    "planPurchaseBaseQuantity": "50",
+                    "financePurchaseBaseQuantity": "0",
+                    "financePurchaseAmount": "0",
+                },
+            ),
+        ],
+        {},
+        {},
+    )
+    # 纯计划量行被 normalize_purchases_rows 直接过滤，不冒充已确认采购入库
+    assert len(po_rows) == 1
+    assert po_rows[0]["po_status"] == "confirmed"
+    # 另构造一行显式 pending 采购单，验证 dealer_bundle 下游同样拦截不入库
+    po_rows.append(
+        {
+            **po_rows[0],
+            "doc_no": "ZP-PO-2026-12-03-pending",
+            "supplier_name": "待审供应商",
+            "po_status": "pending",
+        }
+    )
+    fee_rows = mod.normalize_fees_rows(
+        [
+            (
+                "2026-12-03",
+                {
+                    "billTypeId": 10,
+                    "billTypeName": "客户费用单",
+                    "costSubjectTypeId": 201,
+                    "costSubjectTypeName": "大店冲差、补差、特价",
+                    "amount": "350.00",
+                    "noTaxAmount": "310.00",
+                    "taxAmount": "40.00",
+                },
+            )
+        ]
+    )
+    move_rows = mod.normalize_inventory_moves_rows(
+        [
+            (
+                "2026-12-03",
+                {
+                    "goodsId": "G100",
+                    "goodsName": "矿泉水550ml",
+                    "warehouseName": "一号主仓",
+                    "adjustType": 1,
+                    "adjustTypeName": "盘盈",
+                    "baseQuantity": "5",
+                    "adjustCostTotal": "6.00",
+                },
+            ),
+            (
+                "2026-12-03",
+                {
+                    "goodsId": "G100",
+                    "goodsName": "矿泉水550ml",
+                    "warehouseName": "一号主仓",
+                    "adjustType": 2,
+                    "adjustTypeName": "盘亏",
+                    "baseQuantity": "-3",
+                    "adjustCostTotal": "3.60",
+                },
+            ),
+        ],
+        {},
+        {},
+    )
+
+    mod.write_csv_with_header(str(tmp_path / "sales.csv"), s_rows, mod.SALES_COLUMNS)
+    mod.write_csv_with_header(str(tmp_path / "inventory.csv"), inv_rows, mod.INVENTORY_COLUMNS)
+    _write_csv(
+        tmp_path / "stores.csv",
+        mod.STORES_COLUMNS,
+        [["C100", "华联超市", "城东", "终端门店", "A", "王业务", ""]],
+    )
+    mod.write_csv_with_header(str(tmp_path / "receivables.csv"), ar_rows, mod.RECEIVABLES_COLUMNS)
+    if os.name != "nt":
+        assert ((tmp_path / "receivables.csv").stat().st_mode & 0o777) == 0o600
+    mod.write_csv_with_header(str(tmp_path / "payments.csv"), pay_rows, mod.PAYMENTS_COLUMNS)
+    mod.write_csv_with_header(str(tmp_path / "purchases.csv"), po_rows, mod.PURCHASES_COLUMNS)
+    mod.write_csv_with_header(str(tmp_path / "fees.csv"), fee_rows, mod.FEES_COLUMNS)
+    mod.write_csv_with_header(
+        str(tmp_path / "inventory_moves.csv"), move_rows, mod.INVENTORY_MOVES_COLUMNS
+    )
+
+    conv = build_standard_package_from_dealer_bundle(
+        tmp_path, tenant_id="t-v137", source_system="zhoupu"
+    )
+    pkg = conv.package
+    precheck_package(pkg)
+
+    # 覆盖度：returns / sales_lines / cost 全绿
+    cov_map = {(c["domain"], c["business_date"]): c["status"] for c in pkg.coverage}
+    assert cov_map[("returns", "2026-12-03")] == "complete"
+    assert cov_map[("sales_lines", "2026-12-03")] == "complete"
+    assert cov_map[("cost", "2026-12-03")] == "complete"
+
+    # 库存效期与可售库存
+    assert pkg.tables["inventory_snapshots"][0]["expiry_date"] == "2027-02-15"
+    assert pkg.tables["inventory_snapshots"][0]["available"] == "12"
+    # 出库单携带真实仓库
+    assert pkg.tables["deliveries"][0]["warehouse_name"] == "一号主仓"
+
+    # 应收快照保留正欠款与负预付
+    ar_by_name = {r["customer_name"]: r["balance"] for r in pkg.tables["ar_snapshots"]}
+    assert ar_by_name == {"华联超市": "1200.00", "预付门店": "-200.00"}
+
+    # 回款与银行回单均按 (原单号, 客户, 账户) 确定性分键保跨批幂等，合计精确守恒 300.00
+    assert len(pkg.tables["payments"]) == 2
+    assert sum(float(r["amount"]) for r in pkg.tables["payments"]) == pytest.approx(300.0)
+    assert len(pkg.tables["bank_receipts"]) == 2
+    assert sum(float(r["amount"]) for r in pkg.tables["bank_receipts"]) == pytest.approx(300.0)
+
+    # 采购单：1 正常（非整除 1180.50 / 7 精确守恒到分）+ 1 退货冲红；pending 采购计划已被拦截过滤
+    assert len(pkg.tables["purchase_orders"]) == 2
+    assert any(
+        po["is_reversal"] is False and po["po_status"] == "confirmed"
+        for po in pkg.tables["purchase_orders"]
+    )
+    assert any(po["is_reversal"] is True for po in pkg.tables["purchase_orders"])
+    assert not any(po["po_status"] == "pending" for po in pkg.tables["purchase_orders"])
+    confirmed_po_doc = next(
+        po["doc_no"]
+        for po in pkg.tables["purchase_orders"]
+        if po["is_reversal"] is False and po["po_status"] == "confirmed"
+    )
+    confirmed_po_line = next(
+        ln for ln in pkg.tables["purchase_order_lines"] if ln["doc_no"] == confirmed_po_doc
+    )
+    # 1180.50 / 7 非整数分：按 1 分钱守恒打包为 trade_qty=1, trade_unit_price=1180.50, base_qty=7
+    assert confirmed_po_line["trade_qty"] == "1"
+    assert confirmed_po_line["trade_unit_price"] == "1180.50"
+    assert confirmed_po_line["base_qty"] == "7"
+
+    # 费用包含支出分类（350.00）+ 资金手续费（0.60）
+    fee_by_type = {f["charge_type"]: f["amount"] for f in pkg.tables["fee_items"]}
+    assert fee_by_type == {"大店冲差、补差、特价": "350.00", "资金手续费": "0.60"}
+
+    # 库存盘点调整满足盘盈 to_warehouse / 盘亏 from_warehouse 且数量恒正
+    assert len(pkg.tables["inventory_moves"]) == 2
+    gain = next(m for m in pkg.tables["inventory_moves"] if m["to_warehouse"] is not None)
+    loss = next(m for m in pkg.tables["inventory_moves"] if m["from_warehouse"] is not None)
+    assert gain["from_warehouse"] is None
+    assert gain["to_warehouse"] == "一号主仓" and gain["base_qty"] == "5"
+    assert loss["to_warehouse"] is None
+    assert loss["from_warehouse"] == "一号主仓" and loss["base_qty"] == "3"

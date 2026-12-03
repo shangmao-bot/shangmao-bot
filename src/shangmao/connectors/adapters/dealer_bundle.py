@@ -241,7 +241,7 @@ def _map_customer_role(raw_type: str) -> str:
 
 def _compute_bundle_hash(source_system: str, bundle_dir: Path, files: list[Path]) -> str:
     hasher = hashlib.sha256()
-    hasher.update(f"dealer_bundle:v3:{source_system}\n".encode())
+    hasher.update(f"dealer_bundle:v4:{source_system}\n".encode())
     for fp in sorted(files, key=lambda p: p.name):
         hasher.update(fp.name.encode("utf-8"))
         hasher.update(b"\0")
@@ -284,8 +284,19 @@ def build_standard_package_from_dealer_bundle(
     sales_path = bundle_dir / "sales.csv"
     inv_path = bundle_dir / "inventory.csv"
     stores_path = bundle_dir / "stores.csv"
+    receivables_path = bundle_dir / "receivables.csv"
+    payments_path = bundle_dir / "payments.csv"
+    purchases_path = bundle_dir / "purchases.csv"
+    fees_path = bundle_dir / "fees.csv"
+    moves_path = bundle_dir / "inventory_moves.csv"
 
-    existing_csvs = [p for p in (sales_path, inv_path, stores_path) if p.is_file()]
+    core_csvs = [p for p in (sales_path, inv_path, stores_path) if p.is_file()]
+    optional_csvs = [
+        p
+        for p in (receivables_path, payments_path, purchases_path, fees_path, moves_path)
+        if p.is_file()
+    ]
+    existing_csvs = [*core_csvs, *optional_csvs]
     if not existing_csvs:
         raise ValueError(
             f"目录 {bundle_dir} 中未找到任何标准抓取产物（sales.csv / inventory.csv / stores.csv）"
@@ -318,13 +329,27 @@ def build_standard_package_from_dealer_bundle(
     sales_rows = _read_csv_rows(sales_path)
     inv_rows = _read_csv_rows(inv_path)
     store_rows = _read_csv_rows(stores_path)
+    receivable_rows = _read_csv_rows(receivables_path)
+    payment_rows = _read_csv_rows(payments_path)
+    purchase_rows = _read_csv_rows(purchases_path)
+    fee_rows = _read_csv_rows(fees_path)
+    move_rows = _read_csv_rows(moves_path)
 
     files_read = [p.name for p in existing_csvs]
-    source_rows = {
+    source_rows: dict[str, int] = {
         "sales.csv": len(sales_rows),
         "inventory.csv": len(inv_rows),
         "stores.csv": len(store_rows),
     }
+    for opt_path, opt_data in (
+        (receivables_path, receivable_rows),
+        (payments_path, payment_rows),
+        (purchases_path, purchase_rows),
+        (fees_path, fee_rows),
+        (moves_path, move_rows),
+    ):
+        if opt_path.is_file():
+            source_rows[opt_path.name] = len(opt_data)
 
     customers_by_name: dict[str, dict[str, Any]] = {}
     products_by_sku: dict[str, dict[str, Any]] = {}
@@ -737,6 +762,8 @@ def build_standard_package_from_dealer_bundle(
         wh_name = _ensure_warehouse((r.get("warehouse") or "").strip() or "全仓汇总")
         snap_date = _parse_date(r.get("stocktake_at")) or default_snap_date
         exp_date = _parse_date(r.get("expiry_date"))
+        avail_raw = r.get("available_quantity") if "available_quantity" in r else r.get("available")
+        avail_dec = _parse_decimal(avail_raw)
 
         key = (snap_date, wh_name, sku)
         cur = inv_agg.get(key)
@@ -746,23 +773,447 @@ def build_standard_package_from_dealer_bundle(
                 "warehouse_name": wh_name,
                 "sku": sku,
                 "on_hand_dec": qty,
+                "available_dec": avail_dec,
+                "available_missing": avail_dec is None,
                 "expiry_date": exp_date,
             }
         else:
             cur["on_hand_dec"] = cur["on_hand_dec"] + qty
+            if avail_dec is None or cur["available_missing"]:
+                cur["available_missing"] = True
+                cur["available_dec"] = None
+            else:
+                cur["available_dec"] = cur["available_dec"] + avail_dec
             if exp_date and (cur["expiry_date"] is None or exp_date < cur["expiry_date"]):
                 cur["expiry_date"] = exp_date
 
-    inventory_snapshots: list[dict[str, Any]] = [
-        {
+    inventory_snapshots: list[dict[str, Any]] = []
+    for item in inv_agg.values():
+        snap_row: dict[str, Any] = {
             "snapshot_date": item["snapshot_date"],
             "warehouse_name": item["warehouse_name"],
             "sku": item["sku"],
             "on_hand": _fmt_qty(item["on_hand_dec"]),
             "expiry_date": item["expiry_date"],
         }
-        for item in inv_agg.values()
+        if not item["available_missing"] and item["available_dec"] is not None:
+            snap_row["available"] = _fmt_qty(item["available_dec"])
+        inventory_snapshots.append(snap_row)
+
+    # 3b. 客户应收快照（receivables.csv → std_ar_snapshots）
+    ar_agg: dict[tuple[str, str], Decimal] = {}
+    for r in receivable_rows:
+        bal = _parse_decimal(r.get("balance"))
+        if bal is None:
+            continue
+        code = _clean_code(r.get("store_id"))
+        name = (r.get("store_name") or "").strip()
+        if not code and not name:
+            continue
+        c_name = _ensure_customer(code, name, route=(r.get("area_name") or "").strip())
+        _record_assignments(c_name, r.get("salesman_name") or "")
+        snap_d = _parse_date(r.get("snapshot_date")) or default_snap_date
+        ar_key = (snap_d, c_name)
+        ar_agg[ar_key] = ar_agg.get(ar_key, Decimal("0")) + bal
+
+    ar_snapshots: list[dict[str, Any]] = [
+        {
+            "snapshot_date": sd,
+            "customer_name": c_name,
+            "balance": _fmt_yuan(bal_dec),
+        }
+        for (sd, c_name), bal_dec in ar_agg.items()
     ]
+
+    # 3c. 资金收支明细（payments.csv → std_payments + std_bank_receipts + 银行手续费 fee_items）
+    # 按 (原单号, 客户哈希, 账户哈希) 全内容确定性分键，零行序依赖，跨批/部分重跑 100% 幂等。
+    payments_agg: dict[str, dict[str, Any]] = {}
+    bank_receipts_agg: dict[str, dict[str, Any]] = {}
+    fee_items_agg: dict[tuple[str, str], dict[str, Any]] = {}
+    non_customer_cashflow_count = 0
+
+    def _accum_fee_item(
+        doc_no: str,
+        line_no: str,
+        biz_date: str,
+        charge_type: str,
+        amt: Decimal,
+        posted_at: str | None = None,
+    ) -> None:
+        fkey = (doc_no, line_no)
+        cur = fee_items_agg.get(fkey)
+        if cur is None:
+            item: dict[str, Any] = {
+                "doc_no": doc_no,
+                "line_no": line_no,
+                "business_date": biz_date,
+                "charge_type": charge_type,
+                "amount_dec": amt,
+            }
+            if posted_at is not None:
+                item["posted_at"] = posted_at
+            fee_items_agg[fkey] = item
+        else:
+            cur["amount_dec"] = cur["amount_dec"] + amt
+            if posted_at is not None and (
+                cur.get("posted_at") is None or posted_at < str(cur["posted_at"])
+            ):
+                cur["posted_at"] = posted_at
+
+    for r in payment_rows:
+        biz_date = _parse_date(r.get("business_date"))
+        if biz_date is None:
+            continue
+        bill_type = (r.get("bill_type") or "").strip().upper()
+        if bill_type == "INIT":
+            continue
+        trader_type = (r.get("trader_type") or "").strip().upper()
+        posted_iso = _parse_posted_at(r.get("posted_at"), biz_date)
+        inc = _parse_decimal(r.get("income"))
+        exp_out = _parse_decimal(r.get("expenditure"))
+        fee_amt = _parse_decimal(r.get("fee_amount"))
+        acct_name = (r.get("account_name") or "").strip()
+        raw_doc = _clean_code(r.get("doc_no"))
+        if not raw_doc:
+            fb_sig = "|".join(
+                [
+                    biz_date,
+                    bill_type,
+                    _clean_code(r.get("trader_id")),
+                    (r.get("trader_name") or "").strip(),
+                    acct_name,
+                    str(inc or ""),
+                    str(exp_out or ""),
+                    str(fee_amt or ""),
+                ]
+            )
+            raw_doc = f"PAY-{biz_date}-{hashlib.sha1(fb_sig.encode('utf-8')).hexdigest()[:12]}"
+
+        is_customer_receipt = (
+            trader_type == "STORE"
+            or (
+                not trader_type
+                and bill_type in {"CONSUMER_PAID", "CONSUMER_PREPAY", "SALE_RECEIPT", "RECEIPT"}
+            )
+        )
+        if is_customer_receipt and inc is not None and inc > 0:
+            c_code = _clean_code(r.get("trader_id"))
+            c_name = _ensure_customer(c_code, r.get("trader_name") or "")
+            _record_assignments(c_name, r.get("salesman_name") or "")
+
+            # 客户与资金账户均使用纯内容哈希入键，彻底消除行序依赖与客户串账风险
+            cust_tag = hashlib.sha1(c_name.encode("utf-8")).hexdigest()[:6]
+            if acct_name:
+                acct_tag = hashlib.sha1(acct_name.encode("utf-8")).hexdigest()[:6]
+                pay_doc = f"{raw_doc}#{cust_tag}@{acct_tag}"
+            else:
+                pay_doc = f"{raw_doc}#{cust_tag}"
+
+            cur_pay = payments_agg.get(pay_doc)
+            if cur_pay is None:
+                payments_agg[pay_doc] = {
+                    "doc_no": pay_doc,
+                    "business_date": biz_date,
+                    "posted_at": posted_iso,
+                    "customer_name": c_name,
+                    "amount_dec": inc,
+                }
+            else:
+                cur_pay["amount_dec"] = cur_pay["amount_dec"] + inc
+                if posted_iso < str(cur_pay["posted_at"]):
+                    cur_pay["posted_at"] = posted_iso
+
+            cur_br = bank_receipts_agg.get(pay_doc)
+            if cur_br is None:
+                bank_receipts_agg[pay_doc] = {
+                    "doc_no": pay_doc,
+                    "business_date": biz_date,
+                    "posted_at": posted_iso,
+                    "amount_dec": inc,
+                }
+            else:
+                cur_br["amount_dec"] = cur_br["amount_dec"] + inc
+                if posted_iso < str(cur_br["posted_at"]):
+                    cur_br["posted_at"] = posted_iso
+        elif (exp_out is not None and exp_out != 0) or (inc is not None and inc != 0):
+            non_customer_cashflow_count += 1
+
+        if fee_amt is not None and fee_amt != 0:
+            f_doc = f"BNKFEE-{raw_doc}"
+            f_sig = f"{raw_doc}|{acct_name}|{posted_iso}"
+            f_line = hashlib.sha1(f_sig.encode("utf-8")).hexdigest()[:8]
+            _accum_fee_item(
+                f_doc,
+                f_line,
+                biz_date,
+                "资金手续费",
+                fee_amt,
+                posted_at=posted_iso,
+            )
+
+    payments: list[dict[str, Any]] = [
+        {
+            "doc_no": item["doc_no"],
+            "business_date": item["business_date"],
+            "posted_at": item["posted_at"],
+            "customer_name": item["customer_name"],
+            "amount": _fmt_yuan(item["amount_dec"]),
+        }
+        for _, item in sorted(payments_agg.items())
+    ]
+    bank_receipts: list[dict[str, Any]] = [
+        {
+            "doc_no": item["doc_no"],
+            "business_date": item["business_date"],
+            "posted_at": item["posted_at"],
+            "amount": _fmt_yuan(item["amount_dec"]),
+        }
+        for _, item in sorted(bank_receipts_agg.items())
+    ]
+    if non_customer_cashflow_count > 0:
+        disclosures.append(
+            f"资金流水含 {non_customer_cashflow_count} 笔非正向客户收款"
+            "（客户退款/预付退回或供应商付款），已保留原始留痕；"
+            "客户回款表 std_payments 仅统计正向客户收款"
+        )
+
+    # 3d. 采购入库（purchases.csv → std_purchase_orders + std_purchase_order_lines）
+    # 按 (doc_no, sku, unit_label) 内存聚合后以内容哈希生成 line_no，零行序依赖，跨批幂等。
+    po_headers_by_doc: dict[str, dict[str, Any]] = {}
+    po_line_agg: dict[tuple[str, str, str], dict[str, Any]] = {}
+    skipped_unconfirmed_po_rows = 0
+
+    def _normalize_po_status(raw_ps: str) -> str:
+        txt = (raw_ps or "").strip().lower()
+        if not txt:
+            return "confirmed"
+        if any(k in txt for k in ("cancel", "void", "作废", "取消")):
+            return "cancelled"
+        if any(k in txt for k in ("draft", "草稿")):
+            return "draft"
+        if any(k in txt for k in ("pending", "un_approved", "待审", "未审")):
+            return "pending"
+        return "confirmed"
+
+    def _accum_po_line(
+        doc_no: str,
+        sku: str,
+        unit_label: str,
+        line_qty: Decimal | None,
+        line_amt: Decimal | None,
+    ) -> None:
+        key = (doc_no, sku, unit_label)
+        cur = po_line_agg.get(key)
+        if cur is None:
+            po_line_agg[key] = {
+                "doc_no": doc_no,
+                "sku": sku,
+                "unit_label": unit_label,
+                "qty": line_qty if (line_qty is not None and line_qty > 0) else Decimal("0"),
+                "amt": line_amt if (line_amt is not None and line_amt >= 0) else None,
+            }
+        else:
+            if line_qty is not None and line_qty > 0:
+                cur["qty"] = cur["qty"] + line_qty
+            if line_amt is not None and line_amt >= 0:
+                cur["amt"] = (cur["amt"] or Decimal("0")) + line_amt
+
+    for r in purchase_rows:
+        biz_date = _parse_date(r.get("business_date"))
+        if biz_date is None:
+            continue
+        po_status = _normalize_po_status(r.get("po_status") or "")
+        # 严禁作废/草稿/待审采购计划单混入已确认采购单与采购总额
+        if po_status in {"cancelled", "pending", "draft"}:
+            skipped_unconfirmed_po_rows += 1
+            continue
+        supplier = (r.get("supplier_name") or "").strip() or "未标注供应商"
+        wh_po = _ensure_warehouse((r.get("warehouse") or "").strip() or "全仓汇总")
+        sku_code = _clean_code(r.get("sku_id"))
+        sku_name = (r.get("sku_name") or "").strip()
+        if not sku_code and not sku_name:
+            continue
+        qty = _parse_decimal(r.get("quantity"))
+        amt = _parse_decimal(r.get("amount"))
+        ret_qty = _parse_decimal(r.get("return_quantity"))
+        ret_amt = _parse_decimal(r.get("return_amount"))
+        unit_label = (r.get("unit_basis") or "").strip() or "基本单位"
+
+        implied_cost: Decimal | None = None
+        if amt is not None and amt > 0 and qty is not None and qty > 0:
+            implied_cost = amt / qty
+        sku = _ensure_product(
+            sku_code,
+            sku_name,
+            category=(r.get("category") or r.get("brand") or "").strip(),
+            unit_cost=implied_cost,
+        )
+        raw_po_doc = _clean_code(r.get("doc_no"))
+        if not raw_po_doc:
+            po_sig = f"{biz_date}|{supplier}|{wh_po}"
+            raw_po_doc = f"PO-{biz_date}-{hashlib.sha1(po_sig.encode('utf-8')).hexdigest()[:8]}"
+
+        if (qty is not None and qty > 0) or (amt is not None and amt > 0):
+            if raw_po_doc not in po_headers_by_doc:
+                po_headers_by_doc[raw_po_doc] = {
+                    "doc_no": raw_po_doc,
+                    "business_date": biz_date,
+                    "supplier_name": supplier,
+                    "is_reversal": False,
+                    "po_status": po_status,
+                }
+            _accum_po_line(raw_po_doc, sku, unit_label, qty, amt)
+
+        if (ret_qty is not None and ret_qty != 0) or (ret_amt is not None and ret_amt != 0):
+            rev_doc = f"PORET-{raw_po_doc}"
+            if rev_doc not in po_headers_by_doc:
+                po_headers_by_doc[rev_doc] = {
+                    "doc_no": rev_doc,
+                    "business_date": biz_date,
+                    "supplier_name": supplier,
+                    "is_reversal": True,
+                    "po_status": po_status,
+                }
+            _accum_po_line(
+                rev_doc,
+                sku,
+                unit_label,
+                abs(ret_qty) if (ret_qty is not None and ret_qty != 0) else None,
+                abs(ret_amt) if (ret_amt is not None and ret_amt != 0) else None,
+            )
+
+    po_lines: list[dict[str, Any]] = []
+    for (p_doc, p_sku, p_unit), item in sorted(po_line_agg.items()):
+        pt_unit, pt_qty, pt_price, pb_unit, pb_qty = _pack_trade_fields(
+            item["qty"] if item["qty"] > 0 else None,
+            item["amt"],
+            None,
+            p_unit,
+        )
+        l_hash = hashlib.sha1(f"{p_doc}|{p_sku}|{p_unit}".encode("utf-8")).hexdigest()[:10]
+        po_lines.append(
+            {
+                "doc_no": p_doc,
+                "line_no": l_hash,
+                "sku": p_sku,
+                "trade_unit": pt_unit,
+                "trade_qty": pt_qty,
+                "trade_unit_price": pt_price,
+                "base_unit": pb_unit,
+                "base_qty": pb_qty,
+            }
+        )
+
+    if skipped_unconfirmed_po_rows > 0:
+        disclosures.append(
+            f"purchases.csv 有 {skipped_unconfirmed_po_rows} 行草稿/待审/作废采购计划，"
+            "已剔除未计入已确认采购单与采购总额"
+        )
+    if po_headers_by_doc and any(d.startswith(("ZP-PO-", "PO-")) for d in po_headers_by_doc):
+        disclosures.append(
+            "采购数据按「营业日 × 供应商 × 仓库」汇总入库（总采购金额与商品数量 100% 精确对账，"
+            "采购单笔数口径为日批次单数，不等同原始 ERP 单据张数）"
+        )
+
+    # 3e. 经营费用支出（fees.csv → std_fee_items；未归属单品者不强行均摊，同键聚合零行序依赖）
+    for r in fee_rows:
+        biz_date = _parse_date(r.get("business_date"))
+        amt = _parse_decimal(r.get("amount"))
+        if biz_date is None or amt is None or amt == 0:
+            continue
+        charge_type = (
+            (r.get("charge_type") or "").strip()
+            or (r.get("bill_type_name") or "").strip()
+            or "经营费用"
+        )
+        cparty = (r.get("counterparty") or "").strip()
+        fee_sig = f"{biz_date}|{charge_type}|{cparty}"
+        fee_hash = hashlib.sha1(fee_sig.encode("utf-8")).hexdigest()[:10]
+        f_doc = _clean_code(r.get("doc_no")) or f"FEE-{biz_date}-{fee_hash}"
+        f_line = _clean_code(r.get("line_no")) or fee_hash
+        _accum_fee_item(f_doc, f_line, biz_date, charge_type, amt)
+
+    fee_items: list[dict[str, Any]] = []
+    for _fkey, item in sorted(fee_items_agg.items()):
+        if item["amount_dec"] == 0:
+            continue
+        row_out: dict[str, Any] = {
+            "doc_no": item["doc_no"],
+            "line_no": item["line_no"],
+            "business_date": item["business_date"],
+            "charge_type": item["charge_type"],
+            "amount": _fmt_yuan(item["amount_dec"]),
+        }
+        if item.get("posted_at") is not None:
+            row_out["posted_at"] = item["posted_at"]
+        fee_items.append(row_out)
+
+    # 3f. 库存盘盈盘亏/调整异动（inventory_moves.csv → std_inventory_moves）
+    inventory_moves: list[dict[str, Any]] = []
+    seen_move_keys: set[tuple[str, str]] = set()
+    for r in move_rows:
+        biz_date = _parse_date(r.get("business_date"))
+        qty = _parse_decimal(r.get("quantity"))
+        if biz_date is None or qty is None or qty == 0:
+            continue
+        sku_code = _clean_code(r.get("sku_id"))
+        sku_name = (r.get("sku_name") or "").strip()
+        if not sku_code and not sku_name:
+            continue
+        sku = _ensure_product(
+            sku_code,
+            sku_name,
+            category=(r.get("category") or r.get("brand") or "").strip(),
+        )
+        wh_name = _ensure_warehouse((r.get("warehouse") or "").strip() or "全仓汇总")
+        move_kind = (r.get("move_kind") or "adjust").strip().lower()
+        if move_kind not in {
+            "opening", "purchase_in", "purchase_return",
+            "shipment", "sale_return", "transfer", "adjust",
+        }:
+            move_kind = "adjust"
+        direction = (r.get("direction") or "").strip().lower()
+        if not direction:
+            direction = "gain" if qty > 0 else "loss"
+
+        from_wh: str | None = None
+        to_wh: str | None = None
+        if move_kind in {"opening", "purchase_in", "sale_return"}:
+            to_wh = wh_name
+        elif move_kind in {"shipment", "purchase_return"}:
+            from_wh = wh_name
+        elif move_kind == "adjust":
+            if direction in {"gain", "in", "盘盈"}:
+                to_wh = wh_name
+            else:
+                from_wh = wh_name
+        else:
+            # transfer 缺少双仓时降级跳过，避免触碰 CHECK 约束
+            continue
+
+        wh_sig = hashlib.sha1(wh_name.encode("utf-8")).hexdigest()[:8]
+        m_doc = _clean_code(r.get("doc_no")) or f"ADJ-{biz_date}-{wh_sig}"
+        m_src = _clean_code(r.get("source_doc_no")) or m_doc
+        m_line = _clean_code(r.get("line_no")) or f"{direction}-{sku}"
+        base_m_line = m_line
+        m_seq = 1
+        while (m_doc, m_line) in seen_move_keys:
+            m_seq += 1
+            m_line = f"{base_m_line}-{m_seq}"
+        seen_move_keys.add((m_doc, m_line))
+        inventory_moves.append(
+            {
+                "doc_no": m_doc,
+                "line_no": m_line,
+                "business_date": biz_date,
+                "source_doc_no": m_src,
+                "move_kind": move_kind,
+                "sku": sku,
+                "base_qty": _fmt_qty(abs(qty)),
+                "from_warehouse": from_wh,
+                "to_warehouse": to_wh,
+            }
+        )
 
     assign_valid_from = min_date or date.today().isoformat()
     assignments: list[dict[str, Any]] = [
@@ -799,6 +1250,20 @@ def build_standard_package_from_dealer_bundle(
         tables["return_lines"] = return_lines
     if inventory_snapshots:
         tables["inventory_snapshots"] = inventory_snapshots
+    if ar_snapshots:
+        tables["ar_snapshots"] = ar_snapshots
+    if payments:
+        tables["payments"] = payments
+    if bank_receipts:
+        tables["bank_receipts"] = bank_receipts
+    if po_headers_by_doc:
+        tables["purchase_orders"] = list(po_headers_by_doc.values())
+    if po_lines:
+        tables["purchase_order_lines"] = po_lines
+    if fee_items:
+        tables["fee_items"] = fee_items
+    if inventory_moves:
+        tables["inventory_moves"] = inventory_moves
 
     if not tables:
         raise ValueError("抓取产物中无任何可入库的有效业务行（sales/inventory/stores 均为空）")

@@ -75,6 +75,33 @@ def write_standard_summary(out_dir: Path) -> None:
         elif kind == "inventory":
             warnings.append("inventory_missing: 本次未抓到实时库存，库存与临期指标将严格标待核（绝不伪造 0）")
 
+    optional_tables = (
+        "receivables",
+        "payments",
+        "purchases",
+        "fees",
+        "inventory_moves",
+    )
+    for opt_kind in optional_tables:
+        opt_path = out_dir / f"{opt_kind}.csv"
+        if opt_path.is_file():
+            opt_rows, _, _ = inspect_csv(opt_path, [])
+            standard_rows[opt_kind] = opt_rows
+
+    mod_warn_path = out_dir / ".module_warnings.json"
+    if mod_warn_path.is_file():
+        try:
+            mw_obj = json.loads(mod_warn_path.read_text(encoding="utf-8"))
+            if isinstance(mw_obj, dict):
+                for mw in mw_obj.get("warnings") or []:
+                    mw_s = str(mw).strip()
+                    if mw_s:
+                        warnings.append(mw_s)
+        except Exception:
+            pass
+        finally:
+            mod_warn_path.unlink(missing_ok=True)
+
     status = "blocked" if blocking_errors else "warn_limited"
     scopes = ["data_governance_only"] if blocking_errors else [
         "data_governance",
@@ -93,11 +120,25 @@ def write_standard_summary(out_dir: Path) -> None:
             "standard_rows.sales": "sales.csv 标准销售明细行数",
             "standard_rows.inventory": "inventory.csv 实时库存行数",
             "standard_rows.stores": "stores.csv 客户或门店档案行数",
+            "standard_rows.receivables": "receivables.csv 客户应收快照行数（可选）",
+            "standard_rows.payments": "payments.csv 资金收支与回款行数（可选）",
+            "standard_rows.purchases": "purchases.csv 采购入库明细行数（可选）",
+            "standard_rows.fees": "fees.csv 经营费用支出行数（可选）",
+            "standard_rows.inventory_moves": "inventory_moves.csv 库存盘盈盘亏调整行数（可选）",
         },
         "llm_allowed_scopes": scopes,
         "standard_rows": standard_rows,
     }
-    for name in ("sales.csv", "inventory.csv", "stores.csv"):
+    for name in (
+        "sales.csv",
+        "inventory.csv",
+        "stores.csv",
+        "receivables.csv",
+        "payments.csv",
+        "purchases.csv",
+        "fees.csv",
+        "inventory_moves.csv",
+    ):
         path = out_dir / name
         if path.is_file():
             try:

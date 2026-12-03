@@ -2,6 +2,18 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 约定记录「啄客AI」（原经销商AI参谋 / 商贸Bot）公开版的重要变更。
 
+## [1.3.7] - 2026-12-03（舟谱全业务 6 大只读模块贯通：销退解锁、效期临期、应收/回款、采购、费用与盘点调整）
+
+- **彻底解锁舟谱销退额 / 净销售额 / 退货率与真实出库仓**：
+  - 修复舟谱 `/toliman/report/sales/detail` 未退货行返回空串 `""`（非 `null`）导致退货覆盖仍标「待核」的问题；保留 `warehouseName` 映射至出库单真实仓位，不再误标「待核」。
+- **一次只读接入贯通 5 大核心经营模块（全部通过 `readonly_guard.py` 运行时守卫）**：
+  - **批次库存效期 & 可售库存（临期/过期预警）**：主库存保持 `/toliman/stock/report/query-realtime-stock-search` 移动平均成本 100% 不漂移并补齐 `available_quantity`，同时从 `/toliman/stock/report/query-realtime-stock-batch` 合并正库存批次最早 `expiredDate`，全面点亮临期与过期死货雷达；
+  - **客户应收账款快照（`std_ar_snapshots`）**：接入 `/toliman/funds/receipt-note-summary`（`contactType=0` 全客户超集），点亮财务应收 Top 榜与欠款余额；
+  - **资金回款与银行到账（`std_payments` + `std_bank_receipts`）**：按 7 天切片接入 `/saas/pro/account/list-account-in-out-detail`，自动合并同单多账户收款并逐笔拆出银行到账与资金手续费，1 分钱精确守恒；
+  - **采购单据与采购退货（`std_purchase_orders` + `std_purchase_order_lines`）**：以 `/saas/pro/web/purchase-order-bill/bill-list` 定位有单日期并逐日拉取 `/toliman/report/purchase/summary-new`，100% 精确营业日且跨批幂等，点亮「库存与采购」全视角；
+  - **费用支出与仓配盘点调整（`std_fee_items` + `std_inventory_moves`）**：稀疏二分拉取 `/saas/pro/report/expenditure/category-summary` 与按日拉取 `/toliman/stock/adjust/report/summary`（盘盈入仓/盘亏出仓严格满足数据库约束），点亮「费用与投产」及「仓配履约」盘盈盘亏指标；
+  - 每个扩展模块均独立 `try/except` 优雅降级，若经办人子账号缺少某项财务/采购权限，仅该区块诚实标「待核」，绝不中断核心销售/库存同步；全部扩展 CSV 统一落 `0600` 权限。
+
 ## [1.3.6] - 2026-12-03（舟谱接入数据补齐 + 手机扫码局域网实态检测与傻瓜引导 + 全界面去技术术语）
 
 - **补齐舟谱已抓字段的入库闭环（解锁毛利/退货率/团队人效/仓配履约）**：
