@@ -15,7 +15,7 @@
 | **鉴权方式** | Header `Authorization: Bearer <jwt>` | JWT payload 为标准三段 Base64URL JSON，解码后可提取 `cid`（或 `saasCid`/`companyId`）、`uid`（或 `userId`）与过期时间戳 `exp`（缺 `exp` 或已过期必须 Fail-Closed 拒收）。 |
 | **必备请求头** | `Content-Type: application/json;charset=UTF-8`<br>`Accept: application/json, text/plain, */*`<br>`apiversion: 51`<br>`cid: <cid>`<br>`SaasCid: <cid>`<br>`User-Agent: Chrome/...` | 缺少 `apiversion` / `cid` / `SaasCid` 时部分 `/toliman/` 或 `/saas/pro/` 接口会返回鉴权错误或空体；可选头 `Env-a` 按会话透传。 |
 | **公共参数注入** | POST：JSON body 自动补 `"cid"`、`"uid"`<br>GET：QueryString 携带 `cid`、`uid` | 见 [`import_data.py`](import_data.py) `ZhoupuClient.request_json()`。 |
-| **标准分页参数** | `current`、`pageNum`（从 `1` 开始）<br>`size`、`pageSize`（建议 `100`～`200`） | 不同微服务（`toliman` / `saas/pro` / `redcoast`）识别的页码字段名不统一，同时传 4 个键最稳妥。 |
+| **标准分页参数** | `current`、`pageNum`（从 `1` 开始）<br>`size`、`pageSize`（默认 `200`，内置防服务端页长钳制） | 不同微服务（`toliman` / `saas/pro` / `redcoast`）识别的页码字段名不统一，同时传 4 个键最稳妥；`fetch_paged()` 保持请求 `pageSize` 恒定防偏移重叠，并自动校准服务端限流页长。 |
 | **响应记录提取** | 依次查找 `data` / `obj` / `result`：<br>若为 `list` 直接返回；若为 `dict` 依次取 `records` / `rows` / `list` / `items` | 总数依次取 `total` / `totalCount` / `totalNum` / `totalRecords` / `totalElements` / `count`。**严禁把 `"size"` 当成总条数！** |
 | **合规获取令牌** | ① `uv run smb fetch run zhoupu --tenant default --days 30 --manual`（系统原生桌面窗：macOS `WKWebView` / Windows Edge `WebView2`，零自动化注入，老板亲手输密或扫码+拖滑块）<br>② 老板在本人常用浏览器登录后主动复制 `authorization` 经 `pbpaste \| uv run smb fetch run zhoupu --tenant default --days 30 --token-stdin` 导入 | **严禁使用 Playwright 绕过滑块验证，也严禁自动扫描用户浏览器 Cookie 库**；令牌仅原子 `0600` 写入 `$SHANGMAO_HOME/token_cache/zhoupu_session.json`。 |
 

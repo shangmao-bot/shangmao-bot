@@ -2,6 +2,17 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 约定记录「啄客AI」（原经销商AI参谋 / 商贸Bot）公开版的重要变更。
 
+## [1.3.8] - 2026-12-04（全行业 10 套 ERP 抓数总指南 + 舟谱 11 接口字段手册 + 舟谱分页提速 2 倍）
+
+- **新增《通用 ERP 抓数总指南与 8 表标准契约手册》（[`docs/erp-fetch-playbook.md`](docs/erp-fetch-playbook.md)）**：
+  - 系统沉淀全仓 **10 套中国经销商常见 ERP / 财务 / B2B / SFA 抓取器**（涵盖直连登录 API、强滑块 SaaS 原生 WebView、老式 ASP.NET/XML、云财务双阶段“抓只读样本→日常纯标库回放”、异步 Excel/CSV 导出桥接、纯内网 C/S 离线导出包）总结为 **6 大通用抓数范式**；
+  - 专为 DeepSeek / WorkBuddy / Qwen / GLM 等一线与低等级 AI 模型编写「4 问快速定型决策树 + 6 步新系统适配 SOP + 8 条保命禁令 + 完整 8 表 CSV 字段字典与驾驶舱 10 视角解锁对照表」，大幅降低陌生 ERP 自助对接门槛。
+- **新增《舟谱云管家只读接口手册》（[`fetchers/zhoupu/API_SPEC.md`](fetchers/zhoupu/API_SPEC.md)）**：
+  - 完整沉淀经真实会话验证的 **11 个舟谱只读接口**的网关域名、鉴权头、请求模板、逐字段映射字典与 **12 条高危避坑清单**，并在全仓 7 份 AI 入口文档（`AGENTS.md`、`CLAUDE.md`、`README.md`、`START_HERE.md`、`docs/for-agents.md`、`fetchers/README.md` 与双读者部署指南）全部打通跳转入口。
+- **舟谱拉数默认分页提速 2 倍并加固防服务端页长钳制**：
+  - 将 `ZhoupuClient.fetch_paged()` 与命令行 `--page-size` 默认页长从 `100` 升级至 `200`（经 8 个分页接口实测均完整返回 200 条/页，大幅缩短大单量经销商拉数耗时）；
+  - 同步在 `fetch_paged()` 中内置防服务端页长上限钳制保护（根据 `total` 与容器回传 `size`/`pageSize` 自动校准止步阈值，且保持请求 `pageSize` 恒定防偏移重叠），兼顾提速与零静默截断。
+
 ## [1.3.7] - 2026-12-03（舟谱全业务 6 大只读模块贯通：销退解锁、效期临期、应收/回款、采购、费用与盘点调整）
 
 - **彻底解锁舟谱销退额 / 净销售额 / 退货率与真实出库仓**：

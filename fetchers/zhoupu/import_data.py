@@ -357,18 +357,40 @@ class ZhoupuClient:
             total = 0
         return records, total
 
-    def fetch_paged(self, path, base_payload, page_size=100, name="接口"):
-        """分页拉全量 records"""
+    @staticmethod
+    def _extract_server_page_size(resp):
+        """提取服务端响应中显式回传的分页大小（用于识别服务端页长上限钳制）。"""
+        if not isinstance(resp, dict):
+            return 0
+        container = resp.get("data")
+        if container is None:
+            container = resp.get("obj")
+        if container is None:
+            container = resp.get("result")
+        if not isinstance(container, dict):
+            return 0
+        raw_sz = pick_first(container, ("size", "pageSize"), 0)
+        try:
+            sz = int(raw_sz)
+        except Exception:
+            return 0
+        return sz if sz > 0 else 0
+
+    def fetch_paged(self, path, base_payload, page_size=200, name="接口"):
+        """分页拉全量 records（默认每页 200 条，防服务端页长钳制与整页 SHA-256 重复熔断）"""
         all_records = []
         page = 1
+        req_page_size = max(1, int(page_size or 200))
+        effective_page_size = req_page_size
+        observed_total = 0
         last_signature = None
 
         while page <= 500:
             payload = dict(base_payload or {})
             payload["current"] = page
             payload["pageNum"] = page
-            payload["pageSize"] = page_size
-            payload["size"] = page_size
+            payload["pageSize"] = req_page_size
+            payload["size"] = req_page_size
 
             resp = {}
             status = 0
@@ -392,10 +414,25 @@ class ZhoupuClient:
                     continue
                 raise RuntimeError(f"{name}失败（HTTP {status} / code={code}）: {msg}")
 
-            records, total = self.extract_records(resp)
+            records, raw_total = self.extract_records(resp)
+            if raw_total > observed_total:
+                observed_total = raw_total
+            # 若服务端对请求的页长做上限钳制（如请求 200 但服务端限制 100），
+            # 自动向下校准 effective_page_size，避免首轮被 len(records) < page_size 误判为末页。
+            server_sz = self._extract_server_page_size(resp)
+            if 0 < server_sz < effective_page_size:
+                effective_page_size = server_sz
+            elif page == 1 and observed_total > len(records) and 0 < len(records) < effective_page_size:
+                effective_page_size = len(records)
+
             print(f"  {name} 第{page}页: {len(records)} 条", flush=True)
-            if page == 1 or page % 10 == 0 or (total and len(all_records) + len(records) >= total) or len(records) < page_size:
-                total_txt = f" / 共 {total} 条" if total else ""
+            if (
+                page == 1
+                or page % 10 == 0
+                or (observed_total and len(all_records) + len(records) >= observed_total)
+                or len(records) < effective_page_size
+            ):
+                total_txt = f" / 共 {observed_total} 条" if observed_total else ""
                 print(
                     f"[舟谱抓取] {name} 第 {page} 页（本段已拉 {len(all_records) + len(records)} 条{total_txt}）",
                     file=sys.stderr,
@@ -416,9 +453,10 @@ class ZhoupuClient:
             last_signature = signature
 
             all_records.extend(records)
-            if total and len(all_records) >= total:
-                break
-            if len(records) < page_size:
+            if observed_total > 0:
+                if len(all_records) >= observed_total:
+                    break
+            elif len(records) < effective_page_size:
                 break
             page += 1
             time.sleep(0.25)
@@ -426,6 +464,13 @@ class ZhoupuClient:
             print(
                 f"  ⚠️ 警告：{name} 已达到 500 页抓取上限（共 {len(all_records)} 条），"
                 "可能存在截断，建议缩小时间范围分段拉取",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        if observed_total > 0 and len(all_records) < observed_total:
+            print(
+                f"  ⚠️ 警告：{name} 已收 {len(all_records)}/{observed_total} 条，少于服务端声明总数，请复核是否发生截断",
                 file=sys.stderr,
                 flush=True,
             )
@@ -2131,7 +2176,7 @@ def main():
     parser.add_argument("--host", default=DEFAULT_ZHOUPU_HOST, help="舟谱域名")
     parser.add_argument("--start-date", help="销售开始日期，格式 YYYY-MM-DD")
     parser.add_argument("--end-date", help="销售结束日期，格式 YYYY-MM-DD")
-    parser.add_argument("--page-size", type=int, default=100, help="分页大小，默认100")
+    parser.add_argument("--page-size", type=int, default=200, help="分页大小，默认200")
     parser.add_argument("--env-a", default="", help="可选请求头 Env-a")
     args = parser.parse_args()
 

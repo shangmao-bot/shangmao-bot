@@ -1452,3 +1452,84 @@ def test_v137_zhoupu_five_modules_and_empty_string_returns_and_readonly_guard(
     assert gain["to_warehouse"] == "一号主仓" and gain["base_qty"] == "5"
     assert loss["to_warehouse"] is None
     assert loss["from_warehouse"] == "一号主仓" and loss["base_qty"] == "3"
+
+
+def test_v138_zhoupu_default_page_size_200_and_server_clamp_safety(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """v1.3.8 回归：舟谱默认分页 200，且服务端钳制页长绝不截断或漂移 OFFSET。"""
+    import inspect
+
+    mod = _load_module("zhoupu_import_v138", REPO_ROOT / "fetchers" / "zhoupu" / "import_data.py")
+    sig = inspect.signature(mod.ZhoupuClient.fetch_paged)
+    assert sig.parameters["page_size"].default == 200
+
+    valid_jwt = _make_test_jwt({"cid": "1001", "uid": "1", "exp": 2_000_000_000})
+    client = mod.ZhoupuClient(jwt_token=valid_jwt, cid="1001", uid="1")
+    recs_p1 = [{"id": i} for i in range(100)]
+    recs_p2 = [{"id": 100 + i} for i in range(100)]
+    recs_p3 = [{"id": 200 + i} for i in range(50)]
+
+    # 场景 1：请求 page_size=200，服务端钳制每页只吐 100 条且声明 total=250
+    seen_payloads_1: list[dict[str, object]] = []
+    pages_with_total = [
+        ({"code": 0, "data": {"records": recs_p1, "total": 250, "current": 1}}, 200),
+        ({"code": 0, "data": {"records": recs_p2, "total": 250, "current": 2}}, 200),
+        ({"code": 0, "data": {"records": recs_p3, "total": 250, "current": 3}}, 200),
+    ]
+
+    def _fake_req_total(
+        self_client: object,
+        method: str,
+        path: str,
+        data: dict[str, object] | None = None,
+        params: object = None,
+        **kw: object,
+    ) -> tuple[dict[str, object], int]:
+        idx = len(seen_payloads_1)
+        seen_payloads_1.append(dict(data or {}))
+        return pages_with_total[idx]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(mod.ZhoupuClient, "request_json", _fake_req_total)
+        mp.setattr(mod.time, "sleep", lambda _s: None)
+        out1 = client.fetch_paged(
+            "/toliman/report/sales/detail",
+            base_payload={},
+            name="有总数钳制",
+        )
+    assert len(out1) == 250
+    # 请求页长在翻页过程中保持恒定 200，绝不中途改小导致 SQL OFFSET 重叠
+    assert [p["pageSize"] for p in seen_payloads_1] == [200, 200, 200]
+    assert [p["size"] for p in seen_payloads_1] == [200, 200, 200]
+
+    # 场景 2：请求 page_size=200，服务端无 total 且通过容器 size=100 回传钳制页长
+    seen_payloads_2: list[dict[str, object]] = []
+    pages_no_total = [
+        ({"code": 0, "data": {"records": recs_p1, "size": 100, "current": 1}}, 200),
+        ({"code": 0, "data": {"records": recs_p2, "size": 100, "current": 2}}, 200),
+        ({"code": 0, "data": {"records": recs_p3, "size": 100, "current": 3}}, 200),
+    ]
+
+    def _fake_req_no_total(
+        self_client: object,
+        method: str,
+        path: str,
+        data: dict[str, object] | None = None,
+        params: object = None,
+        **kw: object,
+    ) -> tuple[dict[str, object], int]:
+        idx = len(seen_payloads_2)
+        seen_payloads_2.append(dict(data or {}))
+        return pages_no_total[idx]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(mod.ZhoupuClient, "request_json", _fake_req_no_total)
+        mp.setattr(mod.time, "sleep", lambda _s: None)
+        out2 = client.fetch_paged(
+            "/toliman/stock/report/query-realtime-stock-search",
+            base_payload={},
+            name="无总数钳制",
+        )
+    assert len(out2) == 250
+    assert [p["pageSize"] for p in seen_payloads_2] == [200, 200, 200]
