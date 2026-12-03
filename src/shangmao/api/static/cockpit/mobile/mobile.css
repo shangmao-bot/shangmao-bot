@@ -165,9 +165,9 @@ textarea:focus-visible {
 .m-brand-mark {
   width: 28px;
   height: 28px;
-  border-radius: 8px;
   flex: none;
-  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.14);
+  display: block;
+  object-fit: contain;
 }
 
 .m-back-btn {
@@ -1853,6 +1853,30 @@ textarea:focus-visible {
 .m-license-bar a {
   color: var(--brand);
   text-decoration: underline;
+}
+
+/* ── 手机端参谋鸟悬浮按钮（避开底部导航栏，对话框层位于 m-sheet 下方便于原单上浮） ── */
+body .zk-bot-fab {
+  right: 14px;
+  bottom: calc(72px + var(--safe-b, 0px));
+  width: 48px;
+  height: 48px;
+  z-index: 48;
+}
+body .zk-fab-av,
+body .zk-fab-img {
+  width: 40px;
+  height: 40px;
+}
+body .zk-advisor-wrap {
+  z-index: 65;
+}
+body .zk-advisor-panel {
+  width: 100vw;
+  max-width: 100vw;
+}
+body .zk-advisor-foot {
+  padding-bottom: calc(12px + var(--safe-b, 0px));
 }
 
 @media (prefers-reduced-motion: reduce) {

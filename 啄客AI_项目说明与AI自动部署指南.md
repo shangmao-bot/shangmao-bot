@@ -1,7 +1,7 @@
-# 啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.1.3 开源正式版）
+# 啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.2.0 开源正式版）
 
 > **一份文档，两位读者；Windows 与苹果 Mac 电脑通用**：
-> - **给经销商老板 / 经办人**：花 2 分钟看完「第一部分」。想先看效果，直接双击 GitHub Release 下载包里的 **`打开看演示_啄客AI_v1.1.3.html`**（或 `zhuoke-ai-v1.1.3-offline-demo.html`，不联网、不装软件、不需要任何 IP 地址；若仅克隆了源码仓库，可让 AI 跑一行命令现场生成）；想接自己公司 ERP 真正用起来，把仓库地址或文件夹交给你的 AI 助手即可按协议装好。
+> - **给经销商老板 / 经办人**：花 2 分钟看完「第一部分」。想先看效果，直接双击 GitHub Release 下载包里的 **`打开看演示_啄客AI_v1.2.0.html`**（或 `zhuoke-ai-v1.2.0-offline-demo.html`，不联网、不装软件、不需要任何 IP 地址；若仅克隆了源码仓库，可让 AI 跑一行命令现场生成）；想接自己公司 ERP 真正用起来，把仓库地址或文件夹交给你的 AI 助手即可按协议装好。
 > - **给 AI 助手（WorkBuddy / Cursor / Claude Code / Codex / Antigravity 等）**：直接按「第二部分：跨平台 AI 自动执行协议」逐步落地——先跑零依赖前置体检脚本，再拉取 `v1.*` 稳定代码、执行 `smb setup-security` 安全建库、引导用户在本机 `127.0.0.1` 自输账号密码、导入导表、接入 WorkBuddy MCP 与群早晚报，并在代码报错时自动脱敏回传开发者维护。
 
 ---
@@ -12,7 +12,7 @@
 
 | 你现在想干什么 | 怎么做（Windows 和苹果 Mac 电脑都一样） | 需要装软件或看懂技术吗？ |
 |---|---|---|
-| **① 先看效果、体验全部看板与预警** | 直接双击本文件夹里的 **`打开看演示_啄客AI_v1.1.3.html`**，用浏览器直接打开就能点！ | **完全不用！** 离线单文件，不依赖任何人电脑的 IP，零真实公司名，UI 2.0 浅/深双主题、10 大视角 + 5 类预警雷达 + 电子小票全可交互体验。 |
+| **① 先看效果、体验全部看板与预警** | 直接双击本文件夹里的 **`打开看演示_啄客AI_v1.2.0.html`**，用浏览器直接打开就能点！ | **完全不用！** 离线单文件，不依赖任何人电脑的 IP，零真实公司名，内置「啄客AI 参谋鸟」对话机器人、UI 2.0 浅/深双主题、10 大视角 + 5 类预警雷达 + 电子小票全可交互体验。 |
 | **② 接入自己公司的 ERP 真正用起来** | 把本文件夹放到你电脑任意位置（Windows 比如 `D:\我的AI参谋` 或桌面都行，**不用管路径**），连同你的 ERP 导表放一起，交给你的 AI 助手读本说明书即可。 | **不用懂代码！** AI 会自动适配你的 Windows / Mac 电脑，从官方开源仓库拉取代码并在你本机搭好，你只需要在弹出的本地网页里**自己输入账号密码**。 |
 
 > **大白话提醒关于 `http://127.0.0.1:8000`**：装好后 AI 给你的 `127.0.0.1` 网址是**只运行在你自己这台电脑里的专属地址**——别人从外面打不开它，这正是为什么你的进价、毛利和客户名单 100% 不会外泄！如果想让同公司同事或手机扫码看，让 AI 帮你开局域网或手机扫码模式即可。
@@ -134,10 +134,10 @@
      ```
    - > **说明**：Docker 的 `POSTGRES_PASSWORD` / `SMB_PG_APP_PASSWORD` 仅在首次初始化空数据卷时生效；二次执行 `uv run smb setup-security` 会自动连接数据库执行 `ALTER ROLE` 同步强口令并验连（若已有强口令则幂等跳过，绝不锁死），同时持久化 48+ 字节 `SMB_LINK_SECRET`（彻底避免电子回单 503 与 `--lan` 弱口令拦截）。
 2. **可选增强配置（按老板需求逐项询问，可追加写入同一 `runtime.env` 或终端环境变量）**：
-   - **AI 对话定制看板 / 外部大模型润色**（不配亦可 100% 离线确定性运行）：配置 `SMB_LLM_BASE_URL`、`SMB_LLM_MODEL`、`SMB_LLM_API_KEY`（支持 DeepSeek / 通义千问 / 豆包等 OpenAI 兼容国内合规接口）。
+   - **内置「啄客AI 参谋鸟」网页对话机器人 & 可选大模型润色**（不配 LLM Key 亦可 100% 纯本地确定性秒答）：如需开启网页参谋大白话润色或 AI 对话定制看板，可配置 `SMB_LLM_BASE_URL`、`SMB_LLM_MODEL`、`SMB_LLM_API_KEY`（支持 DeepSeek / 通义千问 / 豆包等 OpenAI 兼容国内合规接口）。仅在未开启 `SMB_ZERO_EGRESS=1` 且租户锁非纯本地零出网时生效；外发内容仅含脱敏后的白名单统计摘要（绝不含毛利、进价、门店与商品真名及用户原话），返回后必经 Verifier 2.0 逐数字与分句方向复核。
    - **群机器人每日早晚报定时推送**：启动 `smb serve`（非演示模式）时后台 APScheduler 定时调度器**自动挂载并由 PG 咨询锁防重推**，默认每天 `08:30` 早报、`20:30` 晚报（可通过 `SMB_IM_MORNING_TIME=HH:MM`、`SMB_IM_EVENING_TIME=HH:MM` 调整），在驾驶舱「账号权限 → 群早晚报推送」配置企微/飞书/钉钉群机器人 Webhook 即可生效（可通过 `GET /api/admin/scheduler/status` 查运行状态）。
    - **国内代理下检查官方热更新**：如需经本机代理拉取 GitHub 官方更新，可设置 `SMB_UPDATE_HTTPS_PROXY=http://127.0.0.1:<代理端口>`（仅对官方白名单域名生效，自定义源严守 SSRF 拦截）。
-3. **按用户意图启动呈现**：
+3. **按用户意图启动呈现（内置「啄客AI 参谋鸟」开箱即用，支持 PC 驾驶舱、手机 `/m` 与 `/v2`）**：
    - **模式 A（本机交互演示模式，零公司名全功能数据）**：
      - **Windows（PowerShell）**：
        ```powershell
@@ -150,9 +150,10 @@
        uv run smb seed-demo
        SMB_DEMO_MODE=1 uv run smb serve --host 127.0.0.1 --port 8000
        ```
-     - 提示用户用本机浏览器打开 `http://127.0.0.1:8000/cockpit?demo=1`（如需发送离线单文件演示包给他人双击查看，可运行 `uv run python scripts/export_standalone_demo_html.py` 现场生成）。
+     - 提示用户用本机浏览器打开 `http://127.0.0.1:8000/cockpit?demo=1`（点右下角或顶栏「参谋鸟」图标即可直接对话查数并点开中文原单；如需发送离线单文件演示包给他人双击查看，可运行 `uv run python scripts/export_standalone_demo_html.py` 现场生成）。
    - **模式 B（接入真实企业，人机分离设密码）**：
-     - 运行 `uv run smb serve --host 127.0.0.1 --port 8000`（已执行 `smb setup-security` 落盘强口令与 `SMB_LINK_SECRET` 后，需要同公司 Wi-Fi 手机扫码可直接加 `--lan`）；
+     - 若刚在同一终端跑过模式 A，先清除演示开关（Windows PowerShell：`Remove-Item Env:SMB_DEMO_MODE -ErrorAction SilentlyContinue`；macOS / Linux：`unset SMB_DEMO_MODE`）；
+     - 运行 `uv run smb serve --host 127.0.0.1 --port 8000`（已执行 `smb setup-security` 落盘强口令与 `SMB_LINK_SECRET` 至 `runtime.env` 后，需要同公司 Wi-Fi 手机扫码可直接加 `--lan`；单进程内置参谋对话频控单用户 10 次/分、并发上限 6，若前置 Nginx 反代或多 worker 部署请在反代层补按真实客户端 IP 限流）；
      - 告知用户在**部署本机浏览器**打开 `http://127.0.0.1:8000/setup`，**亲自输入老板账号密码**（若此前已导入唯一企业账套数据，保持 `default` 服务端会自动对齐该账套；建号接口仅放行本机回环请求防局域网抢注），完成后进入「阶段 3」。
 
 ---
@@ -236,7 +237,7 @@
 4. **提交至官方维护仓库 `shangmao-bot/shangmao-bot`**：
    - **方式 A（本机已安装并登录 `gh` CLI）**：经用户确认后执行：
      ```sh
-     gh issue create --repo shangmao-bot/shangmao-bot --label "bug,ai-auto-feedback" --title "[v1.1.3 自动反馈] <一句话概括程序报错或待适配ERP表头>" --body-file ./.tmp_feedback/feedback.md
+     gh issue create --repo shangmao-bot/shangmao-bot --label "bug,ai-auto-feedback" --title "[v1.2.0 自动反馈] <一句话概括程序报错或待适配ERP表头>" --body-file ./.tmp_feedback/feedback.md
      ```
      成功后清理 `./.tmp_feedback` 并把 Issue 链接发给用户。
    - **方式 B（本机未登录 `gh`）**：在当前工作文件夹保存 `待提交开发者故障单_已脱敏.md`（清理临时目录），同时给出一键打开的新建 Issue 链接 `https://github.com/shangmao-bot/shangmao-bot/issues/new?labels=bug`，请用户粘贴提交。

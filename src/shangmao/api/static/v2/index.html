@@ -6,6 +6,7 @@
   <title>啄客AI · 经营待办与业财核验</title>
   <link rel="icon" type="image/svg+xml" href="/static/brand/logo-favicon.svg">
   <link rel="stylesheet" href="/static/cockpit/cockpit.css">
+  <link rel="stylesheet" href="/static/cockpit/ai_advisor.css">
   <link rel="stylesheet" href="/static/cockpit/unified_nav.css">
   <style>
     .ck-nav button.locked { opacity: .45; cursor: not-allowed; }
@@ -58,7 +59,7 @@
   <header class="ck-header">
     <div class="hd-top">
       <div>
-        <h1 class="hd-brand-h1"><img class="hd-brand-mark" src="/static/brand/logo-mark.svg" alt="" width="30" height="30"><span>啄客AI · 经营待办与业财核验</span> <small>每日待办 · 毛利分析 · 业财核对 · 风险体检</small></h1>
+        <h1 class="hd-brand-h1"><img class="hd-brand-mark" src="/static/brand/logo-mark-light.svg" data-src-light="/static/brand/logo-mark-light.svg" data-src-dark="/static/brand/logo-mark-dark.svg" alt="" width="30" height="30"><span>啄客AI · 经营待办与业财核验</span> <small>每日待办 · 毛利分析 · 业财核对 · 风险体检</small></h1>
       </div>
       <div class="hd-meta">
         <span id="hd-identity">身份校验中…</span> ｜
@@ -280,8 +281,20 @@
 
   <footer id="v2-license-footer" class="ck-disclosure smb-agpl-footer"><!--SMB_AGPL_FOOTER--></footer>
 
+  <div id="v2-drawer" class="drawer hidden" aria-hidden="true">
+    <div id="v2-drawer-bg" class="drawer-bg"></div>
+    <aside class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="v2-drawer-title">
+      <div class="drawer-hd">
+        <h3 id="v2-drawer-title">原单明细</h3>
+        <button id="v2-drawer-close" class="drawer-close" type="button" aria-label="关闭">×</button>
+      </div>
+      <div id="v2-drawer-body" class="drawer-body"></div>
+    </aside>
+  </div>
+
   <script src="/static/cockpit/echarts.min.js"></script>
   <script src="/static/cockpit/api.js"></script>
+  <script src="/static/cockpit/ai_advisor.js"></script>
   <script src="/static/v2/v2_app.js"></script>
   <script src="/static/cockpit/unified_nav.js"></script>
 </body>

@@ -14,12 +14,12 @@ from __future__ import annotations
 import re
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import fields, is_dataclass
+from dataclasses import fields, is_dataclass, replace
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from enum import Enum
 from pathlib import Path
-from typing import Annotated, Any, NoReturn
+from typing import Annotated, Any, Literal, NoReturn
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
@@ -398,6 +398,47 @@ def _compiled_from_lock(lock_doc: Mapping[str, Any]) -> CompiledConfig:
     )
 
 
+_NON_FINANCE_HIDDEN_SIGNALS = frozenset(
+    {"S4", "sf_06", "sf_06_verified_cost_inversion_and_near_expiry"}
+)
+_OPS_TODO_COST_RE = re.compile(
+    r"进价|成本价|单位成本|账面成本|毛利|倒挂|累计亏损|应收欠款|应收余额|费销比|返利|货值"
+)
+_SCM_TODO_COST_RE = re.compile(
+    r"进价|成本价|单位成本|账面成本|毛利|倒挂|累计亏损|应收欠款|应收余额|费销比|返利"
+)
+
+
+def _sanitize_today_actions_for_non_finance(
+    payload: dict[str, Any], role: str
+) -> dict[str, Any]:
+    """非财务岗位（ops/scm）过滤价格倒挂等纯财务信号，并剥离残余成本/毛利文案与金额。"""
+    if role in FINANCE_ROLES or role == "sales":
+        return payload
+    cost_re = _OPS_TODO_COST_RE if role == "ops" else _SCM_TODO_COST_RE
+    cleaned_items: list[dict[str, Any]] = []
+    for raw_item in payload.get("items") or []:
+        if not isinstance(raw_item, dict):
+            continue
+        sig_code = str(raw_item.get("signal_code") or "")
+        if sig_code in _NON_FINANCE_HIDDEN_SIGNALS:
+            continue
+        item = dict(raw_item)
+        item.pop("amount_cents", None)
+        if isinstance(item.get("title"), str):
+            item["title"] = sanitize_sales_todo_text(item["title"])
+        detail = str(item.get("detail") or "")
+        if cost_re.search(detail):
+            item["detail"] = (
+                "请结合当前岗位权限在看板核查对应单据并推进闭环"
+                "（财务与成本测算仅对老板/财务开放）。"
+            )
+        cleaned_items.append(item)
+    out = dict(payload)
+    out["items"] = cleaned_items
+    return out
+
+
 def build_v2_router(
     *,
     config_dir: Path | None = None,
@@ -435,24 +476,31 @@ def build_v2_router(
         demo: int = 0,
         as_of_date: date | None = None,
         daily_push_cap: int = MAX_DAILY_PUSH_CAP,
+        demo_role_focus: Literal["boss", "finance", "ops", "scm"] | None = Query(default=None),
     ) -> dict[str, Any]:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         require_roles(viewer, ALL_ROLES, label="今日要办")
+        # 仅演示模式允许切换演示岗位焦点；正式企业模式严格锁死服务端认证角色
+        eff_viewer = (
+            replace(viewer, role=demo_role_focus)
+            if (viewer.is_demo and demo_role_focus)
+            else viewer
+        )
         eff_day = as_of_date or _today_shanghai()
         cap = min(max(daily_push_cap, 1), MAX_DAILY_PUSH_CAP)
         try:
             with rls_session(
-                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+                eff_viewer.tenant_id, eff_viewer.user_id, eff_viewer.role, engine=app_engine()
             ) as session:
                 _lock_readonly_tx(session)
-                runtime = _load_runtime(config_root, viewer.tenant_id)
+                runtime = _load_runtime(config_root, eff_viewer.tenant_id)
                 if runtime is not None:
                     cap = min(cap, runtime.daily_push_cap)
                 report = get_role_home_today_todos(
                     session,
-                    viewer.tenant_id,
-                    role=viewer.role,
-                    user_id=viewer.user_id,
+                    eff_viewer.tenant_id,
+                    role=eff_viewer.role,
+                    user_id=eff_viewer.user_id,
                     as_of_date=eff_day,
                     daily_push_cap=cap,
                     unlocked_capability_bits=(
@@ -463,7 +511,7 @@ def build_v2_router(
             _raise_http(exc)
         payload: dict[str, Any] = dict(_json_safe(report))
         payload["v2_lock_applied"] = runtime is not None
-        if viewer.role == "sales":
+        if eff_viewer.role == "sales":
             for item in payload.get("items") or []:
                 if isinstance(item, dict):
                     item.pop("amount_cents", None)
@@ -477,6 +525,8 @@ def build_v2_router(
                     *(payload.get("disclosures") or []),
                     f"已按业务员权限剥离敏感字段：{hits}",
                 ]
+        elif eff_viewer.role not in FINANCE_ROLES:
+            payload = _sanitize_today_actions_for_non_finance(payload, eff_viewer.role)
         return payload
 
     @router.post("/api/v2/actions")

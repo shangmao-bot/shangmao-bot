@@ -1364,7 +1364,26 @@ def _seed_demo_ontology_v2_and_facts(session: Session) -> None:
             {"t": DEMO_TENANT, "txt": ftxt, "ik": ikey},
         ).scalar()
         if rec_id is None:
-            continue
+            rec_id = session.execute(
+                text(
+                    "SELECT record_id FROM kb_personal_records"
+                    " WHERE tenant_id = :t AND owner_user_id = 'demo-viewer'"
+                    "   AND idempotency_key = :ik LIMIT 1"
+                ),
+                {"t": DEMO_TENANT, "ik": ikey},
+            ).scalar()
+            if rec_id is None:
+                continue
+            existing_fact = session.execute(
+                text(
+                    "SELECT f.fact_id FROM kb_company_customer_facts f"
+                    " JOIN kb_customer_matters m ON m.matter_id = f.source_matter_id"
+                    " WHERE f.tenant_id = :t AND m.source_record_id = :rid LIMIT 1"
+                ),
+                {"t": DEMO_TENANT, "rid": int(rec_id)},
+            ).scalar()
+            if existing_fact is not None:
+                continue
         matter_id = session.execute(
             text(
                 "INSERT INTO kb_customer_matters"

@@ -6,6 +6,7 @@
   <title>啄客AI · 经营驾驶舱</title>
   <link rel="icon" type="image/svg+xml" href="/static/brand/logo-favicon.svg">
   <link rel="stylesheet" href="/static/cockpit/cockpit.css">
+  <link rel="stylesheet" href="/static/cockpit/ai_advisor.css">
   <link rel="stylesheet" href="/static/cockpit/unified_nav.css">
 </head>
 <body>
@@ -25,10 +26,10 @@
     <aside class="ck-sidebar" id="ck-sidebar" aria-label="主导航侧边栏">
       <div class="sb-brand">
         <a class="sb-brand-link" href="/cockpit" id="sb-brand-home">
-          <img class="sb-brand-mark" src="/static/brand/logo-mark.svg" alt="" width="34" height="34">
+          <img class="sb-brand-mark" src="/static/brand/logo-mark-light.svg" data-src-light="/static/brand/logo-mark-light.svg" data-src-dark="/static/brand/logo-mark-dark.svg" alt="" width="34" height="34">
           <div class="sb-brand-txt">
             <span class="sb-brand-name">啄客AI</span>
-            <span class="sb-brand-sub">经销商生意洞察管家</span>
+            <span class="sb-brand-sub">新经销旗下 · 生意洞察管家</span>
           </div>
         </a>
       </div>
@@ -67,7 +68,7 @@
 
         <div class="sb-tool-row">
           <button id="btn-mobile-qr" class="sb-tool-btn hidden" type="button" title="手机扫码访问"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="12" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>手机扫码</button>
-          <button id="btn-ai-workbench" class="sb-tool-btn hidden" type="button" title="AI 工作台与 MCP 接入"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z"/></svg>AI工作台</button>
+          <button id="btn-ai-workbench" class="sb-tool-btn hidden" type="button" title="AI 工作台与 MCP 接入"><img class="sb-tool-logo" src="/static/brand/logo-mark-micro-light.svg" data-src-light="/static/brand/logo-mark-micro-light.svg" data-src-dark="/static/brand/logo-mark-micro-dark.svg" alt="" width="15" height="15">AI工作台</button>
           <button id="btn-updates-center" class="sb-tool-btn hidden" type="button" title="看板市场与热更新"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>看板更新<span id="updates-dot" class="hd-dot hidden"></span></button>
           <button id="btn-admin-users" class="sb-tool-btn hidden" type="button" title="账号与分权管理"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/></svg>账号权限</button>
           <button id="btn-auth-passwd" class="sb-tool-btn hidden" type="button" title="修改登录密码"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>改密</button>
@@ -120,7 +121,7 @@
             </div>
           </div>
 
-          <button id="btn-tb-ai" class="tb-btn tb-btn-ai" type="button" title="打开 AI 经营参谋与波动归因"><svg viewBox="0 0 24 24" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.6 4.8L18.5 9.5l-4.9 1.7L12 16l-1.6-4.8L5.5 9.5l4.9-1.7L12 3z"/><path d="M19 16l.7 2 2 .7-2 .7-.7 2-.7-2-2-.7 2-.7.7-2z"/></svg><span>AI 参谋</span></button>
+          <button id="btn-tb-ai" class="tb-btn tb-btn-ai" type="button" title="打开啄客AI 参谋对话机器人"><img class="tb-ai-avatar" src="/static/brand/logo-mark-micro-light.svg" data-src-light="/static/brand/logo-mark-micro-light.svg" data-src-dark="/static/brand/logo-mark-micro-dark.svg" alt="" width="18" height="18"><span>AI 参谋</span></button>
           <button id="btn-tb-demo" class="tb-btn tb-btn-demo hidden" type="button" title="查看演示说明与自有 ERP 接入部署指南"><span class="tb-demo-dot" aria-hidden="true"></span><span>演示 · 部署指南</span></button>
           <button id="btn-theme-toggle" class="tb-btn tb-theme-btn" type="button" title="切换浅色 / 深色作战大屏主题" aria-label="切换深浅主题"><svg viewBox="0 0 24 24" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg><span>深色</span></button>
         </div>
@@ -201,6 +202,7 @@
   <script src="/static/cockpit/admin_users.js"></script>
   <script src="/static/cockpit/mobile_qr.js"></script>
   <script src="/static/cockpit/ai_workbench.js"></script>
+  <script src="/static/cockpit/ai_advisor.js"></script>
   <script src="/static/cockpit/updates_center.js"></script>
   <script src="/static/cockpit/app.js"></script>
   <script src="/static/cockpit/unified_nav.js"></script>

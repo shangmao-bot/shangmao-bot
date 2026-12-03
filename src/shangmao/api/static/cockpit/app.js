@@ -878,7 +878,9 @@
     updateAdvancedFilterDot();
     updateBreadcrumb();
     const nav = $("ck-nav");
-    const allTabs = (state.boot && state.boot.tabs) || [];
+    const allTabs = ((state.boot && state.boot.tabs) || []).filter(
+      (t) => canSeeDemoFinance() || (t.id !== "finance" && t.id !== "expenses-roi"),
+    );
     const activeTabs = allTabs.filter((t) => t.status !== "locked");
     const lockedTabs = activeTabs.length ? allTabs.filter((t) => t.status === "locked") : [];
     const primaryTabs = activeTabs.length ? activeTabs : allTabs;
@@ -1057,6 +1059,10 @@
   }
 
   function openAiAdvisorDrawer() {
+    if (global.SMBAIAdvisor && typeof global.SMBAIAdvisor.open === "function") {
+      global.SMBAIAdvisor.open();
+      return;
+    }
     const aiBtn = $("btn-ai-workbench");
     const hasMcpBtn = aiBtn && aiBtn.classList && !aiBtn.classList.contains("hidden");
     const alSum = (state.alertRadarData && state.alertRadarData.summary) || {};
@@ -1064,7 +1070,7 @@
     const critCnt = Number(alSum.critical_count || 0);
     const impText = alSum.total_impact_cents ? fmtMoneyText(alSum.total_impact_cents) : "按量排序";
     openDrawer(
-      "AI 经营参谋 · 快捷诊断与工作台",
+      "啄客AI 参谋 · 快捷诊断与工作台",
       `
         <div class="verdict">
           <div class="verdict-body">
@@ -1302,8 +1308,8 @@
       });
     }
 
-    // 4. 毛利与成本核对（快消毛利率用独立区间色，绝不套用 0~100 完成度打分）
-    if (isStaff && k.gross_profit_one_cents !== undefined) {
+    // 4. 毛利与成本核对（快消毛利率用独立区间色，绝不套用 0~100 完成度打分；演示切到 ops/scm 时隐藏）
+    if (isStaff && canSeeDemoFinance() && k.gross_profit_one_cents !== undefined) {
       const totCost = Number(k.total_cost_rows || 0);
       const covCost = Number(k.covered_cost_rows || 0);
       const covPct = totCost > 0 ? (covCost / totCost) * 100 : null;
@@ -1355,9 +1361,9 @@
       });
     }
 
-    // 6. 费用与应收健康（费用率 / 应收敞口）
+    // 6. 费用与应收健康（费用率 / 应收敞口；演示切到 ops/scm 时隐藏）
     const feeS = d.fee_summary || null;
-    if (isStaff && k.gross_profit_one_cents !== undefined) {
+    if (isStaff && canSeeDemoFinance() && k.gross_profit_one_cents !== undefined) {
       const hasFeeRate = Boolean(feeS && feeS.fee_rate_pct != null);
       const feeRate = hasFeeRate ? Number(feeS.fee_rate_pct) : null;
       const hasAr = k.ar_balance_cents != null;
@@ -1406,7 +1412,10 @@
       l2_fulfill: "fulfillment",
       l3_finance: "finance",
     };
-    return `<div class="chain">${modules.map((m) => {
+    const visibleMods = canSeeFinanceUi()
+      ? modules
+      : modules.filter((m) => m.id !== "l3_finance");
+    return `<div class="chain">${visibleMods.map((m) => {
       const st = m.status === "ready" ? "ready" : m.status === "partial" ? "partial" : "locked";
       const badge = st === "ready" ? '<span class="pill p-g">已开通 ✓</span>' : st === "partial" ? '<span class="pill p-o">部分可用</span>' : '<span class="pill p-n">待补报表</span>';
       const target = idTabMap[m.id] || "data-ontology";
@@ -1432,13 +1441,33 @@
     }
   }
 
+  function canSeeDemoFinance() {
+    return !isDemoContext() || state.demoRole === "boss" || state.demoRole === "finance";
+  }
+
+  function canSeeFinanceUi() {
+    if (!canSeeDemoFinance()) return false;
+    if (isDemoContext()) return true;
+    const role = (state.boot && state.boot.role) || "boss";
+    return role === "boss" || role === "finance" || role === "admin";
+  }
+
+  function demoRoleParams(base) {
+    const out = Object.assign({}, base || {});
+    if (isDemoContext() && state.demoRole) {
+      out.demo_role_focus = state.demoRole;
+    }
+    return out;
+  }
+
   function buildMorningBriefHtml(d, alertSummary) {
     const k = (d && d.kpi) || {};
+    const showFin = canSeeDemoFinance();
     const parts = [];
     if (k.net_sales_cents != null) {
       parts.push(`本期净销 <b>${esc(fmtMoneyText(k.net_sales_cents))}</b>`);
     }
-    if (k.gross_profit_one_cents != null) {
+    if (showFin && k.gross_profit_one_cents != null) {
       const gmStr = k.gross_margin_one_pct != null ? `（毛利率 ${Number(k.gross_margin_one_pct).toFixed(1)}%）` : "";
       const hl = k.gross_profit_one_cents < 0 ? "hero-hl-neg" : "hero-hl-pos";
       parts.push(`已核毛利一 <b class="${hl}">${esc(fmtMoneyText(k.gross_profit_one_cents))}</b>${esc(gmStr)}`);
@@ -1454,13 +1483,15 @@
     let riskSentence = "";
     if (alertSummary && Number(alertSummary.active_count || 0) > 0) {
       const impStr =
-        alertSummary.total_impact_cents != null && Number(alertSummary.total_impact_cents) > 0
+        showFin && alertSummary.total_impact_cents != null && Number(alertSummary.total_impact_cents) > 0
           ? `涉及 <b class="hero-hl-warn">${esc(fmtMoneyText(alertSummary.total_impact_cents))}</b>`
           : "";
       const critStr = Number(alertSummary.critical_count || 0) > 0 ? `（含 <b class="hero-hl-neg">${alertSummary.critical_count} 项高危</b>）` : "";
       riskSentence = `；当前待处置预警 <b class="hero-hl-warn">${alertSummary.active_count} 项</b>${critStr}${impStr ? `，${impStr}` : ""}，建议早会优先跟进处置。`;
     } else if (alertSummary && Number(alertSummary.active_count || 0) === 0) {
-      riskSentence = `；<b class="hero-hl-pos">当前无高危经营异常</b>，重点关注铺货拓店与毛利优化。`;
+      riskSentence = showFin
+        ? `；<b class="hero-hl-pos">当前无高危经营异常</b>，重点关注铺货拓店与毛利优化。`
+        : `；<b class="hero-hl-pos">当前无高危经营异常</b>，重点关注铺货拓店与终端履约。`;
     } else {
       riskSentence = `；${esc(getActiveRoleCfg().focusHint)}。`;
     }
@@ -1561,7 +1592,8 @@
         badgeCls: distRatePct == null ? "p-n" : distRatePct >= 80 ? "p-g" : distRatePct >= 65 ? "p-b" : "p-o",
       }),
     ];
-    if (k.gross_profit_one_cents !== undefined) {
+    const showDemoFin = canSeeDemoFinance();
+    if (showDemoFin && k.gross_profit_one_cents !== undefined) {
       if (k.gross_profit_one_cents == null) {
         const gpSub = (k.missing_cost_rows || 0) > 0 ? "待补商品进价" : "暂无销售行";
         kpiCards.push(kpiBox("毛利一", "未接入", gpSub, "", "n", { badgeText: "缺进价", badgeCls: "p-n" }));
@@ -1577,13 +1609,13 @@
         }));
       }
     }
-    if (k.gross_profit_two_cents !== undefined) {
+    if (showDemoFin && k.gross_profit_two_cents !== undefined) {
       kpiCards.push(moneyKpiBox("净额毛利二", k.gross_profit_two_cents, `已冲减成本披露 ${fmtMoneyText(k.cost_offset_cents)}`, k.gross_profit_two_cents < 0 ? "neg" : "pos", k.gross_profit_two_cents < 0 ? "r" : "g", {
         badgeText: "含返利费净",
         badgeCls: k.gross_profit_two_cents < 0 ? "p-r" : "p-g",
       }));
     }
-    if (k.ar_balance_cents !== undefined) {
+    if (showDemoFin && k.ar_balance_cents !== undefined) {
       kpiCards.push(moneyKpiBox("最新应收余额", k.ar_balance_cents, `快照日 ${k.ar_snapshot_date || "—"}`, "", "o", {
         badgeText: "应收敞口",
         badgeCls: "p-o",
@@ -1605,7 +1637,7 @@
       }
     }
 
-    const hasCostSankey = k.gross_profit_one_cents != null && Number(k.covered_cost_rows || 0) > 0;
+    const hasCostSankey = showDemoFin && k.gross_profit_one_cents != null && Number(k.covered_cost_rows || 0) > 0;
     const sankeyMeta = hasCostSankey ? "退前毛销售 → 成本 / 毛利一" : "毛销售 → 净销售 → 头部贡献";
     let sankeySo = "";
     if (hasCostSankey && k.gross_sales_cents != null && Number(k.gross_sales_cents) > 0) {
@@ -1677,7 +1709,7 @@
       <section class="grid g-battle" aria-label="早会预警与今日行动闭环">
         <div id="ov-alert-radar-slot" class="battle-panel" aria-label="经营预警雷达（统一入口 · 数据自动推导）">
           <div class="battle-hd"><div class="battle-title">预警中心</div></div>
-          <div class="sub">正在按利润贡献与库存动销流速核算高价值经营预警…</div>
+          <div class="sub">${canSeeFinanceUi() ? "正在按利润贡献与库存动销流速核算高价值经营预警…" : "正在按终端复购与库存动销流速核算经营预警…"}</div>
         </div>
         <div id="ov-action-board-slot" class="battle-panel">
           <div class="battle-hd"><div class="battle-title">今日要办与行动追踪</div></div>
@@ -1793,7 +1825,7 @@
         const covSales = Number(k.covered_sales_cents || 0);
         const confCost = Number(k.confirmed_cost_cents || 0);
         const missRev = Number(k.missing_cost_revenue_cents || 0);
-        const useCostFlow = gp1 != null && Number(k.covered_cost_rows || 0) > 0 && covSales > 0;
+        const useCostFlow = canSeeDemoFinance() && gp1 != null && Number(k.covered_cost_rows || 0) > 0 && covSales > 0;
         if (useCostFlow) {
           const gp1Num = Number(gp1);
           const costConserves =
@@ -1910,6 +1942,9 @@
 
   function updateAlertRadarNavBadge(cnt) {
     state.alertRadarCount = Number(cnt || 0);
+    if (global.SMBAIAdvisor && typeof global.SMBAIAdvisor.syncAlertBadge === "function") {
+      global.SMBAIAdvisor.syncAlertBadge(state.alertRadarCount);
+    }
     if (typeof document.querySelector !== "function") return;
     const btn = document.querySelector('#ck-nav button[data-tab="alerts"]');
     if (!btn) return;
@@ -2061,6 +2096,10 @@
         });
     }
 
+    const showFinUi = canSeeFinanceUi();
+    const actFootCopy = showFinUi
+      ? `<span>含 <b>三因子毛利瀑布</b>、价格倒挂扫描与 6 项资金安全带</span>`
+      : `<span>含 <b>今日要办核验闭环</b>、临期清库与主数据健康体检</span>`;
     slot.innerHTML = `
       <div class="battle-hd">
         <div>
@@ -2073,14 +2112,14 @@
         <div class="act-mini grn"><div class="v">${handledCnt}</div><div class="k">跟进 / 已闭环</div></div>
         <div class="act-mini red"><div class="v">${activeCnt}</div><div class="k">待处置预警</div></div>
         <div class="act-mini"><div class="v">${v2Cnt}</div><div class="k">今日待办</div></div>
-        <div class="act-mini org"><div class="v" title="${sum.total_impact_cents ? esc(C.fmtYuan(sum.total_impact_cents)) : ""}">${esc(impactTxt)}</div><div class="k">核算影响额</div></div>
+        <div class="act-mini org"><div class="v" title="${sum.total_impact_cents ? esc(C.fmtYuan(sum.total_impact_cents)) : ""}">${esc(impactTxt)}</div><div class="k">${showFinUi ? "核算影响额" : "销售影响额"}</div></div>
       </div>
       <div class="act-list">
         ${taskCards.join("") || '<div class="sub" style="padding:18px 8px;text-align:center">✅ 当前暂无积压待办，可在左侧对新预警一键派人跟进。</div>'}
       </div>
       <div class="act-foot-cta">
-        <span>含 <b>三因子毛利瀑布</b>、价格倒挂扫描与 6 项资金安全带</span>
-        <a class="doc-link" href="${esc(API.withDemo("/v2"))}">打开业财核验工作台 →</a>
+        ${actFootCopy}
+        <a class="doc-link" href="${esc(API.withDemo("/v2"))}">${showFinUi ? "打开业财核验工作台 →" : "打开经营待办工作台 →"}</a>
       </div>
     `;
     slot.querySelectorAll("[data-goto]").forEach((el) => {
@@ -2295,11 +2334,14 @@
         ? `<div style="display:flex;justify-content:space-between;align-items:center;padding-top:4px;font-size:12px;color:var(--muted)"><span>当前展示影响最大的前 ${shown.length} 项（共 ${filtered.length} 项）</span><button type="button" class="ar-btn primary" data-goto="alerts">查看全部 ${active.length} 项预警 →</button></div>`
         : "";
 
+    const battleSub = canSeeFinanceUi()
+      ? "按利润流失 / 压货损失 / 倒挂亏损自动排序 · 点按钮直接处置"
+      : "按动销异动 / 门店掉单 / 效期风险自动排序 · 点按钮直接处置";
     slot.innerHTML = `
       <div class="battle-hd">
         <div>
           <div class="battle-title">预警中心 <span class="pill p-r">${sum.active_count || 0} 待处置</span></div>
-          <div class="battle-sub">按利润流失 / 压货损失 / 倒挂亏损自动排序 · 点按钮直接处置</div>
+          <div class="battle-sub">${battleSub}</div>
         </div>
         ${tabsHtml}
       </div>
@@ -2321,8 +2363,8 @@
     if (!slot) return;
     try {
       const [alertRes, v2Res] = await Promise.all([
-        API.get("/api/workbench/alerts", state.filters).catch(() => null),
-        API.get("/api/v2/today-actions").catch(() => null),
+        API.get("/api/workbench/alerts", demoRoleParams(state.filters)).catch(() => null),
+        API.get("/api/v2/today-actions", demoRoleParams({})).catch(() => null),
       ]);
       if (state.activeTab !== "overview") return;
       if (alertRes) {
@@ -2354,10 +2396,13 @@
         ? pool.filter((a) => a.category === state.alertRadarCategory)
         : pool;
 
+    const impactSub = canSeeFinanceUi()
+      ? "按月毛利流失 / 压货损失 / 倒挂亏损汇总"
+      : "按门店掉单 / 效期滞留 / 动销异动汇总";
     const kpiHtml = `
       <div class="grid g4">
         ${kpiBox("待处置高价值预警", `${sum.active_count || 0}`, `其中高危红线 ${sum.critical_count || 0} 项`, (sum.critical_count || 0) > 0 ? "neg" : "", (sum.critical_count || 0) > 0 ? "r" : "o", { rawValHtml: `${esc(sum.active_count || 0)}<span class="unit">项</span>`, badgeText: `高危 ${sum.critical_count || 0}`, badgeCls: (sum.critical_count || 0) > 0 ? "p-r" : "p-g" })}
-        ${moneyKpiBox("数据核算潜在影响额", sum.total_impact_cents, "按月毛利流失 / 压货损失 / 倒挂亏损汇总", sum.total_impact_cents > 0 ? "warn" : "", "r", { badgeText: "风险敞口", badgeCls: "p-r" })}
+        ${moneyKpiBox(canSeeFinanceUi() ? "数据核算潜在影响额" : "数据核算销售影响额", sum.total_impact_cents, impactSub, sum.total_impact_cents > 0 ? "warn" : "", "r", { badgeText: "风险敞口", badgeCls: "p-r" })}
         ${kpiBox("跟进中 / 已处置", `${sum.follow_up_count || 0} / ${sum.handled_count || 0}`, `已加入白名单账号 ${sum.whitelisted_customers_count || 0} 个`, "", "g", { badgeText: "闭环进度", badgeCls: "p-g" })}
         ${kpiBox("企业自动复购周期", cd.company_median_reorder_days != null ? `${cd.company_median_reorder_days} 天` : "自动测算", `核心盘 ${cd.pareto_core_stores || 0}/${cd.total_active_stores || 0} 店 · 过滤畅销临期 ${ne.filtered_fast_movers || 0} 批`, "", "b", { badgeText: "自适应阈值", badgeCls: "p-b" })}
       </div>
@@ -4021,7 +4066,7 @@
         return;
       }
       if (tab === "alerts") {
-        const radarData = await API.get("/api/workbench/alerts", state.filters);
+        const radarData = await API.get("/api/workbench/alerts", demoRoleParams(state.filters));
         if (seq !== tabRequestSeq || state.activeTab !== tab) return;
         state.alertRadarData = radarData;
         updateAlertRadarNavBadge((radarData.summary && radarData.summary.active_count) || 0);
@@ -4179,16 +4224,30 @@
       });
     }
 
-    // 演示岗位视角切换
+    // 演示岗位视角切换（同步刷新背景预警、晨报、今日要办与参谋鸟对话，确保零跨岗残留）
     const roleSel = $("sb-role-select");
     if (roleSel) {
       roleSel.addEventListener("change", () => {
         state.demoRole = roleSel.value || "boss";
+        state.alertRadarData = null;
+        state.v2TodayActions = null;
         updateRoleSidebarUi();
+        if (global.SMBAIAdvisor && typeof global.SMBAIAdvisor.syncRole === "function") {
+          global.SMBAIAdvisor.syncRole(state.demoRole);
+        }
         renderNav();
+        if (
+          !canSeeDemoFinance() &&
+          (state.activeTab === "finance" || state.activeTab === "expenses-roi")
+        ) {
+          goTab("overview");
+          return;
+        }
         if (state.activeTab === "overview" && state.lastTabPayload && state.lastTabPayload.tab === "overview") {
           $("ck-main").innerHTML = renderOverview(state.lastTabPayload.env);
           mountOverviewCharts(state.lastTabPayload.env);
+        } else if (state.activeTab === "alerts") {
+          loadActiveTab();
         }
       });
     }
@@ -4406,6 +4465,26 @@
       }
       if (global.SMBAiWorkbench && typeof global.SMBAiWorkbench.initHeader === "function") {
         global.SMBAiWorkbench.initHeader(openDrawer);
+      }
+      if (global.SMBAIAdvisor && typeof global.SMBAIAdvisor.init === "function") {
+        global.SMBAIAdvisor.init({
+          getRole: () => (isDemoContext() ? state.demoRole : (state.boot && state.boot.role) || "boss"),
+          isDemo: () => isDemoContext(),
+          getFilters: () => state.filters,
+          goTab: (tabId) => goTab(tabId),
+          openAttribution: (sku) => openAttributionDrawer(sku || ""),
+          openReceipt: async (docRef) => {
+            if (!docRef) return;
+            await API.openDetailLink(docRef, "", openDrawer);
+          },
+          openErpGuide: () => {
+            openWorkBuddyGuide(
+              "接入自家 ERP 与扩展经营报表",
+              "通过 WorkBuddy 按规范核对表头与口径后安全导入，全视角自动点亮。",
+              ["std_sales_orders", "std_sales_order_lines", "std_inventory_snapshots"],
+            );
+          },
+        });
       }
       if (global.SMBUpdatesCenter && typeof global.SMBUpdatesCenter.initHeader === "function") {
         global.SMBUpdatesCenter.initHeader(openDrawer, async () => {

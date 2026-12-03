@@ -73,9 +73,9 @@
   --card: #121927;
   --surface-soft: #161f30;
   --surface-alt: #1a2438;
-  --sidebar-bg: #0c111b;
-  --topbar-bg: rgba(12, 17, 27, 0.9);
-  --drawer-bg: #101724;
+  --sidebar-bg: #0e1628;
+  --topbar-bg: rgba(14, 22, 40, 0.9);
+  --drawer-bg: #0e1628;
   --input-bg: #162033;
   --table-head: #151e2f;
   --table-hover: rgba(129, 140, 248, 0.08);
@@ -213,9 +213,9 @@ body {
 .sb-brand-mark {
   width: 34px;
   height: 34px;
-  border-radius: 9px;
   flex: none;
-  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.16);
+  display: block;
+  object-fit: contain;
 }
 
 .sb-brand-txt {
@@ -1059,7 +1059,7 @@ body {
   width: 100%;
   max-width: 1520px;
   margin: 0 auto;
-  padding: 16px 22px 28px;
+  padding: 16px 22px 92px;
 }
 
 .sec-t {
@@ -3033,6 +3033,23 @@ button.doc-link:hover { text-decoration: underline; }
 }
 
 /* AI 参谋快速问答卡片（抽屉内） */
+.tb-ai-avatar {
+  width: 18px;
+  height: 18px;
+  display: block;
+  flex-shrink: 0;
+  object-fit: contain;
+}
+.sb-tool-logo {
+  width: 15px;
+  height: 15px;
+  display: block;
+  flex-shrink: 0;
+  object-fit: contain;
+}
+
+/* 啄客AI 参谋鸟样式已抽离至独立共享样式表 /static/cockpit/ai_advisor.css */
+
 .ai-qa-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -3124,7 +3141,7 @@ button.doc-link:hover { text-decoration: underline; }
   .g2, .g3, .g4, .g5, .g6 { grid-template-columns: 1fr; }
   .act-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .attr-cols, .ai-qa-grid { grid-template-columns: 1fr; }
-  .ck-main { padding: 12px 12px 24px; }
+  .ck-main { padding: 12px 12px 84px; }
   .ck-topbar { padding: 0 12px; }
 }
 

@@ -222,7 +222,7 @@ def test_setup_remote_blocked_no_status_enum_and_sole_tenant_auto_align(
             s.execute(
                 text(
                     "TRUNCATE sys_users, std_sales_orders, std_inventory_snapshots,"
-                    " std_assignments, std_customers, sync_batches CASCADE"
+                    " std_assignments, std_customers, sync_batches, kb_personal_records CASCADE"
                 )
             )
 

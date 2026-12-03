@@ -574,6 +574,9 @@
       btn.title = t === "dark" ? "切换浅色主题" : "切换深色主题";
       btn.setAttribute("aria-label", btn.title);
     }
+    if (global.SMBAIAdvisor && typeof global.SMBAIAdvisor.syncTheme === "function") {
+      global.SMBAIAdvisor.syncTheme(t);
+    }
     if (reloadCharts && state.boot) {
       loadActiveView();
     }
@@ -661,6 +664,50 @@
       }
       updateNavBadges();
       loadActiveView();
+      if (global.SMBAIAdvisor && typeof global.SMBAIAdvisor.init === "function") {
+        global.SMBAIAdvisor.init({
+          getRole: () => (state.boot && state.boot.role) || "boss",
+          isDemo: () => Boolean((state.boot && state.boot.is_demo) || API().isDemoQuery),
+          getFilters: () => Object.assign({}, state.filters),
+          goTab: (tabId) => {
+            if (PRIMARY_NAV_IDS.has(tabId) || MORE_SUBVIEWS.has(tabId)) {
+              goView(tabId);
+              return;
+            }
+            const link = UI().el("a", "m-btn-primary", "前往电脑版完整工作台 →");
+            link.setAttribute("href", API().withDemo("/cockpit"));
+            link.style.display = "block";
+            link.style.textAlign = "center";
+            link.style.textDecoration = "none";
+            const tip = UI().el(
+              "p",
+              "",
+              "该专题的批量处置操作建议在电脑端经营驾驶舱完成，你也可以直接在当前参谋对话中继续追问明细。",
+            );
+            UI().openSheet("打开完整工作台", [tip, link]);
+          },
+          openAttribution: (sku) => UI().openAttributionSheet(state.filters, sku || "", ""),
+          openReceipt: (docRef) => {
+            if (docRef) UI().openDetailSheet(docRef, "");
+          },
+          openErpGuide: () => {
+            UI().openWorkBuddySheet(
+              "接入自家 ERP 与扩展经营报表",
+              "通过 WorkBuddy 按规范核对表头与口径后安全导入，全视角自动点亮。",
+              ["std_sales_orders", "std_sales_order_lines", "std_inventory_snapshots"],
+            );
+          },
+        });
+        API()
+          .get("/api/workbench/alerts", state.filters)
+          .then((al) => {
+            const cnt = (al && al.summary && al.summary.active_count) || 0;
+            if (global.SMBAIAdvisor && typeof global.SMBAIAdvisor.syncAlertBadge === "function") {
+              global.SMBAIAdvisor.syncAlertBadge(cnt);
+            }
+          })
+          .catch(() => {});
+      }
     } catch (err) {
       const box = UI().el("div", "m-miss-box");
       box.appendChild(UI().el("h4", "", "尚未登录或会话已失效"));

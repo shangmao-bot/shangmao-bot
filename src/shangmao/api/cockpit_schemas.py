@@ -210,3 +210,69 @@ class AlertActionRequest(BaseModel):
     assignee: str = Field(default="", max_length=80)
     note: str = Field(default="", max_length=300)
     suppress_days: int = Field(default=30, ge=1, le=365)
+
+
+class AdvisorMetric(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label: str
+    value: str
+    sub: str = ""
+    tone: Literal["neutral", "good", "warn", "bad"] = "neutral"
+
+
+class AdvisorDocRef(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label: str
+    doc_ref: str
+    doc_type: str = "sales_order"
+
+
+class AdvisorAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label: str
+    kind: Literal[
+        "tab",
+        "drawer_attribution",
+        "drawer_mcp",
+        "drawer_demo_guide",
+        "link",
+        "ask",
+    ]
+    target: str
+
+
+class AdvisorSuggestion(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label: str
+    prompt: str
+    intent: str = ""
+
+
+class AdvisorChatRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    message: str = Field(min_length=1, max_length=600)
+    intent: str | None = Field(default=None, max_length=40)
+    demo_role_focus: Literal["boss", "ops", "finance", "scm"] | None = None
+    allow_llm_polish: bool = True
+
+
+class AdvisorChatResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    intent: str
+    intent_label: str
+    engine_mode: Literal["deterministic", "llm_verified", "permission_denied", "offline_demo"]
+    role: str
+    role_label: str
+    reply: str
+    metrics: list[AdvisorMetric] = Field(default_factory=list)
+    bullets: list[str] = Field(default_factory=list)
+    doc_refs: list[AdvisorDocRef] = Field(default_factory=list)
+    actions: list[AdvisorAction] = Field(default_factory=list)
+    suggestions: list[AdvisorSuggestion] = Field(default_factory=list)
+    disclosure: str = ""

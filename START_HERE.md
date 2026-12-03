@@ -66,13 +66,13 @@ uv run smb serve --lan --port 8000
 在浏览器可按需打开全套零外链本地工作台（已打通统一顶栏导航，登录后电脑默认直达 `/cockpit`、手机自动进 `/m`，手机直接访问 `/` 亦自动跳转 `/m`，未初始化时可从 `/setup` 建号）：
 - `http://127.0.0.1:8000/setup` — 首次开箱初始化首位老板/管理员账号（`boss`/`admin`），随后在驾驶舱右上角「👥 账号与权限」中为财务/运营/供应链/业务员开号分权、配置企微/飞书/钉钉群早晚报
 - `http://127.0.0.1:8000/login` — 员工账号登录页（支持防爆破锁定与安全会话 Cookie）
-- `http://127.0.0.1:8000/cockpit?demo=1` — PC 十视角经营驾驶舱（离线 ECharts 6.1.0、积木/AI 自定义模块、「📦 看板更新」免重启签名热更新、「🤖 AI工作台」只读密钥、「📱 手机扫码」60 秒免密授权）
+- `http://127.0.0.1:8000/cockpit?demo=1` — PC 十视角经营驾驶舱（离线 ECharts 6.1.0、内置「啄客AI 参谋」参谋鸟对话机器人、积木/AI 自定义模块、「看板更新」免重启签名热更新、「AI工作台」只读密钥、「手机扫码」60 秒免密授权）
 - `http://127.0.0.1:8000/m`（或 `/cockpit/m`） — 单手竖屏移动端经营驾驶舱
 - `http://127.0.0.1:8000/v2` — V2.0 决策与核验工作台（今日要办 A/B/C 结案、L1 毛利瀑布、业财核验、资金安全带与主数据体检、历史只读 What-If 沙盘）
 - `http://127.0.0.1:8000/` — 经典原单与商贸本体工作台（支持单次签名 `/d` 原单明细下钻）
 
 常用 V2.1 运维与生态接入命令：
-- **WorkBuddy / Claude / Cursor 只读直连**：在驾驶舱点「🤖 AI工作台」生成个人只读密钥，复制 3 行配置运行 `smb mcp-serve --transport stdio`（或 `--transport streamable-http --port 8100`），详见 [WorkBuddy 只读 MCP 直连指南](docs/workbuddy-mcp-guide.md)。
+- **WorkBuddy / Claude / Cursor 只读直连**：在驾驶舱点「AI工作台」生成个人只读密钥，复制 3 行配置运行 `smb mcp-serve --transport stdio`（或 `--transport streamable-http --port 8100`），详见 [WorkBuddy 只读 MCP 直连指南](docs/workbuddy-mcp-guide.md)。
 - **外网手机 5G 扫码访问**：支持 Cloudflare Tunnel / Tailscale / Nginx HTTPS，详见 [3 分钟免费外网穿透指南](docs/remote-access-guide.md)。
 - **核心版本安全检测与升级**：`uv run smb update check` / `uv run smb update apply`（升级前自动 `pg_dump` 备份数据库并校验 Ed25519 签名与哈希）。
 - **命令行账号运维兜底**：`uv run smb users list / create / reset-password / disable / create-token`。

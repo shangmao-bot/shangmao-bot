@@ -82,7 +82,7 @@
     brand.href = withDemo("/cockpit");
     const brandImg = document.createElement("img");
     brandImg.className = "smb-ubar-logo";
-    brandImg.src = "/static/brand/logo-mark.svg";
+    brandImg.src = "/static/brand/logo-mark-micro-dark.svg";
     brandImg.alt = "";
     brandImg.width = 20;
     brandImg.height = 20;
@@ -135,8 +135,16 @@
       right.appendChild(btnQr);
 
       if (me.auth_method === "session") {
-        const btnAi = el("button", "smb-ubar-btn subtle", "🤖 AI工作台");
+        const btnAi = el("button", "smb-ubar-btn subtle");
         btnAi.type = "button";
+        const aiImg = document.createElement("img");
+        aiImg.className = "smb-ubar-bot-ico";
+        aiImg.src = "/static/brand/logo-mark-micro-dark.svg";
+        aiImg.alt = "";
+        aiImg.width = 15;
+        aiImg.height = 15;
+        btnAi.appendChild(aiImg);
+        btnAi.appendChild(el("span", "", "AI工作台"));
         btnAi.addEventListener("click", () =>
           triggerCockpitAction("btn-ai-workbench", "ai-workbench"),
         );

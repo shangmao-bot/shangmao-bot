@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -9,7 +11,16 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from sqlalchemy.exc import OperationalError
 
+from shangmao.api.ai_advisor import (
+    ADVISOR_STATEMENT_TIMEOUT_MS,
+    ADVISOR_TOTAL_DEADLINE_SECONDS,
+    AdvisorRateLimitError,
+    advisor_request_slot,
+    build_advisor_draft,
+    maybe_polish_advisor_reply,
+)
 from shangmao.api.alert_radar import execute_alert_action, query_alert_radar
 from shangmao.api.cockpit_auth import (
     ALL_ROLES,
@@ -52,6 +63,8 @@ from shangmao.api.cockpit_queries_l23 import (
     query_procurement,
 )
 from shangmao.api.cockpit_schemas import (
+    AdvisorChatRequest,
+    AdvisorChatResponse,
     AlertActionRequest,
     BootstrapResponse,
     ConfirmRuleRequest,
@@ -405,13 +418,22 @@ def build_cockpit_router(
         credentials: LocalCredentials,
         f: FilterDep,
         demo: int = 0,
+        demo_role_focus: Literal["boss", "finance", "ops", "scm"] | None = Query(default=None),
     ) -> dict[str, Any]:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         require_roles(viewer, ALL_ROLES, label="经营预警雷达")
+        # 仅演示模式允许切换演示岗位焦点；正式企业模式严格锁死服务端认证角色
+        eff_viewer = (
+            replace(viewer, role=demo_role_focus)
+            if (viewer.is_demo and demo_role_focus)
+            else viewer
+        )
         with rls_session(
-            viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            eff_viewer.tenant_id, eff_viewer.user_id, eff_viewer.role, engine=app_engine()
         ) as session:
-            return query_alert_radar(session, viewer, _resolve_from_query(session, viewer, f))
+            return query_alert_radar(
+                session, eff_viewer, _resolve_from_query(session, eff_viewer, f)
+            )
 
     @router.post("/api/workbench/alerts/action")
     def api_alert_radar_action(
@@ -604,6 +626,76 @@ def build_cockpit_router(
                 baseline_start=baseline_start.isoformat() if baseline_start else None,
                 baseline_end=baseline_end.isoformat() if baseline_end else None,
             )
+
+    @router.post("/api/workbench/advisor/chat", response_model=AdvisorChatResponse)
+    def api_advisor_chat(
+        request: Request,
+        response: Response,
+        credentials: LocalCredentials,
+        f: FilterDep,
+        body: AdvisorChatRequest,
+        demo: int = 0,
+    ) -> AdvisorChatResponse:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, ALL_ROLES, label="啄客AI 参谋问答")
+        require_same_origin(request, require_csrf_header=True)
+        # 仅在演示模式下允许切换演示岗位焦点；正式企业模式严格锁死服务端认证角色
+        eff_viewer = (
+            replace(viewer, role=body.demo_role_focus)
+            if (viewer.is_demo and body.demo_role_focus)
+            else viewer
+        )
+        # 演示身份与只读 API Token 强禁外部模型润色，防止刷费或越权
+        eff_allow_polish = (
+            body.allow_llm_polish
+            and not eff_viewer.is_demo
+            and not eff_viewer.read_only_token
+            and eff_viewer.auth_method != "api_token"
+        )
+        client_ip = request.client.host if request.client else "unknown"
+        t0 = time.monotonic()
+        try:
+            with advisor_request_slot(eff_viewer.tenant_id, eff_viewer.user_id, client_ip):
+                with rls_session(
+                    eff_viewer.tenant_id,
+                    eff_viewer.user_id,
+                    eff_viewer.role,
+                    engine=app_engine(),
+                    read_only=True,
+                    statement_timeout_ms=ADVISOR_STATEMENT_TIMEOUT_MS,
+                ) as session:
+                    resolved = _resolve_from_query(session, eff_viewer, f)
+                    draft, polish_ctx = build_advisor_draft(
+                        session,
+                        eff_viewer,
+                        resolved,
+                        message=body.message,
+                        explicit_intent=body.intent,
+                        config_dir=config_dir,
+                        allow_llm_polish=eff_allow_polish,
+                    )
+                # 二段式零占数据库连接：先关闭只读事务，再在剩余总时限内执行可选脱敏润色
+                remaining = ADVISOR_TOTAL_DEADLINE_SECONDS - (time.monotonic() - t0)
+                result = maybe_polish_advisor_reply(
+                    draft, polish_ctx, timeout_seconds=remaining
+                )
+        except AdvisorRateLimitError as exc:
+            raise HTTPException(
+                429,
+                str(exc),
+                headers={"Retry-After": str(exc.retry_after_seconds)},
+            ) from None
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except OperationalError as exc:
+            msg = str(exc).lower()
+            if "statement timeout" in msg or "canceling statement" in msg or "querycanceled" in msg:
+                raise HTTPException(504, "参谋查询超时，请缩小时间区间后重试") from None
+            raise
+        response.headers["Cache-Control"] = "no-store"
+        return result
 
     register_module_routes(
         router,

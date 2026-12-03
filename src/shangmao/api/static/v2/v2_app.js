@@ -969,6 +969,64 @@
         $("cfg-lint-card").classList.remove("hidden");
       }
       activate("today");
+
+      const closeV2Drawer = () => {
+        const d = $("v2-drawer");
+        if (!d) return;
+        d.classList.add("hidden");
+        d.setAttribute("aria-hidden", "true");
+      };
+      const openV2Drawer = (title, html) => {
+        const d = $("v2-drawer");
+        const t = $("v2-drawer-title");
+        const b = $("v2-drawer-body");
+        if (!d || !t || !b) return;
+        t.textContent = title || "详情";
+        b.innerHTML = html || "";
+        d.classList.remove("hidden");
+        d.setAttribute("aria-hidden", "false");
+      };
+      if ($("v2-drawer-close")) $("v2-drawer-close").addEventListener("click", closeV2Drawer);
+      if ($("v2-drawer-bg")) $("v2-drawer-bg").addEventListener("click", closeV2Drawer);
+
+      if (window.SMBAIAdvisor && typeof window.SMBAIAdvisor.init === "function") {
+        window.SMBAIAdvisor.init({
+          getRole: () => state.role || "boss",
+          isDemo: () => Boolean(isDemoQuery),
+          getFilters: () => ({}),
+          goTab: (tabId) => {
+            if (tabId === "finance" && isTabAllowed("waterfall")) {
+              activate("waterfall");
+              return;
+            }
+            if (tabId === "data-ontology" && isTabAllowed("health")) {
+              activate("health");
+              return;
+            }
+            window.location.assign(withDemo("/cockpit"));
+          },
+          openAttribution: () => {
+            window.location.assign(withDemo("/cockpit"));
+          },
+          openReceipt: async (docRef) => {
+            if (!docRef || !window.SMBAPI || typeof window.SMBAPI.openDetailLink !== "function") {
+              return;
+            }
+            await window.SMBAPI.openDetailLink(docRef, "", openV2Drawer);
+          },
+          openErpGuide: () => {
+            window.location.assign(withDemo("/cockpit"));
+          },
+        });
+        get("/api/workbench/alerts")
+          .then((al) => {
+            const cnt = (al && al.summary && al.summary.active_count) || 0;
+            if (window.SMBAIAdvisor && typeof window.SMBAIAdvisor.syncAlertBadge === "function") {
+              window.SMBAIAdvisor.syncAlertBadge(cnt);
+            }
+          })
+          .catch(() => {});
+      }
     } catch (err) {
       state.role = null;
       renderNav();

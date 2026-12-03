@@ -195,7 +195,7 @@
         `;
       }
 
-      openDrawerFn("🤖 AI 工作台接入（WorkBuddy / MCP 只读直连）", `${banner}${tabsHtml}${bodyHtml}`);
+      openDrawerFn("啄客AI 工作台接入（WorkBuddy / MCP 只读直连）", `${banner}${tabsHtml}${bodyHtml}`);
 
       const drawerBody = document.getElementById("drawer-body");
       if (!drawerBody) return;
@@ -278,7 +278,7 @@
       } catch (err) {
         if (openDrawerFn) {
           openDrawerFn(
-            "🤖 AI 工作台接入（WorkBuddy）",
+            "啄客AI 工作台接入（WorkBuddy）",
             `<div class="mb-banner mb-err">加载密钥信息失败：${esc(err.message || err)}</div>`,
           );
         }
