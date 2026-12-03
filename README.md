@@ -45,7 +45,7 @@ SMB_DEMO_MODE=1 SMB_LINK_SECRET=demo-local-only-secret-0123456789 uv run smb ser
 
 ---
 
-## 核心能力全景（v1.3.5 开源正式版）
+## 核心能力全景（v1.3.6 开源正式版）
 
 - **内置 10 套 ERP 只读抓取器与 `smb fetch` 一键拉数入库（NEW · 成熟度分级公开）**：开箱内置 **5 家一键就绪**（舟谱云管家 `zhoupu`、拉卡拉云掌柜 `lakala`、中科 B2B `zhongke-b2b`、助航 ERP `zhuhang`、管家婆 A8 内网包 `guanjiapo-a8`）、**3 家首次抓会话后自动拉**（益分销 `yifenxiao`、用友 T+ `yonyou-tplus`、用友好业财 `yongyou-haoyecai`）及 **2 家实验性抓取器**（勤策 SFA `qince`、来肯蜂翅 `laiken-fengchi`，详见 [fetchers/README.md](fetchers/README.md)）。支持**零对话密码模式**（`--manual` 弹出本机空白浏览器由老板亲手登录，或本地终端无回显输入）与**老板授权极速托管模式**（经 `--creds-stdin` 管道传入，明文密码绝不进命令行/历史/日志、绝不落盘）——首次自动换取只读令牌（如舟谱约 14 天 JWT，遇滑块弹窗手拖即过）→ 全量拉取三表 → 1 分钱守恒无损转译并幂等写入本地 PostgreSQL 数据库 → 直接点亮经营看板！
 

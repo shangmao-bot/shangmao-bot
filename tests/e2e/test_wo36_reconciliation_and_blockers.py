@@ -485,7 +485,7 @@ def test_wo36_excel_coversheet_period_filter_dryrun_and_receipts(
     monkeypatch.setenv("SMB_LINK_SECRET", "wo36-secret-synthetic-32bytes-test-k")
     hdrs = _auth("boss", "wo36-pass")
 
-    assert shangmao.__version__ == "1.3.5"
+    assert shangmao.__version__ == "1.3.6"
 
     # 1) 勤策 封面 + 第二页 发货单明细 (XQ-0027, 147.60)
     t_qc = f"t-wo36-cover-{tmp_path.name}"

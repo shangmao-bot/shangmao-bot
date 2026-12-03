@@ -28,7 +28,11 @@ from typing import Any
 from shangmao.ingest.standard_package import StandardPackage
 
 _DATE_RE = re.compile(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})")
+_DATETIME_RE = re.compile(
+    r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?"
+)
 _TRAILING_DOT_ZERO_RE = re.compile(r"^(\d+)\.0+$")
+_REP_SPLIT_RE = re.compile(r"[,，、;/\s]+")
 _DAMAGED_WH_RE = re.compile(r"(残次|破损|退货|报损|次品|隔离|临期|过期|不良)")
 _VAN_WH_RE = re.compile(r"(车销|车库|流动|配送车)")
 _VIRTUAL_WH_RE = re.compile(r"(虚拟|在途|中转|账面)")
@@ -88,6 +92,22 @@ def _parse_date(raw: Any) -> str | None:
         return date(y, mo, d).isoformat()
     except ValueError:
         return None
+
+
+def _parse_posted_at(raw: Any, fallback_date: str) -> str:
+    s = str(raw or "").strip()
+    m = _DATETIME_RE.search(s) if s else None
+    if m:
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        hh = int(m.group(4) or 18)
+        mm = int(m.group(5) or 0)
+        ss = int(m.group(6) or 0)
+        try:
+            dt = datetime(y, mo, d, min(23, hh), min(59, mm), min(59, ss))
+            return dt.strftime("%Y-%m-%dT%H:%M:%S+08:00")
+        except ValueError:
+            pass
+    return f"{fallback_date}T18:00:00+08:00"
 
 
 def _parse_decimal(raw: Any) -> Decimal | None:
@@ -221,7 +241,7 @@ def _map_customer_role(raw_type: str) -> str:
 
 def _compute_bundle_hash(source_system: str, bundle_dir: Path, files: list[Path]) -> str:
     hasher = hashlib.sha256()
-    hasher.update(f"dealer_bundle:v2:{source_system}\n".encode())
+    hasher.update(f"dealer_bundle:v3:{source_system}\n".encode())
     for fp in sorted(files, key=lambda p: p.name):
         hasher.update(fp.name.encode("utf-8"))
         hasher.update(b"\0")
@@ -313,8 +333,45 @@ def build_standard_package_from_dealer_bundle(
     order_lines: list[dict[str, Any]] = []
     returns_by_doc: dict[str, dict[str, Any]] = {}
     return_lines: list[dict[str, Any]] = []
+    deliveries_by_doc: dict[str, dict[str, Any]] = {}
+    delivery_doc_by_key: dict[tuple[str, str, str], str] = {}
+    delivery_split_seq_by_order: dict[str, int] = {}
+    delivery_lines: list[dict[str, Any]] = []
+    seen_assign_keys: set[tuple[str, str]] = set()
+    raw_assignments: list[tuple[str, str]] = []
     line_seq_by_order: dict[str, int] = {}
     line_seq_by_return: dict[str, int] = {}
+
+    inv_warehouses = {
+        (r.get("warehouse") or "").strip()
+        for r in inv_rows
+        if (r.get("warehouse") or "").strip()
+    }
+    default_delivery_wh = next(iter(inv_warehouses)) if len(inv_warehouses) == 1 else "全仓汇总"
+
+    def _ensure_warehouse(raw_name: str) -> str:
+        wh_name = raw_name.strip() or "全仓汇总"
+        if wh_name not in warehouses_by_name:
+            wh_type, is_sellable = _classify_warehouse(wh_name)
+            warehouses_by_name[wh_name] = {
+                "name": wh_name,
+                "warehouse_type": wh_type,
+                "is_sellable": is_sellable,
+            }
+        return wh_name
+
+    def _record_assignments(cust_name: str, raw_reps: str) -> None:
+        txt = (raw_reps or "").strip()
+        if not txt:
+            return
+        for tok in _REP_SPLIT_RE.split(txt):
+            rep = tok.strip()
+            if not rep or rep in {"无", "-", "—", "none", "null"}:
+                continue
+            key = (cust_name, rep)
+            if key not in seen_assign_keys:
+                seen_assign_keys.add(key)
+                raw_assignments.append(key)
 
     min_date: str | None = None
     max_date: str | None = None
@@ -378,7 +435,7 @@ def build_standard_package_from_dealer_bundle(
                 existing["unit_cost"] = _fmt_price(unit_cost)
         return p_sku
 
-    # 1. 门店/客户档案
+    # 1. 门店/客户档案（同时提取专属业务员归属 → std_assignments）
     for r in store_rows:
         code = _clean_code(r.get("store_id"))
         name = (r.get("store_name") or "").strip()
@@ -386,7 +443,8 @@ def build_standard_package_from_dealer_bundle(
             continue
         role = _map_customer_role(r.get("store_type") or "")
         route = (r.get("area") or "").strip()
-        _ensure_customer(code, name, role=role, route=route)
+        c_name = _ensure_customer(code, name, role=role, route=route)
+        _record_assignments(c_name, r.get("salesperson") or r.get("salesman_name") or "")
 
     # 2. 销售明细（自动拆单头 + 明细行 + 显式退货行 + 负金额调账）
     skipped_bad_sales = 0
@@ -417,6 +475,7 @@ def build_standard_package_from_dealer_bundle(
             r.get("store_name") or "",
             route=(r.get("area_name") or "").strip(),
         )
+        _record_assignments(cust_name, r.get("salesman_name") or r.get("salesperson") or "")
 
         sku_code = _clean_code(r.get("sku_id"))
         sku_name = (r.get("sku_name") or "").strip()
@@ -551,6 +610,47 @@ def build_standard_package_from_dealer_bundle(
                 line_row["unit_cost"] = _fmt_price(resolved_cost)
             order_lines.append(line_row)
 
+            # 若销售明细自带真实出库时间（如舟谱 stock_time），生成 L2 出库单（std_deliveries）
+            # 按 (订单号, 出库日, 仓库) 拆单，避免多仓/分日发货被折叠到首行
+            stock_date = _parse_date(r.get("stock_time"))
+            if stock_date is not None and row_status == "confirmed" and sale_qty > 0:
+                deliv_wh = _ensure_warehouse(
+                    (r.get("warehouse") or "").strip() or default_delivery_wh
+                )
+                d_key = (doc_no, stock_date, deliv_wh)
+                posted_iso = _parse_posted_at(r.get("stock_time"), stock_date)
+                d_doc = delivery_doc_by_key.get(d_key)
+                if d_doc is None:
+                    split_seq = delivery_split_seq_by_order.get(doc_no, 0) + 1
+                    delivery_split_seq_by_order[doc_no] = split_seq
+                    d_doc = f"DLV-{doc_no}" if split_seq == 1 else f"DLV-{doc_no}-{split_seq}"
+                    delivery_doc_by_key[d_key] = d_doc
+                    deliveries_by_doc[d_doc] = {
+                        "doc_no": d_doc,
+                        "business_date": stock_date,
+                        "posted_at": posted_iso,
+                        "sales_order_doc": doc_no,
+                        "warehouse_name": deliv_wh,
+                    }
+                elif posted_iso < str(deliveries_by_doc[d_doc]["posted_at"]):
+                    deliveries_by_doc[d_doc]["posted_at"] = posted_iso
+                d_line: dict[str, Any] = {
+                    "doc_no": d_doc,
+                    "line_no": current_order_line_no,
+                    "sku": sku,
+                    "base_qty": b_qty,
+                    "order_doc_no": doc_no,
+                    "order_line_no": current_order_line_no,
+                }
+                if _parse_date(r.get("sign_time")) is not None:
+                    sd_qty = _parse_decimal(r.get("sign_diff_quantity"))
+                    # 仅当签收差异数量明确存在（含显式 0）时计算签收量；
+                    # 缺失差异列时留空待核，绝不臆造 100% 签收
+                    if sd_qty is not None:
+                        signed_dec = max(Decimal("0"), sale_qty - abs(sd_qty))
+                        d_line["signed_base_qty"] = _fmt_qty(signed_dec)
+                delivery_lines.append(d_line)
+
             total_sale_lines_by_date[biz_date] = total_sale_lines_by_date.get(biz_date, 0) + 1
             if resolved_cost is not None:
                 cost_lines_by_date[biz_date] = cost_lines_by_date.get(biz_date, 0) + 1
@@ -634,14 +734,7 @@ def build_standard_package_from_dealer_bundle(
             category=(r.get("category") or r.get("brand") or "").strip(),
             unit_cost=unit_cost,
         )
-        wh_name = (r.get("warehouse") or "").strip() or "全仓汇总"
-        if wh_name not in warehouses_by_name:
-            wh_type, is_sellable = _classify_warehouse(wh_name)
-            warehouses_by_name[wh_name] = {
-                "name": wh_name,
-                "warehouse_type": wh_type,
-                "is_sellable": is_sellable,
-            }
+        wh_name = _ensure_warehouse((r.get("warehouse") or "").strip() or "全仓汇总")
         snap_date = _parse_date(r.get("stocktake_at")) or default_snap_date
         exp_date = _parse_date(r.get("expiry_date"))
 
@@ -671,10 +764,23 @@ def build_standard_package_from_dealer_bundle(
         for item in inv_agg.values()
     ]
 
+    assign_valid_from = min_date or date.today().isoformat()
+    assignments: list[dict[str, Any]] = [
+        {
+            "customer_name": c_name,
+            "rep_user_id": rep,
+            "product_line_id": "ALL",
+            "valid_from": assign_valid_from,
+        }
+        for c_name, rep in raw_assignments
+    ]
+
     # 4. 组装 StandardPackage 表与逐营业日覆盖度/待核披露
     tables: dict[str, list[dict[str, Any]]] = {}
     if customers_by_name:
         tables["customers"] = list(customers_by_name.values())
+    if assignments:
+        tables["assignments"] = assignments
     if products_by_sku:
         tables["products"] = list(products_by_sku.values())
     if warehouses_by_name:
@@ -683,6 +789,10 @@ def build_standard_package_from_dealer_bundle(
         tables["sales_orders"] = list(orders_by_doc.values())
     if order_lines:
         tables["sales_order_lines"] = order_lines
+    if deliveries_by_doc:
+        tables["deliveries"] = list(deliveries_by_doc.values())
+    if delivery_lines:
+        tables["delivery_lines"] = delivery_lines
     if returns_by_doc:
         tables["returns"] = list(returns_by_doc.values())
     if return_lines:
@@ -716,6 +826,25 @@ def build_standard_package_from_dealer_bundle(
         if not cost_complete:
             any_missing_cost_day = True
 
+        if day_total > 0:
+            # 销售循环中除作废单/空零行外，任何缺合法营业日期的行都会计入 skipped_bad_sales；
+            # 只要全批存在缺日期跳行即保守将各日 sales_lines 标为 missing（防漏单误判完整）
+            sales_lines_ok = skipped_bad_sales == 0
+            coverage.append(
+                {
+                    "domain": "sales_lines",
+                    "business_date": bd,
+                    "status": "complete" if sales_lines_ok else "missing",
+                    "reason": (
+                        f"auto_fetch:{source_system} 该营业日已导入逐行销售商品明细"
+                        if sales_lines_ok
+                        else (
+                            f"auto_fetch:{source_system} 存在 {skipped_bad_sales} 行缺合法营业日期"
+                            "被跳过，销售明细覆盖标待核"
+                        )
+                    ),
+                }
+            )
         coverage.append(
             {
                 "domain": "returns",

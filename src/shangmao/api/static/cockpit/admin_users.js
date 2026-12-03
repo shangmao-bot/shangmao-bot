@@ -209,20 +209,21 @@
           : "";
         bodyHtml = `
           <form id="adm-remote-form" class="mb-card">
-            <h4 class="mb-sec-hd">外网 HTTPS 手机访问入口（Cloudflare Tunnel / Tailscale / Nginx）</h4>
-            <label class="mb-field">外网 HTTPS 根地址（留空并保存可清空，严禁填写明文 http://）
-              <input id="adm-remote-url" type="url" value="${esc(rc.public_base_url || "")}" placeholder="例如 https://bot.yourcompany.com">
+            <h4 class="mb-sec-hd">出门在外手机看看板（外网加密网址设置）</h4>
+            <p class="mb-hint" style="margin-bottom:8px;">不会配外网通道没关系：在右上角「手机扫码」→「出门在外手机看」点一下复制按钮发给你的 AI 助手，它会自动帮你开通免费安全通道并给你一个以 <code>https://</code> 开头的专属网址，把网址贴进下面保存即可。</p>
+            <label class="mb-field">外网专属安全网址（必须以 https:// 开头；留空并保存可关闭外网入口）
+              <input id="adm-remote-url" type="url" value="${esc(rc.public_base_url || "")}" placeholder="例如 https://你的专属外网地址">
             </label>
-            <div class="mb-hint">当前生效来源：${rc.source === "env" ? "环境变量 SMB_PUBLIC_BASE_URL" : rc.source === "saved" ? "后台已保存配置" : "尚未配置"}</div>
-            <div class="mb-hint">本机局域网手机入口：${lanHtml}</div>
+            <div class="mb-hint">当前生效状态：${rc.source === "env" ? "已通过系统环境变量配置" : rc.source === "saved" ? "已保存生效" : "尚未开通"}</div>
+            <div class="mb-hint">公司 Wi-Fi 扫码状态：${rc.lan_enabled === false ? "仅限本台电脑（未开启局域网模式）" : "已开启局域网模式"} · 内网地址：${lanHtml}</div>
             ${checkHtml}
             <div class="mb-actions">
-              <button type="submit" class="btn-primary">保存外网 HTTPS 配置</button>
-              <button type="button" class="btn-mini" id="adm-remote-check">检测 HTTPS 连通性</button>
+              <button type="submit" class="btn-primary">保存外网网址</button>
+              <button type="button" class="btn-mini" id="adm-remote-check">测试手机能否连上</button>
             </div>
           </form>
           <div class="mb-card">
-            <h4 class="mb-sec-hd">安全提醒</h4>
+            <h4 class="mb-sec-hd">安全放心说明</h4>
             <ul class="wb-steps">${tipsHtml}</ul>
           </div>
         `;

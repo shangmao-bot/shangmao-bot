@@ -234,8 +234,11 @@ def build_auth_router(
     *,
     local_identity: tuple[str, str, str] | None = None,
     config_dir: Path | None = None,
+    bound_host: str = "127.0.0.1",
+    bound_port: int | None = None,
 ) -> APIRouter:
     """构建认证页面、会话接口、扫码授权与管理员分权后台路由。"""
+    lan_enabled = not is_loopback_host(bound_host)
     router = APIRouter()
 
     @router.get("/setup", response_class=HTMLResponse)
@@ -825,9 +828,15 @@ def build_auth_router(
                 "svg": render_qr_svg(p_login, aria_label="外网 HTTPS 手机扫码"),
             }
 
+        effective_port = bound_port or request.url.port or (
+            443 if request.url.scheme == "https" else 80
+        )
         return JSONResponse(
             content={
                 "is_demo": viewer.is_demo,
+                "lan_enabled": lan_enabled,
+                "bound_host": bound_host,
+                "bound_port": effective_port,
                 "lan_ips": lan_ips,
                 "lan_entries": lan_entries,
                 "public_entry": public_entry,
@@ -972,25 +981,31 @@ def build_auth_router(
         cfg = load_remote_access_config(config_dir)
         port_suffix = _request_port_suffix(request)
         lan_ips = detect_lan_ipv4_addresses()
+        effective_port = bound_port or request.url.port or (
+            443 if request.url.scheme == "https" else 80
+        )
         return JSONResponse(
             content={
                 "public_base_url": cfg.public_base_url,
                 "source": cfg.source,
+                "lan_enabled": lan_enabled,
+                "bound_host": bound_host,
+                "bound_port": effective_port,
                 "lan_ips": lan_ips,
                 "lan_urls": [f"http://{ip}{port_suffix}/m" for ip in lan_ips],
                 "allowed_hosts": sorted(parse_allowed_hosts()),
                 "security_tips": [
                     (
-                        "切局域网（smb serve --lan）前请务必修改默认数据库口令"
-                        "并配置 ≥32 字节 SMB_LINK_SECRET。"
+                        "你的全部生意数据始终存在自己这台电脑里，绝不上传第三方云端；"
+                        "电脑保持开机不断网，手机就能随时看。"
                     ),
                     (
-                        "外网访问请使用 Cloudflare Tunnel / Tailscale / Nginx HTTPS，"
-                        "严禁直接把明文 8000 端口映射到公网。"
+                        "公司 Wi-Fi 扫码需让 AI 助手切到局域网模式（smb serve --lan），"
+                        "系统会自动检查数据库高强度口令，防外人乱连。"
                     ),
                     (
-                        "若使用反向代理（如 cloudflared 或 Nginx），"
-                        "建议设置 SMB_TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128。"
+                        "出门用 4G/5G 看必须走带 https:// 的免费安全加密通道"
+                        "（让 AI 助手代办即可），严禁直接把未加密端口暴露到公网。"
                     ),
                 ],
             },

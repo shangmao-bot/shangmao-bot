@@ -12,8 +12,8 @@
   };
 
   const ENGINE_BADGES = {
-    deterministic: { text: "SQL 确定性直算", cls: "zk-eng-sql" },
-    llm_verified: { text: "SQL 核算 · AI 润色已校验", cls: "zk-eng-ai" },
+    deterministic: { text: "本机账本直查", cls: "zk-eng-sql" },
+    llm_verified: { text: "账本直查 · 已复核", cls: "zk-eng-ai" },
     permission_denied: { text: "权限隔离拦截", cls: "zk-eng-deny" },
     offline_demo: { text: "离线演示引擎", cls: "zk-eng-demo" },
   };
@@ -329,7 +329,7 @@
         el(
           "span",
           isOfflineStandalone() ? "zk-b-eng zk-eng-demo" : "zk-b-eng zk-eng-sql",
-          isOfflineStandalone() ? "离线演示引擎" : "确定性 SQL 直算",
+          isOfflineStandalone() ? "离线体验模式" : "本机账本直查",
         ),
       );
       bubble.appendChild(meta);
@@ -341,7 +341,7 @@
         el(
           "p",
           "zk-b-text",
-          `你好，当前按【${roleLbl}】视角为你服务。${welcomeScope}均由底层数据库确定性核算（缺数直说“待核”，绝不靠模型瞎猜）。点下方场景立即诊断，或在底部直接打字提问：`,
+          `你好，当前按【${roleLbl}】视角为你服务。${welcomeScope}均直接从本机账本精准核算（缺数据会直说“待核”，绝不瞎猜）。点下方场景立即查看，或在底部直接打字提问：`,
         ),
       );
 
@@ -391,7 +391,7 @@
       line.appendChild(el("span", "zk-dot"));
       line.appendChild(el("span", "zk-dot"));
       line.appendChild(el("span", "zk-dot"));
-      line.appendChild(el("span", "zk-typing-txt", "啄客参谋正在实时核对确定性单据…"));
+      line.appendChild(el("span", "zk-typing-txt", "啄客参谋正在实时核对原始单据…"));
       bubble.appendChild(line);
       row.appendChild(bubble);
       msgListEl.appendChild(row);
@@ -566,9 +566,13 @@
       const roleLbl = ROLE_LABELS[role] || role;
       if (rolePillEl) rolePillEl.textContent = roleLbl;
       if (modePillEl) {
-        modePillEl.textContent = isOfflineStandalone()
-          ? "离线演示 · 单源确定性快照"
-          : "确定性 SQL 核算 · 可选脱敏润色";
+        if (isOfflineStandalone()) {
+          modePillEl.textContent = "离线体验模式";
+          modePillEl.classList.remove("hidden");
+        } else {
+          modePillEl.textContent = "";
+          modePillEl.classList.add("hidden");
+        }
       }
       if (fabBadgeEl) {
         if (alertCount > 0) {
@@ -632,7 +636,7 @@
       rolePillEl = el("span", "zk-head-role", "老板全局");
       titleRow.appendChild(rolePillEl);
       headInfo.appendChild(titleRow);
-      modePillEl = el("div", "zk-head-sub", "确定性 SQL 核算 · 可选脱敏润色");
+      modePillEl = el("div", "zk-head-sub hidden", "");
       headInfo.appendChild(modePillEl);
       headLeft.appendChild(headInfo);
       head.appendChild(headLeft);
@@ -696,12 +700,12 @@
 
       const footMeta = el("div", "zk-foot-meta");
       footMeta.appendChild(
-        el("span", "", "数字源确定性 SQL · 可选外发必经脱敏与 Verifier 2.0 复核"),
+        el("span", "", "数字直查本机账本 · 缺数直说待核"),
       );
       const mcpShortcut = el(
         "button",
         "zk-foot-link",
-        isDemoMode() ? "接入自有 ERP 指南" : "WorkBuddy MCP 接入",
+        isDemoMode() ? "接入自有 ERP 指南" : "连接 WorkBuddy 助手",
       );
       mcpShortcut.id = "zk-advisor-mcp-link";
       mcpShortcut.type = "button";
@@ -745,7 +749,7 @@
       if (mcpLink) {
         const aiBtn = document.getElementById("btn-ai-workbench");
         const hasMcp = Boolean(aiBtn && !aiBtn.classList.contains("hidden"));
-        mcpLink.textContent = hasMcp ? "WorkBuddy MCP 接入" : "接入自有 ERP 指南";
+        mcpLink.textContent = hasMcp ? "连接 WorkBuddy 助手" : "接入自有 ERP 指南";
       }
       if (inputEl) {
         setTimeout(() => {

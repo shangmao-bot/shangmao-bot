@@ -461,6 +461,20 @@ def test_ai_advisor_js_pure_dom_xss_guard_and_logo_unification() -> None:
     advisor_js = (_COCKPIT_DIR / "ai_advisor.js").read_text(encoding="utf-8")
     assert "/static/brand/logo-avatar-light.svg" in advisor_js
     assert "/static/brand/logo-avatar-dark.svg" in advisor_js
+    assert "确定性 SQL 核算" not in advisor_js
+    assert "可选脱敏润色" not in advisor_js
+    assert "通过只读 MCP 直连" not in ai_wb_src
+    mobile_qr_js = (_COCKPIT_DIR / "mobile_qr.js").read_text(encoding="utf-8")
+    assert "lan_enabled" in mobile_qr_js
+
+    from shangmao.auth.network_info import _is_lan_ipv4
+
+    assert _is_lan_ipv4("192.168.18.84") is True
+    assert _is_lan_ipv4("10.0.1.5") is True
+    assert _is_lan_ipv4("172.16.0.10") is True
+    assert _is_lan_ipv4("100.64.0.1") is True
+    assert _is_lan_ipv4("198.18.0.1") is False
+    assert _is_lan_ipv4("127.0.0.1") is False
 
     unav_js = (_COCKPIT_DIR / "unified_nav.js").read_text(encoding="utf-8")
     assert "/static/brand/logo-mark-micro-dark.svg" in unav_js
@@ -482,6 +496,8 @@ def test_ai_advisor_js_pure_dom_xss_guard_and_logo_unification() -> None:
         js_targets = [
             _COCKPIT_DIR / "ai_advisor.js",
             _COCKPIT_DIR / "ai_workbench.js",
+            _COCKPIT_DIR / "mobile_qr.js",
+            _COCKPIT_DIR / "admin_users.js",
             _COCKPIT_DIR / "unified_nav.js",
             _COCKPIT_DIR / "app.js",
             _COCKPIT_DIR / "mobile" / "mobile_app.js",

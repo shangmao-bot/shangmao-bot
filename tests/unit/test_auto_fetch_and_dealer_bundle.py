@@ -954,3 +954,157 @@ def test_run_fetcher_with_progress_redacts_bounds_and_handles_timeout(
             timeout_sec=1,
             creds=creds,
         )
+
+
+def test_dealer_bundle_emits_assignments_deliveries_sales_lines_and_zhoupu_explicit_zero(
+    tmp_path: Path,
+) -> None:
+    """v1.3.6 回归：
+    1) 舟谱 normalize_sales_rows 区分 schema 显式携带退货键(null→0.00)与真缺键("")，
+       以及显式 0 元赠品(0.0→"0.0")；
+    2) dealer_bundle 自动补齐 assignments、deliveries/delivery_lines、sales_lines 覆盖度。
+    """
+    mod = _load_module("zhoupu_import_v136", REPO_ROOT / "fetchers" / "zhoupu" / "import_data.py")
+    rows = mod.normalize_sales_rows(
+        [
+            {
+                "originOrderNo": "XD20261201001",
+                "submitTime": "2026-12-01 09:00:00",
+                "stockTime": "2026-12-01 11:30:00",
+                "signTime": "2026-12-01 16:00:00",
+                "consumerId": "C001",
+                "consumerName": "示例门店甲",
+                "goodsId": "G001",
+                "goodsName": "示例饮料A",
+                "financeSalesBaseQuantity": 10,
+                "baseSalesPrice": 5.0,
+                "baseCostPrice": 3.5,
+                "financeSalesAmount": 50.0,
+                "financeReturnAmount": None,
+                "financeReturnBaseQuantity": None,
+                "signDifferenceBaseQuantity": 1,
+                "salesmanName": "张业务",
+            },
+            # 显式 0 元赠品行 + 无退货键的记录（绝不臆造 0 退货）
+            {
+                "originOrderNo": "XD20261201002",
+                "submitTime": "2026-12-01 10:00:00",
+                "consumerId": "C002",
+                "consumerName": "示例门店乙",
+                "goodsId": "G002",
+                "goodsName": "示例赠品B",
+                "financeSalesBaseQuantity": 2,
+                "baseSalesPrice": 0.0,
+                "baseCostPrice": 2.0,
+                "financeSalesAmount": 0.0,
+                "salesmanName": "李业务",
+            },
+        ],
+        {},
+        {},
+        "",
+    )
+    assert rows[0]["return_amount"] == "0.00"
+    assert rows[0]["return_quantity"] == "0"
+    assert rows[0]["return_source"] == "zhoupu_sales_detail_inline"
+    assert rows[1]["amount"] == "0.00"
+    assert rows[1]["return_amount"] == ""
+
+    _write_csv(
+        tmp_path / "stores.csv",
+        ["store_id", "store_name", "area", "store_type", "tier", "salesperson", "monthly_target"],
+        [["C001", "示例门店甲", "一区", "终端门店", "A", "张业务", ""]],
+    )
+    _write_csv(
+        tmp_path / "sales.csv",
+        [
+            "order_id",
+            "origin_order_no",
+            "order_date",
+            "store_id",
+            "store_name",
+            "sku_id",
+            "sku_name",
+            "category",
+            "quantity",
+            "unit_price",
+            "cost_price",
+            "amount",
+            "return_quantity",
+            "return_amount",
+            "salesman_name",
+            "stock_time",
+            "sign_time",
+            "sign_diff_quantity",
+            "order_status",
+            "unit_basis",
+        ],
+        [
+            [
+                "1",
+                "XD20261201001",
+                "2026-12-01",
+                "C001",
+                "示例门店甲",
+                "G001",
+                "示例饮料A",
+                "饮料",
+                "10",
+                "5.0",
+                "3.5",
+                "50.0",
+                "0",
+                "0.00",
+                "张业务",
+                "2026-12-01 11:30:00",
+                "2026-12-01 16:00:00",
+                "1",
+                "confirmed",
+                "箱",
+            ],
+            [
+                "2",
+                "XD20261201002",
+                "2026-12-01",
+                "C002",
+                "示例门店乙",
+                "G002",
+                "示例赠品B",
+                "饮料",
+                "2",
+                "0.0",
+                "2.0",
+                "0.0",
+                "0",
+                "0.00",
+                "李业务",
+                "",
+                "",
+                "0",
+                "confirmed",
+                "瓶",
+            ],
+        ],
+    )
+    conv = build_standard_package_from_dealer_bundle(
+        tmp_path, tenant_id="t-v136", source_system="zhoupu"
+    )
+    pkg = conv.package
+    assign_pairs = {(a["customer_name"], a["rep_user_id"]) for a in pkg.tables["assignments"]}
+    assert ("示例门店甲", "张业务") in assign_pairs
+    assert ("示例门店乙", "李业务") in assign_pairs
+
+    assert len(pkg.tables["deliveries"]) == 1
+    assert pkg.tables["deliveries"][0]["doc_no"] == "DLV-XD20261201001"
+    assert pkg.tables["deliveries"][0]["sales_order_doc"] == "XD20261201001"
+    assert len(pkg.tables["delivery_lines"]) == 1
+    assert pkg.tables["delivery_lines"][0]["signed_base_qty"] == "9"
+
+    cov_map = {(c["domain"], c["business_date"]): c["status"] for c in pkg.coverage}
+    assert cov_map[("sales_lines", "2026-12-01")] == "complete"
+    assert cov_map[("returns", "2026-12-01")] == "complete"
+    assert cov_map[("cost", "2026-12-01")] == "complete"
+    gift_line = next(
+        ln for ln in pkg.tables["sales_order_lines"] if ln["doc_no"] == "XD20261201002"
+    )
+    assert gift_line["is_free_gift"] is True

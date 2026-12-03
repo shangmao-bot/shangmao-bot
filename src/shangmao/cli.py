@@ -3060,6 +3060,8 @@ def main() -> int:
                 local_identity=identity,
                 allowed_hosts=allowed_hosts,
                 enable_scheduler=scheduler_flag,
+                bound_host=effective_host,
+                bound_port=args.port,
             ),
             host=effective_host,
             port=args.port,

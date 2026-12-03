@@ -532,12 +532,24 @@ def normalize_sales_rows(sales_records, goods_index_by_id, goods_index_by_name, 
             0,
             skip_zero=True,
         )
-        unit_price = safe_float(
-            pick_first(src, ("baseSalesPrice", "salePrice", "unitPrice", "price"), 0)
-        )
+        raw_price = pick_first(src, ("baseSalesPrice", "salePrice", "unitPrice", "price"), None)
+        raw_price_present = raw_price not in ("", None)
+        unit_price = safe_float(raw_price) if raw_price_present else 0.0
         # 严格仅取基本单位成本价（绝不把 pkgPurchase 整箱进价混入基本单位数量！）
         cost_price = safe_float(
             pick_first(src, ("baseCostPrice", "basePurchase", "costPrice", "purchasePrice"), 0)
+        )
+        raw_amount_present = (
+            pick_first(
+                src,
+                (
+                    "financeSalesAmount",
+                    "salesPlanAmount", "planAmount",
+                    "saleAmount", "amount", "totalAmount",
+                ),
+                None,
+            )
+            not in ("", None)
         )
         amount = pick_number(
             src,
@@ -594,9 +606,18 @@ def normalize_sales_rows(sales_records, goods_index_by_id, goods_index_by_name, 
             gross_profit = amount - cost_amount
 
         row["quantity"] = str(round(qty, 4)) if qty else ""
-        row["unit_price"] = str(round(unit_price, 4)) if unit_price else ""
+        # 严守显式 0（如免费赠品 0 元）与缺失 None 区分：有字段且为 0 时保留 "0.00"
+        row["unit_price"] = (
+            str(round(unit_price, 4))
+            if unit_price
+            else ("0.00" if raw_price_present else "")
+        )
         row["cost_price"] = str(round(cost_price, 4)) if cost_price else ""
-        row["amount"] = str(round(amount, 2)) if amount else ""
+        row["amount"] = (
+            str(round(amount, 2))
+            if amount
+            else ("0.00" if raw_amount_present else "")
+        )
         row["cost_amount"] = str(round(cost_amount, 2)) if cost_amount else ""
         row["gross_profit"] = str(round(gross_profit, 2)) if gross_profit else ""
 
@@ -636,18 +657,41 @@ def normalize_sales_rows(sales_records, goods_index_by_id, goods_index_by_name, 
             row[col] = str(val).replace("T", " ").strip() if val not in (None, "") else ""
 
         # —— 退货 / 签收差异 ——
-        row["return_amount"] = str(
-            round(_clean_number(pick_first(src, ("financeReturnAmount", "returnAmount"), 0)), 2)
-        ) if pick_first(src, ("financeReturnAmount", "returnAmount"), "") not in ("", None) else ""
-        row["return_quantity"] = str(
-            round(_clean_number(pick_first(src, ("financeReturnBaseQuantity", "returnQuantity"), 0)), 4)
-        ) if pick_first(src, ("financeReturnBaseQuantity", "returnQuantity"), "") not in ("", None) else ""
+        # 舟谱 /toliman/report/sales/detail 端点在 schema 中逐行包含退货字段，
+        # 未发生退货的行其 JSON 值为 null（None）；仅当键存在且值为 None 时规范为 "0.00"/"0"，
+        # 若键缺失或为未知空字符串 "" 则保持空串（严守 NULL ≠ 0）。
+        raw_ret_amt = pick_first(src, ("financeReturnAmount", "returnAmount"), None)
+        ret_amt_vals = [src[k] for k in ("financeReturnAmount", "returnAmount") if k in src]
+        has_ret_amt_null = bool(ret_amt_vals) and all(v is None for v in ret_amt_vals)
+        if raw_ret_amt not in ("", None):
+            row["return_amount"] = str(round(_clean_number(raw_ret_amt), 2))
+        elif has_ret_amt_null:
+            row["return_amount"] = "0.00"
+        else:
+            row["return_amount"] = ""
+
+        raw_ret_qty = pick_first(src, ("financeReturnBaseQuantity", "returnQuantity"), None)
+        ret_qty_vals = [
+            src[k] for k in ("financeReturnBaseQuantity", "returnQuantity") if k in src
+        ]
+        has_ret_qty_null = bool(ret_qty_vals) and all(v is None for v in ret_qty_vals)
+        if raw_ret_qty not in ("", None):
+            row["return_quantity"] = str(round(_clean_number(raw_ret_qty), 4))
+        elif has_ret_qty_null:
+            row["return_quantity"] = "0"
+        else:
+            row["return_quantity"] = ""
+
         row["sign_diff_amount"] = str(
             round(_clean_number(pick_first(src, ("signDifferenceAmount",), 0)), 2)
         ) if pick_first(src, ("signDifferenceAmount",), "") not in ("", None) else ""
         row["sign_diff_quantity"] = str(
             round(_clean_number(pick_first(src, ("signDifferenceBaseQuantity",), 0)), 4)
         ) if pick_first(src, ("signDifferenceBaseQuantity",), "") not in ("", None) else ""
+        row["source_system"] = "zhoupu"
+        row["source_table"] = "toliman_report_sales_detail"
+        if row["return_amount"] or row["return_quantity"]:
+            row["return_source"] = "zhoupu_sales_detail_inline"
 
         rows.append(row)
     return rows

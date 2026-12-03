@@ -127,32 +127,44 @@
       let bodyHtml = "";
       if (activeTab === "mine") {
         const activeSnip = (freshlyIssued && freshlyIssued.snippets) || snippets || {};
+        const roleName = me ? me.role_label || me.role : "";
         const issuedBox = freshlyIssued
           ? `
             <div class="mb-card" style="border:2px solid #2563eb;background:#eff6ff;margin-bottom:12px;">
               <div class="mb-card-hd">
-                <strong>新签发只读密钥（仅展示这一次，请立刻复制保存）</strong>
-                <button type="button" class="btn-mini" id="btn-copy-raw-token">复制密钥</button>
+                <strong>专属连接密钥已生成（只在这次显示，请马上复制）</strong>
+                <button type="button" class="btn-mini" id="btn-copy-raw-token">仅复制密钥</button>
               </div>
               <pre class="v2-pre" id="ai-fresh-token" style="user-select:all;margin:6px 0;">${esc(freshlyIssued.token)}</pre>
-              <div class="mb-hint">下方 3 行 MCP 配置已自动填入本密钥，可直接一键复制粘贴到 WorkBuddy / Claude Desktop / Cursor。</div>
+              <div class="mb-hint" style="margin-bottom:8px;">最省事做法：直接点下面蓝色按钮，把话粘贴发给 WorkBuddy，它自己 10 秒钟就会接好并帮你查数测试！</div>
+              <div class="mb-actions">
+                <button type="button" class="btn-primary" data-ai-copy="prompt">一键复制给 WorkBuddy（发过去让它自动接好）</button>
+              </div>
             </div>
           `
           : "";
 
         bodyHtml = `
           <div class="mb-banner mb-info">
-            通过只读 MCP 直连，AI 工作台可实时查询与网页驾驶舱 100% 同口径的确定性经营数字（含热更新看板）；
-            严格按您的岗位（${esc(me ? me.role_label || me.role : "")}）做数据库层权限隔离，绝不允许写库或让模型自己算账。
+            <strong>接上 WorkBuddy 后有什么用？</strong><br>
+            以后不用天天打开网页翻报表，直接在 WorkBuddy（或 Cursor / Claude）聊天框用大白话问「昨天卖了多少钱」「哪家大客户掉单了」「哪些货快临期」，AI 就会直接从你电脑里的账本报出和看板一模一样的准确数字。<br>
+            <strong>放心用：</strong>只查不改、不让 AI 瞎估数，且严格按你当前身份（<strong>${esc(roleName)}</strong>）控制能看到的范围（业务员看不到进价和毛利）。
           </div>
           ${issuedBox}
+          <div class="mb-card" style="margin-bottom:12px;">
+            <div class="mb-card-hd"><strong>傻瓜式 2 步就能接上（完全不用懂代码）</strong></div>
+            <ol class="wb-steps" style="margin-top:6px;">
+              <li><strong>第 1 步：</strong>点下面「生成我的专属连接密钥」（每个员工各自生成，离职可随时作废）；</li>
+              <li><strong>第 2 步：</strong>点「一键复制给 WorkBuddy」，直接粘贴发给你的 WorkBuddy 对话框，它自己就会接好并测通！</li>
+            </ol>
+          </div>
           <form id="ai-create-token-form" class="mb-card" style="margin-bottom:12px;">
-            <div class="mb-card-hd"><strong>生成个人只读密钥</strong></div>
+            <div class="mb-card-hd"><strong>第 1 步：生成我的专属连接密钥</strong></div>
             <div class="v2-form" style="margin-top:8px;">
-              <label>密钥备注
-                <input type="text" id="ai-tok-label" value="我的 WorkBuddy 只读密钥" maxlength="80" required>
+              <label>给这个密钥起个名字（方便日后管理）
+                <input type="text" id="ai-tok-label" value="我的 WorkBuddy 连接" maxlength="80" required>
               </label>
-              <label>有效期
+              <label>有效期限
                 <select id="ai-tok-ttl">
                   <option value="30">30 天</option>
                   <option value="90" selected>90 天（推荐）</option>
@@ -160,42 +172,49 @@
                   <option value="365">365 天</option>
                 </select>
               </label>
-              <button type="submit" class="btn-primary">一键生成只读密钥</button>
+              <button type="submit" class="btn-primary">一键生成专属连接密钥</button>
             </div>
           </form>
 
           <div class="mb-card" style="margin-bottom:12px;">
             <div class="mb-card-hd">
-              <strong>方式一：本机零网络直连配置（stdio，推荐本机 WorkBuddy / Claude / Cursor）</strong>
-              <button type="button" class="btn-mini" data-ai-copy="stdio">一键复制</button>
+              <strong>第 2 步：把配置交给本机 WorkBuddy 自动接好（推荐）</strong>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button type="button" class="btn-primary" data-ai-copy="prompt">一键复制给 WorkBuddy</button>
+                <button type="button" class="btn-mini" data-ai-copy="stdio">仅复制配置代码</button>
+              </div>
             </div>
+            <div class="mb-hint" style="margin-top:4px;">${freshlyIssued ? "下方配置已自动填入你刚生成的密钥，直接点上方「一键复制给 WorkBuddy」发过去就行。" : "先完成上面第 1 步生成密钥后，下方配置会自动填好你的真实密钥。"}</div>
             <pre class="v2-pre" id="ai-snip-stdio" style="margin:6px 0;overflow:auto;">${esc(activeSnip.stdio_json || "")}</pre>
           </div>
 
-          <div class="mb-card" style="margin-bottom:12px;">
-            <div class="mb-card-hd">
-              <strong>方式二：局域网 / 外网 HTTPS 直连配置（streamable-http）</strong>
-              <button type="button" class="btn-mini" data-ai-copy="http">一键复制</button>
+          <details class="mb-card" style="margin-bottom:12px;">
+            <summary style="cursor:pointer;font-weight:600;">进阶：跨电脑 / 远程连接配置（技术人员看）</summary>
+            <div style="margin-top:8px;">
+              <div class="mb-card-hd">
+                <strong>局域网 / 外网 HTTPS 直连配置（streamable-http）</strong>
+                <button type="button" class="btn-mini" data-ai-copy="http">复制远程配置</button>
+              </div>
+              <div class="mb-hint" style="margin-top:4px;">需先在本机启动服务：<code>smb mcp-serve --transport streamable-http --port 8100</code></div>
+              <pre class="v2-pre" id="ai-snip-http" style="margin:6px 0;overflow:auto;">${esc(activeSnip.streamable_http_json || "")}</pre>
             </div>
-            <div class="mb-hint" style="margin-top:4px;">请先在本机启动：<code>smb mcp-serve --transport streamable-http --port 8100</code></div>
-            <pre class="v2-pre" id="ai-snip-http" style="margin:6px 0;overflow:auto;">${esc(activeSnip.streamable_http_json || "")}</pre>
-          </div>
+          </details>
 
           <div class="mb-card">
-            <div class="mb-card-hd"><strong>我已签发的只读密钥</strong></div>
+            <div class="mb-card-hd"><strong>我已生成的连接密钥（不用时可随时作废）</strong></div>
             <div class="mb-manage-list">${renderTokenRows(myTokens, false)}</div>
           </div>
         `;
       } else {
         bodyHtml = `
           <div class="mb-banner mb-info">
-            此处列出全公司所有员工签发的 AI 工作台只读密钥。员工离职或转岗时，除了停用账号会自动失效外，您也可以在此单独一键吊销其密钥，下一次调用立即被拒。
+            这里展示全公司所有员工生成的 AI 连接密钥。员工离职或换岗时，除了停用账号会自动失效外，您也可以在这里一键作废，作废后立刻无法再查公司账本。
           </div>
           <div class="mb-manage-list">${renderTokenRows(allTokens, true)}</div>
         `;
       }
 
-      openDrawerFn("啄客AI 工作台接入（WorkBuddy / MCP 只读直连）", `${banner}${tabsHtml}${bodyHtml}`);
+      openDrawerFn("连接 WorkBuddy / AI 助手（大白话查生意）", `${banner}${tabsHtml}${bodyHtml}`);
 
       const drawerBody = document.getElementById("drawer-body");
       if (!drawerBody) return;
@@ -240,10 +259,21 @@
       drawerBody.querySelectorAll("[data-ai-copy]").forEach((btn) => {
         btn.addEventListener("click", async () => {
           const which = btn.getAttribute("data-ai-copy");
-          const pre = drawerBody.querySelector(which === "stdio" ? "#ai-snip-stdio" : "#ai-snip-http");
+          const pre = drawerBody.querySelector(which === "http" ? "#ai-snip-http" : "#ai-snip-stdio");
           if (!pre) return;
-          const ok = await copyText(pre.textContent || "");
+          const rawJson = pre.textContent || "";
+          const payload =
+            which === "prompt"
+              ? "请帮我把下面这段「啄客AI 本机只读账本」MCP 配置接入到我当前的 WorkBuddy（或 AI 助手）设置里，接好后帮我试查一下「经营概况」，确认已经连上：\n\n```json\n" +
+                rawJson +
+                "\n```"
+              : rawJson;
+          const ok = await copyText(payload);
+          const oldText = btn.textContent;
           btn.textContent = ok ? "已复制 ✓" : "复制失败";
+          setTimeout(() => {
+            btn.textContent = oldText;
+          }, 2000);
         });
       });
 

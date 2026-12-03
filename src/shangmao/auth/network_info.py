@@ -26,6 +26,31 @@ class RemoteAccessConfig:
     config_path: str
 
 
+_RFC1918_192 = ipaddress.ip_network("192.168.0.0/16")
+_RFC1918_10 = ipaddress.ip_network("10.0.0.0/8")
+_RFC1918_172 = ipaddress.ip_network("172.16.0.0/12")
+_CGNAT_TAILSCALE = ipaddress.ip_network("100.64.0.0/10")
+# RFC 2544 (198.18.0.0/15) 常被 Clash/Surge/Mihomo 等本机代理 TUN 虚拟网卡占用，
+# 手机连公司 Wi-Fi 绝对无法访问，必须过滤避免主二维码失效。
+_BENCHMARK_PROXY_TUN = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _lan_ipv4_priority(addr: ipaddress.IPv4Address) -> int | None:
+    if addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_unspecified:
+        return None
+    if addr in _BENCHMARK_PROXY_TUN:
+        return None
+    if addr in _RFC1918_192:
+        return 0
+    if addr in _RFC1918_10:
+        return 1
+    if addr in _RFC1918_172:
+        return 2
+    if addr in _CGNAT_TAILSCALE:
+        return 3
+    return None
+
+
 def _is_lan_ipv4(ip_str: str) -> bool:
     try:
         addr = ipaddress.ip_address(ip_str)
@@ -33,23 +58,19 @@ def _is_lan_ipv4(ip_str: str) -> bool:
         return False
     if not isinstance(addr, ipaddress.IPv4Address):
         return False
-    if addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_unspecified:
-        return False
-    # 接受 RFC1918 私网段 + Tailscale CGNAT (100.64.0.0/10)
-    cgnat = ipaddress.ip_network("100.64.0.0/10")
-    return bool(addr.is_private or addr in cgnat)
+    return _lan_ipv4_priority(addr) is not None
 
 
 def detect_lan_ipv4_addresses() -> list[str]:
-    """探测本机局域网 IPv4 地址（不发出真实网络包，纯本地路由表与网卡探测）。"""
+    """探测本机局域网 IPv4 地址（不发出真实网络包，过滤代理虚拟网卡并优先公司 Wi-Fi 网段）。"""
     found: list[str] = []
 
     def _add(candidate: str) -> None:
         if _is_lan_ipv4(candidate) and candidate not in found:
             found.append(candidate)
 
-    # 1) UDP connect 到 RFC 5737 TEST-NET 地址，仅查询 OS 出站路由表，不发送任何数据包
-    for probe in ("192.0.2.1", "10.255.255.1", "192.168.1.1"):
+    # 1) 优先向 RFC 1918 私网段查询 OS 路由表，避开代理 TUN 接管公网路由导致的假 IP
+    for probe in ("192.168.1.1", "10.255.255.1", "172.16.0.1", "192.0.2.1"):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             sock.connect((probe, 80))
@@ -66,6 +87,14 @@ def detect_lan_ipv4_addresses() -> list[str]:
     except OSError:
         pass
 
+    # Python Timsort 为稳定排序，同优先级网段自动保留探测顺序
+    found.sort(
+        key=lambda ip: (
+            prio
+            if (prio := _lan_ipv4_priority(ipaddress.IPv4Address(ip))) is not None
+            else 99
+        )
+    )
     return found
 
 

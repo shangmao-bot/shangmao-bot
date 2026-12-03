@@ -119,6 +119,8 @@ def create_app(
     updater_http_client_factory: Callable[[], Any] | None = None,
     webhook_http_client_factory: Callable[[], Any] | None = None,
     enable_scheduler: bool = False,
+    bound_host: str = "127.0.0.1",
+    bound_port: int | None = None,
 ) -> FastAPI:
     env_mode = (os.getenv("SMB_ENVIRONMENT") or "local").strip().lower()
     enable_openapi = os.getenv("SMB_ENABLE_OPENAPI") == "1" and env_mode != "prod"
@@ -144,6 +146,8 @@ def create_app(
         lifespan=_lifespan,
     )
     app.state.scheduler_runtime = scheduler_runtime
+    app.state.bound_host = bound_host
+    app.state.bound_port = bound_port
     app.add_middleware(SecurityHeadersAndBodyLimitMiddleware, max_body_bytes=max_body_bytes)
     app.add_middleware(HostGuardMiddleware, allowed_hosts=allowed_hosts, config_dir=config_dir)
     verifier = WeComAppAdapter()
@@ -151,7 +155,14 @@ def create_app(
 
     static = Path(__file__).parent / "static"
     app.mount("/static", StaticFiles(directory=static), name="static")
-    app.include_router(build_auth_router(local_identity=local_identity, config_dir=config_dir))
+    app.include_router(
+        build_auth_router(
+            local_identity=local_identity,
+            config_dir=config_dir,
+            bound_host=bound_host,
+            bound_port=bound_port,
+        )
+    )
     app.include_router(
         build_updater_router(
             local_identity=local_identity,
