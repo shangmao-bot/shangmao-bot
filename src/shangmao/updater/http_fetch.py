@@ -1,8 +1,19 @@
-"""受控 HTTPS 拉取器：严格 HTTPS、逐跳 DNS 公网防 SSRF、流式体积上限（V21-WO-07/08）。"""
+"""受控 HTTPS 拉取器：严格 HTTPS、官方白名单窄 Fake-IP 例外与流式上限（V21-WO-07/08）。
+
+安全边界：
+1. 强制 https:// 且禁止非 443 端口、禁止 URL 含凭据、禁止本机回环与 .local；
+2. 非官方自定义更新源严格执行公网 DNS 校验，拒绝所有私网/回环/云元数据/Fake-IP；
+3. 仅对硬编码官方更新域名（github.com / *.githubusercontent.com / gitee.com）：
+   - 允许代理 TUN 常见 Fake-IP（198.18.0.0/15，前提是全部解析结果均落在该网段）；
+   - 允许显式代理 SMB_UPDATE_HTTPS_PROXY（默认 trust_env=False），且每跳重定向复验白名单；
+4. 所有其他非公网网段（127/8、10/8、172.16/12、192.168/16、169.254/16、100.64/10、::1）
+   一律硬拦截。
+"""
 
 from __future__ import annotations
 
 import ipaddress
+import os
 import socket
 from urllib.parse import urljoin, urlparse
 
@@ -11,6 +22,21 @@ import httpx
 MAX_MANIFEST_BYTES = 1 * 1024 * 1024  # 1 MiB
 MAX_REDIRECT_HOPS = 3
 DEFAULT_HTTP_TIMEOUT_SECONDS = 12.0
+
+# 硬编码官方更新域名白名单（仅这些域名可享受 TUN Fake-IP 198.18.0.0/15 例外与显式更新代理）
+OFFICIAL_UPDATE_HOSTS: frozenset[str] = frozenset(
+    {
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "releases.githubusercontent.com",
+        "codeload.github.com",
+        "gitee.com",
+    }
+)
+
+_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 
 
 class UnsafeSourceUrlError(ValueError):
@@ -21,8 +47,12 @@ class RemoteFetchError(ValueError):
     """远端 HTTPS 拉取、SSRF DNS 拦截或体积超限异常。"""
 
 
+def is_official_update_host(hostname: str) -> bool:
+    return (hostname or "").strip().lower() in OFFICIAL_UPDATE_HOSTS
+
+
 def validate_https_source_url(raw_url: str, *, allow_empty: bool = False) -> str:
-    """校验更新源 URL：必须为严格 https://，无凭据片段且非内网/回环地址。"""
+    """校验更新源 URL：必须为严格 https://（443 端口）、无凭据片段且非内网/回环地址。"""
     cleaned = (raw_url or "").strip()
     if not cleaned:
         if allow_empty:
@@ -35,6 +65,10 @@ def validate_https_source_url(raw_url: str, *, allow_empty: bool = False) -> str
         raise UnsafeSourceUrlError("更新源与下载地址必须使用 https:// 加密协议")
     if parsed.username or parsed.password:
         raise UnsafeSourceUrlError("更新源地址不得包含用户名或密码")
+    if parsed.port not in (None, 443):
+        raise UnsafeSourceUrlError(
+            f"安全拦截：更新源仅允许标准 HTTPS 443 端口（拒绝端口 {parsed.port}）"
+        )
     host = parsed.hostname.lower()
     if host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".local"):
         raise UnsafeSourceUrlError("安全拦截：更新源禁止指向本机回环或 .local 地址")
@@ -47,6 +81,34 @@ def validate_https_source_url(raw_url: str, *, allow_empty: bool = False) -> str
     return cleaned
 
 
+def _validate_proxy_url(raw_proxy: str) -> str:
+    cleaned = raw_proxy.strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        raise RemoteFetchError(
+            "SMB_UPDATE_HTTPS_PROXY 格式非法（必须为 http:// 或 https:// 代理地址）"
+        )
+    return cleaned
+
+
+def _is_fake_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return isinstance(addr, ipaddress.IPv4Address) and addr in _FAKE_IP_NET
+
+
+def _is_strictly_public(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(addr, ipaddress.IPv4Address) and addr in _CGNAT_NET:
+        return False
+    return bool(
+        addr.is_global
+        and not addr.is_private
+        and not addr.is_loopback
+        and not addr.is_link_local
+        and not addr.is_multicast
+        and not addr.is_unspecified
+        and not addr.is_reserved
+    )
+
+
 def _assert_global_dns(hostname: str, port: int) -> None:
     try:
         infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
@@ -54,12 +116,25 @@ def _assert_global_dns(hostname: str, port: int) -> None:
         raise RemoteFetchError(f"更新源域名解析失败（{hostname}）：{exc}") from None
     if not infos:
         raise RemoteFetchError(f"更新源域名 {hostname} 未解析到可用地址")
+
+    addrs: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
     for info in infos:
         ip_str = str(info[4][0])
-        addr = ipaddress.ip_address(ip_str)
-        if not addr.is_global:
+        addrs.append(ipaddress.ip_address(ip_str))
+
+    # 窄网段例外：仅官方白名单域名且全部解析结果均为 TUN Fake-IP (198.18.0.0/15) 时放行
+    if is_official_update_host(hostname) and all(_is_fake_ip(a) for a in addrs):
+        return
+
+    for addr in addrs:
+        if not _is_strictly_public(addr):
+            if _is_fake_ip(addr):
+                raise RemoteFetchError(
+                    f"安全拦截：非官方域名 {hostname} 解析到代理虚地址（{addr}），已阻断 SSRF。"
+                    "如为官方更新请确认域名或改用官方国内镜像源。"
+                )
             raise RemoteFetchError(
-                f"安全拦截：域名 {hostname} 解析到了非公网地址（{ip_str}），已阻断下载以防 SSRF"
+                f"安全拦截：域名 {hostname} 解析到了非公网地址（{addr}），已阻断下载以防 SSRF"
             )
 
 
@@ -70,29 +145,50 @@ def safe_https_fetch_bytes(
     timeout_seconds: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
     http_client: httpx.Client | None = None,
 ) -> bytes:
-    """安全拉取远端 HTTPS 资源：强制 HTTPS、逐跳 SSRF DNS 检查、严格流式体积上限。"""
+    """安全拉取远端 HTTPS 资源：强制 HTTPS、逐跳 SSRF DNS 检查、窄 Fake-IP 例外与体积上限。"""
     current_url = validate_https_source_url(url)
     owns_client = http_client is None
-    if owns_client:
-        first_parsed = urlparse(current_url)
-        _assert_global_dns(first_parsed.hostname or "", first_parsed.port or 443)
-    client = (
-        http_client
-        if http_client is not None
-        else httpx.Client(
-            timeout=timeout_seconds,
-            follow_redirects=False,
-            verify=True,
-            trust_env=False,
-        )
-    )
+
+    first_parsed = urlparse(current_url)
+    first_host = (first_parsed.hostname or "").lower()
+    raw_proxy = (os.getenv("SMB_UPDATE_HTTPS_PROXY") or "").strip()
+    use_proxy_url: str | None = None
+    if owns_client and raw_proxy:
+        if is_official_update_host(first_host):
+            use_proxy_url = _validate_proxy_url(raw_proxy)
+        else:
+            # 非官方更新源绝不走代理，严格走本地直连 + 公网 DNS 校验
+            use_proxy_url = None
+
+    if owns_client and use_proxy_url is None:
+        _assert_global_dns(first_host, first_parsed.port or 443)
+
+    if http_client is not None:
+        client = http_client
+    else:
+        client_kwargs: dict[str, object] = {
+            "timeout": timeout_seconds,
+            "follow_redirects": False,
+            "verify": True,
+            "trust_env": False,
+        }
+        if use_proxy_url is not None:
+            client_kwargs["proxy"] = use_proxy_url
+        client = httpx.Client(**client_kwargs)  # type: ignore[arg-type]
+
     try:
         for hop in range(MAX_REDIRECT_HOPS + 1):
             parsed = urlparse(current_url)
-            host = parsed.hostname or ""
+            host = (parsed.hostname or "").lower()
             port = parsed.port or 443
-            if owns_client and hop > 0:
-                _assert_global_dns(host, port)
+            if owns_client:
+                if use_proxy_url is not None:
+                    if not is_official_update_host(host):
+                        raise RemoteFetchError(
+                            f"安全拦截：受控更新代理禁止重定向到非官方域名（{host}）"
+                        )
+                elif hop > 0:
+                    _assert_global_dns(host, port)
 
             with client.stream("GET", current_url) as resp:
                 if resp.status_code in {301, 302, 303, 307, 308}:

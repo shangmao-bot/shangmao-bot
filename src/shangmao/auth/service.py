@@ -186,6 +186,27 @@ def has_any_admin(tenant_id: str = "", *, engine: Engine | None = None) -> bool:
         )
 
 
+def detect_sole_data_tenant(*, engine: Engine | None = None) -> tuple[int, str | None]:
+    """服务端静默探测库内非 demo 数据租户数（仅在唯一时返回租户名，零未认证枚举）。"""
+    eng = engine if engine is not None else app_engine()
+    with system_session(engine=eng) as session:
+        row = (
+            session.execute(
+                text(
+                    "SELECT candidate_count, sole_tenant_id"
+                    " FROM fn_setup_detect_sole_data_tenant()"
+                )
+            )
+            .mappings()
+            .first()
+        )
+    if row is None:
+        return 0, None
+    count = int(row["candidate_count"] or 0)
+    sole = str(row["sole_tenant_id"]).strip() if row["sole_tenant_id"] else None
+    return count, (sole if count == 1 else None)
+
+
 def bootstrap_initial_admin(
     *,
     tenant_id: str,

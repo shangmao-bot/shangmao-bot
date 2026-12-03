@@ -2,6 +2,14 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 约定记录「啄客AI」（原经销商AI参谋 / 商贸Bot）公开版的重要变更。
 
+## [1.1.2] - 2026-12-03（WorkBuddy 零起步一键装机闭环 + 后台定时调度接通 + Claude 安全审计全量加固）
+
+### 零起步自装与安全闭环
+- **实例运行时安全配置持久化（`smb setup-security` + `runtime.env`）**：新增严格白名单实例运行时加载器（仅读受信任实例目录 `0600` 文件，拒绝仓库目录与符号链接），支持幂等生成随机强数据库口令与 32 字节电子回单签名密钥、原子落盘与 `ALTER ROLE` 连通性验证/失败自动回滚；重开终端或重启电脑后 `smb serve` / `smb doctor` / `smb db upgrade` / `smb mcp-serve` 自动恢复全部运行参数；未配置签名密钥时 `/api/workbench/detail-link` 明确返回 HTTP 503 且不泄露内部环境变量名。
+- **企微 / 飞书 / 钉钉早晚报后台定时调度器正式接通**：将 APScheduler 接入 FastAPI `lifespan`（默认关闭，仅非演示/非测试 `smb serve` 显式启动），通过 PostgreSQL 会话级咨询锁（`pg_try_advisory_lock`）保证多进程防重发，新增 `SECURITY DEFINER` 活跃租户发现函数与同日推送幂等索引（迁移 `0023_v21_sched`），补齐 `GET /api/admin/scheduler/status` 观测接口与 Windows `tzdata` 依赖，并移除推送卡片中的 `127.0.0.1` 失效链接回退。
+- **首装 `/setup` 局域网防抢注与零枚举加固**：`POST /api/auth/setup` 强制校验底层 TCP 对端必须为本机回环地址（不信任伪造 `X-Forwarded-For`），彻底拦截 `--lan` 模式下同局域网抢注管理员；`/api/auth/status` 严格锁定仅返回 `needs_setup` 与 `demo_enabled`；首次打开 `/cockpit` 自动跳转 `/setup`，且当库内存在唯一真实业务账套时填 `default` 自动对齐至该真实账套。
+- **零依赖前置环境体检、公开版 AI 入口与热更新加固**：新增 `scripts/preflight.sh`（macOS/Linux）与 `scripts/preflight.ps1`（Windows PowerShell）只读体检脚本；公开仓库内置面向外部 AI 助手的 `AGENTS.md` / `CLAUDE.md`；WorkBuddy MCP 接入片段升级为 `uv run --directory ... smb mcp-serve --transport stdio` + `SHANGMAO_HOME`（零数据库口令）；热更新支持官方更新域名代理 TUN Fake-IP 窄例外与 `SMB_UPDATE_HTTPS_PROXY` 显式受控代理、升级前 `0600` 流式备份自动兜底容器内 `pg_dump`，以及 `docker-compose.yml` 可配置项目名（默认保持 `shangmao-bot` 向后兼容）。
+
 ## [1.1.1] - 2026-12-03（手机竖屏驾驶舱 `/m` 全面升级 UI 2.0：毛玻璃轻顶栏 + 深色建筑风晨报卡 + 浅/深双主题 + 全单色矢量图标）
 
 ### 移动端视觉与交互全面拉齐桌面 UI 2.0

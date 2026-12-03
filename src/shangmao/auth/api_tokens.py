@@ -10,8 +10,10 @@
 from __future__ import annotations
 
 import json
+import shutil
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import Engine, text
@@ -246,20 +248,61 @@ def revoke_user_api_tokens(
     return int(cnt or 0)
 
 
+def _default_repo_dir() -> Path | None:
+    candidate = Path(__file__).resolve().parents[3]
+    if (candidate / "pyproject.toml").is_file() and (candidate / "src" / "shangmao").is_dir():
+        return candidate
+    return None
+
+
 def build_workbuddy_mcp_snippets(
     *,
     token_placeholder: str = "<在此粘贴你的只读密钥>",
     http_base_url: str = "http://127.0.0.1:8100",
+    repo_dir: Path | None = None,
+    instance_dir: Path | None = None,
+    uv_bin: str | None = None,
+    include_local_paths: bool = False,
 ) -> dict[str, str]:
-    """生成可直接粘贴进 WorkBuddy / Claude Desktop / Cursor 的标准 MCP 配置片段。"""
+    """生成可直接粘贴进 WorkBuddy / Claude Desktop / Cursor 的标准 MCP 配置片段。
+
+    安全与可用性约束：
+    - 绝不写入任何数据库密码或连接串（运行时由 `smb mcp-serve` 自动加载 runtime.env）；
+    - 使用 `uv run --directory <项目路径> smb mcp-serve --transport stdio`，
+      避免 `.venv/bin/smb` 不在全局 PATH 报错；
+    - 仅 `include_local_paths=True`（boss/admin）时填入真实路径，防向普通成员暴露主机名。
+    """
     clean_base = (http_base_url or "http://127.0.0.1:8100").rstrip("/")
     mcp_endpoint = clean_base if clean_base.endswith("/mcp") else f"{clean_base}/mcp"
+
+    resolved_uv = (uv_bin or shutil.which("uv") or "uv").strip()
+    env_map: dict[str, str] = {"SMB_API_TOKEN": token_placeholder}
+    if include_local_paths:
+        effective_repo = repo_dir if repo_dir is not None else _default_repo_dir()
+        repo_arg = (
+            str(effective_repo.resolve())
+            if effective_repo is not None
+            else "<你的啄客AI项目路径>"
+        )
+        if instance_dir is not None:
+            env_map["SHANGMAO_HOME"] = str(instance_dir.expanduser().resolve())
+    else:
+        repo_arg = "<你的啄客AI项目路径>"
+
     stdio_cfg = {
         "mcpServers": {
             "shangmao-bot": {
-                "command": "smb",
-                "args": ["mcp-serve", "--transport", "stdio"],
-                "env": {"SMB_API_TOKEN": token_placeholder},
+                "command": resolved_uv if include_local_paths else "uv",
+                "args": [
+                    "run",
+                    "--directory",
+                    repo_arg,
+                    "smb",
+                    "mcp-serve",
+                    "--transport",
+                    "stdio",
+                ],
+                "env": env_map,
             }
         }
     }

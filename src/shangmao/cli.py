@@ -16,12 +16,38 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 
+def _requirement_applies(requirement: str) -> tuple[str, bool]:
+    """解析 PEP 508 依赖串，忽略可选 extra 与不匹配当前平台的条件依赖（如 win32 的 tzdata）。"""
+    try:
+        from packaging.requirements import Requirement
+
+        req = Requirement(requirement)
+        if req.marker is not None and not req.marker.evaluate():
+            return req.name, False
+        return req.name, True
+    except Exception:
+        name = re.split(r"[<>=!~; \[\]]", requirement, maxsplit=1)[0]
+        if ";" in requirement:
+            marker = requirement.split(";", 1)[1].strip()
+            if "extra ==" in marker:
+                return name, False
+            m_eq = re.search(r"sys_platform\s*==\s*['\"]([^'\"]+)['\"]", marker)
+            if m_eq and sys.platform != m_eq.group(1):
+                return name, False
+            m_ne = re.search(r"sys_platform\s*!=\s*['\"]([^'\"]+)['\"]", marker)
+            if m_ne and sys.platform == m_ne.group(1):
+                return name, False
+        return name, True
+
+
 def doctor(config: Path | None = None) -> int:
     checks: list[tuple[str, bool, str]] = []
     checks.append(("Python ≥3.11", sys.version_info >= (3, 11), "python3.11 -m venv .venv"))
     missing = []
     for requirement in distribution("shangmao-bot").requires or []:
-        name = re.split(r"[<>=!~; \[\]]", requirement, maxsplit=1)[0]
+        name, applies = _requirement_applies(requirement)
+        if not applies:
+            continue
         try:
             distribution(name)
         except PackageNotFoundError:
@@ -1820,6 +1846,7 @@ def main() -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     for name in (
         "init",
+        "setup-security",
         "db",
         "doctor",
         "seed-demo",
@@ -1835,6 +1862,28 @@ def main() -> int:
     ):
         command = sub.add_parser(name)
         command.add_argument("--config-dir", type=Path, default=argparse.SUPPRESS)
+        if name == "setup-security":
+            command.add_argument("--pg-host", default=None, help="数据库主机（默认 127.0.0.1）")
+            command.add_argument(
+                "--pg-port", type=int, default=None, help="数据库端口（默认 5433）"
+            )
+            command.add_argument("--db-name", default=None, help="数据库名（默认 shangmao）")
+            command.add_argument(
+                "--compose-project",
+                default=None,
+                help="Docker Compose 项目名（默认沿用已有或 shangmao-bot）",
+            )
+            command.add_argument(
+                "--rotate",
+                action="store_true",
+                help="强制轮换已有强口令与签名密钥（默认幂等保留已有强凭据）",
+            )
+            command.add_argument(
+                "--skip-db-alter",
+                action="store_true",
+                help="仅生成/更新 0600 实例 runtime.env，不连接数据库执行 ALTER ROLE",
+            )
+            command.add_argument("--json", action="store_true")
         if name == "init":
             command.add_argument(
                 "--migrate",
@@ -2223,6 +2272,49 @@ def main() -> int:
             command.add_argument("--web-base-url", default="http://127.0.0.1:8000")
 
     args = parser.parse_args()
+    if args.command == "setup-security":
+        from shangmao.instance_env import RuntimeEnvError, setup_instance_security
+
+        try:
+            sec_res = setup_instance_security(
+                explicit_config_dir=args.config_dir,
+                pg_host=args.pg_host,
+                pg_port=args.pg_port,
+                db_name=args.db_name,
+                compose_project=args.compose_project,
+                rotate=bool(args.rotate),
+                alter_db_roles=not bool(args.skip_db_alter),
+            )
+        except RuntimeEnvError as exc:
+            parser.exit(2, f"安全初始化失败：{exc}\n")
+        if args.json:
+            print(json.dumps(sec_res.to_public_dict(), ensure_ascii=False, indent=2))
+        else:
+            print(f"PASS  实例安全配置已原子落盘（0600）：{sec_res.runtime_env_path}")
+            print(
+                f"      PG={sec_res.pg_host}:{sec_res.pg_port}/{sec_res.db_name}"
+                f"  compose={sec_res.compose_project}"
+                f"  db_roles_altered={sec_res.db_roles_altered}"
+            )
+            print(
+                f"      指纹：app={sec_res.app_password_fingerprint}"
+                f"  super={sec_res.super_password_fingerprint}"
+                f"  link_secret={sec_res.link_secret_fingerprint}"
+            )
+        return 0
+
+    from shangmao.instance_env import (
+        RuntimeEnvError,
+        load_instance_runtime_env,
+        should_autoload_runtime_env,
+    )
+
+    if should_autoload_runtime_env():
+        try:
+            load_instance_runtime_env(explicit_config_dir=args.config_dir)
+        except RuntimeEnvError as exc:
+            parser.exit(2, f"加载实例运行时配置失败：{exc}\n")
+
     if args.command == "doctor":
         return doctor(args.config_dir)
     if args.command == "db":
@@ -2554,11 +2646,26 @@ def main() -> int:
             import secrets
 
             os.environ["SMB_LINK_SECRET"] = secrets.token_urlsafe(32)
+        if not demo_enabled and is_loopback_host(effective_host) and not os.getenv(
+            settings.link_secret_env
+        ):
+            print(
+                "提示：当前未配置电子回单签名密钥，点开订单回单将返回 503；"
+                "建议先在本机运行 `uv run smb setup-security` 完成持久安全初始化。",
+                file=sys.stderr,
+                flush=True,
+            )
+        scheduler_flag = (
+            not demo_enabled
+            and settings.environment != "test"
+            and os.getenv("SMB_SCHEDULER", "").strip().lower() not in {"0", "off", "false"}
+        )
         uvicorn.run(
             create_app(
                 config_dir=folder,
                 local_identity=identity,
                 allowed_hosts=allowed_hosts,
+                enable_scheduler=scheduler_flag,
             ),
             host=effective_host,
             port=args.port,

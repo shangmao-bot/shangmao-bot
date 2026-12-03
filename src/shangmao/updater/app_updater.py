@@ -10,7 +10,9 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import hmac
+import importlib.util
 import json
 import os
 import shutil
@@ -30,7 +32,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.engine import make_url
 
 import shangmao
-from shangmao.config import Settings
+from shangmao.config import Settings, config_directory, template_dir
 from shangmao.updater.http_fetch import (
     MAX_MANIFEST_BYTES,
     RemoteFetchError,
@@ -299,12 +301,111 @@ CommandRunner = Callable[..., subprocess.CompletedProcess[bytes]]
 
 
 def default_backup_dir(config_dir: Path | None = None) -> Path:
-    if config_dir is not None:
-        return config_dir / "backups"
-    env_home = (os.getenv("SHANGMAO_HOME") or "").strip()
-    if env_home:
-        return Path(env_home).expanduser() / "backups"
+    resolved = config_directory(config_dir)
+    if resolved != template_dir():
+        return resolved / "backups"
     return Path.home() / ".shangmao" / "backups"
+
+
+def _repo_compose_file() -> Path | None:
+    candidate = Path(__file__).resolve().parents[3] / "docker-compose.yml"
+    return candidate if candidate.is_file() else None
+
+
+def _compose_pg_dump_cmd(
+    *,
+    db_user: str,
+    db_name: str,
+    compose_project: str,
+    compose_file: Path | None,
+) -> tuple[list[str], str]:
+    base_cmd = ["docker", "compose"]
+    if compose_file is not None:
+        base_cmd.extend(["-f", str(compose_file)])
+    base_cmd.extend(["-p", compose_project])
+    dump_cmd = [
+        *base_cmd,
+        "exec",
+        "-T",
+        "pg",
+        "pg_dump",
+        "-U",
+        db_user,
+        "-d",
+        db_name,
+        "--format=custom",
+    ]
+    restore_prefix = " ".join(base_cmd)
+    restore_cmd = (
+        f"{restore_prefix} exec -T pg pg_restore -U {db_user} -d {db_name} --clean --if-exists"
+    )
+    return dump_cmd, restore_cmd
+
+
+def _write_backup_0600_bytes(out_file: Path, data: bytes) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(out_file), flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except BaseException:
+        with contextlib.suppress(OSError):
+            out_file.unlink()
+        raise
+
+
+def _stream_cmd_to_0600_file(
+    cmd: list[str],
+    out_file: Path,
+    *,
+    env: dict[str, str],
+) -> tuple[int, int, str, str]:
+    """将 pg_dump 输出流式直写 0600 文件，避免大库整库读入内存导致 OOM。"""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(out_file), flags, 0o600)
+    hasher = hashlib.sha256()
+    size_bytes = 0
+    stderr_chunks: list[bytes] = []
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+            assert proc.stdout is not None and proc.stderr is not None
+            while True:
+                chunk = proc.stdout.read(65536)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                hasher.update(chunk)
+                size_bytes += len(chunk)
+            stderr_chunks.append(proc.stderr.read())
+            rc = proc.wait()
+            fh.flush()
+            os.fsync(fh.fileno())
+    except BaseException:
+        with contextlib.suppress(OSError):
+            out_file.unlink()
+        raise
+    stderr_txt = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
+    if rc != 0 or size_bytes == 0:
+        with contextlib.suppress(OSError):
+            out_file.unlink()
+    return rc, size_bytes, hasher.hexdigest(), stderr_txt
+
+
+def _is_pg_dump_version_mismatch(stderr_txt: str) -> bool:
+    low = (stderr_txt or "").lower()
+    return "server version mismatch" in low or "version mismatch" in low or "版本不匹配" in low
 
 
 def backup_database_with_pg_dump(
@@ -312,8 +413,9 @@ def backup_database_with_pg_dump(
     *,
     settings: Settings | None = None,
     runner: CommandRunner | None = None,
+    compose_project: str | None = None,
 ) -> DatabaseBackupResult:
-    """升级前强制执行 pg_dump 数据库备份（不打印密码、文件权限 0600）。"""
+    """升级前强制执行 pg_dump 数据库备份（不打印密码、0600 独占创建、版本不匹配自动回退容器）。"""
     cfg = settings if settings is not None else Settings()
     url = make_url(cfg.migration_database_url)
     db_name = url.database or "shangmao"
@@ -321,17 +423,32 @@ def backup_database_with_pg_dump(
     db_host = url.host or "127.0.0.1"
     db_port = str(url.port or 5433)
     db_password = url.password or ""
+    eff_compose = (
+        compose_project
+        or os.getenv("SMB_COMPOSE_PROJECT")
+        or os.getenv("COMPOSE_PROJECT_NAME")
+        or "shangmao-bot"
+    ).strip()
+    compose_file = _repo_compose_file()
 
     backup_dir.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        with contextlib.suppress(OSError):
+            os.chmod(backup_dir, 0o700)
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_file = backup_dir / f"shangmao_{db_name}_{ts}.dump"
-    run_cmd: CommandRunner = runner if runner is not None else subprocess.run
 
     env = dict(os.environ)
     if db_password:
         env["PGPASSWORD"] = db_password
 
     pg_dump_bin = shutil.which("pg_dump")
+    compose_cmd, compose_restore_base = _compose_pg_dump_cmd(
+        db_user=db_user,
+        db_name=db_name,
+        compose_project=eff_compose,
+        compose_file=compose_file,
+    )
     if pg_dump_bin:
         method = "pg_dump"
         cmd = [
@@ -352,39 +469,52 @@ def backup_database_with_pg_dump(
         )
     else:
         method = "docker_compose_pg_dump"
-        cmd = [
-            "docker",
-            "compose",
-            "exec",
-            "-T",
-            "pg",
-            "pg_dump",
-            "-U",
-            db_user,
-            "-d",
-            db_name,
-            "--format=custom",
-        ]
-        restore_cmd = (
-            f"docker compose exec -T pg pg_restore -U {db_user} -d {db_name} "
-            f"--clean --if-exists < {out_file}"
+        cmd = compose_cmd
+        restore_cmd = f"{compose_restore_base} < {out_file}"
+
+    if runner is not None:
+        proc = runner(cmd, capture_output=True, env=env, check=False)
+        stderr_txt = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+        if (
+            proc.returncode != 0
+            and method == "pg_dump"
+            and _is_pg_dump_version_mismatch(stderr_txt)
+        ):
+            method = "docker_compose_pg_dump"
+            cmd = compose_cmd
+            restore_cmd = f"{compose_restore_base} < {out_file}"
+            proc = runner(cmd, capture_output=True, env=env, check=False)
+            stderr_txt = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+        if proc.returncode != 0 or not proc.stdout:
+            err_msg = stderr_txt or "空输出"
+            raise AppUpdateError(
+                f"升级前数据库备份失败（{method} 退出码 {proc.returncode}）：{err_msg}。"
+                "已中止升级，未改动当前程序与数据库。"
+            )
+        _write_backup_0600_bytes(out_file, proc.stdout)
+        return DatabaseBackupResult(
+            backup_path=out_file,
+            size_bytes=len(proc.stdout),
+            sha256=sha256_hex(proc.stdout),
+            method=method,
+            restore_command=restore_cmd,
         )
 
-    proc = run_cmd(cmd, capture_output=True, env=env, check=False)
-    if proc.returncode != 0 or not proc.stdout:
-        stderr_txt = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+    rc, size_bytes, digest, stderr_txt = _stream_cmd_to_0600_file(cmd, out_file, env=env)
+    if rc != 0 and method == "pg_dump" and _is_pg_dump_version_mismatch(stderr_txt):
+        method = "docker_compose_pg_dump"
+        cmd = compose_cmd
+        restore_cmd = f"{compose_restore_base} < {out_file}"
+        rc, size_bytes, digest, stderr_txt = _stream_cmd_to_0600_file(cmd, out_file, env=env)
+    if rc != 0 or size_bytes == 0:
         raise AppUpdateError(
-            f"升级前数据库备份失败（{method} 退出码 {proc.returncode}）：{stderr_txt or '空输出'}。"
+            f"升级前数据库备份失败（{method} 退出码 {rc}）：{stderr_txt or '空输出'}。"
             "已中止升级，未改动当前程序与数据库。"
         )
-
-    out_file.write_bytes(proc.stdout)
-    with contextlib.suppress(OSError):
-        os.chmod(out_file, 0o600)
     return DatabaseBackupResult(
         backup_path=out_file,
-        size_bytes=len(proc.stdout),
-        sha256=sha256_hex(proc.stdout),
+        size_bytes=size_bytes,
+        sha256=digest,
         method=method,
         restore_command=restore_cmd,
     )
@@ -496,16 +626,57 @@ def apply_app_update(
     ]
     run_cmd: CommandRunner = runner if runner is not None else subprocess.run
 
+    def _resolve_wheel_install_cmd(wheel_path: Path) -> list[str] | None:
+        if importlib.util.find_spec("pip") is not None:
+            return [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "--upgrade",
+                "--no-deps",
+                str(wheel_path),
+            ]
+        uv_bin = shutil.which("uv")
+        if uv_bin:
+            return [
+                uv_bin,
+                "pip",
+                "install",
+                "--python",
+                sys.executable,
+                "--upgrade",
+                "--no-deps",
+                str(wheel_path),
+            ]
+        return None
+
     with tempfile.TemporaryDirectory(prefix="smb_upgrade_") as tmp_dir:
         wheel_name = f"shangmao_bot-{check_res.latest_version}-py3-none-any.whl"
         wheel_path = Path(tmp_dir) / wheel_name
         wheel_path.write_bytes(wheel_bytes)
 
+        install_cmd = _resolve_wheel_install_cmd(wheel_path)
+        if install_cmd is None:
+            err_msg = (
+                "当前虚拟环境缺少 pip 且未找到 uv，无法安装升级包（未执行数据库迁移）。"
+                "请先安装 uv 或改用 git checkout + uv sync 方式升级。"
+            )
+            steps.append({"step": "install_wheel", "ok": False, "detail": err_msg})
+            return AppUpgradeReport(
+                ok=False,
+                dry_run=False,
+                from_version=check_res.current_version,
+                target_version=check_res.latest_version,
+                status="failed",
+                backup=backup_res,
+                steps=steps,
+                rollback_hints=rollback_hints,
+                error=err_msg,
+            )
+
         plan_cmds: list[tuple[str, list[str]]] = [
-            (
-                "install_wheel",
-                [sys.executable, "-m", "pip", "install", "--upgrade", "--no-deps", str(wheel_path)],
-            ),
+            ("install_wheel", install_cmd),
         ]
         if check_res.requires_migration:
             plan_cmds.append(
@@ -513,8 +684,14 @@ def apply_app_update(
             )
         plan_cmds.append(("doctor_check", [sys.executable, "-m", "shangmao.cli", "doctor"]))
 
+        repo_cwd = _repo_compose_file()
+        run_cwd = str(repo_cwd.parent) if (repo_cwd is not None and runner is None) else None
+
         for step_name, cmd in plan_cmds:
-            proc = run_cmd(cmd, capture_output=True, check=False)
+            kwargs: dict[str, Any] = {"capture_output": True, "check": False}
+            if run_cwd is not None and step_name == "alembic_upgrade":
+                kwargs["cwd"] = run_cwd
+            proc = run_cmd(cmd, **kwargs)
             if proc.returncode != 0:
                 err_out = (
                     (proc.stderr or b"").decode("utf-8", errors="replace").strip()

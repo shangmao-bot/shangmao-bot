@@ -17,6 +17,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import os
 import re
 import socket
 import time
@@ -294,9 +295,9 @@ def build_group_brief(
     from shangmao.api.cockpit_auth import ViewerContext
     from shangmao.api.cockpit_queries import query_overview, resolve_filters
 
-    base = (cockpit_base_url or "http://127.0.0.1:8000").rstrip("/")
-    pc_url = f"{base}/cockpit"
-    mobile_url = f"{base}/m"
+    base = (cockpit_base_url or os.getenv("SMB_PUBLIC_BASE_URL") or "").strip().rstrip("/")
+    pc_url = f"{base}/cockpit" if base else ""
+    mobile_url = f"{base}/m" if base else ""
 
     kind_label = {"morning": "早报", "evening": "晚报", "test": "测试日报"}[report_kind]
     aud_tag = "经营管理" if audience_level == "executive" else "业务动销"
@@ -451,17 +452,47 @@ def render_webhook_payload(
     ts_sec = int(time.time() if now_ts is None else now_ts)
     bullets_md = "\n".join(f"- {line}" for line in brief.highlights)
 
+    has_links = bool(brief.pc_url.strip() and brief.mobile_url.strip())
+
     if channel == "wecom_webhook":
-        md = (
-            f"### {brief.title}\n"
-            f"{bullets_md}\n\n"
-            f"> {brief.footnote}\n"
-            f"[打开电脑驾驶舱]({brief.pc_url}) ｜ [打开手机版看板]({brief.mobile_url})"
+        link_suffix = (
+            f"\n[打开电脑驾驶舱]({brief.pc_url}) ｜ [打开手机版看板]({brief.mobile_url})"
+            if has_links
+            else ""
         )
+        md = f"### {brief.title}\n{bullets_md}\n\n> {brief.footnote}{link_suffix}"
         return {"msgtype": "markdown", "markdown": {"content": md}}, {}
 
     if channel == "feishu_webhook":
         header_tpl = "blue" if brief.audience_level == "executive" else "turquoise"
+        elements: list[dict[str, Any]] = [
+            {"tag": "markdown", "content": bullets_md},
+            {"tag": "hr"},
+            {
+                "tag": "note",
+                "elements": [{"tag": "plain_text", "content": brief.footnote}],
+            },
+        ]
+        if has_links:
+            elements.append(
+                {
+                    "tag": "action",
+                    "actions": [
+                        {
+                            "tag": "button",
+                            "text": {"tag": "plain_text", "content": "打开手机版看板"},
+                            "type": "primary",
+                            "url": brief.mobile_url,
+                        },
+                        {
+                            "tag": "button",
+                            "text": {"tag": "plain_text", "content": "打开电脑驾驶舱"},
+                            "type": "default",
+                            "url": brief.pc_url,
+                        },
+                    ],
+                }
+            )
         body: dict[str, Any] = {
             "msg_type": "interactive",
             "card": {
@@ -470,31 +501,7 @@ def render_webhook_payload(
                     "title": {"tag": "plain_text", "content": brief.title},
                     "template": header_tpl,
                 },
-                "elements": [
-                    {"tag": "markdown", "content": bullets_md},
-                    {"tag": "hr"},
-                    {
-                        "tag": "note",
-                        "elements": [{"tag": "plain_text", "content": brief.footnote}],
-                    },
-                    {
-                        "tag": "action",
-                        "actions": [
-                            {
-                                "tag": "button",
-                                "text": {"tag": "plain_text", "content": "打开手机版看板"},
-                                "type": "primary",
-                                "url": brief.mobile_url,
-                            },
-                            {
-                                "tag": "button",
-                                "text": {"tag": "plain_text", "content": "打开电脑驾驶舱"},
-                                "type": "default",
-                                "url": brief.pc_url,
-                            },
-                        ],
-                    },
-                ],
+                "elements": elements,
             },
         }
         if sign_secret.strip():
@@ -504,18 +511,24 @@ def render_webhook_payload(
 
     if channel == "dingtalk_webhook":
         md = f"### {brief.title}\n\n{bullets_md}\n\n> {brief.footnote}"
-        dt_body: dict[str, Any] = {
-            "msgtype": "actionCard",
-            "actionCard": {
-                "title": brief.title,
-                "text": md,
-                "btnOrientation": "1",
-                "btns": [
-                    {"title": "📱 手机版看板", "actionURL": brief.mobile_url},
-                    {"title": "🏛 电脑驾驶舱", "actionURL": brief.pc_url},
-                ],
-            },
-        }
+        if has_links:
+            dt_body: dict[str, Any] = {
+                "msgtype": "actionCard",
+                "actionCard": {
+                    "title": brief.title,
+                    "text": md,
+                    "btnOrientation": "1",
+                    "btns": [
+                        {"title": "📱 手机版看板", "actionURL": brief.mobile_url},
+                        {"title": "🏛 电脑驾驶舱", "actionURL": brief.pc_url},
+                    ],
+                },
+            }
+        else:
+            dt_body = {
+                "msgtype": "markdown",
+                "markdown": {"title": brief.title, "text": md},
+            }
         q_params: dict[str, str] = {}
         if sign_secret.strip():
             ts_ms = int((time.time() if now_ts is None else now_ts) * 1000)

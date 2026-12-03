@@ -18,14 +18,18 @@ MIN_LINK_SECRET_BYTES = 32
 _HEX_CHARS = frozenset("0123456789abcdef")
 
 
+class LinkSecretNotConfiguredError(RuntimeError):
+    """电子回单签名密钥缺失或强度不足（Fail-Closed）。"""
+
+
 def _secret() -> bytes:
     name = os.environ.get("SMB_LINK_SECRET_ENV", "SMB_LINK_SECRET")
     value = os.environ.get(name)
     if not value:
-        raise RuntimeError(f"签名密钥环境变量 {name} 未配置")
+        raise LinkSecretNotConfiguredError(f"签名密钥环境变量 {name} 未配置")
     raw = value.encode("utf-8")
     if len(raw) < MIN_LINK_SECRET_BYTES:
-        raise RuntimeError(
+        raise LinkSecretNotConfiguredError(
             f"签名密钥 {name} 长度不足（当前 {len(raw)} 字节，"
             f"至少需要 {MIN_LINK_SECRET_BYTES} 字节）"
         )

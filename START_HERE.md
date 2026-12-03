@@ -43,19 +43,24 @@ psql -d <你的库名> -f deploy/pg-init/10_roles.sql
 SMB_DB_HOST=127.0.0.1 SMB_DB_PORT=<端口> SMB_DB_NAME=<库名> uv run smb db upgrade
 ```
 
-### 路径 C：初始化实例、启动工作台并开箱建号（V2.1 多账号 + 局域网/外网扫码）
+### 路径 C：一键安全初始化、启动工作台并开箱建号（V2.1 多账号 + 局域网/外网扫码 + 定时群推送）
 
 ```sh
+# 0) 首次装机推荐先跑零依赖只读环境体检：
+#    macOS/Linux: bash scripts/preflight.sh
+#    Windows:     powershell -ExecutionPolicy Bypass -File scripts/preflight.ps1
 export SHANGMAO_HOME="$HOME/.shangmao"
 uv run smb init
-uv run smb seed-demo
+# 一键生成高强度随机数据库口令 + SMB_LINK_SECRET，同步执行 ALTER ROLE 并以 0600 落盘至 $SHANGMAO_HOME/runtime.env：
+uv run smb setup-security
 uv run smb doctor
-# 1) 快速体验只读演示数据（默认仅本机回环访问）：
+
+# 1) 快速体验只读演示数据（默认仅本机回环访问，不触发群早晚报推送）：
+uv run smb seed-demo
 SMB_DEMO_MODE=1 uv run smb serve --port 8000
 
-# 2) 企业正式单机/局域网运行（请先设置强口令与 >=32 字节 SMB_LINK_SECRET）：
-# SMB_LINK_SECRET="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')" \
-#   uv run smb serve --lan --port 8000
+# 2) 企业正式单机/局域网运行（自动读取 $SHANGMAO_HOME/runtime.env，自动挂载群早晚报定时调度器）：
+uv run smb serve --lan --port 8000
 ```
 
 在浏览器可按需打开全套零外链本地工作台（已打通统一顶栏导航，登录后电脑默认直达 `/cockpit`、手机自动进 `/m`，手机直接访问 `/` 亦自动跳转 `/m`，未初始化时可从 `/setup` 建号）：

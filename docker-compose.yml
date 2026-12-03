@@ -1,7 +1,7 @@
 # 本地与单机自装数据库：PostgreSQL 16 + pgvector。
 # 默认仅绑定 127.0.0.1:5433，可通过 SMB_PG_PORT / SMB_DB_NAME / SMB_PG_*_PASSWORD 覆盖。
 # 默认口令仅用于本机开发容器，不是任何生产凭据；生产与局域网部署请务必通过环境变量覆盖。
-name: shangmao-bot
+name: ${SMB_COMPOSE_PROJECT:-shangmao-bot}
 
 services:
   pg:

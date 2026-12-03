@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import calendar
 import hashlib
+import os
 import re
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date, timedelta
@@ -105,25 +106,31 @@ def create_scheduler(
     - im_morning_webhooks / im_evening_webhooks：群机器人早晚报定时推送（V21-WO-11）。
     """
     scheduler = BackgroundScheduler(timezone="Asia/Shanghai")
+    cron_opts: dict[str, Any] = {
+        "replace_existing": True,
+        "misfire_grace_time": 900,
+        "coalesce": True,
+        "max_instances": 1,
+    }
     if evening_fallback is not None:
         scheduler.add_job(
             evening_fallback, "cron", hour=evening_hour, minute=17,
-            id="evening_fallback", replace_existing=True,
+            id="evening_fallback", **cron_opts,
         )
     if v2_patrol is not None:
         scheduler.add_job(
             v2_patrol, "cron", hour=v2_patrol_hour, minute=V2_PATROL_MINUTE,
-            id=V2_PATROL_JOB_ID, replace_existing=True,
+            id=V2_PATROL_JOB_ID, **cron_opts,
         )
     if v2_weekly_brief is not None:
         scheduler.add_job(
             v2_weekly_brief, "cron", day_of_week="mon", hour=8, minute=30,
-            id=V2_WEEKLY_BRIEF_JOB_ID, replace_existing=True,
+            id=V2_WEEKLY_BRIEF_JOB_ID, **cron_opts,
         )
     if v2_monthly_review is not None:
         scheduler.add_job(
             v2_monthly_review, "cron", day=1, hour=9, minute=0,
-            id=V2_MONTHLY_REVIEW_JOB_ID, replace_existing=True,
+            id=V2_MONTHLY_REVIEW_JOB_ID, **cron_opts,
         )
     if im_morning_webhooks is not None:
         scheduler.add_job(
@@ -132,7 +139,7 @@ def create_scheduler(
             hour=im_morning_hour,
             minute=im_morning_minute,
             id=IM_MORNING_WEBHOOKS_JOB_ID,
-            replace_existing=True,
+            **cron_opts,
         )
     if im_evening_webhooks is not None:
         scheduler.add_job(
@@ -141,7 +148,7 @@ def create_scheduler(
             hour=im_evening_hour,
             minute=im_evening_minute,
             id=IM_EVENING_WEBHOOKS_JOB_ID,
-            replace_existing=True,
+            **cron_opts,
         )
     return scheduler
 
@@ -603,13 +610,13 @@ def run_im_webhook_briefs_cycle(
     report_date: date,
     actor_user_id: str = "scheduler",
     triggered_by: str = "scheduler",
-    default_cockpit_base_url: str = "http://127.0.0.1:8000",
+    default_cockpit_base_url: str = "",
     engine: Engine | None = None,
     http_client: Any | None = None,
     max_retries: int = 3,
     backoff_seconds: float = 0.5,
 ) -> dict[str, Any]:
-    """定时执行租户全部已启用的企微/飞书/钉钉群机器人早晚报推送（V21-WO-11）。"""
+    """定时执行租户全部已启用的企微/飞书/钉钉群机器人早晚报推送（V21-WO-11，含同日幂等防重推）。"""
     from shangmao.im.webhooks import (
         ReportKind,
         build_group_brief,
@@ -621,14 +628,40 @@ def run_im_webhook_briefs_cycle(
         raise ValueError(f"report_kind 仅支持 morning / evening / test，收到 {report_kind!r}")
     rk: ReportKind = report_kind  # type: ignore[assignment]
     eng = engine if engine is not None else app_engine()
+    fallback_base_url = (
+        default_cockpit_base_url or os.getenv("SMB_PUBLIC_BASE_URL") or ""
+    ).strip()
 
-    # 1. 只读事务读取启用中的匹配订阅并构建对应分组早晚报
+    # 1. 只读事务读取启用中的匹配订阅、检查同日幂等并构建对应分组早晚报
     jobs_to_send: list[tuple[Any, Any]] = []
+    skipped_idempotent = 0
     with rls_session(tenant, actor_user_id, "admin", engine=eng, read_only=True) as ro_s:
         subs = list_webhook_subscriptions(ro_s, tenant_id=tenant, only_enabled=True)
         for sub in subs:
             if rk != "test" and sub.schedule_kind not in {rk, "both"}:
                 continue
+            if triggered_by == "scheduler" and rk in {"morning", "evening"}:
+                already_sent = ro_s.scalar(
+                    text(
+                        "SELECT 1 FROM im_webhook_delivery_logs"
+                        " WHERE tenant_id = :t"
+                        "   AND subscription_id = :sid"
+                        "   AND report_kind = :rk"
+                        "   AND report_date = :rd"
+                        "   AND status = 'sent'"
+                        "   AND triggered_by = 'scheduler'"
+                        " LIMIT 1"
+                    ),
+                    {
+                        "t": tenant,
+                        "sid": sub.subscription_id,
+                        "rk": rk,
+                        "rd": report_date,
+                    },
+                )
+                if already_sent:
+                    skipped_idempotent += 1
+                    continue
             brief = build_group_brief(
                 ro_s,
                 tenant_id=tenant,
@@ -636,7 +669,7 @@ def run_im_webhook_briefs_cycle(
                 report_kind=rk,
                 report_date=report_date,
                 audience_level=sub.audience_level,
-                cockpit_base_url=sub.cockpit_base_url or default_cockpit_base_url,
+                cockpit_base_url=sub.cockpit_base_url or fallback_base_url,
             )
             jobs_to_send.append((sub, brief))
 
@@ -660,11 +693,12 @@ def run_im_webhook_briefs_cycle(
         "tenant_id": tenant,
         "report_kind": rk,
         "report_date": report_date.isoformat(),
-        "total_matched": len(jobs_to_send),
+        "total_matched": len(jobs_to_send) + skipped_idempotent,
         "sent_count": sum(1 for o in outcomes if o["status"] == "sent"),
         "failed_count": sum(1 for o in outcomes if o["status"] == "failed"),
         "blocked_count": sum(
             1 for o in outcomes if o["status"] in {"blocked_sensitive", "blocked_ssrf"}
         ),
+        "skipped_idempotent_count": skipped_idempotent,
         "outcomes": outcomes,
     }

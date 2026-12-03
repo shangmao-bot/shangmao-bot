@@ -1,8 +1,8 @@
-# 啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.1.1 开源正式版）
+# 啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.1.2 开源正式版）
 
 > **一份文档，两位读者；Windows 与苹果 Mac 电脑通用**：
-> - **给经销商老板 / 经办人**：花 2 分钟看完「第一部分」。想先看效果，直接双击同文件夹里的 **`打开看演示_啄客AI_v1.1.1.html`**（不联网、不装软件、不需要任何 IP 地址）；想接自己公司 ERP 真正用起来，把这个文件夹交给你的 AI 助手即可全自动装好。
-> - **给 AI 助手（WorkBuddy / Cursor / Claude Code / Codex / Antigravity 等）**：直接按「第二部分：跨平台 AI 自动执行协议」逐步落地——自动识别 Windows / macOS 与当前文件夹路径，自动拉取官方代码、隔离建库、引导用户在本机自输账号密码、导入导表、后续自动拉取热更新，并在代码报错时自动脱敏回传开发者维护。
+> - **给经销商老板 / 经办人**：花 2 分钟看完「第一部分」。想先看效果，直接双击 GitHub Release 下载包里的 **`打开看演示_啄客AI_v1.1.2.html`**（或 `zhuoke-ai-v1.1.2-offline-demo.html`，不联网、不装软件、不需要任何 IP 地址；若仅克隆了源码仓库，可让 AI 跑一行命令现场生成）；想接自己公司 ERP 真正用起来，把仓库地址或文件夹交给你的 AI 助手即可按协议装好。
+> - **给 AI 助手（WorkBuddy / Cursor / Claude Code / Codex / Antigravity 等）**：直接按「第二部分：跨平台 AI 自动执行协议」逐步落地——先跑零依赖前置体检脚本，再拉取 `v1.*` 稳定代码、执行 `smb setup-security` 安全建库、引导用户在本机 `127.0.0.1` 自输账号密码、导入导表、接入 WorkBuddy MCP 与群早晚报，并在代码报错时自动脱敏回传开发者维护。
 
 ---
 
@@ -12,7 +12,7 @@
 
 | 你现在想干什么 | 怎么做（Windows 和苹果 Mac 电脑都一样） | 需要装软件或看懂技术吗？ |
 |---|---|---|
-| **① 先看效果、体验全部看板与预警** | 直接双击本文件夹里的 **`打开看演示_啄客AI_v1.1.1.html`**，用浏览器直接打开就能点！ | **完全不用！** 离线单文件，不依赖任何人电脑的 IP，零真实公司名，UI 2.0 浅/深双主题、10 大视角 + 5 类预警雷达 + 电子小票全可交互体验。 |
+| **① 先看效果、体验全部看板与预警** | 直接双击本文件夹里的 **`打开看演示_啄客AI_v1.1.2.html`**，用浏览器直接打开就能点！ | **完全不用！** 离线单文件，不依赖任何人电脑的 IP，零真实公司名，UI 2.0 浅/深双主题、10 大视角 + 5 类预警雷达 + 电子小票全可交互体验。 |
 | **② 接入自己公司的 ERP 真正用起来** | 把本文件夹放到你电脑任意位置（Windows 比如 `D:\我的AI参谋` 或桌面都行，**不用管路径**），连同你的 ERP 导表放一起，交给你的 AI 助手读本说明书即可。 | **不用懂代码！** AI 会自动适配你的 Windows / Mac 电脑，从官方开源仓库拉取代码并在你本机搭好，你只需要在弹出的本地网页里**自己输入账号密码**。 |
 
 > **大白话提醒关于 `http://127.0.0.1:8000`**：装好后 AI 给你的 `127.0.0.1` 网址是**只运行在你自己这台电脑里的专属地址**——别人从外面打不开它，这正是为什么你的进价、毛利和客户名单 100% 不会外泄！如果想让同公司同事或手机扫码看，让 AI 帮你开局域网或手机扫码模式即可。
@@ -57,12 +57,13 @@
 
 ### 0. AI 不可逾越的 6 条工程红线
 
-1. **跨平台零路径假设（`CROSS_PLATFORM_CWD`）**：
+1. **跨平台零路径假设与零仓库 `.env`（`CROSS_PLATFORM_CWD`）**：
    - 开始前必须先探测当前 OS（Windows vs macOS/Linux）和**当前工作目录**（Windows PowerShell: `(Get-Location).Path`；macOS/Linux: `pwd`）。
-   - 所有子目录、导表扫描、备份与 `.env` 一律基于**当前工作目录相对路径**，严禁写死他人机器的绝对路径或把 `127.0.0.1` 当成可发给外人的公网地址。
+   - **严禁在代码仓库内建 `.env`**：程序底层遵循安全红线**不自动读取 `.env`**（防止凭据误提交至 Git）。持久化端口、强数据库口令与 `SMB_LINK_SECRET` 一律通过 `uv run smb setup-security` 写入受信任实例目录（`$SHANGMAO_HOME/runtime.env` 或 `~/.shangmao/runtime.env`，权限 `0600`），启动时由 CLI 自动按白名单加载（且进程环境变量优先于 `runtime.env`）。
+   - 所有导表扫描与导出备份一律基于**当前工作目录相对路径**，严禁写死他人机器的绝对路径或把 `127.0.0.1` 当成可发给外人的公网地址。
 2. **凭据人机分离（`SECRET_ZERO_LEAK`）**：
    - 严禁向用户索要明文密码（ERP 密码、系统管理员密码、数据库密码），严禁在对话、日志或 Issue 中出现密码或密钥。
-   - 初始化建号必须由用户在自己浏览器打开 `/setup` 输入；ERP 导出或路线 E 登录必须由用户在本机浏览器/终端亲自完成（含滑块与短信验证）。
+   - 首次初始化建号必须由用户在**部署本机浏览器**打开 `http://127.0.0.1:<端口>/setup` 亲手输入（服务端底层强锁仅允许本机回环连接，彻底防局域网抢注）；ERP 导出或路线 E 登录必须由用户在本机浏览器/终端亲自完成（含滑块与短信验证）。
 3. **生产零接触（`NO_PROD_WRITE`）**：严禁直连生产 ERP 写库；只消费只读导出表或受控只读连接器。
 4. **数字确定性（`NO_LLM_MATH`）**：严禁由大模型心算金额、毛利、退货率或库存估值；全部通过 `smb` CLI / 本地 API / MCP 只读工具查询，缺证严格保留“待核”（`NULL ≠ 0`）。
 5. **隐私不出本机（`SANITIZE_BEFORE_FEEDBACK`）**：任何提交给开发者的故障单，严禁包含真实公司名、门店名、商品名、人名、手机号、真实金额、订单号、凭据或本机家目录路径。
@@ -70,61 +71,73 @@
 
 ---
 
-### 阶段 1：探测系统环境与自动拉取官方代码
+### 阶段 1：零依赖环境体检与自动拉取官方代码
 
 - **官方开源仓库地址**：`https://github.com/shangmao-bot/shangmao-bot.git`
 - **官方维护与自动报障仓库**：`shangmao-bot/shangmao-bot`
-- **默认检出版本**：最新稳定发布 Tag（优先 `v1.*`，若无则拉取默认主分支最新稳定提交）。
+- **默认检出版本**：最新稳定发布 Tag（必须筛选 **`v1.*`**，不要误切历史 `v2.1.*` 标签）。
 
-1. **检查当前操作系统与依赖**：确认已安装 `git`、`python`（>= 3.11）、`uv`、以及 `docker`（Docker Desktop 或本机 PostgreSQL 16 + `pgvector` + `pg_trgm`）。若缺少某工具：
-   - **Windows 推荐一条命令补装**：`winget install Git.Git astral-sh.uv Docker.DockerDesktop`（装完重开终端并启动 Docker Desktop）；
-   - **macOS 推荐**：`brew install git uv` 并启动 Docker Desktop。
-2. **检查当前工作目录下是否已有 `./shangmao-bot/.git`（或当前目录本身就是 `.git`）**：
-   - **若已存在**：进入代码目录，先执行「阶段 4」检查官方是否有新版本热更新。
-   - **若不存在（首次拉取）**：
-     - **Windows（PowerShell）**：
-       ```powershell
-       git clone https://github.com/shangmao-bot/shangmao-bot.git shangmao-bot
-       Set-Location shangmao-bot
-       $LATEST_TAG = (git tag -l "v1.*" --sort=-v:refname | Select-Object -First 1)
-       if ($LATEST_TAG) { git checkout $LATEST_TAG }
-       ```
-     - **macOS / Linux（bash / zsh）**：
-       ```sh
-       git clone https://github.com/shangmao-bot/shangmao-bot.git shangmao-bot
-       cd shangmao-bot
-       LATEST_TAG=$(git tag -l "v1.*" --sort=-v:refname | head -n 1)
-       [ -n "$LATEST_TAG" ] && git checkout "$LATEST_TAG"
-       ```
+1. **先拉取官方代码（若当前目录尚无 `./shangmao-bot/.git` 且当前目录本身不是 `.git`）**：
+   - **Windows（PowerShell）**：
+     ```powershell
+     git clone https://github.com/shangmao-bot/shangmao-bot.git shangmao-bot
+     Set-Location shangmao-bot
+     $LATEST_TAG = (git tag -l "v1.*" --sort=-v:refname | Select-Object -First 1)
+     if ($LATEST_TAG) { git checkout $LATEST_TAG }
+     ```
+   - **macOS / Linux（bash / zsh）**：
+     ```sh
+     git clone https://github.com/shangmao-bot/shangmao-bot.git shangmao-bot
+     cd shangmao-bot
+     LATEST_TAG=$(git tag -l "v1.*" --sort=-v:refname | head -n 1)
+     [ -n "$LATEST_TAG" ] && git checkout "$LATEST_TAG"
+     ```
+   - 若代码已存在，先执行「阶段 4」检查是否有新版本热更新。
+2. **运行零依赖只读环境体检脚本（绝不静默装软件，先出体检 JSON 再向老板确认补装）**：
+   - **Windows（PowerShell）**：`powershell -ExecutionPolicy Bypass -File scripts/preflight.ps1`
+   - **macOS / Linux**：`bash scripts/preflight.sh`
+   - 根据体检 JSON 逐项确认：
+     - **缺少核心工具**（征得老板同意后安装）：Windows 可用 `winget install Git.Git astral-sh.uv Docker.DockerDesktop`（装完重开终端并启动 Docker Desktop）；macOS 可用 `brew install git uv` 并启动 Docker Desktop（也支持免 Docker 复用本机 PostgreSQL 16 + `pgvector` + `pg_trgm`，见 `START_HERE.md` 路径 B）。
+     - **环境卫生**：若体检提示 `pythonpath_or_pythonhome_set: true`，执行 `uv` 前先在当前终端清理 `PYTHONPATH` / `PYTHONHOME`（macOS/Linux：`unset PYTHONPATH PYTHONHOME __PYVENV_LAUNCHER__`；PowerShell：`Remove-Item Env:PYTHONPATH,Env:PYTHONHOME -ErrorAction SilentlyContinue`），防止多版本 Python 污染虚拟环境。
+     - **国内 PyPI 镜像加速（可选，经老板确认临时生效，不改全局配置）**：若直连 PyPI 慢，可在 `uv sync` 前临时设置 `UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple`（仍受 `uv.lock` 哈希校验保护）。
 
 ---
 
-### 阶段 2：隔离建库、跨平台随机密钥与立即呈现
+### 阶段 2：隔离建库、一键安全持久化（`runtime.env`）与立即呈现
 
-1. **自动探测空闲本机端口**：检测 `5433`（PG）与 `8000`（Web）是否空闲，若被占用自动顺延至空闲端口，并为 Docker Compose 使用独立项目名 `dealer_ai_advisor`。
-2. **用 Python 跨平台生成高熵本地 `.env`（Windows & macOS 通用，绝不向对话打印密钥）**：
-   ```sh
-   uv run python -c "import secrets, pathlib; p = pathlib.Path('.env'); p.exists() or p.write_text('\n'.join(['SMB_AUTH_MODE=session', 'SMB_DB_HOST=127.0.0.1', 'SMB_DB_PORT=5433', 'SMB_TENANT_ID=default', f'SMB_APP_SECRET={secrets.token_hex(32)}', f'SMB_LINK_SECRET={secrets.token_hex(32)}']) + '\n', encoding='utf-8')"
-   ```
-   （macOS/Linux 可追加 `chmod 600 .env`；如 PG 端口非 `5433`，同步把 `.env` 中的 `SMB_DB_PORT` 改为探测到的空闲端口。）
-3. **装依赖、起数据库并执行迁移**：
+> **统一口径**：数据库端口**只使用 `SMB_PG_PORT`**（请勿与旧变量混用冲突）；Compose 项目名使用 `SMB_COMPOSE_PROJECT`（默认兼容 `shangmao-bot`，多实例隔离时指定独立名称如 `dealer_ai_advisor`）。所有持久化凭据与端口由 `smb setup-security` 原子写入受信任实例目录（`$SHANGMAO_HOME/runtime.env` 或 `~/.shangmao/runtime.env`，权限 `0600`），重启终端或重启电脑后依然生效，绝不向对话打印密码。
+
+1. **安装依赖、预生成实例 `runtime.env` 并拉起隔离数据库**（将 `<空闲PG端口>` 替换为体检脚本给出的 `suggested_pg_port`，如 `5433` 或 `5434`）：
    - **Windows（PowerShell）**：
      ```powershell
      uv sync
-     $env:COMPOSE_PROJECT_NAME = "dealer_ai_advisor"
      $env:SMB_PG_PORT = "5433"
+     $env:SMB_COMPOSE_PROJECT = "dealer_ai_advisor"
+     uv run smb setup-security --pg-port 5433 --compose-project dealer_ai_advisor --skip-db-alter
      docker compose -p dealer_ai_advisor up -d --wait
+     uv run smb setup-security --pg-port 5433 --compose-project dealer_ai_advisor
      uv run smb db upgrade
      uv run smb init
+     uv run smb doctor
      ```
    - **macOS / Linux（bash / zsh）**：
      ```sh
      uv sync
-     COMPOSE_PROJECT_NAME=dealer_ai_advisor SMB_PG_PORT=5433 docker compose -p dealer_ai_advisor up -d --wait
+     export SMB_PG_PORT=5433
+     export SMB_COMPOSE_PROJECT=dealer_ai_advisor
+     uv run smb setup-security --pg-port 5433 --compose-project dealer_ai_advisor --skip-db-alter
+     docker compose -p dealer_ai_advisor up -d --wait
+     uv run smb setup-security --pg-port 5433 --compose-project dealer_ai_advisor
      uv run smb db upgrade
      uv run smb init
+     uv run smb doctor
      ```
-4. **按用户意图启动呈现**：
+   - > **说明**：Docker 的 `POSTGRES_PASSWORD` / `SMB_PG_APP_PASSWORD` 仅在首次初始化空数据卷时生效；二次执行 `uv run smb setup-security` 会自动连接数据库执行 `ALTER ROLE` 同步强口令并验连（若已有强口令则幂等跳过，绝不锁死），同时持久化 48+ 字节 `SMB_LINK_SECRET`（彻底避免电子回单 503 与 `--lan` 弱口令拦截）。
+2. **可选增强配置（按老板需求逐项询问，可追加写入同一 `runtime.env` 或终端环境变量）**：
+   - **AI 对话定制看板 / 外部大模型润色**（不配亦可 100% 离线确定性运行）：配置 `SMB_LLM_BASE_URL`、`SMB_LLM_MODEL`、`SMB_LLM_API_KEY`（支持 DeepSeek / 通义千问 / 豆包等 OpenAI 兼容国内合规接口）。
+   - **群机器人每日早晚报定时推送**：启动 `smb serve`（非演示模式）时后台 APScheduler 定时调度器**自动挂载并由 PG 咨询锁防重推**，默认每天 `08:30` 早报、`20:30` 晚报（可通过 `SMB_IM_MORNING_TIME=HH:MM`、`SMB_IM_EVENING_TIME=HH:MM` 调整），在驾驶舱「账号权限 → 群早晚报推送」配置企微/飞书/钉钉群机器人 Webhook 即可生效（可通过 `GET /api/admin/scheduler/status` 查运行状态）。
+   - **国内代理下检查官方热更新**：如需经本机代理拉取 GitHub 官方更新，可设置 `SMB_UPDATE_HTTPS_PROXY=http://127.0.0.1:<代理端口>`（仅对官方白名单域名生效，自定义源严守 SSRF 拦截）。
+3. **按用户意图启动呈现**：
    - **模式 A（本机交互演示模式，零公司名全功能数据）**：
      - **Windows（PowerShell）**：
        ```powershell
@@ -137,10 +150,10 @@
        uv run smb seed-demo
        SMB_DEMO_MODE=1 uv run smb serve --host 127.0.0.1 --port 8000
        ```
-     - 提示用户用本机浏览器打开 `http://127.0.0.1:8000/cockpit?demo=1`（同时可按需用 `uv run python scripts/export_standalone_demo_html.py` 导出离线单文件 HTML 发给客户双击查看）。
+     - 提示用户用本机浏览器打开 `http://127.0.0.1:8000/cockpit?demo=1`（如需发送离线单文件演示包给他人双击查看，可运行 `uv run python scripts/export_standalone_demo_html.py` 现场生成）。
    - **模式 B（接入真实企业，人机分离设密码）**：
-     - 运行 `uv run smb serve --host 127.0.0.1 --port 8000`（需要同公司 Wi-Fi 手机扫码则加 `--lan`）；
-     - 告知用户在自己电脑浏览器打开 `http://127.0.0.1:8000/setup`，**亲自输入老板账号密码**，完成后进入「阶段 3」。
+     - 运行 `uv run smb serve --host 127.0.0.1 --port 8000`（已执行 `smb setup-security` 落盘强口令与 `SMB_LINK_SECRET` 后，需要同公司 Wi-Fi 手机扫码可直接加 `--lan`）；
+     - 告知用户在**部署本机浏览器**打开 `http://127.0.0.1:8000/setup`，**亲自输入老板账号密码**（若此前已导入唯一企业账套数据，保持 `default` 服务端会自动对齐该账套；建号接口仅放行本机回环请求防局域网抢注），完成后进入「阶段 3」。
 
 ---
 
@@ -223,7 +236,7 @@
 4. **提交至官方维护仓库 `shangmao-bot/shangmao-bot`**：
    - **方式 A（本机已安装并登录 `gh` CLI）**：经用户确认后执行：
      ```sh
-     gh issue create --repo shangmao-bot/shangmao-bot --label "bug,ai-auto-feedback" --title "[v1.1.1 自动反馈] <一句话概括程序报错或待适配ERP表头>" --body-file ./.tmp_feedback/feedback.md
+     gh issue create --repo shangmao-bot/shangmao-bot --label "bug,ai-auto-feedback" --title "[v1.1.2 自动反馈] <一句话概括程序报错或待适配ERP表头>" --body-file ./.tmp_feedback/feedback.md
      ```
      成功后清理 `./.tmp_feedback` 并把 Issue 链接发给用户。
    - **方式 B（本机未登录 `gh`）**：在当前工作文件夹保存 `待提交开发者故障单_已脱敏.md`（清理临时目录），同时给出一键打开的新建 Issue 链接 `https://github.com/shangmao-bot/shangmao-bot/issues/new?labels=bug`，请用户粘贴提交。

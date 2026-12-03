@@ -61,6 +61,7 @@ from shangmao.auth.service import (
     change_own_password,
     create_readonly_api_token,
     create_user_account,
+    detect_sole_data_tenant,
     has_any_admin,
     list_auth_audit_logs,
     list_user_accounts,
@@ -75,8 +76,10 @@ from shangmao.auth.sessions import (
     set_session_cookie,
     validate_token,
 )
+from shangmao.config import config_directory, template_dir
 from shangmao.db.engine import app_engine
 from shangmao.db.session import rls_session
+from shangmao.security.startup_guard import is_loopback_host
 
 LocalCredentials = Annotated[HTTPBasicCredentials | None, Depends(HTTPBasic(auto_error=False))]
 _STATIC_AUTH = Path(__file__).parent / "static" / "auth"
@@ -265,14 +268,41 @@ def build_auth_router(
             headers=_NO_STORE_HEADERS,
         )
 
+    def _is_loopback_setup_peer(request: Request) -> bool:
+        """检查底层 TCP 对端是否为本机回环（不信 X-Forwarded-For，防局域网抢注 /setup）。"""
+        if os.getenv("SMB_ALLOW_REMOTE_SETUP") == "1":
+            return True
+        peer = request.client.host if request.client else ""
+        if not peer or peer == "testclient":
+            return True
+        return is_loopback_host(peer)
+
     @router.post("/api/auth/setup")
     def api_auth_setup(request: Request, body: SetupAdminRequest) -> JSONResponse:
         require_same_origin(request, require_csrf_header=True)
+        if not _is_loopback_setup_peer(request):
+            raise HTTPException(
+                403,
+                "出于安全保护，首次创建管理员必须在本机浏览器访问 127.0.0.1 完成（已拦截远端抢注）",
+            )
+        effective_tenant_id = body.tenant_id
+        if effective_tenant_id.strip() == "default":
+            try:
+                cand_count, sole_tid = detect_sole_data_tenant()
+            except Exception:
+                cand_count, sole_tid = 0, None
+            if cand_count == 1 and sole_tid:
+                effective_tenant_id = sole_tid
+            elif cand_count > 1:
+                raise HTTPException(
+                    409,
+                    "检测到库内存在多个企业账套数据，请手动填写目标企业账套标识后再初始化",
+                )
         client_ip = resolve_client_ip(request)
         ua = request.headers.get("User-Agent", "")
         try:
             res = bootstrap_initial_admin(
-                tenant_id=body.tenant_id,
+                tenant_id=effective_tenant_id,
                 username=body.username,
                 display_name=body.display_name,
                 password=body.password,
@@ -1052,13 +1082,19 @@ def build_auth_router(
         tokens = list_api_tokens(tenant_id=viewer.tenant_id, user_pk=viewer.user_pk)
         remote_cfg = load_remote_access_config(config_dir)
         mcp_base = remote_cfg.public_base_url or "http://127.0.0.1:8100"
+        resolved_cfg = config_directory(config_dir)
+        eff_inst = resolved_cfg if resolved_cfg != template_dir() else None
         return JSONResponse(
             content={
                 "tenant_id": viewer.tenant_id,
                 "role": viewer.role,
                 "role_label": ROLE_LABELS_ZH.get(viewer.role, viewer.role),
                 "tokens": [t.to_public_dict() for t in tokens],
-                "snippets": build_workbuddy_mcp_snippets(http_base_url=mcp_base),
+                "snippets": build_workbuddy_mcp_snippets(
+                    http_base_url=mcp_base,
+                    instance_dir=eff_inst,
+                    include_local_paths=(viewer.role in BOSS_ADMIN_ROLES),
+                ),
             },
             headers=_NO_STORE_HEADERS,
         )
@@ -1101,6 +1137,8 @@ def build_auth_router(
         )
         remote_cfg = load_remote_access_config(config_dir)
         mcp_base = remote_cfg.public_base_url or "http://127.0.0.1:8100"
+        resolved_cfg = config_directory(config_dir)
+        eff_inst = resolved_cfg if resolved_cfg != template_dir() else None
         return JSONResponse(
             status_code=201,
             content={
@@ -1114,6 +1152,8 @@ def build_auth_router(
                 "snippets": build_workbuddy_mcp_snippets(
                     token_placeholder=raw_token,
                     http_base_url=mcp_base,
+                    instance_dir=eff_inst,
+                    include_local_paths=(viewer.role in BOSS_ADMIN_ROLES),
                 ),
             },
             headers=_NO_STORE_HEADERS,

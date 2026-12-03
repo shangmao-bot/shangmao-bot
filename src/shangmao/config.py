@@ -10,6 +10,7 @@ import os
 import re
 from pathlib import Path
 from typing import Literal
+from urllib.parse import quote
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -67,6 +68,18 @@ class Settings(BaseSettings):
     def _resolve_database_urls(self) -> Settings:
         if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_-]{0,62}", self.db_name):
             raise ValueError(f"非法的 SMB_DB_NAME 数据库名: {self.db_name!r}")
+        raw_db_port = (os.environ.get("SMB_DB_PORT") or "").strip()
+        raw_pg_port = (os.environ.get("SMB_PG_PORT") or "").strip()
+        if (
+            raw_db_port
+            and raw_pg_port
+            and raw_db_port != raw_pg_port
+            and str(self.db_port) == raw_db_port
+        ):
+            raise ValueError(
+                f"检测到 SMB_DB_PORT={raw_db_port} 与 SMB_PG_PORT={raw_pg_port} 不一致，"
+                "请统一仅使用 SMB_PG_PORT 以避免连错数据库。"
+            )
         host = (
             self.db_host
             if "db_host" in self.model_fields_set
@@ -75,20 +88,22 @@ class Settings(BaseSettings):
         port = (
             self.db_port
             if "db_port" in self.model_fields_set
-            else int(os.environ.get("SMB_PG_PORT") or self.db_port)
+            else int(raw_pg_port or self.db_port)
         )
         app_pw = os.environ.get("SMB_PG_APP_PASSWORD") or "smb_app_local_dev"
         super_pw = os.environ.get("SMB_PG_SUPER_PASSWORD") or "shangmao_local_dev"
+        app_pw_q = quote(app_pw, safe="")
+        super_pw_q = quote(super_pw, safe="")
         if "SMB_DATABASE_URL" not in os.environ and "database_url" not in self.model_fields_set:
             self.database_url = (
-                f"postgresql+psycopg://smb_app:{app_pw}@{host}:{port}/{self.db_name}"
+                f"postgresql+psycopg://smb_app:{app_pw_q}@{host}:{port}/{self.db_name}"
             )
         if (
             "SMB_MIGRATION_DATABASE_URL" not in os.environ
             and "migration_database_url" not in self.model_fields_set
         ):
             self.migration_database_url = (
-                f"postgresql+psycopg://postgres:{super_pw}@{host}:{port}/{self.db_name}"
+                f"postgresql+psycopg://postgres:{super_pw_q}@{host}:{port}/{self.db_name}"
             )
         if self.environment == "prod":
             from shangmao.security.startup_guard import validate_database_passwords

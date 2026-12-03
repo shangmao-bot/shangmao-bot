@@ -480,12 +480,12 @@ def test_wo36_b4_qince_header_only_385_qa_and_evening_briefing(
 def test_wo36_excel_coversheet_period_filter_dryrun_and_receipts(
     admin_engine, monkeypatch, tmp_path: Path
 ) -> None:
-    """封面 Excel 第二页(XQ-0027)、跨期筛选、缺页对账、CK-101 干跑阻断与 1.1.1 对齐。"""
+    """封面 Excel 第二页(XQ-0027)、跨期筛选、缺页对账、CK-101 干跑阻断与 1.1.2 对齐。"""
     monkeypatch.setenv("SMB_LOCAL_PASSWORD", "wo36-pass")
     monkeypatch.setenv("SMB_LINK_SECRET", "wo36-secret-synthetic-32bytes-test-k")
     hdrs = _auth("boss", "wo36-pass")
 
-    assert shangmao.__version__ == "1.1.1"
+    assert shangmao.__version__ == "1.1.2"
 
     # 1) 勤策 封面 + 第二页 发货单明细 (XQ-0027, 147.60)
     t_qc = f"t-wo36-cover-{tmp_path.name}"

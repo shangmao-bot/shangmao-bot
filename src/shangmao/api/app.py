@@ -7,7 +7,8 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
 from html import escape
@@ -22,7 +23,14 @@ from pydantic import BaseModel
 from sqlalchemy import text
 
 from shangmao.api.auth_routes import build_auth_router, is_mobile_user_agent
-from shangmao.api.cockpit_auth import require_same_origin, resolve_viewer, try_resolve_viewer
+from shangmao.api.cockpit_auth import (
+    BOSS_ADMIN_ROLES,
+    require_not_demo,
+    require_roles,
+    require_same_origin,
+    resolve_viewer,
+    try_resolve_viewer,
+)
 from shangmao.api.cockpit_queries import round_cents_decimal
 from shangmao.api.cockpit_routes import build_cockpit_router
 from shangmao.api.legal import render_agpl_footer_html
@@ -46,6 +54,7 @@ from shangmao.ontology.scenarios import (
     render_ontology_coverage_page,
     render_scenario_page,
 )
+from shangmao.scheduler.runtime import SchedulerRuntime
 from shangmao.security.signed_link import sign_detail_link, verify_detail_link
 from shangmao.telemetry.pilot_metrics import log_event
 
@@ -109,15 +118,32 @@ def create_app(
     allowed_hosts: Iterable[str] | None = None,
     updater_http_client_factory: Callable[[], Any] | None = None,
     webhook_http_client_factory: Callable[[], Any] | None = None,
+    enable_scheduler: bool = False,
 ) -> FastAPI:
     env_mode = (os.getenv("SMB_ENVIRONMENT") or "local").strip().lower()
     enable_openapi = os.getenv("SMB_ENABLE_OPENAPI") == "1" and env_mode != "prod"
+    scheduler_runtime = SchedulerRuntime(
+        enabled=enable_scheduler,
+        http_client_factory=webhook_http_client_factory,
+    )
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        if enable_scheduler:
+            scheduler_runtime.start()
+        try:
+            yield
+        finally:
+            scheduler_runtime.shutdown()
+
     app = FastAPI(
         title="啄客AI",
         docs_url=None,
         redoc_url=None,
         openapi_url="/openapi.json" if enable_openapi else None,
+        lifespan=_lifespan,
     )
+    app.state.scheduler_runtime = scheduler_runtime
     app.add_middleware(SecurityHeadersAndBodyLimitMiddleware, max_body_bytes=max_body_bytes)
     app.add_middleware(HostGuardMiddleware, allowed_hosts=allowed_hosts, config_dir=config_dir)
     verifier = WeComAppAdapter()
@@ -718,5 +744,21 @@ def create_app(
                 "detail": detail_out,
                 "source": "演示数据" if (tenant, user, role) == DEMO_IDENTITY else "企业数据",
             }
+
+    @app.get("/api/admin/scheduler/status")
+    def api_admin_scheduler_status(
+        request: Request,
+        credentials: LocalCredentials,
+        demo: int = 0,
+    ) -> Response:
+        from fastapi.responses import JSONResponse
+
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_not_demo(viewer, label="定时调度器状态查看")
+        require_roles(viewer, BOSS_ADMIN_ROLES, label="定时调度器状态查看")
+        return JSONResponse(
+            content=scheduler_runtime.status_snapshot(),
+            headers={"Cache-Control": "no-store, private", "Pragma": "no-cache"},
+        )
 
     return app

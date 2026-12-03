@@ -4415,6 +4415,20 @@
       }
     } catch (err) {
       if ($("hd-identity")) $("hd-identity").textContent = "未登录";
+      if (!API.isDemoMode) {
+        try {
+          const stResp = await fetch("/api/auth/status", { credentials: "same-origin" });
+          if (stResp.ok) {
+            const st = await stResp.json();
+            if (st && st.needs_setup) {
+              window.location.replace("/setup");
+              return;
+            }
+          }
+        } catch (_stErr) {
+          /* ignore and fall through */
+        }
+      }
       if (redirectToLoginIfUnauth(err)) return;
       $("ck-main").innerHTML = `<div class="miss-box"><h4>尚未登录或会话已过期</h4><p>${esc(err.message)}。</p><p style="margin-top:10px;display:flex;gap:10px;flex-wrap:wrap"><a class="btn-primary" href="/login?next=/cockpit">前往员工账号登录</a><a class="btn-ghost" href="/setup">首次开箱初始化</a><a class="btn-ghost" href="/cockpit?demo=1">打开只读演示数据</a></p></div>`;
     }

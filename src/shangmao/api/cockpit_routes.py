@@ -65,6 +65,7 @@ from shangmao.api.legal import inject_agpl_footer
 from shangmao.db.engine import app_engine
 from shangmao.db.session import rls_session
 from shangmao.modules.routes import register_module_routes
+from shangmao.security.signed_link import LinkSecretNotConfiguredError
 
 LocalCredentials = Annotated[HTTPBasicCredentials | None, Depends(HTTPBasic(auto_error=False))]
 _STATIC_COCKPIT = Path(__file__).parent / "static" / "cockpit"
@@ -460,6 +461,11 @@ def build_cockpit_router(
                 raise HTTPException(404, str(exc)) from None
             except LookupError as exc:
                 raise HTTPException(404, str(exc)) from None
+            except LinkSecretNotConfiguredError:
+                raise HTTPException(
+                    503,
+                    "电子回单签名密钥未配置，请管理员在本机运行 smb setup-security 完成初始化",
+                ) from None
         return DetailLinkResponse(doc_ref=doc_ref, detail_url=url)
 
     # ── WO-28C 轻交互本体闭环与波动归因 ──
