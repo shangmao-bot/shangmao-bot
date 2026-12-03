@@ -1,6 +1,10 @@
 # 啄客AI · 内置 10 套 ERP 只读抓取器套件（`fetchers/`）
 
-本目录随「啄客AI（v1.3.1）」开源代码仓一并发布，包含 **10 个商贸行业常见 ERP / B2B / SFA 系统的本机自助只读抓取器**，并按实测成熟度公开分级。
+本目录随「啄客AI（v1.3.7）」开源代码仓一并发布，包含 **10 个商贸行业常见 ERP / 财务 / B2B / SFA 系统的本机自助只读抓取器**，并按实测成熟度公开分级。
+
+> **AI 助手与开发者必读手册（遇到新 ERP 或扩展缺失板块先看这两份！）**
+> - 📘 **[《ERP 只读数据拉取、8 表标准契约与 AI 自主适配完全手册》](../docs/erp-fetch-playbook.md)**：汇总本目录 **10 套真实快消/财务系统的 6 大抓数范式**（直连 REST/RSA、强风控原生 WebView + 跨 iframe、传统 ASP.NET/XML、用友/畅捷通两段式会话重放、Excel 导出桥接、管家婆内网离线包）、**给低等级模型的 4 问快速分流决策树与 8 条保命红线**，以及 **8 张标准 CSV 字段字典与驾驶舱解锁映射**。
+> - 📗 **[《舟谱云管家（Zhoupu ERP）只读接口路径、参数、字段与避坑手册》](zhoupu/API_SPEC.md)**：完整记录舟谱 11 个已验证只读接口的路径、请求模板、字段映射与 12 条实测踩坑速查。
 
 > **安全与合规边界（诚实透明告知经销商老板）**
 > 1. **严格只读（Read-Only Guard）**：所有抓取器内置只读请求守卫（`_shared/readonly_guard.py`），拒绝 `PUT/PATCH/DELETE` 与常见写操作路径关键词，仅拉取企业自身已授权账号下的销售明细、实时库存、门店与商品档案，绝不修改生产 ERP。
@@ -14,7 +18,7 @@
 
 | 系统代号 | 中文名称 / 常用别名 | 成熟度 | 接入方式 | 所需输入 | 产出标准表 |
 |---|---|---|---|---|---|
-| `zhoupu` | 舟谱云管家 / 舟谱 ERP | **一键就绪** | 自动填表或 `--manual` 弹窗登录抓约 14 天 JWT（遇滑块手拖）+ 5 接口分页拉取 | 手机号、密码（或 `--manual` / 已有 JWT+CID） | `sales.csv`、`inventory.csv`、`stores.csv` |
+| `zhoupu` | 舟谱云管家 / 舟谱 ERP | **一键就绪** | 原生桌面窗 `--manual`（macOS WKWebView / Windows WebView2）亲登或 `--token-stdin` 导入 14 天 JWT + **11 只读接口分页拉取**（详见 [`zhoupu/API_SPEC.md`](zhoupu/API_SPEC.md)） | 手机号、密码（或 `--manual` / 已有 JWT+CID） | **8 张标准表**：`sales`、`inventory`（含效期/可售）、`stores`、`receivables`、`payments`、`purchases`、`fees`、`inventory_moves` |
 | `lakala` | 拉卡拉云掌柜 | **一键就绪** | 纯标准库直连认证换令牌 + 多接口分页拉取 | 账号、密码（可选系统地址） | `sales.csv`、`inventory.csv`、`stores.csv` |
 | `zhongke-b2b` | 中科 B2B（zksr） | **一键就绪** | 纯标准库直连换 12 小时令牌 + 订单/售后/商品/门店/欠款全量拉取 | 账号、密码（可选系统地址） | `sales.csv`、`inventory.csv`、`stores.csv` |
 | `zhuhang` | 助航 ERP | **一键就绪** | 纯标准库直连企业专属地址 XML 只读接口 | 系统地址、账号、密码 | `sales.csv`、`inventory.csv`、`stores.csv` |

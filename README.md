@@ -41,7 +41,7 @@ SMB_DEMO_MODE=1 SMB_LINK_SECRET=demo-local-only-secret-0123456789 uv run smb ser
 - 手机单手竖屏版：`http://127.0.0.1:8000/m?demo=1`
 - 业财核验与毛利瀑布：`http://127.0.0.1:8000/v2?demo=1`
 
-> 完整开发与生产实例接入步骤见 [START_HERE.md](START_HERE.md)、[企业 AI 接入说明](docs/for-agents.md) 与 [三系统接入手册](docs/vendor-onboarding.md)。
+> 完整开发与生产实例接入步骤见 [START_HERE.md](START_HERE.md)、[企业 AI 接入说明](docs/for-agents.md)、**[ERP 只读抓数与 8 表标准适配完全手册](docs/erp-fetch-playbook.md)**（含 10 套财务/进销存系统 6 大抓数范式与低等级 AI 分流决策树）、**[舟谱 11 接口字段规范](fetchers/zhoupu/API_SPEC.md)** 与 [三系统接入手册](docs/vendor-onboarding.md)。
 
 ---
 
