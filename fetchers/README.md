@@ -1,0 +1,44 @@
+# 啄客AI · 内置 10 套 ERP 只读抓取器套件（`fetchers/`）
+
+本目录随「啄客AI（v1.3.1）」开源代码仓一并发布，包含 **10 个商贸行业常见 ERP / B2B / SFA 系统的本机自助只读抓取器**，并按实测成熟度公开分级。
+
+> **安全与合规边界（诚实透明告知经销商老板）**
+> 1. **严格只读（Read-Only Guard）**：所有抓取器内置只读请求守卫（`_shared/readonly_guard.py`），拒绝 `PUT/PATCH/DELETE` 与常见写操作路径关键词，仅拉取企业自身已授权账号下的销售明细、实时库存、门店与商品档案，绝不修改生产 ERP。
+> 2. **零落盘、零命令行参数、零 shell 历史**：明文密码绝不写入仓库、配置、日志或 `--password` 命令行参数；落盘到 `$SHANGMAO_HOME/token_cache/` 的仅是原子 `0600` 权限的只读会话令牌。
+> 3. **两条透明授权轨道**：
+>    - **零对话密码模式（最高安全推荐）**：运行 `uv run smb fetch run zhoupu --tenant default --days 30 --manual` 直接弹出系统原生桌面登录窗（macOS WKWebView / Windows Edge WebView2，程序不注入自动化控制）由老板亲自输入密码（或右上角扫码）并手动完成验证；也可由老板本人在常用浏览器登录后主动复制令牌运行 `pbpaste | uv run smb fetch run zhoupu --tenant default --days 30 --token-stdin` 导入（严禁自动扫描浏览器 Cookie 库）；或在本地终端直接运行 `uv run smb fetch run <系统> --tenant default`（无回显交互输入，不进 `~/.zsh_history`）。
+>    - **老板授权极速托管模式**：若老板为省事主动将账号密码发给云端 AI 助手，须知晓聊天窗口发出的信息会经过该 AI 平台的会话记录（建议优先使用只读子账号，或在首次抓完 14 天令牌后修改密码）；AI 在本机执行时应通过 `--creds-stdin` 管道传入，绝不将密码拼进命令文本或日志。
+> 4. **不绕过验证码**：遇到滑块、图形或短信验证码时弹出本机可见浏览器窗口由经办人手动完成验证后自动继续。
+
+## 成熟度分级一览（5 家一键就绪 + 3 家首次抓会话 + 2 家实验性）
+
+| 系统代号 | 中文名称 / 常用别名 | 成熟度 | 接入方式 | 所需输入 | 产出标准表 |
+|---|---|---|---|---|---|
+| `zhoupu` | 舟谱云管家 / 舟谱 ERP | **一键就绪** | 自动填表或 `--manual` 弹窗登录抓约 14 天 JWT（遇滑块手拖）+ 5 接口分页拉取 | 手机号、密码（或 `--manual` / 已有 JWT+CID） | `sales.csv`、`inventory.csv`、`stores.csv` |
+| `lakala` | 拉卡拉云掌柜 | **一键就绪** | 纯标准库直连认证换令牌 + 多接口分页拉取 | 账号、密码（可选系统地址） | `sales.csv`、`inventory.csv`、`stores.csv` |
+| `zhongke-b2b` | 中科 B2B（zksr） | **一键就绪** | 纯标准库直连换 12 小时令牌 + 订单/售后/商品/门店/欠款全量拉取 | 账号、密码（可选系统地址） | `sales.csv`、`inventory.csv`、`stores.csv` |
+| `zhuhang` | 助航 ERP | **一键就绪** | 纯标准库直连企业专属地址 XML 只读接口 | 系统地址、账号、密码 | `sales.csv`、`inventory.csv`、`stores.csv` |
+| `guanjiapo-a8` | 管家婆 A8 | **一键就绪** | 接收内网 Windows 本地数据包（`.zip` 或目录），安全校验解压归一化 | 数据包路径（`--package-path`） | `sales.csv`、`inventory.csv`、`stores.csv` |
+| `yifenxiao` | 益分销（经销商版） | **首次抓会话** | 本机 Playwright 内存填表捕获只读会话 + 自动分页拉取 | 账号、密码 | `sales.csv`、`inventory.csv`、`stores.csv` |
+| `yonyou-tplus` | 用友 T+ / T+Cloud | **首次抓会话** | 本机 Playwright 捕获登录态与只读报表接口 + 纯标准库重放拉取 | 系统地址、账号、密码 | `sales.csv`、`inventory.csv`、`stores.csv` |
+| `yongyou-haoyecai` | 用友好业财 / 畅捷通 | **首次抓会话** | 本机 Playwright 登录后点开销售/库存/客户菜单捕获只读接口再自动拉取 | 账号、密码 | `sales.csv`、`inventory.csv`、`stores.csv` |
+| `qince` | 勤策 SFA | **实验性** | 需额外安装 `playwright/openpyxl/xlrd/requests`，当前仅桥接月度发货汇总（无库存/退货/成本）；生产稳定场景推荐 `smb connectors run qince-sfa` | 企业账号、用户名、密码 | 月度 `sales.csv`、`stores.csv`（库存标待核） |
+| `laiken-fengchi` | 来肯蜂翅 | **实验性** | 纯标准库直登捕获会话令牌；需补录只读业务报表 `api_samples` 后才可导出三表 | 账号、密码 | 补录样本后导出三表 |
+
+## 推荐安全命令（绝不把密码写进 shell history）
+
+```sh
+# 1) 查看全部 10 套抓取器的成熟度分级与本地令牌状态
+uv run smb fetch list
+
+# 2) 零对话密码模式（以舟谱为例：直接弹出本机浏览器窗口由老板亲自输密码+拖滑块）
+uv run smb fetch run zhoupu --tenant default --days 90 --manual
+
+# 3) 本地终端交互无回显输入（自动提示输入账号和密码，密码不回显、不进 ~/.zsh_history）
+uv run smb fetch run zhoupu --tenant default --days 90
+
+# 4) 如需脚本/管道调用（不落 shell history、不进 argv）
+read -rs SMB_ERP_PASSWORD && export SMB_ERP_PASSWORD
+SMB_ERP_ACCOUNT="<手机号或账号>" uv run smb fetch run lakala --tenant default --days 90
+unset SMB_ERP_PASSWORD
+```

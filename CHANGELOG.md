@@ -2,6 +2,45 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 约定记录「啄客AI」（原经销商AI参谋 / 商贸Bot）公开版的重要变更。
 
+## [1.3.5] - 2026-12-03（舟谱全量库存分页指纹彻底修复 + 7 天浅段切片 + 洁净公开史正式发布）
+
+- **彻底根治舟谱库存 100 条截断最后一道隐患（整页 SHA-256 指纹去重）**：原 `ZhoupuClient.fetch_paged()` 仅截取每页首行按 key 排序后的前 300 字符作为重复页指纹；实测舟谱实时库存接口 `/toliman/stock/report/query-realtime-stock-search` 多字段排序后前 300 字符跨页完全相同，导致第 2 页误判重复而静默丢弃后续全部库存。现改为对整页记录计算完整 SHA-256 指纹，既彻底拉全 2,000+ 条仓库库存，又保留服务端忽略分页参数时的第 2 页防死循环熔断。
+- **舟谱长区间销售明细默认按 7 天切段**：结合真实大单量经销商实测（7 天约 7,000+ 明细平稳完结、14 天以上深分页显著变慢且 90 天单查易触发服务端 `PSQLException`），将 `_iter_date_chunks()` 默认步长从 15 天下调为 7 天，大幅提升 30～90 天全量回补稳定性。
+
+## [1.3.4] - 2026-12-03（AI 最高准则「指挥官意图」确立 + 舟谱真账号实战全链路加固）
+
+### AI 自主协作与执行架构升级
+- **在全仓 AI 入口确立「最高准则：指挥官意图（Commander's Intent）」**：在 `AGENTS.md`、`CLAUDE.md`、`START_HERE.md` 与《啄客AI_项目说明与AI自动部署指南.md》顶部统一明确四层使命指挥原则——终极业务目标（老板看到真实生意数字且敢用）、优先标准工具箱、现场遇未知状况时的自主评估与破局授权（看真证据、化大为小先通闭环、受控只读适配必经 `readonly_guard.py` + `--dry-run`），以及统一编号的五条安全铁律，充分释放 DeepSeek / WorkBuddy 等一线执行模型的自主解决问题能力。
+
+## [1.3.3] - 2026-12-03（舟谱真实账号实测修复：库存截断根治、15 天自动切段、503/500 重试与实时脱敏进度）
+
+- **彻底修复舟谱库存 100 条静默截断缺陷**：移除 `ZhoupuClient.extract_records()` 将分页参数 `"size"` 误当总条数以及缺 `total` 时将首页面长冒充总数的逻辑，确保全量仓库库存完整翻页拉齐。
+- **舟谱长区间 15 天自动切段 + 503/500 指数退避重试 + 实时脱敏进度流**：超过 15 天的销售明细自动按 15 天浅段拉取避免深分页超时与服务端库异常；对 HTTP `429/500/502/503/504`、网络抖动、空体 4xx/5xx 与 HTTP 200 内嵌 500 瞬时报错自动指数退避重试并保持 0.25s 礼貌翻页间隔；`auto_fetch.py` 升级为实时脱敏 `stderr` 进度输出与有界内存缓冲。
+
+## [1.3.2] - 2026-12-03（舟谱系统原生桌面登录窗、常规浏览器 `--token-stdin` 令牌导入与飞书签名误拦修复）
+
+- **系统原生桌面登录窗 + `--token-stdin` 令牌直导**：将舟谱 `--manual` 与默认有界面登录由 Playwright 切换为操作系统原生桌面 WebView 窗口（macOS Apple WKWebView / Windows Edge WebView2），登录由老板亲自完成，程序不注入自动化控制、不改写浏览器指纹，滑块/短信/扫码一律真人操作；同步新增 `--token-stdin` 仅接收老板本人从常用浏览器主动复制交出的 14 天只读令牌（严守 `exp > now` Fail-Closed、CID 字符集校验与原子 `0600` 落盘，绝不扫描浏览器 Cookie 库）。
+- **修复飞书业务群签名偶发误拦**：`assert_sales_team_safe()` 剥离严格符合 44 字符 Base64 SHA-256 格式的顶层 `sign` 字段再执行正文敏感词扫雷，避免随机签名字符偶发命中 `gp1`/`gp2` 误杀合法播报。
+
+## [1.3.1] - 2026-12-03（双红队深度审计全面加固：安全隔离、1 分钱守恒、全抓取器路径与只读守卫）
+
+### 安全与公开面彻底加固（P0/P1 全清零）
+- **公开仓敏感清理与密钥扫雷升级**：彻底移除历史遗留巡检脚本与旧客户域名/单号/内部编号残留；升级 `scripts/check_public_surface.py` 增补私钥/Token 模式扫描（`PRIVATE KEY`、`ghp_`、`github_pat_`、`sk-`）与完整受限词拦截。
+- **彻底消除子进程命令行明文密码与 shell 历史风险**：全面移除舟谱/益分销/好业财的 `npx playwright-cli run-code` 内联密码路径，统一升级为 Python Playwright 内存填表（自动复用系统 Chrome/Edge，无 Playwright 时经 `uv run --no-project --with playwright` 走 stdin 管道自动引导）；新增 `--manual` 零对话密码弹窗模式与 `--creds-stdin` JSON 管道模式；修复勤策 Keychain 写入 `argv` 暴露；所有凭据/令牌文件统一使用原子 `0600` + `O_NOFOLLOW` 写入，异常与日志输出全面脱敏。
+- **SSRF、路径穿越与生产 ERP 只读守卫**：新增 `fetchers/_shared/readonly_guard.py`，在会话捕获与重放全链路强制拦截 `PUT/PATCH/DELETE` 与写操作关键词、拒绝 `file://` 与云元数据 IP、恢复拉卡拉与用友 T+ 的 TLS 证书校验；严格校验 `tenant_id` 与 `--host` 白名单；加固管家婆 A8 zip 解压防符号链接与 500MB Zip 炸弹，并新增 `--dry-run`；剥离拉卡拉/中科/益分销标准表中的收件人/联系人 PII。
+
+### 财务确定性与抓取器全链路修复
+- **1 分钱守恒与三态口径（`NULL ≠ 0`）**：`dealer_bundle.py` 全面接入与 `zhoupu.py` 同源的 1 分钱守恒打包规则（存在半厘/舍入误差时以 `trade_qty=1, trade_unit_price=amount, base_qty=qty` 确保月度总金额 0 误差且物理动销与成本不失真）；彻底删除舟谱空库存用商品档案假补 `0` 的错误逻辑，保留显式 `0` 库存；禁止把箱/包装进价（`pkgPurchase`/`pkgCostPrice`）混作基本单位成本；缺失营业日期留空计数不再硬塞查询截止日；保留来源订单状态（作废单剔除、待财务确认记 `pending_confirmation`）；内嵌退货补全 `order_line_no`、支持负金额调账与负数退货列；按营业日逐日计算 `sync_batch_coverage` 覆盖度；接入 `summary.json` `contract_status=blocked` 契约门禁与告警透传；实时库存快照默认取 `date.today()`。
+- **全抓取器目录隔离与成熟度透明分级**：10 套抓取器全部统一读取 `DEALER_DATA_DIR` / `--out-dir`（绝不写脏 `~/.dealer-data`），修复拉卡拉 `fetch_days` 嵌套、来肯蜂翅零 `requests` 依赖重写、勤策 `--task` 与标准三表桥接；统一 `_meta.jwt_expiry` 过期判定（无有效过期时间 fail-closed 不骗老板）；`smb fetch run` 将数据库短事务延后至抓取完成后打开并显式回滚异常；文档与 `smb fetch list` 诚实分级披露（5 家一键就绪 + 3 家首次抓会话 + 2 家实验性）并统一双轨授权安全说明。
+
+## [1.3.0] - 2026-12-03（内置 10 大 ERP 只读自动抓取器套件 + `smb fetch` 一键登录拉数入库 + AI 顺畅接入协议）
+
+### 10 大 ERP 内置只读自动抓取器套件（`fetchers/` + `smb fetch`）
+- **一次性内置 10 家商贸 ERP 自动抓取器并随公开仓发布**：完整内置并净化 **舟谱云管家（`zhoupu`）**、**拉卡拉云掌柜（`lakala`）**、**中科 B2B/龙虾（`zhongke-b2b`）**、**助航 ERP（`zhuhang`）**、**勤策 SFA（`qince`）**、**用友 T+（`yonyou-tplus`）**、**用友好业财（`yongyou-haoyecai`）**、**益分销（`yifenxiao`）**、**来肯蜂翅（`laiken-fengchi`）**、**管家婆 A8（`guanjiapo-a8`）** 全部只读抓取器与本机自助登录/会话捕获工具，支持中英文别名调用，100% 零真实客户信息与零预设凭据。
+- **舟谱跨平台双引擎自动登录抓 14 天 JWT（`fetchers/zhoupu/login_grab_jwt.py`）**：优先复用本机 Python Playwright + 系统 Chrome/Edge，自动回退 `npx @playwright/cli`；遇滑块/短信验证码绝不绕过，自动保持可见浏览器窗口交由经办人手动滑过即续跑；仅将 JWT/CID/UID 以 `0600` 写入受控 `token_cache/`，有效期内免重复登录，明文密码绝不落盘。
+- **标准三表无损转译器与一键入库闭环（`dealer_bundle.py` + `auto_fetch.py`）**：新增 `smb fetch list / login / run / import-bundle` 命令行工具族，自动串联「登录换令牌 → 分页拉取标准三表 → 单头/明细拆分与显式退货拆分 → 缺成本严格 `NULL` 待核保护 → 多批次库存聚合与残次仓隔离 → 幂等入库本地 PostgreSQL」，直接点亮驾驶舱、手机版、预警雷达与参谋鸟对话机器人。
+- **全面改顺公开仓 AI 执行协议（`AGENTS.md` / `CLAUDE.md` / 双读者部署指南）**：消除 AI 助手装完本地环境后推诿“代码没实现”、自写空壳骨架或强逼老板手工导表的卡点，支持给 AI 仓库地址后一键装机、主动询问 ERP 系统与账号密码并经进程环境变量调用 `smb fetch run` 全自动完成拉数入库。
+
 ## [1.2.0] - 2026-12-03（内置「啄客AI 参谋鸟」三端确定性对话机器人 + 方案 C 双主题品牌视觉对齐 + 离线演示全量联动）
 
 ### 内置「啄客AI 参谋鸟」确定性网页对话机器人

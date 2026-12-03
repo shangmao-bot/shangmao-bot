@@ -8,6 +8,12 @@
 
 ## 给接手项目的 AI
 
+> **最高准则：指挥官意图（Commander's Intent）**
+> - **终极目标**：在老板本机把真实授权的 ERP 经营数据安全、只读、准确地拉进本地 PostgreSQL 并点亮可追原单的本地看板（以老板看到真实生意数字且敢用为唯一终点）。
+> - **优先手段**：优先复用仓库现成的 `smb setup-security` 与 `smb fetch`（10 套只读抓取器，优先原生桌面登录窗 `--manual` 由老板亲登；次选老板主动交出的 `--token-stdin`，或经内存管道/`read -s`/0600 临时文件重定向传入 `--creds-stdin`，禁止 `echo` 进历史）；仅当 ERP 暂未内置或抓取受阻时，经老板同意走 `smb connectors` 导表兜底。
+> - **自主评估授权**：手册不可能写全每台电脑与每套 ERP 的突发状况；遇到没有明确写明解法的问题（接口限流、分页超时、端口冲突、新字段、未内置系统等），**请结合现场真实证据自主评估、化大为小并择优实现**（如先拉 7～30 天或分段验证、换隔离端口；若现场适配只读脚本，必须显式引入 `fetchers/_shared/readonly_guard.py`、禁发写动词并先跑 `--dry-run` 核验），仅把必须真人完成的动作（提供账号密码、手动完成滑块/扫码验证、拍板业务口径）交给老板。
+> - **五条安全铁律（绝不可触碰）**：① 只读不写生产 ERP；② 数据不出机、凭据不进命令行/`echo` 历史/日志/仓库、严禁偷读无关目录或自动扫描浏览器 Cookie 库；③ 绝不绕过验证码或改写浏览器指纹（登录与验证一律真人完成）；④ 严禁大模型算账或对缺失数据补零（`NULL ≠ 0`）；⑤ 五级状态诚实汇报，不夸大交付进度。
+
 1. **先了解这家企业。** 从用户的话中提取角色、经营问题和可用来源，缺什么再问什么。把问题落成一个可以验收的页面，例如“按线路看本周实发、退货和净发，并能打开原单”。
 2. **看仓库已有哪些能力。** 阅读[企业 AI 接入与贡献说明](docs/for-agents.md)、[经营事实与取数口径](经营事实与取数口径_V0.1.md)和[商品识别与业务术语](商品识别与业务术语共建方案.md)。对照[标准包](src/shangmao/ingest/standard_package.py)与[查询注册表](src/shangmao/semantic/registry.py)，列明可以直接复用的入口和本次缺少的一段。
 3. **从一个现有来源接一笔业务。** 先对照已有连接器的样例，用这家公司的列名填写映射，导入一张合成或脱敏样单。逐项对照原单号、商品、单位和金额。例如碰到“出库金额”，金额性质须以来源说明或经办人核对为准。样单对上后再刷新下一批。若现有连接器不支持该来源，指出缺哪种接口、哪份规格或哪个字段，作为单独的适配任务。企业凭据由管理员在本机配置，原始记录由本地程序处理。
@@ -79,9 +85,12 @@ uv run smb serve --lan --port 8000
 
 用 Ctrl+C 停止本机服务。
 
-## 连接器底座、商贸本体与 V2.0 命令行工作流（先导 L1 三表，再按需连 L2/L3）
+## 一键 ERP 自动抓取（内置 10 大系统）与连接器/本体工作流
 
-- **连接器接入（路线 A 通用及舟谱/勤策/拉卡拉内置适配器 / 路线 E 本机自助只读 MCP）**：`smb connectors list` → `smb connectors validate --all` → `smb connectors configure <连接器> --verify-unit "<核实依据>"` → `smb connectors run <连接器> --tenant <租户> --dir <目录> --dry-run`（详见[三系统经销商接入手册](docs/vendor-onboarding.md)与[连接器底座与自助接入指南](docs/connectors-guide.md)；路线 E 本机演练：`python examples/demo_local_mcp_connector.py --dry-run`）。
+- **首选一键自动抓数入库（内置 10 大 ERP，详见 [fetchers/README.md](fetchers/README.md)）**：
+  - 查看全部 10 套内置抓取器（舟谱、拉卡拉、中科 B2B/龙虾、助航、勤策、用友 T+、用友好业财、益分销、来肯蜂翅、管家婆 A8）：`uv run smb fetch list`
+  - 一键登录换令牌 + 拉数 + 自动无损入库本地 PostgreSQL（以舟谱为例，遇滑块弹窗手动滑过即自动拉完，约 14 天有效期内免重登）：`SMB_ERP_ACCOUNT="<账号>" SMB_ERP_PASSWORD="<密码>" uv run smb fetch run zhoupu --tenant default --days 90`
+- **连接器接入（离线导表兜底：通用及舟谱/勤策/拉卡拉文件适配器 / 路线 E 参考样板）**：`smb connectors list` → `smb connectors validate --all` → `smb connectors configure <连接器> --verify-unit "<核实依据>"` → `smb connectors run <连接器> --tenant <租户> --dir <目录> --dry-run`（详见[三系统经销商接入手册](docs/vendor-onboarding.md)与[连接器底座与自助接入指南](docs/connectors-guide.md)；路线 E 本机演练：`python examples/demo_local_mcp_connector.py --dry-run`）。
 0. 一键生成合成试装数据包（可选体验）：`python examples/make_ontology_trial.py /tmp/shangmao-trial` → 检查映射与目录文件：`smb mapping check /tmp/shangmao-trial/mapping.yaml --dir /tmp/shangmao-trial/erp_export`
 1. 导入来源表（未确认货号/客户自动行级挂起，不污染已确认指标）：`smb import <数据目录> --tenant <租户> --quarantine-unresolved`
 2. 体检当前覆盖度、挂起样本与可启用场景：`smb ontology inspect --tenant <租户>`（启动工作台后管理岗可访问 `/?page=_ontology`）

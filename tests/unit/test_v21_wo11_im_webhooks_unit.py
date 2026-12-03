@@ -160,6 +160,21 @@ def test_sales_team_secondary_sensitivity_guard_blocks_keys_and_keywords() -> No
     with pytest.raises(SensitivePayloadBlockedError, match="敏感词"):
         assert_sales_team_safe({"order_count": 3}, leaky_payload)
 
+    # 3. 飞书合法 HMAC-SHA256 Base64 签名若碰巧包含 "Gp1" 等片段，不得误杀业务群播报；
+    #    但非 Base64 伪造 sign 字段混入敏感词仍须硬拦截
+    fs_payload, _ = render_webhook_payload(
+        "feishu_webhook",
+        safe_brief,
+        sign_secret="feishu-sign-secret",
+        now_ts=1796290389.0,  # 精确复现 Base64 HMAC 命中 "Gp1" 的时间戳
+    )
+    assert "gp1" in fs_payload["sign"].lower()
+    assert_sales_team_safe(safe_brief.structured_metrics, fs_payload)
+
+    spoofed_sign_payload = {**fs_payload, "sign": "leaked_gp1_secret"}
+    with pytest.raises(SensitivePayloadBlockedError, match="敏感词"):
+        assert_sales_team_safe(safe_brief.structured_metrics, spoofed_sign_payload)
+
 
 def test_mask_webhook_url_hides_secrets() -> None:
     masked_wc = mask_webhook_url(

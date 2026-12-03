@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 
 # Store literal search rules as escapes so the checker can inspect its own source too.
@@ -19,8 +20,30 @@ RESTRICTED = (
     "\u4e09\u4fca",
     "\u5c0f\u8c61\u638c\u67dc",
     "\u53cc\u9526",
+    "\u7cae\u4e30",
+    "\x39\x38\x38\x33\x38\x30\x30\x31",
     "\x2fUsers\x2f",
     "\x2fVolumes\x2f",
+    "\x2froot\x2f.dealer",
+    "\x2froot\x2f.openclaw",
+    "\x2froot\x2f.nvm",
+    "api\x2fagent\x2fheartbeat",
+    "codex\x2dtools",
+    "XD\x32\x36\x30\x34\x30\x31\x30\x30\x30\x32\x31\x35",
+    "D\x2d026",
+    "z\x2d025",
+    "1\x2d\u57fa\u7840\u529f\u80fd\u5305",
+    "80\x2d\u9879\u76ee\u6587\u6863",
+    "03\x2d\u5ba2\u6237\u8d26\u53f7",
+    "\u8001\u677f\u673a",
+    "\u9f99\u867e\u6293\u53d6\u5305",
+)
+# Secret / credential pattern checks (constructed via escapes so this script passes self-scan)
+SECRET_PATTERNS = (
+    re.compile("-----BEGIN [A-Z ]*PRI" + "VATE KEY-----"),
+    re.compile("gh" + "p_[A-Za-z0-9]{20,}"),
+    re.compile("github_" + "pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"\bsk" + r"-[A-Za-z0-9]{24,}\b"),
 )
 RESTRICTED_ICASE = (
     "\x7a\x68\x61\x6f\x62\x6f",
@@ -55,7 +78,9 @@ def _line_matches_restricted(
     if any(term in inspected for term in terms):
         return True
     lowered = inspected.lower()
-    return any(term in lowered for term in icase_terms)
+    if any(term in lowered for term in icase_terms):
+        return True
+    return any(pat.search(inspected) for pat in SECRET_PATTERNS)
 
 
 def check(root: Path, extra_terms: list[str], *, strict_clean: bool = False) -> list[str]:

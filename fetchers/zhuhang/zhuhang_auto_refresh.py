@@ -1,0 +1,684 @@
+#!/usr/bin/env python3
+"""助航 ERP 数据自动刷新脚本。
+
+只做只读查询：
+- 登录助航 ERP
+- 拉毛利明细表 -> sales.csv
+- 拉商品库存查询 -> inventory.csv
+- 拉客户商资料 -> stores.csv
+"""
+
+
+import sys as _smb_sys
+from pathlib import Path as _smb_Path
+_smb_shared = _smb_Path(__file__).resolve().parent.parent / '_shared'
+if _smb_shared.is_dir() and str(_smb_shared) not in _smb_sys.path:
+    _smb_sys.path.insert(0, str(_smb_shared))
+
+import argparse
+import csv
+import json
+import math
+import os
+import re
+import sys
+import time
+from datetime import datetime, timedelta
+from http.cookiejar import CookieJar
+from pathlib import Path
+from urllib import parse, request
+from xml.etree import ElementTree as ET
+
+
+from metric_contract import build_core_fact_support, build_metric_support
+from readonly_guard import validate_http_url
+
+
+DATA_DIR = os.path.expanduser(os.environ.get("DEALER_DATA_DIR", "~/.dealer-data"))
+RAW_DIR = os.path.join(DATA_DIR, "raw")
+REPORTS_DIR = os.path.join(DATA_DIR, "reports")
+CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
+LAST_REFRESH_FILE = os.path.join(DATA_DIR, ".last_refresh")
+LOG_FILE = os.path.join(REPORTS_DIR, "zhuhang_refresh.log")
+
+DEFAULT_BASE_URL = ""
+
+SALES_COLUMNS = [
+    "order_id", "order_date", "store_id", "store_name",
+    "sku_id", "sku_name", "category", "brand",
+    "quantity", "unit_price", "cost_price",
+    "amount", "cost_amount", "gross_profit",
+    "delivery_cost", "promotion_cost",
+    "origin_order_no", "salesman_id", "salesman_name",
+    "deliver_id", "deliver_name", "business_attr", "business_attr_name",
+    "area_id", "area_name", "store_group", "store_grade",
+    "settle_method", "bill_from", "dept_name", "order_note",
+    "contact_name", "contact_tel",
+    "submit_time", "approve_time", "stock_time", "sign_time",
+    "settle_time", "complete_time",
+    "return_amount", "return_quantity",
+    "sign_diff_amount", "sign_diff_quantity",
+]
+
+INVENTORY_COLUMNS = [
+    "sku_id", "sku_name", "category", "brand",
+    "quantity", "unit_cost", "total_value",
+    "expiry_date", "last_sale_date", "avg_daily_sales",
+    "days_of_stock", "warehouse",
+]
+
+STORES_COLUMNS = [
+    "store_id", "store_name", "area", "store_type",
+    "tier", "salesperson", "monthly_target",
+]
+KEY_FIELDS = {
+    "sales": ["order_id", "order_date", "store_id", "store_name", "sku_id", "sku_name", "quantity", "amount"],
+    "inventory": ["sku_id", "sku_name", "quantity", "total_value"],
+    "stores": ["store_id", "store_name"],
+}
+CONTRACT_VERSION = "dealer-erp-contract.v1"
+BLOCKED_LLM_SCOPES = ["data_governance_only"]
+WARN_LLM_SCOPES = ["data_governance", "limited_sales_inventory_advice", "confidence_labeled_advice"]
+PASS_LLM_SCOPES = ["sales_analysis", "inventory_analysis", "store_analysis", "confidence_labeled_advice"]
+
+
+def ensure_dirs():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    os.makedirs(RAW_DIR, exist_ok=True)
+    os.makedirs(REPORTS_DIR, exist_ok=True)
+
+
+def log(msg):
+    ensure_dirs()
+    line = f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
+    with open(LOG_FILE, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+    print(msg)
+
+
+def safe_float(value):
+    if value in (None, ""):
+        return 0.0
+    text = str(value).strip().replace(",", "")
+    try:
+        return float(text)
+    except Exception:
+        return 0.0
+
+
+def fmt_num(value, digits=4):
+    if value in (None, ""):
+        return ""
+    text = str(value).strip().replace(",", "")
+    if not text:
+        return ""
+    try:
+        num = float(text)
+    except Exception:
+        return ""
+    if num == 0:
+        return "0"
+    rounded = round(num, digits)
+    if float(rounded).is_integer():
+        return str(int(rounded))
+    return str(rounded)
+
+
+def to_ymd(value):
+    if not value:
+        return ""
+    text = str(value).strip().replace("/", "-")
+    return text[:10]
+
+
+def date_back(days):
+    return (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+
+
+def load_config(path=CONFIG_FILE):
+    if not os.path.exists(path):
+        raise RuntimeError(f"找不到配置文件: {path}")
+    with open(path, "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+    if cfg.get("data_source") != "zhuhang_erp":
+        raise RuntimeError(f"data_source 不是 zhuhang_erp，当前是: {cfg.get('data_source')}")
+    erp = cfg.get("zhuhang_erp") or {}
+    if not erp.get("username") or not erp.get("password"):
+        raise RuntimeError("配置缺少 zhuhang_erp.username / zhuhang_erp.password")
+    return cfg
+
+
+class ZhuhangClient:
+    def __init__(self, base_url, username, password):
+        self.base_url = (base_url or DEFAULT_BASE_URL).rstrip("/")
+        self.username = username
+        self.password = password
+        self.cookie_jar = CookieJar()
+        self.opener = request.build_opener(request.HTTPCookieProcessor(self.cookie_jar))
+
+    @staticmethod
+    def _decode(raw):
+        for enc in ("utf-8", "gb18030"):
+            try:
+                return raw.decode(enc)
+            except Exception:
+                continue
+        return raw.decode("utf-8", errors="ignore")
+
+    def post(self, path, data, timeout=45):
+        url = path if path.startswith("http") else f"{self.base_url}{path}"
+        body = parse.urlencode(data).encode("utf-8")
+        req = request.Request(
+            url,
+            data=body,
+            method="POST",
+            headers={
+                "User-Agent": "Mozilla/5.0",
+                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                "Referer": self.base_url + "/mainc.aspx",
+            },
+        )
+        with self.opener.open(req, timeout=timeout) as resp:
+            return self._decode(resp.read())
+
+    def get(self, path, timeout=45):
+        url = path if path.startswith("http") else f"{self.base_url}{path}"
+        req = request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with self.opener.open(req, timeout=timeout) as resp:
+            return self._decode(resp.read())
+
+    def login(self):
+        self.post(
+            "/checklogin.aspx?ajl=1",
+            {
+                "txtUserName": self.username,
+                "txtPwd": self.password,
+                "txtisIE": "",
+                "txtSN": "",
+                "txtsoftsn": "",
+                "ispwdcheck": "0",
+            },
+            timeout=20,
+        )
+        if not list(self.cookie_jar):
+            raise RuntimeError("登录失败：没有拿到登录会话。请确认账号密码是否正确。")
+        html = self.get(f"/mainc.aspx?lg={parse.quote(str(self.username))}", timeout=20)
+        if "退出" not in html and "单位:" not in html:
+            raise RuntimeError("登录后未进入主页面。请确认账号密码是否正确，或是否需要验证码。")
+        log("✓ 助航 ERP 登录成功")
+
+
+def parse_prefix(text):
+    before_xml = text.split("<?xml", 1)[0]
+    parts = [p for p in before_xml.split("∏") if p != ""]
+    nums = []
+    for part in parts[:4]:
+        try:
+            nums.append(int(part))
+        except Exception:
+            nums.append(0)
+    while len(nums) < 4:
+        nums.append(0)
+    return {
+        "page": nums[0],
+        "total": nums[1],
+        "page_size": nums[2],
+        "page_rows": nums[3],
+    }
+
+
+def extract_xml_rows(text, last_detailsplit=False):
+    source = text
+    if last_detailsplit and "detailsplit∏" in source:
+        source = source.split("detailsplit∏")[-1]
+    start = source.find("<?xml")
+    if start < 0:
+        return []
+    xml_text = source[start:].strip()
+    xml_text = xml_text.replace('\\"', '"')
+    xml_text = re.sub(r"∏.*$", "", xml_text, flags=re.S)
+    root = ET.fromstring(xml_text)
+    return [dict(row.attrib) for row in root.findall(".//row")]
+
+
+def fetch_paged(client, path, base_data, name, max_pages=500):
+    all_rows = []
+    total = None
+    page_size = None
+    page = 1
+    while page <= max_pages:
+        payload = dict(base_data)
+        payload["hid_curpage"] = str(page)
+        text = client.post(path, payload)
+        meta = parse_prefix(text)
+        rows = extract_xml_rows(text)
+        if total is None:
+            total = meta["total"] or len(rows)
+            page_size = meta["page_size"] or len(rows) or 20
+            log(f"  {name}: 预计 {total} 行，每页 {page_size} 行")
+        if not rows:
+            break
+        all_rows.extend(rows)
+        if total and len(all_rows) >= total:
+            break
+        if page_size and page >= math.ceil(total / page_size):
+            break
+        page += 1
+        time.sleep(0.1)
+    log(f"  {name}: 已抓 {len(all_rows)} 行")
+    return all_rows
+
+
+def fetch_sales_rows(client, start_date, end_date):
+    return fetch_paged(
+        client,
+        "/WebForm/xxzx/zdycx_ck.aspx?reportid=530005",
+        {
+            "ajaxflag": "2",
+            "isf": "2",
+            "hid_curpage": "1",
+            "SEtdt_KDRQ_From": start_date,
+            "SEtdt_KDRQ_To": end_date,
+            "SEbtxtmc_KHSDM": "",
+            "SEsddl_CARGOTYPEID": "",
+            "MCsddl_CARGOTYPEID": "--请选择--",
+            "SEbtxtmc_HPBM": "",
+            "selectPX": "0",
+        },
+        "毛利明细表",
+    )
+
+
+def fetch_inventory_rows(client):
+    text = client.post(
+        "/WebForm/CKGL/KCCX.aspx",
+        {
+            "ajaxflag": "2",
+            "isf": "2",
+            "hid_curpage": "1",
+            "seddl_ck": "",
+            "seddl_lb": "",
+            "seddl_kgkcsl": "0",
+            "seddl_cppp": "",
+            "seddl_ltfs": "",
+            "sebtxt_hpbm": "",
+            "sebtxt_gysdm": "",
+            "serad_SLGS": "0",
+            "sechk_XSZFCP": "1",
+            "sebtxt_hpmc": "",
+            "sebtxtmc_gysdm": "",
+        },
+        timeout=90,
+    )
+    rows = extract_xml_rows(text)
+    log(f"  商品库存查询: 已抓 {len(rows)} 行")
+    return rows
+
+
+def fetch_store_rows(client):
+    return fetch_paged(
+        client,
+        "/webform/public/searchbill.aspx?mbmc=WLDWZL006",
+        {
+            "ajaxflag": "2",
+            "isf": "1",
+            "hid_curpage": "1",
+            "SEtxt_WLDWBH": "",
+            "SEbtxtmc_ZDDM": "",
+            "SEbddl_DWXZ": "",
+            "MCbddl_DWXZ": "--全部--",
+            "SEtxt_DWQC": "",
+            "SEbddl_YWYDM": "",
+            "MCbddl_YWYDM": "--全部--",
+            "SEbddl_JGZ": "",
+            "MCbddl_JGZ": "--全部--",
+            "SEbddl_YFJSBZ": "",
+            "MCbddl_YFJSBZ": "--全部--",
+            "SEtxt_LXR": "",
+            "SEtxt_SHDH": "",
+            "SEbddl_CXYDM": "",
+            "MCbddl_CXYDM": "--全部--",
+            "hid_filterlist": "",
+        },
+        "客户商资料",
+    )
+
+
+def build_brand_index(inventory_rows):
+    brand_by_sku = {}
+    for row in inventory_rows:
+        sku = row.get("hpbh") or row.get("k_hpbm") or ""
+        brand = row.get("cppp") or row.get("brand") or ""
+        if sku and brand:
+            brand_by_sku[sku] = brand
+    return brand_by_sku
+
+
+def transform_sales(rows, inventory_rows):
+    brand_by_sku = build_brand_index(inventory_rows)
+    out = []
+    for row in rows:
+        sku_id = row.get("hpzlhpbh_HPBM3") or ""
+        qty = safe_float(row.get("b_CKSL7"))
+        amount = safe_float(row.get("b_HSJE9"))
+        cost_amount = safe_float(row.get("b_CBJE11"))
+        gross_profit = safe_float(row.get("x_ZDY_ML2"))
+        out.append({
+            "order_id": row.get("a_CKDH1", ""),
+            "order_date": to_ymd(row.get("a_KDRQ0")),
+            "store_id": row.get("wldwbh_a_KHSDM2", ""),
+            "store_name": row.get("a_KHSDM2", ""),
+            "sku_id": sku_id,
+            "sku_name": row.get("b_HPBM3", ""),
+            "category": row.get("h_CARGOTYPEID4", ""),
+            "brand": brand_by_sku.get(sku_id, ""),
+            "quantity": fmt_num(qty),
+            "unit_price": fmt_num(row.get("b_HSDJ8")),
+            "cost_price": fmt_num(row.get("b_CBDJ10")),
+            "amount": fmt_num(amount, 2),
+            "cost_amount": fmt_num(cost_amount, 2),
+            "gross_profit": fmt_num(gross_profit, 2),
+            "delivery_cost": "",
+            "promotion_cost": "",
+            "origin_order_no": row.get("a_CKDH1", ""),
+            "salesman_id": "",
+            "salesman_name": "",
+            "deliver_id": "",
+            "deliver_name": "",
+            "business_attr": "",
+            "business_attr_name": "",
+            "area_id": "",
+            "area_name": "",
+            "store_group": "",
+            "store_grade": "",
+            "settle_method": "",
+            "bill_from": "助航ERP-毛利明细表",
+            "dept_name": "",
+            "order_note": "",
+            "contact_name": "",
+            "contact_tel": "",
+            "submit_time": "",
+            "approve_time": "",
+            "stock_time": "",
+            "sign_time": "",
+            "settle_time": "",
+            "complete_time": "",
+            "return_amount": "",
+            "return_quantity": "",
+            "sign_diff_amount": "",
+            "sign_diff_quantity": "",
+        })
+    return out
+
+
+def transform_inventory(rows):
+    out = []
+    for row in rows:
+        qty = safe_float(row.get("kcsl"))
+        unit_cost = safe_float(row.get("hscksj2"))
+        total_value = safe_float(row.get("hscksj2kcje"))
+        if not total_value and qty and unit_cost:
+            total_value = qty * unit_cost
+        out.append({
+            "sku_id": row.get("hpbh") or row.get("k_hpbm", ""),
+            "sku_name": row.get("hpmc", ""),
+            "category": row.get("cargotype") or row.get("cargotypedl", ""),
+            "brand": row.get("cppp", ""),
+            "quantity": fmt_num(qty),
+            "unit_cost": fmt_num(unit_cost),
+            "total_value": fmt_num(total_value, 2),
+            "expiry_date": "",
+            "last_sale_date": "",
+            "avg_daily_sales": "",
+            "days_of_stock": "",
+            "warehouse": row.get("warehouse", ""),
+        })
+    return out
+
+
+def transform_stores(rows):
+    out = []
+    seen = set()
+    for row in rows:
+        store_id = row.get("WLDWBH2") or row.get("WLDWDM1", "")
+        store_name = row.get("DWQC5", "")
+        key = (store_id, store_name)
+        if not store_id and not store_name:
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({
+            "store_id": store_id,
+            "store_name": store_name,
+            "area": "",
+            "store_type": row.get("DWXZ4", ""),
+            "tier": row.get("JGZ9", ""),
+            "salesperson": row.get("YWYDM6", ""),
+            "monthly_target": "",
+        })
+    return out
+
+
+def redact_store_raw(rows):
+    """客户资料原始响应里可能带地址、电话；落 raw 前先清掉。"""
+    pii_markers = ("SHDZ", "DWDZ", "LXR", "SHDH", "PHONE", "TEL", "LXDH", "SJHM")
+    redacted = []
+    for row in rows:
+        clean = {}
+        for key, value in row.items():
+            upper_key = str(key).upper()
+            clean[key] = "" if any(marker in upper_key for marker in pii_markers) else value
+        redacted.append(clean)
+    return redacted
+
+
+def write_csv(path, columns, rows):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=columns, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def write_raw(name, rows):
+    path = os.path.join(RAW_DIR, name)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(rows, f, ensure_ascii=False, indent=2)
+
+
+def key_field_non_empty(rows_by_kind):
+    out = {}
+    columns_by_kind = {"sales": SALES_COLUMNS, "inventory": INVENTORY_COLUMNS, "stores": STORES_COLUMNS}
+    for kind, fields in columns_by_kind.items():
+        rows = rows_by_kind.get(kind, [])
+        out[kind] = {
+            field: sum(1 for row in rows if str(row.get(field, "")).strip())
+            for field in fields
+        }
+    return out
+
+
+def build_contract_check(rows_by_kind, raw_counts, dry_run):
+    blocking_errors = []
+    warnings = []
+    standard_rows = {kind: len(rows_by_kind.get(kind, [])) for kind in ("sales", "inventory", "stores")}
+    field_coverage = key_field_non_empty(rows_by_kind)
+
+    for kind, count in standard_rows.items():
+        if count <= 0:
+            blocking_errors.append(f"{kind} 标准表为空")
+        for field in KEY_FIELDS[kind]:
+            filled = int(field_coverage.get(kind, {}).get(field) or 0)
+            if filled <= 0:
+                blocking_errors.append(f"{kind}.{field} 关键字段为空")
+            elif filled < count:
+                warnings.append(f"{kind}.{field} 覆盖不完整: {filled}/{count}")
+
+    if raw_counts.get("sales", 0) <= 0:
+        blocking_errors.append("助航毛利明细原始表为空")
+    if raw_counts.get("inventory", 0) <= 0:
+        blocking_errors.append("助航库存原始表为空")
+    if raw_counts.get("stores", 0) <= 0:
+        blocking_errors.append("助航客户资料原始表为空")
+    if dry_run:
+        warnings.append("dry-run 只验证接口和字段，不写标准 CSV，不能作为客户正式经营分析依据")
+
+    if blocking_errors:
+        status = "blocked"
+        scopes = BLOCKED_LLM_SCOPES
+    elif warnings:
+        status = "warn_limited"
+        scopes = WARN_LLM_SCOPES
+    else:
+        status = "pass"
+        scopes = PASS_LLM_SCOPES
+    fact_support = build_core_fact_support(
+        field_coverage,
+        standard_rows,
+        contract_status=status,
+        source_system="zhuhang_erp",
+    )
+    metric_support = build_metric_support(fact_support, contract_status=status)
+
+    return {
+        "contract_version": CONTRACT_VERSION,
+        "contract_status": status,
+        "blocking_errors": sorted(set(blocking_errors)),
+        "warnings": sorted(set(warnings)),
+        "field_coverage": field_coverage,
+        "fact_support": fact_support,
+        "metric_support": metric_support,
+        "counting_basis": {
+            "standard_rows.sales": "助航 sales.csv 来自毛利明细表；金额和毛利沿用源表业务口径，缺退货/红冲口径时不得称为完整净销售",
+            "standard_rows.inventory": "inventory.csv 来自商品库存查询；库存是系统账面库存，未确认盘点前不得声称库存平衡准确",
+            "standard_rows.stores": "stores.csv 来自客户商资料；地址、联系人、电话在 raw 落地前脱敏",
+            "raw.sales": raw_counts.get("sales", 0),
+            "raw.inventory": raw_counts.get("inventory", 0),
+            "raw.stores": raw_counts.get("stores", 0),
+        },
+        "llm_allowed_scopes": sorted(set(scopes)),
+    }
+
+
+def write_contract_reports(rows_by_kind, raw_counts, dry_run, start_date, end_date):
+    contract_check = build_contract_check(rows_by_kind, raw_counts, dry_run)
+    summary = {
+        "time": datetime.now().isoformat(),
+        "status": "missing_business_data" if contract_check["contract_status"] == "blocked" else ("dry_run" if dry_run else "success"),
+        "data_source": "zhuhang_erp",
+        "start_date": start_date,
+        "end_date": end_date,
+        "dry_run": dry_run,
+        "contract_version": contract_check["contract_version"],
+        "contract_status": contract_check["contract_status"],
+        "blocking_errors": contract_check["blocking_errors"],
+        "warnings": contract_check["warnings"],
+        "field_coverage": contract_check["field_coverage"],
+        "fact_support": contract_check["fact_support"],
+        "metric_support": contract_check["metric_support"],
+        "counting_basis": contract_check["counting_basis"],
+        "llm_allowed_scopes": contract_check["llm_allowed_scopes"],
+        "contract_check": contract_check,
+        "raw_rows": raw_counts,
+        "standard_rows": {kind: len(rows_by_kind.get(kind, [])) for kind in ("sales", "inventory", "stores")},
+        "export_counts": {"sales": 0, "inventory": 0, "stores": 0} if dry_run else {kind: len(rows_by_kind.get(kind, [])) for kind in ("sales", "inventory", "stores")},
+    }
+    with open(os.path.join(REPORTS_DIR, "zhuhang_refresh_summary.json"), "w", encoding="utf-8") as f:
+        json.dump(summary, f, ensure_ascii=False, indent=2)
+    with open(os.path.join(REPORTS_DIR, "zhuhang_contract_check.json"), "w", encoding="utf-8") as f:
+        json.dump(contract_check, f, ensure_ascii=False, indent=2)
+    return summary
+
+
+def main():
+    global DATA_DIR, RAW_DIR, REPORTS_DIR, CONFIG_FILE, LAST_REFRESH_FILE, LOG_FILE
+    parser = argparse.ArgumentParser(description="助航 ERP 数据自动刷新")
+    parser.add_argument("--config", default=CONFIG_FILE)
+    parser.add_argument("--out-dir", default="", help="输出目录（默认读 DEALER_DATA_DIR）")
+    parser.add_argument("--days", type=int, default=None)
+    parser.add_argument("--start", dest="start_date")
+    parser.add_argument("--end", dest="end_date")
+    parser.add_argument("--dry-run", action="store_true", help="只验证抓取，不写 CSV")
+    args = parser.parse_args()
+
+    if args.out_dir:
+        DATA_DIR = os.path.expanduser(args.out_dir)
+        RAW_DIR = os.path.join(DATA_DIR, "raw")
+        REPORTS_DIR = os.path.join(DATA_DIR, "reports")
+        CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
+        LAST_REFRESH_FILE = os.path.join(DATA_DIR, ".last_refresh")
+        LOG_FILE = os.path.join(REPORTS_DIR, "zhuhang_refresh.log")
+
+    ensure_dirs()
+    cfg = load_config(args.config)
+    erp = cfg["zhuhang_erp"]
+    base_url = (erp.get("base_url") or DEFAULT_BASE_URL).strip()
+    if not base_url:
+        raise RuntimeError("配置缺少 zhuhang_erp.base_url（请通过 --host 或 SMB_ERP_HOST 指定助航 ERP 地址）")
+    validate_http_url(base_url, allow_http=True)
+    days = args.days or int(cfg.get("fetch_days", 30))
+    end_date = args.end_date or datetime.now().strftime("%Y-%m-%d")
+    start_date = args.start_date or date_back(days)
+
+    log("=" * 50)
+    log(f"助航 ERP 数据刷新：{start_date} ~ {end_date}")
+
+    client = ZhuhangClient(
+        base_url,
+        erp["username"],
+        erp["password"],
+    )
+    client.login()
+
+    inventory_raw = fetch_inventory_rows(client)
+    sales_raw = fetch_sales_rows(client, start_date, end_date)
+    stores_raw = fetch_store_rows(client)
+
+    sales_rows = transform_sales(sales_raw, inventory_raw)
+    inventory_rows = transform_inventory(inventory_raw)
+    store_rows = transform_stores(stores_raw)
+    rows_by_kind = {"sales": sales_rows, "inventory": inventory_rows, "stores": store_rows}
+    raw_counts = {"sales": len(sales_raw), "inventory": len(inventory_raw), "stores": len(stores_raw)}
+    summary = write_contract_reports(rows_by_kind, raw_counts, args.dry_run, start_date, end_date)
+
+    if args.dry_run:
+        log(f"DRY-RUN: sales={len(sales_rows)} inventory={len(inventory_rows)} stores={len(store_rows)}")
+        log(f"DRY-RUN: contract_status={summary['contract_status']}")
+        return 0
+
+    write_csv(os.path.join(DATA_DIR, "sales.csv"), SALES_COLUMNS, sales_rows)
+    write_csv(os.path.join(DATA_DIR, "inventory.csv"), INVENTORY_COLUMNS, inventory_rows)
+    write_csv(os.path.join(DATA_DIR, "stores.csv"), STORES_COLUMNS, store_rows)
+
+    write_raw("zhuhang_sales_raw.json", sales_raw)
+    write_raw("zhuhang_inventory_raw.json", inventory_raw)
+    write_raw("zhuhang_stores_raw.json", redact_store_raw(stores_raw))
+
+    with open(LAST_REFRESH_FILE, "w", encoding="utf-8") as f:
+        json.dump({
+            "time": datetime.now().isoformat(),
+            "status": "success",
+            "data_source": "zhuhang_erp",
+            "start_date": start_date,
+            "end_date": end_date,
+            "sales_rows": len(sales_rows),
+            "inventory_rows": len(inventory_rows),
+            "store_rows": len(store_rows),
+            "contract_status": summary["contract_status"],
+            "blocking_errors": summary["blocking_errors"],
+        }, f, ensure_ascii=False, indent=2)
+
+    log(f"✓ 写入 sales.csv: {len(sales_rows)} 行")
+    log(f"✓ 写入 inventory.csv: {len(inventory_rows)} 行")
+    log(f"✓ 写入 stores.csv: {len(store_rows)} 行")
+    log("✓ 助航 ERP 刷新完成")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception as exc:
+        log(f"✗ 刷新失败: {exc}")
+        raise

@@ -61,6 +61,8 @@ _SALES_TEXT_SENSITIVE_RE = re.compile(
     r"|gross_profit|gross_margin|unit_cost|cost_cents|gp1|gp2|fee_ledger|ar_balance",
     re.IGNORECASE,
 )
+# 飞书 Webhook 顶层 HMAC-SHA256 签名严格格式（32 字节 Base64 = 43 字符 + "="）
+_FEISHU_HMAC_B64_RE = re.compile(r"^[A-Za-z0-9+/]{43}=$")
 
 
 class WebhookValidationError(ValueError):
@@ -273,7 +275,18 @@ def assert_sales_team_safe(
         raise SensitivePayloadBlockedError(
             f"业务群敏感字段拦截：检测到禁止字段 {key_hits}，已中止发送"
         )
-    serialized = json.dumps(rendered_payload, ensure_ascii=False)
+    # 剥离合法飞书顶层 HMAC-SHA256 Base64 签名字段，避免随机 Base64 字节误碰 gp1/gp2 关键词
+    scan_payload = rendered_payload
+    raw_sign = rendered_payload.get("sign")
+    raw_ts = rendered_payload.get("timestamp")
+    if (
+        isinstance(raw_sign, str)
+        and isinstance(raw_ts, str)
+        and raw_ts.isdigit()
+        and _FEISHU_HMAC_B64_RE.fullmatch(raw_sign)
+    ):
+        scan_payload = {k: v for k, v in rendered_payload.items() if k != "sign"}
+    serialized = json.dumps(scan_payload, ensure_ascii=False)
     text_hits = sorted(set(_SALES_TEXT_SENSITIVE_RE.findall(serialized)))
     if text_hits:
         raise SensitivePayloadBlockedError(

@@ -1840,6 +1840,285 @@ def _run_update_cmd(
     return 2
 
 
+def _run_fetch_cmd(
+    args: argparse.Namespace, folder: Path, parser: argparse.ArgumentParser
+) -> int:
+    """统一 10 大 ERP 自动抓取命令族（smb fetch list / login / run / import-bundle）。"""
+    import getpass
+
+    from shangmao.connectors.auto_fetch import (
+        AutoFetchCredentials,
+        _read_session_status,
+        import_existing_bundle,
+        list_fetchers_status,
+        login_fetcher,
+        parse_token_stdin_payload,
+        resolve_fetcher_spec,
+        run_auto_fetch,
+        validate_tenant_id,
+    )
+    from shangmao.db.session import owner_session
+    from shangmao.demo import DEMO_TENANT
+
+    action = args.fetch_action or "list"
+    maturity_labels = {
+        "verified_ready": "一键就绪",
+        "session_capture": "首次抓会话",
+        "experimental": "实验性",
+    }
+
+    if action == "list":
+        items = list_fetchers_status(folder)
+        if args.json:
+            print(json.dumps({"fetchers": items}, ensure_ascii=False, indent=2))
+        else:
+            print(f"已内置 {len(items)} 个 ERP 只读抓取器（支持中文别名直接调用）：")
+            for item in items:
+                sess = item["session"]
+                if sess["has_session"] and sess["valid"]:
+                    rem = sess.get("remaining_days")
+                    sess_txt = (
+                        f"已登录（剩余约 {rem} 天）" if rem is not None else "已缓存有效会话"
+                    )
+                elif sess["has_session"]:
+                    sess_txt = "会话已过期（需重登）"
+                else:
+                    sess_txt = "未登录"
+                ready = maturity_labels.get(str(item.get("maturity")), "就绪")
+                if not item["script_ready"]:
+                    ready = "缺脚本"
+                print(
+                    f"  - {item['system_id']:<18} {item['display_name']:<24}"
+                    f" [{ready} | {sess_txt}]  必填: {', '.join(item['required_fields'])}"
+                )
+        return 0
+
+    def _collect_creds(
+        spec_id: str, *, prompt_missing: bool, manual: bool = False
+    ) -> AutoFetchCredentials:
+        creds = AutoFetchCredentials.from_env()
+        use_creds_stdin = bool(getattr(args, "creds_stdin", False))
+        use_token_stdin = bool(getattr(args, "token_stdin", False))
+        if use_creds_stdin and use_token_stdin:
+            parser.exit(2, "--creds-stdin 与 --token-stdin 不可同时使用\n")
+        if use_token_stdin and manual:
+            parser.exit(2, "--token-stdin 与 --manual 不可同时使用\n")
+        if use_token_stdin and spec_id != "zhoupu":
+            parser.exit(2, "--token-stdin 当前仅支持舟谱（zhoupu）JWT 令牌导入\n")
+        if use_token_stdin:
+            if sys.stdin.isatty():
+                parser.exit(
+                    2,
+                    "--token-stdin 需要通过管道传入令牌，例如："
+                    "pbpaste | uv run smb fetch login zhoupu --token-stdin\n",
+                )
+            raw_token = sys.stdin.read().strip()
+            if not raw_token:
+                parser.exit(2, "--token-stdin 标准输入为空，未收到令牌\n")
+            try:
+                parsed_tok = parse_token_stdin_payload(raw_token)
+            except (json.JSONDecodeError, ValueError) as exc:
+                parser.exit(2, f"--token-stdin 令牌解析失败: {exc}\n")
+            if not parsed_tok.get("token"):
+                parser.exit(2, "--token-stdin 未解析到有效的 authorization JWT\n")
+            creds.token = parsed_tok["token"]
+            if parsed_tok.get("cid"):
+                creds.cid = parsed_tok["cid"]
+            if parsed_tok.get("uid"):
+                creds.uid = parsed_tok["uid"]
+            if parsed_tok.get("host"):
+                creds.host = parsed_tok["host"]
+        if use_creds_stdin:
+            raw_stdin = sys.stdin.read().strip()
+            if raw_stdin:
+                try:
+                    parsed = json.loads(raw_stdin)
+                except json.JSONDecodeError as exc:
+                    parser.exit(2, f"--creds-stdin JSON 解析失败: {exc}\n")
+                if not isinstance(parsed, dict):
+                    parser.exit(2, "--creds-stdin 必须传入 JSON 对象\n")
+                from_stdin = AutoFetchCredentials.from_dict(parsed)
+                if from_stdin.account:
+                    creds.account = from_stdin.account
+                if from_stdin.password:
+                    creds.password = from_stdin.password
+                if from_stdin.host:
+                    creds.host = from_stdin.host
+                if from_stdin.erp_tenant:
+                    creds.erp_tenant = from_stdin.erp_tenant
+                if from_stdin.token:
+                    creds.token = from_stdin.token
+                if from_stdin.cid:
+                    creds.cid = from_stdin.cid
+                if from_stdin.uid:
+                    creds.uid = from_stdin.uid
+                if from_stdin.package_path:
+                    creds.package_path = from_stdin.package_path
+        if getattr(args, "account", None):
+            creds.account = str(args.account).strip()
+        if getattr(args, "host", None):
+            creds.host = str(args.host).strip()
+        if getattr(args, "erp_tenant", None):
+            creds.erp_tenant = str(args.erp_tenant).strip()
+        if getattr(args, "cid", None):
+            creds.cid = str(args.cid).strip()
+        if getattr(args, "uid", None):
+            creds.uid = str(args.uid).strip()
+        if getattr(args, "package_path", None):
+            creds.package_path = str(args.package_path).strip()
+
+        if (
+            prompt_missing
+            and not manual
+            and not use_token_stdin
+            and sys.stdin.isatty()
+            and spec_id != "guanjiapo-a8"
+        ):
+            spec = resolve_fetcher_spec(spec_id)
+            if "erp_tenant" in spec.required_fields and not creds.erp_tenant:
+                creds.erp_tenant = input(f"请输入 {spec.display_name} 企业账号: ").strip()
+            if "host" in spec.required_fields and not creds.host:
+                creds.host = input(f"请输入 {spec.display_name} 系统地址: ").strip()
+            if "account" in spec.required_fields and not creds.account and not creds.token:
+                creds.account = input(f"请输入 {spec.display_name} 登录账号/手机号: ").strip()
+            if "password" in spec.required_fields and not creds.password and not creds.token:
+                creds.password = getpass.getpass(
+                    f"请输入 {spec.display_name} 登录密码（输入时不回显）: "
+                )
+        return creds
+
+    if action == "login":
+        try:
+            spec = resolve_fetcher_spec(args.system)
+        except ValueError as exc:
+            parser.exit(2, f"{exc}\n")
+        manual_mode = bool(getattr(args, "manual", False))
+        creds = _collect_creds(spec.system_id, prompt_missing=True, manual=manual_mode)
+        headed = not bool(getattr(args, "headless", False))
+        try:
+            res = login_fetcher(
+                spec.system_id,
+                home_dir=folder,
+                creds=creds,
+                headed=headed,
+                manual=manual_mode,
+                timeout_sec=int(getattr(args, "timeout", 240)),
+            )
+        except ValueError as exc:
+            parser.exit(2, f"{exc}\n")
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            tag = "PASS" if res.get("ok") else "FAIL"
+            print(f"{tag}  {res.get('message', '')}")
+        return 0 if res.get("ok") else 2
+
+    if action == "import-bundle":
+        if args.tenant == DEMO_TENANT:
+            parser.exit(2, "演示租户保留给合成种子，请指定企业租户\n")
+        try:
+            validate_tenant_id(args.tenant)
+            spec = resolve_fetcher_spec(args.system)
+        except ValueError as exc:
+            parser.exit(2, f"{exc}\n")
+        allow_blocked = bool(getattr(args, "allow_blocked", False))
+        try:
+            if args.dry_run:
+                result = import_existing_bundle(
+                    args.bundle_dir,
+                    system=spec.system_id,
+                    tenant_id=args.tenant,
+                    session=None,
+                    dry_run=True,
+                    allow_blocked=allow_blocked,
+                )
+            else:
+                with owner_session() as session:
+                    result = import_existing_bundle(
+                        args.bundle_dir,
+                        system=spec.system_id,
+                        tenant_id=args.tenant,
+                        session=session,
+                        dry_run=False,
+                        allow_blocked=allow_blocked,
+                    )
+        except ValueError as exc:
+            parser.exit(2, f"{exc}\n")
+        if args.json:
+            print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+        else:
+            tag = "PASS" if result.ok else "FAIL"
+            print(f"{tag}  {result.message}")
+            for d in result.disclosures:
+                print(f"INFO  {d}")
+            for w in result.warnings:
+                print(f"WARN  {w}")
+        return 0 if result.ok else 2
+
+    if action == "run":
+        if args.tenant == DEMO_TENANT:
+            parser.exit(2, "演示租户保留给合成种子，请指定企业租户\n")
+        try:
+            validate_tenant_id(args.tenant)
+            spec = resolve_fetcher_spec(args.system)
+        except ValueError as exc:
+            parser.exit(2, f"{exc}\n")
+
+        manual_mode = bool(getattr(args, "manual", False))
+        token_stdin_mode = bool(getattr(args, "token_stdin", False))
+        force_login = bool(args.force_login)
+        can_reuse_session = (
+            spec.auth_kind in ("jwt_browser", "session_capture")
+            and not force_login
+            and not manual_mode
+            and not token_stdin_mode
+            and _read_session_status(folder, spec)["valid"]
+        )
+        creds = _collect_creds(
+            spec.system_id,
+            prompt_missing=not can_reuse_session,
+            manual=manual_mode,
+        )
+
+        need_import = (not bool(args.dry_run)) and (not bool(args.no_import))
+        headed = not bool(getattr(args, "headless", False))
+
+        # 数据库短事务延迟至抓取完成后的 Step 3 才打开，避免登录/验证码期间长事务占用 PG 连接
+        result = run_auto_fetch(
+            spec.system_id,
+            tenant_id=args.tenant,
+            home_dir=folder,
+            creds=creds,
+            session=None,
+            session_factory=owner_session if need_import else None,
+            days=int(args.days),
+            start_date=args.start_date,
+            end_date=args.end_date,
+            out_dir=args.out_dir,
+            dry_run=bool(args.dry_run),
+            import_to_db=need_import,
+            headed=headed,
+            manual=manual_mode,
+            force_login=force_login,
+            allow_blocked=bool(getattr(args, "allow_blocked", False)),
+        )
+
+        if args.json:
+            print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+        else:
+            tag = "PASS" if result.ok else "FAIL"
+            print(f"{tag}  {result.message}")
+            if result.date_range[0] and result.date_range[1]:
+                print(f"      覆盖日期: {result.date_range[0]} ~ {result.date_range[1]}")
+            for d in result.disclosures:
+                print(f"INFO  {d}")
+            for w in result.warnings:
+                print(f"WARN  {w}")
+        return 0 if result.ok else 2
+
+    return 2
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="smb")
     parser.add_argument("--config-dir", type=Path)
@@ -1854,6 +2133,7 @@ def main() -> int:
         "mapping",
         "import",
         "connectors",
+        "fetch",
         "ontology",
         "v2",
         "users",
@@ -1967,6 +2247,118 @@ def main() -> int:
             p_ccfg.add_argument("--control-total", default=None, help="财务对照控制数来源说明")
             p_ccfg.add_argument("--overwrite", action="store_true")
             p_ccfg.add_argument("--json", action="store_true")
+        if name == "fetch":
+            fetch_sub = command.add_subparsers(dest="fetch_action", required=False)
+
+            p_flist = fetch_sub.add_parser("list")
+            p_flist.add_argument("--json", action="store_true")
+
+            p_flogin = fetch_sub.add_parser("login")
+            p_flogin.add_argument(
+                "system", help="ERP 系统代号或中文名（如 zhoupu / 舟谱 / lakala）"
+            )
+            p_flogin.add_argument(
+                "--account", default=None, help="登录账号/手机号（密码经 SMB_ERP_PASSWORD 传入）"
+            )
+            p_flogin.add_argument("--host", default=None, help="可选：自定义系统地址")
+            p_flogin.add_argument("--erp-tenant", default=None, help="可选：企业账号（勤策等需要）")
+            p_flogin.add_argument("--cid", default=None, help="可选：手动指定舟谱企业 CID")
+            p_flogin.add_argument("--uid", default=None, help="可选：手动指定舟谱用户 UID")
+            p_flogin.add_argument(
+                "--headless", action="store_true", help="优先无头模式（遇滑块自动切可见窗）"
+            )
+            p_flogin.add_argument(
+                "--manual",
+                action="store_true",
+                help=(
+                    "零对话密码模式：弹出系统原生登录窗"
+                    "（macOS WKWebView / Windows Edge WebView2，"
+                    "不注入自动化控制）由经办人亲自登录"
+                ),
+            )
+            p_flogin.add_argument(
+                "--creds-stdin",
+                action="store_true",
+                help="从标准输入读取 JSON 凭据（避免密码进入 shell history 或命令行参数）",
+            )
+            p_flogin.add_argument(
+                "--token-stdin",
+                action="store_true",
+                help=(
+                    "从标准输入导入在常用浏览器登录舟谱后复制的 14 天 authorization JWT"
+                    "（支持原始 JWT / Bearer / Cookie 串 / JSON）"
+                ),
+            )
+            p_flogin.add_argument("--timeout", type=int, default=240, help="登录等待超时秒数")
+            p_flogin.add_argument("--json", action="store_true")
+
+            p_frun = fetch_sub.add_parser("run")
+            p_frun.add_argument(
+                "system", help="ERP 系统代号或中文名（如 zhoupu / 舟谱 / lakala / 中科）"
+            )
+            p_frun.add_argument("--tenant", default="default", help="本机租户代号（默认 default）")
+            p_frun.add_argument("--days", type=int, default=90, help="拉取最近多少天（默认 90 天）")
+            p_frun.add_argument("--start-date", default=None, help="起始日期 YYYY-MM-DD")
+            p_frun.add_argument("--end-date", default=None, help="结束日期 YYYY-MM-DD")
+            p_frun.add_argument(
+                "--account",
+                default=None,
+                help="登录账号/手机号（密码推荐交互输入或 --creds-stdin）",
+            )
+            p_frun.add_argument("--host", default=None, help="可选：自定义系统地址")
+            p_frun.add_argument("--erp-tenant", default=None, help="可选：企业账号（勤策需要）")
+            p_frun.add_argument("--cid", default=None, help="可选：舟谱企业 CID")
+            p_frun.add_argument("--uid", default=None, help="可选：舟谱用户 UID")
+            p_frun.add_argument("--package-path", default=None, help="管家婆 A8 本地数据包路径")
+            p_frun.add_argument("--out-dir", type=Path, default=None, help="自定义三表输出目录")
+            p_frun.add_argument(
+                "--dry-run", action="store_true", help="仅验证连接与接口，不落盘不写库"
+            )
+            p_frun.add_argument(
+                "--no-import", action="store_true", help="仅抓取三表落盘，暂不写入数据库"
+            )
+            p_frun.add_argument("--force-login", action="store_true", help="强制重新登录换取新令牌")
+            p_frun.add_argument(
+                "--headless", action="store_true", help="优先无头登录（遇滑块自动切可见窗）"
+            )
+            p_frun.add_argument(
+                "--manual",
+                action="store_true",
+                help=(
+                    "零对话密码模式：弹出系统原生登录窗"
+                    "（macOS WKWebView / Windows Edge WebView2，"
+                    "不注入自动化控制）由经办人亲自登录"
+                ),
+            )
+            p_frun.add_argument(
+                "--creds-stdin",
+                action="store_true",
+                help="从标准输入读取 JSON 凭据（避免密码进 shell history / argv）",
+            )
+            p_frun.add_argument(
+                "--token-stdin",
+                action="store_true",
+                help=(
+                    "从标准输入导入在常用浏览器登录舟谱后复制的 14 天 authorization JWT"
+                    "（支持原始 JWT / Bearer / Cookie 串 / JSON）"
+                ),
+            )
+            p_frun.add_argument(
+                "--allow-blocked",
+                action="store_true",
+                help="显式放行 contract_status=blocked 的抓取产物（仅用于排障核对）",
+            )
+            p_frun.add_argument("--json", action="store_true")
+
+            p_fimp = fetch_sub.add_parser("import-bundle")
+            p_fimp.add_argument("system", help="来源 ERP 系统代号或中文名")
+            p_fimp.add_argument("--tenant", default="default", help="本机租户代号")
+            p_fimp.add_argument(
+                "--dir", type=Path, dest="bundle_dir", required=True, help="含三表 CSV 的目录"
+            )
+            p_fimp.add_argument("--dry-run", action="store_true")
+            p_fimp.add_argument("--allow-blocked", action="store_true")
+            p_fimp.add_argument("--json", action="store_true")
         if name == "serve":
             command.add_argument("--local-tenant")
             command.add_argument("--local-user", default="owner")
@@ -2373,6 +2765,8 @@ def main() -> int:
     folder = config_directory(args.config_dir)
     if args.command == "update":
         return _run_update_cmd(args, folder, parser)
+    if args.command == "fetch":
+        return _run_fetch_cmd(args, folder, parser)
     if args.command == "mcp-serve":
         from shangmao.mcp_server.server import run_mcp_server
 
