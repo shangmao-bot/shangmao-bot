@@ -2544,6 +2544,65 @@ button.doc-link:hover { text-decoration: underline; }
   color: var(--sub);
 }
 .ar-derive b { color: var(--ink); }
+.ar-diag {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--blue-line);
+  border-left: 3px solid var(--brand);
+  background: var(--surface-soft);
+  font-size: 12.2px;
+  line-height: 1.6;
+  color: var(--sub);
+}
+.ar-diag-hd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 5px;
+}
+.ar-diag-tag {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--brand);
+}
+.ar-diag-ver {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.ar-diag-main {
+  color: var(--ink);
+  margin-bottom: 4px;
+}
+.ar-diag-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+}
+.ar-diag-row b,
+.ar-diag-dual b,
+.ar-diag-blind b {
+  color: var(--ink);
+}
+.ar-diag-dual {
+  margin-top: 6px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: var(--org-bg);
+  border: 1px solid var(--org-line);
+  color: var(--ink);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.ar-diag-blind {
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
 .ar-suggest { font-size: 12.5px; color: var(--ink); margin-top: 7px; line-height: 1.55; }
 .ar-foot {
   margin-top: 10px;

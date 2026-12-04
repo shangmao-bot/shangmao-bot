@@ -77,6 +77,7 @@ from shangmao.api.cockpit_schemas import (
 from shangmao.api.legal import inject_agpl_footer
 from shangmao.db.engine import app_engine
 from shangmao.db.session import rls_session
+from shangmao.diagnosis import record_diagnosis_snapshot_db
 from shangmao.modules.routes import register_module_routes
 from shangmao.security.signed_link import LinkSecretNotConfiguredError
 
@@ -429,7 +430,11 @@ def build_cockpit_router(
             else viewer
         )
         with rls_session(
-            eff_viewer.tenant_id, eff_viewer.user_id, eff_viewer.role, engine=app_engine()
+            eff_viewer.tenant_id,
+            eff_viewer.user_id,
+            eff_viewer.role,
+            engine=app_engine(),
+            read_only=True,
         ) as session:
             return query_alert_radar(
                 session, eff_viewer, _resolve_from_query(session, eff_viewer, f)
@@ -460,6 +465,8 @@ def build_cockpit_router(
                     assignee=body.assignee,
                     note=body.note,
                     suppress_days=body.suppress_days,
+                    as_of_date=body.as_of_date,
+                    reclassify_stage=body.reclassify_stage,
                 )
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from None
@@ -679,6 +686,34 @@ def build_cockpit_router(
                 result = maybe_polish_advisor_reply(
                     draft, polish_ctx, timeout_seconds=remaining
                 )
+                # 四层增长诊断在正式非只读会话下写入不可变快照，供一线直接在对话框一键三态反馈
+                if (
+                    polish_ctx.diagnosis_snapshot_candidate is not None
+                    and not eff_viewer.is_demo
+                    and not eff_viewer.read_only_token
+                ):
+                    primary_rep, snap_obs_date = polish_ctx.diagnosis_snapshot_candidate
+                    with rls_session(
+                        eff_viewer.tenant_id,
+                        eff_viewer.user_id,
+                        eff_viewer.role,
+                        engine=app_engine(),
+                    ) as write_sess:
+                        snap_meta = record_diagnosis_snapshot_db(
+                            write_sess,
+                            eff_viewer.tenant_id,
+                            primary_rep,
+                            observation_date=snap_obs_date,
+                            created_by=eff_viewer.user_id,
+                            created_by_role=eff_viewer.role,
+                        )
+                    result = result.model_copy(
+                        update={
+                            "diagnosis_snapshot_id": str(snap_meta["snapshot_id"]),
+                            "diagnosis_skill_id": str(snap_meta["skill_id"]),
+                            "diagnosis_as_of_date": snap_obs_date.isoformat(),
+                        }
+                    )
         except AdvisorRateLimitError as exc:
             raise HTTPException(
                 429,

@@ -1,0 +1,133 @@
+# 商贸Bot V2.0：按业务机制索引的参考案例库（明确标明为模拟数据，非真实旧案验收）
+# 硬规则：
+# 1. data_authenticity 必须显式标注 simulated，严禁伪装成脱敏真实旧案；
+# 2. 每条案例仅作 hypothesis_only（提供待核解释与区分检查线索），is_fact_override 恒为 false；
+# 3. 机制检索按 mechanism_signature（链环节与状态向量）匹配，不依赖品牌名/商品名关键词。
+
+schema_version: "1.0.0"
+library_id: "mechanism_cases_simulated_v1"
+data_authenticity: "simulated"
+is_business_acceptance: false
+notice: "本库为流程验证用模拟机制案例，不代表真实脱敏旧案；仅向诊断引擎提供待核解释线索（is_fact_override=false）。"
+
+cases:
+  - case_id: "MC-SNS-01"
+    skill_id: "stocked_not_selling"
+    title: "餐饮渠道汽水冰柜满仓但扫码菜单误锁售罄"
+    data_authenticity: "simulated"
+    usage: "hypothesis_only"
+    is_fact_override: false
+    # 注意：案例正文特意以「大窑 520ml」为模拟示例，用于验证机制检索跨品类迁移能力（不靠品牌名命中）
+    domain_tags:
+      category: "碳酸饮料"
+      sample_brand_note: "模拟示例：大窑 520ml 玻璃瓶汽水"
+      channel_pattern: "digital_menu_ordering"
+    mechanism_signature:
+      broken_stage: "orderable"
+      stage_vector:
+        in_stock: "pass"
+        visible: "any"
+        orderable: "fail"
+        sold: "fail"
+      has_unmapped_gap: false
+    keywords_for_baseline_only:
+      - "大窑"
+      - "520ml"
+      - "汽水"
+      - "餐饮"
+      - "冰柜"
+      - "没卖动"
+    candidate_explanation: "门店已有现货与陈列，但收银/扫码点单后台未上架或被误点售罄，导致消费者看得到却点不了，POS 动销归零或接近零。"
+    expected_if_true: "打开门店点单入口或查菜单状态快照可见该规格下架/售罄锁死；恢复可点后 3-7 天内 POS 动销应明显起量。"
+    falsified_by: "核查点单后台显示该规格持续上架且可正常下单（无规格映射错位），但仍持续零动销。"
+    recommended_low_cost_check: "请门店或业务员 2 分钟内扫码进入点单页/收银后台核验该规格上下架与售罄开关并截屏留档。"
+    source_ref: "simulated_case://mechanism_cases_simulated_v1#MC-SNS-01"
+
+  - case_id: "MC-SNS-02"
+    skill_id: "stocked_not_selling"
+    title: "菜单可点但冰柜底层陈列叠加菜单折叠导致低动销"
+    data_authenticity: "simulated"
+    usage: "hypothesis_only"
+    is_fact_override: false
+    domain_tags:
+      category: "即饮茶饮"
+      sample_brand_note: "模拟示例：瓶装茶饮 500ml"
+      channel_pattern: "digital_menu_ordering"
+    mechanism_signature:
+      broken_stage: "visible"
+      stage_vector:
+        in_stock: "pass"
+        visible: "weak"
+        orderable: "pass"
+        sold: "fail"
+      has_unmapped_gap: false
+    keywords_for_baseline_only:
+      - "茶饮"
+      - "陈列"
+      - "折叠"
+      - "露出"
+      - "没卖动"
+    candidate_explanation: "点单入口正常，但商品放在冰柜最底层/背角或被折叠在菜单末尾分类，顾客注意不到，导致动销显著低于同店同品类。"
+    expected_if_true: "现场陈列照片显示排面靠下/被竞品遮挡，或点单页需多次翻页才可见；调整排面与置顶位置后动销改善。"
+    falsified_by: "商品已位于黄金视线排面且点单首页首屏可见，同时售价不高于同商圈均价，却仍无人购买。"
+    recommended_low_cost_check: "让业务员或店员拍一张冰柜正视图与点单页分类首屏截图，核对可见排面与排序位置。"
+    source_ref: "simulated_case://mechanism_cases_simulated_v1#MC-SNS-02"
+
+  - case_id: "MC-SNS-03"
+    skill_id: "stocked_not_selling"
+    title: "菜单可点且陈列正常但终端加价过高导致动销弱"
+    data_authenticity: "simulated"
+    usage: "hypothesis_only"
+    is_fact_override: false
+    domain_tags:
+      category: "餐饮饮品"
+      sample_brand_note: "模拟示例：大窑/常规餐饮饮品"
+      channel_pattern: "digital_menu_ordering"
+    mechanism_signature:
+      broken_stage: "sold"
+      stage_vector:
+        in_stock: "pass"
+        visible: "pass"
+        orderable: "pass"
+        sold: "fail"
+      has_unmapped_gap: false
+    keywords_for_baseline_only:
+      - "大窑"
+      - "售价"
+      - "加价"
+      - "竞品"
+      - "滞销"
+    candidate_explanation: "有货且点单入口与陈列均正常，但门店终端零售价明显高于周边同商圈或同菜单竞品价带，导致顾客转向替代品。"
+    expected_if_true: "菜单标价显著高于同商圈同类规格（如溢价 >= 15%），且同店同品类低价竞品动销正常。"
+    falsified_by: "核对菜单与价签显示售价与同商圈持平，且同品类其他规格销量同步下滑（指向整店客流下降而非单品价差）。"
+    recommended_low_cost_check: "核对点单页实售价与同店同品类主销品售价、近 7 天门店总单量变化，不先直接降价。"
+    source_ref: "simulated_case://mechanism_cases_simulated_v1#MC-SNS-03"
+
+  - case_id: "MC-SNS-04"
+    skill_id: "stocked_not_selling"
+    title: "跨表门店或商品规格映射缺失导致假性零动销"
+    data_authenticity: "simulated"
+    usage: "hypothesis_only"
+    is_fact_override: false
+    domain_tags:
+      category: "通用快消"
+      sample_brand_note: "模拟示例：多系统货号与门店编码未绑定"
+      channel_pattern: "any"
+    mechanism_signature:
+      broken_stage: "pending_verification"
+      stage_vector:
+        in_stock: "pass"
+        visible: "unknown"
+        orderable: "unknown"
+        sold: "unknown"
+      has_unmapped_gap: true
+    keywords_for_baseline_only:
+      - "映射"
+      - "编码"
+      - "对不上"
+      - "待核"
+    candidate_explanation: "ERP 门店/规格与终端菜单或 POS 系统之间缺少已确认的外部编码映射（或菜单状态未采集），表面看到的零销量或缺失状态可能只是断链假象。"
+    expected_if_true: "未对应列表 unmapped_records 中存在同店或同品疑似记录，但缺 ont_external_id_links / ont_product_source_maps / GTIN 绑定。"
+    falsified_by: "补齐可靠标识映射并拉齐菜单与 POS 状态后，该门店该规格仍确认存在明确链路断点。"
+    recommended_low_cost_check: "先核对 1 张门店收银小票/菜单商品编码与 ERP 货号、门店编码，确认映射后再定故障点。"
+    source_ref: "simulated_case://mechanism_cases_simulated_v1#MC-SNS-04"

@@ -1,4 +1,4 @@
-"""V21-WO-10 契约测试：个人只读 API Token、商贸Bot 只读 MCP 9 大工具、权限硬隔离与即时吊销。"""
+"""V21-WO-10 契约测试：个人只读 API Token、商贸Bot 只读 MCP 10 大工具、权限硬隔离与即时吊销。"""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ from tests.contract.test_v21_wo07_board_pack_hotfix_contract import (
 pytestmark = pytest.mark.contract
 _CSRF = {"X-SMB-CSRF": "1"}
 
-_EXPECTED_9_TOOLS = {
+_EXPECTED_10_TOOLS = {
     "get_company_overview",
     "get_weekly_trend",
     "get_gross_margin_waterfall",
@@ -39,6 +39,7 @@ _EXPECTED_9_TOOLS = {
     "get_today_actions",
     "list_and_query_custom_boards",
     "get_cockpit_links",
+    "run_growth_meta_diagnosis",
 }
 
 
@@ -295,11 +296,11 @@ def test_mcp_9_tools_parity_role_isolation_hotfix_board_and_instant_revoke(
         )
         assert r_inst.status_code == 200, r_inst.text
 
-        # 3. 校验 MCPServer 注册的全部 9 个工具清单与参数安全（严禁含 password/secret/token 参数）
+        # 3. 校验 MCPServer 注册的全部 10 个工具清单与参数安全（严禁含 password/secret/token 参数）
         boss_mcp = create_shangmao_mcp_server(stdio_token=boss_raw_token, enable_http_auth=False)
         listed_tools = asyncio.run(boss_mcp.list_tools())
         tool_names = {t.name for t in listed_tools}
-        assert tool_names == _EXPECTED_9_TOOLS
+        assert tool_names == _EXPECTED_10_TOOLS
         for t in listed_tools:
             props = (t.input_schema or {}).get("properties") or {}
             for pname in props:

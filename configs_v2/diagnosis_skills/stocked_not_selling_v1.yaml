@@ -1,0 +1,194 @@
+# 商贸Bot V2.0：可复用「按机制找连接」经营诊断技能规范（首版：有货但没卖动）
+# 定位：放在 configs_v2/diagnosis_skills/，零改动 V1.2 configs/，不绑定任何单一模型（含 MiniMax-M4），
+#      复用现有 PostgreSQL FORCE RLS 只读查询与 Verifier 2.0 守门框架。
+
+schema_version: "1.0.0"
+skill_id: "stocked_not_selling"
+version: "1.0.0"
+status: "active_v1"
+category: "item"
+title: "有货但没卖动 · 按机制找连接经营诊断技能"
+
+# Gate 1：外部检索与触发边界（遵循 dealer-skill-authoring-governance）
+retrieval_contract:
+  summary: >-
+    【item·有货但没卖动机制诊断】把同一门店、同一商品规格、同一渠道与时间窗内的陈列/库存、
+    菜单可点状态与 POS 动销连成最短业务链，定位最值得先查的故障点并输出唯一低成本优先动作。
+  positive_triggers:
+    - "有货但没卖动"
+    - "冰柜有货为什么没销量"
+    - "铺了货不动销先查什么"
+    - "点单菜单没上架导致零动销"
+    - "按机制找连接诊断滞销"
+  negative_triggers:
+    - "全盘滞销清库清单 -> SC-03 / stock_health_alerts"
+    - "临期批次折价清仓测算 -> expiry_clearance_estimator"
+    - "单品毛利瀑布与价格倒挂 -> gross_margin_waterfall / inversion_wave2"
+    - "压货与促销后亏损归因 -> planned_v2_extensions（通过首版后再扩展）"
+  applicable_scenarios:
+    - "单店/单规格异常低销专项排查"
+    - "餐饮/即时零售/便利店渠道动销断点定位"
+    - "业务员或运营巡店前的低成本前置分诊"
+  applicable_industries: "快消品经销（饮品/酒水/茶饮/调味品/休食/乳品等通用机制，不绑定特定品牌）"
+  applicable_scale: "不限"
+
+# 第一步：明确要改变哪一个经营决定 + 最短业务链
+target_decision: >-
+  决定本门店本规格在当前渠道下，老板下一步应当「先修点单入口」「先查露出/价格/需求」
+  「先补齐菜单或身份映射核验」，还是「先不处理」；避免把入口故障误判成需求差或盲目降价/停发。
+
+shortest_business_chain:
+  - stage_id: "in_stock"
+    label: "有货"
+    description: "门店货架/冰柜存在可售实物，或近期有可溯源 ERP 送货签收且未退空"
+    primary_evidence_sources:
+      - "terminal_display_inventory_snapshot"
+      - "std_deliveries"
+      - "std_delivery_lines"
+      - "std_inventory_snapshots"
+  - stage_id: "visible"
+    label: "看得到"
+    description: "终端货架/冰柜/菜单页面具备有效陈列或曝光位置"
+    primary_evidence_sources:
+      - "terminal_display_inventory_snapshot"
+      - "terminal_menu_status_snapshot"
+      - "kb_company_customer_facts"
+  - stage_id: "orderable"
+    label: "点得了"
+    description: "扫码点餐/外卖/小程序菜单已上架、未售罄锁死且映射到了本规格"
+    primary_evidence_sources:
+      - "terminal_menu_status_snapshot"
+  - stage_id: "sold"
+    label: "成交"
+    description: "同门店、同规格、同渠道在观察窗口内产生终端 POS 实销"
+    primary_evidence_sources:
+      - "terminal_pos_sales"
+      - "std_sales_orders"
+      - "std_sales_order_lines"
+
+# 分析粒度与跨表可靠标识对应硬约束
+grain_contract:
+  required_dimensions:
+    - "store"
+    - "sku_spec"
+    - "channel"
+    - "time_window"
+  reliable_identity_rules:
+    store_keys:
+      - "v_canonical_customers.canonical_key"
+      - "std_customers.customer_id"
+      - "ont_external_id_links(entity_type='customer', status IN ('confirmed_by_rule','confirmed_by_instance'))"
+      - "std_customers.platform_store_id"
+    sku_spec_keys:
+      - "std_products.sku + ont_product_packs.pack_key"
+      - "ont_product_packs.gtin"
+      - "ont_product_source_maps(status='confirmed')"
+      - "ont_external_id_links(entity_type='product', status IN ('confirmed_by_rule','confirmed_by_instance'))"
+  forbidden_merge_rules:
+    - "严禁仅凭门店名称相似或包含关系跨表合并"
+    - "严禁仅凭商品名称相近或时间相近跨表合并"
+    - "凡无法通过可靠标识对应的记录，必须单列至 unmapped_records，绝不静默丢弃或强行并入"
+
+# Gate 2：数据来源与字段契约
+field_contract:
+  must_have:
+    - name: "store_canonical_key"
+      source_object: "v_canonical_customers / std_customers"
+      role: "门店可靠身份标识"
+    - name: "canonical_sku + spec_code"
+      source_object: "std_products / ont_product_packs"
+      role: "商品规格可靠身份标识"
+    - name: "channel_code"
+      source_object: "terminal_observation / std_customers"
+      role: "渠道粒度（如 catering_qr_menu / instant_retail_o2o / cvs_pos）"
+    - name: "window_start + window_end"
+      source_object: "query_grain"
+      role: "左闭右开观察时间窗口 [start, end)"
+    - name: "store_on_hand_qty 或 erp_delivered_qty"
+      source_object: "terminal_display_inventory_snapshot / std_deliveries"
+      role: "证明「有货」环节"
+    - name: "menu_orderable"
+      source_object: "terminal_menu_status_snapshot"
+      role: "证明「点得了」环节（缺失时为 null，严禁补 False 或 True）"
+    - name: "pos_sold_qty"
+      source_object: "terminal_pos_sales"
+      role: "证明「成交」环节（缺失时为 null，严禁补 0）"
+  optional:
+    - name: "display_visibility"
+      source_object: "terminal_display_inventory_snapshot"
+      role: "陈列位置/可见性（good / weak / hidden / null）"
+    - name: "terminal_price_cents + peer_price_cents"
+      source_object: "terminal_menu_status_snapshot / market_audit"
+      role: "终端实售价与同商圈对照价（整数分）"
+    - name: "peer_baseline_qty"
+      source_object: "terminal_pos_sales"
+      role: "同门店同品类/历史对照基线销量"
+    - name: "confirmed_field_facts"
+      source_object: "kb_company_customer_facts + kb_fact_product_tags"
+      role: "已确认的现场拜访事实（仅限同门店/同规格）"
+  derived_deterministic_only:
+    - "sell_through_vs_baseline_ratio = pos_sold_qty / peer_baseline_qty（仅当两者非空且基线 > 0）"
+    - "price_premium_pct = (terminal_price_cents - peer_price_cents) / peer_price_cents * 100"
+  not_available_in_erp_v1:
+    - "terminal_display_inventory_snapshot（门店货架/冰柜实盘，现有 ERP 仅有经销商仓库存与 B2B 发货）"
+    - "terminal_menu_status_snapshot（扫码点餐/外卖菜单上架与可点状态，需合作终端只读接入或巡店快照）"
+    - "terminal_pos_sales（终端 C 端逐规格 POS 实销，需合作终端只读接入或脱敏导出）"
+
+# 确定性阈值默认值（可由调用方覆盖，全部以 Decimal/整数分计算）
+deterministic_thresholds:
+  low_sales_ratio_threshold: "0.35"
+  normal_sales_ratio_floor: "0.70"
+  price_premium_alert_pct: "15.0"
+
+# 严格只读与安全红线
+read_only_boundary:
+  read_only: true
+  auto_writeback_allowed: false
+  forbidden_automated_actions:
+    - "write_back_erp"
+    - "stop_shipment"
+    - "adjust_price"
+    - "contact_customer"
+  sales_role_restricted_fields:
+    - "unit_cost_cents"
+    - "gross_profit"
+    - "margin"
+    - "rebate"
+    - "ar_balance"
+
+# 固定五段输出契约
+output_contract:
+  required_sections:
+    - "current_judgment"
+    - "case_evidence"
+    - "strongest_alternative"
+    - "priority_action"
+    - "next_verification_and_flip_conditions"
+  allow_hold_no_action: true
+  hold_no_action_label: "先不处理"
+  evidence_traceability_required_fields:
+    - "source_table"
+    - "record_id"
+    - "business_date"
+    - "raw_material_ref"
+
+# 通过首版后再扩展的同框架机制诊断蓝图（预留契约，不越界进入首版实现）
+future_extensions:
+  - skill_id: "channel_stuffing"
+    title: "压货与伪动销机制诊断"
+    status: "planned_after_v1"
+    target_decision: "决定对涉事片区/客户是继续按开单节奏发补货、核销返利，还是冻结压货补单并先清终端库存"
+    shortest_business_chain:
+      - "promo_or_rebate_push"
+      - "b2b_order_spike"
+      - "terminal_stock_buildup"
+      - "reorder_stall_or_return_spike"
+  - skill_id: "post_promo_loss"
+    title: "促销后亏损与透支复盘机制诊断"
+    status: "planned_after_v1"
+    target_decision: "决定是否续做同类自费促销、调整补贴承担比例，或先追核费用重复抵扣与跨期返利"
+    shortest_business_chain:
+      - "promo_investment"
+      - "volume_lift_vs_forward_buy"
+      - "subsidy_and_voucher_conservation"
+      - "post_promo_net_margin"

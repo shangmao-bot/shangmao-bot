@@ -55,7 +55,40 @@ from shangmao.api.legal import inject_agpl_footer
 from shangmao.config import config_directory
 from shangmao.db.engine import app_engine
 from shangmao.db.session import rls_session
+from shangmao.diagnosis import (
+    BusinessPosture,
+    approve_learning_proposal_db,
+    build_backtest_report_from_erp_rolling,
+    build_boss_evolution_card_db,
+    build_candidate_learning_pack_from_proposals,
+    diagnose_case_from_db,
+    diagnose_credit_stuffing_from_db,
+    diagnose_hidden_churn_from_db,
+    diagnose_people_supply_from_db,
+    diagnose_whitespace_from_db,
+    evaluate_promotion_gate,
+    export_desensitized_kb_sync_pack_db,
+    list_registered_skills,
+    load_candidate_algorithm_proposals,
+    parse_identity_registry,
+    record_diagnosis_snapshot_db,
+    reject_learning_proposal_db,
+    render_report_for_role,
+    rollback_skill_policy_db,
+    run_diagnosis_benchmark,
+    run_flywheel_demo,
+    run_flywheel_learning_cycle_db,
+    run_meta_thinking_diagnosis_from_db,
+    submit_diagnosis_feedback_db,
+)
+from shangmao.diagnosis.flywheel import FeedbackDecision
+from shangmao.diagnosis.flywheel_store import BOSS_APPROVAL_ROLES, FLYWHEEL_STAFF_ROLES
 from shangmao.eval_v2.blind_ab_and_shadow import evaluate_shadow_run_acceptance_db
+from shangmao.eval_v2.rolling_backtest import (
+    BACKTEST_ALLOWED_ROLES,
+    MetricScope,
+    run_erp_rolling_backtest_db,
+)
 from shangmao.finance.inversion_wave2 import scan_three_level_inversions_db
 from shangmao.finance.rebate_tier_tracker import (
     BrandRebateProtocol,
@@ -223,6 +256,102 @@ class ConfigLintPreviewRequest(_StrictModel):
     available_evidence_refs: list[str] = Field(default_factory=list, max_length=50)
     allowed_signoff_owners: list[str] = Field(default_factory=list, max_length=50)
     as_of_date: date | None = None
+
+
+class MechanismDiagnosisRequest(_StrictModel):
+    case_id: str = Field(default="CASE-ADHOC", min_length=1, max_length=64)
+    store_canonical_key: str = Field(min_length=1, max_length=128)
+    canonical_sku: str = Field(min_length=1, max_length=64)
+    channel: str = Field(default="catering_qr_menu", min_length=1, max_length=64)
+    channel_pattern: str = Field(default="digital_menu_ordering", min_length=1, max_length=64)
+    pack_key: str | None = Field(default=None, max_length=128)
+    window_start: date
+    window_end: date
+    terminal_observations: dict[str, list[dict[str, Any]]] | None = None
+    extra_identity_registry: dict[str, list[dict[str, Any]]] | None = None
+    terminal_data_authenticity: Literal[
+        "simulated",
+        "erp_only_partial",
+        "erp_plus_terminal_live",
+        "desensitized_historical_case",
+    ] | None = None
+
+
+class GrowthDiagnosisRequest(_StrictModel):
+    skill_id: Literal[
+        "sellable_not_sold_whitespace",
+        "apparent_churn_hidden_blocker",
+        "credit_fueled_growth_or_stuffing",
+        "sales_org_incentive_supply_diag",
+    ]
+    case_id: str = Field(default="CASE-GROWTH", min_length=1, max_length=64)
+    store_canonical_key: str = Field(min_length=1, max_length=128)
+    canonical_sku: str | None = Field(default=None, max_length=64)
+    window_start: date | None = None
+    window_end: date | None = None
+    as_of_date: date | None = None
+    lookback_days: int = Field(default=180, ge=30, le=730)
+    baseline_start: date | None = None
+    baseline_end: date | None = None
+    credit_limit_cents: int | None = Field(default=None, ge=0)
+    business_posture: BusinessPosture = "unspecified"
+    record_snapshot: bool = False
+
+
+class DiagnosisFeedbackRequest(_StrictModel):
+    snapshot_id: str = Field(min_length=3, max_length=120)
+    decision: FeedbackDecision
+    feedback_date: date | None = None
+    actual_fault_stage: str = Field(default="", max_length=80)
+    actual_reason: str = Field(default="", max_length=400)
+    feedback_id: str | None = Field(default=None, max_length=120)
+
+
+class FlywheelCycleRequest(_StrictModel):
+    as_of_date: date | None = None
+    min_feedback_samples: int = Field(default=3, ge=1, le=200)
+    min_erp_stores: int = Field(default=4, ge=2, le=200)
+    min_incubation_cluster: int = Field(default=3, ge=2, le=50)
+    erp_horizon_days: int = Field(default=14, ge=7, le=60)
+
+
+class ProposalDecisionRequest(_StrictModel):
+    decision_note: str = Field(default="", max_length=300)
+
+
+class PolicyRollbackRequest(_StrictModel):
+    reason: str = Field(default="", max_length=300)
+
+
+class MetaThinkingRequest(_StrictModel):
+    query: str = Field(min_length=2, max_length=1000)
+    store_canonical_key: str = Field(min_length=1, max_length=128)
+    case_id: str = Field(default="META-DIAG", min_length=1, max_length=64)
+    as_of_date: date | None = None
+    canonical_sku: str | None = Field(default=None, max_length=64)
+    window_start: date | None = None
+    window_end: date | None = None
+    baseline_start: date | None = None
+    baseline_end: date | None = None
+    lookback_days: int = Field(default=180, ge=30, le=730)
+    credit_limit_cents: int | None = Field(default=None, ge=0)
+    business_posture: BusinessPosture = "unspecified"
+    max_skills: int = Field(default=3, ge=1, le=3)
+
+
+class RollingBacktestRequest(_StrictModel):
+    history_start: date | None = None
+    history_end: date | None = None
+    train_window_days: int = Field(default=28, ge=7, le=180)
+    horizon_days: int = Field(default=7, ge=1, le=60)
+    embargo_days: int = Field(default=0, ge=0, le=30)
+    top_k: int = Field(default=20, ge=1, le=200)
+    min_folds: int = Field(default=2, ge=1, le=24)
+    min_samples: int = Field(default=5, ge=1, le=10000)
+    metric_scope: MetricScope = "item"
+    max_missing_cost_ratio: str = Field(default="0.10", max_length=16)
+    require_return_coverage: bool = False
+    candidate_strategy_id: str | None = Field(default=None, max_length=64)
 
 
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
@@ -1173,5 +1302,499 @@ def build_v2_router(
             "capability_bits": dict(compiled.capability_bits),
             "violations": [],
         }
+
+    @router.get("/api/v2/diagnosis/skills")
+    def api_diagnosis_skills(
+        request: Request,
+        credentials: LocalCredentials,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, ALL_ROLES, label="查询可复用机制诊断技能列表")
+        specs = list_registered_skills()
+        return {
+            "read_only": True,
+            "auto_writeback_allowed": False,
+            "skills": [s.to_summary_dict() for s in specs],
+        }
+
+    @router.post("/api/v2/diagnosis/mechanism")
+    def api_diagnosis_mechanism(
+        request: Request,
+        credentials: LocalCredentials,
+        body: MechanismDiagnosisRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        _require_v2_readonly_post(request, viewer, ALL_ROLES, label="按机制找连接只读经营诊断")
+        extra_reg = (
+            parse_identity_registry(body.extra_identity_registry)
+            if body.extra_identity_registry is not None
+            else None
+        )
+        try:
+            with rls_session(
+                viewer.tenant_id,
+                viewer.user_id,
+                viewer.role,
+                engine=app_engine(),
+                read_only=True,
+            ) as session:
+                _lock_readonly_tx(session)
+                report = diagnose_case_from_db(
+                    session,
+                    viewer.tenant_id,
+                    case_id=body.case_id,
+                    store_canonical_key=body.store_canonical_key,
+                    canonical_sku=body.canonical_sku,
+                    channel=body.channel,
+                    window_start=body.window_start,
+                    window_end=body.window_end,
+                    role=viewer.role,
+                    pack_key=body.pack_key,
+                    channel_pattern=body.channel_pattern,
+                    terminal_observations=body.terminal_observations,
+                    extra_identity_registry=extra_reg,
+                    terminal_data_authenticity=body.terminal_data_authenticity,
+                )
+        except (PermissionError, ValueError, LookupError, InvalidOperation) as exc:
+            _raise_http(exc)
+        return render_report_for_role(report, viewer.role)
+
+    @router.get("/api/v2/diagnosis/benchmark")
+    def api_diagnosis_benchmark(
+        request: Request,
+        credentials: LocalCredentials,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, STAFF_ROLE_SET, label="机制诊断同批样例对照评测")
+        return run_diagnosis_benchmark().to_dict()
+
+    @router.post("/api/v2/diagnosis/growth")
+    def api_diagnosis_growth(
+        request: Request,
+        credentials: LocalCredentials,
+        body: GrowthDiagnosisRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        allowed_roles = (
+            STAFF_ROLE_SET
+            if body.skill_id
+            in ("credit_fueled_growth_or_stuffing", "sales_org_incentive_supply_diag")
+            else ALL_ROLES
+        )
+        _require_v2_readonly_post(request, viewer, allowed_roles, label="ERP原生增长机制只读诊断")
+        try:
+            with rls_session(
+                viewer.tenant_id,
+                viewer.user_id,
+                viewer.role,
+                engine=app_engine(),
+                read_only=True,
+            ) as session:
+                _lock_readonly_tx(session)
+                if body.skill_id == "sellable_not_sold_whitespace":
+                    if not (body.canonical_sku and body.window_start and body.window_end):
+                        raise HTTPException(
+                            422,
+                            "sellable_not_sold_whitespace 必填 "
+                            "canonical_sku/window_start/window_end",
+                        )
+                    report = diagnose_whitespace_from_db(
+                        session,
+                        viewer.tenant_id,
+                        case_id=body.case_id,
+                        store_canonical_key=body.store_canonical_key,
+                        canonical_sku=body.canonical_sku,
+                        window_start=body.window_start,
+                        window_end=body.window_end,
+                        role=viewer.role,
+                        credit_limit_cents=body.credit_limit_cents,
+                        business_posture=body.business_posture,
+                    )
+                elif body.skill_id == "apparent_churn_hidden_blocker":
+                    aod = body.as_of_date or _today_shanghai()
+                    report = diagnose_hidden_churn_from_db(
+                        session,
+                        viewer.tenant_id,
+                        case_id=body.case_id,
+                        store_canonical_key=body.store_canonical_key,
+                        as_of_date=aod,
+                        role=viewer.role,
+                        lookback_days=body.lookback_days,
+                        credit_limit_cents=body.credit_limit_cents,
+                        business_posture=body.business_posture,
+                    )
+                elif body.skill_id == "sales_org_incentive_supply_diag":
+                    aod = body.as_of_date or _today_shanghai()
+                    report = diagnose_people_supply_from_db(
+                        session,
+                        viewer.tenant_id,
+                        case_id=body.case_id,
+                        store_canonical_key=body.store_canonical_key,
+                        as_of_date=aod,
+                        role=viewer.role,
+                        credit_limit_cents=body.credit_limit_cents,
+                        business_posture=body.business_posture,
+                    )
+                else:
+                    if not (
+                        body.baseline_start
+                        and body.baseline_end
+                        and body.window_start
+                        and body.window_end
+                    ):
+                        raise HTTPException(
+                            422,
+                            "credit_fueled_growth_or_stuffing 必填 baseline_start/baseline_end/"
+                            "window_start/window_end",
+                        )
+                    report = diagnose_credit_stuffing_from_db(
+                        session,
+                        viewer.tenant_id,
+                        case_id=body.case_id,
+                        store_canonical_key=body.store_canonical_key,
+                        baseline_start=body.baseline_start,
+                        baseline_end=body.baseline_end,
+                        current_start=body.window_start,
+                        current_end=body.window_end,
+                        role=viewer.role,
+                        business_posture=body.business_posture,
+                    )
+        except (PermissionError, ValueError, LookupError, InvalidOperation) as exc:
+            _raise_http(exc)
+        rendered = render_report_for_role(report, viewer.role)
+        if body.record_snapshot and not viewer.is_demo and not viewer.read_only_token:
+            obs_d = body.as_of_date or body.window_end or _today_shanghai()
+            try:
+                with rls_session(
+                    viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+                ) as wr_s:
+                    snap_meta = record_diagnosis_snapshot_db(
+                        wr_s,
+                        viewer.tenant_id,
+                        report,
+                        observation_date=obs_d,
+                        created_by=viewer.user_id,
+                        created_by_role=viewer.role,
+                    )
+                rendered["recorded_snapshot"] = snap_meta
+            except (PermissionError, ValueError, LookupError, IntegrityError) as exc:
+                _raise_http(exc)
+        return rendered
+
+    @router.post("/api/v2/diagnosis/meta-think")
+    def api_diagnosis_meta_think(
+        request: Request,
+        credentials: LocalCredentials,
+        body: MetaThinkingRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        _require_v2_readonly_post(
+            request, viewer, ALL_ROLES, label="四层增长元思考六维排噪只读诊断"
+        )
+        aod = body.as_of_date or _today_shanghai()
+        try:
+            with rls_session(
+                viewer.tenant_id,
+                viewer.user_id,
+                viewer.role,
+                engine=app_engine(),
+                read_only=True,
+            ) as session:
+                _lock_readonly_tx(session)
+                result = run_meta_thinking_diagnosis_from_db(
+                    session,
+                    viewer.tenant_id,
+                    query=body.query,
+                    store_canonical_key=body.store_canonical_key,
+                    as_of_date=aod,
+                    role=viewer.role,
+                    case_id=body.case_id,
+                    canonical_sku=body.canonical_sku,
+                    window_start=body.window_start,
+                    window_end=body.window_end,
+                    baseline_start=body.baseline_start,
+                    baseline_end=body.baseline_end,
+                    lookback_days=body.lookback_days,
+                    credit_limit_cents=body.credit_limit_cents,
+                    business_posture=body.business_posture,
+                    max_skills=body.max_skills,
+                )
+        except (PermissionError, ValueError, LookupError, InvalidOperation) as exc:
+            _raise_http(exc)
+        return result.to_dict()
+
+    @router.get("/api/v2/diagnosis/flywheel-demo")
+    def api_diagnosis_flywheel_demo(
+        request: Request,
+        credentials: LocalCredentials,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, STAFF_ROLE_SET, label="增长机制自优化飞轮流程演示")
+        return run_flywheel_demo()
+
+    @router.get("/api/v2/diagnosis/candidate-proposals")
+    def api_diagnosis_candidate_proposals(
+        request: Request,
+        credentials: LocalCredentials,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, STAFF_ROLE_SET, label="查看多店实证候选算法提案与门禁状态")
+        reg = load_candidate_algorithm_proposals()
+        pack = build_candidate_learning_pack_from_proposals(reg)
+        return {
+            "read_only": True,
+            "auto_applied": False,
+            "production_defaults_modified": False,
+            "registry": reg.to_dict(),
+            "candidate_learning_pack": pack.to_dict(),
+        }
+
+    @router.post("/api/v2/eval/rolling-backtest")
+    def api_eval_rolling_backtest(
+        request: Request,
+        credentials: LocalCredentials,
+        body: RollingBacktestRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        _require_v2_readonly_post(
+            request, viewer, BACKTEST_ALLOWED_ROLES, label="ERP 历史时间切分滚动回测"
+        )
+        try:
+            cost_ratio = _parse_finite_decimal(
+                body.max_missing_cost_ratio, "max_missing_cost_ratio"
+            )
+            if cost_ratio < Decimal("0") or cost_ratio > Decimal("1"):
+                raise ValueError("max_missing_cost_ratio 必须在 [0, 1] 之间")
+            with rls_session(
+                viewer.tenant_id,
+                viewer.user_id,
+                viewer.role,
+                engine=app_engine(),
+                read_only=True,
+            ) as session:
+                _lock_readonly_tx(session)
+                report = run_erp_rolling_backtest_db(
+                    session,
+                    viewer.tenant_id,
+                    history_start=body.history_start,
+                    history_end=body.history_end,
+                    train_window_days=body.train_window_days,
+                    horizon_days=body.horizon_days,
+                    embargo_days=body.embargo_days,
+                    top_k=body.top_k,
+                    min_folds=body.min_folds,
+                    min_samples=body.min_samples,
+                    metric_scope=body.metric_scope,
+                    max_missing_cost_ratio=cost_ratio,
+                    require_return_coverage=body.require_return_coverage,
+                    data_authenticity="simulated" if demo else "erp_live_readonly",
+                )
+        except (PermissionError, ValueError, LookupError, InvalidOperation) as exc:
+            _raise_http(exc)
+
+        reg = load_candidate_algorithm_proposals()
+        pack = build_candidate_learning_pack_from_proposals(reg)
+        bt_bridge = build_backtest_report_from_erp_rolling(
+            report,
+            candidate_strategy_id=body.candidate_strategy_id,
+            min_samples=body.min_samples,
+        )
+        gate_preview = evaluate_promotion_gate(
+            pack,
+            backtest_report=bt_bridge,
+            regression_passed=True,
+        )
+        payload = report.to_dict()
+        payload["flywheel_backtest_bridge"] = bt_bridge.to_dict()
+        payload["promotion_gate_preview"] = gate_preview.to_dict()
+        return payload
+
+    # ── 阶段 4：持续回测自学习飞轮持久化、老板每周进化签认卡与一键回滚 ──────────
+
+    @router.post("/api/v2/diagnosis/feedback")
+    def api_diagnosis_submit_feedback(
+        request: Request,
+        credentials: LocalCredentials,
+        body: DiagnosisFeedbackRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        _require_v2_action_write(request, viewer, ALL_ROLES)
+        fb_date = body.feedback_date or _today_shanghai()
+        try:
+            with rls_session(
+                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            ) as session:
+                return submit_diagnosis_feedback_db(
+                    session,
+                    viewer.tenant_id,
+                    snapshot_id=body.snapshot_id,
+                    actor_id=viewer.user_id,
+                    actor_role=viewer.role,
+                    decision=body.decision,
+                    feedback_date=fb_date,
+                    actual_fault_stage=body.actual_fault_stage,
+                    actual_reason=body.actual_reason,
+                    feedback_id=body.feedback_id,
+                )
+        except (PermissionError, ValueError, LookupError, IntegrityError) as exc:
+            _raise_http(exc)
+
+    @router.post("/api/v2/diagnosis/flywheel/run-cycle")
+    def api_diagnosis_flywheel_run_cycle(
+        request: Request,
+        credentials: LocalCredentials,
+        body: FlywheelCycleRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        _require_v2_action_write(request, viewer, FLYWHEEL_STAFF_ROLES)
+        aod = body.as_of_date or _today_shanghai()
+        try:
+            with rls_session(
+                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            ) as session:
+                return run_flywheel_learning_cycle_db(
+                    session,
+                    viewer.tenant_id,
+                    as_of_date=aod,
+                    role=viewer.role,
+                    triggered_by="manual",
+                    min_feedback_samples=body.min_feedback_samples,
+                    min_erp_stores=body.min_erp_stores,
+                    min_incubation_cluster=body.min_incubation_cluster,
+                    erp_horizon_days=body.erp_horizon_days,
+                )
+        except (PermissionError, ValueError, LookupError, IntegrityError) as exc:
+            _raise_http(exc)
+
+    @router.get("/api/v2/diagnosis/evolution-card")
+    def api_diagnosis_evolution_card(
+        request: Request,
+        credentials: LocalCredentials,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, FLYWHEEL_STAFF_ROLES, label="查看老板每周进化签认卡")
+        try:
+            with rls_session(
+                viewer.tenant_id,
+                viewer.user_id,
+                viewer.role,
+                engine=app_engine(),
+                read_only=True,
+            ) as session:
+                _lock_readonly_tx(session)
+                return build_boss_evolution_card_db(
+                    session, viewer.tenant_id, role=viewer.role
+                )
+        except (PermissionError, ValueError, LookupError) as exc:
+            _raise_http(exc)
+
+    @router.post("/api/v2/diagnosis/proposals/{proposal_id}/approve")
+    def api_diagnosis_approve_proposal(
+        proposal_id: str,
+        request: Request,
+        credentials: LocalCredentials,
+        body: ProposalDecisionRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        _require_v2_action_write(request, viewer, BOSS_APPROVAL_ROLES)
+        try:
+            with rls_session(
+                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            ) as session:
+                return approve_learning_proposal_db(
+                    session,
+                    viewer.tenant_id,
+                    proposal_id,
+                    approved_by=viewer.user_id,
+                    role=viewer.role,
+                    decision_note=body.decision_note,
+                )
+        except (PermissionError, ValueError, LookupError, IntegrityError) as exc:
+            _raise_http(exc)
+
+    @router.post("/api/v2/diagnosis/proposals/{proposal_id}/reject")
+    def api_diagnosis_reject_proposal(
+        proposal_id: str,
+        request: Request,
+        credentials: LocalCredentials,
+        body: ProposalDecisionRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        _require_v2_action_write(request, viewer, BOSS_APPROVAL_ROLES)
+        try:
+            with rls_session(
+                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            ) as session:
+                return reject_learning_proposal_db(
+                    session,
+                    viewer.tenant_id,
+                    proposal_id,
+                    actor_id=viewer.user_id,
+                    role=viewer.role,
+                    decision_note=body.decision_note,
+                )
+        except (PermissionError, ValueError, LookupError, IntegrityError) as exc:
+            _raise_http(exc)
+
+    @router.post("/api/v2/diagnosis/policies/{skill_id}/rollback")
+    def api_diagnosis_rollback_policy(
+        skill_id: str,
+        request: Request,
+        credentials: LocalCredentials,
+        body: PolicyRollbackRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        _require_v2_action_write(request, viewer, BOSS_APPROVAL_ROLES)
+        try:
+            with rls_session(
+                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            ) as session:
+                return rollback_skill_policy_db(
+                    session,
+                    viewer.tenant_id,
+                    skill_id,
+                    actor_id=viewer.user_id,
+                    role=viewer.role,
+                    reason=body.reason,
+                )
+        except (PermissionError, ValueError, LookupError, IntegrityError) as exc:
+            _raise_http(exc)
+
+    @router.get("/api/v2/diagnosis/kb-sync-pack")
+    def api_diagnosis_kb_sync_pack(
+        request: Request,
+        credentials: LocalCredentials,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, BOSS_APPROVAL_ROLES, label="导出脱敏知识库回流同步包")
+        try:
+            with rls_session(
+                viewer.tenant_id,
+                viewer.user_id,
+                viewer.role,
+                engine=app_engine(),
+                read_only=True,
+            ) as session:
+                _lock_readonly_tx(session)
+                return export_desensitized_kb_sync_pack_db(
+                    session, viewer.tenant_id, role=viewer.role, mark_exported=False
+                )
+        except (PermissionError, ValueError, LookupError) as exc:
+            _raise_http(exc)
 
     return router

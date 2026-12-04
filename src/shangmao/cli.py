@@ -1464,6 +1464,563 @@ def _run_v2_cmd(args: argparse.Namespace, folder: Path, parser: argparse.Argumen
             )
         return 0 if ab_rep.gate_status == "passed" else 1
 
+    if cmd == "diagnose-mechanism":
+        import yaml as _yaml
+
+        from shangmao.db.engine import app_engine
+        from shangmao.db.session import rls_session
+        from shangmao.diagnosis import (
+            diagnose_case_from_db,
+            load_regression_cases,
+            parse_identity_registry,
+            render_report_for_role,
+            run_single_regression_case,
+        )
+
+        if args.case_id:
+            cases_file = Path(args.cases_file) if args.cases_file else None
+            _sid, _auth, _note, reg_cases = load_regression_cases(cases_file)
+            matched = [c for c in reg_cases if c.case_id == args.case_id]
+            if not matched:
+                parser.exit(2, f"未在回归样例中找到 case_id={args.case_id!r}\n")
+            rep = run_single_regression_case(matched[0])
+            payload = render_report_for_role(rep, args.role)
+        else:
+            if not (args.tenant and args.store and args.sku and args.start and args.end):
+                parser.exit(
+                    2,
+                    "请传入 --case-id 跑回归样例，"
+                    "或同时传入 --tenant/--store/--sku/--start/--end 查库\n",
+                )
+            w_start = _parse_cli_date(args.start)
+            w_end = _parse_cli_date(args.end)
+            assert w_start is not None and w_end is not None
+            term_obs: dict[str, list[dict[str, Any]]] | None = None
+            extra_reg = None
+            if args.terminal_file:
+                raw_tf = _yaml.safe_load(Path(args.terminal_file).read_text(encoding="utf-8"))
+                if isinstance(raw_tf, dict):
+                    term_obs = raw_tf.get("observations") or raw_tf
+                    if isinstance(raw_tf.get("identity_registry"), dict):
+                        extra_reg = parse_identity_registry(raw_tf["identity_registry"])
+            with rls_session(
+                args.tenant,
+                args.user,
+                args.role,
+                engine=app_engine(),
+                read_only=True,
+            ) as session:
+                rep = diagnose_case_from_db(
+                    session,
+                    args.tenant,
+                    case_id=args.label or f"DB-{args.store}-{args.sku}",
+                    store_canonical_key=args.store,
+                    canonical_sku=args.sku,
+                    channel=args.channel,
+                    window_start=w_start,
+                    window_end=w_end,
+                    role=args.role,
+                    pack_key=args.pack_key,
+                    terminal_observations=term_obs,
+                    extra_identity_registry=extra_reg,
+                )
+            payload = render_report_for_role(rep, args.role)
+
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(payload["verified_summary_text"])
+        return 0
+
+    if cmd == "diagnose-benchmark":
+        from shangmao.diagnosis import run_diagnosis_benchmark
+
+        b_rep = run_diagnosis_benchmark(
+            regression_path=Path(args.cases_file) if args.cases_file else None,
+            mechanism_cases_path=(
+                Path(args.mechanism_cases_file) if args.mechanism_cases_file else None
+            ),
+        )
+        if args.json:
+            print(json.dumps(b_rep.to_dict(), ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"机制诊断同批样例对照（{b_rep.suite_id} | 口径={b_rep.data_authenticity} | "
+                f"真实业务验收={b_rep.is_business_acceptance}）"
+            )
+            for agg in b_rep.aggregates:
+                print(
+                    f"  {agg.method_name:28s} "
+                    f"故障点={agg.fault_stage_hits}/{agg.total_cases} "
+                    f"证据回查={agg.evidence_traceable_hits}/{agg.total_cases} "
+                    f"克制={agg.restraint_hits}/{agg.total_cases} "
+                    f"动作改判={agg.action_decision_hits}/{agg.total_cases} "
+                    f"四项全过={agg.all_four_pass_hits}/{agg.total_cases}"
+                )
+        mech_agg = next(a for a in b_rep.aggregates if a.method_name == "mechanism_diagnosis")
+        return 0 if mech_agg.all_four_pass_hits == mech_agg.total_cases else 1
+
+    if cmd == "growth-skills":
+        from shangmao.diagnosis import list_registered_skills
+
+        specs = list_registered_skills()
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "read_only": True,
+                        "auto_writeback_allowed": False,
+                        "count": len(specs),
+                        "skills": [s.to_summary_dict() for s in specs],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print(f"已注册 {len(specs)} 个可复用增长机制诊断技能（全只读、零自动写回）：")
+            for s in specs:
+                erp_tag = (
+                    "ERP现成可用"
+                    if "erp_ready" in s.status
+                    else "需补终端POS/菜单快照"
+                )
+                chain_str = " → ".join(st.label for st in s.shortest_business_chain)
+                print(f"  - {s.skill_id} (v{s.version}) [{erp_tag}]  {s.title}")
+                print(f"      目标决策：{s.target_decision}")
+                print(f"      业务链：{chain_str}")
+        return 0
+
+    if cmd == "diagnose-growth":
+        from shangmao.db.engine import app_engine
+        from shangmao.db.session import rls_session
+        from shangmao.diagnosis import (
+            diagnose_credit_stuffing_from_db,
+            diagnose_hidden_churn_from_db,
+            diagnose_people_supply_from_db,
+            diagnose_whitespace_from_db,
+            render_report_for_role,
+        )
+
+        skill_alias = {
+            "whitespace": "sellable_not_sold_whitespace",
+            "sellable_not_sold_whitespace": "sellable_not_sold_whitespace",
+            "hidden-churn": "apparent_churn_hidden_blocker",
+            "apparent_churn_hidden_blocker": "apparent_churn_hidden_blocker",
+            "credit-stuffing": "credit_fueled_growth_or_stuffing",
+            "credit_fueled_growth_or_stuffing": "credit_fueled_growth_or_stuffing",
+            "people-supply": "sales_org_incentive_supply_diag",
+            "sales_org_incentive_supply_diag": "sales_org_incentive_supply_diag",
+        }[args.skill]
+
+        try:
+            with rls_session(
+                args.tenant,
+                args.user,
+                args.role,
+                engine=app_engine(),
+                read_only=True,
+            ) as session:
+                if skill_alias == "sellable_not_sold_whitespace":
+                    if not (args.sku and args.start and args.end):
+                        parser.exit(
+                            2,
+                            "whitespace 技能必填 --sku、--start、--end\n",
+                        )
+                    w0 = _parse_cli_date(args.start)
+                    w1 = _parse_cli_date(args.end)
+                    assert w0 is not None and w1 is not None
+                    rep = diagnose_whitespace_from_db(
+                        session,
+                        args.tenant,
+                        case_id=args.label or f"WS-{args.store}-{args.sku}",
+                        store_canonical_key=args.store,
+                        canonical_sku=args.sku,
+                        window_start=w0,
+                        window_end=w1,
+                        role=args.role,
+                        credit_limit_cents=args.credit_limit_cents,
+                        business_posture=args.posture,
+                    )
+                elif skill_alias == "apparent_churn_hidden_blocker":
+                    aod = _parse_cli_date(args.as_of) if args.as_of else date.today()
+                    assert aod is not None
+                    rep = diagnose_hidden_churn_from_db(
+                        session,
+                        args.tenant,
+                        case_id=args.label or f"CHURN-{args.store}",
+                        store_canonical_key=args.store,
+                        as_of_date=aod,
+                        role=args.role,
+                        lookback_days=int(args.lookback_days),
+                        credit_limit_cents=args.credit_limit_cents,
+                        business_posture=args.posture,
+                    )
+                elif skill_alias == "sales_org_incentive_supply_diag":
+                    aod = _parse_cli_date(args.as_of) if args.as_of else date.today()
+                    assert aod is not None
+                    rep = diagnose_people_supply_from_db(
+                        session,
+                        args.tenant,
+                        case_id=args.label or f"PEOPLE-{args.store}",
+                        store_canonical_key=args.store,
+                        as_of_date=aod,
+                        role=args.role,
+                        credit_limit_cents=args.credit_limit_cents,
+                        business_posture=args.posture,
+                    )
+                else:
+                    if not (
+                        args.baseline_start
+                        and args.baseline_end
+                        and args.start
+                        and args.end
+                    ):
+                        parser.exit(
+                            2,
+                            "credit-stuffing 技能必填 --baseline-start/--baseline-end/"
+                            "--start/--end\n",
+                        )
+                    b0 = _parse_cli_date(args.baseline_start)
+                    b1 = _parse_cli_date(args.baseline_end)
+                    c0 = _parse_cli_date(args.start)
+                    c1 = _parse_cli_date(args.end)
+                    assert b0 and b1 and c0 and c1
+                    rep = diagnose_credit_stuffing_from_db(
+                        session,
+                        args.tenant,
+                        case_id=args.label or f"CS-{args.store}",
+                        store_canonical_key=args.store,
+                        baseline_start=b0,
+                        baseline_end=b1,
+                        current_start=c0,
+                        current_end=c1,
+                        role=args.role,
+                        business_posture=args.posture,
+                    )
+        except (PermissionError, LookupError, ValueError) as exc:
+            parser.exit(2, f"增长机制诊断失败：{exc}\n")
+
+        payload = render_report_for_role(rep, args.role)
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(payload["verified_summary_text"])
+        return 0
+
+    if cmd == "meta-diagnose":
+        from shangmao.db.engine import app_engine
+        from shangmao.db.session import rls_session
+        from shangmao.diagnosis import run_meta_thinking_diagnosis_from_db
+
+        aod = _parse_cli_date(args.as_of) if args.as_of else date.today()
+        assert aod is not None
+        try:
+            with rls_session(
+                args.tenant,
+                args.user,
+                args.role,
+                engine=app_engine(),
+                read_only=True,
+            ) as session:
+                meta_res = run_meta_thinking_diagnosis_from_db(
+                    session,
+                    args.tenant,
+                    query=args.query,
+                    store_canonical_key=args.store,
+                    as_of_date=aod,
+                    role=args.role,
+                    case_id=args.label or f"META-{args.store}",
+                    canonical_sku=args.sku,
+                    window_start=_parse_cli_date(args.start) if args.start else None,
+                    window_end=_parse_cli_date(args.end) if args.end else None,
+                    baseline_start=(
+                        _parse_cli_date(args.baseline_start) if args.baseline_start else None
+                    ),
+                    baseline_end=_parse_cli_date(args.baseline_end) if args.baseline_end else None,
+                    lookback_days=int(args.lookback_days),
+                    credit_limit_cents=args.credit_limit_cents,
+                    business_posture=args.posture,
+                )
+        except (PermissionError, LookupError, ValueError) as exc:
+            parser.exit(2, f"四层增长元思考诊断失败：{exc}\n")
+
+        out = meta_res.to_dict()
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            rp = out["routing_plan"]
+            print(
+                f"四层元思考诊断（定性={rp['problem_type_label']} / "
+                f"对象={rp['analysis_object_label']} "
+                f"/ 选用技能={','.join(rp['selected_skill_ids'])}）"
+            )
+            print(f"排噪结论：{out['noise_filter']['adjusted_baseline_note']}")
+            for r in out["executed_reports"]:
+                print(r["verified_summary_text"])
+        return 0
+
+    if cmd == "flywheel-demo":
+        from shangmao.diagnosis import run_flywheel_demo
+
+        demo_out = run_flywheel_demo()
+        if args.json:
+            print(json.dumps(demo_out, ensure_ascii=False, indent=2))
+        else:
+            bt = demo_out["time_split_backtest"]
+            pk = demo_out["candidate_learning_pack"]
+            gt = demo_out["promotion_gate"]
+            print(
+                f"增长诊断自优化飞轮演示（口径={demo_out['data_authenticity']} | "
+                f"真实业务验收={demo_out['is_business_acceptance']}）"
+            )
+            print(
+                f"  候选学习包：{pk['pack_id']}"
+                f"（状态={pk['status']}，自动生效={pk['auto_applied']}）"
+            )
+            print(
+                f"  时间切分回测：{bt['gate_status']}（样本={bt['sample_count']}，"
+                f"基线命中率={bt['baseline_metrics']['fault_precision']} → "
+                f"候选命中率={bt['candidate_metrics']['fault_precision']}）"
+            )
+            print(
+                f"  四道门禁结果：{gt['promotion_status']}（当前生效版本={gt['active_version']}，"
+                f"回滚锚点={gt['rollback_to_version']}）"
+            )
+            for reason in gt["reasons"]:
+                print(f"    - {reason}")
+        return 0
+
+    if cmd == "flywheel-run":
+        from shangmao.db.engine import app_engine
+        from shangmao.db.session import rls_session
+        from shangmao.diagnosis import run_flywheel_learning_cycle_db
+
+        aod = _parse_cli_date(args.as_of) if args.as_of else date.today()
+        assert aod is not None
+        try:
+            with rls_session(args.tenant, args.user, args.role, engine=app_engine()) as session:
+                out = run_flywheel_learning_cycle_db(
+                    session,
+                    args.tenant,
+                    as_of_date=aod,
+                    role=args.role,
+                    triggered_by="manual",
+                    min_feedback_samples=args.min_samples,
+                    min_erp_stores=args.min_stores,
+                )
+        except (PermissionError, ValueError, LookupError) as exc:
+            parser.exit(2, f"飞轮持续回测运行失败：{exc}\n")
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            bf = out["backfill"]
+            print(
+                f"持续自学习飞轮已完成（截至 {out['as_of_date']} | "
+                f"自动改生产={out['auto_applied']}）"
+            )
+            print(
+                f"  实绩回填：更新 {bf['updated_count']} 条"
+                f"（改善 {bf['improved_count']} / 无变化 {bf['no_change_count']} / "
+                f"误报 {bf['false_positive_count']}）"
+            )
+            print(
+                f"  回测赛马：{out['backtest_runs_count']} 场 | "
+                f"新生成待老板签认提案：{out['new_proposals_count']} 项"
+            )
+        return 0
+
+    if cmd == "evolution-card":
+        from shangmao.db.engine import app_engine
+        from shangmao.db.session import rls_session
+        from shangmao.diagnosis import build_boss_evolution_card_db
+
+        try:
+            with rls_session(
+                args.tenant, args.user, args.role, engine=app_engine(), read_only=True
+            ) as session:
+                card = build_boss_evolution_card_db(session, args.tenant, role=args.role)
+        except (PermissionError, ValueError, LookupError) as exc:
+            parser.exit(2, f"获取老板进化签认卡失败：{exc}\n")
+        if args.json:
+            print(json.dumps(card, ensure_ascii=False, indent=2))
+        else:
+            print(card["headline"])
+            for p in card["pending_proposals"]:
+                print(f"  - [{p['proposal_id']}] ({p['status']}) {p['title']}")
+                print(f"    {p['plain_summary']}")
+        return 0
+
+    if cmd == "proposal-approve":
+        from shangmao.db.engine import app_engine
+        from shangmao.db.session import rls_session
+        from shangmao.diagnosis import approve_learning_proposal_db
+
+        try:
+            with rls_session(args.tenant, args.user, args.role, engine=app_engine()) as session:
+                res = approve_learning_proposal_db(
+                    session,
+                    args.tenant,
+                    args.proposal,
+                    approved_by=args.approved_by or args.user,
+                    role=args.role,
+                    decision_note=args.note or "",
+                )
+        except (PermissionError, ValueError, LookupError) as exc:
+            parser.exit(2, f"签认提案失败：{exc}\n")
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"已签认晋级：{res['proposal_id']} -> 生效版本 {res['active_version']}"
+                f"（一键回滚锚点：{res['rollback_to_version']}）"
+            )
+        return 0
+
+    if cmd == "policy-rollback":
+        from shangmao.db.engine import app_engine
+        from shangmao.db.session import rls_session
+        from shangmao.diagnosis import rollback_skill_policy_db
+
+        try:
+            with rls_session(args.tenant, args.user, args.role, engine=app_engine()) as session:
+                res = rollback_skill_policy_db(
+                    session,
+                    args.tenant,
+                    args.skill,
+                    actor_id=args.user,
+                    role=args.role,
+                    reason=args.reason or "",
+                )
+        except (PermissionError, ValueError, LookupError) as exc:
+            parser.exit(2, f"策略回滚失败：{exc}\n")
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"已一键回滚：{res['skill_id']} {res['rolled_back_from']} -> "
+                f"{res['restored_version']}"
+            )
+        return 0
+
+    if cmd == "kb-sync-pack":
+        from shangmao.db.engine import app_engine
+        from shangmao.db.session import rls_session
+        from shangmao.diagnosis import export_desensitized_kb_sync_pack_db
+
+        try:
+            with rls_session(
+                args.tenant, args.user, args.role, engine=app_engine(), read_only=True
+            ) as session:
+                kb_pack = export_desensitized_kb_sync_pack_db(
+                    session, args.tenant, role=args.role, mark_exported=False
+                )
+        except (PermissionError, ValueError, LookupError) as exc:
+            parser.exit(2, f"导出脱敏知识库回流包失败：{exc}\n")
+        print(json.dumps(kb_pack, ensure_ascii=False, indent=2))
+        return 0
+
+    if cmd == "candidate-proposals":
+        from shangmao.diagnosis import (
+            build_candidate_learning_pack_from_proposals,
+            load_candidate_algorithm_proposals,
+        )
+
+        prop_reg = load_candidate_algorithm_proposals()
+        prop_pack = build_candidate_learning_pack_from_proposals(prop_reg)
+        prop_out = {
+            "read_only": True,
+            "auto_applied": False,
+            "production_defaults_modified": False,
+            "registry": prop_reg.to_dict(),
+            "candidate_learning_pack": prop_pack.to_dict(),
+        }
+        if args.json:
+            print(json.dumps(prop_out, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"多店实证候选算法提案（包={prop_reg.pack_id} | 状态={prop_reg.status} | "
+                f"自动生效={prop_reg.auto_applied} | 卫生检查={prop_reg.hygiene_ok}）"
+            )
+            for prop_item in prop_reg.proposals:
+                print(
+                    f"  - [{prop_item.proposal_id}] {prop_item.title} "
+                    f"(现行={prop_item.current_production_default} -> "
+                    f"候选={prop_item.proposed_default} / "
+                    f"灰度={prop_item.shadow_toggle})"
+                )
+            print(
+                f"  已淘汰/暂缓防呆项：{len(prop_reg.rejected_or_deferred_guardrails)} 条"
+            )
+        return 0
+
+    if cmd == "rolling-backtest":
+        from decimal import Decimal, InvalidOperation
+
+        from shangmao.db.engine import app_engine
+        from shangmao.db.session import rls_session
+        from shangmao.diagnosis import (
+            build_backtest_report_from_erp_rolling,
+            build_candidate_learning_pack_from_proposals,
+            evaluate_promotion_gate,
+            load_candidate_algorithm_proposals,
+        )
+        from shangmao.eval_v2.rolling_backtest import run_erp_rolling_backtest_db
+
+        try:
+            h_start = date.fromisoformat(args.start) if args.start else None
+            h_end = date.fromisoformat(args.end) if args.end else None
+            cost_ratio = Decimal(str(args.max_missing_cost_ratio))
+            if not cost_ratio.is_finite() or cost_ratio < Decimal("0") or cost_ratio > Decimal("1"):
+                raise ValueError("max_missing_cost_ratio 必须在 [0, 1] 之间")
+            with rls_session(
+                args.tenant, args.user, args.role, engine=app_engine(), read_only=True
+            ) as session:
+                rb_report = run_erp_rolling_backtest_db(
+                    session,
+                    args.tenant,
+                    history_start=h_start,
+                    history_end=h_end,
+                    train_window_days=args.train_days,
+                    horizon_days=args.horizon_days,
+                    embargo_days=args.embargo_days,
+                    top_k=args.top_k,
+                    min_folds=args.min_folds,
+                    min_samples=args.min_samples,
+                    metric_scope=args.scope,
+                    max_missing_cost_ratio=cost_ratio,
+                    require_return_coverage=bool(args.require_returns),
+                )
+        except (PermissionError, ValueError, LookupError, InvalidOperation) as exc:
+            parser.exit(2, f"ERP 历史滚动回测失败：{exc}\n")
+
+        rb_reg = load_candidate_algorithm_proposals()
+        rb_pack = build_candidate_learning_pack_from_proposals(rb_reg)
+        bt_bridge = build_backtest_report_from_erp_rolling(
+            rb_report,
+            candidate_strategy_id=args.candidate_strategy,
+            min_samples=args.min_samples,
+        )
+        gate_preview = evaluate_promotion_gate(
+            rb_pack, backtest_report=bt_bridge, regression_passed=True
+        )
+        rb_out = rb_report.to_dict()
+        rb_out["flywheel_backtest_bridge"] = bt_bridge.to_dict()
+        rb_out["promotion_gate_preview"] = gate_preview.to_dict()
+        if args.json:
+            print(json.dumps(rb_out, ensure_ascii=False, indent=2))
+        else:
+            print(rb_report.render_summary_text())
+            for strat in rb_report.strategies:
+                print(
+                    f"  - {strat.strategy_id}: WMAPE={strat.wmape} | "
+                    f"TopK命中={strat.topk_hit_rate} | "
+                    f"跨店胜出={strat.store_win_ratio} | "
+                    f"估算毛利(分)={strat.estimated_gross_profit_cents}"
+                )
+            print(f"  四门禁预检：{gate_preview.promotion_status}")
+        return 0
+
     parser.exit(2, f"未知 v2 子命令: {cmd}\n")
     return 2
 
@@ -2591,6 +3148,148 @@ def main() -> int:
             p_ab.add_argument("--expected-manifest-sha256", default=None)
             p_ab.add_argument("--seed", type=int, default=2026)
             p_ab.add_argument("--json", action="store_true")
+
+            p_dm = v2_sub.add_parser("diagnose-mechanism")
+            p_dm.add_argument("--case-id", default=None)
+            p_dm.add_argument("--cases-file", default=None)
+            p_dm.add_argument("--tenant", default=None)
+            p_dm.add_argument("--store", default=None)
+            p_dm.add_argument("--sku", default=None)
+            p_dm.add_argument("--pack-key", default=None)
+            p_dm.add_argument("--channel", default="catering_qr_menu")
+            p_dm.add_argument("--start", default=None)
+            p_dm.add_argument("--end", default=None)
+            p_dm.add_argument("--terminal-file", default=None)
+            p_dm.add_argument("--label", default=None)
+            p_dm.add_argument("--role", default="boss")
+            p_dm.add_argument("--user", default="cli-boss")
+            p_dm.add_argument("--json", action="store_true")
+
+            p_db = v2_sub.add_parser("diagnose-benchmark")
+            p_db.add_argument("--cases-file", default=None)
+            p_db.add_argument("--mechanism-cases-file", default=None)
+            p_db.add_argument("--json", action="store_true")
+
+            p_gs = v2_sub.add_parser("growth-skills")
+            p_gs.add_argument("--json", action="store_true")
+
+            p_dg = v2_sub.add_parser("diagnose-growth")
+            p_dg.add_argument(
+                "--skill",
+                required=True,
+                choices=[
+                    "whitespace",
+                    "hidden-churn",
+                    "credit-stuffing",
+                    "people-supply",
+                    "sellable_not_sold_whitespace",
+                    "apparent_churn_hidden_blocker",
+                    "credit_fueled_growth_or_stuffing",
+                    "sales_org_incentive_supply_diag",
+                ],
+            )
+            p_dg.add_argument("--tenant", required=True)
+            p_dg.add_argument("--store", required=True)
+            p_dg.add_argument("--sku", default=None)
+            p_dg.add_argument("--start", default=None)
+            p_dg.add_argument("--end", default=None)
+            p_dg.add_argument("--as-of", default=None)
+            p_dg.add_argument("--lookback-days", type=int, default=180)
+            p_dg.add_argument("--baseline-start", default=None)
+            p_dg.add_argument("--baseline-end", default=None)
+            p_dg.add_argument("--credit-limit-cents", type=int, default=None)
+            p_dg.add_argument(
+                "--posture",
+                default="unspecified",
+                choices=["unspecified", "balanced", "defensive", "offensive"],
+            )
+            p_dg.add_argument("--label", default=None)
+            p_dg.add_argument("--role", default="boss")
+            p_dg.add_argument("--user", default="cli-boss")
+            p_dg.add_argument("--json", action="store_true")
+
+            p_md = v2_sub.add_parser("meta-diagnose")
+            p_md.add_argument("--query", required=True)
+            p_md.add_argument("--tenant", required=True)
+            p_md.add_argument("--store", required=True)
+            p_md.add_argument("--sku", default=None)
+            p_md.add_argument("--start", default=None)
+            p_md.add_argument("--end", default=None)
+            p_md.add_argument("--as-of", default=None)
+            p_md.add_argument("--lookback-days", type=int, default=180)
+            p_md.add_argument("--baseline-start", default=None)
+            p_md.add_argument("--baseline-end", default=None)
+            p_md.add_argument("--credit-limit-cents", type=int, default=None)
+            p_md.add_argument(
+                "--posture",
+                default="unspecified",
+                choices=["unspecified", "balanced", "defensive", "offensive"],
+            )
+            p_md.add_argument("--label", default=None)
+            p_md.add_argument("--role", default="boss")
+            p_md.add_argument("--user", default="cli-boss")
+            p_md.add_argument("--json", action="store_true")
+
+            p_fd = v2_sub.add_parser("flywheel-demo")
+            p_fd.add_argument("--json", action="store_true")
+
+            p_fr = v2_sub.add_parser("flywheel-run")
+            p_fr.add_argument("--tenant", required=True)
+            p_fr.add_argument("--as-of", default=None)
+            p_fr.add_argument("--min-samples", type=int, default=3)
+            p_fr.add_argument("--min-stores", type=int, default=4)
+            p_fr.add_argument("--role", default="boss")
+            p_fr.add_argument("--user", default="cli-boss")
+            p_fr.add_argument("--json", action="store_true")
+
+            p_ec = v2_sub.add_parser("evolution-card")
+            p_ec.add_argument("--tenant", required=True)
+            p_ec.add_argument("--role", default="boss")
+            p_ec.add_argument("--user", default="cli-boss")
+            p_ec.add_argument("--json", action="store_true")
+
+            p_pa = v2_sub.add_parser("proposal-approve")
+            p_pa.add_argument("--tenant", required=True)
+            p_pa.add_argument("--proposal", required=True)
+            p_pa.add_argument("--approved-by", default=None)
+            p_pa.add_argument("--note", default="")
+            p_pa.add_argument("--role", default="boss")
+            p_pa.add_argument("--user", default="cli-boss")
+            p_pa.add_argument("--json", action="store_true")
+
+            p_pr = v2_sub.add_parser("policy-rollback")
+            p_pr.add_argument("--tenant", required=True)
+            p_pr.add_argument("--skill", required=True)
+            p_pr.add_argument("--reason", default="")
+            p_pr.add_argument("--role", default="boss")
+            p_pr.add_argument("--user", default="cli-boss")
+            p_pr.add_argument("--json", action="store_true")
+
+            p_kb = v2_sub.add_parser("kb-sync-pack")
+            p_kb.add_argument("--tenant", required=True)
+            p_kb.add_argument("--role", default="boss")
+            p_kb.add_argument("--user", default="cli-boss")
+
+            p_cp = v2_sub.add_parser("candidate-proposals")
+            p_cp.add_argument("--json", action="store_true")
+
+            p_rb = v2_sub.add_parser("rolling-backtest")
+            p_rb.add_argument("--tenant", required=True)
+            p_rb.add_argument("--start", default=None)
+            p_rb.add_argument("--end", default=None)
+            p_rb.add_argument("--train-days", type=int, default=28)
+            p_rb.add_argument("--horizon-days", type=int, default=7)
+            p_rb.add_argument("--embargo-days", type=int, default=0)
+            p_rb.add_argument("--top-k", type=int, default=20)
+            p_rb.add_argument("--min-folds", type=int, default=2)
+            p_rb.add_argument("--min-samples", type=int, default=5)
+            p_rb.add_argument("--scope", default="item", choices=["item", "portfolio"])
+            p_rb.add_argument("--max-missing-cost-ratio", default="0.10")
+            p_rb.add_argument("--require-returns", action="store_true")
+            p_rb.add_argument("--candidate-strategy", default=None)
+            p_rb.add_argument("--role", default="boss")
+            p_rb.add_argument("--user", default="cli-boss")
+            p_rb.add_argument("--json", action="store_true")
         if name == "users":
             u_sub = command.add_subparsers(dest="users_command", required=True)
 

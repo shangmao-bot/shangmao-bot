@@ -21,6 +21,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -30,12 +31,13 @@ from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import unquote
 
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from shangmao.actions.loop import MAX_DAILY_PUSH_CAP, get_role_home_today_todos
@@ -71,6 +73,11 @@ from shangmao.api.cockpit_schemas import (
     AdvisorSuggestion,
 )
 from shangmao.config import config_directory
+from shangmao.diagnosis import (
+    BusinessPosture,
+    classify_query_and_select_skills,
+    run_meta_thinking_diagnosis_from_db,
+)
 from shangmao.inventory.expiry_clearance_estimator import evaluate_expiry_clearance
 from shangmao.llm.gateway import GatewayError, LLMGateway
 from shangmao.llm.verifier import verify_text
@@ -92,10 +99,7 @@ from shangmao.security.egress import (
     EgressPolicy,
     StorePseudonymizer,
 )
-from shangmao.semantic.gross_margin_waterfall import (
-    compute_gross_margin_waterfall_db,
-    render_waterfall_summary,
-)
+from shangmao.semantic.gross_margin_waterfall import compute_gross_margin_waterfall_db
 from shangmao.v2_runtime import (
     SALES_SAFE_TODO_DETAIL,
     V2RuntimeContext,
@@ -119,6 +123,7 @@ _LOCAL_ONLY_INTENTS: frozenset[str] = frozenset(
         "expenses",
         "safety_floor",
         "inventory_expiry",
+        "growth_meta_diagnosis",
     }
 )
 
@@ -327,19 +332,62 @@ _ROLE_LABELS: dict[str, str] = {
 }
 
 _INTENT_LABELS: dict[str, str] = {
-    "overview": "经营全貌速览",
-    "alerts": "经营预警雷达",
-    "margin_waterfall": "毛利与三因子瀑布",
-    "attribution": "营收波动归因",
-    "top_products_customers": "商品动销与客户结构",
-    "inventory_expiry": "库存与临期死货",
-    "today_actions": "今日要办与决策闭环",
-    "safety_floor": "资金安全带与数据体检",
-    "efficiency": "团队人效排行",
-    "fulfillment": "仓配发货与盘点履约",
-    "expenses": "应收回款与费用投产",
-    "weekly": "周度经营趋势",
-    "help": "啄客AI 参谋使用与接入指南",
+    "overview": "这段时间生意全貌",
+    "alerts": "现在最要紧的风险",
+    "margin_waterfall": "赚了多少毛利、差在哪",
+    "attribution": "生意为什么涨跌",
+    "top_products_customers": "畅销品与停购老店",
+    "inventory_expiry": "库存与快过期的货",
+    "today_actions": "今天先办哪几件事",
+    "safety_floor": "资金风险与账本体检",
+    "efficiency": "业务团队业绩排行",
+    "fulfillment": "发货履约与仓库盘点",
+    "expenses": "客户欠款与费用明细",
+    "weekly": "最近几周走势",
+    "growth_meta_diagnosis": "老店停购与业务排查",
+    "help": "使用指南与 ERP 接入",
+}
+
+_WATERFALL_DIM_ZH: dict[str, str] = {
+    "brand_x_channel": "按品牌和渠道",
+    "category_x_channel": "按品类和渠道",
+    "category_x_region": "按品类和片区",
+}
+
+_WATERFALL_LOCK_ZH: dict[str, str] = {
+    "locked_overlapping_periods": "对比的两个月份有重叠",
+    "locked_invalid_line_data": "账本里有异常订单明细，需先核清原单",
+    "locked_incomplete_data_coverage": (
+        "上月或本月有部分日期的账本还没同步完整，先不算以免算偏"
+    ),
+    "locked_negative_sales_bucket": "部分分类当月退货大于销售，需先核清退货单",
+    "locked_zero_sales_nonzero_margin_bucket": "有零销售但带毛利变动的记录，需先核对成本单",
+    "locked_empty_period": "上月或本月缺少可对比的已确认销售订单",
+    "locked_zero_price_missing_cost": "部分赠品或零元单缺少进价",
+    "locked_insufficient_cost_coverage": "缺进价的商品占比偏高，先不算以免毛利算偏",
+    "locked_unlinked_reversal": "有未关联原单的红冲退货单，需先对账核清",
+    "locked_cross_period_reversal": "有跨月红冲退货单，需先核清归属月份",
+    "locked_identity_check_failed": "分项加总未能严丝合缝对平，按财务底线先不算",
+}
+
+_SAFETY_INV_ZH: dict[str, str] = {
+    "sf_01_ar_overdue_or_credit_breach": "超期欠款/超授信",
+    "sf_02_payment_vs_ar_gap": "收款与欠款未对平",
+    "sf_03_large_negative_stock": "大额负库存",
+    "sf_04_large_return_or_reversal": "大额退货/跨月红冲",
+    "sf_05_expired_policy_in_use": "过期价格政策仍在用",
+    "sf_06_verified_cost_inversion_and_near_expiry": "卖亏本或临期风险",
+}
+
+_DIRTY_CHECK_ZH: dict[str, str] = {
+    "md_01_pack_conversion_missing": "箱瓶换算缺失",
+    "md_02_multi_sku_single_barcode": "一码多品",
+    "md_03_unit_price_3x_mismatch": "单价异常波动",
+    "md_04_spec_family_unmerged": "同品规格未归并",
+    "md_05_terminated_rep_orphan_customer": "离职业务员孤儿客户",
+    "md_06_duplicate_customer_candidate": "疑似重复客户",
+    "md_07_missing_payment_term_or_role": "缺账期或客户类型",
+    "md_08_expired_policy_still_transacting": "过期政策仍在成交",
 }
 
 _VALID_EXPLICIT_INTENTS: frozenset[str] = frozenset(_INTENT_LABELS.keys())
@@ -367,6 +415,37 @@ _INTENT_RULES: tuple[tuple[str, tuple[tuple[str, int], ...]], ...] = (
         ),
     ),
     (
+        "growth_meta_diagnosis",
+        (
+            ("四层元思考", 12),
+            ("增长机制诊断", 12),
+            ("按机制找连接", 12),
+            ("主动控供", 12),
+            ("主动降低销售供给", 12),
+            ("不敢拜访", 10),
+            ("坏账追责", 10),
+            ("交接断档", 10),
+            ("换人断档", 10),
+            ("假流失", 11),
+            ("超期未下单", 10),
+            ("复购断档", 10),
+            ("老店停购", 10),
+            ("可卖未卖", 11),
+            ("组合空白", 10),
+            ("有货没卖动", 11),
+            ("有货但没卖动", 11),
+            ("赊销虚假繁荣", 12),
+            ("压货透支", 11),
+            ("双路径拍板", 11),
+            ("保现金还是放货", 11),
+            ("保现金还是冲量", 11),
+            ("为什么不拿货", 11),
+            ("不拿货", 10),
+            ("不敢供货", 11),
+            ("账期卡住", 10),
+        ),
+    ),
+    (
         "margin_waterfall",
         (
             ("毛利瀑布", 8),
@@ -386,10 +465,12 @@ _INTENT_RULES: tuple[tuple[str, tuple[tuple[str, int], ...]], ...] = (
         "alerts",
         (
             ("高危预警", 8),
+            ("最要紧的风险", 9),
             ("经营预警", 8),
             ("预警雷达", 8),
             ("出血点", 7),
             ("掉单预警", 7),
+            ("卖亏本", 6),
             ("预警", 6),
             ("警报", 6),
             ("报警", 5),
@@ -405,11 +486,14 @@ _INTENT_RULES: tuple[tuple[str, tuple[tuple[str, int], ...]], ...] = (
         (
             ("波动归因", 8),
             ("营收归因", 8),
+            ("为什么涨跌", 9),
+            ("多卖还是少卖", 8),
             ("为什么涨", 7),
             ("为什么跌", 7),
             ("为什么降", 7),
             ("为什么升", 7),
             ("为什么少", 6),
+            ("涨跌", 6),
             ("归因", 6),
             ("波动", 5),
             ("环比", 4),
@@ -422,6 +506,8 @@ _INTENT_RULES: tuple[tuple[str, tuple[tuple[str, int], ...]], ...] = (
         (
             ("今日要办", 8),
             ("今天要办", 8),
+            ("先办哪几件", 9),
+            ("先办什么", 8),
             ("要办", 7),
             ("今天干什么", 8),
             ("今天做什么", 8),
@@ -438,6 +524,8 @@ _INTENT_RULES: tuple[tuple[str, tuple[tuple[str, int], ...]], ...] = (
         "inventory_expiry",
         (
             ("临期清库", 8),
+            ("快过期", 9),
+            ("卖不完", 7),
             ("过期死货", 8),
             ("临期", 7),
             ("死货", 7),
@@ -459,6 +547,7 @@ _INTENT_RULES: tuple[tuple[str, tuple[tuple[str, int], ...]], ...] = (
             ("应收账款", 8),
             ("客户欠款", 8),
             ("费用投产", 8),
+            ("花了多少", 7),
             ("应收", 6),
             ("欠款", 6),
             ("回款", 6),
@@ -594,6 +683,7 @@ class AdvisorPolishContext:
     pure_on_premise: bool
     pseudonymizer: StorePseudonymizer | None = None
     egress_block_notice: str = ""
+    diagnosis_snapshot_candidate: tuple[Any, date] | None = None
 
 
 def classify_advisor_intent(message: str, explicit_intent: str | None = None) -> str:
@@ -716,28 +806,28 @@ def _role_suggestions(role: str, current_intent: str) -> list[AdvisorSuggestion]
 
     pool: list[AdvisorSuggestion] = [
         AdvisorSuggestion(
-            label="本期生意全貌",
-            prompt="本期经营全貌怎么样？净销售、订单和铺货情况如何？",
+            label="这段时间生意怎么样",
+            prompt="这段时间生意怎么样？销售额、订单和铺货情况如何？",
             intent="overview",
         ),
         AdvisorSuggestion(
-            label="查高危预警",
-            prompt="目前有哪些高危经营预警和出血点需要优先处置？",
+            label="最要紧的风险",
+            prompt="现在最要紧的风险有哪些，哪几件要先处理？",
             intent="alerts",
         ),
         AdvisorSuggestion(
-            label="营收波动归因",
-            prompt="本期营收相比上期为什么有波动？有哪些已核实的现场原因？",
+            label="生意为什么涨跌",
+            prompt="这段时间生意相比上期为什么涨跌？一线核实到哪些原因？",
             intent="attribution",
         ),
         AdvisorSuggestion(
-            label="今日要办清单",
-            prompt="今天有哪些待办决策任务需要优先跟进？",
+            label="今天先办哪几件事",
+            prompt="今天先办哪几件事最要紧？",
             intent="today_actions",
         ),
         AdvisorSuggestion(
-            label="畅销品与沉默店",
-            prompt="本期最畅销的重点商品和需要唤回的沉默大客户有哪些？",
+            label="畅销品与停购老店",
+            prompt="最近哪些商品最好卖，哪些重点老店停购了需要回访？",
             intent="top_products_customers",
         ),
     ]
@@ -745,51 +835,51 @@ def _role_suggestions(role: str, current_intent: str) -> list[AdvisorSuggestion]
         pool.insert(
             2,
             AdvisorSuggestion(
-                label="毛利三因子拆解",
-                prompt="毛利和毛利率怎么样？对比上月是什么原因拉动或拖累了毛利？",
+                label="赚了多少毛利",
+                prompt="这段时间赚了多少毛利、毛利率怎么样？对比上月差在哪？",
                 intent="margin_waterfall",
             ),
         )
         pool.append(
             AdvisorSuggestion(
-                label="应收欠款与费用",
-                prompt="当前客户应收欠款、回款和期间费用投产怎么样？",
+                label="看欠款和费用",
+                prompt="现在客户欠款、回款和费用花了多少？",
                 intent="expenses",
             )
         )
     if is_staff:
         pool.append(
             AdvisorSuggestion(
-                label="临期与过期库存",
-                prompt="仓库里有哪些真临期卖不完的货和过期死货需要立刻处理？",
+                label="查快过期的货",
+                prompt="仓库里有哪些快过期卖不完的货和过期死货需要立刻处理？",
                 intent="inventory_expiry",
             )
         )
         pool.append(
             AdvisorSuggestion(
-                label="团队人效排行",
-                prompt="业务员团队本周业绩和开单率排行怎么样？",
+                label="业务团队排行",
+                prompt="业务员团队最近业绩和开单率排行怎么样？",
                 intent="efficiency",
             )
         )
         pool.append(
             AdvisorSuggestion(
-                label="资金安全带体检",
-                prompt="帮我做一次资金安全带和数据健康体检。",
+                label="账本健康体检",
+                prompt="帮我查一下资金风险和账本数据有没有错漏。",
                 intent="safety_floor",
             )
         )
     else:
         pool.append(
             AdvisorSuggestion(
-                label="查可售库存",
-                prompt="帮我看看当前商品可售库存和缺货提醒。",
+                label="查可卖库存",
+                prompt="帮我看看现在商品可卖库存和缺货提醒。",
                 intent="inventory_expiry",
             )
         )
         pool.append(
             AdvisorSuggestion(
-                label="周度业绩趋势",
+                label="最近几周走势",
                 prompt="我负责的片区最近几周销售走势怎么样？",
                 intent="weekly",
             )
@@ -799,12 +889,140 @@ def _role_suggestions(role: str, current_intent: str) -> list[AdvisorSuggestion]
     return filtered[:4]
 
 
+def _infer_posture_from_message(message: str) -> BusinessPosture:
+    msg = message.strip()
+    if any(k in msg for k in ("防守优先", "保现金优先", "偏防守", "防守姿态")):
+        return "defensive"
+    if any(k in msg for k in ("进攻优先", "冲量优先", "偏进攻", "进攻姿态")):
+        return "offensive"
+    if any(k in msg for k in ("均衡", "平衡姿态")):
+        return "balanced"
+    return "unspecified"
+
+
+def _resolve_advisor_diag_target(
+    session: Session,
+    tenant_id: str,
+    message: str,
+    *,
+    as_of_date: date | None = None,
+) -> tuple[str | None, str | None, bool, str | None]:
+    """在当前 RLS 会话内从提问中匹配可见门店与 SKU；未指定门店时按提问场景优先抽样本店。"""
+    rows = (
+        session.execute(
+            text(
+                """
+                SELECT DISTINCT ON (canonical_key) canonical_key, external_code, name
+                FROM v_canonical_customers
+                WHERE tenant_id = :t
+                ORDER BY canonical_key, customer_id ASC
+                LIMIT 300
+                """
+            ),
+            {"t": tenant_id},
+        )
+        .mappings()
+        .all()
+    )
+    candidates: list[tuple[int, str, str]] = []
+    for r in rows:
+        ck = str(r["canonical_key"] or "")
+        nm = str(r["name"] or "")
+        ext = str(r["external_code"] or "")
+        for token in (nm, ext, ck):
+            tok = token.strip()
+            if len(tok) >= 2 and tok in message:
+                candidates.append((len(tok), ck, nm or ck))
+    matched_ck: str | None = None
+    matched_nm: str | None = None
+    explicit = False
+    if candidates:
+        candidates.sort(key=lambda x: -x[0])
+        _, matched_ck, matched_nm = candidates[0]
+        explicit = True
+    elif rows:
+        wants_stale = any(
+            k in message for k in ("停购", "不拿货", "流失", "断档", "控供", "未下单", "掉单")
+        )
+        picked = None
+        if wants_stale and as_of_date is not None:
+            stale_cut = as_of_date - timedelta(days=14)
+            picked = (
+                session.execute(
+                    text(
+                        """
+                        SELECT v.canonical_key, v.name
+                        FROM std_sales_orders o
+                        JOIN v_canonical_customers v
+                          ON v.tenant_id = o.tenant_id
+                         AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
+                        WHERE o.tenant_id = :t
+                          AND o.order_status = 'confirmed'
+                          AND NOT o.is_reversal
+                          AND o.business_date <= :aod
+                        GROUP BY v.canonical_key, v.name
+                        HAVING COUNT(DISTINCT o.order_id) >= 2
+                           AND MAX(o.business_date) <= :stale_cut
+                        ORDER BY COUNT(DISTINCT o.order_id) DESC, MAX(o.business_date) ASC
+                        LIMIT 1
+                        """
+                    ),
+                    {"t": tenant_id, "aod": as_of_date, "stale_cut": stale_cut},
+                )
+                .mappings()
+                .first()
+            )
+        if picked is None:
+            picked = (
+                session.execute(
+                    text(
+                        """
+                        SELECT v.canonical_key, v.name
+                        FROM std_sales_orders o
+                        JOIN v_canonical_customers v
+                          ON v.tenant_id = o.tenant_id
+                         AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
+                        WHERE o.tenant_id = :t
+                          AND o.order_status = 'confirmed'
+                          AND NOT o.is_reversal
+                        ORDER BY o.business_date DESC, o.order_id DESC
+                        LIMIT 1
+                        """
+                    ),
+                    {"t": tenant_id},
+                )
+                .mappings()
+                .first()
+            )
+        if picked is not None:
+            matched_ck = str(picked["canonical_key"])
+            matched_nm = str(picked["name"] or matched_ck)
+        else:
+            matched_ck = str(rows[0]["canonical_key"])
+            matched_nm = str(rows[0]["name"] or matched_ck)
+
+    matched_sku: str | None = None
+    sku_rows = (
+        session.execute(
+            text("SELECT sku FROM std_products WHERE tenant_id = :t LIMIT 200"),
+            {"t": tenant_id},
+        )
+        .scalars()
+        .all()
+    )
+    for sku in sorted((str(s) for s in sku_rows if s), key=len, reverse=True):
+        if len(sku) >= 2 and sku in message:
+            matched_sku = sku
+            break
+    return matched_ck, matched_nm, explicit, matched_sku
+
+
 def _default_mcp_or_demo_action(viewer: ViewerContext) -> AdvisorAction:
     if viewer.is_demo:
-        return AdvisorAction(label="接入自有 ERP 指南", kind="drawer_demo_guide", target="demo")
+        return AdvisorAction(label="怎么接公司 ERP", kind="drawer_demo_guide", target="demo")
     if viewer.auth_method == "session" and not viewer.read_only_token:
-        return AdvisorAction(label="配置 WorkBuddy MCP", kind="drawer_mcp", target="mcp")
-    return AdvisorAction(label="查看工作台总览", kind="tab", target="overview")
+        return AdvisorAction(label="连接电脑 AI 助手", kind="drawer_mcp", target="mcp")
+    return AdvisorAction(label="看生意总览", kind="tab", target="overview")
 
 
 def _load_runtime_strict(
@@ -1147,61 +1365,60 @@ def build_advisor_draft(
     safe_tool_rows: list[dict[str, Any]] = []
     polish_base_reply = ""
     local_reply_suffix = ""
+    diag_snapshot_candidate: tuple[Any, date] | None = None
     intent_allows_polish = intent not in _LOCAL_ONLY_INTENTS and intent != "help"
     engine_mode: Literal["deterministic", "llm_verified", "permission_denied", "offline_demo"] = (
         "deterministic"
     )
     disclosure = (
-        f"数据区间 {period_span} · 截数 {filters.as_of_date} · "
-        "确定性 SQL 实时核算（NULL 待核 ≠ 0，模型永不自行算账）"
+        f"数据区间 {period_span} · 账本截数 {filters.as_of_date} · "
+        "数字直接从本机账本实时核算，缺数据标“待核”绝不补 0"
     )
 
     # ── 1. 帮助与接入指南 ───────────────────────────────────────────────────────
     if intent == "help":
         scope_desc = (
-            "全盘经营、预警雷达、毛利瀑布、应收费用、库存临期与原单核查"
+            "全盘生意、风险预警、毛利明细、客户欠款、临期库存和原单核查"
             if can_fin
             else (
-                "门店动销、商品排行、库存/仓配与团队人效（财务毛利按权限隔离）"
+                "门店动销、商品排行、库存发货与团队业绩（财务毛利按权限隔离）"
                 if is_staff
-                else (
-                    "本人辖区门店销量、铺货进度、可售库存与今日要办"
-                    "（成本与他区数据已由数据库层隔离）"
-                )
+                else "你负责片区的门店销量、铺货进度、可卖库存和今日待办"
             )
         )
         polish_base_reply = (
-            f"你好！我是「啄客AI 参谋」，当前按【{role_label}】权限为你实时查数。"
-            f"你可以直接打字提问，我会调用底层确定性 SQL 引擎秒级给出核实数字与可点原单，"
-            f"覆盖范围：{scope_desc}。"
+            f"你好！我是「啄客AI 参谋」，现在按【{role_label}】权限帮你查账。"
+            f"你直接打字问就行，所有数字都实时查公司真实账本并附可点原单，"
+            f"可以帮你看：{scope_desc}。"
         )
         bullets = [
-            "直接问经营概况：例如“本期卖了多少钱？铺货率怎么样？”",
-            "直接查高危出血点：例如“目前有哪些高危预警？哪些大客户掉单了？”",
-            "直接追变动原因：例如“本期营收为什么波动？今天优先办哪几件事？”",
-            "需要用 WorkBuddy / Cursor 深度协同时，"
-            "也可一键复制只读 MCP 配置或导出自有 ERP 接入指引。",
+            "问生意全貌：比如“这段时间卖了多少钱？铺货率怎么样？”",
+            "查高危风险：比如“现在最要紧的风险有哪些？哪个大客户停购了？”",
+            "追背后原因：比如“生意为什么涨跌？今天先办哪几件事？”",
+            "想把自家 ERP 接进来，或在电脑 AI 助手里直接查账，点下面按钮就能拿到指引。",
         ]
         actions = [
-            AdvisorAction(label="查看预警雷达", kind="tab", target="alerts"),
-            AdvisorAction(label="营收波动归因", kind="drawer_attribution", target=""),
+            AdvisorAction(label="看高危风险预警", kind="tab", target="alerts"),
+            AdvisorAction(label="看生意为什么涨跌", kind="drawer_attribution", target=""),
             _default_mcp_or_demo_action(viewer),
         ]
 
-    # ── 2. 毛利与三因子瀑布（仅 boss/finance/admin，永不外发 LLM）────────────────
+    # ── 2. 毛利赚了多少、差在哪（仅 boss/finance/admin，永不外发 LLM）──────────────
     elif intent == "margin_waterfall":
         if not can_fin:
             engine_mode = "permission_denied"
             polish_base_reply = (
-                f"当前岗位（{role_label}）无权查看进价、成本、毛利及价格倒挂金额。"
-                "该隔离由系统权限矩阵与 PostgreSQL 行级安全强制执行，无法绕过。"
+                f"当前岗位（{role_label}）看不到进价、成本、毛利和卖亏本金额，"
+                "按公司权限设置仅对老板和财务开放。"
             )
             bullets = [
-                "你仍可查询本人权限范围内的净销售、订单量、门店铺货、畅滞销商品与跟进待办。",
-                "如需核对毛利口径，请由老板或财务账号登录后查看。",
+                "你仍可以查权限范围内的销售额、订单数、门店铺货、畅销品和跟进待办。",
+                "如需核对毛利，请换老板或财务账号登录查看。",
             ]
             actions = [
-                AdvisorAction(label="看本期经营全貌", kind="ask", target="本期经营全貌怎么样？"),
+                AdvisorAction(
+                    label="看这段时间生意怎么样", kind="ask", target="这段时间生意怎么样？"
+                ),
                 AdvisorAction(label="看畅销品与门店", kind="tab", target="products"),
             ]
         else:
@@ -1229,16 +1446,31 @@ def build_advisor_draft(
             wf_payload = dict(wf.to_internal_payload())
             fk = fin["data"].get("kpi") or {}
             ok = ov["data"].get("kpi") or {}
+            net_sales_c = (
+                fk.get("net_sales_cents")
+                if fk.get("net_sales_cents") is not None
+                else ok.get("net_sales_cents")
+            )
+            gross_sales_c = ok.get("gross_sales_cents")
             gp1 = fk.get("gross_profit_one_cents")
             gm1 = fk.get("gross_margin_one_pct")
             miss_rows = int(fk.get("missing_cost_rows") or 0)
 
+            net_sub = (
+                _fmt_yuan(net_sales_c)
+                if net_sales_c is not None
+                else (
+                    f"未接退货单（已确认订单 {_fmt_yuan(gross_sales_c)}）"
+                    if gross_sales_c is not None
+                    else "未接退货单，暂标待核"
+                )
+            )
             metrics = [
                 AdvisorMetric(
                     label="本期净销售",
-                    value=_fmt_wan(fk.get("net_sales_cents")),
-                    sub=_fmt_yuan(fk.get("net_sales_cents")),
-                    tone="neutral",
+                    value=_fmt_wan(net_sales_c),
+                    sub=net_sub,
+                    tone="warn" if net_sales_c is None else "neutral",
                 ),
                 AdvisorMetric(
                     label="已核毛利一",
@@ -1249,7 +1481,7 @@ def build_advisor_draft(
                 AdvisorMetric(
                     label="前台毛利率",
                     value=_fmt_pct(gm1),
-                    sub="缺成本不硬算" if miss_rows > 0 else "全量有成本",
+                    sub="缺进价的不硬算" if miss_rows > 0 else "全量都有进价成本",
                     tone="warn" if miss_rows > 0 else "good",
                 ),
             ]
@@ -1257,54 +1489,75 @@ def build_advisor_draft(
                 gp2 = int(ok["gross_profit_two_cents"])
                 metrics.append(
                     AdvisorMetric(
-                        label="净额毛利二",
+                        label="扣完费用毛利二",
                         value=_fmt_wan(gp2),
                         sub=_fmt_yuan(gp2),
                         tone="bad" if gp2 < 0 else "good",
                     )
                 )
 
-            wf_summary = render_waterfall_summary(wf)
+            dim_zh = _WATERFALL_DIM_ZH.get(dim, "按品牌和渠道")
             same_month = _is_single_month_span(filters, cur_m)
-            span_note = (
-                ""
-                if same_month
+            if wf_payload.get("computable"):
+                wf_base_gp = wf_payload.get("baseline_gross_margin_cents")
+                wf_cur_gp = wf_payload.get("current_gross_margin_cents")
+                wf_delta_gp = wf_payload.get("total_delta_cents")
+                scale_c = wf_payload.get("scale_effect_cents")
+                mix_c = wf_payload.get("mix_effect_cents")
+                rate_c = wf_payload.get("margin_rate_effect_cents")
+                wf_plain = (
+                    f"对比上月（{base_m} → {cur_m}，{dim_zh}拆解），"
+                    f"月度毛利从 {_fmt_yuan(wf_base_gp)} 变到 {_fmt_yuan(wf_cur_gp)}"
+                    f"（变动 {_fmt_yuan(wf_delta_gp)}）："
+                    f"卖得多/少影响 {_fmt_yuan(scale_c)}，"
+                    f"高低毛利品结构变化影响 {_fmt_yuan(mix_c)}，"
+                    f"单品毛利率升降影响 {_fmt_yuan(rate_c)}。"
+                )
+                gp1_diff = (
+                    gp1 is not None and wf_cur_gp is not None and int(gp1) != int(wf_cur_gp)
+                )
+                diff_note = (
+                    f"（说明：对比拆解固定看 {base_m} 与 {cur_m} 两个整月，"
+                    f"和所选区间 {period_span} 范围略有不同。）"
+                    if (not same_month or gp1_diff)
+                    else ""
+                )
+                bullets.append(
+                    f"对比上月（{base_m} → {cur_m}）毛利差在哪："
+                    f"销量变化 {_fmt_yuan(scale_c)} · "
+                    f"品项结构变化 {_fmt_yuan(mix_c)} · "
+                    f"单品毛利率变化 {_fmt_yuan(rate_c)}。{diff_note}"
+                )
+            else:
+                st_code = str(wf_payload.get("status") or "")
+                plain_lock = _WATERFALL_LOCK_ZH.get(
+                    st_code,
+                    "上月或本月成本/订单数据还不够齐，先不算以免算偏",
+                )
+                wf_plain = (
+                    f"对比上月（{base_m} → {cur_m}）毛利变化暂未自动拆解"
+                    f"（原因：{plain_lock}）。"
+                )
+                bullets.append(f"为什么暂未拆解上月对比（{base_m} → {cur_m}）：{plain_lock}。")
+
+            gross_txt = _fmt_yuan(gross_sales_c)
+            sales_lead = (
+                f"净销售 {_fmt_yuan(net_sales_c)}"
+                if net_sales_c is not None
                 else (
-                    f"（注：下方三因子瀑布固定按相邻自然月 {base_m}→{cur_m} 拆解，"
-                    f"与所选整段区间 {period_span} 口径不同。）"
+                    f"因还没同步退货单，净销售暂标“待核”（已确认订单卖了 {gross_txt}）"
+                    if gross_sales_c is not None
+                    else "净销售待核"
                 )
             )
             polish_base_reply = (
-                f"所选区间（{period_span}）净销售 {_fmt_yuan(fk.get('net_sales_cents'))}，"
-                f"全区间已核毛利一 {_fmt_yuan(gp1)}（毛利率 {_fmt_pct(gm1)}）。"
-                f"{span_note}{wf_summary}"
+                f"这段时间（{period_span}）{sales_lead}，"
+                f"已核毛利一 {_fmt_yuan(gp1)}（毛利率 {_fmt_pct(gm1)}）。{wf_plain}"
             )
-            if wf_payload.get("computable"):
-                wf_cur_gp = wf_payload.get("current_gross_margin_cents")
-                diff_note = ""
-                if gp1 is not None and wf_cur_gp is not None and int(gp1) != int(wf_cur_gp):
-                    diff_note = (
-                        f"（口径说明：瀑布 {cur_m} 本期毛利按自然月可比维度行聚合，"
-                        f"与所选区间 {period_span} 财务已核毛利一统计范围不同）"
-                    )
-                bullets.append(
-                    f"三因子瀑布（自然月 {base_m} → {cur_m}）：基期毛利 "
-                    f"{_fmt_yuan(wf_payload.get('baseline_gross_margin_cents'))}，"
-                    f"本期毛利 {_fmt_yuan(wf_cur_gp)}，"
-                    f"销量规模因子 {_fmt_yuan(wf_payload.get('scale_effect_cents'))}，"
-                    f"结构因子 {_fmt_yuan(wf_payload.get('mix_effect_cents'))}，"
-                    f"毛利率变动因子 {_fmt_yuan(wf_payload.get('margin_rate_effect_cents'))}。"
-                    f"{diff_note}"
-                )
-            else:
-                bullets.append(
-                    f"三因子瀑布（自然月 {base_m} → {cur_m}）当前锁定或待核："
-                    f"{wf_payload.get('lock_reason') or '成本或基期数据不足'}。"
-                )
             if miss_rows > 0:
                 bullets.append(
-                    f"口径提醒：有 {miss_rows} 条销售行缺少成本（涉及收入 "
-                    f"{_fmt_yuan(fk.get('missing_cost_revenue_cents'))}），已按三态口径单列披露。"
+                    f"提醒：有 {miss_rows} 条销售明细缺进价（涉及销售额 "
+                    f"{_fmt_yuan(fk.get('missing_cost_revenue_cents'))}），未计入毛利、绝不瞎估。"
                 )
             dim_margins = (fin["data"].get("dimension_margins") or [])[:3]
             for dm in dim_margins:
@@ -1316,11 +1569,13 @@ def build_advisor_draft(
                     f"毛利一 {dm_gp1}（{dm_gm}）。"
                 )
             actions = [
-                AdvisorAction(label="打开毛利与应收页", kind="tab", target="finance"),
-                AdvisorAction(label="去 V2 看完整瀑布", kind="link", target="/v2"),
-                AdvisorAction(label="查价格倒挂预警", kind="tab", target="alerts"),
+                AdvisorAction(label="看毛利与欠款明细", kind="tab", target="finance"),
+                AdvisorAction(label="看完整月度毛利对比", kind="link", target="/v2"),
+                AdvisorAction(label="看卖亏本的预警", kind="tab", target="alerts"),
             ]
-            disclosure = str(fin["disclosure"].get("caliber_note") or disclosure)
+            disclosure = (
+                f"财务口径（{period_span}）· 仅统计已确认且有进价的订单，缺进价标“待核”绝不硬算"
+            )
 
     # ── 3. 经营预警雷达 ─────────────────────────────────────────────────────────
     elif intent == "alerts":
@@ -1341,25 +1596,25 @@ def build_advisor_draft(
 
         metrics = [
             AdvisorMetric(
-                label="待处理预警",
+                label="待处理风险",
                 value=f"{act_cnt} 项",
                 sub=f"其中高危 {crit_cnt} 项",
                 tone="bad" if crit_cnt > 0 else ("warn" if act_cnt > 0 else "good"),
             ),
             AdvisorMetric(
                 label=(
-                    "涉及核算金额"
+                    "涉及金额"
                     if can_fin
-                    else ("涉及销售影响" if imp_cents is not None else "处置优先级")
+                    else ("涉及销售影响" if imp_cents is not None else "处理优先级")
                 ),
-                value=_fmt_wan(imp_cents) if imp_cents is not None else "按量排序",
-                sub=_fmt_yuan(imp_cents) if imp_cents is not None else "当前岗位仅按单量/件数排序",
+                value=_fmt_wan(imp_cents) if imp_cents is not None else "按单量排",
+                sub=_fmt_yuan(imp_cents) if imp_cents is not None else "当前岗位按单量/件数排序",
                 tone="bad" if (imp_cents or 0) > 0 else "neutral",
             ),
             AdvisorMetric(
                 label="已派人跟进",
                 value=f"{fu_cnt} 项",
-                sub=f"已闭环 {_fmt_int(s.get('handled_count'))} 项",
+                sub=f"已办完 {_fmt_int(s.get('handled_count'))} 项",
                 tone="good" if fu_cnt > 0 else "neutral",
             ),
         ]
@@ -1367,7 +1622,7 @@ def build_advisor_draft(
         if act_cnt == 0:
             polish_base_reply = (
                 f"截至 {radar.get('as_of_date') or filters.as_of_date}，"
-                "当前岗位权限范围内没有未处理的活跃经营预警，各项核心指标处于正常区间。"
+                "当前权限下没有待处理的风险预警，各项经营指标都在正常范围内。"
             )
         else:
             cats = [
@@ -1376,19 +1631,19 @@ def build_advisor_draft(
                 if int(c.get("count") or 0) > 0
             ]
             imp_part = (
-                f" 合计核算影响约 {_fmt_yuan(imp_cents)}。"
+                f" 合计涉及金额约 {_fmt_yuan(imp_cents)}。"
                 if imp_cents is not None and imp_cents > 0
                 else ""
             )
             polish_base_reply = (
                 f"截至 {radar.get('as_of_date') or filters.as_of_date}，"
-                f"共识别 {act_cnt} 项待处理经营预警（高危 {crit_cnt} 项）。"
+                f"共查到 {act_cnt} 项待处理风险（其中高危 {crit_cnt} 项）。"
             )
-            local_reply_suffix = f"{imp_part} 分布：{'、'.join(cats) or '见下方明细'}。"
+            local_reply_suffix = f"{imp_part} 主要是：{'、'.join(cats) or '见下方明细'}。"
             for item in active_list[:5]:
                 sev_zh = "高危" if item.get("severity") == "critical" else "关注"
                 amt_txt = (
-                    f"（影响 {_fmt_yuan(item.get('impact_cents'))}）"
+                    f"（涉及 {_fmt_yuan(item.get('impact_cents'))}）"
                     if item.get("impact_cents") is not None
                     else ""
                 )
@@ -1399,9 +1654,9 @@ def build_advisor_draft(
             doc_refs = _collect_doc_refs_from_alerts(active_list, limit=4)
 
         actions = [
-            AdvisorAction(label="进入预警雷达处置", kind="tab", target="alerts"),
+            AdvisorAction(label="去处理风险预警", kind="tab", target="alerts"),
             AdvisorAction(
-                label="看今日要办清单", kind="ask", target="今天有哪些今日要办决策任务？"
+                label="看今天先办哪几件事", kind="ask", target="今天先办哪几件事最要紧？"
             ),
         ]
         safe_tool_rows = [
@@ -1426,49 +1681,49 @@ def build_advisor_draft(
 
         metrics = [
             AdvisorMetric(
-                label="本期净销售",
+                label="本期销售额",
                 value=_fmt_wan(cur_c),
                 sub=_fmt_yuan(cur_c),
                 tone="neutral",
             ),
             AdvisorMetric(
-                label="基期净销售",
+                label="上期销售额",
                 value=_fmt_wan(base_c),
                 sub=_fmt_yuan(base_c),
                 tone="neutral",
             ),
             AdvisorMetric(
-                label="期间变动额",
+                label="比上期涨跌",
                 value=_fmt_wan(delta_c),
                 sub=f"环比 {_fmt_pct(chg_pct)}",
                 tone="good" if (delta_c or 0) >= 0 else "bad",
             ),
             AdvisorMetric(
-                label="已核实事实",
+                label="一线已核原因",
                 value=f"{len(facts)} 条",
-                sub=f"待核原因 {len(causes)} 项",
+                sub=f"还有 {len(causes)} 项待确认",
                 tone="good" if facts else "warn",
             ),
         ]
         delta_dec = _to_decimal(delta_c)
         if delta_dec is None:
-            dir_desc = "变动待核"
+            dir_desc = "涨跌待核"
         elif delta_dec > 0:
-            dir_desc = f"增加 {_fmt_yuan(delta_dec)}（环比增长 {_fmt_pct(chg_pct)}）"
+            dir_desc = f"多卖了 {_fmt_yuan(delta_dec)}（环比增长 {_fmt_pct(chg_pct)}）"
         elif delta_dec < 0:
             abs_pct = abs(_to_decimal(chg_pct) or Decimal(0))
-            dir_desc = f"减少 {_fmt_yuan(abs(delta_dec))}（环比下降 {_fmt_pct(abs_pct)}）"
+            dir_desc = f"少卖了 {_fmt_yuan(abs(delta_dec))}（环比下降 {_fmt_pct(abs_pct)}）"
         else:
             dir_desc = f"基本持平（环比 {_fmt_pct(chg_pct)}）"
         polish_base_reply = (
-            f"本期（{period_span}）净销售 {_fmt_yuan(cur_c)}，较基期 {_fmt_yuan(base_c)} "
-            f"{dir_desc}；已核实现场原因 {len(facts)} 条、待核原因 {len(causes)} 项。"
+            f"这段时间（{period_span}）实际卖了 {_fmt_yuan(cur_c)}，比上期（{_fmt_yuan(base_c)}）"
+            f"{dir_desc}；一线已核实原因 {len(facts)} 条，还有 {len(causes)} 项待现场确认。"
         )
         raw_summary = str(attr.get("summary_text") or "").strip()
         if raw_summary and raw_summary != polish_base_reply:
-            bullets.append(f"归因摘要：{raw_summary}")
+            bullets.append(f"原因小结：{raw_summary}")
         for f_item in facts[:3]:
-            bullets.append(f"已核事实【{f_item.get('customer_name')}】：{f_item.get('fact_text')}")
+            bullets.append(f"一线已核【{f_item.get('customer_name')}】：{f_item.get('fact_text')}")
             for lnk in (f_item.get("order_links") or [])[:2]:
                 ref = _extract_doc_ref(lnk.get("detail_url"))
                 if ref and len(doc_refs) < 4:
@@ -1480,11 +1735,11 @@ def build_advisor_draft(
                         )
                     )
         for c_txt in causes[:2]:
-            bullets.append(f"待现场复核：{c_txt}")
+            bullets.append(f"待现场确认：{c_txt}")
 
         actions = [
-            AdvisorAction(label="展开完整归因抽屉", kind="drawer_attribution", target=""),
-            AdvisorAction(label="查看周度趋势", kind="tab", target="weekly"),
+            AdvisorAction(label="展开涨跌明细", kind="drawer_attribution", target=""),
+            AdvisorAction(label="看最近几周走势", kind="tab", target="weekly"),
         ]
         safe_tool_rows = [
             {
@@ -1512,37 +1767,38 @@ def build_advisor_draft(
             blk_cnt = dirty_adm.blocking_count
             metrics = [
                 AdvisorMetric(
-                    label="待处置预警",
+                    label="待处理风险",
                     value=f"{act_cnt} 项",
                     sub=f"其中高危 {crit_cnt} 项",
                     tone="bad" if crit_cnt > 0 else ("warn" if act_cnt > 0 else "good"),
                 ),
                 AdvisorMetric(
-                    label="主数据待修脏点",
+                    label="账本待修错漏",
                     value=f"{dirty_cnt} 项",
-                    sub=f"阻断级 {blk_cnt} 项",
+                    sub=f"必须先修 {blk_cnt} 项",
                     tone="bad" if blk_cnt > 0 else ("warn" if dirty_cnt > 0 else "good"),
                 ),
             ]
             polish_base_reply = (
-                f"截至 {eff_day.isoformat()}，系统管理员优先跟进项：活跃经营预警 {act_cnt} 项"
-                f"（高危 {crit_cnt} 项）、主数据脏点 {dirty_cnt} 项（阻断级 {blk_cnt} 项）。"
+                f"截至 {eff_day.isoformat()}，管理员优先处理项：待处理风险 {act_cnt} 项"
+                f"（高危 {crit_cnt} 项）、账本错漏 {dirty_cnt} 项（必须先修 {blk_cnt} 项）。"
             )
             local_reply_suffix = (
-                "（说明：系统管理员不绑定单一业务签收岗，"
-                "如需认领 V2 决策卡请切换老板/财务/运营/仓配账号。）"
+                "（说明：系统管理员不负责具体业务签收，"
+                "如需处理具体业务待办，请切到老板/财务/运营/仓配账号。）"
             )
             for item in al_list[:3]:
                 bullets.append(
-                    f"[预警·{item.get('category_label')}] {item.get('title')} — "
+                    f"[风险·{item.get('category_label')}] {item.get('title')} — "
                     f"建议：{item.get('suggested_action')}"
                 )
             for d_item in list(dirty_adm.todo_ranked)[:2]:
-                bullets.append(f"[数据脏点·{d_item.check_id}] {d_item.detail}")
+                d_lbl = _DIRTY_CHECK_ZH.get(d_item.check_id, "账本数据核对")
+                bullets.append(f"[账本错漏·{d_lbl}] {d_item.detail}")
             doc_refs = _collect_doc_refs_from_alerts(al_list, limit=3)
             actions = [
-                AdvisorAction(label="进入预警雷达处置", kind="tab", target="alerts"),
-                AdvisorAction(label="进入数据健康页", kind="tab", target="data-ontology"),
+                AdvisorAction(label="去处理风险预警", kind="tab", target="alerts"),
+                AdvisorAction(label="去看账本健康页", kind="tab", target="data-ontology"),
             ]
             # 管理员汇总可能涉及财务高危预警，保守仅限本地
             intent_allows_polish = False
@@ -1598,12 +1854,12 @@ def build_advisor_draft(
             ]
             if not items_raw:
                 polish_base_reply = (
-                    f"截至 {eff_day.isoformat()}，当前岗位今日暂无挂起待决策的行动单。"
+                    f"截至 {eff_day.isoformat()}，今天没有挂着等拍板的待办事项。"
                 )
             else:
                 polish_base_reply = (
-                    f"截至 {eff_day.isoformat()}，当前岗位共有 {len(items_raw)} 项今日要办事项"
-                    f"（其中 {ovd_cnt} 项已逾期）。"
+                    f"截至 {eff_day.isoformat()}，今天有 {len(items_raw)} 件事要先办"
+                    f"（其中 {ovd_cnt} 件已经超期了）。"
                 )
                 for it in items_raw[:5]:
                     raw_title = str(it.title or "")
@@ -1622,7 +1878,7 @@ def build_advisor_draft(
                         )
                         if has_fin_hint:
                             detail = (
-                                "请结合业务权限在看板核查对应单据并推进闭环"
+                                "请结合业务权限在看板核查对应单据并跟进处理"
                                 "（财务与成本测算仅对老板/财务开放）。"
                             )
                         else:
@@ -1630,19 +1886,20 @@ def build_advisor_draft(
                     else:
                         title = raw_title
                         detail = raw_detail
-                    # 仅财务/老板/管理员展示核算金额，防非财务岗位经行动单金额侧漏
+                    # 仅财务/老板/管理员展示金额，防非财务岗位经行动单金额侧漏
                     amt_part = (
-                        f"，核算影响 {_fmt_yuan(it.amount_cents)}"
+                        f"，涉及金额 {_fmt_yuan(it.amount_cents)}"
                         if (can_fin and it.amount_cents is not None)
                         else ""
                     )
                     due_part = f"（截止 {it.due_date}）" if it.due_date else ""
+                    tag_zh = "已超期" if it.is_overdue else "今日优先"
                     bullets.append(
-                        f"[{it.card_id or it.signal_code}] {title}{due_part}{amt_part} — {detail}"
+                        f"[{tag_zh}] {title}{due_part}{amt_part} — {detail}"
                     )
             actions = [
-                AdvisorAction(label="打开 V2 今日要办核验", kind="link", target="/v2"),
-                AdvisorAction(label="查看预警雷达", kind="tab", target="alerts"),
+                AdvisorAction(label="打开今日要办工作台", kind="link", target="/v2"),
+                AdvisorAction(label="查看风险预警", kind="tab", target="alerts"),
             ]
             safe_tool_rows = [
                 {
@@ -1847,8 +2104,8 @@ def build_advisor_draft(
                 else "当前岗位按件数统计库存健康，"
             )
             polish_base_reply = (
-                f"截至 {eff_day.isoformat()}，{val_part}检出临期风险 {near_cnt} 项、"
-                f"过期死货 {dead_lots} 批（已与正常可售库存物理隔离）、"
+                f"截至 {eff_day.isoformat()}，{val_part}查出快过期风险 {near_cnt} 项、"
+                f"已过期死货 {dead_lots} 批（已和正常可卖库存分开算）、"
                 f"积压 {over_cnt} 项、缺货风险 {low_cnt} 项。"
             )
             for lot in list(exp_rep.sellable_near_expiry)[:3]:
@@ -1928,25 +2185,25 @@ def build_advisor_draft(
                 ),
             ]
             polish_base_reply = (
-                f"本期（{period_span}）ERP 登记费用合计 {_fmt_yuan(ek.get('total_fee_cents'))}"
-                f"（费销比 {_fmt_pct(ek.get('fee_rate_pct'))}），"
-                f"银行入账回单 {_fmt_int(bank_cnt)} 笔合计 "
+                f"这段时间（{period_span}）账本登记费用合计 {_fmt_yuan(ek.get('total_fee_cents'))}"
+                f"（占销售额 {_fmt_pct(ek.get('fee_rate_pct'))}），"
+                f"收到银行入账回单 {_fmt_int(bank_cnt)} 笔共 "
                 f"{_fmt_yuan(ek.get('bank_receipts_total_cents'))}；"
-                f"最新应收余额合计 {_fmt_yuan(ar_total)}。"
+                f"目前客户欠款合计 {_fmt_yuan(ar_total)}。"
             )
             for ar in ar_list[:3]:
                 ar_amt = _fmt_yuan(ar.get("balance_cents"))
                 bullets.append(
-                    f"重点应收【{ar.get('customer_name')}】：余额 {ar_amt}"
-                    f"（快照日 {ar.get('snapshot_date') or '—'}）。"
+                    f"重点欠款客户【{ar.get('customer_name')}】：还欠 {ar_amt}"
+                    f"（截至 {ar.get('snapshot_date') or '—'}）。"
                 )
             for sroi in (exp["data"].get("sku_roi") or [])[:3]:
                 f_amt = _fmt_yuan(sroi.get("fee_cents"))
                 n_amt = _fmt_yuan(sroi.get("net_sales_cents"))
                 f_pct = _fmt_pct(sroi.get("fee_rate_pct"))
                 bullets.append(
-                    f"单品费用投产【{sroi.get('product_name')}】：费用 {f_amt}，"
-                    f"对应净销 {n_amt}（费销比 {f_pct}）。"
+                    f"单品花钱与卖货【{sroi.get('product_name')}】：花了 {f_amt}，"
+                    f"卖了 {n_amt}（占销售额 {f_pct}）。"
                 )
             actions = [
                 AdvisorAction(label="进入费用与返利页", kind="tab", target="expenses-roi"),
@@ -1977,46 +2234,47 @@ def build_advisor_draft(
 
             metrics = [
                 AdvisorMetric(
-                    label="资金安全带命中",
+                    label="资金风控提醒",
                     value=f"{len(sf.alerts)} 条",
                     sub=f"高危 {sf_crit} 条（不可关闭）",
                     tone="bad" if sf_crit > 0 else ("warn" if sf.alerts else "good"),
                 ),
                 AdvisorMetric(
-                    label="主数据脏点",
+                    label="账本错漏项",
                     value=f"{len(dirty.findings)} 项",
-                    sub=f"阻断级 {dirty.blocking_count} 项",
+                    sub=f"必须先修 {dirty.blocking_count} 项",
                     tone="bad"
                     if dirty.blocking_count > 0
                     else ("warn" if dirty.findings else "good"),
                 ),
                 AdvisorMetric(
-                    label="经营场景就绪",
+                    label="已打通报表",
                     value=f"{ready_sc}/{len(scenarios)}",
-                    sub="商贸本体覆盖度",
+                    sub="账本数据齐全度",
                     tone="good" if ready_sc == len(scenarios) else "warn",
                 ),
             ]
             polish_base_reply = (
-                f"截至 {eff_day.isoformat()}，6 项不可降级资金安全带命中 {len(sf.alerts)} 条"
-                f"（高危 {sf_crit} 条）；8 类主数据脏点扫描检出 {len(dirty.findings)} 项"
-                f"（阻断级 {dirty.blocking_count} 项）；"
-                f"预置经营场景已就绪 {ready_sc}/{len(scenarios)} 个。"
+                f"截至 {eff_day.isoformat()}，查出 {len(sf.alerts)} 条资金风控提醒"
+                f"（高危 {sf_crit} 条）；账本基础资料有 {len(dirty.findings)} 处错漏"
+                f"（必须先修 {dirty.blocking_count} 处）；"
+                f"常用经营报表已打通 {ready_sc}/{len(scenarios)} 个。"
             )
             for a in list(sf.alerts)[:3]:
                 is_sf06 = a.invariant_id == "sf_06_verified_cost_inversion_and_near_expiry"
+                sf_lbl = _SAFETY_INV_ZH.get(a.invariant_id, "风控提醒")
                 if not can_fin and is_sf06:
                     bullets.append(
-                        f"[安全带·{a.invariant_id}] 经营风控留痕："
-                        "检测到异常风险单据已留痕（涉及财务明细仅对老板/财务开放）。"
+                        f"[{sf_lbl}] 检测到异常风险单据已留痕（涉及财务明细仅对老板/财务开放）。"
                     )
                 else:
-                    bullets.append(f"[安全带·{a.invariant_id}] {a.title}：{a.detail}")
+                    bullets.append(f"[{sf_lbl}] {a.title}：{a.detail}")
             for d_item in list(dirty.todo_ranked)[:2]:
-                bullets.append(f"[数据脏点·{d_item.check_id}] {d_item.detail}")
+                d_lbl = _DIRTY_CHECK_ZH.get(d_item.check_id, "账本错漏")
+                bullets.append(f"[账本错漏·{d_lbl}] {d_item.detail}")
             actions = [
-                AdvisorAction(label="进入数据健康页", kind="tab", target="data-ontology"),
-                AdvisorAction(label="去 V2 看体检详情", kind="link", target="/v2"),
+                AdvisorAction(label="看账本健康页", kind="tab", target="data-ontology"),
+                AdvisorAction(label="打开完整体检工作台", kind="link", target="/v2"),
             ]
 
     # ── 10. 团队人效排行 ────────────────────────────────────────────────────────
@@ -2197,6 +2455,168 @@ def build_advisor_draft(
         ]
         disclosure = str(wk["disclosure"].get("caliber_note") or disclosure)
 
+    # ── 12.5 四层增长机制与组织供给诊断（严格本地只读 FORCE RLS，永不外发 LLM）──
+    elif intent == "growth_meta_diagnosis":
+        diag_role = role if can_fin else "sales"
+        posture = _infer_posture_from_message(message)
+        try:
+            as_of_d = date.fromisoformat(filters.as_of_date)
+        except ValueError:
+            as_of_d = date.fromisoformat(filters.period_end)
+        store_ck, store_nm, is_explicit_store, matched_sku = _resolve_advisor_diag_target(
+            session, viewer.tenant_id, message, as_of_date=as_of_d
+        )
+        if store_ck is None:
+            plan = classify_query_and_select_skills(
+                message, role=diag_role, business_posture=posture
+            )
+            polish_base_reply = (
+                f"已经先帮你把问题归了类（{plan.problem_type_label} / "
+                f"围绕{plan.analysis_object_label}），"
+                "但你当前账号权限下还没有可见门店档案，暂时没法拉具体门店账本核查。"
+            )
+            metrics = [
+                AdvisorMetric(label="问题类型", value=plan.problem_type_label, tone="neutral"),
+                AdvisorMetric(
+                    label="匹配排查项", value=f"{len(plan.selected_skill_ids)} 项", tone="neutral"
+                ),
+            ]
+            bullets = [
+                "先导入或确认账号下有可见门店，再在问题里带上店名，我就能直接帮你查账。"
+            ]
+        else:
+            actor_tag = hashlib.sha256(
+                f"{viewer.role}:{viewer.user_id}".encode()
+            ).hexdigest()[:8]
+            meta_res = run_meta_thinking_diagnosis_from_db(
+                session,
+                viewer.tenant_id,
+                query=message,
+                store_canonical_key=store_ck,
+                as_of_date=as_of_d,
+                role=diag_role,
+                case_id=f"ADVISOR-{actor_tag}-{store_ck[-16:]}",
+                canonical_sku=matched_sku,
+                business_posture=posture,
+            )
+            rp = meta_res.routing_plan
+            nf = meta_res.noise_filter
+            dp = meta_res.risk_growth_dual_path
+            if meta_res.primary_report is not None:
+                diag_snapshot_candidate = (meta_res.primary_report, as_of_d)
+            _skill_zh: dict[str, str] = {
+                "apparent_churn_hidden_blocker": "老店假流失排查",
+                "sales_org_incentive_supply_diag": "业务员供给与交接排查",
+                "sellable_not_sold_whitespace": "可卖未卖组合空白",
+                "credit_fueled_growth_or_stuffing": "赊销放账与压货排查",
+                "stocked_not_selling": "有货未动销排查",
+            }
+            target_note = (
+                f"门店「{store_nm}」"
+                if is_explicit_store
+                else f"「{store_nm}」（你没点具体店名，我先挑了最典型的一家店来查）"
+            )
+            first_hl = (
+                str(meta_res.executed_reports[0]["current_judgment"]["headline"])
+                if meta_res.executed_reports
+                else "还需要补充具体商品或门店现场情况后再进一步核实"
+            )
+            polish_base_reply = (
+                f"刚帮你查了{target_note}的账本：属于【{rp.problem_type_label}】；"
+                f"大盘对照：{nf.adjusted_baseline_note} "
+                f"初步结论：{first_hl}。"
+            )
+            _posture_zh: dict[str, str] = {
+                "unspecified": "未预设（遇冲突亮两套方案）",
+                "defensive": "保现金优先",
+                "cash_first": "保现金优先",
+                "balanced": "风险与增长平衡",
+                "offensive": "旺季抢增长",
+                "growth_first": "旺季抢增长",
+            }
+            metrics = [
+                AdvisorMetric(
+                    label="问题类型",
+                    value=rp.problem_type_label,
+                    sub=f"对象：{rp.analysis_object_label}",
+                    tone="neutral",
+                ),
+                AdvisorMetric(
+                    label="大盘对照",
+                    value="有外部/大盘干扰" if nf.noise_detected else "大盘平稳",
+                    sub=(
+                        f"对照了 {nf.peer_store_count} 家同片区老店"
+                        if nf.peer_baseline_checked
+                        else "同片区参照店偏少，待人工确认"
+                    ),
+                    tone="warn" if nf.noise_detected else "good",
+                ),
+                AdvisorMetric(
+                    label="已查经营维度",
+                    value="·".join(meta_res.six_dimensions_covered) or "待核",
+                    sub=(
+                        f"暂缺：{'·'.join(meta_res.blindspot_dimensions)}"
+                        if meta_res.blindspot_dimensions
+                        else "人货客财场外都查全了"
+                    ),
+                    tone="neutral",
+                ),
+                AdvisorMetric(
+                    label="是否需老板拍板",
+                    value="需权衡保现金/抢增长" if (dp and dp.triggered) else "常规排查即可",
+                    sub=f"经营姿态：{_posture_zh.get(rp.business_posture, rp.business_posture)}",
+                    tone="warn" if (dp and dp.triggered) else "good",
+                ),
+            ]
+            for rep_d in meta_res.executed_reports[:3]:
+                cj = rep_d["current_judgment"]
+                pa = rep_d["priority_action"]
+                alt = rep_d["strongest_alternative"]
+                sk_lbl = _skill_zh.get(str(rep_d["skill_id"]), str(rep_d["skill_id"]))
+                bullets.append(
+                    f"【{sk_lbl}】{cj['headline']}｜建议先做：{pa['label']}"
+                    f"｜另一种可能：{alt['label']}"
+                )
+            if dp is not None and dp.triggered and dp.defense_path and dp.offense_path:
+                bullets.append(
+                    f"【防守/保现金】{dp.defense_path.action_summary}"
+                    f"（好处：{dp.defense_path.expected_benefit}；"
+                    f"底线：{dp.defense_path.stop_loss_redline}）"
+                )
+                bullets.append(
+                    f"【进攻/抢增长】{dp.offense_path.action_summary}"
+                    f"（好处：{dp.offense_path.expected_benefit}；"
+                    f"底线：{dp.offense_path.stop_loss_redline}）"
+                )
+            if not can_fin and rp.blocked_by_role_skills:
+                bullets.append(
+                    "按岗位权限已自动跳过账款和团队考核排查，如需看全盘请换老板或财务账号。"
+                )
+            if meta_res.missing_data_blindspots:
+                clean_blinds = "；".join(
+                    s.rstrip("。；") for s in meta_res.missing_data_blindspots[:2]
+                )
+                bullets.append(f"【目前看不到的信息】{clean_blinds}。")
+            actions = [
+                AdvisorAction(label="打开今日要办", kind="link", target="/v2"),
+                *(
+                    [
+                        AdvisorAction(
+                            label="看自学习进化卡",
+                            kind="link",
+                            target="/v2?tab=evolution",
+                        )
+                    ]
+                    if is_staff
+                    else []
+                ),
+                AdvisorAction(label="看全部风险预警", kind="tab", target="alerts"),
+                _default_mcp_or_demo_action(viewer),
+            ]
+            disclosure = (
+                f"账本截数 {as_of_d.isoformat()} · 只查账不自动改账，也不把数据发给外部模型"
+            )
+
     # ── 13. 默认：经营全貌速览（overview：毛利与待确认金额严格留本地后缀，绝不外发）──
     else:
         intent = "overview"
@@ -2274,8 +2694,8 @@ def build_advisor_draft(
         )
         if act_cnt > 0:
             polish_base_reply += (
-                f" 同时预警雷达识别到 {act_cnt} 项待处理事项"
-                f"（其中高危 {crit_cnt} 项），建议优先核查。"
+                f" 另外查到 {act_cnt} 项待处理风险"
+                f"（其中高危 {crit_cnt} 项），建议先看。"
             )
 
         # 毛利一与待确认要货严格保留在本地后缀，绝不进入外发给 LLM 的文本与事实行
@@ -2323,9 +2743,9 @@ def build_advisor_draft(
             )
         doc_refs = _collect_doc_refs_from_alerts(list(radar.get("active_alerts") or []), limit=3)
         actions = [
-            AdvisorAction(label="营收波动归因", kind="drawer_attribution", target=""),
-            AdvisorAction(label="处置高危预警", kind="tab", target="alerts"),
-            AdvisorAction(label="看今日要办", kind="link", target="/v2"),
+            AdvisorAction(label="看生意为什么涨跌", kind="drawer_attribution", target=""),
+            AdvisorAction(label="去处理风险预警", kind="tab", target="alerts"),
+            AdvisorAction(label="看今天先办什么", kind="link", target="/v2"),
             _default_mcp_or_demo_action(viewer),
         ]
         safe_tool_rows = [
@@ -2434,6 +2854,7 @@ def build_advisor_draft(
             pure_on_premise=pure_on_premise,
             pseudonymizer=None,
             egress_block_notice=lock_notice,
+            diagnosis_snapshot_candidate=diag_snapshot_candidate,
         )
     return response, polish_ctx
 
@@ -2510,7 +2931,7 @@ def maybe_polish_advisor_reply(
 
         final_reply = f"{candidate}{polish_ctx.local_reply_suffix}"
         final_disclosure = (
-            f"{response.disclosure} ｜ 本段导语已脱敏交由外部模型润色并通过 Verifier 2.0 复核"
+            f"{response.disclosure} ｜ 本段导语已脱敏润色并核对所有数字与账本一致"
         )
         updated = response.model_copy(
             update={

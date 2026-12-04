@@ -2160,6 +2160,26 @@
     const gotoBtn = a.target_tab
       ? `<button type="button" class="ar-btn" data-goto="${esc(a.target_tab)}">前往「${esc(bizTabTitle(a.target_tab))}」→</button>`
       : "";
+    const deepAskBtn =
+      a.category === "core_customer_drop" && a.entity_name
+        ? `<button type="button" class="ar-btn primary" data-ar-ask="${esc(`请对门店「${a.entity_name}」做四层增长排查，判断是假流失、压货消化还是业务员高应收主动控供？`)}">参谋深度排查</button>`
+        : "";
+    const gd = a.growth_diagnosis && typeof a.growth_diagnosis === "object" ? a.growth_diagnosis : null;
+    const diagHtml = gd
+      ? `
+        <div class="ar-diag">
+          <div class="ar-diag-hd">
+            <span class="ar-diag-tag">${esc(gd.problem_label || "四层排噪与机制初判")}</span>
+            <span class="pill ${gd.noise_detected ? "p-o" : "p-g"}">${gd.noise_detected ? "检出大盘/噪声需复核" : "基线平稳"}</span>
+            ${gd.policy_version ? `<span class="ar-diag-ver">规则 v${esc(gd.policy_version)}</span>` : ""}
+          </div>
+          <div class="ar-diag-main"><b>初判结论：</b>${esc(gd.primary_conclusion || "待核")}</div>
+          <div class="ar-diag-row"><span><b>竞争解释：</b>${esc(gd.strongest_alternative || "—")}</span><span><b>优先验证：</b>${esc(gd.priority_action || "—")}</span></div>
+          ${gd.dual_path_summary ? `<div class="ar-diag-dual"><div><b>保现金防守：</b>${esc(gd.dual_path_summary.defense || "")}</div><div><b>抢增长进攻：</b>${esc(gd.dual_path_summary.offense || "")}</div></div>` : ""}
+          ${gd.blindspot_hint ? `<div class="ar-diag-blind"><b>缺失盲区：</b>${esc(gd.blindspot_hint)}</div>` : ""}
+        </div>
+      `
+      : "";
 
     let opsHtml = "";
     if (canAction) {
@@ -2192,10 +2212,11 @@
         </div>
         <div class="ar-title">${esc(a.title)}</div>
         <div class="ar-derive"><b>数据核算依据：</b>${esc(a.derivation_note)}</div>
+        ${diagHtml}
         ${a.suggested_action ? `<div class="ar-suggest"><b>建议动作：</b>${esc(a.suggested_action)}</div>` : ""}
         ${dispNoteHtml}
         <div class="ar-foot">
-          <div class="ar-links">${docBtn}${gotoBtn}</div>
+          <div class="ar-links">${docBtn}${deepAskBtn}${gotoBtn}</div>
           <div class="ar-ops">${opsHtml}</div>
         </div>
       </div>
@@ -2237,12 +2258,61 @@
             entity_key: alertObj.entity_key || "",
             assignee: ($("ar-fu-assignee") && $("ar-fu-assignee").value) || "",
             note: ($("ar-fu-note") && $("ar-fu-note").value) || "",
+            as_of_date: (state.alertRadarData && state.alertRadarData.as_of_date) || undefined,
           });
           closeDrawer();
           if (typeof onDone === "function") await onDone();
         } catch (err) {
           submitBtn.disabled = false;
           openDrawer("派发失败", `<p class="neg">${esc(err && err.message ? err.message : String(err))}</p>`);
+        }
+      });
+    }
+  }
+
+  function openDismissDrawer(alertObj, onDone) {
+    openDrawer(
+      "暂缓预警并沉淀自学习反馈",
+      `
+        <div class="verdict"><div class="verdict-body"><div class="lb">${esc(alertObj.category_label || "经营预警")}</div><div class="tx">${esc(alertObj.title)}</div></div></div>
+        <div class="card" style="margin-top:12px">
+          <div style="display:flex;flex-direction:column;gap:10px">
+            <label style="font-size:13px;font-weight:600">实际现场卡点（可选，填写后自动按「改判」沉淀进自学习回测）
+              <input type="text" id="ar-dis-stage" maxlength="80" placeholder="如：市政修路封门 / 门店装修歇业 / 老板月底集中拿货" style="width:100%;margin-top:5px">
+            </label>
+            <label style="font-size:13px;font-weight:600">核实说明（可选，系统自动脱敏）
+              <textarea id="ar-dis-note" rows="3" maxlength="240" placeholder="简述一线核实到的真实情况，便于每周回测降低误报" style="width:100%;margin-top:5px;font-family:inherit"></textarea>
+            </label>
+            <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:4px">
+              <button type="button" class="btn-ghost btn-sm" id="ar-dis-cancel">取消</button>
+              <button type="button" class="btn-primary btn-sm" id="ar-dis-submit">确认忽略30天并沉淀反馈</button>
+            </div>
+          </div>
+        </div>
+      `,
+    );
+    const cancelBtn = $("ar-dis-cancel");
+    if (cancelBtn) cancelBtn.addEventListener("click", closeDrawer);
+    const submitBtn = $("ar-dis-submit");
+    if (submitBtn) {
+      submitBtn.addEventListener("click", async () => {
+        submitBtn.disabled = true;
+        try {
+          await API.post("/api/workbench/alerts/action", {
+            alert_key: alertObj.alert_key,
+            action: "dismissed",
+            entity_type: alertObj.entity_type || "",
+            entity_key: alertObj.entity_key || "",
+            note: ($("ar-dis-note") && $("ar-dis-note").value) || "",
+            reclassify_stage: ($("ar-dis-stage") && $("ar-dis-stage").value) || "",
+            suppress_days: 30,
+            as_of_date: (state.alertRadarData && state.alertRadarData.as_of_date) || undefined,
+          });
+          closeDrawer();
+          if (typeof onDone === "function") await onDone();
+        } catch (err) {
+          submitBtn.disabled = false;
+          openDrawer("操作失败", `<p class="neg">${esc(err && err.message ? err.message : String(err))}</p>`);
         }
       });
     }
@@ -2260,6 +2330,16 @@
       });
     });
 
+    container.querySelectorAll("button[data-ar-ask]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        const prompt = btn.dataset.arAsk || "";
+        if (prompt && global.SMBAIAdvisor && typeof global.SMBAIAdvisor.ask === "function") {
+          global.SMBAIAdvisor.ask(prompt, "growth_meta_diagnosis");
+        }
+      });
+    });
+
     container.querySelectorAll("button[data-ar-act]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const act = btn.dataset.arAct;
@@ -2268,6 +2348,10 @@
         if (!alertObj) return;
         if (act === "follow_up") {
           openFollowUpDrawer(alertObj, onRefresh);
+          return;
+        }
+        if (act === "dismissed" && alertObj.category === "core_customer_drop") {
+          openDismissDrawer(alertObj, onRefresh);
           return;
         }
         if (
@@ -2287,6 +2371,7 @@
             entity_type: alertObj.entity_type || "",
             entity_key: alertObj.entity_key || "",
             suppress_days: 30,
+            as_of_date: (state.alertRadarData && state.alertRadarData.as_of_date) || undefined,
           });
           if (typeof onRefresh === "function") await onRefresh();
         } catch (err) {
@@ -2404,7 +2489,7 @@
         ${kpiBox("待处置高价值预警", `${sum.active_count || 0}`, `其中高危红线 ${sum.critical_count || 0} 项`, (sum.critical_count || 0) > 0 ? "neg" : "", (sum.critical_count || 0) > 0 ? "r" : "o", { rawValHtml: `${esc(sum.active_count || 0)}<span class="unit">项</span>`, badgeText: `高危 ${sum.critical_count || 0}`, badgeCls: (sum.critical_count || 0) > 0 ? "p-r" : "p-g" })}
         ${moneyKpiBox(canSeeFinanceUi() ? "数据核算潜在影响额" : "数据核算销售影响额", sum.total_impact_cents, impactSub, sum.total_impact_cents > 0 ? "warn" : "", "r", { badgeText: "风险敞口", badgeCls: "p-r" })}
         ${kpiBox("跟进中 / 已处置", `${sum.follow_up_count || 0} / ${sum.handled_count || 0}`, `已加入白名单账号 ${sum.whitelisted_customers_count || 0} 个`, "", "g", { badgeText: "闭环进度", badgeCls: "p-g" })}
-        ${kpiBox("企业自动复购周期", cd.company_median_reorder_days != null ? `${cd.company_median_reorder_days} 天` : "自动测算", `核心盘 ${cd.pareto_core_stores || 0}/${cd.total_active_stores || 0} 店 · 过滤畅销临期 ${ne.filtered_fast_movers || 0} 批`, "", "b", { badgeText: "自适应阈值", badgeCls: "p-b" })}
+        ${kpiBox("企业自动复购周期", cd.company_median_reorder_days != null ? `${cd.company_median_reorder_days} 天` : "自动测算", `核心盘 ${cd.pareto_core_stores || 0}/${cd.total_active_stores || 0} 店 · 阈值 ${cd.overdue_gap_multiplier || 2}×${cd.policy_calibrated ? `（自学习 v${cd.policy_version}）` : ""} · 过滤畅销临期 ${ne.filtered_fast_movers || 0} 批`, "", "b", { badgeText: cd.policy_calibrated ? "自学习校准" : "自适应阈值", badgeCls: cd.policy_calibrated ? "p-g" : "p-b" })}
       </div>
     `;
 

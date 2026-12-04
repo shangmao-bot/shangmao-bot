@@ -488,8 +488,23 @@ def test_ai_advisor_js_pure_dom_xss_guard_and_logo_unification() -> None:
     v2_html = (_COCKPIT_DIR.parent / "v2" / "index.html").read_text(encoding="utf-8")
     assert "/static/cockpit/ai_advisor.css" in v2_html
     assert "/static/cockpit/ai_advisor.js" in v2_html
+    assert "/static/v2/v2_evolution.css" in v2_html
+    assert "/static/v2/v2_evolution.js" in v2_html
+    assert 'id="panel-evolution"' in v2_html
     assert "/static/brand/logo-mark-light.svg" in v2_html
     assert "/static/brand/logo-mark-dark.svg" in v2_html
+
+    v2_evo_js = (_COCKPIT_DIR.parent / "v2" / "v2_evolution.js").read_text(encoding="utf-8")
+    for pat, msg in forbidden:
+        assert not re.search(pat, v2_evo_js, flags=re.IGNORECASE), f"v2_evolution.js 违规：{msg}"
+    v2_evo_css = (_COCKPIT_DIR.parent / "v2" / "v2_evolution.css").read_text(encoding="utf-8")
+    emoji_re = re.compile(r"[\U0001F300-\U0001F6FF\U0001F900-\U0001FAFF\u2600-\u26FF\u2700-\u27BF]")
+    for label, txt in (
+        ("ai_advisor.js", advisor_js),
+        ("v2_evolution.js", v2_evo_js),
+        ("v2_evolution.css", v2_evo_css),
+    ):
+        assert not emoji_re.search(txt), f"{label} 违反 UI Design Harness 零系统 Emoji 红线"
 
     node = shutil.which("node")
     if node:
@@ -501,6 +516,7 @@ def test_ai_advisor_js_pure_dom_xss_guard_and_logo_unification() -> None:
             _COCKPIT_DIR / "unified_nav.js",
             _COCKPIT_DIR / "app.js",
             _COCKPIT_DIR / "mobile" / "mobile_app.js",
+            _COCKPIT_DIR.parent / "v2" / "v2_evolution.js",
             _COCKPIT_DIR.parent / "v2" / "v2_app.js",
         ]
         for js_path in js_targets:
@@ -510,3 +526,52 @@ def test_ai_advisor_js_pure_dom_xss_guard_and_logo_unification() -> None:
                 text=True,
             )
             assert res.returncode == 0, f"{js_path.name} JS 语法错误:\n{res.stderr}"
+
+
+def test_advisor_plain_language_guard_and_boss_prompts() -> None:
+    """防回归守卫：对话界面的大白话提示词、文案和毛利锁状态翻译不得回退成工程黑话。"""
+    from shangmao.api.ai_advisor import (
+        _DIRTY_CHECK_ZH,
+        _INTENT_LABELS,
+        _SAFETY_INV_ZH,
+        _WATERFALL_DIM_ZH,
+        _WATERFALL_LOCK_ZH,
+    )
+
+    advisor_js = (_COCKPIT_DIR / "ai_advisor.js").read_text(encoding="utf-8")
+    for jargon in (
+        "毛利与三因子瀑布",
+        "拆解销量规模",
+        "对比基期净销",
+        "四层增长与控供诊断",
+        "接入 ERP / WorkBuddy",
+        "T+7 / T+14 / T+30",
+        "去 V2 看完整瀑布",
+    ):
+        assert jargon not in advisor_js, f"ai_advisor.js 残留黑话：{jargon}"
+
+    for key, zh in _WATERFALL_LOCK_ZH.items():
+        assert key.startswith("locked_")
+        assert "locked_" not in zh and "brand_x_channel" not in zh
+    for zh in _WATERFALL_DIM_ZH.values():
+        assert "_" not in zh
+    for zh in (*_SAFETY_INV_ZH.values(), *_DIRTY_CHECK_ZH.values(), *_INTENT_LABELS.values()):
+        assert "sf_" not in zh and "md_" not in zh and "V2" not in zh
+
+    plain_boss_cases = (
+        ("这段时间生意怎么样？销售额、订单和铺货情况如何？", "overview"),
+        ("现在最要紧的风险有哪些，哪几件要先处理？", "alerts"),
+        ("这段时间赚了多少毛利、毛利率怎么样？对比上月差在哪？", "margin_waterfall"),
+        ("这段时间生意相比上期为什么涨跌？一线核实到哪些原因？", "attribution"),
+        ("今天先办哪几件事最要紧？", "today_actions"),
+        ("仓库里有哪些快过期卖不完的货和过期死货需要处理？", "inventory_expiry"),
+        ("现在客户欠款、回款和费用花了多少？", "expenses"),
+        (
+            "帮我查查最近停购的老店，看看是压货没消化、账期卡住，还是业务员因为欠款高不敢供货？",
+            "growth_meta_diagnosis",
+        ),
+        ("怎么接入我自己公司的 ERP，或者怎么连电脑 AI 助手提问？", "help"),
+    )
+    for q_txt, expected in plain_boss_cases:
+        assert classify_advisor_intent(q_txt) == expected, (q_txt, expected)
+

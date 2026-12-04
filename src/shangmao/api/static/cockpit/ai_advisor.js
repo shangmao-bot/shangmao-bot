@@ -175,71 +175,76 @@
       const isStaff = roleIsStaff(role);
       const cards = [
         {
-          title: "本期经营全貌速览",
-          desc: "净销售、销退率、开单门店与头部线路一键看清",
-          prompt: "本期经营全貌怎么样？净销售、订单和铺货情况如何？",
+          title: "这段时间生意怎么样",
+          desc: "销售额、退货率、开单门店和主力片区一眼看清",
+          prompt: "这段时间生意怎么样？销售额、订单和铺货情况如何？",
           intent: "overview",
         },
         {
-          title: alertCount > 0 ? `高危预警处置雷达（${alertCount} 项）` : "高危预警处置雷达",
+          title: alertCount > 0 ? `现在最要紧的风险（${alertCount} 项）` : "现在最要紧的风险",
           desc: canFin
-            ? "自动识别掉单大户、临期滞留与价格倒挂出血点"
-            : "自动识别掉单大户、临期滞留与片区异动风险",
-          prompt: "目前有哪些高危经营预警和出血点需要优先处置？",
+            ? "先抓掉单大客户、快过期压货和卖亏本的单"
+            : "先抓掉单大客户、快过期压货和片区异动",
+          prompt: "现在最要紧的风险有哪些，哪几件要先处理？",
           intent: "alerts",
         },
         canFin
           ? {
-              title: "毛利与三因子瀑布",
-              desc: "拆解销量规模、品类结构与毛利率变动贡献",
-              prompt: "毛利和毛利率怎么样？对比上月三因子毛利瀑布怎么拆解？",
+              title: "赚了多少毛利、差在哪",
+              desc: "看清是卖少了、品项变了还是毛利率降了",
+              prompt: "这段时间赚了多少毛利、毛利率怎么样？对比上月差在哪？",
               intent: "margin_waterfall",
             }
           : {
-              title: "畅销品与沉默门店",
-              desc: "看前 3 爆品、沉默掉单重点店与铺货机会门店",
-              prompt: "本期最畅销的重点商品和需要唤回的沉默门店有哪些？",
+              title: "哪些品好卖、哪些老店停了",
+              desc: "看前 3 畅销品、停购重点老店和可扩品门店",
+              prompt: "最近哪些商品最好卖，哪些重点老店停购了需要回访？",
               intent: "top_products_customers",
             },
         {
-          title: "营收波动归因与现场",
-          desc: "对比基期净销变化，关联已核客户现场事实",
-          prompt: "本期营收相比上期为什么有波动？有哪些已核实的现场原因？",
+          title: "生意为什么涨跌",
+          desc: "对比上期多卖还是少卖了，结合一线核实原因",
+          prompt: "这段时间生意相比上期为什么涨跌？一线核实到哪些原因？",
           intent: "attribution",
         },
       ];
 
       const chips = [
         {
-          label: "今日要办清单",
-          prompt: "今天有哪些今日要办决策任务需要优先跟进？",
+          label: "今天先办哪几件事",
+          prompt: "今天先办哪几件事最要紧？",
           intent: "today_actions",
         },
         isStaff
           ? {
-              label: "临期与过期死货",
-              prompt: "仓库里有哪些真临期卖不完的货和过期死货需要处理？",
+              label: "查快过期的货",
+              prompt: "仓库里有哪些快过期卖不完的货和过期死货需要处理？",
               intent: "inventory_expiry",
             }
           : {
-              label: "查可售库存",
-              prompt: "帮我看看当前商品可售库存和缺货提醒。",
+              label: "查可卖库存",
+              prompt: "帮我看看现在商品可卖库存和缺货提醒。",
               intent: "inventory_expiry",
             },
         canFin
           ? {
-              label: "应收欠款与费用",
-              prompt: "当前客户应收欠款、回款和期间费用投产怎么样？",
+              label: "看欠款和费用",
+              prompt: "现在客户欠款、回款和费用花了多少？",
               intent: "expenses",
             }
           : {
-              label: "周度业绩趋势",
+              label: "看最近几周走势",
               prompt: "最近几周的销售走势和开单趋势怎么样？",
               intent: "weekly",
             },
         {
-          label: "接入 ERP / WorkBuddy",
-          prompt: "怎么接入我自己公司的 ERP，或者怎么连 WorkBuddy 提问？",
+          label: "老店为什么不拿货了",
+          prompt: "帮我查查最近停购的老店，看看是压货没消化、账期卡住，还是业务员因为欠款高不敢供货？",
+          intent: "growth_meta_diagnosis",
+        },
+        {
+          label: "怎么接公司 ERP / 电脑助手",
+          prompt: "怎么接入我自己公司的 ERP，或者怎么连电脑 AI 助手提问？",
           intent: "help",
         },
       ];
@@ -290,6 +295,17 @@
         return;
       }
       if (action.kind === "link") {
+        if (
+          action.target === "/v2?tab=evolution" &&
+          global.location &&
+          global.location.pathname === "/v2" &&
+          ctx &&
+          typeof ctx.goTab === "function"
+        ) {
+          close();
+          ctx.goTab("evolution");
+          return;
+        }
         if (action.target === "/v2") {
           const v2Link = document.getElementById("hd-v2-link");
           if (v2Link) {
@@ -335,13 +351,13 @@
       bubble.appendChild(meta);
 
       const welcomeScope = roleCanFinance(role)
-        ? "所有营收、毛利、库存与预警数字"
-        : "权限范围内的营收、门店、库存与预警数字";
+        ? "所有销售额、毛利、库存和预警数字"
+        : "你权限范围内的销售额、门店、库存和预警数字";
       bubble.appendChild(
         el(
           "p",
           "zk-b-text",
-          `你好，当前按【${roleLbl}】视角为你服务。${welcomeScope}均直接从本机账本精准核算（缺数据会直说“待核”，绝不瞎猜）。点下方场景立即查看，或在底部直接打字提问：`,
+          `你好，现在按【${roleLbl}】视角帮你看账。${welcomeScope}都直接查本机真实账本，缺数据会直说“待核”，绝不瞎猜。直接点下面问题，或在底部打字问我就行：`,
         ),
       );
 
@@ -391,12 +407,206 @@
       line.appendChild(el("span", "zk-dot"));
       line.appendChild(el("span", "zk-dot"));
       line.appendChild(el("span", "zk-dot"));
-      line.appendChild(el("span", "zk-typing-txt", "啄客参谋正在实时核对原始单据…"));
+      line.appendChild(el("span", "zk-typing-txt", "正在翻查公司账本原单…"));
       bubble.appendChild(line);
       row.appendChild(bubble);
       msgListEl.appendChild(row);
       scrollToBottom();
       return row;
+    }
+
+    function localTodayIso() {
+      const d = new Date();
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    }
+
+    function buildDiagnosisFeedbackBar(data) {
+      const box = el("div", "zk-fb-bar");
+      const snapId = data.diagnosis_snapshot_id ? String(data.diagnosis_snapshot_id) : "";
+      const obsDate = data.diagnosis_as_of_date ? String(data.diagnosis_as_of_date) : "";
+      const readOnly = isDemoMode() || isOfflineStandalone() || !snapId;
+
+      const head = el("div", "zk-fb-head");
+      head.appendChild(el("span", "zk-fb-title", "核实完了顺手点一下"));
+      head.appendChild(
+        el(
+          "span",
+          readOnly ? "zk-fb-tag zk-fb-tag-ro" : "zk-fb-tag",
+          readOnly ? "仅展示" : "帮系统越用越准",
+        ),
+      );
+      box.appendChild(head);
+
+      const btnRow = el("div", "zk-fb-btns");
+      const btnAdopt = el("button", "zk-fb-btn zk-fb-adopt", "采纳执行");
+      const btnReclass = el("button", "zk-fb-btn zk-fb-reclass", "改判填因");
+      const btnDismiss = el("button", "zk-fb-btn zk-fb-dismiss", "先忽略");
+      [btnAdopt, btnReclass, btnDismiss].forEach((b) => {
+        b.type = "button";
+        if (readOnly) b.disabled = true;
+      });
+      btnRow.appendChild(btnAdopt);
+      btnRow.appendChild(btnReclass);
+      btnRow.appendChild(btnDismiss);
+      box.appendChild(btnRow);
+
+      if (readOnly) {
+        box.classList.add("zk-fb-readonly");
+        box.appendChild(
+          el(
+            "div",
+            "zk-fb-hint",
+            isDemoMode() || isOfflineStandalone()
+              ? "演示模式只读，正式账本登录后点一下反馈，系统会每周自动对照后续账本越学越准。"
+              : "当前是只读模式，或者还没查到具体门店，暂时不能点反馈。",
+          ),
+        );
+        return box;
+      }
+
+      const formHost = el("div", "zk-fb-form-host hidden");
+      const errNode = el("div", "zk-fb-err hidden");
+      const stateNode = el("div", "zk-fb-done hidden");
+      box.appendChild(formHost);
+      box.appendChild(errNode);
+      box.appendChild(stateNode);
+
+      let submitting = false;
+
+      function setError(msg) {
+        if (!msg) {
+          errNode.textContent = "";
+          errNode.classList.add("hidden");
+        } else {
+          errNode.textContent = String(msg);
+          errNode.classList.remove("hidden");
+        }
+      }
+
+      function setButtonsBusy(busy) {
+        submitting = busy;
+        btnAdopt.disabled = busy;
+        btnReclass.disabled = busy;
+        btnDismiss.disabled = busy;
+      }
+
+      async function submitFeedback(decision, actualStage, actualReason) {
+        if (submitting) return;
+        const api = getApi();
+        if (!api || typeof api.post !== "function") {
+          setError("未初始化 API 客户端");
+          return;
+        }
+        setError("");
+        setButtonsBusy(true);
+        try {
+          const payload = {
+            snapshot_id: snapId,
+            decision,
+            actual_fault_stage: actualStage || "",
+            actual_reason: actualReason || "",
+          };
+          const today = localTodayIso();
+          if (obsDate && today < obsDate) {
+            payload.feedback_date = obsDate;
+          }
+          await api.post("/api/v2/diagnosis/feedback", payload);
+          btnRow.classList.add("hidden");
+          formHost.replaceChildren();
+          formHost.classList.add("hidden");
+          const doneMsg =
+            decision === "adopted"
+              ? "已记录：采纳执行 · 系统会在 7天 / 14天 / 30天 后自动查账核对这家店有没有恢复拿货。"
+              : decision === "reclassified"
+                ? `已记下你的修正（实际原因：${actualStage}）· 同类情况多起来后，系统会提醒老板补一条新排查规则。`
+                : "已记录：先忽略 · 系统会记住这次判断，以后少给你误报。";
+          stateNode.textContent = doneMsg;
+          stateNode.classList.remove("hidden");
+          scrollToBottom();
+        } catch (err) {
+          setButtonsBusy(false);
+          setError(err && err.message ? err.message : String(err));
+        }
+      }
+
+      function openInlineForm(mode) {
+        setError("");
+        formHost.replaceChildren();
+        const form = el("div", "zk-fb-form");
+        let stageInp = null;
+        if (mode === "reclassified") {
+          const stageLbl = el("label", "zk-fb-lbl", "实际原因（直接写中文就行）");
+          stageInp = document.createElement("input");
+          stageInp.type = "text";
+          stageInp.className = "zk-fb-input";
+          stageInp.maxLength = 80;
+          stageInp.placeholder = "如：市政修路封门 / 竞品买断冰柜";
+          stageLbl.appendChild(stageInp);
+          form.appendChild(stageLbl);
+        }
+
+        const reasonLbl = el(
+          "label",
+          "zk-fb-lbl",
+          mode === "reclassified" ? "现场核实情况" : "忽略原因",
+        );
+        const reasonInp = document.createElement("input");
+        reasonInp.type = "text";
+        reasonInp.className = "zk-fb-input";
+        reasonInp.maxLength = 240;
+        reasonInp.placeholder =
+          mode === "reclassified"
+            ? "简单写清现场核实到的情况"
+            : "如：老板已电话确认月底集中提货";
+        reasonLbl.appendChild(reasonInp);
+        form.appendChild(reasonLbl);
+
+        const ops = el("div", "zk-fb-form-ops");
+        const submitBtn = el(
+          "button",
+          "zk-fb-submit",
+          mode === "reclassified" ? "提交改判" : "确认忽略",
+        );
+        submitBtn.type = "button";
+        submitBtn.addEventListener("click", () => {
+          const stVal = stageInp ? stageInp.value.trim() : "";
+          const rsVal = reasonInp.value.trim();
+          if (mode === "reclassified" && (!stVal || !rsVal)) {
+            setError("改判时请同时写清实际原因和现场核实情况。");
+            return;
+          }
+          if (mode === "dismissed" && !rsVal) {
+            setError("请简述忽略原因，禁止空白提交。");
+            return;
+          }
+          submitFeedback(mode, stVal, rsVal);
+        });
+
+        const cancelBtn = el("button", "zk-fb-cancel", "取消");
+        cancelBtn.type = "button";
+        cancelBtn.addEventListener("click", () => {
+          setError("");
+          formHost.replaceChildren();
+          formHost.classList.add("hidden");
+        });
+
+        ops.appendChild(submitBtn);
+        ops.appendChild(cancelBtn);
+        form.appendChild(ops);
+        formHost.appendChild(form);
+        formHost.classList.remove("hidden");
+        if (stageInp) stageInp.focus();
+        else reasonInp.focus();
+        scrollToBottom();
+      }
+
+      btnAdopt.addEventListener("click", () => {
+        submitFeedback("adopted", "", "工作台一键采纳执行");
+      });
+      btnReclass.addEventListener("click", () => openInlineForm("reclassified"));
+      btnDismiss.addEventListener("click", () => openInlineForm("dismissed"));
+
+      return box;
     }
 
     function appendBotResponseBubble(data) {
@@ -489,6 +699,11 @@
         });
         sugBox.appendChild(chipRow);
         bubble.appendChild(sugBox);
+      }
+
+      // 3-state feedback bar for growth_meta_diagnosis (100% pure DOM API, zero innerHTML)
+      if (data.intent === "growth_meta_diagnosis") {
+        bubble.appendChild(buildDiagnosisFeedbackBar(data));
       }
 
       // Disclosure footer
@@ -674,7 +889,7 @@
       inputEl.className = "zk-input";
       inputEl.rows = 1;
       inputEl.maxLength = 600;
-      inputEl.placeholder = "问我：卖了多少？大客户掉单？临期死货？";
+      inputEl.placeholder = "直接问我：卖了多少？哪个大客户停购了？哪批货快过期？";
       inputEl.addEventListener("keydown", (ev) => {
         if (ev.key === "Enter" && !ev.shiftKey) {
           ev.preventDefault();
@@ -700,12 +915,12 @@
 
       const footMeta = el("div", "zk-foot-meta");
       footMeta.appendChild(
-        el("span", "", "数字直查本机账本 · 缺数直说待核"),
+        el("span", "", "数字直接查本机账本 · 缺数直说“待核”"),
       );
       const mcpShortcut = el(
         "button",
         "zk-foot-link",
-        isDemoMode() ? "接入自有 ERP 指南" : "连接 WorkBuddy 助手",
+        isDemoMode() ? "怎么接公司 ERP" : "连接电脑 AI 助手",
       );
       mcpShortcut.id = "zk-advisor-mcp-link";
       mcpShortcut.type = "button";
@@ -749,7 +964,7 @@
       if (mcpLink) {
         const aiBtn = document.getElementById("btn-ai-workbench");
         const hasMcp = Boolean(aiBtn && !aiBtn.classList.contains("hidden"));
-        mcpLink.textContent = hasMcp ? "连接 WorkBuddy 助手" : "接入自有 ERP 指南";
+        mcpLink.textContent = hasMcp ? "连接电脑 AI 助手" : "怎么接公司 ERP";
       }
       if (inputEl) {
         setTimeout(() => {

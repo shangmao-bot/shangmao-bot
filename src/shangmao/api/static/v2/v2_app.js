@@ -9,6 +9,7 @@
     { id: "finance", label: "Wave 1/2 业财与验收", roles: ["boss", "finance", "admin"] },
     { id: "health", label: "安全带/主数据/临期", roles: ["boss", "finance", "ops", "scm", "admin"] },
     { id: "sandbox", label: "历史沙盘试算", roles: ["boss", "finance"] },
+    { id: "evolution", label: "自学习进化卡", roles: ["boss", "finance", "ops", "admin"] },
     { id: "config", label: "生效参数与预演", roles: null },
   ];
   const INVARIANTS = {
@@ -137,6 +138,7 @@
     });
     renderNav();
     if (id === "today") loadToday();
+    if (id === "evolution" && window.SMBEvolution) window.SMBEvolution.load();
     if (id === "config") loadConfig();
     setTimeout(() => {
       Object.values(state.charts).forEach((ch) => { try { ch.resize(); } catch (_) {} });
@@ -968,7 +970,15 @@
       if (["boss", "finance", "admin"].includes(cfg.role) && $("cfg-lint-card")) {
         $("cfg-lint-card").classList.remove("hidden");
       }
-      activate("today");
+      const reqTabParam = new URLSearchParams(window.location.search).get("tab");
+      const reqHashTab = window.location.hash ? window.location.hash.replace(/^#/, "") : "";
+      const initialTab =
+        reqTabParam && isTabAllowed(reqTabParam)
+          ? reqTabParam
+          : reqHashTab && isTabAllowed(reqHashTab)
+            ? reqHashTab
+            : "today";
+      activate(initialTab);
 
       const closeV2Drawer = () => {
         const d = $("v2-drawer");
@@ -995,6 +1005,10 @@
           isDemo: () => Boolean(isDemoQuery),
           getFilters: () => ({}),
           goTab: (tabId) => {
+            if (tabId === "evolution" && isTabAllowed("evolution")) {
+              activate("evolution");
+              return;
+            }
             if (tabId === "finance" && isTabAllowed("waterfall")) {
               activate("waterfall");
               return;

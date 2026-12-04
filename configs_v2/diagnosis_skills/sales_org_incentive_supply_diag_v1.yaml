@@ -1,0 +1,120 @@
+# 商贸Bot V2.1：可复用增长机制诊断技能（ERP 原生可用 · 人/组织行为与主动控供排查）
+
+schema_version: "1.0.0"
+skill_id: "sales_org_incentive_supply_diag"
+version: "1.0.0"
+status: "active_v1_erp_ready"
+category: "grow"
+title: "业务员换人、拜访开单断档与高应收主动控供排查（人 × 客 × 财）"
+
+retrieval_contract:
+  summary: >-
+    【grow·业务员激励与供给行为异常排查】针对纯财务报表容易漏掉的「人/组织行为」维度，
+    跨表串联业务员管辖归属变动（std_assignments）、目标门店开单节奏（std_sales_orders）、
+    客户应收压力（std_ar_snapshots）与同业务员名下其他客户活跃度对照，精准识别
+    「业务员换人交接断档」「因客户高应收怕担坏账责或拿不到提成导致的主动降低销售供给」
+    与「业务员整体拜访/开单停摆」。
+  positive_triggers:
+    - "业务员主动控供排查"
+    - "高应收客户业务员不敢拜访"
+    - "换人交接断档掉单"
+    - "业务员开单节奏异常"
+  negative_triggers:
+    - "门店有库存但终端扫码卖不动 -> stocked_not_selling"
+    - "片区开单额暴涨但回款掉队 -> credit_fueled_growth_or_stuffing"
+  applicable_scenarios:
+    - "老店掉单但排除锁单/退货/压货后，深挖业务员行为与组织交接阻断"
+    - "发现高应收重点老客突然不再进货，核查是否因业务员怕担坏账追责主动减供"
+  applicable_industries: "快消品经销全品类通用"
+  applicable_scale: "不限"
+
+target_decision: >-
+  决定下一步是由主管介入做「新老业务员交接补位」、由老板就高应收客户拍板
+  「防守控风险 vs 设封顶敞口恢复供货」权重并解除业务员单边追责顾虑、
+  「整顿业务员路线出勤与考核」，还是「归属/历史样本不足先待核或先不处理」。
+
+shortest_business_chain:
+  - stage_id: "assignment_continuity"
+    label: "归属与换人交接核查"
+    description: "核查 std_assignments 是否有清晰当前归属人，以及近期是否发生换人/新接手交接窗口"
+    primary_evidence_sources:
+      - "std_assignments"
+  - stage_id: "order_cadence_gap"
+    label: "目标门店开单节奏核查"
+    description: "对比目标门店基期与近期确认订单频次，确认开单供给是否显著下滑或断档"
+    primary_evidence_sources:
+      - "std_sales_orders"
+  - stage_id: "ar_pressure_suppression"
+    label: "高应收与主动控供交叉核查"
+    description: "结合最新应收快照、授信上限或月均销售倍比，核查客户是否处于高应收压力区"
+    primary_evidence_sources:
+      - "std_ar_snapshots"
+      - "std_sales_orders"
+  - stage_id: "rep_portfolio_contrast"
+    label: "同业务员其他客户活跃对照"
+    description: "对照同一业务员管辖的其他门店同期开单活跃度，区分「选择性对高应收店减供」与「业务员整体停摆」"
+    primary_evidence_sources:
+      - "std_assignments"
+      - "std_sales_orders"
+
+grain_contract:
+  required_dimensions:
+    - "store"
+    - "sku_spec"
+    - "channel"
+    - "time_window"
+  reliable_identity_rules:
+    store_keys:
+      - "v_canonical_customers.canonical_key"
+      - "std_customers.customer_id"
+      - "std_assignments.rep_user_id"
+  forbidden_merge_rules:
+    - "缺少 std_assignments 归属记录或基期有效订单不足时，严禁妄断业务员失职或主观控供，必须标待核"
+
+field_contract:
+  must_have:
+    - name: "store_canonical_key + rep_user_id"
+      source_object: "v_canonical_customers + std_assignments"
+      role: "门店与专属业务员可靠归属"
+    - name: "store_baseline_orders + store_current_orders"
+      source_object: "std_sales_orders"
+      role: "目标门店基期与近期开单节奏变化"
+  optional:
+    - name: "assignment_changed_within_days + prior_rep_user_id"
+      source_object: "std_assignments"
+      role: "识别近期换人/交接窗口"
+    - name: "ar_balance_cents + credit_limit_cents + baseline_monthly_sales_cents"
+      source_object: "std_ar_snapshots + std_sales_orders"
+      role: "识别高应收压力区（仅管理/财务/运营岗可见具体金额）"
+    - name: "rep_other_active_stores_baseline + rep_other_active_stores_current"
+      source_object: "std_assignments + std_sales_orders"
+      role: "区分单店选择性控供与业务员整体停摆"
+  not_available_in_erp_v1:
+    - "外勤 GPS 拜访打卡日志与业务员主观沟通原话（缺拜访表时单列为现场盲区待主管核实）"
+    - "现行提成与坏账扣款制度细则（需老板/财务核对激励条款）"
+
+deterministic_thresholds:
+  handover_window_days: "30"
+  order_drop_ratio_threshold: "0.50"
+  ar_credit_pressure_ratio: "0.80"
+  ar_monthly_sales_pressure_multiple: "1.50"
+  rep_other_active_retention_floor: "0.60"
+
+read_only_boundary:
+  read_only: true
+  auto_writeback_allowed: false
+  forbidden_automated_actions:
+    - "write_back_erp"
+    - "stop_shipment"
+    - "adjust_price"
+    - "contact_customer"
+
+output_contract:
+  required_sections:
+    - "current_judgment"
+    - "case_evidence"
+    - "strongest_alternative"
+    - "priority_action"
+    - "next_verification_and_flip_conditions"
+  allow_hold_no_action: true
+  hold_no_action_label: "先不处理"

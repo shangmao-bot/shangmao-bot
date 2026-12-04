@@ -29,8 +29,10 @@ from shangmao.db.session import system_session
 from shangmao.scheduler.jobs import (
     IM_EVENING_WEBHOOKS_JOB_ID,
     IM_MORNING_WEBHOOKS_JOB_ID,
+    V2_WEEKLY_FLYWHEEL_JOB_ID,
     create_scheduler,
     run_im_webhook_briefs_cycle,
+    run_weekly_flywheel_cycle,
 )
 
 logger = logging.getLogger("shangmao.scheduler.runtime")
@@ -62,6 +64,16 @@ def discover_active_webhook_tenants(*, engine: Engine | None = None) -> list[str
     with system_session(engine=eng) as session:
         rows = session.execute(
             text("SELECT tenant_id FROM fn_scheduler_list_active_webhook_tenants()")
+        ).scalars()
+        return [str(tid) for tid in rows if tid]
+
+
+def discover_active_flywheel_tenants(*, engine: Engine | None = None) -> list[str]:
+    """经由受限 SECURITY DEFINER 函数安全发现具备历史账单或快照的活跃非 demo 租户。"""
+    eng = engine if engine is not None else app_engine()
+    with system_session(engine=eng) as session:
+        rows = session.execute(
+            text("SELECT tenant_id FROM fn_scheduler_list_flywheel_tenants()")
         ).scalars()
         return [str(tid) for tid in rows if tid]
 
@@ -227,6 +239,49 @@ class SchedulerRuntime:
             self._last_runs[job_id] = summary
         return summary
 
+    def run_weekly_flywheel_job(self) -> dict[str, Any]:
+        """每周定时触发：逐租户隔离执行 T+7/14/30 实绩回填与时间切分回测赛马（零自动改生产）。"""
+        now_sh = datetime.now(ZoneInfo("Asia/Shanghai"))
+        today = now_sh.date()
+        eng = self._effective_engine()
+        summary: dict[str, Any] = {
+            "job_id": V2_WEEKLY_FLYWHEEL_JOB_ID,
+            "ran_at": now_sh.isoformat(),
+            "tenants_count": 0,
+            "updated_outcomes_count": 0,
+            "backtest_runs_count": 0,
+            "new_proposals_count": 0,
+            "error_count": 0,
+            "auto_applied": False,
+        }
+        try:
+            tenants = discover_active_flywheel_tenants(engine=eng)
+        except Exception as exc:
+            logger.warning("飞轮调度发现活跃租户失败：%s", type(exc).__name__)
+            summary["error_count"] = 1
+            with self._lock:
+                self._last_runs[V2_WEEKLY_FLYWHEEL_JOB_ID] = summary
+            return summary
+
+        summary["tenants_count"] = len(tenants)
+        for tid in tenants:
+            try:
+                res = run_weekly_flywheel_cycle(
+                    tid, as_of_date=today, engine=eng, triggered_by="scheduler"
+                )
+                summary["updated_outcomes_count"] += int(
+                    (res.get("backfill") or {}).get("updated_count", 0)
+                )
+                summary["backtest_runs_count"] += int(res.get("backtest_runs_count", 0))
+                summary["new_proposals_count"] += int(res.get("new_proposals_count", 0))
+            except Exception as exc:
+                logger.warning("飞轮定时回测发生租户级异常（已隔离）：%s", type(exc).__name__)
+                summary["error_count"] += 1
+
+        with self._lock:
+            self._last_runs[V2_WEEKLY_FLYWHEEL_JOB_ID] = summary
+        return summary
+
     def start(self) -> bool:
         """按安全边界与 PG 咨询锁条件启动后台调度器；失败绝不抛异常拖垮 Web 启动。"""
         with self._lock:
@@ -244,6 +299,7 @@ class SchedulerRuntime:
                 return False
 
             sched = create_scheduler(
+                v2_weekly_flywheel=self.run_weekly_flywheel_job,
                 im_morning_webhooks=lambda: self.run_webhook_job("morning"),
                 im_morning_hour=self._morning_hm[0],
                 im_morning_minute=self._morning_hm[1],

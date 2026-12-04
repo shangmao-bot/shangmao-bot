@@ -1,7 +1,7 @@
-"""商贸Bot 只读 MCP 工具集（V21-WO-10，WorkBuddy / Claude / Cursor 直连）。
+"""商贸Bot 只读 MCP 工具集（V21-WO-10 + 四层增长元思考，WorkBuddy / Claude / Cursor 直连）。
 
 安全与确定性红线：
-1. 全部 9 个工具强制在令牌绑定员工的 `rls_session(..., read_only=True)` 只读事务内执行；
+1. 全部 10 个工具强制在令牌绑定员工的 `rls_session(..., read_only=True)` 只读事务内执行；
 2. 模型永不算账：100% 复用驾驶舱与 V2.0 确定性查询引擎，与 `/api/workbench/*` 数值完全一致；
 3. 严禁任何工具接收 password / secret / token 参数；
 4. 硬岗位隔离 + `contains_sensitive_keys` 二次扫雷，业务员越权请求一律硬拦截；
@@ -46,6 +46,11 @@ from shangmao.auth.network_info import detect_lan_ipv4_addresses, load_remote_ac
 from shangmao.config import config_directory
 from shangmao.db.engine import app_engine
 from shangmao.db.session import rls_session
+from shangmao.diagnosis import (
+    BusinessPosture,
+    classify_query_and_select_skills,
+    run_meta_thinking_diagnosis_from_db,
+)
 from shangmao.inventory.expiry_clearance_estimator import evaluate_expiry_clearance
 from shangmao.modules.compiler import execute_module_spec
 from shangmao.modules.store import ModuleNotFoundError, get_module_by_slug, list_visible_modules
@@ -223,7 +228,7 @@ def _wrap_envelope(
 
 
 class ShangmaoMcpToolset:
-    """商贸Bot 确定性只读 MCP 9 大工具实现（零 LLM 算账、全 RLS 只读事务）。"""
+    """商贸Bot 确定性只读 MCP 10 大工具实现（零 LLM 算账、全 RLS 只读事务）。"""
 
     def __init__(
         self,
@@ -768,6 +773,157 @@ class ShangmaoMcpToolset:
             "lan_mobile_urls": [f"http://{ip}:{lan_port}/m" for ip in lan_ips[:3]],
         }
         return _wrap_envelope("get_cockpit_links", viewer, {"links": links})
+
+    # ── 工具 10：四层增长元思考只读诊断（排噪 + 动态选 1~3 技能 + 主动控供 + 双路径）──
+    def run_growth_meta_diagnosis(
+        self,
+        *,
+        query: str,
+        store_key: str = "",
+        as_of_date: str = "",
+        canonical_sku: str = "",
+        credit_limit_cents: int | None = None,
+        business_posture: str = "unspecified",
+        max_skills: int = 3,
+    ) -> dict[str, Any]:
+        viewer = self._resolve_viewer()
+        clean_q = (query or "").strip()
+        if not clean_q:
+            raise ValueError("query 不能为空：请描述需要排查的经营问题或异常现象")
+        valid_postures: dict[str, BusinessPosture] = {
+            "unspecified": "unspecified",
+            "balanced": "balanced",
+            "defensive": "defensive",
+            "offensive": "offensive",
+        }
+        posture = valid_postures.get((business_posture or "unspecified").strip().lower())
+        if posture is None:
+            raise ValueError(
+                "business_posture 仅支持 unspecified / balanced / defensive / offensive"
+            )
+        parsed_aod = _parse_optional_date(as_of_date, "as_of_date")
+        # 严格岗位隔离：非财务/管理角色（sales/ops/scm）不调用含应收明细的财务/组织审计技能
+        diag_role = viewer.role if viewer.role in FINANCE_ROLES else "sales"
+        clean_store = (store_key or "").strip()
+        clean_sku = (canonical_sku or "").strip() or None
+
+        with rls_session(
+            viewer.tenant_id,
+            viewer.user_id,
+            viewer.role,
+            engine=self._eng(),
+            read_only=True,
+            statement_timeout_ms=_MCP_STATEMENT_TIMEOUT_MS,
+        ) as session:
+            eff_aod = parsed_aod
+            if eff_aod is None:
+                latest_d = session.execute(
+                    text(
+                        "SELECT MAX(business_date) FROM std_sales_orders"
+                        " WHERE tenant_id = :t AND order_status = 'confirmed'"
+                        " AND NOT is_reversal"
+                    ),
+                    {"t": viewer.tenant_id},
+                ).scalar()
+                eff_aod = latest_d if isinstance(latest_d, date) else _today_shanghai()
+
+            resolved_ck: str | None = clean_store or None
+            if resolved_ck:
+                # 支持按店名直接匹配可见门店
+                by_name = session.execute(
+                    text(
+                        "SELECT canonical_key FROM v_canonical_customers"
+                        " WHERE tenant_id = :t"
+                        "   AND (canonical_key = :k OR external_code = :k OR name = :k)"
+                        " LIMIT 1"
+                    ),
+                    {"t": viewer.tenant_id, "k": resolved_ck},
+                ).scalar()
+                if by_name is not None:
+                    resolved_ck = str(by_name)
+            else:
+                # 未传 store_key 时优先尝试从 query 里命中可见门店，否则给路由计划与可选样本店
+                vrows = (
+                    session.execute(
+                        text(
+                            "SELECT DISTINCT ON (canonical_key) canonical_key, external_code, name"
+                            " FROM v_canonical_customers"
+                            " WHERE tenant_id = :t"
+                            " ORDER BY canonical_key, customer_id ASC LIMIT 200"
+                        ),
+                        {"t": viewer.tenant_id},
+                    )
+                    .mappings()
+                    .all()
+                )
+                hits: list[tuple[int, str]] = []
+                for r in vrows:
+                    for tok in (str(r["name"] or ""), str(r["external_code"] or "")):
+                        if len(tok) >= 2 and tok in clean_q:
+                            hits.append((len(tok), str(r["canonical_key"])))
+                if hits:
+                    hits.sort(key=lambda x: -x[0])
+                    resolved_ck = hits[0][1]
+                elif vrows:
+                    plan = classify_query_and_select_skills(
+                        clean_q,
+                        role=diag_role,
+                        business_posture=posture,
+                        max_skills=max_skills,
+                    )
+                    payload: dict[str, Any] = {
+                        "mode": "routing_only_need_store",
+                        "as_of_date": eff_aod.isoformat(),
+                        "routing_plan": plan.to_dict(),
+                        "visible_sample_stores": [
+                            {
+                                "store_key": str(r["canonical_key"]),
+                                "external_code": r["external_code"],
+                                "name": str(r["name"] or ""),
+                            }
+                            for r in vrows[:8]
+                        ],
+                        "hint": (
+                            "请传入 store_key（可用上述可见门店编码或店名）以执行单店全链取证。"
+                        ),
+                    }
+                    safe_p = _strip_forbidden_keys_for_role(_json_safe(payload), viewer.role)
+                    _assert_role_clean(safe_p, viewer.role, tool_name="run_growth_meta_diagnosis")
+                    return _wrap_envelope("run_growth_meta_diagnosis", viewer, safe_p)
+
+            if not resolved_ck:
+                plan = classify_query_and_select_skills(
+                    clean_q,
+                    role=diag_role,
+                    business_posture=posture,
+                    max_skills=max_skills,
+                )
+                empty_p: dict[str, Any] = {
+                    "mode": "routing_only_no_visible_stores",
+                    "as_of_date": eff_aod.isoformat(),
+                    "routing_plan": plan.to_dict(),
+                    "hint": "当前账号可见范围内暂无门店档案，无法执行单店账表取证。",
+                }
+                safe_e = _strip_forbidden_keys_for_role(_json_safe(empty_p), viewer.role)
+                _assert_role_clean(safe_e, viewer.role, tool_name="run_growth_meta_diagnosis")
+                return _wrap_envelope("run_growth_meta_diagnosis", viewer, safe_e)
+
+            meta_res = run_meta_thinking_diagnosis_from_db(
+                session,
+                viewer.tenant_id,
+                query=clean_q,
+                store_canonical_key=resolved_ck,
+                as_of_date=eff_aod,
+                role=diag_role,
+                case_id=f"MCP-META-{resolved_ck[-16:]}",
+                canonical_sku=clean_sku,
+                credit_limit_cents=credit_limit_cents if viewer.role in FINANCE_ROLES else None,
+                business_posture=posture,
+                max_skills=max_skills,
+            )
+            data = _strip_forbidden_keys_for_role(_json_safe(meta_res.to_dict()), viewer.role)
+            _assert_role_clean(data, viewer.role, tool_name="run_growth_meta_diagnosis")
+        return _wrap_envelope("run_growth_meta_diagnosis", viewer, data)
 
 
 __all__ = ["ShangmaoMcpToolset"]

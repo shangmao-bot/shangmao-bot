@@ -16,12 +16,16 @@
 from __future__ import annotations
 
 import json
+import re
 import statistics
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Literal
 
-from sqlalchemy import text
+from sqlalchemy import Engine, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from shangmao.api.cockpit_auth import (
@@ -37,6 +41,17 @@ from shangmao.api.cockpit_queries import (
     make_detail_issuer_url,
     table_has_rows,
 )
+from shangmao.db.session import rls_session
+from shangmao.diagnosis import (
+    diagnose_hidden_churn_from_db,
+    diagnose_people_supply_from_db,
+    evaluate_erp_noise_filter,
+    load_active_skill_policy_db,
+    record_diagnosis_snapshot_db,
+    render_report_for_role,
+    submit_diagnosis_feedback_db,
+)
+from shangmao.diagnosis.flywheel_store import _clamp_decimal
 from shangmao.money import round_cents_decimal
 from shangmao.telemetry.pilot_metrics import log_event
 
@@ -65,6 +80,176 @@ _CATEGORY_LABELS_ZH: dict[str, str] = {
     "expired_dead_stock_writeoff": "账面过期死货核销",
     "rep_performance_anomaly": "团队片区掉单异动",
 }
+
+_NON_FINANCE_DIAG_LEAK_RE = re.compile(r"毛利|进价|成本|应收|欠款|授信|账期|坏账|赊销")
+_RADAR_DEFAULT_DROP_MULTIPLIER = Decimal("2.0")
+_RADAR_MAX_ENRICH_STORES = 5
+
+
+@contextmanager
+def _readonly_diag_session(
+    session: Session,
+    tenant_id: str,
+    user_id: str,
+    role: str,
+) -> Iterator[Session]:
+    """确保四层增长诊断始终运行在 PostgreSQL transaction_read_only=on + FORCE RLS 会话中。"""
+    mode = str(session.execute(text("SHOW transaction_read_only")).scalar() or "").strip().lower()
+    if mode == "on":
+        yield session
+        return
+    bind = session.get_bind()
+    eng: Engine = bind if isinstance(bind, Engine) else bind.engine
+    with rls_session(tenant_id, user_id, role, engine=eng, read_only=True) as ro_sess:
+        yield ro_sess
+
+
+def _load_radar_drop_policy(
+    session: Session, tenant_id: str
+) -> tuple[float, str, bool]:
+    """读取老板在自学习进化卡签认生效的假流失超期倍数（未校准过时维持原 2.0× 基线）。"""
+    try:
+        with session.begin_nested():
+            pol = load_active_skill_policy_db(
+                session, tenant_id, "apparent_churn_hidden_blocker"
+            )
+    except (SQLAlchemyError, ValueError, PermissionError):
+        return float(_RADAR_DEFAULT_DROP_MULTIPLIER), "1.0.0", False
+
+    if pol.approved_by and "overdue_gap_multiplier" in pol.params:
+        eff = _clamp_decimal(
+            pol.params.get("overdue_gap_multiplier"),
+            default=_RADAR_DEFAULT_DROP_MULTIPLIER,
+            lo=Decimal("1.2"),
+            hi=Decimal("2.5"),
+        )
+        return float(eff), pol.version, True
+    return float(_RADAR_DEFAULT_DROP_MULTIPLIER), pol.version, False
+
+
+def _enrich_drop_alerts_with_growth_diagnosis(
+    session: Session,
+    viewer: ViewerContext,
+    as_of: date,
+    active_alerts: list[dict[str, Any]],
+    *,
+    can_cost: bool,
+    max_stores: int = _RADAR_MAX_ENRICH_STORES,
+) -> None:
+    """为排名前 N 的核心大户掉单预警附加四层增长思考初判（严守只读事务与岗位隔离）。"""
+    targets = [
+        a
+        for a in active_alerts
+        if a.get("category") == "core_customer_drop" and a.get("entity_key")
+    ][:max_stores]
+    if not targets:
+        return
+
+    diag_role = viewer.role if can_cost else "sales"
+    try:
+        with _readonly_diag_session(
+            session, viewer.tenant_id, viewer.user_id, viewer.role
+        ) as ro_s:
+            for item in targets:
+                store_ck = str(item["entity_key"])
+                try:
+                    noise = evaluate_erp_noise_filter(
+                        ro_s,
+                        viewer.tenant_id,
+                        store_canonical_key=store_ck,
+                        as_of_date=as_of,
+                    )
+                    churn_rep = diagnose_hidden_churn_from_db(
+                        ro_s,
+                        viewer.tenant_id,
+                        case_id=f"RADAR-{store_ck[-16:]}",
+                        store_canonical_key=store_ck,
+                        as_of_date=as_of,
+                        role=diag_role,
+                    )
+                    churn_view = render_report_for_role(churn_rep, diag_role)
+
+                    primary_view = churn_view
+                    dual_summary: dict[str, str] | None = None
+                    if can_cost:
+                        people_rep = diagnose_people_supply_from_db(
+                            ro_s,
+                            viewer.tenant_id,
+                            case_id=f"RADAR-P-{store_ck[-14:]}",
+                            store_canonical_key=store_ck,
+                            as_of_date=as_of,
+                            role=diag_role,
+                        )
+                        people_view = render_report_for_role(people_rep, diag_role)
+                        if (
+                            people_rep.current_judgment.status == "supported"
+                            and people_rep.current_judgment.fault_stage
+                            in (
+                                "ar_pressure_suppression",
+                                "assignment_continuity",
+                                "rep_portfolio_contrast",
+                            )
+                        ):
+                            primary_view = people_view
+                        dp = people_rep.risk_growth_dual_path or churn_rep.risk_growth_dual_path
+                        if dp is not None and dp.triggered and dp.defense_path and dp.offense_path:
+                            dual_summary = {
+                                "defense": dp.defense_path.action_summary,
+                                "offense": dp.offense_path.action_summary,
+                                "owner_note": "保现金与抢增长存在权衡，请老板拍板权重。",
+                            }
+
+                    headline = str(primary_view["current_judgment"]["headline"])
+                    alt_lbl = str(primary_view["strongest_alternative"]["label"])
+                    act_lbl = str(primary_view["priority_action"]["label"])
+                    blind_list = list(primary_view.get("missing_data_blindspots") or [])
+                    blind_hint = (
+                        str(blind_list[0])
+                        if blind_list
+                        else (
+                            str(noise.external_context_missing[0])
+                            if noise.external_context_missing
+                            else ""
+                        )
+                    )
+                    noise_note = str(noise.adjusted_baseline_note)
+                    peer_note = str(noise.peer_trend_summary or "")
+
+                    if not can_cost:
+                        # 纵深防线：非财务岗位绝不允许出现毛利/成本/应收/授信字眼
+                        for val in (headline, alt_lbl, act_lbl, blind_hint, noise_note, peer_note):
+                            if _NON_FINANCE_DIAG_LEAK_RE.search(val):
+                                headline = (
+                                    "老店停购原因待核，请先按最低成本核查门店近期进销与拜访记录。"
+                                )
+                                alt_lbl = "门店周期性波动或外部经营环境变化"
+                                act_lbl = "核查最近一笔订单与门店现场经营状态"
+                                blind_hint = (
+                                    "系统暂缺门店现场陈列与周边环境信息，须人工低成本核实。"
+                                )
+                                break
+                        dual_summary = None
+
+                    item["growth_diagnosis"] = {
+                        "problem_label": (
+                            "AI 深度交叉排查" if can_cost else "老店停购原因初判"
+                        ),
+                        "noise_detected": bool(noise.noise_detected),
+                        "noise_note": noise_note,
+                        "peer_trend_summary": peer_note or None,
+                        "primary_skill": str(primary_view["skill_id"]),
+                        "policy_version": str(primary_view["skill_version"]),
+                        "judgment_status": str(primary_view["current_judgment"]["status"]),
+                        "primary_conclusion": headline,
+                        "strongest_alternative": alt_lbl,
+                        "priority_action": act_lbl,
+                        "blindspot_hint": blind_hint,
+                        "dual_path_summary": dual_summary,
+                    }
+                except (LookupError, ValueError, PermissionError, SQLAlchemyError):
+                    continue
+    except (LookupError, ValueError, PermissionError, SQLAlchemyError):
+        return
 
 
 def _fmt_yuan_zh(cents: int | None) -> str:
@@ -274,6 +459,7 @@ def _detect_core_customer_drops(
     company_p50 = round(statistics.median(all_gaps), 1) if all_gaps else 14.0
     p75_idx = min(len(all_gaps) - 1, int(len(all_gaps) * 0.75)) if all_gaps else 0
     company_p75 = round(all_gaps[p75_idx], 1) if all_gaps else 21.0
+    eff_mult, policy_ver, policy_calibrated = _load_radar_drop_policy(session, viewer.tenant_id)
 
     # 划定帕累托前 80% 贡献盘（小样本至少保留前 5 名）
     core_rows: list[dict[str, Any]] = []
@@ -301,10 +487,10 @@ def _detect_core_customer_drops(
         if days_since <= 0 or days_since > 150:
             continue
         own_gap = x["med_gap"] if x["med_gap"] is not None else company_p50
-        # 严格由自身中位复购间隔 × 2 与公司中位间隔 + 7 天联合推导阈值（底线 10 天防周末波动）
+        # 优先采用老板在自学习进化卡签认生效的假流失超期倍数（未校准过时维持默认 2.0×）
         derived_threshold = max(
             10,
-            round(own_gap * 2.0),
+            round(own_gap * eff_mult),
             round(company_p50 + 7.0),
         )
         if days_since <= derived_threshold:
@@ -382,6 +568,9 @@ def _detect_core_customer_drops(
         "company_median_reorder_days": company_p50,
         "company_p75_reorder_days": company_p75,
         "excluded_internal_count": excluded_internal,
+        "overdue_gap_multiplier": eff_mult,
+        "policy_version": policy_ver,
+        "policy_calibrated": policy_calibrated,
     }
     return alerts[:40], meta
 
@@ -1032,6 +1221,11 @@ def query_alert_radar(
         )
     )
 
+    # 阶段 4C：对高危核心大户掉单预警自动叠加四层排噪 + 假流失/主动控供初判（严守只读与岗位隔离）
+    _enrich_drop_alerts_with_growth_diagnosis(
+        session, viewer, as_of, active_alerts, can_cost=can_cost
+    )
+
     by_category: dict[str, dict[str, Any]] = {}
     for cat_key, cat_lbl in _CATEGORY_LABELS_ZH.items():
         if not is_staff and cat_key != "core_customer_drop":
@@ -1078,7 +1272,14 @@ def query_alert_radar(
             "rep_performance_anomaly": rep_meta if is_staff else None,
             "methodology_note": (
                 "所有预警阈值均由本企业真实交易与库存动销分布自动核算生成，无需老板拍脑袋设定："
-                f"核心大户按「{drop_meta['basis']}」与单店自身复购中位周期 × 2 倍判定；"
+                f"核心大户按「{drop_meta['basis']}」与单店自身复购中位周期"
+                f" × {drop_meta.get('overdue_gap_multiplier', 2.0):g} 倍判定"
+                + (
+                    f"（已启用老板签认自学习校准版本 v{drop_meta['policy_version']}）"
+                    if drop_meta.get("policy_calibrated")
+                    else ""
+                )
+                + "；前 5 家高危掉单自动叠加四层排噪与供给机制初判；"
                 "临期预警按真实到期日结合近 30 天实际日均流速测算滞留量，畅销能卖完绝不误报。"
             ),
         },
@@ -1099,6 +1300,8 @@ def execute_alert_action(
     assignee: str = "",
     note: str = "",
     suppress_days: int = 30,
+    as_of_date: date | None = None,
+    reclassify_stage: str = "",
 ) -> dict[str, Any]:
     """执行预警闭环处置动作（写入 FORCE RLS 参数/属性表并留审计日志）。"""
     clean_key = alert_key.strip()
@@ -1242,4 +1445,104 @@ def execute_alert_action(
         actor=viewer.user_id,
         payload={"alert_key": clean_key, **payload_obj},
     )
-    return {"ok": True, "alert_key": clean_key, **payload_obj}
+
+    # 阶段 4C：大户掉单预警日常处置自动沉淀为自学习飞轮快照 + 三态反馈，驱动 T+7/14/30 实绩回测
+    flywheel_recorded = False
+    flywheel_snap_id: str | None = None
+    flywheel_decision: str | None = None
+    if (
+        clean_key.startswith("core_drop:customer:")
+        and action in ("follow_up", "resolved", "dismissed")
+        and not viewer.is_demo
+        and not viewer.read_only_token
+    ):
+        store_ck = entity_key.strip() or clean_key.removeprefix("core_drop:customer:").strip()
+        if store_ck:
+            obs_d = as_of_date or date.today()
+            fb_d = max(date.today(), obs_d)
+            diag_role = viewer.role if viewer.role in COST_VISIBLE_ROLES else "sales"
+            clean_stage = reclassify_stage.strip()[:80]
+            clean_note = note.strip()[:240]
+            if action in ("follow_up", "resolved"):
+                dec: Literal["adopted", "reclassified", "dismissed"] = "adopted"
+                fb_stage = ""
+                fb_reason = clean_note or (
+                    "预警雷达一键派人跟进" if action == "follow_up" else "预警雷达确认已处理跟进"
+                )
+            elif clean_stage:
+                dec = "reclassified"
+                fb_stage = clean_stage
+                fb_reason = clean_note or f"预警雷达一线改判：{clean_stage}"
+            else:
+                dec = "dismissed"
+                fb_stage = ""
+                fb_reason = clean_note or "预警雷达标记暂缓关注30天"
+            try:
+                with _readonly_diag_session(
+                    session, viewer.tenant_id, viewer.user_id, viewer.role
+                ) as ro_s:
+                    rep = diagnose_hidden_churn_from_db(
+                        ro_s,
+                        viewer.tenant_id,
+                        case_id=f"RADAR-{store_ck[-16:]}",
+                        store_canonical_key=store_ck,
+                        as_of_date=obs_d,
+                        role=diag_role,
+                    )
+                with session.begin_nested():
+                    snap_meta = record_diagnosis_snapshot_db(
+                        session,
+                        viewer.tenant_id,
+                        rep,
+                        observation_date=obs_d,
+                        created_by=viewer.user_id,
+                        created_by_role=viewer.role,
+                    )
+                    flywheel_snap_id = str(snap_meta["snapshot_id"])
+                    try:
+                        submit_diagnosis_feedback_db(
+                            session,
+                            viewer.tenant_id,
+                            snapshot_id=flywheel_snap_id,
+                            actor_id=viewer.user_id,
+                            actor_role=viewer.role,
+                            decision=dec,
+                            feedback_date=fb_d,
+                            actual_fault_stage=fb_stage,
+                            actual_reason=fb_reason,
+                        )
+                    except ValueError:
+                        # 备注若含违禁空话，自动回落为客观事实默认描述，绝不阻断正常预警处置
+                        fallback_reason = (
+                            "预警雷达一键派人跟进"
+                            if dec == "adopted"
+                            else (
+                                f"预警雷达改判：{fb_stage}"
+                                if dec == "reclassified"
+                                else "预警雷达暂缓关注30天"
+                            )
+                        )
+                        submit_diagnosis_feedback_db(
+                            session,
+                            viewer.tenant_id,
+                            snapshot_id=flywheel_snap_id,
+                            actor_id=viewer.user_id,
+                            actor_role=viewer.role,
+                            decision=dec,
+                            feedback_date=fb_d,
+                            actual_fault_stage=fb_stage,
+                            actual_reason=fallback_reason,
+                        )
+                    flywheel_recorded = True
+                    flywheel_decision = dec
+            except (LookupError, ValueError, PermissionError, SQLAlchemyError):
+                flywheel_recorded = False
+
+    return {
+        "ok": True,
+        "alert_key": clean_key,
+        **payload_obj,
+        "flywheel_feedback_recorded": flywheel_recorded,
+        "flywheel_snapshot_id": flywheel_snap_id,
+        "flywheel_decision": flywheel_decision,
+    }

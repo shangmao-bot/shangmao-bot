@@ -44,10 +44,13 @@ if TYPE_CHECKING:
 V2_PATROL_JOB_ID = "v2_daily_patrol"
 V2_PATROL_MINUTE = 15
 V2_WEEKLY_BRIEF_JOB_ID = "v2_weekly_brief"
+V2_WEEKLY_FLYWHEEL_JOB_ID = "v2_weekly_flywheel"
 V2_MONTHLY_REVIEW_JOB_ID = "v2_monthly_review"
 IM_MORNING_WEBHOOKS_JOB_ID = "im_morning_webhooks"
 IM_EVENING_WEBHOOKS_JOB_ID = "im_evening_webhooks"
 MAX_PATROL_SIGNALS_PER_INVARIANT = 50
+MAX_GROWTH_PATROL_SIGNALS = 3
+MAX_GROWTH_PATROL_SCAN_STORES = 15
 _ALERT_SEVERITY_RANK: dict[str, int] = {
     "critical": 0,
     "high": 1,
@@ -90,6 +93,7 @@ def create_scheduler(
     v2_patrol: Callable[[], Any] | None = None,
     v2_patrol_hour: int = 8,
     v2_weekly_brief: Callable[[], Any] | None = None,
+    v2_weekly_flywheel: Callable[[], Any] | None = None,
     v2_monthly_review: Callable[[], Any] | None = None,
     im_morning_webhooks: Callable[[], Any] | None = None,
     im_morning_hour: int = 8,
@@ -126,6 +130,16 @@ def create_scheduler(
         scheduler.add_job(
             v2_weekly_brief, "cron", day_of_week="mon", hour=8, minute=30,
             id=V2_WEEKLY_BRIEF_JOB_ID, **cron_opts,
+        )
+    if v2_weekly_flywheel is not None:
+        scheduler.add_job(
+            v2_weekly_flywheel,
+            "cron",
+            day_of_week="mon",
+            hour=7,
+            minute=30,
+            id=V2_WEEKLY_FLYWHEEL_JOB_ID,
+            **cron_opts,
         )
     if v2_monthly_review is not None:
         scheduler.add_job(
@@ -289,6 +303,318 @@ def _persist_safety_alerts(
     return upserted_ids, failures, disclosures, capped_by_invariant
 
 
+def _run_growth_risk_patrol(
+    session: Session,
+    tenant: str,
+    as_of_date: date,
+    *,
+    max_signals: int = MAX_GROWTH_PATROL_SIGNALS,
+    max_scan_stores: int = MAX_GROWTH_PATROL_SCAN_STORES,
+) -> tuple[list[int], list[dict[str, Any]], list[str]]:
+    """阶段 4C：把四层增长思考（主动控供 / 赊销压货 / 老店假流失）接入每日 08:15 自动巡检。
+
+    硬约束：
+    - 诊断取数全部在独立只读 PG 事务（transaction_read_only=on + FORCE RLS）中运行；
+    - 严守克制底线：仅当 status == 'actionable' 时落信号，绝不把 hold_no_action/待核误报成告警；
+    - 财务/主动控供/赊销类信号落 S4（数据库 FORCE RLS 仅对管理/财务/运营可见，业务员零可见），
+      换人交接断档与老店假流失落 S5（绑定 billing_customer_id，业务员仅见本人辖区）；
+    - 每日每租户至多落 3 条高价值增长信号，绝不刷屏，并同步留存不可变诊断快照喂给飞轮。
+    """
+    from shangmao.diagnosis import (
+        diagnose_credit_stuffing_from_db,
+        diagnose_hidden_churn_from_db,
+        diagnose_people_supply_from_db,
+        record_diagnosis_snapshot_db,
+    )
+
+    role_val = str(session.scalar(text("SELECT current_setting('app.role', true)")) or "").strip()
+    user_val = (
+        str(session.scalar(text("SELECT current_setting('app.user_id', true)")) or "").strip()
+        or "daily-patrol"
+    )
+    if role_val not in ("boss", "finance", "admin"):
+        return [], [], []
+
+    lookback_start = as_of_date - timedelta(days=180)
+    win_end = as_of_date + timedelta(days=1)
+    win_start = win_end - timedelta(days=30)
+    base_end = win_start
+    base_start = base_end - timedelta(days=30)
+
+    store_rows = (
+        session.execute(
+            text(
+                """
+                SELECT v.canonical_key,
+                       MAX(v.name) AS store_name,
+                       MAX(o.billing_customer_id) AS billing_customer_id,
+                       COUNT(DISTINCT o.business_date) AS order_days,
+                       COALESCE(SUM(l.trade_qty * l.trade_unit_price_cents), 0) AS total_sales_cents
+                FROM std_sales_orders o
+                JOIN v_canonical_customers v
+                  ON v.tenant_id = o.tenant_id
+                 AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
+                LEFT JOIN std_sales_order_lines l
+                  ON l.tenant_id = o.tenant_id
+                 AND l.order_id = o.order_id
+                WHERE o.tenant_id = :t
+                  AND o.order_status = 'confirmed'
+                  AND NOT o.is_reversal
+                  AND o.business_date >= :d0
+                  AND o.business_date <= :as_of
+                GROUP BY v.canonical_key
+                HAVING COUNT(DISTINCT o.business_date) >= 3
+                ORDER BY COALESCE(SUM(l.trade_qty * l.trade_unit_price_cents), 0) DESC,
+                         v.canonical_key ASC
+                LIMIT :lim
+                """
+            ),
+            {"t": tenant, "d0": lookback_start, "as_of": as_of_date, "lim": max_scan_stores},
+        )
+        .mappings()
+        .all()
+    )
+    if not store_rows:
+        return [], [], []
+
+    bind = session.get_bind()
+    eng: Engine = bind if isinstance(bind, Engine) else bind.engine
+
+    # 候选优先级：主动控供(0) > 赊销/压货(1) > 业务员换人断档(2) > 老店假流失(3)
+    candidates: list[tuple[int, int, dict[str, Any], Any]] = []
+    try:
+        with rls_session(tenant, user_val, role_val, engine=eng, read_only=True) as ro_s:
+            for row in store_rows:
+                store_ck = str(row["canonical_key"])
+                store_nm = str(row["store_name"] or store_ck)
+                bill_cid = int(row["billing_customer_id"]) if row["billing_customer_id"] else None
+                sales_c = int(row["total_sales_cents"] or 0)
+
+                # 1) 业务员高应收主动控供 / 换人交接断档
+                try:
+                    p_rep = diagnose_people_supply_from_db(
+                        ro_s,
+                        tenant,
+                        case_id=f"PATROL-P-{store_ck[-14:]}",
+                        store_canonical_key=store_ck,
+                        as_of_date=as_of_date,
+                        role=role_val,
+                    )
+                    p_stage = p_rep.current_judgment.fault_stage
+                    if p_rep.current_judgment.status == "supported" and p_stage in (
+                        "ar_pressure_suppression",
+                        "assignment_continuity",
+                        "rep_portfolio_contrast",
+                    ):
+                        is_ar = p_stage == "ar_pressure_suppression"
+                        dp = p_rep.risk_growth_dual_path
+                        dual_note = (
+                            f"｜双路径待拍板：防守={dp.defense_path.action_summary}；"
+                            f"进攻={dp.offense_path.action_summary}"
+                            if (
+                                is_ar
+                                and dp is not None
+                                and dp.triggered
+                                and dp.defense_path
+                                and dp.offense_path
+                            )
+                            else ""
+                        )
+                        candidates.append(
+                            (
+                                0 if is_ar else 2,
+                                -sales_c,
+                                {
+                                    "skill_id": p_rep.skill_id,
+                                    "store_ck": store_ck,
+                                    "store_name": store_nm,
+                                    "billing_customer_id": None if is_ar else bill_cid,
+                                    "signal_code": "S4" if is_ar else "S5",
+                                    "severity": "high",
+                                    "title": (
+                                        f"【日巡检·主动控供】「{store_nm}」"
+                                        f"{p_rep.current_judgment.headline[:60]}"
+                                        if is_ar
+                                        else f"【日巡检·交接断档】「{store_nm}」"
+                                        f"{p_rep.current_judgment.headline[:60]}"
+                                    ),
+                                    "detail": (
+                                        f"初判：{p_rep.current_judgment.headline}；"
+                                        f"另一解释：{p_rep.strongest_alternative.label}；"
+                                        f"优先验证：{p_rep.priority_action.label}{dual_note}"
+                                    ),
+                                    "fault_stage": p_stage,
+                                },
+                                p_rep,
+                            )
+                        )
+                        continue
+                except (LookupError, ValueError, PermissionError, SQLAlchemyError):
+                    pass
+
+                # 2) 赊销虚假繁荣 / 期末压货透支
+                try:
+                    c_rep = diagnose_credit_stuffing_from_db(
+                        ro_s,
+                        tenant,
+                        case_id=f"PATROL-C-{store_ck[-14:]}",
+                        store_canonical_key=store_ck,
+                        baseline_start=base_start,
+                        baseline_end=base_end,
+                        current_start=win_start,
+                        current_end=win_end,
+                        role=role_val,
+                    )
+                    c_stage = c_rep.current_judgment.fault_stage
+                    if c_rep.current_judgment.status == "supported" and c_stage in (
+                        "cash_collection_match",
+                        "return_quality",
+                        "mix_health",
+                    ):
+                        dp = c_rep.risk_growth_dual_path
+                        dual_note = (
+                            f"｜双路径待拍板：防守={dp.defense_path.action_summary}；"
+                            f"进攻={dp.offense_path.action_summary}"
+                            if (
+                                dp is not None
+                                and dp.triggered
+                                and dp.defense_path
+                                and dp.offense_path
+                            )
+                            else ""
+                        )
+                        candidates.append(
+                            (
+                                1,
+                                -sales_c,
+                                {
+                                    "skill_id": c_rep.skill_id,
+                                    "store_ck": store_ck,
+                                    "store_name": store_nm,
+                                    "billing_customer_id": None,
+                                    "signal_code": "S4",
+                                    "severity": "high",
+                                    "title": (
+                                        f"【日巡检·赊销压货】「{store_nm}」"
+                                        f"{c_rep.current_judgment.headline[:60]}"
+                                    ),
+                                    "detail": (
+                                        f"初判：{c_rep.current_judgment.headline}；"
+                                        f"另一解释：{c_rep.strongest_alternative.label}；"
+                                        f"优先验证：{c_rep.priority_action.label}{dual_note}"
+                                    ),
+                                    "fault_stage": c_stage,
+                                },
+                                c_rep,
+                            )
+                        )
+                        continue
+                except (LookupError, ValueError, PermissionError, SQLAlchemyError):
+                    pass
+
+                # 3) 老店假流失（自动采用老板签认生效的校准超期倍数）
+                try:
+                    h_rep = diagnose_hidden_churn_from_db(
+                        ro_s,
+                        tenant,
+                        case_id=f"PATROL-H-{store_ck[-14:]}",
+                        store_canonical_key=store_ck,
+                        as_of_date=as_of_date,
+                        role=role_val,
+                    )
+                    if h_rep.current_judgment.status == "supported":
+                        h_stage = h_rep.current_judgment.fault_stage
+                        is_ar_lock = h_stage == "ar_lock_check"
+                        candidates.append(
+                            (
+                                3,
+                                -sales_c,
+                                {
+                                    "skill_id": h_rep.skill_id,
+                                    "store_ck": store_ck,
+                                    "store_name": store_nm,
+                                    "billing_customer_id": None if is_ar_lock else bill_cid,
+                                    "signal_code": "S4" if is_ar_lock else "S5",
+                                    "severity": "medium",
+                                    "title": (
+                                        f"【日巡检·老店停购】「{store_nm}」"
+                                        f"{h_rep.current_judgment.headline[:60]}"
+                                    ),
+                                    "detail": (
+                                        f"初判：{h_rep.current_judgment.headline}；"
+                                        f"另一解释：{h_rep.strongest_alternative.label}；"
+                                        f"优先验证：{h_rep.priority_action.label}"
+                                    ),
+                                    "fault_stage": h_stage,
+                                },
+                                h_rep,
+                            )
+                        )
+                except (LookupError, ValueError, PermissionError, SQLAlchemyError):
+                    pass
+    except (LookupError, ValueError, PermissionError, SQLAlchemyError):
+        return [], [], []
+
+    if not candidates:
+        return [], [], []
+
+    candidates.sort(key=lambda x: (x[0], x[1], x[2]["store_ck"]))
+    chosen = candidates[: max(1, min(int(max_signals), 10))]
+    upserted_ids: list[int] = []
+    findings_out: list[dict[str, Any]] = []
+    disclosures: list[str] = []
+
+    for _prio, _neg_sales, meta, rep_obj in chosen:
+        dedup_key = (
+            f"v2_growth:{meta['skill_id']}:{meta['store_ck']}:{as_of_date.isoformat()}"
+        )
+        try:
+            with session.begin_nested():
+                res = upsert_signal_event(
+                    session,
+                    tenant,
+                    dedup_key=dedup_key,
+                    signal_code=meta["signal_code"],
+                    entity_type="customer",
+                    entity_id=meta["store_ck"],
+                    severity=meta["severity"],
+                    title=meta["title"],
+                    detail=meta["detail"],
+                    billing_customer_id=meta["billing_customer_id"],
+                    amount_cents=None,
+                    evidence_docs=[],
+                )
+                snap = record_diagnosis_snapshot_db(
+                    session,
+                    tenant,
+                    rep_obj,
+                    observation_date=as_of_date,
+                    created_by=user_val,
+                    created_by_role=role_val,
+                )
+            upserted_ids.append(res.signal_id)
+            findings_out.append(
+                {
+                    "signal_id": res.signal_id,
+                    "signal_code": meta["signal_code"],
+                    "skill_id": meta["skill_id"],
+                    "store_canonical_key": meta["store_ck"],
+                    "store_name": meta["store_name"],
+                    "fault_stage": meta["fault_stage"],
+                    "snapshot_id": snap["snapshot_id"],
+                }
+            )
+        except (ValueError, PermissionError, SQLAlchemyError):
+            continue
+
+    if len(candidates) > len(chosen):
+        disclosures.append(
+            f"四层增长日巡检共识别 {len(candidates)} 家门店异常，"
+            f"按风险优先已克制入库前 {len(chosen)} 条（防刷屏）。"
+        )
+    return upserted_ids, findings_out, disclosures
+
+
 def run_v2_daily_patrol(
     session: Session,
     tenant: str,
@@ -311,6 +637,10 @@ def run_v2_daily_patrol(
     upserted_ids, upsert_failures, upsert_disclosures, capped_by_inv = _persist_safety_alerts(
         session, tenant, as_of_date, safety_report.alerts
     )
+    growth_sig_ids, growth_findings, growth_disclosures = _run_growth_risk_patrol(
+        session, tenant, as_of_date
+    )
+    all_upserted_ids = [*upserted_ids, *growth_sig_ids]
     session.flush()
 
     return {
@@ -321,11 +651,13 @@ def run_v2_daily_patrol(
         "safety_critical_count": sum(
             1 for a in safety_report.alerts if a.severity == "critical"
         ),
+        "growth_patrol_alert_count": len(growth_findings),
+        "growth_patrol_findings": growth_findings,
         "capped_alert_count": sum(capped_by_inv.values()),
         "capped_by_invariant": capped_by_inv,
         "dirty_blocking_count": dirty_report.blocking_count,
         "dirty_finding_count": len(dirty_report.findings),
-        "upserted_signal_ids": upserted_ids,
+        "upserted_signal_ids": all_upserted_ids,
         "signal_upsert_failures": upsert_failures,
         "pushed_count": 0,
         "push_recipients": [],
@@ -334,6 +666,7 @@ def run_v2_daily_patrol(
             *safety_report.disclosures,
             *dirty_report.disclosures,
             *upsert_disclosures,
+            *growth_disclosures,
         ],
     }
 
@@ -702,3 +1035,32 @@ def run_im_webhook_briefs_cycle(
         "skipped_idempotent_count": skipped_idempotent,
         "outcomes": outcomes,
     }
+
+
+def run_weekly_flywheel_cycle(
+    tenant: str,
+    *,
+    as_of_date: date,
+    actor_user_id: str = "flywheel-scheduler",
+    engine: Engine | None = None,
+    triggered_by: str = "scheduler",
+) -> dict[str, Any]:
+    """阶段 4：每周定时持续回测自学习飞轮任务（单租户 RLS 隔离，绝不自动改生产参数）。
+
+    执行链路：
+    1. 在租户隔离 rls_session 内自动核对 T+7/14/30 ERP 客观实绩回填；
+    2. 跑严格时间切分历史阈值赛马 + 因果前向反馈回测 + 中英文盲区新工具孵化；
+    3. 所有新提案强制落为 status='pending_human_promotion' 且 auto_applied=False，等待老板签认。
+    """
+    from shangmao.diagnosis.flywheel_store import run_flywheel_learning_cycle_db
+
+    eng = engine if engine is not None else app_engine()
+    with rls_session(tenant, actor_user_id, "admin", engine=eng) as session:
+        res = run_flywheel_learning_cycle_db(
+            session,
+            tenant,
+            as_of_date=as_of_date,
+            role="admin",
+            triggered_by=triggered_by,
+        )
+    return {"kind": "v2_weekly_flywheel_cycle", **res}

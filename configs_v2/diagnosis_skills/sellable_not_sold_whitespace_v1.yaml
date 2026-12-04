@@ -1,0 +1,125 @@
+# 商贸Bot V2.0：可复用增长机制诊断技能（ERP 原生可用 · 可卖未卖组合空白）
+
+schema_version: "1.0.0"
+skill_id: "sellable_not_sold_whitespace"
+version: "1.0.0"
+status: "active_v1_erp_ready"
+category: "grow"
+title: "同业态可卖未卖与产品组合空白诊断（门店 × 商品 × 业务）"
+
+retrieval_contract:
+  summary: >-
+    【grow·可卖未卖组合空白诊断】复用现有 ERP 订单、客户档案、可售库存与应收快照，
+    识别同业态活跃合作门店中「标杆店稳定热销且大仓有现货、本活跃店却未铺该核心规格」的增量机会，
+    同时用冷柜/业态条件与应收安全闸排除伪空白。
+  positive_triggers:
+    - "可卖未卖"
+    - "哪些活跃门店还没铺这个核心品"
+    - "产品组合空白"
+    - "业务员扩品机会"
+  negative_triggers:
+    - "已铺货有库存但终端没卖动 -> stocked_not_selling"
+    - "活跃门店整店停购 -> apparent_churn_hidden_blocker"
+  applicable_scenarios:
+    - "月度/周度扩品铺市排兵布阵"
+    - "核心高毛利组合向同业态活跃老客复制"
+  applicable_industries: "快消品经销全品类通用"
+  applicable_scale: "不限"
+
+target_decision: >-
+  决定是否派归属业务员对本活跃门店主推该核心规格扩品、先核实冷柜/业态适配、
+  先处理超期应收暂缓赊销扩品，还是因大仓缺货/已铺正常而「先不处理」。
+
+shortest_business_chain:
+  - stage_id: "warehouse_ready"
+    label: "大仓可售"
+    description: "本企业可售仓对该规格具备充足可售库存（剔除残次/隔离仓）"
+    primary_evidence_sources:
+      - "std_inventory_snapshots"
+      - "std_warehouses"
+  - stage_id: "store_active_and_fit"
+    label: "门店活跃且条件适配"
+    description: "目标门店为近期有正常进货的终端活跃店，且硬件条件（如冷柜）不与商品冲突"
+    primary_evidence_sources:
+      - "v_canonical_customers"
+      - "std_sales_orders"
+  - stage_id: "credit_safe"
+    label: "应收信用安全"
+    description: "该结算主体不存在阻断扩品赊销的高风险欠款或超授信状态"
+    primary_evidence_sources:
+      - "std_ar_snapshots"
+      - "std_payments"
+  - stage_id: "peer_proven_gap"
+    label: "同业态标杆验证空白"
+    description: "同业态/同片区活跃标杆门店稳定动销该规格，而本门店观察期内零进货"
+    primary_evidence_sources:
+      - "std_sales_orders"
+      - "std_sales_order_lines"
+
+grain_contract:
+  required_dimensions:
+    - "store"
+    - "sku_spec"
+    - "channel"
+    - "time_window"
+  reliable_identity_rules:
+    store_keys:
+      - "v_canonical_customers.canonical_key"
+      - "std_customers.customer_id"
+    sku_spec_keys:
+      - "std_products.sku"
+      - "ont_product_packs.pack_key"
+  forbidden_merge_rules:
+    - "严禁将二批商、总部账套或散客池混入终端门店可卖未卖基数"
+    - "严禁将赠品出货当作门店已正常铺货"
+
+field_contract:
+  must_have:
+    - name: "store_canonical_key"
+      source_object: "v_canonical_customers"
+      role: "终端门店唯一标识"
+    - name: "canonical_sku"
+      source_object: "std_products"
+      role: "核心推荐规格标识"
+    - name: "warehouse_available_qty"
+      source_object: "std_inventory_snapshots"
+      role: "证明大仓可售现货（NULL 不补 0）"
+    - name: "store_total_orders_in_window"
+      source_object: "std_sales_orders"
+      role: "证明目标门店为在合作活跃店"
+    - name: "peer_adopting_stores_count + peer_total_active_stores"
+      source_object: "std_sales_orders + std_sales_order_lines"
+      role: "证明同业态标杆店已验证动销"
+  optional:
+    - name: "store_has_cooler + sku_requires_cooler"
+      source_object: "std_customers.has_cooler / std_products.attr_tags"
+      role: "冰柜/硬件适配闸门"
+    - name: "ar_balance_cents + credit_limit_cents"
+      source_object: "std_ar_snapshots"
+      role: "应收风险闸门（业务员视角自动剥离金额，仅给安全提示）"
+  not_available_in_erp_v1:
+    - "门店竞品独家排他协议（需业务员现场核验后通过 5 秒确认卡沉淀）"
+
+deterministic_thresholds:
+  peer_adoption_ratio_min: "0.40"
+  min_peer_active_stores: "3"
+  min_warehouse_available_qty: "10"
+
+read_only_boundary:
+  read_only: true
+  auto_writeback_allowed: false
+  forbidden_automated_actions:
+    - "write_back_erp"
+    - "stop_shipment"
+    - "adjust_price"
+    - "contact_customer"
+
+output_contract:
+  required_sections:
+    - "current_judgment"
+    - "case_evidence"
+    - "strongest_alternative"
+    - "priority_action"
+    - "next_verification_and_flip_conditions"
+  allow_hold_no_action: true
+  hold_no_action_label: "先不处理"

@@ -1,0 +1,78 @@
+# 多店离线实证候选算法提案注册表（经两轮评审修订，仅进飞轮四门禁待审，严禁自动修改线上默认参数）
+# 规范约束：
+# 1. 不得包含真实门店名、城市地名、个人联系方式或经营金额；
+# 2. 单城单季 C 端多店先验一律标注 replication_required: true，严禁表述为“统计显著”；
+# 3. 任何提案必须通过统一时间切分回测门禁 + 回归零破坏 + 安全脱敏检查 + 人工显式签认（approved_by）后方可晋级。
+
+schema_version: "1.0.0"
+pack_id: "PACK-MULTISTORE-V02-CANDIDATES"
+source_report_ref: "FB-WO-01b-V0.2"
+status: "pending_human_promotion"
+auto_applied: false
+production_defaults_modified: false
+
+proposals:
+  - proposal_id: "CAND-PROP-RECENCY-SMOOTHING-V02"
+    title: "销量平滑从 28 天均值演进为近因加权方案（14 天默认基线 + EWMA 灰度开关）"
+    target_skill_id: "demand_smoothing_and_reorder"
+    target_module: "shangmao.eval_v2.rolling_backtest"
+    param_name: "demand_smoothing_policy"
+    direction: "tighten"
+    current_production_default: "ma28_baseline"
+    proposed_default: "ma14_baseline"
+    shadow_toggle: "ewma_hl7_shadow"
+    evidence_scope: "c_end_single_season_prior"
+    evidence_strength: "strongest_directional"
+    replication_required: true
+    supporting_store_count: 7
+    evidence_summary: "7/7 家授权终端门店在非重叠滚动留出折上方向一致降低销量预测误差；5 家成熟门店对照 14 天均值同样 5/5 降误差。窗口从 28 天缩短至 14 天约贡献 60% 误差降幅，近因指数加权贡献其余约 40%。"
+    caveats:
+      - "全部样本来自同一城市、同一季度，不属于独立跨季复现，不表述为统计显著。"
+      - "在单品 Top-K 排序指标上当前门店级样本量不足以检出稳定差异，不可声称排序提升。"
+      - "线上生产默认值当前保持不变；须待下季度同口径复现，并在首客真实 ERP 历史单通过飞轮四门禁与人工签认后方可切换。"
+    rollout_plan: "先在只读历史回测与灰度对照中同时输出 ma14_baseline 与 ewma_hl7_shadow，保留一键回滚锚点 ma28_baseline。"
+
+  - proposal_id: "CAND-PROP-WEEKEND-BY-ARCHETYPE-V02"
+    title: "周末效应系数按门店或门店类型分别估计（严禁全盘统一系数）"
+    target_skill_id: "demand_smoothing_and_reorder"
+    target_module: "shangmao.eval_v2.rolling_backtest"
+    param_name: "weekend_seasonality_policy"
+    direction: "tighten"
+    current_production_default: "disabled_global_none"
+    proposed_default: "per_store_archetype_empirical_with_shrinkage"
+    shadow_toggle: "weekend_archetype_adjusted_shadow"
+    evidence_scope: "c_end_single_season_prior"
+    evidence_strength: "strong_directional_polarity_flip"
+    replication_required: true
+    supporting_store_count: 7
+    evidence_summary: "社区住宅型门店 5/5 呈现周末日销抬升（周末/工作日倍数区间 1.25 至 1.53）；办公休闲型门店（0.60 倍，个案 n=1）与医院门诊型门店（0.75 倍，个案 n=1）周末走势完全相反。周末系数必须按门店或同类型分组估计并做小样本收缩，不可全盘共用单一系数。"
+    caveats:
+      - "办公休闲型与医院门诊型各仅观察到 1 家门店，极性反转目前属个案发现，需在更多非住宅门店与 B 端经销商多渠道历史单中复现。"
+      - "与日历星期相关的修正仅作为灰度对照，不直接改写线上默认配货逻辑。"
+    rollout_plan: "在统一只读回测内核中仅用训练窗数据估计每店/同类型周末倍数（小样本自动向 1.0 收缩），随四门禁等待复现与人工签认。"
+
+rejected_or_deferred_guardrails:
+  - guardrail_id: "GUARD-NO-FREQ-PENALTY-OR-SBA"
+    topic: "活跃度频率惩罚项与 SBA 间歇平滑"
+    decision: "dropped"
+    reason: "多店实证中活跃度惩罚未带来稳定增益、SBA 表现劣于近因基线，正式淘汰，避免后续迭代误重提。"
+
+  - guardrail_id: "GUARD-NO-WEATHER-WEIGHT-NOW"
+    topic: "外部天气因子接入预测或排序打分"
+    decision: "deferred_zero_weight"
+    reason: "气温与降雨主要影响水饮与冷藏冷冻两类，但即便使用事后真实天气上限测算，次日预测误差降幅仅约 2.5% 且按日历日胜率约 55%，暂不接入打分权重；后续如需重测须改用前一日预报口径。"
+
+  - guardrail_id: "GUARD-NO-CONVENIENCE-WHITESPACE-PRIMARY-LEVER"
+    topic: "便利店同城单品空白推荐作为主增长抓手"
+    decision: "deprioritized"
+    reason: "即便在全部同行均在售的高档位下，门店自发引入空白品后 35 天中位销量仅约 1 件，增量空间偏小；B 端组合空白诊断仍须严格依赖大仓现货、冷柜适配与授信安全闸。"
+
+  - guardrail_id: "GUARD-NO-PROFIT-RANK-IN-COLD-START"
+    topic: "新店冷启动阶段按历史毛利额排序选品"
+    decision: "prohibited_in_cold_start"
+    reason: "在两家新店冷启动盲测中按毛利排序均排最差；冷启动仅建议采用同类型全同行均值（未卖同行记 0），且不单独把 Wilson 下界包装为独立方法。"
+
+  - guardrail_id: "GUARD-SILENCE-FRAMEWORK-ONLY"
+    topic: "零售单品沉默天数阈值迁移至 B 端门店假流失技能"
+    decision: "framework_only_no_hardcoded_days"
+    reason: "C 端单品日销沉默不等同于 B 端经销商门店进货间隔；仅复用相对分位搜索与误报/漏报代价权衡框架，具体天数须在首客真实 B 端进货单与固定业务跟进预算下重新标定。"

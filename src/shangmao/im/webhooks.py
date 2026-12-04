@@ -422,6 +422,12 @@ def build_group_brief(
                         if a.get("impact_cents") is not None
                         else ""
                     )
+                    + (
+                        f"｜初判：{a['growth_diagnosis']['primary_conclusion']}"
+                        if isinstance(a.get("growth_diagnosis"), dict)
+                        and a["growth_diagnosis"].get("primary_conclusion")
+                        else ""
+                    )
                     for a in top_alerts
                 )
                 highlights.append(f"经营预警雷达 TOP{len(top_alerts)}：{top_lines}")

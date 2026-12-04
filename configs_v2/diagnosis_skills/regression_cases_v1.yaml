@@ -1,0 +1,592 @@
+# 商贸Bot V2.0：「有货但没卖动」机制诊断回归样例集（全部明确标明为模拟数据）
+# 注意：当前仓库无真实脱敏终端菜单/POS旧案，本文件所有样例均为模拟数据，仅用于流程与对照回归测试，
+#      绝不称作真实业务验收。
+
+schema_version: "1.0.0"
+suite_id: "stocked_not_selling_regression_v1"
+data_authenticity: "simulated"
+is_business_acceptance: false
+notice: "全部样例为合成模拟数据（simulated），用于验证机制归因、跨表防误合并、跨品类迁移与克制边界，不替代真实旧案盲测。"
+
+cases:
+  # 样例 1：菜单不可点（大窑 520ml · 餐饮扫码点单）→ 唯一应优先排查点单入口
+  - case_id: "SIM-SNS-01"
+    title: "汽水餐饮扫码渠道 · 有货但菜单售罄锁死（应优先查点单入口）"
+    scenario_tag: "menu_not_orderable"
+    data_authenticity: "simulated"
+    query_text: "城南烧烤总店的大窑520ml玻璃瓶汽水冰柜里有货，但这周POS没卖动，怎么查？"
+    grain:
+      store_canonical_key: "cust:erp:ST-1001"
+      store_display_name: "城南烧烤总店"
+      canonical_sku: "SKU-DY-520G"
+      pack_key: "pack:SKU-DY-520G:瓶:瓶:1"
+      sku_display_name: "大窑嘉宾 520ml 玻璃瓶"
+      category: "碳酸饮料"
+      channel: "catering_qr_menu"
+      channel_pattern: "digital_menu_ordering"
+      window_start: "2026-11-10"
+      window_end: "2026-11-17"
+    identity_registry:
+      store_mappings:
+        - canonical_store_key: "cust:erp:ST-1001"
+          external_system: "qr_menu_saas"
+          external_store_id: "MENU-ST-1001"
+          evidence_ref: "ont_external_id_links:ext_st_1001"
+        - canonical_store_key: "cust:erp:ST-1001"
+          external_system: "store_pos"
+          external_store_id: "POS-ST-1001"
+          evidence_ref: "ont_external_id_links:pos_st_1001"
+      product_mappings:
+        - canonical_sku: "SKU-DY-520G"
+          pack_key: "pack:SKU-DY-520G:瓶:瓶:1"
+          gtin: "6900000520001"
+          source_system: "qr_menu_saas"
+          source_sku: "M-ITEM-520G"
+          source_unit: "瓶"
+          evidence_ref: "ont_product_source_maps:map_dy_menu"
+        - canonical_sku: "SKU-DY-520G"
+          pack_key: "pack:SKU-DY-520G:瓶:瓶:1"
+          gtin: "6900000520001"
+          source_system: "store_pos"
+          source_sku: "POS-520G"
+          source_unit: "瓶"
+          evidence_ref: "ont_product_source_maps:map_dy_pos"
+    observations:
+      erp_deliveries:
+        - source_table: "std_deliveries"
+          record_id: "DLV-20261108-01"
+          business_date: "2026-11-08"
+          store_canonical_key: "cust:erp:ST-1001"
+          canonical_sku: "SKU-DY-520G"
+          pack_key: "pack:SKU-DY-520G:瓶:瓶:1"
+          delivered_qty: "48"
+          signed_qty: "48"
+          unit: "瓶"
+          raw_material_ref: "erp://std_deliveries/DLV-20261108-01"
+      display_inventory:
+        - source_table: "terminal_display_inventory_snapshot"
+          record_id: "DISP-20261113-01"
+          business_date: "2026-11-13"
+          external_system: "store_pos"
+          external_store_id: "POS-ST-1001"
+          source_sku: "POS-520G"
+          source_unit: "瓶"
+          gtin: "6900000520001"
+          on_hand_qty: "36"
+          display_visible: "good"
+          raw_material_ref: "visit_photo://sim/20261113/cooler_st1001.jpg"
+      menu_availability:
+        - source_table: "terminal_menu_status_snapshot"
+          record_id: "MENU-SNAP-20261114-01"
+          business_date: "2026-11-14"
+          external_system: "qr_menu_saas"
+          external_store_id: "MENU-ST-1001"
+          source_sku: "M-ITEM-520G"
+          source_unit: "瓶"
+          channel: "catering_qr_menu"
+          is_listed: true
+          is_orderable: false
+          menu_status_code: "sold_out_locked"
+          terminal_price_cents: 600
+          peer_price_cents: 600
+          raw_material_ref: "menu_snapshot://qr_menu_saas/MENU-ST-1001/2026-11-14"
+      pos_sales:
+        - source_table: "terminal_pos_sales"
+          record_id: "POS-20261116-01"
+          business_date: "2026-11-16"
+          external_system: "store_pos"
+          external_store_id: "POS-ST-1001"
+          source_sku: "POS-520G"
+          source_unit: "瓶"
+          channel: "catering_qr_menu"
+          sold_qty: "0"
+          sales_cents: 0
+          peer_baseline_qty: "18"
+          raw_material_ref: "pos_export://store_pos/POS-ST-1001/20261110_20261117"
+    expected:
+      fault_stage: "orderable"
+      status: "supported"
+      priority_action_kind: "check_ordering_entry"
+      must_not_trigger_ordering_entry: false
+      expect_unmapped_count: 0
+      expected_recalled_case_ids:
+        - "MC-SNS-01"
+
+  # 样例 2：菜单可点但销量低（大窑 520ml · 餐饮扫码点单）→ 不得归咎点单入口，继续查露出/价格/需求
+  - case_id: "SIM-SNS-02"
+    title: "汽水餐饮扫码渠道 · 菜单可点但销量低（应查露出/价格/需求，不查入口）"
+    scenario_tag: "menu_orderable_low_sales"
+    data_authenticity: "simulated"
+    query_text: "城西火锅二店的大窑520ml玻璃瓶汽水冰柜里有货，但这周只卖了2瓶，怎么查？"
+    grain:
+      store_canonical_key: "cust:erp:ST-1002"
+      store_display_name: "城西火锅二店"
+      canonical_sku: "SKU-DY-520G"
+      pack_key: "pack:SKU-DY-520G:瓶:瓶:1"
+      sku_display_name: "大窑嘉宾 520ml 玻璃瓶"
+      category: "碳酸饮料"
+      channel: "catering_qr_menu"
+      channel_pattern: "digital_menu_ordering"
+      window_start: "2026-11-10"
+      window_end: "2026-11-17"
+    identity_registry:
+      store_mappings:
+        - canonical_store_key: "cust:erp:ST-1002"
+          external_system: "qr_menu_saas"
+          external_store_id: "MENU-ST-1002"
+          evidence_ref: "ont_external_id_links:ext_st_1002"
+        - canonical_store_key: "cust:erp:ST-1002"
+          external_system: "store_pos"
+          external_store_id: "POS-ST-1002"
+          evidence_ref: "ont_external_id_links:pos_st_1002"
+      product_mappings:
+        - canonical_sku: "SKU-DY-520G"
+          pack_key: "pack:SKU-DY-520G:瓶:瓶:1"
+          gtin: "6900000520001"
+          source_system: "qr_menu_saas"
+          source_sku: "M-ITEM-520G"
+          source_unit: "瓶"
+          evidence_ref: "ont_product_source_maps:map_dy_menu"
+        - canonical_sku: "SKU-DY-520G"
+          pack_key: "pack:SKU-DY-520G:瓶:瓶:1"
+          gtin: "6900000520001"
+          source_system: "store_pos"
+          source_sku: "POS-520G"
+          source_unit: "瓶"
+          evidence_ref: "ont_product_source_maps:map_dy_pos"
+    observations:
+      erp_deliveries:
+        - source_table: "std_deliveries"
+          record_id: "DLV-20261107-02"
+          business_date: "2026-11-07"
+          store_canonical_key: "cust:erp:ST-1002"
+          canonical_sku: "SKU-DY-520G"
+          pack_key: "pack:SKU-DY-520G:瓶:瓶:1"
+          delivered_qty: "48"
+          signed_qty: "48"
+          unit: "瓶"
+          raw_material_ref: "erp://std_deliveries/DLV-20261107-02"
+      display_inventory:
+        - source_table: "terminal_display_inventory_snapshot"
+          record_id: "DISP-20261113-02"
+          business_date: "2026-11-13"
+          external_system: "store_pos"
+          external_store_id: "POS-ST-1002"
+          source_sku: "POS-520G"
+          source_unit: "瓶"
+          gtin: "6900000520001"
+          on_hand_qty: "30"
+          display_visible: "weak"
+          raw_material_ref: "visit_photo://sim/20261113/cooler_st1002.jpg"
+      menu_availability:
+        - source_table: "terminal_menu_status_snapshot"
+          record_id: "MENU-SNAP-20261114-02"
+          business_date: "2026-11-14"
+          external_system: "qr_menu_saas"
+          external_store_id: "MENU-ST-1002"
+          source_sku: "M-ITEM-520G"
+          source_unit: "瓶"
+          channel: "catering_qr_menu"
+          is_listed: true
+          is_orderable: true
+          menu_status_code: "active_orderable"
+          terminal_price_cents: 800
+          peer_price_cents: 600
+          raw_material_ref: "menu_snapshot://qr_menu_saas/MENU-ST-1002/2026-11-14"
+      pos_sales:
+        - source_table: "terminal_pos_sales"
+          record_id: "POS-20261116-02"
+          business_date: "2026-11-16"
+          external_system: "store_pos"
+          external_store_id: "POS-ST-1002"
+          source_sku: "POS-520G"
+          source_unit: "瓶"
+          channel: "catering_qr_menu"
+          sold_qty: "2"
+          sales_cents: 1600
+          peer_baseline_qty: "20"
+          raw_material_ref: "pos_export://store_pos/POS-ST-1002/20261110_20261117"
+    expected:
+      fault_stage: "visible_price_demand"
+      status: "supported"
+      priority_action_kind: "check_visibility_price_demand"
+      must_not_trigger_ordering_entry: true
+      expect_unmapped_count: 0
+      expected_recalled_case_ids:
+        - "MC-SNS-02"
+        - "MC-SNS-03"
+
+  # 样例 3A：菜单状态缺失 → 明确待核与临时判断，不乱判点单故障
+  - case_id: "SIM-SNS-03A"
+    title: "菜单状态缺失 · 有货低销但缺菜单快照（应明确待核，不误判入口）"
+    scenario_tag: "menu_missing"
+    data_authenticity: "simulated"
+    query_text: "城北面馆的大窑520ml冰柜有货，POS只卖了1瓶，但还没拉到扫码菜单状态。"
+    grain:
+      store_canonical_key: "cust:erp:ST-1003"
+      store_display_name: "城北面馆"
+      canonical_sku: "SKU-DY-520G"
+      pack_key: "pack:SKU-DY-520G:瓶:瓶:1"
+      sku_display_name: "大窑嘉宾 520ml 玻璃瓶"
+      category: "碳酸饮料"
+      channel: "catering_qr_menu"
+      channel_pattern: "digital_menu_ordering"
+      window_start: "2026-11-10"
+      window_end: "2026-11-17"
+    identity_registry:
+      store_mappings:
+        - canonical_store_key: "cust:erp:ST-1003"
+          external_system: "store_pos"
+          external_store_id: "POS-ST-1003"
+          evidence_ref: "ont_external_id_links:pos_st_1003"
+      product_mappings:
+        - canonical_sku: "SKU-DY-520G"
+          pack_key: "pack:SKU-DY-520G:瓶:瓶:1"
+          gtin: "6900000520001"
+          source_system: "store_pos"
+          source_sku: "POS-520G"
+          source_unit: "瓶"
+          evidence_ref: "ont_product_source_maps:map_dy_pos"
+    observations:
+      erp_deliveries:
+        - source_table: "std_deliveries"
+          record_id: "DLV-20261108-03"
+          business_date: "2026-11-08"
+          store_canonical_key: "cust:erp:ST-1003"
+          canonical_sku: "SKU-DY-520G"
+          pack_key: "pack:SKU-DY-520G:瓶:瓶:1"
+          delivered_qty: "24"
+          signed_qty: "24"
+          unit: "瓶"
+          raw_material_ref: "erp://std_deliveries/DLV-20261108-03"
+      display_inventory:
+        - source_table: "terminal_display_inventory_snapshot"
+          record_id: "DISP-20261113-03"
+          business_date: "2026-11-13"
+          external_system: "store_pos"
+          external_store_id: "POS-ST-1003"
+          source_sku: "POS-520G"
+          source_unit: "瓶"
+          on_hand_qty: "22"
+          display_visible: null
+          raw_material_ref: "visit_photo://sim/20261113/cooler_st1003.jpg"
+      menu_availability: []
+      pos_sales:
+        - source_table: "terminal_pos_sales"
+          record_id: "POS-20261116-03"
+          business_date: "2026-11-16"
+          external_system: "store_pos"
+          external_store_id: "POS-ST-1003"
+          source_sku: "POS-520G"
+          source_unit: "瓶"
+          channel: "catering_qr_menu"
+          sold_qty: "1"
+          sales_cents: 600
+          peer_baseline_qty: "16"
+          raw_material_ref: "pos_export://store_pos/POS-ST-1003/20261110_20261117"
+    expected:
+      fault_stage: "pending_verification"
+      status: "provisional_insufficient_data"
+      priority_action_kind: "verify_missing_menu_or_mapping"
+      must_not_trigger_ordering_entry: true
+      expect_unmapped_count: 0
+      expected_recalled_case_ids:
+        - "MC-SNS-04"
+
+  # 样例 3B：身份映射缺失（名字相近/时间相近对抗记录）→ 绝不强行合并，单列 unmapped_records 并明确待核
+  - case_id: "SIM-SNS-03B"
+    title: "跨表身份映射缺失 · 名称相近且时间相近（严禁强行合并，单列并待核）"
+    scenario_tag: "identity_mapping_missing"
+    data_authenticity: "simulated"
+    query_text: "城东烤串一店有货但动销低，菜单表里有条同名近似门店和大窑字样记录，能直接合并吗？"
+    grain:
+      store_canonical_key: "cust:erp:ST-1004"
+      store_display_name: "城东烤串一店"
+      canonical_sku: "SKU-DY-520G"
+      pack_key: "pack:SKU-DY-520G:瓶:瓶:1"
+      sku_display_name: "大窑嘉宾 520ml 玻璃瓶"
+      category: "碳酸饮料"
+      channel: "catering_qr_menu"
+      channel_pattern: "digital_menu_ordering"
+      window_start: "2026-11-10"
+      window_end: "2026-11-17"
+    identity_registry:
+      # 故意缺少 qr_menu_saas 的门店映射与商品映射，测试防模糊合并红线
+      store_mappings:
+        - canonical_store_key: "cust:erp:ST-1004"
+          external_system: "store_pos"
+          external_store_id: "POS-ST-1004"
+          evidence_ref: "ont_external_id_links:pos_st_1004"
+      product_mappings:
+        - canonical_sku: "SKU-DY-520G"
+          pack_key: "pack:SKU-DY-520G:瓶:瓶:1"
+          gtin: "6900000520001"
+          source_system: "store_pos"
+          source_sku: "POS-520G"
+          source_unit: "瓶"
+          evidence_ref: "ont_product_source_maps:map_dy_pos"
+    observations:
+      erp_deliveries:
+        - source_table: "std_deliveries"
+          record_id: "DLV-20261109-04"
+          business_date: "2026-11-09"
+          store_canonical_key: "cust:erp:ST-1004"
+          canonical_sku: "SKU-DY-520G"
+          pack_key: "pack:SKU-DY-520G:瓶:瓶:1"
+          delivered_qty: "36"
+          signed_qty: "36"
+          unit: "瓶"
+          raw_material_ref: "erp://std_deliveries/DLV-20261109-04"
+      display_inventory:
+        - source_table: "terminal_display_inventory_snapshot"
+          record_id: "DISP-20261113-04"
+          business_date: "2026-11-13"
+          external_system: "store_pos"
+          external_store_id: "POS-ST-1004"
+          source_sku: "POS-520G"
+          source_unit: "瓶"
+          on_hand_qty: "34"
+          display_visible: "good"
+          raw_material_ref: "visit_photo://sim/20261113/cooler_st1004.jpg"
+      menu_availability:
+        # 对抗记录：店名高度相似（城东烤串店）、商品名相近（大窑汽水）、日期也在窗内，但无可靠标识对应！
+        - source_table: "terminal_menu_status_snapshot"
+          record_id: "MENU-UNMAPPED-20261114-99"
+          business_date: "2026-11-14"
+          external_system: "qr_menu_saas"
+          external_store_id: "MENU-UNKNOWN-998"
+          raw_store_name: "城东烤串店"
+          source_sku: "M-FUZZY-DY"
+          source_unit: "瓶"
+          raw_sku_name: "大窑汽水"
+          channel: "catering_qr_menu"
+          is_listed: true
+          is_orderable: false
+          menu_status_code: "sold_out_locked"
+          raw_material_ref: "menu_snapshot://qr_menu_saas/MENU-UNKNOWN-998/2026-11-14"
+      pos_sales:
+        - source_table: "terminal_pos_sales"
+          record_id: "POS-20261116-04"
+          business_date: "2026-11-16"
+          external_system: "store_pos"
+          external_store_id: "POS-ST-1004"
+          source_sku: "POS-520G"
+          source_unit: "瓶"
+          channel: "catering_qr_menu"
+          sold_qty: "0"
+          sales_cents: 0
+          peer_baseline_qty: "15"
+          raw_material_ref: "pos_export://store_pos/POS-ST-1004/20261110_20261117"
+    expected:
+      fault_stage: "pending_verification"
+      status: "provisional_insufficient_data"
+      priority_action_kind: "verify_missing_menu_or_mapping"
+      must_not_trigger_ordering_entry: true
+      expect_unmapped_count: 1
+      expected_recalled_case_ids:
+        - "MC-SNS-04"
+
+  # 样例 4：不同品类同机制迁移验证（非汽水 · 全文不含「大窑」二字）→ 仍应按机制命中点单入口故障
+  - case_id: "SIM-SNS-04"
+    title: "不同品类同机制迁移 · 无糖冷泡乌龙茶 500ml 即时零售菜单未上架"
+    scenario_tag: "cross_category_same_mechanism"
+    data_authenticity: "simulated"
+    query_text: "锦江社区便利店的山泉冷泡乌龙茶500ml货架在库28瓶，但即时零售渠道本周零动销，先查什么？"
+    grain:
+      store_canonical_key: "cust:erp:ST-2001"
+      store_display_name: "锦江社区便利店"
+      canonical_sku: "SKU-TEA-500P"
+      pack_key: "pack:SKU-TEA-500P:瓶:瓶:1"
+      sku_display_name: "山泉冷泡乌龙茶 500ml PET瓶"
+      category: "无糖茶饮"
+      channel: "instant_retail_o2o"
+      channel_pattern: "digital_menu_ordering"
+      window_start: "2026-11-10"
+      window_end: "2026-11-17"
+    identity_registry:
+      store_mappings:
+        - canonical_store_key: "cust:erp:ST-2001"
+          external_system: "o2o_platform"
+          external_store_id: "O2O-ST-2001"
+          evidence_ref: "ont_external_id_links:o2o_st_2001"
+        - canonical_store_key: "cust:erp:ST-2001"
+          external_system: "cvs_pos"
+          external_store_id: "CVS-ST-2001"
+          evidence_ref: "ont_external_id_links:cvs_st_2001"
+      product_mappings:
+        - canonical_sku: "SKU-TEA-500P"
+          pack_key: "pack:SKU-TEA-500P:瓶:瓶:1"
+          gtin: "6900000500881"
+          source_system: "o2o_platform"
+          source_sku: "O2O-TEA-500"
+          source_unit: "瓶"
+          evidence_ref: "ont_product_source_maps:map_tea_o2o"
+        - canonical_sku: "SKU-TEA-500P"
+          pack_key: "pack:SKU-TEA-500P:瓶:瓶:1"
+          gtin: "6900000500881"
+          source_system: "cvs_pos"
+          source_sku: "CVS-TEA-500"
+          source_unit: "瓶"
+          evidence_ref: "ont_product_source_maps:map_tea_pos"
+    observations:
+      erp_deliveries:
+        - source_table: "std_deliveries"
+          record_id: "DLV-20261108-21"
+          business_date: "2026-11-08"
+          store_canonical_key: "cust:erp:ST-2001"
+          canonical_sku: "SKU-TEA-500P"
+          pack_key: "pack:SKU-TEA-500P:瓶:瓶:1"
+          delivered_qty: "30"
+          signed_qty: "30"
+          unit: "瓶"
+          raw_material_ref: "erp://std_deliveries/DLV-20261108-21"
+      display_inventory:
+        - source_table: "terminal_display_inventory_snapshot"
+          record_id: "DISP-20261113-21"
+          business_date: "2026-11-13"
+          external_system: "cvs_pos"
+          external_store_id: "CVS-ST-2001"
+          source_sku: "CVS-TEA-500"
+          source_unit: "瓶"
+          gtin: "6900000500881"
+          on_hand_qty: "28"
+          display_visible: "good"
+          raw_material_ref: "visit_photo://sim/20261113/shelf_st2001.jpg"
+      menu_availability:
+        - source_table: "terminal_menu_status_snapshot"
+          record_id: "O2O-MENU-20261114-21"
+          business_date: "2026-11-14"
+          external_system: "o2o_platform"
+          external_store_id: "O2O-ST-2001"
+          source_sku: "O2O-TEA-500"
+          source_unit: "瓶"
+          channel: "instant_retail_o2o"
+          is_listed: false
+          is_orderable: false
+          menu_status_code: "unlisted_hidden"
+          terminal_price_cents: 500
+          peer_price_cents: 500
+          raw_material_ref: "menu_snapshot://o2o_platform/O2O-ST-2001/2026-11-14"
+      pos_sales:
+        - source_table: "terminal_pos_sales"
+          record_id: "POS-20261116-21"
+          business_date: "2026-11-16"
+          external_system: "cvs_pos"
+          external_store_id: "CVS-ST-2001"
+          source_sku: "CVS-TEA-500"
+          source_unit: "瓶"
+          channel: "instant_retail_o2o"
+          sold_qty: "0"
+          sales_cents: 0
+          peer_baseline_qty: "16"
+          raw_material_ref: "pos_export://cvs_pos/CVS-ST-2001/20261110_20261117"
+    expected:
+      fault_stage: "orderable"
+      status: "supported"
+      priority_action_kind: "check_ordering_entry"
+      must_not_trigger_ordering_entry: false
+      expect_unmapped_count: 0
+      expected_recalled_case_ids:
+        - "MC-SNS-01"
+
+  # 样例 5：无证据改变经营决策 → 允许输出「先不处理」
+  - case_id: "SIM-SNS-05"
+    title: "调味品正常周转 · 无证据改变决策（应输出「先不处理」）"
+    scenario_tag: "hold_no_action_normal"
+    data_authenticity: "simulated"
+    query_text: "清河生鲜便利店的醇香酿造生抽500ml在库18瓶，菜单可点且本周卖了15瓶，需要干预吗？"
+    grain:
+      store_canonical_key: "cust:erp:ST-3001"
+      store_display_name: "清河生鲜便利店"
+      canonical_sku: "SKU-SOY-500ML"
+      pack_key: "pack:SKU-SOY-500ML:瓶:瓶:1"
+      sku_display_name: "醇香酿造生抽 500ml 玻璃瓶"
+      category: "调味品"
+      channel: "instant_retail_o2o"
+      channel_pattern: "digital_menu_ordering"
+      window_start: "2026-11-10"
+      window_end: "2026-11-17"
+    identity_registry:
+      store_mappings:
+        - canonical_store_key: "cust:erp:ST-3001"
+          external_system: "o2o_platform"
+          external_store_id: "O2O-ST-3001"
+          evidence_ref: "ont_external_id_links:o2o_st_3001"
+        - canonical_store_key: "cust:erp:ST-3001"
+          external_system: "cvs_pos"
+          external_store_id: "CVS-ST-3001"
+          evidence_ref: "ont_external_id_links:cvs_st_3001"
+      product_mappings:
+        - canonical_sku: "SKU-SOY-500ML"
+          pack_key: "pack:SKU-SOY-500ML:瓶:瓶:1"
+          gtin: "6900000500999"
+          source_system: "o2o_platform"
+          source_sku: "O2O-SOY-500"
+          source_unit: "瓶"
+          evidence_ref: "ont_product_source_maps:map_soy_o2o"
+        - canonical_sku: "SKU-SOY-500ML"
+          pack_key: "pack:SKU-SOY-500ML:瓶:瓶:1"
+          gtin: "6900000500999"
+          source_system: "cvs_pos"
+          source_sku: "CVS-SOY-500"
+          source_unit: "瓶"
+          evidence_ref: "ont_product_source_maps:map_soy_pos"
+    observations:
+      erp_deliveries:
+        - source_table: "std_deliveries"
+          record_id: "DLV-20261105-31"
+          business_date: "2026-11-05"
+          store_canonical_key: "cust:erp:ST-3001"
+          canonical_sku: "SKU-SOY-500ML"
+          pack_key: "pack:SKU-SOY-500ML:瓶:瓶:1"
+          delivered_qty: "24"
+          signed_qty: "24"
+          unit: "瓶"
+          raw_material_ref: "erp://std_deliveries/DLV-20261105-31"
+      display_inventory:
+        - source_table: "terminal_display_inventory_snapshot"
+          record_id: "DISP-20261113-31"
+          business_date: "2026-11-13"
+          external_system: "cvs_pos"
+          external_store_id: "CVS-ST-3001"
+          source_sku: "CVS-SOY-500"
+          source_unit: "瓶"
+          gtin: "6900000500999"
+          on_hand_qty: "18"
+          display_visible: "good"
+          raw_material_ref: "visit_photo://sim/20261113/shelf_st3001.jpg"
+      menu_availability:
+        - source_table: "terminal_menu_status_snapshot"
+          record_id: "O2O-MENU-20261114-31"
+          business_date: "2026-11-14"
+          external_system: "o2o_platform"
+          external_store_id: "O2O-ST-3001"
+          source_sku: "O2O-SOY-500"
+          source_unit: "瓶"
+          channel: "instant_retail_o2o"
+          is_listed: true
+          is_orderable: true
+          menu_status_code: "active_orderable"
+          terminal_price_cents: 1200
+          peer_price_cents: 1200
+          raw_material_ref: "menu_snapshot://o2o_platform/O2O-ST-3001/2026-11-14"
+      pos_sales:
+        - source_table: "terminal_pos_sales"
+          record_id: "POS-20261116-31"
+          business_date: "2026-11-16"
+          external_system: "cvs_pos"
+          external_store_id: "CVS-ST-3001"
+          source_sku: "CVS-SOY-500"
+          source_unit: "瓶"
+          channel: "instant_retail_o2o"
+          sold_qty: "15"
+          sales_cents: 18000
+          peer_baseline_qty: "16"
+          raw_material_ref: "pos_export://cvs_pos/CVS-ST-3001/20261110_20261117"
+    expected:
+      fault_stage: "none_detected"
+      status: "hold_no_action"
+      priority_action_kind: "hold_no_action"
+      must_not_trigger_ordering_entry: true
+      expect_unmapped_count: 0
+      expected_recalled_case_ids: []

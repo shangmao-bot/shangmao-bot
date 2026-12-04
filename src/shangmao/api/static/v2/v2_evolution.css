@@ -1,0 +1,607 @@
+/* 老板每周进化签认卡与一键回滚面板样式（对齐 UI Design Harness 与双主题令牌，零 Emoji） */
+
+.evo-root {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding-bottom: 84px;
+}
+
+.evo-hero {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px 20px;
+  padding: 18px 20px;
+  border-radius: var(--radius-md, 12px);
+  border: 1px solid var(--line, rgba(15, 23, 42, 0.08));
+  background: var(--surface, #ffffff);
+  box-shadow: var(--shadow-xs, 0 1px 2px rgba(15, 23, 42, 0.04));
+}
+
+.evo-hero-main {
+  flex: 1 1 360px;
+  min-width: 0;
+}
+
+.evo-eyebrow-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.evo-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--brand-soft, rgba(79, 70, 229, 0.08));
+  color: var(--brand, #4f46e5);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.evo-demo-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--org-bg, rgba(217, 119, 6, 0.09));
+  border: 1px solid var(--org-line, rgba(217, 119, 6, 0.22));
+  color: var(--org, #d97706);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.evo-headline {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 700;
+  line-height: 1.45;
+  color: var(--ink, #0f172a);
+}
+
+.evo-subline {
+  margin: 6px 0 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--sub, #475569);
+}
+
+.evo-hero-ops {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* 按钮层级：单主 CTA + 冷静次级按钮 + 语义红警示按钮 */
+.evo-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 6px 14px;
+  border-radius: var(--radius-sm, 8px);
+  border: 1px solid transparent;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, opacity 0.14s ease;
+}
+
+.evo-btn:focus-visible,
+.evo-input:focus-visible,
+.evo-details > summary:focus-visible {
+  outline: 2px solid var(--brand, #4f46e5);
+  outline-offset: 2px;
+}
+
+.evo-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.evo-btn-primary {
+  background: var(--brand, #4f46e5);
+  color: #ffffff;
+}
+
+.evo-btn-primary:hover:not(:disabled) {
+  background: var(--brand2, #4338ca);
+}
+
+[data-theme="dark"] .evo-btn-primary {
+  background: #4f46e5;
+  border-color: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+[data-theme="dark"] .evo-btn-primary:hover:not(:disabled) {
+  background: #4338ca;
+}
+
+.evo-btn-ghost {
+  background: var(--surface-soft, #fafbfc);
+  border-color: var(--line-strong, rgba(15, 23, 42, 0.14));
+  color: var(--ink, #0f172a);
+}
+
+.evo-btn-ghost:hover:not(:disabled) {
+  border-color: var(--brand, #4f46e5);
+  color: var(--brand, #4f46e5);
+}
+
+.evo-btn-danger {
+  background: var(--red-bg, rgba(225, 29, 72, 0.08));
+  border-color: var(--red-line, rgba(225, 29, 72, 0.25));
+  color: var(--red, #e11d48);
+}
+
+.evo-btn-danger:hover:not(:disabled) {
+  background: var(--red, #e11d48);
+  border-color: var(--red, #e11d48);
+  color: #ffffff;
+}
+
+.evo-btn-sm {
+  min-height: 32px;
+  padding: 4px 11px;
+  font-size: 12.2px;
+}
+
+.evo-ico {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  display: inline-block;
+}
+
+/* 4 指标概览条（严格等宽数字） */
+.evo-kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.evo-kpi {
+  padding: 14px 16px;
+  border-radius: var(--radius-md, 12px);
+  border: 1px solid var(--line, rgba(15, 23, 42, 0.08));
+  background: var(--surface, #ffffff);
+  box-shadow: var(--shadow-xs, 0 1px 2px rgba(15, 23, 42, 0.04));
+}
+
+.evo-kpi-lbl {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted, #64748b);
+}
+
+.evo-kpi-val {
+  margin-top: 6px;
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  color: var(--ink, #0f172a);
+  font-variant-numeric: tabular-nums;
+}
+
+.evo-kpi-val.is-accent {
+  color: var(--brand, #4f46e5);
+}
+
+.evo-kpi-sub {
+  margin-top: 5px;
+  font-size: 11.8px;
+  color: var(--sub, #475569);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 分区卡片容器 */
+.evo-section {
+  padding: 16px 18px;
+  border-radius: var(--radius-md, 12px);
+  border: 1px solid var(--line, rgba(15, 23, 42, 0.08));
+  background: var(--surface, #ffffff);
+  box-shadow: var(--shadow-xs, 0 1px 2px rgba(15, 23, 42, 0.04));
+}
+
+.evo-sec-hd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px 14px;
+  padding-bottom: 11px;
+  margin-bottom: 13px;
+  border-bottom: 1px solid var(--line, rgba(15, 23, 42, 0.08));
+}
+
+.evo-sec-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ink, #0f172a);
+}
+
+.evo-sec-sub {
+  font-size: 12px;
+  color: var(--muted, #64748b);
+}
+
+/* 状态徽标 */
+.evo-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.evo-badge-brand {
+  background: var(--brand-soft, rgba(79, 70, 229, 0.08));
+  color: var(--brand, #4f46e5);
+}
+
+.evo-badge-good {
+  background: var(--grn-bg, rgba(5, 150, 105, 0.09));
+  color: var(--grn, #059669);
+}
+
+.evo-badge-warn {
+  background: var(--org-bg, rgba(217, 119, 6, 0.09));
+  color: var(--org, #d97706);
+}
+
+.evo-badge-bad {
+  background: var(--red-bg, rgba(225, 29, 72, 0.08));
+  color: var(--red, #e11d48);
+}
+
+.evo-badge-neutral {
+  background: var(--surface-alt, #eef0f5);
+  color: var(--sub, #475569);
+}
+
+[data-theme="dark"] .evo-badge-good {
+  color: #34d399;
+}
+
+[data-theme="dark"] .evo-badge-warn {
+  color: #fbbf24;
+}
+
+[data-theme="dark"] .evo-badge-bad {
+  color: #fb7185;
+}
+
+/* 待签认提案列表与卡片 */
+.evo-prop-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.evo-prop-card {
+  padding: 15px 16px;
+  border-radius: var(--radius-sm, 8px);
+  border: 1px solid var(--line, rgba(15, 23, 42, 0.1));
+  background: var(--surface-soft, #fafbfc);
+}
+
+.evo-prop-card.is-ready {
+  border-left: 3px solid var(--brand, #4f46e5);
+}
+
+.evo-prop-card.is-blocked {
+  border-left: 3px solid var(--muted, #8492a6);
+}
+
+.evo-prop-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 8px;
+}
+
+.evo-prop-skill {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink, #0f172a);
+}
+
+.evo-ver-chip {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--sub, #475569);
+  padding: 1px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--line, rgba(15, 23, 42, 0.1));
+  background: var(--surface, #ffffff);
+  font-variant-numeric: tabular-nums;
+}
+
+.evo-prop-time {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--muted, #64748b);
+  font-variant-numeric: tabular-nums;
+}
+
+.evo-prop-title {
+  margin: 0 0 6px;
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--ink, #0f172a);
+  line-height: 1.45;
+}
+
+.evo-prop-summary {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--sub, #475569);
+}
+
+.evo-details {
+  margin-top: 10px;
+  padding: 8px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--line, rgba(15, 23, 42, 0.08));
+  background: var(--surface, #ffffff);
+  font-size: 12.2px;
+  color: var(--sub, #475569);
+}
+
+.evo-details > summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--ink, #0f172a);
+  user-select: none;
+}
+
+.evo-gate-list {
+  margin: 9px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.evo-gate-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+
+.evo-prop-foot {
+  margin-top: 12px;
+  padding-top: 11px;
+  border-top: 1px dashed var(--line, rgba(15, 23, 42, 0.12));
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.evo-input {
+  flex: 1 1 220px;
+  min-width: 180px;
+  min-height: 34px;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm, 8px);
+  border: 1px solid var(--line-strong, rgba(15, 23, 42, 0.15));
+  background: var(--input-bg, #ffffff);
+  color: var(--ink, #0f172a);
+  font: inherit;
+  font-size: 12.5px;
+}
+
+.evo-ro-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--muted, #64748b);
+}
+
+.evo-inline-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+/* 数据表（宽屏零裁切，窄屏横向滚动） */
+.evo-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.evo-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.8px;
+  font-variant-numeric: tabular-nums;
+}
+
+.evo-table th,
+.evo-table td {
+  padding: 10px 11px;
+  text-align: left;
+  border-bottom: 1px solid var(--line, rgba(15, 23, 42, 0.08));
+  vertical-align: top;
+}
+
+.evo-table th {
+  background: var(--table-head, #f8f9fb);
+  color: var(--muted, #64748b);
+  font-size: 11.8px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.evo-table tbody tr:hover {
+  background: var(--table-hover, rgba(79, 70, 229, 0.032));
+}
+
+.evo-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.evo-cell-main {
+  font-weight: 600;
+  color: var(--ink, #0f172a);
+}
+
+.evo-cell-sub {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--muted, #64748b);
+}
+
+.evo-empty {
+  padding: 20px 14px;
+  border-radius: var(--radius-sm, 8px);
+  border: 1px dashed var(--line-strong, rgba(15, 23, 42, 0.14));
+  background: var(--surface-soft, #fafbfc);
+  color: var(--sub, #475569);
+  font-size: 13px;
+  line-height: 1.55;
+  text-align: center;
+}
+
+/* 脱敏知识库回流包展开卡 */
+.evo-kb-panel {
+  padding: 15px 17px;
+  border-radius: var(--radius-md, 12px);
+  border: 1px solid var(--line-strong, rgba(15, 23, 42, 0.14));
+  background: var(--surface-soft, #fafbfc);
+}
+
+.evo-kb-panel.hidden {
+  display: none;
+}
+
+.evo-kb-hd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.evo-kb-guard {
+  padding: 8px 11px;
+  border-radius: 8px;
+  background: var(--grn-bg, rgba(5, 150, 105, 0.09));
+  border: 1px solid var(--grn-line, rgba(5, 150, 105, 0.22));
+  color: var(--grn, #059669);
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 10px;
+}
+
+[data-theme="dark"] .evo-kb-guard {
+  color: #34d399;
+}
+
+.evo-kb-pre {
+  margin: 0;
+  max-height: 300px;
+  overflow: auto;
+  padding: 11px 13px;
+  border-radius: 8px;
+  border: 1px solid var(--line, rgba(15, 23, 42, 0.08));
+  background: var(--surface, #ffffff);
+  color: var(--ink, #0f172a);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11.8px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.evo-banner {
+  padding: 10px 14px;
+  border-radius: var(--radius-sm, 8px);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.evo-banner.hidden {
+  display: none;
+}
+
+.evo-banner-ok {
+  background: var(--grn-bg, rgba(5, 150, 105, 0.09));
+  border: 1px solid var(--grn-line, rgba(5, 150, 105, 0.22));
+  color: var(--grn, #059669);
+}
+
+.evo-banner-err {
+  background: var(--red-bg, rgba(225, 29, 72, 0.08));
+  border: 1px solid var(--red-line, rgba(225, 29, 72, 0.22));
+  color: var(--red, #e11d48);
+}
+
+[data-theme="dark"] .evo-banner-ok {
+  color: #34d399;
+}
+
+[data-theme="dark"] .evo-banner-err {
+  color: #fb7185;
+}
+
+@media (max-width: 960px) {
+  .evo-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 560px) {
+  .evo-hero {
+    padding: 14px;
+  }
+  .evo-kpis {
+    grid-template-columns: 1fr;
+  }
+  .evo-hero-ops {
+    width: 100%;
+  }
+  .evo-hero-ops .evo-btn-primary {
+    flex: 1 1 auto;
+  }
+  .evo-prop-time {
+    margin-left: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .evo-btn {
+    transition: none;
+  }
+}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from typing import Any, Literal
 
 from pydantic import (
@@ -210,6 +211,8 @@ class AlertActionRequest(BaseModel):
     assignee: str = Field(default="", max_length=80)
     note: str = Field(default="", max_length=300)
     suppress_days: int = Field(default=30, ge=1, le=365)
+    as_of_date: date | None = None
+    reclassify_stage: str = Field(default="", max_length=80)
 
 
 class AdvisorMetric(BaseModel):
@@ -276,3 +279,6 @@ class AdvisorChatResponse(BaseModel):
     actions: list[AdvisorAction] = Field(default_factory=list)
     suggestions: list[AdvisorSuggestion] = Field(default_factory=list)
     disclosure: str = ""
+    diagnosis_snapshot_id: str | None = None
+    diagnosis_skill_id: str | None = None
+    diagnosis_as_of_date: str | None = None

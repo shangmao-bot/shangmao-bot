@@ -26,14 +26,16 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from shangmao.eval_v2.toggle_and_holdout import LocalHoldoutEvalReport
 from shangmao.finance.v2_wave1 import audit_voucher_conservation
+
+if TYPE_CHECKING:
+    from shangmao.eval_v2.toggle_and_holdout import LocalHoldoutEvalReport
 
 _FINANCE_ROLES: frozenset[str] = frozenset({"boss", "finance", "admin"})
 _MONTH_RE = re.compile(r"^\d{4}-(?:0[1-9]|1[0-2])$")

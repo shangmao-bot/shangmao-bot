@@ -1,0 +1,114 @@
+# 商贸Bot V2.0：可复用增长机制诊断技能（ERP 原生可用 · 门店假流失隐性阻断排查）
+
+schema_version: "1.0.0"
+skill_id: "apparent_churn_hidden_blocker"
+version: "1.0.0"
+status: "active_v1_erp_ready"
+category: "grow"
+title: "门店「假流失/超期停购」隐性阻断诊断（订单 × 应收 × 退货 × 压货消化）"
+
+retrieval_contract:
+  summary: >-
+    【grow·门店假流失隐性阻断诊断】当活跃老门店超复购周期未下单时，跨表串联历史订单节奏、
+    上单订货倍数（压货消化）、应收欠款与近期退货凭据，区分「欠款锁单」「售后退货未闭环」
+    「前期压货消化期」与「真实流失/竞品切货」，杜绝盲目降价催单。
+  positive_triggers:
+    - "老客户停购原因"
+    - "门店超期未下单是真流失还是欠款锁单"
+    - "假流失排查"
+    - "复购中断归因"
+  negative_triggers:
+    - "门店近期刚进货但终端卖不动 -> stocked_not_selling"
+    - "门店正常进货但缺某几个核心品 -> sellable_not_sold_whitespace"
+  applicable_scenarios:
+    - "早会/周会核心掉单客户回访前前置分诊"
+    - "防止业务员对欠款户或压货期门店乱给特价"
+  applicable_industries: "快消品经销全品类通用"
+  applicable_scale: "不限"
+
+target_decision: >-
+  决定对超期未下单门店下一步是「财务先对账回款解锁」「先闭环近期退货客诉」
+  「判定为压货消化期先不处理」「派业务员回访拦竞品切货」，还是「历史样本不足先待核」。
+
+shortest_business_chain:
+  - stage_id: "reorder_gap_signal"
+    label: "复购节奏断档"
+    description: "对比该门店自身历史有效单中位复购间隔，确认是否真正超期未下单"
+    primary_evidence_sources:
+      - "std_sales_orders"
+  - stage_id: "ar_lock_check"
+    label: "应收与授信核查"
+    description: "核查是否存在高额未核销欠款或超授信阻断继续下单"
+    primary_evidence_sources:
+      - "std_ar_snapshots"
+      - "std_payments"
+  - stage_id: "return_dispute_check"
+    label: "近期退货售后核查"
+    description: "核查停购前是否存在未闭环的大额/破损退货客诉"
+    primary_evidence_sources:
+      - "std_returns"
+      - "std_return_lines"
+  - stage_id: "overstock_digest_check"
+    label: "前期压货消化核查"
+    description: "核查最后一笔有效订单金额/数量是否远超平时均值（门店尚在消化库存）"
+    primary_evidence_sources:
+      - "std_sales_orders"
+      - "std_sales_order_lines"
+
+grain_contract:
+  required_dimensions:
+    - "store"
+    - "sku_spec"
+    - "channel"
+    - "time_window"
+  reliable_identity_rules:
+    store_keys:
+      - "v_canonical_customers.canonical_key"
+      - "std_customers.customer_id"
+  forbidden_merge_rules:
+    - "历史有效订单不足最小样本数时绝不瞎猜复购周期，必须返回待核"
+
+field_contract:
+  must_have:
+    - name: "store_canonical_key"
+      source_object: "v_canonical_customers"
+      role: "门店唯一标识"
+    - name: "historical_order_count + median_gap_days + days_since_last_order"
+      source_object: "std_sales_orders"
+      role: "确认是否超自身复购节奏"
+  optional:
+    - name: "ar_balance_cents + credit_limit_cents"
+      source_object: "std_ar_snapshots"
+      role: "判断是否欠款锁单（业务员视角剥离具体金额）"
+    - name: "recent_return_count + recent_return_cents"
+      source_object: "std_returns"
+      role: "判断是否存在近期退货客诉阻断"
+    - name: "last_order_vs_median_ratio"
+      source_object: "std_sales_orders + std_sales_order_lines"
+      role: "判断上单是否显著压货"
+  not_available_in_erp_v1:
+    - "门店临时装修/歇业/更换采购负责人（需现场回访确认）"
+
+deterministic_thresholds:
+  min_historical_orders: "3"
+  overdue_multiplier: "1.5"
+  overstock_last_order_ratio: "2.0"
+
+read_only_boundary:
+  read_only: true
+  auto_writeback_allowed: false
+  forbidden_automated_actions:
+    - "write_back_erp"
+    - "stop_shipment"
+    - "adjust_price"
+    - "contact_customer"
+
+output_contract:
+  required_sections:
+    - "current_judgment"
+    - "case_evidence"
+    - "strongest_alternative"
+    - "priority_action"
+    - "next_verification_and_flip_conditions"
+  allow_hold_no_action: true
+  hold_no_action_label: "先不处理"

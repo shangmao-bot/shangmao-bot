@@ -39,19 +39,23 @@ _DETAIL_DOC_RE = re.compile(r"doc_ref=([^&\"']+)")
 
 _DEMO_ADVISOR_ROLES: tuple[str, ...] = ("boss", "finance", "ops", "scm")
 _DEMO_ADVISOR_INTENTS: tuple[tuple[str, str], ...] = (
-    ("overview", "本期经营全貌怎么样？净销售、订单和铺货情况如何？"),
-    ("alerts", "目前有哪些高危经营预警和出血点需要优先处置？"),
-    ("margin_waterfall", "毛利和毛利率怎么样？对比上月三因子毛利瀑布怎么拆解？"),
-    ("attribution", "本期营收相比上期为什么有波动？有哪些已核实的现场原因？"),
-    ("today_actions", "今天有哪些待办决策任务需要优先跟进？"),
-    ("top_products_customers", "本期最畅销的重点商品和需要唤回的沉默大客户有哪些？"),
-    ("inventory_expiry", "仓库里有哪些真临期卖不完的货和过期死货需要立刻处理？"),
-    ("expenses", "当前客户应收欠款、回款和期间费用投产怎么样？"),
-    ("safety_floor", "帮我做一次资金安全带和数据健康体检。"),
-    ("efficiency", "业务员团队本周业绩和开单率排行怎么样？"),
+    ("overview", "这段时间生意怎么样？销售额、订单和铺货情况如何？"),
+    ("alerts", "现在最要紧的风险有哪些，哪几件要先处理？"),
+    ("margin_waterfall", "这段时间赚了多少毛利、毛利率怎么样？对比上月差在哪？"),
+    ("attribution", "这段时间生意相比上期为什么涨跌？一线核实到哪些原因？"),
+    ("today_actions", "今天先办哪几件事最要紧？"),
+    ("top_products_customers", "最近哪些商品最好卖，哪些重点老店停购了需要回访？"),
+    ("inventory_expiry", "仓库里有哪些快过期卖不完的货和过期死货需要处理？"),
+    ("expenses", "现在客户欠款、回款和费用花了多少？"),
+    ("safety_floor", "帮我查一下资金风险和账本数据有没有错漏。"),
+    ("efficiency", "业务员团队最近业绩和开单率排行怎么样？"),
     ("fulfillment", "仓配订单履约率、48小时发货率和盘点差异怎么样？"),
-    ("weekly", "最近几周销售走势和周度经营趋势怎么样？"),
-    ("help", "你能做什么？怎么接入自家 ERP 和 WorkBuddy？"),
+    ("weekly", "最近几周的销售走势和开单趋势怎么样？"),
+    (
+        "growth_meta_diagnosis",
+        "帮我查查最近停购的老店，看看是压货没消化、账期卡住，还是业务员因为欠款高不敢供货？",
+    ),
+    ("help", "怎么接入我自己公司的 ERP，或者怎么连电脑 AI 助手提问？"),
 )
 
 
@@ -256,7 +260,7 @@ _SHIM_TEMPLATE = """/* 啄客AI UI 2.0 离线演示适配层（零服务器、�
     const valid = [
       "overview", "alerts", "margin_waterfall", "attribution", "today_actions",
       "top_products_customers", "inventory_expiry", "expenses", "safety_floor",
-      "efficiency", "fulfillment", "weekly", "help",
+      "efficiency", "fulfillment", "weekly", "growth_meta_diagnosis", "help",
     ];
     if (explicitIntent && valid.indexOf(String(explicitIntent).toLowerCase()) >= 0) {
       return String(explicitIntent).toLowerCase();
@@ -268,33 +272,39 @@ _SHIM_TEMPLATE = """/* 啄客AI UI 2.0 离线演示适配层（零服务器、�
         ["claude", 4], ["导入", 4], ["导表", 5], ["只读密钥", 6], ["你能做什么", 6],
         ["能干什么", 6], ["怎么用", 5], ["帮助", 4], ["使用指南", 6], ["erp", 4],
       ]],
+      ["growth_meta_diagnosis", [
+        ["老店停购", 10], ["不拿货", 10], ["不敢供货", 11], ["账期卡住", 10],
+        ["假流失", 11], ["主动控供", 12], ["交接断档", 10], ["换人断档", 10],
+        ["可卖未卖", 11], ["有货没卖动", 11], ["赊销虚假繁荣", 12], ["保现金还是放货", 11],
+      ]],
       ["margin_waterfall", [
         ["毛利瀑布", 8], ["三因子", 8], ["毛利率", 6], ["毛利", 5], ["利润", 5],
         ["赚了多少", 6], ["赚钱", 4], ["价格倒挂", 6], ["倒挂", 5], ["亏钱", 5], ["亏损", 5],
       ]],
       ["alerts", [
-        ["高危预警", 8], ["经营预警", 8], ["预警雷达", 8], ["出血点", 7], ["掉单预警", 7],
-        ["预警", 6], ["警报", 6], ["报警", 5], ["高危", 5], ["异常", 4],
-        ["风险", 4], ["隐患", 5], ["掉单", 4],
+        ["高危预警", 8], ["最要紧的风险", 9], ["经营预警", 8], ["预警雷达", 8],
+        ["出血点", 7], ["掉单预警", 7], ["卖亏本", 6], ["预警", 6], ["警报", 6],
+        ["报警", 5], ["高危", 5], ["异常", 4], ["风险", 4], ["隐患", 5], ["掉单", 4],
       ]],
       ["attribution", [
-        ["波动归因", 8], ["营收归因", 8], ["为什么涨", 7], ["为什么跌", 7],
-        ["为什么降", 7], ["为什么升", 7], ["为什么少", 6], ["归因", 6],
-        ["波动", 5], ["环比", 4], ["对比上月", 6], ["和上月比", 6],
+        ["波动归因", 8], ["营收归因", 8], ["为什么涨跌", 9], ["多卖还是少卖", 8],
+        ["为什么涨", 7], ["为什么跌", 7], ["为什么降", 7], ["为什么升", 7],
+        ["为什么少", 6], ["涨跌", 6], ["归因", 6], ["波动", 5], ["环比", 4],
+        ["对比上月", 6], ["和上月比", 6],
       ]],
       ["today_actions", [
-        ["今日要办", 8], ["今天要办", 8], ["要办", 7], ["今天干什么", 8],
-        ["今天做什么", 8], ["今日待办", 8], ["今日决策", 7], ["待办", 6],
-        ["早会", 5], ["先处理什么", 7], ["先干什么", 7], ["行动闭环", 6],
+        ["今日要办", 8], ["今天要办", 8], ["先办哪几件", 9], ["先办什么", 8], ["要办", 7],
+        ["今天干什么", 8], ["今天做什么", 8], ["今日待办", 8], ["今日决策", 7],
+        ["待办", 6], ["早会", 5], ["先处理什么", 7], ["先干什么", 7], ["行动闭环", 6],
       ]],
       ["inventory_expiry", [
-        ["临期清库", 8], ["过期死货", 8], ["临期", 7], ["死货", 7], ["过期", 6],
-        ["效期", 6], ["库存", 6], ["积压", 6], ["缺货", 6], ["断货", 6],
-        ["清库", 6], ["采购", 5], ["补货", 5], ["仓库", 4],
+        ["临期清库", 8], ["快过期", 9], ["卖不完", 7], ["过期死货", 8], ["临期", 7],
+        ["死货", 7], ["过期", 6], ["效期", 6], ["库存", 6], ["积压", 6],
+        ["缺货", 6], ["断货", 6], ["清库", 6], ["采购", 5], ["补货", 5], ["仓库", 4],
       ]],
       ["expenses", [
-        ["应收账款", 8], ["客户欠款", 8], ["费用投产", 8], ["应收", 6], ["欠款", 6],
-        ["回款", 6], ["收款", 5], ["账款", 6], ["费用", 6], ["返利", 6],
+        ["应收账款", 8], ["客户欠款", 8], ["费用投产", 8], ["花了多少", 7], ["应收", 6],
+        ["欠款", 6], ["回款", 6], ["收款", 5], ["账款", 6], ["费用", 6], ["返利", 6],
         ["roi", 6], ["投产", 5], ["结算单", 6], ["银行回单", 6],
       ]],
       ["safety_floor", [
@@ -366,27 +376,27 @@ _SHIM_TEMPLATE = """/* 啄客AI UI 2.0 离线演示适配层（零服务器、�
     if (intent === "alerts") {
       out.metrics = [
         {
-          label: "待处理预警",
+          label: "待处理风险",
           value: actCnt + " 项",
           sub: "其中高危 " + critCnt + " 项",
           tone: critCnt > 0 ? "bad" : (actCnt > 0 ? "warn" : "good"),
         },
         {
-          label: canFin ? "涉及核算金额" : (impCents != null ? "涉及销售影响" : "处置优先级"),
-          value: impCents != null ? fmtW(impCents) : "按量排序",
-          sub: impCents != null ? fmtY(impCents) : "当前岗位仅按单量/件数排序",
+          label: canFin ? "涉及金额" : (impCents != null ? "涉及销售影响" : "处理优先级"),
+          value: impCents != null ? fmtW(impCents) : "按单量排",
+          sub: impCents != null ? fmtY(impCents) : "当前岗位按单量/件数排序",
           tone: Number(impCents || 0) > 0 ? "bad" : "neutral",
         },
         {
           label: "已派人跟进",
           value: fuCnt + " 项",
-          sub: "已闭环 " + handledCnt + " 项",
+          sub: "已办完 " + handledCnt + " 项",
           tone: fuCnt > 0 ? "good" : "neutral",
         },
       ];
       if (actCnt === 0) {
         out.reply = "截至 " + (al.as_of_date || "最新截数日")
-          + "，当前岗位待处置经营预警均已闭环（已闭环 " + handledCnt + " 项）。";
+          + "，当前权限下的待处理风险都已办完（已办完 " + handledCnt + " 项）。";
         out.bullets = [];
         out.doc_refs = [];
       } else {
@@ -394,18 +404,18 @@ _SHIM_TEMPLATE = """/* 啄客AI UI 2.0 离线演示适配层（零服务器、�
           .filter(function (c) { return Number(c.count || 0) > 0; })
           .map(function (c) { return c.label + " " + c.count + " 项"; });
         const impPart = impCents != null && Number(impCents) > 0
-          ? " 合计核算影响约 " + fmtY(impCents) + "。"
+          ? " 合计涉及金额约 " + fmtY(impCents) + "。"
           : "";
         out.reply = "截至 " + (al.as_of_date || "最新截数日")
-          + "，共识别 " + actCnt + " 项待处理经营预警（高危 " + critCnt + " 项"
-          + (handledCnt > 0 ? "，本次已闭环 " + handledCnt + " 项" : "")
-          + "）。" + impPart + " 分布：" + (cats.join("、") || "见下方明细") + "。";
+          + "，共查到 " + actCnt + " 项待处理风险（其中高危 " + critCnt + " 项"
+          + (handledCnt > 0 ? "，已办完 " + handledCnt + " 项" : "")
+          + "）。" + impPart + " 主要是：" + (cats.join("、") || "见下方明细") + "。";
         out.bullets = activeList.slice(0, 5).map(function (item) {
           const sevZh = item.severity === "critical" ? "高危" : "关注";
           const amtTxt = item.impact_cents != null
-            ? "（影响 " + fmtY(item.impact_cents) + "）"
+            ? "（涉及 " + fmtY(item.impact_cents) + "）"
             : "";
-          return "[" + sevZh + "·" + (item.category_label || item.category || "预警") + "] "
+          return "[" + sevZh + "·" + (item.category_label || item.category || "风险") + "] "
             + (item.title || "") + amtTxt + " — 建议：" + (item.suggested_action || "");
         });
         const refs = [];
@@ -429,7 +439,8 @@ _SHIM_TEMPLATE = """/* 啄客AI UI 2.0 离线演示适配层（零服务器、�
     } else if (intent === "overview") {
       if (Array.isArray(out.metrics)) {
         out.metrics.forEach(function (m) {
-          if (m && String(m.label || "").indexOf("预警") >= 0) {
+          const lbl = m ? String(m.label || "") : "";
+          if (lbl.indexOf("预警") >= 0 || lbl.indexOf("风险") >= 0) {
             m.value = actCnt + " 项";
             m.sub = "高危 " + critCnt + " 项";
             m.tone = critCnt > 0 ? "bad" : (actCnt > 0 ? "warn" : "good");
@@ -438,11 +449,11 @@ _SHIM_TEMPLATE = """/* 啄客AI UI 2.0 离线演示适配层（零服务器、�
       }
       if (typeof out.reply === "string") {
         const repClause = actCnt > 0
-          ? "同时预警雷达识别到 " + actCnt + " 项待处理事项"
-            + "（其中高危 " + critCnt + " 项），建议优先核查。"
-          : "当前岗位待处理经营预警均已闭环。";
+          ? "另外查到 " + actCnt + " 项待处理风险"
+            + "（其中高危 " + critCnt + " 项），建议先看。"
+          : "当前权限下的待处理风险都已办完。";
         out.reply = out.reply.replace(
-          /同时预警雷达识别到\\s*\\d+\\s*项待处理事项（其中高危\\s*\\d+\\s*项），建议优先核查。/,
+          /(?:同时预警雷达识别到|另外查到)\\s*\\d+\\s*项待处理(?:事项|风险)（其中高危\\s*\\d+\\s*项），建议(?:优先核查|先看)。/,
           repClause
         );
       }

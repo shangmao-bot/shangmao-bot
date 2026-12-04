@@ -329,6 +329,33 @@ def create_shangmao_mcp_server(
     ) -> dict[str, Any]:
         return toolset.get_cockpit_links(tab=tab, module_slug=module_slug)
 
+    @server.tool(
+        name="run_growth_meta_diagnosis",
+        description=(
+            "执行四层增长元思考只读诊断（先定性与排噪含同片区大盘对照 → 动态选 1~3 个机制技能 → "
+            "排查老店假流失/可卖未卖/业务员换人与高应收主动控供/赊销压货 → 重大风险与增长冲突并列"
+            "防守/进攻双路径交老板拍板；严格 FORCE RLS 只读与岗位隔离）。"
+        ),
+    )
+    def run_growth_meta_diagnosis(
+        query: str,
+        store_key: str = "",
+        as_of_date: str = "",
+        canonical_sku: str = "",
+        credit_limit_cents: int | None = None,
+        business_posture: str = "unspecified",
+        max_skills: int = 3,
+    ) -> dict[str, Any]:
+        return toolset.run_growth_meta_diagnosis(
+            query=query,
+            store_key=store_key,
+            as_of_date=as_of_date,
+            canonical_sku=canonical_sku,
+            credit_limit_cents=credit_limit_cents,
+            business_posture=business_posture,
+            max_skills=max_skills,
+        )
+
     return server
 
 

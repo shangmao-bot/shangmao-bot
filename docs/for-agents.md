@@ -12,6 +12,8 @@
 
 使用自定义经营模块与 V2.0 工作台时：自定义模块通过 `/api/workbench/modules/*` 声明式投影与 6 门禁编译执行，AI 对话定制经本地 Fail-Closed 脱敏后调用模型且零占数据库连接；V2.0 指标与行动闭环统一走 `configs_v2/` 与 `smb v2` / `/v2`（绝不修改 V1.2 `configs/`），6 项资金安全带与 8 类主数据脏点体检不可静默降级，What-If 沙盘仅限 `boss`/`finance` 并在数据库事务层强锁只读，缺数据或空证一律返回 `insufficient_data` / 待核。交付工作台时可按需给出 `/cockpit`（PC 驾驶舱）、`/cockpit/m`（移动端）、`/v2`（V2.0 决策与核验工作台）与经典 `/` 入口。
 
+执行经营增长机制诊断与自优化回测时：优先阅读 [增长机制与自优化飞轮规范](growth-mechanism-flywheel.md) 与 [机制诊断技能说明](mechanism-diagnosis-skill.md)，围绕门店 × 商品 × 业务三大维度与产品组合、订单、应收应付、可卖未卖四大隐性逻辑域调用 `smb v2 growth-skills` / `diagnose-growth` / `diagnose-mechanism` / `flywheel-demo` 与 `/api/v2/diagnosis/*` 只读接口，严禁模型自行算账、严禁模糊合并未对应记录、严禁未经回测门禁与人工签认自动修改线上规则。
+
 客户进场盘点与自动校正流程，见[进场安装问卷](进场安装问卷_WorkBuddy自动校正版.md)与[自动校正执行手册](WorkBuddy进场自动校正执行手册.md)。
 
 需要共享改进时，使用合成输入说明软件版本、问题、预期结果和实际结果。补丁随附可复验的合成样例，企业原表、凭据、业务单号和内部日志都留在本地。贡献流程见 [CONTRIBUTING.md](../CONTRIBUTING.md)。

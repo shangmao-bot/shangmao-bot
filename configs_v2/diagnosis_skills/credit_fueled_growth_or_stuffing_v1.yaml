@@ -1,0 +1,113 @@
+# 商贸Bot V2.0：可复用增长机制诊断技能（ERP 原生可用 · 赊销虚假繁荣与压货透支诊断）
+
+schema_version: "1.0.0"
+skill_id: "credit_fueled_growth_or_stuffing"
+version: "1.0.0"
+status: "active_v1_erp_ready"
+category: "cash"
+title: "赊销虚假繁荣与压货透支风险诊断（业务 × 门店 × 订单 × 应收 × 退货）"
+
+retrieval_contract:
+  summary: >-
+    【cash·赊销虚假繁荣与压货诊断】针对本期销售额显著上涨的客户或片区，跨表联动订单增幅、
+    应收余额与回款覆盖率、退货抬头率与单品集中度，识破「靠放账赊销冲业绩」与「期末压货透支」
+    伪增长，把真健康增长与高危伪增长彻底分开。
+  positive_triggers:
+    - "业绩大涨但回款没跟上"
+    - "是不是压货冲出来的增长"
+    - "赊销虚假繁荣排查"
+    - "月底冲量风险诊断"
+  negative_triggers:
+    - "单店停购排查 -> apparent_churn_hidden_blocker"
+    - "单店有货不动销 -> stocked_not_selling"
+  applicable_scenarios:
+    - "月底/季度冲量复盘与返利核销前风控"
+    - "老板与财务联合复核高增长客户/片区现金质量"
+  applicable_industries: "快消品经销全品类通用"
+  applicable_scale: "不限"
+
+target_decision: >-
+  决定对高增长客户/片区是「收紧授信先追回款（拦截赊销虚假繁荣）」「核查期末压货防次月大额退货」
+  「补齐回款/退货口径再评价」，还是「确认为健康真实增长先不处理（正向复盘）」。
+
+shortest_business_chain:
+  - stage_id: "order_surge"
+    label: "开单放量"
+    description: "本期已确认销售订单额较基期明显增长"
+    primary_evidence_sources:
+      - "std_sales_orders"
+      - "std_sales_order_lines"
+  - stage_id: "cash_collection_match"
+    label: "回款与应收匹配"
+    description: "核查同期收款是否同步覆盖新增销售，或应收余额失控跳升"
+    primary_evidence_sources:
+      - "std_payments"
+      - "std_ar_snapshots"
+  - stage_id: "return_quality"
+    label: "退货质量核查"
+    description: "核查放量期间及随后窗口退货率是否异常抬头"
+    primary_evidence_sources:
+      - "std_returns"
+      - "std_return_lines"
+  - stage_id: "mix_health"
+    label: "产品组合健康度"
+    description: "核查增长来自均衡组合扩品，还是单一低价/冲返利单品畸形集中"
+    primary_evidence_sources:
+      - "std_sales_order_lines"
+      - "std_products"
+
+grain_contract:
+  required_dimensions:
+    - "store"
+    - "sku_spec"
+    - "channel"
+    - "time_window"
+  reliable_identity_rules:
+    store_keys:
+      - "v_canonical_customers.canonical_key"
+      - "std_customers.customer_id"
+  forbidden_merge_rules:
+    - "未确认收款/回单覆盖时绝不把回款率补成 0 或 100%，必须标待核"
+
+field_contract:
+  must_have:
+    - name: "current_sales_cents + baseline_sales_cents"
+      source_object: "std_sales_orders + std_sales_order_lines"
+      role: "核实增长幅度（整数分）"
+    - name: "period_payments_cents + latest_ar_balance_cents"
+      source_object: "std_payments + std_ar_snapshots"
+      role: "核实回款同步度与应收膨胀风险（仅管理/财务可见完整金额）"
+    - name: "period_returns_cents"
+      source_object: "std_returns + std_return_lines"
+      role: "核实退货抬头风险"
+  optional:
+    - name: "top_sku_sales_share_ratio"
+      source_object: "std_sales_order_lines"
+      role: "衡量增长是否过度集中于单一压货规格"
+  not_available_in_erp_v1:
+    - "下游门店实时库存消化速度（需二次补货节奏或终端盘点辅助复核）"
+
+deterministic_thresholds:
+  growth_surge_ratio_min: "1.30"
+  low_collection_ratio_max: "0.50"
+  high_return_ratio_min: "0.12"
+  single_sku_concentration_max: "0.75"
+
+read_only_boundary:
+  read_only: true
+  auto_writeback_allowed: false
+  forbidden_automated_actions:
+    - "write_back_erp"
+    - "stop_shipment"
+    - "adjust_price"
+    - "contact_customer"
+
+output_contract:
+  required_sections:
+    - "current_judgment"
+    - "case_evidence"
+    - "strongest_alternative"
+    - "priority_action"
+    - "next_verification_and_flip_conditions"
+  allow_hold_no_action: true
+  hold_no_action_label: "先不处理"

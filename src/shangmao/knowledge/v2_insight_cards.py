@@ -41,6 +41,30 @@ from shangmao.llm.verifier import verify_text
 ALLOWED_INSIGHT_SOURCE_KINDS: frozenset[str] = frozenset(
     {"wx_original", "ar_card", "nc_licensed_ppt"}
 )
+ALLOWED_EVIDENCE_LEVELS: frozenset[str] = frozenset(
+    {
+        "directional_multistore_prior",
+        "single_season_case_prior",
+        "negative_empirical_guardrail",
+        "licensed_editorial_framing",
+    }
+)
+_PRIOR_EVIDENCE_LEVELS: frozenset[str] = frozenset(
+    {
+        "directional_multistore_prior",
+        "single_season_case_prior",
+        "negative_empirical_guardrail",
+    }
+)
+_PRIOR_OVERCLAIM_RE = re.compile(
+    r"(?<!不表述为)(?<!不宣称)(?<!并非)(?<!未达)统计显著|显著跑赢|显著优于"
+)
+DEFAULT_TERMINAL_PRIOR_CARDS_PATH: Path = (
+    Path(__file__).resolve().parents[3]
+    / "configs_v2"
+    / "insight_cards"
+    / "terminal_retail_prior_cards_v1.yaml"
+)
 VALID_ROLES: frozenset[str] = frozenset({"boss", "finance", "ops", "scm", "sales"})
 MAX_CARDS_PER_RESPONSE = 2
 MAX_YAML_BYTES = 1_048_576  # 1 MiB 防超大文件/YAML 炸弹
@@ -66,6 +90,12 @@ _KNOWN_CARD_KEYS: frozenset[str] = frozenset(
         "required_verify_docs",
         "maintainer",
         "review_by_date",
+        # FB-WO-03 可选先验证据边界治理字段（向后兼容旧卡）
+        "source_scope",
+        "applicable_boundary",
+        "effect_size",
+        "evidence_level",
+        "failure_conditions",
     }
 )
 _FORBIDDEN_OVERRIDE_KEYS: tuple[str, ...] = (
@@ -706,6 +736,69 @@ def _validate_card_instance_invariants(card: InsightCard) -> None:
         "counter_examples": "；".join(_safe_str_tuple(card.counter_examples)),
         "required_verify_docs": "；".join(_safe_str_tuple(card.required_verify_docs)),
     }
+    if card.evidence_level is not None:
+        if (
+            not isinstance(card.evidence_level, str)
+            or card.evidence_level not in ALLOWED_EVIDENCE_LEVELS
+        ):
+            violations.append(
+                InsightCardViolation(
+                    iid,
+                    "evidence_level",
+                    "invalid_evidence_level",
+                    f"evidence_level={card.evidence_level!r} 不在允许清单内",
+                )
+            )
+        elif card.evidence_level in _PRIOR_EVIDENCE_LEVELS and (
+            not isinstance(card.source_scope, str) or not card.source_scope.strip()
+        ):
+            violations.append(
+                InsightCardViolation(
+                    iid,
+                    "source_scope",
+                    "missing_prior_source_scope",
+                    "终端先验洞见卡必须显式标注 source_scope（注明非本公司实绩）",
+                )
+            )
+    for opt_name, opt_val in (
+        ("source_scope", card.source_scope),
+        ("applicable_boundary", card.applicable_boundary),
+        ("effect_size", card.effect_size),
+    ):
+        if opt_val is not None:
+            if not isinstance(opt_val, str) or not opt_val.strip():
+                violations.append(
+                    InsightCardViolation(
+                        iid, opt_name, f"invalid_{opt_name}", f"{opt_name} 须为非空字符串"
+                    )
+                )
+            else:
+                prose_fields[opt_name] = opt_val
+    if card.failure_conditions:
+        if not isinstance(card.failure_conditions, tuple) or any(
+            not isinstance(x, str) or not x.strip() for x in card.failure_conditions
+        ):
+            violations.append(
+                InsightCardViolation(
+                    iid,
+                    "failure_conditions",
+                    "invalid_failure_conditions",
+                    "failure_conditions 须为非空字符串元组",
+                )
+            )
+        else:
+            prose_fields["failure_conditions"] = "；".join(card.failure_conditions)
+    if card.evidence_level in ("directional_multistore_prior", "single_season_case_prior"):
+        for fname, ftxt in prose_fields.items():
+            if _PRIOR_OVERCLAIM_RE.search(ftxt):
+                violations.append(
+                    InsightCardViolation(
+                        iid,
+                        fname,
+                        "forbidden_statistical_overclaim",
+                        "单季终端先验洞见卡严禁使用统计显著或显著跑赢等夸大措辞",
+                    )
+                )
     meta_fields = {
         "source_ref": card.source_ref if isinstance(card.source_ref, str) else "",
         "maintainer": card.maintainer if isinstance(card.maintainer, str) else "",
@@ -742,12 +835,17 @@ class InsightCard:
     required_verify_docs: tuple[str, ...]
     maintainer: str
     review_by_date: date
+    source_scope: str | None = None
+    applicable_boundary: str | None = None
+    effect_size: str | None = None
+    evidence_level: str | None = None
+    failure_conditions: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _validate_card_instance_invariants(self)
 
     def to_canonical_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "item_id": self.item_id,
             "source_kind": self.source_kind,
             "license_ref": self.license_ref,
@@ -765,6 +863,17 @@ class InsightCard:
             "maintainer": self.maintainer,
             "review_by_date": self.review_by_date.isoformat(),
         }
+        if self.source_scope is not None:
+            payload["source_scope"] = self.source_scope
+        if self.applicable_boundary is not None:
+            payload["applicable_boundary"] = self.applicable_boundary
+        if self.effect_size is not None:
+            payload["effect_size"] = self.effect_size
+        if self.evidence_level is not None:
+            payload["evidence_level"] = self.evidence_level
+        if self.failure_conditions:
+            payload["failure_conditions"] = list(self.failure_conditions)
+        return payload
 
 
 @dataclass(frozen=True)
@@ -1281,6 +1390,71 @@ def validate_insight_card_dict(
                     )
                 )
 
+    # FB-WO-03 可选证据边界治理字段（提供时强制合法与去数字/脱敏/防夸大校验）
+    source_scope: str | None = None
+    if "source_scope" in raw and raw["source_scope"] is not None:
+        source_scope = _require_non_empty_str(
+            raw.get("source_scope"),
+            item_id=item_id,
+            field="source_scope",
+            rule="invalid_source_scope",
+            max_len=160,
+            violations=violations,
+        )
+    applicable_boundary: str | None = None
+    if "applicable_boundary" in raw and raw["applicable_boundary"] is not None:
+        applicable_boundary = _require_non_empty_str(
+            raw.get("applicable_boundary"),
+            item_id=item_id,
+            field="applicable_boundary",
+            rule="invalid_applicable_boundary",
+            max_len=240,
+            violations=violations,
+        )
+    effect_size: str | None = None
+    if "effect_size" in raw and raw["effect_size"] is not None:
+        effect_size = _require_non_empty_str(
+            raw.get("effect_size"),
+            item_id=item_id,
+            field="effect_size",
+            rule="invalid_effect_size",
+            max_len=200,
+            violations=violations,
+        )
+    evidence_level: str | None = None
+    if "evidence_level" in raw and raw["evidence_level"] is not None:
+        raw_ev = raw.get("evidence_level")
+        if not isinstance(raw_ev, str) or raw_ev.strip() not in ALLOWED_EVIDENCE_LEVELS:
+            violations.append(
+                InsightCardViolation(
+                    item_id,
+                    "evidence_level",
+                    "invalid_evidence_level",
+                    f"evidence_level={raw_ev!r} 不在允许清单 {sorted(ALLOWED_EVIDENCE_LEVELS)} 内",
+                )
+            )
+        else:
+            evidence_level = raw_ev.strip()
+            if evidence_level in _PRIOR_EVIDENCE_LEVELS and not source_scope:
+                violations.append(
+                    InsightCardViolation(
+                        item_id,
+                        "source_scope",
+                        "missing_prior_source_scope",
+                        "终端先验洞见卡必须显式标注 source_scope（注明非本公司实绩）",
+                    )
+                )
+    failure_conditions: tuple[str, ...] = ()
+    if "failure_conditions" in raw and raw["failure_conditions"] is not None:
+        failure_conditions = _require_str_list(
+            raw.get("failure_conditions"),
+            item_id=item_id,
+            field="failure_conditions",
+            rule="invalid_failure_conditions",
+            max_item_len=200,
+            violations=violations,
+        )
+
     prose_fields: dict[str, str] = {
         "title": title,
         "framing_hypothesis": framing_hypothesis,
@@ -1289,6 +1463,25 @@ def validate_insight_card_dict(
         "counter_examples": "；".join(counter_examples),
         "required_verify_docs": "；".join(required_verify_docs),
     }
+    if source_scope:
+        prose_fields["source_scope"] = source_scope
+    if applicable_boundary:
+        prose_fields["applicable_boundary"] = applicable_boundary
+    if effect_size:
+        prose_fields["effect_size"] = effect_size
+    if failure_conditions:
+        prose_fields["failure_conditions"] = "；".join(failure_conditions)
+    if evidence_level in ("directional_multistore_prior", "single_season_case_prior"):
+        for fname, ftxt in prose_fields.items():
+            if _PRIOR_OVERCLAIM_RE.search(ftxt):
+                violations.append(
+                    InsightCardViolation(
+                        item_id,
+                        fname,
+                        "forbidden_statistical_overclaim",
+                        "单季终端先验洞见卡严禁使用统计显著或显著跑赢等夸大措辞",
+                    )
+                )
     meta_fields: dict[str, str] = {
         "source_ref": source_ref,
         "maintainer": maintainer,
@@ -1325,6 +1518,11 @@ def validate_insight_card_dict(
         required_verify_docs=required_verify_docs,
         maintainer=maintainer,
         review_by_date=review_by,
+        source_scope=source_scope,
+        applicable_boundary=applicable_boundary,
+        effect_size=effect_size,
+        evidence_level=evidence_level,
+        failure_conditions=failure_conditions,
     )
 
 
@@ -1560,6 +1758,58 @@ def _one_line(text_val: str) -> str:
     return re.sub(r"[\r\n\u2028\u2029]+", " ", text_val).strip()
 
 
+def merge_insight_card_libraries(
+    libraries: Sequence[InsightCardLibrary],
+    *,
+    library_name: str = "merged_licensed_insight_cards",
+) -> InsightCardLibrary:
+    """确定性合并多个已校验授权洞见卡库（检测跨库重名 item_id 并重算全局 SHA-256 指纹）。"""
+    if not libraries:
+        raise InsightCardValidationError(
+            [
+                InsightCardViolation(
+                    "<library>", "libraries", "empty_libraries", "待合并卡库不能为空"
+                )
+            ]
+        )
+    all_cards: list[InsightCard] = []
+    seen: set[str] = set()
+    for lib in libraries:
+        for card in lib.cards:
+            key = card.item_id.casefold()
+            if key in seen:
+                raise InsightCardValidationError(
+                    [
+                        InsightCardViolation(
+                            card.item_id,
+                            "item_id",
+                            "duplicate_item_id",
+                            f"合并卡库时发现重复 item_id={card.item_id!r}",
+                        )
+                    ]
+                )
+            seen.add(key)
+            all_cards.append(card)
+    sorted_cards = tuple(sorted(all_cards, key=lambda c: c.item_id))
+    canonical_bytes = json.dumps(
+        {
+            "schema_version": libraries[0].schema_version,
+            "library_name": library_name,
+            "cards": [c.to_canonical_dict() for c in sorted_cards],
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    digest = hashlib.sha256(canonical_bytes).hexdigest()
+    return InsightCardLibrary(
+        schema_version=libraries[0].schema_version,
+        library_name=library_name,
+        cards=sorted_cards,
+        library_sha256=digest,
+    )
+
+
 def format_insight_framing_block(
     bundle: RetrievedInsightBundle,
     *,
@@ -1591,11 +1841,20 @@ def format_insight_framing_block(
         if opposing_view:
             ce = "；".join(_one_line(x) for x in card.counter_examples)
             lines.append(f"│ - 反例提醒（{title}）：{ce}。")
+            if card.failure_conditions:
+                fc = "；".join(_one_line(x) for x in card.failure_conditions)
+                lines.append(f"│   失效条件：{fc}。")
+            if card.source_scope:
+                lines.append(f"│   来源范围：{_one_line(card.source_scope)}。")
             lines.append(f"│   待核单据：{docs}。")
         else:
             hyp = _one_line(card.framing_hypothesis)
             cond = "；".join(_one_line(x) for x in card.applicable_conditions)
             lines.append(f"│ - 核查视角（{title}）：{hyp}")
             lines.append(f"│   适用条件：{cond}。")
+            if card.applicable_boundary:
+                lines.append(f"│   适用边界：{_one_line(card.applicable_boundary)}。")
+            if card.source_scope:
+                lines.append(f"│   来源范围：{_one_line(card.source_scope)}。")
             lines.append(f"│   待核单据：{docs}。")
     return "\n".join(lines)

@@ -1,0 +1,280 @@
+# 商贸Bot FB-WO-03：脱敏终端零售动销先验洞见卡库（经多店离线实证与两轮评审沉淀）
+# 硬红线：
+# 1. 每张卡均严格标注 source_scope 为「终端零售多店离线先验参考，非本公司实绩」，绝不覆写本公司 ERP 账本事实；
+# 2. 严格遵守正向白名单（ar_card）、license_registry 强绑定、framing_only、is_fact_override=false；
+# 3. 正文严禁出现真实门店名、城市地名、个人联系方式、具体金额、阿拉伯数字或中文数词+量词，严禁宣称“统计显著”；
+# 4. 严格执行岗位脱敏：含毛利/授信/成本框架的卡片仅放行管理与财务岗位，绝不对业务员暴露敏感词。
+
+schema_version: "2.0.0"
+library_name: "fb_wo03_terminal_retail_prior_cards"
+
+license_registry:
+  XJX-LIC-2026-TP-001:
+    source_kind: "ar_card"
+    licensor: "xjx_terminal_prior_research"
+    valid_until: "2027-12-31"
+  XJX-LIC-2026-TP-002:
+    source_kind: "ar_card"
+    licensor: "xjx_terminal_prior_research"
+    valid_until: "2027-12-31"
+  XJX-LIC-2026-TP-003:
+    source_kind: "ar_card"
+    licensor: "xjx_terminal_prior_research"
+    valid_until: "2027-12-31"
+  XJX-LIC-2026-TP-004:
+    source_kind: "ar_card"
+    licensor: "xjx_terminal_prior_research"
+    valid_until: "2027-12-31"
+  XJX-LIC-2026-TP-005:
+    source_kind: "ar_card"
+    licensor: "xjx_terminal_prior_research"
+    valid_until: "2027-12-31"
+  XJX-LIC-2026-TP-006:
+    source_kind: "ar_card"
+    licensor: "xjx_terminal_prior_research"
+    valid_until: "2027-12-31"
+
+cards:
+  - item_id: "XJX-PRIOR-RECENCY-DEMAND"
+    source_kind: "ar_card"
+    license_ref: "XJX-LIC-2026-TP-001"
+    source_ref: "ar_card://terminal_prior_recency_demand_smoothing"
+    title: "终端动销近因权重高于长窗均值的核查框架"
+    card_kind: "framing_only"
+    is_fact_override: false
+    signal_codes:
+      - "action_loop"
+      - "sf_06"
+      - "demand_smoothing_and_reorder"
+    allowed_roles:
+      - "boss"
+      - "finance"
+      - "ops"
+      - "scm"
+      - "sales"
+    framing_hypothesis: "排查门店补货需求变化与动销转弱时，优先参考近期滚动出货节奏而非拉平到过长历史周期，同时复核短期突增是否来自偶发团购或节假囤货，避免机械线性追补。"
+    applicable_conditions:
+      - "门店具备连续可核验的近期销售出库记录"
+      - "处于常态经营且未发生整批清库或断档停摆"
+    verifiable_metric_signals:
+      - "近短窗与长窗日均出货节奏的持续偏离方向"
+      - "近期补货频次与单笔采购量是否同步变化"
+    counter_examples:
+      - "短期促销冲量或团购大单会抬高近期均值，随后常出现自然消化回落，不可误作持续放量"
+      - "仓库断货导致的近期零出库反映供给受限而非终端需求萎缩"
+    required_verify_docs:
+      - "门店近期已确认销售出库明细"
+      - "大仓同期可售库存快照记录"
+      - "近期促销或团购审批单据"
+    source_scope: "终端零售多店离线先验参考，非本公司实绩"
+    applicable_boundary: "仅作日常动销趋势核查框架，须在本公司历史滚动回测复现并由负责人签认后再考虑调整业务参数"
+    effect_size: "多店同季离线回测中方向一致降低销量预测误差，尚待跨季复现，不作为排序提升依据"
+    evidence_level: "directional_multistore_prior"
+    failure_conditions:
+      - "门店处于明显季节切换期或大促压货后的库存消化期"
+      - "历史销售台账存在大段缺采集断档或整批清库结构断点"
+      - "跨行业转向长周期低频大宗流通批发生意"
+    maintainer: "v2_knowledge_governance"
+    review_by_date: "2027-06-30"
+
+  - item_id: "XJX-PRIOR-WEEKEND-ARCHETYPE"
+    source_kind: "ar_card"
+    license_ref: "XJX-LIC-2026-TP-002"
+    source_ref: "ar_card://terminal_prior_weekend_archetype_split"
+    title: "不同商圈与门店类型周末动销分化核查框架"
+    card_kind: "framing_only"
+    is_fact_override: false
+    signal_codes:
+      - "master_dirty"
+      - "action_loop"
+      - "demand_smoothing_and_reorder"
+    allowed_roles:
+      - "boss"
+      - "ops"
+      - "scm"
+      - "sales"
+    framing_hypothesis: "安排门店备货节拍与配送线路时，应按社区住宅、办公休闲与门诊等不同客群场景分别观察周末与工作日走势，避免全渠道套用统一的周末加量假设。"
+    applicable_conditions:
+      - "配送网点横跨社区住宅与非住宅客群场景"
+      - "已具备可区分门店业态标签的主数据档案"
+    verifiable_metric_signals:
+      - "同类门店周末与工作日出货节奏的稳定方向差异"
+      - "节前与周末前配送缺货告警分布变化"
+    counter_examples:
+      - "办公园区与门诊周边门店周末客流往往走低，按住宅店口径周末加配易造成积压"
+      - "学校假期或周边市政修路会临时打破原有周末与工作日节律"
+    required_verify_docs:
+      - "门店业态分类与商圈属性主数据台账"
+      - "按星期分布的已确认配送出库记录"
+      - "片区业务员现场客流与营业时段核查回执"
+    source_scope: "终端零售多店离线先验参考，非本公司实绩"
+    applicable_boundary: "非住宅场景在先验样本中属少数个案线索，仅提示按业态分组核查，不可直接套用固定系数"
+    effect_size: "社区住宅型门店普遍呈周末抬升，办公与门诊场景个案呈反向走低"
+    evidence_level: "single_season_case_prior"
+    failure_conditions:
+      - "下游客户以周配或月配批发为主，进货日受车线排期而非终端客流决定"
+      - "门店业态主数据尚未清洗归类导致错把异业态混作同组"
+      - "法定长假调休改变常规工作日与周末客流结构"
+    maintainer: "v2_knowledge_governance"
+    review_by_date: "2027-06-30"
+
+  - item_id: "XJX-PRIOR-COLDSTART-PEER"
+    source_kind: "ar_card"
+    license_ref: "XJX-LIC-2026-TP-003"
+    source_ref: "ar_card://terminal_prior_coldstart_all_peers"
+    title: "新店冷启动按同类型全同行参照选品框架"
+    card_kind: "framing_only"
+    is_fact_override: false
+    signal_codes:
+      - "sf_05"
+      - "action_loop"
+      - "sellable_not_sold_whitespace"
+    allowed_roles:
+      - "boss"
+      - "ops"
+      - "scm"
+      - "sales"
+    framing_hypothesis: "给新开网点或特殊场景门店规划首批铺货时，应优先参考同类型多家活跃门店的全量分母均值，将未售出该单品的同行一并纳入分母，避免只看在售卖家或盲目照搬异业态旗舰店。"
+    applicable_conditions:
+      - "目标门店刚合作或刚开业，缺乏自身稳定复购历史"
+      - "公司内存在同业态活跃合作门店可供脱敏参照"
+    verifiable_metric_signals:
+      - "同业态全量活跃门店对候选单品的铺货覆盖率与动销表现"
+      - "新店首批铺货后的复购补单率与退换货记录"
+    counter_examples:
+      - "只按在售卖家算均值会放大偶发爆单的小众单品，拉低新店整体动销命中"
+      - "特殊场景新店与社区店畅销品重合偏低，照搬社区旗舰店清单易滞销"
+    required_verify_docs:
+      - "同业态活跃门店历史已确认出货清单"
+      - "目标新店冷柜与陈列硬件勘察记录"
+      - "大仓当前可售现货与效期状态表"
+    source_scope: "终端零售多店离线先验参考，非本公司实绩"
+    applicable_boundary: "仅用于新开或换店主的冷启动铺货排查框架，新店形成自有复购节律后须切换至本店实绩"
+    effect_size: "全同行分母均值明显优于仅看卖家均值，异质新店多店合并优于照搬单一旗舰店"
+    evidence_level: "directional_multistore_prior"
+    failure_conditions:
+      - "缺乏同类型参照门店，强行混入异业态门店拉偏选品基准"
+      - "未排除总部统一强配导致的新老店铺货重合偏差"
+      - "目标门店缺冷柜或受渠道专供限制而不可售"
+    maintainer: "v2_knowledge_governance"
+    review_by_date: "2027-06-30"
+
+  - item_id: "XJX-PRIOR-WHITESPACE-GUARD"
+    source_kind: "ar_card"
+    license_ref: "XJX-LIC-2026-TP-004"
+    source_ref: "ar_card://terminal_prior_whitespace_restraint_guardrail"
+    title: "便利店同城空白品克制推品与授信前置框架"
+    card_kind: "framing_only"
+    is_fact_override: false
+    signal_codes:
+      - "safety_floor"
+      - "sf_01"
+      - "sellable_not_sold_whitespace"
+    allowed_roles:
+      - "boss"
+      - "finance"
+      - "ops"
+    framing_hypothesis: "发现同行在卖而合作门店未进货的空白单品时，不宜盲目当作核心增量重点全面硬推；须先核查授信安全、货架空间与大仓现货，优先稳住核心畅销老品的连续补货。"
+    applicable_conditions:
+      - "出现同业态铺货空白线索且准备安排业务员扩品拜访"
+      - "门店同时存在应收挂账或货架排面紧张约束"
+    verifiable_metric_signals:
+      - "目标门店当前应收余额与授信安全边界状态"
+      - "已引入同类新品后的连续复购与退货率走势"
+    counter_examples:
+      - "核心老品断档或账期锁单未解除时强推新品，反而加重资金占用与退货纠纷"
+      - "品牌主力大单品换代升级属刚性替代，不同于普通长尾空白扩品"
+    required_verify_docs:
+      - "门店应收账龄与授信额度核对表"
+      - "同业态畅销组合与大仓可售现货清单"
+      - "门店近阶段退货原因分类台账"
+    source_scope: "终端零售多店离线先验参考，非本公司实绩"
+    applicable_boundary: "源于社区便利小店场景的负面防呆先验，大卖场或新品强铺季须结合本公司毛利与回款账本复核"
+    effect_size: "多店离线观察显示空白品自发引入后动销增量偏低，不宜替代老品稳盘作为首要增长重点"
+    evidence_level: "negative_empirical_guardrail"
+    failure_conditions:
+      - "合作客户由小面积便利店升级为大面积商超或连锁仓配体系"
+      - "厂家启动核心主力规格切换且附带清晰陈列核销协议"
+      - "门店老板主动提出特定品类补缺采购需求"
+    maintainer: "v2_knowledge_governance"
+    review_by_date: "2027-06-30"
+
+  - item_id: "XJX-PRIOR-SILENCE-TRADEOFF"
+    source_kind: "ar_card"
+    license_ref: "XJX-LIC-2026-TP-005"
+    source_ref: "ar_card://terminal_prior_silence_threshold_tradeoff"
+    title: "老店停购沉默告警误报与跟进预算权衡框架"
+    card_kind: "framing_only"
+    is_fact_override: false
+    signal_codes:
+      - "sf_03"
+      - "action_loop"
+      - "apparent_churn_hidden_blocker"
+    allowed_roles:
+      - "boss"
+      - "ops"
+      - "scm"
+      - "sales"
+    framing_hypothesis: "处理超期未下单预警时，切忌用固定短周期把正常慢周转当成流失；应先按门店自身历史补货间隔分位与业务团队固定跟进预算权衡误报代价，并优先排查锁单、退货纠纷与前期压货消化。"
+    applicable_conditions:
+      - "活跃合作门店超出常规补货节奏未见新订单"
+      - "团队日常拜访与电话回访人力存在明确上限"
+    verifiable_metric_signals:
+      - "门店历史补货间隔分布与当前沉默时长对比"
+      - "近期是否存在未闭环退货单或前期集中大单出库记录"
+    counter_examples:
+      - "把零售货架单品日销沉默天数直接套作经销供货停购阈值会产生大量误报"
+      - "高价值头部老店即使沉默刚露头也需早于普通小店做轻触达核实"
+    required_verify_docs:
+      - "门店历史已确认订单日期与单量明细"
+      - "门店近期退货单与售后处理记录"
+      - "业务员最近拜访签到与门店营业状态回执"
+    source_scope: "终端零售多店离线先验参考，非本公司实绩"
+    applicable_boundary: "仅提供相对分位搜索与误报漏报权衡框架，不携带任何硬编码天数，须基于本公司真实进货间隔标定"
+    effect_size: "提高相对分位门槛与下限可明显压低短期误报占比，但会同步减少早期提示覆盖量"
+    evidence_level: "directional_multistore_prior"
+    failure_conditions:
+      - "缺少足够历史补货记录导致无法估计门店个体补货间隔"
+      - "未区分正常季节性停售与真实竞品切货流失"
+      - "业务方尚未明确误报打扰与漏报失客的相对权重"
+    maintainer: "v2_knowledge_governance"
+    review_by_date: "2027-06-30"
+
+  - item_id: "XJX-PRIOR-COLDSTART-MARGIN-GUARD"
+    source_kind: "ar_card"
+    license_ref: "XJX-LIC-2026-TP-006"
+    source_ref: "ar_card://terminal_prior_cost_gate_and_coldstart_margin"
+    title: "新店冷启动禁用纯毛利排序与缺成本留空框架"
+    card_kind: "framing_only"
+    is_fact_override: false
+    signal_codes:
+      - "waterfall_mix"
+      - "promo_roi"
+      - "wave1_finance"
+    allowed_roles:
+      - "boss"
+      - "finance"
+      - "ops"
+    framing_hypothesis: "经营分析采用毛利口径排序前须先核查商品有效成本完整度，缺成本商品一律置空待核绝不按无成本估算；在新店冷启动阶段切忌按毛利高低选品，须先以同业态真实动销打底。"
+    applicable_conditions:
+      - "准备基于毛利贡献评估推品优先级或复盘渠道结构变化"
+      - "部分商品存在新引进尚未维护进价或跨期调价记录"
+    verifiable_metric_signals:
+      - "缺有效成本商品的销售占比是否越过财务容忍线"
+      - "新开网点高毛利单品与高周转引流品的实际动销差异"
+    counter_examples:
+      - "高账面毛利但慢周转的商品在冷启动期容易压死货架与资金，拖累整体复购"
+      - "成熟稳定门店在成本核实完整的前提下，老板可按经营导向在销量与毛利口径间主动权衡"
+    required_verify_docs:
+      - "财务核对过的商品有效进价台账与缺成本隔离清单"
+      - "基期与本期已确认销售及退货核对表"
+      - "新店首批铺货实销与滞销复盘记录"
+    source_scope: "终端零售多店离线先验参考，非本公司实绩"
+    applicable_boundary: "仅作财务与运营口径防呆提醒，严禁对业务员展示成本与毛利框架，不改写本公司任何财务结算口径"
+    effect_size: "离线冷启动盲测中按毛利排序表现最差，且缺成本超限时毛利排序结论失效"
+    evidence_level: "negative_empirical_guardrail"
+    failure_conditions:
+      - "所有商品均已完成财务有效进价核定且门店已进入成熟稳定复购期"
+      - "品牌专营高端礼盒场景天然以高单价低频成交为主"
+    maintainer: "v2_knowledge_governance"
+    review_by_date: "2027-06-30"

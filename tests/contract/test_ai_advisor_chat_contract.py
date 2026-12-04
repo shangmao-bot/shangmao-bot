@@ -683,7 +683,7 @@ def test_standalone_demo_html_advisor_matrix_role_isolation_and_period_sync(
     monkeypatch.setenv("SMB_ZERO_EGRESS", "1")
     out_file = tmp_path / "offline_demo_verify.html"
     stats = export_standalone_demo_html(out_file)
-    assert stats["captured_advisor_cells"] == 4 * 4 * 13
+    assert stats["captured_advisor_cells"] == 4 * 4 * 14
 
     html_src = out_file.read_text(encoding="utf-8")
     m = re.search(r"const OFFLINE_ADVISOR = (\{.*?\});\n  const LOGO_URI =", html_src, re.S)
