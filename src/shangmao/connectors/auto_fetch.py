@@ -35,10 +35,13 @@ from urllib.parse import unquote, urlparse
 
 from sqlalchemy.orm import Session
 
+from shangmao.config import config_directory
 from shangmao.connectors.adapters.dealer_bundle import (
     BundleConvertResult,
     build_standard_package_from_dealer_bundle,
 )
+from shangmao.connectors.adapters.lakala import load_lakala_package
+from shangmao.connectors.manifest import ConnectorManifest, load_manifest
 from shangmao.ingest.tabular_importer import ImportSummary, import_package
 
 AuthKind = Literal["jwt_browser", "direct_password", "session_capture", "local_package"]
@@ -1461,10 +1464,10 @@ def run_auto_fetch(
             )
 
         # Step 3: 无损转译（实时库存快照日期默认取今日，绝不用历史 --end-date）
-        converted = build_standard_package_from_dealer_bundle(
+        converted = _convert_bundle_for_spec(
             target_dir,
+            spec=spec,
             tenant_id=safe_tenant,
-            source_system=spec.system_id,
             snapshot_date_fallback=date.today().isoformat(),
             allow_blocked=allow_blocked,
         )
@@ -1520,6 +1523,119 @@ def run_auto_fetch(
             shutil.rmtree(tmp_cfg_dir, ignore_errors=True)
 
 
+def _convert_bundle_for_spec(
+    bundle_dir: Path,
+    *,
+    spec: FetcherSpec,
+    tenant_id: str,
+    snapshot_date_fallback: str,
+    allow_blocked: bool,
+) -> BundleConvertResult:
+    """按系统路由到最精准的无损转译器：拉卡拉直走专用适配器（防取消单/退货双扣/WMS效期误判）。"""
+    if spec.system_id == "lakala":
+        summary_path = bundle_dir / "summary.json"
+        if summary_path.is_file() and not allow_blocked:
+            try:
+                summary_obj = json.loads(summary_path.read_text(encoding="utf-8"))
+            except Exception:
+                summary_obj = {}
+            if (
+                isinstance(summary_obj, dict)
+                and str(summary_obj.get("contract_status") or "").strip().lower() == "blocked"
+            ):
+                blockers = summary_obj.get("blocking_errors") or []
+                detail = "；".join(str(x) for x in blockers[:5]) or "contract_status=blocked"
+                raise ValueError(
+                    f"拉卡拉抓取产物契约校验未通过（blocked）：{detail}；"
+                    "请先修复后再导，或显式传入 --allow-blocked 排障"
+                )
+        manifest: ConnectorManifest | None = None
+        for cand_base in (
+            config_directory(),
+            Path.cwd() / "configs",
+            Path(__file__).resolve().parents[3] / "configs",
+        ):
+            cand = cand_base / "connectors" / "lakala-yunzhanggui" / "manifest.yaml"
+            if cand.is_file():
+                manifest = load_manifest(cand)
+                break
+        if manifest is None:
+            manifest = ConnectorManifest.model_validate(
+                {
+                    "schema_version": "1.0",
+                    "connector_id": "lakala-yunzhanggui",
+                    "system_code": "lakala-yunzhanggui",
+                    "display_name": "拉卡拉云掌柜",
+                    "version": "1.1.0",
+                    "route": "A",
+                    "mode": "file_import",
+                    "read_only": True,
+                    "entrypoint": {"adapter": "lakala"},
+                    "outputs": [
+                        {"table": "customers", "stage": "L1", "grain": "master"},
+                        {"table": "products", "stage": "L1", "grain": "master"},
+                        {"table": "sales_orders", "stage": "L1", "grain": "header"},
+                        {
+                            "table": "sales_order_lines",
+                            "stage": "L1",
+                            "grain": "line",
+                            "amount_unit": "yuan",
+                        },
+                    ],
+                }
+            )
+        res = load_lakala_package(
+            bundle_dir,
+            tenant_id=tenant_id,
+            manifest=manifest,
+        )
+        if res.package is None:
+            err_detail = "；".join(res.pre_errors) or "拉卡拉标准包转译失败"
+            raise ValueError(err_detail)
+        pkg = res.package
+        receipt = res.reconciliation_receipt or {}
+        files_meta = receipt.get("files_read") or []
+        files_read = [
+            str(item.get("file"))
+            for item in files_meta
+            if isinstance(item, dict) and item.get("file")
+        ]
+        source_rows = {tbl: len(rows) for tbl, rows in pkg.tables.items()}
+        bdates = sorted(
+            {
+                str(r.get("business_date") or "")[:10]
+                for tbl in ("sales_orders", "returns")
+                for r in pkg.tables.get(tbl, [])
+                if str(r.get("business_date") or "").strip()
+            }
+        )
+        date_range = (bdates[0], bdates[-1]) if bdates else (None, None)
+        has_cost = any(
+            r.get("unit_cost") not in (None, "") for r in pkg.tables.get("sales_order_lines", [])
+        )
+        has_ret = bool(pkg.tables.get("return_lines")) or any(
+            c.get("domain") == "returns" and c.get("status") == "complete" for c in pkg.coverage
+        )
+        return BundleConvertResult(
+            package=pkg,
+            files_read=files_read,
+            source_rows=source_rows,
+            date_range=date_range,
+            disclosures=list(res.capability_disclosure),
+            warnings=list(res.warnings),
+            has_cost_data=has_cost,
+            has_return_data=has_ret,
+        )
+
+    return build_standard_package_from_dealer_bundle(
+        bundle_dir,
+        tenant_id=tenant_id,
+        source_system=spec.system_id,
+        snapshot_date_fallback=snapshot_date_fallback,
+        allow_blocked=allow_blocked,
+    )
+
+
 def import_existing_bundle(
     bundle_dir: Path,
     *,
@@ -1532,10 +1648,10 @@ def import_existing_bundle(
     """将已有标准三表目录直接无损转译并导入本地 PostgreSQL 数据库。"""
     spec = resolve_fetcher_spec(system)
     safe_tenant = validate_tenant_id(tenant_id)
-    converted = build_standard_package_from_dealer_bundle(
+    converted = _convert_bundle_for_spec(
         bundle_dir,
+        spec=spec,
         tenant_id=safe_tenant,
-        source_system=spec.system_id,
         snapshot_date_fallback=date.today().isoformat(),
         allow_blocked=allow_blocked,
     )

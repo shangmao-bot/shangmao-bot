@@ -1,7 +1,7 @@
 <!-- ZHUOKE_AI_PUBLIC_AGENTS_ENTRYPOINT -->
 # 啄客AI（商贸Bot）· 面向用户侧 AI 助手的执行入口（AGENTS.md）
 
-欢迎接手「啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.4.0）」开源仓库。
+欢迎接手「啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.4.1）」开源仓库。
 
 ## 0. 最高准则：指挥官意图（Commander's Intent）
 

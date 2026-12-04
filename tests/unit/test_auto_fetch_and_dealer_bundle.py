@@ -1533,3 +1533,199 @@ def test_v138_zhoupu_default_page_size_200_and_server_clamp_safety(
         )
     assert len(out2) == 250
     assert [p["pageSize"] for p in seen_payloads_2] == [200, 200, 200]
+
+
+def test_v141_auto_fetch_lakala_routes_to_dedicated_adapter(tmp_path: Path) -> None:
+    """v1.4.1 回归：smb fetch import-bundle lakala 直走拉卡拉专用适配器。
+
+    验证：
+    1) 自动剔除 order_status_code=8 取消单；
+    2) 退后净额 amount + line_refund_amount 按 0 分误差还原退前销售与退货（绝不重复扣减）；
+    3) usable_quantity 正确写入库存 available，WMS 把生产日期错填在 expiry_date 时按保质期还原；
+    4) 手机号/地址等个人隐私字段自动剥离；
+    5) summary.json 为 blocked 时默认 Fail-Closed 拦截，--allow-blocked 方可放行。
+    """
+    from shangmao.connectors.auto_fetch import (
+        _convert_bundle_for_spec,
+        import_existing_bundle,
+        resolve_fetcher_spec,
+    )
+
+    bundle = tmp_path / "lakala_bundle"
+    bundle.mkdir()
+    (bundle / "stores.csv").write_text(
+        "store_id,store_name,area,store_type,tier,salesperson,staff_phone,address,status\n"
+        "S001,示范门店A,东区,超市,A,业务员甲,13900000001,示范路1号,正常\n",
+        encoding="utf-8",
+    )
+    (bundle / "sales.csv").write_text(
+        "order_id,order_line_id,order_date,store_id,store_name,sku_id,sku_name,category,brand,"
+        "quantity,unit_price,cost_price,amount,cost_amount,line_refund_amount,"
+        "line_refund_quantity,order_status_code,sale_unit,unit_conversion,salesman_name\n"
+        # 正常含内嵌退款订单：净额 90.00 + 退款 10.00 => 退前销售 100.00，退款 10.00
+        "ORD-1,L-1,2026-10-20,S001,示范门店A,SKU01,示范饮品,饮料,示例牌,"
+        "10,10.00,7.50,90.00,75.00,10.00,1,5,件,1,业务员甲\n"
+        # order_status_code=8 取消单：必须剔除
+        "ORD-CANCEL,L-2,2026-10-20,S001,示范门店A,SKU01,示范饮品,饮料,示例牌,"
+        "5,10.00,7.50,0.00,0.00,0.00,0,8,件,1,业务员甲\n",
+        encoding="utf-8",
+    )
+    # expiry_date 错填为生产日期 20260901，保质期 180 天 -> 应还原为 2027-02-28
+    (bundle / "inventory.csv").write_text(
+        "sku_id,sku_code,sku_name,category,brand,quantity,usable_quantity,unit_cost,total_value,"
+        "production_date,expiration_days,expiry_date,warehouse,stocktake_at\n"
+        "SKU01,SKU01,示范饮品,饮料,示例牌,20,18,7.50,150.00,"
+        "20260901,180,20260901,示范主仓,2026-10-20\n",
+        encoding="utf-8",
+    )
+
+    res = import_existing_bundle(
+        bundle, system="lakala", tenant_id="default", session=None, dry_run=True
+    )
+    assert res.ok is True
+    assert res.source_rows["sales_orders"] == 1
+    assert res.source_rows["sales_order_lines"] == 1
+    assert res.source_rows["return_lines"] == 1
+    assert res.source_rows["inventory_snapshots"] == 1
+
+    conv = _convert_bundle_for_spec(
+        bundle,
+        spec=resolve_fetcher_spec("lakala"),
+        tenant_id="default",
+        snapshot_date_fallback="2026-10-20",
+        allow_blocked=False,
+    )
+    pkg = conv.package
+    # 取消单被剔除，仅留 ORD-1
+    assert [o["doc_no"] for o in pkg.tables["sales_orders"]] == ["ORD-1"]
+    # 退前销售 = 90 + 10 = 100.00，退款 = 10.00
+    sol = pkg.tables["sales_order_lines"][0]
+    assert float(sol["trade_qty"]) * float(sol["trade_unit_price"]) == pytest.approx(100.0)
+    ret_l = pkg.tables["return_lines"][0]
+    assert float(ret_l["trade_qty"]) * float(ret_l["trade_unit_price"]) == pytest.approx(10.0)
+    # 可售库存与 WMS 效期自动还原（2026-09-01 + 180 天 = 2027-02-28）
+    snap = pkg.tables["inventory_snapshots"][0]
+    assert snap["available"] == "18"
+    assert snap["expiry_date"] == "2027-02-28"
+    # 隐私字段绝不进入客户表或额外原单
+    for cust in pkg.tables["customers"]:
+        assert "staff_phone" not in cust and "address" not in cust
+
+    # summary.json 为 blocked 时默认拦截
+    (bundle / "summary.json").write_text(
+        '{"contract_status": "blocked", "blocking_errors": ["测试阻断"]}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="blocked"):
+        import_existing_bundle(
+            bundle, system="lakala", tenant_id="default", session=None, dry_run=True
+        )
+    res_allowed = import_existing_bundle(
+        bundle,
+        system="lakala",
+        tenant_id="default",
+        session=None,
+        dry_run=True,
+        allow_blocked=True,
+    )
+    assert res_allowed.ok is True
+
+
+def test_v141_v2_health_unbounded_hard_cap_2000(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """v1.4.1 回归：大账套未传 limit 时 safety-floor 与 master-dirty 自动钳制 2000 条防爆内存。"""
+    import base64
+    from contextlib import contextmanager
+    from datetime import date
+
+    from fastapi.testclient import TestClient
+
+    from shangmao.api import v2_routes
+    from shangmao.api.app import create_app
+    from shangmao.reconcile.master_dirty_checks import (
+        DirtyCheckReport,
+        DirtyFinding,
+        DirtySeverity,
+    )
+    from shangmao.reconcile.safety_floor import (
+        SafetyFloorAlert,
+        SafetyFloorReport,
+    )
+
+    monkeypatch.setenv("SMB_LOCAL_PASSWORD", "cap-test-pw")
+    monkeypatch.setenv("SMB_LINK_SECRET", "cap-test-secret-key-32bytes-123456")
+
+    @contextmanager
+    def _dummy_rls(*_args: object, **_kwargs: object):
+        yield object()
+
+    big_alerts = [
+        SafetyFloorAlert(
+            invariant_id="sf_01_price_inversion",
+            severity="critical",
+            delivery_channel="im_boss",
+            title=f"告警{i}",
+            detail="合成测试",
+            amount_cents=100,
+            billing_customer_id=None,
+            evidence_docs=[],
+            missing_data_disclosure=None,
+        )
+        for i in range(2505)
+    ]
+    big_findings = [
+        DirtyFinding(
+            check_id="md_01_pack_conversion_missing",
+            severity=DirtySeverity.HIGH,
+            entity_type="sku",
+            entity_key=f"SKU-{i}",
+            detail="合成测试",
+            affected_amount_cents=100,
+            remediation_action="补录换算",
+        )
+        for i in range(2505)
+    ]
+
+    monkeypatch.setattr(v2_routes, "rls_session", _dummy_rls)
+    monkeypatch.setattr(v2_routes, "_lock_readonly_tx", lambda _s: None)
+    monkeypatch.setattr(
+        v2_routes,
+        "evaluate_safety_floor",
+        lambda *_a, **_kw: SafetyFloorReport(
+            as_of_date=date(2026, 10, 27), alerts=big_alerts, disclosures=[]
+        ),
+    )
+    monkeypatch.setattr(
+        v2_routes,
+        "scan_master_dirty_db",
+        lambda *_a, **_kw: DirtyCheckReport(
+            findings=big_findings,
+            blocking_count=0,
+            todo_ranked=big_findings,
+            disclosures=[],
+            unconfirmed_checks=(),
+            data_complete=True,
+        ),
+    )
+
+    client = TestClient(create_app(config_dir=tmp_path, local_identity=("t-cap", "boss", "boss")))
+    token = base64.b64encode(b"boss:cap-test-pw").decode("ascii")
+    hdrs = {"Authorization": f"Basic {token}"}
+
+    r_sf = client.get("/api/v2/health/safety-floor", headers=hdrs)
+    assert r_sf.status_code == 200
+    b_sf = r_sf.json()
+    assert b_sf["total_alerts"] == 2505
+    assert b_sf["returned_count"] == 2000
+    assert len(b_sf["alerts"]) == 2000
+    assert b_sf["truncated"] is True
+
+    r_md = client.get("/api/v2/health/master-dirty", headers=hdrs)
+    assert r_md.status_code == 200
+    b_md = r_md.json()
+    assert b_md["total_findings"] == 2505
+    assert b_md["returned_count"] == 2000
+    assert len(b_md["findings"]) == 2000
+    assert len(b_md["todo_ranked"]) == 2000
+    assert b_md["truncated"] is True

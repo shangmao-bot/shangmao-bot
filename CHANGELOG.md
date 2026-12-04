@@ -2,6 +2,19 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 约定记录「啄客AI」（原经销商AI参谋 / 商贸Bot）公开版的重要变更。
 
+## [1.4.1] - 2026-12-04（68 万行真实拉卡拉大账套全链路压测加固：一键抓数口径修正 + 导入/看板/参谋 3～217 倍提速防爆）
+
+- **修复 `smb fetch run/import-bundle lakala` 一键抓数口径隐患**：
+  - `src/shangmao/connectors/auto_fetch.py` 新增按系统路由的 `_convert_bundle_for_spec()`，将 `lakala` 一键抓数与已有目录导入直连拉卡拉专用适配器 `load_lakala_package()`（含 `summary.json` `blocked` 门禁与 wheel 兼容 manifest 发现）；
+  - 彻底根除走通用导入器导致的取消单（`order_status_code=8`）漏剔、退后净额与内嵌退款重复扣减、`usable_quantity` 可售库存丢失以及 WMS 生产日期错填在 `expiry_date` 列被误判为过期死货等高危算账隐患，并保持个人隐私列全量剥离。
+- **68 万行大账套批量导入提速 4 倍以上（`tabular_importer.py`）**：
+  - 将 `raw_documents` 与 `std_sales_order_lines` 的逐行单条 `INSERT` 升级为每批 2,000 行分块 `executemany` 批量写入，实测 68.6 万行真实销售明细导入由 10+ 分钟缩短至 3.8 分钟，全表行对账误差为 `0`。
+- **根除 FORCE RLS 下大账套千万级 Nested Loop 慢查询（提速 3.3x～6.6x）**：
+  - `diagnosis/people_supply_skill.py`（`_rep_other_active_cnt`）改写为 `rep_stores AS MATERIALIZED` + `period_orders AS MATERIALIZED` 等值 Hash Join，实测单条 SQL 在 `smb_staff` FORCE RLS 下由 2.7s～9.5s 骤降至 15ms（180x+ 提速），带动 66.4 万行实测库「预警雷达」从 19.2s 降至 5.8s、「参谋对话」从 61～91s 降至 15s 内；
+  - `api/cockpit_queries.py`（`query_products` 主力 A 类铺货缺口查询）改写为先按 `(store_id, sku)` 预聚合再 Hash Join `canon_terminals`，并按 `top_a_codes` 精准过滤数组聚合，带动「商品与品类页」从 33.5s～53.5s 降至 8.1s。
+- **防爆内存保护（`v2_routes.py`）**：
+  - `/api/v2/health/safety-floor` 与 `/api/v2/health/master-dirty` 在调用方未显式传 `limit` 时启用 2,000 条安全硬上限并如实返回 `truncated=true` 与真实全量计数（≤2,000 条时行为完全不变），避免大账套单次接口吐出百兆 JSON 导致浏览器或 MCP 客户端卡死（实测 68 万行库主数据体检单包由 311.5 MB 压缩至 1.43 MB）。
+
 ## [1.4.0] - 2026-12-04（四层增长诊断 + 持续自学习飞轮 + 日常预警全链路联动 + 参谋对话全面大白话升级）
 
 - **内置四层增长诊断与第 5 个 ERP 原生机制技能（`sales_org_incentive_supply_diag`）**：

@@ -3953,30 +3953,42 @@ def query_products(
             text(
                 f"""
                 {cte},
-                {_STORE_LATEST_ROUTE_CTE}
+                {_STORE_LATEST_ROUTE_CTE},
+                canon_terminals AS MATERIALIZED (
+                    SELECT customer_id, canonical_key, name
+                    FROM v_canonical_customers
+                    WHERE tenant_id = :t AND customer_role = 'terminal'
+                ),
+                fl_store_sku AS MATERIALIZED (
+                    SELECT fl.store_id,
+                           fl.sku,
+                           MAX(fl.route_name) AS route_name,
+                           SUM(fl.gross_sale_amount) AS gross_dec
+                    FROM filtered_lines fl
+                    WHERE fl.kind = 'sale' AND NOT fl.is_reversal
+                    GROUP BY fl.store_id, fl.sku
+                )
                 SELECT v.canonical_key,
                        MIN(v.name) AS customer_name,
                        COALESCE(
                            MAX(sr.route_name),
-                           MAX(fl.route_name),
+                           MAX(s.route_name),
                            '未分配区域'
                        ) AS route_label,
-                       SUM(fl.gross_sale_amount) AS period_gross_dec,
-                       COUNT(DISTINCT fl.sku) AS active_sku_cnt,
-                       ARRAY_AGG(DISTINCT fl.sku) FILTER (WHERE fl.sku IS NOT NULL) AS bought_skus
-                FROM filtered_lines fl
-                JOIN v_canonical_customers v
-                  ON v.tenant_id = :t AND v.customer_id = fl.store_id
-                LEFT JOIN store_latest_route sr ON sr.store_id = fl.store_id
-                WHERE fl.kind = 'sale'
-                  AND NOT fl.is_reversal
-                  AND v.customer_role = 'terminal'
+                       SUM(s.gross_dec) AS period_gross_dec,
+                       COUNT(DISTINCT s.sku) AS active_sku_cnt,
+                       ARRAY_AGG(DISTINCT s.sku) FILTER (
+                           WHERE s.sku = ANY(:top_a_codes)
+                       ) AS bought_skus
+                FROM fl_store_sku s
+                JOIN canon_terminals v ON v.customer_id = s.store_id
+                LEFT JOIN store_latest_route sr ON sr.store_id = s.store_id
                 GROUP BY v.canonical_key
                 ORDER BY period_gross_dec DESC
                 LIMIT 60
                 """
             ),
-            params,
+            {**params, "top_a_codes": top_a_codes},
         ).mappings().all()
         for r in store_sku_rows:
             bought_set = {str(s) for s in (r["bought_skus"] or [])}

@@ -353,6 +353,9 @@ def measure_batch_raw_rows(session: Session, tenant_id: str, batch_id: int) -> d
     }
 
 
+_BULK_CHUNK_SIZE = 2000
+
+
 def _raw_insert(
     session: Session, tenant: str, batch_id: int, table: str, row: dict[str, Any]
 ) -> None:
@@ -363,6 +366,32 @@ def _raw_insert(
         ),
         {"t": tenant, "b": batch_id, "dt": table, "p": json.dumps(row, ensure_ascii=False)},
     )
+
+
+def _raw_insert_many(
+    session: Session,
+    tenant: str,
+    batch_id: int,
+    items: list[tuple[str, dict[str, Any]]],
+) -> None:
+    """分块 executemany 批量写入 raw_documents，语义与逐行 _raw_insert 完全一致。"""
+    if not items:
+        return
+    stmt = text(
+        "INSERT INTO raw_documents (tenant_id, batch_id, doc_type, payload)"
+        " VALUES (:t, :b, :dt, CAST(:p AS jsonb))"
+    )
+    for start in range(0, len(items), _BULK_CHUNK_SIZE):
+        chunk = [
+            {
+                "t": tenant,
+                "b": batch_id,
+                "dt": dt,
+                "p": json.dumps(row, ensure_ascii=False),
+            }
+            for dt, row in items[start : start + _BULK_CHUNK_SIZE]
+        ]
+        session.execute(stmt, chunk)
 
 
 def _detect_backfill_diffs(
@@ -661,12 +690,13 @@ def import_package(
                 summary.backfill_diffs.extend(
                     _detect_backfill_diffs(session, pkg.tenant_id, table, rows, key_field)
                 )
-            for row in rows:
-                _raw_insert(session, pkg.tenant_id, batch_id, table, row)
+            _raw_insert_many(
+                session, pkg.tenant_id, batch_id, [(table, row) for row in rows]
+            )
             summary.raw_rows_per_table[table] = len(rows)
 
-        for doc_type, payload in pkg.extra_raw_docs:
-            _raw_insert(session, pkg.tenant_id, batch_id, doc_type, payload)
+        if pkg.extra_raw_docs:
+            _raw_insert_many(session, pkg.tenant_id, batch_id, list(pkg.extra_raw_docs))
 
         effective_coverage = list(pkg.coverage)
         if not effective_coverage and "returns" in pkg.tables:
@@ -1006,6 +1036,45 @@ def _upsert_sales_order_header(
     return existing_oid, True
 
 
+_SALES_LINE_INSERT_STMT = text(
+    "INSERT INTO std_sales_order_lines"
+    " (tenant_id, order_id, product_id, trade_unit, trade_qty,"
+    "  trade_unit_price_cents, base_unit, base_qty, ordered_base_qty, unit_cost_cents,"
+    "  is_free_gift, gift_promo_id, batch_expiry_date, source_line_no, line_key_kind)"
+    " VALUES (:t, :o, :p, :tu, :tq, :tp, :bu, :bq, :obq, :cost,"
+    "         :gift, :gp, :exp, :sln, :lkk)"
+)
+
+
+def _sales_order_line_params(
+    tenant: str, order_id: int, product_id: int, r: dict[str, Any]
+) -> dict[str, Any]:
+    ord_qty = (
+        parse_qty(r["ordered_base_qty"], "ordered_base_qty")
+        if r.get("ordered_base_qty") not in (None, "")
+        else None
+    )
+    return {
+        "t": tenant,
+        "o": order_id,
+        "p": product_id,
+        "tu": r["trade_unit"],
+        "tq": parse_qty(r["trade_qty"], "trade_qty"),
+        "tp": parse_cents(r["trade_unit_price"], "trade_unit_price"),
+        "bu": r["base_unit"],
+        "bq": parse_qty(r["base_qty"], "base_qty"),
+        "obq": ord_qty,
+        "cost": (
+            parse_cents(r["unit_cost"], "unit_cost") if r.get("unit_cost") is not None else None
+        ),
+        "gift": bool(r.get("is_free_gift", False)),
+        "gp": r.get("gift_promo_id"),
+        "exp": r.get("batch_expiry_date") or None,
+        "sln": r.get("line_no"),
+        "lkk": r.get("line_key_kind") or "explicit",
+    }
+
+
 def _insert_sales_order_line(
     session: Session,
     tenant: str,
@@ -1015,39 +1084,9 @@ def _insert_sales_order_line(
     *,
     mark_header_corrected: bool = False,
 ) -> None:
-    ord_qty = (
-        parse_qty(r["ordered_base_qty"], "ordered_base_qty")
-        if r.get("ordered_base_qty") not in (None, "")
-        else None
-    )
     session.execute(
-        text(
-            "INSERT INTO std_sales_order_lines"
-            " (tenant_id, order_id, product_id, trade_unit, trade_qty,"
-            "  trade_unit_price_cents, base_unit, base_qty, ordered_base_qty, unit_cost_cents,"
-            "  is_free_gift, gift_promo_id, batch_expiry_date, source_line_no, line_key_kind)"
-            " VALUES (:t, :o, :p, :tu, :tq, :tp, :bu, :bq, :obq, :cost,"
-            "         :gift, :gp, :exp, :sln, :lkk)"
-        ),
-        {
-            "t": tenant,
-            "o": order_id,
-            "p": product_id,
-            "tu": r["trade_unit"],
-            "tq": parse_qty(r["trade_qty"], "trade_qty"),
-            "tp": parse_cents(r["trade_unit_price"], "trade_unit_price"),
-            "bu": r["base_unit"],
-            "bq": parse_qty(r["base_qty"], "base_qty"),
-            "obq": ord_qty,
-            "cost": (
-                parse_cents(r["unit_cost"], "unit_cost") if r.get("unit_cost") is not None else None
-            ),
-            "gift": bool(r.get("is_free_gift", False)),
-            "gp": r.get("gift_promo_id"),
-            "exp": r.get("batch_expiry_date") or None,
-            "sln": r.get("line_no"),
-            "lkk": r.get("line_key_kind") or "explicit",
-        },
+        _SALES_LINE_INSERT_STMT,
+        _sales_order_line_params(tenant, order_id, product_id, r),
     )
     if mark_header_corrected:
         session.execute(
@@ -1631,6 +1670,7 @@ def _map_to_std(
         order_ids[dn] = oid
         order_dates[dn] = str(r["business_date"])[:10]
 
+    pending_sol_batch: list[dict[str, Any]] = []
     for idx, r in enumerate(_assign_ordinal_if_missing(pkg.tables.get("sales_order_lines", []))):
         dn = str(r["doc_no"])
         if dn in quarantined_orders:
@@ -1799,11 +1839,17 @@ def _map_to_std(
                 summary=summary,
             )
             continue
-        _insert_sales_order_line(session, t, oid_opt, pid, r)
+        pending_sol_batch.append(_sales_order_line_params(t, oid_opt, pid, r))
+        if len(pending_sol_batch) >= _BULK_CHUNK_SIZE:
+            session.execute(_SALES_LINE_INSERT_STMT, pending_sol_batch)
+            pending_sol_batch.clear()
         if dn in repaired_orders:
             repaired_orders[dn]["lines"].append(
                 {"line_no": r.get("line_no"), "sku": resolved_sku, "base_qty": str(r["base_qty"])}
             )
+    if pending_sol_batch:
+        session.execute(_SALES_LINE_INSERT_STMT, pending_sol_batch)
+        pending_sol_batch.clear()
     _record_header_repair(
         session,
         t,

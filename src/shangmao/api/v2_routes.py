@@ -924,8 +924,9 @@ def build_v2_router(
         )
         matching_sorted = sorted(matching, key=_safety_alert_sort_key)
         matching_count = len(matching_sorted)
-        truncated = limit is not None and matching_count > limit
-        sliced = matching_sorted[:limit] if limit is not None else matching_sorted
+        effective_limit = limit if limit is not None else 2000
+        truncated = matching_count > effective_limit
+        sliced = matching_sorted[:effective_limit]
         return {
             "as_of_date": report.as_of_date.isoformat(),
             "alerts": _json_safe(sliced),
@@ -975,9 +976,10 @@ def build_v2_router(
             else list(report.todo_ranked)
         )
         matching_count = len(ranked_objs)
-        truncated = limit is not None and matching_count > limit
-        if limit is not None:
-            ranked_objs = ranked_objs[:limit]
+        effective_limit = limit if limit is not None else 2000
+        truncated = matching_count > effective_limit
+        if truncated or limit is not None:
+            ranked_objs = ranked_objs[:effective_limit]
             finding_objs = ranked_objs
         elif norm_check is not None:
             finding_objs = [f for f in report.findings if f.check_id == norm_check]

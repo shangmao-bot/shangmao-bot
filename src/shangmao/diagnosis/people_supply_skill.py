@@ -947,22 +947,31 @@ def diagnose_people_supply_from_db(
             val = session.execute(
                 text(
                     """
-                    SELECT COUNT(DISTINCT v.canonical_key)
-                    FROM std_sales_orders o
-                    JOIN std_assignments a
-                      ON a.tenant_id = o.tenant_id
-                     AND a.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
-                     AND a.rep_user_id = :rep
-                     AND a.valid_from <= o.business_date
-                     AND (a.valid_to IS NULL OR a.valid_to >= o.business_date)
-                    JOIN v_canonical_customers v
-                      ON v.tenant_id = o.tenant_id
-                     AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
-                    WHERE o.tenant_id = :t
-                      AND o.order_status = 'confirmed'
-                      AND NOT o.is_reversal
-                      AND v.canonical_key != :ck
-                      AND o.business_date >= :d0 AND o.business_date < :d1
+                    WITH rep_stores AS MATERIALIZED (
+                        SELECT a.customer_id, a.valid_from, a.valid_to, v.canonical_key
+                        FROM std_assignments a
+                        JOIN v_canonical_customers v
+                          ON v.tenant_id = a.tenant_id
+                         AND v.customer_id = a.customer_id
+                        WHERE a.tenant_id = :t
+                          AND a.rep_user_id = :rep
+                          AND v.canonical_key != :ck
+                    ),
+                    period_orders AS MATERIALIZED (
+                        SELECT COALESCE(o.delivery_store_id, o.billing_customer_id) AS store_id,
+                               o.business_date
+                        FROM std_sales_orders o
+                        WHERE o.tenant_id = :t
+                          AND o.order_status = 'confirmed'
+                          AND NOT o.is_reversal
+                          AND o.business_date >= :d0 AND o.business_date < :d1
+                    )
+                    SELECT COUNT(DISTINCT rs.canonical_key)
+                    FROM period_orders po
+                    JOIN rep_stores rs
+                      ON rs.customer_id = po.store_id
+                     AND rs.valid_from <= po.business_date
+                     AND (rs.valid_to IS NULL OR rs.valid_to >= po.business_date)
                     """
                 ),
                 {"t": tenant_id, "rep": current_rep, "ck": ck, "d0": d0, "d1": d1_excl},
