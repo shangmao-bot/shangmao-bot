@@ -54,7 +54,7 @@ from shangmao.api.cockpit_auth import (
 from shangmao.api.legal import inject_agpl_footer
 from shangmao.config import config_directory
 from shangmao.db.engine import app_engine
-from shangmao.db.session import rls_session
+from shangmao.db.session import http_readonly_rls_session, rls_session
 from shangmao.diagnosis import (
     BusinessPosture,
     approve_learning_proposal_db,
@@ -102,12 +102,25 @@ from shangmao.finance.v2_wave1 import (
 )
 from shangmao.im.v2_commands import ACK_TARGET_STATUS, IGNORE_TARGET_STATUS
 from shangmao.inventory.expiry_clearance_estimator import evaluate_expiry_clearance
+from shangmao.knowledge.judgment_kb import (
+    AUTHORITY_LABELS,
+    BOSS_WRITE_ROLES,
+    DOMAIN_LABELS,
+    REVISION_READ_ROLES,
+    VISIBILITY_LABELS,
+    archive_judgment_rule,
+    list_judgment_revisions,
+    list_judgment_rules,
+    rollback_judgment_rule,
+    upsert_judgment_rule,
+)
 from shangmao.reconcile.master_dirty_checks import MASTER_DIRTY_CHECKS, scan_master_dirty_db
 from shangmao.reconcile.safety_floor import (
     SAFETY_FLOOR_INVARIANTS,
     SafetyFloorAlert,
     evaluate_safety_floor,
 )
+from shangmao.roles.ontology import list_visible_role_ontologies
 from shangmao.sandbox_whatif.engine import WhatIfLevers, run_historical_whatif_sandbox
 from shangmao.sandbox_whatif.guard import SANDBOX_ALLOWED_ROLES
 from shangmao.semantic.gross_margin_waterfall import (
@@ -145,6 +158,129 @@ _VALID_EXPIRY_TIERS: frozenset[str] = frozenset(
     {"expired", "ratio_breach", "tier_30d", "tier_45d", "tier_60d"}
 )
 _ALERT_SEVERITY_RANK: dict[str, int] = {"critical": 0, "high": 1, "warning": 2, "medium": 2}
+
+
+class JudgmentRuleUpsertRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    rule_code: str = Field(min_length=2, max_length=64)
+    domain: Literal[
+        "strategic_posture",
+        "product_role",
+        "customer_tier_credit",
+        "boss_redline",
+        "seasonal_rhythm",
+    ]
+    title: str = Field(min_length=2, max_length=120)
+    rule_statement: str = Field(min_length=6, max_length=800)
+    visibility_tier: Literal["public", "staff", "scm_cost", "fin_cost"] = "staff"
+    allowed_roles: list[str] | None = None
+    authority_level: Literal[
+        "safety_floor",
+        "company_rule",
+        "verified_pattern",
+        "industry_framing",
+    ] = "company_rule"
+    scope_type: Literal[
+        "company", "category", "brand", "sku", "customer", "channel", "route"
+    ] = "company"
+    scope_value: str = Field(default="*", min_length=1, max_length=120)
+    target_intents: list[str] = Field(default_factory=list)
+    params: dict[str, Any] = Field(default_factory=dict)
+    counter_example: str = Field(default="", max_length=400)
+    source_origin: Literal[
+        "boss_manual",
+        "onboarding_interview",
+        "flywheel_promoted",
+        "meeting_decision",
+        "licensed_industry_law",
+    ] = "boss_manual"
+    source_ref: str = Field(default="", max_length=200)
+    status: Literal["draft", "active", "archived"] = "active"
+    valid_from: date | None = None
+    valid_to: date | None = None
+    review_by_date: date | None = None
+    reason: str = Field(default="", max_length=300)
+
+
+class JudgmentRuleArchiveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(default="", max_length=300)
+
+
+class JudgmentRuleRollbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_version: int = Field(ge=1)
+    reason: str = Field(default="", max_length=300)
+
+
+class OntologyExceptionUpsertRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    process_code: str = Field(min_length=2, max_length=80)
+    scope_type: Literal["company", "customer", "warehouse", "category", "sku", "route", "rep"]
+    scope_value: str = Field(min_length=1, max_length=160)
+    reason: str = Field(default="", max_length=400)
+    valid_from: date | None = None
+    review_by_date: date | None = None
+    preview_token: str | None = Field(default=None, max_length=128)
+
+
+class OntologyGrantRepScopeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    customer_id: int = Field(gt=0)
+    rep_user_id: str = Field(min_length=1, max_length=120)
+    product_line_id: str = Field(default="ALL", min_length=1, max_length=64)
+    valid_from: date | None = None
+    reason: str = Field(default="三本体卡3确认归属划转", max_length=300)
+    preview_token: str | None = Field(default=None, max_length=128)
+
+
+class OntologyRevokeRepScopeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    grant_event_id: str | None = Field(default=None, max_length=128)
+    customer_id: int | None = Field(default=None, gt=0)
+    rep_user_id: str | None = Field(default=None, max_length=120)
+    product_line_id: str = Field(default="ALL", min_length=1, max_length=64)
+    valid_to: date | None = None
+    reason: str = Field(default="管理员撤销临时门店视野授权", max_length=300)
+
+
+class OntologyRevokeExceptionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(default="老板撤销流程特例白名单", max_length=300)
+
+
+class OntologyRejectCandidateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    fingerprint: str | None = Field(default=None, max_length=128)
+    link_type: Literal["OWNERSHIP_DRIFT", "DUPLICATE_CUSTOMER"] = "OWNERSHIP_DRIFT"
+    from_natural_key: str = Field(min_length=1, max_length=200)
+    to_natural_key: str = Field(min_length=1, max_length=200)
+    reason: str = Field(default="属临时帮忙或无需处理", min_length=2, max_length=300)
+
+
+class OntologyRepAliasUpsertRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    raw_ref: str = Field(min_length=1, max_length=120)
+    canonical_rep_user_id: str = Field(min_length=1, max_length=120)
+    reason: str = Field(default="三本体卡1员工编码/别名归一", max_length=300)
+    preview_token: str | None = Field(default=None, max_length=128)
+
+
+class OntologyActionPreviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action_type: Literal["GRANT_REP_SCOPE", "UPSERT_PROCESS_EXCEPTION", "UPSERT_REP_ALIAS"]
+    payload: dict[str, Any]
+    as_of_date: date | None = None
 
 
 def _safety_alert_sort_key(alert: SafetyFloorAlert) -> tuple[int, int, int, str, str]:
@@ -786,10 +922,12 @@ def build_v2_router(
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         require_roles(viewer, FINANCE_ROLES, label="L1 毛利瀑布")
         try:
-            with rls_session(
-                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            with http_readonly_rls_session(
+                viewer.tenant_id,
+                viewer.user_id,
+                viewer.role,
+                engine=app_engine(),
             ) as session:
-                session.execute(text("SELECT set_config('transaction_read_only', 'on', true)"))
                 runtime = _load_runtime(config_root, viewer.tenant_id)
                 dimension = split_dimension or (
                     runtime.waterfall_split_dimension
@@ -830,8 +968,11 @@ def build_v2_router(
         if not _MONTH_RE.fullmatch(period):
             raise HTTPException(422, "period 必须为严格 YYYY-MM 格式（如 2026-06）")
         try:
-            with rls_session(
-                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            with http_readonly_rls_session(
+                viewer.tenant_id,
+                viewer.user_id,
+                viewer.role,
+                engine=app_engine(),
             ) as session:
                 _lock_readonly_tx(session)
                 voucher_report = audit_voucher_conservation(
@@ -865,8 +1006,11 @@ def build_v2_router(
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         require_roles(viewer, FINANCE_ROLES, label="Wave 1 业财核验")
         try:
-            with rls_session(
-                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            with http_readonly_rls_session(
+                viewer.tenant_id,
+                viewer.user_id,
+                viewer.role,
+                engine=app_engine(),
             ) as session:
                 _lock_readonly_tx(session)
                 report = evaluate_self_funded_campaign_roi(
@@ -901,8 +1045,11 @@ def build_v2_router(
                 f"invariant_id 不在资金安全带 6 项白名单内：{norm_inv!r}",
             )
         try:
-            with rls_session(
-                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            with http_readonly_rls_session(
+                viewer.tenant_id,
+                viewer.user_id,
+                viewer.role,
+                engine=app_engine(),
             ) as session:
                 _lock_readonly_tx(session)
                 raw_report = evaluate_safety_floor(
@@ -959,8 +1106,11 @@ def build_v2_router(
                 f"check_id 不在主数据 8 类白名单内：{norm_check!r}",
             )
         try:
-            with rls_session(
-                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            with http_readonly_rls_session(
+                viewer.tenant_id,
+                viewer.user_id,
+                viewer.role,
+                engine=app_engine(),
             ) as session:
                 _lock_readonly_tx(session)
                 report = scan_master_dirty_db(
@@ -1040,8 +1190,11 @@ def build_v2_router(
         if norm_tier is not None and norm_tier not in _VALID_EXPIRY_TIERS:
             raise HTTPException(422, f"tier 不在允许枚举 {sorted(_VALID_EXPIRY_TIERS)} 内")
         try:
-            with rls_session(
-                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            with http_readonly_rls_session(
+                viewer.tenant_id,
+                viewer.user_id,
+                viewer.role,
+                engine=app_engine(),
             ) as session:
                 _lock_readonly_tx(session)
                 runtime = _load_runtime(config_root, viewer.tenant_id)
@@ -1090,8 +1243,11 @@ def build_v2_router(
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from None
         try:
-            with rls_session(
-                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            with http_readonly_rls_session(
+                viewer.tenant_id,
+                viewer.user_id,
+                viewer.role,
+                engine=app_engine(),
             ) as session:
                 _lock_readonly_tx(session)
                 runtime = _load_runtime(config_root, viewer.tenant_id)
@@ -1122,8 +1278,11 @@ def build_v2_router(
         _require_v2_readonly_post(request, viewer, FINANCE_ROLES, label="品牌返利坎级三本账")
         eff_day = body.as_of_date or _today_shanghai()
         try:
-            with rls_session(
-                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            with http_readonly_rls_session(
+                viewer.tenant_id,
+                viewer.user_id,
+                viewer.role,
+                engine=app_engine(),
             ) as session:
                 _lock_readonly_tx(session)
                 runtime = _load_runtime(config_root, viewer.tenant_id)
@@ -1195,8 +1354,11 @@ def build_v2_router(
                 commission_delta_bps=body.commission_delta_bps,
                 volume_grid_bps=body.volume_grid_bps,
             )
-            with rls_session(
-                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            with http_readonly_rls_session(
+                viewer.tenant_id,
+                viewer.user_id,
+                viewer.role,
+                engine=app_engine(),
             ) as session:
                 _lock_readonly_tx(session)
                 runtime = _load_runtime(config_root, viewer.tenant_id)
@@ -1229,8 +1391,11 @@ def build_v2_router(
         if not _MONTH_RE.fullmatch(period):
             raise HTTPException(422, "period 必须为严格 YYYY-MM 格式")
         try:
-            with rls_session(
-                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            with http_readonly_rls_session(
+                viewer.tenant_id,
+                viewer.user_id,
+                viewer.role,
+                engine=app_engine(),
             ) as session:
                 _lock_readonly_tx(session)
                 report = evaluate_shadow_run_acceptance_db(
@@ -1335,12 +1500,11 @@ def build_v2_router(
             else None
         )
         try:
-            with rls_session(
+            with http_readonly_rls_session(
                 viewer.tenant_id,
                 viewer.user_id,
                 viewer.role,
                 engine=app_engine(),
-                read_only=True,
             ) as session:
                 _lock_readonly_tx(session)
                 report = diagnose_case_from_db(
@@ -1389,12 +1553,11 @@ def build_v2_router(
         )
         _require_v2_readonly_post(request, viewer, allowed_roles, label="ERP原生增长机制只读诊断")
         try:
-            with rls_session(
+            with http_readonly_rls_session(
                 viewer.tenant_id,
                 viewer.user_id,
                 viewer.role,
                 engine=app_engine(),
-                read_only=True,
             ) as session:
                 _lock_readonly_tx(session)
                 if body.skill_id == "sellable_not_sold_whitespace":
@@ -1500,12 +1663,11 @@ def build_v2_router(
         )
         aod = body.as_of_date or _today_shanghai()
         try:
-            with rls_session(
+            with http_readonly_rls_session(
                 viewer.tenant_id,
                 viewer.user_id,
                 viewer.role,
                 engine=app_engine(),
-                read_only=True,
             ) as session:
                 _lock_readonly_tx(session)
                 result = run_meta_thinking_diagnosis_from_db(
@@ -1575,12 +1737,13 @@ def build_v2_router(
             )
             if cost_ratio < Decimal("0") or cost_ratio > Decimal("1"):
                 raise ValueError("max_missing_cost_ratio 必须在 [0, 1] 之间")
-            with rls_session(
+            with http_readonly_rls_session(
                 viewer.tenant_id,
                 viewer.user_id,
                 viewer.role,
                 engine=app_engine(),
-                read_only=True,
+                statement_timeout_ms=30_000,
+                idle_in_transaction_timeout_ms=90_000,
             ) as session:
                 _lock_readonly_tx(session)
                 report = run_erp_rolling_backtest_db(
@@ -1687,12 +1850,11 @@ def build_v2_router(
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         require_roles(viewer, FLYWHEEL_STAFF_ROLES, label="查看老板每周进化签认卡")
         try:
-            with rls_session(
+            with http_readonly_rls_session(
                 viewer.tenant_id,
                 viewer.user_id,
                 viewer.role,
                 engine=app_engine(),
-                read_only=True,
             ) as session:
                 _lock_readonly_tx(session)
                 return build_boss_evolution_card_db(
@@ -1785,12 +1947,11 @@ def build_v2_router(
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         require_roles(viewer, BOSS_APPROVAL_ROLES, label="导出脱敏知识库回流同步包")
         try:
-            with rls_session(
+            with http_readonly_rls_session(
                 viewer.tenant_id,
                 viewer.user_id,
                 viewer.role,
                 engine=app_engine(),
-                read_only=True,
             ) as session:
                 _lock_readonly_tx(session)
                 return export_desensitized_kb_sync_pack_db(
@@ -1798,5 +1959,489 @@ def build_v2_router(
                 )
         except (PermissionError, ValueError, LookupError) as exc:
             _raise_http(exc)
+
+    # ── 角色本体与公司价值判断知识库（Option A）─────────────────────────────
+    @router.get("/api/v2/roles/ontologies")
+    def api_list_role_ontologies(
+        request: Request,
+        response: Response,
+        credentials: LocalCredentials,
+        primary_only: bool = False,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, ALL_ROLES, label="查看角色本体定义")
+        ontologies = list_visible_role_ontologies(viewer.role, primary_only=primary_only)
+        response.headers["Cache-Control"] = "no-store"
+        return {
+            "viewer_role": viewer.role,
+            "is_demo": viewer.is_demo,
+            "can_switch_lens": viewer.role in BOSS_WRITE_ROLES or viewer.is_demo,
+            "can_manage_judgment_kb": (viewer.role in BOSS_WRITE_ROLES) and not viewer.is_demo,
+            "roles": [ont.to_dict() for ont in ontologies],
+        }
+
+    @router.get("/api/v2/judgment-kb/rules")
+    def api_list_judgment_rules(
+        request: Request,
+        response: Response,
+        credentials: LocalCredentials,
+        domain: str | None = None,
+        include_inactive: bool = False,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, ALL_ROLES, label="查看公司价值判断知识库")
+        try:
+            with http_readonly_rls_session(
+                viewer.tenant_id,
+                viewer.user_id,
+                viewer.role,
+                engine=app_engine(),
+            ) as session:
+                _lock_readonly_tx(session)
+                rules = list_judgment_rules(
+                    session,
+                    viewer.tenant_id,
+                    viewer.role,
+                    domain=domain,
+                    include_inactive=include_inactive,
+                    limit=80,
+                )
+        except (PermissionError, ValueError, LookupError) as exc:
+            _raise_http(exc)
+        response.headers["Cache-Control"] = "no-store"
+        return {
+            "viewer_role": viewer.role,
+            "is_demo": viewer.is_demo,
+            "can_write": (viewer.role in BOSS_WRITE_ROLES) and not viewer.is_demo,
+            "domains": DOMAIN_LABELS,
+            "visibility_tiers": VISIBILITY_LABELS,
+            "authority_levels": AUTHORITY_LABELS,
+            "rules": [r.to_dict() for r in rules],
+        }
+
+    @router.post("/api/v2/judgment-kb/rules")
+    def api_upsert_judgment_rule(
+        request: Request,
+        response: Response,
+        credentials: LocalCredentials,
+        body: JudgmentRuleUpsertRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        _require_v2_action_write(request, viewer, BOSS_WRITE_ROLES)
+        try:
+            with rls_session(
+                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            ) as session:
+                saved = upsert_judgment_rule(
+                    session,
+                    viewer.tenant_id,
+                    actor_user_id=viewer.user_id,
+                    actor_role=viewer.role,
+                    rule_code=body.rule_code,
+                    domain=body.domain,
+                    title=body.title,
+                    rule_statement=body.rule_statement,
+                    visibility_tier=body.visibility_tier,
+                    allowed_roles=body.allowed_roles,
+                    authority_level=body.authority_level,
+                    scope_type=body.scope_type,
+                    scope_value=body.scope_value,
+                    target_intents=body.target_intents,
+                    params=body.params,
+                    counter_example=body.counter_example,
+                    source_origin=body.source_origin,
+                    source_ref=body.source_ref,
+                    status=body.status,
+                    valid_from=body.valid_from,
+                    valid_to=body.valid_to,
+                    review_by_date=body.review_by_date,
+                    reason=body.reason,
+                )
+        except (PermissionError, ValueError, LookupError, IntegrityError) as exc:
+            _raise_http(exc)
+        response.headers["Cache-Control"] = "no-store"
+        return {"rule": saved.to_dict()}
+
+    @router.post("/api/v2/judgment-kb/rules/{rule_code}/archive")
+    def api_archive_judgment_rule(
+        rule_code: str,
+        request: Request,
+        response: Response,
+        credentials: LocalCredentials,
+        body: JudgmentRuleArchiveRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        _require_v2_action_write(request, viewer, BOSS_WRITE_ROLES)
+        try:
+            with rls_session(
+                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            ) as session:
+                saved = archive_judgment_rule(
+                    session,
+                    viewer.tenant_id,
+                    rule_code,
+                    actor_user_id=viewer.user_id,
+                    actor_role=viewer.role,
+                    reason=body.reason,
+                )
+        except (PermissionError, ValueError, LookupError, IntegrityError) as exc:
+            _raise_http(exc)
+        response.headers["Cache-Control"] = "no-store"
+        return {"rule": saved.to_dict()}
+
+    @router.get("/api/v2/judgment-kb/rules/{rule_code}/revisions")
+    def api_list_judgment_revisions(
+        rule_code: str,
+        request: Request,
+        response: Response,
+        credentials: LocalCredentials,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, REVISION_READ_ROLES, label="查看公司判断规则修订历史")
+        try:
+            with http_readonly_rls_session(
+                viewer.tenant_id,
+                viewer.user_id,
+                viewer.role,
+                engine=app_engine(),
+            ) as session:
+                _lock_readonly_tx(session)
+                revs = list_judgment_revisions(
+                    session, viewer.tenant_id, rule_code, viewer.role
+                )
+        except (PermissionError, ValueError, LookupError) as exc:
+            _raise_http(exc)
+        response.headers["Cache-Control"] = "no-store"
+        return {"rule_code": rule_code.strip().upper(), "revisions": [r.to_dict() for r in revs]}
+
+    @router.post("/api/v2/judgment-kb/rules/{rule_code}/rollback")
+    def api_rollback_judgment_rule(
+        rule_code: str,
+        request: Request,
+        response: Response,
+        credentials: LocalCredentials,
+        body: JudgmentRuleRollbackRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        _require_v2_action_write(request, viewer, BOSS_WRITE_ROLES)
+        try:
+            with rls_session(
+                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            ) as session:
+                saved = rollback_judgment_rule(
+                    session,
+                    viewer.tenant_id,
+                    rule_code,
+                    target_version=body.target_version,
+                    actor_user_id=viewer.user_id,
+                    actor_role=viewer.role,
+                    reason=body.reason,
+                )
+        except (PermissionError, ValueError, LookupError, IntegrityError) as exc:
+            _raise_http(exc)
+        response.headers["Cache-Control"] = "no-store"
+        return {"rule": saved.to_dict()}
+
+    # ── 三本体 L1 首日三张确认卡与单轨事件确认闭环（零新建重型独立后台）─────────
+    _ONT_OPS_WRITE_ROLES = frozenset({"boss", "admin", "ops"})
+
+    @router.get("/api/v2/ontology/l1-cards")
+    def api_ontology_l1_cards(
+        request: Request,
+        response: Response,
+        credentials: LocalCredentials,
+        as_of_date: date | None = None,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        from shangmao.ontology.discovery_probes import build_l1_onboarding_cards
+
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, STAFF_ROLE_SET, label="查看组织与流程三本体首日确认卡")
+        try:
+            with http_readonly_rls_session(
+                viewer.tenant_id,
+                viewer.user_id,
+                viewer.role,
+                engine=app_engine(),
+            ) as session:
+                _lock_readonly_tx(session)
+                payload = build_l1_onboarding_cards(
+                    session,
+                    viewer.tenant_id,
+                    viewer_role=viewer.role,
+                    as_of_date=as_of_date,
+                )
+        except (PermissionError, ValueError, LookupError) as exc:
+            _raise_http(exc)
+        response.headers["Cache-Control"] = "no-store"
+        payload["viewer_role"] = viewer.role
+        payload["is_demo"] = viewer.is_demo
+        payload["can_write_exceptions"] = (viewer.role in BOSS_WRITE_ROLES) and not viewer.is_demo
+        payload["can_write_org"] = (viewer.role in _ONT_OPS_WRITE_ROLES) and not viewer.is_demo
+        return payload
+
+    @router.post("/api/v2/ontology/actions/preview")
+    def api_ontology_action_preview(
+        request: Request,
+        response: Response,
+        credentials: LocalCredentials,
+        body: OntologyActionPreviewRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        from shangmao.ontology.action_registry import preview_ontology_action
+
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        _require_v2_readonly_post(
+            request, viewer, STAFF_ROLE_SET, label="三本体写动作影响面只读干跑预演"
+        )
+        try:
+            with http_readonly_rls_session(
+                viewer.tenant_id,
+                viewer.user_id,
+                viewer.role,
+                engine=app_engine(),
+            ) as session:
+                _lock_readonly_tx(session)
+                preview = preview_ontology_action(
+                    session,
+                    viewer,
+                    body.action_type,
+                    body.payload,
+                    as_of_date=body.as_of_date or _today_shanghai(),
+                )
+        except (PermissionError, ValueError, LookupError, KeyError) as exc:
+            _raise_http(exc)
+        response.headers["Cache-Control"] = "no-store"
+        return preview.to_dict()
+
+    @router.post("/api/v2/ontology/exceptions")
+    def api_ontology_upsert_exception(
+        request: Request,
+        response: Response,
+        credentials: LocalCredentials,
+        body: OntologyExceptionUpsertRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        from shangmao.ontology.action_registry import PreviewStaleError, execute_ontology_action
+
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        _require_v2_action_write(request, viewer, BOSS_WRITE_ROLES)
+        today_d = _today_shanghai()
+        if body.valid_from and body.review_by_date and body.review_by_date < body.valid_from:
+            raise HTTPException(status_code=422, detail="复核日期 review_by_date 不得早于生效日期")
+        try:
+            with rls_session(
+                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            ) as session:
+                stored, extra = execute_ontology_action(
+                    session,
+                    viewer,
+                    "UPSERT_PROCESS_EXCEPTION",
+                    body.model_dump(mode="json", exclude={"preview_token"}),
+                    as_of_date=today_d,
+                    preview_token=body.preview_token,
+                )
+        except PreviewStaleError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (PermissionError, ValueError, LookupError, IntegrityError) as exc:
+            _raise_http(exc)
+        response.headers["Cache-Control"] = "no-store"
+        return {
+            "event_id": stored.event.event_id,
+            "seq": stored.seq,
+            **extra,
+        }
+
+    @router.post("/api/v2/ontology/exceptions/{exception_id}/revoke")
+    def api_ontology_revoke_exception(
+        exception_id: str,
+        request: Request,
+        response: Response,
+        credentials: LocalCredentials,
+        body: OntologyRevokeExceptionRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        from shangmao.ontology.action_registry import revoke_process_exception
+
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        _require_v2_action_write(request, viewer, BOSS_WRITE_ROLES)
+        try:
+            with rls_session(
+                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            ) as session:
+                stored = revoke_process_exception(
+                    session, viewer, exception_id, reason=body.reason
+                )
+        except (PermissionError, ValueError, LookupError, IntegrityError) as exc:
+            _raise_http(exc)
+        response.headers["Cache-Control"] = "no-store"
+        return {
+            "event_id": stored.event.event_id,
+            "seq": stored.seq,
+            "exception_id": exception_id,
+            "status": "revoked",
+        }
+
+    @router.post("/api/v2/ontology/rep-scope/grant")
+    def api_ontology_grant_rep_scope(
+        request: Request,
+        response: Response,
+        credentials: LocalCredentials,
+        body: OntologyGrantRepScopeRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        from shangmao.ontology.action_registry import PreviewStaleError, execute_ontology_action
+
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        _require_v2_action_write(request, viewer, _ONT_OPS_WRITE_ROLES)
+        try:
+            with rls_session(
+                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            ) as session:
+                stored, extra = execute_ontology_action(
+                    session,
+                    viewer,
+                    "GRANT_REP_SCOPE",
+                    body.model_dump(mode="json", exclude={"preview_token"}),
+                    as_of_date=_today_shanghai(),
+                    preview_token=body.preview_token,
+                )
+        except PreviewStaleError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (PermissionError, ValueError, LookupError, IntegrityError) as exc:
+            _raise_http(exc)
+        response.headers["Cache-Control"] = "no-store"
+        return {
+            "event_id": stored.event.event_id,
+            "seq": stored.seq,
+            **extra,
+        }
+
+    @router.post("/api/v2/ontology/rep-scope/revoke")
+    def api_ontology_revoke_rep_scope(
+        request: Request,
+        response: Response,
+        credentials: LocalCredentials,
+        body: OntologyRevokeRepScopeRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        from shangmao.ontology.action_registry import revoke_rep_scope
+
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        _require_v2_action_write(request, viewer, _ONT_OPS_WRITE_ROLES)
+        try:
+            with rls_session(
+                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            ) as session:
+                stored = revoke_rep_scope(
+                    session,
+                    viewer,
+                    grant_event_id=body.grant_event_id,
+                    customer_id=body.customer_id,
+                    rep_user_id=body.rep_user_id,
+                    product_line_id=body.product_line_id,
+                    valid_to=body.valid_to,
+                    reason=body.reason,
+                )
+        except (PermissionError, ValueError, LookupError, IntegrityError) as exc:
+            _raise_http(exc)
+        response.headers["Cache-Control"] = "no-store"
+        return {
+            "event_id": stored.event.event_id,
+            "seq": stored.seq,
+            "revoked": True,
+        }
+
+    @router.post("/api/v2/ontology/candidates/reject")
+    def api_ontology_reject_candidate(
+        request: Request,
+        response: Response,
+        credentials: LocalCredentials,
+        body: OntologyRejectCandidateRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        from datetime import datetime, timezone
+
+        from shangmao.ontology.discovery_probes import ownership_drift_fingerprint
+        from shangmao.ontology.event_log import OntologyEvent
+        from shangmao.ontology.event_store import append_and_apply_event
+
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        # 永久静音归属漂移告警仅允许老板/管理员拍板，且由服务端重算指纹防客户端伪造
+        _require_v2_action_write(request, viewer, BOSS_WRITE_ROLES)
+        from_nk = body.from_natural_key.strip()
+        to_nk = body.to_natural_key.strip()
+        if body.link_type == "OWNERSHIP_DRIFT":
+            rep_id = to_nk[4:] if to_nk.startswith("rep:") else to_nk
+            fp = ownership_drift_fingerprint(from_nk, rep_id)
+        else:
+            fp = str(body.fingerprint or "").strip()
+            if len(fp) < 16:
+                raise HTTPException(status_code=422, detail="缺少合法候选指纹 fingerprint")
+        ev = OntologyEvent(
+            tenant_id=viewer.tenant_id,
+            event_type="REJECT_CANDIDATE",
+            occurred_at=datetime.now(timezone.utc).isoformat(),
+            actor=viewer.user_id,
+            evidence_ref=f"v2_reject:{viewer.role}",
+            payload={
+                "fingerprint": fp,
+                "link_type": body.link_type,
+                "from_natural_key": from_nk,
+                "to_natural_key": to_nk,
+                "reason": body.reason.strip(),
+            },
+        )
+        try:
+            with rls_session(
+                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            ) as session:
+                stored = append_and_apply_event(session, ev)
+        except (PermissionError, ValueError, LookupError, IntegrityError) as exc:
+            _raise_http(exc)
+        response.headers["Cache-Control"] = "no-store"
+        return {
+            "event_id": stored.event.event_id,
+            "seq": stored.seq,
+            "fingerprint": fp,
+            "rejected": True,
+        }
+
+    @router.post("/api/v2/ontology/rep-aliases")
+    def api_ontology_upsert_rep_alias(
+        request: Request,
+        response: Response,
+        credentials: LocalCredentials,
+        body: OntologyRepAliasUpsertRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        from shangmao.ontology.action_registry import PreviewStaleError, execute_ontology_action
+
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        _require_v2_action_write(request, viewer, _ONT_OPS_WRITE_ROLES)
+        try:
+            with rls_session(
+                viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+            ) as session:
+                stored, extra = execute_ontology_action(
+                    session,
+                    viewer,
+                    "UPSERT_REP_ALIAS",
+                    body.model_dump(mode="json", exclude={"preview_token"}),
+                    as_of_date=_today_shanghai(),
+                    preview_token=body.preview_token,
+                )
+        except PreviewStaleError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (PermissionError, ValueError, LookupError, IntegrityError) as exc:
+            _raise_http(exc)
+        response.headers["Cache-Control"] = "no-store"
+        return {"event_id": stored.event.event_id, "seq": stored.seq, **extra}
 
     return router

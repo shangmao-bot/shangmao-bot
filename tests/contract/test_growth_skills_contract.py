@@ -104,36 +104,43 @@ def _seed_growth_tenant(seed: Any) -> dict[str, str]:
                             "customer_name": "东区空白活跃店",
                             "rep_user_id": "rep-1",
                             "valid_from": "2026-01-01",
+                            "assignment_source": "erp_master",
                         },
                         {
                             "customer_name": "西区欠款停购店",
                             "rep_user_id": "rep-1",
                             "valid_from": "2026-01-01",
+                            "assignment_source": "erp_master",
                         },
                         {
                             "customer_name": "西区退货停购店",
                             "rep_user_id": "rep-1",
                             "valid_from": "2026-01-01",
+                            "assignment_source": "erp_master",
                         },
                         {
                             "customer_name": "东区标杆一店",
                             "rep_user_id": "rep-2",
                             "valid_from": "2026-01-01",
+                            "assignment_source": "erp_master",
                         },
                         {
                             "customer_name": "东区标杆二店",
                             "rep_user_id": "rep-2",
                             "valid_from": "2026-01-01",
+                            "assignment_source": "erp_master",
                         },
                         {
                             "customer_name": "东区标杆三店",
                             "rep_user_id": "rep-2",
                             "valid_from": "2026-01-01",
+                            "assignment_source": "erp_master",
                         },
                         {
                             "customer_name": "北区赊销放量店",
                             "rep_user_id": "rep-2",
                             "valid_from": "2026-01-01",
+                            "assignment_source": "erp_master",
                         },
                     ],
                     "products": [

@@ -32,6 +32,7 @@ class EgressContext(str, Enum):
     LLM = "llm"
     WECOM_GROUP = "wecom_group"
     WECOM_PRIVATE = "wecom_private"
+    REMOTE_BRAIN = "remote_brain"
 
 
 _CAMEL_1 = re.compile(r"([A-Z]+)([A-Z][a-z])")
@@ -151,10 +152,61 @@ _LLM_EXTRA_PII_FIELDS: frozenset[str] = frozenset(
     }
 )
 
+# 远端云端大脑出口额外硬禁集合（坐标/原始 POI/实名/单号/手机/金额分一律绝不出网）
+REMOTE_BRAIN_EXTRA_DENY: frozenset[str] = frozenset(
+    {
+        "lat",
+        "lng",
+        "lon",
+        "latitude",
+        "longitude",
+        "location",
+        "gcj02",
+        "wgs84",
+        "poi_id",
+        "poi_name",
+        "amap_poi_id",
+        "amap_key",
+        "province",
+        "city",
+        "district",
+        "street",
+        "township",
+        "adcode",
+        "phone",
+        "mobile",
+        "telephone",
+        "product_name",
+        "sku_name",
+        "brand_name",
+        "salesman_name",
+        "rep_name",
+        "sales_rep_name",
+        "order_no",
+        "doc_no",
+        "invoice_no",
+        "voucher_no",
+        "net_sales_cents",
+        "sales_amount_cents",
+        "ar_balance_cents",
+    }
+)
+
 # 平台不可出网的完整归一集合（用于 LLM 与群聊兜底）
 _PLATFORM_FORBIDDEN_NORM: frozenset[str] = frozenset(
     normalize_key(k)
     for k in (PLATFORM_IMMUTABLE_LLM_DENY | set(PLATFORM_DERIVED_COST_KEYS) | PLATFORM_PII_KEYS)
+)
+_REMOTE_BRAIN_FORBIDDEN_NORM: frozenset[str] = frozenset(
+    normalize_key(k)
+    for k in (
+        PLATFORM_IMMUTABLE_LLM_DENY
+        | set(PLATFORM_DERIVED_COST_KEYS)
+        | PLATFORM_PII_KEYS
+        | _STORE_NAME_FIELDS
+        | _LLM_EXTRA_PII_FIELDS
+        | REMOTE_BRAIN_EXTRA_DENY
+    )
 )
 
 _PHONE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
@@ -387,6 +439,7 @@ def merge_egress_policy_union(
         extra_set = _validate_field_collection(extra, ctx) if extra is not None else frozenset()
         merged[ctx] = frozenset(base.deny_fields.get(ctx, frozenset())) | extra_set
     merged[EgressContext.LLM] |= PLATFORM_IMMUTABLE_LLM_DENY
+    merged[EgressContext.REMOTE_BRAIN] |= PLATFORM_IMMUTABLE_LLM_DENY | REMOTE_BRAIN_EXTRA_DENY
     group_deny_norm = _norm_set(merged[EgressContext.WECOM_GROUP]) | _PLATFORM_FORBIDDEN_NORM
     safe_group_allow = frozenset(
         m for m in base.group_allow_metrics if normalize_key(m) not in group_deny_norm
@@ -425,6 +478,11 @@ def assert_egress_monotonic(old_policy: EgressPolicy, new_policy: EgressPolicy) 
             )
             if missing_platform:
                 regressions.append(f"llm 出口缺失平台不可削减禁列: {missing_platform}")
+        elif ctx is EgressContext.REMOTE_BRAIN:
+            required_rb = PLATFORM_IMMUTABLE_LLM_DENY | REMOTE_BRAIN_EXTRA_DENY
+            missing_rb = sorted(k for k in required_rb if normalize_key(k) not in new_deny_norm)
+            if missing_rb:
+                regressions.append(f"remote_brain 出口缺失不可削减禁列: {missing_rb}")
 
     old_allow_norm = _norm_set(old_policy.group_allow_metrics)
     new_allow = new_policy.group_allow_metrics
@@ -647,13 +705,15 @@ class DataEgressGuard:
         deny = self._policy.deny_fields.get(context, frozenset())
         deny_norm = _norm_set(deny)
         store_scrubber: StorePseudonymizer | None = None
-        if context is EgressContext.LLM:
+        if context in (EgressContext.LLM, EgressContext.REMOTE_BRAIN):
             deny_norm = (
                 deny_norm
                 | _PLATFORM_FORBIDDEN_NORM
                 | _norm_set(_STORE_NAME_FIELDS)
                 | _norm_set(_LLM_EXTRA_PII_FIELDS)
             )
+            if context is EgressContext.REMOTE_BRAIN:
+                deny_norm = deny_norm | _REMOTE_BRAIN_FORBIDDEN_NORM
             store_scrubber = pseudonymizer if pseudonymizer is not None else StorePseudonymizer()
             self._prescan_free_text_stores(payload, store_scrubber)
         result = EgressResult(payload={})

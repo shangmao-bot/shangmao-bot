@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -764,6 +764,7 @@ def diagnose_people_supply_from_db(
     baseline_days: int = 60,
     credit_limit_cents: int | None = None,
     business_posture: BusinessPosture = "unspecified",
+    as_known_at: datetime | None = None,
 ) -> DiagnosisReport:
     """复用现有 PostgreSQL FORCE RLS 表执行「人/组织行为与主动控供」只读诊断。"""
     if role not in STAFF_ROLE_SET:
@@ -786,25 +787,37 @@ def diagnose_people_supply_from_db(
 
     ev_list: list[EvidenceItem] = []
 
-    # 2) 查询 std_assignments 归属历史（识别当前归属人与近期换人交接窗）
-    assign_rows = (
-        session.execute(
-            text(
-                """
-                SELECT assignment_id, rep_user_id, valid_from, valid_to
-                FROM std_assignments
-                WHERE tenant_id = :t
-                  AND customer_id = ANY(:cids)
-                  AND valid_from <= :aod
-                ORDER BY valid_from DESC, assignment_id DESC
-                LIMIT 5
-                """
-            ),
-            {"t": tenant_id, "cids": cids, "aod": as_of_date},
+    # 2) 查询 std_assignments 归属历史（支持双时间轴 as_known_at 防历史回测穿越）
+    if as_known_at is not None:
+        from shangmao.ontology.event_store import query_assignments_bitemporal
+
+        assign_rows: list[Any] = query_assignments_bitemporal(
+            session,
+            tenant_id,
+            customer_ids=cids,
+            business_date=as_of_date,
+            as_known_at=as_known_at,
+            include_history=True,
+        )[:5]
+    else:
+        assign_rows = list(
+            session.execute(
+                text(
+                    """
+                    SELECT assignment_id, rep_user_id, valid_from, valid_to
+                    FROM std_assignments
+                    WHERE tenant_id = :t
+                      AND customer_id = ANY(:cids)
+                      AND valid_from <= :aod
+                    ORDER BY valid_from DESC, assignment_id DESC
+                    LIMIT 5
+                    """
+                ),
+                {"t": tenant_id, "cids": cids, "aod": as_of_date},
+            )
+            .mappings()
+            .all()
         )
-        .mappings()
-        .all()
-    )
     current_rep: str | None = None
     prior_rep: str | None = None
     changed_within_days: int | None = None
@@ -835,6 +848,37 @@ def diagnose_people_supply_from_db(
             days_since_vf = (as_of_date - vf).days
             if prior_rep is not None or days_since_vf <= 30:
                 changed_within_days = days_since_vf
+
+    # 2b) 与 L1 卡 3 共用唯一归属漂移探针（豁免内勤集中录单，排除 name_fallback 与未归一员工；
+    # 双时间轴回测 as_known_at 模式下跳过实时主档别名漂移探针，严防未来信息穿越）
+    if as_known_at is None:
+        from shangmao.ontology.discovery_probes import probe_ownership_alignment
+
+        drift_probe = probe_ownership_alignment(
+            session,
+            tenant_id,
+            as_of_date=as_of_date,
+            window_days=base_days + rec_days,
+            limit=5,
+            customer_ids=cids,
+        )
+        if drift_probe["items"]:
+            top_drift = drift_probe["items"][0]
+            ev_list.append(
+                EvidenceItem(
+                    "EV-PS-ACTOR-DRIFT",
+                    "assignment_continuity",
+                    "std_sales_order_actors",
+                    _safe_rec_id("DRIFT", ck),
+                    as_of_date,
+                    f"erp://std_sales_order_actors/{ck}",
+                    (
+                        f"名义归属 {', '.join(top_drift['nominal_reps'])}，"
+                        f"但近窗实际主要开单人为 {top_drift['actual_rep']}"
+                        f"（{int(top_drift['drift_order_count'])} 笔）"
+                    ),
+                )
+            )
 
     # 3) 目标门店基期与近期确认订单节奏 + 基期月均销售额
     def _store_order_stats(d0: date, d1_excl: date) -> tuple[int, int, str | None, date | None]:

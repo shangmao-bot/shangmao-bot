@@ -16,4 +16,6 @@
 
 客户进场盘点与自动校正流程，见[进场安装问卷](进场安装问卷_WorkBuddy自动校正版.md)与[自动校正执行手册](WorkBuddy进场自动校正执行手册.md)。
 
+使用高德售点采集与远端云端智脑时（V2.2）：先确认企业是否已完成高德企业开发者认证与商用授权，绝不承诺个人免费 Key 商用；配置见[经销商自助接入高德企业版指南](amap-onboarding-guide.md)（仅通过 `SMB_AMAP_KEY` 环境变量注入，始终先执行 `smb geo doctor` 与 `--dry-run` 预估调用量）。未配置高德或处于离线模式（`pure_on_premise_template_only` / `SMB_ZERO_EGRESS=1`）时，自动降级至纯 ERP 或纯本地确定性清单。
+
 需要共享改进时，使用合成输入说明软件版本、问题、预期结果和实际结果。补丁随附可复验的合成样例，企业原表、凭据、业务单号和内部日志都留在本地。贡献流程见 [CONTRIBUTING.md](../CONTRIBUTING.md)。

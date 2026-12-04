@@ -10,6 +10,7 @@
     { id: "health", label: "安全带/主数据/临期", roles: ["boss", "finance", "ops", "scm", "admin"] },
     { id: "sandbox", label: "历史沙盘试算", roles: ["boss", "finance"] },
     { id: "evolution", label: "自学习进化卡", roles: ["boss", "finance", "ops", "admin"] },
+    { id: "judgment_kb", label: "角色与判断库", roles: null },
     { id: "config", label: "生效参数与预演", roles: null },
   ];
   const INVARIANTS = {
@@ -139,6 +140,7 @@
     renderNav();
     if (id === "today") loadToday();
     if (id === "evolution" && window.SMBEvolution) window.SMBEvolution.load();
+    if (id === "judgment_kb" && window.SMBJudgmentKB) window.SMBJudgmentKB.load();
     if (id === "config") loadConfig();
     setTimeout(() => {
       Object.values(state.charts).forEach((ch) => { try { ch.resize(); } catch (_) {} });

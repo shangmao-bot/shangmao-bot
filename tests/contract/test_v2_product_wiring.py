@@ -211,8 +211,16 @@ def _seed_v2_wiring_tenant(seed) -> dict[str, Any]:
         # 分配业务员与企微绑定
         s.execute(
             text(
-                "INSERT INTO std_assignments (tenant_id, customer_id, rep_user_id, valid_from)"
-                " VALUES (:t, :c1, 'rep-a', '2026-01-01'), (:t, :c2, 'rep-b', '2026-01-01')"
+                'WITH _ins AS (INSERT INTO sync_batches (tenant_id, data_cutoff_at, '
+                "exporter_name, batch_hash) SELECT CAST(:t AS text), now(), 'test-fixture', "
+                "'test-assign-' || CAST(:t AS text) WHERE NOT EXISTS (SELECT 1 FROM "
+                'sync_batches WHERE tenant_id = CAST(:t AS text)) ON CONFLICT (tenant_id, '
+                'batch_hash) DO NOTHING RETURNING batch_id), _b AS (SELECT batch_id FROM _ins '
+                'UNION ALL SELECT batch_id FROM sync_batches WHERE tenant_id = CAST(:t AS '
+                'text)) INSERT INTO std_assignments (tenant_id, customer_id, rep_user_id, '
+                "valid_from, assignment_source, import_batch_id) VALUES (:t, :c1, 'rep-a', "
+                "'2026-01-01', 'erp_master', (SELECT batch_id FROM _b LIMIT 1)), (:t, :c2, "
+                "'rep-b', '2026-01-01', 'erp_master', (SELECT batch_id FROM _b LIMIT 1))"
             ),
             {"t": t, "c1": cust_map["C1"], "c2": cust_map["C2"]},
         )

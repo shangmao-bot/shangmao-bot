@@ -1,0 +1,133 @@
+schema_version: "1.0"
+handoffs:
+  - handoff_code: boss_to_finance_margin_audit
+    from_role: boss
+    to_role: finance
+    purpose: 老板交办财务复核毛利倒挂、价差异常或账期红线
+    allowed_fields:
+      - store_name
+      - sku
+      - doc_no
+      - period
+      - margin_gap_cents
+      - ar_balance_cents
+      - note
+    redacted_fields: []
+    escalate_to: boss
+    sla_hours: 24
+
+  - handoff_code: boss_to_ops_store_recovery
+    from_role: boss
+    to_role: ops
+    purpose: 老板交办运营跟进核心老店掉单或线路覆盖恢复
+    allowed_fields:
+      - store_name
+      - route_name
+      - rep_user_id
+      - days_since_last_order
+      - action_note
+    redacted_fields:
+      - unit_cost_cents
+      - gross_margin_pct
+      - ar_balance_cents
+      - purchase_cost_cents
+      - fee_ratio_pct
+    escalate_to: boss
+    sla_hours: 48
+
+  - handoff_code: boss_to_scm_stock_rescue
+    from_role: boss
+    to_role: scm
+    purpose: 老板交办供应链处置临期库存、断货补库或死货隔离
+    allowed_fields:
+      - sku
+      - warehouse_name
+      - batch_expiry_date
+      - on_hand_qty
+      - unit_cost_cents
+      - action_note
+    redacted_fields:
+      - gross_margin_pct
+      - ar_balance_cents
+      - fee_ratio_pct
+    escalate_to: boss
+    sla_hours: 24
+
+  - handoff_code: ops_to_sales_visit_followup
+    from_role: ops
+    to_role: sales
+    purpose: 运营向本人片区业务员派发门店拜访复购跟进单（严禁透传成本、毛利、应收及同事片区数据）
+    allowed_fields:
+      - store_name
+      - sku
+      - last_order_date
+      - suggested_visit_note
+    redacted_fields:
+      - unit_cost_cents
+      - gross_margin_pct
+      - ar_balance_cents
+      - purchase_cost_cents
+      - fee_ratio_pct
+      - peer_rep_stats
+      - process_exception_details
+    escalate_to: ops
+    sla_hours: 48
+
+  - handoff_code: sales_to_scm_stockout_report
+    from_role: sales
+    to_role: scm
+    purpose: 一线业务员向供应链上报终端缺货或补货诉求
+    allowed_fields:
+      - store_name
+      - sku
+      - requested_qty
+      - urgency_note
+    redacted_fields:
+      - unit_cost_cents
+      - gross_margin_pct
+      - ar_balance_cents
+    escalate_to: ops
+    sla_hours: 12
+
+  - handoff_code: sales_to_ops_store_issue
+    from_role: sales
+    to_role: ops
+    purpose: 一线业务员向运营上报门店现场异常（闭店、换老板、竞品冲击）
+    allowed_fields:
+      - store_name
+      - issue_category
+      - field_note
+    redacted_fields:
+      - unit_cost_cents
+      - gross_margin_pct
+      - ar_balance_cents
+    escalate_to: boss
+    sla_hours: 24
+
+  - handoff_code: ops_to_boss_churn_escalation
+    from_role: ops
+    to_role: boss
+    purpose: 运营将连续掉单或超期未解的重点门店风险升级报老板
+    allowed_fields:
+      - store_name
+      - route_name
+      - rep_user_id
+      - missed_cycles
+      - escalation_reason
+    redacted_fields: []
+    escalate_to: boss
+    sla_hours: 24
+
+  - handoff_code: finance_to_boss_credit_redline
+    from_role: finance
+    to_role: boss
+    purpose: 财务将突破安全带底线、超账期仍发货或大额价格倒挂升级报老板
+    allowed_fields:
+      - store_name
+      - ar_balance_cents
+      - overdue_days
+      - redline_code
+      - escalation_reason
+    redacted_fields: []
+    escalate_to: boss
+    sla_hours: 12

@@ -1092,7 +1092,11 @@ def test_dealer_bundle_emits_assignments_deliveries_sales_lines_and_zhoupu_expli
     pkg = conv.package
     assign_pairs = {(a["customer_name"], a["rep_user_id"]) for a in pkg.tables["assignments"]}
     assert ("示例门店甲", "张业务") in assign_pairs
-    assert ("示例门店乙", "李业务") in assign_pairs
+    # 严禁 sales.csv 开单人污染 std_assignments；仅写入订单伴生字段 salesman_ref
+    assert ("示例门店乙", "李业务") not in assign_pairs
+    order_map = {o["doc_no"]: o for o in pkg.tables["sales_orders"]}
+    assert order_map["XD20261201001"]["salesman_ref"] == "张业务"
+    assert order_map["XD20261201002"]["salesman_ref"] == "李业务"
 
     assert len(pkg.tables["deliveries"]) == 1
     assert pkg.tables["deliveries"][0]["doc_no"] == "DLV-XD20261201001"

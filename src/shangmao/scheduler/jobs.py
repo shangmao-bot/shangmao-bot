@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import calendar
 import hashlib
+import logging
 import os
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -390,16 +391,17 @@ def _run_growth_risk_patrol(
                 bill_cid = int(row["billing_customer_id"]) if row["billing_customer_id"] else None
                 sales_c = int(row["total_sales_cents"] or 0)
 
-                # 1) 业务员高应收主动控供 / 换人交接断档
+                # 1) 业务员高应收主动控供 / 换人断档（每店独立 savepoint，防异常污染事务）
                 try:
-                    p_rep = diagnose_people_supply_from_db(
-                        ro_s,
-                        tenant,
-                        case_id=f"PATROL-P-{store_ck[-14:]}",
-                        store_canonical_key=store_ck,
-                        as_of_date=as_of_date,
-                        role=role_val,
-                    )
+                    with ro_s.begin_nested():
+                        p_rep = diagnose_people_supply_from_db(
+                            ro_s,
+                            tenant,
+                            case_id=f"PATROL-P-{store_ck[-14:]}",
+                            store_canonical_key=store_ck,
+                            as_of_date=as_of_date,
+                            role=role_val,
+                        )
                     p_stage = p_rep.current_judgment.fault_stage
                     if p_rep.current_judgment.status == "supported" and p_stage in (
                         "ar_pressure_suppression",
@@ -449,22 +451,25 @@ def _run_growth_risk_patrol(
                             )
                         )
                         continue
-                except (LookupError, ValueError, PermissionError, SQLAlchemyError):
-                    pass
+                except (LookupError, ValueError, PermissionError, SQLAlchemyError) as exc:
+                    logging.getLogger(__name__).warning(
+                        "growth patrol people_supply skipped (%s)", type(exc).__name__
+                    )
 
                 # 2) 赊销虚假繁荣 / 期末压货透支
                 try:
-                    c_rep = diagnose_credit_stuffing_from_db(
-                        ro_s,
-                        tenant,
-                        case_id=f"PATROL-C-{store_ck[-14:]}",
-                        store_canonical_key=store_ck,
-                        baseline_start=base_start,
-                        baseline_end=base_end,
-                        current_start=win_start,
-                        current_end=win_end,
-                        role=role_val,
-                    )
+                    with ro_s.begin_nested():
+                        c_rep = diagnose_credit_stuffing_from_db(
+                            ro_s,
+                            tenant,
+                            case_id=f"PATROL-C-{store_ck[-14:]}",
+                            store_canonical_key=store_ck,
+                            baseline_start=base_start,
+                            baseline_end=base_end,
+                            current_start=win_start,
+                            current_end=win_end,
+                            role=role_val,
+                        )
                     c_stage = c_rep.current_judgment.fault_stage
                     if c_rep.current_judgment.status == "supported" and c_stage in (
                         "cash_collection_match",
@@ -509,19 +514,22 @@ def _run_growth_risk_patrol(
                             )
                         )
                         continue
-                except (LookupError, ValueError, PermissionError, SQLAlchemyError):
-                    pass
+                except (LookupError, ValueError, PermissionError, SQLAlchemyError) as exc:
+                    logging.getLogger(__name__).warning(
+                        "growth patrol credit_stuffing skipped (%s)", type(exc).__name__
+                    )
 
                 # 3) 老店假流失（自动采用老板签认生效的校准超期倍数）
                 try:
-                    h_rep = diagnose_hidden_churn_from_db(
-                        ro_s,
-                        tenant,
-                        case_id=f"PATROL-H-{store_ck[-14:]}",
-                        store_canonical_key=store_ck,
-                        as_of_date=as_of_date,
-                        role=role_val,
-                    )
+                    with ro_s.begin_nested():
+                        h_rep = diagnose_hidden_churn_from_db(
+                            ro_s,
+                            tenant,
+                            case_id=f"PATROL-H-{store_ck[-14:]}",
+                            store_canonical_key=store_ck,
+                            as_of_date=as_of_date,
+                            role=role_val,
+                        )
                     if h_rep.current_judgment.status == "supported":
                         h_stage = h_rep.current_judgment.fault_stage
                         is_ar_lock = h_stage == "ar_lock_check"
@@ -550,8 +558,10 @@ def _run_growth_risk_patrol(
                                 h_rep,
                             )
                         )
-                except (LookupError, ValueError, PermissionError, SQLAlchemyError):
-                    pass
+                except (LookupError, ValueError, PermissionError, SQLAlchemyError) as exc:
+                    logging.getLogger(__name__).warning(
+                        "growth patrol hidden_churn skipped (%s)", type(exc).__name__
+                    )
     except (LookupError, ValueError, PermissionError, SQLAlchemyError):
         return [], [], []
 

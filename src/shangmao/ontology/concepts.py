@@ -482,33 +482,42 @@ def reorder_cycle_alerts(
     rows = session.execute(
         text(
             """
-            SELECT DISTINCT v.canonical_key, p.sku, p.name AS product_name, o.business_date
-            FROM std_sales_orders o
-            JOIN std_sales_order_lines l ON l.order_id = o.order_id
-            JOIN std_products p ON p.product_id = l.product_id
+            WITH pair_dates AS (
+                SELECT COALESCE(o.delivery_store_id, o.billing_customer_id) AS cid,
+                       l.product_id,
+                       array_agg(DISTINCT o.business_date ORDER BY o.business_date) AS bdates
+                FROM std_sales_orders o
+                JOIN std_sales_order_lines l
+                  ON l.order_id = o.order_id
+                WHERE o.tenant_id = :t
+                  AND o.business_date <= :d
+                  AND NOT o.is_reversal
+                  AND NOT l.is_free_gift
+                GROUP BY 1, 2
+            )
+            SELECT v.canonical_key, p.sku, p.name AS product_name, pd.bdates
+            FROM pair_dates pd
             JOIN v_canonical_customers v
-              ON v.tenant_id = o.tenant_id
-             AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
-            WHERE o.tenant_id = :t
-              AND o.business_date <= :d
-              AND NOT o.is_reversal
-              AND NOT l.is_free_gift
-              AND v.customer_role = 'terminal'
-            ORDER BY v.canonical_key, p.sku, o.business_date
+              ON v.tenant_id = :t AND v.customer_id = pd.cid
+            JOIN std_products p
+              ON p.product_id = pd.product_id
+            WHERE v.customer_role = 'terminal'
             """
         ),
         {"t": tenant_id, "d": as_of},
     ).all()
 
-    grouped: dict[tuple[str, str, str], list[date]] = {}
-    for ckey, sku, pname, bdate in rows:
-        if str(ckey) not in terminal_names:
+    grouped: dict[tuple[str, str, str], set[date]] = {}
+    for ckey, sku, pname, bdates in rows:
+        ck_s = str(ckey)
+        if ck_s not in terminal_names:
             continue
-        grouped.setdefault((str(ckey), str(sku), str(pname)), []).append(bdate)
+        grouped.setdefault((ck_s, str(sku), str(pname)), set()).update(bdates or ())
 
     items: list[dict[str, Any]] = []
     counts = {"overdue": 0, "normal": 0, "insufficient_sample": 0}
-    for (ckey, sku, pname), dates in sorted(grouped.items()):
+    for (ckey, sku, pname), date_set in sorted(grouped.items()):
+        dates = sorted(date_set)
         if len(dates) < min_orders:
             counts["insufficient_sample"] += 1
             items.append(

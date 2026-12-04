@@ -255,12 +255,31 @@ class AdvisorSuggestion(BaseModel):
     intent: str = ""
 
 
+class AdvisorKnowledgeItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal[
+        "company_rule",
+        "process_exception",
+        "process_baseline",
+        "company_fact",
+        "industry_framing",
+        "working_memory",
+    ]
+    title: str
+    summary: str
+    authority_label: str = ""
+    source_ref: str = ""
+    conflict_flag: bool = False
+
+
 class AdvisorChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     message: str = Field(min_length=1, max_length=600)
     intent: str | None = Field(default=None, max_length=40)
-    demo_role_focus: Literal["boss", "ops", "finance", "scm"] | None = None
+    demo_role_focus: Literal["boss", "ops", "finance", "scm", "sales"] | None = None
+    role_lens: Literal["boss", "finance", "sales", "ops", "scm"] | None = None
     allow_llm_polish: bool = True
 
 
@@ -282,3 +301,8 @@ class AdvisorChatResponse(BaseModel):
     diagnosis_snapshot_id: str | None = None
     diagnosis_skill_id: str | None = None
     diagnosis_as_of_date: str | None = None
+    role_ontology_id: str | None = None
+    role_title: str = ""
+    role_stance: str = ""
+    role_boundaries: list[str] = Field(default_factory=list)
+    judgment_context: list[AdvisorKnowledgeItem] = Field(default_factory=list)

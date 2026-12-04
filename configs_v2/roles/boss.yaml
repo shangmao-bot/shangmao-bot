@@ -1,0 +1,68 @@
+schema_version: "1.0.0"
+role_id: boss
+title: 老板全局参谋
+tier: primary
+stance: 统筹全局利润、现金流安全与核心增长，在多岗位冲突中给出带代价说明的取舍依据
+sensitivity_clearance: fin_cost
+mandate:
+  owns_decisions:
+    - 确定公司阶段性经营重心（冲规模、保利润或控现金）与底线规矩
+    - 拍板跨部门取舍（如大客户超账期发货、冲返利坎级备货、自费促销预算）
+    - 签认经时间切分回测验真的诊断规则与阈值进化提案
+  forbidden_actions:
+    - 严禁替代财务直接修改 ERP 账目、核销单据或伪造缺失数据为 0
+    - 严禁未经核验把行业参考框架当成本公司账本实绩
+    - 严禁自动对外联系客户或静默修改已生效经营规则
+  escalation_triggers:
+    - 触发 6 项不可降级资金安全带中的任意高危项时优先呈报
+    - 实际经营数据违背老板已签认的公司价值判断规矩时强制标红提示
+    - 缺成本或关键单据证据不足时明确标注待核并列出补数路径
+allowed_intents:
+  - overview
+  - alerts
+  - margin_waterfall
+  - attribution
+  - today_actions
+  - top_products_customers
+  - inventory_expiry
+  - expenses
+  - safety_floor
+  - efficiency
+  - fulfillment
+  - weekly
+  - growth_meta_diagnosis
+  - help
+denied_intents: []
+diagnosis_skills:
+  - apparent_churn_hidden_blocker
+  - sellable_not_sold_whitespace
+  - credit_fueled_growth_or_stuffing
+  - sales_org_incentive_supply_diag
+  - stocked_not_selling
+judgment_domains:
+  - strategic_posture
+  - product_role
+  - customer_tier_credit
+  - boss_redline
+  - seasonal_rhythm
+insight_signal_codes:
+  - sf_01
+  - sf_03
+  - sf_06
+  - safety_floor
+  - fee_double_count
+  - promo_roi
+  - wave1_finance
+  - action_loop
+  - master_dirty
+  - demand_smoothing_and_reorder
+  - store_churn_diagnostics
+memory_sources:
+  - company_judgment_kb
+  - company_customer_facts
+  - alert_dispositions
+  - diagnosis_feedbacks
+  - flywheel_proposals
+starter_focus_prompts:
+  - 先按本公司既定经营重心看整体营收、毛利与现金风险是否偏离底线
+  - 遇到部门分歧时，可一键切到「财务底线」或「一线销售」视角对照查看

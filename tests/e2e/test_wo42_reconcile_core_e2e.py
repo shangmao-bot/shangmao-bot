@@ -360,8 +360,15 @@ def test_wo42_full_quarantine_and_missing_tables_and_coverage_three_state(
         cid = s.scalar(text("SELECT customer_id FROM std_customers WHERE tenant_id=:t"), {"t": t})
         s.execute(
             text(
-                "INSERT INTO std_assignments (tenant_id, customer_id, rep_user_id, valid_from)"
-                " VALUES (:t, :cid, 'rep-1', '2026-01-01')"
+                'WITH _ins AS (INSERT INTO sync_batches (tenant_id, data_cutoff_at, '
+                "exporter_name, batch_hash) SELECT CAST(:t AS text), now(), 'test-fixture', "
+                "'test-assign-' || CAST(:t AS text) WHERE NOT EXISTS (SELECT 1 FROM "
+                'sync_batches WHERE tenant_id = CAST(:t AS text)) ON CONFLICT (tenant_id, '
+                'batch_hash) DO NOTHING RETURNING batch_id), _b AS (SELECT batch_id FROM _ins '
+                'UNION ALL SELECT batch_id FROM sync_batches WHERE tenant_id = CAST(:t AS '
+                'text)) INSERT INTO std_assignments (tenant_id, customer_id, rep_user_id, '
+                "valid_from, assignment_source, import_batch_id) VALUES (:t, :cid, 'rep-1', "
+                "'2026-01-01', 'erp_master', (SELECT batch_id FROM _b LIMIT 1))"
             ),
             {"t": t, "cid": cid},
         )
@@ -538,8 +545,15 @@ def test_wo42_metrics_unverified_coverage_sales_rls_and_product_scope_and_gp1_ro
         )
         s.execute(
             text(
-                "INSERT INTO std_assignments (tenant_id, customer_id, rep_user_id, valid_from)"
-                " VALUES (:t, :ce, 'rep-e', '2026-01-01')"
+                'WITH _ins AS (INSERT INTO sync_batches (tenant_id, data_cutoff_at, '
+                "exporter_name, batch_hash) SELECT CAST(:t AS text), now(), 'test-fixture', "
+                "'test-assign-' || CAST(:t AS text) WHERE NOT EXISTS (SELECT 1 FROM "
+                'sync_batches WHERE tenant_id = CAST(:t AS text)) ON CONFLICT (tenant_id, '
+                'batch_hash) DO NOTHING RETURNING batch_id), _b AS (SELECT batch_id FROM _ins '
+                'UNION ALL SELECT batch_id FROM sync_batches WHERE tenant_id = CAST(:t AS '
+                'text)) INSERT INTO std_assignments (tenant_id, customer_id, rep_user_id, '
+                "valid_from, assignment_source, import_batch_id) VALUES (:t, :ce, 'rep-e', "
+                "'2026-01-01', 'erp_master', (SELECT batch_id FROM _b LIMIT 1))"
             ),
             {"t": t, "ce": c_e},
         )

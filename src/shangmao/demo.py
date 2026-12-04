@@ -139,6 +139,7 @@ def build_demo_package() -> StandardPackage:
                 "customer_name": name,
                 "rep_user_id": rep_id,
                 "valid_from": "2026-01-01",
+                "assignment_source": "erp_master",
             }
         )
 
@@ -1572,3 +1573,8 @@ def _seed_demo_ontology_v2_and_facts(session: Session) -> None:
             ),
             {"t": DEMO_TENANT},
         )
+
+    # 6) 公司价值判断知识库预置 4 条典型《公司生意逻辑》样例（供角色本体参谋与 /v2 演示）
+    from shangmao.knowledge.judgment_kb import seed_demo_judgment_rules
+
+    seed_demo_judgment_rules(session, DEMO_TENANT)

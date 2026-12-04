@@ -105,9 +105,17 @@ def qinghe(seed):
         for i in range(1, 7):
             rep = "rep-qh-a" if i % 2 == 1 else "rep-qh-b"
             s.execute(
-                text("INSERT INTO std_assignments (tenant_id, customer_id, rep_user_id, valid_from)"
-                     " SELECT :t, customer_id, :r, '2026-01-01' FROM std_customers"
-                     " WHERE tenant_id = :t AND name = :n"),
+                text('WITH _ins AS (INSERT INTO sync_batches (tenant_id, data_cutoff_at, '
+                     'exporter_name, batch_hash) SELECT CAST(:t AS text), now(), '
+                     "'test-fixture', 'test-assign-' || CAST(:t AS text) WHERE NOT EXISTS "
+                     '(SELECT 1 FROM sync_batches WHERE tenant_id = CAST(:t AS text)) ON '
+                     'CONFLICT (tenant_id, batch_hash) DO NOTHING RETURNING batch_id), _b AS '
+                     '(SELECT batch_id FROM _ins UNION ALL SELECT batch_id FROM sync_batches '
+                     'WHERE tenant_id = CAST(:t AS text)) INSERT INTO std_assignments '
+                     '(tenant_id, customer_id, rep_user_id, valid_from, assignment_source, '
+                     "import_batch_id) SELECT :t, customer_id, :r, '2026-01-01', 'erp_master', "
+                     '(SELECT batch_id FROM _b LIMIT 1) FROM std_customers WHERE tenant_id = :t'
+                     ' AND name = :n'),
                 {"t": seed.tenant_id, "r": rep, "n": f"青禾{i:02d}便利店"},
             )
         s.commit()

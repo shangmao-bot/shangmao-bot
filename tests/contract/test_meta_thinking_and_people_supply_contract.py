@@ -101,16 +101,19 @@ def _seed_phase2_tenant(seed: Any) -> dict[str, str]:
                             "customer_name": "华东高应收停供店",
                             "rep_user_id": "rep-active",
                             "valid_from": "2026-01-01",
+                            "assignment_source": "erp_master",
                         },
                         {
                             "customer_name": "华东对照活跃一店",
                             "rep_user_id": "rep-active",
                             "valid_from": "2026-01-01",
+                            "assignment_source": "erp_master",
                         },
                         {
                             "customer_name": "华东对照活跃二店",
                             "rep_user_id": "rep-active",
                             "valid_from": "2026-01-01",
+                            "assignment_source": "erp_master",
                         },
                         # ST-HO：11 月 18 日刚由 rep-old 换为 rep-new
                         {
@@ -118,17 +121,20 @@ def _seed_phase2_tenant(seed: Any) -> dict[str, str]:
                             "rep_user_id": "rep-old",
                             "valid_from": "2026-01-01",
                             "valid_to": "2026-11-17",
+                            "assignment_source": "erp_master",
                         },
                         {
                             "customer_name": "华南换人断档店",
                             "rep_user_id": "rep-new",
                             "valid_from": "2026-11-18",
+                            "assignment_source": "erp_master",
                         },
                         # ST-BULK 归属 rep-bulk
                         {
                             "customer_name": "华北大单尖峰店",
                             "rep_user_id": "rep-bulk",
                             "valid_from": "2026-01-01",
+                            "assignment_source": "erp_master",
                         },
                     ],
                     "products": [

@@ -829,7 +829,6 @@ def load_lakala_package(
 
     store_area_map: dict[str, str] = {}
     rep_links_from_stores: list[tuple[str, str]] = []
-    rep_links_from_sales: list[tuple[str, str]] = []
     sales_sku_cost_acc: dict[str, tuple[Decimal, Decimal]] = {}
     inv_sku_val_qty: dict[str, tuple[Decimal, Decimal]] = {}
 
@@ -1139,9 +1138,10 @@ def load_lakala_package(
                 }
                 if o_route:
                     so_hdr["route_name"] = o_route
+                staff_ref = str(order.get("staff1Name") or "").strip()
+                if staff_ref:
+                    so_hdr["salesman_ref"] = staff_ref
                 sales_orders[doc_no] = so_hdr
-                for rep in _split_reps(order.get("staff1Name")):
-                    rep_links_from_sales.append((cust_name, rep))
 
                 for idx, item in enumerate(raw_items, 1):
                     item_id = str(item.get("id") or f"{doc_no}-{idx}")
@@ -1482,10 +1482,14 @@ def load_lakala_package(
                     }
                     if o_route:
                         so_hdr["route_name"] = o_route
+                    sm_ref = str(row.get("salesman_name") or "").strip()
+                    if sm_ref:
+                        so_hdr["salesman_ref"] = sm_ref
                     sales_orders[doc_no] = so_hdr
-
-                for rep in _split_reps(row.get("salesman_name")):
-                    rep_links_from_sales.append((cust_name, rep))
+                elif not sales_orders[doc_no].get("salesman_ref"):
+                    sm_ref = str(row.get("salesman_name") or "").strip()
+                    if sm_ref:
+                        sales_orders[doc_no]["salesman_ref"] = sm_ref
 
                 sale_unit = (row.get("sale_unit") or "件").strip() or "件"
                 conv_dec = _parse_conv_factor(row.get("unit_conversion"))
@@ -1686,9 +1690,10 @@ def load_lakala_package(
                     }
                     if o_route:
                         so_hdr["route_name"] = o_route
+                    staff_ref = str(order.get("staff1Name") or "").strip()
+                    if staff_ref:
+                        so_hdr["salesman_ref"] = staff_ref
                     sales_orders[doc_no] = so_hdr
-                    for rep in _split_reps(order.get("staff1Name")):
-                        rep_links_from_sales.append((cust_name, rep))
 
                     for idx, item in enumerate(raw_items, 1):
                         item_id = str(item.get("id") or f"{doc_no}-{idx}")
@@ -2474,8 +2479,10 @@ def load_lakala_package(
         if all_dates_for_assign
         else datetime.now(timezone.utc).date().isoformat()
     )
+    # 仅消费门店主档归属（rep_links_from_stores）并显式标注 erp_master；
+    # 严禁将销售订单开单人混入 std_assignments（开单人改走 sales_orders.salesman_ref -> 伴生表）
     seen_assign: set[tuple[str, str]] = set()
-    for cust_name, rep in (*rep_links_from_stores, *rep_links_from_sales):
+    for cust_name, rep in rep_links_from_stores:
         if cust_name not in customers:
             continue
         ak = (cust_name, rep)
@@ -2488,6 +2495,7 @@ def load_lakala_package(
                 "rep_user_id": rep,
                 "product_line_id": "ALL",
                 "valid_from": assign_valid_from,
+                "assignment_source": "erp_master",
             }
         )
     if assignments:

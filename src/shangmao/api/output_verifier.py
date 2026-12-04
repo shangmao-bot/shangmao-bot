@@ -1,0 +1,151 @@
+"""参谋统一输出侧本体校验门（OntologyOutputVerifier · Wave 3.5 加固版）。
+
+借鉴 FAOS (arXiv:2604.00555) 非对称神经符号耦合理论：
+不仅在输入侧限制角色意图与知识水化，也在输出侧对每一份返回给前端的 `AdvisorChatResponse`
+执行统一确定性校验：
+1. 岗位权限向上越界硬拦截（敏感度子集 + 显式角色层级，阻断 finance -> boss 向上切角）；
+2. 全响应递归字符串扫雷（覆盖 reply / bullets / metrics / disclosure / actions / suggestions /
+   doc_refs / judgment_context / role_*），剥离空白与零宽字符后复用唯一角色禁词源匹配；
+3. 绝不信任响应自报 `intent == "help"`，是否跳过文本扫雷仅由服务端调用方显式控制；
+4. 业务员严禁暴露 `process_exception` 知识条目；
+5. 若 `judgment_context` 命中公司红线冲突（`conflict_flag=True`），强制核验回复或披露层已显式提醒。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from shangmao.api.cockpit_schemas import AdvisorChatResponse
+from shangmao.modules.sensitivity import clearance_for_role
+from shangmao.roles.ontology import (
+    ROLE_FORBIDDEN_TEXT_PATTERNS,
+    normalize_for_forbidden_scan,
+    normalize_role_id,
+)
+
+# 显式角色层级：即使财务与老板同享 FIN_COST，也不允许财务向上借用老板视角
+_ROLE_HIERARCHY_RANK: dict[str, int] = {
+    "sales": 0,
+    "ops": 1,
+    "scm": 2,
+    "finance": 3,
+    "boss": 4,
+    "admin": 4,
+}
+
+
+@dataclass(frozen=True)
+class OutputVerificationResult:
+    ok: bool
+    violations: tuple[str, ...]
+    conflict_surface_required: bool
+    conflict_surfaced: bool
+
+
+def _iter_string_leaves(obj: Any, prefix: str = "") -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    if isinstance(obj, str):
+        if obj:
+            out.append((prefix or "root", obj))
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            sub_p = f"{prefix}.{k}" if prefix else str(k)
+            out.extend(_iter_string_leaves(v, sub_p))
+    elif isinstance(obj, (list, tuple)):
+        for idx, item in enumerate(obj):
+            out.extend(_iter_string_leaves(item, f"{prefix}[{idx}]"))
+    return out
+
+
+def inspect_advisor_output(
+    response: AdvisorChatResponse,
+    *,
+    viewer_role: str,
+    effective_role: str,
+    skip_text_scan: bool = False,
+) -> OutputVerificationResult:
+    """对参谋响应执行纯确定性三道出口校验（零副作用，可单测与审计复用）。"""
+    violations: list[str] = []
+    vr = (viewer_role or "").strip().lower()
+    er = (effective_role or "").strip().lower()
+
+    # 1) 视角边界核验：同时校验敏感度集合子集 + 显式角色层级（阻断 finance -> boss）
+    vr_clear = clearance_for_role(vr)
+    er_clear = clearance_for_role(er)
+    vr_rank = _ROLE_HIERARCHY_RANK.get(vr, -1)
+    er_rank = _ROLE_HIERARCHY_RANK.get(er, 99)
+    if not vr_clear or not er_clear or not er_clear.issubset(vr_clear) or er_rank > vr_rank:
+        vr_labels = sorted(s.value for s in vr_clear)
+        er_labels = sorted(s.value for s in er_clear)
+        violations.append(
+            f"输出视角越权：认证岗位 {vr}({vr_labels}) "
+            f"不得输出高敏或更高层级岗位 {er}({er_labels}) 内容"
+        )
+    if response.role_ontology_id and response.role_ontology_id != normalize_role_id(er):
+        violations.append(
+            f"角色本体标识不一致：响应声明 {response.role_ontology_id}，"
+            f"实际生效 {normalize_role_id(er)}"
+        )
+
+    # 2) 全响应递归字符串扫雷（仅当服务端显式声明 skip_text_scan=True 时豁免拒答/帮助文案）
+    pat = ROLE_FORBIDDEN_TEXT_PATTERNS.get(er)
+    if pat is not None and not skip_text_scan:
+        dumped = response.model_dump(mode="json")
+        # 剔除系统元信息 disclosure 中标准权限边界声明前，先全量检查除纯拒绝披露外的所有字符串
+        for field_path, blob in _iter_string_leaves(dumped):
+            # 跳过纯标识符字段（如 intent / engine_mode / role_ontology_id）
+            if field_path in {"role", "role_ontology_id", "intent", "engine_mode", "scope_label"}:
+                continue
+            m = pat.search(blob) or pat.search(normalize_for_forbidden_scan(blob))
+            if m is not None:
+                violations.append(f"岗位 {er} 输出字段 {field_path} 命中禁词「{m.group(0)}」")
+
+    if er == "sales":
+        for i, item in enumerate(response.judgment_context):
+            if item.kind == "process_exception":
+                violations.append(f"业务员输出 knowledge[{i}] 严禁暴露流程特例白名单详情")
+
+    # 3) 红线冲突显式呈现核验
+    has_conflict = any(it.conflict_flag for it in response.judgment_context)
+    conflict_surfaced = True
+    if has_conflict:
+        combined = " ".join(
+            [
+                response.reply,
+                response.disclosure,
+                *(it.summary for it in response.judgment_context if it.conflict_flag),
+            ]
+        )
+        conflict_surfaced = any(
+            kw in combined
+            for kw in ("冲突", "红线", "底线", "违背", "偏离", "告警", "预警", "超标")
+        )
+        if not conflict_surfaced:
+            violations.append("命中公司红线冲突但输出未包含任何风险/冲突提示词")
+
+    return OutputVerificationResult(
+        ok=len(violations) == 0,
+        violations=tuple(violations),
+        conflict_surface_required=has_conflict,
+        conflict_surfaced=conflict_surfaced,
+    )
+
+
+def verify_advisor_output(
+    response: AdvisorChatResponse,
+    *,
+    viewer_role: str,
+    effective_role: str,
+    skip_text_scan: bool = False,
+) -> OutputVerificationResult:
+    """Fail-Closed 参谋出口校验门：任何权限或敏感词违规直接抛 PermissionError。"""
+    res = inspect_advisor_output(
+        response,
+        viewer_role=viewer_role,
+        effective_role=effective_role,
+        skip_text_scan=skip_text_scan,
+    )
+    if not res.ok:
+        raise PermissionError(f"参谋输出本体校验拦截：{'；'.join(res.violations)}")
+    return res

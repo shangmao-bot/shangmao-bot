@@ -13,6 +13,7 @@ PostgreSQL 的行级安全策略据此过滤，会话结束时自动失效。
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -21,6 +22,20 @@ from sqlalchemy import Engine, text
 from sqlalchemy.orm import Session
 
 from shangmao.db.engine import app_engine, owner_engine
+
+_DEFAULT_READONLY_TIMEOUT_MS = 10_000
+
+
+def default_http_query_timeout_ms() -> int:
+    """只读取数会话默认 PostgreSQL statement_timeout（毫秒，默认 10s，防拖垮同步线程池）。"""
+    raw = (os.getenv("SMB_QUERY_STATEMENT_TIMEOUT_MS") or "").strip()
+    if not raw:
+        return _DEFAULT_READONLY_TIMEOUT_MS
+    try:
+        val = int(raw)
+    except ValueError:
+        return _DEFAULT_READONLY_TIMEOUT_MS
+    return max(2_000, min(val, 60_000))
 
 STAFF_ROLES = ("boss", "finance", "ops", "scm", "admin")
 SALES_ROLE = "sales"
@@ -78,15 +93,10 @@ def rls_session(
                 text("SELECT set_config('statement_timeout', :ms, true)"),
                 {"ms": f"{int(statement_timeout_ms)}ms"},
             )
-        idle_ms = (
-            idle_in_transaction_timeout_ms
-            if idle_in_transaction_timeout_ms is not None
-            else (15_000 if read_only else None)
-        )
-        if idle_ms is not None and idle_ms > 0:
+        if idle_in_transaction_timeout_ms is not None and idle_in_transaction_timeout_ms > 0:
             session.execute(
                 text("SELECT set_config('idle_in_transaction_session_timeout', :ms, true)"),
-                {"ms": f"{int(idle_ms)}ms"},
+                {"ms": f"{int(idle_in_transaction_timeout_ms)}ms"},
             )
         session.execute(
             _SET_APP_CONTEXT, {"tenant_id": tenant_id, "user_id": user_id, "role": role}
@@ -103,6 +113,34 @@ def rls_session(
         raise
     finally:
         session.close()
+
+
+@contextmanager
+def http_readonly_rls_session(
+    tenant_id: str,
+    user_id: str,
+    role: str,
+    *,
+    engine: Engine | None = None,
+    statement_timeout_ms: int | None = None,
+    idle_in_transaction_timeout_ms: int = 30_000,
+) -> Iterator[Session]:
+    """HTTP 只读专用 RLS 会话：强制只读 + 默认 10s statement_timeout（不影响离线/定时任务）。"""
+    eff_ms = (
+        default_http_query_timeout_ms()
+        if statement_timeout_ms is None
+        else statement_timeout_ms
+    )
+    with rls_session(
+        tenant_id,
+        user_id,
+        role,
+        engine=engine,
+        read_only=True,
+        statement_timeout_ms=eff_ms,
+        idle_in_transaction_timeout_ms=idle_in_transaction_timeout_ms,
+    ) as session:
+        yield session
 
 
 @contextmanager

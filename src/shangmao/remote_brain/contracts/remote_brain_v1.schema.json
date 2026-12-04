@@ -1,0 +1,3527 @@
+{
+  "$id": "https://shangmao-brain.internal/contracts/remote_brain_v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "contract_version": "1.0",
+  "models": {
+    "ActivateRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "activation_code": {
+          "maxLength": 128,
+          "minLength": 8,
+          "title": "Activation Code",
+          "type": "string"
+        },
+        "client_ed25519_pubkey_b64": {
+          "maxLength": 64,
+          "minLength": 40,
+          "title": "Client Ed25519 Pubkey B64",
+          "type": "string"
+        },
+        "client_version": {
+          "pattern": "^[0-9A-Za-z._-]{1,32}$",
+          "title": "Client Version",
+          "type": "string"
+        },
+        "contract_version": {
+          "const": "1.0",
+          "default": "1.0",
+          "title": "Contract Version",
+          "type": "string"
+        },
+        "instance_label": {
+          "default": "default",
+          "pattern": "^[A-Za-z0-9_-]{2,40}$",
+          "title": "Instance Label",
+          "type": "string"
+        }
+      },
+      "required": [
+        "activation_code",
+        "client_ed25519_pubkey_b64",
+        "client_version"
+      ],
+      "title": "ActivateRequest",
+      "type": "object"
+    },
+    "ActivateResponse": {
+      "additionalProperties": false,
+      "properties": {
+        "capabilities_path": {
+          "default": "/v1/brain/capabilities",
+          "title": "Capabilities Path",
+          "type": "string"
+        },
+        "contract_version": {
+          "const": "1.0",
+          "default": "1.0",
+          "title": "Contract Version",
+          "type": "string"
+        },
+        "daily_diagnosis_quota": {
+          "title": "Daily Diagnosis Quota",
+          "type": "integer"
+        },
+        "daily_outlet_scoring_quota": {
+          "title": "Daily Outlet Scoring Quota",
+          "type": "integer"
+        },
+        "engine_version": {
+          "title": "Engine Version",
+          "type": "string"
+        },
+        "instance_id": {
+          "pattern": "^inst_[a-f0-9]{16,32}$",
+          "title": "Instance Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "instance_id",
+        "engine_version",
+        "daily_outlet_scoring_quota",
+        "daily_diagnosis_quota"
+      ],
+      "title": "ActivateResponse",
+      "type": "object"
+    },
+    "AsyncJobStatusResponse": {
+      "$defs": {
+        "EncryptedEnvelopeOut": {
+          "additionalProperties": false,
+          "properties": {
+            "algorithm": {
+              "const": "X25519-HKDF-SHA256-AES-256-GCM",
+              "default": "X25519-HKDF-SHA256-AES-256-GCM",
+              "title": "Algorithm",
+              "type": "string"
+            },
+            "ciphertext_b64": {
+              "title": "Ciphertext B64",
+              "type": "string"
+            },
+            "ephemeral_server_pubkey_b64": {
+              "title": "Ephemeral Server Pubkey B64",
+              "type": "string"
+            },
+            "nonce_b64": {
+              "title": "Nonce B64",
+              "type": "string"
+            }
+          },
+          "required": [
+            "ephemeral_server_pubkey_b64",
+            "nonce_b64",
+            "ciphertext_b64"
+          ],
+          "title": "EncryptedEnvelopeOut",
+          "type": "object"
+        },
+        "EvidenceFactsOut": {
+          "additionalProperties": false,
+          "properties": {
+            "nearby_peer_count": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Nearby Peer Count"
+            },
+            "peer_m": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Peer M"
+            },
+            "peer_n": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Peer N"
+            },
+            "peer_r": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Peer R"
+            },
+            "seg_level": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "L1",
+                    "L2",
+                    "L3"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Seg Level"
+            },
+            "valid_factor_count": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Valid Factor Count"
+            },
+            "w_loc_tier": {
+              "default": "none",
+              "enum": [
+                "high",
+                "neutral",
+                "low",
+                "suppressed",
+                "none"
+              ],
+              "title": "W Loc Tier",
+              "type": "string"
+            }
+          },
+          "title": "EvidenceFactsOut",
+          "type": "object"
+        },
+        "GapSellItemOut": {
+          "additionalProperties": false,
+          "properties": {
+            "action_tier": {
+              "enum": [
+                "strong_evidence",
+                "normal_review",
+                "missing_condition"
+              ],
+              "title": "Action Tier",
+              "type": "string"
+            },
+            "anon_sku_id": {
+              "pattern": "^P_[A-Za-z0-9]{4,20}$",
+              "title": "Anon Sku Id",
+              "type": "string"
+            },
+            "anon_store_id": {
+              "pattern": "^S_[A-Za-z0-9]{4,20}$",
+              "title": "Anon Store Id",
+              "type": "string"
+            },
+            "evidence_facts": {
+              "$ref": "#/$defs/EvidenceFactsOut"
+            },
+            "gap_type": {
+              "enum": [
+                "category_missing",
+                "hero_sku_missing",
+                "flavor_pack_gap",
+                "substitute_present"
+              ],
+              "title": "Gap Type",
+              "type": "string"
+            },
+            "missing_conditions": {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 8,
+              "title": "Missing Conditions",
+              "type": "array"
+            },
+            "priority_rank": {
+              "minimum": 1,
+              "title": "Priority Rank",
+              "type": "integer"
+            },
+            "reason_slots": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "title": "Reason Slots",
+              "type": "object"
+            },
+            "reason_template_key": {
+              "pattern": "^[a-z][a-z0-9_]{2,63}$",
+              "title": "Reason Template Key",
+              "type": "string"
+            }
+          },
+          "required": [
+            "anon_store_id",
+            "anon_sku_id",
+            "gap_type",
+            "action_tier",
+            "priority_rank",
+            "evidence_facts",
+            "reason_template_key"
+          ],
+          "title": "GapSellItemOut",
+          "type": "object"
+        },
+        "HighPotentialExistingOut": {
+          "additionalProperties": false,
+          "properties": {
+            "anon_store_id": {
+              "pattern": "^S_[A-Za-z0-9]{4,20}$",
+              "title": "Anon Store Id",
+              "type": "string"
+            },
+            "evidence_facts": {
+              "$ref": "#/$defs/EvidenceFactsOut"
+            },
+            "format_code": {
+              "enum": [
+                "cvs_chain",
+                "mini_mart",
+                "supermarket",
+                "restaurant_dining",
+                "tobacco_liquor",
+                "school_campus_shop",
+                "wholesale_b2b",
+                "specialty_other"
+              ],
+              "title": "Format Code",
+              "type": "string"
+            },
+            "rank_in_format": {
+              "minimum": 1,
+              "title": "Rank In Format",
+              "type": "integer"
+            },
+            "reason_slots": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "title": "Reason Slots",
+              "type": "object"
+            },
+            "reason_template_key": {
+              "pattern": "^[a-z][a-z0-9_]{2,63}$",
+              "title": "Reason Template Key",
+              "type": "string"
+            },
+            "sales_gap_tier": {
+              "enum": [
+                "large",
+                "moderate",
+                "small",
+                "unknown"
+              ],
+              "title": "Sales Gap Tier",
+              "type": "string"
+            },
+            "sku_width_gap": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Sku Width Gap"
+            },
+            "tier": {
+              "enum": [
+                "high",
+                "medium",
+                "watch"
+              ],
+              "title": "Tier",
+              "type": "string"
+            }
+          },
+          "required": [
+            "anon_store_id",
+            "format_code",
+            "tier",
+            "rank_in_format",
+            "sales_gap_tier",
+            "evidence_facts",
+            "reason_template_key"
+          ],
+          "title": "HighPotentialExistingOut",
+          "type": "object"
+        },
+        "HighPotentialProspectOut": {
+          "additionalProperties": false,
+          "properties": {
+            "anon_prospect_id": {
+              "pattern": "^PR_[A-Za-z0-9]{4,20}$",
+              "title": "Anon Prospect Id",
+              "type": "string"
+            },
+            "chain_warning": {
+              "default": false,
+              "title": "Chain Warning",
+              "type": "boolean"
+            },
+            "evidence_facts": {
+              "$ref": "#/$defs/EvidenceFactsOut"
+            },
+            "format_code": {
+              "enum": [
+                "cvs_chain",
+                "mini_mart",
+                "supermarket",
+                "restaurant_dining",
+                "tobacco_liquor",
+                "school_campus_shop",
+                "wholesale_b2b",
+                "specialty_other"
+              ],
+              "title": "Format Code",
+              "type": "string"
+            },
+            "rank_in_format": {
+              "minimum": 1,
+              "title": "Rank In Format",
+              "type": "integer"
+            },
+            "reason_slots": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "title": "Reason Slots",
+              "type": "object"
+            },
+            "reason_template_key": {
+              "pattern": "^[a-z][a-z0-9_]{2,63}$",
+              "title": "Reason Template Key",
+              "type": "string"
+            },
+            "tier": {
+              "enum": [
+                "high",
+                "medium",
+                "watch"
+              ],
+              "title": "Tier",
+              "type": "string"
+            },
+            "top_categories": {
+              "items": {
+                "enum": [
+                  "rtd_beverage",
+                  "packaged_water",
+                  "dairy_chilled",
+                  "ice_cream_frozen",
+                  "snack_food",
+                  "staple_grain_oil",
+                  "liquor_alcohol",
+                  "condiment_catering",
+                  "other_fmcg"
+                ],
+                "type": "string"
+              },
+              "maxItems": 5,
+              "title": "Top Categories",
+              "type": "array"
+            },
+            "trade_area_source": {
+              "enum": [
+                "POI_STATIC_PRIOR",
+                "POI_STALE_PRIOR",
+                "NONE"
+              ],
+              "title": "Trade Area Source",
+              "type": "string"
+            }
+          },
+          "required": [
+            "anon_prospect_id",
+            "format_code",
+            "tier",
+            "rank_in_format",
+            "trade_area_source",
+            "evidence_facts",
+            "reason_template_key"
+          ],
+          "title": "HighPotentialProspectOut",
+          "type": "object"
+        },
+        "OutletScoringResponse": {
+          "additionalProperties": false,
+          "properties": {
+            "as_of_date": {
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+              "title": "As Of Date",
+              "type": "string"
+            },
+            "contract_version": {
+              "const": "1.0",
+              "default": "1.0",
+              "title": "Contract Version",
+              "type": "string"
+            },
+            "degraded_flags": {
+              "items": {
+                "type": "string"
+              },
+              "title": "Degraded Flags",
+              "type": "array"
+            },
+            "engine_version": {
+              "title": "Engine Version",
+              "type": "string"
+            },
+            "gap_sell_items": {
+              "items": {
+                "$ref": "#/$defs/GapSellItemOut"
+              },
+              "title": "Gap Sell Items",
+              "type": "array"
+            },
+            "high_potential_existing_stores": {
+              "items": {
+                "$ref": "#/$defs/HighPotentialExistingOut"
+              },
+              "title": "High Potential Existing Stores",
+              "type": "array"
+            },
+            "high_potential_prospects": {
+              "items": {
+                "$ref": "#/$defs/HighPotentialProspectOut"
+              },
+              "title": "High Potential Prospects",
+              "type": "array"
+            },
+            "store_classifications": {
+              "items": {
+                "$ref": "#/$defs/StoreClassificationOut"
+              },
+              "title": "Store Classifications",
+              "type": "array"
+            }
+          },
+          "required": [
+            "engine_version",
+            "as_of_date",
+            "store_classifications",
+            "high_potential_prospects",
+            "high_potential_existing_stores",
+            "gap_sell_items"
+          ],
+          "title": "OutletScoringResponse",
+          "type": "object"
+        },
+        "StoreClassificationOut": {
+          "additionalProperties": false,
+          "properties": {
+            "anon_store_id": {
+              "pattern": "^S_[A-Za-z0-9]{4,20}$",
+              "title": "Anon Store Id",
+              "type": "string"
+            },
+            "cross_check_mismatch_code": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Cross Check Mismatch Code"
+            },
+            "secondary_trade_area_code": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "C1_RESIDENTIAL",
+                    "C2_OFFICE",
+                    "C3_SCHOOL",
+                    "C4_INDUSTRIAL",
+                    "C5_HOSPITAL",
+                    "C6_TRANSPORT",
+                    "C7_DINING_LEISURE",
+                    "C8_MIXED",
+                    "UNKNOWN"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Secondary Trade Area Code"
+            },
+            "segment_id": {
+              "pattern": "^[A-Za-z0-9_:-]{3,64}$",
+              "title": "Segment Id",
+              "type": "string"
+            },
+            "segment_relax_level": {
+              "enum": [
+                "L1",
+                "L2",
+                "L3"
+              ],
+              "title": "Segment Relax Level",
+              "type": "string"
+            },
+            "trade_area_code": {
+              "enum": [
+                "C1_RESIDENTIAL",
+                "C2_OFFICE",
+                "C3_SCHOOL",
+                "C4_INDUSTRIAL",
+                "C5_HOSPITAL",
+                "C6_TRANSPORT",
+                "C7_DINING_LEISURE",
+                "C8_MIXED",
+                "UNKNOWN"
+              ],
+              "title": "Trade Area Code",
+              "type": "string"
+            },
+            "trade_area_source": {
+              "enum": [
+                "POI_STATIC_PRIOR",
+                "POI_STALE_PRIOR",
+                "NONE"
+              ],
+              "title": "Trade Area Source",
+              "type": "string"
+            }
+          },
+          "required": [
+            "anon_store_id",
+            "trade_area_code",
+            "trade_area_source",
+            "segment_id",
+            "segment_relax_level"
+          ],
+          "title": "StoreClassificationOut",
+          "type": "object"
+        }
+      },
+      "additionalProperties": false,
+      "properties": {
+        "contract_version": {
+          "const": "1.0",
+          "default": "1.0",
+          "title": "Contract Version",
+          "type": "string"
+        },
+        "encrypted_result": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EncryptedEnvelopeOut"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "error_code": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Error Code"
+        },
+        "job_id": {
+          "pattern": "^job_[a-f0-9]{16,32}$",
+          "title": "Job Id",
+          "type": "string"
+        },
+        "result": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OutletScoringResponse"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "status": {
+          "enum": [
+            "queued",
+            "running",
+            "completed",
+            "failed",
+            "expired"
+          ],
+          "title": "Status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "job_id",
+        "status"
+      ],
+      "title": "AsyncJobStatusResponse",
+      "type": "object"
+    },
+    "AsyncJobSubmitResponse": {
+      "additionalProperties": false,
+      "properties": {
+        "contract_version": {
+          "const": "1.0",
+          "default": "1.0",
+          "title": "Contract Version",
+          "type": "string"
+        },
+        "encrypted_at_rest_in_memory": {
+          "title": "Encrypted At Rest In Memory",
+          "type": "boolean"
+        },
+        "job_id": {
+          "pattern": "^job_[a-f0-9]{16,32}$",
+          "title": "Job Id",
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "queued",
+            "running",
+            "completed"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "ttl_seconds": {
+          "title": "Ttl Seconds",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "job_id",
+        "status",
+        "ttl_seconds",
+        "encrypted_at_rest_in_memory"
+      ],
+      "title": "AsyncJobSubmitResponse",
+      "type": "object"
+    },
+    "CapabilitiesResponse": {
+      "$defs": {
+        "SkillCapability": {
+          "additionalProperties": false,
+          "properties": {
+            "description_key": {
+              "pattern": "^[a-z][a-z0-9_]{2,63}$",
+              "title": "Description Key",
+              "type": "string"
+            },
+            "enabled": {
+              "title": "Enabled",
+              "type": "boolean"
+            },
+            "endpoint": {
+              "title": "Endpoint",
+              "type": "string"
+            },
+            "methodology_source_ref": {
+              "title": "Methodology Source Ref",
+              "type": "string"
+            },
+            "requires_amap_priors": {
+              "title": "Requires Amap Priors",
+              "type": "boolean"
+            },
+            "skill_id": {
+              "title": "Skill Id",
+              "type": "string"
+            },
+            "tier": {
+              "enum": [
+                "A",
+                "B"
+              ],
+              "title": "Tier",
+              "type": "string"
+            },
+            "version": {
+              "title": "Version",
+              "type": "string"
+            }
+          },
+          "required": [
+            "skill_id",
+            "endpoint",
+            "tier",
+            "enabled",
+            "requires_amap_priors",
+            "version",
+            "methodology_source_ref",
+            "description_key"
+          ],
+          "title": "SkillCapability",
+          "type": "object"
+        }
+      },
+      "additionalProperties": false,
+      "properties": {
+        "contract_version": {
+          "const": "1.0",
+          "default": "1.0",
+          "title": "Contract Version",
+          "type": "string"
+        },
+        "daily_diagnosis_remaining": {
+          "title": "Daily Diagnosis Remaining",
+          "type": "integer"
+        },
+        "daily_outlet_scoring_remaining": {
+          "title": "Daily Outlet Scoring Remaining",
+          "type": "integer"
+        },
+        "engine_version": {
+          "title": "Engine Version",
+          "type": "string"
+        },
+        "job_ttl_seconds": {
+          "title": "Job Ttl Seconds",
+          "type": "integer"
+        },
+        "max_stores_async": {
+          "title": "Max Stores Async",
+          "type": "integer"
+        },
+        "max_stores_sync": {
+          "title": "Max Stores Sync",
+          "type": "integer"
+        },
+        "skills": {
+          "items": {
+            "$ref": "#/$defs/SkillCapability"
+          },
+          "title": "Skills",
+          "type": "array"
+        }
+      },
+      "required": [
+        "engine_version",
+        "skills",
+        "daily_outlet_scoring_remaining",
+        "daily_diagnosis_remaining",
+        "max_stores_sync",
+        "max_stores_async",
+        "job_ttl_seconds"
+      ],
+      "title": "CapabilitiesResponse",
+      "type": "object"
+    },
+    "ExpertDiagnosisRequest": {
+      "$defs": {
+        "Churn4LedgerContext": {
+          "additionalProperties": false,
+          "properties": {
+            "active_other_skus_30d": {
+              "default": 0,
+              "maximum": 5000,
+              "minimum": 0,
+              "title": "Active Other Skus 30D",
+              "type": "integer"
+            },
+            "anon_store_id": {
+              "pattern": "^S_[A-Za-z0-9]{4,20}$",
+              "title": "Anon Store Id",
+              "type": "string"
+            },
+            "ar_overdue_bucket": {
+              "default": "unknown",
+              "enum": [
+                "none",
+                "1_30d",
+                "31_60d",
+                "gt_60d",
+                "unknown"
+              ],
+              "title": "Ar Overdue Bucket",
+              "type": "string"
+            },
+            "credit_hold_flag": {
+              "default": false,
+              "title": "Credit Hold Flag",
+              "type": "boolean"
+            },
+            "days_since_last": {
+              "maximum": 1095,
+              "minimum": 0,
+              "title": "Days Since Last",
+              "type": "integer"
+            },
+            "is_chain_hq_billed": {
+              "default": false,
+              "title": "Is Chain Hq Billed",
+              "type": "boolean"
+            },
+            "median_cycle_days": {
+              "maximum": 365,
+              "minimum": 1,
+              "title": "Median Cycle Days",
+              "type": "integer"
+            },
+            "order_count_history": {
+              "maximum": 10000,
+              "minimum": 0,
+              "title": "Order Count History",
+              "type": "integer"
+            },
+            "price_change_band": {
+              "default": "unknown",
+              "enum": [
+                "down",
+                "stable",
+                "up_lt_5pct",
+                "up_ge_5pct",
+                "unknown"
+              ],
+              "title": "Price Change Band",
+              "type": "string"
+            },
+            "recent_return_rate_band": {
+              "default": "unknown",
+              "enum": [
+                "none",
+                "low_lt_2pct",
+                "mid_2_5pct",
+                "high_5_10pct",
+                "severe_gt_10pct",
+                "unknown"
+              ],
+              "title": "Recent Return Rate Band",
+              "type": "string"
+            },
+            "return_spike_flag": {
+              "default": false,
+              "title": "Return Spike Flag",
+              "type": "boolean"
+            },
+            "seasonal_tag": {
+              "default": "normal",
+              "enum": [
+                "normal",
+                "school_holiday",
+                "off_season",
+                "post_festival_digest",
+                "renovation_suspected",
+                "peak_season"
+              ],
+              "title": "Seasonal Tag",
+              "type": "string"
+            }
+          },
+          "required": [
+            "anon_store_id",
+            "median_cycle_days",
+            "days_since_last",
+            "order_count_history"
+          ],
+          "title": "Churn4LedgerContext",
+          "type": "object"
+        },
+        "InversionTierCounts": {
+          "additionalProperties": false,
+          "properties": {
+            "L1": {
+              "default": 0,
+              "maximum": 100000,
+              "minimum": 0,
+              "title": "L1",
+              "type": "integer"
+            },
+            "L2": {
+              "default": 0,
+              "maximum": 100000,
+              "minimum": 0,
+              "title": "L2",
+              "type": "integer"
+            },
+            "L3": {
+              "default": 0,
+              "maximum": 100000,
+              "minimum": 0,
+              "title": "L3",
+              "type": "integer"
+            }
+          },
+          "title": "InversionTierCounts",
+          "type": "object"
+        },
+        "MarginCashBleedContext": {
+          "additionalProperties": false,
+          "properties": {
+            "anon_scope_id": {
+              "pattern": "^(S|SC|B|C|T)_[A-Za-z0-9]{2,20}$",
+              "title": "Anon Scope Id",
+              "type": "string"
+            },
+            "ar_overdue_bucket": {
+              "default": "unknown",
+              "enum": [
+                "none",
+                "1_30d",
+                "31_60d",
+                "gt_60d",
+                "unknown"
+              ],
+              "title": "Ar Overdue Bucket",
+              "type": "string"
+            },
+            "expiry_risk_sku_count": {
+              "default": 0,
+              "maximum": 100000,
+              "minimum": 0,
+              "title": "Expiry Risk Sku Count",
+              "type": "integer"
+            },
+            "inversion_tier_counts": {
+              "$ref": "#/$defs/InversionTierCounts"
+            },
+            "margin_band": {
+              "default": "unknown",
+              "enum": [
+                "negative",
+                "below_floor",
+                "normal",
+                "unknown"
+              ],
+              "title": "Margin Band",
+              "type": "string"
+            },
+            "margin_trend_band": {
+              "default": "unknown",
+              "enum": [
+                "sharp_drop",
+                "mild_drop",
+                "stable",
+                "improved",
+                "unknown"
+              ],
+              "title": "Margin Trend Band",
+              "type": "string"
+            },
+            "missing_cost_ratio_band": {
+              "default": "none",
+              "enum": [
+                "none",
+                "low_lt_10pct",
+                "mid_10_30pct",
+                "high_gt_30pct",
+                "all_missing"
+              ],
+              "title": "Missing Cost Ratio Band",
+              "type": "string"
+            },
+            "negative_margin_sku_count": {
+              "default": 0,
+              "maximum": 100000,
+              "minimum": 0,
+              "title": "Negative Margin Sku Count",
+              "type": "integer"
+            },
+            "safety_floor_codes": {
+              "items": {
+                "enum": [
+                  "sf_01",
+                  "sf_02",
+                  "sf_03",
+                  "sf_04",
+                  "sf_05",
+                  "sf_06"
+                ],
+                "type": "string"
+              },
+              "maxItems": 6,
+              "title": "Safety Floor Codes",
+              "type": "array"
+            },
+            "unallocated_receipt_flag": {
+              "default": false,
+              "title": "Unallocated Receipt Flag",
+              "type": "boolean"
+            },
+            "unclaimed_promo_expiring_count": {
+              "default": 0,
+              "maximum": 10000,
+              "minimum": 0,
+              "title": "Unclaimed Promo Expiring Count",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "anon_scope_id"
+          ],
+          "title": "MarginCashBleedContext",
+          "type": "object"
+        },
+        "TenantConfirmedParams": {
+          "additionalProperties": false,
+          "properties": {
+            "cross_month_settlement": {
+              "default": false,
+              "title": "Cross Month Settlement",
+              "type": "boolean"
+            },
+            "peak_season_active": {
+              "default": false,
+              "title": "Peak Season Active",
+              "type": "boolean"
+            },
+            "promo_settlement_lag": {
+              "default": false,
+              "title": "Promo Settlement Lag",
+              "type": "boolean"
+            },
+            "school_holiday_active": {
+              "default": false,
+              "title": "School Holiday Active",
+              "type": "boolean"
+            }
+          },
+          "title": "TenantConfirmedParams",
+          "type": "object"
+        }
+      },
+      "additionalProperties": false,
+      "properties": {
+        "as_of_date": {
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "title": "As Of Date",
+          "type": "string"
+        },
+        "caller_role": {
+          "enum": [
+            "admin",
+            "boss",
+            "finance",
+            "ops",
+            "scm",
+            "sales"
+          ],
+          "title": "Caller Role",
+          "type": "string"
+        },
+        "contract_version": {
+          "const": "1.0",
+          "default": "1.0",
+          "title": "Contract Version",
+          "type": "string"
+        },
+        "entity_context": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Churn4LedgerContext"
+            },
+            {
+              "$ref": "#/$defs/MarginCashBleedContext"
+            }
+          ],
+          "title": "Entity Context"
+        },
+        "skill_id": {
+          "enum": [
+            "churn_4ledger_attribution",
+            "margin_and_cash_bleed_stop"
+          ],
+          "title": "Skill Id",
+          "type": "string"
+        },
+        "tenant_confirmed_params": {
+          "$ref": "#/$defs/TenantConfirmedParams"
+        }
+      },
+      "required": [
+        "skill_id",
+        "caller_role",
+        "as_of_date",
+        "entity_context"
+      ],
+      "title": "ExpertDiagnosisRequest",
+      "type": "object"
+    },
+    "ExpertDiagnosisResponse": {
+      "$defs": {
+        "BossOptionOut": {
+          "additionalProperties": false,
+          "properties": {
+            "action_template_key": {
+              "pattern": "^[a-z][a-z0-9_]{2,63}$",
+              "title": "Action Template Key",
+              "type": "string"
+            },
+            "option_id": {
+              "pattern": "^OPT_[A-Z0-9_]{2,32}$",
+              "title": "Option Id",
+              "type": "string"
+            },
+            "owner_role": {
+              "enum": [
+                "boss",
+                "finance",
+                "ops",
+                "scm",
+                "sales_manager"
+              ],
+              "title": "Owner Role",
+              "type": "string"
+            },
+            "slots": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "title": "Slots",
+              "type": "object"
+            },
+            "tradeoff_template_key": {
+              "pattern": "^[a-z][a-z0-9_]{2,63}$",
+              "title": "Tradeoff Template Key",
+              "type": "string"
+            }
+          },
+          "required": [
+            "option_id",
+            "action_template_key",
+            "tradeoff_template_key",
+            "owner_role"
+          ],
+          "title": "BossOptionOut",
+          "type": "object"
+        },
+        "CounterExampleOut": {
+          "additionalProperties": false,
+          "properties": {
+            "code": {
+              "pattern": "^[A-Z][A-Z0-9_]{2,48}$",
+              "title": "Code",
+              "type": "string"
+            },
+            "slots": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "title": "Slots",
+              "type": "object"
+            },
+            "template_key": {
+              "pattern": "^[a-z][a-z0-9_]{2,63}$",
+              "title": "Template Key",
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "template_key"
+          ],
+          "title": "CounterExampleOut",
+          "type": "object"
+        },
+        "FollowupErpCheckOut": {
+          "additionalProperties": false,
+          "properties": {
+            "check_days": {
+              "enum": [
+                7,
+                14,
+                30
+              ],
+              "title": "Check Days",
+              "type": "integer"
+            },
+            "metric_code": {
+              "pattern": "^[a-z][a-z0-9_]{2,48}$",
+              "title": "Metric Code",
+              "type": "string"
+            },
+            "template_key": {
+              "pattern": "^[a-z][a-z0-9_]{2,63}$",
+              "title": "Template Key",
+              "type": "string"
+            }
+          },
+          "required": [
+            "check_days",
+            "metric_code",
+            "template_key"
+          ],
+          "title": "FollowupErpCheckOut",
+          "type": "object"
+        }
+      },
+      "additionalProperties": false,
+      "properties": {
+        "boss_options": {
+          "items": {
+            "$ref": "#/$defs/BossOptionOut"
+          },
+          "maxItems": 3,
+          "title": "Boss Options",
+          "type": "array"
+        },
+        "confidence_grade": {
+          "enum": [
+            "high",
+            "medium",
+            "low",
+            "insufficient_data"
+          ],
+          "title": "Confidence Grade",
+          "type": "string"
+        },
+        "contract_version": {
+          "const": "1.0",
+          "default": "1.0",
+          "title": "Contract Version",
+          "type": "string"
+        },
+        "diagnosis_label_key": {
+          "pattern": "^[a-z][a-z0-9_]{2,63}$",
+          "title": "Diagnosis Label Key",
+          "type": "string"
+        },
+        "diagnosis_type_code": {
+          "pattern": "^[A-Z][A-Z0-9_]{2,48}$",
+          "title": "Diagnosis Type Code",
+          "type": "string"
+        },
+        "engine_version": {
+          "title": "Engine Version",
+          "type": "string"
+        },
+        "followup_erp_checks": {
+          "items": {
+            "$ref": "#/$defs/FollowupErpCheckOut"
+          },
+          "maxItems": 4,
+          "title": "Followup Erp Checks",
+          "type": "array"
+        },
+        "local_docs_to_check": {
+          "items": {
+            "enum": [
+              "recent_orders",
+              "recent_returns",
+              "ar_aging_detail",
+              "credit_limit_policy",
+              "reversal_orders",
+              "price_policies",
+              "unverified_promo_vouchers",
+              "cost_missing_skus",
+              "expiry_batch_stock",
+              "unallocated_bank_receipts"
+            ],
+            "type": "string"
+          },
+          "title": "Local Docs To Check",
+          "type": "array"
+        },
+        "matched_counter_examples": {
+          "items": {
+            "$ref": "#/$defs/CounterExampleOut"
+          },
+          "title": "Matched Counter Examples",
+          "type": "array"
+        },
+        "methodology_source_ref": {
+          "pattern": "^[A-Z0-9_-]{4,64}$",
+          "title": "Methodology Source Ref",
+          "type": "string"
+        },
+        "secondary_factor_codes": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 6,
+          "title": "Secondary Factor Codes",
+          "type": "array"
+        },
+        "skill_id": {
+          "enum": [
+            "churn_4ledger_attribution",
+            "margin_and_cash_bleed_stop"
+          ],
+          "title": "Skill Id",
+          "type": "string"
+        },
+        "summary_slots": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "title": "Summary Slots",
+          "type": "object"
+        },
+        "summary_template_key": {
+          "pattern": "^[a-z][a-z0-9_]{2,63}$",
+          "title": "Summary Template Key",
+          "type": "string"
+        }
+      },
+      "required": [
+        "engine_version",
+        "skill_id",
+        "diagnosis_type_code",
+        "diagnosis_label_key",
+        "confidence_grade",
+        "summary_template_key",
+        "methodology_source_ref"
+      ],
+      "title": "ExpertDiagnosisResponse",
+      "type": "object"
+    },
+    "OutletScoringJobRequest": {
+      "$defs": {
+        "CompetitorBandsInput": {
+          "additionalProperties": false,
+          "properties": {
+            "300_600m": {
+              "default": "0",
+              "enum": [
+                "0",
+                "1_2",
+                "3_5",
+                "gt_5"
+              ],
+              "title": "300 600M",
+              "type": "string"
+            },
+            "600_1000m": {
+              "default": "0",
+              "enum": [
+                "0",
+                "1_2",
+                "3_5",
+                "gt_5"
+              ],
+              "title": "600 1000M",
+              "type": "string"
+            },
+            "lt_300m": {
+              "default": "0",
+              "enum": [
+                "0",
+                "1_2",
+                "3_5",
+                "gt_5"
+              ],
+              "title": "Lt 300M",
+              "type": "string"
+            }
+          },
+          "title": "CompetitorBandsInput",
+          "type": "object"
+        },
+        "FacilityCountsInput": {
+          "additionalProperties": false,
+          "properties": {
+            "convenience_retail": {
+              "default": "0",
+              "enum": [
+                "0",
+                "1_2",
+                "3_5",
+                "6_10",
+                "gt_10"
+              ],
+              "title": "Convenience Retail",
+              "type": "string"
+            },
+            "factory_park": {
+              "default": "0",
+              "enum": [
+                "0",
+                "1_2",
+                "3_5",
+                "6_10",
+                "gt_10"
+              ],
+              "title": "Factory Park",
+              "type": "string"
+            },
+            "food_entertainment": {
+              "default": "0",
+              "enum": [
+                "0",
+                "1_2",
+                "3_5",
+                "6_10",
+                "gt_10"
+              ],
+              "title": "Food Entertainment",
+              "type": "string"
+            },
+            "hospital": {
+              "default": "0",
+              "enum": [
+                "0",
+                "1_2",
+                "3_5",
+                "6_10",
+                "gt_10"
+              ],
+              "title": "Hospital",
+              "type": "string"
+            },
+            "office": {
+              "default": "0",
+              "enum": [
+                "0",
+                "1_2",
+                "3_5",
+                "6_10",
+                "gt_10"
+              ],
+              "title": "Office",
+              "type": "string"
+            },
+            "residential": {
+              "default": "0",
+              "enum": [
+                "0",
+                "1_2",
+                "3_5",
+                "6_10",
+                "gt_10"
+              ],
+              "title": "Residential",
+              "type": "string"
+            },
+            "school": {
+              "default": "0",
+              "enum": [
+                "0",
+                "1_2",
+                "3_5",
+                "6_10",
+                "gt_10"
+              ],
+              "title": "School",
+              "type": "string"
+            },
+            "transport": {
+              "default": "0",
+              "enum": [
+                "0",
+                "1_2",
+                "3_5",
+                "6_10",
+                "gt_10"
+              ],
+              "title": "Transport",
+              "type": "string"
+            }
+          },
+          "title": "FacilityCountsInput",
+          "type": "object"
+        },
+        "GridPriorInput": {
+          "additionalProperties": false,
+          "properties": {
+            "anon_grid_id": {
+              "pattern": "^G_[A-Za-z0-9]{4,20}$",
+              "title": "Anon Grid Id",
+              "type": "string"
+            },
+            "competitor_bands": {
+              "$ref": "#/$defs/CompetitorBandsInput"
+            },
+            "facility_counts": {
+              "$ref": "#/$defs/FacilityCountsInput"
+            },
+            "observed_age_band": {
+              "default": "fresh_le_90d",
+              "enum": [
+                "fresh_le_90d",
+                "normal_91_180d",
+                "stale_gt_180d"
+              ],
+              "title": "Observed Age Band",
+              "type": "string"
+            }
+          },
+          "required": [
+            "anon_grid_id",
+            "facility_counts"
+          ],
+          "title": "GridPriorInput",
+          "type": "object"
+        },
+        "ProductInput": {
+          "additionalProperties": false,
+          "properties": {
+            "anon_brand_series": {
+              "pattern": "^B_[A-Za-z0-9]{2,20}$",
+              "title": "Anon Brand Series",
+              "type": "string"
+            },
+            "anon_sku_id": {
+              "pattern": "^P_[A-Za-z0-9]{4,20}$",
+              "title": "Anon Sku Id",
+              "type": "string"
+            },
+            "attr_tags": {
+              "items": {
+                "enum": [
+                  "cold_chain",
+                  "freezer",
+                  "short_shelf",
+                  "high_value",
+                  "seasonal_summer",
+                  "seasonal_winter"
+                ],
+                "type": "string"
+              },
+              "maxItems": 6,
+              "title": "Attr Tags",
+              "type": "array"
+            },
+            "channel_scope": {
+              "default": "all_channels",
+              "enum": [
+                "all_channels",
+                "modern_retail",
+                "traditional_gt",
+                "catering_only",
+                "campus_office",
+                "liquor_specialty"
+              ],
+              "title": "Channel Scope",
+              "type": "string"
+            },
+            "has_active_promo": {
+              "default": false,
+              "title": "Has Active Promo",
+              "type": "boolean"
+            },
+            "pack_tier": {
+              "default": "unknown",
+              "enum": [
+                "single_rtd",
+                "share",
+                "family",
+                "catering_bulk",
+                "gift",
+                "unknown"
+              ],
+              "title": "Pack Tier",
+              "type": "string"
+            },
+            "promo_days_left": {
+              "anyOf": [
+                {
+                  "maximum": 365,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Promo Days Left"
+            },
+            "std_category": {
+              "enum": [
+                "rtd_beverage",
+                "packaged_water",
+                "dairy_chilled",
+                "ice_cream_frozen",
+                "snack_food",
+                "staple_grain_oil",
+                "liquor_alcohol",
+                "condiment_catering",
+                "other_fmcg"
+              ],
+              "title": "Std Category",
+              "type": "string"
+            },
+            "stock_state": {
+              "default": "unknown",
+              "enum": [
+                "available",
+                "out_of_stock",
+                "unknown"
+              ],
+              "title": "Stock State",
+              "type": "string"
+            }
+          },
+          "required": [
+            "anon_sku_id",
+            "std_category",
+            "anon_brand_series"
+          ],
+          "title": "ProductInput",
+          "type": "object"
+        },
+        "ProspectBusinessProxy": {
+          "additionalProperties": false,
+          "properties": {
+            "cost_band": {
+              "default": "unknown",
+              "enum": [
+                "low",
+                "mid",
+                "high",
+                "unknown"
+              ],
+              "title": "Cost Band",
+              "type": "string"
+            },
+            "open_status": {
+              "default": "unknown",
+              "enum": [
+                "open",
+                "suspected_closed",
+                "unknown"
+              ],
+              "title": "Open Status",
+              "type": "string"
+            },
+            "rating_band": {
+              "default": "unknown",
+              "enum": [
+                "low",
+                "mid",
+                "high",
+                "unknown"
+              ],
+              "title": "Rating Band",
+              "type": "string"
+            }
+          },
+          "title": "ProspectBusinessProxy",
+          "type": "object"
+        },
+        "ProspectInput": {
+          "additionalProperties": false,
+          "properties": {
+            "anon_grid_id": {
+              "anyOf": [
+                {
+                  "pattern": "^G_[A-Za-z0-9]{4,20}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Anon Grid Id"
+            },
+            "anon_prospect_id": {
+              "pattern": "^PR_[A-Za-z0-9]{4,20}$",
+              "title": "Anon Prospect Id",
+              "type": "string"
+            },
+            "business_proxy": {
+              "$ref": "#/$defs/ProspectBusinessProxy"
+            },
+            "chain_signal": {
+              "default": "unknown",
+              "enum": [
+                "known_central_buy",
+                "suspected_chain",
+                "independent",
+                "unknown"
+              ],
+              "title": "Chain Signal",
+              "type": "string"
+            },
+            "format_code": {
+              "enum": [
+                "cvs_chain",
+                "mini_mart",
+                "supermarket",
+                "restaurant_dining",
+                "tobacco_liquor",
+                "school_campus_shop",
+                "wholesale_b2b",
+                "specialty_other"
+              ],
+              "title": "Format Code",
+              "type": "string"
+            },
+            "nearby_same_format_store_ids": {
+              "items": {
+                "pattern": "^S_[A-Za-z0-9]{4,20}$",
+                "type": "string"
+              },
+              "maxItems": 200,
+              "title": "Nearby Same Format Store Ids",
+              "type": "array"
+            },
+            "nearest_active_store_id": {
+              "anyOf": [
+                {
+                  "pattern": "^S_[A-Za-z0-9]{4,20}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Nearest Active Store Id"
+            },
+            "nearest_distance_band": {
+              "default": "unknown",
+              "enum": [
+                "le_300m",
+                "300_800m",
+                "800_1500m",
+                "1500_3000m",
+                "gt_3000m",
+                "unknown"
+              ],
+              "title": "Nearest Distance Band",
+              "type": "string"
+            }
+          },
+          "required": [
+            "anon_prospect_id",
+            "format_code"
+          ],
+          "title": "ProspectInput",
+          "type": "object"
+        },
+        "StoreInput": {
+          "additionalProperties": false,
+          "properties": {
+            "active_sku_count_60d": {
+              "default": 0,
+              "maximum": 10000,
+              "minimum": 0,
+              "title": "Active Sku Count 60D",
+              "type": "integer"
+            },
+            "anon_grid_id": {
+              "anyOf": [
+                {
+                  "pattern": "^G_[A-Za-z0-9]{4,20}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Anon Grid Id"
+            },
+            "anon_store_id": {
+              "pattern": "^S_[A-Za-z0-9]{4,20}$",
+              "title": "Anon Store Id",
+              "type": "string"
+            },
+            "chain_signal": {
+              "default": "unknown",
+              "enum": [
+                "known_central_buy",
+                "suspected_chain",
+                "independent",
+                "unknown"
+              ],
+              "title": "Chain Signal",
+              "type": "string"
+            },
+            "credit_blocked": {
+              "default": false,
+              "title": "Credit Blocked",
+              "type": "boolean"
+            },
+            "format_code": {
+              "enum": [
+                "cvs_chain",
+                "mini_mart",
+                "supermarket",
+                "restaurant_dining",
+                "tobacco_liquor",
+                "school_campus_shop",
+                "wholesale_b2b",
+                "specialty_other"
+              ],
+              "title": "Format Code",
+              "type": "string"
+            },
+            "has_cooler": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Has Cooler"
+            },
+            "has_freezer": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Has Freezer"
+            },
+            "hist_category_share": {
+              "additionalProperties": {
+                "type": "number"
+              },
+              "propertyNames": {
+                "enum": [
+                  "rtd_beverage",
+                  "packaged_water",
+                  "dairy_chilled",
+                  "ice_cream_frozen",
+                  "snack_food",
+                  "staple_grain_oil",
+                  "liquor_alcohol",
+                  "condiment_catering",
+                  "other_fmcg"
+                ]
+              },
+              "title": "Hist Category Share",
+              "type": "object"
+            },
+            "monthly_sales_quantile": {
+              "anyOf": [
+                {
+                  "maximum": 1.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Monthly Sales Quantile"
+            },
+            "obs_60d_complete": {
+              "default": true,
+              "title": "Obs 60D Complete",
+              "type": "boolean"
+            },
+            "obs_90d_complete": {
+              "default": true,
+              "title": "Obs 90D Complete",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "anon_store_id",
+            "format_code"
+          ],
+          "title": "StoreInput",
+          "type": "object"
+        },
+        "StoreSkuFactInput": {
+          "additionalProperties": false,
+          "properties": {
+            "anon_sku_id": {
+              "pattern": "^P_[A-Za-z0-9]{4,20}$",
+              "title": "Anon Sku Id",
+              "type": "string"
+            },
+            "anon_store_id": {
+              "pattern": "^S_[A-Za-z0-9]{4,20}$",
+              "title": "Anon Store Id",
+              "type": "string"
+            },
+            "bought_in_90d": {
+              "default": true,
+              "title": "Bought In 90D",
+              "type": "boolean"
+            },
+            "net_purchase_days_60d": {
+              "maximum": 60,
+              "minimum": 0,
+              "title": "Net Purchase Days 60D",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "anon_store_id",
+            "anon_sku_id",
+            "net_purchase_days_60d"
+          ],
+          "title": "StoreSkuFactInput",
+          "type": "object"
+        },
+        "WeatherSeasonContext": {
+          "additionalProperties": false,
+          "properties": {
+            "precip_band": {
+              "default": "unknown",
+              "enum": [
+                "dry",
+                "light",
+                "heavy",
+                "unknown"
+              ],
+              "title": "Precip Band",
+              "type": "string"
+            },
+            "temp_band": {
+              "default": "unknown",
+              "enum": [
+                "cold",
+                "mild",
+                "warm",
+                "hot",
+                "unknown"
+              ],
+              "title": "Temp Band",
+              "type": "string"
+            },
+            "upcoming_festival_band": {
+              "default": "none",
+              "enum": [
+                "none",
+                "within_14d",
+                "within_30d"
+              ],
+              "title": "Upcoming Festival Band",
+              "type": "string"
+            }
+          },
+          "title": "WeatherSeasonContext",
+          "type": "object"
+        }
+      },
+      "additionalProperties": false,
+      "properties": {
+        "as_of_date": {
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "title": "As Of Date",
+          "type": "string"
+        },
+        "context_weather_season": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WeatherSeasonContext"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "contract_version": {
+          "const": "1.0",
+          "default": "1.0",
+          "title": "Contract Version",
+          "type": "string"
+        },
+        "focus_sku_ids": {
+          "items": {
+            "pattern": "^P_[A-Za-z0-9]{4,20}$",
+            "type": "string"
+          },
+          "maxItems": 200,
+          "title": "Focus Sku Ids",
+          "type": "array"
+        },
+        "grids": {
+          "items": {
+            "$ref": "#/$defs/GridPriorInput"
+          },
+          "maxItems": 2000,
+          "title": "Grids",
+          "type": "array"
+        },
+        "has_amap_priors": {
+          "default": false,
+          "title": "Has Amap Priors",
+          "type": "boolean"
+        },
+        "products": {
+          "items": {
+            "$ref": "#/$defs/ProductInput"
+          },
+          "maxItems": 2000,
+          "title": "Products",
+          "type": "array"
+        },
+        "prospects": {
+          "items": {
+            "$ref": "#/$defs/ProspectInput"
+          },
+          "maxItems": 2000,
+          "title": "Prospects",
+          "type": "array"
+        },
+        "result_encryption_pubkey_b64": {
+          "anyOf": [
+            {
+              "maxLength": 64,
+              "minLength": 40,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Result Encryption Pubkey B64"
+        },
+        "store_sku_facts": {
+          "items": {
+            "$ref": "#/$defs/StoreSkuFactInput"
+          },
+          "maxItems": 100000,
+          "title": "Store Sku Facts",
+          "type": "array"
+        },
+        "stores": {
+          "items": {
+            "$ref": "#/$defs/StoreInput"
+          },
+          "maxItems": 2000,
+          "title": "Stores",
+          "type": "array"
+        },
+        "tenant_industry_family": {
+          "default": "fmcg_comprehensive",
+          "enum": [
+            "fmcg_beverage_snack",
+            "fmcg_dairy_frozen",
+            "fmcg_grain_oil_condiment",
+            "fmcg_liquor_alcohol",
+            "fmcg_comprehensive"
+          ],
+          "title": "Tenant Industry Family",
+          "type": "string"
+        }
+      },
+      "required": [
+        "as_of_date"
+      ],
+      "title": "OutletScoringJobRequest",
+      "type": "object"
+    },
+    "OutletScoringRequest": {
+      "$defs": {
+        "CompetitorBandsInput": {
+          "additionalProperties": false,
+          "properties": {
+            "300_600m": {
+              "default": "0",
+              "enum": [
+                "0",
+                "1_2",
+                "3_5",
+                "gt_5"
+              ],
+              "title": "300 600M",
+              "type": "string"
+            },
+            "600_1000m": {
+              "default": "0",
+              "enum": [
+                "0",
+                "1_2",
+                "3_5",
+                "gt_5"
+              ],
+              "title": "600 1000M",
+              "type": "string"
+            },
+            "lt_300m": {
+              "default": "0",
+              "enum": [
+                "0",
+                "1_2",
+                "3_5",
+                "gt_5"
+              ],
+              "title": "Lt 300M",
+              "type": "string"
+            }
+          },
+          "title": "CompetitorBandsInput",
+          "type": "object"
+        },
+        "FacilityCountsInput": {
+          "additionalProperties": false,
+          "properties": {
+            "convenience_retail": {
+              "default": "0",
+              "enum": [
+                "0",
+                "1_2",
+                "3_5",
+                "6_10",
+                "gt_10"
+              ],
+              "title": "Convenience Retail",
+              "type": "string"
+            },
+            "factory_park": {
+              "default": "0",
+              "enum": [
+                "0",
+                "1_2",
+                "3_5",
+                "6_10",
+                "gt_10"
+              ],
+              "title": "Factory Park",
+              "type": "string"
+            },
+            "food_entertainment": {
+              "default": "0",
+              "enum": [
+                "0",
+                "1_2",
+                "3_5",
+                "6_10",
+                "gt_10"
+              ],
+              "title": "Food Entertainment",
+              "type": "string"
+            },
+            "hospital": {
+              "default": "0",
+              "enum": [
+                "0",
+                "1_2",
+                "3_5",
+                "6_10",
+                "gt_10"
+              ],
+              "title": "Hospital",
+              "type": "string"
+            },
+            "office": {
+              "default": "0",
+              "enum": [
+                "0",
+                "1_2",
+                "3_5",
+                "6_10",
+                "gt_10"
+              ],
+              "title": "Office",
+              "type": "string"
+            },
+            "residential": {
+              "default": "0",
+              "enum": [
+                "0",
+                "1_2",
+                "3_5",
+                "6_10",
+                "gt_10"
+              ],
+              "title": "Residential",
+              "type": "string"
+            },
+            "school": {
+              "default": "0",
+              "enum": [
+                "0",
+                "1_2",
+                "3_5",
+                "6_10",
+                "gt_10"
+              ],
+              "title": "School",
+              "type": "string"
+            },
+            "transport": {
+              "default": "0",
+              "enum": [
+                "0",
+                "1_2",
+                "3_5",
+                "6_10",
+                "gt_10"
+              ],
+              "title": "Transport",
+              "type": "string"
+            }
+          },
+          "title": "FacilityCountsInput",
+          "type": "object"
+        },
+        "GridPriorInput": {
+          "additionalProperties": false,
+          "properties": {
+            "anon_grid_id": {
+              "pattern": "^G_[A-Za-z0-9]{4,20}$",
+              "title": "Anon Grid Id",
+              "type": "string"
+            },
+            "competitor_bands": {
+              "$ref": "#/$defs/CompetitorBandsInput"
+            },
+            "facility_counts": {
+              "$ref": "#/$defs/FacilityCountsInput"
+            },
+            "observed_age_band": {
+              "default": "fresh_le_90d",
+              "enum": [
+                "fresh_le_90d",
+                "normal_91_180d",
+                "stale_gt_180d"
+              ],
+              "title": "Observed Age Band",
+              "type": "string"
+            }
+          },
+          "required": [
+            "anon_grid_id",
+            "facility_counts"
+          ],
+          "title": "GridPriorInput",
+          "type": "object"
+        },
+        "ProductInput": {
+          "additionalProperties": false,
+          "properties": {
+            "anon_brand_series": {
+              "pattern": "^B_[A-Za-z0-9]{2,20}$",
+              "title": "Anon Brand Series",
+              "type": "string"
+            },
+            "anon_sku_id": {
+              "pattern": "^P_[A-Za-z0-9]{4,20}$",
+              "title": "Anon Sku Id",
+              "type": "string"
+            },
+            "attr_tags": {
+              "items": {
+                "enum": [
+                  "cold_chain",
+                  "freezer",
+                  "short_shelf",
+                  "high_value",
+                  "seasonal_summer",
+                  "seasonal_winter"
+                ],
+                "type": "string"
+              },
+              "maxItems": 6,
+              "title": "Attr Tags",
+              "type": "array"
+            },
+            "channel_scope": {
+              "default": "all_channels",
+              "enum": [
+                "all_channels",
+                "modern_retail",
+                "traditional_gt",
+                "catering_only",
+                "campus_office",
+                "liquor_specialty"
+              ],
+              "title": "Channel Scope",
+              "type": "string"
+            },
+            "has_active_promo": {
+              "default": false,
+              "title": "Has Active Promo",
+              "type": "boolean"
+            },
+            "pack_tier": {
+              "default": "unknown",
+              "enum": [
+                "single_rtd",
+                "share",
+                "family",
+                "catering_bulk",
+                "gift",
+                "unknown"
+              ],
+              "title": "Pack Tier",
+              "type": "string"
+            },
+            "promo_days_left": {
+              "anyOf": [
+                {
+                  "maximum": 365,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Promo Days Left"
+            },
+            "std_category": {
+              "enum": [
+                "rtd_beverage",
+                "packaged_water",
+                "dairy_chilled",
+                "ice_cream_frozen",
+                "snack_food",
+                "staple_grain_oil",
+                "liquor_alcohol",
+                "condiment_catering",
+                "other_fmcg"
+              ],
+              "title": "Std Category",
+              "type": "string"
+            },
+            "stock_state": {
+              "default": "unknown",
+              "enum": [
+                "available",
+                "out_of_stock",
+                "unknown"
+              ],
+              "title": "Stock State",
+              "type": "string"
+            }
+          },
+          "required": [
+            "anon_sku_id",
+            "std_category",
+            "anon_brand_series"
+          ],
+          "title": "ProductInput",
+          "type": "object"
+        },
+        "ProspectBusinessProxy": {
+          "additionalProperties": false,
+          "properties": {
+            "cost_band": {
+              "default": "unknown",
+              "enum": [
+                "low",
+                "mid",
+                "high",
+                "unknown"
+              ],
+              "title": "Cost Band",
+              "type": "string"
+            },
+            "open_status": {
+              "default": "unknown",
+              "enum": [
+                "open",
+                "suspected_closed",
+                "unknown"
+              ],
+              "title": "Open Status",
+              "type": "string"
+            },
+            "rating_band": {
+              "default": "unknown",
+              "enum": [
+                "low",
+                "mid",
+                "high",
+                "unknown"
+              ],
+              "title": "Rating Band",
+              "type": "string"
+            }
+          },
+          "title": "ProspectBusinessProxy",
+          "type": "object"
+        },
+        "ProspectInput": {
+          "additionalProperties": false,
+          "properties": {
+            "anon_grid_id": {
+              "anyOf": [
+                {
+                  "pattern": "^G_[A-Za-z0-9]{4,20}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Anon Grid Id"
+            },
+            "anon_prospect_id": {
+              "pattern": "^PR_[A-Za-z0-9]{4,20}$",
+              "title": "Anon Prospect Id",
+              "type": "string"
+            },
+            "business_proxy": {
+              "$ref": "#/$defs/ProspectBusinessProxy"
+            },
+            "chain_signal": {
+              "default": "unknown",
+              "enum": [
+                "known_central_buy",
+                "suspected_chain",
+                "independent",
+                "unknown"
+              ],
+              "title": "Chain Signal",
+              "type": "string"
+            },
+            "format_code": {
+              "enum": [
+                "cvs_chain",
+                "mini_mart",
+                "supermarket",
+                "restaurant_dining",
+                "tobacco_liquor",
+                "school_campus_shop",
+                "wholesale_b2b",
+                "specialty_other"
+              ],
+              "title": "Format Code",
+              "type": "string"
+            },
+            "nearby_same_format_store_ids": {
+              "items": {
+                "pattern": "^S_[A-Za-z0-9]{4,20}$",
+                "type": "string"
+              },
+              "maxItems": 200,
+              "title": "Nearby Same Format Store Ids",
+              "type": "array"
+            },
+            "nearest_active_store_id": {
+              "anyOf": [
+                {
+                  "pattern": "^S_[A-Za-z0-9]{4,20}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Nearest Active Store Id"
+            },
+            "nearest_distance_band": {
+              "default": "unknown",
+              "enum": [
+                "le_300m",
+                "300_800m",
+                "800_1500m",
+                "1500_3000m",
+                "gt_3000m",
+                "unknown"
+              ],
+              "title": "Nearest Distance Band",
+              "type": "string"
+            }
+          },
+          "required": [
+            "anon_prospect_id",
+            "format_code"
+          ],
+          "title": "ProspectInput",
+          "type": "object"
+        },
+        "StoreInput": {
+          "additionalProperties": false,
+          "properties": {
+            "active_sku_count_60d": {
+              "default": 0,
+              "maximum": 10000,
+              "minimum": 0,
+              "title": "Active Sku Count 60D",
+              "type": "integer"
+            },
+            "anon_grid_id": {
+              "anyOf": [
+                {
+                  "pattern": "^G_[A-Za-z0-9]{4,20}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Anon Grid Id"
+            },
+            "anon_store_id": {
+              "pattern": "^S_[A-Za-z0-9]{4,20}$",
+              "title": "Anon Store Id",
+              "type": "string"
+            },
+            "chain_signal": {
+              "default": "unknown",
+              "enum": [
+                "known_central_buy",
+                "suspected_chain",
+                "independent",
+                "unknown"
+              ],
+              "title": "Chain Signal",
+              "type": "string"
+            },
+            "credit_blocked": {
+              "default": false,
+              "title": "Credit Blocked",
+              "type": "boolean"
+            },
+            "format_code": {
+              "enum": [
+                "cvs_chain",
+                "mini_mart",
+                "supermarket",
+                "restaurant_dining",
+                "tobacco_liquor",
+                "school_campus_shop",
+                "wholesale_b2b",
+                "specialty_other"
+              ],
+              "title": "Format Code",
+              "type": "string"
+            },
+            "has_cooler": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Has Cooler"
+            },
+            "has_freezer": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Has Freezer"
+            },
+            "hist_category_share": {
+              "additionalProperties": {
+                "type": "number"
+              },
+              "propertyNames": {
+                "enum": [
+                  "rtd_beverage",
+                  "packaged_water",
+                  "dairy_chilled",
+                  "ice_cream_frozen",
+                  "snack_food",
+                  "staple_grain_oil",
+                  "liquor_alcohol",
+                  "condiment_catering",
+                  "other_fmcg"
+                ]
+              },
+              "title": "Hist Category Share",
+              "type": "object"
+            },
+            "monthly_sales_quantile": {
+              "anyOf": [
+                {
+                  "maximum": 1.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Monthly Sales Quantile"
+            },
+            "obs_60d_complete": {
+              "default": true,
+              "title": "Obs 60D Complete",
+              "type": "boolean"
+            },
+            "obs_90d_complete": {
+              "default": true,
+              "title": "Obs 90D Complete",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "anon_store_id",
+            "format_code"
+          ],
+          "title": "StoreInput",
+          "type": "object"
+        },
+        "StoreSkuFactInput": {
+          "additionalProperties": false,
+          "properties": {
+            "anon_sku_id": {
+              "pattern": "^P_[A-Za-z0-9]{4,20}$",
+              "title": "Anon Sku Id",
+              "type": "string"
+            },
+            "anon_store_id": {
+              "pattern": "^S_[A-Za-z0-9]{4,20}$",
+              "title": "Anon Store Id",
+              "type": "string"
+            },
+            "bought_in_90d": {
+              "default": true,
+              "title": "Bought In 90D",
+              "type": "boolean"
+            },
+            "net_purchase_days_60d": {
+              "maximum": 60,
+              "minimum": 0,
+              "title": "Net Purchase Days 60D",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "anon_store_id",
+            "anon_sku_id",
+            "net_purchase_days_60d"
+          ],
+          "title": "StoreSkuFactInput",
+          "type": "object"
+        },
+        "WeatherSeasonContext": {
+          "additionalProperties": false,
+          "properties": {
+            "precip_band": {
+              "default": "unknown",
+              "enum": [
+                "dry",
+                "light",
+                "heavy",
+                "unknown"
+              ],
+              "title": "Precip Band",
+              "type": "string"
+            },
+            "temp_band": {
+              "default": "unknown",
+              "enum": [
+                "cold",
+                "mild",
+                "warm",
+                "hot",
+                "unknown"
+              ],
+              "title": "Temp Band",
+              "type": "string"
+            },
+            "upcoming_festival_band": {
+              "default": "none",
+              "enum": [
+                "none",
+                "within_14d",
+                "within_30d"
+              ],
+              "title": "Upcoming Festival Band",
+              "type": "string"
+            }
+          },
+          "title": "WeatherSeasonContext",
+          "type": "object"
+        }
+      },
+      "additionalProperties": false,
+      "properties": {
+        "as_of_date": {
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "title": "As Of Date",
+          "type": "string"
+        },
+        "context_weather_season": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WeatherSeasonContext"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "contract_version": {
+          "const": "1.0",
+          "default": "1.0",
+          "title": "Contract Version",
+          "type": "string"
+        },
+        "focus_sku_ids": {
+          "items": {
+            "pattern": "^P_[A-Za-z0-9]{4,20}$",
+            "type": "string"
+          },
+          "maxItems": 200,
+          "title": "Focus Sku Ids",
+          "type": "array"
+        },
+        "grids": {
+          "items": {
+            "$ref": "#/$defs/GridPriorInput"
+          },
+          "maxItems": 2000,
+          "title": "Grids",
+          "type": "array"
+        },
+        "has_amap_priors": {
+          "default": false,
+          "title": "Has Amap Priors",
+          "type": "boolean"
+        },
+        "products": {
+          "items": {
+            "$ref": "#/$defs/ProductInput"
+          },
+          "maxItems": 2000,
+          "title": "Products",
+          "type": "array"
+        },
+        "prospects": {
+          "items": {
+            "$ref": "#/$defs/ProspectInput"
+          },
+          "maxItems": 2000,
+          "title": "Prospects",
+          "type": "array"
+        },
+        "store_sku_facts": {
+          "items": {
+            "$ref": "#/$defs/StoreSkuFactInput"
+          },
+          "maxItems": 100000,
+          "title": "Store Sku Facts",
+          "type": "array"
+        },
+        "stores": {
+          "items": {
+            "$ref": "#/$defs/StoreInput"
+          },
+          "maxItems": 2000,
+          "title": "Stores",
+          "type": "array"
+        },
+        "tenant_industry_family": {
+          "default": "fmcg_comprehensive",
+          "enum": [
+            "fmcg_beverage_snack",
+            "fmcg_dairy_frozen",
+            "fmcg_grain_oil_condiment",
+            "fmcg_liquor_alcohol",
+            "fmcg_comprehensive"
+          ],
+          "title": "Tenant Industry Family",
+          "type": "string"
+        }
+      },
+      "required": [
+        "as_of_date"
+      ],
+      "title": "OutletScoringRequest",
+      "type": "object"
+    },
+    "OutletScoringResponse": {
+      "$defs": {
+        "EvidenceFactsOut": {
+          "additionalProperties": false,
+          "properties": {
+            "nearby_peer_count": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Nearby Peer Count"
+            },
+            "peer_m": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Peer M"
+            },
+            "peer_n": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Peer N"
+            },
+            "peer_r": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Peer R"
+            },
+            "seg_level": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "L1",
+                    "L2",
+                    "L3"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Seg Level"
+            },
+            "valid_factor_count": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Valid Factor Count"
+            },
+            "w_loc_tier": {
+              "default": "none",
+              "enum": [
+                "high",
+                "neutral",
+                "low",
+                "suppressed",
+                "none"
+              ],
+              "title": "W Loc Tier",
+              "type": "string"
+            }
+          },
+          "title": "EvidenceFactsOut",
+          "type": "object"
+        },
+        "GapSellItemOut": {
+          "additionalProperties": false,
+          "properties": {
+            "action_tier": {
+              "enum": [
+                "strong_evidence",
+                "normal_review",
+                "missing_condition"
+              ],
+              "title": "Action Tier",
+              "type": "string"
+            },
+            "anon_sku_id": {
+              "pattern": "^P_[A-Za-z0-9]{4,20}$",
+              "title": "Anon Sku Id",
+              "type": "string"
+            },
+            "anon_store_id": {
+              "pattern": "^S_[A-Za-z0-9]{4,20}$",
+              "title": "Anon Store Id",
+              "type": "string"
+            },
+            "evidence_facts": {
+              "$ref": "#/$defs/EvidenceFactsOut"
+            },
+            "gap_type": {
+              "enum": [
+                "category_missing",
+                "hero_sku_missing",
+                "flavor_pack_gap",
+                "substitute_present"
+              ],
+              "title": "Gap Type",
+              "type": "string"
+            },
+            "missing_conditions": {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 8,
+              "title": "Missing Conditions",
+              "type": "array"
+            },
+            "priority_rank": {
+              "minimum": 1,
+              "title": "Priority Rank",
+              "type": "integer"
+            },
+            "reason_slots": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "title": "Reason Slots",
+              "type": "object"
+            },
+            "reason_template_key": {
+              "pattern": "^[a-z][a-z0-9_]{2,63}$",
+              "title": "Reason Template Key",
+              "type": "string"
+            }
+          },
+          "required": [
+            "anon_store_id",
+            "anon_sku_id",
+            "gap_type",
+            "action_tier",
+            "priority_rank",
+            "evidence_facts",
+            "reason_template_key"
+          ],
+          "title": "GapSellItemOut",
+          "type": "object"
+        },
+        "HighPotentialExistingOut": {
+          "additionalProperties": false,
+          "properties": {
+            "anon_store_id": {
+              "pattern": "^S_[A-Za-z0-9]{4,20}$",
+              "title": "Anon Store Id",
+              "type": "string"
+            },
+            "evidence_facts": {
+              "$ref": "#/$defs/EvidenceFactsOut"
+            },
+            "format_code": {
+              "enum": [
+                "cvs_chain",
+                "mini_mart",
+                "supermarket",
+                "restaurant_dining",
+                "tobacco_liquor",
+                "school_campus_shop",
+                "wholesale_b2b",
+                "specialty_other"
+              ],
+              "title": "Format Code",
+              "type": "string"
+            },
+            "rank_in_format": {
+              "minimum": 1,
+              "title": "Rank In Format",
+              "type": "integer"
+            },
+            "reason_slots": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "title": "Reason Slots",
+              "type": "object"
+            },
+            "reason_template_key": {
+              "pattern": "^[a-z][a-z0-9_]{2,63}$",
+              "title": "Reason Template Key",
+              "type": "string"
+            },
+            "sales_gap_tier": {
+              "enum": [
+                "large",
+                "moderate",
+                "small",
+                "unknown"
+              ],
+              "title": "Sales Gap Tier",
+              "type": "string"
+            },
+            "sku_width_gap": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Sku Width Gap"
+            },
+            "tier": {
+              "enum": [
+                "high",
+                "medium",
+                "watch"
+              ],
+              "title": "Tier",
+              "type": "string"
+            }
+          },
+          "required": [
+            "anon_store_id",
+            "format_code",
+            "tier",
+            "rank_in_format",
+            "sales_gap_tier",
+            "evidence_facts",
+            "reason_template_key"
+          ],
+          "title": "HighPotentialExistingOut",
+          "type": "object"
+        },
+        "HighPotentialProspectOut": {
+          "additionalProperties": false,
+          "properties": {
+            "anon_prospect_id": {
+              "pattern": "^PR_[A-Za-z0-9]{4,20}$",
+              "title": "Anon Prospect Id",
+              "type": "string"
+            },
+            "chain_warning": {
+              "default": false,
+              "title": "Chain Warning",
+              "type": "boolean"
+            },
+            "evidence_facts": {
+              "$ref": "#/$defs/EvidenceFactsOut"
+            },
+            "format_code": {
+              "enum": [
+                "cvs_chain",
+                "mini_mart",
+                "supermarket",
+                "restaurant_dining",
+                "tobacco_liquor",
+                "school_campus_shop",
+                "wholesale_b2b",
+                "specialty_other"
+              ],
+              "title": "Format Code",
+              "type": "string"
+            },
+            "rank_in_format": {
+              "minimum": 1,
+              "title": "Rank In Format",
+              "type": "integer"
+            },
+            "reason_slots": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "title": "Reason Slots",
+              "type": "object"
+            },
+            "reason_template_key": {
+              "pattern": "^[a-z][a-z0-9_]{2,63}$",
+              "title": "Reason Template Key",
+              "type": "string"
+            },
+            "tier": {
+              "enum": [
+                "high",
+                "medium",
+                "watch"
+              ],
+              "title": "Tier",
+              "type": "string"
+            },
+            "top_categories": {
+              "items": {
+                "enum": [
+                  "rtd_beverage",
+                  "packaged_water",
+                  "dairy_chilled",
+                  "ice_cream_frozen",
+                  "snack_food",
+                  "staple_grain_oil",
+                  "liquor_alcohol",
+                  "condiment_catering",
+                  "other_fmcg"
+                ],
+                "type": "string"
+              },
+              "maxItems": 5,
+              "title": "Top Categories",
+              "type": "array"
+            },
+            "trade_area_source": {
+              "enum": [
+                "POI_STATIC_PRIOR",
+                "POI_STALE_PRIOR",
+                "NONE"
+              ],
+              "title": "Trade Area Source",
+              "type": "string"
+            }
+          },
+          "required": [
+            "anon_prospect_id",
+            "format_code",
+            "tier",
+            "rank_in_format",
+            "trade_area_source",
+            "evidence_facts",
+            "reason_template_key"
+          ],
+          "title": "HighPotentialProspectOut",
+          "type": "object"
+        },
+        "StoreClassificationOut": {
+          "additionalProperties": false,
+          "properties": {
+            "anon_store_id": {
+              "pattern": "^S_[A-Za-z0-9]{4,20}$",
+              "title": "Anon Store Id",
+              "type": "string"
+            },
+            "cross_check_mismatch_code": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Cross Check Mismatch Code"
+            },
+            "secondary_trade_area_code": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "C1_RESIDENTIAL",
+                    "C2_OFFICE",
+                    "C3_SCHOOL",
+                    "C4_INDUSTRIAL",
+                    "C5_HOSPITAL",
+                    "C6_TRANSPORT",
+                    "C7_DINING_LEISURE",
+                    "C8_MIXED",
+                    "UNKNOWN"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "title": "Secondary Trade Area Code"
+            },
+            "segment_id": {
+              "pattern": "^[A-Za-z0-9_:-]{3,64}$",
+              "title": "Segment Id",
+              "type": "string"
+            },
+            "segment_relax_level": {
+              "enum": [
+                "L1",
+                "L2",
+                "L3"
+              ],
+              "title": "Segment Relax Level",
+              "type": "string"
+            },
+            "trade_area_code": {
+              "enum": [
+                "C1_RESIDENTIAL",
+                "C2_OFFICE",
+                "C3_SCHOOL",
+                "C4_INDUSTRIAL",
+                "C5_HOSPITAL",
+                "C6_TRANSPORT",
+                "C7_DINING_LEISURE",
+                "C8_MIXED",
+                "UNKNOWN"
+              ],
+              "title": "Trade Area Code",
+              "type": "string"
+            },
+            "trade_area_source": {
+              "enum": [
+                "POI_STATIC_PRIOR",
+                "POI_STALE_PRIOR",
+                "NONE"
+              ],
+              "title": "Trade Area Source",
+              "type": "string"
+            }
+          },
+          "required": [
+            "anon_store_id",
+            "trade_area_code",
+            "trade_area_source",
+            "segment_id",
+            "segment_relax_level"
+          ],
+          "title": "StoreClassificationOut",
+          "type": "object"
+        }
+      },
+      "additionalProperties": false,
+      "properties": {
+        "as_of_date": {
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "title": "As Of Date",
+          "type": "string"
+        },
+        "contract_version": {
+          "const": "1.0",
+          "default": "1.0",
+          "title": "Contract Version",
+          "type": "string"
+        },
+        "degraded_flags": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Degraded Flags",
+          "type": "array"
+        },
+        "engine_version": {
+          "title": "Engine Version",
+          "type": "string"
+        },
+        "gap_sell_items": {
+          "items": {
+            "$ref": "#/$defs/GapSellItemOut"
+          },
+          "title": "Gap Sell Items",
+          "type": "array"
+        },
+        "high_potential_existing_stores": {
+          "items": {
+            "$ref": "#/$defs/HighPotentialExistingOut"
+          },
+          "title": "High Potential Existing Stores",
+          "type": "array"
+        },
+        "high_potential_prospects": {
+          "items": {
+            "$ref": "#/$defs/HighPotentialProspectOut"
+          },
+          "title": "High Potential Prospects",
+          "type": "array"
+        },
+        "store_classifications": {
+          "items": {
+            "$ref": "#/$defs/StoreClassificationOut"
+          },
+          "title": "Store Classifications",
+          "type": "array"
+        }
+      },
+      "required": [
+        "engine_version",
+        "as_of_date",
+        "store_classifications",
+        "high_potential_prospects",
+        "high_potential_existing_stores",
+        "gap_sell_items"
+      ],
+      "title": "OutletScoringResponse",
+      "type": "object"
+    }
+  },
+  "title": "RemoteBrainContract v1"
+}

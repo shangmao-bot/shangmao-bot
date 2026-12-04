@@ -1,7 +1,7 @@
 <!-- ZHUOKE_AI_PUBLIC_AGENTS_ENTRYPOINT -->
 # 啄客AI（商贸Bot）· 面向用户侧 AI 助手的执行入口（AGENTS.md）
 
-欢迎接手「啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.4.1）」开源仓库。
+欢迎接手「啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.5.0）」开源仓库。
 
 ## 0. 最高准则：指挥官意图（Commander's Intent）
 
@@ -25,7 +25,7 @@
 
 - 请**优先完整阅读**仓库根目录的 **[《啄客AI_项目说明与AI自动部署指南.md》](啄客AI_项目说明与AI自动部署指南.md)**，严格按「第二部分：跨平台 AI 自动执行协议」逐步落地。
 - **核心默认主流程（绝不要推诿、不要自写空壳骨架、不要逼老板手工导表！）**：
-  1. **拉代码 + 自动装机**：检出最新 `v1.*` 标签（国内直连 GitHub 慢时优先用 `https://xinjingxiao.com/zhuoke/latest/zhuoke-ai-latest.zip` 并按 `latest.json` 核 SHA-256），跑前置体检（`scripts/preflight.sh` 或 `scripts/preflight.ps1`），执行 `uv sync` + 隔离数据库 + `uv run smb setup-security` + `uv run smb db upgrade` + `uv run smb init`。
+  1. **拉代码 + 自动装机**：检出最新 `v1.*` 标签（国内直连 GitHub 慢时优先用 `https://xinjingxiao.com/zhuoke/latest/zhuoke-ai-latest.zip` 并按 `latest.json` 核 SHA-256），跑前置体检（`scripts/preflight.sh` 或 `scripts/preflight.ps1`），执行 `uv sync` + 隔离数据库 + `uv run smb setup-security` + `uv run smb db upgrade` + `uv run smb init`（若从 `v1.4.0`/`v1.4.1` 升级，先跑 `uv run python scripts/reconcile_alembic_public_v14.py --apply` 再执行 `uv run smb db upgrade`）。
   2. **主动询问老板 ERP 系统并提供两条透明接入轨道，直接一键自动拉数入库**：
      - 仓库 `fetchers/` 已内置 **10 套 ERP 只读抓取器**（`uv run smb fetch list` 可查成熟度分级）：
        - **一键就绪（5 家）**：舟谱云管家（`zhoupu`）、拉卡拉云掌柜（`lakala`）、中科 B2B（`zhongke-b2b`）、助航 ERP（`zhuhang`）、管家婆 A8 内网数据包（`guanjiapo-a8`）；

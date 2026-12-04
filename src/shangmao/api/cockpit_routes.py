@@ -76,9 +76,10 @@ from shangmao.api.cockpit_schemas import (
 )
 from shangmao.api.legal import inject_agpl_footer
 from shangmao.db.engine import app_engine
-from shangmao.db.session import rls_session
+from shangmao.db.session import http_readonly_rls_session, rls_session
 from shangmao.diagnosis import record_diagnosis_snapshot_db
 from shangmao.modules.routes import register_module_routes
+from shangmao.roles.ontology import resolve_effective_role_lens
 from shangmao.security.signed_link import LinkSecretNotConfiguredError
 
 LocalCredentials = Annotated[HTTPBasicCredentials | None, Depends(HTTPBasic(auto_error=False))]
@@ -222,7 +223,7 @@ def build_cockpit_router(
         demo: int = 0,
     ) -> BootstrapResponse:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
-        with rls_session(
+        with http_readonly_rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
         ) as session:
             return query_bootstrap(session, viewer)
@@ -277,7 +278,7 @@ def build_cockpit_router(
     ) -> TabEnvelope:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         require_roles(viewer, TAB_ROLES["overview"], label="经营总览")
-        with rls_session(
+        with http_readonly_rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
         ) as session:
             return query_overview(session, viewer, _resolve_from_query(session, viewer, f))
@@ -291,7 +292,7 @@ def build_cockpit_router(
     ) -> TabEnvelope:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         require_roles(viewer, TAB_ROLES["weekly"], label="周度看板")
-        with rls_session(
+        with http_readonly_rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
         ) as session:
             return query_weekly(session, viewer, _resolve_from_query(session, viewer, f))
@@ -305,7 +306,7 @@ def build_cockpit_router(
     ) -> TabEnvelope:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         require_roles(viewer, TAB_ROLES["operations"], label="运营视角")
-        with rls_session(
+        with http_readonly_rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
         ) as session:
             return query_operations(session, viewer, _resolve_from_query(session, viewer, f))
@@ -319,7 +320,7 @@ def build_cockpit_router(
     ) -> TabEnvelope:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         require_roles(viewer, TAB_ROLES["products"], label="商品视角")
-        with rls_session(
+        with http_readonly_rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
         ) as session:
             return query_products(session, viewer, _resolve_from_query(session, viewer, f))
@@ -333,7 +334,7 @@ def build_cockpit_router(
     ) -> TabEnvelope:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         require_roles(viewer, TAB_ROLES["efficiency"], label="人效视角")
-        with rls_session(
+        with http_readonly_rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
         ) as session:
             return query_efficiency(session, viewer, _resolve_from_query(session, viewer, f))
@@ -347,7 +348,7 @@ def build_cockpit_router(
     ) -> TabEnvelope:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         require_roles(viewer, TAB_ROLES["data-ontology"], label="数据接入与本体")
-        with rls_session(
+        with http_readonly_rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
         ) as session:
             return query_data_ontology(
@@ -366,7 +367,7 @@ def build_cockpit_router(
     ) -> TabEnvelope:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         require_roles(viewer, TAB_ROLES["finance"], label="财务视角")
-        with rls_session(
+        with http_readonly_rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
         ) as session:
             return query_finance(session, viewer, _resolve_from_query(session, viewer, f))
@@ -380,7 +381,7 @@ def build_cockpit_router(
     ) -> TabEnvelope:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         require_roles(viewer, TAB_ROLES["procurement"], label="采购与库存健康")
-        with rls_session(
+        with http_readonly_rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
         ) as session:
             return query_procurement(session, viewer, _resolve_from_query(session, viewer, f))
@@ -394,7 +395,7 @@ def build_cockpit_router(
     ) -> TabEnvelope:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         require_roles(viewer, TAB_ROLES["fulfillment"], label="仓配履约与盘点")
-        with rls_session(
+        with http_readonly_rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
         ) as session:
             return query_fulfillment(session, viewer, _resolve_from_query(session, viewer, f))
@@ -408,7 +409,7 @@ def build_cockpit_router(
     ) -> TabEnvelope:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         require_roles(viewer, TAB_ROLES["expenses-roi"], label="费用与投产")
-        with rls_session(
+        with http_readonly_rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
         ) as session:
             return query_expenses_roi(session, viewer, _resolve_from_query(session, viewer, f))
@@ -429,12 +430,11 @@ def build_cockpit_router(
             if (viewer.is_demo and demo_role_focus)
             else viewer
         )
-        with rls_session(
+        with http_readonly_rls_session(
             eff_viewer.tenant_id,
             eff_viewer.user_id,
             eff_viewer.role,
             engine=app_engine(),
-            read_only=True,
         ) as session:
             return query_alert_radar(
                 session, eff_viewer, _resolve_from_query(session, eff_viewer, f)
@@ -479,7 +479,7 @@ def build_cockpit_router(
         demo: int = 0,
     ) -> DetailLinkResponse:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
-        with rls_session(
+        with http_readonly_rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
         ) as session:
             try:
@@ -509,7 +509,7 @@ def build_cockpit_router(
     ) -> dict[str, Any]:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         require_roles(viewer, STAFF_ROLE_SET, label="挂起区样本")
-        with rls_session(
+        with http_readonly_rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
         ) as session:
             return query_quarantine(session, viewer, status=status, limit=limit)
@@ -524,7 +524,7 @@ def build_cockpit_router(
     ) -> dict[str, Any]:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         require_roles(viewer, STAFF_ROLE_SET, label="本体规则发现")
-        with rls_session(
+        with http_readonly_rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
         ) as session:
             return query_discover(session, viewer, focus=focus, limit=limit)
@@ -540,7 +540,7 @@ def build_cockpit_router(
         require_not_demo(viewer, label="规则预演")
         require_roles(viewer, STAFF_ROLE_SET, label="规则预演")
         require_same_origin(request, require_csrf_header=True)
-        with rls_session(
+        with http_readonly_rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
         ) as session:
             try:
@@ -621,7 +621,7 @@ def build_cockpit_router(
             raise HTTPException(422, "current_start 必须早于 current_end")
         if baseline_start and baseline_end and baseline_start >= baseline_end:
             raise HTTPException(422, "baseline_start 必须早于 baseline_end")
-        with rls_session(
+        with http_readonly_rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
         ) as session:
             return query_attribution(
@@ -646,18 +646,38 @@ def build_cockpit_router(
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         require_roles(viewer, ALL_ROLES, label="啄客AI 参谋问答")
         require_same_origin(request, require_csrf_header=True)
-        # 仅在演示模式下允许切换演示岗位焦点；正式企业模式严格锁死服务端认证角色
-        eff_viewer = (
-            replace(viewer, role=body.demo_role_focus)
-            if (viewer.is_demo and body.demo_role_focus)
-            else viewer
-        )
-        # 演示身份与只读 API Token 强禁外部模型润色，防止刷费或越权
+        # 演示模式下允许通过 role_lens 或 demo_role_focus 切换体验岗位；
+        # 正式企业模式下仅 boss/admin 可单向向下切换角色视角，非老板岗位切换一律 403
+        if viewer.is_demo:
+            req_demo_role = body.role_lens or body.demo_role_focus
+            lens_switched = bool(req_demo_role and req_demo_role != viewer.role)
+            eff_viewer = (
+                replace(viewer, role=req_demo_role) if req_demo_role else viewer
+            )
+            rls_role = (
+                viewer.role
+                if (lens_switched and eff_viewer.role == "sales")
+                else eff_viewer.role
+            )
+        else:
+            try:
+                eff_lens, lens_switched = resolve_effective_role_lens(
+                    viewer.role, body.role_lens
+                )
+            except PermissionError as exc:
+                raise HTTPException(403, str(exc)) from None
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from None
+            eff_viewer = replace(viewer, role=eff_lens) if lens_switched else viewer
+            rls_role = viewer.role
+
+        # 演示身份、只读 API Token 或向下切换至受限视角时强禁外部模型润色
         eff_allow_polish = (
             body.allow_llm_polish
             and not eff_viewer.is_demo
             and not eff_viewer.read_only_token
             and eff_viewer.auth_method != "api_token"
+            and not (lens_switched and eff_viewer.role in {"sales", "ops", "scm"})
         )
         client_ip = request.client.host if request.client else "unknown"
         t0 = time.monotonic()
@@ -666,7 +686,7 @@ def build_cockpit_router(
                 with rls_session(
                     eff_viewer.tenant_id,
                     eff_viewer.user_id,
-                    eff_viewer.role,
+                    rls_role,
                     engine=app_engine(),
                     read_only=True,
                     statement_timeout_ms=ADVISOR_STATEMENT_TIMEOUT_MS,
@@ -680,11 +700,16 @@ def build_cockpit_router(
                         explicit_intent=body.intent,
                         config_dir=config_dir,
                         allow_llm_polish=eff_allow_polish,
+                        lens_switched=lens_switched,
+                        authenticated_role=viewer.role,
                     )
                 # 二段式零占数据库连接：先关闭只读事务，再在剩余总时限内执行可选脱敏润色
                 remaining = ADVISOR_TOTAL_DEADLINE_SECONDS - (time.monotonic() - t0)
                 result = maybe_polish_advisor_reply(
-                    draft, polish_ctx, timeout_seconds=remaining
+                    draft,
+                    polish_ctx,
+                    timeout_seconds=remaining,
+                    authenticated_role=viewer.role,
                 )
                 # 四层增长诊断在正式非只读会话下写入不可变快照，供一线直接在对话框一键三态反馈
                 if (
@@ -696,7 +721,7 @@ def build_cockpit_router(
                     with rls_session(
                         eff_viewer.tenant_id,
                         eff_viewer.user_id,
-                        eff_viewer.role,
+                        rls_role,
                         engine=app_engine(),
                     ) as write_sess:
                         snap_meta = record_diagnosis_snapshot_db(

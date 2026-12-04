@@ -53,6 +53,7 @@ from shangmao.diagnosis import (
 )
 from shangmao.diagnosis.flywheel_store import _clamp_decimal
 from shangmao.money import round_cents_decimal
+from shangmao.ontology.threshold_resolver import resolve_process_threshold
 from shangmao.telemetry.pilot_metrics import log_event
 
 AlertCategory = Literal[
@@ -124,6 +125,24 @@ def _load_radar_drop_policy(
             hi=Decimal("2.5"),
         )
         return float(eff), pol.version, True
+
+    resolved = resolve_process_threshold(
+        session,
+        tenant_id,
+        process_code="core_customer_drop",
+        scope_type="company",
+        scope_value="*",
+        param_key="overdue_gap_multiplier",
+        builtin_default=float(_RADAR_DEFAULT_DROP_MULTIPLIER),
+    )
+    if resolved.source == "company_baseline" and resolved.threshold_value is not None:
+        eff = _clamp_decimal(
+            resolved.threshold_value,
+            default=_RADAR_DEFAULT_DROP_MULTIPLIER,
+            lo=Decimal("1.2"),
+            hi=Decimal("2.5"),
+        )
+        return float(eff), "baseline", True
     return float(_RADAR_DEFAULT_DROP_MULTIPLIER), pol.version, False
 
 
@@ -1149,52 +1168,95 @@ def query_alert_radar(
     session: Session,
     viewer: ViewerContext,
     filters: CockpitFilters,
+    *,
+    categories: frozenset[str] | None = None,
 ) -> dict[str, Any]:
-    """计算全量数据自适应经营预警雷达（自动合入已跟进/已处理/已忽略状态）。"""
+    """计算全量或按类目裁剪的数据自适应经营预警雷达（自动合入处置状态与特例白名单）。"""
     as_of = date.fromisoformat(filters.as_of_date)
     can_cost = viewer.role in COST_VISIBLE_ROLES
     can_scm_cost = viewer.role in SCM_COST_ROLES
     is_staff = viewer.role in STAFF_ROLE_SET
 
+    def _want(cat: str) -> bool:
+        return categories is None or cat in categories
+
     excluded_keys = load_alert_excluded_customer_keys(session, viewer.tenant_id)
     dispositions = _load_dispositions(session, viewer.tenant_id)
 
     all_raw: list[dict[str, Any]] = []
-    drop_alerts, drop_meta = _detect_core_customer_drops(
-        session, viewer, as_of, excluded_keys, can_cost=can_cost
-    )
-    all_raw.extend(drop_alerts)
+    drop_meta: dict[str, Any] = {}
+    if _want("core_customer_drop"):
+        drop_alerts, drop_meta = _detect_core_customer_drops(
+            session, viewer, as_of, excluded_keys, can_cost=can_cost
+        )
+        all_raw.extend(drop_alerts)
 
     expiry_meta: dict[str, Any] = {"evaluated_batches": 0, "filtered_fast_movers": 0}
     margin_meta: dict[str, Any] = {"inverted_skus": 0, "margin_drop_skus": 0}
     rep_meta: dict[str, Any] = {"team_median_sales_cents": None}
 
     if is_staff:
-        exp_alerts, expiry_meta = _detect_near_expiry_unsellable(
-            session, viewer, as_of, can_scm_cost=can_scm_cost
-        )
-        all_raw.extend(exp_alerts)
+        if _want("near_expiry_unsellable"):
+            exp_alerts, expiry_meta = _detect_near_expiry_unsellable(
+                session, viewer, as_of, can_scm_cost=can_scm_cost
+            )
+            all_raw.extend(exp_alerts)
 
-        if can_cost:
+        if can_cost and _want("price_inversion_margin_bleed"):
             m_alerts, margin_meta = _detect_price_inversion_and_margin_bleed(
                 session, viewer, filters
             )
             all_raw.extend(m_alerts)
 
-        dead_alerts = _detect_expired_dead_stock(
-            session, viewer, can_scm_cost=can_scm_cost
-        )
-        all_raw.extend(dead_alerts)
+        if _want("expired_dead_stock_writeoff"):
+            dead_alerts = _detect_expired_dead_stock(
+                session, viewer, can_scm_cost=can_scm_cost
+            )
+            all_raw.extend(dead_alerts)
 
-        rep_alerts, rep_meta = _detect_rep_anomalies(session, viewer, filters)
-        all_raw.extend(rep_alerts)
+        if _want("rep_performance_anomaly"):
+            rep_alerts, rep_meta = _detect_rep_anomalies(session, viewer, filters)
+            all_raw.extend(rep_alerts)
 
     # 合入持久化处置状态（open / follow_up 保留在活跃流；resolved / dismissed 移入已处置流）
     active_alerts: list[dict[str, Any]] = []
     handled_alerts: list[dict[str, Any]] = []
     sev_weight = {"critical": 3, "high": 2, "medium": 1, "info": 0}
 
+    _CAT_TO_SCOPE_TYPE: dict[str, str] = {
+        "core_customer_drop": "customer",
+        "price_inversion_margin_bleed": "sku",
+        "near_expiry_unsellable": "sku",
+        "expired_dead_stock_writeoff": "warehouse",
+        "rep_performance_anomaly": "rep",
+    }
+
     for item in all_raw:
+        # 经统一阈值解析器（内部调用受限 SECURITY DEFINER 布尔函数）检查老板特例白名单
+        cat_key_item = str(item.get("category") or "")
+        ent_key_item = str(item.get("entity_key") or "")
+        scope_t = _CAT_TO_SCOPE_TYPE.get(cat_key_item)
+        if scope_t and ent_key_item:
+            thr_res = resolve_process_threshold(
+                session,
+                viewer.tenant_id,
+                process_code=cat_key_item,
+                scope_type=scope_t,
+                scope_value=ent_key_item,
+                as_of_date=as_of,
+            )
+            if thr_res.exempted:
+                item["disposition"] = {
+                    "action": "process_exception_exempted",
+                    "assignee": "",
+                    "note": "已命中老板签认的合法流程特例白名单，自动豁免不打扰",
+                    "expires_at": None,
+                    "updated_by": "process_exception",
+                    "updated_at": as_of.isoformat(),
+                }
+                handled_alerts.append(item)
+                continue
+
         disp = dispositions.get(item["alert_key"])
         if disp:
             act = str(disp.get("action") or "open")

@@ -14,14 +14,32 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
 import yaml
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from shangmao.ontology.keys import dim_node_key, pack_key, party_key, source_sku_key
+
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _shanghai_date_from_iso(ts_str: str) -> str:
+    """将 ISO 时间戳按 Asia/Shanghai 换算为业务日 YYYY-MM-DD（防 UTC 早 8 点前偏一天）。"""
+    raw = str(ts_str or "").strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(_SHANGHAI_TZ).date().isoformat()
+    except ValueError:
+        return raw[:10]
 
 EventType = Literal[
     "UPSERT_PARTY",
@@ -36,6 +54,7 @@ EventType = Literal[
     "REJECT_ALIAS",
     "UPSERT_DIMENSION",
     "UPSERT_DIMENSION_NODE",
+    "RETIRE_ORG_UNIT",
     "BIND_DIMENSION",
     "REASSIGN_DIMENSION",
     "SET_ENTITY_ATTR",
@@ -47,6 +66,13 @@ EventType = Literal[
     "CONFIRM_LINK_INSTANCE",
     "REVOKE_LINK_INSTANCE",
     "REJECT_CANDIDATE",
+    "GRANT_REP_SCOPE",
+    "REVOKE_REP_SCOPE",
+    "UPSERT_PROCESS_EXCEPTION",
+    "EXPIRE_EXCEPTION",
+    "REVOKE_EXCEPTION",
+    "UPSERT_ROLE",
+    "BACKFILL_MARKER",
 ]
 
 
@@ -352,11 +378,34 @@ def _apply_alias(session: Session, ev: OntologyEvent) -> None:
     p = ev.payload
     scope = str(p.get("scope") or "company")
     owner = str(p.get("owner_user_id") or "")
-    ak = str(
-        p.get("alias_key")
-        or f"{p['entity_type']}:{p['entity_key']}:{scope}:{owner}:{p['alias_text']}"
-    )
+    et = str(p["entity_type"])
+    ek = str(p["entity_key"])
+    txt = str(p["alias_text"]).strip()
+    ak = str(p.get("alias_key") or f"{et}:{ek}:{scope}:{owner}:{txt}")
     status = "rejected" if ev.event_type == "REJECT_ALIAS" else str(p.get("status") or "confirmed")
+    # 员工公司级确认别名强唯一：写入新归属前先将同文本的旧确认映射置为 rejected（消除假覆盖）
+    if et == "rep" and scope == "company" and status == "confirmed":
+        session.execute(
+            text(
+                "UPDATE ont_entity_aliases"
+                " SET status = 'rejected',"
+                "     confirmed_by = :by,"
+                "     confirmed_at = CAST(:at AS timestamptz)"
+                " WHERE tenant_id = :t"
+                "   AND entity_type = 'rep'"
+                "   AND scope = 'company'"
+                "   AND alias_text = :txt"
+                "   AND status = 'confirmed'"
+                "   AND alias_key <> :ak"
+            ),
+            {
+                "t": ev.tenant_id,
+                "txt": txt,
+                "ak": ak,
+                "by": ev.actor,
+                "at": ev.occurred_at,
+            },
+        )
     session.execute(
         text(
             "INSERT INTO ont_entity_aliases"
@@ -370,9 +419,9 @@ def _apply_alias(session: Session, ev: OntologyEvent) -> None:
         {
             "t": ev.tenant_id,
             "ak": ak,
-            "et": str(p["entity_type"]),
-            "ek": str(p["entity_key"]),
-            "txt": str(p["alias_text"]).strip(),
+            "et": et,
+            "ek": ek,
+            "txt": txt,
             "sc": scope,
             "ow": owner,
             "st": status,
@@ -406,27 +455,68 @@ def _apply_dimension(session: Session, ev: OntologyEvent) -> None:
         return
     if ev.event_type == "UPSERT_DIMENSION_NODE":
         nk = str(p.get("node_key") or dim_node_key(p["dim_key"], p["code"]))
+        dk = str(p["dim_key"])
         parent = str(p["parent_node_key"]) if p.get("parent_node_key") else None
         depth = _check_dimension_cycle(session, ev.tenant_id, nk, parent)
         session.execute(
             text(
                 "INSERT INTO ont_dimension_nodes"
-                " (tenant_id, node_key, dim_key, code, name, parent_node_key, depth)"
-                " VALUES (:t, :nk, :dk, :code, :name, :parent, :depth)"
+                " (tenant_id, node_key, dim_key, code, name, parent_node_key, depth, retired_at)"
+                " VALUES (:t, :nk, :dk, :code, :name, :parent, :depth, NULL)"
                 " ON CONFLICT (tenant_id, node_key) DO UPDATE"
                 " SET name = EXCLUDED.name, parent_node_key = EXCLUDED.parent_node_key,"
-                "     depth = EXCLUDED.depth"
+                "     depth = EXCLUDED.depth, retired_at = NULL"
             ),
             {
                 "t": ev.tenant_id,
                 "nk": nk,
-                "dk": str(p["dim_key"]),
+                "dk": dk,
                 "code": str(p["code"]),
                 "name": str(p["name"]),
                 "parent": parent,
                 "depth": depth,
             },
         )
+        # 同事务递归重算本维度下所有受影响节点及其全部后代的 path_keys 与 depth
+        _recompute_dimension_path_keys(session, ev.tenant_id, dk)
+        return
+
+    if ev.event_type == "RETIRE_ORG_UNIT":
+        dk = str(p.get("dim_key") or "org_unit")
+        nk = str(p.get("node_key") or dim_node_key(dk, p["code"]))
+        active_children = int(
+            session.execute(
+                text(
+                    "SELECT COUNT(*) FROM ont_dimension_nodes"
+                    " WHERE tenant_id = :t AND parent_node_key = :nk AND retired_at IS NULL"
+                ),
+                {"t": ev.tenant_id, "nk": nk},
+            ).scalar_one()
+        )
+        if active_children > 0:
+            raise ValueError(f"组织节点 {nk} 尚有 {active_children} 个未退役子节点，禁止直接退役")
+        res_retire = session.execute(
+            text(
+                "UPDATE ont_dimension_nodes"
+                " SET retired_at = CAST(:at AS timestamptz)"
+                " WHERE tenant_id = :t AND node_key = :nk"
+            ),
+            {"t": ev.tenant_id, "nk": nk, "at": ev.occurred_at},
+        )
+        if int(getattr(res_retire, "rowcount", 0) or 0) == 0:
+            raise ValueError(f"待退役组织节点不存在: {nk}")
+        close_date = _normalize_date(
+            p.get("close_date") or _shanghai_date_from_iso(ev.occurred_at)
+        )
+        session.execute(
+            text(
+                "UPDATE ont_entity_dimension_bindings"
+                " SET valid_to = CAST(:cd AS date)"
+                " WHERE tenant_id = :t AND node_key = :nk AND valid_to IS NULL"
+            ),
+            {"t": ev.tenant_id, "nk": nk, "cd": close_date},
+        )
+        _recompute_dimension_path_keys(session, ev.tenant_id, dk)
         return
 
     # BIND_DIMENSION / REASSIGN_DIMENSION
@@ -899,7 +989,203 @@ def _apply_reject_candidate(session: Session, ev: OntologyEvent) -> None:
     )
 
 
+def _recompute_dimension_path_keys(session: Session, tenant_id: str, dim_key: str) -> None:
+    """在同一事务内以递归 CTE 原子重算维度树全部节点与后代的 path_keys 与 depth。"""
+    session.execute(
+        text(
+            "WITH RECURSIVE tree AS ("
+            "    SELECT tenant_id, node_key, ARRAY[node_key]::TEXT[] AS pkeys, 0 AS d"
+            "    FROM ont_dimension_nodes"
+            "    WHERE tenant_id = :t AND dim_key = :dk AND parent_node_key IS NULL"
+            "    UNION ALL"
+            "    SELECT c.tenant_id, c.node_key, t.pkeys || c.node_key, t.d + 1"
+            "    FROM ont_dimension_nodes c"
+            "    JOIN tree t ON t.tenant_id = c.tenant_id AND t.node_key = c.parent_node_key"
+            "    WHERE c.dim_key = :dk AND NOT (c.node_key = ANY(t.pkeys))"
+            ")"
+            " UPDATE ont_dimension_nodes n"
+            " SET path_keys = tree.pkeys, depth = tree.d"
+            " FROM tree"
+            " WHERE n.tenant_id = tree.tenant_id AND n.node_key = tree.node_key"
+        ),
+        {"t": tenant_id, "dk": dim_key},
+    )
+
+
+def _apply_rep_scope(session: Session, ev: OntologyEvent) -> None:
+    """成对处理管理员显式授/撤业务员门店视野（严禁 now()/随机值）。"""
+    p = ev.payload
+    pl = str(p.get("product_line_id") or "ALL").strip() or "ALL"
+    if ev.event_type == "GRANT_REP_SCOPE":
+        cid = int(p["customer_id"])
+        rep = str(p["rep_user_id"]).strip()
+        if not rep:
+            raise ValueError("GRANT_REP_SCOPE 缺少 rep_user_id")
+        vf = _normalize_date(p.get("valid_from") or _shanghai_date_from_iso(ev.occurred_at))
+        vt = _normalize_date(p.get("valid_to"), default_neg_inf=False)
+        # 同客户 × 产品线 × 业务员已有在效 admin_grant 时保持幂等，杜绝连点或重放重复插行
+        dup = session.scalar(
+            text(
+                "SELECT 1 FROM std_assignments"
+                " WHERE tenant_id = :t"
+                "   AND customer_id = :cid"
+                "   AND product_line_id = :pl"
+                "   AND rep_user_id = :rep"
+                "   AND assignment_source = 'admin_grant'"
+                "   AND valid_to IS NULL"
+                " LIMIT 1"
+            ),
+            {"t": ev.tenant_id, "cid": cid, "pl": pl, "rep": rep},
+        )
+        if dup is not None and vt is None:
+            return
+        session.execute(
+            text(
+                "INSERT INTO std_assignments"
+                " (tenant_id, customer_id, product_line_id, rep_user_id,"
+                "  valid_from, valid_to, assignment_source, import_batch_id, grant_event_id)"
+                " VALUES (:t, :cid, :pl, :rep, CAST(:vf AS date), CAST(:vt AS date),"
+                "         'admin_grant', NULL, :geid)"
+            ),
+            {
+                "t": ev.tenant_id,
+                "cid": cid,
+                "pl": pl,
+                "rep": rep,
+                "vf": vf,
+                "vt": vt,
+                "geid": ev.event_id,
+            },
+        )
+        return
+
+    # REVOKE_REP_SCOPE：仅闭合 admin_grant 行的 valid_to（不碰 erp_master / legacy_unknown）
+    close_date = _normalize_date(p.get("valid_to") or _shanghai_date_from_iso(ev.occurred_at))
+    target_geid = str(p["grant_event_id"]).strip() if p.get("grant_event_id") else None
+    if target_geid:
+        session.execute(
+            text(
+                "UPDATE std_assignments"
+                " SET valid_to = CAST(:vt AS date)"
+                " WHERE tenant_id = :t"
+                "   AND assignment_source = 'admin_grant'"
+                "   AND grant_event_id = :geid"
+                "   AND valid_to IS NULL"
+            ),
+            {"t": ev.tenant_id, "geid": target_geid, "vt": close_date},
+        )
+    else:
+        cid = int(p["customer_id"])
+        rep = str(p["rep_user_id"]).strip()
+        session.execute(
+            text(
+                "UPDATE std_assignments"
+                " SET valid_to = CAST(:vt AS date)"
+                " WHERE tenant_id = :t"
+                "   AND assignment_source = 'admin_grant'"
+                "   AND customer_id = :cid"
+                "   AND rep_user_id = :rep"
+                "   AND product_line_id = :pl"
+                "   AND valid_to IS NULL"
+            ),
+            {"t": ev.tenant_id, "cid": cid, "rep": rep, "pl": pl, "vt": close_date},
+        )
+
+
+def _apply_process_exception(session: Session, ev: OntologyEvent) -> None:
+    """处理流程白名单新增、到期过期与人工撤销（纯确定性，仅取 occurred_at / event_id）。"""
+    p = ev.payload
+    eid = str(p.get("exception_id") or f"exc:{ev.event_id}")
+    if ev.event_type == "EXPIRE_EXCEPTION":
+        session.execute(
+            text(
+                "UPDATE ont_process_exceptions"
+                " SET status = 'expired', updated_at = CAST(:at AS timestamptz)"
+                " WHERE tenant_id = :t AND exception_id = :eid AND status = 'active'"
+            ),
+            {"t": ev.tenant_id, "eid": eid, "at": ev.occurred_at},
+        )
+        return
+    if ev.event_type == "REVOKE_EXCEPTION":
+        session.execute(
+            text(
+                "UPDATE ont_process_exceptions"
+                " SET status = 'revoked', updated_at = CAST(:at AS timestamptz)"
+                " WHERE tenant_id = :t AND exception_id = :eid"
+            ),
+            {"t": ev.tenant_id, "eid": eid, "at": ev.occurred_at},
+        )
+        return
+
+    vf = _normalize_date(p.get("valid_from") or _shanghai_date_from_iso(ev.occurred_at))
+    rbd = _normalize_date(p["review_by_date"])
+    if vf is None or rbd is None:
+        raise ValueError("UPSERT_PROCESS_EXCEPTION 必须提供 valid_from 与 review_by_date")
+    session.execute(
+        text(
+            "INSERT INTO ont_process_exceptions"
+            " (exception_id, tenant_id, process_code, scope_type, scope_value,"
+            "  reason, valid_from, review_by_date, status, source_event_id, updated_at)"
+            " VALUES (:eid, :t, :pc, :st, :sv, :rsn, CAST(:vf AS date), CAST(:rbd AS date),"
+            "         'active', :seid, CAST(:at AS timestamptz))"
+            " ON CONFLICT (tenant_id, exception_id) DO UPDATE"
+            " SET process_code = EXCLUDED.process_code,"
+            "     scope_type = EXCLUDED.scope_type,"
+            "     scope_value = EXCLUDED.scope_value,"
+            "     reason = EXCLUDED.reason,"
+            "     valid_from = EXCLUDED.valid_from,"
+            "     review_by_date = EXCLUDED.review_by_date,"
+            "     status = 'active',"
+            "     source_event_id = EXCLUDED.source_event_id,"
+            "     updated_at = EXCLUDED.updated_at"
+        ),
+        {
+            "eid": eid,
+            "t": ev.tenant_id,
+            "pc": str(p["process_code"]).strip(),
+            "st": str(p["scope_type"]).strip(),
+            "sv": str(p["scope_value"]).strip(),
+            "rsn": str(p.get("reason") or "")[:400],
+            "vf": vf,
+            "rbd": rbd,
+            "seid": ev.event_id,
+            "at": ev.occurred_at,
+        },
+    )
+
+
+def _apply_role_registry(session: Session, ev: OntologyEvent) -> None:
+    """单向登记角色本体 YAML 版本、SHA-256 与退役时间。"""
+    p = ev.payload
+    retired_at = str(p["retired_at"]) if p.get("retired_at") else None
+    session.execute(
+        text(
+            "INSERT INTO ont_role_registry"
+            " (tenant_id, role_id, version, yaml_sha256, retired_at, source_event_id, updated_at)"
+            " VALUES (:t, :rid, :ver, :sha, CAST(:ret AS timestamptz), :seid,"
+            "         CAST(:at AS timestamptz))"
+            " ON CONFLICT (tenant_id, role_id) DO UPDATE"
+            " SET version = EXCLUDED.version,"
+            "     yaml_sha256 = EXCLUDED.yaml_sha256,"
+            "     retired_at = EXCLUDED.retired_at,"
+            "     source_event_id = EXCLUDED.source_event_id,"
+            "     updated_at = EXCLUDED.updated_at"
+        ),
+        {
+            "t": ev.tenant_id,
+            "rid": str(p["role_id"]).strip(),
+            "ver": str(p["version"]).strip(),
+            "sha": str(p["yaml_sha256"]).strip(),
+            "ret": retired_at,
+            "seid": ev.event_id,
+            "at": ev.occurred_at,
+        },
+    )
+
+
 def apply_event(session: Session, ev: OntologyEvent) -> None:
+    if ev.event_type == "BACKFILL_MARKER":
+        return
     if ev.event_type in ("UPSERT_PARTY", "RETIRE_PARTY"):
         _apply_party(session, ev)
     elif ev.event_type in ("CONFIRM_PACK", "RETIRE_PACK"):
@@ -913,6 +1199,7 @@ def apply_event(session: Session, ev: OntologyEvent) -> None:
     elif ev.event_type in (
         "UPSERT_DIMENSION",
         "UPSERT_DIMENSION_NODE",
+        "RETIRE_ORG_UNIT",
         "BIND_DIMENSION",
         "REASSIGN_DIMENSION",
     ):
@@ -925,6 +1212,12 @@ def apply_event(session: Session, ev: OntologyEvent) -> None:
         _apply_link_instance(session, ev)
     elif ev.event_type == "REJECT_CANDIDATE":
         _apply_reject_candidate(session, ev)
+    elif ev.event_type in ("GRANT_REP_SCOPE", "REVOKE_REP_SCOPE"):
+        _apply_rep_scope(session, ev)
+    elif ev.event_type in ("UPSERT_PROCESS_EXCEPTION", "EXPIRE_EXCEPTION", "REVOKE_EXCEPTION"):
+        _apply_process_exception(session, ev)
+    elif ev.event_type == "UPSERT_ROLE":
+        _apply_role_registry(session, ev)
     else:
         _apply_concept_or_scenario(session, ev)
 
@@ -932,16 +1225,68 @@ def apply_event(session: Session, ev: OntologyEvent) -> None:
 def record_and_apply(
     session: Session, log_path: Path, event: OntologyEvent
 ) -> OntologyEvent:
-    """先验证并落库投影，再追加写入 events.jsonl（事务由外层控制）。"""
-    apply_event(session, event)
+    """先验证并落库投影（已升至 0027 时同事务写入 PG ont_events），再镜像追加 events.jsonl。"""
+    has_pg_events = bool(
+        session.scalar(text("SELECT to_regclass('public.ont_events') IS NOT NULL"))
+    )
+    written_to_pg = False
+    if has_pg_events:
+        already = session.scalar(
+            text(
+                "SELECT 1 FROM ont_events"
+                " WHERE tenant_id = :t AND event_id = :eid LIMIT 1"
+            ),
+            {"t": event.tenant_id, "eid": event.event_id},
+        )
+        if already is None:
+            from shangmao.ontology.event_store import append_and_apply_event
+
+            append_and_apply_event(session, event)
+            written_to_pg = True
+
+    if not written_to_pg:
+        apply_event(session, event)
     append_event(log_path, event)
     return event
 
 
 def rebuild_projection(
-    session: Session, tenant_id: str, events: list[OntologyEvent]
+    session: Session,
+    tenant_id: str,
+    events: list[OntologyEvent],
+    *,
+    force: bool = False,
 ) -> int:
-    """清空本租户全部 ont_* 投影并按事件顺序重放，保障 100% 确定性重建。"""
+    """清空本租户全部 ont_* 投影并按事件顺序重放，保障 100% 确定性重建。
+
+    安全门禁：若 PG `ont_events` 已存在仅在 PG 侧记录的事件（如白名单/授权/员工别名），
+    默认拒绝通过旧 `events.jsonl` 反向清空覆盖，请改用 `import-events-to-pg` + `rebuild-pg`。
+    """
+    if not force:
+        try:
+            with session.begin_nested():
+                has_pg = bool(
+                    session.scalar(text("SELECT to_regclass('public.ont_events') IS NOT NULL"))
+                )
+                if has_pg:
+                    file_eids = {ev.event_id for ev in events if ev.tenant_id == tenant_id}
+                    pg_rows = session.execute(
+                        text(
+                            "SELECT event_id, event_type FROM ont_events"
+                            " WHERE tenant_id = :t AND event_type <> 'BACKFILL_MARKER'"
+                        ),
+                        {"t": tenant_id},
+                    ).all()
+                    pg_only = [str(r[0]) for r in pg_rows if str(r[0]) not in file_eids]
+                    if pg_only:
+                        raise ValueError(
+                            f"安全阻断：PG ont_events 存在 {len(pg_only)} 条未包含在旧 "
+                            "events.jsonl 的事件，旧 rebuild 将抹除这些数据。"
+                            "请先运行 `smb ontology import-events-to-pg` 合流，再执行 `rebuild-pg`"
+                            "（或显式传 --force 强行覆盖）。"
+                        )
+        except SQLAlchemyError:
+            pass
     for table in (
         "ont_external_id_links",
         "ont_party_links",

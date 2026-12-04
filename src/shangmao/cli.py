@@ -255,8 +255,65 @@ def _run_ontology_cmd(
     if cmd == "rebuild":
         events = load_events(log_path, tenant_id=args.tenant)
         with owner_session() as session:
-            cnt = rebuild_projection(session, args.tenant, events)
+            cnt = rebuild_projection(
+                session, args.tenant, events, force=bool(getattr(args, "force", False))
+            )
         print(json.dumps({"rebuilt_events": cnt}, ensure_ascii=False))
+        return 0
+
+    if cmd == "import-events-to-pg":
+        from shangmao.ontology.event_store import import_jsonl_events_to_pg
+
+        with owner_session() as session:
+            imp_summary = import_jsonl_events_to_pg(session, args.tenant, log_path)
+        print(json.dumps(imp_summary, ensure_ascii=False))
+        return 0
+
+    if cmd == "rebuild-pg":
+        from shangmao.ontology.event_store import rebuild_from_pg_events
+
+        with owner_session() as session:
+            cnt = rebuild_from_pg_events(
+                session,
+                args.tenant,
+                force_empty_rebuild=bool(getattr(args, "force_empty_rebuild", False)),
+            )
+        print(json.dumps({"rebuilt_pg_events": cnt}, ensure_ascii=False))
+        return 0
+
+    if cmd == "export-events":
+        from shangmao.ontology.event_store import export_events_jsonl
+
+        with rls_session(args.tenant, getattr(args, "user", "owner"), role) as session:
+            cnt = export_events_jsonl(
+                session,
+                args.tenant,
+                args.out_file,
+                overwrite=bool(getattr(args, "overwrite", False)),
+            )
+        print(
+            json.dumps(
+                {"exported_events": cnt, "out_file": str(args.out_file)}, ensure_ascii=False
+            )
+        )
+        return 0
+
+    if cmd == "preview-assignment-backfill":
+        from shangmao.ontology.event_store import preview_assignment_backfill
+
+        with rls_session(args.tenant, getattr(args, "user", "owner"), role) as session:
+            preview = preview_assignment_backfill(session, args.tenant)
+        print(json.dumps(preview, ensure_ascii=False, indent=2))
+        return 0
+
+    if cmd == "sync-roles":
+        from shangmao.ontology.event_store import sync_role_ontologies_to_pg
+
+        with rls_session(args.tenant, getattr(args, "user", "owner"), role) as session:
+            emitted = sync_role_ontologies_to_pg(
+                session, args.tenant, actor=getattr(args, "actor", "owner")
+            )
+        print(json.dumps({"synced_role_events": len(emitted)}, ensure_ascii=False))
         return 0
 
     if cmd == "replay-quarantine":
@@ -2696,6 +2753,7 @@ def main() -> int:
         "users",
         "update",
         "mcp-serve",
+        "geo",
     ):
         command = sub.add_parser(name)
         command.add_argument("--config-dir", type=Path, default=argparse.SUPPRESS)
@@ -2956,6 +3014,29 @@ def main() -> int:
 
             p_reb = ont_sub.add_parser("rebuild")
             p_reb.add_argument("--tenant", required=True)
+            p_reb.add_argument("--force", action="store_true")
+
+            p_imp_pg = ont_sub.add_parser("import-events-to-pg")
+            p_imp_pg.add_argument("--tenant", required=True)
+
+            p_reb_pg = ont_sub.add_parser("rebuild-pg")
+            p_reb_pg.add_argument("--tenant", required=True)
+            p_reb_pg.add_argument("--force-empty-rebuild", action="store_true")
+
+            p_exp_ev = ont_sub.add_parser("export-events")
+            p_exp_ev.add_argument("out_file", type=Path)
+            p_exp_ev.add_argument("--tenant", required=True)
+            p_exp_ev.add_argument("--role", default="boss")
+            p_exp_ev.add_argument("--overwrite", action="store_true")
+
+            p_prev_ab = ont_sub.add_parser("preview-assignment-backfill")
+            p_prev_ab.add_argument("--tenant", required=True)
+            p_prev_ab.add_argument("--role", default="boss")
+
+            p_sync_r = ont_sub.add_parser("sync-roles")
+            p_sync_r.add_argument("--tenant", required=True)
+            p_sync_r.add_argument("--role", default="boss")
+            p_sync_r.add_argument("--actor", default="owner")
 
             p_rep = ont_sub.add_parser("replay-quarantine")
             p_rep.add_argument("--tenant", required=True)
@@ -3361,6 +3442,26 @@ def main() -> int:
             command.add_argument("--host", default="127.0.0.1")
             command.add_argument("--port", type=int, default=8100)
             command.add_argument("--web-base-url", default="http://127.0.0.1:8000")
+        if name == "geo":
+            geo_sub = command.add_subparsers(dest="geo_command", required=True)
+            p_gd = geo_sub.add_parser("doctor")
+            p_gd.add_argument("--json", action="store_true")
+
+            p_gs = geo_sub.add_parser("scan-area")
+            p_gs.add_argument("--tenant", required=True)
+            p_gs.add_argument(
+                "--bbox",
+                required=True,
+                help="经纬度范围 lng_min,lat_min,lng_max,lat_max",
+            )
+            p_gs.add_argument("--apply", action="store_true")
+            p_gs.add_argument("--dry-run", action="store_true")
+            p_gs.add_argument("--json", action="store_true")
+
+            p_gb = geo_sub.add_parser("build-lists")
+            p_gb.add_argument("--tenant", required=True)
+            p_gb.add_argument("--as-of", default=None, help="截止日期 YYYY-MM-DD（默认今日）")
+            p_gb.add_argument("--json", action="store_true")
 
     args = parser.parse_args()
     if args.command == "setup-security":
@@ -3406,6 +3507,8 @@ def main() -> int:
         except RuntimeEnvError as exc:
             parser.exit(2, f"加载实例运行时配置失败：{exc}\n")
 
+    if args.command == "geo":
+        return _run_geo_cmd(args, parser)
     if args.command == "doctor":
         return doctor(args.config_dir)
     if args.command == "db":
@@ -3765,6 +3868,113 @@ def main() -> int:
             host=effective_host,
             port=args.port,
         )
+    return 0
+
+
+def _run_geo_cmd(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    """执行 smb geo doctor / scan-area / build-lists（V22-WO-02）。"""
+    from datetime import date
+
+    from shangmao.db.engine import app_engine
+    from shangmao.db.session import rls_session
+    from shangmao.geo import (
+        AmapClient,
+        AmapNotConfiguredError,
+        GeoPoint,
+        collect_grid_prior,
+        doctor_check_amap,
+        estimate_grid_scan_cost,
+        match_poi_against_customers,
+        persist_blank_prospect,
+        scan_polygon_adaptive,
+        upsert_grid_prior,
+    )
+    from shangmao.geo.amap_client import load_amap_monthly_cap_from_env
+    from shangmao.sales.local_fallback_lists import build_and_persist_local_offline_lists
+
+    cmd = args.geo_command
+    if cmd == "doctor":
+        info = doctor_check_amap()
+        print(json.dumps(info, ensure_ascii=False, indent=2))
+        return 0
+
+    if cmd == "scan-area":
+        parts = [p.strip() for p in str(args.bbox).split(",")]
+        if len(parts) != 4:
+            parser.error("--bbox 必须为 lng_min,lat_min,lng_max,lat_max 四个数值")
+        lng_min, lat_min, lng_max, lat_max = (float(p) for p in parts)
+        if lng_min >= lng_max or lat_min >= lat_max:
+            parser.error("--bbox 范围无效：最小值必须小于最大值")
+        # 粗估采样点：按 500m 网格覆盖估算调用次数
+        sample_pts: list[GeoPoint] = []
+        lat_cur = lat_min
+        while lat_cur <= lat_max:
+            lng_cur = lng_min
+            while lng_cur <= lng_max:
+                sample_pts.append(GeoPoint(lng=lng_cur, lat=lat_cur))
+                lng_cur += 0.0052
+            lat_cur += 0.0045
+        est = estimate_grid_scan_cost(sample_pts, monthly_cap=load_amap_monthly_cap_from_env())
+        if args.dry_run or not args.apply:
+            print(
+                json.dumps(
+                    {
+                        "mode": "dry_run",
+                        "unique_grid_count": est.unique_grid_count,
+                        "estimated_calls": est.estimated_calls,
+                        "fits_monthly_cap": est.fits_monthly_cap,
+                        "monthly_cap": est.monthly_cap,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 0
+        try:
+            client = AmapClient()
+        except AmapNotConfiguredError as exc:
+            parser.exit(2, f"{exc}\n")
+        pois = scan_polygon_adaptive(client, lng_min, lat_min, lng_max, lat_max)
+        grids_touched: set[str] = set()
+        prospect_count = 0
+        with rls_session(args.tenant, "cli-geo", "admin", engine=app_engine()) as session:
+            for poi in pois:
+                dec = match_poi_against_customers(poi, [])
+                if dec is None:
+                    continue
+                if dec.grid_key and dec.grid_key not in grids_touched:
+                    fb, cb = collect_grid_prior(client, dec.grid_key)
+                    upsert_grid_prior(session, args.tenant, dec.grid_key, fb, cb)
+                    grids_touched.add(dec.grid_key)
+                if dec.status == "blank_prospect":
+                    persist_blank_prospect(
+                        session,
+                        args.tenant,
+                        decision=dec,
+                        poi_name=str(poi.get("name") or "未命名门店"),
+                    )
+                    prospect_count += 1
+        print(
+            json.dumps(
+                {
+                    "mode": "apply",
+                    "amap_calls_used": client.call_count,
+                    "grids_updated": len(grids_touched),
+                    "prospects_upserted": prospect_count,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    if cmd == "build-lists":
+        as_of = date.fromisoformat(args.as_of) if args.as_of else date.today()
+        with rls_session(args.tenant, "cli-geo", "boss", engine=app_engine()) as session:
+            summary = build_and_persist_local_offline_lists(session, args.tenant, as_of)
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 0
+
     return 0
 
 

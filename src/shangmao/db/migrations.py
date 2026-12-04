@@ -8,6 +8,43 @@ from pathlib import Path
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
+from sqlalchemy import text
+from sqlalchemy.engine import Connection
+
+_KNOWN_PUBLIC_V14_REVISIONS = frozenset({"0023_v21_sched", "0024_diag_flywheel"})
+_KNOWN_LEGACY_0025_KB_REVISION = "0025_company_judgment_kb"
+
+
+def check_diverged_alembic_revision(connection: Connection) -> None:
+    """在执行 Alembic 迁移前探测已知历史/公开版分叉版本，给出可执行的对账指引。"""
+    has_table = bool(
+        connection.execute(
+            text("SELECT to_regclass('public.alembic_version') IS NOT NULL")
+        ).scalar()
+    )
+    if not has_table:
+        return
+    versions = [
+        str(r[0])
+        for r in connection.execute(
+            text("SELECT version_num FROM alembic_version ORDER BY version_num")
+        ).all()
+    ]
+    v14_hits = [v for v in versions if v in _KNOWN_PUBLIC_V14_REVISIONS]
+    if v14_hits:
+        raise RuntimeError(
+            f"检测到公开版 v1.4.x 迁移链版本 {v14_hits}，无法直接跳过桥接升级。"
+            "请先运行预检与桥接脚本：\n"
+            "  python scripts/reconcile_alembic_public_v14.py\n"
+            "  python scripts/reconcile_alembic_public_v14.py --apply\n"
+            "桥接完成后再执行 `smb db upgrade`（或 `alembic upgrade head`）。"
+        )
+    if _KNOWN_LEGACY_0025_KB_REVISION in versions:
+        raise RuntimeError(
+            f"检测到旧分支迁移版本 {_KNOWN_LEGACY_0025_KB_REVISION!r}。"
+            "请先运行对账脚本：`python scripts/reconcile_alembic_0026.py --apply`，"
+            "然后再执行 `smb db upgrade`（或 `alembic upgrade head`）。"
+        )
 
 
 def _candidate_roots() -> list[Path]:

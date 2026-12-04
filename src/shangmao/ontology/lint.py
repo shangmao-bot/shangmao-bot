@@ -191,4 +191,66 @@ def lint_ontology(
             f"回单 {rdoc} 总额 {int(ramt)} 分与拆核合计 {int(s_alloc)} 分不平"
         )
 
+    # 9. PG 事务单轨事件链完整性检核（零空洞、哈希连贯）
+    from shangmao.ontology.event_store import verify_event_chain
+
+    chain_ok, chain_errors = verify_event_chain(session, tenant_id)
+    if not chain_ok:
+        report.errors.extend(chain_errors)
+
+    # 10. 价值判断库 source_ref 悬挂引用检核（指向不存在或已撤销/过期/退役的本体事件时报错）
+    ref_rows = session.execute(
+        text(
+            "SELECT rule_code, source_ref"
+            " FROM kb_company_judgment_rules"
+            " WHERE tenant_id = :t"
+            "   AND status = 'active'"
+            "   AND source_ref LIKE 'ont_event:%'"
+        ),
+        {"t": tenant_id},
+    ).all()
+    for rule_code, source_ref in ref_rows:
+        ev_id = str(source_ref).split("ont_event:", 1)[1].strip()
+        if not ev_id:
+            report.errors.append(f"判断规则 {rule_code} 的 source_ref 为空事件引用: {source_ref}")
+            continue
+        ev_row = session.execute(
+            text(
+                "SELECT event_type, payload FROM ont_events"
+                " WHERE tenant_id = :t AND event_id = :eid"
+            ),
+            {"t": tenant_id, "eid": ev_id},
+        ).first()
+        if ev_row is None:
+            report.errors.append(
+                f"判断规则 {rule_code} 引用了不存在的本体事件 {source_ref}（悬挂引用）"
+            )
+            continue
+        ev_type = str(ev_row[0])
+        if ev_type == "UPSERT_PROCESS_EXCEPTION":
+            exc_status = session.scalar(
+                text(
+                    "SELECT status FROM ont_process_exceptions"
+                    " WHERE tenant_id = :t AND source_event_id = :eid"
+                ),
+                {"t": tenant_id, "eid": ev_id},
+            )
+            if exc_status in ("expired", "revoked"):
+                report.errors.append(
+                    f"判断规则 {rule_code} 引用的流程白名单事件 {source_ref}"
+                    f" 已处于 {exc_status} 状态，请老板复核规则"
+                )
+        elif ev_type == "GRANT_REP_SCOPE":
+            active_grant = session.scalar(
+                text(
+                    "SELECT COUNT(*) FROM std_assignments"
+                    " WHERE tenant_id = :t AND grant_event_id = :eid AND valid_to IS NULL"
+                ),
+                {"t": tenant_id, "eid": ev_id},
+            )
+            if int(active_grant or 0) == 0:
+                report.errors.append(
+                    f"判断规则 {rule_code} 引用的归属授权事件 {source_ref} 已被撤销，请复核"
+                )
+
     return report

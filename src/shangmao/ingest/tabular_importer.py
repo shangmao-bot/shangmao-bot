@@ -892,8 +892,11 @@ def _upsert_customer_record(
 ) -> None:
     ext = (str(r.get("external_code") or "")).strip()
     name = str(r["name"]).strip()
+    explicit_kq = str(r.get("key_quality") or "").strip()
     _, key_quality = customer_natural_key(source_system, ext, name)
-    if ext and batch_seen_ext_codes is not None:
+    if explicit_kq == "name_fallback":
+        key_quality = "name_fallback"
+    if ext and key_quality == "external_code" and batch_seen_ext_codes is not None:
         if ext in batch_seen_ext_codes:
             # 同批内多个客户共用同一 external_code（如合成测试或未规范编码），按名称回退建档
             key_quality = "name_fallback"
@@ -1573,23 +1576,47 @@ def _map_to_std(
             raise ImportRejected(f"业务员归属引用了不存在的客户: {r['customer_name']}")
         rep_uid = str(r["rep_user_id"]).strip()
         pl_id = str(r.get("product_line_id") or "ALL").strip() or "ALL"
-        exists_a = session.scalar(
+        raw_src = r.get("assignment_source")
+        assign_src = (
+            str(raw_src).strip()
+            if raw_src is not None and str(raw_src).strip()
+            else "legacy_unknown"
+        )
+        if assign_src not in ("erp_master", "legacy_unknown"):
+            raise ImportRejected(
+                f"ERP 导入不允许写入非主档归属来源: {assign_src!r}"
+            )
+        existing_row = session.execute(
             text(
-                "SELECT 1 FROM std_assignments"
+                "SELECT assignment_id, assignment_source FROM std_assignments"
                 " WHERE tenant_id = :t AND customer_id = :c"
                 "   AND product_line_id = :pl AND rep_user_id = :rep"
-                "   AND valid_to IS NULL LIMIT 1"
+                "   AND valid_to IS NULL"
+                " ORDER BY assignment_id DESC LIMIT 1"
             ),
             {"t": t, "c": cid, "pl": pl_id, "rep": rep_uid},
-        )
-        if exists_a:
-            _record_non_reconciled("assignments", False)
+        ).first()
+        if existing_row is not None:
+            # 存量 legacy_unknown 在收到带主档证明的 erp_master 重导时原地自愈升级（零重复行）
+            if str(existing_row[1]) == "legacy_unknown" and assign_src == "erp_master":
+                session.execute(
+                    text(
+                        "UPDATE std_assignments"
+                        " SET assignment_source = 'erp_master', import_batch_id = :bid"
+                        " WHERE assignment_id = :aid AND tenant_id = :t"
+                    ),
+                    {"bid": batch_id, "aid": int(existing_row[0]), "t": t},
+                )
+                _record_non_reconciled("assignments", True)
+            else:
+                _record_non_reconciled("assignments", False)
             continue
         session.execute(
             text(
                 "INSERT INTO std_assignments"
-                " (tenant_id, customer_id, product_line_id, rep_user_id, valid_from, valid_to)"
-                " VALUES (:t, :c, :pl, :rep, CAST(:vf AS date), CAST(:vt AS date))"
+                " (tenant_id, customer_id, product_line_id, rep_user_id,"
+                "  valid_from, valid_to, assignment_source, import_batch_id)"
+                " VALUES (:t, :c, :pl, :rep, CAST(:vf AS date), CAST(:vt AS date), :asrc, :bid)"
             ),
             {
                 "t": t,
@@ -1598,6 +1625,8 @@ def _map_to_std(
                 "rep": rep_uid,
                 "vf": str(r["valid_from"])[:10],
                 "vt": str(r["valid_to"])[:10] if r.get("valid_to") else None,
+                "asrc": assign_src,
+                "bid": batch_id if assign_src == "erp_master" else None,
             },
         )
         _record_non_reconciled("assignments", True)
@@ -1648,6 +1677,35 @@ def _map_to_std(
         if bc is None:
             raise ImportRejected(f"订单 {dn} 缺少有效客户 ID")
         oid, skipped = _upsert_sales_order_header(session, t, src, batch_id, r, bc, ds)
+        salesman_ref = str(r.get("salesman_ref") or r.get("salesman_name") or "").strip()
+        creator_ref = str(r.get("creator_ref") or r.get("creator_name") or "").strip()
+        if salesman_ref or creator_ref:
+            session.execute(
+                text(
+                    "INSERT INTO std_sales_order_actors"
+                    " (tenant_id, order_id, salesman_ref, creator_ref,"
+                    "  source_system, import_batch_id, updated_at)"
+                    " VALUES (:t, :oid, :sref, :cref, :src, :bid, now())"
+                    " ON CONFLICT (tenant_id, order_id) DO UPDATE"
+                    " SET salesman_ref = CASE WHEN EXCLUDED.salesman_ref <> ''"
+                    "                         THEN EXCLUDED.salesman_ref"
+                    "                         ELSE std_sales_order_actors.salesman_ref END,"
+                    "     creator_ref = CASE WHEN EXCLUDED.creator_ref <> ''"
+                    "                        THEN EXCLUDED.creator_ref"
+                    "                        ELSE std_sales_order_actors.creator_ref END,"
+                    "     import_batch_id = COALESCE(EXCLUDED.import_batch_id,"
+                    "                                std_sales_order_actors.import_batch_id),"
+                    "     updated_at = now()"
+                ),
+                {
+                    "t": t,
+                    "oid": oid,
+                    "sref": salesman_ref,
+                    "cref": creator_ref,
+                    "src": src,
+                    "bid": batch_id,
+                },
+            )
         if summary is not None:
             summary.posted_at_total += 1
             if not r.get("posted_at"):

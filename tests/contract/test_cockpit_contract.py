@@ -149,12 +149,19 @@ def _seed_cockpit_tenant(seed, tmp_path: Path) -> tuple[str, Path]:
         # rep-a 管 C1 和 C2；rep-b 管 C2（共管店）和 C3
         s.execute(
             text(
-                "INSERT INTO std_assignments"
-                " (tenant_id, customer_id, product_line_id, rep_user_id, valid_from)"
-                " VALUES (:t, :c1, 'ALL', 'rep-a', '2026-01-01'),"
-                "        (:t, :c2, '茶饮', 'rep-a', '2026-01-01'),"
-                "        (:t, :c2, '水饮', 'rep-b', '2026-01-01'),"
-                "        (:t, :c3, 'ALL', 'rep-b', '2026-01-01')"
+                'WITH _ins AS (INSERT INTO sync_batches (tenant_id, data_cutoff_at, '
+                "exporter_name, batch_hash) SELECT CAST(:t AS text), now(), 'test-fixture', "
+                "'test-assign-' || CAST(:t AS text) WHERE NOT EXISTS (SELECT 1 FROM "
+                'sync_batches WHERE tenant_id = CAST(:t AS text)) ON CONFLICT (tenant_id, '
+                'batch_hash) DO NOTHING RETURNING batch_id), _b AS (SELECT batch_id FROM _ins '
+                'UNION ALL SELECT batch_id FROM sync_batches WHERE tenant_id = CAST(:t AS '
+                'text)) INSERT INTO std_assignments (tenant_id, customer_id, product_line_id, '
+                'rep_user_id, valid_from, assignment_source, import_batch_id) VALUES (:t, :c1, '
+                "'ALL', 'rep-a', '2026-01-01', 'erp_master', (SELECT batch_id FROM _b LIMIT "
+                "1)),        (:t, :c2, '茶饮', 'rep-a', '2026-01-01', 'erp_master', (SELECT "
+                "batch_id FROM _b LIMIT 1)),        (:t, :c2, '水饮', 'rep-b', '2026-01-01', "
+                "'erp_master', (SELECT batch_id FROM _b LIMIT 1)),        (:t, :c3, 'ALL', "
+                "'rep-b', '2026-01-01', 'erp_master', (SELECT batch_id FROM _b LIMIT 1))"
             ),
             {"t": t, "c1": cids["C1"], "c2": cids["C2"], "c3": cids["C3"]},
         )
@@ -991,8 +998,15 @@ def test_wo28e_efficiency_open_rate_cap_and_partial_week_daily_avg(
         )
         s.execute(
             text(
-                "INSERT INTO std_assignments (tenant_id, customer_id, rep_user_id, valid_from)"
-                " VALUES (:t, :cid, 'rep-1', '2026-01-01')"
+                'WITH _ins AS (INSERT INTO sync_batches (tenant_id, data_cutoff_at, '
+                "exporter_name, batch_hash) SELECT CAST(:t AS text), now(), 'test-fixture', "
+                "'test-assign-' || CAST(:t AS text) WHERE NOT EXISTS (SELECT 1 FROM "
+                'sync_batches WHERE tenant_id = CAST(:t AS text)) ON CONFLICT (tenant_id, '
+                'batch_hash) DO NOTHING RETURNING batch_id), _b AS (SELECT batch_id FROM _ins '
+                'UNION ALL SELECT batch_id FROM sync_batches WHERE tenant_id = CAST(:t AS '
+                'text)) INSERT INTO std_assignments (tenant_id, customer_id, rep_user_id, '
+                "valid_from, assignment_source, import_batch_id) VALUES (:t, :cid, 'rep-1', "
+                "'2026-01-01', 'erp_master', (SELECT batch_id FROM _b LIMIT 1))"
             ),
             {"t": t, "cid": t1_id},
         )

@@ -37,6 +37,16 @@ RESTRICTED = (
     "03\x2d\u5ba2\u6237\u8d26\u53f7",
     "\u8001\u677f\u673a",
     "\u9f99\u867e\u6293\u53d6\u5305",
+    # 闭源云端算法、B 档待授权槽位与 C 档受限编号（严禁进入公开仓）
+    "\x77_loc_matrix.yaml",
+    "\x63ategory_facility_affinity",
+    "\x66ormat_suppression_cap",
+    "\x73lots_tier_b",
+    "\x7ahangyu_haiyou_channel_slot",
+    "\x6cifeng_dealer_ops_slot",
+    "\x78jx_best_warehouse_slot",
+    "\x67n_000",
+    "\x66s_000",
 )
 # Secret / credential pattern checks (constructed via escapes so this script passes self-scan)
 SECRET_PATTERNS = (

@@ -2,6 +2,25 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 约定记录「啄客AI」（原经销商AI参谋 / 商贸Bot）公开版的重要变更。
 
+## [1.5.0] - 2026-12-05（五岗位角色本体 + 公司经营判断知识库 + 三本体自运转工作台 + 66 万行大账套 175 倍提速与老版本平滑桥接）
+
+- **五岗位角色本体、公司经营判断知识库与统一出口把关门（`0026_company_judgment_kb` + `OutputVerifier`）**：
+  - 将老板、财务、运营、仓配、业务员五大岗位升级为带清晰权责边界、指标主权与跨岗交接协议（`configs_v2/roles/interactions.yaml`）的角色本体，不再只是静态人设；
+  - 新增全表 `FORCE RLS` 保护的公司经营判断知识库（`kb_company_judgment_rules` / `kb_company_judgment_revisions`），支持版本留痕、归档与一键回滚，自动按岗位分级注入「啄客AI 参谋」回答；
+  - 新增统一出口校验门（`api/output_verifier.py`），在响应发出前强检视角越权、零宽字符/空格混淆敏感词与流程白名单侧漏，保障非财务岗位零毛利/成本/账款泄露。
+- **数据 × 组织 × 流程三本体基座、动作先预演后确认与双时间轴防穿越（`0027`～`0029`）**：
+  - 新增 5 张 `FORCE RLS` 三本体治理表（`ont_events` 哈希链事件账本、`ont_role_registry`、`ont_process_exceptions`、`std_sales_order_actors` 等）与 `/v2` 三张确认卡（L1 数据体检与员工别名治理、老板特例白名单、门店归属偏差核对）；
+  - 所有治理写入动作统一升级为「先在 PostgreSQL 只读事务中干跑预演影响面 → 绑定防篡改令牌确认落账 → 支持成对撤销」闭环，并补齐双时间轴（`business_date × as_known_at`）回溯防未来信息穿越；
+  - 严格隔离门店主档归属（`erp_master`）与销售单开单人（`std_sales_order_actors`），重导带门店主档的 ERP 数据包可自动将历史 `legacy_unknown` 归属原地升级为 `erp_master`。
+- **66 万行大账套业务员 RLS 提速 175～386 倍 + HTTP 超时熔断保护（`0028` / `0029`）**：
+  - 新增 5 个高频复合索引与 5 个 `RETURNS SETOF BIGINT STABLE SECURITY DEFINER` 辅助函数，将 9 张业务单据表与 2 张本体关联表（共 11 条 `smb_sales` 策略）切换为 Hash/Index Semi Join，实测 66 万行大账套业务员查单 SQL 从 **22.5s → 58ms（386×）**、业务员参谋概览从 **154s → 0.88s（175×）**；
+  - 移除毛利瀑布冗余总览查询、优化复购周期聚合与单类目预警预演（毛利瀑布 16.7s → 7.8s，预警预演 3.1s → 1.2s）；
+  - 全部 37 处只读 HTTP 路由切换为 `http_readonly_rls_session`（默认 10s PG 保护超时，触发 `57014/25P03` 自动返回 HTTP `504` 友好提示），同时后台定时巡检与 CLI 回测不受 10s 误杀，巡检每店独立 savepoint 隔离故障。
+- **公开版 `v1.4.0` / `v1.4.1` 平滑升级桥接与两步零盲切迁移门禁**：
+  - 新增 `scripts/reconcile_alembic_public_v14.py`（默认只读预检，`--apply` 原子补建 `0023` 五表并将 `0023_v21_sched`/`0024_diag_flywheel` 桥接至主线），配合 `migrations/env.py` 逐迁移独立事务与前置分叉中文指引，确保老版本平滑升级；
+  - `0029_sales_rls_source_cutover` 强校验迁移账号与全部 7 个 `SECURITY DEFINER` 函数属主具备 `SUPERUSER` 或 `BYPASSRLS`，并在存在在效 `legacy_unknown` 时安全停在 `0028` 高性能过渡态，杜绝存量业务员盲切；
+  - 随本版本同步开放纯本地化、零闭源算法依赖的 `/radar` 老板端售点雷达（AGPL-3.0-only，未配高德企业版 Key 或开启零外发时自动纯本地降级）。
+
 ## [1.4.1] - 2026-12-04（68 万行真实拉卡拉大账套全链路压测加固：一键抓数口径修正 + 导入/看板/参谋 3～217 倍提速防爆）
 
 - **修复 `smb fetch run/import-bundle lakala` 一键抓数口径隐患**：

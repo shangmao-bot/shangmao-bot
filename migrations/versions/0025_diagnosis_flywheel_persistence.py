@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from alembic import op
 
-revision = "0024_diag_flywheel"
-down_revision = "0023_v21_sched"
+revision = "0025_diag_flywheel"
+down_revision = "0024"
 branch_labels = None
 depends_on = None
 

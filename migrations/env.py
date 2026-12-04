@@ -31,9 +31,16 @@ def run_migrations_online() -> None:
         poolclass=pool.NullPool,
     )
     with connectable.connect() as connection:
-        context.configure(connection=connection, compare_type=True)
-        with context.begin_transaction():
-            context.run_migrations()
+        from shangmao.db.migrations import check_diverged_alembic_revision
+
+        check_diverged_alembic_revision(connection)
+        connection.rollback()
+        context.configure(
+            connection=connection,
+            compare_type=True,
+            transaction_per_migration=True,
+        )
+        context.run_migrations()
     connectable.dispose()
 
 

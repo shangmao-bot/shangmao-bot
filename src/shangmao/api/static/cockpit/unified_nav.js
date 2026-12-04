@@ -68,6 +68,11 @@
     const active = host.getAttribute("data-active") || "";
     if (active === "cockpit") {
       host.className = "smb-ubar smb-ubar-hidden";
+      const radarLink = document.getElementById("hd-radar-link");
+      if (radarLink && me && me.role !== "sales") {
+        radarLink.classList.remove("hidden");
+        radarLink.setAttribute("href", withDemo("/radar"));
+      }
       return;
     }
     host.className = "smb-ubar";
@@ -95,6 +100,13 @@
       { id: "v2", label: "✅ 今日要办与核验", href: withDemo("/v2") },
       { id: "home", label: "📄 原单与本体", href: withDemo("/") },
     ];
+    if (me && me.role !== "sales") {
+      navItems.splice(1, 0, {
+        id: "radar",
+        label: "🎯 售点雷达",
+        href: withDemo("/radar"),
+      });
+    }
     navItems.forEach((item) => {
       const a = el("a", `smb-ubar-link${active === item.id ? " active" : ""}`, item.label);
       a.href = item.href;
@@ -220,6 +232,9 @@
         { label: "✅ 今日要办与核验（V2.0）", href: withDemo("/v2") },
         { label: "📄 原单与本体工作台", href: withDemo("/") },
       ];
+      if (me && me.role !== "sales") {
+        links.splice(1, 0, { label: "🎯 售点雷达与五大清单", href: withDemo("/radar") });
+      }
       if (me && me.can_manage_users) {
         links.push({ label: "👥 权限与账号管理", href: withDemo("/cockpit#admin-users") });
         links.push({ label: "📦 看板市场与热更新", href: withDemo("/cockpit#updates-center") });

@@ -41,6 +41,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from shangmao.actions.loop import MAX_DAILY_PUSH_CAP, get_role_home_today_todos
+from shangmao.api.advisor_knowledge import hydrate_advisor_knowledge
 from shangmao.api.alert_radar import query_alert_radar
 from shangmao.api.cockpit_auth import (
     FINANCE_ROLES,
@@ -72,6 +73,7 @@ from shangmao.api.cockpit_schemas import (
     AdvisorMetric,
     AdvisorSuggestion,
 )
+from shangmao.api.output_verifier import verify_advisor_output
 from shangmao.config import config_directory
 from shangmao.diagnosis import (
     BusinessPosture,
@@ -1144,11 +1146,19 @@ def _assert_response_text_clean(response: AdvisorChatResponse, role: str) -> Non
     if pattern is None:
         return
 
-    segments: list[str] = [response.reply, *response.bullets]
+    segments: list[str] = [
+        response.reply,
+        response.role_title,
+        response.role_stance,
+        *response.role_boundaries,
+        *response.bullets,
+    ]
     for m in response.metrics:
         segments.extend([m.label, m.value, m.sub])
     for d in response.doc_refs:
         segments.append(d.label)
+    for kb_item in response.judgment_context:
+        segments.extend([kb_item.title, kb_item.summary, kb_item.authority_label])
 
     for seg in segments:
         if seg and pattern.search(seg):
@@ -1346,6 +1356,8 @@ def build_advisor_draft(
     explicit_intent: str | None = None,
     config_dir: Path | None = None,
     allow_llm_polish: bool = True,
+    lens_switched: bool = False,
+    authenticated_role: str | None = None,
 ) -> tuple[AdvisorChatResponse, AdvisorPolishContext]:
     """第一段（只读 RLS 事务内）：确定性 SQL 取数、岗位校验并准备脱敏后的润色载荷。"""
     intent = classify_advisor_intent(message, explicit_intent)
@@ -1366,6 +1378,10 @@ def build_advisor_draft(
     polish_base_reply = ""
     local_reply_suffix = ""
     diag_snapshot_candidate: tuple[Any, date] | None = None
+    obs_margin_pct: Decimal | None = None
+    obs_return_rate_pct: Decimal | None = None
+    obs_inversion_cnt: int | None = None
+    obs_ar_alert_cnt: int | None = None
     intent_allows_polish = intent not in _LOCAL_ONLY_INTENTS and intent != "help"
     engine_mode: Literal["deterministic", "llm_verified", "permission_denied", "offline_demo"] = (
         "deterministic"
@@ -1422,7 +1438,6 @@ def build_advisor_draft(
                 AdvisorAction(label="看畅销品与门店", kind="tab", target="products"),
             ]
         else:
-            ov = query_overview(session, viewer, filters).model_dump(mode="json")
             fin = query_finance(session, viewer, filters).model_dump(mode="json")
             base_m, cur_m = _derive_waterfall_periods(filters)
             dim = (
@@ -1445,15 +1460,11 @@ def build_advisor_draft(
             )
             wf_payload = dict(wf.to_internal_payload())
             fk = fin["data"].get("kpi") or {}
-            ok = ov["data"].get("kpi") or {}
-            net_sales_c = (
-                fk.get("net_sales_cents")
-                if fk.get("net_sales_cents") is not None
-                else ok.get("net_sales_cents")
-            )
-            gross_sales_c = ok.get("gross_sales_cents")
+            net_sales_c = fk.get("net_sales_cents")
+            gross_sales_c = fk.get("gross_sales_cents")
             gp1 = fk.get("gross_profit_one_cents")
             gm1 = fk.get("gross_margin_one_pct")
+            obs_margin_pct = _to_decimal(gm1)
             miss_rows = int(fk.get("missing_cost_rows") or 0)
 
             net_sub = (
@@ -1476,17 +1487,25 @@ def build_advisor_draft(
                     label="已核毛利一",
                     value=_fmt_wan(gp1),
                     sub=_fmt_yuan(gp1),
-                    tone="bad" if (gp1 is not None and gp1 < 0) else "good",
+                    tone=(
+                        "warn"
+                        if gp1 is None
+                        else ("bad" if gp1 < 0 else "good")
+                    ),
                 ),
                 AdvisorMetric(
                     label="前台毛利率",
                     value=_fmt_pct(gm1),
-                    sub="缺进价的不硬算" if miss_rows > 0 else "全量都有进价成本",
-                    tone="warn" if miss_rows > 0 else "good",
+                    sub=(
+                        "未接完整进价，毛利暂标待核"
+                        if (gm1 is None or gp1 is None)
+                        else ("缺进价的不硬算" if miss_rows > 0 else "全量都有进价成本")
+                    ),
+                    tone="warn" if (gm1 is None or gp1 is None or miss_rows > 0) else "good",
                 ),
             ]
-            if ok.get("gross_profit_two_cents") is not None:
-                gp2 = int(ok["gross_profit_two_cents"])
+            if fk.get("gross_profit_two_cents") is not None:
+                gp2 = int(fk["gross_profit_two_cents"])
                 metrics.append(
                     AdvisorMetric(
                         label="扣完费用毛利二",
@@ -1587,9 +1606,12 @@ def build_advisor_draft(
         fu_cnt = int(s.get("follow_up_count") or 0)
         imp_cents = s.get("total_impact_cents")
         active_list: list[dict[str, Any]] = list(radar.get("active_alerts") or [])
-        has_inversion = any(
-            item.get("category") == "price_inversion_margin_bleed" for item in active_list
+        inv_cnt = sum(
+            1 for item in active_list if item.get("category") == "price_inversion_margin_bleed"
         )
+        has_inversion = inv_cnt > 0
+        if can_fin:
+            obs_inversion_cnt = inv_cnt
         # 预警含成本/倒挂/核算影响金额时强制仅限本地，绝不外发外部大模型
         if can_fin or has_inversion or imp_cents is not None:
             intent_allows_polish = False
@@ -2229,6 +2251,10 @@ def build_advisor_draft(
             ont = query_data_ontology(session, viewer, filters).model_dump(mode="json")
             _assert_clean_for_role(ont, role)
             sf_crit = sum(1 for a in sf.alerts if a.severity == "critical")
+            if can_fin:
+                obs_ar_alert_cnt = sum(
+                    1 for a in sf.alerts if a.invariant_id == "sf_01_ar_overdue_or_credit_breach"
+                )
             scenarios = list(ont["data"].get("scenarios") or [])
             ready_sc = sum(1 for sc in scenarios if sc.get("status") == "ready")
 
@@ -2630,6 +2656,14 @@ def build_advisor_draft(
         al_sum = radar.get("summary") or {}
         act_cnt = int(al_sum.get("active_count") or 0)
         crit_cnt = int(al_sum.get("critical_count") or 0)
+        obs_return_rate_pct = _to_decimal(ok.get("return_rate_pct"))
+        if can_fin:
+            obs_margin_pct = _to_decimal(ok.get("gross_margin_one_pct"))
+            obs_inversion_cnt = sum(
+                1
+                for item in (radar.get("active_alerts") or [])
+                if item.get("category") == "price_inversion_margin_bleed"
+            )
 
         raw_dist_rate = dist.get("distribution_rate")
         dist_pct_val = (
@@ -2780,6 +2814,24 @@ def build_advisor_draft(
     if lock_notice:
         disclosure = f"{disclosure} ｜ {lock_notice}"
 
+    hydrated = hydrate_advisor_knowledge(
+        session,
+        tenant_id=viewer.tenant_id,
+        role=role,
+        intent=intent,
+        as_of_date=date.fromisoformat(filters.as_of_date),
+        engine_mode=engine_mode,
+        gross_margin_pct=obs_margin_pct,
+        return_rate_pct=obs_return_rate_pct,
+        active_inversion_count=obs_inversion_cnt,
+        active_ar_alert_count=obs_ar_alert_cnt,
+    )
+    if lens_switched:
+        disclosure = (
+            f"当前由管理账号切换至【{hydrated.ontology.title}】视角对照研判"
+            f"（已按该岗位口径过滤敏感字段） ｜ {disclosure}"
+        )
+
     full_deterministic_reply = f"{polish_base_reply}{local_reply_suffix}"
     response = AdvisorChatResponse(
         intent=intent,
@@ -2794,9 +2846,20 @@ def build_advisor_draft(
         actions=actions,
         suggestions=_role_suggestions(role, intent),
         disclosure=disclosure,
+        role_ontology_id=hydrated.ontology.role_id,
+        role_title=hydrated.ontology.title,
+        role_stance=hydrated.ontology.stance,
+        role_boundaries=list(hydrated.ontology.mandate.forbidden_actions),
+        judgment_context=list(hydrated.items),
     )
-    # 最终响应文本二次岗位防漏扫雷（任何侧漏抛 PermissionError -> 路由层回 403）
+    # 最终响应文本二次岗位防漏扫雷 + Wave 3.5 统一输出侧本体校验门（任何侧漏回 403）
     _assert_response_text_clean(response, role)
+    verify_advisor_output(
+        response,
+        viewer_role=authenticated_role or viewer.role,
+        effective_role=role,
+        skip_text_scan=(engine_mode == "permission_denied" or intent == "help"),
+    )
 
     # 仅在非 Demo、非只读 API Token、非业务员、非零出网且允许润色时准备脱敏外发载荷
     pre_eligible = (
@@ -2865,6 +2928,7 @@ def maybe_polish_advisor_reply(
     *,
     gateway: LLMGateway | None = None,
     timeout_seconds: float = 8.0,
+    authenticated_role: str | None = None,
 ) -> AdvisorChatResponse:
     """第二段（数据库连接已关闭后）：可选脱敏 LLM 润色，必过并发信号量与严苛校验。"""
     if (
@@ -2942,6 +3006,12 @@ def maybe_polish_advisor_reply(
         )
         try:
             _assert_response_text_clean(updated, response.role)
+            verify_advisor_output(
+                updated,
+                viewer_role=authenticated_role or response.role,
+                effective_role=response.role,
+                skip_text_scan=False,
+            )
         except PermissionError:
             return response
         return updated

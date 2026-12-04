@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>售点雷达与五大清单 · 啄客AI</title>
+  <link rel="icon" type="image/svg+xml" href="/static/brand/logo-favicon.svg" />
+  <link rel="stylesheet" href="/static/cockpit/unified_nav.css" />
+  <link rel="stylesheet" href="/static/radar/radar.css" />
+</head>
+<body>
+  <div id="smb-unified-bar" data-active="radar"></div>
+
+  <main class="radar-shell">
+    <section class="radar-banner" id="radar-status-bar">
+      <div class="radar-banner-main">
+        <span class="radar-pill" id="radar-mode-pill">加载状态中…</span>
+        <span class="radar-meta" id="radar-disclosure-text">正在读取本机经营数据与智脑状态</span>
+      </div>
+      <div class="radar-banner-actions" id="radar-mgmt-actions">
+        <button type="button" class="r-btn primary hidden" id="btn-radar-refresh">🔄 刷新清单</button>
+        <button type="button" class="r-btn warn hidden" id="btn-radar-bleed">🩺 云端资金止血诊断</button>
+        <button type="button" class="r-btn ghost hidden" id="btn-radar-activate">☁️ 激活云端智脑</button>
+      </div>
+    </section>
+
+    <section class="radar-kpis" id="radar-kpis">
+      <article class="r-card"><div class="r-card-label">合作老店 / 空白候选</div><div class="r-card-val" id="kpi-funnel">-</div></article>
+      <article class="r-card"><div class="r-card-label">该卖未卖机会</div><div class="r-card-val" id="kpi-gap">-</div></article>
+      <article class="r-card"><div class="r-card-label">常购品该补未补</div><div class="r-card-val" id="kpi-restock">-</div></article>
+      <article class="r-card"><div class="r-card-label">整店流失与异常预警</div><div class="r-card-val" id="kpi-churn">-</div></article>
+    </section>
+
+    <section class="radar-tabs" role="tablist" aria-label="五大经营清单">
+      <button type="button" class="r-tab active" data-list="churn_alert">5. 流失与异常门店</button>
+      <button type="button" class="r-tab" data-list="restock_due">4. 该补未补清单</button>
+      <button type="button" class="r-tab" data-list="gap_sell">2. 该卖未卖清单</button>
+      <button type="button" class="r-tab" data-list="brand_dist">3. 铺货覆盖清单</button>
+      <button type="button" class="r-tab" data-list="high_pot_prospect">1a. 空白高潜售点</button>
+      <button type="button" class="r-tab" data-list="high_pot_existing">1b. 老店可深挖</button>
+    </section>
+
+    <section class="radar-toolbar">
+      <input type="search" id="radar-search" class="r-input" placeholder="按门店名、品名或片区快速筛选…" />
+      <button type="button" class="r-btn ghost" id="btn-radar-export">⬇️ 导出当前清单 CSV</button>
+    </section>
+
+    <section class="radar-table-wrap">
+      <div id="radar-list-host" class="radar-list-host">正在加载清单…</div>
+    </section>
+  </main>
+
+  <div id="radar-modal" class="r-modal hidden" role="dialog" aria-modal="true">
+    <div class="r-modal-card">
+      <header class="r-modal-head">
+        <h2 id="radar-modal-title">诊断详情</h2>
+        <button type="button" class="r-btn ghost" id="btn-modal-close">关闭</button>
+      </header>
+      <div id="radar-modal-body" class="r-modal-body"></div>
+    </div>
+  </div>
+
+  <!--AGPL_FOOTER-->
+
+  <script src="/static/cockpit/unified_nav.js"></script>
+  <script src="/static/radar/radar.js"></script>
+</body>
+</html>

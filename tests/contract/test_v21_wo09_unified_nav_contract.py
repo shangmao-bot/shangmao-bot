@@ -53,7 +53,7 @@ def test_is_mobile_user_agent_detection() -> None:
 def test_four_workbenches_unified_nav_zero_cdn_zero_inline_js_and_xss_safe(monkeypatch) -> None:
     monkeypatch.setenv("SMB_ENVIRONMENT", "local")
     monkeypatch.setenv("SMB_DEMO_MODE", "1")
-    monkeypatch.setenv("SMB_LINK_SECRET", "wo09-unified-nav-test-secret-32b!")
+    monkeypatch.setenv("SMB_LINK_SECRET", "wo09-unified-nav-synthetic-32bytes!!")
     app = create_app()
     client = TestClient(app)
 

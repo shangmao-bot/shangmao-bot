@@ -26,13 +26,13 @@ from pathlib import Path
 from typing import Any
 
 from shangmao.ingest.standard_package import StandardPackage
+from shangmao.ontology.discovery_probes import clean_rep_tokens, clean_single_rep_ref
 
 _DATE_RE = re.compile(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})")
 _DATETIME_RE = re.compile(
     r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?"
 )
 _TRAILING_DOT_ZERO_RE = re.compile(r"^(\d+)\.0+$")
-_REP_SPLIT_RE = re.compile(r"[,，、;/\s]+")
 _DAMAGED_WH_RE = re.compile(r"(残次|破损|退货|报损|次品|隔离|临期|过期|不良)")
 _VAN_WH_RE = re.compile(r"(车销|车库|流动|配送车)")
 _VIRTUAL_WH_RE = re.compile(r"(虚拟|在途|中转|账面)")
@@ -351,7 +351,10 @@ def build_standard_package_from_dealer_bundle(
         if opt_path.is_file():
             source_rows[opt_path.name] = len(opt_data)
 
-    customers_by_name: dict[str, dict[str, Any]] = {}
+    customers_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    customer_key_by_code: dict[str, tuple[str, str]] = {}
+    customer_keys_by_raw_name: dict[str, list[tuple[str, str]]] = {}
+    used_display_names: set[str] = set()
     products_by_sku: dict[str, dict[str, Any]] = {}
     warehouses_by_name: dict[str, dict[str, Any]] = {}
     orders_by_doc: dict[str, dict[str, Any]] = {}
@@ -385,14 +388,9 @@ def build_standard_package_from_dealer_bundle(
             }
         return wh_name
 
-    def _record_assignments(cust_name: str, raw_reps: str) -> None:
-        txt = (raw_reps or "").strip()
-        if not txt:
-            return
-        for tok in _REP_SPLIT_RE.split(txt):
-            rep = tok.strip()
-            if not rep or rep in {"无", "-", "—", "none", "null"}:
-                continue
+    def _record_master_assignments(cust_name: str, raw_reps: str) -> None:
+        """仅处理 stores.csv 客户主档中的名义专属业务员（严禁混入 sales.csv 开单人）。"""
+        for rep in clean_rep_tokens(raw_reps):
             key = (cust_name, rep)
             if key not in seen_assign_keys:
                 seen_assign_keys.add(key)
@@ -417,22 +415,68 @@ def build_standard_package_from_dealer_bundle(
             max_date = d
 
     def _ensure_customer(code: str, name: str, *, role: str = "terminal", route: str = "") -> str:
-        c_name = name.strip() or (f"客户_{code}" if code else "未命名客户")
-        c_code = code.strip() or f"CUST-{hashlib.sha1(c_name.encode('utf-8')).hexdigest()[:10]}"
-        existing = customers_by_name.get(c_name)
-        if existing is None:
-            customers_by_name[c_name] = {
-                "external_code": c_code,
-                "name": c_name,
+        """以 (external_code, name) 为规范归并键；缺码显式标 key_quality='name_fallback'。"""
+        clean_code = code.strip()
+        raw_name = name.strip() or (f"客户_{clean_code}" if clean_code else "未命名客户")
+
+        if clean_code:
+            existing_key = customer_key_by_code.get(clean_code)
+            if existing_key is not None:
+                existing = customers_by_key[existing_key]
+                if not existing.get("route_name") and route:
+                    existing["route_name"] = route
+                return str(existing["name"])
+
+            display_name = raw_name
+            aliases: list[str] = []
+            if display_name in used_display_names:
+                # 同名异码客户绝不默默合并：加编码尾缀区分并保留原名别名，交由卡 1 显式确认合并
+                display_name = f"{raw_name} ({clean_code})"
+                aliases = [raw_name]
+            used_display_names.add(display_name)
+            ckey = (clean_code, raw_name)
+            customers_by_key[ckey] = {
+                "external_code": clean_code,
+                "name": display_name,
                 "customer_role": role,
                 "route_name": route or None,
+                "key_quality": "external_code",
+                "aliases": aliases,
             }
-        else:
+            customer_key_by_code[clean_code] = ckey
+            customer_keys_by_raw_name.setdefault(raw_name, []).append(ckey)
+            return display_name
+
+        # 缺失 external_code：若同原名已有唯一已编码主档客户则复用，否则按 name_fallback 建档
+        matched_keys = customer_keys_by_raw_name.get(raw_name) or []
+        if len(matched_keys) == 1:
+            existing = customers_by_key[matched_keys[0]]
             if not existing.get("route_name") and route:
                 existing["route_name"] = route
-            if existing["external_code"].startswith("CUST-") and code.strip():
-                existing["external_code"] = code.strip()
-        return c_name
+            return str(existing["name"])
+
+        fb_key = ("", raw_name)
+        existing_fb = customers_by_key.get(fb_key)
+        if existing_fb is not None:
+            if not existing_fb.get("route_name") and route:
+                existing_fb["route_name"] = route
+            return str(existing_fb["name"])
+
+        display_name = raw_name
+        if display_name in used_display_names:
+            display_name = f"{raw_name} (缺码)"
+        used_display_names.add(display_name)
+        fb_code = f"CUST-{hashlib.sha1(raw_name.encode('utf-8')).hexdigest()[:10]}"
+        customers_by_key[fb_key] = {
+            "external_code": fb_code,
+            "name": display_name,
+            "customer_role": role,
+            "route_name": route or None,
+            "key_quality": "name_fallback",
+            "aliases": [],
+        }
+        customer_keys_by_raw_name.setdefault(raw_name, []).append(fb_key)
+        return display_name
 
     def _ensure_product(
         sku: str, name: str, *, category: str = "", unit_cost: Decimal | None = None
@@ -469,7 +513,7 @@ def build_standard_package_from_dealer_bundle(
         role = _map_customer_role(r.get("store_type") or "")
         route = (r.get("area") or "").strip()
         c_name = _ensure_customer(code, name, role=role, route=route)
-        _record_assignments(c_name, r.get("salesperson") or r.get("salesman_name") or "")
+        _record_master_assignments(c_name, r.get("salesperson") or r.get("salesman_name") or "")
 
     # 2. 销售明细（自动拆单头 + 明细行 + 显式退货行 + 负金额调账）
     skipped_bad_sales = 0
@@ -500,7 +544,17 @@ def build_standard_package_from_dealer_bundle(
             r.get("store_name") or "",
             route=(r.get("area_name") or "").strip(),
         )
-        _record_assignments(cust_name, r.get("salesman_name") or r.get("salesperson") or "")
+        # 严格红线：sales.csv 开单人/制单人绝不污染 std_assignments，只写入订单伴生表
+        order_salesman_ref = clean_single_rep_ref(
+            r.get("salesman_name") or r.get("salesperson") or ""
+        )
+        order_creator_ref = clean_single_rep_ref(
+            r.get("creator_name")
+            or r.get("operator")
+            or r.get("maker")
+            or r.get("制单人")
+            or ""
+        )
 
         sku_code = _clean_code(r.get("sku_id"))
         sku_name = (r.get("sku_name") or "").strip()
@@ -608,15 +662,25 @@ def build_standard_package_from_dealer_bundle(
 
             if doc_no not in orders_by_doc:
                 route_name = (r.get("area_name") or "").strip() or None
-                orders_by_doc[doc_no] = {
+                order_hdr: dict[str, Any] = {
                     "doc_no": doc_no,
                     "business_date": biz_date,
                     "customer_name": cust_name,
                     "route_name": route_name,
                     "order_status": row_status,
                 }
-            elif row_status == "pending_confirmation":
-                orders_by_doc[doc_no]["order_status"] = "pending_confirmation"
+                if order_salesman_ref:
+                    order_hdr["salesman_ref"] = order_salesman_ref
+                if order_creator_ref:
+                    order_hdr["creator_ref"] = order_creator_ref
+                orders_by_doc[doc_no] = order_hdr
+            else:
+                if row_status == "pending_confirmation":
+                    orders_by_doc[doc_no]["order_status"] = "pending_confirmation"
+                if order_salesman_ref and not orders_by_doc[doc_no].get("salesman_ref"):
+                    orders_by_doc[doc_no]["salesman_ref"] = order_salesman_ref
+                if order_creator_ref and not orders_by_doc[doc_no].get("creator_ref"):
+                    orders_by_doc[doc_no]["creator_ref"] = order_creator_ref
 
             line_seq_by_order[doc_no] = line_seq_by_order.get(doc_no, 0) + 1
             current_order_line_no = str(line_seq_by_order[doc_no])
@@ -811,7 +875,7 @@ def build_standard_package_from_dealer_bundle(
         if not code and not name:
             continue
         c_name = _ensure_customer(code, name, route=(r.get("area_name") or "").strip())
-        _record_assignments(c_name, r.get("salesman_name") or "")
+        # 应收快照行上的 salesman_name 不污染 stores 主档归属 std_assignments
         snap_d = _parse_date(r.get("snapshot_date")) or default_snap_date
         ar_key = (snap_d, c_name)
         ar_agg[ar_key] = ar_agg.get(ar_key, Decimal("0")) + bal
@@ -899,7 +963,7 @@ def build_standard_package_from_dealer_bundle(
         if is_customer_receipt and inc is not None and inc > 0:
             c_code = _clean_code(r.get("trader_id"))
             c_name = _ensure_customer(c_code, r.get("trader_name") or "")
-            _record_assignments(c_name, r.get("salesman_name") or "")
+            # 资金流水上的 salesman_name 不污染 stores 主档归属 std_assignments
 
             # 客户与资金账户均使用纯内容哈希入键，彻底消除行序依赖与客户串账风险
             cust_tag = hashlib.sha1(c_name.encode("utf-8")).hexdigest()[:6]
@@ -1222,14 +1286,16 @@ def build_standard_package_from_dealer_bundle(
             "rep_user_id": rep,
             "product_line_id": "ALL",
             "valid_from": assign_valid_from,
+            "assignment_source": "erp_master",
+            "provenance": "stores_master",
         }
         for c_name, rep in raw_assignments
     ]
 
     # 4. 组装 StandardPackage 表与逐营业日覆盖度/待核披露
     tables: dict[str, list[dict[str, Any]]] = {}
-    if customers_by_name:
-        tables["customers"] = list(customers_by_name.values())
+    if customers_by_key:
+        tables["customers"] = list(customers_by_key.values())
     if assignments:
         tables["assignments"] = assignments
     if products_by_sku:

@@ -119,14 +119,22 @@
     let mounted = false;
     let alertCount = 0;
     let activeRole = "boss";
+    let selectedRoleLens = "";
     let fabEl = null;
     let fabBadgeEl = null;
     let wrapEl = null;
     let msgListEl = null;
     let rolePillEl = null;
     let modePillEl = null;
+    let lensBarEl = null;
     let inputEl = null;
     let sendBtnEl = null;
+
+    const PRIMARY_LENSES = [
+      { id: "boss", label: "老板全局" },
+      { id: "finance", label: "财务底线" },
+      { id: "sales", label: "一线销售" },
+    ];
 
     function getApi() {
       return global.SMBAPI || null;
@@ -137,6 +145,50 @@
         return ctx.getRole() || activeRole || "boss";
       }
       return activeRole || "boss";
+    }
+
+    function canSwitchRoleLens() {
+      const baseRole = getEffectiveRole();
+      return isDemoMode() || baseRole === "boss" || baseRole === "admin";
+    }
+
+    function getActiveLensRole() {
+      const baseRole = getEffectiveRole();
+      if (canSwitchRoleLens() && selectedRoleLens) {
+        return selectedRoleLens;
+      }
+      return baseRole;
+    }
+
+    function renderLensBar() {
+      if (!lensBarEl) return;
+      if (!canSwitchRoleLens()) {
+        lensBarEl.classList.add("hidden");
+        lensBarEl.replaceChildren();
+        return;
+      }
+      lensBarEl.classList.remove("hidden");
+      lensBarEl.replaceChildren();
+      lensBarEl.appendChild(el("span", "zk-lens-lbl", "角色视角："));
+      const curLens = getActiveLensRole();
+      PRIMARY_LENSES.forEach((item) => {
+        const isCurrent =
+          curLens === item.id || (item.id === "boss" && curLens === "admin");
+        const btn = el(
+          "button",
+          `zk-lens-btn${isCurrent ? " is-active" : ""}`,
+          item.label,
+        );
+        btn.type = "button";
+        btn.setAttribute("data-lens", item.id);
+        btn.addEventListener("click", () => {
+          if (selectedRoleLens === item.id) return;
+          selectedRoleLens = item.id;
+          updateHeaderBadges();
+          renderWelcomeMessage();
+        });
+        lensBarEl.appendChild(btn);
+      });
     }
 
     function isDemoMode() {
@@ -329,7 +381,7 @@
     function renderWelcomeMessage() {
       if (!msgListEl) return;
       msgListEl.replaceChildren();
-      const role = getEffectiveRole();
+      const role = getActiveLensRole();
       const roleLbl = ROLE_LABELS[role] || role;
       const { cards, chips } = buildStarterCards(role);
 
@@ -621,6 +673,9 @@
       // Meta row
       const meta = el("div", "zk-b-meta");
       meta.appendChild(el("span", "zk-b-intent", data.intent_label || "经营诊断"));
+      if (data.role_title) {
+        meta.appendChild(el("span", "zk-b-role", data.role_title));
+      }
       const engInfo = ENGINE_BADGES[data.engine_mode] || ENGINE_BADGES.deterministic;
       meta.appendChild(el("span", `zk-b-eng ${engInfo.cls}`, engInfo.text));
       const ts = nowTimeLabel();
@@ -706,6 +761,45 @@
         bubble.appendChild(buildDiagnosisFeedbackBar(data));
       }
 
+      // Role ontology stance & company judgment KB context (100% pure DOM)
+      const kbItems = Array.isArray(data.judgment_context) ? data.judgment_context : [];
+      if (kbItems.length) {
+        const kbBox = el("div", "zk-kb-box");
+        const kbHead = el("div", "zk-kb-head");
+        kbHead.appendChild(el("span", "zk-kb-title", "判断依据（角色本体与知识库）"));
+        if (data.role_title) {
+          kbHead.appendChild(el("span", "zk-kb-role-tag", data.role_title));
+        }
+        kbBox.appendChild(kbHead);
+        if (data.role_stance) {
+          kbBox.appendChild(el("div", "zk-kb-stance", `立场：${data.role_stance}`));
+        }
+        kbItems.forEach((it) => {
+          const itemEl = el(
+            "div",
+            `zk-kb-item${it.conflict_flag ? " is-conflict" : ""}`,
+          );
+          const itemTop = el("div", "zk-kb-item-top");
+          const badgeTxt = it.conflict_flag
+            ? "触碰公司红线"
+            : it.authority_label || "判断参考";
+          itemTop.appendChild(
+            el(
+              "span",
+              `zk-kb-badge${it.conflict_flag ? " is-conflict" : ""}`,
+              badgeTxt,
+            ),
+          );
+          itemTop.appendChild(el("span", "zk-kb-item-title", it.title || ""));
+          itemEl.appendChild(itemTop);
+          if (it.summary) {
+            itemEl.appendChild(el("div", "zk-kb-item-sum", keepNegTogether(it.summary)));
+          }
+          kbBox.appendChild(itemEl);
+        });
+        bubble.appendChild(kbBox);
+      }
+
       // Disclosure footer
       if (data.disclosure) {
         bubble.appendChild(el("div", "zk-b-disc", data.disclosure));
@@ -756,11 +850,20 @@
           allow_llm_polish: true,
         };
         if (explicitIntent) payload.intent = explicitIntent;
+        const lensRole = getActiveLensRole();
         if (isDemoMode()) {
-          const role = getEffectiveRole();
-          if (role === "boss" || role === "ops" || role === "finance" || role === "scm") {
-            payload.demo_role_focus = role;
+          if (
+            lensRole === "boss" ||
+            lensRole === "ops" ||
+            lensRole === "finance" ||
+            lensRole === "scm" ||
+            lensRole === "sales"
+          ) {
+            payload.demo_role_focus = lensRole;
+            payload.role_lens = lensRole;
           }
+        } else if (canSwitchRoleLens() && selectedRoleLens) {
+          payload.role_lens = selectedRoleLens;
         }
         const qs = buildQueryString(filters);
         const res = await api.post(`/api/workbench/advisor/chat${qs}`, payload);
@@ -777,9 +880,10 @@
     }
 
     function updateHeaderBadges() {
-      const role = getEffectiveRole();
+      const role = getActiveLensRole();
       const roleLbl = ROLE_LABELS[role] || role;
       if (rolePillEl) rolePillEl.textContent = roleLbl;
+      renderLensBar();
       if (modePillEl) {
         if (isOfflineStandalone()) {
           modePillEl.textContent = "离线体验模式";
@@ -872,6 +976,11 @@
       headOps.appendChild(closeBtn);
       head.appendChild(headOps);
       panel.appendChild(head);
+
+      // Role lens switcher bar (shown only for boss/admin/demo)
+      lensBarEl = el("div", "zk-lens-bar hidden");
+      lensBarEl.id = "zk-advisor-lens-bar";
+      panel.appendChild(lensBarEl);
 
       // Messages scroll list
       msgListEl = el("div", "zk-advisor-msgs");
@@ -1006,6 +1115,7 @@
       const nextRole = role ? String(role) : activeRole;
       const changed = nextRole !== activeRole;
       activeRole = nextRole;
+      selectedRoleLens = "";
       updateHeaderBadges();
       // 切换演示岗位时立即清空上一岗位历史对话，杜绝旧视角毛利卡片残留在面板中
       if (

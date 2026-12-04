@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from statistics import median
 from typing import Any
@@ -586,6 +586,7 @@ def run_meta_thinking_diagnosis_from_db(
     credit_limit_cents: int | None = None,
     business_posture: BusinessPosture = "unspecified",
     max_skills: int = 3,
+    as_known_at: datetime | None = None,
 ) -> MetaThinkingDiagnosisResult:
     """统一元思考只读编排入口：FORCE RLS + 排噪 + 动态执行 1~3 个技能 + 汇总盲区与双路径。"""
     _assert_pg_readonly_transaction(session)
@@ -688,6 +689,7 @@ def run_meta_thinking_diagnosis_from_db(
                 role=role,
                 credit_limit_cents=credit_limit_cents,
                 business_posture=business_posture,
+                as_known_at=as_known_at,
             )
             raw_reports.append(rep)
         elif sid == "credit_fueled_growth_or_stuffing":

@@ -1685,6 +1685,10 @@ def load_zhoupu_package(
             route_val = str(
                 rec.get("片区") or rec.get("线路") or rec.get("客户区域") or ""
             ).strip()
+            salesman_val = str(
+                rec.get("业务员") or rec.get("开单人") or rec.get("专属业务员") or ""
+            ).strip()
+            creator_val = str(rec.get("制单人") or "").strip()
             sales_orders[doc_no] = {
                 "doc_no": doc_no,
                 "business_date": bdate,
@@ -1692,6 +1696,8 @@ def load_zhoupu_package(
                 "customer_name": cust_name,
                 "order_status": order_status,
                 **({"route_name": route_val} if route_val else {}),
+                **({"salesman_ref": salesman_val} if salesman_val else {}),
+                **({"creator_ref": creator_val} if creator_val else {}),
                 "header_order_amount": (
                     _fmt_yuan(p_plan_amt) if (is_pending and p_plan_amt is not None) else None
                 ),
@@ -3145,6 +3151,7 @@ def load_zhoupu_package(
                         "rep_user_id": rep,
                         "product_line_id": "ALL",
                         "valid_from": assign_valid_from_default,
+                        "assignment_source": "erp_master",
                     }
                 )
     if assignments:

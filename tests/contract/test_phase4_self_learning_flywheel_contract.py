@@ -156,6 +156,7 @@ def _seed_phase4_tenant(seed: Any) -> str:
                             "customer_name": nm,
                             "rep_user_id": "rep-p4",
                             "valid_from": "2026-01-01",
+                            "assignment_source": "erp_master",
                         }
                         for nm in (
                             "波动自然复购一店",

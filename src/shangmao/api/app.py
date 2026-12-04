@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
@@ -16,11 +17,12 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 
 from shangmao.api.auth_routes import build_auth_router, is_mobile_user_agent
 from shangmao.api.cockpit_auth import (
@@ -34,6 +36,7 @@ from shangmao.api.cockpit_auth import (
 from shangmao.api.cockpit_queries import round_cents_decimal
 from shangmao.api.cockpit_routes import build_cockpit_router
 from shangmao.api.legal import render_agpl_footer_html
+from shangmao.api.outlet_radar_routes import build_outlet_radar_router
 from shangmao.api.security_headers import SecurityHeadersAndBodyLimitMiddleware
 from shangmao.api.updater_routes import build_updater_router
 from shangmao.api.v2_routes import build_v2_router
@@ -118,6 +121,7 @@ def create_app(
     allowed_hosts: Iterable[str] | None = None,
     updater_http_client_factory: Callable[[], Any] | None = None,
     webhook_http_client_factory: Callable[[], Any] | None = None,
+    brain_http_client_factory: Callable[[], Any] | None = None,
     enable_scheduler: bool = False,
     bound_host: str = "127.0.0.1",
     bound_port: int | None = None,
@@ -148,6 +152,25 @@ def create_app(
     app.state.scheduler_runtime = scheduler_runtime
     app.state.bound_host = bound_host
     app.state.bound_port = bound_port
+
+    @app.exception_handler(DBAPIError)
+    async def _handle_db_statement_timeout(request: Request, exc: DBAPIError) -> Response:
+        orig = getattr(exc, "orig", None)
+        sqlstate = str(getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None) or "")
+        if sqlstate in ("57014", "25P03"):
+            logging.getLogger(__name__).warning(
+                "PG query/tx timeout (%s) on %s %s", sqlstate, request.method, request.url.path
+            )
+            return JSONResponse(
+                status_code=504,
+                content={
+                    "error_code": "query_timeout",
+                    "detail": (
+                        "当前查询数据量较大已触发保护超时，请缩短日期范围或筛选单个片区/品牌后重试。"
+                    ),
+                },
+            )
+        raise exc
     app.add_middleware(SecurityHeadersAndBodyLimitMiddleware, max_body_bytes=max_body_bytes)
     app.add_middleware(HostGuardMiddleware, allowed_hosts=allowed_hosts, config_dir=config_dir)
     verifier = WeComAppAdapter()
@@ -180,6 +203,13 @@ def create_app(
         build_cockpit_router(config_dir=config_dir, local_identity=local_identity)
     )
     app.include_router(build_v2_router(config_dir=config_dir, local_identity=local_identity))
+    app.include_router(
+        build_outlet_radar_router(
+            config_dir=config_dir,
+            local_identity=local_identity,
+            brain_http_client_factory=brain_http_client_factory,
+        )
+    )
 
     @app.get("/", response_class=HTMLResponse, response_model=None)
     def home(

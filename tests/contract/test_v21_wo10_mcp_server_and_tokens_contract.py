@@ -70,9 +70,16 @@ def _seed_wo10_business_data(admin_engine: Engine, tid: str) -> None:
         ).scalar_one()
         s.execute(
             text(
-                "INSERT INTO std_assignments (tenant_id, customer_id, rep_user_id, valid_from)"
-                " VALUES (:t, :ca, '张三', '2026-01-01'),"
-                "        (:t, :cb, '李四', '2026-01-01')"
+                'WITH _ins AS (INSERT INTO sync_batches (tenant_id, data_cutoff_at, '
+                "exporter_name, batch_hash) SELECT CAST(:t AS text), now(), 'test-fixture', "
+                "'test-assign-' || CAST(:t AS text) WHERE NOT EXISTS (SELECT 1 FROM "
+                'sync_batches WHERE tenant_id = CAST(:t AS text)) ON CONFLICT (tenant_id, '
+                'batch_hash) DO NOTHING RETURNING batch_id), _b AS (SELECT batch_id FROM _ins '
+                'UNION ALL SELECT batch_id FROM sync_batches WHERE tenant_id = CAST(:t AS '
+                'text)) INSERT INTO std_assignments (tenant_id, customer_id, rep_user_id, '
+                "valid_from, assignment_source, import_batch_id) VALUES (:t, :ca, '张三', "
+                "'2026-01-01', 'erp_master', (SELECT batch_id FROM _b LIMIT 1)),        (:t, "
+                ":cb, '李四', '2026-01-01', 'erp_master', (SELECT batch_id FROM _b LIMIT 1))"
             ),
             {"t": tid, "ca": cid_a, "cb": cid_b},
         )
@@ -153,11 +160,12 @@ def _cleanup_wo10_tenant(admin_engine: Engine, tid: str) -> None:
             "cockpit_custom_modules",
             "std_inventory_snapshots",
             "std_sales_order_lines",
+            "std_sales_order_actors",
             "std_sales_orders",
+            "std_assignments",
             "sync_batches",
             "std_warehouses",
             "std_products",
-            "std_assignments",
             "std_customers",
             "sys_auth_audit_logs",
             "sys_qr_login_tokens",

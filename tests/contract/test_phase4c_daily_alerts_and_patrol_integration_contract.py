@@ -129,6 +129,7 @@ def _seed_daily_warning_tenant(seed: Any) -> str:
                             "customer_name": nm,
                             "rep_user_id": "rep-dw",
                             "valid_from": "2026-01-01",
+                            "assignment_source": "erp_master",
                         }
                         for nm in (
                             "华东核心大户一店",
