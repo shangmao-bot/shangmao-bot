@@ -45,11 +45,11 @@ SMB_DEMO_MODE=1 SMB_LINK_SECRET=demo-local-only-secret-0123456789 uv run smb ser
 
 ---
 
-## 核心能力全景（v1.6.1 开源正式版）
+## 核心能力全景（v1.6.2 开源正式版）
 
-- **全平台免 Docker + 电脑原生非无痕浏览器滑块保障（v1.6.0～v1.6.1）**：
+- **全平台免 Docker + 免 F12 非无痕原生浏览器过滑块（v1.6.0～v1.6.2）**：
   - **免 Docker 便携原生 PostgreSQL 16（v1.6.0）**：无需安装或启动 Docker Desktop，无需管理员/WSL2；新增 `uv run smb db start` / `stop` / `status`，首次运行自动从阿里云 Maven 下载并校验固定 SHA-256（Windows x64 仅约 22.5 MB），100% 保留 `FORCE ROW LEVEL SECURITY` 硬隔离与全部迁移；
-  - **强制原生非无痕浏览器纪律（v1.6.1）**：禁用 Windows WebView2 默认无痕模式（`private_mode=False`）并支持 `--open-system-browser` 直接唤起电脑原生正常浏览器，严禁 AI 内置浏览器/无痕模式过滑块。
+  - **免 F12 非无痕原生桌面窗首选 + 原生浏览器兜底（v1.6.1～v1.6.2）**：禁用 Windows WebView2 默认无痕模式（`private_mode=False`），首选 `--manual` 登完自动取牌拉数（0 次 F12）；若个别风控环境受阻再切 `--open-system-browser` + `--token-stdin` 兜底，严禁 AI 内置浏览器/无痕模式过滑块。
 
 - **Windows 11 中文环境开箱修复与零外传安全加固（v1.5.1）**：修复中文 Windows（CP936/GBK）下 `alembic.ini` 注释解码崩溃、`home.html` 首页 `/` 500 报错、`preflight.ps1` 磁盘空间检测误报及 `smb doctor` 演示租户误标问题；同步合入 `0030` 知识库双向脱敏回流默认零外传闸门、MCP 零外发硬锁及 `cloud_base_url` SSRF/HTTPS 防护。
 

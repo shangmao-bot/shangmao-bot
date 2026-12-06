@@ -1,10 +1,15 @@
 # 更新日志（Changelog）
 
-> **版本编号说明（2026-12-06）**：现行版本语义为 **1.x**（最新 `v1.6.1`，2026-12-06）。
+> **版本编号说明（2026-12-06）**：现行版本语义为 **1.x**（最新 `v1.6.2`，2026-12-06）。
 > 仓库内同时存在 `v2.1.x` 系列 Tag（2026-12-01～12-02），那是**旧编号体系遗留**，不是"比 1.5.1 更新"。
 > 按版本排序请用日期：`git for-each-ref --sort=-creatordate refs/tags`。
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 约定记录「啄客AI」（原经销商AI参谋 / 商贸Bot）公开版的重要变更。
+
+## [1.6.2] - 2026-12-06（免 F12 非无痕原生弹窗设回第一首选 + 国内镜像全同步）
+
+- **把免 F12 自动取牌设为 #1 首选路径**：
+  - 将 `AGENTS.md`、`CLAUDE.md`、《啄客AI_项目说明与AI自动部署指南.md》、《fetchers/README.md》、《fetchers/zhoupu/API_SPEC.md》、《docs/erp-fetch-playbook.md》与《README.md》中零对话登录顺位统一更新为：**首选非无痕 `--manual`（`private_mode=False` 系统原生 Edge `WebView2` / Apple `WKWebView`，老板登录并手拖滑块后自动拿牌拉数，0 次 F12）**；仅若个别环境仍拦截，再兜底切原生 Edge/Chrome/Safari 正常窗口 + `--token-stdin`，持续严禁无痕与 AI 内置浏览器。
 
 ## [1.6.1] - 2026-12-06（强制电脑原生非无痕浏览器过滑块硬纪律 + 禁用 WebView2 默认无痕）
 
