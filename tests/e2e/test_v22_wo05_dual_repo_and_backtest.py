@@ -422,6 +422,8 @@ def test_dual_repo_live_e2e_full_journey_and_zero_leak_audit(
         monkeypatch.setenv("SMB_LOCAL_PASSWORD", "StrongE2EPass!2026")
         monkeypatch.setenv("SMB_LINK_SECRET", "strong_e2e_link_secret_for_signed_detail_links_32b!")
         monkeypatch.delenv("SMB_ZERO_EGRESS", raising=False)
+        # 生产默认仅允许 https 公网地址；本用例真实拉起 127.0.0.1 闭源云进程，须显式声明本地联调模式
+        monkeypatch.setenv("SMB_ALLOW_INSECURE_CLOUD_URL", "1")
 
         as_of = date(2026, 11, 30)
         tid = f"t-v22-e2e-{seed.tenant_id}"
@@ -793,6 +795,8 @@ def test_zero_egress_lock_blocks_all_cloud_calls_and_falls_back_cleanly(
     """SMB_ZERO_EGRESS=1 开启时，即便库中已激活云端，刷新清单也必须零出网并无缝降级本地模式。"""
     monkeypatch.setenv("SMB_LOCAL_PASSWORD", "StrongZeroPass!2026")
     monkeypatch.setenv("SMB_ZERO_EGRESS", "1")
+    # 仅为把 http 回环地址写入已激活配置以构造「库中已激活云端」前提；出网仍由 SMB_ZERO_EGRESS 硬拦
+    monkeypatch.setenv("SMB_ALLOW_INSECURE_CLOUD_URL", "1")
 
     as_of = date(2026, 11, 30)
     tid = f"t-v22-zero-{seed.tenant_id}"

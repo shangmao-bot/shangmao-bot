@@ -25,6 +25,7 @@ import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import text
@@ -1823,8 +1824,14 @@ def export_desensitized_kb_sync_pack_db(
     *,
     role: str = "boss",
     mark_exported: bool = False,
+    config_dir: Path | None = None,
 ) -> dict[str, Any]:
     """导出严格脱敏跨端回流包（1:1 对齐知识库 /v1/skills/incubations，零客户真名与金额）。"""
+    from shangmao.config import config_directory
+    from shangmao.diagnosis.kb_feedback_v3 import check_kb_feedback_export_gate
+
+    resolved_cfg = config_dir if config_dir is not None else config_directory()
+    check_kb_feedback_export_gate(tenant_id, config_dir=resolved_cfg)
     if role not in BOSS_APPROVAL_ROLES:
         raise PermissionError(f"403: 仅老板/管理员可导出脱敏知识库回流包（当前岗位：{role}）")
 

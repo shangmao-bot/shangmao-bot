@@ -362,7 +362,7 @@ def create_app(
             status = " · ".join(auth_parts)
         from string import Template
 
-        template = Template((static / "home.html").read_text())
+        template = Template((static / "home.html").read_text(encoding="utf-8"))
         is_demo_q = demo and os.getenv("SMB_DEMO_MODE") == "1"
         cockpit_href = "/cockpit?demo=1" if is_demo_q else "/cockpit"
         v2_href = "/v2?demo=1" if is_demo_q else "/v2"

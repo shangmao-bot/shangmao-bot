@@ -45,7 +45,9 @@ SMB_DEMO_MODE=1 SMB_LINK_SECRET=demo-local-only-secret-0123456789 uv run smb ser
 
 ---
 
-## 核心能力全景（v1.5.0 开源正式版）
+## 核心能力全景（v1.5.1 开源正式版）
+
+- **Windows 11 中文环境开箱修复与零外传安全加固（v1.5.1）**：修复中文 Windows（CP936/GBK）下 `alembic.ini` 注释解码崩溃、`home.html` 首页 `/` 500 报错、`preflight.ps1` 磁盘空间检测误报及 `smb doctor` 演示租户误标问题；同步合入 `0030` 知识库双向脱敏回流默认零外传闸门、MCP 零外发硬锁及 `cloud_base_url` SSRF/HTTPS 防护。
 
 - **五岗位角色本体 + 公司经营判断知识库 + 三本体自运转工作台（NEW）**：老板/财务/运营/仓配/业务员五大岗位均配备独立权责本体、跨岗交接协议与统一出口把关门；`/v2` 新增三张确认卡（L1 主数据与员工别名体检、老板特例白名单、门店归属偏差核对），全部治理写入走「先只读干跑预演影响面 → 防篡改令牌确认 → 成对撤销」闭环，并支持双时间轴防穿越复盘。
 - **66 万行大账套 175 倍提速与平滑升级桥接（NEW）**：PostgreSQL 业务员 RLS 全面升级为 SETOF 辅助函数 Hash/Index Semi Join（66 万行账套业务员参谋概览 154s → <1s），只读 HTTP 路由内置 10s 保护超时防拖垮；老版本（`v1.4.0`/`v1.4.1`）升级前运行 `uv run python scripts/reconcile_alembic_public_v14.py --apply` 即可无缝桥接后执行 `uv run smb db upgrade`。

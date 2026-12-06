@@ -63,7 +63,7 @@ def doctor(config: Path | None = None) -> int:
 
     from shangmao.config import Settings, config_directory
     from shangmao.db.session import rls_session
-    from shangmao.demo import DEMO_IDENTITY
+    from shangmao.demo import DEMO_IDENTITY, DEMO_TENANT
 
     folder = config_directory(config)
     checks.append((f"配置目录 {folder}", folder.is_dir(), "smb init"))
@@ -94,13 +94,18 @@ def doctor(config: Path | None = None) -> int:
                     if migrated:
                         real_loaded = bool(
                             migration.execute(
-                                text("SELECT 1 FROM sync_batches WHERE tenant_id <> 'demo' LIMIT 1")
+                                text(
+                                    "SELECT 1 FROM sync_batches"
+                                    " WHERE tenant_id NOT IN ('demo', :demo_tenant) LIMIT 1"
+                                ),
+                                {"demo_tenant": DEMO_TENANT},
                             ).scalar()
                             or migration.execute(
                                 text(
                                     "SELECT 1 FROM std_sales_orders"
-                                    " WHERE tenant_id <> 'demo' LIMIT 1"
-                                )
+                                    " WHERE tenant_id NOT IN ('demo', :demo_tenant) LIMIT 1"
+                                ),
+                                {"demo_tenant": DEMO_TENANT},
                             ).scalar()
                         )
             if migrated:
@@ -1961,6 +1966,7 @@ def _run_v2_cmd(args: argparse.Namespace, folder: Path, parser: argparse.Argumen
         return 0
 
     if cmd == "kb-sync-pack":
+        from shangmao.config import config_directory
         from shangmao.db.engine import app_engine
         from shangmao.db.session import rls_session
         from shangmao.diagnosis import export_desensitized_kb_sync_pack_db
@@ -1970,11 +1976,58 @@ def _run_v2_cmd(args: argparse.Namespace, folder: Path, parser: argparse.Argumen
                 args.tenant, args.user, args.role, engine=app_engine(), read_only=True
             ) as session:
                 kb_pack = export_desensitized_kb_sync_pack_db(
-                    session, args.tenant, role=args.role, mark_exported=False
+                    session,
+                    args.tenant,
+                    role=args.role,
+                    mark_exported=False,
+                    config_dir=config_directory(),
                 )
         except (PermissionError, ValueError, LookupError) as exc:
             parser.exit(2, f"导出脱敏知识库回流包失败：{exc}\n")
         print(json.dumps(kb_pack, ensure_ascii=False, indent=2))
+        return 0
+
+    if cmd == "kb-feedback-pack":
+        from shangmao.config import config_directory
+        from shangmao.db.engine import app_engine
+        from shangmao.db.session import rls_session
+        from shangmao.diagnosis import (
+            export_v3_feedback_pack_db,
+            preview_v3_feedback_pack_db,
+            resolve_instance_secret,
+        )
+
+        cfg_dir = Path(args.config_dir) if getattr(args, "config_dir", None) else config_directory()
+        try:
+            if args.export:
+                if not args.preview_sha256:
+                    parser.exit(2, "正式导出必须传入 --preview-sha256 预览哈希确认\n")
+                with rls_session(
+                    args.tenant, args.user, args.role, engine=app_engine()
+                ) as session:
+                    out = export_v3_feedback_pack_db(
+                        session,
+                        args.tenant,
+                        role=args.role,
+                        actor_id=args.user,
+                        config_dir=cfg_dir,
+                        instance_secret=resolve_instance_secret(),
+                        preview_sha256=args.preview_sha256,
+                    )
+            else:
+                with rls_session(
+                    args.tenant, args.user, args.role, engine=app_engine(), read_only=True
+                ) as session:
+                    out = preview_v3_feedback_pack_db(
+                        session,
+                        args.tenant,
+                        role=args.role,
+                        config_dir=cfg_dir,
+                        instance_secret=resolve_instance_secret(),
+                    )
+        except (PermissionError, ValueError, LookupError) as exc:
+            parser.exit(2, f"v3 脱敏知识库回流导出失败：{exc}\n")
+        print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
 
     if cmd == "candidate-proposals":
@@ -3351,6 +3404,14 @@ def main() -> int:
             p_kb.add_argument("--role", default="boss")
             p_kb.add_argument("--user", default="cli-boss")
 
+            p_kbf = v2_sub.add_parser("kb-feedback-pack")
+            p_kbf.add_argument("--tenant", required=True)
+            p_kbf.add_argument("--role", default="boss")
+            p_kbf.add_argument("--user", default="cli-boss")
+            p_kbf.add_argument("--config-dir", default=None)
+            p_kbf.add_argument("--export", action="store_true")
+            p_kbf.add_argument("--preview-sha256", default="")
+
             p_cp = v2_sub.add_parser("candidate-proposals")
             p_cp.add_argument("--json", action="store_true")
 
@@ -3596,7 +3657,7 @@ def main() -> int:
     manifest = folder / "manifest.json"
     if (
         manifest.is_file()
-        and json.loads(manifest.read_text())["template_hash"] != template_digest()
+        and json.loads(manifest.read_text(encoding="utf-8"))["template_hash"] != template_digest()
     ):
         print("模板已更新。请核对实例与模板的差异；直接修改包内模板会在升级时被覆盖。")
     if args.command == "ontology":

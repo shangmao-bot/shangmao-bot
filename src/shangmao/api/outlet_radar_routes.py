@@ -37,12 +37,14 @@ from shangmao.geo import doctor_check_amap
 from shangmao.remote_brain import (
     RemoteBrainClient,
     RemoteBrainOfflineError,
+    RemoteBrainUrlError,
     invoke_bleed_stop_diagnosis,
     invoke_churn_diagnosis,
     is_zero_egress_locked,
     load_remote_brain_config,
     refresh_opportunities_with_brain,
     save_remote_brain_config,
+    validate_cloud_base_url,
 )
 from shangmao.sales.local_fallback_lists import (
     DismissReason,
@@ -334,6 +336,10 @@ def build_outlet_radar_router(
         ctx = _resolve(
             request, credentials, demo=demo, allowed_roles=BOSS_ADMIN_ROLES, is_write=True
         )
+        try:
+            cloud_base_url = validate_cloud_base_url(body.cloud_base_url)
+        except RemoteBrainUrlError as exc:
+            raise HTTPException(422, str(exc)) from None
         folder = config_directory(config_dir)
         key_path = folder / "keys" / f"{ctx.tenant_id}_remote_brain_ed25519.key"
         http_cli = brain_http_client_factory() if brain_http_client_factory is not None else None
@@ -342,7 +348,7 @@ def build_outlet_radar_router(
         )
         try:
             act = client.activate(
-                base_url=body.cloud_base_url,
+                base_url=cloud_base_url,
                 activation_code=body.activation_code,
                 key_path=key_path,
                 instance_label=body.instance_label,
@@ -354,7 +360,7 @@ def build_outlet_radar_router(
             save_remote_brain_config(
                 session,
                 ctx.tenant_id,
-                cloud_base_url=body.cloud_base_url.rstrip("/"),
+                cloud_base_url=cloud_base_url,
                 instance_id=str(act["instance_id"]),
                 pubkey_fingerprint=str(act["pubkey_fingerprint"]),
                 key_file_ref=str(key_path),

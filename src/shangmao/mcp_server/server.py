@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import functools
 import os
 import sys
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, ParamSpec
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken, TokenVerifier
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import AnyHttpUrl
 from sqlalchemy import Engine
 
@@ -19,13 +22,38 @@ from shangmao.api.cockpit_auth import ViewerContext
 from shangmao.auth.api_tokens import lookup_api_token
 from shangmao.auth.sessions import AuthenticatedSession
 from shangmao.demo import DEMO_IDENTITY
-from shangmao.mcp_server.tools import ShangmaoMcpToolset
+from shangmao.mcp_server.tools import (
+    ZERO_EGRESS_BLOCKED_CODE,
+    ShangmaoMcpToolset,
+    ZeroEgressBlockedError,
+)
 
 _SERVER_INSTRUCTIONS = (
     "你是啄客AI的只读经营数据分析助手。"
     "严禁自行推算或虚构任何财务数字、毛利、成本或单据金额，必须调用本服务提供的确定性只读工具获取数据；"
     "工具返回 null 表示未提供或待核实（NULL ≠ 0），向老板汇报时必须如实披露缺失项与截数口径。"
+    f"若工具返回 {ZERO_EGRESS_BLOCKED_CODE}，表示该企业已启用零外传/纯本地模板模式，"
+    "应如实告知用户并停止查询，严禁改用估算、推测或其它方式变通获取经营数据与金额。"
 )
+
+_P = ParamSpec("_P")
+
+
+def _surface_zero_egress(fn: Callable[_P, dict[str, Any]]) -> Callable[_P, dict[str, Any]]:
+    """把零外传拦截翻译为 MCP 客户端可见的预期错误。
+
+    mcp>=2.3 把工具抛出的非 ToolError 异常一律视为崩溃，只向客户端回传通用文案
+    `Error executing tool <name>`；零外传拦截是有意的拒绝，必须让调用方明确看到错误码。
+    """
+
+    @functools.wraps(fn)
+    def _wrapped(*args: _P.args, **kwargs: _P.kwargs) -> dict[str, Any]:
+        try:
+            return fn(*args, **kwargs)
+        except ZeroEgressBlockedError as exc:
+            raise ToolError(str(exc)) from exc
+
+    return _wrapped
 
 
 def _session_to_viewer(sess: AuthenticatedSession) -> ViewerContext:
@@ -81,12 +109,15 @@ def create_shangmao_mcp_server(
     config_dir: Path | None = None,
     engine: Engine | None = None,
 ) -> MCPServer:
-    """构建商贸Bot 只读 MCPServer，注册 9 个确定性经营查询工具。
+    """构建商贸Bot 只读 MCPServer，注册 10 个确定性经营查询工具。
 
     鉴权铁律：
     - streamable-http 模式：每个 HTTP 请求均由 ShangmaoTokenVerifier 实时核验 Bearer Token；
     - stdio 模式：每次工具调用均实时对 SMB_API_TOKEN 走 fn_auth_lookup_api_token，
       确保一旦管理员吊销令牌或停用员工，下一次调用即刻被拒。
+
+    零外传铁律：工具集在打开数据库前统一拦截（ZERO_EGRESS_BLOCKED）；本层再把该拦截翻译为
+    MCP 客户端可见的 ToolError，确保调用方拿到明确错误码而非通用崩溃文案。
     """
 
     def _resolve_viewer() -> ViewerContext:
@@ -144,6 +175,7 @@ def create_shangmao_mcp_server(
         name="get_company_overview",
         description="查询经营全貌核心 KPI 与环比（按岗位脱敏，严格 NULL≠0）。",
     )
+    @_surface_zero_egress
     def get_company_overview(
         period_start: str = "",
         period_end: str = "",
@@ -171,6 +203,7 @@ def create_shangmao_mcp_server(
         name="get_weekly_trend",
         description="查询周度经营趋势（净销售、订单量、活跃门店等按周走势）。",
     )
+    @_surface_zero_egress
     def get_weekly_trend(
         period_start: str = "",
         period_end: str = "",
@@ -201,6 +234,7 @@ def create_shangmao_mcp_server(
             "仅老板/财务/管理员可用，业务员自动拒绝）。"
         ),
     )
+    @_surface_zero_egress
     def get_gross_margin_waterfall(
         baseline_period: str,
         current_period: str,
@@ -216,6 +250,7 @@ def create_shangmao_mcp_server(
         name="get_top_products_and_customers",
         description="查询畅滞销商品铺货动销与门店/线路排行（业务员自动限定本人片区且剥离成本毛利）。",
     )
+    @_surface_zero_egress
     def get_top_products_and_customers(
         period_start: str = "",
         period_end: str = "",
@@ -243,6 +278,7 @@ def create_shangmao_mcp_server(
         name="get_inventory_and_expiry_alerts",
         description="查询库存健康与临期分级清库预警（按岗位严格隐藏无权查看的采购单价与估值）。",
     )
+    @_surface_zero_egress
     def get_inventory_and_expiry_alerts(
         as_of_date: str = "",
         tier: str = "",
@@ -261,6 +297,7 @@ def create_shangmao_mcp_server(
             "（仅管理/财务/运营/供应链可用，业务员自动拒绝）。"
         ),
     )
+    @_surface_zero_egress
     def get_safety_floor_and_dirty_check(
         as_of_date: str = "",
         limit: int = 50,
@@ -278,6 +315,7 @@ def create_shangmao_mcp_server(
         name="get_today_actions",
         description="查询当前登录员工本岗位的今日要办清单与待核验闭环动作。",
     )
+    @_surface_zero_egress
     def get_today_actions(
         as_of_date: str = "",
         daily_cap: int = 3,
@@ -294,6 +332,7 @@ def create_shangmao_mcp_server(
             "传入 slug 时直接查询该看板的实时确定性数据。"
         ),
     )
+    @_surface_zero_egress
     def list_and_query_custom_boards(
         slug: str = "",
         period_start: str = "",
@@ -323,6 +362,7 @@ def create_shangmao_mcp_server(
         name="get_cockpit_links",
         description="返回当前岗位对应的 PC 驾驶舱、手机版、V2 今日要办与指定视角/模块的直达链接。",
     )
+    @_surface_zero_egress
     def get_cockpit_links(
         tab: str = "",
         module_slug: str = "",
@@ -337,6 +377,7 @@ def create_shangmao_mcp_server(
             "防守/进攻双路径交老板拍板；严格 FORCE RLS 只读与岗位隔离）。"
         ),
     )
+    @_surface_zero_egress
     def run_growth_meta_diagnosis(
         query: str,
         store_key: str = "",

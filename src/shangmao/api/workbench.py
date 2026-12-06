@@ -29,7 +29,7 @@ class Page(BaseModel):
 
 def load_pages(folder: Path) -> dict[str, Page]:
     return {
-        path.stem: Page.model_validate(yaml.safe_load(path.read_text()))
+        path.stem: Page.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
         for path in sorted((folder / "pages").glob("*.yaml"))
     }
 

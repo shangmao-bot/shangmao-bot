@@ -6,6 +6,8 @@
 3. 严禁任何工具接收 password / secret / token 参数；
 4. 硬岗位隔离 + `contains_sensitive_keys` 二次扫雷，业务员越权请求一律硬拦截；
 5. 全部返回附带口径披露与 `NULL ≠ 0` 三态声明，严禁把缺失指标补成 0。
+6. 统一零外传门禁（Fail-Closed）：全局开关 SMB_ZERO_EGRESS 或租户 V2 纯本地策略锁命中时，
+   全部工具在打开数据库连接前以 `ZERO_EGRESS_BLOCKED` 硬拦截，绝不输出任何经营数据与金额。
 """
 
 from __future__ import annotations
@@ -61,6 +63,7 @@ from shangmao.reconcile.safety_floor import (
     SafetyFloorAlert,
     evaluate_safety_floor,
 )
+from shangmao.remote_brain.client import is_zero_egress_locked
 from shangmao.semantic.gross_margin_waterfall import (
     compute_gross_margin_waterfall_db,
     render_waterfall_summary,
@@ -86,6 +89,15 @@ _CALIBER_NOTICE = (
     "确定性只读数据库查询结果（与啄客AI网页驾驶舱同口径同引擎）；"
     "金额统一为整数分（*_cents）；缺失或未接入数据返回 null（NULL ≠ 0，严禁模型自行推算或补零）。"
 )
+ZERO_EGRESS_BLOCKED_CODE = "ZERO_EGRESS_BLOCKED"
+_ZERO_EGRESS_BLOCKED_MESSAGE = (
+    f"{ZERO_EGRESS_BLOCKED_CODE}: 企业已启用零外传/纯本地模板模式，"
+    "MCP 禁止输出经营数据与金额"
+)
+
+
+class ZeroEgressBlockedError(PermissionError):
+    """MCP 零外传门禁拦截：消息以错误码 ZERO_EGRESS_BLOCKED 开头，不含任何经营数据。"""
 
 
 def _today_shanghai() -> date:
@@ -238,13 +250,25 @@ class ShangmaoMcpToolset:
         engine: Engine | None = None,
         default_web_base_url: str = "http://127.0.0.1:8000",
     ) -> None:
-        self._resolve_viewer = viewer_resolver
+        self._viewer_resolver = viewer_resolver
         self._config_root = config_directory(config_dir)
         self._engine = engine
         self._default_web_base_url = default_web_base_url.rstrip("/")
 
     def _eng(self) -> Engine:
         return self._engine if self._engine is not None else app_engine()
+
+    def _resolve_viewer(self) -> ViewerContext:
+        """全部工具统一经此取得访问者：身份解析后立即执行零外传门禁，确保 10 个工具 100% 无遗漏。"""
+        viewer = self._viewer_resolver()
+        self._assert_zero_egress_allowed(viewer)
+        return viewer
+
+    def _assert_zero_egress_allowed(self, viewer: ViewerContext) -> None:
+        """统一 Fail-Closed 零外传门禁，必须在打开数据库连接或查询任何经营数据之前调用。"""
+        locked, reason = is_zero_egress_locked(viewer.tenant_id, self._config_root)
+        if locked:
+            raise ZeroEgressBlockedError(f"{_ZERO_EGRESS_BLOCKED_MESSAGE}（原因：{reason}）")
 
     # ── 工具 1：经营全貌核心 KPI 与环比 ─────────────────────────────────────────
     def get_company_overview(
@@ -261,6 +285,7 @@ class ShangmaoMcpToolset:
         sku: str = "",
     ) -> dict[str, Any]:
         viewer = self._resolve_viewer()
+        self._assert_zero_egress_allowed(viewer)
         with rls_session(
             viewer.tenant_id,
             viewer.user_id,
@@ -300,6 +325,7 @@ class ShangmaoMcpToolset:
         sku: str = "",
     ) -> dict[str, Any]:
         viewer = self._resolve_viewer()
+        self._assert_zero_egress_allowed(viewer)
         with rls_session(
             viewer.tenant_id,
             viewer.user_id,
@@ -333,6 +359,7 @@ class ShangmaoMcpToolset:
         split_dimension: str = "",
     ) -> dict[str, Any]:
         viewer = self._resolve_viewer()
+        self._assert_zero_egress_allowed(viewer)
         if viewer.role not in FINANCE_ROLES:
             raise PermissionError(
                 f"403: 当前岗位（{viewer.role}）无权查看 L1 毛利瀑布（仅限老板/财务/管理员）"
@@ -384,6 +411,7 @@ class ShangmaoMcpToolset:
         sku: str = "",
     ) -> dict[str, Any]:
         viewer = self._resolve_viewer()
+        self._assert_zero_egress_allowed(viewer)
         with rls_session(
             viewer.tenant_id,
             viewer.user_id,
@@ -422,6 +450,7 @@ class ShangmaoMcpToolset:
         limit: int = 50,
     ) -> dict[str, Any]:
         viewer = self._resolve_viewer()
+        self._assert_zero_egress_allowed(viewer)
         eff_day = _parse_optional_date(as_of_date, "as_of_date") or _today_shanghai()
         norm_tier = (tier or "").strip() or None
         if norm_tier is not None and norm_tier not in _VALID_EXPIRY_TIERS:
@@ -503,6 +532,7 @@ class ShangmaoMcpToolset:
         check_id: str = "",
     ) -> dict[str, Any]:
         viewer = self._resolve_viewer()
+        self._assert_zero_egress_allowed(viewer)
         if viewer.role not in STAFF_ROLE_SET:
             raise PermissionError(
                 f"403: 当前岗位（{viewer.role}）无权查看资金安全带与主数据体检"
@@ -585,6 +615,7 @@ class ShangmaoMcpToolset:
         daily_cap: int = MAX_DAILY_PUSH_CAP,
     ) -> dict[str, Any]:
         viewer = self._resolve_viewer()
+        self._assert_zero_egress_allowed(viewer)
         eff_day = _parse_optional_date(as_of_date, "as_of_date") or _today_shanghai()
         cap = min(max(int(daily_cap), 1), MAX_DAILY_PUSH_CAP)
         with rls_session(
@@ -637,6 +668,7 @@ class ShangmaoMcpToolset:
         sku: str = "",
     ) -> dict[str, Any]:
         viewer = self._resolve_viewer()
+        self._assert_zero_egress_allowed(viewer)
         clean_slug = (slug or "").strip()
         with rls_session(
             viewer.tenant_id,
@@ -727,6 +759,7 @@ class ShangmaoMcpToolset:
         module_slug: str = "",
     ) -> dict[str, Any]:
         viewer = self._resolve_viewer()
+        self._assert_zero_egress_allowed(viewer)
         remote_cfg = load_remote_access_config(self._config_root)
         public_base = (remote_cfg.public_base_url or "").rstrip("/")
         primary_base = public_base or self._default_web_base_url
@@ -787,6 +820,7 @@ class ShangmaoMcpToolset:
         max_skills: int = 3,
     ) -> dict[str, Any]:
         viewer = self._resolve_viewer()
+        self._assert_zero_egress_allowed(viewer)
         clean_q = (query or "").strip()
         if not clean_q:
             raise ValueError("query 不能为空：请描述需要排查的经营问题或异常现象")
@@ -926,4 +960,4 @@ class ShangmaoMcpToolset:
         return _wrap_envelope("run_growth_meta_diagnosis", viewer, data)
 
 
-__all__ = ["ShangmaoMcpToolset"]
+__all__ = ["ZERO_EGRESS_BLOCKED_CODE", "ShangmaoMcpToolset", "ZeroEgressBlockedError"]

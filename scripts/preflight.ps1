@@ -2,6 +2,7 @@
 # 推荐单次执行方式：powershell -ExecutionPolicy Bypass -File scripts/preflight.ps1
 # 只读检测，绝不自动安装软件、不修改用户全局配置、不输出主机名/用户名/环境变量明文。
 $ErrorActionPreference = "SilentlyContinue"
+$ProgressPreference = "SilentlyContinue"
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
 function Test-Cmd($name) {
@@ -78,9 +79,14 @@ $hasPyPath = (-not [string]::IsNullOrEmpty($env:PYTHONPATH)) -or (-not [string]:
 $diskFreeGb = -1
 try {
     $driveName = (Get-Location).Drive.Name
-    $drv = Get-PSDrive -Name $driveName
-    if ($drv -and $drv.Free) {
-        $diskFreeGb = [int]([math]::Floor($drv.Free / 1GB))
+    $di = [System.IO.DriveInfo]::new($driveName)
+    if ($di -and $di.IsReady -and $di.AvailableFreeSpace -ge 0) {
+        $diskFreeGb = [int]([math]::Floor($di.AvailableFreeSpace / 1GB))
+    } else {
+        $drv = Get-PSDrive -Name $driveName
+        if ($drv -and $null -ne $drv.Free) {
+            $diskFreeGb = [int]([math]::Floor($drv.Free / 1GB))
+        }
     }
 } catch {}
 

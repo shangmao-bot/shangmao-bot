@@ -62,6 +62,7 @@ def test_alembic_revisions_unique_and_single_head() -> None:
     assert "0027_org_process_ontology_v1" in rev_map
     assert "0028_ontology_rls_perf_bridge" in rev_map
     assert "0029_sales_rls_source_cutover" in rev_map
+    assert "0030_kb_feedback_export_audit" in rev_map
     assert rev_map["0026_company_judgment_kb"].down_revision == "0025_diag_flywheel"
     assert rev_map["0027_org_process_ontology_v1"].down_revision == "0026_company_judgment_kb"
     assert (
@@ -71,6 +72,10 @@ def test_alembic_revisions_unique_and_single_head() -> None:
     assert (
         rev_map["0029_sales_rls_source_cutover"].down_revision
         == "0028_ontology_rls_perf_bridge"
+    )
+    assert (
+        rev_map["0030_kb_feedback_export_audit"].down_revision
+        == "0029_sales_rls_source_cutover"
     )
     assert "0025_company_judgment_kb" not in rev_map
 

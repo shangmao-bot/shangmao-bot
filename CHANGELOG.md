@@ -1,6 +1,22 @@
 # 更新日志（Changelog）
 
+> **版本编号说明（2026-12-06）**：现行版本语义为 **1.x**（最新 `v1.5.1`，2026-12-06）。
+> 仓库内同时存在 `v2.1.x` 系列 Tag（2026-12-01～12-02），那是**旧编号体系遗留**，不是"比 1.5.1 更新"。
+> 按版本排序请用日期：`git for-each-ref --sort=-creatordate refs/tags`。
+
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 约定记录「啄客AI」（原经销商AI参谋 / 商贸Bot）公开版的重要变更。
+
+## [1.5.1] - 2026-12-06（Windows 11 中文环境开箱热修 + `0030` 零外传脱敏回流审计与 MCP SSRF 加固）
+
+- **Windows 11 中文区域（CP936/GBK）从 0 开箱安装修复（零刻真机盲装实测验证）**：
+  - 将 `alembic.ini` 注释改为纯 ASCII，彻底根除 Alembic 按系统区域编码（CP936）解析时报 `'gbk' codec can't decode` 导致 `smb db upgrade` / `smb doctor` 阻塞的问题；
+  - 为 `src/shangmao/api/app.py`（首页 `/` `home.html`）、`api/workbench.py`、`cli.py`、`instance.py` 全部补齐显式 `encoding="utf-8"`（消除无 `PYTHONUTF8=1` 时访问 `/` 返回 HTTP 500 的问题），并新增 AST 回归测试防止遗漏；
+  - 修复 `scripts/preflight.ps1` 在普通用户/远程会话下 `disk_free_gb` 误报 `-1` 的问题（改用 `[System.IO.DriveInfo]` 优先探测），并静默 PowerShell 5.1 `Invoke-WebRequest` 的 CLIXML 进度杂音；
+  - 修复 `smb doctor` 将合成演示租户 `smb-synthetic-demo` 误判为「业务数据（已接入真实账套）」的问题，并在部署指南补充 Windows Docker Desktop 非交互凭据报错排障指引；
+  - 修复 `tests/unit/test_config_layers.py` 外部 `SMB_PG_PORT` 干扰与 `tests/contract/test_phase4_self_learning_flywheel_contract.py` 默认零外传策略锁隔离。
+- **知识库双向脱敏回流 Phase 1（`0030_kb_feedback_export_audit`）与 Wave S0 安全加固**：
+  - 合入 `0030` `FORCE RLS` 只追加签认台账与默认零外传导出闸（须显式开启 `SMB_KB_FEEDBACK_ENABLED=1` 与策略锁方可执行，含 7 张主档+往来方全量脱敏）；
+  - 合入 Wave S0 MCP 零外发硬锁及 `cloud_base_url` SSRF / 强制 HTTPS 校验。
 
 ## [1.5.0] - 2026-12-05（五岗位角色本体 + 公司经营判断知识库 + 三本体自运转工作台 + 66 万行大账套 175 倍提速与老版本平滑桥接）
 

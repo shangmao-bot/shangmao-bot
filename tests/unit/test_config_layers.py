@@ -29,6 +29,7 @@ def test_instance_priority_and_upgrade(monkeypatch, tmp_path):
 
 
 def test_settings_db_name_and_url_precedence(monkeypatch) -> None:
+    monkeypatch.delenv("SMB_PG_PORT", raising=False)
     monkeypatch.delenv("SMB_DATABASE_URL", raising=False)
     monkeypatch.delenv("SMB_MIGRATION_DATABASE_URL", raising=False)
     monkeypatch.setenv("SMB_DB_HOST", "127.0.0.1")

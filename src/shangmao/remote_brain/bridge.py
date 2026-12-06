@@ -32,6 +32,7 @@ from shangmao.remote_brain.client import (
     RemoteBrainCredentials,
     RemoteBrainOfflineError,
     is_zero_egress_locked,
+    validate_cloud_base_url,
 )
 from shangmao.sales.local_fallback_lists import (
     OpportunityRowRecord,
@@ -138,6 +139,7 @@ def save_remote_brain_config(
     updated_by: str,
     last_engine_version: str = "",
 ) -> None:
+    normalized_url = validate_cloud_base_url(cloud_base_url)
     session.execute(
         text(
             """
@@ -162,7 +164,7 @@ def save_remote_brain_config(
         ),
         {
             "tid": tenant_id,
-            "url": cloud_base_url,
+            "url": normalized_url,
             "iid": instance_id,
             "fp": pubkey_fingerprint,
             "kref": key_file_ref,

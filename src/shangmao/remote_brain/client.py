@@ -2,6 +2,8 @@
 
 严格遵循：
 - 直接复用既有 SMB_ZERO_EGRESS 环境变量与 V2 pure_on_premise_template_only 锁，绝不另造平行开关；
+  is_zero_egress_locked 是全仓统一的 Fail-Closed 零外传门禁（云端大脑、MCP 等出网出口共用）；
+- 云端大脑地址在激活、落库与每次真实出网前均经 validate_cloud_base_url 校验，拦截 SSRF 与明文 http；
 - Ed25519 私钥仅存本机 0o600 文件，不落明文数据库；
 - 每次出网先过 validate_remote_brain_outbound 白名单脱敏铁闸。
 """
@@ -13,11 +15,15 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import secrets
+import socket
 import time
 from dataclasses import dataclass
+from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from cryptography.hazmat.primitives import hashes
@@ -33,6 +39,7 @@ from cryptography.hazmat.primitives.serialization import (
 )
 
 from shangmao import __version__ as SHANGMAO_VERSION
+from shangmao.config import config_directory
 from shangmao.remote_brain.anonymizer import (
     SessionAnonMap,
     validate_remote_brain_outbound,
@@ -41,28 +48,220 @@ from shangmao.v2_runtime import load_v2_runtime_context
 
 _GZIP_THRESHOLD_BYTES = 4096
 _SYNC_STORE_LIMIT = 300
+_TRUTHY_FLAGS: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+_TENANT_CONFIG_PARENT_DIRS: tuple[str, ...] = ("customers", "tenants")
+_INSECURE_CLOUD_URL_ENV = "SMB_ALLOW_INSECURE_CLOUD_URL"
+_IPAddress = IPv4Address | IPv6Address
+_HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_NUMERIC_HOST_RE = re.compile(
+    r"^(?:0[xX][0-9a-fA-F]+|[0-9]+)(?:\.(?:0[xX][0-9a-fA-F]+|[0-9]+))*$"
+)
+_CLOUD_METADATA_HOSTS: frozenset[str] = frozenset(
+    {"metadata", "metadata.google.internal", "instance-data"}
+)
+_LOCAL_HOST_SUFFIXES: tuple[str, ...] = (
+    ".localhost",
+    ".local",
+    ".internal",
+    ".home.arpa",
+    ".lan",
+    ".corp",
+    ".intranet",
+    ".private",
+)
+_CGNAT_V4 = IPv4Network("100.64.0.0/10")
+_NAT64_WELL_KNOWN_V6 = IPv6Network("64:ff9b::/96")
+_MAX_HOST_NAME_LEN = 253
 
 
 class RemoteBrainOfflineError(RuntimeError):
-    """命中零外传总闸、未激活或云端不可达时抛出，由上层无缝降级为纯本地离线清单。"""
+    """命中零外传总闸、未激活、地址非法或云端不可达时抛出，由上层无缝降级为纯本地离线清单。"""
+
+
+class RemoteBrainUrlError(ValueError):
+    """云端大脑地址未通过 SSRF 与明文传输防护校验。"""
+
+
+def _env_flag_enabled(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in _TRUTHY_FLAGS
 
 
 def is_zero_egress_locked(tenant_id: str, config_dir: Path | None = None) -> tuple[bool, str]:
-    """复用既有 SMB_ZERO_EGRESS 环境变量与 V2 租户 pure_on_premise_template_only 锁。"""
-    env_flag = os.environ.get("SMB_ZERO_EGRESS", "").strip().lower()
-    if env_flag in {"1", "true", "yes", "on"}:
-        return True, "全局零外传开关 SMB_ZERO_EGRESS 已开启，禁止调用云端大脑"
-    if config_dir is not None:
-        tenant_dir = config_dir / "customers" / tenant_id
-        if tenant_dir.is_dir():
-            v2_rt = load_v2_runtime_context(
-                tenant_dir,
-                allowed_root=config_dir,
-                expected_tenant_id=tenant_id,
-            )
-            if v2_rt is not None and v2_rt.is_pure_on_premise:
-                return True, "租户 V2 策略锁定为 pure_on_premise_template_only，禁止调用云端大脑"
+    """全仓统一的 Fail-Closed 零外传门禁，供云端大脑、MCP 只读工具等一切出网出口复用。
+
+    命中任一条即判定锁定：
+    1. 环境变量 SMB_ZERO_EGRESS=1/true/yes/on；
+    2. <config_dir>/customers/<tenant_id> 或 <config_dir>/tenants/<tenant_id> 任一存在，但策略锁文件
+       缺失、损坏、被篡改、租户不匹配，或加载过程抛出任何异常；
+    3. 合法策略锁的 deployment_mode 未显式签认脱敏出网（is_pure_on_premise）。
+    仅当租户目录不存在，或存在且持有显式签认脱敏出网的合法锁时才放行。
+    """
+    if _env_flag_enabled("SMB_ZERO_EGRESS"):
+        return True, "全局零外传开关 SMB_ZERO_EGRESS 已开启，禁止任何经营数据外传"
+    try:
+        root = config_directory(config_dir).resolve()
+        for parent in _TENANT_CONFIG_PARENT_DIRS:
+            tenant_path = root / parent / tenant_id
+            if not (tenant_path.exists() or tenant_path.is_symlink()):
+                continue
+            try:
+                v2_rt = load_v2_runtime_context(
+                    tenant_path, allowed_root=root, expected_tenant_id=tenant_id
+                )
+            except Exception as exc:
+                return True, (
+                    f"租户 V2 策略锁文件校验异常（{type(exc).__name__}），"
+                    "已按 Fail-Closed 判定为零外传锁定"
+                )
+            if v2_rt is None:
+                return True, (
+                    f"租户目录 {parent}/{tenant_id} 已存在但 V2 策略锁文件缺失、损坏或被篡改，"
+                    "已按 Fail-Closed 判定为零外传锁定"
+                )
+            if v2_rt.is_pure_on_premise:
+                return True, (
+                    f"租户 V2 策略锁（{parent}/{tenant_id}）锁定为 pure_on_premise_template_only，"
+                    "禁止任何经营数据外传"
+                )
+    except Exception as exc:
+        return True, f"零外传门禁核查异常（{type(exc).__name__}），已按 Fail-Closed 判定为锁定"
     return False, ""
+
+
+def _is_public_unicast(ip: _IPAddress) -> bool:
+    """仅公网全局单播地址放行；IPv4 映射 / 6to4 / Teredo / NAT64 内嵌地址递归校验。"""
+    if isinstance(ip, IPv6Address):
+        embedded = ip.ipv4_mapped if ip.ipv4_mapped is not None else ip.sixtofour
+        if embedded is not None:
+            return _is_public_unicast(embedded)
+        if ip.teredo is not None:
+            return all(_is_public_unicast(part) for part in ip.teredo)
+        if ip in _NAT64_WELL_KNOWN_V6:
+            return _is_public_unicast(IPv4Address(int(ip) & 0xFFFFFFFF))
+        if ip.is_site_local:
+            return False
+    if (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    ):
+        return False
+    return isinstance(ip, IPv6Address) or ip not in _CGNAT_V4
+
+
+def _ip_allowed(ip: _IPAddress, *, insecure_dev: bool) -> bool:
+    """公网地址恒放行；测试/本地开发模式额外放行回环与内网，但云元数据链路本地网段任何模式都禁止。"""
+    if _is_public_unicast(ip):
+        return True
+    if not insecure_dev:
+        return False
+    effective = ip.ipv4_mapped if isinstance(ip, IPv6Address) and ip.ipv4_mapped is not None else ip
+    return not effective.is_link_local
+
+
+def _validate_cloud_host(host: str, ip: _IPAddress | None, *, insecure_dev: bool) -> None:
+    if ip is not None:
+        if not _ip_allowed(ip, insecure_dev=insecure_dev):
+            raise RemoteBrainUrlError(f"云端智脑地址禁止指向本机、内网或云元数据主机：{host}")
+        return
+    if _NUMERIC_HOST_RE.fullmatch(host):
+        raise RemoteBrainUrlError(
+            "云端智脑地址禁止使用非标准 IP 写法（十进制整数、十六进制或缩写 IPv4），"
+            "请使用标准点分十进制 IPv4 或方括号 IPv6"
+        )
+    labels = host.split(".")
+    if len(host) > _MAX_HOST_NAME_LEN or not all(
+        _HOST_LABEL_RE.fullmatch(label) for label in labels
+    ):
+        raise RemoteBrainUrlError(
+            f"云端智脑主机名非法：{host!r}（须为公网域名、标准点分十进制 IPv4 或方括号 IPv6）"
+        )
+    if host in _CLOUD_METADATA_HOSTS:
+        raise RemoteBrainUrlError(f"云端智脑地址禁止指向云元数据主机：{host}")
+    if not insecure_dev and (
+        len(labels) < 2 or host == "localhost" or host.endswith(_LOCAL_HOST_SUFFIXES)
+    ):
+        raise RemoteBrainUrlError(f"云端智脑地址禁止指向本机或内网域名：{host}")
+
+
+def _resolve_host_addresses(host: str, port: int) -> list[_IPAddress]:
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise RemoteBrainUrlError(f"云端智脑域名 {host} 无法解析，已按 Fail-Closed 拒绝") from exc
+    addresses: list[_IPAddress] = []
+    for info in infos:
+        try:
+            addresses.append(ip_address(info[4][0]))
+        except ValueError as exc:
+            raise RemoteBrainUrlError(
+                f"云端智脑域名 {host} 解析结果非法，已按 Fail-Closed 拒绝"
+            ) from exc
+    if not addresses:
+        raise RemoteBrainUrlError(f"云端智脑域名 {host} 未解析到任何地址，已按 Fail-Closed 拒绝")
+    return addresses
+
+
+def validate_cloud_base_url(
+    url: str,
+    *,
+    allow_insecure_dev: bool | None = None,
+    resolve_dns: bool = False,
+) -> str:
+    """校验并规范化云端大脑地址，拦截 SSRF（本机/内网/云元数据）与明文 http 传输。
+
+    默认按生产模式强校验：仅 https、不含用户名密码、不含查询串与片段、
+    主机须为公网域名或公网 IP 字面量（含 IPv4 映射 IPv6 等内嵌形式）。
+    仅当 allow_insecure_dev=True 或环境变量 SMB_ALLOW_INSECURE_CLOUD_URL 显式开启时，
+    才额外放行 http 与回环/内网地址；云元数据链路本地地址任何模式下都拒绝。
+    resolve_dns=True 时对域名做真实解析，解析失败或任一结果非公网地址均 Fail-Closed 拒绝。
+    返回去除首尾空白与末尾 `/` 的规范化地址。
+    """
+    insecure_dev = allow_insecure_dev is True or _env_flag_enabled(_INSECURE_CLOUD_URL_ENV)
+    normalized = (url or "").strip().rstrip("/")
+    if not normalized:
+        raise RemoteBrainUrlError("云端智脑地址不能为空")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in normalized):
+        raise RemoteBrainUrlError("云端智脑地址不得包含空白或控制字符")
+    try:
+        parsed = urlsplit(normalized)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname
+        port = parsed.port
+    except ValueError as exc:
+        raise RemoteBrainUrlError("云端智脑地址格式非法") from exc
+
+    if scheme not in ({"http", "https"} if insecure_dev else {"https"}):
+        hint = (
+            "仅支持 http:// 或 https://"
+            if insecure_dev
+            else "必须使用 https://（禁止明文 http 及其它协议）"
+        )
+        raise RemoteBrainUrlError(f"云端智脑地址{hint}")
+    if not host:
+        raise RemoteBrainUrlError("云端智脑地址缺少主机名")
+    if "@" in parsed.netloc:
+        raise RemoteBrainUrlError("云端智脑地址禁止携带用户名或密码")
+    if "?" in normalized or "#" in normalized:
+        raise RemoteBrainUrlError("云端智脑地址禁止携带查询串或片段")
+    if port is not None and not 1 <= port <= 65535:
+        raise RemoteBrainUrlError("云端智脑地址端口非法，须为 1~65535")
+
+    try:
+        ip: _IPAddress | None = ip_address(host)
+    except ValueError:
+        ip = None
+    _validate_cloud_host(host, ip, insecure_dev=insecure_dev)
+    if ip is None and resolve_dns:
+        for resolved in _resolve_host_addresses(host, port or (80 if scheme == "http" else 443)):
+            if not _ip_allowed(resolved, insecure_dev=insecure_dev):
+                raise RemoteBrainUrlError(
+                    f"云端智脑域名 {host} 解析到本机、内网或云元数据地址，已按 Fail-Closed 拒绝"
+                )
+    return normalized
 
 
 def ensure_local_ed25519_keypair(key_path: Path) -> tuple[Ed25519PrivateKey, str, str]:
@@ -151,6 +350,15 @@ class RemoteBrainClient:
         if locked:
             raise RemoteBrainOfflineError(reason)
 
+    def _validated_base_url(self, base_url: str) -> str:
+        """出网前校验云端地址；仅真实出网（未注入 http_client）时强制 DNS 解析，Fail-Closed。"""
+        try:
+            return validate_cloud_base_url(
+                base_url, resolve_dns=self._external_client is None
+            )
+        except RemoteBrainUrlError as exc:
+            raise RemoteBrainOfflineError(str(exc)) from exc
+
     def _send(
         self,
         method: str,
@@ -163,7 +371,7 @@ class RemoteBrainClient:
         self._assert_egress_allowed()
         if self._creds is None or not self._creds.base_url:
             raise RemoteBrainOfflineError("尚未配置或激活云端智脑地址")
-        base = self._creds.base_url.rstrip("/")
+        base = self._validated_base_url(self._creds.base_url)
         url = f"{base}{path}"
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if extra_headers:
@@ -206,6 +414,7 @@ class RemoteBrainClient:
         instance_label: str = "dealer",
     ) -> dict[str, Any]:
         self._assert_egress_allowed()
+        normalized_url = self._validated_base_url(base_url)
         _, pub_b64, fingerprint = ensure_local_ed25519_keypair(key_path)
         payload = {
             "contract_version": "1.0",
@@ -216,7 +425,7 @@ class RemoteBrainClient:
         }
         raw = validate_remote_brain_outbound(payload, model_name="ActivateRequest")
         self._creds = RemoteBrainCredentials(
-            base_url=base_url.rstrip("/"), instance_id="", key_path=key_path
+            base_url=normalized_url, instance_id="", key_path=key_path
         )
         resp = self._send("POST", "/v1/auth/activate", raw, signed=False)
         if resp.status_code != 200:
@@ -224,7 +433,7 @@ class RemoteBrainClient:
         data = dict(resp.json())
         data["pubkey_fingerprint"] = fingerprint
         self._creds = RemoteBrainCredentials(
-            base_url=base_url.rstrip("/"),
+            base_url=normalized_url,
             instance_id=str(data["instance_id"]),
             key_path=key_path,
         )

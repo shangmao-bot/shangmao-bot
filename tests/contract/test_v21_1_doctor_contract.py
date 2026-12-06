@@ -6,8 +6,10 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import text
+from sqlalchemy.orm import Session
 
 from shangmao.cli import doctor
+from shangmao.demo import seed_demo
 
 
 def test_doctor_passes_without_demo_seed_and_detects_real_tenant(
@@ -31,7 +33,21 @@ def test_doctor_passes_without_demo_seed_and_detects_real_tenant(
     assert "INFO  数据初始化" in out_empty
     assert "FAIL  演示种子" not in out_empty
 
-    # 2) 写入一条非 demo 真实租户 sync_batches，验证识别真实账套且返回 0
+    # 2) 仅写入演示租户 DEMO_TENANT 种子数据，验证 doctor 标为演示种子而非真实账套
+    with Session(admin_engine) as s:
+        seed_demo(s)
+        s.commit()
+
+    rc_demo = doctor(config=cfg_dir)
+    out_demo = capsys.readouterr().out
+    assert rc_demo == 0, f"doctor should succeed on seeded demo DB:\n{out_demo}"
+    assert "PASS  演示种子" in out_demo
+    assert "已接入真实账套" not in out_demo
+
+    with admin_engine.begin() as conn:
+        conn.execute(text("TRUNCATE sync_batches CASCADE"))
+
+    # 3) 写入一条非 demo 真实租户 sync_batches，验证识别真实账套且返回 0
     with admin_engine.begin() as conn:
         conn.execute(
             text(

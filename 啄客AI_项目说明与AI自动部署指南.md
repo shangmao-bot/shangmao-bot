@@ -1,7 +1,7 @@
-# 啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.5.0 开源正式版）
+# 啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.5.1 开源正式版）
 
 > **一份文档，两位读者；Windows 与苹果 Mac 电脑通用**：
-> - **给经销商老板 / 经办人**：花 2 分钟看完「第一部分」。想先看效果，直接双击 GitHub Release 下载包里的 **`打开看演示_啄客AI_v1.5.0.html`**（或 `zhuoke-ai-v1.5.0-offline-demo.html`，不联网、不装软件、不需要任何 IP 地址；若仅克隆了源码仓库，可让 AI 跑一行命令现场生成）；想接自己公司 ERP 真正用起来，**只需把仓库地址交给你的 AI 助手，告诉它你用的 ERP 系统，按你偏好选择“弹窗自己输密码”或“发账号密码极速托管”，它就能全自动装好并把数据拉进本地看板**。
+> - **给经销商老板 / 经办人**：花 2 分钟看完「第一部分」。想先看效果，直接双击 GitHub Release 下载包里的 **`打开看演示_啄客AI_v1.5.1.html`**（或 `zhuoke-ai-v1.5.1-offline-demo.html`，不联网、不装软件、不需要任何 IP 地址；若仅克隆了源码仓库，可让 AI 跑一行命令现场生成）；想接自己公司 ERP 真正用起来，**只需把仓库地址交给你的 AI 助手，告诉它你用的 ERP 系统，按你偏好选择“弹窗自己输密码”或“发账号密码极速托管”，它就能全自动装好并把数据拉进本地看板**。
 > - **给 AI 助手（WorkBuddy / DeepSeek / Cursor / Claude Code / Codex / Antigravity 等）**：请**先读「第二部分 · 0. 最高准则：指挥官意图」**再执行后续步骤——明确最终要把老板真实 ERP 数据安全拉进本地库并点亮真实看板；优先调用 `smb` 现成能力，遇到手册未穷举的现场状况时，在严守五条安全铁律（并遵循 6 条工程规范）的前提下**自主评估与破局实现**，只在必须真人操作（输密码/过滑块/扫码/确认口径）时请老板出手。
 
 ---
@@ -12,7 +12,7 @@
 
 | 你现在想干什么 | 怎么做（Windows 和苹果 Mac 电脑都一样） | 需要装软件或看懂技术吗？ |
 |---|---|---|
-| **① 先看效果、体验全部看板与预警** | 直接打开国内高速镜像站 **[https://xinjingxiao.com/zhuoke/](https://xinjingxiao.com/zhuoke/)** 点「在线打开演示」，或双击下载包里的 **`打开看演示_啄客AI_v1.5.0.html`**，用浏览器直接打开就能点！ | **完全不用！** 离线单文件，不依赖任何人电脑的 IP，零真实公司名，内置「啄客AI 参谋鸟」对话机器人、UI 2.0 浅/深双主题、10 大视角 + 5 类预警雷达 + 电子小票全可交互体验。 |
+| **① 先看效果、体验全部看板与预警** | 直接打开国内高速镜像站 **[https://xinjingxiao.com/zhuoke/](https://xinjingxiao.com/zhuoke/)** 点「在线打开演示」，或双击下载包里的 **`打开看演示_啄客AI_v1.5.1.html`**，用浏览器直接打开就能点！ | **完全不用！** 离线单文件，不依赖任何人电脑的 IP，零真实公司名，内置「啄客AI 参谋鸟」对话机器人、UI 2.0 浅/深双主题、10 大视角 + 5 类预警雷达 + 电子小票全可交互体验。 |
 | **② 接入自己公司的 ERP 真正用起来** | 把仓库地址或本文件夹交给你的 AI 助手，告诉它你用的 ERP（内置 10 套只读抓取器：舟谱/拉卡拉/中科 B2B/助航/管家婆 A8 一键就绪；益分销/用友 T+/好业财首次抓会话；勤策/来肯蜂翅实验性或走导表）即可（国内打不开 GitHub 时 AI 会自动走官方国内镜像站 `https://xinjingxiao.com/zhuoke/` 下载）。 | **不用懂代码、不用一张张手导表！** AI 会自动适配你的 Windows / Mac 电脑，拉代码建库并调用内置只读抓取器一键自动拉取（支持弹本机登录窗亲手输密码，或授权 AI 托管换 14 天令牌；遇滑块随手一滑即可），拉完立刻在本地浏览器看真实经营看板。 |
 
 > **大白话提醒关于 `http://127.0.0.1:8000`**：装好后 AI 给你的 `127.0.0.1` 网址是**只运行在你自己这台电脑里的专属地址**——别人从外面打不开它，这正是为什么你的进价、毛利和客户名单 100% 不会外泄！如果想让同公司同事或手机扫码看，让 AI 帮你开局域网或手机扫码模式即可。
@@ -181,6 +181,7 @@
      uv run smb doctor
      ```
    - > **说明**：Docker 的 `POSTGRES_PASSWORD` / `SMB_PG_APP_PASSWORD` 仅在首次初始化空数据卷时生效；二次执行 `uv run smb setup-security` 会自动连接数据库执行 `ALTER ROLE` 同步强口令并验连（若已有强口令则幂等跳过，绝不锁死），同时持久化 48+ 字节 `SMB_LINK_SECRET`（彻底避免电子回单 503 与 `--lan` 弱口令拦截）。
+   - > **Windows 现场排障提示**：若在 Windows 远程/非交互会话下执行 `docker compose up` 遇到 `error getting credentials` 凭据助手报错，或国内网络拉取 `pgvector/pgvector:pg16` 超时，请由用户在桌面端交互启动 Docker Desktop、使用 `docker load` 导入离线镜像包，或直接按 [START_HERE.md](START_HERE.md)「路径 B」接入本机已有 PostgreSQL 16 + `pgvector`（含映射至 `127.0.0.1:<端口>` 的 WSL2 Podman PG16 实例）。
 2. **可选增强配置（按老板需求逐项询问，可追加写入同一 `runtime.env` 或终端环境变量）**：
    - **内置「啄客AI 参谋鸟」网页对话机器人 & 可选大模型润色**（不配 LLM Key 亦可 100% 纯本地确定性秒答）：如需开启网页参谋大白话润色或 AI 对话定制看板，可配置 `SMB_LLM_BASE_URL`、`SMB_LLM_MODEL`、`SMB_LLM_API_KEY`（支持 DeepSeek / 通义千问 / 豆包等 OpenAI 兼容国内合规接口）。仅在未开启 `SMB_ZERO_EGRESS=1` 且租户锁非纯本地零出网时生效；外发内容仅含脱敏后的白名单统计摘要（绝不含毛利、进价、门店与商品真名及用户原话），返回后必经 Verifier 2.0 逐数字与分句方向复核。
    - **群机器人每日早晚报定时推送**：启动 `smb serve`（非演示模式）时后台 APScheduler 定时调度器**自动挂载并由 PG 咨询锁防重推**，默认每天 `08:30` 早报、`20:30` 晚报（可通过 `SMB_IM_MORNING_TIME=HH:MM`、`SMB_IM_EVENING_TIME=HH:MM` 调整），在驾驶舱「账号权限 → 群早晚报推送」配置企微/飞书/钉钉群机器人 Webhook 即可生效（可通过 `GET /api/admin/scheduler/status` 查运行状态）。
@@ -327,7 +328,7 @@
 4. **提交至官方维护仓库 `shangmao-bot/shangmao-bot`**：
    - **方式 A（本机已安装并登录 `gh` CLI）**：经用户确认后执行：
      ```sh
-     gh issue create --repo shangmao-bot/shangmao-bot --label "bug,ai-auto-feedback" --title "[v1.5.0 自动反馈] <一句话概括程序报错或待适配ERP表头>" --body-file ./.tmp_feedback/feedback.md
+     gh issue create --repo shangmao-bot/shangmao-bot --label "bug,ai-auto-feedback" --title "[v1.5.1 自动反馈] <一句话概括程序报错或待适配ERP表头>" --body-file ./.tmp_feedback/feedback.md
      ```
      成功后清理 `./.tmp_feedback` 并把 Issue 链接发给用户。
    - **方式 B（本机未登录 `gh`）**：在当前工作文件夹保存 `待提交开发者故障单_已脱敏.md`（清理临时目录），同时给出一键打开的新建 Issue 链接 `https://github.com/shangmao-bot/shangmao-bot/issues/new?labels=bug`，请用户粘贴提交。

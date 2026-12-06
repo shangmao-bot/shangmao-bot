@@ -1,0 +1,572 @@
+# 商贸Bot ⇄ 新经销行业本体 双向脱敏回流结构化分类与安全规范（v1.3.1 单一真源）
+# 说明：
+# 1. 本文件在「新经销公司知识库」与「商贸Bot」双仓逐字节同源锁定（配套 .sha256 校验，严禁单仓漂移）；
+# 2. 品类树（12大类/60小类）与渠道树（8大类/31小类）逐字对齐知识库真源 `server/xjx_kb_server/ontology_seed.py`；
+# 3. Phase 1 仅启用本地全量 11 维私有精炼 + 5 维粗化离线包导出（Track A）；Phase 2/3 段落明确标为草案，Phase 1 严禁写代码触碰。
+
+schema_version: "1.3.1"
+contract_doc_version: "1.3"
+wire_payload_version: "3.0.0"
+aligned_ontology_seed: "server/xjx_kb_server/ontology_seed.py"
+aligned_main_kb_version: "v0.29"
+aligned_shangmao_version: "v1.5.0"
+
+namespace_contract:
+  instance_pseudo_id_regex: "^smb_inst_[0-9a-f]{16}$"
+  track_a_evidence_id_regex: "^smb:mech:[0-9a-f]{12}$"
+  track_a_tool_proposal_ref_regex: "^smb:tool:[0-9a-f]{12}$"
+  track_b_series_id_regex: "^smb:bench:[a-z0-9_]+:[0-9a-f]{12}$"
+  hash_construction: "hmac_sha256(instance_secret, canonical_payload_or_pseudo_key)[:12]"
+  client_forbids_t_cand_assignment: true
+  server_allocated_tool_code_range: "T-cand-8000..T-cand-8999"
+  server_allocated_tool_code_regex: "^T-cand-8\\d{3}$"
+  internal_synthesizer_tool_code_range: "T-cand-0001..T-cand-7999"
+  reserved_external_factory_range: "T-cand-9000..T-cand-9999"
+  forbidden_prefixes:
+    - "wx_"
+    - "nc_"
+    - "gn_"
+    - "ar_"
+    - "fact_"
+    - "law_"
+    - "ext_"
+    - "bt_"
+    - "channel_public:"
+
+reciprocal_license_modes:
+  standalone_local:
+    code: "standalone_local"
+    description: "纯开源本地自治模式（默认）：开源免费部署，接自有 ERP 与自有本地大模型精炼本地本体，默认物理零联网、零外传。"
+    env_defaults:
+      SMB_ZERO_EGRESS: 1
+      SMB_KB_FEEDBACK_ENABLED: 0
+      SMB_KB_BENCHMARK_OPT_IN: 0
+    industry_pool_access: "none"
+    outbound_required: false
+
+  reciprocal_industry_pool:
+    code: "reciprocal_industry_pool"
+    description: "双向授权共创模式（Give-to-Get）：愿意接入动态行业知识库的企业，须签署双向授权协议（条款明确说明：提交包对运营方在逻辑账户层可识别，仅对同行客户隔离匿名）；本地大模型精炼并脱敏的知识贡献进公共池后，按服务端人工审核采纳数换取对等行业知识权益。"
+    entitlement_metric: "server_human_adopted_count_not_raw_submissions"
+    tiers:
+      tier_a_mechanism_exchange:
+        phase_status: "Phase 1 离线文件先行；在线中继延后至 Phase 2+"
+        give_requirement: "导出并通过服务端防注水/人工采纳的 Track A 脱敏机理包"
+        get_entitlement: "解锁持续更新的行业机理参考卡与分业态/分 ERP 排雷更新包"
+        minimum_tenants_to_unlock: 1
+      tier_b_benchmark_exchange:
+        phase_status: "Phase 3 草案（Phase 1/2 严禁启用）"
+        give_requirement: "签署书面 UBO 核验授权 + 开启 Track B 确定性指标聚合（严格三态 NULL != 0）"
+        get_entitlement: "在满足 k >= 11 独立实控主体桶内，解锁多商分位数行业基准（5-10 家仅限带噪 p50）"
+        minimum_tenants_to_unlock: 11
+    exit_and_retention_policy:
+      instant_opt_out: "企业可随时切回 SMB_KB_FEEDBACK_ENABLED=0 或 SMB_ZERO_EGRESS=1 退回纯本地自治模式，本地本体与账本运行零受影响。"
+      pending_items_on_exit: "退出后，服务端尚未审核采纳的待审包立即逻辑作废并支持按实例请求清理。"
+      adopted_mech_items_on_exit: "退出前已通过人工审核并去身份抽象化的通用机理条目，作为公共行业认知留存但剥离与该实例的活跃绑定标记。"
+      benchmark_snapshots_on_exit: "此前已合法并入不可逆匿名分位数的历史统计快照不作反向剥离（须在授权书提前明示）。"
+
+# ==============================================================================
+# 端内全维精炼 vs Phase 1 出厂粗化核心（防高维准标识符重识别）
+# ==============================================================================
+export_granularity_tiers:
+  local_private_11_dims:
+    scope: "仅存商贸Bot 租户本地数据库，供本地大模型精炼使用，严禁全量直接出厂。"
+    fact_derived_fields_forbid_llm_guess:
+      - "erp_family"
+      - "scale_band_coarse"
+      - "settlement_mode"
+      - "order_entry_mode"
+      - "data_completeness_flags"
+
+  phase_1_track_a_export_core:
+    scope: "Phase 1 唯一允许随离线包出厂的 5 维粗化核心（不含自由长文本数字、不含高维细标）："
+    allowed_business_fields:
+      - "category_l1_code"           # 仅到 12 大类级别（不带 60 小类与价带/包装）
+      - "channel_l1_code"            # 仅到 8 大类级别（不带 31 小类与门店分级）
+      - "scale_band_coarse"          # 仅 3 档粗规模（small / medium / large）
+      - "ontology_layer"             # data / org / process / mechanism
+      - "city_tier_3band"            # 粗线级（tier_1_and_new1 / tier_2 / tier_3_and_below，禁带 region_macro 与 province/city）
+    erp_governance_card_exception:
+      rule: "仅当 ontology_layer ∈ {data, org} 且不携带 category_l1_code 与 city_tier_3band 时，允许单独携带 erp_family 用于沉淀分 ERP 排雷卡。"
+    controlled_tags_max_count: 5
+    short_summary_max_chars: 120
+    forbid_digits_and_entities: true
+
+# ==============================================================================
+# 11 维全集标准词典（本地精炼端全量使用；逐字对齐 ontology_seed.py）
+# ==============================================================================
+dimensions:
+
+  geo:
+    required_fields: ["region_macro", "city_tier", "city_tier_3band", "market_traits"]
+    conditional_drilldown_fields: ["province", "city"]
+    enums:
+      region_macro:
+        - { code: "east_china", label: "华东" }
+        - { code: "north_china", label: "华北" }
+        - { code: "south_china", label: "华南" }
+        - { code: "central_china", label: "华中" }
+        - { code: "southwest_china", label: "西南" }
+        - { code: "northwest_china", label: "西北" }
+        - { code: "northeast_china", label: "东北" }
+      city_tier:
+        - { code: "tier_1", label: "一线城市" }
+        - { code: "new_tier_1", label: "新一线城市" }
+        - { code: "tier_2", label: "二线城市" }
+        - { code: "tier_3_4", label: "三四线城市" }
+        - { code: "county_township", label: "县域与乡镇市场" }
+      city_tier_3band:
+        - { code: "tier_1_and_new1", label: "一线及新一线" }
+        - { code: "tier_2", label: "二线城市" }
+        - { code: "tier_3_and_below", label: "三四线及县乡" }
+      market_traits:
+        - { code: "high_cvs_density", label: "便利店高密度" }
+        - { code: "hard_discount_active", label: "硬折扣与量贩零食活跃" }
+        - { code: "o2o_mature", label: "即时零售成熟" }
+        - { code: "wholesale_market_driven", label: "传统批市驱动" }
+        - { code: "ka_chain_dominated", label: "区域商超主导" }
+        - { code: "catering_cluster_heavy", label: "餐饮集群密集" }
+        - { code: "rural_longtail_dispersed", label: "县乡散点分布" }
+
+  industry_category:
+    required_fields: ["industry_sector", "category_l1", "category_l2", "price_band_retail", "pack_form"]
+    enums:
+      industry_sector:
+        - { code: "fmcg_distribution", label: "快消品经销" }
+        - { code: "catering_supply_chain", label: "餐饮供应链" }
+        - { code: "fresh_and_frozen", label: "生鲜与冻品" }
+        - { code: "mom_baby_beauty", label: "母婴与美妆专营" }
+      category_tree:
+        - code: "packaged_water"
+          label: "包装饮用水"
+          l2:
+            - { code: "natural_mineral_water", label: "天然水与矿泉水" }
+            - { code: "purified_water", label: "纯净水" }
+            - { code: "soda_sparkling_water", label: "苏打水与气泡水" }
+            - { code: "large_family_water", label: "大包装家庭水" }
+        - code: "soft_drinks"
+          label: "软饮料"
+          l2:
+            - { code: "sugar_free_tea", label: "无糖茶" }
+            - { code: "rtd_sweet_tea_herbal", label: "即饮含糖茶与凉茶" }
+            - { code: "energy_functional_drink", label: "能量与功能饮料" }
+            - { code: "carbonated_soda", label: "碳酸与汽水" }
+            - { code: "fruit_juice_drink", label: "果汁果味饮" }
+            - { code: "plant_protein_drink", label: "植物蛋白饮料" }
+            - { code: "rtd_coffee_milk_tea", label: "即饮咖啡与奶茶" }
+            - { code: "electrolyte_water", label: "电解质水" }
+        - code: "dairy"
+          label: "乳制品"
+          l2:
+            - { code: "uht_ambient_milk", label: "常温液态奶" }
+            - { code: "chilled_fresh_milk", label: "低温鲜奶" }
+            - { code: "yogurt", label: "酸奶" }
+            - { code: "milk_powder_infant", label: "奶粉与婴配粉" }
+            - { code: "cheese", label: "奶酪" }
+            - { code: "dairy_beverage", label: "含乳饮料" }
+            - { code: "ice_cream_frozen_treat", label: "冰淇淋与冷饮" }
+        - code: "alcohol"
+          label: "酒类"
+          l2:
+            - { code: "baijiu", label: "白酒" }
+            - { code: "beer", label: "啤酒" }
+            - { code: "wine", label: "葡萄酒" }
+            - { code: "low_abv_rtd", label: "低度潮饮与预调酒" }
+            - { code: "yellow_rice_health_wine", label: "黄酒与养生酒" }
+        - code: "snack_foods"
+          label: "休闲食品"
+          l2:
+            - { code: "nuts_roasted_seeds", label: "坚果炒货" }
+            - { code: "puffed_chips", label: "膨化与薯片" }
+            - { code: "packaged_bakery", label: "预包装烘焙与面包糕点" }
+            - { code: "biscuit_wafer", label: "饼干威化" }
+            - { code: "candy_chocolate", label: "糖果巧克力" }
+            - { code: "meat_jerky_braised", label: "肉脯与卤味零食" }
+            - { code: "spicy_strip_konjac", label: "辣条与魔芋素食" }
+            - { code: "preserved_dried_fruit", label: "蜜饯果干" }
+            - { code: "jelly_pudding", label: "果冻布丁" }
+        - code: "instant_and_frozen"
+          label: "方便与速冻食品"
+          l2:
+            - { code: "instant_noodles", label: "方便面" }
+            - { code: "self_heating_instant_meal", label: "自热与速食粉面" }
+            - { code: "frozen_dumplings_hotpot", label: "速冻米面与火锅料" }
+            - { code: "prepared_dishes", label: "预制菜与调理食品" }
+            - { code: "canned_ham_sausage", label: "罐头与火腿肠" }
+        - code: "grain_oil_condiments"
+          label: "粮油与调味品"
+          l2:
+            - { code: "soy_sauce_vinegar", label: "酱油与醋" }
+            - { code: "compound_seasoning_hotpot_base", label: "复合调味料与火锅底料" }
+            - { code: "oyster_chili_sauces", label: "蚝油与酱类" }
+            - { code: "edible_oil", label: "食用油" }
+            - { code: "rice_flour_grains", label: "米面杂粮" }
+        - code: "fresh_short_shelf"
+          label: "生鲜与短保鲜食"
+          l2:
+            - { code: "fresh_fruit", label: "水果" }
+            - { code: "fresh_vegetable", label: "蔬菜" }
+            - { code: "meat_poultry_egg_seafood", label: "肉禽蛋水产" }
+            - { code: "deli_fresh_baked", label: "熟食与现烤烘焙鲜食" }
+        - code: "fresh_made_catering_supply"
+          label: "现制饮品与餐饮食材"
+          l2:
+            - { code: "fresh_brewed_coffee", label: "现制咖啡" }
+            - { code: "fresh_made_tea", label: "现制茶饮" }
+            - { code: "catering_supply_ingredients", label: "餐饮供应链食材" }
+        - code: "home_personal_care"
+          label: "日化与家清个护"
+          l2:
+            - { code: "laundry_home_cleaning", label: "织物与家居清洁" }
+            - { code: "shampoo_body_wash", label: "洗发沐浴个护" }
+            - { code: "oral_care", label: "口腔护理" }
+            - { code: "household_tissue", label: "生活用纸" }
+            - { code: "cosmetics_skincare", label: "美妆护肤" }
+        - code: "maternal_nutrition"
+          label: "母婴与营养保健"
+          l2:
+            - { code: "infant_diaper_care", label: "婴童纸尿裤与用品" }
+            - { code: "nutrition_functional_snack", label: "营养保健食品与功能零食" }
+        - code: "pet_and_general_fmcg"
+          label: "宠物食品与泛快消"
+          l2:
+            - { code: "pet_food_treats", label: "宠物主粮与零食" }
+            - { code: "daily_merchandise", label: "日用百货与文创" }
+            - { code: "cross_sector_non_fmcg", label: "跨界非快消" }
+      price_band_retail:
+        - { code: "entry_low", label: "大众平价走量带" }
+        - { code: "mainstream_mid", label: "主流中端带" }
+        - { code: "mid_high", label: "中高端升级带" }
+        - { code: "premium_gifting", label: "高端与礼赠带" }
+      pack_form:
+        - "single_unit_retail"
+        - "standard_case"
+        - "multi_pack_promo"
+        - "gift_box"
+        - "bulk_discount_bag"
+        - "catering_large_spec"
+
+  brand:
+    required_fields: ["brand_tier", "brand_portfolio_role", "vendor_dealer_relation"]
+    conditional_drilldown_fields: ["brand_name"]
+    enums:
+      brand_tier:
+        - "national_leader"
+        - "regional_king"
+        - "emerging_challenger"
+        - "white_label_private"
+      brand_portfolio_role:
+        - "traffic_anchor"
+        - "margin_driver"
+        - "image_builder"
+        - "defensive_flanker"
+      vendor_dealer_relation:
+        - "exclusive_sole"
+        - "multi_dealer_territory"
+        - "ka_direct_plus_dealer"
+        - "platform_b2b_distribution"
+
+  store_channel:
+    required_fields: ["channel_domain", "channel_l1", "store_type_l2", "store_grade", "settlement_mode"]
+    enums:
+      channel_domain: ["offline", "o2o", "ecommerce"]
+      channel_tree:
+        - code: "traditional_trade_network"
+          label: "传统流通与分销网络"
+          l2:
+            - { code: "sub_distributor_wholesale_market", label: "二批与批发市场" }
+            - { code: "mom_pop_grocery", label: "夫妻店与食杂店" }
+            - { code: "tobacco_alcohol_shop", label: "烟酒店" }
+            - { code: "township_rural_store", label: "乡镇县域小店" }
+        - code: "modern_supermarket_specialty"
+          label: "现代商超与专业零售"
+          l2:
+            - { code: "hypermarket", label: "大卖场" }
+            - { code: "chain_supermarket", label: "综合连锁超市" }
+            - { code: "community_fresh_market", label: "社区生鲜超市" }
+            - { code: "boutique_supermarket", label: "精品超市" }
+            - { code: "maternal_cosmetics_specialty", label: "母婴与美妆垂直专卖店" }
+        - code: "convenience_store_cvs"
+          label: "便利店（CVS）"
+          l2:
+            - { code: "chain_cvs", label: "连锁便利店" }
+            - { code: "community_cvs", label: "社区便利店" }
+        - code: "discount_membership_retail"
+          label: "折扣与会员零售"
+          l2:
+            - { code: "warehouse_club", label: "仓储会员店" }
+            - { code: "hard_discount_store", label: "硬折扣超市" }
+            - { code: "soft_near_expiry_discount", label: "软折扣与临期折扣店" }
+            - { code: "bulk_snack_chain", label: "量贩零食店" }
+        - code: "instant_retail_o2o"
+          label: "即时零售与O2O"
+          l2:
+            - { code: "instant_delivery_platform", label: "即时零售平台" }
+            - { code: "front_warehouse", label: "前置仓" }
+            - { code: "lightning_warehouse", label: "闪电仓" }
+        - code: "online_ecommerce"
+          label: "线上电商"
+          l2:
+            - { code: "shelf_ecommerce", label: "综合货架电商" }
+            - { code: "livestream_interest_ec", label: "直播与兴趣电商" }
+            - { code: "community_group_buy", label: "社区团购" }
+            - { code: "fresh_ecommerce", label: "生鲜电商" }
+            - { code: "private_domain_group_buy", label: "私域与社群团购" }
+            - { code: "cross_border_ec", label: "跨境电商" }
+        - code: "b2b_circulation_platform"
+          label: "B2B 流通平台"
+          l2:
+            - { code: "fmcg_b2b_platform", label: "快消B2B平台" }
+            - { code: "joint_warehouse_delivery_platform", label: "仓配一体与统仓共配平台" }
+        - code: "catering_special_channel"
+          label: "餐饮与特通渠道"
+          l2:
+            - { code: "restaurant_channel", label: "餐饮渠道" }
+            - { code: "tea_coffee_chain", label: "茶饮咖啡连锁" }
+            - { code: "hotel_tourism", label: "酒店与文旅" }
+            - { code: "campus_office_transit", label: "校园办公与交通枢纽" }
+            - { code: "vending_unmanned_retail", label: "自动售货机与无人零售" }
+      store_grade:
+        - "tier_a_key"
+        - "tier_b_core"
+        - "tier_c_longtail"
+        - "chain_hq_unified"
+      settlement_mode:
+        - "cash_on_delivery"
+        - "short_credit"
+        - "long_credit_ka"
+        - "account_deduction"
+
+  dealer_profile:
+    required_fields: ["scale_band_coarse", "business_model", "fulfillment_mode", "order_entry_mode"]
+    enums:
+      scale_band_coarse:
+        - { code: "small", label: "小型单仓流通商" }
+        - { code: "medium", label: "中型区域多线商" }
+        - { code: "large", label: "大型多品跨区平台商" }
+      business_model:
+        - "single_brand_deep"
+        - "multi_brand_wholesaler"
+        - "b2b_warehouse_delivery"
+        - "ka_specialist"
+        - "catering_special_channel"
+      fulfillment_mode:
+        - "presale_delivery"
+        - "van_sales"
+        - "warehouse_pickup"
+        - "third_party_3pl"
+        - "factory_direct_drop"
+      order_entry_mode:
+        - "rep_mobile_app"
+        - "clerk_centralized"
+        - "boss_direct"
+        - "hybrid_rep_and_clerk"
+
+  trade_terms_rebate:
+    required_fields: ["rebate_modes", "fee_types", "invoice_price_gap_pattern"]
+    enums:
+      rebate_modes:
+        - "monthly_rebate"
+        - "quarterly_annual_rebate"
+        - "tiered_volume_bracket"
+        - "free_goods_allowance"
+        - "expense_reimbursement"
+        - "no_rebate_net_price"
+      fee_types:
+        - "display_fee"
+        - "barcode_slotting_fee"
+        - "promo_free_goods"
+        - "cooler_placement_support"
+        - "near_expiry_subsidy"
+        - "none"
+      invoice_price_gap_pattern:
+        - "positive_margin_on_invoice"
+        - "inverted_rely_on_rebate"
+        - "fixed_bottom_price"
+
+  erp_connector_profile:
+    required_fields: ["erp_family", "data_completeness_flags"]
+    enums:
+      erp_family:
+        - "zhoupu"
+        - "qince"
+        - "guanjia_po"
+        - "kingdee"
+        - "yonyou"
+        - "lakala_yun"
+        - "custom_erp"
+        - "other"
+      data_completeness_flags:
+        - "has_unit_cost"
+        - "has_sales_actor"
+        - "has_sign_time"
+        - "has_return_orders"
+        - "has_receivables"
+        - "has_warehouse_type"
+        - "has_external_store_code"
+
+  physics_profile:
+    required_fields: ["shelf_life_band", "temp_chain", "logistics_weight_ratio", "purchase_mode", "channel_domain"]
+    enums:
+      shelf_life_band: ["short_le_30d", "medium_31_180d", "long_gt_180d"]
+      temp_chain: ["ambient", "cooler_dependent", "chilled_cold_chain", "frozen_cold_chain"]
+      logistics_weight_ratio: ["light_high_value", "medium", "heavy_low_value"]
+      purchase_mode: ["impulse_ready", "planned_stockup", "gifting_face", "catering_essential"]
+      channel_domain: ["offline", "ecommerce", "o2o"]
+
+  ontology_domain:
+    required_fields: ["ontology_layer", "strategy_domain", "knowledge_form", "mechanism_chain_tags"]
+    enums:
+      ontology_layer: ["data", "org", "process", "mechanism"]
+      strategy_domain:
+        - "pricing_value_chain"
+        - "distribution_recruitment"
+        - "display_promotion"
+        - "sales_activation"
+        - "trade_spend_rebate"
+        - "org_incentive"
+        - "supply_fulfillment"
+      knowledge_form:
+        - "tool"
+        - "methodology"
+        - "theory_model"
+        - "heuristic_redline"
+        - "pathology_case"
+      mechanism_chain_tags:
+        - { code: "clerk_centralized_entry", label: "内勤集中代录单" }
+        - { code: "nominal_vs_actor_drift", label: "名义归属与实际开单漂移" }
+        - { code: "missing_external_store_code", label: "缺客户外码降级" }
+        - { code: "duplicate_customer_merge", label: "一店多码重名合并" }
+        - { code: "walkin_test_pool_mixed", label: "散客或测试账号混入" }
+        - { code: "multi_pack_unit_mismatch", label: "多单位箱规换算错位" }
+        - { code: "missing_unit_cost_gap", label: "进价成本缺失待核" }
+        - { code: "van_sales_backfill_order", label: "车销先发后补单" }
+        - { code: "negative_inventory_dispatch", label: "期初未盘负库存出库" }
+        - { code: "batch_backfilled_sign_time", label: "同分钟批量回填签收" }
+        - { code: "credit_lock_apparent_churn", label: "超授信锁单致假流失" }
+        - { code: "unclosed_return_blocker", label: "未闭环退货阻断下单" }
+        - { code: "post_stuffing_digestion", label: "月末冲量压货后消化期" }
+        - { code: "over_credit_false_growth", label: "超授信赊销虚假繁荣" }
+        - { code: "rebate_bracket_stuffing", label: "冲返利坎级压货透支" }
+        - { code: "sellable_not_sold_whitespace", label: "可卖未卖组合铺货空白" }
+        - { code: "terminal_conversion_break", label: "终端转化断链不动销" }
+        - { code: "cooler_display_gap", label: "冰柜投放或陈列缺口" }
+        - { code: "near_expiry_clearance_risk", label: "临期货龄折价清库风险" }
+        - { code: "hard_discount_price_impact", label: "硬折扣渠道价差冲击" }
+        - { code: "chain_hq_special_terms", label: "连锁总部特批账期条款" }
+        - { code: "bulk_promo_gift_exception", label: "大单搭赠特例白名单" }
+        - { code: "rep_turnover_visit_gap", label: "业务员换人致拜访断档" }
+        - { code: "high_ar_voluntary_hold", label: "高应收压力主动控供" }
+
+  role_perspectives:
+    required_fields: ["primary_roles", "conflict_axis"]
+    enums:
+      five_roles:
+        dealer_boss: "经销商老板"
+        brand_director: "品牌方总监"
+        area_manager: "区域经理"
+        product_manager: "产品经理"
+        sales_rep: "一线业务员"
+
+  temporal:
+    required_fields: ["seasonality", "observed_window", "source_month", "evidence_tier"]
+    enums:
+      seasonality: ["peak_summer", "peak_cny_gifting", "peak_mid_autumn", "off_season", "all_year"]
+      evidence_tier:
+        - "tier_2_firsthand"
+        - "tier_1_hard_data"
+
+# ==============================================================================
+# Phase 3 草案：渐进脱敏与硬数据聚合门槛（Phase 1/2 严禁启用）
+# ==============================================================================
+phase_3_benchmark_draft_rules:
+  phase_status: "DRAFT_ONLY_FORBIDDEN_IN_PHASE_1_2"
+  min_distinct_ubo_entities_noisy_p50_only: 5
+  min_distinct_ubo_entities_for_p25_p50_p75: 11
+  cohort_key_fields: ["category_l1_code", "channel_l1_code", "city_tier_3band", "scale_band_coarse", "period"]
+  cohort_freeze_window: "annual_frozen_membership"
+  same_sample_set_across_bucket_metrics: true
+  brand_unlocked_benchmarks_visible_to_brand_roles: false
+  privacy_proof_output_mode: "boolean_gate_passed_only_no_exact_shares"
+  forbidden_stats: ["min", "max", "single_tenant_value", "raw_amount_cents", "exact_share_pct"]
+
+# ==============================================================================
+# 防白嫖与端内防泄密硬门禁
+# ==============================================================================
+anti_free_riding_quality_gates:
+  entitlement_basis: "server_human_adopted_count"
+  server_side_revalidation_mandatory: true
+  require_phase1_export_core_complete: true
+  reject_empty_payload_or_boilerplate: true
+  deduplicate_by_evidence_id: true
+  per_instance_rate_limit_and_near_dup_check: true
+  require_end_device_master_dictionary_scrub: true
+  server_reject_on_pii_or_money_422: true
+
+# ==============================================================================
+# Phase 2 草案：多维相似度交叉抽卡（Phase 1 严禁上线，须先补齐 L2 物理表 + >=30金标对）
+# ==============================================================================
+phase_2_cross_match_card_draw_draft:
+  phase_status: "DRAFT_ONLY_FORBIDDEN_IN_PHASE_1"
+  prerequisites_before_implementation:
+    - "主库 exp_taxonomy 补齐 L2 细分品类物理属性覆盖表（含 frozen_cold_chain 与短/长保区分）"
+    - "构建不少于 30 对允许/禁止交叉抽卡金标测试集"
+    - "新建商贸Bot专属安全白名单投影（不直接复用 project_law_card_for_viewer）并走 Ed25519 签名更新包"
+
+  geo_flexibility_policy:
+    forbid_hard_region_silo: true
+    region_macro_mode: "soft_boost_only"
+    geo_similarity_drivers: ["city_tier_exact_or_adj_1", "market_traits_jaccard"]
+
+  two_stage_matching_architecture:
+    stage_1_mandatory_gates:
+      level_1_to_3_require: "category_l1_match OR non_channel_domain_shared_physics_ge_2"
+      level_4_require: "ontology_layer IN {data, org, process} AND (erp_family_match OR order_entry_or_fulfillment_match)"
+      exclude_card_statuses: ["falsified", "eroding", "needs_review"]
+      require_confirmed_and_internal_open: true
+    stage_2_normalized_scoring:
+      note: "对缺地域/体量/ERP字段的历史母卡，仅按有效可比维度分母归一化计算覆盖度与得分，再与必要门禁联合裁决"
+      level_1_3_weights:
+        category_and_non_channel_physics_max: 35
+        channel_and_store_type_max: 25
+        dealer_scale_model_fulfillment_max: 20
+        market_env_and_city_tier_max: 15
+        region_macro_soft_boost_max: 5
+      level_4_governance_weights:
+        erp_and_completeness_match_max: 40
+        order_entry_and_fulfillment_max: 30
+        scale_and_model_max: 20
+        role_conflict_context_max: 10
+
+  hard_mismatch_guards:
+    temp_chain_mutex:
+      pairs:
+        - ["frozen_cold_chain", "ambient"]
+        - ["chilled_cold_chain", "ambient"]
+        - ["cooler_dependent", "ambient"]
+      blocked_layers: ["process", "mechanism"]
+      exempt_layers: ["data", "org"]
+    shelf_life_extreme_mutex:
+      pairs: [["short_le_30d", "long_gt_180d"]]
+      blocked_layers: ["process", "mechanism"]
+    purchase_mode_mutex:
+      pairs: [["gifting_face", "impulse_ready"]]
+      blocked_layers: ["mechanism"]
+    settlement_and_relation_mutex:
+      pairs:
+        - ["long_credit_ka", "cash_on_delivery"]
+        - ["exclusive_sole", "platform_b2b_distribution"]
+        - ["no_rebate_net_price", "tiered_volume_bracket"]
+    channel_domain_isolation:
+      forbid_silent_cross_draw: ["ecommerce", "offline"]
+      require_explicit_disclosure: true
+
+  card_draw_transparency_fields:
+    - "match_level"
+    - "normalized_similarity_score"
+    - "matched_dimensions"
+    - "diff_dimensions"
+    - "adaptation_needed"
+    - "forbidden_transfer"
+    - "transfer_status"
+  forbid_inbound_source_trace_echo: true

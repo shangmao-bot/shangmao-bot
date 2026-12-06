@@ -22,8 +22,10 @@ from shangmao.remote_brain.client import (
     RemoteBrainClient,
     RemoteBrainCredentials,
     RemoteBrainOfflineError,
+    RemoteBrainUrlError,
     ensure_local_ed25519_keypair,
     is_zero_egress_locked,
+    validate_cloud_base_url,
 )
 
 __all__ = [
@@ -32,6 +34,7 @@ __all__ = [
     "RemoteBrainEgressError",
     "RemoteBrainOfflineError",
     "RemoteBrainResponseError",
+    "RemoteBrainUrlError",
     "SessionAnonMap",
     "build_anonymized_outlet_scoring_payload",
     "ensure_local_ed25519_keypair",
@@ -41,6 +44,7 @@ __all__ = [
     "load_remote_brain_config",
     "refresh_opportunities_with_brain",
     "save_remote_brain_config",
+    "validate_cloud_base_url",
     "verify_and_render_diagnosis_response",
     "verify_and_render_outlet_response",
     "verify_frozen_contract_hash",

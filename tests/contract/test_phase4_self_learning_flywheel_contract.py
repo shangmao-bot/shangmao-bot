@@ -6,6 +6,7 @@ import base64
 import json
 import sys
 from datetime import date
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -33,6 +34,7 @@ from shangmao.scheduler.jobs import (
     run_weekly_flywheel_cycle,
 )
 from shangmao.scheduler.runtime import discover_active_flywheel_tenants
+from shangmao.v2_config import ConfigCandidate, compile_config, write_lock_file
 
 pytestmark = pytest.mark.contract
 
@@ -196,6 +198,7 @@ def test_phase4_closed_loop_backtest_promotion_rollback_and_rls(
     admin_engine: Any,
     app_engine: Any,
     seed: Any,
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -437,7 +440,30 @@ def test_phase4_closed_loop_backtest_promotion_rollback_and_rls(
         assert rep_rb.skill_version == "1.0.0"
         assert rep_rb.current_judgment.status != "hold_no_action"
 
-    # 8) 导出严格脱敏的知识库回流同步包（对齐 /v1/skills/incubations，零 PII 与敏感字段）
+    # 8) 导出严格脱敏的知识库回流同步包（默认 403，开启 SMB_KB_FEEDBACK_ENABLED=1 与策略锁后放行）
+    monkeypatch.delenv("SMB_KB_FEEDBACK_ENABLED", raising=False)
+    monkeypatch.delenv("SMB_ZERO_EGRESS", raising=False)
+    r_kb_blocked = boss_c.get("/api/v2/diagnosis/kb-sync-pack", headers=boss_hdr)
+    assert r_kb_blocked.status_code == 403, r_kb_blocked.text
+    cfg_dir = tmp_path / "kb_cfg"
+    compiled_cfg = compile_config(
+        t,
+        [
+            ConfigCandidate(
+                "security.deployment_mode",
+                "local_db_masked_domestic_api",
+                "L1_security_and_safety_floor",
+                "phase4_contract_test",
+                signoff_owner="boss-1",
+                evidence_ref="EV-P4-01",
+            )
+        ],
+        available_evidence_refs={"EV-P4-01"},
+        allowed_signoff_owners={"boss-1"},
+    )
+    write_lock_file(compiled_cfg, cfg_dir / "customers" / t)
+    monkeypatch.setenv("SHANGMAO_HOME", str(cfg_dir))
+    monkeypatch.setenv("SMB_KB_FEEDBACK_ENABLED", "1")
     r_kb = boss_c.get("/api/v2/diagnosis/kb-sync-pack", headers=boss_hdr)
     assert r_kb.status_code == 200, r_kb.text
     kb_pack = r_kb.json()

@@ -1127,7 +1127,7 @@ def test_real_alembic_0026_legacy_self_heal_and_main_0027_upgrade_path(
             command.upgrade(cfg, "head")
             with Session(tmp_eng) as s:
                 ver_final = str(s.scalar(text("SELECT version_num FROM alembic_version")))
-                assert ver_final == "0029_sales_rls_source_cutover"
+                assert ver_final == "0030_kb_feedback_export_audit"
                 fn_cnt = int(
                     s.scalar(
                         text(

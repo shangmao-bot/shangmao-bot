@@ -50,5 +50,6 @@ def init_instance(folder: Path) -> None:
             json.dumps(
                 {"version": version("shangmao-bot"), "template_hash": template_digest()}, indent=2
             )
-            + "\n"
+            + "\n",
+            encoding="utf-8",
         )

@@ -68,12 +68,15 @@ from shangmao.diagnosis import (
     diagnose_whitespace_from_db,
     evaluate_promotion_gate,
     export_desensitized_kb_sync_pack_db,
+    export_v3_feedback_pack_db,
     list_registered_skills,
     load_candidate_algorithm_proposals,
     parse_identity_registry,
+    preview_v3_feedback_pack_db,
     record_diagnosis_snapshot_db,
     reject_learning_proposal_db,
     render_report_for_role,
+    resolve_instance_secret,
     rollback_skill_policy_db,
     run_diagnosis_benchmark,
     run_flywheel_demo,
@@ -207,6 +210,12 @@ class JudgmentRuleArchiveRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     reason: str = Field(default="", max_length=300)
+
+
+class KbFeedbackV3ExportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    preview_sha256: str = Field(min_length=64, max_length=64)
 
 
 class JudgmentRuleRollbackRequest(BaseModel):
@@ -1955,9 +1964,67 @@ def build_v2_router(
             ) as session:
                 _lock_readonly_tx(session)
                 return export_desensitized_kb_sync_pack_db(
-                    session, viewer.tenant_id, role=viewer.role, mark_exported=False
+                    session,
+                    viewer.tenant_id,
+                    role=viewer.role,
+                    mark_exported=False,
+                    config_dir=config_directory(),
                 )
         except (PermissionError, ValueError, LookupError) as exc:
+            _raise_http(exc)
+
+    @router.get("/api/v2/diagnosis/kb-feedback-pack/preview")
+    def api_diagnosis_kb_feedback_preview(
+        request: Request,
+        credentials: LocalCredentials,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, BOSS_APPROVAL_ROLES, label="预览 v3.0.0 脱敏知识库回流包")
+        try:
+            with http_readonly_rls_session(
+                viewer.tenant_id,
+                viewer.user_id,
+                viewer.role,
+                engine=app_engine(),
+            ) as session:
+                _lock_readonly_tx(session)
+                return preview_v3_feedback_pack_db(
+                    session,
+                    viewer.tenant_id,
+                    role=viewer.role,
+                    config_dir=config_directory(),
+                    instance_secret=resolve_instance_secret(),
+                )
+        except (PermissionError, ValueError, LookupError) as exc:
+            _raise_http(exc)
+
+    @router.post("/api/v2/diagnosis/kb-feedback-pack/export")
+    def api_diagnosis_kb_feedback_export(
+        request: Request,
+        credentials: LocalCredentials,
+        body: KbFeedbackV3ExportRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        _require_v2_action_write(request, viewer, BOSS_APPROVAL_ROLES)
+        try:
+            with rls_session(
+                viewer.tenant_id,
+                viewer.user_id,
+                viewer.role,
+                engine=app_engine(),
+            ) as session:
+                return export_v3_feedback_pack_db(
+                    session,
+                    viewer.tenant_id,
+                    role=viewer.role,
+                    actor_id=viewer.user_id,
+                    config_dir=config_directory(),
+                    instance_secret=resolve_instance_secret(),
+                    preview_sha256=body.preview_sha256,
+                )
+        except (PermissionError, ValueError, LookupError, IntegrityError) as exc:
             _raise_http(exc)
 
     # ── 角色本体与公司价值判断知识库（Option A）─────────────────────────────
