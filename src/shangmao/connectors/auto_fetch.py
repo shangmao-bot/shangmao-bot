@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import importlib.util
 import ipaddress
 import json
 import os
@@ -29,6 +30,7 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import unquote, urlparse
@@ -484,45 +486,31 @@ def _decode_jwt_ids(token: str, *, cid_hint: str = "", uid_hint: str = "") -> tu
     return cid, uid
 
 
+@lru_cache(maxsize=1)
+def _load_shared_token_parser() -> Callable[[str], dict[str, str]]:
+    """Load the single shared multi-format token parser from `fetchers/_shared/token_parser.py`."""
+    fetchers_root = find_repo_fetchers_root()
+    mod_path = fetchers_root / "_shared" / "token_parser.py"
+    spec = importlib.util.spec_from_file_location("_smb_shared_token_parser", mod_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"无法加载共享令牌解析模块: {mod_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    parser_fn = module.parse_zhoupu_token_input
+    return parser_fn
+
+
 def parse_token_stdin_payload(raw_text: str) -> dict[str, str]:
-    """解析 `--token-stdin` 传入的令牌载荷（支持 JSON / Cookie 串 / Bearer / 原始 JWT）。"""
-    text = (raw_text or "").strip()
-    if not text:
+    """解析 `--token-stdin` 传入的令牌载荷（支持 cURL / PowerShell / fetch / Cookie / JWT）。"""
+    parsed = _load_shared_token_parser()(raw_text)
+    if not parsed:
         return {}
-    if text.startswith("{"):
-        parsed = json.loads(text)
-        if not isinstance(parsed, dict):
-            raise ValueError("--token-stdin JSON 必须为对象格式")
-        return {
-            "token": _normalize_jwt_token(
-                str(parsed.get("jwt") or parsed.get("token") or parsed.get("authorization") or "")
-            ),
-            "cid": str(parsed.get("cid") or "").strip(),
-            "uid": str(parsed.get("uid") or "").strip(),
-            "host": str(parsed.get("host") or "").strip(),
-        }
-
-    if "authorization=" in text.lower() or (";" in text and "=" in text):
-        auth = ""
-        cid = ""
-        uid = ""
-        for part in text.split(";"):
-            seg = part.strip()
-            if "=" not in seg:
-                continue
-            k, v = seg.split("=", 1)
-            kl = k.strip().lower()
-            if kl == "authorization" and v.strip():
-                auth = _normalize_jwt_token(v)
-            elif kl in {"cid", "saascid"} and v.strip():
-                cid = v.strip().strip('"').strip("'")
-            elif kl in {"uid", "userid"} and v.strip():
-                uid = v.strip().strip('"').strip("'")
-        if auth:
-            return {"token": auth, "cid": cid, "uid": uid, "host": ""}
-
-    cleaned = re.sub(r"(?i)^authorization\s*:\s*", "", text).strip()
-    return {"token": _normalize_jwt_token(cleaned), "cid": "", "uid": "", "host": ""}
+    return {
+        "token": str(parsed.get("token") or parsed.get("jwt") or ""),
+        "cid": str(parsed.get("cid") or ""),
+        "uid": str(parsed.get("uid") or ""),
+        "host": str(parsed.get("host") or ""),
+    }
 
 
 def find_repo_fetchers_root(start: Path | None = None) -> Path:
@@ -862,6 +850,8 @@ def login_fetcher(
             "ok": False,
             "system_id": spec.system_id,
             "captcha_detected": bool(parsed.get("captcha_detected")),
+            "error_code": str(parsed.get("error_code") or ""),
+            "fallback_hint": str(parsed.get("fallback_hint") or ""),
             "message": err_msg,
         }
 
@@ -1239,6 +1229,14 @@ def run_auto_fetch(
                     repo_root=repo_root,
                 )
                 if not login_res.get("ok"):
+                    err_code = str(login_res.get("error_code") or "").strip()
+                    fallback_hint = str(login_res.get("fallback_hint") or "").strip()
+                    raw_msg = str(login_res.get("message") or "登录态捕获失败")
+                    if err_code and err_code not in raw_msg:
+                        raw_msg = f"[{err_code}] {raw_msg}"
+                    warns: list[str] = []
+                    if fallback_hint:
+                        warns.append(f"建议降级动作({err_code or 'LOGIN_FAILED'}): {fallback_hint}")
                     return AutoFetchResult(
                         ok=False,
                         system_id=spec.system_id,
@@ -1247,9 +1245,8 @@ def run_auto_fetch(
                         out_dir=str(target_dir),
                         dry_run=dry_run,
                         stage="login",
-                        message=_redact_text(
-                            str(login_res.get("message") or "登录态捕获失败"), creds
-                        ),
+                        warnings=warns,
+                        message=_redact_text(raw_msg, creds),
                     )
                 cfg_path_for_run = sess_path
         elif spec.auth_kind == "local_package" and not creds.package_path:

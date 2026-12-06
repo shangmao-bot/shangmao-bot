@@ -17,7 +17,7 @@
 | **公共参数注入** | POST：JSON body 自动补 `"cid"`、`"uid"`<br>GET：QueryString 携带 `cid`、`uid` | 见 [`import_data.py`](import_data.py) `ZhoupuClient.request_json()`。 |
 | **标准分页参数** | `current`、`pageNum`（从 `1` 开始）<br>`size`、`pageSize`（默认 `200`，内置防服务端页长钳制） | 不同微服务（`toliman` / `saas/pro` / `redcoast`）识别的页码字段名不统一，同时传 4 个键最稳妥；`fetch_paged()` 保持请求 `pageSize` 恒定防偏移重叠，并自动校准服务端限流页长。 |
 | **响应记录提取** | 依次查找 `data` / `obj` / `result`：<br>若为 `list` 直接返回；若为 `dict` 依次取 `records` / `rows` / `list` / `items` | 总数依次取 `total` / `totalCount` / `totalNum` / `totalRecords` / `totalElements` / `count`。**严禁把 `"size"` 当成总条数！** |
-| **合规获取令牌（严禁无痕）** | ① **首选免 F12**：`uv run smb fetch run zhoupu --tenant default --days 30 --manual`（已禁用无痕 `private_mode=False`，独立目录运行系统原生 `WKWebView` / `WebView2`，登完+拖滑块当场自动拿牌抓数）<br>② **兜底外部原生浏览器**：仅当桌面窗遇风控时再用电脑原生正常浏览器（`--open-system-browser` / `Start-Process` / `open`）亲登后复制 `authorization` 经 `Get-Clipboard` / `pbpaste \| uv run smb fetch run zhoupu --tenant default --days 30 --token-stdin` 导入 | **严禁使用无痕/隐私模式、WorkBuddy 等 AI 内置浏览器或 Playwright 过滑块（必失败），也严禁自动扫描用户浏览器 Cookie 库**；令牌仅原子 `0600` 写入 `$SHANGMAO_HOME/token_cache/zhoupu_session.json`。 |
+| **合规获取令牌（严禁无痕）** | ① **首选免 F12**：`uv run smb fetch run zhoupu --tenant default --days 30 --manual`（已禁用无痕 `private_mode=False` + Win32 无 COM 激活 + 20 秒白屏/IE 内核自检熔断，登完+拖滑块当场自动拿牌抓数）<br>② **二级熔断（只触发一次）**：一旦报 `WEBVIEW_BLANK_SCREEN` / `WEBVIEW_MSHTML_FALLBACK` 或桌面窗受阻，立即用电脑原生正常浏览器（`--open-system-browser` / `Start-Process` / `open`）亲登后复制 **`Copy as cURL (cmd/bash)`** / **`Copy as PowerShell`** / **`copy(document.cookie)`** / `authorization` 任一种格式经 `Get-Clipboard` / `pbpaste \| uv run smb fetch run zhoupu --tenant default --days 30 --token-stdin` 导入 | **严禁使用无痕/隐私模式、WorkBuddy 等 AI 内置浏览器或 Playwright 过滑块（必失败），也严禁自动扫描用户浏览器 Cookie 库**；令牌仅原子 `0600` 写入 `$SHANGMAO_HOME/token_cache/zhoupu_session.json`。 |
 
 ---
 
@@ -265,7 +265,7 @@
 | 9 | 资金流水里多出一条巨额期初行导致回款虚高 | `list-account-in-out-detail` 首行带 `billType: "INIT"` 账户期初标记 | 显式跳过 `billType == "INIT"` 与作废单；`std_payments` 仅记 `traderType == "STORE"` 且 `income > 0` |
 | 10 | 调 `/toliman/stock/adjust/report/summary` 传 `dimList: ["bill", "goods"]` 报 500 | 该接口不支持 `bill` 维度 | 固定传 `dimList: ["goods", "warehouse"]`，按周跳空后逐日拉取 |
 | 11 | 一次查 30～90 天销售明细深分页报 503/500 或 `PSQLException` | 大单量经销商超过 7 天即触发后端深分页超时 | 销售明细与资金明细默认按 **7 天切段**，叠加 429/5xx 指数退避重试 |
-| 12 | Playwright 或无痕/InPrivate/AI 内置浏览器打开舟谱登录页拖滑块反复提示「验证失败」 | 阿里云滑动验证识别无痕环境高风险/WebDriver 自动化特征 | **严禁使用无痕模式或 AI 内置浏览器！** 首选已禁用无痕的系统原生 `--manual`（`private_mode=False`，登完自动取牌无需 F12）；若个别电脑仍拦截再切原生 Edge/Chrome/Safari 正常窗口 + `--token-stdin` |
+| 12 | Playwright 或无痕/InPrivate/AI 内置浏览器过滑块失败，或 Windows WebView2 白屏挂死 | 阿里云滑动验证拦截无痕/自动化特征；个别 Windows 机器缺乏 WebView2 运行时或窗口白屏导致卡死 | **严禁使用无痕模式或 AI 内置浏览器，也绝不连续弹窗！** `--manual` 已内置 20 秒白屏与 IE (`mshtml`) 内核自动关窗熔断；一旦失败立刻改用电脑原生 Edge/Chrome/Safari 正常窗口 + `--token-stdin`（已支持 `Copy as cURL (cmd/bash)` 等全部 7 种格式）或 `smb connectors` 导表 |
 
 ---
 

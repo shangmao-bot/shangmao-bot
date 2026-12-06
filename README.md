@@ -45,18 +45,18 @@ SMB_DEMO_MODE=1 SMB_LINK_SECRET=demo-local-only-secret-0123456789 uv run smb ser
 
 ---
 
-## 核心能力全景（v1.6.2 开源正式版）
+## 核心能力全景（v1.6.3 开源正式版）
 
-- **全平台免 Docker + 免 F12 非无痕原生浏览器过滑块（v1.6.0～v1.6.2）**：
+- **全平台免 Docker + 免 F12 非无痕弹窗（20 秒白屏熔断）+ `Copy as cURL` 全格式导入（v1.6.0～v1.6.3）**：
   - **免 Docker 便携原生 PostgreSQL 16（v1.6.0）**：无需安装或启动 Docker Desktop，无需管理员/WSL2；新增 `uv run smb db start` / `stop` / `status`，首次运行自动从阿里云 Maven 下载并校验固定 SHA-256（Windows x64 仅约 22.5 MB），100% 保留 `FORCE ROW LEVEL SECURITY` 硬隔离与全部迁移；
-  - **免 F12 非无痕原生桌面窗首选 + 原生浏览器兜底（v1.6.1～v1.6.2）**：禁用 Windows WebView2 默认无痕模式（`private_mode=False`），首选 `--manual` 登完自动取牌拉数（0 次 F12）；若个别风控环境受阻再切 `--open-system-browser` + `--token-stdin` 兜底，严禁 AI 内置浏览器/无痕模式过滑块。
+  - **防白屏挂死熔断 + 全格式令牌导入（v1.6.1～v1.6.3）**：禁用 Windows WebView2 无痕模式（`private_mode=False`）并改用纯 Win32 无 COM 激活；内置 IE (`mshtml`) 内核秒熔断与 **20 秒白屏自检自动关窗**（`WEBVIEW_BLANK_SCREEN`），绝不白屏挂死 10 分钟；一旦桌面窗白屏或遇风控，立即切原生 Edge/Chrome/Safari 正常窗口 + `--token-stdin`（支持 `Copy as cURL (cmd/bash)`、`Copy as PowerShell`、`Copy as fetch`、`copy(document.cookie)`、`authorization:`、裸 JWT、JSON 全部 7 种格式）或 `smb connectors` 免登录导表，严禁 AI 内置浏览器/无痕模式过滑块。
 
 - **Windows 11 中文环境开箱修复与零外传安全加固（v1.5.1）**：修复中文 Windows（CP936/GBK）下 `alembic.ini` 注释解码崩溃、`home.html` 首页 `/` 500 报错、`preflight.ps1` 磁盘空间检测误报及 `smb doctor` 演示租户误标问题；同步合入 `0030` 知识库双向脱敏回流默认零外传闸门、MCP 零外发硬锁及 `cloud_base_url` SSRF/HTTPS 防护。
 
 - **五岗位角色本体 + 公司经营判断知识库 + 三本体自运转工作台（NEW）**：老板/财务/运营/仓配/业务员五大岗位均配备独立权责本体、跨岗交接协议与统一出口把关门；`/v2` 新增三张确认卡（L1 主数据与员工别名体检、老板特例白名单、门店归属偏差核对），全部治理写入走「先只读干跑预演影响面 → 防篡改令牌确认 → 成对撤销」闭环，并支持双时间轴防穿越复盘。
 - **66 万行大账套 175 倍提速与平滑升级桥接（NEW）**：PostgreSQL 业务员 RLS 全面升级为 SETOF 辅助函数 Hash/Index Semi Join（66 万行账套业务员参谋概览 154s → <1s），只读 HTTP 路由内置 10s 保护超时防拖垮；老版本（`v1.4.0`/`v1.4.1`）升级前运行 `uv run python scripts/reconcile_alembic_public_v14.py --apply` 即可无缝桥接后执行 `uv run smb db upgrade`。
 
-- **内置 10 套 ERP 只读抓取器与 `smb fetch` 一键拉数入库（NEW · 成熟度分级公开）**：开箱内置 **5 家一键就绪**（舟谱云管家 `zhoupu`、拉卡拉云掌柜 `lakala`、中科 B2B `zhongke-b2b`、助航 ERP `zhuhang`、管家婆 A8 内网包 `guanjiapo-a8`）、**3 家首次抓会话后自动拉**（益分销 `yifenxiao`、用友 T+ `yonyou-tplus`、用友好业财 `yongyou-haoyecai`）及 **2 家实验性抓取器**（勤策 SFA `qince`、来肯蜂翅 `laiken-fengchi`，详见 [fetchers/README.md](fetchers/README.md)）。支持**零对话密码模式**（`--manual` 弹出本机空白浏览器由老板亲手登录，或本地终端无回显输入）与**老板授权极速托管模式**（经 `--creds-stdin` 管道传入，明文密码绝不进命令行/历史/日志、绝不落盘）——首次自动换取只读令牌（如舟谱约 14 天 JWT，遇滑块弹窗手拖即过）→ 全量拉取三表 → 1 分钱守恒无损转译并幂等写入本地 PostgreSQL 数据库 → 直接点亮经营看板！
+- **内置 10 套 ERP 只读抓取器与 `smb fetch` 一键拉数入库（NEW · 成熟度分级公开）**：开箱内置 **5 家一键就绪**（舟谱云管家 `zhoupu`、拉卡拉云掌柜 `lakala`、中科 B2B `zhongke-b2b`、助航 ERP `zhuhang`、管家婆 A8 内网包 `guanjiapo-a8`）、**3 家首次抓会话后自动拉**（益分销 `yifenxiao`、用友 T+ `yonyou-tplus`、用友好业财 `yongyou-haoyecai`）及 **2 家实验性抓取器**（勤策 SFA `qince`、来肯蜂翅 `laiken-fengchi`，详见 [fetchers/README.md](fetchers/README.md)）。全程**零聊天密码**：带滑块系统通过非无痕原生桌面窗 `--manual` 或日常浏览器 + `--token-stdin` 由老板亲自登录完成，无滑块直连系统由本机终端无回显输入，明文密码绝不进对话记录、命令行/历史或日志——首次自动换取只读令牌（如舟谱约 14 天 JWT）→ 全量拉取三表 → 1 分钱守恒无损转译并幂等写入本地 PostgreSQL 数据库 → 在电脑原生浏览器直接点亮经营看板！
 
 - **内置「啄客AI 参谋鸟」网页确定性对话机器人（PC / 手机 `/m` / `/v2` 全端接入）**：点击右下角或顶栏参谋鸟图标即可直接对话查数，支持 13 类快消经营意图（全貌速览、高危预警、营收归因、三因子毛利瀑布、今日要办、畅滞销与沉默店、临期死货、应收费用、资金安全带、团队人效、仓配履约、周度趋势与接入指南），100% 底层确定性 SQL 直算、附可点中文电子原单与三层岗位硬隔离（可选脱敏大模型润色 + Verifier 2.0 逐数字分句复核，零毛利/零成本/零用户原话外发）；离线单文件演示版同步内置 208 格单源确定性矩阵，支持演示岗位全屏同步隔离与预警处置实时联动。
 

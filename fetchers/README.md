@@ -1,17 +1,15 @@
 # 啄客AI · 内置 10 套 ERP 只读抓取器套件（`fetchers/`）
 
-本目录随「啄客AI（v1.6.2）」开源代码仓一并发布，包含 **10 个商贸行业常见 ERP / 财务 / B2B / SFA 系统的本机自助只读抓取器**，并按实测成熟度公开分级。
+本目录随「啄客AI（v1.6.3）」开源代码仓一并发布，包含 **10 个商贸行业常见 ERP / 财务 / B2B / SFA 系统的本机自助只读抓取器**，并按实测成熟度公开分级。
 
 > **AI 助手与开发者必读手册（遇到新 ERP 或扩展缺失板块先看这两份！）**
 > - 📘 **[《ERP 只读数据拉取、8 表标准契约与 AI 自主适配完全手册》](../docs/erp-fetch-playbook.md)**：汇总本目录 **10 套真实快消/财务系统的 6 大抓数范式**（直连 REST/RSA、强风控原生 WebView + 跨 iframe、传统 ASP.NET/XML、用友/畅捷通两段式会话重放、Excel 导出桥接、管家婆内网离线包）、**给低等级模型的 4 问快速分流决策树与 8 条保命红线**，以及 **8 张标准 CSV 字段字典与驾驶舱解锁映射**。
 > - 📗 **[《舟谱云管家（Zhoupu ERP）只读接口路径、参数、字段与避坑手册》](zhoupu/API_SPEC.md)**：完整记录舟谱 11 个已验证只读接口的路径、请求模板、字段映射与 12 条实测踩坑速查。
 
-> **安全与合规边界（诚实透明告知经销商老板）**
+> **安全与合规边界（100% 零对话密码 · 诚实透明告知经销商老板）**
 > 1. **严格只读（Read-Only Guard）**：所有抓取器内置只读请求守卫（`_shared/readonly_guard.py`），拒绝 `PUT/PATCH/DELETE` 与常见写操作路径关键词，仅拉取企业自身已授权账号下的销售明细、实时库存、门店与商品档案，绝不修改生产 ERP。
-> 2. **零落盘、零命令行参数、零 shell 历史**：明文密码绝不写入仓库、配置、日志或 `--password` 命令行参数；落盘到 `$SHANGMAO_HOME/token_cache/` 的仅是原子 `0600` 权限的只读会话令牌。
-> 3. **两条透明授权轨道**：
->    - **零对话密码模式（最高安全推荐 · 硬纪律：严禁无痕或 AI 内置浏览器）**：① **首选免 F12**：运行 `uv run smb fetch run zhoupu --tenant default --days 30 --manual` 弹出系统原生**非无痕**桌面登录窗（已默认 `private_mode=False` + 独立 `storage_path`），老板亲登+拖滑块后**当场自动提取 14 天令牌并拉数入库**；② **兜底外置原生浏览器**：仅当桌面窗遇风控时才运行 `--open-system-browser`（或 `Start-Process` / `open`）唤起电脑原生默认正常浏览器并经 `Get-Clipboard` / `pbpaste` + `--token-stdin` 导入（严禁自动扫描浏览器 Cookie 库）；③ 或在本地终端直接运行 `uv run smb fetch run <系统> --tenant default`（无回显交互输入，不进 `~/.zsh_history`）。
->    - **老板授权极速托管模式**：若老板为省事主动将账号密码发给云端 AI 助手，须知晓聊天窗口发出的信息会经过该 AI 平台的会话记录（建议优先使用只读子账号，或在首次抓完 14 天令牌后修改密码）；AI 在本机执行时应通过 `--creds-stdin` 管道传入，绝不将密码拼进命令文本或日志。
+> 2. **零对话密码、零落盘、零命令行参数、零 shell 历史**：**绝不要求或接收在聊天框输入明文密码**；明文密码绝不写入仓库、配置、日志或 `--password` 命令行参数；落盘到 `$SHANGMAO_HOME/token_cache/` 的仅是原子 `0600` 权限的只读会话令牌。
+> 3. **单次止损熔断链（硬纪律：严禁无痕或 AI 内置浏览器）**：① **首选免 F12**：运行 `uv run smb fetch run zhoupu --tenant default --days 30 --manual` 弹出系统原生**非无痕**桌面登录窗（已默认 `private_mode=False` + 独立 `storage_path` + Win32 无 COM 激活 + 20 秒白屏/IE 内核自检熔断），老板亲登+拖滑块后**当场自动提取 14 天令牌并拉数入库**；② **二级熔断（只触发一次，绝不连弹）**：一旦返回 `WEBVIEW_BLANK_SCREEN` / `WEBVIEW_MSHTML_FALLBACK` 或老板反馈白屏/滑块未过，立刻运行 `--open-system-browser`（或 `Start-Process` / `open`）唤起电脑原生默认正常浏览器并经 `Get-Clipboard` / `pbpaste | uv run smb fetch run zhoupu --tenant default --days 30 --token-stdin` 导入（支持 `Copy as cURL (cmd/bash)`、`Copy as PowerShell`、`Copy as fetch`、`copy(document.cookie)`、`authorization:`、裸 JWT、JSON 全部 7 种格式，严禁扫描浏览器 Cookie 库）；③ 无滑块直连系统则在本地终端运行 `uv run smb fetch run <系统> --tenant default`（无回显交互输入，不进 `~/.zsh_history`），或走 `smb connectors` 免登录导表。
 > 4. **不绕过验证码、严禁无痕**：遇滑块、图形或短信验证码时**绝不弹窗无痕模式或 AI 内置浏览器**，必须由经办人在电脑原生正常浏览器或非无痕原生窗口手动完成验证。
 
 ## 成熟度分级一览（5 家一键就绪 + 3 家首次抓会话 + 2 家实验性）

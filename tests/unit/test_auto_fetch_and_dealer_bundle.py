@@ -780,6 +780,186 @@ def test_login_grab_jwt_non_incognito_default_and_native_browser_discipline() ->
         assert "原生" in txt, rel
 
 
+def test_token_stdin_multi_format_curl_powershell_fetch_and_fail_closed(tmp_path: Path) -> None:
+    """--token-stdin 共享解析器覆盖 cURL/PowerShell/fetch/请求头等 7 种格式且严守 Fail-Closed。"""
+    from shangmao.connectors.auto_fetch import (
+        AutoFetchCredentials,
+        login_fetcher,
+        parse_token_stdin_payload,
+        token_config_path,
+    )
+
+    mod = _load_module("login_grab_jwt", REPO_ROOT / "fetchers" / "zhoupu" / "login_grab_jwt.py")
+    valid_jwt = _make_test_jwt({"cid": "778899", "uid": "42", "exp": 2_000_000_000})
+    expired_jwt = _make_test_jwt({"cid": "778899", "exp": 1_000_000_000})
+
+    curl_bash = (
+        "curl 'https://portal.zhoupudata.com/toliman/report/sales/detail' \\\n"
+        "  -H 'accept: application/json' \\\n"
+        f"  -H 'authorization: Bearer {valid_jwt}' \\\n"
+        f"  -b 'cid=778899; authorization=Bearer%20{valid_jwt}'"
+    )
+    curl_cmd = (
+        'curl ^"https://portal.zhoupudata.com/toliman/report/sales/detail^" ^\n'
+        '  -H ^"accept: application/json^" ^\n'
+        f'  -H ^"authorization: Bearer {valid_jwt}^" ^\n'
+        f'  -H ^"cookie: cid=778899; authorization=Bearer%20{valid_jwt}^"'
+    )
+    ps_snippet = (
+        '$session = New-Object Microsoft.PowerShell.Commands.WebRequestSession\n'
+        '$session.Cookies.Add((New-Object System.Net.Cookie("authorization", '
+        f'"Bearer%20{valid_jwt}", "/", "portal.zhoupudata.com")))\n'
+        'Invoke-WebRequest -UseBasicParsing -Uri "https://portal.zhoupudata.com/api/x" '
+        f'-Headers @{{"authorization"="Bearer {valid_jwt}"}}'
+    )
+    fetch_snippet = (
+        'fetch("https://portal.zhoupudata.com/toliman/report/sales/detail", {\n'
+        '  "headers": {\n'
+        f'    "authorization": "Bearer {valid_jwt}",\n'
+        '    "content-type": "application/json"\n'
+        "  }\n"
+        "});"
+    )
+    raw_headers = (
+        "Host: portal.zhoupudata.com\n"
+        f"Authorization: Bearer {valid_jwt}\n"
+        "Cookie: cid=778899; uid=42"
+    )
+    doc_cookie = f"foo=bar; cid=778899; authorization=Bearer%20{valid_jwt}"
+
+    for sample in (curl_bash, curl_cmd, ps_snippet, fetch_snippet, raw_headers, doc_cookie):
+        p1 = parse_token_stdin_payload(sample)
+        p2 = mod.parse_token_input(sample)
+        assert p1["token"] == valid_jwt
+        assert p2["jwt"] == valid_jwt
+        assert p1["host"] in ("", "https://portal.zhoupudata.com")
+
+    # cURL 中若不含 authorization，必须返回空 token 而不误吞整段命令
+    no_auth_curl = "curl 'https://portal.zhoupudata.com/saas/tologin' -H 'accept: text/html'"
+    assert parse_token_stdin_payload(no_auth_curl)["token"] == ""
+    assert mod.parse_token_input(no_auth_curl)["jwt"] == ""
+
+    # Copy as cURL (cmd) 传入已过期 JWT 时仍严格 Fail-Closed 拒绝落盘
+    expired_curl_cmd = (
+        'curl ^"https://portal.zhoupudata.com/toliman/x^" ^\n'
+        f'  -H ^"authorization: Bearer {expired_jwt}^"'
+    )
+    parsed_exp = parse_token_stdin_payload(expired_curl_cmd)
+    assert parsed_exp["token"] == expired_jwt
+    res_exp = login_fetcher(
+        "zhoupu",
+        home_dir=tmp_path,
+        creds=AutoFetchCredentials(token=parsed_exp["token"], host=parsed_exp["host"]),
+    )
+    assert res_exp["ok"] is False
+    assert "过期" in res_exp["message"]
+    assert not token_config_path(tmp_path, "zhoupu").exists()
+
+
+def test_login_grab_jwt_webview_mshtml_and_blank_screen_fail_fast(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """pywebview 退化 mshtml 或白屏超阈值时自动销毁窗口并立刻返回 error_code/fallback_hint。"""
+    import types
+
+    mod = _load_module("login_grab_jwt", REPO_ROOT / "fetchers" / "zhoupu" / "login_grab_jwt.py")
+
+    def _run_fake_webview(
+        *, renderer: str, loaded: bool, body_len: int, nodes: int
+    ) -> dict[str, Any]:
+        destroyed = {"count": 0}
+        start_calls: list[dict[str, Any]] = []
+
+        class _Event:
+            def __init__(self) -> None:
+                self.cbs: list[Any] = []
+
+            def __iadd__(self, cb: Any) -> "_Event":
+                self.cbs.append(cb)
+                return self
+
+            def fire(self) -> None:
+                for cb in self.cbs:
+                    cb()
+
+        class _FakeWin:
+            def __init__(self) -> None:
+                self.events = types.SimpleNamespace(loaded=_Event(), closed=_Event())
+
+            def get_cookies(self) -> list[Any]:
+                return []
+
+            def evaluate_js(self, script: str) -> Any:
+                if "readyState" in script:
+                    return json.dumps({"rs": "complete", "len": body_len, "nodes": nodes})
+                return ""
+
+            def load_url(self, _url: str) -> None:
+                pass
+
+            def clear_cookies(self) -> None:
+                pass
+
+            def destroy(self) -> None:
+                destroyed["count"] += 1
+
+        fake_win = _FakeWin()
+        fake_webview: Any = types.ModuleType("webview")
+        fake_webview.renderer = renderer
+
+        def _create_window(*_args: Any, **_kwargs: Any) -> _FakeWin:
+            return fake_win
+
+        def _start(
+            func: Any,
+            args: tuple[Any, ...] = (),
+            *,
+            gui: str = "",
+            private_mode: bool = False,
+            storage_path: str = "",
+        ) -> None:
+            start_calls.append(
+                {
+                    "gui": gui,
+                    "private_mode": private_mode,
+                    "storage_path": storage_path,
+                }
+            )
+            if loaded:
+                fake_win.events.loaded.fire()
+            func(*args)
+
+        fake_webview.create_window = _create_window
+        fake_webview.start = _start
+        monkeypatch.setitem(sys.modules, "webview", fake_webview)
+        monkeypatch.setattr(mod.sys, "platform", "win32")
+
+        res = mod._login_via_native_webview(
+            "",
+            "",
+            "https://portal.zhoupudata.com",
+            timeout_sec=30,
+            manual=True,
+            private_mode=False,
+            storage_dir=tmp_path / f"prof_{renderer}",
+            blank_check_sec=0.25,
+        )
+        assert destroyed["count"] >= 1
+        assert start_calls and start_calls[0]["gui"] == "edgechromium"
+        assert start_calls[0]["private_mode"] is False
+        return res
+
+    res_mshtml = _run_fake_webview(renderer="mshtml", loaded=False, body_len=0, nodes=0)
+    assert res_mshtml["ok"] is False
+    assert res_mshtml["error_code"] == "WEBVIEW_MSHTML_FALLBACK"
+    assert res_mshtml["fallback_hint"] == "open_system_browser_or_token_stdin"
+
+    res_blank = _run_fake_webview(renderer="edgechromium", loaded=True, body_len=0, nodes=0)
+    assert res_blank["ok"] is False
+    assert res_blank["error_code"] == "WEBVIEW_BLANK_SCREEN"
+    assert res_blank["fallback_hint"] == "open_system_browser_or_token_stdin"
+
+
 def test_zhoupu_client_retries_transient_503_non_json_response(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

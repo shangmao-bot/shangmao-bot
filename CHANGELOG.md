@@ -1,10 +1,22 @@
 # 更新日志（Changelog）
 
-> **版本编号说明（2026-12-06）**：现行版本语义为 **1.x**（最新 `v1.6.2`，2026-12-06）。
+> **版本编号说明（2026-12-06）**：现行版本语义为 **1.x**（最新 `v1.6.3`，2026-12-06）。
 > 仓库内同时存在 `v2.1.x` 系列 Tag（2026-12-01～12-02），那是**旧编号体系遗留**，不是"比 1.5.1 更新"。
 > 按版本排序请用日期：`git for-each-ref --sort=-creatordate refs/tags`。
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 约定记录「啄客AI」（原经销商AI参谋 / 商贸Bot）公开版的重要变更。
+
+## [1.6.3] - 2026-12-06（WebView2 白屏 20 秒自动关窗熔断 + `Copy as cURL` 全格式解析 + WorkBuddy 能力边界重写）
+
+- **解决 Windows `pywebview` 静默白屏挂死 10 分钟与沙箱 COM 拦截问题（`fetchers/zhoupu/login_grab_jwt.py` + `src/shangmao/connectors/auto_fetch.py`）**：
+  - Windows 端优先显式指定 `gui="edgechromium"`，并使用纯 Win32 `FindWindowW` + `SetForegroundWindow`（零 COM 实例化），规避安全策略对 COM 置顶的拦截；
+  - 新增 IE (`mshtml`) 内核秒级熔断（`WEBVIEW_MSHTML_FALLBACK`）与 **20 秒白屏自检自动关窗**（`WEBVIEW_BLANK_SCREEN`），只要登录页未加载或 DOM 为空立刻销毁空白窗并输出 `fallback_hint`，绝不干等 10 分钟；
+  - `login_fetcher` / `run_auto_fetch` 完整透传 `error_code` 与 `fallback_hint`，方便 AI 助手一键止损切降级路径。
+- **升级 `--token-stdin` 共享解析器（`fetchers/_shared/token_parser.py`），全面支持 `Copy as cURL` 7 种复制格式**：
+  - 统一支持 JSON 对象、`Copy as cURL (bash)`、`Copy as cURL (cmd)`（还原 Windows `^"` / `^` 续行转义）、`Copy as PowerShell`、`Copy as fetch`、原始多行 HTTP 头、`document.cookie` 与裸 JWT，并保持过期/缺 `exp` 严格 Fail-Closed 拦截。
+- **修复 `SECURITY.md` 版本口径打架并重写 AI 部署指南（照顾 WorkBuddy 等 AI 助手真实边界）**：
+  - 将 `SECURITY.md` 当前主线修正为 `1.6.x`（消除与 `2.1.x` 旧编号冲突）；
+  - 重写 `啄客AI_项目说明与AI自动部署指南.md`、`AGENTS.md`、`CLAUDE.md`、`START_HERE.md`、`README.md`、`fetchers/README.md`、`fetchers/zhoupu/API_SPEC.md`、`docs/erp-fetch-playbook.md`：彻底去除聊天框收明文密码与模糊“自主破局”话术，升级为 **100% 零聊天密码 + 6 条防卡死边界铁律（禁 `wsl.exe`/Docker、禁 COM 置顶、禁用内置预览面板开 `/setup`/`/cockpit`、单次弹窗白屏立即熔断切原生浏览器 + `Copy as cURL` 或导表）+ 确定性 5 步状态机**。
 
 ## [1.6.2] - 2026-12-06（免 F12 非无痕原生弹窗设回第一首选 + 国内镜像全同步）
 

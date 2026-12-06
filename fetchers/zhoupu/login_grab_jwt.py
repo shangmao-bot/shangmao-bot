@@ -47,21 +47,14 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from readonly_guard import redact_secrets, validate_http_url, write_secure_json
+from token_parser import normalize_jwt_token, parse_zhoupu_token_input
 
 DEFAULT_HOST = "https://portal.zhoupudata.com"
 ALLOWED_ZHOUPU_HOSTS = ("zhoupudata.com",)
 
 
 def normalize_jwt(token: str) -> str:
-    raw = (token or "").strip()
-    if not raw:
-        return ""
-    if "%" in raw:
-        raw = unquote(raw).strip()
-    raw = raw.strip().strip('"').strip("'").strip()
-    if raw.lower().startswith("bearer "):
-        raw = raw[7:].strip()
-    return raw
+    return normalize_jwt_token(token)
 
 
 def _sanitize_url(url: str) -> str:
@@ -162,46 +155,16 @@ def infer_exp_iso(token: str) -> str:
 
 
 def parse_token_input(raw_text: str) -> dict[str, str]:
-    """解析 stdin 传入的令牌载荷（支持 JSON / Cookie 串 / Bearer JWT / 原始 JWT）。"""
-    text = (raw_text or "").strip()
-    if not text:
+    """解析 stdin 传入的令牌载荷（支持 JSON / Copy as cURL / PowerShell / fetch / 请求头 / Cookie 串 / 裸 JWT）。"""
+    parsed = parse_zhoupu_token_input(raw_text)
+    if not parsed:
         return {}
-    if text.startswith("{"):
-        data = json.loads(text)
-        if not isinstance(data, dict):
-            raise ValueError("令牌 JSON 必须为对象格式")
-        return {
-            "jwt": normalize_jwt(
-                str(data.get("jwt") or data.get("token") or data.get("authorization") or "")
-            ),
-            "cid": str(data.get("cid") or "").strip(),
-            "uid": str(data.get("uid") or "").strip(),
-            "host": str(data.get("host") or "").strip(),
-        }
-
-    # 支持 Cookie 字符串（如 authorization=Bearer%20eyJ...; cid=12345）
-    if "authorization=" in text.lower() or (";" in text and "=" in text):
-        auth = ""
-        cid = ""
-        uid = ""
-        for part in text.split(";"):
-            seg = part.strip()
-            if "=" not in seg:
-                continue
-            k, v = seg.split("=", 1)
-            kl = k.strip().lower()
-            if kl == "authorization" and v.strip():
-                auth = normalize_jwt(v)
-            elif kl in {"cid", "saascid"} and v.strip():
-                cid = v.strip().strip('"').strip("'")
-            elif kl in {"uid", "userid"} and v.strip():
-                uid = v.strip().strip('"').strip("'")
-        if auth:
-            return {"jwt": auth, "cid": cid, "uid": uid, "host": ""}
-
-    # 支持直接粘贴 Authorization: Bearer eyJ... 或裸 JWT
-    cleaned = re.sub(r"(?i)^authorization\s*:\s*", "", text).strip()
-    return {"jwt": normalize_jwt(cleaned), "cid": "", "uid": "", "host": ""}
+    return {
+        "jwt": str(parsed.get("jwt") or parsed.get("token") or ""),
+        "cid": str(parsed.get("cid") or ""),
+        "uid": str(parsed.get("uid") or ""),
+        "host": str(parsed.get("host") or ""),
+    }
 
 
 def _extract_auth_from_cookie_objects(cookie_objs: Any) -> tuple[str, str]:
@@ -287,6 +250,7 @@ def _login_via_native_webview(
     manual: bool = False,
     private_mode: bool = False,
     storage_dir: Path | None = None,
+    blank_check_sec: float = 20.0,
 ) -> dict[str, Any]:
     """使用系统原生桌面 WebView（macOS WKWebView / Windows Edge WebView2）完成登录。
 
@@ -294,16 +258,20 @@ def _login_via_native_webview(
     - 使用操作系统原生桌面 WebView 供真人亲自登录，不注入自动化控制、不改写浏览器指纹；
     - 真人手动完成滑块/短信或扫码验证；
     - 默认 `private_mode=False`（独立非无痕 storage_path）：Windows Edge WebView2 在 InPrivate 无痕下
-      极易被阿里云滑块判定高风险拦截，故禁用默认无痕，并仍通过 `initial_auth_norm` 快照与事后清理防范串号。
+      极易被阿里云滑块判定高风险拦截，故禁用默认无痕，并仍通过 `initial_auth_norm` 快照与事后清理防范串号；
+    - 内置 Windows 零 COM 置顶、IE (`mshtml`) 内核熔断及 20 秒白屏自检快退，绝不死等 10 分钟。
     """
     import webview  # type: ignore[import-not-found]
 
+    window_title = "啄客AI · 舟谱云管家登录（本地只读授权）"
     result: dict[str, Any] = {
         "ok": False,
         "url": "",
         "authorization": "",
         "cid": "",
         "message": "",
+        "error_code": "",
+        "fallback_hint": "",
         "captcha_detected": False,
     }
     login_url = f"{host.rstrip('/')}/saas/tologin"
@@ -322,6 +290,46 @@ def _login_via_native_webview(
             )
         except Exception:
             pass
+
+    def _activate_windows_window(title: str) -> None:
+        # 纯 Win32 FindWindowW + SetForegroundWindow，零 COM 实例化（避开沙箱禁止 COM 策略）
+        if sys.platform != "win32":
+            return
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+            hwnd = user32.FindWindowW(None, title)
+            if hwnd:
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                user32.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+
+    def _safe_destroy(win: Any) -> None:
+        try:
+            win.destroy()
+        except Exception:
+            pass
+
+    def _is_page_rendered(win: Any) -> bool:
+        try:
+            raw = win.evaluate_js(
+                """(() => {
+                    const rs = document.readyState || '';
+                    const txt = (document.body && document.body.innerText ? document.body.innerText : '').trim();
+                    const nodes = document.querySelectorAll('input, button, canvas, iframe, img, svg').length;
+                    return JSON.stringify({rs, len: txt.length, nodes});
+                })()"""
+            )
+            if not raw:
+                return False
+            info = json.loads(raw) if isinstance(raw, str) else raw
+            if not isinstance(info, dict):
+                return False
+            return int(info.get("len", 0)) > 0 or int(info.get("nodes", 0)) > 0
+        except Exception:
+            return False
 
     def _safe_clear_cookies(win: Any) -> None:
         # 仅在 macOS Cocoa 主线程安全的 clear_cookies 上清理残留；Windows Edge WebView2 非 UI 线程避免直接调 COM。
@@ -408,22 +416,44 @@ def _login_via_native_webview(
             time.sleep(0.6)
 
     def _poll_login(win: Any) -> None:
-        loaded_event.wait(timeout=15.0)
+        start_ts = time.time()
+        blank_limit = max(0.2, float(blank_check_sec))
+        renderer = str(getattr(webview, "renderer", "") or "unknown")
+        print(
+            f"[舟谱登录] STATUS: renderer={renderer} private_mode={bool(private_mode)}",
+            file=sys.stderr,
+            flush=True,
+        )
+        if sys.platform == "win32" and renderer.lower() == "mshtml":
+            result["error_code"] = "WEBVIEW_MSHTML_FALLBACK"
+            result["fallback_hint"] = "open_system_browser_or_token_stdin"
+            result["message"] = (
+                "本机未检测到 Edge WebView2 运行时（窗口退化为 IE mshtml 内核），已自动关闭窗口；"
+                "请改用原生 Edge/Chrome 正常窗口（--open-system-browser + --token-stdin）或导表入库。"
+            )
+            _safe_destroy(win)
+            return
+
+        loaded_event.wait(timeout=min(15.0, blank_limit))
         _activate_macos_window()
-        # 先检查是否存在残留 authorization（避免清掉当前登录页刚下发的 CSRF/滑块会话 Cookie）；
-        # 仅当确实残留旧令牌时才清仓并重新加载登录页。
-        initial_auth, _ = _safe_read_cookies(win)
-        initial_auth_norm = normalize_jwt(initial_auth)
-        if initial_auth_norm:
-            _safe_clear_cookies(win)
-            try:
-                loaded_event.clear()
-                win.load_url(login_url)
-                loaded_event.wait(timeout=15.0)
-            except Exception:
-                pass
-            recheck_auth, _ = _safe_read_cookies(win)
-            initial_auth_norm = normalize_jwt(recheck_auth)
+        _activate_windows_window(window_title)
+
+        initial_auth_norm = ""
+        if loaded_event.is_set():
+            # 先检查是否存在残留 authorization（避免清掉当前登录页刚下发的 CSRF/滑块会话 Cookie）；
+            # 仅当确实残留旧令牌时才清仓并重新加载登录页。
+            initial_auth, _ = _safe_read_cookies(win)
+            initial_auth_norm = normalize_jwt(initial_auth)
+            if initial_auth_norm:
+                _safe_clear_cookies(win)
+                try:
+                    loaded_event.clear()
+                    win.load_url(login_url)
+                    loaded_event.wait(timeout=min(15.0, blank_limit))
+                except Exception:
+                    pass
+                recheck_auth, _ = _safe_read_cookies(win)
+                initial_auth_norm = normalize_jwt(recheck_auth)
 
         if manual:
             print(
@@ -443,6 +473,7 @@ def _login_via_native_webview(
 
         deadline = time.time() + timeout_sec
         prompted_captcha = False
+        page_ready_reported = False
         try:
             while time.time() < deadline and not closed_event.is_set():
                 auth, cid = _safe_read_cookies(win)
@@ -461,11 +492,29 @@ def _login_via_native_webview(
                     except Exception:
                         result["url"] = _sanitize_url(login_url)
                     _safe_clear_cookies(win)
-                    try:
-                        win.destroy()
-                    except Exception:
-                        pass
+                    _safe_destroy(win)
                     return
+
+                if not page_ready_reported:
+                    if loaded_event.is_set() and _is_page_rendered(win):
+                        page_ready_reported = True
+                        print("[舟谱登录] STATUS: page_ready=true", file=sys.stderr, flush=True)
+                    elif time.time() - start_ts >= blank_limit:
+                        sec_txt = (
+                            str(int(blank_limit))
+                            if blank_limit >= 1
+                            else str(round(blank_limit, 1))
+                        )
+                        result["error_code"] = "WEBVIEW_BLANK_SCREEN"
+                        result["fallback_hint"] = "open_system_browser_or_token_stdin"
+                        result["message"] = (
+                            f"系统原生桌面登录窗（WebView2）超过 {sec_txt} 秒仍白屏无内容"
+                            f"（loaded={loaded_event.is_set()}, renderer={renderer}），"
+                            "已自动关闭空白窗口不再等待；请立即改用原生 Edge/Chrome 正常窗口"
+                            "（--open-system-browser + --token-stdin）或导表入库。"
+                        )
+                        _safe_destroy(win)
+                        return
 
                 if not manual:
                     try:
@@ -485,41 +534,44 @@ def _login_via_native_webview(
                         k in body
                         for k in ("密码错误", "账号不存在", "账号或密码错误", "手机号格式")
                     ):
+                        result["error_code"] = "INVALID_CREDENTIALS"
                         result["message"] = " ".join(body.split())[:200]
                         _safe_clear_cookies(win)
-                        try:
-                            win.destroy()
-                        except Exception:
-                            pass
+                        _safe_destroy(win)
                         return
 
-                time.sleep(1.0)
+                sleep_sec = (
+                    min(1.0, max(0.05, blank_limit / 4.0))
+                    if not page_ready_reported
+                    else 1.0
+                )
+                time.sleep(sleep_sec)
 
             if closed_event.is_set():
+                result["error_code"] = "WINDOW_CLOSED"
+                result["fallback_hint"] = "open_system_browser_or_token_stdin"
                 result["message"] = (
                     "登录窗口已被关闭且未捕获到 authorization 令牌；"
-                    "可重新运行 --manual 登录，或在常用浏览器登录后使用 --token-stdin 导入 14 天令牌"
+                    "可在常用浏览器登录后使用 --token-stdin 导入 14 天令牌或切换导表入库"
                 )
             else:
+                result["error_code"] = "LOGIN_TIMEOUT"
+                result["fallback_hint"] = "open_system_browser_or_token_stdin"
                 result["message"] = (
                     "等待舟谱登录超时（未捕获到 authorization cookie）；"
                     "也可在常用浏览器登录舟谱后使用 `smb fetch login zhoupu --token-stdin` 导入令牌"
                 )
                 _safe_clear_cookies(win)
-                try:
-                    win.destroy()
-                except Exception:
-                    pass
+                _safe_destroy(win)
         except Exception as exc:
             if not result.get("ok"):
+                result["error_code"] = "WEBVIEW_EXCEPTION"
+                result["fallback_hint"] = "open_system_browser_or_token_stdin"
                 result["message"] = f"原生登录窗异常：{type(exc).__name__}: {exc}"
-            try:
-                win.destroy()
-            except Exception:
-                pass
+            _safe_destroy(win)
 
     win = webview.create_window(
-        "啄客AI · 舟谱云管家登录（本地只读授权）",
+        window_title,
         url=login_url,
         width=1080,
         height=740,
@@ -531,11 +583,13 @@ def _login_via_native_webview(
         raise RuntimeError("无法创建系统原生登录窗口（pywebview 返回空窗口）")
     win.events.loaded += lambda: loaded_event.set()
     win.events.closed += lambda: closed_event.set()
+    start_params = inspect.signature(webview.start).parameters
     start_kwargs: dict[str, Any] = {"private_mode": bool(private_mode)}
-    if not private_mode:
+    if sys.platform == "win32" and "gui" in start_params:
+        start_kwargs["gui"] = "edgechromium"
+    if not private_mode and "storage_path" in start_params:
         resolved_storage = _resolve_webview_storage_dir(storage_dir)
-        if "storage_path" in inspect.signature(webview.start).parameters:
-            start_kwargs["storage_path"] = str(resolved_storage)
+        start_kwargs["storage_path"] = str(resolved_storage)
     webview.start(_poll_login, (win,), **start_kwargs)
     return result
 
@@ -741,6 +795,8 @@ def _bootstrap_via_uv(
         cmd.append("--headless")
     else:
         cmd.append("--headed")
+    if getattr(args, "private_webview", False):
+        cmd.append("--private-webview")
 
     env = os.environ.copy()
     env["SMB_WEBVIEW_BOOTSTRAPPED" if package == "pywebview" else "SMB_PW_BOOTSTRAPPED"] = "1"
@@ -852,6 +908,7 @@ def login_and_grab_jwt(
     engine: str = "auto",
     private_mode: bool = False,
     storage_dir: Path | None = None,
+    blank_check_sec: float = 20.0,
 ) -> dict[str, Any]:
     """兼容入口：按平台与参数分发系统原生 WebView 或 Playwright 登录。"""
     if _prefer_native_webview(engine, headed=headed, manual=manual):
@@ -863,6 +920,7 @@ def login_and_grab_jwt(
             manual=manual,
             private_mode=private_mode,
             storage_dir=storage_dir,
+            blank_check_sec=blank_check_sec,
         )
     return _login_via_python_playwright(phone, password, host, headed, timeout_sec, manual=manual)
 
@@ -936,6 +994,8 @@ def main(argv: list[str] | None = None) -> int:
         "uid": "",
         "expires_at": "",
         "captcha_detected": False,
+        "error_code": "",
+        "fallback_hint": "",
         "message": "",
     }
     password_for_redact = ""
@@ -1105,6 +1165,8 @@ def main(argv: list[str] | None = None) -> int:
 
         result["captcha_detected"] = bool(login_res.get("captcha_detected"))
         if not login_res.get("ok"):
+            result["error_code"] = str(login_res.get("error_code") or "")
+            result["fallback_hint"] = str(login_res.get("fallback_hint") or "")
             result["message"] = redact_secrets(
                 str(login_res.get("message") or "舟谱登录未完成，请核对手机号/密码或完成滑块验证"),
                 [password_for_redact],

@@ -21,7 +21,7 @@ pytestmark = pytest.mark.unit
 
 def test_version_unified_to_1_3_0() -> None:
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.6.2"
+    assert pyproject["project"]["version"] == "1.6.3"
     assert shangmao.__version__ == pyproject["project"]["version"]
     assert shangmao.BRAND_NAME == "啄客AI"
     assert shangmao.BRAND_SLOGAN == "经销商生意洞察管家"
@@ -57,6 +57,15 @@ def test_open_source_compliance_and_install_files() -> None:
     assert "shangmao-bot/shangmao-bot" in security_txt
     assert "\x7a\x68\x61\x6f\x62\x6f258@gmail.com" in security_txt
     assert "48 小时" in security_txt
+    assert "1.6.x" in security_txt
+    assert "| `2.1.x`" not in security_txt
+
+    guide_txt = (REPO_ROOT / "啄客AI_项目说明与AI自动部署指南.md").read_text(encoding="utf-8")
+    assert "WEBVIEW_BLANK_SCREEN" in guide_txt
+    assert "Copy as cURL" in guide_txt
+    assert "内置预览" in guide_txt
+    assert "COM" in guide_txt
+    assert "轨道 A" not in guide_txt
 
     alembic_txt = (REPO_ROOT / "alembic.ini").read_text(encoding="utf-8")
     assert "path_separator = os" in alembic_txt
