@@ -92,8 +92,9 @@ FETCHER_SPECS: tuple[FetcherSpec, ...] = (
         required_fields=("account", "password"),
         optional_fields=("host", "token", "cid", "uid"),
         notes=(
-            "支持系统原生桌面登录窗（macOS WKWebView / Windows Edge WebView2，不注入自动化控制）"
-            "零对话密码登录（--manual）、自动填表，或由老板主动提供 --token-stdin 导入 14 天 JWT"
+            "必须使用电脑原生非无痕浏览器（Edge/Chrome/Safari 正常窗口 + --token-stdin）"
+            "或非无痕系统原生桌面窗（--manual，macOS WKWebView / Windows Edge WebView2），"
+            "严禁无痕模式/AI 内置浏览器过滑块。"
         ),
     ),
     FetcherSpec(

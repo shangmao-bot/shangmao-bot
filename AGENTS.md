@@ -1,7 +1,7 @@
 <!-- ZHUOKE_AI_PUBLIC_AGENTS_ENTRYPOINT -->
 # 啄客AI（商贸Bot）· 面向用户侧 AI 助手的执行入口（AGENTS.md）
 
-欢迎接手「啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.6.0）」开源仓库。
+欢迎接手「啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.6.1）」开源仓库。
 
 ## 0. 最高准则：指挥官意图（Commander's Intent）
 
@@ -17,7 +17,7 @@
 4. **无论如何自主变通都绝不可逾越的五条安全铁律（硬边界）**：
    1. **只读不写生产 ERP**：绝不调用增删改/审批/过账/作废接口，所有新建或修补的抓取脚本必须强制经过 `readonly_guard.py` 校验；
    2. **数据不出机、凭据零泄露、严禁偷读无关目录或浏览器 Cookie 库**：密码与令牌绝不进命令行参数、`echo` 管道/shell 历史、仓库、Git 历史或日志，只读令牌仅原子 `0600` 落盘；严禁擅自扫描或复用电脑其他目录的旧业务数据，也**严禁自动扫描、读取或导出用户任何浏览器/Profile 的本地 Cookie 或凭据库**（`--token-stdin` 仅接受老板本人主动复制并交出的令牌）；
-   3. **绝不绕过验证码或改写浏览器指纹**：登录由老板在系统原生桌面 WebView 窗口中亲自完成，程序不注入自动化控制、不改写指纹；遇滑块、短信、扫码一律交由真人操作，绝不编写破解验证码或反检测伪装脚本；
+   3. **绝不绕过验证码、严禁无痕或 AI 内置浏览器过滑块**：**绝对禁止弹出无痕/隐私模式（Incognito / InPrivate）、AI 助手内置浏览器（如 WorkBuddy 内置浏览器）或 Playwright 自动化浏览器打开 ERP 登录页！** 无痕和自动化环境会导致阿里云/腾讯滑块反复失败。遇到滑块/短信/扫码，**必须唤起并使用电脑原生的非无痕正常浏览器**（Windows 用系统原生 Microsoft Edge / Google Chrome 正常窗口；macOS 用 Safari / Google Chrome 正常窗口）由真人完成，或使用已禁用无痕模式的系统原生非无痕 WebView，绝不编写破解验证码或反检测伪装脚本；
    4. **算账 100% 确定性、`NULL ≠ 0`**：严禁大模型心算金额与毛利，缺成本/缺退货/缺库存必须如实标「待核」，金额按分守恒；
    5. **五级状态诚实汇报**：干到哪一步就说哪一步（本地已做 → 本地已验证 → 远端已生效 → 客户可交付 → 真实使用已验证），绝不把跑通脚本吹成对账无误或客户可交付。
 
@@ -33,8 +33,8 @@
        - **实验性（2 家，需额外依赖或补录接口，稳定场景建议走 `smb connectors` 导表）**：勤策 SFA（`qince`）、来肯蜂翅（`laiken-fengchi`）。
      - 装完环境后，**立刻主动用大白话询问老板**并诚实告知两条可选方式：
        - **轨道 A（老板授权·极速一键托管）**：老板直接发 ERP 系统名与登录账号密码（用友 T+/助航附系统地址，勤策附企业账号）——须同步提醒老板：聊天窗口输入的密码会经过当前云端 AI 平台会话记录，建议优先使用只读子账号或在首次换完 14 天令牌后改密；拿到后通过 `--creds-stdin` JSON 管道一次性传给 `uv run smb fetch run <系统> --tenant <租户> --days 30 --creds-stdin`（首次建看板建议先拉近 30 天快速点亮，再用 `--days 90` 回补历史；绝不写进 `--password` 参数、shell 历史或日志）；
-       - **轨道 B（零对话密码模式，推荐注重密码不进对话的老板）**：对舟谱直接运行 `uv run smb fetch run zhoupu --tenant <租户> --days 30 --manual` 弹出系统原生桌面登录窗（macOS WKWebView / Windows Edge WebView2，程序不注入自动化控制）由老板亲自输密码或右上角扫码并手动完成验证；也可由老板本人在常用浏览器登录舟谱后主动复制 `authorization` 令牌经 `pbpaste | uv run smb fetch run zhoupu --tenant <租户> --days 30 --token-stdin` 导入（严禁 AI 扫描浏览器 Cookie 库）；或请老板在本地终端运行 `uv run smb fetch run <系统> --tenant <租户> --days 30` 隐藏无回显输入，AI 全程不接触明文密码（点亮看板后再按需 `--days 90` 回补）。
-     - 登录换令牌（老板在原生桌面 WebView 登录完成后，程序仅读取本次会话产生的约 **14 天**只读 JWT 并原子写入 `0600` 令牌缓存；遇滑块/短信/扫码验证时弹窗交由老板本人手动完成，程序绝不绕过验证码，也不中止流程无故逼老板手工导表）；
+       - **轨道 B（零对话密码模式，推荐注重密码不进对话的老板 · 硬纪律：必须用电脑原生正常浏览器，严禁无痕）**：用系统命令唤起**电脑原生默认非无痕正常浏览器**（Windows PowerShell：`Start-Process "https://portal.zhoupudata.com/saas/tologin"`；macOS：`open "https://portal.zhoupudata.com/saas/tologin"`；或运行 `uv run python fetchers/zhoupu/login_grab_jwt.py --out $SHANGMAO_HOME/token_cache/zhoupu_session.json --open-system-browser`——**严禁打开无痕/InPrivate 窗，也严禁让 WorkBuddy 等 AI 内置浏览器弹登录页**），老板亲手登录并拖过滑块后复制 `authorization` 经 `Get-Clipboard | uv run smb fetch run zhoupu --tenant <租户> --days 30 --token-stdin`（Windows）或 `pbpaste | ...`（macOS）导入（严禁 AI 扫描浏览器 Cookie 库）；次选运行 `uv run smb fetch run zhoupu --tenant <租户> --days 30 --manual`（已关闭无痕模式 `private_mode=False`，独立目录运行系统原生非无痕 WebView2/WKWebView），若滑块仍失败**严禁改用无痕窗或 Playwright**，立即切回原生正常浏览器 + `--token-stdin`；或在本地终端无回显输入 `uv run smb fetch run <系统> --tenant <租户> --days 30`。
+     - 登录换令牌（老板在电脑原生正常浏览器或非无痕原生桌面窗登录完成后，程序仅读取本次会话产生的约 **14 天**只读 JWT 并原子写入 `0600` 令牌缓存；遇滑块/短信/扫码验证时始终由老板在电脑原生非无痕浏览器里手动完成，程序绝不绕过验证码，也不中止流程无故逼老板手工导表）；
      - 自动翻页拉取销售明细、实时库存、门店与商品档案 → 自动无损转译（1 分钱守恒 + 缺成本/缺退货/缺库存严格标待核）并幂等入库本地 PostgreSQL → 立刻展示已拉取覆盖日期、单数、SKU 数、待核项与本机看板入口（`http://127.0.0.1:<端口>/cockpit` 或 `/setup`）。
      - 若老板偏好离线导表或系统暂不在清单中，也支持 `smb connectors` 导表导入。
 - 接入 WorkBuddy / Claude / Cursor 只读查数 MCP 时，阅读 [docs/workbuddy-mcp-guide.md](docs/workbuddy-mcp-guide.md)。

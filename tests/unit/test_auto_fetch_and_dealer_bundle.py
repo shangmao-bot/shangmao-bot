@@ -744,6 +744,42 @@ def test_login_grab_jwt_native_helpers_and_token_stdin_cli(tmp_path: Path) -> No
     assert saved["zhoupu"]["jwt"] == valid_jwt
 
 
+def test_login_grab_jwt_non_incognito_default_and_native_browser_discipline() -> None:
+    """严禁默认启用无痕浏览导致滑块失败，并校验全部 AI 入口手册写入原生浏览器纪律。"""
+    import inspect
+
+    mod = _load_module("login_grab_jwt", REPO_ROOT / "fetchers" / "zhoupu" / "login_grab_jwt.py")
+    sig_native = inspect.signature(mod._login_via_native_webview)
+    sig_entry = inspect.signature(mod.login_and_grab_jwt)
+    assert sig_native.parameters["private_mode"].default is False
+    assert sig_entry.parameters["private_mode"].default is False
+
+    help_proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "fetchers" / "zhoupu" / "login_grab_jwt.py"),
+            "--help",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert help_proc.returncode == 0
+    assert "--open-system-browser" in help_proc.stdout
+
+    for rel in (
+        "docs/public-agents.md",
+        "docs/public-claude.md",
+        "啄客AI_项目说明与AI自动部署指南.md",
+        "START_HERE.md",
+        "fetchers/zhoupu/API_SPEC.md",
+        "docs/erp-fetch-playbook.md",
+    ):
+        txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "无痕" in txt, rel
+        assert "原生" in txt, rel
+
+
 def test_zhoupu_client_retries_transient_503_non_json_response(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

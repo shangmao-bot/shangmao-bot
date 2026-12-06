@@ -1,7 +1,7 @@
-# 啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.6.0 开源正式版）
+# 啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.6.1 开源正式版）
 
 > **一份文档，两位读者；Windows 与苹果 Mac 电脑通用**：
-> - **给经销商老板 / 经办人**：花 2 分钟看完「第一部分」。想先看效果，直接双击 GitHub Release 下载包里的 **`打开看演示_啄客AI_v1.6.0.html`**（或 `zhuoke-ai-v1.6.0-offline-demo.html`，不联网、不装软件、不需要任何 IP 地址；若仅克隆了源码仓库，可让 AI 跑一行命令现场生成）；想接自己公司 ERP 真正用起来，**只需把仓库地址交给你的 AI 助手，告诉它你用的 ERP 系统，按你偏好选择“弹窗自己输密码”或“发账号密码极速托管”，它就能免 Docker 全自动装好并把数据拉进本地看板**。
+> - **给经销商老板 / 经办人**：花 2 分钟看完「第一部分」。想先看效果，直接双击 GitHub Release 下载包里的 **`打开看演示_啄客AI_v1.6.1.html`**（或 `zhuoke-ai-v1.6.1-offline-demo.html`，不联网、不装软件、不需要任何 IP 地址；若仅克隆了源码仓库，可让 AI 跑一行命令现场生成）；想接自己公司 ERP 真正用起来，**只需把仓库地址交给你的 AI 助手，告诉它你用的 ERP 系统，按你偏好选择“电脑原生正常浏览器亲手登录”或“发账号密码极速托管”，它就能免 Docker 全自动装好并把数据拉进本地看板**。
 > - **给 AI 助手（WorkBuddy / DeepSeek / Cursor / Claude Code / Codex / Antigravity 等）**：请**先读「第二部分 · 0. 最高准则：指挥官意图」**再执行后续步骤——明确最终要把老板真实 ERP 数据安全拉进本地库并点亮真实看板；优先调用 `smb` 现成能力，遇到手册未穷举的现场状况时，在严守五条安全铁律（并遵循 6 条工程规范）的前提下**自主评估与破局实现**，只在必须真人操作（输密码/过滑块/扫码/确认口径）时请老板出手。
 
 ---
@@ -12,7 +12,7 @@
 
 | 你现在想干什么 | 怎么做（Windows 和苹果 Mac 电脑都一样） | 需要装软件或看懂技术吗？ |
 |---|---|---|
-| **① 先看效果、体验全部看板与预警** | 直接打开国内高速镜像站 **[https://xinjingxiao.com/zhuoke/](https://xinjingxiao.com/zhuoke/)** 点「在线打开演示」，或双击下载包里的 **`打开看演示_啄客AI_v1.6.0.html`**，用浏览器直接打开就能点！ | **完全不用！** 离线单文件，不依赖任何人电脑的 IP，零真实公司名，内置「啄客AI 参谋鸟」对话机器人、UI 2.0 浅/深双主题、10 大视角 + 5 类预警雷达 + 电子小票全可交互体验。 |
+| **① 先看效果、体验全部看板与预警** | 直接打开国内高速镜像站 **[https://xinjingxiao.com/zhuoke/](https://xinjingxiao.com/zhuoke/)** 点「在线打开演示」，或双击下载包里的 **`打开看演示_啄客AI_v1.6.1.html`**，用浏览器直接打开就能点！ | **完全不用！** 离线单文件，不依赖任何人电脑的 IP，零真实公司名，内置「啄客AI 参谋鸟」对话机器人、UI 2.0 浅/深双主题、10 大视角 + 5 类预警雷达 + 电子小票全可交互体验。 |
 | **② 接入自己公司的 ERP 真正用起来** | 把仓库地址或本文件夹交给你的 AI 助手，告诉它你用的 ERP（内置 10 套只读抓取器：舟谱/拉卡拉/中科 B2B/助航/管家婆 A8 一键就绪；益分销/用友 T+/好业财首次抓会话；勤策/来肯蜂翅实验性或走导表）即可（国内打不开 GitHub 时 AI 会自动走官方国内镜像站 `https://xinjingxiao.com/zhuoke/` 下载）。 | **不用懂代码、不用装 Docker Desktop、不用管理员权限、也不用一张张手导表！** AI 会自动内置拉起便携本地 PostgreSQL 16 数据库（Windows 仅约 22.5 MB）并调用内置只读抓取器一键自动拉取（支持弹本机登录窗亲手输密码，或授权 AI 托管换 14 天令牌；遇滑块随手一滑即可），拉完立刻在本地浏览器看真实经营看板。 |
 
 > **大白话提醒关于 `http://127.0.0.1:8000`**：装好后 AI 给你的 `127.0.0.1` 网址是**只运行在你自己这台电脑里的专属地址**——别人从外面打不开它，这正是为什么你的进价、毛利和客户名单 100% 不会外泄！如果想让同公司同事或手机扫码看，让 AI 帮你开局域网或手机扫码模式即可。
@@ -71,7 +71,7 @@
 4. **无论如何自主变通都绝不可逾越的五条安全铁律（Hard Boundaries）**：
    1. **只读不写生产 ERP**：绝不调用增删改/审批/过账/作废接口，新建或修补脚本必须经过 `readonly_guard.py` 校验；
    2. **数据不出机、凭据零泄露、严禁偷读无关目录或浏览器 Cookie 库**：密码与令牌绝不进命令行参数、`echo` 历史、仓库或日志，只读令牌原子 `0600` 落盘；严禁擅自扫描复用无关旧业务目录，也严禁自动扫描/提取用户任何浏览器或 Profile 的 Cookie 库（`--token-stdin` 仅接受老板本人主动复制交出的令牌）；
-   3. **绝不绕过验证码或改写浏览器指纹**：登录由老板在系统原生桌面 WebView 窗口亲自完成，程序不注入自动化控制、不改写指纹；滑块/短信/扫码一律由真人完成；
+   3. **绝不绕过验证码、严禁无痕或 AI 内置浏览器过滑块**：**绝对禁止弹出无痕/隐私浏览器（Incognito / InPrivate）、AI 助手内置浏览器（如 WorkBuddy 内置浏览器）或 Playwright 自动化浏览器让老板过滑块！** 遇到需要网页登录/滑块/扫码的 ERP，**必须唤起并使用电脑原生的非无痕正常浏览器**（Windows 原生 Edge / Chrome 正常窗口；macOS 原生 Safari / Chrome 正常窗口）或已禁用无痕模式的系统原生非无痕 WebView，由真人完成验证，绝不编写破解验证码或反检测伪装脚本；
    4. **算账 100% 确定性、`NULL ≠ 0`**：严禁大模型心算金额与毛利，缺成本/缺退货/缺库存一律老实标「待核」，金额按分守恒；
    5. **五级状态诚实汇报**：做到哪一步就说哪一步，绝不把本地装好或拉数成功吹成“客户可交付 / 对账无误”。
 
@@ -87,8 +87,8 @@
    - **严禁将任何密码写入代码仓库、Git 提交、命令行 `--password` 参数、shell 历史（`~/.zsh_history`）、日志文件或故障反馈单**。
    - **接入老板 ERP 时提供两条透明轨道，绝不欺瞒也绝不推诿**：
      - **轨道 A（老板知情授权·极速一键托管）**：若老板希望省事，直接把 ERP 系统与账号密码发给 AI，须先诚实告知“聊天窗口发出的密码会经过当前云端 AI 平台会话记录，建议优先用只读子账号或在抓完 14 天令牌后改密”；AI 拿到后**必须经 `--creds-stdin` JSON 管道一次性传入 `uv run smb fetch run`**（严禁在命令行中写 `SMB_ERP_PASSWORD="明文"` 留下 shell 历史），换取原子 `0600` 只读令牌后立刻丢弃明文密码。
-     - **轨道 B（零对话密码模式，最高安全推荐）**：对舟谱直接运行 `uv run smb fetch run zhoupu --tenant <租户> --days 30 --manual` 弹出系统原生桌面登录窗（macOS WKWebView / Windows Edge WebView2，程序不注入自动化控制）由老板亲自输密码或扫码并手动完成验证（首次先拉近 30 天快速点亮看板，再按需 `--days 90` 回补历史）；也可由老板本人在常用浏览器登录后主动复制令牌运行 `pbpaste | uv run smb fetch run zhoupu --tenant <租户> --days 30 --token-stdin` 导入（严禁 AI 扫描浏览器 Cookie 库）；或引导老板在本地终端运行 `uv run smb fetch run <系统> --tenant <租户> --days 30` 触发无回显交互输入，AI 全程不接触明文密码。
-   - 遇到滑块/短信验证码时**绝不自动绕过**：`smb fetch` 会自动弹出本机可见浏览器窗口并保持等待，AI 应清晰提示老板在弹窗内手动滑过，完成后程序自动接续拉数入库。
+     - **轨道 B（零对话密码模式，最高安全推荐 · 硬纪律：必须用电脑原生正常浏览器，严禁无痕）**：**严禁让 WorkBuddy 等 AI 弹无痕或内置浏览器登录**（阿里云滑块必失败）！必须使用电脑原生非无痕浏览器：① **首选最稳**：唤起电脑默认正常浏览器打开登录页（Windows PowerShell：`Start-Process "https://portal.zhoupudata.com/saas/tologin"`；macOS：`open "https://portal.zhoupudata.com/saas/tologin"`），老板亲登并手拖滑块后复制 `authorization` 经 `Get-Clipboard | uv run smb fetch run zhoupu --tenant <租户> --days 30 --token-stdin`（Windows）或 `pbpaste | uv run smb fetch run zhoupu --tenant <租户> --days 30 --token-stdin`（macOS）导入（严禁 AI 扫描浏览器 Cookie 库）；② **备选**：运行 `uv run smb fetch run zhoupu --tenant <租户> --days 30 --manual`（已关闭无痕模式 `private_mode=False`）；③ 或引导老板在本地终端运行 `uv run smb fetch run <系统> --tenant <租户> --days 30` 触发无回显交互输入，AI 全程不接触明文密码。
+   - **遇滑块/短信验证码的硬纪律（禁止无痕）**：遇到滑块/短信验证码时**绝不自动绕过，也绝不用无痕/AI 内置浏览器重试**！必须确保用的是**电脑原生正常浏览器**（若滑块提示失败立即切回 `Start-Process`/`open` 原生正常浏览器 + `--token-stdin`），再提示老板手动拖过滑块后程序自动继续。
    - 首次初始化本机工作台老板账号可引导老板在部署本机浏览器打开 `http://127.0.0.1:<端口>/setup` 完成（仅放行本机回环连接防局域网抢注）。
 3. **生产零接触（`NO_PROD_WRITE`）**：严禁直连生产 ERP 写库；只消费只读导出表或受控只读连接器。
 4. **数字确定性（`NO_LLM_MATH`）**：严禁由大模型心算金额、毛利、退货率或库存估值；全部通过 `smb` CLI / 本地 API / MCP 只读工具查询，缺证严格保留“待核”（`NULL ≠ 0`）。
@@ -220,7 +220,7 @@
    uv run smb fetch list
    ```
    - **一键就绪（5 家）**：
-     - **`zhoupu`（舟谱云管家 / 舟谱 ERP）**：支持 `--manual` 原生桌面窗（macOS WKWebView / Windows WebView2）亲登或 `--token-stdin` 导入 14 天 JWT，**11 个只读接口**一键拉齐 8 张标准表（销售与销退、实时库存+批次效期+可售量、门店、应收快照、资金回款、财务确认采购、支出费用、盘盈盘亏调整；完整路径与字段见 [`fetchers/zhoupu/API_SPEC.md`](fetchers/zhoupu/API_SPEC.md)）；
+     - **`zhoupu`（舟谱云管家 / 舟谱 ERP）**：支持电脑原生正常浏览器亲登后 `--token-stdin` 导入 14 天 JWT（最稳防滑块拦截）或非无痕 `--manual` 原生桌面窗（已关闭无痕 `private_mode=False`），**11 个只读接口**一键拉齐 8 张标准表（销售与销退、实时库存+批次效期+可售量、门店、应收快照、资金回款、财务确认采购、支出费用、盘盈盘亏调整；完整路径与字段见 [`fetchers/zhoupu/API_SPEC.md`](fetchers/zhoupu/API_SPEC.md)）；
      - **`lakala`（拉卡拉云掌柜）**：账号 + 密码，纯标准库 RSA 直连换令牌拉订单/库存/客户/汇总；
      - **`zhongke-b2b`（中科 B2B / zksr）**：账号 + 密码，纯标准库直连换 12h 令牌全量拉取；
      - **`zhuhang`（助航 ERP）**：系统地址 + 账号 + 密码，纯标准库 XML 接口拉毛利明细/库存/客户；
@@ -235,9 +235,16 @@
    用一句大白话问老板并提供双轨选择：**“请问您用的是上面哪家 ERP？您可以二选一：① 发一句「弹窗自己输」，我直接在您电脑上弹开登录窗由您亲手输密码（密码不进聊天记录，最稳妥）；② 或直接把系统账号密码发给我一键托管拉数（提醒：聊天窗口消息会经过当前 AI 平台会话记录，建议用只读子账号或在抓完 14 天令牌后改密）！”**
 
 2. **按老板所选轨道一键自动拉取并入库**（严禁把明文密码拼进 shell 历史或命令行 `--password` 参数）：
-   - **推荐方式 1：零对话密码模式（以舟谱为例，AI 直接运行弹空白浏览器窗，或请老板在本机终端无回显输入）**：
+   - **推荐方式 1：零对话密码模式（硬纪律：必须使用电脑原生非无痕浏览器，严禁无痕或 AI 内置浏览器）**：
      ```sh
-     # 弹出本机可见浏览器由老板亲自输入手机号、密码并完成滑块验证，AI 全程不碰密码：
+     # 最稳（推荐）：唤起电脑原生默认 Edge/Chrome/Safari 正常窗口由老板亲登 + 过滑块，再用 --token-stdin 导入：
+     #   Windows PowerShell: Start-Process "https://portal.zhoupudata.com/saas/tologin"
+     #   macOS:              open "https://portal.zhoupudata.com/saas/tologin"
+     # 登录后复制 authorization 令牌，再管道传入：
+     #   Windows: Get-Clipboard | uv run smb fetch run zhoupu --tenant default --days 90 --token-stdin
+     #   macOS:   pbpaste       | uv run smb fetch run zhoupu --tenant default --days 90 --token-stdin
+
+     # 备选：弹出系统原生非无痕桌面登录窗（已禁用无痕模式 private_mode=False）：
      uv run smb fetch run zhoupu --tenant default --days 90 --manual
 
      # 或由老板在本地终端交互无回显输入（自动 getpass，绝不进 ~/.zsh_history）：
@@ -258,7 +265,7 @@
        Remove-Variable plain, sec -ErrorAction SilentlyContinue
        ```
      （若需系统地址或勤策企业账号，在 JSON 中追加 `"host"` / `"erp_tenant"`；管家婆 A8 使用 `uv run smb fetch run guanjiapo-a8 --tenant default --package-path "<数据包路径>"`。）
-   - **遇滑块/短信验证码的顺畅配合**：舟谱等系统在首次登录时若触发滑块或短信验证，`smb fetch run` 会自动弹出本机可见浏览器窗口并等待最多 240 秒；请立即提醒老板：“**舟谱弹出了安全验证窗口，麻烦您随手把滑块拖过去，拖完不用管，我这边会自动把最近 90 天数据全拉下来并导入看板！**”
+   - **遇滑块/短信验证码的硬纪律与顺畅配合（禁止无痕与 AI 内置浏览器）**：**严禁弹出无痕浏览器、Playwright 或 WorkBuddy 等 AI 内置浏览器窗口！** 请使用**电脑原生非无痕正常浏览器**（Windows Edge/Chrome 正常窗口 / macOS Safari/Chrome 正常窗口）配合 `--token-stdin` 或非无痕 `--manual` 原生窗口（已禁用无痕模式并等待最多 240 秒），打开后提醒老板：“**已经用电脑原生的正常浏览器打开登录页，麻烦您随手把滑块拖过去，拖完不用管，我这边会自动把最近数据全拉下来并导入看板！**”
    - **后续日常刷新（免重输密码）**：舟谱约 14 天有效期内直接跑 `uv run smb fetch run zhoupu --tenant default --days 90` 即可自动复用原子 `0600` 令牌缓存秒拉并幂等增量入库（重复数据零翻倍）！
 
 3. **离线手工导表兜底（仅当老板主动选择导表，或所用 ERP 暂不在 10 家内置清单中时使用）**：
@@ -339,7 +346,7 @@
 4. **提交至官方维护仓库 `shangmao-bot/shangmao-bot`**：
    - **方式 A（本机已安装并登录 `gh` CLI）**：经用户确认后执行：
      ```sh
-     gh issue create --repo shangmao-bot/shangmao-bot --label "bug,ai-auto-feedback" --title "[v1.6.0 自动反馈] <一句话概括程序报错或待适配ERP表头>" --body-file ./.tmp_feedback/feedback.md
+     gh issue create --repo shangmao-bot/shangmao-bot --label "bug,ai-auto-feedback" --title "[v1.6.1 自动反馈] <一句话概括程序报错或待适配ERP表头>" --body-file ./.tmp_feedback/feedback.md
      ```
      成功后清理 `./.tmp_feedback` 并把 Issue 链接发给用户。
    - **方式 B（本机未登录 `gh`）**：在当前工作文件夹保存 `待提交开发者故障单_已脱敏.md`（清理临时目录），同时给出一键打开的新建 Issue 链接 `https://github.com/shangmao-bot/shangmao-bot/issues/new?labels=bug`，请用户粘贴提交。

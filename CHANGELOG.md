@@ -1,10 +1,17 @@
 # 更新日志（Changelog）
 
-> **版本编号说明（2026-12-06）**：现行版本语义为 **1.x**（最新 `v1.6.0`，2026-12-06）。
+> **版本编号说明（2026-12-06）**：现行版本语义为 **1.x**（最新 `v1.6.1`，2026-12-06）。
 > 仓库内同时存在 `v2.1.x` 系列 Tag（2026-12-01～12-02），那是**旧编号体系遗留**，不是"比 1.5.1 更新"。
 > 按版本排序请用日期：`git for-each-ref --sort=-creatordate refs/tags`。
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 约定记录「啄客AI」（原经销商AI参谋 / 商贸Bot）公开版的重要变更。
+
+## [1.6.1] - 2026-12-06（强制电脑原生非无痕浏览器过滑块硬纪律 + 禁用 WebView2 默认无痕）
+
+- **修复 Windows WebView2 默认开启 InPrivate 无痕模式导致阿里云滑块验证失败**：
+  - `fetchers/zhoupu/login_grab_jwt.py` 将 `_login_via_native_webview` / `login_and_grab_jwt` 默认改为 `private_mode=False` 并使用独立非无痕 `storage_path` 目录（含 Windows 中文用户目录自动退避至 `C:\Users\Public\.shangmao-webview\<hash>`），彻底规避 InPrivate 无痕引发的高风险滑块拦截，同时仍用初始 Cookie 快照防串号；
+  - 新增 `--open-system-browser` 参数，通过标准库 `webbrowser` 直接唤起电脑原生默认正常浏览器（Edge / Chrome / Safari）配合 `--token-stdin` 导入令牌；并在 `--engine playwright` 分支打印禁止用于滑块的风险提示；
+  - 全面更新 `docs/public-agents.md`、`docs/public-claude.md`、`啄客AI_项目说明与AI自动部署指南.md`、`START_HERE.md`、`docs/public-readme.md`、`fetchers/README.md`、`fetchers/zhoupu/API_SPEC.md`、`docs/erp-fetch-playbook.md`：写入硬纪律——**严禁 WorkBuddy 等 AI 内置浏览器、Playwright 或无痕窗口弹 ERP 登录页，必须使用电脑原生非无痕正常浏览器**。
 
 ## [1.6.0] - 2026-12-06（全平台免 Docker 便携原生 PostgreSQL 16 · 零管理员权限开箱即跑）
 

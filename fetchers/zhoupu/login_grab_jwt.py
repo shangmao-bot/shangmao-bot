@@ -2,15 +2,16 @@
 """舟谱云管家（portal.zhoupudata.com）本机自助登录抓 14 天 JWT 工具。
 
 安全与体验约定：
-1. 支持三种零落盘授权方式（绝不绕过验证码、绝不伪造浏览器反爬标记）：
-   - 系统原生桌面登录窗（默认，--manual 或 --headed 在 macOS/Windows 下自动启用）：
+1. 支持三种零落盘授权方式（绝不绕过验证码、绝不伪造浏览器反爬标记、默认绝不启用无痕模式）：
+   - 电脑原生默认正常浏览器（推荐最稳，--open-system-browser 唤起系统 Edge/Chrome/Safari 正常窗口）+ --token-stdin：
+     严禁使用 AI 内置浏览器、无痕/隐私模式或 Playwright 过滑块；直接在日常浏览器正常窗口登录并手动拖滑块后，
+     经 stdin 一次性导入 authorization JWT（支持原始 JWT / Bearer / Cookie 串 / JSON）；
+   - 系统原生桌面登录窗（--manual 或 --headed 在 macOS/Windows 下自动启用）：
      调用操作系统原生 WebView（macOS Apple WKWebView / Windows Edge WebView2），
-     程序不注入自动化控制、不改写指纹，由经办人亲自输入账号密码（或右上角扫码）并手动完成滑块/短信验证；
-     以 `private_mode=True` 隔离运行（macOS 捕获后额外尽力清空 WebView Cookie 存储并关闭窗口）；
+     程序不注入自动化控制、不改写指纹，默认 `private_mode=False` 使用独立非无痕目录运行（防止 Windows WebView2 InPrivate 无痕导致阿里云滑块失败），
+     由经办人亲自输入账号密码（或右上角扫码）并手动完成滑块/短信验证；
    - 自动填表模式：账号与密码仅通过 stdin JSON、环境变量或终端无回显输入传入，
-     全程驻内存填表后立即丢弃，绝不进命令行参数（argv）、绝不落盘、绝不打印进异常日志；
-   - 常规浏览器令牌导入（--token-stdin）：在日常 Chrome/Safari/Edge 正常登录后，
-     经 stdin 一次性导入 authorization JWT（支持原始 JWT / Bearer / Cookie 串 / JSON）。
+     全程驻内存填表后立即丢弃，绝不进命令行参数（argv）、绝不落盘、绝不打印进异常日志。
 2. 仅通过原子 0600（O_NOFOLLOW）写入 JWT、企业编号（cid）、用户编号（uid）及过期时间；
    缺失合法过期时间（exp）时严格 Fail-Closed 拒绝落盘。
 3. 遇到滑块/短信验证码时绝不自动绕过：保持可见窗口等待经办人手动完成验证，通过后自动继续。
@@ -28,6 +29,8 @@ if _smb_shared.is_dir() and str(_smb_shared) not in _smb_sys.path:
 import argparse
 import base64
 import getpass
+import hashlib
+import inspect
 import json
 import os
 import re
@@ -36,6 +39,7 @@ import subprocess
 import sys
 import threading
 import time
+import webbrowser
 from datetime import datetime, timezone
 from http.cookies import SimpleCookie
 from pathlib import Path
@@ -253,6 +257,27 @@ def _extract_auth_from_cookie_header(cookie_str: str) -> tuple[str, str]:
     return auth, cid
 
 
+def _resolve_webview_storage_dir(base_dir: Path | None = None) -> Path:
+    """解析非无痕系统 WebView 独立配置目录（Windows 非 ASCII 路径自动退避至 Public）。"""
+    if base_dir is not None:
+        candidate = base_dir.expanduser().resolve()
+    else:
+        env_home = (os.environ.get("SHANGMAO_HOME") or "").strip()
+        root = Path(env_home).expanduser().resolve() if env_home else (Path.home() / ".shangmao")
+        candidate = root / "webview_profile" / "zhoupu"
+    if os.name == "nt" and not str(candidate).isascii():
+        digest = hashlib.sha256(str(candidate).encode("utf-8")).hexdigest()[:12]
+        pub = Path(os.environ.get("PUBLIC", r"C:\Users\Public"))
+        candidate = pub / ".shangmao-webview" / digest
+    candidate.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(candidate, 0o700)
+        except OSError:
+            pass
+    return candidate
+
+
 def _login_via_native_webview(
     phone: str,
     password: str,
@@ -260,14 +285,16 @@ def _login_via_native_webview(
     timeout_sec: int,
     *,
     manual: bool = False,
+    private_mode: bool = False,
+    storage_dir: Path | None = None,
 ) -> dict[str, Any]:
     """使用系统原生桌面 WebView（macOS WKWebView / Windows Edge WebView2）完成登录。
 
     说明：
     - 使用操作系统原生桌面 WebView 供真人亲自登录，不注入自动化控制、不改写浏览器指纹；
     - 真人手动完成滑块/短信或扫码验证；
-    - 全程使用 `private_mode=True`，且在开始轮询前记录并剔除任何初始残留 Cookie，
-      绝不把旧会话误判为新登录成功；macOS 捕获后额外调用主线程安全 `clear_cookies()`。
+    - 默认 `private_mode=False`（独立非无痕 storage_path）：Windows Edge WebView2 在 InPrivate 无痕下
+      极易被阿里云滑块判定高风险拦截，故禁用默认无痕，并仍通过 `initial_auth_norm` 快照与事后清理防范串号。
     """
     import webview  # type: ignore[import-not-found]
 
@@ -297,8 +324,7 @@ def _login_via_native_webview(
             pass
 
     def _safe_clear_cookies(win: Any) -> None:
-        # macOS cocoa.py 的 clear_cookies 已用 AppHelper.callAfter 派发至主线程；
-        # Windows Edge WebView2 在 private_mode=True 下随窗口销毁自动丢弃会话，避免非 UI 线程调 COM。
+        # 仅在 macOS Cocoa 主线程安全的 clear_cookies 上清理残留；Windows Edge WebView2 非 UI 线程避免直接调 COM。
         if sys.platform == "darwin":
             try:
                 win.clear_cookies()
@@ -505,7 +531,12 @@ def _login_via_native_webview(
         raise RuntimeError("无法创建系统原生登录窗口（pywebview 返回空窗口）")
     win.events.loaded += lambda: loaded_event.set()
     win.events.closed += lambda: closed_event.set()
-    webview.start(_poll_login, (win,), private_mode=True)
+    start_kwargs: dict[str, Any] = {"private_mode": bool(private_mode)}
+    if not private_mode:
+        resolved_storage = _resolve_webview_storage_dir(storage_dir)
+        if "storage_path" in inspect.signature(webview.start).parameters:
+            start_kwargs["storage_path"] = str(resolved_storage)
+    webview.start(_poll_login, (win,), **start_kwargs)
     return result
 
 
@@ -518,6 +549,12 @@ def _login_via_python_playwright(
     *,
     manual: bool = False,
 ) -> dict[str, Any]:
+    print(
+        "[舟谱登录] WARN：Playwright / 无痕自动化上下文极易触发阿里云滑块失败；"
+        "遇到滑块请立即改用电脑原生正常浏览器（--open-system-browser + --token-stdin）或默认系统原生窗（--manual）。",
+        file=sys.stderr,
+        flush=True,
+    )
     from playwright.sync_api import sync_playwright  # type: ignore[import-not-found]
 
     result: dict[str, Any] = {
@@ -813,10 +850,20 @@ def login_and_grab_jwt(
     timeout_sec: int = 240,
     manual: bool = False,
     engine: str = "auto",
+    private_mode: bool = False,
+    storage_dir: Path | None = None,
 ) -> dict[str, Any]:
     """兼容入口：按平台与参数分发系统原生 WebView 或 Playwright 登录。"""
     if _prefer_native_webview(engine, headed=headed, manual=manual):
-        return _login_via_native_webview(phone, password, host, timeout_sec, manual=manual)
+        return _login_via_native_webview(
+            phone,
+            password,
+            host,
+            timeout_sec,
+            manual=manual,
+            private_mode=private_mode,
+            storage_dir=storage_dir,
+        )
     return _login_via_python_playwright(phone, password, host, headed, timeout_sec, manual=manual)
 
 
@@ -868,6 +915,16 @@ def main(argv: list[str] | None = None) -> int:
         "--token-stdin",
         action="store_true",
         help="从标准输入导入在常用浏览器登录舟谱后复制的 authorization JWT（支持原始 JWT / Bearer / Cookie 串 / JSON）",
+    )
+    parser.add_argument(
+        "--open-system-browser",
+        action="store_true",
+        help="直接唤起电脑原生默认非无痕浏览器（Edge/Chrome/Safari 正常窗口）打开舟谱登录页，配合 --token-stdin 导入令牌",
+    )
+    parser.add_argument(
+        "--private-webview",
+        action="store_true",
+        help="仅高级排障：强制 pywebview 使用无痕隐私会话（默认禁用，因无痕易导致滑块验证失败）",
     )
     parser.add_argument("--timeout", type=int, default=240, help="等待登录完成超时秒数（默认 240）")
     parser.add_argument("--stdin-json", action="store_true", help="从标准输入读取 JSON 凭据")
@@ -926,6 +983,22 @@ def main(argv: list[str] | None = None) -> int:
         host, account, password = _read_credentials(args)
         password_for_redact = password
         validate_http_url(host, allowed_hosts=ALLOWED_ZHOUPU_HOSTS, allow_http=False)
+        if args.open_system_browser:
+            login_url = f"{host.rstrip('/')}/saas/tologin"
+            opened = webbrowser.open(login_url, new=2)
+            print(
+                "[舟谱登录] 已请求电脑原生默认非无痕浏览器打开："
+                f"{login_url}（opened={opened}）。\n"
+                "请在正常浏览器窗口亲自登录并拖过滑块后，复制 DevTools/Cookie 中的 authorization 令牌，"
+                "再运行：\n"
+                "  Windows: Get-Clipboard | uv run smb fetch run zhoupu --tenant default --days 30 --token-stdin\n"
+                "  macOS:   pbpaste | uv run smb fetch run zhoupu --tenant default --days 30 --token-stdin",
+                file=sys.stderr,
+                flush=True,
+            )
+            result["message"] = "已唤起电脑原生默认正常浏览器，请在登录后通过 --token-stdin 导入 14 天令牌"
+            print("RESULT:" + json.dumps(result, ensure_ascii=False))
+            return 0 if opened else 1
         if not args.manual and (not account or not password):
             raise RuntimeError(
                 "缺少舟谱登录手机号或密码（可通过 --manual 弹出系统原生窗口手输，或用 --token-stdin 导入常规浏览器令牌）"
@@ -964,6 +1037,8 @@ def main(argv: list[str] | None = None) -> int:
                 host,
                 timeout_sec=args.timeout,
                 manual=bool(args.manual),
+                private_mode=bool(args.private_webview),
+                storage_dir=(args.out.parent / "webview_profile" / "zhoupu"),
             )
             login_mode = "local-native-manual" if args.manual else "local-native-auto"
         else:
