@@ -6,8 +6,6 @@ import argparse
 import json
 import os
 import re
-import shutil
-import subprocess
 import sys
 from datetime import date, datetime
 from importlib.metadata import PackageNotFoundError, distribution
@@ -116,17 +114,17 @@ def doctor(config: Path | None = None) -> int:
         finally:
             engine.dispose()
     if not connected:
-        running = (
-            bool(shutil.which("docker"))
-            and subprocess.run(["docker", "info"], capture_output=True, check=False).returncode == 0
+        checks.append(
+            (
+                "PostgreSQL",
+                connected,
+                "uv run smb db start（免 Docker 内置 PostgreSQL 16；"
+                "若改用 Docker 则执行 docker compose up -d --wait）",
+            )
         )
-        checks.append(("Docker 服务", running, "docker desktop start"))
-    checks.extend(
-        [
-            ("PostgreSQL", connected, "docker compose up -d --wait"),
-            ("迁移版本", migrated, "smb db upgrade"),
-        ]
-    )
+    else:
+        checks.append(("PostgreSQL", connected, ""))
+    checks.append(("迁移版本", migrated, "smb db upgrade"))
     if real_loaded:
         checks.append(("业务数据（已接入真实账套）", True, ""))
     elif seeded:
@@ -2840,6 +2838,20 @@ def main() -> int:
             )
         if name == "db":
             db_sub = command.add_subparsers(dest="db_command", required=True)
+            p_ds = db_sub.add_parser("start")
+            p_ds.add_argument(
+                "--pg-port",
+                type=int,
+                default=None,
+                help="数据库端口（默认读取 runtime.env 或 5433）",
+            )
+            p_ds.add_argument("--db-name", default=None, help="数据库名（默认 shangmao）")
+            p_ds.add_argument("--json", action="store_true")
+            p_dst = db_sub.add_parser("stop")
+            p_dst.add_argument("--json", action="store_true")
+            p_dss = db_sub.add_parser("status")
+            p_dss.add_argument("--pg-port", type=int, default=None)
+            p_dss.add_argument("--json", action="store_true")
             p_du = db_sub.add_parser("upgrade")
             p_du.add_argument("--revision", default="head")
             p_dc = db_sub.add_parser("current")
@@ -3576,9 +3588,58 @@ def main() -> int:
         from sqlalchemy import create_engine, text
 
         from shangmao.config import Settings
+        from shangmao.db.embedded_pg import (
+            start_embedded_pg,
+            status_embedded_pg,
+            stop_embedded_pg,
+        )
         from shangmao.db.migrations import get_head_revision, upgrade_database
 
         try:
+            if args.db_command == "start":
+                pg_res = start_embedded_pg(
+                    config_dir=args.config_dir,
+                    pg_port=args.pg_port,
+                    db_name=args.db_name,
+                )
+                if args.json:
+                    print(json.dumps(pg_res.to_public_dict(), ensure_ascii=False, indent=2))
+                else:
+                    state = "已在运行" if pg_res.already_running else "已启动"
+                    vec_note = (
+                        "已启用 pgvector"
+                        if pg_res.vector_available
+                        else "标准 PG16 模式（无 pgvector，向量列自动降级为 TEXT）"
+                    )
+                    print(
+                        f"PASS  免 Docker 内置 PostgreSQL {pg_res.pg_version} {state}："
+                        f"{pg_res.host}:{pg_res.port}/{pg_res.db_name}（pid={pg_res.pid}，{vec_note}）"
+                    )
+                    print(f"      数据目录：{pg_res.data_dir}")
+                return 0
+            if args.db_command == "stop":
+                pg_res = stop_embedded_pg(config_dir=args.config_dir)
+                if args.json:
+                    print(json.dumps(pg_res.to_public_dict(), ensure_ascii=False, indent=2))
+                else:
+                    print(
+                        f"PASS  内置 PostgreSQL {pg_res.pg_version} 已停止"
+                        f"（数据目录保留：{pg_res.data_dir}）"
+                    )
+                return 0
+            if args.db_command == "status":
+                pg_res = status_embedded_pg(config_dir=args.config_dir, pg_port=args.pg_port)
+                if args.json:
+                    print(json.dumps(pg_res.to_public_dict(), ensure_ascii=False, indent=2))
+                else:
+                    label = (
+                        f"运行中（pid={pg_res.pid}，{pg_res.host}:{pg_res.port}）"
+                        if pg_res.running
+                        else "未运行"
+                    )
+                    print(f"INFO  内置 PostgreSQL {pg_res.pg_version}：{label}")
+                    print(f"      数据目录：{pg_res.data_dir}")
+                return 0
             if args.db_command == "upgrade":
                 head = upgrade_database(args.revision)
                 print(f"数据库迁移已完成（head={head}）")

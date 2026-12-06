@@ -87,6 +87,7 @@ fi
 NET_GITHUB="$(probe_url "https://github.com")"
 NET_PYPI="$(probe_url "https://pypi.org/simple/")"
 NET_TUNA="$(probe_url "https://pypi.tuna.tsinghua.edu.cn/simple/")"
+NET_ALIYUN_MAVEN="$(probe_url "https://maven.aliyun.com/repository/public/")"
 
 DISK_FREE_GB="-1"
 if command -v df >/dev/null 2>&1; then
@@ -103,11 +104,16 @@ fi
 
 cat <<JSON
 {
-  "schema_version": "1.0",
+  "schema_version": "1.1",
   "read_only_preflight": true,
   "os": "${OS_NAME}",
   "arch": "${ARCH_NAME}",
   "disk_free_gb": ${DISK_FREE_GB},
+  "database_modes": {
+    "recommended": "embedded_pg16",
+    "docker_required": false,
+    "admin_uac_required": false
+  },
   "tools": {
     "git": ${HAS_GIT},
     "python3": ${HAS_PYTHON},
@@ -136,16 +142,18 @@ cat <<JSON
     "github_reachable": ${NET_GITHUB},
     "pypi_reachable": ${NET_PYPI},
     "tsinghua_pypi_reachable": ${NET_TUNA},
+    "aliyun_maven_reachable": ${NET_ALIYUN_MAVEN},
     "recommend_cn_pypi_mirror": ${RECOMMEND_MIRROR},
     "cn_pypi_env": "UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple"
   },
   "install_hints": {
-    "macos_missing_core": "经老板确认后可执行：brew install git uv，并启动 Docker Desktop（或本机安装 PostgreSQL 16 + pgvector）",
+    "macos_missing_core": "经老板确认后可执行：brew install uv（已内置免 Docker PostgreSQL 16，无需安装 Docker Desktop；如需 git 可再装 git）",
     "next_steps": [
-      "1. 确认缺少的工具均已安装且 Docker Desktop 运行中",
+      "1. 确认已安装 uv（无需安装、也无需启动 Docker Desktop）",
       "2. 执行 uv sync（国内慢时临时加 UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple）",
       "3. 执行 uv run smb setup-security --pg-port ${SUGGEST_PG_PORT} --skip-db-alter",
-      "4. 启动数据库并执行 uv run smb db upgrade && uv run smb init && uv run smb setup-security"
+      "4. 执行 uv run smb db start --pg-port ${SUGGEST_PG_PORT}（首次自动从阿里云下载并校验便携 PG16）",
+      "5. 执行 uv run smb setup-security --pg-port ${SUGGEST_PG_PORT} && uv run smb db upgrade && uv run smb init && uv run smb doctor"
     ]
   }
 }

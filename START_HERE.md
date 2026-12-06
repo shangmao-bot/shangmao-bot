@@ -23,23 +23,25 @@
 
 在仓库根目录打开终端，使用 Python 3.11 或更新版本。每行单独执行（三选一完成本机数据库准备）：
 
-### 路径 A：官方 Docker Compose（推荐首装）
+### 路径 A：免 Docker 内置便携 PostgreSQL 16（默认推荐，零管理员权限）
 
 ```sh
-uv sync   # 离线/无外网环境可用：uv sync --offline --no-build-isolation
-docker compose up -d --wait
+uv sync   # 国内慢时可先设 UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple；离线可加 --offline --no-build-isolation
+uv run smb setup-security --skip-db-alter
+uv run smb db start   # 首次自动从阿里云下载官方便携 PG16 并校验 SHA-256，仅监听 127.0.0.1
+uv run smb setup-security
 uv run smb db upgrade   # 跨任意工作目录自动定位迁移脚本（等价于仓库根目录执行 uv run alembic upgrade head）
 ```
 
-> 同机启动第二套隔离实例时，为避免容器名（`shangmao-pg`）与默认端口（`5433`）冲突，请改用独立项目名与端口，例如：`COMPOSE_PROJECT_NAME=smb_trial SMB_PG_PORT=5434 docker compose -p smb_trial up -d --wait`，并用 `SMB_PG_PORT=5434` 执行迁移与启动。
+> 同机启动第二套隔离实例时，指定独立 `--config-dir`（或 `SHANGMAO_HOME`）与空闲 `--pg-port`（如 `5434`）即可互不冲突：`uv run smb --config-dir ~/.smb-2 setup-security --pg-port 5434 --skip-db-alter && uv run smb --config-dir ~/.smb-2 db start --pg-port 5434`。
 
-### 路径 B：复用已有本机 PostgreSQL（含扩展与角色检查）
+### 路径 B：Docker Compose 或复用已有本机 PostgreSQL（可选高级方案）
 
-若本机已运行 PostgreSQL 16+，确认服务端已安装 `pgvector` 与 `pg_trgm` 扩展包后按序执行：
+若已有 Docker 环境，可执行 `docker compose up -d --wait && uv run smb db upgrade`。若本机已运行 PostgreSQL 16+（有无 `pgvector` 均可，内置 `pg_trgm` 即可）：
 
 ```sql
-CREATE EXTENSION IF NOT EXISTS vector;
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
+-- 可选：若服务端已装 pgvector 再执行 CREATE EXTENSION IF NOT EXISTS vector;
 ```
 
 接着导入应用角色定义（[10_roles.sql](deploy/pg-init/10_roles.sql)）再执行迁移：

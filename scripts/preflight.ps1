@@ -93,13 +93,19 @@ try {
 $netGithub = Test-UrlReachable "https://github.com"
 $netPypi = Test-UrlReachable "https://pypi.org/simple/"
 $netTuna = Test-UrlReachable "https://pypi.tuna.tsinghua.edu.cn/simple/"
+$netAliyunMaven = Test-UrlReachable "https://maven.aliyun.com/repository/public/"
 
 $result = [ordered]@{
-    schema_version = "1.0"
+    schema_version = "1.1"
     read_only_preflight = $true
     os = "Windows"
     arch = $env:PROCESSOR_ARCHITECTURE
     disk_free_gb = $diskFreeGb
+    database_modes = [ordered]@{
+        recommended = "embedded_pg16"
+        docker_required = $false
+        admin_uac_required = $false
+    }
     tools = [ordered]@{
         git = $hasGit
         python = $hasPy
@@ -128,16 +134,18 @@ $result = [ordered]@{
         github_reachable = $netGithub
         pypi_reachable = $netPypi
         tsinghua_pypi_reachable = $netTuna
+        aliyun_maven_reachable = $netAliyunMaven
         recommend_cn_pypi_mirror = ((-not $netPypi) -and $netTuna)
         cn_pypi_env = '$env:UV_INDEX_URL = "https://pypi.tuna.tsinghua.edu.cn/simple"'
     }
     install_hints = [ordered]@{
-        windows_missing_core = "经老板确认后可执行：winget install Git.Git astral-sh.uv Docker.DockerDesktop（装完重开终端并启动 Docker Desktop）"
+        windows_missing_core = "经老板确认后可执行：winget install astral-sh.uv（已内置免 Docker PostgreSQL 16，无需安装 Docker Desktop；如需 git 可再装 Git.Git）"
         next_steps = @(
-            "1. 确认缺少的工具均已安装且 Docker Desktop 运行中",
+            "1. 确认已安装 uv（无需安装、也无需启动 Docker Desktop）",
             "2. 执行 uv sync（国内慢时先临时设 `$env:UV_INDEX_URL='https://pypi.tuna.tsinghua.edu.cn/simple'）",
             "3. 执行 uv run smb setup-security --pg-port $suggestPg --skip-db-alter",
-            "4. 启动数据库并执行 uv run smb db upgrade && uv run smb init && uv run smb setup-security"
+            "4. 执行 uv run smb db start --pg-port $suggestPg（首次自动从阿里云下载并校验便携 PG16，约 22.5 MB）",
+            "5. 执行 uv run smb setup-security --pg-port $suggestPg && uv run smb db upgrade && uv run smb init && uv run smb doctor"
         )
     }
 }

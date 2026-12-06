@@ -442,7 +442,10 @@ def backup_database_with_pg_dump(
     if db_password:
         env["PGPASSWORD"] = db_password
 
-    pg_dump_bin = shutil.which("pg_dump")
+    from shangmao.db.embedded_pg import find_embedded_pg_dump
+
+    embedded_dump = find_embedded_pg_dump()
+    pg_dump_bin = shutil.which("pg_dump") or (str(embedded_dump) if embedded_dump else None)
     compose_cmd, compose_restore_base = _compose_pg_dump_cmd(
         db_user=db_user,
         db_name=db_name,
@@ -466,6 +469,13 @@ def backup_database_with_pg_dump(
         restore_cmd = (
             f"pg_restore -h {db_host} -p {db_port} -U {db_user} -d {db_name} "
             f"--clean --if-exists {out_file}"
+        )
+    elif runner is None and not shutil.which("docker"):
+        raise AppUpdateError(
+            "未检测到 pg_dump 或 docker 命令，无法自动导出数据库逻辑备份。"
+            "若您使用免 Docker 内置 PostgreSQL，可先执行 `uv run smb db stop` 并打包备份实例"
+            " `pg-data` 目录，或安装 PostgreSQL 客户端工具（含 pg_dump）后重试"
+            " `uv run smb update apply`。"
         )
     else:
         method = "docker_compose_pg_dump"

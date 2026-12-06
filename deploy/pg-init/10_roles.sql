@@ -41,7 +41,12 @@ BEGIN
     EXECUTE format('GRANT CONNECT, TEMP ON DATABASE %I TO smb_app', v_db);
 END $$;
 
-CREATE EXTENSION IF NOT EXISTS vector;
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'vector') THEN
+        CREATE EXTENSION IF NOT EXISTS vector;
+    END IF;
+END $$;
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
 
 GRANT USAGE ON SCHEMA public TO smb_app, smb_staff, smb_sales;

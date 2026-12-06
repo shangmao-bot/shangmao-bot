@@ -1047,7 +1047,14 @@ def test_real_alembic_0026_legacy_self_heal_and_main_0027_upgrade_path(
             mc.execute(text(f'CREATE DATABASE "{tmp_db}"'))
         tmp_adm = create_engine(tmp_url, isolation_level="AUTOCOMMIT")
         with tmp_adm.connect() as tc:
-            tc.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+            tc.execute(
+                text(
+                    "DO $$ BEGIN "
+                    "IF EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'vector') THEN "
+                    "CREATE EXTENSION IF NOT EXISTS vector; "
+                    "END IF; END $$;"
+                )
+            )
             tc.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
             tc.execute(text(f'GRANT CONNECT, TEMP ON DATABASE "{tmp_db}" TO smb_app'))
             tc.execute(text("GRANT USAGE ON SCHEMA public TO smb_app, smb_staff, smb_sales"))

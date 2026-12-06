@@ -63,7 +63,14 @@ def _ensure_database() -> None:
 
     target = create_engine(ADMIN_URL, isolation_level="AUTOCOMMIT")
     with target.connect() as conn:
-        conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+        conn.execute(
+            text(
+                "DO $$ BEGIN "
+                "IF EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'vector') THEN "
+                "CREATE EXTENSION IF NOT EXISTS vector; "
+                "END IF; END $$;"
+            )
+        )
         conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
         conn.execute(text(f'GRANT CONNECT, TEMP ON DATABASE "{TEST_DB}" TO smb_app'))
         conn.execute(text("GRANT USAGE ON SCHEMA public TO smb_app, smb_staff, smb_sales"))

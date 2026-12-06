@@ -12,6 +12,7 @@ Revision ID: 0002 -> 0003
 from __future__ import annotations
 
 from alembic import op
+import sqlalchemy as sa
 
 revision = "0003"
 down_revision = "0002"
@@ -63,7 +64,7 @@ CREATE TABLE kb_company_customer_facts (
     source_matter_id  BIGINT NOT NULL REFERENCES kb_customer_matters(matter_id),
     created_by        TEXT NOT NULL,
     created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
-    embedding         vector(1536)
+    embedding         __EMBEDDING_COLUMN_TYPE__
 );
 CREATE INDEX ix_kb_facts_customer ON kb_company_customer_facts(tenant_id, customer_id);
 
@@ -168,7 +169,21 @@ GRANT SELECT ON kb_matter_order_links TO smb_sales;
 
 
 def upgrade() -> None:
-    op.execute(_DDL)
+    bind = op.get_bind()
+    has_vector = bool(
+        bind.execute(sa.text("SELECT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'vector')")).scalar()
+    )
+    if not has_vector:
+        has_ext = bool(
+            bind.execute(
+                sa.text("SELECT EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'vector')")
+            ).scalar()
+        )
+        if has_ext:
+            op.execute("CREATE EXTENSION IF NOT EXISTS vector")
+            has_vector = True
+    embedding_type = "vector(1536)" if has_vector else "TEXT"
+    op.execute(_DDL.replace("__EMBEDDING_COLUMN_TYPE__", embedding_type))
 
 
 def downgrade() -> None:

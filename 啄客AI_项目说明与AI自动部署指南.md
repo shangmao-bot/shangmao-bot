@@ -1,7 +1,7 @@
-# 啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.5.1 开源正式版）
+# 啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.6.0 开源正式版）
 
 > **一份文档，两位读者；Windows 与苹果 Mac 电脑通用**：
-> - **给经销商老板 / 经办人**：花 2 分钟看完「第一部分」。想先看效果，直接双击 GitHub Release 下载包里的 **`打开看演示_啄客AI_v1.5.1.html`**（或 `zhuoke-ai-v1.5.1-offline-demo.html`，不联网、不装软件、不需要任何 IP 地址；若仅克隆了源码仓库，可让 AI 跑一行命令现场生成）；想接自己公司 ERP 真正用起来，**只需把仓库地址交给你的 AI 助手，告诉它你用的 ERP 系统，按你偏好选择“弹窗自己输密码”或“发账号密码极速托管”，它就能全自动装好并把数据拉进本地看板**。
+> - **给经销商老板 / 经办人**：花 2 分钟看完「第一部分」。想先看效果，直接双击 GitHub Release 下载包里的 **`打开看演示_啄客AI_v1.6.0.html`**（或 `zhuoke-ai-v1.6.0-offline-demo.html`，不联网、不装软件、不需要任何 IP 地址；若仅克隆了源码仓库，可让 AI 跑一行命令现场生成）；想接自己公司 ERP 真正用起来，**只需把仓库地址交给你的 AI 助手，告诉它你用的 ERP 系统，按你偏好选择“弹窗自己输密码”或“发账号密码极速托管”，它就能免 Docker 全自动装好并把数据拉进本地看板**。
 > - **给 AI 助手（WorkBuddy / DeepSeek / Cursor / Claude Code / Codex / Antigravity 等）**：请**先读「第二部分 · 0. 最高准则：指挥官意图」**再执行后续步骤——明确最终要把老板真实 ERP 数据安全拉进本地库并点亮真实看板；优先调用 `smb` 现成能力，遇到手册未穷举的现场状况时，在严守五条安全铁律（并遵循 6 条工程规范）的前提下**自主评估与破局实现**，只在必须真人操作（输密码/过滑块/扫码/确认口径）时请老板出手。
 
 ---
@@ -12,8 +12,8 @@
 
 | 你现在想干什么 | 怎么做（Windows 和苹果 Mac 电脑都一样） | 需要装软件或看懂技术吗？ |
 |---|---|---|
-| **① 先看效果、体验全部看板与预警** | 直接打开国内高速镜像站 **[https://xinjingxiao.com/zhuoke/](https://xinjingxiao.com/zhuoke/)** 点「在线打开演示」，或双击下载包里的 **`打开看演示_啄客AI_v1.5.1.html`**，用浏览器直接打开就能点！ | **完全不用！** 离线单文件，不依赖任何人电脑的 IP，零真实公司名，内置「啄客AI 参谋鸟」对话机器人、UI 2.0 浅/深双主题、10 大视角 + 5 类预警雷达 + 电子小票全可交互体验。 |
-| **② 接入自己公司的 ERP 真正用起来** | 把仓库地址或本文件夹交给你的 AI 助手，告诉它你用的 ERP（内置 10 套只读抓取器：舟谱/拉卡拉/中科 B2B/助航/管家婆 A8 一键就绪；益分销/用友 T+/好业财首次抓会话；勤策/来肯蜂翅实验性或走导表）即可（国内打不开 GitHub 时 AI 会自动走官方国内镜像站 `https://xinjingxiao.com/zhuoke/` 下载）。 | **不用懂代码、不用一张张手导表！** AI 会自动适配你的 Windows / Mac 电脑，拉代码建库并调用内置只读抓取器一键自动拉取（支持弹本机登录窗亲手输密码，或授权 AI 托管换 14 天令牌；遇滑块随手一滑即可），拉完立刻在本地浏览器看真实经营看板。 |
+| **① 先看效果、体验全部看板与预警** | 直接打开国内高速镜像站 **[https://xinjingxiao.com/zhuoke/](https://xinjingxiao.com/zhuoke/)** 点「在线打开演示」，或双击下载包里的 **`打开看演示_啄客AI_v1.6.0.html`**，用浏览器直接打开就能点！ | **完全不用！** 离线单文件，不依赖任何人电脑的 IP，零真实公司名，内置「啄客AI 参谋鸟」对话机器人、UI 2.0 浅/深双主题、10 大视角 + 5 类预警雷达 + 电子小票全可交互体验。 |
+| **② 接入自己公司的 ERP 真正用起来** | 把仓库地址或本文件夹交给你的 AI 助手，告诉它你用的 ERP（内置 10 套只读抓取器：舟谱/拉卡拉/中科 B2B/助航/管家婆 A8 一键就绪；益分销/用友 T+/好业财首次抓会话；勤策/来肯蜂翅实验性或走导表）即可（国内打不开 GitHub 时 AI 会自动走官方国内镜像站 `https://xinjingxiao.com/zhuoke/` 下载）。 | **不用懂代码、不用装 Docker Desktop、不用管理员权限、也不用一张张手导表！** AI 会自动内置拉起便携本地 PostgreSQL 16 数据库（Windows 仅约 22.5 MB）并调用内置只读抓取器一键自动拉取（支持弹本机登录窗亲手输密码，或授权 AI 托管换 14 天令牌；遇滑块随手一滑即可），拉完立刻在本地浏览器看真实经营看板。 |
 
 > **大白话提醒关于 `http://127.0.0.1:8000`**：装好后 AI 给你的 `127.0.0.1` 网址是**只运行在你自己这台电脑里的专属地址**——别人从外面打不开它，这正是为什么你的进价、毛利和客户名单 100% 不会外泄！如果想让同公司同事或手机扫码看，让 AI 帮你开局域网或手机扫码模式即可。
 
@@ -126,8 +126,9 @@
    - **国内高速兜底方式 B（若 `git clone` 慢或超时，直接拉取官方国内镜像并校验 SHA-256）**：
      - **Windows（PowerShell）**：
        ```powershell
+       $ProgressPreference = "SilentlyContinue"
        $meta = Invoke-RestMethod "https://xinjingxiao.com/zhuoke/latest/latest.json"
-       Invoke-WebRequest "https://xinjingxiao.com/zhuoke/latest/zhuoke-ai-latest.zip" -OutFile "zhuoke-ai-latest.zip"
+       Invoke-WebRequest "https://xinjingxiao.com/zhuoke/latest/zhuoke-ai-latest.zip" -OutFile "zhuoke-ai-latest.zip" -UseBasicParsing
        if ((Get-FileHash "zhuoke-ai-latest.zip" -Algorithm SHA256).Hash.ToLower() -ne $meta.latest_files."zhuoke-ai-latest.zip".sha256) { throw "SHA-256 校验失败" }
        Expand-Archive -Path "zhuoke-ai-latest.zip" -DestinationPath "shangmao-bot" -Force
        Set-Location shangmao-bot
@@ -145,25 +146,24 @@
    - **Windows（PowerShell）**：`powershell -ExecutionPolicy Bypass -File scripts/preflight.ps1`
    - **macOS / Linux**：`bash scripts/preflight.sh`
    - 根据体检 JSON 逐项确认：
-     - **缺少核心工具**（征得老板同意后安装）：Windows 可用 `winget install Git.Git astral-sh.uv Docker.DockerDesktop`（装完重开终端并启动 Docker Desktop）；macOS 可用 `brew install git uv` 并启动 Docker Desktop（也支持免 Docker 复用本机 PostgreSQL 16 + `pgvector` + `pg_trgm`，见 `START_HERE.md` 路径 B）。
+     - **缺少核心工具**（征得老板同意后安装）：Windows 只需 `winget install astral-sh.uv`（已内置免 Docker PostgreSQL 16，**不要安装、也不要要求老板启动 Docker Desktop**；若需 git 可加 `Git.Git`）；macOS 只需 `brew install uv`（若需 git 可加 `git`）。
      - **环境卫生**：若体检提示 `pythonpath_or_pythonhome_set: true`，执行 `uv` 前先在当前终端清理 `PYTHONPATH` / `PYTHONHOME`（macOS/Linux：`unset PYTHONPATH PYTHONHOME __PYVENV_LAUNCHER__`；PowerShell：`Remove-Item Env:PYTHONPATH,Env:PYTHONHOME -ErrorAction SilentlyContinue`），防止多版本 Python 污染虚拟环境。
      - **国内 PyPI 镜像加速（可选，经老板确认临时生效，不改全局配置）**：若直连 PyPI 慢，可在 `uv sync` 前临时设置 `UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple`（仍受 `uv.lock` 哈希校验保护）。
 
 ---
 
-### 阶段 2：隔离建库、一键安全持久化（`runtime.env`）与立即呈现
+### 阶段 2：免 Docker 隔离建库、一键安全持久化（`runtime.env`）与立即呈现
 
-> **统一口径**：数据库端口**只使用 `SMB_PG_PORT`**（请勿与旧变量混用冲突）；Compose 项目名使用 `SMB_COMPOSE_PROJECT`（默认兼容 `shangmao-bot`，多实例隔离时指定独立名称如 `dealer_ai_advisor`）。所有持久化凭据与端口由 `smb setup-security` 原子写入受信任实例目录（`$SHANGMAO_HOME/runtime.env` 或 `~/.shangmao/runtime.env`，权限 `0600`），重启终端或重启电脑后依然生效，绝不向对话打印密码。
+> **统一口径**：数据库端口**只使用 `SMB_PG_PORT`**（请勿与旧变量混用冲突）。所有持久化凭据与端口由 `smb setup-security` 原子写入受信任实例目录（`$SHANGMAO_HOME/runtime.env` 或 `~/.shangmao/runtime.env`，权限 `0600`），重启终端或重启电脑后依然生效，绝不向对话打印密码。**默认全部走免 Docker 便携原生 PostgreSQL 16（`uv run smb db start`），仅在明确已有 Docker/PostgreSQL 服务时才可选改用外部/Docker 实例。**
 
-1. **安装依赖、预生成实例 `runtime.env` 并拉起隔离数据库**（将 `<空闲PG端口>` 替换为体检脚本给出的 `suggested_pg_port`，如 `5433` 或 `5434`）：
+1. **安装依赖、预生成实例 `runtime.env` 并免 Docker 一键拉起本地 PostgreSQL 16**（将 `5433` 替换为体检脚本给出的 `suggested_pg_port`，如 `5433` 或 `5434`）：
    - **Windows（PowerShell）**：
      ```powershell
      uv sync
      $env:SMB_PG_PORT = "5433"
-     $env:SMB_COMPOSE_PROJECT = "dealer_ai_advisor"
-     uv run smb setup-security --pg-port 5433 --compose-project dealer_ai_advisor --skip-db-alter
-     docker compose -p dealer_ai_advisor up -d --wait
-     uv run smb setup-security --pg-port 5433 --compose-project dealer_ai_advisor
+     uv run smb setup-security --pg-port 5433 --skip-db-alter
+     uv run smb db start --pg-port 5433
+     uv run smb setup-security --pg-port 5433
      uv run smb db upgrade
      uv run smb init
      uv run smb doctor
@@ -172,16 +172,20 @@
      ```sh
      uv sync
      export SMB_PG_PORT=5433
-     export SMB_COMPOSE_PROJECT=dealer_ai_advisor
-     uv run smb setup-security --pg-port 5433 --compose-project dealer_ai_advisor --skip-db-alter
-     docker compose -p dealer_ai_advisor up -d --wait
-     uv run smb setup-security --pg-port 5433 --compose-project dealer_ai_advisor
+     uv run smb setup-security --pg-port 5433 --skip-db-alter
+     uv run smb db start --pg-port 5433
+     uv run smb setup-security --pg-port 5433
      uv run smb db upgrade
      uv run smb init
      uv run smb doctor
      ```
-   - > **说明**：Docker 的 `POSTGRES_PASSWORD` / `SMB_PG_APP_PASSWORD` 仅在首次初始化空数据卷时生效；二次执行 `uv run smb setup-security` 会自动连接数据库执行 `ALTER ROLE` 同步强口令并验连（若已有强口令则幂等跳过，绝不锁死），同时持久化 48+ 字节 `SMB_LINK_SECRET`（彻底避免电子回单 503 与 `--lan` 弱口令拦截）。
-   - > **Windows 现场排障提示**：若在 Windows 远程/非交互会话下执行 `docker compose up` 遇到 `error getting credentials` 凭据助手报错，或国内网络拉取 `pgvector/pgvector:pg16` 超时，请由用户在桌面端交互启动 Docker Desktop、使用 `docker load` 导入离线镜像包，或直接按 [START_HERE.md](START_HERE.md)「路径 B」接入本机已有 PostgreSQL 16 + `pgvector`（含映射至 `127.0.0.1:<端口>` 的 WSL2 Podman PG16 实例）。
+   - > **工作原理与安全说明**：`uv run smb db start` 首次运行时自动从阿里云 Maven（失败回退 Maven Central）下载官方便携 PostgreSQL 16.16.0 并校验固定 SHA-256，在实例目录下初始化 UTF-8 数据目录并仅绑定 `127.0.0.1:<端口>`、自动创建 `smb_app`/`smb_staff`/`smb_sales` 受限角色（完整保留 `FORCE ROW LEVEL SECURITY` 列与行级硬隔离；无 `pgvector` 时向量备用列自动降级为 `TEXT`，0 业务功能损失）。日常启停可用 `uv run smb db stop` / `uv run smb db status`。
+   - > **可选服务器/Docker 模式（仅高级用户自选，老板电脑无需使用，也不要要求老板装 Docker Desktop）**：若本机或服务器已运行 Docker Compose（可用 `SMB_COMPOSE_PROJECT=dealer_ai_advisor` 隔离多实例）或已有本机 PostgreSQL 16，也可改用 Docker 隔离起库（仍须严格先落盘再 `ALTER ROLE`）：
+     > ```sh
+     > uv run smb setup-security --pg-port 5433 --compose-project dealer_ai_advisor --skip-db-alter
+     > docker compose -p dealer_ai_advisor up -d --wait
+     > uv run smb setup-security --pg-port 5433 --compose-project dealer_ai_advisor
+     > ```
 2. **可选增强配置（按老板需求逐项询问，可追加写入同一 `runtime.env` 或终端环境变量）**：
    - **内置「啄客AI 参谋鸟」网页对话机器人 & 可选大模型润色**（不配 LLM Key 亦可 100% 纯本地确定性秒答）：如需开启网页参谋大白话润色或 AI 对话定制看板，可配置 `SMB_LLM_BASE_URL`、`SMB_LLM_MODEL`、`SMB_LLM_API_KEY`（支持 DeepSeek / 通义千问 / 豆包等 OpenAI 兼容国内合规接口）。仅在未开启 `SMB_ZERO_EGRESS=1` 且租户锁非纯本地零出网时生效；外发内容仅含脱敏后的白名单统计摘要（绝不含毛利、进价、门店与商品真名及用户原话），返回后必经 Verifier 2.0 逐数字与分句方向复核。
    - **群机器人每日早晚报定时推送**：启动 `smb serve`（非演示模式）时后台 APScheduler 定时调度器**自动挂载并由 PG 咨询锁防重推**，默认每天 `08:30` 早报、`20:30` 晚报（可通过 `SMB_IM_MORNING_TIME=HH:MM`、`SMB_IM_EVENING_TIME=HH:MM` 调整），在驾驶舱「账号权限 → 群早晚报推送」配置企微/飞书/钉钉群机器人 Webhook 即可生效（可通过 `GET /api/admin/scheduler/status` 查运行状态）。
@@ -286,18 +290,25 @@
        ```
      若 `$LATEST_TAG` 与当前版本一致，直接告知用户已是最新版。
    - **Step 2 升级前强制备份数据库（零数据丢失底线）**：
-     - 用 `docker ps --filter name=dealer_ai_advisor` 找到本实例 PG 容器名 `<PG_CONTAINER>`；
-     - **Windows（PowerShell）**：
+     - 若使用默认免 Docker 内置 PG16：先停止服务后把实例 `pg-data` 目录压缩冷备至 `backups/`，再重新执行 `uv run smb db start`；
        ```powershell
+       # Windows PowerShell（免 Docker 内置库冷备示例）
+       uv run smb db stop
        New-Item -ItemType Directory -Force -Path backups | Out-Null
        $ts = Get-Date -Format "yyyyMMdd_HHmmss"
-       docker exec <PG_CONTAINER> pg_dump -U postgres -d shangmao | Out-File -Encoding utf8 "backups/pre_update_$ts.sql"
+       $pgData = (uv run smb db status --json | ConvertFrom-Json).data_dir
+       Compress-Archive -Path $pgData -DestinationPath "backups/pre_update_pgdata_$ts.zip" -Force
+       uv run smb db start
        ```
-     - **macOS / Linux**：
        ```sh
+       # macOS / Linux（免 Docker 内置库冷备示例）
+       uv run smb db stop
        mkdir -p backups
-       docker exec <PG_CONTAINER> pg_dump -U postgres -d shangmao > "backups/pre_update_$(date +%Y%m%d_%H%M%S).sql"
+       PG_DATA_DIR=$(uv run smb db status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["data_dir"])')
+       tar -czf "backups/pre_update_pgdata_$(date +%Y%m%d_%H%M%S).tar.gz" -C "$(dirname "$PG_DATA_DIR")" "$(basename "$PG_DATA_DIR")"
+       uv run smb db start
        ```
+     - 若本机改为 Docker Compose 部署，可用 `docker exec <PG_CONTAINER> pg_dump -U postgres -d shangmao` 导出 `.sql` 备份。
    - **Step 3 拉取新版并热迁移**：
      ```sh
      git checkout <LATEST_TAG>
@@ -328,7 +339,7 @@
 4. **提交至官方维护仓库 `shangmao-bot/shangmao-bot`**：
    - **方式 A（本机已安装并登录 `gh` CLI）**：经用户确认后执行：
      ```sh
-     gh issue create --repo shangmao-bot/shangmao-bot --label "bug,ai-auto-feedback" --title "[v1.5.1 自动反馈] <一句话概括程序报错或待适配ERP表头>" --body-file ./.tmp_feedback/feedback.md
+     gh issue create --repo shangmao-bot/shangmao-bot --label "bug,ai-auto-feedback" --title "[v1.6.0 自动反馈] <一句话概括程序报错或待适配ERP表头>" --body-file ./.tmp_feedback/feedback.md
      ```
      成功后清理 `./.tmp_feedback` 并把 Issue 链接发给用户。
    - **方式 B（本机未登录 `gh`）**：在当前工作文件夹保存 `待提交开发者故障单_已脱敏.md`（清理临时目录），同时给出一键打开的新建 Issue 链接 `https://github.com/shangmao-bot/shangmao-bot/issues/new?labels=bug`，请用户粘贴提交。

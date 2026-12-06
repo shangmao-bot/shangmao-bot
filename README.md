@@ -19,7 +19,7 @@
 > **你是经销商老板或经办人？** 仓库已内置公开版 [AGENTS.md](AGENTS.md)、[CLAUDE.md](CLAUDE.md) 与唯一权威双读者说明书 **[《啄客AI_项目说明与AI自动部署指南.md》](啄客AI_项目说明与AI自动部署指南.md)**：
 >
 > 1. 把本仓库地址（`https://github.com/shangmao-bot/shangmao-bot`）或国内高速镜像站（`https://xinjingxiao.com/zhuoke/?from=github`）发给 WorkBuddy / Cursor / Claude Code / Codex 等 AI 助手（或把说明书与 ERP 导表放进同一个文件夹打开）；
-> 2. AI 会先运行只读前置体检（`scripts/preflight.sh` / `scripts/preflight.ps1`），经你确认补齐环境后自动拉取最新 `v1.*` 代码（直连 GitHub 慢时可自动切换国内镜像压缩包并校验 SHA-256）、执行 `uv run smb setup-security` 安全建库并启动看板；
+> 2. AI 会先运行只读前置体检（`scripts/preflight.sh` / `scripts/preflight.ps1`），**无需安装 Docker Desktop，也不用管理员权限**，自动拉取最新 `v1.*` 代码（直连 GitHub 慢时可自动切换国内镜像压缩包并校验 SHA-256）、执行 `uv run smb db start` 拉起内置便携 PostgreSQL 16 与 `uv run smb setup-security` 安全建库并启动看板；
 > 3. **你在自己电脑浏览器打开 `http://127.0.0.1:8000/setup` 亲自输入管理员账号密码**即可看到经营看板——后台自动挂载群早晚报定时推送，后续官方出新版本可安全热更新，遇到报错可自动脱敏回传修复！
 
 ---
@@ -30,7 +30,7 @@
 
 ```sh
 uv sync
-docker compose up -d --wait
+uv run smb db start   # 免 Docker 一键拉起内置便携 PostgreSQL 16（Windows 仅 ~22.5 MB，优先走阿里云镜像）
 uv run smb db upgrade
 uv run smb seed-demo
 SMB_DEMO_MODE=1 SMB_LINK_SECRET=demo-local-only-secret-0123456789 uv run smb serve --host 127.0.0.1 --port 8000
@@ -45,7 +45,9 @@ SMB_DEMO_MODE=1 SMB_LINK_SECRET=demo-local-only-secret-0123456789 uv run smb ser
 
 ---
 
-## 核心能力全景（v1.5.1 开源正式版）
+## 核心能力全景（v1.6.0 开源正式版）
+
+- **全平台免 Docker 便携 PostgreSQL 16（v1.6.0 · Windows / macOS / Linux 开箱零门槛）**：无需安装、也无需启动 Docker Desktop 或 WSL2/Hyper-V，零管理员权限。新增 `uv run smb db start` / `stop` / `status`，首次运行自动从阿里云 Maven 镜像下载官方便携 PostgreSQL 16.16.0（Windows x64 仅约 22.5 MB）并校验固定 SHA-256，本地仅绑定 `127.0.0.1`、`pgvector` 自动降级兼容且 100% 保留 `FORCE ROW LEVEL SECURITY` 角色与列隔离。
 
 - **Windows 11 中文环境开箱修复与零外传安全加固（v1.5.1）**：修复中文 Windows（CP936/GBK）下 `alembic.ini` 注释解码崩溃、`home.html` 首页 `/` 500 报错、`preflight.ps1` 磁盘空间检测误报及 `smb doctor` 演示租户误标问题；同步合入 `0030` 知识库双向脱敏回流默认零外传闸门、MCP 零外发硬锁及 `cloud_base_url` SSRF/HTTPS 防护。
 

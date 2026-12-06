@@ -661,7 +661,14 @@ def test_wo45_migration_upgrade_downgrade_upgrade_roundtrip() -> None:
         tmp_engine = create_engine(target_url, isolation_level="AUTOCOMMIT")
         try:
             with tmp_engine.connect() as conn:
-                conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+                conn.execute(
+                    text(
+                        "DO $$ BEGIN "
+                        "IF EXISTS ("
+                        "SELECT 1 FROM pg_available_extensions WHERE name = 'vector'"
+                        ") THEN CREATE EXTENSION IF NOT EXISTS vector; END IF; END $$;"
+                    )
+                )
                 conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
                 conn.execute(text(f"GRANT CONNECT ON DATABASE {tmp_db} TO smb_app"))
         finally:

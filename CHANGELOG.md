@@ -1,10 +1,21 @@
 # 更新日志（Changelog）
 
-> **版本编号说明（2026-12-06）**：现行版本语义为 **1.x**（最新 `v1.5.1`，2026-12-06）。
+> **版本编号说明（2026-12-06）**：现行版本语义为 **1.x**（最新 `v1.6.0`，2026-12-06）。
 > 仓库内同时存在 `v2.1.x` 系列 Tag（2026-12-01～12-02），那是**旧编号体系遗留**，不是"比 1.5.1 更新"。
 > 按版本排序请用日期：`git for-each-ref --sort=-creatordate refs/tags`。
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 约定记录「啄客AI」（原经销商AI参谋 / 商贸Bot）公开版的重要变更。
+
+## [1.6.0] - 2026-12-06（全平台免 Docker 便携原生 PostgreSQL 16 · 零管理员权限开箱即跑）
+
+- **免 Docker 便携原生 PostgreSQL 16 引擎（`src/shangmao/db/embedded_pg.py` + `smb db start|stop|status`）**：
+  - 彻底移除经销商电脑安装/启动 Docker Desktop 的硬门槛：支持 `windows-amd64`（约 22.5 MB）、`darwin-arm64v8`、`darwin-amd64`、`linux-amd64`、`linux-arm64v8` 五平台官方便携 PostgreSQL 16.16.0 运行时；
+  - 优先从阿里云 Maven 公共代理下载（自动回退 Maven Central，并支持 `SMB_PG_BINARY_ARCHIVE` 离线包），固定字节大小与 SHA-256 强校验后再解包，严格拦截 tar 路径穿越与非法链接；
+  - 纯 Python `psycopg` 幂等建库并初始化 `smb_app`/`smb_staff`/`smb_sales` 角色与默认权限（完整保留 `FORCE ROW LEVEL SECURITY` 业务员零成本/毛利硬隔离），仅绑定 `127.0.0.1`、不依赖 `psql`、不需管理员/UAC/WSL2/Hyper-V；
+  - 针对中国区 Windows 11 深度防坑：中文/非 ASCII 用户路径自动切 `C:\Users\Public\.shangmao-pg\<hash>`、`pg_ctl start` 禁止 PIPE 防子进程挂死、`initdb --encoding=UTF8 --locale=C`、`--pwfile` 0600 临时传密即用即删。
+- **可降级 `pgvector` 兼容与体检/预检/部署指南全量升级**：
+  - `deploy/pg-init/10_roles.sql` 与 `migrations/versions/0003_knowledge_and_links.py` 改为检测 `pg_available_extensions` / `pg_type` 自动可选启用 `vector(1536)`（无 `pgvector` 时回退 `TEXT`，100% 保留原有 PG+pgvector 环境兼容）；
+  - `smb doctor` 不再因为未装 Docker Desktop 报错，改为引导 `uv run smb db start`；`scripts/preflight.ps1` / `preflight.sh` 新增 `aliyun_maven_reachable` 与 `docker_required=false` 字段；双读者部署手册将免 Docker 路径设为默认首选并在 Windows 下载脚本加入 `-UseBasicParsing` 与静默进度条。
 
 ## [1.5.1] - 2026-12-06（Windows 11 中文环境开箱热修 + `0030` 零外传脱敏回流审计与 MCP SSRF 加固）
 
