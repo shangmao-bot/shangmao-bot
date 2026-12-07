@@ -1,8 +1,8 @@
-# 啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.6.3 开源正式版）
+# 啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.6.4 开源正式版）
 
 > **一份文档，两位读者；Windows 与苹果 Mac 电脑通用**：
-> - **给经销商老板 / 经办人**：花 2 分钟看完「第一部分」。想先看效果，直接双击 GitHub Release 下载包里的 **`打开看演示_啄客AI_v1.6.3.html`**（或 `zhuoke-ai-v1.6.3-offline-demo.html`，不联网、不装软件、不需要任何 IP 地址；若仅克隆了源码仓库，可让 AI 跑一行命令现场生成）；想接自己公司 ERP 真正用起来，**只需把仓库地址交给你的 AI 助手，告诉它你用的 ERP 系统，全程零聊天密码——弹窗自己登录或从日常浏览器复制令牌导入，AI 就能免 Docker 全自动装好并把数据拉进本地看板**。
-> - **给 AI 助手（WorkBuddy / DeepSeek / Claude Code / Cursor / Codex / Antigravity 等）**：请**先读「第二部分 · 0. 能力边界与防卡死熔断铁律」**，再按确定性 5 步状态机推进——严禁向老板索要明文密码到聊天框，严禁弹无痕浏览器或 `wsl.exe` / COM 置顶，遇到白屏、安全拦截或滑块受阻立即单次熔断切换方案，只在必须真人操作（亲手输密/拖滑块/扫码/核对口径）时用大白话请老板出手。
+> - **给经销商老板 / 经办人**：花 2 分钟看完「第一部分」。想先看效果，直接双击 GitHub Release 下载包里的 **`打开看演示_啄客AI_v1.6.4.html`**（或 `zhuoke-ai-v1.6.4-offline-demo.html`，不联网、不装软件、不需要任何 IP 地址；若仅克隆了源码仓库，可让 AI 跑一行命令现场生成）；想接自己公司 ERP 真正用起来，**只需把仓库地址交给你的 AI 助手，告诉它你用的 ERP 系统，全程零聊天密码、免按 F12、免填管理员表单——在弹出的独立原生浏览器窗口里亲自登一下滑块，AI 就能免 Docker 全自动装好、把数据拉进本地并直接打开老板看板**。
+> - **给 AI 助手（WorkBuddy / DeepSeek / Claude Code / Cursor / Codex / Antigravity 等）**：请**先读「第二部分 · 0. 能力边界与防卡死熔断铁律」**，再按确定性 5 步状态机推进——`v1.6.4` 起 `--manual` 默认拉起**独立非无痕原生 Edge/Chrome 窗口 + 本机回环 CDP 自动取牌**（0 次 F12、0 扫描日常浏览器 Cookie），**单机自用默认运行 `uv run smb open-cockpit --port 8000` 免填 `/setup` 表单直达看板**，全程非交互 CLI 执行（禁 `wsl.exe` / COM / 临时 ConPTY 探测）。
 
 ---
 
@@ -12,8 +12,8 @@
 
 | 你现在想干什么 | 怎么做（Windows 和苹果 Mac 电脑都一样） | 需要装软件或看懂技术吗？ |
 |---|---|---|
-| **① 先看效果、体验全部看板与预警** | 直接打开国内高速镜像站 **[https://xinjingxiao.com/zhuoke/](https://xinjingxiao.com/zhuoke/)** 点「在线打开演示」，或双击下载包里的 **`打开看演示_啄客AI_v1.6.3.html`**，用浏览器直接打开就能点！ | **完全不用！** 离线单文件，不依赖任何人电脑的 IP，零真实公司名，内置「啄客AI 参谋鸟」对话机器人、UI 2.0 浅/深双主题、10 大视角 + 5 类预警雷达 + 电子小票全可交互体验。 |
-| **② 接入自己公司的 ERP 真正用起来** | 把仓库地址或本文件夹交给你的 AI 助手，告诉它你用的 ERP（内置 10 套只读抓取器：舟谱/拉卡拉/中科 B2B/助航/管家婆 A8 一键就绪；益分销/用友 T+/好业财首次抓会话；勤策/来肯蜂翅实验性或走导表）即可（国内打不开 GitHub 时 AI 会自动走官方国内镜像站 `https://xinjingxiao.com/zhuoke/` 下载）。 | **不用懂代码、不用装 Docker Desktop、不用管理员权限，也不用把密码发进聊天窗！** AI 会自动内置拉起便携本地 PostgreSQL 16 数据库（Windows 仅约 22.5 MB），再通过本机弹窗由你亲手登录（或直接用你平时常用的 Edge/Chrome 正常浏览器登录后复制一次授权令牌），几分钟内把近 30 天真实数据拉进本机看板。 |
+| **① 先看效果、体验全部看板与预警** | 直接打开国内高速镜像站 **[https://xinjingxiao.com/zhuoke/](https://xinjingxiao.com/zhuoke/)** 点「在线打开演示」，或双击下载包里的 **`打开看演示_啄客AI_v1.6.4.html`**，用浏览器直接打开就能点！ | **完全不用！** 离线单文件，不依赖任何人电脑的 IP，零真实公司名，内置「啄客AI 参谋鸟」对话机器人、UI 2.0 浅/深双主题、10 大视角 + 5 类预警雷达 + 电子小票全可交互体验。 |
+| **② 接入自己公司的 ERP 真正用起来** | 把仓库地址或本文件夹交给你的 AI 助手，告诉它你用的 ERP（内置 10 套只读抓取器：舟谱/拉卡拉/中科 B2B/助航/管家婆 A8 一键就绪；益分销/用友 T+/好业财首次抓会话；勤策/来肯蜂翅实验性或走导表）即可（国内打不开 GitHub 时 AI 会自动走官方国内镜像站 `https://xinjingxiao.com/zhuoke/` 下载）。 | **不用懂代码、不用装 Docker Desktop、不用按 F12 复制令牌、不用填管理员注册表，也不用把密码发进聊天窗！** AI 会自动内置拉起便携本地 PostgreSQL 16 数据库（Windows 仅约 22.5 MB），并弹开一个独立的原生正常浏览器窗口由你亲手登录+拖滑块（互不干扰日常浏览器），登完瞬间自动拿牌拉近 30 天真实数据，然后直接为你打开本地老板看板！ |
 
 > **大白话提醒关于 `http://127.0.0.1:8000`**：装好后 AI 给你的 `127.0.0.1` 网址是**只运行在你自己这台电脑里的专属地址**——别人从外面打不开它，这正是为什么你的进价、毛利和客户名单 100% 不会外泄！请用电脑自带的 Edge / Chrome / Safari 浏览器打开它（AI 助手自带的小预览窗可能会显示空白，切到正常浏览器就能打开）。
 
@@ -40,7 +40,7 @@
 1. **第一步**：打开你电脑上的 AI 助手（WorkBuddy / Cursor / Claude Code / Codex / Antigravity 等），新建或选定任意空文件夹作为工作目录。
 2. **第二步**：直接把官方仓库地址（`https://github.com/shangmao-bot/shangmao-bot` 或国内镜像 `https://xinjingxiao.com/zhuoke/`）发给它，说一句：
    > 请拉取这个仓库到本地并完整阅读《啄客AI_项目说明与AI自动部署指南.md》，帮我免 Docker 自动装好本地环境，并按只读零密码方式接入我们公司的 ERP 数据打开本机看板。
-3. **第三步**：AI 装完免 Docker 本地库并启动 `127.0.0.1:8000` 服务后，会问你用的是哪家 ERP，然后在你电脑上弹开非无痕登录窗（或自动拉起你的日常 Edge/Chrome 正常浏览器），你亲自登录并随手拖过滑块即可（若走导表，把导出的 Excel/CSV 放进工作区也行），几分钟就能直接在本地浏览器看到真实生意看板！
+3. **第三步**：AI 装完免 Docker 本地库并启动 `127.0.0.1:8000` 服务后，会问你用的是哪家 ERP，然后在你电脑上弹开一个**独立的原生正常 Edge/Chrome 窗口**，你只需亲自登录并随手拖过滑块——**不用按 F12、不用复制任何令牌，也不用再去填 `/setup` 管理员密码**，AI 会自动拉取近 30 天真实数据并直接在你的浏览器里点亮老板看板（日后要给财务/业务员开号时，再在看板右上角设定密码即可）！
 
 ### 5. 日常怎么刷新、热更新和自动找开发者修 Bug？
 
@@ -63,13 +63,14 @@
 2. **绝不在 Windows 使用 COM 对象置顶窗口（严禁 `New-Object -ComObject`）**：
    - Windows 安全策略或 AI 沙箱常拦截 COM 实例化（报错“禁止 COM 实例化”）。
    - **硬规定**：需要请老板切换窗口时，直接用文字提醒老板手动切换，或通过 `login_grab_jwt.py` 内置的纯 Win32 API 自动激活 / `Start-Process` 拉起原生浏览器，绝不编写或运行任何 COM 置顶脚本。
-3. **绝不只在 AI 内置预览面板打开 `/setup` 或 `/cockpit`（必须提示用外部系统浏览器）**：
-   - 本系统安全响应头禁止被 iframe / 受限内置预览面板嵌入，WorkBuddy 等 AI 内置预览面板打开 `http://127.0.0.1:8000/setup` 常显示空白白屏。
-   - **硬规定**：启动 `smb serve` 后先调 `/healthz` 确认返回 `{"status":"ok"}`（HTTP 200），再用 `Start-Process "http://127.0.0.1:<端口>/setup"`（Windows）或 `open "http://127.0.0.1:<端口>/setup"`（macOS）在**系统原生浏览器**中打开，并直接提示老板在原生浏览器中操作。
+3. **绝不只在 AI 内置预览面板打开 `/setup` 或 `/cockpit`（且单机老板默认免填 `/setup` 表单）**：
+   - 本系统安全响应头禁止被 iframe / 受限内置预览面板嵌入，WorkBuddy 等 AI 内置预览面板打开 `http://127.0.0.1:8000` 常显示空白白屏。
+   - **硬规定（v1.6.4 免填 `/setup` 零打扰直达）**：启动 `smb serve` 后先用非交互 HTTP 请求确认 `/healthz` 返回 `{"status":"ok"}`（HTTP 200），然后**不要强制单机老板手填 `/setup` 管理员表单**，直接运行 **`uv run smb open-cockpit --port 8000`**——命令会自动创建本机 `boss` 账号（强口令 `0600` 写入 `~/.shangmao/local_boss_credentials.json`），并签发 60 秒一次性仅限 `127.0.0.1` 的直达票据在系统原生浏览器中自动免密跳进 `/cockpit`（仅当老板明确需要多员工分权账号时才引导打开 `/setup`）。
+   - **禁止触发 `ConPTY 拒绝访问`**：严禁自编交互式 PowerShell 窗口探测/伪终端脚本；全程仅使用非交互式 `uv run smb ...` CLI 命令。
 4. **单次止损熔断铁律（绝不连弹第 2/3/4 次登录窗）**：
-   - `v1.6.3` 起，`--manual` 原生桌面窗（`login_grab_jwt.py`）已内置 **IE (`mshtml`) 内核秒级熔断** 与 **20 秒白屏自检自动关窗**（`WEBVIEW_BLANK_SCREEN` / `WEBVIEW_MSHTML_FALLBACK`），不会再白屏死等 10 分钟。
+   - `v1.6.4` 起，`--manual`（`login_grab_jwt.py`）默认采用 **`browser` 引擎：拉起独立非无痕系统原生 Edge / Chrome 窗口**（专用 `--user-data-dir`，绝不扫描日常 Edge Cookie 库，也绝不关闭日常浏览器），通过本机 `127.0.0.1` 随机端口 CDP 只读读取 `authorization` 令牌（含 `HttpOnly`）——**老板零 F12、零复制粘贴、零滑块拦截**；仅当无 Edge/Chrome 或调试口不可用（`BROWSER_CDP_UNAVAILABLE`）时，自动回退一次原生 WebView（内置 IE 秒熔断与 20 秒白屏自检自动关窗）。
    - **只要出现以下任一情况，必须立刻熔断并切换下一层级，绝不重复重试弹窗**：
-     - 情况 A：`--manual` 返回 `WEBVIEW_BLANK_SCREEN`、`WEBVIEW_MSHTML_FALLBACK` 或老板反馈“空白窗口/滑块过不去”；
+     - 情况 A：`--manual` 返回 `BROWSER_CDP_UNAVAILABLE`、`WEBVIEW_BLANK_SCREEN`、`WEBVIEW_MSHTML_FALLBACK` 或老板反馈“窗口未弹出/滑块过不去”；
      - **立刻执行二级熔断方案（原生正常浏览器 + `--token-stdin`）**：用系统命令打开电脑原生默认正常浏览器（Windows：`Start-Process "https://portal.zhoupudata.com/saas/tologin"`；macOS：`open "https://portal.zhoupudata.com/saas/tologin"`），让老板亲登并拖过滑块后，在 DevTools 里用**以下任意一种格式**复制并回你（**`v1.6.3` 起 `--token-stdin` 已原生支持全部 7 种格式**）：
        1. Network 任意接口右键 **`Copy -> Copy as cURL (cmd)`** 或 **`Copy as cURL (bash)`**（**最省事，不用敲任何命令**）；
        2. **`Copy as PowerShell`** / **`Copy as fetch`**；
@@ -176,9 +177,12 @@
   - 接入真实企业前**务必清除演示环境变量**再起服：
     - Windows：`Remove-Item Env:SMB_DEMO_MODE -ErrorAction SilentlyContinue; uv run smb serve --host 127.0.0.1 --port 8000`
     - macOS / Linux：`unset SMB_DEMO_MODE && uv run smb serve --host 127.0.0.1 --port 8000`
-  - **用原生浏览器打开**（先调 `GET /healthz` 确认 `200`）：
-    - Windows：`Start-Process "http://127.0.0.1:8000/setup"`
-    - macOS：`open "http://127.0.0.1:8000/setup"`
+  - **用 `smb open-cockpit` 在原生浏览器免填表打开（先调 `GET /healthz` 确认 `200`）**：
+    ```sh
+    # 自动创建本机老板账号（0600 落盘）并通过 60s 仅本机回环一次性票据直接跳进 /cockpit
+    uv run smb open-cockpit --port 8000
+    ```
+    （仅当老板明确要配置多员工账号或自行设密码时，才打开 `http://127.0.0.1:8000/setup`。）
 
   <details>
   <summary>可选高级服务器模式（仅已有 Docker/PG 服务器时参考，老板电脑跳过）</summary>
@@ -202,13 +206,13 @@
 2. **向老板只问一句话（零聊天密码）**：
    > “请问您用的是上面哪家 ERP？我直接弹开非无痕登录窗（或打开您平时用的浏览器）由您亲手登录并拖过滑块——密码全程不进聊天框，登录完自动拉取近 30 天数据进看板（如果您更习惯直接导表，把 Excel/CSV 放进当前文件夹也行）！”
 3. **带滑块系统（以舟谱 `zhoupu` 为例）的三级确定性熔断链**：
-   - **① 首选（免 F12 非无痕原生桌面窗）**：
+   - **① 首选（v1.6.4 独立非无痕 Edge/Chrome 窗 · 免 F12 免复制）**：
      ```sh
      uv run smb fetch run zhoupu --tenant default --days 30 --manual
      ```
-     - 已默认 `private_mode=False`（非无痕独立 `storage_path`），并内置 **20 秒白屏/IE 内核自检熔断**与纯 Win32 置顶（零 COM）。
-     - 若返回 `ok: true` → 自动取 14 天令牌、拉数并入库完成！（后续 `--days 90` 增量补历史、日常刷新复用缓存免重登。）
-   - **② 二级熔断（只触发一次！若 `--manual` 返回 `WEBVIEW_BLANK_SCREEN` / `WEBVIEW_MSHTML_FALLBACK` 或老板反馈白屏/滑块未过，立即切换，绝不弹第 2 次窗）**：
+     - 默认拉起**独立非无痕原生 Edge / Chrome 窗口**（专用 `--user-data-dir`，不扫描用户日常 Cookie 库、不关闭日常浏览器），通过本机 `127.0.0.1` CDP 自动只读获取登录后的 14 天 `authorization` 令牌（含 `HttpOnly`）；若环境无 Edge/Chrome，自动回退一次非无痕系统 WebView（20 秒白屏熔断）。
+     - 老板在弹出窗内亲登+拖滑块后，立即返回 `ok: true` → 自动拉数并入库完成！（后续 `--days 90` 增量补历史、日常刷新复用缓存免重登。）
+   - **② 二级熔断（只触发一次！若 `--manual` 返回 `BROWSER_CDP_UNAVAILABLE` / `WEBVIEW_BLANK_SCREEN` / `WEBVIEW_MSHTML_FALLBACK` 或老板反馈滑块未过，立即切换，绝不弹第 2 次窗）**：
      - 唤起电脑原生默认正常浏览器：
        - Windows：`Start-Process "https://portal.zhoupudata.com/saas/tologin"`
        - macOS：`open "https://portal.zhoupudata.com/saas/tologin"`
@@ -221,7 +225,7 @@
        - macOS：`pbpaste | uv run smb fetch run zhoupu --tenant default --days 30 --token-stdin`
    - **③ 三级熔断（老板不想操作 F12 或连续遇阻时）**：请老板从 ERP 导出 `.xlsx` / `.csv` 放入工作区，运行 `uv run smb connectors`（`zhoupu-erp` / `lakala-yunzhanggui` / `qince-sfa` / `generic-l1-erp`）完成 `configure` -> `--dry-run` -> 导入，0 登录点亮看板。
 4. **无滑块直连系统（拉卡拉 / 中科 / 助航）**：请老板在本地交互终端无回显输入账号密码（`uv run smb fetch run <系统> --tenant default --days 30`），不经过聊天框。
-5. **验收并大白话汇报**：核对 `/healthz` == `ok`、`--dry-run` 或入库行数、覆盖日期及待核项，提示老板在原生浏览器打开 `http://127.0.0.1:8000/setup` 建老板账号后直达 `/cockpit`。
+5. **免填表单直达看板并大白话汇报**：核对 `/healthz` == `ok`、`--dry-run` 或入库行数、覆盖日期及待核项后，运行 `uv run smb open-cockpit --port 8000` 自动初始化本机老板账号并在系统原生浏览器直达 `/cockpit`（无需让老板填 `/setup`）。
 
 #### Step 4：跨平台安全热更新协议（Hot-Update Loop）
 
@@ -274,4 +278,4 @@
    ```sh
    uv run python scripts/check_public_surface.py ./.tmp_feedback
    ```
-3. 展示脱敏摘要请老板确认后，使用 `gh issue create --repo shangmao-bot/shangmao-bot --label "bug,ai-auto-feedback" --title "[v1.6.3 自动反馈] <一句话报错摘要>" --body-file ./.tmp_feedback/feedback.md` 提交，或保存为 `待提交开发者故障单_已脱敏.md` 附 Issue 链接请老板粘贴提交。
+3. 展示脱敏摘要请老板确认后，使用 `gh issue create --repo shangmao-bot/shangmao-bot --label "bug,ai-auto-feedback" --title "[v1.6.4 自动反馈] <一句话报错摘要>" --body-file ./.tmp_feedback/feedback.md` 提交，或保存为 `待提交开发者故障单_已脱敏.md` 附 Issue 链接请老板粘贴提交。

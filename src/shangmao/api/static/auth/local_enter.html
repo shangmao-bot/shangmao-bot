@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>正在进入老板驾驶舱 · 啄客AI</title>
+  <link rel="icon" type="image/svg+xml" href="/static/brand/logo-favicon.svg">
+  <link rel="stylesheet" href="/static/auth/auth.css">
+</head>
+<body>
+  <main class="auth-shell">
+    <section class="auth-card" aria-label="本机免填表直达驾驶舱">
+      <div class="auth-brand">
+        <div class="auth-logo" aria-hidden="true">
+          <img src="/static/brand/logo-mark.svg" alt="" width="44" height="44">
+        </div>
+        <div>
+          <h1>正在进入本地经营看板</h1>
+          <p>仅限本机 127.0.0.1 一次性安全验证 · 用完即作废</p>
+        </div>
+      </div>
+
+      <div id="local-enter-status" class="auth-banner info">
+        正在核验本机一次性直达凭证并为您自动登录老板驾驶舱…
+      </div>
+      <div id="local-enter-error" class="auth-banner err hidden" role="alert"></div>
+
+      <div class="auth-links">
+        <a href="/login">员工账号密码登录</a>
+        <a href="/setup">首次管理员初始化</a>
+      </div>
+    </section>
+
+    <footer class="auth-footer">
+      <!--SMB_AGPL_FOOTER-->
+    </footer>
+  </main>
+
+  <script src="/static/auth/local_enter.js"></script>
+</body>
+</html>

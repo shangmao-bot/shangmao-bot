@@ -11,7 +11,7 @@
 > **能力边界与防卡死铁律（先读后干）**
 > - **终极目标**：在老板本机把真实授权的 ERP 经营数据安全、只读、准确地拉进本地 PostgreSQL，并在**电脑系统原生浏览器**中点亮可追原单的本地看板（以老板看到真实生意数字且敢用为唯一终点）。
 > - **优先手段**：优先复用仓库现成的 `smb setup-security`、`smb db start`（免 Docker，绝不碰 `wsl.exe`）与 `smb fetch`（10 套只读抓取器：带滑块系统首选非无痕桌面窗 `--manual` 由老板亲登，遇 `WEBVIEW_BLANK_SCREEN`/白屏/风控**立刻单次熔断**改用电脑原生正常浏览器 + `--token-stdin`（已支持 `Copy as cURL`、`copy(document.cookie)` 等 7 种格式），或直接走 `smb connectors` 导表入库；无滑块直连系统在本地终端无回显输入）。
-> - **六条安全与防卡死红线（绝不可触碰）**：① 只读不写生产 ERP（严格引入 `readonly_guard.py` 并先跑 `--dry-run`）；② **100% 零对话密码**（明文密码绝不进聊天框、命令行、`echo` 历史或日志，严禁偷读无关目录或扫描浏览器 Cookie 库）；③ **严禁使用无痕/隐私浏览器或 WorkBuddy 等 AI 内置浏览器过滑块**，必须使用系统原生非无痕桌面窗 `--manual` 或电脑原生默认正常浏览器（Edge/Chrome/Safari）；④ 严禁在 Windows 用 COM 置顶（禁 `New-Object -ComObject`）或只在 AI 内置预览面板打开 `/setup`/`/cockpit`；⑤ 严禁大模型算账或对缺失数据补零（`NULL ≠ 0`）；⑥ 五级状态诚实汇报，升级前先停旧 `smb serve` 后台进程。
+> - **六条安全与防卡死红线（绝不可触碰）**：① 只读不写生产 ERP（严格引入 `readonly_guard.py` 并先跑 `--dry-run`）；② **100% 零对话密码**（明文密码绝不进聊天框、命令行、`echo` 历史或日志，严禁偷读无关目录或扫描浏览器 Cookie 库）；③ **严禁使用无痕/隐私浏览器或 WorkBuddy 等 AI 内置浏览器过滑块**，`v1.6.4` 起 `--manual` 默认拉起**独立非无痕 Edge/Chrome 窗口 + 本机 CDP 自动取牌（零 F12）**；④ 严禁在 Windows 用 COM 置顶（禁 `New-Object -ComObject`）、严禁跑临时 ConPTY 探测脚本，也不只在 AI 内置预览面板打开 `/setup`/`/cockpit`（单机默认 `uv run smb open-cockpit` 免填 `/setup`）；⑤ 严禁大模型算账或对缺失数据补零（`NULL ≠ 0`）；⑥ 五级状态诚实汇报，升级前先停旧 `smb serve` 后台进程。
 
 1. **先了解这家企业。** 从用户的话中提取角色、经营问题和可用来源，缺什么再问什么。把问题落成一个可以验收的页面，例如“按线路看本周实发、退货和净发，并能打开原单”。
 2. **看仓库已有哪些能力。** 阅读[企业 AI 接入与贡献说明](docs/for-agents.md)、**[ERP 只读抓数与 8 表标准适配完全手册](docs/erp-fetch-playbook.md)**（汇总 10 套财务/进销存系统 6 大抓数范式与低等级 AI 分流决策树）、**[舟谱 11 接口字段规范](fetchers/zhoupu/API_SPEC.md)**、[经营事实与取数口径](经营事实与取数口径_V0.1.md)和[商品识别与业务术语](商品识别与业务术语共建方案.md)。对照[标准包](src/shangmao/ingest/standard_package.py)与[查询注册表](src/shangmao/semantic/registry.py)，列明可以直接复用的入口和本次缺少的一段。
@@ -70,8 +70,9 @@ SMB_DEMO_MODE=1 uv run smb serve --port 8000
 uv run smb serve --lan --port 8000
 ```
 
-在浏览器可按需打开全套零外链本地工作台（已打通统一顶栏导航，登录后电脑默认直达 `/cockpit`、手机自动进 `/m`，手机直接访问 `/` 亦自动跳转 `/m`，未初始化时可从 `/setup` 建号）：
-- `http://127.0.0.1:8000/setup` — 首次开箱初始化首位老板/管理员账号（`boss`/`admin`），随后在驾驶舱右上角「👥 账号与权限」中为财务/运营/供应链/业务员开号分权、配置企微/飞书/钉钉群早晚报
+在浏览器可按需打开全套零外链本地工作台（已打通统一顶栏导航，单机默认运行 `uv run smb open-cockpit --port 8000` 免填 `/setup` 直达 `/cockpit`，登录后电脑默认直达 `/cockpit`、手机自动进 `/m`，手机直接访问 `/` 亦自动跳转 `/m`，需要多账号时亦可从 `/setup` 建号）：
+- `uv run smb open-cockpit --port 8000` — 一键免填 `/setup` 自动创建 `0600` 本机老板账号并通过 60 秒仅本机回环一次性票据在系统原生浏览器直达 `/cockpit`
+- `http://127.0.0.1:8000/setup` — 可选：手动开箱初始化首位老板/管理员账号（`boss`/`admin`），随后在驾驶舱右上角「👥 账号与权限」中为财务/运营/供应链/业务员开号分权、配置企微/飞书/钉钉群早晚报
 - `http://127.0.0.1:8000/login` — 员工账号登录页（支持防爆破锁定与安全会话 Cookie）
 - `http://127.0.0.1:8000/cockpit?demo=1` — PC 十视角经营驾驶舱（离线 ECharts 6.1.0、内置「啄客AI 参谋」参谋鸟对话机器人、积木/AI 自定义模块、「看板更新」免重启签名热更新、「AI工作台」只读密钥、「手机扫码」60 秒免密授权）
 - `http://127.0.0.1:8000/m`（或 `/cockpit/m`） — 单手竖屏移动端经营驾驶舱

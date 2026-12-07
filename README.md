@@ -20,7 +20,7 @@
 >
 > 1. 把本仓库地址（`https://github.com/shangmao-bot/shangmao-bot`）或国内高速镜像站（`https://xinjingxiao.com/zhuoke/?from=github`）发给 WorkBuddy / Cursor / Claude Code / Codex 等 AI 助手（或把说明书与 ERP 导表放进同一个文件夹打开）；
 > 2. AI 会先运行只读前置体检（`scripts/preflight.sh` / `scripts/preflight.ps1`），**无需安装 Docker Desktop，也不用管理员权限**，自动拉取最新 `v1.*` 代码（直连 GitHub 慢时可自动切换国内镜像压缩包并校验 SHA-256）、执行 `uv run smb db start` 拉起内置便携 PostgreSQL 16 与 `uv run smb setup-security` 安全建库并启动看板；
-> 3. **你在自己电脑浏览器打开 `http://127.0.0.1:8000/setup` 亲自输入管理员账号密码**即可看到经营看板——后台自动挂载群早晚报定时推送，后续官方出新版本可安全热更新，遇到报错可自动脱敏回传修复！
+> 3. **你在弹出的独立原生窗口登录 ERP 并拖过滑块，AI 无需让你按 F12 也不用你填 `/setup` 管理员密码**，直接运行 `uv run smb open-cockpit` 就能在本地浏览器直达老板看板——后台自动挂载群早晚报定时推送，后续官方出新版本可安全热更新，遇到报错可自动脱敏回传修复！
 
 ---
 
@@ -45,11 +45,11 @@ SMB_DEMO_MODE=1 SMB_LINK_SECRET=demo-local-only-secret-0123456789 uv run smb ser
 
 ---
 
-## 核心能力全景（v1.6.3 开源正式版）
+## 核心能力全景（v1.6.4 开源正式版）
 
-- **全平台免 Docker + 免 F12 非无痕弹窗（20 秒白屏熔断）+ `Copy as cURL` 全格式导入（v1.6.0～v1.6.3）**：
+- **全平台免 Docker + 独立原生浏览器零 F12 取牌 + 免填 `/setup` 直达看板（v1.6.0～v1.6.4）**：
   - **免 Docker 便携原生 PostgreSQL 16（v1.6.0）**：无需安装或启动 Docker Desktop，无需管理员/WSL2；新增 `uv run smb db start` / `stop` / `status`，首次运行自动从阿里云 Maven 下载并校验固定 SHA-256（Windows x64 仅约 22.5 MB），100% 保留 `FORCE ROW LEVEL SECURITY` 硬隔离与全部迁移；
-  - **防白屏挂死熔断 + 全格式令牌导入（v1.6.1～v1.6.3）**：禁用 Windows WebView2 无痕模式（`private_mode=False`）并改用纯 Win32 无 COM 激活；内置 IE (`mshtml`) 内核秒熔断与 **20 秒白屏自检自动关窗**（`WEBVIEW_BLANK_SCREEN`），绝不白屏挂死 10 分钟；一旦桌面窗白屏或遇风控，立即切原生 Edge/Chrome/Safari 正常窗口 + `--token-stdin`（支持 `Copy as cURL (cmd/bash)`、`Copy as PowerShell`、`Copy as fetch`、`copy(document.cookie)`、`authorization:`、裸 JWT、JSON 全部 7 种格式）或 `smb connectors` 免登录导表，严禁 AI 内置浏览器/无痕模式过滑块。
+  - **独立非无痕 Edge/Chrome CDP 自动取牌 + 零表单 `smb open-cockpit`（v1.6.1～v1.6.4）**：`--manual` 首选专用 `--user-data-dir` 拉起真实非无痕 Edge/Chrome 窗口（绝不扫日常 Cookie 库、绝不关闭日常浏览器），本机 `127.0.0.1` CDP 自动捕获登录后 `authorization` 令牌（零 F12），异常自动熔断一次回退 WebView（20 秒白屏熔断）或 `--token-stdin`（7 种复制格式全支持）或 `smb connectors` 免登录导表；新增 `uv run smb open-cockpit` 自动 `0600` 建本地老板账号并用 60 秒仅本机回环一次性票据免填 `/setup` 直开 `/cockpit`。
 
 - **Windows 11 中文环境开箱修复与零外传安全加固（v1.5.1）**：修复中文 Windows（CP936/GBK）下 `alembic.ini` 注释解码崩溃、`home.html` 首页 `/` 500 报错、`preflight.ps1` 磁盘空间检测误报及 `smb doctor` 演示租户误标问题；同步合入 `0030` 知识库双向脱敏回流默认零外传闸门、MCP 零外发硬锁及 `cloud_base_url` SSRF/HTTPS 防护。
 

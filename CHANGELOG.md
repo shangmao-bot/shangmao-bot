@@ -1,10 +1,20 @@
 # 更新日志（Changelog）
 
-> **版本编号说明（2026-12-06）**：现行版本语义为 **1.x**（最新 `v1.6.3`，2026-12-06）。
+> **版本编号说明（2026-12-07）**：现行版本语义为 **1.x**（最新 `v1.6.4`，2026-12-07）。
 > 仓库内同时存在 `v2.1.x` 系列 Tag（2026-12-01～12-02），那是**旧编号体系遗留**，不是"比 1.5.1 更新"。
 > 按版本排序请用日期：`git for-each-ref --sort=-creatordate refs/tags`。
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 约定记录「啄客AI」（原经销商AI参谋 / 商贸Bot）公开版的重要变更。
+
+## [1.6.4] - 2026-12-07（独立原生 Edge/Chrome CDP 零 F12 自动取牌 + 免填 `/setup` 零表单直达看板 + 零 ConPTY）
+
+- **新增独立非无痕系统原生浏览器 + 本机回环 CDP 自动抓牌（`fetchers/_shared/native_browser_cdp.py` + `fetchers/zhoupu/login_grab_jwt.py`）**：
+  - 彻底解决“用户已在普通浏览器登录却无法交出令牌，AI 又反复引导 F12 复制”的断桥体验，并全面兼容禁用 `pywebview`/ConPTY 的 AI 沙箱；
+  - `--manual`（`--engine auto|browser` 默认）使用专用 `--user-data-dir` 拉起独立的原生非无痕 Edge/Chrome 窗口（绝不扫描日常 Cookie 库、绝不关闭日常浏览器、绝不用无痕或 `--enable-automation`），通过 `127.0.0.1` 随机空闲端口纯标准库 WebSocket 只读调用 `Network.getCookies`（含 `HttpOnly`），老板登录并拖过滑块瞬间自动捕获 14 天 JWT 并优雅收窗，**零 F12、零复制**；不可用时（`BROWSER_CDP_UNAVAILABLE`）单次熔断回退原生 WebView 或 `--token-stdin`。
+- **新增免填 `/setup` 管理员表单、仅本机回环一次性直达入口（`smb open-cockpit` + `/local-enter`）**：
+  - `src/shangmao/auth/service.py` 新增 `ensure_local_boss_account()`：尚无活跃管理员时自动生成强密码创建本机 `boss` 账号并将凭据原子 `0600`（`O_NOFOLLOW`）写入 `$SHANGMAO_HOME/local_boss_credentials.json`；
+  - `src/shangmao/api/auth_routes.py` 新增严格校验底层 TCP 回环来源的 `GET /local-enter` 与 `POST /api/auth/local-enter`（严格 `X-SMB-CSRF: 1`、非回环硬拒 403、60 秒单次票据消费即作废），配合 `uv run smb open-cockpit --port 8000` 一键在系统原生浏览器自动登录直达 `/cockpit`，彻底免去单机老板手填管理员表单与系统设置。
+- **全面非交互化改造 & 更新指南**：`native_browser_cdp` 全程 `DEVNULL` 启动子进程，AI 指南明确禁止临时 ConPTY/伪终端探测脚本与强迫单机老板填 `/setup`。
 
 ## [1.6.3] - 2026-12-06（WebView2 白屏 20 秒自动关窗熔断 + `Copy as cURL` 全格式解析 + WorkBuddy 能力边界重写）
 

@@ -1,7 +1,7 @@
 <!-- ZHUOKE_AI_PUBLIC_AGENTS_ENTRYPOINT -->
 # 啄客AI（商贸Bot）· 面向用户侧 AI 助手的执行入口（AGENTS.md）
 
-欢迎接手「啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.6.3）」开源仓库。
+欢迎接手「啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.6.4）」开源仓库。
 
 ## 0. 能力边界与防卡死熔断铁律（执行前必读）
 
@@ -9,10 +9,10 @@
 
 1. **绝不碰 Docker Desktop 或 `wsl.exe`**：许多 AI 沙箱禁止调用 `wsl.exe`。一律使用免 Docker 便携原生 PostgreSQL 16（`uv run smb db start`），不要安装或要求老板启动 Docker Desktop。
 2. **绝不在 Windows 使用 COM 对象置顶窗口（严禁 `New-Object -ComObject`）**：部分策略禁止 COM 实例化。`login_grab_jwt.py` 已内置纯 Win32 激活；需人工切换窗口时直接文字提醒老板，绝不写 COM 置顶脚本。
-3. **绝不只在 AI 内置预览面板打开 `/setup` 或 `/cockpit`**：本系统安全响应头禁止被 iframe 嵌入，AI 内置预览面板必白屏。必须先确认 `/healthz` 返回 `200`，再用 `Start-Process`（Windows）或 `open`（macOS）在**电脑系统原生浏览器**中打开 `http://127.0.0.1:<端口>/setup` 或 `/cockpit`。
+3. **绝不只在 AI 内置预览面板打开 `/setup` 或 `/cockpit`（且单机默认 `smb open-cockpit` 免填 `/setup`）**：本系统安全响应头禁止被 iframe 嵌入，AI 内置预览面板必白屏。必须先确认 `/healthz` 返回 `200`；单机自用时**直接运行 `uv run smb open-cockpit --port 8000`**（自动创建 `0600` 本机老板账号并以 60s 仅本机回环一次性票据直开原生浏览器进 `/cockpit`，无需老板手填 `/setup`），**严禁执行临时 ConPTY/伪终端窗口探测脚本**（一律走非交互 CLI）。
 4. **单次止损熔断铁律（绝不连弹第 2/3/4 次窗）**：
-   - `v1.6.3` 起，`--manual` 系统原生桌面窗已内置 IE (`mshtml`) 秒级熔断与 **20 秒白屏自检自动关窗**（`WEBVIEW_BLANK_SCREEN` / `WEBVIEW_MSHTML_FALLBACK`）；
-   - 一旦出现上述报错、或老板反馈白屏/滑块未过，**立刻止损切二级方案，绝不重复弹窗**：用 `Start-Process` / `open` 拉起电脑原生默认正常浏览器 + `--token-stdin`（已支持 `Copy as cURL (cmd/bash)`、`Copy as PowerShell`、`Copy as fetch`、`copy(document.cookie)`、`authorization:`、裸 JWT、JSON 全部 7 种格式）；若仍受阻，经老板同意切三级方案 `smb connectors` 免登录导表。
+   - `v1.6.4` 起，`--manual` 默认采用 **`browser` 引擎：拉起独立非无痕系统原生 Edge / Chrome 窗口**（专用 `--user-data-dir`，绝不扫描日常 Cookie 库）并通过 `127.0.0.1` 回环 CDP 自动取牌（**0 次 F12、0 复制粘贴**）；仅当 `BROWSER_CDP_UNAVAILABLE` 时才回退一次系统 WebView（20 秒白屏/IE 秒熔断）；
+   - 一旦出现上述报错或老板反馈滑块未过，**立刻止损切二级方案，绝不重复弹窗**：用 `Start-Process` / `open` 拉起电脑原生默认正常浏览器 + `--token-stdin`（已支持 `Copy as cURL (cmd/bash)`、`Copy as PowerShell`、`Copy as fetch`、`copy(document.cookie)`、`authorization:`、裸 JWT、JSON 全部 7 种格式）；若仍受阻，经老板同意切三级方案 `smb connectors` 免登录导表。
 5. **100% 零对话密码 & 五条安全铁律（绝不可逾越）**：
    - ① **只读不写生产 ERP**：所有抓取与适配脚本必须经过 `fetchers/_shared/readonly_guard.py` 校验，先 `--dry-run` 再入库，大窗口先拉 `--days 30`；
    - ② **全程零聊天密码、零扫描 Cookie 库**：**绝不向老板索要明文密码到聊天框！** 密码绝不进对话记录、命令行 `--password` 参数、shell 历史或日志；**严禁自动扫描或导出老板任何浏览器/Profile 的本地 Cookie 库**（`--token-stdin` 只接受老板本人主动复制交出的令牌，仅原子 `0600` 落盘）；
@@ -30,7 +30,8 @@
        - **一键就绪（5 家）**：舟谱云管家（`zhoupu`）、拉卡拉云掌柜（`lakala`）、中科 B2B（`zhongke-b2b`）、助航 ERP（`zhuhang`）、管家婆 A8 内网数据包（`guanjiapo-a8`）；
        - **首次抓会话后自动拉（3 家）**：益分销（`yifenxiao`）、用友 T+（`yonyou-tplus`）、用友好业财（`yongyou-haoyecai`）；
        - **实验性（2 家，推荐 `smb connectors` 导表）**：勤策 SFA（`qince`）、来肯蜂翅（`laiken-fengchi`）。
-     - **带滑块系统（如舟谱）**：① 首选免 F12 运行 `uv run smb fetch run zhoupu --tenant default --days 30 --manual`（非无痕桌面窗，内置 20 秒白屏/IE 内核自检熔断与 Win32 无 COM 激活）；② 一旦白屏/退化/风控受阻，**立即熔断不再重复弹窗**，改用 `Start-Process` / `open` 唤起电脑原生正常浏览器（Edge/Chrome/Safari）请老板亲登并复制 `Copy as cURL (cmd/bash)` / `Copy as PowerShell` / `copy(document.cookie)` / `authorization` Value 之一，经 `Get-Clipboard` / `pbpaste | uv run smb fetch run zhoupu --tenant default --days 30 --token-stdin` 导入拉数（先 30 天点亮看板，再按需 `--days 90` 补齐）；③ 若不想碰 F12，直接引导老板导出 `.xlsx`/`.csv` 放进工作区走 `smb connectors` 导表入库。
+     - **带滑块系统（如舟谱）**：① **首选零 F12**：运行 `uv run smb fetch run zhoupu --tenant default --days 30 --manual` 拉起独立非无痕原生 Edge/Chrome 窗口（专用目录，绝不扫日常 Cookie），老板亲登+拖滑块后本机 CDP 自动取 14 天令牌并拉数入库（无需按 F12）；② 一旦报 `BROWSER_CDP_UNAVAILABLE`/`WEBVIEW_BLANK_SCREEN`/`WEBVIEW_MSHTML_FALLBACK` 或风控受阻，**立即熔断不再重复弹窗**，改用 `Start-Process` / `open` 唤起电脑原生正常浏览器请老板亲登并复制 `Copy as cURL` / `copy(document.cookie)` / `authorization` 之一，经 `--token-stdin` 导入拉数；③ 不想碰 F12 则直接导 `.xlsx`/`.csv` 走 `smb connectors`。
+     - **免填表打开看板**：`smb serve` 启动且 `/healthz` 返回 200 后，直接运行 `uv run smb open-cockpit --port 8000` 自动初始化本机老板账号并在原生浏览器打开 `/cockpit`。
      - **无滑块直连系统（拉卡拉/中科/助航）**：引导老板在本地终端交互无回显输入（`uv run smb fetch run <系统> --tenant default --days 30`），密码绝不进聊天框。
      - **未知新 ERP**：先读 [docs/erp-fetch-playbook.md](docs/erp-fetch-playbook.md) 与 [fetchers/zhoupu/API_SPEC.md](fetchers/zhoupu/API_SPEC.md)，严格引入 `readonly_guard.py` 并先 `--dry-run`。
 - 接入 WorkBuddy / Claude / Cursor 只读查数 MCP 时，阅读 [docs/workbuddy-mcp-guide.md](docs/workbuddy-mcp-guide.md)。

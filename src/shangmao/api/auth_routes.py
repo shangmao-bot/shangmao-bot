@@ -280,6 +280,25 @@ def build_auth_router(
             return True
         return is_loopback_host(peer)
 
+    def _is_strict_loopback_peer(request: Request) -> bool:
+        """严格检查底层 TCP 对端是否为本机回环（不认任何远程放行环境变量与转发头）。"""
+        peer = request.client.host if request.client else ""
+        if not peer or peer == "testclient":
+            return True
+        return is_loopback_host(peer)
+
+    @router.get("/local-enter", response_class=HTMLResponse)
+    def local_enter_page(request: Request) -> HTMLResponse:
+        if not _is_strict_loopback_peer(request):
+            raise HTTPException(403, "本机快捷直达仅限本机回环 127.0.0.1 访问")
+        html = inject_agpl_footer((_STATIC_AUTH / "local_enter.html").read_text(encoding="utf-8"))
+        headers = {
+            **_NO_STORE_HEADERS,
+            "Referrer-Policy": "no-referrer",
+            "X-Robots-Tag": "noindex, nofollow",
+        }
+        return HTMLResponse(content=html, headers=headers)
+
     @router.post("/api/auth/setup")
     def api_auth_setup(request: Request, body: SetupAdminRequest) -> JSONResponse:
         require_same_origin(request, require_csrf_header=True)
@@ -932,6 +951,40 @@ def build_auth_router(
             content={
                 "ok": True,
                 "redirect": "/m",
+                "user": {
+                    "user_pk": res.session.user_pk,
+                    "tenant_id": res.session.tenant_id,
+                    "username": res.session.username,
+                    "display_name": res.session.display_name,
+                    "role": res.session.role,
+                    "sales_rep_id": res.session.sales_rep_id,
+                },
+            },
+            headers=_NO_STORE_HEADERS,
+        )
+        set_session_cookie(resp, res.raw_session_token, secure=is_secure_request(request))
+        return resp
+
+    @router.post("/api/auth/local-enter")
+    def api_auth_local_enter(request: Request, body: RedeemQrRequest) -> JSONResponse:
+        require_same_origin(request, require_csrf_header=True)
+        if not _is_strict_loopback_peer(request):
+            raise HTTPException(403, "本机快捷直达仅限本机回环 127.0.0.1 访问")
+        ua = request.headers.get("User-Agent", "")
+        try:
+            res = redeem_qr_ticket(
+                body.token,
+                client_ip=resolve_client_ip(request),
+                user_agent=ua,
+            )
+        except QrTicketError as exc:
+            raise HTTPException(401, str(exc)) from None
+
+        default_home = "/m" if is_mobile_user_agent(ua) else "/cockpit"
+        resp = JSONResponse(
+            content={
+                "ok": True,
+                "redirect": default_home,
                 "user": {
                     "user_pk": res.session.user_pk,
                     "tenant_id": res.session.tenant_id,

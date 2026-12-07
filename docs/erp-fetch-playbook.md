@@ -213,7 +213,7 @@ Q4: 落地顺序（化大为小，先通最小闭环！）
 #### Step 1：先判断范式，用最省力的合规方式拿只读会话（绝不绕验证码、绝不扫浏览器 Cookie 库）
 - 按 4.1 决策树先问老板 2 句话：① 有没有网页版网址？② 登录时有没有滑块/扫码/短信码？
 - 无滑块 → 先测纯 Python `urllib.request` 直登（范式一/三）；
-- 有滑块/扫码 → **严禁弹出无痕浏览器或 AI 内置浏览器，也绝不连弹多次桌面窗！** 首选用已禁用无痕模式的系统原生非无痕桌面窗（`private_mode=False`，自带 20 秒白屏/IE 内核熔断）；一旦白屏或遇风控**立即熔断**请老板用电脑原生默认正常浏览器（Edge/Chrome/Safari 正常窗口）登录并复制 `Copy as cURL (cmd/bash)` / `copy(document.cookie)` / `authorization` 走 `--token-stdin`（全支持），或直接走 `smb connectors` 免登录导表；
+- 有滑块/扫码 → **严禁弹出无痕浏览器或 AI 内置浏览器，也绝不连弹多次窗！** 首选拉起独立非无痕原生 Edge/Chrome 窗口 + 本机回环 CDP（`--manual`，零 F12 且绝不扫日常浏览器 Cookie 库，不可用时自动回退一次原生 WebView 20 秒白屏熔断）；一旦受阻**立即熔断**请老板用电脑原生默认正常浏览器（Edge/Chrome/Safari 正常窗口）登录并复制 `Copy as cURL (cmd/bash)` / `copy(document.cookie)` / `authorization` 走 `--token-stdin`（全支持），或直接走 `smb connectors` 免登录导表；
 - 复杂财务云（用友/金蝶/畅捷通等）→ 走范式四两段式，不要浪费时间去逆向混淆 JS！
 
 #### Step 2：抓包定位真正的只读业务接口（去噪 + 穿 iframe + 零 PII 落盘）

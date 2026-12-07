@@ -94,8 +94,9 @@ FETCHER_SPECS: tuple[FetcherSpec, ...] = (
         required_fields=("account", "password"),
         optional_fields=("host", "token", "cid", "uid"),
         notes=(
-            "必须使用电脑原生非无痕浏览器（Edge/Chrome/Safari 正常窗口 + --token-stdin）"
-            "或非无痕系统原生桌面窗（--manual，macOS WKWebView / Windows Edge WebView2），"
+            "首选 `--manual` 拉起独立非无痕系统原生浏览器窗口（Edge/Chrome 专用配置目录，"
+            "绝不扫描日常浏览器 Cookie 库，本机回环 CDP 零 F12 自动取牌；失败时自动熔断回退"
+            "非无痕系统 WebView 或原生正常浏览器 + `--token-stdin`）。"
             "严禁无痕模式/AI 内置浏览器过滑块。"
         ),
     ),
@@ -1194,6 +1195,16 @@ def run_auto_fetch(
                     repo_root=repo_root,
                 )
                 if not login_res.get("ok"):
+                    jwt_err_code = str(login_res.get("error_code") or "").strip()
+                    jwt_fallback_hint = str(login_res.get("fallback_hint") or "").strip()
+                    jwt_raw_msg = str(login_res.get("message") or "登录换取令牌失败")
+                    if jwt_err_code and jwt_err_code not in jwt_raw_msg:
+                        jwt_raw_msg = f"[{jwt_err_code}] {jwt_raw_msg}"
+                    jwt_warns: list[str] = []
+                    if jwt_fallback_hint:
+                        jwt_warns.append(
+                            f"建议降级动作({jwt_err_code or 'LOGIN_FAILED'}): {jwt_fallback_hint}"
+                        )
                     return AutoFetchResult(
                         ok=False,
                         system_id=spec.system_id,
@@ -1202,9 +1213,8 @@ def run_auto_fetch(
                         out_dir=str(target_dir),
                         dry_run=dry_run,
                         stage="login",
-                        message=_redact_text(
-                            str(login_res.get("message") or "登录换取令牌失败"), creds
-                        ),
+                        warnings=jwt_warns,
+                        message=_redact_text(jwt_raw_msg, creds),
                     )
                 cfg_path_for_run = token_config_path(home_dir, spec.system_id)
         elif spec.auth_kind == "direct_password":

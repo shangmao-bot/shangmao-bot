@@ -9,10 +9,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import re
+import secrets
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import Engine, text
@@ -36,7 +40,8 @@ from shangmao.auth.sessions import (
     revoke_user_sessions,
 )
 from shangmao.db.engine import app_engine
-from shangmao.db.session import STAFF_ROLES, system_session
+from shangmao.db.session import STAFF_ROLES, owner_session, system_session
+from shangmao.instance_env import trusted_instance_dir
 
 ALL_USER_ROLES: frozenset[str] = frozenset((*STAFF_ROLES, "sales"))
 ADMIN_USER_ROLES: frozenset[str] = frozenset({"boss", "admin"})
@@ -796,6 +801,132 @@ def list_auth_audit_logs(
     ]
 
 
+def _atomic_write_json_0600(target: Path, payload: dict[str, Any]) -> None:
+    """原子 0600 + O_NOFOLLOW 安全写入凭据文件（拒绝符号链接，零宽权限窗口）。"""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        if target.parent.is_symlink():
+            raise AuthError(f"安全拦截：实例目录不得为符号链接（{target.parent}）", status_code=400)
+        if target.is_symlink():
+            raise AuthError(f"安全拦截：凭据文件不得为符号链接（{target}）", status_code=400)
+    raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    if os.name != "nt" and tmp.is_symlink():
+        tmp.unlink()
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(tmp), flags, 0o600)
+    try:
+        try:
+            view = memoryview(raw)
+            written = 0
+            while written < len(raw):
+                written += os.write(fd, view[written:])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if os.name != "nt":
+            os.chmod(tmp, 0o600)
+        os.replace(tmp, target)
+        if os.name != "nt":
+            os.chmod(target, 0o600)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
+def ensure_local_boss_account(
+    *,
+    tenant_id: str = "default",
+    runtime_dir: Path | None = None,
+    engine: Engine | None = None,
+) -> dict[str, Any]:
+    """确保本机至少存在 1 个活跃老板账号（无账号时自动设密 0600 落盘，免填表单）。"""
+    eng = engine if engine is not None else app_engine()
+    resolved_dir = (
+        runtime_dir.expanduser().resolve()
+        if runtime_dir is not None
+        else trusted_instance_dir()
+    )
+    cred_path = resolved_dir / "local_boss_credentials.json"
+    norm_tenant = normalize_tenant_id(tenant_id or "default")
+
+    if not has_any_admin(engine=eng):
+        effective_tenant = norm_tenant
+        if effective_tenant == "default":
+            try:
+                cand_count, sole_tid = detect_sole_data_tenant(engine=eng)
+            except Exception:
+                cand_count, sole_tid = 0, None
+            if cand_count == 1 and sole_tid:
+                effective_tenant = sole_tid
+            elif cand_count > 1:
+                raise AuthError(
+                    "检测到库内存在多个企业账套数据，请通过 --tenant 指定目标账套",
+                    status_code=409,
+                )
+
+        pw = f"Smb{secrets.token_urlsafe(18)}9a"
+        res = bootstrap_initial_admin(
+            tenant_id=effective_tenant,
+            username="boss",
+            display_name="本地老板",
+            password=pw,
+            role="boss",
+            client_ip="127.0.0.1",
+            user_agent="smb-open-cockpit",
+            engine=eng,
+        )
+        _atomic_write_json_0600(
+            cred_path,
+            {
+                "tenant_id": res.session.tenant_id,
+                "username": res.session.username,
+                "display_name": res.session.display_name,
+                "role": res.session.role,
+                "password": pw,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            },
+        )
+        return {
+            "user_pk": res.session.user_pk,
+            "tenant_id": res.session.tenant_id,
+            "username": res.session.username,
+            "display_name": res.session.display_name,
+            "role": res.session.role,
+            "created": True,
+            "credentials_file": str(cred_path),
+        }
+
+    with owner_session(engine=engine) as session:
+        sql = (
+            "SELECT user_pk, tenant_id, username, display_name, role"
+            " FROM sys_users"
+            " WHERE is_active = TRUE AND role IN ('boss', 'admin')"
+        )
+        params: dict[str, Any] = {}
+        if norm_tenant != "default":
+            sql += " AND tenant_id = :t"
+            params["t"] = norm_tenant
+        sql += " ORDER BY CASE WHEN role = 'boss' THEN 0 ELSE 1 END, user_pk ASC LIMIT 1"
+        row = session.execute(text(sql), params).mappings().first()
+
+    if row is None:
+        raise AuthError(f"账套 {norm_tenant} 下未找到活跃管理员账号", status_code=404)
+
+    return {
+        "user_pk": int(row["user_pk"]),
+        "tenant_id": str(row["tenant_id"]),
+        "username": str(row["username"]),
+        "display_name": str(row["display_name"]),
+        "role": str(row["role"]),
+        "created": False,
+        "credentials_file": str(cred_path) if cred_path.is_file() else None,
+    }
+
+
 __all__ = [
     "ADMIN_USER_ROLES",
     "ALL_USER_ROLES",
@@ -810,6 +941,7 @@ __all__ = [
     "change_own_password",
     "create_readonly_api_token",
     "create_user_account",
+    "ensure_local_boss_account",
     "has_any_admin",
     "list_auth_audit_logs",
     "list_user_accounts",

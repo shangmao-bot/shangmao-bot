@@ -47,6 +47,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from readonly_guard import redact_secrets, validate_http_url, write_secure_json
+from native_browser_cdp import launch_isolated_browser_and_poll_cookies
 from token_parser import normalize_jwt_token, parse_zhoupu_token_input
 
 DEFAULT_HOST = "https://portal.zhoupudata.com"
@@ -220,18 +221,23 @@ def _extract_auth_from_cookie_header(cookie_str: str) -> tuple[str, str]:
     return auth, cid
 
 
-def _resolve_webview_storage_dir(base_dir: Path | None = None) -> Path:
-    """解析非无痕系统 WebView 独立配置目录（Windows 非 ASCII 路径自动退避至 Public）。"""
+def _resolve_isolated_profile_dir(
+    base_dir: Path | None = None,
+    *,
+    default_subpath: tuple[str, ...] = ("webview_profile", "zhoupu"),
+    win_pub_sub: str = ".shangmao-webview",
+) -> Path:
+    """解析非无痕独立配置目录（Windows 非 ASCII 路径自动退避至 Public）。"""
     if base_dir is not None:
         candidate = base_dir.expanduser().resolve()
     else:
         env_home = (os.environ.get("SHANGMAO_HOME") or "").strip()
         root = Path(env_home).expanduser().resolve() if env_home else (Path.home() / ".shangmao")
-        candidate = root / "webview_profile" / "zhoupu"
+        candidate = root.joinpath(*default_subpath)
     if os.name == "nt" and not str(candidate).isascii():
         digest = hashlib.sha256(str(candidate).encode("utf-8")).hexdigest()[:12]
         pub = Path(os.environ.get("PUBLIC", r"C:\Users\Public"))
-        candidate = pub / ".shangmao-webview" / digest
+        candidate = pub / win_pub_sub / digest
     candidate.mkdir(parents=True, exist_ok=True)
     if os.name != "nt":
         try:
@@ -239,6 +245,68 @@ def _resolve_webview_storage_dir(base_dir: Path | None = None) -> Path:
         except OSError:
             pass
     return candidate
+
+
+def _resolve_webview_storage_dir(base_dir: Path | None = None) -> Path:
+    """解析非无痕系统 WebView 独立配置目录（Windows 非 ASCII 路径自动退避至 Public）。"""
+    return _resolve_isolated_profile_dir(
+        base_dir,
+        default_subpath=("webview_profile", "zhoupu"),
+        win_pub_sub=".shangmao-webview",
+    )
+
+
+def _is_valid_unexpired_jwt(raw_token: str) -> bool:
+    jwt = normalize_jwt(raw_token)
+    exp_iso = infer_exp_iso(jwt)
+    if not exp_iso:
+        return False
+    try:
+        exp_dt = datetime.fromisoformat(exp_iso.replace("Z", "+00:00"))
+        return exp_dt > datetime.now(timezone.utc)
+    except ValueError:
+        return False
+
+
+def _login_via_dedicated_browser(
+    host: str,
+    timeout_sec: int,
+    *,
+    profile_dir: Path | None = None,
+    startup_timeout_sec: float = 15.0,
+    poll_interval_sec: float = 1.0,
+    browser_binary: tuple[str, str] | None = None,
+) -> dict[str, Any]:
+    """使用独立非无痕 Edge/Chrome 窗口 + 本机回环 CDP 捕获 14 天令牌（零 F12、零扫日常库）。"""
+    login_url = f"{host.rstrip('/')}/saas/tologin"
+    target_host = (urlsplit(login_url).hostname or "portal.zhoupudata.com").lower()
+    resolved_dir = _resolve_isolated_profile_dir(
+        profile_dir,
+        default_subpath=("browser_profile", "zhoupu"),
+        win_pub_sub=".shangmao-browser",
+    )
+
+    def _extract_valid_cookies(cookies: list[dict[str, Any]]) -> tuple[str, str] | None:
+        auth, cid = _extract_auth_from_cookie_objects(cookies)
+        if auth and _is_valid_unexpired_jwt(auth):
+            return normalize_jwt(auth), cid
+        return None
+
+    print(
+        f"[舟谱登录] STATUS: engine=browser target={target_host}",
+        file=sys.stderr,
+        flush=True,
+    )
+    return launch_isolated_browser_and_poll_cookies(
+        login_url=login_url,
+        target_host=target_host,
+        profile_dir=resolved_dir,
+        cookie_extractor=_extract_valid_cookies,
+        timeout_sec=timeout_sec,
+        startup_timeout_sec=startup_timeout_sec,
+        poll_interval_sec=poll_interval_sec,
+        browser_binary=browser_binary,
+    )
 
 
 def _login_via_native_webview(
@@ -824,10 +892,16 @@ def _bootstrap_via_uv(
     return int(proc.returncode)
 
 
+def _prefer_dedicated_browser(engine: str, *, headed: bool, manual: bool) -> bool:
+    if engine == "browser":
+        return True
+    return engine == "auto" and manual
+
+
 def _prefer_native_webview(engine: str, *, headed: bool, manual: bool) -> bool:
     if engine == "native":
         return True
-    if engine == "playwright":
+    if engine in ("playwright", "browser"):
         return False
     # auto 模式：macOS / Windows 下有界面登录（含 --manual 与默认 --headed）一律优先原生 WebView
     return sys.platform in ("darwin", "win32") and (manual or headed)
@@ -910,7 +984,15 @@ def login_and_grab_jwt(
     storage_dir: Path | None = None,
     blank_check_sec: float = 20.0,
 ) -> dict[str, Any]:
-    """兼容入口：按平台与参数分发系统原生 WebView 或 Playwright 登录。"""
+    """兼容入口：按平台与参数分发独立原生浏览器 CDP、系统原生 WebView 或 Playwright 登录。"""
+    if _prefer_dedicated_browser(engine, headed=headed, manual=manual):
+        res = _login_via_dedicated_browser(
+            host,
+            timeout_sec,
+            profile_dir=storage_dir,
+        )
+        if res.get("ok") or engine == "browser" or res.get("error_code") != "BROWSER_CDP_UNAVAILABLE":
+            return res
     if _prefer_native_webview(engine, headed=headed, manual=manual):
         return _login_via_native_webview(
             phone,
@@ -958,9 +1040,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--uid", default="", help="可选：手动指定用户 UID")
     parser.add_argument(
         "--engine",
-        choices=("auto", "native", "playwright"),
+        choices=("auto", "browser", "native", "playwright"),
         default="auto",
-        help="登录窗口引擎：auto（macOS/Windows 优先系统原生 WebView）、native、playwright",
+        help="登录窗口引擎：auto（--manual 优先独立原生 Edge/Chrome CDP，失败回退 WebView）、browser、native、playwright",
     )
     parser.add_argument("--headless", action="store_true", help="优先无头模式（仅 Playwright）")
     parser.add_argument("--headed", action="store_true", help="显示可见登录窗口（推荐，便于滑块验证）")
@@ -1065,9 +1147,36 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         headed = True if (args.manual or args.headed or not args.headless) else False
+        use_dedicated_browser = _prefer_dedicated_browser(
+            args.engine, headed=headed, manual=bool(args.manual)
+        )
         use_native = _prefer_native_webview(args.engine, headed=headed, manual=bool(args.manual))
+        login_res: dict[str, Any] | None = None
+        login_mode = ""
 
-        if use_native:
+        if use_dedicated_browser:
+            browser_res = _login_via_dedicated_browser(
+                host,
+                timeout_sec=args.timeout,
+                profile_dir=(args.out.parent / "browser_profile" / "zhoupu"),
+            )
+            if (
+                not browser_res.get("ok")
+                and args.engine == "auto"
+                and browser_res.get("error_code") == "BROWSER_CDP_UNAVAILABLE"
+            ):
+                print(
+                    "[舟谱登录] 独立原生浏览器 CDP 不可用，自动回退一次至系统桌面 WebView 窗口...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            else:
+                login_res = browser_res
+                login_mode = "local-browser-manual" if args.manual else "local-browser-auto"
+
+        if login_res is not None:
+            pass
+        elif use_native:
             webview_available = False
             try:
                 import webview  # noqa: F401  # type: ignore[import-not-found]

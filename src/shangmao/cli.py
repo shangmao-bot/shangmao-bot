@@ -2784,6 +2784,82 @@ def _run_fetch_cmd(
     return 2
 
 
+def _run_open_cockpit_cmd(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    """零表单本机直达驾驶舱：自动补建 0600 本机老板账号并用一次性回环票据开原生浏览器。"""
+    import webbrowser
+    from urllib.parse import quote
+
+    from shangmao.auth.qr_login import QrTicketError, issue_qr_ticket
+    from shangmao.auth.service import AuthError, ensure_local_boss_account
+    from shangmao.instance_env import trusted_instance_dir
+    from shangmao.security.startup_guard import is_loopback_host
+
+    host = str(args.host or "127.0.0.1").strip()
+    if not is_loopback_host(host):
+        parser.exit(2, "open-cockpit 仅限本机回环地址（127.0.0.1 / localhost）使用\n")
+    port = int(args.port)
+    if port < 1 or port > 65535:
+        parser.exit(2, f"端口号超出有效范围（1~65535）：{port}\n")
+
+    runtime_dir = trusted_instance_dir(getattr(args, "config_dir", None))
+    try:
+        boss_info = ensure_local_boss_account(
+            tenant_id=str(args.tenant or "default"),
+            runtime_dir=runtime_dir,
+        )
+        ticket = issue_qr_ticket(
+            tenant_id=str(boss_info["tenant_id"]),
+            issuer_user_pk=int(boss_info["user_pk"]),
+            target_user_pk=int(boss_info["user_pk"]),
+            ttl_seconds=int(args.ttl),
+            client_ip="127.0.0.1",
+            actor_username=str(boss_info["username"]),
+        )
+    except (AuthError, QrTicketError) as exc:
+        parser.exit(2, f"生成本机驾驶舱直达入口失败：{exc}\n")
+
+    enter_url = f"http://{host}:{port}/local-enter?t={quote(ticket.raw_token, safe='')}"
+    browser_opened = False
+    if not bool(getattr(args, "no_open", False)):
+        if sys.platform == "win32" and hasattr(os, "startfile"):
+            try:
+                os.startfile(enter_url)  # type: ignore[attr-defined]
+                browser_opened = True
+            except Exception:
+                browser_opened = bool(webbrowser.open(enter_url, new=2))
+        else:
+            browser_opened = bool(webbrowser.open(enter_url, new=2))
+
+    payload = {
+        "ok": True,
+        "tenant_id": boss_info["tenant_id"],
+        "username": boss_info["username"],
+        "display_name": boss_info["display_name"],
+        "role": boss_info["role"],
+        "created": bool(boss_info["created"]),
+        "credentials_file": boss_info.get("credentials_file"),
+        "ttl_seconds": ticket.ttl_seconds,
+        "expires_at": ticket.expires_at.isoformat(),
+        "browser_opened": browser_opened,
+        "enter_url": enter_url,
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        action = (
+            "已自动创建本机老板账号并保存至 0600 凭据文件"
+            if payload["created"]
+            else "已复用本机老板账号"
+        )
+        print(f"PASS  {action}（tenant={payload['tenant_id']}, user={payload['username']}）")
+        if payload["credentials_file"]:
+            print(f"      凭据备份（仅本机 0600 可读）：{payload['credentials_file']}")
+        print(f"      直达链接（{payload['ttl_seconds']} 秒内有效，用完即作废）：{enter_url}")
+        if not getattr(args, "no_open", False):
+            print(f"      已请求系统原生浏览器打开：opened={browser_opened}")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="smb")
     parser.add_argument("--config-dir", type=Path)
@@ -2802,6 +2878,7 @@ def main() -> int:
         "ontology",
         "v2",
         "users",
+        "open-cockpit",
         "update",
         "mcp-serve",
         "geo",
@@ -2951,9 +3028,8 @@ def main() -> int:
                 "--manual",
                 action="store_true",
                 help=(
-                    "零对话密码模式：弹出系统原生登录窗"
-                    "（macOS WKWebView / Windows Edge WebView2，"
-                    "不注入自动化控制）由经办人亲自登录"
+                    "零对话密码与零 F12 模式：优先拉起独立非无痕原生 Edge/Chrome 窗口"
+                    "（本机回环 CDP 自动取牌，绝不扫日常 Cookie；失败回退 WebView）由经办人亲自登录"
                 ),
             )
             p_flogin.add_argument(
@@ -3005,9 +3081,8 @@ def main() -> int:
                 "--manual",
                 action="store_true",
                 help=(
-                    "零对话密码模式：弹出系统原生登录窗"
-                    "（macOS WKWebView / Windows Edge WebView2，"
-                    "不注入自动化控制）由经办人亲自登录"
+                    "零对话密码与零 F12 模式：优先拉起独立非无痕原生 Edge/Chrome 窗口"
+                    "（本机回环 CDP 自动取牌，绝不扫日常 Cookie；失败回退 WebView）由经办人亲自登录"
                 ),
             )
             p_frun.add_argument(
@@ -3535,6 +3610,23 @@ def main() -> int:
             p_gb.add_argument("--tenant", required=True)
             p_gb.add_argument("--as-of", default=None, help="截止日期 YYYY-MM-DD（默认今日）")
             p_gb.add_argument("--json", action="store_true")
+        if name == "open-cockpit":
+            command.add_argument(
+                "--tenant", default="default", help="企业账套标识（默认自动探测或 default）"
+            )
+            command.add_argument(
+                "--host", default="127.0.0.1", help="仅限本机回环地址（默认 127.0.0.1）"
+            )
+            command.add_argument(
+                "--port", type=int, default=8000, help="本地看板服务端口（默认 8000）"
+            )
+            command.add_argument(
+                "--ttl", type=int, default=60, help="一次性直达票据有效期秒数（15~120，默认 60）"
+            )
+            command.add_argument(
+                "--no-open", action="store_true", help="仅生成一次性直达链接，不自动拉起浏览器"
+            )
+            command.add_argument("--json", action="store_true")
 
     args = parser.parse_args()
     if args.command == "setup-security":
@@ -3683,6 +3775,8 @@ def main() -> int:
             parser.exit(2, f"数据库迁移命令失败：{exc}\n")
     if args.command == "users":
         return _run_users_cmd(args, parser)
+    if args.command == "open-cockpit":
+        return _run_open_cockpit_cmd(args, parser)
     from shangmao.config import config_directory, template_dir
     from shangmao.instance import init_instance, template_digest
 
