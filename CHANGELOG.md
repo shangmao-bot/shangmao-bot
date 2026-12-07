@@ -1,10 +1,25 @@
 # 更新日志（Changelog）
 
-> **版本编号说明（2026-12-07）**：现行版本语义为 **1.x**（最新 `v1.6.4`，2026-12-07）。
+> **版本编号说明（2026-12-07）**：现行版本语义为 **1.x**（最新 `v1.6.5`，2026-12-07）。
 > 仓库内同时存在 `v2.1.x` 系列 Tag（2026-12-01～12-02），那是**旧编号体系遗留**，不是"比 1.5.1 更新"。
 > 按版本排序请用日期：`git for-each-ref --sort=-creatordate refs/tags`。
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 约定记录「啄客AI」（原经销商AI参谋 / 商贸Bot）公开版的重要变更。
+
+## [1.6.5] - 2026-12-07（云端专家智囊团与 BYOK + 全仓深度安全加固与架构瘦身 + 10 厂商抓数统一层）
+
+- **新增「啄客云端专家智囊团」与安全 BYOK 接入（迁移 `0032_cloud_advisor_and_byok`）**：
+  - 驾驶舱 AI 参谋支持按需启用云端专家诊断与积分/自带密钥（BYOK）配置，默认零强制外传、完全可选；
+  - 完整强化密钥存储与出网边界（`O_NOFOLLOW` + `fstat` 原子权限校验、IPv6/NAT64/CGNAT SSRF 防护、全量脱敏后出网与 Verifier 2.0 逐数字把关），并优化带符号涨跌幅（如 `+12.5%`/`-3.2pp`）优先方向解析；
+  - 新增签名行业认知包消费端验证器（Ed25519 验签、岗位隔离与防回滚/过期拦截），校准 `Verifier 2.0` 常见快消固定渠道术语（如二批商、一批商、一户一策）同时坚守裸数字阻断。
+- **全仓深度安全止血与数据不变量加固（迁移 `0031_warehouse_damaged_guard`）**：
+  - **安全与权限**：默认开启回环 `HostGuard` 防 DNS Rebinding；Uvicorn 访问日志双脱敏 `sig`/`t` 参数；免 Docker PG 撤销 `smb_app` 宽泛表权并补齐 Windows ACL；改密与强踢下线同步级联吊销个人只读 `sys_api_tokens`；本地隐私脱敏器补齐 8 类新键与 `std_sales_order_actors` 并按 `smb_sales` 权限隔离查询；热更新签名校验严禁环境变量或外部更新源覆写内置官方公钥标识；
+  - **数据不变量与热路径优化**：新增迁移 `0031` 在数据库层硬锁残次/退货/隔离仓 `is_sellable = FALSE`（`ck_std_warehouses_damaged_not_sellable`）；预警雷达新增单 SQL 批量例外裁决 `batch_active_process_exceptions()` 消除逐条 N+1 查询，并扩展 `_detect_expired_dead_stock()` 覆盖舟谱/中科/助航/益分销等全部 ERP 标准库存快照过期死货（按 `(仓, SKU)` 细粒度去重、剔除已清零旧快照，对 `ops` 零成本泄露）；
+  - **打包完整性**：`pyproject.toml` 随 `.whl` 安装包完整打包 `configs_v2/`、`migrations/` 与 `alembic.ini`，引入统一路径解析 `shangmao/paths.py`，脱离源码目录独立安装亦可直接完成迁移与试跑。
+- **10 厂商 ERP 抓数统一层、核心代码结构瘦身与前端/预检修复**：
+  - 新增 `fetchers/_shared/fetch_kit.py` 统一全部 10 厂商抓取器的 HTTP 429/5xx 指数退避重试与数字清洗，修复中科 B2B 2×双算、舟谱科学计数法/东八区日期/多日费用二分步长、助航/拉卡拉/益分销翻页与缺成本三态问题；
+  - 对四大核心大文件实施分层瘦身并保持 100% 向后兼容：`cli.py`（4,232L→895L 拆出 `cli_cmds/`）、`cockpit_queries.py`（4,778L→648L 拆出 4 个分层模块）、舟谱/拉卡拉/勤策适配器抽取跨厂商公共层 `_common.py`，并加入架构依赖无环棘轮与 SQL 不变量静态门禁；
+  - 修复手机端切回经典原单页跳回死循环（`/?classic=1`）、雷达导出 CSV 公式注入防护（`csvSafeCell`）、驾驶舱演示角色切换前 `SMBCharts.disposeAll()` 防 ECharts 内存泄漏、历史 `v1.4.x` 迁移桥接加载本机运行环境，以及 `preflight.sh`/`preflight.ps1` 改探 Zonky PG `maven-metadata.xml`（消除阿里云根路径 HTTP 404 误报）。
 
 ## [1.6.4] - 2026-12-07（独立原生 Edge/Chrome CDP 零 F12 自动取牌 + 免填 `/setup` 零表单直达看板 + 零 ConPTY）
 

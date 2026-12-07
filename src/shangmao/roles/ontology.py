@@ -245,9 +245,10 @@ class RoleOntology:
 
 
 def default_roles_dir() -> Path:
-    """定位仓内 `configs_v2/roles` 目录（严禁修改 V1.2 `configs/assistants/`）。"""
-    repo_root = Path(__file__).resolve().parents[3]
-    return repo_root / "configs_v2" / "roles"
+    """定位内置 `configs_v2/roles`（兼容 wheel 与源码仓，严禁改 V1.2 `configs/assistants/`）。"""
+    from shangmao.paths import v2_roles_dir
+
+    return v2_roles_dir()
 
 
 def _require_str(val: Any, name: str, *, max_len: int = 300) -> str:

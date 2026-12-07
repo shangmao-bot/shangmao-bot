@@ -247,6 +247,27 @@ def _assert_not_root() -> None:
         )
 
 
+def _restrict_windows_dir_acl(target_dir: Path) -> None:
+    """Windows 公用回退目录下收紧 NTFS ACL 仅允许当前用户完全控制（尽力加固）。"""
+    if os.name != "nt":
+        return
+    username = (os.environ.get("USERNAME") or "").strip()
+    if not username:
+        return
+    domain = (os.environ.get("USERDOMAIN") or "").strip()
+    principal = f"{domain}\\{username}" if domain else username
+    icacls = shutil.which("icacls")
+    if not icacls:
+        return
+    with contextlib.suppress(OSError):
+        subprocess.run(
+            [icacls, str(target_dir), "/inheritance:r", "/grant:r", f"{principal}:(OI)(CI)F"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+        )
+
+
 def _sha256_file(path: Path) -> tuple[int, str]:
     h = hashlib.sha256()
     total = 0
@@ -654,10 +675,10 @@ def _bootstrap_db_and_roles(
             vector_available = True
 
         db_conn.execute("GRANT USAGE ON SCHEMA public TO smb_app, smb_staff, smb_sales")
-        db_conn.execute(
-            "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO smb_app"
-        )
-        db_conn.execute("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO smb_app")
+        # 严格对齐 deploy/pg-init/10_roles.sql 与 0018/0030 最小权限原则：
+        # smb_app 仅作 NOINHERIT 登录角色，不持表/序列直访权限，并回收存量历史误授权限。
+        db_conn.execute("REVOKE ALL ON ALL TABLES IN SCHEMA public FROM smb_app")
+        db_conn.execute("REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM smb_app")
         db_conn.execute(
             "ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public "
             "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO smb_staff"
@@ -708,6 +729,8 @@ def start_embedded_pg(
     _assert_not_root()
     paths = resolve_embedded_pg_paths(config_dir)
     paths.pg_root.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt" and paths.ascii_fallback_used:
+        _restrict_windows_dir_acl(paths.pg_root)
     paths.log_dir.mkdir(parents=True, exist_ok=True)
 
     host, port, eff_db, super_pw, app_pw = _resolve_target_params(pg_port=pg_port, db_name=db_name)

@@ -109,6 +109,8 @@ class SchedulerRuntime:
         self._lock_held: bool = False
         self._disabled_reason: str = ""
         self._last_runs: dict[str, dict[str, Any]] = {}
+        self._retry_stop = threading.Event()
+        self._retry_thread: threading.Thread | None = None
 
     @property
     def running(self) -> bool:
@@ -134,11 +136,15 @@ class SchedulerRuntime:
             return "disabled_by_env"
         return None
 
-    def _try_acquire_advisory_lock(self) -> bool:
+    def _try_acquire_advisory_lock(self) -> str:
+        """尝试以 AUTOCOMMIT 专用连接获取会话级咨询锁（消除常驻 idle in transaction）。
+
+        返回状态：'acquired' | 'held_by_other' | 'db_error'。
+        """
         eng = self._effective_engine()
         conn: Connection | None = None
         try:
-            conn = eng.connect()
+            conn = eng.connect().execution_options(isolation_level="AUTOCOMMIT")
             acquired = bool(
                 conn.execute(
                     text("SELECT pg_try_advisory_lock(:k)"),
@@ -147,18 +153,19 @@ class SchedulerRuntime:
             )
             if not acquired:
                 conn.close()
-                return False
+                return "held_by_other"
             self._lock_conn = conn
             self._lock_held = True
-            return True
+            return "acquired"
         except SQLAlchemyError as exc:
             logger.warning(
-                "调度器尝试获取数据库咨询锁失败（不阻塞服务启动）：%s", type(exc).__name__
+                "调度器尝试获取数据库咨询锁失败（稍后将后台重试，不阻塞服务启动）：%s",
+                type(exc).__name__,
             )
             if conn is not None:
                 with contextlib.suppress(Exception):
                     conn.close()
-            return False
+            return "db_error"
 
     def _release_advisory_lock(self) -> None:
         conn = self._lock_conn
@@ -282,8 +289,24 @@ class SchedulerRuntime:
             self._last_runs[V2_WEEKLY_FLYWHEEL_JOB_ID] = summary
         return summary
 
-    def start(self) -> bool:
-        """按安全边界与 PG 咨询锁条件启动后台调度器；失败绝不抛异常拖垮 Web 启动。"""
+    def _schedule_boot_retry_locked(self) -> None:
+        if self._retry_thread is not None and self._retry_thread.is_alive():
+            return
+        self._retry_stop.clear()
+
+        def _retry_loop() -> None:
+            for delay in (3.0, 6.0, 12.0, 20.0, 30.0):
+                if self._retry_stop.wait(delay):
+                    return
+                if self.start(allow_retry=False):
+                    return
+
+        t = threading.Thread(target=_retry_loop, name="smb-scheduler-retry", daemon=True)
+        self._retry_thread = t
+        t.start()
+
+    def start(self, *, allow_retry: bool = True) -> bool:
+        """按安全边界与 PG 咨询锁条件启动后台调度器；库未就绪时后台有限重试，绝不拖垮 Web 启动。"""
         with self._lock:
             if self._scheduler is not None and self._scheduler.running:
                 return True
@@ -291,11 +314,17 @@ class SchedulerRuntime:
             if blocked is not None:
                 self._disabled_reason = blocked
                 return False
-            if not self._try_acquire_advisory_lock():
+            lock_state = self._try_acquire_advisory_lock()
+            if lock_state == "held_by_other":
                 self._disabled_reason = "lock_held_by_another_worker"
                 logger.info(
-                    "未获取到调度器数据库咨询锁（已有其他 worker 持锁或库未就绪），本进程跳过启动"
+                    "未获取到调度器数据库咨询锁（已有其他 worker 持锁），本进程跳过启动"
                 )
+                return False
+            if lock_state != "acquired":
+                self._disabled_reason = "db_not_ready_retrying" if allow_retry else "db_not_ready"
+                if allow_retry:
+                    self._schedule_boot_retry_locked()
                 return False
 
             sched = create_scheduler(
@@ -320,6 +349,7 @@ class SchedulerRuntime:
             return True
 
     def shutdown(self) -> None:
+        self._retry_stop.set()
         with self._lock:
             sched = self._scheduler
             self._scheduler = None

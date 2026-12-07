@@ -23,7 +23,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from shangmao.api.cockpit_auth import (
+from shangmao.auth.viewer import (
     ROLE_FORBIDDEN_KEY_FRAGMENTS,
     SENSITIVE_SALES_KEY_FRAGMENTS,
     contains_sensitive_keys,

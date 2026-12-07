@@ -24,10 +24,10 @@ import csv
 import time
 import traceback
 from datetime import datetime, timedelta
-from pathlib import Path
-from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
+from urllib.request import Request
 
+from fetch_kit import clean_erp_number, urlopen_with_retry
 from metric_contract import build_core_fact_support, build_metric_support, normalize_support_status
 from readonly_guard import validate_http_url, write_secure_json
 
@@ -113,8 +113,10 @@ def api_request(path, token, method="GET", body=None, timeout=30):
     data = json.dumps(body).encode("utf-8") if body is not None else None
     req = Request(url, data=data, headers=headers, method=method)
     try:
-        with urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        _status, _headers, raw = urlopen_with_retry(
+            req, timeout=timeout, raise_for_http_error=True
+        )
+        return json.loads(raw.decode("utf-8"))
     except HTTPError as e:
         log(f"  ⚠️ HTTP {e.code} {method} {path}")
         return None
@@ -136,13 +138,17 @@ def login(username, password, base_url=DEFAULT_BASE_URL):
     body = json.dumps({"username": username, "password": password}).encode("utf-8")
     req = Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
     try:
-        with urlopen(req, timeout=15) as resp:
-            result = json.loads(resp.read().decode("utf-8"))
+        _status, _headers, raw = urlopen_with_retry(
+            req, timeout=15, raise_for_http_error=True
+        )
+        result = json.loads(raw.decode("utf-8"))
     except Exception as e:
         log(f"❌ 登录异常: {e}")
         return None
     if not is_ok(result):
-        log(f"❌ 登录失败: code={result.get('code')} msg={result.get('msg')}")
+        err_code = result.get("code") if isinstance(result, dict) else None
+        err_msg = result.get("msg") if isinstance(result, dict) else str(result)
+        log(f"❌ 登录失败: code={err_code} msg={err_msg}")
         return None
     token = (result.get("data") or {}).get("access_token")
     expires_in = (result.get("data") or {}).get("expires_in")
@@ -180,9 +186,9 @@ def fetch_pages(path, token, method="GET", body=None, page_size=200, max_pages=2
             result = api_request(path, token, method="POST", body=paged_body)
 
         if not is_ok(result):
-            if page == 1:
-                log(f"  ⚠️ {path} 拉取失败: {result.get('msg') if isinstance(result, dict) else '无响应'}")
-            break
+            msg = result.get("msg") if isinstance(result, dict) else "无响应"
+            log(f"  ⚠️ {path} 第 {page} 页拉取失败: {msg}")
+            raise RuntimeError(f"{path} 第 {page} 页拉取失败: {msg}")
 
         data = result.get("data") or {}
         batch = data.get("list", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
@@ -235,12 +241,7 @@ def text_value(row, *keys):
 
 def number_value(row, *keys):
     value = first_value(row, *keys)
-    if value in (None, ""):
-        return None
-    try:
-        return float(str(value).replace(",", ""))
-    except Exception:
-        return None
+    return clean_erp_number(value, default=None)
 
 
 def format_number(value):
@@ -450,20 +451,31 @@ def standard_inventory_rows(products, skus):
     product_map = build_maps(products, "spuId", "spuNo")
     rows = []
     seen_skus = set()
+    seen_spus = set()
     for sku in skus or []:
         spu_id = text_value(sku, "spuId")
         product = product_map.get(spu_id, {})
         sku_id = text_value(sku, "skuId", "barcode")
-        seen_skus.add(sku_id)
+        if sku_id:
+            seen_skus.add(sku_id)
+        if spu_id:
+            seen_spus.add(spu_id)
+        spu_no = text_value(product, "spuNo")
+        if spu_no:
+            seen_spus.add(spu_no)
         qty = number_value(sku, "stock")
-        cost = number_value(sku, "costPrice") or number_value(product, "costPrice")
+        sku_cost = number_value(sku, "costPrice")
+        cost = sku_cost if sku_cost is not None else number_value(product, "costPrice")
+        cost_text = text_value(sku, "costPrice")
+        if cost_text == "":
+            cost_text = text_value(product, "costPrice")
         rows.append({
             "sku_id": sku_id,
             "sku_name": text_value(sku, "skuName", "name") or text_value(product, "spuName"),
             "category": text_value(product, "categoryName", "catgoryName", "catgoryId"),
             "brand": text_value(product, "brandName", "brandId"),
             "quantity": text_value(sku, "stock"),
-            "unit_cost": text_value(sku, "costPrice") or text_value(product, "costPrice"),
+            "unit_cost": cost_text,
             "total_value": format_number(qty * cost) if qty is not None and cost is not None else "",
             "expiry_date": "",
             "last_sale_date": "",
@@ -478,7 +490,10 @@ def standard_inventory_rows(products, skus):
 
     for product in products or []:
         spu_id = text_value(product, "spuId", "spuNo")
-        if spu_id in seen_skus:
+        spu_no = text_value(product, "spuNo")
+        if (spu_id and (spu_id in seen_spus or spu_id in seen_skus)) or (
+            spu_no and spu_no in seen_spus
+        ):
             continue
         qty = number_value(product, "stock")
         cost = number_value(product, "costPrice")
@@ -1032,12 +1047,17 @@ def main():
 
     print("\n" + "=" * 50)
     if failures:
-        print(f"⚠️ 数据刷新完成（{len(failures)} 个模块失败：{','.join(failures)}）")
+        print(f"⚠️ 数据刷新未完全成功（{len(failures)} 个模块失败：{','.join(failures)}）")
     else:
         print("✅ 数据刷新完成！")
     print(f"📁 数据目录: {DATA_DIR}")
     print(f"📜 日志: {LOG_FILE}")
     print("=" * 50)
+    core_failed = [
+        name for name in failures if name in ("orders", "order_details", "spu", "sku", "branches")
+    ]
+    if core_failed or (failures and not any(standard_summary["standard_rows"].values())):
+        sys.exit(2)
 
 
 if __name__ == "__main__":

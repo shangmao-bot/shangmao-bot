@@ -252,8 +252,10 @@ def _compute_bundle_hash(source_system: str, bundle_dir: Path, files: list[Path]
 
 def _load_contract_summaries(
     bundle_dir: Path,
+    *,
+    allow_corrupt: bool = False,
 ) -> tuple[list[tuple[str, dict[str, Any]]], list[str]]:
-    """读取全部契约报告（summary.json 与 reports/*_contract_check.json），防无状态摘要遮蔽阻断。"""
+    """读取全部契约报告（summary.json 与 reports/*_contract_check.json），坏文件 Fail-Closed。"""
     warnings: list[str] = []
     loaded: list[tuple[str, dict[str, Any]]] = []
     candidates: list[Path] = [bundle_dir / "summary.json"]
@@ -265,10 +267,22 @@ def _load_contract_summaries(
             continue
         try:
             obj = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(obj, dict):
-                loaded.append((path.name, obj))
-        except Exception:
-            warnings.append(f"{path.name} 解析失败，已忽略")
+        except Exception as exc:
+            if allow_corrupt:
+                warnings.append(f"{path.name} 解析失败（--allow-blocked 放行排障）：{exc}")
+                continue
+            raise ValueError(
+                f"契约校验文件 {path.name} 损坏或无法解析，已 Fail-Closed 阻断入库"
+                "（排障可显式传入 --allow-blocked）"
+            ) from None
+        if not isinstance(obj, dict):
+            if allow_corrupt:
+                warnings.append(f"{path.name} 非法 JSON 对象（--allow-blocked 放行排障）")
+                continue
+            raise ValueError(
+                f"契约校验文件 {path.name} 结构非法（非 JSON 对象），已 Fail-Closed 阻断入库"
+            )
+        loaded.append((path.name, obj))
     return loaded, warnings
 
 
@@ -306,8 +320,10 @@ def build_standard_package_from_dealer_bundle(
     disclosures: list[str] = []
     extra_raw_docs: list[tuple[str, dict[str, Any]]] = []
 
-    # 0. 读取并强制校验全部抓取器契约摘要（防止任一 contract_status=blocked 静默穿透入库）
-    loaded_summaries, summary_parse_warnings = _load_contract_summaries(bundle_dir)
+    # 0. 读取并强制校验全部抓取器契约摘要（防止任一 contract_status=blocked 或坏文件静默穿透入库）
+    loaded_summaries, summary_parse_warnings = _load_contract_summaries(
+        bundle_dir, allow_corrupt=allow_blocked
+    )
     warnings.extend(summary_parse_warnings)
     for src_name, summary_obj in loaded_summaries:
         doc_key = "fetcher_summary" if src_name == "summary.json" else f"contract:{src_name}"

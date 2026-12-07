@@ -20,7 +20,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from shangmao.api.cockpit_auth import BOSS_ADMIN_ROLES, STAFF_ROLE_SET, ViewerContext
+from shangmao.auth.viewer import BOSS_ADMIN_ROLES, STAFF_ROLE_SET, ViewerContext
 from shangmao.modules.compiler import CompiledModulePlan, compile_module_spec
 from shangmao.modules.spec import (
     MAX_MODULES_PER_TENANT,

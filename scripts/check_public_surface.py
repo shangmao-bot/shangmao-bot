@@ -47,6 +47,8 @@ RESTRICTED = (
     "\x78jx_best_warehouse_slot",
     "\x67n_000",
     "\x66s_000",
+    # 生产内部知识库域名与个人联系微信号（绝不硬编码进开源源码）
+    "\x6bb.\x78injingxiao.\x63n",
 )
 # Secret / credential pattern checks (constructed via escapes so this script passes self-scan)
 SECRET_PATTERNS = (
@@ -54,13 +56,14 @@ SECRET_PATTERNS = (
     re.compile("gh" + "p_[A-Za-z0-9]{20,}"),
     re.compile("github_" + "pat_[A-Za-z0-9_]{20,}"),
     re.compile(r"\bsk" + r"-[A-Za-z0-9]{24,}\b"),
+    re.compile(r"\bwxi" + r"d_[A-Za-z0-9_-]{8,}\b"),
 )
-RESTRICTED_ICASE = (
-    "\x7a\x68\x61\x6f\x62\x6f",
-)
+RESTRICTED_ICASE = ("\x7a\x68\x61\x6f\x62\x6f",)
 # 仅允许出现在指定公开文件中的已确认公开联系方式（其他文件仍按受限词严格拦截）
 ALLOWED_EXACT_IN_FILE: dict[str, tuple[str, ...]] = {
     "SECURITY.md": ("\x7a\x68\x61\x6f\x62\x6f258@gmail.com",),
+    "tests/contract/test_v2_egress_guard.py": ("\x77xid_synthetic_99",),
+    "tests/contract/test_v2_runtime_wiring.py": ("\x77xid_synthetic_99",),
 }
 LOCAL_TOOLING = {".venv", ".mypy_cache", ".pytest_cache", ".ruff_cache", "__pycache__"}
 PRIVATE_DIRS = {"private", "token_cache", "snapshots"}
@@ -117,8 +120,12 @@ def check(root: Path, extra_terms: list[str], *, strict_clean: bool = False) -> 
             relative = path.relative_to(root)
             if name == ".git":  # A linked worktree stores its Git metadata here.
                 continue
-            if (path.is_symlink() or name == ".env" or name.startswith(".env.")
-                    or path.suffix.lower() in {".csv", ".xlsx", ".wav", ".m4a", ".mp3"}):
+            if (
+                path.is_symlink()
+                or name == ".env"
+                or name.startswith(".env.")
+                or path.suffix.lower() in {".csv", ".xlsx", ".wav", ".m4a", ".mp3"}
+            ):
                 findings.append(f"{relative}：发布包不接收此类本机资料")
                 continue
             data = path.read_bytes()

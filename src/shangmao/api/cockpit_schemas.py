@@ -281,6 +281,7 @@ class AdvisorChatRequest(BaseModel):
     demo_role_focus: Literal["boss", "ops", "finance", "scm", "sales"] | None = None
     role_lens: Literal["boss", "finance", "sales", "ops", "scm"] | None = None
     allow_llm_polish: bool = True
+    advisor_channel: Literal["auto", "local", "cloud_standard", "cloud_expert", "byok"] = "auto"
 
 
 class AdvisorChatResponse(BaseModel):
@@ -288,7 +289,15 @@ class AdvisorChatResponse(BaseModel):
 
     intent: str
     intent_label: str
-    engine_mode: Literal["deterministic", "llm_verified", "permission_denied", "offline_demo"]
+    engine_mode: Literal[
+        "deterministic",
+        "llm_verified",
+        "permission_denied",
+        "offline_demo",
+        "cloud_expert_pending",
+        "cloud_expert_verified",
+        "byok_verified",
+    ]
     role: str
     role_label: str
     reply: str
@@ -306,3 +315,60 @@ class AdvisorChatResponse(BaseModel):
     role_stance: str = ""
     role_boundaries: list[str] = Field(default_factory=list)
     judgment_context: list[AdvisorKnowledgeItem] = Field(default_factory=list)
+    cloud_job_token: str | None = None
+    cloud_poll_after_ms: int | None = None
+    cloud_credits_charged: int | None = None
+    cloud_balance_credits: int | None = None
+    cloud_model_tier: str = ""
+    cloud_citations: dict[str, Any] = Field(default_factory=dict)
+    cloud_cta: dict[str, Any] | None = None
+
+
+class CloudAdvisorActivateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    activation_code: str = Field(min_length=8, max_length=128)
+    cloud_base_url: str = Field(default="", max_length=256)
+    consent_accepted: bool = False
+    display_label: str = Field(default="啄客AI 企业客户端", max_length=64)
+
+
+class CloudAdvisorRedeemRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    topup_code: str = Field(min_length=8, max_length=128)
+
+
+class CloudAdvisorSettingsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    cloud_enabled: bool | None = None
+    cloud_sensitive_signal_waiver: bool | None = None
+    allowed_roles: list[Literal["boss", "admin", "finance", "ops", "scm"]] | None = None
+    per_user_daily_credit_cap: int | None = Field(default=None, ge=0, le=50_000)
+
+
+class CloudAdvisorByokRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    provider: Literal["deepseek", "qwen", "zhipu", "doubao", "ollama_local", "openai_compatible"]
+    base_url: str = Field(default="", max_length=256)
+    model: str = Field(default="", max_length=100)
+    api_key: str | None = Field(default=None, max_length=512)
+    allow_local_ollama: bool = False
+    allow_freeform_ollama: bool = False
+    allow_loopback_under_zero_egress: bool = False
+
+
+class CloudAdvisorByokTestRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider: Literal[
+        "deepseek", "qwen", "zhipu", "doubao", "ollama_local", "openai_compatible"
+    ] = "deepseek"
+    base_url: str = Field(default="", max_length=256)
+    model: str = Field(default="", max_length=100)
+    api_key: str | None = Field(default=None, max_length=512)
+    allow_local_ollama: bool = False
+    allow_loopback_under_zero_egress: bool = False

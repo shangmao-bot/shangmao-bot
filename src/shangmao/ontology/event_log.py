@@ -1238,11 +1238,13 @@ def record_and_apply(
             ),
             {"t": event.tenant_id, "eid": event.event_id},
         )
-        if already is None:
-            from shangmao.ontology.event_store import append_and_apply_event
+        if already is not None:
+            # 事件已落库 ont_events：保持严格幂等，不重复投影也不重复追加 JSONL
+            return event
+        from shangmao.ontology.event_store import append_and_apply_event
 
-            append_and_apply_event(session, event)
-            written_to_pg = True
+        append_and_apply_event(session, event)
+        written_to_pg = True
 
     if not written_to_pg:
         apply_event(session, event)
@@ -1285,8 +1287,11 @@ def rebuild_projection(
                             "请先运行 `smb ontology import-events-to-pg` 合流，再执行 `rebuild-pg`"
                             "（或显式传 --force 强行覆盖）。"
                         )
-        except SQLAlchemyError:
-            pass
+        except SQLAlchemyError as exc:
+            raise RuntimeError(
+                "安全阻断：核验 PG ont_events 独有事件时发生数据库异常，"
+                f"已中止清空 ont_* 投影表（{type(exc).__name__}）"
+            ) from exc
     for table in (
         "ont_external_id_links",
         "ont_party_links",

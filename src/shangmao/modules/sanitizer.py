@@ -27,7 +27,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 if TYPE_CHECKING:
-    from shangmao.api.cockpit_auth import ViewerContext
+    from shangmao.auth.viewer import ViewerContext
 
 
 class SanitizerLoadError(RuntimeError):
@@ -44,11 +44,12 @@ _ENTITY_PREFIX: dict[str, str] = {
     "doc": "DOC",
 }
 
-# ── 正则脱敏规则（均在 NFKC 归一化后的文本上执行，容忍常见空格/连字符/千分位变体）──
-_ID_CARD_RE = re.compile(r"(?<!\d)\d{6}[\s-]?\d{8}[\s-]?\d{3}[\dXx](?!\d)")
-_BANK_RE = re.compile(r"(?<!\d)(?:\d[\s-]?){15,18}\d(?!\d)")
-_PHONE_RE = re.compile(r"(?<!\d)(?:\+?86[\s.-]?)?1[3-9]\d(?:[\s.-]?\d){8}(?!\d)")
-_LANDLINE_RE = re.compile(r"(?<!\d)0\d{2,3}[\s-]?\d{3,4}[\s-]?\d{4}(?!\d)")
+# ── 正则脱敏规则（在 NFKC + 去零宽字符后执行，容忍空格/连字符/斜杠/破折号/千分位）──
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\ufeff]")
+_ID_CARD_RE = re.compile(r"(?<!\d)\d{6}[\s\-—–/]?\d{8}[\s\-—–/]?\d{3}[\dXx](?!\d)")
+_BANK_RE = re.compile(r"(?<!\d)(?:\d[\s\-—–/]?){15,18}\d(?!\d)")
+_PHONE_RE = re.compile(r"(?<!\d)(?:\+?86[\s.\-—–/]?)?1[3-9]\d(?:[\s.\-—–/]?\d){8}(?!\d)")
+_LANDLINE_RE = re.compile(r"(?<!\d)0\d{2,3}[\s\-—–/]?\d{3,4}[\s\-—–/]?\d{4}(?!\d)")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _DOC_NO_RE = re.compile(
     r"(?<![A-Za-z0-9])[A-Za-z]{1,6}[-_](?=(?:[A-Za-z0-9_-]*\d){3})[A-Za-z0-9_-]{3,}(?![A-Za-z0-9])"
@@ -165,31 +166,12 @@ _ENTITY_LOOKUP_SQL = text(
         WHERE tenant_id = :t AND doc_no IS NOT NULL AND char_length(TRIM(doc_no)) >= 3
         UNION ALL
         SELECT 'doc' AS kind, TRIM(doc_no) AS term
-        FROM std_purchase_orders
-        WHERE tenant_id = :t AND doc_no IS NOT NULL AND char_length(TRIM(doc_no)) >= 3
-        UNION ALL
-        SELECT 'doc' AS kind, TRIM(doc_no) AS term
         FROM std_returns
         WHERE tenant_id = :t AND doc_no IS NOT NULL AND char_length(TRIM(doc_no)) >= 3
         UNION ALL
         SELECT 'rep' AS kind, TRIM(rep_user_id) AS term
         FROM std_assignments
         WHERE tenant_id = :t AND rep_user_id IS NOT NULL
-        UNION ALL
-        SELECT DISTINCT 'rep' AS kind,
-               TRIM(COALESCE(
-                   NULLIF(payload->>'业务员', ''),
-                   NULLIF(payload->>'salesperson', ''),
-                   NULLIF(payload->>'经手人', '')
-               )) AS term
-        FROM raw_documents
-        WHERE tenant_id = :t
-          AND doc_type = 'sales_orders'
-          AND COALESCE(
-                NULLIF(payload->>'业务员', ''),
-                NULLIF(payload->>'salesperson', ''),
-                NULLIF(payload->>'经手人', '')
-              ) IS NOT NULL
         UNION ALL
         SELECT 'supplier' AS kind, TRIM(name) AS term
         FROM ont_parties
@@ -198,10 +180,6 @@ _ENTITY_LOOKUP_SQL = text(
         SELECT 'supplier' AS kind, TRIM(party_code) AS term
         FROM ont_parties
         WHERE tenant_id = :t AND party_code IS NOT NULL AND char_length(TRIM(party_code)) >= 3
-        UNION ALL
-        SELECT 'supplier' AS kind, TRIM(supplier_name) AS term
-        FROM std_purchase_orders
-        WHERE tenant_id = :t AND supplier_name IS NOT NULL
     ),
     normalized AS (
         SELECT DISTINCT
@@ -220,9 +198,84 @@ _ENTITY_LOOKUP_SQL = text(
 )
 
 
+# 仅 smb_staff 可读的脱敏词源（std_purchase_orders / raw_documents 对 smb_sales 无 SELECT 权限）
+_STAFF_EXTRA_LOOKUP_SQL = text(
+    """
+    WITH raw_staff_terms AS (
+        SELECT 'doc' AS kind, TRIM(doc_no) AS term
+        FROM std_purchase_orders
+        WHERE tenant_id = :t AND doc_no IS NOT NULL AND char_length(TRIM(doc_no)) >= 3
+        UNION ALL
+        SELECT 'supplier' AS kind, TRIM(supplier_name) AS term
+        FROM std_purchase_orders
+        WHERE tenant_id = :t AND supplier_name IS NOT NULL
+        UNION ALL
+        SELECT DISTINCT 'rep' AS kind, TRIM(v.val) AS term
+        FROM raw_documents rd
+        CROSS JOIN LATERAL (
+            VALUES
+                (rd.payload->>'业务员'),
+                (rd.payload->>'salesperson'),
+                (rd.payload->>'经手人'),
+                (rd.payload->>'staff1Name'),
+                (rd.payload->>'开单人'),
+                (rd.payload->>'制单人'),
+                (rd.payload->>'salesman_ref'),
+                (rd.payload->>'creator_ref')
+        ) AS v(val)
+        WHERE rd.tenant_id = :t
+          AND rd.doc_type = 'sales_orders'
+          AND NULLIF(TRIM(v.val), '') IS NOT NULL
+    ),
+    normalized AS (
+        SELECT DISTINCT
+               kind,
+               term,
+               lower(regexp_replace(normalize(term, NFKC), '[[:space:]　]+', '', 'g')) AS norm_term
+        FROM raw_staff_terms
+        WHERE term IS NOT NULL AND term <> ''
+    )
+    SELECT kind, term
+    FROM normalized
+    WHERE char_length(norm_term) >= 2
+      AND position(norm_term IN :hl) > 0
+    ORDER BY char_length(norm_term) DESC, kind ASC, term ASC
+    """
+)
+
+
+_STAFF_ACTORS_LOOKUP_SQL = text(
+    """
+    WITH raw_actors AS (
+        SELECT 'rep' AS kind, TRIM(salesman_ref) AS term
+        FROM std_sales_order_actors
+        WHERE tenant_id = :t AND salesman_ref <> ''
+        UNION ALL
+        SELECT 'rep' AS kind, TRIM(creator_ref) AS term
+        FROM std_sales_order_actors
+        WHERE tenant_id = :t AND creator_ref <> ''
+    ),
+    normalized AS (
+        SELECT DISTINCT
+               kind,
+               term,
+               lower(regexp_replace(normalize(term, NFKC), '[[:space:]　]+', '', 'g')) AS norm_term
+        FROM raw_actors
+        WHERE term IS NOT NULL AND term <> ''
+    )
+    SELECT kind, term
+    FROM normalized
+    WHERE char_length(norm_term) >= 2
+      AND position(norm_term IN :hl) > 0
+    ORDER BY char_length(norm_term) DESC, term ASC
+    """
+)
+
+
 def _normalize_input(raw: str) -> str:
-    """NFKC 归一化 + 转义用户伪造占位符，避免与内部脱敏占位符冲突。"""
-    nfkc = unicodedata.normalize("NFKC", raw or "")
+    """NFKC 归一化 + 去零宽字符 + 转义用户伪造占位符，避免与内部脱敏占位符冲突。"""
+    cleaned = _ZERO_WIDTH_RE.sub("", raw or "")
+    nfkc = unicodedata.normalize("NFKC", cleaned)
     return nfkc.replace("⟦", "〔").replace("⟧", "〕")
 
 
@@ -274,15 +327,46 @@ def _query_matching_entities(
         return []
     try:
         with session.begin_nested():
-            rows = session.execute(
-                _ENTITY_LOOKUP_SQL,
-                {"t": viewer.tenant_id, "hl": compact_hay},
-            ).all()
+            rows = list(
+                session.execute(
+                    _ENTITY_LOOKUP_SQL,
+                    {"t": viewer.tenant_id, "hl": compact_hay},
+                ).all()
+            )
+            # std_purchase_orders / raw_documents / std_sales_order_actors 仅对 smb_staff 开放
+            if viewer.role != "sales":
+                rows.extend(
+                    session.execute(
+                        _STAFF_EXTRA_LOOKUP_SQL,
+                        {"t": viewer.tenant_id, "hl": compact_hay},
+                    ).all()
+                )
+                has_actors = bool(
+                    session.scalar(
+                        text("SELECT to_regclass('public.std_sales_order_actors') IS NOT NULL")
+                    )
+                )
+                if has_actors:
+                    rows.extend(
+                        session.execute(
+                            _STAFF_ACTORS_LOOKUP_SQL,
+                            {"t": viewer.tenant_id, "hl": compact_hay},
+                        ).all()
+                    )
     except SQLAlchemyError as exc:
         raise SanitizerLoadError(
             f"本地实体脱敏字典加载失败，已阻断外部大模型调用：{type(exc).__name__}"
         ) from exc
-    return [(str(r[0]), str(r[1])) for r in rows if r[1]]
+    seen: set[tuple[str, str]] = set()
+    deduped: list[tuple[str, str]] = []
+    for r in rows:
+        if r[1]:
+            pair = (str(r[0]), str(r[1]))
+            if pair not in seen:
+                seen.add(pair)
+                deduped.append(pair)
+    deduped.sort(key=lambda item: (-len(_compact_for_lookup(item[1])), item[0], item[1]))
+    return deduped
 
 
 def _replace_entities_merged(

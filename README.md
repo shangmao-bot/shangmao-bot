@@ -45,7 +45,12 @@ SMB_DEMO_MODE=1 SMB_LINK_SECRET=demo-local-only-secret-0123456789 uv run smb ser
 
 ---
 
-## 核心能力全景（v1.6.4 开源正式版）
+## 核心能力全景（v1.6.5 开源正式版）
+
+- **云端专家智囊团与 BYOK + 全仓深度安全加固与架构瘦身（v1.6.5）**：
+  - 新增可选「啄客云端专家智囊团」与安全自带密钥（BYOK，迁移 `0032`），全程默认零强制外传、强脱敏后经 Verifier 2.0 把关；
+  - 落地全仓安全与数据不变量加固（默认回环 `HostGuard`、改密/强踢同步吊销只读 API Token、迁移 `0031` 残次仓不可售 DB 硬锁、热更新禁覆写官方公钥、预警雷达单 SQL 批量例外裁决 + 全 ERP 标准库存过期死货提醒、CSV 公式注入防护与手机端切换防死循环）；
+  - 统一 10 厂商抓数套件 HTTP 429/5xx 重试与数字清洗，完善独立 `.whl` 随包资产并修复预检脚本 Zonky PG 镜像探针。
 
 - **全平台免 Docker + 独立原生浏览器零 F12 取牌 + 免填 `/setup` 直达看板（v1.6.0～v1.6.4）**：
   - **免 Docker 便携原生 PostgreSQL 16（v1.6.0）**：无需安装或启动 Docker Desktop，无需管理员/WSL2；新增 `uv run smb db start` / `stop` / `status`，首次运行自动从阿里云 Maven 下载并校验固定 SHA-256（Windows x64 仅约 22.5 MB），100% 保留 `FORCE ROW LEVEL SECURITY` 硬隔离与全部迁移；

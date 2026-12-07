@@ -400,7 +400,9 @@ class RemoteBrainClient:
                 return self._external_client.request(
                     method, url, content=raw_body, headers=headers, timeout=self._timeout
                 )
-            with httpx.Client(timeout=self._timeout, follow_redirects=False) as cli:
+            with httpx.Client(
+                timeout=self._timeout, follow_redirects=False, trust_env=False
+            ) as cli:
                 return cli.request(method, url, content=raw_body, headers=headers)
         except Exception as exc:
             raise RemoteBrainOfflineError(f"云端智脑不可达，已自动回退本地模式: {exc}") from None

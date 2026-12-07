@@ -28,7 +28,7 @@ _SSL_CTX = ssl.create_default_context()
 SKILL_DIR = os.path.dirname(os.path.abspath(__file__))
 
 from constants import (
-    DATA_DIR, RAW_DIR, REPORTS_DIR, CONFIG_FILE,
+    DATA_DIR, RAW_DIR, CONFIG_FILE,
     SALES_CSV, INVENTORY_CSV, STORES_CSV,
     RECEIVABLES_CSV, PAYMENTS_CSV, PURCHASES_CSV, FEES_CSV, INVENTORY_MOVES_CSV,
     SALES_COLUMNS, INVENTORY_COLUMNS, STORES_COLUMNS,
@@ -100,11 +100,13 @@ def to_ymd(value):
     text = str(value).strip().replace("T", " ")
     if not text:
         return ""
-    # 毫秒时间戳
+    # 毫秒时间戳（固定按 Asia/Shanghai 换算业务日，防止 UTC 容器 00:00-07:59 跨日偏移）
     if text.isdigit() and len(text) >= 10:
         try:
+            from zoneinfo import ZoneInfo
+
             ts = int(text[:10])
-            return datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+            return datetime.fromtimestamp(ts, tz=ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d")
         except Exception:
             pass
     # 常见日期格式
@@ -315,8 +317,8 @@ class ZhoupuClient:
                 return {}, status
             try:
                 return json.loads(body), status
-            except Exception:
-                raise RuntimeError(f"接口返回非 JSON（HTTP {status}）: {url}")
+            except Exception as exc:
+                raise RuntimeError(f"接口返回非 JSON（HTTP {status}）: {url}") from exc
 
         raise RuntimeError(f"舟谱接口多次重试仍失败: {last_err or url}")
 
@@ -512,13 +514,13 @@ def build_goods_index(goods_records):
 
 
 def _clean_number(val):
-    """清洗舟谱数值字段：去逗号、去单位文字、去百分号"""
+    """清洗舟谱数值字段：去逗号、去单位文字、去百分号，并完整保留科学计数法指数。"""
     if val in (None, ""):
         return 0
     s = str(val).replace(",", "").replace("%", "").strip()
-    # 去掉尾部中文单位（如 "16587袋"）
+    # 兼容科学计数法（如 1e-05 / 1.5E+06）及尾部中文单位（如 "16587袋"）
     import re
-    m = re.match(r"^([+-]?\d+\.?\d*)", s)
+    m = re.match(r"^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)", s)
     return float(m.group(1)) if m else 0
 
 
@@ -974,7 +976,7 @@ def normalize_payments_rows(inout_records):
     """舟谱资金收支明细 (/saas/pro/account/list-account-in-out-detail) -> 标准 payments.csv"""
     rows = []
     seen_ids = set()
-    for idx, src in enumerate(inout_records or [], 1):
+    for _idx, src in enumerate(inout_records or [], 1):
         bill_type = str(pick_first(src, ("billType",), "")).strip().upper()
         if bill_type == "INIT":
             continue
@@ -1114,7 +1116,7 @@ def normalize_purchases_rows(records_by_date, goods_index_by_id, goods_index_by_
 def normalize_fees_rows(records_by_date):
     """舟谱支出分类汇总 (/saas/pro/report/expenditure/category-summary) -> 标准 fees.csv"""
     rows = []
-    for idx, (biz_date, rec) in enumerate(records_by_date or [], 1):
+    for _idx, (biz_date, rec) in enumerate(records_by_date or [], 1):
         amt = _clean_number(pick_first(rec, ("amount",), 0))
         if amt == 0:
             continue
@@ -1153,7 +1155,7 @@ def normalize_inventory_moves_rows(records_by_date, goods_index_by_id, goods_ind
     """舟谱盘盈盘亏调整汇总 (/toliman/stock/adjust/report/summary) -> 标准 inventory_moves.csv"""
     rows = []
     seen_doc_line = set()
-    for idx, (biz_date, rec) in enumerate(records_by_date or [], 1):
+    for _idx, (biz_date, rec) in enumerate(records_by_date or [], 1):
         sku_id = str(pick_first(rec, ("goodsId", "skuId", "barcode"), "")).strip()
         sku_name = str(pick_first(rec, ("goodsName", "skuName"), "")).strip()
         if not sku_id and not sku_name:
@@ -1397,7 +1399,7 @@ def _fetch_zhoupu_fees_by_date(client, start_date, end_date):
             return [(a.isoformat(), r) for r in rows]
         mid = a + timedelta(days=(b - a).days // 2)
         left = _bisect(a, mid)
-        right = _bisect(mid + 1, b)
+        right = _bisect(mid + timedelta(days=1), b)
         top_sum = _sum_amt(rows)
         sub_sum = _sum_amt([r for _, r in left]) + _sum_amt([r for _, r in right])
         # 严格校验金额守恒：若左右子区间合计与父区间存在 >0.01 元差异，

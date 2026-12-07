@@ -87,7 +87,23 @@ fi
 NET_GITHUB="$(probe_url "https://github.com")"
 NET_PYPI="$(probe_url "https://pypi.org/simple/")"
 NET_TUNA="$(probe_url "https://pypi.tuna.tsinghua.edu.cn/simple/")"
-NET_ALIYUN_MAVEN="$(probe_url "https://maven.aliyun.com/repository/public/")"
+PG_MAVEN_ARTIFACT="embedded-postgres-binaries-linux-amd64"
+case "${OS_NAME}:${ARCH_NAME}" in
+  Darwin:arm64|Darwin:aarch64)
+    PG_MAVEN_ARTIFACT="embedded-postgres-binaries-darwin-arm64v8"
+    ;;
+  Darwin:x86_64|Darwin:amd64)
+    PG_MAVEN_ARTIFACT="embedded-postgres-binaries-darwin-amd64"
+    ;;
+  Linux:aarch64|Linux:arm64)
+    PG_MAVEN_ARTIFACT="embedded-postgres-binaries-linux-arm64v8"
+    ;;
+  Linux:x86_64|Linux:amd64)
+    PG_MAVEN_ARTIFACT="embedded-postgres-binaries-linux-amd64"
+    ;;
+esac
+# 阿里云 Maven 根目录 /repository/public/ 禁用目录浏览固定返回 404，必须探测具体元数据文件
+NET_ALIYUN_MAVEN="$(probe_url "https://maven.aliyun.com/repository/public/io/zonky/test/postgres/${PG_MAVEN_ARTIFACT}/maven-metadata.xml")"
 
 DISK_FREE_GB="-1"
 if command -v df >/dev/null 2>&1; then
@@ -136,7 +152,7 @@ cat <<JSON
   },
   "env_hygiene": {
     "pythonpath_or_pythonhome_set": ${HAS_PYTHONPATH},
-    "advice": "若为 true，请在执行 uv run 前运行 unset PYTHONPATH PYTHONHOME __PYVENV_LAUNCHER__"
+    "advice": "若为 true，请在每次执行 uv sync / uv run 命令前运行 unset PYTHONPATH PYTHONHOME __PYVENV_LAUNCHER__"
   },
   "network": {
     "github_reachable": ${NET_GITHUB},

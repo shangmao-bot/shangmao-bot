@@ -64,7 +64,12 @@ def _candidate_roots() -> list[Path]:
 
 
 def find_alembic_paths() -> tuple[Path, Path]:
-    """定位 alembic.ini 与 migrations/ 目录，不依赖当前工作目录。"""
+    """定位 alembic.ini 与 migrations/ 目录，兼容 wheel 安装与任意 cwd 源码执行。"""
+    from shangmao.paths import bundled_alembic_paths
+
+    bundled = bundled_alembic_paths()
+    if bundled is not None:
+        return bundled
     for root in _candidate_roots():
         ini_path = root / "alembic.ini"
         mig_dir = root / "migrations"

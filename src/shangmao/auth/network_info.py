@@ -110,6 +110,40 @@ def resolve_remote_config_path(config_dir: Path | None = None) -> Path:
     return Path.home() / ".shangmao" / _REMOTE_ACCESS_FILENAME
 
 
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL = ipaddress.ip_network("64:ff9b:1::/48")
+
+
+def is_strictly_public_ip(
+    addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> bool:
+    """严格判定公网全局 IP：拒绝私网/回环/链路本地/保留/CGNAT(含阿里云IMDS)/IPv6 NAT64包装内网。"""
+    candidates: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [addr]
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            candidates.append(addr.ipv4_mapped)
+        if addr.sixtofour is not None:
+            candidates.append(addr.sixtofour)
+        if addr.teredo is not None:
+            candidates.append(addr.teredo[1])
+        if addr in _NAT64_WELL_KNOWN or addr in _NAT64_LOCAL:
+            candidates.append(ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF))
+    for item in candidates:
+        if (
+            not item.is_global
+            or item.is_private
+            or item.is_loopback
+            or item.is_link_local
+            or item.is_multicast
+            or item.is_reserved
+            or item.is_unspecified
+            or (isinstance(item, ipaddress.IPv4Address) and item in _CGNAT_NET)
+        ):
+            return False
+    return True
+
+
 def validate_public_base_url(raw_url: str) -> str:
     """校验外网手机访问域名：为空（清空）或严格 https:// 公网域名（禁止明文 HTTP 与内网）。"""
     cleaned = (raw_url or "").strip().rstrip("/")
@@ -133,14 +167,8 @@ def validate_public_base_url(raw_url: str) -> str:
         ip_obj = ipaddress.ip_address(host)
     except ValueError:
         ip_obj = None
-    if ip_obj is not None and (
-        ip_obj.is_private
-        or ip_obj.is_loopback
-        or ip_obj.is_link_local
-        or ip_obj.is_multicast
-        or ip_obj.is_reserved
-    ):
-        raise ValueError("外网入口不能填写内网或保留 IP 地址")
+    if ip_obj is not None and not is_strictly_public_ip(ip_obj):
+        raise ValueError("外网入口不能填写内网、CGNAT 或保留 IP 地址")
     port_part = f":{parsed.port}" if parsed.port and parsed.port != 443 else ""
     return f"https://{host}{port_part}"
 
@@ -198,7 +226,7 @@ def _assert_public_dns_target(hostname: str, port: int) -> None:
     for info in infos:
         ip_str = str(info[4][0])
         addr = ipaddress.ip_address(ip_str)
-        if not addr.is_global:
+        if not is_strictly_public_ip(addr):
             raise ValueError(
                 f"安全拦截：域名 {hostname} 解析到了非公网地址（{ip_str}），"
                 "已阻断连通性探测以防 SSRF"

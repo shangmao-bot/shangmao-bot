@@ -813,6 +813,7 @@ _RETURN_LINE_QUERY = text(
     "  FROM std_returns rrev"
     "  WHERE rrev.tenant_id = :t"
     "    AND rrev.is_reversal = TRUE"
+    "    AND rrev.return_status = 'confirmed'"
     "    AND rrev.original_doc_id IS NOT NULL"
     "    AND rrev.business_date BETWEEN :d1 AND :d2"
     ")"
@@ -832,6 +833,7 @@ _RETURN_LINE_QUERY = text(
     " LEFT JOIN reversed_returns rr ON rr.original_doc_id = r.return_id"
     " WHERE r.tenant_id = :t"
     "   AND COALESCE(r.is_reversal, FALSE) = FALSE"
+    "   AND r.return_status = 'confirmed'"
     "   AND r.business_date BETWEEN :d1 AND :d2"
     "   AND rr.original_doc_id IS NULL"
 )

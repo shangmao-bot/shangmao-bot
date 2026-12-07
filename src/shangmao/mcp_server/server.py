@@ -18,9 +18,9 @@ from pydantic import AnyHttpUrl
 from sqlalchemy import Engine
 
 from shangmao import __version__
-from shangmao.api.cockpit_auth import ViewerContext
 from shangmao.auth.api_tokens import lookup_api_token
 from shangmao.auth.sessions import AuthenticatedSession
+from shangmao.auth.viewer import ViewerContext
 from shangmao.demo import DEMO_IDENTITY
 from shangmao.mcp_server.tools import (
     ZERO_EGRESS_BLOCKED_CODE,

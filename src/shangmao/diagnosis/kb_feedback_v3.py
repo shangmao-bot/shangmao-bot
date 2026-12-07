@@ -26,7 +26,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from shangmao.api.cockpit_auth import contains_sensitive_sales_keys
+from shangmao.auth.viewer import contains_sensitive_sales_keys
 from shangmao.config import config_directory
 from shangmao.diagnosis.flywheel_store import BOSS_APPROVAL_ROLES
 from shangmao.eval_v2 import canonicalize_text
@@ -34,6 +34,7 @@ from shangmao.knowledge.v2_insight_cards import (
     _RE_CARD_ARABIC_OR_CURRENCY,
     _RE_CARD_CN_NUMERIC,
 )
+from shangmao.paths import v2_specs_dir
 from shangmao.remote_brain.client import ensure_local_ed25519_keypair, is_zero_egress_locked
 from shangmao.v2_runtime import load_v2_runtime_context
 
@@ -78,7 +79,7 @@ _RE_SELF_CN_NUM = re.compile(
     r"|[零〇一二两三四五六七八九十百千]+(?:%|成|倍|万|亿|元|块|分|箱|瓶|件|单|家|天|日|月|年|个点|个百分点|笔|次))"
 )
 
-_DEFAULT_SPECS_DIR = Path(__file__).resolve().parents[3] / "configs_v2" / "specs"
+_DEFAULT_SPECS_DIR = v2_specs_dir()
 
 
 def _canonical_json(data: Any) -> str:

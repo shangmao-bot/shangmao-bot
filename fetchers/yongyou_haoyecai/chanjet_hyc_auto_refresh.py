@@ -19,11 +19,11 @@ import csv
 import json
 import os
 import re
-import sys
 from datetime import datetime
 from pathlib import Path
-from urllib import error, request
+from urllib import request
 
+from fetch_kit import urlopen_with_retry
 from metric_contract import build_core_fact_support, build_metric_support
 from readonly_guard import assert_readonly_request
 
@@ -117,23 +117,15 @@ def http_json(url: str, method: str, headers: dict, body: str = "", timeout: int
     if data:
         req_headers.setdefault("Content-Type", "application/json; charset=utf-8")
     req = request.Request(url=url, method=method.upper(), headers=req_headers, data=data)
+    code, _resp_headers, raw = urlopen_with_retry(
+        req, timeout=timeout, raise_for_http_error=False
+    )
+    text = raw.decode("utf-8", errors="ignore")
     try:
-        with request.urlopen(req, timeout=timeout) as resp:
-            code = resp.getcode()
-            raw = resp.read()
-            text = raw.decode("utf-8", errors="ignore")
-            try:
-                payload = json.loads(text)
-            except Exception:
-                payload = {"_raw_text": text}
-            return code, payload
-    except error.HTTPError as e:
-        raw = e.read().decode("utf-8", errors="ignore")
-        try:
-            payload = json.loads(raw)
-        except Exception:
-            payload = {"_raw_text": raw}
-        return e.code, payload
+        payload = json.loads(text)
+    except Exception:
+        payload = {"_raw_text": text}
+    return code, payload
 
 
 def get_by_path(data, path: str):

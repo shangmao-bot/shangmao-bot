@@ -16,7 +16,7 @@ import re
 import secrets as _secrets
 from pathlib import Path
 from typing import Any, Iterable
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 BLOCKED_HTTP_METHODS = frozenset({"PUT", "PATCH", "DELETE"})
 ALLOWED_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "POST"})
@@ -130,8 +130,30 @@ def validate_http_url(
         raise ReadOnlyGuardError(f"安全拦截：禁止访问云元数据地址 {host}")
     try:
         ip = ipaddress.ip_address(host)
-        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
-            raise ReadOnlyGuardError(f"安全拦截：禁止访问受限网段地址 {host}")
+        ip_checks = [ip]
+        if isinstance(ip, ipaddress.IPv6Address):
+            if ip.ipv4_mapped is not None:
+                ip_checks.append(ip.ipv4_mapped)
+            if ip.sixtofour is not None:
+                ip_checks.append(ip.sixtofour)
+            if ip.teredo is not None:
+                ip_checks.append(ip.teredo[1])
+            # 拦截 IPv6 NAT64 (64:ff9b::/96 与 64:ff9b:1::/48) 包装的内网/元数据 IPv4
+            if ip in ipaddress.ip_network("64:ff9b::/96") or ip in ipaddress.ip_network(
+                "64:ff9b:1::/48"
+            ):
+                embedded_v4 = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+                ip_checks.append(embedded_v4)
+        cgnat_net = ipaddress.ip_network("100.64.0.0/10")
+        for check_ip in ip_checks:
+            if (
+                check_ip.is_link_local
+                or check_ip.is_multicast
+                or check_ip.is_unspecified
+                or check_ip.is_reserved
+                or (isinstance(check_ip, ipaddress.IPv4Address) and check_ip in cgnat_net)
+            ):
+                raise ReadOnlyGuardError(f"安全拦截：禁止访问受限网段地址 {host}")
     except ValueError:
         pass
 
@@ -166,18 +188,49 @@ def is_readonly_request(
         return False, f"只读守卫拦截写方法 HTTP {verb}"
 
     parsed = urlparse(url)
-    # Inspect URL path segments and action/method/op query parameters.
+    # 先迭代 URL 解码（拦截 /%64elete 或双重编码绕过），再拆词检查路径与全部查询参数
+    decoded_path = parsed.path
+    for _ in range(3):
+        nxt = unquote(decoded_path)
+        if nxt == decoded_path:
+            break
+        decoded_path = nxt
     tokens: list[str] = []
-    for seg in parsed.path.split("/"):
+    raw_segments: list[str] = []
+    for seg in decoded_path.split("/"):
         if seg:
+            raw_segments.append(seg.lower())
             tokens.extend(_tokenize_identifier(seg))
     qs = parse_qs(parsed.query)
-    for param_name in ("method", "action", "op", "cmd", "do", "act", "func"):
-        for val in qs.get(param_name, []):
-            tokens.extend(_tokenize_identifier(val))
+    for _param_name, vals in qs.items():
+        for val in vals:
+            dec_val = val
+            for _ in range(3):
+                nxt_v = unquote(dec_val)
+                if nxt_v == dec_val:
+                    break
+                dec_val = nxt_v
+            tokens.extend(_tokenize_identifier(dec_val))
 
-    # 只要路径或动作参数命中任何写操作关键词即拦截，绝不因同时包含 get/query 而放行（防 /saveAndGet 或 ?method=query&action=update 绕过）
+    # 只要路径或参数命中任何写操作关键词（含小写复合前缀/后缀，如 saveorder / orderdelete）即拦截
     hit = next((tok for tok in tokens if tok in WRITE_VERB_TOKENS), None)
+    if not hit:
+        _compound_verbs = (
+            "delete", "remove", "destroy", "truncate", "drop",
+            "insert", "create", "update", "modify", "save",
+            "submit", "approve", "audit", "cancel", "void", "write",
+        )
+        for seg_low in raw_segments:
+            for verb_kw in _compound_verbs:
+                if (
+                    (seg_low.startswith(verb_kw) or seg_low.endswith(verb_kw))
+                    and len(seg_low) > len(verb_kw)
+                    and seg_low not in ("created", "updated", "deleted", "saved", "readonly")
+                ):
+                    hit = f"{verb_kw}({seg_low})"
+                    break
+            if hit:
+                break
     if hit:
         return False, f"只读守卫拦截疑似写操作接口关键词 '{hit}'"
 

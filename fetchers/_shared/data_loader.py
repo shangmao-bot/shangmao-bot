@@ -9,10 +9,15 @@ from datetime import datetime
 # 将 shared 目录加入路径
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from constants import (
-    DATA_DIR, RAW_DIR, REPORTS_DIR, CONFIG_FILE,
-    SALES_CSV, INVENTORY_CSV, STORES_CSV,
-    SALES_COLUMNS, INVENTORY_COLUMNS, STORES_COLUMNS
+    CONFIG_FILE,
+    DATA_DIR,
+    INVENTORY_CSV,
+    RAW_DIR,
+    REPORTS_DIR,
+    SALES_CSV,
+    STORES_CSV,
 )
+from fetch_kit import clean_erp_number
 
 
 def ensure_dirs():
@@ -75,12 +80,8 @@ def save_config(config):
 
 def safe_float(val, default=0.0):
     """安全转换为浮点数"""
-    if val is None or val == "":
-        return default
-    try:
-        return float(str(val).replace(",", "").replace("¥", "").replace("￥", "").strip())
-    except (ValueError, TypeError):
-        return default
+    out = clean_erp_number(val, default=default)
+    return default if out is None else out
 
 
 def safe_int(val, default=0):

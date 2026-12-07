@@ -1949,3 +1949,94 @@ def test_v141_v2_health_unbounded_hard_cap_2000(
     assert len(b_md["findings"]) == 2000
     assert len(b_md["todo_ranked"]) == 2000
     assert b_md["truncated"] is True
+
+
+def test_fetch_zhoupu_fees_by_date_bisect_multi_day_and_reconcile() -> None:
+    """回归：多日费用稀疏二分右半区间必须用 timedelta(days=1)，且单日与守恒校验均准确。"""
+    mod = _load_module(
+        "zhoupu_import_v164_fee",
+        REPO_ROOT / "fetchers" / "zhoupu" / "import_data.py",
+    )
+    valid_jwt = _make_test_jwt({"cid": "1001", "uid": "1", "exp": 2_000_000_000})
+    client = mod.ZhoupuClient(jwt_token=valid_jwt, cid="1001", uid="1")
+
+    day_fees = {
+        "2026-11-07": [
+            {
+                "billTypeId": 10,
+                "billTypeName": "客户费用单",
+                "costSubjectTypeId": 201,
+                "costSubjectTypeName": "大店陈列费",
+                "amount": "120.50",
+            }
+        ],
+        "2026-11-10": [
+            {
+                "billTypeId": 12,
+                "billTypeName": "日常支出单",
+                "costSubjectTypeId": 305,
+                "costSubjectTypeName": "配送油费",
+                "amount": "80.00",
+            }
+        ],
+    }
+
+    def _fake_fee_req(
+        self_client: object,
+        method: str,
+        path: str,
+        data: object = None,
+        params: dict[str, str] | None = None,
+        **kw: object,
+    ) -> tuple[dict[str, object], int]:
+        assert method == "GET"
+        assert path == "/saas/pro/report/expenditure/category-summary"
+        p = dict(params or {})
+        d_from = p["submitTimeFrom"]
+        d_to = p["submitTimeTo"]
+        matched: list[dict[str, object]] = []
+        for day, items in sorted(day_fees.items()):
+            if d_from <= day <= d_to:
+                matched.extend(items)
+        return (
+            {"code": 0, "data": {"records": matched, "total": len(matched)}},
+            200,
+        )
+
+    client.request_json = _fake_fee_req.__get__(client, mod.ZhoupuClient)  # type: ignore[method-assign]
+
+    # 1) 多日稀疏二分（含空日与跨右半区间）：不能报 TypeError，精确归日
+    res_multi = mod._fetch_zhoupu_fees_by_date(client, "2026-11-06", "2026-11-10")
+    assert [(d, r["costSubjectTypeName"], r["amount"]) for d, r in res_multi] == [
+        ("2026-11-07", "大店陈列费", "120.50"),
+        ("2026-11-10", "配送油费", "80.00"),
+    ]
+    fee_csv_rows = mod.normalize_fees_rows(res_multi)
+    assert [(r["business_date"], r["charge_type"], r["amount"]) for r in fee_csv_rows] == [
+        ("2026-11-07", "大店陈列费", "120.50"),
+        ("2026-11-10", "配送油费", "80.00"),
+    ]
+
+    # 2) 单日直返
+    res_single = mod._fetch_zhoupu_fees_by_date(client, "2026-11-07", "2026-11-07")
+    assert [(d, r["amount"]) for d, r in res_single] == [("2026-11-07", "120.50")]
+
+    # 3) 父子区间金额不一致 (>0.01 元) 触发守恒拦截
+    def _fake_mismatch_req(
+        self_client: object,
+        method: str,
+        path: str,
+        data: object = None,
+        params: dict[str, str] | None = None,
+        **kw: object,
+    ) -> tuple[dict[str, object], int]:
+        p = dict(params or {})
+        if p["submitTimeFrom"] != p["submitTimeTo"]:
+            recs = [{"billTypeId": 10, "billTypeName": "费用单", "amount": "100.00"}]
+        else:
+            recs = [{"billTypeId": 10, "billTypeName": "费用单", "amount": "40.00"}]
+        return ({"code": 0, "data": {"records": recs, "total": len(recs)}}, 200)
+
+    client.request_json = _fake_mismatch_req.__get__(client, mod.ZhoupuClient)  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="二分对账存在边界差异"):
+        mod._fetch_zhoupu_fees_by_date(client, "2026-11-06", "2026-11-07")

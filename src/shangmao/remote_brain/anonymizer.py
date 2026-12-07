@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from shangmao.llm.verifier import verify_text
-from shangmao.remote_brain.templates import render_template_zh
+from shangmao.remote_brain.templates import render_template_zh, template_static_day_literals
 from shangmao.security.egress import (
     PLATFORM_DERIVED_COST_KEYS,
     PLATFORM_IMMUTABLE_LLM_DENY,
@@ -324,24 +324,84 @@ _KNOWN_DAY_SLOTS: frozenset[str] = frozenset({"days_since_last", "median_cycle_d
 
 
 def _build_verifier_evidence(
-    slots: Mapping[str, Any],
-    extra: Mapping[str, Any] | None = None,
+    trusted_facts: Mapping[str, Any],
+    *,
+    template_key: str = "",
 ) -> list[dict[str, Any]]:
-    """把已通过白名单校验的模板槽位显式标注量纲，供 Verifier 2.0 严格逐数溯源。"""
+    """仅用可信证据事实 + 本地静态模板固定天数构造 Verifier 2.0 证据，严禁拿云端 slots 自证。"""
     typed: dict[str, Any] = {}
-    for src in (extra or {}, slots):
-        for k, v in src.items():
-            if isinstance(v, bool):
-                continue
-            if k in _KNOWN_COUNT_SLOTS and isinstance(v, (int, float)):
-                typed[f"{k}_count"] = int(v)
-            elif k in _KNOWN_DAY_SLOTS and isinstance(v, (int, float)):
-                typed[f"{k}_days"] = int(v)
-            else:
-                typed[k] = v
-    if "active_other_skus_30d" in slots:
-        typed["window_days"] = 30
+    for k, v in trusted_facts.items():
+        if isinstance(v, bool) or v is None:
+            continue
+        if k in _KNOWN_COUNT_SLOTS and isinstance(v, (int, float)):
+            typed[f"{k}_count"] = int(v)
+        elif k in _KNOWN_DAY_SLOTS and isinstance(v, (int, float)):
+            typed[f"{k}_days"] = int(v)
+        else:
+            typed[k] = v
+    for idx, static_day in enumerate(template_static_day_literals(template_key)):
+        typed[f"_tpl_static_day_{idx}_days"] = static_day
     return [typed]
+
+
+_ALLOWED_ENUM_SLOT_VALUES: dict[str, frozenset[str]] = {
+    "trade_area_code": frozenset(
+        {
+            "C1_RESIDENTIAL",
+            "C2_OFFICE",
+            "C3_SCHOOL",
+            "C4_INDUSTRIAL",
+            "C5_HOSPITAL",
+            "C6_TRANSPORT",
+            "C7_DINING_LEISURE",
+            "C8_MIXED",
+            "UNKNOWN",
+        }
+    ),
+    "distance_band": frozenset(
+        {"le_300m", "300_800m", "800_1500m", "1500_3000m", "gt_3000m", "unknown"}
+    ),
+    "seg_level": frozenset({"L0", "L1", "L2", "L3", "L4"}),
+    "ar_overdue_bucket": frozenset({"none", "1_30d", "31_60d", "gt_60d", "unknown"}),
+    "missing_cost_ratio_band": frozenset(
+        {"none", "low_lt_10pct", "mid_10_30pct", "high_gt_30pct", "all_missing", "unknown"}
+    ),
+}
+
+
+def _render_and_verify_template(
+    template_key: str,
+    slots: Mapping[str, Any],
+    *,
+    trusted_facts: Mapping[str, Any],
+    label: str,
+) -> str:
+    """严格按白名单模板渲染并经 Verifier 2.0 对照可信事实核验，拒绝未知模板键与未佐证数字。"""
+    slot_dict = dict(slots)
+    # 先校验固定枚举槽位，并在送入 Verifier 前对已校验枚举代号做占位替换，
+    # 防止 C1_RESIDENTIAL / 300_800m 中的代号数字既不被误拦、也不会意外放行伪造数字。
+    verify_slots = dict(slot_dict)
+    for enum_key, allowed_vals in _ALLOWED_ENUM_SLOT_VALUES.items():
+        if enum_key in slot_dict and slot_dict[enum_key] is not None:
+            raw_val = str(slot_dict[enum_key])
+            if raw_val not in allowed_vals:
+                raise RemoteBrainResponseError(
+                    f"{label}枚举槽位非法: {enum_key}={raw_val!r}"
+                )
+            verify_slots[enum_key] = f"[{enum_key.upper()}]"
+    try:
+        rendered = render_template_zh(template_key, slot_dict)
+        rendered_for_verify = render_template_zh(template_key, verify_slots)
+    except ValueError as exc:
+        raise RemoteBrainResponseError(f"{label}模板校验失败: {exc}") from None
+    ver = verify_text(
+        rendered_for_verify,
+        _build_verifier_evidence(trusted_facts, template_key=template_key),
+        strict_bare_numbers=True,
+    )
+    if not ver.ok:
+        raise RemoteBrainResponseError(f"{label}未通过 Verifier 2.0 校验: {ver.unverified}")
+    return rendered
 
 
 def verify_and_render_outlet_response(
@@ -365,7 +425,7 @@ def verify_and_render_outlet_response(
         if pid in out_of_stock_anon_skus and item.get("action_tier") == "strong_evidence":
             raise RemoteBrainResponseError("云端回包将本地缺货品排入了 strong_evidence，已拦断")
 
-        ef = item.get("evidence_facts") or {}
+        ef = dict(item.get("evidence_facts") or {})
         pn, pm, pr = ef.get("peer_n"), ef.get("peer_m"), ef.get("peer_r")
         if (
             pn is not None
@@ -379,14 +439,11 @@ def verify_and_render_outlet_response(
             )
 
         slots = dict(item.get("reason_slots") or {})
-        rendered = render_template_zh(str(item.get("reason_template_key", "")), slots)
-        ver = verify_text(
-            rendered, _build_verifier_evidence(slots, ef), strict_bare_numbers=True
+        tpl_key = str(item.get("reason_template_key", ""))
+        # 严禁用云端 slots 覆盖 evidence_facts；渲染出的数字必须命中已过边界的 evidence_facts
+        rendered = _render_and_verify_template(
+            tpl_key, slots, trusted_facts=ef, label="云端缺货/该卖未卖文案"
         )
-        if not ver.ok:
-            raise RemoteBrainResponseError(
-                f"云端文案未通过 Verifier 2.0 校验: {ver.unverified}"
-            )
 
         verified_gaps.append(
             {
@@ -405,8 +462,27 @@ def verify_and_render_outlet_response(
         p_info = anon_map.resolve_prospect(ap)
         if p_info is None:
             raise RemoteBrainResponseError("云端回包包含未知的匿名空白售点 ID")
+        pr_ef = dict(pr_item.get("evidence_facts") or {})
         slots = dict(pr_item.get("reason_slots") or {})
-        rendered = render_template_zh(str(pr_item.get("reason_template_key", "")), slots)
+        nearby_cnt = pr_ef.get("nearby_peer_count", slots.get("nearby_peer_count"))
+        if nearby_cnt is not None and not (0 <= int(nearby_cnt) <= uploaded_store_count):
+            raise RemoteBrainResponseError(
+                f"云端空白售点邻近老店数越界: nearby={nearby_cnt}, total={uploaded_store_count}"
+            )
+        valid_fc = pr_ef.get("valid_factor_count", slots.get("valid_factor_count"))
+        if valid_fc is not None and not (0 <= int(valid_fc) <= 20):
+            raise RemoteBrainResponseError(f"云端空白售点有效维度数越界: {valid_fc}")
+        trusted_pr = dict(pr_ef)
+        if "nearby_peer_count" not in trusted_pr and nearby_cnt is not None:
+            trusted_pr["nearby_peer_count"] = int(nearby_cnt)
+        if "valid_factor_count" not in trusted_pr and valid_fc is not None:
+            trusted_pr["valid_factor_count"] = int(valid_fc)
+        rendered = _render_and_verify_template(
+            str(pr_item.get("reason_template_key", "")),
+            slots,
+            trusted_facts=trusted_pr,
+            label="云端空白高潜文案",
+        )
         verified_prospects.append(
             {
                 **pr_item,
@@ -422,8 +498,27 @@ def verify_and_render_outlet_response(
         st_info = anon_map.resolve_store(sid)
         if st_info is None:
             raise RemoteBrainResponseError("云端回包包含未知的匿名存量门店 ID")
+        ex_ef = dict(ex_item.get("evidence_facts") or {})
         slots = dict(ex_item.get("reason_slots") or {})
-        rendered = render_template_zh(str(ex_item.get("reason_template_key", "")), slots)
+        ex_pn = ex_ef.get("peer_n", slots.get("peer_n"))
+        if ex_pn is not None and not (0 <= int(ex_pn) <= uploaded_store_count):
+            raise RemoteBrainResponseError(
+                f"云端存量深挖同类店样本越界: peer_n={ex_pn}, total={uploaded_store_count}"
+            )
+        sku_gap = ex_ef.get("sku_width_gap", slots.get("sku_width_gap"))
+        if sku_gap is not None and not (0 <= int(sku_gap) <= 10000):
+            raise RemoteBrainResponseError(f"云端存量深挖品项缺口越界: sku_width_gap={sku_gap}")
+        trusted_ex = dict(ex_ef)
+        if "peer_n" not in trusted_ex and ex_pn is not None:
+            trusted_ex["peer_n"] = int(ex_pn)
+        if "sku_width_gap" not in trusted_ex and sku_gap is not None:
+            trusted_ex["sku_width_gap"] = int(sku_gap)
+        rendered = _render_and_verify_template(
+            str(ex_item.get("reason_template_key", "")),
+            slots,
+            trusted_facts=trusted_ex,
+            label="云端老店深挖文案",
+        )
         verified_existing.append(
             {
                 **ex_item,
@@ -444,22 +539,36 @@ def verify_and_render_outlet_response(
     }
 
 
-def verify_and_render_diagnosis_response(response: dict[str, Any]) -> dict[str, Any]:
-    """核验云端专家诊断回包并渲染为大白话结构（附 Verifier 2.0 复核）。"""
+def verify_and_render_diagnosis_response(
+    response: dict[str, Any],
+    *,
+    local_evidence: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """核验云端专家诊断回包并渲染为大白话结构（全字段对照本地事实做 Verifier 2.0 复核）。"""
     _assert_no_forbidden_inbound_keys(response)
     summary_slots = dict(response.get("summary_slots") or {})
-    summary_text = render_template_zh(str(response.get("summary_template_key", "")), summary_slots)
-    ver = verify_text(
-        summary_text, _build_verifier_evidence(summary_slots), strict_bare_numbers=True
+    # 若调用方传入了本地上送事实，则强制以本地事实为准（禁止云端 slots 自证）；
+    # 兼容未传 local_evidence 的旧单元测试调用时退回显式 evidence_facts 或摘要槽位。
+    trusted_base: Mapping[str, Any] = (
+        dict(local_evidence)
+        if local_evidence is not None
+        else dict(response.get("evidence_facts") or summary_slots)
     )
-    if not ver.ok:
-        raise RemoteBrainResponseError(f"专家诊断摘要未通过 Verifier 2.0: {ver.unverified}")
+    summary_text = _render_and_verify_template(
+        str(response.get("summary_template_key", "")),
+        summary_slots,
+        trusted_facts=trusted_base,
+        label="专家诊断摘要",
+    )
 
     counter_examples = [
         {
             "code": str(ce.get("code", "")),
-            "text": render_template_zh(
-                str(ce.get("template_key", "")), dict(ce.get("slots") or {})
+            "text": _render_and_verify_template(
+                str(ce.get("template_key", "")),
+                dict(ce.get("slots") or {}),
+                trusted_facts=trusted_base,
+                label="专家诊断反例核查",
             ),
         }
         for ce in (response.get("matched_counter_examples") or [])
@@ -468,11 +577,17 @@ def verify_and_render_diagnosis_response(response: dict[str, Any]) -> dict[str, 
         {
             "option_id": str(opt.get("option_id", "")),
             "owner_role": str(opt.get("owner_role", "boss")),
-            "action_text": render_template_zh(
-                str(opt.get("action_template_key", "")), dict(opt.get("slots") or {})
+            "action_text": _render_and_verify_template(
+                str(opt.get("action_template_key", "")),
+                dict(opt.get("slots") or {}),
+                trusted_facts=trusted_base,
+                label="专家诊断建议动作",
             ),
-            "tradeoff_text": render_template_zh(
-                str(opt.get("tradeoff_template_key", "")), dict(opt.get("slots") or {})
+            "tradeoff_text": _render_and_verify_template(
+                str(opt.get("tradeoff_template_key", "")),
+                dict(opt.get("slots") or {}),
+                trusted_facts=trusted_base,
+                label="专家诊断建议权衡",
             ),
         }
         for opt in (response.get("boss_options") or [])
@@ -481,15 +596,26 @@ def verify_and_render_diagnosis_response(response: dict[str, Any]) -> dict[str, 
         {
             "check_days": int(f.get("check_days", 14)),
             "metric_code": str(f.get("metric_code", "")),
-            "text": render_template_zh(str(f.get("template_key", ""))),
+            "text": _render_and_verify_template(
+                str(f.get("template_key", "")),
+                {},
+                trusted_facts=trusted_base,
+                label="专家诊断复查建议",
+            ),
         }
         for f in (response.get("followup_erp_checks") or [])
     ]
+    diagnosis_label = _render_and_verify_template(
+        str(response.get("diagnosis_label_key", "")),
+        {},
+        trusted_facts=trusted_base,
+        label="专家诊断标题",
+    )
     return {
         "engine_version": str(response.get("engine_version", "cloud")),
         "skill_id": str(response.get("skill_id", "")),
         "diagnosis_type_code": str(response.get("diagnosis_type_code", "")),
-        "diagnosis_label": render_template_zh(str(response.get("diagnosis_label_key", ""))),
+        "diagnosis_label": diagnosis_label,
         "confidence_grade": str(response.get("confidence_grade", "insufficient_data")),
         "secondary_factor_codes": list(response.get("secondary_factor_codes") or []),
         "summary_text": summary_text,

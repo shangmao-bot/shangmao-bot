@@ -113,7 +113,9 @@ class AmapClient:
             if self._external_client is not None:
                 resp = self._external_client.get(url, params=full_params, timeout=self._timeout)
             else:
-                with httpx.Client(timeout=self._timeout, follow_redirects=False) as cli:
+                with httpx.Client(
+                    timeout=self._timeout, follow_redirects=False, trust_env=False
+                ) as cli:
                     resp = cli.get(url, params=full_params)
             resp.raise_for_status()
             data = resp.json()

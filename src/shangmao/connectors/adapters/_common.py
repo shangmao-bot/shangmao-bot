@@ -1,0 +1,349 @@
+"""多厂商适配器共享确定性解析、格式化与流式 CSV/JSONL 工具层。"""
+
+from __future__ import annotations
+
+import codecs
+import csv
+import json
+import re
+from collections.abc import Iterator
+from datetime import date, timedelta
+from decimal import ROUND_HALF_UP, Decimal
+from pathlib import Path
+from typing import Any
+
+from shangmao.connectors.adapters import TabularReadResult, parse_optional_decimal
+
+_SUBTOTAL_LABELS = ("合计", "总计", "小计")
+_NUMERIC_TOKEN_RE = re.compile(r"^[+-]?[\d,]+(?:\.\d+)?$")
+_FILENAME_DATE_RE = re.compile(r"(20\d{2})[-_]?([01]\d)[-_]?([0-3]\d)")
+_REP_SPLIT_RE = re.compile(r"[,，、;/；|\s]+")
+_DOC_NO_DATE_RE = re.compile(r"^[A-Za-z]{2,6}(\d{2})(\d{2})(\d{2})")
+_QTY_WITH_UNIT_RE = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?)\s*([^\d\s,]+)?\s*$")
+_DATE_RANGE_RE = re.compile(
+    r"^\s*(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:\s+(\d{2}:\d{2}(?::\d{2})?))?"
+    r"\s*(?:至|到|~|～|—|–|\.{2})\s*"
+    r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:\s+(\d{2}:\d{2}(?::\d{2})?))?\s*$"
+)
+
+
+def _cents_to_yuan_str(val: Any) -> str:
+    d = val if isinstance(val, Decimal) else Decimal(str(val))
+    return f"{(d / Decimal(100)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):.2f}"
+
+
+def _fmt_yuan(val: Decimal) -> str:
+    return f"{val.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):.2f}"
+
+
+def _fmt_qty(val: Any) -> str:
+    d = val if isinstance(val, Decimal) else Decimal(str(val))
+    return str(int(d)) if d == d.to_integral_value() else str(d.normalize())
+
+
+def _round_cents(val: Decimal) -> int:
+    return int(val.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def _fmt_price_preserve(value: Any) -> str:
+    """保留超过 2 位小数的源单价精度，避免落库单价提前量化导致与控制额产生分差。"""
+    d = value if isinstance(value, Decimal) else Decimal(str(value))
+    norm = d.normalize()
+    exp = int(norm.as_tuple().exponent) if isinstance(norm.as_tuple().exponent, int) else 0
+    if exp < -2:
+        return format(norm, "f")
+    return _fmt_yuan(d)
+
+
+def _norm_dec_sig(d: Decimal | None, *, money: bool = False) -> str | None:
+    if d is None:
+        return None
+    if money:
+        return f"{d.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):.2f}"
+    return _fmt_qty(d)
+
+
+def _add_days_to_iso_date(iso_date: str, days: int) -> str | None:
+    try:
+        return (date.fromisoformat(iso_date) + timedelta(days=days)).isoformat()
+    except ValueError:
+        return None
+
+
+def _extract_date_from_filename(path: Path) -> str | None:
+    m = _FILENAME_DATE_RE.search(path.name)
+    if not m:
+        return None
+    y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if y < 1990 or y > 2100:
+        return None
+    try:
+        return date(y, mo, d).isoformat()
+    except ValueError:
+        return None
+
+
+def _parse_qty_with_unit(raw: str | None) -> tuple[Decimal | None, str]:
+    """解析带单位后缀的数量（如 '50袋' -> (50, '袋')，'12.5kg' -> (12.5, 'kg')）。"""
+    if raw is None:
+        return None, "个"
+    cleaned = str(raw).replace(",", "").strip()
+    if not cleaned:
+        return None, "个"
+    m = _QTY_WITH_UNIT_RE.match(cleaned)
+    if not m:
+        return None, "个"
+    dec, bad = parse_optional_decimal(m.group(1))
+    if bad or dec is None:
+        return None, "个"
+    unit = (m.group(2) or "个").strip() or "个"
+    return dec, unit
+
+
+def _extract_doc_date(doc_no: str) -> str | None:
+    """从舟谱标准单号（如 SK261101000001 / YS261101...）解析业务日期。"""
+    m = _DOC_NO_DATE_RE.match(doc_no.strip())
+    if not m:
+        return None
+    try:
+        return date(2000 + int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat()
+    except ValueError:
+        return None
+
+
+def _parse_iso_date_range(raw_val: str) -> tuple[str, str] | None:
+    """严格解析并校验日历合法的完整日期区间；带非整日时分秒时收缩排除半截边界日。"""
+    m = _DATE_RANGE_RE.match(str(raw_val or ""))
+    if not m:
+        return None
+    try:
+        d1 = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        d2 = date(int(m.group(5)), int(m.group(6)), int(m.group(7)))
+    except ValueError:
+        return None
+    t1 = m.group(4)
+    t2 = m.group(8)
+    if t1 and t1 not in ("00:00", "00:00:00"):
+        d1 = d1 + timedelta(days=1)
+    if t2 and t2 not in ("23:59", "23:59:59"):
+        d2 = d2 - timedelta(days=1)
+    if d1 > d2:
+        return None
+    return d1.isoformat(), d2.isoformat()
+
+
+def _split_kv_cell(cell: str) -> tuple[str, str] | None:
+    for sep in ("：", ":"):
+        if sep in cell:
+            k, v = cell.split(sep, 1)
+            k_s = k.strip()
+            if k_s:
+                return k_s, v.strip()
+    return None
+
+
+def _file_entry_meta(
+    res: TabularReadResult,
+    *,
+    grain: str,
+    key_columns: list[str],
+) -> dict[str, Any]:
+    meta: dict[str, Any] = {
+        "file": res.file,
+        "sheet_name": res.sheet_name,
+        "header_row_index": res.header_row_index,
+        "headers": res.headers,
+        "grain": grain,
+        "key_columns": key_columns,
+        "raw_row_count": res.raw_row_count,
+        "skipped_subtotals": res.skipped_subtotals,
+        "skipped_cover_sheets": res.skipped_sheets,
+        "status": res.status,
+    }
+    if res.truncated_empty_tail:
+        meta["truncated_empty_tail"] = True
+    return meta
+
+
+def _is_csv_subtotal_row(values: list[str]) -> bool:
+    if not values:
+        return False
+    first = str(values[0]).strip()
+    is_label = (
+        first in _SUBTOTAL_LABELS
+        or first.startswith(_SUBTOTAL_LABELS)
+        or first.endswith(_SUBTOTAL_LABELS)
+    )
+    return is_label and any(
+        _NUMERIC_TOKEN_RE.fullmatch(str(v).strip().lstrip("¥￥").strip()) for v in values[1:]
+    )
+
+
+def _detect_csv_encoding_and_delimiter(path: Path) -> tuple[str, str]:
+    chunk_size = 65536
+    with path.open("rb") as fb:
+        sample_bytes = fb.read(chunk_size)
+        is_eof = len(fb.read(1)) == 0
+    encoding = "utf-8-sig"
+    for enc in ("utf-8-sig", "gb18030"):
+        try:
+            # 固定块末尾可能恰好切在多字节中文字符中间，非文件尾时以 final=False 避免误判
+            decoded = codecs.getincrementaldecoder(enc)().decode(sample_bytes, final=is_eof)
+            encoding = enc
+            break
+        except UnicodeDecodeError:
+            continue
+    else:
+        raise ValueError(f"{path.name} 无法按 UTF-8 或 GB18030 解码")
+    sniff_sample = decoded[:8192]
+    try:
+        delimiter = csv.Sniffer().sniff(sniff_sample, delimiters=",;\t|").delimiter
+    except csv.Error:
+        delimiter = ","
+    return encoding, delimiter
+
+
+def _open_csv_stream_with_meta(
+    path: Path,
+    *,
+    expected_header_sets: tuple[tuple[str, ...], ...],
+    file_role: str,
+    grain: str,
+    key_columns: list[str],
+    max_header_scan_rows: int = 12,
+) -> tuple[dict[str, Any], Iterator[dict[str, str]] | None, str | None]:
+    """流式扫描并校验 CSV 表头（支持百兆大文件 O(1) 内存读取），返回 (meta, iterator, error)。"""
+    try:
+        encoding, delimiter = _detect_csv_encoding_and_delimiter(path)
+    except ValueError as exc:
+        meta = {
+            "file": path.name,
+            "sheet_name": None,
+            "header_row_index": None,
+            "headers": [],
+            "grain": grain,
+            "key_columns": key_columns,
+            "raw_row_count": 0,
+            "skipped_cover_sheets": [],
+            "status": "error",
+        }
+        return meta, None, str(exc)
+
+    matched_idx: int | None = None
+    cleaned_header: list[str] = []
+    first_nonempty: list[str] = []
+    try:
+        with path.open("r", encoding=encoding, newline="") as fh:
+            reader = csv.reader(fh, delimiter=delimiter)
+            for idx, row in enumerate(reader):
+                if idx >= max_header_scan_rows:
+                    break
+                cand = [str(c).strip() for c in row]
+                cset = {c for c in cand if c}
+                if not cset:
+                    continue
+                if not first_nonempty:
+                    first_nonempty = [c for c in cand if c]
+                if any(all(req in cset for req in req_set) for req_set in expected_header_sets):
+                    matched_idx = idx
+                    cleaned_header = cand
+                    break
+    except UnicodeDecodeError:
+        err = f"{path.name} 存在无法按 {encoding} 解码的字节"
+        meta = {
+            "file": path.name,
+            "sheet_name": None,
+            "header_row_index": None,
+            "headers": [],
+            "grain": grain,
+            "key_columns": key_columns,
+            "raw_row_count": 0,
+            "skipped_cover_sheets": [],
+            "status": "error",
+        }
+        return meta, None, err
+
+    if matched_idx is None:
+        req_desc = " 或 ".join("(" + "+".join(s) + ")" for s in expected_header_sets)
+        err = (
+            f"{file_role} {path.name} 未找到有效表头（需包含 {req_desc}；"
+            f"首行表头为 {first_nonempty[:10]}）"
+        )
+        meta = {
+            "file": path.name,
+            "sheet_name": None,
+            "header_row_index": None,
+            "headers": first_nonempty,
+            "grain": grain,
+            "key_columns": key_columns,
+            "raw_row_count": 0,
+            "skipped_cover_sheets": [],
+            "status": "invalid_header",
+        }
+        return meta, None, err
+
+    meta = {
+        "file": path.name,
+        "sheet_name": None,
+        "header_row_index": matched_idx + 1,
+        "headers": [h for h in cleaned_header if h],
+        "grain": grain,
+        "key_columns": key_columns,
+        "raw_row_count": 0,
+        "skipped_cover_sheets": [],
+        "status": "ok",
+    }
+
+    def _gen() -> Iterator[dict[str, str]]:
+        count = 0
+        with path.open("r", encoding=encoding, newline="") as fh:
+            reader = csv.reader(fh, delimiter=delimiter)
+            for _ in range(matched_idx + 1):
+                next(reader, None)
+            for raw in reader:
+                if not any(str(v).strip() for v in raw):
+                    continue
+                if _is_csv_subtotal_row(raw):
+                    continue
+                count += 1
+                yield {
+                    cleaned_header[i]: str(raw[i]).strip() if i < len(raw) else ""
+                    for i in range(len(cleaned_header))
+                    if cleaned_header[i]
+                }
+        meta["raw_row_count"] = count
+        if count == 0:
+            meta["status"] = "zero_rows_filtered"
+
+    return meta, _gen(), None
+
+
+def _iter_jsonl_dicts(path: Path) -> Iterator[tuple[int, dict[str, Any]]]:
+    with path.open("r", encoding="utf-8-sig") as fh:
+        for lineno, raw in enumerate(fh, 1):
+            s = raw.strip()
+            if not s:
+                continue
+            obj = json.loads(s)
+            if not isinstance(obj, dict):
+                raise ValueError(f"{path.name} 第 {lineno} 行不是 JSON 对象")
+            yield lineno, obj
+
+
+def _parse_conv_factor(raw: Any) -> Decimal:
+    dec, bad = parse_optional_decimal(raw)
+    if bad or dec is None or dec <= Decimal(0):
+        return Decimal(1)
+    return dec
+
+
+def _split_reps(raw: Any) -> list[str]:
+    s = str(raw or "").strip()
+    if not s:
+        return []
+    out: list[str] = []
+    for tok in _REP_SPLIT_RE.split(s):
+        t = tok.strip()
+        if t and t not in ("无", "-", "—", "none", "null"):
+            out.append(t)
+    return out

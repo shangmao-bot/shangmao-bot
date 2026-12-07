@@ -3,7 +3,35 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
+
+_STATIC_DAY_LITERAL_RE = re.compile(r"(\d+)(?:至(\d+))?\s*天")
+
+
+def template_static_day_literals(key: str) -> tuple[int, ...]:
+    """提取本地静态模板正文里固化的天数常量（绝不含云端 slots），供 Verifier 2.0 核对。"""
+    tpl = REMOTE_BRAIN_TEMPLATES.get(key)
+    if not tpl:
+        return ()
+    # 剔除 {slot} 占位后再抽取静态数字常量
+    stripped = re.sub(r"\{[^{}]*\}", "", tpl)
+    out: list[int] = []
+    for m in _STATIC_DAY_LITERAL_RE.finditer(stripped):
+        out.append(int(m.group(1)))
+        if m.group(2):
+            out.append(int(m.group(2)))
+    return tuple(dict.fromkeys(out))
+
+
+def render_template_zh(key: str, slots: dict[str, Any] | None = None) -> str:
+    tpl = REMOTE_BRAIN_TEMPLATES.get(key)
+    if tpl is None:
+        raise ValueError(f"未知的云端文案模板键: {key!r}")
+    try:
+        return tpl.format(**(slots or {}))
+    except KeyError as exc:
+        raise ValueError(f"云端文案模板 {key!r} 缺少必需槽位: {exc}") from None
 
 REMOTE_BRAIN_TEMPLATES: dict[str, str] = {
     # 能力说明
@@ -95,13 +123,3 @@ REMOTE_BRAIN_TEMPLATES: dict[str, str] = {
     "followup_check_inversion_count_14d": "14天后复查一级与二级价格倒挂明细条数是否收敛",
     "followup_check_cost_coverage_7d": "7天后核查采购成本主数据覆盖率是否达到可核算阈值",
 }
-
-
-def render_template_zh(key: str, slots: dict[str, Any] | None = None) -> str:
-    tpl = REMOTE_BRAIN_TEMPLATES.get(key)
-    if tpl is None:
-        return f"云端推断依据（未知模板键：{key}）"
-    try:
-        return tpl.format(**(slots or {}))
-    except KeyError:
-        return tpl

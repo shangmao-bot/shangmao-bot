@@ -21,7 +21,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from shangmao.api.cockpit_auth import STAFF_ROLE_SET
+from shangmao.auth.viewer import STAFF_ROLE_SET
 from shangmao.diagnosis.chain_evidence import _assert_pg_readonly_transaction
 from shangmao.diagnosis.engine import render_report_for_role
 from shangmao.diagnosis.growth_skills import (

@@ -16,9 +16,9 @@ from typing import Any
 
 import yaml
 
-DEFAULT_DIAGNOSIS_SKILLS_DIR: Path = (
-    Path(__file__).resolve().parents[3] / "configs_v2" / "diagnosis_skills"
-)
+from shangmao.paths import v2_diagnosis_skills_dir
+
+DEFAULT_DIAGNOSIS_SKILLS_DIR: Path = v2_diagnosis_skills_dir()
 DEFAULT_STOCKED_NOT_SELLING_SPEC: Path = (
     DEFAULT_DIAGNOSIS_SKILLS_DIR / "stocked_not_selling_v1.yaml"
 )

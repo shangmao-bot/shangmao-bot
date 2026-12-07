@@ -21,15 +21,13 @@ import json
 import math
 import os
 import re
-import sys
 import time
 from datetime import datetime, timedelta
 from http.cookiejar import CookieJar
-from pathlib import Path
 from urllib import parse, request
 from xml.etree import ElementTree as ET
 
-
+from fetch_kit import clean_erp_number, urlopen_with_retry
 from metric_contract import build_core_fact_support, build_metric_support
 from readonly_guard import validate_http_url
 
@@ -97,24 +95,13 @@ def log(msg):
 
 
 def safe_float(value):
-    if value in (None, ""):
-        return 0.0
-    text = str(value).strip().replace(",", "")
-    try:
-        return float(text)
-    except Exception:
-        return 0.0
+    parsed = clean_erp_number(value, default=0.0)
+    return 0.0 if parsed is None else parsed
 
 
 def fmt_num(value, digits=4):
-    if value in (None, ""):
-        return ""
-    text = str(value).strip().replace(",", "")
-    if not text:
-        return ""
-    try:
-        num = float(text)
-    except Exception:
+    num = clean_erp_number(value, default=None)
+    if num is None:
         return ""
     if num == 0:
         return "0"
@@ -178,14 +165,18 @@ class ZhuhangClient:
                 "Referer": self.base_url + "/mainc.aspx",
             },
         )
-        with self.opener.open(req, timeout=timeout) as resp:
-            return self._decode(resp.read())
+        _status, _headers, raw = urlopen_with_retry(
+            req, timeout=timeout, opener=self.opener, raise_for_http_error=True
+        )
+        return self._decode(raw)
 
     def get(self, path, timeout=45):
         url = path if path.startswith("http") else f"{self.base_url}{path}"
         req = request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with self.opener.open(req, timeout=timeout) as resp:
-            return self._decode(resp.read())
+        _status, _headers, raw = urlopen_with_retry(
+            req, timeout=timeout, opener=self.opener, raise_for_http_error=True
+        )
+        return self._decode(raw)
 
     def login(self):
         self.post(
@@ -290,7 +281,8 @@ def fetch_sales_rows(client, start_date, end_date):
 
 
 def fetch_inventory_rows(client):
-    text = client.post(
+    return fetch_paged(
+        client,
         "/WebForm/CKGL/KCCX.aspx",
         {
             "ajaxflag": "2",
@@ -308,11 +300,8 @@ def fetch_inventory_rows(client):
             "sebtxt_hpmc": "",
             "sebtxtmc_gysdm": "",
         },
-        timeout=90,
+        "商品库存查询",
     )
-    rows = extract_xml_rows(text)
-    log(f"  商品库存查询: 已抓 {len(rows)} 行")
-    return rows
 
 
 def fetch_store_rows(client):
@@ -354,15 +343,21 @@ def build_brand_index(inventory_rows):
     return brand_by_sku
 
 
+def _opt_num(raw, digits=None):
+    """三态保留：缺值返回空串（待核），显式 0 保留为 '0'，严禁把缺失成本捏造为 0。"""
+    if raw in (None, ""):
+        return ""
+    text = str(raw).strip()
+    if not text:
+        return ""
+    return fmt_num(safe_float(text), digits) if digits is not None else fmt_num(safe_float(text))
+
+
 def transform_sales(rows, inventory_rows):
     brand_by_sku = build_brand_index(inventory_rows)
     out = []
     for row in rows:
         sku_id = row.get("hpzlhpbh_HPBM3") or ""
-        qty = safe_float(row.get("b_CKSL7"))
-        amount = safe_float(row.get("b_HSJE9"))
-        cost_amount = safe_float(row.get("b_CBJE11"))
-        gross_profit = safe_float(row.get("x_ZDY_ML2"))
         out.append({
             "order_id": row.get("a_CKDH1", ""),
             "order_date": to_ymd(row.get("a_KDRQ0")),
@@ -372,12 +367,12 @@ def transform_sales(rows, inventory_rows):
             "sku_name": row.get("b_HPBM3", ""),
             "category": row.get("h_CARGOTYPEID4", ""),
             "brand": brand_by_sku.get(sku_id, ""),
-            "quantity": fmt_num(qty),
-            "unit_price": fmt_num(row.get("b_HSDJ8")),
-            "cost_price": fmt_num(row.get("b_CBDJ10")),
-            "amount": fmt_num(amount, 2),
-            "cost_amount": fmt_num(cost_amount, 2),
-            "gross_profit": fmt_num(gross_profit, 2),
+            "quantity": _opt_num(row.get("b_CKSL7")),
+            "unit_price": _opt_num(row.get("b_HSDJ8")),
+            "cost_price": _opt_num(row.get("b_CBDJ10")),
+            "amount": _opt_num(row.get("b_HSJE9"), 2),
+            "cost_amount": _opt_num(row.get("b_CBJE11"), 2),
+            "gross_profit": _opt_num(row.get("x_ZDY_ML2"), 2),
             "delivery_cost": "",
             "promotion_cost": "",
             "origin_order_no": row.get("a_CKDH1", ""),
@@ -414,19 +409,22 @@ def transform_sales(rows, inventory_rows):
 def transform_inventory(rows):
     out = []
     for row in rows:
-        qty = safe_float(row.get("kcsl"))
-        unit_cost = safe_float(row.get("hscksj2"))
-        total_value = safe_float(row.get("hscksj2kcje"))
-        if not total_value and qty and unit_cost:
-            total_value = qty * unit_cost
+        raw_qty = row.get("kcsl")
+        raw_cost = row.get("hscksj2")
+        raw_val = row.get("hscksj2kcje")
+        qty_str = _opt_num(raw_qty)
+        cost_str = _opt_num(raw_cost)
+        val_str = _opt_num(raw_val, 2)
+        if not val_str and qty_str != "" and cost_str != "":
+            val_str = fmt_num(safe_float(raw_qty) * safe_float(raw_cost), 2)
         out.append({
             "sku_id": row.get("hpbh") or row.get("k_hpbm", ""),
             "sku_name": row.get("hpmc", ""),
             "category": row.get("cargotype") or row.get("cargotypedl", ""),
             "brand": row.get("cppp", ""),
-            "quantity": fmt_num(qty),
-            "unit_cost": fmt_num(unit_cost),
-            "total_value": fmt_num(total_value, 2),
+            "quantity": qty_str,
+            "unit_cost": cost_str,
+            "total_value": val_str,
             "expiry_date": "",
             "last_sale_date": "",
             "avg_daily_sales": "",

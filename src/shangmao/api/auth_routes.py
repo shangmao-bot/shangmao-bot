@@ -688,7 +688,17 @@ def build_auth_router(
                 ),
                 {"t": viewer.tenant_id, "pk": user_pk},
             ).all()
+            revoked_tok_rows = s.execute(
+                text(
+                    "UPDATE sys_api_tokens"
+                    " SET revoked_at = now(), revoked_reason = 'admin_force_logout'"
+                    " WHERE tenant_id = :t AND user_pk = :pk AND revoked_at IS NULL"
+                    " RETURNING token_id"
+                ),
+                {"t": viewer.tenant_id, "pk": user_pk},
+            ).all()
             revoked = len(revoked_rows)
+            revoked_tokens = len(revoked_tok_rows)
             target_username = str(target["username"])
 
         record_auth_audit(
@@ -699,10 +709,19 @@ def build_auth_router(
             client_ip=resolve_client_ip(request),
             user_agent=request.headers.get("User-Agent", ""),
             success=True,
-            detail={"user_pk": user_pk, "revoked_sessions": revoked},
+            detail={
+                "user_pk": user_pk,
+                "revoked_sessions": revoked,
+                "revoked_api_tokens": revoked_tokens,
+            },
         )
         return JSONResponse(
-            content={"ok": True, "user_pk": user_pk, "revoked_sessions": revoked},
+            content={
+                "ok": True,
+                "user_pk": user_pk,
+                "revoked_sessions": revoked,
+                "revoked_api_tokens": revoked_tokens,
+            },
             headers=_NO_STORE_HEADERS,
         )
 

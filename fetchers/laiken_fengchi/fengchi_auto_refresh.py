@@ -11,13 +11,12 @@ import argparse
 import csv
 import json
 import os
-import sys
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlencode
-from urllib.parse import urljoin
-from urllib.request import Request, urlopen
+from urllib.parse import urlencode, urljoin
+from urllib.request import Request
 
+from fetch_kit import urlopen_with_retry
 from metric_contract import build_core_fact_support, build_metric_support
 from readonly_guard import assert_readonly_request
 
@@ -114,10 +113,11 @@ def request_sample(sample, node, timeout):
     data = sample.get("post_data")
     body = data.encode("utf-8") if data and method in {"POST", "PUT", "PATCH"} else None
     req = Request(url, data=body, method=method, headers=headers)
-    with urlopen(req, timeout=timeout) as resp:
-        raw = resp.read(5_000_000)
-        text = raw.decode("utf-8", errors="replace")
-        return {"status": resp.status, "headers": dict(resp.headers), "body": text}
+    status, resp_headers, raw = urlopen_with_retry(
+        req, timeout=timeout, max_read_bytes=5_000_000, raise_for_http_error=True
+    )
+    text = raw.decode("utf-8", errors="replace")
+    return {"status": status, "headers": resp_headers, "body": text}
 
 
 def fallback_sample(node):

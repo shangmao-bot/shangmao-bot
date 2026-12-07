@@ -55,6 +55,8 @@ ALLOWED_RUNTIME_ENV_KEYS: frozenset[str] = frozenset(
         "SMB_RELEASES_MIRROR_URL",
         "SMB_PACKS_MANIFEST_URL",
         "SMB_PACKS_MIRROR_URL",
+        "SMB_ADVISOR_MANIFEST_URL",
+        "SMB_ADVISOR_ALLOWED_HOSTS",
         "SMB_LLM_BASE_URL",
         "SMB_LLM_MODEL",
         "SMB_LLM_API_KEY",
@@ -199,9 +201,7 @@ def parse_runtime_env_text(raw: str) -> tuple[dict[str, str], tuple[str, ...]]:
         if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
             raise RuntimeEnvError(f"runtime.env 第 {lineno} 行值包含非法控制字符")
         if value and (
-            (value[0] in {"'", '"'} and value[-1] == value[0])
-            or '"' in value
-            or "'" in value
+            (value[0] in {"'", '"'} and value[-1] == value[0]) or '"' in value or "'" in value
         ):
             raise RuntimeEnvError(
                 f"runtime.env 第 {lineno} 行值不得包含引号（{key}），请直接写裸值"
@@ -413,9 +413,7 @@ def _alter_and_verify_pg_roles(
         raise RuntimeEnvError(f"新数据库口令连通性验证失败，已回滚旧口令：{exc}") from None
 
 
-def _pg_role_can_connect(
-    *, host: str, port: int, db_name: str, user: str, password: str
-) -> bool:
+def _pg_role_can_connect(*, host: str, port: int, db_name: str, user: str, password: str) -> bool:
     """探测指定 PostgreSQL 角色当前口令是否可正常连通。"""
     from sqlalchemy import create_engine, text
     from sqlalchemy.exc import SQLAlchemyError
@@ -457,10 +455,7 @@ def setup_instance_security(
     existing, _ = read_runtime_env(target_path)
 
     cur_host = (
-        pg_host
-        or os.environ.get("SMB_PG_HOST")
-        or existing.get("SMB_PG_HOST")
-        or "127.0.0.1"
+        pg_host or os.environ.get("SMB_PG_HOST") or existing.get("SMB_PG_HOST") or "127.0.0.1"
     ).strip()
     cur_port_str = (
         str(pg_port)
@@ -481,11 +476,15 @@ def setup_instance_security(
         raise RuntimeEnvError(f"非法的数据库名：{cur_db_name!r}")
 
     cur_compose = (
-        compose_project
-        or os.environ.get("SMB_COMPOSE_PROJECT")
-        or existing.get("SMB_COMPOSE_PROJECT")
-        or "shangmao-bot"
-    ).strip().lower()
+        (
+            compose_project
+            or os.environ.get("SMB_COMPOSE_PROJECT")
+            or existing.get("SMB_COMPOSE_PROJECT")
+            or "shangmao-bot"
+        )
+        .strip()
+        .lower()
+    )
     if not _COMPOSE_PROJECT_RE.fullmatch(cur_compose):
         raise RuntimeEnvError(
             f"非法的 SMB_COMPOSE_PROJECT 项目名：{cur_compose!r}（仅允许小写字母、数字、- 和 _）"

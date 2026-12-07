@@ -908,7 +908,14 @@ def fetch_erp_case_evidence_db(
                 """
                 SELECT d.doc_no, d.business_date,
                        SUM(CASE WHEN d.is_reversal THEN -dl.base_qty ELSE dl.base_qty END)
-                         AS delivered_qty
+                         AS delivered_qty,
+                       CASE
+                         WHEN BOOL_OR(dl.signed_base_qty IS NULL) THEN NULL
+                         ELSE SUM(
+                           CASE WHEN d.is_reversal THEN -dl.signed_base_qty
+                                ELSE dl.signed_base_qty END
+                         )
+                       END AS signed_qty
                 FROM std_deliveries d
                 JOIN std_delivery_lines dl ON dl.delivery_id = d.delivery_id
                 JOIN std_sales_orders o ON o.order_id = d.sales_order_id
@@ -942,7 +949,9 @@ def fetch_erp_case_evidence_db(
             "canonical_sku": canonical_sku,
             "pack_key": resolved_pack_key,
             "delivered_qty": str(r["delivered_qty"]),
-            "signed_qty": str(r["delivered_qty"]),
+            "signed_qty": (
+                str(r["signed_qty"]) if r["signed_qty"] is not None else None
+            ),
             "unit": "基础单位",
             "raw_material_ref": f"erp://std_deliveries/{r['doc_no']}",
         }

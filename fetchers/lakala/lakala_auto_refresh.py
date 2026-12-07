@@ -19,10 +19,10 @@ import ssl
 import sys
 import time
 from datetime import datetime, timedelta
-from http import client as http_client
 from pathlib import Path
 from urllib import error, parse, request
 
+from fetch_kit import RETRYABLE_HTTP_STATUSES, clean_erp_number, urlopen_with_retry
 from metric_contract import build_core_fact_support, build_metric_support
 from readonly_guard import validate_http_url
 
@@ -76,7 +76,7 @@ OTHER_PAGE_SIZE_CAP = 100
 DRY_RUN_PAGE_SIZE_CAP = 20
 NETWORK_RETRIES = 3
 NETWORK_RETRY_SLEEP_SECONDS = 1.5
-RETRYABLE_HTTP_STATUS = {500, 502, 503, 504}
+RETRYABLE_HTTP_STATUS = set(RETRYABLE_HTTP_STATUSES)
 
 
 def now_cst() -> datetime:
@@ -178,8 +178,19 @@ class StandardTableWriter:
         self.key_fields = key_fields
         self.count = 0
         self.coverage = {field: 0 for field in columns}
-        self._file = path.open("w", encoding="utf-8-sig", newline="") if enabled else None
-        self._writer = csv.DictWriter(self._file, fieldnames=columns, extrasaction="ignore") if self._file else None
+        self._tmp_path = (
+            path.parent / f".{path.name}.{os.getpid()}.tmp" if enabled else None
+        )
+        self._file = (
+            self._tmp_path.open("w", encoding="utf-8-sig", newline="")
+            if self._tmp_path is not None
+            else None
+        )
+        self._writer = (
+            csv.DictWriter(self._file, fieldnames=columns, extrasaction="ignore")
+            if self._file
+            else None
+        )
         if self._writer:
             self._writer.writeheader()
 
@@ -195,9 +206,18 @@ class StandardTableWriter:
             self._writer.writerows(rows)
             self._file.flush()
 
-    def close(self) -> None:
+    def close(self, *, commit: bool = True) -> None:
         if self._file:
             self._file.close()
+            self._file = None
+        if self._tmp_path is not None and self._tmp_path.exists():
+            if commit:
+                os.replace(self._tmp_path, self.path)
+            else:
+                try:
+                    self._tmp_path.unlink()
+                except OSError:
+                    pass
 
 
 def safe_str(value) -> str:
@@ -207,12 +227,8 @@ def safe_str(value) -> str:
 
 
 def safe_float(value) -> float:
-    if value in (None, ""):
-        return 0.0
-    try:
-        return float(str(value).replace(",", ""))
-    except Exception:
-        return 0.0
+    parsed = clean_erp_number(value, default=0.0)
+    return 0.0 if parsed is None else parsed
 
 
 def money_yuan(value) -> str:
@@ -401,25 +417,23 @@ class LakalaClient:
         return self._read_response_bytes(request.Request(url, headers=headers), timeout)
 
     def _read_response_bytes(self, req: request.Request, timeout: int) -> bytes:
-        for attempt in range(NETWORK_RETRIES):
-            try:
-                with request.urlopen(req, timeout=timeout, context=SSL_CONTEXT) as resp:
-                    return resp.read()
-            except error.HTTPError as exc:
-                raw = exc.read()
-                text = raw.decode("utf-8", errors="ignore")
-                if exc.code in RETRYABLE_HTTP_STATUS and attempt < NETWORK_RETRIES - 1:
-                    time.sleep(NETWORK_RETRY_SLEEP_SECONDS * (attempt + 1))
-                    continue
-                raise RuntimeError(f"HTTP {exc.code}: {text[:300]}") from exc
-            # 拉卡拉服务端长会话下会中途截断响应, 抛 http.client.IncompleteRead(HTTPException 子类),
-            # 不在白名单里会导致 1 个坏页杀掉整轮抓取 —— 重试必须做在页级
-            except (error.URLError, TimeoutError, ssl.SSLError, OSError, http_client.HTTPException) as exc:
-                if attempt < NETWORK_RETRIES - 1:
-                    time.sleep(NETWORK_RETRY_SLEEP_SECONDS * (attempt + 1))
-                    continue
-                raise RuntimeError(f"请求失败: {exc}") from exc
-        raise RuntimeError("请求失败")
+        try:
+            _status, _headers, raw = urlopen_with_retry(
+                req,
+                timeout=timeout,
+                context=SSL_CONTEXT,
+                max_retries=max(0, NETWORK_RETRIES - 1),
+                base_backoff=NETWORK_RETRY_SLEEP_SECONDS,
+                retryable_statuses=RETRYABLE_HTTP_STATUS,
+                raise_for_http_error=True,
+            )
+            return raw
+        except error.HTTPError as exc:
+            raw = exc.read() if hasattr(exc, "read") else b""
+            text = raw.decode("utf-8", errors="ignore")
+            raise RuntimeError(f"HTTP {exc.code}: {text[:300]}") from exc
+        except Exception as exc:
+            raise RuntimeError(f"请求失败: {exc}") from exc
 
     def _read_json(self, req: request.Request, timeout: int):
         raw = self._read_response_bytes(req, timeout)
@@ -438,7 +452,9 @@ def payload_rows(payload) -> tuple[list[dict], dict]:
     for key in ("set", "data", "value"):
         rows = payload.get(key)
         if isinstance(rows, list):
-            return rows, {"total": int((payload.get("paging") or {}).get("total") or len(rows)), "fetched": len(rows)}
+            raw_total = (payload.get("paging") or {}).get("total")
+            parsed_total = int(raw_total) if raw_total not in (None, "") else None
+            return rows, {"total": parsed_total, "fetched": len(rows)}
         if isinstance(rows, dict):
             return [rows], {"total": 1, "fetched": 1}
     return [payload], {"total": 1, "fetched": 1}
@@ -455,27 +471,34 @@ def stream_pages(
 ) -> dict:
     fetched = 0
     page = 0
-    total = None
+    total: int | None = None
+    has_explicit_total = False
     while True:
         page_params = dict(params)
         page_params.update({"pageSize": page_size, "pageNumber": page, "pageIndex": page, "_": int(time.time() * 1000)})
         payload = client.get_json(path, page_params)
         page_rows, page_meta = payload_rows(payload)
-        if total is None:
-            total = int(page_meta.get("total") or len(page_rows))
-            log(f"  {label}: 预计 {total} 行")
+        if page == 0:
+            if page_meta.get("total") is not None:
+                total = int(page_meta["total"])
+                has_explicit_total = True
+                log(f"  {label}: 预计 {total} 行")
+            else:
+                log(f"  {label}: 接口未返回 total，按满页续翻直到空页/短页")
         if not page_rows:
             break
         on_rows(page_rows)
         fetched += len(page_rows)
-        if fetched >= total:
+        if has_explicit_total and total is not None and fetched >= total:
+            break
+        if not has_explicit_total and len(page_rows) < page_size:
             break
         page += 1
         if max_pages and page >= max_pages:
             break
         time.sleep(0.05)
     log(f"  {label}: 已抓 {fetched} 行")
-    return {"total": total or fetched, "fetched": fetched}
+    return {"total": total if has_explicit_total and total is not None else fetched, "fetched": fetched}
 
 
 def discover_context(client: LakalaClient, node: dict, token_payload: dict) -> dict:
@@ -606,9 +629,14 @@ def normalize_sales(orders: list[dict]) -> list[dict]:
     for order in orders:
         items = order.get("salesOrderItems") or [{}]
         for item in items:
-            amount = safe_float(first_value(item, "actualTotalPrice", "payAmount", "totalPrice")) / 100
-            cost_amount = safe_float(item.get("totalCost")) / 100
+            raw_amt = first_value(item, "actualTotalPrice", "payAmount", "totalPrice")
+            has_amt = raw_amt not in (None, "")
+            amount = safe_float(raw_amt) / 100 if has_amt else None
+            raw_cost = item.get("totalCost")
+            has_cost = raw_cost not in (None, "")
+            cost_amount = safe_float(raw_cost) / 100 if has_cost else None
             qty = item.get("quantity")
+            qty_num = safe_float(qty) if qty not in (None, "") else 0.0
             row = {
                 "order_id": order.get("id"),
                 "order_date": order.get("creationTime"),
@@ -620,10 +648,18 @@ def normalize_sales(orders: list[dict]) -> list[dict]:
                 "brand": first_value(item, "brandName", "wareOwnerName", "wareOwnerMerchantNo"),
                 "quantity": fmt_num(qty),
                 "unit_price": money_yuan(first_value(item, "actualUnitPrice", "price")),
-                "cost_price": fmt_num(cost_amount / safe_float(qty)) if safe_float(qty) else "",
-                "amount": fmt_num(amount),
-                "cost_amount": fmt_num(cost_amount),
-                "gross_profit": fmt_num(amount - cost_amount),
+                "cost_price": (
+                    fmt_num(cost_amount / qty_num)
+                    if (cost_amount is not None and qty_num)
+                    else ""
+                ),
+                "amount": fmt_num(amount) if amount is not None else "",
+                "cost_amount": fmt_num(cost_amount) if cost_amount is not None else "",
+                "gross_profit": (
+                    fmt_num(amount - cost_amount)
+                    if (amount is not None and cost_amount is not None)
+                    else ""
+                ),
                 "display_unit_price": money_yuan(first_value(item, "unitPrice", "orgPrice", "price")),
                 "display_amount": money_yuan(first_value(item, "totalPrice", "orgAmount")),
                 "net_unit_price": money_yuan(first_value(item, "actualUnitPrice", "payAmount", "unitPrice")),
@@ -727,7 +763,6 @@ def normalize_stores(rows: list[dict]) -> list[dict]:
     out = []
     for item in rows:
         detail = (item.get("customerDetails") or [{}])[0] or {}
-        detail_mobile = detail.get("mobile") if isinstance(detail, dict) else ""
         area = first_value(item, "areaName", "blockName", "district")
         address = " ".join(
             safe_str(detail.get(k)).strip()

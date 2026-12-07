@@ -93,7 +93,13 @@ _CN_ORAL = (
     "一次性", "一系列", "一下子", "一起来", "一体化", "一个人", "一方面",
     "进一步", "下一步", "上一步", "千万注", "千万别", "千万不", "千万要",
     "一成不", "一般来", "一直在", "一起看", "一致认",
+    # 快消行业固定专有复合词（绝非编造数量；“两批/三批/一批货”等真实数量仍严格拦截）
+    "二批商", "二批户", "二批价", "二批渠", "二批代",
+    "一批商", "三批商",
+    "一户一", "一店一", "一品一", "一物一", "一城一",
 )
+# 2 字固定快消行业专名（汉语数量“两批”用“两”不用“二”，因此“二批”专指二级批发商）
+_CN_FMCG_EXACT_2CHAR = frozenset({"二批"})
 _CN_BARE_IDIOM = frozenset({
     "一下", "一些", "一般", "一致", "一定", "一起", "一直", "一边", "一面", "一样",
     "一律", "一切", "一并", "一再", "一贯", "一举", "一味", "一时", "一旦", "万一",
@@ -569,7 +575,10 @@ def verify_text(
         tok, mult_ch, unit = m.group(1), m.group(2), m.group(3)
         p = chars[m.start(1) - 1] if m.start(1) else ""
         cn = not (tok[0].isdigit() or tok[0] in "+-")
-        if cn and text[m.start():m.end() + 1] in _CN_ORAL:
+        if cn and (
+            text[m.start():m.end() + 1] in _CN_ORAL
+            or text[m.start():m.end()] in _CN_FMCG_EXACT_2CHAR
+        ):
             consume(m.start(), m.end())
             continue
         if cn and unit == "个" and not mult_ch:

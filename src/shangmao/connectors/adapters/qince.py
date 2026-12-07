@@ -20,6 +20,11 @@ from shangmao.connectors.adapters import (
     read_connector_confirmation,
     read_source_auth_status,
 )
+from shangmao.connectors.adapters._common import (
+    _fmt_price_preserve,
+    _fmt_qty,
+    _fmt_yuan,
+)
 from shangmao.connectors.manifest import ConnectorManifest
 from shangmao.ingest.standard_package import StandardPackage
 
@@ -62,23 +67,6 @@ _VISIT_HEADER_SETS: tuple[tuple[str, ...], ...] = (
     ("员工", "客户"),
     ("temp_number",),
 )
-
-
-def _fmt_yuan(value: Decimal) -> str:
-    return f"{value.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):.2f}"
-
-
-def _fmt_price_preserve(value: Decimal) -> str:
-    """保留超过 2 位小数的源单价精度，避免落库单价被提前截断导致与控制额口径分裂。"""
-    norm = value.normalize()
-    exp = int(norm.as_tuple().exponent) if isinstance(norm.as_tuple().exponent, int) else 0
-    if exp < -2:
-        return format(norm, "f")
-    return _fmt_yuan(value)
-
-
-def _fmt_qty(value: Decimal) -> str:
-    return str(int(value)) if value == value.to_integral_value() else str(value.normalize())
 
 
 def _pick(rec: dict[str, str], keys: tuple[str, ...]) -> str:

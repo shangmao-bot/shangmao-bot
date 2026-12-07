@@ -734,6 +734,14 @@ def admin_reset_user_password(
         ),
         {"t": tenant_id, "pk": user_pk},
     ).all()
+    session.execute(
+        text(
+            "UPDATE sys_api_tokens"
+            " SET revoked_at = now(), revoked_reason = 'admin_password_reset'"
+            " WHERE tenant_id = :t AND user_pk = :pk AND revoked_at IS NULL"
+        ),
+        {"t": tenant_id, "pk": user_pk},
+    )
     return _row_to_account(row), len(revoked_rows)
 
 

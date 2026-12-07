@@ -23,7 +23,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from shangmao.api.cockpit_auth import STAFF_ROLE_SET
+from shangmao.auth.viewer import STAFF_ROLE_SET
 from shangmao.diagnosis.chain_evidence import _assert_pg_readonly_transaction
 from shangmao.diagnosis.models import (
     AlignedMetrics,
@@ -47,6 +47,7 @@ from shangmao.diagnosis.skill_spec import (
     DEFAULT_DIAGNOSIS_SKILLS_DIR,
     load_skill_spec,
 )
+from shangmao.money import round_cents_decimal
 
 
 def _fmt_dec(val: Decimal | None) -> str:
@@ -1945,6 +1946,7 @@ def diagnose_hidden_churn_from_db(
                 LEFT JOIN std_return_lines rl ON rl.return_id = r.return_id
                 WHERE r.tenant_id = :t
                   AND NOT r.is_reversal
+                  AND r.return_status = 'confirmed'
                   AND r.customer_id = ANY(:cids)
                   AND r.business_date >= :rs AND r.business_date <= :aod
                 GROUP BY r.return_id, r.doc_no, r.business_date
@@ -1958,7 +1960,11 @@ def diagnose_hidden_churn_from_db(
         .all()
     )
     ret_cnt = len(ret_rows)
-    ret_cents = sum(int(r["ret_cents"] or 0) for r in ret_rows) if ret_rows else 0
+    ret_cents = (
+        sum(round_cents_decimal(Decimal(str(r["ret_cents"] or 0))) for r in ret_rows)
+        if ret_rows
+        else 0
+    )
     for idx, rr in enumerate(ret_rows[:3], 1):
         ev_list.append(
             EvidenceItem(
@@ -2179,6 +2185,7 @@ def diagnose_credit_stuffing_from_db(
                 FROM std_returns r
                 JOIN std_return_lines rl ON rl.return_id = r.return_id
                 WHERE r.tenant_id = :t AND r.customer_id = ANY(:cids)
+                  AND r.return_status = 'confirmed'
                   AND r.business_date >= :d0 AND r.business_date < :d1
                 """
             ),
@@ -2187,7 +2194,7 @@ def diagnose_credit_stuffing_from_db(
         .mappings()
         .one()
     )
-    ret_cents = int(Decimal(str(ret_row["ret_amt"] or 0)))
+    ret_cents = round_cents_decimal(Decimal(str(ret_row["ret_amt"] or 0)))
     if ret_row["doc_no"] and ret_row["bdate"]:
         ev_list.append(
             EvidenceItem(

@@ -13,6 +13,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from sqlalchemy.exc import OperationalError
 
+from shangmao.api import cloud_advisor as _cloud_advisor
 from shangmao.api.ai_advisor import (
     ADVISOR_STATEMENT_TIMEOUT_MS,
     ADVISOR_TOTAL_DEADLINE_SECONDS,
@@ -67,6 +68,11 @@ from shangmao.api.cockpit_schemas import (
     AdvisorChatResponse,
     AlertActionRequest,
     BootstrapResponse,
+    CloudAdvisorActivateRequest,
+    CloudAdvisorByokRequest,
+    CloudAdvisorByokTestRequest,
+    CloudAdvisorRedeemRequest,
+    CloudAdvisorSettingsRequest,
     ConfirmRuleRequest,
     DetailLinkResponse,
     PreviewRuleRequest,
@@ -157,9 +163,7 @@ def build_cockpit_router(
         local: int = 0,
     ) -> Response:
         if _needs_basic_challenge(request, credentials, demo=demo, local=local):
-            raise HTTPException(
-                401, "输入本机工作台账号与口令", headers=_BASIC_CHALLENGE
-            )
+            raise HTTPException(401, "输入本机工作台账号与口令", headers=_BASIC_CHALLENGE)
         if needs_login_redirect(request, credentials, local_identity, demo=demo):
             return build_login_redirect(request, fallback_path="/cockpit")
         html = inject_agpl_footer((_STATIC_COCKPIT / "index.html").read_text(encoding="utf-8"))
@@ -184,9 +188,7 @@ def build_cockpit_router(
                     status_code=302,
                     headers={"Cache-Control": "no-store"},
                 )
-            raise HTTPException(
-                401, "输入本机工作台账号与口令", headers=_BASIC_CHALLENGE
-            )
+            raise HTTPException(401, "输入本机工作台账号与口令", headers=_BASIC_CHALLENGE)
         if needs_login_redirect(request, credentials, local_identity, demo=demo):
             return build_login_redirect(request, fallback_path="/m")
         html = inject_agpl_footer(
@@ -651,19 +653,13 @@ def build_cockpit_router(
         if viewer.is_demo:
             req_demo_role = body.role_lens or body.demo_role_focus
             lens_switched = bool(req_demo_role and req_demo_role != viewer.role)
-            eff_viewer = (
-                replace(viewer, role=req_demo_role) if req_demo_role else viewer
-            )
+            eff_viewer = replace(viewer, role=req_demo_role) if req_demo_role else viewer
             rls_role = (
-                viewer.role
-                if (lens_switched and eff_viewer.role == "sales")
-                else eff_viewer.role
+                viewer.role if (lens_switched and eff_viewer.role == "sales") else eff_viewer.role
             )
         else:
             try:
-                eff_lens, lens_switched = resolve_effective_role_lens(
-                    viewer.role, body.role_lens
-                )
+                eff_lens, lens_switched = resolve_effective_role_lens(viewer.role, body.role_lens)
             except PermissionError as exc:
                 raise HTTPException(403, str(exc)) from None
             except ValueError as exc:
@@ -703,14 +699,134 @@ def build_cockpit_router(
                         lens_switched=lens_switched,
                         authenticated_role=viewer.role,
                     )
-                # 二段式零占数据库连接：先关闭只读事务，再在剩余总时限内执行可选脱敏润色
-                remaining = ADVISOR_TOTAL_DEADLINE_SECONDS - (time.monotonic() - t0)
-                result = maybe_polish_advisor_reply(
-                    draft,
-                    polish_ctx,
-                    timeout_seconds=remaining,
-                    authenticated_role=viewer.role,
-                )
+                # 二段式零占连接：关闭只读事务后按通道分发至云端专家/BYOK/本地润色
+                channel = body.advisor_channel
+                handled_external = False
+                if (
+                    channel in {"auto", "cloud_standard", "cloud_expert", "byok"}
+                    and not eff_viewer.is_demo
+                    and not eff_viewer.read_only_token
+                    and eff_viewer.auth_method == "session"
+                    and not lens_switched
+                    and eff_viewer.role != "sales"
+                    and draft.engine_mode != "permission_denied"
+                ):
+                    with http_readonly_rls_session(
+                        eff_viewer.tenant_id, eff_viewer.user_id, rls_role, engine=app_engine()
+                    ) as cfg_sess:
+                        adv_cfg = _cloud_advisor.load_cloud_advisor_config(
+                            cfg_sess, eff_viewer.tenant_id
+                        )
+                        daily_used = _cloud_advisor.get_user_daily_credits_used(
+                            cfg_sess, eff_viewer.tenant_id, eff_viewer.user_id
+                        )
+
+                    want_byok = channel == "byok" or (
+                        channel == "auto" and not adv_cfg.cloud_enabled and adv_cfg.byok_enabled
+                    )
+                    want_cloud = channel in {"cloud_standard", "cloud_expert"} or (
+                        channel == "auto" and adv_cfg.cloud_enabled
+                    )
+
+                    if want_cloud:
+                        cloud_mode: Literal["standard", "expert"] = (
+                            "standard" if channel == "cloud_standard" else "expert"
+                        )
+                        ok_elig, elig_code, elig_msg = (
+                            _cloud_advisor.evaluate_cloud_advisor_eligibility(
+                                viewer=eff_viewer,
+                                authenticated_role=viewer.role,
+                                lens_switched=lens_switched,
+                                cfg=adv_cfg,
+                                mode=cloud_mode,
+                                daily_used=daily_used,
+                                intent=draft.intent,
+                            )
+                        )
+                        if ok_elig:
+                            try:
+                                with rls_session(
+                                    eff_viewer.tenant_id,
+                                    eff_viewer.user_id,
+                                    rls_role,
+                                    engine=app_engine(),
+                                ) as job_sess:
+                                    sub = _cloud_advisor.submit_cloud_advisor_job(
+                                        job_sess,
+                                        viewer=eff_viewer,
+                                        cfg=adv_cfg,
+                                        local_draft=draft,
+                                        mode=cloud_mode,
+                                        config_dir=config_dir,
+                                    )
+                                result = draft.model_copy(
+                                    update={
+                                        "engine_mode": "cloud_expert_pending",
+                                        "cloud_job_token": sub["job_token"],
+                                        "cloud_poll_after_ms": sub["poll_after_ms"],
+                                        "disclosure": (
+                                            draft.disclosure
+                                            + " · 已发起云端专家智囊深度研判，稍候自动呈现"
+                                        ).strip(" ·"),
+                                    }
+                                )
+                                handled_external = True
+                            except _cloud_advisor.CloudAdvisorError as c_exc:
+                                if c_exc.code == "credits_exhausted":
+                                    result = draft.model_copy(
+                                        update={
+                                            "cloud_balance_credits": int(
+                                                c_exc.extra.get("balance_credits") or 0
+                                            ),
+                                            "cloud_cta": {
+                                                "kind": "credits_exhausted",
+                                                "message": c_exc.message,
+                                                "byok_enabled": adv_cfg.byok_enabled,
+                                            },
+                                            "disclosure": (
+                                                draft.disclosure + " · " + c_exc.message
+                                            ).strip(" ·"),
+                                        }
+                                    )
+                                    handled_external = True
+                                else:
+                                    result = draft.model_copy(
+                                        update={
+                                            "disclosure": (
+                                                draft.disclosure
+                                                + f" · 云端暂未就绪（{c_exc.message}），已直出本机"
+                                            ).strip(" ·")
+                                        }
+                                    )
+                                    handled_external = True
+                        elif channel in {"cloud_standard", "cloud_expert"}:
+                            result = draft.model_copy(
+                                update={
+                                    "cloud_cta": {"kind": elig_code, "message": elig_msg},
+                                    "disclosure": (draft.disclosure + " · " + elig_msg).strip(" ·"),
+                                }
+                            )
+                            handled_external = True
+                    elif want_byok:
+                        result = _cloud_advisor.run_byok_advisor_reply(
+                            viewer=eff_viewer,
+                            authenticated_role=viewer.role,
+                            lens_switched=lens_switched,
+                            cfg=adv_cfg,
+                            local_draft=draft,
+                            intent=draft.intent,
+                            config_dir=config_dir,
+                        )
+                        handled_external = True
+
+                if not handled_external:
+                    remaining = ADVISOR_TOTAL_DEADLINE_SECONDS - (time.monotonic() - t0)
+                    result = maybe_polish_advisor_reply(
+                        draft,
+                        polish_ctx,
+                        timeout_seconds=remaining,
+                        authenticated_role=viewer.role,
+                    )
                 # 四层增长诊断在正式非只读会话下写入不可变快照，供一线直接在对话框一键三态反馈
                 if (
                     polish_ctx.diagnosis_snapshot_candidate is not None
@@ -756,6 +872,246 @@ def build_cockpit_router(
             raise
         response.headers["Cache-Control"] = "no-store"
         return result
+
+    # ==========================================================================
+    # 啄客AI 云端专家智囊团与客户自配模型（BYOK）专用接口（仅对话窗口登录态可见）
+    # ==========================================================================
+
+    @router.get("/api/workbench/advisor/cloud/status")
+    def api_advisor_cloud_status(
+        request: Request,
+        response: Response,
+        credentials: LocalCredentials,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, ALL_ROLES, label="云端专家参谋状态")
+        response.headers["Cache-Control"] = "no-store"
+        promo = _cloud_advisor.load_advisor_channel_promo()
+        if viewer.is_demo or viewer.role == "sales" or viewer.auth_method != "session":
+            return {
+                "eligible_for_cloud": False,
+                "can_manage": False,
+                "cloud_enabled": False,
+                "activated": False,
+                "byok_enabled": False,
+                "promo": promo,
+                "byok_providers": _cloud_advisor.ALLOWED_BYOK_PROVIDERS,
+            }
+        with http_readonly_rls_session(
+            viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+        ) as session:
+            cfg = _cloud_advisor.load_cloud_advisor_config(session, viewer.tenant_id)
+            daily_used = _cloud_advisor.get_user_daily_credits_used(
+                session, viewer.tenant_id, viewer.user_id
+            )
+        wallet = _cloud_advisor.fetch_cloud_wallet(cfg, config_dir=config_dir)
+        byok_key = _cloud_advisor.read_tenant_byok_secret(viewer.tenant_id, config_dir=config_dir)
+        can_manage = viewer.role in {"boss", "admin"} and not viewer.read_only_token
+        return {
+            "eligible_for_cloud": viewer.role in cfg.allowed_roles and not viewer.read_only_token,
+            "can_manage": can_manage,
+            "cloud_enabled": cfg.cloud_enabled,
+            "activated": bool(cfg.instance_id and cfg.activated_at),
+            "cloud_base_url": cfg.cloud_base_url or promo.get("cloud_base_url", ""),
+            "privacy_tier": cfg.privacy_tier,
+            "cloud_sensitive_signal_waiver": cfg.cloud_sensitive_signal_waiver,
+            "allowed_roles": list(cfg.allowed_roles),
+            "per_user_daily_credit_cap": cfg.per_user_daily_credit_cap,
+            "daily_credits_used": daily_used,
+            "wallet": wallet,
+            "byok_enabled": cfg.byok_enabled,
+            "byok_provider": cfg.byok_provider,
+            "byok_base_url": cfg.byok_base_url,
+            "byok_model": cfg.byok_model,
+            "byok_has_api_key": bool(byok_key),
+            "byok_allow_local_ollama": cfg.byok_allow_local_ollama,
+            "promo": promo,
+            "byok_providers": _cloud_advisor.ALLOWED_BYOK_PROVIDERS,
+        }
+
+    @router.get("/api/workbench/advisor/cloud/jobs/{job_token}")
+    def api_advisor_cloud_poll_job(
+        job_token: str,
+        request: Request,
+        response: Response,
+        credentials: LocalCredentials,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_not_demo(viewer)
+        if viewer.auth_method != "session" or viewer.read_only_token or viewer.role == "sales":
+            raise HTTPException(404, "任务不存在")
+        response.headers["Cache-Control"] = "no-store"
+        with rls_session(
+            viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+        ) as session:
+            cfg = _cloud_advisor.load_cloud_advisor_config(session, viewer.tenant_id)
+            try:
+                return _cloud_advisor.poll_cloud_advisor_job(
+                    session,
+                    viewer=viewer,
+                    cfg=cfg,
+                    job_token=job_token,
+                    config_dir=config_dir,
+                )
+            except _cloud_advisor.CloudAdvisorError as exc:
+                raise HTTPException(exc.status_code, exc.message) from None
+
+    @router.post("/api/workbench/advisor/cloud/activate")
+    def api_advisor_cloud_activate(
+        request: Request,
+        response: Response,
+        credentials: LocalCredentials,
+        body: CloudAdvisorActivateRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_write_allowed(request, viewer)
+        require_roles(viewer, frozenset({"boss", "admin"}), label="激活云端专家智囊团")
+        if viewer.auth_method != "session":
+            raise HTTPException(403, "仅限网页登录会话执行激活操作")
+        response.headers["Cache-Control"] = "no-store"
+        promo = _cloud_advisor.load_advisor_channel_promo()
+        eff_base = body.cloud_base_url.strip() or str(promo.get("cloud_base_url") or "")
+        if not eff_base:
+            raise HTTPException(400, "尚未配置云端服务地址，请联系新经销官方客服或核对安装包配置")
+        with rls_session(
+            viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+        ) as session:
+            try:
+                return _cloud_advisor.activate_cloud_advisor(
+                    session,
+                    tenant_id=viewer.tenant_id,
+                    actor_user_id=viewer.user_id,
+                    activation_code=body.activation_code,
+                    cloud_base_url=eff_base,
+                    consent_accepted=body.consent_accepted,
+                    display_label=body.display_label,
+                    config_dir=config_dir,
+                )
+            except _cloud_advisor.CloudAdvisorError as exc:
+                raise HTTPException(exc.status_code, exc.message) from None
+
+    @router.post("/api/workbench/advisor/cloud/redeem")
+    def api_advisor_cloud_redeem(
+        request: Request,
+        response: Response,
+        credentials: LocalCredentials,
+        body: CloudAdvisorRedeemRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_write_allowed(request, viewer)
+        require_roles(viewer, frozenset({"boss", "admin"}), label="兑换云端专家积分充值码")
+        if viewer.auth_method != "session":
+            raise HTTPException(403, "仅限网页登录会话执行充值操作")
+        response.headers["Cache-Control"] = "no-store"
+        with http_readonly_rls_session(
+            viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+        ) as session:
+            cfg = _cloud_advisor.load_cloud_advisor_config(session, viewer.tenant_id)
+        try:
+            return _cloud_advisor.redeem_cloud_topup(
+                cfg, topup_code=body.topup_code, config_dir=config_dir
+            )
+        except _cloud_advisor.CloudAdvisorError as exc:
+            raise HTTPException(exc.status_code, exc.message) from None
+
+    @router.post("/api/workbench/advisor/cloud/settings")
+    def api_advisor_cloud_settings(
+        request: Request,
+        response: Response,
+        credentials: LocalCredentials,
+        body: CloudAdvisorSettingsRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_write_allowed(request, viewer)
+        require_roles(viewer, frozenset({"boss", "admin"}), label="修改云端专家参谋配置")
+        if viewer.auth_method != "session":
+            raise HTTPException(403, "仅限网页登录会话修改配置")
+        response.headers["Cache-Control"] = "no-store"
+        with rls_session(
+            viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+        ) as session:
+            updated = _cloud_advisor.save_cloud_advisor_settings(
+                session,
+                tenant_id=viewer.tenant_id,
+                actor_user_id=viewer.user_id,
+                cloud_enabled=body.cloud_enabled,
+                cloud_sensitive_signal_waiver=body.cloud_sensitive_signal_waiver,
+                allowed_roles=list(body.allowed_roles) if body.allowed_roles is not None else None,
+                per_user_daily_credit_cap=body.per_user_daily_credit_cap,
+            )
+        return {
+            "cloud_enabled": updated.cloud_enabled,
+            "cloud_sensitive_signal_waiver": updated.cloud_sensitive_signal_waiver,
+            "allowed_roles": list(updated.allowed_roles),
+            "per_user_daily_credit_cap": updated.per_user_daily_credit_cap,
+        }
+
+    @router.post("/api/workbench/advisor/cloud/byok")
+    def api_advisor_cloud_byok(
+        request: Request,
+        response: Response,
+        credentials: LocalCredentials,
+        body: CloudAdvisorByokRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_write_allowed(request, viewer)
+        require_roles(viewer, frozenset({"boss", "admin"}), label="配置自有大模型（BYOK）")
+        if viewer.auth_method != "session":
+            raise HTTPException(403, "仅限网页登录会话配置自有大模型")
+        response.headers["Cache-Control"] = "no-store"
+        with rls_session(
+            viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+        ) as session:
+            try:
+                return _cloud_advisor.save_byok_config(
+                    session,
+                    tenant_id=viewer.tenant_id,
+                    actor_user_id=viewer.user_id,
+                    enabled=body.enabled,
+                    provider=body.provider,
+                    base_url=body.base_url,
+                    model=body.model,
+                    api_key=body.api_key,
+                    allow_local_ollama=body.allow_local_ollama,
+                    allow_freeform_ollama=body.allow_freeform_ollama,
+                    allow_loopback_under_zero_egress=body.allow_loopback_under_zero_egress,
+                    config_dir=config_dir,
+                )
+            except _cloud_advisor.CloudAdvisorError as exc:
+                raise HTTPException(exc.status_code, exc.message) from None
+
+    @router.post("/api/workbench/advisor/cloud/byok-test")
+    def api_advisor_cloud_byok_test(
+        request: Request,
+        response: Response,
+        credentials: LocalCredentials,
+        body: CloudAdvisorByokTestRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_write_allowed(request, viewer)
+        require_roles(viewer, frozenset({"boss", "admin"}), label="测试自有大模型连通性")
+        if viewer.auth_method != "session":
+            raise HTTPException(403, "仅限网页登录会话测试自有大模型")
+        response.headers["Cache-Control"] = "no-store"
+        preset = _cloud_advisor.ALLOWED_BYOK_PROVIDERS.get(body.provider, {})
+        eff_url = body.base_url.strip() or preset.get("base_url", "")
+        eff_model = body.model.strip() or preset.get("default_model", "")
+        return _cloud_advisor.test_byok_connection(
+            tenant_id=viewer.tenant_id,
+            base_url=eff_url,
+            model=eff_model,
+            api_key=body.api_key,
+            allow_local_ollama=body.allow_local_ollama,
+            allow_loopback_under_zero_egress=body.allow_loopback_under_zero_egress,
+            config_dir=config_dir,
+        )
 
     register_module_routes(
         router,

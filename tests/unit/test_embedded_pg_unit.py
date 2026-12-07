@@ -170,11 +170,28 @@ def test_doctor_no_longer_fails_on_docker_and_preflight_zero_docker(
     assert "aliyun_maven_reachable" in ps1
     assert "docker_required = $false" in ps1
     assert "smb db start" in ps1
+    assert 'Test-UrlReachable "https://maven.aliyun.com/repository/public/"' not in ps1
+    assert (
+        "https://maven.aliyun.com/repository/public/io/zonky/test/postgres/"
+        "embedded-postgres-binaries-windows-amd64/maven-metadata.xml"
+    ) in ps1
 
     sh_txt = (REPO_ROOT / "scripts" / "preflight.sh").read_text(encoding="utf-8")
     assert "aliyun_maven_reachable" in sh_txt
     assert '"docker_required": false' in sh_txt
     assert "smb db start" in sh_txt
+    assert 'probe_url "https://maven.aliyun.com/repository/public/"' not in sh_txt
+    assert (
+        'probe_url "https://maven.aliyun.com/repository/public/io/zonky/test/postgres/'
+        '${PG_MAVEN_ARTIFACT}/maven-metadata.xml"'
+    ) in sh_txt
+    for artifact in (
+        "embedded-postgres-binaries-darwin-arm64v8",
+        "embedded-postgres-binaries-darwin-amd64",
+        "embedded-postgres-binaries-linux-amd64",
+        "embedded-postgres-binaries-linux-arm64v8",
+    ):
+        assert artifact in sh_txt
 
     if shutil.which("bash"):
         res = subprocess.run(
@@ -188,3 +205,4 @@ def test_doctor_no_longer_fails_on_docker_and_preflight_zero_docker(
         data: dict[str, Any] = json.loads(res.stdout)
         assert data["database_modes"]["docker_required"] is False
         assert data["database_modes"]["recommended"] == "embedded_pg16"
+        assert isinstance(data["network"]["aliyun_maven_reachable"], bool)

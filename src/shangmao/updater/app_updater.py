@@ -698,10 +698,39 @@ def apply_app_update(
         run_cwd = str(repo_cwd.parent) if (repo_cwd is not None and runner is None) else None
 
         for step_name, cmd in plan_cmds:
+            eff_cmd = list(cmd)
             kwargs: dict[str, Any] = {"capture_output": True, "check": False}
-            if run_cwd is not None and step_name == "alembic_upgrade":
-                kwargs["cwd"] = run_cwd
-            proc = run_cmd(cmd, **kwargs)
+            if step_name == "alembic_upgrade" and runner is None:
+                # 在 wheel 安装完毕后，向新安装进程查询其自带 alembic.ini 路径，
+                # 避免源码仓存在 docker-compose.yml 时静默跑旧目录迁移而漏升新 schema。
+                probe = subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        (
+                            "from shangmao.db.migrations import find_alembic_paths; "
+                            "p, _ = find_alembic_paths(); print(p)"
+                        ),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                resolved_ini = probe.stdout.strip() if probe.returncode == 0 else ""
+                if resolved_ini and Path(resolved_ini).is_file():
+                    eff_cmd = [
+                        sys.executable,
+                        "-m",
+                        "alembic",
+                        "-c",
+                        resolved_ini,
+                        "upgrade",
+                        "head",
+                    ]
+                    kwargs["cwd"] = str(Path(resolved_ini).parent)
+                elif run_cwd is not None:
+                    kwargs["cwd"] = run_cwd
+            proc = run_cmd(eff_cmd, **kwargs)
             if proc.returncode != 0:
                 err_out = (
                     (proc.stderr or b"").decode("utf-8", errors="replace").strip()

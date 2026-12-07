@@ -648,6 +648,206 @@
   font: inherit;
   font-size: 12.5px;
 }
+
+/* ── 云端专家智囊团 · 积分栏 / 获客领码 / 充值与自有模型（BYOK）弹窗 ── */
+.zk-eng-cloud {
+  background: rgba(79, 70, 229, 0.12);
+  color: var(--brand, #4f46e5);
+}
+.zk-eng-byok {
+  background: rgba(14, 165, 233, 0.12);
+  color: #0284c7;
+}
+.zk-cloud-bar {
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line, rgba(15, 23, 42, 0.08));
+  background: var(--surface-soft, #f8fafc);
+}
+[data-theme="dark"] .zk-cloud-bar {
+  background: #0d1526;
+  border-color: rgba(255, 255, 255, 0.08);
+}
+.zk-cloud-bar.hidden {
+  display: none;
+}
+.zk-cloud-promo {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.zk-cloud-promo-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink, #0f172a);
+}
+.zk-cloud-promo-sub {
+  font-size: 11px;
+  color: var(--muted, #64748b);
+  margin-top: 2px;
+}
+.zk-cloud-promo-ops,
+.zk-cloud-active-bar,
+.zk-cloud-modes,
+.zk-cloud-cta-btns {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.zk-cloud-active-bar {
+  justify-content: space-between;
+}
+.zk-cloud-btn,
+.zk-cloud-bal,
+.zk-cloud-mode-btn,
+.zk-cloud-cta-btn {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong, rgba(15, 23, 42, 0.14));
+  background: var(--surface, #ffffff);
+  color: var(--ink, #0f172a);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+[data-theme="dark"] .zk-cloud-btn,
+[data-theme="dark"] .zk-cloud-bal,
+[data-theme="dark"] .zk-cloud-mode-btn,
+[data-theme="dark"] .zk-cloud-cta-btn {
+  background: #162033;
+  color: #f1f5f9;
+  border-color: rgba(255, 255, 255, 0.14);
+}
+.zk-cloud-btn.is-primary,
+.zk-cloud-cta-btn.is-primary,
+.zk-cloud-mode-btn.is-active {
+  background: var(--brand, #4f46e5);
+  border-color: var(--brand, #4f46e5);
+  color: #ffffff;
+}
+.zk-cloud-bal.is-low {
+  border-color: #d97706;
+  color: #b45309;
+}
+.zk-cloud-cta {
+  margin-top: 9px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px dashed var(--brand, #4f46e5);
+  background: var(--brand-soft, rgba(79, 70, 229, 0.06));
+}
+.zk-cloud-cta-msg {
+  font-size: 12px;
+  color: var(--ink, #0f172a);
+  margin-bottom: 7px;
+}
+.zk-cmodal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  background: rgba(15, 23, 42, 0.52);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+.zk-cmodal-box {
+  width: 100%;
+  max-width: 440px;
+  border-radius: 14px;
+  background: var(--surface, #ffffff);
+  color: var(--ink, #0f172a);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.25);
+  overflow: hidden;
+}
+[data-theme="dark"] .zk-cmodal-box {
+  background: #0f172a;
+  color: #f8fafc;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+.zk-cmodal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--line, rgba(15, 23, 42, 0.08));
+}
+.zk-cmodal-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+}
+.zk-cmodal-tabs {
+  display: flex;
+  border-bottom: 1px solid var(--line, rgba(15, 23, 42, 0.08));
+}
+.zk-cmodal-tab {
+  flex: 1;
+  padding: 9px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--muted, #64748b);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.zk-cmodal-tab.is-active {
+  color: var(--brand, #4f46e5);
+  border-bottom: 2px solid var(--brand, #4f46e5);
+}
+.zk-cmodal-body {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.zk-cmodal-p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--sub, #475569);
+}
+.zk-cmodal-qr {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 10px;
+  background: #ffffff;
+  border: 1px solid var(--line, rgba(15, 23, 42, 0.08));
+}
+.zk-cmodal-qr-lbl {
+  font-size: 11.5px;
+  color: #334155;
+  font-weight: 600;
+}
+.zk-cmodal-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 11.8px;
+  line-height: 1.45;
+  color: var(--sub, #475569);
+}
+.zk-cmodal-msg {
+  margin: 0 16px 14px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+}
+.zk-cmodal-msg.hidden {
+  display: none;
+}
+.zk-cmodal-msg.is-ok {
+  background: rgba(5, 150, 105, 0.12);
+  color: #059669;
+}
+.zk-cmodal-msg.is-err {
+  background: rgba(220, 38, 38, 0.12);
+  color: #dc2626;
+}
 [data-theme="dark"] .zk-fb-input {
   background: #162033;
   border-color: rgba(255, 255, 255, 0.16);

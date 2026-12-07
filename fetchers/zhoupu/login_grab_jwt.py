@@ -44,7 +44,7 @@ from datetime import datetime, timezone
 from http.cookies import SimpleCookie
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 
 from readonly_guard import redact_secrets, validate_http_url, write_secure_json
 from native_browser_cdp import launch_isolated_browser_and_poll_cookies
@@ -170,10 +170,10 @@ def parse_token_input(raw_text: str) -> dict[str, str]:
 
 def _extract_auth_from_cookie_objects(cookie_objs: Any) -> tuple[str, str]:
     """从 pywebview.get_cookies()（单个 SimpleCookie、SimpleCookie 列表或 dict 列表）提取 authorization 与 cid。"""
-    auth = ""
+    auth_candidates: list[str] = []
     cid = ""
     if not cookie_objs:
-        return auth, cid
+        return "", cid
     if isinstance(cookie_objs, SimpleCookie):
         items: list[Any] = [cookie_objs]
     elif isinstance(cookie_objs, dict):
@@ -187,7 +187,7 @@ def _extract_auth_from_cookie_objects(cookie_objs: Any) -> tuple[str, str]:
                 if not val:
                     continue
                 if name == "authorization":
-                    auth = val
+                    auth_candidates.append(val)
                 elif name == "cid":
                     cid = val
         elif isinstance(item, dict):
@@ -196,9 +196,17 @@ def _extract_auth_from_cookie_objects(cookie_objs: Any) -> tuple[str, str]:
             if not val:
                 continue
             if name == "authorization":
-                auth = val
+                auth_candidates.append(val)
             elif name == "cid":
                 cid = val
+    # 存在多个同名 authorization Cookie（如旧过期 + 新有效）时优先选未过期合法 JWT，不盲目取最后一个
+    auth = ""
+    for cand in reversed(auth_candidates):
+        if _is_valid_unexpired_jwt(cand):
+            auth = cand
+            break
+    if not auth and auth_candidates:
+        auth = auth_candidates[-1]
     return auth, cid
 
 
@@ -235,13 +243,42 @@ def _resolve_isolated_profile_dir(
         root = Path(env_home).expanduser().resolve() if env_home else (Path.home() / ".shangmao")
         candidate = root.joinpath(*default_subpath)
     if os.name == "nt" and not str(candidate).isascii():
-        digest = hashlib.sha256(str(candidate).encode("utf-8")).hexdigest()[:12]
-        pub = Path(os.environ.get("PUBLIC", r"C:\Users\Public"))
-        candidate = pub / win_pub_sub / digest
+        # 优先保留用户私有目录（若系统开启 8.3 短路径则取短路径），仅在必须回退 Public 时收紧 NTFS ACL
+        short_ok = False
+        try:
+            import ctypes
+
+            candidate.mkdir(parents=True, exist_ok=True)
+            buf = ctypes.create_unicode_buffer(1024)
+            n = ctypes.windll.kernel32.GetShortPathNameW(str(candidate), buf, len(buf))  # type: ignore[attr-defined]
+            if n and buf.value.isascii():
+                candidate = Path(buf.value)
+                short_ok = True
+        except Exception:
+            short_ok = False
+        if not short_ok:
+            digest = hashlib.sha256(str(candidate).encode("utf-8")).hexdigest()[:12]
+            pub = Path(os.environ.get("PUBLIC", r"C:\Users\Public"))
+            candidate = pub / win_pub_sub / digest
     candidate.mkdir(parents=True, exist_ok=True)
     if os.name != "nt":
         try:
             os.chmod(candidate, 0o700)
+        except OSError:
+            pass
+    else:
+        try:
+            username = (os.environ.get("USERNAME") or "").strip()
+            domain = (os.environ.get("USERDOMAIN") or "").strip()
+            principal = f"{domain}\\{username}" if (domain and username) else username
+            icacls = shutil.which("icacls")
+            if icacls and principal:
+                subprocess.run(
+                    [icacls, str(candidate), "/inheritance:r", "/grant:r", f"{principal}:(OI)(CI)F"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    check=False,
+                )
         except OSError:
             pass
     return candidate

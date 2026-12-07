@@ -480,7 +480,6 @@ def refresh(args: argparse.Namespace) -> int:
         }
     except (RuntimeError, subprocess.TimeoutExpired) as exc:
         output = {"status": "blocked", "contract_status": "blocked", "error": str(exc)}
-        code = 1
     print(json.dumps(output, ensure_ascii=False, indent=2))
     if output.get("contract_status") == "blocked":
         return 1

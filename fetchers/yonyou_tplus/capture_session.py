@@ -18,7 +18,6 @@ if _smb_shared.is_dir() and str(_smb_shared) not in _smb_sys.path:
 import argparse
 import asyncio
 import json
-import os
 import re
 import sys
 from datetime import datetime, timedelta, timezone
@@ -452,11 +451,9 @@ async def collect_session(phone: str, password: str, app_home: str, wait_sec: in
 
                     if is_report:
                         # 多试几次点查询(可能加载慢)
-                        clicked_q = False
-                        for attempt in range(3):
+                        for _attempt in range(3):
                             ok = await click_query_in_page(sub_page, label, nav_log)
                             if ok:
-                                clicked_q = True
                                 break
                             await sub_page.wait_for_timeout(2500)
                         # 不管有没有点到,都等数据返回
@@ -590,7 +587,7 @@ def main():
     candidates = config["chanjet_tplus"]["api_discovery"]["candidates"]
     cookies = config["chanjet_tplus"]["session"]["cookies"]
     print(f"✅ 配置已原子写入（0600）: {out_path}")
-    print(f"   登录结果: 成功")
+    print("   登录结果: 成功")
     print(f"   最终页面: {result.get('final_url')}")
     print(f"   Cookie 数: {len(cookies)}")
     print(f"   候选只读 API: {len(candidates)}")

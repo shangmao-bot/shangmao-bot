@@ -225,7 +225,9 @@ def _assert_public_dns(hostname: str) -> None:
             ip_obj = ipaddress.ip_address(raw_ip)
         except ValueError as exc:
             raise WebhookSsrfError(f"非法解析地址 {raw_ip}") from exc
-        if not ip_obj.is_global:
+        from shangmao.auth.network_info import is_strictly_public_ip
+
+        if not is_strictly_public_ip(ip_obj):
             raise WebhookSsrfError(
                 f"SSRF 防护拦截：目标域名 {hostname} 解析到非公网地址 {raw_ip}，已拒绝外发"
             )

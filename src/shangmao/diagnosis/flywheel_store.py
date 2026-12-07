@@ -31,7 +31,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from shangmao.api.cockpit_auth import contains_sensitive_sales_keys
+from shangmao.auth.viewer import contains_sensitive_sales_keys
 from shangmao.diagnosis.flywheel import (
     _PII_RE,
     DiagnosisSnapshot,
@@ -742,7 +742,7 @@ def _run_erp_threshold_horse_race_db(
       距末单天数；
     - 用 (cutoff_date, cutoff_date + horizon_days] 的真实未来订单验证：被标为“超期停购”的门店
       是否真的持续未下单（真阳性）还是很快自然复购（误报）；
-    - 同场对比基线倍数（当前已生效值，默认 1.8）与候选网格 [1.5, 1.8, 2.0, 2.2]。
+    - 同场对比基线倍数（当前已生效值，默认 1.5）与候选网格 [1.5, 1.8, 2.0, 2.2]。
     """
     outcome_end = cutoff_date + timedelta(days=max(7, int(horizon_days)))
     lookback_start = cutoff_date - timedelta(days=180)
@@ -1107,12 +1107,37 @@ def run_flywheel_learning_cycle_db(
             f"{erp_race['winner_score']['false_positive_rate']}。"
             f"签认后生效，支持一键回滚至 {erp_base_ver}。"
         )
+        win_mult_d = Decimal(str(erp_race["winner_multiplier"]))
+        base_score = erp_race["baseline_score"]
+        win_score = erp_race["winner_score"]
+        gate_1_ok = (
+            erp_race["gate_status"] == "passed"
+            and int(erp_race["evaluated_stores"]) >= int(min_erp_stores)
+            and float(win_score["f1"]) >= float(base_score["f1"])
+            and float(win_score["false_positive_rate"])
+            <= float(base_score["false_positive_rate"])
+        )
+        gate_2_ok = (
+            Decimal("1.2") <= win_mult_d <= Decimal("2.5")
+            and float(win_score["recall"]) >= float(base_score["recall"]) - 0.05
+        )
+        proposal_payload = {
+            "params": {"overdue_gap_multiplier": erp_race["winner_multiplier"]},
+            "previous_params": {"overdue_gap_multiplier": erp_race["baseline_multiplier"]},
+            "backtest_summary": erp_race,
+        }
+        gate_3_ok = not contains_sensitive_sales_keys(proposal_payload)
         gate_info = {
-            "gate_1_time_split_backtest": True,
-            "gate_2_regression_zero_break": True,
-            "gate_3_safety_and_desensitized": True,
+            "gate_1_time_split_backtest": gate_1_ok,
+            "gate_2_regression_zero_break": gate_2_ok,
+            "gate_3_safety_and_desensitized": gate_3_ok,
             "gate_4_human_signoff_pending": True,
         }
+        prop_status = (
+            "pending_human_promotion"
+            if (gate_1_ok and gate_2_ok and gate_3_ok)
+            else "rejected"
+        )
         inserted = _persist_learning_proposal(
             session,
             tenant_id,
@@ -1124,13 +1149,9 @@ def run_flywheel_learning_cycle_db(
             title=title,
             plain_summary=plain,
             backtest_run_id=erp_run_id,
-            payload={
-                "params": {"overdue_gap_multiplier": erp_race["winner_multiplier"]},
-                "previous_params": {"overdue_gap_multiplier": erp_race["baseline_multiplier"]},
-                "backtest_summary": erp_race,
-            },
+            payload=proposal_payload,
             gate_results=gate_info,
-            status="pending_human_promotion",
+            status=prop_status,
         )
         if inserted:
             created_proposals.append(
@@ -1138,7 +1159,7 @@ def run_flywheel_learning_cycle_db(
                     "proposal_id": prop_id,
                     "proposal_kind": "threshold_tuning",
                     "skill_id": "apparent_churn_hidden_blocker",
-                    "status": "pending_human_promotion",
+                    "status": prop_status,
                     "auto_applied": False,
                 }
             )
@@ -1190,9 +1211,15 @@ def run_flywheel_learning_cycle_db(
             continue
 
         eligible_fbs = [fb for _sp, fb, _od in eligible_pairs]
-        # 严格因果前向验证（Walk-Forward）：仅使用发生于观测日之前的改判经验，杜绝自泄露
-        reclass_history: list[tuple[date, str, str, str]] = [
-            (fb.recorded_date, fb.feedback_id, sp.predicted_fault_stage, fb.actual_fault_stage)
+        # 严格因果前向验证（Walk-Forward）：仅使用严格早于观测日且非同快照的改判经验，杜绝自泄露
+        reclass_history: list[tuple[date, str, str, str, str]] = [
+            (
+                fb.recorded_date,
+                fb.feedback_id,
+                sp.snapshot_id,
+                sp.predicted_fault_stage,
+                fb.actual_fault_stage,
+            )
             for sp, fb, _od in valid_pairs
             if fb.decision == "reclassified" and fb.actual_fault_stage
         ]
@@ -1213,8 +1240,9 @@ def run_flywheel_learning_cycle_db(
             prior_remap = next(
                 (
                     act_st
-                    for rec_d, fid_prev, pred_st, act_st in reclass_history
-                    if rec_d <= sp.as_of_date
+                    for rec_d, fid_prev, sid_prev, pred_st, act_st in reclass_history
+                    if rec_d < sp.as_of_date
+                    and sid_prev != sp.snapshot_id
                     and fid_prev != fb.feedback_id
                     and pred_st == sp.predicted_fault_stage
                 ),
@@ -1308,7 +1336,6 @@ def run_flywheel_learning_cycle_db(
                 backtest_run_id=bt_run_id,
                 payload={
                     "params": {
-                        **active_pol.params,
                         "candidate_case_count": len(pack.candidate_cases),
                         "learned_stage_remaps": reclass_map,
                     },
@@ -1559,7 +1586,8 @@ def approve_learning_proposal_db(
             text(
                 """
                 SELECT proposal_id, proposal_kind, skill_id, source_version,
-                       target_version, payload_json, status
+                       target_version, backtest_run_id, payload_json,
+                       gate_results_json, status
                 FROM diag_learning_proposals
                 WHERE tenant_id = :t AND proposal_id = :pid
                 LIMIT 1
@@ -1578,16 +1606,56 @@ def approve_learning_proposal_db(
             "仅 pending_human_promotion 允许签认升级"
         )
 
+    # 审批时二次独立复核四道门禁（防绕过回测或人工改库状态直接晋级）
+    gate_results = dict(prop["gate_results_json"] or {})
+    failed_gates = [
+        k
+        for k, v in gate_results.items()
+        if isinstance(v, bool) and v is False
+    ]
+    if failed_gates:
+        raise ValueError(
+            f"提案 {proposal_id} 存在未通过的安全门禁（{', '.join(failed_gates)}），拒绝签认"
+        )
+    if isinstance(gate_results.get("passed"), bool) and not gate_results["passed"]:
+        raise ValueError(f"提案 {proposal_id} 综合门禁未通过，拒绝签认")
+
     skill_id = str(prop["skill_id"])
     target_ver = str(prop["target_version"])
     payload = dict(prop["payload_json"] or {})
+    if contains_sensitive_sales_keys(payload):
+        raise ValueError(f"提案 {proposal_id} 载荷包含受限敏感财务键，拒绝签认")
+    bt_run_id = str(prop.get("backtest_run_id") or "").strip()
+    if prop["proposal_kind"] in ("threshold_tuning", "candidate_case_pack") and bt_run_id:
+        bt_status = session.execute(
+            text(
+                "SELECT gate_status FROM diag_backtest_runs"
+                " WHERE tenant_id = :t AND run_id = :rid LIMIT 1"
+            ),
+            {"t": tenant_id, "rid": bt_run_id},
+        ).scalar_one_or_none()
+        if bt_status is not None and str(bt_status) != "passed":
+            raise ValueError(
+                f"提案 {proposal_id} 关联回测 {bt_run_id} 状态为 {bt_status!r}，"
+                "需 passed 才允许签认"
+            )
     new_params = dict(payload.get("params") or {})
 
     # 仅阈值调优与案例学习包直接写入本地生效策略版本；新工具孵化签认后标记就绪待同步知识库母库
     rollback_anchor = str(prop["source_version"])
     if prop["proposal_kind"] in ("threshold_tuning", "candidate_case_pack"):
         prev = load_active_skill_policy_db(session, tenant_id, skill_id)
+        # 乐观锁 CAS 校验：防止并发/同版本号提案互相静默覆盖参数或写出自环回滚锚点
+        if str(prop["source_version"]) != prev.version:
+            raise ValueError(
+                f"版本冲突：提案 {proposal_id} 基于基线 {prop['source_version']} 生成，"
+                f"当前生效版本已变更为 {prev.version}；请先重新执行时间切分回测后再审批"
+            )
         rollback_anchor = prev.version
+        if target_ver == rollback_anchor:
+            raise ValueError(
+                f"非法目标版本号：target_version ({target_ver}) 不得与回滚锚点相同"
+            )
         # 若此前尚未留存基线版本记录，先补记一条非激活的基线版本方便一键回滚还原原参数
         session.execute(
             text(

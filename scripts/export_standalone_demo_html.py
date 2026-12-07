@@ -833,7 +833,7 @@ def export_standalone_demo_html(output_path: Path) -> dict[str, Any]:
     receipts: dict[str, Any] = {}
     v2_bundle: dict[str, Any] = {}
 
-    with TestClient(app) as client:
+    with TestClient(app, base_url="http://127.0.0.1") as client:
         for ep in cockpit_endpoints:
             resp = client.get(f"{ep}?demo=1")
             if resp.status_code != 200:

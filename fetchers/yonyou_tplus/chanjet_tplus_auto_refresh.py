@@ -19,9 +19,10 @@ import ssl
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib import error, request
+from urllib import request
 from urllib.parse import urlparse
 
+from fetch_kit import urlopen_with_retry
 from metric_contract import build_core_fact_support, build_metric_support
 from readonly_guard import assert_readonly_request, validate_http_url
 
@@ -115,19 +116,12 @@ def http_call(url: str, method: str, headers: dict, body: str = "", timeout: int
         else:
             req_headers.setdefault("Content-Type", "application/json; charset=utf-8")
     req = request.Request(url=url, method=method.upper(), headers=req_headers, data=data)
-    try:
-        with read_http_response(req, timeout) as resp:
-            code = resp.getcode()
-            raw = resp.read()
-            if raw.startswith(b"\x1f\x8b"):
-                raw = gzip.decompress(raw)
-            text = raw.decode("utf-8", errors="ignore")
-    except error.HTTPError as e:
-        code = e.code
-        raw = e.read()
-        if raw.startswith(b"\x1f\x8b"):
-            raw = gzip.decompress(raw)
-        text = raw.decode("utf-8", errors="ignore")
+    code, _resp_headers, raw = urlopen_with_retry(
+        req, timeout=timeout, context=SSL_CONTEXT, raise_for_http_error=False
+    )
+    if raw.startswith(b"\x1f\x8b"):
+        raw = gzip.decompress(raw)
+    text = raw.decode("utf-8", errors="ignore")
     try:
         payload = json.loads(text)
     except Exception:

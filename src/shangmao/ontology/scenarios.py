@@ -119,6 +119,7 @@ def net_sales_by_dimension(
                     FROM std_returns r
                     JOIN std_return_lines l ON l.return_id = r.return_id
                     WHERE r.tenant_id = :t
+                      AND r.return_status = 'confirmed'
                       AND r.business_date >= :ps AND r.business_date < :pe
                       AND NOT l.is_free_gift
                 ),

@@ -121,6 +121,67 @@ def is_process_exception_active(
         raise
 
 
+def batch_active_process_exceptions(
+    session: Session,
+    tenant_id: str,
+    targets: list[tuple[str, str, str]],
+    *,
+    as_of_date: date | None = None,
+) -> set[tuple[str, str, str]]:
+    """单次 SQL 批量核验一组 (process_code, scope_type, scope_value) 是否命中流程特例白名单。
+
+    消除预警雷达逐条循环调用 `resolve_process_threshold` 的 N+1 数据库往返，
+    同时严格复用受限 SECURITY DEFINER 函数 `fn_is_process_exception_active`（保 smb_sales 边界）。
+    """
+    unique_targets = list(dict.fromkeys(targets))
+    if not unique_targets:
+        return set()
+    ref_day = as_of_date or date.today()
+    pcs = [t[0] for t in unique_targets]
+    sts = [t[1] for t in unique_targets]
+    svs = [t[2] for t in unique_targets]
+    try:
+        with session.begin_nested():
+            rows = session.execute(
+                text(
+                    """
+                    WITH targets AS (
+                        SELECT DISTINCT pc, st, sv
+                        FROM UNNEST(
+                            CAST(:pcs AS text[]),
+                            CAST(:sts AS text[]),
+                            CAST(:svs AS text[])
+                        ) AS u(pc, st, sv)
+                    )
+                    SELECT t.pc, t.st, t.sv
+                    FROM targets t
+                    WHERE fn_is_process_exception_active(
+                              :tenant_id, t.pc, t.st, t.sv, CAST(:d AS date)
+                          )
+                       OR (
+                           (t.st <> 'company' OR t.sv <> '*')
+                           AND fn_is_process_exception_active(
+                               :tenant_id, t.pc, 'company', '*', CAST(:d AS date)
+                           )
+                       )
+                    """
+                ),
+                {
+                    "tenant_id": tenant_id,
+                    "pcs": pcs,
+                    "sts": sts,
+                    "svs": svs,
+                    "d": ref_day.isoformat(),
+                },
+            ).all()
+            return {(str(r[0]), str(r[1]), str(r[2])) for r in rows}
+    except SQLAlchemyError as exc:
+        if _is_recoverable_schema_error(exc):
+            return set()
+        logger.warning("batch_active_process_exceptions DB error: %s", exc)
+        raise
+
+
 def resolve_process_threshold(
     session: Session,
     tenant_id: str,

@@ -37,6 +37,7 @@ from shangmao.eval_v2.fluff_lint import (
     lint_media_fluff,
 )
 from shangmao.llm.verifier import verify_text
+from shangmao.paths import v2_insight_cards_dir
 
 ALLOWED_INSIGHT_SOURCE_KINDS: frozenset[str] = frozenset(
     {"wx_original", "ar_card", "nc_licensed_ppt"}
@@ -60,10 +61,7 @@ _PRIOR_OVERCLAIM_RE = re.compile(
     r"(?<!不表述为)(?<!不宣称)(?<!并非)(?<!未达)统计显著|显著跑赢|显著优于"
 )
 DEFAULT_TERMINAL_PRIOR_CARDS_PATH: Path = (
-    Path(__file__).resolve().parents[3]
-    / "configs_v2"
-    / "insight_cards"
-    / "terminal_retail_prior_cards_v1.yaml"
+    v2_insight_cards_dir() / "terminal_retail_prior_cards_v1.yaml"
 )
 VALID_ROLES: frozenset[str] = frozenset({"boss", "finance", "ops", "scm", "sales"})
 MAX_CARDS_PER_RESPONSE = 2

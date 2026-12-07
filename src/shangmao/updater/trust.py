@@ -100,14 +100,28 @@ def parse_extra_trusted_pubkeys(raw_env: str | None = None) -> dict[str, str]:
 def resolve_trusted_pubkeys(
     extra_pubkeys: dict[str, str] | None = None,
 ) -> dict[str, str]:
-    """合并内置官方公钥、环境变量 SMB_EXTRA_TRUSTED_PUBKEY 与调用方源公钥。"""
+    """合并内置官方公钥、SMB_EXTRA_TRUSTED_PUBKEY 与外部源公钥（严禁覆写官方内置 key_id）。"""
     merged = dict(OFFICIAL_TRUSTED_PUBKEYS)
-    merged.update(parse_extra_trusted_pubkeys())
+    for kid, b64 in parse_extra_trusted_pubkeys().items():
+        if kid in OFFICIAL_TRUSTED_PUBKEYS and b64.strip() != OFFICIAL_TRUSTED_PUBKEYS[kid]:
+            raise SignatureVerificationError(
+                f"禁止通过环境变量覆写官方内置签名公钥标识：{kid}"
+            )
+        merged[kid] = b64.strip()
     if extra_pubkeys:
         for kid, b64 in extra_pubkeys.items():
-            if kid and b64:
-                _decode_raw_key(b64, expected_len=32, label=f"源公钥({kid})")
-                merged[kid] = b64.strip()
+            cleaned_kid = (kid or "").strip()
+            if cleaned_kid and b64:
+                cleaned_b64 = b64.strip()
+                _decode_raw_key(cleaned_b64, expected_len=32, label=f"源公钥({cleaned_kid})")
+                if (
+                    cleaned_kid in OFFICIAL_TRUSTED_PUBKEYS
+                    and cleaned_b64 != OFFICIAL_TRUSTED_PUBKEYS[cleaned_kid]
+                ):
+                    raise SignatureVerificationError(
+                        f"禁止通过外部更新源覆写官方内置签名公钥标识：{cleaned_kid}"
+                    )
+                merged[cleaned_kid] = cleaned_b64
     return merged
 
 

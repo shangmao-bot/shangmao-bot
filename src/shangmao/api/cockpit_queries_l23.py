@@ -312,6 +312,7 @@ def query_finance(
             nc = str(r["node_code"])
             ns_v = ns_map.get(nc)
             m_rev = int(r["missing_cost_revenue_cents"])
+            cov_rev = int(r.get("covered_cost_revenue_cents") or 0)
             gp_val = int(r["value"]) if r["value"] is not None else None
             dim_gp_rows.append(
                 {
@@ -320,8 +321,8 @@ def query_finance(
                     "net_sales_cents": ns_v,
                     "gross_profit_one_cents": gp_val,
                     "gross_margin_one_pct": (
-                        safe_ratio_pct(gp_val, ns_v - m_rev)
-                        if (gp_val is not None and ns_v is not None)
+                        safe_ratio_pct(gp_val, cov_rev)
+                        if (gp_val is not None and cov_rev > 0)
                         else None
                     ),
                     "covered_cost_rows": int(r.get("covered_cost_rows") or 0),

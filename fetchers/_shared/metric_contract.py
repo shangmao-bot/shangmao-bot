@@ -785,30 +785,36 @@ def build_core_fact_support(
             return None
         return not math.isclose(sum(values), 0.0, abs_tol=1e-12)
 
+    def _sales_cost_basis_val(row: dict[str, object]) -> float | None:
+        direct = finite_number(row.get("cost_amount"))
+        if direct is not None:
+            return direct
+        amt = finite_number(row.get("amount"))
+        gp = finite_number(row.get("gross_profit"))
+        if amt is not None and gp is not None:
+            return amt - gp
+        return None
+
+    def _inventory_value_basis_val(row: dict[str, object]) -> float | None:
+        direct = finite_number(row.get("total_value"))
+        if direct is not None:
+            return direct
+        qty = finite_number(row.get("quantity"))
+        unit_cost = finite_number(row.get("unit_cost"))
+        if qty is not None and unit_cost is not None:
+            return qty * unit_cost
+        return None
+
     coverage["sales_amount_basis"]["denominator_nonzero"] = aggregate_nonzero(
         sales_rows, lambda row: finite_number(row.get("amount"))
     )
     coverage["sales_cost_basis"]["denominator_nonzero"] = aggregate_nonzero(
         sales_rows,
-        lambda row: finite_number(row.get("cost_amount"))
-        if finite_number(row.get("cost_amount")) is not None
-        else (
-            finite_number(row.get("amount")) - finite_number(row.get("gross_profit"))
-            if finite_number(row.get("amount")) is not None
-            and finite_number(row.get("gross_profit")) is not None
-            else None
-        ),
+        _sales_cost_basis_val,
     )
     coverage["inventory_value_basis"]["denominator_nonzero"] = aggregate_nonzero(
         inventory_rows,
-        lambda row: finite_number(row.get("total_value"))
-        if finite_number(row.get("total_value")) is not None
-        else (
-            finite_number(row.get("quantity")) * finite_number(row.get("unit_cost"))
-            if finite_number(row.get("quantity")) is not None
-            and finite_number(row.get("unit_cost")) is not None
-            else None
-        ),
+        _inventory_value_basis_val,
     )
     coverage["returns"]["confirmation"] = {
         "explicit_config": bool(return_policy_confirmed),
@@ -1197,8 +1203,10 @@ def build_metric_support(
         coverage_values = []
         analysis_window = None
         for fact in required_facts:
-            item = facts.get(fact) if isinstance(facts.get(fact), dict) else {}
-            source_evidence = item.get("evidence") if isinstance(item.get("evidence"), dict) else {}
+            raw_item = facts.get(fact)
+            item = raw_item if isinstance(raw_item, dict) else {}
+            raw_ev = item.get("evidence")
+            source_evidence = raw_ev if isinstance(raw_ev, dict) else {}
             summary = {
                 key: deepcopy(source_evidence[key])
                 for key in evidence_fields

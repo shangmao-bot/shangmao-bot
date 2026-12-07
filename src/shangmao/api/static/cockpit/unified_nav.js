@@ -98,7 +98,7 @@
     const navItems = [
       { id: "cockpit", label: "🏛 经营全貌驾驶舱", href: withDemo("/cockpit") },
       { id: "v2", label: "✅ 今日要办与核验", href: withDemo("/v2") },
-      { id: "home", label: "📄 原单与本体", href: withDemo("/") },
+      { id: "home", label: "📄 原单与本体", href: withDemo("/?classic=1") },
     ];
     if (me && me.role !== "sales") {
       navItems.splice(1, 0, {
@@ -230,7 +230,7 @@
       const links = [
         { label: "🏛 经营全貌驾驶舱（电脑版）", href: withDemo("/cockpit") },
         { label: "✅ 今日要办与核验（V2.0）", href: withDemo("/v2") },
-        { label: "📄 原单与本体工作台", href: withDemo("/") },
+        { label: "📄 原单与本体工作台", href: withDemo("/?classic=1") },
       ];
       if (me && me.role !== "sales") {
         links.splice(1, 0, { label: "🎯 售点雷达与五大清单", href: withDemo("/radar") });

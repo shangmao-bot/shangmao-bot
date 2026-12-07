@@ -40,3 +40,25 @@ jobs:
       - run: uv run smb connectors validate --all
       - run: uv run pytest tests/unit tests/contract tests/e2e -q
       - run: uv run pytest extract_readonly/tests -q
+      - name: Build wheel and smoke-test isolated install outside repo cwd
+        run: |
+          uv build --wheel --out-dir "$RUNNER_TEMP/dist"
+          uv venv "$RUNNER_TEMP/whl_venv"
+          uv pip install --python "$RUNNER_TEMP/whl_venv/bin/python" "$RUNNER_TEMP/dist"/shangmao_bot-*.whl
+          (cd "$RUNNER_TEMP" && "$RUNNER_TEMP/whl_venv/bin/python" -c "
+          from shangmao.paths import v2_specs_dir, v2_roles_dir, v2_strategy_cards_dir, v2_insight_cards_dir, v2_diagnosis_skills_dir
+          from shangmao.db.migrations import find_alembic_paths
+          from shangmao.v2_config.registry import load_param_registry
+          from shangmao.roles.ontology import load_all_role_ontologies
+          from shangmao.actions.cards import load_strategy_cards
+          from shangmao.diagnosis.kb_feedback_v3 import load_locked_feedback_taxonomy
+          for d in (v2_specs_dir(), v2_roles_dir(), v2_strategy_cards_dir(), v2_insight_cards_dir(), v2_diagnosis_skills_dir()):
+              assert d.is_dir() and 'site-packages' in str(d), f'not bundled in wheel: {d}'
+          ini, mig = find_alembic_paths()
+          assert ini.is_file() and mig.is_dir() and 'site-packages' in str(ini), f'alembic not bundled: {ini}'
+          assert load_param_registry()
+          assert len(load_all_role_ontologies()) >= 5
+          assert len(load_strategy_cards().cards) >= 1
+          assert load_locked_feedback_taxonomy()
+          print('WHEEL_SMOKE_OK', ini)
+          ")

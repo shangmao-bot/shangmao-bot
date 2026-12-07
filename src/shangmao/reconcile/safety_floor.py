@@ -636,7 +636,9 @@ SELECT r.doc_no, r.business_date, r.is_reversal, r.original_doc_id, r.reason,
 FROM std_returns r
 LEFT JOIN std_returns orig ON orig.return_id = r.original_doc_id AND orig.tenant_id = :t
 LEFT JOIN std_customers c ON c.customer_id = r.customer_id AND c.tenant_id = :t
-WHERE r.tenant_id = :t AND r.business_date <= :as_of
+WHERE r.tenant_id = :t
+  AND r.return_status = 'confirmed'
+  AND r.business_date <= :as_of
 """,
         {"t": tenant_id, "as_of": as_of_date},
         disclosures,
@@ -943,18 +945,20 @@ ORDER BY COUNT(*) DESC, COALESCE(p.sku, 'product#' || l.product_id::text) ASC
             ),
         )
 
-    # LEFT JOIN std_warehouses / std_products，防主数据不可见静默漏报临期（Fable P1-4）
+    # LEFT JOIN std_warehouses / std_products，防主数据不可见静默漏报临期（Fable P1-4）；
+    # 按 (warehouse_id, product_id, expiry_date) 分批次取最新快照，防远期新批次覆盖临期老批次
     expiry_rows = _query(
         session,
         """
-SELECT DISTINCT ON (s.warehouse_id, s.product_id, s.expiry_date)
+SELECT DISTINCT ON (s.warehouse_id, s.product_id, COALESCE(s.expiry_date, DATE '9999-12-31'))
        s.snapshot_id, s.on_hand, s.expiry_date, s.warehouse_id, s.product_id,
        w.name AS warehouse_name, w.is_sellable, p.sku, p.unit_cost_cents
 FROM std_inventory_snapshots s
 LEFT JOIN std_warehouses w ON w.warehouse_id = s.warehouse_id AND w.tenant_id = :t
 LEFT JOIN std_products p ON p.product_id = s.product_id AND p.tenant_id = :t
 WHERE s.tenant_id = :t AND s.snapshot_date <= :as_of
-ORDER BY s.warehouse_id, s.product_id, s.expiry_date, s.snapshot_date DESC, s.snapshot_id DESC
+ORDER BY s.warehouse_id, s.product_id, COALESCE(s.expiry_date, DATE '9999-12-31'),
+         s.snapshot_date DESC, s.snapshot_id DESC
 """,
         {"t": tenant_id, "as_of": as_of_date},
         disclosures,

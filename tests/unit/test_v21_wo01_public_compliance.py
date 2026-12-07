@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 import tomllib
@@ -21,8 +22,9 @@ pytestmark = pytest.mark.unit
 
 def test_version_unified_to_1_3_0() -> None:
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.6.4"
-    assert shangmao.__version__ == pyproject["project"]["version"]
+    ver = str(pyproject["project"]["version"])
+    assert re.fullmatch(r"\d+\.\d+\.\d+(?:[a-z0-9.\-]*)?", ver), f"非法版本号: {ver!r}"
+    assert shangmao.__version__ == ver
     assert shangmao.BRAND_NAME == "啄客AI"
     assert shangmao.BRAND_SLOGAN == "经销商生意洞察管家"
     assert shangmao.BRAND_ENDORSEMENT == "新经销旗下AI产品"

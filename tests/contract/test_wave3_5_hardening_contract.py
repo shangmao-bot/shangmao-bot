@@ -1133,8 +1133,11 @@ def test_real_alembic_0026_legacy_self_heal_and_main_0027_upgrade_path(
             command.downgrade(cfg, "0027_org_process_ontology_v1")
             command.upgrade(cfg, "head")
             with Session(tmp_eng) as s:
+                from alembic.script import ScriptDirectory
+
+                expected_head = ScriptDirectory.from_config(cfg).get_current_head()
                 ver_final = str(s.scalar(text("SELECT version_num FROM alembic_version")))
-                assert ver_final == "0030_kb_feedback_export_audit"
+                assert ver_final == expected_head
                 fn_cnt = int(
                     s.scalar(
                         text(

@@ -283,6 +283,12 @@ def _resolve_migration_url(cli_url: str | None) -> str:
     env_url = os.environ.get("SMB_MIGRATION_DATABASE_URL")
     if env_url and env_url.strip():
         return env_url.strip()
+    from shangmao.instance_env import load_instance_runtime_env
+
+    load_instance_runtime_env()
+    env_url = os.environ.get("SMB_MIGRATION_DATABASE_URL")
+    if env_url and env_url.strip():
+        return env_url.strip()
     from shangmao.config import Settings
 
     return Settings().migration_database_url

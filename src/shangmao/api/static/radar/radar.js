@@ -245,6 +245,15 @@
     host.replaceChildren(frag);
   }
 
+  function csvSafeCell(val) {
+    let s = String(val === undefined || val === null ? "" : val);
+    // 防 CSV 公式注入（Excel/WPS 将 =/+/-/@/制表/回车 开头解析为公式）
+    if (/^[=+\-@\t\r]/.test(s)) {
+      s = "'" + s;
+    }
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+
   function exportCsv() {
     const lines = ["序号,实体键,门店/候选,商品,档位,说明"];
     state.items.forEach((it, idx) => {
@@ -255,9 +264,9 @@
         p.store_name || p.prospect_name || "",
         p.product_name || "",
         it.action_tier || "",
-        (p.reason_text || "").replace(/"/g, '""'),
+        p.reason_text || "",
       ];
-      lines.push(cols.map((c) => `"${String(c)}"`).join(","));
+      lines.push(cols.map(csvSafeCell).join(","));
     });
     const blob = new Blob(["\ufeff" + lines.join("\n")], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);

@@ -2,13 +2,9 @@
 
 from __future__ import annotations
 
-import codecs
-import csv
 import json
-import re
-from collections.abc import Iterator
-from datetime import date, datetime, timedelta, timezone
-from decimal import ROUND_HALF_UP, Decimal
+from datetime import date, datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -21,428 +17,44 @@ from shangmao.connectors.adapters import (
     extract_page_info_from_files,
     load_json_dict,
     load_tabular_with_meta,
+    make_warehouse_record,
     parse_optional_decimal,
     read_connector_confirmation,
     read_source_auth_status,
 )
+from shangmao.connectors.adapters._common import (
+    _add_days_to_iso_date,
+    _cents_to_yuan_str,
+    _extract_date_from_filename,
+    _fmt_qty,
+    _fmt_yuan,
+    _iter_jsonl_dicts,
+    _open_csv_stream_with_meta,
+    _parse_conv_factor,
+    _round_cents,
+)
+from shangmao.connectors.adapters._lakala_parsers import (
+    _POS_OUT_HEADER_SETS,
+    _POS_STOCK_HEADER_SETS,
+    _SALES_SUMMARY_HEADER_SETS,
+    _STD_INV_CSV_HEADER_SETS,
+    _STD_SALES_CSV_HEADER_SETS,
+    _exact_trade_fields,
+    _is_cancelled_order,
+    _normalize_lakala_date,
+    _normalize_posted_at,
+    _parse_expiration_days,
+    _strip_lakala_pii,
+)
+from shangmao.connectors.adapters._lakala_supplements import (
+    load_lakala_handover_deliveries,
+    load_lakala_promotions_and_assignments,
+    load_lakala_stores_and_reps,
+)
 from shangmao.connectors.manifest import ConnectorManifest
 from shangmao.ingest.standard_package import StandardPackage
 
-_POS_STOCK_HEADER_SETS: tuple[tuple[str, ...], ...] = (
-    ("商品名", "总库存"),
-    ("商品名称", "总库存"),
-    ("商品名", "仓库库存"),
-    ("商品名称", "仓库库存"),
-)
-_POS_OUT_HEADER_SETS: tuple[tuple[str, ...], ...] = (
-    ("出库单号", "出库类型"),
-    ("出库单号", "出库数量/重量"),
-    ("出库单号", "出库数量"),
-)
-_SALES_SUMMARY_HEADER_SETS: tuple[tuple[str, ...], ...] = (
-    ("日期", "销售额"),
-    ("日期", "净销售额"),
-    ("日期", "实收金额"),
-    ("日期", "销售金额"),
-    ("业务日期", "销售额"),
-    ("统计日期", "销售额"),
-)
-_HANDOVER_HEADER_SETS: tuple[tuple[str, ...], ...] = (
-    ("交接单号", "实发件数"),
-    ("交接单号", "来源订单号"),
-    ("交接单号", "货号"),
-    ("doc_no", "base_qty"),
-)
-_STD_SALES_CSV_HEADER_SETS: tuple[tuple[str, ...], ...] = (
-    ("order_id", "order_date", "store_name", "quantity", "amount"),
-    ("order_id", "order_date", "store_name", "quantity", "net_amount"),
-    ("order_id", "business_date", "customer_name", "quantity", "amount"),
-)
-_STD_INV_CSV_HEADER_SETS: tuple[tuple[str, ...], ...] = (
-    ("sku_code", "warehouse", "quantity"),
-    ("sku_id", "warehouse", "quantity"),
-    ("sku_name", "warehouse", "quantity"),
-)
-_STD_STORE_CSV_HEADER_SETS: tuple[tuple[str, ...], ...] = (
-    ("store_id", "store_name"),
-    ("customer_code", "store_name"),
-)
-_STD_PROMO_CSV_HEADER_SETS: tuple[tuple[str, ...], ...] = (
-    ("promotion_id", "name"),
-    ("promotion_id", "type"),
-)
-
-_SUBTOTAL_LABELS = ("合计", "总计", "小计")
-_NUMERIC_TOKEN_RE = re.compile(r"^[+-]?[\d,]+(?:\.\d+)?$")
-_FILENAME_DATE_RE = re.compile(r"(20\d{2})[-_]?([01]\d)[-_]?([0-3]\d)")
-_REP_SPLIT_RE = re.compile(r"[,，、;/|\s]+")
-_DATE_CLEAN_RE = re.compile(r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})")
-_DATE_8DIGIT_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
-_ISO_TS_RE = re.compile(
-    r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?$"
-)
-
-_CANCELLED_STATUS_TOKENS: frozenset[str] = frozenset(
-    {"8", "cancelled", "canceled", "已取消", "作废", "已作废"}
-)
-_DELETED_STORE_TOKENS: tuple[str, ...] = ("停用", "禁用", "删除", "作废")
-
-_PII_EXACT_KEYS: frozenset[str] = frozenset(
-    {
-        "contact_name",
-        "contact_tel",
-        "staff_phone",
-        "contact_phone",
-        "address",
-        "addressname",
-        "recipientaddress",
-        "recipientname",
-        "recipientphone",
-        "recipientpostcode",
-        "driverphone",
-        "drivername",
-        "staff1phone",
-        "stafftel1",
-        "stafftel2",
-        "mobile",
-        "creatorphonenumber",
-        "promotorphone",
-        "order_note",
-        "customerremark",
-        "staffremark",
-        "cashreceiptmemo",
-        "memo",
-        "remark",
-        "customerdetails",
-        "birthday",
-        "sex",
-        "businesslicenseno",
-        "客户电话",
-        "联系电话",
-        "手机号",
-        "联系人",
-        "收货地址",
-        "详细地址",
-        "门店地址",
-        "备注",
-    }
-)
-_PII_SUBSTRINGS: tuple[str, ...] = ("phone", "mobile", "address", "tel", "remark", "memo")
-_PII_SAFE_EXCEPTIONS: frozenset[str] = frozenset({"warehouse_area", "area_name", "areaname"})
-
-
-def _strip_lakala_pii(rec: dict[str, Any]) -> dict[str, Any]:
-    """严格剔除拉卡拉导出中的个人隐私字段（手机号、联系人、详细地址、个人备注等）。"""
-    out: dict[str, Any] = {}
-    for k, v in rec.items():
-        kl = str(k).strip().lower()
-        if kl in _PII_SAFE_EXCEPTIONS:
-            out[k] = v
-            continue
-        if kl in _PII_EXACT_KEYS or any(sub in kl for sub in _PII_SUBSTRINGS):
-            continue
-        out[k] = v
-    return out
-
-
-def _cents_to_yuan_str(val: Any) -> str:
-    d = val if isinstance(val, Decimal) else Decimal(str(val))
-    return f"{(d / Decimal(100)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):.2f}"
-
-
-def _fmt_yuan(val: Decimal) -> str:
-    return f"{val.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):.2f}"
-
-
-def _fmt_qty(val: Any) -> str:
-    d = val if isinstance(val, Decimal) else Decimal(str(val))
-    return str(int(d)) if d == d.to_integral_value() else str(d.normalize())
-
-
-def _round_cents(val: Decimal) -> int:
-    return int(val.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-
-
-def _normalize_lakala_date(raw: Any) -> str | None:
-    """将常见日期格式（含 8 位 YYYYMMDD）规整为 YYYY-MM-DD；'0' 与非法日期返回 None。"""
-    if raw is None or isinstance(raw, bool):
-        return None
-    s = str(raw).strip()
-    if not s or s.lower() in ("0", "0.0", "00000000", "0000-00-00", "none", "null", "-", "—"):
-        return None
-    if re.fullmatch(r"\d{8}\.0+", s):
-        s = s.split(".", 1)[0]
-    m8 = _DATE_8DIGIT_RE.match(s)
-    if m8:
-        cand = f"{m8.group(1)}-{m8.group(2)}-{m8.group(3)}"
-    else:
-        head = s.split("T", 1)[0].split(" ", 1)[0]
-        m = _DATE_CLEAN_RE.match(head)
-        if not m:
-            return None
-        cand = f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
-    try:
-        dt = datetime.strptime(cand, "%Y-%m-%d")
-    except ValueError:
-        return None
-    if dt.year < 1990 or dt.year > 2100:
-        return None
-    return cand
-
-
-def _normalize_posted_at(raw: Any, fallback_date: str) -> str:
-    s = str(raw or "").strip()
-    if s:
-        m = _ISO_TS_RE.match(s)
-        if m:
-            d_ok = _normalize_lakala_date(m.group(1))
-            if d_ok:
-                tz = m.group(3) or "+08:00"
-                return f"{d_ok}T{m.group(2)}{tz}"
-    return f"{fallback_date}T12:00:00+08:00"
-
-
-def _parse_expiration_days(raw: Any) -> int | None:
-    """解析保质期天数（仅接受 1~3650 天的合理正整数，防 0/异常值污染效期）。"""
-    dec, bad = parse_optional_decimal(raw)
-    if bad or dec is None or dec <= Decimal(0):
-        return None
-    days = int(dec.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-    if days < 1 or days > 3650:
-        return None
-    return days
-
-
-def _add_days_to_iso_date(iso_date: str, days: int) -> str | None:
-    try:
-        return (date.fromisoformat(iso_date) + timedelta(days=days)).isoformat()
-    except ValueError:
-        return None
-
-
-def _extract_date_from_filename(path: Path) -> str | None:
-    m = _FILENAME_DATE_RE.search(path.name)
-    if not m:
-        return None
-    return _normalize_lakala_date(f"{m.group(1)}-{m.group(2)}-{m.group(3)}")
-
-
-def _exact_trade_fields(
-    qty: Decimal,
-    total_yuan: Decimal,
-    unit: str,
-    *,
-    fallback_prefix: str = "整行",
-) -> tuple[str, str, str]:
-    """确保 trade_qty * round_cents(trade_unit_price) 精确等于行总金额（0 分误差）。"""
-    total_cents = _round_cents(total_yuan * Decimal(100))
-    if qty > Decimal(0):
-        unit_yuan = (total_yuan / qty).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        unit_cents = _round_cents(unit_yuan * Decimal(100))
-        if qty * Decimal(unit_cents) == Decimal(total_cents):
-            return unit, _fmt_qty(qty), f"{unit_yuan:.2f}"
-    return f"{fallback_prefix}({unit})", "1", _cents_to_yuan_str(total_cents)
-
-
-def _is_cancelled_order(order_status: Any, canceled_time: Any = None) -> bool:
-    st = str(order_status or "").strip().lower()
-    if st in _CANCELLED_STATUS_TOKENS:
-        return True
-    ct = str(canceled_time or "").strip()
-    return bool(ct and ct.lower() not in ("none", "null", "0"))
-
-
-def _is_deleted_store(status: Any, is_deleted: Any = False) -> bool:
-    if isinstance(is_deleted, bool) and is_deleted:
-        return True
-    if str(is_deleted or "").strip().lower() in ("true", "1", "yes"):
-        return True
-    st = str(status or "").strip()
-    return any(tok in st for tok in _DELETED_STORE_TOKENS)
-
-
-def _is_csv_subtotal_row(values: list[str]) -> bool:
-    if not values:
-        return False
-    first = str(values[0]).strip()
-    is_label = (
-        first in _SUBTOTAL_LABELS
-        or first.startswith(_SUBTOTAL_LABELS)
-        or first.endswith(_SUBTOTAL_LABELS)
-    )
-    return is_label and any(
-        _NUMERIC_TOKEN_RE.fullmatch(str(v).strip().lstrip("¥￥").strip()) for v in values[1:]
-    )
-
-
-def _detect_csv_encoding_and_delimiter(path: Path) -> tuple[str, str]:
-    chunk_size = 65536
-    with path.open("rb") as fb:
-        sample_bytes = fb.read(chunk_size)
-        is_eof = len(fb.read(1)) == 0
-    encoding = "utf-8-sig"
-    for enc in ("utf-8-sig", "gb18030"):
-        try:
-            # 固定块末尾可能恰好切在多字节中文字符中间，非文件尾时以 final=False 避免误判
-            decoded = codecs.getincrementaldecoder(enc)().decode(sample_bytes, final=is_eof)
-            encoding = enc
-            break
-        except UnicodeDecodeError:
-            continue
-    else:
-        raise ValueError(f"{path.name} 无法按 UTF-8 或 GB18030 解码")
-    sniff_sample = decoded[:8192]
-    try:
-        delimiter = csv.Sniffer().sniff(sniff_sample, delimiters=",;\t|").delimiter
-    except csv.Error:
-        delimiter = ","
-    return encoding, delimiter
-
-
-def _open_csv_stream_with_meta(
-    path: Path,
-    *,
-    expected_header_sets: tuple[tuple[str, ...], ...],
-    file_role: str,
-    grain: str,
-    key_columns: list[str],
-    max_header_scan_rows: int = 12,
-) -> tuple[dict[str, Any], Iterator[dict[str, str]] | None, str | None]:
-    """流式扫描并校验 CSV 表头（支持百兆大文件 O(1) 内存读取），返回 (meta, iterator, error)。"""
-    try:
-        encoding, delimiter = _detect_csv_encoding_and_delimiter(path)
-    except ValueError as exc:
-        meta = {
-            "file": path.name,
-            "sheet_name": None,
-            "header_row_index": None,
-            "headers": [],
-            "grain": grain,
-            "key_columns": key_columns,
-            "raw_row_count": 0,
-            "skipped_cover_sheets": [],
-            "status": "error",
-        }
-        return meta, None, str(exc)
-
-    matched_idx: int | None = None
-    cleaned_header: list[str] = []
-    first_nonempty: list[str] = []
-    try:
-        with path.open("r", encoding=encoding, newline="") as fh:
-            reader = csv.reader(fh, delimiter=delimiter)
-            for idx, row in enumerate(reader):
-                if idx >= max_header_scan_rows:
-                    break
-                cand = [str(c).strip() for c in row]
-                cset = {c for c in cand if c}
-                if not cset:
-                    continue
-                if not first_nonempty:
-                    first_nonempty = [c for c in cand if c]
-                if any(all(req in cset for req in req_set) for req_set in expected_header_sets):
-                    matched_idx = idx
-                    cleaned_header = cand
-                    break
-    except UnicodeDecodeError:
-        err = f"{path.name} 存在无法按 {encoding} 解码的字节"
-        meta = {
-            "file": path.name,
-            "sheet_name": None,
-            "header_row_index": None,
-            "headers": [],
-            "grain": grain,
-            "key_columns": key_columns,
-            "raw_row_count": 0,
-            "skipped_cover_sheets": [],
-            "status": "error",
-        }
-        return meta, None, err
-
-    if matched_idx is None:
-        req_desc = " 或 ".join("(" + "+".join(s) + ")" for s in expected_header_sets)
-        err = (
-            f"{file_role} {path.name} 未找到有效表头（需包含 {req_desc}；"
-            f"首行表头为 {first_nonempty[:10]}）"
-        )
-        meta = {
-            "file": path.name,
-            "sheet_name": None,
-            "header_row_index": None,
-            "headers": first_nonempty,
-            "grain": grain,
-            "key_columns": key_columns,
-            "raw_row_count": 0,
-            "skipped_cover_sheets": [],
-            "status": "invalid_header",
-        }
-        return meta, None, err
-
-    meta = {
-        "file": path.name,
-        "sheet_name": None,
-        "header_row_index": matched_idx + 1,
-        "headers": [h for h in cleaned_header if h],
-        "grain": grain,
-        "key_columns": key_columns,
-        "raw_row_count": 0,
-        "skipped_cover_sheets": [],
-        "status": "ok",
-    }
-
-    def _gen() -> Iterator[dict[str, str]]:
-        count = 0
-        with path.open("r", encoding=encoding, newline="") as fh:
-            reader = csv.reader(fh, delimiter=delimiter)
-            for _ in range(matched_idx + 1):
-                next(reader, None)
-            for raw in reader:
-                if not any(str(v).strip() for v in raw):
-                    continue
-                if _is_csv_subtotal_row(raw):
-                    continue
-                count += 1
-                yield {
-                    cleaned_header[i]: str(raw[i]).strip() if i < len(raw) else ""
-                    for i in range(len(cleaned_header))
-                    if cleaned_header[i]
-                }
-        meta["raw_row_count"] = count
-        if count == 0:
-            meta["status"] = "zero_rows_filtered"
-
-    return meta, _gen(), None
-
-
-def _iter_jsonl_dicts(path: Path) -> Iterator[tuple[int, dict[str, Any]]]:
-    with path.open("r", encoding="utf-8-sig") as fh:
-        for lineno, raw in enumerate(fh, 1):
-            s = raw.strip()
-            if not s:
-                continue
-            obj = json.loads(s)
-            if not isinstance(obj, dict):
-                raise ValueError(f"{path.name} 第 {lineno} 行不是 JSON 对象")
-            yield lineno, obj
-
-
-def _parse_conv_factor(raw: Any) -> Decimal:
-    dec, bad = parse_optional_decimal(raw)
-    if bad or dec is None or dec <= Decimal(0):
-        return Decimal(1)
-    return dec
-
-
-def _split_reps(raw: Any) -> list[str]:
-    s = str(raw or "").strip()
-    if not s:
-        return []
-    out: list[str] = []
-    for tok in _REP_SPLIT_RE.split(s):
-        t = tok.strip()
-        if t and t not in ("无", "-", "—", "none", "null"):
-            out.append(t)
-    return out
+__all__ = ["load_lakala_package"]
 
 
 def load_lakala_package(
@@ -861,121 +473,18 @@ def load_lakala_package(
     inv_expired_dead_qty = Decimal(0)
     inv_expired_dead_value_yuan = Decimal(0)
 
-    # =========================================================================
-    # A. 门店档案与专属业务员（优先标准化 stores*.csv，其次 stores_*.jsonl；严格脱敏）
-    # =========================================================================
-    active_store_files: list[Path] = []
-    store_mode = "none"
-    if std_store_csv_files:
-        active_store_files = std_store_csv_files
-        store_mode = "csv"
-        if jsonl_store_files:
-            diagnostics.append(
-                {
-                    "source": "拉卡拉门店档案去重",
-                    "status": "ok",
-                    "detail": "已优先读取标准化 stores.csv，自动跳过同目录 stores JSONL 以防重复",
-                }
-            )
-    elif jsonl_store_files:
-        active_store_files = jsonl_store_files
-        store_mode = "jsonl"
 
-    stores_loaded_cnt = 0
-    if store_mode == "csv":
-        for sf in active_store_files:
-            s_meta, s_iter, s_err = _open_csv_stream_with_meta(
-                sf,
-                expected_header_sets=_STD_STORE_CSV_HEADER_SETS,
-                file_role="拉卡拉门店档案",
-                grain="customer_master",
-                key_columns=["store_id", "store_name", "area", "salesperson", "status"],
-            )
-            files_read_meta.append(s_meta)
-            if s_err or s_iter is None:
-                err_msg = s_err or f"拉卡拉门店档案 {sf.name} 读取失败"
-                diagnostics.append(
-                    {
-                        "source": f"门店档案({sf.name})",
-                        "status": s_meta["status"],
-                        "detail": err_msg,
-                    }
-                )
-                return AdapterResult(
-                    package=None, pre_errors=[err_msg], source_diagnostics=diagnostics
-                )
-            for srec in s_iter:
-                if _is_deleted_store(srec.get("status")):
-                    continue
-                s_name = (srec.get("store_name") or "").strip()
-                if not s_name:
-                    continue
-                s_code = (srec.get("store_id") or srec.get("customer_code") or s_name).strip()
-                customers.setdefault(
-                    s_name,
-                    {"external_code": s_code, "name": s_name, "customer_role": "terminal"},
-                )
-                stores_loaded_cnt += 1
-                s_area = (srec.get("area") or "").strip()
-                if s_area and s_name not in store_area_map:
-                    store_area_map[s_name] = s_area
-                for rep in _split_reps(srec.get("salesperson")):
-                    rep_links_from_stores.append((s_name, rep))
-    elif store_mode == "jsonl":
-        for sf in active_store_files:
-            row_cnt = 0
-            try:
-                for _, srec in _iter_jsonl_dicts(sf):
-                    row_cnt += 1
-                    if _is_deleted_store(srec.get("status"), srec.get("isDeleted")):
-                        continue
-                    s_name = str(srec.get("name") or "").strip()
-                    if not s_name:
-                        continue
-                    s_code = str(srec.get("id") or srec.get("code") or s_name).strip()
-                    customers.setdefault(
-                        s_name,
-                        {"external_code": s_code, "name": s_name, "customer_role": "terminal"},
-                    )
-                    stores_loaded_cnt += 1
-                    s_area = str(srec.get("areaName") or srec.get("blockName") or "").strip()
-                    if s_area and s_name not in store_area_map:
-                        store_area_map[s_name] = s_area
-                    for field_key in ("staffName1", "staffName2"):
-                        for rep in _split_reps(srec.get(field_key)):
-                            rep_links_from_stores.append((s_name, rep))
-            except (OSError, ValueError, json.JSONDecodeError) as exc:
-                err_msg = f"拉卡拉门店 JSONL {sf.name} 解析失败: {exc}"
-                diagnostics.append(
-                    {"source": f"门店档案({sf.name})", "status": "error", "detail": err_msg}
-                )
-                return AdapterResult(
-                    package=None, pre_errors=[err_msg], source_diagnostics=diagnostics
-                )
-            files_read_meta.append(
-                {
-                    "file": sf.name,
-                    "sheet_name": None,
-                    "headers": ["id", "code", "name", "areaName", "staffName1", "status"],
-                    "grain": "customer_master_jsonl",
-                    "key_columns": ["id", "name", "areaName", "staffName1"],
-                    "raw_row_count": row_cnt,
-                    "status": "ok" if row_cnt else "zero_rows_filtered",
-                }
-            )
-
-    if stores_loaded_cnt > 0:
-        diagnostics.append(
-            {
-                "source": "拉卡拉门店档案（已脱敏）",
-                "status": "ok",
-                "detail": (
-                    f"读取 {stores_loaded_cnt} 条有效门店记录（归并 {len(customers)} 家唯一门店，"
-                    "已自动剥离手机号/地址/备注等个人隐私列）"
-                ),
-            }
-        )
-
+    store_err = load_lakala_stores_and_reps(
+        std_store_csv_files=std_store_csv_files,
+        jsonl_store_files=jsonl_store_files,
+        customers=customers,
+        rep_links_from_stores=rep_links_from_stores,
+        store_area_map=store_area_map,
+        files_read_meta=files_read_meta,
+        diagnostics=diagnostics,
+    )
+    if store_err is not None:
+        return store_err
     # =========================================================================
     # B. 销售订单与内嵌退款（优先级：B2B 分页 JSON > 标准化 sales*.csv > 原始 JSONL）
     # =========================================================================
@@ -1966,7 +1475,7 @@ def load_lakala_package(
         nonlocal inv_expired_dead_qty, inv_expired_dead_value_yuan
         raw_inv_lot_rows += 1
         inv_dates.add(snap_date)
-        warehouses.setdefault(wh_name, {"name": wh_name, "warehouse_type": "main"})
+        warehouses.setdefault(wh_name, make_warehouse_record(wh_name))
         cat_clean = category.strip() or "未分类"
         if sku not in products:
             products[sku] = {
@@ -2382,131 +1891,20 @@ def load_lakala_package(
             }
         )
 
-    # =========================================================================
-    # D. 促销活动留痕（去隐私后保留在 extra_raw_docs）
-    # =========================================================================
-    if std_promo_csv_files:
-        for pf in std_promo_csv_files:
-            p_meta, p_iter, p_err = _open_csv_stream_with_meta(
-                pf,
-                expected_header_sets=_STD_PROMO_CSV_HEADER_SETS,
-                file_role="拉卡拉促销活动表",
-                grain="promotion_catalog",
-                key_columns=["promotion_id", "name", "type", "status", "valid_time", "expire_time"],
-            )
-            files_read_meta.append(p_meta)
-            if p_err or p_iter is None:
-                warnings.append(f"促销表 {pf.name} 未能识别，已跳过: {p_err}")
-                continue
-            for prec in p_iter:
-                extra_raw_docs.append(
-                    (
-                        "lakala_promotion",
-                        {
-                            "promotion_id": prec.get("promotion_id") or "",
-                            "shop_id": prec.get("shop_id") or "",
-                            "name": prec.get("name") or "",
-                            "type": prec.get("type") or "",
-                            "status": prec.get("status") or "",
-                            "valid_time": prec.get("valid_time") or "",
-                            "expire_time": prec.get("expire_time") or "",
-                            "rule_summary": prec.get("rule_summary") or "",
-                            "flash_price_cents": prec.get("flash_price_cents") or "",
-                            "original_price_cents": prec.get("original_price_cents") or "",
-                        },
-                    )
-                )
-                promo_rows_loaded += 1
-    elif jsonl_promo_files:
-        for pf in jsonl_promo_files:
-            p_cnt = 0
-            try:
-                for _, prec in _iter_jsonl_dicts(pf):
-                    p_cnt += 1
-                    extra_raw_docs.append(
-                        (
-                            "lakala_promotion",
-                            {
-                                "promotion_id": str(prec.get("id") or ""),
-                                "shop_id": str(prec.get("shopId") or ""),
-                                "name": str(prec.get("name") or ""),
-                                "type": str(prec.get("type") or ""),
-                                "status": str(prec.get("status") or ""),
-                                "valid_time": str(prec.get("validTime") or ""),
-                                "expire_time": str(prec.get("expireTime") or ""),
-                            },
-                        )
-                    )
-                    promo_rows_loaded += 1
-            except (OSError, ValueError, json.JSONDecodeError) as exc:
-                warnings.append(f"促销 JSONL {pf.name} 解析异常，已跳过: {exc}")
-                continue
-            files_read_meta.append(
-                {
-                    "file": pf.name,
-                    "sheet_name": None,
-                    "headers": [
-                        "id",
-                        "shopId",
-                        "name",
-                        "type",
-                        "status",
-                        "validTime",
-                        "expireTime",
-                    ],
-                    "grain": "promotion_catalog_jsonl",
-                    "key_columns": ["id", "name", "validTime", "expireTime"],
-                    "raw_row_count": p_cnt,
-                    "status": "ok" if p_cnt else "zero_rows_filtered",
-                }
-            )
 
-    if promo_rows_loaded > 0:
-        diagnostics.append(
-            {
-                "source": "拉卡拉促销政策（只读留痕）",
-                "status": "ok",
-                "detail": f"留痕 {promo_rows_loaded} 条促销政策记录",
-            }
-        )
-
-    # =========================================================================
-    # E. 门店-业务员管辖归属（std_assignments）
-    # =========================================================================
-    all_dates_for_assign = sorted(order_dates | inv_dates)
-    assign_valid_from = (
-        all_dates_for_assign[0]
-        if all_dates_for_assign
-        else datetime.now(timezone.utc).date().isoformat()
+    promo_rows_loaded = load_lakala_promotions_and_assignments(
+        std_promo_csv_files=std_promo_csv_files,
+        jsonl_promo_files=jsonl_promo_files,
+        customers=customers,
+        rep_links_from_stores=rep_links_from_stores,
+        order_dates=order_dates,
+        inv_dates=inv_dates,
+        assignments=assignments,
+        extra_raw_docs=extra_raw_docs,
+        files_read_meta=files_read_meta,
+        warnings=warnings,
+        diagnostics=diagnostics,
     )
-    # 仅消费门店主档归属（rep_links_from_stores）并显式标注 erp_master；
-    # 严禁将销售订单开单人混入 std_assignments（开单人改走 sales_orders.salesman_ref -> 伴生表）
-    seen_assign: set[tuple[str, str]] = set()
-    for cust_name, rep in rep_links_from_stores:
-        if cust_name not in customers:
-            continue
-        ak = (cust_name, rep)
-        if ak in seen_assign:
-            continue
-        seen_assign.add(ak)
-        assignments.append(
-            {
-                "customer_name": cust_name,
-                "rep_user_id": rep,
-                "product_line_id": "ALL",
-                "valid_from": assign_valid_from,
-                "assignment_source": "erp_master",
-            }
-        )
-    if assignments:
-        diagnostics.append(
-            {
-                "source": "门店-业务员管辖归属",
-                "status": "ok",
-                "detail": f"建立 {len(assignments)} 条门店-业务员归属（解锁团队人效视角）",
-            }
-        )
-
     # =========================================================================
     # F. 分页完整性校验（仅对 B2B 分页 JSON 通道生效）
     # =========================================================================
@@ -2607,119 +2005,21 @@ def load_lakala_package(
             }
         )
 
-    # =========================================================================
-    # G. 仓库另附交接单
-    # =========================================================================
-    missing_wh_deliveries = 0
-    missing_handover_qty_rows = 0
-    missing_handover_qty_details: list[str] = []
-    for hf in handover_files:
-        hres = load_tabular_with_meta(
-            hf, expected_header_sets=_HANDOVER_HEADER_SETS, file_role="拉卡拉仓库交接单"
-        )
-        files_read_meta.append(
-            {
-                "file": hres.file,
-                "sheet_name": hres.sheet_name,
-                "header_row_index": hres.header_row_index,
-                "headers": hres.headers,
-                "grain": "delivery_handover",
-                "key_columns": ["交接单号", "来源订单号", "来源行标识", "货号", "实发件数"],
-                "raw_row_count": hres.raw_row_count,
-                "skipped_cover_sheets": hres.skipped_sheets,
-                "status": hres.status,
-            }
-        )
-        if hres.blocking_error:
-            diagnostics.append(
-                {
-                    "source": f"仓库交接单({hf.name})",
-                    "status": hres.status,
-                    "detail": hres.blocking_error,
-                }
-            )
-            return AdapterResult(
-                package=None, pre_errors=[hres.blocking_error], source_diagnostics=diagnostics
-            )
-        for hrec in hres.records:
-            d_doc = str(hrec.get("交接单号") or hrec.get("doc_no") or "").strip()
-            o_doc = str(hrec.get("来源订单号") or hrec.get("order_doc_no") or "").strip()
-            o_line = str(hrec.get("来源行标识") or hrec.get("order_line_no") or "").strip()
-            sku = str(hrec.get("货号") or hrec.get("商品编码") or hrec.get("sku") or "").strip()
-            h_qty_raw = hrec.get("实发件数")
-            if h_qty_raw is None or str(h_qty_raw).strip() == "":
-                h_qty_raw = hrec.get("base_qty")
-            h_qty_dec, h_qty_bad = parse_optional_decimal(h_qty_raw)
-            ddate = _normalize_lakala_date(hrec.get("出库日期") or hrec.get("business_date")) or ""
-            wh_name = str(hrec.get("仓库名称") or hrec.get("warehouse_name") or "").strip()
-            if not d_doc or not sku or not ddate:
-                continue
-            if h_qty_dec is None or h_qty_bad:
-                missing_handover_qty_rows += 1
-                missing_handover_qty_details.append(f"{d_doc}/{sku}")
-                continue
-            if wh_name:
-                warehouses.setdefault(wh_name, {"name": wh_name, "warehouse_type": "main"})
-            else:
-                missing_wh_deliveries += 1
-            if d_doc not in deliveries_hdr:
-                deliveries_hdr[d_doc] = {
-                    "doc_no": d_doc,
-                    "business_date": ddate,
-                    "posted_at": f"{ddate}T12:00:00+08:00",
-                    "sales_order_doc": o_doc or None,
-                    "warehouse_name": wh_name or None,
-                }
-            else:
-                if deliveries_hdr[d_doc]["business_date"] != ddate:
-                    return AdapterResult(
-                        package=None,
-                        pre_errors=[f"交接单 {d_doc} 在同批内存在不同出库日期冲突"],
-                        source_diagnostics=diagnostics,
-                    )
-                if deliveries_hdr[d_doc]["sales_order_doc"] != (o_doc or None):
-                    deliveries_hdr[d_doc]["sales_order_doc"] = None
-            dline: dict[str, Any] = {
-                "doc_no": d_doc,
-                "line_no": o_line or str(len(delivery_lines) + 1),
-                "sku": sku,
-                "base_qty": _fmt_qty(h_qty_dec),
-                "order_doc_no": o_doc or None,
-                "order_line_no": o_line or None,
-                "signed_base_qty": None,
-            }
-            for hk, hv in _strip_lakala_pii(dict(hrec)).items():
-                if hk not in dline and hv != "":
-                    dline[hk] = hv
-            delivery_lines.append(dline)
 
-    if deliveries_hdr:
-        no_wh_cnt = len(
-            {d["doc_no"] for d in deliveries_hdr.values() if not d.get("warehouse_name")}
-        )
-        wh_note = (
-            f"（其中 {no_wh_cnt} 张缺仓库字段，按「仓库未知交接证据」保留原单行关联，未虚构仓库）"
-            if missing_wh_deliveries
-            else ""
-        )
-        diagnostics.append(
-            {
-                "source": "仓库另附交接单",
-                "status": "partial_grain" if missing_wh_deliveries else "ok",
-                "detail": (
-                    f"加载 {len(deliveries_hdr)} 单 {len(delivery_lines)} 行实发交接凭据{wh_note}"
-                ),
-            }
-        )
-    else:
-        diagnostics.append(
-            {
-                "source": "仓库另附交接单",
-                "status": "missing_table",
-                "detail": "未提供出库交接单，实发基础量将保持待核",
-            }
-        )
-
+    (
+        missing_handover_qty_rows,
+        missing_handover_qty_details,
+        handover_err,
+    ) = load_lakala_handover_deliveries(
+        handover_files=handover_files,
+        warehouses=warehouses,
+        deliveries_hdr=deliveries_hdr,
+        delivery_lines=delivery_lines,
+        files_read_meta=files_read_meta,
+        diagnostics=diagnostics,
+    )
+    if handover_err is not None:
+        return handover_err
     # =========================================================================
     # H. 全域覆盖声明（returns + sales_lines + cost）与标准包拼装
     # =========================================================================

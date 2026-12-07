@@ -833,7 +833,7 @@ def login_fetcher(
             return {
                 "ok": True,
                 "system_id": spec.system_id,
-                "cid": parsed.get("cid", ""),
+                "cid": parsed.get("cid") or parsed.get("cid_masked") or "",
                 "uid": parsed.get("uid", ""),
                 "expires_at": parsed.get("expires_at", ""),
                 "config_path": str(out_cfg),
@@ -1541,22 +1541,20 @@ def _convert_bundle_for_spec(
 ) -> BundleConvertResult:
     """按系统路由到最精准的无损转译器：拉卡拉直走专用适配器（防取消单/退货双扣/WMS效期误判）。"""
     if spec.system_id == "lakala":
-        summary_path = bundle_dir / "summary.json"
-        if summary_path.is_file() and not allow_blocked:
-            try:
-                summary_obj = json.loads(summary_path.read_text(encoding="utf-8"))
-            except Exception:
-                summary_obj = {}
-            if (
-                isinstance(summary_obj, dict)
-                and str(summary_obj.get("contract_status") or "").strip().lower() == "blocked"
-            ):
-                blockers = summary_obj.get("blocking_errors") or []
-                detail = "；".join(str(x) for x in blockers[:5]) or "contract_status=blocked"
-                raise ValueError(
-                    f"拉卡拉抓取产物契约校验未通过（blocked）：{detail}；"
-                    "请先修复后再导，或显式传入 --allow-blocked 排障"
-                )
+        from shangmao.connectors.adapters.dealer_bundle import _load_contract_summaries
+
+        loaded_contracts, _ = _load_contract_summaries(
+            bundle_dir, allow_corrupt=allow_blocked
+        )
+        if not allow_blocked:
+            for src_name, summary_obj in loaded_contracts:
+                if str(summary_obj.get("contract_status") or "").strip().lower() == "blocked":
+                    blockers = summary_obj.get("blocking_errors") or []
+                    detail = "；".join(str(x) for x in blockers[:5]) or "contract_status=blocked"
+                    raise ValueError(
+                        f"拉卡拉抓取产物契约校验未通过（{src_name} blocked）：{detail}；"
+                        "请先修复后再导，或显式传入 --allow-blocked 排障"
+                    )
         manifest: ConnectorManifest | None = None
         for cand_base in (
             config_directory(),

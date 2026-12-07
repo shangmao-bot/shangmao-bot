@@ -21,6 +21,8 @@ from typing import Any
 
 import yaml
 
+from shangmao.paths import v2_strategy_cards_dir
+
 VALID_BUSINESS_GOALS: frozenset[str] = frozenset({"增量", "增利", "降本", "增效"})
 VALID_SIGNAL_CODES: frozenset[str] = frozenset(
     {
@@ -169,9 +171,7 @@ _RE_IMPERATIVE_COMMAND = re.compile(
     r"必须|务必|一律|严禁|不得|禁止|强制|应当|要求|切勿|只能|切记"
 )
 
-DEFAULT_CARDS_PATH: Path = (
-    Path(__file__).resolve().parents[3] / "configs_v2" / "strategy_cards" / "cards_v1.yaml"
-)
+DEFAULT_CARDS_PATH: Path = v2_strategy_cards_dir() / "cards_v1.yaml"
 
 
 class CardValidationError(ValueError):

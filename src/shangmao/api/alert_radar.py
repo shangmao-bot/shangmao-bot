@@ -53,7 +53,10 @@ from shangmao.diagnosis import (
 )
 from shangmao.diagnosis.flywheel_store import _clamp_decimal
 from shangmao.money import round_cents_decimal
-from shangmao.ontology.threshold_resolver import resolve_process_threshold
+from shangmao.ontology.threshold_resolver import (
+    batch_active_process_exceptions,
+    resolve_process_threshold,
+)
 from shangmao.telemetry.pilot_metrics import log_event
 
 AlertCategory = Literal[
@@ -922,11 +925,14 @@ def _detect_price_inversion_and_margin_bleed(
         pc = Decimal(str(r["prev_cost"] or 0))
         if cs <= 0 or ps_d <= 0:
             continue
-        cur_m = float((cs - cc) / cs * Decimal(100))
-        prev_m = float((ps_d - pc) / ps_d * Decimal(100))
-        drop_pp = prev_m - cur_m
-        erosion_c = round_cents_decimal(cs * Decimal(str(drop_pp / 100.0)))
-        if drop_pp < 5.0 or erosion_c < 50000:
+        cur_m_dec = (cs - cc) / cs * Decimal(100)
+        prev_m_dec = (ps_d - pc) / ps_d * Decimal(100)
+        drop_pp_dec = prev_m_dec - cur_m_dec
+        erosion_c = round_cents_decimal(cs * drop_pp_dec / Decimal(100))
+        cur_m = float(cur_m_dec)
+        prev_m = float(prev_m_dec)
+        drop_pp = float(drop_pp_dec)
+        if drop_pp_dec < Decimal("5.0") or erosion_c < 50000:
             continue
         margin_drop_cnt += 1
         pname = str(r["product_name"] or sku)
@@ -971,8 +977,9 @@ def _detect_expired_dead_stock(
     viewer: ViewerContext,
     *,
     can_scm_cost: bool,
+    as_of: date | None = None,
 ) -> list[dict[str, Any]]:
-    """引擎 4：账面已过期未核销死货隔离提醒（按仓库汇总，避免刷屏）。"""
+    """引擎 4：账面已过期未核销死货隔离提醒（兼容拉卡拉隔离批次与全 ERP 标准库存快照）。"""
     rows = session.execute(
         text(
             """
@@ -993,22 +1000,75 @@ def _detect_expired_dead_stock(
     ).scalars().all()
 
     by_wh: dict[str, dict[str, Any]] = {}
+    lakala_wh_skus: set[tuple[str, str]] = set()
     for pl in rows:
         if not isinstance(pl, dict):
             continue
         wh = str(pl.get("warehouse_name") or "默认仓")
+        sku_str = str(pl.get("sku") or "")
         b = by_wh.setdefault(
             wh,
             {"lots": 0, "skus": set(), "qty": Decimal(0), "val_cents": 0, "has_val": False},
         )
         b["lots"] += 1
-        b["skus"].add(str(pl.get("sku") or ""))
+        b["skus"].add(sku_str)
+        if sku_str:
+            lakala_wh_skus.add((wh, sku_str))
         b["qty"] += Decimal(str(pl.get("expired_qty") or "0"))
         if can_scm_cost and pl.get("expired_value_yuan") not in (None, ""):
             b["val_cents"] += round_cents_decimal(
                 Decimal(str(pl["expired_value_yuan"])) * Decimal(100)
             )
             b["has_val"] = True
+
+    # 补充标准库存快照的已过期批次（按 (仓, SKU) 细粒度去重，避免同仓新过期 SKU 漏报）
+    if as_of is not None:
+        cost_col = (
+            "p.unit_cost_cents" if can_scm_cost else "CAST(NULL AS BIGINT) AS unit_cost_cents"
+        )
+        std_expired = session.execute(
+            text(
+                f"""
+                WITH latest_snap AS (
+                    SELECT DISTINCT ON (s.warehouse_id, s.product_id)
+                           s.warehouse_id, s.product_id, s.expiry_date, s.on_hand
+                    FROM std_inventory_snapshots s
+                    WHERE s.tenant_id = :t
+                      AND s.snapshot_date <= CAST(:as_of AS date)
+                    ORDER BY s.warehouse_id, s.product_id,
+                             s.snapshot_date DESC, s.snapshot_id DESC
+                )
+                SELECT w.name AS warehouse_name,
+                       p.sku,
+                       l.on_hand,
+                       {cost_col}
+                FROM latest_snap l
+                JOIN std_products p ON p.product_id = l.product_id AND p.tenant_id = :t
+                JOIN std_warehouses w ON w.warehouse_id = l.warehouse_id AND w.tenant_id = :t
+                WHERE l.on_hand > 0
+                  AND l.expiry_date IS NOT NULL
+                  AND l.expiry_date < CAST(:as_of AS date)
+                  AND w.is_sellable
+                """
+            ),
+            {"t": viewer.tenant_id, "as_of": as_of.isoformat()},
+        ).all()
+        for wh_name, sku_val, on_hand_val, unit_cost_val in std_expired:
+            wh = str(wh_name or "默认仓")
+            sku_str = str(sku_val or "")
+            if (wh, sku_str) in lakala_wh_skus:
+                continue
+            b = by_wh.setdefault(
+                wh,
+                {"lots": 0, "skus": set(), "qty": Decimal(0), "val_cents": 0, "has_val": False},
+            )
+            b["lots"] += 1
+            b["skus"].add(sku_str)
+            qty_d = Decimal(str(on_hand_val or "0"))
+            b["qty"] += qty_d
+            if can_scm_cost and unit_cost_val is not None and int(unit_cost_val) > 0:
+                b["val_cents"] += round_cents_decimal(qty_d * Decimal(int(unit_cost_val)))
+                b["has_val"] = True
 
     alerts: list[dict[str, Any]] = []
     for wh, info in sorted(by_wh.items(), key=lambda kv: -kv[1]["val_cents"]):
@@ -1210,7 +1270,7 @@ def query_alert_radar(
 
         if _want("expired_dead_stock_writeoff"):
             dead_alerts = _detect_expired_dead_stock(
-                session, viewer, can_scm_cost=can_scm_cost
+                session, viewer, can_scm_cost=can_scm_cost, as_of=as_of
             )
             all_raw.extend(dead_alerts)
 
@@ -1231,31 +1291,33 @@ def query_alert_radar(
         "rep_performance_anomaly": "rep",
     }
 
+    exc_targets: list[tuple[str, str, str]] = []
     for item in all_raw:
-        # 经统一阈值解析器（内部调用受限 SECURITY DEFINER 布尔函数）检查老板特例白名单
         cat_key_item = str(item.get("category") or "")
         ent_key_item = str(item.get("entity_key") or "")
         scope_t = _CAT_TO_SCOPE_TYPE.get(cat_key_item)
         if scope_t and ent_key_item:
-            thr_res = resolve_process_threshold(
-                session,
-                viewer.tenant_id,
-                process_code=cat_key_item,
-                scope_type=scope_t,
-                scope_value=ent_key_item,
-                as_of_date=as_of,
-            )
-            if thr_res.exempted:
-                item["disposition"] = {
-                    "action": "process_exception_exempted",
-                    "assignee": "",
-                    "note": "已命中老板签认的合法流程特例白名单，自动豁免不打扰",
-                    "expires_at": None,
-                    "updated_by": "process_exception",
-                    "updated_at": as_of.isoformat(),
-                }
-                handled_alerts.append(item)
-                continue
+            exc_targets.append((cat_key_item, scope_t, ent_key_item))
+    exempted_set = batch_active_process_exceptions(
+        session, viewer.tenant_id, exc_targets, as_of_date=as_of
+    )
+
+    for item in all_raw:
+        # 经批量阈值解析器（单次 SQL 调受限 SECURITY DEFINER 函数）检查老板特例白名单
+        cat_key_item = str(item.get("category") or "")
+        ent_key_item = str(item.get("entity_key") or "")
+        scope_t = _CAT_TO_SCOPE_TYPE.get(cat_key_item)
+        if scope_t and ent_key_item and (cat_key_item, scope_t, ent_key_item) in exempted_set:
+            item["disposition"] = {
+                "action": "process_exception_exempted",
+                "assignee": "",
+                "note": "已命中老板签认的合法流程特例白名单，自动豁免不打扰",
+                "expires_at": None,
+                "updated_by": "process_exception",
+                "updated_at": as_of.isoformat(),
+            }
+            handled_alerts.append(item)
+            continue
 
         disp = dispositions.get(item["alert_key"])
         if disp:

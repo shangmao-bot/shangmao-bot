@@ -99,9 +99,10 @@ ALLOWED_SANDBOX_ROLES: frozenset[str] = frozenset({"boss", "finance"})
 
 
 def default_v2_spec_path(filename: str = "param_registry_v2.yaml") -> Path:
-    """定位仓库内置 `configs_v2/specs/<filename>`（只读）。"""
-    repo_root = Path(__file__).resolve().parents[3]
-    return repo_root / "configs_v2" / "specs" / filename
+    """定位内置 `configs_v2/specs/<filename>`（只读，兼容 wheel 与源码仓）。"""
+    from shangmao.paths import v2_specs_dir
+
+    return v2_specs_dir() / filename
 
 
 @dataclass(frozen=True)

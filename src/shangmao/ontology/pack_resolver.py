@@ -6,14 +6,16 @@ from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from shangmao.ingest.source_reader import Pack, load_mapping
 from shangmao.ontology.event_log import OntologyEvent, append_event, apply_event
 from shangmao.ontology.keys import pack_key, source_sku_key
+
+if TYPE_CHECKING:
+    from shangmao.ingest.source_reader import Pack
 
 
 class PackConflictError(ValueError):
@@ -223,6 +225,8 @@ def migrate_catalog_to_events(
     actor: str,
 ) -> dict[str, Any]:
     """将连接器 YAML 中的旧 catalog 一次性迁入 events.jsonl 并物化到 PG。"""
+    from shangmao.ingest.source_reader import load_mapping
+
     mapping = load_mapping(mapping_path)
     migrated_packs = 0
     migrated_maps = 0

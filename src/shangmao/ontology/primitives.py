@@ -324,6 +324,9 @@ def run_primitive(
                                      ELSE (CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
                                           * (l.trade_qty * l.trade_unit_price_cents
                                              - l.base_qty * l.unit_cost_cents) END) AS gp1,
+                               (CASE WHEN l.unit_cost_cents IS NULL THEN 0
+                                     ELSE (CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
+                                          * l.trade_qty * l.trade_unit_price_cents END) AS cov_rev,
                                (CASE WHEN l.unit_cost_cents IS NULL THEN 1 ELSE 0 END) AS miss_cnt,
                                (CASE WHEN l.unit_cost_cents IS NULL THEN
                                      (CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
@@ -343,6 +346,9 @@ def run_primitive(
                            COALESCE(SUM(CASE WHEN f.miss_cnt = 0 THEN 1 ELSE 0 END), 0)
                              AS covered_cost_rows,
                            COALESCE(SUM(f.miss_cnt), 0) AS missing_cost_rows,
+                           CAST(
+                               COALESCE(SUM(f.cov_rev), 0) AS BIGINT
+                           ) AS covered_cost_revenue_cents,
                            CAST(
                                COALESCE(SUM(f.miss_rev), 0) AS BIGINT
                            ) AS missing_cost_revenue_cents
@@ -375,6 +381,7 @@ def run_primitive(
             cov_r = int(r["covered_cost_rows"] or 0)
             miss_r = int(r["missing_cost_rows"] or 0)
             miss_rev_r = int(r["missing_cost_revenue_cents"] or 0)
+            cov_rev_r = int(r["covered_cost_revenue_cents"] or 0)
             gp1_tot += gp1_v
             cov_rows_tot += cov_r
             miss_rows_tot += miss_r
@@ -390,6 +397,7 @@ def run_primitive(
                     "row_count": int(r["row_count"]),
                     "value": row_gp1,
                     "covered_cost_rows": cov_r,
+                    "covered_cost_revenue_cents": cov_rev_r,
                     "missing_cost_rows": miss_r,
                     "missing_cost_revenue_cents": miss_rev_r,
                 }
@@ -513,6 +521,7 @@ def run_primitive(
                         FROM std_returns r
                         JOIN std_return_lines l ON l.return_id = r.return_id
                         WHERE r.tenant_id = :t
+                          AND r.return_status = 'confirmed'
                           AND (CAST(:ps AS date) IS NULL OR r.business_date >= CAST(:ps AS date))
                           AND (CAST(:pe AS date) IS NULL OR r.business_date < CAST(:pe AS date))
                     )
@@ -781,6 +790,7 @@ def run_primitive(
                             FROM std_returns r
                             JOIN std_return_lines l ON l.return_id = r.return_id
                             WHERE r.tenant_id = :t
+                              AND r.return_status = 'confirmed'
                               AND (CAST(:ps AS date) IS NULL
                                    OR r.business_date >= CAST(:ps AS date))
                               AND (CAST(:pe AS date) IS NULL

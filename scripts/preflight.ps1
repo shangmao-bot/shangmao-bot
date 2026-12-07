@@ -39,7 +39,7 @@ function Find-FreePort([int]$startPort) {
 function Test-UrlReachable([string]$url) {
     try {
         $resp = Invoke-WebRequest -Uri $url -Method Head -TimeoutSec 5 -UseBasicParsing
-        return ($resp.StatusCode -ge 200 -and $resp.StatusCode -lt 500)
+        return ($resp.StatusCode -ge 200 -and $resp.StatusCode -lt 400)
     } catch {
         return $false
     }
@@ -93,7 +93,8 @@ try {
 $netGithub = Test-UrlReachable "https://github.com"
 $netPypi = Test-UrlReachable "https://pypi.org/simple/"
 $netTuna = Test-UrlReachable "https://pypi.tuna.tsinghua.edu.cn/simple/"
-$netAliyunMaven = Test-UrlReachable "https://maven.aliyun.com/repository/public/"
+# 阿里云 Maven 根目录 /repository/public/ 禁用目录浏览固定返回 404，必须探测具体元数据文件
+$netAliyunMaven = Test-UrlReachable "https://maven.aliyun.com/repository/public/io/zonky/test/postgres/embedded-postgres-binaries-windows-amd64/maven-metadata.xml"
 
 $result = [ordered]@{
     schema_version = "1.1"
@@ -128,7 +129,7 @@ $result = [ordered]@{
     }
     env_hygiene = [ordered]@{
         pythonpath_or_pythonhome_set = $hasPyPath
-        advice = "若为 true，请在执行 uv run 前先清理 `$env:PYTHONPATH 与 `$env:PYTHONHOME"
+        advice = "若为 true，请在每次执行 uv sync / uv run 命令前先清理 `$env:PYTHONPATH 与 `$env:PYTHONHOME"
     }
     network = [ordered]@{
         github_reachable = $netGithub

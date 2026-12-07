@@ -1555,18 +1555,25 @@ def _map_to_std(
         ).scalar()
         _record_non_reconciled("products", bool(was_inserted_p))
     for r in pkg.tables.get("warehouses", []):
+        wt = str(r["warehouse_type"])
+        is_sell = False if wt in ("damaged", "virtual") else bool(r.get("is_sellable", True))
         res_w = session.execute(
             text(
                 "INSERT INTO std_warehouses"
                 " (tenant_id, source_system, name, warehouse_type, is_sellable)"
-                " VALUES (:t, :src, :n, :wt, :s) ON CONFLICT (tenant_id, name) DO NOTHING"
+                " VALUES (:t, :src, :n, :wt, :s)"
+                " ON CONFLICT (tenant_id, name) DO UPDATE"
+                " SET warehouse_type = EXCLUDED.warehouse_type,"
+                "     is_sellable = EXCLUDED.is_sellable"
+                " WHERE std_warehouses.warehouse_type = 'main'"
+                "   AND EXCLUDED.warehouse_type IN ('damaged', 'virtual')"
             ),
             {
                 "t": t,
                 "src": src,
                 "n": r["name"],
-                "wt": r["warehouse_type"],
-                "s": bool(r.get("is_sellable", True)),
+                "wt": wt,
+                "s": is_sell,
             },
         )
         _record_non_reconciled("warehouses", int(getattr(res_w, "rowcount", 0) or 0) > 0)

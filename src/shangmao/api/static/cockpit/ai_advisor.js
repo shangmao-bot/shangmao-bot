@@ -16,6 +16,9 @@
     llm_verified: { text: "账本直查 · 已复核", cls: "zk-eng-ai" },
     permission_denied: { text: "权限隔离拦截", cls: "zk-eng-deny" },
     offline_demo: { text: "离线演示引擎", cls: "zk-eng-demo" },
+    cloud_expert_pending: { text: "云端专家研判中…", cls: "zk-eng-cloud" },
+    cloud_expert_verified: { text: "新经销专家智囊", cls: "zk-eng-cloud" },
+    byok_verified: { text: "自有大模型", cls: "zk-eng-byok" },
   };
 
   function el(tag, cls, text) {
@@ -127,6 +130,11 @@
     let rolePillEl = null;
     let modePillEl = null;
     let lensBarEl = null;
+    let cloudBarEl = null;
+    let cloudModalEl = null;
+    let cloudStatus = null;
+    let selectedChannel = "auto";
+    let activePollSeq = 0;
     let inputEl = null;
     let sendBtnEl = null;
 
@@ -805,9 +813,463 @@
         bubble.appendChild(el("div", "zk-b-disc", data.disclosure));
       }
 
+      // Cloud exhausted / activation CTA (pure DOM)
+      if (data.cloud_cta && data.cloud_cta.kind) {
+        const ctaBox = el("div", "zk-cloud-cta");
+        ctaBox.appendChild(
+          el("div", "zk-cloud-cta-msg", data.cloud_cta.message || "开通或充值专家智囊团以获得行业深度诊断"),
+        );
+        const ctaBtns = el("div", "zk-cloud-cta-btns");
+        if (data.cloud_cta.kind === "credits_exhausted") {
+          const topupBtn = el("button", "zk-cloud-cta-btn is-primary", "输入充值码继续使用专家智囊");
+          topupBtn.type = "button";
+          topupBtn.addEventListener("click", () => openCloudModal("cloud"));
+          const byokBtn = el("button", "zk-cloud-cta-btn", "免费接入自己的大模型");
+          byokBtn.type = "button";
+          byokBtn.addEventListener("click", () => openCloudModal("byok"));
+          ctaBtns.appendChild(topupBtn);
+          ctaBtns.appendChild(byokBtn);
+        } else {
+          const openBtn = el("button", "zk-cloud-cta-btn is-primary", "查看专家智囊团设置");
+          openBtn.type = "button";
+          openBtn.addEventListener("click", () => openCloudModal("cloud"));
+          ctaBtns.appendChild(openBtn);
+        }
+        ctaBox.appendChild(ctaBtns);
+        bubble.appendChild(ctaBox);
+      }
+
       row.appendChild(bubble);
       msgListEl.appendChild(row);
       scrollRowIntoView(row);
+      return row;
+    }
+
+    function renderCloudBar() {
+      if (!cloudBarEl) return;
+      cloudBarEl.replaceChildren();
+      if (isDemoMode() || isOfflineStandalone() || !cloudStatus) {
+        cloudBarEl.classList.add("hidden");
+        return;
+      }
+      cloudBarEl.classList.remove("hidden");
+
+      if (!cloudStatus.activated) {
+        const promo = cloudStatus.promo || {};
+        const banner = el("div", "zk-cloud-promo");
+        const txt = el("div", "zk-cloud-promo-txt");
+        txt.appendChild(
+          el("div", "zk-cloud-promo-title", promo.promo_headline || "加微信免费领 2,000 积分 · 开通专家智囊团"),
+        );
+        txt.appendChild(
+          el("div", "zk-cloud-promo-sub", "含新经销行业知识库 + 专家智囊深度诊断，用完可充值或接入自有模型"),
+        );
+        banner.appendChild(txt);
+        const ops = el("div", "zk-cloud-promo-ops");
+        const actBtn = el("button", "zk-cloud-btn is-primary", "领码激活");
+        actBtn.id = "zk-cloud-activate-open";
+        actBtn.type = "button";
+        actBtn.addEventListener("click", () => openCloudModal("cloud"));
+        ops.appendChild(actBtn);
+        const byokBtn = el("button", "zk-cloud-btn", "自有模型");
+        byokBtn.type = "button";
+        byokBtn.addEventListener("click", () => openCloudModal("byok"));
+        ops.appendChild(byokBtn);
+        banner.appendChild(ops);
+        cloudBarEl.appendChild(banner);
+        return;
+      }
+
+      const bar = el("div", "zk-cloud-active-bar");
+      const bal = cloudStatus.wallet && typeof cloudStatus.wallet.balance_credits === "number"
+        ? cloudStatus.wallet.balance_credits
+        : null;
+      const balBtn = el(
+        "button",
+        `zk-cloud-bal${bal !== null && bal < 20 ? " is-low" : ""}`,
+        bal !== null ? `专家积分 ${bal}` : "专家智囊已激活",
+      );
+      balBtn.id = "zk-cloud-balance-btn";
+      balBtn.type = "button";
+      balBtn.title = "点击充值积分、切换自有大模型或调整隐私授权";
+      balBtn.addEventListener("click", () => openCloudModal("cloud"));
+      bar.appendChild(balBtn);
+
+      const modes = [
+        { id: "cloud_expert", label: "专家深度(50分)" },
+        { id: "cloud_standard", label: "日常(20分)" },
+        { id: "local", label: "本机直查(0分)" },
+      ];
+      if (cloudStatus.byok_enabled) {
+        modes.push({ id: "byok", label: "自有模型(0分)" });
+      }
+      if (selectedChannel === "auto") {
+        selectedChannel = cloudStatus.cloud_enabled ? "cloud_expert" : (cloudStatus.byok_enabled ? "byok" : "local");
+      }
+      const modeGroup = el("div", "zk-cloud-modes");
+      modes.forEach((m) => {
+        const b = el("button", `zk-cloud-mode-btn${selectedChannel === m.id ? " is-active" : ""}`, m.label);
+        b.type = "button";
+        b.addEventListener("click", () => {
+          selectedChannel = m.id;
+          renderCloudBar();
+        });
+        modeGroup.appendChild(b);
+      });
+      bar.appendChild(modeGroup);
+      cloudBarEl.appendChild(bar);
+    }
+
+    async function refreshCloudStatus() {
+      if (isDemoMode() || isOfflineStandalone()) {
+        cloudStatus = null;
+        renderCloudBar();
+        return;
+      }
+      const api = getApi();
+      if (!api || typeof api.get !== "function") return;
+      try {
+        cloudStatus = await api.get("/api/workbench/advisor/cloud/status");
+        renderCloudBar();
+      } catch (_e) {
+        cloudStatus = null;
+        renderCloudBar();
+      }
+    }
+
+    function closeCloudModal() {
+      if (cloudModalEl && cloudModalEl.parentNode) {
+        cloudModalEl.parentNode.removeChild(cloudModalEl);
+      }
+      cloudModalEl = null;
+    }
+
+    function openCloudModal(initialTab) {
+      closeCloudModal();
+      const api = getApi();
+      const status = cloudStatus || {};
+      const promo = status.promo || {};
+      let activeTab = initialTab === "byok" ? "byok" : "cloud";
+
+      const overlay = el("div", "zk-cmodal-overlay");
+      overlay.id = "zk-cloud-modal";
+      const box = el("div", "zk-cmodal-box");
+
+      const mHead = el("div", "zk-cmodal-head");
+      mHead.appendChild(el("h4", "zk-cmodal-title", "啄客AI 专家智囊团与大模型设置"));
+      const mClose = el("button", "zk-head-x", "×");
+      mClose.type = "button";
+      mClose.addEventListener("click", closeCloudModal);
+      mHead.appendChild(mClose);
+      box.appendChild(mHead);
+
+      const tabs = el("div", "zk-cmodal-tabs");
+      const tabCloud = el("button", "zk-cmodal-tab", status.activated ? "积分充值与授权" : "领码激活（送2000分）");
+      tabCloud.type = "button";
+      const tabByok = el("button", "zk-cmodal-tab", "接入自有大模型（0积分）");
+      tabByok.type = "button";
+      tabs.appendChild(tabCloud);
+      tabs.appendChild(tabByok);
+      box.appendChild(tabs);
+
+      const bodyHost = el("div", "zk-cmodal-body");
+      box.appendChild(bodyHost);
+      const feedbackEl = el("div", "zk-cmodal-msg hidden");
+      box.appendChild(feedbackEl);
+
+      function showFeedback(msg, isErr) {
+        feedbackEl.textContent = msg;
+        feedbackEl.classList.remove("hidden", "is-err", "is-ok");
+        feedbackEl.classList.add(isErr ? "is-err" : "is-ok");
+      }
+
+      function renderBody() {
+        tabCloud.classList.toggle("is-active", activeTab === "cloud");
+        tabByok.classList.toggle("is-active", activeTab === "byok");
+        feedbackEl.classList.add("hidden");
+        bodyHost.replaceChildren();
+
+        if (activeTab === "cloud") {
+          if (!status.activated) {
+            bodyHost.appendChild(
+              el("p", "zk-cmodal-p", promo.promo_subtext || "加新经销官方微信领取专属激活码，即赠 2,000 积分体验新经销行业知识库与专家智囊深度诊断。"),
+            );
+            if (promo.wechat_qr_data_uri) {
+              const qrWrap = el("div", "zk-cmodal-qr");
+              const qrImg = document.createElement("img");
+              qrImg.src = promo.wechat_qr_data_uri;
+              qrImg.alt = "新经销官方微信二维码";
+              qrImg.width = 148;
+              qrImg.height = 148;
+              qrWrap.appendChild(qrImg);
+              qrWrap.appendChild(el("div", "zk-cmodal-qr-lbl", `${promo.wechat_display_name || "新经销官方顾问"} · 微信扫码领激活码`));
+              bodyHost.appendChild(qrWrap);
+            }
+            const codeInp = document.createElement("input");
+            codeInp.className = "zk-fb-input";
+            codeInp.type = "text";
+            codeInp.placeholder = "请输入激活码（如 XJX-ZK-XXXX-XXXX-XXXX-XXXX）";
+            bodyHost.appendChild(codeInp);
+
+            const urlInp = document.createElement("input");
+            urlInp.className = "zk-fb-input";
+            urlInp.type = "url";
+            urlInp.value = status.cloud_base_url || "";
+            urlInp.placeholder = "云端服务地址（安装包已内置时可留空）";
+            if (!status.cloud_base_url) {
+              bodyHost.appendChild(urlInp);
+            }
+
+            const consentLbl = el("label", "zk-cmodal-check");
+            const consentCb = document.createElement("input");
+            consentCb.type = "checkbox";
+            consentLbl.appendChild(consentCb);
+            consentLbl.appendChild(
+              el("span", "", "我已知晓：仅向云端发送脱敏后的经营趋势比例信号，绝不上传客户真名与原单金额。"),
+            );
+            bodyHost.appendChild(consentLbl);
+
+            const actBtn = el("button", "zk-cloud-cta-btn is-primary", "立即激活并领取 2,000 积分");
+            actBtn.type = "button";
+            actBtn.addEventListener("click", async () => {
+              if (!api) return;
+              actBtn.disabled = true;
+              try {
+                const res = await api.post("/api/workbench/advisor/cloud/activate", {
+                  activation_code: codeInp.value.trim(),
+                  cloud_base_url: urlInp.value.trim(),
+                  consent_accepted: Boolean(consentCb.checked),
+                });
+                showFeedback(`激活成功！当前可用积分：${res.balance_credits} 分`, false);
+                await refreshCloudStatus();
+                setTimeout(closeCloudModal, 900);
+              } catch (e) {
+                showFeedback(e && e.message ? e.message : "激活失败，请核对激活码", true);
+              } finally {
+                actBtn.disabled = false;
+              }
+            });
+            bodyHost.appendChild(actBtn);
+          } else {
+            const bal = status.wallet && typeof status.wallet.balance_credits === "number"
+              ? status.wallet.balance_credits
+              : "--";
+            bodyHost.appendChild(
+              el("p", "zk-cmodal-p", `当前专家智囊团余额：${bal} 积分（日常分析 20 分/次 · 专家智囊深度诊断 50 分/次）。`),
+            );
+            const topInp = document.createElement("input");
+            topInp.className = "zk-fb-input";
+            topInp.type = "text";
+            topInp.placeholder = "输入新经销积分充值码（如 XJX-TP-...）";
+            bodyHost.appendChild(topInp);
+
+            const redBtn = el("button", "zk-cloud-cta-btn is-primary", "兑换充值码");
+            redBtn.type = "button";
+            redBtn.addEventListener("click", async () => {
+              if (!api) return;
+              redBtn.disabled = true;
+              try {
+                const res = await api.post("/api/workbench/advisor/cloud/redeem", {
+                  topup_code: topInp.value.trim(),
+                });
+                showFeedback(`充值成功 +${res.credits_added} 分！当前余额：${res.balance_credits} 分`, false);
+                topInp.value = "";
+                await refreshCloudStatus();
+              } catch (e) {
+                showFeedback(e && e.message ? e.message : "充值失败", true);
+              } finally {
+                redBtn.disabled = false;
+              }
+            });
+            bodyHost.appendChild(redBtn);
+
+            if (status.can_manage) {
+              const waivLbl = el("label", "zk-cmodal-check");
+              const waivCb = document.createElement("input");
+              waivCb.type = "checkbox";
+              waivCb.checked = Boolean(status.cloud_sensitive_signal_waiver);
+              waivLbl.appendChild(waivCb);
+              waivLbl.appendChild(
+                el("span", "", "允许毛利/效期/成本类提问也发送脱敏比例信号给云端专家分析（默认仅本机直查）"),
+              );
+              waivCb.addEventListener("change", async () => {
+                if (!api) return;
+                try {
+                  await api.post("/api/workbench/advisor/cloud/settings", {
+                    cloud_sensitive_signal_waiver: Boolean(waivCb.checked),
+                  });
+                  showFeedback("隐私授权设置已保存", false);
+                  await refreshCloudStatus();
+                } catch (e) {
+                  showFeedback(e && e.message ? e.message : "保存失败", true);
+                }
+              });
+              bodyHost.appendChild(waivLbl);
+            }
+          }
+        } else {
+          bodyHost.appendChild(
+            el(
+              "p",
+              "zk-cmodal-p",
+              "接入您自己的大模型完全免费（0 积分），仅用于分析您自己的账本趋势，不包含新经销行业知识库、专家智囊库与闭源诊断技能。",
+            ),
+          );
+          const providers = status.byok_providers || {};
+          const provSel = document.createElement("select");
+          provSel.className = "zk-fb-input";
+          Object.keys(providers).forEach((k) => {
+            const opt = document.createElement("option");
+            opt.value = k;
+            opt.textContent = providers[k].label || k;
+            if (k === (status.byok_provider || "deepseek")) opt.selected = true;
+            provSel.appendChild(opt);
+          });
+          bodyHost.appendChild(provSel);
+
+          const bUrl = document.createElement("input");
+          bUrl.className = "zk-fb-input";
+          bUrl.type = "url";
+          bUrl.value = status.byok_base_url || (providers[provSel.value] ? providers[provSel.value].base_url : "");
+          bUrl.placeholder = "接口地址（必须 https://，或本机 Ollama http://127.0.0.1:11434）";
+          bodyHost.appendChild(bUrl);
+
+          const bModel = document.createElement("input");
+          bModel.className = "zk-fb-input";
+          bModel.type = "text";
+          bModel.value = status.byok_model || (providers[provSel.value] ? providers[provSel.value].default_model : "");
+          bModel.placeholder = "模型名称（如 deepseek-chat / qwen-plus）";
+          bodyHost.appendChild(bModel);
+
+          const bKey = document.createElement("input");
+          bKey.className = "zk-fb-input";
+          bKey.type = "password";
+          bKey.placeholder = status.byok_has_api_key ? "已保存密钥（留空保持不变）" : "输入您的 API Key（仅加密落盘本机 0600 文件）";
+          bodyHost.appendChild(bKey);
+
+          const ollLbl = el("label", "zk-cmodal-check");
+          const ollCb = document.createElement("input");
+          ollCb.type = "checkbox";
+          ollCb.checked = Boolean(status.byok_allow_local_ollama);
+          ollLbl.appendChild(ollCb);
+          ollLbl.appendChild(el("span", "", "显式授权连接本机 Ollama（127.0.0.1:11434）"));
+          bodyHost.appendChild(ollLbl);
+
+          provSel.addEventListener("change", () => {
+            const p = providers[provSel.value];
+            if (p) {
+              bUrl.value = p.base_url || "";
+              bModel.value = p.default_model || "";
+              ollCb.checked = provSel.value === "ollama_local";
+            }
+          });
+
+          const btnRow = el("div", "zk-cloud-cta-btns");
+          const testBtn = el("button", "zk-cloud-cta-btn", "测试连接");
+          testBtn.type = "button";
+          testBtn.addEventListener("click", async () => {
+            if (!api) return;
+            testBtn.disabled = true;
+            try {
+              const r = await api.post("/api/workbench/advisor/cloud/byok-test", {
+                provider: provSel.value,
+                base_url: bUrl.value.trim(),
+                model: bModel.value.trim(),
+                api_key: bKey.value.trim() || null,
+                allow_local_ollama: Boolean(ollCb.checked),
+              });
+              showFeedback(r.message || (r.ok ? "连接正常" : "连接失败"), !r.ok);
+            } catch (e) {
+              showFeedback(e && e.message ? e.message : "测试失败", true);
+            } finally {
+              testBtn.disabled = false;
+            }
+          });
+          const saveBtn = el("button", "zk-cloud-cta-btn is-primary", "保存并启用自有模型");
+          saveBtn.type = "button";
+          saveBtn.addEventListener("click", async () => {
+            if (!api) return;
+            saveBtn.disabled = true;
+            try {
+              await api.post("/api/workbench/advisor/cloud/byok", {
+                enabled: true,
+                provider: provSel.value,
+                base_url: bUrl.value.trim(),
+                model: bModel.value.trim(),
+                api_key: bKey.value.trim() ? bKey.value.trim() : null,
+                allow_local_ollama: Boolean(ollCb.checked),
+              });
+              selectedChannel = "byok";
+              showFeedback("自有大模型已保存并启用（0 积分）", false);
+              await refreshCloudStatus();
+            } catch (e) {
+              showFeedback(e && e.message ? e.message : "保存失败", true);
+            } finally {
+              saveBtn.disabled = false;
+            }
+          });
+          btnRow.appendChild(testBtn);
+          btnRow.appendChild(saveBtn);
+          bodyHost.appendChild(btnRow);
+        }
+      }
+
+      tabCloud.addEventListener("click", () => {
+        activeTab = "cloud";
+        renderBody();
+      });
+      tabByok.addEventListener("click", () => {
+        activeTab = "byok";
+        renderBody();
+      });
+      overlay.addEventListener("click", (ev) => {
+        if (ev.target === overlay) closeCloudModal();
+      });
+
+      renderBody();
+      overlay.appendChild(box);
+      document.body.appendChild(overlay);
+      cloudModalEl = overlay;
+    }
+
+    async function pollCloudAdvisorResult(jobToken, pendingRow, initialDelayMs) {
+      const mySeq = ++activePollSeq;
+      const api = getApi();
+      if (!api || typeof api.get !== "function") return;
+      let delay = Math.max(800, Number(initialDelayMs) || 1500);
+      for (let attempt = 0; attempt < 45; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        if (mySeq !== activePollSeq || !isOpen) return;
+        try {
+          const poll = await api.get(`/api/workbench/advisor/cloud/jobs/${encodeURIComponent(jobToken)}`);
+          if (mySeq !== activePollSeq) return;
+          if (poll.status === "running") {
+            delay = Math.max(1000, Number(poll.poll_after_ms) || 1500);
+            continue;
+          }
+          if (poll.status === "ready" && poll.response) {
+            if (pendingRow && pendingRow.parentNode) pendingRow.parentNode.removeChild(pendingRow);
+            appendBotResponseBubble(poll.response);
+            if (cloudStatus && cloudStatus.wallet && typeof poll.balance_credits === "number") {
+              cloudStatus.wallet.balance_credits = poll.balance_credits;
+              renderCloudBar();
+            }
+            return;
+          }
+          if (poll.status === "failed" && poll.response) {
+            if (pendingRow && pendingRow.parentNode) pendingRow.parentNode.removeChild(pendingRow);
+            appendBotResponseBubble(poll.response);
+            return;
+          }
+          appendErrorBubble(poll.message || "云端分析已超时，请重试");
+          return;
+        } catch (_err) {
+          if (attempt >= 3) {
+            appendErrorBubble("云端结果取回中断，已保留您的本机确定性账本结论");
+            return;
+          }
+        }
+      }
     }
 
     function appendErrorBubble(msg) {
@@ -848,6 +1310,7 @@
         const payload = {
           message: text,
           allow_llm_polish: true,
+          advisor_channel: selectedChannel || "auto",
         };
         if (explicitIntent) payload.intent = explicitIntent;
         const lensRole = getActiveLensRole();
@@ -868,7 +1331,10 @@
         const qs = buildQueryString(filters);
         const res = await api.post(`/api/workbench/advisor/chat${qs}`, payload);
         if (typingNode && typingNode.parentNode) typingNode.parentNode.removeChild(typingNode);
-        appendBotResponseBubble(res);
+        const addedRow = appendBotResponseBubble(res);
+        if (res && res.engine_mode === "cloud_expert_pending" && res.cloud_job_token) {
+          pollCloudAdvisorResult(res.cloud_job_token, addedRow, res.cloud_poll_after_ms);
+        }
       } catch (err) {
         if (typingNode && typingNode.parentNode) typingNode.parentNode.removeChild(typingNode);
         appendErrorBubble(err && err.message ? err.message : String(err));
@@ -982,6 +1448,11 @@
       lensBarEl.id = "zk-advisor-lens-bar";
       panel.appendChild(lensBarEl);
 
+      // Cloud expert advisor / credits / WeChat activation bar
+      cloudBarEl = el("div", "zk-cloud-bar hidden");
+      cloudBarEl.id = "zk-advisor-cloud-bar";
+      panel.appendChild(cloudBarEl);
+
       // Messages scroll list
       msgListEl = el("div", "zk-advisor-msgs");
       msgListEl.id = "zk-advisor-msgs";
@@ -1061,6 +1532,7 @@
       ensureMounted();
       isOpen = true;
       updateHeaderBadges();
+      refreshCloudStatus();
       if (wrapEl) {
         wrapEl.classList.remove("hidden");
         wrapEl.setAttribute("aria-hidden", "false");

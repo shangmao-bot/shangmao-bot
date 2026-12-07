@@ -104,7 +104,9 @@ class HydratedRoleKnowledge:
 
 
 def _insight_cards_dir() -> Path:
-    return Path(__file__).resolve().parents[3] / "configs_v2" / "insight_cards"
+    from shangmao.paths import v2_insight_cards_dir
+
+    return v2_insight_cards_dir()
 
 
 @lru_cache(maxsize=8)

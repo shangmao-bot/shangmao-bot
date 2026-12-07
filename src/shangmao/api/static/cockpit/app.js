@@ -4329,6 +4329,7 @@
           return;
         }
         if (state.activeTab === "overview" && state.lastTabPayload && state.lastTabPayload.tab === "overview") {
+          if (C && typeof C.disposeAll === "function") C.disposeAll();
           $("ck-main").innerHTML = renderOverview(state.lastTabPayload.env);
           mountOverviewCharts(state.lastTabPayload.env);
         } else if (state.activeTab === "alerts") {

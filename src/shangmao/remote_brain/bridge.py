@@ -816,25 +816,26 @@ def invoke_churn_diagnosis(
 
     anon = SessionAnonMap()
     anon_sid = anon.register_store(customer_id, store_name)
-    req_payload = {
+    churn_ctx: dict[str, Any] = {
+        "anon_store_id": anon_sid,
+        "median_cycle_days": min(365, max(1, med_cycle)),
+        "days_since_last": min(1095, max(0, days_since)),
+        "order_count_history": min(10000, order_cnt),
+        "active_other_skus_30d": 0,
+        "ar_overdue_bucket": ar_bucket,
+        "credit_hold_flag": False,
+        "recent_return_rate_band": ret_band,
+        "return_spike_flag": ret_cnt >= 2,
+        "price_change_band": "stable",
+        "is_chain_hq_billed": is_hq_billed,
+        "seasonal_tag": "normal",
+    }
+    req_payload: dict[str, Any] = {
         "contract_version": "1.0",
         "skill_id": "churn_4ledger_attribution",
         "caller_role": caller_role,
         "as_of_date": as_of.isoformat(),
-        "entity_context": {
-            "anon_store_id": anon_sid,
-            "median_cycle_days": min(365, max(1, med_cycle)),
-            "days_since_last": min(1095, max(0, days_since)),
-            "order_count_history": min(10000, order_cnt),
-            "active_other_skus_30d": 0,
-            "ar_overdue_bucket": ar_bucket,
-            "credit_hold_flag": False,
-            "recent_return_rate_band": ret_band,
-            "return_spike_flag": ret_cnt >= 2,
-            "price_change_band": "stable",
-            "is_chain_hq_billed": is_hq_billed,
-            "seasonal_tag": "normal",
-        },
+        "entity_context": churn_ctx,
         "tenant_confirmed_params": {
             "cross_month_settlement": False,
             "peak_season_active": False,
@@ -843,7 +844,7 @@ def invoke_churn_diagnosis(
         },
     }
     raw_resp = client.diagnose_expert(req_payload, anon_map=anon)
-    rendered = verify_and_render_diagnosis_response(raw_resp)
+    rendered = verify_and_render_diagnosis_response(raw_resp, local_evidence=churn_ctx)
     return {
         "mode": "cloud",
         "customer_id": customer_id,
@@ -912,24 +913,25 @@ def invoke_bleed_stop_diagnosis(
         miss_band = "high_gt_30pct"
 
     anon = SessionAnonMap()
-    req_payload = {
+    bleed_ctx: dict[str, Any] = {
+        "anon_scope_id": "SC_TENANT",
+        "inversion_tier_counts": {"L1": 0, "L2": 0, "L3": 0},
+        "negative_margin_sku_count": 0,
+        "safety_floor_codes": [],
+        "margin_band": "unknown" if miss_band == "all_missing" else "normal",
+        "margin_trend_band": "unknown" if miss_band == "all_missing" else "stable",
+        "ar_overdue_bucket": "none",
+        "unallocated_receipt_flag": False,
+        "unclaimed_promo_expiring_count": 0,
+        "expiry_risk_sku_count": 0,
+        "missing_cost_ratio_band": miss_band,
+    }
+    req_payload: dict[str, Any] = {
         "contract_version": "1.0",
         "skill_id": "margin_and_cash_bleed_stop",
         "caller_role": caller_role,
         "as_of_date": as_of.isoformat(),
-        "entity_context": {
-            "anon_scope_id": "SC_TENANT",
-            "inversion_tier_counts": {"L1": 0, "L2": 0, "L3": 0},
-            "negative_margin_sku_count": 0,
-            "safety_floor_codes": [],
-            "margin_band": "unknown" if miss_band == "all_missing" else "normal",
-            "margin_trend_band": "unknown" if miss_band == "all_missing" else "stable",
-            "ar_overdue_bucket": "none",
-            "unallocated_receipt_flag": False,
-            "unclaimed_promo_expiring_count": 0,
-            "expiry_risk_sku_count": 0,
-            "missing_cost_ratio_band": miss_band,
-        },
+        "entity_context": bleed_ctx,
         "tenant_confirmed_params": {
             "cross_month_settlement": False,
             "peak_season_active": False,
@@ -938,5 +940,12 @@ def invoke_bleed_stop_diagnosis(
         },
     }
     raw_resp = client.diagnose_expert(req_payload, anon_map=anon)
-    rendered = verify_and_render_diagnosis_response(raw_resp)
+    bleed_evidence: dict[str, Any] = {
+        **bleed_ctx,
+        "l1_count": 0,
+        "l2_count": 0,
+        "l3_count": 0,
+        "safety_floor_count": 0,
+    }
+    rendered = verify_and_render_diagnosis_response(raw_resp, local_evidence=bleed_evidence)
     return {"mode": "cloud", **rendered}

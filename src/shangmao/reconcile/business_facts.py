@@ -176,6 +176,7 @@ def return_receipt_summary(
          AND mv.source_doc_no = r.doc_no
          AND mv.sku = p.sku
         WHERE (:sku = '' OR p.sku = :sku)
+          AND r.return_status = 'confirmed'
           {where_period}
         ORDER BY r.business_date, r.doc_no, l.line_id
     """),

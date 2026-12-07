@@ -1,6 +1,6 @@
 [project]
 name = "shangmao-bot"
-version = "1.6.4"
+version = "1.6.5"
 license = "AGPL-3.0-only"
 license-files = ["LICENSE"]
 description = "啄客AI（新经销旗下AI产品）：经销商生意洞察管家，面向快消经销商的开源本地化经营预警雷达与业财决策工作台"
@@ -44,6 +44,9 @@ packages = ["src/shangmao"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "configs" = "shangmao/templates"
+"configs_v2" = "shangmao/configs_v2"
+"migrations" = "shangmao/migrations"
+"alembic.ini" = "shangmao/alembic.ini"
 "fetchers" = "shangmao/fetchers"
 
 [tool.ruff]

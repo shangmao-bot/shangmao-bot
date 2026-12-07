@@ -293,6 +293,7 @@ def test_login_grab_jwt_manual_prefers_browser_and_falls_back_once(
         calls.append("native")
         return {"ok": True, "authorization": "tok", "cid": "90001"}
 
+    monkeypatch.setattr(login_mod, "_prefer_native_webview", lambda *_a, **_kw: True)
     monkeypatch.setattr(login_mod, "_login_via_dedicated_browser", _fake_browser)
     monkeypatch.setattr(login_mod, "_login_via_native_webview", _fake_webview)
 

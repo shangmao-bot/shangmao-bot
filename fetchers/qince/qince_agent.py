@@ -127,6 +127,7 @@ def credentials() -> tuple[str, str, str]:
     missing = [name for name, value in (("tenant", tenant), ("username", username), ("password", password)) if not value]
     if missing:
         raise AgentError(f"勤策凭据缺失: {', '.join(missing)}；请先运行 configure-keychain")
+    assert tenant is not None and username is not None and password is not None
     return tenant, username, password
 
 
@@ -844,8 +845,8 @@ def apply_filters(frame, filters: dict[str, str]) -> None:
         option = frame.get_by_text(value, exact=True)
         try:
             option.first.wait_for(state="visible", timeout=5_000)
-        except Exception:
-            raise AgentError(f"筛选字段 {name} 中未找到选项: {value}")
+        except Exception as exc:
+            raise AgentError(f"筛选字段 {name} 中未找到选项: {value}") from exc
         option.first.click()
         frame.locator("body").press("Escape")
     confirm = frame.get_by_role("button", name="确定", exact=True)

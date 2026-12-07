@@ -15,17 +15,17 @@ import base64
 import csv
 import json
 import os
-import re
 import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib import error, parse, request
+from urllib import parse, request
 
 # 日志轮转 + config 安全读写（同目录 vendored 公共件）
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from config_io import rotate_if_needed
+from fetch_kit import clean_erp_number, urlopen_with_retry
 from readonly_guard import assert_readonly_request, validate_http_url
 
 
@@ -209,13 +209,10 @@ def http_json(method: str, url: str, headers: dict, body=None, timeout: int = 60
         data = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         req_headers.setdefault("Content-Type", "application/json; charset=UTF-8")
     req = request.Request(url=url, method=method.upper(), headers=req_headers, data=data)
-    try:
-        with request.urlopen(req, timeout=timeout) as resp:
-            status = resp.getcode()
-            text = to_jsonable_text(resp.read())
-    except error.HTTPError as exc:
-        status = exc.code
-        text = to_jsonable_text(exc.read())
+    status, _resp_headers, raw = urlopen_with_retry(
+        req, timeout=timeout, raise_for_http_error=False
+    )
+    text = to_jsonable_text(raw)
     try:
         payload = json.loads(text) if text else None
     except Exception:
@@ -261,9 +258,9 @@ def write_json(path: Path, payload) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def write_csv(path: Path, rows: list[dict]) -> None:
+def write_csv(path: Path, rows: list[dict], *, default_columns: list[str] | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    columns = []
+    columns = list(default_columns or [])
     for row in rows:
         for key in row:
             if key not in columns:
@@ -302,9 +299,8 @@ def first(flat: dict, *keys: str) -> str:
 def fmt_num(value) -> str:
     if value in (None, ""):
         return ""
-    try:
-        num = float(str(value).replace(",", ""))
-    except Exception:
+    num = clean_erp_number(value, default=None)
+    if num is None:
         return str(value)
     if num.is_integer():
         return str(int(num))
@@ -580,9 +576,9 @@ def build_standard_rows(results: dict) -> dict[str, list[dict]]:
     sales_raw = []
     for name in ("sale_order_detail", "sale_order_exec_detail", "transregion_sale_orders"):
         sales_raw.extend(results.get(name, {}).get("items") or [])
-    inventory_raw = []
-    for name in ("inventory_stock_balance_log", "products"):
-        inventory_raw.extend(results.get(name, {}).get("items") or [])
+    # 严禁将库存结存流水与商品主档目录混拼成库存快照：优先使用库存结存，无结存时才回退商品主档
+    stock_log_items = list(results.get("inventory_stock_balance_log", {}).get("items") or [])
+    inventory_raw = stock_log_items if stock_log_items else list(results.get("products", {}).get("items") or [])
     stores_raw = []
     for name in ("customers", "distributors", "branches", "distributor_contracts"):
         stores_raw.extend(results.get(name, {}).get("items") or [])
@@ -664,9 +660,11 @@ def write_standard_tables(rows_by_kind: dict[str, list[dict]], dry_run: bool) ->
     counts = {kind: len(rows_by_kind.get(kind, [])) for kind in ("sales", "inventory", "stores")}
     if dry_run:
         return counts
-    write_csv(DATA_DIR / "sales.csv", rows_by_kind["sales"])
-    write_csv(DATA_DIR / "inventory.csv", rows_by_kind["inventory"])
-    write_csv(DATA_DIR / "stores.csv", rows_by_kind["stores"])
+    write_csv(DATA_DIR / "sales.csv", rows_by_kind["sales"], default_columns=SALES_COLUMNS)
+    write_csv(
+        DATA_DIR / "inventory.csv", rows_by_kind["inventory"], default_columns=INVENTORY_COLUMNS
+    )
+    write_csv(DATA_DIR / "stores.csv", rows_by_kind["stores"], default_columns=STORES_COLUMNS)
     return counts
 
 
@@ -702,11 +700,14 @@ def main() -> None:
         result = fetch_spec(cfg, headers, spec, start_date, end_date, args.dry_run)
         results[spec.name] = result
         ok_pages = [p for p in result["pages"] if p["status"] == 200]
+        failed_pages = [p for p in result["pages"] if p["status"] != 200]
         row_count = len(result.get("items") or [])
-        status_text = "OK" if ok_pages else "FAIL"
+        status_text = "OK" if (ok_pages and not failed_pages) else "FAIL"
         log(f"  {spec.name}: {status_text}, rows={row_count}, pages={len(result['pages'])}")
-        if spec.required and not ok_pages:
-            raise RuntimeError(f"必需接口失败: {spec.name}")
+        if spec.required and (not ok_pages or failed_pages):
+            raise RuntimeError(
+                f"必需接口抓取不完整或失败: {spec.name}（失败页数={len(failed_pages)}）"
+            )
 
     rows_by_kind = build_standard_rows(results)
     counts = write_standard_tables(rows_by_kind, args.dry_run)

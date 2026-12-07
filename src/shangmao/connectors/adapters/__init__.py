@@ -1408,6 +1408,32 @@ def build_package_digest(
     ).hexdigest()
 
 
+_DAMAGED_WAREHOUSE_RE = re.compile(r"(残次|破损|退货|报损|次品|隔离|临期|过期|不良)")
+_VAN_WAREHOUSE_RE = re.compile(r"(车销|车库|流动|配送车)")
+_VIRTUAL_WAREHOUSE_RE = re.compile(r"(虚拟|在途|中转|账面|全仓汇总)")
+
+
+def classify_warehouse(name: str) -> tuple[str, bool]:
+    """统一按仓名识别仓库类型与是否可售，防止残次/退货/隔离/虚拟仓被默认写为可售主仓。"""
+    cleaned = (name or "").strip()
+    if _DAMAGED_WAREHOUSE_RE.search(cleaned):
+        return "damaged", False
+    if _VAN_WAREHOUSE_RE.search(cleaned):
+        return "van", True
+    if _VIRTUAL_WAREHOUSE_RE.search(cleaned):
+        return "virtual", False
+    return "main", True
+
+
+def make_warehouse_record(name: str, *, default_type: str | None = None) -> dict[str, Any]:
+    """构造标准包 warehouses 行（强制 damaged/virtual 不可售）。"""
+    wt, sellable = classify_warehouse(name)
+    if wt == "main" and default_type in ("damaged", "virtual", "van"):
+        wt = default_type
+        sellable = wt == "van"
+    return {"name": name, "warehouse_type": wt, "is_sellable": sellable}
+
+
 def run_vendor_adapter(
     adapter_name: str,
     *,

@@ -25,7 +25,7 @@ from sqlalchemy.orm import Session
 
 import shangmao
 from shangmao.actions.cards import validate_strategy_card_data
-from shangmao.api.cockpit_auth import BOSS_ADMIN_ROLES, ViewerContext
+from shangmao.auth.viewer import BOSS_ADMIN_ROLES, ViewerContext
 from shangmao.knowledge.v2_insight_cards import build_insight_card_library
 from shangmao.modules.compiler import CompiledModulePlan, compile_module_spec
 from shangmao.modules.spec import MAX_MODULES_PER_TENANT, MAX_PINNED_MODULES, ModuleSpec
