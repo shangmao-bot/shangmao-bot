@@ -849,6 +849,8 @@ def register_module_routes(
                 )
             except ModuleNotFoundError as exc:
                 raise HTTPException(404, str(exc)) from None
+            except QuotaExceededError as exc:
+                raise HTTPException(400, str(exc)) from None
             except VersionConflictError as exc:
                 raise HTTPException(409, str(exc)) from None
             except ModuleCompileError as exc:

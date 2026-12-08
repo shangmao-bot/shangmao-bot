@@ -141,7 +141,8 @@ def test_0034_9dim_cache_probe_order_no_economy_and_invalidation(app_engine) -> 
         assert tier_hit == "expert"
         assert resp_hit.cloud_cache_hit is True
         assert resp_hit.cloud_credits_charged == 0
-        assert "同账期缓存复用 · 0 积分（来源：专家深度）" in resp_hit.disclosure
+        assert "同账期秒回（专家团）" in resp_hit.disclosure
+        assert "0 积分" not in resp_hit.disclosure
 
         # ERP 导入纪元或云端内容纪元变化立即失效
         assert (

@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 import httpx
 
@@ -18,6 +19,15 @@ from shangmao.config import Settings
 
 class GatewayError(RuntimeError):
     """网关不可用（未配置/网络失败/非 2xx/超体量）。调用方应回落确定性模板。"""
+
+
+def _is_loopback_url(url: str) -> bool:
+    """回环地址直连免走宿主机系统代理（防止 ALL_PROXY=socks5://... 阻断本机 Ollama）。"""
+    try:
+        host = (urlparse(url).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    return host in {"127.0.0.1", "localhost", "::1"}
 
 
 @dataclass
@@ -82,32 +92,50 @@ class LLMGateway:
         )
         chunks: list[bytes] = []
         total_bytes = 0
+        url = f"{self.base_url.rstrip('/')}/chat/completions"
+        req_headers = {"Authorization": f"Bearer {self.api_key}"}
+        req_json = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": eff_max_tokens,
+        }
         try:
-            with httpx.stream(
-                "POST",
-                f"{self.base_url.rstrip('/')}/chat/completions",
-                headers={"Authorization": f"Bearer {self.api_key}"},
-                json={
-                    "model": self.model,
-                    "messages": messages,
-                    "temperature": temperature,
-                    "max_tokens": eff_max_tokens,
-                },
-                timeout=req_timeout,
-            ) as resp:
-                if resp.status_code != 200:
-                    raise GatewayError(f"LLM 网关返回 {resp.status_code}")
-                for chunk in resp.iter_bytes():
-                    total_bytes += len(chunk)
-                    if total_bytes > self.max_response_bytes:
-                        raise GatewayError(
-                            f"LLM 网关响应体超过上限 {self.max_response_bytes} 字节"
-                        )
-                    chunks.append(chunk)
+            if _is_loopback_url(self.base_url):
+                with (
+                    httpx.Client(trust_env=False, timeout=req_timeout) as client,
+                    client.stream("POST", url, headers=req_headers, json=req_json) as resp,
+                ):
+                    if resp.status_code != 200:
+                        raise GatewayError(f"LLM 网关返回 {resp.status_code}")
+                    for chunk in resp.iter_bytes():
+                        total_bytes += len(chunk)
+                        if total_bytes > self.max_response_bytes:
+                            raise GatewayError(
+                                f"LLM 网关响应体超过上限 {self.max_response_bytes} 字节"
+                            )
+                        chunks.append(chunk)
+            else:
+                with httpx.stream(
+                    "POST",
+                    url,
+                    headers=req_headers,
+                    json=req_json,
+                    timeout=req_timeout,
+                ) as resp:
+                    if resp.status_code != 200:
+                        raise GatewayError(f"LLM 网关返回 {resp.status_code}")
+                    for chunk in resp.iter_bytes():
+                        total_bytes += len(chunk)
+                        if total_bytes > self.max_response_bytes:
+                            raise GatewayError(
+                                f"LLM 网关响应体超过上限 {self.max_response_bytes} 字节"
+                            )
+                        chunks.append(chunk)
         except GatewayError:
             raise
-        except httpx.HTTPError as e:
-            raise GatewayError(f"LLM 网关网络失败: {type(e).__name__}") from e
+        except (httpx.HTTPError, ImportError, RuntimeError, ValueError) as e:
+            raise GatewayError(f"LLM 网关初始化或网络失败: {type(e).__name__}") from e
         try:
             payload = json.loads(b"".join(chunks).decode("utf-8"))
             content = payload["choices"][0]["message"]["content"]

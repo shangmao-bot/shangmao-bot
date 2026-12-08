@@ -11,10 +11,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import logging
 from collections import defaultdict
+from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import httpx
 from sqlalchemy import text
@@ -69,6 +72,181 @@ _VALID_FORMATS: frozenset[str] = frozenset(
         "specialty_other",
     }
 )
+
+logger = logging.getLogger(__name__)
+
+
+def _safe_remote_brain_fallback(exc: Exception) -> str:
+    """将远端智脑异常映射为脱敏且固定口径的本地中文降级说明，严禁透传云端原始报错或校验详情。"""
+    logger.warning("remote_brain 调用降级：%s", type(exc).__name__)
+    if isinstance(exc, RemoteBrainEgressError):
+        return "本地隐私出网校验拦截，未发送数据"
+    if isinstance(exc, RemoteBrainResponseError):
+        return "云端返回结果未通过本地安全复检"
+    return "云端智脑暂不可达"
+
+
+_T = TypeVar("_T")
+
+
+def _exec_in_savepoint(
+    session: Session,
+    label: str,
+    fn: Callable[[], _T],
+    default: _T,
+) -> _T:
+    """在独立 SAVEPOINT 中执行只读统计查询，单查询异常时安全回滚并返回兜底值。"""
+    try:
+        sp = (
+            session.begin_nested()
+            if hasattr(session, "begin_nested")
+            else contextlib.nullcontext()
+        )
+        with sp:
+            return fn()
+    except Exception:
+        logger.warning("%s 统计跳过", label, exc_info=True)
+        return default
+
+
+def _compute_ar_overdue_bucket(
+    session: Session,
+    tenant_id: str,
+    as_of: date,
+    *,
+    customer_id: int | None = None,
+) -> str:
+    """结合客户最新应收余额、合同账期（含结算主体）与截止快照日未冲销确认订单真实估算逾期账龄档位。"""
+    cid_filter = "AND a.customer_id = :cid" if customer_id is not None else ""
+    params: dict[str, Any] = {"tid": tenant_id, "as_of": as_of}
+    if customer_id is not None:
+        params["cid"] = customer_id
+    ar_rows = session.execute(
+        text(
+            f"""
+            SELECT DISTINCT ON (a.customer_id)
+                a.customer_id,
+                a.snapshot_date,
+                a.balance_cents,
+                COALESCE(e.payment_term_days, c.payment_term_days) AS term_days
+            FROM std_ar_snapshots a
+            LEFT JOIN std_customers c
+              ON c.tenant_id = a.tenant_id AND c.customer_id = a.customer_id
+            LEFT JOIN std_customers e
+              ON e.tenant_id = c.tenant_id
+             AND e.customer_id = COALESCE(c.billing_customer_id, c.customer_id)
+            WHERE a.tenant_id = :tid
+              AND a.snapshot_date <= :as_of
+              {cid_filter}
+            ORDER BY a.customer_id, a.snapshot_date DESC, a.snapshot_id DESC
+            """
+        ),
+        params,
+    ).all()
+    debtors = [
+        (int(cid), sdate, int(bal or 0), term)
+        for cid, sdate, bal, term in ar_rows
+        if int(bal or 0) > 0
+    ]
+    if not debtors:
+        return "none"
+
+    max_overdue_days = 0
+    has_unknown = False
+    eligible_debtors: list[tuple[int, date, int, int]] = []
+    for d_cid, snap_date, bal_cents, raw_term in debtors:
+        if raw_term is None or int(raw_term) < 0:
+            has_unknown = True
+            continue
+        eligible_debtors.append((d_cid, snap_date, bal_cents, int(raw_term)))
+
+    orders_by_debtor: dict[int, list[tuple[date, int]]] = defaultdict(list)
+    if eligible_debtors:
+        ord_rows = session.execute(
+            text(
+                """
+                WITH target_debtors AS (
+                    SELECT t.d_cid, t.snap_date
+                    FROM unnest(CAST(:cids AS bigint[]), CAST(:snaps AS date[]))
+                        AS t(d_cid, snap_date)
+                ),
+                ranked_orders AS (
+                    SELECT td.d_cid,
+                           o.order_id,
+                           o.business_date,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY td.d_cid
+                               ORDER BY o.business_date DESC, o.order_id DESC
+                           ) AS rn
+                    FROM target_debtors td
+                    JOIN std_sales_orders o
+                      ON o.tenant_id = :tid
+                     AND (COALESCE(o.delivery_store_id, o.billing_customer_id) = td.d_cid
+                          OR o.billing_customer_id = td.d_cid)
+                     AND o.order_status = 'confirmed'
+                     AND o.is_reversal = FALSE
+                     AND o.business_date <= td.snap_date
+                     AND NOT EXISTS (
+                         SELECT 1 FROM std_sales_orders rev
+                         WHERE rev.tenant_id = o.tenant_id
+                           AND rev.is_reversal = TRUE
+                           AND rev.original_doc_id = o.order_id
+                     )
+                ),
+                top_orders AS (
+                    SELECT d_cid, order_id, business_date, rn
+                    FROM ranked_orders
+                    WHERE rn <= 500
+                )
+                SELECT t.d_cid,
+                       t.business_date,
+                       COALESCE(
+                           (SELECT SUM(l.trade_qty * l.trade_unit_price_cents)
+                            FROM std_sales_order_lines l
+                            WHERE l.tenant_id = :tid
+                              AND l.order_id = t.order_id
+                              AND l.is_free_gift = FALSE),
+                           0
+                       ) AS order_cents
+                FROM top_orders t
+                ORDER BY t.d_cid, t.rn
+                """
+            ),
+            {
+                "tid": tenant_id,
+                "cids": [d[0] for d in eligible_debtors],
+                "snaps": [d[1] for d in eligible_debtors],
+            },
+        ).all()
+        for row_cid, bd, ocents in ord_rows:
+            orders_by_debtor[int(row_cid)].append((bd, int(ocents or 0)))
+
+    for d_cid, _snap_date, bal_cents, term_days in eligible_debtors:
+        d_orders = orders_by_debtor.get(d_cid, [])
+        if not d_orders:
+            has_unknown = True
+            continue
+        covered = 0
+        for bd, ocents in d_orders:
+            age_days = max(0, (as_of - bd).days)
+            overdue_days = age_days - term_days
+            if overdue_days > max_overdue_days:
+                max_overdue_days = overdue_days
+            covered += max(0, ocents)
+            if covered >= bal_cents:
+                break
+        if covered < bal_cents:
+            has_unknown = True
+
+    if max_overdue_days > 60:
+        return "gt_60d"
+    if max_overdue_days > 30:
+        return "31_60d"
+    if max_overdue_days >= 1:
+        return "1_30d"
+    if has_unknown:
+        return "unknown"
+    return "none"
 
 
 def _normalize_std_category(raw: str) -> str:
@@ -414,6 +592,57 @@ def build_anonymized_outlet_scoring_payload(
         below = sum(1 for x in revs_sorted if x <= v)
         return round(below / rev_n, 2)
 
+    # 先查高潜/实体网格映射，补齐存量门店真实 anon_grid_id（仅在已接入 geo_grid_priors 时生效）
+    known_grids_raw = {str(gkey): anon.register_grid(str(gkey)) for gkey, _, _, _ in grid_rows}
+    cust_grid_map: dict[int, str] = {}
+    if known_grids_raw:
+        with_grid_rows = session.execute(
+            text(
+                """
+                SELECT nearest_customer_id, grid_key
+                FROM mkt_prospect_outlets
+                WHERE tenant_id = :tid
+                  AND nearest_customer_id IS NOT NULL
+                  AND grid_key IS NOT NULL
+                  AND nearest_distance_band = 'le_300m'
+                """
+            ),
+            {"tid": tenant_id},
+        ).all()
+        for ncid, gkey in with_grid_rows:
+            cid_k = int(ncid)
+            gk_s = str(gkey)
+            if cid_k not in cust_grid_map and gk_s in known_grids_raw:
+                cust_grid_map[cid_k] = known_grids_raw[gk_s]
+        attr_rows = session.execute(
+            text(
+                """
+                SELECT c.customer_id, ea.value_text
+                FROM ont_entity_attributes ea
+                JOIN std_customers c
+                  ON c.tenant_id = ea.tenant_id
+                 AND (
+                     ea.entity_key = (
+                         'cust:' || c.tenant_id || ':'
+                         || COALESCE(c.external_code, c.customer_id::text)
+                     )
+                     OR ea.entity_key = c.customer_id::text
+                 )
+                WHERE ea.tenant_id = :tid
+                  AND ea.entity_type = 'customer'
+                  AND ea.attr_key = 'grid_key'
+                  AND ea.value_text IS NOT NULL
+                  AND (ea.valid_to IS NULL OR ea.valid_to >= :as_of)
+                """
+            ),
+            {"tid": tenant_id, "as_of": as_of},
+        ).all()
+        for cid_a, gval in attr_rows:
+            cid_ai = int(cid_a)
+            gk_a = str(gval or "")
+            if cid_ai not in cust_grid_map and gk_a in known_grids_raw:
+                cust_grid_map[cid_ai] = known_grids_raw[gk_a]
+
     stores_out: list[dict[str, Any]] = []
     valid_cust_ids: set[int] = set()
     for cid, cname, crole, has_c, has_f, hq_id in cust_rows:
@@ -433,7 +662,7 @@ def build_anonymized_outlet_scoring_payload(
         stores_out.append(
             {
                 "anon_store_id": ast,
-                "anon_grid_id": None,
+                "anon_grid_id": cust_grid_map.get(c_int),
                 "format_code": _normalize_format(str(crole)),
                 "chain_signal": "suspected_chain" if hq_id is not None else "independent",
                 "has_cooler": has_c,
@@ -563,93 +792,96 @@ def refresh_opportunities_with_brain(
             uploaded_store_count=len(payload["stores"]),
             out_of_stock_anon_skus=oos_anons,
         )
-    except (RemoteBrainOfflineError, RemoteBrainEgressError, RemoteBrainResponseError) as exc:
-        res = build_and_persist_local_offline_lists(session, tenant_id, as_of)
-        res["fallback_reason"] = str(exc)
-        return res
+        # 结合本机 PG 确定的清单 4/5 与云端驱动的清单 1/2/3 原子落库
+        restock = compute_local_restock_due(session, tenant_id, as_of)
+        churn = compute_local_churn_alerts(session, tenant_id, as_of)
 
-    # 结合本机 PG 确定的清单 4/5 与云端驱动的清单 1/2/3 原子落库
-    restock = compute_local_restock_due(session, tenant_id, as_of)
-    churn = compute_local_churn_alerts(session, tenant_id, as_of)
+        rep_rows = session.execute(
+            text(
+                """
+                SELECT DISTINCT ON (customer_id) customer_id, rep_user_id
+                FROM std_assignments
+                WHERE tenant_id = :tid AND (valid_to IS NULL OR valid_to >= :as_of)
+                ORDER BY customer_id, valid_from DESC
+                """
+            ),
+            {"tid": tenant_id, "as_of": as_of},
+        ).all()
+        rep_map = {int(r[0]): str(r[1]) for r in rep_rows}
 
-    rep_rows = session.execute(
-        text(
-            """
-            SELECT DISTINCT ON (customer_id) customer_id, rep_user_id
-            FROM std_assignments
-            WHERE tenant_id = :tid AND (valid_to IS NULL OR valid_to >= :as_of)
-            ORDER BY customer_id, valid_from DESC
-            """
-        ),
-        {"tid": tenant_id, "as_of": as_of},
-    ).all()
-    rep_map = {int(r[0]): str(r[1]) for r in rep_rows}
-
-    records: list[OpportunityRowRecord] = [*restock, *churn]
-    for p_item in verified["high_potential_prospects"]:
-        records.append(
-            OpportunityRowRecord(
-                list_type="high_pot_prospect",
-                entity_key=f"prospect:{p_item['prospect_id']}",
-                customer_id=None,
-                product_id=None,
-                prospect_id=str(p_item["prospect_id"]),
-                assigned_sales_rep_id=None,
-                region_label="",
-                sensitivity_tier="mgmt_only",
-                priority_rank=int(p_item["rank_in_format"]),
-                action_tier=str(p_item["tier"]),
-                payload=p_item,
+        records: list[OpportunityRowRecord] = [*restock, *churn]
+        for p_item in verified["high_potential_prospects"]:
+            records.append(
+                OpportunityRowRecord(
+                    list_type="high_pot_prospect",
+                    entity_key=f"prospect:{p_item['prospect_id']}",
+                    customer_id=None,
+                    product_id=None,
+                    prospect_id=str(p_item["prospect_id"]),
+                    assigned_sales_rep_id=None,
+                    region_label="",
+                    sensitivity_tier="mgmt_only",
+                    priority_rank=int(p_item["rank_in_format"]),
+                    action_tier=str(p_item["tier"]),
+                    payload=p_item,
+                )
             )
-        )
-    for ex_item in verified["high_potential_existing_stores"]:
-        cid = int(ex_item["customer_id"])
-        records.append(
-            OpportunityRowRecord(
-                list_type="high_pot_existing",
-                entity_key=f"customer:{cid}",
-                customer_id=cid,
-                product_id=None,
-                prospect_id=None,
-                assigned_sales_rep_id=rep_map.get(cid),
-                region_label="",
-                sensitivity_tier="mgmt_only",
-                priority_rank=int(ex_item["rank_in_format"]),
-                action_tier=str(ex_item["tier"]),
-                payload=ex_item,
+        for ex_item in verified["high_potential_existing_stores"]:
+            cid = int(ex_item["customer_id"])
+            records.append(
+                OpportunityRowRecord(
+                    list_type="high_pot_existing",
+                    entity_key=f"customer:{cid}",
+                    customer_id=cid,
+                    product_id=None,
+                    prospect_id=None,
+                    assigned_sales_rep_id=rep_map.get(cid),
+                    region_label="",
+                    sensitivity_tier="mgmt_only",
+                    priority_rank=int(ex_item["rank_in_format"]),
+                    action_tier=str(ex_item["tier"]),
+                    payload=ex_item,
+                )
             )
-        )
-    for g_item in verified["gap_sell_items"]:
-        cid, pid = int(g_item["customer_id"]), int(g_item["product_id"])
-        rec = OpportunityRowRecord(
-            list_type="gap_sell",
-            entity_key=f"customer:{cid}:product:{pid}",
-            customer_id=cid,
-            product_id=pid,
-            prospect_id=None,
-            assigned_sales_rep_id=rep_map.get(cid),
-            region_label="",
-            sensitivity_tier="sales_safe",
-            priority_rank=int(g_item["priority_rank"]),
-            action_tier=str(g_item["action_tier"]),
-            payload=g_item,
-        )
-        records.append(rec)
-        records.append(
-            OpportunityRowRecord(
-                list_type="brand_dist",
-                entity_key=rec.entity_key,
+        for g_item in verified["gap_sell_items"]:
+            cid, pid = int(g_item["customer_id"]), int(g_item["product_id"])
+            rec = OpportunityRowRecord(
+                list_type="gap_sell",
+                entity_key=f"customer:{cid}:product:{pid}",
                 customer_id=cid,
                 product_id=pid,
                 prospect_id=None,
-                assigned_sales_rep_id=rec.assigned_sales_rep_id,
+                assigned_sales_rep_id=rep_map.get(cid),
                 region_label="",
                 sensitivity_tier="sales_safe",
-                priority_rank=rec.priority_rank,
-                action_tier=rec.action_tier,
+                priority_rank=int(g_item["priority_rank"]),
+                action_tier=str(g_item["action_tier"]),
                 payload=g_item,
             )
-        )
+            records.append(rec)
+            records.append(
+                OpportunityRowRecord(
+                    list_type="brand_dist",
+                    entity_key=rec.entity_key,
+                    customer_id=cid,
+                    product_id=pid,
+                    prospect_id=None,
+                    assigned_sales_rep_id=rec.assigned_sales_rep_id,
+                    region_label="",
+                    sensitivity_tier="sales_safe",
+                    priority_rank=rec.priority_rank,
+                    action_tier=rec.action_tier,
+                    payload=g_item,
+                )
+            )
+    except (
+        RemoteBrainOfflineError,
+        RemoteBrainEgressError,
+        RemoteBrainResponseError,
+    ) as exc:
+        res = build_and_persist_local_offline_lists(session, tenant_id, as_of)
+        res["fallback_reason"] = _safe_remote_brain_fallback(exc)
+        return res
 
     run_mode: RunMode = "full_cloud" if has_amap else "erp_cloud"
     bid = persist_opportunity_batch(
@@ -700,7 +932,7 @@ def invoke_churn_diagnosis(
         {"tid": tenant_id, "cid": customer_id},
     ).first()
     if cust is None:
-        raise ValueError("未找到该客户或无权访问")
+        raise LookupError("未找到该客户或无权访问")
     store_name = str(cust[1])
     is_hq_billed = bool(
         cust[3] is not None or (cust[2] is not None and int(cust[2]) != customer_id)
@@ -712,13 +944,20 @@ def invoke_churn_diagnosis(
         for r in session.execute(
             text(
                 """
-                SELECT DISTINCT business_date
-                FROM std_sales_orders
-                WHERE tenant_id = :tid
-                  AND COALESCE(delivery_store_id, billing_customer_id) = :cid
-                  AND is_reversal = FALSE
-                  AND business_date <= :as_of
-                ORDER BY business_date ASC
+                SELECT DISTINCT o.business_date
+                FROM std_sales_orders o
+                WHERE o.tenant_id = :tid
+                  AND COALESCE(o.delivery_store_id, o.billing_customer_id) = :cid
+                  AND o.order_status = 'confirmed'
+                  AND o.is_reversal = FALSE
+                  AND NOT EXISTS (
+                      SELECT 1 FROM std_sales_orders rev
+                      WHERE rev.tenant_id = o.tenant_id
+                        AND rev.is_reversal = TRUE
+                        AND rev.original_doc_id = o.order_id
+                  )
+                  AND o.business_date <= :as_of
+                ORDER BY o.business_date ASC
                 """
             ),
             {"tid": tenant_id, "cid": customer_id, "as_of": as_of},
@@ -733,14 +972,72 @@ def invoke_churn_diagnosis(
     else:
         med_cycle = 14
 
-    ret_cnt = int(
-        session.execute(
+    active_other_skus_30d = _exec_in_savepoint(
+        session,
+        "门店30天其他动销SKU",
+        lambda: int(
+            session.execute(
+                text(
+                    """
+                    SELECT COUNT(DISTINCT l.product_id)
+                    FROM std_sales_orders o
+                    JOIN std_sales_order_lines l
+                      ON l.order_id = o.order_id AND l.tenant_id = o.tenant_id
+                    WHERE o.tenant_id = :tid
+                      AND COALESCE(o.delivery_store_id, o.billing_customer_id) = :cid
+                      AND o.order_status = 'confirmed'
+                      AND o.is_reversal = FALSE
+                      AND l.is_free_gift = FALSE
+                      AND l.base_qty > 0
+                      AND o.business_date BETWEEN :since_30 AND :as_of
+                      AND NOT EXISTS (
+                          SELECT 1 FROM std_sales_orders rev
+                          WHERE rev.tenant_id = o.tenant_id
+                            AND rev.is_reversal = TRUE
+                            AND rev.original_doc_id = o.order_id
+                      )
+                    """
+                ),
+                {
+                    "tid": tenant_id,
+                    "cid": customer_id,
+                    "since_30": as_of - timedelta(days=30),
+                    "as_of": as_of,
+                },
+            ).scalar_one()
+            or 0
+        ),
+        0,
+    )
+
+    def _query_churn_ret() -> tuple[int, int] | None:
+        row = session.execute(
             text(
                 """
-                SELECT count(*) FROM std_returns
-                WHERE tenant_id = :tid AND customer_id = :cid
-                  AND is_reversal = FALSE
-                  AND business_date BETWEEN :since_d AND :as_of
+                SELECT count(*),
+                       COALESCE(
+                           SUM(
+                               COALESCE(
+                                   r.header_return_amount_cents,
+                                   (SELECT SUM(rl.trade_qty * rl.trade_unit_price_cents)
+                                    FROM std_return_lines rl
+                                    WHERE rl.tenant_id = r.tenant_id
+                                      AND rl.return_id = r.return_id)
+                               )
+                           ),
+                           0
+                       ) AS ret_cents
+                FROM std_returns r
+                WHERE r.tenant_id = :tid AND r.customer_id = :cid
+                  AND r.return_status = 'confirmed'
+                  AND r.is_reversal = FALSE
+                  AND NOT EXISTS (
+                      SELECT 1 FROM std_returns rr
+                      WHERE rr.tenant_id = r.tenant_id
+                        AND rr.is_reversal = TRUE
+                        AND rr.original_doc_id = r.return_id
+                  )
+                  AND r.business_date BETWEEN :since_d AND :as_of
                 """
             ),
             {
@@ -749,41 +1046,92 @@ def invoke_churn_diagnosis(
                 "since_d": as_of - timedelta(days=60),
                 "as_of": as_of,
             },
-        ).scalar_one()
-    )
-    ret_band = (
-        "none"
-        if ret_cnt == 0
-        else ("high_5_10pct" if ret_cnt >= 2 else "low_lt_2pct")
-    )
+        ).one()
+        return (int(row[0] or 0), int(row[1] or 0))
 
-    ar_row = session.execute(
-        text(
-            """
-            SELECT balance_cents FROM std_ar_snapshots
-            WHERE tenant_id = :tid AND customer_id = :cid
-            ORDER BY snapshot_date DESC LIMIT 1
-            """
-        ),
-        {"tid": tenant_id, "cid": customer_id},
-    ).first()
-    ar_bucket = (
-        "31_60d"
-        if (ar_row is not None and int(ar_row[0]) > 0 and days_since > 30)
-        else "none"
+    ret_row = _exec_in_savepoint(session, "门店60天退货统计", _query_churn_ret, None)
+    ret_cnt = 0 if ret_row is None else int(ret_row[0] or 0)
+    if ret_row is None:
+        ret_band = "unknown"
+    elif ret_cnt == 0:
+        ret_band = "none"
+    else:
+        ret_cents = int(ret_row[1] or 0)
+        sales_60d_cents = _exec_in_savepoint(
+            session,
+            "门店60天销售统计",
+            lambda: int(
+                session.execute(
+                    text(
+                        """
+                        SELECT COALESCE(SUM(l.trade_qty * l.trade_unit_price_cents), 0)
+                        FROM std_sales_orders o
+                        JOIN std_sales_order_lines l
+                          ON l.order_id = o.order_id AND l.tenant_id = o.tenant_id
+                        WHERE o.tenant_id = :tid
+                          AND COALESCE(o.delivery_store_id, o.billing_customer_id) = :cid
+                          AND o.order_status = 'confirmed'
+                          AND o.is_reversal = FALSE
+                          AND l.is_free_gift = FALSE
+                          AND l.base_qty > 0
+                          AND o.business_date BETWEEN :since_d AND :as_of
+                          AND NOT EXISTS (
+                              SELECT 1 FROM std_sales_orders rev
+                              WHERE rev.tenant_id = o.tenant_id
+                                AND rev.is_reversal = TRUE
+                                AND rev.original_doc_id = o.order_id
+                          )
+                        """
+                    ),
+                    {
+                        "tid": tenant_id,
+                        "cid": customer_id,
+                        "since_d": as_of - timedelta(days=60),
+                        "as_of": as_of,
+                    },
+                ).scalar_one()
+                or 0
+            ),
+            None,
+        )
+        if sales_60d_cents is not None and sales_60d_cents > 0 and ret_cents > 0:
+            if ret_cents * 100 < sales_60d_cents * 2:
+                ret_band = "low_lt_2pct"
+            elif ret_cents * 100 <= sales_60d_cents * 5:
+                ret_band = "mid_2_5pct"
+            elif ret_cents * 100 <= sales_60d_cents * 10:
+                ret_band = "high_5_10pct"
+            else:
+                ret_band = "severe_gt_10pct"
+        else:
+            ret_band = "unknown"
+
+    ar_bucket = _exec_in_savepoint(
+        session,
+        "客户应收逾期账龄",
+        lambda: _compute_ar_overdue_bucket(session, tenant_id, as_of, customer_id=customer_id),
+        "unknown",
     )
 
     latest_order = session.execute(
         text(
             """
-            SELECT order_id, doc_no FROM std_sales_orders
-            WHERE tenant_id = :tid
-              AND COALESCE(delivery_store_id, billing_customer_id) = :cid
-              AND is_reversal = FALSE
-            ORDER BY business_date DESC, order_id DESC LIMIT 1
+            SELECT o.order_id, o.doc_no FROM std_sales_orders o
+            WHERE o.tenant_id = :tid
+              AND COALESCE(o.delivery_store_id, o.billing_customer_id) = :cid
+              AND o.order_status = 'confirmed'
+              AND o.is_reversal = FALSE
+              AND NOT EXISTS (
+                  SELECT 1 FROM std_sales_orders rev
+                  WHERE rev.tenant_id = o.tenant_id
+                    AND rev.is_reversal = TRUE
+                    AND rev.original_doc_id = o.order_id
+              )
+              AND o.business_date <= :as_of
+            ORDER BY o.business_date DESC, o.order_id DESC LIMIT 1
             """
         ),
-        {"tid": tenant_id, "cid": customer_id},
+        {"tid": tenant_id, "cid": customer_id, "as_of": as_of},
     ).first()
     local_links: list[dict[str, str]] = []
     if latest_order is not None:
@@ -821,7 +1169,7 @@ def invoke_churn_diagnosis(
         "median_cycle_days": min(365, max(1, med_cycle)),
         "days_since_last": min(1095, max(0, days_since)),
         "order_count_history": min(10000, order_cnt),
-        "active_other_skus_30d": 0,
+        "active_other_skus_30d": min(5000, max(0, active_other_skus_30d)),
         "ar_overdue_bucket": ar_bucket,
         "credit_hold_flag": False,
         "recent_return_rate_band": ret_band,
@@ -843,8 +1191,24 @@ def invoke_churn_diagnosis(
             "promo_settlement_lag": False,
         },
     }
-    raw_resp = client.diagnose_expert(req_payload, anon_map=anon)
-    rendered = verify_and_render_diagnosis_response(raw_resp, local_evidence=churn_ctx)
+    try:
+        raw_resp = client.diagnose_expert(req_payload, anon_map=anon)
+        rendered = verify_and_render_diagnosis_response(raw_resp, local_evidence=churn_ctx)
+    except (
+        RemoteBrainOfflineError,
+        RemoteBrainEgressError,
+        RemoteBrainResponseError,
+    ) as exc:
+        reason_zh = _safe_remote_brain_fallback(exc)
+        return {
+            "mode": "local_offline",
+            "customer_id": customer_id,
+            "store_name": store_name,
+            "summary_text": f"{reason_zh}，已保留本机近期订单与往来账龄核对入口",
+            "local_signed_links": local_links,
+            "boss_options": [],
+            "fallback_reason": reason_zh,
+        }
     return {
         "mode": "cloud",
         "customer_id": customer_id,
@@ -864,8 +1228,8 @@ def invoke_bleed_stop_diagnosis(
     http_client: httpx.Client | None = None,
     client_override: RemoteBrainClient | None = None,
 ) -> dict[str, Any]:
-    """调用云端「负毛利倒挂与资金止血诊断」（业务员端直接 403 拦截，绝不外传成本/精确毛利率）。"""
-    if caller_role == "sales":
+    """调用云端「负毛利倒挂与资金止血诊断」（限老板/管理员/财务岗位，绝不外传成本/精确毛利率）。"""
+    if caller_role not in {"boss", "admin", "finance"}:
         raise PermissionError("当前岗位无权调用资金与毛利止血诊断")
 
     locked, lock_reason = is_zero_egress_locked(tenant_id, config_dir)
@@ -889,11 +1253,11 @@ def invoke_bleed_stop_diagnosis(
             "boss_options": [],
         }
 
-    # 从本地 PG 仅统计缺失成本比例档位与倒挂条数（零金额/零毛利率出网）
+    # 从本地 PG 真实统计缺失成本档位、三级倒挂、安全带、应收账龄、临期费用与临期库存（零金额出网）
     cost_stats = session.execute(
         text(
             """
-            SELECT COUNT(*), COUNT(*) FILTER (WHERE unit_cost_cents IS NULL)
+            SELECT COUNT(*), COUNT(*) FILTER (WHERE unit_cost_cents IS NULL OR unit_cost_cents <= 0)
             FROM std_products
             WHERE tenant_id = :tid
             """
@@ -912,18 +1276,294 @@ def invoke_bleed_stop_diagnosis(
     else:
         miss_band = "high_gt_30pct"
 
+    since_30 = as_of - timedelta(days=30)
+    since_60 = as_of - timedelta(days=60)
+    def _query_l1_inv() -> tuple[int, int]:
+        row = session.execute(
+            text(
+                """
+                SELECT
+                    COUNT(*) FILTER (
+                        WHERE (l.trade_qty * l.trade_unit_price_cents)
+                            < (l.base_qty * COALESCE(l.unit_cost_cents, p.unit_cost_cents))
+                    ) AS l1_lines,
+                    COUNT(DISTINCT CASE
+                        WHEN (l.trade_qty * l.trade_unit_price_cents)
+                           < (l.base_qty * COALESCE(l.unit_cost_cents, p.unit_cost_cents))
+                        THEN l.product_id END
+                    ) AS neg_skus
+                FROM std_sales_orders o
+                JOIN std_sales_order_lines l
+                  ON l.order_id = o.order_id AND l.tenant_id = o.tenant_id
+                JOIN std_products p
+                  ON p.product_id = l.product_id AND p.tenant_id = o.tenant_id
+                WHERE o.tenant_id = :tid
+                  AND o.order_status = 'confirmed'
+                  AND o.is_reversal = FALSE
+                  AND l.is_free_gift = FALSE
+                  AND l.base_qty > 0
+                  AND COALESCE(l.unit_cost_cents, p.unit_cost_cents) IS NOT NULL
+                  AND COALESCE(l.unit_cost_cents, p.unit_cost_cents) > 0
+                  AND o.business_date BETWEEN :since_30 AND :as_of
+                  AND NOT EXISTS (
+                      SELECT 1 FROM std_sales_orders rev
+                      WHERE rev.tenant_id = o.tenant_id
+                        AND rev.is_reversal = TRUE
+                        AND rev.original_doc_id = o.order_id
+                  )
+                """
+            ),
+            {"tid": tenant_id, "since_30": since_30, "as_of": as_of},
+        ).one()
+        return (int(row[0] or 0), int(row[1] or 0))
+
+    inv_row = _exec_in_savepoint(session, "L1倒挂统计", _query_l1_inv, (0, 0))
+    l1_cnt = min(100000, max(0, int(inv_row[0] or 0)))
+    neg_sku_cnt = min(100000, max(0, int(inv_row[1] or 0)))
+    l2_cnt = 0
+    l3_cnt = 0
+    if caller_role in {"boss", "finance", "admin"}:
+        try:
+            from shangmao.finance.inversion_wave2 import scan_three_level_inversions_db
+
+            ctx_w2 = (
+                session.begin_nested()
+                if hasattr(session, "begin_nested")
+                else contextlib.nullcontext()
+            )
+            with ctx_w2:
+                w2 = scan_three_level_inversions_db(
+                    session, tenant_id, period=as_of.strftime("%Y-%m"), limit=200
+                )
+            l1_cnt = min(100000, max(l1_cnt, int(w2.l1_inverted_count or 0)))
+            l2_cnt = min(
+                100000, max(0, sum(1 for item in w2.items if bool(item.l2_inverted)))
+            )
+            l3_cnt = min(
+                100000, max(0, sum(1 for item in w2.items if bool(item.l3_inverted)))
+            )
+        except Exception:
+            logger.warning("scan_three_level_inversions_db 统计跳过", exc_info=True)
+
+    sf_codes: list[str] = []
+    try:
+        from shangmao.reconcile.safety_floor import evaluate_safety_floor
+
+        ctx_sf = (
+            session.begin_nested()
+            if hasattr(session, "begin_nested")
+            else contextlib.nullcontext()
+        )
+        with ctx_sf:
+            sf_rep = evaluate_safety_floor(session, tenant_id, as_of_date=as_of)
+        seen_sf: set[str] = set()
+        for al in sf_rep.alerts:
+            prefix = str(al.invariant_id or "")[:5]
+            if prefix in {"sf_01", "sf_02", "sf_03", "sf_04", "sf_05", "sf_06"} and (
+                prefix not in seen_sf
+            ):
+                seen_sf.add(prefix)
+                sf_codes.append(prefix)
+        sf_codes = sorted(sf_codes)[:6]
+    except Exception:
+        logger.warning("evaluate_safety_floor 统计跳过", exc_info=True)
+        sf_codes = []
+
+    bleed_ar_bucket = _exec_in_savepoint(
+        session,
+        "全盘应收逾期账龄",
+        lambda: _compute_ar_overdue_bucket(session, tenant_id, as_of),
+        "unknown",
+    )
+
+    unalloc_flag = "sf_02" in sf_codes
+    if not unalloc_flag:
+        unalloc_cnt = _exec_in_savepoint(
+            session,
+            "未认领回款流水",
+            lambda: int(
+                session.execute(
+                    text(
+                        """
+                        SELECT COUNT(*)
+                        FROM std_bank_receipts b
+                        WHERE b.tenant_id = :tid
+                          AND b.settlement_doc_no IS NULL
+                          AND b.business_date <= :as_of
+                          AND NOT EXISTS (
+                              SELECT 1 FROM ont_receipt_links rl
+                              WHERE rl.tenant_id = b.tenant_id
+                                AND rl.receipt_doc_no = b.doc_no
+                                AND rl.status IN ('confirmed_by_rule', 'confirmed_by_instance')
+                          )
+                        """
+                    ),
+                    {"tid": tenant_id, "as_of": as_of},
+                ).scalar_one_or_none()
+                or 0
+            ),
+            0,
+        )
+        unalloc_flag = int(unalloc_cnt or 0) > 0
+
+    promo_exp_cnt = min(
+        10000,
+        max(
+            0,
+            int(
+                _exec_in_savepoint(
+                    session,
+                    "临期返利费用",
+                    lambda: session.execute(
+                        text(
+                            """
+                            SELECT COUNT(*)
+                            FROM fin_fee_ledger
+                            WHERE tenant_id = :tid
+                              AND evidence_status = 'pending'
+                              AND due_date IS NOT NULL
+                              AND due_date <= :soon
+                              AND receivable_cents > received_cents
+                            """
+                        ),
+                        {"tid": tenant_id, "soon": as_of + timedelta(days=30)},
+                    ).scalar_one_or_none()
+                    or 0,
+                    0,
+                )
+            ),
+        ),
+    )
+
+    exp_sku_cnt = min(
+        100000,
+        max(
+            0,
+            int(
+                _exec_in_savepoint(
+                    session,
+                    "临期库存SKU",
+                    lambda: session.execute(
+                        text(
+                            """
+                            WITH latest_inv AS (
+                                SELECT MAX(snapshot_date) AS sd
+                                FROM std_inventory_snapshots
+                                WHERE tenant_id = :tid AND snapshot_date <= :as_of
+                            )
+                            SELECT COUNT(DISTINCT s.product_id)
+                            FROM std_inventory_snapshots s
+                            JOIN latest_inv li ON s.snapshot_date = li.sd
+                            JOIN std_warehouses w
+                              ON w.warehouse_id = s.warehouse_id AND w.tenant_id = s.tenant_id
+                            WHERE s.tenant_id = :tid
+                              AND w.is_sellable = TRUE
+                              AND COALESCE(s.available, s.on_hand) > 0
+                              AND s.expiry_date IS NOT NULL
+                              AND s.expiry_date <= :soon_60
+                            """
+                        ),
+                        {"tid": tenant_id, "as_of": as_of, "soon_60": as_of + timedelta(days=60)},
+                    ).scalar_one_or_none()
+                    or 0,
+                    0,
+                )
+            ),
+        ),
+    )
+
+    if miss_band == "all_missing":
+        margin_band = "unknown"
+        margin_trend_band = "unknown"
+    else:
+        m_row = _exec_in_savepoint(
+            session,
+            "近期毛利趋势",
+            lambda: session.execute(
+                text(
+                    """
+                    SELECT
+                        SUM(CASE WHEN o.business_date > :since_30 AND o.business_date <= :as_of
+                                 THEN l.trade_qty * l.trade_unit_price_cents ELSE 0 END) AS cur_rev,
+                        SUM(CASE WHEN o.business_date > :since_30 AND o.business_date <= :as_of
+                                 THEN l.base_qty * COALESCE(l.unit_cost_cents, p.unit_cost_cents)
+                                 ELSE 0 END) AS cur_cost,
+                        SUM(CASE WHEN o.business_date >= :since_60 AND o.business_date <= :since_30
+                                 THEN l.trade_qty * l.trade_unit_price_cents
+                                 ELSE 0 END) AS prev_rev,
+                        SUM(CASE WHEN o.business_date >= :since_60 AND o.business_date <= :since_30
+                                 THEN l.base_qty * COALESCE(l.unit_cost_cents, p.unit_cost_cents)
+                                 ELSE 0 END) AS prev_cost
+                    FROM std_sales_orders o
+                    JOIN std_sales_order_lines l
+                      ON l.order_id = o.order_id AND l.tenant_id = o.tenant_id
+                    JOIN std_products p
+                      ON p.product_id = l.product_id AND p.tenant_id = o.tenant_id
+                    WHERE o.tenant_id = :tid
+                      AND o.order_status = 'confirmed'
+                      AND o.is_reversal = FALSE
+                      AND l.is_free_gift = FALSE
+                      AND l.base_qty > 0
+                      AND COALESCE(l.unit_cost_cents, p.unit_cost_cents) IS NOT NULL
+                      AND COALESCE(l.unit_cost_cents, p.unit_cost_cents) > 0
+                      AND o.business_date BETWEEN :since_60 AND :as_of
+                      AND NOT EXISTS (
+                          SELECT 1 FROM std_sales_orders rev
+                          WHERE rev.tenant_id = o.tenant_id
+                            AND rev.is_reversal = TRUE
+                            AND rev.original_doc_id = o.order_id
+                      )
+                    """
+                ),
+                {"tid": tenant_id, "since_60": since_60, "since_30": since_30, "as_of": as_of},
+            ).one(),
+            None,
+        )
+        if m_row is None:
+            cur_rev = cur_cost = prev_rev = prev_cost = 0
+        else:
+            cur_rev = int(m_row[0] or 0)
+            cur_cost = int(m_row[1] or 0)
+            prev_rev = int(m_row[2] or 0)
+            prev_cost = int(m_row[3] or 0)
+        if cur_rev <= 0:
+            margin_band = "unknown"
+            margin_trend_band = "unknown"
+        else:
+            cur_gp = cur_rev - cur_cost
+            if cur_gp < 0:
+                margin_band = "negative"
+            elif cur_gp * 100 < cur_rev * 8:
+                margin_band = "below_floor"
+            else:
+                margin_band = "normal"
+            if prev_rev <= 0:
+                margin_trend_band = "unknown"
+            else:
+                prev_gp = prev_rev - prev_cost
+                diff_scaled = (cur_gp * prev_rev - prev_gp * cur_rev) * 100
+                denom = cur_rev * prev_rev
+                if diff_scaled <= -3 * denom:
+                    margin_trend_band = "sharp_drop"
+                elif diff_scaled <= -1 * denom:
+                    margin_trend_band = "mild_drop"
+                elif diff_scaled >= 1 * denom:
+                    margin_trend_band = "improved"
+                else:
+                    margin_trend_band = "stable"
+
     anon = SessionAnonMap()
     bleed_ctx: dict[str, Any] = {
         "anon_scope_id": "SC_TENANT",
-        "inversion_tier_counts": {"L1": 0, "L2": 0, "L3": 0},
-        "negative_margin_sku_count": 0,
-        "safety_floor_codes": [],
-        "margin_band": "unknown" if miss_band == "all_missing" else "normal",
-        "margin_trend_band": "unknown" if miss_band == "all_missing" else "stable",
-        "ar_overdue_bucket": "none",
-        "unallocated_receipt_flag": False,
-        "unclaimed_promo_expiring_count": 0,
-        "expiry_risk_sku_count": 0,
+        "inversion_tier_counts": {"L1": l1_cnt, "L2": l2_cnt, "L3": l3_cnt},
+        "negative_margin_sku_count": neg_sku_cnt,
+        "safety_floor_codes": sf_codes,
+        "margin_band": margin_band,
+        "margin_trend_band": margin_trend_band,
+        "ar_overdue_bucket": bleed_ar_bucket,
+        "unallocated_receipt_flag": unalloc_flag,
+        "unclaimed_promo_expiring_count": promo_exp_cnt,
+        "expiry_risk_sku_count": exp_sku_cnt,
         "missing_cost_ratio_band": miss_band,
     }
     req_payload: dict[str, Any] = {
@@ -939,13 +1579,26 @@ def invoke_bleed_stop_diagnosis(
             "promo_settlement_lag": False,
         },
     }
-    raw_resp = client.diagnose_expert(req_payload, anon_map=anon)
     bleed_evidence: dict[str, Any] = {
         **bleed_ctx,
-        "l1_count": 0,
-        "l2_count": 0,
-        "l3_count": 0,
-        "safety_floor_count": 0,
+        "l1_count": l1_cnt,
+        "l2_count": l2_cnt,
+        "l3_count": l3_cnt,
+        "safety_floor_count": len(sf_codes),
     }
-    rendered = verify_and_render_diagnosis_response(raw_resp, local_evidence=bleed_evidence)
+    try:
+        raw_resp = client.diagnose_expert(req_payload, anon_map=anon)
+        rendered = verify_and_render_diagnosis_response(raw_resp, local_evidence=bleed_evidence)
+    except (
+        RemoteBrainOfflineError,
+        RemoteBrainEgressError,
+        RemoteBrainResponseError,
+    ) as exc:
+        reason_zh = _safe_remote_brain_fallback(exc)
+        return {
+            "mode": "local_offline",
+            "summary_text": f"{reason_zh}，请直接在本地 /v2 工作台查看资金安全带与毛利瀑布",
+            "boss_options": [],
+            "fallback_reason": reason_zh,
+        }
     return {"mode": "cloud", **rendered}

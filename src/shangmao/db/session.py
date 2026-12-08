@@ -42,9 +42,15 @@ SALES_ROLE = "sales"
 DB_ROLE_STAFF = "smb_staff"
 DB_ROLE_SALES = "smb_sales"
 
-# 身份标识：Unicode 字母/数字/下划线/点/冒号/@/连字符。
-# 真实业务员是中文名，值一律走绑定参数，这里只拦空白、引号与注入符号。
-_IDENTIFIER = re.compile(r"^[\w.:@-]{1,64}$", re.UNICODE)
+# 租户标识保持严格 ASCII/Unicode 标识集；用户/业务员标识允许真实 ERP 姓名中的
+# 中英文括号、斜杠与内部单空格（SQL 侧全程使用 set_config 绑定参数，仍禁控制符/多空格/注入符）。
+_TENANT_IDENTIFIER = re.compile(r"^[\w.:@-]{1,64}$", re.UNICODE)
+_USER_IDENTIFIER = re.compile(
+    r"^(?!.*\s{2})(?!.*\.\.)(?!/)(?!.*/$)[\w.:@/()（）-]"
+    r"(?:[\w.:@/()（） -]{0,62}[\w.:@/()（）-])?$",
+    re.UNICODE,
+)
+_IDENTIFIER = _USER_IDENTIFIER
 
 _SET_APP_CONTEXT = text(
     "SELECT set_config('app.tenant_id', :tenant_id, true),"
@@ -64,7 +70,10 @@ def db_role_for(role: str) -> str:
 
 
 def _check_identifier(value: str, name: str) -> str:
-    if not _IDENTIFIER.fullmatch(value):
+    if not isinstance(value, str) or any(ch in value for ch in ("\r", "\n", "\t")):
+        raise ValueError(f"{name} 含非法字符")
+    pat = _TENANT_IDENTIFIER if name == "tenant_id" else _USER_IDENTIFIER
+    if not pat.fullmatch(value):
         raise ValueError(f"{name} 含非法字符")
     return value
 

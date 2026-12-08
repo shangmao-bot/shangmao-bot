@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
 from collections import Counter
 from collections.abc import Mapping
@@ -38,6 +39,7 @@ from shangmao.actions.loop import (
     transition_action_status,
     verify_and_close_action,
 )
+from shangmao.api import cloud_advisor as _cloud_advisor
 from shangmao.api.cockpit_auth import (
     ALL_ROLES,
     FINANCE_ROLES,
@@ -2127,6 +2129,10 @@ def build_v2_router(
                     review_by_date=body.review_by_date,
                     reason=body.reason,
                 )
+                with contextlib.suppress(Exception), session.begin_nested():
+                    _cloud_advisor.invalidate_cloud_advisor_cache(
+                        session, tenant_id=viewer.tenant_id
+                    )
         except (PermissionError, ValueError, LookupError, IntegrityError) as exc:
             _raise_http(exc)
         response.headers["Cache-Control"] = "no-store"
@@ -2155,6 +2161,10 @@ def build_v2_router(
                     actor_role=viewer.role,
                     reason=body.reason,
                 )
+                with contextlib.suppress(Exception), session.begin_nested():
+                    _cloud_advisor.invalidate_cloud_advisor_cache(
+                        session, tenant_id=viewer.tenant_id
+                    )
         except (PermissionError, ValueError, LookupError, IntegrityError) as exc:
             _raise_http(exc)
         response.headers["Cache-Control"] = "no-store"
@@ -2210,6 +2220,10 @@ def build_v2_router(
                     actor_role=viewer.role,
                     reason=body.reason,
                 )
+                with contextlib.suppress(Exception), session.begin_nested():
+                    _cloud_advisor.invalidate_cloud_advisor_cache(
+                        session, tenant_id=viewer.tenant_id
+                    )
         except (PermissionError, ValueError, LookupError, IntegrityError) as exc:
             _raise_http(exc)
         response.headers["Cache-Control"] = "no-store"

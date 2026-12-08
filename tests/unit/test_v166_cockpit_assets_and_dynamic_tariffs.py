@@ -603,11 +603,16 @@ def test_v166_frontend_js_wechat_x5_anti_loop_and_dynamic_tariffs_in_node() -> N
         if (n.textContent) allTexts.push(n.textContent);
         (n.children || []).forEach(walk);
       })(advBody);
-      if (!allTexts.includes('专家深度(38分)') || !allTexts.includes('日常(12分)')) {
-        throw new Error('场景6 未动态渲染服务端可调费率，实际文本: ' + JSON.stringify(allTexts));
+      // v1.7.2：隐藏对话逐次积分数字，仅展示「智能匹配 / 专家团 / 资深专家 / 本机直查」
+      const hasTiers =
+        allTexts.includes('专家团') &&
+        allTexts.includes('资深专家') &&
+        allTexts.includes('智能匹配');
+      if (!hasTiers) {
+        throw new Error('场景6 未渲染专家档位标签，实际文本: ' + JSON.stringify(allTexts));
       }
-      if (allTexts.includes('专家深度(50分)') || allTexts.includes('日常(20分)')) {
-        throw new Error('场景6 仍残留硬编码 50分/20分');
+      if (allTexts.some((t) => /\d+分/.test(t))) {
+        throw new Error('场景6 模式条仍暴露逐次积分数字: ' + JSON.stringify(allTexts));
       }
       console.log('ALL_6_JS_SCENARIOS_OK');
     })().catch((e) => { console.error(e); process.exit(1); });

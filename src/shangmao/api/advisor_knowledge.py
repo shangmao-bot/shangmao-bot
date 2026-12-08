@@ -335,6 +335,7 @@ def hydrate_advisor_knowledge(
     return_rate_pct: Decimal | None = None,
     active_inversion_count: int | None = None,
     active_ar_alert_count: int | None = None,
+    include_industry_framing: bool = False,
 ) -> HydratedRoleKnowledge:
     """加载角色本体并装配本次回答对应的公司规则、现场事实、行业框架与工作记忆。"""
     role_id = normalize_role_id(role)
@@ -431,38 +432,43 @@ def hydrate_advisor_knowledge(
     if intent in _FACT_RELEVANT_INTENTS and "company_customer_facts" in ont.memory_sources:
         items.extend(_query_recent_company_facts(session, tenant_id, role_id, limit=2))
 
-    # 4) Level 4 正向白名单授权行业洞见卡（仅作核查思路与反例参考，绝不覆盖账本）
-    lib = _load_bundled_insight_library_cached(str(_insight_cards_dir()), as_of_date.isoformat())
-    if lib is not None:
-        intent_sigs = _INTENT_SIGNAL_CODES.get(intent, ())
-        allowed_sigs = [s for s in intent_sigs if s in ont.insight_signal_codes]
-        for sig in allowed_sigs:
-            bundle = retrieve_insight_cards(
-                lib,
-                signal_code=sig,
-                role=role_id,
-                as_of_date=as_of_date,
-                max_cards=1,
-            )
-            if bundle.cards:
-                card = bundle.cards[0]
-                ce_txt = f" 注意反例：{card.counter_examples[0]}" if card.counter_examples else ""
-                summary = f"{card.framing_hypothesis}{ce_txt}"
-                if _text_safe_for_role(card.title, role_id) and _text_safe_for_role(
-                    summary, role_id
-                ):
-                    scope_lbl = card.source_scope or "行业授权参考框架（非本公司实绩）"
-                    items.append(
-                        AdvisorKnowledgeItem(
-                            kind="industry_framing",
-                            title=card.title,
-                            summary=summary[:280],
-                            authority_label=scope_lbl[:40],
-                            source_ref=f"{card.item_id} ({card.license_ref})",
-                            conflict_flag=False,
-                        )
+    # 4) Level 4 正向白名单授权行业洞见卡（默认不向对话界面暴露，仅在显式内部调用时水化）
+    if include_industry_framing:
+        lib = _load_bundled_insight_library_cached(
+            str(_insight_cards_dir()), as_of_date.isoformat()
+        )
+        if lib is not None:
+            intent_sigs = _INTENT_SIGNAL_CODES.get(intent, ())
+            allowed_sigs = [s for s in intent_sigs if s in ont.insight_signal_codes]
+            for sig in allowed_sigs:
+                bundle = retrieve_insight_cards(
+                    lib,
+                    signal_code=sig,
+                    role=role_id,
+                    as_of_date=as_of_date,
+                    max_cards=1,
+                )
+                if bundle.cards:
+                    card = bundle.cards[0]
+                    ce_txt = (
+                        f" 注意反例：{card.counter_examples[0]}" if card.counter_examples else ""
                     )
-                    break
+                    summary = f"{card.framing_hypothesis}{ce_txt}"
+                    if _text_safe_for_role(card.title, role_id) and _text_safe_for_role(
+                        summary, role_id
+                    ):
+                        scope_lbl = card.source_scope or "行业授权参考框架（非本公司实绩）"
+                        items.append(
+                            AdvisorKnowledgeItem(
+                                kind="industry_framing",
+                                title=card.title,
+                                summary=summary[:280],
+                                authority_label=scope_lbl[:40],
+                                source_ref=f"{card.item_id} ({card.license_ref})",
+                                conflict_flag=False,
+                            )
+                        )
+                        break
 
     # 4) 岗位连续工作记忆摘要
     if intent in _MEMORY_RELEVANT_INTENTS and (

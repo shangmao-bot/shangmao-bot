@@ -36,7 +36,9 @@ from shangmao.db.session import rls_session
 from shangmao.geo import doctor_check_amap
 from shangmao.remote_brain import (
     RemoteBrainClient,
+    RemoteBrainEgressError,
     RemoteBrainOfflineError,
+    RemoteBrainResponseError,
     RemoteBrainUrlError,
     invoke_bleed_stop_diagnosis,
     invoke_churn_diagnosis,
@@ -56,6 +58,7 @@ from shangmao.sales.local_fallback_lists import (
 LocalCredentials = Annotated[HTTPBasicCredentials | None, Depends(HTTPBasic(auto_error=False))]
 _NO_STORE_HEADERS = {"Cache-Control": "no-store, private", "Pragma": "no-cache"}
 _MGMT_RADAR_ROLES: frozenset[str] = frozenset({"boss", "admin", "ops", "finance"})
+_FIN_RADAR_ROLES: frozenset[str] = frozenset({"boss", "admin", "finance"})
 _BOSS_OPS_ROLES: frozenset[str] = frozenset({"boss", "admin", "ops"})
 _STATIC_RADAR_HTML = Path(__file__).parent / "static" / "radar" / "index.html"
 
@@ -250,7 +253,7 @@ def build_outlet_radar_router(
                     "can_dismiss": ctx.role in _BOSS_OPS_ROLES and not ctx.is_demo,
                     "can_activate_cloud": ctx.role in BOSS_ADMIN_ROLES and not ctx.is_demo,
                     "can_diagnose_churn": is_mgmt,
-                    "can_diagnose_bleed_stop": is_mgmt,
+                    "can_diagnose_bleed_stop": ctx.role in _FIN_RADAR_ROLES,
                     "can_adopt_to_v2": is_mgmt and not ctx.is_demo,
                 },
             },
@@ -353,7 +356,9 @@ def build_outlet_radar_router(
                 key_path=key_path,
                 instance_label=body.instance_label,
             )
-        except RemoteBrainOfflineError as exc:
+        except RemoteBrainResponseError:
+            raise HTTPException(502, "云端返回激活响应格式异常") from None
+        except (RemoteBrainOfflineError, RemoteBrainEgressError) as exc:
             raise HTTPException(400, str(exc)) from None
 
         with rls_session(ctx.tenant_id, ctx.user_id, ctx.role, engine=app_engine()) as session:
@@ -402,7 +407,7 @@ def build_outlet_radar_router(
                     config_dir=folder,
                     http_client=http_cli,
                 )
-            except ValueError as exc:
+            except LookupError as exc:
                 raise HTTPException(404, str(exc)) from None
         return JSONResponse(headers=_NO_STORE_HEADERS, content=res)
 
@@ -414,7 +419,7 @@ def build_outlet_radar_router(
         demo: int = Query(default=0),
     ) -> JSONResponse:
         ctx = _resolve(
-            request, credentials, demo=demo, allowed_roles=_MGMT_RADAR_ROLES, is_write=False
+            request, credentials, demo=demo, allowed_roles=_FIN_RADAR_ROLES, is_write=False
         )
         require_same_origin(request)
         as_of = body.as_of_date or _today_shanghai()

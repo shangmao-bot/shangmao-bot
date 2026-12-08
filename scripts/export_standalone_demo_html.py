@@ -917,6 +917,9 @@ def export_standalone_demo_html(output_path: Path) -> dict[str, Any]:
                     ans = r.json()
                     if ans.get("engine_mode") != "permission_denied":
                         ans["engine_mode"] = "offline_demo"
+                    # 公开离线演示版严禁暴露内部方法论卡片与判断依据原文
+                    ans["judgment_context"] = []
+                    ans["role_stance"] = ""
                     intent_map[intent_key] = ans
                     _collect_doc_refs(ans, doc_refs)
                 role_buckets[bucket_key] = intent_map

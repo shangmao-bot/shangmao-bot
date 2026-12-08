@@ -40,14 +40,14 @@ from shangmao.auth.sessions import (
     revoke_user_sessions,
 )
 from shangmao.db.engine import app_engine
-from shangmao.db.session import STAFF_ROLES, owner_session, system_session
+from shangmao.db.session import _USER_IDENTIFIER, STAFF_ROLES, owner_session, system_session
 from shangmao.instance_env import trusted_instance_dir
 
 ALL_USER_ROLES: frozenset[str] = frozenset((*STAFF_ROLES, "sales"))
 ADMIN_USER_ROLES: frozenset[str] = frozenset({"boss", "admin"})
 
 _USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._@-]{1,63}$")
-_SALES_REP_RE = re.compile(r"^[\w.:@-]{1,64}$", re.UNICODE)
+_SALES_REP_RE = _USER_IDENTIFIER
 _TENANT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 
 ROLE_LABELS_ZH: dict[str, str] = {
@@ -131,7 +131,11 @@ def normalize_sales_rep_id(sales_rep_id: str | None) -> str | None:
     if not cleaned:
         return None
     if not _SALES_REP_RE.fullmatch(cleaned):
-        raise AuthError("绑定业务员标识不能包含空格或特殊注入字符（长度 1～64）", status_code=422)
+        raise AuthError(
+            "绑定业务员标识仅允许中英文字符、数字、括号、斜杠或单个空格"
+            "（长度 1～64，禁止特殊注入字符）",
+            status_code=422,
+        )
     return cleaned
 
 

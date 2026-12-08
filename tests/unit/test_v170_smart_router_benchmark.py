@@ -1013,8 +1013,12 @@ def test_v170_frontend_confirmation_bar_and_auto_default_in_node() -> None:
       if (!expBtn || !stdBtn || !freeBtn) {
         throw new Error('确认条缺少预期按钮');
       }
-      if (!expBtn.textContent.includes('50分') || !stdBtn.textContent.includes('15分')) {
-        throw new Error('确认条未动态显示价格: ' + expBtn.textContent + ' / ' + stdBtn.textContent);
+      if (expBtn.textContent !== '请专家团会诊' || stdBtn.textContent !== '请资深专家分析') {
+        throw new Error('确认条档位文案异常: ' + expBtn.textContent + ' / ' + stdBtn.textContent);
+      }
+      const hasBtnScore = [expBtn, stdBtn, freeBtn].some((b) => /\d+分/.test(b.textContent));
+      if (hasBtnScore) {
+        throw new Error('确认条按钮不应暴露具体积分数字');
       }
       // 3) 点击专家确认必须发送 trigger_source=user_confirmed + confirm_token + chosen_tier=expert
       expBtn.click();
@@ -1055,9 +1059,12 @@ def test_v170_frontend_confirmation_bar_and_auto_default_in_node() -> None:
         throw new Error('team_expert_busy 转日常载荷错误: ' + JSON.stringify(posted[2]));
       }
       const hasStdPending = nodes.some(
-        (n) => n.textContent && n.textContent.includes('日常参谋（≤15分）研判中'),
+        (n) => n.textContent && n.textContent.includes('资深专家研判中'),
       );
-      if (!hasStdPending) throw new Error('日常参谋 pending 态未明示 ≤15分');
+      if (!hasStdPending) throw new Error('资深专家 pending 态未显示「资深专家研判中」');
+      if (nodes.some((n) => n.textContent && n.textContent.includes('≤15分'))) {
+        throw new Error('pending 态不应暴露具体积分数字');
+      }
       console.log('V170_FRONTEND_CONFIRM_OK');
     })().catch((e) => { console.error(e); process.exit(1); });
     """

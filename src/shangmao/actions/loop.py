@@ -111,6 +111,7 @@ def _require_rls_session_context(
     *,
     expected_role: str | None = None,
     expected_user_id: str | None = None,
+    allow_admin_role_lens: bool = False,
 ) -> tuple[str, str, str]:
     """强制校验 PG 会话 GUC（tenant_id/role/user_id），杜绝脱敏开关伪造或静默空读。"""
     t_id = _require_non_empty_str(tenant_id, "tenant_id")
@@ -130,7 +131,11 @@ def _require_rls_session_context(
         )
     if s_tenant != t_id:
         raise PermissionError(f"租户上下文不匹配：会话 {s_tenant!r} != 入参 {t_id!r}")
-    if expected_role is not None and s_role != expected_role:
+    if (
+        expected_role is not None
+        and s_role != expected_role
+        and not (allow_admin_role_lens and s_role in ("boss", "admin"))
+    ):
         raise PermissionError(f"角色上下文不匹配：会话 {s_role!r} != 入参 {expected_role!r}")
     if expected_user_id is not None and s_user != expected_user_id:
         raise PermissionError(f"用户上下文不匹配：会话 {s_user!r} != 入参 {expected_user_id!r}")
@@ -1352,6 +1357,7 @@ def get_role_home_today_todos(
     daily_push_cap: int = MAX_DAILY_PUSH_CAP,
     unlocked_capability_bits: Iterable[str] | None = None,
     library: StrategyCardLibrary | None = None,
+    allow_admin_role_lens: bool = False,
 ) -> RoleHomeReport:
     """生成岗位首页“今日要办”（强制绑定会话 GUC + RLS 隔离 + daily_push_cap <= 3 防刷屏）。"""
     clean_role = _require_non_empty_str(role, "role")
@@ -1359,7 +1365,11 @@ def get_role_home_today_todos(
         raise ValueError(f"非法岗位角色: {clean_role!r}")
     clean_uid = _require_non_empty_str(user_id, "user_id")
     t_id, _s_role, _s_user = _require_rls_session_context(
-        session, tenant_id, expected_role=clean_role, expected_user_id=clean_uid
+        session,
+        tenant_id,
+        expected_role=clean_role,
+        expected_user_id=clean_uid,
+        allow_admin_role_lens=allow_admin_role_lens,
     )
     if isinstance(daily_push_cap, bool) or not isinstance(daily_push_cap, int):
         raise ValueError("daily_push_cap 必须为整数")

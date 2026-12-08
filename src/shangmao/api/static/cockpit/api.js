@@ -186,18 +186,45 @@
     }
   }
 
-  async function req(method, path, body, extraHeaders) {
+  function resolveTimeoutMs(path, opts) {
+    if (opts && typeof opts.timeoutMs === "number" && opts.timeoutMs > 0) {
+      return opts.timeoutMs;
+    }
+    const p = String(path || "");
+    if (/\/api\/admin\/updates\/|\/sync|\/import|\/export|\/download|\/backup|\/restore|\/modules\/compose|\/radar\/refresh/.test(p)) {
+      return 180000;
+    }
+    return 60000;
+  }
+
+  async function req(method, path, body, extraHeaders, opts) {
     const headers = Object.assign({ "X-SMB-CSRF": "1" }, extraHeaders || {});
     if (!global.__SMB_OFFLINE_STANDALONE__ && COCKPIT_BUILD && !headers["X-Cockpit-Build"]) {
       headers["X-Cockpit-Build"] = COCKPIT_BUILD;
     }
     if (body !== undefined) headers["Content-Type"] = "application/json";
-    const resp = await fetch(withDemo(path), {
-      method,
-      headers,
-      credentials: "same-origin",
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
+    const hasAbort = typeof AbortController === "function";
+    const ctrl = hasAbort ? new AbortController() : null;
+    const timeoutMs = resolveTimeoutMs(path, opts);
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+    let resp;
+    try {
+      const fetchOpts = {
+        method,
+        headers,
+        credentials: "same-origin",
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      };
+      if (ctrl) fetchOpts.signal = ctrl.signal;
+      resp = await fetch(withDemo(path), fetchOpts);
+    } catch (fetchErr) {
+      if (fetchErr && fetchErr.name === "AbortError") {
+        throw new Error("请求超时，请检查本机服务状态后重试");
+      }
+      throw fetchErr;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
     const staleHdr =
       resp && resp.headers && typeof resp.headers.get === "function"
         ? resp.headers.get("X-Cockpit-Assets-Stale")
@@ -444,11 +471,11 @@
     isDemoQuery,
     withDemo,
     buildSwitchUrl,
-    get: (path, filterState) => req("GET", `${path}${queryString(filterState)}`),
-    post: (path, body, extraHeaders) => req("POST", path, body, extraHeaders),
-    put: (path, body, extraHeaders) => req("PUT", path, body, extraHeaders),
-    patch: (path, body, extraHeaders) => req("PATCH", path, body, extraHeaders),
-    del: (path, extraHeaders) => req("DELETE", path, undefined, extraHeaders),
+    get: (path, filterState, opts) => req("GET", `${path}${queryString(filterState)}`, undefined, undefined, opts),
+    post: (path, body, extraHeaders, opts) => req("POST", path, body, extraHeaders, opts),
+    put: (path, body, extraHeaders, opts) => req("PUT", path, body, extraHeaders, opts),
+    patch: (path, body, extraHeaders, opts) => req("PATCH", path, body, extraHeaders, opts),
+    del: (path, extraHeaders, opts) => req("DELETE", path, undefined, extraHeaders, opts),
     openDetailLink,
     cockpitBuild: COCKPIT_BUILD,
     handleStaleAssets,

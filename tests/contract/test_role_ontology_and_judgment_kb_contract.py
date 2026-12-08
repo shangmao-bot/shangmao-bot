@@ -280,7 +280,8 @@ def test_advisor_role_ontology_hydration_and_downward_lens_api(
         assert len(b_ans["role_boundaries"]) >= 2
         kb_items = b_ans["judgment_context"]
         assert any(it["kind"] == "company_rule" and it["conflict_flag"] is True for it in kb_items)
-        assert any(it["kind"] == "industry_framing" for it in kb_items)
+        # v1.7.2：正式版与演示版默认不把行业方法论参考框架卡片暴露到对话界面/响应中
+        assert all(it["kind"] != "industry_framing" for it in kb_items)
 
         # 老板向下切到「一线销售」视角看 overview：必须零财务敏感词、零 fin_cost 规则
         reset_advisor_rate_limits()

@@ -16,7 +16,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -56,6 +55,7 @@ from shangmao.modules.spec import (
     ModuleSpec,
     VisibilityScope,
 )
+from shangmao.remote_brain.client import _env_flag_enabled
 from shangmao.security.egress import DataEgressGuard, EgressContext, EgressPolicy
 from shangmao.v2_runtime import V2RuntimeContext, load_v2_runtime_context
 
@@ -567,22 +567,58 @@ _KEYWORD_RULES: tuple[tuple[tuple[str, ...], str, str, str, dict[str, Any], int]
 )
 
 
-def _extract_exclusions(lower_text: str) -> tuple[set[str], set[str]]:
-    """解析用户的删除/不要意图，在“再加/加上/增加/并/标点”处截断否定窗口，防止误杀新增目标。"""
+_NEGATE_KEYWORD_MAP: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    kw: (wtypes, ds_ids)
+    for targets, wtypes, ds_ids in _NEGATE_TARGETS
+    for kw in targets
+}
+_NEGATE_KW_ALT = "|".join(
+    re.escape(kw) for kw in sorted(_NEGATE_KEYWORD_MAP, key=len, reverse=True)
+)
+_NEGATE_VERB_ALT = "|".join(
+    re.escape(v) for v in sorted(_NEGATE_VERBS, key=len, reverse=True)
+)
+_NEGATE_KW_SINGLE_RE = re.compile(_NEGATE_KW_ALT)
+_NEGATE_KW_LIST_PAT = (
+    rf"(?:{_NEGATE_KW_ALT})(?:图|表|卡|模块|组件)?"
+    rf"(?:\s*(?:[、和与及/]\s*)?(?:{_NEGATE_KW_ALT})(?:图|表|卡|模块|组件)?)*"
+)
+_DOUBLE_NEGATE_RE = re.compile(
+    r"(?:不要|别|不用|无需|不必)\s*(?:去掉|删掉|删除|移除|去除|隐藏|关闭|取消)"
+)
+_NEGATE_BA_SPAN_RE = re.compile(
+    rf"把\s*(?:那个|这个)?\s*({_NEGATE_KW_LIST_PAT})\s*(?:都|也|先)?\s*(?:{_NEGATE_VERB_ALT})(?:了|掉)?"
+)
+_NEGATE_PREFIX_SPAN_RE = re.compile(
+    rf"(?:{_NEGATE_VERB_ALT})(?:掉|了)?(?:[看加放的用]|展示|显示|保留|那个|这个){{0,2}}({_NEGATE_KW_LIST_PAT})"
+)
+_NEGATE_SUFFIX_SPAN_RE = re.compile(
+    rf"({_NEGATE_KW_LIST_PAT})\s*(?:都|也|先)?\s*(?:{_NEGATE_VERB_ALT})(?:了|掉)?"
+)
+
+
+def _split_exclusions_and_positive_text(lower_text: str) -> tuple[set[str], set[str], str]:
+    """精准剥离否定短语跨度（先消解双重否定并保留同行正向保留诉求），避免误删共句指标。"""
     excluded_wtypes: set[str] = set()
     excluded_ds: set[str] = set()
-    clauses = re.split(r"(?:再加|加上|增加|新增|补充|还有|以及|并且|[，。；,\.])", lower_text)
-    for clause in clauses:
-        if not any(v in clause for v in _NEGATE_VERBS):
-            continue
-        for verb in _NEGATE_VERBS:
-            if verb not in clause:
-                continue
-            for targets, wtypes, ds_ids in _NEGATE_TARGETS:
-                for kw in targets:
-                    if re.search(rf"{re.escape(verb)}.{{0,8}}{re.escape(kw)}", clause):
-                        excluded_wtypes.update(wtypes)
-                        excluded_ds.update(ds_ids)
+
+    def _consume_span(mm: re.Match[str]) -> str:
+        for kw_match in _NEGATE_KW_SINGLE_RE.finditer(mm.group(1)):
+            wtypes, ds_ids = _NEGATE_KEYWORD_MAP[kw_match.group(0)]
+            excluded_wtypes.update(wtypes)
+            excluded_ds.update(ds_ids)
+        return " "
+
+    normalized = _DOUBLE_NEGATE_RE.sub("保留", lower_text)
+    remaining = _NEGATE_BA_SPAN_RE.sub(_consume_span, normalized)
+    remaining = _NEGATE_PREFIX_SPAN_RE.sub(_consume_span, remaining)
+    remaining = _NEGATE_SUFFIX_SPAN_RE.sub(_consume_span, remaining)
+    return excluded_wtypes, excluded_ds, re.sub(r"\s+", " ", remaining).strip()
+
+
+def _extract_exclusions(lower_text: str) -> tuple[set[str], set[str]]:
+    """解析用户的删除/不要意图，兼容动宾与宾动中文表达。"""
+    excluded_wtypes, excluded_ds, _ = _split_exclusions_and_positive_text(lower_text)
     return excluded_wtypes, excluded_ds
 
 
@@ -649,7 +685,7 @@ def _compose_offline_fallback(
         )
 
     allowed_ids = {ds.dataset_id for ds in list_datasets_for_role(viewer.role)}
-    excluded_wtypes, excluded_ds = _extract_exclusions(lower)
+    excluded_wtypes, excluded_ds, positive_lower = _split_exclusions_and_positive_text(lower)
 
     sections_data: list[dict[str, Any]] = []
     seen_ds: set[str] = set()
@@ -672,16 +708,18 @@ def _compose_offline_fallback(
 
     denied_mentions: list[str] = []
     added_widgets: list[dict[str, Any]] = []
+    cap_hit = False
     for keywords, ds_id, wtype, wtitle, params, pc_cols in _KEYWORD_RULES:
         if ds_id in excluded_ds or wtype in excluded_wtypes:
             continue
-        if any(k in lower for k in keywords):
+        if any(k in positive_lower for k in keywords):
             if ds_id not in allowed_ids:
                 denied_mentions.append(DATASET_CATALOG[ds_id].title)
                 continue
             if ds_id in seen_ds:
                 continue
             if total_widgets >= MAX_WIDGETS_PER_MODULE:
+                cap_hit = True
                 break
             seen_ds.add(ds_id)
             total_widgets += 1
@@ -720,6 +758,21 @@ def _compose_offline_fallback(
             explanation=(
                 f"当前岗位（{viewer.role}）无权选用「{'、'.join(denied_mentions[:3])}」等受限数据。"
                 "已按安全红线自动拦截，请选择本岗位权限内的经营模块。"
+            ),
+            sanitization=sanitization,
+            suggested_datasets=catalog_metadata_for_role(
+                viewer.role, session=session, viewer=viewer
+            )[:6],
+            fallback_notice=fallback_notice,
+        )
+
+    if total_widgets == 0 and base_spec is not None and (excluded_wtypes or excluded_ds):
+        return ComposeOutcome(
+            mode="unsupported",
+            engine="offline_rule_fallback",
+            explanation=(
+                "每个模块至少需保留 1 张数据卡片，无法把现有卡片全部移除；"
+                "请至少保留 1 张卡片或同时补充新指标。"
             ),
             sanitization=sanitization,
             suggested_datasets=catalog_metadata_for_role(
@@ -828,11 +881,12 @@ def _compose_offline_fallback(
         session, viewer, filters, final_plan, vscope, list(final_plan.resolved_allowed_roles)
     )
     picked_names = "、".join(w.title for _s, w in final_plan.spec.all_widgets())
-    extra_note = (
-        f"（已自动忽略当前岗位无权的指标：{'、'.join(denied_mentions[:2])}）"
-        if denied_mentions
-        else ""
-    )
+    notes: list[str] = []
+    if denied_mentions:
+        notes.append(f"已自动忽略当前岗位无权的指标：{'、'.join(denied_mentions[:2])}")
+    if cap_hit:
+        notes.append(f"已达单模块最多 {MAX_WIDGETS_PER_MODULE} 张卡片上限，超出部分未再添加")
+    extra_note = f"（{'；'.join(notes)}）" if notes else ""
     return ComposeOutcome(
         mode="compose",
         engine="offline_rule_fallback",
@@ -861,7 +915,7 @@ def _resolve_zero_egress_policy(
     v2_runtime: V2RuntimeContext | None = None,
 ) -> tuple[bool, str]:
     """Fail-Closed 核查零外传策略：全局开关或租户 V2 锁为纯本地模式/锁校验异常时一律禁出网。"""
-    if os.getenv("SMB_ZERO_EGRESS") == "1":
+    if _env_flag_enabled("SMB_ZERO_EGRESS"):
         return (
             True,
             "已启用全局零外传开关（SMB_ZERO_EGRESS=1），拒绝调用外部大模型，已自动切换本地零出网规则模式。",
@@ -1004,7 +1058,7 @@ def run_compose_llm_no_db(
             fallback_notice=ctx.egress_block_notice
             or "当前租户策略禁止外部大模型出网，已切换本地零出网规则模式。",
         )
-    if os.getenv("SMB_ZERO_EGRESS") == "1":
+    if _env_flag_enabled("SMB_ZERO_EGRESS"):
         return LLMDraftResult(
             use_offline_fallback=True,
             fallback_notice="已启用全局零外传开关（SMB_ZERO_EGRESS=1），已切换本地零出网规则模式。",

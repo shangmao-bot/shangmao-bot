@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Literal
 
@@ -254,8 +255,23 @@ _SHORT_FOLLOWUP_CUES: tuple[str, ...] = (
     "怎么弄",
     "怎么看",
     "那呢",
+    "那上个月呢",
+    "上个月呢",
+    "上月呢",
+    "去年呢",
+    "去年同期呢",
+    "同比呢",
+    "环比呢",
+    "这个月呢",
+    "那本月呢",
+    "还有别的吗",
 )
 _SHORT_FOLLOWUP_CAUSAL_RE = re.compile(r"(?:为什么|为啥|啥原因|怎么破|怎么解决|怎么救|怎么挽回)")
+_OFFTOPIC_CHITCHAT_RE = re.compile(
+    r"^(?:今天)?天气(?:怎么样|如何)|写[首一]?诗|讲个?笑话|唱[首一]?歌|"
+    r"帮我写(?:代码|作文|小说)|你是谁|你叫什么(?:名字)?|介绍一下你?自己|你能(?:干嘛|做什么)|你会什么"
+)
+_HAS_CONTENT_CHAR_RE = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]")
 
 # Step 4：软件售后/运维/计费/权限/接入词表（命中即 L0 0 分，无付费按钮）
 _SOFTWARE_SUPPORT_RE = re.compile(
@@ -271,13 +287,15 @@ _SOFTWARE_SUPPORT_RE = re.compile(
     r"一直转圈|卡顿|很卡|连不上|断网|超时报错|"
     r"(?:报错|错误|状态码|返回|http)\s*(?:502|500|404|403|409)|"
     r"(?:502|500|404|403|409)\s*(?:报错|错误)|端口\s*8000|8000\s*端口|"
+    r"(?<!\d)8000(?!(?:\d|\s*(?:元|块|万|箱|件|瓶|盒|袋|家|单|斤|吨|个))).{0,10}(?:打不开|连不上|访问不了|端口|地址|服务|页面)|"
+    r"(?:打不开|连不上|访问不了|端口|地址).{0,10}(?<!\d)8000(?!(?:\d|\s*(?:元|块|万|箱|件|瓶|盒|袋|家|单|斤|吨|个)))|"
     r"清缓存|清空缓存|刷新页面|浏览器缓存|微信打开|微信里打不开|手机版|手机端|扫码登录|二维码|平板横屏|"
     r"企业微信|企微|webhook|电子回单|"
     r"积分怎么算|扣分规则|怎么扣分|收费标准|价格表|多少钱一次|怎么充值|充值码|激活码|领激活码|买积分|购买积分|续费|"
     r"积分余额|扣了多少积分|赠分|送的.{0,6}积分|免确认开关|自动扣分上限|"
     r"微信支付|支付宝|开票|发票|对公转账|怎么退分|退积分|扣错了|多扣了|乱扣分|能不能退|"
     r"自有大模型|自有模型|byok|api\s*key|apikey|ollama|配大模型|配置模型|切换模型|deepseek|token|只读令牌|api接口|"
-    r"数据安全|会上传吗|隐私保护|隐私授权|脱敏外发|泄露数据|本地部署|局域网|外网访问|端口|8000|重启服务|开机自启|"
+    r"数据安全|会上传吗|隐私保护|隐私授权|脱敏外发|泄露数据|本地部署|局域网|外网访问|端口|重启服务|开机自启|"
     r"防火墙|clash|代理连不上|备份|迁移数据|日志文件|定时自动同步|健康检查|环境自检|postgresql|开源协议|"
     r"没有权限|无权限|权限怎么开|新增用户|添加员工|改角色|切换角色|角色视角|演示模式|demo模式|离线演示|测试数据|"
     r"打标签|维度树|阈值在哪里|挂起区样本|撤销.{0,8}规则|悬浮球|语音输入|怎么设置.{0,10}表|抬头名称|"
@@ -388,6 +406,131 @@ class SmartRouteResult:
     matched_expert_term: str = ""
 
 
+@dataclass(frozen=True)
+class TurnPreprocessResult:
+    """全通道共用的前置口语预处理结果（本地/演示/BYOK/云端一致生效）。"""
+
+    is_chitchat_or_empty: bool
+    reason: str
+    cleaned_message: str
+    normalized_message: str
+    effective_intent: str
+    inherited_context: bool = False
+
+
+def preprocess_advisor_turn(
+    message: str,
+    *,
+    prev_intent: str | None = None,
+    prev_turn_age_seconds: float | None = None,
+    explicit_intent: str | None = None,
+) -> TurnPreprocessResult:
+    """执行 Step 1~3 前置预处理：空白/表情/闲聊拦截、方言纠错重分类、10 分钟短追问继承。"""
+    cleaned, has_q = _strip_polite_affixes(message)
+    normalized = _normalize_dialect(cleaned)
+    p_intent = str(prev_intent or "").strip().lower()
+    has_fresh_prev = bool(
+        p_intent
+        and p_intent in ai_advisor._VALID_EXPLICIT_INTENTS
+        and prev_turn_age_seconds is not None
+        and 0.0 <= float(prev_turn_age_seconds) <= 600.0
+    )
+
+    nfkc_cleaned = unicodedata.normalize("NFKC", cleaned)
+    if not cleaned or _HAS_CONTENT_CHAR_RE.search(nfkc_cleaned) is None:
+        return TurnPreprocessResult(
+            is_chitchat_or_empty=True,
+            reason="empty_or_emoji",
+            cleaned_message=cleaned,
+            normalized_message=normalized,
+            effective_intent="help",
+        )
+
+    compact_no_punct = _PUNCT_STRIP_RE.sub("", nfkc_cleaned).lower()
+    if (not has_q) and compact_no_punct in _EXACT_CHITCHAT_TEST_SET:
+        return TurnPreprocessResult(
+            is_chitchat_or_empty=True,
+            reason="exact_chitchat_or_test",
+            cleaned_message=cleaned,
+            normalized_message=normalized,
+            effective_intent="help",
+        )
+
+    is_pure_digits = compact_no_punct.isdigit() and not any(
+        k in cleaned for k in ("单", "号", "年", "月")
+    )
+    if is_pure_digits and not has_fresh_prev and not (
+        explicit_intent and explicit_intent.strip().lower() in ai_advisor._VALID_EXPLICIT_INTENTS
+    ):
+        return TurnPreprocessResult(
+            is_chitchat_or_empty=True,
+            reason="pure_digits",
+            cleaned_message=cleaned,
+            normalized_message=normalized,
+            effective_intent="help",
+        )
+
+    if _OFFTOPIC_CHITCHAT_RE.search(cleaned) and _BUSINESS_DOMAIN_RE.search(normalized) is None:
+        return TurnPreprocessResult(
+            is_chitchat_or_empty=True,
+            reason="offtopic_chitchat",
+            cleaned_message=cleaned,
+            normalized_message=normalized,
+            effective_intent="help",
+        )
+
+    if explicit_intent and explicit_intent.strip().lower() in ai_advisor._VALID_EXPLICIT_INTENTS:
+        base_intent = explicit_intent.strip().lower()
+        return TurnPreprocessResult(
+            is_chitchat_or_empty=False,
+            reason="explicit_intent",
+            cleaned_message=cleaned,
+            normalized_message=normalized,
+            effective_intent=base_intent,
+            inherited_context=False,
+        )
+
+    if is_pure_digits and has_fresh_prev:
+        return TurnPreprocessResult(
+            is_chitchat_or_empty=False,
+            reason="digit_followup",
+            cleaned_message=cleaned,
+            normalized_message=normalized,
+            effective_intent=p_intent,
+            inherited_context=True,
+        )
+
+    # 仅在未命中特定业务意图（仍落 overview）时，再用方言纠错后文本重判
+    # （防“停购->客户流失”误抢假流失）
+    raw_intent = ai_advisor.classify_advisor_intent(message)
+    effective_intent = (
+        ai_advisor.classify_advisor_intent(normalized)
+        if raw_intent == "overview" and normalized
+        else raw_intent
+    )
+
+    inherited_context = False
+    if (
+        len(cleaned) <= 8
+        and p_intent
+        and p_intent in ai_advisor._VALID_EXPLICIT_INTENTS
+        and prev_turn_age_seconds is not None
+        and 0.0 <= float(prev_turn_age_seconds) <= 600.0
+        and any(cue in cleaned for cue in _SHORT_FOLLOWUP_CUES)
+    ):
+        inherited_context = True
+        effective_intent = p_intent
+
+    return TurnPreprocessResult(
+        is_chitchat_or_empty=False,
+        reason="ok",
+        cleaned_message=cleaned,
+        normalized_message=normalized,
+        effective_intent=effective_intent,
+        inherited_context=inherited_context,
+    )
+
+
 def _strip_polite_affixes(raw: str) -> tuple[str, bool]:
     s = _ZERO_WIDTH_RE.sub("", str(raw or "")).strip()
     s = _MULTI_SPACE_RE.sub(" ", s)
@@ -459,6 +602,10 @@ def route_advisor_message(
     # ---------- Step 3：10 分钟内短追问继承（<=8 字 + 追问词 + <=600s） ----------
     inherited_context = False
     effective_intent = intent
+    if effective_intent == "overview" and normalized:
+        reclassified = ai_advisor.classify_advisor_intent(normalized)
+        if reclassified != "overview":
+            effective_intent = reclassified
     p_intent = str(prev_intent or "").strip().lower()
     if (
         len(cleaned) <= 8

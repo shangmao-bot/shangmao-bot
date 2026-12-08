@@ -11,13 +11,16 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import gzip
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
 import socket
+import stat
 import time
 from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address
@@ -41,6 +44,7 @@ from cryptography.hazmat.primitives.serialization import (
 from shangmao import __version__ as SHANGMAO_VERSION
 from shangmao.config import config_directory
 from shangmao.remote_brain.anonymizer import (
+    RemoteBrainResponseError,
     SessionAnonMap,
     validate_remote_brain_outbound,
 )
@@ -264,12 +268,41 @@ def validate_cloud_base_url(
     return normalized
 
 
+def _read_ed25519_private_key_secure(key_path: Path) -> Ed25519PrivateKey:
+    """使用 O_NOFOLLOW + fstat 读取常规私钥文件并在需要时收紧为 0o600。"""
+    if key_path.is_symlink():
+        raise RemoteBrainOfflineError("本地认证私钥路径禁止为符号链接")
+    try:
+        o_rdonly = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(key_path), o_rdonly)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise RemoteBrainOfflineError("本地认证私钥路径必须为常规文件")
+            if os.name != "nt" and (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+                os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "rb") as fobj:
+                fd = -1
+                raw = fobj.read()
+        finally:
+            if fd != -1:
+                os.close(fd)
+        return Ed25519PrivateKey.from_private_bytes(raw)
+    except RemoteBrainOfflineError:
+        raise
+    except Exception as exc:
+        raise RemoteBrainOfflineError(
+            f"本地认证私钥读取或解析失败（{type(exc).__name__}）"
+        ) from None
+
+
 def ensure_local_ed25519_keypair(key_path: Path) -> tuple[Ed25519PrivateKey, str, str]:
-    """读取或生成 0o600 本机持久化 Ed25519 密钥对，返回 (privkey, pubkey_b64, fingerprint)。"""
+    """读取或原子生成 0o600 本机持久化 Ed25519 密钥对，返回 (privkey, pubkey_b64, fingerprint)。"""
+    if key_path.is_symlink():
+        raise RemoteBrainOfflineError("本地认证私钥路径禁止为符号链接")
     key_path.parent.mkdir(parents=True, exist_ok=True)
-    if key_path.is_file():
-        raw = key_path.read_bytes()
-        priv = Ed25519PrivateKey.from_private_bytes(raw)
+    if key_path.exists():
+        priv = _read_ed25519_private_key_secure(key_path)
     else:
         priv = Ed25519PrivateKey.generate()
         raw = priv.private_bytes(
@@ -277,8 +310,29 @@ def ensure_local_ed25519_keypair(key_path: Path) -> tuple[Ed25519PrivateKey, str
             format=PrivateFormat.Raw,
             encryption_algorithm=NoEncryption(),
         )
-        key_path.write_bytes(raw)
-        os.chmod(key_path, 0o600)
+        o_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        tmp_path = key_path.with_name(f".{key_path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+        fd = os.open(str(tmp_path), o_flags, 0o600)
+        try:
+            try:
+                os.write(fd, raw)
+                if os.name != "nt":
+                    os.fchmod(fd, 0o600)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            try:
+                os.link(tmp_path, key_path)
+            except FileExistsError:
+                priv = _read_ed25519_private_key_secure(key_path)
+            except OSError:
+                if key_path.exists() or key_path.is_symlink():
+                    priv = _read_ed25519_private_key_secure(key_path)
+                else:
+                    os.replace(tmp_path, key_path)
+        finally:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
     pub_raw = priv.public_key().public_bytes(encoding=Encoding.Raw, format=PublicFormat.Raw)
     pub_b64 = base64.b64encode(pub_raw).decode("ascii")
     fingerprint = hashlib.sha256(pub_raw).hexdigest()[:16]
@@ -300,23 +354,32 @@ def sign_canonical_request(
 
 
 def _decrypt_x25519_envelope(
-    envelope: dict[str, Any], client_x25519_priv: X25519PrivateKey
+    envelope: Any, client_x25519_priv: X25519PrivateKey
 ) -> dict[str, Any]:
-    server_pub_bytes = base64.b64decode(str(envelope["ephemeral_server_pubkey_b64"]), validate=True)
-    nonce = base64.b64decode(str(envelope["nonce_b64"]), validate=True)
-    ciphertext = base64.b64decode(str(envelope["ciphertext_b64"]), validate=True)
-    server_pub = X25519PublicKey.from_public_bytes(server_pub_bytes)
-    shared = client_x25519_priv.exchange(server_pub)
-    aes_key = HKDF(
-        algorithm=hashes.SHA256(),
-        length=32,
-        salt=None,
-        info=b"shangmao-brain-cloud-job-v1",
-    ).derive(shared)
-    plaintext = AESGCM(aes_key).decrypt(nonce, ciphertext, server_pub_bytes)
-    parsed = json.loads(plaintext.decode("utf-8"))
+    if not isinstance(envelope, dict):
+        raise RemoteBrainResponseError("异步加密回包信封格式非法")
+    try:
+        server_pub_bytes = base64.b64decode(
+            str(envelope["ephemeral_server_pubkey_b64"]), validate=True
+        )
+        nonce = base64.b64decode(str(envelope["nonce_b64"]), validate=True)
+        ciphertext = base64.b64decode(str(envelope["ciphertext_b64"]), validate=True)
+        server_pub = X25519PublicKey.from_public_bytes(server_pub_bytes)
+        shared = client_x25519_priv.exchange(server_pub)
+        aes_key = HKDF(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=None,
+            info=b"shangmao-brain-cloud-job-v1",
+        ).derive(shared)
+        plaintext = AESGCM(aes_key).decrypt(nonce, ciphertext, server_pub_bytes)
+        parsed = json.loads(plaintext.decode("utf-8"))
+    except Exception as exc:
+        raise RemoteBrainResponseError(
+            f"异步加密回包解密或解析失败: {type(exc).__name__}"
+        ) from None
     if not isinstance(parsed, dict):
-        raise RemoteBrainOfflineError("异步加密回包解密结果非法")
+        raise RemoteBrainResponseError("异步加密回包解密结果非法")
     return parsed
 
 
@@ -338,12 +401,32 @@ class RemoteBrainClient:
         credentials: RemoteBrainCredentials | None = None,
         http_client: httpx.Client | None = None,
         timeout_seconds: float = 20.0,
+        async_poll_timeout_seconds: float | None = None,
     ) -> None:
         self._tenant_id = tenant_id
         self._config_dir = config_dir
         self._creds = credentials
         self._external_client = http_client
         self._timeout = timeout_seconds
+        if async_poll_timeout_seconds is None:
+            raw_pt = os.environ.get("SMB_REMOTE_BRAIN_POLL_TIMEOUT_SECONDS", "").strip()
+            try:
+                parsed_pt = float(raw_pt) if raw_pt else 30.0
+                async_poll_timeout_seconds = parsed_pt if math.isfinite(parsed_pt) else 30.0
+            except ValueError:
+                async_poll_timeout_seconds = 30.0
+        eff_pt = float(async_poll_timeout_seconds)
+        self._async_poll_timeout = min(300.0, max(0.5, eff_pt if math.isfinite(eff_pt) else 30.0))
+
+    @staticmethod
+    def _parse_json_dict(resp: httpx.Response, label: str) -> dict[str, Any]:
+        try:
+            data = resp.json()
+        except Exception:
+            raise RemoteBrainResponseError(f"{label}返回非 JSON 响应") from None
+        if not isinstance(data, dict):
+            raise RemoteBrainResponseError(f"{label}返回结构非 JSON 对象")
+        return dict(data)
 
     def _assert_egress_allowed(self) -> None:
         locked, reason = is_zero_egress_locked(self._tenant_id, self._config_dir)
@@ -432,11 +515,14 @@ class RemoteBrainClient:
         resp = self._send("POST", "/v1/auth/activate", raw, signed=False)
         if resp.status_code != 200:
             raise RemoteBrainOfflineError(f"激活失败 (HTTP {resp.status_code})")
-        data = dict(resp.json())
+        data = self._parse_json_dict(resp, "云端激活")
+        inst_id = str(data.get("instance_id") or "").strip()
+        if not inst_id:
+            raise RemoteBrainResponseError("云端激活缺少 instance_id")
         data["pubkey_fingerprint"] = fingerprint
         self._creds = RemoteBrainCredentials(
             base_url=normalized_url,
-            instance_id=str(data["instance_id"]),
+            instance_id=inst_id,
             key_path=key_path,
         )
         return data
@@ -445,7 +531,7 @@ class RemoteBrainClient:
         resp = self._send("GET", "/v1/brain/capabilities", b"", signed=True)
         if resp.status_code != 200:
             raise RemoteBrainOfflineError(f"获取云端能力失败 (HTTP {resp.status_code})")
-        return dict(resp.json())
+        return self._parse_json_dict(resp, "获取云端能力")
 
     def score_outlets(
         self,
@@ -469,7 +555,7 @@ class RemoteBrainClient:
             resp = self._send("POST", "/v1/brain/outlet-scoring", wire_body, extra_headers=extra)
             if resp.status_code != 200:
                 raise RemoteBrainOfflineError(f"云端售点重算失败 (HTTP {resp.status_code})")
-            return dict(resp.json())
+            return self._parse_json_dict(resp, "云端售点重算")
 
         # 大盘异步模式：临时生成 X25519 密钥对，云端内存队列仅保存密文
         ephemeral_priv = X25519PrivateKey.generate()
@@ -489,20 +575,35 @@ class RemoteBrainClient:
         )
         if submit.status_code != 202:
             raise RemoteBrainOfflineError(f"提交异步售点作业失败 (HTTP {submit.status_code})")
-        job_id = str(submit.json()["job_id"])
+        sdata = self._parse_json_dict(submit, "提交异步售点作业")
+        job_id = str(sdata.get("job_id") or "").strip()
+        if not job_id:
+            raise RemoteBrainResponseError("异步售点作业缺少 job_id")
 
-        for _ in range(10):
+        deadline = time.monotonic() + self._async_poll_timeout
+        backoff = 0.05 if self._external_client is not None else 0.2
+        max_sleep = 0.05 if self._external_client is not None else 2.0
+        while True:
             poll = self._send("GET", f"/v1/brain/outlet-scoring/jobs/{job_id}", b"")
             if poll.status_code != 200:
                 raise RemoteBrainOfflineError(f"拉取异步作业结果失败 (HTTP {poll.status_code})")
-            pdata = poll.json()
-            if pdata.get("status") == "completed":
+            pdata = self._parse_json_dict(poll, "拉取异步作业结果")
+            st = str(pdata.get("status") or "")
+            if st == "completed":
                 if pdata.get("encrypted_result") is not None:
                     return _decrypt_x25519_envelope(pdata["encrypted_result"], ephemeral_priv)
                 if pdata.get("result") is not None:
+                    if not isinstance(pdata["result"], dict):
+                        raise RemoteBrainResponseError("异步作业 result 非 JSON 对象")
                     return dict(pdata["result"])
                 raise RemoteBrainOfflineError("异步作业回包缺少结果体")
-            time.sleep(0.1)
+            if st == "failed":
+                raise RemoteBrainOfflineError("异步售点作业在云端执行失败")
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            time.sleep(min(backoff, rem))
+            backoff = min(max_sleep, backoff * 1.6)
         raise RemoteBrainOfflineError("异步售点作业轮询超时")
 
     def diagnose_expert(
@@ -519,4 +620,4 @@ class RemoteBrainClient:
             raise PermissionError("当前岗位无权调用该专家诊断")
         if resp.status_code != 200:
             raise RemoteBrainOfflineError(f"云端专家诊断失败 (HTTP {resp.status_code})")
-        return dict(resp.json())
+        return self._parse_json_dict(resp, "云端专家诊断")

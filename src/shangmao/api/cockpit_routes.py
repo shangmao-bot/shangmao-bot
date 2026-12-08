@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import logging
 import secrets
 import time
 from dataclasses import replace
@@ -104,6 +105,7 @@ from shangmao.modules.routes import register_module_routes
 from shangmao.roles.ontology import resolve_effective_role_lens
 from shangmao.security.signed_link import LinkSecretNotConfiguredError
 
+logger = logging.getLogger(__name__)
 LocalCredentials = Annotated[HTTPBasicCredentials | None, Depends(HTTPBasic(auto_error=False))]
 _STATIC_COCKPIT = Path(__file__).parent / "static" / "cockpit"
 
@@ -477,7 +479,7 @@ def build_cockpit_router(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
         ) as session:
             try:
-                return execute_alert_action(
+                res = execute_alert_action(
                     session,
                     viewer,
                     alert_key=body.alert_key,
@@ -492,6 +494,11 @@ def build_cockpit_router(
                 )
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from None
+            with contextlib.suppress(Exception), session.begin_nested():
+                _cloud_advisor.invalidate_cloud_advisor_cache(
+                    session, tenant_id=viewer.tenant_id
+                )
+            return res
 
     @router.get("/api/workbench/detail-link", response_model=DetailLinkResponse)
     def api_detail_link(
@@ -697,6 +704,28 @@ def build_cockpit_router(
         )
         client_ip = request.client.host if request.client else "unknown"
         t0 = time.monotonic()
+        pre_turn_age_sec: float | None = None
+        if body.prev_turn_ts is not None:
+            pre_turn_age_sec = time.time() - float(body.prev_turn_ts)
+        pre_turn = _advisor_router.preprocess_advisor_turn(
+            body.message,
+            prev_intent=body.prev_intent,
+            prev_turn_age_seconds=pre_turn_age_sec,
+            explicit_intent=body.intent,
+        )
+        eff_explicit_intent = (
+            "help"
+            if pre_turn.is_chitchat_or_empty
+            else (
+                body.intent
+                if body.intent
+                else (
+                    pre_turn.effective_intent
+                    if pre_turn.effective_intent != "overview"
+                    else None
+                )
+            )
+        )
         try:
             with advisor_request_slot(eff_viewer.tenant_id, eff_viewer.user_id, client_ip):
                 with rls_session(
@@ -713,12 +742,14 @@ def build_cockpit_router(
                         eff_viewer,
                         resolved,
                         message=body.message,
-                        explicit_intent=body.intent,
+                        explicit_intent=eff_explicit_intent,
                         config_dir=config_dir,
                         allow_llm_polish=eff_allow_polish,
                         lens_switched=lens_switched,
                         authenticated_role=viewer.role,
                     )
+                    if pre_turn.is_chitchat_or_empty:
+                        draft = draft.model_copy(update={"route_decision": "local_free"})
                 # 二段式零占连接：关闭只读事务后按通道分发至智能路由 / 云端专家 / BYOK / 本地润色
                 channel = body.advisor_channel
                 handled_external = False
@@ -786,6 +817,9 @@ def build_cockpit_router(
                                     ).strip(" ·"),
                                 }
                             )
+                            handled_external = True
+                        elif pre_turn.is_chitchat_or_empty:
+                            result = draft.model_copy(update={"route_decision": "local_free"})
                             handled_external = True
                         else:
                             cached_wallet = _cloud_advisor.get_cached_wallet_metadata(
@@ -874,8 +908,7 @@ def build_cockpit_router(
                                     else ""
                                 )
                                 default_msg = (
-                                    f"检测到复杂经营归因，是否请新经销专家深度诊断？"
-                                    f"（最多 {p_exp} 分；未命中专家卡自动按 {p_std} 分计）"
+                                    "检测到复杂经营归因，是否请新经销专家团深度会诊？"
                                 )
                                 return {
                                     "kind": kind,
@@ -960,8 +993,8 @@ def build_cockpit_router(
                                                 "route_decision": "local_free",
                                                 "disclosure": (
                                                     draft.disclosure
-                                                    + " · 云端价目已更新（0 扣分），"
-                                                    + "请刷新对话面板获取最新单价后重试"
+                                                    + " · 云端服务配置已更新，"
+                                                    + "请刷新对话面板后重试"
                                                 ).strip(" ·"),
                                             }
                                         )
@@ -997,9 +1030,7 @@ def build_cockpit_router(
                                                 kind="tariff_changed",
                                                 reason="tariff_changed",
                                                 message_text=(
-                                                    f"云端积分单价已更新（日常参谋 ≤{n_std} 分 · "
-                                                    f"专家深度 ≤{n_exp} 分），"
-                                                    "本次未扣分，请按最新价目确认："
+                                                    "云端服务配置已更新，请重新确认专家档位后继续："
                                                 ),
                                                 cv=new_cv,
                                                 p_std=n_std,
@@ -1009,7 +1040,7 @@ def build_cockpit_router(
                                             ),
                                             "disclosure": (
                                                 draft.disclosure
-                                                + " · 价目表已更新（0 扣分），请按最新价格确认"
+                                                + " · 云端配置已更新，请重新确认后继续"
                                             ).strip(" ·"),
                                         }
                                     )
@@ -1020,8 +1051,8 @@ def build_cockpit_router(
                                                 "route_decision": "local_free",
                                                 "disclosure": (
                                                     draft.disclosure
-                                                    + " · 云端通道繁忙（0 扣分），"
-                                                    + "已静默直出本机账本数字"
+                                                    + " · 云端通道繁忙，"
+                                                    + "已直出本机账本数字"
                                                 ).strip(" ·"),
                                             }
                                         )
@@ -1032,15 +1063,14 @@ def build_cockpit_router(
                                                 kind="team_expert_busy",
                                                 reason="team_expert_busy",
                                                 message_text=(
-                                                    "公司当前已有同事在使用专家深度诊断"
-                                                    f"（本次 0 扣分），可改用日常参谋"
-                                                    f"（≤{std_price} 分）或先看本机数字（0 分）："
+                                                    "公司当前已有同事在使用专家团会诊，"
+                                                    "可改请资深专家分析或先看本机数字："
                                                 ),
                                                 include_expert=False,
                                             ),
                                             "disclosure": (
                                                 draft.disclosure
-                                                + " · 公司已有专家深度诊断进行中，未扣积分"
+                                                + " · 公司已有专家团会诊进行中，可改请资深专家"
                                             ).strip(" ·"),
                                         }
                                     )
@@ -1072,6 +1102,69 @@ def build_cockpit_router(
                                             draft.disclosure
                                             + f" · 云端暂未就绪（{c_exc.message}，0 扣分），"
                                             + "已直出本机"
+                                        ).strip(" ·"),
+                                    }
+                                )
+
+                            def _refund_reserved_caps(
+                                *, refund_auto_std: int = 0, refund_admin_exp: int = 0
+                            ) -> bool:
+                                if refund_auto_std <= 0 and refund_admin_exp <= 0:
+                                    return False
+                                did_call = False
+                                try:
+                                    with rls_session(
+                                        eff_viewer.tenant_id,
+                                        eff_viewer.user_id,
+                                        rls_role,
+                                        engine=app_engine(),
+                                    ) as ref_sess:
+                                        if refund_auto_std > 0:
+                                            _cloud_advisor.refund_local_auto_standard_cap(
+                                                ref_sess,
+                                                tenant_id=eff_viewer.tenant_id,
+                                                user_id=eff_viewer.user_id,
+                                                credits_delta=refund_auto_std,
+                                            )
+                                            did_call = True
+                                        if refund_admin_exp > 0:
+                                            _cloud_advisor.refund_local_admin_auto_expert_cap(
+                                                ref_sess,
+                                                tenant_id=eff_viewer.tenant_id,
+                                                user_id=eff_viewer.user_id,
+                                                credits_delta=refund_admin_exp,
+                                            )
+                                            did_call = True
+                                    return did_call
+                                except Exception:
+                                    return False
+
+                            def _handle_unexpected_cloud_err(
+                                exc: Exception,
+                                *,
+                                refund_auto_std: int = 0,
+                                refund_admin_exp: int = 0,
+                            ) -> AdvisorChatResponse:
+                                logger.warning(
+                                    "云端专家参谋调用异常，已回退本机确定性草稿：%s",
+                                    type(exc).__name__,
+                                    exc_info=True,
+                                )
+                                refunded = _refund_reserved_caps(
+                                    refund_auto_std=refund_auto_std,
+                                    refund_admin_exp=refund_admin_exp,
+                                )
+                                hint = (
+                                    "云端调用异常，已退回本机自动额度并直出本机账本数字"
+                                    if refunded
+                                    else "云端调用异常，已直出本机账本数字"
+                                )
+                                return draft.model_copy(
+                                    update={
+                                        "route_decision": "local_free",
+                                        "disclosure": (
+                                            f"{draft.disclosure} · {hint}"
+                                            "（实际扣分以云端账单为准）"
                                         ).strip(" ·"),
                                     }
                                 )
@@ -1186,16 +1279,12 @@ def build_cockpit_router(
                                                             kind="tariff_changed",
                                                             reason="tariff_changed",
                                                             message_text=(
-                                                                "积分价目已更新"
-                                                                f"（日常 ≤{std_price} 分 · "
-                                                                f"专家 ≤{exp_price} 分），"
-                                                                "本次 0 扣分，请重新确认："
+                                                                "云端服务配置已更新，请重新确认专家档位后继续："
                                                             ),
                                                         ),
                                                         "disclosure": (
                                                             draft.disclosure
-                                                            + " · 价目版本已更新（0 扣分），"
-                                                            + "请按新价确认"
+                                                            + " · 云端配置已更新，请重新确认后继续"
                                                         ).strip(" ·"),
                                                     }
                                                 )
@@ -1245,9 +1334,9 @@ def build_cockpit_router(
                                                             )
                                                         )
                                                     tier_tag = (
-                                                        f"深度诊断（≤{exp_price}分）"
+                                                        "专家团会诊"
                                                         if chosen == "expert"
-                                                        else f"日常参谋（≤{std_price}分）"
+                                                        else "资深专家分析"
                                                     )
                                                     trig_user = "user_confirmed"
                                                     result = draft.model_copy(
@@ -1272,6 +1361,11 @@ def build_cockpit_router(
                                                     result = _handle_cloud_err(
                                                         c_exc, silent_auto_standard=False
                                                     )
+                                                    handled_external = True
+                                                except HTTPException:
+                                                    raise
+                                                except Exception as exc:
+                                                    result = _handle_unexpected_cloud_err(exc)
                                                     handled_external = True
 
                             # ---------- 分支 B：常态对话（确定性 6 步口语智能分流） ----------
@@ -1302,7 +1396,7 @@ def build_cockpit_router(
                                             message=body.message,
                                             explicit_intent=route_res.effective_intent,
                                             config_dir=config_dir,
-                                            allow_llm_polish=body.allow_llm_polish,
+                                            allow_llm_polish=eff_allow_polish,
                                             lens_switched=lens_switched,
                                             authenticated_role=viewer.role,
                                         )
@@ -1323,7 +1417,7 @@ def build_cockpit_router(
                                 if route_res.decision == "local_free":
                                     if (
                                         route_res.reason == "local_only_intent_no_waiver"
-                                        and channel in {"cloud_standard", "cloud_expert"}
+                                        and channel in {"auto", "cloud_standard", "cloud_expert"}
                                     ):
                                         _, elig_code, elig_msg = (
                                             _cloud_advisor.evaluate_cloud_advisor_eligibility(
@@ -1429,15 +1523,14 @@ def build_cockpit_router(
                                                             kind="confirm_cloud_diagnosis",
                                                             reason="daily_auto_cap_reached",
                                                             message_text=(
-                                                                "今日日常自动参谋已达个人封顶"
-                                                                f"（{daily_auto_std_cap} 分），"
-                                                                "本次未自动扣分；如需继续请手动确认："
+                                                                "今日自动云端分析已达每日上限，"
+                                                                "如需继续请手动选择专家档位："
                                                             ),
                                                         ),
                                                         "disclosure": (
                                                             draft.disclosure
-                                                            + " · 今日自动参谋封顶已满，"
-                                                            + "已直出本机免费数字"
+                                                            + " · 今日自动分析上限已满，"
+                                                            + "已直出本机账本数字"
                                                         ).strip(" ·"),
                                                     }
                                                 )
@@ -1484,8 +1577,7 @@ def build_cockpit_router(
                                                             "route_decision": "auto_standard",
                                                             "disclosure": (
                                                                 draft.disclosure
-                                                                + f" · 日常参谋（≤{std_price}分）"
-                                                                + "研判中，稍候自动呈现"
+                                                                + " · 资深专家研判中，稍候自动呈现"
                                                             ).strip(" ·"),
                                                         }
                                                     )
@@ -1497,31 +1589,12 @@ def build_cockpit_router(
                                                         refund_auto_std=std_price,
                                                     )
                                                     handled_external = True
-                                                except Exception:
-                                                    with (
-                                                        contextlib.suppress(Exception),
-                                                        rls_session(
-                                                            eff_viewer.tenant_id,
-                                                            eff_viewer.user_id,
-                                                            rls_role,
-                                                            engine=app_engine(),
-                                                        ) as ref_sess,
-                                                    ):
-                                                        _cloud_advisor.refund_local_auto_standard_cap(
-                                                            ref_sess,
-                                                            tenant_id=eff_viewer.tenant_id,
-                                                            user_id=eff_viewer.user_id,
-                                                            credits_delta=std_price,
-                                                        )
-                                                    result = draft.model_copy(
-                                                        update={
-                                                            "route_decision": "local_free",
-                                                            "disclosure": (
-                                                                draft.disclosure
-                                                                + " · 云端调用异常（0 扣分），"
-                                                                + "已退回自动额度并直出本机"
-                                                            ).strip(" ·"),
-                                                        }
+                                                except HTTPException:
+                                                    _refund_reserved_caps(refund_auto_std=std_price)
+                                                    raise
+                                                except Exception as exc:
+                                                    result = _handle_unexpected_cloud_err(
+                                                        exc, refund_auto_std=std_price
                                                     )
                                                     handled_external = True
                                         elif channel == "cloud_standard":
@@ -1534,16 +1607,14 @@ def build_cockpit_router(
                                                         kind="confirm_cloud_diagnosis",
                                                         reason=route_res.reason,
                                                         message_text=(
-                                                            "是否使用日常参谋进行云端分析？"
-                                                            f"（最多 {std_price} 分，"
-                                                            "点击确认后执行）"
+                                                            "是否请资深专家进行云端分析？"
                                                         ),
                                                         include_expert=False,
                                                     ),
                                                     "disclosure": (
                                                         draft.disclosure
-                                                        + " · 已先直出本机免费账本数字（0 积分），"
-                                                        + "如需云端日常参谋请点下方确认"
+                                                        + " · 已先直出本机账本数字，"
+                                                        + "如需资深专家分析请点下方确认"
                                                     ).strip(" ·"),
                                                 }
                                             )
@@ -1673,8 +1744,7 @@ def build_cockpit_router(
                                                                 "route_decision": trig_admin,
                                                                 "disclosure": (
                                                                     draft.disclosure
-                                                                    + f" · 专家深度（≤{exp_price}分"
-                                                                    + "，免确认）研判中，稍候呈现"
+                                                                    + " · 专家团会诊中，稍候呈现"
                                                                 ).strip(" ·"),
                                                             }
                                                         )
@@ -1688,31 +1758,14 @@ def build_cockpit_router(
                                                             refund_admin_exp=exp_price,
                                                         )
                                                         handled_external = True
-                                                    except Exception:
-                                                        with (
-                                                            contextlib.suppress(Exception),
-                                                            rls_session(
-                                                                eff_viewer.tenant_id,
-                                                                eff_viewer.user_id,
-                                                                rls_role,
-                                                                engine=app_engine(),
-                                                            ) as ref_sess,
-                                                        ):
-                                                            _cloud_advisor.refund_local_admin_auto_expert_cap(
-                                                                ref_sess,
-                                                                tenant_id=eff_viewer.tenant_id,
-                                                                user_id=eff_viewer.user_id,
-                                                                credits_delta=exp_price,
-                                                            )
-                                                        result = draft.model_copy(
-                                                            update={
-                                                                "route_decision": "local_free",
-                                                                "disclosure": (
-                                                                    draft.disclosure
-                                                                    + " · 云端调用异常（0 扣分），"
-                                                                    + "已直出本机账本数字"
-                                                                ).strip(" ·"),
-                                                            }
+                                                    except HTTPException:
+                                                        _refund_reserved_caps(
+                                                            refund_admin_exp=exp_price
+                                                        )
+                                                        raise
+                                                    except Exception as exc:
+                                                        result = _handle_unexpected_cloud_err(
+                                                            exc, refund_admin_exp=exp_price
                                                         )
                                                         handled_external = True
                                             else:
@@ -1725,32 +1778,55 @@ def build_cockpit_router(
                                                         ),
                                                         "disclosure": (
                                                             draft.disclosure
-                                                            + " · 已先直出本机免费账本数字"
-                                                            + "（0 积分），如需深度诊断请点下方确认"
+                                                            + " · 已先直出本机账本数字，"
+                                                            + "如需专家团会诊请点下方确认"
                                                         ).strip(" ·"),
                                                     }
                                                 )
                                                 handled_external = True
-                    elif want_byok:
-                        result = _cloud_advisor.run_byok_advisor_reply(
-                            viewer=eff_viewer,
-                            authenticated_role=viewer.role,
-                            lens_switched=lens_switched,
-                            cfg=adv_cfg,
-                            local_draft=draft,
-                            intent=draft.intent,
-                            config_dir=config_dir,
-                        )
+                    elif want_byok and not pre_turn.is_chitchat_or_empty:
+                        byok_skip = False
+                        if channel == "auto":
+                            byok_route = _advisor_router.route_advisor_message(
+                                body.message,
+                                intent=draft.intent,
+                                prev_intent=body.prev_intent,
+                                prev_turn_age_seconds=(
+                                    max(0.0, time.time() - float(body.prev_turn_ts))
+                                    if body.prev_turn_ts is not None
+                                    and float(body.prev_turn_ts) <= time.time() + 60.0
+                                    else None
+                                ),
+                                cloud_sensitive_signal_waiver=adv_cfg.cloud_sensitive_signal_waiver,
+                                explicit_channel=channel,
+                            )
+                            if byok_route.decision == "local_free":
+                                byok_skip = True
+                        if byok_skip:
+                            result = draft.model_copy(update={"route_decision": "local_free"})
+                        else:
+                            result = _cloud_advisor.run_byok_advisor_reply(
+                                viewer=eff_viewer,
+                                authenticated_role=viewer.role,
+                                lens_switched=lens_switched,
+                                cfg=adv_cfg,
+                                local_draft=draft,
+                                intent=draft.intent,
+                                config_dir=config_dir,
+                            )
                         handled_external = True
 
                 if not handled_external:
-                    remaining = ADVISOR_TOTAL_DEADLINE_SECONDS - (time.monotonic() - t0)
-                    result = maybe_polish_advisor_reply(
-                        draft,
-                        polish_ctx,
-                        timeout_seconds=remaining,
-                        authenticated_role=viewer.role,
-                    )
+                    if pre_turn.is_chitchat_or_empty:
+                        result = draft
+                    else:
+                        remaining = ADVISOR_TOTAL_DEADLINE_SECONDS - (time.monotonic() - t0)
+                        result = maybe_polish_advisor_reply(
+                            draft,
+                            polish_ctx,
+                            timeout_seconds=remaining,
+                            authenticated_role=viewer.role,
+                        )
                 # 四层增长诊断在正式非只读会话下写入不可变快照，供一线直接在对话框一键三态反馈
                 if (
                     polish_ctx.diagnosis_snapshot_candidate is not None
@@ -1847,9 +1923,15 @@ def build_cockpit_router(
                 daily_detail = _cloud_advisor.get_user_daily_usage_detail(
                     session, viewer.tenant_id, viewer.user_id
                 )
-        wallet = _cloud_advisor.fetch_cloud_wallet(cfg, config_dir=config_dir)
+        wallet_from_cache = True
+        wallet = _cloud_advisor.get_cached_wallet_metadata(
+            viewer.tenant_id, max_age_seconds=30.0
+        )
+        if wallet is None:
+            wallet_from_cache = False
+            wallet = _cloud_advisor.fetch_cloud_wallet(cfg, config_dir=config_dir, timeout=2.5)
         can_manage = viewer.role in {"boss", "admin"} and not viewer.read_only_token
-        if wallet is not None:
+        if wallet is not None and not wallet_from_cache:
             _cloud_advisor.cache_wallet_metadata_in_memory(viewer.tenant_id, wallet)
             if can_manage:
                 with (
@@ -1862,14 +1944,21 @@ def build_cockpit_router(
                         sync_sess, tenant_id=viewer.tenant_id, wallet=wallet
                     )
         billing_policy = _cloud_advisor.resolve_live_billing_policy(wallet, cfg)
-        byok_key = _cloud_advisor.read_tenant_byok_secret(viewer.tenant_id, config_dir=config_dir)
+        byok_key = ""
+        byok_secret_error = ""
+        try:
+            byok_key = _cloud_advisor.read_tenant_byok_secret(
+                viewer.tenant_id, config_dir=config_dir
+            )
+        except _cloud_advisor.CloudAdvisorError as exc:
+            byok_secret_error = exc.message if can_manage else ""
         return {
             "eligible_for_cloud": viewer.role in cfg.allowed_roles and not viewer.read_only_token,
             "can_manage": can_manage,
             "cloud_enabled": cfg.cloud_enabled,
             "activated": bool(cfg.instance_id and cfg.activated_at),
             "cockpit_build": expected_build,
-            "tariffs": _cloud_advisor.resolve_live_tariffs(wallet),
+            "tariffs": _cloud_advisor.resolve_live_tariffs(wallet, cfg),
             "billing_policy": billing_policy,
             "cloud_base_url": cfg.cloud_base_url or promo.get("cloud_base_url", ""),
             "privacy_tier": cfg.privacy_tier,
@@ -1886,6 +1975,7 @@ def build_cockpit_router(
             "byok_base_url": cfg.byok_base_url,
             "byok_model": cfg.byok_model,
             "byok_has_api_key": bool(byok_key),
+            "byok_secret_error": byok_secret_error,
             "byok_allow_local_ollama": cfg.byok_allow_local_ollama,
             "promo": promo,
             "byok_providers": _cloud_advisor.ALLOWED_BYOK_PROVIDERS,

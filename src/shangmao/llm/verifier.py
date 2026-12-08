@@ -80,8 +80,11 @@ _PCT_RATIO_KEYS = ("rate", "ratio", "margin", "share", "proportion", "growth")
 _DUR_DAY_KEYS = ("days", "day")
 _DUR_WEEK_KEYS = ("weeks", "week")
 _DUR_MONTH_KEYS = ("months", "month")
+_DUR_HOUR_KEYS = ("hours", "hour")
 _DUR_GENERIC_KEYS = ("horizon", "ttl")
-_DUR_KEYS = _DUR_DAY_KEYS + _DUR_WEEK_KEYS + _DUR_MONTH_KEYS + _DUR_GENERIC_KEYS
+_DUR_KEYS = (
+    _DUR_DAY_KEYS + _DUR_WEEK_KEYS + _DUR_MONTH_KEYS + _DUR_HOUR_KEYS + _DUR_GENERIC_KEYS
+)
 _QTY_UNIT = "箱瓶件家单桶袋提盒吨公斤斤克打份户次批笔个"
 _REC_UNIT = ("条", "行", "项")
 _REAL_UNIT = "箱瓶件吨公斤斤克元块万天周日个月"
@@ -113,11 +116,15 @@ _CN_ABSTRACT = (
 )
 _CN_PUNCT = "。，、；：？！,.;:…—·"
 _TOL = Decimal("0.05")
+_DUR_TOL = Decimal("0.05")
 _MONEY_TOL = Decimal(50)
 _YI_TOL = Decimal(500_000)
 # 全角数字/小数点/负号/Unicode 减号（− – —）/百分号统一归一化
 _FW = str.maketrans("０１２３４５６７８９．－−–—％", "0123456789.----%")
 _NUM = r"[-+]?\d[\d,]*(?:\.\d+)?(?:[eE][+-]?\d+)?"
+_RE_CURRENCY_PREFIX = re.compile(
+    r"(?P<sign>[-+])?\s*[¥￥]\s*(?P<num>\d[\d,]*(?:\.\d+)?)(?!\d|\.\d|,\d)(?!\s*(?:亿|万|千|百|元|块))"
+)
 _APPROX = r"(?:多|余|左右|以上|以下)?"
 _RE_CN_PCT = re.compile(
     rf"百分之\s*({_NUM}|[零一二两三四五六七八九十百千万点]+)"
@@ -127,7 +134,7 @@ _RE_NUM_UNIT = re.compile(
     rf"(亿|万|千|百)?{_APPROX}\s*"
     rf"(亿元|亿块|亿(?![{_QTY_UNIT}条行项])"
     rf"|万元|万块|万(?![{_QTY_UNIT}条行项])"
-    rf"|元|块|个百分点|百分点|个点|%|成|个月|天|日|周"
+    rf"|元|块|个百分点|百分点|个点|%|成|个月|个自然周|个周|小时|天|日|周"
     rf"|[{_QTY_UNIT}条行项]|SKU)"
 )
 _RE_BARE_MULT = re.compile(
@@ -170,6 +177,13 @@ class VerificationResult:
     ok: bool
     unverified: list[str] = field(default_factory=list)
     violations: list[dict[str, str]] = field(default_factory=list)
+
+
+def _strip_invisible_chars(s: str) -> str:
+    """剥离全部 Unicode 格式控制符（Cf，含零宽/软连字符/双向控制符）及变体选择符。"""
+    return "".join(
+        ch for ch in s if unicodedata.category(ch) != "Cf" and not ("\ufe00" <= ch <= "\ufe0f")
+    )
 
 
 def _normalize_unicode_digits(s: str) -> str:
@@ -257,6 +271,7 @@ class _Facts:
     duration_days: set[Decimal] = field(default_factory=set)
     duration_weeks: set[Decimal] = field(default_factory=set)
     duration_months: set[Decimal] = field(default_factory=set)
+    duration_hours: set[Decimal] = field(default_factory=set)
     duration_generic: set[Decimal] = field(default_factory=set)
     qty: set[Decimal] = field(default_factory=set)
     unknown: set[Decimal] = field(default_factory=set)
@@ -274,6 +289,7 @@ class _Facts:
             self.duration_days
             | self.duration_weeks
             | self.duration_months
+            | self.duration_hours
             | self.duration_generic
         )
 
@@ -307,7 +323,7 @@ def _collect(tool_results: list[dict[str, Any]]) -> _Facts:
             any(
                 tok in k
                 for tok in (
-                    "qty", "count", "cnt", "days", "weeks", "months",
+                    "qty", "count", "cnt", "days", "weeks", "months", "hours",
                     "boxes", "bottles", "cases", "items", "lines", "rows",
                 )
             )
@@ -329,6 +345,9 @@ def _collect(tool_results: list[dict[str, Any]]) -> _Facts:
         elif _hit(k, _DUR_MONTH_KEYS) and not is_money_explicit:
             val = d
             bucket = f.duration_months
+        elif _hit(k, _DUR_HOUR_KEYS) and not is_money_explicit:
+            val = d
+            bucket = f.duration_hours
         elif _hit(k, _DUR_GENERIC_KEYS) and not is_money_explicit:
             val = d
             bucket = f.duration_generic
@@ -449,7 +468,12 @@ def verify_text(
 ) -> VerificationResult:
     """校验 LLM 输出文本。tool_results 是本次回答用过的全部工具返回。"""
     f = _collect(tool_results)
-    text = re.sub(r"(?<=\d)，(?=\d)", ",", _normalize_unicode_digits(text_out.translate(_FW)))
+    cleaned_out = _strip_invisible_chars(text_out)
+    text = re.sub(
+        r"(?<!\.\d)(?<!\.\d\d)(?<!\.\d\d\d)(?<!\.\d\d\d\d)(?<=\d)，(?=\d{3}(?!\d))",
+        ",",
+        _normalize_unicode_digits(cleaned_out.translate(_FW)),
+    )
     chars = list(text)
     rec = f.qty | f.list_counts | {Decimal(len(tool_results))}
     unv: list[str] = []
@@ -521,6 +545,18 @@ def verify_text(
             hits.append((m.start(), m.end(), val, m.group(0), unit in ("元", "块")))
         consume(m.start(), m.end())
 
+    # 2.5 货币前缀金额（含负号在 ¥ 前的情况，如 -¥11,857.52、¥489,148.26）
+    for m in _RE_CURRENCY_PREFIX.finditer("".join(chars)):
+        raw_num = (m.group("sign") or "") + m.group("num")
+        v = _dec(raw_num)
+        if v is None:
+            report("不可解析数字", m.group(0))
+        else:
+            if v not in f.money:
+                report("金额", m.group(0))
+            hits.append((m.start(), m.end(), v, m.group(0), False))
+        consume(m.start(), m.end())
+
     # 3. 阿拉伯数字与中文数字 + 单位校验
     mult_map = {
         "亿": Decimal(100_000_000),
@@ -560,11 +596,37 @@ def verify_text(
             allow_neg = any(w in prev_ctx for w in _NEG_WORDS)
             return _pct_ok(v, f.pct, allow_neg_abs=allow_neg), "百分比", v, Decimal(0)
         if unit in ("天", "日"):
-            return v in (f.duration_days | f.duration_generic), "时长", v, Decimal(0)
-        if unit == "周":
-            return v in (f.duration_weeks | f.duration_generic), "时长", v, Decimal(0)
+            d_set = f.duration_days | f.duration_generic
+            return (
+                v in d_set or any(abs(v - c) <= _DUR_TOL for c in d_set),
+                "时长",
+                v,
+                _DUR_TOL,
+            )
+        if unit in ("周", "个周", "个自然周"):
+            w_set = f.duration_weeks | f.duration_generic
+            return (
+                v in w_set or any(abs(v - c) <= _DUR_TOL for c in w_set),
+                "时长",
+                v,
+                _DUR_TOL,
+            )
+        if unit == "小时":
+            h_set = f.duration_hours | f.duration_generic
+            return (
+                v in h_set or any(abs(v - c) <= _DUR_TOL for c in h_set),
+                "时长",
+                v,
+                _DUR_TOL,
+            )
         if unit == "个月":
-            return v in (f.duration_months | f.duration_generic), "时长", v, Decimal(0)
+            m_set = f.duration_months | f.duration_generic
+            return (
+                v in m_set or any(abs(v - c) <= _DUR_TOL for c in m_set),
+                "时长",
+                v,
+                _DUR_TOL,
+            )
         return (v in rec if unit in _REC_UNIT else v in f.qty), "数量", v, Decimal(0)
 
     tol_hits: list[tuple[int, int, Decimal, str, Decimal]] = [
@@ -599,14 +661,22 @@ def verify_text(
             consume(m.start(), m.end())
             continue
         v = _cn_dec(tok) if cn else _dec(tok)
+        sign_consume_start = m.start(1)
+        if v is not None and not cn and tok[0] not in "+-":
+            prefix_win = "".join(chars[max(0, m.start(1) - 6) : m.start(1)])
+            pm = re.search(r"([-+])\s*[¥￥]\s*$", prefix_win)
+            if pm is not None:
+                if pm.group(1) == "-":
+                    v = -v
+                sign_consume_start = max(0, m.start(1) - 6) + pm.start()
         if v is None:
             report("不可解析数字", m.group(0))
         else:
             ok, kind, val, tol = route(v, unit, mult_ch, m.start(1))
             if not ok:
                 report(kind, m.group(0))
-            tol_hits.append((m.start(1), m.end(), val, m.group(0), tol))
-        consume(m.start(), m.end())
+            tol_hits.append((sign_consume_start, m.end(), val, m.group(0), tol))
+        consume(min(m.start(), sign_consume_start), m.end())
 
     # 3.5 无单位乘数阿拉伯数字（3亿 / 3千 / 3百）防拆成裸 3 绕过
     for m in _RE_BARE_MULT.finditer("".join(chars)):

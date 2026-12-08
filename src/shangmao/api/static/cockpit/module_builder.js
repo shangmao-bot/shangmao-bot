@@ -230,6 +230,7 @@
       statusMessage: "",
       statusTone: "info",
       manualDirty: false,
+      busy: false,
       // WO-47 AI 对话定制状态
       aiPrompt: "",
       aiLoading: false,
@@ -401,22 +402,42 @@
     }
 
     async function saveAndPublishModule() {
-      const saved = await saveDraftModule();
-      const slug = saved.module.slug;
-      const ver = saved.module.spec_version;
-      const pub = await API.post(
-        `/api/workbench/modules/${encodeURIComponent(slug)}/publish`,
-        {
-          expected_version: ver,
-          visibility_scope: draftState.visibility_scope,
-          allowed_roles:
-            draftState.visibility_scope === "role_shared" ? draftState.allowed_roles : null,
-          pinned: draftState.pinned,
-        },
-        { "If-Match": String(ver) }
-      );
+      let pub;
+      if (draftState.editSlug) {
+        const slug = draftState.editSlug;
+        const ver = draftState.specVersion;
+        pub = await API.post(
+          `/api/workbench/modules/${encodeURIComponent(slug)}/publish`,
+          {
+            spec: buildSpecPayload(),
+            source_prompt: draftState.redactedPrompt || "",
+            expected_version: ver,
+            visibility_scope: draftState.visibility_scope,
+            allowed_roles:
+              draftState.visibility_scope === "role_shared" ? draftState.allowed_roles : null,
+            pinned: draftState.pinned,
+          },
+          { "If-Match": String(ver) }
+        );
+      } else {
+        const saved = await saveDraftModule();
+        const slug = saved.module.slug;
+        const ver = saved.module.spec_version;
+        pub = await API.post(
+          `/api/workbench/modules/${encodeURIComponent(slug)}/publish`,
+          {
+            expected_version: ver,
+            visibility_scope: draftState.visibility_scope,
+            allowed_roles:
+              draftState.visibility_scope === "role_shared" ? draftState.allowed_roles : null,
+            pinned: draftState.pinned,
+          },
+          { "If-Match": String(ver) }
+        );
+      }
       draftState.editSlug = pub.module.slug;
       draftState.specVersion = pub.module.spec_version;
+      draftState.manualDirty = false;
       await ctx.onModulesChanged(pub.module.slug, true);
       ctx.closeDrawer();
     }
@@ -672,8 +693,11 @@
       );
       btnGo.id = "mb-btn-ai-compose";
       btnGo.type = "button";
-      btnGo.disabled = draftState.aiLoading;
-      btnGo.addEventListener("click", () => runAiCompose(false));
+      btnGo.disabled = draftState.aiLoading || draftState.busy;
+      btnGo.addEventListener("click", () => {
+        if (draftState.busy || draftState.aiLoading) return;
+        runAiCompose(false);
+      });
       actRow.appendChild(btnGo);
 
       const btnManual = el("button", "btn-ghost", "改用积木手工拼装");
@@ -830,15 +854,20 @@
           const btnPublish = el("button", "btn-primary", "确认上架到菜单栏");
           btnPublish.id = "mb-btn-ai-publish";
           btnPublish.type = "button";
-          btnPublish.disabled = draftState.aiLoading;
+          btnPublish.disabled = draftState.aiLoading || draftState.busy;
           btnPublish.addEventListener("click", async () => {
+            if (draftState.busy || draftState.aiLoading) return;
+            draftState.busy = true;
+            btnPublish.disabled = true;
             try {
               await saveAndPublishModule();
             } catch (err) {
               if (!isBuilderActive()) return;
               draftState.statusMessage = `上架失败：${err.message || err}`;
               draftState.statusTone = "err";
-              renderBody();
+            } finally {
+              draftState.busy = false;
+              if (isBuilderActive()) renderBody();
             }
           });
           actBar.appendChild(btnPublish);
@@ -847,8 +876,11 @@
         const btnDraft = el("button", "btn-ghost", draftState.editSlug ? "保存修改" : "保存为私有草稿");
         btnDraft.id = "mb-btn-ai-save-draft";
         btnDraft.type = "button";
-        btnDraft.disabled = draftState.aiLoading;
+        btnDraft.disabled = draftState.aiLoading || draftState.busy;
         btnDraft.addEventListener("click", async () => {
+          if (draftState.busy || draftState.aiLoading) return;
+          draftState.busy = true;
+          btnDraft.disabled = true;
           try {
             const saved = await saveDraftModule();
             if (!isBuilderActive()) return;
@@ -860,6 +892,8 @@
             if (!isBuilderActive()) return;
             draftState.statusMessage = `保存失败：${err.message || err}`;
             draftState.statusTone = "err";
+          } finally {
+            draftState.busy = false;
           }
           if (isBuilderActive()) renderBody();
         });
@@ -1092,10 +1126,14 @@
       const actBar = el("div", "mb-actions");
       const btnPreview = el("button", "btn-ghost", "实时预览效果（零写库）");
       btnPreview.type = "button";
+      btnPreview.disabled = draftState.busy;
       btnPreview.addEventListener("click", async () => {
+        if (draftState.busy) return;
+        draftState.busy = true;
         draftState.statusMessage = "正在按真实数据沙盒试跑预览…";
         draftState.statusTone = "info";
         renderBody();
+        let shouldScroll = false;
         try {
           const res = await API.post(
             `/api/workbench/modules/preview${buildFilterQuery(ctx.filters)}`,
@@ -1115,19 +1153,26 @@
               ? `预览完成（提示：${res.readiness_warnings.join("；")}）`
               : "预览通过全部 6 道安全门禁，已自动定位至下方真实数据预览：";
           draftState.statusTone = "ok";
+          shouldScroll = Boolean(draftState.previewResult);
         } catch (err) {
           if (!isBuilderActive()) return;
           draftState.previewResult = null;
           draftState.statusMessage = `编译预览未通过：${err.message || err}`;
           draftState.statusTone = "err";
+        } finally {
+          draftState.busy = false;
+          if (isBuilderActive()) renderBody({ scrollToPreview: shouldScroll });
         }
-        if (isBuilderActive()) renderBody({ scrollToPreview: Boolean(draftState.previewResult) });
       });
       actBar.appendChild(btnPreview);
 
       const btnSaveDraft = el("button", "btn-ghost", draftState.editSlug ? "保存修改" : "保存为私有草稿");
       btnSaveDraft.type = "button";
+      btnSaveDraft.disabled = draftState.busy;
       btnSaveDraft.addEventListener("click", async () => {
+        if (draftState.busy) return;
+        draftState.busy = true;
+        renderBody();
         try {
           const saved = await saveDraftModule();
           if (!isBuilderActive()) return;
@@ -1139,22 +1184,30 @@
           if (!isBuilderActive()) return;
           draftState.statusMessage = `保存失败：${err.message || err}`;
           draftState.statusTone = "err";
+        } finally {
+          draftState.busy = false;
+          if (isBuilderActive()) renderBody();
         }
-        if (isBuilderActive()) renderBody();
       });
       actBar.appendChild(btnSaveDraft);
 
       if (caps.can_publish) {
         const btnPublish = el("button", "btn-primary", "确认上架到菜单栏");
         btnPublish.type = "button";
+        btnPublish.disabled = draftState.busy;
         btnPublish.addEventListener("click", async () => {
+          if (draftState.busy) return;
+          draftState.busy = true;
+          renderBody();
           try {
             await saveAndPublishModule();
           } catch (err) {
             if (!isBuilderActive()) return;
             draftState.statusMessage = `上架失败：${err.message || err}`;
             draftState.statusTone = "err";
-            renderBody();
+          } finally {
+            draftState.busy = false;
+            if (isBuilderActive()) renderBody();
           }
         });
         actBar.appendChild(btnPublish);
@@ -1185,7 +1238,11 @@
           if (rev.spec_version < draftState.specVersion) {
             const rbBtn = el("button", "btn-mini", `回滚至 v${rev.spec_version}`);
             rbBtn.type = "button";
+            rbBtn.disabled = draftState.busy;
             rbBtn.addEventListener("click", async () => {
+              if (draftState.busy) return;
+              draftState.busy = true;
+              renderBody();
               try {
                 const res = await API.post(
                   `/api/workbench/modules/${encodeURIComponent(draftState.editSlug)}/rollback`,
@@ -1201,16 +1258,38 @@
                 draftState.title = res.spec.title;
                 draftState.subtitle = res.spec.subtitle || "";
                 draftState.icon = res.spec.icon || "layers";
+                draftState.menu_group = res.spec.menu_group || "custom";
+                draftState.visibility_scope = res.module.visibility_scope || "private_owner";
+                draftState.allowed_roles = Array.isArray(res.module.allowed_roles)
+                  ? [...res.module.allowed_roles]
+                  : [...(res.compiled_effective_roles || ["boss"])];
+                draftState.pinned = Boolean(res.module.pinned);
                 draftState.sections = cloneSectionsFromSpec(res.spec, datasets);
+                draftState.previewResult = null;
+                draftState.manualDirty = false;
                 draftState.statusMessage = `已回滚至 v${rev.spec_version} 内容（当前为 v${res.module.spec_version} 草稿，请核对后重新上架）`;
                 draftState.statusTone = "ok";
                 await ctx.onModulesChanged(draftState.editSlug);
+                try {
+                  const [det, lst] = await Promise.all([
+                    API.get(`/api/workbench/modules/${encodeURIComponent(draftState.editSlug)}`),
+                    API.get("/api/workbench/modules", { include_archived: ctx.canPublish ? 1 : 0 }),
+                  ]);
+                  if (isBuilderActive()) {
+                    editingRevs = det.revisions || editingRevs;
+                    listResp = lst;
+                  }
+                } catch (_refreshErr) {
+                  // 忽略列表辅助刷新失败，主回滚已完成
+                }
               } catch (err) {
                 if (!isBuilderActive()) return;
                 draftState.statusMessage = `回滚被拦截：${err.message || err}`;
                 draftState.statusTone = "err";
+              } finally {
+                draftState.busy = false;
+                if (isBuilderActive()) renderBody();
               }
-              if (isBuilderActive()) renderBody();
             });
             rRow.appendChild(rbBtn);
           }

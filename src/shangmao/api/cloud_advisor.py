@@ -24,6 +24,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -31,6 +32,7 @@ import socket
 import stat
 import threading
 import time
+import unicodedata
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -41,6 +43,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import httpx
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -54,7 +57,6 @@ from shangmao.api import ai_advisor
 from shangmao.api.cockpit_auth import ViewerContext
 from shangmao.api.cockpit_schemas import (
     AdvisorChatResponse,
-    AdvisorKnowledgeItem,
     AdvisorMetric,
     AdvisorSuggestion,
 )
@@ -70,7 +72,7 @@ logger = logging.getLogger("shangmao.cloud_advisor")
 ADVISOR_DELIVERY_TTL_SECONDS = 86_400
 ORPHAN_EPHEMERAL_KEY_MAX_AGE_SECONDS = 25 * 3600
 CONFIRM_TOKEN_TTL_SECONDS = 600
-CACHE_RENDER_SCHEMA_VER = "v1.7.1"
+CACHE_RENDER_SCHEMA_VER = "v1.7.2"
 HKDF_INFO = b"zhuoke-cloud-advisor-v1"
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
@@ -80,10 +82,241 @@ DEFAULT_ALLOWED_CLOUD_HOSTS: tuple[str, ...] = ()
 
 _TENANT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _PLACEHOLDER_RE = re.compile(r"\{\{([A-Z0-9_]{2,20})\}\}")
+_ANY_BRACED_PH_RE = re.compile(r"\{\{[^{}]*\}\}")
+_BARE_PH_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:(?:STORE|CAT|SKU|REP|MC)_[A-Za-z0-9_]+|F\d+)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
 _DIGIT_RE = re.compile(r"[0-9０-９]")
+_CN_NUM_CHARS = (
+    r"0-9０-９一二两兩三四五六七八九十百千万萬亿億兆半俩倆仨零〇"
+    r"壹弌壱贰貳弍弐叁參叄弎肆伍陆陸柒捌玖拾佰仟廿卅卌幺"
+)
 _CN_QTY_RE = re.compile(
-    r"(?:百分之[一二两三四五六七八九十百零点]+)"
-    r"|(?:[一二两三四五六七八九十百千万亿零点]+(?:元|块钱|块|万元|亿元|万|亿|折|成|倍|百分点|个点|天|周|个月|年|箱|件|家门店|家店|户|瓶|袋|盒|吨|公斤|斤))"
+    r"[二两兩三四五六七八九十百千万萬亿億兆半俩倆仨零〇"
+    r"壹弌壱贰貳弍弐叁參叄弎肆伍陆陸柒捌玖拾佰仟廿卅卌幺]"
+    r"|(?:腰斩|翻(?:了)?(?:一|好几|几|数|多|若干)?(?:番|倍)|双倍|倍增|成倍|数倍|多倍|几倍|加倍|"
+    r"若干倍|对折|减半|过半|半数|分之|双位数|个位数|多位数|"
+    r"一点[一二两兩三四五六七八九零〇]|"
+    r"(?:好几|几|数|若干)(?:倍|成|折|番|个百分点|百分点|个点|万|萬|亿|億|千|百|十|兆)|"
+    r"多(?:倍|成|折|万|萬|亿|億|个百分点|百分点|个点))"
+    r"|(?:一(?:多|余|来|几|把)?(?:元|块钱|块|万元|亿元|万|萬|亿|億|兆|折|成|倍|%|"
+    r"[wWkKmMbB](?![A-Za-z0-9_])|[bB][pP](?![A-Za-z0-9_])|"
+    r"[毛分]钱|美元|美金|港币|欧元|英镑|日元|人民币|"
+    r"个百分点|百分点|个点|天|日|周|个月|月|年|箱|件|户|瓶|袋|盒|吨|公斤|斤|"
+    r"车|间|位|项|笔|单|人))"
+    r"|[\U0001F4AF\U0001F51F]"
+)
+_EN_NUM_WORD_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:"
+    r"zeros?|ones?|twos?|threes?|fours?|fives?|sixes?|sevens?|eights?|nines?|tens?|"
+    r"elevens?|twelves?|thirteens?|fourteens?|fifteens?|sixteens?|seventeens?|eighteens?|"
+    r"nineteens?|twent(?:y|ies)|thirt(?:y|ies)|fort(?:y|ies)|fift(?:y|ies)|"
+    r"sixt(?:y|ies)|sevent(?:y|ies)|eight(?:y|ies)|ninet(?:y|ies)|"
+    r"hundreds?|thousands?|millions?|billions?|trillions?|dozens?|scores?|"
+    r"thirds?|fourths?|fifths?|sixths?|sevenths?|eighths?|ninths?|tenths?|"
+    r"twelfths?|hundredths?|thousandths?|"
+    r"(?:single|double|triple|two|three|four)[- ]digits?|"
+    r"once|twice|thrice|quarters?|halves|half|doubles?|doubled|triples?|tripled|quadruples?|"
+    r"percent(?:age|s)?|pct|"
+    r"(?:two|three|four|five|six|seven|eight|nine|ten|hundred|thousand|multi|many|several)fold"
+    r")(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_ORD_FORBIDDEN_FOLLOW = (
+    r"(?!\s*(?:[%％万萬亿元块折成倍个天周月年箱件家户瓶袋盒吨公斤斤余多来几把"
+    r"人位次间项车笔单款名台日季张份支条组类种大点级以上下内外]|个点|百分点))"
+)
+_METHOD_CONST_KEY_RE = re.compile(r"^(?:MC_[A-Z0-9_]{1,17}|M[1-9]\d?)$")
+_METHOD_CONST_VALUE_RE = re.compile(
+    r"^(?:不超过|不低于|低于|高于|约|控制在|建议|<=|>=|<|>|~)?\s*"
+    r"\d+(?:\.\d+)?(?:\s*[-~～至]\s*\d+(?:\.\d+)?)?"
+    r"\s*(?:%|％|pp|个百分点|百分点|倍|天|日|周|个月|月|年|次|折|成)?$"
+)
+_LINE_ORD_RE = re.compile(
+    rf"(?:^|(?<=\n))\s*(?:[-*•]\s*)?"
+    rf"(?:[(（]\s*(?:1[0-2]|[1-9])\s*[)）]|(?:1[0-2]|[1-9])\s*[.．](?=\s)){_ORD_FORBIDDEN_FOLLOW}"
+)
+_SAFE_BIZ_CODE_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:B2B|B2C|O2O|S2B|C2M|2B|2C|[ABC][1-4]|L[0-4])(?![A-Za-z0-9_])"
+)
+_SAFE_QIANWAN_RE = re.compile(
+    r"(?:^|(?<=[\n，。；？！,;?!“\"「（(请还务定要绝可切莫但而并也却]))\s*"
+    r"千万(?:不要(?!紧)|别|注意|要注意)"
+)
+_SAFE_CN_LEXICON: tuple[str, ...] = (
+    # 零字高频业务短语
+    "统一零售价",
+    "建议零售价",
+    "指导零售价",
+    "终端零售",
+    "零售价",
+    "零售端",
+    "零售商",
+    "零售业",
+    "零售",
+    "零食量贩",
+    "零食店",
+    "零食",
+    "零散",
+    "零星",
+    "零碎",
+    "零距离",
+    "库存清零",
+    "动销归零",
+    "零库存",
+    "零容忍",
+    "两者",
+    "上半年",
+    "下半年",
+    "上半场",
+    "下半场",
+    "预兆",
+    "征兆",
+    "前兆",
+    # 一字高频非量化固定短语
+    "一户一策",
+    "一店一策",
+    "一品一策",
+    "一城一策",
+    "一区一策",
+    "一商一策",
+    "一物一码",
+    "一成不变",
+    "一视同仁",
+    "一举两得",
+    "一一核对",
+    "一一排查",
+    "一一梳理",
+    "一一确认",
+    "一一落实",
+    "第一件事",
+    "第一时间",
+    "第一优先",
+    "第一位",
+    "第一梯队",
+    "第一个",
+    "第一步",
+    "第一阶段",
+    "每一天",
+    "同一天",
+    "每一家",
+    "这一家",
+    "那一家",
+    "哪一家",
+    "一家",
+    "这一块",
+    "那一块",
+    "哪一块",
+    "这一点",
+    "那一点",
+    "哪一点",
+    "一周内",
+    "一年到头",
+    "一批商",
+    "一次性",
+    "一系列",
+    "一体化",
+    "一方面",
+    "另一方面",
+    "进一步",
+    "下一步",
+    "上一步",
+    "一般来说",
+    "一般而言",
+    "一般",
+    "一直在",
+    "一直",
+    "一起看",
+    "一起",
+    "一致认为",
+    "一致",
+    "一定",
+    "一旦",
+    "单一",
+    "唯一",
+    "统一",
+    "逐一",
+    # 含中文数词/大写的常规高频词与 FMCG 行业完整惯用语（禁裸前置词防绕过）
+    "陆续",
+    "登陆",
+    "着陆",
+    "大陆",
+    "内陆",
+    "收拾",
+    "重拾",
+    "队伍",
+    "商超百货",
+    "百货",
+    "老百姓",
+    "二批商",
+    "二批户",
+    "二批价",
+    "三批商",
+    "二次动销",
+    "二次复购",
+    "二次铺货",
+    "二次开发",
+    "二次拜访",
+    "第三方",
+    "三四线市场",
+    "三四线城市",
+    "三四线",
+    "一二线市场",
+    "一二线城市",
+    "一二线",
+    "二三线",
+    "四五线",
+    "百亿补贴",
+    "百年品牌",
+    "百年老店",
+    "千家万户",
+    "千人千面",
+    "千方百计",
+    "万无一失",
+    "万不得已",
+    "十分重要",
+    "十分明显",
+    "十分关键",
+    "十分必要",
+    "十分突出",
+    "十分清晰",
+    "十分谨慎",
+    "五一促销",
+    "五一大促",
+    "五一假期",
+    "十一黄金周",
+    "十一长假",
+    "五花八门",
+    "四面八方",
+    "举一反三",
+    "独一无二",
+    "说一不二",
+    "三令五申",
+    "再三",
+    "四处",
+    "两个方面",
+    "两方面",
+    "三个方面",
+    "三方面",
+    "两极分化",
+    "两难",
+    "两手抓",
+    "第二件事",
+    "第二梯队",
+    "第三梯队",
+    "第二个",
+    "第三个",
+    "第二步",
+    "第三步",
+    "第二阶段",
+    "第三阶段",
+)
+_SAFE_CN_LEXICON_RE = re.compile(
+    rf"(?<![{_CN_NUM_CHARS}上过数几近超逾破足满达])"
+    rf"(?:万一(?![{_CN_NUM_CHARS}元块钱万萬亿億家户箱件人个])"
+    rf"|双十[一二](?![元块钱万萬亿億%％折成倍个天周月年箱件家户人位次间项车笔单])"
+    rf"|{'|'.join(re.escape(x) for x in sorted(_SAFE_CN_LEXICON, key=len, reverse=True))})"
 )
 _CGNAT_NET = IPv4Network("100.64.0.0/10")
 # Clash/Mihomo/Surge 等本机透明代理（TUN Fake-IP）虚拟地址段
@@ -166,6 +399,7 @@ _INTENT_TO_TOPICS: dict[str, tuple[list[str], str]] = {
 _NEGATIVE_RISK_METRICS: frozenset[str] = frozenset(
     {
         "return_rate",
+        "expense_sales_ratio",
         "ar_overdue_ratio",
         "ar_aging_90d_ratio",
         "slow_moving_sku_ratio",
@@ -179,6 +413,7 @@ _METRIC_CODE_TO_PRIMARY_TOPIC: dict[str, str] = {
     "return_rate": "gross_profit_diag",
     "gross_margin_rate": "gross_profit_diag",
     "margin_change_pp": "gross_profit_diag",
+    "expense_sales_ratio": "gross_profit_diag",
     "rebate_coverage_ratio": "rebate_margin",
     "revenue_yoy": "sales_drop",
     "revenue_mom": "sales_drop",
@@ -247,14 +482,48 @@ def compute_question_focus_signature(
     intent: str,
     followup_focus: str = "",
 ) -> str:
-    """基于封闭领域桶提取脱敏问题焦点签名（不含原文），防止同账期不同追问撞缓存。"""
+    """基于封闭领域桶、问句方向与脱敏结构摘要提取焦点签名（不含原文），防止同账期不同追问撞缓存。"""
     low = str(message or "").strip().lower()
     hits = sorted(
         bucket
         for bucket, kws in _QUESTION_FOCUS_BUCKETS
         if any(kw in low for kw in kws)
     )
-    return f"{intent}|{followup_focus}|{','.join(hits)}"
+    has_up = any(
+        kw in low
+        for kw in ("上涨", "增长", "提升", "改善", "回升", "扩张", "高毛利", "畅销", "盈利", "涨了")
+    )
+    has_down = any(
+        kw in low
+        for kw in (
+            "下滑",
+            "下降",
+            "减少",
+            "亏损",
+            "倒挂",
+            "流失",
+            "滞销",
+            "逾期",
+            "缺货",
+            "掉单",
+            "跌",
+            "降了",
+            "不赚钱",
+            "漏钱",
+        )
+    )
+    dir_tag = (
+        "mix"
+        if (has_up and has_down)
+        else ("up" if has_up else ("down" if has_down else "none"))
+    )
+    sanitized_cues = re.sub(r"[\s，。？！、,.?!:：；;0-9０-９]+", "", low)
+    cue_digest = (
+        hashlib.sha256(sanitized_cues.encode("utf-8")).hexdigest()[:12]
+        if sanitized_cues
+        else ""
+    )
+    return f"{intent}|{followup_focus}|{','.join(hits)}|dir:{dir_tag}|{cue_digest}"
 
 
 class CloudAdvisorError(ValueError):
@@ -355,7 +624,93 @@ class _LocalJobContext:
     data_import_epoch: str = ""
     trigger_source: str = ""
     reserved_auto_standard_credits: int = 0
+    reserved_admin_auto_expert_credits: int = 0
     config_dir: Path | None = None
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    if isinstance(val, bool) or val is None:
+        return default
+    if isinstance(val, float) and not math.isfinite(val):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _parse_json_dict(resp: httpx.Response, *, code: str, msg: str) -> dict[str, Any]:
+    try:
+        parsed = resp.json()
+    except Exception:
+        raise CloudAdvisorError(code, msg, 502) from None
+    if not isinstance(parsed, dict):
+        raise CloudAdvisorError(code, msg, 502)
+    return parsed
+
+
+def _strip_invisible_cf(text_val: str) -> str:
+    """剥离 Unicode Cf、Default_Ignorable、组合变音符(Mn)与非空白控制符，阻断拆词绕过。"""
+    out: list[str] = []
+    for ch in text_val:
+        cat = unicodedata.category(ch)
+        if cat in {"Cf", "Mn"}:
+            continue
+        if cat == "Cc" and ch not in ("\n", "\r", "\t"):
+            continue
+        cp = ord(ch)
+        if (
+            0x115F <= cp <= 0x1160
+            or 0x180B <= cp <= 0x180F
+            or 0x200B <= cp <= 0x200F
+            or 0x202A <= cp <= 0x202E
+            or 0x2060 <= cp <= 0x206F
+            or cp == 0x2800
+            or cp == 0x3164
+            or 0xFE00 <= cp <= 0xFE0F
+            or cp == 0xFFA0
+            or 0xFFF0 <= cp <= 0xFFF8
+            or 0xE0000 <= cp <= 0xE0FFF
+        ):
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
+def _validate_cloud_or_byok_prose(
+    texts: list[str],
+    allowed_ph: set[str],
+    *,
+    allow_digits: bool = False,
+) -> bool:
+    """校验云端/BYOK文本（剥离Cf后NFKC归一化、禁全角花括号/裸占位/未授权数字）。"""
+    joined = "\n".join(str(t or "") for t in texts)
+    if "｛" in joined or "｝" in joined:
+        return False
+    raw_no_cf = _strip_invisible_cf(joined)
+    if not allow_digits and any(unicodedata.category(ch) in {"No", "Nl"} for ch in raw_no_cf):
+        return False
+    joined = unicodedata.normalize("NFKC", raw_no_cf)
+    for m_any in _ANY_BRACED_PH_RE.finditer(joined):
+        m_strict = _PLACEHOLDER_RE.fullmatch(m_any.group(0))
+        if m_strict is None or m_strict.group(1) not in allowed_ph:
+            return False
+    stripped = _PLACEHOLDER_RE.sub(" ", joined)
+    if "{{" in stripped or "}}" in stripped:
+        return False
+    if _BARE_PH_TOKEN_RE.search(stripped):
+        return False
+    if allow_digits:
+        return True
+    cleaned = _SAFE_QIANWAN_RE.sub(" ", stripped)
+    cleaned = _SAFE_CN_LEXICON_RE.sub(" ", cleaned)
+    cleaned = _LINE_ORD_RE.sub(" ", cleaned)
+    cleaned = _SAFE_BIZ_CODE_RE.sub(" ", cleaned)
+    if any(unicodedata.category(ch) in {"Nd", "No", "Nl"} for ch in cleaned):
+        return False
+    if _DIGIT_RE.search(cleaned) or _EN_NUM_WORD_RE.search(cleaned):
+        return False
+    return not any(_CN_QTY_RE.search(re.sub(r"[ \t]+", "", ln)) for ln in cleaned.splitlines())
 
 
 class _BoundedJobContextStore:
@@ -817,6 +1172,7 @@ def _save_ephemeral_job_context(ctx: _LocalJobContext, *, config_dir: Path | Non
         "data_import_epoch": ctx.data_import_epoch,
         "trigger_source": ctx.trigger_source,
         "reserved_auto_standard_credits": ctx.reserved_auto_standard_credits,
+        "reserved_admin_auto_expert_credits": ctx.reserved_admin_auto_expert_credits,
     }
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     tmp = path.with_suffix(".ctx.tmp")
@@ -883,6 +1239,9 @@ def _load_ephemeral_job_context(
             data_import_epoch=str(data.get("data_import_epoch") or ""),
             trigger_source=str(data.get("trigger_source") or ""),
             reserved_auto_standard_credits=int(data.get("reserved_auto_standard_credits") or 0),
+            reserved_admin_auto_expert_credits=int(
+                data.get("reserved_admin_auto_expert_credits") or 0
+            ),
             config_dir=config_dir,
         )
     except Exception:
@@ -951,10 +1310,19 @@ def compute_canonical_signal_hash(
     followup_focus: str = "",
     question_focus: str = "",
 ) -> str:
-    """计算规范化信号摘要（绑定账期、筛选、意图、聚焦与问题维度），供凭证与缓存共用。"""
+    """计算规范化信号摘要（绑定账期、筛选、意图、聚焦、问题维度与规则上下文），供凭证与缓存共用。"""
     metrics_norm = [
         {"label": m.label, "value": m.value, "sub": m.sub, "tone": m.tone}
         for m in local_draft.metrics[:12]
+    ]
+    jctx_norm = [
+        {
+            "kind": str(j.kind or ""),
+            "title": str(j.title or ""),
+            "authority_label": str(j.authority_label or ""),
+            "conflict_flag": bool(j.conflict_flag),
+        }
+        for j in local_draft.judgment_context[:8]
     ]
     payload = {
         "intent": local_draft.intent,
@@ -967,6 +1335,7 @@ def compute_canonical_signal_hash(
         "as_of_date": str(as_of_date or ""),
         "filters_sig": str(filters_sig or ""),
         "metrics": metrics_norm,
+        "judgment_context": jctx_norm,
     }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
         "utf-8"
@@ -1639,18 +2008,57 @@ def compute_cloud_cache_key(
 
 
 def get_data_import_epoch(session: Session, tenant_id: str) -> str:
-    """读取租户最新 ERP 导入纪元（真实 sync_batches 表），任意新导入立即令旧缓存失效。"""
-    try:
-        row = session.execute(
-            text(
-                "SELECT COALESCE(MAX(batch_id)::text, '0') || ':' || COUNT(*)::text "
-                "FROM sync_batches WHERE tenant_id = :tid"
-            ),
-            {"tid": tenant_id},
-        ).scalar_one_or_none()
-        return str(row or "0:0")
-    except Exception:
-        return "0:0"
+    """读取租户最新 ERP 导入及规则/预警处置状态纪元，任意新导入或规则/处置变动立即令旧缓存失效。"""
+
+    def _epoch_scalar(stmt_text: str, default: str) -> str:
+        try:
+            ctx_mgr = (
+                session.begin_nested()
+                if hasattr(session, "begin_nested")
+                else contextlib.nullcontext()
+            )
+            with ctx_mgr:
+                return (
+                    session.execute(text(stmt_text), {"tid": tenant_id}).scalar_one_or_none()
+                    or default
+                )
+        except Exception:
+            logger.warning("读取缓存纪元子查询失败，回退默认值", exc_info=True)
+            return default
+
+    batch_part = _epoch_scalar(
+        "SELECT COALESCE(MAX(batch_id)::text, '0') || ':' || COUNT(*)::text "
+        "FROM sync_batches WHERE tenant_id = :tid",
+        "0:0",
+    )
+    kb_part = _epoch_scalar(
+        "SELECT COUNT(*)::text || ':' || COALESCE(MAX(rule_version)::text, '0') "
+        "|| ':' || COALESCE(EXTRACT(EPOCH FROM MAX(updated_at))::bigint::text, '0') "
+        "FROM kb_company_judgment_rules WHERE tenant_id = :tid",
+        "0:0:0",
+    )
+    disp_part = _epoch_scalar(
+        "SELECT COUNT(*)::text || ':' || "
+        "COALESCE(EXTRACT(EPOCH FROM MAX(confirmed_at))::bigint::text, '0') "
+        "FROM ont_concept_params "
+        "WHERE tenant_id = :tid AND concept_key = 'alert_radar_disposition'",
+        "0:0",
+    )
+    fact_part = _epoch_scalar(
+        "SELECT COUNT(*)::text || ':' || COALESCE(MAX(fact_id)::text, '0') "
+        "FROM kb_company_customer_facts WHERE tenant_id = :tid",
+        "0:0",
+    )
+    extra_parts: list[str] = []
+    if kb_part != "0:0:0":
+        extra_parts.append(f"kb:{kb_part}")
+    if disp_part != "0:0":
+        extra_parts.append(f"disp:{disp_part}")
+    if fact_part != "0:0":
+        extra_parts.append(f"fact:{fact_part}")
+    if not extra_parts:
+        return str(batch_part)
+    return f"{batch_part}|" + "|".join(extra_parts)
 
 
 def _local_day_end_utc(now_utc: datetime | None = None) -> datetime:
@@ -1718,7 +2126,7 @@ def lookup_cloud_advisor_cache(
             cached = AdvisorChatResponse.model_validate(raw_resp)
         except Exception:
             continue
-        src_lbl = "专家深度" if tier == "expert" else "标准参谋"
+        src_lbl = "专家团" if tier == "expert" else "资深专家"
         reused = cached.model_copy(
             update={
                 "cloud_credits_charged": 0,
@@ -1726,8 +2134,11 @@ def lookup_cloud_advisor_cache(
                 "cloud_actual_tier": tier,
                 "route_decision": "cache_hit",
                 "cloud_cta": None,
+                "judgment_context": [
+                    it for it in cached.judgment_context if it.kind != "industry_framing"
+                ],
                 "disclosure": (
-                    f"同账期缓存复用 · 0 积分（来源：{src_lbl}）· 所有数值均由本机台账确定性核算"
+                    f"同账期秒回（{src_lbl}）· 所有数值均由本机台账确定性核算"
                 ),
             }
         )
@@ -1817,8 +2228,13 @@ def invalidate_cloud_advisor_cache(
 # ==============================================================================
 
 
-def resolve_live_tariffs(wallet: dict[str, Any] | None) -> dict[str, int]:
-    """从北京服务端返回的钱包费率解析可按阶段热调节的单价（缺省时安全回退默认单价）。"""
+def resolve_live_tariffs(
+    wallet: dict[str, Any] | None, cfg: CloudAdvisorConfigRow | None = None
+) -> dict[str, int]:
+    """从北京服务端返回的钱包费率解析可按阶段热调节的单价（缺省时安全回退已同步或默认单价）。"""
+    if cfg is not None:
+        pol = resolve_live_billing_policy(wallet, cfg)
+        return {"standard": int(pol["standard"]), "expert": int(pol["expert"])}
     std = _DEFAULT_TARIFF_STANDARD
     exp = _DEFAULT_TARIFF_EXPERT
     if isinstance(wallet, dict):
@@ -1898,6 +2314,12 @@ def cache_wallet_metadata_in_memory(tenant_id: str, wallet: dict[str, Any] | Non
         return
     with _WALLET_META_LOCK:
         _WALLET_META_CACHE[tenant_id] = (time.monotonic(), dict(wallet))
+
+
+def invalidate_wallet_metadata_cache(tenant_id: str) -> None:
+    """激活、充值或作业结账后立即清理进程内钱包缓存，防止 /status 返回过期余额。"""
+    with _WALLET_META_LOCK:
+        _WALLET_META_CACHE.pop(tenant_id, None)
 
 
 def get_cached_wallet_metadata(
@@ -2093,8 +2515,21 @@ def _metric_label_to_code(label: str, *, value: str = "", sub: str = "") -> str:
         if "%" in str(value) or "毛利率" in str(sub):
             return "gross_margin_rate"
         return "margin_change_pp"
-    if "费销比" in combined or "费用" in lbl or "返利" in lbl:
+    if "返利" in lbl or ("返利" in combined and "费销比" not in lbl and "费用率" not in lbl):
         return "rebate_coverage_ratio"
+    if (
+        "费销比" in combined
+        or "费用率" in combined
+        or (
+            "费用" in lbl
+            and "返利" not in lbl
+            and not any(
+                good in combined
+                for good in ("核销率", "回收率", "达标率", "覆盖率", "兑付率")
+            )
+        )
+    ):
+        return "expense_sales_ratio"
     if "90天" in combined or "账龄" in lbl:
         return "ar_aging_90d_ratio"
     if "逾期" in lbl or "应收" in lbl or "欠款" in lbl:
@@ -2153,6 +2588,19 @@ def _infer_metric_signal(metric: AdvisorMetric, mcode: str) -> tuple[str, str]:
             return "up", "moderate"
         return "neutral", "normal"
 
+    if mcode == "expense_sales_ratio":
+        if pct_val is not None:
+            if pct_val >= 12.0 or tone == "bad":
+                return "up", "sharp"
+            if pct_val >= 8.0 or tone == "warn":
+                return "up", "moderate"
+            return "flat", "normal"
+        if tone == "bad":
+            return "up", "sharp"
+        if tone == "warn":
+            return "up", "moderate"
+        return "neutral", "normal"
+
     if mcode in _NEGATIVE_RISK_METRICS:
         if tone == "bad":
             return "up", "sharp"
@@ -2178,12 +2626,6 @@ def _infer_metric_signal(metric: AdvisorMetric, mcode: str) -> tuple[str, str]:
         if tone == "bad":
             return "down", "sharp"
         if tone == "warn":
-            return "down", "moderate"
-
-    if mcode == "rebate_coverage_ratio" and ("费销比" in combined or "费用" in metric.label):
-        if tone == "bad" or (pct_val is not None and pct_val >= 12.0):
-            return "down", "sharp"
-        if tone == "warn" or (pct_val is not None and pct_val >= 8.0):
             return "down", "moderate"
 
     if tone == "bad":
@@ -2547,7 +2989,7 @@ def activate_cloud_advisor(
         resp = client.post(
             f"{norm_base}/v1/ext/zhuoke/activate",
             json={
-                "activation_code": activation_code.strip(),
+                "activation_code": norm_code,
                 "client_ed25519_pubkey_b64": pub_b64,
                 "proof_timestamp": ts,
                 "proof_signature_b64": proof_sig_b64,
@@ -2564,11 +3006,17 @@ def activate_cloud_advisor(
         if owned:
             client.close()
 
+    if resp.status_code >= 500:
+        raise CloudAdvisorError(
+            "cloud_unavailable", f"云端激活服务暂不可用（HTTP {resp.status_code}）", 502
+        )
     if resp.status_code != 200:
         raise CloudAdvisorError(
             "activation_rejected", "激活码无效、已使用或已过期，请核对后重试", 400
         )
-    data = resp.json()
+    data = _parse_json_dict(
+        resp, code="activation_invalid_response", msg="云端激活响应格式异常"
+    )
     inst_id = str(data.get("instance_id") or "").strip()
     pid = str(data.get("principal_id") or "").strip()
     if not inst_id or not pid:
@@ -2604,12 +3052,13 @@ def activate_cloud_advisor(
             "actor": actor_user_id,
         },
     )
+    invalidate_wallet_metadata_cache(tenant_id)
     return {
         "activated": True,
         "instance_id": inst_id,
-        "balance_credits": int(data.get("balance_credits") or 0),
-        "delivery_ttl_seconds": int(
-            data.get("delivery_ttl_seconds") or ADVISOR_DELIVERY_TTL_SECONDS
+        "balance_credits": max(0, _safe_int(data.get("balance_credits"), 0)),
+        "delivery_ttl_seconds": max(
+            60, _safe_int(data.get("delivery_ttl_seconds"), ADVISOR_DELIVERY_TTL_SECONDS)
         ),
     }
 
@@ -2619,6 +3068,7 @@ def fetch_cloud_wallet(
     *,
     config_dir: Path | None = None,
     http_client: httpx.Client | None = None,
+    timeout: float = 6.0,
 ) -> dict[str, Any] | None:
     if not (cfg.cloud_enabled and cfg.cloud_base_url and cfg.instance_id):
         return None
@@ -2636,16 +3086,18 @@ def fetch_cloud_wallet(
     try:
         client, norm_base, _, owned = _make_pinned_client(
             cfg.cloud_base_url,
-            timeout=6.0,
+            timeout=float(timeout),
             allowed_hosts=get_allowed_cloud_hosts(),
             http_client=http_client,
         )
         try:
             r = client.get(f"{norm_base}{path}", headers=hdrs)
             if r.status_code == 200:
-                data = dict(r.json())
-                cache_wallet_metadata_in_memory(cfg.tenant_id, data)
-                return data
+                parsed = r.json()
+                if isinstance(parsed, dict):
+                    data = dict(parsed)
+                    cache_wallet_metadata_in_memory(cfg.tenant_id, data)
+                    return data
         finally:
             if owned:
                 client.close()
@@ -2696,9 +3148,15 @@ def redeem_cloud_topup(
     finally:
         if owned:
             client.close()
+    if r.status_code >= 500:
+        raise CloudAdvisorError(
+            "cloud_unavailable", f"云端充值服务暂不可用（HTTP {r.status_code}）", 502
+        )
     if r.status_code != 200:
         raise CloudAdvisorError("redeem_failed", "充值码无效、已使用或已过期", 400)
-    return dict(r.json())
+    res_data = _parse_json_dict(r, code="redeem_invalid_response", msg="云端充值响应格式异常")
+    invalidate_wallet_metadata_cache(cfg.tenant_id)
+    return res_data
 
 
 def submit_cloud_advisor_job(
@@ -2720,6 +3178,7 @@ def submit_cloud_advisor_job(
     cloud_content_epoch: str = "",
     data_import_epoch: str = "",
     reserved_auto_standard_credits: int = 0,
+    reserved_admin_auto_expert_credits: int = 0,
     followup_focus: str = "",
 ) -> dict[str, Any]:
     """构造封闭信号包（v1/v2）→ 提交云端异步任务 → 落用户绑定 job_token 与 0600 X25519 解密私钥。"""
@@ -2809,14 +3268,14 @@ def submit_cloud_advisor_job(
         if err_code == "team_expert_busy":
             raise CloudAdvisorError(
                 "team_expert_busy",
-                "公司当前已有同事在使用专家深度诊断，可改用日常参谋或先看本机免费数字",
+                "公司当前已有同事在使用专家团会诊，可改请资深专家分析或先看本机数字",
                 429,
                 {},
             )
         if err_code == "expert_job_in_progress":
             raise CloudAdvisorError(
                 "expert_job_in_progress",
-                "你有一笔专家深度诊断正在进行中，请等待该笔完成",
+                "你有一笔专家团会诊正在进行中，请等待该笔完成",
                 429,
                 err_extra,
             )
@@ -2838,7 +3297,9 @@ def submit_cloud_advisor_job(
             "cloud_submit_failed", f"云端推理任务提交失败（HTTP {r.status_code}）", 502
         )
 
-    resp_data = detail or r.json()
+    resp_data = detail or _parse_json_dict(
+        r, code="cloud_submit_invalid", msg="云端提交响应格式异常"
+    )
     cloud_job_id = str(resp_data.get("job_id") or "").strip()
     if not cloud_job_id:
         raise CloudAdvisorError("cloud_submit_invalid", "云端未返回有效任务编号", 502)
@@ -2886,6 +3347,7 @@ def submit_cloud_advisor_job(
         data_import_epoch=data_import_epoch,
         trigger_source=trigger_source,
         reserved_auto_standard_credits=reserved_auto_standard_credits,
+        reserved_admin_auto_expert_credits=reserved_admin_auto_expert_credits,
         config_dir=config_dir,
     )
     try:
@@ -2901,7 +3363,7 @@ def submit_cloud_advisor_job(
         "cloud_job_id": cloud_job_id,
         "status": str(resp_data.get("status") or "running"),
         "effective_mode": str(resp_data.get("effective_mode") or mode),
-        "poll_after_ms": int(resp_data.get("poll_after_ms") or 1500),
+        "poll_after_ms": min(10_000, max(500, _safe_int(resp_data.get("poll_after_ms"), 1500))),
     }
 
 
@@ -2947,6 +3409,31 @@ def ack_cloud_advisor_job(
         return False
 
 
+_CLOUD_FAILED_MSG = (
+    "云端深度分析未能完成，已保留本机确定性台账结论（扣分以云端账单为准）"
+)
+
+
+def _sanitize_job_ref(raw_id: Any) -> str:
+    """过滤云端任务单号中的非字母数字字符并截断，防日志/提示文本注入。"""
+    return re.sub(r"[^A-Za-z0-9_-]", "", str(raw_id or ""))[:48] or "N/A"
+
+
+def _build_charge_fallback_hint(ctx: _LocalJobContext, auth_credits_charged: int) -> str:
+    """生成客观准确的退回/扣费提示，脱敏任务单号并避免未预占时误报已退还占用。"""
+    if auth_credits_charged <= 0:
+        return "本次 0 扣分"
+    safe_job = _sanitize_job_ref(ctx.cloud_job_id)
+    has_reserved = (
+        ctx.reserved_auto_standard_credits > 0 or ctx.reserved_admin_auto_expert_credits > 0
+    )
+    refund_note = "已退还本机自动封顶占用，" if has_reserved else ""
+    return (
+        f"本次云端账单实扣 {auth_credits_charged} 分"
+        f"（任务单号 {safe_job}，{refund_note}可凭单号联系客服免扣退分）"
+    )
+
+
 def _decrypt_and_assemble_reply(
     *,
     ctx: _LocalJobContext,
@@ -2955,54 +3442,116 @@ def _decrypt_and_assemble_reply(
     balance_credits: int,
 ) -> AdvisorChatResponse:
     """X25519 解密（支持 AAD v1/v2 强绑定）→ 本地纵深复检 → 确定性占位符回填 → 岗位与输出校验。"""
-    server_pub = X25519PublicKey.from_public_bytes(
-        base64.b64decode(
-            str(envelope["ephemeral_server_pubkey_b64"]).encode("ascii"), validate=True
+    try:
+        server_pub = X25519PublicKey.from_public_bytes(
+            base64.b64decode(
+                str(envelope["ephemeral_server_pubkey_b64"]).encode("ascii"), validate=True
+            )
         )
-    )
-    shared = ctx.x25519_priv.exchange(server_pub)
-    if hmac.compare_digest(shared, b"\x00" * 32):
-        raise CloudAdvisorError("invalid_x25519_shared", "云端临时公钥非法", 502)
-    aes_key = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=HKDF_INFO).derive(shared)
-    nonce = base64.b64decode(str(envelope["nonce_b64"]).encode("ascii"), validate=True)
-    ct = base64.b64decode(str(envelope["ciphertext_b64"]).encode("ascii"), validate=True)
-    aad_ver = "v2" if str(envelope.get("aad_version") or "v1") == "v2" else "v1"
-    if str(ctx.packet.get("schema_version") or "1") == "2" and aad_ver != "v2":
-        raise CloudAdvisorError("aad_downgrade_rejected", "v2 协议拒绝降级为 v1 AAD 解密", 502)
-    if aad_ver == "v2":
-        env_tier = str(envelope.get("actual_tier") or ctx.mode)
-        try:
+        shared = ctx.x25519_priv.exchange(server_pub)
+        if hmac.compare_digest(shared, b"\x00" * 32):
+            raise CloudAdvisorError("invalid_x25519_shared", "云端临时公钥非法", 502)
+        aes_key = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=HKDF_INFO).derive(
+            shared
+        )
+        nonce = base64.b64decode(str(envelope["nonce_b64"]).encode("ascii"), validate=True)
+        ct = base64.b64decode(str(envelope["ciphertext_b64"]).encode("ascii"), validate=True)
+        aad_ver = "v2" if str(envelope.get("aad_version") or "v1") == "v2" else "v1"
+        if str(ctx.packet.get("schema_version") or "1") == "2" and aad_ver != "v2":
+            raise CloudAdvisorError(
+                "aad_downgrade_rejected", "v2 协议拒绝降级为 v1 AAD 解密", 502
+            )
+        if aad_ver == "v2":
+            env_tier = str(envelope.get("actual_tier") or ctx.mode)
             raw_sc = (
                 credits_charged
                 if envelope.get("settled_credits") is None
                 else envelope["settled_credits"]
             )
+            if isinstance(raw_sc, bool):
+                raise CloudAdvisorError("invalid_envelope_credits", "云端信封积分字段异常", 502)
             env_credits = int(raw_sc)
-        except (TypeError, ValueError) as exc:
-            raise CloudAdvisorError(
-                "invalid_envelope_credits", "云端信封积分字段异常", 502
-            ) from exc
-        aad = f"zhuoke-v2:{ctx.cloud_job_id}:{ctx.principal_id}:{env_tier}:{env_credits}".encode(
-            "utf-8"
-        )
-    else:
-        aad = f"zhuoke-v1:{ctx.cloud_job_id}".encode("utf-8")
-    clear = json.loads(AESGCM(aes_key).decrypt(nonce, ct, aad).decode("utf-8"))
+            aad = (
+                f"zhuoke-v2:{ctx.cloud_job_id}:{ctx.principal_id}:{env_tier}:{env_credits}".encode(
+                    "utf-8"
+                )
+            )
+        else:
+            aad = f"zhuoke-v1:{ctx.cloud_job_id}".encode("utf-8")
+        clear = json.loads(AESGCM(aes_key).decrypt(nonce, ct, aad).decode("utf-8"))
+    except (CloudAdvisorError, InvalidTag):
+        raise
+    except Exception as exc:
+        raise CloudAdvisorError(
+            "decrypt_failed", f"云端加密回包解密或解析失败：{type(exc).__name__}", 502
+        ) from None
     if not isinstance(clear, dict) or not isinstance(clear.get("reply"), dict):
         raise CloudAdvisorError("decrypt_schema_invalid", "云端回包结构异常", 502)
 
-    # 前端展示档位与实扣分严格取自经 AAD 认证的明文载荷
-    auth_actual_tier = str(clear.get("actual_tier") or clear.get("mode_executed") or ctx.mode)
-    auth_credits_charged = (
-        int(clear["settled_credits"])
+    # 前端展示档位与实扣分严格取自经 AAD 认证的明文载荷（白名单校验）
+    raw_auth_tier = str(clear.get("actual_tier") or clear.get("mode_executed") or ctx.mode)
+    auth_actual_tier = (
+        raw_auth_tier if raw_auth_tier in {"standard", "expert", "economy"} else ctx.mode
+    )
+    raw_auth_credits = (
+        clear["settled_credits"]
         if isinstance(clear.get("settled_credits"), int)
         and not isinstance(clear.get("settled_credits"), bool)
-        else int(credits_charged)
+        else _safe_int(credits_charged, 0)
     )
-    auth_trigger_source = str(clear.get("trigger_source") or ctx.trigger_source or "")
+    auth_credits_charged = max(0, raw_auth_credits)
+    safe_balance_credits = max(0, _safe_int(balance_credits, 0))
+    raw_trig = str(clear.get("trigger_source") or ctx.trigger_source or "")
+    auth_trigger_source = re.sub(r"[^A-Za-z0-9_-]", "", raw_trig)[:32]
 
     reply_obj = clear["reply"]
-    method_consts = clear.get("signed_method_constants") or {}
+    raw_consts = clear.get("signed_method_constants")
+    method_consts_valid = True
+    method_consts: dict[str, dict[str, str]] = {}
+    if raw_consts is not None:
+        if not isinstance(raw_consts, dict):
+            method_consts_valid = False
+        else:
+            for mc_k, mc_v in raw_consts.items():
+                if (
+                    not isinstance(mc_k, str)
+                    or not _METHOD_CONST_KEY_RE.fullmatch(mc_k)
+                    or not isinstance(mc_v, dict)
+                ):
+                    method_consts_valid = False
+                    break
+                raw_lbl = mc_v.get("label")
+                raw_val = mc_v.get("value")
+                if not isinstance(raw_lbl, str):
+                    method_consts_valid = False
+                    break
+                clean_lbl = unicodedata.normalize("NFKC", _strip_invisible_cf(raw_lbl)).strip()
+                if (
+                    not clean_lbl
+                    or len(clean_lbl) > 32
+                    or not _validate_cloud_or_byok_prose([clean_lbl], set(), allow_digits=False)
+                ):
+                    method_consts_valid = False
+                    break
+                if isinstance(raw_val, bool) or not isinstance(raw_val, (str, int, float)):
+                    method_consts_valid = False
+                    break
+                if isinstance(raw_val, float) and not math.isfinite(raw_val):
+                    method_consts_valid = False
+                    break
+                clean_val = unicodedata.normalize(
+                    "NFKC", _strip_invisible_cf(str(raw_val))
+                ).strip()
+                if (
+                    not clean_val
+                    or len(clean_val) > 32
+                    or not _METHOD_CONST_VALUE_RE.fullmatch(clean_val)
+                ):
+                    method_consts_valid = False
+                    break
+                method_consts[mc_k] = {"label": clean_lbl, "value": clean_val}
+        if not method_consts_valid:
+            method_consts = {}
     fact_dir_map = {f["slot"]: f["direction"] for f in ctx.packet.get("signal_facts") or []}
     allowed_ph = (
         set(ctx.local_fact_map.keys())
@@ -3010,54 +3559,117 @@ def _decrypt_and_assemble_reply(
         | set(method_consts.keys())
     )
 
-    # 本地纵深复检（R4 P2-B）：无裸数字、占位符封闭且方向一致，异常优雅退回本地草稿
+    # 本地纵深复检（R4 P2-B + R8 P1-1）：禁裸数字/代号/Cf，占位符、followups、常量与引用摘要全校验
     def _local_defense_ok() -> bool:
-        prose_parts: list[str] = [str(reply_obj.get("headline") or "")]
-        for cl in reply_obj.get("diagnosis_claims") or []:
+        if not method_consts_valid:
+            return False
+        raw_hl = reply_obj.get("headline")
+        if raw_hl is not None and not isinstance(raw_hl, str):
+            return False
+        prose_parts: list[str] = [raw_hl or ""]
+        raw_claims = reply_obj.get("diagnosis_claims")
+        if raw_claims is not None and not isinstance(raw_claims, list):
+            return False
+        for cl in raw_claims or []:
             if not isinstance(cl, dict):
                 return False
             sl = str(cl.get("fact_slot") or "")
             sd = str(cl.get("stated_direction") or "")
             if sl not in fact_dir_map or sd != fact_dir_map[sl]:
                 return False
-            prose_parts.append(str(cl.get("statement") or ""))
-        prose_parts.extend(str(x or "") for x in (reply_obj.get("root_causes") or []))
-        for act in reply_obj.get("action_plan") or []:
-            if isinstance(act, dict):
-                prose_parts.append(str(act.get("action") or ""))
-                prose_parts.append(str(act.get("expected_effect") or ""))
-        prose_parts.extend(str(x or "") for x in (reply_obj.get("risk_warnings") or []))
-        joined = "\n".join(prose_parts)
-        for m in _PLACEHOLDER_RE.finditer(joined):
-            if m.group(1) not in allowed_ph:
+            stmt = cl.get("statement")
+            if stmt is not None and not isinstance(stmt, str):
                 return False
-        stripped = _PLACEHOLDER_RE.sub("", joined)
-        return not (_DIGIT_RE.search(stripped) or _CN_QTY_RE.search(stripped))
+            prose_parts.append(stmt or "")
+        raw_roots = reply_obj.get("root_causes")
+        if raw_roots is not None and (
+            not isinstance(raw_roots, list) or any(not isinstance(x, str) for x in raw_roots)
+        ):
+            return False
+        prose_parts.extend(raw_roots or [])
+        raw_actions = reply_obj.get("action_plan")
+        if raw_actions is not None and not isinstance(raw_actions, list):
+            return False
+        for act in raw_actions or []:
+            if not isinstance(act, dict):
+                return False
+            a_txt = act.get("action")
+            e_txt = act.get("expected_effect")
+            if (a_txt is not None and not isinstance(a_txt, str)) or (
+                e_txt is not None and not isinstance(e_txt, str)
+            ):
+                return False
+            prose_parts.append(a_txt or "")
+            prose_parts.append(e_txt or "")
+        raw_warns = reply_obj.get("risk_warnings")
+        if raw_warns is not None and (
+            not isinstance(raw_warns, list) or any(not isinstance(x, str) for x in raw_warns)
+        ):
+            return False
+        prose_parts.extend(raw_warns or [])
+        raw_followups = reply_obj.get("followups")
+        if raw_followups is not None and not isinstance(raw_followups, list):
+            return False
+        for fu in raw_followups or []:
+            if not isinstance(fu, dict):
+                return False
+            fu_lbl = fu.get("label")
+            if fu_lbl is not None and not isinstance(fu_lbl, str):
+                return False
+            prose_parts.append(fu_lbl or "")
+        if not _validate_cloud_or_byok_prose(prose_parts, allowed_ph, allow_digits=False):
+            return False
+
+        raw_cites = clear.get("citations_summary")
+        if raw_cites is not None:
+            if not isinstance(raw_cites, dict):
+                return False
+            cite_texts: list[str] = []
+            raw_exps = raw_cites.get("expert_labels")
+            if raw_exps is not None:
+                if not isinstance(raw_exps, list) or any(
+                    not isinstance(x, str) for x in raw_exps
+                ):
+                    return False
+                cite_texts.extend(raw_exps)
+            raw_skill_name = raw_cites.get("skill_display_name")
+            if raw_skill_name is not None:
+                if not isinstance(raw_skill_name, str):
+                    return False
+                cite_texts.append(raw_skill_name)
+            if cite_texts and not _validate_cloud_or_byok_prose(
+                cite_texts, set(), allow_digits=False
+            ):
+                return False
+        return True
 
     if not _local_defense_ok():
         logger.warning(
             "云端参谋本地纵深复检未通过，安全回退至本机确定性草稿 job=%s", ctx.cloud_job_id
         )
+        charge_hint = _build_charge_fallback_hint(ctx, auth_credits_charged)
         return ctx.local_draft.model_copy(
             update={
                 "cloud_credits_charged": auth_credits_charged,
-                "cloud_balance_credits": balance_credits,
+                "cloud_balance_credits": safe_balance_credits,
                 "cloud_actual_tier": auth_actual_tier,
                 "cloud_trigger_source": auth_trigger_source,
                 "disclosure": (
-                    ctx.local_draft.disclosure + " · 云端复检未通过，已自动回退本机确定性结论"
+                    f"{ctx.local_draft.disclosure} · 云端复检未通过，"
+                    f"已自动回退本机确定性结论（{charge_hint}）"
                 ).strip(" ·"),
             }
         )
 
     _REDUNDANT_FACT_PREFIX_RE = re.compile(
         r"(?:营收同比|营收环比|销售额同比|毛利率口径|前台毛利率|毛利率|销退率|退货率|"
-        r"应收逾期占比|逾期应收占比|沉默流失率|门店流失率|门店活跃率|铺货率|库存周转|滞销占比)"
+        r"返利覆盖率|返利率|费销比|费用率|期间费用|"
+        r"应收逾期占比|逾期应收占比|逾期率|赊销占比|沉默流失率|门店流失率|门店活跃率|铺货率|库存周转|滞销占比)"
         r"[\s：:]*(\{\{F\d+\}\})"
     )
 
     def _fill(s: str) -> str:
-        raw_s = str(s or "")
+        raw_s = unicodedata.normalize("NFKC", _strip_invisible_cf(str(s or "")))
         # P0-4 防病句：当云端在 {{Fx}} 前面自写指标类型前缀且本地 fact 已自带指标名时，剥离重复前缀
         raw_s = _REDUNDANT_FACT_PREFIX_RE.sub(
             lambda mm: (
@@ -3143,47 +3755,48 @@ def _decrypt_and_assemble_reply(
 
     reply_text = "\n".join([x for x in [headline, *claim_lines] if x]) or ctx.local_draft.reply
 
-    cites = clear.get("citations_summary") or {}
-    kb_items = list(ctx.local_draft.judgment_context)
-    for exp_lbl in cites.get("expert_labels") or []:
-        kb_items.append(
-            AdvisorKnowledgeItem(
-                kind="industry_framing",
-                title=f"新经销专家智囊团 · {exp_lbl}",
-                summary="已结合新经销行业知识库与闭源专家诊断框架完成本次云端研判（原文闭源保护不下载至本地）。",
-                authority_label="云端专家智囊",
-                source_ref="",
-                conflict_flag=False,
-            )
-        )
-    if cites.get("skill_applied") and cites.get("skill_display_name"):
-        kb_items.append(
-            AdvisorKnowledgeItem(
-                kind="industry_framing",
-                title=f"专家诊断技能 · {cites['skill_display_name']}",
-                summary="云端闭源方法论已生效，所有经营数值均由本机 PostgreSQL 台账确定性回填。",
-                authority_label="云端专家技能",
-                source_ref="",
-                conflict_flag=False,
-            )
-        )
+    raw_cites = clear.get("citations_summary")
+    cites: dict[str, Any] = raw_cites if isinstance(raw_cites, dict) else {}
+    # 正式版界面仅保留公司自有判断依据，绝不把行业方法论框架/专家技能卡片暴露到对话底部
+    kb_items = [it for it in ctx.local_draft.judgment_context if it.kind != "industry_framing"]
 
-    model_tier = str(clear.get("model_tier") or "")
+    model_tier = re.sub(r"[^A-Za-z0-9_.-]", "", str(clear.get("model_tier") or ""))[:32]
     degraded = str(clear.get("degraded_mode") or "")
+    safe_cites: dict[str, Any] = {}
+    if isinstance(cites, dict):
+        if isinstance(cites.get("expert_labels"), list):
+            clean_exps = [
+                _strip_invisible_cf(str(x or "")).strip()
+                for x in cites["expert_labels"]
+                if isinstance(x, str) and _strip_invisible_cf(x).strip()
+            ]
+            if clean_exps:
+                safe_cites["expert_labels"] = clean_exps
+        if "skill_applied" in cites:
+            safe_cites["skill_applied"] = bool(cites.get("skill_applied"))
+        if isinstance(cites.get("skill_display_name"), str):
+            clean_sk = _strip_invisible_cf(cites["skill_display_name"]).strip()
+            if clean_sk:
+                safe_cites["skill_display_name"] = clean_sk
+        for ck, cv in cites.items():
+            if (
+                isinstance(ck, str)
+                and ck.endswith("_count")
+                and isinstance(cv, int)
+                and not isinstance(cv, bool)
+            ):
+                safe_cites[ck] = max(0, cv)
     tier_lbl = (
-        "深度诊断"
+        "专家团"
         if auth_actual_tier == "expert"
-        else ("经济容灾" if auth_actual_tier == "economy" else "日常参谋")
+        else ("专家" if auth_actual_tier == "economy" else "资深专家")
     )
     disc_parts = [
-        (
-            f"新经销云端专家智囊团（{tier_lbl}）· "
-            f"本次实扣 {auth_credits_charged} 积分 · 剩余 {balance_credits} 积分"
-        ),
+        f"新经销{tier_lbl}结合本机脱敏信号分析",
         "所有业务数值均由本机账本确定性回填，脱敏过程零原单外传",
     ]
     if degraded:
-        disc_parts.append("提示：已自动按更低费率档位结算")
+        disc_parts.append("提示：已自动切换专家档位完成分析")
 
     assembled = ctx.local_draft.model_copy(
         update={
@@ -3194,9 +3807,9 @@ def _decrypt_and_assemble_reply(
             "judgment_context": kb_items[:8],
             "disclosure": " · ".join(disc_parts),
             "cloud_credits_charged": auth_credits_charged,
-            "cloud_balance_credits": balance_credits,
+            "cloud_balance_credits": safe_balance_credits,
             "cloud_model_tier": model_tier,
-            "cloud_citations": cites if isinstance(cites, dict) else {},
+            "cloud_citations": safe_cites,
             "cloud_actual_tier": auth_actual_tier,
             "cloud_trigger_source": auth_trigger_source,
             "cloud_cache_hit": False,
@@ -3213,15 +3826,17 @@ def _decrypt_and_assemble_reply(
         )
     except Exception:
         logger.warning("云端组装响应未通过岗位/输出复检，自动回退本地确定性草稿")
+        charge_hint = _build_charge_fallback_hint(ctx, auth_credits_charged)
         return ctx.local_draft.model_copy(
             update={
                 "cloud_credits_charged": auth_credits_charged,
-                "cloud_balance_credits": balance_credits,
+                "cloud_balance_credits": safe_balance_credits,
                 "cloud_actual_tier": auth_actual_tier,
                 "cloud_trigger_source": auth_trigger_source,
                 "disclosure": (
                     ctx.local_draft.disclosure
-                    + " · 云端响应未通过岗位/输出安全复检，已自动回退本机确定性结论"
+                    + " · 云端响应未通过岗位/输出安全复检，"
+                    + f"已自动回退本机确定性结论（{charge_hint}）"
                 ).strip(" ·"),
             }
         )
@@ -3280,17 +3895,29 @@ def poll_cloud_advisor_job(
     if row is None:
         raise CloudAdvisorError("job_not_found", "任务不存在", 404)
 
-    # 已完成并本地持久化的任务直接幂等返回（即使云端密文已被 ACK 清理或私钥已擦除！）
-    if str(row["status"]) == "ready" and row["result_payload_json"] is not None:
+    # 已完成或已终态的任务直接幂等返回（即使云端密文已被 ACK 清理或私钥已擦除！）
+    row_status = str(row["status"])
+    if row_status == "ready" and row["result_payload_json"] is not None:
         stored = row["result_payload_json"]
         if isinstance(stored, str):
             stored = json.loads(stored)
         return {
             "status": "ready",
-            "credits_charged": int(row["settled_credits"] or 0),
+            "credits_charged": max(0, _safe_int(row["settled_credits"], 0)),
             "actual_tier": str(row["actual_tier"] or row["mode"]),
-            "balance_credits": int((stored or {}).get("cloud_balance_credits") or 0),
+            "balance_credits": max(0, _safe_int((stored or {}).get("cloud_balance_credits"), 0)),
             "response": stored,
+        }
+    if row_status == "expired":
+        return {"status": "expired", "message": "云端分析结果已过 24 小时交付期，请重新发起提问"}
+    if row_status == "failed":
+        stored_fail = row["result_payload_json"]
+        if isinstance(stored_fail, str):
+            stored_fail = json.loads(stored_fail)
+        return {
+            "status": "failed",
+            "message": _CLOUD_FAILED_MSG,
+            **({"response": stored_fail} if isinstance(stored_fail, dict) else {}),
         }
 
     ctx = _JOB_CACHE.get(viewer.tenant_id, viewer.user_id, tok_hash)
@@ -3334,11 +3961,7 @@ def poll_cloud_advisor_job(
         if owned:
             client.close()
 
-    if r.status_code == 410:
-        session.execute(
-            text("UPDATE sys_cloud_advisor_jobs SET status = 'expired' WHERE job_token_hash = :h"),
-            {"h": tok_hash},
-        )
+    def _refund_all_reserved() -> None:
         if ctx.reserved_auto_standard_credits > 0:
             refund_local_auto_standard_cap(
                 session,
@@ -3347,53 +3970,178 @@ def poll_cloud_advisor_job(
                 credits_delta=ctx.reserved_auto_standard_credits,
             )
             ctx.reserved_auto_standard_credits = 0
+        if ctx.reserved_admin_auto_expert_credits > 0:
+            refund_local_admin_auto_expert_cap(
+                session,
+                tenant_id=viewer.tenant_id,
+                user_id=viewer.user_id,
+                credits_delta=ctx.reserved_admin_auto_expert_credits,
+            )
+            ctx.reserved_admin_auto_expert_credits = 0
+
+    def _mark_terminal_and_refund(
+        target_status: str, *, payload_obj: dict[str, Any] | None = None
+    ) -> bool:
+        rp_json = (
+            json.dumps(payload_obj, ensure_ascii=False) if payload_obj is not None else None
+        )
+        upd = session.execute(
+            text(
+                "UPDATE sys_cloud_advisor_jobs "
+                "SET status = :st, "
+                "    result_payload_json = COALESCE(CAST(:rp AS jsonb), result_payload_json) "
+                "WHERE job_token_hash = :h AND tenant_id = :tid "
+                "  AND owner_user_id = :uid AND status = 'running'"
+            ),
+            {
+                "st": target_status,
+                "rp": rp_json,
+                "h": tok_hash,
+                "tid": viewer.tenant_id,
+                "uid": viewer.user_id,
+            },
+        )
+        transitioned = int(getattr(upd, "rowcount", 0) or 0) == 1
+        if transitioned:
+            _refund_all_reserved()
+            invalidate_wallet_metadata_cache(viewer.tenant_id)
         _erase_ephemeral_x25519_key(viewer.tenant_id, tok_hash, config_dir=config_dir)
         _JOB_CACHE.remove(viewer.tenant_id, viewer.user_id, tok_hash)
+        session.flush()
+        return transitioned
+
+    if r.status_code == 410:
+        _mark_terminal_and_refund("expired")
         return {"status": "expired", "message": "云端分析结果已过 24 小时交付期，请重新发起提问"}
     if r.status_code != 200:
         raise CloudAdvisorError("cloud_poll_failed", f"轮询任务失败（HTTP {r.status_code}）", 502)
 
-    body = r.json()
+    body = _parse_json_dict(r, code="cloud_poll_invalid", msg="云端轮询响应格式异常")
     st = str(body.get("status") or "")
     if st == "running":
-        return {"status": "running", "poll_after_ms": int(body.get("poll_after_ms") or 1500)}
+        return {
+            "status": "running",
+            "poll_after_ms": min(10_000, max(500, _safe_int(body.get("poll_after_ms"), 1500))),
+        }
     if st == "failed":
-        session.execute(
-            text("UPDATE sys_cloud_advisor_jobs SET status = 'failed' WHERE job_token_hash = :h"),
-            {"h": tok_hash},
+        had_reserved = (
+            ctx.reserved_auto_standard_credits > 0
+            or ctx.reserved_admin_auto_expert_credits > 0
         )
-        if ctx.reserved_auto_standard_credits > 0:
-            refund_local_auto_standard_cap(
-                session,
-                tenant_id=viewer.tenant_id,
-                user_id=viewer.user_id,
-                credits_delta=ctx.reserved_auto_standard_credits,
-            )
-            ctx.reserved_auto_standard_credits = 0
-        _erase_ephemeral_x25519_key(viewer.tenant_id, tok_hash, config_dir=config_dir)
-        _JOB_CACHE.remove(viewer.tenant_id, viewer.user_id, tok_hash)
+        local_fail = ctx.local_draft.model_dump(mode="json")
+        _mark_terminal_and_refund("failed", payload_obj=local_fail)
+        msg = (
+            "云端深度分析未能完成，已退还本机自动额度并保留本机确定性台账结论（扣分以云端账单为准）"
+            if had_reserved
+            else _CLOUD_FAILED_MSG
+        )
         return {
             "status": "failed",
-            "message": "云端深度分析未能完成（本次 0 扣分），已保留本机确定性台账结论",
-            "response": ctx.local_draft.model_dump(),
+            "message": msg,
+            "response": local_fail,
         }
     if st != "ready" or not isinstance(body.get("envelope"), dict):
-        raise CloudAdvisorError("cloud_poll_invalid", "云端返回未知任务状态", 502)
+        raise CloudAdvisorError("cloud_poll_invalid", "云端返回未知任务状态，等待重试", 502)
 
-    credits_charged = int(body.get("credits_charged") or 0)
-    balance_credits = int(body.get("balance_credits") or 0)
-    # 步骤 ①：解密并完成本地纵深复检
-    assembled = _decrypt_and_assemble_reply(
-        ctx=ctx,
-        envelope=body["envelope"],
-        credits_charged=credits_charged,
-        balance_credits=balance_credits,
-    )
-    eff_charged = int(assembled.cloud_credits_charged or 0)
+    credits_charged = max(0, _safe_int(body.get("credits_charged"), 0))
+    balance_credits = max(0, _safe_int(body.get("balance_credits"), 0))
+    safe_job = _sanitize_job_ref(cloud_job_id)
+    def _record_capped_fail_charge() -> None:
+        if credits_charged <= 0:
+            return
+        max_cap_charge = max(
+            200,
+            ctx.reserved_auto_standard_credits,
+            ctx.reserved_admin_auto_expert_credits,
+        )
+        record_user_daily_credits(
+            session,
+            viewer.tenant_id,
+            viewer.user_id,
+            min(credits_charged, max_cap_charge),
+        )
+
+    # 步骤 ①：解密并完成本地纵深复检；验签/协议降级/载荷结构属确定性终态错误，须退额封单
+    try:
+        assembled = _decrypt_and_assemble_reply(
+            ctx=ctx,
+            envelope=body["envelope"],
+            credits_charged=credits_charged,
+            balance_credits=balance_credits,
+        )
+    except InvalidTag:
+        had_reserved = (
+            ctx.reserved_auto_standard_credits > 0
+            or ctx.reserved_admin_auto_expert_credits > 0
+        )
+        local_fail = ctx.local_draft.model_dump(mode="json")
+        if _mark_terminal_and_refund("failed", payload_obj=local_fail):
+            _record_capped_fail_charge()
+        refund_part = "已退回自动额度并" if had_reserved else ""
+        return {
+            "status": "failed",
+            "error_code": "decrypt_failed",
+            "message": (
+                f"云端加密回包验签失败，{refund_part}保留本机确定性结论"
+                f"（扣分以云端账单为准，任务单号 {safe_job}）"
+            ),
+            "response": local_fail,
+        }
+    except CloudAdvisorError as dec_exc:
+        if dec_exc.code in {
+            "decrypt_failed",
+            "decrypt_schema_invalid",
+            "aad_downgrade_rejected",
+            "invalid_x25519_shared",
+            "invalid_envelope_credits",
+        }:
+            had_reserved = (
+                ctx.reserved_auto_standard_credits > 0
+                or ctx.reserved_admin_auto_expert_credits > 0
+            )
+            local_fail = ctx.local_draft.model_dump(mode="json")
+            if _mark_terminal_and_refund("failed", payload_obj=local_fail):
+                _record_capped_fail_charge()
+            refund_part = "已退回自动额度并" if had_reserved else ""
+            return {
+                "status": "failed",
+                "error_code": dec_exc.code,
+                "message": (
+                    f"{dec_exc.message}，{refund_part}保留本机确定性结论"
+                    f"（扣分以云端账单为准，任务单号 {safe_job}）"
+                ),
+                "response": local_fail,
+            }
+        raise
+    except Exception as dec_unexp:
+        logger.warning(
+            "云端回包解密或组装发生非预期异常，安全封单回退本地草稿 job=%s err=%s",
+            safe_job,
+            type(dec_unexp).__name__,
+            exc_info=True,
+        )
+        had_reserved = (
+            ctx.reserved_auto_standard_credits > 0
+            or ctx.reserved_admin_auto_expert_credits > 0
+        )
+        local_fail = ctx.local_draft.model_dump(mode="json")
+        if _mark_terminal_and_refund("failed", payload_obj=local_fail):
+            _record_capped_fail_charge()
+        refund_part = "已退回自动额度并" if had_reserved else ""
+        return {
+            "status": "failed",
+            "error_code": "decrypt_assemble_failed",
+            "message": (
+                f"云端回包解析异常，{refund_part}保留本机确定性结论"
+                f"（扣分以云端账单为准，任务单号 {safe_job}）"
+            ),
+            "response": local_fail,
+        }
+    eff_charged = max(0, _safe_int(assembled.cloud_credits_charged, 0))
     eff_tier = str(assembled.cloud_actual_tier or body.get("actual_tier") or ctx.mode)
 
-    # 步骤 ②：条件原子更新 sys_cloud_advisor_jobs（防并发轮询双记每日积分）+ 仅云端验收通过时写缓存
-    if str(row["status"]) != "ready":
+    # 步骤 ②：条件原子更新 sys_cloud_advisor_jobs；复检驳回亦锁定 settled_credits 与日账防刷
+    if row_status != "ready":
         persisted_json = json.dumps(assembled.model_dump(mode="json"), ensure_ascii=False)
         upd_res = session.execute(
             text(
@@ -3413,16 +4161,29 @@ def poll_cloud_advisor_job(
             },
         )
         if int(getattr(upd_res, "rowcount", 0) or 0) == 1:
-            record_user_daily_credits(session, viewer.tenant_id, viewer.user_id, eff_charged)
-            # 若自动标准档因容灾按更低分结算，退回多预占的本地自动封顶差额
-            if ctx.reserved_auto_standard_credits > eff_charged:
-                refund_local_auto_standard_cap(
-                    session,
-                    tenant_id=viewer.tenant_id,
-                    user_id=viewer.user_id,
-                    credits_delta=ctx.reserved_auto_standard_credits - eff_charged,
-                )
-                ctx.reserved_auto_standard_credits = eff_charged
+            invalidate_wallet_metadata_cache(viewer.tenant_id)
+            if eff_charged > 0 and assembled.engine_mode != "cloud_expert_verified":
+                record_user_daily_credits(session, viewer.tenant_id, viewer.user_id, eff_charged)
+            if assembled.engine_mode == "cloud_expert_verified":
+                record_user_daily_credits(session, viewer.tenant_id, viewer.user_id, eff_charged)
+                if ctx.reserved_auto_standard_credits > eff_charged:
+                    refund_local_auto_standard_cap(
+                        session,
+                        tenant_id=viewer.tenant_id,
+                        user_id=viewer.user_id,
+                        credits_delta=ctx.reserved_auto_standard_credits - eff_charged,
+                    )
+                    ctx.reserved_auto_standard_credits = eff_charged
+                if ctx.reserved_admin_auto_expert_credits > eff_charged:
+                    refund_local_admin_auto_expert_cap(
+                        session,
+                        tenant_id=viewer.tenant_id,
+                        user_id=viewer.user_id,
+                        credits_delta=ctx.reserved_admin_auto_expert_credits - eff_charged,
+                    )
+                    ctx.reserved_admin_auto_expert_credits = eff_charged
+            else:
+                _refund_all_reserved()
             if (
                 assembled.engine_mode == "cloud_expert_verified"
                 and ctx.signal_hash
@@ -3536,7 +4297,12 @@ def save_byok_config(
         else:
             delete_tenant_byok_secret(tenant_id, config_dir=config_dir)
     else:
-        existing_key = read_tenant_byok_secret(tenant_id, config_dir=config_dir)
+        existing_key = ""
+        if enabled:
+            existing_key = read_tenant_byok_secret(tenant_id, config_dir=config_dir)
+        else:
+            with contextlib.suppress(CloudAdvisorError):
+                existing_key = read_tenant_byok_secret(tenant_id, config_dir=config_dir)
         fp = secret_fingerprint(existing_key) if existing_key else ""
 
     session.execute(
@@ -3605,9 +4371,13 @@ def test_byok_connection(
         )
     except CloudAdvisorError as exc:
         return {"ok": False, "message": exc.message}
+    except Exception:
+        return {"ok": False, "message": "自配大模型地址校验或初始化失败"}
 
-    eff_key = (api_key or "").strip() or read_tenant_byok_secret(tenant_id, config_dir=config_dir)
     try:
+        eff_key = (api_key or "").strip() or read_tenant_byok_secret(
+            tenant_id, config_dir=config_dir
+        )
         if is_ollama:
             r_tags = client.get(f"{norm_base}/api/tags")
             if r_tags.status_code != 200:
@@ -3634,6 +4404,8 @@ def test_byok_connection(
             "ok": False,
             "message": "自配大模型接口鉴权或参数校验未通过，请核对地址、模型名与 API Key",
         }
+    except CloudAdvisorError as exc:
+        return {"ok": False, "message": exc.message}
     except Exception:
         return {"ok": False, "message": "连接自配大模型失败，请检查网络或配置"}
     finally:
@@ -3654,6 +4426,17 @@ def run_byok_advisor_reply(
     resolver: Any | None = None,
 ) -> AdvisorChatResponse:
     """客户自有模型分析自有脱敏信号（0 积分，零访问新经销知识库/专家卡/闭源技能）。"""
+    def _fallback_byok(reason: str) -> AdvisorChatResponse:
+        return local_draft.model_copy(
+            update={
+                "route_decision": "local_free",
+                "disclosure": (
+                    f"{local_draft.disclosure} · 自配大模型未生效（{reason}），"
+                    "已自动直出本机确定性结论"
+                ).strip(" ·"),
+            }
+        )
+
     if (
         viewer.is_demo
         or viewer.read_only_token
@@ -3676,27 +4459,39 @@ def run_byok_advisor_reply(
     )
     # 移除云端专用的 X25519 公钥字段，仅传脱敏比例信号给客户自有模型
     byok_packet = {k: v for k, v in packet.items() if k not in {"client_x25519_pubkey_b64", "mode"}}
-    api_key = read_tenant_byok_secret(viewer.tenant_id, config_dir=config_dir)
 
-    client, norm_base, is_ollama, owned = _make_pinned_client(
-        cfg.byok_base_url,
-        timeout=20.0,
-        allow_local_ollama=cfg.byok_allow_local_ollama,
-        allow_loopback_under_zero_egress=cfg.byok_allow_loopback_under_zero_egress,
-        http_client=http_client,
-        resolver=resolver,
-    )
+    client: httpx.Client | None = None
+    is_ollama = False
+    owned = False
+    try:
+        api_key = read_tenant_byok_secret(viewer.tenant_id, config_dir=config_dir)
+        client, norm_base, is_ollama, owned = _make_pinned_client(
+            cfg.byok_base_url,
+            timeout=20.0,
+            allow_local_ollama=cfg.byok_allow_local_ollama,
+            allow_loopback_under_zero_egress=cfg.byok_allow_loopback_under_zero_egress,
+            http_client=http_client,
+            resolver=resolver,
+        )
+    except CloudAdvisorError as exc:
+        logger.warning("BYOK 客户端初始化或密钥读取失败，安全回退本地草稿: %s", exc.code)
+        return _fallback_byok(exc.message)
+    except Exception:
+        logger.warning("BYOK 客户端初始化异常，安全回退本地草稿", exc_info=True)
+        return _fallback_byok("接口地址或密钥配置异常")
+
     try:
         if is_ollama:
             # 每次调用本机 Ollama 均做指纹校验，防止端口被非 Ollama 内网服务占用
             rt = client.get(f"{norm_base}/api/tags")
-            if rt.status_code != 200 or not isinstance(rt.json().get("models"), list):
-                return local_draft
+            tags_data = rt.json() if rt.status_code == 200 else None
+            if not isinstance(tags_data, dict) or not isinstance(tags_data.get("models"), list):
+                return _fallback_byok("本机 Ollama 服务校验未通过")
             endpoint = f"{norm_base}/v1/chat/completions"
             headers = {"Content-Type": "application/json"}
         else:
             if not api_key:
-                return local_draft
+                return _fallback_byok("未配置 API Key")
             endpoint = f"{norm_base}/chat/completions"
             headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
 
@@ -3720,43 +4515,70 @@ def run_byok_advisor_reply(
             },
         )
         if r.status_code != 200:
-            return local_draft
+            return _fallback_byok(f"接口返回 HTTP {r.status_code}")
         data = r.json()
-        raw_txt = str(
-            (((data.get("choices") or [{}])[0]).get("message") or {}).get("content") or ""
-        ).strip()
+        if not isinstance(data, dict):
+            return _fallback_byok("接口返回非 JSON 对象")
+        choices = data.get("choices")
+        first_choice = choices[0] if isinstance(choices, list) and choices else {}
+        msg_obj = first_choice.get("message") if isinstance(first_choice, dict) else {}
+        raw_txt = str((msg_obj.get("content") if isinstance(msg_obj, dict) else "") or "").strip()
     except Exception:
         logger.warning("BYOK 自配模型调用失败，已自动回退本地确定性草稿")
-        return local_draft
+        return _fallback_byok("调用自配大模型失败")
     finally:
-        if owned:
+        if owned and client is not None:
             client.close()
 
-    # ByokReplyGuard：严禁裸数字、严禁编造占位符、严禁岗位敏感词泄漏
+    # ByokReplyGuard：支持受控 Ollama 自由文本、严禁裸数字/裸占位符/岗位敏感词泄漏
     try:
-        s = re.sub(r"\A```(?:json)?\s*|\s*```\Z", "", raw_txt, flags=re.IGNORECASE)
-        obj = json.loads(s[s.find("{") : s.rfind("}") + 1])
-        if not isinstance(obj, dict):
-            return local_draft
-        hl = str(obj.get("headline") or "").strip()
-        bls = [str(x or "").strip() for x in (obj.get("bullets") or []) if str(x or "").strip()][:6]
+        s = re.sub(
+            r"<think(?:ing)?>[\s\S]*?(?:</think(?:ing)?>|\Z)", "", raw_txt, flags=re.IGNORECASE
+        ).strip()
+        s = re.sub(r"\A```(?:json)?\s*|\s*```\Z", "", s, flags=re.IGNORECASE).strip()
+        raw_obj: dict[str, Any] | None = None
+        lbrace, rbrace = s.find("{"), s.rfind("}")
+        if lbrace != -1 and rbrace > lbrace:
+            with contextlib.suppress(Exception):
+                parsed_obj = json.loads(s[lbrace : rbrace + 1])
+                if isinstance(parsed_obj, dict):
+                    raw_obj = parsed_obj
+
+        if raw_obj is not None:
+            raw_hl = raw_obj.get("headline")
+            if not isinstance(raw_hl, str) or not raw_hl.strip():
+                return _fallback_byok("返回结论标题异常")
+            hl = raw_hl.strip()
+            raw_bls = raw_obj.get("bullets") or []
+            if not isinstance(raw_bls, list) or any(not isinstance(x, str) for x in raw_bls):
+                return _fallback_byok("返回 bullets 结构异常")
+            bls = [x.strip() for x in raw_bls if x.strip()][:6]
+        elif is_ollama and cfg.byok_allow_freeform_ollama:
+            free_lines = [
+                re.sub(r"^\s*[-*•]+\s*", "", ln).strip()
+                for ln in s.splitlines()
+                if ln.strip()
+            ]
+            if not free_lines:
+                return _fallback_byok("本机模型返回内容为空")
+            hl = free_lines[0][:200]
+            bls = free_lines[1:7]
+        else:
+            return _fallback_byok("未返回有效结构化结论")
+
         if not hl:
-            return local_draft
+            return _fallback_byok("返回结论标题为空")
         allowed_ph = set(local_fact_map.keys()) | set(local_entity_map.keys())
-        joined = "\n".join([hl, *bls])
-        for m in _PLACEHOLDER_RE.finditer(joined):
-            if m.group(1) not in allowed_ph:
-                return local_draft
-        stripped = _PLACEHOLDER_RE.sub("", joined)
-        if _DIGIT_RE.search(stripped) or _CN_QTY_RE.search(stripped):
-            return local_draft
+        if not _validate_cloud_or_byok_prose([hl, *bls], allowed_ph, allow_digits=False):
+            return _fallback_byok("模型输出含未授权数字、内部代号或格式异常")
 
         def _sub(t: str) -> str:
+            norm_t = unicodedata.normalize("NFKC", _strip_invisible_cf(str(t or "")))
             return _PLACEHOLDER_RE.sub(
                 lambda mm: (
                     local_fact_map.get(mm.group(1)) or local_entity_map.get(mm.group(1)) or ""
                 ),
-                t,
+                norm_t,
             )
 
         byok_local_ev = [
@@ -3788,7 +4610,7 @@ def run_byok_advisor_reply(
         )
         return out
     except Exception:
-        return local_draft
+        return _fallback_byok("未通过岗位隔离或输出安全复检")
 
 
 def save_cloud_advisor_settings(
