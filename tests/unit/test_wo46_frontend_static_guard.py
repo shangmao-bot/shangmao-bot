@@ -33,7 +33,7 @@ def test_wo46_new_js_modules_strict_zero_innerhtml_and_xss_guard() -> None:
         (r"javascript:", "禁止 javascript: 伪协议"),
         (r"\bon(?:click|error|load|mouseover)\s*=", "禁止拼接内联事件属性"),
     )
-    for fname in ("widgets.js", "module_renderer.js", "module_builder.js"):
+    for fname in ("widgets.js", "module_renderer.js", "module_builder.js", "target_profit.js"):
         src = (_STATIC_DIR / fname).read_text(encoding="utf-8")
         for pat, msg in forbidden_patterns:
             assert not re.search(pat, src, flags=re.IGNORECASE), f"{fname} 违规：{msg}"
@@ -55,8 +55,10 @@ def test_wo46_index_html_loads_scripts_in_order_and_zero_cdn() -> None:
         "/static/cockpit/widgets.js",
         "/static/cockpit/module_renderer.js",
         "/static/cockpit/module_builder.js",
+        "/static/cockpit/target_profit.js",
         "/static/cockpit/app.js",
     ]
+    assert "/static/cockpit/target_profit.css" in html
     positions = [html.index(src) for src in order]
     assert positions == sorted(positions), "cockpit/index.html 脚本加载顺序错误"
 
@@ -71,6 +73,7 @@ def test_wo46_all_cockpit_js_pass_node_syntax_check() -> None:
         "widgets.js",
         "module_renderer.js",
         "module_builder.js",
+        "target_profit.js",
         "app.js",
     ):
         res = subprocess.run(

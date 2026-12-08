@@ -1578,3 +1578,168 @@ def _seed_demo_ontology_v2_and_facts(session: Session) -> None:
     from shangmao.knowledge.judgment_kb import seed_demo_judgment_rules
 
     seed_demo_judgment_rules(session, DEMO_TENANT)
+
+    # 7) 目标与毛利（target-profit）2026-09 幂等演示样本：
+    #    - 兼容 BEFORE INSERT 触发器：使用 INSERT ... SELECT ... WHERE NOT EXISTS
+    #    - 覆盖靠厂投兜底、健康达成、进货口径+随货冲进价带垫付、无厂投缺口、未配标准参考线
+    _seed_demo_target_profit(session)
+
+
+def _seed_demo_target_profit(session: Session) -> None:
+    """幂等写入 2026-09 目标与毛利演示计划、个人目标与台账 brand_key 绑定。"""
+    fee_updates = (
+        (
+            "清泉饮品制造厂",
+            "月度达量返利",
+            "cat:饮品",
+            1900000,
+            "2026-09-28",
+            "split_by_voucher_evidence",
+        ),
+        (
+            "星禾休闲食品厂",
+            "中秋堆头陈列补贴",
+            "cat:休闲食品",
+            1260000,
+            "2026-09-25",
+            "platform_or_promo_expense",
+        ),
+        (
+            "优品日化粮油厂",
+            "季度进货返利",
+            "cat:粮油调味",
+            880000,
+            "2026-09-29",
+            "purchase_cost",
+        ),
+    )
+    for cp, item, bkey, claimed, cdate, target_off in fee_updates:
+        session.execute(
+            text(
+                "UPDATE fin_fee_ledger"
+                " SET brand_key = :bk,"
+                "     claimed_cents = :cl,"
+                "     claim_submitted_at = CAST(:cd AS date),"
+                "     unique_offset_target = COALESCE(unique_offset_target, :ut)"
+                " WHERE tenant_id = :t"
+                "   AND period = '2026-09'"
+                "   AND counterparty = :cp"
+                "   AND item_name = :it"
+                "   AND brand_key IS NULL"
+            ),
+            {
+                "t": DEMO_TENANT,
+                "cp": cp,
+                "it": item,
+                "bk": bkey,
+                "cl": claimed,
+                "cd": cdate,
+                "ut": target_off,
+            },
+        )
+
+    plan_specs = (
+        (
+            "cat:饮品",
+            "清泉饮品",
+            "net_sales",
+            11500000,
+            2700,
+            "boss_confirmed",
+            "城东饮品组",
+            "清泉饮品制造厂",
+            "9月气泡水局部促销拉低前台毛利，靠月度达量返利兜底，重点盯核销兑现。",
+        ),
+        (
+            "cat:休闲食品",
+            "星禾零食",
+            "net_sales",
+            8600000,
+            2200,
+            "written_contract",
+            "零食特通组",
+            "星禾休闲食品厂",
+            "中秋礼盒与堆头动销健康，前台毛利稳定达标。",
+        ),
+        (
+            "cat:粮油调味",
+            "优品粮油",
+            "confirmed_purchase",
+            6200000,
+            1800,
+            "written_contract",
+            "采销粮油组",
+            "优品日化粮油厂",
+            "按厂家确认进货任务考核；随货返利已冲进价，垫付需盯厂家对账。",
+        ),
+        (
+            "cat:乳品",
+            "牧晨乳品",
+            "net_sales",
+            5800000,
+            2600,
+            "boss_confirmed",
+            "冷链乳品组",
+            None,
+            "9月酸奶高退货拉低净销与前台毛利，暂无厂投补贴兜底。",
+        ),
+    )
+    for bkey, bdisp, basis, amt, gm_bps, src, owner, plan_cp, note in plan_specs:
+        session.execute(
+            text(
+                "INSERT INTO tgt_brand_plans ("
+                " tenant_id, period, brand_key, brand_display, version_no, is_active,"
+                " target_basis, target_amount_cents, std_front_gm_bps, std_source,"
+                " owner_name, fee_counterparty, note, confirmed_by"
+                ")"
+                " SELECT :t, '2026-09', :bk, :bd, 1, TRUE,"
+                "        :bs, :amt, :gm, :src, :own, :cp, :note,"
+                "        COALESCE(NULLIF(current_setting('app.user_id', true), ''), 'demo-viewer')"
+                " WHERE NOT EXISTS ("
+                "   SELECT 1 FROM tgt_brand_plans"
+                "   WHERE tenant_id = :t AND period = '2026-09' AND brand_key = :bk"
+                " )"
+            ),
+            {
+                "t": DEMO_TENANT,
+                "bk": bkey,
+                "bd": bdisp,
+                "bs": basis,
+                "amt": amt,
+                "gm": gm_bps,
+                "src": src,
+                "own": owner,
+                "cp": plan_cp,
+                "note": note,
+            },
+        )
+
+    rep_goal_specs = (
+        ("林青（城东一线）", "__ALL__", 6200000, 6),
+        ("林青（城东一线）", "cat:饮品", 2400000, 5),
+        ("周远（城东二线）", "__ALL__", 5800000, 6),
+        ("周远（城东二线）", "cat:休闲食品", 1800000, 5),
+    )
+    for rep_id, bkey, tgt_amt, tgt_dist in rep_goal_specs:
+        session.execute(
+            text(
+                "INSERT INTO tgt_rep_goals ("
+                " tenant_id, period, rep_user_id, brand_key, version_no, is_active,"
+                " net_sales_target_cents, target_dist_stores, confirmed_by"
+                ")"
+                " SELECT :t, '2026-09', :rep, :bk, 1, TRUE, :amt, :dist,"
+                "        COALESCE(NULLIF(current_setting('app.user_id', true), ''), 'demo-viewer')"
+                " WHERE NOT EXISTS ("
+                "   SELECT 1 FROM tgt_rep_goals"
+                "   WHERE tenant_id = :t AND period = '2026-09'"
+                "     AND rep_user_id = :rep AND brand_key = :bk"
+                " )"
+            ),
+            {
+                "t": DEMO_TENANT,
+                "rep": rep_id,
+                "bk": bkey,
+                "amt": tgt_amt,
+                "dist": tgt_dist,
+            },
+        )

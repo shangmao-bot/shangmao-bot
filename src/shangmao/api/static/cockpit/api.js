@@ -5,6 +5,138 @@
   const params = new URLSearchParams(window.location.search);
   const isDemoQuery = params.get("demo") === "1";
 
+  function readCockpitBuildMeta() {
+    try {
+      if (typeof document !== "undefined" && document.querySelector) {
+        const meta = document.querySelector('meta[name="smb-cockpit-build"]');
+        if (meta && meta.getAttribute) {
+          return String(meta.getAttribute("content") || "").trim();
+        }
+      }
+    } catch (_e) {
+      /* ignore */
+    }
+    return "";
+  }
+
+  const COCKPIT_BUILD = readCockpitBuildMeta();
+  let staleReloadTriggered = false;
+
+  function cleanReloadQueryParams() {
+    if (global.__SMB_OFFLINE_STANDALONE__ || !COCKPIT_BUILD) return;
+    try {
+      const u = new URL(window.location.href);
+      const b = u.searchParams.get("_b");
+      const r = u.searchParams.get("_r");
+      if ((b !== null || r !== null) && (!b || b === COCKPIT_BUILD)) {
+        u.searchParams.delete("_b");
+        u.searchParams.delete("_r");
+        if (window.history && typeof window.history.replaceState === "function") {
+          window.history.replaceState(null, "", u.pathname + u.search + u.hash);
+        }
+      }
+    } catch (_e) {
+      /* ignore */
+    }
+  }
+  cleanReloadQueryParams();
+
+  function hasUnsavedComposerInput() {
+    try {
+      const inp = document.getElementById("zk-advisor-input");
+      return Boolean(inp && typeof inp.value === "string" && inp.value.trim().length > 0);
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  function buildStaleReloadUrl(expectedBuild) {
+    const u = new URL(window.location.href);
+    const curRetries = parseInt(u.searchParams.get("_r") || "0", 10) || 0;
+    const nextRetries = curRetries + 1;
+    u.searchParams.set("_b", String(expectedBuild || Date.now()));
+    u.searchParams.set("_r", String(nextRetries));
+    return { url: u.toString(), curRetries, nextRetries };
+  }
+
+  function showManualStaleBanner(message, expectedBuild, allowActionBtn) {
+    if (typeof document === "undefined" || !document.body) return;
+    const existing = document.getElementById("smb-stale-assets-banner");
+    if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+    const bar = document.createElement("div");
+    bar.id = "smb-stale-assets-banner";
+    bar.setAttribute("role", "alert");
+    bar.style.cssText =
+      "position:fixed;top:0;left:0;right:0;z-index:99999;display:flex;align-items:center;" +
+      "justify-content:center;gap:10px;padding:10px 14px;background:#b45309;color:#fff;" +
+      "font-size:13px;line-height:1.4;box-shadow:0 2px 10px rgba(0,0,0,0.2);";
+    const span = document.createElement("span");
+    span.textContent = message;
+    bar.appendChild(span);
+    if (allowActionBtn) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = "立即刷新加载新版";
+      btn.style.cssText =
+        "padding:4px 10px;border-radius:6px;border:1px solid rgba(255,255,255,0.7);" +
+        "background:#fff;color:#92400e;font-weight:600;cursor:pointer;";
+      btn.addEventListener("click", () => {
+        try {
+          const next = buildStaleReloadUrl(expectedBuild);
+          window.location.replace(next.url);
+        } catch (_e) {
+          window.location.reload();
+        }
+      });
+      bar.appendChild(btn);
+    }
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.textContent = "×";
+    closeBtn.setAttribute("aria-label", "关闭提示");
+    closeBtn.style.cssText =
+      "padding:2px 6px;border:none;background:transparent;color:#fff;font-size:16px;cursor:pointer;";
+    closeBtn.addEventListener("click", () => {
+      if (bar.parentNode) bar.parentNode.removeChild(bar);
+    });
+    bar.appendChild(closeBtn);
+    document.body.appendChild(bar);
+  }
+
+  function handleStaleAssets(expectedBuild, userInitiated) {
+    if (global.__SMB_OFFLINE_STANDALONE__) return false;
+    try {
+      const next = buildStaleReloadUrl(expectedBuild);
+      if (!userInitiated && next.curRetries >= 2) {
+        showManualStaleBanner(
+          "检测到浏览器强缓存了旧版页面（已自动刷新 2 次仍未更新），请点右上角菜单选择「在默认浏览器中打开」或手动清空缓存刷新。",
+          expectedBuild,
+          false
+        );
+        return false;
+      }
+      if (!userInitiated && hasUnsavedComposerInput()) {
+        showManualStaleBanner(
+          "检测到系统已更新到新版界面（您输入框有未发送内容，已暂停自动刷新以防丢失）。",
+          expectedBuild,
+          true
+        );
+        return false;
+      }
+      if (!userInitiated && staleReloadTriggered) return false;
+      staleReloadTriggered = true;
+      window.location.replace(next.url);
+      return true;
+    } catch (_e) {
+      showManualStaleBanner(
+        "检测到系统已更新到新版界面，请手动刷新当前页面。",
+        expectedBuild,
+        false
+      );
+      return false;
+    }
+  }
+
   function escHtml(v) {
     return String(v == null ? "" : v)
       .replace(/&/g, "&amp;")
@@ -44,6 +176,9 @@
         .map((x) => (x && typeof x === "object" && x.msg ? String(x.msg) : JSON.stringify(x)))
         .join("; ");
     }
+    if (typeof detail === "object" && detail.message) {
+      return String(detail.message);
+    }
     try {
       return JSON.stringify(detail);
     } catch (_e) {
@@ -53,6 +188,9 @@
 
   async function req(method, path, body, extraHeaders) {
     const headers = Object.assign({ "X-SMB-CSRF": "1" }, extraHeaders || {});
+    if (!global.__SMB_OFFLINE_STANDALONE__ && COCKPIT_BUILD && !headers["X-Cockpit-Build"]) {
+      headers["X-Cockpit-Build"] = COCKPIT_BUILD;
+    }
     if (body !== undefined) headers["Content-Type"] = "application/json";
     const resp = await fetch(withDemo(path), {
       method,
@@ -60,17 +198,40 @@
       credentials: "same-origin",
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
+    const staleHdr =
+      resp && resp.headers && typeof resp.headers.get === "function"
+        ? resp.headers.get("X-Cockpit-Assets-Stale")
+        : null;
+    const expectedHdr =
+      resp && resp.headers && typeof resp.headers.get === "function"
+        ? resp.headers.get("X-Cockpit-Build-Expected")
+        : null;
     if (!resp.ok) {
       let msg = `HTTP ${resp.status}`;
+      let detailCode = "";
+      let detailExpected = expectedHdr || "";
       try {
         const j = await resp.json();
-        if (j && j.detail) msg = formatDetail(j.detail, msg);
+        if (j && j.detail) {
+          if (typeof j.detail === "object") {
+            detailCode = String(j.detail.code || "");
+            if (j.detail.expected_build) detailExpected = String(j.detail.expected_build);
+          }
+          msg = formatDetail(j.detail, msg);
+        }
       } catch (_e) {
         /* ignore */
       }
+      if (resp.status === 409 && detailCode === "client_assets_stale") {
+        handleStaleAssets(detailExpected, false);
+      }
       const err = new Error(msg);
       err.status = resp.status;
+      if (detailCode) err.code = detailCode;
       throw err;
+    }
+    if (staleHdr === "1" && !global.__SMB_OFFLINE_STANDALONE__) {
+      handleStaleAssets(expectedHdr || "", false);
     }
     return resp.json();
   }
@@ -289,5 +450,7 @@
     patch: (path, body, extraHeaders) => req("PATCH", path, body, extraHeaders),
     del: (path, extraHeaders) => req("DELETE", path, undefined, extraHeaders),
     openDetailLink,
+    cockpitBuild: COCKPIT_BUILD,
+    handleStaleAssets,
   };
 })(window);

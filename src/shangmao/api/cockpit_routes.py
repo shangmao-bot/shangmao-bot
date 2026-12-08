@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import secrets
 import time
 from dataclasses import replace
 from datetime import date
@@ -11,8 +14,10 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 
+from shangmao.api import advisor_router as _advisor_router
 from shangmao.api import cloud_advisor as _cloud_advisor
 from shangmao.api.ai_advisor import (
     ADVISOR_STATEMENT_TIMEOUT_MS,
@@ -23,6 +28,16 @@ from shangmao.api.ai_advisor import (
     maybe_polish_advisor_reply,
 )
 from shangmao.api.alert_radar import execute_alert_action, query_alert_radar
+from shangmao.api.cockpit_assets import (
+    COCKPIT_ASSETS_STALE_HEADER,
+    COCKPIT_BUILD_EXPECTED_HEADER,
+    COCKPIT_BUILD_HEADER,
+    COCKPIT_HTML_CACHE_HEADERS,
+    build_stale_assets_http_exception,
+    get_cockpit_build_hash,
+    inject_cockpit_asset_versions,
+    is_cockpit_build_current,
+)
 from shangmao.api.cockpit_auth import (
     ALL_ROLES,
     STAFF_ROLE_SET,
@@ -81,6 +96,7 @@ from shangmao.api.cockpit_schemas import (
     TabEnvelope,
 )
 from shangmao.api.legal import inject_agpl_footer
+from shangmao.api.target_profit_routes import register_target_profit_routes
 from shangmao.db.engine import app_engine
 from shangmao.db.session import http_readonly_rls_session, rls_session
 from shangmao.diagnosis import record_diagnosis_snapshot_db
@@ -166,8 +182,10 @@ def build_cockpit_router(
             raise HTTPException(401, "输入本机工作台账号与口令", headers=_BASIC_CHALLENGE)
         if needs_login_redirect(request, credentials, local_identity, demo=demo):
             return build_login_redirect(request, fallback_path="/cockpit")
-        html = inject_agpl_footer((_STATIC_COCKPIT / "index.html").read_text(encoding="utf-8"))
-        return HTMLResponse(content=html)
+        html = inject_cockpit_asset_versions(
+            inject_agpl_footer((_STATIC_COCKPIT / "index.html").read_text(encoding="utf-8"))
+        )
+        return HTMLResponse(content=html, headers=dict(COCKPIT_HTML_CACHE_HEADERS))
 
     def _serve_mobile_shell(
         request: Request,
@@ -191,10 +209,12 @@ def build_cockpit_router(
             raise HTTPException(401, "输入本机工作台账号与口令", headers=_BASIC_CHALLENGE)
         if needs_login_redirect(request, credentials, local_identity, demo=demo):
             return build_login_redirect(request, fallback_path="/m")
-        html = inject_agpl_footer(
-            (_STATIC_COCKPIT / "mobile" / "index.html").read_text(encoding="utf-8")
+        html = inject_cockpit_asset_versions(
+            inject_agpl_footer(
+                (_STATIC_COCKPIT / "mobile" / "index.html").read_text(encoding="utf-8")
+            )
         )
-        return HTMLResponse(content=html, headers={"Cache-Control": "no-store"})
+        return HTMLResponse(content=html, headers=dict(COCKPIT_HTML_CACHE_HEADERS))
 
     @router.get("/m", response_class=HTMLResponse)
     def cockpit_mobile_root_shell(
@@ -699,11 +719,14 @@ def build_cockpit_router(
                         lens_switched=lens_switched,
                         authenticated_role=viewer.role,
                     )
-                # 二段式零占连接：关闭只读事务后按通道分发至云端专家/BYOK/本地润色
+                # 二段式零占连接：关闭只读事务后按通道分发至智能路由 / 云端专家 / BYOK / 本地润色
                 channel = body.advisor_channel
                 handled_external = False
                 if (
-                    channel in {"auto", "cloud_standard", "cloud_expert", "byok"}
+                    (
+                        channel in {"auto", "cloud_standard", "cloud_expert", "byok"}
+                        or body.trigger_source == "user_confirmed"
+                    )
                     and not eff_viewer.is_demo
                     and not eff_viewer.read_only_token
                     and eff_viewer.auth_method == "session"
@@ -720,93 +743,946 @@ def build_cockpit_router(
                         daily_used = _cloud_advisor.get_user_daily_credits_used(
                             cfg_sess, eff_viewer.tenant_id, eff_viewer.user_id
                         )
+                        data_import_epoch = _cloud_advisor.get_data_import_epoch(
+                            cfg_sess, eff_viewer.tenant_id
+                        )
 
-                    want_byok = channel == "byok" or (
-                        channel == "auto" and not adv_cfg.cloud_enabled and adv_cfg.byok_enabled
+                    want_byok = body.trigger_source != "user_confirmed" and (
+                        channel == "byok"
+                        or (
+                            channel == "auto" and not adv_cfg.cloud_enabled and adv_cfg.byok_enabled
+                        )
                     )
-                    want_cloud = channel in {"cloud_standard", "cloud_expert"} or (
-                        channel == "auto" and adv_cfg.cloud_enabled
+                    want_cloud = (
+                        body.trigger_source == "user_confirmed"
+                        or channel in {"cloud_standard", "cloud_expert"}
+                        or (channel == "auto" and adv_cfg.cloud_enabled)
                     )
 
                     if want_cloud:
-                        cloud_mode: Literal["standard", "expert"] = (
-                            "standard" if channel == "cloud_standard" else "expert"
-                        )
-                        ok_elig, elig_code, elig_msg = (
-                            _cloud_advisor.evaluate_cloud_advisor_eligibility(
-                                viewer=eff_viewer,
-                                authenticated_role=viewer.role,
-                                lens_switched=lens_switched,
-                                cfg=adv_cfg,
-                                mode=cloud_mode,
-                                daily_used=daily_used,
-                                intent=draft.intent,
+                        raw_client_build = str(
+                            request.headers.get(COCKPIT_BUILD_HEADER) or ""
+                        ).strip()
+                        if not is_cockpit_build_current(raw_client_build or None):
+                            expected_build = get_cockpit_build_hash()
+                            response.headers[COCKPIT_ASSETS_STALE_HEADER] = "1"
+                            response.headers[COCKPIT_BUILD_EXPECTED_HEADER] = expected_build
+                            stale_msg = (
+                                "检测到浏览器缓存了旧版页面，已自动切回本机免费直查（0 积分），"
+                                "请刷新页面后继续使用云端智库。"
                             )
-                        )
-                        if ok_elig:
-                            try:
-                                with rls_session(
-                                    eff_viewer.tenant_id,
-                                    eff_viewer.user_id,
-                                    rls_role,
-                                    engine=app_engine(),
-                                ) as job_sess:
-                                    sub = _cloud_advisor.submit_cloud_advisor_job(
-                                        job_sess,
-                                        viewer=eff_viewer,
-                                        cfg=adv_cfg,
-                                        local_draft=draft,
-                                        mode=cloud_mode,
+                            result = draft.model_copy(
+                                update={
+                                    "route_decision": "local_free",
+                                    "cloud_cta": {
+                                        "kind": "client_assets_stale",
+                                        "expected_build": expected_build,
+                                        "message": stale_msg,
+                                    },
+                                    "disclosure": (
+                                        draft.disclosure
+                                        + " · 检测到旧版缓存页面，已切回本机免费直查（0 积分），"
+                                        + "请刷新页面"
+                                    ).strip(" ·"),
+                                }
+                            )
+                            handled_external = True
+                        else:
+                            cached_wallet = _cloud_advisor.get_cached_wallet_metadata(
+                                eff_viewer.tenant_id
+                            )
+                            policy = _cloud_advisor.resolve_live_billing_policy(
+                                cached_wallet, adv_cfg
+                            )
+                            std_price = int(policy["standard"])
+                            exp_price = int(policy["expert"])
+                            eco_price = int(policy["economy"])
+                            daily_auto_std_cap = int(policy["per_user_daily_auto_standard_cap"])
+                            cfg_version = int(policy["config_version"])
+                            content_epoch = str(policy["cloud_content_epoch"])
+                            caps = dict(policy["capabilities"])
+                            proto_ver = "2" if caps.get("protocol_v2") else "1"
+
+                            filters_sig = (
+                                f"{resolved.dim_key or ''}|{resolved.dim_node or ''}|"
+                                f"{resolved.dimension_as_of}|{resolved.warehouse or ''}|"
+                                f"{resolved.sku or ''}|{resolved.category or ''}"
+                            )
+                            data_scope_hash = hashlib.sha256(
+                                (
+                                    f"{eff_viewer.role}|{viewer.role}|{int(lens_switched)}|"
+                                    f"{resolved.period_start}|{resolved.period_end}|"
+                                    f"{resolved.as_of_date}|{filters_sig}"
+                                ).encode("utf-8")
+                            ).hexdigest()[:32]
+                            signal_hash = _cloud_advisor.compute_canonical_signal_hash(
+                                local_draft=draft,
+                                period_start=str(resolved.period_start or ""),
+                                period_end=str(resolved.period_end or ""),
+                                as_of_date=str(resolved.as_of_date or ""),
+                                filters_sig=filters_sig,
+                                prev_intent=str(body.prev_intent or ""),
+                            )
+                            prev_turn_age_sec: float | None = None
+                            if body.prev_turn_ts is not None:
+                                now_ts = time.time()
+                                if float(body.prev_turn_ts) <= now_ts + 60.0:
+                                    prev_turn_age_sec = max(0.0, now_ts - float(body.prev_turn_ts))
+
+                            def _make_confirm_cta(
+                                *,
+                                kind: str = "confirm_cloud_diagnosis",
+                                reason: str = "",
+                                message_text: str = "",
+                                cv: int = cfg_version,
+                                p_std: int = std_price,
+                                p_exp: int = exp_price,
+                                p_eco: int = eco_price,
+                                include_expert: bool = True,
+                            ) -> dict[str, Any]:
+                                c_msg_id = f"msg_{secrets.token_hex(12)}"
+                                std_tok = _cloud_advisor.issue_confirm_token(
+                                    tenant_id=eff_viewer.tenant_id,
+                                    user_id=eff_viewer.user_id,
+                                    principal_id=adv_cfg.principal_id,
+                                    message_id=c_msg_id,
+                                    signal_hash=signal_hash,
+                                    config_version=cv,
+                                    chosen_tier="standard",
+                                    config_dir=config_dir,
+                                )
+                                exp_tok = (
+                                    _cloud_advisor.issue_confirm_token(
+                                        tenant_id=eff_viewer.tenant_id,
+                                        user_id=eff_viewer.user_id,
+                                        principal_id=adv_cfg.principal_id,
+                                        message_id=c_msg_id,
+                                        signal_hash=signal_hash,
+                                        config_version=cv,
+                                        chosen_tier="expert",
                                         config_dir=config_dir,
                                     )
-                                result = draft.model_copy(
-                                    update={
-                                        "engine_mode": "cloud_expert_pending",
-                                        "cloud_job_token": sub["job_token"],
-                                        "cloud_poll_after_ms": sub["poll_after_ms"],
-                                        "disclosure": (
-                                            draft.disclosure
-                                            + " · 已发起云端专家智囊深度研判，稍候自动呈现"
-                                        ).strip(" ·"),
-                                    }
+                                    if include_expert
+                                    else ""
                                 )
-                                handled_external = True
-                            except _cloud_advisor.CloudAdvisorError as c_exc:
-                                if c_exc.code == "credits_exhausted":
-                                    result = draft.model_copy(
+                                default_msg = (
+                                    f"检测到复杂经营归因，是否请新经销专家深度诊断？"
+                                    f"（最多 {p_exp} 分；未命中专家卡自动按 {p_std} 分计）"
+                                )
+                                return {
+                                    "kind": kind,
+                                    "reason": reason,
+                                    "message": message_text or default_msg,
+                                    "confirm_message_id": c_msg_id,
+                                    "expected_config_version": cv,
+                                    "tariffs": {
+                                        "standard": p_std,
+                                        "expert": p_exp,
+                                        "economy": p_eco,
+                                    },
+                                    "expert_confirm_token": exp_tok,
+                                    "standard_confirm_token": std_tok,
+                                    "original_message": body.message,
+                                    "original_intent": body.intent or "",
+                                    "original_prev_intent": body.prev_intent or "",
+                                    "original_prev_turn_ts": body.prev_turn_ts,
+                                }
+
+                            def _handle_cloud_err(
+                                c_exc: _cloud_advisor.CloudAdvisorError,
+                                *,
+                                silent_auto_standard: bool,
+                                refund_auto_std: int = 0,
+                                refund_admin_exp: int = 0,
+                            ) -> AdvisorChatResponse:
+                                if refund_auto_std > 0 or refund_admin_exp > 0:
+                                    with (
+                                        contextlib.suppress(Exception),
+                                        rls_session(
+                                            eff_viewer.tenant_id,
+                                            eff_viewer.user_id,
+                                            rls_role,
+                                            engine=app_engine(),
+                                        ) as ref_sess,
+                                    ):
+                                        if refund_auto_std > 0:
+                                            _cloud_advisor.refund_local_auto_standard_cap(
+                                                ref_sess,
+                                                tenant_id=eff_viewer.tenant_id,
+                                                user_id=eff_viewer.user_id,
+                                                credits_delta=refund_auto_std,
+                                            )
+                                        if refund_admin_exp > 0:
+                                            _cloud_advisor.refund_local_admin_auto_expert_cap(
+                                                ref_sess,
+                                                tenant_id=eff_viewer.tenant_id,
+                                                user_id=eff_viewer.user_id,
+                                                credits_delta=refund_admin_exp,
+                                            )
+                                if c_exc.code == "tariff_changed":
+                                    ex = c_exc.extra if isinstance(c_exc.extra, dict) else {}
+                                    ex_cv = ex.get("config_version") or ex.get(
+                                        "current_config_version"
+                                    )
+                                    ex_tariff = ex.get("tariff")
+                                    fresh_wallet: dict[str, Any] | None = None
+                                    if (
+                                        isinstance(ex_cv, int)
+                                        and not isinstance(ex_cv, bool)
+                                        and ex_cv >= 1
+                                        and isinstance(ex_tariff, dict)
+                                        and ex_tariff
+                                    ):
+                                        fresh_wallet = {
+                                            "config_version": int(ex_cv),
+                                            "tariff": ex_tariff,
+                                            "policy": ex.get("policy") or {},
+                                            "cloud_content_epoch": ex.get("cloud_content_epoch")
+                                            or content_epoch,
+                                            "capabilities": caps,
+                                        }
+                                    else:
+                                        fresh_wallet = _cloud_advisor.fetch_cloud_wallet(
+                                            adv_cfg, config_dir=config_dir
+                                        )
+                                    if fresh_wallet is None:
+                                        return draft.model_copy(
+                                            update={
+                                                "route_decision": "local_free",
+                                                "disclosure": (
+                                                    draft.disclosure
+                                                    + " · 云端价目已更新（0 扣分），"
+                                                    + "请刷新对话面板获取最新单价后重试"
+                                                ).strip(" ·"),
+                                            }
+                                        )
+                                    _cloud_advisor.cache_wallet_metadata_in_memory(
+                                        eff_viewer.tenant_id, fresh_wallet
+                                    )
+                                    new_pol = _cloud_advisor.resolve_live_billing_policy(
+                                        fresh_wallet, adv_cfg
+                                    )
+                                    new_cv = int(new_pol["config_version"])
+                                    if viewer.role in {"boss", "admin"}:
+                                        with (
+                                            contextlib.suppress(Exception),
+                                            rls_session(
+                                                eff_viewer.tenant_id,
+                                                eff_viewer.user_id,
+                                                rls_role,
+                                                engine=app_engine(),
+                                            ) as sync_sess,
+                                        ):
+                                            _cloud_advisor.sync_cloud_wallet_metadata(
+                                                sync_sess,
+                                                tenant_id=eff_viewer.tenant_id,
+                                                wallet=fresh_wallet,
+                                            )
+                                    n_std = int(new_pol["standard"])
+                                    n_exp = int(new_pol["expert"])
+                                    n_eco = int(new_pol["economy"])
+                                    return draft.model_copy(
                                         update={
+                                            "route_decision": "confirm_expert",
+                                            "cloud_cta": _make_confirm_cta(
+                                                kind="tariff_changed",
+                                                reason="tariff_changed",
+                                                message_text=(
+                                                    f"云端积分单价已更新（日常参谋 ≤{n_std} 分 · "
+                                                    f"专家深度 ≤{n_exp} 分），"
+                                                    "本次未扣分，请按最新价目确认："
+                                                ),
+                                                cv=new_cv,
+                                                p_std=n_std,
+                                                p_exp=n_exp,
+                                                p_eco=n_eco,
+                                                include_expert=True,
+                                            ),
+                                            "disclosure": (
+                                                draft.disclosure
+                                                + " · 价目表已更新（0 扣分），请按最新价格确认"
+                                            ).strip(" ·"),
+                                        }
+                                    )
+                                if c_exc.code == "team_expert_busy":
+                                    if silent_auto_standard:
+                                        return draft.model_copy(
+                                            update={
+                                                "route_decision": "local_free",
+                                                "disclosure": (
+                                                    draft.disclosure
+                                                    + " · 云端通道繁忙（0 扣分），"
+                                                    + "已静默直出本机账本数字"
+                                                ).strip(" ·"),
+                                            }
+                                        )
+                                    return draft.model_copy(
+                                        update={
+                                            "route_decision": "confirm_expert",
+                                            "cloud_cta": _make_confirm_cta(
+                                                kind="team_expert_busy",
+                                                reason="team_expert_busy",
+                                                message_text=(
+                                                    "公司当前已有同事在使用专家深度诊断"
+                                                    f"（本次 0 扣分），可改用日常参谋"
+                                                    f"（≤{std_price} 分）或先看本机数字（0 分）："
+                                                ),
+                                                include_expert=False,
+                                            ),
+                                            "disclosure": (
+                                                draft.disclosure
+                                                + " · 公司已有专家深度诊断进行中，未扣积分"
+                                            ).strip(" ·"),
+                                        }
+                                    )
+                                if c_exc.code == "credits_exhausted":
+                                    return draft.model_copy(
+                                        update={
+                                            "route_decision": "local_free",
                                             "cloud_balance_credits": int(
                                                 c_exc.extra.get("balance_credits") or 0
                                             ),
-                                            "cloud_cta": {
-                                                "kind": "credits_exhausted",
-                                                "message": c_exc.message,
-                                                "byok_enabled": adv_cfg.byok_enabled,
-                                            },
+                                            "cloud_cta": (
+                                                None
+                                                if silent_auto_standard
+                                                else {
+                                                    "kind": "credits_exhausted",
+                                                    "message": c_exc.message,
+                                                    "byok_enabled": adv_cfg.byok_enabled,
+                                                }
+                                            ),
                                             "disclosure": (
                                                 draft.disclosure + " · " + c_exc.message
                                             ).strip(" ·"),
                                         }
                                     )
-                                    handled_external = True
-                                else:
+                                return draft.model_copy(
+                                    update={
+                                        "route_decision": "local_free",
+                                        "disclosure": (
+                                            draft.disclosure
+                                            + f" · 云端暂未就绪（{c_exc.message}，0 扣分），"
+                                            + "已直出本机"
+                                        ).strip(" ·"),
+                                    }
+                                )
+
+                            def _lookup_cache_safe(
+                                req_tier: Literal["standard", "expert"],
+                            ) -> tuple[AdvisorChatResponse, Literal["standard", "expert"]] | None:
+                                try:
+                                    with http_readonly_rls_session(
+                                        eff_viewer.tenant_id,
+                                        eff_viewer.user_id,
+                                        rls_role,
+                                        engine=app_engine(),
+                                    ) as cache_sess:
+                                        return _cloud_advisor.lookup_cloud_advisor_cache(
+                                            cache_sess,
+                                            tenant_id=eff_viewer.tenant_id,
+                                            user_id=eff_viewer.user_id,
+                                            auth_method=eff_viewer.auth_method,
+                                            data_scope_hash=data_scope_hash,
+                                            waiver_flag=bool(adv_cfg.cloud_sensitive_signal_waiver),
+                                            signal_hash=signal_hash,
+                                            requested_tier=req_tier,
+                                            cloud_content_epoch=content_epoch,
+                                            data_import_epoch=data_import_epoch,
+                                        )
+                                except Exception:
+                                    return None
+
+                            # ------ 分支 A：用户点击确认条发起（全路径凭证硬拦截） ------
+                            if body.trigger_source == "user_confirmed":
+                                chosen = body.chosen_tier
+                                if (
+                                    chosen not in ("standard", "expert")
+                                    or body.expected_config_version is None
+                                ):
                                     result = draft.model_copy(
                                         update={
+                                            "route_decision": "local_free",
                                             "disclosure": (
                                                 draft.disclosure
-                                                + f" · 云端暂未就绪（{c_exc.message}），已直出本机"
-                                            ).strip(" ·")
+                                                + " · 缺少有效档位或价目版本确认参数，"
+                                                + "已直出本机（0 扣分）"
+                                            ).strip(" ·"),
                                         }
                                     )
                                     handled_external = True
-                        elif channel in {"cloud_standard", "cloud_expert"}:
-                            result = draft.model_copy(
-                                update={
-                                    "cloud_cta": {"kind": elig_code, "message": elig_msg},
-                                    "disclosure": (draft.disclosure + " · " + elig_msg).strip(" ·"),
-                                }
-                            )
-                            handled_external = True
+                                else:
+                                    ok_elig, elig_code, elig_msg = (
+                                        _cloud_advisor.evaluate_cloud_advisor_eligibility(
+                                            viewer=eff_viewer,
+                                            authenticated_role=viewer.role,
+                                            lens_switched=lens_switched,
+                                            cfg=adv_cfg,
+                                            mode=chosen,
+                                            daily_used=daily_used,
+                                            intent=draft.intent,
+                                            tariff_standard=std_price,
+                                            tariff_expert=exp_price,
+                                        )
+                                    )
+                                    if not ok_elig:
+                                        result = draft.model_copy(
+                                            update={
+                                                "route_decision": "local_free",
+                                                "cloud_cta": {
+                                                    "kind": elig_code,
+                                                    "message": elig_msg,
+                                                },
+                                                "disclosure": (
+                                                    draft.disclosure + " · " + elig_msg
+                                                ).strip(" ·"),
+                                            }
+                                        )
+                                        handled_external = True
+                                    else:
+                                        # 严格先验凭证再查缓存，确保无合法凭证绝不走任何确认分支
+                                        req_id = f"zkreq_{secrets.token_hex(16)}"
+                                        if int(body.expected_config_version) != cfg_version:
+                                            tok_ok, tok_reason = (
+                                                False,
+                                                "config_version_mismatch",
+                                            )
+                                        else:
+                                            with rls_session(
+                                                eff_viewer.tenant_id,
+                                                eff_viewer.user_id,
+                                                rls_role,
+                                                engine=app_engine(),
+                                            ) as tok_sess:
+                                                tok_ok, tok_reason = (
+                                                    _cloud_advisor.verify_and_consume_confirm_token(
+                                                        tok_sess,
+                                                        tenant_id=eff_viewer.tenant_id,
+                                                        user_id=eff_viewer.user_id,
+                                                        principal_id=adv_cfg.principal_id,
+                                                        message_id=body.confirm_message_id or "",
+                                                        signal_hash=signal_hash,
+                                                        config_version=cfg_version,
+                                                        chosen_tier=chosen,
+                                                        token=body.confirm_token,
+                                                        req_id=req_id,
+                                                        config_dir=config_dir,
+                                                    )
+                                                )
+                                        if not tok_ok:
+                                            if tok_reason == "config_version_mismatch":
+                                                result = draft.model_copy(
+                                                    update={
+                                                        "route_decision": "confirm_expert",
+                                                        "cloud_cta": _make_confirm_cta(
+                                                            kind="tariff_changed",
+                                                            reason="tariff_changed",
+                                                            message_text=(
+                                                                "积分价目已更新"
+                                                                f"（日常 ≤{std_price} 分 · "
+                                                                f"专家 ≤{exp_price} 分），"
+                                                                "本次 0 扣分，请重新确认："
+                                                            ),
+                                                        ),
+                                                        "disclosure": (
+                                                            draft.disclosure
+                                                            + " · 价目版本已更新（0 扣分），"
+                                                            + "请按新价确认"
+                                                        ).strip(" ·"),
+                                                    }
+                                                )
+                                            else:
+                                                result = draft.model_copy(
+                                                    update={
+                                                        "route_decision": "local_free",
+                                                        "disclosure": (
+                                                            draft.disclosure
+                                                            + " · 确认凭证无效或已使用"
+                                                            + "（0 扣分），已直出本机账本数字"
+                                                        ).strip(" ·"),
+                                                    }
+                                                )
+                                            handled_external = True
+                                        else:
+                                            cached_hit = _lookup_cache_safe(chosen)
+                                            if cached_hit is not None:
+                                                result = cached_hit[0]
+                                                handled_external = True
+                                            else:
+                                                try:
+                                                    with rls_session(
+                                                        eff_viewer.tenant_id,
+                                                        eff_viewer.user_id,
+                                                        rls_role,
+                                                        engine=app_engine(),
+                                                    ) as job_sess:
+                                                        sub = (
+                                                            _cloud_advisor.submit_cloud_advisor_job(
+                                                                job_sess,
+                                                                viewer=eff_viewer,
+                                                                cfg=adv_cfg,
+                                                                local_draft=draft,
+                                                                mode=chosen,
+                                                                config_dir=config_dir,
+                                                                req_id=req_id,
+                                                                protocol_version=proto_ver,
+                                                                expected_config_version=cfg_version,
+                                                                trigger_source="user_confirmed",
+                                                                client_js_build=raw_client_build,
+                                                                data_scope_hash=data_scope_hash,
+                                                                signal_hash=signal_hash,
+                                                                cloud_content_epoch=content_epoch,
+                                                                data_import_epoch=data_import_epoch,
+                                                            )
+                                                        )
+                                                    tier_tag = (
+                                                        f"深度诊断（≤{exp_price}分）"
+                                                        if chosen == "expert"
+                                                        else f"日常参谋（≤{std_price}分）"
+                                                    )
+                                                    trig_user = "user_confirmed"
+                                                    result = draft.model_copy(
+                                                        update={
+                                                            "engine_mode": "cloud_expert_pending",
+                                                            "cloud_job_token": sub["job_token"],
+                                                            "cloud_poll_after_ms": sub[
+                                                                "poll_after_ms"
+                                                            ],
+                                                            "cloud_actual_tier": chosen,
+                                                            "cloud_trigger_source": trig_user,
+                                                            "route_decision": trig_user,
+                                                            "disclosure": (
+                                                                draft.disclosure
+                                                                + f" · 已发起云端{tier_tag}"
+                                                                + "，稍候自动呈现"
+                                                            ).strip(" ·"),
+                                                        }
+                                                    )
+                                                    handled_external = True
+                                                except _cloud_advisor.CloudAdvisorError as c_exc:
+                                                    result = _handle_cloud_err(
+                                                        c_exc, silent_auto_standard=False
+                                                    )
+                                                    handled_external = True
+
+                            # ---------- 分支 B：常态对话（确定性 6 步口语智能分流） ----------
+                            else:
+                                route_res = _advisor_router.route_advisor_message(
+                                    body.message,
+                                    intent=draft.intent,
+                                    prev_intent=body.prev_intent,
+                                    prev_turn_age_seconds=prev_turn_age_sec,
+                                    cloud_sensitive_signal_waiver=adv_cfg.cloud_sensitive_signal_waiver,
+                                    explicit_channel=channel,
+                                )
+                                if route_res.decision == "local_free":
+                                    if (
+                                        route_res.reason == "local_only_intent_no_waiver"
+                                        and channel in {"cloud_standard", "cloud_expert"}
+                                    ):
+                                        _, elig_code, elig_msg = (
+                                            _cloud_advisor.evaluate_cloud_advisor_eligibility(
+                                                viewer=eff_viewer,
+                                                authenticated_role=viewer.role,
+                                                lens_switched=lens_switched,
+                                                cfg=adv_cfg,
+                                                mode="standard",
+                                                daily_used=daily_used,
+                                                intent=draft.intent,
+                                                tariff_standard=std_price,
+                                                tariff_expert=exp_price,
+                                            )
+                                        )
+                                        result = draft.model_copy(
+                                            update={
+                                                "route_decision": "local_free",
+                                                "cloud_cta": {
+                                                    "kind": elig_code,
+                                                    "message": elig_msg,
+                                                },
+                                                "disclosure": (
+                                                    draft.disclosure + " · " + elig_msg
+                                                ).strip(" ·"),
+                                            }
+                                        )
+                                    else:
+                                        result = draft.model_copy(
+                                            update={"route_decision": "local_free"}
+                                        )
+                                    handled_external = True
+                                else:
+                                    # P0 红线：仅 auto_standard 允许自动扣分；
+                                    # confirm_expert 在 cloud_standard 下仍须确认条
+                                    elig_mode: Literal["standard", "expert"] = (
+                                        "standard"
+                                        if (
+                                            route_res.decision == "auto_standard"
+                                            or channel == "cloud_standard"
+                                        )
+                                        else "expert"
+                                    )
+                                    ok_elig, elig_code, elig_msg = (
+                                        _cloud_advisor.evaluate_cloud_advisor_eligibility(
+                                            viewer=eff_viewer,
+                                            authenticated_role=viewer.role,
+                                            lens_switched=lens_switched,
+                                            cfg=adv_cfg,
+                                            mode=elig_mode,
+                                            daily_used=daily_used,
+                                            intent=draft.intent,
+                                            tariff_standard=std_price,
+                                            tariff_expert=exp_price,
+                                        )
+                                    )
+                                    if not ok_elig:
+                                        cta = (
+                                            {"kind": elig_code, "message": elig_msg}
+                                            if channel in {"cloud_standard", "cloud_expert"}
+                                            else None
+                                        )
+                                        result = draft.model_copy(
+                                            update={
+                                                "route_decision": "local_free",
+                                                "cloud_cta": cta,
+                                                "disclosure": (
+                                                    draft.disclosure + " · " + elig_msg
+                                                ).strip(" ·")
+                                                if cta
+                                                else draft.disclosure,
+                                            }
+                                        )
+                                        handled_external = True
+                                    else:
+                                        # 鉴权通过后先查本地 9 维缓存：命中 0 分秒回且绝不弹确认条
+                                        cached_hit = _lookup_cache_safe(elig_mode)
+                                        if cached_hit is not None:
+                                            result = cached_hit[0]
+                                            handled_external = True
+                                        elif route_res.decision == "auto_standard":
+                                            # Step 5：单一本地 DB 事务原子校验并累加当日自动标准封顶
+                                            with rls_session(
+                                                eff_viewer.tenant_id,
+                                                eff_viewer.user_id,
+                                                rls_role,
+                                                engine=app_engine(),
+                                            ) as cap_sess:
+                                                cap_ok, _after_auto = (
+                                                    _cloud_advisor.try_reserve_local_auto_standard_cap(
+                                                        cap_sess,
+                                                        tenant_id=eff_viewer.tenant_id,
+                                                        user_id=eff_viewer.user_id,
+                                                        credits_delta=std_price,
+                                                        daily_auto_cap=daily_auto_std_cap,
+                                                        total_daily_cap=adv_cfg.per_user_daily_credit_cap,
+                                                    )
+                                                )
+                                            if not cap_ok:
+                                                result = draft.model_copy(
+                                                    update={
+                                                        "route_decision": "confirm_expert",
+                                                        "cloud_cta": _make_confirm_cta(
+                                                            kind="confirm_cloud_diagnosis",
+                                                            reason="daily_auto_cap_reached",
+                                                            message_text=(
+                                                                "今日日常自动参谋已达个人封顶"
+                                                                f"（{daily_auto_std_cap} 分），"
+                                                                "本次未自动扣分；如需继续请手动确认："
+                                                            ),
+                                                        ),
+                                                        "disclosure": (
+                                                            draft.disclosure
+                                                            + " · 今日自动参谋封顶已满，"
+                                                            + "已直出本机免费数字"
+                                                        ).strip(" ·"),
+                                                    }
+                                                )
+                                                handled_external = True
+                                            else:
+                                                try:
+                                                    with rls_session(
+                                                        eff_viewer.tenant_id,
+                                                        eff_viewer.user_id,
+                                                        rls_role,
+                                                        engine=app_engine(),
+                                                    ) as job_sess:
+                                                        sub_fn = (
+                                                            _cloud_advisor.submit_cloud_advisor_job
+                                                        )
+                                                        sub = sub_fn(
+                                                            job_sess,
+                                                            viewer=eff_viewer,
+                                                            cfg=adv_cfg,
+                                                            local_draft=draft,
+                                                            mode="standard",
+                                                            config_dir=config_dir,
+                                                            protocol_version=proto_ver,
+                                                            expected_config_version=cfg_version,
+                                                            trigger_source="auto_standard_rule",
+                                                            client_js_build=raw_client_build,
+                                                            data_scope_hash=data_scope_hash,
+                                                            signal_hash=signal_hash,
+                                                            cloud_content_epoch=content_epoch,
+                                                            data_import_epoch=data_import_epoch,
+                                                            reserved_auto_standard_credits=std_price,
+                                                        )
+                                                    trig_auto = "auto_standard_rule"
+                                                    result = draft.model_copy(
+                                                        update={
+                                                            "engine_mode": "cloud_expert_pending",
+                                                            "cloud_job_token": sub["job_token"],
+                                                            "cloud_poll_after_ms": sub[
+                                                                "poll_after_ms"
+                                                            ],
+                                                            "cloud_actual_tier": "standard",
+                                                            "cloud_trigger_source": trig_auto,
+                                                            "route_decision": "auto_standard",
+                                                            "disclosure": (
+                                                                draft.disclosure
+                                                                + f" · 日常参谋（≤{std_price}分）"
+                                                                + "研判中，稍候自动呈现"
+                                                            ).strip(" ·"),
+                                                        }
+                                                    )
+                                                    handled_external = True
+                                                except _cloud_advisor.CloudAdvisorError as c_exc:
+                                                    result = _handle_cloud_err(
+                                                        c_exc,
+                                                        silent_auto_standard=True,
+                                                        refund_auto_std=std_price,
+                                                    )
+                                                    handled_external = True
+                                                except Exception:
+                                                    with (
+                                                        contextlib.suppress(Exception),
+                                                        rls_session(
+                                                            eff_viewer.tenant_id,
+                                                            eff_viewer.user_id,
+                                                            rls_role,
+                                                            engine=app_engine(),
+                                                        ) as ref_sess,
+                                                    ):
+                                                        _cloud_advisor.refund_local_auto_standard_cap(
+                                                            ref_sess,
+                                                            tenant_id=eff_viewer.tenant_id,
+                                                            user_id=eff_viewer.user_id,
+                                                            credits_delta=std_price,
+                                                        )
+                                                    result = draft.model_copy(
+                                                        update={
+                                                            "route_decision": "local_free",
+                                                            "disclosure": (
+                                                                draft.disclosure
+                                                                + " · 云端调用异常（0 扣分），"
+                                                                + "已退回自动额度并直出本机"
+                                                            ).strip(" ·"),
+                                                        }
+                                                    )
+                                                    handled_external = True
+                                        elif channel == "cloud_standard":
+                                            # 用户显式在“日常”模式下触发复杂问题或短追问：
+                                            # 严禁静默扣分，仅签发标准档确认条供用户确认！
+                                            result = draft.model_copy(
+                                                update={
+                                                    "route_decision": "confirm_expert",
+                                                    "cloud_cta": _make_confirm_cta(
+                                                        kind="confirm_cloud_diagnosis",
+                                                        reason=route_res.reason,
+                                                        message_text=(
+                                                            "是否使用日常参谋进行云端分析？"
+                                                            f"（最多 {std_price} 分，"
+                                                            "点击确认后执行）"
+                                                        ),
+                                                        include_expert=False,
+                                                    ),
+                                                    "disclosure": (
+                                                        draft.disclosure
+                                                        + " · 已先直出本机免费账本数字（0 积分），"
+                                                        + "如需云端日常参谋请点下方确认"
+                                                    ).strip(" ·"),
+                                                }
+                                            )
+                                            handled_external = True
+                                        else:
+                                            # Step 6：专家深度（检查管理员专家免确认开关）
+                                            admin_auto_reserved = False
+                                            if (
+                                                adv_cfg.admin_auto_expert_enabled
+                                                and viewer.role in {"boss", "admin"}
+                                                and adv_cfg.admin_auto_expert_daily_cap > 0
+                                            ):
+                                                with rls_session(
+                                                    eff_viewer.tenant_id,
+                                                    eff_viewer.user_id,
+                                                    rls_role,
+                                                    engine=app_engine(),
+                                                ) as a_sess:
+                                                    ca = _cloud_advisor
+                                                    admin_auto_reserved = bool(
+                                                        ca.try_reserve_local_admin_auto_expert_cap(
+                                                            a_sess,
+                                                            tenant_id=eff_viewer.tenant_id,
+                                                            user_id=eff_viewer.user_id,
+                                                            credits_delta=exp_price,
+                                                            admin_auto_cap=adv_cfg.admin_auto_expert_daily_cap,
+                                                            total_daily_cap=adv_cfg.per_user_daily_credit_cap,
+                                                        )
+                                                    )
+                                            if admin_auto_reserved:
+                                                req_id = f"zkreq_{secrets.token_hex(16)}"
+                                                int_msg_id = f"auto_{secrets.token_hex(12)}"
+                                                int_tok = _cloud_advisor.issue_confirm_token(
+                                                    tenant_id=eff_viewer.tenant_id,
+                                                    user_id=eff_viewer.user_id,
+                                                    principal_id=adv_cfg.principal_id,
+                                                    message_id=int_msg_id,
+                                                    signal_hash=signal_hash,
+                                                    config_version=cfg_version,
+                                                    chosen_tier="expert",
+                                                    config_dir=config_dir,
+                                                )
+                                                with rls_session(
+                                                    eff_viewer.tenant_id,
+                                                    eff_viewer.user_id,
+                                                    rls_role,
+                                                    engine=app_engine(),
+                                                ) as tok_sess:
+                                                    tok_ok, _ = (
+                                                        _cloud_advisor.verify_and_consume_confirm_token(
+                                                            tok_sess,
+                                                            tenant_id=eff_viewer.tenant_id,
+                                                            user_id=eff_viewer.user_id,
+                                                            principal_id=adv_cfg.principal_id,
+                                                            message_id=int_msg_id,
+                                                            signal_hash=signal_hash,
+                                                            config_version=cfg_version,
+                                                            chosen_tier="expert",
+                                                            token=int_tok,
+                                                            req_id=req_id,
+                                                            config_dir=config_dir,
+                                                        )
+                                                    )
+                                                if not tok_ok:
+                                                    with (
+                                                        contextlib.suppress(Exception),
+                                                        rls_session(
+                                                            eff_viewer.tenant_id,
+                                                            eff_viewer.user_id,
+                                                            rls_role,
+                                                            engine=app_engine(),
+                                                        ) as ref_sess,
+                                                    ):
+                                                        _cloud_advisor.refund_local_admin_auto_expert_cap(
+                                                            ref_sess,
+                                                            tenant_id=eff_viewer.tenant_id,
+                                                            user_id=eff_viewer.user_id,
+                                                            credits_delta=exp_price,
+                                                        )
+                                                    result = draft.model_copy(
+                                                        update={
+                                                            "route_decision": "confirm_expert",
+                                                            "cloud_cta": _make_confirm_cta(
+                                                                reason=route_res.reason
+                                                            ),
+                                                        }
+                                                    )
+                                                    handled_external = True
+                                                else:
+                                                    try:
+                                                        with rls_session(
+                                                            eff_viewer.tenant_id,
+                                                            eff_viewer.user_id,
+                                                            rls_role,
+                                                            engine=app_engine(),
+                                                        ) as job_sess:
+                                                            ca = _cloud_advisor
+                                                            sub = ca.submit_cloud_advisor_job(
+                                                                job_sess,
+                                                                viewer=eff_viewer,
+                                                                cfg=adv_cfg,
+                                                                local_draft=draft,
+                                                                mode="expert",
+                                                                config_dir=config_dir,
+                                                                req_id=req_id,
+                                                                protocol_version=proto_ver,
+                                                                expected_config_version=cfg_version,
+                                                                trigger_source="admin_auto_expert",
+                                                                client_js_build=raw_client_build,
+                                                                data_scope_hash=data_scope_hash,
+                                                                signal_hash=signal_hash,
+                                                                cloud_content_epoch=content_epoch,
+                                                                data_import_epoch=data_import_epoch,
+                                                            )
+                                                        trig_admin = "admin_auto_expert"
+                                                        eng_pend = "cloud_expert_pending"
+                                                        result = draft.model_copy(
+                                                            update={
+                                                                "engine_mode": eng_pend,
+                                                                "cloud_job_token": sub["job_token"],
+                                                                "cloud_poll_after_ms": sub[
+                                                                    "poll_after_ms"
+                                                                ],
+                                                                "cloud_actual_tier": "expert",
+                                                                "cloud_trigger_source": trig_admin,
+                                                                "route_decision": trig_admin,
+                                                                "disclosure": (
+                                                                    draft.disclosure
+                                                                    + f" · 专家深度（≤{exp_price}分"
+                                                                    + "，免确认）研判中，稍候呈现"
+                                                                ).strip(" ·"),
+                                                            }
+                                                        )
+                                                        handled_external = True
+                                                    except (
+                                                        _cloud_advisor.CloudAdvisorError
+                                                    ) as c_exc:
+                                                        result = _handle_cloud_err(
+                                                            c_exc,
+                                                            silent_auto_standard=False,
+                                                            refund_admin_exp=exp_price,
+                                                        )
+                                                        handled_external = True
+                                                    except Exception:
+                                                        with (
+                                                            contextlib.suppress(Exception),
+                                                            rls_session(
+                                                                eff_viewer.tenant_id,
+                                                                eff_viewer.user_id,
+                                                                rls_role,
+                                                                engine=app_engine(),
+                                                            ) as ref_sess,
+                                                        ):
+                                                            _cloud_advisor.refund_local_admin_auto_expert_cap(
+                                                                ref_sess,
+                                                                tenant_id=eff_viewer.tenant_id,
+                                                                user_id=eff_viewer.user_id,
+                                                                credits_delta=exp_price,
+                                                            )
+                                                        result = draft.model_copy(
+                                                            update={
+                                                                "route_decision": "local_free",
+                                                                "disclosure": (
+                                                                    draft.disclosure
+                                                                    + " · 云端调用异常（0 扣分），"
+                                                                    + "已直出本机账本数字"
+                                                                ).strip(" ·"),
+                                                            }
+                                                        )
+                                                        handled_external = True
+                                            else:
+                                                # 默认零静默扣 50 分：先出本机数 + 确认条
+                                                result = draft.model_copy(
+                                                    update={
+                                                        "route_decision": "confirm_expert",
+                                                        "cloud_cta": _make_confirm_cta(
+                                                            reason=route_res.reason
+                                                        ),
+                                                        "disclosure": (
+                                                            draft.disclosure
+                                                            + " · 已先直出本机免费账本数字"
+                                                            + "（0 积分），如需深度诊断请点下方确认"
+                                                        ).strip(" ·"),
+                                                    }
+                                                )
+                                                handled_external = True
                     elif want_byok:
                         result = _cloud_advisor.run_byok_advisor_reply(
                             viewer=eff_viewer,
@@ -887,6 +1763,13 @@ def build_cockpit_router(
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         require_roles(viewer, ALL_ROLES, label="云端专家参谋状态")
         response.headers["Cache-Control"] = "no-store"
+        expected_build = get_cockpit_build_hash()
+        raw_client_build = request.headers.get(COCKPIT_BUILD_HEADER)
+        if (raw_client_build is not None or request.headers.get("X-SMB-CSRF") == "1") and (
+            not is_cockpit_build_current(raw_client_build)
+        ):
+            response.headers[COCKPIT_ASSETS_STALE_HEADER] = "1"
+            response.headers[COCKPIT_BUILD_EXPECTED_HEADER] = expected_build
         promo = _cloud_advisor.load_advisor_channel_promo()
         if viewer.is_demo or viewer.role == "sales" or viewer.auth_method != "session":
             return {
@@ -895,6 +1778,8 @@ def build_cockpit_router(
                 "cloud_enabled": False,
                 "activated": False,
                 "byok_enabled": False,
+                "cockpit_build": expected_build,
+                "tariffs": _cloud_advisor.resolve_live_tariffs(None),
                 "promo": promo,
                 "byok_providers": _cloud_advisor.ALLOWED_BYOK_PROVIDERS,
             }
@@ -905,20 +1790,48 @@ def build_cockpit_router(
             daily_used = _cloud_advisor.get_user_daily_credits_used(
                 session, viewer.tenant_id, viewer.user_id
             )
+            daily_detail = {
+                "credits_used": daily_used,
+                "auto_standard_credits_used": 0,
+                "admin_auto_expert_credits_used": 0,
+            }
+            with contextlib.suppress(Exception):
+                daily_detail = _cloud_advisor.get_user_daily_usage_detail(
+                    session, viewer.tenant_id, viewer.user_id
+                )
         wallet = _cloud_advisor.fetch_cloud_wallet(cfg, config_dir=config_dir)
-        byok_key = _cloud_advisor.read_tenant_byok_secret(viewer.tenant_id, config_dir=config_dir)
         can_manage = viewer.role in {"boss", "admin"} and not viewer.read_only_token
+        if wallet is not None:
+            _cloud_advisor.cache_wallet_metadata_in_memory(viewer.tenant_id, wallet)
+            if can_manage:
+                with (
+                    contextlib.suppress(Exception),
+                    rls_session(
+                        viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+                    ) as sync_sess,
+                ):
+                    _cloud_advisor.sync_cloud_wallet_metadata(
+                        sync_sess, tenant_id=viewer.tenant_id, wallet=wallet
+                    )
+        billing_policy = _cloud_advisor.resolve_live_billing_policy(wallet, cfg)
+        byok_key = _cloud_advisor.read_tenant_byok_secret(viewer.tenant_id, config_dir=config_dir)
         return {
             "eligible_for_cloud": viewer.role in cfg.allowed_roles and not viewer.read_only_token,
             "can_manage": can_manage,
             "cloud_enabled": cfg.cloud_enabled,
             "activated": bool(cfg.instance_id and cfg.activated_at),
+            "cockpit_build": expected_build,
+            "tariffs": _cloud_advisor.resolve_live_tariffs(wallet),
+            "billing_policy": billing_policy,
             "cloud_base_url": cfg.cloud_base_url or promo.get("cloud_base_url", ""),
             "privacy_tier": cfg.privacy_tier,
             "cloud_sensitive_signal_waiver": cfg.cloud_sensitive_signal_waiver,
             "allowed_roles": list(cfg.allowed_roles),
             "per_user_daily_credit_cap": cfg.per_user_daily_credit_cap,
             "daily_credits_used": daily_used,
+            "daily_usage_detail": daily_detail,
+            "admin_auto_expert_enabled": cfg.admin_auto_expert_enabled,
+            "admin_auto_expert_daily_cap": cfg.admin_auto_expert_daily_cap,
             "wallet": wallet,
             "byok_enabled": cfg.byok_enabled,
             "byok_provider": cfg.byok_provider,
@@ -948,15 +1861,45 @@ def build_cockpit_router(
         ) as session:
             cfg = _cloud_advisor.load_cloud_advisor_config(session, viewer.tenant_id)
             try:
-                return _cloud_advisor.poll_cloud_advisor_job(
+                res = _cloud_advisor.poll_cloud_advisor_job(
                     session,
                     viewer=viewer,
                     cfg=cfg,
                     job_token=job_token,
                     config_dir=config_dir,
+                    defer_post_commit_ack=True,
                 )
             except _cloud_advisor.CloudAdvisorError as exc:
                 raise HTTPException(exc.status_code, exc.message) from None
+        # 步骤 ② 的明文持久化已在 rls_session 退出时彻底 COMMIT；此后无锁执行 ③ 发 ACK → ④ 擦除私钥
+        post_ack = res.pop("_post_commit_ack", None)
+        if isinstance(post_ack, dict) and post_ack.get("cloud_job_id") and post_ack.get("tok_hash"):
+            acked = False
+            with contextlib.suppress(Exception):
+                acked = _cloud_advisor.finalize_cloud_advisor_job_delivery(
+                    cfg,
+                    tenant_id=viewer.tenant_id,
+                    owner_user_id=viewer.user_id,
+                    tok_hash=str(post_ack["tok_hash"]),
+                    cloud_job_id=str(post_ack["cloud_job_id"]),
+                    config_dir=config_dir,
+                )
+            res["acked"] = acked
+            if acked:
+                with (
+                    contextlib.suppress(Exception),
+                    rls_session(
+                        viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+                    ) as ack_sess,
+                ):
+                    ack_sess.execute(
+                        text(
+                            "UPDATE sys_cloud_advisor_jobs "
+                            "SET acked_at = now() WHERE job_token_hash = :h"
+                        ),
+                        {"h": str(post_ack["tok_hash"])},
+                    )
+        return res
 
     @router.post("/api/workbench/advisor/cloud/activate")
     def api_advisor_cloud_activate(
@@ -971,6 +1914,8 @@ def build_cockpit_router(
         require_roles(viewer, frozenset({"boss", "admin"}), label="激活云端专家智囊团")
         if viewer.auth_method != "session":
             raise HTTPException(403, "仅限网页登录会话执行激活操作")
+        if not is_cockpit_build_current(request.headers.get(COCKPIT_BUILD_HEADER)):
+            raise build_stale_assets_http_exception()
         response.headers["Cache-Control"] = "no-store"
         promo = _cloud_advisor.load_advisor_channel_promo()
         eff_base = body.cloud_base_url.strip() or str(promo.get("cloud_base_url") or "")
@@ -1006,6 +1951,8 @@ def build_cockpit_router(
         require_roles(viewer, frozenset({"boss", "admin"}), label="兑换云端专家积分充值码")
         if viewer.auth_method != "session":
             raise HTTPException(403, "仅限网页登录会话执行充值操作")
+        if not is_cockpit_build_current(request.headers.get(COCKPIT_BUILD_HEADER)):
+            raise build_stale_assets_http_exception()
         response.headers["Cache-Control"] = "no-store"
         with http_readonly_rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
@@ -1031,6 +1978,8 @@ def build_cockpit_router(
         require_roles(viewer, frozenset({"boss", "admin"}), label="修改云端专家参谋配置")
         if viewer.auth_method != "session":
             raise HTTPException(403, "仅限网页登录会话修改配置")
+        if not is_cockpit_build_current(request.headers.get(COCKPIT_BUILD_HEADER)):
+            raise build_stale_assets_http_exception()
         response.headers["Cache-Control"] = "no-store"
         with rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
@@ -1043,12 +1992,16 @@ def build_cockpit_router(
                 cloud_sensitive_signal_waiver=body.cloud_sensitive_signal_waiver,
                 allowed_roles=list(body.allowed_roles) if body.allowed_roles is not None else None,
                 per_user_daily_credit_cap=body.per_user_daily_credit_cap,
+                admin_auto_expert_enabled=body.admin_auto_expert_enabled,
+                admin_auto_expert_daily_cap=body.admin_auto_expert_daily_cap,
             )
         return {
             "cloud_enabled": updated.cloud_enabled,
             "cloud_sensitive_signal_waiver": updated.cloud_sensitive_signal_waiver,
             "allowed_roles": list(updated.allowed_roles),
             "per_user_daily_credit_cap": updated.per_user_daily_credit_cap,
+            "admin_auto_expert_enabled": updated.admin_auto_expert_enabled,
+            "admin_auto_expert_daily_cap": updated.admin_auto_expert_daily_cap,
         }
 
     @router.post("/api/workbench/advisor/cloud/byok")
@@ -1064,6 +2017,8 @@ def build_cockpit_router(
         require_roles(viewer, frozenset({"boss", "admin"}), label="配置自有大模型（BYOK）")
         if viewer.auth_method != "session":
             raise HTTPException(403, "仅限网页登录会话配置自有大模型")
+        if not is_cockpit_build_current(request.headers.get(COCKPIT_BUILD_HEADER)):
+            raise build_stale_assets_http_exception()
         response.headers["Cache-Control"] = "no-store"
         with rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
@@ -1099,6 +2054,8 @@ def build_cockpit_router(
         require_roles(viewer, frozenset({"boss", "admin"}), label="测试自有大模型连通性")
         if viewer.auth_method != "session":
             raise HTTPException(403, "仅限网页登录会话测试自有大模型")
+        if not is_cockpit_build_current(request.headers.get(COCKPIT_BUILD_HEADER)):
+            raise build_stale_assets_http_exception()
         response.headers["Cache-Control"] = "no-store"
         preset = _cloud_advisor.ALLOWED_BYOK_PROVIDERS.get(body.provider, {})
         eff_url = body.base_url.strip() or preset.get("base_url", "")
@@ -1112,6 +2069,12 @@ def build_cockpit_router(
             allow_loopback_under_zero_egress=body.allow_loopback_under_zero_egress,
             config_dir=config_dir,
         )
+
+    register_target_profit_routes(
+        router,
+        local_identity=local_identity,
+        resolve_filters_fn=_resolve_from_query,
+    )
 
     register_module_routes(
         router,

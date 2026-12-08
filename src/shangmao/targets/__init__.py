@@ -1,0 +1,83 @@
+"""目标与毛利协同模块（target-profit）公共导出。"""
+
+from __future__ import annotations
+
+from shangmao.targets.calc import (
+    FeeLedgerRowInput,
+    RebatePoolOutcome,
+    compute_margin_gap_and_surplus,
+    compute_pace_metrics,
+    compute_rate_bps,
+    compute_rebate_pool_and_break_even,
+    resolve_brand_identity,
+)
+from shangmao.targets.models import (
+    BrandDecisionCreateRequest,
+    BrandPlanUpsertRequest,
+    FeeClaimUpsertRequest,
+    FinanceBrandDetailData,
+    FinanceTargetProfitData,
+    NonFinanceBrandDetailData,
+    OpsTargetProfitData,
+    RepGoalUpsertRequest,
+    SalesGapStoreOut,
+    SalesMyTargetsData,
+    ScmTargetProfitData,
+    TargetPeriodSpec,
+    classify_target_period,
+)
+from shangmao.targets.security import (
+    TargetPayloadLeakError,
+    enforce_target_payload_safe,
+    scan_target_payload_leaks,
+)
+from shangmao.targets.service import (
+    InvalidRepError,
+    VersionConflictError,
+    create_brand_decision,
+    probe_target_profit_tab_status,
+    query_brand_detail,
+    query_overview_target_banner,
+    query_sales_my_targets,
+    query_target_profit_overview,
+    upsert_brand_plan,
+    upsert_fee_claim,
+    upsert_rep_goal,
+)
+
+__all__ = [
+    "BrandDecisionCreateRequest",
+    "BrandPlanUpsertRequest",
+    "FeeClaimUpsertRequest",
+    "FeeLedgerRowInput",
+    "FinanceBrandDetailData",
+    "FinanceTargetProfitData",
+    "InvalidRepError",
+    "NonFinanceBrandDetailData",
+    "OpsTargetProfitData",
+    "RebatePoolOutcome",
+    "RepGoalUpsertRequest",
+    "SalesGapStoreOut",
+    "SalesMyTargetsData",
+    "ScmTargetProfitData",
+    "TargetPayloadLeakError",
+    "TargetPeriodSpec",
+    "VersionConflictError",
+    "classify_target_period",
+    "compute_margin_gap_and_surplus",
+    "compute_pace_metrics",
+    "compute_rate_bps",
+    "compute_rebate_pool_and_break_even",
+    "create_brand_decision",
+    "enforce_target_payload_safe",
+    "probe_target_profit_tab_status",
+    "query_brand_detail",
+    "query_overview_target_banner",
+    "query_sales_my_targets",
+    "query_target_profit_overview",
+    "resolve_brand_identity",
+    "scan_target_payload_leaks",
+    "upsert_brand_plan",
+    "upsert_fee_claim",
+    "upsert_rep_goal",
+]

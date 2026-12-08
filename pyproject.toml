@@ -1,6 +1,6 @@
 [project]
 name = "shangmao-bot"
-version = "1.6.5"
+version = "1.7.0"
 license = "AGPL-3.0-only"
 license-files = ["LICENSE"]
 description = "啄客AI（新经销旗下AI产品）：经销商生意洞察管家，面向快消经销商的开源本地化经营预警雷达与业财决策工作台"

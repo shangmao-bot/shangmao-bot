@@ -21,6 +21,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -31,12 +32,13 @@ import stat
 import threading
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
-from ipaddress import IPv4Address, IPv4Network, IPv6Address, ip_address
+from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 import httpx
 from cryptography.hazmat.primitives import hashes
@@ -47,6 +49,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from shangmao import __version__ as _APP_VERSION
 from shangmao.api import ai_advisor
 from shangmao.api.cockpit_auth import ViewerContext
 from shangmao.api.cockpit_schemas import AdvisorChatResponse, AdvisorKnowledgeItem
@@ -58,9 +61,13 @@ from shangmao.updater.trust import canonical_json_bytes, verify_ed25519_signatur
 
 logger = logging.getLogger("shangmao.cloud_advisor")
 
-# 全链路统一结果交付 TTL（与新经销知识库 ops.sqlite v17 严格对齐）
-ADVISOR_DELIVERY_TTL_SECONDS = 300
+# 全链路统一结果交付 TTL（v1.7.0 升级至 24 小时密文交付窗，ACK 后立即删除）
+ADVISOR_DELIVERY_TTL_SECONDS = 86_400
+ORPHAN_EPHEMERAL_KEY_MAX_AGE_SECONDS = 25 * 3600
+CONFIRM_TOKEN_TTL_SECONDS = 600
+CACHE_RENDER_SCHEMA_VER = "v1.7.0"
 HKDF_INFO = b"zhuoke-cloud-advisor-v1"
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
 # 开源仓零硬编码生产域名/微信号（由安装包 runtime.env 注入）
 DEFAULT_ADVISOR_MANIFEST_URL = ""
@@ -74,10 +81,16 @@ _CN_QTY_RE = re.compile(
     r"|(?:[一二两三四五六七八九十百千万亿零点]+(?:元|块钱|块|万元|亿元|万|亿|折|成|倍|百分点|个点|天|周|个月|年|箱|件|家门店|家店|户|瓶|袋|盒|吨|公斤|斤))"
 )
 _CGNAT_NET = IPv4Network("100.64.0.0/10")
+# Clash/Mihomo/Surge 等本机透明代理（TUN Fake-IP）虚拟地址段
+# （RFC 2544 IPv4 198.18.0.0/15 与 RFC 5180 IPv6 2001:2::/48，非内网 RFC1918/ULA/回环/云元数据）
+_FAKE_IP_TUN_NET = IPv4Network("198.18.0.0/15")
+_FAKE_IP6_TUN_NET = IPv6Network("2001:2::/48")
 _LOCAL_OLLAMA_LITERALS = frozenset({"http://127.0.0.1:11434", "http://[::1]:11434"})
 _BYOK_SECRET_MAX_BYTES = 16 * 1024
 _DEFAULT_TARIFF_STANDARD = 20
 _DEFAULT_TARIFF_EXPERT = 50
+_DEFAULT_TARIFF_ECONOMY = 5
+_DEFAULT_DAILY_AUTO_STANDARD_CAP = 60
 
 ALLOWED_BYOK_PROVIDERS: dict[str, dict[str, str]] = {
     "deepseek": {
@@ -185,6 +198,19 @@ class CloudAdvisorConfigRow:
     byok_allow_local_ollama: bool = False
     byok_allow_freeform_ollama: bool = False
     byok_allow_loopback_under_zero_egress: bool = False
+    admin_auto_expert_enabled: bool = False
+    admin_auto_expert_daily_cap: int = 150
+    last_cloud_config_version: int = 1
+    last_cloud_content_epoch: str = ""
+    last_cloud_tariff: dict[str, int] = field(
+        default_factory=lambda: {
+            "standard": _DEFAULT_TARIFF_STANDARD,
+            "expert": _DEFAULT_TARIFF_EXPERT,
+            "economy": _DEFAULT_TARIFF_ECONOMY,
+            "per_user_daily_auto_standard_cap": _DEFAULT_DAILY_AUTO_STANDARD_CAP,
+        }
+    )
+    last_cloud_capabilities: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -201,6 +227,16 @@ class _LocalJobContext:
     local_draft: AdvisorChatResponse
     viewer_role: str
     expires_at_epoch: float
+    principal_id: str = ""
+    auth_method: str = "session"
+    data_scope_hash: str = ""
+    waiver_flag: bool = False
+    signal_hash: str = ""
+    cloud_content_epoch: str = ""
+    data_import_epoch: str = ""
+    trigger_source: str = ""
+    reserved_auto_standard_credits: int = 0
+    config_dir: Path | None = None
 
 
 class _BoundedJobContextStore:
@@ -238,17 +274,32 @@ class _BoundedJobContextStore:
                 self._items.move_to_end(key)
             return ctx
 
+    def remove(self, tenant_id: str, owner_user_id: str, job_token_hash: str) -> None:
+        key = (tenant_id, owner_user_id, job_token_hash)
+        with self._lock:
+            self._items.pop(key, None)
+
     def clear(self) -> None:
         with self._lock:
             self._items.clear()
 
 
 _JOB_CACHE = _BoundedJobContextStore(max_entries=128)
+_WALLET_META_LOCK = threading.Lock()
+_WALLET_META_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 
 
 # ==============================================================================
 # 一、SSRF 零盲区防线：单次 DNS 解析 + 公网校验 + IP 固定 + 禁重定向（SafePinnedHttpTransport）
 # ==============================================================================
+
+
+def _is_tun_fake_ip(ip: IPv4Address | IPv6Address) -> bool:
+    if isinstance(ip, IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if isinstance(ip, IPv4Address):
+        return ip in _FAKE_IP_TUN_NET
+    return ip in _FAKE_IP6_TUN_NET
 
 
 def _is_public_routable_ip(ip: IPv4Address | IPv6Address) -> bool:
@@ -365,11 +416,14 @@ def validate_and_pin_endpoint(
         resolve_fn = resolver or _resolve_host_ips
         ips = resolve_fn(host, port)
         for ip in ips:
-            if not _is_public_routable_ip(ip):
+            # 仅对公网域名 HTTPS 放行本机透明代理 Fake-IP（198.18.0.0/15），
+            # 底层仍强制严格 CA 证书 + 原始 SNI 校验；
+            # 所有回环/内网 RFC1918/云元数据/CGNAT/字面量 IP 均严格 Fail-Closed 阻断
+            if not _is_public_routable_ip(ip) and not ("." in host and _is_tun_fake_ip(ip)):
                 raise CloudAdvisorError(
                     "dns_rebind_blocked", "域名解析命中内网/保留地址，已按 Fail-Closed 拦截", 403
                 )
-        pinned_ip = str(ips[0])
+        pinned_ip = str(next((ip for ip in ips if isinstance(ip, IPv4Address)), ips[0]))
 
     return cleaned, pinned_ip, host, port, False
 
@@ -496,6 +550,424 @@ def _ed25519_key_path(tenant_id: str, config_dir: Path | None = None) -> Path:
         raise CloudAdvisorError("unsafe_config_dir", "实例目录不得为符号链接", 500)
     key_dir = base_dir / "cloud_advisor" / tid
     return key_dir / "ed25519.key"
+
+
+def _confirm_hmac_key_path(tenant_id: str, config_dir: Path | None = None) -> Path:
+    tid = _validate_tenant_id(tenant_id)
+    base_dir = trusted_instance_dir(config_dir)
+    if base_dir.is_symlink():
+        raise CloudAdvisorError("unsafe_config_dir", "实例目录不得为符号链接", 500)
+    return base_dir / "cloud_advisor" / tid / "confirm.hmac"
+
+
+def _ephemeral_key_dir(tenant_id: str, config_dir: Path | None = None) -> Path:
+    tid = _validate_tenant_id(tenant_id)
+    base_dir = trusted_instance_dir(config_dir)
+    if base_dir.is_symlink():
+        raise CloudAdvisorError("unsafe_config_dir", "实例目录不得为符号链接", 500)
+    return base_dir / "cloud_advisor" / tid / "ephemeral_keys"
+
+
+def _ephemeral_key_path(
+    tenant_id: str, job_token_hash: str, config_dir: Path | None = None
+) -> Path:
+    clean_h = re.sub(r"[^a-f0-9]", "", str(job_token_hash or "").lower())[:64]
+    if len(clean_h) != 64:
+        raise CloudAdvisorError("invalid_job_hash", "任务哈希格式非法", 400)
+    return _ephemeral_key_dir(tenant_id, config_dir) / f"{clean_h}.x25519"
+
+
+def _ensure_local_confirm_hmac_key(tenant_id: str, config_dir: Path | None = None) -> bytes:
+    """读取或并发安全原子生成每租户 0600 确认凭证签名密钥 k_local（32B）。"""
+    path = _confirm_hmac_key_path(tenant_id, config_dir)
+    if path.exists():
+        if path.is_symlink():
+            raise CloudAdvisorError("insecure_key_symlink", "拒绝读取符号链接密钥文件", 500)
+        raw = path.read_bytes()
+        if len(raw) >= 32:
+            return raw[:32]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        with contextlib.suppress(OSError):
+            os.chmod(path.parent, 0o700)
+    secret_bytes = secrets.token_bytes(32)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(str(path), flags, 0o600)
+    except FileExistsError:
+        if path.is_symlink():
+            raise CloudAdvisorError(
+                "insecure_key_symlink", "拒绝读取符号链接密钥文件", 500
+            ) from None
+        raw = path.read_bytes()
+        if len(raw) >= 32:
+            return raw[:32]
+        raise CloudAdvisorError("corrupt_confirm_hmac_key", "确认签名密钥损坏", 500) from None
+    try:
+        os.write(fd, secret_bytes)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    if os.name != "nt":
+        with contextlib.suppress(OSError):
+            os.chmod(path, 0o600)
+    return secret_bytes
+
+
+def _save_ephemeral_x25519_key(
+    tenant_id: str,
+    job_token_hash: str,
+    x_priv: X25519PrivateKey,
+    *,
+    config_dir: Path | None = None,
+) -> None:
+    """将一次性 X25519 私钥落盘 0600 文件（24h 内重启可恢复解密，ACK 后立即擦除）。"""
+    sweep_orphan_ephemeral_keys(tenant_id, config_dir=config_dir)
+    path = _ephemeral_key_path(tenant_id, job_token_hash, config_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        with contextlib.suppress(OSError):
+            os.chmod(path.parent, 0o700)
+    raw = x_priv.private_bytes_raw()
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, raw)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    if os.name != "nt":
+        with contextlib.suppress(OSError):
+            os.chmod(path, 0o600)
+
+
+def _load_ephemeral_x25519_key(
+    tenant_id: str, job_token_hash: str, *, config_dir: Path | None = None
+) -> X25519PrivateKey | None:
+    try:
+        path = _ephemeral_key_path(tenant_id, job_token_hash, config_dir)
+    except CloudAdvisorError:
+        return None
+    if not path.exists() or path.is_symlink():
+        return None
+    try:
+        raw = path.read_bytes()
+        if len(raw) != 32:
+            return None
+        return X25519PrivateKey.from_private_bytes(raw)
+    except Exception:
+        return None
+
+
+def _ephemeral_ctx_path(
+    tenant_id: str, job_token_hash: str, config_dir: Path | None = None
+) -> Path:
+    if not re.fullmatch(r"[0-9a-f]{64}", str(job_token_hash or "")):
+        raise CloudAdvisorError("invalid_job_token_hash", "任务哈希格式非法", 400)
+    return _ephemeral_key_dir(tenant_id, config_dir) / f"{job_token_hash}.ctx.json"
+
+
+def _save_ephemeral_job_context(ctx: _LocalJobContext, *, config_dir: Path | None = None) -> None:
+    """将解密恢复上下文随 0600 私钥同目录持久化，确保 24h 内服务重启后仍可完整解密与回填。"""
+    path = _ephemeral_ctx_path(ctx.tenant_id, ctx.job_token_hash, config_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        with contextlib.suppress(OSError):
+            os.chmod(path.parent, 0o700)
+    payload = {
+        "tenant_id": ctx.tenant_id,
+        "owner_user_id": ctx.owner_user_id,
+        "job_token_hash": ctx.job_token_hash,
+        "cloud_job_id": ctx.cloud_job_id,
+        "mode": ctx.mode,
+        "packet": ctx.packet,
+        "local_fact_map": ctx.local_fact_map,
+        "local_entity_map": ctx.local_entity_map,
+        "local_draft": ctx.local_draft.model_dump(mode="json"),
+        "viewer_role": ctx.viewer_role,
+        "expires_at_epoch": ctx.expires_at_epoch,
+        "principal_id": ctx.principal_id,
+        "auth_method": ctx.auth_method,
+        "data_scope_hash": ctx.data_scope_hash,
+        "waiver_flag": ctx.waiver_flag,
+        "signal_hash": ctx.signal_hash,
+        "cloud_content_epoch": ctx.cloud_content_epoch,
+        "data_import_epoch": ctx.data_import_epoch,
+        "trigger_source": ctx.trigger_source,
+        "reserved_auto_standard_credits": ctx.reserved_auto_standard_credits,
+    }
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    tmp = path.with_suffix(".ctx.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, raw)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    if os.name != "nt":
+        with contextlib.suppress(OSError):
+            os.chmod(path, 0o600)
+
+
+def _load_ephemeral_job_context(
+    tenant_id: str,
+    owner_user_id: str,
+    job_token_hash: str,
+    *,
+    config_dir: Path | None = None,
+) -> _LocalJobContext | None:
+    """服务重启后从 0600 临时私钥 + 上下文文件恢复 24h 内未交付任务。"""
+    x_priv = _load_ephemeral_x25519_key(tenant_id, job_token_hash, config_dir=config_dir)
+    if x_priv is None:
+        return None
+    try:
+        cpath = _ephemeral_ctx_path(tenant_id, job_token_hash, config_dir)
+    except CloudAdvisorError:
+        return None
+    if not cpath.exists() or cpath.is_symlink():
+        return None
+    try:
+        data = json.loads(cpath.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        if str(data.get("tenant_id") or "") != tenant_id:
+            return None
+        if str(data.get("owner_user_id") or "") != owner_user_id:
+            return None
+        exp_epoch = float(data.get("expires_at_epoch") or 0.0)
+        if exp_epoch <= time.time():
+            return None
+        draft = AdvisorChatResponse.model_validate(data["local_draft"])
+        return _LocalJobContext(
+            tenant_id=tenant_id,
+            owner_user_id=owner_user_id,
+            job_token_hash=job_token_hash,
+            cloud_job_id=str(data["cloud_job_id"]),
+            mode=str(data["mode"]),
+            x25519_priv=x_priv,
+            packet=dict(data.get("packet") or {}),
+            local_fact_map=dict(data.get("local_fact_map") or {}),
+            local_entity_map=dict(data.get("local_entity_map") or {}),
+            local_draft=draft,
+            viewer_role=str(data.get("viewer_role") or "boss"),
+            expires_at_epoch=exp_epoch,
+            principal_id=str(data.get("principal_id") or ""),
+            auth_method=str(data.get("auth_method") or "session"),
+            data_scope_hash=str(data.get("data_scope_hash") or ""),
+            waiver_flag=bool(data.get("waiver_flag")),
+            signal_hash=str(data.get("signal_hash") or ""),
+            cloud_content_epoch=str(data.get("cloud_content_epoch") or ""),
+            data_import_epoch=str(data.get("data_import_epoch") or ""),
+            trigger_source=str(data.get("trigger_source") or ""),
+            reserved_auto_standard_credits=int(data.get("reserved_auto_standard_credits") or 0),
+            config_dir=config_dir,
+        )
+    except Exception:
+        return None
+
+
+def _erase_ephemeral_x25519_key(
+    tenant_id: str, job_token_hash: str, *, config_dir: Path | None = None
+) -> None:
+    """严格第 ④ 步：收妥确认（ACK）后立即覆写并删除临时私钥及恢复上下文文件。"""
+    try:
+        path = _ephemeral_key_path(tenant_id, job_token_hash, config_dir)
+    except CloudAdvisorError:
+        return
+    if path.exists() and not path.is_symlink():
+        with contextlib.suppress(OSError):
+            path.write_bytes(b"\x00" * 32)
+        with contextlib.suppress(OSError):
+            path.unlink()
+    with contextlib.suppress(Exception):
+        cpath = _ephemeral_ctx_path(tenant_id, job_token_hash, config_dir)
+        if cpath.exists() and not cpath.is_symlink():
+            cpath.unlink()
+
+
+def sweep_orphan_ephemeral_keys(
+    tenant_id: str,
+    *,
+    config_dir: Path | None = None,
+    max_age_seconds: int = ORPHAN_EPHEMERAL_KEY_MAX_AGE_SECONDS,
+    now_epoch: float | None = None,
+) -> int:
+    """清理超过 25h 的孤儿临时 X25519 私钥与上下文文件。"""
+    kdir = _ephemeral_key_dir(tenant_id, config_dir)
+    if not kdir.is_dir():
+        return 0
+    now_ts = time.time() if now_epoch is None else float(now_epoch)
+    removed = 0
+    for fpath in (
+        list(kdir.glob("*.x25519")) + list(kdir.glob("*.ctx.json")) + list(kdir.glob("*.tmp"))
+    ):
+        if fpath.is_symlink():
+            continue
+        try:
+            age = now_ts - fpath.stat().st_mtime
+            if age >= float(max_age_seconds):
+                if fpath.suffix == ".x25519":
+                    with contextlib.suppress(OSError):
+                        fpath.write_bytes(b"\x00" * 32)
+                fpath.unlink()
+                if fpath.suffix == ".x25519":
+                    removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def compute_canonical_signal_hash(
+    *,
+    local_draft: AdvisorChatResponse,
+    period_start: str = "",
+    period_end: str = "",
+    as_of_date: str = "",
+    filters_sig: str = "",
+    prev_intent: str = "",
+) -> str:
+    """计算规范化信号摘要（绑定账期、筛选条件、意图与上轮意图），供确认凭证与 9 维缓存共用。"""
+    metrics_norm = [
+        {"label": m.label, "value": m.value, "sub": m.sub, "tone": m.tone}
+        for m in local_draft.metrics[:12]
+    ]
+    payload = {
+        "intent": local_draft.intent,
+        "prev_intent": str(prev_intent or ""),
+        "role": local_draft.role,
+        "period_start": str(period_start or ""),
+        "period_end": str(period_end or ""),
+        "as_of_date": str(as_of_date or ""),
+        "filters_sig": str(filters_sig or ""),
+        "metrics": metrics_norm,
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(raw).hexdigest()
+
+
+def issue_confirm_token(
+    *,
+    tenant_id: str,
+    user_id: str,
+    principal_id: str,
+    message_id: str,
+    signal_hash: str,
+    config_version: int,
+    chosen_tier: Literal["standard", "expert"],
+    config_dir: Path | None = None,
+    ttl_seconds: int = CONFIRM_TOKEN_TTL_SECONDS,
+    now_epoch: float | None = None,
+) -> str:
+    """签发 8 要素 HMAC-SHA256 确认凭证（防篡改、防换档、防过期/超长有效期、防重放）。"""
+    now_ts = int(time.time() if now_epoch is None else now_epoch)
+    eff_ttl = max(30, min(int(ttl_seconds), CONFIRM_TOKEN_TTL_SECONDS))
+    payload = {
+        "user_id": str(user_id),
+        "principal_id": str(principal_id),
+        "message_id": str(message_id),
+        "signal_hash": str(signal_hash),
+        "config_version": int(config_version),
+        "chosen_tier": str(chosen_tier),
+        "exp": now_ts + eff_ttl,
+        "nonce": secrets.token_hex(16),
+    }
+    raw_bytes = json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    key = _ensure_local_confirm_hmac_key(tenant_id, config_dir)
+    sig = hmac.new(key, raw_bytes, hashlib.sha256).digest()
+    p_b64 = base64.urlsafe_b64encode(raw_bytes).decode("ascii").rstrip("=")
+    s_b64 = base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
+    return f"{p_b64}.{s_b64}"
+
+
+def verify_and_consume_confirm_token(
+    session: Session,
+    *,
+    tenant_id: str,
+    user_id: str,
+    principal_id: str,
+    message_id: str,
+    signal_hash: str,
+    config_version: int,
+    chosen_tier: Literal["standard", "expert"],
+    token: str | None,
+    req_id: str,
+    config_dir: Path | None = None,
+    now_epoch: float | None = None,
+) -> tuple[bool, str]:
+    """校验 8 要素 HMAC 确认凭证、now < exp <= now + 600s 及一次性 nonce 核销。"""
+    tok = str(token or "").strip()
+    if "." not in tok:
+        return False, "missing_or_malformed_token"
+    p_b64, s_b64 = tok.split(".", 1)
+    try:
+        raw_bytes = base64.urlsafe_b64decode(p_b64 + "=" * (-len(p_b64) % 4))
+        sig_bytes = base64.urlsafe_b64decode(s_b64 + "=" * (-len(s_b64) % 4))
+        payload = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(payload, dict):
+            return False, "invalid_payload"
+    except Exception:
+        return False, "decode_failed"
+
+    key = _ensure_local_confirm_hmac_key(tenant_id, config_dir)
+    expected_sig = hmac.new(key, raw_bytes, hashlib.sha256).digest()
+    if not hmac.compare_digest(sig_bytes, expected_sig):
+        return False, "invalid_signature"
+
+    now_ts = int(time.time() if now_epoch is None else now_epoch)
+    try:
+        exp = int(payload.get("exp") or 0)
+    except (TypeError, ValueError):
+        return False, "invalid_exp"
+    if not (now_ts < exp <= now_ts + CONFIRM_TOKEN_TTL_SECONDS):
+        return False, "token_expired_or_ttl_exceeded"
+
+    if str(payload.get("user_id") or "") != str(user_id):
+        return False, "user_mismatch"
+    if str(payload.get("principal_id") or "") != str(principal_id):
+        return False, "principal_mismatch"
+    if str(payload.get("message_id") or "") != str(message_id):
+        return False, "message_id_mismatch"
+    if str(payload.get("signal_hash") or "") != str(signal_hash):
+        return False, "signal_hash_mismatch"
+    if int(payload.get("config_version") or 0) != int(config_version):
+        return False, "config_version_mismatch"
+    if str(payload.get("chosen_tier") or "") != str(chosen_tier):
+        return False, "chosen_tier_mismatch"
+
+    nonce = str(payload.get("nonce") or "").strip()
+    if len(nonce) < 16 or len(nonce) > 128:
+        return False, "invalid_nonce"
+
+    exp_dt = datetime.fromtimestamp(exp, tz=UTC)
+    session.execute(text("DELETE FROM sys_advisor_used_confirm_nonces WHERE expires_at <= now()"))
+    res = session.execute(
+        text(
+            "INSERT INTO sys_advisor_used_confirm_nonces("
+            "nonce, tenant_id, user_id, req_id, chosen_tier, expires_at"
+            ") VALUES(:nonce, :tid, :uid, :rid, :tier, :exp) "
+            "ON CONFLICT(nonce) DO NOTHING"
+        ),
+        {
+            "nonce": nonce,
+            "tid": tenant_id,
+            "uid": user_id,
+            "rid": req_id,
+            "tier": chosen_tier,
+            "exp": exp_dt,
+        },
+    )
+    raw_rc = getattr(res, "rowcount", 0)
+    if int(raw_rc or 0) != 1:
+        return False, "nonce_replayed"
+    return True, "ok"
 
 
 def write_tenant_byok_secret(
@@ -711,7 +1183,10 @@ def load_cloud_advisor_config(session: Session, tenant_id: str) -> CloudAdvisorC
                 "allowed_roles_json, per_user_daily_credit_cap, consent_accepted_at, "
                 "consent_accepted_by, activated_at, byok_enabled, byok_provider, "
                 "byok_base_url, byok_model, byok_allow_local_ollama, "
-                "byok_allow_freeform_ollama, byok_allow_loopback_under_zero_egress "
+                "byok_allow_freeform_ollama, byok_allow_loopback_under_zero_egress, "
+                "admin_auto_expert_enabled, admin_auto_expert_daily_cap, "
+                "last_cloud_config_version, last_cloud_content_epoch, "
+                "last_cloud_tariff_json, last_cloud_capabilities_json "
                 "FROM sys_cloud_advisor_config WHERE tenant_id = :tid LIMIT 1"
             ),
             {"tid": tenant_id},
@@ -732,6 +1207,30 @@ def load_cloud_advisor_config(session: Session, tenant_id: str) -> CloudAdvisorC
         for r in (raw_roles or ["boss", "admin"])
         if str(r) in {"boss", "admin", "finance", "ops", "scm"}
     ) or ("boss", "admin")
+    raw_tariff = row["last_cloud_tariff_json"]
+    if isinstance(raw_tariff, str):
+        try:
+            raw_tariff = json.loads(raw_tariff)
+        except Exception:
+            raw_tariff = {}
+    t_dict = raw_tariff if isinstance(raw_tariff, dict) else {}
+    raw_eco = t_dict.get("economy")
+    raw_cap = t_dict.get("per_user_daily_auto_standard_cap")
+    parsed_tariff = {
+        "standard": int(t_dict.get("standard") or _DEFAULT_TARIFF_STANDARD),
+        "expert": int(t_dict.get("expert") or _DEFAULT_TARIFF_EXPERT),
+        "economy": int(_DEFAULT_TARIFF_ECONOMY if raw_eco is None else raw_eco),
+        "per_user_daily_auto_standard_cap": int(
+            _DEFAULT_DAILY_AUTO_STANDARD_CAP if raw_cap is None else raw_cap
+        ),
+    }
+    raw_caps = row["last_cloud_capabilities_json"]
+    if isinstance(raw_caps, str):
+        try:
+            raw_caps = json.loads(raw_caps)
+        except Exception:
+            raw_caps = {}
+    caps_dict = dict(raw_caps) if isinstance(raw_caps, dict) else {}
     return CloudAdvisorConfigRow(
         tenant_id=str(row["tenant_id"]),
         cloud_enabled=bool(row["cloud_enabled"]),
@@ -755,13 +1254,19 @@ def load_cloud_advisor_config(session: Session, tenant_id: str) -> CloudAdvisorC
         byok_allow_local_ollama=bool(row["byok_allow_local_ollama"]),
         byok_allow_freeform_ollama=bool(row["byok_allow_freeform_ollama"]),
         byok_allow_loopback_under_zero_egress=bool(row["byok_allow_loopback_under_zero_egress"]),
+        admin_auto_expert_enabled=bool(row["admin_auto_expert_enabled"]),
+        admin_auto_expert_daily_cap=int(row["admin_auto_expert_daily_cap"] or 150),
+        last_cloud_config_version=max(1, int(row["last_cloud_config_version"] or 1)),
+        last_cloud_content_epoch=str(row["last_cloud_content_epoch"] or ""),
+        last_cloud_tariff=parsed_tariff,
+        last_cloud_capabilities=caps_dict,
     )
 
 
 def get_user_daily_credits_used(
     session: Session, tenant_id: str, user_id: str, today: date | None = None
 ) -> int:
-    d = today or datetime.now(UTC).date()
+    d = today or datetime.now(_SHANGHAI_TZ).date()
     val = session.execute(
         text(
             "SELECT credits_used FROM sys_cloud_advisor_daily_usage "
@@ -770,6 +1275,188 @@ def get_user_daily_credits_used(
         {"tid": tenant_id, "uid": user_id, "d": d},
     ).scalar_one_or_none()
     return int(val or 0)
+
+
+def get_user_daily_usage_detail(
+    session: Session, tenant_id: str, user_id: str, today: date | None = None
+) -> dict[str, int]:
+    d = today or datetime.now(_SHANGHAI_TZ).date()
+    row = (
+        session.execute(
+            text(
+                "SELECT credits_used, auto_standard_credits_used, admin_auto_expert_credits_used "
+                "FROM sys_cloud_advisor_daily_usage "
+                "WHERE tenant_id = :tid AND user_id = :uid AND usage_date = :d"
+            ),
+            {"tid": tenant_id, "uid": user_id, "d": d},
+        )
+        .mappings()
+        .first()
+    )
+    if row is None:
+        return {
+            "credits_used": 0,
+            "auto_standard_credits_used": 0,
+            "admin_auto_expert_credits_used": 0,
+        }
+    return {
+        "credits_used": int(row["credits_used"] or 0),
+        "auto_standard_credits_used": int(row["auto_standard_credits_used"] or 0),
+        "admin_auto_expert_credits_used": int(row["admin_auto_expert_credits_used"] or 0),
+    }
+
+
+def try_reserve_local_auto_standard_cap(
+    session: Session,
+    *,
+    tenant_id: str,
+    user_id: str,
+    credits_delta: int,
+    daily_auto_cap: int,
+    total_daily_cap: int,
+    today: date | None = None,
+) -> tuple[bool, int]:
+    """单一本地 DB 事务原子校验并预占当日标准自动扣分封顶，彻底杜绝并发绕过封顶。"""
+    delta = max(0, int(credits_delta))
+    auto_cap = max(0, int(daily_auto_cap))
+    tot_cap = max(0, int(total_daily_cap))
+    if auto_cap <= 0 or delta > auto_cap:
+        return False, 0
+    d = today or datetime.now(_SHANGHAI_TZ).date()
+    session.execute(
+        text(
+            "INSERT INTO sys_cloud_advisor_daily_usage("
+            "tenant_id, user_id, usage_date, credits_used, call_count, "
+            "auto_standard_credits_used, admin_auto_expert_credits_used, updated_at"
+            ") VALUES(:tid, :uid, :d, 0, 0, 0, 0, now()) "
+            "ON CONFLICT(tenant_id, user_id, usage_date) DO NOTHING"
+        ),
+        {"tid": tenant_id, "uid": user_id, "d": d},
+    )
+    res = session.execute(
+        text(
+            "UPDATE sys_cloud_advisor_daily_usage "
+            "SET auto_standard_credits_used = auto_standard_credits_used + :delta, "
+            "    updated_at = now() "
+            "WHERE tenant_id = :tid AND user_id = :uid AND usage_date = :d "
+            "  AND (auto_standard_credits_used + :delta) <= :auto_cap "
+            "  AND (:tot_cap = 0 OR ("
+            "    GREATEST(credits_used, "
+            "      auto_standard_credits_used + admin_auto_expert_credits_used)"
+            "    + :delta) <= :tot_cap) "
+            "RETURNING auto_standard_credits_used"
+        ),
+        {
+            "tid": tenant_id,
+            "uid": user_id,
+            "d": d,
+            "delta": delta,
+            "auto_cap": auto_cap,
+            "tot_cap": tot_cap,
+        },
+    ).scalar_one_or_none()
+    if res is None:
+        return False, 0
+    return True, int(res)
+
+
+def refund_local_auto_standard_cap(
+    session: Session,
+    *,
+    tenant_id: str,
+    user_id: str,
+    credits_delta: int,
+    today: date | None = None,
+) -> None:
+    delta = max(0, int(credits_delta))
+    if delta <= 0:
+        return
+    d = today or datetime.now(_SHANGHAI_TZ).date()
+    session.execute(
+        text(
+            "UPDATE sys_cloud_advisor_daily_usage "
+            "SET auto_standard_credits_used = GREATEST(0, auto_standard_credits_used - :delta), "
+            "    updated_at = now() "
+            "WHERE tenant_id = :tid AND user_id = :uid AND usage_date = :d"
+        ),
+        {"tid": tenant_id, "uid": user_id, "d": d, "delta": delta},
+    )
+
+
+def try_reserve_local_admin_auto_expert_cap(
+    session: Session,
+    *,
+    tenant_id: str,
+    user_id: str,
+    credits_delta: int,
+    admin_auto_cap: int,
+    total_daily_cap: int,
+    today: date | None = None,
+) -> bool:
+    """单一本地 DB 事务原子校验管理员「专家免确认」当日上限。"""
+    delta = max(0, int(credits_delta))
+    cap = max(0, int(admin_auto_cap))
+    tot_cap = max(0, int(total_daily_cap))
+    if cap <= 0 or delta > cap:
+        return False
+    d = today or datetime.now(_SHANGHAI_TZ).date()
+    session.execute(
+        text(
+            "INSERT INTO sys_cloud_advisor_daily_usage("
+            "tenant_id, user_id, usage_date, credits_used, call_count, "
+            "auto_standard_credits_used, admin_auto_expert_credits_used, updated_at"
+            ") VALUES(:tid, :uid, :d, 0, 0, 0, 0, now()) "
+            "ON CONFLICT(tenant_id, user_id, usage_date) DO NOTHING"
+        ),
+        {"tid": tenant_id, "uid": user_id, "d": d},
+    )
+    res = session.execute(
+        text(
+            "UPDATE sys_cloud_advisor_daily_usage "
+            "SET admin_auto_expert_credits_used = admin_auto_expert_credits_used + :delta, "
+            "    updated_at = now() "
+            "WHERE tenant_id = :tid AND user_id = :uid AND usage_date = :d "
+            "  AND (admin_auto_expert_credits_used + :delta) <= :cap "
+            "  AND (:tot_cap = 0 OR ("
+            "    GREATEST(credits_used, "
+            "      auto_standard_credits_used + admin_auto_expert_credits_used)"
+            "    + :delta) <= :tot_cap) "
+            "RETURNING admin_auto_expert_credits_used"
+        ),
+        {
+            "tid": tenant_id,
+            "uid": user_id,
+            "d": d,
+            "delta": delta,
+            "cap": cap,
+            "tot_cap": tot_cap,
+        },
+    ).scalar_one_or_none()
+    return res is not None
+
+
+def refund_local_admin_auto_expert_cap(
+    session: Session,
+    *,
+    tenant_id: str,
+    user_id: str,
+    credits_delta: int,
+    today: date | None = None,
+) -> None:
+    delta = max(0, int(credits_delta))
+    if delta <= 0:
+        return
+    d = today or datetime.now(_SHANGHAI_TZ).date()
+    session.execute(
+        text(
+            "UPDATE sys_cloud_advisor_daily_usage "
+            "SET admin_auto_expert_credits_used = "
+            "GREATEST(0, admin_auto_expert_credits_used - :delta), "
+            "    updated_at = now() "
+            "WHERE tenant_id = :tid AND user_id = :uid AND usage_date = :d"
+        ),
+        {"tid": tenant_id, "uid": user_id, "d": d, "delta": delta},
+    )
 
 
 def record_user_daily_credits(
@@ -781,7 +1468,7 @@ def record_user_daily_credits(
 ) -> None:
     if credits_delta <= 0:
         return
-    d = today or datetime.now(UTC).date()
+    d = today or datetime.now(_SHANGHAI_TZ).date()
     session.execute(
         text(
             "INSERT INTO sys_cloud_advisor_daily_usage("
@@ -797,8 +1484,351 @@ def record_user_daily_credits(
 
 
 # ==============================================================================
+# 四点五、鉴权后 9 维本地缓存（严禁存 economy，探查顺序 [standard, expert] / [expert]）
+# ==============================================================================
+
+
+def compute_cloud_cache_key(
+    *,
+    tenant_id: str,
+    user_id: str,
+    auth_method: str,
+    data_scope_hash: str,
+    waiver_flag: bool,
+    signal_hash: str,
+    actual_tier: Literal["standard", "expert"],
+    cloud_content_epoch: str,
+    render_schema_ver: str = CACHE_RENDER_SCHEMA_VER,
+) -> str:
+    """9 维 SHA-256 本地缓存键。"""
+    parts = [
+        str(tenant_id),
+        str(user_id),
+        str(auth_method),
+        str(data_scope_hash),
+        "1" if waiver_flag else "0",
+        str(signal_hash),
+        str(actual_tier),
+        str(cloud_content_epoch),
+        str(render_schema_ver),
+    ]
+    return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()
+
+
+def get_data_import_epoch(session: Session, tenant_id: str) -> str:
+    """读取租户最新 ERP 导入纪元（真实 sync_batches 表），任意新导入立即令旧缓存失效。"""
+    try:
+        row = session.execute(
+            text(
+                "SELECT COALESCE(MAX(batch_id)::text, '0') || ':' || COUNT(*)::text "
+                "FROM sync_batches WHERE tenant_id = :tid"
+            ),
+            {"tid": tenant_id},
+        ).scalar_one_or_none()
+        return str(row or "0:0")
+    except Exception:
+        return "0:0"
+
+
+def _local_day_end_utc(now_utc: datetime | None = None) -> datetime:
+    cur_utc = now_utc or datetime.now(UTC)
+    cur_cst = cur_utc.astimezone(_SHANGHAI_TZ)
+    end_cst = cur_cst.replace(hour=23, minute=59, second=59, microsecond=0)
+    return end_cst.astimezone(UTC)
+
+
+def lookup_cloud_advisor_cache(
+    session: Session,
+    *,
+    tenant_id: str,
+    user_id: str,
+    auth_method: str,
+    data_scope_hash: str,
+    waiver_flag: bool,
+    signal_hash: str,
+    requested_tier: Literal["standard", "expert"],
+    cloud_content_epoch: str,
+    data_import_epoch: str,
+) -> tuple[AdvisorChatResponse, Literal["standard", "expert"]] | None:
+    """严格在 evaluate_cloud_advisor_eligibility() 通过后执行：
+    standard 探 [standard, expert]，expert 仅探 [expert]。
+    """
+    probe_order: tuple[Literal["standard", "expert"], ...] = (
+        ("standard", "expert") if requested_tier == "standard" else ("expert",)
+    )
+    for tier in probe_order:
+        ckey = compute_cloud_cache_key(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            auth_method=auth_method,
+            data_scope_hash=data_scope_hash,
+            waiver_flag=waiver_flag,
+            signal_hash=signal_hash,
+            actual_tier=tier,
+            cloud_content_epoch=cloud_content_epoch,
+        )
+        row = (
+            session.execute(
+                text(
+                    "SELECT response_json, actual_tier, data_import_epoch, cloud_content_epoch "
+                    "FROM sys_cloud_advisor_cache "
+                    "WHERE cache_key = :k AND tenant_id = :tid AND user_id = :uid "
+                    "  AND expires_at > now() LIMIT 1"
+                ),
+                {"k": ckey, "tid": tenant_id, "uid": user_id},
+            )
+            .mappings()
+            .first()
+        )
+        if row is None:
+            continue
+        if str(row["data_import_epoch"] or "") != str(data_import_epoch or ""):
+            continue
+        if str(row["cloud_content_epoch"] or "") != str(cloud_content_epoch or ""):
+            continue
+        raw_resp = row["response_json"]
+        if isinstance(raw_resp, str):
+            raw_resp = json.loads(raw_resp)
+        if not isinstance(raw_resp, dict):
+            continue
+        try:
+            cached = AdvisorChatResponse.model_validate(raw_resp)
+        except Exception:
+            continue
+        src_lbl = "专家深度" if tier == "expert" else "标准参谋"
+        reused = cached.model_copy(
+            update={
+                "cloud_credits_charged": 0,
+                "cloud_cache_hit": True,
+                "cloud_actual_tier": tier,
+                "route_decision": "cache_hit",
+                "cloud_cta": None,
+                "disclosure": (
+                    f"同账期缓存复用 · 0 积分（来源：{src_lbl}）· 所有数值均由本机台账确定性核算"
+                ),
+            }
+        )
+        return reused, tier
+    return None
+
+
+def store_cloud_advisor_cache(
+    session: Session,
+    *,
+    tenant_id: str,
+    user_id: str,
+    auth_method: str,
+    data_scope_hash: str,
+    waiver_flag: bool,
+    signal_hash: str,
+    actual_tier: str,
+    cloud_content_epoch: str,
+    data_import_epoch: str,
+    response_obj: AdvisorChatResponse,
+) -> bool:
+    """仅写 standard / expert 缓存（严禁写 economy 容灾结果！）；失效时间取本地自然日 23:59:59。"""
+    if actual_tier not in ("standard", "expert"):
+        return False
+    tier_lit: Literal["standard", "expert"] = "expert" if actual_tier == "expert" else "standard"
+    ckey = compute_cloud_cache_key(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        auth_method=auth_method,
+        data_scope_hash=data_scope_hash,
+        waiver_flag=waiver_flag,
+        signal_hash=signal_hash,
+        actual_tier=tier_lit,
+        cloud_content_epoch=cloud_content_epoch,
+    )
+    exp_dt = _local_day_end_utc()
+    payload_str = json.dumps(response_obj.model_dump(mode="json"), ensure_ascii=False)
+    session.execute(
+        text(
+            "INSERT INTO sys_cloud_advisor_cache("
+            "cache_key, tenant_id, user_id, auth_method, data_scope_hash, waiver_flag, "
+            "signal_hash, actual_tier, cloud_content_epoch, render_schema_ver, "
+            "data_import_epoch, response_json, expires_at"
+            ") VALUES(:k, :tid, :uid, :am, :dsh, :wf, :sh, :tier, :cce, :rsv, "
+            ":die, CAST(:rj AS jsonb), :exp) "
+            "ON CONFLICT(cache_key) DO UPDATE SET "
+            "  data_import_epoch = EXCLUDED.data_import_epoch, "
+            "  response_json = EXCLUDED.response_json, "
+            "  expires_at = EXCLUDED.expires_at, "
+            "  created_at = now()"
+        ),
+        {
+            "k": ckey,
+            "tid": tenant_id,
+            "uid": user_id,
+            "am": auth_method,
+            "dsh": data_scope_hash,
+            "wf": bool(waiver_flag),
+            "sh": signal_hash,
+            "tier": tier_lit,
+            "cce": cloud_content_epoch,
+            "rsv": CACHE_RENDER_SCHEMA_VER,
+            "die": data_import_epoch,
+            "rj": payload_str,
+            "exp": exp_dt,
+        },
+    )
+    return True
+
+
+def invalidate_cloud_advisor_cache(
+    session: Session,
+    *,
+    tenant_id: str,
+    user_id: str | None = None,
+) -> int:
+    """授权撤回 / 改角色 / 停用用户 / 隐私授权变更时同事务清缓存（受限 SECURITY DEFINER）。"""
+    val = session.execute(
+        text("SELECT public.fn_invalidate_advisor_cache(CAST(:tid AS text), CAST(:uid AS text))"),
+        {"tid": tenant_id, "uid": user_id},
+    ).scalar_one_or_none()
+    return int(val or 0)
+
+
+# ==============================================================================
 # 五、6 条件硬门禁 + 遗留敏感意图本地拦截 + 封闭枚举信号包构造
 # ==============================================================================
+
+
+def resolve_live_tariffs(wallet: dict[str, Any] | None) -> dict[str, int]:
+    """从北京服务端返回的钱包费率解析可按阶段热调节的单价（缺省时安全回退默认单价）。"""
+    std = _DEFAULT_TARIFF_STANDARD
+    exp = _DEFAULT_TARIFF_EXPERT
+    if isinstance(wallet, dict):
+        raw_t = wallet.get("tariff")
+        if isinstance(raw_t, dict):
+            raw_std = raw_t.get("standard")
+            raw_exp = raw_t.get("expert")
+            if isinstance(raw_std, int) and not isinstance(raw_std, bool) and raw_std > 0:
+                std = raw_std
+            if isinstance(raw_exp, int) and not isinstance(raw_exp, bool) and raw_exp > 0:
+                exp = raw_exp
+    return {"standard": std, "expert": exp}
+
+
+def resolve_live_billing_policy(
+    wallet: dict[str, Any] | None, cfg: CloudAdvisorConfigRow | None = None
+) -> dict[str, Any]:
+    """解析完整动态资费、阶段封顶、版本号、内容纪元与服务端能力协商（零前端硬编码）。"""
+    base_t = (cfg.last_cloud_tariff if cfg is not None else {}) or {}
+    std = int(base_t.get("standard") or _DEFAULT_TARIFF_STANDARD)
+    exp = int(base_t.get("expert") or _DEFAULT_TARIFF_EXPERT)
+    base_eco = base_t.get("economy")
+    base_cap = base_t.get("per_user_daily_auto_standard_cap")
+    eco = int(_DEFAULT_TARIFF_ECONOMY if base_eco is None else base_eco)
+    auto_cap = int(_DEFAULT_DAILY_AUTO_STANDARD_CAP if base_cap is None else base_cap)
+    cfg_ver = max(1, int(cfg.last_cloud_config_version if cfg is not None else 1))
+    content_epoch = str(cfg.last_cloud_content_epoch if cfg is not None else "")
+    caps: dict[str, Any] = dict(cfg.last_cloud_capabilities) if cfg is not None else {}
+
+    if isinstance(wallet, dict):
+        raw_t = wallet.get("tariff")
+        if isinstance(raw_t, dict):
+            raw_std = raw_t.get("standard")
+            raw_exp = raw_t.get("expert")
+            raw_eco = raw_t.get("economy")
+            raw_cap = raw_t.get("per_user_daily_auto_standard_cap")
+            if isinstance(raw_std, int) and not isinstance(raw_std, bool) and raw_std > 0:
+                std = int(raw_std)
+            if isinstance(raw_exp, int) and not isinstance(raw_exp, bool) and raw_exp > 0:
+                exp = int(raw_exp)
+            if isinstance(raw_eco, int) and not isinstance(raw_eco, bool) and raw_eco >= 0:
+                eco = int(raw_eco)
+            if isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and raw_cap >= 0:
+                auto_cap = int(raw_cap)
+        raw_pol = wallet.get("policy")
+        if isinstance(raw_pol, dict):
+            raw_pol_cap = raw_pol.get("per_user_daily_auto_standard_cap")
+            if (
+                isinstance(raw_pol_cap, int)
+                and not isinstance(raw_pol_cap, bool)
+                and raw_pol_cap >= 0
+            ):
+                auto_cap = int(raw_pol_cap)
+        raw_cv = wallet.get("config_version")
+        if isinstance(raw_cv, int) and not isinstance(raw_cv, bool) and raw_cv >= 1:
+            cfg_ver = int(raw_cv)
+        raw_ce = wallet.get("cloud_content_epoch")
+        if isinstance(raw_ce, str) and raw_ce.strip():
+            content_epoch = raw_ce.strip()
+        raw_caps = wallet.get("capabilities")
+        if isinstance(raw_caps, dict):
+            caps = dict(raw_caps)
+
+    return {
+        "standard": std,
+        "expert": exp,
+        "economy": eco,
+        "per_user_daily_auto_standard_cap": auto_cap,
+        "config_version": cfg_ver,
+        "cloud_content_epoch": content_epoch or f"v0:c{cfg_ver}",
+        "capabilities": caps,
+    }
+
+
+def cache_wallet_metadata_in_memory(tenant_id: str, wallet: dict[str, Any] | None) -> None:
+    if not isinstance(wallet, dict):
+        return
+    with _WALLET_META_LOCK:
+        _WALLET_META_CACHE[tenant_id] = (time.monotonic(), dict(wallet))
+
+
+def get_cached_wallet_metadata(
+    tenant_id: str, *, max_age_seconds: float = 30.0
+) -> dict[str, Any] | None:
+    with _WALLET_META_LOCK:
+        entry = _WALLET_META_CACHE.get(tenant_id)
+        if entry is None:
+            return None
+        ts, data = entry
+        if (time.monotonic() - ts) > max_age_seconds:
+            return None
+        return dict(data)
+
+
+def sync_cloud_wallet_metadata(
+    session: Session,
+    *,
+    tenant_id: str,
+    wallet: dict[str, Any] | None,
+) -> None:
+    """将服务端最新价目表/版本号/内容纪元持久化至本地配置表（仅老板/管理员写事务生效，失败静默忽略）。"""
+    if not isinstance(wallet, dict):
+        return
+    cache_wallet_metadata_in_memory(tenant_id, wallet)
+    pol = resolve_live_billing_policy(wallet)
+    tariff_json = json.dumps(
+        {
+            "standard": pol["standard"],
+            "expert": pol["expert"],
+            "economy": pol["economy"],
+            "per_user_daily_auto_standard_cap": pol["per_user_daily_auto_standard_cap"],
+        },
+        ensure_ascii=False,
+    )
+    caps_json = json.dumps(pol["capabilities"], ensure_ascii=False)
+    with contextlib.suppress(Exception):
+        session.execute(
+            text(
+                "UPDATE sys_cloud_advisor_config "
+                "SET last_cloud_config_version = :cv, "
+                "    last_cloud_content_epoch = :ce, "
+                "    last_cloud_tariff_json = CAST(:tj AS jsonb), "
+                "    last_cloud_capabilities_json = CAST(:cj AS jsonb) "
+                "WHERE tenant_id = :tid"
+            ),
+            {
+                "tid": tenant_id,
+                "cv": int(pol["config_version"]),
+                "ce": str(pol["cloud_content_epoch"]),
+                "tj": tariff_json,
+                "cj": caps_json,
+            },
+        )
 
 
 def evaluate_cloud_advisor_eligibility(
@@ -810,6 +1840,8 @@ def evaluate_cloud_advisor_eligibility(
     mode: Literal["standard", "expert"],
     daily_used: int,
     intent: str,
+    tariff_standard: int | None = None,
+    tariff_expert: int | None = None,
 ) -> tuple[bool, str, str]:
     """6 条件云端门禁 + _LOCAL_ONLY_INTENTS 预检。返回 (allowed, reason_code, user_message)。"""
     if viewer.is_demo:
@@ -843,7 +1875,17 @@ def evaluate_cloud_advisor_eligibility(
             "该问题涉及毛利/成本/效期或核心底线指标，按默认隐私规则仅在本机台账直查（0 外发）；"
             "如需云端专家结合脱敏趋势给建议，请由老板在设置中显式开启敏感信号脱敏外发授权。",
         )
-    need_credits = _DEFAULT_TARIFF_EXPERT if mode == "expert" else _DEFAULT_TARIFF_STANDARD
+    eff_std = (
+        tariff_standard
+        if isinstance(tariff_standard, int) and tariff_standard > 0
+        else _DEFAULT_TARIFF_STANDARD
+    )
+    eff_exp = (
+        tariff_expert
+        if isinstance(tariff_expert, int) and tariff_expert > 0
+        else _DEFAULT_TARIFF_EXPERT
+    )
+    need_credits = eff_exp if mode == "expert" else eff_std
     if (
         cfg.per_user_daily_credit_cap > 0
         and (daily_used + need_credits) > cfg.per_user_daily_credit_cap
@@ -860,9 +1902,7 @@ def evaluate_cloud_advisor_eligibility(
 def _infer_direction_and_band(text_val: str) -> tuple[str, str]:
     s = str(text_val or "")
     # 1) 优先解析带显式正负号的变化幅度（如 -12.5%、-1.8pct），避免把无符号绝对比率误判为上涨
-    m_signed = re.search(
-        r"([+-]\d+(?:\.\d+)?)\s*(%|pct|pp|个点|百分点)", s, flags=re.IGNORECASE
-    )
+    m_signed = re.search(r"([+-]\d+(?:\.\d+)?)\s*(%|pct|pp|个点|百分点)", s, flags=re.IGNORECASE)
     if m_signed:
         num = float(m_signed.group(1))
         unit = m_signed.group(2).lower()
@@ -946,14 +1986,25 @@ def _metric_label_to_code(label: str) -> str:
     return "revenue_mom"
 
 
+def _opaque_owner_user_id(tenant_id: str, user_id: str) -> str:
+    """将公司内部 user_id 单向哈希为不含 PII 的租户内用户标识，用于云端跨用户隔离。"""
+    digest = hashlib.sha256(f"{tenant_id}\x1f{user_id}".encode("utf-8")).hexdigest()[:24]
+    return f"u_{digest}"
+
+
 def build_cloud_signal_bundle(
     *,
     local_draft: AdvisorChatResponse,
     viewer_role: str,
     mode: Literal["standard", "expert"],
     req_id: str | None = None,
+    protocol_version: str = "1",
+    expected_config_version: int | None = None,
+    owner_user_id: str = "",
+    trigger_source: str = "",
+    client_js_build: str = "",
 ) -> tuple[dict[str, Any], X25519PrivateKey, dict[str, str], dict[str, str]]:
-    """将本机确定性草稿压榨为封闭枚举 ZhuokeCloudSignalPacket v1（零金额、零真名、零自由文本）。"""
+    """将本机确定性草稿压榨为封闭枚举 ZhuokeCloudSignalPacket v1/v2（零金额、零真名）。"""
     x_priv = X25519PrivateKey.generate()
     x_pub_b64 = base64.b64encode(x_priv.public_key().public_bytes_raw()).decode("ascii")
     topics, goal = _INTENT_TO_TOPICS.get(
@@ -1018,9 +2069,11 @@ def build_cloud_signal_bundle(
     else:
         posture = "stable"
 
+    proto = "2" if str(protocol_version) == "2" else "1"
     packet: dict[str, Any] = {
-        "schema_version": "1",
-        "req_id": req_id or f"zkreq_{secrets.token_hex(12)}",
+        "schema_version": proto,
+        # 至少 128 位密码学随机数 req_id（防跨用户碰撞）
+        "req_id": req_id or f"zkreq_{secrets.token_hex(16)}",
         "mode": mode,
         "client_x25519_pubkey_b64": x_pub_b64,
         "caller_role_bucket": role_bucket,
@@ -1031,6 +2084,14 @@ def build_cloud_signal_bundle(
         "industry_profile": "fmcg_comprehensive",
         "signal_facts": signal_facts,
     }
+    if proto == "2":
+        packet["expected_config_version"] = max(1, int(expected_config_version or 1))
+        if owner_user_id:
+            packet["owner_user_id"] = owner_user_id
+        packet["trigger_source"] = trigger_source or "user_confirmed"
+        packet["client_app_version"] = str(_APP_VERSION)
+        # 严格透传前端 JS 填写的 client_js_build，本地后端绝不代填
+        packet["client_js_build"] = str(client_js_build or "").strip()
 
     # 外发前硬校验：序列化报文绝不含任何敏感财务词或货币符号
     wire_str = json.dumps(packet, ensure_ascii=False)
@@ -1208,7 +2269,9 @@ def fetch_cloud_wallet(
         try:
             r = client.get(f"{norm_base}{path}", headers=hdrs)
             if r.status_code == 200:
-                return dict(r.json())
+                data = dict(r.json())
+                cache_wallet_metadata_in_memory(cfg.tenant_id, data)
+                return data
         finally:
             if owned:
                 client.close()
@@ -1273,12 +2336,29 @@ def submit_cloud_advisor_job(
     mode: Literal["standard", "expert"],
     config_dir: Path | None = None,
     http_client: httpx.Client | None = None,
+    req_id: str | None = None,
+    protocol_version: str = "1",
+    expected_config_version: int | None = None,
+    trigger_source: str = "",
+    client_js_build: str = "",
+    data_scope_hash: str = "",
+    signal_hash: str = "",
+    cloud_content_epoch: str = "",
+    data_import_epoch: str = "",
+    reserved_auto_standard_credits: int = 0,
 ) -> dict[str, Any]:
-    """构造封闭信号包 → 提交云端异步推理任务 → 落用户绑定 job_token 与内存 X25519 解密上下文。"""
+    """构造封闭信号包（v1/v2）→ 提交云端异步任务 → 落用户绑定 job_token 与 0600 X25519 解密私钥。"""
+    opaque_uid = _opaque_owner_user_id(viewer.tenant_id, viewer.user_id)
     packet, x_priv, local_fact_map, local_entity_map = build_cloud_signal_bundle(
         local_draft=local_draft,
         viewer_role=viewer.role,
         mode=mode,
+        req_id=req_id,
+        protocol_version=protocol_version,
+        expected_config_version=expected_config_version,
+        owner_user_id=opaque_uid,
+        trigger_source=trigger_source,
+        client_js_build=client_js_build,
     )
     raw = json.dumps(packet, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     path = "/v1/ext/zhuoke/advisor-chat/jobs"
@@ -1312,24 +2392,77 @@ def submit_cloud_advisor_job(
         if owned:
             client.close()
 
+    detail: dict[str, Any] = {}
+    if r.headers.get("content-type", "").startswith("application/json"):
+        with contextlib.suppress(Exception):
+            parsed = r.json()
+            if isinstance(parsed, dict):
+                detail = parsed
+    err_code = str(detail.get("code") or "")
+    err_extra = detail.get("extra") if isinstance(detail.get("extra"), dict) else {}
+
     if r.status_code == 402:
-        detail = (
-            r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
-        )
         raise CloudAdvisorError(
             "credits_exhausted",
             "专家智囊团积分已用完，您可以输入充值码继续使用，或免费切换接入自己的大模型。",
             402,
-            detail if isinstance(detail, dict) else {},
+            detail,
+        )
+    if r.status_code == 409:
+        if err_code == "tariff_changed":
+            raise CloudAdvisorError(
+                "tariff_changed",
+                str(detail.get("message") or "云端积分单价已更新，请按最新价目确认后重试"),
+                409,
+                err_extra or detail,
+            )
+        if err_code == "client_assets_stale":
+            raise CloudAdvisorError(
+                "client_assets_stale",
+                str(detail.get("message") or "检测到旧版页面缓存，请刷新页面后重试（本次 0 扣分）"),
+                409,
+                err_extra or detail,
+            )
+        raise CloudAdvisorError(
+            err_code or "cloud_conflict",
+            str(detail.get("message") or "请求冲突，请重新发起"),
+            409,
+            err_extra or detail,
         )
     if r.status_code == 429:
-        raise CloudAdvisorError("cloud_busy", "云端专家通道繁忙或已达限频上限，请稍后再试", 429)
+        if err_code == "team_expert_busy":
+            raise CloudAdvisorError(
+                "team_expert_busy",
+                "公司当前已有同事在使用专家深度诊断，可改用日常参谋或先看本机免费数字",
+                429,
+                {},
+            )
+        if err_code == "expert_job_in_progress":
+            raise CloudAdvisorError(
+                "expert_job_in_progress",
+                "你有一笔专家深度诊断正在进行中，请等待该笔完成",
+                429,
+                err_extra,
+            )
+        if err_code == "user_fault_circuit_open":
+            raise CloudAdvisorError(
+                "user_fault_circuit_open",
+                "今日异常免扣已达安全上限，已为您直出本机免费账本数字",
+                429,
+                err_extra,
+            )
+        raise CloudAdvisorError(
+            err_code or "cloud_busy",
+            str(detail.get("message") or "云端专家通道繁忙或已达限频上限，请稍后再试"),
+            429,
+            err_extra,
+        )
     if r.status_code not in (200, 202):
         raise CloudAdvisorError(
             "cloud_submit_failed", f"云端推理任务提交失败（HTTP {r.status_code}）", 502
         )
 
-    resp_data = r.json()
+    resp_data = detail or r.json()
     cloud_job_id = str(resp_data.get("job_id") or "").strip()
     if not cloud_job_id:
         raise CloudAdvisorError("cloud_submit_invalid", "云端未返回有效任务编号", 502)
@@ -1341,8 +2474,9 @@ def submit_cloud_advisor_job(
     session.execute(
         text(
             "INSERT INTO sys_cloud_advisor_jobs("
-            "job_token_hash, tenant_id, owner_user_id, cloud_job_id, mode, status, expires_at"
-            ") VALUES(:h, :tid, :uid, :cjid, :mode, 'running', :exp)"
+            "job_token_hash, tenant_id, owner_user_id, cloud_job_id, mode, status, "
+            "trigger_source, expires_at"
+            ") VALUES(:h, :tid, :uid, :cjid, :mode, 'running', :trig, :exp)"
         ),
         {
             "h": tok_hash,
@@ -1350,30 +2484,91 @@ def submit_cloud_advisor_job(
             "uid": viewer.user_id,
             "cjid": cloud_job_id,
             "mode": mode,
+            "trig": str(trigger_source or "")[:32],
             "exp": exp_dt,
         },
     )
-    _JOB_CACHE.put(
-        _LocalJobContext(
-            tenant_id=viewer.tenant_id,
-            owner_user_id=viewer.user_id,
-            job_token_hash=tok_hash,
-            cloud_job_id=cloud_job_id,
-            mode=mode,
-            x25519_priv=x_priv,
-            packet=packet,
-            local_fact_map=local_fact_map,
-            local_entity_map=local_entity_map,
-            local_draft=local_draft,
-            viewer_role=viewer.role,
-            expires_at_epoch=exp_dt.timestamp(),
-        )
+    local_ctx = _LocalJobContext(
+        tenant_id=viewer.tenant_id,
+        owner_user_id=viewer.user_id,
+        job_token_hash=tok_hash,
+        cloud_job_id=cloud_job_id,
+        mode=mode,
+        x25519_priv=x_priv,
+        packet=packet,
+        local_fact_map=local_fact_map,
+        local_entity_map=local_entity_map,
+        local_draft=local_draft,
+        viewer_role=viewer.role,
+        expires_at_epoch=exp_dt.timestamp(),
+        principal_id=cfg.principal_id,
+        auth_method=viewer.auth_method,
+        data_scope_hash=data_scope_hash,
+        waiver_flag=bool(cfg.cloud_sensitive_signal_waiver),
+        signal_hash=signal_hash,
+        cloud_content_epoch=cloud_content_epoch,
+        data_import_epoch=data_import_epoch,
+        trigger_source=trigger_source,
+        reserved_auto_standard_credits=reserved_auto_standard_credits,
+        config_dir=config_dir,
     )
+    try:
+        _save_ephemeral_x25519_key(viewer.tenant_id, tok_hash, x_priv, config_dir=config_dir)
+        _save_ephemeral_job_context(local_ctx, config_dir=config_dir)
+    except Exception:
+        logger.warning(
+            "持久化一次性 X25519 私钥失败（不影响内存态轮询，但重启后无法恢复）", exc_info=True
+        )
+    _JOB_CACHE.put(local_ctx)
     return {
         "job_token": job_token,
+        "cloud_job_id": cloud_job_id,
         "status": str(resp_data.get("status") or "running"),
+        "effective_mode": str(resp_data.get("effective_mode") or mode),
         "poll_after_ms": int(resp_data.get("poll_after_ms") or 1500),
     }
+
+
+def ack_cloud_advisor_job(
+    cfg: CloudAdvisorConfigRow,
+    *,
+    cloud_job_id: str,
+    config_dir: Path | None = None,
+    http_client: httpx.Client | None = None,
+) -> bool:
+    """第 ③ 步：本地解密复检并完成明文持久化后向云端发 ACK，触发云端立即物理删除密文。"""
+    if not (cfg.cloud_enabled and cfg.cloud_base_url and cfg.instance_id and cloud_job_id):
+        return False
+    path = f"/v1/ext/zhuoke/advisor-chat/jobs/{cloud_job_id}/ack"
+    raw = b"{}"
+    hdrs = _signed_headers(
+        cfg.tenant_id,
+        instance_id=cfg.instance_id,
+        method="POST",
+        path=path,
+        raw_body=raw,
+        config_dir=config_dir,
+    )
+    try:
+        client, norm_base, _, owned = _make_pinned_client(
+            cfg.cloud_base_url,
+            timeout=6.0,
+            allowed_hosts=get_allowed_cloud_hosts(),
+            http_client=http_client,
+        )
+        try:
+            r = client.post(
+                f"{norm_base}{path}",
+                content=raw,
+                headers={**hdrs, "Content-Type": "application/json"},
+            )
+            return r.status_code == 200
+        finally:
+            if owned:
+                client.close()
+    except Exception:
+        logger.warning("发送云端结果收妥确认 ACK 失败（不影响已落库明文） job=%s", cloud_job_id)
+        return False
 
 
 def _decrypt_and_assemble_reply(
@@ -1383,20 +2578,52 @@ def _decrypt_and_assemble_reply(
     credits_charged: int,
     balance_credits: int,
 ) -> AdvisorChatResponse:
-    """X25519 解密 → 本地纵深复检 → 确定性占位符回填 → 岗位敏感词与输出校验器把关。"""
+    """X25519 解密（支持 AAD v1/v2 强绑定）→ 本地纵深复检 → 确定性占位符回填 → 岗位与输出校验。"""
     server_pub = X25519PublicKey.from_public_bytes(
         base64.b64decode(
             str(envelope["ephemeral_server_pubkey_b64"]).encode("ascii"), validate=True
         )
     )
     shared = ctx.x25519_priv.exchange(server_pub)
+    if hmac.compare_digest(shared, b"\x00" * 32):
+        raise CloudAdvisorError("invalid_x25519_shared", "云端临时公钥非法", 502)
     aes_key = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=HKDF_INFO).derive(shared)
     nonce = base64.b64decode(str(envelope["nonce_b64"]).encode("ascii"), validate=True)
     ct = base64.b64decode(str(envelope["ciphertext_b64"]).encode("ascii"), validate=True)
-    aad = f"zhuoke-v1:{ctx.cloud_job_id}".encode("utf-8")
+    aad_ver = "v2" if str(envelope.get("aad_version") or "v1") == "v2" else "v1"
+    if str(ctx.packet.get("schema_version") or "1") == "2" and aad_ver != "v2":
+        raise CloudAdvisorError("aad_downgrade_rejected", "v2 协议拒绝降级为 v1 AAD 解密", 502)
+    if aad_ver == "v2":
+        env_tier = str(envelope.get("actual_tier") or ctx.mode)
+        try:
+            raw_sc = (
+                credits_charged
+                if envelope.get("settled_credits") is None
+                else envelope["settled_credits"]
+            )
+            env_credits = int(raw_sc)
+        except (TypeError, ValueError) as exc:
+            raise CloudAdvisorError(
+                "invalid_envelope_credits", "云端信封积分字段异常", 502
+            ) from exc
+        aad = f"zhuoke-v2:{ctx.cloud_job_id}:{ctx.principal_id}:{env_tier}:{env_credits}".encode(
+            "utf-8"
+        )
+    else:
+        aad = f"zhuoke-v1:{ctx.cloud_job_id}".encode("utf-8")
     clear = json.loads(AESGCM(aes_key).decrypt(nonce, ct, aad).decode("utf-8"))
     if not isinstance(clear, dict) or not isinstance(clear.get("reply"), dict):
         raise CloudAdvisorError("decrypt_schema_invalid", "云端回包结构异常", 502)
+
+    # 前端展示档位与实扣分严格取自经 AAD 认证的明文载荷
+    auth_actual_tier = str(clear.get("actual_tier") or clear.get("mode_executed") or ctx.mode)
+    auth_credits_charged = (
+        int(clear["settled_credits"])
+        if isinstance(clear.get("settled_credits"), int)
+        and not isinstance(clear.get("settled_credits"), bool)
+        else int(credits_charged)
+    )
+    auth_trigger_source = str(clear.get("trigger_source") or ctx.trigger_source or "")
 
     reply_obj = clear["reply"]
     method_consts = clear.get("signed_method_constants") or {}
@@ -1437,8 +2664,10 @@ def _decrypt_and_assemble_reply(
         )
         return ctx.local_draft.model_copy(
             update={
-                "cloud_credits_charged": credits_charged,
+                "cloud_credits_charged": auth_credits_charged,
                 "cloud_balance_credits": balance_credits,
+                "cloud_actual_tier": auth_actual_tier,
+                "cloud_trigger_source": auth_trigger_source,
                 "disclosure": (
                     ctx.local_draft.disclosure + " · 云端复检未通过，已自动回退本机确定性结论"
                 ).strip(" ·"),
@@ -1512,19 +2741,22 @@ def _decrypt_and_assemble_reply(
             )
         )
 
-    mode_exec = str(clear.get("mode_executed") or ctx.mode)
     model_tier = str(clear.get("model_tier") or "")
     degraded = str(clear.get("degraded_mode") or "")
-    mode_lbl = "深度诊断" if mode_exec == "expert" else "日常分析"
+    tier_lbl = (
+        "深度诊断"
+        if auth_actual_tier == "expert"
+        else ("经济容灾" if auth_actual_tier == "economy" else "日常参谋")
+    )
     disc_parts = [
         (
-            f"新经销云端专家智囊团（{mode_lbl}）· "
-            f"本次消耗 {credits_charged} 积分 · 剩余 {balance_credits} 积分"
+            f"新经销云端专家智囊团（{tier_lbl}）· "
+            f"本次实扣 {auth_credits_charged} 积分 · 剩余 {balance_credits} 积分"
         ),
         "所有业务数值均由本机账本确定性回填，脱敏过程零原单外传",
     ]
     if degraded:
-        disc_parts.append("提示：已自动按日常分析费率扣分")
+        disc_parts.append("提示：已自动按更低费率档位结算")
 
     assembled = ctx.local_draft.model_copy(
         update={
@@ -1533,10 +2765,13 @@ def _decrypt_and_assemble_reply(
             "bullets": merged_bullets[:10],
             "judgment_context": kb_items[:8],
             "disclosure": " · ".join(disc_parts),
-            "cloud_credits_charged": credits_charged,
+            "cloud_credits_charged": auth_credits_charged,
             "cloud_balance_credits": balance_credits,
             "cloud_model_tier": model_tier,
             "cloud_citations": cites if isinstance(cites, dict) else {},
+            "cloud_actual_tier": auth_actual_tier,
+            "cloud_trigger_source": auth_trigger_source,
+            "cloud_cache_hit": False,
         }
     )
 
@@ -1552,11 +2787,32 @@ def _decrypt_and_assemble_reply(
         logger.warning("云端组装响应未通过岗位/输出复检，自动回退本地确定性草稿")
         return ctx.local_draft.model_copy(
             update={
-                "cloud_credits_charged": credits_charged,
+                "cloud_credits_charged": auth_credits_charged,
                 "cloud_balance_credits": balance_credits,
+                "cloud_actual_tier": auth_actual_tier,
+                "cloud_trigger_source": auth_trigger_source,
             }
         )
     return assembled
+
+
+def finalize_cloud_advisor_job_delivery(
+    cfg: CloudAdvisorConfigRow,
+    *,
+    tenant_id: str,
+    owner_user_id: str,
+    tok_hash: str,
+    cloud_job_id: str,
+    config_dir: Path | None = None,
+    http_client: httpx.Client | None = None,
+) -> bool:
+    """事务提交后的第 ③ 步（发 ACK）与第 ④ 步（擦除临时私钥与恢复上下文）。"""
+    acked = ack_cloud_advisor_job(
+        cfg, cloud_job_id=cloud_job_id, config_dir=config_dir, http_client=http_client
+    )
+    _erase_ephemeral_x25519_key(tenant_id, tok_hash, config_dir=config_dir)
+    _JOB_CACHE.remove(tenant_id, owner_user_id, tok_hash)
+    return acked
 
 
 def poll_cloud_advisor_job(
@@ -1567,8 +2823,11 @@ def poll_cloud_advisor_job(
     job_token: str,
     config_dir: Path | None = None,
     http_client: httpx.Client | None = None,
+    defer_post_commit_ack: bool = False,
 ) -> dict[str, Any]:
-    """按用户绑定 job_token 轮询云端加密任务结果；跨用户/不存在一律 404。"""
+    """按用户绑定 job_token 轮询云端加密任务结果；
+    严格顺序：①解密复检→②明文落库+缓存→③发ACK→④擦除私钥。
+    """
     tok = str(job_token or "").strip()
     if len(tok) < 16 or len(tok) > 128:
         raise CloudAdvisorError("job_not_found", "任务不存在", 404)
@@ -1577,7 +2836,8 @@ def poll_cloud_advisor_job(
     row = (
         session.execute(
             text(
-                "SELECT cloud_job_id, mode, status, expires_at FROM sys_cloud_advisor_jobs "
+                "SELECT cloud_job_id, mode, status, actual_tier, settled_credits, "
+                "result_payload_json, expires_at FROM sys_cloud_advisor_jobs "
                 "WHERE job_token_hash = :h AND tenant_id = :tid AND owner_user_id = :uid LIMIT 1"
             ),
             {"h": tok_hash, "tid": viewer.tenant_id, "uid": viewer.user_id},
@@ -1588,11 +2848,30 @@ def poll_cloud_advisor_job(
     if row is None:
         raise CloudAdvisorError("job_not_found", "任务不存在", 404)
 
+    # 已完成并本地持久化的任务直接幂等返回（即使云端密文已被 ACK 清理或私钥已擦除！）
+    if str(row["status"]) == "ready" and row["result_payload_json"] is not None:
+        stored = row["result_payload_json"]
+        if isinstance(stored, str):
+            stored = json.loads(stored)
+        return {
+            "status": "ready",
+            "credits_charged": int(row["settled_credits"] or 0),
+            "actual_tier": str(row["actual_tier"] or row["mode"]),
+            "balance_credits": int((stored or {}).get("cloud_balance_credits") or 0),
+            "response": stored,
+        }
+
     ctx = _JOB_CACHE.get(viewer.tenant_id, viewer.user_id, tok_hash)
+    if ctx is None:
+        ctx = _load_ephemeral_job_context(
+            viewer.tenant_id, viewer.user_id, tok_hash, config_dir=config_dir
+        )
+        if ctx is not None:
+            _JOB_CACHE.put(ctx)
     if ctx is None:
         return {
             "status": "expired",
-            "message": "本地会话密钥已过 300 秒交付窗口或服务已重启，请重新发起提问",
+            "message": "本地会话密钥已过期或任务超过 24 小时交付期，请重新发起提问",
         }
 
     cloud_job_id = str(row["cloud_job_id"])
@@ -1628,7 +2907,17 @@ def poll_cloud_advisor_job(
             text("UPDATE sys_cloud_advisor_jobs SET status = 'expired' WHERE job_token_hash = :h"),
             {"h": tok_hash},
         )
-        return {"status": "expired", "message": "云端分析结果已过 300 秒交付期，请重新发起提问"}
+        if ctx.reserved_auto_standard_credits > 0:
+            refund_local_auto_standard_cap(
+                session,
+                tenant_id=viewer.tenant_id,
+                user_id=viewer.user_id,
+                credits_delta=ctx.reserved_auto_standard_credits,
+            )
+            ctx.reserved_auto_standard_credits = 0
+        _erase_ephemeral_x25519_key(viewer.tenant_id, tok_hash, config_dir=config_dir)
+        _JOB_CACHE.remove(viewer.tenant_id, viewer.user_id, tok_hash)
+        return {"status": "expired", "message": "云端分析结果已过 24 小时交付期，请重新发起提问"}
     if r.status_code != 200:
         raise CloudAdvisorError("cloud_poll_failed", f"轮询任务失败（HTTP {r.status_code}）", 502)
 
@@ -1641,6 +2930,16 @@ def poll_cloud_advisor_job(
             text("UPDATE sys_cloud_advisor_jobs SET status = 'failed' WHERE job_token_hash = :h"),
             {"h": tok_hash},
         )
+        if ctx.reserved_auto_standard_credits > 0:
+            refund_local_auto_standard_cap(
+                session,
+                tenant_id=viewer.tenant_id,
+                user_id=viewer.user_id,
+                credits_delta=ctx.reserved_auto_standard_credits,
+            )
+            ctx.reserved_auto_standard_credits = 0
+        _erase_ephemeral_x25519_key(viewer.tenant_id, tok_hash, config_dir=config_dir)
+        _JOB_CACHE.remove(viewer.tenant_id, viewer.user_id, tok_hash)
         return {
             "status": "failed",
             "message": "云端深度分析未能完成（本次 0 扣分），已保留本机确定性台账结论",
@@ -1651,22 +2950,89 @@ def poll_cloud_advisor_job(
 
     credits_charged = int(body.get("credits_charged") or 0)
     balance_credits = int(body.get("balance_credits") or 0)
+    # 步骤 ①：解密并完成本地纵深复检
     assembled = _decrypt_and_assemble_reply(
         ctx=ctx,
         envelope=body["envelope"],
         credits_charged=credits_charged,
         balance_credits=balance_credits,
     )
+    eff_charged = int(assembled.cloud_credits_charged or 0)
+    eff_tier = str(assembled.cloud_actual_tier or body.get("actual_tier") or ctx.mode)
+
+    # 步骤 ②：明文持久化至 sys_cloud_advisor_jobs + 写入 9 维本地缓存（严禁存 economy）
     if str(row["status"]) != "ready":
+        persisted_json = json.dumps(assembled.model_dump(mode="json"), ensure_ascii=False)
         session.execute(
-            text("UPDATE sys_cloud_advisor_jobs SET status = 'ready' WHERE job_token_hash = :h"),
+            text(
+                "UPDATE sys_cloud_advisor_jobs "
+                "SET status = 'ready', actual_tier = :tier, settled_credits = :sc, "
+                "    result_payload_json = CAST(:rp AS jsonb) "
+                "WHERE job_token_hash = :h"
+            ),
+            {"tier": eff_tier, "sc": eff_charged, "rp": persisted_json, "h": tok_hash},
+        )
+        record_user_daily_credits(session, viewer.tenant_id, viewer.user_id, eff_charged)
+        # 若自动标准档因容灾按更低分结算，退回多预占的本地自动封顶差额
+        if ctx.reserved_auto_standard_credits > eff_charged:
+            refund_local_auto_standard_cap(
+                session,
+                tenant_id=viewer.tenant_id,
+                user_id=viewer.user_id,
+                credits_delta=ctx.reserved_auto_standard_credits - eff_charged,
+            )
+            ctx.reserved_auto_standard_credits = eff_charged
+        if ctx.signal_hash and eff_tier in ("standard", "expert"):
+            with contextlib.suppress(Exception):
+                store_cloud_advisor_cache(
+                    session,
+                    tenant_id=viewer.tenant_id,
+                    user_id=viewer.user_id,
+                    auth_method=ctx.auth_method,
+                    data_scope_hash=ctx.data_scope_hash,
+                    waiver_flag=ctx.waiver_flag,
+                    signal_hash=ctx.signal_hash,
+                    actual_tier=eff_tier,
+                    cloud_content_epoch=ctx.cloud_content_epoch,
+                    data_import_epoch=ctx.data_import_epoch,
+                    response_obj=assembled,
+                )
+        session.flush()
+
+    if defer_post_commit_ack:
+        return {
+            "status": "ready",
+            "credits_charged": eff_charged,
+            "actual_tier": eff_tier,
+            "balance_credits": balance_credits,
+            "acked": False,
+            "response": assembled.model_dump(),
+            "_post_commit_ack": {
+                "tok_hash": tok_hash,
+                "cloud_job_id": cloud_job_id,
+            },
+        }
+
+    # 步骤 ③：向北京服务端发送收妥确认（ACK），服务端立即物理清理密文
+    acked = ack_cloud_advisor_job(
+        cfg, cloud_job_id=cloud_job_id, config_dir=config_dir, http_client=http_client
+    )
+    if acked:
+        session.execute(
+            text("UPDATE sys_cloud_advisor_jobs SET acked_at = now() WHERE job_token_hash = :h"),
             {"h": tok_hash},
         )
-        record_user_daily_credits(session, viewer.tenant_id, viewer.user_id, credits_charged)
+
+    # 步骤 ④：擦除本地临时 X25519 私钥（内存 + 0600 文件）
+    _erase_ephemeral_x25519_key(viewer.tenant_id, tok_hash, config_dir=config_dir)
+    _JOB_CACHE.remove(viewer.tenant_id, viewer.user_id, tok_hash)
+
     return {
         "status": "ready",
-        "credits_charged": credits_charged,
+        "credits_charged": eff_charged,
+        "actual_tier": eff_tier,
         "balance_credits": balance_credits,
+        "acked": acked,
         "response": assembled.model_dump(),
     }
 
@@ -1973,8 +3339,10 @@ def save_cloud_advisor_settings(
     cloud_sensitive_signal_waiver: bool | None = None,
     allowed_roles: list[str] | None = None,
     per_user_daily_credit_cap: int | None = None,
+    admin_auto_expert_enabled: bool | None = None,
+    admin_auto_expert_daily_cap: int | None = None,
 ) -> CloudAdvisorConfigRow:
-    """老板/管理员修改云端参谋开关、脱敏授权与角色日配额。"""
+    """老板/管理员修改云端参谋开关、脱敏授权、角色日配额与专家免确认设置（权限/授权变更同事务清缓存）。"""
     cur = load_cloud_advisor_config(session, tenant_id)
     eff_enabled = cur.cloud_enabled if cloud_enabled is None else bool(cloud_enabled)
     eff_waiver = (
@@ -1995,17 +3363,30 @@ def save_cloud_advisor_settings(
         if per_user_daily_credit_cap is None
         else max(0, min(int(per_user_daily_credit_cap), 50_000))
     )
+    eff_admin_auto = (
+        cur.admin_auto_expert_enabled
+        if admin_auto_expert_enabled is None
+        else bool(admin_auto_expert_enabled)
+    )
+    eff_admin_cap = (
+        cur.admin_auto_expert_daily_cap
+        if admin_auto_expert_daily_cap is None
+        else max(0, min(int(admin_auto_expert_daily_cap), 10_000))
+    )
     session.execute(
         text(
             "INSERT INTO sys_cloud_advisor_config("
             "tenant_id, cloud_enabled, cloud_sensitive_signal_waiver, allowed_roles_json, "
-            "per_user_daily_credit_cap, updated_by, updated_at"
-            ") VALUES(:tid, :en, :waiv, CAST(:roles AS jsonb), :cap, :actor, now()) "
+            "per_user_daily_credit_cap, admin_auto_expert_enabled, admin_auto_expert_daily_cap, "
+            "updated_by, updated_at"
+            ") VALUES(:tid, :en, :waiv, CAST(:roles AS jsonb), :cap, :aae, :aac, :actor, now()) "
             "ON CONFLICT(tenant_id) DO UPDATE SET "
             "  cloud_enabled = EXCLUDED.cloud_enabled, "
             "  cloud_sensitive_signal_waiver = EXCLUDED.cloud_sensitive_signal_waiver, "
             "  allowed_roles_json = EXCLUDED.allowed_roles_json, "
             "  per_user_daily_credit_cap = EXCLUDED.per_user_daily_credit_cap, "
+            "  admin_auto_expert_enabled = EXCLUDED.admin_auto_expert_enabled, "
+            "  admin_auto_expert_daily_cap = EXCLUDED.admin_auto_expert_daily_cap, "
             "  updated_by = EXCLUDED.updated_by, "
             "  updated_at = now()"
         ),
@@ -2015,7 +3396,18 @@ def save_cloud_advisor_settings(
             "waiv": eff_waiver,
             "roles": json.dumps(eff_roles, ensure_ascii=False),
             "cap": eff_cap,
+            "aae": eff_admin_auto,
+            "aac": eff_admin_cap,
             "actor": actor_user_id,
         },
     )
+    # 权限、开关、限额或隐私授权变更同事务清本地缓存
+    if (
+        eff_enabled != cur.cloud_enabled
+        or eff_waiver != cur.cloud_sensitive_signal_waiver
+        or set(eff_roles) != set(cur.allowed_roles)
+        or eff_cap != cur.per_user_daily_credit_cap
+        or eff_admin_auto != cur.admin_auto_expert_enabled
+    ):
+        invalidate_cloud_advisor_cache(session, tenant_id=tenant_id)
     return load_cloud_advisor_config(session, tenant_id)

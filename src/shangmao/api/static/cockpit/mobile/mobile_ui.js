@@ -13,6 +13,7 @@
 
   const TAB_ICONS = {
     overview: "overview",
+    "target-profit": "target-profit",
     weekly: "weekly",
     operations: "operations",
     products: "products",
@@ -31,6 +32,11 @@
       ["rect", { x: "14", y: "3", width: "7", height: "7", rx: "1.5" }],
       ["rect", { x: "3", y: "14", width: "7", height: "7", rx: "1.5" }],
       ["rect", { x: "14", y: "14", width: "7", height: "7", rx: "1.5" }],
+    ],
+    "target-profit": [
+      ["circle", { cx: "12", cy: "12", r: "9" }],
+      ["circle", { cx: "12", cy: "12", r: "5" }],
+      ["circle", { cx: "12", cy: "12", r: "1.5" }],
     ],
     weekly: [
       ["rect", { x: "3", y: "4", width: "18", height: "18", rx: "2" }],
@@ -151,6 +157,7 @@
 
   const BIZ_TAB_TITLES = {
     overview: "总览",
+    "target-profit": "目标与毛利",
     weekly: "周度看板",
     operations: "门店与区域",
     products: "商品动销",
@@ -163,6 +170,7 @@
   };
 
   const BIZ_TAB_DESCS = {
+    "target-profit": "品牌任务达成、前台毛利标准、厂投底线与个人进度",
     weekly: "自然周节奏、残周日均折算与下滑预警",
     efficiency: "团队与个人开单产出、开单率与单店产值",
     finance: "毛利一/毛利二瀑布桥、区域毛利与客户应收",

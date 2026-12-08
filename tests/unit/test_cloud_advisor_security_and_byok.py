@@ -188,6 +188,78 @@ def test_ssrf_defense_matrix_dns_rebinding_redirect_and_ollama_fingerprint() -> 
         )
     assert exc_reb.value.code == "dns_rebind_blocked"
 
+    # TUN Fake-IP（RFC 2544 198.18.0.0/15 与 RFC 5180 2001:2::/48）回归：
+    # 公网域名经本机 Clash/Mihomo/Surge 透明代理放行，字面量 IP 与内网/ULA 地址仍严禁
+    with pytest.raises(cloud_advisor.CloudAdvisorError) as exc_lit_fake:
+        cloud_advisor.validate_and_pin_endpoint("https://198.18.0.70/v1", zero_egress=False)
+    assert exc_lit_fake.value.code == "private_ip_blocked"
+
+    with pytest.raises(cloud_advisor.CloudAdvisorError) as exc_lit_fake6:
+        cloud_advisor.validate_and_pin_endpoint("https://[2001:2::1a]/v1", zero_egress=False)
+    assert exc_lit_fake6.value.code == "private_ip_blocked"
+
+    norm_tun, pin_tun, host_tun, port_tun, is_oll_tun = cloud_advisor.validate_and_pin_endpoint(
+        "https://advisor.example.com",
+        zero_egress=False,
+        allowed_hosts=("advisor.example.com",),
+        resolver=lambda _h, _p: [ip_address("2001:2::1a"), ip_address("198.18.0.70")],
+    )
+    assert (
+        norm_tun == "https://advisor.example.com"
+        and pin_tun == "198.18.0.70"
+        and host_tun == "advisor.example.com"
+        and port_tun == 443
+        and not is_oll_tun
+    )
+
+    # 允许本机透明代理双栈 Fake-IP（IPv4 RFC 2544 + IPv6 RFC 5180 2001:2::/48），
+    # 且严格保留 allowed_hosts 白名单与原始 SNI 域名校验
+    with pytest.raises(cloud_advisor.CloudAdvisorError) as exc_non_wl_v6:
+        cloud_advisor.validate_and_pin_endpoint(
+            "https://evil-untrusted.example.com",
+            zero_egress=False,
+            allowed_hosts=("advisor.example.com",),
+            resolver=lambda _h, _p: [ip_address("2001:2::1a")],
+        )
+    assert exc_non_wl_v6.value.code == "host_not_allowed"
+
+    captured_ext: dict[str, bytes] = {}
+
+    def _capture_sni(req: httpx.Request) -> httpx.Response:
+        sni = req.extensions.get("sni_hostname")
+        if isinstance(sni, bytes):
+            captured_ext["sni"] = sni
+        return httpx.Response(200, json={"ok": True})
+
+    tun_transport = cloud_advisor.SafePinnedHttpTransport(
+        pinned_ip="2001:2::1a",
+        original_host="advisor.example.com",
+        original_port=443,
+        inner_transport=httpx.MockTransport(_capture_sni),
+    )
+    with httpx.Client(transport=tun_transport, follow_redirects=False) as cl_tun:
+        r_tun = cl_tun.get("https://advisor.example.com/v1/ext/zhuoke/wallet")
+        assert r_tun.status_code == 200
+    assert captured_ext.get("sni") == b"advisor.example.com"
+
+    with pytest.raises(cloud_advisor.CloudAdvisorError) as exc_ula_rebind:
+        cloud_advisor.validate_and_pin_endpoint(
+            "https://advisor.example.com",
+            zero_egress=False,
+            allowed_hosts=("advisor.example.com",),
+            resolver=lambda _h, _p: [ip_address("198.18.0.70"), ip_address("fc00::1")],
+        )
+    assert exc_ula_rebind.value.code == "dns_rebind_blocked"
+
+    with pytest.raises(cloud_advisor.CloudAdvisorError) as exc_tun_rebind:
+        cloud_advisor.validate_and_pin_endpoint(
+            "https://advisor.example.com",
+            zero_egress=False,
+            allowed_hosts=("advisor.example.com",),
+            resolver=lambda _h, _p: [ip_address("198.18.0.70"), ip_address("169.254.169.254")],
+        )
+    assert exc_tun_rebind.value.code == "dns_rebind_blocked"
+
     # SMB_ZERO_EGRESS 下连本机 Ollama 也默认阻断，除非显式 allow_loopback_under_zero_egress=True
     with pytest.raises(cloud_advisor.CloudAdvisorError) as exc_ze:
         cloud_advisor.validate_and_pin_endpoint(

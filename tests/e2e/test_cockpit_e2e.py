@@ -143,9 +143,9 @@ def test_wo28c_cockpit_full_e2e_trial_flow(
     assert cr.json()["confirmed_count"] > 0
     assert "CONFIRM_LINK_RULE" in log_path.read_text(encoding="utf-8")
 
-    # 4. 遍历全部 10 个视角接口，并验证 /d 单次签名下钻 + 重签
+    # 4. 遍历全部 11 个视角接口，并验证 /d 单次签名下钻 + 重签
     boot = client.get("/api/workbench/bootstrap", headers=hdr).json()
-    assert len(boot["tabs"]) == 10
+    assert len(boot["tabs"]) == 11
     for tab in boot["tabs"]:
         resp = client.get(f"/api/workbench/{tab['id']}", headers=hdr)
         assert resp.status_code == 200, tab["id"]

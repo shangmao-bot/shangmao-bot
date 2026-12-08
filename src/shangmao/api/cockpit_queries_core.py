@@ -57,6 +57,7 @@ _SALES_READABLE_TABLES: frozenset[str] = frozenset(
         "ont_entity_dimension_bindings",
         "ont_entity_attributes",
         "ont_concept_params",
+        "tgt_rep_goals",
     }
 )
 
@@ -93,6 +94,7 @@ def load_alert_excluded_customer_keys(session: Session, tenant_id: str) -> set[s
 
 _TAB_META: tuple[tuple[str, str, Literal["L1", "L2", "L3"]], ...] = (
     ("overview", "总览", "L1"),
+    ("target-profit", "目标与毛利", "L1"),
     ("weekly", "周度看板", "L1"),
     ("operations", "运营(门店&线路)", "L1"),
     ("products", "商品(铺货&动销)", "L1"),

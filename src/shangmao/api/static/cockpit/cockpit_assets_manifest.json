@@ -1,0 +1,31 @@
+{
+  "build_hash": "6b76257123a470c0",
+  "files": {
+    "admin_users.js": "3f965c772f21793b",
+    "ai_advisor.css": "86c07e6cae70ce4e",
+    "ai_advisor.js": "735dde24f7a1d5a6",
+    "ai_workbench.js": "8c213ddbc4ff095c",
+    "api.js": "95f84089e3d42a4d",
+    "app.js": "0fea1ea522b2b132",
+    "charts.js": "7cf805341d96eb58",
+    "cockpit.css": "8e6fef7430633fa0",
+    "echarts.min.js": "b66b25aeb4df84e3",
+    "mobile/mobile.css": "c3b3a3e93381e380",
+    "mobile/mobile_app.js": "3bbcbc0934f2817f",
+    "mobile/mobile_charts.js": "0ea1ad4b6ef21ae6",
+    "mobile/mobile_modules.js": "80bd058ae7111cd1",
+    "mobile/mobile_ui.js": "d68508080c28dd14",
+    "mobile/mobile_views.js": "e95429cf22412fc4",
+    "mobile_qr.js": "432a10e3df293930",
+    "module_builder.js": "d76457c08b43262d",
+    "module_renderer.js": "6bf56db7390076c7",
+    "target_profit.css": "4697c276fc0fcab2",
+    "target_profit.js": "53aa6d97c5c79596",
+    "unified_nav.css": "a9bfa3d60999e6de",
+    "unified_nav.js": "2f68c1e1edef4bb7",
+    "updates_center.js": "b4d1909a29e7ec90",
+    "widgets.js": "99c9eaa66fdbb4a7"
+  },
+  "schema_version": "1",
+  "version": "1.7.0"
+}

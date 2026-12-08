@@ -84,7 +84,7 @@ def test_v1_brand_logo_and_dual_reader_guide_surface() -> None:
 def test_v1_rich_anonymized_demo_lights_up_all_tabs_alerts_and_waterfall(
     seed, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """校验去公司名全功能可视化演示版：10 视角全亮、5 引擎预警与 V2 毛利瀑布均生效。"""
+    """校验去公司名全功能可视化演示版：11 视角全亮、5 引擎预警与 V2 毛利瀑布均生效。"""
     monkeypatch.setenv("SMB_DEMO_MODE", "1")
     monkeypatch.setenv("SMB_LINK_SECRET", "v1-demo-contract-link-secret-0123456789")
 
@@ -99,7 +99,7 @@ def test_v1_rich_anonymized_demo_lights_up_all_tabs_alerts_and_waterfall(
         bs = client.get("/api/workbench/bootstrap?demo=1")
         assert bs.status_code == 200
         tabs = bs.json()["tabs"]
-        assert len(tabs) == 10
+        assert len(tabs) == 11
         assert all(t["status"] == "ready" for t in tabs), [(t["id"], t["status"]) for t in tabs]
 
         al = client.get("/api/workbench/alerts?demo=1")

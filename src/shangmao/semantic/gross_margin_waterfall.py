@@ -973,6 +973,118 @@ def _parse_decimal_safe(val: Any) -> Decimal | None:
     return d if d.is_finite() else None
 
 
+@dataclass(frozen=True)
+class EvaluatedLineResult:
+    """单条销售/退货行的确定性收入与成本判定结果（瀑布与目标毛利模块共用单一真源）。"""
+
+    status: str  # "valid" | "missing_cost" | "invalid"
+    invalid_kind: str | None  # null_qty_or_price | neg_both | neg_price | neg_qty | neg_cost
+    line_sales: Decimal
+    line_cost: Decimal
+    is_gift: bool
+    is_zero_cost_placeholder: bool
+    is_zero_price_missing: bool
+    excluded_abs_sales: Decimal
+
+
+def evaluate_line_revenue_and_cost(
+    *,
+    trade_qty: Any,
+    base_qty: Any,
+    trade_unit_price_cents: Any,
+    is_free_gift: Any,
+    line_cost_cents: Any,
+    prod_cost_cents: Any,
+) -> EvaluatedLineResult:
+    """经 Opus 终审的四分支逐行成本与收入判定纯函数（零 DB 依赖）。"""
+    qty = _parse_decimal_safe(trade_qty)
+    bqty = _parse_decimal_safe(base_qty)
+    price = _parse_decimal_safe(trade_unit_price_cents)
+    is_gift = bool(is_free_gift)
+    if (
+        qty is None
+        or bqty is None
+        or price is None
+        or qty < 0
+        or bqty < 0
+        or price < 0
+    ):
+        if qty is None or bqty is None or price is None:
+            ikind = "null_qty_or_price"
+        elif price < 0 and (qty < 0 or bqty < 0):
+            ikind = "neg_both"
+        elif price < 0:
+            ikind = "neg_price"
+        else:
+            ikind = "neg_qty"
+        return EvaluatedLineResult(
+            status="invalid",
+            invalid_kind=ikind,
+            line_sales=Decimal("0"),
+            line_cost=Decimal("0"),
+            is_gift=is_gift,
+            is_zero_cost_placeholder=False,
+            is_zero_price_missing=False,
+            excluded_abs_sales=Decimal("0"),
+        )
+
+    line_cost_d = _parse_decimal_safe(line_cost_cents)
+    prod_cost_d = _parse_decimal_safe(prod_cost_cents)
+    if (line_cost_d is not None and line_cost_d < 0) or (
+        prod_cost_d is not None and prod_cost_d < 0
+    ):
+        return EvaluatedLineResult(
+            status="invalid",
+            invalid_kind="neg_cost",
+            line_sales=Decimal("0"),
+            line_cost=Decimal("0"),
+            is_gift=is_gift,
+            is_zero_cost_placeholder=False,
+            is_zero_price_missing=False,
+            excluded_abs_sales=Decimal("0"),
+        )
+
+    eff_cost: Decimal | None = None
+    if line_cost_d is not None and line_cost_d > 0:
+        eff_cost = line_cost_d
+    elif prod_cost_d is not None and prod_cost_d > 0:
+        eff_cost = prod_cost_d
+    elif bqty == 0:
+        # 纯金额折让/调差行（基础物理数量为 0），无实物出库成本，COGS 确定为 0
+        eff_cost = Decimal("0")
+    elif line_cost_d is not None and line_cost_d == 0 and price == 0:
+        # 官表已显式核实 0 价且 0 成本（如 0 元包材/试用品），非缺成本行
+        eff_cost = Decimal("0")
+
+    line_sales = Decimal("0") if is_gift else (qty * price)
+    if eff_cost is None:
+        is_zero_ph = (line_cost_d is not None and line_cost_d == 0) or (
+            line_cost_d is None and prod_cost_d is not None and prod_cost_d == 0
+        )
+        is_zp_miss = (is_gift or price == 0) and (qty > 0 or bqty > 0)
+        return EvaluatedLineResult(
+            status="missing_cost",
+            invalid_kind=None,
+            line_sales=line_sales,
+            line_cost=Decimal("0"),
+            is_gift=is_gift,
+            is_zero_cost_placeholder=is_zero_ph,
+            is_zero_price_missing=is_zp_miss,
+            excluded_abs_sales=abs(line_sales),
+        )
+
+    return EvaluatedLineResult(
+        status="valid",
+        invalid_kind=None,
+        line_sales=line_sales,
+        line_cost=bqty * eff_cost,
+        is_gift=is_gift,
+        is_zero_cost_placeholder=False,
+        is_zero_price_missing=False,
+        excluded_abs_sales=Decimal("0"),
+    )
+
+
 def _load_period_buckets(
     session: Session,
     tenant_id: str,
@@ -1006,59 +1118,34 @@ def _load_period_buckets(
         nonlocal neg_price_cnt, neg_qty_cnt, neg_both_cnt, neg_cost_cnt
         nonlocal null_qty_or_price_cnt, excluded_sales
         for r in rows:
-            qty = _parse_decimal_safe(r["trade_qty"])
-            base_qty = _parse_decimal_safe(r["base_qty"])
-            price = _parse_decimal_safe(r["trade_unit_price_cents"])
-            if (
-                qty is None
-                or base_qty is None
-                or price is None
-                or qty < 0
-                or base_qty < 0
-                or price < 0
-            ):
+            ev = evaluate_line_revenue_and_cost(
+                trade_qty=r["trade_qty"],
+                base_qty=r["base_qty"],
+                trade_unit_price_cents=r["trade_unit_price_cents"],
+                is_free_gift=r["is_free_gift"],
+                line_cost_cents=r["line_cost_cents"],
+                prod_cost_cents=r["prod_cost_cents"],
+            )
+            if ev.status == "invalid":
                 invalid_cnt += 1
-                if qty is None or base_qty is None or price is None:
+                if ev.invalid_kind == "null_qty_or_price":
                     null_qty_or_price_cnt += 1
-                elif price < 0 and (qty < 0 or base_qty < 0):
+                elif ev.invalid_kind == "neg_both":
                     neg_both_cnt += 1
-                elif price < 0:
+                elif ev.invalid_kind == "neg_price":
                     neg_price_cnt += 1
-                else:
+                elif ev.invalid_kind == "neg_qty":
                     neg_qty_cnt += 1
+                elif ev.invalid_kind == "neg_cost":
+                    neg_cost_cnt += 1
                 continue
-            line_cost_d = _parse_decimal_safe(r["line_cost_cents"])
-            prod_cost_d = _parse_decimal_safe(r["prod_cost_cents"])
-            if (line_cost_d is not None and line_cost_d < 0) or (
-                prod_cost_d is not None and prod_cost_d < 0
-            ):
-                invalid_cnt += 1
-                neg_cost_cnt += 1
-                continue
-
-            eff_cost: Decimal | None = None
-            if line_cost_d is not None and line_cost_d > 0:
-                eff_cost = line_cost_d
-            elif prod_cost_d is not None and prod_cost_d > 0:
-                eff_cost = prod_cost_d
-            elif base_qty == 0:
-                # 纯金额折让/调差行（基础物理数量为 0），无实物出库成本，COGS 确定为 0
-                eff_cost = Decimal("0")
-            elif line_cost_d is not None and line_cost_d == 0 and price == 0:
-                # 官表已显式核实 0 价且 0 成本（如 0 元包材/试用品），非缺成本行
-                eff_cost = Decimal("0")
-
-            is_gift = bool(r["is_free_gift"])
-            line_sales = Decimal("0") if is_gift else (qty * price)
-            if eff_cost is None:
+            if ev.status == "missing_cost":
                 missing_cnt += 1
-                if (line_cost_d is not None and line_cost_d == 0) or (
-                    line_cost_d is None and prod_cost_d is not None and prod_cost_d == 0
-                ):
+                if ev.is_zero_cost_placeholder:
                     zero_cnt += 1
-                if (is_gift or price == 0) and (qty > 0 or base_qty > 0):
+                if ev.is_zero_price_missing:
                     zero_price_missing_cnt += 1
-                excluded_sales += abs(line_sales)
+                excluded_sales += ev.excluded_abs_sales
                 sku_str = str(r["sku"]) if r["sku"] is not None else "UNKNOWN_SKU"
                 missing_skus.add(sku_str)
                 continue
@@ -1070,9 +1157,9 @@ def _load_period_buckets(
                 attr_tags=r["attr_tags"],
                 route_name=r["route_name"],
             )
-            bucket_sales[bkey] = bucket_sales.get(bkey, Decimal("0")) + sign * line_sales
+            bucket_sales[bkey] = bucket_sales.get(bkey, Decimal("0")) + sign * ev.line_sales
             bucket_gm[bkey] = bucket_gm.get(bkey, Decimal("0")) + sign * (
-                line_sales - (base_qty * eff_cost)
+                ev.line_sales - ev.line_cost
             )
 
     _consume(list(sales_rows), Decimal("1"))

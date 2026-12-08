@@ -18,6 +18,7 @@
 
   const TAB_ICONS = {
     overview: svgIc('<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/>'),
+    "target-profit": svgIc('<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.5"/>'),
     alerts: svgIc('<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>'),
     weekly: svgIc('<rect x="3" y="4" width="18" height="17" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/>'),
     operations: svgIc('<path d="M3 9l2-5h14l2 5"/><path d="M3 9a3 3 0 0 0 6 0 3 3 0 0 0 6 0 3 3 0 0 0 6 0"/><path d="M5 12v8h14v-8"/>'),
@@ -32,6 +33,7 @@
 
   const BIZ_TAB_TITLES = {
     overview: "总览",
+    "target-profit": "目标与毛利",
     alerts: "经营预警",
     weekly: "周度",
     operations: "门店与区域",
@@ -169,7 +171,7 @@
   };
 
   const TAB_GROUPS = [
-    { label: "经营总览", ids: ["overview", "alerts", "weekly"] },
+    { label: "经营总览", ids: ["overview", "target-profit", "alerts", "weekly"] },
     { label: "业务分析", ids: ["operations", "products", "efficiency"] },
     { label: "财务与供应链", ids: ["finance", "procurement", "fulfillment", "expenses-roi"] },
     { label: "数据与底座", ids: ["data-ontology"] },
@@ -1682,6 +1684,19 @@
     const heroEyebrowTxt = `${roleCfg.name} · 已开通 ${activeTabsCnt}/${totalTabsCnt} 经营视角`;
     const heroMetaTxt = roleCfg.focusHint;
 
+    const tpBanner = showDemoFin && d.overview_target_banner ? d.overview_target_banner : null;
+    const tpBannerHtml = tpBanner
+      ? `<div class="ov-tp-banner" role="region" aria-label="目标与毛利当月摘要">
+          <div class="ov-tp-banner-meta">
+            <span class="tp-chip is-brand">${esc(tpBanner.anchor_period || "")} 目标与毛利</span>
+            <span>已定标准 <b>${esc(tpBanner.confirmed_std_brand_count || 0)}</b> 个品牌</span>
+            ${tpBanner.total_margin_gap_cents != null ? `<span>差标准毛利 <b class="${Number(tpBanner.total_margin_gap_cents) > 0 ? "tp-num-neg" : "tp-num-pos"}">${esc(C.fmtWan(tpBanner.total_margin_gap_cents))}</b></span>` : ""}
+            ${Number(tpBanner.rebate_hold_brand_count || 0) > 0 ? `<span>靠厂投兜底 <b>${esc(tpBanner.rebate_hold_brand_count)}</b> 个</span>` : ""}
+          </div>
+          <button type="button" class="tp-btn" data-goto="target-profit">查看目标与毛利 →</button>
+        </div>`
+      : "";
+
     return `
       <section class="hero-brief" aria-label="AI 经营晨报">
         <div class="hero-left">
@@ -1705,6 +1720,7 @@
       </section>
 
       <div class="grid ${kpiGridClass(kpiCards.length)}">${kpiCards.join("")}</div>
+      ${tpBannerHtml}
 
       <section class="grid g-battle" aria-label="早会预警与今日行动闭环">
         <div id="ov-alert-radar-slot" class="battle-panel" aria-label="经营预警雷达（统一入口 · 数据自动推导）">
@@ -4165,6 +4181,21 @@
         mountAlertRadarPage(radarData);
         return;
       }
+      if (tab === "target-profit" && global.SMBTargetProfit) {
+        const tpQuery = global.SMBTargetProfit.buildRequestParams(state.filters, demoRoleParams({}));
+        const tpEnv = await API.get("/api/workbench/target-profit", tpQuery);
+        if (seq !== tabRequestSeq || state.activeTab !== tab) return;
+        state.lastTabPayload = { tab, env: tpEnv };
+        renderDisclosure(tpEnv.disclosure);
+        global.SMBTargetProfit.render(main, tpEnv, {
+          reload: () => loadActiveTab(),
+          goTab,
+          isDemo: isDemoContext(),
+          role: (state.boot && state.boot.role) || "boss",
+          queryParams: demoRoleParams(state.filters),
+        });
+        return;
+      }
       const env = await API.get(`/api/workbench/${tab}`, state.filters);
       if (seq !== tabRequestSeq || state.activeTab !== tab) return;
       state.lastTabPayload = { tab, env };
@@ -4328,11 +4359,14 @@
           goTab("overview");
           return;
         }
+        if (global.SMBTargetProfit && typeof global.SMBTargetProfit.resetTransientState === "function") {
+          global.SMBTargetProfit.resetTransientState();
+        }
         if (state.activeTab === "overview" && state.lastTabPayload && state.lastTabPayload.tab === "overview") {
           if (C && typeof C.disposeAll === "function") C.disposeAll();
           $("ck-main").innerHTML = renderOverview(state.lastTabPayload.env);
           mountOverviewCharts(state.lastTabPayload.env);
-        } else if (state.activeTab === "alerts") {
+        } else if (state.activeTab === "alerts" || state.activeTab === "target-profit") {
           loadActiveTab();
         }
       });

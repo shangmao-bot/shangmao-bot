@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+from datetime import date
 from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from shangmao.api.cockpit_auth import COST_VISIBLE_ROLES, STAFF_ROLE_SET, ViewerContext
+from shangmao.api.cockpit_auth import (
+    COST_VISIBLE_ROLES,
+    FINANCE_ROLES,
+    STAFF_ROLE_SET,
+    ViewerContext,
+)
 from shangmao.api.cockpit_queries_core import (
     _STORE_LATEST_ROUTE_CTE,
     CockpitFilters,
@@ -45,6 +51,8 @@ from shangmao.ontology.concepts import (
     store_lifecycle,
 )
 from shangmao.ontology.primitives import run_primitive
+from shangmao.targets.models import classify_target_period, month_bounds_for_date
+from shangmao.targets.service import query_overview_target_banner
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Tab 1: Overview (总览)
@@ -1170,24 +1178,39 @@ def query_overview(
             "ar_balance_cents": kpi.get("ar_balance_cents"),
         }
 
+    overview_target_banner: dict[str, int | str | None] | None = None
+    if viewer.role in FINANCE_ROLES:
+        as_of_d = date.fromisoformat(filters.as_of_date)
+        m_start, m_end = month_bounds_for_date(as_of_d)
+        banner_period = classify_target_period(
+            period_start=m_start.isoformat(),
+            period_end=m_end.isoformat(),
+            as_of_date=filters.as_of_date,
+        )
+        overview_target_banner = query_overview_target_banner(session, viewer, banner_period)
+
+    payload_data: dict[str, Any] = {
+        "verdict": verdict,
+        "kpi": kpi,
+        "distribution_summary": dist_sku.summary,
+        "lifecycle_summary": lc.summary,
+        "stock_summary": stock_summary,
+        "fulfillment_summary": fulfillment_summary,
+        "fee_summary": fee_summary,
+        "modules": modules,
+        "route_distribution": route_dist,
+        "distribution_mode": dist_mode,
+        "effective_dim_key": eff_dim,
+        "alerts": alerts,
+    }
+    if overview_target_banner is not None:
+        payload_data["overview_target_banner"] = overview_target_banner
+
     return TabEnvelope(
         tab="overview",
         meta=_meta(viewer, filters),
         availability=AvailabilityBlock(status="ready"),
-        data={
-            "verdict": verdict,
-            "kpi": kpi,
-            "distribution_summary": dist_sku.summary,
-            "lifecycle_summary": lc.summary,
-            "stock_summary": stock_summary,
-            "fulfillment_summary": fulfillment_summary,
-            "fee_summary": fee_summary,
-            "modules": modules,
-            "route_distribution": route_dist,
-            "distribution_mode": dist_mode,
-            "effective_dim_key": eff_dim,
-            "alerts": alerts,
-        },
+        data=payload_data,
         disclosure=_disclosure_out(disc, viewer),
     )
 

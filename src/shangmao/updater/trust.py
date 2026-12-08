@@ -31,6 +31,8 @@ from cryptography.hazmat.primitives.serialization import (
 OFFICIAL_DEFAULT_KEY_ID = "official-v21-2026"
 OFFICIAL_TRUSTED_PUBKEYS: dict[str, str] = {
     OFFICIAL_DEFAULT_KEY_ID: "XCIPhLRmKVq0mF0OXZkzgzA7OQ0PK99V/fIQVbv3H2k=",
+    # 新经销云端专家智囊团渠道清单验签公钥（仅公开验签公钥，私钥离线保管）
+    "xjx-ext-bundle-2026": "uKqYfVdRgXeYOM5JfmAxVXs5ryNIXG804Wrb2DZWWmg=",
 }
 
 

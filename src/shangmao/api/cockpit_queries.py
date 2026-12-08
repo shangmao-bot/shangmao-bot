@@ -105,6 +105,7 @@ from shangmao.ontology.concepts import (
 from shangmao.ontology.inspect import inspect_ontology
 from shangmao.ontology.lint import lint_ontology
 from shangmao.ontology.scenarios import list_enabled_scenarios
+from shangmao.targets.service import probe_target_profit_tab_status
 
 __all__ = [
     "_SALES_READABLE_TABLES",
@@ -223,6 +224,8 @@ def query_bootstrap(session: Session, viewer: ViewerContext) -> BootstrapRespons
 
         if tab_id == "overview":
             status = "ready" if l1_ok else ("partial" if partial_scope_ok else "locked")
+        elif tab_id == "target-profit":
+            status = probe_target_profit_tab_status(session, viewer)
         elif tab_id in ("weekly", "operations", "products"):
             status = "ready" if l1_ok else "locked"
             if tab_id == "operations" and silent_cnt > 0:

@@ -98,8 +98,7 @@ def is_mobile_user_agent(user_agent: str) -> bool:
     if "ipad" in ua or "tablet" in ua:
         return False
     return any(
-        tok in ua
-        for tok in ("iphone", "ipod", "android", "mobile", "harmonyos", "windows phone")
+        tok in ua for tok in ("iphone", "ipod", "android", "mobile", "harmonyos", "windows phone")
     )
 
 
@@ -420,9 +419,7 @@ def build_auth_router(
     ) -> JSONResponse:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         can_manage = (
-            viewer.role in BOSS_ADMIN_ROLES
-            and not viewer.is_demo
-            and not viewer.read_only_token
+            viewer.role in BOSS_ADMIN_ROLES and not viewer.is_demo and not viewer.read_only_token
         )
         return JSONResponse(
             content={
@@ -589,6 +586,21 @@ def build_auth_router(
                     update_sales_rep=update_rep,
                     is_active=body.is_active,
                 )
+                if body.role is not None or body.is_active is not None:
+                    from shangmao.api import cloud_advisor as _cloud_advisor
+
+                    # 同时清理 username 与 sales_rep_id（覆盖所有可能的 effective_rls_user_id）
+                    _cloud_advisor.invalidate_cloud_advisor_cache(
+                        s,
+                        tenant_id=viewer.tenant_id,
+                        user_id=acct.username,
+                    )
+                    if acct.sales_rep_id and acct.sales_rep_id != acct.username:
+                        _cloud_advisor.invalidate_cloud_advisor_cache(
+                            s,
+                            tenant_id=viewer.tenant_id,
+                            user_id=acct.sales_rep_id,
+                        )
         except AuthError as exc:
             raise _auth_error_response(exc) from None
 
@@ -866,8 +878,8 @@ def build_auth_router(
                 "svg": render_qr_svg(p_login, aria_label="外网 HTTPS 手机扫码"),
             }
 
-        effective_port = bound_port or request.url.port or (
-            443 if request.url.scheme == "https" else 80
+        effective_port = (
+            bound_port or request.url.port or (443 if request.url.scheme == "https" else 80)
         )
         return JSONResponse(
             content={
@@ -1053,8 +1065,8 @@ def build_auth_router(
         cfg = load_remote_access_config(config_dir)
         port_suffix = _request_port_suffix(request)
         lan_ips = detect_lan_ipv4_addresses()
-        effective_port = bound_port or request.url.port or (
-            443 if request.url.scheme == "https" else 80
+        effective_port = (
+            bound_port or request.url.port or (443 if request.url.scheme == "https" else 80)
         )
         return JSONResponse(
             content={
@@ -1162,9 +1174,7 @@ def build_auth_router(
         credentials: LocalCredentials,
         demo: int = 0,
     ) -> JSONResponse:
-        viewer = _require_session_user_for_tokens(
-            request, credentials, demo=demo, is_write=False
-        )
+        viewer = _require_session_user_for_tokens(request, credentials, demo=demo, is_write=False)
         assert viewer.user_pk is not None
         tokens = list_api_tokens(tenant_id=viewer.tenant_id, user_pk=viewer.user_pk)
         remote_cfg = load_remote_access_config(config_dir)
@@ -1193,9 +1203,7 @@ def build_auth_router(
         credentials: LocalCredentials,
         demo: int = 0,
     ) -> JSONResponse:
-        viewer = _require_session_user_for_tokens(
-            request, credentials, demo=demo, is_write=True
-        )
+        viewer = _require_session_user_for_tokens(request, credentials, demo=demo, is_write=True)
         assert viewer.user_pk is not None
         actor = viewer.username or viewer.user_id
         token_id, raw_token, prefix = create_personal_api_token(
@@ -1253,9 +1261,7 @@ def build_auth_router(
         credentials: LocalCredentials,
         demo: int = 0,
     ) -> JSONResponse:
-        viewer = _require_session_user_for_tokens(
-            request, credentials, demo=demo, is_write=True
-        )
+        viewer = _require_session_user_for_tokens(request, credentials, demo=demo, is_write=True)
         assert viewer.user_pk is not None
         cnt = revoke_api_token(
             tenant_id=viewer.tenant_id,

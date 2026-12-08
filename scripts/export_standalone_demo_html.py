@@ -801,6 +801,7 @@ def export_standalone_demo_html(output_path: Path) -> dict[str, Any]:
         "/api/auth/me",
         "/api/workbench/bootstrap",
         "/api/workbench/overview",
+        "/api/workbench/target-profit",
         "/api/workbench/alerts",
         "/api/workbench/weekly",
         "/api/workbench/operations",
@@ -818,6 +819,7 @@ def export_standalone_demo_html(output_path: Path) -> dict[str, Any]:
 
     period_aware_endpoints = [
         "/api/workbench/overview",
+        "/api/workbench/target-profit",
         "/api/workbench/alerts",
         "/api/workbench/weekly",
         "/api/workbench/operations",
@@ -977,6 +979,7 @@ def export_standalone_demo_html(output_path: Path) -> dict[str, Any]:
     favicon_data_uri = _svg_data_uri("logo-favicon.svg")
 
     css_cockpit = (STATIC_COCKPIT / "cockpit.css").read_text(encoding="utf-8")
+    css_target_profit = (STATIC_COCKPIT / "target_profit.css").read_text(encoding="utf-8")
     css_advisor = (STATIC_COCKPIT / "ai_advisor.css").read_text(encoding="utf-8")
     css_nav = (STATIC_COCKPIT / "unified_nav.css").read_text(encoding="utf-8")
     js_echarts = _esc_script_tag((STATIC_COCKPIT / "echarts.min.js").read_text(encoding="utf-8"))
@@ -986,6 +989,7 @@ def export_standalone_demo_html(output_path: Path) -> dict[str, Any]:
         "widgets.js",
         "module_renderer.js",
         "ai_advisor.js",
+        "target_profit.js",
         "app.js",
         "unified_nav.js",
     ]
@@ -1026,7 +1030,7 @@ def export_standalone_demo_html(output_path: Path) -> dict[str, Any]:
         '  <meta name="viewport" content="width=device-width,initial-scale=1">\n'
         "  <title>啄客AI · 经营驾驶舱（离线全功能演示版）</title>\n"
         f'  <link rel="icon" type="image/svg+xml" href="{favicon_data_uri}">\n'
-        f"  <style>\n{css_cockpit}\n{css_advisor}\n{css_nav}\n  </style>\n"
+        f"  <style>\n{css_cockpit}\n{css_target_profit}\n{css_advisor}\n{css_nav}\n  </style>\n"
         "</head>\n"
         "<body>\n"
         f"{body_html}\n"

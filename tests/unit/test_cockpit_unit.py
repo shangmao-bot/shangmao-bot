@@ -86,7 +86,15 @@ def test_cockpit_static_assets_utf8_and_zero_external_cdn() -> None:
         / "static"
         / "cockpit"
     )
-    expected = {"index.html", "cockpit.css", "charts.js", "api.js", "app.js"}
+    expected = {
+        "index.html",
+        "cockpit.css",
+        "target_profit.css",
+        "charts.js",
+        "api.js",
+        "target_profit.js",
+        "app.js",
+    }
     actual = {p.name for p in cockpit_dir.iterdir() if p.is_file()}
     assert expected <= actual
 

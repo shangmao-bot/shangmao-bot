@@ -176,8 +176,18 @@ def create_app(
     verifier = WeComAppAdapter()
     outbox = im  # 依赖注入：测试用内存适配器，生产接真实企微
 
+    class _RevalidatingStaticFiles(StaticFiles):
+        """驾驶舱 JS/CSS 强制附带 Cache-Control: no-cache，保留 ETag 协商防升级后旧缓存滞留。"""
+
+        async def get_response(self, path: str, scope: Any) -> Response:
+            resp = await super().get_response(path, scope)
+            norm_path = path.replace("\\", "/").lstrip("/").lower()
+            if norm_path.startswith("cockpit/") and norm_path.endswith((".js", ".css")):
+                resp.headers.setdefault("Cache-Control", "no-cache")
+            return resp
+
     static = Path(__file__).parent / "static"
-    app.mount("/static", StaticFiles(directory=static), name="static")
+    app.mount("/static", _RevalidatingStaticFiles(directory=static), name="static")
     app.include_router(
         build_auth_router(
             local_identity=local_identity,

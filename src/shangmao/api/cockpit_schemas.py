@@ -282,6 +282,14 @@ class AdvisorChatRequest(BaseModel):
     role_lens: Literal["boss", "finance", "sales", "ops", "scm"] | None = None
     allow_llm_polish: bool = True
     advisor_channel: Literal["auto", "local", "cloud_standard", "cloud_expert", "byok"] = "auto"
+    # v1.7.0 智能分流与防伪造确认凭证（前端仅允许传空/user_confirmed/auto_standard_rule）
+    prev_intent: str | None = Field(default=None, max_length=40)
+    prev_turn_ts: int | None = Field(default=None, ge=0)
+    trigger_source: Literal["", "user_confirmed", "auto_standard_rule"] = ""
+    confirm_token: str | None = Field(default=None, max_length=512)
+    confirm_message_id: str | None = Field(default=None, max_length=64)
+    chosen_tier: Literal["standard", "expert"] | None = None
+    expected_config_version: int | None = Field(default=None, ge=1)
 
 
 class AdvisorChatResponse(BaseModel):
@@ -322,6 +330,10 @@ class AdvisorChatResponse(BaseModel):
     cloud_model_tier: str = ""
     cloud_citations: dict[str, Any] = Field(default_factory=dict)
     cloud_cta: dict[str, Any] | None = None
+    cloud_cache_hit: bool = False
+    cloud_actual_tier: str = ""
+    cloud_trigger_source: str = ""
+    route_decision: str = ""
 
 
 class CloudAdvisorActivateRequest(BaseModel):
@@ -346,6 +358,8 @@ class CloudAdvisorSettingsRequest(BaseModel):
     cloud_sensitive_signal_waiver: bool | None = None
     allowed_roles: list[Literal["boss", "admin", "finance", "ops", "scm"]] | None = None
     per_user_daily_credit_cap: int | None = Field(default=None, ge=0, le=50_000)
+    admin_auto_expert_enabled: bool | None = None
+    admin_auto_expert_daily_cap: int | None = Field(default=None, ge=0, le=10_000)
 
 
 class CloudAdvisorByokRequest(BaseModel):

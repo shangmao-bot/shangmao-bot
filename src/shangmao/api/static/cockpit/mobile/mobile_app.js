@@ -10,6 +10,7 @@
 
   const PRIMARY_NAV_IDS = new Set(["overview", "operations", "products", "modules", "more"]);
   const MORE_SUBVIEWS = new Set([
+    "target-profit",
     "weekly",
     "efficiency",
     "finance",
@@ -541,6 +542,7 @@
       else if (view === "procurement" && v.renderProcurement) v.renderProcurement(main, env, ctx);
       else if (view === "fulfillment" && v.renderFulfillment) v.renderFulfillment(main, env, ctx);
       else if (view === "expenses-roi" && v.renderExpensesRoi) v.renderExpensesRoi(main, env, ctx);
+      else if (view === "target-profit") renderMobileTargetProfitFallback(main, env);
       else if (view === "data-ontology" && v.renderDataOntology) v.renderDataOntology(main, env, ctx);
       else main.replaceChildren(UI().el("div", "m-empty", `视角 ${view} 暂未就绪`));
     } catch (err) {
@@ -550,6 +552,47 @@
       box.appendChild(UI().el("p", "", err && err.message ? err.message : String(err)));
       main.replaceChildren(box);
     }
+  }
+
+  function renderMobileTargetProfitFallback(main, env) {
+    const ui = UI();
+    const wrap = ui.el("div", "m-stack");
+    const d = (env && env.data) || {};
+    if (!env || !env.availability || env.availability.status === "locked") {
+      wrap.appendChild(ui.el("div", "m-empty", (env && env.availability && env.availability.unlock_hint) || "请先导入销售明细与商品主档"));
+      main.replaceChildren(wrap);
+      return;
+    }
+    const hd = ui.el("div", "m-card");
+    hd.appendChild(ui.el("div", "m-card-title", `目标与毛利（${d.anchor_period || "当前账期"}）`));
+    if (d.view_mode === "sales_self" || d.view_mode === "sales_preview") {
+      (d.goals || []).forEach((g) => {
+        const c = ui.el("div", "m-card");
+        c.appendChild(ui.el("div", "m-card-title", `${g.brand_display || g.brand_key} · 完成 ${g.completion_pct != null ? `${g.completion_pct}%` : "未设目标"}`));
+        c.appendChild(ui.el("div", "m-sub", `净销 ${ui.fmtYuan(g.actual_net_sales_cents)} / 目标 ${ui.fmtYuan(g.net_sales_target_cents)} · 开单 ${g.actual_dist_stores} 家`));
+        wrap.appendChild(c);
+      });
+      const gaps = d.gap_stores || [];
+      if (gaps.length) {
+        const gc = ui.el("div", "m-card");
+        gc.appendChild(ui.el("div", "m-card-title", `待补铺货门店（${gaps.length} 家）`));
+        gaps.slice(0, 8).forEach((s) => {
+          gc.appendChild(ui.el("div", "m-sub", `${s.customer_name}：缺 ${s.missing_a_count} 品（${(s.missing_a_names || []).join("、")}）`));
+        });
+        wrap.appendChild(gc);
+      }
+    } else {
+      hd.appendChild(ui.el("div", "m-sub", `当前跟进 ${(d.brands || []).length} 个品牌；桌面端支持完整品牌抽屉、厂投试算与老板拍板。`));
+      wrap.appendChild(hd);
+      (d.brands || []).slice(0, 12).forEach((b) => {
+        const bc = ui.el("div", "m-card");
+        bc.appendChild(ui.el("div", "m-card-title", `${b.brand_display} · ${b.completion_pct != null ? `${b.completion_pct}%` : "未设目标"}`));
+        const info = b.risk_label || b.non_finance_risk_label || "";
+        bc.appendChild(ui.el("div", "m-sub", `${b.category_label} · ${info}`));
+        wrap.appendChild(bc);
+      });
+    }
+    main.replaceChildren(wrap);
   }
 
   function applyTheme(theme, reloadCharts) {

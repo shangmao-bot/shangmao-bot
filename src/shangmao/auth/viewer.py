@@ -19,9 +19,10 @@ SCM_COST_ROLES: frozenset[str] = frozenset({"boss", "finance", "scm", "admin"})
 STAFF_ROLE_SET: frozenset[str] = frozenset(STAFF_ROLES)
 ALL_ROLES: frozenset[str] = STAFF_ROLE_SET | {"sales"}
 
-# 10 个驾驶舱视角与允许岗位矩阵
+# 11 个驾驶舱视角与允许岗位矩阵
 TAB_ROLES: dict[str, frozenset[str]] = {
     "overview": ALL_ROLES,
+    "target-profit": ALL_ROLES,
     "weekly": ALL_ROLES,
     "operations": ALL_ROLES,
     "products": ALL_ROLES,

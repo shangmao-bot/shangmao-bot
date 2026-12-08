@@ -230,7 +230,7 @@ def test_wo28a_role_rls_penetration_and_metrics_consistency(
     assert boss_client.get("/cockpit", headers=bh).status_code == 200
 
     boot = boss_client.get("/api/workbench/bootstrap", headers=bh).json()
-    assert len(boot["tabs"]) == 10
+    assert len(boot["tabs"]) == 11
     assert boot["coverage_summary"] is not None
 
     ov = boss_client.get("/api/workbench/overview", headers=bh).json()
@@ -279,6 +279,7 @@ def test_wo28a_role_rls_penetration_and_metrics_consistency(
     assert s_boot["coverage_summary"] is None
     assert {x["id"] for x in s_boot["tabs"]} == {
         "overview",
+        "target-profit",
         "weekly",
         "operations",
         "products",
