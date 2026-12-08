@@ -174,12 +174,19 @@ def record_diagnosis_snapshot_db(
         "ar_balance_cents",
         "latest_ar_balance_cents",
         "current_sales_cents",
+        "period_payment_cents",
+        "period_return_cents",
         "period_payments_cents",
         "period_returns_cents",
     ):
         val = report.extra_verifier_facts.get(k)
         if val is not None:
-            baseline_metrics[k] = str(val) if isinstance(val, Decimal) else val
+            norm_k = (
+                "period_payment_cents"
+                if k == "period_payments_cents"
+                else ("period_return_cents" if k == "period_returns_cents" else k)
+            )
+            baseline_metrics[norm_k] = str(val) if isinstance(val, Decimal) else val
 
     session.execute(
         text(
@@ -1193,22 +1200,10 @@ def run_flywheel_learning_cycle_db(
         if not valid_pairs:
             continue
 
-        min_out = min(od for _sp, _fb, od in valid_pairs)
-        fb_cutoff = min_out - timedelta(days=1)
-        eligible_pairs = [
-            (sp, fb, od)
-            for sp, fb, od in valid_pairs
-            if sp.as_of_date <= fb_cutoff < od
-        ]
-        if not eligible_pairs:
-            fb_cutoff = max(sp.as_of_date for sp, _fb, _od in valid_pairs)
-            eligible_pairs = [
-                (sp, fb, od)
-                for sp, fb, od in valid_pairs
-                if sp.as_of_date <= fb_cutoff < od
-            ]
-        if not eligible_pairs:
-            continue
+        # 因果滚动时间切分（Walk-Forward）：全部满足 observation_date < outcome_date 的样本均参与，
+        # 仅允许引用早于当条 observation_date 的历史改判经验（严防跨样本/未来信息泄露）
+        fb_cutoff = max(sp.as_of_date for sp, _fb, _od in valid_pairs)
+        eligible_pairs = list(valid_pairs)
 
         eligible_fbs = [fb for _sp, fb, _od in eligible_pairs]
         # 严格因果前向验证（Walk-Forward）：仅使用严格早于观测日且非同快照的改判经验，杜绝自泄露
@@ -1278,6 +1273,7 @@ def run_flywheel_learning_cycle_db(
             cutoff_date=fb_cutoff,
             min_samples=min_feedback_samples,
             data_authenticity=sk_snaps[0].data_authenticity,
+            rolling_walk_forward=True,
         )
         bt_run_id = f"BT-FB-{sid[:18]}-{fb_cutoff.isoformat()}-{active_pol.version}"
         _persist_backtest_run(

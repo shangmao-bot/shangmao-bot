@@ -131,8 +131,8 @@ class TestCase08CrossBatchAllocation:
 
 class TestCase09MissingCost:
     def test_gp1_excludes_missing_cost_line(self, seed):
-        _import(seed, dict(G.CASE_09_MISSING_COST_DEGRADE["tables"]),
-                "aud-09")
+        case09_tables = {**deepcopy(G.CASE_09_MISSING_COST_DEGRADE["tables"]), "returns": []}
+        _import(seed, case09_tables, "aud-09")
         with seed.session() as s:
             assert metrics.net_sales_cents(s, seed.tenant_id,
                                            "2026-11-01", "2026-12-01") == 200_00
@@ -160,6 +160,7 @@ class TestCaseBackfillAndFreeze:
             "sales_order_lines": [{"doc_no": "S-9", "sku": "A", "trade_unit": "箱",
                                    "trade_qty": "5", "trade_unit_price": "100.00",
                                    "base_unit": "瓶", "base_qty": "60"}],
+            "returns": [],
         }
         _import(seed, tables, "aud-bf-1")
         # 回补：单价 100 -> 120

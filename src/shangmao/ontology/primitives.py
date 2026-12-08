@@ -320,40 +320,110 @@ def run_primitive(
                         SELECT COALESCE(o.delivery_store_id, o.billing_customer_id) AS store_id,
                                o.business_date AS bdate,
                                l.product_id,
-                               (CASE WHEN l.unit_cost_cents IS NULL THEN 0
-                                     ELSE (CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
-                                          * (l.trade_qty * l.trade_unit_price_cents
-                                             - l.base_qty * l.unit_cost_cents) END) AS gp1,
-                               (CASE WHEN l.unit_cost_cents IS NULL THEN 0
-                                     ELSE (CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
-                                          * l.trade_qty * l.trade_unit_price_cents END) AS cov_rev,
-                               (CASE WHEN l.unit_cost_cents IS NULL THEN 1 ELSE 0 END) AS miss_cnt,
-                               (CASE WHEN l.unit_cost_cents IS NULL THEN
-                                     (CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
-                                     * l.trade_qty * l.trade_unit_price_cents
-                                     ELSE 0 END) AS miss_rev
+                               CASE WHEN COALESCE(NULLIF(l.unit_cost_cents, 0),
+                                                  NULLIF(mp.unit_cost_cents, 0)) > 0
+                                    THEN (CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
+                                         * ((CASE WHEN COALESCE(l.is_free_gift, FALSE) THEN 0
+                                                  ELSE l.trade_qty * l.trade_unit_price_cents END)
+                                            - l.base_qty * COALESCE(NULLIF(l.unit_cost_cents, 0),
+                                                                    NULLIF(mp.unit_cost_cents, 0)))
+                                    ELSE 0 END AS gp1,
+                               CASE WHEN COALESCE(NULLIF(l.unit_cost_cents, 0),
+                                                  NULLIF(mp.unit_cost_cents, 0)) > 0
+                                    THEN (CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
+                                         * (CASE WHEN COALESCE(l.is_free_gift, FALSE) THEN 0
+                                                 ELSE l.trade_qty * l.trade_unit_price_cents END)
+                                    ELSE 0 END AS cov_rev,
+                               CASE WHEN COALESCE(NULLIF(l.unit_cost_cents, 0),
+                                                  NULLIF(mp.unit_cost_cents, 0)) > 0
+                                    THEN 0 ELSE 1 END AS miss_cnt,
+                               CASE WHEN COALESCE(NULLIF(l.unit_cost_cents, 0),
+                                                  NULLIF(mp.unit_cost_cents, 0)) > 0
+                                    THEN 0
+                                    ELSE (CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
+                                         * (CASE WHEN COALESCE(l.is_free_gift, FALSE) THEN 0
+                                                 ELSE l.trade_qty * l.trade_unit_price_cents END)
+                                    END AS miss_rev
                         FROM std_sales_orders o
                         JOIN std_sales_order_lines l ON l.order_id = o.order_id
-                        WHERE o.tenant_id = :t AND NOT l.is_free_gift
+                        LEFT JOIN std_products mp
+                          ON mp.product_id = l.product_id AND mp.tenant_id = o.tenant_id
+                        WHERE o.tenant_id = :t
                           AND o.order_status <> 'pending_confirmation'
                           AND (CAST(:ps AS date) IS NULL OR o.business_date >= CAST(:ps AS date))
                           AND (CAST(:pe AS date) IS NULL OR o.business_date < CAST(:pe AS date))
+                        UNION ALL
+                        SELECT r.customer_id AS store_id,
+                               r.business_date AS bdate,
+                               rl.product_id,
+                               CASE WHEN COALESCE(NULLIF(sol.unit_cost_cents, 0),
+                                                  NULLIF(mp.unit_cost_cents, 0)) > 0
+                                    THEN (CASE WHEN r.is_reversal THEN 1 ELSE -1 END)
+                                         * ((CASE WHEN COALESCE(rl.is_free_gift, FALSE) THEN 0
+                                                  ELSE rl.trade_qty * rl.trade_unit_price_cents END)
+                                            - rl.base_qty * COALESCE(NULLIF(sol.unit_cost_cents, 0),
+                                                                     NULLIF(mp.unit_cost_cents, 0)))
+                                    ELSE 0 END AS gp1,
+                               CASE WHEN COALESCE(NULLIF(sol.unit_cost_cents, 0),
+                                                  NULLIF(mp.unit_cost_cents, 0)) > 0
+                                    THEN (CASE WHEN r.is_reversal THEN 1 ELSE -1 END)
+                                         * (CASE WHEN COALESCE(rl.is_free_gift, FALSE) THEN 0
+                                                 ELSE rl.trade_qty * rl.trade_unit_price_cents END)
+                                    ELSE 0 END AS cov_rev,
+                               CASE WHEN COALESCE(NULLIF(sol.unit_cost_cents, 0),
+                                                  NULLIF(mp.unit_cost_cents, 0)) > 0
+                                    THEN 0 ELSE 1 END AS miss_cnt,
+                               CASE WHEN COALESCE(NULLIF(sol.unit_cost_cents, 0),
+                                                  NULLIF(mp.unit_cost_cents, 0)) > 0
+                                    THEN 0
+                                    ELSE (CASE WHEN r.is_reversal THEN 1 ELSE -1 END)
+                                         * (CASE WHEN COALESCE(rl.is_free_gift, FALSE) THEN 0
+                                                 ELSE rl.trade_qty * rl.trade_unit_price_cents END)
+                                    END AS miss_rev
+                        FROM std_returns r
+                        JOIN std_return_lines rl ON rl.return_id = r.return_id
+                        LEFT JOIN std_sales_order_lines sol
+                          ON sol.line_id = rl.source_line_id AND sol.tenant_id = r.tenant_id
+                        LEFT JOIN std_products mp
+                          ON mp.product_id = rl.product_id AND mp.tenant_id = r.tenant_id
+                        WHERE r.tenant_id = :t
+                          AND r.return_status = 'confirmed'
+                          AND (CAST(:ps AS date) IS NULL OR r.business_date >= CAST(:ps AS date))
+                          AND (CAST(:pe AS date) IS NULL OR r.business_date < CAST(:pe AS date))
+                        UNION ALL
+                        SELECT r.customer_id AS store_id,
+                               r.business_date AS bdate,
+                               CAST(NULL AS BIGINT) AS product_id,
+                               0 AS gp1,
+                               0 AS cov_rev,
+                               1 AS miss_cnt,
+                               (CASE WHEN r.is_reversal THEN 1 ELSE -1 END)
+                                 * r.header_return_amount_cents AS miss_rev
+                        FROM std_returns r
+                        WHERE r.tenant_id = :t
+                          AND r.return_status = 'confirmed'
+                          AND r.header_return_amount_cents IS NOT NULL
+                          AND NOT EXISTS (
+                              SELECT 1 FROM std_return_lines rl WHERE rl.return_id = r.return_id
+                          )
+                          AND (CAST(:ps AS date) IS NULL OR r.business_date >= CAST(:ps AS date))
+                          AND (CAST(:pe AS date) IS NULL OR r.business_date < CAST(:pe AS date))
                     )
                     SELECT {sel_node} AS node_code,
                            {sel_name} AS node_name,
                            COUNT(*) AS row_count,
-                           CAST(COALESCE(SUM(f.gp1), 0) AS BIGINT) AS gp1_cents,
+                           CAST(COALESCE(ROUND(SUM(f.gp1)), 0) AS BIGINT) AS gp1_cents,
                            COALESCE(SUM(CASE WHEN f.miss_cnt = 0 THEN 1 ELSE 0 END), 0)
                              AS covered_cost_rows,
                            COALESCE(SUM(f.miss_cnt), 0) AS missing_cost_rows,
                            CAST(
-                               COALESCE(SUM(f.cov_rev), 0) AS BIGINT
+                               COALESCE(ROUND(SUM(f.cov_rev)), 0) AS BIGINT
                            ) AS covered_cost_revenue_cents,
                            CAST(
-                               COALESCE(SUM(f.miss_rev), 0) AS BIGINT
+                               COALESCE(ROUND(SUM(f.miss_rev)), 0) AS BIGINT
                            ) AS missing_cost_revenue_cents
                     FROM f
-                    JOIN std_products p ON p.product_id = f.product_id
+                    LEFT JOIN std_products p ON p.product_id = f.product_id
                     {join_sql}
                     {where_all}
                     {group_clause}
@@ -407,6 +477,32 @@ def run_primitive(
         extra["total_cost_rows"] = cov_rows_tot + miss_rows_tot
         extra["missing_cost_rows"] = miss_rows_tot
         extra["missing_cost_revenue_cents"] = miss_rev_tot
+        if ps and pe:
+            ret_cov = return_coverage_for_period(session, tenant_id, ps, pe)
+            extra["return_coverage"] = ret_cov
+            has_unalloc_hdr_ret = bool(
+                (dim_target == "product" or entity_filter)
+                and session.scalar(
+                    text(
+                        "SELECT 1 FROM std_returns r"
+                        " WHERE r.tenant_id = :t AND r.return_status = 'confirmed'"
+                        "   AND r.header_return_amount_cents IS NOT NULL"
+                        "   AND r.header_return_amount_cents <> 0"
+                        "   AND r.business_date >= CAST(:ps AS date)"
+                        "   AND r.business_date < CAST(:pe AS date)"
+                        "   AND NOT EXISTS ("
+                        "       SELECT 1 FROM std_return_lines rl WHERE rl.return_id = r.return_id"
+                        "   ) LIMIT 1"
+                    ),
+                    {"t": tenant_id, "ps": ps, "pe": pe},
+                )
+            )
+            if not ret_cov["complete"] or has_unalloc_hdr_ret:
+                if has_unalloc_hdr_ret:
+                    extra["unallocated_header_returns"] = True
+                total_val = None
+                for out_row in out_rows:
+                    out_row["value"] = None
 
     elif primitive_name == "inventory_value_cents":
         join_sql = (

@@ -26,7 +26,11 @@ class TestGrossProfitTwo:
                 s, seed.tenant_id, "2026-11", "厂家甲", "陈列费",
                 receivable_cents=5000, received_cents=3000,
                 confirmed_comp_cents=3000, advanced_cents=2000,
-                cost_offset_cents=1500, due_date="2026-11-30", owner_dept="销售部",
+                due_date="2026-11-30", owner_dept="销售部",
+            )
+            upsert_fee_entry(
+                s, seed.tenant_id, "2026-11", "厂家甲", "进货返利冲减",
+                cost_offset_cents=1500, owner_dept="财务部",
             )
             s.commit()
         with seed.session() as s:

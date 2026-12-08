@@ -1590,6 +1590,60 @@ def _resolve_visible_store_db(
     )
 
 
+def _resolve_billing_scope_ids_db(
+    session: Session, tenant_id: str, cids: list[int]
+) -> tuple[list[int], list[int], bool]:
+    """解析门店所属结算总部与同组门店口径，确保收款/应收与销售/退货在同一主体粒度对比。"""
+    if not cids:
+        return [], [], False
+    rows = (
+        session.execute(
+            text(
+                "SELECT customer_id, billing_customer_id"
+                " FROM std_customers"
+                " WHERE tenant_id = :t AND customer_id = ANY(:cids)"
+            ),
+            {"t": tenant_id, "cids": cids},
+        )
+        .mappings()
+        .all()
+    )
+    hq_ids: list[int] = []
+    for r in rows:
+        bc = r["billing_customer_id"]
+        if bc is not None:
+            bc_i = int(bc)
+            if bc_i not in cids and bc_i not in hq_ids:
+                hq_ids.append(bc_i)
+    if not hq_ids:
+        return list(cids), list(cids), False
+    hq_has_settlement = bool(
+        session.execute(
+            text(
+                "SELECT EXISTS(SELECT 1 FROM std_payments"
+                " WHERE tenant_id = :t AND customer_id = ANY(:hqs))"
+                " OR EXISTS(SELECT 1 FROM std_ar_snapshots"
+                " WHERE tenant_id = :t AND customer_id = ANY(:hqs))"
+            ),
+            {"t": tenant_id, "hqs": hq_ids},
+        ).scalar()
+    )
+    if not hq_has_settlement:
+        return list(cids), list(cids), False
+    group_rows = session.scalars(
+        text(
+            "SELECT DISTINCT customer_id FROM std_customers"
+            " WHERE tenant_id = :t"
+            "   AND (customer_id = ANY(:cids)"
+            "        OR customer_id = ANY(:hqs)"
+            "        OR billing_customer_id = ANY(:hqs))"
+        ),
+        {"t": tenant_id, "cids": cids, "hqs": hq_ids},
+    ).all()
+    group_ids = list(dict.fromkeys([*cids, *hq_ids, *(int(x) for x in group_rows)]))
+    return group_ids, group_ids, True
+
+
 def diagnose_whitespace_from_db(
     session: Session,
     tenant_id: str,
@@ -1627,25 +1681,29 @@ def diagnose_whitespace_from_db(
 
     ev_list: list[EvidenceItem] = []
 
-    # 1) 最新可售仓库存
+    # 1) 最新可售仓库存（必须在内层过滤 is_sellable=TRUE 后再按仓库取最新快照，防残次仓遮蔽主仓）
     inv_row = (
         session.execute(
             text(
                 """
-                SELECT MAX(s.snapshot_date) AS snap_date,
-                       SUM(s.available) AS avail_qty,
+                WITH latest_sellable AS (
+                    SELECT DISTINCT ON (s.warehouse_id)
+                           s.snapshot_date,
+                           s.available
+                    FROM std_inventory_snapshots s
+                    JOIN std_warehouses w
+                      ON w.warehouse_id = s.warehouse_id AND w.tenant_id = s.tenant_id
+                    WHERE s.tenant_id = :t
+                      AND s.product_id = :pid
+                      AND w.is_sellable = TRUE
+                      AND s.snapshot_date <= :d_end
+                    ORDER BY s.warehouse_id, s.snapshot_date DESC, s.snapshot_id DESC
+                )
+                SELECT MAX(snapshot_date) AS snap_date,
+                       SUM(available) AS avail_qty,
                        COUNT(*) AS cnt,
-                       COUNT(*) FILTER (WHERE s.available IS NULL) AS null_cnt
-                FROM std_inventory_snapshots s
-                JOIN std_warehouses w ON w.warehouse_id = s.warehouse_id
-                WHERE s.tenant_id = :t AND s.product_id = :pid AND w.is_sellable
-                  AND s.snapshot_date <= :d_end
-                  AND s.snapshot_date = (
-                      SELECT MAX(s2.snapshot_date) FROM std_inventory_snapshots s2
-                      WHERE s2.tenant_id = :t
-                        AND s2.product_id = :pid
-                        AND s2.snapshot_date <= :d_end
-                  )
+                       COUNT(*) FILTER (WHERE available IS NULL) AS null_cnt
+                FROM latest_sellable
                 """
             ),
             {"t": tenant_id, "pid": pid, "d_end": window_end},
@@ -1673,7 +1731,7 @@ def diagnose_whitespace_from_db(
             )
         )
 
-    # 2) 目标门店窗口内订单数与本品进货量
+    # 2) 目标门店窗口内订单数与本品进货量（严禁把已红冲/红冲冲销单计入进货次数）
     st_ord = (
         session.execute(
             text(
@@ -1682,15 +1740,19 @@ def diagnose_whitespace_from_db(
                        MAX(o.doc_no) AS sample_doc,
                        MAX(o.business_date) AS last_date,
                        COALESCE(SUM(CASE WHEN l.product_id = :pid AND NOT l.is_free_gift
-                                    THEN (
-                                        CASE WHEN o.is_reversal
-                                             THEN -l.base_qty ELSE l.base_qty END
-                                    )
-                                    ELSE 0 END), 0) AS target_qty
+                                    THEN l.base_qty ELSE 0 END), 0) AS target_qty
                 FROM std_sales_orders o
                 JOIN std_sales_order_lines l ON l.order_id = o.order_id
                 WHERE o.tenant_id = :t
                   AND o.order_status = 'confirmed'
+                  AND NOT o.is_reversal
+                  AND NOT EXISTS (
+                      SELECT 1 FROM std_sales_orders rv
+                       WHERE rv.tenant_id = o.tenant_id AND rv.is_reversal = TRUE
+                         AND rv.order_status = 'confirmed'
+                         AND rv.original_doc_id = o.order_id
+                         AND rv.business_date >= :d_start AND rv.business_date < :d_end
+                  )
                   AND COALESCE(o.delivery_store_id, o.billing_customer_id) = ANY(:cids)
                   AND o.business_date >= :d_start AND o.business_date < :d_end
                 """
@@ -1738,6 +1800,13 @@ def diagnose_whitespace_from_db(
                 WHERE o.tenant_id = :t
                   AND o.order_status = 'confirmed'
                   AND NOT o.is_reversal
+                  AND NOT EXISTS (
+                      SELECT 1 FROM std_sales_orders rv
+                       WHERE rv.tenant_id = o.tenant_id AND rv.is_reversal = TRUE
+                         AND rv.order_status = 'confirmed'
+                         AND rv.original_doc_id = o.order_id
+                         AND rv.business_date >= :d_start AND rv.business_date < :d_end
+                  )
                   AND v.customer_role = 'terminal'
                   AND o.business_date >= :d_start AND o.business_date < :d_end
                 """
@@ -2046,6 +2115,10 @@ def diagnose_credit_stuffing_from_db(
         session, tenant_id, store_canonical_key
     )
     ev_list: list[EvidenceItem] = []
+    sales_scope_ids, pay_scope_ids, uses_hq_settlement = _resolve_billing_scope_ids_db(
+        session, tenant_id, cids
+    )
+    hq_hint = "（按结算总部及关联门店合并口径）" if uses_hq_settlement else ""
 
     def _sales_sum(d0: date, d1: date) -> tuple[int, str | None, date | None]:
         row = (
@@ -2063,11 +2136,11 @@ def diagnose_credit_stuffing_from_db(
                     WHERE o.tenant_id = :t
                       AND o.order_status = 'confirmed'
                       AND NOT l.is_free_gift
-                      AND COALESCE(o.delivery_store_id, o.billing_customer_id) = ANY(:cids)
+                      AND COALESCE(o.delivery_store_id, o.billing_customer_id) = ANY(:scids)
                       AND o.business_date >= :d0 AND o.business_date < :d1
                     """
                 ),
-                {"t": tenant_id, "cids": cids, "d0": d0, "d1": d1},
+                {"t": tenant_id, "scids": sales_scope_ids, "d0": d0, "d1": d1},
             )
             .mappings()
             .one()
@@ -2087,7 +2160,7 @@ def diagnose_credit_stuffing_from_db(
                 cur_doc,
                 cur_dt,
                 f"erp://std_sales_orders/{cur_doc}",
-                f"本期销售 {_fmt_yuan(cur_cents)}",
+                f"本期销售 {_fmt_yuan(cur_cents)}{hq_hint}",
             )
         )
     if base_doc and base_dt:
@@ -2099,7 +2172,7 @@ def diagnose_credit_stuffing_from_db(
                 base_doc,
                 base_dt,
                 f"erp://std_sales_orders/{base_doc}",
-                f"基期销售 {_fmt_yuan(base_cents)}",
+                f"基期销售 {_fmt_yuan(base_cents)}{hq_hint}",
             )
         )
 
@@ -2112,11 +2185,11 @@ def diagnose_credit_stuffing_from_db(
                        MAX(doc_no) AS doc_no,
                        MAX(business_date) AS bdate
                 FROM std_payments
-                WHERE tenant_id = :t AND customer_id = ANY(:cids)
+                WHERE tenant_id = :t AND customer_id = ANY(:pcids)
                   AND business_date >= :d0 AND business_date < :d1
                 """
             ),
-            {"t": tenant_id, "cids": cids, "d0": current_start, "d1": current_end},
+            {"t": tenant_id, "pcids": pay_scope_ids, "d0": current_start, "d1": current_end},
         )
         .mappings()
         .one()
@@ -2137,7 +2210,7 @@ def diagnose_credit_stuffing_from_db(
                 str(pay_row["doc_no"]),
                 pay_row["bdate"],
                 f"erp://std_payments/{pay_row['doc_no']}",
-                f"本期收款 {_fmt_yuan(pay_cents)}",
+                f"本期收款 {_fmt_yuan(pay_cents)}{hq_hint}",
             )
         )
 
@@ -2147,13 +2220,13 @@ def diagnose_credit_stuffing_from_db(
                 """
                 SELECT snapshot_date, SUM(balance_cents) AS bal
                 FROM std_ar_snapshots
-                WHERE tenant_id = :t AND customer_id = ANY(:cids)
+                WHERE tenant_id = :t AND customer_id = ANY(:pcids)
                   AND snapshot_date <= :d1
                 GROUP BY snapshot_date
                 ORDER BY snapshot_date DESC LIMIT 1
                 """
             ),
-            {"t": tenant_id, "cids": cids, "d1": current_end},
+            {"t": tenant_id, "pcids": pay_scope_ids, "d1": current_end},
         )
         .mappings()
         .first()
@@ -2168,7 +2241,7 @@ def diagnose_credit_stuffing_from_db(
                 _safe_rec_id("AR", ck),
                 ar_row["snapshot_date"],
                 f"erp://std_ar_snapshots/{ck}",
-                f"最新应收余额 {_fmt_yuan(ar_bal)}",
+                f"最新应收余额 {_fmt_yuan(ar_bal)}{hq_hint}",
             )
         )
 
@@ -2184,12 +2257,12 @@ def diagnose_credit_stuffing_from_db(
                        MAX(r.business_date) AS bdate
                 FROM std_returns r
                 JOIN std_return_lines rl ON rl.return_id = r.return_id
-                WHERE r.tenant_id = :t AND r.customer_id = ANY(:cids)
+                WHERE r.tenant_id = :t AND r.customer_id = ANY(:scids)
                   AND r.return_status = 'confirmed'
                   AND r.business_date >= :d0 AND r.business_date < :d1
                 """
             ),
-            {"t": tenant_id, "cids": cids, "d0": current_start, "d1": current_end},
+            {"t": tenant_id, "scids": sales_scope_ids, "d0": current_start, "d1": current_end},
         )
         .mappings()
         .one()
@@ -2204,7 +2277,7 @@ def diagnose_credit_stuffing_from_db(
                 str(ret_row["doc_no"]),
                 ret_row["bdate"],
                 f"erp://std_returns/{ret_row['doc_no']}",
-                f"本期退货 {_fmt_yuan(ret_cents)}",
+                f"本期退货 {_fmt_yuan(ret_cents)}{hq_hint}",
             )
         )
 
@@ -2222,14 +2295,14 @@ def diagnose_credit_stuffing_from_db(
                 WHERE o.tenant_id = :t
                   AND o.order_status = 'confirmed'
                   AND NOT l.is_free_gift
-                  AND COALESCE(o.delivery_store_id, o.billing_customer_id) = ANY(:cids)
+                  AND COALESCE(o.delivery_store_id, o.billing_customer_id) = ANY(:scids)
                   AND o.business_date >= :d0 AND o.business_date < :d1
                 GROUP BY l.product_id
                 ORDER BY sku_amt DESC
                 LIMIT 1
                 """
             ),
-            {"t": tenant_id, "cids": cids, "d0": current_start, "d1": current_end},
+            {"t": tenant_id, "scids": sales_scope_ids, "d0": current_start, "d1": current_end},
         )
         .mappings()
         .first()

@@ -870,24 +870,28 @@ def main() -> int:
             "模板已更新。请核对实例与模板的差异；直接修改包内模板会在升级时被覆盖。",
             file=sys.stderr,
         )
-    if args.command == "ontology":
-        return _run_ontology_cmd(args, folder, parser)
-    if args.command == "connectors":
-        return _run_connectors_cmd(args, folder, parser)
-    if args.command == "v2":
-        return _run_v2_cmd(args, folder, parser)
-    if args.command in {"mapping", "import"}:
-        return _run_mapping_or_import_cmd(args, folder, parser)
-    if args.command == "seed-demo":
-        from sqlalchemy.orm import Session
+    try:
+        if args.command == "ontology":
+            return _run_ontology_cmd(args, folder, parser)
+        if args.command == "connectors":
+            return _run_connectors_cmd(args, folder, parser)
+        if args.command == "v2":
+            return _run_v2_cmd(args, folder, parser)
+        if args.command in {"mapping", "import"}:
+            return _run_mapping_or_import_cmd(args, folder, parser)
+        if args.command == "seed-demo":
+            from sqlalchemy.orm import Session
 
-        from shangmao.db.engine import owner_engine
-        from shangmao.demo import seed_demo
+            from shangmao.db.engine import owner_engine
+            from shangmao.demo import seed_demo
 
-        with Session(owner_engine()) as session, session.begin():
-            print(f"合成演示批次 {seed_demo(session)}")
-    if args.command == "serve":
-        return _run_serve_cmd(args, folder, parser)
+            with Session(owner_engine()) as session, session.begin():
+                print(f"合成演示批次 {seed_demo(session)}")
+        if args.command == "serve":
+            return _run_serve_cmd(args, folder, parser)
+    except PermissionError as exc:
+        print(f"权限拒绝：{exc}", file=sys.stderr)
+        return 2
     return 0
 
 

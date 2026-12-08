@@ -1,9 +1,9 @@
 {
-  "build_hash": "e35680d1f2ca248b",
+  "build_hash": "6769b6aaa0b75589",
   "files": {
     "admin_users.js": "3f965c772f21793b",
     "ai_advisor.css": "86c07e6cae70ce4e",
-    "ai_advisor.js": "ebd27ff98fa713db",
+    "ai_advisor.js": "a6ffb4b03e5e9237",
     "ai_workbench.js": "8c213ddbc4ff095c",
     "api.js": "694b2ac59987a765",
     "app.js": "0fea1ea522b2b132",
@@ -14,7 +14,7 @@
     "mobile/mobile_app.js": "3bbcbc0934f2817f",
     "mobile/mobile_charts.js": "0ea1ad4b6ef21ae6",
     "mobile/mobile_modules.js": "80bd058ae7111cd1",
-    "mobile/mobile_ui.js": "d68508080c28dd14",
+    "mobile/mobile_ui.js": "67b0780ceaeb17fe",
     "mobile/mobile_views.js": "e95429cf22412fc4",
     "mobile_qr.js": "432a10e3df293930",
     "module_builder.js": "035337caa9b56a2f",
@@ -27,5 +27,5 @@
     "widgets.js": "99c9eaa66fdbb4a7"
   },
   "schema_version": "1",
-  "version": "1.7.2"
+  "version": "1.7.3"
 }

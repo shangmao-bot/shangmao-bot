@@ -22,6 +22,7 @@ from shangmao.api.cockpit_queries_core import (
     _l1_ready,
     _meta,
     _unallocated_header_return_scope,
+    gp1_agg_select_sql,
     is_likely_internal_account,
     load_alert_excluded_customer_keys,
     make_detail_issuer_url,
@@ -88,21 +89,8 @@ def query_weekly(
                    COUNT(DISTINCT CASE WHEN kind = 'sale' AND NOT is_reversal THEN store_id END)
                      AS store_count,
                    COUNT(DISTINCT CASE WHEN kind = 'sale' AND NOT is_reversal THEN sku END)
-                     AS sku_count,
-                   CAST(COALESCE(SUM(
-                       CASE WHEN kind = 'sale' AND missing_cost_flag = 0
-                            THEN net_amount - cost_amount ELSE 0 END
-                   ), 0) AS BIGINT) AS gp1_cents,
-                   CAST(COALESCE(SUM(
-                       CASE WHEN kind = 'sale' AND missing_cost_flag = 0
-                            THEN net_amount ELSE 0 END
-                   ), 0) AS BIGINT) AS cov_sales_cents,
-                   COALESCE(SUM(
-                       CASE WHEN kind = 'sale' AND missing_cost_flag = 0 THEN 1 ELSE 0 END
-                   ), 0) AS cov_cost_rows,
-                   COALESCE(SUM(
-                       CASE WHEN kind = 'sale' THEN missing_cost_flag ELSE 0 END
-                   ), 0) AS miss_cost_rows
+                     AS sku_count
+                   {gp1_agg_select_sql(round_int=True) if can_cost else ""}
             FROM filtered_lines
             GROUP BY week_label, iso_week_start
             ORDER BY iso_week_start
@@ -167,10 +155,10 @@ def query_weekly(
         }
         if can_cost:
             gp1 = int(r["gp1_cents"] or 0)
-            cov_s = int(r["cov_sales_cents"] or 0)
+            cov_s = int(r["cov_cents"] or 0)
             cov_r = int(r["cov_cost_rows"] or 0)
             miss_r = int(r["miss_cost_rows"] or 0)
-            if miss_r > 0 and cov_r == 0:
+            if week_missing_ret or (miss_r > 0 and cov_r == 0):
                 item["gross_profit_one_cents"] = None
                 item["gross_margin_one_pct"] = None
             else:
@@ -386,18 +374,7 @@ def query_operations(
 
     cte, params = _filtered_sales_base_sql(viewer, filters, include_cost=can_cost)
     # 门店四象限明细（仅终端门店）
-    gp_sql = (
-        ", CAST(COALESCE(SUM(CASE WHEN fl.kind='sale' AND fl.missing_cost_flag=0"
-        " THEN fl.net_amount - fl.cost_amount ELSE 0 END),0) AS BIGINT) AS gp1_cents"
-        ", CAST(COALESCE(SUM(CASE WHEN fl.kind='sale' AND fl.missing_cost_flag=0"
-        " THEN fl.net_amount ELSE 0 END),0) AS BIGINT) AS cov_cents"
-        ", COALESCE(SUM(CASE WHEN fl.kind='sale' AND fl.missing_cost_flag=0"
-        " THEN 1 ELSE 0 END),0) AS cov_cost_rows"
-        ", COALESCE(SUM(CASE WHEN fl.kind='sale'"
-        " THEN fl.missing_cost_flag ELSE 0 END),0) AS miss_cost_rows"
-        if can_cost
-        else ""
-    )
+    gp_sql = gp1_agg_select_sql("fl", round_int=True) if can_cost else ""
     store_rows = session.execute(
         text(
             f"""
@@ -491,7 +468,7 @@ def query_operations(
             cov = int(sr["cov_cents"] or 0)
             cov_r = int(sr["cov_cost_rows"] or 0)
             miss_r = int(sr["miss_cost_rows"] or 0)
-            if miss_r > 0 and cov_r == 0:
+            if not ret_ok or (miss_r > 0 and cov_r == 0):
                 row_d["gross_profit_one_cents"] = None
                 row_d["gross_margin_one_pct"] = None
             else:

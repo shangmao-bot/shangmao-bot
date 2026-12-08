@@ -301,9 +301,11 @@ def _seed_safety_floor_world(seed: Any) -> dict[str, Any]:
         _line(s, t, so_a1, p1, 10, 100, cost=200)
         so_a2 = _order(s, t, batch, "SO-A2", "2026-10-08", hq, delivery=store_b)
         _line(s, t, so_a2, p2, 2, 5000, cost=100)
+        so_rev_orig = _order(s, t, batch, "SO-A1-ORIG", "2026-10-04", hq, delivery=store_a)
+        _line(s, t, so_rev_orig, p1, 10, 100, cost=200)
         so_r1 = _order(
             s, t, batch, "SO-R1", "2026-11-18", hq, delivery=store_a,
-            is_reversal=True, original=so_a1,
+            is_reversal=True, original=so_rev_orig,
         )
         _line(s, t, so_r1, p1, 10, 100, cost=200)
         _order(
@@ -759,18 +761,20 @@ class TestOpusPartBAuditRegressions:
             batch = _batch(s, t)
             c1 = _cust(s, t, "门店甲", term=15)
             p1 = _prod(s, t, "SKU-001", "短保酸奶", cost=200)
+            p2 = _prod(s, t, "SKU-002", "长保牛奶", cost=200)
             wh = _wh(s, t, "主仓", "main", True)
             # 缺金额退货单（单头为空且无明细行）-> 必披露
             _ret(s, t, batch, "RT-NULL", "2026-11-18", c1, amount=None)
-            # 同仓同 SKU 两批次：老批次临期，新批次远期且晚一天快照 -> 临期绝不漏报
+            # 已取代的更早快照不可复活；最新快照日下多仓库/多品项并发保留
             s.execute(
                 text(
                     "INSERT INTO std_inventory_snapshots"
                     " (tenant_id, snapshot_date, warehouse_id, product_id, on_hand, expiry_date)"
-                    " VALUES (:t, '2026-11-19', :w, :p, 10, '2026-11-28'),"
-                    "        (:t, '2026-11-20', :w, :p, 50, '2027-09-01')"
+                    " VALUES (:t, '2026-11-01', :w, :p1, 5, '2026-11-25'),"
+                    "        (:t, '2026-11-20', :w, :p1, 10, '2026-11-28'),"
+                    "        (:t, '2026-11-20', :w, :p2, 50, '2027-09-01')"
                 ),
-                {"t": t, "w": wh, "p": p1},
+                {"t": t, "w": wh, "p1": p1, "p2": p2},
             )
             s.commit()
 
@@ -784,6 +788,7 @@ class TestOpusPartBAuditRegressions:
             and "临期" in a.detail
         ]
         assert any("2026-11-28" in a.detail for a in near)
+        assert not any("2026-11-25" in a.detail for a in near)
 
     def test_md05_unassigned_never_false_blocks_and_bool_string_handled(self):
         snap = _clean_snapshot()

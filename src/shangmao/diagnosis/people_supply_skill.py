@@ -97,6 +97,8 @@ class PeopleSupplyCaseInput:
     evidence_items: tuple[EvidenceItem, ...] = ()
     unmapped_records: tuple[UnmappedRecord, ...] = ()
     data_authenticity: DataAuthenticity = "erp_plus_terminal_live"
+    baseline_window_days: int | None = None
+    current_window_days: int | None = None
 
 
 def diagnose_sales_org_incentive_supply(
@@ -113,13 +115,26 @@ def diagnose_sales_org_incentive_supply(
     is_sales = role == "sales"
 
     # 确定性计算指标（全 Decimal/整型，严守 NULL != 0）
-    order_retention: Decimal | None = (
-        (Decimal(inp.store_current_orders) / Decimal(inp.store_baseline_orders)).quantize(
-            Decimal("0.0001")
-        )
-        if inp.store_baseline_orders > 0
-        else None
-    )
+    if inp.store_baseline_orders > 0:
+        if (
+            inp.baseline_window_days is not None
+            and inp.current_window_days is not None
+            and inp.baseline_window_days > 0
+            and inp.current_window_days > 0
+        ):
+            base_rate = Decimal(inp.store_baseline_orders) / Decimal(inp.baseline_window_days)
+            cur_rate = Decimal(inp.store_current_orders) / Decimal(inp.current_window_days)
+            order_retention: Decimal | None = (
+                (cur_rate / base_rate).quantize(Decimal("0.0001"))
+                if base_rate > Decimal("0")
+                else None
+            )
+        else:
+            order_retention = (
+                Decimal(inp.store_current_orders) / Decimal(inp.store_baseline_orders)
+            ).quantize(Decimal("0.0001"))
+    else:
+        order_retention = None
     rep_other_retention: Decimal | None = (
         (
             Decimal(inp.rep_other_active_stores_current)
@@ -950,7 +965,71 @@ def diagnose_people_supply_from_db(
             )
         )
 
-    # 4) 最新应收快照
+    # 4) 最新应收快照（仅在结算总部实际挂有应收时按同结算组对齐月均销售与应收口径）
+    hq_ids = [
+        int(x)
+        for x in session.scalars(
+            text(
+                "SELECT DISTINCT c.billing_customer_id"
+                " FROM std_customers c"
+                " WHERE c.tenant_id = :t AND c.customer_id = ANY(:cids)"
+                "   AND c.billing_customer_id IS NOT NULL"
+                "   AND NOT (c.billing_customer_id = ANY(:cids))"
+            ),
+            {"t": tenant_id, "cids": cids},
+        ).all()
+    ]
+    ar_on_hq = bool(
+        hq_ids
+        and session.execute(
+            text(
+                "SELECT EXISTS(SELECT 1 FROM std_ar_snapshots"
+                " WHERE tenant_id = :t AND customer_id = ANY(:hqs) AND snapshot_date <= :aod)"
+            ),
+            {"t": tenant_id, "hqs": hq_ids, "aod": as_of_date},
+        ).scalar()
+    )
+    if ar_on_hq:
+        group_ids = [
+            int(x)
+            for x in session.scalars(
+                text(
+                    "SELECT DISTINCT customer_id FROM std_customers"
+                    " WHERE tenant_id = :t"
+                    "   AND (customer_id = ANY(:cids)"
+                    "        OR customer_id = ANY(:hqs)"
+                    "        OR billing_customer_id = ANY(:hqs))"
+                ),
+                {"t": tenant_id, "cids": cids, "hqs": hq_ids},
+            ).all()
+        ]
+        ar_scope_ids = list(dict.fromkeys([*cids, *hq_ids, *group_ids]))
+        grp_sales_val = session.execute(
+            text(
+                """
+                SELECT COALESCE(SUM(
+                           (CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
+                           * l.trade_qty * l.trade_unit_price_cents
+                       ), 0)
+                FROM std_sales_orders o
+                JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                WHERE o.tenant_id = :t
+                  AND o.order_status = 'confirmed'
+                  AND NOT l.is_free_gift
+                  AND COALESCE(o.delivery_store_id, o.billing_customer_id) = ANY(:gids)
+                  AND o.business_date >= :d0 AND o.business_date < :d1
+                """
+            ),
+            {"t": tenant_id, "gids": ar_scope_ids, "d0": base_start, "d1": base_end},
+        ).scalar()
+        grp_base_sales = int(Decimal(str(grp_sales_val or 0)))
+        monthly_sales_cents = (
+            int((Decimal(grp_base_sales) * Decimal(30) / Decimal(base_days)).quantize(Decimal("1")))
+            if grp_base_sales > 0
+            else None
+        )
+    else:
+        ar_scope_ids = list(cids)
     ar_row = (
         session.execute(
             text(
@@ -958,19 +1037,20 @@ def diagnose_people_supply_from_db(
                 SELECT snapshot_date, SUM(balance_cents) AS bal
                 FROM std_ar_snapshots
                 WHERE tenant_id = :t
-                  AND customer_id = ANY(:cids)
+                  AND customer_id = ANY(:acids)
                   AND snapshot_date <= :aod
                 GROUP BY snapshot_date
                 ORDER BY snapshot_date DESC LIMIT 1
                 """
             ),
-            {"t": tenant_id, "cids": cids, "aod": as_of_date},
+            {"t": tenant_id, "acids": ar_scope_ids, "aod": as_of_date},
         )
         .mappings()
         .first()
     )
     ar_bal: int | None = int(ar_row["bal"]) if ar_row is not None else None
     if ar_row is not None:
+        ar_hint = "（按结算总部合并口径，月均销售已同步按同结算组核算）" if ar_on_hq else ""
         ev_list.append(
             EvidenceItem(
                 "EV-PS-AR",
@@ -979,7 +1059,7 @@ def diagnose_people_supply_from_db(
                 _safe_rec_id("AR", ck),
                 ar_row["snapshot_date"],
                 f"erp://std_ar_snapshots/{ck}",
-                f"最新应收余额 {_fmt_yuan(ar_bal)}",
+                f"最新应收余额 {_fmt_yuan(ar_bal)}{ar_hint}",
             )
         )
 
@@ -1022,7 +1102,9 @@ def diagnose_people_supply_from_db(
             ).scalar()
             return int(val or 0)
 
-        rep_other_base = _rep_other_active_cnt(base_start, base_end)
+        # 同业务员其他门店活跃对照须采用与近期等长的基期对比窗，避免长窗去重天生虚高
+        rep_base_start = base_end - timedelta(days=rec_days)
+        rep_other_base = _rep_other_active_cnt(rep_base_start, base_end)
         rep_other_cur = _rep_other_active_cnt(cur_start, as_of_date + timedelta(days=1))
         ev_list.append(
             EvidenceItem(
@@ -1087,6 +1169,8 @@ def diagnose_people_supply_from_db(
             business_posture=business_posture,
             evidence_items=tuple(ev_list),
             data_authenticity="erp_plus_terminal_live",
+            baseline_window_days=base_days,
+            current_window_days=rec_days,
         ),
         role=role,
         order_drop_ratio=eff_drop,

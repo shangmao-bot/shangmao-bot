@@ -248,8 +248,8 @@ def test_wo28a_role_rls_penetration_and_metrics_consistency(
         )
     assert ov["data"]["kpi"]["net_sales_cents"] == expected_net == 19000
     assert ov["data"]["kpi"]["gross_profit_one_cents"] == expected_gp1
-    assert ov["data"]["kpi"]["missing_cost_rows"] == expected_miss_rows == 1
-    assert ov["data"]["kpi"]["missing_cost_revenue_cents"] == expected_miss_rev == 6000
+    assert ov["data"]["kpi"]["missing_cost_rows"] == expected_miss_rows == 2
+    assert ov["data"]["kpi"]["missing_cost_revenue_cents"] == expected_miss_rev == 4000
     assert sum(w["net_sales_cents"] for w in wk["data"]["weeks"]) == expected_net
     assert op["data"]["kpi"]["total_terminals"] == 3  # 剔除 D1 二批商
     assert pr["data"]["kpi"]["active_sku_count"] == 2
@@ -692,6 +692,14 @@ def test_wo28e_caliber_gating_waterfall_and_l23_panels(
             "本月返利",
             confirmed_comp_cents=1500,
             advanced_cents=200,
+            evidence_status="complete",
+        )
+        upsert_fee_entry(
+            s,
+            t,
+            "2026-10",
+            "厂家甲",
+            "本月进货返利冲减",
             cost_offset_cents=300,
             evidence_status="complete",
         )
@@ -712,8 +720,8 @@ def test_wo28e_caliber_gating_waterfall_and_l23_panels(
     assert wf["毛销售额"] == 21000
     assert wf["销退扣减"] == -2000
     assert wf["净销售额"] == 19000
-    assert wf["销退不计GP1口径调回"] == 2000
-    assert wf["缺成本销售收入剔除"] == -6000
+    assert "销退不计GP1口径调回" not in wf
+    assert wf["缺成本销售收入剔除"] == -4000
     assert wf["已核成本销售收入"] == 15000
     assert wf["已核销售成本"] == -(15000 - fin["data"]["kpi"]["gross_profit_one_cents"])
     assert wf["毛利一(已核)"] == fin["data"]["kpi"]["gross_profit_one_cents"]
@@ -759,8 +767,8 @@ def test_wo28e_caliber_gating_waterfall_and_l23_panels(
 
     # 3. Expenses-ROI: 仅返回 2026-10 台账，且 sku_roi 含 net_sales_cents / fee_rate_pct，补充日序
     exp = boss.get("/api/workbench/expenses-roi", headers=bh).json()
-    assert len(exp["data"]["ledger_entries"]) == 1
-    assert exp["data"]["ledger_entries"][0]["period"] == "2026-10"
+    assert len(exp["data"]["ledger_entries"]) == 2
+    assert all(e["period"] == "2026-10" for e in exp["data"]["ledger_entries"])
     assert exp["data"]["kpi"]["confirmed_comp_cents"] == 1500
     assert exp["data"]["kpi"]["fee_rate_applicable"] is True
     assert len(exp["data"]["daily_fee_series"]) == 1

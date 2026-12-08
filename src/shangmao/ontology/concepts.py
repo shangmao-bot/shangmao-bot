@@ -236,7 +236,15 @@ def store_lifecycle(
              AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
             WHERE o.tenant_id = :t
               AND o.business_date <= :d
+              AND o.order_status = 'confirmed'
               AND NOT o.is_reversal
+              AND NOT EXISTS (
+                  SELECT 1 FROM std_sales_orders rv
+                   WHERE rv.tenant_id = o.tenant_id AND rv.is_reversal = TRUE
+                     AND rv.order_status = 'confirmed'
+                     AND rv.original_doc_id = o.order_id
+                     AND rv.business_date <= :d
+              )
               AND v.customer_role = 'terminal'
               AND EXISTS (
                   SELECT 1 FROM std_sales_order_lines l
@@ -344,7 +352,15 @@ def distribution_and_active_skus(
              AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
             WHERE o.tenant_id = :t
               AND o.business_date BETWEEN :ws AND :we
+              AND o.order_status = 'confirmed'
               AND NOT o.is_reversal
+              AND NOT EXISTS (
+                  SELECT 1 FROM std_sales_orders rv
+                   WHERE rv.tenant_id = o.tenant_id AND rv.is_reversal = TRUE
+                     AND rv.order_status = 'confirmed'
+                     AND rv.original_doc_id = o.order_id
+                     AND rv.business_date <= :we
+              )
               AND NOT l.is_free_gift
               AND v.customer_role = 'terminal'
               AND (CAST(:cat AS text) IS NULL OR p.base_category = CAST(:cat AS text))
@@ -416,12 +432,14 @@ def distribution_and_active_skus(
                       ON v.tenant_id = o.tenant_id
                      AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
                     WHERE o.tenant_id = :t
+                      AND o.order_status = 'confirmed'
                       AND NOT o.is_reversal
+                      AND o.business_date <= :d
                       AND v.canonical_key = ANY(CAST(:keys AS text[]))
                     GROUP BY v.canonical_key
                     """
                 ),
-                {"t": tenant_id, "keys": still_missing},
+                {"t": tenant_id, "keys": still_missing, "d": as_of},
             ).all()
             for ck, rt in route_rows:
                 if rt:
@@ -491,7 +509,15 @@ def reorder_cycle_alerts(
                   ON l.order_id = o.order_id
                 WHERE o.tenant_id = :t
                   AND o.business_date <= :d
+                  AND o.order_status = 'confirmed'
                   AND NOT o.is_reversal
+                  AND NOT EXISTS (
+                      SELECT 1 FROM std_sales_orders rv
+                       WHERE rv.tenant_id = o.tenant_id AND rv.is_reversal = TRUE
+                         AND rv.order_status = 'confirmed'
+                         AND rv.original_doc_id = o.order_id
+                         AND rv.business_date <= :d
+                  )
                   AND NOT l.is_free_gift
                 GROUP BY 1, 2
             )

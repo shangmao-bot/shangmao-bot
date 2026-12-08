@@ -808,7 +808,7 @@ def create_app(
         require_not_demo(viewer, label="定时调度器状态查看")
         require_roles(viewer, BOSS_ADMIN_ROLES, label="定时调度器状态查看")
         return JSONResponse(
-            content=scheduler_runtime.status_snapshot(),
+            content=scheduler_runtime.status_snapshot(tenant_id=viewer.tenant_id),
             headers={"Cache-Control": "no-store, private", "Pragma": "no-cache"},
         )
 

@@ -518,32 +518,90 @@ def _dim_filter_join_and_where(
     return join_sql, ""
 
 
+_GP1_COST_KINDS = "('sale', 'return', 'gift_sale', 'gift_return')"
+_GP1_ALL_KINDS = "('sale', 'return', 'return_header', 'gift_sale', 'gift_return')"
+
+
+def gp1_agg_select_sql(alias: str = "", *, round_int: bool = False) -> str:
+    """统一生成毛利一 / 已核净销 / 缺成本行数 SQL 聚合列（含退货、赠品成本与主档兜底）。"""
+    p = f"{alias}." if alias else ""
+    gp1_expr = (
+        f"COALESCE(SUM(CASE WHEN {p}kind IN {_GP1_COST_KINDS} AND {p}missing_cost_flag = 0"
+        f" THEN {p}net_amount - {p}cost_amount ELSE 0 END), 0)"
+    )
+    cov_sales_expr = (
+        f"COALESCE(SUM(CASE WHEN {p}kind IN {_GP1_COST_KINDS} AND {p}missing_cost_flag = 0"
+        f" THEN {p}net_amount ELSE 0 END), 0)"
+    )
+    miss_rev_expr = (
+        f"COALESCE(SUM(CASE WHEN {p}kind IN {_GP1_ALL_KINDS} AND {p}missing_cost_flag = 1"
+        f" THEN {p}net_amount ELSE 0 END), 0)"
+    )
+    if round_int:
+        return (
+            f", CAST(ROUND({gp1_expr}) AS BIGINT) AS gp1_cents"
+            f", CAST(ROUND({cov_sales_expr}) AS BIGINT) AS cov_cents"
+            f", COALESCE(SUM(CASE WHEN {p}kind IN {_GP1_COST_KINDS} AND {p}missing_cost_flag = 0"
+            f" THEN 1 ELSE 0 END), 0) AS cov_cost_rows"
+            f", COALESCE(SUM(CASE WHEN {p}kind IN {_GP1_ALL_KINDS}"
+            f" THEN {p}missing_cost_flag ELSE 0 END), 0) AS miss_cost_rows"
+        )
+    return (
+        f"{gp1_expr} AS gp1_dec, "
+        f"COALESCE(SUM(CASE WHEN {p}kind IN {_GP1_COST_KINDS} AND {p}missing_cost_flag = 0 "
+        f"THEN 1 ELSE 0 END), 0) AS covered_cost_rows, "
+        f"COALESCE(SUM(CASE WHEN {p}kind IN {_GP1_ALL_KINDS} "
+        f"THEN {p}missing_cost_flag ELSE 0 END), 0) AS missing_cost_rows, "
+        f"{miss_rev_expr} AS missing_cost_rev_dec, "
+        f"{cov_sales_expr} AS covered_sales_dec, "
+        f"COALESCE(SUM(CASE WHEN {p}kind IN {_GP1_COST_KINDS} AND {p}missing_cost_flag = 0 "
+        f"THEN {p}cost_amount ELSE 0 END), 0) AS confirmed_cost_dec"
+    )
+
+
 def _filtered_sales_base_sql(
     viewer: ViewerContext,
     filters: CockpitFilters,
     *,
     include_cost: bool = False,
 ) -> tuple[str, dict[str, Any]]:
-    """构造单事实域（销售订单 + 销退单含已确认单头退单，剔除赠品，红冲反向）过滤 CTE。"""
+    """构造单事实域（销售订单 + 销退单含已确认单头退单，含赠品成本，红冲反向）过滤 CTE。"""
     dim_join_o, dim_where_o = _dim_filter_join_and_where(
         filters, "COALESCE(o.delivery_store_id, o.billing_customer_id)", "o.business_date"
     )
     dim_join_r, dim_where_r = _dim_filter_join_and_where(
         filters, "r.customer_id", "r.business_date"
     )
+    eff_o_cost = "NULLIF(COALESCE(NULLIF(l.unit_cost_cents, 0), NULLIF(p.unit_cost_cents, 0)), 0)"
     cost_expr_o = (
-        "(CASE WHEN l.unit_cost_cents IS NULL THEN NULL"
-        " ELSE (CASE WHEN o.is_reversal THEN -1 ELSE 1 END) * l.base_qty * l.unit_cost_cents END)"
+        f"(CASE WHEN {eff_o_cost} > 0"
+        f" THEN (CASE WHEN o.is_reversal THEN -1 ELSE 1 END) * l.base_qty * {eff_o_cost}"
+        " ELSE NULL END)"
         if include_cost
         else "CAST(NULL AS numeric)"
     )
-    # 退货行目前无成本列，仅销售行核算成本覆盖，与 metrics.gross_profit_one_cents 口径一致
-    cost_expr_r = "CAST(NULL AS numeric)"
+    eff_r_cost = "NULLIF(COALESCE(NULLIF(sol.unit_cost_cents, 0), NULLIF(p.unit_cost_cents, 0)), 0)"
+    cost_expr_r = (
+        f"(CASE WHEN {eff_r_cost} > 0"
+        f" THEN (CASE WHEN r.is_reversal THEN 1 ELSE -1 END) * l.base_qty * {eff_r_cost}"
+        " ELSE NULL END)"
+        if include_cost
+        else "CAST(NULL AS numeric)"
+    )
+    miss_expr_o = f"(CASE WHEN {cost_expr_o} IS NULL THEN 1 ELSE 0 END)" if include_cost else "0"
+    miss_expr_r = f"(CASE WHEN {cost_expr_r} IS NULL THEN 1 ELSE 0 END)" if include_cost else "0"
+    sol_join = (
+        "\n        LEFT JOIN std_sales_order_lines sol"
+        "\n          ON sol.line_id = l.source_line_id AND sol.tenant_id = r.tenant_id"
+        if include_cost
+        else ""
+    )
+
     hdr_ret_union = ""
     if not filters.sku and not filters.category:
         hdr_ret_union = f"""
         UNION ALL
-        SELECT 'return'::text AS kind,
+        SELECT 'return_header'::text AS kind,
                r.return_id AS doc_id,
                r.doc_no,
                r.business_date AS bdate,
@@ -560,7 +618,7 @@ def _filtered_sales_base_sql(
                (CASE WHEN r.is_reversal THEN -1 ELSE 1 END)
                  * r.header_return_amount_cents AS return_amount,
                CAST(NULL AS numeric) AS cost_amount,
-               0 AS missing_cost_flag,
+               1 AS missing_cost_flag,
                CAST(NULL AS TEXT) AS route_name
         FROM std_returns r
         {dim_join_r}
@@ -573,6 +631,71 @@ def _filtered_sales_base_sql(
           )
           {dim_where_r}
           {_sales_cust_scope_sql(viewer, "r.customer_id")}"""
+
+    gift_cost_union = ""
+    if include_cost:
+        gift_cost_union = f"""
+        UNION ALL
+        SELECT 'gift_sale'::text AS kind,
+               o.order_id AS doc_id,
+               o.doc_no,
+               o.business_date AS bdate,
+               COALESCE(o.delivery_store_id, o.billing_customer_id) AS store_id,
+               o.is_reversal,
+               p.product_id,
+               p.sku,
+               p.name AS product_name,
+               p.base_category,
+               CAST(0 AS numeric) AS signed_base_qty,
+               CAST(0 AS numeric) AS net_amount,
+               CAST(0 AS numeric) AS gross_sale_amount,
+               CAST(0 AS numeric) AS return_amount,
+               {cost_expr_o} AS cost_amount,
+               {miss_expr_o} AS missing_cost_flag,
+               NULLIF(TRIM(o.route_name), '') AS route_name
+        FROM std_sales_orders o
+        JOIN std_sales_order_lines l ON l.order_id = o.order_id
+        JOIN std_products p ON p.product_id = l.product_id
+        {dim_join_o}
+        WHERE o.tenant_id = :t
+          AND o.business_date >= :ps AND o.business_date < :pe
+          AND o.order_status <> 'pending_confirmation'
+          AND l.is_free_gift
+          AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
+          AND (CAST(:cat AS text) IS NULL OR p.base_category = CAST(:cat AS text))
+          {dim_where_o}
+          {_sales_cust_scope_sql(viewer, "COALESCE(o.delivery_store_id, o.billing_customer_id)")}
+        UNION ALL
+        SELECT 'gift_return'::text AS kind,
+               r.return_id AS doc_id,
+               r.doc_no,
+               r.business_date AS bdate,
+               r.customer_id AS store_id,
+               r.is_reversal,
+               p.product_id,
+               p.sku,
+               p.name AS product_name,
+               p.base_category,
+               CAST(0 AS numeric) AS signed_base_qty,
+               CAST(0 AS numeric) AS net_amount,
+               CAST(0 AS numeric) AS gross_sale_amount,
+               CAST(0 AS numeric) AS return_amount,
+               {cost_expr_r} AS cost_amount,
+               {miss_expr_r} AS missing_cost_flag,
+               CAST(NULL AS TEXT) AS route_name
+        FROM std_returns r
+        JOIN std_return_lines l ON l.return_id = r.return_id{sol_join}
+        JOIN std_products p ON p.product_id = l.product_id
+        {dim_join_r}
+        WHERE r.tenant_id = :t
+          AND r.business_date >= :ps AND r.business_date < :pe
+          AND r.return_status = 'confirmed'
+          AND l.is_free_gift
+          AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
+          AND (CAST(:cat AS text) IS NULL OR p.base_category = CAST(:cat AS text))
+          {dim_where_r}
+          {_sales_cust_scope_sql(viewer, "r.customer_id")}"""
+
     sql = f"""
     WITH filtered_lines AS (
         SELECT 'sale'::text AS kind,
@@ -592,7 +715,7 @@ def _filtered_sales_base_sql(
                  * l.trade_qty * l.trade_unit_price_cents AS gross_sale_amount,
                CAST(0 AS numeric) AS return_amount,
                {cost_expr_o} AS cost_amount,
-               (CASE WHEN {cost_expr_o} IS NULL THEN 1 ELSE 0 END) AS missing_cost_flag,
+               {miss_expr_o} AS missing_cost_flag,
                NULLIF(TRIM(o.route_name), '') AS route_name
         FROM std_sales_orders o
         JOIN std_sales_order_lines l ON l.order_id = o.order_id
@@ -624,10 +747,10 @@ def _filtered_sales_base_sql(
                (CASE WHEN r.is_reversal THEN -1 ELSE 1 END)
                  * l.trade_qty * l.trade_unit_price_cents AS return_amount,
                {cost_expr_r} AS cost_amount,
-               0 AS missing_cost_flag,
+               {miss_expr_r} AS missing_cost_flag,
                CAST(NULL AS TEXT) AS route_name
         FROM std_returns r
-        JOIN std_return_lines l ON l.return_id = r.return_id
+        JOIN std_return_lines l ON l.return_id = r.return_id{sol_join}
         JOIN std_products p ON p.product_id = l.product_id
         {dim_join_r}
         WHERE r.tenant_id = :t
@@ -639,6 +762,7 @@ def _filtered_sales_base_sql(
           {dim_where_r}
           {_sales_cust_scope_sql(viewer, "r.customer_id")}
         {hdr_ret_union}
+        {gift_cost_union}
     )
     """
     params: dict[str, Any] = {
@@ -735,31 +859,12 @@ def compute_period_gp2_components(
     as_of_date: str,
     gp1_cents: int,
 ) -> tuple[int, int, int, int]:
-    """跨单月/多月统一核算毛利二分量：(确认补偿, 实际垫付, 毛利二, 已冲减成本披露)。"""
-    from shangmao.finance.fee_ledger import gross_profit_two_cents
+    """跨单月/多月统一安全口径核算毛利二分量：(确认补偿, 实际垫付, 毛利二, 已冲减成本披露)。"""
+    from shangmao.finance.fee_ledger import gp2_components_for_period_range
 
-    p_start_ym = period_start[:7]
-    p_end_ym = as_of_date[:7]
-    l_row = session.execute(
-        text(
-            "SELECT COALESCE(SUM(confirmed_comp_cents), 0),"
-            "       COALESCE(SUM(advanced_cents), 0),"
-            "       COALESCE(SUM(cost_offset_cents), 0)"
-            " FROM fin_fee_ledger"
-            " WHERE tenant_id = :t AND period >= :pstart AND period <= :pend"
-        ),
-        {"t": tenant_id, "pstart": p_start_ym, "pend": p_end_ym},
-    ).one()
-    comp_cents = int(l_row[0] or 0)
-    adv_cents = int(l_row[1] or 0)
-    offset_cents = int(l_row[2] or 0)
-    if p_start_ym == p_end_ym:
-        gp2_cents, offset_cents = gross_profit_two_cents(
-            session, tenant_id, p_start_ym, gp1_cents
-        )
-    else:
-        gp2_cents = gp1_cents + comp_cents - adv_cents
-    return comp_cents, adv_cents, gp2_cents, offset_cents
+    return gp2_components_for_period_range(
+        session, tenant_id, period_start[:7], as_of_date[:7], gp1_cents
+    )
 
 
 def _has_any_active_filters(filters: CockpitFilters) -> bool:
@@ -914,28 +1019,7 @@ def _compute_period_summary(
                 f"""
                 {cte}
                 SELECT
-                    COALESCE(SUM(
-                        CASE WHEN kind = 'sale' AND missing_cost_flag = 0
-                             THEN net_amount - cost_amount ELSE 0 END
-                    ), 0) AS gp1_dec,
-                    COALESCE(
-                        SUM(CASE WHEN kind = 'sale' AND missing_cost_flag = 0 THEN 1 ELSE 0 END),
-                        0
-                    ) AS covered_cost_rows,
-                    COALESCE(SUM(CASE WHEN kind = 'sale' THEN missing_cost_flag ELSE 0 END), 0)
-                      AS missing_cost_rows,
-                    COALESCE(SUM(
-                        CASE WHEN kind = 'sale' AND missing_cost_flag = 1
-                             THEN net_amount ELSE 0 END
-                    ), 0) AS missing_cost_rev_dec,
-                    COALESCE(SUM(
-                        CASE WHEN kind = 'sale' AND missing_cost_flag = 0
-                             THEN net_amount ELSE 0 END
-                    ), 0) AS covered_sales_dec,
-                    COALESCE(SUM(
-                        CASE WHEN kind = 'sale' AND missing_cost_flag = 0
-                             THEN cost_amount ELSE 0 END
-                    ), 0) AS confirmed_cost_dec
+                    {gp1_agg_select_sql()}
                 FROM filtered_lines
                 """
             ),
@@ -948,8 +1032,12 @@ def _compute_period_summary(
         cov_sales = round_cents_decimal(Decimal(str(gp_row["covered_sales_dec"] or 0)))
         conf_cost = round_cents_decimal(Decimal(str(gp_row["confirmed_cost_dec"] or 0)))
         gp1_rounding_diff = (cov_sales - conf_cost) - gp1_raw
-        if tot_cost_rows == 0 or (miss_rows > 0 and cov_rows == 0):
-            cov_status = "none"
+        if not ret_ok or tot_cost_rows == 0 or (miss_rows > 0 and cov_rows == 0):
+            cov_status = (
+                "unverified_returns"
+                if (not ret_ok and tot_cost_rows > 0 and cov_rows > 0)
+                else "none"
+            )
             gp1_out: int | None = None
             gm1_out: float | None = None
         elif miss_rows > 0:

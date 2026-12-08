@@ -25,7 +25,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Literal
-from urllib.parse import parse_qsl, quote_plus, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import httpx
 from sqlalchemy import text
@@ -459,7 +459,7 @@ def _feishu_sign(timestamp: int, secret: str) -> str:
 def _dingtalk_sign(timestamp_ms: int, secret: str) -> str:
     string_to_sign = f"{timestamp_ms}\n{secret}".encode()
     digest = hmac.new(secret.encode("utf-8"), string_to_sign, digestmod=hashlib.sha256).digest()
-    return quote_plus(base64.b64encode(digest).decode("ascii"))
+    return base64.b64encode(digest).decode("ascii")
 
 
 def render_webhook_payload(

@@ -53,19 +53,104 @@ def upsert_fee_entry(
     return int(row)
 
 
+_SAFE_COMP_SQL = """
+    CASE
+      WHEN COALESCE(subsidy_already_in_book_cost, FALSE) = TRUE THEN 0
+      WHEN unique_offset_target = 'purchase_cost' THEN 0
+      WHEN confirmed_comp_cents > 0
+           AND cost_offset_cents > 0
+           AND COALESCE(unique_offset_target, '') <> 'split_by_voucher_evidence' THEN 0
+      WHEN unique_offset_target = 'split_by_voucher_evidence'
+           AND (voucher_no IS NULL
+                OR COALESCE(voucher_amount_cents, 0) <= 0
+                OR confirmed_comp_cents + cost_offset_cents > voucher_amount_cents) THEN 0
+      ELSE confirmed_comp_cents
+    END
+"""
+
+
+def gp2_components_for_period_range(
+    session: Session,
+    tenant: str,
+    period_start_ym: str,
+    period_end_ym: str,
+    gross_profit_one_cents: int,
+) -> tuple[int, int, int, int]:
+    """跨单月/多月统一安全口径核算毛利二：(确认补偿, 实际垫付, 毛利二, 已冲减成本披露)。
+
+    强制排除：
+    1. 跨期共同 KA 费用（is_shared_ka_fee=TRUE）；
+    2. 已冲减进货成本或与 cost_offset_cents 冲突的双计确认补偿；
+    3. 带凭证号但同凭证全期未通过守恒/超票面核验的确认补偿。
+    """
+    comp_sql = (
+        _SAFE_COMP_SQL.replace("confirmed_comp_cents", "f.confirmed_comp_cents")
+        .replace("subsidy_already_in_book_cost", "f.subsidy_already_in_book_cost")
+        .replace("unique_offset_target", "f.unique_offset_target")
+        .replace("cost_offset_cents", "f.cost_offset_cents")
+        .replace("voucher_no", "f.voucher_no")
+        .replace("voucher_amount_cents", "f.voucher_amount_cents")
+    )
+    row = session.execute(
+        text(
+            f"""
+            WITH voucher_audit AS (
+                SELECT voucher_no,
+                       COUNT(DISTINCT voucher_amount_cents) AS amt_variants,
+                       BOOL_OR(voucher_amount_cents IS NULL OR voucher_amount_cents <= 0)
+                         AS bad_vamt,
+                       MIN(voucher_amount_cents) AS vamt,
+                       COALESCE(SUM(CASE
+                           WHEN unique_offset_target = 'purchase_cost' THEN cost_offset_cents
+                           WHEN unique_offset_target = 'platform_or_promo_expense' THEN
+                               CASE WHEN confirmed_comp_cents > 0 THEN confirmed_comp_cents
+                                    WHEN advanced_cents > 0 THEN advanced_cents
+                                    ELSE 0 END
+                           WHEN unique_offset_target = 'split_by_voucher_evidence'
+                               THEN confirmed_comp_cents + cost_offset_cents
+                           ELSE 0 END), 0) AS allocated_sum,
+                       COALESCE(SUM(confirmed_comp_cents), 0) AS v_comp_sum,
+                       COALESCE(SUM(cost_offset_cents), 0) AS v_off_sum
+                FROM fin_fee_ledger
+                WHERE tenant_id = :t AND voucher_no IS NOT NULL
+                GROUP BY voucher_no
+            ),
+            bad_vouchers AS (
+                SELECT voucher_no
+                FROM voucher_audit
+                WHERE bad_vamt
+                   OR amt_variants <> 1
+                   OR allocated_sum <> vamt
+                   OR (v_comp_sum > 0 AND v_comp_sum + v_off_sum > vamt)
+            )
+            SELECT COALESCE(SUM(
+                       CASE WHEN f.voucher_no IS NOT NULL AND bv.voucher_no IS NOT NULL THEN 0
+                            ELSE ({comp_sql})
+                       END
+                   ), 0),
+                   COALESCE(SUM(f.advanced_cents), 0),
+                   COALESCE(SUM(f.cost_offset_cents), 0)
+            FROM fin_fee_ledger f
+            LEFT JOIN bad_vouchers bv ON bv.voucher_no = f.voucher_no
+            WHERE f.tenant_id = :t
+              AND f.period >= :pstart AND f.period <= :pend
+              AND COALESCE(f.is_shared_ka_fee, FALSE) = FALSE
+            """
+        ),
+        {"t": tenant, "pstart": period_start_ym, "pend": period_end_ym},
+    ).one()
+    comp = int(row[0] or 0)
+    advanced = int(row[1] or 0)
+    offset = int(row[2] or 0)
+    gp2 = gross_profit_one_cents + comp - advanced
+    return comp, advanced, gp2, offset
+
+
 def gross_profit_two_cents(
     session: Session, tenant: str, period: str, gross_profit_one_cents: int
 ) -> tuple[int, int]:
-    """返回 (毛利二, 已冲减成本合计)。后者仅披露，防重复计入。"""
-    row = session.execute(
-        text(
-            "SELECT COALESCE(SUM(confirmed_comp_cents), 0),"
-            "       COALESCE(SUM(advanced_cents), 0),"
-            "       COALESCE(SUM(cost_offset_cents), 0)"
-            " FROM fin_fee_ledger WHERE tenant_id = :t AND period = :p"
-        ),
-        {"t": tenant, "p": period},
-    ).one()
-    comp, advanced, offset = int(row[0]), int(row[1]), int(row[2])
-    gp2 = gross_profit_one_cents + comp - advanced
+    """返回 (安全毛利二, 已冲减成本合计)。排除共享 KA 费与双计补贴；后者仅披露防重算。"""
+    _comp, _adv, gp2, offset = gp2_components_for_period_range(
+        session, tenant, period, period, gross_profit_one_cents
+    )
     return gp2, offset

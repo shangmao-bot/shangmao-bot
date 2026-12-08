@@ -160,6 +160,7 @@ def return_coverage_for_period(
 def net_sales_by_customer(
     session: Session, tenant: str, start: str, end: str,
     *, customer_roles: tuple[str, ...] | None = None,
+    cutoff_at: str | None = None,
 ) -> dict[str, int]:
     """按履约门店归集，按开票客户角色筛选。所有出口共用同一组期间流水。"""
     rows = session.execute(text("""
@@ -173,29 +174,43 @@ def net_sales_by_customer(
             WHERE o.tenant_id=:t AND o.business_date>=:start AND o.business_date<:end
               AND o.order_status <> 'pending_confirmation'
               AND NOT l.is_free_gift
+              AND (CAST(:cutoff AS timestamptz) IS NULL
+                   OR o.posted_at <= CAST(:cutoff AS timestamptz))
             UNION ALL
-            SELECT r.customer_id, r.customer_id,
+            SELECT r.customer_id AS area_id,
+                   COALESCE(store_c.billing_customer_id, r.customer_id) AS customer_id,
                    (CASE WHEN r.is_reversal THEN 1 ELSE -1 END)
-                     * l.trade_qty * l.trade_unit_price_cents
-            FROM std_returns r JOIN std_return_lines l USING(return_id)
+                     * l.trade_qty * l.trade_unit_price_cents AS amount
+            FROM std_returns r
+            JOIN std_return_lines l USING(return_id)
+            LEFT JOIN std_customers store_c
+              ON store_c.customer_id = r.customer_id AND store_c.tenant_id = r.tenant_id
             WHERE r.tenant_id=:t AND r.business_date>=:start AND r.business_date<:end
               AND r.return_status = 'confirmed'
               AND NOT l.is_free_gift
+              AND (CAST(:cutoff AS timestamptz) IS NULL
+                   OR r.posted_at <= CAST(:cutoff AS timestamptz))
             UNION ALL
-            SELECT r.customer_id, r.customer_id,
+            SELECT r.customer_id AS area_id,
+                   COALESCE(store_c.billing_customer_id, r.customer_id) AS customer_id,
                    (CASE WHEN r.is_reversal THEN 1 ELSE -1 END)
-                     * r.header_return_amount_cents
+                     * r.header_return_amount_cents AS amount
             FROM std_returns r
+            LEFT JOIN std_customers store_c
+              ON store_c.customer_id = r.customer_id AND store_c.tenant_id = r.tenant_id
             WHERE r.tenant_id=:t AND r.business_date>=:start AND r.business_date<:end
               AND r.return_status = 'confirmed'
               AND r.header_return_amount_cents IS NOT NULL
               AND NOT EXISTS (SELECT 1 FROM std_return_lines rl WHERE rl.return_id = r.return_id)
+              AND (CAST(:cutoff AS timestamptz) IS NULL
+                   OR r.posted_at <= CAST(:cutoff AS timestamptz))
         ) m JOIN std_customers area ON area.customer_id=m.area_id
             LEFT JOIN std_customers bill ON bill.customer_id=m.customer_id
         WHERE CAST(:roles AS text[]) IS NULL OR bill.customer_role=ANY(CAST(:roles AS text[]))
         GROUP BY area.customer_id, area.name ORDER BY area.customer_id
     """), {"t": tenant, "start": start, "end": end,
-           "roles": list(customer_roles) if customer_roles is not None else None})
+           "roles": list(customer_roles) if customer_roles is not None else None,
+           "cutoff": cutoff_at})
     # 拆零销售可能产生不足一分的金额。按稳定顺序累计取整，门店合计等于期间取整额。
     result = {}
     total = Decimal(0)
@@ -211,45 +226,95 @@ def net_sales_by_customer(
 def net_sales_cents(
     session: Session, tenant: str, period_start: str, period_end: str,
     *, customer_roles: tuple[str, ...] | None = None,
+    cutoff_at: str | None = None,
 ) -> int:
     return sum(net_sales_by_customer(session, tenant, period_start, period_end,
-                                     customer_roles=customer_roles).values())
+                                     customer_roles=customer_roles,
+                                     cutoff_at=cutoff_at).values())
 
 
 def gross_profit_one_cents(
-    session: Session, tenant: str, period_start: str, period_end: str
+    session: Session, tenant: str, period_start: str, period_end: str,
+    *, cutoff_at: str | None = None,
 ) -> tuple[int, int, int]:
-    """返回 (毛利一, 缺成本行数, 缺成本行收入)。
+    """返回 (毛利一, 缺成本行数, 缺成本净收入)。
 
-    缺成本行的收入与成本一并剔除（毛利在缺成本处不可计算，fail-closed），
-    缺成本收入单列披露，绝不按 0 成本高估毛利。
+    全站统一口径：
+    - 净销 = 销售净额 - 已确认退货净额（赠品收入计 0，红冲反向）；
+    - 成本 = 销售净成本 - 退货冲回成本 + 赠品净成本；
+    - 有效单价成本 = COALESCE(NULLIF(行成本, 0), NULLIF(商品主档成本, 0))，<= 0 或 NULL 视作缺成本；
+    - 缺成本行（含无明细单头退货与缺成本赠品）不计毛利，单列披露缺成本净收入。
     """
     row = session.execute(
         text(
             """
+WITH gp_rows AS (
+    SELECT
+        (CASE WHEN o.is_reversal THEN -1 ELSE 1 END) AS sgn,
+        (CASE WHEN COALESCE(l.is_free_gift, FALSE) THEN 0
+              ELSE l.trade_qty * l.trade_unit_price_cents END) AS rev_unit,
+        l.base_qty,
+        CASE
+            WHEN COALESCE(NULLIF(l.unit_cost_cents, 0), NULLIF(p.unit_cost_cents, 0)) > 0
+            THEN COALESCE(NULLIF(l.unit_cost_cents, 0), NULLIF(p.unit_cost_cents, 0))
+            ELSE NULL
+        END AS eff_cost
+    FROM std_sales_order_lines l
+    JOIN std_sales_orders o ON o.order_id = l.order_id
+    LEFT JOIN std_products p ON p.product_id = l.product_id AND p.tenant_id = o.tenant_id
+    WHERE o.tenant_id = :t AND o.business_date >= :ps AND o.business_date < :pe
+      AND o.order_status <> 'pending_confirmation'
+      AND (CAST(:cutoff AS timestamptz) IS NULL OR o.posted_at <= CAST(:cutoff AS timestamptz))
+    UNION ALL
+    SELECT
+        (CASE WHEN r.is_reversal THEN 1 ELSE -1 END) AS sgn,
+        (CASE WHEN COALESCE(rl.is_free_gift, FALSE) THEN 0
+              ELSE rl.trade_qty * rl.trade_unit_price_cents END) AS rev_unit,
+        rl.base_qty,
+        CASE
+            WHEN COALESCE(NULLIF(sol.unit_cost_cents, 0), NULLIF(p.unit_cost_cents, 0)) > 0
+            THEN COALESCE(NULLIF(sol.unit_cost_cents, 0), NULLIF(p.unit_cost_cents, 0))
+            ELSE NULL
+        END AS eff_cost
+    FROM std_return_lines rl
+    JOIN std_returns r ON r.return_id = rl.return_id
+    LEFT JOIN std_sales_order_lines sol
+      ON sol.line_id = rl.source_line_id AND sol.tenant_id = r.tenant_id
+    LEFT JOIN std_products p ON p.product_id = rl.product_id AND p.tenant_id = r.tenant_id
+    WHERE r.tenant_id = :t AND r.business_date >= :ps AND r.business_date < :pe
+      AND r.return_status = 'confirmed'
+      AND (CAST(:cutoff AS timestamptz) IS NULL OR r.posted_at <= CAST(:cutoff AS timestamptz))
+    UNION ALL
+    SELECT
+        (CASE WHEN r.is_reversal THEN 1 ELSE -1 END) AS sgn,
+        r.header_return_amount_cents AS rev_unit,
+        0 AS base_qty,
+        CAST(NULL AS BIGINT) AS eff_cost
+    FROM std_returns r
+    WHERE r.tenant_id = :t AND r.business_date >= :ps AND r.business_date < :pe
+      AND r.return_status = 'confirmed'
+      AND r.header_return_amount_cents IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM std_return_lines rl WHERE rl.return_id = r.return_id)
+      AND (CAST(:cutoff AS timestamptz) IS NULL OR r.posted_at <= CAST(:cutoff AS timestamptz))
+)
 SELECT
-  CAST(COALESCE(SUM(
-    CASE WHEN l.unit_cost_cents IS NULL THEN 0
-         ELSE (CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
-              * (l.trade_qty * l.trade_unit_price_cents
-                 - l.base_qty * l.unit_cost_cents) END
-  ), 0) AS BIGINT),
-  COALESCE(SUM(CASE WHEN l.unit_cost_cents IS NULL THEN 1 ELSE 0 END), 0),
-  CAST(COALESCE(SUM(
-    CASE WHEN l.unit_cost_cents IS NULL THEN
-        (CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
-        * l.trade_qty * l.trade_unit_price_cents ELSE 0 END
-  ), 0) AS BIGINT)
-FROM std_sales_order_lines l
-JOIN std_sales_orders o ON o.order_id = l.order_id
-WHERE o.tenant_id = :t AND o.business_date >= :ps AND o.business_date < :pe
-  AND o.order_status <> 'pending_confirmation'
-  AND NOT l.is_free_gift
+  COALESCE(SUM(
+    CASE WHEN eff_cost IS NULL THEN 0
+         ELSE sgn * (rev_unit - base_qty * eff_cost) END
+  ), 0) AS gp1_dec,
+  COALESCE(SUM(CASE WHEN eff_cost IS NULL THEN 1 ELSE 0 END), 0) AS miss_cnt,
+  COALESCE(SUM(
+    CASE WHEN eff_cost IS NULL THEN sgn * rev_unit ELSE 0 END
+  ), 0) AS miss_rev_dec
+FROM gp_rows
 """
         ),
-        {"t": tenant, "ps": period_start, "pe": period_end},
+        {"t": tenant, "ps": period_start, "pe": period_end, "cutoff": cutoff_at},
     ).one()
-    return int(row[0] or 0), int(row[1] or 0), int(row[2] or 0)
+    gp1 = int(Decimal(str(row[0] or 0)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    miss_cnt = int(row[1] or 0)
+    miss_rev = int(Decimal(str(row[2] or 0)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    return gp1, miss_cnt, miss_rev
 
 
 def ar_balance_cents(
@@ -273,8 +338,10 @@ WHERE tenant_id = :t
     return int(row[0] or 0), (str(row[1]) if row[1] else None)
 
 
-def inventory_value_cents(session: Session, tenant: str) -> tuple[int, int]:
-    """返回 (库存金额, 缺成本品项数)。每仓每品只取最新一张快照。"""
+def inventory_value_cents(
+    session: Session, tenant: str, as_of: str | None = None
+) -> tuple[int, int]:
+    """返回 (库存金额, 缺成本品项数)。每仓每品只取截至 as_of 的最新一张快照。"""
     row = session.execute(
         text(
             """
@@ -283,15 +350,17 @@ WITH latest AS (
         warehouse_id, product_id, on_hand
     FROM std_inventory_snapshots
     WHERE tenant_id = :t
-    ORDER BY warehouse_id, product_id, snapshot_date DESC
+      AND (CAST(:as_of AS date) IS NULL OR snapshot_date <= CAST(:as_of AS date))
+    ORDER BY warehouse_id, product_id, snapshot_date DESC, snapshot_id DESC
 )
 SELECT CAST(COALESCE(SUM(l.on_hand * p.unit_cost_cents), 0) AS BIGINT),
-       COALESCE(SUM(CASE WHEN p.unit_cost_cents IS NULL AND l.on_hand <> 0
+       COALESCE(SUM(CASE WHEN (p.unit_cost_cents IS NULL OR p.unit_cost_cents <= 0)
+                              AND l.on_hand <> 0
                          THEN 1 ELSE 0 END), 0)
 FROM latest l
 JOIN std_products p ON p.product_id = l.product_id
 """
         ),
-        {"t": tenant},
+        {"t": tenant, "as_of": as_of},
     ).one()
     return int(row[0] or 0), int(row[1] or 0)

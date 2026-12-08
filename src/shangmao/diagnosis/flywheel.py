@@ -521,17 +521,32 @@ def run_time_split_backtest(
     min_horizon_days: int = 1,
     metric_scope: MetricScope = "item",
     regime_break_detected: bool = False,
+    rolling_walk_forward: bool = False,
 ) -> TimeSplitBacktestReport:
     """严格时间切分历史滚动回测：与 eval_v2.rolling_backtest 共用时间边界与断点熔断内核。"""
+    def _eval_it(it: TimeSplitBacktestItem) -> None:
+        if rolling_walk_forward:
+            if it.observation_date > cutoff_date:
+                raise ValueError(
+                    f"样本 {it.item_id} 存在未来泄露风险："
+                    f"observation_date={it.observation_date} > cutoff_date={cutoff_date}"
+                )
+            if (it.outcome_date - it.observation_date).days < min_horizon_days:
+                raise ValueError(
+                    f"样本 {it.item_id} 未满最短观测窗：{it.observation_date} -> {it.outcome_date}"
+                )
+        else:
+            validate_time_split_boundary(
+                it.observation_date,
+                cutoff_date,
+                it.outcome_date,
+                embargo_days=embargo_days,
+                min_horizon_days=min_horizon_days,
+                item_id=it.item_id,
+            )
+
     for it in items:
-        validate_time_split_boundary(
-            it.observation_date,
-            cutoff_date,
-            it.outcome_date,
-            embargo_days=embargo_days,
-            min_horizon_days=min_horizon_days,
-            item_id=it.item_id,
-        )
+        _eval_it(it)
 
     n = len(items)
 

@@ -20,6 +20,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -273,12 +274,25 @@ def upsert_signal_event(
     )
 
     is_sf = s_code in SAFETY_FLOOR_SIGNAL_CODES
-    force_reopen = bool(reopen_if_closed) or is_sf
-
-    if force_reopen:
-        # 安全带在抑制窗未过期时也不吞掉，直接恢复 open；常规信号按 reopen_if_closed 重开
+    if is_sf:
+        # 安全带（sf_*）永不永久静默，每次检出强制重开并清零抑制
         status_expr = "'open'"
         suppressed_expr = "NULL"
+    elif reopen_if_closed:
+        # 复发场景：重开已 closed 信号，同时仍严格尊重未到期的手动抑制窗口
+        status_expr = (
+            "CASE"
+            " WHEN sig_signal_events.status = 'suppressed'"
+            "  AND sig_signal_events.suppressed_until > now() THEN 'suppressed'"
+            " ELSE 'open' END"
+        )
+        suppressed_expr = (
+            "CASE"
+            " WHEN sig_signal_events.status = 'suppressed'"
+            "  AND sig_signal_events.suppressed_until > now()"
+            "  THEN sig_signal_events.suppressed_until"
+            " ELSE NULL END"
+        )
     else:
         # 抑制期满自动重开；抑制期内或已关闭保持原状并由下方产出披露
         status_expr = (
@@ -686,6 +700,7 @@ def _verify_level_a_docs_in_db(
     billing_customer_id: int | None = None,
     entity_type: str | None = None,
     entity_id: str | None = None,
+    action_created_at: datetime | None = None,
 ) -> dict[str, Any]:
     """在真实 ERP 单据表中核验所有 erp_doc_nos 存在、已确认未红冲且绑定目标实体（Fable P0-4）。"""
     table_name, col_name = LEVEL_A_DOC_TABLES[doc_type]
@@ -758,10 +773,12 @@ def _verify_level_a_docs_in_db(
         stmt = (
             "SELECT r.doc_no FROM public.std_returns r"
             " WHERE r.tenant_id = :t AND r.doc_no = ANY(:docs)"
+            "   AND r.return_status = 'confirmed'"
             "   AND COALESCE(r.is_reversal, FALSE) = FALSE"
             "   AND NOT EXISTS ("
             "       SELECT 1 FROM public.std_returns rrv"
             "        WHERE rrv.tenant_id = r.tenant_id AND rrv.is_reversal = TRUE"
+            "          AND rrv.return_status = 'confirmed'"
             "          AND rrv.original_doc_id = r.return_id"
             "   )"
             "   AND r.business_date BETWEEN :min_dt AND :max_dt"
@@ -794,16 +811,41 @@ def _verify_level_a_docs_in_db(
             f"{cust_bind}"
         )
     else:
+        po_min_dt = min_dt
+        if action_created_at is not None:
+            created_sh = (
+                action_created_at.astimezone(ZoneInfo("Asia/Shanghai")).date()
+                if action_created_at.tzinfo is not None
+                else action_created_at.date()
+            )
+            if created_sh <= as_of_date:
+                po_min_dt = max(min_dt, created_sh)
+        params["po_min_dt"] = po_min_dt
+        po_sku_clause = ""
+        if entity_type == "product" and isinstance(entity_id, str) and entity_id.strip():
+            params["po_sku"] = entity_id.strip()
+            po_sku_clause = (
+                " AND EXISTS ("
+                "     SELECT 1 FROM public.std_purchase_order_lines pol"
+                "     JOIN public.std_products sp"
+                "       ON sp.product_id = pol.product_id AND sp.tenant_id = :t"
+                "    WHERE pol.po_id = po.po_id AND pol.tenant_id = :t"
+                "      AND sp.sku = :po_sku"
+                " )"
+            )
         stmt = (
             f"SELECT {col_name} FROM {table_name} po"
             f" WHERE po.tenant_id = :t AND po.{col_name} = ANY(:docs)"
+            "   AND po.po_status = 'confirmed'"
             "   AND COALESCE(po.is_reversal, FALSE) = FALSE"
             "   AND NOT EXISTS ("
             "       SELECT 1 FROM public.std_purchase_orders prv"
             "        WHERE prv.tenant_id = po.tenant_id AND prv.is_reversal = TRUE"
+            "          AND prv.po_status = 'confirmed'"
             "          AND prv.original_doc_id = po.po_id"
             "   )"
-            "   AND po.business_date BETWEEN :min_dt AND :max_dt"
+            "   AND po.business_date BETWEEN :po_min_dt AND :max_dt"
+            f"{po_sku_clause}"
         )
     found = set(session.scalars(text(stmt), params).all())
     missing = [d for d in doc_nos if d not in found]
@@ -889,11 +931,13 @@ def _compute_level_b_metric_from_db(
         "   )"
     )
     active_return_filter = (
-        " WHERE r.tenant_id = :t AND COALESCE(r.is_reversal, FALSE) = FALSE"
+        " WHERE r.tenant_id = :t AND r.return_status = 'confirmed'"
+        "   AND COALESCE(r.is_reversal, FALSE) = FALSE"
         "   AND r.business_date BETWEEN :d1 AND :d2"
         "   AND NOT EXISTS ("
         "       SELECT 1 FROM public.std_returns rrv"
         "        WHERE rrv.tenant_id = r.tenant_id AND rrv.is_reversal = TRUE"
+        "          AND rrv.return_status = 'confirmed'"
         "          AND rrv.original_doc_id = r.return_id"
         "          AND rrv.business_date BETWEEN :d1 AND :d2"
         "   )"
@@ -1040,7 +1084,7 @@ def transition_action_status(
         raise ValueError(f"行动 {action_id} 已处于终态 {cur_status}，禁止篡改状态")
     if cur_status == "in_progress" and new_status == "in_progress":
         raise ValueError(f"行动 {action_id} 已处于 in_progress")
-    if new_status == "expired" and as_of_date is not None and as_of_date < cur["due_date"]:
+    if new_status == "expired" and as_of_date is not None and as_of_date <= cur["due_date"]:
         raise ValueError(
             f"行动 {action_id} 截止日为 {cur['due_date'].isoformat()}，尚未到期不可置为 expired"
         )
@@ -1135,14 +1179,16 @@ def verify_and_close_action(
     )
     if isinstance(action_id, bool) or not isinstance(action_id, int) or action_id <= 0:
         raise ValueError("action_id 必须为正整数")
-    eff_date = as_of_date if as_of_date is not None else date.today()
+    eff_date = (
+        as_of_date if as_of_date is not None else datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    )
 
     if s_role == "sales":
         cur = (
             session.execute(
                 text(
                     "SELECT a.action_id, a.signal_id, a.status, a.verification_level,"
-                    "       a.billing_customer_id, s.entity_type, s.entity_id"
+                    "       a.billing_customer_id, a.created_at, s.entity_type, s.entity_id"
                     " FROM act_action_records a"
                     " LEFT JOIN sig_signal_events s"
                     "   ON s.tenant_id = a.tenant_id AND s.signal_id = a.signal_id"
@@ -1158,7 +1204,7 @@ def verify_and_close_action(
             session.execute(
                 text(
                     "SELECT a.action_id, a.signal_id, a.status, a.verification_level,"
-                    "       a.billing_customer_id, s.entity_type, s.entity_id"
+                    "       a.billing_customer_id, a.created_at, s.entity_type, s.entity_id"
                     " FROM act_action_records a"
                     " LEFT JOIN sig_signal_events s"
                     "   ON s.tenant_id = a.tenant_id AND s.signal_id = a.signal_id"
@@ -1191,6 +1237,7 @@ def verify_and_close_action(
             ),
             entity_type=str(cur["entity_type"]) if cur["entity_type"] is not None else None,
             entity_id=str(cur["entity_id"]) if cur["entity_id"] is not None else None,
+            action_created_at=cur["created_at"],
         )
         validated_ev["erp_verified_by_db"] = True
         validated_ev["verified_doc_binding"] = binding_meta
@@ -1223,6 +1270,21 @@ def verify_and_close_action(
             raise ValueError(
                 f"B 级观测 observed_value={validated_ev['observed_value']} "
                 f"与真实库重算值 {obs_val} 不符"
+            )
+        mkey = validated_ev["metric_key"]
+        if mkey in ("order_count", "active_store_count") and not (obs_val > base_val):
+            raise ValueError(
+                f"B 级核验未达改善要求：{mkey} 观测期 {obs_val} 未高于基期 {base_val}，不可闭环"
+            )
+        if mkey == "net_sales_cents" and not (obs_val > base_val and obs_val > 0):
+            raise ValueError(
+                f"B 级核验未达改善要求：net_sales_cents 观测期 {obs_val} "
+                f"未高于基期 {base_val} 且大于 0，不可闭环"
+            )
+        if mkey == "return_count" and not (obs_val < base_val):
+            raise ValueError(
+                f"B 级核验未达改善要求：return_count 观测期 {obs_val} "
+                f"未低于基期 {base_val}，不可闭环"
             )
         validated_ev["baseline_value"] = base_val
         validated_ev["observed_value"] = obs_val
@@ -1491,10 +1553,18 @@ ORDER BY a.due_date ASC, a.action_id ASC
                 session.execute(
                     text(
                         """
-SELECT signal_id, signal_code, severity, title, detail, amount_cents, evidence_docs
-FROM sig_signal_events
-WHERE tenant_id = :t AND status = 'open'
-ORDER BY signal_id ASC
+SELECT s.signal_id, s.signal_code, s.severity, s.title, s.detail, s.amount_cents, s.evidence_docs,
+       s.entity_type, s.entity_id,
+       COALESCE(c_bc.name, c_ent.name) AS customer_name
+FROM sig_signal_events s
+LEFT JOIN std_customers c_bc
+  ON c_bc.tenant_id = s.tenant_id AND c_bc.customer_id = s.billing_customer_id
+LEFT JOIN std_customers c_ent
+  ON c_ent.tenant_id = s.tenant_id
+ AND s.entity_type = 'customer'
+ AND c_ent.customer_id::text = s.entity_id
+WHERE s.tenant_id = :t AND s.status = 'open'
+ORDER BY s.signal_id ASC
 """
                     ),
                     {"t": t_id},
@@ -1542,6 +1612,15 @@ ORDER BY signal_id ASC
             -(amt if amt is not None else -1),
             sig_id,
         )
+        raw_title = str(row["title"])
+        cname = str(row.get("customer_name") or "").strip()
+        eid = str(row.get("entity_id") or "").strip()
+        if cname and cname not in raw_title:
+            sig_title = f"「{cname}」{raw_title}"
+        elif eid and eid not in raw_title:
+            sig_title = f"[{eid}] {raw_title}"
+        else:
+            sig_title = raw_title
         candidates.append(
             (
                 sort_key,
@@ -1550,7 +1629,7 @@ ORDER BY signal_id ASC
                     ref_id=sig_id,
                     signal_code=sig_code,
                     severity=sev,
-                    title=str(row["title"]),
+                    title=sig_title,
                     detail=str(row["detail"]),
                     is_overdue=False,
                     due_date=None,

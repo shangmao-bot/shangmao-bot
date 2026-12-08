@@ -16,7 +16,7 @@ import logging
 import os
 import re
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -25,13 +25,20 @@ from sqlalchemy import Connection, Engine, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from shangmao.db.engine import app_engine
-from shangmao.db.session import system_session
+from shangmao.db.session import rls_session, system_session
 from shangmao.scheduler.jobs import (
     IM_EVENING_WEBHOOKS_JOB_ID,
     IM_MORNING_WEBHOOKS_JOB_ID,
+    V2_MONTHLY_REVIEW_JOB_ID,
+    V2_PATROL_JOB_ID,
+    V2_WEEKLY_BRIEF_JOB_ID,
     V2_WEEKLY_FLYWHEEL_JOB_ID,
+    build_v2_monthly_close_review,
+    build_v2_weekly_brief,
     create_scheduler,
+    on_sync_completed,
     run_im_webhook_briefs_cycle,
+    run_v2_daily_patrol_cycle,
     run_weekly_flywheel_cycle,
 )
 
@@ -90,11 +97,14 @@ class SchedulerRuntime:
         morning_time: str | None = None,
         evening_time: str | None = None,
         http_client_factory: Any | None = None,
+        digest_handler: Any | None = None,
     ) -> None:
         self._requested_enabled = bool(enabled)
         self._engine = engine
         self._lock_key = advisory_lock_key
         self._http_client_factory = http_client_factory
+        self._digest_handler = digest_handler
+        self._webhook_lock = threading.Lock()
         self._morning_hm = parse_hhmm(
             morning_time if morning_time is not None else os.getenv("SMB_IM_MORNING_TIME"),
             default=(8, 30),
@@ -109,6 +119,7 @@ class SchedulerRuntime:
         self._lock_held: bool = False
         self._disabled_reason: str = ""
         self._last_runs: dict[str, dict[str, Any]] = {}
+        self._tenant_digests: dict[str, dict[str, dict[str, Any]]] = {}
         self._retry_stop = threading.Event()
         self._retry_thread: threading.Thread | None = None
 
@@ -177,8 +188,25 @@ class SchedulerRuntime:
             with contextlib.suppress(Exception):
                 conn.close()
 
-    def run_webhook_job(self, report_kind: str) -> dict[str, Any]:
-        """触发期发现全部活跃租户并逐租户隔离执行早/晚报推送（绝不打印 URL）。"""
+    def run_webhook_job(
+        self,
+        report_kind: str,
+        *,
+        respect_subscription_schedule: bool = False,
+    ) -> dict[str, Any]:
+        """触发期发现全部活跃租户并逐租户隔离执行早/晚报推送（加锁防同进程并发双发）。"""
+        with self._webhook_lock:
+            return self._run_webhook_job_locked(
+                report_kind,
+                respect_subscription_schedule=respect_subscription_schedule,
+            )
+
+    def _run_webhook_job_locked(
+        self,
+        report_kind: str,
+        *,
+        respect_subscription_schedule: bool = False,
+    ) -> dict[str, Any]:
         now_sh = datetime.now(ZoneInfo("Asia/Shanghai"))
         today = now_sh.date()
         eng = self._effective_engine()
@@ -224,6 +252,8 @@ class SchedulerRuntime:
                         report_date=today,
                         engine=eng,
                         http_client=hc,
+                        now_sh=now_sh,
+                        respect_subscription_schedule=respect_subscription_schedule,
                     )
                 finally:
                     if hc is not None:
@@ -289,6 +319,202 @@ class SchedulerRuntime:
             self._last_runs[V2_WEEKLY_FLYWHEEL_JOB_ID] = summary
         return summary
 
+    def _discover_operational_tenants(self, eng: Engine) -> list[str]:
+        return discover_active_flywheel_tenants(engine=eng)
+
+    def run_daily_patrol_job(self) -> dict[str, Any]:
+        """每日巡检触发：扫描非 demo 活跃租户并落库信号（BL-09）。"""
+        now_sh = datetime.now(ZoneInfo("Asia/Shanghai"))
+        today = now_sh.date()
+        eng = self._effective_engine()
+        summary: dict[str, Any] = {
+            "job_id": V2_PATROL_JOB_ID,
+            "ran_at": now_sh.isoformat(),
+            "tenants_count": 0,
+            "upserted_signal_count": 0,
+            "error_count": 0,
+        }
+        try:
+            tenants = self._discover_operational_tenants(eng)
+        except Exception as exc:
+            logger.warning("日巡检发现活跃租户失败：%s", type(exc).__name__)
+            summary["error_count"] = 1
+            with self._lock:
+                self._last_runs[V2_PATROL_JOB_ID] = summary
+            return summary
+        summary["tenants_count"] = len(tenants)
+        for tid in tenants:
+            try:
+                res = run_v2_daily_patrol_cycle(
+                    tid,
+                    today,
+                    patrol_user_id="scheduler",
+                    patrol_role="admin",
+                    engine=eng,
+                )
+                summary["upserted_signal_count"] += len(res.get("upserted_signal_ids") or [])
+            except Exception as exc:
+                logger.warning("日巡检租户级异常（已隔离）：%s", type(exc).__name__)
+                summary["error_count"] += 1
+        with self._lock:
+            self._last_runs[V2_PATROL_JOB_ID] = summary
+        return summary
+
+    def _dispatch_digest(self, job_id: str, tenant_id: str, payload: dict[str, Any]) -> None:
+        if self._digest_handler is not None:
+            self._digest_handler(job_id, tenant_id, payload)
+
+    def run_weekly_brief_job(self) -> dict[str, Any]:
+        """每周一简报触发：逐租户生成确定性周报摘要，按租户隔离留存摘要供看板/回调消费（BL-09）。"""
+        now_sh = datetime.now(ZoneInfo("Asia/Shanghai"))
+        today = now_sh.date()
+        eng = self._effective_engine()
+        summary: dict[str, Any] = {
+            "job_id": V2_WEEKLY_BRIEF_JOB_ID,
+            "ran_at": now_sh.isoformat(),
+            "tenants_count": 0,
+            "completed_count": 0,
+            "error_count": 0,
+        }
+        try:
+            tenants = self._discover_operational_tenants(eng)
+        except Exception as exc:
+            logger.warning("周报调度发现活跃租户失败：%s", type(exc).__name__)
+            summary["error_count"] = 1
+            with self._lock:
+                self._last_runs[V2_WEEKLY_BRIEF_JOB_ID] = summary
+            return summary
+        summary["tenants_count"] = len(tenants)
+        for tid in tenants:
+            try:
+                with rls_session(tid, "scheduler", "admin", engine=eng, read_only=True) as ro_s:
+                    brief = build_v2_weekly_brief(ro_s, tid, today)
+                actions_s = brief.get("actions_summary") or {}
+                dirty_s = brief.get("master_dirty_summary") or {}
+                exp_s = brief.get("near_expiry_summary") or {}
+                compact = {
+                    "kind": brief.get("kind"),
+                    "as_of_date": brief.get("as_of_date"),
+                    "active_actions": int(actions_s.get("active_count", 0)),
+                    "overdue_actions": int(actions_s.get("overdue_count", 0)),
+                    "verified_closed_7d": int(actions_s.get("verified_closed_7d", 0)),
+                    "blocking_dirty_count": int(dirty_s.get("blocking_count", 0)),
+                    "near_expiry_sellable_count": int(exp_s.get("sellable_batch_count", 0)),
+                }
+                with self._lock:
+                    self._tenant_digests.setdefault(tid, {})[V2_WEEKLY_BRIEF_JOB_ID] = compact
+                self._dispatch_digest(V2_WEEKLY_BRIEF_JOB_ID, tid, brief)
+                summary["completed_count"] += 1
+            except Exception as exc:
+                logger.warning("周报调度租户级异常（已隔离）：%s", type(exc).__name__)
+                summary["error_count"] += 1
+        with self._lock:
+            self._last_runs[V2_WEEKLY_BRIEF_JOB_ID] = summary
+        return summary
+
+    def run_monthly_review_job(self) -> dict[str, Any]:
+        """每月 1 日月度复盘：自动取上月 vs 上上月，按租户隔离留存结论与回调分发（BL-09）。"""
+        now_sh = datetime.now(ZoneInfo("Asia/Shanghai"))
+        today = now_sh.date()
+        cur_end = today.replace(day=1) - timedelta(days=1)
+        base_end = cur_end.replace(day=1) - timedelta(days=1)
+        cur_period = f"{cur_end.year:04d}-{cur_end.month:02d}"
+        base_period = f"{base_end.year:04d}-{base_end.month:02d}"
+        eng = self._effective_engine()
+        summary: dict[str, Any] = {
+            "job_id": V2_MONTHLY_REVIEW_JOB_ID,
+            "ran_at": now_sh.isoformat(),
+            "baseline_period": base_period,
+            "current_period": cur_period,
+            "tenants_count": 0,
+            "completed_count": 0,
+            "error_count": 0,
+        }
+        try:
+            tenants = self._discover_operational_tenants(eng)
+        except Exception as exc:
+            logger.warning("月度复盘发现活跃租户失败：%s", type(exc).__name__)
+            summary["error_count"] = 1
+            with self._lock:
+                self._last_runs[V2_MONTHLY_REVIEW_JOB_ID] = summary
+            return summary
+        summary["tenants_count"] = len(tenants)
+        for tid in tenants:
+            try:
+                with rls_session(tid, "scheduler", "admin", engine=eng, read_only=True) as ro_s:
+                    rev = build_v2_monthly_close_review(
+                        ro_s, tid, baseline_period=base_period, current_period=cur_period
+                    )
+                wf = rev.get("gross_margin_waterfall") or {}
+                vc = rev.get("voucher_conservation_summary") or {}
+                compact = {
+                    "kind": rev.get("kind"),
+                    "baseline_period": base_period,
+                    "current_period": cur_period,
+                    "waterfall_computable": bool(wf.get("computable")),
+                    "imbalanced_vouchers": int(vc.get("imbalanced_count", 0)),
+                }
+                with self._lock:
+                    self._tenant_digests.setdefault(tid, {})[V2_MONTHLY_REVIEW_JOB_ID] = compact
+                self._dispatch_digest(V2_MONTHLY_REVIEW_JOB_ID, tid, rev)
+                summary["completed_count"] += 1
+            except Exception as exc:
+                logger.warning("月度复盘租户级异常（已隔离）：%s", type(exc).__name__)
+                summary["error_count"] += 1
+        with self._lock:
+            self._last_runs[V2_MONTHLY_REVIEW_JOB_ID] = summary
+        return summary
+
+    def run_evening_fallback_job(self) -> dict[str, Any]:
+        """每日 21:17 晚间未同步兜底巡检，按租户隔离留存小结文本并支持回调发送（BL-09）。"""
+        now_sh = datetime.now(ZoneInfo("Asia/Shanghai"))
+        today = now_sh.date()
+        eng = self._effective_engine()
+        summary: dict[str, Any] = {
+            "job_id": "evening_fallback",
+            "ran_at": now_sh.isoformat(),
+            "tenants_count": 0,
+            "completed_count": 0,
+            "error_count": 0,
+        }
+        try:
+            tenants = self._discover_operational_tenants(eng)
+        except Exception as exc:
+            logger.warning("晚间兜底发现活跃租户失败：%s", type(exc).__name__)
+            summary["error_count"] = 1
+            with self._lock:
+                self._last_runs["evening_fallback"] = summary
+            return summary
+        summary["tenants_count"] = len(tenants)
+        for tid in tenants:
+            try:
+                with rls_session(tid, "scheduler", "admin", engine=eng, read_only=True) as ro_s:
+                    res = on_sync_completed(ro_s, tid, today, cutoff_at=now_sh.isoformat())
+                res_text = str(res.get("text") or "")
+                compact = {
+                    "kind": res.get("kind"),
+                    "as_of_date": today.isoformat(),
+                    "text": res_text,
+                    "text_length": len(res_text),
+                    "has_text": bool(res_text),
+                }
+                with self._lock:
+                    self._tenant_digests.setdefault(tid, {})["evening_fallback"] = compact
+                self._dispatch_digest("evening_fallback", tid, res)
+                summary["completed_count"] += 1
+            except Exception as exc:
+                logger.warning("晚间兜底租户级异常（已隔离）：%s", type(exc).__name__)
+                summary["error_count"] += 1
+        with self._lock:
+            self._last_runs["evening_fallback"] = summary
+        return summary
+
+    def run_webhook_schedule_tick_job(self) -> dict[str, Any]:
+        """每 5 分钟轮询各租户订阅自定义 morning_time / evening_time 到点即发并同日幂等去重。"""
+        morning = self.run_webhook_job("morning", respect_subscription_schedule=True)
+        evening = self.run_webhook_job("evening", respect_subscription_schedule=True)
+        return {"morning": morning, "evening": evening}
+
     def _schedule_boot_retry_locked(self) -> None:
         if self._retry_thread is not None and self._retry_thread.is_alive():
             return
@@ -328,13 +554,31 @@ class SchedulerRuntime:
                 return False
 
             sched = create_scheduler(
+                evening_fallback=self.run_evening_fallback_job,
+                v2_patrol=self.run_daily_patrol_job,
+                v2_weekly_brief=self.run_weekly_brief_job,
                 v2_weekly_flywheel=self.run_weekly_flywheel_job,
-                im_morning_webhooks=lambda: self.run_webhook_job("morning"),
+                v2_monthly_review=self.run_monthly_review_job,
+                im_morning_webhooks=lambda: self.run_webhook_job(
+                    "morning", respect_subscription_schedule=True
+                ),
                 im_morning_hour=self._morning_hm[0],
                 im_morning_minute=self._morning_hm[1],
-                im_evening_webhooks=lambda: self.run_webhook_job("evening"),
+                im_evening_webhooks=lambda: self.run_webhook_job(
+                    "evening", respect_subscription_schedule=True
+                ),
                 im_evening_hour=self._evening_hm[0],
                 im_evening_minute=self._evening_hm[1],
+            )
+            sched.add_job(
+                self.run_webhook_schedule_tick_job,
+                "cron",
+                minute="*/5",
+                id="im_webhook_schedule_tick",
+                replace_existing=True,
+                misfire_grace_time=300,
+                coalesce=True,
+                max_instances=1,
             )
             sched.start()
             self._scheduler = sched
@@ -358,8 +602,13 @@ class SchedulerRuntime:
                     sched.shutdown(wait=False)
             self._release_advisory_lock()
 
-    def status_snapshot(self) -> dict[str, Any]:
-        """返回安全脱敏的调度器状态（仅限 boss/admin，零 URL、零租户明细）。"""
+    def get_tenant_digests(self, tenant_id: str) -> dict[str, dict[str, Any]]:
+        """返回指定单租户的定时摘要（严禁跨租户混排泄漏）。"""
+        with self._lock:
+            return {k: dict(v) for k, v in self._tenant_digests.get(tenant_id, {}).items()}
+
+    def status_snapshot(self, *, tenant_id: str | None = None) -> dict[str, Any]:
+        """返回安全脱敏的调度器状态（仅限 boss/admin，零 URL、零跨租户明细）。"""
         with self._lock:
             running = bool(self._scheduler is not None and self._scheduler.running)
             next_runs: dict[str, str | None] = {}
@@ -367,7 +616,7 @@ class SchedulerRuntime:
                 for job in self._scheduler.get_jobs():
                     nrt = getattr(job, "next_run_time", None)
                     next_runs[job.id] = nrt.isoformat() if nrt is not None else None
-            return {
+            out: dict[str, Any] = {
                 "enabled": self._requested_enabled and self._is_blocked_by_env() is None,
                 "running": running,
                 "lock_held": self._lock_held,
@@ -378,3 +627,8 @@ class SchedulerRuntime:
                 "next_runs": next_runs,
                 "last_runs": {k: dict(v) for k, v in self._last_runs.items()},
             }
+            if tenant_id is not None:
+                out["tenant_digests"] = {
+                    k: dict(v) for k, v in self._tenant_digests.get(tenant_id, {}).items()
+                }
+            return out

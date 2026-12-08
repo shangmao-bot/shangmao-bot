@@ -22,6 +22,7 @@ from shangmao.api.cockpit_queries_core import (
     _meta,
     _sales_cust_scope_sql,
     _unallocated_header_return_scope,
+    gp1_agg_select_sql,
     median_quadrant,
     safe_ratio_pct,
     table_has_rows,
@@ -83,18 +84,7 @@ def query_products(
     cte, params = _filtered_sales_base_sql(viewer, filters, include_cost=can_cost)
     as_of_d = date.fromisoformat(filters.as_of_date)
     w7_start = (as_of_d - timedelta(days=6)).isoformat()
-    gp_cols = (
-        ", CAST(COALESCE(SUM(CASE WHEN fl.kind='sale' AND fl.missing_cost_flag=0"
-        " THEN fl.net_amount - fl.cost_amount ELSE 0 END),0) AS BIGINT) AS gp1_cents"
-        ", CAST(COALESCE(SUM(CASE WHEN fl.kind='sale' AND fl.missing_cost_flag=0"
-        " THEN fl.net_amount ELSE 0 END),0) AS BIGINT) AS cov_cents"
-        ", COALESCE(SUM(CASE WHEN fl.kind='sale' AND fl.missing_cost_flag=0"
-        " THEN 1 ELSE 0 END),0) AS cov_cost_rows"
-        ", COALESCE(SUM(CASE WHEN fl.kind='sale'"
-        " THEN fl.missing_cost_flag ELSE 0 END),0) AS miss_cost_rows"
-        if can_cost
-        else ""
-    )
+    gp_cols = gp1_agg_select_sql("fl", round_int=True) if can_cost else ""
     sku_rows = session.execute(
         text(
             f"""
@@ -263,7 +253,7 @@ def query_products(
             f"""
             {cte}
             SELECT fl.base_category AS category,
-                   COUNT(DISTINCT fl.sku) AS sku_count,
+                   COUNT(DISTINCT CASE WHEN fl.kind = 'sale' THEN fl.sku END) AS sku_count,
                    COUNT(DISTINCT CASE WHEN fl.kind='sale' AND NOT fl.is_reversal
                                             AND c.customer_role='terminal'
                                        THEN fl.store_id END) AS ordered_terminals,
@@ -660,18 +650,7 @@ def query_efficiency(
         if l1_ok and not has_assign and _has_raw_order_salesperson(session, viewer):
             can_cost = viewer.role in COST_VISIBLE_ROLES
             cte, params = _filtered_sales_base_sql(viewer, filters, include_cost=can_cost)
-            gp_sql = (
-                ", CAST(COALESCE(SUM(CASE WHEN fl.kind='sale' AND fl.missing_cost_flag=0"
-                " THEN fl.net_amount - fl.cost_amount ELSE 0 END),0) AS BIGINT) AS gp1_cents"
-                ", CAST(COALESCE(SUM(CASE WHEN fl.kind='sale' AND fl.missing_cost_flag=0"
-                " THEN fl.net_amount ELSE 0 END),0) AS BIGINT) AS cov_cents"
-                ", COALESCE(SUM(CASE WHEN fl.kind='sale' AND fl.missing_cost_flag=0"
-                " THEN 1 ELSE 0 END),0) AS cov_cost_rows"
-                ", COALESCE(SUM(CASE WHEN fl.kind='sale'"
-                " THEN fl.missing_cost_flag ELSE 0 END),0) AS miss_cost_rows"
-                if can_cost
-                else ""
-            )
+            gp_sql = gp1_agg_select_sql("fl", round_int=True) if can_cost else ""
             ot_rows = session.execute(
                 text(
                     f"""
@@ -842,18 +821,7 @@ def query_efficiency(
         )
 
     cte, params = _filtered_sales_base_sql(viewer, filters, include_cost=can_cost)
-    gp_sql = (
-        ", CAST(COALESCE(SUM(CASE WHEN fl.kind='sale' AND fl.missing_cost_flag=0"
-        " THEN fl.net_amount - fl.cost_amount ELSE 0 END),0) AS BIGINT) AS gp1_cents"
-        ", CAST(COALESCE(SUM(CASE WHEN fl.kind='sale' AND fl.missing_cost_flag=0"
-        " THEN fl.net_amount ELSE 0 END),0) AS BIGINT) AS cov_cents"
-        ", COALESCE(SUM(CASE WHEN fl.kind='sale' AND fl.missing_cost_flag=0"
-        " THEN 1 ELSE 0 END),0) AS cov_cost_rows"
-        ", COALESCE(SUM(CASE WHEN fl.kind='sale'"
-        " THEN fl.missing_cost_flag ELSE 0 END),0) AS miss_cost_rows"
-        if can_cost
-        else ""
-    )
+    gp_sql = gp1_agg_select_sql("fl", round_int=True) if can_cost else ""
     rep_sales_rows = session.execute(
         text(
             f"""

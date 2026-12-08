@@ -16,7 +16,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from sqlalchemy import text
@@ -24,6 +24,11 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from shangmao.money import round_cents_decimal
+
+
+def _fmt_yuan(cents: int) -> str:
+    val = (Decimal(int(cents)) / Decimal(100)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return f"¥{val:,.2f}"
 
 SEVERITY_CRITICAL = "critical"
 SEVERITY_WARNING = "warning"
@@ -257,7 +262,8 @@ GROUP BY COALESCE(c.billing_customer_id, la.customer_id), e.name, e.payment_term
             }
             if dangling and int(pos_bal or 0) > 0:
                 dangling_discs.append(
-                    f"sf_01 结算主体 {eid} 档案缺失或权限不可见（关联应收 {int(pos_bal)} cents），"
+                    f"sf_01 结算主体 {eid} 档案缺失或权限不可见"
+                    f"（关联应收 {_fmt_yuan(int(pos_bal))}），"
                     "按缺账期处理，绝不报平安"
                 )
         if null_cust_cnt > 0:
@@ -298,6 +304,13 @@ LEFT JOIN std_customers e
      )
  AND e.tenant_id = :t
 WHERE o.tenant_id = :t AND NOT o.is_reversal
+  AND o.order_status = 'confirmed'
+  AND NOT EXISTS (
+      SELECT 1 FROM std_sales_orders rv
+       WHERE rv.tenant_id = o.tenant_id AND rv.is_reversal = TRUE
+         AND rv.order_status = 'confirmed' AND rv.original_doc_id = o.order_id
+         AND rv.business_date <= :as_of
+  )
   AND o.business_date <= :as_of
   AND e.payment_term_days IS NOT NULL
   AND o.business_date < :as_of - e.payment_term_days
@@ -330,19 +343,26 @@ ORDER BY o.business_date
             if docs_zero:
                 sample_docs = ",".join(docs_zero[:5])
                 zero_ar_overdue_discs.append(
-                    f"sf_01 结算主体 {info['name']}（#{entity_id}）最新应收快照余额 {total} cents，"
+                    f"sf_01 结算主体 {info['name']}（#{entity_id}）"
+                    f"最新应收快照余额 {_fmt_yuan(total)}，"
                     f"但存在超过账期订单 {len(docs_zero)} 张（样例单号：{sample_docs}），"
                     "请核对收款核销记录确认是否已清账"
                 )
             continue
         if total >= credit_limit_cents:
+            stores_cnt = int(info["debtor_stores"])
+            store_note = (
+                f"（{stores_cnt} 家门店有欠款，小额多门店累计）"
+                if stores_cnt > 1
+                else f"（{stores_cnt} 家门店有欠款）"
+            )
             alerts.append(
                 _alert(
                     "sf_01_ar_overdue_or_credit_breach",
                     SEVERITY_CRITICAL,
-                    f"结算主体 {info['name']} 应收累计 {total} cents "
-                    f"（{info['debtor_stores']} 家门店有欠款，小额多门店累计）"
-                    f"超过授信线 {credit_limit_cents} cents",
+                    f"结算主体 {info['name']} 应收累计 {_fmt_yuan(total)}"
+                    f"{store_note}"
+                    f"超过授信线 {_fmt_yuan(credit_limit_cents)}",
                     amount_cents=total,
                     billing_customer_id=entity_id,
                     source_entity_key=f"credit:{entity_id}",
@@ -353,7 +373,7 @@ ORDER BY o.business_date
                 _alert(
                     "sf_01_ar_overdue_or_credit_breach",
                     SEVERITY_CRITICAL,
-                    f"结算主体 {info['name']} 缺合同账期但仍有应收余额 {total} cents，"
+                    f"结算主体 {info['name']} 缺合同账期但仍有应收余额 {_fmt_yuan(total)}，"
                     "无法判定是否超账期，绝不报平安",
                     amount_cents=total,
                     billing_customer_id=entity_id,
@@ -368,7 +388,7 @@ ORDER BY o.business_date
                 _alert(
                     "sf_01_ar_overdue_or_credit_breach",
                     SEVERITY_CRITICAL,
-                    f"结算主体 {info['name']} 有欠款 {total} cents 且存在超过账期"
+                    f"结算主体 {info['name']} 有欠款 {_fmt_yuan(total)} 且存在超过账期"
                     f"（{int(info['term'])} 天）的订单 {len(docs)} 张（未核销状态待核）",
                     amount_cents=total,
                     billing_customer_id=entity_id,
@@ -470,8 +490,8 @@ ORDER BY p.doc_no
     for doc_no, amount, allocated, unverified, order_docs, entity_id in rows:
         if int(unverified) > 0:
             unverified_alloc_discs.append(
-                f"sf_02 收款单 {doc_no} 有 {int(unverified)} cents 核销对应订单不可见或不存在，"
-                "无法核验核销去向"
+                f"sf_02 收款单 {doc_no} 有 {_fmt_yuan(int(unverified))} "
+                "核销对应订单不可见或不存在，无法核验核销去向"
             )
         gap = int(amount) - int(allocated)
         docs = [str(doc_no)] + [str(d) for d in order_docs]
@@ -482,8 +502,9 @@ ORDER BY p.doc_no
                 _alert(
                     "sf_02_payment_vs_ar_gap",
                     SEVERITY_CRITICAL,
-                    f"收款单 {doc_no} 实收 {int(amount)} cents、已核销 {int(allocated)} cents，"
-                    f"{direction}，缺口 {abs(gap)} cents",
+                    f"收款单 {doc_no} 实收 {_fmt_yuan(int(amount))}、"
+                    f"已核销 {_fmt_yuan(int(allocated))}，"
+                    f"{direction}，缺口 {_fmt_yuan(abs(gap))}",
                     amount_cents=abs(gap),
                     billing_customer_id=eid,
                     evidence_docs=docs[:8],
@@ -515,8 +536,8 @@ ORDER BY p.doc_no
                 _alert(
                     "sf_02_payment_vs_ar_gap",
                     SEVERITY_CRITICAL,
-                    f"结算主体 #{eid} 多笔收款单累计{direction}缺口 {cum_gap} cents"
-                    f"（拆单累计已达阈值 {ar_gap_limit_cents} cents）",
+                    f"结算主体 #{eid} 多笔收款单累计{direction}缺口 {_fmt_yuan(cum_gap)}"
+                    f"（拆单累计已达阈值 {_fmt_yuan(ar_gap_limit_cents)}）",
                     amount_cents=cum_gap,
                     billing_customer_id=eid,
                     evidence_docs=dedup_docs,
@@ -639,6 +660,15 @@ LEFT JOIN std_customers c ON c.customer_id = r.customer_id AND c.tenant_id = :t
 WHERE r.tenant_id = :t
   AND r.return_status = 'confirmed'
   AND r.business_date <= :as_of
+  AND (
+      r.is_reversal = TRUE
+      OR NOT EXISTS (
+          SELECT 1 FROM std_returns rrv
+           WHERE rrv.tenant_id = r.tenant_id AND rrv.is_reversal = TRUE
+             AND rrv.return_status = 'confirmed' AND rrv.original_doc_id = r.return_id
+             AND rrv.business_date <= :as_of
+      )
+  )
 """,
         {"t": tenant_id, "as_of": as_of_date},
         disclosures,
@@ -660,8 +690,8 @@ WHERE r.tenant_id = :t
                     _alert(
                         "sf_04_large_return_or_reversal",
                         SEVERITY_CRITICAL,
-                        f"退货单 {doc_no} 单笔金额 {amt} cents "
-                        f"超过大额线 {large_return_cents} cents（原因：{reason or '未填'}）",
+                        f"退货单 {doc_no} 单笔金额 {_fmt_yuan(amt)} "
+                        f"超过大额线 {_fmt_yuan(large_return_cents)}（原因：{reason or '未填'}）",
                         amount_cents=amt,
                         billing_customer_id=int(entity_id) if entity_id is not None else None,
                         evidence_docs=[str(doc_no)],
@@ -706,7 +736,8 @@ SELECT o.doc_no, o.business_date, o.is_reversal, o.original_doc_id,
        o.billing_customer_id AS entity_id
 FROM std_sales_orders o
 LEFT JOIN std_sales_orders orig ON orig.order_id = o.original_doc_id AND orig.tenant_id = :t
-WHERE o.tenant_id = :t AND o.is_reversal AND o.business_date <= :as_of
+WHERE o.tenant_id = :t AND o.is_reversal AND o.order_status = 'confirmed'
+  AND o.business_date <= :as_of
 """,
         {"t": tenant_id, "as_of": as_of_date},
         disclosures,
@@ -785,6 +816,14 @@ FROM std_policies p
 JOIN std_sales_order_lines l ON l.gift_promo_id = p.policy_id AND l.tenant_id = :t
 JOIN std_sales_orders o ON o.order_id = l.order_id AND o.tenant_id = :t
 WHERE p.tenant_id = :t
+  AND o.order_status = 'confirmed'
+  AND NOT o.is_reversal
+  AND NOT EXISTS (
+      SELECT 1 FROM std_sales_orders rv
+       WHERE rv.tenant_id = o.tenant_id AND rv.is_reversal = TRUE
+         AND rv.order_status = 'confirmed' AND rv.original_doc_id = o.order_id
+         AND rv.business_date <= :as_of
+  )
   AND p.valid_to < :as_of
   AND o.business_date > p.valid_to
   AND o.business_date <= :as_of
@@ -858,6 +897,12 @@ JOIN std_sales_orders o ON o.order_id = l.order_id AND o.tenant_id = :t
 LEFT JOIN std_products p ON p.product_id = l.product_id AND p.tenant_id = :t
 WHERE l.tenant_id = :t AND NOT l.is_free_gift
   AND o.order_status = 'confirmed' AND COALESCE(o.is_reversal, FALSE) = FALSE
+  AND NOT EXISTS (
+      SELECT 1 FROM std_sales_orders rv
+       WHERE rv.tenant_id = o.tenant_id AND rv.is_reversal = TRUE
+         AND rv.order_status = 'confirmed' AND rv.original_doc_id = o.order_id
+         AND rv.business_date <= :as_of
+  )
   AND o.business_date <= :as_of
   AND l.trade_qty > 0 AND l.base_qty > 0
   AND l.unit_cost_cents IS NOT NULL AND l.unit_cost_cents > 0
@@ -878,15 +923,16 @@ WHERE l.tenant_id = :t AND NOT l.is_free_gift
                 )
             if t_qty == b_qty:
                 inv_detail = (
-                    f"订单 {doc_no} 的 {sku_label} 成本倒挂：售价 {int(price)} cents "
-                    f"< 成本 {int(cost)} cents，行亏损 {int(loss)} cents"
+                    f"订单 {doc_no} 的 {sku_label} 成本倒挂：售价 {_fmt_yuan(int(price))} "
+                    f"< 成本 {_fmt_yuan(int(cost))}，行亏损 {_fmt_yuan(int(loss))}"
                 )
             else:
                 line_rev = round_cents_decimal(Decimal(str(t_qty)) * Decimal(int(price)))
                 line_cost = round_cents_decimal(Decimal(str(b_qty)) * Decimal(int(cost)))
                 inv_detail = (
-                    f"订单 {doc_no} 的 {sku_label} 成本倒挂（多单位）：行收入 {line_rev} cents "
-                    f"< 行成本 {line_cost} cents，行亏损 {int(loss)} cents"
+                    f"订单 {doc_no} 的 {sku_label} 成本倒挂（多单位）："
+                    f"行收入 {_fmt_yuan(line_rev)} "
+                    f"< 行成本 {_fmt_yuan(line_cost)}，行亏损 {_fmt_yuan(int(loss))}"
                 )
             alerts.append(
                 _alert(
@@ -914,7 +960,14 @@ FROM std_sales_order_lines l
 JOIN std_sales_orders o ON o.order_id = l.order_id AND o.tenant_id = :t
 LEFT JOIN std_products p ON p.product_id = l.product_id AND p.tenant_id = :t
 WHERE l.tenant_id = :t AND NOT l.is_free_gift
+  AND o.order_status = 'confirmed'
   AND NOT o.is_reversal
+  AND NOT EXISTS (
+      SELECT 1 FROM std_sales_orders rv
+       WHERE rv.tenant_id = o.tenant_id AND rv.is_reversal = TRUE
+         AND rv.order_status = 'confirmed' AND rv.original_doc_id = o.order_id
+         AND rv.business_date <= :as_of
+  )
   AND o.business_date <= :as_of
   AND (l.unit_cost_cents IS NULL OR l.unit_cost_cents <= 0)
 GROUP BY COALESCE(p.sku, 'product#' || l.product_id::text)
@@ -946,19 +999,27 @@ ORDER BY COUNT(*) DESC, COALESCE(p.sku, 'product#' || l.product_id::text) ASC
         )
 
     # LEFT JOIN std_warehouses / std_products，防主数据不可见静默漏报临期（Fable P1-4）；
-    # 按 (warehouse_id, product_id, expiry_date) 分批次取最新快照，防远期新批次覆盖临期老批次
+    # 按 (warehouse_id, product_id) 取截至 as_of 的最新快照，防止已出清/替换的旧效期批次复活告警
     expiry_rows = _query(
         session,
         """
-SELECT DISTINCT ON (s.warehouse_id, s.product_id, COALESCE(s.expiry_date, DATE '9999-12-31'))
-       s.snapshot_id, s.on_hand, s.expiry_date, s.warehouse_id, s.product_id,
+WITH latest_snap AS (
+    SELECT warehouse_id, product_id, MAX(snapshot_date) AS max_date
+    FROM std_inventory_snapshots
+    WHERE tenant_id = :t AND snapshot_date <= :as_of
+    GROUP BY warehouse_id, product_id
+)
+SELECT s.snapshot_id, s.on_hand, s.expiry_date, s.warehouse_id, s.product_id,
        w.name AS warehouse_name, w.is_sellable, p.sku, p.unit_cost_cents
 FROM std_inventory_snapshots s
+JOIN latest_snap ls
+  ON ls.warehouse_id = s.warehouse_id
+ AND ls.product_id = s.product_id
+ AND ls.max_date = s.snapshot_date
 LEFT JOIN std_warehouses w ON w.warehouse_id = s.warehouse_id AND w.tenant_id = :t
 LEFT JOIN std_products p ON p.product_id = s.product_id AND p.tenant_id = :t
-WHERE s.tenant_id = :t AND s.snapshot_date <= :as_of
-ORDER BY s.warehouse_id, s.product_id, COALESCE(s.expiry_date, DATE '9999-12-31'),
-         s.snapshot_date DESC, s.snapshot_id DESC
+WHERE s.tenant_id = :t
+ORDER BY s.warehouse_id, s.product_id, s.expiry_date ASC NULLS LAST, s.snapshot_id DESC
 """,
         {"t": tenant_id, "as_of": as_of_date},
         disclosures,

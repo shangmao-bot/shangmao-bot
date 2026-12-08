@@ -40,17 +40,18 @@ _P = ParamSpec("_P")
 
 
 def _surface_zero_egress(fn: Callable[_P, dict[str, Any]]) -> Callable[_P, dict[str, Any]]:
-    """把零外传拦截翻译为 MCP 客户端可见的预期错误。
+    """把零外传拦截与业务校验/权限错误翻译为 MCP 客户端可见的 ToolError。
 
     mcp>=2.3 把工具抛出的非 ToolError 异常一律视为崩溃，只向客户端回传通用文案
-    `Error executing tool <name>`；零外传拦截是有意的拒绝，必须让调用方明确看到错误码。
+    `Error executing tool <name>`；业务拒答、参数校验错误与未命中查寻属于预期拒绝，
+    必须让调用方明确看到提示信息。
     """
 
     @functools.wraps(fn)
     def _wrapped(*args: _P.args, **kwargs: _P.kwargs) -> dict[str, Any]:
         try:
             return fn(*args, **kwargs)
-        except ZeroEgressBlockedError as exc:
+        except (ZeroEgressBlockedError, PermissionError, ValueError, LookupError) as exc:
             raise ToolError(str(exc)) from exc
 
     return _wrapped

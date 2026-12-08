@@ -570,6 +570,7 @@ ORDER BY s.warehouse_id, s.product_id, s.snapshot_date DESC, s.snapshot_id DESC
         "如同一仓库内同商品存在多批次未分批建档，请以仓内实批为准"
     ]
     invisible_discs: list[str] = []
+    unsellable_discs: list[str] = []
     missing_expiry_discs: list[str] = []
     missing_cost_discs: list[str] = []
     missing_shelf_life_count = 0
@@ -677,6 +678,13 @@ ORDER BY s.warehouse_id, s.product_id, s.snapshot_date DESC, s.snapshot_id DESC
             continue
 
         if not bool(is_sellable):
+            exp_note = (
+                f"（效期 {expiry_dt.isoformat()}）" if expiry_dt is not None else "（无效期）"
+            )
+            unsellable_discs.append(
+                f"非可售隔离仓 {wh_label}[{wh_type_str}]/{sku_label} 结存 {on_hand}{exp_note}，"
+                "未计入可售临期清库池，已单列披露"
+            )
             continue
 
         if expiry_dt is None:
@@ -780,6 +788,13 @@ ORDER BY s.warehouse_id, s.product_id, s.snapshot_date DESC, s.snapshot_id DESC
         invisible_discs,
         lambda rem, tot: (
             f"另有 {rem} 条库存批次（合计 {tot} 条）仓库主数据不可见，未能核验可售/残次隔离"
+        ),
+    )
+    _cap_disclosures(
+        disclosures,
+        unsellable_discs,
+        lambda rem, tot: (
+            f"另有 {rem} 条非残次不可售/虚拟隔离仓批次（合计 {tot} 条）未计入可售清库池"
         ),
     )
     _cap_disclosures(

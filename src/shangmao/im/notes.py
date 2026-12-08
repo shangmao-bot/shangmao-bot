@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -67,6 +68,58 @@ class NoteResult:
     duplicated: bool = False
 
 
+_EXPLICIT_REASSIGN_RE = re.compile(r"^改(?:成|为|到|记到|记为|[：:\s]+)\s*(.+)$")
+_NON_STORE_REASSIGN_RE = re.compile(
+    r"^(?:明[天日]|后天|大后天|今天|今日|本?周[一二三四五六日天]|下周|月[初底中]|"
+    r"[一二三四五六七八九十\d]+[天日号周月点件箱瓶元块]|"
+    r"(?:一下|价格|地址|时间|日期|送货|配送|陈列|数量|促销))"
+)
+_COMMON_NON_REASSIGN_PREFIXES: tuple[str, ...] = (
+    "改天",
+    "改日",
+    "改期",
+    "改价",
+    "改单",
+    "改货",
+    "改款",
+    "改数",
+    "改陈列",
+    "改送",
+    "改约",
+    "改签",
+    "改址",
+    "改配",
+    "改了",
+    "改一",
+    "改下",
+    "改善",
+    "改进",
+    "改造",
+    "改动",
+    "改好",
+)
+
+
+def _extract_reassign_target(body: str) -> str | None:
+    """仅当显式表达改记目标客户时提取店名，严防正常笔记（如'改天去顺发超市送货'）被劫持。"""
+    if any(body.startswith(pfx) for pfx in _COMMON_NON_REASSIGN_PREFIXES):
+        return None
+    if any(ch in body for ch in ("，", ",", "。", "！", "!", "？", "?")):
+        return None
+    m = _EXPLICIT_REASSIGN_RE.match(body)
+    if m:
+        cand = m.group(1).strip()
+        if not cand or len(cand) > 32 or _NON_STORE_REASSIGN_RE.match(cand):
+            return None
+        return cand
+    if not body.startswith("改") or len(body) <= 1 or len(body) > 20:
+        return None
+    cand_short = body[1:].strip()
+    if not cand_short or _NON_STORE_REASSIGN_RE.match(cand_short):
+        return None
+    return cand_short
+
+
 def handle_note_message(
     session: Session, msg: InboundMessage, *, user_id: str
 ) -> NoteResult:
@@ -85,12 +138,12 @@ def handle_note_message(
         )
         return NoteResult("已撤回你上一条留言。", int(state["record_id"]))
 
-    if body.startswith("改") and len(body) > 1:
-        spoken = body[1:].strip()
+    reassign_spoken = _extract_reassign_target(body)
+    if reassign_spoken is not None:
         state = _latest_note_state(session, msg.tenant_id, user_id)
         if state is None or state["withdrawn"]:
             return NoteResult("没有可更正的留言。", None)
-        r = resolve_customer(session, msg.tenant_id, spoken)
+        r = resolve_customer(session, msg.tenant_id, reassign_spoken)
         if isinstance(r, Resolved):
             session.execute(
                 text("UPDATE im_note_state SET customer_id = :c WHERE record_id = :r"),
@@ -98,9 +151,9 @@ def handle_note_message(
             )
             return NoteResult(f"已改记到 {r.name}。", int(state["record_id"]))
         if isinstance(r, Ambiguous):
-            return NoteResult(f"「{spoken}」有多家候选：{r.prompt_options()}，"
+            return NoteResult(f"「{reassign_spoken}」有多家候选：{r.prompt_options()}，"
                               "请回复完整店名。", int(state["record_id"]))
-        return NoteResult(f"没找到「{spoken}」这家店，留言维持原样。",
+        return NoteResult(f"没找到「{reassign_spoken}」这家店，留言维持原样。",
                           int(state["record_id"]))
 
     rec = add_record(

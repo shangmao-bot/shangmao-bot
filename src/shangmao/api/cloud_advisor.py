@@ -72,7 +72,47 @@ logger = logging.getLogger("shangmao.cloud_advisor")
 ADVISOR_DELIVERY_TTL_SECONDS = 86_400
 ORPHAN_EPHEMERAL_KEY_MAX_AGE_SECONDS = 25 * 3600
 CONFIRM_TOKEN_TTL_SECONDS = 600
-CACHE_RENDER_SCHEMA_VER = "v1.7.2"
+CACHE_RENDER_SCHEMA_VER = "v1.7.3"
+_LEGACY_SCORE_DISC_RE = re.compile(
+    r"(?:·\s*)?(?:本次实扣\s*\d+\s*积分(?:\s*·\s*剩余\s*\d+\s*积分)?|"
+    r"0\s*(?:积分|扣分)|实扣\s*\d+\s*分)"
+)
+
+
+def _strip_public_citations(raw_cites: Any) -> dict[str, Any]:
+    """仅保留脱敏计数元数据，严禁向 HTTP 响应暴露专家标签或方法论技能名。"""
+    if not isinstance(raw_cites, dict):
+        return {}
+    return {
+        ck: max(0, cv)
+        for ck, cv in raw_cites.items()
+        if isinstance(ck, str)
+        and ck.endswith("_count")
+        and isinstance(cv, int)
+        and not isinstance(cv, bool)
+    }
+
+
+def _sanitize_stored_response_dict(stored: Any) -> Any:
+    """兜底清洗旧版 24h 存库响应：去模型标识、去方法论卡片/技能名、去旧逐次积分文案。"""
+    if not isinstance(stored, dict):
+        return stored
+    out = dict(stored)
+    out["cloud_model_tier"] = ""
+    out["cloud_citations"] = _strip_public_citations(out.get("cloud_citations"))
+    raw_jc = out.get("judgment_context")
+    if isinstance(raw_jc, list):
+        out["judgment_context"] = [
+            it
+            for it in raw_jc
+            if not (isinstance(it, dict) and it.get("kind") == "industry_framing")
+        ]
+    disc = out.get("disclosure")
+    if isinstance(disc, str) and disc:
+        cleaned_disc = _LEGACY_SCORE_DISC_RE.sub("", disc)
+        cleaned_disc = re.sub(r"\s*·\s*·\s*", " · ", cleaned_disc).strip(" ·")
+        out["disclosure"] = cleaned_disc
+    return out
 HKDF_INFO = b"zhuoke-cloud-advisor-v1"
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
@@ -2132,6 +2172,8 @@ def lookup_cloud_advisor_cache(
                 "cloud_credits_charged": 0,
                 "cloud_cache_hit": True,
                 "cloud_actual_tier": tier,
+                "cloud_model_tier": "",
+                "cloud_citations": _strip_public_citations(cached.cloud_citations),
                 "route_decision": "cache_hit",
                 "cloud_cta": None,
                 "judgment_context": [
@@ -2438,8 +2480,7 @@ def evaluate_cloud_advisor_eligibility(
         return (
             False,
             "daily_cap_exceeded",
-            f"今日个人云端积分消耗已达上限（{daily_used}/{cfg.per_user_daily_credit_cap} 分），"
-            "已自动切换本机台账直查",
+            "今日个人云端分析已达每日上限，已自动切换本机台账直查",
         )
     return True, "ok", ""
 
@@ -3247,20 +3288,20 @@ def submit_cloud_advisor_job(
         if err_code == "tariff_changed":
             raise CloudAdvisorError(
                 "tariff_changed",
-                str(detail.get("message") or "云端积分单价已更新，请按最新价目确认后重试"),
+                "云端服务配置已更新，请重新确认专家档位后重试",
                 409,
                 err_extra or detail,
             )
         if err_code == "client_assets_stale":
             raise CloudAdvisorError(
                 "client_assets_stale",
-                str(detail.get("message") or "检测到旧版页面缓存，请刷新页面后重试（本次 0 扣分）"),
+                "检测到旧版页面缓存，请刷新页面后重试",
                 409,
                 err_extra or detail,
             )
         raise CloudAdvisorError(
             err_code or "cloud_conflict",
-            str(detail.get("message") or "请求冲突，请重新发起"),
+            "请求状态已变更，请重新发起",
             409,
             err_extra or detail,
         )
@@ -3282,13 +3323,13 @@ def submit_cloud_advisor_job(
         if err_code == "user_fault_circuit_open":
             raise CloudAdvisorError(
                 "user_fault_circuit_open",
-                "今日异常免扣已达安全上限，已为您直出本机免费账本数字",
+                "今日云端异常触发安全保护，已为您直出本机账本数字",
                 429,
                 err_extra,
             )
         raise CloudAdvisorError(
             err_code or "cloud_busy",
-            str(detail.get("message") or "云端专家通道繁忙或已达限频上限，请稍后再试"),
+            "云端专家通道繁忙或已达限频上限，请稍后再试",
             429,
             err_extra,
         )
@@ -3410,7 +3451,7 @@ def ack_cloud_advisor_job(
 
 
 _CLOUD_FAILED_MSG = (
-    "云端深度分析未能完成，已保留本机确定性台账结论（扣分以云端账单为准）"
+    "云端专家分析未能完成，已保留本机确定性台账结论（费用以账户明细为准）"
 )
 
 
@@ -3420,17 +3461,16 @@ def _sanitize_job_ref(raw_id: Any) -> str:
 
 
 def _build_charge_fallback_hint(ctx: _LocalJobContext, auth_credits_charged: int) -> str:
-    """生成客观准确的退回/扣费提示，脱敏任务单号并避免未预占时误报已退还占用。"""
+    """生成客观准确的回退提示，脱敏任务单号且不在对话区暴露逐次积分数字。"""
     if auth_credits_charged <= 0:
-        return "本次 0 扣分"
+        return "本次未产生费用"
     safe_job = _sanitize_job_ref(ctx.cloud_job_id)
     has_reserved = (
         ctx.reserved_auto_standard_credits > 0 or ctx.reserved_admin_auto_expert_credits > 0
     )
     refund_note = "已退还本机自动封顶占用，" if has_reserved else ""
     return (
-        f"本次云端账单实扣 {auth_credits_charged} 分"
-        f"（任务单号 {safe_job}，{refund_note}可凭单号联系客服免扣退分）"
+        f"已按账户明细结算（任务单号 {safe_job}，{refund_note}如有疑问可凭单号联系客服核对）"
     )
 
 
@@ -3760,32 +3800,9 @@ def _decrypt_and_assemble_reply(
     # 正式版界面仅保留公司自有判断依据，绝不把行业方法论框架/专家技能卡片暴露到对话底部
     kb_items = [it for it in ctx.local_draft.judgment_context if it.kind != "industry_framing"]
 
-    model_tier = re.sub(r"[^A-Za-z0-9_.-]", "", str(clear.get("model_tier") or ""))[:32]
+    # P0-2：公网/前端 HTTP 响应不暴露底层模型标识、专家标签或闭源技能名，仅保留脱敏计数
     degraded = str(clear.get("degraded_mode") or "")
-    safe_cites: dict[str, Any] = {}
-    if isinstance(cites, dict):
-        if isinstance(cites.get("expert_labels"), list):
-            clean_exps = [
-                _strip_invisible_cf(str(x or "")).strip()
-                for x in cites["expert_labels"]
-                if isinstance(x, str) and _strip_invisible_cf(x).strip()
-            ]
-            if clean_exps:
-                safe_cites["expert_labels"] = clean_exps
-        if "skill_applied" in cites:
-            safe_cites["skill_applied"] = bool(cites.get("skill_applied"))
-        if isinstance(cites.get("skill_display_name"), str):
-            clean_sk = _strip_invisible_cf(cites["skill_display_name"]).strip()
-            if clean_sk:
-                safe_cites["skill_display_name"] = clean_sk
-        for ck, cv in cites.items():
-            if (
-                isinstance(ck, str)
-                and ck.endswith("_count")
-                and isinstance(cv, int)
-                and not isinstance(cv, bool)
-            ):
-                safe_cites[ck] = max(0, cv)
+    safe_cites = _strip_public_citations(cites)
     tier_lbl = (
         "专家团"
         if auth_actual_tier == "expert"
@@ -3808,7 +3825,7 @@ def _decrypt_and_assemble_reply(
             "disclosure": " · ".join(disc_parts),
             "cloud_credits_charged": auth_credits_charged,
             "cloud_balance_credits": safe_balance_credits,
-            "cloud_model_tier": model_tier,
+            "cloud_model_tier": "",
             "cloud_citations": safe_cites,
             "cloud_actual_tier": auth_actual_tier,
             "cloud_trigger_source": auth_trigger_source,
@@ -3901,12 +3918,15 @@ def poll_cloud_advisor_job(
         stored = row["result_payload_json"]
         if isinstance(stored, str):
             stored = json.loads(stored)
+        clean_stored = _sanitize_stored_response_dict(stored)
         return {
             "status": "ready",
             "credits_charged": max(0, _safe_int(row["settled_credits"], 0)),
             "actual_tier": str(row["actual_tier"] or row["mode"]),
-            "balance_credits": max(0, _safe_int((stored or {}).get("cloud_balance_credits"), 0)),
-            "response": stored,
+            "balance_credits": max(
+                0, _safe_int((clean_stored or {}).get("cloud_balance_credits"), 0)
+            ),
+            "response": clean_stored,
         }
     if row_status == "expired":
         return {"status": "expired", "message": "云端分析结果已过 24 小时交付期，请重新发起提问"}
@@ -4031,7 +4051,7 @@ def poll_cloud_advisor_job(
         local_fail = ctx.local_draft.model_dump(mode="json")
         _mark_terminal_and_refund("failed", payload_obj=local_fail)
         msg = (
-            "云端深度分析未能完成，已退还本机自动额度并保留本机确定性台账结论（扣分以云端账单为准）"
+            "云端专家分析未能完成，已退还本机自动额度并保留本机确定性台账结论（费用以账户明细为准）"
             if had_reserved
             else _CLOUD_FAILED_MSG
         )
@@ -4083,7 +4103,7 @@ def poll_cloud_advisor_job(
             "error_code": "decrypt_failed",
             "message": (
                 f"云端加密回包验签失败，{refund_part}保留本机确定性结论"
-                f"（扣分以云端账单为准，任务单号 {safe_job}）"
+                f"（费用以账户明细为准，任务单号 {safe_job}）"
             ),
             "response": local_fail,
         }
@@ -4108,7 +4128,7 @@ def poll_cloud_advisor_job(
                 "error_code": dec_exc.code,
                 "message": (
                     f"{dec_exc.message}，{refund_part}保留本机确定性结论"
-                    f"（扣分以云端账单为准，任务单号 {safe_job}）"
+                    f"（费用以账户明细为准，任务单号 {safe_job}）"
                 ),
                 "response": local_fail,
             }
@@ -4133,7 +4153,7 @@ def poll_cloud_advisor_job(
             "error_code": "decrypt_assemble_failed",
             "message": (
                 f"云端回包解析异常，{refund_part}保留本机确定性结论"
-                f"（扣分以云端账单为准，任务单号 {safe_job}）"
+                f"（费用以账户明细为准，任务单号 {safe_job}）"
             ),
             "response": local_fail,
         }
@@ -4597,7 +4617,7 @@ def run_byok_advisor_reply(
                     else list(local_draft.bullets)
                 ),
                 "disclosure": (
-                    f"自有大模型分析（{cfg.byok_model} · 0 积分 · "
+                    f"自有大模型分析（{cfg.byok_model} · 不消耗专家额度 · "
                     "仅分析您的自有账本，不含新经销行业知识库与专家智囊库）"
                 ),
             }

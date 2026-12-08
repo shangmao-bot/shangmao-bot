@@ -100,28 +100,35 @@ ORDER BY o.doc_no
     ),
     _tpl(
         "warehouse_stock",
-        "仓配库存占用与可售",
+        "仓配可售库存占用与最新结存（过滤残次/不可售仓）",
         """
-SELECT w.name AS warehouse_name, p.sku, p.name AS product_name,
+SELECT s.warehouse_name, s.warehouse_type, s.is_sellable, s.sku, s.product_name,
        s.on_hand, s.allocated, s.available, s.expiry_date
-FROM std_inventory_snapshots s
-JOIN std_warehouses w ON w.warehouse_id = s.warehouse_id
-JOIN std_products p ON p.product_id = s.product_id
-WHERE s.tenant_id = current_setting('app.tenant_id', true)
-  AND s.snapshot_date = (SELECT MAX(snapshot_date) FROM std_inventory_snapshots
-                         WHERE tenant_id = current_setting('app.tenant_id', true))
-  AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
-ORDER BY w.name, p.sku
+FROM (
+    SELECT DISTINCT ON (s.warehouse_id, s.product_id)
+           w.name AS warehouse_name, w.warehouse_type, w.is_sellable,
+           p.sku, p.name AS product_name,
+           s.on_hand, s.allocated, s.available, s.expiry_date
+    FROM std_inventory_snapshots s
+    JOIN std_warehouses w ON w.warehouse_id = s.warehouse_id AND w.tenant_id = s.tenant_id
+    JOIN std_products p ON p.product_id = s.product_id AND p.tenant_id = s.tenant_id
+    WHERE s.tenant_id = current_setting('app.tenant_id', true)
+      AND w.is_sellable = TRUE
+      AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
+    ORDER BY s.warehouse_id, s.product_id, s.snapshot_date DESC, s.snapshot_id DESC
+) s
+ORDER BY s.warehouse_name, s.sku
 """,
         ("sku",),
-        "最新库存快照（仓内/占用/可售）",
+        "最新可售仓库存快照（仓内/占用/可售）",
     ),
     _tpl(
         "customer_ar_detail",
         "客户应收余额与未清原单构成",
         """
 SELECT o.doc_no, o.business_date,
-       SUM(l.trade_qty * l.trade_unit_price_cents) AS order_cents,
+       SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
+           * l.trade_qty * l.trade_unit_price_cents) AS order_cents,
        COALESCE(pa.paid_cents, 0) AS allocated_cents
 FROM std_sales_orders o
 JOIN std_sales_order_lines l ON l.order_id = o.order_id
@@ -131,11 +138,13 @@ LEFT JOIN (
 ) pa ON pa.order_id = o.order_id
 WHERE o.tenant_id = current_setting('app.tenant_id', true)
   AND o.billing_customer_id = :customer_id
-GROUP BY o.doc_no, o.business_date, pa.paid_cents
+  AND o.order_status <> 'pending_confirmation'
+  AND NOT l.is_free_gift
+GROUP BY o.order_id, o.doc_no, o.business_date, pa.paid_cents
 ORDER BY o.business_date DESC
 """,
         ("customer_id",),
-        "应收原单构成（订单额 - 已核销收款）",
+        "应收原单构成（已确认订单净额 - 已核销收款，含红冲负向且排除赠品）",
     ),
     _tpl(
         "period_net_sales",
@@ -178,27 +187,40 @@ LEFT JOIN (
     GROUP BY dl.source_line_id
 ) d ON d.source_line_id = l.line_id
 LEFT JOIN (
-    SELECT rl.source_line_id,
+    WITH ret_dedup AS (
+        SELECT rl.source_line_id,
+               rt.is_reversal,
+               rl.base_qty,
+               rl.received_base_qty,
+               m.move_qty,
+               ROW_NUMBER() OVER (
+                   PARTITION BY rt.return_id, rp.sku
+                   ORDER BY rl.line_id
+               ) AS sku_rn
+        FROM std_return_lines rl
+        JOIN std_returns rt ON rt.return_id = rl.return_id
+        JOIN std_products rp ON rp.product_id = rl.product_id
+        LEFT JOIN (
+            SELECT tenant_id, source_doc_no, sku, SUM(base_qty) AS move_qty
+            FROM std_inventory_moves
+            WHERE move_kind = 'sale_return'
+            GROUP BY tenant_id, source_doc_no, sku
+        ) m ON m.tenant_id = rt.tenant_id AND m.source_doc_no = rt.doc_no AND m.sku = rp.sku
+        WHERE rt.tenant_id = current_setting('app.tenant_id', true)
+          AND rt.return_status = 'confirmed'
+    )
+    SELECT rd.source_line_id,
            COUNT(*) AS return_lines_cnt,
-           SUM((CASE WHEN rt.is_reversal THEN -1 ELSE 1 END) * rl.base_qty) AS returned_base,
-           SUM(CASE WHEN rl.received_base_qty IS NOT NULL THEN
-                    (CASE WHEN rt.is_reversal THEN -1 ELSE 1 END) * rl.received_base_qty
-                    WHEN m.move_qty IS NOT NULL THEN
-                    (CASE WHEN rt.is_reversal THEN -1 ELSE 1 END) * m.move_qty
+           SUM((CASE WHEN rd.is_reversal THEN -1 ELSE 1 END) * rd.base_qty) AS returned_base,
+           SUM(CASE WHEN rd.received_base_qty IS NOT NULL THEN
+                    (CASE WHEN rd.is_reversal THEN -1 ELSE 1 END) * rd.received_base_qty
+                    WHEN rd.move_qty IS NOT NULL AND rd.sku_rn = 1 THEN
+                    (CASE WHEN rd.is_reversal THEN -1 ELSE 1 END) * rd.move_qty
                     ELSE 0 END) AS received_base,
-           SUM(CASE WHEN rl.received_base_qty IS NULL AND m.move_qty IS NULL THEN 1 ELSE 0 END)
+           SUM(CASE WHEN rd.received_base_qty IS NULL AND rd.move_qty IS NULL THEN 1 ELSE 0 END)
              AS unverified_return_cnt
-    FROM std_return_lines rl
-    JOIN std_returns rt ON rt.return_id = rl.return_id
-    JOIN std_products rp ON rp.product_id = rl.product_id
-    LEFT JOIN (
-        SELECT tenant_id, source_doc_no, sku, SUM(base_qty) AS move_qty
-        FROM std_inventory_moves
-        WHERE move_kind = 'sale_return'
-        GROUP BY tenant_id, source_doc_no, sku
-    ) m ON m.tenant_id = rt.tenant_id AND m.source_doc_no = rt.doc_no AND m.sku = rp.sku
-    WHERE rt.tenant_id = current_setting('app.tenant_id', true)
-    GROUP BY rl.source_line_id
+    FROM ret_dedup rd
+    GROUP BY rd.source_line_id
 ) r ON r.source_line_id = l.line_id
 WHERE o.tenant_id = current_setting('app.tenant_id', true)
   AND o.order_status <> 'pending_confirmation'

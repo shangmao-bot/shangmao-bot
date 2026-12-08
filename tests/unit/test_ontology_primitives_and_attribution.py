@@ -366,6 +366,14 @@ def test_primitives_exact_parity_and_dimension_history(seed, as_role, tmp_path: 
             "陈列返利",
             confirmed_comp_cents=3000,
             advanced_cents=500,
+            evidence_status="complete",
+        )
+        upsert_fee_entry(
+            s,
+            t,
+            "2026-10",
+            "青禾厂家",
+            "进货成本冲减",
             cost_offset_cents=800,
             evidence_status="complete",
         )
@@ -397,15 +405,15 @@ def test_primitives_exact_parity_and_dimension_history(seed, as_role, tmp_path: 
         assert [r["node_code"] for r in ns_cur.rows] == ["WEST"]
         assert ns_cur.rows[0]["value"] == 50000
 
-        # 毛利一 + 毛利二
+        # 毛利一 + 毛利二（统一口径扣减确认销退，16000；GP2 = 16000 + 3000 - 500 = 18500）
         gp1_prim = run_primitive(rs, t, "gross_profit_one_cents", period=oct_period)
         m_gp1, m_miss_cnt, m_miss_rev = metrics.gross_profit_one_cents(rs, t, *oct_period)
-        assert gp1_prim.total == m_gp1 == 20000
+        assert gp1_prim.total == m_gp1 == 16000
         assert gp1_prim.extra_metrics["missing_cost_rows"] == m_miss_cnt == 1
         assert gp1_prim.extra_metrics["missing_cost_revenue_cents"] == m_miss_rev == 10000
 
         gp2, offset = gross_profit_two_cents(rs, t, "2026-10", int(gp1_prim.total or 0))
-        assert gp2 == 22500 and offset == 800
+        assert gp2 == 18500 and offset == 800
 
         # 库存金额
         inv_prim = run_primitive(rs, t, "inventory_value_cents")

@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date, timedelta
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -56,10 +57,11 @@ def run_reconciliation(
     reported_ar_cents: int,
 ) -> ReconcileReport:
     """第一道对账：三数对平。报表数由调用方（财务口径）提供，不由模型估。"""
+    as_of_day = (date.fromisoformat(period_end) - timedelta(days=1)).isoformat()
     gp, missing_lines, _missing_rev = metrics.gross_profit_one_cents(
         session, tenant, period_start, period_end)
-    inv, missing_skus = metrics.inventory_value_cents(session, tenant)
-    ar, _snap_date = metrics.ar_balance_cents(session, tenant)
+    inv, missing_skus = metrics.inventory_value_cents(session, tenant, as_of=as_of_day)
+    ar, _snap_date = metrics.ar_balance_cents(session, tenant, as_of=as_of_day)
     report = ReconcileReport(
         tenant_id=tenant,
         period_start=period_start,

@@ -38,6 +38,7 @@ def _basic_tables(amount: str = "100.00") -> dict:
         "sales_order_lines": [{"doc_no": "S-1", "sku": "A", "trade_unit": "箱",
                                "trade_qty": "1", "trade_unit_price": amount,
                                "base_unit": "瓶", "base_qty": "12"}],
+        "returns": [],
     }
 
 

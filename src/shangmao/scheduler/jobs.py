@@ -15,8 +15,9 @@ import logging
 import os
 import re
 from collections.abc import Callable, Mapping, Sequence
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from sqlalchemy import Engine, text
@@ -81,8 +82,9 @@ _ROLE_VISIBLE_SIGNAL_CODES: dict[str, frozenset[str]] = {
     "sales": frozenset(),
 }
 _VOLATILE_METRIC_RE = re.compile(
-    r"(?:实收|已核销|缺口|售价|成本|行亏损|单笔金额|应收累计|余额|大额负库存|数量)\s*-?\d+(?:\.\d+)?"
-    r"|-?\d+(?:\.\d+)?\s*(?:cents|分|元|张|家|天)",
+    r"(?:实收|已核销|缺口|售价|成本|行亏损|单笔金额|应收累计|余额|大额负库存|数量)\s*-?[\d,]+(?:\.\d+)?"
+    r"|¥\s*-?[\d,]+(?:\.\d+)?"
+    r"|-?[\d,]+(?:\.\d+)?\s*(?:cents|分|元|张|家|天)",
     re.IGNORECASE,
 )
 
@@ -221,7 +223,7 @@ def _stable_alert_dedup_base(alert: SafetyFloorAlert, as_of_date: date) -> str:
         norm_detail = _VOLATILE_METRIC_RE.sub("#", alert.detail or "")
         raw_sig = f"{doc_tok}\x1f{norm_detail}\x1f{alert.missing_data_disclosure or ''}"
     fp = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:16]
-    return f"v2_sf:{alert.invariant_id}:{cust_tok}:{fp}:{as_of_date.isoformat()}"
+    return f"v2_sf:{alert.invariant_id}:{cust_tok}:{fp}"
 
 
 def _persist_safety_alerts(
@@ -575,9 +577,7 @@ def _run_growth_risk_patrol(
     disclosures: list[str] = []
 
     for _prio, _neg_sales, meta, rep_obj in chosen:
-        dedup_key = (
-            f"v2_growth:{meta['skill_id']}:{meta['store_ck']}:{as_of_date.isoformat()}"
-        )
+        dedup_key = f"v2_growth:{meta['skill_id']}:{meta['store_ck']}"
         try:
             with session.begin_nested():
                 res = upsert_signal_event(
@@ -593,6 +593,7 @@ def _run_growth_risk_patrol(
                     billing_customer_id=meta["billing_customer_id"],
                     amount_cents=None,
                     evidence_docs=[],
+                    reopen_if_closed=True,
                 )
                 snap = record_diagnosis_snapshot_db(
                     session,
@@ -958,8 +959,10 @@ def run_im_webhook_briefs_cycle(
     http_client: Any | None = None,
     max_retries: int = 3,
     backoff_seconds: float = 0.5,
+    now_sh: datetime | None = None,
+    respect_subscription_schedule: bool = False,
 ) -> dict[str, Any]:
-    """定时执行租户全部已启用的企微/飞书/钉钉群机器人早晚报推送（V21-WO-11，含同日幂等防重推）。"""
+    """定时执行租户全部已启用的企微/飞书/钉钉群机器人早晚报推送（V21-WO-11，含同日幂等防重推与订阅自定义时间匹配）。"""
     from shangmao.im.webhooks import (
         ReportKind,
         build_group_brief,
@@ -975,13 +978,47 @@ def run_im_webhook_briefs_cycle(
         default_cockpit_base_url or os.getenv("SMB_PUBLIC_BASE_URL") or ""
     ).strip()
 
-    # 1. 只读事务读取启用中的匹配订阅、检查同日幂等并构建对应分组早晚报
+    def _sub_due_now(sub: Any) -> bool:
+        if not respect_subscription_schedule or rk not in {"morning", "evening"}:
+            return True
+        eff_now = now_sh if now_sh is not None else datetime.now(ZoneInfo("Asia/Shanghai"))
+        sub_time_raw = sub.morning_time if rk == "morning" else sub.evening_time
+        raw = (sub_time_raw or "").strip()
+        parts = raw.split(":")
+        if len(parts) != 2:
+            return True
+        try:
+            th, tm = int(parts[0]), int(parts[1])
+        except ValueError:
+            return True
+        if not (0 <= th <= 23 and 0 <= tm <= 59):
+            return True
+        target_min = th * 60 + tm
+        now_min = eff_now.hour * 60 + eff_now.minute
+        if now_min < target_min:
+            return False
+        created_at = getattr(sub, "created_at", None)
+        if isinstance(created_at, datetime):
+            c_sh = (
+                created_at.astimezone(ZoneInfo("Asia/Shanghai"))
+                if created_at.tzinfo is not None
+                else created_at.replace(tzinfo=ZoneInfo("Asia/Shanghai"))
+            )
+            if c_sh.date() == eff_now.date() and (c_sh.hour * 60 + c_sh.minute) > target_min:
+                return False
+        return True
+
+    # 1. 只读事务读取启用中的匹配订阅、检查自定义时点与同日幂等并构建对应分组早晚报
     jobs_to_send: list[tuple[Any, Any]] = []
     skipped_idempotent = 0
+    skipped_not_due = 0
     with rls_session(tenant, actor_user_id, "admin", engine=eng, read_only=True) as ro_s:
         subs = list_webhook_subscriptions(ro_s, tenant_id=tenant, only_enabled=True)
         for sub in subs:
             if rk != "test" and sub.schedule_kind not in {rk, "both"}:
+                continue
+            if not _sub_due_now(sub):
+                skipped_not_due += 1
                 continue
             if triggered_by == "scheduler" and rk in {"morning", "evening"}:
                 already_sent = ro_s.scalar(
@@ -991,7 +1028,7 @@ def run_im_webhook_briefs_cycle(
                         "   AND subscription_id = :sid"
                         "   AND report_kind = :rk"
                         "   AND report_date = :rd"
-                        "   AND status = 'sent'"
+                        "   AND status IN ('sent', 'blocked_sensitive', 'blocked_ssrf', 'failed')"
                         "   AND triggered_by = 'scheduler'"
                         " LIMIT 1"
                     ),
@@ -1016,10 +1053,36 @@ def run_im_webhook_briefs_cycle(
             )
             jobs_to_send.append((sub, brief))
 
-    # 2. 逐条外发（带 SSRF / 业务群敏感字段拦截 + 重试）并记录审计日志
+    # 2. 逐条外发（加租户×订阅 PG 事务咨询锁防并发双发 + 带 SSRF/敏感字段拦截与重试）
     outcomes: list[dict[str, Any]] = []
     for sub, brief in jobs_to_send:
         with rls_session(tenant, actor_user_id, "admin", engine=eng) as wr_s:
+            if triggered_by == "scheduler" and rk in {"morning", "evening"}:
+                wr_s.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtext(:lk))"),
+                    {"lk": f"imwh:{tenant}:{sub.subscription_id}:{rk}:{report_date.isoformat()}"},
+                )
+                dup_done = wr_s.scalar(
+                    text(
+                        "SELECT 1 FROM im_webhook_delivery_logs"
+                        " WHERE tenant_id = :t"
+                        "   AND subscription_id = :sid"
+                        "   AND report_kind = :rk"
+                        "   AND report_date = :rd"
+                        "   AND status IN ('sent', 'blocked_sensitive', 'blocked_ssrf', 'failed')"
+                        "   AND triggered_by = 'scheduler'"
+                        " LIMIT 1"
+                    ),
+                    {
+                        "t": tenant,
+                        "sid": sub.subscription_id,
+                        "rk": rk,
+                        "rd": report_date,
+                    },
+                )
+                if dup_done:
+                    skipped_idempotent += 1
+                    continue
             out = deliver_webhook_brief(
                 wr_s,
                 sub,
@@ -1036,13 +1099,14 @@ def run_im_webhook_briefs_cycle(
         "tenant_id": tenant,
         "report_kind": rk,
         "report_date": report_date.isoformat(),
-        "total_matched": len(jobs_to_send) + skipped_idempotent,
+        "total_matched": len(jobs_to_send) + skipped_idempotent + skipped_not_due,
         "sent_count": sum(1 for o in outcomes if o["status"] == "sent"),
         "failed_count": sum(1 for o in outcomes if o["status"] == "failed"),
         "blocked_count": sum(
             1 for o in outcomes if o["status"] in {"blocked_sensitive", "blocked_ssrf"}
         ),
         "skipped_idempotent_count": skipped_idempotent,
+        "skipped_not_due_count": skipped_not_due,
         "outcomes": outcomes,
     }
 

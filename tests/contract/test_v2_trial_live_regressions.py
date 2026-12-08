@@ -239,16 +239,16 @@ def test_sales_role_grade_b_net_sales_verify_close_no_privilege_error(
             ),
             {"t": t, "c": cid},
         )
-        for doc_no, bdate in (("SO-SB-BASE", base_day), ("SO-SB-OBS", obs_day)):
+        for doc_no, bdate, qty in (("SO-SB-BASE", base_day, 3), ("SO-SB-OBS", obs_day, 4)):
             oid = _seed_order(s, t, bid, cid, doc_no, bdate)
             s.execute(
                 text(
                     "INSERT INTO std_sales_order_lines "
                     "(tenant_id, order_id, product_id, trade_unit, trade_qty, "
                     " trade_unit_price_cents, base_unit, base_qty, unit_cost_cents, is_free_gift) "
-                    "VALUES (:t, :o, :p, '箱', 3, 1000, '箱', 3, 500, FALSE)"
+                    "VALUES (:t, :o, :p, '箱', :q, 1000, '箱', :q, 500, FALSE)"
                 ),
-                {"t": t, "o": oid, "p": pid},
+                {"t": t, "o": oid, "p": pid, "q": qty},
             )
         s.commit()
 
@@ -290,7 +290,7 @@ def test_sales_role_grade_b_net_sales_verify_close_no_privilege_error(
         )
     assert closed.action.status == "verified_closed"
     assert closed.action.verification_evidence["metric_key"] == "net_sales_cents"
-    assert closed.action.verification_evidence["observed_value"] == 3000.0
+    assert closed.action.verification_evidence["observed_value"] == 4000.0
 
 
 def test_md04_truncates_large_sku_family_preview() -> None:

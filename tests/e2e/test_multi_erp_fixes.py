@@ -1046,7 +1046,7 @@ def test_kunming_demandnum_retention_old_instance_reimport_and_regressions(
         assert float(signed_base_qty(s, "", period=("2026-10-05", "2026-10-13"))) == 29.0
         assert net_sales_cents(s, t, "2026-10-05", "2026-10-13") == 21575
         gp_cents, miss_rows, _ = gross_profit_one_cents(s, t, "2026-10-05", "2026-10-13")
-        assert miss_rows == 5
+        assert miss_rows == 7
         assert gp_cents == 0
 
     app = create_app(local_identity=(t, "boss", "boss"))
@@ -1096,6 +1096,7 @@ def test_kunming_demandnum_retention_old_instance_reimport_and_regressions(
                     "unit_cost": "10.00",
                 }
             ],
+            "returns": [],
         },
         source_system="km-even",
     )

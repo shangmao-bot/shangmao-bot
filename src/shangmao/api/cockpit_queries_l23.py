@@ -219,8 +219,6 @@ def query_finance(
     if gp1_opt is None:
         waterfall.append({"label": "毛利一(待核)", "value": None, "total": True, "pending": True})
     else:
-        if returns_opt:
-            waterfall.append({"label": "销退不计GP1口径调回", "value": returns_opt, "total": False})
         waterfall.extend(
             [
                 {"label": "缺成本销售收入剔除", "value": -miss_cost_rev, "total": False},
@@ -342,17 +340,32 @@ def query_finance(
                     SELECT fl.store_id,
                            fl.route_name,
                            SUM(fl.net_amount) AS net_dec,
-                           CAST(COALESCE(SUM(CASE WHEN fl.kind='sale' AND fl.missing_cost_flag=0
-                                THEN fl.net_amount - fl.cost_amount ELSE 0 END), 0) AS BIGINT)
-                             AS gp1_cents,
-                           CAST(COALESCE(SUM(CASE WHEN fl.kind='sale' AND fl.missing_cost_flag=0
-                                THEN fl.net_amount ELSE 0 END), 0) AS BIGINT) AS cov_rev_cents,
-                           COALESCE(SUM(CASE WHEN fl.kind='sale' AND fl.missing_cost_flag=0
-                                THEN 1 ELSE 0 END), 0) AS cov_rows,
-                           COALESCE(SUM(CASE WHEN fl.kind='sale'
-                                THEN fl.missing_cost_flag ELSE 0 END), 0) AS miss_rows,
-                           CAST(COALESCE(SUM(CASE WHEN fl.kind='sale' AND fl.missing_cost_flag=1
-                                THEN fl.net_amount ELSE 0 END), 0) AS BIGINT) AS miss_rev_cents
+                           CAST(COALESCE(ROUND(SUM(
+                               CASE WHEN fl.kind IN ('sale', 'return', 'gift_sale', 'gift_return')
+                                     AND fl.missing_cost_flag = 0
+                                    THEN fl.net_amount - fl.cost_amount ELSE 0 END
+                           )), 0) AS BIGINT) AS gp1_cents,
+                           CAST(COALESCE(ROUND(SUM(
+                               CASE WHEN fl.kind IN ('sale', 'return', 'gift_sale', 'gift_return')
+                                     AND fl.missing_cost_flag = 0
+                                    THEN fl.net_amount ELSE 0 END
+                           )), 0) AS BIGINT) AS cov_rev_cents,
+                           COALESCE(SUM(
+                               CASE WHEN fl.kind IN ('sale', 'return', 'gift_sale', 'gift_return')
+                                     AND fl.missing_cost_flag = 0
+                                    THEN 1 ELSE 0 END
+                           ), 0) AS cov_rows,
+                           COALESCE(SUM(
+                               CASE WHEN fl.kind IN ('sale', 'return', 'return_header',
+                                                     'gift_sale', 'gift_return')
+                                    THEN fl.missing_cost_flag ELSE 0 END
+                           ), 0) AS miss_rows,
+                           CAST(COALESCE(ROUND(SUM(
+                               CASE WHEN fl.kind IN ('sale', 'return', 'return_header',
+                                                     'gift_sale', 'gift_return')
+                                     AND fl.missing_cost_flag = 1
+                                    THEN fl.net_amount ELSE 0 END
+                           )), 0) AS BIGINT) AS miss_rev_cents
                     FROM filtered_lines fl
                     GROUP BY fl.store_id, fl.route_name
                 )

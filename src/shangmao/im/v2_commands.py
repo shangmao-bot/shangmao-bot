@@ -17,14 +17,18 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
+from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from shangmao.actions.cards import load_strategy_cards
 from shangmao.actions.loop import (
     MAX_DAILY_PUSH_CAP,
     RoleHomeReport,
+    create_action_from_signal,
     get_role_home_today_todos,
     transition_action_status,
 )
@@ -63,22 +67,32 @@ def render_today_todos_text(report: RoleHomeReport) -> str:
     ]
     if not report.items:
         lines.append("今日暂无待办行动")
+    has_action = False
+    has_signal = False
     for idx, item in enumerate(report.items, start=1):
         raw_title = (
             sanitize_sales_todo_text(item.title) if report.role == "sales" else item.title
         )
         title = _one_line(raw_title)
         if item.item_kind == "action":
+            has_action = True
             due = item.due_date.isoformat() if item.due_date is not None else "—"
             overdue = "，已逾期" if item.is_overdue else ""
             lines.append(f"{idx}. [行动#{item.ref_id}] {title}（截止 {due}{overdue}）")
         else:
+            has_signal = True
             lines.append(
                 f"{idx}. [信号#{item.ref_id}] {title}（{item.signal_code}/{item.severity}）"
             )
     if report.overflow_count > 0:
         lines.append(f"另有 {report.overflow_count} 项已折叠，请登录工作台查看")
-    lines.append("回复 /ack <行动ID> 确认接手；/ignore <行动ID> <原因> 忽略")
+    hints: list[str] = []
+    if has_action:
+        hints.append("/ack <行动ID> 确认接手；/ignore <行动ID> <原因> 忽略")
+    if has_signal:
+        hints.append("/accept <信号ID> 认领信号生成行动")
+    if hints:
+        lines.append("回复 " + "；".join(hints))
     return "\n".join(lines)
 
 
@@ -90,7 +104,7 @@ def _parse_command(body: str) -> tuple[str, str] | None:
         return "safety", ""
     parts = body.split(maxsplit=1)
     head = parts[0] if parts else ""
-    if head in ("/ack", "/ignore"):
+    if head in ("/ack", "/ignore", "/accept"):
         return head[1:], (parts[1].strip() if len(parts) > 1 else "")
     return None
 
@@ -174,6 +188,70 @@ def _cmd_ignore(
     return f"行动 #{record.action_id} 已忽略（原因：{_one_line(reason)[:40]}）。"
 
 
+def _cmd_accept(
+    session: Session, tenant: str, role: str, user_id: str, args: str, eff_day: date
+) -> str:
+    sig_txt = args.strip()
+    if not _ACTION_ID_RE.fullmatch(sig_txt):
+        return "用法：/accept <信号ID>（正整数），例如 /accept 12"
+    sig_id = int(sig_txt)
+    sig_row = (
+        session.execute(
+            text(
+                "SELECT signal_id, signal_code, status, billing_customer_id"
+                " FROM sig_signal_events"
+                " WHERE tenant_id = :t AND signal_id = :sid"
+            ),
+            {"t": tenant, "sid": sig_id},
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if sig_row is None:
+        raise LookupError(f"未找到信号 #{sig_id}")
+    if str(sig_row["status"]) != "open":
+        raise ValueError(f"信号 #{sig_id} 当前状态为 {sig_row['status']}，无法重复认领")
+    lib = load_strategy_cards()
+    matched, disclosures = lib.match_for_signal(str(sig_row["signal_code"]), as_of_date=eff_day)
+    if not matched:
+        reason = disclosures[0] if disclosures else f"信号 {sig_row['signal_code']} 暂无可用策略卡"
+        raise ValueError(reason)
+    card = matched[0]
+    if not card.candidate_actions:
+        raise ValueError(f"策略卡 {card.card_id} 缺少候选动作")
+    opt_id = card.candidate_actions[0].option_id
+    bc_val = (
+        int(sig_row["billing_customer_id"])
+        if sig_row["billing_customer_id"] is not None
+        else None
+    )
+    created = create_action_from_signal(
+        session,
+        tenant,
+        signal_id=sig_id,
+        card_id=card.card_id,
+        selected_option=opt_id,
+        owner_user_id=user_id,
+        due_date=eff_day + timedelta(days=3),
+        as_of_date=eff_day,
+        library=lib,
+        owner_role_override=role if role != "sales" else None,
+        billing_customer_id=bc_val,
+    )
+    record = transition_action_status(
+        session,
+        tenant,
+        action_id=created.action_id,
+        new_status=ACK_TARGET_STATUS,
+        actor_user_id=user_id,
+        as_of_date=eff_day,
+    )
+    return (
+        f"信号 #{sig_id} 已认领并生成行动 #{record.action_id}（状态 {record.status}，"
+        f"截止 {record.due_date.isoformat()}）。"
+    )
+
+
 def _friendly(exc: Exception) -> str:
     if isinstance(exc, PermissionError):
         return f"无权操作：{_one_line(str(exc))}"
@@ -200,7 +278,7 @@ def handle_v2_command(
     command, args = parsed
     if not dedup_check(session, msg.tenant_id, msg.channel, msg.msg_id):
         return V2CommandResult(command=command, receipt_text="", duplicated=True)
-    eff_day = as_of_date or date.today()
+    eff_day = as_of_date or datetime.now(ZoneInfo("Asia/Shanghai")).date()
     try:
         with session.begin_nested():
             if command == "today":
@@ -209,6 +287,8 @@ def handle_v2_command(
                 receipt = _cmd_safety(session, msg.tenant_id, role, eff_day)
             elif command == "ack":
                 receipt = _cmd_ack(session, msg.tenant_id, user_id, args, eff_day)
+            elif command == "accept":
+                receipt = _cmd_accept(session, msg.tenant_id, role, user_id, args, eff_day)
             else:
                 receipt = _cmd_ignore(session, msg.tenant_id, user_id, args, eff_day)
     except (ValueError, PermissionError, LookupError) as exc:

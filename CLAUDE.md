@@ -1,7 +1,7 @@
 <!-- ZHUOKE_AI_PUBLIC_CLAUDE_ENTRYPOINT -->
 # 啄客AI · Claude Code / WorkBuddy / AI 助手快速入口（CLAUDE.md）
 
-本仓库为「啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.7.2）」开源发布版，已内置 **10 套 ERP 只读抓取器**（`fetchers/` + `smb fetch`，含 5 家一键就绪、3 家首次抓会话、2 家实验性）。
+本仓库为「啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.7.3）」开源发布版，已内置 **10 套 ERP 只读抓取器**（`fetchers/` + `smb fetch`，含 5 家一键就绪、3 家首次抓会话、2 家实验性）。
 
 ## 能力边界与防卡死熔断铁律（必先遵守）
 

@@ -799,8 +799,8 @@ def build_cockpit_router(
                             response.headers[COCKPIT_ASSETS_STALE_HEADER] = "1"
                             response.headers[COCKPIT_BUILD_EXPECTED_HEADER] = expected_build
                             stale_msg = (
-                                "检测到浏览器缓存了旧版页面，已自动切回本机免费直查（0 积分），"
-                                "请刷新页面后继续使用云端智库。"
+                                "检测到浏览器缓存了旧版页面，已自动切回本机直查，"
+                                "请刷新页面后继续使用云端专家服务。"
                             )
                             result = draft.model_copy(
                                 update={
@@ -812,8 +812,7 @@ def build_cockpit_router(
                                     },
                                     "disclosure": (
                                         draft.disclosure
-                                        + " · 检测到旧版缓存页面，已切回本机免费直查（0 积分），"
-                                        + "请刷新页面"
+                                        + " · 检测到旧版缓存页面，已切回本机直查，请刷新页面"
                                     ).strip(" ·"),
                                 }
                             )
@@ -1100,8 +1099,7 @@ def build_cockpit_router(
                                         "route_decision": "local_free",
                                         "disclosure": (
                                             draft.disclosure
-                                            + f" · 云端暂未就绪（{c_exc.message}，0 扣分），"
-                                            + "已直出本机"
+                                            + f" · 云端暂未就绪（{c_exc.message}），已直出本机"
                                         ).strip(" ·"),
                                     }
                                 )
@@ -1164,7 +1162,7 @@ def build_cockpit_router(
                                         "route_decision": "local_free",
                                         "disclosure": (
                                             f"{draft.disclosure} · {hint}"
-                                            "（实际扣分以云端账单为准）"
+                                            "（费用以账户明细为准）"
                                         ).strip(" ·"),
                                     }
                                 )
@@ -1206,8 +1204,7 @@ def build_cockpit_router(
                                             "route_decision": "local_free",
                                             "disclosure": (
                                                 draft.disclosure
-                                                + " · 缺少有效档位或价目版本确认参数，"
-                                                + "已直出本机（0 扣分）"
+                                                + " · 缺少有效专家档位确认参数，已直出本机"
                                             ).strip(" ·"),
                                         }
                                     )
@@ -1294,8 +1291,8 @@ def build_cockpit_router(
                                                         "route_decision": "local_free",
                                                         "disclosure": (
                                                             draft.disclosure
-                                                            + " · 确认凭证无效或已使用"
-                                                            + "（0 扣分），已直出本机账本数字"
+                                                            + " · 确认凭证无效或已使用，"
+                                                            + "已直出本机账本数字"
                                                         ).strip(" ·"),
                                                     }
                                                 )

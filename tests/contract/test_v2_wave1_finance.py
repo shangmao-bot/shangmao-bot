@@ -713,6 +713,13 @@ class TestSelfFundedCampaignROIAndRLS:
                 "V1.2兼容返利",
                 confirmed_comp_cents=2000,
                 advanced_cents=500,
+            )
+            upsert_fee_entry(
+                s,
+                t1,
+                "2026-11",
+                "老厂家",
+                "V1.2兼容冲减",
                 cost_offset_cents=300,
             )
             assert eid_v12 > 0

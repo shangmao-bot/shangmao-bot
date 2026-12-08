@@ -569,6 +569,7 @@ def test_customer_rename_no_split_and_quarantine_replay_frozen_disclosure(
                             "base_qty": "24",
                         },
                     ],
+                    "returns": [],
                 },
                 source_system="erp-a",
             ),

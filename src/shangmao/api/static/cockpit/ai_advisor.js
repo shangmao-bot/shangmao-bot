@@ -1201,7 +1201,7 @@
       const tabs = el("div", "zk-cmodal-tabs");
       const tabCloud = el("button", "zk-cmodal-tab", initStatus.activated ? "积分充值与授权" : "领码激活（送2000分）");
       tabCloud.type = "button";
-      const tabByok = el("button", "zk-cmodal-tab", "接入自有大模型（0积分）");
+      const tabByok = el("button", "zk-cmodal-tab", "接入自有大模型");
       tabByok.type = "button";
       tabs.appendChild(tabCloud);
       tabs.appendChild(tabByok);
@@ -1425,7 +1425,7 @@
             el(
               "p",
               "zk-cmodal-p",
-              "接入您自己的大模型完全免费（0 积分），仅用于分析您自己的账本趋势，不包含新经销行业知识库、专家智囊库与闭源诊断技能。",
+              "接入您自己的大模型不消耗专家额度，仅用于分析您自己的账本趋势，不包含新经销行业知识库、专家智囊库与闭源诊断技能。",
             ),
           );
           if (!canManage) {
@@ -1527,7 +1527,7 @@
               selectedChannel = "byok";
               await refreshCloudStatus();
               renderBody();
-              showFeedback("自有大模型已保存并启用（0 积分）", false);
+              showFeedback("自有大模型已保存并启用（不消耗专家额度）", false);
             } catch (e) {
               showFeedback(e && e.message ? e.message : "保存失败", true);
             } finally {
@@ -1634,7 +1634,7 @@
             return;
           }
           clearPending();
-          appendErrorBubble(poll.message || "云端分析未能完成（扣分以云端账单为准），请重试");
+          appendErrorBubble(poll.message || "云端分析未能完成（费用以账户明细为准），请重试");
           return;
         } catch (_err) {
           consecutiveErrors += 1;

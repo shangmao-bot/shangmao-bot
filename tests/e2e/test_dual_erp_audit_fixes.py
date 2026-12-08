@@ -361,7 +361,7 @@ def test_lakala_duplicate_header_blocked_and_partial_fulfillment_and_missing_cos
     assert ov["data"]["kpi"]["net_sales_cents"] == 10700
     assert ov["data"]["kpi"]["gross_profit_one_cents"] is None
     assert ov["data"]["kpi"]["cost_coverage_status"] == "none"
-    assert ov["data"]["kpi"]["missing_cost_rows"] == 4
+    assert ov["data"]["kpi"]["missing_cost_rows"] == 6
     assert "毛利待核" in ov["data"]["verdict"]
     assert "0.00" not in ov["data"]["verdict"]
 

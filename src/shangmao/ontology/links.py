@@ -730,6 +730,8 @@ def _eval_party_rule(
         ).all()
 
     matched: list[dict[str, Any]] = []
+    if spec.pattern:
+        validate_safe_regex(spec.pattern)
     basis = f"{spec.matcher_kind}:{spec.match_text or spec.pattern or ''}"
     for raw_name in rows:
         name = str(raw_name)

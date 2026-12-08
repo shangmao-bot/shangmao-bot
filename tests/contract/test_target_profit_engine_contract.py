@@ -269,9 +269,7 @@ def test_gp1_matches_waterfall_exactly_and_bridges_legacy_finance(admin_engine, 
             tp_total_gp1 = sum(b.front_gp1_cents or 0 for b in tp.brands)
             assert tp_total_gp1 == wf.current_gross_margin_cents == 34_000
 
-            # 精确桥接老 finance 页（量化验证两者差异来源完全可解：
-            # 老页仅算 sale 行且只读行成本、不扣赠品与退货毛利 -> legacy=20_000；
-            # 瀑布/目标页：20_000 - 4_000(赠品) - 2_000(退货) + 20_000(SKU-B 主档兜底) = 34_000）
+            # 统一口径后 finance 页与瀑布/目标页毛利一同口径完全一致（34_000）
             fin_env = query_finance(
                 s,
                 viewer,
@@ -281,9 +279,8 @@ def test_gp1_matches_waterfall_exactly_and_bridges_legacy_finance(admin_engine, 
                     as_of_date="2026-09-30",
                 ),
             )
-            legacy_gp1 = fin_env.data["kpi"]["gross_profit_one_cents"]
-            assert legacy_gp1 == 20_000
-            assert legacy_gp1 - 4_000 - 2_000 + 20_000 == tp_total_gp1 == 34_000
+            fin_gp1 = fin_env.data["kpi"]["gross_profit_one_cents"]
+            assert fin_gp1 == tp_total_gp1 == 34_000
     finally:
         _cleanup_tenant(admin_engine, t_id)
 

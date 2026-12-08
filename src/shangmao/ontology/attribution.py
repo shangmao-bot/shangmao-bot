@@ -26,9 +26,9 @@ class AttributionResult:
     current_period: tuple[str, str]
     baseline_period: tuple[str, str]
     sku: str | None
-    current_cents: int
-    baseline_cents: int
-    delta_cents: int
+    current_cents: int | None
+    baseline_cents: int | None
+    delta_cents: int | None
     change_pct: float | None
     threshold_pct: float
     conclusion: Conclusion
@@ -120,11 +120,17 @@ def fact_attribution(
     )
     cur_cov = cur_res.extra_metrics.get("return_coverage") or {"complete": True}
     base_cov = base_res.extra_metrics.get("return_coverage") or {"complete": True}
-    cur_cents = int(cur_res.total or 0)
-    base_cents = int(base_res.total or 0)
-    delta_cents = cur_cents - base_cents
+    cur_cents: int | None = int(cur_res.total) if cur_res.total is not None else None
+    base_cents: int | None = int(base_res.total) if base_res.total is not None else None
+    delta_cents: int | None = (
+        cur_cents - base_cents
+        if (cur_cents is not None and base_cents is not None)
+        else None
+    )
     change_pct: float | None = (
-        round((delta_cents / base_cents) * 100.0, 2) if base_cents > 0 else None
+        round((delta_cents / base_cents) * 100.0, 2)
+        if (delta_cents is not None and base_cents is not None and base_cents > 0)
+        else None
     )
     params = _get_concept_params(session, tenant_id, "fact_attribution")
     threshold_pct = float(params.get("drop_threshold_pct", 15))
@@ -203,21 +209,33 @@ def fact_attribution(
     if disc.note:
         unverified_causes.append(disc.note)
 
-    if not verified_facts:
-        conclusion = Conclusion.INSUFFICIENT_EVIDENCE
-        unverified_causes.append("尚无已确认的客户或商品现场事实依据，证据不足以归因")
-    else:
-        conclusion = Conclusion.PENDING_DECISION
-        unverified_causes.append("竞品促销、天气与未录入拜访等外部变量仍待现场复核")
-
-    # 摘要文本全部使用工具返回值，确保直接通过 verifier.verify_text
     target_label = f"商品 {sku}" if sku else "经营范围"
-    summary_text = (
-        f"{target_label}在 {current_period[0]} 至 {current_period[1]} 净销售 "
-        f"{cur_cents / 100:.2f} 元，基期 {baseline_period[0]} 至 {baseline_period[1]} "
-        f"净销售 {base_cents / 100:.2f} 元，变动 {delta_cents / 100:.2f} 元；"
-        f"已核现场事实 {len(verified_facts)} 条，结论：{conclusion.value}。"
-    )
+    if cur_cents is None or base_cents is None or delta_cents is None:
+        conclusion = Conclusion.INSUFFICIENT_EVIDENCE
+        unverified_causes.append("本期或基期缺少售后/退货覆盖，禁止将待核净销售归零或计算同比环比")
+        cur_txt = f"{cur_cents / 100:.2f} 元" if cur_cents is not None else "待核（缺退货覆盖）"
+        base_txt = f"{base_cents / 100:.2f} 元" if base_cents is not None else "待核（缺退货覆盖）"
+        summary_text = (
+            f"{target_label}在 {current_period[0]} 至 {current_period[1]} 净销售 {cur_txt}，"
+            f"基期 {baseline_period[0]} 至 {baseline_period[1]} 净销售 {base_txt}，"
+            f"变动待核（严守 NULL ≠ 0，禁止计算环比）；"
+            f"已核现场事实 {len(verified_facts)} 条，结论：{conclusion.value}。"
+        )
+    else:
+        if not verified_facts:
+            conclusion = Conclusion.INSUFFICIENT_EVIDENCE
+            unverified_causes.append("尚无已确认的客户或商品现场事实依据，证据不足以归因")
+        else:
+            conclusion = Conclusion.PENDING_DECISION
+            unverified_causes.append("竞品促销、天气与未录入拜访等外部变量仍待现场复核")
+
+        # 摘要文本全部使用工具返回值，确保直接通过 verifier.verify_text
+        summary_text = (
+            f"{target_label}在 {current_period[0]} 至 {current_period[1]} 净销售 "
+            f"{cur_cents / 100:.2f} 元，基期 {baseline_period[0]} 至 {baseline_period[1]} "
+            f"净销售 {base_cents / 100:.2f} 元，变动 {delta_cents / 100:.2f} 元；"
+            f"已核现场事实 {len(verified_facts)} 条，结论：{conclusion.value}。"
+        )
 
     return AttributionResult(
         current_period=current_period,

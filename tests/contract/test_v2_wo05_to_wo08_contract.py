@@ -927,14 +927,25 @@ def test_v2_audit_regressions_pg_isolation_and_gates(admin_engine: Any) -> None:
     # 回归 C：加入一条缺成本赠品行 -> 沙盘必须 Fail-Closed 锁定（绝不低估赠品成本虚高毛利）
     # 同时加入 1 条未关闭的 A 级行动 -> Gate 2 分母纳入积压必判 failed (0/1 < 80%)
     with owner_engine().begin() as conn:
+        p_nocost = int(
+            conn.execute(
+                text(
+                    "INSERT INTO std_products"
+                    " (tenant_id, sku, name, base_category, unit_cost_cents)"
+                    " VALUES (:t, 'SKU-REG-NOCOST', '无成本赠品', '饮料', NULL)"
+                    " RETURNING product_id"
+                ),
+                {"t": tenant},
+            ).scalar_one()
+        )
         conn.execute(
             text(
                 "INSERT INTO std_sales_order_lines "
                 "(tenant_id, order_id, product_id, trade_unit, trade_qty, "
                 " trade_unit_price_cents, base_unit, base_qty, unit_cost_cents, is_free_gift) "
-                "VALUES (:t, :o_ok, :p1, '箱', 5, 0, '箱', 5, NULL, TRUE)"
+                "VALUES (:t, :o_ok, :p_nc, '箱', 5, 0, '箱', 5, NULL, TRUE)"
             ),
-            {"t": tenant, "o_ok": so_ok, "p1": p1},
+            {"t": tenant, "o_ok": so_ok, "p_nc": p_nocost},
         )
     with rls_session(tenant, "u-boss", "boss", engine=eng) as s:
         sb_locked = run_historical_whatif_sandbox(

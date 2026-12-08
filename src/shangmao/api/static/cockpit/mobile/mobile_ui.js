@@ -1050,7 +1050,7 @@
         makeVerdict("归因判定", res.summary_text || "", "b", makePill(conclText, badgeCls)),
       );
 
-      const delta = Number(res.delta_cents || 0);
+      const delta = res.delta_cents == null ? null : Number(res.delta_cents);
       nodes.push(
         makeKpiGrid([
           {
@@ -1068,9 +1068,14 @@
           {
             label: "变动额",
             value: fmtYuan(res.delta_cents),
-            sub: res.change_pct != null ? `变动幅度 ${res.change_pct}%` : "基期为 0",
-            valCls: delta < 0 ? "neg" : "pos",
-            stripe: delta < 0 ? "r" : "g",
+            sub:
+              res.change_pct != null
+                ? `变动幅度 ${res.change_pct}%`
+                : res.delta_cents == null
+                  ? "口径待核"
+                  : "基期为 0",
+            valCls: delta == null ? "" : delta < 0 ? "neg" : "pos",
+            stripe: delta == null ? "w" : delta < 0 ? "r" : "g",
           },
           {
             label: "已核业务事实",

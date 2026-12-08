@@ -1072,6 +1072,7 @@ _DB_RETURN_OBSERVATIONS_SQL = text(
         FROM std_returns rrev
         WHERE rrev.tenant_id = :t
           AND rrev.is_reversal = TRUE
+          AND rrev.return_status = 'confirmed'
           AND rrev.original_doc_id IS NOT NULL
           AND (CAST(:d1 AS date) IS NULL OR rrev.business_date >= CAST(:d1 AS date))
           AND (CAST(:d2 AS date) IS NULL OR rrev.business_date <= CAST(:d2 AS date))
@@ -1102,6 +1103,7 @@ _DB_RETURN_OBSERVATIONS_SQL = text(
     LEFT JOIN reversed_returns rr
       ON rr.original_doc_id = r.return_id
     WHERE r.tenant_id = :t
+      AND r.return_status = 'confirmed'
       AND COALESCE(r.is_reversal, FALSE) = FALSE
       AND rr.original_doc_id IS NULL
       AND c.customer_role <> 'walk_in_pool'

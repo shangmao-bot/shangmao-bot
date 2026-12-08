@@ -404,17 +404,33 @@ class TestActionLoopAndThreeLevelVerification:
             )
             assert a_scm.action_id != a_ops.action_id
 
-        # 造真实采购单以供 A 级核验
+        # 造真实采购单及目标 SKU 明细行以供 A 级核验
         with seed.session() as admin_s:
             batch = _seed_batch(admin_s, t, "po")
-            admin_s.execute(
+            p_hot = admin_s.execute(
+                text(
+                    "INSERT INTO std_products (tenant_id, sku, name, base_category)"
+                    " VALUES (:t, 'SKU-HOT', '畅销货品', '饮料') RETURNING product_id"
+                ),
+                {"t": t},
+            ).scalar_one()
+            po_id = admin_s.execute(
                 text(
                     "INSERT INTO std_purchase_orders"
                     " (tenant_id, doc_no, business_date, posted_at, supplier_name, batch_id)"
                     " VALUES (:t, 'PO-20261120-01', '2026-11-20',"
-                    "  '2026-11-20T09:00:00Z', '测试厂家', :b)"
+                    "  '2026-11-20T09:00:00Z', '测试厂家', :b) RETURNING po_id"
                 ),
                 {"t": t, "b": batch},
+            ).scalar_one()
+            admin_s.execute(
+                text(
+                    "INSERT INTO std_purchase_order_lines"
+                    " (tenant_id, po_id, product_id, trade_unit, trade_qty,"
+                    "  trade_unit_price_cents, base_unit, base_qty)"
+                    " VALUES (:t, :po, :p, '箱', 10, 5000, '箱', 10)"
+                ),
+                {"t": t, "po": po_id, "p": p_hot},
             )
             admin_s.commit()
 
@@ -1065,6 +1081,16 @@ class TestFableCodexWO02SecurityHardening:
                 ),
                 {"t": t, "ca": c_a, "b": batch},
             ).scalar_one()
+            admin_s.execute(
+                text(
+                    "INSERT INTO std_returns"
+                    " (tenant_id, doc_no, business_date, posted_at, customer_id,"
+                    "  header_return_amount_cents, is_reversal, batch_id)"
+                    " VALUES (:t, 'RT-R2-BASE', '2026-11-01', '2026-11-01T10:00:00Z',"
+                    "  :ca, 900, FALSE, :b)"
+                ),
+                {"t": t, "ca": c_a, "b": batch},
+            )
             admin_s.execute(
                 text(
                     "INSERT INTO std_returns"

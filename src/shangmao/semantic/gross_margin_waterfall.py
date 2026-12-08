@@ -752,10 +752,15 @@ def compute_gross_margin_waterfall(
 def _extract_brand(attr_tags: Any) -> str:
     if isinstance(attr_tags, (list, tuple)):
         for tag in attr_tags:
-            if isinstance(tag, str) and tag.startswith("brand:") and len(tag) > 6:
-                val = tag[6:].strip()
-                if val:
-                    return val
+            if not isinstance(tag, str):
+                continue
+            cleaned = tag.strip()
+            low = cleaned.lower()
+            for prefix in ("brand:", "brand=", "品牌:", "品牌=", "品牌："):
+                if low.startswith(prefix):
+                    val = cleaned[len(prefix) :].strip()
+                    if val:
+                        return val
     return "未标品牌"
 
 
@@ -818,7 +823,18 @@ _RETURN_LINE_QUERY = text(
     "    AND rrev.business_date BETWEEN :d1 AND :d2"
     ")"
     "SELECT p.sku, p.base_category, p.channel_scope, p.attr_tags,"
-    "       so.route_name,"
+    "       COALESCE("
+    "         NULLIF(TRIM(so.route_name), ''),"
+    "         (SELECT NULLIF(TRIM(so2.route_name), '')"
+    "            FROM std_sales_orders so2"
+    "           WHERE so2.tenant_id = r.tenant_id"
+    "             AND COALESCE(so2.delivery_store_id, so2.billing_customer_id) = r.customer_id"
+    "             AND so2.order_status = 'confirmed'"
+    "             AND COALESCE(so2.is_reversal, FALSE) = FALSE"
+    "             AND NULLIF(TRIM(so2.route_name), '') IS NOT NULL"
+    "           ORDER BY so2.business_date DESC, so2.order_id DESC"
+    "           LIMIT 1)"
+    "       ) AS route_name,"
     "       rl.trade_qty, rl.base_qty, rl.trade_unit_price_cents,"
     "       COALESCE(rl.is_free_gift, FALSE) AS is_free_gift,"
     "       sol.unit_cost_cents AS line_cost_cents,"
@@ -871,6 +887,7 @@ _REVERSAL_AUDIT_QUERY = text(
     "    AND rrl.tenant_id = rrev.tenant_id"
     "  WHERE rrev.tenant_id = :t"
     "    AND rrev.is_reversal = TRUE"
+    "    AND rrev.return_status = 'confirmed'"
     ")"
     "SELECT"
     "  COUNT(DISTINCT doc_key) FILTER ("
@@ -929,6 +946,7 @@ _UNCONFIRMED_AND_COVERAGE_QUERY = text(
     "   AS missing_cov_slots,"
     "  (SELECT COUNT(*) FROM std_returns r"
     "   WHERE r.tenant_id = :t AND COALESCE(r.is_reversal, FALSE) = FALSE"
+    "     AND r.return_status = 'confirmed'"
     "     AND (r.business_date BETWEEN :b1 AND :b2 OR r.business_date BETWEEN :c1 AND :c2)"
     "     AND NOT EXISTS ("
     "       SELECT 1 FROM std_return_lines rl"

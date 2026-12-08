@@ -273,7 +273,7 @@ def scan_three_level_inversions_db(
     start_dt = date(year, month, 1)
     end_next_dt = date(year, month, calendar.monthrange(year, month)[1]) + timedelta(days=1)
 
-    effective_where = (
+    base_where = (
         "WHERE l.tenant_id = :t "
         "  AND COALESCE(l.is_free_gift, FALSE) = FALSE "
         "  AND l.trade_qty > 0 "
@@ -288,6 +288,8 @@ def scan_three_level_inversions_db(
         "  ) "
         "  AND o.business_date >= :s AND o.business_date < :e_next "
     )
+    effective_where = base_where + "  AND l.trade_unit_price_cents >= 0 "
+    eff_cost_sql = "NULLIF(COALESCE(NULLIF(l.unit_cost_cents, 0), NULLIF(p.unit_cost_cents, 0)), 0)"
 
     stats_params: dict[str, Any] = {
         "t": t_id,
@@ -296,11 +298,12 @@ def scan_three_level_inversions_db(
     }
     if thresh is not None:
         exceeds_expr = (
-            "COUNT(*) FILTER (WHERE l.unit_cost_cents IS NOT NULL AND l.unit_cost_cents > 0 "
-            "AND (l.trade_qty * l.trade_unit_price_cents) < (l.base_qty * l.unit_cost_cents) "
-            "AND ROUND((((l.base_qty * l.unit_cost_cents) "
+            f"COUNT(*) FILTER (WHERE l.trade_unit_price_cents >= 0 "
+            f"AND {eff_cost_sql} IS NOT NULL AND {eff_cost_sql} > 0 "
+            f"AND (l.trade_qty * l.trade_unit_price_cents) < (l.base_qty * {eff_cost_sql}) "
+            f"AND ROUND((((l.base_qty * {eff_cost_sql}) "
             "  - (l.trade_qty * l.trade_unit_price_cents))::numeric "
-            "  / (l.base_qty * l.unit_cost_cents)::numeric), 4) >= :thr) "
+            f"  / (l.base_qty * {eff_cost_sql})::numeric), 4) >= :thr) "
             "AS exceeds_thr_lines "
         )
         stats_params["thr"] = thresh
@@ -309,37 +312,44 @@ def scan_three_level_inversions_db(
 
     stats_row = session.execute(
         text(
-            "SELECT COUNT(*) AS total_lines, "
-            "       COUNT(*) FILTER (WHERE l.unit_cost_cents IS NULL OR l.unit_cost_cents <= 0) "
+            "SELECT COUNT(*) FILTER (WHERE l.trade_unit_price_cents >= 0) AS total_lines, "
+            "       COUNT(*) FILTER (WHERE l.trade_unit_price_cents >= 0 "
+            f"           AND ({eff_cost_sql} IS NULL OR {eff_cost_sql} <= 0)) "
             "           AS missing_cost_lines, "
-            "       COUNT(*) FILTER (WHERE l.unit_cost_cents IS NOT NULL AND l.unit_cost_cents > 0 "
+            f"       COUNT(*) FILTER (WHERE l.trade_unit_price_cents >= 0 "
+            f"           AND {eff_cost_sql} IS NOT NULL AND {eff_cost_sql} > 0 "
             "           AND (l.trade_qty * l.trade_unit_price_cents) "
-            "               < (l.base_qty * l.unit_cost_cents)) AS inv_lines, "
-            "       COALESCE(SUM(CASE WHEN l.unit_cost_cents IS NOT NULL "
-            "           AND l.unit_cost_cents > 0 "
+            f"               < (l.base_qty * {eff_cost_sql})) AS inv_lines, "
+            "       COALESCE(SUM(CASE WHEN l.trade_unit_price_cents >= 0 "
+            f"           AND {eff_cost_sql} IS NOT NULL "
+            f"           AND {eff_cost_sql} > 0 "
             "           AND (l.trade_qty * l.trade_unit_price_cents) "
-            "               < (l.base_qty * l.unit_cost_cents) "
-            "           THEN ROUND((l.base_qty * l.unit_cost_cents) "
+            f"               < (l.base_qty * {eff_cost_sql}) "
+            f"           THEN ROUND((l.base_qty * {eff_cost_sql}) "
             "                      - (l.trade_qty * l.trade_unit_price_cents), 0)::bigint "
             "           ELSE 0 END), 0) AS total_loss, "
+            "       COUNT(*) FILTER (WHERE l.trade_unit_price_cents < 0) AS neg_price_lines, "
             "       " + exceeds_expr + "FROM std_sales_order_lines l "
             "JOIN std_sales_orders o ON o.order_id = l.order_id AND o.tenant_id = :t "
-            + effective_where
+            "LEFT JOIN std_products p ON p.product_id = l.product_id AND p.tenant_id = :t "
+            + base_where
         ),
         stats_params,
     ).one()
 
     inv_rows = session.execute(
         text(
-            "SELECT l.line_id, o.doc_no, COALESCE(p.sku, 'product#' || l.product_id::text) AS sku, "
-            "       l.trade_qty, l.trade_unit_price_cents, l.base_qty, l.unit_cost_cents "
+            "SELECT l.line_id, o.doc_no, "
+            "       COALESCE(p.sku, 'product#' || l.product_id::text) AS sku, "
+            f"       l.trade_qty, l.trade_unit_price_cents, l.base_qty, "
+            f"       {eff_cost_sql} AS eff_cost_cents "
             "FROM std_sales_order_lines l "
             "JOIN std_sales_orders o ON o.order_id = l.order_id AND o.tenant_id = :t "
             "LEFT JOIN std_products p ON p.product_id = l.product_id AND p.tenant_id = :t "
             + effective_where
-            + "  AND l.unit_cost_cents IS NOT NULL AND l.unit_cost_cents > 0 "
-            "  AND (l.trade_qty * l.trade_unit_price_cents) < (l.base_qty * l.unit_cost_cents) "
-            "ORDER BY ROUND((l.base_qty * l.unit_cost_cents) "
+            + f"  AND {eff_cost_sql} IS NOT NULL AND {eff_cost_sql} > 0 "
+            f"  AND (l.trade_qty * l.trade_unit_price_cents) < (l.base_qty * {eff_cost_sql}) "
+            f"ORDER BY ROUND((l.base_qty * {eff_cost_sql}) "
             "               - (l.trade_qty * l.trade_unit_price_cents), 0) DESC, l.line_id ASC "
             "LIMIT :lim"
         ),
@@ -351,24 +361,20 @@ def scan_three_level_inversions_db(
     for line_id, doc_no, sku, t_qty, t_price, b_qty, b_cost in inv_rows:
         t_qty_d = Decimal(str(t_qty))
         b_qty_d = Decimal(str(b_qty))
-        if t_qty_d == b_qty_d:
-            eff_sale_c = int(t_price)
-            eff_cost_c = int(b_cost)
-        else:
-            # 混单位（如箱销/瓶计成本）按行总收入 vs 行总成本（base_qty × unit_cost_cents）精确对齐
+        if t_qty_d != b_qty_d:
             mixed_unit_rows += 1
-            with localcontext() as ctx:
-                ctx.prec = 28
-                eff_sale_c = int(
-                    (t_qty_d * Decimal(int(t_price))).quantize(
-                        Decimal("1"), rounding=ROUND_HALF_UP
-                    )
+        with localcontext() as ctx:
+            ctx.prec = 28
+            eff_sale_c = int(
+                (t_qty_d * Decimal(int(t_price))).quantize(
+                    Decimal("1"), rounding=ROUND_HALF_UP
                 )
-                eff_cost_c = int(
-                    (b_qty_d * Decimal(int(b_cost))).quantize(
-                        Decimal("1"), rounding=ROUND_HALF_UP
-                    )
+            )
+            eff_cost_c = int(
+                (b_qty_d * Decimal(int(b_cost))).quantize(
+                    Decimal("1"), rounding=ROUND_HALF_UP
                 )
+            )
         items.append(
             evaluate_three_level_inversion(
                 ref_id=f"{doc_no}#L{int(line_id)}",
@@ -380,10 +386,12 @@ def scan_three_level_inversions_db(
         )
 
     l1_total_cnt = int(stats_row[2] or 0)
-    exceeds_cnt = int(stats_row[4] or 0) if thresh is not None else 0
+    neg_price_cnt = int(stats_row[4] or 0)
+    exceeds_cnt = int(stats_row[5] or 0) if thresh is not None else 0
     is_truncated = l1_total_cnt > len(items)
     disclosures: list[str] = [
         "仅纳入已确认（confirmed）且未被红冲的正向非赠品销售行；"
+        "明细与汇总统一按整行实销收入 vs 整行成本核算（缺失行成本已回退商品主档正成本）；"
         "标准 ERP 销售明细不含逐行平台结算费与履约费凭据，"
         "本次数据库扫描仅出具已证 L1 账面倒挂与票面保本返利率；"
         "L2/L3 净倒挂需由财务传入平台费/履约费/书面补贴凭据后启用"
@@ -395,8 +403,13 @@ def scan_three_level_inversions_db(
         )
     if mixed_unit_rows > 0:
         disclosures.append(
-            f"有 {mixed_unit_rows} 条多单位换算行（trade_qty != base_qty），"
-            "已按整行收入与 base_qty × unit_cost_cents 总成本严格对齐核算倒挂"
+            f"其中 {mixed_unit_rows} 条多单位换算行（trade_qty != base_qty），"
+            "已与普通行一致按整行收入 vs base_qty × unit_cost_cents 核算"
+        )
+    if neg_price_cnt > 0:
+        disclosures.append(
+            f"本期另有 {neg_price_cnt} 条负单价折让/价差抵扣行已跳过单行倒挂公式，"
+            "建议财务单独核查折让凭据"
         )
     missing_cnt = int(stats_row[1] or 0)
     if missing_cnt > 0:

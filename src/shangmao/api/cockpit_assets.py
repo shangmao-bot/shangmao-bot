@@ -134,7 +134,7 @@ def build_stale_assets_http_exception(*, expected_build: str | None = None) -> H
         detail={
             "code": "client_assets_stale",
             "expected_build": exp,
-            "message": "检测到页面版本已更新，请刷新页面后再继续操作（本次未扣分）",
+            "message": "检测到页面版本已更新，请刷新页面后再继续操作",
         },
         headers={
             "Cache-Control": "no-store",

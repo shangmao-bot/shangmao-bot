@@ -443,26 +443,40 @@ def run_historical_whatif_sandbox(
     scope_label = "全账套已确认净销售（扣退货，有可靠成本）"
     if brand_or_category is not None and brand_or_category.strip():
         clean_scope = brand_or_category.strip()
-        scope_sql = " AND p.base_category = :cat"
+        clean_low = clean_scope.lower()
+        scope_sql = (
+            " AND (p.base_category = :cat"
+            " OR EXISTS (SELECT 1 FROM unnest(COALESCE(p.attr_tags, ARRAY[]::text[])) AS tg"
+            "            WHERE lower(tg) = ANY(CAST(:brand_tags AS text[]))))"
+        )
         params["cat"] = clean_scope
-        scope_label = f"品类 {clean_scope}（已确认净销售，扣退货，有可靠成本）"
+        params["brand_tags"] = [
+            clean_low,
+            f"brand:{clean_low}",
+            f"brand={clean_low}",
+            f"品牌:{clean_low}",
+            f"品牌={clean_low}",
+            f"品牌：{clean_low}",
+        ]
+        scope_label = f"品类/品牌 {clean_scope}（已确认净销售，扣退货，有可靠成本）"
 
-    # 1) 已确认有效销售（base_qty × unit_cost_cents 核算成本；赠品/零价行缺成本一律触发锁定）
+    # 1) 已确认有效销售（base_qty × 有效正成本核算，行成本缺失回退主档成本；赠品/零价行缺成本锁定）
+    sales_eff_cost = "COALESCE(NULLIF(l.unit_cost_cents, 0), NULLIF(p.unit_cost_cents, 0))"
     sales_row = session.execute(
         text(
             "SELECT "
-            "  COALESCE(SUM(CASE WHEN l.unit_cost_cents IS NOT NULL AND l.unit_cost_cents > 0 "
+            f"  COALESCE(SUM(CASE WHEN {sales_eff_cost} IS NOT NULL AND {sales_eff_cost} > 0 "
             "    AND COALESCE(l.is_free_gift, FALSE) = FALSE "
             "    THEN (l.trade_qty * l.trade_unit_price_cents) ELSE 0 END), 0), "
-            "  COALESCE(SUM(CASE WHEN l.unit_cost_cents IS NOT NULL AND l.unit_cost_cents > 0 "
-            "    THEN (l.base_qty * l.unit_cost_cents) ELSE 0 END), 0), "
-            "  COUNT(*) FILTER (WHERE l.unit_cost_cents IS NULL OR l.unit_cost_cents <= 0), "
-            "  COUNT(*) FILTER (WHERE (l.unit_cost_cents IS NULL OR l.unit_cost_cents <= 0) "
+            f"  COALESCE(SUM(CASE WHEN {sales_eff_cost} IS NOT NULL AND {sales_eff_cost} > 0 "
+            f"    THEN (l.base_qty * {sales_eff_cost}) ELSE 0 END), 0), "
+            f"  COUNT(*) FILTER (WHERE {sales_eff_cost} IS NULL OR {sales_eff_cost} <= 0), "
+            f"  COUNT(*) FILTER (WHERE ({sales_eff_cost} IS NULL OR {sales_eff_cost} <= 0) "
             "    AND (COALESCE(l.is_free_gift, FALSE) = TRUE "
             "         OR l.trade_unit_price_cents <= 0)), "
             "  COALESCE(SUM(CASE WHEN COALESCE(l.is_free_gift, FALSE) = FALSE "
             "    AND l.trade_unit_price_cents > 0 "
-            "    AND (l.unit_cost_cents IS NULL OR l.unit_cost_cents <= 0) "
+            f"    AND ({sales_eff_cost} IS NULL OR {sales_eff_cost} <= 0) "
             "    THEN (l.trade_qty * l.trade_unit_price_cents) ELSE 0 END), 0), "
             "  COALESCE(SUM(CASE WHEN COALESCE(l.is_free_gift, FALSE) = FALSE "
             "    THEN (l.trade_qty * l.trade_unit_price_cents) ELSE 0 END), 0) "
@@ -482,7 +496,7 @@ def run_historical_whatif_sandbox(
         params,
     ).one()
 
-    # 2) 已确认有效客户退货（base_qty × 成本；若关联原销售行缺成本，严禁拿商品主档成本代冲！）
+    # 2) 已确认有效客户退货（赠品退回收入计0、成本照常冲回；关联原行缺成本严禁拿主档代冲）
     ret_eff_cost = (
         "CASE WHEN rl.source_line_id IS NOT NULL THEN src.unit_cost_cents "
         "ELSE p.unit_cost_cents END"
@@ -491,6 +505,7 @@ def run_historical_whatif_sandbox(
         text(
             "SELECT "
             f"  COALESCE(SUM(CASE WHEN ({ret_eff_cost}) IS NOT NULL AND ({ret_eff_cost}) > 0 "
+            "    AND COALESCE(rl.is_free_gift, FALSE) = FALSE "
             "    THEN (rl.trade_qty * rl.trade_unit_price_cents) ELSE 0 END), 0), "
             f"  COALESCE(SUM(CASE WHEN ({ret_eff_cost}) IS NOT NULL AND ({ret_eff_cost}) > 0 "
             f"    THEN (rl.base_qty * ({ret_eff_cost})) ELSE 0 END), 0), "

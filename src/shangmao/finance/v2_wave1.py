@@ -385,7 +385,11 @@ def audit_voucher_conservation(
     norm_p: str | None = None
     if period is not None:
         norm_p = _normalize_month_period(period)
-        where += " AND period = :p"
+        where += (
+            " AND voucher_no IN ("
+            "SELECT DISTINCT f2.voucher_no FROM fin_fee_ledger f2"
+            " WHERE f2.tenant_id = :t AND f2.period = :p AND f2.voucher_no IS NOT NULL)"
+        )
         params["p"] = norm_p
     if voucher_no is not None:
         v_clean = _require_text(voucher_no, "voucher_no")
@@ -533,6 +537,10 @@ def audit_voucher_conservation(
                 f"分摊合计 {allocated_total} 分，delta {delta} 分"
             )
 
+    if period is not None:
+        disclosures.append(
+            f"已按期间 {period} 涉及凭证编号汇总跨期全部分录校验凭证守恒（共 {len(groups)} 张）"
+        )
     disclosures.append(
         f"共审计 {len(groups)} 张凭证：平衡 {len(balanced)} 张，"
         f"异常 {len(imbalanced)} 张，待核可见性 {len(indeterminate)} 张"
@@ -1157,13 +1165,16 @@ def _window_stats(
         " ) AS zero_cost_lines,"
         " COALESCE(ROUND(SUM(CASE WHEN"
         "   COALESCE(NULLIF(l.unit_cost_cents, 0), NULLIF(p.unit_cost_cents, 0)) IS NULL"
+        "   AND COALESCE(l.is_free_gift, FALSE) = FALSE"
         "   THEN l.trade_qty * l.trade_unit_price_cents ELSE 0 END)), 0)::BIGINT"
         "   AS affected_net_sales_cents,"
-        " COALESCE(ROUND(SUM(l.trade_qty * l.trade_unit_price_cents)), 0)::BIGINT"
+        " COALESCE(ROUND(SUM(CASE WHEN COALESCE(l.is_free_gift, FALSE) = FALSE"
+        "   THEN l.trade_qty * l.trade_unit_price_cents ELSE 0 END)), 0)::BIGINT"
         "   AS net_sales_cents,"
         " COALESCE(ROUND(SUM(CASE WHEN"
         "   COALESCE(NULLIF(l.unit_cost_cents, 0), NULLIF(p.unit_cost_cents, 0)) IS NOT NULL"
-        "   THEN (l.trade_qty * l.trade_unit_price_cents)"
+        "   THEN (CASE WHEN COALESCE(l.is_free_gift, FALSE) THEN 0"
+        "              ELSE l.trade_qty * l.trade_unit_price_cents END)"
         "        - (l.base_qty * COALESCE(NULLIF(l.unit_cost_cents, 0),"
         "           NULLIF(p.unit_cost_cents, 0)))"
         "   ELSE 0 END)), 0)::BIGINT AS gross_profit_cents"
@@ -1185,21 +1196,28 @@ def _window_stats(
     row = session.execute(sales_sql, params).one()
 
     # 同窗退货扣减（Fable P1-2 / Codex P1-5）：从净销售额与毛利一中同步扣除同窗未红冲退货明细
+    ret_eff_cost = "COALESCE(NULLIF(sol.unit_cost_cents, 0), NULLIF(p.unit_cost_cents, 0))"
     ret_sql = text(
         "SELECT COUNT(rl.line_id) AS ret_line_count,"
-        " COUNT(*) FILTER (WHERE NULLIF(p.unit_cost_cents, 0) IS NULL) AS ret_missing_cost,"
-        " COUNT(*) FILTER (WHERE p.unit_cost_cents = 0) AS ret_zero_cost,"
-        " COALESCE(ROUND(SUM(CASE WHEN NULLIF(p.unit_cost_cents, 0) IS NULL"
+        f" COUNT(*) FILTER (WHERE {ret_eff_cost} IS NULL) AS ret_missing_cost,"
+        " COUNT(*) FILTER (WHERE sol.unit_cost_cents = 0"
+        "   OR (sol.unit_cost_cents IS NULL AND p.unit_cost_cents = 0)) AS ret_zero_cost,"
+        f" COALESCE(ROUND(SUM(CASE WHEN {ret_eff_cost} IS NULL"
+        "   AND COALESCE(rl.is_free_gift, FALSE) = FALSE"
         "   THEN rl.trade_qty * rl.trade_unit_price_cents ELSE 0 END)), 0)::BIGINT"
         "   AS ret_affected_sales,"
-        " COALESCE(ROUND(SUM(rl.trade_qty * rl.trade_unit_price_cents)), 0)::BIGINT"
+        " COALESCE(ROUND(SUM(CASE WHEN COALESCE(rl.is_free_gift, FALSE) = FALSE"
+        "   THEN rl.trade_qty * rl.trade_unit_price_cents ELSE 0 END)), 0)::BIGINT"
         "   AS ret_sales_cents,"
-        " COALESCE(ROUND(SUM(CASE WHEN NULLIF(p.unit_cost_cents, 0) IS NOT NULL"
-        "   THEN (rl.trade_qty * rl.trade_unit_price_cents)"
-        "        - (rl.base_qty * NULLIF(p.unit_cost_cents, 0))"
+        f" COALESCE(ROUND(SUM(CASE WHEN {ret_eff_cost} IS NOT NULL"
+        "   THEN (CASE WHEN COALESCE(rl.is_free_gift, FALSE) THEN 0"
+        "              ELSE rl.trade_qty * rl.trade_unit_price_cents END)"
+        f"        - (rl.base_qty * {ret_eff_cost})"
         "   ELSE 0 END)), 0)::BIGINT AS ret_gp_cents"
         " FROM std_returns r"
         " JOIN std_return_lines rl ON rl.return_id = r.return_id AND rl.tenant_id = r.tenant_id"
+        " LEFT JOIN std_sales_order_lines sol"
+        "   ON sol.line_id = rl.source_line_id AND sol.tenant_id = r.tenant_id"
         " LEFT JOIN std_products p ON p.tenant_id = rl.tenant_id AND p.product_id = rl.product_id"
         " WHERE r.tenant_id = :t AND COALESCE(r.is_reversal, FALSE) = FALSE"
         "   AND r.return_status = 'confirmed'"
@@ -1341,6 +1359,7 @@ def evaluate_self_funded_campaign_roi(
             " LEFT JOIN std_sales_order_lines rl ON rl.order_id = rev.order_id"
             "   AND rl.tenant_id = rev.tenant_id"
             " WHERE rev.tenant_id = :t AND rev.is_reversal = TRUE"
+            "   AND rev.order_status = 'confirmed'"
             "   AND orig.business_date BETWEEN :orig_d1 AND :orig_d2"
             "   AND rev.business_date > :orig_d2"
             f"{rev_extra}"
