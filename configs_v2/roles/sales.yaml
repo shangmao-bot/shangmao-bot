@@ -25,6 +25,7 @@ allowed_intents:
   - top_products_customers
   - weekly
   - growth_meta_diagnosis
+  - business_health_diagnosis
   - help
 denied_intents:
   - margin_waterfall

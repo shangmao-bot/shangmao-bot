@@ -709,14 +709,33 @@
           typeof data.cloud_credits_charged === "number"
             ? `${tierLabel} · ${data.cloud_credits_charged}分`
             : tierLabel;
+      } else if (typeof data.cloud_credits_charged === "number" && data.cloud_credits_charged > 0) {
+        engText = `已回退本机 · 实扣${data.cloud_credits_charged}分`;
       }
       meta.appendChild(el("span", `zk-b-eng ${engInfo.cls}`, engText));
       const ts = nowTimeLabel();
       if (ts) meta.appendChild(el("span", "zk-b-time", ts));
       bubble.appendChild(meta);
 
-      // Reply paragraph
-      bubble.appendChild(el("p", "zk-b-text", keepNegTogether(data.reply || "已完成数据核对。")));
+      // Reply paragraph (P2-5 修复：多行云端结论拆为加粗首行结论 + 分条判断，告别流水账)
+      const replyLines = String(data.reply || "已完成数据核对。")
+        .split(/\r?\n+/)
+        .map((ln) => ln.trim())
+        .filter(Boolean);
+      if (replyLines.length <= 1) {
+        bubble.appendChild(
+          el("p", "zk-b-text", keepNegTogether(replyLines[0] || "已完成数据核对。")),
+        );
+      } else {
+        const leadP = el("p", "zk-b-text zk-b-lead");
+        leadP.appendChild(el("strong", "", keepNegTogether(replyLines[0])));
+        bubble.appendChild(leadP);
+        const claimUl = el("ul", "zk-b-list zk-b-claims");
+        replyLines.slice(1).forEach((ln) => {
+          claimUl.appendChild(el("li", "", keepNegTogether(ln)));
+        });
+        bubble.appendChild(claimUl);
+      }
 
       // Metrics grid
       const metrics = Array.isArray(data.metrics) ? data.metrics : [];
@@ -782,7 +801,9 @@
         suggestions.forEach((sg) => {
           const b = el("button", "zk-chip", sg.label || sg.prompt);
           b.type = "button";
-          b.addEventListener("click", () => sendQuestion(sg.prompt || sg.label, sg.intent || ""));
+          b.addEventListener("click", () =>
+            sendQuestion(sg.prompt || sg.label, sg.intent || "", sg.followup_focus || ""),
+          );
           chipRow.appendChild(b);
         });
         sugBox.appendChild(chipRow);
@@ -1444,19 +1465,34 @@
       const mySeq = ++activePollSeq;
       const api = getApi();
       if (!api || typeof api.get !== "function") return;
+      const clearPending = () => {
+        if (pendingRow && pendingRow.parentNode) {
+          pendingRow.parentNode.removeChild(pendingRow);
+        }
+      };
       let delay = Math.max(800, Number(initialDelayMs) || 1500);
       for (let attempt = 0; attempt < 45; attempt++) {
         await new Promise((resolve) => setTimeout(resolve, delay));
-        if (mySeq !== activePollSeq || !isOpen) return;
+        if (mySeq !== activePollSeq) {
+          clearPending();
+          return;
+        }
+        if (!isOpen) {
+          clearPending();
+          return;
+        }
         try {
           const poll = await api.get(`/api/workbench/advisor/cloud/jobs/${encodeURIComponent(jobToken)}`);
-          if (mySeq !== activePollSeq) return;
+          if (mySeq !== activePollSeq) {
+            clearPending();
+            return;
+          }
           if (poll.status === "running") {
             delay = Math.max(1000, Number(poll.poll_after_ms) || 1500);
             continue;
           }
           if (poll.status === "ready" && poll.response) {
-            if (pendingRow && pendingRow.parentNode) pendingRow.parentNode.removeChild(pendingRow);
+            clearPending();
             appendBotResponseBubble(poll.response);
             if (cloudStatus && cloudStatus.wallet && typeof poll.balance_credits === "number") {
               cloudStatus.wallet.balance_credits = poll.balance_credits;
@@ -1465,19 +1501,23 @@
             return;
           }
           if (poll.status === "failed" && poll.response) {
-            if (pendingRow && pendingRow.parentNode) pendingRow.parentNode.removeChild(pendingRow);
+            clearPending();
             appendBotResponseBubble(poll.response);
             return;
           }
-          appendErrorBubble(poll.message || "云端分析已超时，请重试");
+          clearPending();
+          appendErrorBubble(poll.message || "云端分析未能完成（本次 0 扣分），请重试");
           return;
         } catch (_err) {
           if (attempt >= 3) {
+            clearPending();
             appendErrorBubble("云端结果取回中断，已保留您的本机确定性账本结论");
             return;
           }
         }
       }
+      clearPending();
+      appendErrorBubble("云端深度研判等待超时，请稍后重试或先参考上方本机账本数字");
     }
 
     function appendErrorBubble(msg) {
@@ -1540,6 +1580,7 @@
           expected_config_version: Number(cta.expected_config_version) || 1,
         };
         if (cta.original_intent) payload.intent = String(cta.original_intent);
+        if (cta.original_followup_focus) payload.followup_focus = String(cta.original_followup_focus);
         if (cta.original_prev_intent) payload.prev_intent = String(cta.original_prev_intent);
         if (typeof cta.original_prev_turn_ts === "number" && cta.original_prev_turn_ts > 0) {
           payload.prev_turn_ts = cta.original_prev_turn_ts;
@@ -1579,7 +1620,7 @@
       }
     }
 
-    async function sendQuestion(rawText, explicitIntent) {
+    async function sendQuestion(rawText, explicitIntent, followupFocus) {
       const text = String(rawText || "").trim();
       if (!text || sending) return;
       if (!isOpen) open();
@@ -1607,6 +1648,7 @@
           advisor_channel: selectedChannel || "auto",
         };
         if (explicitIntent) payload.intent = explicitIntent;
+        if (followupFocus) payload.followup_focus = String(followupFocus);
         if (lastTurnIntent && lastTurnTs > 0) {
           payload.prev_intent = lastTurnIntent;
           payload.prev_turn_ts = lastTurnTs;

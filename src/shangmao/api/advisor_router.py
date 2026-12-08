@@ -287,7 +287,16 @@ _SOFTWARE_SUPPORT_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Step 5/6：复杂经营归因 / 危机 / 策略决策谓词
+# 综合经营全盘体检判定：问公司整体问题/为什么不赚钱/全面诊断（且非单一窄标的查数）
+_HOLISTIC_HEALTH_DIAG_RE = re.compile(
+    r"(?:为什么不赚钱|为啥不赚钱|怎么不赚钱|不赚钱|问题出在哪|出了什么问题|"
+    r"主要.{0,4}问题|哪里在漏钱|利润去哪了|全面诊断|全盘诊断|系统诊断|深度诊断|"
+    r"经营诊断|经营体检|全面体检|诊断.{0,12}(?:经营|公司|生意|问题|一下)|"
+    r"公司经营.{0,12}(?:问题|诊断|把脉|怎么))"
+)
+_NARROW_SINGLE_DOMAIN_RE = re.compile(
+    r"(?:临期|快过期|死货|效期|发货|签收|盘点|对账|业务员排行|人效排行|毛利三因子|毛利瀑布)"
+)
 # （仅匹配意图/归因/策略谓词，绝不把裸领域名词单独当复杂谓词！）
 _EXPERT_COMPLEX_RE = re.compile(
     r"(?:"
@@ -559,10 +568,20 @@ def route_advisor_message(
         not is_complex_expert
         and m_biz is not None
         and m_adv is not None
-        and effective_intent in {"attribution", "growth_meta_diagnosis"}
+        and effective_intent
+        in {"attribution", "growth_meta_diagnosis", "business_health_diagnosis"}
         and len(cleaned) >= 12
     ):
         is_complex_expert = True
+
+    # P0-1：收费判据与作答意图统一——复杂综合经营诊断自动升级为全盘体检
+    if (
+        is_complex_expert
+        and effective_intent in {"overview", "margin_waterfall"}
+        and _HOLISTIC_HEALTH_DIAG_RE.search(normalized) is not None
+        and _NARROW_SINGLE_DOMAIN_RE.search(normalized) is None
+    ):
+        effective_intent = "business_health_diagnosis"
 
     if is_complex_expert:
         return SmartRouteResult(

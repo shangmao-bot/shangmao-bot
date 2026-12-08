@@ -52,7 +52,12 @@ from sqlalchemy.orm import Session
 from shangmao import __version__ as _APP_VERSION
 from shangmao.api import ai_advisor
 from shangmao.api.cockpit_auth import ViewerContext
-from shangmao.api.cockpit_schemas import AdvisorChatResponse, AdvisorKnowledgeItem
+from shangmao.api.cockpit_schemas import (
+    AdvisorChatResponse,
+    AdvisorKnowledgeItem,
+    AdvisorMetric,
+    AdvisorSuggestion,
+)
 from shangmao.api.output_verifier import verify_advisor_output
 from shangmao.auth.qr_svg import render_qr_svg
 from shangmao.instance_env import secret_fingerprint, trusted_instance_dir
@@ -65,7 +70,7 @@ logger = logging.getLogger("shangmao.cloud_advisor")
 ADVISOR_DELIVERY_TTL_SECONDS = 86_400
 ORPHAN_EPHEMERAL_KEY_MAX_AGE_SECONDS = 25 * 3600
 CONFIRM_TOKEN_TTL_SECONDS = 600
-CACHE_RENDER_SCHEMA_VER = "v1.7.0"
+CACHE_RENDER_SCHEMA_VER = "v1.7.1"
 HKDF_INFO = b"zhuoke-cloud-advisor-v1"
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
@@ -125,17 +130,131 @@ ALLOWED_BYOK_PROVIDERS: dict[str, dict[str, str]] = {
     },
 }
 
+ALLOWED_FOLLOWUP_FOCUSES: frozenset[str] = frozenset(
+    {
+        "",
+        "store_drilldown",
+        "sku_drilldown",
+        "rep_drilldown",
+        "action_steps",
+        "risk_boundary",
+        "industry_benchmark",
+    }
+)
+
 _INTENT_TO_TOPICS: dict[str, tuple[list[str], str]] = {
     "overview": (["sales_drop", "sku_mix"], "diagnose_root_cause"),
     "alerts": (["store_churn", "inventory_slow", "receivable_risk"], "risk_early_warning"),
     "margin_waterfall": (["gross_profit_diag", "rebate_margin"], "margin_recovery"),
-    "expenses": (["gross_profit_diag", "cashflow_pressure"], "margin_recovery"),
-    "safety_floor": (["cashflow_pressure", "gross_profit_diag"], "risk_early_warning"),
+    "business_health_diagnosis": (
+        ["gross_profit_diag", "sales_drop", "cashflow_pressure"],
+        "diagnose_root_cause",
+    ),
+    "attribution": (["sales_drop", "store_churn"], "diagnose_root_cause"),
+    "top_products_customers": (["store_churn", "sku_mix"], "prioritize_actions"),
+    "expenses": (["gross_profit_diag", "cashflow_pressure", "receivable_risk"], "margin_recovery"),
+    "safety_floor": (["cashflow_pressure", "receivable_risk"], "risk_early_warning"),
     "inventory_expiry": (["inventory_slow", "sku_mix"], "inventory_clearance"),
-    "store_diagnosis": (["store_churn", "sales_drop"], "visit_preparation"),
-    "receivables": (["receivable_risk", "cashflow_pressure"], "collection_plan"),
-    "growth_meta_diagnosis": (["sales_drop", "sku_mix", "store_churn"], "prioritize_actions"),
+    "efficiency": (["rep_efficiency", "store_churn"], "prioritize_actions"),
+    "fulfillment": (["order_fulfillment", "inventory_slow"], "prioritize_actions"),
+    "today_actions": (["store_churn", "inventory_slow", "receivable_risk"], "prioritize_actions"),
+    "weekly": (["sales_drop", "sku_mix"], "diagnose_root_cause"),
+    "growth_meta_diagnosis": (["store_churn", "sales_drop", "sku_mix"], "prioritize_actions"),
 }
+
+# 负向风险指标集合：数值上升代表经营恶化（绝不可把退货/逾期/流失上升误判为 growing！）
+_NEGATIVE_RISK_METRICS: frozenset[str] = frozenset(
+    {
+        "return_rate",
+        "ar_overdue_ratio",
+        "ar_aging_90d_ratio",
+        "slow_moving_sku_ratio",
+        "stockout_ratio",
+        "store_churn_rate",
+        "credit_sales_ratio",
+    }
+)
+
+_METRIC_CODE_TO_PRIMARY_TOPIC: dict[str, str] = {
+    "return_rate": "gross_profit_diag",
+    "gross_margin_rate": "gross_profit_diag",
+    "margin_change_pp": "gross_profit_diag",
+    "rebate_coverage_ratio": "rebate_margin",
+    "revenue_yoy": "sales_drop",
+    "revenue_mom": "sales_drop",
+    "ar_overdue_ratio": "receivable_risk",
+    "ar_aging_90d_ratio": "receivable_risk",
+    "credit_sales_ratio": "cashflow_pressure",
+    "slow_moving_sku_ratio": "inventory_slow",
+    "inventory_turnover_days": "inventory_slow",
+    "stockout_ratio": "order_fulfillment",
+    "store_churn_rate": "store_churn",
+    "store_active_rate": "store_churn",
+    "sku_distribution_rate": "sku_mix",
+    "rep_visit_completion": "rep_efficiency",
+    "order_frequency": "sales_drop",
+    "avg_order_value_trend": "sales_drop",
+}
+
+_FOLLOWUP_FOCUS_CUES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "store_drilldown",
+        ("哪几家店", "哪些店", "哪些门店", "老店", "停购", "大客户", "重点店", "门店"),
+    ),
+    ("sku_drilldown", ("哪个品", "哪些品", "单品", "品类", "货盘", "sku", "畅销", "滞销")),
+    ("rep_drilldown", ("业务员", "人效", "销售团队", "团队", "拜访", "提成", "考核")),
+    (
+        "action_steps",
+        ("怎么办", "怎么破", "怎么改", "怎么救", "先办", "行动", "方案", "止损", "挽回"),
+    ),
+    ("risk_boundary", ("风险", "隐患", "漏洞", "底线", "红线", "出血点", "坑")),
+    ("industry_benchmark", ("行业", "同行", "标杆", "标准", "正常吗", "算高吗", "算低吗")),
+)
+
+_QUESTION_FOCUS_BUCKETS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("profit", ("不赚钱", "毛利", "利润", "倒挂", "亏本", "亏损", "赚钱")),
+    ("returns", ("退货", "销退", "退换")),
+    ("ar_cash", ("欠款", "应收", "回款", "赊销", "现金流", "账期", "资金")),
+    ("fees_rebate", ("费用", "返利", "扣点", "费销比", "促销", "搭赠")),
+    ("inventory", ("库存", "临期", "过期", "滞销", "积压", "缺货", "清库", "周转")),
+    ("stores", ("门店", "老店", "客户", "流失", "停购", "铺货", "网点")),
+    ("sku_mix", ("品项", "货盘", "单品", "品类", "sku", "商品结构", "爆品")),
+    ("team", ("业务员", "人效", "团队", "拜访", "提成", "考核")),
+    ("action", ("怎么办", "怎么破", "怎么改", "方案", "建议", "先办", "止损", "挽回", "优化")),
+    (
+        "root_cause",
+        ("为什么", "为啥", "原因", "根因", "问题出在哪", "出了什么问题", "诊断", "漏钱"),
+    ),
+)
+
+
+def infer_followup_focus(message: str, explicit_focus: str = "") -> str:
+    """将显式追问方向或口语提问归一为服务端封闭枚举 followup_focus（零自由文本）。"""
+    ex = str(explicit_focus or "").strip()
+    if ex in ALLOWED_FOLLOWUP_FOCUSES and ex:
+        return ex
+    low = str(message or "").strip().lower()
+    if not low:
+        return ""
+    for focus_code, cues in _FOLLOWUP_FOCUS_CUES:
+        if any(cue in low for cue in cues):
+            return focus_code
+    return ""
+
+
+def compute_question_focus_signature(
+    message: str,
+    intent: str,
+    followup_focus: str = "",
+) -> str:
+    """基于封闭领域桶提取脱敏问题焦点签名（不含原文），防止同账期不同追问撞缓存。"""
+    low = str(message or "").strip().lower()
+    hits = sorted(
+        bucket
+        for bucket, kws in _QUESTION_FOCUS_BUCKETS
+        if any(kw in low for kw in kws)
+    )
+    return f"{intent}|{followup_focus}|{','.join(hits)}"
 
 
 class CloudAdvisorError(ValueError):
@@ -829,8 +948,10 @@ def compute_canonical_signal_hash(
     as_of_date: str = "",
     filters_sig: str = "",
     prev_intent: str = "",
+    followup_focus: str = "",
+    question_focus: str = "",
 ) -> str:
-    """计算规范化信号摘要（绑定账期、筛选条件、意图与上轮意图），供确认凭证与 9 维缓存共用。"""
+    """计算规范化信号摘要（绑定账期、筛选、意图、聚焦与问题维度），供凭证与缓存共用。"""
     metrics_norm = [
         {"label": m.label, "value": m.value, "sub": m.sub, "tone": m.tone}
         for m in local_draft.metrics[:12]
@@ -838,6 +959,8 @@ def compute_canonical_signal_hash(
     payload = {
         "intent": local_draft.intent,
         "prev_intent": str(prev_intent or ""),
+        "followup_focus": str(followup_focus or ""),
+        "question_focus": str(question_focus or ""),
         "role": local_draft.role,
         "period_start": str(period_start or ""),
         "period_end": str(period_end or ""),
@@ -1957,33 +2080,177 @@ def _infer_direction_and_band(text_val: str) -> tuple[str, str]:
     return "neutral", "normal"
 
 
-def _metric_label_to_code(label: str) -> str:
+def _metric_label_to_code(label: str, *, value: str = "", sub: str = "") -> str:
     lbl = str(label or "")
-    if "退货" in lbl:
+    combined = f"{lbl} {value} {sub}"
+    if "退货" in lbl or "销退" in lbl:
         return "return_rate"
-    if "毛利" in lbl:
+    if "毛利率" in lbl:
         return "gross_margin_rate"
-    if "逾期" in lbl or "应收" in lbl or "账龄" in lbl:
+    if "毛利" in lbl:
+        if "变动" in combined or "变化" in combined or "较上月" in combined or "环比" in combined:
+            return "margin_change_pp"
+        if "%" in str(value) or "毛利率" in str(sub):
+            return "gross_margin_rate"
+        return "margin_change_pp"
+    if "费销比" in combined or "费用" in lbl or "返利" in lbl:
+        return "rebate_coverage_ratio"
+    if "90天" in combined or "账龄" in lbl:
+        return "ar_aging_90d_ratio"
+    if "逾期" in lbl or "应收" in lbl or "欠款" in lbl:
         return "ar_overdue_ratio"
-    if "滞销" in lbl or "临期" in lbl:
+    if "赊销" in lbl:
+        return "credit_sales_ratio"
+    if "滞销" in lbl or "临期" in lbl or "积压" in lbl or "死货" in lbl:
         return "slow_moving_sku_ratio"
     if "周转" in lbl:
         return "inventory_turnover_days"
-    if "流失" in lbl or "掉单" in lbl:
+    if "流失" in lbl or "掉单" in lbl or "沉默" in lbl:
         return "store_churn_rate"
-    if "开单" in lbl or "活跃" in lbl or "门店" in lbl:
-        return "store_active_rate"
     if "铺货" in lbl or "铺市" in lbl:
         return "sku_distribution_rate"
-    if "返利" in lbl:
-        return "rebate_coverage_ratio"
-    if "缺货" in lbl:
+    if "开单" in lbl or "活跃" in lbl or "门店" in lbl:
+        return "store_active_rate"
+    if "缺货" in lbl or "断货" in lbl:
         return "stockout_ratio"
-    if "拜访" in lbl:
+    if "拜访" in lbl or "人效" in lbl:
         return "rep_visit_completion"
-    if "同比" in lbl or "销售" in lbl or "营收" in lbl:
+    if "同比" in combined:
         return "revenue_yoy"
+    if "环比" in combined or "比上期" in combined or "涨跌" in lbl:
+        return "revenue_mom"
+    if "预警" in lbl or "风险" in lbl:
+        return "store_churn_rate"
     return "revenue_mom"
+
+
+def _infer_metric_signal(metric: AdvisorMetric, mcode: str) -> tuple[str, str]:
+    """结合显式涨跌幅度、指标口径阈值与本机 tone 判定真实方向与异常等级。"""
+    combined = f"{metric.label} {metric.value} {metric.sub}".strip()
+    has_signed_delta = bool(
+        re.search(r"[+-]\d+(?:\.\d+)?\s*(?:%|pct|pp|个点|百分点)", combined, flags=re.IGNORECASE)
+    )
+    if has_signed_delta:
+        return _infer_direction_and_band(combined)
+
+    m_pct = re.search(r"(\d+(?:\.\d+)?)\s*%", str(metric.value or ""))
+    pct_val = float(m_pct.group(1)) if m_pct else None
+    tone = str(metric.tone or "neutral").lower()
+
+    # 负向风险指标无显式正负变化时按阈值与 tone 判高位（up），防“流失/逾期/滞销”误判成 down
+    if mcode == "return_rate":
+        if pct_val is not None:
+            if pct_val >= 10.0:
+                return "up", "extreme"
+            if pct_val >= 5.0:
+                return "up", "sharp"
+            if pct_val >= 3.0:
+                return "up", "moderate"
+            return "flat", "normal"
+        if tone == "bad":
+            return "up", "sharp"
+        if tone == "warn":
+            return "up", "moderate"
+        return "neutral", "normal"
+
+    if mcode in _NEGATIVE_RISK_METRICS:
+        if tone == "bad":
+            return "up", "sharp"
+        if tone == "warn":
+            return "up", "moderate"
+        if pct_val is not None and pct_val >= 30.0:
+            return "up", "sharp"
+        if pct_val is not None and pct_val >= 15.0:
+            return "up", "moderate"
+        return "flat", "normal"
+
+    direction, band = _infer_direction_and_band(combined)
+    if direction != "neutral":
+        return direction, band
+
+    if mcode == "gross_margin_rate":
+        if pct_val is not None:
+            if pct_val < 10.0 or tone == "bad":
+                return "down", "sharp"
+            if pct_val < 15.0 or tone == "warn":
+                return "down", "moderate"
+            return "flat", "normal"
+        if tone == "bad":
+            return "down", "sharp"
+        if tone == "warn":
+            return "down", "moderate"
+
+    if mcode == "rebate_coverage_ratio" and ("费销比" in combined or "费用" in metric.label):
+        if tone == "bad" or (pct_val is not None and pct_val >= 12.0):
+            return "down", "sharp"
+        if tone == "warn" or (pct_val is not None and pct_val >= 8.0):
+            return "down", "moderate"
+
+    if tone == "bad":
+        return "down", "sharp"
+    if tone == "warn":
+        return "down", "moderate"
+    return "neutral", "normal"
+
+
+def _format_clean_local_fact(metric: AdvisorMetric) -> str:
+    """生成精炼无重复金额的本机回填事实短语（彻底消除 52.18万，¥521,817.16 双份冗余）。"""
+    lbl = str(metric.label or "").strip()
+    val = str(metric.value or "").strip()
+    sub = str(metric.sub or "").strip()
+    if not sub:
+        return f"{lbl} {val}".strip()
+    # 若 sub 只是同一金额的元单位精确展开（如 value='52.18万' 且 sub='¥521,817.16'），不再重复拼两份
+    sub_pure_money = bool(re.fullmatch(r"-?[¥￥]\d[\d,]*(?:\.\d+)?", sub))
+    if sub_pure_money and ("万" in val or "亿" in val or "¥" in val or "￥" in val):
+        return f"{lbl} {val}".strip()
+    return f"{lbl} {val}（{sub}）".strip()
+
+
+_BULLET_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("CAT", re.compile(r"(?:分部毛利(?:偏低)?|品类|品牌)[^【\n]{0,6}【([^】]{1,36})】")),
+    (
+        "STORE",
+        re.compile(r"(?:欠款客户|沉默/流失重点店|停购老店|门店|客户)[^【\n]{0,6}【([^】]{1,36})】"),
+    ),
+    (
+        "SKU",
+        re.compile(r"(?:主力商品|单品[^【\n]{0,4}|临期批次|过期死货)[^【\n]{0,6}【([^】]{1,36})】"),
+    ),
+)
+
+
+def _extract_bullet_entities(
+    bullets: list[str],
+    existing_values: set[str],
+) -> list[tuple[str, str, str]]:
+    """从本机确定性 bullets 中抽取匿名实体候选，返回 [(kind, real_name, metric_code), ...]。"""
+    out: list[tuple[str, str, str]] = []
+    seen = set(existing_values)
+    for b in bullets[:10]:
+        s = str(b or "")
+        for kind, pat in _BULLET_ENTITY_PATTERNS:
+            m = pat.search(s)
+            if not m:
+                continue
+            name = m.group(1).strip()[:40]
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            if kind == "CAT":
+                mc = "gross_margin_rate"
+            elif kind == "STORE":
+                mc = "ar_overdue_ratio" if ("欠款" in s or "应收" in s) else "store_churn_rate"
+            else:
+                mc = (
+                    "slow_moving_sku_ratio"
+                    if ("临期" in s or "过期" in s)
+                    else "sku_distribution_rate"
+                )
+            out.append((kind, name, mc))
+            if len(out) >= 4:
+                return out
+    return out
 
 
 def _opaque_owner_user_id(tenant_id: str, user_id: str) -> str:
@@ -2003,68 +2270,175 @@ def build_cloud_signal_bundle(
     owner_user_id: str = "",
     trigger_source: str = "",
     client_js_build: str = "",
+    followup_focus: str = "",
 ) -> tuple[dict[str, Any], X25519PrivateKey, dict[str, str], dict[str, str]]:
     """将本机确定性草稿压榨为封闭枚举 ZhuokeCloudSignalPacket v1/v2（零金额、零真名）。"""
     x_priv = X25519PrivateKey.generate()
     x_pub_b64 = base64.b64encode(x_priv.public_key().public_bytes_raw()).decode("ascii")
-    topics, goal = _INTENT_TO_TOPICS.get(
+    base_topics, goal = _INTENT_TO_TOPICS.get(
         local_draft.intent, (["sales_drop", "sku_mix"], "diagnose_root_cause")
     )
+    topics = list(base_topics)
     role_bucket = (
         "boss" if viewer_role == "boss" else ("admin" if viewer_role == "admin" else "manager")
+    )
+    clean_followup = (
+        str(followup_focus or "").strip()
+        if str(followup_focus or "").strip() in ALLOWED_FOLLOWUP_FOCUSES
+        else ""
     )
 
     signal_facts: list[dict[str, str]] = []
     local_fact_map: dict[str, str] = {}
     local_entity_map: dict[str, str] = {}
 
-    # 随机洗牌匿名实体槽位（防止位置推断客户排名）
-    store_tokens = [f"STORE_{ch}" for ch in "ABCDEFGHJKLMNPQRST"]
-    secrets.SystemRandom().shuffle(store_tokens)
-    tok_idx = 0
+    # 随机洗牌匿名实体槽位（防止位置推断客户/品类/商品排名）
+    rng = secrets.SystemRandom()
+    token_pools: dict[str, list[str]] = {
+        "STORE": [f"STORE_{ch}" for ch in "ABCDEFGHJKLMNPQRST"],
+        "CAT": [f"CAT_{ch}" for ch in "ABCDEFGHJKLMNPQRST"],
+        "SKU": [f"SKU_{i}" for i in range(1, 21)],
+        "REP": [f"REP_{ch}" for ch in "ABCDEFGHJKLMNPQRST"],
+    }
+    for pool in token_pools.values():
+        rng.shuffle(pool)
+    pool_idx: dict[str, int] = dict.fromkeys(token_pools, 0)
 
-    down_votes = 0
-    up_votes = 0
-    for idx, m in enumerate(local_draft.metrics[:12], start=1):
-        slot = f"F{idx}"
-        combined = f"{m.label} {m.value} {m.sub}".strip()
-        direction, band = _infer_direction_and_band(combined)
-        if direction == "down":
-            down_votes += 1
-        elif direction == "up":
-            up_votes += 1
-        mcode = _metric_label_to_code(m.label)
+    def _alloc_entity(kind: str, real_name: str) -> str:
+        pool = token_pools.get(kind) or token_pools["STORE"]
+        idx = pool_idx.get(kind, 0)
+        if idx >= len(pool):
+            return ""
+        tok = pool[idx]
+        pool_idx[kind] = idx + 1
+        local_entity_map[tok] = real_name[:40]
+        return tok
+
+    # 若草稿里已有明确「前台毛利率」卡，跳过纯金额「已核毛利一」卡片以避免重复贴假毛利率标签
+    has_explicit_margin_rate_card = any(
+        "毛利率" in str(m.label or "") for m in local_draft.metrics[:12]
+    )
+    has_explicit_churn_card = any(
+        ("流失" in str(m.label or "") or "沉默" in str(m.label or ""))
+        for m in local_draft.metrics[:12]
+    )
+
+    deteriorate_votes = 0
+    improve_votes = 0
+    abnormal_topics: list[tuple[int, str]] = []
+    band_weight = {"extreme": 4, "sharp": 3, "moderate": 2, "mild": 1, "high": 3, "low": 2}
+
+    slot_num = 0
+    for m in local_draft.metrics[:12]:
+        if (
+            has_explicit_margin_rate_card
+            and "毛利一" in str(m.label or "")
+            and "%" not in str(m.value or "")
+            and "毛利率" not in str(m.label or "")
+            and "毛利率" not in str(m.sub or "")
+        ):
+            continue
+        if (
+            has_explicit_churn_card
+            and "预警" in str(m.label or "")
+            and "流失" not in str(m.label or "")
+        ):
+            continue
+        slot_num += 1
+        slot = f"F{slot_num}"
+        mcode = _metric_label_to_code(m.label, value=m.value, sub=m.sub)
+        direction, band = _infer_metric_signal(m, mcode)
+
+        # 按指标正负属性统计经营恶化 vs 改善（退货/逾期/流失上升 = 恶化！）
+        if mcode in _NEGATIVE_RISK_METRICS:
+            if direction == "up":
+                deteriorate_votes += 1
+                tp = _METRIC_CODE_TO_PRIMARY_TOPIC.get(mcode)
+                if tp:
+                    abnormal_topics.append((band_weight.get(band, 1), tp))
+            elif direction == "down":
+                improve_votes += 1
+        else:
+            if direction == "down":
+                deteriorate_votes += 1
+                tp = _METRIC_CODE_TO_PRIMARY_TOPIC.get(mcode)
+                if tp:
+                    abnormal_topics.append((band_weight.get(band, 1), tp))
+            elif direction == "up":
+                improve_votes += 1
+
         fact: dict[str, str] = {
             "slot": slot,
             "metric_code": mcode,
             "direction": direction,
             "magnitude_band": band,
         }
-        if m.sub and tok_idx < len(store_tokens) and ("门店" in m.label or "客户" in m.label):
-            etok = store_tokens[tok_idx]
-            tok_idx += 1
-            fact["entity_token"] = etok
-            local_entity_map[etok] = m.sub[:40]
+        if (
+            m.sub
+            and ("门店" in m.label or "客户" in m.label)
+            and not re.match(r"^(?:沉默|活跃|开单|\d+)", m.sub.strip())
+        ):
+            etok = _alloc_entity("STORE", m.sub.strip())
+            if etok:
+                fact["entity_token"] = etok
         signal_facts.append(fact)
-        local_fact_map[slot] = f"{m.label}（{m.value}{('，' + m.sub) if m.sub else ''}）"
+        local_fact_map[slot] = _format_clean_local_fact(m)
+
+    # 仅对多维体检/深度诊断从本机 bullets 补充匿名实体槽位（绑定到同指标事实，不额外编造假指标）
+    if (
+        local_draft.intent
+        in {"business_health_diagnosis", "margin_waterfall", "expenses", "alerts"}
+        and local_draft.bullets
+    ):
+        extracted = _extract_bullet_entities(
+            list(local_draft.bullets), set(local_entity_map.values())
+        )
+        for kind, real_name, ent_mc in extracted:
+            target_fact = next(
+                (
+                    f
+                    for f in signal_facts
+                    if f["metric_code"] == ent_mc and "entity_token" not in f
+                ),
+                None,
+            )
+            if target_fact is not None:
+                etok = _alloc_entity(kind, real_name)
+                if etok:
+                    target_fact["entity_token"] = etok
 
     if not signal_facts:
         direction, band = _infer_direction_and_band(local_draft.reply)
         signal_facts.append(
             {
                 "slot": "F1",
-                "metric_code": "revenue_yoy",
+                "metric_code": "revenue_mom",
                 "direction": direction,
                 "magnitude_band": band,
             }
         )
         local_fact_map["F1"] = "当期核心经营台账摘要"
 
-    if down_votes > up_votes:
+    # 对全盘体检与综合预警，依据真实检出的最严重病灶动态置顶 topic_codes（最多 3 个）
+    if (
+        local_draft.intent in {"business_health_diagnosis", "overview", "alerts"}
+        and abnormal_topics
+    ):
+        abnormal_topics.sort(key=lambda x: -x[0])
+        dyn_topics: list[str] = []
+        for _, tp in abnormal_topics:
+            if tp not in dyn_topics:
+                dyn_topics.append(tp)
+        for tp in topics:
+            if tp not in dyn_topics:
+                dyn_topics.append(tp)
+        topics = dyn_topics[:3]
+
+    if deteriorate_votes > improve_votes:
         posture = "declining"
-    elif up_votes > down_votes:
+    elif improve_votes > deteriorate_votes:
         posture = "growing"
-    elif up_votes > 0 and down_votes > 0:
+    elif improve_votes > 0 and deteriorate_votes > 0:
         posture = "volatile"
     else:
         posture = "stable"
@@ -2079,7 +2453,7 @@ def build_cloud_signal_bundle(
         "caller_role_bucket": role_bucket,
         "topic_codes": topics[:3],
         "decision_goal": goal,
-        "followup_focus": "",
+        "followup_focus": clean_followup,
         "business_posture": posture,
         "industry_profile": "fmcg_comprehensive",
         "signal_facts": signal_facts,
@@ -2346,6 +2720,7 @@ def submit_cloud_advisor_job(
     cloud_content_epoch: str = "",
     data_import_epoch: str = "",
     reserved_auto_standard_credits: int = 0,
+    followup_focus: str = "",
 ) -> dict[str, Any]:
     """构造封闭信号包（v1/v2）→ 提交云端异步任务 → 落用户绑定 job_token 与 0600 X25519 解密私钥。"""
     opaque_uid = _opaque_owner_user_id(viewer.tenant_id, viewer.user_id)
@@ -2359,6 +2734,7 @@ def submit_cloud_advisor_job(
         owner_user_id=opaque_uid,
         trigger_source=trigger_source,
         client_js_build=client_js_build,
+        followup_focus=followup_focus,
     )
     raw = json.dumps(packet, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     path = "/v1/ext/zhuoke/advisor-chat/jobs"
@@ -2674,7 +3050,24 @@ def _decrypt_and_assemble_reply(
             }
         )
 
+    _REDUNDANT_FACT_PREFIX_RE = re.compile(
+        r"(?:营收同比|营收环比|销售额同比|毛利率口径|前台毛利率|毛利率|销退率|退货率|"
+        r"应收逾期占比|逾期应收占比|沉默流失率|门店流失率|门店活跃率|铺货率|库存周转|滞销占比)"
+        r"[\s：:]*(\{\{F\d+\}\})"
+    )
+
     def _fill(s: str) -> str:
+        raw_s = str(s or "")
+        # P0-4 防病句：当云端在 {{Fx}} 前面自写指标类型前缀且本地 fact 已自带指标名时，剥离重复前缀
+        raw_s = _REDUNDANT_FACT_PREFIX_RE.sub(
+            lambda mm: (
+                mm.group(1)
+                if mm.group(1)[2:-2] in ctx.local_fact_map
+                else mm.group(0)
+            ),
+            raw_s,
+        )
+
         def _repl(match: re.Match[str]) -> str:
             tok = match.group(1)
             if tok in ctx.local_fact_map:
@@ -2686,7 +3079,7 @@ def _decrypt_and_assemble_reply(
                 return f"{mc.get('label', tok)}（参考值：{mc.get('value', '')}）"
             return ""
 
-        return _PLACEHOLDER_RE.sub(_repl, str(s or "")).strip()
+        return _PLACEHOLDER_RE.sub(_repl, raw_s).strip()
 
     headline = _fill(str(reply_obj.get("headline") or ""))
     claim_lines = [
@@ -2713,8 +3106,42 @@ def _decrypt_and_assemble_reply(
         if str(w).strip()
     ]
 
+    # P1-2：保留本机账本证据（三因子毛利拆解、口径提醒、分部/客户明细），不被云端覆盖丢弃
+    local_evidence_lines = [
+        (b if b.startswith(("【", "[")) else f"【本机核验】{b}")
+        for b in list(ctx.local_draft.bullets)[:4]
+        if str(b or "").strip()
+    ]
+    cloud_bullets = [*root_lines, *action_lines, *warn_lines]
+    merged_bullets = (
+        [*cloud_bullets[:8], *local_evidence_lines[:4]]
+        if cloud_bullets
+        else list(ctx.local_draft.bullets)
+    )
+
+    # P1-1 修复：接通云端 followups → 前端可点击多轮聚焦追问芯片
+    cloud_suggestions: list[AdvisorSuggestion] = []
+    for fu in (reply_obj.get("followups") or [])[:3]:
+        if not isinstance(fu, dict):
+            continue
+        fu_lbl = _fill(str(fu.get("label") or "")).strip()[:40]
+        fu_foc = str(fu.get("followup_focus") or "").strip()
+        if fu_lbl and fu_foc in (ALLOWED_FOLLOWUP_FOCUSES - {""}):
+            cloud_suggestions.append(
+                AdvisorSuggestion(
+                    label=fu_lbl,
+                    prompt=fu_lbl,
+                    intent=ctx.local_draft.intent,
+                    followup_focus=fu_foc,
+                )
+            )
+    merged_suggestions = (
+        [*cloud_suggestions, *list(ctx.local_draft.suggestions)][:4]
+        if cloud_suggestions
+        else list(ctx.local_draft.suggestions)
+    )
+
     reply_text = "\n".join([x for x in [headline, *claim_lines] if x]) or ctx.local_draft.reply
-    merged_bullets = [*root_lines, *action_lines, *warn_lines] or list(ctx.local_draft.bullets)
 
     cites = clear.get("citations_summary") or {}
     kb_items = list(ctx.local_draft.judgment_context)
@@ -2762,7 +3189,8 @@ def _decrypt_and_assemble_reply(
         update={
             "engine_mode": "cloud_expert_verified",
             "reply": reply_text,
-            "bullets": merged_bullets[:10],
+            "bullets": merged_bullets[:12],
+            "suggestions": merged_suggestions,
             "judgment_context": kb_items[:8],
             "disclosure": " · ".join(disc_parts),
             "cloud_credits_charged": auth_credits_charged,
@@ -2775,7 +3203,7 @@ def _decrypt_and_assemble_reply(
         }
     )
 
-    # 岗位敏感词与统一输出复检（若违反岗位隔离则安全退回本地草稿）
+    # 岗位敏感词与统一输出复检（若违反岗位隔离则安全退回本地草稿并诚实披露）
     try:
         ai_advisor._assert_response_text_clean(assembled, ctx.viewer_role)
         verify_advisor_output(
@@ -2791,6 +3219,10 @@ def _decrypt_and_assemble_reply(
                 "cloud_balance_credits": balance_credits,
                 "cloud_actual_tier": auth_actual_tier,
                 "cloud_trigger_source": auth_trigger_source,
+                "disclosure": (
+                    ctx.local_draft.disclosure
+                    + " · 云端响应未通过岗位/输出安全复检，已自动回退本机确定性结论"
+                ).strip(" ·"),
             }
         )
     return assembled
@@ -2960,43 +3392,62 @@ def poll_cloud_advisor_job(
     eff_charged = int(assembled.cloud_credits_charged or 0)
     eff_tier = str(assembled.cloud_actual_tier or body.get("actual_tier") or ctx.mode)
 
-    # 步骤 ②：明文持久化至 sys_cloud_advisor_jobs + 写入 9 维本地缓存（严禁存 economy）
+    # 步骤 ②：条件原子更新 sys_cloud_advisor_jobs（防并发轮询双记每日积分）+ 仅云端验收通过时写缓存
     if str(row["status"]) != "ready":
         persisted_json = json.dumps(assembled.model_dump(mode="json"), ensure_ascii=False)
-        session.execute(
+        upd_res = session.execute(
             text(
                 "UPDATE sys_cloud_advisor_jobs "
                 "SET status = 'ready', actual_tier = :tier, settled_credits = :sc, "
                 "    result_payload_json = CAST(:rp AS jsonb) "
-                "WHERE job_token_hash = :h"
+                "WHERE job_token_hash = :h AND tenant_id = :tid "
+                "  AND owner_user_id = :uid AND status <> 'ready'"
             ),
-            {"tier": eff_tier, "sc": eff_charged, "rp": persisted_json, "h": tok_hash},
+            {
+                "tier": eff_tier,
+                "sc": eff_charged,
+                "rp": persisted_json,
+                "h": tok_hash,
+                "tid": viewer.tenant_id,
+                "uid": viewer.user_id,
+            },
         )
-        record_user_daily_credits(session, viewer.tenant_id, viewer.user_id, eff_charged)
-        # 若自动标准档因容灾按更低分结算，退回多预占的本地自动封顶差额
-        if ctx.reserved_auto_standard_credits > eff_charged:
-            refund_local_auto_standard_cap(
-                session,
-                tenant_id=viewer.tenant_id,
-                user_id=viewer.user_id,
-                credits_delta=ctx.reserved_auto_standard_credits - eff_charged,
-            )
-            ctx.reserved_auto_standard_credits = eff_charged
-        if ctx.signal_hash and eff_tier in ("standard", "expert"):
-            with contextlib.suppress(Exception):
-                store_cloud_advisor_cache(
+        if int(getattr(upd_res, "rowcount", 0) or 0) == 1:
+            record_user_daily_credits(session, viewer.tenant_id, viewer.user_id, eff_charged)
+            # 若自动标准档因容灾按更低分结算，退回多预占的本地自动封顶差额
+            if ctx.reserved_auto_standard_credits > eff_charged:
+                refund_local_auto_standard_cap(
                     session,
                     tenant_id=viewer.tenant_id,
                     user_id=viewer.user_id,
-                    auth_method=ctx.auth_method,
-                    data_scope_hash=ctx.data_scope_hash,
-                    waiver_flag=ctx.waiver_flag,
-                    signal_hash=ctx.signal_hash,
-                    actual_tier=eff_tier,
-                    cloud_content_epoch=ctx.cloud_content_epoch,
-                    data_import_epoch=ctx.data_import_epoch,
-                    response_obj=assembled,
+                    credits_delta=ctx.reserved_auto_standard_credits - eff_charged,
                 )
+                ctx.reserved_auto_standard_credits = eff_charged
+            if (
+                assembled.engine_mode == "cloud_expert_verified"
+                and ctx.signal_hash
+                and eff_tier in ("standard", "expert")
+            ):
+                try:
+                    store_cloud_advisor_cache(
+                        session,
+                        tenant_id=viewer.tenant_id,
+                        user_id=viewer.user_id,
+                        auth_method=ctx.auth_method,
+                        data_scope_hash=ctx.data_scope_hash,
+                        waiver_flag=ctx.waiver_flag,
+                        signal_hash=ctx.signal_hash,
+                        actual_tier=eff_tier,
+                        cloud_content_epoch=ctx.cloud_content_epoch,
+                        data_import_epoch=ctx.data_import_epoch,
+                        response_obj=assembled,
+                    )
+                except Exception:
+                    logger.warning(
+                        "写入本地 9 维参谋缓存失败（不影响本次结果交付） job=%s",
+                        cloud_job_id,
+                        exc_info=True,
+                    )
         session.flush()
 
     if defer_post_commit_ack:
@@ -3308,11 +3759,21 @@ def run_byok_advisor_reply(
                 t,
             )
 
+        byok_local_ev = [
+            (b if b.startswith(("【", "[")) else f"【本机核验】{b}")
+            for b in list(local_draft.bullets)[:3]
+            if str(b or "").strip()
+        ]
+        byok_bullets = [_sub(b) for b in bls]
         out = local_draft.model_copy(
             update={
                 "engine_mode": "byok_verified",
                 "reply": _sub(hl),
-                "bullets": [_sub(b) for b in bls] or list(local_draft.bullets),
+                "bullets": (
+                    [*byok_bullets, *byok_local_ev][:10]
+                    if byok_bullets
+                    else list(local_draft.bullets)
+                ),
                 "disclosure": (
                     f"自有大模型分析（{cfg.byok_model} · 0 积分 · "
                     "仅分析您的自有账本，不含新经销行业知识库与专家智囊库）"

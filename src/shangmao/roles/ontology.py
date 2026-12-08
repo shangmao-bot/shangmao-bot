@@ -43,6 +43,7 @@ VALID_ADVISOR_INTENTS: frozenset[str] = frozenset(
         "fulfillment",
         "weekly",
         "growth_meta_diagnosis",
+        "business_health_diagnosis",
         "help",
     }
 )

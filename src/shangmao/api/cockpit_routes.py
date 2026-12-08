@@ -815,6 +815,12 @@ def build_cockpit_router(
                                     f"{resolved.as_of_date}|{filters_sig}"
                                 ).encode("utf-8")
                             ).hexdigest()[:32]
+                            eff_followup_focus = _cloud_advisor.infer_followup_focus(
+                                body.message, body.followup_focus
+                            )
+                            question_focus = _cloud_advisor.compute_question_focus_signature(
+                                body.message, draft.intent, eff_followup_focus
+                            )
                             signal_hash = _cloud_advisor.compute_canonical_signal_hash(
                                 local_draft=draft,
                                 period_start=str(resolved.period_start or ""),
@@ -822,6 +828,8 @@ def build_cockpit_router(
                                 as_of_date=str(resolved.as_of_date or ""),
                                 filters_sig=filters_sig,
                                 prev_intent=str(body.prev_intent or ""),
+                                followup_focus=eff_followup_focus,
+                                question_focus=question_focus,
                             )
                             prev_turn_age_sec: float | None = None
                             if body.prev_turn_ts is not None:
@@ -883,9 +891,10 @@ def build_cockpit_router(
                                     "expert_confirm_token": exp_tok,
                                     "standard_confirm_token": std_tok,
                                     "original_message": body.message,
-                                    "original_intent": body.intent or "",
+                                    "original_intent": draft.intent or body.intent or "",
                                     "original_prev_intent": body.prev_intent or "",
                                     "original_prev_turn_ts": body.prev_turn_ts,
+                                    "original_followup_focus": eff_followup_focus,
                                 }
 
                             def _handle_cloud_err(
@@ -1232,6 +1241,7 @@ def build_cockpit_router(
                                                                 signal_hash=signal_hash,
                                                                 cloud_content_epoch=content_epoch,
                                                                 data_import_epoch=data_import_epoch,
+                                                                followup_focus=eff_followup_focus,
                                                             )
                                                         )
                                                     tier_tag = (
@@ -1274,6 +1284,42 @@ def build_cockpit_router(
                                     cloud_sensitive_signal_waiver=adv_cfg.cloud_sensitive_signal_waiver,
                                     explicit_channel=channel,
                                 )
+                                # P0-1：若分流器升级或继承了目标意图，重算本机草稿与信号摘要
+                                if (
+                                    route_res.effective_intent
+                                    and route_res.effective_intent != draft.intent
+                                ):
+                                    with http_readonly_rls_session(
+                                        eff_viewer.tenant_id,
+                                        eff_viewer.user_id,
+                                        rls_role,
+                                        engine=app_engine(),
+                                    ) as upg_sess:
+                                        draft, polish_ctx = build_advisor_draft(
+                                            upg_sess,
+                                            eff_viewer,
+                                            resolved,
+                                            message=body.message,
+                                            explicit_intent=route_res.effective_intent,
+                                            config_dir=config_dir,
+                                            allow_llm_polish=body.allow_llm_polish,
+                                            lens_switched=lens_switched,
+                                            authenticated_role=viewer.role,
+                                        )
+                                    q_sig_fn = _cloud_advisor.compute_question_focus_signature
+                                    question_focus = q_sig_fn(
+                                        body.message, draft.intent, eff_followup_focus
+                                    )
+                                    signal_hash = _cloud_advisor.compute_canonical_signal_hash(
+                                        local_draft=draft,
+                                        period_start=str(resolved.period_start or ""),
+                                        period_end=str(resolved.period_end or ""),
+                                        as_of_date=str(resolved.as_of_date or ""),
+                                        filters_sig=filters_sig,
+                                        prev_intent=str(body.prev_intent or ""),
+                                        followup_focus=eff_followup_focus,
+                                        question_focus=question_focus,
+                                    )
                                 if route_res.decision == "local_free":
                                     if (
                                         route_res.reason == "local_only_intent_no_waiver"
@@ -1423,6 +1469,7 @@ def build_cockpit_router(
                                                             cloud_content_epoch=content_epoch,
                                                             data_import_epoch=data_import_epoch,
                                                             reserved_auto_standard_credits=std_price,
+                                                            followup_focus=eff_followup_focus,
                                                         )
                                                     trig_auto = "auto_standard_rule"
                                                     result = draft.model_copy(
@@ -1610,6 +1657,7 @@ def build_cockpit_router(
                                                                 signal_hash=signal_hash,
                                                                 cloud_content_epoch=content_epoch,
                                                                 data_import_epoch=data_import_epoch,
+                                                                followup_focus=eff_followup_focus,
                                                             )
                                                         trig_admin = "admin_auto_expert"
                                                         eng_pend = "cloud_expert_pending"

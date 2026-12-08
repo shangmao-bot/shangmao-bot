@@ -1,9 +1,9 @@
 {
-  "build_hash": "6b76257123a470c0",
+  "build_hash": "3dab197fc9435483",
   "files": {
     "admin_users.js": "3f965c772f21793b",
     "ai_advisor.css": "86c07e6cae70ce4e",
-    "ai_advisor.js": "735dde24f7a1d5a6",
+    "ai_advisor.js": "205df4fd530e8b20",
     "ai_workbench.js": "8c213ddbc4ff095c",
     "api.js": "95f84089e3d42a4d",
     "app.js": "0fea1ea522b2b132",
@@ -27,5 +27,5 @@
     "widgets.js": "99c9eaa66fdbb4a7"
   },
   "schema_version": "1",
-  "version": "1.7.0"
+  "version": "1.7.1"
 }

@@ -24,6 +24,7 @@ allowed_intents:
   - fulfillment
   - weekly
   - growth_meta_diagnosis
+  - business_health_diagnosis
   - help
 denied_intents:
   - margin_waterfall

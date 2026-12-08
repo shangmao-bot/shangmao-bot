@@ -126,6 +126,7 @@ _LOCAL_ONLY_INTENTS: frozenset[str] = frozenset(
         "safety_floor",
         "inventory_expiry",
         "growth_meta_diagnosis",
+        "business_health_diagnosis",
     }
 )
 
@@ -347,6 +348,7 @@ _INTENT_LABELS: dict[str, str] = {
     "expenses": "客户欠款与费用明细",
     "weekly": "最近几周走势",
     "growth_meta_diagnosis": "老店停购与业务排查",
+    "business_health_diagnosis": "公司经营全盘体检",
     "help": "使用指南与 ERP 接入",
 }
 
@@ -445,6 +447,33 @@ _INTENT_RULES: tuple[tuple[str, tuple[tuple[str, int], ...]], ...] = (
             ("不拿货", 10),
             ("不敢供货", 11),
             ("账期卡住", 10),
+        ),
+    ),
+    (
+        "business_health_diagnosis",
+        (
+            ("为什么不赚钱", 14),
+            ("为啥不赚钱", 14),
+            ("怎么不赚钱", 14),
+            ("不赚钱", 10),
+            ("全面诊断", 13),
+            ("全盘诊断", 13),
+            ("系统诊断", 13),
+            ("经营诊断", 13),
+            ("经营体检", 13),
+            ("全面体检", 12),
+            ("问题出在哪", 12),
+            ("出了什么问题", 12),
+            ("哪里在漏钱", 12),
+            ("利润去哪了", 12),
+            ("经营症结", 12),
+            ("经营问题", 10),
+            ("主要的问题", 10),
+            ("主要问题", 9),
+            ("漏钱", 9),
+            ("公司经营", 6),
+            ("诊断一下", 6),
+            ("把把脉", 6),
         ),
     ),
     (
@@ -1462,9 +1491,12 @@ def build_advisor_draft(
             fk = fin["data"].get("kpi") or {}
             net_sales_c = fk.get("net_sales_cents")
             gross_sales_c = fk.get("gross_sales_cents")
+            returns_c = fk.get("returns_cents")
+            ret_rate_pct = fk.get("return_rate_pct")
             gp1 = fk.get("gross_profit_one_cents")
             gm1 = fk.get("gross_margin_one_pct")
             obs_margin_pct = _to_decimal(gm1)
+            obs_return_rate_pct = _to_decimal(ret_rate_pct)
             miss_rows = int(fk.get("missing_cost_rows") or 0)
 
             net_sub = (
@@ -1474,6 +1506,30 @@ def build_advisor_draft(
                     f"未接退货单（已确认订单 {_fmt_yuan(gross_sales_c)}）"
                     if gross_sales_c is not None
                     else "未接退货单，暂标待核"
+                )
+            )
+            has_material_returns = (
+                returns_c is not None
+                and int(returns_c) > 0
+                and ret_rate_pct is not None
+                and float(ret_rate_pct) >= 1.0
+            )
+            gp1_sub = (
+                f"{_fmt_yuan(gp1)}（未扣销退回冲）"
+                if (gp1 is not None and has_material_returns)
+                else _fmt_yuan(gp1)
+            )
+            gm1_sub = (
+                "未接完整进价，毛利暂标待核"
+                if (gm1 is None or gp1 is None)
+                else (
+                    "缺进价的不硬算"
+                    if miss_rows > 0
+                    else (
+                        "按退货前含成本销售核算"
+                        if has_material_returns
+                        else "全量都有进价成本"
+                    )
                 )
             )
             metrics = [
@@ -1486,7 +1542,7 @@ def build_advisor_draft(
                 AdvisorMetric(
                     label="已核毛利一",
                     value=_fmt_wan(gp1),
-                    sub=_fmt_yuan(gp1),
+                    sub=gp1_sub,
                     tone=(
                         "warn"
                         if gp1 is None
@@ -1496,14 +1552,36 @@ def build_advisor_draft(
                 AdvisorMetric(
                     label="前台毛利率",
                     value=_fmt_pct(gm1),
-                    sub=(
-                        "未接完整进价，毛利暂标待核"
-                        if (gm1 is None or gp1 is None)
-                        else ("缺进价的不硬算" if miss_rows > 0 else "全量都有进价成本")
+                    sub=gm1_sub,
+                    tone=(
+                        "warn"
+                        if (
+                            gm1 is None
+                            or gp1 is None
+                            or miss_rows > 0
+                            or (obs_margin_pct is not None and obs_margin_pct < Decimal("15"))
+                        )
+                        else "good"
                     ),
-                    tone="warn" if (gm1 is None or gp1 is None or miss_rows > 0) else "good",
                 ),
             ]
+            if has_material_returns and obs_return_rate_pct is not None:
+                metrics.append(
+                    AdvisorMetric(
+                        label="销退率",
+                        value=_fmt_pct(ret_rate_pct),
+                        sub=f"销退 {_fmt_wan(returns_c)}",
+                        tone=(
+                            "bad"
+                            if obs_return_rate_pct >= Decimal("8")
+                            else (
+                                "warn"
+                                if obs_return_rate_pct >= Decimal("3")
+                                else "neutral"
+                            )
+                        ),
+                    )
+                )
             if fk.get("gross_profit_two_cents") is not None:
                 gp2 = int(fk["gross_profit_two_cents"])
                 metrics.append(
@@ -1513,6 +1591,14 @@ def build_advisor_draft(
                         sub=_fmt_yuan(gp2),
                         tone="bad" if gp2 < 0 else "good",
                     )
+                )
+
+            if has_material_returns:
+                bullets.append(
+                    f"口径提醒：本期发生销退 {_fmt_yuan(returns_c)}"
+                    f"（销退率 {_fmt_pct(ret_rate_pct)}），"
+                    f"已核毛利一与前台毛利率按退货前含成本销售（{_fmt_yuan(gross_sales_c)}）核算、"
+                    "尚未扣减退货毛利回冲，真实净贡献会低于账面毛利一。"
                 )
 
             dim_zh = _WATERFALL_DIM_ZH.get(dim, "按品牌和渠道")
@@ -1595,6 +1681,383 @@ def build_advisor_draft(
             disclosure = (
                 f"财务口径（{period_span}）· 仅统计已确认且有进价的订单，缺进价标“待核”绝不硬算"
             )
+
+    # ── 2.5 公司经营全盘体检（多维联动：销售环比/退货/毛利/费用/应收/库存/门店/预警）──
+    elif intent == "business_health_diagnosis":
+        ov = query_overview(session, viewer, filters).model_dump(mode="json")
+        attr = query_attribution(session, viewer, filters)
+        radar = query_alert_radar(session, viewer, filters)
+        _assert_clean_for_role(ov, role)
+        _assert_clean_for_role(attr, role)
+        _assert_clean_for_role(radar, role)
+
+        ok = ov["data"].get("kpi") or {}
+        dist = ov["data"].get("distribution_summary") or {}
+        life = ov["data"].get("lifecycle_summary") or {}
+        al_sum = radar.get("summary") or {}
+        active_alerts = list(radar.get("active_alerts") or [])
+        act_cnt = int(al_sum.get("active_count") or 0)
+        crit_cnt = int(al_sum.get("critical_count") or 0)
+
+        net_sales_c = ok.get("net_sales_cents")
+        gross_sales_c = ok.get("gross_sales_cents")
+        returns_c = ok.get("returns_cents")
+        ret_rate = ok.get("return_rate_pct")
+        obs_return_rate_pct = _to_decimal(ret_rate)
+        chg_pct = attr.get("change_pct")
+        chg_dec = _to_decimal(chg_pct)
+        chg_signed = (
+            f"{'+' if chg_dec > 0 else ''}{_fmt_pct(chg_dec)}"
+            if chg_dec is not None
+            else "环比待核"
+        )
+        sales_tone: Literal["good", "warn", "bad", "neutral"] = (
+            "bad"
+            if (chg_dec is not None and chg_dec <= Decimal("-5"))
+            else (
+                "warn"
+                if (chg_dec is not None and chg_dec < Decimal("0"))
+                else ("good" if (chg_dec is not None and chg_dec > Decimal("2")) else "neutral")
+            )
+        )
+        ret_dec = _to_decimal(ret_rate)
+        ret_tone: Literal["good", "warn", "bad", "neutral"] = (
+            "bad"
+            if (ret_dec is not None and ret_dec >= Decimal("8"))
+            else ("warn" if (ret_dec is not None and ret_dec >= Decimal("3")) else "good")
+        )
+
+        metrics = [
+            AdvisorMetric(
+                label="本期净销售（环比）",
+                value=_fmt_wan(net_sales_c),
+                sub=f"环比 {chg_signed}" if chg_dec is not None else _fmt_yuan(net_sales_c),
+                tone=sales_tone,
+            ),
+            AdvisorMetric(
+                label="销退率",
+                value=_fmt_pct(ret_rate),
+                sub=f"销退 {_fmt_wan(returns_c)}" if returns_c is not None else "未接退货单待核",
+                tone=ret_tone if ret_dec is not None else "warn",
+            ),
+        ]
+
+        pain_points: list[str] = []
+        blindspots: list[str] = []
+        if chg_dec is not None and chg_dec < Decimal("-2"):
+            pain_points.append(f"营收环比下滑 {_fmt_pct(abs(chg_dec))}")
+        if ret_dec is not None and ret_dec >= Decimal("5"):
+            pain_points.append(f"销退率偏高（{_fmt_pct(ret_dec)}，退货 {_fmt_wan(returns_c)}）")
+        elif ret_dec is None:
+            blindspots.append("退货单未接入")
+
+        if can_fin:
+            fin = query_finance(session, viewer, filters).model_dump(mode="json")
+            exp_data = query_expenses_roi(session, viewer, filters).model_dump(mode="json")
+            fk = fin["data"].get("kpi") or {}
+            ek = exp_data["data"].get("kpi") or {}
+            bh_gp1 = fk.get("gross_profit_one_cents")
+            bh_gm1 = fk.get("gross_margin_one_pct")
+            bh_gp2 = fk.get("gross_profit_two_cents")
+            bh_fee_total = ek.get("total_fee_cents")
+            bh_fee_rate = ek.get("fee_rate_pct")
+            bh_ar_total = fk.get("ar_balance_cents")
+            bh_ar_list = list(fin["data"].get("ar_customers") or [])
+            obs_margin_pct = _to_decimal(bh_gm1)
+            obs_inversion_cnt = sum(
+                1
+                for item in active_alerts
+                if item.get("category") == "price_inversion_margin_bleed"
+            )
+
+            base_m, cur_m = _derive_waterfall_periods(filters)
+            dim = (
+                runtime.waterfall_split_dimension
+                if runtime is not None
+                else _DEFAULT_SPLIT_DIMENSION
+            )
+            ratio_max = (
+                min(runtime.missing_cost_sales_ratio_max, _HARD_MAX_MISSING_COST_RATIO)
+                if runtime is not None
+                else _HARD_MAX_MISSING_COST_RATIO
+            )
+            wf = compute_gross_margin_waterfall_db(
+                session,
+                viewer.tenant_id,
+                baseline_period=base_m,
+                current_period=cur_m,
+                split_dimension=dim,
+                max_missing_cost_sales_ratio=ratio_max,
+            )
+            wf_payload = dict(wf.to_internal_payload())
+            wf_delta_c = (
+                wf_payload.get("total_delta_cents") if wf_payload.get("computable") else None
+            )
+            wf_base_c = (
+                wf_payload.get("baseline_gross_margin_cents")
+                if wf_payload.get("computable")
+                else None
+            )
+            wf_rate_pct_str = ""
+            if (
+                wf_delta_c is not None
+                and wf_base_c is not None
+                and int(wf_base_c) != 0
+            ):
+                wf_pct = (Decimal(int(wf_delta_c)) * Decimal(100)) / Decimal(abs(int(wf_base_c)))
+                wf_sign = "+" if wf_pct > 0 else ""
+                wf_rate_pct_str = f"较上月 {wf_sign}{wf_pct.quantize(Decimal('0.1'))}%"
+
+            gm1_tone: Literal["good", "warn", "bad", "neutral"] = (
+                "warn"
+                if obs_margin_pct is None
+                else (
+                    "bad"
+                    if obs_margin_pct < Decimal("10")
+                    else ("warn" if obs_margin_pct < Decimal("15") else "good")
+                )
+            )
+            gm1_sub_parts: list[str] = []
+            if bh_gp1 is not None:
+                gm1_sub_parts.append(f"毛利一 {_fmt_wan(bh_gp1)}")
+            if wf_rate_pct_str:
+                gm1_sub_parts.append(wf_rate_pct_str)
+            elif ret_dec is not None and ret_dec >= Decimal("1"):
+                gm1_sub_parts.append("按退货前口径、未扣销退")
+            metrics.append(
+                AdvisorMetric(
+                    label="前台毛利率",
+                    value=_fmt_pct(bh_gm1),
+                    sub=" · ".join(gm1_sub_parts) or "未接进价待核",
+                    tone=gm1_tone,
+                )
+            )
+            if obs_margin_pct is not None and obs_margin_pct < Decimal("15"):
+                pain_points.append(f"前台毛利率偏薄（{_fmt_pct(obs_margin_pct)}）")
+            if wf_delta_c is not None and int(wf_delta_c) < 0:
+                pain_points.append(f"月度毛利环比缩水 {_fmt_wan(abs(int(wf_delta_c)))}")
+            if obs_inversion_cnt > 0:
+                pain_points.append(f"存在 {obs_inversion_cnt} 项价格倒挂/卖亏本预警")
+
+            # 费用/毛利二与应收欠款
+            if bh_fee_rate is not None or bh_gp2 is not None:
+                fee_dec = _to_decimal(bh_fee_rate)
+                metrics.append(
+                    AdvisorMetric(
+                        label="期间费用 / 费销比",
+                        value=(
+                            _fmt_pct(bh_fee_rate)
+                            if fee_dec is not None
+                            else _fmt_wan(bh_fee_total)
+                        ),
+                        sub=(
+                            f"费用 {_fmt_wan(bh_fee_total)}"
+                            + (f" · 毛利二 {_fmt_wan(bh_gp2)}" if bh_gp2 is not None else "")
+                        ),
+                        tone=(
+                            "bad"
+                            if (
+                                (bh_gp2 is not None and int(bh_gp2) < 0)
+                                or (fee_dec is not None and fee_dec >= Decimal("12"))
+                            )
+                            else (
+                                "warn"
+                                if (fee_dec is not None and fee_dec >= Decimal("8"))
+                                else "neutral"
+                            )
+                        ),
+                    )
+                )
+                if bh_gp2 is not None and int(bh_gp2) < 0:
+                    pain_points.append(f"扣完费用毛利二为负（{_fmt_wan(bh_gp2)}）")
+                elif fee_dec is not None and fee_dec >= Decimal("10"):
+                    pain_points.append(f"期间费销比偏高（{_fmt_pct(fee_dec)}）")
+            else:
+                blindspots.append("期间费用台账未接入（毛利二暂待核）")
+
+            if bh_ar_total is not None and int(bh_ar_total) > 0:
+                ar_ratio_pct: Decimal | None = None
+                if net_sales_c is not None and int(net_sales_c) > 0:
+                    ar_ratio_pct = (Decimal(int(bh_ar_total)) * Decimal(100)) / Decimal(
+                        int(net_sales_c)
+                    )
+                ar_tone: Literal["good", "warn", "bad", "neutral"] = (
+                    "bad"
+                    if (ar_ratio_pct is not None and ar_ratio_pct >= Decimal("60"))
+                    else (
+                        "warn"
+                        if (ar_ratio_pct is not None and ar_ratio_pct >= Decimal("30"))
+                        else "neutral"
+                    )
+                )
+                metrics.append(
+                    AdvisorMetric(
+                        label="应收欠款占比",
+                        value=(
+                            _fmt_pct(ar_ratio_pct)
+                            if ar_ratio_pct is not None
+                            else _fmt_wan(bh_ar_total)
+                        ),
+                        sub=f"应收余额 {_fmt_wan(bh_ar_total)}",
+                        tone=ar_tone,
+                    )
+                )
+                if ar_ratio_pct is not None and ar_ratio_pct >= Decimal("30"):
+                    pain_points.append(
+                        f"应收欠款占本期净销 {_fmt_pct(ar_ratio_pct)}（{_fmt_wan(bh_ar_total)}）"
+                    )
+            else:
+                blindspots.append("客户应收账龄未接入或当前清零")
+
+            # 口径披露与三因子毛利瀑布/最弱分部证据
+            if (
+                returns_c is not None
+                and int(returns_c) > 0
+                and ret_dec is not None
+                and ret_dec >= Decimal("3")
+            ):
+                bullets.append(
+                    f"【销退与毛利口径核对】本期销退 {_fmt_yuan(returns_c)}"
+                    f"（销退率 {_fmt_pct(ret_dec)}），而前台毛利一（{_fmt_yuan(bh_gp1)}）"
+                    f"按退货前销售（{_fmt_yuan(gross_sales_c)}）核算、尚未扣减退货毛利回冲，"
+                    "真实利润比账面毛利更薄。"
+                )
+            if wf_payload.get("computable"):
+                bullets.append(
+                    f"【月度毛利三因子拆解（{base_m} → {cur_m}）】"
+                    f"销量变化 {_fmt_yuan(wf_payload.get('scale_effect_cents'))} · "
+                    f"品项结构变化 {_fmt_yuan(wf_payload.get('mix_effect_cents'))} · "
+                    f"单品毛利率变化 {_fmt_yuan(wf_payload.get('margin_rate_effect_cents'))}。"
+                )
+            dim_margins = list(fin["data"].get("dimension_margins") or [])
+            dim_margins_sorted = sorted(
+                [d for d in dim_margins if d.get("gross_margin_one_pct") is not None],
+                key=lambda x: float(x.get("gross_margin_one_pct") or 999.0),
+            )
+            for dm in dim_margins_sorted[:2]:
+                dm_net = _fmt_wan(dm.get("net_sales_cents"))
+                bullets.append(
+                    f"分部毛利偏低【{dm.get('node_name')}】：净销 {dm_net}，"
+                    f"毛利一 {_fmt_wan(dm.get('gross_profit_one_cents'))}"
+                    f"（{_fmt_pct(dm.get('gross_margin_one_pct'))}）。"
+                )
+            for ar in bh_ar_list[:2]:
+                ar_amt = _fmt_yuan(ar.get("balance_cents"))
+                bullets.append(
+                    f"重点欠款客户【{ar.get('customer_name')}】：欠款 {ar_amt}"
+                    f"（截至 {ar.get('snapshot_date') or '—'}）。"
+                )
+
+        # 门店流失/活跃 + 临期滞销 + 高危预警（严格按岗位权限）
+        bh_act_t = int(life.get("active") or 0)
+        bh_new_t = int(life.get("new") or 0)
+        bh_sil_t = int(life.get("silent") or 0)
+        bh_chu_t = int(life.get("churn_risk") or 0)
+        bh_silent_tot = bh_sil_t + bh_chu_t
+        tot_life = bh_act_t + bh_new_t + bh_silent_tot
+        churn_pct = (
+            (Decimal(bh_silent_tot) * Decimal(100)) / Decimal(tot_life)
+            if tot_life > 0
+            else None
+        )
+        churn_tone: Literal["good", "warn", "bad", "neutral"] = (
+            "bad"
+            if (churn_pct is not None and churn_pct >= Decimal("30"))
+            else ("warn" if bh_silent_tot > 0 else "good")
+        )
+        metrics.append(
+            AdvisorMetric(
+                label="沉默/流失门店占比",
+                value=_fmt_pct(churn_pct) if churn_pct is not None else f"{bh_silent_tot} 家",
+                sub=f"沉默 {bh_sil_t} · 流失风险 {bh_chu_t}（活跃 {bh_act_t + bh_new_t} 家）",
+                tone=churn_tone,
+            )
+        )
+        if churn_pct is not None and churn_pct >= Decimal("20"):
+            pain_points.append(
+                f"沉默与流失风险店占比 {_fmt_pct(churn_pct)}（共 {bh_silent_tot} 家）"
+            )
+
+        if is_staff:
+            proc = query_procurement(session, viewer, filters).model_dump(mode="json")
+            _assert_clean_for_role(proc, role)
+            pk_inv = proc["data"].get("kpi") or {}
+            near_cnt = int(pk_inv.get("near_expiry") or 0)
+            dead_lots = int(pk_inv.get("expired_dead_stock_lots") or 0)
+            over_cnt = int(pk_inv.get("overstock_risk") or 0)
+            low_cnt = int(pk_inv.get("stockout_risk") or 0)
+            if (near_cnt + dead_lots + over_cnt + low_cnt) > 0:
+                metrics.append(
+                    AdvisorMetric(
+                        label="临期/积压/缺货风险",
+                        value=f"{near_cnt + dead_lots} 临期死货",
+                        sub=f"积压 {over_cnt} 项 · 缺货 {low_cnt} 项",
+                        tone="bad" if (near_cnt + dead_lots) > 0 else "warn",
+                    )
+                )
+                if (near_cnt + dead_lots) > 0:
+                    pain_points.append(
+                        f"库内临期 {near_cnt} 项、已过期死货 {dead_lots} 批"
+                    )
+
+        metrics.append(
+            AdvisorMetric(
+                label="待处理风险预警",
+                value=f"{act_cnt} 项",
+                sub=f"高危 {crit_cnt} 项",
+                tone="bad" if crit_cnt > 0 else ("warn" if act_cnt > 0 else "good"),
+            )
+        )
+        if crit_cnt > 0:
+            pain_points.append(f"当前待处理高危预警 {crit_cnt} 项（共 {act_cnt} 项）")
+
+        for item in active_alerts[:3]:
+            sev_zh = "高危" if item.get("severity") == "critical" else "关注"
+            amt_txt = (
+                f"（涉及 {_fmt_yuan(item.get('impact_cents'))}）"
+                if (can_fin and item.get("impact_cents") is not None)
+                else ""
+            )
+            ent_name = str(item.get("entity_name") or "").strip()
+            ent_tag = f"【{ent_name}】" if ent_name else ""
+            bullets.append(
+                f"[{sev_zh}·{item.get('category_label')}]{ent_tag} "
+                f"{item.get('title')}{amt_txt} — 建议：{item.get('suggested_action')}"
+            )
+        if blindspots:
+            bullets.append(f"【数据盲区提醒】{'；'.join(blindspots)}，补齐后可进一步穿透真实净利。")
+
+        raw_dist_rate = dist.get("distribution_rate")
+        dist_pct_txt = (
+            _fmt_pct(Decimal(str(raw_dist_rate)) * Decimal(100))
+            if raw_dist_rate is not None
+            else "待核"
+        )
+        if pain_points:
+            polish_base_reply = (
+                f"本机已完成多维经营体检（{period_span}，铺货率 {dist_pct_txt}），"
+                f"查出 {len(pain_points)} 处主要经营症结：{'；'.join(pain_points[:4])}。"
+            )
+        else:
+            polish_base_reply = (
+                f"本机已完成多维经营体检（{period_span}，净销售 {_fmt_yuan(net_sales_c)}，"
+                f"铺货率 {dist_pct_txt}），当前未触发明显高危红线，但仍建议核查费用台账与返利口径。"
+            )
+        doc_refs = _collect_doc_refs_from_alerts(active_alerts, limit=4)
+        actions = [
+            AdvisorAction(label="去处理高危预警", kind="tab", target="alerts"),
+            *(
+                [AdvisorAction(label="看毛利与欠款明细", kind="tab", target="finance")]
+                if can_fin
+                else []
+            ),
+            AdvisorAction(label="看生意为什么涨跌", kind="drawer_attribution", target=""),
+        ]
+        disclosure = (
+            f"全盘经营体检（{period_span} · 截数 {filters.as_of_date}）· "
+            "已联动核查销售环比、销退、预警、门店流失与库存"
+            + ("及毛利/费用/应收" if can_fin else "（财务口径按岗位隔离）")
+        )
 
     # ── 3. 经营预警雷达 ─────────────────────────────────────────────────────────
     elif intent == "alerts":

@@ -253,6 +253,7 @@ class AdvisorSuggestion(BaseModel):
     label: str
     prompt: str
     intent: str = ""
+    followup_focus: str = ""
 
 
 class AdvisorKnowledgeItem(BaseModel):
@@ -285,6 +286,15 @@ class AdvisorChatRequest(BaseModel):
     # v1.7.0 智能分流与防伪造确认凭证（前端仅允许传空/user_confirmed/auto_standard_rule）
     prev_intent: str | None = Field(default=None, max_length=40)
     prev_turn_ts: int | None = Field(default=None, ge=0)
+    followup_focus: Literal[
+        "",
+        "store_drilldown",
+        "sku_drilldown",
+        "rep_drilldown",
+        "action_steps",
+        "risk_boundary",
+        "industry_benchmark",
+    ] = ""
     trigger_source: Literal["", "user_confirmed", "auto_standard_rule"] = ""
     confirm_token: str | None = Field(default=None, max_length=512)
     confirm_message_id: str | None = Field(default=None, max_length=64)
