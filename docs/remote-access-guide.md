@@ -14,10 +14,18 @@
 
 ### 第 1 步：设置安全口令与密钥（切局域网前必须完成）
 
-如果此前还在用默认本地开发口令，先在终端执行一次修改（把口令换成你自己的 ≥12 位随机密码）：
+**默认免 Docker 便携库推荐方式（1 条命令全自动完成，无需手改密码）**：
 
 ```bash
-# 1. 修改数据库角色口令（仅首次需要）
+uv run smb setup-security
+```
+
+该命令会自动生成高强度随机数据库口令（同步完成 `ALTER ROLE`）与随机签名密钥 `SMB_LINK_SECRET`，以 `0600` 权限写入本机配置目录 `$SHANGMAO_HOME/runtime.env`（`smb serve` 启动时自动读取）。
+
+**若使用 Docker Compose 手动部署，也可按需在终端手动修改角色口令并注入环境变量**：
+
+```bash
+# 1. Docker 部署修改数据库角色口令（仅首次需要）
 docker compose exec -T pg psql -U postgres -c "ALTER ROLE smb_app PASSWORD '请替换为至少12位随机应用口令';"
 docker compose exec -T pg psql -U postgres -c "ALTER ROLE postgres PASSWORD '请替换为至少12位随机管理口令';"
 

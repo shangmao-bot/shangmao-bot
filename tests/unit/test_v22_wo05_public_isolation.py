@@ -99,7 +99,7 @@ def test_public_surface_scanner_blocks_closed_source_and_tier_b_c_markers(tmp_pa
 
 
 def test_radar_page_agpl_footer_and_zero_inline_script_or_innerhtml() -> None:
-    app = create_app()
+    app = create_app(local_identity=("t-agpl", "u-agpl", "boss"))
     with TestClient(app) as client:
         resp = client.get("/radar")
     assert resp.status_code == 200

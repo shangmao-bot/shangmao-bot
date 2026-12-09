@@ -1423,7 +1423,7 @@ def get_role_home_today_todos(
 ) -> RoleHomeReport:
     """生成岗位首页“今日要办”（强制绑定会话 GUC + RLS 隔离 + daily_push_cap <= 3 防刷屏）。"""
     clean_role = _require_non_empty_str(role, "role")
-    if clean_role not in VALID_OWNER_ROLES:
+    if clean_role not in VALID_OWNER_ROLES and clean_role != "admin":
         raise ValueError(f"非法岗位角色: {clean_role!r}")
     clean_uid = _require_non_empty_str(user_id, "user_id")
     t_id, _s_role, _s_user = _require_rls_session_context(

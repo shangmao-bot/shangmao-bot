@@ -53,6 +53,7 @@ from shangmao.diagnosis import (
 )
 from shangmao.diagnosis.flywheel_store import _clamp_decimal
 from shangmao.money import round_cents_decimal
+from shangmao.ontology.concepts import dead_lot_applies_as_of
 from shangmao.ontology.threshold_resolver import (
     batch_active_process_exceptions,
     resolve_process_threshold,
@@ -862,53 +863,44 @@ def _detect_price_inversion_and_margin_bleed(
             }
         )
 
-    # 3B: 核心品毛利率环比骤降（当上期有可比数据时自动运行）
+    # 3B: 核心品毛利率环比骤降（单次扫描条件聚合，避免冷库未 ANALYZE 时双 CTE 重复扫表超时）
     drop_rows = session.execute(
         text(
             """
-            WITH cur AS (
-                SELECT p.sku,
-                       p.name AS product_name,
-                       p.base_category,
-                       SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
-                           * l.trade_qty * l.trade_unit_price_cents) AS sales_dec,
-                       SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
-                           * l.base_qty * l.unit_cost_cents) AS cost_dec
-                FROM std_sales_orders o
-                JOIN std_sales_order_lines l ON l.order_id = o.order_id
-                JOIN std_products p ON p.product_id = l.product_id
-                WHERE o.tenant_id = :t
-                  AND o.order_status = 'confirmed'
-                  AND o.business_date >= :ps AND o.business_date < :pe
-                  AND NOT l.is_free_gift
-                  AND l.unit_cost_cents IS NOT NULL AND l.unit_cost_cents > 0
-                GROUP BY p.sku, p.name, p.base_category
-                HAVING SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
-                           * l.trade_qty * l.trade_unit_price_cents) >= 100000
-            ),
-            prev AS (
-                SELECT p.sku,
-                       SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
-                           * l.trade_qty * l.trade_unit_price_cents) AS sales_dec,
-                       SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
-                           * l.base_qty * l.unit_cost_cents) AS cost_dec
-                FROM std_sales_orders o
-                JOIN std_sales_order_lines l ON l.order_id = o.order_id
-                JOIN std_products p ON p.product_id = l.product_id
-                WHERE o.tenant_id = :t
-                  AND o.order_status = 'confirmed'
-                  AND o.business_date >= :prior_s AND o.business_date < :ps
-                  AND NOT l.is_free_gift
-                  AND l.unit_cost_cents IS NOT NULL AND l.unit_cost_cents > 0
-                GROUP BY p.sku
-                HAVING SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
-                           * l.trade_qty * l.trade_unit_price_cents) >= 100000
-            )
-            SELECT cur.sku, cur.product_name, cur.base_category,
-                   cur.sales_dec AS cur_sales, cur.cost_dec AS cur_cost,
-                   prev.sales_dec AS prev_sales, prev.cost_dec AS prev_cost
-            FROM cur
-            JOIN prev ON prev.sku = cur.sku
+            SELECT p.sku,
+                   p.name AS product_name,
+                   p.base_category,
+                   COALESCE(SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
+                       * l.trade_qty * l.trade_unit_price_cents)
+                       FILTER (WHERE o.business_date >= :ps), 0) AS cur_sales,
+                   COALESCE(SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
+                       * l.base_qty * l.unit_cost_cents)
+                       FILTER (WHERE o.business_date >= :ps), 0) AS cur_cost,
+                   COALESCE(SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
+                       * l.trade_qty * l.trade_unit_price_cents)
+                       FILTER (WHERE o.business_date < :ps), 0) AS prev_sales,
+                   COALESCE(SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
+                       * l.base_qty * l.unit_cost_cents)
+                       FILTER (WHERE o.business_date < :ps), 0) AS prev_cost
+            FROM std_sales_orders o
+            JOIN std_sales_order_lines l
+              ON l.tenant_id = o.tenant_id AND l.order_id = o.order_id
+            JOIN std_products p
+              ON p.tenant_id = l.tenant_id AND p.product_id = l.product_id
+            WHERE o.tenant_id = :t
+              AND l.tenant_id = :t
+              AND p.tenant_id = :t
+              AND o.order_status = 'confirmed'
+              AND o.business_date >= :prior_s AND o.business_date < :pe
+              AND NOT l.is_free_gift
+              AND l.unit_cost_cents IS NOT NULL AND l.unit_cost_cents > 0
+            GROUP BY p.sku, p.name, p.base_category
+            HAVING COALESCE(SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
+                       * l.trade_qty * l.trade_unit_price_cents)
+                       FILTER (WHERE o.business_date >= :ps), 0) >= 100000
+               AND COALESCE(SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
+                       * l.trade_qty * l.trade_unit_price_cents)
+                       FILTER (WHERE o.business_date < :ps), 0) >= 100000
             """
         ),
         {"t": viewer.tenant_id, "ps": ps, "pe": pe, "prior_s": prior_start},
@@ -980,6 +972,19 @@ def _detect_expired_dead_stock(
     as_of: date | None = None,
 ) -> list[dict[str, Any]]:
     """引擎 4：账面已过期未核销死货隔离提醒（兼容拉卡拉隔离批次与全 ERP 标准库存快照）。"""
+    as_of_str = as_of.isoformat() if as_of is not None else None
+    has_snap_as_of = True
+    if as_of_str is not None:
+        has_snap_as_of = bool(
+            session.scalar(
+                text(
+                    "SELECT 1 FROM std_inventory_snapshots"
+                    " WHERE tenant_id = :t AND snapshot_date <= CAST(:as_of AS date)"
+                    " LIMIT 1"
+                ),
+                {"t": viewer.tenant_id, "as_of": as_of_str},
+            )
+        )
     rows = session.execute(
         text(
             """
@@ -989,20 +994,23 @@ def _detect_expired_dead_stock(
                 WHERE tenant_id = :t
                   AND doc_type = 'lakala_expired_inventory_lot'
             )
-            SELECT r.payload
+            SELECT r.payload, sb.data_cutoff_at::date AS cutoff_date
             FROM raw_documents r
             JOIN latest_b b ON b.bid = r.batch_id
+            LEFT JOIN sync_batches sb ON sb.tenant_id = r.tenant_id AND sb.batch_id = r.batch_id
             WHERE r.tenant_id = :t
               AND r.doc_type = 'lakala_expired_inventory_lot'
             """
         ),
         {"t": viewer.tenant_id},
-    ).scalars().all()
+    ).all()
 
     by_wh: dict[str, dict[str, Any]] = {}
     lakala_wh_skus: set[tuple[str, str]] = set()
-    for pl in rows:
-        if not isinstance(pl, dict):
+    for pl, cutoff_d in rows:
+        if not dead_lot_applies_as_of(
+            pl, cutoff_d, as_of_str, has_snap_as_of=has_snap_as_of
+        ):
             continue
         wh = str(pl.get("warehouse_name") or "默认仓")
         sku_str = str(pl.get("sku") or "")
@@ -1367,6 +1375,35 @@ def query_alert_radar(
             ),
         }
 
+    def _bucket_impact(cats: set[str], allowed: bool) -> int | None:
+        if not allowed:
+            return None
+        b_items = [a for a in active_alerts if a["category"] in cats]
+        if not b_items:
+            return 0
+        if not any(a["impact_cents"] is not None for a in b_items):
+            return None
+        return sum(int(a["impact_cents"] or 0) for a in b_items)
+
+    profit_loss_impact_cents = _bucket_impact({"price_inversion_margin_bleed"}, can_cost)
+    inventory_value_impact_cents = _bucket_impact(
+        {"near_expiry_unsellable", "expired_dead_stock_writeoff"}, is_staff and can_scm_cost
+    )
+    sales_drop_impact_cents = _bucket_impact(
+        {"core_customer_drop", "rep_performance_anomaly"}, True
+    )
+    if can_cost and can_scm_cost:
+        impact_breakdown_note = (
+            "总风险敞口为三类分项口径合计（倒挂毛利蚀损 + 临期/死货库存货值"
+            " + 大户掉单/人员异动环比差额），并非单一已实现净亏损"
+        )
+    elif can_scm_cost:
+        impact_breakdown_note = "按临期/死货库存货值与大户掉单/动销异动差额汇总（不含财务损益项）"
+    elif is_staff:
+        impact_breakdown_note = "按大户掉单与团队动销异动差额汇总（仅统计业务可见项）"
+    else:
+        impact_breakdown_note = "按本人管辖核心大户掉单环比差额汇总（仅统计业务员本人可见项）"
+
     total_impact = sum(int(a["impact_cents"] or 0) for a in active_alerts)
     has_any_impact = any(a["impact_cents"] is not None for a in active_alerts)
     critical_cnt = sum(1 for a in active_alerts if a["severity"] == "critical")
@@ -1376,19 +1413,27 @@ def query_alert_radar(
         if a.get("disposition") and a["disposition"].get("action") == "follow_up"
     )
 
+    summary_out: dict[str, Any] = {
+        "active_count": len(active_alerts),
+        "critical_count": critical_cnt,
+        "follow_up_count": followup_cnt,
+        "handled_count": len(handled_alerts),
+        "total_impact_cents": total_impact if has_any_impact else None,
+        "sales_drop_impact_cents": sales_drop_impact_cents,
+        "impact_breakdown_note": impact_breakdown_note,
+        "whitelisted_customers_count": len(excluded_keys),
+    }
+    if can_cost:
+        summary_out["profit_loss_impact_cents"] = profit_loss_impact_cents
+    if is_staff and can_scm_cost:
+        summary_out["inventory_value_impact_cents"] = inventory_value_impact_cents
+
     return {
         "as_of_date": filters.as_of_date,
         "period_start": filters.period_start,
         "period_end": filters.period_end,
         "can_action": is_staff and not viewer.is_demo and not viewer.read_only_token,
-        "summary": {
-            "active_count": len(active_alerts),
-            "critical_count": critical_cnt,
-            "follow_up_count": followup_cnt,
-            "handled_count": len(handled_alerts),
-            "total_impact_cents": total_impact if has_any_impact else None,
-            "whitelisted_customers_count": len(excluded_keys),
-        },
+        "summary": summary_out,
         "thresholds_derived": {
             "core_customer_drop": drop_meta,
             "near_expiry_unsellable": expiry_meta,

@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 import re
 import warnings
 from datetime import date, datetime, timezone
@@ -18,7 +19,49 @@ import yaml
 from openpyxl import load_workbook
 from pydantic import BaseModel, ConfigDict, Field
 
+from shangmao.ingest.date_utils import (
+    SH_TZ,
+    has_time_component,
+    normalize_date_str,
+    normalize_optional_date_str,
+    normalize_posted_at_str,
+)
 from shangmao.ingest.standard_package import REQUIRED_COLUMNS, StandardPackage
+
+_SCI_CODE_RE = re.compile(r"^\d+(?:\.\d+)?[eE][+-]?\d+$")
+_SUMMARY_LABEL_RE = re.compile(
+    r"^(?:总|小|本[月年]|全[部年])?(?:合\s*计|总\s*计|小\s*计|累\s*计|total|subtotal|grand\s*total)[:：]?$",
+    re.IGNORECASE,
+)
+_NUMERIC_SUMMARY_CELL_RE = re.compile(r"^[+-]?[¥￥$]?\(?[\d,]+(?:\.\d+)?\)?$")
+_REQUIRED_DATE_KEYS = frozenset({"business_date", "snapshot_date", "valid_from"})
+_OPTIONAL_DATE_KEYS = frozenset({"expiry_date", "batch_expiry_date", "valid_to"})
+_CODE_GUARD_KEYS = frozenset({"sku", "external_code", "barcode"})
+_POSTED_AT_TABLES = frozenset({"sales_orders", "returns", "deliveries", "payments"})
+
+
+def _clean_xlsx_float(value: float) -> str:
+    if not math.isfinite(value):
+        raise ValueError(f"表格包含非有限浮点数: {value!r}")
+    if value.is_integer():
+        return str(int(value))
+    txt = f"{Decimal(str(round(value, 10))):f}"
+    if "." in txt:
+        txt = txt.rstrip("0").rstrip(".")
+    return txt or "0"
+
+
+def _clean_amount_text(raw: str) -> str:
+    s = raw.strip()
+    if s in ("-", "--", "—"):
+        return ""
+    s = s.replace(",", "").replace("¥", "").replace("￥", "").replace("$", "").strip()
+    if (s.startswith("(") and s.endswith(")")) or (s.startswith("（") and s.endswith("）")):
+        inner = s[1:-1].strip()
+        if not inner:
+            return ""
+        return f"-{inner}"
+    return s
 
 
 class Column(BaseModel):
@@ -163,11 +206,18 @@ def file_rows(path: Path, sheet: str | None) -> list[list[str]]:
             for cell in row:
                 value = cell.value
                 if isinstance(value, datetime):
-                    value = value.date() if value.time() == datetime.min.time() else value
-                if isinstance(value, date):
+                    if value.tzinfo is not None:
+                        value = value.astimezone(SH_TZ).isoformat(timespec="seconds")
+                    elif value.time() == datetime.min.time():
+                        value = value.date().isoformat()
+                    else:
+                        value = value.isoformat(timespec="seconds")
+                elif isinstance(value, date):
                     value = value.isoformat()
-                if isinstance(value, int) and re.fullmatch("0+", cell.number_format or ""):
+                elif isinstance(value, int) and re.fullmatch("0+", cell.number_format or ""):
                     value = str(value).zfill(len(cell.number_format))
+                elif isinstance(value, float):
+                    value = _clean_xlsx_float(value)
                 values.append("" if value is None else str(value))
             if not any(v.strip() for v in values):
                 empty_run += 1
@@ -227,26 +277,39 @@ def read_package(
         line_ordinals: dict[str, int] = {}
         std_col_names = set(REQUIRED_COLUMNS[name]) | OPTIONAL_COLUMNS.get(name, set())
         for number, values in enumerate(rows[spec.header_row :], spec.header_row + 1):
-            if not any(values):
+            if not any(str(v).strip() for v in values):
                 continue
-            if any(label in values[0] for label in ("合计", "总计", "小计")) and any(
-                re.fullmatch(r"[+-]?[\d,]+(?:\.\d+)?", v.strip()) for v in values[1:]
-            ):
+            non_empty_cells = [str(v).strip() for v in values if str(v).strip()]
+            has_summary_kw = any(_SUMMARY_LABEL_RE.match(c) for c in non_empty_cells[:3])
+            has_numeric_cell = any(
+                _NUMERIC_SUMMARY_CELL_RE.match(c) and not _SUMMARY_LABEL_RE.match(c)
+                for c in non_empty_cells[1:]
+            )
+            if has_summary_kw and has_numeric_cell:
                 skipped[name] += 1
                 continue
             source = dict(zip(header, values, strict=False))
             row: dict[str, Any] = {}
+            raw_bd_with_time: str | None = None
             for key, col in spec.columns.items():
                 raw = source.get(col.source, "") if col.source else ""
-                val = raw.strip() or col.default
+                val: Any = raw.strip() or col.default
                 if val is None:
                     if key in REQUIRED_COLUMNS[name]:
                         raise ValueError(f"{name}.{key} 第 {number} 行缺值")
                     continue
                 loc = f"{name}.{key} 第 {number} 行"
                 if col.convert == "amount":
+                    cleaned_amt = _clean_amount_text(str(val))
+                    if not cleaned_amt:
+                        val = col.default
+                        if val is None:
+                            if key in REQUIRED_COLUMNS[name]:
+                                raise ValueError(f"{name}.{key} 第 {number} 行缺值")
+                            continue
+                        cleaned_amt = _clean_amount_text(str(val))
                     try:
-                        amount = Decimal(str(val).replace(",", ""))
+                        amount = Decimal(cleaned_amt)
                     except InvalidOperation as exc:
                         raise ValueError(f"{loc} 无法识别金额") from exc
                     cents = amount * (100 if spec.amount_unit == "yuan" else 1)
@@ -265,7 +328,34 @@ def read_package(
                     if str(val).lower() not in tokens:
                         raise ValueError(f"{loc} 需要明确的是/否")
                     val = tokens[str(val).lower()]
+                else:
+                    val_str = str(val).strip()
+                    if key in _CODE_GUARD_KEYS and _SCI_CODE_RE.match(val_str):
+                        raise ValueError(
+                            f"{loc} 禁止科学计数法编码（请先设为文本格式）: {val_str!r}"
+                        )
+                    if key in _REQUIRED_DATE_KEYS:
+                        if key == "business_date" and has_time_component(val_str):
+                            raw_bd_with_time = val_str
+                        val = normalize_date_str(val_str, field_name=loc)
+                    elif key in _OPTIONAL_DATE_KEYS:
+                        opt_d = normalize_optional_date_str(val_str, field_name=loc)
+                        if opt_d is None:
+                            continue
+                        val = opt_d
+                    elif key == "posted_at":
+                        # 延后至整行读完后统一补齐 fallback business_date
+                        val = val_str
                 row[key] = val
+            if name in _POSTED_AT_TABLES:
+                if "posted_at" in row and row["posted_at"] is not None:
+                    row["posted_at"] = normalize_posted_at_str(
+                        row["posted_at"], str(row.get("business_date") or "")
+                    )
+                elif raw_bd_with_time and row.get("business_date"):
+                    row["posted_at"] = normalize_posted_at_str(
+                        raw_bd_with_time, str(row["business_date"])
+                    )
             # 按标准包契约保留来源原始列进 raw_documents.payload（含被映射的英文原表头）
             for col_name, raw_val in source.items():
                 if col_name and col_name not in std_col_names and col_name not in row:
@@ -310,7 +400,7 @@ def read_package(
     if "sales_orders" in tables or "returns" in tables:
         b_dates = sorted(
             {
-                str(r["business_date"])[:10]
+                normalize_date_str(r["business_date"])
                 for tbl_k in ("sales_orders", "returns")
                 for r in tables.get(tbl_k, [])
                 if r.get("business_date")

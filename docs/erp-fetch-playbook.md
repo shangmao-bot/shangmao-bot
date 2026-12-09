@@ -36,7 +36,7 @@ StandardPackage（precheck_package 预检：1 分钱守恒 + 显式行号唯一 
 本地 PostgreSQL（全表 FORCE ROW LEVEL SECURITY + 业务员零成本列权限）
    │  ⑥ 确定性 SQL 核算（零 LLM 心算，NULL ≠ 0）
    ▼
-10 大经营驾驶舱（/cockpit、/m 手机版、/v2 业财核验、WorkBuddy 只读 MCP）
+11 大经营驾驶舱（/cockpit、/m 手机版、/v2 业财核验、WorkBuddy 只读 MCP）
 ```
 
 ---

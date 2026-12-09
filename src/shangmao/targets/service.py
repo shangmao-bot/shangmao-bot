@@ -46,6 +46,7 @@ from shangmao.targets.models import (
     FinanceBrandRowOut,
     FinanceTargetProfitData,
     NonFinanceBrandDetailData,
+    NonFinanceShortWindowBehaviorOut,
     OpsBrandRowOut,
     OpsTargetProfitData,
     OrphanBrandKeyOut,
@@ -664,7 +665,30 @@ _NEW_DIST_STORES_SQL = text(
 def probe_target_profit_tab_status(
     session: Session, viewer: ViewerContext
 ) -> Literal["ready", "partial", "locked"]:
-    """分角色探测 target-profit 视角开通状态（sales 仅探本人 tgt_rep_goals）。"""
+    """分角色探测 target-profit 视角开通状态（sales 无订单仍可看本人个人目标）。"""
+    if viewer.role == "sales":
+        has_my_goal = bool(
+            session.scalar(
+                text(
+                    "SELECT 1 FROM tgt_rep_goals"
+                    " WHERE tenant_id = :t AND is_active = TRUE LIMIT 1"
+                ),
+                {"t": viewer.tenant_id},
+            )
+        )
+        if has_my_goal:
+            return "ready"
+        has_my_scope = any(
+            bool(
+                session.scalar(
+                    text(f"SELECT 1 FROM {tbl} WHERE tenant_id = :t LIMIT 1"),
+                    {"t": viewer.tenant_id},
+                )
+            )
+            for tbl in ("std_assignments", "std_sales_orders", "std_products")
+        )
+        return "partial" if has_my_scope else "locked"
+
     has_sales = bool(
         session.scalar(
             text("SELECT 1 FROM std_sales_orders WHERE tenant_id = :t LIMIT 1"),
@@ -689,18 +713,6 @@ def probe_target_profit_tab_status(
     )
     if not (has_sales and has_lines and has_prods):
         return "locked"
-
-    if viewer.role == "sales":
-        has_my_goal = bool(
-            session.scalar(
-                text(
-                    "SELECT 1 FROM tgt_rep_goals"
-                    " WHERE tenant_id = :t AND is_active = TRUE LIMIT 1"
-                ),
-                {"t": viewer.tenant_id},
-            )
-        )
-        return "ready" if has_my_goal else "partial"
 
     has_plan = bool(
         session.scalar(
@@ -1400,8 +1412,9 @@ def query_target_profit_overview(
     # 仅财务与 scm 加载采购额（ops 绝不展示采购额；ops 仅算整数完成率）
     po_by_brand = _load_purchase_by_brand(session, viewer.tenant_id, period, prod_brand)
 
-    # 短窗口行为统计
-    short_behavior: ShortWindowBehaviorOut | None = None
+    # 短窗口行为统计（非财务角色走物理隔离模型，绝不序列化 negative_margin_line_count）
+    short_behavior_fin: ShortWindowBehaviorOut | None = None
+    short_behavior_nf: NonFinanceShortWindowBehaviorOut | None = None
     is_short = period.window_type == "short_window"
     if is_short:
         ret_row = session.execute(
@@ -1415,13 +1428,23 @@ def query_target_profit_overview(
             )
             or 0
         )
-        short_behavior = ShortWindowBehaviorOut(
-            ordered_store_count=ordered_store_cnt,
-            confirmed_return_count=int(ret_row["ret_cnt"] or 0),
-            confirmed_return_cents=round_cents_decimal(Decimal(str(ret_row["ret_dec"] or 0))),
-            new_dist_store_count=new_dist,
-            negative_margin_line_count=neg_margin_lines if is_finance else None,
-        )
+        ret_cnt_v = int(ret_row["ret_cnt"] or 0)
+        ret_cents_v = round_cents_decimal(Decimal(str(ret_row["ret_dec"] or 0)))
+        if is_finance:
+            short_behavior_fin = ShortWindowBehaviorOut(
+                ordered_store_count=ordered_store_cnt,
+                confirmed_return_count=ret_cnt_v,
+                confirmed_return_cents=ret_cents_v,
+                new_dist_store_count=new_dist,
+                negative_margin_line_count=neg_margin_lines,
+            )
+        else:
+            short_behavior_nf = NonFinanceShortWindowBehaviorOut(
+                ordered_store_count=ordered_store_cnt,
+                confirmed_return_count=ret_cnt_v,
+                confirmed_return_cents=ret_cents_v,
+                new_dist_store_count=new_dist,
+            )
 
     team_goals, unalloc_by_brand, active_reps, team_orphans = _build_team_and_unallocated(
         session, viewer.tenant_id, period, prod_brand, plans_by_brand
@@ -1555,7 +1578,7 @@ def query_target_profit_overview(
                 window_type=period.window_type,
                 remaining_days=period.remaining_days,
                 short_window_behavior_only=is_short,
-                short_window_behavior=short_behavior,
+                short_window_behavior=short_behavior_nf,
                 target_period_status=target_period_status,
                 unattributed_header_only_cents=hdr_only_cents,
                 brands=ops_rows,
@@ -1565,14 +1588,13 @@ def query_target_profit_overview(
             )
             enforce_target_payload_safe(ops_data.model_dump(), "ops")
             return ops_data
-
         scm_rows.sort(key=lambda x: (x.net_sales_cents or 0), reverse=True)
         scm_data = ScmTargetProfitData(
             anchor_period=period.anchor_period,
             window_type=period.window_type,
             remaining_days=period.remaining_days,
             short_window_behavior_only=is_short,
-            short_window_behavior=short_behavior,
+            short_window_behavior=short_behavior_nf,
             target_period_status=target_period_status,
             unattributed_header_only_cents=hdr_only_cents,
             brands=scm_rows,
@@ -1769,6 +1791,12 @@ def query_target_profit_overview(
                 risk_code=rk_code,
                 risk_label=rk_lbl,
                 latest_decision=decisions_by_brand.get(bk),
+                fee_counterparty=(
+                    str(pl_fin["fee_counterparty"]).strip() or None
+                    if (pl_fin and pl_fin.get("fee_counterparty"))
+                    else None
+                ),
+                note=str(pl_fin.get("note") or "") if pl_fin else "",
             )
         )
 
@@ -1853,7 +1881,7 @@ def query_target_profit_overview(
         window_type=period.window_type,
         remaining_days=period.remaining_days,
         short_window_behavior_only=is_short,
-        short_window_behavior=short_behavior,
+        short_window_behavior=short_behavior_fin,
         target_period_status=target_period_status,
         rebate_period_status=rebate_period_status,
         unattributed_header_only_cents=hdr_only_cents,
@@ -2259,8 +2287,9 @@ def create_brand_decision(
     snap: dict[str, Any] = {"period": req.period, "brand_key": req.brand_key}
     if isinstance(overview, FinanceTargetProfitData):
         hit = next((b for b in overview.brands if b.brand_key == req.brand_key), None)
-        if hit is not None:
-            snap["brand_snapshot"] = hit.model_dump()
+        if hit is None:
+            raise ValueError(f"品牌 {req.brand_key!r} 不存在或当期无有效主档，禁止写入拍板记录")
+        snap["brand_snapshot"] = hit.model_dump()
         fee_rows = session.execute(
             _ACTIVE_FEE_LEDGER_SQL, {"t": viewer.tenant_id, "p": req.period}
         ).mappings().all()

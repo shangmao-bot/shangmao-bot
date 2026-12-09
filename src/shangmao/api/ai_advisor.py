@@ -3460,7 +3460,14 @@ def build_advisor_draft(
                     label="订单履约率",
                     value=_fmt_pct(fk.get("fulfill_rate_pct")),
                     sub=f"订 {ord_q} / 发 {shp_q}",
-                    tone="good" if (fk.get("fulfill_rate_pct") or 0) >= 95 else "warn",
+                    tone=(
+                        "good"
+                        if (
+                            fk.get("fulfill_rate_pct") is not None
+                            and 95 <= float(fk["fulfill_rate_pct"]) <= 100
+                        )
+                        else "warn"
+                    ),
                 ),
                 AdvisorMetric(
                     label="48小时发货率",

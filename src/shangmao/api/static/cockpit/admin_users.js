@@ -17,7 +17,9 @@
     setup_admin: "首次初始化管理员",
     login_success: "登录成功",
     login_failed: "登录失败（密码或状态异常）",
+    login_failed_unlocked: "已解锁的登录失败计数",
     login_locked: "触发防爆破锁定（429）",
+    login_unlocked: "管理员解除防爆破锁定",
     logout: "主动退出登录",
     password_changed: "自助修改密码",
     user_created: "新建员工账号",
@@ -734,14 +736,18 @@
       });
     }
 
-    function openChangePasswordDrawer() {
+    function openChangePasswordDrawer(isForced) {
       if (!openDrawerFn) return;
       setWideDrawer(false);
+      const forcedBanner =
+        isForced === true
+          ? "出于安全要求，管理员为您设置了初始密码或重置密码，请先修改为本人专属新密码后再日常使用。"
+          : "修改密码后，您在其他手机或电脑上的旧登录会话将自动作废。";
       openDrawerFn(
-        "修改我的登录密码",
+        isForced === true ? "首次登录安全改密" : "修改我的登录密码",
         `
         <div class="mb-root">
-          <div id="self-pw-msg" class="mb-banner mb-info">修改密码后，您在其他手机或电脑上的旧登录会话将自动作废。</div>
+          <div id="self-pw-msg" class="mb-banner ${isForced === true ? "mb-warn" : "mb-info"}">${forcedBanner}</div>
           <form id="self-pw-form" class="mb-card">
             <label class="mb-field">当前密码
               <input id="self-cur-pw" type="password" autocomplete="current-password" required>
@@ -778,6 +784,9 @@
               new_password: nw,
               keep_current_session: true,
             });
+            if (me) me.must_change_password = false;
+            const pwBanner = document.getElementById("smb-must-change-pw-banner");
+            if (pwBanner && pwBanner.parentNode) pwBanner.parentNode.removeChild(pwBanner);
             msgEl.className = "mb-banner mb-ok";
             msgEl.textContent = "密码已更新，其他设备的旧会话已全部失效。";
             form.reset();
@@ -817,7 +826,7 @@
       if (me.auth_method === "session") {
         if (pwBtn) {
           pwBtn.classList.remove("hidden");
-          pwBtn.addEventListener("click", openChangePasswordDrawer);
+          pwBtn.addEventListener("click", () => openChangePasswordDrawer(false));
         }
         if (logoutBtn) {
           logoutBtn.classList.remove("hidden");
@@ -828,6 +837,9 @@
               window.location.assign("/login");
             }
           });
+        }
+        if (!me.is_demo && me.must_change_password === true) {
+          openChangePasswordDrawer(true);
         }
       }
     }

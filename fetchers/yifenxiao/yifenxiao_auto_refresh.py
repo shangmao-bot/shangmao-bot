@@ -49,6 +49,7 @@ SALES_COLUMNS = [
 INVENTORY_COLUMNS = [
     "sku_id", "sku_name", "category", "brand", "quantity", "unit_cost", "total_value",
     "expiry_date", "last_sale_date", "avg_daily_sales", "days_of_stock", "warehouse",
+    "stocktake_at",
 ]
 STORES_COLUMNS = ["store_id", "store_name", "area", "store_type", "tier", "salesperson", "monthly_target"]
 KEY_FIELDS = {
@@ -375,6 +376,7 @@ def normalize_inventory(rows: list[dict]) -> list[dict]:
             "avg_daily_sales": "",
             "days_of_stock": "",
             "warehouse": first(flat, "WarehouseName", "WareHouseName", "Warehouse", "BranchName"),
+            "stocktake_at": first(flat, "DoBillDate", "BillDate", "StocktakeAt", "BusinessDate", "CreateTime")[:10],
         })
     return out
 
@@ -573,18 +575,65 @@ def dedupe(rows: list[dict]) -> list[dict]:
 
 
 def build_standard_rows(results: dict) -> dict[str, list[dict]]:
-    sales_raw = []
-    for name in ("sale_order_detail", "sale_order_exec_detail", "transregion_sale_orders"):
-        sales_raw.extend(results.get(name, {}).get("items") or [])
-    # 严禁将库存结存流水与商品主档目录混拼成库存快照：优先使用库存结存，无结存时才回退商品主档
+    # 销售以 sale_order_detail 为权威主表；仅当订单未在主表出现时才从执行明细/跨区订单补充，绝不拼接翻倍
+    primary_sales = normalize_sales(list(results.get("sale_order_detail", {}).get("items") or []))
+    seen_order_ids = {r.get("order_id", "") for r in primary_sales if r.get("order_id")}
+    merged_sales = list(primary_sales)
+    for aux_name in ("sale_order_exec_detail", "transregion_sale_orders"):
+        aux_rows = normalize_sales(list(results.get(aux_name, {}).get("items") or []))
+        if aux_name == "sale_order_exec_detail" and not primary_sales:
+            for row in aux_rows:
+                merged_sales.append(row)
+                if row.get("order_id"):
+                    seen_order_ids.add(row["order_id"])
+            continue
+        new_oids: set[str] = set()
+        for row in aux_rows:
+            oid = row.get("order_id", "")
+            if oid and oid not in seen_order_ids:
+                merged_sales.append(row)
+                new_oids.add(oid)
+        seen_order_ids.update(new_oids)
+
+    # 严禁将库存结存流水与商品主档目录混拼成库存快照：优先使用库存结存，且按 (warehouse, sku_id) 仅保留最新营业日快照
     stock_log_items = list(results.get("inventory_stock_balance_log", {}).get("items") or [])
-    inventory_raw = stock_log_items if stock_log_items else list(results.get("products", {}).get("items") or [])
+    if stock_log_items:
+        norm_inv = normalize_inventory(stock_log_items)
+        latest_by_key: dict[tuple[str, str], tuple[str, list[dict]]] = {}
+        passthrough_inv: list[dict] = []
+        for row in norm_inv:
+            sku_id = str(row.get("sku_id") or "").strip()
+            wh = str(row.get("warehouse") or "").strip()
+            snap_dt = str(row.get("stocktake_at") or "").strip()
+            if not sku_id:
+                passthrough_inv.append(row)
+                continue
+            key = (wh, sku_id)
+            cur = latest_by_key.get(key)
+            if cur is None:
+                latest_by_key[key] = (snap_dt, [row])
+            else:
+                best_dt, bucket = cur
+                if snap_dt > best_dt:
+                    latest_by_key[key] = (snap_dt, [row])
+                elif snap_dt == best_dt:
+                    bucket.append(row)
+        collapsed_inv = passthrough_inv
+        for _key, (best_dt, bucket) in latest_by_key.items():
+            if best_dt:
+                collapsed_inv.extend(bucket)
+            else:
+                collapsed_inv.append(bucket[-1])
+        inventory = dedupe(collapsed_inv)
+    else:
+        inventory_raw = list(results.get("products", {}).get("items") or [])
+        inventory = dedupe(normalize_inventory(inventory_raw))
+
     stores_raw = []
     for name in ("customers", "distributors", "branches", "distributor_contracts"):
         stores_raw.extend(results.get(name, {}).get("items") or [])
 
-    sales = dedupe(normalize_sales(sales_raw))
-    inventory = dedupe(normalize_inventory(inventory_raw))
+    sales = dedupe(merged_sales)
     stores = dedupe(normalize_stores(stores_raw))
     return {"sales": sales, "inventory": inventory, "stores": stores}
 

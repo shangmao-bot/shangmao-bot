@@ -48,8 +48,6 @@ _STD_PO_STATUS_ALLOWLIST: dict[tuple[str, str], str] = {
     ("modules/sanitizer.py", "<module>"): "隐私脱敏词典收集全部采购单号与供应商",
     ("ontology/links.py", "_eval_party_rule"): "主体规则发现扫全量供应商名称",
     ("ontology/links.py", "discover_link_candidates"): "主体发现扫全量供应商名称",
-    # 历史遗留只减不增项（看板采购视图待老板口径确认后收敛）
-    ("api/cockpit_queries_l23.py", "query_procurement"): "遗留看板采购汇总棘轮冻结项",
 }
 
 

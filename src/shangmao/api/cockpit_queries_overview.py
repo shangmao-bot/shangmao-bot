@@ -45,6 +45,7 @@ from shangmao.money import round_cents_decimal
 from shangmao.ontology.concepts import (
     Disclosure,
     _same_session_disclosure,
+    dead_lot_applies_as_of,
     distribution_and_active_skus,
     reorder_cycle_alerts,
     stock_health_alerts,
@@ -956,26 +957,41 @@ def query_overview(
     if has_snap and is_staff:
         sh = stock_health_alerts(session, viewer.tenant_id, filters.as_of_date)
         stock_summary = dict(sh.summary)
-        dead_lots_cnt = int(
+        has_snap_as_of = bool(
             session.scalar(
                 text(
-                    """
-                    WITH latest_b AS (
-                        SELECT MAX(batch_id) AS bid
-                        FROM raw_documents
-                        WHERE tenant_id = :t
-                          AND doc_type = 'lakala_expired_inventory_lot'
-                    )
-                    SELECT COUNT(*)
-                    FROM raw_documents r
-                    JOIN latest_b b ON b.bid = r.batch_id
-                    WHERE r.tenant_id = :t
-                      AND r.doc_type = 'lakala_expired_inventory_lot'
-                    """
+                    "SELECT 1 FROM std_inventory_snapshots"
+                    " WHERE tenant_id = :t AND snapshot_date <= CAST(:as_of AS date)"
+                    " LIMIT 1"
                 ),
-                {"t": viewer.tenant_id},
+                {"t": viewer.tenant_id, "as_of": filters.as_of_date},
             )
-            or 0
+        )
+        raw_dead_rows = session.execute(
+            text(
+                """
+                WITH latest_b AS (
+                    SELECT MAX(batch_id) AS bid
+                    FROM raw_documents
+                    WHERE tenant_id = :t
+                      AND doc_type = 'lakala_expired_inventory_lot'
+                )
+                SELECT r.payload, sb.data_cutoff_at::date AS cutoff_date
+                FROM raw_documents r
+                JOIN latest_b b ON b.bid = r.batch_id
+                LEFT JOIN sync_batches sb ON sb.tenant_id = r.tenant_id AND sb.batch_id = r.batch_id
+                WHERE r.tenant_id = :t
+                  AND r.doc_type = 'lakala_expired_inventory_lot'
+                """
+            ),
+            {"t": viewer.tenant_id},
+        ).all()
+        dead_lots_cnt = sum(
+            1
+            for pl, cutoff_d in raw_dead_rows
+            if dead_lot_applies_as_of(
+                pl, cutoff_d, filters.as_of_date, has_snap_as_of=has_snap_as_of
+            )
         )
         stock_summary["expired_dead_stock_lots"] = max(
             int(stock_summary.get("expired_dead_stock", 0) or 0),

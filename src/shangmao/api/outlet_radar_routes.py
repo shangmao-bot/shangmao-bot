@@ -15,7 +15,7 @@ from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
@@ -24,6 +24,8 @@ from shangmao.actions.loop import create_action_from_signal, upsert_signal_event
 from shangmao.api.cockpit_auth import (
     BOSS_ADMIN_ROLES,
     ViewerContext,
+    build_login_redirect,
+    needs_login_redirect,
     require_not_demo,
     require_roles,
     require_same_origin,
@@ -135,8 +137,31 @@ def build_outlet_radar_router(
             require_same_origin(request)
         return ctx
 
+    def _default_radar_as_of(session: Any, tenant_id: str) -> date:
+        """默认截至日优先取企业最新确认销售单日，避免账期远落后于系统日期时抓空。"""
+        max_bd = session.scalar(
+            text(
+                "SELECT MAX(business_date) FROM std_sales_orders"
+                " WHERE tenant_id = :tid"
+                "   AND NOT is_reversal"
+                "   AND COALESCE(order_status, 'confirmed') = 'confirmed'"
+            ),
+            {"tid": tenant_id},
+        )
+        if isinstance(max_bd, date):
+            return max_bd
+        if isinstance(max_bd, str) and max_bd:
+            return date.fromisoformat(max_bd[:10])
+        return _today_shanghai()
+
     @router.get("/radar", response_class=HTMLResponse)
-    def radar_page() -> HTMLResponse:
+    def radar_page(
+        request: Request,
+        credentials: LocalCredentials,
+        demo: int = Query(default=0),
+    ) -> Response:
+        if needs_login_redirect(request, credentials, local_identity, demo=demo):
+            return build_login_redirect(request, fallback_path="/radar")
         html = _STATIC_RADAR_HTML.read_text(encoding="utf-8")
         html = html.replace("<!--AGPL_FOOTER-->", render_agpl_footer_html())
         return HTMLResponse(content=html, headers=_NO_STORE_HEADERS)
@@ -159,9 +184,22 @@ def build_outlet_radar_router(
                 if ctx.role in BOSS_ADMIN_ROLES
                 else None
             )
+            dismiss_clause = (
+                """
+                      AND NOT EXISTS (
+                          SELECT 1 FROM opportunity_dismissals d
+                          WHERE d.tenant_id = s.tenant_id
+                            AND d.list_type = s.list_type
+                            AND d.entity_key = s.entity_key
+                            AND (d.expires_at IS NULL OR d.expires_at > now())
+                      )
+                """
+                if ctx.role != "sales"
+                else ""
+            )
             counts_rows = session.execute(
                 text(
-                    """
+                    f"""
                     WITH latest_per_type AS (
                         SELECT DISTINCT ON (list_type) list_type, batch_id, as_of_date,
                                run_mode, engine_version
@@ -176,6 +214,7 @@ def build_outlet_radar_router(
                       ON s.tenant_id = :tid
                      AND s.list_type = l.list_type
                      AND s.batch_id = l.batch_id
+                     {dismiss_clause}
                     GROUP BY l.list_type, l.as_of_date, l.run_mode, l.engine_version
                     """
                 ),
@@ -293,10 +332,10 @@ def build_outlet_radar_router(
         ctx = _resolve(
             request, credentials, demo=demo, allowed_roles=_BOSS_OPS_ROLES, is_write=True
         )
-        as_of = body.as_of_date or _today_shanghai()
         folder = config_directory(config_dir)
         http_cli = brain_http_client_factory() if brain_http_client_factory is not None else None
         with rls_session(ctx.tenant_id, ctx.user_id, ctx.role, engine=app_engine()) as session:
+            as_of = body.as_of_date or _default_radar_as_of(session, ctx.tenant_id)
             res = refresh_opportunities_with_brain(
                 session,
                 ctx.tenant_id,
@@ -393,10 +432,10 @@ def build_outlet_radar_router(
             request, credentials, demo=demo, allowed_roles=_MGMT_RADAR_ROLES, is_write=False
         )
         require_same_origin(request)
-        as_of = body.as_of_date or _today_shanghai()
         folder = config_directory(config_dir)
         http_cli = brain_http_client_factory() if brain_http_client_factory is not None else None
         with rls_session(ctx.tenant_id, ctx.user_id, ctx.role, engine=app_engine()) as session:
+            as_of = body.as_of_date or _default_radar_as_of(session, ctx.tenant_id)
             try:
                 res = invoke_churn_diagnosis(
                     session,
@@ -422,10 +461,10 @@ def build_outlet_radar_router(
             request, credentials, demo=demo, allowed_roles=_FIN_RADAR_ROLES, is_write=False
         )
         require_same_origin(request)
-        as_of = body.as_of_date or _today_shanghai()
         folder = config_directory(config_dir)
         http_cli = brain_http_client_factory() if brain_http_client_factory is not None else None
         with rls_session(ctx.tenant_id, ctx.user_id, ctx.role, engine=app_engine()) as session:
+            as_of = body.as_of_date or _default_radar_as_of(session, ctx.tenant_id)
             res = invoke_bleed_stop_diagnosis(
                 session,
                 ctx.tenant_id,

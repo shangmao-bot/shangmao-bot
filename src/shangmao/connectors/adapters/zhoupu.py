@@ -51,7 +51,22 @@ from shangmao.connectors.adapters._zhoupu_supplements import (
     load_zhoupu_supplemental_tables,
 )
 from shangmao.connectors.manifest import ConnectorManifest
+from shangmao.ingest.date_utils import (
+    normalize_date_str,
+    normalize_posted_at_str,
+)
 from shangmao.ingest.standard_package import StandardPackage
+
+
+def _safe_norm_date(raw: Any, field_name: str, warnings: list[str] | None = None) -> str:
+    if raw is None or not str(raw).strip():
+        return ""
+    try:
+        return normalize_date_str(raw, field_name=field_name)
+    except ValueError as exc:
+        if warnings is not None:
+            warnings.append(str(exc))
+        return ""
 
 __all__ = ["_record_empty_tail_notice", "load_zhoupu_package"]
 
@@ -315,6 +330,8 @@ def load_zhoupu_package(
             }
         )
     sales_cost_matched_lines = 0
+    confirmed_sales_lines_by_date: dict[str, int] = {}
+    cost_matched_lines_by_date: dict[str, int] = {}
 
     raw_sales_entries: list[tuple[str, int, dict[str, Any], bool]] = []
     sales_json_payloads: dict[str, dict[str, Any]] = {}
@@ -568,12 +585,17 @@ def load_zhoupu_package(
         submit_raw = str(
             rec.get("submitTime") or rec.get("订单时间") or rec.get("结算时间") or ""
         ).strip()
-        bdate = submit_raw[:10]
-        posted_at = (
-            f"{bdate}T{submit_raw[11:19]}+08:00"
-            if len(submit_raw) >= 19
-            else f"{bdate}T10:00:00+08:00"
-        )
+        try:
+            bdate = normalize_date_str(submit_raw, field_name="品牌销售明细日期")
+        except ValueError as exc:
+            msg = f"舟谱品牌销售明细存在无法识别的日期 {submit_raw!r}: {exc}"
+            diagnostics.append(
+                {"source": "品牌销售明细-日期异常", "status": "error", "detail": msg}
+            )
+            return AdapterResult(
+                package=None, pre_errors=[msg], warnings=warnings, source_diagnostics=diagnostics
+            )
+        posted_at = normalize_posted_at_str(submit_raw, bdate, default_time="10:00:00")
         cust_code = str(
             rec.get("consumerId")
             or rec.get("客户编码")
@@ -1233,6 +1255,10 @@ def load_zhoupu_package(
                             sol_row[rk] = str(rv)
                     sales_order_lines.append(sol_row)
                 elif p_conf_qty is not None and p_unit_price is not None:
+                    if not is_pending and bdate and not is_gift_line and p_conf_qty > Decimal(0):
+                        confirmed_sales_lines_by_date[bdate] = (
+                            confirmed_sales_lines_by_date.get(bdate, 0) + 1
+                        )
                     ordered_qty = p_plan_qty if p_plan_qty is not None else p_conf_qty
                     # 校验 trade_qty * round(unit_price_cents) 是否与权威结算金额一致；
                     # 若有行级折扣/0量调差/小数单价分差，按权威结算金额入账并保留物理 base_qty。
@@ -1247,6 +1273,9 @@ def load_zhoupu_package(
                         if p_settle_amt is not None
                         else None
                     )
+                    exact_line_cents = (p_conf_qty * p_unit_price * Decimal(100)).quantize(
+                        Decimal("1"), rounding=ROUND_HALF_UP
+                    )
                     if (
                         p_settle_amt is not None
                         and settle_amt_cents is not None
@@ -1256,6 +1285,20 @@ def load_zhoupu_package(
                         eff_trade_unit = "项" if p_conf_qty == Decimal(0) else f"结算({unit_label})"
                         eff_trade_qty = "1"
                         eff_trade_price = _fmt_yuan(p_settle_amt)
+                    elif (
+                        p_settle_amt is None
+                        and not is_gift_line
+                        and sql_amt_cents != exact_line_cents
+                    ):
+                        eff_trade_unit = (
+                            "项" if p_conf_qty == Decimal(0) else f"结算({unit_label})"
+                        )
+                        eff_trade_qty = "1"
+                        eff_trade_price = _fmt_yuan(
+                            (p_conf_qty * p_unit_price).quantize(
+                                Decimal("0.01"), rounding=ROUND_HALF_UP
+                            )
+                        )
                     else:
                         eff_trade_unit = unit_label
                         eff_trade_qty = _fmt_qty(p_conf_qty)
@@ -1284,6 +1327,15 @@ def load_zhoupu_package(
                         if matched_cost_dec is not None and matched_cost_dec >= Decimal(0):
                             matched_unit_cost_str = _fmt_yuan(matched_cost_dec / p_conf_qty)
                             sales_cost_matched_lines += 1
+                            if (
+                                not is_pending
+                                and bdate
+                                and not is_gift_line
+                                and p_conf_qty > Decimal(0)
+                            ):
+                                cost_matched_lines_by_date[bdate] = (
+                                    cost_matched_lines_by_date.get(bdate, 0) + 1
+                                )
                     sol_row = {
                         "doc_no": doc_no,
                         "line_no": cur_line_no,
@@ -1565,7 +1617,7 @@ def load_zhoupu_package(
                     if not dn_chk:
                         continue
                     dt_raw, _ = _pick_zp(rec, (file_date_col,))
-                    dt_iso = dt_raw[:10]
+                    dt_iso = _safe_norm_date(dt_raw, f"访销退单.{file_date_col}", warnings)
                     if dt_iso and (dt_iso < r_start or dt_iso > r_end):
                         reject_reason = (
                             f"退单 {dn_chk} 的 {file_date_col}({dt_iso}) 超出表头声明区间"
@@ -1600,7 +1652,18 @@ def load_zhoupu_package(
                 bdate_raw, _ = _pick_zp(
                     rrec, ("审核时间", "单据时间", "单据日期", "业务日期", "business_date")
                 )
-            bdate = bdate_raw[:10]
+            bdate = _safe_norm_date(bdate_raw, "访销退单日期", warnings)
+            if not bdate and bdate_raw:
+                msg = f"访销退单 {dn} 日期格式无法识别: {bdate_raw!r}"
+                diagnostics.append(
+                    {"source": "访销退单-日期异常", "status": "error", "detail": msg}
+                )
+                return AdapterResult(
+                    package=None,
+                    pre_errors=[msg],
+                    warnings=warnings,
+                    source_diagnostics=diagnostics,
+                )
             orig_date_raw, _ = _pick_zp(rrec, ("原订单日期", "关联销售日期", "orig_order_date"))
             orig_order_no, _ = _pick_zp(
                 rrec, ("原订单号", "关联订单号", "来源订单号", "orderId", "order_doc_no")
@@ -1716,12 +1779,13 @@ def load_zhoupu_package(
                     "为防止双重计退已降级为待核"
                 )
 
-            if orig_date_raw and bdate and orig_date_raw[:7] != bdate[:7]:
+            orig_date_norm = _safe_norm_date(orig_date_raw, "访销退单原订单日期")
+            if orig_date_norm and bdate and orig_date_norm[:7] != bdate[:7]:
                 cross_period_adjustments.append(
                     {
                         "doc_no": dn,
                         "return_date": bdate,
-                        "orig_order_date": orig_date_raw[:10],
+                        "orig_order_date": orig_date_norm,
                         "note": "退货审核日与原订单业务日跨期",
                     }
                 )
@@ -1853,7 +1917,7 @@ def load_zhoupu_package(
             return AdapterResult(
                 package=None, pre_errors=[err_msg], source_diagnostics=diagnostics
             )
-        snap_date = str(sdata.get("capturedAt") or "")[:10]
+        snap_date = _safe_norm_date(sdata.get("capturedAt"), "库存capturedAt")
         if not snap_date:
             snap_date = (
                 datetime.fromtimestamp(jf.stat().st_mtime, tz=timezone.utc).date().isoformat()
@@ -1970,11 +2034,12 @@ def load_zhoupu_package(
                 or ""
             ).strip()
             wh_name = str(srec.get("仓库") or srec.get("仓库名称") or "").strip()
-            raw_sd = str(
+            raw_sd = _safe_norm_date(
                 srec.get("快照日期")
                 or srec.get("查询日期")
-                or (max(confirmed_dates) if confirmed_dates else "")
-            ).strip()[:10]
+                or (max(confirmed_dates) if confirmed_dates else ""),
+                "库存快照日期",
+            )
             snap_date = raw_sd or file_date
             if not sku:
                 continue
@@ -2235,7 +2300,10 @@ def load_zhoupu_package(
                     "reason": "该业务日已导入官方确认销售商品明细行",
                 }
             )
-            if sales_cost_rows_loaded > 0:
+            if (
+                confirmed_sales_lines_by_date.get(bd, 0) > 0
+                and cost_matched_lines_by_date.get(bd, 0) >= confirmed_sales_lines_by_date[bd]
+            ):
                 coverage.append(
                     {
                         "domain": "cost",

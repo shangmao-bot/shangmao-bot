@@ -16,6 +16,7 @@ from shangmao.connectors.adapters import (
     extract_page_info_from_files,
     load_json_dict,
     load_tabular_with_meta,
+    make_warehouse_record,
     parse_optional_decimal,
     read_connector_confirmation,
     read_source_auth_status,
@@ -26,7 +27,11 @@ from shangmao.connectors.adapters._common import (
     _fmt_yuan,
 )
 from shangmao.connectors.manifest import ConnectorManifest
+from shangmao.ingest.date_utils import normalize_date_str
 from shangmao.ingest.standard_package import StandardPackage
+
+_VOIDED_ORDER_STATUSES = frozenset({"已驳回", "已取消", "已作废", "作废", "取消"})
+_PENDING_ORDER_STATUSES = frozenset({"待审批", "待审核", "未审核", "草稿", "待财务确认"})
 
 _ORDER_HEADER_SETS: tuple[tuple[str, ...], ...] = (
     ("订单号", "客户"),
@@ -238,25 +243,31 @@ def load_qince_package(
     control_hdr_amt = Decimal(0)
     control_hdr_valid = True
     control_pending_amt = Decimal(0)
+    voided_orders_skipped = 0
+    voided_order_docs: set[str] = set()
     for rec, is_json in header_records:
         str_rec = {str(k): str(v).strip() for k, v in rec.items() if v is not None}
         doc_no = _pick(str_rec, ("订单号", "doc_no", "orderNo"))
-        bdate = _pick(str_rec, ("订单日期", "下单时间", "business_date"))[:10]
+        raw_bdate = _pick(str_rec, ("订单日期", "下单时间", "business_date"))
         cname = _pick(str_rec, ("客户名称", "客户", "customer_name"))
-        if not doc_no or not bdate or not cname:
+        if not doc_no or not raw_bdate or not cname:
             continue
+        try:
+            bdate = normalize_date_str(raw_bdate, field_name="直营订单日期")
+        except ValueError as exc:
+            msg = f"勤策直营订单 {doc_no} 日期格式异常 {raw_bdate!r}: {exc}"
+            diagnostics.append({"source": "直营订单-日期异常", "status": "error", "detail": msg})
+            return AdapterResult(
+                package=None, pre_errors=[msg], warnings=warnings, source_diagnostics=diagnostics
+            )
         amt = _pick(str_rec, ("订货金额（元）", "订货金额", "订单金额", "应支付金额"))
         raw_status = _pick(str_rec, ("订单状态", "审批状态", "状态"))
-        is_pending = raw_status in {
-            "待审批",
-            "待审核",
-            "未审核",
-            "草稿",
-            "待财务确认",
-            "已驳回",
-            "已取消",
-            "已作废",
-        }
+        if raw_status in _VOIDED_ORDER_STATUSES:
+            voided_order_docs.add(doc_no)
+            extra_raw_docs.append(("qince_voided_order", dict(str_rec)))
+            voided_orders_skipped += 1
+            continue
+        is_pending = raw_status in _PENDING_ORDER_STATUSES
         amt_dec, amt_bad = parse_optional_decimal(amt if amt != "" else None)
         amt_norm = _fmt_yuan(amt_dec) if amt_dec is not None else amt
         order_status = "pending_confirmation" if is_pending else "header_only"
@@ -425,11 +436,17 @@ def load_qince_package(
             return AdapterResult(
                 package=None, pre_errors=[lres.blocking_error], source_diagnostics=diagnostics
             )
+        orphan_sales_lines: list[str] = []
         for lr in lres.records:
             doc_no = _pick(lr, ("订单号", "单据号", "doc_no", "orderNo"))
             sku = _pick(lr, ("商品编码", "货号", "sku", "skuCode"))
-            if not doc_no or not sku or doc_no not in sales_orders:
+            if not doc_no or not sku:
                 continue
+            if doc_no in voided_order_docs:
+                extra_raw_docs.append(("qince_voided_order_line", dict(lr)))
+                continue
+            if doc_no not in sales_orders:
+                orphan_sales_lines.append(f"{doc_no}/{sku}")
             line_seq[doc_no] = line_seq.get(doc_no, 0) + 1
             line_no = _pick(lr, ("行号", "line_no")) or str(line_seq[doc_no])
             prod_name = _pick(lr, ("商品名称", "品名", "name", "skuName")) or sku
@@ -503,7 +520,10 @@ def load_qince_package(
                         _fmt_qty(oqty_dec) if oqty_dec is not None else _fmt_qty(bqty_dec)
                     ),
                 }
-                if sales_orders[doc_no]["order_status"] != "pending_confirmation":
+                if (
+                    doc_no in sales_orders
+                    and sales_orders[doc_no]["order_status"] != "pending_confirmation"
+                ):
                     line_amt_yuan = (tqty_dec * uprice_dec).quantize(
                         Decimal("0.01"), rounding=ROUND_HALF_UP
                     )
@@ -512,8 +532,14 @@ def load_qince_package(
                 if lk not in line_row and lv != "":
                     line_row[lk] = lv
             sales_order_lines.append(line_row)
-            if sales_orders[doc_no]["order_status"] == "header_only":
+            if doc_no in sales_orders and sales_orders[doc_no]["order_status"] == "header_only":
                 sales_orders[doc_no]["order_status"] = "confirmed"
+
+        if orphan_sales_lines:
+            warnings.append(
+                f"勤策直营订单商品行存在 {len(orphan_sales_lines)} 行缺少对应订单头（孤立行）："
+                f"{', '.join(orphan_sales_lines[:5])}"
+            )
 
     if sales_order_lines:
         diagnostics.append(
@@ -610,10 +636,14 @@ def load_qince_package(
             }
         )
 
-    # 3. 发货单（智能跳过封面并定位工作表，表头缺 SKU 时保留单头粒度）
+    # 3. 发货单（含 SKU 时同步拆分标准 deliveries + delivery_lines；无 SKU 仅留存单头）
     deliv_hdr_cnt = 0
     control_deliv_amt = Decimal(0)
     control_deliv_valid = True
+    deliveries_hdr: dict[str, dict[str, Any]] = {}
+    delivery_lines: list[dict[str, Any]] = []
+    warehouses: dict[str, dict[str, Any]] = {}
+    deliv_line_seq: dict[str, int] = {}
     for df in delivery_files:
         if df.suffix.lower() in (".csv", ".xlsx"):
             dres = load_tabular_with_meta(
@@ -716,6 +746,111 @@ def load_qince_package(
                     ),
                 }
             )
+        else:
+            cur_deliv_lines = 0
+            for dr in drows:
+                str_dr = {str(k): str(v).strip() for k, v in dr.items() if v is not None}
+                deliv_doc = _pick(str_dr, ("发货单号", "出库单号", "单据编号", "doc_no"))
+                order_doc = _pick(
+                    str_dr, ("订单号", "来源订单号", "销售单号", "order_doc_no", "orderNo")
+                )
+                sku = _pick(str_dr, ("商品编码", "货号", "sku", "skuCode"))
+                if not deliv_doc or not sku:
+                    continue
+                sku_name = _pick(str_dr, ("商品名称", "品名", "skuName", "name")) or sku
+                wh_name = (
+                    _pick(str_dr, ("仓库", "发货仓库", "仓库名称", "warehouse_name", "warehouse"))
+                    or "仓库未知"
+                )
+                raw_ddate = _pick(str_dr, ("发货日期", "出库日期", "单据日期", "business_date"))
+                ddate = ""
+                if raw_ddate:
+                    try:
+                        ddate = normalize_date_str(raw_ddate, field_name="勤策发货日期")
+                    except ValueError as exc:
+                        msg = f"勤策发货单 {deliv_doc} 日期格式异常 {raw_ddate!r}: {exc}"
+                        diagnostics.append(
+                            {"source": "发货单-日期异常", "status": "error", "detail": msg}
+                        )
+                        return AdapterResult(
+                            package=None,
+                            pre_errors=[msg],
+                            warnings=warnings,
+                            source_diagnostics=diagnostics,
+                        )
+                elif order_doc and order_doc in sales_orders:
+                    ddate = str(sales_orders[order_doc]["business_date"])
+                if not ddate:
+                    continue
+
+                bqty_raw = _pick(
+                    str_dr,
+                    (
+                        "实发数量",
+                        "发货数量",
+                        "出库数量",
+                        "基础数量",
+                        "数量",
+                        "base_qty",
+                        "quantity",
+                    ),
+                )
+                bqty_dec, bqty_bad = parse_optional_decimal(
+                    bqty_raw if bqty_raw != "" else None
+                )
+                if bqty_bad or bqty_dec is None:
+                    control_deliv_valid = False
+                    warnings.append(
+                        f"勤策发货单 {deliv_doc}/{sku} 实发数量缺失或异常: {bqty_raw!r}"
+                    )
+                    continue
+
+                warehouses.setdefault(wh_name, make_warehouse_record(wh_name))
+                products.setdefault(
+                    sku, {"sku": sku, "name": sku_name, "base_category": "日配商品"}
+                )
+                if deliv_doc not in deliveries_hdr:
+                    deliveries_hdr[deliv_doc] = {
+                        "doc_no": deliv_doc,
+                        "business_date": ddate,
+                        "posted_at": f"{ddate}T18:00:00+08:00",
+                        "warehouse_name": wh_name,
+                        **({"sales_order_doc": order_doc} if order_doc else {}),
+                    }
+                    deliv_hdr_cnt += 1
+                    dates_seen.add(ddate)
+
+                deliv_line_seq[deliv_doc] = deliv_line_seq.get(deliv_doc, 0) + 1
+                line_no_d = _pick(str_dr, ("行号", "line_no")) or str(deliv_line_seq[deliv_doc])
+                dline_row: dict[str, Any] = {
+                    "doc_no": deliv_doc,
+                    "line_no": line_no_d,
+                    "sku": sku,
+                    "base_qty": _fmt_qty(bqty_dec),
+                }
+                if order_doc:
+                    dline_row["order_doc_no"] = order_doc
+                    if _pick(str_dr, ("来源行号", "order_line_no")):
+                        dline_row["order_line_no"] = _pick(str_dr, ("来源行号", "order_line_no"))
+                delivery_lines.append(dline_row)
+                cur_deliv_lines += 1
+
+                damt = _pick(str_dr, ("发货金额", "金额"))
+                if damt:
+                    damt_dec, damt_bad = parse_optional_decimal(damt)
+                    if damt_bad:
+                        control_deliv_valid = False
+                        warnings.append(f"勤策发货单金额格式异常: {damt!r}")
+                    elif damt_dec is not None:
+                        control_deliv_amt += damt_dec
+
+            diagnostics.append(
+                {
+                    "source": "发货单",
+                    "status": "ok" if cur_deliv_lines else "zero_rows_filtered",
+                    "detail": f"读取 {cur_deliv_lines} 条含 SKU 发货单明细行{sheet_note}",
+                }
+            )
 
     # 4. 月报（保留月粒度）
     monthly_cnt = 0
@@ -802,7 +937,7 @@ def load_qince_package(
             }
         )
 
-    if not sales_orders and not extra_raw_docs:
+    if not sales_orders and not deliveries_hdr and not extra_raw_docs:
         return AdapterResult(
             package=None,
             pre_errors=["勤策本次未发现有效直营订单、发货单、月报或拜访日报记录"],
@@ -822,12 +957,18 @@ def load_qince_package(
     tables: dict[str, list[dict[str, Any]]] = {}
     if customers:
         tables["customers"] = list(customers.values())
+    if warehouses:
+        tables["warehouses"] = list(warehouses.values())
     if sales_orders:
         tables["sales_orders"] = list(sales_orders.values())
     if products:
         tables["products"] = list(products.values())
     if sales_order_lines:
         tables["sales_order_lines"] = sales_order_lines
+    if deliveries_hdr:
+        tables["deliveries"] = list(deliveries_hdr.values())
+    if delivery_lines:
+        tables["delivery_lines"] = delivery_lines
 
     expected_dates = [
         str(d).strip()[:10] for d in (source_meta.get("expected_dates") or []) if str(d).strip()
@@ -890,7 +1031,9 @@ def load_qince_package(
                 1 for o in sales_orders.values() if o.get("order_status") == "pending_confirmation"
             ),
             "confirmed_sales_lines": len(sales_order_lines),
+            "voided_orders_skipped": voided_orders_skipped,
             "delivery_header_rows": deliv_hdr_cnt,
+            "delivery_lines": len(delivery_lines),
             "monthly_report_rows": monthly_cnt,
             "pagination_deduped_rows": order_page_dedup,
             "cross_format_deduped_rows": cross_format_order_dedup_skipped,

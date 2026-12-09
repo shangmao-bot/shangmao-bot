@@ -4,6 +4,28 @@
 
   const $ = (id) => document.getElementById(id);
 
+  function formatDetail(detail, fallback) {
+    if (detail == null || detail === "") return String(fallback || "请求失败");
+    if (typeof detail === "string") return detail;
+    if (Array.isArray(detail)) {
+      const msgs = detail
+        .map((x) => {
+          if (x && typeof x === "object") {
+            const loc = Array.isArray(x.loc) ? x.loc[x.loc.length - 1] : "";
+            const raw = String(x.msg || "");
+            if (raw.includes("at most")) return `${loc ? loc + " " : ""}输入长度超出允许上限`;
+            if (raw.includes("at least")) return `${loc ? loc + " " : ""}输入长度不足`;
+            if (raw) return loc ? `${loc}: ${raw}` : raw;
+          }
+          return typeof x === "string" ? x : "输入格式不符合要求";
+        })
+        .filter(Boolean);
+      return msgs.length ? msgs.join("；") : String(fallback || "请求参数校验失败");
+    }
+    if (typeof detail === "object" && detail.message) return String(detail.message);
+    return String(fallback || "请求处理失败");
+  }
+
   function showError(msg) {
     const el = $("setup-error");
     if (!el) return;
@@ -23,7 +45,17 @@
 
     try {
       const resp = await fetch("/api/auth/status", { credentials: "same-origin" });
-      const st = await resp.json();
+      const st = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        if (notice) {
+          notice.className = "auth-banner err";
+          notice.textContent = formatDetail(
+            st.detail,
+            `本地服务或数据库尚未就绪（HTTP ${resp.status}），请先运行 smb db start 与 smb db upgrade。`,
+          );
+        }
+        return;
+      }
       if (st.demo_enabled && demoLink) {
         demoLink.classList.remove("hidden");
       }
@@ -91,7 +123,7 @@
         });
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok) {
-          showError(data.detail || `初始化失败（HTTP ${resp.status}）`);
+          showError(formatDetail(data.detail, `初始化失败（HTTP ${resp.status}）`));
           btn.disabled = false;
           btn.textContent = "创建管理员并进入驾驶舱";
           return;

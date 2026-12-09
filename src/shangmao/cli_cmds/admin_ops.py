@@ -189,11 +189,39 @@ def _run_users_cmd(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
         normalize_username,
         record_auth_audit,
         revoke_user_sessions,
+        unlock_login_failures,
         update_user_account,
     )
     from shangmao.db.session import owner_session
 
     cmd = args.users_command
+    if cmd == "unlock":
+        try:
+            cleared = unlock_login_failures(
+                username=getattr(args, "username", "") or "",
+                client_ip=getattr(args, "ip", "") or "",
+                unlock_all=bool(getattr(args, "all", False)),
+            )
+        except AuthError as exc:
+            parser.exit(2, f"{exc}\n")
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "cleared_failures": cleared,
+                        "username": getattr(args, "username", "") or "",
+                        "ip": getattr(args, "ip", "") or "",
+                        "unlock_all": bool(getattr(args, "all", False)),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print(f"已解除登录防爆破锁定（清理 {cleared} 条失败计数，完整审计日志已保留）")
+        return 0
+
     if cmd == "list" and not getattr(args, "tenant", None):
         try:
             with owner_session() as session:
@@ -525,6 +553,20 @@ def _run_update_cmd(
     return 2
 
 
+def _probe_local_healthz(host: str, port: int, *, timeout: float = 1.0) -> bool:
+    """探活本地已运行的看板服务 /healthz，避免打开无法访问的死链接。"""
+    import httpx
+
+    probe_host = "127.0.0.1" if host in {"0.0.0.0", ""} else host
+    url = f"http://{probe_host}:{port}/healthz"
+    try:
+        with httpx.Client(trust_env=False, timeout=timeout) as client:
+            resp = client.get(url)
+        return resp.status_code == 200
+    except (httpx.HTTPError, OSError):
+        return False
+
+
 def _run_open_cockpit_cmd(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     """零表单本机直达驾驶舱：自动补建 0600 本机老板账号并用一次性回环票据开原生浏览器。"""
     import webbrowser
@@ -541,6 +583,14 @@ def _run_open_cockpit_cmd(args: argparse.Namespace, parser: argparse.ArgumentPar
     port = int(args.port)
     if port < 1 or port > 65535:
         parser.exit(2, f"端口号超出有效范围（1~65535）：{port}\n")
+
+    if not bool(getattr(args, "skip_health_check", False)) and not _probe_local_healthz(host, port):
+        parser.exit(
+            2,
+            f"未检测到正在运行的本地看板服务（http://{host}:{port}/healthz 无法连接）。\n"
+            f"请先在终端启动服务：uv run smb serve --port {port}\n"
+            f"服务启动后再运行：uv run smb open-cockpit --port {port}\n",
+        )
 
     runtime_dir = trusted_instance_dir(getattr(args, "config_dir", None))
     try:

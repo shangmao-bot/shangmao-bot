@@ -21,6 +21,28 @@
     return node;
   }
 
+  function formatDetail(detail, fallback) {
+    if (detail == null || detail === "") return String(fallback || "请求失败");
+    if (typeof detail === "string") return detail;
+    if (Array.isArray(detail)) {
+      const msgs = detail
+        .map((x) => {
+          if (x && typeof x === "object") {
+            const loc = Array.isArray(x.loc) ? x.loc[x.loc.length - 1] : "";
+            const raw = String(x.msg || "");
+            if (raw.includes("at most")) return `${loc ? loc + " " : ""}输入长度超出允许上限`;
+            if (raw.includes("at least")) return `${loc ? loc + " " : ""}输入长度不足`;
+            if (raw) return loc ? `${loc}: ${raw}` : raw;
+          }
+          return typeof x === "string" ? x : "输入格式不符合要求";
+        })
+        .filter(Boolean);
+      return msgs.length ? msgs.join("；") : String(fallback || "请求参数校验失败");
+    }
+    if (typeof detail === "object" && detail.message) return String(detail.message);
+    return String(fallback || "请求处理失败");
+  }
+
   function withDemo(url) {
     const q = new URLSearchParams(window.location.search);
     if (q.get("demo") !== "1") return url;
@@ -37,9 +59,36 @@
         ...((opts && opts.headers) || {}),
       },
     });
+    const q = new URLSearchParams(window.location.search);
+    const isDemo = q.get("demo") === "1";
     const data = await resp.json().catch(() => ({}));
+    const detailMsg = formatDetail(data.detail || data.error_code, "");
+    if (
+      !isDemo &&
+      (resp.status === 401 ||
+        (resp.status === 403 && /需要已认证|尚未登录|会话/.test(detailMsg)))
+    ) {
+      let redirected = false;
+      try {
+        const stResp = await fetch("/api/auth/status", { credentials: "same-origin" });
+        if (stResp.ok) {
+          const st = await stResp.json();
+          if (st && st.needs_setup) {
+            redirected = true;
+            window.location.replace("/setup");
+          }
+        }
+      } catch (_stErr) {
+        /* ignore and redirect to login */
+      }
+      if (!redirected) {
+        const nextUrl = encodeURIComponent(window.location.pathname + window.location.search);
+        window.location.replace(`/login?next=${nextUrl}`);
+      }
+      throw new Error("登录态已失效，请重新登录");
+    }
     if (!resp.ok) {
-      throw new Error(data.detail || data.error_code || `请求失败 (${resp.status})`);
+      throw new Error(detailMsg || `请求失败 (${resp.status})`);
     }
     return data;
   }
@@ -90,9 +139,20 @@
     });
     const host = document.getElementById("radar-list-host");
     host.textContent = "加载中…";
-    const data = await apiJson(`/api/workbench/radar/lists/${encodeURIComponent(listType)}`);
-    state.items = data.items || [];
-    renderList();
+    try {
+      const data = await apiJson(`/api/workbench/radar/lists/${encodeURIComponent(listType)}`);
+      state.items = data.items || [];
+      renderList();
+    } catch (err) {
+      state.items = [];
+      const errBox = el("div", "r-box");
+      errBox.appendChild(el("div", "r-row-sub", err && err.message ? err.message : "清单加载失败"));
+      const retryBtn = el("button", "r-btn ghost", "点击重试");
+      retryBtn.type = "button";
+      retryBtn.addEventListener("click", () => loadList(listType));
+      errBox.appendChild(retryBtn);
+      host.replaceChildren(errBox);
+    }
   }
 
   function renderDiagnosisModal(title, diag, adoptKind, customerId) {
@@ -162,16 +222,21 @@
     openModal(title, wrap);
   }
 
-  function renderList() {
-    const host = document.getElementById("radar-list-host");
-    const keyword = (document.getElementById("radar-search").value || "").trim().toLowerCase();
-    const caps = (state.summary && state.summary.capabilities) || {};
-    const filtered = state.items.filter((it) => {
+  function getFilteredItems() {
+    const searchEl = document.getElementById("radar-search");
+    const keyword = (searchEl && searchEl.value ? searchEl.value : "").trim().toLowerCase();
+    return state.items.filter((it) => {
       if (!keyword) return true;
       const p = it.payload || {};
       const hay = `${p.store_name || ""} ${p.prospect_name || ""} ${p.product_name || ""} ${it.region_label || ""}`.toLowerCase();
       return hay.includes(keyword);
     });
+  }
+
+  function renderList() {
+    const host = document.getElementById("radar-list-host");
+    const caps = (state.summary && state.summary.capabilities) || {};
+    const filtered = getFilteredItems();
     if (!filtered.length) {
       host.replaceChildren(el("div", "r-row-sub", "当前清单暂无待处理条目。可先点右上角「刷新清单」或切换其他清单查看。"));
       return;
@@ -256,7 +321,12 @@
 
   function exportCsv() {
     const lines = ["序号,实体键,门店/候选,商品,档位,说明"];
-    state.items.forEach((it, idx) => {
+    const rowsToExport = getFilteredItems();
+    if (!rowsToExport.length) {
+      openModal("导出提示", el("div", "r-box", "当前筛选条件下无可导出记录。"));
+      return;
+    }
+    rowsToExport.forEach((it, idx) => {
       const p = it.payload || {};
       const cols = [
         idx + 1,
@@ -273,8 +343,15 @@
     const a = document.createElement("a");
     a.href = url;
     a.download = `shangmao_radar_${state.activeList}.csv`;
+    if (a.style) a.style.display = "none";
+    if (document.body && typeof document.body.appendChild === "function") {
+      document.body.appendChild(a);
+    }
     a.click();
-    URL.revokeObjectURL(url);
+    if (a.parentNode && typeof a.parentNode.removeChild === "function") {
+      a.parentNode.removeChild(a);
+    }
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   function openActivateModal() {

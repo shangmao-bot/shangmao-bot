@@ -20,14 +20,13 @@ import argparse
 import os
 import sys
 import json
-import csv
 import time
 import traceback
 from datetime import datetime, timedelta
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
-from fetch_kit import clean_erp_number, urlopen_with_retry
+from fetch_kit import atomic_write_csv, clean_erp_number, page_fingerprint_sha256, urlopen_with_retry
 from metric_contract import build_core_fact_support, build_metric_support, normalize_support_status
 from readonly_guard import validate_http_url, write_secure_json
 
@@ -41,6 +40,10 @@ TOKEN_FILE = os.path.join(DATA_DIR, ".token")
 LAST_REFRESH_FILE = os.path.join(DATA_DIR, ".last_refresh")
 
 _BASE_URL = DEFAULT_BASE_URL
+_AUTH_CREDS: tuple[str, str] | None = None
+_CURRENT_TOKEN: str = ""
+_STALE_TOKENS: set[str] = set()
+_PAGINATION_WARNINGS: list[str] = []
 
 SALES_COLUMNS = [
     "order_id", "order_date", "store_id", "store_name", "sku_id", "sku_name", "category", "brand",
@@ -99,14 +102,16 @@ def load_config():
         return json.load(f)
 
 
-def api_request(path, token, method="GET", body=None, timeout=30):
+def api_request(path, token, method="GET", body=None, timeout=30, *, _allow_reauth=True):
     """统一请求封装。path 以 / 开头或不带，都会自动拼到 base_url 后面。"""
+    global _CURRENT_TOKEN
+    eff_token = _CURRENT_TOKEN if (token in _STALE_TOKENS and _CURRENT_TOKEN) else token
     if path.startswith("http"):
         url = path
     else:
         url = f"{_BASE_URL}{path if path.startswith('/') else '/' + path}"
     headers = {
-        "Authorization": f"Bearer {token}",
+        "Authorization": f"Bearer {eff_token}",
         "Content-Type": "application/json",
         "Accept": "application/json",
     }
@@ -116,8 +121,23 @@ def api_request(path, token, method="GET", body=None, timeout=30):
         _status, _headers, raw = urlopen_with_retry(
             req, timeout=timeout, raise_for_http_error=True
         )
-        return json.loads(raw.decode("utf-8"))
+        parsed = json.loads(raw.decode("utf-8"))
+        if isinstance(parsed, dict) and parsed.get("code") == 401 and _allow_reauth and _AUTH_CREDS:
+            log("  ⚠️ Token 失效（code=401），自动重新登录并重试...")
+            _STALE_TOKENS.add(eff_token)
+            new_tok = login(_AUTH_CREDS[0], _AUTH_CREDS[1], _BASE_URL)
+            if new_tok:
+                _CURRENT_TOKEN = new_tok
+                return api_request(path, new_tok, method=method, body=body, timeout=timeout, _allow_reauth=False)
+        return parsed
     except HTTPError as e:
+        if e.code == 401 and _allow_reauth and _AUTH_CREDS:
+            log("  ⚠️ Token 失效（HTTP 401），自动重新登录并重试...")
+            _STALE_TOKENS.add(eff_token)
+            new_tok = login(_AUTH_CREDS[0], _AUTH_CREDS[1], _BASE_URL)
+            if new_tok:
+                _CURRENT_TOKEN = new_tok
+                return api_request(path, new_tok, method=method, body=body, timeout=timeout, _allow_reauth=False)
         log(f"  ⚠️ HTTP {e.code} {method} {path}")
         return None
     except URLError as e:
@@ -134,6 +154,7 @@ def is_ok(result):
 
 
 def login(username, password, base_url=DEFAULT_BASE_URL):
+    global _AUTH_CREDS, _CURRENT_TOKEN
     url = f"{base_url}/auth/login"
     body = json.dumps({"username": username, "password": password}).encode("utf-8")
     req = Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
@@ -167,12 +188,15 @@ def login(username, password, base_url=DEFAULT_BASE_URL):
             )
     except Exception:
         pass
+    _AUTH_CREDS = (username, password)
+    _CURRENT_TOKEN = token
     return token
 
 
 def fetch_pages(path, token, method="GET", body=None, page_size=200, max_pages=200):
     """通用分页拉取。GET 把 pageNo/pageSize 拼到 URL，POST 写进 body。"""
     items = []
+    seen_fps: set[str] = set()
     page = 1
     while page <= max_pages:
         if method == "GET":
@@ -194,6 +218,13 @@ def fetch_pages(path, token, method="GET", body=None, page_size=200, max_pages=2
         batch = data.get("list", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
         if not batch:
             break
+        fp = page_fingerprint_sha256(batch)
+        if fp in seen_fps:
+            warn_msg = f"{path} 第 {page} 页与前页完全重复，已熔断停止翻页"
+            _PAGINATION_WARNINGS.append(warn_msg)
+            log(f"  ⚠️ {warn_msg}")
+            break
+        seen_fps.add(fp)
 
         items.extend(batch)
         total = data.get("total") if isinstance(data, dict) else None
@@ -203,6 +234,11 @@ def fetch_pages(path, token, method="GET", body=None, page_size=200, max_pages=2
             break
         page += 1
         time.sleep(0.2)
+    else:
+        if page > max_pages:
+            warn_msg = f"{path} 达到安全翻页上限 {max_pages} 页，可能未抓全"
+            _PAGINATION_WARNINGS.append(warn_msg)
+            log(f"  ⚠️ {warn_msg}")
     return items
 
 
@@ -210,14 +246,10 @@ def save_csv(rows, filename, fields):
     path = os.path.join(DATA_DIR, filename)
     if not rows:
         log(f"  ⚠️ {filename}: 无数据，跳过")
-        # 写一个只有表头的空文件，避免下游脚本报"文件不存在"
-        with open(path, "w", encoding="utf-8-sig", newline="") as f:
-            csv.DictWriter(f, fieldnames=fields).writeheader()
+        # 原子写入表头空文件，避免下游脚本读到半截或报错"文件不存在"
+        atomic_write_csv(path, fields, [])
         return
-    with open(path, "w", encoding="utf-8-sig", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
-        writer.writeheader()
-        writer.writerows(rows)
+    atomic_write_csv(path, fields, rows)
     log(f"  ✓ {filename}: {len(rows)} 条")
 
 
@@ -324,20 +356,26 @@ def standard_sales_rows(orders, after_orders, branches, colonels, areas, product
         if not isinstance(details, list) or not details:
             details = [{}]
 
+        order_has_detail_return = False
         for idx, detail in enumerate(details):
             if not isinstance(detail, dict):
                 detail = {}
             quantity = number_value(detail, "demandNum", "totalNum", "signQty", "orderUnitQty")
             amount = number_value(detail, "demandAmt", "saleTotalAmt", "totalAmt")
-            if amount is None:
+            if amount is None and len(details) == 1:
                 amount = number_value(order, "orderAmt", "payAmt", "payAmount", "actualAmt", "realAmt", "totalAmt", "totalAmount", "amount", "saleAmt", "saleTotalAmt", "subOrderAmt")
             current_cost = current_cost_for_detail(detail, product_map, sku_map, price_map) if detail else None
             cost_amount = quantity * current_cost if quantity is not None and current_cost is not None else None
             gross_profit = amount - cost_amount if amount is not None and cost_amount is not None else None
             detail_return_amount = text_value(detail, "afterReturnAmtAfter", "afterReturnAmt")
             detail_return_quantity = text_value(detail, "returnQty", "afterReturnQty")
+            if detail_return_amount or detail_return_quantity:
+                order_has_detail_return = True
             order_level_return_amount = format_number(ret.get("return_amount")) if idx == 0 and len(details) == 1 else ""
             order_level_return_quantity = format_number(ret.get("return_quantity")) if idx == 0 and len(details) == 1 else ""
+            raw_amount_text = format_number(amount) or text_value(detail, "demandAmt", "saleTotalAmt", "totalAmt")
+            if not raw_amount_text and len(details) == 1:
+                raw_amount_text = text_value(order, "orderAmt", "payAmt", "payAmount", "actualAmt", "realAmt", "totalAmt", "totalAmount", "amount", "saleAmt", "saleTotalAmt", "subOrderAmt")
             rows.append({
                 "order_id": order_id or text_value(order, "orderId"),
                 "order_date": text_value(order, "payTime", "orderCreateTime", "createTime", "orderTime"),
@@ -347,10 +385,10 @@ def standard_sales_rows(orders, after_orders, branches, colonels, areas, product
                 "sku_name": text_value(detail, "spuName", "skuName", "goodsName", "productName") or text_value(order, "skuName", "goodsName", "spuName", "productName", "goodsTitle"),
                 "category": text_value(order, "categoryName", "catgoryName", "categoryId"),
                 "brand": text_value(order, "brandName", "brandId"),
-                "quantity": text_value(detail, "demandNum", "totalNum", "signQty", "orderUnitQty") or text_value(order, "orderQty", "goodsQty", "skuQty", "totalQty"),
+                "quantity": text_value(detail, "demandNum", "totalNum", "signQty", "orderUnitQty") or (text_value(order, "orderQty", "goodsQty", "skuQty", "totalQty") if len(details) == 1 else ""),
                 "unit_price": text_value(detail, "price", "originalPrice", "minDemandPrice"),
                 "cost_price": format_number(current_cost),
-                "amount": format_number(amount) or text_value(detail, "demandAmt", "saleTotalAmt", "totalAmt") or text_value(order, "orderAmt", "payAmt", "payAmount", "actualAmt", "realAmt", "totalAmt", "totalAmount", "amount", "saleAmt", "saleTotalAmt", "subOrderAmt"),
+                "amount": raw_amount_text,
                 "cost_amount": format_number(cost_amount),
                 "gross_profit": format_number(gross_profit),
                 "delivery_cost": "",
@@ -389,6 +427,61 @@ def standard_sales_rows(orders, after_orders, branches, colonels, areas, product
                 "return_source": "order_detail" if detail_return_amount or detail_return_quantity else ("after_orders_order_level" if order_level_return_amount or order_level_return_quantity else "unavailable"),
                 "data_confidence": "current_cost_estimate" if cost_amount is not None else "partial",
             })
+
+        if ret and len(details) > 1 and not order_has_detail_return:
+            rem_amt = format_number(ret.get("return_amount"))
+            rem_qty = format_number(ret.get("return_quantity"))
+            if rem_amt or rem_qty:
+                rows.append({
+                    "order_id": order_id or text_value(order, "orderId"),
+                    "order_date": text_value(order, "payTime", "orderCreateTime", "createTime", "orderTime"),
+                    "store_id": branch_id,
+                    "store_name": text_value(order, "branchName") or text_value(branch, "branchName"),
+                    "sku_id": "",
+                    "sku_name": "",
+                    "category": text_value(order, "categoryName", "catgoryName", "categoryId"),
+                    "brand": text_value(order, "brandName", "brandId"),
+                    "quantity": "",
+                    "unit_price": "",
+                    "cost_price": "",
+                    "amount": "",
+                    "cost_amount": "",
+                    "gross_profit": "",
+                    "delivery_cost": "",
+                    "promotion_cost": "",
+                    "origin_order_no": text_value(order, "supplierOrderNo", "sourceOrderNo") or (order_id or text_value(order, "orderId")),
+                    "salesman_id": colonel_id,
+                    "salesman_name": text_value(order, "colonelName") or text_value(colonel, "colonelName"),
+                    "deliver_id": "",
+                    "deliver_name": "",
+                    "business_attr": text_value(order, "platform"),
+                    "business_attr_name": "整单售后退货",
+                    "area_id": area_id,
+                    "area_name": text_value(order, "areaName") or text_value(colonel, "areaName") or text_value(area, "areaName"),
+                    "store_group": "",
+                    "store_grade": "",
+                    "settle_method": text_value(order, "payWay", "payWayName"),
+                    "bill_from": "zksr_b2b_after",
+                    "dept_name": "",
+                    "order_note": "",
+                    "contact_name": "",
+                    "contact_tel": "",
+                    "submit_time": text_value(order, "createTime", "orderCreateTime"),
+                    "approve_time": "",
+                    "stock_time": "",
+                    "sign_time": "",
+                    "settle_time": "",
+                    "complete_time": "",
+                    "return_amount": rem_amt,
+                    "return_quantity": rem_qty,
+                    "sign_diff_amount": "",
+                    "sign_diff_quantity": "",
+                    "source_system": "zksr_b2b",
+                    "source_table": "after_orders",
+                    "account_set": "",
+                    "return_source": "after_orders_order_level",
+                    "data_confidence": "partial",
+                })
 
     for after in orphan_returns:
         branch_id = text_value(after, "branchId", "branchNo")
@@ -616,6 +709,8 @@ def build_contract_check(rows_by_kind, dry_run, fact_support=None):
 
     if dry_run:
         warnings.append("dry-run 只验证接口和字段，不写标准 CSV，不能作为客户正式经营分析依据")
+    else:
+        warnings.extend(_PAGINATION_WARNINGS)
 
     if blocking_errors:
         status = "blocked"
@@ -730,10 +825,10 @@ def write_standard_tables(rows_by_kind, dry_run, fact_support=None):
     return summary
 
 
-def fetch_orders(token, days):
+def fetch_orders(token, days, *, start_date=None, end_date=None):
     log("\n📦 拉取订单明细...")
-    end = datetime.now().strftime("%Y-%m-%d")
-    start = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    end = (end_date or "").strip()[:10] or datetime.now().strftime("%Y-%m-%d")
+    start = (start_date or "").strip()[:10] or (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
     rows = fetch_pages(
         "/trade/order/getOperatorOrderPageListNew",
         token,
@@ -774,10 +869,10 @@ def fetch_orders(token, days):
     return rows
 
 
-def fetch_after_orders(token, days):
+def fetch_after_orders(token, days, *, start_date=None, end_date=None):
     log("\n🔄 拉取售后...")
-    end = datetime.now().strftime("%Y-%m-%d")
-    start = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    end = (end_date or "").strip()[:10] or datetime.now().strftime("%Y-%m-%d")
+    start = (start_date or "").strip()[:10] or (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
     rows = fetch_pages(
         "/trade/after/list",
         token,
@@ -830,10 +925,10 @@ def fetch_price_policies(token):
     return rows
 
 
-def fetch_debt_orders(token, days):
+def fetch_debt_orders(token, days, *, start_date=None, end_date=None):
     log("\n💳 拉取 B2B 欠款订单...")
-    end = datetime.now().strftime("%Y-%m-%d")
-    start = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    end = (end_date or "").strip()[:10] or datetime.now().strftime("%Y-%m-%d")
+    start = (start_date or "").strip()[:10] or (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
     base_body = {"startDate": start, "endDate": end, "dateType": 1}
     summaries = fetch_pages(
         "/trade/order/getBranchDebtSummaryWithPagination",
@@ -961,10 +1056,13 @@ def fetch_homepage_summary(token):
 
 def main():
     global CONFIG_PATH, _BASE_URL, DATA_DIR, REPORTS_DIR, LOG_FILE, TOKEN_FILE, LAST_REFRESH_FILE
+    _PAGINATION_WARNINGS.clear()
 
     parser = argparse.ArgumentParser(description="中科B2B ERP 数据刷新")
     parser.add_argument("--config", default=CONFIG_PATH, help="配置文件路径")
     parser.add_argument("--out-dir", default=None, help="产物输出目录（默认读 DEALER_DATA_DIR）")
+    parser.add_argument("--start-date", default="", help="抓取开始日期（YYYY-MM-DD）")
+    parser.add_argument("--end-date", default="", help="抓取结束日期（YYYY-MM-DD）")
     parser.add_argument("--dry-run", action="store_true", help="拉取业务数据并生成摘要,不写标准 sales/inventory/stores.csv")
     args = parser.parse_args()
     CONFIG_PATH = os.path.expanduser(args.config)
@@ -1004,16 +1102,18 @@ def main():
     log("  ✓ 登录成功（Token 12 小时有效）")
 
     days = int(config.get("fetch_days", 30))
+    start_date = (args.start_date or "").strip()[:10] or None
+    end_date = (args.end_date or "").strip()[:10] or None
     failures = []
     raw_results = {}
     for name, fn in [
         ("homepage_summary", lambda: fetch_homepage_summary(token)),
-        ("orders",           lambda: fetch_orders(token, days)),
-        ("after_orders",     lambda: fetch_after_orders(token, days)),
+        ("orders",           lambda: fetch_orders(token, days, start_date=start_date, end_date=end_date)),
+        ("after_orders",     lambda: fetch_after_orders(token, days, start_date=start_date, end_date=end_date)),
         ("spu",              lambda: fetch_spu(token)),
         ("sku",              lambda: fetch_sku(token)),
         ("price_policies",   lambda: fetch_price_policies(token)),
-        ("debt_orders",      lambda: fetch_debt_orders(token, days)),
+        ("debt_orders",      lambda: fetch_debt_orders(token, days, start_date=start_date, end_date=end_date)),
         ("branches",         lambda: fetch_branches(token)),
         ("colonels",         lambda: fetch_colonels(token)),
         ("suppliers",        lambda: fetch_suppliers(token)),

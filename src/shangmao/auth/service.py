@@ -29,7 +29,11 @@ from shangmao.auth.passwords import (
     hash_password,
     verify_password,
 )
-from shangmao.auth.rate_limit import LoginRateLimiter, get_login_rate_limiter
+from shangmao.auth.rate_limit import (
+    LoginRateLimiter,
+    get_login_rate_limiter,
+    resolve_rate_limit_settings,
+)
 from shangmao.auth.sessions import (
     DEFAULT_ABSOLUTE_TTL_SECONDS,
     DEFAULT_API_TOKEN_TTL_SECONDS,
@@ -939,6 +943,74 @@ def ensure_local_boss_account(
     }
 
 
+def unlock_login_failures(
+    *,
+    username: str = "",
+    client_ip: str = "",
+    unlock_all: bool = False,
+    engine: Engine | None = None,
+) -> int:
+    """管理员手工解除登录限流锁定（保留审计留痕，并将匹配失败标记转态为已解锁）。"""
+    norm_user = (username or "").strip().lower()
+    norm_ip = (client_ip or "").strip()
+    if not unlock_all and not norm_user and not norm_ip:
+        raise AuthError("请至少指定 --username、--ip 或 --all 之一", status_code=400)
+
+    _, window_s = resolve_rate_limit_settings()
+    clauses = [
+        "event_type = 'login_failed'",
+        "created_at >= now() - make_interval(secs => :win)",
+    ]
+    params: dict[str, Any] = {"win": window_s}
+    if not unlock_all:
+        sub_clauses: list[str] = []
+        if norm_user:
+            sub_clauses.append("lower(btrim(username)) = :u")
+            params["u"] = norm_user
+        if norm_ip:
+            sub_clauses.append("client_ip = :ip")
+            params["ip"] = norm_ip
+        clauses.append("(" + " OR ".join(sub_clauses) + ")")
+
+    where_sql = " AND ".join(clauses)
+    with owner_session(engine=engine) as session:
+        rows = session.execute(
+            text(
+                f"UPDATE sys_auth_audit_logs SET event_type = 'login_failed_unlocked'"
+                f" WHERE {where_sql}"
+                " RETURNING tenant_id"
+            ),
+            params,
+        ).all()
+        updated = len(rows)
+        tenants = sorted({str(r[0]) for r in rows if r and r[0]}) or [""]
+        for tid_row in tenants:
+            session.execute(
+                text(
+                    "INSERT INTO sys_auth_audit_logs"
+                    " (tenant_id, event_type, username, actor_user_id,"
+                    "  client_ip, user_agent, success, detail)"
+                    " VALUES (:tid, 'login_unlocked', :u, 'cli-admin',"
+                    "         :ip, 'cli', TRUE, CAST(:detail AS jsonb))"
+                ),
+                {
+                    "tid": tid_row,
+                    "u": norm_user,
+                    "ip": norm_ip,
+                    "detail": json.dumps(
+                        {
+                            "unlock_all": bool(unlock_all),
+                            "cleared_failures": updated,
+                            "window_seconds": window_s,
+                        },
+                        ensure_ascii=False,
+                    ),
+                },
+            )
+    get_login_rate_limiter().unlock(client_ip=norm_ip, username=norm_user, unlock_all=unlock_all)
+    return updated
+
+
 __all__ = [
     "ADMIN_USER_ROLES",
     "ALL_USER_ROLES",
@@ -963,5 +1035,6 @@ __all__ = [
     "normalize_username",
     "record_auth_audit",
     "revoke_user_sessions",
+    "unlock_login_failures",
     "update_user_account",
 ]

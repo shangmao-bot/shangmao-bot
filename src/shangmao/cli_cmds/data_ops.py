@@ -567,6 +567,7 @@ def _run_connectors_cmd(
         except (OSError, ValueError) as exc:
             parser.exit(2, f"{exc}\n")
 
+        allow_confirmed_update = bool(getattr(args, "allow_confirmed_update", False))
         if args.dry_run or manifest.mode == "readonly_api":
             res = run_connector(
                 manifest_path,
@@ -579,6 +580,7 @@ def _run_connectors_cmd(
                 source_system=args.source_system,
                 include_unconfirmed_sku=args.include_unconfirmed_sku,
                 session=None,
+                allow_confirmed_update=allow_confirmed_update,
             )
         else:
             with owner_session() as session:
@@ -593,6 +595,7 @@ def _run_connectors_cmd(
                     source_system=args.source_system,
                     include_unconfirmed_sku=args.include_unconfirmed_sku,
                     session=session,
+                    allow_confirmed_update=allow_confirmed_update,
                 )
                 if res.report.contract_status == "blocked":
                     session.rollback()
@@ -810,7 +813,7 @@ def _run_fetch_cmd(
 
     if action == "list":
         items = list_fetchers_status(folder)
-        if args.json:
+        if getattr(args, "json", False):
             print(json.dumps({"fetchers": items}, ensure_ascii=False, indent=2))
         else:
             print(f"已内置 {len(items)} 个 ERP 只读抓取器（支持中文别名直接调用）：")
@@ -963,6 +966,7 @@ def _run_fetch_cmd(
         except ValueError as exc:
             parser.exit(2, f"{exc}\n")
         allow_blocked = bool(getattr(args, "allow_blocked", False))
+        allow_confirmed_update = bool(getattr(args, "allow_confirmed_update", False))
         try:
             if args.dry_run:
                 result = import_existing_bundle(
@@ -972,6 +976,7 @@ def _run_fetch_cmd(
                     session=None,
                     dry_run=True,
                     allow_blocked=allow_blocked,
+                    allow_confirmed_update=allow_confirmed_update,
                 )
             else:
                 with owner_session() as session:
@@ -982,6 +987,7 @@ def _run_fetch_cmd(
                         session=session,
                         dry_run=False,
                         allow_blocked=allow_blocked,
+                        allow_confirmed_update=allow_confirmed_update,
                     )
         except ValueError as exc:
             parser.exit(2, f"{exc}\n")
@@ -1042,6 +1048,7 @@ def _run_fetch_cmd(
             manual=manual_mode,
             force_login=force_login,
             allow_blocked=bool(getattr(args, "allow_blocked", False)),
+            allow_confirmed_update=bool(getattr(args, "allow_confirmed_update", False)),
         )
 
         if args.json:
@@ -1201,6 +1208,7 @@ def _run_mapping_or_import_cmd(
         if args.tenant == DEMO_TENANT:
             raise ValueError("演示租户保留给合成种子，请指定企业租户")
         discovered = discover_connectors(folder)
+        allow_confirmed_update = bool(getattr(args, "allow_confirmed_update", False))
         if args.connector:
             conn = discovered.get(args.connector)
             if conn is None:
@@ -1222,6 +1230,7 @@ def _run_mapping_or_import_cmd(
                         selected_tables=args.table,
                         source_system=args.source_system,
                         session=None,
+                        allow_confirmed_update=allow_confirmed_update,
                     )
                 else:
                     with owner_session() as session:
@@ -1234,6 +1243,7 @@ def _run_mapping_or_import_cmd(
                             selected_tables=args.table,
                             source_system=args.source_system,
                             session=session,
+                            allow_confirmed_update=allow_confirmed_update,
                         )
                 if not res.report.allows_business_conclusions():
                     parser.exit(
@@ -1292,6 +1302,7 @@ def _run_mapping_or_import_cmd(
                 package,
                 quarantine_unresolved=args.quarantine_unresolved,
                 fallback_catalog=mapping.catalog if args.quarantine_unresolved else None,
+                allow_confirmed_update=allow_confirmed_update,
             )
         print(
             json.dumps(

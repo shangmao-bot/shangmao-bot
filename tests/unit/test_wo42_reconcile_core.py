@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -518,10 +517,11 @@ def test_wo42_corrupt_files_and_generic_duplicate_lines_and_three_state_helpers(
     tab_res = load_tabular_with_meta(bad_xlsx, expected_header_sets=[("订单号", "客户")])
     assert tab_res.status == "error" and tab_res.blocking_error
 
-    # parse_cents 拒绝百分号，parse_qty 兼容百分号
+    # ING-19：parse_cents 与 parse_qty 均拒绝百分号 format（禁 '50%' 变 0.500）
     with pytest.raises(ImportRejected):
         parse_cents("10%", "trade_unit_price")
-    assert parse_qty("50%", "trade_qty") == Decimal("0.5")
+    with pytest.raises(ImportRejected):
+        parse_qty("50%", "trade_qty")
 
     # 通用映射路线重复显式 (doc_no, line_no) 与无行号完全重复行均被 precheck_package 拦截
     pkg_dup_key = StandardPackage(

@@ -15,18 +15,23 @@ from decimal import Decimal
 from html import escape
 from pathlib import Path
 from typing import Annotated, Any
+from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import text
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, OperationalError, SQLAlchemyError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from shangmao.api.auth_routes import build_auth_router, is_mobile_user_agent
 from shangmao.api.cockpit_auth import (
     BOSS_ADMIN_ROLES,
+    build_login_redirect,
+    needs_login_redirect,
     require_not_demo,
     require_roles,
     require_same_origin,
@@ -58,7 +63,11 @@ from shangmao.ontology.scenarios import (
     render_scenario_page,
 )
 from shangmao.scheduler.runtime import SchedulerRuntime
-from shangmao.security.signed_link import sign_detail_link, verify_detail_link
+from shangmao.security.signed_link import (
+    LinkSecretNotConfiguredError,
+    sign_detail_link,
+    verify_detail_link,
+)
 from shangmao.telemetry.pilot_metrics import log_event
 
 LocalCredentials = Annotated[HTTPBasicCredentials | None, Depends(HTTPBasic(auto_error=False))]
@@ -109,6 +118,223 @@ def _is_prefetch_or_preview_request(request: Request) -> bool:
         return True
     ua = request.headers.get("User-Agent", "").strip().lower()
     return bool(ua and any(bot in ua for bot in _PREFETCH_BOT_TOKENS))
+
+
+def _wants_html_response(request: Request) -> bool:
+    """仅当浏览器常规 GET 导航明确接受 text/html 且非 XHR/CSRF 异步拉取时返回 HTML。"""
+    if request.method != "GET":
+        return False
+    if request.headers.get("X-SMB-CSRF") == "1":
+        return False
+    if request.headers.get("X-Requested-With", "").strip().lower() == "xmlhttprequest":
+        return False
+    accept = (request.headers.get("Accept") or "").lower()
+    return "text/html" in accept
+
+
+def _fmt_rmb_cents(value: Any) -> str:
+    if value is None:
+        return "待核"
+    try:
+        cents = int(value)
+    except (TypeError, ValueError):
+        return "待核"
+    return f"¥{cents / 100:,.2f}"
+
+
+def _render_detail_error_html(
+    status_code: int,
+    raw_detail: str,
+    *,
+    show_login: bool = False,
+    demo: bool = False,
+    next_url: str = "",
+) -> HTMLResponse:
+    """为浏览器直接点开的 /d 异常提供中文可读说明页（零内联脚本、零外链、禁缓存）。"""
+    auth_needed = show_login or (
+        status_code == 403 and any(tok in raw_detail for tok in ("需要已认证", "尚未登录", "会话"))
+    )
+    friendly_map = {
+        410: (
+            "一次性电子回单链接已使用或已失效",
+            "该一次性电子回单链接已被打开或刷新过。为防止单据链接泄露，"
+            "每条回单链接仅可访问一次，请返回工作台重新点击对应单号查看。",
+        ),
+        403: (
+            "需要登录企业账号后查看电子回单"
+            if auth_needed
+            else "电子回单链接无效、已过期或被预加载拦截",
+            "请先登录有权限的员工账号，再继续查看该电子回单。"
+            if auth_needed
+            else (
+                "该签名链接已过期、签名无效，或被浏览器/社交应用预加载保护拦截。"
+                "请返回工作台重新点击对应单号生成新链接。"
+            ),
+        ),
+        404: (
+            "未找到该单据或当前岗位无权查看",
+            "单据可能不存在、尚未接入当前账套，或当前登录岗位无权查看该类原始凭据。",
+        ),
+        401: (
+            "登录会话已失效，请重新登录",
+            "请先重新登录企业员工账号，再返回工作台点击对应单号查看电子回单。",
+        ),
+    }
+    title, msg = friendly_map.get(
+        status_code,
+        (
+            f"无法打开电子回单（HTTP {status_code}）",
+            raw_detail or "请求处理失败，请返回工作台重试。",
+        ),
+    )
+    login_href = (
+        f"/login?next={quote(next_url, safe='/')}" if next_url.startswith("/") else "/login"
+    )
+    login_btn = (
+        f'<a href="{escape(login_href, quote=True)}" '
+        'style="padding:8px 14px;border-radius:6px;'
+        'background:#2563eb;color:#fff;text-decoration:none">前往登录</a>'
+        if auth_needed
+        else ""
+    )
+    cockpit_href = "/cockpit?demo=1" if demo else "/cockpit"
+    classic_href = "/?classic=1&demo=1" if demo else "/?classic=1"
+    body = (
+        "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"<title>{escape(title)} · 啄客AI</title>"
+        "<link rel='icon' type='image/svg+xml' href='/static/brand/logo-favicon.svg'>"
+        "<link rel='stylesheet' href='/static/workbench.css'></head>"
+        "<body><main style='max-width:720px;margin:40px auto;padding:20px'>"
+        f"<h1>{escape(title)}</h1>"
+        f"<p style='line-height:1.7;margin:12px 0'>{escape(msg)}</p>"
+        "<div style='display:flex;gap:10px;flex-wrap:wrap;margin-top:16px'>"
+        f"{login_btn}"
+        f"<a href='{cockpit_href}' style='padding:8px 14px;border-radius:6px;"
+        "background:#0f172a;color:#fff;text-decoration:none'>返回经营驾驶舱</a>"
+        f"<a href='{classic_href}' style='padding:8px 14px;border-radius:6px;"
+        "border:1px solid #cbd5e1;text-decoration:none'>返回原单工作台</a>"
+        "</div>"
+        f"<footer class='agpl-footer'>{render_agpl_footer_html()}</footer>"
+        "</main></body></html>"
+    )
+    return HTMLResponse(
+        content=body,
+        status_code=status_code,
+        headers={"Cache-Control": "no-store, private", "X-Robots-Tag": "noindex, nofollow"},
+    )
+
+
+def _render_detail_receipt_html(
+    doc: str,
+    detail_out: dict[str, Any],
+    source_label: str,
+    *,
+    demo: bool = False,
+) -> str:
+    """将 /d 电子回单渲染为零外链、零内联脚本的中文核对页。"""
+    kind, _, _ = doc.partition(":")
+    if kind == "evidence":
+        rows_html: list[str] = []
+        for rec in detail_out.get("records") or []:
+            tbl = escape(str(rec.get("table") or ""))
+            batch = escape(str(rec.get("batch") or ""))
+            row_txt = escape(str(rec.get("row") or ""))
+            rows_html.append(f"<tr><td>{tbl}</td><td>{batch}</td><td><code>{row_txt}</code></td></tr>")
+        table_block = (
+            "<table><caption>原始单据凭据记录</caption>"
+            "<thead><tr><th>来源表</th><th>批次</th><th>原始字段</th></tr></thead>"
+            f"<tbody>{''.join(rows_html) or '<tr><td colspan=3>无明细</td></tr>'}</tbody></table>"
+        )
+        summary_block = (
+            f"<p>凭据参考号：<strong>{escape(doc)}</strong> · "
+            f"口径来源：{escape(source_label)}</p>"
+        )
+    else:
+        doc_no = escape(str(detail_out.get("doc_no") or doc))
+        bdate = escape(str(detail_out.get("business_date") or "—"))
+        cust = escape(str(detail_out.get("customer_name") or "—"))
+        route = escape(str(detail_out.get("route_name") or "—"))
+        amt_label = escape(str(detail_out.get("amount_label") or "金额"))
+        amt_val = _fmt_rmb_cents(detail_out.get("amount_cents"))
+        amt_src = escape(str(detail_out.get("amount_source") or "—"))
+        net_val = (
+            _fmt_rmb_cents(detail_out.get("net_amount_cents"))
+            if "net_amount_cents" in detail_out
+            else ""
+        )
+        ret_val = (
+            _fmt_rmb_cents(detail_out.get("returns_cents"))
+            if "returns_cents" in detail_out
+            else ""
+        )
+        extra_net = (
+            f"<li>关联销退：{escape(ret_val)} · 净销售参考：{escape(net_val)}"
+            f"（{escape(str(detail_out.get('net_sales_status') or ''))}）</li>"
+            if kind == "sales_order"
+            else ""
+        )
+        summary_block = (
+            f"<ul>"
+            f"<li><strong>单据号</strong>：{doc_no}（{escape(source_label)}）</li>"
+            f"<li><strong>业务日期</strong>：{bdate} · <strong>开票客户</strong>：{cust}"
+            f" · <strong>线路</strong>：{route}</li>"
+            f"<li><strong>{amt_label}</strong>：{escape(amt_val)}（来源：{amt_src}）</li>"
+            f"{extra_net}"
+            f"</ul>"
+        )
+        line_rows: list[str] = []
+        for line in detail_out.get("lines") or []:
+            gift = " [赠品]" if line.get("is_free_gift") else ""
+            qty_unit = (
+                f"{escape(str(line.get('trade_qty') or 0))} "
+                f"{escape(str(line.get('trade_unit') or ''))}"
+            )
+            line_rows.append(
+                "<tr>"
+                f"<td>{escape(str(line.get('line_no') or ''))}</td>"
+                f"<td>{escape(str(line.get('sku') or ''))}</td>"
+                f"<td>{escape(str(line.get('product_name') or ''))}{gift}</td>"
+                f"<td>{qty_unit}</td>"
+                f"<td>{escape(_fmt_rmb_cents(line.get('trade_unit_price_cents')))}</td>"
+                f"<td>{escape(_fmt_rmb_cents(line.get('line_amount_cents')))}</td>"
+                "</tr>"
+            )
+        trunc_note = (
+            "<p>注：单据明细超过 100 行，仅展示前 100 行。</p>"
+            if detail_out.get("lines_truncated")
+            else ""
+        )
+        table_block = (
+            "<table><caption>商品明细行</caption>"
+            "<thead><tr><th>行号</th><th>商品编码</th><th>商品名称</th>"
+            "<th>数量单位</th><th>单价</th><th>行金额</th></tr></thead>"
+            f"<tbody>{''.join(line_rows) or '<tr><td colspan=6>无商品明细行</td></tr>'}</tbody>"
+            f"</table>{trunc_note}"
+        )
+
+    cockpit_href = "/cockpit?demo=1" if demo else "/cockpit"
+    classic_href = "/?classic=1&demo=1" if demo else "/?classic=1"
+    return (
+        "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>中文电子回单 · 啄客AI</title>"
+        "<link rel='icon' type='image/svg+xml' href='/static/brand/logo-favicon.svg'>"
+        "<link rel='stylesheet' href='/static/workbench.css'></head>"
+        "<body><main style='max-width:960px;margin:24px auto;padding:16px'>"
+        "<header style='display:flex;justify-content:space-between;"
+        "align-items:center;flex-wrap:wrap;gap:10px'>"
+        "<h1>中文电子回单（单次核对凭据）</h1>"
+        "<div style='display:flex;gap:8px'>"
+        f"<a href='{cockpit_href}'>返回经营驾驶舱</a> · "
+        f"<a href='{classic_href}'>返回原单工作台</a>"
+        "</div></header>"
+        "<p style='color:#92400e;background:#fef3c7;padding:8px 12px;border-radius:6px'>"
+        "提示：本页为单次签名电子回单，关闭或刷新后原链接立即失效，如需复看请从工作台重新点开单号。</p>"
+        f"{summary_block}{table_block}"
+        f"<footer class='agpl-footer'>{render_agpl_footer_html()}</footer>"
+        "</main></body></html>"
+    )
 
 
 def create_app(
@@ -170,7 +396,92 @@ def create_app(
                     ),
                 },
             )
+        orig_text = str(orig or exc).lower()
+        if sqlstate == "42P01" or (sqlstate == "42883" and "fn_" in orig_text):
+            logging.getLogger(__name__).warning(
+                "PG schema/function missing (%s) on %s %s",
+                sqlstate,
+                request.method,
+                request.url.path,
+                exc_info=exc,
+            )
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error_code": "db_not_migrated",
+                    "detail": (
+                        "数据库尚未完成表结构迁移，请先在终端运行 `uv run smb db upgrade`"
+                        " 后刷新页面。"
+                    ),
+                },
+            )
+        if (
+            (isinstance(exc, OperationalError) and not sqlstate)
+            or sqlstate.startswith("08")
+            or sqlstate in ("57P01", "57P02", "57P03")
+        ):
+            logging.getLogger(__name__).warning(
+                "PG unavailable (%s) on %s %s",
+                sqlstate or exc.__class__.__name__,
+                request.method,
+                request.url.path,
+                exc_info=exc,
+            )
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error_code": "db_unavailable",
+                    "detail": (
+                        "无法连接本地 PostgreSQL 数据库，请先运行 `uv run smb db start`"
+                        "（或检查 `uv run smb doctor`）后重试。"
+                    ),
+                },
+            )
         raise exc
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _handle_http_exception(request: Request, exc: StarletteHTTPException) -> Response:
+        if (
+            exc.status_code == 404
+            and not request.url.path.startswith("/api/")
+            and _wants_html_response(request)
+        ):
+            raw_detail = str(exc.detail or "").strip()
+            msg = (
+                raw_detail
+                if raw_detail and any("\u4e00" <= ch <= "\u9fff" for ch in raw_detail)
+                else "您访问的页面不存在，或当前岗位无权查看该内容。"
+            )
+            is_demo_req = (
+                request.query_params.get("demo") == "1"
+                and os.getenv("SMB_DEMO_MODE") == "1"
+            )
+            cockpit_href = "/cockpit?demo=1" if is_demo_req else "/cockpit"
+            classic_href = "/?classic=1&demo=1" if is_demo_req else "/?classic=1"
+            html = (
+                "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
+                "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                "<title>页面不存在（404）· 啄客AI</title>"
+                "<link rel='icon' type='image/svg+xml' href='/static/brand/logo-favicon.svg'>"
+                "<link rel='stylesheet' href='/static/workbench.css'></head>"
+                "<body><main style='max-width:680px;margin:48px auto;padding:20px'>"
+                "<h1>页面不存在或无法访问（404）</h1>"
+                f"<p style='line-height:1.7;margin:12px 0'>{escape(msg)}</p>"
+                "<div style='display:flex;gap:10px;flex-wrap:wrap;margin-top:16px'>"
+                f"<a href='{cockpit_href}' style='padding:8px 14px;border-radius:6px;"
+                "background:#0f172a;color:#fff;text-decoration:none'>返回经营驾驶舱</a>"
+                f"<a href='{classic_href}' style='padding:8px 14px;border-radius:6px;"
+                "border:1px solid #cbd5e1;text-decoration:none'>返回原单工作台</a>"
+                "</div>"
+                f"<footer class='agpl-footer'>{render_agpl_footer_html()}</footer>"
+                "</main></body></html>"
+            )
+            return HTMLResponse(
+                content=html,
+                status_code=404,
+                headers={"Cache-Control": "no-store, private"},
+            )
+        return await http_exception_handler(request, exc)
     app.add_middleware(SecurityHeadersAndBodyLimitMiddleware, max_body_bytes=max_body_bytes)
     app.add_middleware(HostGuardMiddleware, allowed_hosts=allowed_hosts, config_dir=config_dir)
     verifier = WeComAppAdapter()
@@ -257,6 +568,12 @@ def create_app(
                 401, "输入本机工作台账号与口令", headers={"WWW-Authenticate": "Basic"}
             )
         ctx = try_resolve_viewer(request, demo, credentials, local_identity)
+        if (
+            ctx is None
+            and page
+            and needs_login_redirect(request, credentials, local_identity, demo=demo)
+        ):
+            return build_login_redirect(request, fallback_path="/")
         if ctx is not None:
             identity = (ctx.tenant_id, ctx.user_id, ctx.role)
             is_demo = ctx.is_demo
@@ -325,6 +642,7 @@ def create_app(
                     ),
                     {"doc": doc_no, "route": route},
                 )
+                link_secret_missing = False
                 for (
                     day,
                     number,
@@ -336,9 +654,15 @@ def create_app(
                     line_cnt,
                     lines_amt,
                 ) in orders:
-                    link = sign_detail_link("/d", f"sales_order:{number}")
-                    if is_demo:
-                        link += "&demo=1"
+                    link: str | None
+                    try:
+                        link = sign_detail_link("/d", f"sales_order:{number}")
+                    except LinkSecretNotConfiguredError:
+                        link = None
+                        link_secret_missing = True
+                    else:
+                        if is_demo:
+                            link += "&demo=1"
                     if order_status == "pending_confirmation":
                         if hdr_amt is not None:
                             amt_text = f"{int(hdr_amt) / 100:.2f} 元（待财务确认）"
@@ -352,11 +676,26 @@ def create_app(
                         amt_text = f"{int(hdr_amt) / 100:.2f} 元（{escape(str(src_tag))}）"
                     else:
                         amt_text = "金额待核"
+                    doc_cell = (
+                        f"<a href='{escape(link)}'>{escape(number)}</a>"
+                        if link is not None
+                        else escape(number)
+                    )
                     rows.append(
-                        f"<tr><td>{day}</td><td><a href='{escape(link)}'>"
-                        f"{escape(number)}</a></td><td>{escape(customer)}</td>"
+                        f"<tr><td>{day}</td><td>{doc_cell}</td>"
+                        f"<td>{escape(customer)}</td>"
                         f"<td>{escape(route_name or '待核')}</td>"
                         f"<td>{amt_text}</td></tr>"
+                    )
+                if link_secret_missing:
+                    facts = (
+                        "<p role='status' style='background:#fef3c7;color:#92400e;"
+                        "padding:8px 12px;border-radius:6px'>"
+                        "提示：当前未配置电子回单签名密钥（SMB_LINK_SECRET），"
+                        "原单回单下钻已暂停。"
+                        "请在本机终端运行 <code>uv run smb setup-security</code> "
+                        "后重启服务启用。</p>"
+                        + facts
                     )
         elif local_identity:
             status = '<a href="/?local=1">登录本机工作台</a> · <a href="/login">多账号登录</a>'
@@ -425,6 +764,47 @@ def create_app(
     def healthz() -> dict[str, str]:
         return {"status": "ok"}
 
+    @app.get("/readyz")
+    def readyz() -> JSONResponse:
+        try:
+            with app_engine().connect() as conn:
+                has_fn = bool(
+                    conn.execute(
+                        text("SELECT to_regprocedure('public.fn_auth_has_admin(text)') IS NOT NULL")
+                    ).scalar()
+                )
+        except SQLAlchemyError:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "not_ready",
+                    "database": "unavailable",
+                    "detail": (
+                        "无法连接本地 PostgreSQL 数据库，请先运行 `uv run smb db start`"
+                        "（或检查 `uv run smb doctor`）后重试。"
+                    ),
+                },
+                headers={"Cache-Control": "no-store, private"},
+            )
+        if not has_fn:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "not_ready",
+                    "database": "ok",
+                    "migrations": "missing",
+                    "detail": (
+                        "数据库尚未完成表结构迁移，请先在终端运行 `uv run smb db upgrade` 后重试。"
+                    ),
+                },
+                headers={"Cache-Control": "no-store, private"},
+            )
+        return JSONResponse(
+            status_code=200,
+            content={"status": "ready", "database": "ok", "migrations": "ok"},
+            headers={"Cache-Control": "no-store, private"},
+        )
+
     @app.get("/favicon.ico", include_in_schema=False)
     def favicon() -> Response:
         logo_path = static / "brand" / "logo-favicon.svg"
@@ -488,8 +868,8 @@ def create_app(
             outbox.send_text(tenant, message.from_user, receipt_text)
         return {"status": "accepted", "reply": receipt_text}
 
-    @app.get("/d")
-    @app.post("/d")
+    @app.get("/d", response_model=None)
+    @app.post("/d", response_model=None)
     def detail_page(
         request: Request,
         response: Response,
@@ -498,303 +878,331 @@ def create_app(
         exp: int = 0,
         sig: str = "",
         demo: int = 0,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | Response:
         response.headers["Cache-Control"] = "no-store, private"
         response.headers["X-Robots-Tag"] = "noindex, nofollow"
-        if request.method == "GET" and _is_prefetch_or_preview_request(request):
-            raise HTTPException(
-                status_code=403,
-                detail="prefetch or link preview blocked without consuming link",
-            )
-        if request.method == "POST":
-            require_same_origin(request, require_csrf_header=False)
-        ctx = resolve_viewer(request, demo, credentials, local_identity)
-        tenant, user, role = ctx.tenant_id, ctx.user_id, ctx.role
-        if not verify_detail_link(doc, exp, sig):
-            raise HTTPException(status_code=403, detail="link invalid or expired")
-        engine = app_engine()
-        # doc 形如 sales_order:S-217；按当前登录人 RLS 读取，越权即空
-        kind, _, ref = doc.partition(":")
-        if kind not in ("sales_order", "return", "evidence") or not ref:
-            raise HTTPException(status_code=400, detail="unsupported doc kind")
-        with rls_session(tenant, user, role, engine=engine) as s:
-            detail_out: dict[str, Any] | None = None
-            if kind == "evidence":
-                if role == "sales":
-                    raise HTTPException(404, "该岗位不可读原始凭据")
-                ev_row = (
-                    s.execute(
-                        text(
-                            "SELECT jsonb_agg(jsonb_build_object('table',doc_type,'batch',batch_id,"
-                            "'row',payload) ORDER BY batch_id,id) AS records FROM raw_documents "
-                            "WHERE tenant_id=:tenant AND payload->>'doc_no'=:ref HAVING COUNT(*)>0"
-                        ),
-                        {"tenant": tenant, "ref": ref},
-                    )
-                    .mappings()
-                    .first()
+        wants_html = _wants_html_response(request)
+        try:
+            if request.method == "GET" and _is_prefetch_or_preview_request(request):
+                raise HTTPException(
+                    status_code=403,
+                    detail="prefetch or link preview blocked without consuming link",
                 )
-                detail_out = dict(ev_row) if ev_row is not None else None
-            elif kind == "return":
-                ret_row = (
-                    s.execute(
-                        text(
-                            "SELECT r.return_id, r.doc_no, r.business_date,"
-                            "       c.name AS customer_name,"
-                            "       r.header_return_amount_cents, r.header_amount_source,"
-                            "       r.return_status,"
-                            "       (SELECT COUNT(*) FROM std_return_lines l"
-                            "        WHERE l.return_id = r.return_id) AS line_count,"
-                            "       (SELECT SUM(l.trade_qty * l.trade_unit_price_cents)"
-                            "        FROM std_return_lines l WHERE l.return_id = r.return_id)"
-                            "         AS lines_amount_cents"
-                            " FROM std_returns r"
-                            " JOIN std_customers c ON c.customer_id = r.customer_id"
-                            " WHERE r.doc_no = :ref"
-                        ),
-                        {"ref": ref},
-                    )
-                    .mappings()
-                    .first()
-                )
-                if ret_row is not None:
-                    r_cnt = int(ret_row["line_count"] or 0)
-                    r_lines_amt = ret_row["lines_amount_cents"]
-                    r_hdr_amt = ret_row["header_return_amount_cents"]
-                    r_hdr_src = ret_row["header_amount_source"]
-                    r_st = str(ret_row["return_status"] or "confirmed")
-                    if r_st != "confirmed":
-                        r_amt_cents = None
-                        r_amt_label = "退货金额待核"
-                        r_amt_src = str(r_hdr_src or "退货状态或归属待核")
-                        r_amt_status = "pending"
-                    elif r_cnt > 0 and r_lines_amt is not None:
-                        r_amt_cents = round_cents_decimal(Decimal(str(r_lines_amt)))
-                        r_amt_label = "已确认销退金额"
-                        r_amt_src = "退货商品明细行"
-                        r_amt_status = "from_lines"
-                    elif r_hdr_amt is not None:
-                        r_amt_cents = int(r_hdr_amt)
-                        r_amt_label = "已确认销退金额"
-                        r_amt_src = str(r_hdr_src or "退货单头已结款金额")
-                        r_amt_status = "header_only"
-                    else:
-                        r_amt_cents = None
-                        r_amt_label = "退货金额待核"
-                        r_amt_src = str(r_hdr_src or "退货单缺金额与明细行")
-                        r_amt_status = "pending"
-                    ret_lines_raw = (
+            if request.method == "POST":
+                require_same_origin(request, require_csrf_header=False)
+            ctx = resolve_viewer(request, demo, credentials, local_identity)
+            tenant, user, role = ctx.tenant_id, ctx.user_id, ctx.role
+            if not verify_detail_link(doc, exp, sig):
+                raise HTTPException(status_code=403, detail="link invalid or expired")
+            engine = app_engine()
+            # doc 形如 sales_order:S-217；按当前登录人 RLS 读取，越权即空
+            kind, _, ref = doc.partition(":")
+            if kind not in ("sales_order", "return", "evidence") or not ref:
+                raise HTTPException(status_code=400, detail="unsupported doc kind")
+            with rls_session(tenant, user, role, engine=engine) as s:
+                detail_out: dict[str, Any] | None = None
+                if kind == "evidence":
+                    if role == "sales":
+                        raise HTTPException(404, "该岗位不可读原始凭据")
+                    ev_row = (
                         s.execute(
                             text(
-                                "SELECT l.source_line_no, p.sku, p.name AS product_name,"
-                                "       l.trade_unit, l.trade_qty, l.trade_unit_price_cents,"
-                                "       l.is_free_gift"
-                                " FROM std_return_lines l"
-                                " JOIN std_products p ON p.product_id = l.product_id"
-                                " WHERE l.return_id = :rid"
-                                " ORDER BY l.line_id"
-                                " LIMIT 100"
+                                "SELECT jsonb_agg(jsonb_build_object("
+                                "'table',doc_type,'batch',batch_id,'row',payload) "
+                                "ORDER BY batch_id,id) AS records "
+                                "FROM raw_documents WHERE tenant_id=:tenant "
+                                "AND payload->>'doc_no'=:ref HAVING COUNT(*)>0"
                             ),
-                            {"rid": ret_row["return_id"]},
+                            {"tenant": tenant, "ref": ref},
                         )
                         .mappings()
-                        .all()
+                        .first()
                     )
-                    ret_lines_out = [
-                        {
-                            "line_no": str(rl["source_line_no"] or idx),
-                            "sku": str(rl["sku"]),
-                            "product_name": str(rl["product_name"] or rl["sku"]),
-                            "trade_unit": str(rl["trade_unit"] or ""),
-                            "trade_qty": float(Decimal(str(rl["trade_qty"] or 0))),
-                            "trade_unit_price_cents": int(rl["trade_unit_price_cents"] or 0),
-                            "line_amount_cents": round_cents_decimal(
-                                Decimal(str(rl["trade_qty"] or 0))
-                                * Decimal(str(rl["trade_unit_price_cents"] or 0))
-                            ),
-                            "is_free_gift": bool(rl["is_free_gift"]),
-                        }
-                        for idx, rl in enumerate(ret_lines_raw, 1)
-                    ]
-                    detail_out = {
-                        "doc_no": ret_row["doc_no"],
-                        "business_date": ret_row["business_date"],
-                        "customer_name": ret_row["customer_name"],
-                        "amount_cents": r_amt_cents,
-                        "amount_label": r_amt_label,
-                        "amount_source": r_amt_src,
-                        "amount_status": r_amt_status,
-                        "return_status": r_st,
-                        "line_count": r_cnt,
-                        "lines": ret_lines_out,
-                        "lines_truncated": r_cnt > len(ret_lines_out),
-                    }
-            else:
-                raw_row = (
-                    s.execute(
-                        text(
-                            "SELECT o.order_id, o.doc_no, o.business_date, c.name AS customer_name,"
-                            "       o.route_name,"
-                            "       o.header_order_amount_cents, o.header_amount_source,"
-                            "       o.order_status,"
-                            "       (SELECT COUNT(*) FROM std_sales_order_lines l"
-                            "        WHERE l.order_id = o.order_id) AS line_count,"
-                            "       (SELECT SUM(l.trade_qty * l.trade_unit_price_cents)"
-                            "        FROM std_sales_order_lines l WHERE l.order_id = o.order_id)"
-                            "         AS lines_amount_cents"
-                            " FROM std_sales_orders o"
-                            " JOIN std_customers c ON c.customer_id = o.billing_customer_id"
-                            " WHERE o.doc_no = :ref"
-                        ),
-                        {"ref": ref},
-                    )
-                    .mappings()
-                    .first()
-                )
-                if raw_row is not None:
-                    line_cnt = int(raw_row["line_count"] or 0)
-                    lines_amt = raw_row["lines_amount_cents"]
-                    hdr_amt = raw_row["header_order_amount_cents"]
-                    hdr_src = raw_row["header_amount_source"]
-                    o_status = str(raw_row["order_status"] or "confirmed")
-                    if o_status == "pending_confirmation":
-                        amt_cents = (
-                            int(hdr_amt)
-                            if hdr_amt is not None
-                            else (
-                                round_cents_decimal(Decimal(str(lines_amt)))
-                                if lines_amt is not None
-                                else None
-                            )
-                        )
-                        amt_label = (
-                            "待审批订货金额"
-                            if (hdr_src and "待审批" in str(hdr_src))
-                            else "待财务确认计划金额"
-                        )
-                        amt_source = str(hdr_src or "待确认单据（不计入退前销售）")
-                        amt_status = "pending_confirmation"
-                        net_status = "待财务确认/未审批，不计入正式退前销售与净销售"
-                    elif line_cnt > 0 and lines_amt is not None:
-                        amt_cents = round_cents_decimal(Decimal(str(lines_amt)))
-                        amt_label = "退前销售金额"
-                        amt_source = "商品明细行"
-                        amt_status = "from_lines"
-                        net_status = "以退前明细行及关联销退核算"
-                    elif hdr_amt is not None:
-                        amt_cents = int(hdr_amt)
-                        amt_label = "订货金额"
-                        amt_source = str(hdr_src or "订单单头快照（无商品明细行）")
-                        amt_status = "header_only"
-                        net_status = "净销售待核（缺商品明细行与退货凭据）"
-                    else:
-                        amt_cents = None
-                        amt_label = "金额待核"
-                        amt_source = str(hdr_src or "订单单头缺少金额且无商品明细行")
-                        amt_status = "pending"
-                        net_status = "净销售待核（缺金额与商品明细行）"
-                    amb_rows = []
-                    if role != "sales" and line_cnt == 0 and o_status == "pending_confirmation":
-                        amb_raw = s.execute(
-                            text(
-                                "SELECT payload FROM raw_documents"
-                                " WHERE tenant_id = :t"
-                                "   AND doc_type = 'zhoupu_ambiguous_sales_line'"
-                                "   AND payload->>'doc_no' = :dn"
-                                " ORDER BY id"
-                            ),
-                            {"t": tenant, "dn": ref},
-                        ).scalars().all()
-                        amb_rows = [dict(r) for r in amb_raw if r]
-                        if amb_rows:
-                            amt_status = "ambiguous_pending"
-                            amt_label = "待核金额（同单同品多行无行号/结算号）"
-                            net_status = (
-                                "同单同 SKU 多行缺少行号与结算单号，整组待核不计入已确认销售"
-                            )
-                    # 严守列级授权：仅查 smb_sales 允许列（绝对不查 unit_cost_cents）
-                    order_lines_raw = (
+                    detail_out = dict(ev_row) if ev_row is not None else None
+                elif kind == "return":
+                    ret_row = (
                         s.execute(
                             text(
-                                "SELECT l.source_line_no, p.sku, p.name AS product_name,"
-                                "       l.trade_unit, l.trade_qty, l.trade_unit_price_cents,"
-                                "       l.is_free_gift"
-                                " FROM std_sales_order_lines l"
-                                " JOIN std_products p ON p.product_id = l.product_id"
-                                " WHERE l.order_id = :oid"
-                                " ORDER BY l.line_id"
-                                " LIMIT 100"
+                                "SELECT r.return_id, r.doc_no, r.business_date,"
+                                "       c.name AS customer_name,"
+                                "       r.header_return_amount_cents, r.header_amount_source,"
+                                "       r.return_status,"
+                                "       (SELECT COUNT(*) FROM std_return_lines l"
+                                "        WHERE l.return_id = r.return_id) AS line_count,"
+                                "       (SELECT SUM(l.trade_qty * l.trade_unit_price_cents)"
+                                "        FROM std_return_lines l WHERE l.return_id = r.return_id)"
+                                "         AS lines_amount_cents"
+                                " FROM std_returns r"
+                                " JOIN std_customers c ON c.customer_id = r.customer_id"
+                                " WHERE r.doc_no = :ref"
+                            ),
+                            {"ref": ref},
+                        )
+                        .mappings()
+                        .first()
+                    )
+                    if ret_row is not None:
+                        r_cnt = int(ret_row["line_count"] or 0)
+                        r_lines_amt = ret_row["lines_amount_cents"]
+                        r_hdr_amt = ret_row["header_return_amount_cents"]
+                        r_hdr_src = ret_row["header_amount_source"]
+                        r_st = str(ret_row["return_status"] or "confirmed")
+                        if r_st != "confirmed":
+                            r_amt_cents = None
+                            r_amt_label = "退货金额待核"
+                            r_amt_src = str(r_hdr_src or "退货状态或归属待核")
+                            r_amt_status = "pending"
+                        elif r_cnt > 0 and r_lines_amt is not None:
+                            r_amt_cents = round_cents_decimal(Decimal(str(r_lines_amt)))
+                            r_amt_label = "已确认销退金额"
+                            r_amt_src = "退货商品明细行"
+                            r_amt_status = "from_lines"
+                        elif r_hdr_amt is not None:
+                            r_amt_cents = int(r_hdr_amt)
+                            r_amt_label = "已确认销退金额"
+                            r_amt_src = str(r_hdr_src or "退货单头已结款金额")
+                            r_amt_status = "header_only"
+                        else:
+                            r_amt_cents = None
+                            r_amt_label = "退货金额待核"
+                            r_amt_src = str(r_hdr_src or "退货单缺金额与明细行")
+                            r_amt_status = "pending"
+                        ret_lines_raw = (
+                            s.execute(
+                                text(
+                                    "SELECT l.source_line_no, p.sku, p.name AS product_name,"
+                                    "       l.trade_unit, l.trade_qty, l.trade_unit_price_cents,"
+                                    "       l.is_free_gift"
+                                    " FROM std_return_lines l"
+                                    " JOIN std_products p ON p.product_id = l.product_id"
+                                    " WHERE l.return_id = :rid"
+                                    " ORDER BY l.line_id"
+                                    " LIMIT 100"
+                                ),
+                                {"rid": ret_row["return_id"]},
+                            )
+                            .mappings()
+                            .all()
+                        )
+                        ret_lines_out = [
+                            {
+                                "line_no": str(rl["source_line_no"] or idx),
+                                "sku": str(rl["sku"]),
+                                "product_name": str(rl["product_name"] or rl["sku"]),
+                                "trade_unit": str(rl["trade_unit"] or ""),
+                                "trade_qty": float(Decimal(str(rl["trade_qty"] or 0))),
+                                "trade_unit_price_cents": int(rl["trade_unit_price_cents"] or 0),
+                                "line_amount_cents": round_cents_decimal(
+                                    Decimal(str(rl["trade_qty"] or 0))
+                                    * Decimal(str(rl["trade_unit_price_cents"] or 0))
+                                ),
+                                "is_free_gift": bool(rl["is_free_gift"]),
+                            }
+                            for idx, rl in enumerate(ret_lines_raw, 1)
+                        ]
+                        detail_out = {
+                            "doc_no": ret_row["doc_no"],
+                            "business_date": ret_row["business_date"],
+                            "customer_name": ret_row["customer_name"],
+                            "amount_cents": r_amt_cents,
+                            "amount_label": r_amt_label,
+                            "amount_source": r_amt_src,
+                            "amount_status": r_amt_status,
+                            "return_status": r_st,
+                            "line_count": r_cnt,
+                            "lines": ret_lines_out,
+                            "lines_truncated": r_cnt > len(ret_lines_out),
+                        }
+                else:
+                    raw_row = (
+                        s.execute(
+                            text(
+                                "SELECT o.order_id, o.doc_no, o.business_date,"
+                                "       c.name AS customer_name, o.route_name,"
+                                "       o.header_order_amount_cents, o.header_amount_source,"
+                                "       o.order_status,"
+                                "       (SELECT COUNT(*) FROM std_sales_order_lines l"
+                                "        WHERE l.order_id = o.order_id) AS line_count,"
+                                "       (SELECT SUM(l.trade_qty * l.trade_unit_price_cents)"
+                                "        FROM std_sales_order_lines l "
+                                "        WHERE l.order_id = o.order_id)"
+                                "         AS lines_amount_cents"
+                                " FROM std_sales_orders o"
+                                " JOIN std_customers c ON c.customer_id = o.billing_customer_id"
+                                " WHERE o.doc_no = :ref"
+                            ),
+                            {"ref": ref},
+                        )
+                        .mappings()
+                        .first()
+                    )
+                    if raw_row is not None:
+                        line_cnt = int(raw_row["line_count"] or 0)
+                        lines_amt = raw_row["lines_amount_cents"]
+                        hdr_amt = raw_row["header_order_amount_cents"]
+                        hdr_src = raw_row["header_amount_source"]
+                        o_status = str(raw_row["order_status"] or "confirmed")
+                        if o_status == "pending_confirmation":
+                            amt_cents = (
+                                int(hdr_amt)
+                                if hdr_amt is not None
+                                else (
+                                    round_cents_decimal(Decimal(str(lines_amt)))
+                                    if lines_amt is not None
+                                    else None
+                                )
+                            )
+                            amt_label = (
+                                "待审批订货金额"
+                                if (hdr_src and "待审批" in str(hdr_src))
+                                else "待财务确认计划金额"
+                            )
+                            amt_source = str(hdr_src or "待确认单据（不计入退前销售）")
+                            amt_status = "pending_confirmation"
+                            net_status = "待财务确认/未审批，不计入正式退前销售与净销售"
+                        elif line_cnt > 0 and lines_amt is not None:
+                            amt_cents = round_cents_decimal(Decimal(str(lines_amt)))
+                            amt_label = "退前销售金额"
+                            amt_source = "商品明细行"
+                            amt_status = "from_lines"
+                            net_status = "以退前明细行及关联销退核算"
+                        elif hdr_amt is not None:
+                            amt_cents = int(hdr_amt)
+                            amt_label = "订货金额"
+                            amt_source = str(hdr_src or "订单单头快照（无商品明细行）")
+                            amt_status = "header_only"
+                            net_status = "净销售待核（缺商品明细行与退货凭据）"
+                        else:
+                            amt_cents = None
+                            amt_label = "金额待核"
+                            amt_source = str(hdr_src or "订单单头缺少金额且无商品明细行")
+                            amt_status = "pending"
+                            net_status = "净销售待核（缺金额与商品明细行）"
+                        amb_rows = []
+                        if role != "sales" and line_cnt == 0 and o_status == "pending_confirmation":
+                            amb_raw = s.execute(
+                                text(
+                                    "SELECT payload FROM raw_documents"
+                                    " WHERE tenant_id = :t"
+                                    "   AND doc_type = 'zhoupu_ambiguous_sales_line'"
+                                    "   AND payload->>'doc_no' = :dn"
+                                    " ORDER BY id"
+                                ),
+                                {"t": tenant, "dn": ref},
+                            ).scalars().all()
+                            amb_rows = [dict(r) for r in amb_raw if r]
+                            if amb_rows:
+                                amt_status = "ambiguous_pending"
+                                amt_label = "待核金额（同单同品多行无行号/结算号）"
+                                net_status = (
+                                    "同单同 SKU 多行缺少行号与结算单号，整组待核不计入已确认销售"
+                                )
+                        # 严守列级授权：仅查 smb_sales 允许列（绝对不查 unit_cost_cents）
+                        order_lines_raw = (
+                            s.execute(
+                                text(
+                                    "SELECT l.source_line_no, p.sku, p.name AS product_name,"
+                                    "       l.trade_unit, l.trade_qty, l.trade_unit_price_cents,"
+                                    "       l.is_free_gift"
+                                    " FROM std_sales_order_lines l"
+                                    " JOIN std_products p ON p.product_id = l.product_id"
+                                    " WHERE l.order_id = :oid"
+                                    " ORDER BY l.line_id"
+                                    " LIMIT 100"
+                                ),
+                                {"oid": raw_row["order_id"]},
+                            )
+                            .mappings()
+                            .all()
+                        )
+                        order_lines_out = [
+                            {
+                                "line_no": str(ol["source_line_no"] or idx),
+                                "sku": str(ol["sku"]),
+                                "product_name": str(ol["product_name"] or ol["sku"]),
+                                "trade_unit": str(ol["trade_unit"] or ""),
+                                "trade_qty": float(Decimal(str(ol["trade_qty"] or 0))),
+                                "trade_unit_price_cents": int(ol["trade_unit_price_cents"] or 0),
+                                "line_amount_cents": round_cents_decimal(
+                                    Decimal(str(ol["trade_qty"] or 0))
+                                    * Decimal(str(ol["trade_unit_price_cents"] or 0))
+                                ),
+                                "is_free_gift": bool(ol["is_free_gift"]),
+                            }
+                            for idx, ol in enumerate(order_lines_raw, 1)
+                        ]
+                        linked_ret_dec = s.scalar(
+                            text(
+                                "SELECT COALESCE(SUM(rl.trade_qty * rl.trade_unit_price_cents), 0)"
+                                " FROM std_return_lines rl"
+                                " JOIN std_returns r ON r.return_id = rl.return_id"
+                                " WHERE r.return_status = 'confirmed'"
+                                "   AND (rl.source_order_id = :oid"
+                                "        OR rl.source_line_id IN ("
+                                "            SELECT l2.line_id FROM std_sales_order_lines l2"
+                                "            WHERE l2.order_id = :oid"
+                                "        ))"
                             ),
                             {"oid": raw_row["order_id"]},
                         )
-                        .mappings()
-                        .all()
-                    )
-                    order_lines_out = [
-                        {
-                            "line_no": str(ol["source_line_no"] or idx),
-                            "sku": str(ol["sku"]),
-                            "product_name": str(ol["product_name"] or ol["sku"]),
-                            "trade_unit": str(ol["trade_unit"] or ""),
-                            "trade_qty": float(Decimal(str(ol["trade_qty"] or 0))),
-                            "trade_unit_price_cents": int(ol["trade_unit_price_cents"] or 0),
-                            "line_amount_cents": round_cents_decimal(
-                                Decimal(str(ol["trade_qty"] or 0))
-                                * Decimal(str(ol["trade_unit_price_cents"] or 0))
-                            ),
-                            "is_free_gift": bool(ol["is_free_gift"]),
+                        linked_ret_cents = round_cents_decimal(Decimal(str(linked_ret_dec or 0)))
+                        net_amt_cents = (
+                            amt_cents - linked_ret_cents
+                            if (amt_cents is not None and amt_status == "from_lines")
+                            else None
+                        )
+                        detail_out = {
+                            "doc_no": raw_row["doc_no"],
+                            "business_date": raw_row["business_date"],
+                            "customer_name": raw_row["customer_name"],
+                            "route_name": raw_row["route_name"],
+                            "amount_cents": amt_cents,
+                            "amount_label": amt_label,
+                            "amount_source": amt_source,
+                            "amount_status": amt_status,
+                            "returns_cents": linked_ret_cents if linked_ret_cents > 0 else 0,
+                            "net_amount_cents": net_amt_cents,
+                            "order_status": o_status,
+                            "line_count": line_cnt,
+                            "lines": order_lines_out,
+                            "lines_truncated": line_cnt > len(order_lines_out),
+                            "net_sales_status": net_status,
                         }
-                        for idx, ol in enumerate(order_lines_raw, 1)
-                    ]
-                    linked_ret_dec = s.scalar(
-                        text(
-                            "SELECT COALESCE(SUM(rl.trade_qty * rl.trade_unit_price_cents), 0)"
-                            " FROM std_return_lines rl"
-                            " JOIN std_returns r ON r.return_id = rl.return_id"
-                            " WHERE r.return_status = 'confirmed'"
-                            "   AND (rl.source_order_id = :oid"
-                            "        OR rl.source_line_id IN ("
-                            "            SELECT l2.line_id FROM std_sales_order_lines l2"
-                            "            WHERE l2.order_id = :oid"
-                            "        ))"
-                        ),
-                        {"oid": raw_row["order_id"]},
-                    )
-                    linked_ret_cents = round_cents_decimal(Decimal(str(linked_ret_dec or 0)))
-                    net_amt_cents = (
-                        amt_cents - linked_ret_cents
-                        if (amt_cents is not None and amt_status == "from_lines")
-                        else None
-                    )
-                    detail_out = {
-                        "doc_no": raw_row["doc_no"],
-                        "business_date": raw_row["business_date"],
-                        "customer_name": raw_row["customer_name"],
-                        "route_name": raw_row["route_name"],
-                        "amount_cents": amt_cents,
-                        "amount_label": amt_label,
-                        "amount_source": amt_source,
-                        "amount_status": amt_status,
-                        "returns_cents": linked_ret_cents if linked_ret_cents > 0 else 0,
-                        "net_amount_cents": net_amt_cents,
-                        "order_status": o_status,
-                        "line_count": line_cnt,
-                        "lines": order_lines_out,
-                        "lines_truncated": line_cnt > len(order_lines_out),
-                        "net_sales_status": net_status,
-                    }
-                    if amb_rows:
-                        detail_out["ambiguous_rows"] = amb_rows
-            if detail_out is None:
-                raise HTTPException(status_code=404, detail="not found or not permitted")
-            if not dedup_check(s, tenant, "detail_link", sig):
-                raise HTTPException(status_code=410, detail="link already used")
-            log_event(s, tenant, "detail_link_open", actor=user, payload={"doc": doc})
-            return {
-                "doc": doc,
-                "detail": detail_out,
-                "source": "演示数据" if (tenant, user, role) == DEMO_IDENTITY else "企业数据",
-            }
+                        if amb_rows:
+                            detail_out["ambiguous_rows"] = amb_rows
+                if detail_out is None:
+                    raise HTTPException(status_code=404, detail="not found or not permitted")
+                if not dedup_check(s, tenant, "detail_link", sig):
+                    raise HTTPException(status_code=410, detail="link already used")
+                log_event(s, tenant, "detail_link_open", actor=user, payload={"doc": doc})
+        except HTTPException as exc:
+            if wants_html:
+                q_str = request.url.query
+                cur_url = f"{request.url.path}?{q_str}" if q_str else request.url.path
+                is_demo_req = demo == 1 and os.getenv("SMB_DEMO_MODE") == "1"
+                return _render_detail_error_html(
+                    exc.status_code,
+                    str(exc.detail or ""),
+                    show_login=(exc.status_code == 401),
+                    demo=is_demo_req,
+                    next_url=cur_url,
+                )
+            raise
+
+        is_demo_src = (tenant, user, role) == DEMO_IDENTITY
+        source_label = "演示数据" if is_demo_src else "企业数据"
+        if wants_html:
+            return HTMLResponse(
+                content=_render_detail_receipt_html(
+                    doc, detail_out, source_label, demo=is_demo_src
+                ),
+                headers={"Cache-Control": "no-store, private", "X-Robots-Tag": "noindex, nofollow"},
+            )
+        return {
+            "doc": doc,
+            "detail": detail_out,
+            "source": source_label,
+        }
 
     @app.get("/api/admin/scheduler/status")
     def api_admin_scheduler_status(

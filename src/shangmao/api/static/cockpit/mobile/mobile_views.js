@@ -1184,10 +1184,10 @@
     pcBtn.id = "m-switch-desktop";
     const pcHref =
       global.SMBAPI && typeof global.SMBAPI.buildSwitchUrl === "function"
-        ? global.SMBAPI.buildSwitchUrl("/cockpit")
+        ? global.SMBAPI.buildSwitchUrl("/cockpit?desktop=1")
         : global.SMBAPI
-          ? global.SMBAPI.withDemo("/cockpit")
-          : "/cockpit";
+          ? global.SMBAPI.withDemo("/cockpit?desktop=1")
+          : "/cockpit?desktop=1";
     pcBtn.setAttribute("href", pcHref);
     pcBtn.style.textDecoration = "none";
     pcBtn.style.marginTop = "10px";

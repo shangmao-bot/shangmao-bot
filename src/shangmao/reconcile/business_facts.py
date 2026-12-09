@@ -224,8 +224,11 @@ def net_shipped_base_qty(
     return shipped - verified_returned
 
 
-def count_differences(session: Session, sku: str) -> list[dict[str, Any]]:
+def count_differences(
+    session: Session, sku: str, *, period: tuple[str, str] | None = None
+) -> list[dict[str, Any]]:
     """每盘点仓品以最近期初为起点，仓内流入加、流出减。盘点日按日终。"""
+    ps, pe = period or ("", "")
     return [
         dict(row)
         for row in session.execute(
@@ -242,15 +245,21 @@ def count_differences(session: Session, sku: str) -> list[dict[str, Any]]:
                   SELECT MAX(o.business_date) FROM std_inventory_moves o WHERE o.sku=l.sku
                     AND o.to_warehouse=c.warehouse_name AND o.move_kind='opening'
                     AND o.business_date<=c.business_date) AND c.business_date
-        ) m ON TRUE WHERE (:sku='' OR l.sku=:sku)
+        ) m ON TRUE
+        WHERE (:sku='' OR l.sku=:sku)
+          AND (:ps='' OR c.business_date>=CAST(:ps AS date))
+          AND (:pe='' OR c.business_date<CAST(:pe AS date))
         ORDER BY c.business_date DESC,c.doc_no,l.sku
     """),
-            {"sku": sku},
+            {"sku": sku, "ps": ps, "pe": pe},
         ).mappings()
     ]
 
 
-def settlement_evidence(session: Session, doc: str) -> list[dict[str, Any]]:
+def settlement_evidence(
+    session: Session, doc: str, *, period: tuple[str, str] | None = None
+) -> list[dict[str, Any]]:
+    ps, pe = period or ("", "")
     return [
         dict(row)
         for row in session.execute(
@@ -278,8 +287,10 @@ def settlement_evidence(session: Session, doc: str) -> list[dict[str, Any]]:
                 ORDER BY b.receipt_doc_no) AS bank_docs
         FROM std_settlements s
         WHERE (:doc = '' OR s.doc_no = :doc)
+          AND (:ps = '' OR s.business_date >= CAST(:ps AS date))
+          AND (:pe = '' OR s.business_date < CAST(:pe AS date))
         ORDER BY s.business_date, s.doc_no
     """),
-            {"doc": doc},
+            {"doc": doc, "ps": ps, "pe": pe},
         ).mappings()
     ]

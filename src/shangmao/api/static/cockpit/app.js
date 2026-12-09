@@ -736,29 +736,56 @@
   }
 
   function syncFilterAvailability() {
+    const scopeUnsupported =
+      state.activeTab === "target-profit" || state.activeTab === "alerts";
     const whEl = $("flt-wh");
-    if (!whEl) return;
-    const allowWh = state.activeTab === "procurement" || state.activeTab === "fulfillment";
-    whEl.disabled = !allowWh;
-    if (!allowWh && (whEl.value || state.filters.warehouse)) {
-      whEl.value = "";
-      state.filters.warehouse = "";
+    const allowWh =
+      !scopeUnsupported &&
+      (state.activeTab === "procurement" ||
+        state.activeTab === "fulfillment" ||
+        String(state.activeTab || "").startsWith("m:"));
+    if (whEl) {
+      whEl.disabled = !allowWh;
+      if (!scopeUnsupported && !allowWh && (whEl.value || state.filters.warehouse)) {
+        whEl.value = "";
+        state.filters.warehouse = "";
+      }
+      whEl.title = scopeUnsupported
+        ? "当前视角按全公司口径核算，仓库筛选暂不适用"
+        : allowWh
+          ? ""
+          : "仓库筛选仅对库存与仓配视角生效";
     }
-    whEl.title = allowWh ? "" : "仓库筛选仅对库存与仓配视角生效";
+    ["flt-dim", "flt-node", "flt-dim-asof", "flt-cat", "flt-sku"].forEach((fid) => {
+      const el = $(fid);
+      if (!el) return;
+      el.disabled = scopeUnsupported;
+      el.title = scopeUnsupported
+        ? "当前视角按全公司/全品牌或全局预警口径核算，此高级筛选暂不适用"
+        : "";
+    });
   }
 
   function updateAdvancedFilterDot() {
     const dot = $("flt-active-dot");
     if (!dot) return;
     const f = state.filters;
-    const allowWh = state.activeTab === "procurement" || state.activeTab === "fulfillment";
+    const scopeUnsupported =
+      state.activeTab === "target-profit" || state.activeTab === "alerts";
+    const allowWh =
+      !scopeUnsupported &&
+      (state.activeTab === "procurement" ||
+        state.activeTab === "fulfillment" ||
+        String(state.activeTab || "").startsWith("m:"));
     let cnt = 0;
-    if (f.dim_key && f.dim_key !== "route") cnt += 1;
-    if (f.dim_node) cnt += 1;
-    if (f.dimension_as_of && f.dimension_as_of !== "event_date") cnt += 1;
-    if (allowWh && f.warehouse) cnt += 1;
-    if (f.category) cnt += 1;
-    if (f.sku) cnt += 1;
+    if (!scopeUnsupported) {
+      if (f.dim_key && f.dim_key !== "route") cnt += 1;
+      if (f.dim_node) cnt += 1;
+      if (f.dimension_as_of && f.dimension_as_of !== "event_date") cnt += 1;
+      if (allowWh && f.warehouse) cnt += 1;
+      if (f.category) cnt += 1;
+      if (f.sku) cnt += 1;
+    }
     if (cnt > 0) {
       dot.textContent = String(cnt);
       if (dot.classList) dot.classList.remove("hidden");
@@ -1648,9 +1675,16 @@
       const gp1V = Number(k.gross_profit_one_cents || 0);
       const retV = Number(k.returns_cents || 0);
       const netV = k.net_sales_cents != null ? Number(k.net_sales_cents) : null;
-      const costPct = ((costV / grossV) * 100).toFixed(1);
-      const gp1Pct = ((gp1V / grossV) * 100).toFixed(1);
-      sankeySo = `<b>营收拆解</b>：退前毛销 <b>${C.fmtWan(grossV)}</b> = 已核成本 <b>${C.fmtWan(costV)}</b>（${costPct}%）+ 毛利一 <b>${C.fmtWan(gp1V)}</b>（${gp1Pct}%）` + (retV > 0 && netV != null ? `；扣减销退 <b>${fmtMoneyText(retV)}</b> 后净销 <b>${C.fmtWan(netV)}</b>。` : "。");
+      const missRows = Number(k.missing_cost_rows || 0);
+      if (missRows > 0) {
+        sankeySo = `<b>营收拆解（部分进价待核）</b>：退前毛销 <b>${C.fmtWan(grossV)}</b>${retV > 0 && netV != null ? `（扣减销退 <b>${fmtMoneyText(retV)}</b> 后净销 <b>${C.fmtWan(netV)}</b>）` : ""}；已核部分成本 <b>${C.fmtWan(costV)}</b>，已核部分毛利 <b>${C.fmtWan(gp1V)}</b>，<b>另有 ${missRows} 条销售行缺进价未计入成本与毛利</b>。`;
+      } else {
+        const baseV = retV > 0 && netV != null && netV > 0 ? netV : grossV;
+        const baseLbl = retV > 0 && netV != null && netV > 0 ? "净销" : "退前毛销";
+        const costPct = ((costV / baseV) * 100).toFixed(1);
+        const gp1Pct = ((gp1V / baseV) * 100).toFixed(1);
+        sankeySo = `<b>营收拆解</b>：${retV > 0 && netV != null ? `退前毛销 <b>${C.fmtWan(grossV)}</b> 扣减销退 <b>${fmtMoneyText(retV)}</b> 后` : ""}${baseLbl} <b>${C.fmtWan(baseV)}</b>（已核成本 <b>${C.fmtWan(costV)}</b> 占 ${costPct}%，毛利一 <b>${C.fmtWan(gp1V)}</b> 占 ${gp1Pct}%）。`;
+      }
     }
 
     const stSum = d.stock_summary || {};
@@ -2497,9 +2531,21 @@
         ? pool.filter((a) => a.category === state.alertRadarCategory)
         : pool;
 
-    const impactSub = canSeeFinanceUi()
-      ? "按月毛利流失 / 压货损失 / 倒挂亏损汇总"
-      : "按门店掉单 / 效期滞留 / 动销异动汇总";
+    const breakdownParts = [];
+    if (sum.profit_loss_impact_cents != null) {
+      breakdownParts.push(`毛利蚀损 ${fmtMoneyText(sum.profit_loss_impact_cents)}`);
+    }
+    if (sum.inventory_value_impact_cents != null) {
+      breakdownParts.push(`压货货值 ${fmtMoneyText(sum.inventory_value_impact_cents)}`);
+    }
+    if (sum.sales_drop_impact_cents != null) {
+      breakdownParts.push(`掉单/异动差额 ${fmtMoneyText(sum.sales_drop_impact_cents)}`);
+    }
+    const impactSub = breakdownParts.length
+      ? `${breakdownParts.join(" · ")}${sum.impact_breakdown_note ? `（${sum.impact_breakdown_note}）` : ""}`
+      : canSeeFinanceUi()
+        ? "按毛利蚀损 / 压货货值 / 掉单差额汇总"
+        : "按门店掉单 / 效期滞留 / 动销异动汇总";
     const kpiHtml = `
       <div class="grid g4">
         ${kpiBox("待处置高价值预警", `${sum.active_count || 0}`, `其中高危红线 ${sum.critical_count || 0} 项`, (sum.critical_count || 0) > 0 ? "neg" : "", (sum.critical_count || 0) > 0 ? "r" : "o", { rawValHtml: `${esc(sum.active_count || 0)}<span class="unit">项</span>`, badgeText: `高危 ${sum.critical_count || 0}`, badgeCls: (sum.critical_count || 0) > 0 ? "p-r" : "p-g" })}
@@ -4614,7 +4660,7 @@
       }
     } catch (err) {
       if ($("hd-identity")) $("hd-identity").textContent = "未登录";
-      if (!API.isDemoMode) {
+      if (!API.isDemoQuery) {
         try {
           const stResp = await fetch("/api/auth/status", { credentials: "same-origin" });
           if (stResp.ok) {

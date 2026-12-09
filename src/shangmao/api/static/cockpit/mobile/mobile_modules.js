@@ -1098,7 +1098,9 @@
         pcTweak.appendChild(UI().makeIcon("blocks", 14));
         pcTweak.appendChild(UI().el("span", "", "去电脑版精调完整积木 ›"));
         const pcHref =
-          typeof API.buildSwitchUrl === "function" ? API.buildSwitchUrl("/cockpit") : API.withDemo("/cockpit");
+          typeof API.buildSwitchUrl === "function"
+            ? API.buildSwitchUrl("/cockpit?desktop=1")
+            : API.withDemo("/cockpit?desktop=1");
         pcTweak.setAttribute("href", pcHref);
         pcTweak.style.textDecoration = "none";
         pcTweak.addEventListener("click", () => {

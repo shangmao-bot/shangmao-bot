@@ -330,11 +330,46 @@ def _iter_jsonl_dicts(path: Path) -> Iterator[tuple[int, dict[str, Any]]]:
             yield lineno, obj
 
 
-def _parse_conv_factor(raw: Any) -> Decimal:
+_CONV_EQ_RE = re.compile(r"^\s*1\s*[^\d=×*xX/]+\s*[=×*xX]\s*(\d+(?:\.\d+)?)\s*[^\d\s]*\s*$")
+_CONV_SLASH_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*[^\d/]+/\s*[^\d/]+\s*$")
+
+
+def parse_conv_factor_checked(raw: Any) -> tuple[Decimal, bool]:
+    """解析换算系数，支持正小数与'1箱=12瓶'/'12瓶/箱'；0/负/乱码标 bad=True（ING-20）。"""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return Decimal(1), False
     dec, bad = parse_optional_decimal(raw)
-    if bad or dec is None or dec <= Decimal(0):
-        return Decimal(1)
-    return dec
+    if not bad and dec is not None:
+        if dec > Decimal(0):
+            return dec, False
+        return Decimal(1), True
+    s = str(raw).strip()
+    if "," in s:
+        parts = [p.strip() for p in s.split(",") if p.strip()]
+        if parts and all(_CONV_SLASH_RE.match(p) or _CONV_EQ_RE.match(p) for p in parts):
+            acc = Decimal(1)
+            for p in parts:
+                m_eq = _CONV_EQ_RE.match(p)
+                m_sl = _CONV_SLASH_RE.match(p)
+                val_s = m_eq.group(1) if m_eq else (m_sl.group(1) if m_sl else "0")
+                val_d = Decimal(val_s)
+                if val_d <= Decimal(0):
+                    return Decimal(1), True
+                acc *= val_d
+            return acc, False
+    for pat in (_CONV_EQ_RE, _CONV_SLASH_RE):
+        m = pat.match(s)
+        if m:
+            val_d = Decimal(m.group(1))
+            if val_d > Decimal(0):
+                return val_d, False
+            return Decimal(1), True
+    return Decimal(1), True
+
+
+def _parse_conv_factor(raw: Any) -> Decimal:
+    factor, _bad = parse_conv_factor_checked(raw)
+    return factor
 
 
 def _split_reps(raw: Any) -> list[str]:

@@ -72,7 +72,7 @@ logger = logging.getLogger("shangmao.cloud_advisor")
 ADVISOR_DELIVERY_TTL_SECONDS = 86_400
 ORPHAN_EPHEMERAL_KEY_MAX_AGE_SECONDS = 25 * 3600
 CONFIRM_TOKEN_TTL_SECONDS = 600
-CACHE_RENDER_SCHEMA_VER = "v1.7.3"
+CACHE_RENDER_SCHEMA_VER = "v1.7.4"
 _LEGACY_SCORE_DISC_RE = re.compile(
     r"(?:·\s*)?(?:本次实扣\s*\d+\s*积分(?:\s*·\s*剩余\s*\d+\s*积分)?|"
     r"0\s*(?:积分|扣分)|实扣\s*\d+\s*分)"

@@ -23,8 +23,9 @@ class TestNumberParsing:
         assert parse_cents("0.01") == 1
         assert parse_cents("99.995") == 10000  # 99.995 元 -> 9999.5 分，ROUND_HALF_UP -> 10000
 
-    def test_percent_becomes_ratio(self):
-        assert parse_qty("12.5%") == parse_qty("0.125")
+    def test_percent_rejected_in_qty(self):
+        with pytest.raises(ImportRejected):
+            parse_qty("12.5%")
 
     @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), "NaN", "Infinity"])
     def test_nan_inf_rejected(self, bad):

@@ -12,8 +12,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -22,6 +24,12 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from shangmao.ingest.date_utils import (
+    has_time_component,
+    normalize_date_str,
+    normalize_optional_date_str,
+    normalize_posted_at_str,
+)
 from shangmao.ingest.source_reader import Pack
 from shangmao.ingest.standard_package import REQUIRED_COLUMNS, StandardPackage, validate_package
 from shangmao.ontology.keys import customer_natural_key, doc_key
@@ -47,6 +55,32 @@ FACT_OPTIONAL = {
 }
 
 BACKFILL_WINDOW_DAYS = 30
+_ANALYZE_BATCH_THRESHOLD = 50
+_ANALYZE_STD_TABLES_SQL = (
+    "ANALYZE std_sales_orders, std_sales_order_lines, std_products, std_customers, "
+    "std_returns, std_return_lines, std_deliveries, std_delivery_lines, "
+    "std_inventory_snapshots, std_ar_snapshots, std_payments, std_fee_items"
+)
+logger = logging.getLogger(__name__)
+
+
+def _maybe_analyze_ingested_tables(session: Session, total_db_rows: int) -> None:
+    """大批量导入完成后由表所有者连接刷新 PG 统计信息，避免冷库计划误选全表嵌套循环。"""
+    if total_db_rows < _ANALYZE_BATCH_THRESHOLD:
+        return
+    try:
+        is_owner = session.execute(
+            text(
+                "SELECT tableowner = current_user FROM pg_tables"
+                " WHERE schemaname = 'public' AND tablename = 'std_sales_orders'"
+            )
+        ).scalar()
+        if not is_owner:
+            return
+        with session.begin_nested():
+            session.execute(text(_ANALYZE_STD_TABLES_SQL))
+    except Exception as exc:  # pragma: no cover - 统计更新失败不阻断导入主流程
+        logger.debug("跳过批量入库后 ANALYZE: %s", exc)
 
 
 class ImportRejected(ValueError):
@@ -54,6 +88,87 @@ class ImportRejected(ValueError):
 
 
 _NUM_CLEAN = re.compile(r"[,\s]")
+_SCI_CODE_RE = re.compile(r"^\d+(?:\.\d+)?[eE][+-]?\d+$")
+_BACKFILL_LINE_TABLES = frozenset(
+    {"sales_order_lines", "return_lines", "delivery_lines", "purchase_order_lines"}
+)
+_BOOL_TRUE_TOKENS = frozenset({"true", "1", "yes", "y", "t", "是"})
+_BOOL_FALSE_TOKENS = frozenset({"false", "0", "no", "n", "f", "否"})
+
+
+def _parse_bool(value: Any, field_name: str, *, default: bool = False) -> bool:
+    """严格解析中文/英文布尔标记，禁用 Python bool('否')==True 陷阱（ING-07）。"""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float, Decimal)):
+        if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
+            raise ImportRejected(f"{field_name} 出现 NaN/Infinity，整包拒收")
+        if value == 1:
+            return True
+        if value == 0:
+            return False
+        raise ImportRejected(f"{field_name} 非法布尔数值: {value!r}")
+    s = str(value).strip().lower()
+    if not s:
+        return default
+    if s in _BOOL_TRUE_TOKENS:
+        return True
+    if s in _BOOL_FALSE_TOKENS:
+        return False
+    raise ImportRejected(f"{field_name} 无法识别为布尔值: {value!r}")
+
+
+def _to_date_str(value: Any, field_name: str = "business_date") -> str:
+    try:
+        return normalize_date_str(value, field_name=field_name)
+    except ValueError as exc:
+        raise ImportRejected(str(exc)) from exc
+
+
+def _to_optional_date_str(value: Any, field_name: str = "date") -> str | None:
+    try:
+        return normalize_optional_date_str(value, field_name=field_name)
+    except ValueError as exc:
+        raise ImportRejected(str(exc)) from exc
+
+
+def _row_posted_at(row: Mapping[str, Any], bdate_norm: str) -> str:
+    raw_pa = row.get("posted_at")
+    if raw_pa in (None, ""):
+        raw_bd = row.get("business_date")
+        if raw_bd is not None and has_time_component(raw_bd):
+            raw_pa = raw_bd
+    try:
+        return normalize_posted_at_str(raw_pa, bdate_norm)
+    except ValueError as exc:
+        raise ImportRejected(str(exc)) from exc
+
+
+def _assert_line_qty_invariants(table_name: str, row: Mapping[str, Any]) -> None:
+    if table_name not in {"sales_order_lines", "return_lines", "purchase_order_lines"}:
+        return
+    tq = parse_qty(row["trade_qty"], "trade_qty")
+    bq = parse_qty(row["base_qty"], "base_qty")
+    if (tq > 0 and bq < 0) or (tq < 0 and bq > 0):
+        raise ImportRejected(
+            f"{table_name} 单据 {row.get('doc_no')} "
+            f"trade_qty({tq}) 与 base_qty({bq}) 正负号相反"
+        )
+    if tq != 0 and bq == 0:
+        tu = str(row.get("trade_unit") or "").strip()
+        is_amt_only_unit = tu == "项" or tu.startswith(("整行(", "结算("))
+        if table_name == "return_lines" and (
+            str(row.get("refund_kind") or "") == "amount_only" or is_amt_only_unit
+        ):
+            return
+        if table_name == "sales_order_lines" and is_amt_only_unit and abs(tq) == Decimal("1"):
+            return
+        raise ImportRejected(
+            f"{table_name} 单据 {row.get('doc_no')} trade_qty={tq} 非零但 base_qty=0，"
+            "禁止零成本虚增毛利"
+        )
 
 
 def _to_decimal(value: Any, field_name: str, *, allow_percent: bool = True) -> Decimal:
@@ -81,7 +196,7 @@ def parse_cents(value: Any, field_name: str = "amount") -> int:
 
 
 def parse_qty(value: Any, field_name: str = "qty") -> Decimal:
-    return _to_decimal(value, field_name, allow_percent=True)
+    return _to_decimal(value, field_name, allow_percent=False)
 
 
 CORE_RECONCILED_TABLES: tuple[str, ...] = (
@@ -409,6 +524,54 @@ def _detect_backfill_diffs(
     cutoff = datetime.now(timezone.utc) - timedelta(days=BACKFILL_WINDOW_DAYS)
     latest_by_key: dict[str, dict[str, Any]] = {}
     chunk_size = 2000
+    if table in _BACKFILL_LINE_TABLES and key_field == "doc_no":
+        norm_rows = _assign_ordinal_if_missing(rows)
+        stmt = text(
+            "SELECT DISTINCT ON"
+            "  (payload->>'doc_no', COALESCE(NULLIF(payload->>'line_no', ''), '1'))"
+            "  payload->>'doc_no' AS dn,"
+            "       COALESCE(NULLIF(payload->>'line_no', ''), '1') AS ln,"
+            "       payload"
+            " FROM raw_documents"
+            " WHERE tenant_id = :t AND doc_type = :dt AND ingested_at >= :c"
+            "   AND (payload->>'doc_no') IS NOT NULL"
+            "   AND (payload->>'doc_no') = ANY(:keys)"
+            " ORDER BY (payload->>'doc_no'),"
+            "          COALESCE(NULLIF(payload->>'line_no', ''), '1'), id DESC"
+        )
+        latest_by_line: dict[tuple[str, str], dict[str, Any]] = {}
+        for start in range(0, len(incoming_keys), chunk_size):
+            chunk = incoming_keys[start : start + chunk_size]
+            existing_rows = session.execute(
+                stmt, {"t": tenant, "dt": table, "c": cutoff, "keys": chunk}
+            ).all()
+            for dn_val, ln_val, payload in existing_rows:
+                if dn_val is not None and isinstance(payload, dict):
+                    latest_by_line[(str(dn_val), str(ln_val or "1"))] = payload
+        if not latest_by_line:
+            return diffs
+        for row in norm_rows:
+            dn = str(row.get("doc_no", ""))
+            ln = str(row.get("line_no") or "1")
+            if not dn:
+                continue
+            existing = latest_by_line.get((dn, ln))
+            if existing is not None:
+                changed = [
+                    k
+                    for k, v in row.items()
+                    if k != "line_key_kind"
+                    and not (
+                        k == "line_no"
+                        and row.get("line_key_kind") == "file_ordinal"
+                        and "line_no" not in existing
+                    )
+                    and str(existing.get(k)) != str(v)
+                ]
+                if changed:
+                    diffs.append(f"{table}/{dn}#{ln} 回补字段变化: {changed}")
+        return diffs
+
     # 针对 doc_no / name 两个白名单主键使用字面量表达式，确保命中 0014 表达式复合索引
     if key_field == "doc_no":
         stmt = text(
@@ -485,7 +648,32 @@ def precheck_package(pkg: StandardPackage) -> None:
             sample = ", ".join(dups_dn[:5])
             raise ImportRejected(f"{hdr_tbl} 存在同批重复单据头: {sample}，整包拒收")
 
-    # 预解析全部数字：任何一行不可信即整包拒收（先验后写）
+    # 预解析数字、数量同号、布尔、日期及科学计数编码：任何一行不可信即整包拒收（先验后写）
+    for tbl_name, rows_list in pkg.tables.items():
+        for row in rows_list:
+            for dkey in ("business_date", "snapshot_date", "valid_from"):
+                if row.get(dkey) not in (None, ""):
+                    _to_date_str(row[dkey], f"{tbl_name}.{dkey}")
+            for odkey in ("expiry_date", "batch_expiry_date", "valid_to"):
+                if row.get(odkey) not in (None, ""):
+                    _to_optional_date_str(row[odkey], f"{tbl_name}.{odkey}")
+            if row.get("posted_at") not in (None, ""):
+                bd_ref = (
+                    _to_date_str(row["business_date"], f"{tbl_name}.business_date")
+                    if row.get("business_date") not in (None, "")
+                    else "2000-01-01"
+                )
+                _row_posted_at(row, bd_ref)
+            for bkey in ("is_reversal", "is_free_gift", "has_cooler", "has_freezer", "is_sellable"):
+                if bkey in row and row[bkey] is not None:
+                    _parse_bool(row[bkey], f"{tbl_name}.{bkey}")
+            for ckey in ("sku", "external_code", "barcode"):
+                raw_code = row.get(ckey)
+                if raw_code not in (None, "") and _SCI_CODE_RE.match(str(raw_code).strip()):
+                    raise ImportRejected(
+                        f"{tbl_name}.{ckey} 禁止科学计数法编码（请先设为文本格式）: {raw_code!r}"
+                    )
+
     for row in pkg.tables.get("sales_orders", []):
         if row.get("header_order_amount") not in (None, ""):
             parse_cents(row["header_order_amount"], "header_order_amount")
@@ -494,14 +682,12 @@ def precheck_package(pkg: StandardPackage) -> None:
             parse_cents(row["header_return_amount"], "header_return_amount")
     for row in pkg.tables.get("sales_order_lines", []):
         parse_cents(row["trade_unit_price"], "trade_unit_price")
-        parse_qty(row["trade_qty"], "trade_qty")
-        parse_qty(row["base_qty"], "base_qty")
+        _assert_line_qty_invariants("sales_order_lines", row)
         if row.get("ordered_base_qty") not in (None, ""):
             parse_qty(row["ordered_base_qty"], "ordered_base_qty")
     for row in pkg.tables.get("return_lines", []):
         parse_cents(row["trade_unit_price"], "trade_unit_price")
-        parse_qty(row["trade_qty"], "trade_qty")
-        parse_qty(row["base_qty"], "base_qty")
+        _assert_line_qty_invariants("return_lines", row)
         if row.get("received_base_qty") not in (None, ""):
             parse_qty(row["received_base_qty"], "received_base_qty")
     for row in pkg.tables.get("payments", []):
@@ -510,8 +696,7 @@ def precheck_package(pkg: StandardPackage) -> None:
         parse_qty(row["base_qty"], "base_qty")
     for row in pkg.tables.get("purchase_order_lines", []):
         parse_cents(row["trade_unit_price"], "trade_unit_price")
-        parse_qty(row["trade_qty"], "trade_qty")
-        parse_qty(row["base_qty"], "base_qty")
+        _assert_line_qty_invariants("purchase_order_lines", row)
     for row in pkg.tables.get("inventory_snapshots", []):
         parse_qty(row["on_hand"], "on_hand")
         if row.get("allocated") not in (None, ""):
@@ -626,6 +811,7 @@ def import_package(
     *,
     quarantine_unresolved: bool = False,
     fallback_catalog: dict[str, dict[str, Pack]] | None = None,
+    allow_confirmed_update: bool = False,
 ) -> ImportSummary:
     """导入一个标准包。数字不可信 -> ImportRejected；归属待核可走挂起区。
 
@@ -686,12 +872,17 @@ def import_package(
         ).scalar()
         for table, rows in pkg.tables.items():
             key_field = "doc_no" if "doc_no" in (rows[0] if rows else {}) else "name"
+            raw_rows_to_store = (
+                _assign_ordinal_if_missing(rows)
+                if table in _BACKFILL_LINE_TABLES
+                else rows
+            )
             if has_prior_raw and rows and key_field in rows[0]:
                 summary.backfill_diffs.extend(
                     _detect_backfill_diffs(session, pkg.tenant_id, table, rows, key_field)
                 )
             _raw_insert_many(
-                session, pkg.tenant_id, batch_id, [(table, row) for row in rows]
+                session, pkg.tenant_id, batch_id, [(table, row) for row in raw_rows_to_store]
             )
             summary.raw_rows_per_table[table] = len(rows)
 
@@ -702,7 +893,7 @@ def import_package(
         if not effective_coverage and "returns" in pkg.tables:
             cov_dates = sorted(
                 {
-                    str(r["business_date"])[:10]
+                    _to_date_str(r["business_date"])
                     for tbl_k in ("sales_orders", "returns")
                     for r in pkg.tables.get(tbl_k, [])
                     if r.get("business_date")
@@ -729,7 +920,7 @@ def import_package(
                     "t": pkg.tenant_id,
                     "b": batch_id,
                     "d": str(cov["domain"]),
-                    "bd": str(cov["business_date"])[:10],
+                    "bd": _to_date_str(cov["business_date"], "coverage.business_date"),
                     "st": str(cov["status"]),
                     "rsn": str(cov.get("reason") or ""),
                 },
@@ -742,6 +933,7 @@ def import_package(
             summary,
             quarantine_unresolved=quarantine_unresolved,
             fallback_catalog=fallback_catalog,
+            allow_confirmed_update=allow_confirmed_update,
         )
 
         # 按 batch_id 对标准表实测 COUNT(*)，彻底废弃 raw - pending 倒推
@@ -758,6 +950,8 @@ def import_package(
         summary.pending_quarantined_rows = sum(pending_by_table.values())
         summary.pending_quarantine_reasons = pending_reasons
         summary.pending_quarantined_rows_per_table = pending_by_table
+
+    _maybe_analyze_ingested_tables(session, sum(summary.db_rows_per_table.values()))
     return summary
 
 
@@ -889,7 +1083,7 @@ def _upsert_customer_record(
     source_system: str,
     r: dict[str, Any],
     batch_seen_ext_codes: set[str] | None = None,
-) -> None:
+) -> bool:
     ext = (str(r.get("external_code") or "")).strip()
     name = str(r["name"]).strip()
     explicit_kq = str(r.get("key_quality") or "").strip()
@@ -935,39 +1129,83 @@ def _upsert_customer_record(
                             ),
                             {"al": old_aliases, "cid": cid},
                         )
-                else:
-                    if old_name not in old_aliases:
-                        old_aliases.append(old_name)
-                    session.execute(
-                        text(
-                            "UPDATE std_customers"
-                            " SET name = :n, aliases = :al, key_quality = 'external_code'"
-                            " WHERE customer_id = :cid"
-                        ),
-                        {"n": name, "al": old_aliases, "cid": cid},
-                    )
-            return
-    session.execute(
+                        return True
+                    return False
+                if old_name not in old_aliases:
+                    old_aliases.append(old_name)
+                session.execute(
+                    text(
+                        "UPDATE std_customers"
+                        " SET name = :n, aliases = :al, key_quality = 'external_code'"
+                        " WHERE customer_id = :cid"
+                    ),
+                    {"n": name, "al": old_aliases, "cid": cid},
+                )
+                return True
+            return False
+
+    insert_name = name
+    if ext and key_quality == "external_code":
+        name_conflict = session.execute(
+            text("SELECT external_code FROM std_customers WHERE tenant_id = :t AND name = :n"),
+            {"t": tenant, "n": name},
+        ).first()
+        if name_conflict is not None and str(name_conflict[0] or "").strip() != ext:
+            cand_name = f"{name}（{ext}）"
+            if (
+                session.execute(
+                    text("SELECT 1 FROM std_customers WHERE tenant_id = :t AND name = :n LIMIT 1"),
+                    {"t": tenant, "n": cand_name},
+                ).first()
+                is None
+            ):
+                insert_name = cand_name
+
+    hc = (
+        _parse_bool(r["has_cooler"], "customers.has_cooler")
+        if r.get("has_cooler") is not None
+        else None
+    )
+    hf = (
+        _parse_bool(r["has_freezer"], "customers.has_freezer")
+        if r.get("has_freezer") is not None
+        else None
+    )
+    inserted_cid = session.execute(
         text(
             "INSERT INTO std_customers"
             " (tenant_id, source_system, external_code, name, customer_role, aliases,"
             "  has_cooler, has_freezer, payment_term_days, key_quality)"
             " VALUES (:t, :src, :ec, :n, :r, :al, :hc, :hf, :pt, :kq)"
             " ON CONFLICT (tenant_id, name) DO NOTHING"
+            " RETURNING customer_id"
         ),
         {
             "t": tenant,
             "src": source_system,
             "ec": ext or None,
-            "n": name,
+            "n": insert_name,
             "r": r["customer_role"],
             "al": list(r.get("aliases") or []),
-            "hc": r.get("has_cooler"),
-            "hf": r.get("has_freezer"),
+            "hc": hc,
+            "hf": hf,
             "pt": r.get("payment_term_days"),
             "kq": key_quality,
         },
-    )
+    ).scalar()
+    return inserted_cid is not None
+
+
+def _assert_period_not_frozen(session: Session, tenant: str, period: str, doc_no: str) -> None:
+    frozen = session.execute(
+        text(
+            "SELECT 1 FROM metric_frozen_snapshots"
+            " WHERE tenant_id = :t AND period = :p LIMIT 1"
+        ),
+        {"t": tenant, "p": period},
+    ).scalar()
+    if frozen is not None:
+        raise ImportRejected(f"期间 {period} 已结账冻结，禁止重导改写单据 {doc_no}")
 
 
 def _upsert_sales_order_header(
@@ -978,7 +1216,9 @@ def _upsert_sales_order_header(
     r: dict[str, Any],
     billing_customer_id: int,
     delivery_store_id: int | None,
-) -> tuple[int, bool]:
+    *,
+    allow_confirmed_update: bool = False,
+) -> tuple[int, bool, bool, bool]:
     hdr_amt = (
         parse_cents(r["header_order_amount"], "header_order_amount")
         if r.get("header_order_amount") not in (None, "")
@@ -986,6 +1226,10 @@ def _upsert_sales_order_header(
     )
     hdr_src = str(r["header_amount_source"]) if r.get("header_amount_source") else None
     order_status = str(r.get("order_status") or "confirmed")
+    bd_str = _to_date_str(r["business_date"], "sales_orders.business_date")
+    has_explicit_pa = r.get("posted_at") not in (None, "") or has_time_component(r["business_date"])
+    pa_str = _row_posted_at(r, bd_str)
+    is_rev = _parse_bool(r.get("is_reversal"), "sales_orders.is_reversal", default=False)
     oid = session.execute(
         text(
             "INSERT INTO std_sales_orders"
@@ -1001,12 +1245,12 @@ def _upsert_sales_order_header(
             "t": tenant,
             "src": source_system,
             "dn": r["doc_no"],
-            "bd": r["business_date"],
-            "pa": r.get("posted_at") or f"{r['business_date']}T18:00:00+08:00",
+            "bd": bd_str,
+            "pa": pa_str,
             "bc": billing_customer_id,
             "route": r.get("route_name"),
             "ds": delivery_store_id,
-            "rev": bool(r.get("is_reversal", False)),
+            "rev": is_rev,
             "b": batch_id,
             "hoa": hdr_amt,
             "hasrc": hdr_src,
@@ -1014,10 +1258,10 @@ def _upsert_sales_order_header(
         },
     ).scalar()
     if oid is not None:
-        return int(oid), False
+        return int(oid), False, True, False
     existing_row = session.execute(
         text(
-            "SELECT order_id, header_order_amount_cents, order_status"
+            "SELECT order_id, header_order_amount_cents, order_status, business_date"
             " FROM std_sales_orders WHERE tenant_id = :t AND doc_no = :d"
         ),
         {"t": tenant, "d": r["doc_no"]},
@@ -1025,7 +1269,32 @@ def _upsert_sales_order_header(
     if existing_row is None:
         raise RuntimeError(f"订单回查失败: {r['doc_no']}")
     existing_oid = int(existing_row[0])
-    if existing_row[1] is None and hdr_amt is not None:
+    old_status = str(existing_row[2])
+    was_unconfirmed = old_status in ("pending_confirmation", "header_only")
+    upgraded = old_status == "pending_confirmation" and order_status == "confirmed"
+    need_hdr_amt = existing_row[1] is None and hdr_amt is not None
+    if upgraded:
+        _assert_period_not_frozen(session, tenant, str(existing_row[3])[:7], str(r["doc_no"]))
+        session.execute(
+            text(
+                "UPDATE std_sales_orders"
+                " SET order_status = 'confirmed',"
+                "     header_order_amount_cents = COALESCE(:hoa, header_order_amount_cents),"
+                "     header_amount_source = COALESCE(header_amount_source, :hasrc),"
+                "     posted_at = CASE WHEN :has_pa THEN CAST(:pa AS timestamptz)"
+                "                      ELSE posted_at END,"
+                "     corrected_at = now()"
+                " WHERE order_id = :oid"
+            ),
+            {
+                "hoa": hdr_amt,
+                "hasrc": hdr_src,
+                "has_pa": has_explicit_pa,
+                "pa": pa_str,
+                "oid": existing_oid,
+            },
+        )
+    elif need_hdr_amt:
         session.execute(
             text(
                 "UPDATE std_sales_orders"
@@ -1036,7 +1305,46 @@ def _upsert_sales_order_header(
             ),
             {"hoa": hdr_amt, "hasrc": hdr_src, "oid": existing_oid},
         )
-    return existing_oid, True
+    elif allow_confirmed_update and hdr_amt is not None and int(existing_row[1]) != hdr_amt:
+        _assert_period_not_frozen(session, tenant, str(existing_row[3])[:7], str(r["doc_no"]))
+        session.execute(
+            text(
+                "UPDATE std_sales_orders"
+                " SET header_order_amount_cents = :hoa,"
+                "     header_amount_source = COALESCE(:hasrc, header_amount_source),"
+                "     corrected_at = now()"
+                " WHERE order_id = :oid"
+            ),
+            {"hoa": hdr_amt, "hasrc": hdr_src, "oid": existing_oid},
+        )
+    return existing_oid, True, bool(was_unconfirmed or allow_confirmed_update), upgraded
+
+
+def _pack_subcent_price(
+    trade_unit: str,
+    trade_qty: Decimal,
+    raw_price: Any,
+    *,
+    field_name: str = "trade_unit_price",
+) -> tuple[str, Decimal, int]:
+    """厘级单价守恒打包：当 qty × round_cents(price) != round_cents(qty × price) 时，
+    按结算总金额折为单笔数量 ±1 与精确分额，保持 base_qty 不失真（ING-12）。"""
+    price_dec = _to_decimal(raw_price, field_name, allow_percent=False)
+    rounded_unit_cents = parse_cents(raw_price, field_name)
+    if trade_qty == Decimal(0):
+        return trade_unit, trade_qty, rounded_unit_cents
+    exact_cents = int(
+        (trade_qty * price_dec * Decimal(100)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    )
+    naive_cents = int(
+        (trade_qty * Decimal(rounded_unit_cents)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    )
+    if exact_cents != naive_cents:
+        eff_unit = trade_unit if trade_unit.startswith("结算(") else f"结算({trade_unit})"
+        eff_qty = Decimal("1") if trade_qty > Decimal(0) else Decimal("-1")
+        eff_tp = exact_cents if trade_qty > Decimal(0) else -exact_cents
+        return eff_unit, eff_qty, eff_tp
+    return trade_unit, trade_qty, rounded_unit_cents
 
 
 _SALES_LINE_INSERT_STMT = text(
@@ -1057,22 +1365,28 @@ def _sales_order_line_params(
         if r.get("ordered_base_qty") not in (None, "")
         else None
     )
+    raw_tq = parse_qty(r["trade_qty"], "trade_qty")
+    eff_tu, eff_tq, eff_tp = _pack_subcent_price(
+        str(r["trade_unit"]), raw_tq, r["trade_unit_price"]
+    )
     return {
         "t": tenant,
         "o": order_id,
         "p": product_id,
-        "tu": r["trade_unit"],
-        "tq": parse_qty(r["trade_qty"], "trade_qty"),
-        "tp": parse_cents(r["trade_unit_price"], "trade_unit_price"),
+        "tu": eff_tu,
+        "tq": eff_tq,
+        "tp": eff_tp,
         "bu": r["base_unit"],
         "bq": parse_qty(r["base_qty"], "base_qty"),
         "obq": ord_qty,
         "cost": (
             parse_cents(r["unit_cost"], "unit_cost") if r.get("unit_cost") is not None else None
         ),
-        "gift": bool(r.get("is_free_gift", False)),
+        "gift": _parse_bool(r.get("is_free_gift"), "sales_order_lines.is_free_gift", default=False),
         "gp": r.get("gift_promo_id"),
-        "exp": r.get("batch_expiry_date") or None,
+        "exp": _to_optional_date_str(
+            r.get("batch_expiry_date"), "sales_order_lines.batch_expiry_date"
+        ),
         "sln": r.get("line_no"),
         "lkk": r.get("line_key_kind") or "explicit",
     }
@@ -1119,6 +1433,9 @@ def _upsert_return_header(
     )
     hdr_src = str(r["header_amount_source"]) if r.get("header_amount_source") else None
     ret_status = str(r.get("return_status") or "confirmed")
+    bd_str = _to_date_str(r["business_date"], "returns.business_date")
+    pa_str = _row_posted_at(r, bd_str)
+    is_rev = _parse_bool(r.get("is_reversal"), "returns.is_reversal", default=False)
     rid = session.execute(
         text(
             "INSERT INTO std_returns"
@@ -1134,11 +1451,11 @@ def _upsert_return_header(
             "t": tenant,
             "src": source_system,
             "dn": r["doc_no"],
-            "bd": r["business_date"],
-            "pa": r.get("posted_at") or f"{r['business_date']}T18:00:00+08:00",
+            "bd": bd_str,
+            "pa": pa_str,
             "c": customer_id,
             "b": batch_id,
-            "rev": bool(r.get("is_reversal", False)),
+            "rev": is_rev,
             "hra": hdr_amt,
             "hasrc": hdr_src,
             "rst": ret_status,
@@ -1148,7 +1465,7 @@ def _upsert_return_header(
         return int(rid), False
     existing_row = session.execute(
         text(
-            "SELECT return_id, header_return_amount_cents, return_status"
+            "SELECT return_id, header_return_amount_cents, return_status, business_date"
             " FROM std_returns WHERE tenant_id = :t AND doc_no = :d"
         ),
         {"t": tenant, "d": r["doc_no"]},
@@ -1156,9 +1473,10 @@ def _upsert_return_header(
     if existing_row is None:
         raise RuntimeError(f"退货单回查失败: {r['doc_no']}")
     existing_rid = int(existing_row[0])
-    if (existing_row[1] is None and hdr_amt is not None) or (
-        str(existing_row[2]) == "pending" and ret_status == "confirmed"
-    ):
+    upgraded_return = str(existing_row[2]) == "pending" and ret_status == "confirmed"
+    if upgraded_return:
+        _assert_period_not_frozen(session, tenant, str(existing_row[3])[:7], str(r["doc_no"]))
+    if (existing_row[1] is None and hdr_amt is not None) or upgraded_return:
         session.execute(
             text(
                 "UPDATE std_returns"
@@ -1232,6 +1550,10 @@ def _insert_return_line(
         if r.get("received_base_qty") not in (None, "")
         else None
     )
+    raw_rtq = parse_qty(r["trade_qty"], "trade_qty")
+    eff_rtu, eff_rtq, eff_rtp = _pack_subcent_price(
+        str(r["trade_unit"]), raw_rtq, r["trade_unit_price"]
+    )
     session.execute(
         text(
             "INSERT INTO std_return_lines"
@@ -1244,15 +1566,15 @@ def _insert_return_line(
             "t": tenant,
             "rid": return_id,
             "p": product_id,
-            "tu": r["trade_unit"],
-            "tq": parse_qty(r["trade_qty"], "trade_qty"),
-            "tp": parse_cents(r["trade_unit_price"], "trade_unit_price"),
+            "tu": eff_rtu,
+            "tq": eff_rtq,
+            "tp": eff_rtp,
             "bu": r["base_unit"],
             "bq": parse_qty(r["base_qty"], "base_qty"),
             "rbq": recv_qty,
             "so": source_order_id,
             "sl": source_line_id,
-            "gift": bool(gift),
+            "gift": _parse_bool(gift, "return_lines.is_free_gift", default=False),
             "sln": r.get("line_no"),
             "lkk": r.get("line_key_kind") or "explicit",
         },
@@ -1279,6 +1601,9 @@ def _upsert_delivery_header(
             text("SELECT order_id FROM std_sales_orders WHERE tenant_id = :t AND doc_no = :dn"),
             {"t": tenant, "dn": str(r["sales_order_doc"])},
         ).scalar()
+    bd_str = _to_date_str(r["business_date"], "deliveries.business_date")
+    pa_str = _row_posted_at(r, bd_str)
+    is_rev = _parse_bool(r.get("is_reversal"), "deliveries.is_reversal", default=False)
     did = session.execute(
         text(
             "INSERT INTO std_deliveries"
@@ -1292,12 +1617,12 @@ def _upsert_delivery_header(
             "t": tenant,
             "src": source_system,
             "dn": r["doc_no"],
-            "bd": r["business_date"],
-            "pa": r.get("posted_at") or f"{r['business_date']}T18:00:00+08:00",
+            "bd": bd_str,
+            "pa": pa_str,
             "so": so_id,
             "w": warehouse_id,
             "b": batch_id,
-            "rev": bool(r.get("is_reversal", False)),
+            "rev": is_rev,
         },
     ).scalar()
     if did is not None:
@@ -1392,8 +1717,10 @@ def _line_amount_cents(r: dict[str, Any]) -> int | None:
     if r.get("trade_qty") is None or r.get("trade_unit_price") is None:
         return None
     qty = parse_qty(r["trade_qty"], "trade_qty")
-    price = parse_cents(r["trade_unit_price"], "trade_unit_price")
-    return int((qty * price).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    _tu, eff_qty, eff_tp = _pack_subcent_price(
+        str(r.get("trade_unit") or "项"), qty, r["trade_unit_price"]
+    )
+    return int((eff_qty * Decimal(eff_tp)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
 def _assign_ordinal_if_missing(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1500,6 +1827,7 @@ def _map_to_std(
     *,
     quarantine_unresolved: bool = False,
     fallback_catalog: dict[str, dict[str, Pack]] | None = None,
+    allow_confirmed_update: bool = False,
 ) -> None:
     """标准包 -> std_* 映射。"""
     t = pkg.tenant_id
@@ -1523,21 +1851,38 @@ def _map_to_std(
 
     batch_seen_ext_codes: set[str] = set()
     for r in pkg.tables.get("customers", []):
-        _upsert_customer_record(session, t, src, r, batch_seen_ext_codes)
-    if "customers" in pkg.tables and summary is not None:
-        summary.rows_per_table["customers"] = len(pkg.tables["customers"])
+        cust_changed = _upsert_customer_record(session, t, src, r, batch_seen_ext_codes)
+        _record_non_reconciled("customers", cust_changed)
 
     for r in pkg.tables.get("products", []):
-        was_inserted_p = session.execute(
+        p_touched = session.execute(
             text(
                 "INSERT INTO std_products"
                 " (tenant_id, sku, name, base_category, channel_scope, attr_tags, unit_cost_cents)"
                 " VALUES (:t, :sku, :n, :bc, :cs, :tags, :cost)"
                 " ON CONFLICT (tenant_id, sku) DO UPDATE"
-                " SET unit_cost_cents = EXCLUDED.unit_cost_cents"
-                " WHERE EXCLUDED.unit_cost_cents IS NOT NULL"
-                "   AND std_products.unit_cost_cents IS DISTINCT FROM EXCLUDED.unit_cost_cents"
-                " RETURNING (xmax = 0) AS inserted"
+                " SET name = CASE WHEN EXCLUDED.name <> '' AND EXCLUDED.name <> std_products.sku"
+                "                 THEN EXCLUDED.name ELSE std_products.name END,"
+                "     base_category = CASE"
+                "         WHEN EXCLUDED.base_category NOT IN"
+                "              ('', '未分类', '日配饮品', '日配商品', '日配食品')"
+                "              THEN EXCLUDED.base_category"
+                "         WHEN std_products.base_category IN ('', '未分类')"
+                "              AND EXCLUDED.base_category <> ''"
+                "              THEN EXCLUDED.base_category"
+                "         ELSE std_products.base_category END,"
+                "     unit_cost_cents = COALESCE(EXCLUDED.unit_cost_cents,"
+                "                                std_products.unit_cost_cents)"
+                " WHERE (EXCLUDED.unit_cost_cents IS NOT NULL AND"
+                "        std_products.unit_cost_cents IS DISTINCT FROM EXCLUDED.unit_cost_cents)"
+                "    OR (EXCLUDED.name <> '' AND EXCLUDED.name <> std_products.sku"
+                "        AND std_products.name IS DISTINCT FROM EXCLUDED.name)"
+                "    OR ((EXCLUDED.base_category NOT IN"
+                "         ('', '未分类', '日配饮品', '日配商品', '日配食品')"
+                "         OR (std_products.base_category IN ('', '未分类')"
+                "             AND EXCLUDED.base_category <> ''))"
+                "        AND std_products.base_category IS DISTINCT FROM EXCLUDED.base_category)"
+                " RETURNING product_id"
             ),
             {
                 "t": t,
@@ -1553,10 +1898,14 @@ def _map_to_std(
                 ),
             },
         ).scalar()
-        _record_non_reconciled("products", bool(was_inserted_p))
+        _record_non_reconciled("products", p_touched is not None)
     for r in pkg.tables.get("warehouses", []):
         wt = str(r["warehouse_type"])
-        is_sell = False if wt in ("damaged", "virtual") else bool(r.get("is_sellable", True))
+        is_sell = (
+            False
+            if wt in ("damaged", "virtual")
+            else _parse_bool(r.get("is_sellable"), "warehouses.is_sellable", default=True)
+        )
         res_w = session.execute(
             text(
                 "INSERT INTO std_warehouses"
@@ -1630,8 +1979,8 @@ def _map_to_std(
                 "c": cid,
                 "pl": pl_id,
                 "rep": rep_uid,
-                "vf": str(r["valid_from"])[:10],
-                "vt": str(r["valid_to"])[:10] if r.get("valid_to") else None,
+                "vf": _to_date_str(r["valid_from"], "assignments.valid_from"),
+                "vt": _to_optional_date_str(r.get("valid_to"), "assignments.valid_to"),
                 "asrc": assign_src,
                 "bid": batch_id if assign_src == "erp_master" else None,
             },
@@ -1640,7 +1989,7 @@ def _map_to_std(
 
     order_ids: dict[str, int] = {}
     order_dates: dict[str, str] = {}
-    skipped_docs: set[str] = set()
+    existing_order_policy: dict[str, bool] = {}
     quarantined_orders: set[str] = set()
     repaired_orders: dict[str, dict[str, Any]] = {}
     incoming_order_line_docs = {
@@ -1683,7 +2032,16 @@ def _map_to_std(
             )
         if bc is None:
             raise ImportRejected(f"订单 {dn} 缺少有效客户 ID")
-        oid, skipped = _upsert_sales_order_header(session, t, src, batch_id, r, bc, ds)
+        oid, existed, mutable_lines, upgraded = _upsert_sales_order_header(
+            session,
+            t,
+            src,
+            batch_id,
+            r,
+            bc,
+            ds,
+            allow_confirmed_update=allow_confirmed_update,
+        )
         salesman_ref = str(r.get("salesman_ref") or r.get("salesman_name") or "").strip()
         creator_ref = str(r.get("creator_ref") or r.get("creator_name") or "").strip()
         if salesman_ref or creator_ref:
@@ -1715,10 +2073,13 @@ def _map_to_std(
             )
         if summary is not None:
             summary.posted_at_total += 1
-            if not r.get("posted_at"):
+            if not r.get("posted_at") and not has_time_component(r["business_date"]):
                 summary.posted_at_defaulted += 1
-        if skipped:
-            _record_skip("sales_orders")
+        if existed:
+            if not upgraded:
+                _record_skip("sales_orders")
+            elif summary is not None:
+                summary.backfill_diffs.append(f"std_sales_orders/{dn} 状态转正: confirmed")
             prior_bid = _check_existing_empty_header(
                 session,
                 t,
@@ -1731,11 +2092,15 @@ def _map_to_std(
             if prior_bid is not None:
                 repaired_orders[dn] = {"header_id": oid, "prior_batch_id": prior_bid, "lines": []}
             else:
-                skipped_docs.add(dn)
+                existing_order_policy[dn] = mutable_lines
         order_ids[dn] = oid
-        order_dates[dn] = str(r["business_date"])[:10]
+        order_dates[dn] = _to_date_str(r["business_date"], "sales_orders.business_date")
 
     pending_sol_batch: list[dict[str, Any]] = []
+    existing_sol_cache: dict[int, Sequence[Any]] = {}
+    consumed_sol_ids: set[int] = set()
+    updated_existing_oids: set[int] = set()
+    reimport_audit_events: list[dict[str, Any]] = []
     for idx, r in enumerate(_assign_ordinal_if_missing(pkg.tables.get("sales_order_lines", []))):
         dn = str(r["doc_no"])
         if dn in quarantined_orders:
@@ -1759,7 +2124,7 @@ def _map_to_std(
         if oid_opt is None:
             hdr = session.execute(
                 text(
-                    "SELECT order_id, business_date FROM std_sales_orders"
+                    "SELECT order_id, business_date, order_status FROM std_sales_orders"
                     " WHERE tenant_id = :t AND doc_no = :dn"
                 ),
                 {"t": t, "dn": dn},
@@ -1767,88 +2132,23 @@ def _map_to_std(
             if hdr is None:
                 raise ImportRejected(f"销售行引用了未导入的订单: {dn}")
             oid_opt, bdate = int(hdr[0]), str(hdr[1])[:10]
+            line_cnt_existing = int(
+                session.scalar(
+                    text(
+                        "SELECT COUNT(*) FROM std_sales_order_lines"
+                        " WHERE tenant_id = :t AND order_id = :o"
+                    ),
+                    {"t": t, "o": oid_opt},
+                )
+                or 0
+            )
+            if line_cnt_existing > 0:
+                existing_order_policy[dn] = (
+                    str(hdr[2]) in ("pending_confirmation", "header_only")
+                    or allow_confirmed_update
+                )
         if bdate is None:
             raise ImportRejected(f"销售行订单 {dn} 缺少业务日期")
-
-        if dn in skipped_docs:
-            _record_skip("sales_order_lines")
-            if r.get("ordered_base_qty") not in (None, ""):
-                obq_val = parse_qty(r["ordered_base_qty"], "ordered_base_qty")
-                target_sku = str(r["sku"])
-                if quarantine_unresolved or fallback_catalog is not None:
-                    pack_res = resolve_line_sku_and_pack(
-                        session,
-                        t,
-                        source_system=src,
-                        source_sku=str(r.get("source_sku") or r["sku"]),
-                        trade_unit=str(r.get("trade_unit") or ""),
-                        base_unit=str(r.get("base_unit") or ""),
-                        trade_qty=parse_qty(r["trade_qty"], "trade_qty"),
-                        base_qty=parse_qty(r["base_qty"], "base_qty"),
-                        business_date=bdate,
-                        fallback_catalog=fallback_catalog,
-                    )
-                    if pack_res.resolved and pack_res.canonical_sku is not None:
-                        target_sku = pack_res.canonical_sku
-                pid_opt = _product_id(session, t, target_sku, prod_cache, allow_missing=True)
-                if pid_opt is not None:
-                    matched = session.execute(
-                        text(
-                            "SELECT line_id, ordered_base_qty FROM std_sales_order_lines"
-                            " WHERE tenant_id = :t AND order_id = :o AND product_id = :p"
-                            "   AND (CAST(:sln AS text) IS NULL"
-                            "        OR source_line_no = CAST(:sln AS text))"
-                            " LIMIT 2"
-                        ),
-                        {"t": t, "o": oid_opt, "p": pid_opt, "sln": r.get("line_no")},
-                    ).all()
-                    if len(matched) != 1:
-                        matched = session.execute(
-                            text(
-                                "SELECT line_id, ordered_base_qty FROM std_sales_order_lines"
-                                " WHERE tenant_id = :t AND order_id = :o AND product_id = :p"
-                                "   AND trade_qty = :tq AND base_qty = :bq"
-                                " LIMIT 2"
-                            ),
-                            {
-                                "t": t,
-                                "o": oid_opt,
-                                "p": pid_opt,
-                                "tq": parse_qty(r["trade_qty"], "trade_qty"),
-                                "bq": parse_qty(r["base_qty"], "base_qty"),
-                            },
-                        ).all()
-                    if len(matched) == 1 and matched[0][1] is None:
-                        lid_hit = int(matched[0][0])
-                        session.execute(
-                            text(
-                                "UPDATE std_sales_order_lines"
-                                " SET ordered_base_qty = :obq"
-                                " WHERE line_id = :lid AND ordered_base_qty IS NULL"
-                            ),
-                            {"obq": obq_val, "lid": lid_hit},
-                        )
-                        repaired_orders.setdefault(
-                            dn,
-                            {
-                                "header_id": oid_opt,
-                                "prior_batch_id": session.scalar(
-                                    text(
-                                        "SELECT batch_id FROM std_sales_orders WHERE order_id = :o"
-                                    ),
-                                    {"o": oid_opt},
-                                )
-                                or 0,
-                                "lines": [],
-                            },
-                        )["lines"].append(
-                            {
-                                "line_no": r.get("line_no"),
-                                "sku": target_sku,
-                                "ordered_base_qty": str(obq_val),
-                            }
-                        )
-            continue
 
         if quarantine_unresolved or fallback_catalog is not None:
             pack_res = resolve_line_sku_and_pack(
@@ -1864,6 +2164,9 @@ def _map_to_std(
                 fallback_catalog=fallback_catalog,
             )
             if not pack_res.resolved or pack_res.canonical_sku is None:
+                if dn in existing_order_policy:
+                    _record_skip("sales_order_lines")
+                    continue
                 if quarantine_unresolved:
                     _quarantine_row(
                         session,
@@ -1889,6 +2192,9 @@ def _map_to_std(
             session, t, resolved_sku, prod_cache, allow_missing=quarantine_unresolved
         )
         if pid is None:
+            if dn in existing_order_policy:
+                _record_skip("sales_order_lines")
+                continue
             _quarantine_row(
                 session,
                 tenant_id=t,
@@ -1904,7 +2210,147 @@ def _map_to_std(
                 summary=summary,
             )
             continue
-        pending_sol_batch.append(_sales_order_line_params(t, oid_opt, pid, r))
+
+        new_p = _sales_order_line_params(t, oid_opt, pid, r)
+        if dn in existing_order_policy:
+            mutable_lines = existing_order_policy[dn]
+            if oid_opt not in existing_sol_cache:
+                existing_sol_cache[oid_opt] = session.execute(
+                    text(
+                        "SELECT line_id, product_id, trade_unit, trade_qty,"
+                        "       trade_unit_price_cents, base_unit, base_qty,"
+                        "       ordered_base_qty, unit_cost_cents, is_free_gift,"
+                        "       batch_expiry_date, source_line_no"
+                        " FROM std_sales_order_lines"
+                        " WHERE tenant_id = :t AND order_id = :o ORDER BY line_id ASC"
+                    ),
+                    {"t": t, "o": oid_opt},
+                ).all()
+            unconsumed = [
+                erow for erow in existing_sol_cache[oid_opt] if int(erow[0]) not in consumed_sol_ids
+            ]
+            lno_str = str(new_p["sln"] or "").strip()
+            lkind_str = str(new_p["lkk"] or "explicit")
+            matched_row = None
+            if lno_str and lkind_str != "file_ordinal":
+                matched_row = next(
+                    (er for er in unconsumed if str(er[11] or "").strip() == lno_str),
+                    None,
+                )
+            if matched_row is None:
+                same_sku_unit = [
+                    er
+                    for er in unconsumed
+                    if int(er[1]) == pid
+                    and str(er[2]) == new_p["tu"]
+                    and str(er[5]) == new_p["bu"]
+                ]
+                if same_sku_unit:
+                    exact_hit = next(
+                        (
+                            er
+                            for er in same_sku_unit
+                            if Decimal(str(er[3])) == new_p["tq"]
+                            and int(er[4]) == int(new_p["tp"])
+                            and Decimal(str(er[6])) == new_p["bq"]
+                        ),
+                        None,
+                    )
+                    matched_row = exact_hit or same_sku_unit[0]
+                else:
+                    same_sku = [er for er in unconsumed if int(er[1]) == pid]
+                    if len(same_sku) == 1:
+                        matched_row = same_sku[0]
+            if matched_row is None:
+                if mutable_lines:
+                    _assert_period_not_frozen(session, t, bdate[:7], dn)
+                    pending_sol_batch.append(new_p)
+                    updated_existing_oids.add(oid_opt)
+                    reimport_audit_events.append(
+                        {
+                            "doc_no": dn,
+                            "action": "append_line",
+                            "line_no": lno_str or None,
+                            "sku": resolved_sku,
+                        }
+                    )
+                else:
+                    _record_skip("sales_order_lines")
+                continue
+
+            lid_hit = int(matched_row[0])
+            consumed_sol_ids.add(lid_hit)
+            db_exp = matched_row[10].isoformat() if matched_row[10] is not None else None
+            db_cost = int(matched_row[8]) if matched_row[8] is not None else None
+            same_core = (
+                int(matched_row[1]) == pid
+                and str(matched_row[2]) == new_p["tu"]
+                and Decimal(str(matched_row[3])) == new_p["tq"]
+                and int(matched_row[4]) == int(new_p["tp"])
+                and str(matched_row[5]) == new_p["bu"]
+                and Decimal(str(matched_row[6])) == new_p["bq"]
+                and db_cost == new_p["cost"]
+                and bool(matched_row[9]) == bool(new_p["gift"])
+                and db_exp == new_p["exp"]
+            )
+            if same_core:
+                _record_skip("sales_order_lines")
+                if matched_row[7] is None and new_p["obq"] is not None:
+                    session.execute(
+                        text(
+                            "UPDATE std_sales_order_lines"
+                            " SET ordered_base_qty = :obq"
+                            " WHERE line_id = :lid AND ordered_base_qty IS NULL"
+                        ),
+                        {"obq": new_p["obq"], "lid": lid_hit},
+                    )
+                    repaired_orders.setdefault(
+                        dn,
+                        {
+                            "header_id": oid_opt,
+                            "prior_batch_id": session.scalar(
+                                text("SELECT batch_id FROM std_sales_orders WHERE order_id = :o"),
+                                {"o": oid_opt},
+                            )
+                            or 0,
+                            "lines": [],
+                        },
+                    )["lines"].append(
+                        {
+                            "line_no": r.get("line_no"),
+                            "sku": resolved_sku,
+                            "ordered_base_qty": str(new_p["obq"]),
+                        }
+                    )
+            elif mutable_lines:
+                _assert_period_not_frozen(session, t, bdate[:7], dn)
+                session.execute(
+                    text(
+                        "UPDATE std_sales_order_lines"
+                        " SET product_id = :p, trade_unit = :tu, trade_qty = :tq,"
+                        "     trade_unit_price_cents = :tp, base_unit = :bu, base_qty = :bq,"
+                        "     ordered_base_qty = COALESCE(:obq, ordered_base_qty),"
+                        "     unit_cost_cents = :cost, is_free_gift = :gift,"
+                        "     batch_expiry_date = CAST(:exp AS date)"
+                        " WHERE line_id = :lid AND tenant_id = :t"
+                    ),
+                    {**new_p, "lid": lid_hit},
+                )
+                updated_existing_oids.add(oid_opt)
+                reimport_audit_events.append(
+                    {
+                        "doc_no": dn,
+                        "action": "update_line",
+                        "line_id": lid_hit,
+                        "line_no": lno_str or None,
+                        "sku": resolved_sku,
+                    }
+                )
+            else:
+                _record_skip("sales_order_lines")
+            continue
+
+        pending_sol_batch.append(new_p)
         if len(pending_sol_batch) >= _BULK_CHUNK_SIZE:
             session.execute(_SALES_LINE_INSERT_STMT, pending_sol_batch)
             pending_sol_batch.clear()
@@ -1915,6 +2361,22 @@ def _map_to_std(
     if pending_sol_batch:
         session.execute(_SALES_LINE_INSERT_STMT, pending_sol_batch)
         pending_sol_batch.clear()
+    for upd_oid in sorted(updated_existing_oids):
+        session.execute(
+            text(
+                "UPDATE std_sales_orders SET corrected_at = now()"
+                " WHERE tenant_id = :t AND order_id = :o"
+            ),
+            {"t": t, "o": upd_oid},
+        )
+    if reimport_audit_events:
+        _raw_insert(
+            session,
+            t,
+            batch_id,
+            "order_reimport_update",
+            {"correction_batch_id": batch_id, "events": reimport_audit_events},
+        )
     _record_header_repair(
         session,
         t,
@@ -1975,7 +2437,7 @@ def _map_to_std(
             else:
                 skipped_returns.add(dn)
         return_ids[dn] = rid
-        return_dates[dn] = str(r["business_date"])[:10]
+        return_dates[dn] = _to_date_str(r["business_date"], "returns.business_date")
 
     for dn, rid, bd in session.execute(
         text("SELECT doc_no, return_id, business_date FROM std_returns WHERE tenant_id = :t"),
@@ -2103,6 +2565,8 @@ def _map_to_std(
         cid = _customer_id(session, t, r["customer_name"], cust_cache)
         if cid is None:
             raise ImportRejected(f"收款单 {r['doc_no']} 缺少有效客户 ID")
+        p_bd = _to_date_str(r["business_date"], "payments.business_date")
+        p_pa = _row_posted_at(r, p_bd)
         pay_id = session.execute(
             text(
                 "INSERT INTO std_payments"
@@ -2116,8 +2580,8 @@ def _map_to_std(
                 "t": t,
                 "src": src,
                 "dn": r["doc_no"],
-                "bd": r["business_date"],
-                "pa": r.get("posted_at") or f"{r['business_date']}T18:00:00+08:00",
+                "bd": p_bd,
+                "pa": p_pa,
                 "c": cid,
                 "amt": parse_cents(r["amount"], "amount"),
                 "b": batch_id,
@@ -2201,7 +2665,7 @@ def _map_to_std(
             else:
                 skipped_deliveries.add(dn)
         delivery_ids[dn] = did
-        delivery_dates[dn] = str(r["business_date"])[:10]
+        delivery_dates[dn] = _to_date_str(r["business_date"], "deliveries.business_date")
 
     for idx, r in enumerate(_assign_ordinal_if_missing(pkg.tables.get("delivery_lines", []))):
         dn = str(r["doc_no"])
@@ -2328,7 +2792,7 @@ def _map_to_std(
             ),
             {
                 "t": t,
-                "sd": r["snapshot_date"],
+                "sd": _to_date_str(r["snapshot_date"], "inventory_snapshots.snapshot_date"),
                 "w": _warehouse_id(r["warehouse_name"]),
                 "p": pid,
                 "oh": parse_qty(r["on_hand"], "on_hand"),
@@ -2336,7 +2800,9 @@ def _map_to_std(
                 if r.get("allocated") not in (None, "")
                 else Decimal(0),
                 "av": av_val,
-                "exp": r.get("expiry_date") or None,
+                "exp": _to_optional_date_str(
+                    r.get("expiry_date"), "inventory_snapshots.expiry_date"
+                ),
             },
         ).scalar()
         if not was_inserted:
@@ -2356,7 +2822,7 @@ def _map_to_std(
             ),
             {
                 "t": t,
-                "sd": r["snapshot_date"],
+                "sd": _to_date_str(r["snapshot_date"], "ar_snapshots.snapshot_date"),
                 "c": cid,
                 "bal": parse_cents(r["balance"], "balance"),
             },
@@ -2379,6 +2845,7 @@ def _map_to_std(
         )
         if po_status not in ("confirmed", "draft", "pending", "cancelled"):
             raise ImportRejected(f"采购单 {r.get('doc_no')} 非法 po_status: {raw_po_status!r}")
+        po_bd = _to_date_str(r["business_date"], "purchase_orders.business_date")
         po_id = session.scalar(
             text(
                 f"INSERT INTO {PURCHASE_TABLES['purchase_orders']} "
@@ -2390,11 +2857,14 @@ def _map_to_std(
             ),
             {
                 **r,
+                "business_date": po_bd,
                 "t": t,
                 "src": src,
                 "b": batch_id,
-                "posted": r.get("posted_at") or r["business_date"],
-                "rev": r.get("is_reversal", False),
+                "posted": _row_posted_at(r, po_bd),
+                "rev": _parse_bool(
+                    r.get("is_reversal"), "purchase_orders.is_reversal", default=False
+                ),
                 "po_status": po_status,
             },
         )
@@ -2440,6 +2910,10 @@ def _map_to_std(
         pid = _product_id(session, t, r["sku"], prod_cache)
         if pid is None:
             raise ImportRejected(f"采购行引用了不存在的商品: {r['sku']}")
+        raw_ptq = parse_qty(r["trade_qty"], "trade_qty")
+        eff_ptu, eff_ptq, eff_ptp = _pack_subcent_price(
+            str(r["trade_unit"]), raw_ptq, r["trade_unit_price"]
+        )
         session.execute(
             text(
                 f"INSERT INTO {PURCHASE_TABLES['purchase_order_lines']} "
@@ -2452,7 +2926,9 @@ def _map_to_std(
                 "t": t,
                 "po": purchases[dn],
                 "p": pid,
-                "price": parse_cents(r["trade_unit_price"]),
+                "trade_unit": eff_ptu,
+                "trade_qty": eff_ptq,
+                "price": eff_ptp,
                 "sln": r.get("line_no"),
                 "lkk": r.get("line_key_kind") or "explicit",
             },
@@ -2487,11 +2963,23 @@ def _map_to_std(
                 ).scalar_one_or_none()
                 if prior is not None and prior != fields["amount_cents"]:
                     raise ImportRejected(f"同笔返利 {fields['benefit_ref']} 金额有差异，需要核对")
+            if "business_date" in fields and fields["business_date"] not in (None, ""):
+                fields["business_date"] = _to_date_str(
+                    fields["business_date"], f"{key}.business_date"
+                )
+            if "snapshot_date" in fields and fields["snapshot_date"] not in (None, ""):
+                fields["snapshot_date"] = _to_date_str(
+                    fields["snapshot_date"], f"{key}.snapshot_date"
+                )
             fields.update(
                 tenant_id=t,
                 source_system=src,
                 batch_id=batch_id,
-                posted_at=r.get("posted_at"),
+                posted_at=(
+                    _row_posted_at(r, fields["business_date"])
+                    if r.get("posted_at") not in (None, "") and "business_date" in fields
+                    else r.get("posted_at")
+                ),
             )
             columns = ", ".join(fields)
             binds = ", ".join(f":{k}" for k in fields)

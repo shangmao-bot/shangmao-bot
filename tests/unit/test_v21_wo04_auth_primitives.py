@@ -59,10 +59,11 @@ def test_login_rate_limiter_dual_dimension_and_proxy_ip(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("SMB_LOGIN_MAX_FAILURES", "5")
+    monkeypatch.setenv("SMB_LOGIN_MAX_IP_FAILURES", "5")
     monkeypatch.setenv("SMB_LOGIN_LOCKOUT_SECONDS", "900")
     rl = LoginRateLimiter()
 
-    # 同一 IP 连续 5 次针对不同账号失败 -> 触发 IP 锁定
+    # 同一 IP 连续 5 次针对不同账号失败 -> 触发显式 IP 锁定
     for idx in range(5):
         dec = rl.check(client_ip="192.168.1.50", username=f"u{idx}", now=100.0, check_db=False)
         assert dec.allowed
@@ -70,6 +71,18 @@ def test_login_rate_limiter_dual_dimension_and_proxy_ip(
 
     dec_ip = rl.check(client_ip="192.168.1.50", username="fresh", now=120.0, check_db=False)
     assert not dec_ip.allowed and dec_ip.retry_after_seconds > 0
+
+    # 默认 IP 阈值与账号阈值解耦：单账号 5 次失败只锁该账号，不误伤同 NAT 同事
+    monkeypatch.delenv("SMB_LOGIN_MAX_IP_FAILURES", raising=False)
+    rl_nat = LoginRateLimiter()
+    for idx in range(5):
+        rl_nat.record_failure(client_ip="192.168.1.60", username="sales1", now=100.0 + idx)
+    locked_sales = rl_nat.check(
+        client_ip="192.168.1.60", username="sales1", now=110.0, check_db=False
+    )
+    assert not locked_sales.allowed
+    ok_boss = rl_nat.check(client_ip="192.168.1.60", username="boss", now=110.0, check_db=False)
+    assert ok_boss.allowed
 
     # 不同 IP 针对同一账号失败 5 次 -> 触发账号锁定
     for idx in range(5):

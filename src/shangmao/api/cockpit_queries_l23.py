@@ -34,8 +34,16 @@ from shangmao.api.cockpit_queries import (
     table_has_rows,
 )
 from shangmao.api.cockpit_schemas import AvailabilityBlock, TabEnvelope
-from shangmao.ontology.concepts import _same_session_disclosure, stock_health_alerts
-from shangmao.ontology.primitives import customer_dim_join_sql, run_primitive
+from shangmao.ontology.concepts import (
+    _same_session_disclosure,
+    dead_lot_applies_as_of,
+    stock_health_alerts,
+)
+from shangmao.ontology.primitives import (
+    _dim_target_type,
+    customer_dim_join_sql,
+    run_primitive,
+)
 from shangmao.reconcile.business_facts import (
     count_differences,
     return_receipt_summary,
@@ -43,15 +51,16 @@ from shangmao.reconcile.business_facts import (
 )
 from shangmao.reconcile.metrics import (
     ar_balance_cents,
-    inventory_value_cents,
     return_coverage_for_period,
 )
 
 
 def _settlement_rows_with_links(
-    session: Session, viewer: ViewerContext
+    session: Session, viewer: ViewerContext, filters: CockpitFilters
 ) -> list[dict[str, Any]]:
-    records = settlement_evidence(session, "")
+    records = settlement_evidence(
+        session, "", period=(filters.period_start, filters.period_end)
+    )
     out: list[dict[str, Any]] = []
     for r in records:
         doc_no = str(r["doc_no"])
@@ -522,7 +531,9 @@ def query_finance(
         payment_total_cents = int(pay_row or 0)
         allocated_total_cents = int(alloc_row or 0)
 
-    settlements = _settlement_rows_with_links(session, viewer) if has_settle else []
+    settlements = (
+        _settlement_rows_with_links(session, viewer, filters) if has_settle else []
+    )
     missing_blocks = []
     if orders_without_lines:
         missing_blocks.append("std_sales_order_lines")
@@ -646,9 +657,10 @@ def query_procurement(
             for it in sh.items
             if (not filters.warehouse or it["warehouse_name"] == filters.warehouse)
             and (not filters.sku or it["sku"] == filters.sku)
+            and (not filters.category or it.get("base_category") == filters.category)
         ]
-        # P0-9: 仓库/商品筛选生效时，顶部 KPI 计数严格与下方明细表同口径重算
-        if filters.warehouse or filters.sku:
+        # P0-9: 仓库/商品/品类筛选生效时，顶部 KPI 计数严格与下方明细表同口径重算
+        if filters.warehouse or filters.sku or filters.category:
             stock_summary = {
                 "stockout_risk": sum(
                     1 for x in filtered_items if x.get("stock_status") == "stockout_risk"
@@ -705,8 +717,8 @@ def query_procurement(
                     {"t": viewer.tenant_id},
                 ).all()
             }
-            if filters.warehouse or filters.sku:
-                iv_row = session.execute(
+            iv_row = (
+                session.execute(
                     text(
                         """
                         WITH latest AS (
@@ -715,25 +727,30 @@ def query_procurement(
                             FROM std_inventory_snapshots s
                             WHERE s.tenant_id = :t
                               AND s.snapshot_date <= CAST(:as_of AS date)
-                            ORDER BY s.warehouse_id, s.product_id, s.snapshot_date DESC
+                            ORDER BY s.warehouse_id, s.product_id,
+                                     s.snapshot_date DESC, s.snapshot_id DESC
                         )
-                        SELECT CAST(COALESCE(SUM(l.on_hand * p.unit_cost_cents), 0) AS BIGINT),
+                        SELECT COUNT(*) AS total_snap_rows,
+                               CAST(COALESCE(SUM(l.on_hand * p.unit_cost_cents), 0) AS BIGINT)
+                                   AS val_cents,
                                COALESCE(
                                    SUM(CASE WHEN p.unit_cost_cents IS NULL AND l.on_hand <> 0
                                             THEN 1 ELSE 0 END),
                                    0
-                               ),
+                               ) AS miss_cnt,
                                COALESCE(
                                    SUM(CASE WHEN p.unit_cost_cents IS NOT NULL AND l.on_hand <> 0
                                             THEN 1 ELSE 0 END),
                                    0
-                               )
+                               ) AS cov_cnt
                         FROM latest l
                         JOIN std_warehouses w ON w.warehouse_id = l.warehouse_id
                         JOIN std_products p ON p.product_id = l.product_id
                         WHERE w.is_sellable
                           AND (CAST(:wh AS text) IS NULL OR w.name = CAST(:wh AS text))
                           AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
+                          AND (CAST(:cat AS text) IS NULL
+                               OR p.base_category = CAST(:cat AS text))
                         """
                     ),
                     {
@@ -741,53 +758,36 @@ def query_procurement(
                         "as_of": filters.as_of_date,
                         "wh": filters.warehouse,
                         "sku": filters.sku,
+                        "cat": filters.category,
                     },
-                ).one()
-                miss_cost_skus = int(iv_row[1] or 0)
-                covered_cost_skus = int(iv_row[2] or 0)
-                inv_val = None if (covered_cost_skus == 0 and miss_cost_skus > 0) else int(
-                    iv_row[0] or 0
                 )
-            else:
-                raw_inv_val, miss_cost_skus = inventory_value_cents(session, viewer.tenant_id)
-                covered_cost_skus = int(
-                    session.execute(
-                        text(
-                            """
-                            WITH latest AS (
-                                SELECT DISTINCT ON (warehouse_id, product_id)
-                                       product_id, on_hand
-                                FROM std_inventory_snapshots
-                                WHERE tenant_id = :t
-                                ORDER BY warehouse_id, product_id, snapshot_date DESC
-                            )
-                            SELECT COALESCE(
-                                SUM(CASE WHEN p.unit_cost_cents IS NOT NULL AND l.on_hand <> 0
-                                         THEN 1 ELSE 0 END),
-                                0
-                            )
-                            FROM latest l
-                            JOIN std_products p ON p.product_id = l.product_id
-                            """
-                        ),
-                        {"t": viewer.tenant_id},
-                    ).scalar_one()
-                    or 0
-                )
-                inv_val = (
-                    None
-                    if (covered_cost_skus == 0 and miss_cost_skus > 0)
-                    else raw_inv_val
-                )
+                .mappings()
+                .one()
+            )
+            total_snap_rows = int(iv_row["total_snap_rows"] or 0)
+            miss_cost_skus = int(iv_row["miss_cnt"] or 0)
+            covered_cost_skus = int(iv_row["cov_cnt"] or 0)
+            inv_val = (
+                None
+                if (total_snap_rows == 0 or (covered_cost_skus == 0 and miss_cost_skus > 0))
+                else int(iv_row["val_cents"] or 0)
+            )
             stock_chart_uses_qty = inv_val is None
-            for it in sellable_items[:20]:
+            for it in sellable_items:
                 uc = cost_map.get(str(it["sku"]))
-                val_c = (
-                    round_cents_decimal(Decimal(str(it["available"])) * Decimal(uc))
-                    if (uc is not None and it["available"] is not None)
+                q_val = it.get("on_hand") if it.get("on_hand") is not None else it.get("available")
+                it["stock_value_cents"] = (
+                    round_cents_decimal(Decimal(str(q_val)) * Decimal(uc))
+                    if (uc is not None and q_val is not None)
                     else None
                 )
-                it["stock_value_cents"] = val_c
+            for it in sellable_items[:20]:
+                uc = cost_map.get(str(it["sku"]))
+                avail_val_c = (
+                    round_cents_decimal(Decimal(str(it["available"])) * Decimal(uc))
+                    if (uc is not None and it.get("available") is not None)
+                    else None
+                )
                 bar_val: Any = (
                     (
                         float(Decimal(str(it["available"])))
@@ -795,7 +795,7 @@ def query_procurement(
                         else None
                     )
                     if stock_chart_uses_qty
-                    else val_c
+                    else avail_val_c
                 )
                 sku_chart_rows.append(
                     {
@@ -828,6 +828,16 @@ def query_procurement(
     expired_val_known = False
     expired_sku_set: set[tuple[str, str]] = set()
     if has_snap and viewer.role in STAFF_ROLE_SET:
+        has_snap_as_of = bool(
+            session.scalar(
+                text(
+                    "SELECT 1 FROM std_inventory_snapshots"
+                    " WHERE tenant_id = :t AND snapshot_date <= CAST(:as_of AS date)"
+                    " LIMIT 1"
+                ),
+                {"t": viewer.tenant_id, "as_of": filters.as_of_date},
+            )
+        )
         raw_dead_rows = session.execute(
             text(
                 """
@@ -837,28 +847,37 @@ def query_procurement(
                     WHERE tenant_id = :t
                       AND doc_type = 'lakala_expired_inventory_lot'
                 )
-                SELECT r.payload
+                SELECT r.payload, sb.data_cutoff_at::date AS cutoff_date
                 FROM raw_documents r
                 JOIN latest_b b ON b.bid = r.batch_id
+                LEFT JOIN sync_batches sb ON sb.tenant_id = r.tenant_id AND sb.batch_id = r.batch_id
                 WHERE r.tenant_id = :t
                   AND r.doc_type = 'lakala_expired_inventory_lot'
                 """
             ),
             {"t": viewer.tenant_id},
-        ).scalars().all()
-        prod_name_rows = session.execute(
-            text("SELECT sku, name FROM std_products WHERE tenant_id = :t"),
+        ).all()
+        prod_info_rows = session.execute(
+            text("SELECT sku, name, base_category FROM std_products WHERE tenant_id = :t"),
             {"t": viewer.tenant_id},
         ).all()
-        prod_name_map = {str(r[0]): str(r[1]) for r in prod_name_rows if r[0] and r[1]}
-        for pl in raw_dead_rows:
-            if not isinstance(pl, dict):
+        prod_name_map = {str(r[0]): str(r[1]) for r in prod_info_rows if r[0] and r[1]}
+        prod_cat_map = {str(r[0]): str(r[2]) for r in prod_info_rows if r[0] and r[2]}
+        for pl, cutoff_d in raw_dead_rows:
+            if not dead_lot_applies_as_of(
+                pl, cutoff_d, filters.as_of_date, has_snap_as_of=has_snap_as_of
+            ):
                 continue
             wh_n = str(pl.get("warehouse_name") or "")
             sku_c = str(pl.get("sku") or "")
+            cat_c = prod_cat_map.get(sku_c) or (
+                str(pl.get("category")) if pl.get("category") else None
+            )
             if filters.warehouse and wh_n != filters.warehouse:
                 continue
             if filters.sku and sku_c != filters.sku:
+                continue
+            if filters.category and cat_c != filters.category:
                 continue
             qty_d = Decimal(str(pl.get("expired_qty") or "0"))
             expired_total_qty += qty_d
@@ -940,6 +959,7 @@ def query_procurement(
                     JOIN std_purchase_order_lines pol ON pol.po_id = po.po_id
                     JOIN std_products p ON p.product_id = pol.product_id
                     WHERE po.tenant_id = :t
+                      AND COALESCE(po.po_status, 'confirmed') = 'confirmed'
                       AND po.business_date >= :ps AND po.business_date < :pe
                       AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
                       AND (CAST(:cat AS text) IS NULL OR p.base_category = CAST(:cat AS text))
@@ -983,6 +1003,7 @@ def query_procurement(
                     JOIN std_purchase_order_lines pol ON pol.po_id = po.po_id
                     JOIN std_products p ON p.product_id = pol.product_id
                     WHERE po.tenant_id = :t
+                      AND COALESCE(po.po_status, 'confirmed') = 'confirmed'
                       AND po.business_date >= :ps AND po.business_date < :pe
                       AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
                       AND (CAST(:cat AS text) IS NULL OR p.base_category = CAST(:cat AS text))
@@ -1149,55 +1170,125 @@ def query_fulfillment(
     after_ret_qty: float | None = None
     ver_ret_qty: float | None = None
     unver_ret_lines = 0
+    dim_join_ol, dim_where_ol = _dim_filter_join_and_where(
+        filters, "COALESCE(o.delivery_store_id, o.billing_customer_id)", "o.business_date"
+    )
     if has_deliv:
-        shipped_res = run_primitive(
-            session,
-            viewer.tenant_id,
-            "shipped_base_qty",
-            period=period,
-            group_by_dim=eff_dim,
-            filter_dim_node=filters.dim_node,
-            entity_filter=filters.sku,
-            dimension_as_of=filters.dimension_as_of,
-            as_of_date=filters.as_of_date,
-        )
-        signed_res = run_primitive(
-            session,
-            viewer.tenant_id,
-            "signed_base_qty",
-            period=period,
-            group_by_dim=eff_dim,
-            filter_dim_node=filters.dim_node,
-            entity_filter=filters.sku,
-            dimension_as_of=filters.dimension_as_of,
-            as_of_date=filters.as_of_date,
-        )
-        net_res = run_primitive(
-            session,
-            viewer.tenant_id,
-            "net_shipped_base_qty",
-            period=period,
-            group_by_dim=eff_dim,
-            filter_dim_node=filters.dim_node,
-            entity_filter=filters.sku,
-            dimension_as_of=filters.dimension_as_of,
-            as_of_date=filters.as_of_date,
-        )
-        shipped_qty = float(shipped_res.total) if shipped_res.total is not None else None
-        ev_ship = shipped_res.extra_metrics.get("evidenced_shipped_base_qty")
-        evidenced_shipped_qty = float(ev_ship) if ev_ship is not None else None
-        total_ol = int(shipped_res.extra_metrics.get("total_order_lines") or 0)
-        covered_ol = int(shipped_res.extra_metrics.get("covered_order_lines") or 0)
-        uncov_docs = list(shipped_res.extra_metrics.get("uncovered_order_docs") or [])
-        signed_qty = float(signed_res.total) if signed_res.total is not None else None
-        net_shipped_qty = float(net_res.total) if net_res.total is not None else None
-        if shipped_qty is not None and signed_qty is not None:
-            shortage_qty = round(shipped_qty - signed_qty, 3)
-        after_raw = net_res.extra_metrics.get("after_sales_return_base_qty")
-        ver_raw = net_res.extra_metrics.get("verified_return_received_base_qty")
-        after_ret_qty = float(after_raw) if after_raw is not None else None
-        ver_ret_qty = float(ver_raw) if ver_raw is not None else None
-        unver_ret_lines = int(net_res.extra_metrics.get("unverified_return_lines") or 0)
+        if filters.warehouse:
+            wh_dim_join, wh_dim_where = _dim_filter_join_and_where(
+                filters,
+                "COALESCE(o.delivery_store_id, o.billing_customer_id)",
+                "COALESCE(o.business_date, d.business_date)",
+            )
+            wh_del = (
+                session.execute(
+                    text(
+                        f"""
+                        SELECT COUNT(dl.line_id) AS line_cnt,
+                               SUM((CASE WHEN d.is_reversal THEN -1 ELSE 1 END) * dl.base_qty)
+                                 AS shipped_qty,
+                               CASE WHEN COUNT(dl.signed_base_qty) = COUNT(dl.line_id)
+                                     AND COUNT(dl.line_id) > 0
+                                    THEN SUM((CASE WHEN d.is_reversal THEN -1 ELSE 1 END)
+                                             * dl.signed_base_qty)
+                               END AS signed_qty
+                        FROM std_delivery_lines dl
+                        JOIN std_deliveries d ON d.delivery_id = dl.delivery_id
+                        JOIN std_warehouses w ON w.warehouse_id = d.warehouse_id
+                        JOIN std_products p ON p.product_id = dl.product_id
+                        LEFT JOIN std_sales_orders o ON o.order_id = d.sales_order_id
+                        {wh_dim_join}
+                        WHERE d.tenant_id = :t
+                          AND d.business_date >= CAST(:ps AS date)
+                          AND d.business_date < CAST(:pe AS date)
+                          AND w.name = CAST(:wh AS text)
+                          AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
+                          {wh_dim_where}
+                        """
+                    ),
+                    {
+                        "t": viewer.tenant_id,
+                        "ps": filters.period_start,
+                        "pe": filters.period_end,
+                        "wh": filters.warehouse,
+                        "sku": filters.sku,
+                        "as_of": filters.as_of_date,
+                        "dk": filters.dim_key,
+                        "dnode": filters.dim_node,
+                    },
+                )
+                .mappings()
+                .one()
+            )
+            wh_line_cnt = int(wh_del["line_cnt"] or 0)
+            shipped_qty = (
+                float(Decimal(str(wh_del["shipped_qty"])))
+                if (wh_line_cnt > 0 and wh_del["shipped_qty"] is not None)
+                else 0.0
+            )
+            evidenced_shipped_qty = shipped_qty
+            signed_qty = (
+                float(Decimal(str(wh_del["signed_qty"])))
+                if wh_del["signed_qty"] is not None
+                else None
+            )
+            if signed_qty is not None:
+                shortage_qty = round(shipped_qty - signed_qty, 3)
+            net_shipped_qty = None
+            ret_info_wh = return_receipt_summary(session, filters.sku or "", period=period)
+            after_ret_qty = float(ret_info_wh["after_sales_return_base_qty"])
+            ver_raw_wh = ret_info_wh["verified_return_received_base_qty"]
+            ver_ret_qty = float(ver_raw_wh) if ver_raw_wh is not None else None
+            unver_ret_lines = int(ret_info_wh["unverified_return_lines"])
+        else:
+            shipped_res = run_primitive(
+                session,
+                viewer.tenant_id,
+                "shipped_base_qty",
+                period=period,
+                group_by_dim=eff_dim,
+                filter_dim_node=filters.dim_node,
+                entity_filter=filters.sku,
+                dimension_as_of=filters.dimension_as_of,
+                as_of_date=filters.as_of_date,
+            )
+            signed_res = run_primitive(
+                session,
+                viewer.tenant_id,
+                "signed_base_qty",
+                period=period,
+                group_by_dim=eff_dim,
+                filter_dim_node=filters.dim_node,
+                entity_filter=filters.sku,
+                dimension_as_of=filters.dimension_as_of,
+                as_of_date=filters.as_of_date,
+            )
+            net_res = run_primitive(
+                session,
+                viewer.tenant_id,
+                "net_shipped_base_qty",
+                period=period,
+                group_by_dim=eff_dim,
+                filter_dim_node=filters.dim_node,
+                entity_filter=filters.sku,
+                dimension_as_of=filters.dimension_as_of,
+                as_of_date=filters.as_of_date,
+            )
+            shipped_qty = float(shipped_res.total) if shipped_res.total is not None else None
+            ev_ship = shipped_res.extra_metrics.get("evidenced_shipped_base_qty")
+            evidenced_shipped_qty = float(ev_ship) if ev_ship is not None else None
+            total_ol = int(shipped_res.extra_metrics.get("total_order_lines") or 0)
+            covered_ol = int(shipped_res.extra_metrics.get("covered_order_lines") or 0)
+            uncov_docs = list(shipped_res.extra_metrics.get("uncovered_order_docs") or [])
+            signed_qty = float(signed_res.total) if signed_res.total is not None else None
+            net_shipped_qty = float(net_res.total) if net_res.total is not None else None
+            if shipped_qty is not None and signed_qty is not None:
+                shortage_qty = round(shipped_qty - signed_qty, 3)
+            after_raw = net_res.extra_metrics.get("after_sales_return_base_qty")
+            ver_raw = net_res.extra_metrics.get("verified_return_received_base_qty")
+            after_ret_qty = float(after_raw) if after_raw is not None else None
+            ver_ret_qty = float(ver_raw) if ver_raw is not None else None
+            unver_ret_lines = int(net_res.extra_metrics.get("unverified_return_lines") or 0)
     else:
         ret_info = return_receipt_summary(session, filters.sku or "", period=period)
         after_ret_qty = float(ret_info["after_sales_return_base_qty"])
@@ -1252,9 +1343,11 @@ def query_fulfillment(
                                vf.resolved_order_line_id
                         FROM std_delivery_lines dl
                         JOIN std_deliveries d ON d.delivery_id = dl.delivery_id
+                        LEFT JOIN std_warehouses w ON w.warehouse_id = d.warehouse_id
                         LEFT JOIN vf_del vf ON vf.source_line_id_pk = dl.line_id
                         WHERE d.tenant_id = :t
                           AND d.business_date >= :ps AND d.business_date < :pe
+                          AND (CAST(:wh AS text) IS NULL OR w.name = CAST(:wh AS text))
                     ),
                     covered_exact AS (
                         SELECT DISTINCT COALESCE(source_line_id, resolved_order_line_id) AS line_id
@@ -1306,6 +1399,7 @@ def query_fulfillment(
                     "docs": uncov_docs,
                     "ps": filters.period_start,
                     "pe": filters.period_end,
+                    "wh": filters.warehouse,
                 },
             )
             .mappings()
@@ -1325,9 +1419,6 @@ def query_fulfillment(
             for ur in u_raw
         ]
 
-    dim_join_ol, dim_where_ol = _dim_filter_join_and_where(
-        filters, "COALESCE(o.delivery_store_id, o.billing_customer_id)", "o.business_date"
-    )
     ol_raw = (
         session.execute(
             text(
@@ -1350,9 +1441,11 @@ def query_fulfillment(
                            vf.resolved_order_line_id
                     FROM std_delivery_lines dl
                     JOIN std_deliveries d ON d.delivery_id = dl.delivery_id
+                    LEFT JOIN std_warehouses w ON w.warehouse_id = d.warehouse_id
                     LEFT JOIN vf_del vf ON vf.source_line_id_pk = dl.line_id
                     WHERE d.tenant_id = :t
                       AND d.business_date >= :ps AND d.business_date < :pe
+                      AND (CAST(:wh AS text) IS NULL OR w.name = CAST(:wh AS text))
                 ),
                 top_lines AS (
                     SELECT o.tenant_id,
@@ -1429,6 +1522,7 @@ def query_fulfillment(
                 "dk": filters.dim_key,
                 "dnode": filters.dim_node,
                 "sku": filters.sku,
+                "wh": filters.warehouse,
             },
         )
         .mappings()
@@ -1476,9 +1570,16 @@ def query_fulfillment(
                            v.effective_order_line_key, v.has_conflict
                     FROM v_link_fulfillment v
                     JOIN std_products p ON p.product_id = v.product_id
+                    LEFT JOIN std_delivery_lines dl
+                      ON dl.tenant_id = v.tenant_id
+                     AND dl.line_id = v.source_line_id_pk
+                     AND v.source_kind = 'delivery_line'
+                    LEFT JOIN std_deliveries d ON d.delivery_id = dl.delivery_id
+                    LEFT JOIN std_warehouses w ON w.warehouse_id = d.warehouse_id
                     WHERE v.tenant_id = :t
                       AND v.business_date >= :ps AND v.business_date < :pe
                       AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
+                      AND (CAST(:wh AS text) IS NULL OR w.name = CAST(:wh AS text))
                     ORDER BY v.business_date DESC, v.source_doc_no
                     LIMIT 100
                     """
@@ -1488,6 +1589,7 @@ def query_fulfillment(
                     "ps": filters.period_start,
                     "pe": filters.period_end,
                     "sku": filters.sku,
+                    "wh": filters.warehouse,
                 },
             )
             .mappings()
@@ -1522,7 +1624,7 @@ def query_fulfillment(
             {"t": viewer.tenant_id},
         ).all()
         cd_prod_map = {str(r[0]): str(r[1]) for r in cd_prod_rows if r[0] and r[1]}
-        for cd in count_differences(session, filters.sku or ""):
+        for cd in count_differences(session, filters.sku or "", period=period):
             if filters.warehouse and cd["warehouse_name"] != filters.warehouse:
                 continue
             doc_no = str(cd["doc_no"])
@@ -1551,7 +1653,13 @@ def query_fulfillment(
     adjust_gain_count = 0
     adjust_loss_count = 0
     if has_moves:
-        move_params = {"t": viewer.tenant_id, "sku": filters.sku, "wh": filters.warehouse}
+        move_params = {
+            "t": viewer.tenant_id,
+            "sku": filters.sku,
+            "wh": filters.warehouse,
+            "ps": filters.period_start,
+            "pe": filters.period_end,
+        }
         mc_row = (
             session.execute(
                 text(
@@ -1565,6 +1673,8 @@ def query_fulfillment(
                            ) AS loss_cnt
                     FROM std_inventory_moves
                     WHERE tenant_id = :t
+                      AND business_date >= CAST(:ps AS date)
+                      AND business_date < CAST(:pe AS date)
                       AND (CAST(:sku AS text) IS NULL OR sku = CAST(:sku AS text))
                       AND (CAST(:wh AS text) IS NULL OR from_warehouse = CAST(:wh AS text)
                            OR to_warehouse = CAST(:wh AS text))
@@ -1589,6 +1699,8 @@ def query_fulfillment(
                     LEFT JOIN std_products p
                       ON p.tenant_id = m.tenant_id AND p.sku = m.sku
                     WHERE m.tenant_id = :t
+                      AND m.business_date >= CAST(:ps AS date)
+                      AND m.business_date < CAST(:pe AS date)
                       AND (CAST(:sku AS text) IS NULL OR m.sku = CAST(:sku AS text))
                       AND (CAST(:wh AS text) IS NULL OR m.from_warehouse = CAST(:wh AS text)
                            OR m.to_warehouse = CAST(:wh AS text))
@@ -1628,11 +1740,124 @@ def query_fulfillment(
     if not has_moves:
         missing_tables.append("std_inventory_moves")
 
-    fulfill_rate = (
-        safe_ratio_pct(Decimal(str(shipped_qty)), Decimal(str(ordered_qty)))
-        if (shipped_qty is not None and ordered_qty is not None and ordered_qty > 0)
-        else None
-    )
+    if filters.warehouse:
+        fulfill_rate = None
+    elif has_deliv and shipped_qty is not None and ordered_qty is not None and ordered_qty > 0:
+        if filters.dim_key:
+            dim_target = _dim_target_type(session, viewer.tenant_id, filters.dim_key)
+            c_dim_date = (
+                "o.business_date"
+                if filters.dimension_as_of == "event_date"
+                else "CAST(:as_of AS date)"
+            )
+            if dim_target == "product":
+                node_clause = " AND dn.code = :dnode" if filters.dim_node else ""
+                cohort_dim_join = (
+                    " JOIN ont_entity_dimension_bindings b"
+                    "   ON b.tenant_id = :t AND b.entity_type = 'product'"
+                    "  AND b.dim_key = :dk AND b.entity_key = ('sku:' || p.sku)"
+                    f"  AND b.valid_from <= {c_dim_date}"
+                    f"  AND (b.valid_to IS NULL OR {c_dim_date} <= b.valid_to)"
+                    " JOIN ont_dimension_nodes dn"
+                    "   ON dn.tenant_id = b.tenant_id"
+                    f"  AND dn.node_key = b.node_key{node_clause}"
+                )
+            else:
+                cohort_dim_join = customer_dim_join_sql(
+                    c_dim_date,
+                    "COALESCE(o.delivery_store_id, o.billing_customer_id)",
+                    alias="fdn",
+                    dim_param=":dk",
+                    join_kind="JOIN",
+                    node_code_param=":dnode" if filters.dim_node else None,
+                )
+        else:
+            cohort_dim_join = ""
+        cohort_row = (
+            session.execute(
+                text(
+                    f"""
+                    WITH vf_del AS MATERIALIZED (
+                        SELECT source_line_id_pk, resolved_order_line_id
+                        FROM v_link_fulfillment
+                        WHERE tenant_id = :t
+                          AND source_kind = 'delivery_line'
+                          AND business_date >= :ps AND business_date < :pe
+                    ),
+                    cohort_orders AS MATERIALIZED (
+                        SELECT DISTINCT o.tenant_id, o.order_id, o.is_reversal,
+                               l.line_id, l.product_id,
+                               (CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
+                                 * COALESCE(l.ordered_base_qty, l.base_qty) AS ord_qty
+                        FROM std_sales_order_lines l
+                        JOIN std_sales_orders o ON o.order_id = l.order_id
+                        JOIN std_products p ON p.product_id = l.product_id
+                        {cohort_dim_join}
+                        WHERE o.tenant_id = :t
+                          AND o.order_status <> 'pending_confirmation'
+                          AND o.business_date >= :ps AND o.business_date < :pe
+                          AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
+                    ),
+                    del_lines AS (
+                        SELECT d.tenant_id, d.sales_order_id, d.is_reversal,
+                               dl.product_id, dl.source_line_id, dl.base_qty,
+                               vf.resolved_order_line_id
+                        FROM std_delivery_lines dl
+                        JOIN std_deliveries d ON d.delivery_id = dl.delivery_id
+                        JOIN std_products p ON p.product_id = dl.product_id
+                        LEFT JOIN vf_del vf ON vf.source_line_id_pk = dl.line_id
+                        WHERE d.tenant_id = :t
+                          AND d.business_date >= :ps AND d.business_date < :pe
+                          AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
+                    )
+                    SELECT (SELECT COALESCE(SUM(ord_qty), 0) FROM cohort_orders)
+                             AS cohort_ordered_qty,
+                           COALESCE(SUM(
+                               (CASE WHEN dl.is_reversal THEN -1 ELSE 1 END) * dl.base_qty
+                           ), 0) AS cohort_shipped_qty
+                    FROM del_lines dl
+                    WHERE EXISTS (
+                        SELECT 1
+                        FROM cohort_orders co
+                        WHERE co.tenant_id = dl.tenant_id
+                          AND NOT co.is_reversal
+                          AND (
+                              dl.source_line_id = co.line_id
+                              OR dl.resolved_order_line_id = co.line_id
+                              OR (
+                                  dl.source_line_id IS NULL
+                                  AND dl.resolved_order_line_id IS NULL
+                                  AND dl.sales_order_id = co.order_id
+                                  AND dl.product_id = co.product_id
+                                  AND (
+                                      SELECT COUNT(*)
+                                      FROM std_sales_order_lines l2
+                                      WHERE l2.order_id = co.order_id
+                                        AND l2.product_id = co.product_id
+                                  ) = 1
+                              )
+                          )
+                    )
+                    """
+                ),
+                {
+                    "t": viewer.tenant_id,
+                    "ps": filters.period_start,
+                    "pe": filters.period_end,
+                    "as_of": filters.as_of_date,
+                    "dk": filters.dim_key,
+                    "dnode": filters.dim_node,
+                    "sku": filters.sku,
+                },
+            )
+            .mappings()
+            .one()
+        )
+        cohort_ord = Decimal(str(cohort_row["cohort_ordered_qty"] or 0))
+        cohort_shp = Decimal(str(cohort_row["cohort_shipped_qty"] or 0))
+        fulfill_rate = safe_ratio_pct(cohort_shp, cohort_ord) if cohort_ord > 0 else None
+    else:
+        fulfill_rate = None
 
     # 退货率排行（按线路维度，缺绑定时降级为客户；缺售后覆盖时置空不伪报 0%）
     ret_cov_ful = return_coverage_for_period(
@@ -1705,17 +1930,31 @@ def query_fulfillment(
             reverse=True,
         )
 
-    deliveries_missing_warehouse_count = int(
-        session.scalar(
-            text(
-                "SELECT COUNT(*) FROM std_deliveries"
-                " WHERE tenant_id = :t AND warehouse_id IS NULL"
-                "   AND business_date >= :ps AND business_date < :pe"
-            ),
-            {"t": viewer.tenant_id, "ps": filters.period_start, "pe": filters.period_end},
+    deliveries_missing_warehouse_count = (
+        0
+        if filters.warehouse
+        else int(
+            session.scalar(
+                text(
+                    "SELECT COUNT(*) FROM std_deliveries"
+                    " WHERE tenant_id = :t AND warehouse_id IS NULL"
+                    "   AND business_date >= :ps AND business_date < :pe"
+                ),
+                {"t": viewer.tenant_id, "ps": filters.period_start, "pe": filters.period_end},
+            )
+            or 0
         )
-        or 0
     )
+    if filters.warehouse:
+        disc = _same_session_disclosure(
+            session,
+            viewer.tenant_id,
+            caliber_note=(
+                f"{disc.caliber_note}；已按仓库（{filters.warehouse}）筛选出库/盘点/移动明细"
+                "（销售订单跨仓不切分，单仓视角下履约率与净发货置空）"
+            ),
+            dim_key=filters.dim_key,
+        )
     if deliveries_missing_warehouse_count > 0:
         disc = _same_session_disclosure(
             session,
@@ -1959,13 +2198,20 @@ def query_expenses_roi(
                 }
             )
 
+    is_whole_months = is_whole_calendar_months(filters.period_start, filters.period_end)
+    ledger_period_applicable = is_whole_months
+    ledger_period_note = (
+        ""
+        if is_whole_months
+        else "厂家返利台账按自然月建账；半月或非整月筛选下应收/已收/实冲汇总置空，避免跨半月失真"
+    )
     ledger_rows: list[dict[str, Any]] = []
     ledger_totals: dict[str, int | None] = {
-        "receivable_cents": 0 if has_ledger else None,
-        "received_cents": 0 if has_ledger else None,
-        "confirmed_comp_cents": 0 if has_ledger else None,
-        "advanced_cents": 0 if has_ledger else None,
-        "cost_offset_cents": 0 if has_ledger else None,
+        "receivable_cents": 0 if (has_ledger and is_whole_months) else None,
+        "received_cents": 0 if (has_ledger and is_whole_months) else None,
+        "confirmed_comp_cents": 0 if (has_ledger and is_whole_months) else None,
+        "advanced_cents": 0 if (has_ledger and is_whole_months) else None,
+        "cost_offset_cents": 0 if (has_ledger and is_whole_months) else None,
     }
     if has_ledger:
         p_start_ym = filters.period_start[:7]
@@ -1997,12 +2243,15 @@ def query_expenses_roi(
                 "cost_offset_cents": int(lr["cost_offset_cents"]),
                 "evidence_status": str(lr["evidence_status"]),
             }
-            for k in ledger_totals:
-                cur_val = ledger_totals[k]
-                ledger_totals[k] = (cur_val or 0) + int(lr[k])
+            if is_whole_months:
+                for k in ledger_totals:
+                    cur_val = ledger_totals[k]
+                    ledger_totals[k] = (cur_val or 0) + int(lr[k])
             ledger_rows.append(row_d)
 
-    settlements = _settlement_rows_with_links(session, viewer) if has_settle else []
+    settlements = (
+        _settlement_rows_with_links(session, viewer, filters) if has_settle else []
+    )
     bank_receipts_count: int | None = None
     bank_receipts_total_cents: int | None = None
     if has_receipts:
@@ -2065,6 +2314,7 @@ def query_expenses_roi(
                 "net_sales_cents": net_sales_opt,
                 "bank_receipts_count": bank_receipts_count,
                 "bank_receipts_total_cents": bank_receipts_total_cents,
+                "ledger_period_applicable": ledger_period_applicable,
                 **ledger_totals,
             },
             "blocks": {
@@ -2077,6 +2327,7 @@ def query_expenses_roi(
             "daily_fee_series": daily_fee_series,
             "sku_roi": sku_roi_rows,
             "sku_roi_scope_note": sku_roi_scope_note,
+            "ledger_period_note": ledger_period_note,
             "unallocated_fees": unallocated_fees,
             "ledger_entries": ledger_rows,
             "settlements": settlements,

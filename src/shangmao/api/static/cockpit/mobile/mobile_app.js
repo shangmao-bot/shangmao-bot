@@ -25,6 +25,26 @@
     return WH_SUPPORTED_TABS.has(viewId) || String(viewId || "").startsWith("m:");
   }
 
+  function redirectToLoginIfUnauth(err) {
+    const api = API();
+    const msg = err && err.message ? String(err.message) : String(err || "");
+    const isUnauth =
+      err &&
+      (err.status === 401 ||
+        (err.status === 403 &&
+          (!state.boot || /需要已认证|尚未登录|会话/.test(msg))) ||
+        /401|未登录|登录已失效|过期/.test(msg));
+    if (
+      !(api && api.isDemoQuery) &&
+      isUnauth &&
+      api &&
+      typeof api.redirectToLogin === "function"
+    ) {
+      return Boolean(api.redirectToLogin());
+    }
+    return false;
+  }
+
   const state = {
     boot: null,
     theme: "light",
@@ -170,9 +190,20 @@
     const f = (state.boot && state.boot.filters) || {};
     const draft = Object.assign({}, state.filters);
     let draftMode = state.periodMode;
-    const whAllowed = isWarehouseSupported(state.activeView);
+    const scopeUnsupported =
+      state.activeView === "target-profit" || state.activeView === "alerts";
+    const whAllowed = !scopeUnsupported && isWarehouseSupported(state.activeView);
 
     const nodes = [];
+    if (scopeUnsupported) {
+      nodes.push(
+        UI().el(
+          "div",
+          "m-sub",
+          "当前视角按全公司（全品牌/业务员）核算，暂不支持按区域、归属口径、仓库、品类或单品筛选。",
+        ),
+      );
+    }
 
     // 1. 按月快捷
     const monthField = UI().el("label", "m-field", "月份快捷选择");
@@ -236,6 +267,7 @@
     // 3. 区域/分析维度与节点
     const dimField = UI().el("label", "m-field", "分析维度");
     const dimSel = document.createElement("select");
+    dimSel.disabled = scopeUnsupported;
     const dimAll = document.createElement("option");
     dimAll.value = "";
     dimAll.textContent = "全量（不分组）";
@@ -252,6 +284,7 @@
 
     const nodeField = UI().el("label", "m-field", "区域 / 节点筛选");
     const nodeSel = document.createElement("select");
+    nodeSel.disabled = scopeUnsupported;
     function refillNodes() {
       nodeSel.replaceChildren();
       const allOpt = document.createElement("option");
@@ -280,6 +313,7 @@
     // 4. 归属口径
     const asofField = UI().el("label", "m-field", "归属口径");
     const asofSel = document.createElement("select");
+    asofSel.disabled = scopeUnsupported;
     [
       ["event_date", "按业务发生日归属"],
       ["current", "按现行归属重分类"],
@@ -318,6 +352,7 @@
     // 6. 品类与商品
     const catField = UI().el("label", "m-field", "商品品类");
     const catSel = document.createElement("select");
+    catSel.disabled = scopeUnsupported;
     const catAll = document.createElement("option");
     catAll.value = "";
     catAll.textContent = "全部品类";
@@ -334,6 +369,7 @@
 
     const skuField = UI().el("label", "m-field", "指定商品");
     const skuSel = document.createElement("select");
+    skuSel.disabled = scopeUnsupported;
     const skuAll = document.createElement("option");
     skuAll.value = "";
     skuAll.textContent =
@@ -389,12 +425,14 @@
         state.filters.period_start = psInp.value;
         state.filters.period_end = peInp.value;
       }
-      state.filters.dim_key = dimSel.value;
-      state.filters.dim_node = nodeSel.value;
-      state.filters.dimension_as_of = asofSel.value;
-      state.filters.warehouse = whAllowed ? whSel.value : "";
-      state.filters.category = catSel.value;
-      state.filters.sku = skuSel.value;
+      if (!scopeUnsupported) {
+        state.filters.dim_key = dimSel.value;
+        state.filters.dim_node = nodeSel.value;
+        state.filters.dimension_as_of = asofSel.value;
+        state.filters.warehouse = whAllowed ? whSel.value : "";
+        state.filters.category = catSel.value;
+        state.filters.sku = skuSel.value;
+      }
       UI().closeSheet();
       loadActiveView();
     });
@@ -547,6 +585,7 @@
       else main.replaceChildren(UI().el("div", "m-empty", `视角 ${view} 暂未就绪`));
     } catch (err) {
       if (seq !== requestSeq || state.activeView !== view) return;
+      if (redirectToLoginIfUnauth(err)) return;
       const box = UI().el("div", "m-miss-box");
       box.appendChild(UI().el("h4", "", `无法加载「${UI().bizTabTitle(view)}」`));
       box.appendChild(UI().el("p", "", err && err.message ? err.message : String(err)));
@@ -566,7 +605,13 @@
     const hd = ui.el("div", "m-card");
     hd.appendChild(ui.el("div", "m-card-title", `目标与毛利（${d.anchor_period || "当前账期"}）`));
     if (d.view_mode === "sales_self" || d.view_mode === "sales_preview") {
-      (d.goals || []).forEach((g) => {
+      const goals = d.goals || [];
+      hd.appendChild(ui.el("div", "m-sub", `个人负责 ${goals.length} 个品牌目标；补齐缺品高潜店请看下方清单。`));
+      wrap.appendChild(hd);
+      if (!goals.length) {
+        wrap.appendChild(ui.el("div", "m-empty", "当前账期暂未分配个人品牌目标或主档待接入"));
+      }
+      goals.forEach((g) => {
         const c = ui.el("div", "m-card");
         c.appendChild(ui.el("div", "m-card-title", `${g.brand_display || g.brand_key} · 完成 ${g.completion_pct != null ? `${g.completion_pct}%` : "未设目标"}`));
         c.appendChild(ui.el("div", "m-sub", `净销 ${ui.fmtYuan(g.actual_net_sales_cents)} / 目标 ${ui.fmtYuan(g.net_sales_target_cents)} · 开单 ${g.actual_dist_stores} 家`));
@@ -582,15 +627,30 @@
         wrap.appendChild(gc);
       }
     } else {
-      hd.appendChild(ui.el("div", "m-sub", `当前跟进 ${(d.brands || []).length} 个品牌；桌面端支持完整品牌抽屉、厂投试算与老板拍板。`));
+      const brands = d.brands || [];
+      hd.appendChild(ui.el("div", "m-sub", `当前跟进 ${brands.length} 个品牌；桌面端支持完整品牌抽屉、厂投试算与老板拍板。`));
       wrap.appendChild(hd);
-      (d.brands || []).slice(0, 12).forEach((b) => {
+      if (!brands.length) {
+        wrap.appendChild(ui.el("div", "m-empty", "当前账期暂无品牌目标数据"));
+      }
+      brands.slice(0, 12).forEach((b) => {
         const bc = ui.el("div", "m-card");
         bc.appendChild(ui.el("div", "m-card-title", `${b.brand_display} · ${b.completion_pct != null ? `${b.completion_pct}%` : "未设目标"}`));
         const info = b.risk_label || b.non_finance_risk_label || "";
         bc.appendChild(ui.el("div", "m-sub", `${b.category_label} · ${info}`));
         wrap.appendChild(bc);
       });
+      if (brands.length > 12) {
+        const moreCard = ui.el("div", "m-card");
+        moreCard.appendChild(
+          ui.el(
+            "div",
+            "m-sub",
+            `移动端展示前 12 个重点品牌（共 ${brands.length} 个），完整清单请切换桌面端查看。`,
+          ),
+        );
+        wrap.appendChild(moreCard);
+      }
     }
     main.replaceChildren(wrap);
   }
@@ -718,7 +778,7 @@
               return;
             }
             const link = UI().el("a", "m-btn-primary", "前往电脑版完整工作台 →");
-            link.setAttribute("href", API().withDemo("/cockpit"));
+            link.setAttribute("href", API().withDemo("/cockpit?desktop=1"));
             link.style.display = "block";
             link.style.textAlign = "center";
             link.style.textDecoration = "none";
@@ -752,6 +812,21 @@
           .catch(() => {});
       }
     } catch (err) {
+      if (!API().isDemoQuery) {
+        try {
+          const stResp = await fetch("/api/auth/status", { credentials: "same-origin" });
+          if (stResp.ok) {
+            const st = await stResp.json();
+            if (st && st.needs_setup && typeof API().redirectToSetup === "function") {
+              API().redirectToSetup();
+              return;
+            }
+          }
+        } catch (_stErr) {
+          /* ignore and fall through */
+        }
+      }
+      if (redirectToLoginIfUnauth(err)) return;
       const box = UI().el("div", "m-miss-box");
       box.appendChild(UI().el("h4", "", "尚未登录或会话已失效"));
       box.appendChild(
@@ -767,6 +842,13 @@
       loginLink.style.marginTop = "10px";
       loginLink.style.textDecoration = "none";
       box.appendChild(loginLink);
+      const setupLink = UI().el("a", "m-btn-ghost", "首次开箱初始化");
+      setupLink.setAttribute("href", "/setup");
+      setupLink.style.display = "inline-block";
+      setupLink.style.marginTop = "10px";
+      setupLink.style.marginLeft = "8px";
+      setupLink.style.textDecoration = "none";
+      box.appendChild(setupLink);
       $("m-main").replaceChildren(box);
     }
   }

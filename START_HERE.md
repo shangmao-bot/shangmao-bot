@@ -47,7 +47,7 @@ CREATE EXTENSION IF NOT EXISTS pg_trgm;
 
 ```sh
 psql -d <你的库名> -f deploy/pg-init/10_roles.sql
-SMB_DB_HOST=127.0.0.1 SMB_DB_PORT=<端口> SMB_DB_NAME=<库名> uv run smb db upgrade
+SMB_PG_HOST=127.0.0.1 SMB_PG_PORT=<端口> SMB_DB_NAME=<库名> uv run smb db upgrade
 ```
 
 ### 路径 C：一键安全初始化、启动工作台并开箱建号（V2.1 多账号 + 局域网/外网扫码 + 定时群推送）
@@ -74,7 +74,7 @@ uv run smb serve --lan --port 8000
 - `uv run smb open-cockpit --port 8000` — 一键免填 `/setup` 自动创建 `0600` 本机老板账号并通过 60 秒仅本机回环一次性票据在系统原生浏览器直达 `/cockpit`
 - `http://127.0.0.1:8000/setup` — 可选：手动开箱初始化首位老板/管理员账号（`boss`/`admin`），随后在驾驶舱右上角「👥 账号与权限」中为财务/运营/供应链/业务员开号分权、配置企微/飞书/钉钉群早晚报
 - `http://127.0.0.1:8000/login` — 员工账号登录页（支持防爆破锁定与安全会话 Cookie）
-- `http://127.0.0.1:8000/cockpit?demo=1` — PC 十视角经营驾驶舱（离线 ECharts 6.1.0、内置「啄客AI 参谋」参谋鸟对话机器人、积木/AI 自定义模块、「看板更新」免重启签名热更新、「AI工作台」只读密钥、「手机扫码」60 秒免密授权）
+- `http://127.0.0.1:8000/cockpit?demo=1` — PC 11 大视角经营驾驶舱（离线 ECharts 6.1.0、内置「啄客AI 参谋」参谋鸟对话机器人、积木/AI 自定义模块、「看板更新」免重启签名热更新、「AI工作台」只读密钥、「手机扫码」60 秒免密授权）
 - `http://127.0.0.1:8000/m`（或 `/cockpit/m`） — 单手竖屏移动端经营驾驶舱
 - `http://127.0.0.1:8000/v2` — V2.0 决策与核验工作台（今日要办 A/B/C 结案、L1 毛利瀑布、业财核验、资金安全带与主数据体检、历史只读 What-If 沙盘）
 - `http://127.0.0.1:8000/` — 经典原单与商贸本体工作台（支持单次签名 `/d` 原单明细下钻）
@@ -91,7 +91,11 @@ uv run smb serve --lan --port 8000
 
 - **首选一键自动抓数入库（内置 10 大 ERP，详见 [fetchers/README.md](fetchers/README.md)）**：
   - 查看全部 10 套内置抓取器（舟谱、拉卡拉、中科 B2B/龙虾、助航、勤策、用友 T+、用友好业财、益分销、来肯蜂翅、管家婆 A8）：`uv run smb fetch list`
-  - 一键登录换令牌 + 拉数 + 自动无损入库本地 PostgreSQL（以舟谱为例，遇滑块弹窗手动滑过即自动拉完，约 14 天有效期内免重登）：`SMB_ERP_ACCOUNT="<账号>" SMB_ERP_PASSWORD="<密码>" uv run smb fetch run zhoupu --tenant default --days 90`
+  - 一键登录换令牌 + 拉数 + 自动无损入库本地 PostgreSQL（以舟谱为例：先通过 `--manual` 拉起独立非无痕浏览器窗口由本人完成登录与滑块，约 14 天有效期内免重登，严禁把明文密码放进命令行或聊天历史）：
+    ```sh
+    uv run smb fetch login zhoupu --manual
+    uv run smb fetch run zhoupu --tenant default --days 90
+    ```
 - **连接器接入（离线导表兜底：通用及舟谱/勤策/拉卡拉文件适配器 / 路线 E 参考样板）**：`smb connectors list` → `smb connectors validate --all` → `smb connectors configure <连接器> --verify-unit "<核实依据>"` → `smb connectors run <连接器> --tenant <租户> --dir <目录> --dry-run`（详见[三系统经销商接入手册](docs/vendor-onboarding.md)与[连接器底座与自助接入指南](docs/connectors-guide.md)；路线 E 本机演练：`python examples/demo_local_mcp_connector.py --dry-run`）。
 0. 一键生成合成试装数据包（可选体验）：`python examples/make_ontology_trial.py /tmp/shangmao-trial` → 检查映射与目录文件：`smb mapping check /tmp/shangmao-trial/mapping.yaml --dir /tmp/shangmao-trial/erp_export`
 1. 导入来源表（未确认货号/客户自动行级挂起，不污染已确认指标）：`smb import <数据目录> --tenant <租户> --quarantine-unresolved`

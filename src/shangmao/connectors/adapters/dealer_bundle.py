@@ -33,6 +33,10 @@ _DATETIME_RE = re.compile(
     r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?"
 )
 _TRAILING_DOT_ZERO_RE = re.compile(r"^(\d+)\.0+$")
+_SUMMARY_TOKEN_RE = re.compile(
+    r"^(合\s*计|总\s*计|小\s*计|汇\s*总|total|subtotal|summary)[:：]?$",
+    re.IGNORECASE,
+)
 _DAMAGED_WH_RE = re.compile(r"(残次|破损|退货|报损|次品|隔离|临期|过期|不良)")
 _VAN_WH_RE = re.compile(r"(车销|车库|流动|配送车)")
 _VIRTUAL_WH_RE = re.compile(r"(虚拟|在途|中转|账面)")
@@ -110,19 +114,37 @@ def _parse_posted_at(raw: Any, fallback_date: str) -> str:
     return f"{fallback_date}T18:00:00+08:00"
 
 
-def _parse_decimal(raw: Any) -> Decimal | None:
-    if raw is None:
-        return None
-    s = str(raw).strip().replace(",", "").replace("¥", "").replace("￥", "")
-    if not s or s.lower() in {"none", "null", "nan", "n/a", "-", "--"}:
-        return None
+def _parse_decimal_checked(raw: Any) -> tuple[Decimal | None, bool]:
+    """三态数值解析：空/占位符返回 (None, False)，会计括号负数转负，非法文本标 bad=True。"""
+    if raw is None or isinstance(raw, bool):
+        return None, False
+    s = str(raw).strip().replace(",", "").replace("¥", "").replace("￥", "").strip()
+    if not s or s.lower() in {"none", "null", "nan", "n/a", "-", "--", "—"}:
+        return None, False
+    if (s.startswith("(") and s.endswith(")")) or (s.startswith("（") and s.endswith("）")):
+        inner = s[1:-1].strip()
+        if not inner:
+            return None, True
+        s = f"-{inner}"
     try:
         dec = Decimal(s)
     except InvalidOperation:
-        return None
+        return None, True
     if not dec.is_finite():
-        return None
+        return None, True
+    return dec, False
+
+
+def _parse_decimal(raw: Any) -> Decimal | None:
+    dec, _bad = _parse_decimal_checked(raw)
     return dec
+
+
+def _is_summary_row(row: dict[str, Any]) -> bool:
+    return any(
+        _SUMMARY_TOKEN_RE.match(str(row.get(k) or "").strip())
+        for k in ("order_id", "order_date", "store_id", "store_name", "sku_id", "sku_name")
+    )
 
 
 def _fmt_price(dec: Decimal) -> str:
@@ -167,6 +189,20 @@ def _pack_trade_fields(
                 return u, _fmt_qty(qty), _fmt_price(implied_price), u, _fmt_qty(qty)
             return f"结算({u})", "1", _fmt_yuan(amount), u, _fmt_qty(qty)
         if unit_price is not None and unit_price >= 0:
+            exact_cents = ((qty * unit_price) * Decimal(100)).quantize(
+                Decimal("1"), rounding=ROUND_HALF_UP
+            )
+            rounded_unit_cents = (unit_price * Decimal(100)).quantize(
+                Decimal("1"), rounding=ROUND_HALF_UP
+            )
+            if qty * rounded_unit_cents != exact_cents:
+                return (
+                    f"结算({u})",
+                    "1",
+                    _fmt_yuan(qty * unit_price),
+                    u,
+                    _fmt_qty(qty),
+                )
             return u, _fmt_qty(qty), _fmt_price(unit_price), u, _fmt_qty(qty)
         return u, _fmt_qty(qty), "0.00", u, _fmt_qty(qty)
 
@@ -533,13 +569,19 @@ def build_standard_package_from_dealer_bundle(
 
     # 2. 销售明细（自动拆单头 + 明细行 + 显式退货行 + 负金额调账）
     skipped_bad_sales = 0
+    skipped_summary_sales = 0
     skipped_cancelled_sales = 0
     missing_unit_rows = 0
+    inline_ret_missing_amt = 0
+    malformed_numeric_rows: list[str] = []
 
     for idx, r in enumerate(sales_rows, start=1):
         biz_date = _parse_date(r.get("order_date"))
         if biz_date is None:
-            skipped_bad_sales += 1
+            if _is_summary_row(r):
+                skipped_summary_sales += 1
+            else:
+                skipped_bad_sales += 1
             continue
 
         row_status = _normalize_order_status(r.get("order_status") or "")
@@ -586,13 +628,25 @@ def build_standard_package_from_dealer_bundle(
             missing_unit_rows += 1
             unit_label = "基本单位"
 
-        qty = _parse_decimal(r.get("quantity"))
-        amount = _parse_decimal(r.get("amount"))
-        unit_price = _parse_decimal(r.get("unit_price"))
-        cost_price = _parse_decimal(r.get("cost_price"))
-        cost_amount = _parse_decimal(r.get("cost_amount"))
-        ret_qty = _parse_decimal(r.get("return_quantity"))
-        ret_amt = _parse_decimal(r.get("return_amount"))
+        qty, qty_bad = _parse_decimal_checked(r.get("quantity"))
+        amount, amt_bad = _parse_decimal_checked(r.get("amount"))
+        unit_price, price_bad = _parse_decimal_checked(r.get("unit_price"))
+        cost_price, cost_price_bad = _parse_decimal_checked(r.get("cost_price"))
+        cost_amount, cost_amt_bad = _parse_decimal_checked(r.get("cost_amount"))
+        ret_qty, ret_qty_bad = _parse_decimal_checked(r.get("return_quantity"))
+        ret_amt, ret_amt_bad = _parse_decimal_checked(r.get("return_amount"))
+
+        if (
+            qty_bad
+            or amt_bad
+            or price_bad
+            or ret_qty_bad
+            or ret_amt_bad
+            or cost_price_bad
+            or cost_amt_bad
+        ):
+            malformed_numeric_rows.append(f"第{idx}行({doc_no})")
+            continue
 
         row_has_return_evidence = ("return_amount" in r or "return_quantity" in r) and (
             bool((r.get("return_amount") or "").strip())
@@ -632,18 +686,20 @@ def build_standard_package_from_dealer_bundle(
                     "return_status": "confirmed",
                 }
             line_seq_by_return[r_doc] = line_seq_by_return.get(r_doc, 0) + 1
-            return_lines.append(
-                {
-                    "doc_no": r_doc,
-                    "line_no": str(line_seq_by_return[r_doc]),
-                    "sku": sku,
-                    "trade_unit": t_unit,
-                    "trade_qty": t_qty,
-                    "trade_unit_price": t_price,
-                    "base_unit": b_unit,
-                    "base_qty": b_qty,
-                }
-            )
+            neg_ret_row: dict[str, Any] = {
+                "doc_no": r_doc,
+                "line_no": str(line_seq_by_return[r_doc]),
+                "sku": sku,
+                "trade_unit": t_unit,
+                "trade_qty": t_qty,
+                "trade_unit_price": t_price,
+                "base_unit": b_unit,
+                "base_qty": b_qty,
+            }
+            if abs_qty is None and b_qty == "0" and t_qty != "0":
+                neg_ret_row["refund_kind"] = "amount_only"
+                neg_ret_row["received_base_qty"] = "0"
+            return_lines.append(neg_ret_row)
             total_sale_lines_by_date[biz_date] = total_sale_lines_by_date.get(biz_date, 0) + 1
             return_evidence_lines_by_date[biz_date] = (
                 return_evidence_lines_by_date.get(biz_date, 0) + 1
@@ -676,11 +732,15 @@ def build_standard_package_from_dealer_bundle(
             )
             is_gift = explicit_zero_price and sale_qty > 0
 
+            posted_iso_order = _parse_posted_at(
+                r.get("submit_time") or r.get("order_date"), biz_date
+            )
             if doc_no not in orders_by_doc:
                 route_name = (r.get("area_name") or "").strip() or None
                 order_hdr: dict[str, Any] = {
                     "doc_no": doc_no,
                     "business_date": biz_date,
+                    "posted_at": posted_iso_order,
                     "customer_name": cust_name,
                     "route_name": route_name,
                     "order_status": row_status,
@@ -691,6 +751,11 @@ def build_standard_package_from_dealer_bundle(
                     order_hdr["creator_ref"] = order_creator_ref
                 orders_by_doc[doc_no] = order_hdr
             else:
+                if (
+                    str(orders_by_doc[doc_no].get("posted_at") or "").endswith("T18:00:00+08:00")
+                    and (r.get("submit_time") or "").strip()
+                ):
+                    orders_by_doc[doc_no]["posted_at"] = posted_iso_order
                 if row_status == "pending_confirmation":
                     orders_by_doc[doc_no]["order_status"] = "pending_confirmation"
                 if order_salesman_ref and not orders_by_doc[doc_no].get("salesman_ref"):
@@ -759,7 +824,12 @@ def build_standard_package_from_dealer_bundle(
             total_sale_lines_by_date[biz_date] = total_sale_lines_by_date.get(biz_date, 0) + 1
             if resolved_cost is not None:
                 cost_lines_by_date[biz_date] = cost_lines_by_date.get(biz_date, 0) + 1
-            if row_has_return_evidence or has_inline_ret:
+            if (row_has_return_evidence or has_inline_ret) and not (
+                has_inline_ret
+                and ret_qty is not None
+                and ret_qty != 0
+                and (ret_amt is None or ret_amt == 0)
+            ):
                 return_evidence_lines_by_date[biz_date] = (
                     return_evidence_lines_by_date.get(biz_date, 0) + 1
                 )
@@ -770,19 +840,25 @@ def build_standard_package_from_dealer_bundle(
             r_doc = f"RET-{doc_no}"
             r_qty_abs = abs(ret_qty) if (ret_qty is not None and ret_qty != 0) else None
             r_amt_abs = abs(ret_amt) if (ret_amt is not None and ret_amt != 0) else None
+            inline_ret_missing_amount = r_qty_abs is not None and r_amt_abs is None
+            if inline_ret_missing_amount:
+                inline_ret_missing_amt += 1
             rt_unit, rt_qty, rt_price, rb_unit, rb_qty = _pack_trade_fields(
                 r_qty_abs,
                 r_amt_abs,
                 None,
                 unit_label,
             )
+            ret_status = "pending" if inline_ret_missing_amount else "confirmed"
             if r_doc not in returns_by_doc:
                 returns_by_doc[r_doc] = {
                     "doc_no": r_doc,
                     "business_date": biz_date,
                     "customer_name": cust_name,
-                    "return_status": "confirmed",
+                    "return_status": ret_status,
                 }
+            elif ret_status == "pending":
+                returns_by_doc[r_doc]["return_status"] = "pending"
             line_seq_by_return[r_doc] = line_seq_by_return.get(r_doc, 0) + 1
             ret_row: dict[str, Any] = {
                 "doc_no": r_doc,
@@ -794,10 +870,26 @@ def build_standard_package_from_dealer_bundle(
                 "base_unit": rb_unit,
                 "base_qty": rb_qty,
             }
+            if r_qty_abs is None and rb_qty == "0" and rt_qty != "0":
+                ret_row["refund_kind"] = "amount_only"
+                ret_row["received_base_qty"] = "0"
             if current_order_line_no is not None:
                 ret_row["order_doc_no"] = doc_no
                 ret_row["order_line_no"] = current_order_line_no
             return_lines.append(ret_row)
+
+    if malformed_numeric_rows:
+        raise ValueError(
+            f"sales.csv 存在 {len(malformed_numeric_rows)} 行非法数值格式"
+            f"（{', '.join(malformed_numeric_rows[:5])}），严禁静默清零或捏造数量"
+        )
+    if skipped_summary_sales:
+        disclosures.append(f"sales.csv 已自动过滤 {skipped_summary_sales} 行合计/小计汇总行")
+    if inline_ret_missing_amt:
+        warnings.append(
+            f"sales.csv 有 {inline_ret_missing_amt} 行仅含退货数量缺少退货金额，"
+            "已标 pending 待核，不伪造 0 元退货"
+        )
 
     if skipped_bad_sales:
         warnings.append(f"sales.csv 有 {skipped_bad_sales} 行缺合法营业日期，已跳过未计入")

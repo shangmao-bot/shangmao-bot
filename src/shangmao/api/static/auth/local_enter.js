@@ -4,6 +4,26 @@
 
   const $ = (id) => document.getElementById(id);
 
+  function formatDetail(detail, fallback) {
+    if (detail == null || detail === "") return String(fallback || "请求失败");
+    if (typeof detail === "string") return detail;
+    if (Array.isArray(detail)) {
+      const msgs = detail
+        .map((x) => {
+          if (x && typeof x === "object") {
+            const raw = String(x.msg || "");
+            if (raw.includes("at least")) return "本机直达凭证格式不完整，请重新运行 smb open-cockpit";
+            if (raw) return raw;
+          }
+          return typeof x === "string" ? x : "凭证格式不正确";
+        })
+        .filter(Boolean);
+      return msgs.length ? msgs.join("；") : String(fallback || "本机直达凭证无效");
+    }
+    if (typeof detail === "object" && detail.message) return String(detail.message);
+    return String(fallback || "本机直达失败");
+  }
+
   function showErr(msg) {
     const st = $("local-enter-status");
     const el = $("local-enter-error");
@@ -38,7 +58,7 @@
       });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
-        showErr(data.detail || `本机直达凭证已失效或已被使用（HTTP ${resp.status}）`);
+        showErr(formatDetail(data.detail, `本机直达凭证已失效或已被使用（HTTP ${resp.status}）`));
         return;
       }
       window.location.replace(data.redirect || "/cockpit");

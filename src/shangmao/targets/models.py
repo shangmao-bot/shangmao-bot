@@ -12,9 +12,11 @@ from datetime import date, datetime, timedelta
 from typing import Literal
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+_MAX_MONEY_CENTS = 10**14
+_MAX_COUNT = 10**7
 
 WindowMode = Literal["mtd", "7d", "3d", "1d"]
 PaceHint = Literal["normal", "need_speedup", "unavailable"]
@@ -96,7 +98,7 @@ def classify_target_period(
             pe = base_d + timedelta(days=1)
             as_of = base_d
         elif window_mode == "7d":
-            ps = base_d - timedelta(days=6)
+            ps = max(date(base_d.year, base_d.month, 1), base_d - timedelta(days=6))
             pe = base_d + timedelta(days=1)
             as_of = base_d
         elif window_mode == "mtd":
@@ -114,8 +116,8 @@ def classify_target_period(
     is_cur_month = anchor_period == today_ym
 
     # 严格按序判定四类窗口：
-    # 1. short_window
-    if window_mode in ("3d", "1d") or span_days <= 3:
+    # 1. short_window（显式 7d 在月初 1~3 日仍按 partial_month 保留月度目标与毛利判断）
+    if window_mode in ("3d", "1d") or (window_mode is None and span_days <= 3):
         return TargetPeriodSpec(
             period_start=ps.isoformat(),
             period_end=pe.isoformat(),
@@ -188,17 +190,24 @@ def classify_target_period(
 class BrandPlanUpsertRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    period: str = Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
-    brand_key: str = Field(pattern=r"^(ont|tag|cat):[^\s].*$")
+    period: str = Field(pattern=r"^(20\d{2})-(0[1-9]|1[0-2])$")
+    brand_key: str = Field(max_length=120, pattern=r"^(ont|tag|cat):[^\s](?:.*[^\s])?$")
     brand_display: str = Field(min_length=1, max_length=120)
-    expected_version_no: int = Field(default=0, ge=0)
+    expected_version_no: int = Field(default=0, ge=0, le=_MAX_COUNT)
     target_basis: TargetBasis | None = None
-    target_amount_cents: int | None = Field(default=None, gt=0)
+    target_amount_cents: int | None = Field(default=None, gt=0, le=_MAX_MONEY_CENTS)
     std_front_gm_bps: int | None = Field(default=None, ge=-5000, le=9500)
     std_source: StdSource = "boss_confirmed"
     owner_name: str = Field(default="", max_length=80)
     fee_counterparty: str | None = Field(default=None, max_length=120)
     note: str = Field(default="", max_length=500)
+
+    @field_validator("brand_display")
+    @classmethod
+    def _validate_brand_display_nonempty(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("品牌显示名称不能为空或纯空格")
+        return v
 
     @model_validator(mode="after")
     def _validate_pair(self) -> BrandPlanUpsertRequest:
@@ -212,22 +221,24 @@ class BrandPlanUpsertRequest(BaseModel):
 class FeeClaimUpsertRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    period: str = Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
+    period: str = Field(pattern=r"^(20\d{2})-(0[1-9]|1[0-2])$")
     counterparty: str = Field(min_length=1, max_length=120)
     item_name: str = Field(min_length=1, max_length=160)
-    brand_key: str | None = Field(default=None, pattern=r"^(ont|tag|cat):[^\s].*$")
-    receivable_cents: int = Field(default=0, ge=0)
-    claimed_cents: int | None = Field(default=None, ge=0)
+    brand_key: str | None = Field(
+        default=None, max_length=120, pattern=r"^(ont|tag|cat):[^\s](?:.*[^\s])?$"
+    )
+    receivable_cents: int = Field(default=0, ge=0, le=_MAX_MONEY_CENTS)
+    claimed_cents: int | None = Field(default=None, ge=0, le=_MAX_MONEY_CENTS)
     claim_submitted_at: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
-    received_cents: int = Field(default=0, ge=0)
-    confirmed_comp_cents: int = Field(default=0, ge=0)
-    advanced_cents: int = Field(default=0, ge=0)
-    cost_offset_cents: int = Field(default=0, ge=0)
+    received_cents: int = Field(default=0, ge=0, le=_MAX_MONEY_CENTS)
+    confirmed_comp_cents: int = Field(default=0, ge=0, le=_MAX_MONEY_CENTS)
+    advanced_cents: int = Field(default=0, ge=0, le=_MAX_MONEY_CENTS)
+    cost_offset_cents: int = Field(default=0, ge=0, le=_MAX_MONEY_CENTS)
     due_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     owner_dept: str | None = Field(default=None, max_length=80)
     evidence_status: Literal["pending", "complete", "expired"] = "pending"
     voucher_no: str | None = Field(default=None, max_length=120)
-    voucher_amount_cents: int | None = Field(default=None, gt=0)
+    voucher_amount_cents: int | None = Field(default=None, gt=0, le=_MAX_MONEY_CENTS)
     unique_offset_target: Literal[
         "purchase_cost",
         "platform_or_promo_expense",
@@ -236,12 +247,26 @@ class FeeClaimUpsertRequest(BaseModel):
     ] | None = None
     subsidy_already_in_book_cost: bool = False
 
+    @field_validator("counterparty", "item_name")
+    @classmethod
+    def _validate_nonempty_text(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("往来方与费用项目名称不能为空或纯空格")
+        return v
+
+    @field_validator("claim_submitted_at", "due_date")
+    @classmethod
+    def _validate_calendar_date(cls, v: str | None) -> str | None:
+        if v is not None:
+            date.fromisoformat(v)
+        return v
+
 
 class BrandDecisionCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    period: str = Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
-    brand_key: str = Field(pattern=r"^(ont|tag|cat):[^\s].*$")
+    period: str = Field(pattern=r"^(20\d{2})-(0[1-9]|1[0-2])$")
+    brand_key: str = Field(max_length=120, pattern=r"^(ont|tag|cat):[^\s](?:.*[^\s])?$")
     decision: DecisionKind
     reason: str = Field(default="", max_length=500)
 
@@ -249,12 +274,23 @@ class BrandDecisionCreateRequest(BaseModel):
 class RepGoalUpsertRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    period: str = Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
+    period: str = Field(pattern=r"^(20\d{2})-(0[1-9]|1[0-2])$")
     rep_user_id: str = Field(min_length=1, max_length=120)
-    brand_key: str = Field(default="__ALL__", pattern=r"^(__ALL__|(ont|tag|cat):[^\s].*)$")
-    expected_version_no: int = Field(default=0, ge=0)
-    net_sales_target_cents: int | None = Field(default=None, gt=0)
-    target_dist_stores: int | None = Field(default=None, gt=0)
+    brand_key: str = Field(
+        default="__ALL__",
+        max_length=120,
+        pattern=r"^(__ALL__|(ont|tag|cat):[^\s](?:.*[^\s])?)$",
+    )
+    expected_version_no: int = Field(default=0, ge=0, le=_MAX_COUNT)
+    net_sales_target_cents: int | None = Field(default=None, gt=0, le=_MAX_MONEY_CENTS)
+    target_dist_stores: int | None = Field(default=None, gt=0, le=_MAX_COUNT)
+
+    @field_validator("rep_user_id")
+    @classmethod
+    def _validate_rep_nonempty(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("业务员标识不能为空或纯空格")
+        return v
 
     @model_validator(mode="after")
     def _validate_at_least_one(self) -> RepGoalUpsertRequest:
@@ -283,7 +319,18 @@ class ShortWindowBehaviorOut(BaseModel):
     confirmed_return_count: int
     confirmed_return_cents: int
     new_dist_store_count: int
-    negative_margin_line_count: int | None = None  # 仅 FINANCE_ROLES 赋值，非财务恒为 None 不序列化
+    negative_margin_line_count: int | None = None  # 仅 FINANCE_ROLES 赋值
+
+
+class NonFinanceShortWindowBehaviorOut(BaseModel):
+    """非财务岗（ops / scm）短窗口行为模型：物理剔除负毛利计数敏感键。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ordered_store_count: int
+    confirmed_return_count: int
+    confirmed_return_cents: int
+    new_dist_store_count: int
 
 
 class DecisionSummaryOut(BaseModel):
@@ -390,6 +437,8 @@ class FinanceBrandRowOut(BaseModel):
     risk_code: str
     risk_label: str
     latest_decision: DecisionSummaryOut | None
+    fee_counterparty: str | None = None
+    note: str = ""
 
 
 class FinanceTargetProfitData(BaseModel):
@@ -448,7 +497,7 @@ class ScmTargetProfitData(BaseModel):
     window_type: WindowType
     remaining_days: int
     short_window_behavior_only: bool
-    short_window_behavior: ShortWindowBehaviorOut | None
+    short_window_behavior: NonFinanceShortWindowBehaviorOut | None
     target_period_status: Literal["ready", "partial", "cross_month_unsupported"]
     unattributed_header_only_cents: int
     brands: list[ScmBrandRowOut]
@@ -489,7 +538,7 @@ class OpsTargetProfitData(BaseModel):
     window_type: WindowType
     remaining_days: int
     short_window_behavior_only: bool
-    short_window_behavior: ShortWindowBehaviorOut | None
+    short_window_behavior: NonFinanceShortWindowBehaviorOut | None
     target_period_status: Literal["ready", "partial", "cross_month_unsupported"]
     unattributed_header_only_cents: int
     brands: list[OpsBrandRowOut]

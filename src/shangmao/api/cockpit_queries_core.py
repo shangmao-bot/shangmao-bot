@@ -1255,13 +1255,21 @@ def _compute_delivery_timeliness(
         {"label": "2日发货", "value": two_day, "color": "#e8780c"},
         {"label": "3日及以上", "value": slow_cnt, "color": "#d9363e"},
     ]
-    order_deliv_rate = safe_ratio_pct(covered_orders, total_orders)
+    # 订单归属于客户而非仓库：选定单仓时，分仓出库单总数 / 全司订单总数口径不对等，置空不误导
+    order_deliv_rate = None if filters.warehouse else safe_ratio_pct(covered_orders, total_orders)
     same_day_rate = safe_ratio_pct(same_day, covered_orders)
     within_48h_rate = safe_ratio_pct(same_day + next_day, covered_orders)
     msg = (
-        f"期间共出库 {delivery_cnt} 单，订单出库覆盖率 "
-        f"{f'{order_deliv_rate:.1f}%' if order_deliv_rate is not None else '待核'}，"
-        f"当日发货率 {f'{same_day_rate:.1f}%' if same_day_rate is not None else '待核'}。"
+        f"期间共出库 {delivery_cnt} 单，"
+        + (
+            "单仓视角暂不核算全司订单出库覆盖率，"
+            if filters.warehouse
+            else (
+                "订单出库覆盖率 "
+                f"{f'{order_deliv_rate:.1f}%' if order_deliv_rate is not None else '待核'}，"
+            )
+        )
+        + f"当日发货率 {f'{same_day_rate:.1f}%' if same_day_rate is not None else '待核'}。"
     )
     return {
         "available": True,

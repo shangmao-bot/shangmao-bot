@@ -608,17 +608,14 @@ def normalize_sales_rows(sales_records, goods_index_by_id, goods_index_by_name, 
         row["order_status"] = order_status
 
         # detail 端点字段名跟 summary 略有差别，做并集兼容；严格保持基本单位口径一致。
-        qty = pick_number(
-            src,
-            (
-                "financeSalesBaseQuantity", "financeSalesQuantity",
-                "salesPlanBaseQuantity", "salesPlanQuantity",
-                "planBaseQuantity", "planQuantity",
-                "saleNum", "quantity", "qty", "num",
-            ),
-            0,
-            skip_zero=True,
+        qty_keys = (
+            "financeSalesBaseQuantity", "financeSalesQuantity",
+            "salesPlanBaseQuantity", "salesPlanQuantity",
+            "planBaseQuantity", "planQuantity",
+            "saleNum", "quantity", "qty", "num",
         )
+        raw_qty_present = pick_first(src, qty_keys, None) not in ("", None)
+        qty = pick_number(src, qty_keys, 0)
         raw_price = pick_first(src, ("baseSalesPrice", "salePrice", "unitPrice", "price"), None)
         raw_price_present = raw_price not in ("", None)
         unit_price = safe_float(raw_price) if raw_price_present else 0.0
@@ -626,40 +623,19 @@ def normalize_sales_rows(sales_records, goods_index_by_id, goods_index_by_name, 
         cost_price = safe_float(
             pick_first(src, ("baseCostPrice", "basePurchase", "costPrice", "purchasePrice"), 0)
         )
-        raw_amount_present = (
-            pick_first(
-                src,
-                (
-                    "financeSalesAmount",
-                    "salesPlanAmount", "planAmount",
-                    "saleAmount", "amount", "totalAmount",
-                ),
-                None,
-            )
-            not in ("", None)
+        amount_keys = (
+            "financeSalesAmount",
+            "salesPlanAmount", "planAmount",
+            "saleAmount", "amount", "totalAmount",
         )
-        amount = pick_number(
-            src,
-            (
-                "financeSalesAmount",
-                "salesPlanAmount", "planAmount",
-                "saleAmount", "amount", "totalAmount",
-            ),
-            0,
-            skip_zero=True,
-        )
-        cost_amount = pick_number(
-            src,
-            ("financeCostAmount", "costAmount", "totalCost"),
-            0,
-            skip_zero=True,
-        )
-        gross_profit = pick_number(
-            src,
-            ("financeProfit", "estimatedProfit", "grossProfit", "profitAmount", "profit"),
-            0,
-            skip_zero=True,
-        )
+        raw_amount_present = pick_first(src, amount_keys, None) not in ("", None)
+        amount = pick_number(src, amount_keys, 0)
+        cost_keys = ("financeCostAmount", "costAmount", "totalCost")
+        raw_cost_present = pick_first(src, cost_keys, None) not in ("", None)
+        cost_amount = pick_number(src, cost_keys, 0)
+        profit_keys = ("financeProfit", "estimatedProfit", "grossProfit", "profitAmount", "profit")
+        raw_profit_present = pick_first(src, profit_keys, None) not in ("", None)
+        gross_profit = pick_number(src, profit_keys, 0)
 
         # 用商品档案补 category/brand/基本单位成本/基本单位名
         goods_ref = None
@@ -682,17 +658,21 @@ def normalize_sales_rows(sales_records, goods_index_by_id, goods_index_by_name, 
             or (goods_ref.get("base_unit", "") if goods_ref else "")
         )
 
-        if not amount and qty and unit_price:
+        if (not raw_amount_present) and (not amount) and qty and unit_price:
             amount = qty * unit_price
-        if not cost_amount and qty and cost_price:
+        if (not raw_cost_present) and (not cost_amount) and qty and cost_price:
             cost_amount = qty * cost_price
         if cost_amount and qty and not cost_price:
             cost_price = cost_amount / qty
         # 严禁缺成本时伪造 100% 毛利：仅当存在有效记账成本时才推算毛利
-        if not gross_profit and amount and cost_amount:
+        if (not raw_profit_present) and (not gross_profit) and amount and cost_amount:
             gross_profit = amount - cost_amount
 
-        row["quantity"] = str(round(qty, 4)) if qty else ""
+        row["quantity"] = (
+            str(round(qty, 4))
+            if qty
+            else ("0" if raw_qty_present else "")
+        )
         # 严守显式 0（如免费赠品 0 元）与缺失 None 区分：有字段且为 0 时保留 "0.00"
         row["unit_price"] = (
             str(round(unit_price, 4))
@@ -705,8 +685,16 @@ def normalize_sales_rows(sales_records, goods_index_by_id, goods_index_by_name, 
             if amount
             else ("0.00" if raw_amount_present else "")
         )
-        row["cost_amount"] = str(round(cost_amount, 2)) if cost_amount else ""
-        row["gross_profit"] = str(round(gross_profit, 2)) if gross_profit else ""
+        row["cost_amount"] = (
+            str(round(cost_amount, 2))
+            if cost_amount
+            else ("0.00" if raw_cost_present else "")
+        )
+        row["gross_profit"] = (
+            str(round(gross_profit, 2))
+            if gross_profit
+            else ("0.00" if raw_profit_present else "")
+        )
 
         # 舟谱不记配送/促销费金额，保留列名置空，等客户手填或使用代理变量
         row["delivery_cost"] = ""

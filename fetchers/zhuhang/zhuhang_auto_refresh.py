@@ -27,7 +27,7 @@ from http.cookiejar import CookieJar
 from urllib import parse, request
 from xml.etree import ElementTree as ET
 
-from fetch_kit import clean_erp_number, urlopen_with_retry
+from fetch_kit import clean_erp_number, page_fingerprint_sha256, urlopen_with_retry
 from metric_contract import build_core_fact_support, build_metric_support
 from readonly_guard import validate_http_url
 
@@ -38,6 +38,7 @@ REPORTS_DIR = os.path.join(DATA_DIR, "reports")
 CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
 LAST_REFRESH_FILE = os.path.join(DATA_DIR, ".last_refresh")
 LOG_FILE = os.path.join(REPORTS_DIR, "zhuhang_refresh.log")
+_PAGINATION_WARNINGS = []
 
 DEFAULT_BASE_URL = ""
 
@@ -234,6 +235,7 @@ def extract_xml_rows(text, last_detailsplit=False):
 
 def fetch_paged(client, path, base_data, name, max_pages=500):
     all_rows = []
+    seen_fps = set()
     total = None
     page_size = None
     page = 1
@@ -249,6 +251,13 @@ def fetch_paged(client, path, base_data, name, max_pages=500):
             log(f"  {name}: 预计 {total} 行，每页 {page_size} 行")
         if not rows:
             break
+        fp = page_fingerprint_sha256(rows)
+        if fp in seen_fps:
+            warn_msg = f"{name} 第 {page} 页与前页完全重复，已熔断停止翻页"
+            _PAGINATION_WARNINGS.append(warn_msg)
+            log(f"  ⚠️ {warn_msg}")
+            break
+        seen_fps.add(fp)
         all_rows.extend(rows)
         if total and len(all_rows) >= total:
             break
@@ -256,6 +265,11 @@ def fetch_paged(client, path, base_data, name, max_pages=500):
             break
         page += 1
         time.sleep(0.1)
+    else:
+        if page > max_pages and total and len(all_rows) < total:
+            warn_msg = f"{name} 达到安全翻页上限 {max_pages} 页，可能未抓全（已抓 {len(all_rows)}/{total}）"
+            _PAGINATION_WARNINGS.append(warn_msg)
+            log(f"  ⚠️ {warn_msg}")
     log(f"  {name}: 已抓 {len(all_rows)} 行")
     return all_rows
 
@@ -344,13 +358,16 @@ def build_brand_index(inventory_rows):
 
 
 def _opt_num(raw, digits=None):
-    """三态保留：缺值返回空串（待核），显式 0 保留为 '0'，严禁把缺失成本捏造为 0。"""
+    """三态保留：缺值或不可解析文本返回空串（待核），显式 0 保留为 '0'，严禁把缺失成本捏造为 0。"""
     if raw in (None, ""):
         return ""
     text = str(raw).strip()
     if not text:
         return ""
-    return fmt_num(safe_float(text), digits) if digits is not None else fmt_num(safe_float(text))
+    parsed = clean_erp_number(text, default=None)
+    if parsed is None:
+        return ""
+    return fmt_num(parsed, digits) if digits is not None else fmt_num(parsed)
 
 
 def transform_sales(rows, inventory_rows):
@@ -521,6 +538,8 @@ def build_contract_check(rows_by_kind, raw_counts, dry_run):
         blocking_errors.append("助航客户资料原始表为空")
     if dry_run:
         warnings.append("dry-run 只验证接口和字段，不写标准 CSV，不能作为客户正式经营分析依据")
+    else:
+        warnings.extend(_PAGINATION_WARNINGS)
 
     if blocking_errors:
         status = "blocked"
@@ -591,6 +610,7 @@ def write_contract_reports(rows_by_kind, raw_counts, dry_run, start_date, end_da
 
 def main():
     global DATA_DIR, RAW_DIR, REPORTS_DIR, CONFIG_FILE, LAST_REFRESH_FILE, LOG_FILE
+    _PAGINATION_WARNINGS.clear()
     parser = argparse.ArgumentParser(description="助航 ERP 数据自动刷新")
     parser.add_argument("--config", default=CONFIG_FILE)
     parser.add_argument("--out-dir", default="", help="输出目录（默认读 DEALER_DATA_DIR）")

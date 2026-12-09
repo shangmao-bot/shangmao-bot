@@ -330,6 +330,7 @@ def _finalize_import(
     fallback_catalog: Any,
     session: Session | None,
     skipped_subtotals: dict[str, int],
+    allow_confirmed_update: bool = False,
 ) -> ConnectorRunResult:
     if dry_run or not report.allows_business_conclusions() or pkg is None:
         return ConnectorRunResult(
@@ -348,6 +349,7 @@ def _finalize_import(
                 pkg,
                 quarantine_unresolved=quarantine_unresolved,
                 fallback_catalog=fallback_catalog if quarantine_unresolved else None,
+                allow_confirmed_update=allow_confirmed_update,
             )
     except (ImportRejected, PackageContractError) as exc:
         report.blocking_errors.append(f"标准包导入阻断: {exc}")
@@ -451,6 +453,7 @@ def run_file_import_connector(
     source_system: str | None = None,
     session: Session | None = None,
     instance_dir: Path | None = None,
+    allow_confirmed_update: bool = False,
 ) -> ConnectorRunResult:
     """运行路线 A（file_import）连接器：校验、读包、契约门禁、按需入库。"""
     pre_errors: list[str] = []
@@ -682,6 +685,7 @@ def run_file_import_connector(
         fallback_catalog=mapping.catalog if mapping is not None else None,
         session=session,
         skipped_subtotals=skipped,
+        allow_confirmed_update=allow_confirmed_update,
     )
 
 
@@ -695,6 +699,7 @@ def run_local_mcp_demo_connector(
     include_unconfirmed_sku: bool = False,
     source: SyntheticLocalErpSource | None = None,
     session: Session | None = None,
+    allow_confirmed_update: bool = False,
 ) -> ConnectorRunResult:
     """运行路线 E（local_mcp）参考样板连接器。"""
     manifest = load_manifest(manifest_path)
@@ -766,6 +771,7 @@ def run_local_mcp_demo_connector(
         fallback_catalog=None,
         session=session,
         skipped_subtotals={},
+        allow_confirmed_update=allow_confirmed_update,
     )
 
 
@@ -781,6 +787,7 @@ def run_connector(
     source_system: str | None = None,
     include_unconfirmed_sku: bool = False,
     session: Session | None = None,
+    allow_confirmed_update: bool = False,
 ) -> ConnectorRunResult:
     """统一连接器调度入口；readonly_api 明确阻断并提示走独立只读导出进程。"""
     manifest = load_manifest(manifest_path)
@@ -817,6 +824,7 @@ def run_connector(
             source_system=source_system,
             session=session,
             instance_dir=instance_dir,
+            allow_confirmed_update=allow_confirmed_update,
         )
 
     return run_local_mcp_demo_connector(
@@ -827,4 +835,5 @@ def run_connector(
         quarantine_unresolved=quarantine_unresolved,
         include_unconfirmed_sku=include_unconfirmed_sku,
         session=session,
+        allow_confirmed_update=allow_confirmed_update,
     )

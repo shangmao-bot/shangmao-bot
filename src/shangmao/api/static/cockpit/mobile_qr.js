@@ -145,10 +145,10 @@
           const previewQr = primary
             ? `
               <details class="mb-card" style="margin-top:10px;">
-                <summary style="cursor:pointer;font-weight:600;">查看开通后的预览二维码与手动启动命令（技术人员看）</summary>
+                <summary style="cursor:pointer;font-weight:600;">查看开通后的手动启动命令与内网地址预览（技术人员看）</summary>
                 <div style="margin-top:10px;">
                   <p class="mb-hint">终端启动命令：<code>uv run smb serve --lan --port ${esc(boundPort)}</code></p>
-                  <div class="qr-svg-wrap">${primary.svg}</div>
+                  <p class="mb-hint">提示：以 <code>--lan</code> 重启并刷新本页后，此处将自动生成可用二维码。</p>
                   <div class="qr-url-row">
                     <code>${esc(primary.login_url)}</code>
                     <button type="button" class="btn-mini" data-qr-copy="${esc(primary.login_url)}">复制链接</button>

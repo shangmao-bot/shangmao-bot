@@ -144,7 +144,9 @@ def test_fetch_kit_retry_and_cleaning_contracts(monkeypatch: pytest.MonkeyPatch)
     assert fetch_kit.clean_erp_number("9,000.00") == pytest.approx(9000.0)
     assert fetch_kit.clean_erp_number("¥1,234.50") == pytest.approx(1234.5)
     assert fetch_kit.clean_erp_number("16587袋") == pytest.approx(16587.0)
-    assert fetch_kit.clean_erp_number("-12.5%") == pytest.approx(-12.5)
+    assert fetch_kit.clean_erp_number("-12.5%", default=None) is None
+    assert fetch_kit.clean_erp_number("50%") == pytest.approx(0.0)
+    assert fetch_kit.clean_erp_number("(12.50)") == pytest.approx(-12.5)
     assert fetch_kit.clean_erp_number("1e-05") == pytest.approx(1e-5)
     assert fetch_kit.clean_erp_number("1.5e+06") == pytest.approx(1_500_000.0)
     assert fetch_kit.clean_erp_number("", default=None) is None

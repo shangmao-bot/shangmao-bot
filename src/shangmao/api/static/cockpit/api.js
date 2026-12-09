@@ -153,19 +153,23 @@
   }
 
   function buildSwitchUrl(targetPath) {
+    const raw = String(targetPath || "");
+    const qIdx = raw.indexOf("?");
+    const basePath = qIdx >= 0 ? raw.slice(0, qIdx) : raw;
+    const baseQuery = qIdx >= 0 ? raw.slice(qIdx + 1) : "";
     if (
       typeof URLSearchParams !== "function" ||
       !global.location ||
       typeof global.location.search !== "string"
     ) {
-      return withDemo(targetPath);
+      return withDemo(raw);
     }
     const curQ = new URLSearchParams(global.location.search);
-    const keepQ = new URLSearchParams();
+    const keepQ = new URLSearchParams(baseQuery);
     if (curQ.get("demo") === "1") keepQ.set("demo", "1");
     if (curQ.get("local") === "1") keepQ.set("local", "1");
     const qs = keepQ.toString();
-    return qs ? `${targetPath}?${qs}` : targetPath;
+    return qs ? `${basePath}?${qs}` : basePath;
   }
 
   function formatDetail(detail, fallback) {
@@ -466,11 +470,43 @@
     }
   }
 
+  function redirectToLogin(nextPath) {
+    const raw =
+      typeof nextPath === "string" && nextPath.startsWith("/") && !nextPath.startsWith("//")
+        ? nextPath
+        : typeof window !== "undefined" && window.location
+          ? window.location.pathname + window.location.search
+          : "/cockpit";
+    if (
+      typeof window !== "undefined" &&
+      window.location &&
+      typeof window.location.replace === "function"
+    ) {
+      window.location.replace(`/login?next=${encodeURIComponent(raw)}`);
+      return true;
+    }
+    return false;
+  }
+
+  function redirectToSetup() {
+    if (
+      typeof window !== "undefined" &&
+      window.location &&
+      typeof window.location.replace === "function"
+    ) {
+      window.location.replace("/setup");
+      return true;
+    }
+    return false;
+  }
+
   global.SMBAPI = {
     escHtml,
     isDemoQuery,
     withDemo,
     buildSwitchUrl,
+    redirectToLogin,
+    redirectToSetup,
     get: (path, filterState, opts) => req("GET", `${path}${queryString(filterState)}`, undefined, undefined, opts),
     post: (path, body, extraHeaders, opts) => req("POST", path, body, extraHeaders, opts),
     put: (path, body, extraHeaders, opts) => req("PUT", path, body, extraHeaders, opts),

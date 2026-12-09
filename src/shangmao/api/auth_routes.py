@@ -371,6 +371,8 @@ def build_auth_router(
 
         default_home = "/m" if is_mobile_user_agent(ua) else "/cockpit"
         target = sanitize_next_url(body.next_url, default=default_home)
+        if is_mobile_user_agent(ua) and target == "/cockpit":
+            target = "/m"
         resp = JSONResponse(
             content={
                 "ok": True,
@@ -925,6 +927,12 @@ def build_auth_router(
                 raise HTTPException(400, "尚未配置外网 HTTPS 入口，请先在管理员后台完成外网设置")
             base_url = remote_cfg.public_base_url
         elif body.mode == "lan":
+            if not lan_enabled:
+                raise HTTPException(
+                    400,
+                    "当前服务仅监听本机回环地址（127.0.0.1），手机无法连接局域网二维码。"
+                    "请先在终端以 `uv run smb serve --lan` 重启服务后再生成局域网扫码授权码。",
+                )
             lan_ips = detect_lan_ipv4_addresses()
             chosen_ip = body.lan_ip.strip()
             if chosen_ip:

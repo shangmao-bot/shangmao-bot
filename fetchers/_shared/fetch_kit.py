@@ -21,8 +21,52 @@ from urllib import error, request
 from readonly_guard import redact_secrets
 
 RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
+DEFAULT_MAX_PAGES = 500
 
 _LEADING_NUM_RE = re.compile(r"^([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)")
+
+
+def atomic_write_text(path: Any, content: str, *, encoding: str = "utf-8") -> None:
+    """Write text atomically via a temporary sibling file and os.replace."""
+    import os
+    from pathlib import Path
+
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(content, encoding=encoding)
+        os.replace(tmp, target)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def atomic_write_csv(
+    path: Any,
+    fieldnames: list[str],
+    rows: list[dict[str, Any]],
+    *,
+    encoding: str = "utf-8-sig",
+) -> None:
+    """Write CSV rows atomically via a temporary sibling file and os.replace."""
+    import csv
+    import os
+    from pathlib import Path
+
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    try:
+        with tmp.open("w", encoding=encoding, newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=fieldnames)
+            writer.writeheader()
+            for row in rows:
+                writer.writerow({col: row.get(col, "") for col in fieldnames})
+        os.replace(tmp, target)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _parse_retry_after(headers: Any) -> float | None:
@@ -137,13 +181,18 @@ def clean_erp_number(val: Any, *, default: float | None = 0.0) -> float | None:
     if isinstance(val, (int, float)):
         fval = float(val)
         return fval if math.isfinite(fval) else default
+    raw_text = str(val).strip()
+    if "%" in raw_text:
+        return default
+    if (raw_text.startswith("(") and raw_text.endswith(")")) or (
+        raw_text.startswith("（") and raw_text.endswith("）")
+    ):
+        raw_text = f"-{raw_text[1:-1].strip()}"
     text = (
-        str(val)
-        .replace(",", "")
+        raw_text.replace(",", "")
         .replace("¥", "")
         .replace("￥", "")
         .replace("$", "")
-        .replace("%", "")
         .strip()
     )
     if not text:

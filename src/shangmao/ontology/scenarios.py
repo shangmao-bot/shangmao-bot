@@ -31,7 +31,7 @@ from shangmao.ontology.inspect import inspect_ontology
 from shangmao.ontology.primitives import customer_dim_join_sql, run_primitive
 from shangmao.ontology.registry import load_core_ontology
 from shangmao.reconcile.business_facts import count_differences, settlement_evidence
-from shangmao.security.signed_link import sign_detail_link
+from shangmao.security.signed_link import LinkSecretNotConfiguredError, sign_detail_link
 
 
 def _html_table(
@@ -52,9 +52,13 @@ def _html_table(
                 for number in value if isinstance(value, list) else [value]:
                     if number in (None, "", "-"):
                         continue
-                    url = sign_detail_link("/d", f"{doc_prefix}:{number}")
-                    url += "&demo=1" if demo else ""
-                    links.append(f"<a href='{escape(url)}'>{escape(str(number))}</a>")
+                    try:
+                        url = sign_detail_link("/d", f"{doc_prefix}:{number}")
+                    except LinkSecretNotConfiguredError:
+                        links.append(escape(str(number)))
+                    else:
+                        url += "&demo=1" if demo else ""
+                        links.append(f"<a href='{escape(url)}'>{escape(str(number))}</a>")
                 display = "、".join(links) if links else "-"
             else:
                 display = escape(str(value)) if value is not None else "待核"

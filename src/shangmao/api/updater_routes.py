@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 from typing import Annotated, Any
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
@@ -100,6 +101,8 @@ def _translate_updater_error(exc: Exception) -> HTTPException:
         return HTTPException(400, str(exc))
     if isinstance(exc, (PackInstallError, AppUpdateError)):
         return HTTPException(400, str(exc))
+    if isinstance(exc, httpx.HTTPError):
+        return HTTPException(400, f"连接更新源失败：{exc}")
     raise exc
 
 
@@ -115,6 +118,7 @@ def build_updater_router(
         install_or_upgrade_pack,
         install_or_upgrade_pack_bytes,
         list_installed_packs,
+        record_update_source_check_error,
         rollback_pack,
         uninstall_pack,
         upsert_update_source,
@@ -222,6 +226,17 @@ def build_updater_router(
                 packs_out = [a.to_dict() for a in avail]
             except Exception as exc:
                 packs_err = str(exc)
+                try:
+                    with rls_session(
+                        viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+                    ) as err_s:
+                        if body.source_id == "official":
+                            ensure_default_official_source(err_s, viewer)
+                        record_update_source_check_error(
+                            err_s, viewer.tenant_id, body.source_id, packs_err
+                        )
+                except Exception:
+                    pass
 
         app_out: dict[str, Any] | None = None
         app_err: str | None = None

@@ -30,8 +30,8 @@ from shangmao.connectors.adapters._common import (
     _fmt_yuan,
     _iter_jsonl_dicts,
     _open_csv_stream_with_meta,
-    _parse_conv_factor,
     _round_cents,
+    parse_conv_factor_checked,
 )
 from shangmao.connectors.adapters._lakala_parsers import (
     _POS_OUT_HEADER_SETS,
@@ -462,6 +462,8 @@ def load_lakala_package(
     malformed_refund_rows = 0
     malformed_refund_details: list[str] = []
     sales_cost_rows_loaded = 0
+    sales_lines_by_date: dict[str, int] = {}
+    cost_lines_by_date: dict[str, int] = {}
     cancelled_order_ids: set[str] = set()
     cancelled_order_lines = 0
     promo_rows_loaded = 0
@@ -657,7 +659,8 @@ def load_lakala_package(
                     sku = str(item.get("skuCode") or "").strip()
                     sku_name = str(item.get("skuName") or sku)
                     unit = str(item.get("salesUnit") or "件")
-                    conv_dec = _parse_conv_factor(item.get("unitChangeRatio"))
+                    raw_conv = item.get("unitChangeRatio")
+                    conv_dec, conv_bad = parse_conv_factor_checked(raw_conv)
                     base_unit = (
                         str(item.get("mainUnit") or "最小单位").strip()
                         if conv_dec > Decimal(1)
@@ -665,6 +668,8 @@ def load_lakala_package(
                     )
                     qty_dec, qty_bad = parse_optional_decimal(item.get("quantity"))
                     price_cents_dec, price_bad = parse_optional_decimal(item.get("actualUnitPrice"))
+                    atp_dec, atp_bad = parse_optional_decimal(item.get("actualTotalPrice"))
+                    ref_amt_dec, ref_amt_bad = parse_optional_decimal(item.get("refundAmount"))
                     ikey = (shop_id, doc_no, item_id)
                     isig = (
                         sku,
@@ -687,9 +692,18 @@ def load_lakala_package(
                             "base_category": str(item.get("categoryName") or "日配食品"),
                         },
                     )
-                    if qty_dec is None or qty_bad or price_cents_dec is None or price_bad:
+                    if (
+                        conv_bad
+                        or qty_dec is None
+                        or qty_bad
+                        or atp_bad
+                        or (atp_dec is None and (price_cents_dec is None or price_bad))
+                    ):
                         missing_price_or_qty_rows += 1
-                        missing_price_or_qty_details.append(f"{doc_no}/{sku or item_id}")
+                        detail_tag = f"{doc_no}/{sku or item_id}" + (
+                            f"(换算异常:{raw_conv!r})" if conv_bad else ""
+                        )
+                        missing_price_or_qty_details.append(detail_tag)
                         control_sales_valid = False
                         sales_order_lines.append(
                             {
@@ -715,20 +729,56 @@ def load_lakala_package(
                         )
                         continue
 
+                    if atp_dec is not None:
+                        pos_ref = (
+                            ref_amt_dec
+                            if (
+                                not ref_amt_bad
+                                and ref_amt_dec is not None
+                                and ref_amt_dec > Decimal(0)
+                            )
+                            else Decimal(0)
+                        )
+                        if pos_ref > Decimal(0):
+                            unit_gross_cap = (
+                                qty_dec * price_cents_dec
+                                if (price_cents_dec is not None and qty_dec > Decimal(0))
+                                else None
+                            )
+                            if unit_gross_cap is None or (atp_dec + pos_ref) <= unit_gross_cap:
+                                pre_return_cents = atp_dec + pos_ref
+                            else:
+                                pre_return_cents = atp_dec
+                        else:
+                            pre_return_cents = atp_dec
+                    else:
+                        assert price_cents_dec is not None
+                        pre_return_cents = qty_dec * price_cents_dec
+
                     base_qty = qty_dec * conv_dec
-                    control_sales_cents += _round_cents(qty_dec * price_cents_dec)
+                    t_unit, t_qty, t_price = _exact_trade_fields(
+                        qty_dec, pre_return_cents / Decimal(100), unit
+                    )
+                    control_sales_cents += _round_cents(pre_return_cents)
+                    is_gift_line = bool(item.get("isGift")) or (
+                        pre_return_cents == Decimal(0)
+                    )
                     sol_row: dict[str, Any] = {
                         "doc_no": doc_no,
                         "line_no": item_id,
                         "sku": sku,
-                        "trade_unit": unit,
-                        "trade_qty": _fmt_qty(qty_dec),
-                        "trade_unit_price": _cents_to_yuan_str(price_cents_dec),
+                        "trade_unit": t_unit,
+                        "trade_qty": t_qty,
+                        "trade_unit_price": t_price,
                         "base_unit": base_unit,
                         "base_qty": _fmt_qty(base_qty),
                         "ordered_base_qty": _fmt_qty(base_qty),
                         "lakala_item_id": item_id,
-                        "actualUnitPrice_cents": str(_round_cents(price_cents_dec)),
+                        "actualUnitPrice_cents": (
+                            str(_round_cents(price_cents_dec))
+                            if price_cents_dec is not None
+                            else ""
+                        ),
                         "actualTotalPrice_cents": (
                             str(item.get("actualTotalPrice"))
                             if item.get("actualTotalPrice") is not None
@@ -736,10 +786,16 @@ def load_lakala_package(
                         ),
                     }
                     tc_dec, tc_bad = parse_optional_decimal(item.get("totalCost"))
-                    if not tc_bad and tc_dec is not None and tc_dec > Decimal(0) and base_qty > 0:
+                    has_line_cost = (
+                        not tc_bad and tc_dec is not None and tc_dec > Decimal(0) and base_qty > 0
+                    )
+                    if not is_gift_line or has_line_cost:
+                        sales_lines_by_date[bdate] = sales_lines_by_date.get(bdate, 0) + 1
+                    if has_line_cost and tc_dec is not None:
                         uc_yuan = (tc_dec / Decimal(100)) / base_qty
                         sol_row["unit_cost"] = _fmt_yuan(uc_yuan)
                         sales_cost_rows_loaded += 1
+                        cost_lines_by_date[bdate] = cost_lines_by_date.get(bdate, 0) + 1
                         prev_c, prev_q = sales_sku_cost_acc.get(sku, (Decimal(0), Decimal(0)))
                         sales_sku_cost_acc[sku] = (
                             prev_c + tc_dec / Decimal(100),
@@ -750,7 +806,8 @@ def load_lakala_package(
                     sales_order_lines.append(sol_row)
 
                     ref_qty_dec, ref_qty_bad = parse_optional_decimal(item.get("refundedQuantity"))
-                    ref_amt_dec, ref_amt_bad = parse_optional_decimal(item.get("refundAmount"))
+                    if ref_amt_dec is None and item.get("refundAmount") not in (None, ""):
+                        ref_amt_dec, ref_amt_bad = parse_optional_decimal(item.get("refundAmount"))
                     if (
                         ref_qty_bad
                         or ref_amt_bad
@@ -789,14 +846,16 @@ def load_lakala_package(
                             )
                         if has_pos_ref_qty:
                             effective_ref_amt_cents = ref_amt_cents
-                            ret_unit_cents = ref_amt_cents / ref_qty
-                            ret_trade_qty = ref_qty
+                            rt_unit, rt_qty_s, rt_price_s = _exact_trade_fields(
+                                ref_qty, ref_amt_cents / Decimal(100), unit
+                            )
                             ret_base_qty = ref_qty * conv_dec
                             refund_kind = "qty_and_amount"
                         else:
                             effective_ref_amt_cents = ref_amt_cents
-                            ret_unit_cents = ref_amt_cents
-                            ret_trade_qty = Decimal("1")
+                            rt_unit = unit
+                            rt_qty_s = "1"
+                            rt_price_s = _cents_to_yuan_str(ref_amt_cents)
                             ret_base_qty = Decimal("0")
                             refund_kind = "amount_only"
                         eff_ref_int = _round_cents(effective_ref_amt_cents)
@@ -818,9 +877,9 @@ def load_lakala_package(
                                 "sku": sku,
                                 "order_doc_no": doc_no,
                                 "order_line_no": item_id,
-                                "trade_unit": unit,
-                                "trade_qty": _fmt_qty(ret_trade_qty),
-                                "trade_unit_price": _cents_to_yuan_str(ret_unit_cents),
+                                "trade_unit": rt_unit,
+                                "trade_qty": rt_qty_s,
+                                "trade_unit_price": rt_price_s,
                                 "base_unit": base_unit,
                                 "base_qty": _fmt_qty(ret_base_qty),
                                 "received_base_qty": "0" if refund_kind == "amount_only" else None,
@@ -1001,7 +1060,13 @@ def load_lakala_package(
                         sales_orders[doc_no]["salesman_ref"] = sm_ref
 
                 sale_unit = (row.get("sale_unit") or "件").strip() or "件"
-                conv_dec = _parse_conv_factor(row.get("unit_conversion"))
+                raw_conv = row.get("unit_conversion")
+                conv_dec, conv_bad = parse_conv_factor_checked(raw_conv)
+                if conv_bad:
+                    missing_price_or_qty_rows += 1
+                    missing_price_or_qty_details.append(f"{doc_no}/{sku}(换算异常:{raw_conv!r})")
+                    control_sales_valid = False
+                    continue
                 base_qty = qty_dec * conv_dec
                 base_unit = "最小单位" if conv_dec > Decimal(1) else sale_unit
                 t_unit, t_qty, t_price = _exact_trade_fields(qty_dec, pre_return_yuan, sale_unit)
@@ -1038,9 +1103,13 @@ def load_lakala_package(
                 }
                 if is_gift:
                     sol_row["is_free_gift"] = True
-                if raw_base_cost is not None and raw_base_cost > Decimal(0):
+                has_csv_cost = raw_base_cost is not None and raw_base_cost > Decimal(0)
+                if not is_gift or has_csv_cost:
+                    sales_lines_by_date[bdate] = sales_lines_by_date.get(bdate, 0) + 1
+                if has_csv_cost and raw_base_cost is not None:
                     sol_row["unit_cost"] = _fmt_yuan(raw_base_cost)
                     sales_cost_rows_loaded += 1
+                    cost_lines_by_date[bdate] = cost_lines_by_date.get(bdate, 0) + 1
                     prev_c, prev_q = sales_sku_cost_acc.get(sku, (Decimal(0), Decimal(0)))
                     sales_sku_cost_acc[sku] = (
                         prev_c + raw_base_cost * base_qty,
@@ -1211,7 +1280,8 @@ def load_lakala_package(
                             item.get("skuName") or item.get("productName") or sku
                         ).strip()
                         sale_unit = str(item.get("salesUnit") or "件").strip() or "件"
-                        conv_dec = _parse_conv_factor(item.get("unitChangeRatio"))
+                        raw_conv = item.get("unitChangeRatio")
+                        conv_dec, conv_bad = parse_conv_factor_checked(raw_conv)
                         base_unit = (
                             str(item.get("mainUnit") or "最小单位").strip()
                             if conv_dec > Decimal(1)
@@ -1225,9 +1295,18 @@ def load_lakala_package(
                             item.get("refundedQuantity")
                         )
 
-                        if qty_bad or qty_dec is None or qty_dec <= Decimal(0) or not sku:
+                        if (
+                            conv_bad
+                            or qty_bad
+                            or qty_dec is None
+                            or qty_dec <= Decimal(0)
+                            or not sku
+                        ):
                             missing_price_or_qty_rows += 1
-                            missing_price_or_qty_details.append(f"{doc_no}/{sku or item_id}")
+                            missing_price_or_qty_details.append(
+                                f"{doc_no}/{sku or item_id}"
+                                + (f"(换算异常:{raw_conv!r})" if conv_bad else "")
+                            )
                             control_sales_valid = False
                             continue
                         if (
@@ -1307,15 +1386,19 @@ def load_lakala_package(
                         if is_gift:
                             sol_row["is_free_gift"] = True
                         tc_dec, tc_bad = parse_optional_decimal(item.get("totalCost"))
-                        if (
+                        has_jsonl_cost = (
                             not tc_bad
                             and tc_dec is not None
                             and tc_dec > Decimal(0)
                             and base_qty > Decimal(0)
-                        ):
+                        )
+                        if not is_gift or has_jsonl_cost:
+                            sales_lines_by_date[bdate] = sales_lines_by_date.get(bdate, 0) + 1
+                        if has_jsonl_cost and tc_dec is not None:
                             uc_yuan = (tc_dec / Decimal(100)) / base_qty
                             sol_row["unit_cost"] = _fmt_yuan(uc_yuan)
                             sales_cost_rows_loaded += 1
+                            cost_lines_by_date[bdate] = cost_lines_by_date.get(bdate, 0) + 1
                             prev_c, prev_q = sales_sku_cost_acc.get(sku, (Decimal(0), Decimal(0)))
                             sales_sku_cost_acc[sku] = (
                                 prev_c + tc_dec / Decimal(100),
@@ -2057,7 +2140,10 @@ def load_lakala_package(
                     "reason": "该业务日已导入已确认销售商品明细行",
                 }
             )
-            if sales_cost_rows_loaded > 0:
+            if (
+                sales_lines_by_date.get(bd, 0) > 0
+                and cost_lines_by_date.get(bd, 0) >= sales_lines_by_date[bd]
+            ):
                 coverage.append(
                     {
                         "domain": "cost",

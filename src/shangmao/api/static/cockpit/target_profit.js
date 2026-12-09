@@ -340,7 +340,10 @@
       basis: b.target_basis || "net_sales",
       amt: b.target_amount_cents,
       gm: b.std_front_gm_bps,
+      stdSource: b.std_source || "boss_confirmed",
       owner: b.owner_name || "",
+      cp: b.fee_counterparty || "",
+      note: b.note || "",
     }));
 
     const fBrand = el("label", "tp-field is-full", "选择品牌");
@@ -413,6 +416,14 @@
     fCp.appendChild(inpCp);
     form.appendChild(fCp);
 
+    const fNote = el("label", "tp-field is-full", "口径说明与备注（可选）");
+    const inpNote = document.createElement("input");
+    inpNote.type = "text";
+    inpNote.maxLength = 500;
+    inpNote.placeholder = "例如：含季度返利兜底说明";
+    fNote.appendChild(inpNote);
+    form.appendChild(fNote);
+
     const errBox = el("div", "tp-num-neg");
     errBox.style.gridColumn = "1 / -1";
     form.appendChild(errBox);
@@ -423,7 +434,10 @@
       selBasis.value = hit.basis || "net_sales";
       inpAmt.value = hit.amt != null ? (Number(hit.amt) / 1000000).toFixed(2) : "";
       inpGm.value = hit.gm != null ? (Number(hit.gm) / 100).toFixed(2) : "";
+      selSrc.value = hit.stdSource || "boss_confirmed";
       inpOwner.value = hit.owner === "未指定" ? "" : hit.owner;
+      inpCp.value = hit.cp || "";
+      inpNote.value = hit.note || "";
     }
     selBrand.addEventListener("change", syncSelected);
     syncSelected();
@@ -463,6 +477,7 @@
           std_source: selSrc.value,
           owner_name: inpOwner.value.trim(),
           fee_counterparty: inpCp.value.trim() || null,
+          note: inpNote.value.trim(),
         });
         closeNativeDialog(dlg);
         if (ctx && typeof ctx.reload === "function") ctx.reload();
@@ -792,7 +807,7 @@
         nfSec.appendChild(el("div", "tp-sec-hd", "任务进度与库存状态"));
         const kv = el("div", "tp-kv-grid");
         [
-          ["考核口径", br.target_basis === "confirmed_purchase" ? "厂家进货" : "净销出货"],
+          ["考核口径", br.target_basis === "confirmed_purchase" ? "厂家进货" : br.target_basis === "net_sales" ? "净销出货" : "未设目标"],
           ["完成率", br.completion_pct != null ? `${br.completion_pct}%` : "未设目标"],
           ["库存可销", br.inventory_days != null ? `${br.inventory_days} 天` : "—"],
           ["状态", br.non_finance_risk_label || "—"],
@@ -1166,7 +1181,7 @@
           "差标准毛利",
           k.total_margin_gap_cents != null ? fmtWan(k.total_margin_gap_cents) : "—",
           `已定标准 ${k.confirmed_std_brand_count || 0} 个 · 待补 ${k.incomplete_brand_count || 0} 个`,
-          k.total_margin_gap_cents > 0 ? "is-danger" : "is-ok",
+          k.total_margin_gap_cents == null ? "" : k.total_margin_gap_cents > 0 ? "is-danger" : "is-ok",
           "margin_gap_kpi",
         ),
       );
@@ -1240,71 +1255,87 @@
     searchInp.type = "search";
     searchInp.placeholder = "搜品牌 / 负责人";
     searchInp.value = uiState.searchText;
-    searchInp.addEventListener("input", () => {
+    let isSearchComposing = false;
+    searchInp.addEventListener("compositionstart", () => {
+      isSearchComposing = true;
+    });
+    searchInp.addEventListener("compositionend", () => {
+      isSearchComposing = false;
       uiState.searchText = searchInp.value.trim();
-      render(container, env, ctx);
+      renderBrandTableArea();
+    });
+    searchInp.addEventListener("input", (ev) => {
+      if (isSearchComposing || (ev && ev.isComposing)) return;
+      uiState.searchText = searchInp.value.trim();
+      renderBrandTableArea();
     });
     fltRow.appendChild(searchInp);
     tblHd.appendChild(fltRow);
     tblCard.appendChild(tblHd);
 
-    let rows = (d.brands || []).slice();
-    if (uiState.categoryFilter) {
-      rows = rows.filter((r) => {
-        const ckey = r.margin_gap_cents == null && isFin ? "待补标准/进价" : r.category_label;
-        return ckey === uiState.categoryFilter;
-      });
-    }
-    if (uiState.searchText) {
-      const q = uiState.searchText.toLowerCase();
-      rows = rows.filter(
-        (r) =>
-          String(r.brand_display || "").toLowerCase().includes(q) ||
-          String(r.owner_name || "").toLowerCase().includes(q),
-      );
-    }
-    if (isFin) {
-      if (uiState.statusFilter === "gap") {
-        rows = rows.filter((r) => r.margin_gap_cents != null && r.margin_gap_cents > 0);
-      } else if (uiState.statusFilter === "rebate") {
-        rows = rows.filter(
-          (r) =>
-            r.break_even_status === "rebate_dependent" ||
-            r.break_even_status === "rebate_dependent_partial_month_provisional",
-        );
-      } else if (uiState.statusFilter === "danger") {
-        rows = rows.filter(
-          (r) =>
-            r.break_even_status === "deficit_even_full" ||
-            r.break_even_status === "advance_exceeds_receivable",
-        );
-      } else if (uiState.statusFilter === "nostd") {
-        rows = rows.filter((r) => r.std_front_gm_bps == null);
+    const tableHost = el("div", "tp-brand-table-host");
+    tblCard.appendChild(tableHost);
+
+    function renderBrandTableArea() {
+      let rows = (d.brands || []).slice();
+      if (uiState.categoryFilter) {
+        rows = rows.filter((r) => {
+          const ckey = r.margin_gap_cents == null && isFin ? "待补标准/进价" : r.category_label;
+          return ckey === uiState.categoryFilter;
+        });
       }
-    }
+      if (uiState.searchText) {
+        const q = uiState.searchText.toLowerCase();
+        rows = rows.filter(
+          (r) =>
+            String(r.brand_display || "").toLowerCase().includes(q) ||
+            String(r.owner_name || "").toLowerCase().includes(q),
+        );
+      }
+      if (isFin) {
+        if (uiState.statusFilter === "gap") {
+          rows = rows.filter((r) => r.margin_gap_cents != null && r.margin_gap_cents > 0);
+        } else if (uiState.statusFilter === "rebate") {
+          rows = rows.filter(
+            (r) =>
+              r.break_even_status === "rebate_dependent" ||
+              r.break_even_status === "rebate_dependent_partial_month_provisional",
+          );
+        } else if (uiState.statusFilter === "danger") {
+          rows = rows.filter(
+            (r) =>
+              r.break_even_status === "deficit_even_full" ||
+              r.break_even_status === "advance_exceeds_receivable",
+          );
+        } else if (uiState.statusFilter === "nostd") {
+          rows = rows.filter((r) => r.std_front_gm_bps == null);
+        }
+      }
 
-    // 排序
-    rows.sort((a, b) => {
-      const dir = uiState.sortDir === "asc" ? 1 : -1;
-      const k = uiState.sortKey;
-      const av =
-        k === "sales"
-          ? Number(a.net_sales_cents ?? a.net_sales_actual_cents ?? -1)
-          : k === "pct"
-            ? Number(a.completion_pct ?? -1)
-            : Number(a.margin_gap_cents ?? -1);
-      const bv =
-        k === "sales"
-          ? Number(b.net_sales_cents ?? b.net_sales_actual_cents ?? -1)
-          : k === "pct"
-            ? Number(b.completion_pct ?? -1)
-            : Number(b.margin_gap_cents ?? -1);
-      return (av - bv) * dir;
-    });
+      // 排序
+      rows.sort((a, b) => {
+        const dir = uiState.sortDir === "asc" ? 1 : -1;
+        const k = uiState.sortKey;
+        const av =
+          k === "sales"
+            ? Number(a.net_sales_cents ?? a.net_sales_actual_cents ?? -1)
+            : k === "pct"
+              ? Number(a.completion_pct ?? -1)
+              : Number(a.margin_gap_cents ?? -1);
+        const bv =
+          k === "sales"
+            ? Number(b.net_sales_cents ?? b.net_sales_actual_cents ?? -1)
+            : k === "pct"
+              ? Number(b.completion_pct ?? -1)
+              : Number(b.margin_gap_cents ?? -1);
+        return (av - bv) * dir;
+      });
 
-    if (!rows.length) {
-      tblCard.appendChild(el("div", "tp-empty", "当前筛选条件下没有品牌记录"));
-    } else {
+      if (!rows.length) {
+        tableHost.replaceChildren(el("div", "tp-empty", "当前筛选条件下没有品牌记录"));
+        return;
+      }
+
       const tw = el("div", "tp-table-wrap");
       const tbl = el("table", "tp-table");
       const thead = document.createElement("thead");
@@ -1331,7 +1362,7 @@
               uiState.sortKey = o.sortKey;
               uiState.sortDir = "desc";
             }
-            render(container, env, ctx);
+            renderBrandTableArea();
           });
           th.appendChild(sBtn);
         } else {
@@ -1448,6 +1479,12 @@
           tr.appendChild(el("td", "is-num", r.inventory_days != null ? `${r.inventory_days} 天` : "—"));
           const stTd = document.createElement("td");
           stTd.appendChild(riskBadge(r.non_finance_risk_code, r.non_finance_risk_label));
+          if (r.latest_decision && DECISION_LABELS[r.latest_decision.decision]) {
+            const dm = DECISION_LABELS[r.latest_decision.decision];
+            const tag = el("span", `tp-chip ${dm.cls}`, dm.text);
+            tag.style.marginLeft = "4px";
+            stTd.appendChild(tag);
+          }
           tr.appendChild(stTd);
         } else {
           tr.appendChild(
@@ -1463,6 +1500,12 @@
           tr.appendChild(el("td", "is-num", r.inventory_days != null ? `${r.inventory_days} 天` : "—"));
           const stTd = document.createElement("td");
           stTd.appendChild(riskBadge(r.non_finance_risk_code, r.non_finance_risk_label));
+          if (r.latest_decision && DECISION_LABELS[r.latest_decision.decision]) {
+            const dm = DECISION_LABELS[r.latest_decision.decision];
+            const tag = el("span", `tp-chip ${dm.cls}`, dm.text);
+            tag.style.marginLeft = "4px";
+            stTd.appendChild(tag);
+          }
           tr.appendChild(stTd);
         }
 
@@ -1470,8 +1513,10 @@
       });
       tbl.appendChild(tbody);
       tw.appendChild(tbl);
-      tblCard.appendChild(tw);
+      tableHost.replaceChildren(tw);
     }
+
+    renderBrandTableArea();
     wrap.appendChild(tblCard);
 
     // 7. 团队个人进度卡片

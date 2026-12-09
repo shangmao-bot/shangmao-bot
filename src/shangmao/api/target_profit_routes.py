@@ -157,6 +157,14 @@ def register_target_profit_routes(
                 period_start=period.period_start,
                 period_end=period.period_end,
                 as_of_date=period.as_of_date,
+                dim_key=None,
+                dim_node=None,
+                warehouse=None,
+                sku=None,
+                category=None,
+            )
+            ignored_scope = any(
+                f.get(k) for k in ("dim_key", "dim_node", "warehouse", "sku", "category")
             )
             tab_status = probe_target_profit_tab_status(session, viewer)
             disc = _same_session_disclosure(
@@ -165,7 +173,13 @@ def register_target_profit_routes(
                 caliber_note=(
                     f"目标与毛利核算（归属月 {period.anchor_period}，"
                     f"统计区间 {period.period_start}~{period.period_end}；"
-                    "毛利一与 /v2 毛利瀑布同源，厂投遵循防双计与垫付优先扣减规则）"
+                    "毛利一与 /v2 毛利瀑布同源，厂投遵循防双计与垫付优先扣减规则"
+                    + (
+                        "；本视角按品牌与账期汇总，已忽略全局仓库/品类/SKU/维度筛选"
+                        if ignored_scope
+                        else ""
+                    )
+                    + "）"
                 ),
             )
             if tab_status == "locked":
@@ -342,17 +356,20 @@ def register_target_profit_routes(
         require_same_origin(request, require_csrf_header=True)
         response.headers["Cache-Control"] = "no-store"
 
-        y, m = int(body.period[:4]), int(body.period[5:7])
-        m_start, m_end = month_bounds_for_date(date(y, m, 1))
-        month_last = m_end - timedelta(days=1)
-        as_of = min(month_last, shanghai_today())
-        if as_of < m_start:
-            as_of = m_start
-        period = classify_target_period(
-            period_start=m_start.isoformat(),
-            period_end=m_end.isoformat(),
-            as_of_date=as_of.isoformat(),
-        )
+        try:
+            y, m = int(body.period[:4]), int(body.period[5:7])
+            m_start, m_end = month_bounds_for_date(date(y, m, 1))
+            month_last = m_end - timedelta(days=1)
+            as_of = min(month_last, shanghai_today())
+            if as_of < m_start:
+                as_of = m_start
+            period = classify_target_period(
+                period_start=m_start.isoformat(),
+                period_end=m_end.isoformat(),
+                as_of_date=as_of.isoformat(),
+            )
+        except ValueError as exc:
+            raise HTTPException(422, f"拍板期间参数非法: {exc}") from None
         with rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
         ) as session:

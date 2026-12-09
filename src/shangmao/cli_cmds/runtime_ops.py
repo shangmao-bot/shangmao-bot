@@ -147,6 +147,68 @@ def _run_db_cmd(args: argparse.Namespace, parser: argparse.ArgumentParser) -> in
     return 0
 
 
+def _check_port_available(host: str, port: int) -> str | None:
+    """启动 uvicorn 前探测监听端口是否已被占用，冲突时给出中文处理指引。"""
+    import socket
+
+    if not port or port <= 0:
+        return None
+    probe_host = "127.0.0.1" if host in {"0.0.0.0", ""} else ("::1" if host == "::" else host)
+    try:
+        with socket.create_connection((probe_host, port), timeout=0.3):
+            return (
+                f"端口 {port} 已被其他进程占用（{probe_host}:{port} 已响应）。\n"
+                "请先停掉旧服务，或改用其他端口启动："
+                f"uv run smb serve --port {port + 1}"
+            )
+    except OSError:
+        pass
+
+    family = socket.AF_INET6 if ":" in host and host != "" else socket.AF_INET
+    bind_host = host or "127.0.0.1"
+    try:
+        with socket.socket(family, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((bind_host, port))
+    except OSError as exc:
+        return (
+            f"无法监听端口 {bind_host}:{port}（{exc}）。\n"
+            f"请检查端口是否被占用或无权限，可改用其他端口：uv run smb serve --port {port + 1}"
+        )
+    return None
+
+
+def _warn_if_db_not_ready() -> None:
+    """启动前快速检查 PostgreSQL 连通性与迁移状态，异常时仅告警不阻塞 /readyz 诊断。"""
+    from sqlalchemy import text
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from shangmao.db.engine import app_engine
+
+    try:
+        with app_engine().connect() as conn:
+            has_auth = bool(
+                conn.execute(
+                    text("SELECT to_regprocedure('public.fn_auth_has_admin(text)') IS NOT NULL")
+                ).scalar()
+            )
+    except SQLAlchemyError:
+        print(
+            "警告：当前无法连接本地 PostgreSQL 数据库，Web 页面将提示数据库未就绪。"
+            "建议先运行 `uv run smb db start` 并通过 `/readyz` 复查状态。",
+            file=sys.stderr,
+            flush=True,
+        )
+        return
+    if not has_auth:
+        print(
+            "警告：数据库尚缺少最新认证/业务表结构迁移，"
+            "请先运行 `uv run smb db upgrade` 后再使用工作台。",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
 def _run_serve_cmd(
     args: argparse.Namespace, folder: Path, parser: argparse.ArgumentParser
 ) -> int:
@@ -219,6 +281,13 @@ def _run_serve_cmd(
         allowed_hosts = ["127.0.0.1", "localhost", "::1"]
     else:
         allowed_hosts = build_lan_allowed_hosts(config_dir=folder)
+
+    port_err = _check_port_available(effective_host, int(args.port))
+    if port_err:
+        print(f"启动失败：{port_err}", file=sys.stderr, flush=True)
+        return 3
+
+    _warn_if_db_not_ready()
 
     if args.port:
         print(f"工作台 http://{effective_host}:{args.port}/", flush=True)

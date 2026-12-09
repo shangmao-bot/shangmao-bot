@@ -22,7 +22,13 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from urllib import error, parse, request
 
-from fetch_kit import RETRYABLE_HTTP_STATUSES, clean_erp_number, urlopen_with_retry
+from fetch_kit import (
+    DEFAULT_MAX_PAGES,
+    RETRYABLE_HTTP_STATUSES,
+    clean_erp_number,
+    page_fingerprint_sha256,
+    urlopen_with_retry,
+)
 from metric_contract import build_core_fact_support, build_metric_support
 from readonly_guard import validate_http_url
 
@@ -49,13 +55,20 @@ SALES_COLUMNS = [
     "contact_name", "contact_tel", "submit_time", "approve_time", "stock_time", "sign_time",
     "settle_time", "complete_time", "return_amount", "return_quantity", "sign_diff_amount", "sign_diff_quantity",
     "source_system", "source_table", "account_set", "return_source", "data_confidence",
+    "order_status_code", "unit_conversion", "sku_code", "sale_unit",
+    "line_refund_amount", "line_refund_quantity", "display_amount", "net_amount", "shop_id",
 ]
 INVENTORY_COLUMNS = [
     "sku_id", "sku_name", "category", "brand", "quantity", "unit_cost", "total_value",
     "expiry_date", "last_sale_date", "avg_daily_sales", "days_of_stock", "warehouse",
     "stock_basis", "stocktake_at", "unit_basis", "data_confidence",
+    "usable_quantity", "occupied_quantity", "sku_code", "unit_conversion",
+    "production_date", "expiration_days", "batch_no",
 ]
-STORES_COLUMNS = ["store_id", "store_name", "area", "store_type", "tier", "salesperson", "monthly_target"]
+STORES_COLUMNS = [
+    "store_id", "store_name", "area", "store_type", "tier", "salesperson", "monthly_target",
+    "customer_code", "status",
+]
 KEY_FIELDS = {
     "sales": ["order_id", "order_date", "store_id", "store_name", "sku_id", "sku_name", "quantity", "amount"],
     "inventory": ["sku_id", "sku_name", "quantity", "total_value"],
@@ -391,14 +404,17 @@ class LakalaClient:
         url = path if path.startswith("http") else f"{self.api_base}{path}"
         if query:
             url += ("&" if "?" in url else "?") + query
-        headers = {
-            "User-Agent": "Mozilla/5.0",
-            "Accept": "application/json, text/javascript, */*; q=0.01",
-            "Authorization": f"Bearer {self.access_token}",
-            "X-Requested-With": "XMLHttpRequest",
-            "Referer": f"{self.portal_url}/admin/index-lkl.html",
-        }
-        return self._read_json(request.Request(url, headers=headers), timeout)
+        raw = self._authorized_request_bytes(
+            url,
+            "application/json, text/javascript, */*; q=0.01",
+            timeout,
+            allow_reauth=True,
+        )
+        text = raw.decode("utf-8", errors="ignore")
+        try:
+            return json.loads(text)
+        except Exception as exc:
+            raise RuntimeError(f"接口返回不是 JSON: {text[:300]}") from exc
 
     def get_bytes(self, path: str, params: dict, timeout: int = 180) -> bytes:
         if not self.access_token:
@@ -407,14 +423,48 @@ class LakalaClient:
         url = path if path.startswith("http") else f"{self.api_base}{path}"
         if query:
             url += ("&" if "?" in url else "?") + query
+        return self._authorized_request_bytes(
+            url,
+            "text/csv, application/octet-stream, */*",
+            timeout,
+            allow_reauth=True,
+        )
+
+    def _authorized_request_bytes(
+        self, url: str, accept: str, timeout: int, *, allow_reauth: bool = True
+    ) -> bytes:
         headers = {
             "User-Agent": "Mozilla/5.0",
-            "Accept": "text/csv, application/octet-stream, */*",
+            "Accept": accept,
             "Authorization": f"Bearer {self.access_token}",
             "X-Requested-With": "XMLHttpRequest",
             "Referer": f"{self.portal_url}/admin/index-lkl.html",
         }
-        return self._read_response_bytes(request.Request(url, headers=headers), timeout)
+        req = request.Request(url, headers=headers)
+        try:
+            _status, _headers, raw = urlopen_with_retry(
+                req,
+                timeout=timeout,
+                context=SSL_CONTEXT,
+                max_retries=max(0, NETWORK_RETRIES - 1),
+                base_backoff=NETWORK_RETRY_SLEEP_SECONDS,
+                retryable_statuses=RETRYABLE_HTTP_STATUS,
+                raise_for_http_error=True,
+            )
+            return raw
+        except error.HTTPError as exc:
+            if exc.code == 401 and allow_reauth and self.username and self.password:
+                log("  ⚠ 拉卡拉令牌已失效（HTTP 401），自动重新登录并重试当前请求...")
+                self.access_token = ""
+                self.login()
+                return self._authorized_request_bytes(
+                    url, accept, timeout, allow_reauth=False
+                )
+            raw = exc.read() if hasattr(exc, "read") else b""
+            text = raw.decode("utf-8", errors="ignore")
+            raise RuntimeError(f"HTTP {exc.code}: {text[:300]}") from exc
+        except Exception as exc:
+            raise RuntimeError(f"请求失败: {exc}") from exc
 
     def _read_response_bytes(self, req: request.Request, timeout: int) -> bytes:
         try:
@@ -473,6 +523,10 @@ def stream_pages(
     page = 0
     total: int | None = None
     has_explicit_total = False
+    seen_fps: set[str] = set()
+    eff_max_pages = max_pages if max_pages > 0 else DEFAULT_MAX_PAGES
+    truncated = False
+    truncate_reason = ""
     while True:
         page_params = dict(params)
         page_params.update({"pageSize": page_size, "pageNumber": page, "pageIndex": page, "_": int(time.time() * 1000)})
@@ -487,6 +541,13 @@ def stream_pages(
                 log(f"  {label}: 接口未返回 total，按满页续翻直到空页/短页")
         if not page_rows:
             break
+        fp = page_fingerprint_sha256(page_rows)
+        if fp in seen_fps:
+            truncated = True
+            truncate_reason = "duplicate_page"
+            log(f"  ⚠ {label}: 第 {page + 1} 页与前页完全重复，已熔断停止翻页")
+            break
+        seen_fps.add(fp)
         on_rows(page_rows)
         fetched += len(page_rows)
         if has_explicit_total and total is not None and fetched >= total:
@@ -494,11 +555,19 @@ def stream_pages(
         if not has_explicit_total and len(page_rows) < page_size:
             break
         page += 1
-        if max_pages and page >= max_pages:
+        if page >= eff_max_pages:
+            truncated = True
+            truncate_reason = f"max_pages={eff_max_pages}"
+            log(f"  ⚠ {label}: 达到安全翻页上限 {eff_max_pages} 页，已停止翻页")
             break
         time.sleep(0.05)
     log(f"  {label}: 已抓 {fetched} 行")
-    return {"total": total if has_explicit_total and total is not None else fetched, "fetched": fetched}
+    return {
+        "total": total if has_explicit_total and total is not None else fetched,
+        "fetched": fetched,
+        "truncated": truncated,
+        "truncate_reason": truncate_reason,
+    }
 
 
 def discover_context(client: LakalaClient, node: dict, token_payload: dict) -> dict:
@@ -720,11 +789,55 @@ def normalize_sales(orders: list[dict]) -> list[dict]:
     return out
 
 
+def _parse_ymd(raw) -> str:
+    text = safe_str(raw)
+    if not text or text.lower() in ("0", "0.0", "00000000", "0000-00-00", "none", "null", "-", "—"):
+        return ""
+    if text.endswith(".0") and text[:-2].isdigit():
+        text = text[:-2]
+    head = text.split("T", 1)[0].split(" ", 1)[0].strip()
+    if len(head) == 8 and head.isdigit():
+        cand = f"{head[:4]}-{head[4:6]}-{head[6:8]}"
+    else:
+        sep = "/" if "/" in head else ("." if "." in head else "-")
+        parts = head.split(sep)
+        if len(parts) == 3 and all(p.isdigit() for p in parts) and len(parts[0]) == 4:
+            cand = f"{int(parts[0]):04d}-{int(parts[1]):02d}-{int(parts[2]):02d}"
+        else:
+            return ""
+    try:
+        dt = datetime.strptime(cand, "%Y-%m-%d")
+    except ValueError:
+        return ""
+    if dt.year < 1990 or dt.year > 2100:
+        return ""
+    return cand
+
+
 def normalize_inventory(rows: list[dict]) -> list[dict]:
     out = []
     for item in rows:
         qty = safe_float(item.get("qty"))
         total = safe_float(item.get("amount"))
+        raw_prod = first_value(item, "displayProductionDate", "productionDate", "productionSn") or item.get("x14")
+        prod_iso = _parse_ymd(raw_prod)
+        raw_prod_clean = safe_str(raw_prod)
+        if raw_prod_clean.lower() in ("0", "0.0", "00000000", "0000-00-00", "none", "null"):
+            raw_prod_clean = ""
+        exp_days_raw = item.get("expirationDays")
+        exp_days_num = clean_erp_number(exp_days_raw, default=None) if exp_days_raw not in (None, "") else None
+        exp_days_int = (
+            int(round(exp_days_num))
+            if exp_days_num is not None and 1 <= exp_days_num <= 3650
+            else None
+        )
+        explicit_exp = _parse_ymd(first_value(item, "expireDate", "expiryDate", "expirationDate"))
+        if explicit_exp:
+            expiry_date = explicit_exp
+        elif prod_iso and exp_days_int is not None:
+            expiry_date = (datetime.strptime(prod_iso, "%Y-%m-%d") + timedelta(days=exp_days_int)).strftime("%Y-%m-%d")
+        else:
+            expiry_date = ""
         row = {
             "sku_id": first_value(item, "skuId", "skuCode"),
             "sku_name": first_value(item, "skuName", "spuName"),
@@ -738,9 +851,9 @@ def normalize_inventory(rows: list[dict]) -> list[dict]:
             "sku_code": item.get("skuCode"),
             "barcode": first_value(item, "barcode", "barcode1", "barcode2", "mainBarcode"),
             "unit_conversion": unit_conversion_text(item),
-            "production_date": first_value(item, "displayProductionDate", "productionSn"),
-            "expiry_date": item.get("x14") or "",
-            "expiration_days": fmt_num(item.get("expirationDays")),
+            "production_date": prod_iso or raw_prod_clean,
+            "expiry_date": expiry_date,
+            "expiration_days": str(exp_days_int) if exp_days_int is not None else "",
             "last_sale_date": "",
             "avg_daily_sales": "",
             "days_of_stock": "",
@@ -827,6 +940,7 @@ def build_contract_check(
     field_coverage_by_table: dict[str, dict[str, int]],
     counting_basis: dict,
     dry_run: bool,
+    meta: dict | None = None,
 ) -> dict:
     blocking_errors: list[str] = []
     warnings: list[str] = []
@@ -838,6 +952,12 @@ def build_contract_check(
         raw_key = required_raw[table]
         if int(raw_counts.get(raw_key) or 0) <= 0:
             blocking_errors.append(f"{table} 原始业务表为空")
+        table_meta = (meta or {}).get(table) or {}
+        if not dry_run and table_meta.get("truncated"):
+            blocking_errors.append(
+                f"{table} 分页未拉全或触发熔断（{table_meta.get('truncate_reason') or 'truncated'}）："
+                f"已抓 {table_meta.get('fetched')}/{table_meta.get('total')}"
+            )
         coverage = field_coverage_by_table.get(table) or {}
         for field in KEY_FIELDS[table]:
             if field not in coverage:
@@ -897,7 +1017,14 @@ def build_report(
     standard_counts = {key: writer.count for key, writer in standard_writers.items()}
     field_coverage = {key: dict(getattr(writer, "coverage", {}) or {}) for key, writer in standard_writers.items()}
     counting_basis = row_count_summary(raw_counts, standard_counts, meta)
-    contract_check = build_contract_check(raw_counts, standard_counts, field_coverage, counting_basis["counting_basis"], dry_run)
+    contract_check = build_contract_check(
+        raw_counts,
+        standard_counts,
+        field_coverage,
+        counting_basis["counting_basis"],
+        dry_run,
+        meta=meta,
+    )
     return {
         "data_source": "lakala",
         "contract_version": contract_check["contract_version"],
@@ -928,7 +1055,14 @@ def build_report(
     }
 
 
-def run(config_path: Path, data_dir: Path, dry_run: bool) -> dict:
+def run(
+    config_path: Path,
+    data_dir: Path,
+    dry_run: bool,
+    *,
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> dict:
     cfg = load_config(config_path)
     node = cfg["lakala"]
     portal_url = str(node.get("portal_url") or "https://xls.lakala.com").strip()
@@ -960,12 +1094,17 @@ def run(config_path: Path, data_dir: Path, dry_run: bool) -> dict:
         "inventory": StandardTableWriter(data_dir / "inventory.csv", INVENTORY_COLUMNS, KEY_FIELDS["inventory"], not dry_run),
         "stores": StandardTableWriter(data_dir / "stores.csv", STORES_COLUMNS, KEY_FIELDS["stores"], not dry_run),
     }
+    succeeded = False
     try:
         sales_page_size = page_size_for(node, dry_run, "sales")
         other_page_size = page_size_for(node, dry_run, "other")
         log(f"  分页大小: 销售 {sales_page_size} / 其他 {other_page_size}")
 
-        start_date, end_date = sales_date_window(int(node.get("fetch_days") or cfg.get("fetch_days") or 30))
+        win_start, win_end = sales_date_window(int(node.get("fetch_days") or cfg.get("fetch_days") or 30))
+        if start_date:
+            win_start = f"{start_date[:10]} 00:00:00"
+        if end_date:
+            win_end = f"{end_date[:10]} 23:59:59"
         count, raw_path, csv_path, meta["sales"] = stream_raw_table(
             client,
             dirs,
@@ -975,8 +1114,8 @@ def run(config_path: Path, data_dir: Path, dry_run: bool) -> dict:
             "/api/order/list",
             {
                 "ShopIds": ",".join(str(x) for x in node.get("shop_ids") or []),
-                "StartCreateDate": start_date,
-                "EndCreateDate": end_date,
+                "StartCreateDate": win_start,
+                "EndCreateDate": win_end,
             },
             sales_page_size,
             max_pages=1 if dry_run else int(node.get("sales_max_pages") or 0),
@@ -986,7 +1125,7 @@ def run(config_path: Path, data_dir: Path, dry_run: bool) -> dict:
         raw_counts["sales_orders"] = count
         raw_files["sales_orders"] = raw_path
         raw_csv_files["sales_orders"] = csv_path
-        meta["sales"]["date_window"] = {"start": start_date, "end": end_date}
+        meta["sales"]["date_window"] = {"start": win_start, "end": win_end}
 
         inventory_params = {"QtyType": 1 if node.get("positive_inventory_only", True) else ""}
         warehouse_ids = node.get("warehouse_ids") or []
@@ -1057,9 +1196,13 @@ def run(config_path: Path, data_dir: Path, dry_run: bool) -> dict:
             except Exception as exc:
                 official_counts["sales_summary"] = 0
                 log(f"  ⚠ 销售综合报表导出失败，已跳过: {exc}")
+        any_core_truncated = (not dry_run) and any(
+            bool((meta.get(k) or {}).get("truncated")) for k in ("sales", "inventory", "stores")
+        )
+        succeeded = not any_core_truncated
     finally:
         for writer in standard_writers.values():
-            writer.close()
+            writer.close(commit=succeeded)
 
     report = build_report(raw_counts, standard_writers, meta, dry_run, token_payload)
     report["raw_files"] = {key: str(path) for key, path in raw_files.items()}
@@ -1096,11 +1239,19 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="拉卡拉云掌柜自动抓取")
     parser.add_argument("--config", default=str(CONFIG_FILE), help="配置文件路径，默认 ~/.dealer-data/config.json")
     parser.add_argument("--data-dir", default=str(DATA_DIR), help="输出目录，默认 ~/.dealer-data")
+    parser.add_argument("--start-date", default="", help="抓取开始日期（YYYY-MM-DD）")
+    parser.add_argument("--end-date", default="", help="抓取结束日期（YYYY-MM-DD）")
     parser.add_argument("--dry-run", action="store_true", help="只抓每类第一页并写报告，不写标准 CSV")
     args = parser.parse_args(argv)
 
     try:
-        report = run(Path(args.config).expanduser(), Path(args.data_dir).expanduser(), args.dry_run)
+        report = run(
+            Path(args.config).expanduser(),
+            Path(args.data_dir).expanduser(),
+            args.dry_run,
+            start_date=args.start_date.strip() or None,
+            end_date=args.end_date.strip() or None,
+        )
     except Exception as exc:
         print(f"拉卡拉抓取失败: {exc}", file=sys.stderr)
         return 1

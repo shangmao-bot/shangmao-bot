@@ -29,6 +29,7 @@ from shangmao.api.ai_advisor import (
     maybe_polish_advisor_reply,
 )
 from shangmao.api.alert_radar import execute_alert_action, query_alert_radar
+from shangmao.api.auth_routes import is_mobile_user_agent
 from shangmao.api.cockpit_assets import (
     COCKPIT_ASSETS_STALE_HEADER,
     COCKPIT_BUILD_EXPECTED_HEADER,
@@ -179,7 +180,20 @@ def build_cockpit_router(
         credentials: LocalCredentials,
         demo: int = 0,
         local: int = 0,
+        desktop: int = 0,
     ) -> Response:
+        if not desktop and is_mobile_user_agent(request.headers.get("User-Agent", "")):
+            m_params: list[str] = []
+            if demo == 1:
+                m_params.append("demo=1")
+            if local == 1:
+                m_params.append("local=1")
+            target = f"/m?{'&'.join(m_params)}" if m_params else "/m"
+            return RedirectResponse(
+                url=target,
+                status_code=302,
+                headers={"Cache-Control": "no-store, private", "Pragma": "no-cache"},
+            )
         if _needs_basic_challenge(request, credentials, demo=demo, local=local):
             raise HTTPException(401, "输入本机工作台账号与口令", headers=_BASIC_CHALLENGE)
         if needs_login_redirect(request, credentials, local_identity, demo=demo):

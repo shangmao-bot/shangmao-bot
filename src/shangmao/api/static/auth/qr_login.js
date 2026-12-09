@@ -4,6 +4,27 @@
 
   const $ = (id) => document.getElementById(id);
 
+  function formatDetail(detail, fallback) {
+    if (detail == null || detail === "") return String(fallback || "请求失败");
+    if (typeof detail === "string") return detail;
+    if (Array.isArray(detail)) {
+      const msgs = detail
+        .map((x) => {
+          if (x && typeof x === "object") {
+            const raw = String(x.msg || "");
+            if (raw.includes("at least")) return "授权码格式不完整或已被截断，请重新扫码";
+            if (raw.includes("at most")) return "授权码长度超出上限";
+            if (raw) return raw;
+          }
+          return typeof x === "string" ? x : "输入格式不符合要求";
+        })
+        .filter(Boolean);
+      return msgs.length ? msgs.join("；") : String(fallback || "授权码格式不正确");
+    }
+    if (typeof detail === "object" && detail.message) return String(detail.message);
+    return String(fallback || "授权码核销失败");
+  }
+
   function showErr(msg) {
     const el = $("qr-error");
     if (!el) return;
@@ -45,7 +66,7 @@
         });
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok) {
-          showErr(data.detail || `授权码已失效或已被使用（HTTP ${resp.status}）`);
+          showErr(formatDetail(data.detail, `授权码已失效或已被使用（HTTP ${resp.status}）`));
           btn.textContent = "授权码不可用";
           return;
         }

@@ -1127,6 +1127,7 @@ def run_auto_fetch(
     manual: bool = False,
     force_login: bool = False,
     allow_blocked: bool = False,
+    allow_confirmed_update: bool = False,
     fetch_timeout_sec: int = 1800,
     repo_root: Path | None = None,
 ) -> AutoFetchResult:
@@ -1149,6 +1150,30 @@ def run_auto_fetch(
     target_dir.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(OSError):
         os.chmod(target_dir, 0o700)
+
+    lock_fd: int | None = None
+    lock_path = target_dir / ".fetch.lock"
+    try:
+        import fcntl
+
+        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(lock_fd)
+            lock_fd = None
+            return AutoFetchResult(
+                ok=False,
+                system_id=spec.system_id,
+                display_name=spec.display_name,
+                tenant_id=safe_tenant,
+                out_dir=str(target_dir),
+                dry_run=dry_run,
+                stage="lock",
+                message=f"目标目录 {target_dir} 正在被另一抓取任务占用，请等待完成后重试",
+            )
+    except ImportError:
+        lock_fd = None
 
     login_reused = False
     tmp_cfg_dir: Path | None = None
@@ -1272,6 +1297,8 @@ def run_auto_fetch(
             )
 
         # Step 2: 组装抓取命令并隔离运行（DEALER_DATA_DIR + --out-dir 双重隔离）
+        date_range_note = ""
+        explicit_range = start_date is not None or end_date is not None
         cmd: list[str]
         if spec.system_id == "zhoupu":
             assert cfg_path_for_run is not None
@@ -1298,6 +1325,10 @@ def run_auto_fetch(
                 str(cfg_path_for_run),
                 "--data-dir",
                 str(target_dir),
+                "--start-date",
+                eff_start,
+                "--end-date",
+                eff_end,
             ]
             if dry_run:
                 cmd.append("--dry-run")
@@ -1310,6 +1341,10 @@ def run_auto_fetch(
                 str(cfg_path_for_run),
                 "--out-dir",
                 str(target_dir),
+                "--start-date",
+                eff_start,
+                "--end-date",
+                eff_end,
             ]
             if dry_run:
                 cmd.append("--dry-run")
@@ -1331,6 +1366,8 @@ def run_auto_fetch(
                 cmd.append("--dry-run")
         elif spec.system_id == "qince":
             assert cfg_path_for_run is not None
+            if explicit_range:
+                date_range_note = f"（提示：勤策按自然月 {eff_end[:7]} 抓取，不按自定义起止日切片）"
             if dry_run:
                 cmd = [
                     sys.executable,
@@ -1355,6 +1392,11 @@ def run_auto_fetch(
                 ]
         elif spec.system_id in {"yonyou-tplus", "yongyou-haoyecai"}:
             assert cfg_path_for_run is not None
+            if explicit_range:
+                date_range_note = (
+                    f"（提示：{spec.display_name} 脚本当前按内置窗口抓取，"
+                    "暂不支持自定义起止日过滤）"
+                )
             cmd = [
                 sys.executable,
                 str(script_path),
@@ -1381,6 +1423,10 @@ def run_auto_fetch(
                 cmd.append("--dry-run")
         elif spec.system_id == "laiken-fengchi":
             assert cfg_path_for_run is not None
+            if explicit_range:
+                date_range_note = (
+                    "（提示：来肯风驰脚本当前按内置窗口抓取，暂不支持自定义起止日过滤）"
+                )
             cmd = [
                 sys.executable,
                 str(script_path),
@@ -1466,7 +1512,9 @@ def run_auto_fetch(
                 dry_run=True,
                 stage="dry_run",
                 login_reused=login_reused,
-                message=f"{spec.display_name} 连通与只读预检通过（dry-run 未写库）",
+                message=(
+                    f"{spec.display_name} 连通与只读预检通过（dry-run 未写库）{date_range_note}"
+                ),
                 fetcher_stdout_tail=stdout_tail,
                 fetcher_stderr_tail=stderr_tail,
             )
@@ -1482,7 +1530,11 @@ def run_auto_fetch(
         if import_to_db:
             if session is not None:
                 try:
-                    imported_summary = import_package(session, converted.package)
+                    imported_summary = import_package(
+                        session,
+                        converted.package,
+                        allow_confirmed_update=allow_confirmed_update,
+                    )
                     session.commit()
                     committed = True
                 except Exception:
@@ -1492,7 +1544,11 @@ def run_auto_fetch(
             elif session_factory is not None:
                 with session_factory() as db_sess:
                     try:
-                        imported_summary = import_package(db_sess, converted.package)
+                        imported_summary = import_package(
+                            db_sess,
+                            converted.package,
+                            allow_confirmed_update=allow_confirmed_update,
+                        )
                         db_sess.commit()
                         committed = True
                     except Exception:
@@ -1502,7 +1558,7 @@ def run_auto_fetch(
             else:
                 raise RuntimeError("import_to_db=True 时必须传入数据库 Session 或 session_factory")
 
-        return _build_success_result(
+        success_res = _build_success_result(
             spec=spec,
             tenant_id=safe_tenant,
             target_dir=target_dir,
@@ -1512,6 +1568,9 @@ def run_auto_fetch(
             stdout_tail=stdout_tail,
             stderr_tail=stderr_tail,
         )
+        if date_range_note:
+            success_res.message = f"{success_res.message}{date_range_note}"
+        return success_res
     except Exception as exc:
         err_stage = "imported_summary_error" if committed else "error"
         return AutoFetchResult(
@@ -1529,6 +1588,13 @@ def run_auto_fetch(
     finally:
         if tmp_cfg_dir is not None and tmp_cfg_dir.exists():
             shutil.rmtree(tmp_cfg_dir, ignore_errors=True)
+        if lock_fd is not None:
+            with contextlib.suppress(OSError):
+                import fcntl
+
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(lock_fd)
 
 
 def _convert_bundle_for_spec(
@@ -1576,6 +1642,7 @@ def _convert_bundle_for_spec(
                     "route": "A",
                     "mode": "file_import",
                     "read_only": True,
+                    "capabilities": ["connector.file.import"],
                     "entrypoint": {"adapter": "lakala"},
                     "outputs": [
                         {"table": "customers", "stage": "L1", "grain": "master"},
@@ -1650,6 +1717,7 @@ def import_existing_bundle(
     session: Session | None,
     dry_run: bool = False,
     allow_blocked: bool = False,
+    allow_confirmed_update: bool = False,
 ) -> AutoFetchResult:
     """将已有标准三表目录直接无损转译并导入本地 PostgreSQL 数据库。"""
     spec = resolve_fetcher_spec(system)
@@ -1680,7 +1748,11 @@ def import_existing_bundle(
     if session is None:
         raise RuntimeError("正式导入时必须提供数据库 Session")
     try:
-        summary = import_package(session, converted.package)
+        summary = import_package(
+            session,
+            converted.package,
+            allow_confirmed_update=allow_confirmed_update,
+        )
         session.commit()
     except Exception:
         with contextlib.suppress(Exception):

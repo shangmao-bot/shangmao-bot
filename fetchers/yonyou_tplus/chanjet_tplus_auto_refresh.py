@@ -632,7 +632,7 @@ def main():
         cookies = {**base_cookies, **fresh_cookies}
 
     headers = build_headers(node, cfg, cookies)
-    candidates = [x for x in node.get("api_discovery", {}).get("candidates", []) if x.get("enabled", True)]
+    candidates = [x for x in candidate_items(node) if x.get("enabled", True)]
     if not candidates:
         raise RuntimeError("api_discovery.candidates 为空，请重新抓取会话配置")
 

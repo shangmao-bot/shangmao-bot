@@ -3,7 +3,7 @@
 安全边界：
 1. 强制 https:// 且禁止非 443 端口、禁止 URL 含凭据、禁止本机回环与 .local；
 2. 非官方自定义更新源严格执行公网 DNS 校验，拒绝所有私网/回环/云元数据/Fake-IP；
-3. 仅对硬编码官方更新域名（github.com / *.githubusercontent.com / gitee.com）：
+3. 仅对硬编码官方更新域名（github.com / *.githubusercontent.com / gitee.com / xinjingxiao.com）：
    - 允许代理 TUN 常见 Fake-IP（198.18.0.0/15，前提是全部解析结果均落在该网段）；
    - 允许显式代理 SMB_UPDATE_HTTPS_PROXY（默认 trust_env=False），且每跳重定向复验白名单；
 4. 所有其他非公网网段（127/8、10/8、172.16/12、192.168/16、169.254/16、100.64/10、::1）
@@ -34,6 +34,8 @@ OFFICIAL_UPDATE_HOSTS: frozenset[str] = frozenset(
         "releases.githubusercontent.com",
         "codeload.github.com",
         "gitee.com",
+        "xinjingxiao.com",
+        "www.xinjingxiao.com",
     }
 )
 
@@ -197,25 +199,28 @@ def safe_https_fetch_bytes(
                 elif hop > 0:
                     _assert_global_dns(host, port)
 
-            with client.stream("GET", current_url) as resp:
-                if resp.status_code in {301, 302, 303, 307, 308}:
-                    loc = resp.headers.get("Location", "").strip()
-                    if not loc:
-                        raise RemoteFetchError("更新源返回重定向但缺少 Location 头")
-                    next_url = urljoin(current_url, loc)
-                    current_url = validate_https_source_url(
-                        next_url, max_length=MAX_REDIRECT_URL_LENGTH
-                    )
-                    continue
-                if resp.status_code != 200:
-                    raise RemoteFetchError(f"拉取更新源失败（HTTP {resp.status_code}）")
+            try:
+                with client.stream("GET", current_url) as resp:
+                    if resp.status_code in {301, 302, 303, 307, 308}:
+                        loc = resp.headers.get("Location", "").strip()
+                        if not loc:
+                            raise RemoteFetchError("更新源返回重定向但缺少 Location 头")
+                        next_url = urljoin(current_url, loc)
+                        current_url = validate_https_source_url(
+                            next_url, max_length=MAX_REDIRECT_URL_LENGTH
+                        )
+                        continue
+                    if resp.status_code != 200:
+                        raise RemoteFetchError(f"拉取更新源失败（HTTP {resp.status_code}）")
 
-                buf = bytearray()
-                for chunk in resp.iter_bytes(65536):
-                    buf.extend(chunk)
-                    if len(buf) > max_bytes:
-                        raise RemoteFetchError(f"远端文件体积超过安全上限（{max_bytes} 字节）")
-                return bytes(buf)
+                    buf = bytearray()
+                    for chunk in resp.iter_bytes(65536):
+                        buf.extend(chunk)
+                        if len(buf) > max_bytes:
+                            raise RemoteFetchError(f"远端文件体积超过安全上限（{max_bytes} 字节）")
+                    return bytes(buf)
+            except httpx.HTTPError as exc:
+                raise RemoteFetchError(f"连接更新源失败：{exc}") from None
         raise RemoteFetchError("更新源重定向次数超过安全上限")
     finally:
         if owns_client:

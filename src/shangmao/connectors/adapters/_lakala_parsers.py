@@ -6,6 +6,7 @@ import re
 from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from shangmao.connectors.adapters import parse_optional_decimal
 from shangmao.connectors.adapters._common import (
@@ -13,6 +14,8 @@ from shangmao.connectors.adapters._common import (
     _fmt_qty,
     _round_cents,
 )
+
+_SH_TZ = ZoneInfo("Asia/Shanghai")
 
 _POS_STOCK_HEADER_SETS: tuple[tuple[str, ...], ...] = (
     ("商品名", "总库存"),
@@ -128,12 +131,24 @@ def _strip_lakala_pii(rec: dict[str, Any]) -> dict[str, Any]:
 
 
 def _normalize_lakala_date(raw: Any) -> str | None:
-    """将常见日期格式（含 8 位 YYYYMMDD）规整为 YYYY-MM-DD；'0' 与非法日期返回 None。"""
+    """将常见日期格式（含 UTC 带时区 ISO 与 8 位 YYYYMMDD）规整为 +08:00 的 YYYY-MM-DD。"""
     if raw is None or isinstance(raw, bool):
         return None
     s = str(raw).strip()
     if not s or s.lower() in ("0", "0.0", "00000000", "0000-00-00", "none", "null", "-", "—"):
         return None
+    m_ts = _ISO_TS_RE.match(s)
+    if m_ts and m_ts.group(3):
+        try:
+            iso_s = s[:-1] + "+00:00" if s.endswith("Z") else s
+            if len(m_ts.group(3)) == 5 and m_ts.group(3)[0] in "+-":
+                iso_s = f"{iso_s[:-2]}:{iso_s[-2:]}"
+            dt_sh = datetime.fromisoformat(iso_s).astimezone(_SH_TZ)
+            if 1990 <= dt_sh.year <= 2100:
+                return dt_sh.date().isoformat()
+            return None
+        except ValueError:
+            pass
     if re.fullmatch(r"\d{8}\.0+", s):
         s = s.split(".", 1)[0]
     m8 = _DATE_8DIGIT_RE.match(s)
@@ -159,6 +174,16 @@ def _normalize_posted_at(raw: Any, fallback_date: str) -> str:
     if s:
         m = _ISO_TS_RE.match(s)
         if m:
+            if m.group(3):
+                try:
+                    iso_s = s[:-1] + "+00:00" if s.endswith("Z") else s
+                    if len(m.group(3)) == 5 and m.group(3)[0] in "+-":
+                        iso_s = f"{iso_s[:-2]}:{iso_s[-2:]}"
+                    dt_sh = datetime.fromisoformat(iso_s).astimezone(_SH_TZ)
+                    if 1990 <= dt_sh.year <= 2100:
+                        return dt_sh.isoformat(timespec="seconds")
+                except ValueError:
+                    pass
             d_ok = _normalize_lakala_date(m.group(1))
             if d_ok:
                 tz = m.group(3) or "+08:00"

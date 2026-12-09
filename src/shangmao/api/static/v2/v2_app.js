@@ -43,6 +43,27 @@
   }
   function clearMsg() { $("v2-msg").className = "v2-msg hidden"; }
   function errMsg(err) { return err && err.message ? String(err.message) : String(err); }
+  function redirectToLoginIfUnauth(err) {
+    const msg = errMsg(err);
+    const isUnauth =
+      err &&
+      (err.status === 401 ||
+        (err.status === 403 &&
+          (!state.role || /需要已认证|尚未登录|会话/.test(msg))) ||
+        /401|未登录|登录已失效|过期/.test(msg));
+    if (
+      !isDemoQuery &&
+      isUnauth &&
+      typeof window !== "undefined" &&
+      window.location &&
+      typeof window.location.replace === "function"
+    ) {
+      const nextUrl = encodeURIComponent(window.location.pathname + window.location.search);
+      window.location.replace(`/login?next=${nextUrl}`);
+      return true;
+    }
+    return false;
+  }
   function fmtCents(c) {
     if (c == null || c === "") return "—";
     const n = Number(c);
@@ -160,6 +181,7 @@
       body.className = "";
       body.innerHTML = renderToday(rep);
     } catch (err) {
+      if (redirectToLoginIfUnauth(err)) return;
       body.className = "";
       body.innerHTML = `<div class="miss-box"><h4>今日要办读取受限</h4><p>${escHtml(errMsg(err))}</p></div>`;
     }
@@ -658,6 +680,7 @@
       body.className = "";
       body.innerHTML = renderConfig(cfg);
     } catch (err) {
+      if (redirectToLoginIfUnauth(err)) return;
       body.className = "";
       body.innerHTML = `<div class="miss-box"><h4>解释单读取受限</h4><p>${escHtml(errMsg(err))}</p></div>`;
     }
@@ -675,6 +698,7 @@
       body.className = ""; body.innerHTML = renderWaterfall(r);
       drawWaterfallCharts(r);
     } catch (err) {
+      if (redirectToLoginIfUnauth(err)) return;
       body.className = ""; body.innerHTML = `<div class="miss-box"><h4>毛利瀑布读取受限</h4><p>${escHtml(errMsg(err))}</p></div>`;
     }
   }
@@ -690,6 +714,7 @@
       });
       body.className = ""; body.innerHTML = renderVoucherAudit(r);
     } catch (err) {
+      if (redirectToLoginIfUnauth(err)) return;
       body.className = ""; body.innerHTML = `<div class="miss-box"><h4>审计读取受限</h4><p>${escHtml(errMsg(err))}</p></div>`;
     }
   }
@@ -706,6 +731,7 @@
       });
       body.className = ""; body.innerHTML = renderRoi(r);
     } catch (err) {
+      if (redirectToLoginIfUnauth(err)) return;
       body.className = ""; body.innerHTML = `<div class="miss-box"><h4>ROI 评估受限</h4><p>${escHtml(errMsg(err))}</p></div>`;
     }
   }
@@ -720,6 +746,7 @@
       });
       body.className = ""; body.innerHTML = renderInversionWave2(r);
     } catch (err) {
+      if (redirectToLoginIfUnauth(err)) return;
       body.className = ""; body.innerHTML = `<div class="miss-box"><h4>倒挂扫描受限</h4><p>${escHtml(errMsg(err))}</p></div>`;
     }
   }
@@ -736,6 +763,7 @@
       body.className = ""; body.innerHTML = renderRebateTiers(r);
       drawRebateChart(r);
     } catch (err) {
+      if (redirectToLoginIfUnauth(err)) return;
       body.className = ""; body.innerHTML = `<div class="miss-box"><h4>返利三本账测算失败</h4><p>${escHtml(errMsg(err))}</p></div>`;
     }
   }
@@ -747,6 +775,7 @@
       const r = await get("/api/v2/shadow-acceptance", { period: $("sh-period").value });
       body.className = ""; body.innerHTML = renderShadowAcceptance(r);
     } catch (err) {
+      if (redirectToLoginIfUnauth(err)) return;
       body.className = ""; body.innerHTML = `<div class="miss-box"><h4>验收报告读取受限</h4><p>${escHtml(errMsg(err))}</p></div>`;
     }
   }
@@ -762,6 +791,7 @@
     ]);
     const safeRender = (el, res, fn, title) => {
       if (res.status !== "fulfilled") {
+        if (redirectToLoginIfUnauth(res.reason)) return false;
         el.innerHTML = `<div class="miss-box"><h4>${escHtml(title)}读取受限</h4><p>${escHtml(errMsg(res.reason))}</p></div>`;
         return false;
       }
@@ -795,6 +825,7 @@
       body.className = ""; body.innerHTML = renderSandbox(r);
       drawSandboxChart(r);
     } catch (err) {
+      if (redirectToLoginIfUnauth(err)) return;
       body.className = ""; body.innerHTML = `<div class="miss-box"><h4>历史沙盘试算受限</h4><p>${escHtml(errMsg(err))}</p></div>`;
     }
   }
@@ -828,6 +859,7 @@
           `<div class="tw"><table><thead><tr><th class="l">规则</th><th class="l">参数键</th><th class="l">阻断原因</th></tr></thead><tbody>${rows}</tbody></table></div>`;
       }
     } catch (err) {
+      if (redirectToLoginIfUnauth(err)) return;
       body.className = ""; body.innerHTML = `<div class="miss-box"><h4>预演请求失败</h4><p>${escHtml(errMsg(err))}</p></div>`;
     }
   }
@@ -911,6 +943,7 @@
         await loadToday();
       }
     } catch (err) {
+      if (redirectToLoginIfUnauth(err)) return;
       showMsg(errMsg(err), "err");
     } finally {
       btn.disabled = false;
@@ -935,8 +968,12 @@
       if ($("hd-cockpit")) $("hd-cockpit").href = withDemo("/cockpit");
       let defaultCurr = currMonth();
       let defaultBase = prevMonth();
+      let defaultAsOf = todayIso();
       try {
         const boot = await get("/api/workbench/bootstrap");
+        if (boot && boot.filters && boot.filters.default_as_of_date) {
+          defaultAsOf = String(boot.filters.default_as_of_date);
+        }
         const ms = (boot && boot.filters && Array.isArray(boot.filters.months))
           ? boot.filters.months
           : [];
@@ -957,9 +994,9 @@
       setVal("inv2-period", defaultCurr);
       setVal("sh-period", defaultCurr);
       setVal("sb-period", defaultCurr);
-      setVal("today-asof", todayIso());
-      setVal("hf-asof", todayIso());
-      setVal("rt-asof", todayIso());
+      setVal("today-asof", defaultAsOf);
+      setVal("hf-asof", defaultAsOf);
+      setVal("rt-asof", defaultAsOf);
       const cfg = await get("/api/v2/config/explanation");
       state.role = cfg.role;
       if ($("hd-identity")) {
@@ -1044,10 +1081,28 @@
           .catch(() => {});
       }
     } catch (err) {
+      if (!isDemoQuery) {
+        try {
+          const stResp = await fetch("/api/auth/status", { credentials: "same-origin" });
+          if (stResp.ok) {
+            const st = await stResp.json();
+            if (st && st.needs_setup) {
+              window.location.replace("/setup");
+              return;
+            }
+          }
+        } catch (_stErr) {
+          /* ignore and fall through */
+        }
+      }
+      if (redirectToLoginIfUnauth(err)) return;
       state.role = null;
       renderNav();
-      if ($("hd-identity")) $("hd-identity").textContent = "身份校验失败";
+      if ($("hd-identity")) $("hd-identity").textContent = "未登录或未就绪";
       showMsg(errMsg(err), "err");
+      if (main) {
+        main.innerHTML = `<div class="v2-card"><h3>尚未登录或服务暂未就绪</h3><p>${escHtml(errMsg(err))}</p><p style="margin-top:12px;display:flex;gap:10px;flex-wrap:wrap"><a class="btn-primary" href="/login?next=/v2">前往员工账号登录</a><a class="btn-ghost" href="/setup">首次开箱初始化</a><a class="btn-ghost" href="/v2?demo=1">查看演示数据</a></p></div>`;
+      }
     }
   }
 

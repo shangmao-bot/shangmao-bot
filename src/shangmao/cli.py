@@ -127,6 +127,11 @@ def main() -> int:
             command.add_argument("--source-system", default="default")
             command.add_argument("--quarantine-unresolved", action="store_true")
             command.add_argument("--dry-run", action="store_true")
+            command.add_argument(
+                "--allow-confirmed-update",
+                action="store_true",
+                help="允许回补更新未冻结期间已确认订单的行金额/数量并写入审计留痕（默认仅记录差异不静默覆写）",
+            )
         if name == "connectors":
             conn_sub = command.add_subparsers(dest="connectors_action", required=False)
             p_clist = conn_sub.add_parser("list")
@@ -146,6 +151,11 @@ def main() -> int:
             p_crun.add_argument("--table", action="append", default=[])
             p_crun.add_argument("--source-system", default=None)
             p_crun.add_argument("--include-unconfirmed-sku", action="store_true")
+            p_crun.add_argument(
+                "--allow-confirmed-update",
+                action="store_true",
+                help="允许回补更新未冻结期间已确认订单的行金额/数量并写入审计留痕（默认仅记录差异不静默覆写）",
+            )
             p_crun.add_argument("--report-out", type=Path, default=None)
             p_crun.add_argument("--signoff-out", type=Path, default=None)
             p_crun.add_argument("--json", action="store_true")
@@ -179,6 +189,7 @@ def main() -> int:
             p_ccfg.add_argument("--overwrite", action="store_true")
             p_ccfg.add_argument("--json", action="store_true")
         if name == "fetch":
+            command.add_argument("--json", action="store_true")
             fetch_sub = command.add_subparsers(dest="fetch_action", required=False)
 
             p_flist = fetch_sub.add_parser("list")
@@ -277,6 +288,11 @@ def main() -> int:
                 action="store_true",
                 help="显式放行 contract_status=blocked 的抓取产物（仅用于排障核对）",
             )
+            p_frun.add_argument(
+                "--allow-confirmed-update",
+                action="store_true",
+                help="允许回补更新未冻结期间已确认订单的行金额/数量并写入审计留痕（默认仅记录差异不静默覆写）",
+            )
             p_frun.add_argument("--json", action="store_true")
 
             p_fimp = fetch_sub.add_parser("import-bundle")
@@ -287,6 +303,11 @@ def main() -> int:
             )
             p_fimp.add_argument("--dry-run", action="store_true")
             p_fimp.add_argument("--allow-blocked", action="store_true")
+            p_fimp.add_argument(
+                "--allow-confirmed-update",
+                action="store_true",
+                help="允许回补更新未冻结期间已确认订单的行金额/数量并写入审计留痕（默认仅记录差异不静默覆写）",
+            )
             p_fimp.add_argument("--json", action="store_true")
         if name == "serve":
             command.add_argument("--local-tenant")
@@ -737,6 +758,12 @@ def main() -> int:
             p_ut.add_argument("--label", default="readonly_mcp")
             p_ut.add_argument("--ttl-days", type=int, default=90)
             p_ut.add_argument("--json", action="store_true")
+
+            p_uunlock = u_sub.add_parser("unlock")
+            p_uunlock.add_argument("--username", default="", help="解除指定员工账号防爆破锁定")
+            p_uunlock.add_argument("--ip", default="", help="解除指定客户端 IP 防爆破锁定")
+            p_uunlock.add_argument("--all", action="store_true", help="解除全量登录防爆破锁定")
+            p_uunlock.add_argument("--json", action="store_true")
         if name == "update":
             upd_sub = command.add_subparsers(dest="update_command", required=True)
 
@@ -800,6 +827,11 @@ def main() -> int:
             command.add_argument(
                 "--no-open", action="store_true", help="仅生成一次性直达链接，不自动拉起浏览器"
             )
+            command.add_argument(
+                "--skip-health-check",
+                action="store_true",
+                help="跳过本地 /healthz 探活直接生成直达链接（仅限脚本测试使用）",
+            )
             command.add_argument("--json", action="store_true")
 
     args = parser.parse_args()
@@ -818,59 +850,67 @@ def main() -> int:
         except RuntimeEnvError as exc:
             parser.exit(2, f"加载实例运行时配置失败：{exc}\n")
 
-    if args.command == "geo":
-        return _run_geo_cmd(args, parser)
     if args.command == "doctor":
         return doctor(args.config_dir)
-    if args.command == "db":
-        return _run_db_cmd(args, parser)
-    if args.command == "users":
-        return _run_users_cmd(args, parser)
-    if args.command == "open-cockpit":
-        return _run_open_cockpit_cmd(args, parser)
 
-    from shangmao.config import config_directory, template_dir
-    from shangmao.instance import init_instance, template_digest
+    from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
-    folder = config_directory(args.config_dir)
-    if args.command == "update":
-        return _run_update_cmd(args, folder, parser)
-    if args.command == "fetch":
-        return _run_fetch_cmd(args, folder, parser)
-    if args.command == "mcp-serve":
-        from shangmao.mcp_server.server import run_mcp_server
-
-        return run_mcp_server(
-            transport=args.transport,
-            host=args.host,
-            port=args.port,
-            web_base_url=args.web_base_url,
-            config_dir=folder,
-        )
-    if args.command == "init":
-        if folder == template_dir() and args.config_dir is None and not os.getenv("SHANGMAO_HOME"):
-            folder = Path.home() / ".shangmao"
-        init_instance(folder)
-        if getattr(args, "migrate", False):
-            from shangmao.db.migrations import upgrade_database
-
-            try:
-                head = upgrade_database("head")
-                print(f"数据库迁移已完成（head={head}）", flush=True)
-            except Exception as exc:
-                parser.exit(2, f"数据库迁移失败：{exc}\n")
-    if not getattr(args, "json", False):
-        print(f"配置目录 {folder}", flush=True)
-    manifest = folder / "manifest.json"
-    if (
-        manifest.is_file()
-        and json.loads(manifest.read_text(encoding="utf-8"))["template_hash"] != template_digest()
-    ):
-        print(
-            "模板已更新。请核对实例与模板的差异；直接修改包内模板会在升级时被覆盖。",
-            file=sys.stderr,
-        )
     try:
+        if args.command == "geo":
+            return _run_geo_cmd(args, parser)
+        if args.command == "db":
+            return _run_db_cmd(args, parser)
+        if args.command == "users":
+            return _run_users_cmd(args, parser)
+        if args.command == "open-cockpit":
+            return _run_open_cockpit_cmd(args, parser)
+
+        from shangmao.config import config_directory, template_dir
+        from shangmao.instance import init_instance, template_digest
+
+        folder = config_directory(args.config_dir)
+        if args.command == "update":
+            return _run_update_cmd(args, folder, parser)
+        if args.command == "fetch":
+            return _run_fetch_cmd(args, folder, parser)
+        if args.command == "mcp-serve":
+            from shangmao.mcp_server.server import run_mcp_server
+
+            return run_mcp_server(
+                transport=args.transport,
+                host=args.host,
+                port=args.port,
+                web_base_url=args.web_base_url,
+                config_dir=folder,
+            )
+        if args.command == "init":
+            if (
+                folder == template_dir()
+                and args.config_dir is None
+                and not os.getenv("SHANGMAO_HOME")
+            ):
+                folder = Path.home() / ".shangmao"
+            init_instance(folder)
+            if getattr(args, "migrate", False):
+                from shangmao.db.migrations import upgrade_database
+
+                try:
+                    head = upgrade_database("head")
+                    print(f"数据库迁移已完成（head={head}）", flush=True)
+                except Exception as exc:
+                    parser.exit(2, f"数据库迁移失败：{exc}\n")
+        if not getattr(args, "json", False):
+            print(f"配置目录 {folder}", flush=True)
+        manifest = folder / "manifest.json"
+        if (
+            manifest.is_file()
+            and json.loads(manifest.read_text(encoding="utf-8"))["template_hash"]
+            != template_digest()
+        ):
+            print(
+                "模板已更新。请核对实例与模板的差异；直接修改包内模板会在升级时被覆盖。",
+                file=sys.stderr,
+            )
         if args.command == "ontology":
             return _run_ontology_cmd(args, folder, parser)
         if args.command == "connectors":
@@ -891,6 +931,36 @@ def main() -> int:
             return _run_serve_cmd(args, folder, parser)
     except PermissionError as exc:
         print(f"权限拒绝：{exc}", file=sys.stderr)
+        return 2
+    except SQLAlchemyError as exc:
+        orig = getattr(exc, "orig", None)
+        sqlstate = str(getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None) or "")
+        orig_text = str(orig or exc)
+        is_conn_or_schema = (
+            (isinstance(exc, OperationalError) and not sqlstate)
+            or sqlstate.startswith("08")
+            or sqlstate in ("57P01", "57P02", "57P03", "42P01")
+            or (sqlstate == "42883" and "fn_" in orig_text.lower())
+        )
+        if is_conn_or_schema:
+            print(
+                f"数据库连接或结构异常：{exc.__class__.__name__}。"
+                "请先确认已启动数据库（`uv run smb db start`）"
+                "并完成迁移（`uv run smb db upgrade`），"
+                "或运行 `uv run smb doctor` 排查环境。",
+                file=sys.stderr,
+            )
+        else:
+            first_line = orig_text.splitlines()[0] if orig_text else exc.__class__.__name__
+            print(
+                f"数据库执行失败（{exc.__class__.__name__}）：{first_line}。"
+                "（设 SMB_DEBUG=1 可查看完整堆栈）",
+                file=sys.stderr,
+            )
+        if os.getenv("SMB_DEBUG") == "1":
+            import traceback
+
+            traceback.print_exc()
         return 2
     return 0
 

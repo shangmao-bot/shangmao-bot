@@ -165,8 +165,25 @@ def safe_https_fetch_bytes(
         )
     except UnsafeSourceUrlError as exc:
         raise PackValidationError(str(exc)) from None
-    except RemoteFetchError as exc:
+    except (RemoteFetchError, httpx.HTTPError) as exc:
         raise PackInstallError(str(exc)) from None
+
+
+def record_update_source_check_error(
+    session: Session,
+    tenant_id: str,
+    source_id: str,
+    error_text: str,
+) -> None:
+    """独立提交一次更新源检查失败状态，避免主事务异常回滚丢失 last_checked_at。"""
+    session.execute(
+        text(
+            "UPDATE hotfix_update_sources"
+            " SET last_checked_at = now(), last_check_status = :st, updated_at = now()"
+            " WHERE tenant_id = :t AND source_id = :sid"
+        ),
+        {"t": tenant_id, "sid": source_id, "st": f"error: {error_text}"[:200]},
+    )
 
 
 def ensure_default_official_source(session: Session, viewer: ViewerContext) -> dict[str, Any]:
@@ -389,13 +406,8 @@ def check_available_packs(
         except Exception as exc:
             last_err = exc
     if raw_bytes is None:
-        session.execute(
-            text(
-                "UPDATE hotfix_update_sources"
-                " SET last_checked_at = now(), last_check_status = :st, updated_at = now()"
-                " WHERE tenant_id = :t AND source_id = :sid"
-            ),
-            {"t": viewer.tenant_id, "sid": source_id, "st": f"error: {last_err}"[:200]},
+        record_update_source_check_error(
+            session, viewer.tenant_id, source_id, str(last_err or "未知网络错误")
         )
         raise PackInstallError(f"拉取更新清单失败：{last_err}") from None
 

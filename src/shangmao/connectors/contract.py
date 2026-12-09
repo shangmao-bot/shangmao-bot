@@ -139,6 +139,8 @@ def evaluate_contract(
                 f"表 {out.table} 金额单位 ({out.amount_unit}) 尚未核实："
                 "请在企业实例副本中核对原单后将 amount_unit_verified 设为 true "
                 "并填写 amount_unit_evidence"
+                f"（可直接执行：smb connectors configure {manifest.connector_id} "
+                '--verify-unit "<核对原单依据>"）'
             )
 
     if pkg is None:

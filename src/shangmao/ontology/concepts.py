@@ -626,6 +626,7 @@ def stock_health_alerts(
                     ORDER BY s.warehouse_id, s.product_id, s.snapshot_date DESC
                 )
                 SELECT w.name AS warehouse_name, p.sku, p.name AS product_name,
+                       p.base_category,
                        l.snapshot_date, l.on_hand, l.available, l.expiry_date
                 FROM latest l
                 JOIN std_warehouses w ON w.warehouse_id = l.warehouse_id
@@ -721,6 +722,10 @@ def stock_health_alerts(
                 "warehouse_name": str(snap["warehouse_name"]),
                 "sku": sku,
                 "product_name": str(snap["product_name"]),
+                "base_category": (
+                    str(snap["base_category"]) if snap["base_category"] is not None else None
+                ),
+                "on_hand": str(snap["on_hand"]) if snap["on_hand"] is not None else None,
                 "available": str(avail) if avail is not None else None,
                 "daily_avg_base_qty": f"{daily:.2f}",
                 "days_of_supply": round(dos, 1) if dos is not None else None,
@@ -755,3 +760,30 @@ def stock_health_alerts(
         items=items,
         disclosure=disc,
     )
+
+
+def dead_lot_applies_as_of(
+    payload: Any,
+    cutoff_date: Any,
+    as_of_str: str | None,
+    *,
+    has_snap_as_of: bool,
+) -> bool:
+    """判断拉卡拉死货批次条目在指定截止日 as_of_str 下是否已成立，隔离历史空期串扰。"""
+    if not isinstance(payload, dict):
+        return False
+    if not as_of_str:
+        return True
+    exp_raw = str(payload.get("expiry_date") or "").strip()[:10]
+    if len(exp_raw) == 10 and exp_raw[:4].isdigit() and exp_raw[4] == "-":
+        return exp_raw < as_of_str
+    if has_snap_as_of:
+        return True
+    if cutoff_date is not None:
+        cutoff_iso = (
+            cutoff_date.isoformat()
+            if hasattr(cutoff_date, "isoformat")
+            else str(cutoff_date)[:10]
+        )
+        return cutoff_iso <= as_of_str
+    return False
