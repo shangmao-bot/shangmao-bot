@@ -1026,7 +1026,9 @@ def export_standalone_demo_html(output_path: Path) -> dict[str, Any]:
     for raw_path, data_uri in brand_uris.items():
         body_html = body_html.replace(raw_path, data_uri)
 
-    inlined_js_str = "\n".join(inlined_js_blocks)
+    inlined_js_str = "\n".join(inlined_js_blocks).replace(
+        "数字直接查本机账本 · 缺数直说“待核”", "离线演示 · 回放预设样例，不查询本机账本"
+    )
     final_html = (
         "<!doctype html>\n"
         '<html lang="zh-CN" data-theme="light">\n'
@@ -1068,7 +1070,7 @@ def main() -> None:
         "output",
         type=Path,
         nargs="?",
-        default=Path("zhuoke-ai-v1.7.5-offline-demo.html"),
+        default=Path("zhuoke-ai-v1.7.6-offline-demo.html"),
         help="输出的离线单文件演示 HTML 路径",
     )
     args = parser.parse_args()

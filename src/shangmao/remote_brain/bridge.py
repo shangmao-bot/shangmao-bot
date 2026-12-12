@@ -23,6 +23,7 @@ import httpx
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from shangmao.reconcile.cost_evidence import COSTED_SALES_LINES_SQL
 from shangmao.remote_brain.anonymizer import (
     RemoteBrainEgressError,
     RemoteBrainResponseError,
@@ -1281,7 +1282,7 @@ def invoke_bleed_stop_diagnosis(
     def _query_l1_inv() -> tuple[int, int]:
         row = session.execute(
             text(
-                """
+                f"""
                 SELECT
                     COUNT(*) FILTER (
                         WHERE (l.trade_qty * l.trade_unit_price_cents)
@@ -1293,7 +1294,7 @@ def invoke_bleed_stop_diagnosis(
                         THEN l.product_id END
                     ) AS neg_skus
                 FROM std_sales_orders o
-                JOIN std_sales_order_lines l
+                JOIN {COSTED_SALES_LINES_SQL} l
                   ON l.order_id = o.order_id AND l.tenant_id = o.tenant_id
                 JOIN std_products p
                   ON p.product_id = l.product_id AND p.tenant_id = o.tenant_id
@@ -1481,7 +1482,7 @@ def invoke_bleed_stop_diagnosis(
             "近期毛利趋势",
             lambda: session.execute(
                 text(
-                    """
+                    f"""
                     SELECT
                         SUM(CASE WHEN o.business_date > :since_30 AND o.business_date <= :as_of
                                  THEN l.trade_qty * l.trade_unit_price_cents ELSE 0 END) AS cur_rev,
@@ -1495,7 +1496,7 @@ def invoke_bleed_stop_diagnosis(
                                  THEN l.base_qty * l.unit_cost_cents
                                  ELSE 0 END) AS prev_cost
                     FROM std_sales_orders o
-                    JOIN std_sales_order_lines l
+                    JOIN {COSTED_SALES_LINES_SQL} l
                       ON l.order_id = o.order_id AND l.tenant_id = o.tenant_id
                     JOIN std_products p
                       ON p.product_id = l.product_id AND p.tenant_id = o.tenant_id

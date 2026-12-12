@@ -471,8 +471,8 @@ _WATERFALL_LOCK_ZH: dict[str, str] = {
     "locked_negative_sales_bucket": "部分分类当月退货大于销售，需先核清退货单",
     "locked_zero_sales_nonzero_margin_bucket": "有零销售但带毛利变动的记录，需先核对成本单",
     "locked_empty_period": "上月或本月缺少可对比的已确认销售订单",
-    "locked_zero_price_missing_cost": "部分赠品或零元单缺少进价",
-    "locked_insufficient_cost_coverage": "缺进价的商品占比偏高，先不算以免毛利算偏",
+    "locked_zero_price_missing_cost": "部分赠品或零元单的交易成本待核",
+    "locked_insufficient_cost_coverage": "已核交易成本覆盖不足，暂缓比较毛利",
     "locked_unlinked_reversal": "有未关联原单的红冲退货单，需先对账核清",
     "locked_cross_period_reversal": "有跨月红冲退货单，需先核清归属月份",
     "locked_identity_check_failed": "分项加总未能严丝合缝对平，按财务底线先不算",
@@ -1087,6 +1087,47 @@ def _cross_period_prefix(message: str, period_span: str) -> str:
     return ""
 
 
+ADVISOR_DATE_RE = re.compile(
+    r"(?:(\d{4})年)?(\d{1,2})月(?:(\d{1,2})[日号])?"
+    r"|(?<![A-Za-z0-9])(\d{4})[-/](\d{1,2})(?:[-/](\d{1,2}))?(?![0-9])"
+    r"|昨[日天]|今[日天]|前天|上周|上星期|本周|这周|上个?月|本月|这个月|近(\d{1,3})天"
+)
+
+
+def match_advisor_products(
+    session: Session, tenant_id: str, message: str
+) -> tuple[list[str], set[str]]:
+    """在可见商品中按名称或编码匹配。时间不参与匹配，纯数字编码须整段命中。"""
+    product_text = ADVISOR_DATE_RE.sub(" ", message)
+    numbers = set(re.findall(r"(?<![A-Za-z0-9])\d+(?![A-Za-z0-9])", product_text))
+    rows = session.execute(
+        text("""
+            SELECT sku, name, base_category FROM std_products
+            WHERE tenant_id=:tenant AND (
+                (length(base_category) >= 2 AND position(base_category IN :msg) > 0)
+                OR (length(sku) >= 2 AND position(sku IN :msg) > 0)
+                OR (length(name) >= 2 AND position(name IN :msg) > 0)
+            )
+        """),
+        {"tenant": tenant_id, "msg": product_text},
+    )
+    matches: dict[str, int] = {}
+    categories: set[str] = set()
+    for sku, name, category in rows:
+        for label in (sku, name):
+            if not label or len(label) < 2:
+                continue
+            if label in (numbers if label.isdecimal() else product_text):
+                matches[sku] = max(matches.get(sku, 0), len(label))
+        if (
+            category and len(category) >= 2
+            and category in (numbers if category.isdecimal() else product_text)
+        ):
+            categories.add(category)
+    # 门店诊断沿用最长匹配规则；全盘问数在多个候选时先向用户澄清。
+    return sorted(matches, key=lambda sku: (-matches[sku], sku)), categories
+
+
 def _resolve_advisor_diag_target(
     session: Session,
     tenant_id: str,
@@ -1278,39 +1319,8 @@ def _resolve_advisor_diag_target(
                 matched_ck = str(any_visible["canonical_key"])
                 matched_nm = str(any_visible["name"] or matched_ck)
 
-    matched_sku: str | None = None
-    sku_row = (
-        session.execute(
-            text(
-                """
-                SELECT sku,
-                       GREATEST(
-                           CASE WHEN LENGTH(TRIM(COALESCE(sku, ''))) >= 2
-                                 AND POSITION(TRIM(sku) IN :msg) > 0
-                                THEN LENGTH(TRIM(sku)) ELSE 0 END,
-                           CASE WHEN LENGTH(TRIM(COALESCE(name, ''))) >= 2
-                                 AND POSITION(TRIM(name) IN :msg) > 0
-                                THEN LENGTH(TRIM(name)) ELSE 0 END
-                       ) AS match_len
-                FROM std_products
-                WHERE tenant_id = :t
-                  AND (
-                      (LENGTH(TRIM(COALESCE(sku, ''))) >= 2 AND POSITION(TRIM(sku) IN :msg) > 0)
-                      OR (LENGTH(TRIM(COALESCE(name, ''))) >= 2
-                          AND POSITION(TRIM(name) IN :msg) > 0)
-                  )
-                ORDER BY match_len DESC, sku ASC
-                LIMIT 1
-                """
-            ),
-            {"t": tenant_id, "msg": message},
-        )
-        .mappings()
-        .first()
-    )
-    if sku_row is not None and sku_row.get("sku"):
-        matched_sku = str(sku_row["sku"])
-    return matched_ck, matched_nm, explicit, matched_sku
+    skus, _ = match_advisor_products(session, tenant_id, message)
+    return matched_ck, matched_nm, explicit, skus[0] if skus else None
 
 
 def _default_mcp_or_demo_action(viewer: ViewerContext) -> AdvisorAction:
@@ -1794,7 +1804,7 @@ def build_advisor_draft(
     is_staff = role in STAFF_ROLE_SET
 
     runtime, pure_on_premise, lock_notice = _load_runtime_strict(config_dir, viewer.tenant_id)
-    period_span = f"{filters.period_start} ~ {filters.period_end}"
+    period_span = filters.period_label
     scoped = has_scope_filters(filters)
 
     metrics: list[AdvisorMetric] = []
@@ -1936,15 +1946,15 @@ def build_advisor_draft(
                 else _fmt_yuan(gp1)
             )
             gm1_sub = (
-                "未接完整进价，毛利暂标待核"
+                ("交易成本待核，请核对原单" if miss_rows else "请核对销售与退货明细")
                 if (gm1 is None or gp1 is None)
                 else (
-                    "缺进价的不硬算"
+                    "仅计入交易成本已核实的明细"
                     if miss_rows > 0
                     else (
                         "按退货前含成本销售核算"
                         if has_material_returns
-                        else "全量都有进价成本"
+                        else "全部交易成本已核实"
                     )
                 )
             )
@@ -2117,8 +2127,8 @@ def build_advisor_draft(
                         )
             if miss_rows > 0:
                 bullets.append(
-                    f"提醒：有 {miss_rows} 条销售明细缺进价（涉及销售额 "
-                    f"{_fmt_yuan(fk.get('missing_cost_revenue_cents'))}），未计入毛利、绝不瞎估。"
+                    f"提醒：有 {miss_rows} 条销售明细的交易成本待核（涉及销售额 "
+                    f"{_fmt_yuan(fk.get('missing_cost_revenue_cents'))}），暂未计入毛利，请核对原单。"
                 )
             dim_margins = (fin["data"].get("dimension_margins") or [])[:3]
             for dm in dim_margins:
@@ -2135,7 +2145,7 @@ def build_advisor_draft(
                 AdvisorAction(label="看卖亏本的预警", kind="tab", target="alerts"),
             ]
             disclosure = (
-                f"财务口径（{period_span}）· 仅统计已确认且有进价的订单，缺进价标“待核”绝不硬算"
+                f"财务口径（{period_span}）· 毛利仅按交易成本已核实的明细计算"
             )
 
     # ── 2.5 公司经营全盘体检（多维联动：销售环比/退货/毛利/费用/应收/库存/门店/预警）──
@@ -2336,7 +2346,7 @@ def build_advisor_draft(
                 AdvisorMetric(
                     label="前台毛利率",
                     value=_fmt_pct(bh_gm1),
-                    sub=" · ".join(gm1_sub_parts) or "未接进价待核",
+                    sub=" · ".join(gm1_sub_parts) or "交易成本待核",
                     tone=gm1_tone,
                     signal=(
                         AdvisorSignal(
@@ -4023,7 +4033,7 @@ def build_advisor_draft(
             )
         else:
             polish_base_reply = (
-                f"{filters.period_start} ~ {filters.period_end}："
+                f"{period_span}："
                 f"净销售 {_fmt_yuan(ok.get('net_sales_cents'))}{ret_bit}，"
                 f"{_fmt_int(ok.get('valid_order_count'))} 单 · "
                 f"{_fmt_int(ok.get('active_store_count'))} 家店 · "
@@ -4046,7 +4056,12 @@ def build_advisor_draft(
             gp1_out = ok.get("gross_profit_one_cents")
             cov_status = ok.get("cost_coverage_status")
             if gp1_out is None:
-                suffix_parts.append("毛利待核（未接商品进价）。")
+                if cov_status == "unverified_returns":
+                    suffix_parts.append("毛利待核（请核对退货金额及覆盖范围）。")
+                elif ok.get("missing_cost_rows"):
+                    suffix_parts.append("毛利待核（请核对原单交易成本）。")
+                else:
+                    suffix_parts.append("毛利待核（暂无已确认销售明细）。")
             elif cov_status == "partial":
                 suffix_parts.append(
                     f"已核毛利一 {_fmt_yuan(gp1_out)}"

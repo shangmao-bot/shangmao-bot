@@ -27,6 +27,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from shangmao.finance.fee_ledger import safe_fee_totals
+from shangmao.reconcile.cost_evidence import COSTED_SALES_LINES_SQL
 
 _EVIDENCE_STATUSES: tuple[str, ...] = ("pending", "complete", "expired")
 _LIFECYCLE_STATES: tuple[str, ...] = ("declared", "accrued", "reconciled", "settled")
@@ -1191,7 +1192,7 @@ def _window_stats(
         "        - (l.base_qty * l.unit_cost_cents)"
         "   ELSE 0 END)), 0)::BIGINT AS gross_profit_cents"
         " FROM std_sales_orders o"
-        " JOIN std_sales_order_lines l ON l.order_id = o.order_id AND l.tenant_id = o.tenant_id"
+        f" JOIN {COSTED_SALES_LINES_SQL} l ON l.order_id = o.order_id AND l.tenant_id = o.tenant_id"
         " WHERE o.tenant_id = :t"
         "   AND o.order_status = 'confirmed'"
         "   AND COALESCE(o.is_reversal, FALSE) = FALSE"
@@ -1229,7 +1230,7 @@ def _window_stats(
         "   ELSE 0 END)), 0)::BIGINT AS ret_gp_cents"
         " FROM std_returns r"
         " JOIN std_return_lines rl ON rl.return_id = r.return_id AND rl.tenant_id = r.tenant_id"
-        " LEFT JOIN std_sales_order_lines sol"
+        f" LEFT JOIN {COSTED_SALES_LINES_SQL} sol"
         "   ON sol.line_id = rl.source_line_id AND sol.tenant_id = r.tenant_id"
         " WHERE r.tenant_id = :t AND COALESCE(r.is_reversal, FALSE) = FALSE"
         "   AND r.return_status = 'confirmed'"

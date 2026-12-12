@@ -500,7 +500,14 @@
     return false;
   }
 
+  const addDays = (iso, delta) => {
+    const d = new Date(`${iso}T00:00:00Z`);
+    if (Number.isNaN(d.getTime())) return iso;
+    d.setUTCDate(d.getUTCDate() + delta);
+    return d.toISOString().slice(0, 10);
+  };
   global.SMBAPI = {
+    addDays,
     escHtml,
     isDemoQuery,
     withDemo,

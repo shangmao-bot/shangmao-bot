@@ -130,7 +130,7 @@ ORDER BY s.warehouse_name, s.sku
 SELECT o.doc_no, o.business_date,
        SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
            * l.trade_qty * l.trade_unit_price_cents) AS order_cents,
-       COALESCE(pa.paid_cents, 0) AS allocated_cents
+       pa.paid_cents AS allocated_cents
 FROM std_sales_orders o
 JOIN std_sales_order_lines l ON l.order_id = o.order_id
 LEFT JOIN (
@@ -145,7 +145,7 @@ GROUP BY o.order_id, o.doc_no, o.business_date, pa.paid_cents
 ORDER BY o.business_date DESC
 """,
         ("customer_id",),
-        "应收原单构成（已确认订单净额 - 已核销收款，含红冲负向且排除赠品）",
+        "应收原单构成（已确认订单净额与已核销收款，缺核销明细待核，含红冲负向且排除赠品）",
     ),
     _tpl(
         "period_net_sales",

@@ -772,7 +772,10 @@ def test_deploy_guide_uses_smb_setup_security_runtime_env_and_no_repo_dotenv() -
     assert "SMB_LINK_SECRET" in guide
     assert "runtime.env" in guide
     assert "SMB_COMPOSE_PROJECT" in guide
-    assert "Remove-Item Env:SMB_DEMO_MODE" in guide
+    assert "windows-local.ps1 -Action Start" in guide
+    launcher = (_REPO_ROOT / "scripts/windows-local.ps1").read_text(encoding="utf-8-sig")
+    assert launcher.index("$env:SMB_DEMO_MODE = $null") < launcher.index("Start-Process")
+    assert "Remove-Item Env:SMB_DEMO_MODE" not in guide
     # 建库前必须先执行 setup-security --skip-db-alter 落盘强口令，建库后再二次执行同步 ALTER ROLE
     first_setup = guide.index(
         "smb setup-security --pg-port 5433 --compose-project dealer_ai_advisor --skip-db-alter"

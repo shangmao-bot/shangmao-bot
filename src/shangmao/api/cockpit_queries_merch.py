@@ -53,7 +53,7 @@ def query_products(
         session,
         viewer.tenant_id,
         caliber_note=(
-            f"商品铺货与动销（期间 {filters.period_start}~{filters.period_end}；剔除赠品行）"
+            f"商品铺货与动销（期间 {filters.period_label}；剔除赠品行）"
         ),
         dim_key=filters.dim_key,
     )
@@ -642,7 +642,7 @@ def query_efficiency(
         session,
         viewer.tenant_id,
         caliber_note=(
-            f"业务员人效分析（期间 {filters.period_start}~{filters.period_end}；"
+            f"业务员人效分析（期间 {filters.period_label}；"
             "共管门店在团队总额中严格去重）"
         ),
         dim_key=filters.dim_key,
@@ -732,7 +732,7 @@ def query_efficiency(
             ot_disc = Disclosure(
                 cutoff_at=disc.cutoff_at,
                 caliber_note=(
-                    f"开单人业绩只读视图（期间 {filters.period_start}~{filters.period_end}；"
+                    f"开单人业绩只读视图（期间 {filters.period_label}；"
                     "按销售单「业务员」字段只读统计开单产出，不代表片区管辖考核，未写入员工权限表）"
                 ),
                 quarantine_pending_rows=disc.quarantine_pending_rows,

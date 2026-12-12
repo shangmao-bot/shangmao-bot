@@ -22,10 +22,11 @@ def _write_csv(path: Path, headers: list[str], rows: list[list[str]]) -> None:
         writer.writerows(rows)
 
 
+@pytest.mark.parametrize("with_evidence", [True, False])
 def test_fetched_dealer_bundle_imports_idempotently_and_powers_cockpit(
-    seed, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    with_evidence: bool, seed, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    tenant = "t-autofetch-e2e"
+    tenant = seed.tenant_id
     monkeypatch.setenv("SMB_LINK_SECRET", "autofetch-e2e-secret-0123456789abcdef")
 
     _write_csv(
@@ -50,6 +51,8 @@ def test_fetched_dealer_bundle_imports_idempotently_and_powers_cockpit(
             "amount",
             "return_quantity",
             "return_amount",
+            "unit_basis", "source_system", "source_table", "data_confidence",
+            "source_base_qty", "source_base_unit", "source_cost_price",
         ],
         [
             [
@@ -67,6 +70,8 @@ def test_fetched_dealer_bundle_imports_idempotently_and_powers_cockpit(
                 "500.00",
                 "0",
                 "0",
+                "瓶", "zhoupu", "toliman_report_sales_detail", "baseCostPrice",
+                "20", "瓶", "18.00" if with_evidence else "",
             ]
         ],
     )
@@ -118,7 +123,7 @@ def test_fetched_dealer_bundle_imports_idempotently_and_powers_cockpit(
     with TestClient(app) as client:
         login = client.post(
             "/api/auth/login",
-            json={"username": "boss_autofetch", "password": "StrongPass!2026"},
+            json={"tenant_id": tenant, "username": "boss_autofetch", "password": "StrongPass!2026"},
             headers={"X-SMB-CSRF": "1"},
         )
         assert login.status_code == 200, login.text
@@ -128,7 +133,12 @@ def test_fetched_dealer_bundle_imports_idempotently_and_powers_cockpit(
         kpi = data["kpi"]
         assert kpi["gross_sales_cents"] == 50000
         assert kpi["net_sales_cents"] == 50000
-        assert kpi["gross_profit_one_cents"] == 14000  # (25 - 18) * 20 = 140 元
+        if with_evidence:
+            assert kpi["gross_profit_one_cents"] == 14000  # (25 - 18) * 20 = 140 元
+        else:
+            # 即使成本列与库存进价一致，缺少原交易单价凭据仍须待核。
+            assert kpi["gross_profit_one_cents"] is None
+            assert kpi["missing_cost_rows"] == 1
         assert data["stock_summary"] is not None
         assert "expired_dead_stock_lots" in data["stock_summary"]
         proc = client.get("/api/workbench/procurement?date_from=2026-11-01&date_to=2026-11-30")

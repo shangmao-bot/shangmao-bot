@@ -24,11 +24,13 @@ from shangmao.api import advisor_router as _advisor_router
 from shangmao.api import cloud_advisor as _cloud_advisor
 from shangmao.api.ai_advisor import (
     _ROLE_LABELS,
+    ADVISOR_DATE_RE,
     ADVISOR_STATEMENT_TIMEOUT_MS,
     ADVISOR_TOTAL_DEADLINE_SECONDS,
     AdvisorRateLimitError,
     advisor_request_slot,
     build_advisor_draft,
+    match_advisor_products,
     maybe_polish_advisor_reply,
 )
 from shangmao.api.alert_radar import execute_alert_action, query_alert_radar
@@ -152,7 +154,8 @@ def _advisor_question_scope(
     turn: _advisor_router.TurnPreprocessResult,
 ) -> tuple[CockpitFilters, str | None, str]:
     """问题中明确指定的对象优先。追问只恢复筛选条件，取数仍走本轮权限。"""
-    msg = re.sub(r"\s+", "", body.message)
+    # 去掉中文日期间的空格，保留 “SKU 2026” 等英文与编号间的分隔。
+    msg = re.sub(r"(?<![A-Za-z0-9]) | (?![A-Za-z0-9])", "", " ".join(body.message.split()))
     previous = body.prev_scope if turn.inherited_context else None
     cutoff = date.fromisoformat(filters.as_of_date)
     if re.search("文章|原文|出处|引用来源|原始报道", msg) and re.search(
@@ -187,12 +190,11 @@ def _advisor_question_scope(
 
     # 日期统一换成驾驶舱的半开区间。相对日期以当前账本截数日为锚点。
     anchor = date.fromisoformat(filters.as_of_date)
-    time_tokens = list(re.finditer(
-        r"(?:(\d{4})年)?(\d{1,2})月(?:(\d{1,2})[日号])?"
-        r"|(\d{4})[-/](\d{1,2})[-/](\d{1,2})"
-        r"|昨[日天]|今[日天]|前天|上周|上星期|本周|这周|上个?月|本月|这个月|近(\d{1,3})天",
-        msg,
-    ))
+    # 保留页面的自然月区间。只有该区间包含最后销售日时，才按它截取相对日期。
+    latest = filters.latest_sales_date
+    if latest is not None and date.fromisoformat(filters.period_start) <= latest < anchor:
+        anchor = latest
+    time_tokens = list(ADVISOR_DATE_RE.finditer(msg))
     unsupported = "请在顶部选择要查询的日期区间，再按选定范围查账。"
     if len(time_tokens) > 1 or re.search(
         r"去年|前年|全年|季度|上半年|下半年|上旬|中旬|下旬|[上本这]周[一二三四五六日天]"
@@ -242,30 +244,11 @@ def _advisor_question_scope(
                           as_of_date=(end - timedelta(days=1)).isoformat())
 
     if turn.effective_intent in {"overview", "top_products_customers", "attribution"}:
-        products = session.execute(
-            text(
-                """
-                SELECT sku, base_category,
-                       (length(sku) >= 2 AND position(sku IN :msg) > 0)
-                       OR (length(name) >= 2 AND position(name IN :msg) > 0) AS named
-                FROM std_products
-                WHERE tenant_id=:tenant AND (
-                    (length(base_category) >= 2 AND position(base_category IN :msg) > 0)
-                    OR (length(sku) >= 2 AND position(sku IN :msg) > 0)
-                    OR (length(name) >= 2 AND position(name IN :msg) > 0)
-                )
-                """
-            ),
-            {"tenant": viewer.tenant_id, "msg": msg},
-        ).all()
-        named = {r.sku for r in products if r.named}
-        categories = {
-            r.base_category for r in products if r.base_category and r.base_category in msg
-        }
+        named, categories = match_advisor_products(session, viewer.tenant_id, msg)
         if len(categories) > 1 or len(named) > 1:
             return filters, None, "请指定一个商品或品类，我会分别核算。"
         if named:
-            filters = replace(filters, category=None, sku=named.pop())
+            filters = replace(filters, category=None, sku=named[0])
         elif categories:
             filters = replace(filters, category=categories.pop(), sku=None)
     return filters, previous.store_key if previous else None, ""

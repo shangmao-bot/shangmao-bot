@@ -28,6 +28,7 @@ from shangmao.ontology.concepts import (
     Disclosure,
 )
 from shangmao.ontology.primitives import customer_dim_join_sql
+from shangmao.reconcile.cost_evidence import COSTED_SALES_LINES_SQL
 from shangmao.reconcile.metrics import net_sales_cents, return_coverage_for_period
 from shangmao.security.signed_link import sign_detail_link
 
@@ -145,6 +146,15 @@ class CockpitFilters:
     warehouse: str | None = None
     sku: str | None = None
     category: str | None = None
+    latest_sales_date: date | None = None
+
+    @property
+    def period_label(self) -> str:
+        """取数不含止日，面向用户展示实际计入的首日和末日。"""
+        last_day = (date.fromisoformat(self.period_end) - timedelta(days=1)).isoformat()
+        if self.period_start == last_day:
+            return last_day
+        return f"{self.period_start} ~ {last_day}"
 
 
 def safe_ratio_pct(numerator: int | Decimal, denominator: int | Decimal) -> float | None:
@@ -486,6 +496,7 @@ def resolve_filters(
         warehouse=(warehouse or "").strip() or None,
         sku=(sku or "").strip() or None,
         category=(category or "").strip() or None,
+        latest_sales_date=max_bdate,
     )
 
 
@@ -572,6 +583,7 @@ def _filtered_sales_base_sql(
     dim_join_r, dim_where_r = _dim_filter_join_and_where(
         filters, "r.customer_id", "r.business_date"
     )
+    sales_lines = COSTED_SALES_LINES_SQL if include_cost else "std_sales_order_lines"
     eff_o_cost = "NULLIF(l.unit_cost_cents, 0)"
     cost_expr_o = (
         f"(CASE WHEN {eff_o_cost} > 0"
@@ -592,7 +604,7 @@ def _filtered_sales_base_sql(
     miss_expr_o = f"(CASE WHEN {cost_expr_o} IS NULL THEN 1 ELSE 0 END)" if include_cost else "0"
     miss_expr_r = f"(CASE WHEN {cost_expr_r} IS NULL THEN 1 ELSE 0 END)" if include_cost else "0"
     sol_join = (
-        "\n        LEFT JOIN std_sales_order_lines sol"
+        f"\n        LEFT JOIN {COSTED_SALES_LINES_SQL} sol"
         "\n          ON sol.line_id = l.source_line_id AND sol.tenant_id = r.tenant_id"
         if include_cost
         else ""
@@ -655,7 +667,7 @@ def _filtered_sales_base_sql(
                {miss_expr_o} AS missing_cost_flag,
                NULLIF(TRIM(o.route_name), '') AS route_name
         FROM std_sales_orders o
-        JOIN std_sales_order_lines l ON l.order_id = o.order_id
+        JOIN {sales_lines} l ON l.order_id = o.order_id
         JOIN std_products p ON p.product_id = l.product_id
         {dim_join_o}
         WHERE o.tenant_id = :t
@@ -719,7 +731,7 @@ def _filtered_sales_base_sql(
                {miss_expr_o} AS missing_cost_flag,
                NULLIF(TRIM(o.route_name), '') AS route_name
         FROM std_sales_orders o
-        JOIN std_sales_order_lines l ON l.order_id = o.order_id
+        JOIN {sales_lines} l ON l.order_id = o.order_id
         JOIN std_products p ON p.product_id = l.product_id
         {dim_join_o}
         WHERE o.tenant_id = :t

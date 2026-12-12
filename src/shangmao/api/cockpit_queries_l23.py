@@ -51,6 +51,7 @@ from shangmao.reconcile.business_facts import (
 )
 from shangmao.reconcile.metrics import (
     ar_balance_cents,
+    fee_fetch_failed_for_period,
     return_coverage_for_period,
 )
 
@@ -123,7 +124,7 @@ def query_finance(
         session,
         viewer.tenant_id,
         caliber_note=(
-            f"财务损益与应收台账（期间 {filters.period_start}~{filters.period_end}；"
+            f"财务损益与应收台账（期间 {filters.period_label}；"
             "毛利二 = 毛利一 + 确认补偿 − 实际垫付，已冲减成本返利只披露防重计）"
         ),
         dim_key=filters.dim_key,
@@ -250,7 +251,11 @@ def query_finance(
 
     fee_mix: list[dict[str, Any]] = []
     fee_mix_scope_note = ""
-    if has_fee and gp2_applicable:
+    if has_fee and fee_fetch_failed_for_period(
+        session, viewer.tenant_id, filters.period_start, filters.period_end
+    ):
+        fee_mix_scope_note = "期间费用抓取失败，费用结构待核"
+    elif has_fee and gp2_applicable:
         fm_raw = (
             session.execute(
                 text(
@@ -507,27 +512,24 @@ def query_finance(
         ]
 
     payment_total_cents = 0
-    allocated_total_cents = 0
+    allocated_total_cents: int | None = None
+    missing_allocations = 0
     if has_payments:
-        pay_row = session.execute(
+        pay_row, alloc_row, missing_allocations = session.execute(
             text(
-                "SELECT CAST(COALESCE(SUM(amount_cents), 0) AS BIGINT)"
-                " FROM std_payments WHERE tenant_id = :t"
-                "  AND business_date >= :ps AND business_date < :pe"
-            ),
-            {"t": viewer.tenant_id, "ps": filters.period_start, "pe": filters.period_end},
-        ).scalar()
-        alloc_row = session.execute(
-            text(
-                "SELECT CAST(COALESCE(SUM(pa.amount_cents), 0) AS BIGINT)"
-                " FROM std_payment_allocations pa"
-                " JOIN std_payments p ON p.payment_id = pa.payment_id"
+                "SELECT SUM(p.amount_cents), SUM(a.allocated),"
+                " COUNT(*) FILTER (WHERE a.allocated IS NULL)"
+                " FROM std_payments p LEFT JOIN ("
+                " SELECT payment_id, SUM(amount_cents) AS allocated"
+                " FROM std_payment_allocations WHERE tenant_id=:t GROUP BY payment_id"
+                " ) a ON a.payment_id = p.payment_id"
                 " WHERE p.tenant_id = :t AND p.business_date >= :ps AND p.business_date < :pe"
             ),
             {"t": viewer.tenant_id, "ps": filters.period_start, "pe": filters.period_end},
-        ).scalar()
+        ).one()
         payment_total_cents = int(pay_row or 0)
-        allocated_total_cents = int(alloc_row or 0)
+        if not missing_allocations and alloc_row is not None:
+            allocated_total_cents = int(alloc_row)
 
     settlements = (
         _settlement_rows_with_links(session, viewer, filters) if has_settle else []
@@ -539,6 +541,8 @@ def query_finance(
         missing_blocks.append("fin_fee_ledger")
     if not has_ar:
         missing_blocks.append("std_ar_snapshots")
+    if missing_allocations:
+        missing_blocks.append("std_payment_allocations")
     if not has_settle:
         missing_blocks.append("std_settlements")
 
@@ -552,7 +556,9 @@ def query_finance(
                 "当前订单均处于待核/待财务确认或挂起状态，无已确认销售明细行，销售额与毛利一均保持待核"
                 if orders_without_lines
                 else (
-                    ""
+                    f"期间有 {missing_allocations} 张收款单缺少核销明细，核销总额待核"
+                    if missing_allocations
+                    else ""
                     if not missing_blocks
                     else "部分财务模块尚未接入，已按实际有数区块展示，缺数模块呈待接入状态"
                 )
@@ -582,7 +588,7 @@ def query_finance(
                 "ar_balance_cents": ar_cents,
                 "ar_snapshot_date": ar_date,
                 "payment_total_cents": payment_total_cents if has_payments else None,
-                "allocated_total_cents": allocated_total_cents if has_payments else None,
+                "allocated_total_cents": allocated_total_cents,
             },
             "blocks": {
                 "fee_ledger_ready": has_ledger,
@@ -1124,7 +1130,7 @@ def query_fulfillment(
         session,
         viewer.tenant_id,
         caliber_note=(
-            f"仓配履约与盘点核对（期间 {filters.period_start}~{filters.period_end}；"
+            f"仓配履约与盘点核对（期间 {filters.period_label}；"
             "任一出库行缺签收时签收量标待核，唯一载体视图防止 FK/Link 重复计数）"
         ),
         dim_key=filters.dim_key,
@@ -2022,7 +2028,11 @@ def query_fulfillment(
 def query_expenses_roi(
     session: Session, viewer: ViewerContext, filters: CockpitFilters
 ) -> TabEnvelope:
-    has_fee = table_has_rows(session, viewer, "std_fee_items")
+    failed = fee_fetch_failed_for_period(
+        session, viewer.tenant_id, filters.period_start, filters.period_end
+    )
+    fee_issue = "期间费用抓取失败，经营费用与费销比待核，请补充费用明细"
+    has_fee = not failed and table_has_rows(session, viewer, "std_fee_items")
     has_ledger = table_has_rows(session, viewer, "fin_fee_ledger")
     has_settle = table_has_rows(session, viewer, "std_settlements")
     has_receipts = table_has_rows(session, viewer, "std_bank_receipts")
@@ -2031,7 +2041,7 @@ def query_expenses_roi(
         session,
         viewer.tenant_id,
         caliber_note=(
-            f"费用与投产对账（期间 {filters.period_start}~{filters.period_end}；"
+            f"费用与投产对账（期间 {filters.period_label}；"
             "未分配到商品的费用严格单列披露，绝不强行均摊；缺回单时标到账待核）"
         ),
         dim_key=filters.dim_key,
@@ -2043,7 +2053,9 @@ def query_expenses_roi(
             availability=AvailabilityBlock(
                 status="locked",
                 missing_tables=["std_fee_items", "fin_fee_ledger", "std_settlements"],
-                unlock_hint="请先导入 L3 费用明细、净额费用台账或渠道结算单解锁",
+                unlock_hint=(
+                    fee_issue if failed else "请先导入 L3 费用明细、净额费用台账或渠道结算单解锁"
+                ),
             ),
             data={},
             disclosure=_disclosure_out(disc, viewer),
@@ -2290,7 +2302,7 @@ def query_expenses_roi(
         availability=AvailabilityBlock(
             status="ready" if not missing_tables else "partial",
             missing_tables=missing_tables,
-            unlock_hint=""
+            unlock_hint=fee_issue if failed else ""
             if not missing_tables
             else "缺银行回单时仅到账显示「到账待核」，不影响结算与费用明细展示",
         ),

@@ -22,6 +22,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from shangmao.llm.verifier import verify_text
+from shangmao.reconcile.cost_evidence import COSTED_SALES_LINES_SQL, ZHOUPU_BATCHES_SQL
 from shangmao.sandbox_whatif.guard import (
     SANDBOX_MANDATORY_BANNER,
     assert_transaction_read_only,
@@ -480,7 +481,7 @@ def run_historical_whatif_sandbox(
             "    THEN (l.trade_qty * l.trade_unit_price_cents) ELSE 0 END), 0), "
             "  COALESCE(SUM(CASE WHEN COALESCE(l.is_free_gift, FALSE) = FALSE "
             "    THEN (l.trade_qty * l.trade_unit_price_cents) ELSE 0 END), 0) "
-            "FROM std_sales_order_lines l "
+            f"FROM {COSTED_SALES_LINES_SQL} l "
             "JOIN std_sales_orders o ON o.order_id = l.order_id AND o.tenant_id = :t "
             "LEFT JOIN std_products p ON p.product_id = l.product_id AND p.tenant_id = :t "
             "WHERE l.tenant_id = :t AND o.order_status = 'confirmed' "
@@ -499,7 +500,7 @@ def run_historical_whatif_sandbox(
     # 2) 已确认有效客户退货（赠品退回收入计0、成本照常冲回；关联原行缺成本严禁拿主档代冲）
     ret_eff_cost = (
         "CASE WHEN rl.source_line_id IS NOT NULL THEN src.unit_cost_cents "
-        "ELSE p.unit_cost_cents END"
+        f"WHEN r.batch_id IN ({ZHOUPU_BATCHES_SQL}) THEN NULL ELSE p.unit_cost_cents END"
     )
     ret_row = session.execute(
         text(
@@ -512,7 +513,7 @@ def run_historical_whatif_sandbox(
             f"  COUNT(*) FILTER (WHERE ({ret_eff_cost}) IS NULL OR ({ret_eff_cost}) <= 0) "
             "FROM std_return_lines rl "
             "JOIN std_returns r ON r.return_id = rl.return_id AND r.tenant_id = :t "
-            "LEFT JOIN std_sales_order_lines src "
+            f"LEFT JOIN {COSTED_SALES_LINES_SQL} src "
             "  ON src.line_id = rl.source_line_id AND src.tenant_id = :t "
             "LEFT JOIN std_products p ON p.product_id = rl.product_id AND p.tenant_id = :t "
             "WHERE rl.tenant_id = :t AND r.return_status = 'confirmed' "

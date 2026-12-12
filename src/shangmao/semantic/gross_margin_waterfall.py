@@ -28,6 +28,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from shangmao.reconcile.cost_evidence import COSTED_SALES_LINES_SQL
 from shangmao.security.egress import (
     DataEgressGuard,
     EgressClass,
@@ -800,7 +801,7 @@ _SALES_LINE_QUERY = text(
     "       COALESCE(l.is_free_gift, FALSE) AS is_free_gift,"
     "       l.unit_cost_cents AS line_cost_cents"
     " FROM std_sales_orders o"
-    " JOIN std_sales_order_lines l ON l.order_id = o.order_id AND l.tenant_id = o.tenant_id"
+    f" JOIN {COSTED_SALES_LINES_SQL} l ON l.order_id = o.order_id AND l.tenant_id = o.tenant_id"
     " LEFT JOIN std_products p ON p.product_id = l.product_id AND p.tenant_id = o.tenant_id"
     " LEFT JOIN reversed_sales rs ON rs.original_doc_id = o.order_id"
     " WHERE o.tenant_id = :t"
@@ -841,7 +842,7 @@ _RETURN_LINE_QUERY = text(
     " JOIN std_return_lines rl ON rl.return_id = r.return_id AND rl.tenant_id = r.tenant_id"
     " LEFT JOIN std_sales_orders so ON so.order_id = rl.source_order_id"
     "   AND so.tenant_id = r.tenant_id"
-    " LEFT JOIN std_sales_order_lines sol ON sol.line_id = rl.source_line_id"
+    f" LEFT JOIN {COSTED_SALES_LINES_SQL} sol ON sol.line_id = rl.source_line_id"
     "   AND sol.tenant_id = r.tenant_id"
     " LEFT JOIN std_products p ON p.product_id = rl.product_id AND p.tenant_id = r.tenant_id"
     " LEFT JOIN reversed_returns rr ON rr.original_doc_id = r.return_id"

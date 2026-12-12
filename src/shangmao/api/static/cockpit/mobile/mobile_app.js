@@ -109,7 +109,7 @@
       if (state.periodMode === "7d") subEl.textContent = "统计范围：近 7 天";
       else if (state.periodMode === "30d") subEl.textContent = "统计范围：近 30 天";
       else if (state.filters.period_start && state.filters.period_end) {
-        subEl.textContent = `统计范围：${state.filters.period_start} 至 ${state.filters.period_end}（不含止日）`;
+        subEl.textContent = `统计范围：${state.filters.period_start} 至 ${API().addDays(state.filters.period_end, -1)}`;
       } else {
         const cov = state.boot && state.boot.coverage_summary;
         subEl.textContent =

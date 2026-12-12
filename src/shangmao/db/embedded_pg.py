@@ -815,6 +815,8 @@ def start_embedded_pg(
                 stdin=subprocess.DEVNULL,
                 stdout=ctl_fh,
                 stderr=subprocess.STDOUT,
+                # Windows 关闭启动终端会终止同一控制台里的数据库，Web 仍可能存活。
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 close_fds=True,
                 check=False,
                 env=_pg_subprocess_env(),

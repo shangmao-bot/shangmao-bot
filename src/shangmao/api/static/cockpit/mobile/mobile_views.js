@@ -5,6 +5,11 @@
   const UI = () => global.SMBMobileUI;
   const MC = () => global.SMBMobileCharts;
 
+  function pendingProfitHint(k) {
+    if (k.cost_coverage_status === "unverified_returns") return "请核对退货金额及覆盖范围";
+    return k.missing_cost_rows > 0 ? "交易成本待核，请核对原单" : "暂无已确认销售明细";
+  }
+
   function buildOverviewHealthList(d, ctx) {
     const k = d.kpi || {};
     const lc = d.lifecycle_summary || {};
@@ -96,7 +101,7 @@
                       : "毛利倒挂",
               cls: gpMargin >= 20 ? "p-g" : gpMargin >= 12 ? "p-b" : gpMargin >= 0 ? "p-o" : "p-r",
             }
-          : { text: totCost > 0 ? "缺成本待核" : "暂无销售行", cls: "p-y" },
+          : { text: totCost > 0 ? "毛利待核" : "暂无销售行", cls: "p-y" },
         valueText: gpReady ? `${gpMargin.toFixed(1)}%` : covPct != null ? `${covPct.toFixed(1)}%` : "待核",
         pct: gpReady
           ? Math.min(100, Math.max(6, (Math.max(0, gpMargin) / 40) * 100))
@@ -111,7 +116,7 @@
         rule: gpReady
           ? `已核毛利率（快消参考 0~40%）· 核对 ${covCost}/${totCost} 行`
           : totCost > 0
-            ? `成本已核对 ${covCost}/${totCost} 行 · 补齐进价解锁毛利`
+            ? `成本已核对 ${covCost}/${totCost} 行 · ${k.gross_profit_one_cents == null ? pendingProfitHint(k) : "毛利率待核"}`
             : "暂无已确认销售明细，成本与毛利待核",
       });
     }
@@ -450,7 +455,7 @@
                 .join(" · ") || "按已确认直营订单汇总（非净销售）",
             stripe: "g",
           },
-          { label: "毛利一", value: "待核", sub: "缺商品明细与成本列", stripe: "n" },
+          { label: "毛利一", value: "待核", sub: "缺销售明细与交易成本", stripe: "n" },
         ]),
       );
       frag.appendChild(
@@ -534,8 +539,8 @@
       if (k.gross_profit_one_cents == null) {
         kpiItems.push({
           label: "毛利一",
-          value: "未接入",
-          sub: (k.missing_cost_rows || 0) > 0 ? "待补商品进价" : "暂无销售行",
+          value: "待核",
+          sub: pendingProfitHint(k),
           stripe: "n",
         });
       } else {
@@ -1632,7 +1637,7 @@
         ? {
             label: "毛利一",
             value: "毛利待核",
-            sub: (k.missing_cost_rows || 0) > 0 ? `全部 ${k.missing_cost_rows} 行缺进价成本` : "暂无已确认销售行",
+            sub: pendingProfitHint(k),
             stripe: "y",
           }
         : {
@@ -1648,7 +1653,7 @@
 
     const gp2Item =
       k.gross_profit_one_cents == null && b.fee_ledger_ready
-        ? { label: "扣费后毛利二", value: "毛利待核", sub: "毛利一待核（缺进价成本）", stripe: "y" }
+        ? { label: "扣费后毛利二", value: "毛利待核", sub: pendingProfitHint(k), stripe: "y" }
         : b.fee_ledger_ready && k.gp2_applicable !== false
           ? {
               label: "扣费后毛利二",

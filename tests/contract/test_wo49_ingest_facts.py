@@ -29,6 +29,12 @@ SALE = {
     "amount": "100",
     "unit_price": "10",
     "cost_price": "6",
+    "source_system": "zhoupu",
+    "source_table": "toliman_report_sales_detail",
+    "data_confidence": "baseCostPrice",
+    "source_base_qty": "10",
+    "source_base_unit": "袋",
+    "source_cost_price": "6",
     "order_date": "2026-11-16",
     "return_quantity": "0",
     "return_amount": "0",
@@ -61,14 +67,15 @@ def _kpi(seed, as_role, **filters):
 
 def test_pending_return_repaired_in_place_and_ambiguous_change_rejected(seed, as_role, tmp_path):
     path = tmp_path / "sales.csv"
-    _write(path, dict(SALE, return_quantity="2", return_amount=""))
+    sale = dict(SALE, line_no="L1")
+    _write(path, dict(sale, return_quantity="2", return_amount=""))
     assert _import(seed, tmp_path).ok
     assert _kpi(seed, as_role)["net_sales_cents"] is None
-    _write(path, dict(SALE, return_quantity="3", return_amount="20"))
+    _write(path, dict(sale, return_quantity="3", return_amount="20"))
     with pytest.raises(ImportRejected, match="唯一匹配"):
         _import(seed, tmp_path)
     assert _kpi(seed, as_role)["net_sales_cents"] is None
-    _write(path, dict(SALE, return_quantity="2", return_amount="20"))
+    _write(path, dict(sale, return_quantity="2", return_amount="20"))
     mismatch = build_standard_package_from_dealer_bundle(
         tmp_path, tenant_id=seed.tenant_id, source_system="zhoupu"
     ).package
@@ -135,8 +142,8 @@ def test_estimated_cost_and_missing_price_not_verified(seed, as_role, tmp_path):
     _write(
         tmp_path / "sales.csv",
         dict(SALE, data_confidence="current_cost_estimate"),
-        dict(SALE, data_confidence="", order_id="B", sku_id="H", unit_price="", amount=""),
-        dict(SALE, data_confidence="", order_id="C", sku_id="G", unit_price="0", amount="0"),
+        dict(SALE, order_id="B", sku_id="H", unit_price="", amount=""),
+        dict(SALE, order_id="C", sku_id="G", unit_price="0", amount="0"),
     )
     assert _import(seed, tmp_path).ok
     k = _kpi(seed, as_role, sku="K")

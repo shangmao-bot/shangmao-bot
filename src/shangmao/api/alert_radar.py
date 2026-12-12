@@ -59,6 +59,7 @@ from shangmao.ontology.threshold_resolver import (
     batch_active_process_exceptions,
     resolve_process_threshold,
 )
+from shangmao.reconcile.cost_evidence import COSTED_SALES_LINES_SQL
 from shangmao.telemetry.pilot_metrics import log_event
 
 AlertCategory = Literal[
@@ -322,6 +323,7 @@ def _detect_core_customer_drops(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """引擎 1：核心利润/销售贡献大户掉单预警（帕累托 80% 贡献盘 × 单店自身复购中位周期）。"""
     hist_start = as_of - timedelta(days=180)
+    sales_lines = COSTED_SALES_LINES_SQL if can_cost else "std_sales_order_lines"
     cost_expr = (
         ", COALESCE(SUM(CASE WHEN l.unit_cost_cents IS NOT NULL AND l.unit_cost_cents > 0"
         " THEN (l.trade_qty * l.trade_unit_price_cents) - (l.base_qty * l.unit_cost_cents)"
@@ -352,7 +354,7 @@ def _detect_core_customer_drops(
                        ), 0) AS order_sales_dec
                        {cost_expr}
                 FROM std_sales_orders o
-                JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                JOIN {sales_lines} l ON l.order_id = o.order_id
                 JOIN v_canonical_customers v
                   ON v.tenant_id = o.tenant_id
                  AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
@@ -789,7 +791,7 @@ def _detect_price_inversion_and_margin_bleed(
     # 3A: 真实价格倒挂（成交额 < 进价成本额；期间内已确认红冲按行负向冲抵）
     inv_rows = session.execute(
         text(
-            """
+            f"""
             WITH per_order AS (
                 SELECT p.sku, p.name AS product_name, p.base_category,
                        CASE WHEN o.is_reversal THEN o.original_doc_id ELSE o.order_id END AS oid,
@@ -802,7 +804,7 @@ def _detect_price_inversion_and_margin_bleed(
                        COUNT(DISTINCT o.order_id) AS evidence_orders,
                        STRING_AGG(l.line_id::text, ',' ORDER BY l.line_id) AS lines
                 FROM std_sales_orders o
-                JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                JOIN {COSTED_SALES_LINES_SQL} l ON l.order_id = o.order_id
                 JOIN std_products p ON p.product_id = l.product_id
                 WHERE o.tenant_id = :t AND o.order_status = 'confirmed'
                   AND o.business_date >= :ps AND o.business_date < :pe
@@ -891,7 +893,7 @@ def _detect_price_inversion_and_margin_bleed(
     # 3B: 核心品毛利率环比骤降（单次扫描条件聚合，避免冷库未 ANALYZE 时双 CTE 重复扫表超时）
     drop_rows = session.execute(
         text(
-            """
+            f"""
             SELECT p.sku,
                    p.name AS product_name,
                    p.base_category,
@@ -908,7 +910,7 @@ def _detect_price_inversion_and_margin_bleed(
                        * l.base_qty * l.unit_cost_cents)
                        FILTER (WHERE o.business_date < :ps), 0) AS prev_cost
             FROM std_sales_orders o
-            JOIN std_sales_order_lines l
+            JOIN {COSTED_SALES_LINES_SQL} l
               ON l.tenant_id = o.tenant_id AND l.order_id = o.order_id
             JOIN std_products p
               ON p.tenant_id = l.tenant_id AND p.product_id = l.product_id

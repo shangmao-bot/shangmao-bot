@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session
 from shangmao.auth.viewer import FINANCE_ROLES, ViewerContext
 from shangmao.finance.v2_wave1 import upsert_v2_fee_entry
 from shangmao.money import round_cents_decimal
+from shangmao.reconcile.cost_evidence import COSTED_SALES_LINES_SQL
 from shangmao.semantic.gross_margin_waterfall import evaluate_line_revenue_and_cost
 from shangmao.targets.calc import (
     FeeLedgerRowInput,
@@ -107,7 +108,7 @@ _PRODUCTS_WITH_BRAND_SQL = text(
 )
 
 _SALES_LINES_CONFIRMED_SQL = text(
-    """
+    f"""
     WITH reversed_sales AS MATERIALIZED (
         SELECT DISTINCT rev.original_doc_id
         FROM std_sales_orders rev
@@ -129,7 +130,7 @@ _SALES_LINES_CONFIRMED_SQL = text(
            o.business_date,
            COALESCE(o.delivery_store_id, o.billing_customer_id) AS store_id
     FROM std_sales_orders o
-    JOIN std_sales_order_lines l
+    JOIN {COSTED_SALES_LINES_SQL} l
       ON l.order_id = o.order_id AND l.tenant_id = o.tenant_id
     JOIN std_products p
       ON p.product_id = l.product_id AND p.tenant_id = o.tenant_id
@@ -144,7 +145,7 @@ _SALES_LINES_CONFIRMED_SQL = text(
 )
 
 _RETURN_LINES_CONFIRMED_SQL = text(
-    """
+    f"""
     WITH reversed_returns AS MATERIALIZED (
         SELECT DISTINCT rrev.original_doc_id
         FROM std_returns rrev
@@ -168,7 +169,7 @@ _RETURN_LINES_CONFIRMED_SQL = text(
     FROM std_returns r
     JOIN std_return_lines rl
       ON rl.return_id = r.return_id AND rl.tenant_id = r.tenant_id
-    LEFT JOIN std_sales_order_lines sol
+    LEFT JOIN {COSTED_SALES_LINES_SQL} sol
       ON sol.line_id = rl.source_line_id AND sol.tenant_id = r.tenant_id
     JOIN std_products p
       ON p.product_id = rl.product_id AND p.tenant_id = r.tenant_id
@@ -446,7 +447,7 @@ _INVENTORY_BY_PRODUCT_SQL = text(
 )
 
 _PRIOR_3M_PRODUCT_MONTHLY_SQL = text(
-    """
+    f"""
     WITH reversed_sales AS MATERIALIZED (
         SELECT DISTINCT rev.original_doc_id
         FROM std_sales_orders rev
@@ -476,7 +477,7 @@ _PRIOR_3M_PRODUCT_MONTHLY_SQL = text(
                ) AS rev_dec,
                SUM(l.base_qty * l.unit_cost_cents) AS cost_dec
         FROM std_sales_orders o
-        JOIN std_sales_order_lines l
+        JOIN {COSTED_SALES_LINES_SQL} l
           ON l.order_id = o.order_id
         JOIN std_products p
           ON p.product_id = l.product_id AND p.tenant_id = o.tenant_id
@@ -501,7 +502,7 @@ _PRIOR_3M_PRODUCT_MONTHLY_SQL = text(
         FROM std_returns r
         JOIN std_return_lines rl
           ON rl.return_id = r.return_id AND rl.tenant_id = r.tenant_id
-        LEFT JOIN std_sales_order_lines sol
+        LEFT JOIN {COSTED_SALES_LINES_SQL} sol
           ON sol.line_id = rl.source_line_id AND sol.tenant_id = r.tenant_id
         JOIN std_products p
           ON p.product_id = rl.product_id AND p.tenant_id = r.tenant_id

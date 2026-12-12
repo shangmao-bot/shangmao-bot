@@ -553,20 +553,6 @@ def _run_update_cmd(
     return 2
 
 
-def _probe_local_healthz(host: str, port: int, *, timeout: float = 1.0) -> bool:
-    """探活本地已运行的看板服务 /healthz，避免打开无法访问的死链接。"""
-    import httpx
-
-    probe_host = "127.0.0.1" if host in {"0.0.0.0", ""} else host
-    url = f"http://{probe_host}:{port}/healthz"
-    try:
-        with httpx.Client(trust_env=False, timeout=timeout) as client:
-            resp = client.get(url)
-        return resp.status_code == 200
-    except (httpx.HTTPError, OSError):
-        return False
-
-
 def _run_open_cockpit_cmd(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     """零表单本机直达驾驶舱：自动补建 0600 本机老板账号并用一次性回环票据开原生浏览器。"""
     import webbrowser
@@ -584,13 +570,31 @@ def _run_open_cockpit_cmd(args: argparse.Namespace, parser: argparse.ArgumentPar
     if port < 1 or port > 65535:
         parser.exit(2, f"端口号超出有效范围（1~65535）：{port}\n")
 
-    if not bool(getattr(args, "skip_health_check", False)) and not _probe_local_healthz(host, port):
-        parser.exit(
-            2,
-            f"未检测到正在运行的本地看板服务（http://{host}:{port}/healthz 无法连接）。\n"
-            f"请先在终端启动服务：uv run smb serve --port {port}\n"
-            f"服务启动后再运行：uv run smb open-cockpit --port {port}\n",
-        )
+    if not getattr(args, "skip_health_check", False):
+        import httpx
+
+        # /healthz 只证明 Web 进程存活。确认数据库就绪后才能建号、签票。
+        url = f"http://{host}:{port}/readyz"
+        try:
+            response = httpx.get(url, trust_env=False, timeout=3)
+        except httpx.HTTPError:
+            parser.exit(
+                2,
+                f"无法连接本地看板 {url}。请先运行 uv run smb serve --port {port}，"
+                "若服务已启动，请用 uv run smb doctor 检查数据库。\n",
+            )
+        try:
+            state = response.json()
+        except ValueError:
+            state = None
+        if not isinstance(state, dict):
+            parser.exit(2, f"{url} 响应无效，请核对看板端口。\n")
+        if response.status_code != 200 or state.get("status") != "ready":
+            if state.get("database") == "unavailable":
+                parser.exit(2, "数据库不可用，请运行 uv run smb db start，再用 smb doctor 复查。\n")
+            if state.get("migrations") == "missing":
+                parser.exit(2, "数据库迁移未完成，请备份后运行 uv run smb db upgrade。\n")
+            parser.exit(2, f"{url} 未就绪，请核对看板端口并运行 uv run smb doctor。\n")
 
     runtime_dir = trusted_instance_dir(getattr(args, "config_dir", None))
     try:
@@ -645,9 +649,12 @@ def _run_open_cockpit_cmd(args: argparse.Namespace, parser: argparse.ArgumentPar
         print(f"PASS  {action}（tenant={payload['tenant_id']}, user={payload['username']}）")
         if payload["credentials_file"]:
             print(f"      凭据备份（仅本机 0600 可读）：{payload['credentials_file']}")
-        print(f"      直达链接（{payload['ttl_seconds']} 秒内有效，用完即作废）：{enter_url}")
-        if not getattr(args, "no_open", False):
-            print(f"      已请求系统原生浏览器打开：opened={browser_opened}")
+        if getattr(args, "no_open", False):
+            print(f"      直达链接（{payload['ttl_seconds']} 秒内有效，用完即作废）：{enter_url}")
+        elif browser_opened:
+            print("      已请求系统原生浏览器打开看板。")
+        else:
+            parser.exit(2, "未能打开浏览器，请检查默认浏览器后重新运行 smb open-cockpit。\n")
     return 0
 
 

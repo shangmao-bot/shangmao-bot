@@ -302,6 +302,14 @@ def main() -> int:
                 "--dir", type=Path, dest="bundle_dir", required=True, help="含三表 CSV 的目录"
             )
             p_fimp.add_argument("--dry-run", action="store_true")
+            p_fimp.add_argument(
+                "--evidence-out",
+                type=Path,
+                help=(
+                    "仅限舟谱 --dry-run。独占新建本机补证 JSON，文件位置不可当作来源行号。"
+                    "退出 0 表示预检通过（成本仍可待核），2 表示拒收或无法生成清单。"
+                ),
+            )
             p_fimp.add_argument("--allow-blocked", action="store_true")
             p_fimp.add_argument(
                 "--allow-confirmed-update",
@@ -830,7 +838,7 @@ def main() -> int:
             command.add_argument(
                 "--skip-health-check",
                 action="store_true",
-                help="跳过本地 /healthz 探活直接生成直达链接（仅限脚本测试使用）",
+                help="跳过本地 /readyz 就绪检查直接生成直达链接（仅限脚本测试使用）",
             )
             command.add_argument("--json", action="store_true")
 

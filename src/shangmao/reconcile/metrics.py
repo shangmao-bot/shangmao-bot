@@ -20,6 +20,30 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from shangmao.reconcile.cost_evidence import COSTED_SALES_LINES_SQL
+
+
+def fee_fetch_failed_for_period(
+    session: Session, tenant: str, period_start: str, period_end: str
+) -> bool:
+    """各营业日以最近一次实际抓取费用的批次为准，银行手续费不补齐经营费用。"""
+    return bool(session.scalar(
+        text("""
+            SELECT bool_or(failed) FROM (
+                SELECT DISTINCT ON (c.business_date)
+                    strpos(d.payload->>'warnings', 'fees_fetch_failed') > 0 AS failed
+                FROM sync_batch_coverage c JOIN raw_documents d USING (tenant_id, batch_id)
+                WHERE c.tenant_id=:t AND c.domain='sales_lines'
+                  AND c.business_date >= :ps AND c.business_date < :pe
+                  AND d.doc_type IN ('fetcher_summary', 'fee_import_check')
+                  AND (d.payload->'standard_rows' ? 'fees'
+                       OR strpos(d.payload->>'warnings', 'fees_fetch_failed') > 0)
+                ORDER BY c.business_date, c.batch_id DESC, (d.doc_type='fee_import_check') DESC
+            ) latest
+        """),
+        {"t": tenant, "ps": period_start, "pe": period_end},
+    ))
+
 
 def return_coverage_for_period(
     session: Session, tenant: str, period_start: str, period_end: str
@@ -275,7 +299,7 @@ def gross_profit_one_cents(
     """
     row = session.execute(
         text(
-            """
+            f"""
 WITH gp_rows AS (
     SELECT
         (CASE WHEN o.is_reversal THEN -1 ELSE 1 END) AS sgn,
@@ -287,7 +311,7 @@ WITH gp_rows AS (
             THEN NULLIF(l.unit_cost_cents, 0)
             ELSE NULL
         END AS eff_cost
-    FROM std_sales_order_lines l
+    FROM {COSTED_SALES_LINES_SQL} l
     JOIN std_sales_orders o ON o.order_id = l.order_id
     WHERE o.tenant_id = :t AND o.business_date >= :ps AND o.business_date < :pe
       AND o.order_status IN ('confirmed', 'header_only')
@@ -306,7 +330,7 @@ WITH gp_rows AS (
         END AS eff_cost
     FROM std_return_lines rl
     JOIN std_returns r ON r.return_id = rl.return_id
-    LEFT JOIN std_sales_order_lines sol
+    LEFT JOIN {COSTED_SALES_LINES_SQL} sol
       ON sol.line_id = rl.source_line_id AND sol.tenant_id = r.tenant_id
     WHERE r.tenant_id = :t AND r.business_date >= :ps AND r.business_date < :pe
       AND r.return_status = 'confirmed'

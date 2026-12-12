@@ -388,5 +388,9 @@ def test_p5_v2_mobile_and_desktop_app_js_regressions() -> None:
     assert "API.isDemoMode" not in app_src
     assert "API.isDemoQuery" in app_src
     assert "profit_loss_impact_cents" in app_src
-    assert "部分进价待核" in app_src
+    assert "部分交易成本待核" in app_src
+    mobile = REPO_ROOT / "src/shangmao/api/static/cockpit/mobile/mobile_views.js"
+    for page in (app_src, mobile.read_text(encoding="utf-8")):
+        assert "交易成本待核，请核对原单" in page
+        assert "补齐进价解锁毛利" not in page
     assert "scopeUnsupported" in app_src

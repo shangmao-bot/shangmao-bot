@@ -529,7 +529,13 @@ def test_public_tree_preflight_public_agents_and_release_bundle(tmp_path: Path) 
     # 1) 验证 build_public_tree 产出公开版 AGENTS.md / CLAUDE.md / preflight 且零敏感泄露
     out_tree = tmp_path / "pub_tree"
     build_public_tree(out_tree, allow_dirty=True, repo_root=REPO_ROOT)
-    for req in ("AGENTS.md", "CLAUDE.md", "scripts/preflight.sh", "scripts/preflight.ps1"):
+    for req in (
+        "AGENTS.md",
+        "CLAUDE.md",
+        "scripts/preflight.sh",
+        "scripts/preflight.ps1",
+        "scripts/windows-local.ps1",
+    ):
         assert (out_tree / req).is_file(), f"缺少公开文件 {req}"
     pub_agents = (out_tree / "AGENTS.md").read_bytes()
     int_agents = (REPO_ROOT / "AGENTS.md").read_bytes()

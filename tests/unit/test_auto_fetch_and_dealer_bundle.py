@@ -270,6 +270,8 @@ def test_dealer_bundle_penny_conservation_per_day_coverage_and_returns(tmp_path:
             "return_amount",
             "order_status",
             "unit_basis",
+            "line_no", "source_system", "source_table", "data_confidence",
+            "source_base_qty", "source_base_unit", "source_cost_price",
         ],
         [
             # Day 1: 半厘精度行 16587×0.8550=14181.89 + 同单同 SKU 双行内嵌退货（含负数退货）
@@ -290,6 +292,8 @@ def test_dealer_bundle_penny_conservation_per_day_coverage_and_returns(tmp_path:
                 "1.71",
                 "confirmed",
                 "袋",
+                "1", "zhoupu", "toliman_report_sales_detail", "baseCostPrice",
+                "16587", "袋", "0.60",
             ],
             [
                 "10001",
@@ -308,6 +312,7 @@ def test_dealer_bundle_penny_conservation_per_day_coverage_and_returns(tmp_path:
                 "-2.00",
                 "confirmed",
                 "袋",
+                "2", "zhoupu", "toliman_report_sales_detail", "baseCostPrice", "10", "袋", "1.50",
             ],
             # Day 2: 缺成本 + 缺退货 + 缺单价（绝不判免费赠品）+ 负金额调账 + 作废单 + 待确认单
             [
@@ -1255,6 +1260,8 @@ def test_dealer_bundle_emits_assignments_deliveries_sales_lines_and_zhoupu_expli
             "sign_diff_quantity",
             "order_status",
             "unit_basis",
+            "source_system", "source_table", "data_confidence",
+            "source_base_qty", "source_base_unit", "source_cost_price",
         ],
         [
             [
@@ -1278,6 +1285,7 @@ def test_dealer_bundle_emits_assignments_deliveries_sales_lines_and_zhoupu_expli
                 "1",
                 "confirmed",
                 "箱",
+                "zhoupu", "toliman_report_sales_detail", "baseCostPrice", "10", "箱", "3.5",
             ],
             [
                 "2",
@@ -1300,6 +1308,7 @@ def test_dealer_bundle_emits_assignments_deliveries_sales_lines_and_zhoupu_expli
                 "0",
                 "confirmed",
                 "瓶",
+                "zhoupu", "toliman_report_sales_detail", "baseCostPrice", "2", "瓶", "2.0",
             ],
         ],
     )
@@ -1357,6 +1366,7 @@ def test_v137_zhoupu_five_modules_and_empty_string_returns_and_readonly_guard(
                 "goodsName": "矿泉水550ml",
                 "warehouseName": "一号主仓",
                 "financeSalesBaseQuantity": 24,
+                "baseUnitName": "瓶",
                 "baseSalesPrice": 2.0,
                 "baseCostPrice": 1.2,
                 "financeSalesAmount": "48.00",

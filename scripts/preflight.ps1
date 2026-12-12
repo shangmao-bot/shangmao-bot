@@ -55,17 +55,14 @@ $hasNode = Test-Cmd "node"
 $hasGh = Test-Cmd "gh"
 $hasCloudflared = Test-Cmd "cloudflared"
 
-$dockerRunning = $false
-if ($hasDocker) {
-    & docker info *> $null
-    if ($LASTEXITCODE -eq 0) { $dockerRunning = $true }
-}
+# 便携版不调用 docker info，未探测的守护进程状态保持未知。
+$dockerRunning = if ($hasDocker) { $null } else { $false }
 
 $pyVersion = ""
 $pyGe311 = $false
 if (Test-Cmd "python") {
-    $pyVersion = (& python -c "import sys; print('.'.join(map(str, sys.version_info[:3])))" 2>$null)
-    & python -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)" 2>$null
+    $pyVersion = (& python -I -c "import sys; print('.'.join(map(str, sys.version_info[:3])))" 2>$null)
+    & python -I -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)" 2>$null
     if ($LASTEXITCODE -eq 0) { $pyGe311 = $true }
 }
 
@@ -129,7 +126,7 @@ $result = [ordered]@{
     }
     env_hygiene = [ordered]@{
         pythonpath_or_pythonhome_set = $hasPyPath
-        advice = "若为 true，请在每次执行 uv sync / uv run 命令前先清理 `$env:PYTHONPATH 与 `$env:PYTHONHOME"
+        advice = "windows-local.ps1 会在本次运行期间清理继承的 Python 路径，无需修改系统环境。"
     }
     network = [ordered]@{
         github_reachable = $netGithub
@@ -143,10 +140,9 @@ $result = [ordered]@{
         windows_missing_core = "经老板确认后可执行：winget install astral-sh.uv（已内置免 Docker PostgreSQL 16，无需安装 Docker Desktop；如需 git 可再装 Git.Git）"
         next_steps = @(
             "1. 确认已安装 uv（无需安装、也无需启动 Docker Desktop）",
-            "2. 执行 uv sync（国内慢时先临时设 `$env:UV_INDEX_URL='https://pypi.tuna.tsinghua.edu.cn/simple'）",
-            "3. 执行 uv run smb setup-security --pg-port $suggestPg --skip-db-alter",
-            "4. 执行 uv run smb db start --pg-port $suggestPg（首次自动从阿里云下载并校验便携 PG16，约 22.5 MB）",
-            "5. 执行 uv run smb setup-security --pg-port $suggestPg && uv run smb db upgrade && uv run smb init && uv run smb doctor"
+            "2. 首次安装（含 smb db start）：powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-local.ps1 -Action Install -PgPort $suggestPg",
+            "3. 安装正常停库后，在独立桌面 PowerShell 启动：powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-local.ps1 -Action Start -WebPort $suggestWeb",
+            "4. 超时先用 -Action Status 检查同一实例，若已建库但初始化中断可用 -Action Resume"
         )
     }
 }

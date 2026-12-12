@@ -54,7 +54,7 @@ def query_weekly(
         session,
         viewer.tenant_id,
         caliber_note=(
-            f"周度经营看板（按 ISO 自然周聚合，期间 {filters.period_start}~{filters.period_end}）"
+            f"周度经营看板（按 ISO 自然周聚合，期间 {filters.period_label}）"
         ),
         dim_key=filters.dim_key,
     )
@@ -339,7 +339,7 @@ def query_operations(
         viewer.tenant_id,
         caliber_note=(
             "门店与线路运营（严格仅计终端门店 customer_role='terminal'；"
-            f"期间 {filters.period_start}~{filters.period_end}）"
+            f"期间 {filters.period_label}）"
         ),
         dim_key=filters.dim_key,
     )

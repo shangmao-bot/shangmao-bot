@@ -25,6 +25,8 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from shangmao.reconcile.cost_evidence import COSTED_SALES_LINES_SQL
+
 _FINANCE_ROLES: frozenset[str] = frozenset({"boss", "finance", "admin"})
 _MONTH_RE = re.compile(r"^\d{4}-(?:0[1-9]|1[0-2])$")
 
@@ -329,7 +331,7 @@ def scan_three_level_inversions_db(
             "                      - (l.trade_qty * l.trade_unit_price_cents), 0)::bigint "
             "           ELSE 0 END), 0) AS total_loss, "
             "       COUNT(*) FILTER (WHERE l.trade_unit_price_cents < 0) AS neg_price_lines, "
-            "       " + exceeds_expr + "FROM std_sales_order_lines l "
+            "       " + exceeds_expr + f"FROM {COSTED_SALES_LINES_SQL} l "
             "JOIN std_sales_orders o ON o.order_id = l.order_id AND o.tenant_id = :t "
             "LEFT JOIN std_products p ON p.product_id = l.product_id AND p.tenant_id = :t "
             + base_where
@@ -343,7 +345,7 @@ def scan_three_level_inversions_db(
             "       COALESCE(p.sku, 'product#' || l.product_id::text) AS sku, "
             f"       l.trade_qty, l.trade_unit_price_cents, l.base_qty, "
             f"       {eff_cost_sql} AS eff_cost_cents "
-            "FROM std_sales_order_lines l "
+            f"FROM {COSTED_SALES_LINES_SQL} l "
             "JOIN std_sales_orders o ON o.order_id = l.order_id AND o.tenant_id = :t "
             "LEFT JOIN std_products p ON p.product_id = l.product_id AND p.tenant_id = :t "
             + effective_where

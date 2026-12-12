@@ -59,6 +59,7 @@ SALES_COLUMNS = [
     "source_system", "source_table", "account_set",
     "return_source", "data_confidence",
     "order_status", "unit_basis",
+    "line_no", "order_doc_no", "order_line_no",  # 本行号、独立退货所指原销售单号和行号
 ]
 
 # 标准 inventory.csv 字段
@@ -149,6 +150,9 @@ COLUMN_ALIASES = {
     "promotion_cost": ["促销费", "促销费用", "折扣", "优惠", "promotionCost", "discountAmount", "couponAmount"],
     # —— v2.4 新字段别名（供 file 模式列名映射） ——
     "origin_order_no": ["原始单号", "业务单号", "外部单号", "originStr"],
+    "line_no": ["本单行号", "行号", "lineNo"],
+    "order_doc_no": ["原销售单号", "原订单号", "originalSalesOrderNo"],
+    "order_line_no": ["原销售行号", "原订单行号", "originalSalesOrderLineNo"],
     "salesman_id": ["业务员编号", "salesmanId"],
     "salesman_name": ["业务员", "销售员", "salesmanName"],
     "deliver_id": ["配送员编号", "deliverId"],

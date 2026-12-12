@@ -82,8 +82,8 @@ def test_p6_e2e14_port_conflict_and_db_unavailable_cli_ux() -> None:
     assert "--username" in proc_bad.stderr
 
 
-def test_p6_e2e20_open_cockpit_probes_healthz_before_opening() -> None:
-    """E2E-20：open-cockpit 先探测 /healthz，未启动服务时拒绝签发死链接。"""
+def test_p6_e2e20_open_cockpit_probes_readyz_before_opening() -> None:
+    """E2E-20：open-cockpit 先探测 /readyz，未启动服务时拒绝签发死链接。"""
     dead_port = _free_ephemeral_port()
     proc = subprocess.run(
         [

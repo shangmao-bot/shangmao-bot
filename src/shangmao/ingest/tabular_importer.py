@@ -16,6 +16,7 @@ import json
 import logging
 import math
 import re
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -35,6 +36,7 @@ from shangmao.ingest.source_reader import Pack
 from shangmao.ingest.standard_package import REQUIRED_COLUMNS, StandardPackage, validate_package
 from shangmao.ontology.keys import customer_natural_key, doc_key
 from shangmao.ontology.pack_resolver import resolve_line_sku_and_pack
+from shangmao.reconcile.cost_evidence import LEGACY_ZHOUPU_BATCHES_SQL
 
 PURCHASE_TABLES = {
     "purchase_orders": "std_purchase_orders",
@@ -558,12 +560,15 @@ def _detect_backfill_diffs(
             ln = str(row.get("line_no") or "1")
             if not dn:
                 continue
+            # 舟谱文件位置随导出顺序变化，不能据此认定跨批更正。
+            if "bundle_row" in row and row.get("line_key_kind") == "file_ordinal":
+                continue
             existing = latest_by_line.get((dn, ln))
             if existing is not None:
                 changed = [
                     k
                     for k, v in row.items()
-                    if k != "line_key_kind"
+                    if k not in ("line_key_kind", "bundle_row")
                     and not (
                         k == "line_no"
                         and row.get("line_key_kind") == "file_ordinal"
@@ -625,7 +630,9 @@ def _detect_backfill_diffs(
     return diffs
 
 
-def precheck_package(pkg: StandardPackage) -> None:
+def precheck_package(
+    pkg: StandardPackage, *, line_conflicts: list[dict[str, Any]] | None = None
+) -> None:
     """导入与 --dry-run 共用的只读契约预检：校验必填列、同批重复单据头与数值合法性。"""
     validate_package(pkg)
 
@@ -710,27 +717,23 @@ def precheck_package(pkg: StandardPackage) -> None:
     # 预检明细行重复（WO-42 42.4）：
     # 1) 带显式行号的明细表：同批同 (doc_no, line_no) 严禁重复；
     # 2) 无显式行号（缺 line_no 或 file_ordinal）：同批完全重复业务行 Fail-Closed 拒收。
+    first_error = ""
     for line_tbl in (
         "sales_order_lines",
         "return_lines",
         "delivery_lines",
         "purchase_order_lines",
     ):
-        seen_explicit: set[tuple[str, str]] = set()
-        dup_explicit: list[str] = []
-        seen_unkeyed: set[tuple[Any, ...]] = set()
-        dup_unkeyed: list[str] = []
+        explicit: Counter[tuple[Any, ...]] = Counter()
+        unkeyed: Counter[tuple[Any, ...]] = Counter()
+        positions: dict[tuple[Any, ...], list[int]] = {}
         for row in pkg.tables.get(line_tbl, []):
             dn = str(row.get("doc_no", "")).strip()
             lno = str(row.get("line_no", "")).strip()
             lkind = str(row.get("line_key_kind") or ("explicit" if lno else "file_ordinal"))
             if lno and lkind != "file_ordinal":
-                ekey = (dn, lno)
-                if ekey in seen_explicit:
-                    tag = f"{dn}#{lno}"
-                    if tag not in dup_explicit:
-                        dup_explicit.append(tag)
-                seen_explicit.add(ekey)
+                fp: tuple[Any, ...] = (dn, lno)
+                explicit[fp] += 1
             else:
                 def _fp_num(val: Any) -> str:
                     if val is None:
@@ -750,7 +753,7 @@ def precheck_package(pkg: StandardPackage) -> None:
                     else str(raw_gift or "").strip().lower() in {"true", "1", "yes", "y", "是"}
                 )
                 if line_tbl == "delivery_lines":
-                    fp: tuple[Any, ...] = (
+                    fp = (
                         dn,
                         sku_k,
                         _fp_num(row.get("base_qty")),
@@ -790,22 +793,37 @@ def precheck_package(pkg: StandardPackage) -> None:
                         _fp_num(row.get("ordered_base_qty")),
                         _fp_num(row.get("received_base_qty")),
                     )
-                if fp in seen_unkeyed:
-                    tag = f"{dn}/{sku_k}"
-                    if tag not in dup_unkeyed:
-                        dup_unkeyed.append(tag)
-                seen_unkeyed.add(fp)
-        if dup_explicit:
-            sample = ", ".join(dup_explicit[:5])
-            raise ImportRejected(
-                f"{line_tbl} 存在同批重复显式行号（请去重后重导）: {sample}"
-            )
-        if dup_unkeyed:
-            sample = ", ".join(dup_unkeyed[:5])
-            raise ImportRejected(
-                f"{line_tbl} 存在无显式行号的完全重复行"
-                f"（疑似重复导出，请补充行号或去重后重导）: {sample}"
-            )
+                unkeyed[fp] += 1
+            if line_conflicts is not None and "bundle_row" in row:
+                positions.setdefault(fp, []).append(row["bundle_row"])
+
+        for reason, counts in (
+            ("duplicate_source_line", explicit), ("missing_source_line", unkeyed)
+        ):
+            duplicates = {key: n for key, n in counts.items() if n > 1}
+            if not duplicates:
+                continue
+            documents = len({key[0] for key in duplicates})
+            rows = sum(duplicates.values())
+            if reason == "duplicate_source_line":
+                message = f"{line_tbl} 存在同批重复显式行号，请核对原单并重新导出。"
+            else:
+                message = (
+                    f"{line_tbl} 存在无显式行号的完全重复行，涉及 {documents} 张单据、"
+                    f"{len(duplicates)} 组、{rows} 行。本批未写入。"
+                    "请核对原单，正常拆行须补充来源行号 line_no，确认重复导出后才可去重。"
+                    "请勿将文件顺序当作来源行号。"
+                )
+            if line_conflicts is None:
+                raise ImportRejected(message)
+            # 取证模式收齐各表冲突再拒收，只保留计数和标准文件位置。
+            line_conflicts.append({
+                "table": line_tbl, "reason": reason, "documents": documents, "rows": rows,
+                "groups": [positions.get(key, []) for key in duplicates],
+            })
+            first_error = first_error or message
+    if first_error:
+        raise ImportRejected(first_error)
 
 
 def import_package(
@@ -914,6 +932,22 @@ def import_package(
             pending_quarantined_rows_per_table=pending_by_table,
         )
 
+    # 旧版把文件序号当作原行号。同哈希已在上面跳过，变更过的包不能借补证覆盖旧单。
+    if pkg.exporter_name == "auto_fetch:zhoupu":
+        for table in ("sales_orders", "returns"):
+            docs = [r["doc_no"] for r in pkg.tables.get(table, [])]
+            if docs and session.scalar(
+                text(
+                    f"SELECT 1 FROM std_{table} WHERE tenant_id=:t AND doc_no=ANY(:docs)"
+                    f" AND (source_system<>:src OR batch_id IN ({LEGACY_ZHOUPU_BATCHES_SQL}))"
+                    " LIMIT 1"
+                ),
+                {"t": pkg.tenant_id, "src": pkg.source_system, "docs": docs},
+            ):
+                raise ImportRejected(
+                    "舟谱单号与旧批次或其他来源冲突，本批未写入。请在独立空库复核补证包。"
+                )
+
     with session.begin_nested():
         created = session.execute(
             text(
@@ -1015,6 +1049,28 @@ def import_package(
             fallback_catalog=fallback_catalog,
             allow_confirmed_update=allow_confirmed_update,
         )
+        pending_dates = [
+            c["business_date"] for c in effective_coverage if c.get("check_return_cost")
+        ]
+        if pending_dates:
+            session.execute(
+                text(
+                    "UPDATE sync_batch_coverage SET status='complete',"
+                    " reason='销售与退货均已核对原销售行成本'"
+                    " WHERE tenant_id=:t AND batch_id=:b AND domain='cost'"
+                    " AND business_date = ANY(CAST(:dates AS date[]))"
+                    " AND business_date IN ("
+                    "   SELECT r.business_date FROM std_returns r"
+                    "   LEFT JOIN std_return_lines rl USING (tenant_id,return_id)"
+                    "   LEFT JOIN std_sales_order_lines sl"
+                    "     ON sl.tenant_id=r.tenant_id AND sl.line_id=rl.source_line_id"
+                    "   WHERE r.tenant_id=:t AND r.batch_id=:b GROUP BY r.business_date"
+                    "   HAVING bool_and(r.return_status='confirmed'"
+                    "                   AND COALESCE(sl.unit_cost_cents,0)>0)"
+                    " )"
+                ),
+                {"t": pkg.tenant_id, "b": batch_id, "dates": pending_dates},
+            )
 
         # 按 batch_id 对标准表实测 COUNT(*)，彻底废弃 raw - pending 倒推
         measured = measure_batch_db_rows(
@@ -1648,17 +1704,45 @@ def _insert_return_line(
     gift = r.get("is_free_gift")
     source_order_id = None
     source_line_id = None
-    if r.get("order_doc_no"):
+    if r.get("standalone_return"):
+        # 退货金额独立成立。原单在窗口外、关联冲突或同品多行不唯一，只保留金额。
+        matches = session.execute(
+            text(
+                "SELECT o.order_id,l.line_id,l.is_free_gift"
+                " FROM std_returns r JOIN std_sales_orders o"
+                "   ON o.tenant_id=r.tenant_id AND o.source_system=r.source_system"
+                "   AND r.customer_id=COALESCE(o.delivery_store_id,o.billing_customer_id)"
+                "   AND o.business_date<=r.business_date AND o.order_status='confirmed'"
+                "   AND NOT o.is_reversal"
+                " JOIN std_sales_order_lines l ON l.order_id=o.order_id AND l.tenant_id=o.tenant_id"
+                " WHERE r.tenant_id=:t AND r.return_id=:rid"
+                "   AND r.return_status IN ('confirmed','pending')"
+                "   AND o.doc_no=:od AND l.product_id=:p AND l.base_unit=:bu"
+                f"   AND o.batch_id NOT IN ({LEGACY_ZHOUPU_BATCHES_SQL})"
+                "   AND (:oln='' OR (l.source_line_no=:oln AND l.line_key_kind='explicit'))"
+            ),
+            {"t": tenant, "rid": return_id, "od": r["order_doc_no"], "p": product_id,
+             "bu": r["base_unit"], "oln": r["order_line_no"]},
+        ).all()
+        if len(matches) == 1:
+            source_order_id, source_line_id, gift = matches[0]
+    elif r.get("order_doc_no"):
         if r.get("order_line_no"):
             src = session.execute(
                 text(
                     "SELECT o.order_id, l.line_id, l.is_free_gift FROM std_sales_orders o"
                     " JOIN std_sales_order_lines l ON l.order_id = o.order_id"
+                    " JOIN std_returns rr ON rr.tenant_id=o.tenant_id AND rr.return_id=:rid"
                     " WHERE o.tenant_id = :t AND o.doc_no = :od AND l.product_id = :p"
+                    "   AND rr.return_status IN ('confirmed','pending')"
+                    "   AND (rr.source_system<>'zhoupu' OR rr.batch_id=o.batch_id"
+                    "        OR (:kind='explicit' AND l.line_key_kind='explicit'))"
                     "   AND l.source_line_no = :oln"
                 ),
                 {
                     "t": tenant,
+                    "rid": return_id,
+                    "kind": r.get("line_key_kind"),
                     "od": r["order_doc_no"],
                     "p": product_id,
                     "oln": str(r["order_line_no"]),
@@ -1794,12 +1878,17 @@ def _insert_delivery_line(
                 text(
                     "SELECT l.line_id FROM std_sales_order_lines l"
                     " JOIN std_sales_orders o ON o.order_id = l.order_id"
+                    " JOIN std_deliveries d ON d.tenant_id=o.tenant_id AND d.delivery_id=:did"
                     " WHERE o.tenant_id = :t AND o.doc_no = :od"
+                    "   AND (d.source_system<>'zhoupu' OR d.batch_id=o.batch_id"
+                    "        OR (:kind='explicit' AND l.line_key_kind='explicit'))"
                     "   AND l.product_id = :p AND l.source_line_no = :oln"
                     " LIMIT 2"
                 ),
                 {
                     "t": tenant,
+                    "did": delivery_id,
+                    "kind": r.get("line_key_kind"),
                     "od": r["order_doc_no"],
                     "p": product_id,
                     "oln": str(r["order_line_no"]),
@@ -2390,7 +2479,7 @@ def _map_to_std(
                         "SELECT line_id, product_id, trade_unit, trade_qty,"
                         "       trade_unit_price_cents, base_unit, base_qty,"
                         "       ordered_base_qty, unit_cost_cents, is_free_gift,"
-                        "       batch_expiry_date, source_line_no"
+                        "       batch_expiry_date, source_line_no, line_key_kind"
                         " FROM std_sales_order_lines"
                         " WHERE tenant_id = :t AND order_id = :o ORDER BY line_id ASC"
                     ),
@@ -2407,7 +2496,20 @@ def _map_to_std(
                     (er for er in unconsumed if str(er[11] or "").strip() == lno_str),
                     None,
                 )
-            if matched_row is None:
+            if pkg.exporter_name == "auto_fetch:zhoupu":
+                if lkind_str == "file_ordinal":
+                    # 文件位置不是跨批键。无号只能按唯一且相同的业务行复用。
+                    hits = [
+                        er for er in unconsumed
+                        if er[12] == "file_ordinal" and er[1] == pid
+                        and er[2] == new_p["tu"] and er[3] == new_p["tq"]
+                        and er[4] == new_p["tp"] and er[5] == new_p["bu"]
+                        and er[6] == new_p["bq"] and er[9] == new_p["gift"]
+                    ]
+                    matched_row = hits[0] if len(hits) == 1 else None
+                if matched_row is None or matched_row[12] != lkind_str:
+                    raise ImportRejected("舟谱销售行号或明细与原单无法唯一匹配，请核实来源行号")
+            elif matched_row is None:
                 same_sku_unit = [
                     er
                     for er in unconsumed

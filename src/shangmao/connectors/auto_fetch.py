@@ -1709,6 +1709,27 @@ def _convert_bundle_for_spec(
     )
 
 
+def read_existing_bundle(
+    bundle_dir: Path, *, spec: FetcherSpec, tenant_id: str, allow_blocked: bool = False
+) -> BundleConvertResult:
+    """标准包导入与本机预检共用转译入口，保持采集日与批次摘要一致。"""
+    # 旧版未写盘点日的库存文件重放时沿用文件采集时间，不补写为本次导入日。
+    snapshot_file = bundle_dir / "inventory.csv"
+    if not snapshot_file.is_file():
+        snapshot_file = bundle_dir / "receivables.csv"
+    fallback = (
+        datetime.fromtimestamp(snapshot_file.stat().st_mtime, timezone(timedelta(hours=8))).date()
+        if snapshot_file.is_file() else date.today()
+    )
+    return _convert_bundle_for_spec(
+        bundle_dir,
+        spec=spec,
+        tenant_id=tenant_id,
+        snapshot_date_fallback=fallback.isoformat(),
+        allow_blocked=allow_blocked,
+    )
+
+
 def import_existing_bundle(
     bundle_dir: Path,
     *,
@@ -1722,20 +1743,8 @@ def import_existing_bundle(
     """将已有标准三表目录直接无损转译并导入本地 PostgreSQL 数据库。"""
     spec = resolve_fetcher_spec(system)
     safe_tenant = validate_tenant_id(tenant_id)
-    # 旧版未写盘点日的库存文件重放时沿用文件采集时间，不补写为本次导入日。
-    snapshot_file = bundle_dir / "inventory.csv"
-    if not snapshot_file.is_file():
-        snapshot_file = bundle_dir / "receivables.csv"
-    fallback = (
-        datetime.fromtimestamp(snapshot_file.stat().st_mtime, timezone(timedelta(hours=8))).date()
-        if snapshot_file.is_file() else date.today()
-    )
-    converted = _convert_bundle_for_spec(
-        bundle_dir,
-        spec=spec,
-        tenant_id=safe_tenant,
-        snapshot_date_fallback=fallback.isoformat(),
-        allow_blocked=allow_blocked,
+    converted = read_existing_bundle(
+        bundle_dir, spec=spec, tenant_id=safe_tenant, allow_blocked=allow_blocked
     )
     if dry_run:
         precheck_package(converted.package)
@@ -1794,9 +1803,11 @@ def _build_success_result(
         msg = f"{spec.display_name} 抓取成功，三表已落盘至 {target_dir}（跳过入库）"
     elif summary.skipped_as_duplicate:
         msg = (
-            f"{spec.display_name} 抓取成功；该批次数据与库内批次 #{summary.batch_id} 完全一致，"
-            "已自动幂等跳过零翻倍"
+            f"{spec.display_name} 标准包与批次 #{summary.batch_id} 重复，已跳过。"
+            "本次未写库，也未重算旧账。"
         )
+        if spec.system_id == "zhoupu":
+            msg += "旧版可能混用档案进价，历史毛利仍需核对原单成本。"
     else:
         msg = (
             f"{spec.display_name} 一键拉取并入库成功（批次 #{summary.batch_id}）："

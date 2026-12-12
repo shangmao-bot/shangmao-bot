@@ -28,6 +28,8 @@ from typing import Any, Literal
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from shangmao.reconcile.cost_evidence import COSTED_SALES_LINES_SQL, ZHOUPU_BATCHES_SQL
+
 BacktestGateStatus = Literal["passed", "failed", "insufficient_data"]
 MetricScope = Literal["item", "portfolio"]
 StrategyRole = Literal["baseline", "shadow_candidate"]
@@ -1019,7 +1021,7 @@ def _require_backtest_rls_readonly(session: Session, tenant_id: str) -> tuple[st
 
 
 _DB_SALES_OBSERVATIONS_SQL = text(
-    """
+    f"""
     WITH reversed_sales AS MATERIALIZED (
         SELECT DISTINCT rev.original_doc_id
         FROM std_sales_orders rev
@@ -1041,9 +1043,10 @@ _DB_SALES_OBSERVATIONS_SQL = text(
         l.trade_unit_price_cents,
         COALESCE(l.is_free_gift, FALSE) AS is_free_gift,
         l.unit_cost_cents AS line_cost_cents,
-        p.unit_cost_cents AS prod_cost_cents
+        CASE WHEN o.batch_id NOT IN ({ZHOUPU_BATCHES_SQL})
+             THEN p.unit_cost_cents END AS prod_cost_cents
     FROM std_sales_orders o
-    JOIN std_sales_order_lines l
+    JOIN {COSTED_SALES_LINES_SQL} l
       ON l.order_id = o.order_id AND l.tenant_id = o.tenant_id
     JOIN std_customers c
       ON c.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
@@ -1066,7 +1069,7 @@ _DB_SALES_OBSERVATIONS_SQL = text(
 )
 
 _DB_RETURN_OBSERVATIONS_SQL = text(
-    """
+    f"""
     WITH reversed_returns AS MATERIALIZED (
         SELECT DISTINCT rrev.original_doc_id
         FROM std_returns rrev
@@ -1088,7 +1091,8 @@ _DB_RETURN_OBSERVATIONS_SQL = text(
         rl.trade_unit_price_cents,
         COALESCE(rl.is_free_gift, FALSE) AS is_free_gift,
         sol.unit_cost_cents AS line_cost_cents,
-        p.unit_cost_cents AS prod_cost_cents
+        CASE WHEN COALESCE(src.batch_id, r.batch_id) NOT IN ({ZHOUPU_BATCHES_SQL})
+             THEN p.unit_cost_cents END AS prod_cost_cents
     FROM std_returns r
     JOIN std_return_lines rl
       ON rl.return_id = r.return_id AND rl.tenant_id = r.tenant_id
@@ -1098,8 +1102,10 @@ _DB_RETURN_OBSERVATIONS_SQL = text(
       ON v.customer_id = c.customer_id AND v.tenant_id = r.tenant_id
     JOIN std_products p
       ON p.product_id = rl.product_id AND p.tenant_id = r.tenant_id
-    LEFT JOIN std_sales_order_lines sol
+    LEFT JOIN {COSTED_SALES_LINES_SQL} sol
       ON sol.line_id = rl.source_line_id AND sol.tenant_id = r.tenant_id
+    LEFT JOIN std_sales_orders src
+      ON src.order_id = sol.order_id AND src.tenant_id = r.tenant_id
     LEFT JOIN reversed_returns rr
       ON rr.original_doc_id = r.return_id
     WHERE r.tenant_id = :t

@@ -1,7 +1,7 @@
-# 啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.7.5 开源正式版）
+# 啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.7.6）
 
 > **一份文档，两位读者；Windows 与苹果 Mac 电脑通用**：
-> - **给经销商老板 / 经办人**：花 2 分钟看完「第一部分」。想先看效果，请从 GitHub Release 单独下载并打开 **`zhuoke-ai-v1.7.5-offline-demo.html`**。离线问答只回放预设样例。想接自己公司 ERP 真正用起来，**只需把仓库地址交给你的 AI 助手，告诉它你用的 ERP 系统，全程零聊天密码、免按 F12、免填管理员表单——在弹出的独立原生浏览器窗口里亲自登一下滑块，AI 就能免 Docker 全自动装好、把数据拉进本地并直接打开老板看板**。
+> - **给经销商老板 / 经办人**：花 2 分钟看完「第一部分」。想先看效果，请从 GitHub Release 单独下载并打开 **`zhuoke-ai-v1.7.6-offline-demo.html`**。离线问答只回放预设样例。想接自己公司 ERP 真正用起来，**只需把仓库地址交给你的 AI 助手，告诉它你用的 ERP 系统，全程零聊天密码、免按 F12、免填管理员表单——在弹出的独立原生浏览器窗口里亲自登一下滑块，AI 就能免 Docker 全自动装好、把数据拉进本地并直接打开老板看板**。
 > - **给 AI 助手（WorkBuddy / DeepSeek / Claude Code / Cursor / Codex / Antigravity 等）**：请**先读「第二部分 · 0. 能力边界与防卡死熔断铁律」**，再按确定性 5 步状态机推进——`v1.6.4` 起 `--manual` 默认拉起**独立非无痕原生 Edge/Chrome 窗口 + 本机回环 CDP 自动取牌**（0 次 F12、0 扫描日常浏览器 Cookie），**单机自用默认运行 `uv run smb open-cockpit --port 8000` 免填 `/setup` 表单直达看板**，全程非交互 CLI 执行（禁 `wsl.exe` / COM / 临时 ConPTY 探测）。
 
 ---
@@ -12,7 +12,7 @@
 
 | 你现在想干什么 | 怎么做（Windows 和苹果 Mac 电脑都一样） | 需要装软件或看懂技术吗？ |
 |---|---|---|
-| **① 先看效果、体验全部看板与预警** | 直接打开国内高速镜像站 **[https://xinjingxiao.com/zhuoke/](https://xinjingxiao.com/zhuoke/)** 点「在线打开演示」，或从 GitHub Release 下载 **`zhuoke-ai-v1.7.5-offline-demo.html`**，用浏览器直接打开就能点！ | **完全不用！** 离线单文件，不依赖任何人电脑的 IP，零真实公司名，内置「啄客AI 参谋鸟」对话机器人、UI 2.0 浅/深双主题、11 大视角 + 5 类预警雷达 + 电子小票全可交互体验。 |
+| **① 先看效果、体验全部看板与预警** | 直接打开国内高速镜像站 **[https://xinjingxiao.com/zhuoke/](https://xinjingxiao.com/zhuoke/)** 点「在线打开演示」，或从 GitHub Release 下载 **`zhuoke-ai-v1.7.6-offline-demo.html`**，用浏览器直接打开就能点！ | **完全不用！** 离线单文件，不依赖任何人电脑的 IP，零真实公司名，内置「啄客AI 参谋鸟」对话机器人、UI 2.0 浅/深双主题、11 大视角 + 5 类预警雷达 + 电子小票全可交互体验。 |
 | **② 接入自己公司的 ERP 真正用起来** | 把仓库地址或本文件夹交给你的 AI 助手，告诉它你用的 ERP（内置 10 套只读抓取器：舟谱/拉卡拉/中科 B2B/助航/管家婆 A8 一键就绪；益分销/用友 T+/好业财首次抓会话；勤策/来肯蜂翅实验性或走导表）即可（国内打不开 GitHub 时 AI 会自动走官方国内镜像站 `https://xinjingxiao.com/zhuoke/` 下载）。 | **不用懂代码、不用装 Docker Desktop、不用按 F12 复制令牌、不用填管理员注册表，也不用把密码发进聊天窗！** AI 会自动内置拉起便携本地 PostgreSQL 16 数据库（Windows 仅约 22.5 MB），并弹开一个独立的原生正常浏览器窗口由你亲手登录+拖滑块（互不干扰日常浏览器），登完瞬间自动拿牌拉近 30 天真实数据，然后直接为你打开本地老板看板！ |
 
 > **大白话提醒关于 `http://127.0.0.1:8000`**：装好后 AI 给你的 `127.0.0.1` 网址是**只运行在你自己这台电脑里的专属地址**——别人从外面打不开它，这正是为什么你的进价、毛利和客户名单 100% 不会外泄！请用电脑自带的 Edge / Chrome / Safari 浏览器打开它（AI 助手自带的小预览窗可能会显示空白，切到正常浏览器就能打开）。
@@ -65,7 +65,7 @@
    - **硬规定**：需要请老板切换窗口时，直接用文字提醒老板手动切换，或通过 `login_grab_jwt.py` 内置的纯 Win32 API 自动激活 / `Start-Process` 拉起原生浏览器，绝不编写或运行任何 COM 置顶脚本。
 3. **绝不只在 AI 内置预览面板打开 `/setup` 或 `/cockpit`（且单机老板默认免填 `/setup` 表单）**：
    - 本系统安全响应头禁止被 iframe / 受限内置预览面板嵌入，WorkBuddy 等 AI 内置预览面板打开 `http://127.0.0.1:8000` 常显示空白白屏。
-   - **硬规定（v1.6.4 免填 `/setup` 零打扰直达）**：启动 `smb serve` 后先用非交互 HTTP 请求确认 `/healthz` 返回 `{"status":"ok"}`（HTTP 200），然后**不要强制单机老板手填 `/setup` 管理员表单**，直接运行 **`uv run smb open-cockpit --port 8000`**——命令会自动创建本机 `boss` 账号（强口令 `0600` 写入 `~/.shangmao/local_boss_credentials.json`），并签发 60 秒一次性仅限 `127.0.0.1` 的直达票据在系统原生浏览器中自动免密跳进 `/cockpit`（仅当老板明确需要多员工分权账号时才引导打开 `/setup`）。
+   - **硬规定（v1.6.4 免填 `/setup` 零打扰直达）**：启动 `smb serve` 后先用非交互 HTTP 请求确认 `/readyz` 返回 HTTP 200 且 `status=ready`，然后**不要强制单机老板手填 `/setup` 管理员表单**，直接运行 **`uv run smb open-cockpit --port 8000`**——命令会自动创建本机 `boss` 账号（强口令 `0600` 写入 `~/.shangmao/local_boss_credentials.json`），并签发 60 秒一次性仅限 `127.0.0.1` 的直达票据在系统原生浏览器中自动免密跳进 `/cockpit`（仅当老板明确需要多员工分权账号时才引导打开 `/setup`）。
    - **禁止触发 `ConPTY 拒绝访问`**：严禁自编交互式 PowerShell 窗口探测/伪终端脚本；全程仅使用非交互式 `uv run smb ...` CLI 命令。
 4. **单次止损熔断铁律（绝不连弹第 2/3/4 次登录窗）**：
    - `v1.6.4` 起，`--manual`（`login_grab_jwt.py`）默认采用 **`browser` 引擎：拉起独立非无痕系统原生 Edge / Chrome 窗口**（专用 `--user-data-dir`，绝不扫描日常 Edge Cookie 库，也绝不关闭日常浏览器），通过本机 `127.0.0.1` 随机端口 CDP 只读读取 `authorization` 令牌（含 `HttpOnly`）——**老板零 F12、零复制粘贴、零滑块拦截**；仅当无 Edge/Chrome 或调试口不可用（`BROWSER_CDP_UNAVAILABLE`）时，自动回退一次原生 WebView（内置 IE 秒熔断与 20 秒白屏自检自动关窗）。
@@ -108,57 +108,59 @@
   - 最新完整包直链：`https://xinjingxiao.com/zhuoke/latest/zhuoke-ai-latest.zip`
   - 校验清单：`https://xinjingxiao.com/zhuoke/latest/latest.json`
   - 离线演示页：`https://xinjingxiao.com/zhuoke/latest/offline-demo.html`
+- 指定版本时请先用 `git ls-remote --exit-code --tags https://github.com/shangmao-bot/shangmao-bot.git refs/tags/<指定版本>` 核对标签，再用 `git clone --branch <指定版本> --depth 1` 加仓库地址拉取。若标签尚未发布，先报告差异，避免误装上个版本。以下自动选版仅用于未指定版本的首次安装。
 - **拉取与版本筛选（必须筛 `v1.*`，勿切历史 `v2.1.*` 旧编号标签）**：
   - **Windows（PowerShell）**：
     ```powershell
     git clone https://github.com/shangmao-bot/shangmao-bot.git shangmao-bot
+    if ($LASTEXITCODE -ne 0) { throw "克隆失败，请检查网络和目标目录" }
     Set-Location shangmao-bot
     $LATEST_TAG = (git tag -l "v1.*" --sort=-v:refname | Select-Object -First 1)
     if ($LATEST_TAG) { git checkout $LATEST_TAG }
     ```
     若 GitHub 超时，直接拉国内镜像并核 SHA-256：
     ```powershell
+    $ErrorActionPreference = "Stop"
+    if ((Test-Path "shangmao-bot") -or (Test-Path "zhuoke-ai-latest.zip")) { throw "请换到新的空目录" }
     $ProgressPreference = "SilentlyContinue"
     $meta = Invoke-RestMethod "https://xinjingxiao.com/zhuoke/latest/latest.json"
     Invoke-WebRequest "https://xinjingxiao.com/zhuoke/latest/zhuoke-ai-latest.zip" -OutFile "zhuoke-ai-latest.zip" -UseBasicParsing
     if ((Get-FileHash "zhuoke-ai-latest.zip" -Algorithm SHA256).Hash.ToLower() -ne $meta.latest_files."zhuoke-ai-latest.zip".sha256) { throw "SHA-256 校验失败" }
-    Expand-Archive -Path "zhuoke-ai-latest.zip" -DestinationPath "shangmao-bot" -Force
+    Expand-Archive -Path "zhuoke-ai-latest.zip" -DestinationPath "shangmao-bot"
     Set-Location shangmao-bot
     ```
   - **macOS / Linux（bash / zsh）**：
     ```sh
-    git clone https://github.com/shangmao-bot/shangmao-bot.git shangmao-bot
-    cd shangmao-bot
+    git clone https://github.com/shangmao-bot/shangmao-bot.git shangmao-bot || exit 1
+    cd shangmao-bot || exit 1
     LATEST_TAG=$(git tag -l "v1.*" --sort=-v:refname | head -n 1)
     [ -n "$LATEST_TAG" ] && git checkout "$LATEST_TAG"
     ```
     国内镜像兜底：
     ```sh
+    [ ! -e shangmao-bot ] && [ ! -e zhuoke-ai-latest.zip ] || { echo "请换到新的空目录"; exit 1; }
     curl -fsSL "https://xinjingxiao.com/zhuoke/latest/zhuoke-ai-latest.zip" -o zhuoke-ai-latest.zip
     EXPECTED=$(curl -fsSL "https://xinjingxiao.com/zhuoke/latest/latest.json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["latest_files"]["zhuoke-ai-latest.zip"]["sha256"])')
     ACTUAL=$(shasum -a 256 zhuoke-ai-latest.zip 2>/dev/null | awk '{print $1}' || sha256sum zhuoke-ai-latest.zip | awk '{print $1}')
     [ "$ACTUAL" = "$EXPECTED" ] || { echo "SHA-256 校验失败"; exit 1; }
-    unzip -q -o zhuoke-ai-latest.zip -d shangmao-bot && cd shangmao-bot
+    unzip -q -n zhuoke-ai-latest.zip -d shangmao-bot && cd shangmao-bot
     ```
-- **运行只读前置体检**（不静默装软件，缺 `uv` 则征得老板同意后安装 `winget install astral-sh.uv` 或 `brew install uv`；检测到 `PYTHONPATH`/`PYTHONHOME` 时先清理当前会话环境）：
-  - Windows：`powershell -ExecutionPolicy Bypass -File scripts/preflight.ps1`
+- **运行只读前置体检**（不静默装软件，缺 `uv` 则征得老板同意后安装 `winget install astral-sh.uv` 或 `brew install uv`；Windows 安装脚本只调整子进程的 Python 路径，不修改系统设置）：
+  - Windows：`powershell -NoProfile -ExecutionPolicy Bypass -File scripts/preflight.ps1`
   - macOS / Linux：`bash scripts/preflight.sh`
 
 #### Step 2：免 Docker 一键拉起便携 PostgreSQL 16 并点亮原生浏览器入口
 
+> 以下命令以默认实例为例。Windows 第二实例须在每次调用启动脚本时指定同一 `-ConfigDir`。另行运行的每一条 `uv run smb` 命令也要指定该实例，例如 `uv run smb --config-dir "$HOME\ZK-Test" db status --json`。导入和停库前确认目录与端口。
+>
 > 端口统一使用体检建议的空闲端口 `suggested_pg_port`（如 `5433`）。**不要启动或安装 Docker Desktop**。
 
-- **Windows（PowerShell）**：
+- **Windows PowerShell 5.1（含 WorkBuddy）**。在源码目录逐行运行，确认上一条成功后继续。示例端口换成前置体检给出的空闲值。已有实例跳过安装，新版升级前先备份。
   ```powershell
-  uv sync
-  $env:SMB_PG_PORT = "5433"
-  uv run smb setup-security --pg-port 5433 --skip-db-alter
-  uv run smb db start --pg-port 5433
-  uv run smb setup-security --pg-port 5433
-  uv run smb db upgrade
-  uv run smb init
-  uv run smb doctor
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-local.ps1 -Action Install -PgPort 5433
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-local.ps1 -Action Start -WebPort 8000 -NoOpen
   ```
+  安装会执行锁定依赖同步、`smb setup-security`、内置 PostgreSQL 初始化、迁移、`smb init` 和自检，成功后会正常停库。请在独立的 Windows 桌面 PowerShell 内执行第二行启动命令，避免安装任务结束时回收服务进程。启动会重新核对迁移头，另开服务窗口并等待 `/readyz`。上例 `-NoOpen` 适合先导入后开看板，直接开看板可省略。若安装超时且原命令已结束，先把第二条命令的 `Start` 改为 `Status` 查询。仅首次安装已建库但尚未初始化完成时用 `Resume` 续装。使用独立实例时所有命令指定同一目录，详见 [Windows 启停步骤](START_HERE.md)。
 - **macOS / Linux（bash / zsh）**：
   ```sh
   uv sync
@@ -172,12 +174,12 @@
   ```
 - **启动看板服务（先验演示或直接备真实库）**：
   - 如老板仅想先看演示版：
-    - Windows：`uv run smb seed-demo; $env:SMB_DEMO_MODE = "1"; uv run smb serve --host 127.0.0.1 --port 8000`
+    - Windows 演示请使用独立空库，跳过上面的 `Start`，在单独的 PowerShell 窗口逐步执行 `uv run smb db start`、`uv run smb seed-demo`、`$env:SMB_DEMO_MODE = "1"`、`uv run smb serve --host 127.0.0.1 --port 8000`。仅在此演示窗口保持运行。
     - macOS / Linux：`uv run smb seed-demo && SMB_DEMO_MODE=1 uv run smb serve --host 127.0.0.1 --port 8000`
   - 接入真实企业前**务必清除演示环境变量**再起服：
-    - Windows：`Remove-Item Env:SMB_DEMO_MODE -ErrorAction SilentlyContinue; uv run smb serve --host 127.0.0.1 --port 8000`
+    - Windows 已使用上面的 `Start` 命令时会自动清除本次启动继承的演示变量，无需重复启动。
     - macOS / Linux：`unset SMB_DEMO_MODE && uv run smb serve --host 127.0.0.1 --port 8000`
-  - **用 `smb open-cockpit` 在原生浏览器免填表打开（先调 `GET /healthz` 确认 `200`）**：
+  - **用 `smb open-cockpit` 在原生浏览器免填表打开（先调 `GET /readyz` 确认 `200`）**：
     ```sh
     # 自动创建本机老板账号（0600 落盘）并通过 60s 仅本机回环一次性票据直接跳进 /cockpit
     uv run smb open-cockpit --port 8000
@@ -225,15 +227,17 @@
        - macOS：`pbpaste | uv run smb fetch run zhoupu --tenant default --days 30 --token-stdin`
    - **③ 三级熔断（老板不想操作 F12 或连续遇阻时）**：请老板从 ERP 导出 `.xlsx` / `.csv` 放入工作区，运行 `uv run smb connectors`（`zhoupu-erp` / `lakala-yunzhanggui` / `qince-sfa` / `generic-l1-erp`）完成 `configure` -> `--dry-run` -> 导入，0 登录点亮看板。
 4. **无滑块直连系统（拉卡拉 / 中科 / 助航）**：请老板在本地交互终端无回显输入账号密码（`uv run smb fetch run <系统> --tenant default --days 30`），不经过聊天框。
-5. **免填表单直达看板并大白话汇报**：核对 `/healthz` == `ok`、`--dry-run` 或入库行数、覆盖日期及待核项后，运行 `uv run smb open-cockpit --port 8000` 自动初始化本机老板账号并在系统原生浏览器直达 `/cockpit`（无需让老板填 `/setup`）。
+5. **免填表单直达看板并大白话汇报**：核对 `/readyz` == `ready`、`--dry-run` 或入库行数、覆盖日期及待核项后，运行 `uv run smb open-cockpit --port 8000` 自动初始化本机老板账号并在系统原生浏览器直达 `/cockpit`（无需让老板填 `/setup`）。
 
 #### Step 4：跨平台安全热更新协议（Hot-Update Loop）
 
-**v1.7.5 升级提示**　本次增加 0036 和 0037 两次迁移。升级后核对迁移头 `0037_action_evidence`。写入作废单或批次信息后，旧约束可能阻止回退，降级也会删除批次列。恢复旧版本需要配套的升级前备份，并核对后续新增记录。
+**v1.7.6 升级提示**　从 v1.7.5 升级无新增迁移，核对迁移头 `0037_action_evidence`。旧库无交易凭据的舟谱成本会标为待核。请先读[舟谱历史账升级](START_HERE.md#舟谱历史账升级)，只在独立空库核对补证包。
+
+**跨版本升级**　从 v1.7.4 或更早版本升级需执行 0036 和 0037 等迁移。写入作废单或批次信息后，旧约束可能阻止回退，降级也会删除批次列。恢复旧版本需要配套的升级前备份，并核对后续新增记录。
 
 当用户说“检查更新 / 热更新”或启动巡检发现新版本时执行：
 
-1. **检查新版 Tag & 停旧服务**（先停掉旧 `smb serve` 与 `smb db stop`，避免后台任务报 `exit 127`）：
+1. **核对目标版本。** 以下命令适用于 Git 安装。确认目标标签后先停止旧版 `smb serve`，再处理数据库。
    - Windows PowerShell：
      ```powershell
      git fetch --tags origin
@@ -246,31 +250,16 @@
      LATEST_TAG=$(git tag -l "v1.*" --sort=-v:refname | head -n 1)
      CURRENT_TAG=$(git describe --tags --exact-match 2>/dev/null || git rev-parse --short HEAD)
      ```
-2. **升级前强制冷备数据库（零数据丢失底线）**：
-   - Windows PowerShell（免 Docker 内置库冷备）：
-     ```powershell
-     uv run smb db stop
-     New-Item -ItemType Directory -Force -Path backups | Out-Null
-     $ts = Get-Date -Format "yyyyMMdd_HHmmss"
-     $pgData = (uv run smb db status --json | ConvertFrom-Json).data_dir
-     Compress-Archive -Path $pgData -DestinationPath "backups/pre_update_pgdata_$ts.zip" -Force
-     uv run smb db start
-     ```
-   - macOS / Linux（免 Docker 内置库冷备）：
-     ```sh
-     uv run smb db stop
-     mkdir -p backups
-     PG_DATA_DIR=$(uv run smb db status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["data_dir"])')
-     tar -czf "backups/pre_update_pgdata_$(date +%Y%m%d_%H%M%S).tar.gz" -C "$(dirname "$PG_DATA_DIR")" "$(basename "$PG_DATA_DIR")"
-     uv run smb db start
-     ```
-3. **检出新版、同步依赖、热迁移并重启验收**：
+2. **备份旧实例。** 在原配置目录下对应的实例运行 `uv run smb db status --json`，核对 `data_dir` 与端口。内置数据库先执行 `uv run smb db stop`，再确认已停止。将完整数据目录和对应实例配置备份到源码目录以外、仅本人可访问的位置。按现有备份流程验证可恢复性。任何一步失败都应先停止升级。外置数据库请使用对应的数据库备份流程。
+3. **同步新版并核对数据库。** 以下以 Git 安装、目标 v1.7.6 为例。ZIP 安装请将新版解压到新目录，跳过第一行。逐条执行，任何一条失败都应停止。继续使用原实例目录和原数据库端口。外置数据库跳过内置库启动命令。
    ```sh
-   git checkout <LATEST_TAG>
-   uv sync
+   git checkout v1.7.6
+   uv sync --locked
+   uv run smb db start
    uv run smb db upgrade
+   uv run smb db current --json
    ```
-   重启 `smb serve` 验证 `/healthz` == `ok`；如失败立刻回退旧 Tag 并恢复备份后进入 Step 5。
+4. **重新启动看板。** Windows 请在独立桌面 PowerShell 中用新版 `scripts/windows-local.ps1 -Action Start`，端口沿用原设置，参照[单机启动说明](START_HERE.md)。macOS 或 Linux 使用原有 `smb serve` 启动参数。核对 `/readyz`、关键订单、退款和毛利待核行。若需恢复旧版，请保留当前数据，先在隔离实例验证升级前备份及后续增量，不要直接覆盖原库。
 
 #### Step 5：代码故障自动脱敏回传开发者协议（Auto-Feedback Loop）
 
@@ -280,4 +269,4 @@
    ```sh
    uv run python scripts/check_public_surface.py ./.tmp_feedback
    ```
-3. 展示脱敏摘要请老板确认后，使用 `gh issue create --repo shangmao-bot/shangmao-bot --label "bug,ai-auto-feedback" --title "[v1.7.5 自动反馈] <一句话报错摘要>" --body-file ./.tmp_feedback/feedback.md` 提交，或保存为 `待提交开发者故障单_已脱敏.md` 附 Issue 链接请老板粘贴提交。
+3. 展示脱敏摘要请老板确认后，使用 `gh issue create --repo shangmao-bot/shangmao-bot --label "bug,ai-auto-feedback" --title "[v1.7.6 自动反馈] <一句话报错摘要>" --body-file ./.tmp_feedback/feedback.md` 提交，或保存为 `待提交开发者故障单_已脱敏.md` 附 Issue 链接请老板粘贴提交。

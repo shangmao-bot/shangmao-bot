@@ -24,6 +24,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from shangmao.money import round_cents_decimal
+from shangmao.reconcile.cost_evidence import COSTED_SALES_LINES_SQL
 
 
 def _fmt_yuan(cents: int) -> str:
@@ -466,10 +467,10 @@ WITH alloc AS (
     GROUP BY a.payment_id
 )
 SELECT p.doc_no, p.amount_cents,
-       COALESCE(al.allocated_cents, 0) AS allocated_cents,
+       al.allocated_cents,
        COALESCE(al.unverified_cents, 0) AS unverified_cents,
        COALESCE(al.order_docs, '{}'::text[]) AS order_docs,
-       COALESCE(c.billing_customer_id, p.customer_id) AS entity_id
+       COALESCE(c.billing_customer_id, p.customer_id) AS entity_id, p.source_system
 FROM std_payments p
 LEFT JOIN alloc al ON al.payment_id = p.payment_id
 LEFT JOIN std_customers c ON c.customer_id = p.customer_id AND c.tenant_id = :t
@@ -487,7 +488,25 @@ ORDER BY p.doc_no
     sub_pos: dict[int, tuple[int, list[str]]] = {}
     sub_neg: dict[int, tuple[int, list[str]]] = {}
     unverified_alloc_discs: list[str] = []
-    for doc_no, amount, allocated, unverified, order_docs, entity_id in rows:
+    sources_with_allocations = {row[6] for row in rows if row[2] is not None}
+    missing = 0
+    for doc_no, amount, allocated, unverified, order_docs, entity_id, source in rows:
+        if allocated is None:
+            missing += 1
+            # 整个来源没有核销明细时只报一次资料缺口，避免按每笔回款误报损失。
+            if source in sources_with_allocations and abs(amount) >= ar_gap_limit_cents:
+                alerts.append(
+                    _alert(
+                        "sf_02_payment_vs_ar_gap",
+                        SEVERITY_WARNING,
+                        f"收款单 {doc_no} 缺少核销明细，请核对分配记录",
+                        billing_customer_id=entity_id,
+                        evidence_docs=[str(doc_no)],
+                        missing_data_disclosure="核销金额及差额待核",
+                        source_entity_key=f"pay:{doc_no}",
+                    )
+                )
+            continue
         if int(unverified) > 0:
             unverified_alloc_discs.append(
                 f"sf_02 收款单 {doc_no} 有 {_fmt_yuan(int(unverified))} "
@@ -515,6 +534,8 @@ ORDER BY p.doc_no
             bucket = sub_pos if gap > 0 else sub_neg
             prev_sum, prev_docs = bucket.get(eid, (0, []))
             bucket[eid] = (prev_sum + abs(gap), prev_docs + docs)
+    if missing:
+        disclosures.append(f"sf_02 有 {missing} 张收款单缺少核销分配记录，核销金额及差额待核")
     _emit_capped_disclosures(
         disclosures,
         unverified_alloc_discs,
@@ -887,12 +908,12 @@ def _check_sf06(
 ) -> None:
     inverted = _query(
         session,
-        """
+        f"""
 SELECT l.line_id, o.doc_no, l.product_id, p.sku,
        l.trade_qty, l.trade_unit_price_cents, l.base_qty, l.unit_cost_cents,
        ROUND((l.base_qty * l.unit_cost_cents)
              - (l.trade_qty * l.trade_unit_price_cents), 0)::BIGINT AS loss_cents
-FROM std_sales_order_lines l
+FROM {COSTED_SALES_LINES_SQL} l
 JOIN std_sales_orders o ON o.order_id = l.order_id AND o.tenant_id = :t
 LEFT JOIN std_products p ON p.product_id = l.product_id AND p.tenant_id = :t
 WHERE l.tenant_id = :t AND NOT l.is_free_gift
@@ -954,9 +975,9 @@ WHERE l.tenant_id = :t AND NOT l.is_free_gift
 
     missing_cost = _query(
         session,
-        """
+        f"""
 SELECT COALESCE(p.sku, 'product#' || l.product_id::text) AS sku_label, COUNT(*) AS missing_lines
-FROM std_sales_order_lines l
+FROM {COSTED_SALES_LINES_SQL} l
 JOIN std_sales_orders o ON o.order_id = l.order_id AND o.tenant_id = :t
 LEFT JOIN std_products p ON p.product_id = l.product_id AND p.tenant_id = :t
 WHERE l.tenant_id = :t AND NOT l.is_free_gift

@@ -25,7 +25,7 @@
 
 | # | 模块 | Method | 精确路径 | 时间切片 / 查询策略 | 产出标准 CSV | 下游解锁表 | 权限降级 |
 |---|---|---|---|---|---|---|---|
-| 1 | 商品档案 | `POST` | `/saas/pro/goods-price-plan/page` | 全量分页（无日期参数） | 供销售/库存/采购/盘点补全品类/品牌/单位/成本 | `std_products` | 核心必需 |
+| 1 | 商品档案 | `POST` | `/saas/pro/goods-price-plan/page` | 全量分页（无日期参数） | 补齐品类、品牌与单位，不向历史销售回填档案进价 | `std_products` | 核心必需 |
 | 2 | 销售明细（含退货/时间链/仓库） | `POST` | `/toliman/report/sales/detail` | **按 7 天切片**（`submitTimeFrom`/`submitTimeTo`） | `sales.csv` | `std_sales_orders`、`std_sales_order_lines`、`std_returns`、`std_return_lines`、`std_deliveries`、`std_delivery_lines` | 核心必需 |
 | 3 | 主实时库存（移动平均成本） | `POST` | `/toliman/stock/report/query-realtime-stock-search` | 全量实时快照（整页 SHA-256 防截断） | `inventory.csv`（主口径） | `std_inventory_snapshots` | 核心必需 |
 | 4 | 批次实时库存（到期效期） | `POST` | `/toliman/stock/report/query-realtime-stock-batch` | 全量实时快照，仅合并正库存最早 `expiredDate` | 合并写入 `inventory.csv` `expiry_date` | `std_inventory_snapshots.expiry_date`（临期/过期死货） | 独立降级 |
@@ -55,7 +55,7 @@
 | `goodsTypeName` / `categoryName` | `category` | 补全销售/库存缺失品类 |
 | `brandName` | `brand` | 补全品牌 |
 | `baseUnitName` / `unitName` | `unit_basis` | 基本计量单位名称 |
-| `basePurchase` / `baseCostPrice` / `costPrice` | 基本单位后备成本 | **严禁取 `pkgPurchase`（整箱进价）混作基本单位成本！** |
+| `basePurchase` / `baseCostPrice` / `costPrice` | 档案参考价 | 不作销售记账成本，不与整箱进价混用 |
 
 ---
 
@@ -85,7 +85,11 @@
 | `baseSalesPrice` | `unit_price` | 显式 `0`（赠品）保留 `"0.00"`，真正缺值留空 `""` |
 | `financeSalesAmount`（优先） / `salesPlanAmount` | `amount` | 显式 `0` 保留 `"0.00"`；若 `financeSalesAmount == 0` 而 `salesPlanAmount != 0` 标 `order_status="pending"` |
 | `baseCostPrice` / `financeCostAmount` | `cost_price` / `cost_amount` | **严格仅取移动平均基本单位成本**；缺成本留空不补 0 |
-| `financeProfit` / `estimatedProfit` | `gross_profit` | 仅在存在有效成本时推算，缺成本绝不伪造 100% 毛利 |
+| `financeSalesBaseQuantity` / `baseUnitName` | `source_base_qty` / `source_base_unit` | 保留交易行的基本数量与计量单位。计划数量、交易单位或档案补齐的单位不能作为核实依据 |
+| `financeCostAmount` / `baseCostPrice` | `source_cost_amount` / `source_cost_price` | 保留交易行源金额及源单价的原始精度。缺值留空，禁止将计算结果写入来源列 |
+| `financeProfit` | `gross_profit` | 保留原始零值，禁止以预计毛利作实记成本 |
+| 成本来源 | `data_confidence` | `financeCostAmount` 或 `baseCostPrice` 表示源字段。估算值、单位不明、双零、明细冲突、无法由整数分单价逐分还原的行均待核。旧版销售明细缺来源的成本需另取证 |
+| `lineNo`、`originalSalesOrderNo`、`originalSalesOrderLineNo`（若提供） | `line_no`、`order_doc_no`、`order_line_no` | 独立退货只在原单、客户、商品和单位可唯一定位时关联。有原行号时须一致。`originStr` 只代表本单，不用来猜原单 |
 | `orderStateName` / `settlementStateName` | `order_status` | 识别 `cancelled`（作废/取消，剔除） / `pending`（待审/待财务确认，分列） / `confirmed` |
 | `warehouseName` | `warehouse` | 真实出库仓库 → 按 `(doc_no, stock_date, warehouse)` 拆出 `std_deliveries` |
 | `salesmanName` / `areaName` | `salesman_name` / `area_name` | 写入 `std_assignments` 与 `std_sales_orders.route_name` |
@@ -93,6 +97,12 @@
 | `financeReturnAmount` / `financeReturnBaseQuantity` | `return_amount` / `return_quantity` | **关键实测坑**：未退货行舟谱 JSON 返回空串 **`""`** 或 `null`！因接口 schema 显式携带该键，存在键且值为 `""`/`None` 时须规范为 `"0.00"` / `"0"`，才能让该日 `returns` 覆盖度标 `complete` 并解锁退货率与净销！ |
 | `signDifferenceBaseQuantity` / `signDifferenceAmount` | `sign_diff_quantity` / `sign_diff_amount` | 与 `signTime` 联合计算 `std_delivery_lines.signed_base_qty` |
 | `contactName` / `contactTel` | **强制置空 `""`** | PII 隐私红线，绝不落盘 |
+
+#### 标准包核对规则
+
+- `line_no` 是本单行号。`order_doc_no` 和 `order_line_no` 指向退货对应的原销售单及原行。仅清理两端空白和表格整数尾部的 `.0`，保留前导零。现场是否提供这些字段须另行确认，不能从 `id`、商品编号、分页位置或文件顺序推断。
+- 销售、负数退货、独立退货及同行退货保留真实本单行号，缺号时标记 `file_ordinal`。内部定位号只用于同一次转换。相同来源行号重复、无号且业务内容完全相同均拒收。核对 `bundle_row` 时从标准文件的第一个非空数据行算起，表头不计。
+- 核实成本要求来源为 `zhoupu` 的 `toliman_report_sales_detail`，且来源数量、单位、交易成本与标准列一致。基本数量精确至三位小数，整数分成本单价乘基本数量须逐分还原行金额。缺凭据、仅补写 `data_confidence`、成本冲突或无法精确还原时保留待核。旧包需另取带交易凭据的标准包，在空库核对，复导无法补出历史成本。
 
 ---
 

@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 
 from shangmao.ontology.concepts import Disclosure, _same_session_disclosure
 from shangmao.ontology.registry import load_core_ontology
+from shangmao.reconcile.cost_evidence import COSTED_SALES_LINES_SQL
 from shangmao.reconcile.metrics import return_coverage_for_period
 
 
@@ -376,7 +377,7 @@ def run_primitive(
                                                  ELSE l.trade_qty * l.trade_unit_price_cents END)
                                     END AS miss_rev
                         FROM std_sales_orders o
-                        JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                        JOIN {COSTED_SALES_LINES_SQL} l ON l.order_id = o.order_id
                         WHERE o.tenant_id = :t
                           AND o.order_status IN ('confirmed', 'header_only')
                           AND (CAST(:ps AS date) IS NULL OR o.business_date >= CAST(:ps AS date))
@@ -407,7 +408,7 @@ def run_primitive(
                                     END AS miss_rev
                         FROM std_returns r
                         JOIN std_return_lines rl ON rl.return_id = r.return_id
-                        LEFT JOIN std_sales_order_lines sol
+                        LEFT JOIN {COSTED_SALES_LINES_SQL} sol
                           ON sol.line_id = rl.source_line_id AND sol.tenant_id = r.tenant_id
                         WHERE r.tenant_id = :t
                           AND r.return_status = 'confirmed'

@@ -1,6 +1,6 @@
 """两级数据体检。
 
-- blocking：主销品零成本 / 大额负库存等 -> 暂停受影响指标，明确披露；
+- blocking：主销品成本待核 / 大额负库存等 -> 暂停受影响指标，明确披露；
 - tolerable：历史尾差 / 长尾 -> 仅隔离标注，不派改账任务骚扰内勤。
 
 阈值由 configs/customers/<tenant>/business_rules.yaml 给，缺省用保守默认。
@@ -13,6 +13,8 @@ from enum import Enum
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
+
+from shangmao.reconcile.cost_evidence import COSTED_SALES_LINES_SQL
 
 
 class Severity(str, Enum):
@@ -36,12 +38,12 @@ def run_quality_checks(
 ) -> list[QualityIssue]:
     issues: list[QualityIssue] = []
 
-    # 主销品零成本 -> blocking（毛利不可信，暂停受影响指标）
+    # 主销品成本待核 -> blocking（毛利不可信，暂停受影响指标）
     rows = session.execute(
         text(
-            """
+            f"""
 SELECT p.sku, SUM(l.trade_qty * l.trade_unit_price_cents) AS sales_cents
-FROM std_sales_order_lines l
+FROM {COSTED_SALES_LINES_SQL} l
 JOIN std_sales_orders o ON o.order_id = l.order_id
 JOIN std_products p ON p.product_id = l.product_id
 WHERE o.tenant_id = :t AND l.unit_cost_cents IS NULL AND NOT l.is_free_gift
@@ -52,13 +54,13 @@ GROUP BY p.sku HAVING SUM(l.trade_qty * l.trade_unit_price_cents) >= :lim
     ).all()
     for sku, sales in rows:
         issues.append(QualityIssue(Severity.BLOCKING, "main_sku_zero_cost",
-                                   f"主销品 {sku} 零成本（累计销售 {sales} cents），"
+                                   f"主销品 {sku} 交易成本待核（涉及销售额 {sales} 分），"
                                    "暂停毛利类指标"))
-    # 长尾零成本 -> tolerable
+    # 长尾品成本待核 -> tolerable
     tail = session.execute(
         text(
-            """
-SELECT count(DISTINCT p.sku) FROM std_sales_order_lines l
+            f"""
+SELECT count(DISTINCT p.sku) FROM {COSTED_SALES_LINES_SQL} l
 JOIN std_sales_orders o ON o.order_id = l.order_id
 JOIN std_products p ON p.product_id = l.product_id
 WHERE o.tenant_id = :t AND l.unit_cost_cents IS NULL AND NOT l.is_free_gift
@@ -68,7 +70,7 @@ WHERE o.tenant_id = :t AND l.unit_cost_cents IS NULL AND NOT l.is_free_gift
     ).scalar()
     if tail and not rows:
         issues.append(QualityIssue(Severity.TOLERABLE, "tail_zero_cost",
-                                   f"{tail} 个长尾品零成本，隔离标注"))
+                                   f"{tail} 个长尾品交易成本待核，隔离标注"))
 
     # 大额负库存 -> blocking；小额尾差 -> tolerable
     neg = session.execute(

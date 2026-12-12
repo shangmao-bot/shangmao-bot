@@ -626,6 +626,11 @@ const sandbox = {{
 }};
 sandbox.window.window = sandbox.window;
 vm.createContext(sandbox);
+sandbox.URLSearchParams = URLSearchParams;
+sandbox.window.location = {{ search: '' }};
+const networkMocks = sandbox.window.SMBAPI;
+vm.runInContext(fs.readFileSync({json.dumps(str(cockpit_dir / "api.js"))}, 'utf8'), sandbox);
+Object.assign(sandbox.window.SMBAPI, networkMocks);
 vm.runInContext(fs.readFileSync({json.dumps(str(cockpit_dir / "app.js"))}, 'utf8'), sandbox);
 (async () => {{
   for (const fn of (docListeners.DOMContentLoaded || [])) await fn();

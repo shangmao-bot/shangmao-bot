@@ -18,6 +18,42 @@
 3. **从一个现有来源接一笔业务。** 先对照已有连接器的样例，用这家公司的列名填写映射，导入一张合成或脱敏样单。逐项对照原单号、商品、单位和金额。例如碰到“出库金额”，金额性质须以来源说明或经办人核对为准。样单对上后再刷新下一批。若现有连接器不支持该来源，指出缺哪种接口、哪份规格或哪个字段，作为单独的适配任务。企业凭据由管理员在本机配置，原始记录由本地程序处理。
 4. **把工作台做出来。** 按岗位选择页面、筛选维度和指标，调用受限查询。交给用户本机入口、已接的数据范围、实际可用的页面，以及一条能从数字追到原单的分析。只要展示演示数据，就在页面清楚标注。接入新一批数据后，用同一个本地配置再刷新一次。
 
+## Windows 单机安装与启动（含 WorkBuddy）
+
+从源码根目录打开 Windows PowerShell 5.1。每次用独立的 `powershell -NoProfile` 子进程运行，脚本只清理该进程继承的 Python 路径和旧库连接。前两行可在 WorkBuddy 内执行。安装正常结束后，另开 Windows 桌面 PowerShell，进入同一源码目录运行第三行。下例假设建议的数据库端口和网页端口分别为 5433、8000，若已占用，请按体检结果替换。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\preflight.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-local.ps1 -Action Install -PgPort 5433
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-local.ps1 -Action Start -WebPort 8000
+```
+
+- 首次安装会同步锁定依赖、初始化本机 PostgreSQL、核对迁移头、体检并验证连接器，最后正常停库。旧实例请先备份并按升级指南处理。日常只在独立的桌面终端运行 `Start`，避免任务宿主退出时回收进程。脚本会启动数据库并另开看板窗口，等 `/readyz` 就绪后在原生浏览器打开看板。新版内置数据库会脱离启动终端。命令成功返回后可以关闭启动终端，请保留新开的看板服务窗口。若数据库由旧版本启动，需先正常停库再用新版启动，已运行的进程不会自动切换。
+- 单机默认目录为 `$HOME\.shangmao`。第二个实例的每条 `windows-local.ps1` 命令都加同一 `-ConfigDir "$HOME\ZK-Test"`，另选空闲数据库端口和网页端口。脚本的实例选择只在该进程生效。另开终端导入、查账或停库时，仍需使用同一实例，例如 `uv run smb --config-dir "$HOME\ZK-Test" db status --json`。若仅做离线回放，启动时加 `-Offline`，关闭云端参谋外发和定时推送。加 `-NoOpen` 可只验就绪，不建号、不开网页。
+- WorkBuddy 超时后先确认原命令已经结束，再用下方 `Status` 检查。仅在首次安装已建库、尚未完成初始化时，用 `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-local.ps1 -Action Resume` 续装，仍指定原来的实例目录。它会复用配置和端口，验证数据库连接后继续迁移和自检。安装结束后按上述步骤启动。若已有实例的数据库退出，请核查数据库日志，在对应看板窗口按 Ctrl+C，再到桌面 PowerShell 运行 `Start`。若只有网页端口占用，先确认监听程序。若提示迁移不一致，核对目录和备份，再对该实例执行 `smb db upgrade`。请勿删除数据库文件。
+- 需要停机时先在对应看板窗口按 **Ctrl+C**，等网页端口释放后执行 `Stop`。脚本保留数据，不注册自启动。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-local.ps1 -Action Status -WebPort 8000
+# 确认需要停库，并已在看板窗口按 Ctrl+C 后执行
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-local.ps1 -Action Stop -WebPort 8000
+```
+
+## 舟谱历史账升级
+
+先备份原库和标准包。新版查询会把缺少本次取证规则的旧舟谱标准包成本列为待核，即使库中已存有正数。原销售、退款及原成本值保留。已核毛利可能减少或暂不显示。库存估值使用的商品档案进价不能证明历史销售成本。
+
+在本机执行以下命令。替换目录和租户名，清单放到标准包以外的个人目录，每次用新文件名。
+
+```powershell
+uv run smb fetch import-bundle zhoupu --tenant default --dir "标准包目录" --dry-run --evidence-out "$HOME\舟谱补证清单.json" --json
+```
+
+- 退出码 2 且清单中 `reason` 为 `line_conflict` 时，整包拒收。`conflicts` 按明细表及原因分组。`groups` 内的数字从 `sales.csv` 第一条有效数据记录起算，表头不计。仅对同一份标准包有效，请保留原始排列。核对来源单据，确属拆行请取得真实 `lineNo`，重复导出请在来源端确认后重新出包。保留前导零，不要手填顺序号或自行删行。若为 `invalid_bundle`，先核对标准包格式和导出契约。
+- 退出码 0 表示预检通过。再看 `pending_cost_rows` 和 `cost_evidence`。销售行核对交易总成本 `financeCostAmount` 或基本单位成本 `baseCostPrice`，同时取得 `financeSalesBaseQuantity` 与 `baseUnitName`。两种成本都有时必须一致。只改标记、用档案价补单价或由利润倒算均不能补证。详见[舟谱来源字段](fetchers/zhoupu/API_SPEC.md#标准包核对规则)。
+- `return_references` 只统计引用是否提供。独立退货另核对原销售单号与原销售行号。只有原销售行可唯一关联且交易成本已核时才冲回成本。缺原单凭据的退款仍计入净销售额。
+- 预检不写库，清单不能用于签收。取得补证包后，另建空库，逐项核对单数、销售行、退款、净销、已核成本和待核行，再决定是否切换。原包复导不会补出凭据，新包不能覆盖旧批次同号单。费用抓取失败、缺核销记录另行核实。
+
 ## 先在本机跑通一张合成销售原单
 
 在仓库根目录打开终端，使用 Python 3.11 或更新版本。每行单独执行（三选一完成本机数据库准备）：

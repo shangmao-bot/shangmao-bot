@@ -19,6 +19,7 @@ import ssl
 import sys
 import time
 from datetime import datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 from http.client import HTTPException
 from urllib import error, parse, request
 
@@ -41,6 +42,9 @@ from readonly_guard import assert_readonly_request, redact_secrets, validate_htt
 
 
 INVENTORY_COLUMNS = [*INVENTORY_COLUMNS, "expiry_lots"]
+SALES_COLUMNS = [
+    *SALES_COLUMNS, "source_base_qty", "source_base_unit", "source_cost_amount", "source_cost_price"
+]
 
 DEFAULT_ZHOUPU_HOST = "https://portal.zhoupudata.com"
 
@@ -558,6 +562,10 @@ def normalize_sales_rows(sales_records, goods_index_by_id, goods_index_by_name, 
             )
         ) or f"ZP-{idx}"
         row["origin_order_no"] = str(pick_first(src, ("originStr", "originNo", "outerOrderNo"), ""))
+        # originStr 是本单业务号，不能把它当成退货关联的销售单号。
+        row["line_no"] = str(pick_first(src, ("line_no", "lineNo")))
+        row["order_doc_no"] = str(pick_first(src, ("order_doc_no", "originalSalesOrderNo")))
+        row["order_line_no"] = str(pick_first(src, ("order_line_no", "originalSalesOrderLineNo")))
         row["order_date"] = to_ymd(
             pick_first(
                 src,
@@ -618,13 +626,16 @@ def normalize_sales_rows(sales_records, goods_index_by_id, goods_index_by_name, 
         )
         raw_qty_present = pick_first(src, qty_keys, None) not in ("", None)
         qty = pick_number(src, qty_keys, 0)
-        raw_price = pick_first(src, ("baseSalesPrice", "salePrice", "unitPrice", "price"), None)
+        base_qty_present = pick_first(src, ("financeSalesBaseQuantity",), None) is not None
+        trade_qty_only = not base_qty_present and pick_first(
+            src, ("financeSalesQuantity",), None
+        ) is not None
+        price_keys = ("salePrice", "unitPrice", "price") if trade_qty_only else (
+            "baseSalesPrice", "salePrice", "unitPrice", "price"
+        )
+        raw_price = pick_first(src, price_keys, None)
         raw_price_present = raw_price not in ("", None)
         unit_price = safe_float(raw_price) if raw_price_present else 0.0
-        # 严格仅取基本单位成本价（绝不把 pkgPurchase 整箱进价混入基本单位数量！）
-        cost_price = safe_float(
-            pick_first(src, ("baseCostPrice", "basePurchase", "costPrice", "purchasePrice"), 0)
-        )
         amount_keys = (
             "financeSalesAmount",
             "salesPlanAmount", "planAmount",
@@ -632,14 +643,7 @@ def normalize_sales_rows(sales_records, goods_index_by_id, goods_index_by_name, 
         )
         raw_amount_present = pick_first(src, amount_keys, None) not in ("", None)
         amount = pick_number(src, amount_keys, 0)
-        cost_keys = ("financeCostAmount", "costAmount", "totalCost")
-        raw_cost_present = pick_first(src, cost_keys, None) not in ("", None)
-        cost_amount = pick_number(src, cost_keys, 0)
-        profit_keys = ("financeProfit", "estimatedProfit", "grossProfit", "profitAmount", "profit")
-        raw_profit_present = pick_first(src, profit_keys, None) not in ("", None)
-        gross_profit = pick_number(src, profit_keys, 0)
-
-        # 用商品档案补 category/brand/基本单位成本/基本单位名
+        # 商品档案只补描述字段，当前进价不能替代历史销售成本。
         goods_ref = None
         if row["sku_id"]:
             goods_ref = goods_index_by_id.get(row["sku_id"])
@@ -650,25 +654,17 @@ def normalize_sales_rows(sales_records, goods_index_by_id, goods_index_by_name, 
                 row["category"] = goods_ref.get("category", "")
             if not row["brand"]:
                 row["brand"] = goods_ref.get("brand", "")
-            if not cost_price and goods_ref.get("cost_price"):
-                cost_price = safe_float(goods_ref.get("cost_price"))
             if not row["sku_id"]:
                 row["sku_id"] = goods_ref.get("sku_id", "")
 
-        row["unit_basis"] = str(
-            pick_first(src, ("baseUnitName", "unitName", "unit"), "")
-            or (goods_ref.get("base_unit", "") if goods_ref else "")
-        )
-
-        if (not raw_amount_present) and (not amount) and qty and unit_price:
-            amount = qty * unit_price
-        if (not raw_cost_present) and (not cost_amount) and qty and cost_price:
-            cost_amount = qty * cost_price
-        if cost_amount and qty and not cost_price:
-            cost_price = cost_amount / qty
-        # 严禁缺成本时伪造 100% 毛利：仅当存在有效记账成本时才推算毛利
-        if (not raw_profit_present) and (not gross_profit) and amount and cost_amount:
-            gross_profit = amount - cost_amount
+        if trade_qty_only:
+            row["unit_basis"] = str(pick_first(src, ("unitName", "unit"), ""))
+        else:
+            row["unit_basis"] = str(
+                pick_first(src, ("baseUnitName",))
+                or (goods_ref.get("base_unit", "") if goods_ref else "")
+                or pick_first(src, ("unitName", "unit"))
+            )
 
         row["quantity"] = (
             str(round(qty, 4))
@@ -681,22 +677,39 @@ def normalize_sales_rows(sales_records, goods_index_by_id, goods_index_by_name, 
             if unit_price
             else ("0.00" if raw_price_present else "")
         )
-        row["cost_price"] = str(round(cost_price, 4)) if cost_price else ""
         row["amount"] = (
             str(round(amount, 2))
             if amount
             else ("0.00" if raw_amount_present else "")
         )
-        row["cost_amount"] = (
-            str(round(cost_amount, 2))
-            if cost_amount
-            else ("0.00" if raw_cost_present else "")
-        )
-        row["gross_profit"] = (
-            str(round(gross_profit, 2))
-            if gross_profit
-            else ("0.00" if raw_profit_present else "")
-        )
+        # 单独保留交易凭据的原始精度，标准金额、数量和补全列不能替代来源值。
+        raw_cost = pick_first(src, ("baseCostPrice",), None)
+        raw_total = pick_first(src, ("financeCostAmount",), None)
+        row["source_base_unit"] = str(pick_first(src, ("baseUnitName",))).strip()
+        base_qty_text = str(pick_first(src, ("financeSalesBaseQuantity",))).strip()
+        row["source_base_qty"] = base_qty_text.removesuffix(row["source_base_unit"]).strip()
+        row["source_cost_price"] = str(raw_cost) if raw_cost is not None else ""
+        row["source_cost_amount"] = str(raw_total) if raw_total is not None else ""
+        if raw_cost is not None:
+            row["cost_price"] = str(_clean_number(raw_cost))
+        if raw_total is not None:
+            row["cost_amount"] = str(
+                Decimal(str(_clean_number(raw_total))).quantize(Decimal("0.01"), ROUND_HALF_UP)
+            )
+        confidence = pick_first(src, ("data_confidence", "dataConfidence"))
+        if confidence:
+            row["data_confidence"] = confidence
+        elif not base_qty_present:
+            row["data_confidence"] = "unverified_cost"
+        elif raw_total is not None:
+            row["data_confidence"] = "financeCostAmount"
+        elif raw_cost is not None:
+            row["data_confidence"] = "baseCostPrice"
+        raw_profit = pick_first(src, ("financeProfit",), None)
+        if raw_profit is not None:
+            row["gross_profit"] = str(
+                Decimal(str(_clean_number(raw_profit))).quantize(Decimal("0.01"), ROUND_HALF_UP)
+            )
 
         # 舟谱不记配送/促销费金额，保留列名置空，等客户手填或使用代理变量
         row["delivery_cost"] = ""
@@ -771,7 +784,7 @@ def normalize_sales_rows(sales_records, goods_index_by_id, goods_index_by_name, 
             row["return_source"] = "zhoupu_sales_detail_inline"
 
         rows.append(row)
-    return rows
+    return auto_fill_computed(rows, "sales")
 
 
 def build_batch_expiry_index(batch_records):
@@ -1104,11 +1117,18 @@ def normalize_purchases_rows(records_by_date, goods_index_by_id, goods_index_by_
     return rows
 
 
+def _parse_fee_amount(rec):
+    amount = safe_float(pick_first(rec, ("amount",)), default=None)
+    if amount is None:
+        raise _FeeFetchError("费用金额缺失或格式无效")
+    return amount
+
+
 def normalize_fees_rows(records_by_date):
     """舟谱支出分类汇总 (/saas/pro/report/expenditure/category-summary) -> 标准 fees.csv"""
     rows = []
     for _idx, (biz_date, rec) in enumerate(records_by_date or [], 1):
-        amt = _clean_number(pick_first(rec, ("amount",), 0))
+        amt = rec["_fee_amount"] if "_fee_amount" in rec else _parse_fee_amount(rec)
         if amt == 0:
             continue
         bill_type_name = str(pick_first(rec, ("billTypeName",), "")).strip()
@@ -1303,15 +1323,16 @@ def _fetch_zhoupu_purchases_by_date(client, start_date, end_date, page_size=200)
     return out
 
 
+class _FeeFetchError(RuntimeError):
+    """可写入抓取摘要的费用失败类型，不含响应正文、请求地址或业务金额。"""
+
+
 def _fetch_zhoupu_fees_by_date(client, start_date, end_date):
     """使用全分页 + 金额守恒稀疏二分拉取舟谱支出分类汇总，精确归属发生日期并杜绝截断或边界丢数。"""
-    try:
-        d_start = datetime.strptime(start_date[:10], "%Y-%m-%d").date()
-        d_end = datetime.strptime(end_date[:10], "%Y-%m-%d").date()
-    except Exception:
-        return []
+    d_start = datetime.strptime(start_date[:10], "%Y-%m-%d").date()
+    d_end = datetime.strptime(end_date[:10], "%Y-%m-%d").date()
     if d_end < d_start:
-        return []
+        raise _FeeFetchError("费用查询日期范围错误")
 
     def _query_range(a, b):
         all_rows = []
@@ -1321,7 +1342,7 @@ def _fetch_zhoupu_fees_by_date(client, start_date, end_date):
         observed_total = 0
         last_sig = None
         while page <= 50:
-            resp, _ = client.request_json(
+            resp, status = client.request_json(
                 "GET",
                 "/saas/pro/report/expenditure/category-summary",
                 params={
@@ -1335,10 +1356,18 @@ def _fetch_zhoupu_fees_by_date(client, start_date, end_date):
                     "uid": str(client.uid),
                 },
             )
+            if not 200 <= status < 300:
+                raise _FeeFetchError(f"HTTP {status}")
             code = pick_first(resp, ("code",), 0)
-            if code not in (0, 200, "0", "200"):
-                msg = str(pick_first(resp, ("message", "eMessage"), "费用汇总接口报错"))
-                raise RuntimeError(f"费用分类汇总失败(code={code}): {msg}")
+            if code not in (0, 200, "0", "200") or pick_first(resp, ("success",), True) is False:
+                safe_code = str(code) if str(code).isdigit() and len(str(code)) <= 6 else "未知"
+                raise _FeeFetchError(f"费用接口拒绝请求，业务码 {safe_code}")
+            container = pick_first(resp, ("data", "obj", "result"), None)
+            if not isinstance(container, list) and not (
+                isinstance(container, dict)
+                and any(isinstance(container.get(k), list) for k in ("records", "rows", "list", "items"))
+            ):
+                raise _FeeFetchError("费用响应缺少明细列表")
             recs, raw_total = client.extract_records(resp)
             page_total = 0
             if raw_total not in (None, ""):
@@ -1369,18 +1398,18 @@ def _fetch_zhoupu_fees_by_date(client, start_date, end_date):
                     break
             page += 1
         else:
-            raise RuntimeError(
-                f"费用分类汇总在 {a.isoformat()}~{b.isoformat()} 触达 50 页上限，已按防截断原则中止并告警"
-            )
+            raise _FeeFetchError("费用分类汇总触达 50 页上限")
         if observed_total and len(all_rows) < observed_total:
-            raise RuntimeError(
-                f"费用分类汇总在 {a.isoformat()}~{b.isoformat()} 未拉全"
-                f"（已收 {len(all_rows)}/{observed_total} 条），已按防截断原则中止并告警"
-            )
-        return [r for r in all_rows if _clean_number(pick_first(r, ("amount",), 0)) != 0]
+            raise _FeeFetchError("费用分类汇总未拉全")
+        rows = []
+        for r in all_rows:
+            amount = _parse_fee_amount(r)
+            if amount != 0:
+                rows.append({**r, "_fee_amount": amount})
+        return rows
 
     def _sum_amt(items):
-        return sum(_clean_number(pick_first(r, ("amount",), 0)) for r in items)
+        return sum(r["_fee_amount"] for r in items)
 
     def _bisect(a, b, preloaded=None):
         rows = preloaded if preloaded is not None else _query_range(a, b)
@@ -1396,10 +1425,7 @@ def _fetch_zhoupu_fees_by_date(client, start_date, end_date):
         # 严格校验金额守恒：若左右子区间合计与父区间存在 >0.01 元差异，
         # 绝不强压到区间末日（避免换窗重跑生成新 doc_no 重复计费），直接抛错写入模块告警
         if abs(top_sum - sub_sum) > 0.01:
-            raise RuntimeError(
-                f"费用区间 {a.isoformat()}~{b.isoformat()} 二分对账存在边界差异"
-                f"（总计 {top_sum:.2f} vs 分日合计 {sub_sum:.2f}），已中止落库防重复计费"
-            )
+            raise _FeeFetchError("费用二分对账存在边界差异，已中止落库防重复计费")
         return left + right
 
     top = _query_range(d_start, d_end)
@@ -1782,14 +1808,15 @@ def import_from_zhoupu(jwt_token, cid=None, uid=None, host=DEFAULT_ZHOUPU_HOST, 
         module_warnings.append(msg)
         print(f"  ⚠️ {msg}", file=sys.stderr, flush=True)
 
-    fees_rows = []
     try:
         fees_by_date = _fetch_zhoupu_fees_by_date(client, start_date, end_date)
         fees_rows = normalize_fees_rows(fees_by_date)
         write_csv_with_header(FEES_CSV, fees_rows, FEES_COLUMNS)
     except Exception as e:
         _unlink_if_exists(FEES_CSV)
-        msg = f"fees_fetch_failed: 支出费用分类接口跳过（{_safe_err(e)}），费用与投产区块按实有数据展示"
+        fees_rows = None
+        reason = str(e) if isinstance(e, _FeeFetchError) else type(e.__cause__ or e).__name__
+        msg = f"fees_fetch_failed: 费用抓取失败（{reason}），经营费用与费销比待核"
         module_warnings.append(msg)
         print(f"  ⚠️ {msg}", file=sys.stderr, flush=True)
 
@@ -1846,7 +1873,10 @@ def import_from_zhoupu(jwt_token, cid=None, uid=None, host=DEFAULT_ZHOUPU_HOST, 
     print(f"  • 应收快照: {len(receivables_rows)} 条 → {RECEIVABLES_CSV}")
     print(f"  • 资金回款: {len(payments_rows)} 条 → {PAYMENTS_CSV}")
     print(f"  • 采购明细: {len(purchases_rows)} 条 → {PURCHASES_CSV}")
-    print(f"  • 费用支出: {len(fees_rows)} 条 → {FEES_CSV}")
+    if fees_rows is None:
+        print("  • 费用支出: 抓取失败，待核")
+    else:
+        print(f"  • 费用支出: {len(fees_rows)} 条 → {FEES_CSV}")
     print(f"  • 盘点调整: {len(moves_rows)} 条 → {INVENTORY_MOVES_CSV}")
     print_data_summary()
 
@@ -1955,6 +1985,10 @@ def map_columns(data, target_columns):
 
         # 别名匹配
         aliases = COLUMN_ALIASES.get(target, [])
+        if target == "cost_price":
+            aliases = ["成本价", "成本单价", "costPrice"]
+        elif target == "cost_amount":
+            aliases = ["成本金额", "成本合计", "costAmount", "totalCost"]
         found = False
         for alias in aliases:
             if alias in source_cols:
@@ -1962,7 +1996,13 @@ def map_columns(data, target_columns):
                 found = True
                 break
 
-        if not found:
+        # 金额、售价和数量不能用子串互认，例如 amount 不能当成 cost_amount。
+        if not found and target not in {
+            "line_no", "order_doc_no", "order_line_no",
+            "source_base_qty", "source_base_unit", "source_cost_amount", "source_cost_price",
+            "quantity", "unit_price", "amount", "cost_price", "cost_amount",
+            "gross_profit", "return_quantity", "return_amount",
+        }:
             # 模糊匹配（包含关键词）
             for src in source_cols:
                 if target in src or src in target:
@@ -1994,15 +2034,19 @@ def auto_fill_computed(data, data_type):
             price = safe_float(row.get("unit_price"))
             cost = safe_float(row.get("cost_price"))
 
-            if not safe_float(row.get("amount")) and qty and price:
-                row["amount"] = str(round(qty * price, 2))
-            if not safe_float(row.get("cost_amount")) and qty and cost:
-                row["cost_amount"] = str(round(qty * cost, 2))
-            if not safe_float(row.get("gross_profit")):
-                amt = safe_float(row.get("amount"))
+            if row.get("amount") in (None, "") and qty and price:
+                sale = Decimal(str(qty)) * Decimal(str(price))
+                row["amount"] = str(sale.quantize(Decimal("0.01"), ROUND_HALF_UP))
+            if row.get("data_confidence") in ("current_cost_estimate", "unverified_cost"):
+                continue
+            if row.get("cost_amount") in (None, "") and qty > 0 and cost > 0:
+                total = Decimal(str(qty)) * Decimal(str(cost))
+                row["cost_amount"] = str(total.quantize(Decimal("0.01"), ROUND_HALF_UP))
+            if row.get("gross_profit") in (None, "") and row.get("amount") not in (None, ""):
                 cost_amt = safe_float(row.get("cost_amount"))
-                if amt and cost_amt:
-                    row["gross_profit"] = str(round(amt - cost_amt, 2))
+                if cost_amt > 0:
+                    profit = Decimal(str(safe_float(row["amount"]))) - Decimal(str(cost_amt))
+                    row["gross_profit"] = str(profit.quantize(Decimal("0.01"), ROUND_HALF_UP))
 
         elif data_type == "inventory":
             qty = safe_float(row.get("quantity"))

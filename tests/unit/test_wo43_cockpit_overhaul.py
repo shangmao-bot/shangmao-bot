@@ -356,6 +356,11 @@ const sandbox = {{
 }};
 sandbox.window.window = sandbox.window;
 vm.createContext(sandbox);
+sandbox.URLSearchParams = URLSearchParams;
+sandbox.window.location = {{ search: '' }};
+const networkMocks = sandbox.window.SMBAPI;
+vm.runInContext(fs.readFileSync({json.dumps(str(COCKPIT_DIR / "api.js"))}, 'utf8'), sandbox);
+Object.assign(sandbox.window.SMBAPI, networkMocks);
 vm.runInContext(fs.readFileSync({json.dumps(str(COCKPIT_DIR / "app.js"))}, 'utf8'), sandbox);
 
 (async () => {{
@@ -364,6 +369,9 @@ vm.runInContext(fs.readFileSync({json.dumps(str(COCKPIT_DIR / "app.js"))}, 'utf8
   await new Promise((r) => setTimeout(r, 25));
 
   // 1. locked tabs 必须折叠进「待开通 (2)」下拉，而非铺满一级导航
+  if (!els['hd-sub'].textContent.endsWith('2026-11-30')) {{
+    throw new Error('header must use the last included day: ' + els['hd-sub'].textContent);
+  }}
   const navHtml = els['ck-nav'].innerHTML;
   if (!navHtml.includes('待开通 (2)') || navHtml.includes('data-tab="fulfillment"')) {{
     throw new Error('locked tabs were not folded into dropdown: ' + navHtml);

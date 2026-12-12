@@ -53,6 +53,7 @@ from shangmao.ontology.concepts import (
     store_lifecycle,
 )
 from shangmao.ontology.primitives import ambiguous_sales_line_count, run_primitive
+from shangmao.reconcile.metrics import fee_fetch_failed_for_period
 from shangmao.targets.models import classify_target_period, month_bounds_for_date
 from shangmao.targets.service import query_overview_target_banner
 
@@ -238,7 +239,7 @@ def _query_header_only_overview(
     else:
         pending_suffix = ""
     verdict = (
-        f"期间 {filters.period_start} 至 {filters.period_end}："
+        f"期间 {filters.period_label}："
         f"已接入 {confirmed_count} 张已确认直营订单单头（{amt_desc}{pending_suffix}）；"
         "缺商品明细行与退货凭据，净销售额、实发与毛利均待核。"
     )
@@ -506,7 +507,7 @@ def _query_partial_scope_overview(
 
     verdict = (
         f"最小单表模式（{'；'.join(scope_parts) or '局部原始快照'}）："
-        f"期间 {filters.period_start}~{filters.period_end} 已在当前已有报表范围内开放核查，"
+        f"期间 {filters.period_label} 已在当前已有报表范围内开放核查，"
         "未导出的销售明细、销退与毛利严格标待核。"
     )
     return TabEnvelope(
@@ -667,7 +668,7 @@ def _query_orders_without_lines_overview(
             )
 
     verdict = (
-        f"期间 {filters.period_start} 至 {filters.period_end}："
+        f"期间 {filters.period_label}："
         "尚无已确认销售明细行（当前订单处于待财务确认、歧义待核或挂起状态），"
         "退前毛销售、销退、净销售额与毛利一均保持待核。"
     )
@@ -709,7 +710,7 @@ def query_overview(
         session,
         viewer.tenant_id,
         caliber_note=(
-            f"经营总览（期间 {filters.period_start}~{filters.period_end}；单事实域净销售口径）"
+            f"经营总览（期间 {filters.period_label}；单事实域净销售口径）"
         ),
         dim_key=filters.dim_key,
     )
@@ -1107,7 +1108,7 @@ def query_overview(
     gs_c = int(kpi.get("gross_sales_cents") or 0)
     if no_sales_data:
         verdict = (
-            f"{filters.period_start}~{filters.period_end}：本期销售与退货未到数，暂不计算变动。"
+            f"{filters.period_label}：本期销售与退货未到数，暂不计算变动。"
         )
     elif ns_c is None:
         if kpi.get("return_coverage_status") == "unallocated_header_returns":
@@ -1122,7 +1123,7 @@ def query_overview(
                 miss_dates_str = "当前期间"
             ret_reason_str = f"未接售后表 {miss_dates_str}"
         verdict = (
-            f"{filters.period_start}~{filters.period_end}："
+            f"{filters.period_label}："
             f"退前销售 {gs_c / 100:,.2f} 元（净销待核：{ret_reason_str}），"
             f"{kpi['valid_order_count']} 单 · {kpi['active_store_count']} 店 · "
             f"铺货率 {dist_pct_str}%（{kpi['active_sku_count']} 品动销）。"
@@ -1136,7 +1137,7 @@ def query_overview(
             else ""
         )
         verdict = (
-            f"{filters.period_start}~{filters.period_end}："
+            f"{filters.period_label}："
             f"净销售 {int(ns_c) / 100:,.2f} 元{ret_bit}，"
             f"{kpi['valid_order_count']} 单 · {kpi['active_store_count']} 店 · "
             f"铺货率 {dist_pct_str}%（{kpi['active_sku_count']} 品动销）。"
@@ -1154,7 +1155,7 @@ def query_overview(
             if cov_status == "unverified_returns":
                 verdict += " 毛利待核（请核对退单金额及覆盖）。"
             elif not no_sales_data:
-                verdict += " 毛利待核（未接商品进价）。"
+                verdict += " 毛利待核（请核对原单交易成本）。"
         elif cov_status == "partial":
             verdict += (
                 f" 已核部分毛利一 {gp1_out / 100:,.2f} 元"
@@ -1169,7 +1170,12 @@ def query_overview(
         else None
     )
     fee_summary: dict[str, Any] | None = None
-    if can_cost and table_has_rows(session, viewer, "std_fee_items"):
+    if (
+        can_cost and table_has_rows(session, viewer, "std_fee_items")
+        and not fee_fetch_failed_for_period(
+            session, viewer.tenant_id, filters.period_start, filters.period_end
+        )
+    ):
         fee_tot = int(
             session.scalar(
                 text(

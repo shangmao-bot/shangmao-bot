@@ -141,6 +141,68 @@ def _parse_decimal(raw: Any) -> Decimal | None:
     return dec
 
 
+def _zhoupu_sales_cost(
+    row: dict[str, str], qty: Decimal | None, price: Decimal | None, total: Decimal | None
+) -> tuple[Decimal | None, str]:
+    """标准列只用于核对。已核价格须能追溯到交易行的基本数量、单位和成本。"""
+    source = row.get("data_confidence", "")
+    if source == "current_cost_estimate":
+        return None, source
+    if price is None and total is None:
+        return None, "missing_cost"
+    if (
+        row.get("source_system") != "zhoupu"
+        or row.get("source_table") != "toliman_report_sales_detail"
+        or not (row.get("source_cost_amount") or row.get("source_cost_price"))
+        or not source
+    ):
+        return None, "missing_evidence"
+    base_qty = _parse_decimal(row.get("source_base_qty"))
+    if base_qty is None or base_qty <= 0 or qty is None:
+        return None, "missing_base_qty"
+    if source not in ("financeCostAmount", "baseCostPrice"):
+        return None, "unknown_source"
+    if not row.get("source_base_unit") or row["source_base_unit"] != row.get("unit_basis"):
+        return None, "unit_mismatch"
+    if base_qty != base_qty.quantize(Decimal("0.001")):
+        return None, "inexact_cost"
+    if base_qty != qty:
+        return None, "cost_conflict"
+
+    booked = _parse_decimal(row.get("source_cost_amount"))
+    unit = _parse_decimal(row.get("source_cost_price"))
+    if (
+        (booked is None and (source == "financeCostAmount" or row.get("source_cost_amount")))
+        or (unit is None and (source == "baseCostPrice" or row.get("source_cost_price")))
+    ):
+        return None, "missing_evidence"
+    if booked == 0 or unit == 0:
+        if booked or unit:
+            return None, "cost_conflict"
+        return None, "zero_cost"
+    if booked is not None:
+        if booked != booked.quantize(Decimal("0.01")):
+            return None, "inexact_cost"
+        if booked != total:
+            return None, "cost_conflict"
+    if price != unit:
+        return None, "cost_conflict"
+    if unit is None:
+        assert booked is not None
+        unit = booked / base_qty
+    if unit <= 0:
+        return None, "cost_conflict"
+    exact_total = base_qty * unit
+    if (
+        unit != unit.quantize(Decimal("0.01"))
+        or exact_total != exact_total.quantize(Decimal("0.01"))
+    ):
+        return None, "inexact_cost"
+    if total is not None and total != exact_total:
+        return None, "cost_conflict"
+    return unit, source
+
+
 def _is_summary_row(row: dict[str, Any]) -> bool:
     return any(
         _SUMMARY_TOKEN_RE.match(str(row.get(k) or "").strip())
@@ -390,6 +452,11 @@ def build_standard_package_from_dealer_bundle(
     fee_rows = _read_csv_rows(fees_path)
     move_rows = _read_csv_rows(moves_path)
 
+    if any(w.startswith("fees_fetch_failed") for w in warnings):
+        disclosures.append("费用抓取失败，经营费用和费销比待核，银行手续费不能代表全部费用")
+    elif source_system == "zhoupu" and fees_path.is_file() and not fee_rows:
+        disclosures.append("本批舟谱费用表为 0 行，未提供其他费用的控制数")
+
     files_read = [p.name for p in existing_csvs]
     source_rows: dict[str, int] = {
         "sales.csv": len(sales_rows),
@@ -461,6 +528,24 @@ def build_standard_package_from_dealer_bundle(
     total_sale_lines_by_date: dict[str, int] = {}
     cost_lines_by_date: dict[str, int] = {}
     return_evidence_lines_by_date: dict[str, int] = {}
+    referenced_returns_by_date: dict[str, int] = {}
+    missing_return_refs = 0
+
+    def _record_standalone_return(
+        item: dict[str, Any], source: dict[str, str], day: str, *, has_amount: bool
+    ) -> None:
+        nonlocal missing_return_refs
+        original = _clean_code(source.get("order_doc_no"))
+        if original:
+            item["order_doc_no"] = original
+            item["order_line_no"] = _clean_code(source.get("order_line_no"))
+            item["standalone_return"] = True
+            referenced_returns_by_date[day] = referenced_returns_by_date.get(day, 0) + 1
+        else:
+            missing_return_refs += 1
+        total_sale_lines_by_date[day] = total_sale_lines_by_date.get(day, 0) + 1
+        if has_amount:
+            return_evidence_lines_by_date[day] = return_evidence_lines_by_date.get(day, 0) + 1
 
     def _track_date(d: str) -> None:
         nonlocal min_date, max_date
@@ -577,11 +662,18 @@ def build_standard_package_from_dealer_bundle(
     missing_unit_rows = 0
     missing_price_docs: set[str] = set()
     estimated_cost_lines = 0
+    legacy_zhoupu_costs = 0
+    unverified_zhoupu_costs = 0
     inline_ret_missing_amt = 0
     malformed_numeric_rows: list[str] = []
 
+    zhoupu = source_system == "zhoupu"
+    if zhoupu:
+        extra_raw_docs.append(("zhoupu_sales_evidence", {"version": 1}))
+        explicit_numbers = {r.get("line_no") for r in sales_rows}
+
     for idx, r in enumerate(sales_rows, start=1):
-        if r.get("data_confidence") == "monthly_summary":
+        if not zhoupu and r.get("data_confidence") == "monthly_summary":
             # 兼容旧桥接文件的月初占位日期；只保留原始月份和客户×商品粒度。
             extra_raw_docs.append(("qince_monthly_report", {
                 "月份": (r.get("period") or r.get("order_date") or "")[:7],
@@ -616,6 +708,18 @@ def build_standard_package_from_dealer_bundle(
         _track_date(biz_date)
 
         doc_no = raw_doc or f"{source_system.upper()}-{biz_date}-{idx:06d}"
+        line_no = _clean_code(r.get("line_no"))
+        line_evidence: dict[str, Any] = {}
+        if zhoupu:
+            # 销售和同行退货共用定位号，文件位置仅供本包内关联。
+            line_evidence = {
+                "bundle_row": idx,
+                "line_key_kind": "explicit" if line_no else "file_ordinal",
+            }
+            if not line_no:
+                line_no = f"@{idx}"
+                while line_no in explicit_numbers:
+                    line_no = "@" + line_no
 
         cust_code = _clean_code(r.get("store_id"))
         cust_name = _ensure_customer(
@@ -676,8 +780,20 @@ def build_standard_package_from_dealer_bundle(
 
         # 确定成本单价（严禁缺成本补 0）
         resolved_cost: Decimal | None = None
-        estimated_cost = (r.get("data_confidence") or "").strip() == "current_cost_estimate"
-        if estimated_cost:
+        confidence = (r.get("data_confidence") or "").strip()
+        estimated_cost = confidence == "current_cost_estimate"
+        if zhoupu:
+            resolved_cost, cost_evidence = _zhoupu_sales_cost(r, qty, cost_price, cost_amount)
+            if estimated_cost:
+                estimated_cost_lines += 1
+            elif (
+                cost_evidence == "missing_evidence" and not confidence
+                and r.get("source_table") == "toliman_report_sales_detail"
+            ):
+                legacy_zhoupu_costs += 1
+            elif resolved_cost is None and cost_evidence != "missing_cost" and qty and qty > 0:
+                unverified_zhoupu_costs += 1
+        elif estimated_cost:
             estimated_cost_lines += 1
         elif cost_price is not None and cost_price > 0:
             resolved_cost = cost_price
@@ -712,7 +828,8 @@ def build_standard_package_from_dealer_bundle(
             line_seq_by_return[r_doc] = line_seq_by_return.get(r_doc, 0) + 1
             neg_ret_row: dict[str, Any] = {
                 "doc_no": r_doc,
-                "line_no": str(line_seq_by_return[r_doc]),
+                "line_no": line_no if zhoupu else str(line_seq_by_return[r_doc]),
+                **line_evidence,
                 "sku": sku,
                 "trade_unit": t_unit,
                 "trade_qty": t_qty,
@@ -723,13 +840,10 @@ def build_standard_package_from_dealer_bundle(
             if abs_qty is None and b_qty == "0" and t_qty != "0":
                 neg_ret_row["refund_kind"] = "amount_only"
                 neg_ret_row["received_base_qty"] = "0"
-            return_lines.append(neg_ret_row)
-            total_sale_lines_by_date[biz_date] = total_sale_lines_by_date.get(biz_date, 0) + 1
-            return_evidence_lines_by_date[biz_date] = (
-                return_evidence_lines_by_date.get(biz_date, 0) + 1
+            _record_standalone_return(
+                neg_ret_row, r, biz_date, has_amount=abs_amt is not None or unit_price is not None
             )
-            if resolved_cost is not None:
-                cost_lines_by_date[biz_date] = cost_lines_by_date.get(biz_date, 0) + 1
+            return_lines.append(neg_ret_row)
             continue
 
         # 2b. 正常销售单头 + 明细行
@@ -792,7 +906,7 @@ def build_standard_package_from_dealer_bundle(
                     orders_by_doc[doc_no]["creator_ref"] = order_creator_ref
 
             line_seq_by_order[doc_no] = line_seq_by_order.get(doc_no, 0) + 1
-            current_order_line_no = str(line_seq_by_order[doc_no])
+            current_order_line_no = line_no or str(line_seq_by_order[doc_no])
             line_row: dict[str, Any] = {
                 "doc_no": doc_no,
                 "line_no": current_order_line_no,
@@ -804,6 +918,10 @@ def build_standard_package_from_dealer_bundle(
                 "base_qty": b_qty,
                 "is_free_gift": is_gift,
             }
+            if zhoupu:
+                line_row.update(line_evidence, cost_evidence=cost_evidence)
+            elif not line_no:
+                line_row["line_key_kind"] = "file_ordinal"
             if resolved_cost is not None:
                 line_row["unit_cost"] = _fmt_price(resolved_cost)
             elif estimated_cost:
@@ -842,6 +960,7 @@ def build_standard_package_from_dealer_bundle(
                     "base_qty": b_qty,
                     "order_doc_no": doc_no,
                     "order_line_no": current_order_line_no,
+                    **line_evidence,
                 }
                 if _parse_date(r.get("sign_time")) is not None:
                     sd_qty = _parse_decimal(r.get("sign_diff_quantity"))
@@ -893,7 +1012,8 @@ def build_standard_package_from_dealer_bundle(
             line_seq_by_return[r_doc] = line_seq_by_return.get(r_doc, 0) + 1
             ret_row: dict[str, Any] = {
                 "doc_no": r_doc,
-                "line_no": str(line_seq_by_return[r_doc]),
+                "line_no": line_no if zhoupu else str(line_seq_by_return[r_doc]),
+                **line_evidence,
                 "sku": sku,
                 "trade_unit": rt_unit,
                 "trade_qty": rt_qty,
@@ -907,8 +1027,16 @@ def build_standard_package_from_dealer_bundle(
             if current_order_line_no is not None:
                 ret_row["order_doc_no"] = doc_no
                 ret_row["order_line_no"] = current_order_line_no
+            else:
+                _record_standalone_return(
+                    ret_row, r, biz_date, has_amount=not inline_ret_missing_amount
+                )
             return_lines.append(ret_row)
 
+    if missing_return_refs:
+        disclosures.append(
+            f"{missing_return_refs} 行独立退货未提供原销售单号，保留退货金额，原销售成本待核"
+        )
     if any(kind == "qince_monthly_report" for kind, _ in extra_raw_docs):
         disclosures.append("勤策月报仅保留客户与商品发货汇总，不推算日销售和订单数")
     if malformed_numeric_rows:
@@ -932,6 +1060,16 @@ def build_standard_package_from_dealer_bundle(
     if estimated_cost_lines:
         disclosures.append(
             f"销售中 {estimated_cost_lines} 行成本来自当前进价估算，未作为交易时点已核成本"
+        )
+    if legacy_zhoupu_costs:
+        disclosures.append(
+            f"旧版舟谱快照有 {legacy_zhoupu_costs} 行无法区分记账成本与档案进价，成本待核。"
+            "请用新版抓取器从销售明细重新生成快照"
+        )
+    if unverified_zhoupu_costs:
+        disclosures.append(
+            f"舟谱销售有 {unverified_zhoupu_costs} 行成本缺证、为零或无法逐分核对，"
+            "未计入已核毛利"
         )
     if skipped_bad_sales:
         warnings.append(f"sales.csv 有 {skipped_bad_sales} 行缺合法营业日期，已跳过未计入")
@@ -1240,6 +1378,8 @@ def build_standard_package_from_dealer_bundle(
         }
         for _, item in sorted(bank_receipts_agg.items())
     ]
+    if payments:
+        disclosures.append("本批资金流水没有逐单核销分配，收款已单列，核销金额待核")
     if non_customer_cashflow_count > 0:
         disclosures.append(
             f"资金流水含 {non_customer_cashflow_count} 笔非正向客户收款"
@@ -1384,9 +1524,19 @@ def build_standard_package_from_dealer_bundle(
         )
 
     # 3e. 经营费用支出（fees.csv → std_fee_items；未归属单品者不强行均摊，同键聚合零行序依赖）
-    for r in fee_rows:
+    parsed_fees = [(r, _parse_decimal(r.get("amount"))) for r in fee_rows]
+    if source_system == "zhoupu" and any(amt is None for _, amt in parsed_fees):
+        issue = "舟谱费用金额缺失或格式无效，本批经营费用与费销比待核"
+        disclosures.append(issue)
+        warning = f"fees_fetch_failed: {issue}"
+        warnings.append(warning)
+        extra_raw_docs.append(("fee_import_check", {"warnings": [warning]}))
+        parsed_fees.clear()
+    elif source_system == "zhoupu" and parsed_fees and not loaded_summaries:
+        # 纯 CSV 包补齐费用后，也可解除同期间上批的金额缺失告警。
+        extra_raw_docs.append(("fee_import_check", {"standard_rows": {"fees": len(fee_rows)}}))
+    for r, amt in parsed_fees:
         biz_date = _parse_date(r.get("business_date"))
-        amt = _parse_decimal(r.get("amount"))
         if biz_date is None or amt is None or amt == 0:
             continue
         charge_type = (
@@ -1614,12 +1764,17 @@ def build_standard_package_from_dealer_bundle(
                 ),
             }
         )
+        # 独立退货只可冲回已核实的原销售成本，待入库核对原行后确认覆盖。
+        if not cost_complete and day_cost + referenced_returns_by_date.get(bd, 0) == day_total:
+            coverage[-1]["check_return_cost"] = True
 
-    if not has_cost_data:
+    if referenced_returns_by_date:
+        disclosures.append("独立退货仅按唯一匹配的原销售行冲回成本，原单缺失或关联冲突时成本待核")
+    if not has_cost_data and order_lines:
         disclosures.append(
-            "当前抓取源未提供成本/进价列，毛利与毛利率将严格标为「待核」（绝不按 0 估算）"
+            "本批销售明细缺少可核实的交易成本，无法据此确认毛利与毛利率"
         )
-    elif any_missing_cost_day:
+    elif any_missing_cost_day and any("unit_cost" not in line for line in order_lines):
         disclosures.append("部分营业日存在缺成本销售行，对应期间毛利将按缺口标「待核」（NULL ≠ 0）")
     if any_missing_return_day and orders_by_doc:
         disclosures.append("部分或全部营业日缺少完整售后/退货证据，对应期间销退与净销售将标「待核」")

@@ -851,7 +851,7 @@
     const subEl = $("hd-sub");
     if (subEl) {
       if (state.filters.period_start && state.filters.period_end) {
-        subEl.textContent = `${state.filters.period_start} ~ ${state.filters.period_end}`;
+        subEl.textContent = `${state.filters.period_start} ~ ${API.addDays(state.filters.period_end, -1)}`;
       } else if (state.filters.preset === "30d") {
         subEl.textContent = "近 30 天滚动窗口";
       } else if (state.filters.preset === "7d") {
@@ -879,13 +879,6 @@
     const range = Array.isArray(cov.date_range) && cov.date_range.length === 2 ? cov.date_range : null;
     state.timePreset = preset;
 
-    const addDays = (iso, delta) => {
-      const d = new Date(`${iso}T00:00:00Z`);
-      if (Number.isNaN(d.getTime())) return iso;
-      d.setUTCDate(d.getUTCDate() + delta);
-      return d.toISOString().slice(0, 10);
-    };
-
     if (preset === "default") {
       state.filters.preset = "";
       state.filters.period_start = f.default_period_start || "";
@@ -897,15 +890,15 @@
       state.filters.period_end = "";
       if ($("flt-month")) $("flt-month").value = "30d";
     } else if (preset === "90d") {
-      const endIso = range ? addDays(range[1], 1) : (f.default_period_end || "");
-      const startIso = range ? addDays(range[1], -89) : (f.default_period_start || "");
+      const endIso = range ? API.addDays(range[1], 1) : (f.default_period_end || "");
+      const startIso = range ? API.addDays(range[1], -89) : (f.default_period_start || "");
       state.filters.preset = "";
       state.filters.period_start = startIso;
       state.filters.period_end = endIso;
       if ($("flt-month")) $("flt-month").value = "";
     } else if (preset === "all") {
       const startIso = range ? range[0] : (f.default_period_start || "");
-      const endIso = range ? addDays(range[1], 1) : (f.default_period_end || "");
+      const endIso = range ? API.addDays(range[1], 1) : (f.default_period_end || "");
       state.filters.preset = "";
       state.filters.period_start = startIso;
       state.filters.period_end = endIso;
@@ -1288,6 +1281,11 @@
     }).join("")}</div>`;
   }
 
+  function pendingProfitHint(k) {
+    if (k.cost_coverage_status === "unverified_returns") return "请核对退货金额及覆盖范围";
+    return k.missing_cost_rows > 0 ? "交易成本待核，请核对原单" : "暂无已确认销售明细";
+  }
+
   function buildHealthCards(d) {
     const k = d.kpi || {};
     const lc = d.lifecycle_summary || {};
@@ -1366,19 +1364,19 @@
         name: "毛利与成本",
         badge: gpReady
           ? { text: gpMargin >= 20 ? "毛利良好" : gpMargin >= 12 ? "毛利稳健" : gpMargin >= 0 ? "毛利偏薄" : "毛利倒挂", cls: gpMargin >= 20 ? "p-g" : gpMargin >= 12 ? "p-b" : gpMargin >= 0 ? "p-o" : "p-r" }
-          : { text: covCost > 0 ? "部分覆盖" : "未接进价", cls: "p-n" },
+          : { text: covCost > 0 ? "部分覆盖" : "毛利待核", cls: "p-n" },
         valueText: gpReady
           ? `${gpMargin.toFixed(1)}%`
           : covPct != null && covCost > 0
             ? `${covPct.toFixed(1)}%`
-            : "未接入",
+            : "待核",
         pct: gpReady ? Math.min(100, Math.max(6, (Math.max(0, gpMargin) / 40) * 100)) : covPct != null ? covPct : 0,
         color: gpReady ? marginColor(gpMargin) : covPct != null && covCost > 0 ? scoreColor(covPct) : "#94a3b8",
         rule: gpReady
           ? `成本覆盖 ${covCost}/${totCost} 行 · 毛利一 ${C.fmtWan(k.gross_profit_one_cents)}`
           : covCost > 0
             ? `成本覆盖 ${covCost}/${totCost} 行`
-            : "导入商品进价后解锁",
+            : pendingProfitHint(k),
       });
     }
 
@@ -1594,7 +1592,7 @@
         kpiBox("期间净销售额", "待核", "缺销售商品明细行与退货凭据", "warn", "o", { badgeText: "待核", badgeCls: "p-o" }),
         kpiBox("直营订单单头数", `${k.header_order_count || 0} 单`, d.header_orders_truncated ? `展示前 ${d.header_orders_display_limit || 100} 单 · 客户 ${k.active_store_count || 0} 家` : `覆盖客户 ${k.active_store_count || 0} 家`, "", "b", { badgeText: `${k.active_store_count || 0} 家店`, badgeCls: "p-b" }),
         moneyKpiBox("单头订货总额", k.header_order_amount_cents, [k.missing_header_amount_count ? `另有 ${k.missing_header_amount_count} 单金额待核` : "", k.pending_header_order_count ? `已排除 ${k.pending_header_order_count} 单待审批` : ""].filter(Boolean).join(" · ") || "按已确认直营订单汇总（非净销售）", "", "g", { badgeText: "单头口径", badgeCls: "p-g" }),
-        kpiBox("毛利一", "待核", "缺商品明细与成本列", "", "n", { badgeText: "未接进价", badgeCls: "p-n" }),
+        kpiBox("毛利一", "待核", "缺销售明细与交易成本", "", "n", { badgeText: "缺明细", badgeCls: "p-n" }),
       ];
       return `
         ${missBox("单头订货与执行口径（缺商品明细行）", env.availability)}
@@ -1641,8 +1639,7 @@
     const showDemoFin = canSeeDemoFinance();
     if (showDemoFin && k.gross_profit_one_cents !== undefined) {
       if (k.gross_profit_one_cents == null) {
-        const gpSub = (k.missing_cost_rows || 0) > 0 ? "待补商品进价" : "暂无销售行";
-        kpiCards.push(kpiBox("毛利一", "未接入", gpSub, "", "n", { badgeText: "缺进价", badgeCls: "p-n" }));
+        kpiCards.push(kpiBox("毛利一", "待核", pendingProfitHint(k), "", "n"));
       } else if (k.cost_coverage_status === "partial") {
         kpiCards.push(moneyKpiBox("毛利一（部分）", k.gross_profit_one_cents, `成本覆盖 ${k.covered_cost_rows || 0}/${k.total_cost_rows || 0} 行`, k.gross_profit_one_cents < 0 ? "neg" : "pos", k.gross_profit_one_cents < 0 ? "r" : "g", {
           badgeText: `毛利率 ${fmtPct1(k.gross_margin_one_pct)}`,
@@ -1694,7 +1691,7 @@
       const netV = k.net_sales_cents != null ? Number(k.net_sales_cents) : null;
       const missRows = Number(k.missing_cost_rows || 0);
       if (missRows > 0) {
-        sankeySo = `<b>营收拆解（部分进价待核）</b>：退前毛销 <b>${C.fmtWan(grossV)}</b>${retV > 0 && netV != null ? `（扣减销退 <b>${fmtMoneyText(retV)}</b> 后净销 <b>${C.fmtWan(netV)}</b>）` : ""}；已核部分成本 <b>${C.fmtWan(costV)}</b>，已核部分毛利 <b>${C.fmtWan(gp1V)}</b>，<b>另有 ${missRows} 条销售行缺进价未计入成本与毛利</b>。`;
+        sankeySo = `<b>营收拆解（部分交易成本待核）</b>：退前毛销 <b>${C.fmtWan(grossV)}</b>${retV > 0 && netV != null ? `（扣减销退 <b>${fmtMoneyText(retV)}</b> 后净销 <b>${C.fmtWan(netV)}</b>）` : ""}；已核部分成本 <b>${C.fmtWan(costV)}</b>，已核部分毛利 <b>${C.fmtWan(gp1V)}</b>，<b>另有 ${missRows} 条明细的交易成本待核，未计入成本与毛利</b>。`;
       } else {
         const baseV = retV > 0 && netV != null && netV > 0 ? netV : grossV;
         const baseLbl = retV > 0 && netV != null && netV > 0 ? "净销" : "退前毛销";
@@ -3700,12 +3697,12 @@
     const frozenRows = (d.frozen_snapshots || []).map((f) => `<tr><td>${esc(metricLabel(f.metric_name))}</td><td>${esc(f.period)}</td><td><b>${C.fmtYuan(f.value_cents)}</b></td><td>${esc(String(f.cutoff_at || "").slice(0, 16).replace("T", " "))}</td></tr>`).join("");
     const arRows = (d.ar_customers || []).map((a) => `<tr>${clipCell(a.customer_name)}<td>${esc(a.snapshot_date)}</td><td><b>${C.fmtYuan(a.balance_cents)}</b></td></tr>`).join("");
     const gp1Card = k.gross_profit_one_cents == null
-      ? kpiBox("毛利一", "未接入", "待补商品进价", "", "n", { badgeText: "缺进价", badgeCls: "p-n" })
+      ? kpiBox("毛利一", "待核", pendingProfitHint(k), "", "n")
       : (k.cost_coverage_status === "partial"
         ? moneyKpiBox("毛利一（部分）", k.gross_profit_one_cents, `成本覆盖 ${k.covered_cost_rows || 0}/${k.total_cost_rows || 0} 行`, k.gross_profit_one_cents < 0 ? "neg" : "pos", k.gross_profit_one_cents < 0 ? "r" : "g", { badgeText: `毛利率 ${fmtPct1(k.gross_margin_one_pct)}`, badgeCls: k.gross_profit_one_cents < 0 ? "p-r" : "p-g" })
         : moneyKpiBox("毛利一", k.gross_profit_one_cents, `已核成本销售毛利 · 悬停看精确原值`, k.gross_profit_one_cents < 0 ? "neg" : "pos", k.gross_profit_one_cents < 0 ? "r" : "g", { badgeText: `毛利率 ${fmtPct1(k.gross_margin_one_pct)}`, badgeCls: k.gross_profit_one_cents < 0 ? "p-r" : "p-g" }));
     const gp2Card = k.gross_profit_one_cents == null && b.fee_ledger_ready
-      ? kpiBox("扣费后毛利二", "未接入", "待补商品进价", "", "n", { badgeText: "缺进价", badgeCls: "p-n" })
+      ? kpiBox("扣费后毛利二", "待核", pendingProfitHint(k), "", "n")
       : ((b.fee_ledger_ready && k.gp2_applicable !== false)
         ? moneyKpiBox("扣费后毛利二", k.gross_profit_two_cents, `补偿 ${fmtMoneyText(k.confirmed_comp_cents)} · 垫付 ${fmtMoneyText(k.advanced_cents)}`, k.gross_profit_two_cents < 0 ? "neg" : "pos", k.gross_profit_two_cents < 0 ? "r" : "g", { badgeText: "净额毛利二", badgeCls: k.gross_profit_two_cents < 0 ? "p-r" : "p-g" })
         : kpiBox("扣费后毛利二", b.fee_ledger_ready ? "仅整月可算" : "未接入", b.fee_ledger_ready ? "切回整月全盘查看" : "待补费用与返利台账", "", "n", { badgeText: "口径受限", badgeCls: "p-n" }));
@@ -3714,7 +3711,7 @@
       : "区域 / 线路销售分布";
     const dimMeta = hasDimGp
       ? (d.dimension_margin_mode === "order_route" ? "来自销售单区域" : "")
-      : "未接进价（暂不显示毛利）";
+      : (dimMargins.length ? "分组毛利待核" : "");
     const feeMixList = d.fee_mix || [];
     const feeMixTotal = feeMixList.reduce((acc, x) => acc + Number(x.value || 0), 0);
     const feeColors = ["#4f46e5", "#2563eb", "#0ea5e9", "#16a34a", "#f59e0b", "#8b5cf6", "#ec4899"];

@@ -967,6 +967,29 @@ def _run_fetch_cmd(
             parser.exit(2, f"{exc}\n")
         allow_blocked = bool(getattr(args, "allow_blocked", False))
         allow_confirmed_update = bool(getattr(args, "allow_confirmed_update", False))
+        if args.evidence_out is not None:
+            from shangmao.connectors.zhoupu_evidence import write_zhoupu_evidence
+
+            if (
+                spec.system_id != "zhoupu" or not args.dry_run
+                or allow_blocked or allow_confirmed_update
+            ):
+                parser.exit(2, "--evidence-out 仅用于舟谱 --dry-run，不允许放行阻断或更新旧单。\n")
+            try:
+                summary = write_zhoupu_evidence(
+                    args.bundle_dir, args.evidence_out, spec=spec, tenant_id=args.tenant
+                )
+            except FileExistsError:
+                parser.exit(2, "--evidence-out 目标已存在，请指定新文件。\n")
+            except OSError:
+                parser.exit(2, "--evidence-out 读写失败，请检查目录和权限。\n")
+            except ValueError:
+                parser.exit(2, "--evidence-out 不能写入标准包输入文件，请另选清单路径。\n")
+            if args.json:
+                print(json.dumps(summary, ensure_ascii=False))
+            else:
+                print(summary["message"])
+            return 0 if summary["ok"] else 2
         try:
             if args.dry_run:
                 result = import_existing_bundle(
