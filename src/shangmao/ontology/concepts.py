@@ -23,6 +23,14 @@ from shangmao.db.session import STAFF_ROLES
 from shangmao.ontology.registry import load_core_ontology
 
 
+def period_label(start: str, end: str) -> str:
+    """取数不含止日，面向用户展示实际计入的首日和末日。"""
+    last_day = (date.fromisoformat(end) - timedelta(days=1)).isoformat()
+    if start == last_day:
+        return last_day
+    return f"{start} ~ {last_day}"
+
+
 @dataclass(frozen=True)
 class Disclosure:
     cutoff_at: str

@@ -23,6 +23,7 @@ from shangmao.ontology.concepts import (
     Disclosure,
     _same_session_disclosure,
     distribution_and_active_skus,
+    period_label,
     reorder_cycle_alerts,
     stock_health_alerts,
     store_lifecycle,
@@ -183,7 +184,8 @@ def net_sales_by_dimension(
         session,
         tenant_id,
         caliber_note=(
-            f"净销售额按维度[{dim_key}]分组（{caliber_mode}；期间 {period_start} ~ {period_end}）"
+            f"净销售额按维度[{dim_key}]分组（{caliber_mode}；"
+            f"期间 {period_label(period_start, period_end)}）"
         ),
         dim_key=dim_key,
         unbound_rows=unbound_rows,

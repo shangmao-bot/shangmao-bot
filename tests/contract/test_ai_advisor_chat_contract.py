@@ -191,6 +191,18 @@ def test_advisor_chat_demo_mode_all_intents_and_role_focus(
         assert ov_ans["engine_mode"] == "deterministic"
         assert any(m["sub"] == expected_net_str for m in ov_ans["metrics"])
 
+        # 启用路线维度时，底部说明由本体原语提供。展示期末应与答复一致。
+        for days, first in ((7, "2026-09-24"), (30, "2026-09-01")):
+            answer = client.post(
+                "/api/workbench/advisor/chat?demo=1",
+                headers=csrf,
+                json={"message": f"近{days}天的净销售额是多少？", "advisor_channel": "local"},
+            ).json()
+            assert answer["query_scope"]["period_end"] == "2026-10-01"
+            assert f"{first} ~ 2026-09-30" in answer["reply"]
+            assert f"{first} ~ 2026-09-30" in answer["disclosure"]
+            assert "2026-10-01" not in answer["disclosure"]
+
         # 4. 全部核心业务意图均返回结构化非空响应
         for msg, exp_intent in (
             ("目前有哪些高危预警？", "alerts"),

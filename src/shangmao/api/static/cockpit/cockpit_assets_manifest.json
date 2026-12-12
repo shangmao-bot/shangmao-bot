@@ -1,5 +1,5 @@
 {
-  "build_hash": "adb48f869d440ecd",
+  "build_hash": "6864dbcb31c314cf",
   "files": {
     "admin_users.js": "6d0b0d039ffdefd9",
     "ai_advisor.css": "86c07e6cae70ce4e",
@@ -27,5 +27,5 @@
     "widgets.js": "99c9eaa66fdbb4a7"
   },
   "schema_version": "1",
-  "version": "1.7.6"
+  "version": "1.7.7"
 }

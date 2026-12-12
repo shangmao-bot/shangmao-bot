@@ -26,6 +26,7 @@ from shangmao.api.cockpit_schemas import (
 from shangmao.money import round_cents_decimal as round_cents_decimal
 from shangmao.ontology.concepts import (
     Disclosure,
+    period_label,
 )
 from shangmao.ontology.primitives import customer_dim_join_sql
 from shangmao.reconcile.cost_evidence import COSTED_SALES_LINES_SQL
@@ -150,11 +151,7 @@ class CockpitFilters:
 
     @property
     def period_label(self) -> str:
-        """取数不含止日，面向用户展示实际计入的首日和末日。"""
-        last_day = (date.fromisoformat(self.period_end) - timedelta(days=1)).isoformat()
-        if self.period_start == last_day:
-            return last_day
-        return f"{self.period_start} ~ {last_day}"
+        return period_label(self.period_start, self.period_end)
 
 
 def safe_ratio_pct(numerator: int | Decimal, denominator: int | Decimal) -> float | None:

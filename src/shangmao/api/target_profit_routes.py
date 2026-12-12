@@ -172,7 +172,7 @@ def register_target_profit_routes(
                 viewer.tenant_id,
                 caliber_note=(
                     f"目标与毛利核算（归属月 {period.anchor_period}，"
-                    f"统计区间 {period.period_start}~{period.period_end}；"
+                    f"统计区间 {eff_filters.period_label}；"
                     "毛利一与 /v2 毛利瀑布同源，厂投遵循防双计与垫付优先扣减规则"
                     + (
                         "；本视角按品牌与账期汇总，已忽略全局仓库/品类/SKU/维度筛选"

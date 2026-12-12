@@ -18,7 +18,7 @@ from typing import Any, Literal
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from shangmao.ontology.concepts import Disclosure, _same_session_disclosure
+from shangmao.ontology.concepts import Disclosure, _same_session_disclosure, period_label
 from shangmao.ontology.registry import load_core_ontology
 from shangmao.reconcile.cost_evidence import COSTED_SALES_LINES_SQL
 from shangmao.reconcile.metrics import return_coverage_for_period
@@ -1071,7 +1071,7 @@ def run_primitive(
         tenant_id,
         caliber_note=(
             f"原语 {spec.title}（单事实域 {spec.fact_domain}；{caliber_mode}"
-            + (f"；期间 {ps}~{pe}" if ps and pe else "")
+            + (f"；期间 {period_label(ps, pe)}" if ps and pe else "")
             + "）"
         ),
         dim_key=group_by_dim,

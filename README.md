@@ -45,7 +45,7 @@ SMB_DEMO_MODE=1 SMB_LINK_SECRET=demo-local-only-secret-0123456789 uv run smb ser
 
 ---
 
-## 核心能力全景（v1.7.6）
+## 核心能力全景（v1.7.7）
 
 > 旧版升级前请停止服务并验证数据库备份。从 v1.7.5 升级没有新增迁移。舟谱旧账缺少原交易成本时，毛利将显示待核。请查看[历史账升级步骤](START_HERE.md#舟谱历史账升级)和[更新日志](CHANGELOG.md)。离线 HTML 只回放预设数据，实际查账请使用本机安装版。
 
