@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -159,6 +160,8 @@ def _assert_line_qty_invariants(table_name: str, row: Mapping[str, Any]) -> None
     if tq != 0 and bq == 0:
         tu = str(row.get("trade_unit") or "").strip()
         is_amt_only_unit = tu == "项" or tu.startswith(("整行(", "结算("))
+        if table_name == "purchase_order_lines":
+            raise ImportRejected(f"采购单据 {row.get('doc_no')} 缺少有效采购数量（base_qty=0）")
         if table_name == "return_lines" and (
             str(row.get("refund_kind") or "") == "amount_only" or is_amt_only_unit
         ):
@@ -818,12 +821,77 @@ def import_package(
     整个新批次写入包在 Savepoint（session.begin_nested()）中，失败时零半批残留；
     全部入库行数由 PostgreSQL 实测 COUNT(*) 得出，严禁 raw - pending 倒推。
     """
-    validate_package(pkg)
+    precheck_package(pkg)
 
+    batch_hash = pkg.batch_hash
     existing = session.execute(
         text("SELECT batch_id FROM sync_batches WHERE tenant_id = :t AND batch_hash = :h"),
-        {"t": pkg.tenant_id, "h": pkg.batch_hash},
+        {"t": pkg.tenant_id, "h": batch_hash},
     ).scalar()
+
+    # 仅有明确来源单号的作废记录可冲销；恢复须显式允许改写，防止重放旧文件复活订单。
+    transitions: list[tuple[str, str, str, str, str]] = []
+    for table, status_key, evidence in (
+        ("sales_orders", "order_status", "sales_cancelled"),
+        ("purchase_orders", "po_status", "purchase_cancelled"),
+    ):
+        cancelled = {str(d["doc_no"]): d for k, d in pkg.extra_raw_docs if k == evidence}
+        incoming = {str(r["doc_no"]): r for r in pkg.tables.get(table, [])}
+        if cancelled.keys() & incoming.keys():
+            raise ImportRejected(f"{table} 同一批次存在作废与确认冲突，需先核对来源")
+        restored = {
+            dn: row for dn, row in incoming.items()
+            if allow_confirmed_update and (row.get(status_key) or "confirmed") == "confirmed"
+        }
+        # 先到的作废凭证虽未命中正式单，仍约束后到的原单。整批按来源查一次。
+        if incoming:
+            prior = session.execute(
+                text(
+                    "SELECT DISTINCT d.payload->>'doc_no', d.payload->>'business_date'"
+                    " FROM raw_documents d WHERE d.tenant_id = :t AND d.doc_type = :kind"
+                    " AND d.payload->>'source_system' = :src"
+                    " AND d.payload->>'doc_no' = ANY(:docs)"
+                    f" AND NOT EXISTS (SELECT 1 FROM std_{table} o"
+                    " WHERE o.tenant_id = :t AND o.source_system = :src"
+                    " AND o.doc_no = d.payload->>'doc_no')"
+                ),
+                {"t": pkg.tenant_id, "kind": evidence,
+                 "src": pkg.source_system, "docs": list(incoming)},
+            )
+            for dn, bd in prior:
+                if dn not in restored:
+                    raise ImportRejected(f"单据 {dn} 已先收到作废记录，需核对并授权恢复")
+                if _to_date_str(restored[dn]["business_date"]) != bd:
+                    raise ImportRejected(f"单据 {dn} 作废或恢复日期与原单不符，需核对")
+                _assert_period_not_frozen(session, pkg.tenant_id, bd[:7], dn)
+                transitions.append((table, status_key, dn, "cancelled", "confirmed"))
+        if not cancelled and not restored:
+            continue
+        changes = session.execute(
+            text(
+                f"SELECT doc_no, business_date, {status_key} FROM std_{table}"
+                " WHERE tenant_id = :t AND source_system = :src"
+                f" AND ((doc_no = ANY(:cancel) AND {status_key} <> 'cancelled')"
+                f"   OR (doc_no = ANY(:restore) AND {status_key} = 'cancelled'))"
+            ),
+            {"t": pkg.tenant_id, "src": pkg.source_system,
+             "cancel": list(cancelled), "restore": list(restored)},
+        ).all()
+        for dn, bd, old in changes:
+            record = cancelled.get(dn) or restored[dn]
+            if _to_date_str(record["business_date"]) != str(bd):
+                raise ImportRejected(f"单据 {dn} 作废或恢复日期与原单不符，需核对")
+            _assert_period_not_frozen(session, pkg.tenant_id, str(bd)[:7], dn)
+            new = "cancelled" if dn in cancelled else "confirmed"
+            transitions.append((table, status_key, dn, old, new))
+    if transitions and existing is not None:
+        # A→作废→A：相同文件包含新的状态变更，按前一批次记录更正，状态不变仍走幂等。
+        last = session.scalar(
+            text("SELECT MAX(batch_id) FROM sync_batches WHERE tenant_id = :t"),
+            {"t": pkg.tenant_id},
+        )
+        batch_hash = hashlib.sha256(f"{batch_hash}:correction:{last}".encode()).hexdigest()
+        existing = None
     if existing is not None:
         existing_bid = int(existing)
         pending_by_table, pending_reasons = measure_batch_pending_quarantine(
@@ -846,8 +914,6 @@ def import_package(
             pending_quarantined_rows_per_table=pending_by_table,
         )
 
-    precheck_package(pkg)
-
     with session.begin_nested():
         created = session.execute(
             text(
@@ -858,7 +924,7 @@ def import_package(
                 "t": pkg.tenant_id,
                 "c": pkg.data_cutoff_at,
                 "e": pkg.exporter_name,
-                "h": pkg.batch_hash,
+                "h": batch_hash,
             },
         ).scalar()
         if created is None:
@@ -866,6 +932,20 @@ def import_package(
         batch_id = int(created)
 
         summary = ImportSummary(batch_id=batch_id)
+        for table, status_key, dn, old, new in transitions:
+            corrected = ", corrected_at = now()" if table == "sales_orders" else ""
+            session.execute(
+                text(
+                    f"UPDATE std_{table} SET {status_key} = :new{corrected}"
+                    " WHERE tenant_id = :t AND source_system = :src AND doc_no = :dn"
+                ),
+                {"t": pkg.tenant_id, "src": pkg.source_system, "dn": dn, "new": new},
+            )
+            _raw_insert(session, pkg.tenant_id, batch_id, "order_state_change", {
+                "table": table, "source_system": pkg.source_system,
+                "doc_no": dn, "before": old, "after": new,
+            })
+            summary.backfill_diffs.append(f"std_{table}/{dn} 状态更正: {old} → {new}")
         has_prior_raw = session.execute(
             text("SELECT 1 FROM raw_documents WHERE tenant_id = :t LIMIT 1"),
             {"t": pkg.tenant_id},
@@ -1326,6 +1406,7 @@ def _pack_subcent_price(
     raw_price: Any,
     *,
     field_name: str = "trade_unit_price",
+    settle_line: bool = False,
 ) -> tuple[str, Decimal, int]:
     """厘级单价守恒打包：当 qty × round_cents(price) != round_cents(qty × price) 时，
     按结算总金额折为单笔数量 ±1 与精确分额，保持 base_qty 不失真（ING-12）。"""
@@ -1339,7 +1420,9 @@ def _pack_subcent_price(
     naive_cents = int(
         (trade_qty * Decimal(rounded_unit_cents)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
     )
-    if exact_cents != naive_cents:
+    if exact_cents != naive_cents or (
+        settle_line and trade_qty * rounded_unit_cents != exact_cents
+    ):
         eff_unit = trade_unit if trade_unit.startswith("结算(") else f"结算({trade_unit})"
         eff_qty = Decimal("1") if trade_qty > Decimal(0) else Decimal("-1")
         eff_tp = exact_cents if trade_qty > Decimal(0) else -exact_cents
@@ -1367,7 +1450,8 @@ def _sales_order_line_params(
     )
     raw_tq = parse_qty(r["trade_qty"], "trade_qty")
     eff_tu, eff_tq, eff_tp = _pack_subcent_price(
-        str(r["trade_unit"]), raw_tq, r["trade_unit_price"]
+        str(r["trade_unit"]), raw_tq, r["trade_unit_price"],
+        settle_line=r.get("settlement_grain") == "line",
     )
     return {
         "t": tenant,
@@ -1425,6 +1509,7 @@ def _upsert_return_header(
     batch_id: int,
     r: dict[str, Any],
     customer_id: int,
+    lines: Sequence[dict[str, Any]] = (),
 ) -> tuple[int, bool]:
     hdr_amt = (
         parse_cents(r["header_return_amount"], "header_return_amount")
@@ -1465,7 +1550,8 @@ def _upsert_return_header(
         return int(rid), False
     existing_row = session.execute(
         text(
-            "SELECT return_id, header_return_amount_cents, return_status, business_date"
+            "SELECT return_id, header_return_amount_cents, return_status, business_date,"
+            "       source_system, customer_id"
             " FROM std_returns WHERE tenant_id = :t AND doc_no = :d"
         ),
         {"t": tenant, "d": r["doc_no"]},
@@ -1475,7 +1561,64 @@ def _upsert_return_header(
     existing_rid = int(existing_row[0])
     upgraded_return = str(existing_row[2]) == "pending" and ret_status == "confirmed"
     if upgraded_return:
-        _assert_period_not_frozen(session, tenant, str(existing_row[3])[:7], str(r["doc_no"]))
+        dn = str(r["doc_no"])
+        _assert_period_not_frozen(session, tenant, str(existing_row[3])[:7], dn)
+        if (str(existing_row[3]), existing_row[4], existing_row[5]) != (
+            bd_str, source_system, customer_id
+        ):
+            raise ImportRejected(f"退货单 {dn} 的来源、日期或客户不一致，保留待核")
+        old_lines = session.execute(
+            text(
+                "SELECT l.line_id, l.source_line_no, p.sku, l.base_unit, l.base_qty,"
+                "       o.doc_no, sol.source_line_no, l.line_key_kind"
+                " FROM std_return_lines l JOIN std_products p USING (product_id)"
+                " LEFT JOIN std_sales_orders o ON o.order_id = l.source_order_id"
+                " LEFT JOIN std_sales_order_lines sol ON sol.line_id = l.source_line_id"
+                " WHERE l.tenant_id = :t AND l.return_id = :rid"
+            ),
+            {"t": tenant, "rid": existing_rid},
+        ).all()
+        if old_lines:
+            incoming = {str(line.get("line_no") or ""): line for line in lines}
+            if len(old_lines) != len(incoming):
+                raise ImportRejected(f"退货单 {dn} 补录明细不全，保留待核")
+            updates = []
+            total = Decimal(0)
+            for lid, lno, sku, bu, bq, od, ol, kind in old_lines:
+                line = incoming.pop(str(lno or ""), None)
+                if (
+                    not line or not lno or kind == "file_ordinal"
+                    or (line["sku"], line["base_unit"], parse_qty(line["base_qty"], "base_qty"))
+                    != (sku, bu, bq)
+                    or (od and od != line.get("order_doc_no"))
+                    or (ol and str(ol) != str(line.get("order_line_no")))
+                ):
+                    raise ImportRejected(f"退货单 {dn} 原行无法唯一匹配，保留待核")
+                tu, tq, tp = _pack_subcent_price(
+                    line["trade_unit"], parse_qty(line["trade_qty"], "trade_qty"),
+                    line["trade_unit_price"],
+                    settle_line=line.get("settlement_grain") == "line",
+                )
+                total += tq * tp
+                updates.append({"lid": lid, "tu": tu, "tq": tq, "tp": tp})
+            settled = total.quantize(Decimal(1), rounding=ROUND_HALF_UP)
+            if hdr_amt is not None and settled != hdr_amt:
+                raise ImportRejected(
+                    f"退货单 {dn} 单头与明细金额相差 {abs(hdr_amt - settled)} 分，保留待核"
+                )
+            session.execute(
+                text(
+                    "UPDATE std_return_lines SET trade_unit = :tu, trade_qty = :tq,"
+                    " trade_unit_price_cents = :tp WHERE line_id = :lid"
+                ),
+                updates,
+            )
+            _raw_insert(session, tenant, batch_id, "return_price_correction", {
+                "doc_no": dn, "return_id": existing_rid, "line_count": len(updates),
+                "amount_cents": str(total),
+            })
+        elif not lines and hdr_amt is None:
+            raise ImportRejected(f"退货单 {dn} 无金额也无明细，保留待核")
     if (existing_row[1] is None and hdr_amt is not None) or upgraded_return:
         session.execute(
             text(
@@ -1552,7 +1695,8 @@ def _insert_return_line(
     )
     raw_rtq = parse_qty(r["trade_qty"], "trade_qty")
     eff_rtu, eff_rtq, eff_rtp = _pack_subcent_price(
-        str(r["trade_unit"]), raw_rtq, r["trade_unit_price"]
+        str(r["trade_unit"]), raw_rtq, r["trade_unit_price"],
+        settle_line=r.get("settlement_grain") == "line",
     )
     session.execute(
         text(
@@ -2096,6 +2240,32 @@ def _map_to_std(
         order_ids[dn] = oid
         order_dates[dn] = _to_date_str(r["business_date"], "sales_orders.business_date")
 
+    # 同批原单可能晚于红冲单出现，待单头齐全后只按明确引用绑定。
+    for r in pkg.tables.get("sales_orders", []):
+        original = str(r.get("original_doc_no") or "").strip()
+        dn = str(r["doc_no"])
+        if not original or dn in quarantined_orders:
+            continue
+        if not _parse_bool(r.get("is_reversal"), "sales_orders.is_reversal", default=False):
+            raise ImportRejected(f"销售单 {dn} 非红冲单，不得指定红冲原单号")
+        _assert_period_not_frozen(session, t, order_dates[dn][:7], dn)
+        linked = session.scalar(
+            text("""
+                UPDATE std_sales_orders rev SET original_doc_id = orig.order_id
+                FROM std_sales_orders orig
+                WHERE rev.tenant_id = :t AND rev.order_id = :oid AND rev.source_system = :src
+                  AND rev.is_reversal AND orig.tenant_id = :t AND orig.source_system = :src
+                  AND orig.doc_no = :original AND NOT orig.is_reversal
+                  AND orig.billing_customer_id = rev.billing_customer_id
+                  AND orig.delivery_store_id IS NOT DISTINCT FROM rev.delivery_store_id
+                  AND (rev.original_doc_id IS NULL OR rev.original_doc_id = orig.order_id)
+                RETURNING rev.order_id
+            """),
+            {"t": t, "oid": order_ids[dn], "src": src, "original": original},
+        )
+        if linked is None:
+            raise ImportRejected(f"销售红冲单 {dn} 原单 {original} 不存在或关联不符")
+
     pending_sol_batch: list[dict[str, Any]] = []
     existing_sol_cache: dict[int, Sequence[Any]] = {}
     consumed_sol_ids: set[int] = set()
@@ -2392,9 +2562,9 @@ def _map_to_std(
     return_ids: dict[str, int] = {}
     return_dates: dict[str, str] = {}
     repaired_returns: dict[str, dict[str, Any]] = {}
-    incoming_return_line_docs = {
-        str(x.get("doc_no", "")) for x in pkg.tables.get("return_lines", [])
-    }
+    incoming_return_lines: dict[str, list[dict[str, Any]]] = {}
+    for ret_line in pkg.tables.get("return_lines", []):
+        incoming_return_lines.setdefault(str(ret_line["doc_no"]), []).append(ret_line)
     for idx, r in enumerate(pkg.tables.get("returns", [])):
         dn = str(r["doc_no"])
         if quarantine_unresolved:
@@ -2420,7 +2590,9 @@ def _map_to_std(
             cid = _customer_id(session, t, r["customer_name"], cust_cache)
         if cid is None:
             raise ImportRejected(f"退货单 {dn} 缺少有效客户 ID")
-        rid, skipped = _upsert_return_header(session, t, src, batch_id, r, cid)
+        rid, skipped = _upsert_return_header(
+            session, t, src, batch_id, r, cid, incoming_return_lines.get(dn, [])
+        )
         if skipped:
             _record_skip("returns")
             prior_bid = _check_existing_empty_header(
@@ -2430,7 +2602,7 @@ def _map_to_std(
                 id_col="return_id",
                 line_table="std_return_lines",
                 doc_id=rid,
-                has_incoming_lines=(dn in incoming_return_line_docs),
+                has_incoming_lines=(dn in incoming_return_lines),
             )
             if prior_bid is not None:
                 repaired_returns[dn] = {"header_id": rid, "prior_batch_id": prior_bid, "lines": []}
@@ -2769,6 +2941,13 @@ def _map_to_std(
             wh_cache[name] = int(wid)
         return wh_cache[name]
 
+    # 同日同量重抓若缺效期，保留原凭据。结存或可用量一旦变化，不沿用旧批次数量。
+    keep_expiry = (
+        "EXCLUDED.expiry_date IS NULL"
+        " AND (EXCLUDED.expiry_lots IS NULL OR EXCLUDED.expiry_lots = '[]'::jsonb)"
+        " AND (old.on_hand, old.allocated, old.available) IS NOT DISTINCT FROM"
+        " (EXCLUDED.on_hand, EXCLUDED.allocated, EXCLUDED.available)"
+    )
     for r in pkg.tables.get("inventory_snapshots", []):
         pid = _product_id(session, t, r["sku"], prod_cache)
         if pid is None:
@@ -2779,15 +2958,17 @@ def _map_to_std(
         )
         was_inserted = session.execute(
             text(
-                "INSERT INTO std_inventory_snapshots"
+                "INSERT INTO std_inventory_snapshots AS old"
                 " (tenant_id, snapshot_date, warehouse_id, product_id,"
-                "  on_hand, allocated, available, expiry_date)"
-                " VALUES (:t, :sd, :w, :p, :oh, :al, :av, :exp)"
+                "  on_hand, allocated, available, expiry_date, expiry_lots)"
+                " VALUES (:t, :sd, :w, :p, :oh, :al, :av, :exp, CAST(:lots AS jsonb))"
                 " ON CONFLICT (tenant_id, snapshot_date, warehouse_id, product_id)"
                 " DO UPDATE SET on_hand = EXCLUDED.on_hand, allocated = EXCLUDED.allocated,"
                 "               available = EXCLUDED.available,"
-                "               expiry_date = COALESCE("
-                "                   EXCLUDED.expiry_date, std_inventory_snapshots.expiry_date)"
+                f" expiry_date = CASE WHEN {keep_expiry} THEN old.expiry_date"
+                "                    ELSE EXCLUDED.expiry_date END,"
+                f" expiry_lots = CASE WHEN {keep_expiry} THEN old.expiry_lots"
+                "                    ELSE EXCLUDED.expiry_lots END"
                 " RETURNING (xmax = 0) AS inserted"
             ),
             {
@@ -2800,6 +2981,9 @@ def _map_to_std(
                 if r.get("allocated") not in (None, "")
                 else Decimal(0),
                 "av": av_val,
+                "lots": (
+                    json.dumps(r["expiry_lots"]) if r.get("expiry_lots") is not None else None
+                ),
                 "exp": _to_optional_date_str(
                     r.get("expiry_date"), "inventory_snapshots.expiry_date"
                 ),

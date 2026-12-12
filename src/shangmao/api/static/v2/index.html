@@ -128,8 +128,22 @@
           <label>活动期（YYYY-MM） <input id="roi-camp" type="month"></label>
           <label>基期（YYYY-MM） <input id="roi-base" type="month"></label>
           <label>T+N 天数 <input id="roi-tn" type="number" min="1" step="1" value="3"></label>
+          <label>商品 ID（多个用逗号分隔）<input id="roi-products" type="text" placeholder="如 12,35"></label>
+          <label>客户 ID（多个用逗号分隔）<input id="roi-customers" type="text" placeholder="如 102"></label>
           <button id="btn-roi" class="btn-primary" type="button">评估 ROI</button>
         </div>
+        <p class="v2-note">请选择活动实际涉及的商品或客户。两项都填时取交集，都留空时仅展示全公司同期变化。</p>
+        <details id="roi-claim">
+          <summary>为上方活动新增自担垫付</summary>
+          <form class="v2-form" id="roi-claim-form">
+            <label>往来方<input id="roi-vendor" type="text" required maxlength="120"></label>
+            <label>费用项目<input id="roi-item" type="text" required maxlength="160"></label>
+            <label>实际垫付（元）<input id="roi-advance" type="number" required min="0.01" step="0.01"></label>
+            <button class="btn-primary" type="submit">登记垫付并绑定活动</button>
+          </form>
+          <p class="v2-note">使用上方活动 ID 和活动期登记，不覆盖已有同名费用。共同费用请单列。</p>
+          <div id="roi-claim-status" role="status"></div>
+        </details>
         <div id="roi-body"></div>
       </div>
 

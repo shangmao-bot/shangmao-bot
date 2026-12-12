@@ -572,7 +572,7 @@ def _filtered_sales_base_sql(
     dim_join_r, dim_where_r = _dim_filter_join_and_where(
         filters, "r.customer_id", "r.business_date"
     )
-    eff_o_cost = "NULLIF(COALESCE(NULLIF(l.unit_cost_cents, 0), NULLIF(p.unit_cost_cents, 0)), 0)"
+    eff_o_cost = "NULLIF(l.unit_cost_cents, 0)"
     cost_expr_o = (
         f"(CASE WHEN {eff_o_cost} > 0"
         f" THEN (CASE WHEN o.is_reversal THEN -1 ELSE 1 END) * l.base_qty * {eff_o_cost}"
@@ -580,9 +580,10 @@ def _filtered_sales_base_sql(
         if include_cost
         else "CAST(NULL AS numeric)"
     )
-    eff_r_cost = "NULLIF(COALESCE(NULLIF(sol.unit_cost_cents, 0), NULLIF(p.unit_cost_cents, 0)), 0)"
+    eff_r_cost = "NULLIF(sol.unit_cost_cents, 0)"
     cost_expr_r = (
-        f"(CASE WHEN {eff_r_cost} > 0"
+        "(CASE WHEN l.base_qty = 0 AND l.trade_qty = 0 THEN 0"
+        f" WHEN {eff_r_cost} > 0"
         f" THEN (CASE WHEN r.is_reversal THEN 1 ELSE -1 END) * l.base_qty * {eff_r_cost}"
         " ELSE NULL END)"
         if include_cost
@@ -659,7 +660,7 @@ def _filtered_sales_base_sql(
         {dim_join_o}
         WHERE o.tenant_id = :t
           AND o.business_date >= :ps AND o.business_date < :pe
-          AND o.order_status <> 'pending_confirmation'
+          AND o.order_status IN ('confirmed', 'header_only')
           AND l.is_free_gift
           AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
           AND (CAST(:cat AS text) IS NULL OR p.base_category = CAST(:cat AS text))
@@ -723,7 +724,7 @@ def _filtered_sales_base_sql(
         {dim_join_o}
         WHERE o.tenant_id = :t
           AND o.business_date >= :ps AND o.business_date < :pe
-          AND o.order_status <> 'pending_confirmation'
+          AND o.order_status IN ('confirmed', 'header_only')
           AND NOT l.is_free_gift
           AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
           AND (CAST(:cat AS text) IS NULL OR p.base_category = CAST(:cat AS text))
@@ -913,6 +914,48 @@ def _unallocated_header_return_scope(
     return bool(rows), dates_s, weeks_s
 
 
+def _pending_order_totals(
+    session: Session, viewer: ViewerContext, filters: CockpitFilters
+) -> tuple[int, int | None]:
+    store = "COALESCE(o.delivery_store_id, o.billing_customer_id)"
+    dim_join, dim_where = _dim_filter_join_and_where(filters, store, "o.business_date")
+    row = session.execute(
+        text(
+            f"""
+            WITH pending AS (
+                SELECT o.order_id,
+                    (CASE WHEN o.is_reversal THEN -1 ELSE 1 END) *
+                    CASE WHEN BOOL_OR(l.trade_unit_price_cents = 0) THEN NULL
+                         ELSE COALESCE(SUM(l.trade_qty * l.trade_unit_price_cents),
+                                       o.header_order_amount_cents) END AS amt
+                FROM std_sales_orders o
+                LEFT JOIN std_sales_order_lines l
+                  ON l.order_id = o.order_id AND NOT l.is_free_gift
+                LEFT JOIN std_products p ON p.product_id = l.product_id
+                {dim_join}
+                WHERE o.tenant_id = :t AND o.order_status = 'pending_confirmation'
+                  AND o.business_date >= :ps AND o.business_date < :pe
+                  AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
+                  AND (CAST(:cat AS text) IS NULL OR p.base_category = CAST(:cat AS text))
+                  {dim_where}
+                  {_sales_cust_scope_sql(viewer, store)}
+                GROUP BY o.order_id
+            )
+            SELECT COUNT(*) AS cnt, COUNT(amt) AS priced, SUM(amt) AS total FROM pending
+            """
+        ),
+        {
+            "t": viewer.tenant_id, "ps": filters.period_start, "pe": filters.period_end,
+            "sku": filters.sku, "cat": filters.category, "as_of": filters.as_of_date,
+            "dk": filters.dim_key, "dnode": filters.dim_node,
+        },
+    ).mappings().one()
+    count = int(row["cnt"])
+    if row["priced"] != count:
+        return count, None
+    return count, round_cents_decimal(Decimal(str(row["total"] or 0)))
+
+
 def _compute_period_summary(
     session: Session, viewer: ViewerContext, filters: CockpitFilters
 ) -> dict[str, Any]:
@@ -957,24 +1000,7 @@ def _compute_period_summary(
     else:
         net_sales = round_cents_decimal(Decimal(str(row["net_dec"] or 0)))
 
-    pend_row = session.execute(
-        text(
-            "SELECT COUNT(*) AS cnt,"
-            "       COALESCE(SUM(COALESCE(("
-            "           SELECT SUM(l.trade_qty * l.trade_unit_price_cents)"
-            "           FROM std_sales_order_lines l"
-            "           WHERE l.order_id = o.order_id AND NOT l.is_free_gift"
-            "       ), o.header_order_amount_cents, 0)), 0) AS amt_dec"
-            " FROM std_sales_orders o"
-            " WHERE o.tenant_id = :t"
-            "   AND o.order_status = 'pending_confirmation'"
-            "   AND o.business_date >= :ps AND o.business_date < :pe"
-            + _sales_cust_scope_sql(
-                viewer, "COALESCE(o.delivery_store_id, o.billing_customer_id)"
-            )
-        ),
-        {"t": viewer.tenant_id, "ps": filters.period_start, "pe": filters.period_end},
-    ).mappings().one()
+    pending_count, pending_amount = _pending_order_totals(session, viewer, filters)
 
     ret_ok = bool(ret_cov["complete"]) and not has_unalloc_hdr
     ret_cov_status = (
@@ -997,17 +1023,18 @@ def _compute_period_summary(
     ret_rate_out: float | None = safe_ratio_pct(returns, gross_sales) if ret_ok else None
 
     summary: dict[str, Any] = {
-        "gross_sales_cents": gross_sales,
+        # 待审单已到时显示已入账毛销，与待审金额分列。无销售记录时不能从退货推断零销售。
+        "gross_sales_cents": (
+            None if ret_cov.get("sales_missing") and not pending_count else gross_sales
+        ),
         "returns_cents": returns_out,
         "net_sales_cents": net_sales_out,
         "return_rate_pct": ret_rate_out,
         "return_coverage_status": ret_cov_status,
         "return_coverage_missing_dates": ret_missing_dates,
         "return_coverage_note": ret_cov_note,
-        "pending_confirmation_order_count": int(pend_row["cnt"] or 0),
-        "pending_confirmation_amount_cents": round_cents_decimal(
-            Decimal(str(pend_row["amt_dec"] or 0))
-        ),
+        "pending_confirmation_order_count": pending_count,
+        "pending_confirmation_amount_cents": pending_amount,
         "valid_order_count": int(row["valid_order_count"] or 0),
         "active_store_count": int(row["active_store_count"] or 0),
         "active_sku_count": int(row["active_sku_count"] or 0),

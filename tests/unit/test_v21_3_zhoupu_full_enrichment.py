@@ -213,6 +213,7 @@ def test_zhoupu_full_enrichment_sales_cost_stock_expiry_ar_po_and_delivery_heade
     # 应收款汇总表准确入湖
     ar_by_cust = {a["customer_name"]: a["balance"] for a in t["ar_snapshots"]}
     assert ar_by_cust == {"合成门店甲": "1280.50", "合成门店乙": "-100.00"}
+    assert {a["snapshot_date"] for a in t["ar_snapshots"]} == {"2026-12-01"}
 
     # 采购订货明细跳过已取消单据，正常单据精准解析 50袋 & 统一解析为 SKU-B
     assert len(t["purchase_orders"]) == 1

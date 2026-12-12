@@ -44,7 +44,7 @@ from shangmao.connectors.adapters.dealer_bundle import (
 )
 from shangmao.connectors.adapters.lakala import load_lakala_package
 from shangmao.connectors.manifest import ConnectorManifest, load_manifest
-from shangmao.ingest.tabular_importer import ImportSummary, import_package
+from shangmao.ingest.tabular_importer import ImportSummary, import_package, precheck_package
 
 AuthKind = Literal["jwt_browser", "direct_password", "session_capture", "local_package"]
 MaturityLevel = Literal["verified_ready", "session_capture", "experimental"]
@@ -1722,14 +1722,23 @@ def import_existing_bundle(
     """将已有标准三表目录直接无损转译并导入本地 PostgreSQL 数据库。"""
     spec = resolve_fetcher_spec(system)
     safe_tenant = validate_tenant_id(tenant_id)
+    # 旧版未写盘点日的库存文件重放时沿用文件采集时间，不补写为本次导入日。
+    snapshot_file = bundle_dir / "inventory.csv"
+    if not snapshot_file.is_file():
+        snapshot_file = bundle_dir / "receivables.csv"
+    fallback = (
+        datetime.fromtimestamp(snapshot_file.stat().st_mtime, timezone(timedelta(hours=8))).date()
+        if snapshot_file.is_file() else date.today()
+    )
     converted = _convert_bundle_for_spec(
         bundle_dir,
         spec=spec,
         tenant_id=safe_tenant,
-        snapshot_date_fallback=date.today().isoformat(),
+        snapshot_date_fallback=fallback.isoformat(),
         allow_blocked=allow_blocked,
     )
     if dry_run:
+        precheck_package(converted.package)
         return AutoFetchResult(
             ok=True,
             system_id=spec.system_id,
@@ -1738,7 +1747,7 @@ def import_existing_bundle(
             out_dir=str(bundle_dir),
             dry_run=True,
             stage="dry_run",
-            message="标准三表预检通过（dry-run 未写库）",
+            message="标准三表字段预检通过（dry-run 未写库，未检查冻结期和重复批次）",
             files_read=converted.files_read,
             source_rows=converted.source_rows,
             date_range=converted.date_range,

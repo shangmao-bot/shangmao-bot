@@ -57,6 +57,11 @@ class TargetPeriodSpec:
     today_shanghai: str  # YYYY-MM-DD
     window_mode: WindowMode | None = None
 
+    @property
+    def target_start(self) -> str:
+        # 近七天用于速度，月任务、成本和厂投仍按同月累计。
+        return self.anchor_period + "-01" if self.window_mode == "7d" else self.period_start
+
 
 def shanghai_today(now_dt: datetime | None = None) -> date:
     """返回上海业务日当前日期。"""
@@ -224,6 +229,8 @@ class FeeClaimUpsertRequest(BaseModel):
     period: str = Field(pattern=r"^(20\d{2})-(0[1-9]|1[0-2])$")
     counterparty: str = Field(min_length=1, max_length=120)
     item_name: str = Field(min_length=1, max_length=160)
+    campaign_id: str | None = Field(default=None, min_length=1, max_length=120)
+    create_only: bool = False
     brand_key: str | None = Field(
         default=None, max_length=120, pattern=r"^(ont|tag|cat):[^\s](?:.*[^\s])?$"
     )
@@ -455,6 +462,8 @@ class FinanceTargetProfitData(BaseModel):
         "full_month", "partial_month_provisional", "cross_month_unsupported"
     ]
     unattributed_header_only_cents: int
+    unattributed_return_cents: int | None
+    unattributed_return_count: int
     kpi: dict[str, int | float | str | None]
     category_cards: list[dict[str, int | str | None]]
     brands: list[FinanceBrandRowOut]
@@ -500,6 +509,8 @@ class ScmTargetProfitData(BaseModel):
     short_window_behavior: NonFinanceShortWindowBehaviorOut | None
     target_period_status: Literal["ready", "partial", "cross_month_unsupported"]
     unattributed_header_only_cents: int
+    unattributed_return_cents: int | None
+    unattributed_return_count: int
     brands: list[ScmBrandRowOut]
     team_goals: list[TeamRepProgressOut]
     unallocated_by_brand: list[UnallocatedBrandGapOut]
@@ -541,6 +552,8 @@ class OpsTargetProfitData(BaseModel):
     short_window_behavior: NonFinanceShortWindowBehaviorOut | None
     target_period_status: Literal["ready", "partial", "cross_month_unsupported"]
     unattributed_header_only_cents: int
+    unattributed_return_cents: int | None
+    unattributed_return_count: int
     brands: list[OpsBrandRowOut]
     team_goals: list[TeamRepProgressOut]
     unallocated_by_brand: list[UnallocatedBrandGapOut]

@@ -275,7 +275,12 @@ def test_v170_aad_v2_strict_4_step_delivery_restart_recovery_and_25h_sweep(
                     {
                         "fact_slot": "F1",
                         "stated_direction": "down",
-                        "statement": "{{F1}} 呈现回落态势，需同步核查 {{F2}}。",
+                        "statement": "{{F1}} 呈现回落态势。",
+                    },
+                    {
+                        "fact_slot": "F2",
+                        "stated_direction": "up",
+                        "statement": "需同步核查 {{F2}} 的上涨原因。",
                     }
                 ],
                 "root_causes": ["终端铺货后动销转化滞后"],

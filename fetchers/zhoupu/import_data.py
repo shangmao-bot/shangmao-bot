@@ -40,6 +40,8 @@ from data_loader import ensure_dirs, save_csv, safe_float
 from readonly_guard import assert_readonly_request, redact_secrets, validate_http_url, write_secure_json
 
 
+INVENTORY_COLUMNS = [*INVENTORY_COLUMNS, "expiry_lots"]
+
 DEFAULT_ZHOUPU_HOST = "https://portal.zhoupudata.com"
 
 
@@ -773,22 +775,21 @@ def normalize_sales_rows(sales_records, goods_index_by_id, goods_index_by_name, 
 
 
 def build_batch_expiry_index(batch_records):
-    """从舟谱批次实时库存 (/toliman/stock/report/query-realtime-stock-batch) 提取最早有效效期。
+    """从舟谱批次实时库存 (/toliman/stock/report/query-realtime-stock-batch) 保留批次效期和数量。
 
     仅统计实物库存 > 0 的在库批次，按 (warehouseId, goodsId) 与 (warehouseName, goodsId)
-    双键记录最早到期日 (YYYY-MM-DD)，供主库存表合并效期且不改变移动平均成本总额。
+    双键匹配主库存。单列最早效期用于预警，批次明细用于清库测算。
     """
     by_wh_id = {}
     by_wh_name = {}
     for rec in batch_records or []:
         raw_qty = pick_first(
             rec,
-            ("physicalAllBaseQuantity", "physicalQuantity", "availableAllBaseQuantity", "availableQuantity"),
+            ("physicalAllBaseQuantity", "physicalQuantity"),
             None,
         )
-        if raw_qty in (None, ""):
-            continue
-        if _clean_number(raw_qty) <= 0:
+        available = pick_first(rec, ("availableAllBaseQuantity", "availableQuantity"), "")
+        if _clean_number(raw_qty if raw_qty not in (None, "") else available) <= 0:
             continue
         exp = to_ymd(pick_first(rec, ("expiredDate", "expiryDate", "expireDate", "shelfLifeDate"), ""))
         if not exp or len(exp) < 10:
@@ -798,14 +799,15 @@ def build_batch_expiry_index(batch_records):
             continue
         wh_id = str(pick_first(rec, ("warehouseId",), "")).strip()
         wh_name = str(pick_first(rec, ("warehouseName", "warehouse"), "")).strip()
+        lot = {
+            "expiry_date": exp,
+            "on_hand": str(raw_qty) if raw_qty not in (None, "") else None,
+            "available": available,
+        }
         if wh_id:
-            k = (wh_id, gid)
-            if k not in by_wh_id or exp < by_wh_id[k]:
-                by_wh_id[k] = exp
+            by_wh_id.setdefault((wh_id, gid), []).append(lot)
         if wh_name:
-            k2 = (wh_name, gid)
-            if k2 not in by_wh_name or exp < by_wh_name[k2]:
-                by_wh_name[k2] = exp
+            by_wh_name.setdefault((wh_name, gid), []).append(lot)
     return by_wh_id, by_wh_name
 
 
@@ -904,11 +906,12 @@ def normalize_inventory_rows(
             )
         ).strip()
         exp_val = to_ymd(pick_first(src, ("expiredDate", "expiryDate", "expireDate", "shelfLifeDate"), ""))
-        if not exp_val and row["sku_id"]:
-            if wh_id and (wh_id, row["sku_id"]) in exp_by_id:
-                exp_val = exp_by_id[(wh_id, row["sku_id"])]
-            elif wh_name and (wh_name, row["sku_id"]) in exp_by_name:
-                exp_val = exp_by_name[(wh_name, row["sku_id"])]
+        lots = exp_by_id.get((wh_id, row["sku_id"])) or exp_by_name.get((wh_name, row["sku_id"]))
+        if lots:
+            exp_val = min(lot["expiry_date"] for lot in lots)
+            row["expiry_lots"] = json.dumps(lots, ensure_ascii=False)
+        elif exp_val:
+            row["stock_basis"] = "earliest_expiry_only"
         row["expiry_date"] = exp_val
         row["last_sale_date"] = to_ymd(
             pick_first(src, ("lastSaleDate", "latestSaleDate", "lastOutDate"), "")

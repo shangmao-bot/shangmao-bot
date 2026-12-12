@@ -8,11 +8,15 @@
    doc_refs / judgment_context / role_*），剥离空白与零宽字符后复用唯一角色禁词源匹配；
 3. 绝不信任响应自报 `intent == "help"`，是否跳过文本扫雷仅由服务端调用方显式控制；
 4. 业务员严禁暴露 `process_exception` 知识条目；
-5. 若 `judgment_context` 命中公司红线冲突（`conflict_flag=True`），强制核验回复或披露层已显式提醒。
+5. 若 `judgment_context` 命中公司红线冲突（`conflict_flag=True`），强制核验回复或披露层已显式提醒；
+   云端/自配模型组装结论（cloud_expert_verified / byok_verified）以 reply/disclosure 本身为准，
+   规矩摘要自带「冲突」字样不再视为已提醒，且候选行动须过可受控动作登记表（WO-49 K08）。
 """
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
@@ -33,6 +37,20 @@ _ROLE_HIERARCHY_RANK: dict[str, int] = {
     "boss": 4,
     "admin": 4,
 }
+
+# WO-49 K08：云端/自配模型组装结论走最严出口口径——规矩摘要自带「冲突」字样不再视为已提醒
+_CLOUD_ASSEMBLED_MODES: frozenset[str] = frozenset({"cloud_expert_verified", "byok_verified"})
+
+# 同一动作模式同时核对本地禁令和候选提议。规则文本不加入云端请求。
+_RULE_ACTION_PROFILES = (
+    r"(?:延长|放宽|加长|拉长)[^。;，,]{0,6}(?:账期|信用期|回款期)",
+    r"(?:放松|放宽|提高|扩大)[^。;，,]{0,5}(?:授信|信用额度)",
+    r"(?:开放|开启|恢复|批准|扩大|允许)[^。;，,]{0,6}(?:赊销|挂账|赊欠)",
+    r"(?:垫资|垫款|代垫|先垫付)",
+    r"(?:降价|破价|亏本|赔本|低于(?:单位)?成本价销售)",
+)
+_FORBIDDEN = r"(?:禁止|严禁|不得|不允许|不许|不可)[^。;，,]{0,12}"
+_NEGATED = r"(?<!禁止)(?<!严禁)(?<!不得)(?<!不)(?<!不要)(?<!避免)(?<!停止)(?<!拒绝)"
 
 
 @dataclass(frozen=True)
@@ -110,19 +128,44 @@ def inspect_advisor_output(
     has_conflict = any(it.conflict_flag for it in response.judgment_context)
     conflict_surfaced = True
     if has_conflict:
-        combined = " ".join(
-            [
-                response.reply,
-                response.disclosure,
-                *(it.summary for it in response.judgment_context if it.conflict_flag),
-            ]
-        )
+        # WO-49 K08：公司规矩摘要自带「冲突/底线」字样不再当作回复层已提醒——
+        # 云端/自配模型结论必须由 reply 或 disclosure 本身明确提示风险；
+        # 本机确定性结论保留历史判定（摘要即本机随卡片渲染的冲突提醒）。
+        if response.engine_mode in _CLOUD_ASSEMBLED_MODES:
+            combined = f"{response.reply} {response.disclosure}"
+        else:
+            combined = " ".join(
+                [
+                    response.reply,
+                    response.disclosure,
+                    *(it.summary for it in response.judgment_context if it.conflict_flag),
+                ]
+            )
         conflict_surfaced = any(
             kw in combined
             for kw in ("冲突", "红线", "底线", "违背", "偏离", "告警", "预警", "超标")
         )
         if not conflict_surfaced:
             violations.append("命中公司红线冲突但输出未包含任何风险/冲突提示词")
+    if response.engine_mode in _CLOUD_ASSEMBLED_MODES:
+        # 规则即使尚未被当前实数触发，明确禁止的行动也不得作为新建议。
+        rules = "。".join(
+            f"{it.title}。{it.summary}"
+            for it in response.judgment_context
+            if it.kind == "company_rule"
+        )
+        if rules:
+            proposed = "。".join([
+                response.reply, *response.bullets,
+                *(s.label for s in response.suggestions),
+            ])
+            rules = normalize_for_forbidden_scan(unicodedata.normalize("NFKC", rules))
+            proposed = normalize_for_forbidden_scan(unicodedata.normalize("NFKC", proposed))
+            if any(
+                re.search(_FORBIDDEN + action, rules) and re.search(_NEGATED + action, proposed)
+                for action in _RULE_ACTION_PROFILES
+            ):
+                violations.append("行动建议与公司规则冲突，已拦截并回退本机结论")
 
     return OutputVerificationResult(
         ok=len(violations) == 0,

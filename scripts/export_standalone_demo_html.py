@@ -473,6 +473,8 @@ _SHIM_TEMPLATE = """/* 啄客AI UI 2.0 离线演示适配层（零服务器、�
     const entry = bucketMap[intent] || bucketMap.overview;
     if (entry) {
       const cloned = JSON.parse(JSON.stringify(entry));
+      cloned.reply = "【离线样例】按预设范围回放，未按提问实时查账或检索原文。"
+        + (cloned.reply || "");
       return jsonResp(syncAdvisorWithLiveAlerts(cloned, intent, role, bucket));
     }
     return jsonResp({ detail: "离线演示快照缺少对应视角数据" }, 404);
@@ -1066,7 +1068,7 @@ def main() -> None:
         "output",
         type=Path,
         nargs="?",
-        default=Path("打开看演示_啄客AI_v1.3.1.html"),
+        default=Path("zhuoke-ai-v1.7.5-offline-demo.html"),
         help="输出的离线单文件演示 HTML 路径",
     )
     args = parser.parse_args()

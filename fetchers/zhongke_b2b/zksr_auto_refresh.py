@@ -197,6 +197,9 @@ def fetch_pages(path, token, method="GET", body=None, page_size=200, max_pages=2
     """通用分页拉取。GET 把 pageNo/pageSize 拼到 URL，POST 写进 body。"""
     items = []
     seen_fps: set[str] = set()
+    is_orders = path == "/trade/order/getOperatorOrderPageListNew"
+    order_ids: set[str] = set()
+    declared = None
     page = 1
     while page <= max_pages:
         if method == "GET":
@@ -216,6 +219,22 @@ def fetch_pages(path, token, method="GET", body=None, page_size=200, max_pages=2
 
         data = result.get("data") or {}
         batch = data.get("list", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        total = data.get("total") if isinstance(data, dict) else None
+        if is_orders:
+            if total is not None:
+                total = int(total)
+                if declared is not None and total != declared:
+                    raise RuntimeError(f"订单总数在翻页期间变化：{declared} → {total}，请重新抓取")
+                declared = total
+            for row in batch:
+                key = text_value(row, "orderNo", "orderId")
+                if not key or key in order_ids:
+                    raise RuntimeError(
+                        f"第 {page} 页订单缺编号或重复，已取得 {len(order_ids)} 个唯一订单，"
+                        f"声明总数 {declared}，请重新抓取"
+                    )
+                order_ids.add(key)
+            total = declared
         if not batch:
             break
         fp = page_fingerprint_sha256(batch)
@@ -227,10 +246,9 @@ def fetch_pages(path, token, method="GET", body=None, page_size=200, max_pages=2
         seen_fps.add(fp)
 
         items.extend(batch)
-        total = data.get("total") if isinstance(data, dict) else None
         if total is not None and len(items) >= total:
             break
-        if len(batch) < page_size:
+        if len(batch) < page_size and declared is None:
             break
         page += 1
         time.sleep(0.2)
@@ -239,6 +257,11 @@ def fetch_pages(path, token, method="GET", body=None, page_size=200, max_pages=2
             warn_msg = f"{path} 达到安全翻页上限 {max_pages} 页，可能未抓全"
             _PAGINATION_WARNINGS.append(warn_msg)
             log(f"  ⚠️ {warn_msg}")
+    if declared is not None and len(order_ids) != declared:
+        raise RuntimeError(
+            f"订单数不符：实际取得 {len(order_ids)} 个唯一订单，声明总数 {declared}，"
+            f"差额 {declared - len(order_ids)}，停止入库"
+        )
     return items
 
 
@@ -576,7 +599,7 @@ def standard_inventory_rows(products, skus):
             "days_of_stock": "",
             "warehouse": "",
             "stock_basis": "zksr_product_stock",
-            "stocktake_at": "",
+            "stocktake_at": text_value(sku, "stocktake_at", "stocktakeAt", "stockDate", "snapshotDate"),
             "unit_basis": "source_unit",
             "data_confidence": "partial",
         })
@@ -604,7 +627,7 @@ def standard_inventory_rows(products, skus):
             "days_of_stock": "",
             "warehouse": "",
             "stock_basis": "zksr_product_stock",
-            "stocktake_at": "",
+            "stocktake_at": text_value(product, "stocktake_at", "stocktakeAt", "stockDate", "snapshotDate"),
             "unit_basis": "source_unit",
             "data_confidence": "partial",
         })

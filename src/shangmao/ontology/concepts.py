@@ -329,6 +329,7 @@ def distribution_and_active_skus(
     dim_key: str | None = None,
     dim_node_code: str | None = None,
     product_category: str | None = None,
+    product_sku: str | None = None,
 ) -> ConceptResult:
     as_of = as_of_date if isinstance(as_of_date, date) else date.fromisoformat(str(as_of_date)[:10])
     params = _get_concept_params(session, tenant_id, "distribution_and_active_skus")
@@ -364,9 +365,10 @@ def distribution_and_active_skus(
               AND NOT l.is_free_gift
               AND v.customer_role = 'terminal'
               AND (CAST(:cat AS text) IS NULL OR p.base_category = CAST(:cat AS text))
+              AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
             """
         ),
-        {"t": tenant_id, "ws": win_start, "we": as_of, "cat": product_category},
+        {"t": tenant_id, "ws": win_start, "we": as_of, "cat": product_category, "sku": product_sku},
     ).all()
 
     ordered_stores: set[str] = set()
@@ -467,7 +469,11 @@ def distribution_and_active_skus(
     return ConceptResult(
         concept_key="distribution_and_active_skus",
         as_of_date=as_of.isoformat(),
-        params={"window_days": win_days, "product_category": product_category},
+        params={
+            "window_days": win_days,
+            "product_category": product_category,
+            "product_sku": product_sku,
+        },
         summary={
             "terminal_base_count": total_base,
             "ordered_terminal_count": covered,

@@ -273,7 +273,7 @@ def test_bl01_bl02_bl03_bl17_bl18_gp_freeze_and_reconcile_calibers(seed, as_role
         )
         s.commit()
 
-    # 预期 9 月 GP1：(10000-5000) + (10000-6000) - (0+1000赠品) - (2000-1000退货) = 7000
+    # 9 月已核 GP1 = 10000 - 5000 - 1000 赠品。缺行成本 10000、无源退货 -2000 单列。
     with as_role(t, "boss-1", "boss") as rs:
         upsert_v2_fee_entry(
             rs, t, "2026-09", "品牌甲", "正常返利",
@@ -306,17 +306,17 @@ def test_bl01_bl02_bl03_bl17_bl18_gp_freeze_and_reconcile_calibers(seed, as_role
         )
         boss_ctx = ViewerContext(tenant_id=t, user_id="boss-1", role="boss", is_demo=False)
         summ = _compute_period_summary(rs, boss_ctx, flt_9)
-        assert m_gp1 == prim_gp1.total == summ["gross_profit_one_cents"] == 7000
-        assert miss_cnt == 0 and miss_rev == 0
+        assert m_gp1 == prim_gp1.total == summ["gross_profit_one_cents"] == 4000
+        assert miss_cnt == 2 and miss_rev == 8000
 
-        # P1-1：周度看板与门店运营看板 GP1 与全盘口径（7000）严格一致；品类 SKU 数与业务视角相同
+        # P1-1：周度看板与门店运营看板 GP1 与全盘口径（4000）严格一致；品类 SKU 数与业务视角相同
         wk_env = query_weekly(rs, boss_ctx, flt_9)
         ops_env = query_operations(rs, boss_ctx, flt_9)
         prod_boss = query_products(rs, boss_ctx, flt_9)
-        assert sum(int(w["gross_profit_one_cents"]) for w in wk_env.data["weeks"]) == 7000
+        assert sum(int(w["gross_profit_one_cents"] or 0) for w in wk_env.data["weeks"]) == 4000
         assert (
             sum(int(it["gross_profit_one_cents"]) for it in ops_env.data["store_quadrant"]["items"])
-            == 7000
+            == 4000
         )
         with as_role(t, "ops-1", "ops") as ops_rs:
             prod_ops = query_products(
@@ -838,6 +838,14 @@ def test_bl10_bl11_growth_skills_and_flywheel_walk_forward(seed, as_role) -> Non
     t = seed.tenant_id
     with seed.session() as s:
         b = _seed_batch(s, t, "gw")
+        s.execute(
+            text(
+                "INSERT INTO sync_batch_coverage (tenant_id,batch_id,domain,business_date,status)"
+                " SELECT :t,:b,'returns',d::date,'complete'"
+                " FROM generate_series('2026-09-01'::date,'2026-09-30'::date,'1 day') d"
+            ),
+            {"t": t, "b": b},
+        )
         hq = s.execute(
             text(
                 "INSERT INTO std_customers (tenant_id, name, customer_role)"
@@ -1412,11 +1420,12 @@ def test_bl12_bl13_bl14_bl15_bl16_bl19_bl22_bl23_bl24_regressions(seed, as_role)
             cost_offset_cents=4000, voucher_no="V-CROSS", voucher_amount_cents=10000,
             unique_offset_target="split_by_voucher_evidence",
         )
-        # BL-12：主档兜底倒挂 + 跳过负单价并披露 + 整行亏损一致
+        # BL-12：无单据成本时停算 + 跳过负单价并披露 + 整行亏损一致
         inv = scan_three_level_inversions_db(rs, t, period="2026-09")
-        assert inv.l1_inverted_count == 2
-        assert inv.l1_total_loss_cents == 2000
-        assert sum(x.l1_margin_cents for x in inv.items) == -2000
+        assert inv.l1_inverted_count == 1
+        assert inv.missing_cost_line_count == 1
+        assert inv.l1_total_loss_cents == 1000
+        assert sum(x.l1_margin_cents for x in inv.items) == -1000
         inv_neg = scan_three_level_inversions_db(
             rs, t, period="2026-07", review_threshold=Decimal("0.10")
         )
@@ -1428,7 +1437,9 @@ def test_bl12_bl13_bl14_bl15_bl16_bl19_bl22_bl23_bl24_regressions(seed, as_role)
             rs, t, baseline_period="2026-08", current_period="2026-09",
             split_dimension="brand_x_channel",
         )
-        assert wf.computable is True
+        assert wf.status == "locked_insufficient_cost_coverage"
+        assert wf.excluded_missing_cost_disclosure.current_excluded_sales_cents == 2000
+        assert wf.cross_period_reversal_count == wf.unlinked_reversal_count == 0
         assert any("中国好茶" in lbl for lbl in wf.bucket_labels)
 
         # BL-14：跨月凭证带 period='2026-09' 仍判 balanced=1；pending 期后红冲不锁活动 ROI
@@ -1441,13 +1452,13 @@ def test_bl12_bl13_bl14_bl15_bl16_bl19_bl22_bl23_bl24_regressions(seed, as_role)
         )
         assert roi.cross_period_reversal_count == 0
 
-        # BL-15：品牌标签筛选 + 主档成本兜底 + 赠品退货不扣实收（4000 - 800 = 3200）
+        # BL-15：主档现价不回填历史成本，缺成本超过阈值暂停沙盘
         with rls_session(t, "boss-1", "boss", read_only=True) as ro_s:
             sb = run_historical_whatif_sandbox(
                 ro_s, t, period="2026-09", levers=WhatIfLevers(), brand_or_category="中国好茶"
             )
-            assert sb.computable is True
-            assert sb.baseline_sales_cents == 3200
+            assert sb.computable is False
+            assert sb.missing_cost_line_count >= 1
 
         # BL-16：安全带全部金额为元（无 cents）且 virtual 不可售仓不误报临期
         sf = evaluate_safety_floor(rs, t, as_of_date=date(2026, 9, 30))

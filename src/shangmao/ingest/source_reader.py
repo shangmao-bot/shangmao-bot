@@ -38,6 +38,8 @@ _REQUIRED_DATE_KEYS = frozenset({"business_date", "snapshot_date", "valid_from"}
 _OPTIONAL_DATE_KEYS = frozenset({"expiry_date", "batch_expiry_date", "valid_to"})
 _CODE_GUARD_KEYS = frozenset({"sku", "external_code", "barcode"})
 _POSTED_AT_TABLES = frozenset({"sales_orders", "returns", "deliveries", "payments"})
+# 原单佐证字段只保留中科订货量、实发量与签收量，其他扩展列须显式映射。
+_SALES_EVIDENCE = frozenset({"demandNum", "totalNum", "signQty"})
 
 
 def _clean_xlsx_float(value: float) -> str:
@@ -113,13 +115,13 @@ OPTIONAL_COLUMNS = {
     "warehouses": {"is_sellable"},
     "sales_orders": {
         "posted_at", "delivery_store_name", "is_reversal", "route_name",
-        "header_order_amount", "header_amount_source", "order_status",
+        "header_order_amount", "header_amount_source", "order_status", "original_doc_no",
     },
     "sales_order_lines": {
         "line_no", "unit_cost", "is_free_gift", "gift_promo_id", "batch_expiry_date",
         "ordered_base_qty",
     },
-    "returns": {"posted_at", "is_reversal"},
+    "returns": {"posted_at", "is_reversal", "header_return_amount", "header_amount_source"},
     "return_lines": {
         "line_no", "order_doc_no", "order_line_no", "line_trade_qty",
         "is_free_gift", "received_base_qty",
@@ -253,7 +255,10 @@ def read_package(
     *,
     source_system: str = "default",
     defer_catalog_check: bool = False,
+    settlement_grain: str = "line",
 ) -> tuple[StandardPackage, dict[str, int]]:
+    if settlement_grain not in ("line", "aggregate"):
+        raise ValueError("结算粒度 settlement_grain 仅支持 line（按行）或 aggregate（按合计）")
     tables: dict[str, list[dict[str, Any]]] = {}
     skipped: dict[str, int] = {}
     for name in selected or list(mapping):
@@ -270,12 +275,13 @@ def read_package(
             raise ValueError(f"{name} 缺第 {spec.header_row} 行表头")
         header = [v.strip() for v in rows[spec.header_row - 1]]
         for key, column in spec.columns.items():
+            if key == "header_return_amount" and column.source not in header:
+                continue
             if column.source and header.count(column.source) != 1:
                 raise ValueError(f"{name}.{key} 需要唯一来源列 {column.source}")
         tables[name] = []
         skipped[name] = 0
         line_ordinals: dict[str, int] = {}
-        std_col_names = set(REQUIRED_COLUMNS[name]) | OPTIONAL_COLUMNS.get(name, set())
         for number, values in enumerate(rows[spec.header_row :], spec.header_row + 1):
             if not any(str(v).strip() for v in values):
                 continue
@@ -356,12 +362,12 @@ def read_package(
                     row["posted_at"] = normalize_posted_at_str(
                         raw_bd_with_time, str(row["business_date"])
                     )
-            # 按标准包契约保留来源原始列进 raw_documents.payload（含被映射的英文原表头）
-            for col_name, raw_val in source.items():
-                if col_name and col_name not in std_col_names and col_name not in row:
-                    val_str = str(raw_val).strip()
-                    if val_str != "":
-                        row[col_name] = val_str
+            if name == "sales_order_lines":
+                for evidence_key in _SALES_EVIDENCE:
+                    if value := source.get(evidence_key, "").strip():
+                        row[evidence_key] = value
+            if name in ("sales_order_lines", "return_lines"):
+                row["settlement_grain"] = settlement_grain
             if name in _LINE_TABLES_WITH_ORDINAL:
                 doc_no = str(row.get("doc_no", ""))
                 if row.get("line_no") is not None and str(row["line_no"]).strip():
@@ -407,16 +413,23 @@ def read_package(
             }
         )
         has_returns_table = "returns" in tables
+        priced_docs = {line["doc_no"] for line in tables.get("return_lines", [])}
+        missing_days = set()
+        for ret in tables.get("returns", []):
+            if ret["doc_no"] not in priced_docs and ret.get("header_return_amount") in (None, ""):
+                ret["return_status"] = "pending"
+                missing_days.add(ret["business_date"])
         for bd in b_dates:
+            covered = has_returns_table and bd not in missing_days
             coverage.append(
                 {
                     "domain": "returns",
                     "business_date": bd,
-                    "status": "complete" if has_returns_table else "missing",
+                    "status": "complete" if covered else "missing",
                     "reason": (
-                        "通用映射导出包含退货表"
-                        if has_returns_table
-                        else "通用映射导出未包含退货表，当期售后与净销售待核"
+                        "通用映射导出包含退货表，退单金额均可核对"
+                        if covered
+                        else "缺退货表或存在无明细且无金额的退单，当期售后与净销售待核"
                     ),
                 }
             )

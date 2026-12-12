@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
@@ -451,7 +451,10 @@ def list_judgment_rules(
     rows = session.execute(text(sql), sql_params).mappings().all()
     rules = [_row_to_rule(r) for r in rows]
     filtered = [r for r in rules if _rule_visible_for_role_read(r, vr)]
-    if intent:
+    if intent == "business_health_diagnosis":
+        # 公司级体检核对全公司底线，不能把某一品类或门店的阈值套在全盘数据上。
+        filtered = [rule for rule in filtered if rule.scope_type == "company"]
+    elif intent:
         # 显式命中 intent 的排在最前，target_intents 为空的通用域规则次之
         matched_exact = [r for r in filtered if intent in r.target_intents]
         matched_general = [r for r in filtered if not r.target_intents]
@@ -890,13 +893,22 @@ def evaluate_judgment_conflicts(
                         status="compliant",
                         summary=(
                             f"符合公司底线：本期前台毛利率 {gross_margin_pct:.2f}% "
-                            f"高于设定底线 {floor:.1f}%。"
+                            f"达到设定底线 {floor:.1f}%。"
                         ),
                     )
                 )
 
-        if p.get("zero_inversion_redline") is True and active_inversion_count is not None:
-            if active_inversion_count > 0:
+        if p.get("zero_inversion_redline") is True:
+            if active_inversion_count is None:
+                findings.append(
+                    RuleConflictFinding(
+                        rule_code=rule.rule_code,
+                        rule_title=rule.title,
+                        status="pending_data",
+                        summary="价格倒挂情况待核。",
+                    )
+                )
+            elif active_inversion_count > 0:
                 findings.append(
                     RuleConflictFinding(
                         rule_code=rule.rule_code,
@@ -971,6 +983,23 @@ def evaluate_judgment_conflicts(
                 )
             )
     return findings
+
+
+_STATUS_PRIORITY: dict[str, int] = {"conflict": 0, "pending_data": 1, "compliant": 2}
+
+
+def consolidate_rule_findings(
+    findings: Sequence[RuleConflictFinding],
+) -> list[RuleConflictFinding]:
+    """同条规则的各项判据全部保留，结论按冲突、待核、合规依次取最严项。"""
+    grouped: dict[str, list[RuleConflictFinding]] = {}
+    for finding in findings:
+        grouped.setdefault(finding.rule_code, []).append(finding)
+    merged = []
+    for group in grouped.values():
+        group.sort(key=lambda item: _STATUS_PRIORITY[item.status])
+        merged.append(replace(group[0], summary=" ".join(item.summary for item in group)))
+    return merged
 
 
 def demo_judgment_rule_specs() -> tuple[dict[str, Any], ...]:

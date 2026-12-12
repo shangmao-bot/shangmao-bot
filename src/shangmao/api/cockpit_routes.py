@@ -5,10 +5,11 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import logging
+import re
 import secrets
 import time
 from dataclasses import replace
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -17,10 +18,12 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session
 
 from shangmao.api import advisor_router as _advisor_router
 from shangmao.api import cloud_advisor as _cloud_advisor
 from shangmao.api.ai_advisor import (
+    _ROLE_LABELS,
     ADVISOR_STATEMENT_TIMEOUT_MS,
     ADVISOR_TOTAL_DEADLINE_SECONDS,
     AdvisorRateLimitError,
@@ -44,6 +47,7 @@ from shangmao.api.cockpit_auth import (
     ALL_ROLES,
     STAFF_ROLE_SET,
     TAB_ROLES,
+    ViewerContext,
     build_login_redirect,
     needs_login_redirect,
     require_not_demo,
@@ -138,6 +142,133 @@ def _common_filters(
 
 
 FilterDep = Annotated[dict[str, str | None], Depends(_common_filters)]
+
+
+def _advisor_question_scope(
+    session: Session,
+    viewer: ViewerContext,
+    filters: CockpitFilters,
+    body: AdvisorChatRequest,
+    turn: _advisor_router.TurnPreprocessResult,
+) -> tuple[CockpitFilters, str | None, str]:
+    """问题中明确指定的对象优先。追问只恢复筛选条件，取数仍走本轮权限。"""
+    msg = re.sub(r"\s+", "", body.message)
+    previous = body.prev_scope if turn.inherited_context else None
+    cutoff = date.fromisoformat(filters.as_of_date)
+    if re.search("文章|原文|出处|引用来源|原始报道", msg) and re.search(
+        "知识库|新经销|内参|查找|检索|搜索|引用|报道", msg
+    ):
+        return filters, None, (
+            "本轮没有检索新经销公司知识库原文，无法提供文章或出处。"
+            "请在公司知识库中检索原文。如要查本机账本，可直接问库存或销售情况。"
+        )
+    if re.search("退货|销退", msg) and re.search("门店|哪家|客户", msg) and re.search(
+        "最大|最高|最多|排行|排名|排第|前几", msg
+    ):
+        return filters, None, "暂不支持按门店对退货金额排序，请按门店核对退货明细。"
+    if previous:
+        if (
+            not previous.period_start <= previous.as_of_date < previous.period_end
+            or previous.as_of_date > cutoff
+        ):
+            return filters, None, "上轮区间无效，请重新选择日期。"
+        filters = replace(
+            filters,
+            period_start=previous.period_start.isoformat(),
+            period_end=previous.period_end.isoformat(),
+            as_of_date=previous.as_of_date.isoformat(),
+            category=previous.category,
+            sku=previous.sku,
+        )
+    if turn.inherited_context and turn.effective_intent == "growth_meta_diagnosis" and (
+        not previous or not previous.store_key
+    ):
+        return filters, None, "请补充要继续核查的门店名称或编号，我会按当前权限重新查账。"
+
+    # 日期统一换成驾驶舱的半开区间。相对日期以当前账本截数日为锚点。
+    anchor = date.fromisoformat(filters.as_of_date)
+    time_tokens = list(re.finditer(
+        r"(?:(\d{4})年)?(\d{1,2})月(?:(\d{1,2})[日号])?"
+        r"|(\d{4})[-/](\d{1,2})[-/](\d{1,2})"
+        r"|昨[日天]|今[日天]|前天|上周|上星期|本周|这周|上个?月|本月|这个月|近(\d{1,3})天",
+        msg,
+    ))
+    unsupported = "请在顶部选择要查询的日期区间，再按选定范围查账。"
+    if len(time_tokens) > 1 or re.search(
+        r"去年|前年|全年|季度|上半年|下半年|上旬|中旬|下旬|[上本这]周[一二三四五六日天]"
+        r"|(?<![0-9])(?:[一二三四五六七八九十]+月|近[一二三四五六七八九十]+天)"
+        r"|上(?:个)?月[0-9]|\d+[日号月]?[至到~-]\d+[日号月]|\d+月\d+(?![0-9日号])", msg
+    ):
+        return filters, None, unsupported
+    if time_tokens and not re.search(r"(比|和|跟|与|较)上个?月", msg):
+        token = time_tokens[0]
+        key = token.group()
+        start = anchor
+        try:
+            if token[2] or token[5]:
+                start = date(
+                    int(token[1] or token[4] or anchor.year),
+                    int(token[2] or token[5]), int(token[3] or token[6] or 1)
+                )
+                end = start + timedelta(days=1)
+                if not (token[3] or token[6]):
+                    end = (start + timedelta(days=32)).replace(day=1)
+            elif key in {"上月", "上个月"}:
+                end = anchor.replace(day=1)
+                start = (end - timedelta(days=1)).replace(day=1)
+            elif key in {"本月", "这个月"}:
+                start = anchor.replace(day=1)
+                end = anchor + timedelta(days=1)
+            elif key in {"本周", "这周"}:
+                start = anchor - timedelta(days=anchor.weekday())
+                end = anchor + timedelta(days=1)
+            elif key in {"上周", "上星期"}:
+                end = anchor - timedelta(days=anchor.weekday())
+                start = end - timedelta(days=7)
+            elif token[7]:
+                end = anchor + timedelta(days=1)
+                start = end - timedelta(days=int(token[7]))
+            else:
+                start = anchor - timedelta(days={"昨天": 1, "昨日": 1, "前天": 2}.get(key, 0))
+                end = start + timedelta(days=1)
+        except (ValueError, OverflowError):
+            return filters, None, unsupported
+        if start > anchor:
+            return filters, None, f"查询日期晚于当前账本截数日 {anchor}，请先核实数据覆盖范围。"
+        end = min(end, anchor + timedelta(days=1))
+        if start >= end:
+            return filters, None, unsupported
+        filters = replace(filters, period_start=start.isoformat(), period_end=end.isoformat(),
+                          as_of_date=(end - timedelta(days=1)).isoformat())
+
+    if turn.effective_intent in {"overview", "top_products_customers", "attribution"}:
+        products = session.execute(
+            text(
+                """
+                SELECT sku, base_category,
+                       (length(sku) >= 2 AND position(sku IN :msg) > 0)
+                       OR (length(name) >= 2 AND position(name IN :msg) > 0) AS named
+                FROM std_products
+                WHERE tenant_id=:tenant AND (
+                    (length(base_category) >= 2 AND position(base_category IN :msg) > 0)
+                    OR (length(sku) >= 2 AND position(sku IN :msg) > 0)
+                    OR (length(name) >= 2 AND position(name IN :msg) > 0)
+                )
+                """
+            ),
+            {"tenant": viewer.tenant_id, "msg": msg},
+        ).all()
+        named = {r.sku for r in products if r.named}
+        categories = {
+            r.base_category for r in products if r.base_category and r.base_category in msg
+        }
+        if len(categories) > 1 or len(named) > 1:
+            return filters, None, "请指定一个商品或品类，我会分别核算。"
+        if named:
+            filters = replace(filters, category=None, sku=named.pop())
+        elif categories:
+            filters = replace(filters, category=categories.pop(), sku=None)
+    return filters, previous.store_key if previous else None, ""
 
 
 def build_cockpit_router(
@@ -269,10 +400,6 @@ def build_cockpit_router(
     def _resolve_from_query(
         session: object, viewer: object, raw: dict[str, str | None]
     ) -> CockpitFilters:
-        from sqlalchemy.orm import Session
-
-        from shangmao.api.cockpit_auth import ViewerContext
-
         assert isinstance(session, Session)
         assert isinstance(viewer, ViewerContext)
         ps_raw = raw["period_start"]
@@ -751,12 +878,25 @@ def build_cockpit_router(
                     statement_timeout_ms=ADVISOR_STATEMENT_TIMEOUT_MS,
                 ) as session:
                     resolved = _resolve_from_query(session, eff_viewer, f)
+                    resolved, previous_store, clarification = _advisor_question_scope(
+                        session, eff_viewer, resolved, body, pre_turn
+                    )
+                    if clarification:
+                        response.headers["Cache-Control"] = "no-store"
+                        return AdvisorChatResponse(
+                            intent=pre_turn.effective_intent, intent_label="请确认查询条件",
+                            role=eff_viewer.role, role_label=_ROLE_LABELS.get(eff_viewer.role, ""),
+                            reply=clarification, engine_mode="deterministic",
+                            route_decision="local_free",
+                        )
                     draft, polish_ctx = build_advisor_draft(
                         session,
                         eff_viewer,
                         resolved,
                         message=body.message,
                         explicit_intent=eff_explicit_intent,
+                        previous_store=previous_store,
+                        period_resolved=True,
                         config_dir=config_dir,
                         allow_llm_polish=eff_allow_polish,
                         lens_switched=lens_switched,
@@ -766,6 +906,15 @@ def build_cockpit_router(
                         draft = draft.model_copy(update={"route_decision": "local_free"})
                 # 二段式零占连接：关闭只读事务后按通道分发至智能路由 / 云端专家 / BYOK / 本地润色
                 channel = body.advisor_channel
+                has_signal = bool(_cloud_advisor.cloud_signal_metrics(draft))
+                if not has_signal:
+                    notice = (
+                        " · 没有可供外部分析的同口径指标，保留本机结果，未发起外部请求。"
+                        if channel in {"cloud_standard", "cloud_expert", "byok"} else ""
+                    )
+                    draft = draft.model_copy(update={
+                        "route_decision": "local_free", "disclosure": draft.disclosure + notice
+                    })
                 handled_external = False
                 if (
                     (
@@ -833,6 +982,19 @@ def build_cockpit_router(
                             handled_external = True
                         elif pre_turn.is_chitchat_or_empty:
                             result = draft.model_copy(update={"route_decision": "local_free"})
+                            handled_external = True
+                        elif not has_signal:
+                            result = draft
+                            _, code, msg = _cloud_advisor.evaluate_cloud_advisor_eligibility(
+                                viewer=eff_viewer, authenticated_role=viewer.role,
+                                lens_switched=lens_switched, cfg=adv_cfg,
+                                mode="standard", daily_used=daily_used, intent=draft.intent,
+                            )
+                            if code == "local_only_intent_blocked":
+                                result = draft.model_copy(update={
+                                    "cloud_cta": {"kind": code, "message": msg},
+                                    "disclosure": draft.disclosure + " · " + msg,
+                                })
                             handled_external = True
                         else:
                             cached_wallet = _cloud_advisor.get_cached_wallet_metadata(
@@ -1406,6 +1568,8 @@ def build_cockpit_router(
                                             resolved,
                                             message=body.message,
                                             explicit_intent=route_res.effective_intent,
+                                            previous_store=previous_store,
+                                            period_resolved=True,
                                             config_dir=config_dir,
                                             allow_llm_polish=eff_allow_polish,
                                             lens_switched=lens_switched,
@@ -1795,7 +1959,7 @@ def build_cockpit_router(
                                                     }
                                                 )
                                                 handled_external = True
-                    elif want_byok and not pre_turn.is_chitchat_or_empty:
+                    elif want_byok and has_signal and not pre_turn.is_chitchat_or_empty:
                         byok_skip = False
                         if channel == "auto":
                             byok_route = _advisor_router.route_advisor_message(
@@ -1828,7 +1992,7 @@ def build_cockpit_router(
                         handled_external = True
 
                 if not handled_external:
-                    if pre_turn.is_chitchat_or_empty:
+                    if pre_turn.is_chitchat_or_empty or (not has_signal and channel != "local"):
                         result = draft
                     else:
                         remaining = ADVISOR_TOTAL_DEADLINE_SECONDS - (time.monotonic() - t0)

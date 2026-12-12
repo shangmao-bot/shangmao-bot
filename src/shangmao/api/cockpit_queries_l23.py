@@ -164,7 +164,7 @@ def query_finance(
         gross_sales_opt: int | None = None
     else:
         summary = _compute_period_summary(session, viewer, filters)
-        gross_sales_opt = int(summary["gross_sales_cents"])
+        gross_sales_opt = summary["gross_sales_cents"]
     returns_opt: int | None = summary["returns_cents"]
     net_sales_opt: int | None = summary["net_sales_cents"]
     gp1_opt: int | None = summary.get("gross_profit_one_cents")
@@ -202,8 +202,6 @@ def query_finance(
     ar_date: str | None = None
     if has_ar:
         ar_cents, ar_date = ar_balance_cents(session, viewer.tenant_id, filters.as_of_date)
-        if ar_date is None:
-            ar_cents, ar_date = ar_balance_cents(session, viewer.tenant_id, None)
         if ar_date is None:
             ar_cents = None
 
@@ -1387,7 +1385,7 @@ def query_fulfillment(
                     LEFT JOIN covered_all ca ON ca.line_id = l.line_id
                     WHERE o.tenant_id = :t
                       AND o.doc_no = ANY(:docs)
-                      AND o.order_status <> 'pending_confirmation'
+                      AND o.order_status IN ('confirmed', 'header_only')
                       AND ca.line_id IS NULL
                     GROUP BY o.order_id, o.doc_no, o.business_date, c.name
                     ORDER BY o.business_date DESC, o.doc_no
@@ -1464,7 +1462,7 @@ def query_fulfillment(
                     {dim_join_ol}
                     WHERE o.tenant_id = :t
                       AND NOT o.is_reversal
-                      AND o.order_status <> 'pending_confirmation'
+                      AND o.order_status IN ('confirmed', 'header_only')
                       AND o.business_date >= :ps AND o.business_date < :pe
                       AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
                       {dim_where_ol}
@@ -1794,7 +1792,7 @@ def query_fulfillment(
                         JOIN std_products p ON p.product_id = l.product_id
                         {cohort_dim_join}
                         WHERE o.tenant_id = :t
-                          AND o.order_status <> 'pending_confirmation'
+                          AND o.order_status IN ('confirmed', 'header_only')
                           AND o.business_date >= :ps AND o.business_date < :pe
                           AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
                     ),

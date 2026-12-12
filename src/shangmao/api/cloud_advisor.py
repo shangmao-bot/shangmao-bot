@@ -72,7 +72,7 @@ logger = logging.getLogger("shangmao.cloud_advisor")
 ADVISOR_DELIVERY_TTL_SECONDS = 86_400
 ORPHAN_EPHEMERAL_KEY_MAX_AGE_SECONDS = 25 * 3600
 CONFIRM_TOKEN_TTL_SECONDS = 600
-CACHE_RENDER_SCHEMA_VER = "v1.7.4"
+CACHE_RENDER_SCHEMA_VER = "v1.7.5"
 _LEGACY_SCORE_DISC_RE = re.compile(
     r"(?:·\s*)?(?:本次实扣\s*\d+\s*积分(?:\s*·\s*剩余\s*\d+\s*积分)?|"
     r"0\s*(?:积分|扣分)|实扣\s*\d+\s*分)"
@@ -1350,20 +1350,9 @@ def compute_canonical_signal_hash(
     followup_focus: str = "",
     question_focus: str = "",
 ) -> str:
-    """计算规范化信号摘要（绑定账期、筛选、意图、聚焦、问题维度与规则上下文），供凭证与缓存共用。"""
-    metrics_norm = [
-        {"label": m.label, "value": m.value, "sub": m.sub, "tone": m.tone}
-        for m in local_draft.metrics[:12]
-    ]
-    jctx_norm = [
-        {
-            "kind": str(j.kind or ""),
-            "title": str(j.title or ""),
-            "authority_label": str(j.authority_label or ""),
-            "conflict_flag": bool(j.conflict_flag),
-        }
-        for j in local_draft.judgment_context[:8]
-    ]
+    """将查询对象、规则和诊断证据绑定到本机确认凭证与缓存摘要。"""
+    metrics_norm = [m.model_dump(mode="json") for m in local_draft.metrics[:12]]
+    jctx_norm = [j.model_dump(mode="json") for j in local_draft.judgment_context]
     payload = {
         "intent": local_draft.intent,
         "prev_intent": str(prev_intent or ""),
@@ -1374,6 +1363,14 @@ def compute_canonical_signal_hash(
         "period_end": str(period_end or ""),
         "as_of_date": str(as_of_date or ""),
         "filters_sig": str(filters_sig or ""),
+        "query_scope": (
+            local_draft.query_scope.model_dump(mode="json")
+            if local_draft.query_scope is not None
+            else None
+        ),
+        "reply": local_draft.reply,
+        "bullets": list(local_draft.bullets),
+        "doc_refs": [d.model_dump(mode="json") for d in local_draft.doc_refs],
         "metrics": metrics_norm,
         "judgment_context": jctx_norm,
     }
@@ -2544,136 +2541,47 @@ def _infer_direction_and_band(text_val: str) -> tuple[str, str]:
 
 
 def _metric_label_to_code(label: str, *, value: str = "", sub: str = "") -> str:
-    lbl = str(label or "")
-    combined = f"{lbl} {value} {sub}"
-    if "退货" in lbl or "销退" in lbl:
-        return "return_rate"
-    if "毛利率" in lbl:
-        return "gross_margin_rate"
-    if "毛利" in lbl:
-        if "变动" in combined or "变化" in combined or "较上月" in combined or "环比" in combined:
-            return "margin_change_pp"
-        if "%" in str(value) or "毛利率" in str(sub):
-            return "gross_margin_rate"
-        return "margin_change_pp"
-    if "返利" in lbl or ("返利" in combined and "费销比" not in lbl and "费用率" not in lbl):
-        return "rebate_coverage_ratio"
-    if (
-        "费销比" in combined
-        or "费用率" in combined
-        or (
-            "费用" in lbl
-            and "返利" not in lbl
-            and not any(
-                good in combined
-                for good in ("核销率", "回收率", "达标率", "覆盖率", "兑付率")
-            )
-        )
-    ):
+    """历史草稿的有限兼容。新草稿一律使用 SQL 产生的 signal。"""
+    if not value or "待核" in value:
+        return ""
+    if "净销售" in label or label == "销售额同比":
+        if "同比" in label or "同比" in sub:
+            return "revenue_yoy"
+        if "环比" in label or "环比" in sub:
+            return "revenue_mom"
+    if label == "期间费用" and "费销比" in sub:
         return "expense_sales_ratio"
-    if "90天" in combined or "账龄" in lbl:
-        return "ar_aging_90d_ratio"
-    if "逾期" in lbl or "应收" in lbl or "欠款" in lbl:
-        return "ar_overdue_ratio"
-    if "赊销" in lbl:
-        return "credit_sales_ratio"
-    if "滞销" in lbl or "临期" in lbl or "积压" in lbl or "死货" in lbl:
-        return "slow_moving_sku_ratio"
-    if "周转" in lbl:
-        return "inventory_turnover_days"
-    if "流失" in lbl or "掉单" in lbl or "沉默" in lbl:
-        return "store_churn_rate"
-    if "铺货" in lbl or "铺市" in lbl:
-        return "sku_distribution_rate"
-    if "开单" in lbl or "活跃" in lbl or "门店" in lbl:
-        return "store_active_rate"
-    if "缺货" in lbl or "断货" in lbl:
-        return "stockout_ratio"
-    if "拜访" in lbl or "人效" in lbl:
-        return "rep_visit_completion"
-    if "同比" in combined:
-        return "revenue_yoy"
-    if "环比" in combined or "比上期" in combined or "涨跌" in lbl:
-        return "revenue_mom"
-    if "预警" in lbl or "风险" in lbl:
-        return "store_churn_rate"
-    return "revenue_mom"
+    if "%" not in value:
+        return ""
+    return {
+        "销退率": "return_rate",
+        "前台毛利率": "gross_margin_rate",
+        "逾期应收占比": "ar_overdue_ratio",
+        "沉默/流失门店占比": "store_churn_rate",
+        "活跃门店占比": "store_active_rate",
+        "返利覆盖率": "rebate_coverage_ratio",
+    }.get(label, "")
 
 
 def _infer_metric_signal(metric: AdvisorMetric, mcode: str) -> tuple[str, str]:
-    """结合显式涨跌幅度、指标口径阈值与本机 tone 判定真实方向与异常等级。"""
-    combined = f"{metric.label} {metric.value} {metric.sub}".strip()
-    has_signed_delta = bool(
-        re.search(r"[+-]\d+(?:\.\d+)?\s*(?:%|pct|pp|个点|百分点)", combined, flags=re.IGNORECASE)
-    )
-    if has_signed_delta:
-        return _infer_direction_and_band(combined)
-
-    m_pct = re.search(r"(\d+(?:\.\d+)?)\s*%", str(metric.value or ""))
-    pct_val = float(m_pct.group(1)) if m_pct else None
-    tone = str(metric.tone or "neutral").lower()
-
-    # 负向风险指标无显式正负变化时按阈值与 tone 判高位（up），防“流失/逾期/滞销”误判成 down
-    if mcode == "return_rate":
-        if pct_val is not None:
-            if pct_val >= 10.0:
-                return "up", "extreme"
-            if pct_val >= 5.0:
-                return "up", "sharp"
-            if pct_val >= 3.0:
-                return "up", "moderate"
-            return "flat", "normal"
-        if tone == "bad":
-            return "up", "sharp"
-        if tone == "warn":
-            return "up", "moderate"
+    """绝对水平不是趋势；颜色、标题、金额变动一律不得参与比率方向投票。"""
+    signal = metric.signal
+    if signal is None:
+        if mcode in {"revenue_mom", "revenue_yoy"}:
+            return _infer_direction_and_band(metric.sub)
         return "neutral", "normal"
-
-    if mcode == "expense_sales_ratio":
-        if pct_val is not None:
-            if pct_val >= 12.0 or tone == "bad":
-                return "up", "sharp"
-            if pct_val >= 8.0 or tone == "warn":
-                return "up", "moderate"
-            return "flat", "normal"
-        if tone == "bad":
-            return "up", "sharp"
-        if tone == "warn":
-            return "up", "moderate"
+    if signal.delta is None:
         return "neutral", "normal"
-
-    if mcode in _NEGATIVE_RISK_METRICS:
-        if tone == "bad":
-            return "up", "sharp"
-        if tone == "warn":
-            return "up", "moderate"
-        if pct_val is not None and pct_val >= 30.0:
-            return "up", "sharp"
-        if pct_val is not None and pct_val >= 15.0:
-            return "up", "moderate"
+    change = signal.delta
+    if change == 0:
         return "flat", "normal"
-
-    direction, band = _infer_direction_and_band(combined)
-    if direction != "neutral":
-        return direction, band
-
-    if mcode == "gross_margin_rate":
-        if pct_val is not None:
-            if pct_val < 10.0 or tone == "bad":
-                return "down", "sharp"
-            if pct_val < 15.0 or tone == "warn":
-                return "down", "moderate"
-            return "flat", "normal"
-        if tone == "bad":
-            return "down", "sharp"
-        if tone == "warn":
-            return "down", "moderate"
-
-    if tone == "bad":
-        return "down", "sharp"
-    if tone == "warn":
-        return "down", "moderate"
-    return "neutral", "normal"
+    thresholds = (30, 15, 5) if signal.denominator == "baseline_net_sales" else (8, 4, 1.5)
+    size = abs(change)
+    band = (
+        "extreme" if size >= thresholds[0] else "sharp" if size >= thresholds[1]
+        else "moderate" if size >= thresholds[2] else "mild"
+    )
+    return ("up" if change > 0 else "down"), band
 
 
 def _format_clean_local_fact(metric: AdvisorMetric) -> str:
@@ -2690,56 +2598,27 @@ def _format_clean_local_fact(metric: AdvisorMetric) -> str:
     return f"{lbl} {val}（{sub}）".strip()
 
 
-_BULLET_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("CAT", re.compile(r"(?:分部毛利(?:偏低)?|品类|品牌)[^【\n]{0,6}【([^】]{1,36})】")),
-    (
-        "STORE",
-        re.compile(r"(?:欠款客户|沉默/流失重点店|停购老店|门店|客户)[^【\n]{0,6}【([^】]{1,36})】"),
-    ),
-    (
-        "SKU",
-        re.compile(r"(?:主力商品|单品[^【\n]{0,4}|临期批次|过期死货)[^【\n]{0,6}【([^】]{1,36})】"),
-    ),
-)
-
-
-def _extract_bullet_entities(
-    bullets: list[str],
-    existing_values: set[str],
-) -> list[tuple[str, str, str]]:
-    """从本机确定性 bullets 中抽取匿名实体候选，返回 [(kind, real_name, metric_code), ...]。"""
-    out: list[tuple[str, str, str]] = []
-    seen = set(existing_values)
-    for b in bullets[:10]:
-        s = str(b or "")
-        for kind, pat in _BULLET_ENTITY_PATTERNS:
-            m = pat.search(s)
-            if not m:
-                continue
-            name = m.group(1).strip()[:40]
-            if not name or name in seen:
-                continue
-            seen.add(name)
-            if kind == "CAT":
-                mc = "gross_margin_rate"
-            elif kind == "STORE":
-                mc = "ar_overdue_ratio" if ("欠款" in s or "应收" in s) else "store_churn_rate"
-            else:
-                mc = (
-                    "slow_moving_sku_ratio"
-                    if ("临期" in s or "过期" in s)
-                    else "sku_distribution_rate"
-                )
-            out.append((kind, name, mc))
-            if len(out) >= 4:
-                return out
-    return out
-
-
 def _opaque_owner_user_id(tenant_id: str, user_id: str) -> str:
     """将公司内部 user_id 单向哈希为不含 PII 的租户内用户标识，用于云端跨用户隔离。"""
     digest = hashlib.sha256(f"{tenant_id}\x1f{user_id}".encode("utf-8")).hexdigest()[:24]
     return f"u_{digest}"
+
+
+def cloud_signal_metrics(draft: AdvisorChatResponse) -> list[tuple[AdvisorMetric, str]]:
+    """路由与报文共用同一组可用指标。无指标时本地回答，不发送空诊断。"""
+    accepted: list[tuple[AdvisorMetric, str]] = []
+    for m in draft.metrics[:12]:
+        if m.signal is not None:
+            mcode: str = m.signal.code
+        elif draft.query_scope is None:
+            mcode = _metric_label_to_code(m.label, value=m.value, sub=m.sub)
+        else:
+            continue
+        # 协议暂不接收费销比，也不为未知指标伪造营收环比。
+        if not mcode or mcode == "expense_sales_ratio":
+            continue
+        accepted.append((m, mcode))
+    return accepted
 
 
 def build_cloud_signal_bundle(
@@ -2797,41 +2676,18 @@ def build_cloud_signal_bundle(
         local_entity_map[tok] = real_name[:40]
         return tok
 
-    # 若草稿里已有明确「前台毛利率」卡，跳过纯金额「已核毛利一」卡片以避免重复贴假毛利率标签
-    has_explicit_margin_rate_card = any(
-        "毛利率" in str(m.label or "") for m in local_draft.metrics[:12]
-    )
-    has_explicit_churn_card = any(
-        ("流失" in str(m.label or "") or "沉默" in str(m.label or ""))
-        for m in local_draft.metrics[:12]
-    )
-
     deteriorate_votes = 0
     improve_votes = 0
     abnormal_topics: list[tuple[int, str]] = []
     band_weight = {"extreme": 4, "sharp": 3, "moderate": 2, "mild": 1, "high": 3, "low": 2}
 
-    slot_num = 0
-    for m in local_draft.metrics[:12]:
-        if (
-            has_explicit_margin_rate_card
-            and "毛利一" in str(m.label or "")
-            and "%" not in str(m.value or "")
-            and "毛利率" not in str(m.label or "")
-            and "毛利率" not in str(m.sub or "")
-        ):
-            continue
-        if (
-            has_explicit_churn_card
-            and "预警" in str(m.label or "")
-            and "流失" not in str(m.label or "")
-        ):
-            continue
-        slot_num += 1
-        slot = f"F{slot_num}"
-        mcode = _metric_label_to_code(m.label, value=m.value, sub=m.sub)
+    for m, mcode in cloud_signal_metrics(local_draft):
+        slot = f"F{len(signal_facts) + 1}"
         direction, band = _infer_metric_signal(m, mcode)
 
+        # 绝对水平触线可调整关注主题，不得据此把风险水平渲染为趋势变化。
+        if m.signal and m.signal.high_risk and (topic := _METRIC_CODE_TO_PRIMARY_TOPIC.get(mcode)):
+            abnormal_topics.append((3, topic))
         # 按指标正负属性统计经营恶化 vs 改善（退货/逾期/流失上升 = 恶化！）
         if mcode in _NEGATIVE_RISK_METRICS:
             if direction == "up":
@@ -2856,51 +2712,15 @@ def build_cloud_signal_bundle(
             "direction": direction,
             "magnitude_band": band,
         }
-        if (
-            m.sub
-            and ("门店" in m.label or "客户" in m.label)
-            and not re.match(r"^(?:沉默|活跃|开单|\d+)", m.sub.strip())
-        ):
-            etok = _alloc_entity("STORE", m.sub.strip())
-            if etok:
-                fact["entity_token"] = etok
+        # 只有筛选后的实际实体才能约束相应指标，禁止从无关的要点中借用名称。
+        scope = local_draft.query_scope
+        entity = m.signal.entity if m.signal else None
+        if not entity and scope and (scope.sku or scope.category):
+            entity = ("SKU", scope.sku) if scope.sku else ("CAT", scope.category or "")
+        if entity and (etok := _alloc_entity(*entity)):
+            fact["entity_token"] = etok
         signal_facts.append(fact)
         local_fact_map[slot] = _format_clean_local_fact(m)
-
-    # 仅对多维体检/深度诊断从本机 bullets 补充匿名实体槽位（绑定到同指标事实，不额外编造假指标）
-    if (
-        local_draft.intent
-        in {"business_health_diagnosis", "margin_waterfall", "expenses", "alerts"}
-        and local_draft.bullets
-    ):
-        extracted = _extract_bullet_entities(
-            list(local_draft.bullets), set(local_entity_map.values())
-        )
-        for kind, real_name, ent_mc in extracted:
-            target_fact = next(
-                (
-                    f
-                    for f in signal_facts
-                    if f["metric_code"] == ent_mc and "entity_token" not in f
-                ),
-                None,
-            )
-            if target_fact is not None:
-                etok = _alloc_entity(kind, real_name)
-                if etok:
-                    target_fact["entity_token"] = etok
-
-    if not signal_facts:
-        direction, band = _infer_direction_and_band(local_draft.reply)
-        signal_facts.append(
-            {
-                "slot": "F1",
-                "metric_code": "revenue_mom",
-                "direction": direction,
-                "magnitude_band": band,
-            }
-        )
-        local_fact_map["F1"] = "当期核心经营台账摘要"
 
     # 对全盘体检与综合预警，依据真实检出的最严重病灶动态置顶 topic_codes（最多 3 个）
     if (
@@ -2924,7 +2744,9 @@ def build_cloud_signal_bundle(
     elif improve_votes > 0 and deteriorate_votes > 0:
         posture = "volatile"
     else:
-        posture = "stable"
+        posture = (
+            "stable" if any(f["direction"] == "flat" for f in signal_facts) else "unknown"
+        )
 
     proto = "2" if str(protocol_version) == "2" else "1"
     packet: dict[str, Any] = {
@@ -3599,6 +3421,31 @@ def _decrypt_and_assemble_reply(
         | set(method_consts.keys())
     )
 
+    conflict_rules = any(it.conflict_flag for it in ctx.local_draft.judgment_context)
+    fact_refs = re.compile(r"\{\{(F\d+)\}\}")
+    directions = {
+        "up": re.compile("上涨|上升|增长|回升|走高|攀升|飙升|抬升|增加|翻倍|暴涨"),
+        "down": re.compile("下降|下跌|下滑|回落|走低|减少|降幅|暴跌|萎缩"),
+        "flat": re.compile("持平|不变|无变化|没有变化|平稳"),
+    }
+
+    def _facts_match(text: str, slot: str = "") -> bool:
+        # 论断只能引用自身。标题和根因中的变化也须绑定已声明的、方向一致的事实。
+        prose = "".join(unicodedata.normalize("NFKC", _strip_invisible_cf(text)).split())
+        refs = set(fact_refs.findall(prose))
+        if slot and refs != {slot}:
+            return False
+        if not slot and not refs.issubset(claim_slots):
+            return False
+        for direction, pattern in directions.items():
+            if pattern.search(prose) and (
+                not refs or any(fact_dir_map[ref] != direction for ref in refs)
+            ):
+                return False
+        return True
+
+    claim_slots: set[str] = set()
+
     # 本地纵深复检（R4 P2-B + R8 P1-1）：禁裸数字/代号/Cf，占位符、followups、常量与引用摘要全校验
     def _local_defense_ok() -> bool:
         if not method_consts_valid:
@@ -3618,9 +3465,12 @@ def _decrypt_and_assemble_reply(
             if sl not in fact_dir_map or sd != fact_dir_map[sl]:
                 return False
             stmt = cl.get("statement")
-            if stmt is not None and not isinstance(stmt, str):
+            # WO-49 K07：实数诊断存在时论断必须可追溯——陈述不得为空且必须引用自身槽位，
+            # 阻断「声明 F1 下降、正文却渲染 F2 事实」的错绑
+            if not isinstance(stmt, str) or not _facts_match(stmt, sl):
                 return False
-            prose_parts.append(stmt or "")
+            claim_slots.add(sl)
+            prose_parts.append(stmt)
         raw_roots = reply_obj.get("root_causes")
         if raw_roots is not None and (
             not isinstance(raw_roots, list) or any(not isinstance(x, str) for x in raw_roots)
@@ -3657,6 +3507,15 @@ def _decrypt_and_assemble_reply(
             if fu_lbl is not None and not isinstance(fu_lbl, str):
                 return False
             prose_parts.append(fu_lbl or "")
+        if not _facts_match(raw_hl or "") or any(
+            not _facts_match(root) for root in raw_roots or []
+        ):
+            return False
+        # 建议可描述期望目标，引用的事实仍必须来自诊断论断。
+        for part in prose_parts:
+            normalized = unicodedata.normalize("NFKC", _strip_invisible_cf(part))
+            if not claim_slots.issuperset(fact_refs.findall(normalized)):
+                return False
         if not _validate_cloud_or_byok_prose(prose_parts, allowed_ph, allow_digits=False):
             return False
 
@@ -3757,7 +3616,6 @@ def _decrypt_and_assemble_reply(
         for w in (reply_obj.get("risk_warnings") or [])
         if str(w).strip()
     ]
-
     # P1-2：保留本机账本证据（三因子毛利拆解、口径提醒、分部/客户明细），不被云端覆盖丢弃
     local_evidence_lines = [
         (b if b.startswith(("【", "[")) else f"【本机核验】{b}")
@@ -3812,6 +3670,9 @@ def _decrypt_and_assemble_reply(
         f"新经销{tier_lbl}结合本机脱敏信号分析",
         "所有业务数值均由本机账本确定性回填，脱敏过程零原单外传",
     ]
+    # WO-49 K08：本机存在红线冲突规矩时，云端结论必须在披露层显式提醒（出口门复核依据）
+    if conflict_rules:
+        disc_parts.append("注意：本机发现公司规则冲突，请先核对下方规则依据")
     if degraded:
         disc_parts.append("提示：已自动切换专家档位完成分析")
 
@@ -3821,7 +3682,7 @@ def _decrypt_and_assemble_reply(
             "reply": reply_text,
             "bullets": merged_bullets[:12],
             "suggestions": merged_suggestions,
-            "judgment_context": kb_items[:8],
+            "judgment_context": kb_items,
             "disclosure": " · ".join(disc_parts),
             "cloud_credits_charged": auth_credits_charged,
             "cloud_balance_credits": safe_balance_credits,
@@ -4588,6 +4449,7 @@ def run_byok_advisor_reply(
 
         if not hl:
             return _fallback_byok("返回结论标题为空")
+        conflict_rules = any(it.conflict_flag for it in local_draft.judgment_context)
         allowed_ph = set(local_fact_map.keys()) | set(local_entity_map.keys())
         if not _validate_cloud_or_byok_prose([hl, *bls], allowed_ph, allow_digits=False):
             return _fallback_byok("模型输出含未授权数字、内部代号或格式异常")
@@ -4619,6 +4481,11 @@ def run_byok_advisor_reply(
                 "disclosure": (
                     f"自有大模型分析（{cfg.byok_model} · 不消耗专家额度 · "
                     "仅分析您的自有账本，不含新经销行业知识库与专家智囊库）"
+                    + (
+                        " · 注意：本机发现公司规则冲突，请先核对下方规则依据"
+                        if conflict_rules
+                        else ""
+                    )
                 ),
             }
         )

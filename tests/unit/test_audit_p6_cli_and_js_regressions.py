@@ -15,6 +15,7 @@ import pytest
 from shangmao.cli_cmds.runtime_ops import _check_port_available
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+INTERNAL_TREE = (REPO_ROOT / "scripts/build_public_tree.py").is_file()
 pytestmark = pytest.mark.unit
 
 
@@ -367,9 +368,11 @@ Promise.resolve(readyCb()).then(() => {
         )
         assert vm_chk.returncode == 0, vm_chk.stderr or vm_chk.stdout
 
-    ai_handover = (REPO_ROOT / "AI_HANDOVER.md").read_text(encoding="utf-8")
-    assert "PC 11 大视角驾驶舱" in ai_handover
-    assert "PC 十视角" not in ai_handover
+    entry = "AI_HANDOVER.md" if INTERNAL_TREE else "START_HERE.md"
+    handover = (REPO_ROOT / entry).read_text(encoding="utf-8")
+    expected = "PC 11 大视角驾驶舱" if INTERNAL_TREE else "PC 11 大视角经营驾驶舱"
+    assert expected in handover
+    assert "PC 十视角" not in handover
 
     for auth_js in (
         "src/shangmao/api/static/auth/setup.js",
@@ -399,7 +402,8 @@ def test_p6_e2e10_living_docs_consistency() -> None:
     remote_guide = (REPO_ROOT / "docs/remote-access-guide.md").read_text(encoding="utf-8")
     assert "uv run smb setup-security" in remote_guide
 
-    pub_readme = (REPO_ROOT / "docs/public-readme.md").read_text(encoding="utf-8")
+    readme = "docs/public-readme.md" if INTERNAL_TREE else "README.md"
+    pub_readme = (REPO_ROOT / readme).read_text(encoding="utf-8")
     assert "11 大驾驶舱视角" in pub_readme
     assert "11 大经营驾驶舱视角" in pub_readme
 

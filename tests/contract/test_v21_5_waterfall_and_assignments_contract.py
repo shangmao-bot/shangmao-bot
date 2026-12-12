@@ -152,7 +152,7 @@ def test_zhoupu_v215_adjustments_3tier_assignments_and_v2_waterfall(
         )
         assert assign_cnt == 1
 
-    # V2 三因子毛利瀑布在单日对比（10-01 vs 11-01）下必须完全解锁可计算！
+    # 两笔独立实物退货无原单行成本。财务净额仍可核对，三因子归因须锁定。
     with rls_session(tid, "boss_test", "boss", engine=app_engine) as rs:
         wf = compute_gross_margin_waterfall_db(
             rs,
@@ -160,7 +160,11 @@ def test_zhoupu_v215_adjustments_3tier_assignments_and_v2_waterfall(
             baseline_period=("2026-10-01", "2026-10-01"),
             current_period=("2026-11-01", "2026-11-01"),
         )
-    assert wf.computable is True
+        from shangmao.reconcile.metrics import net_sales_cents
+
+        assert net_sales_cents(rs, tid, "2026-10-01", "2026-10-02") == 27000
+        assert net_sales_cents(rs, tid, "2026-11-01", "2026-11-02") == 33200
+    assert not wf.computable and wf.status == "locked_insufficient_cost_coverage"
     assert wf.invalid_line_count == 0
-    assert wf.baseline_sales_cents == 27000
-    assert wf.current_sales_cents == 33200
+    assert wf.excluded_missing_cost_disclosure.baseline_excluded_sales_cents == 3000
+    assert wf.excluded_missing_cost_disclosure.current_excluded_sales_cents == 3200

@@ -318,8 +318,8 @@ def _run_growth_risk_patrol(
 
     硬约束：
     - 诊断取数全部在独立只读 PG 事务（transaction_read_only=on + FORCE RLS）中运行；
-    - 严守克制底线：仅当 status == 'actionable' 时落信号，绝不把 hold_no_action/待核误报成告警；
-    - 财务/主动控供/赊销类信号落 S4（数据库 FORCE RLS 仅对管理/财务/运营可见，业务员零可见），
+    - 严守克制底线：仅在诊断证据支持对应问题时落信号，绝不把 hold_no_action/待核误报成告警；
+    - 回款异常落 sf_02（管理、财务可见），主动控供与压货风险落 S4，
       换人交接断档与老店假流失落 S5（绑定 billing_customer_id，业务员仅见本人辖区）；
     - 每日每租户至多落 3 条高价值增长信号，绝不刷屏，并同步留存不可变诊断快照喂给飞轮。
     """
@@ -350,21 +350,27 @@ def _run_growth_risk_patrol(
                 """
                 SELECT v.canonical_key,
                        MAX(v.name) AS store_name,
-                       MAX(o.billing_customer_id) AS billing_customer_id,
+                       (ARRAY_AGG(o.billing_customer_id ORDER BY o.business_date DESC,
+                                  o.order_id DESC))[1] AS billing_customer_id,
                        COUNT(DISTINCT o.business_date) AS order_days,
                        COALESCE(SUM(l.trade_qty * l.trade_unit_price_cents), 0) AS total_sales_cents
                 FROM std_sales_orders o
                 JOIN v_canonical_customers v
                   ON v.tenant_id = o.tenant_id
                  AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
-                LEFT JOIN std_sales_order_lines l
+                JOIN std_sales_order_lines l
                   ON l.tenant_id = o.tenant_id
-                 AND l.order_id = o.order_id
+                 AND l.order_id = o.order_id AND NOT l.is_free_gift
                 WHERE o.tenant_id = :t
                   AND o.order_status = 'confirmed'
                   AND NOT o.is_reversal
                   AND o.business_date >= :d0
                   AND o.business_date <= :as_of
+                  AND NOT EXISTS (
+                      SELECT 1 FROM std_sales_orders rv
+                       WHERE rv.tenant_id = o.tenant_id AND rv.is_reversal
+                         AND rv.order_status = 'confirmed' AND rv.original_doc_id = o.order_id
+                         AND rv.business_date <= :as_of)
                 GROUP BY v.canonical_key
                 HAVING COUNT(DISTINCT o.business_date) >= 3
                 ORDER BY COALESCE(SUM(l.trade_qty * l.trade_unit_price_cents), 0) DESC,
@@ -498,8 +504,16 @@ def _run_growth_risk_patrol(
                                     "skill_id": c_rep.skill_id,
                                     "store_ck": store_ck,
                                     "store_name": store_nm,
-                                    "billing_customer_id": None,
-                                    "signal_code": "S4",
+                                    "billing_customer_id": (
+                                        bill_cid if c_stage == "cash_collection_match" else None
+                                    ),
+                                    "signal_code": (
+                                        "sf_02" if c_stage == "cash_collection_match" else "S4"
+                                    ),
+                                    "evidence_docs": [
+                                        e.record_id for e in c_rep.case_evidence
+                                        if e.evidence_id == "EV-CS-CUR" and e.record_id
+                                    ] if c_stage == "cash_collection_match" else [],
                                     "severity": "high",
                                     "title": (
                                         f"【日巡检·赊销压货】「{store_nm}」"
@@ -578,6 +592,8 @@ def _run_growth_risk_patrol(
 
     for _prio, _neg_sales, meta, rep_obj in chosen:
         dedup_key = f"v2_growth:{meta['skill_id']}:{meta['store_ck']}"
+        if meta["signal_code"] == "sf_02":
+            dedup_key += ":cash_collection_match"
         try:
             with session.begin_nested():
                 res = upsert_signal_event(
@@ -592,7 +608,7 @@ def _run_growth_risk_patrol(
                     detail=meta["detail"],
                     billing_customer_id=meta["billing_customer_id"],
                     amount_cents=None,
-                    evidence_docs=[],
+                    evidence_docs=meta.get("evidence_docs", []),
                     reopen_if_closed=True,
                 )
                 snap = record_diagnosis_snapshot_db(

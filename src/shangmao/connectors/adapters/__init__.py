@@ -938,7 +938,7 @@ def is_source_integrity_ok(receipt: dict[str, Any]) -> tuple[bool, str]:
     pending_ret_cnt = int(breakdown.get("pending_return_headers") or 0)
     has_unattrib_ret = bool(gaps.get("has_unattributed_pending_return"))
     ctrl_check = st.get("official_control_check")
-
+    report_check = st.get("report_control_check")
     if integrity_status == "control_total_mismatch" or (
         isinstance(ctrl_check, dict) and ctrl_check.get("status") == "mismatch"
     ):
@@ -954,6 +954,17 @@ def is_source_integrity_ok(receipt: dict[str, Any]) -> tuple[bool, str]:
         return False, "source_incomplete"
     if ambiguous_cnt > 0 or pending_ret_cnt > 0 or has_unattrib_ret:
         return False, "pending_source_items"
+    if report_check and report_check.get("matched") is not True:
+        if report_check.get("status") == "pending_quarantine":
+            return False, "pending_source_items"
+        if report_check.get("status") == "skipped_existing":
+            return False, "skipped_existing"
+        return False, "report_control_mismatch"
+    verified = st.get("verified_metrics")
+    if st.get("reconciliation_scope") == "sales_and_returns" and verified and not all(
+        verified.values()
+    ):
+        return False, "partial_controls"
     if integrity_status == "verified":
         if isinstance(ctrl_check, dict):
             if ctrl_check.get("status") == "matched" and ctrl_check.get("matched") is True:
@@ -1174,6 +1185,19 @@ def render_finance_signoff_markdown(report_dict: dict[str, Any]) -> str:
     elif report_dict.get("contract_status") == "blocked":
         blockers = "; ".join(str(x) for x in (report_dict.get("blocking_errors") or []))
         verdict = f"已阻断（契约门禁拦截，未写库，禁止签收；{blockers or '见阻塞原因'}）"
+    elif pending_q > 0 or status in (
+        "quarantine_pending",
+        "duplicate_batch_skipped_with_pending_quarantine",
+    ):
+        verdict = (
+            f"未核平（含 {pending_q} 行待核挂起未进入正式表；请先解挂回放后再财务终签）"
+        )
+    elif source_reason == "partial_controls":
+        verdict = "未核平（仅部分指标有独立控制数，禁止整批签收）"
+    elif source_reason == "skipped_existing":
+        verdict = "未核平（有交易行已在其他批次入账，请跨批核对，禁止整批签收）"
+    elif source_reason == "report_control_mismatch":
+        verdict = f"未核平（报表金额与控制数不符，禁止签收。{st['report_control_check']['note']}）"
     elif source_reason == "control_total_mismatch":
         ctrl_note = (
             (st.get("official_control_check") or {}).get("note")
@@ -1182,19 +1206,19 @@ def render_finance_signoff_markdown(report_dict: dict[str, Any]) -> str:
         )
         verdict = f"未核平（{ctrl_note or '官方控制总数核对不一致'}，禁止直接签收）"
     elif source_reason == "source_incomplete":
-        verdict = "未核平（来源分页或覆盖完整性异常，禁止直接签收）"
+        if st.get("settlement_grain") and ret_raw is None:
+            sales_note = (
+                "退前销售已核平" if st.get("verified_metrics", {}).get("sales")
+                else "退前销售待核"
+            )
+            verdict = f"未核平（{sales_note}，退货与净销售待核，禁止整批签收）"
+        else:
+            verdict = "未核平（来源分页或覆盖完整性异常，禁止直接签收）"
     elif source_reason == "pending_source_items":
         pending_ret_disp = pending_ret_cnt or (1 if has_unattributed_pending_ret else 0)
         verdict = (
             f"未核平（存在歧义待核行 {ambiguous_cnt} 条 / "
             f"待核退单 {pending_ret_disp} 张未确认，禁止直接签收）"
-        )
-    elif pending_q > 0 or status in (
-        "quarantine_pending",
-        "duplicate_batch_skipped_with_pending_quarantine",
-    ):
-        verdict = (
-            f"未核平（含 {pending_q} 行待核挂起未进入正式表；请先解挂回放后再财务终签）"
         )
     elif row_count_reconciled is True and source_ok and reconciled is True:
         if not has_sales_control and has_hdr_control:
@@ -1315,6 +1339,13 @@ def render_finance_signoff_markdown(report_dict: dict[str, Any]) -> str:
         else "-"
     )
     ctrl_check = st.get("official_control_check")
+    if verified := st.get("verified_metrics"):
+        grain = "按行" if st["settlement_grain"] == "line" else "按合计"
+        checks = " / ".join(
+            f"{title}{'已核' if verified[key] else '待核'}"
+            for key, title in (("sales", "销售"), ("returns", "退货"), ("net", "净销"))
+        )
+        lines.append(f"- **本批报表复核**（{grain}结算） {checks}")
     ctrl_check_line = (
         f"；核对：`{ctrl_check.get('status')}`（{ctrl_check.get('note') or '-'}）"
         if isinstance(ctrl_check, dict)
@@ -1346,7 +1377,9 @@ def render_finance_signoff_markdown(report_dict: dict[str, Any]) -> str:
         )
     elif (
         report_dict.get("contract_status") == "blocked"
-        or source_reason in ("control_total_mismatch", "source_incomplete")
+        or source_reason in (
+            "control_total_mismatch", "source_incomplete", "report_control_mismatch"
+        )
     ):
         lines.extend(
             [
@@ -1371,6 +1404,21 @@ def render_finance_signoff_markdown(report_dict: dict[str, Any]) -> str:
                 "- **暂存复核人**：______________　**日期**：____-__-__",
             ]
         )
+    elif source_reason == "skipped_existing":
+        lines.extend([
+            "## 5. 财务现场签收确认（禁止整批签收）",
+            "- 请先核对跨批复用的交易行，不能仅按本批新增金额签收。",
+        ])
+    elif source_reason == "partial_controls":
+        lines.extend([
+            "## 5. 财务现场签收确认（禁止整批签收）",
+            "- 请补齐缺失指标的官方控制数后重新核对。",
+        ])
+    elif st.get("reconciliation_scope") == "sales_only":
+        lines.extend([
+            "## 5. 财务现场签收确认（仅限核对退前销售）",
+            "- 本次未提供退货表，退货与净销待核，禁止整批签收。",
+        ])
     elif row_count_reconciled is not True:
         lines.extend(
             [

@@ -545,15 +545,25 @@ def evaluate_expiry_clearance(
     inv_rows = session.execute(
         text(
             """
-SELECT DISTINCT ON (s.warehouse_id, s.product_id)
-       s.snapshot_id, s.warehouse_id, s.product_id, s.on_hand, s.expiry_date,
+WITH latest AS (
+    SELECT DISTINCT ON (warehouse_id, product_id)
+           snapshot_id, warehouse_id, product_id, on_hand, expiry_date, expiry_lots
+    FROM std_inventory_snapshots
+    WHERE tenant_id = :t AND snapshot_date <= :as_of
+    ORDER BY warehouse_id, product_id, snapshot_date DESC, snapshot_id DESC
+)
+SELECT s.snapshot_id, s.warehouse_id, s.product_id,
+       CASE WHEN s.expiry_lots IS NULL THEN s.on_hand ELSE lot.on_hand END,
+       CASE WHEN s.expiry_lots IS NULL THEN s.expiry_date ELSE lot.expiry_date END,
        w.name AS warehouse_name, w.warehouse_type, w.is_sellable,
-       p.sku, p.name AS product_name, p.unit_cost_cents, p.attr_tags
-FROM std_inventory_snapshots s
+       p.sku, p.name AS product_name,
+       CASE WHEN s.expiry_lots IS NULL THEN p.unit_cost_cents ELSE lot.unit_cost_cents END,
+       p.attr_tags, s.expiry_date AS earliest
+FROM latest s
+LEFT JOIN LATERAL jsonb_to_recordset(s.expiry_lots)
+    AS lot(on_hand numeric, expiry_date date, unit_cost_cents bigint) ON TRUE
 LEFT JOIN std_warehouses w ON w.warehouse_id = s.warehouse_id AND w.tenant_id = :t
 LEFT JOIN std_products p ON p.product_id = s.product_id AND p.tenant_id = :t
-WHERE s.tenant_id = :t AND s.snapshot_date <= :as_of
-ORDER BY s.warehouse_id, s.product_id, s.snapshot_date DESC, s.snapshot_id DESC
 """
         ),
         {"t": t_id, "as_of": as_of_date},
@@ -566,8 +576,7 @@ ORDER BY s.warehouse_id, s.product_id, s.snapshot_date DESC, s.snapshot_id DESC
     tier_missing_cost_counts: dict[str, int] = dict.fromkeys((*_VALID_TIERS, "damaged_isolated"), 0)
 
     disclosures: list[str] = [
-        "当前库存快照按仓库×商品日粒度记录最新效期；"
-        "如同一仓库内同商品存在多批次未分批建档，请以仓内实批为准"
+        "按仓库和商品的最新快照逐批核算。未分批建档的历史快照请以仓内实批为准"
     ]
     invisible_discs: list[str] = []
     unsellable_discs: list[str] = []
@@ -607,8 +616,15 @@ ORDER BY s.warehouse_id, s.product_id, s.snapshot_date DESC, s.snapshot_id DESC
         prod_name,
         cost_raw,
         attr_tags,
+        earliest,
     ) in inv_rows:
-        on_hand = Decimal(str(on_hand_raw)) if on_hand_raw is not None else Decimal("0")
+        if on_hand_raw is None:
+            missing_expiry_discs.append(
+                f"{wh_name}/{sku} 最早效期 {earliest or expiry_dt}，"
+                "缺批次实物数量，临期数量与货值待核"
+            )
+            continue
+        on_hand = Decimal(str(on_hand_raw))
         if on_hand <= 0:
             continue
 
@@ -688,6 +704,12 @@ ORDER BY s.warehouse_id, s.product_id, s.snapshot_date DESC, s.snapshot_id DESC
             continue
 
         if expiry_dt is None:
+            if earliest:
+                missing_expiry_discs.append(
+                    f"{wh_label}/{sku_label} 最早效期 {earliest}，"
+                    "未分配批次的临期数量与货值待核"
+                )
+                continue
             missing_expiry_discs.append(
                 f"可售仓 {wh_label}/{sku_label} 有库存（{on_hand}）但缺效期数据，无法判定临期档位"
             )

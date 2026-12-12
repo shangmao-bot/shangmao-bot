@@ -11,13 +11,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from shangmao.ontology.concepts import Disclosure, _get_concept_params, _same_session_disclosure
-from shangmao.ontology.primitives import run_primitive
+from shangmao.ontology.primitives import customer_dim_join_sql, run_primitive
 from shangmao.orchestrator.meeting_fsm import Conclusion
 
 
@@ -96,6 +96,9 @@ def fact_attribution(
     baseline_period: tuple[str, str],
     *,
     sku: str | None = None,
+    category: str | None = None,
+    dimension_as_of: Literal["event_date", "current"] = "event_date",
+    as_of_date: str | None = None,
     dim_key: str | None = None,
     dim_node_code: str | None = None,
 ) -> AttributionResult:
@@ -108,6 +111,9 @@ def fact_attribution(
         group_by_dim=dim_key,
         filter_dim_node=dim_node_code,
         entity_filter=sku,
+        product_category=category,
+        dimension_as_of=dimension_as_of,
+        as_of_date=as_of_date,
     )
     base_res = run_primitive(
         session,
@@ -117,6 +123,9 @@ def fact_attribution(
         group_by_dim=dim_key,
         filter_dim_node=dim_node_code,
         entity_filter=sku,
+        product_category=category,
+        dimension_as_of=dimension_as_of,
+        as_of_date=as_of_date,
     )
     cur_cov = cur_res.extra_metrics.get("return_coverage") or {"complete": True}
     base_cov = base_res.extra_metrics.get("return_coverage") or {"complete": True}
@@ -124,7 +133,8 @@ def fact_attribution(
     base_cents: int | None = int(base_res.total) if base_res.total is not None else None
     delta_cents: int | None = (
         cur_cents - base_cents
-        if (cur_cents is not None and base_cents is not None)
+        if (cur_cents is not None and base_cents is not None
+            and cur_cov.get("comparable", True) and base_cov.get("comparable", True))
         else None
     )
     change_pct: float | None = (
@@ -135,24 +145,42 @@ def fact_attribution(
     params = _get_concept_params(session, tenant_id, "fact_attribution")
     threshold_pct = float(params.get("drop_threshold_pct", 15))
 
+    fact_date = "(COALESCE(m.confirmed_at, f.created_at) AT TIME ZONE 'Asia/Shanghai')::date"
+    dim_join = ""
+    if dim_key and dim_node_code:
+        dim_join = customer_dim_join_sql(
+            fact_date if dimension_as_of == "event_date" else "CAST(:as_of AS date)",
+            "f.customer_id", join_kind="JOIN", node_code_param=":node",
+        )
+    evidence_scope = {
+        "t": tenant_id, "sku": sku, "category": category, "dk": dim_key,
+        "node": dim_node_code, "as_of": as_of_date or current_period[1],
+        "ps": current_period[0], "pe": current_period[1],
+    }
     fact_rows = (
         session.execute(
             text(
-                """
-                SELECT DISTINCT f.fact_id, c.name AS customer_name, f.fact_text, f.fact_kind,
+                f"""
+                SELECT DISTINCT f.fact_id, f.customer_id, c.name AS customer_name,
+                       f.fact_text, f.fact_kind,
                        m.matter_id
                 FROM kb_company_customer_facts f
                 JOIN std_customers c ON c.customer_id = f.customer_id
                 JOIN kb_customer_matters m ON m.matter_id = f.source_matter_id
                 LEFT JOIN kb_fact_product_tags t
                   ON t.tenant_id = f.tenant_id AND t.fact_id = f.fact_id
-                WHERE f.tenant_id = :t
+                LEFT JOIN std_products p ON p.tenant_id = f.tenant_id AND p.sku = t.canonical_sku
+                {dim_join}
+                WHERE f.tenant_id = :t AND m.status = 'confirmed'
+                  AND {fact_date} >= CAST(:ps AS date) AND {fact_date} < CAST(:pe AS date)
+                  AND {fact_date} <= CAST(:as_of AS date)
+                  AND (CAST(:category AS text) IS NULL OR p.base_category = :category)
                   AND (CAST(:sku AS text) IS NULL OR t.canonical_sku = CAST(:sku AS text))
                 ORDER BY f.fact_id DESC
                 LIMIT 20
                 """
             ),
-            {"t": tenant_id, "sku": sku},
+            evidence_scope,
         )
         .mappings()
         .all()
@@ -174,11 +202,19 @@ def fact_attribution(
                 "SELECT DISTINCT o.doc_no FROM kb_matter_order_links k"
                 " JOIN std_sales_order_lines l ON l.line_id = k.erp_order_line_id"
                 " JOIN std_sales_orders o ON o.order_id = l.order_id"
+                " JOIN std_products p ON p.product_id = l.product_id"
                 " WHERE k.tenant_id = :t AND k.matter_id = :m"
+                "   AND o.business_date >= CAST(:ps AS date)"
+                "   AND o.business_date < CAST(:pe AS date)"
+                "   AND o.business_date <= CAST(:as_of AS date)"
+                "   AND o.order_status = 'confirmed'"
+                "   AND COALESCE(o.delivery_store_id,o.billing_customer_id) = :cid"
+                "   AND (CAST(:sku AS text) IS NULL OR p.sku = :sku)"
+                "   AND (CAST(:category AS text) IS NULL OR p.base_category = :category)"
                 "   AND k.link_status = 'confirmed_by_ref'"
                 " ORDER BY o.doc_no"
             ),
-            {"t": tenant_id, "m": mid},
+            {**evidence_scope, "m": mid, "cid": fr["customer_id"]},
         ).all()
         verified_facts.append(
             {
@@ -209,17 +245,17 @@ def fact_attribution(
     if disc.note:
         unverified_causes.append(disc.note)
 
-    target_label = f"商品 {sku}" if sku else "经营范围"
+    target_label = f"商品 {sku}" if sku else (f"品类 {category}" if category else "经营范围")
     if cur_cents is None or base_cents is None or delta_cents is None:
         conclusion = Conclusion.INSUFFICIENT_EVIDENCE
-        unverified_causes.append("本期或基期缺少售后/退货覆盖，禁止将待核净销售归零或计算同比环比")
-        cur_txt = f"{cur_cents / 100:.2f} 元" if cur_cents is not None else "待核（缺退货覆盖）"
-        base_txt = f"{base_cents / 100:.2f} 元" if base_cents is not None else "待核（缺退货覆盖）"
+        unverified_causes.append("本期或基期采集覆盖不足，不能将待核金额归零或计算同比环比")
+        cur_txt = f"{cur_cents / 100:.2f} 元" if cur_cents is not None else "待核（覆盖不足）"
+        base_txt = f"{base_cents / 100:.2f} 元" if base_cents is not None else "待核（覆盖不足）"
         summary_text = (
             f"{target_label}在 {current_period[0]} 至 {current_period[1]} 净销售 {cur_txt}，"
             f"基期 {baseline_period[0]} 至 {baseline_period[1]} 净销售 {base_txt}，"
             f"变动待核（严守 NULL ≠ 0，禁止计算环比）；"
-            f"已核现场事实 {len(verified_facts)} 条，结论：{conclusion.value}。"
+            f"已核现场事实 {len(verified_facts)} 条，变动原因待核。"
         )
     else:
         if not verified_facts:
@@ -234,7 +270,7 @@ def fact_attribution(
             f"{target_label}在 {current_period[0]} 至 {current_period[1]} 净销售 "
             f"{cur_cents / 100:.2f} 元，基期 {baseline_period[0]} 至 {baseline_period[1]} "
             f"净销售 {base_cents / 100:.2f} 元，变动 {delta_cents / 100:.2f} 元；"
-            f"已核现场事实 {len(verified_facts)} 条，结论：{conclusion.value}。"
+            f"已核现场事实 {len(verified_facts)} 条，变动原因待核。"
         )
 
     return AttributionResult(

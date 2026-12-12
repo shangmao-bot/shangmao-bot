@@ -289,7 +289,7 @@ def scan_three_level_inversions_db(
         "  AND o.business_date >= :s AND o.business_date < :e_next "
     )
     effective_where = base_where + "  AND l.trade_unit_price_cents >= 0 "
-    eff_cost_sql = "NULLIF(COALESCE(NULLIF(l.unit_cost_cents, 0), NULLIF(p.unit_cost_cents, 0)), 0)"
+    eff_cost_sql = "NULLIF(l.unit_cost_cents, 0)"
 
     stats_params: dict[str, Any] = {
         "t": t_id,
@@ -391,7 +391,7 @@ def scan_three_level_inversions_db(
     is_truncated = l1_total_cnt > len(items)
     disclosures: list[str] = [
         "仅纳入已确认（confirmed）且未被红冲的正向非赠品销售行；"
-        "明细与汇总统一按整行实销收入 vs 整行成本核算（缺失行成本已回退商品主档正成本）；"
+        "明细与汇总统一按整行实销收入 vs 整行成本核算（缺失行成本单列待核）；"
         "标准 ERP 销售明细不含逐行平台结算费与履约费凭据，"
         "本次数据库扫描仅出具已证 L1 账面倒挂与票面保本返利率；"
         "L2/L3 净倒挂需由财务传入平台费/履约费/书面补贴凭据后启用"

@@ -203,6 +203,12 @@
           `<option value="policy">policy（有效政策）</option>` +
         `</select></label>` +
         `<label>核验日期<input type="date" class="vc-vdate" value="${escHtml(asOf)}"></label>`;
+      if (item.signal_code === "sf_02") {
+        fields = `<label>已完成核销的收款单号（逗号分隔）<input type="text" class="vc-docs" placeholder="如 PAY-2026-001"></label>` +
+          `<input class="vc-dtype" type="hidden" value="payment">` +
+          `<label>核验日期<input type="date" class="vc-vdate" value="${escHtml(asOf)}"></label>` +
+          `<span>请核对账期与原销售单。核销未完成时保留待办。</span>`;
+      }
     } else if (lvl === "B_indirect_observation") {
       fields =
         `<label>服务端重算指标<select class="vc-mkey">` +
@@ -397,9 +403,23 @@
 
   function renderRoi(r) {
     const hs = String(r.health_status || "");
+    const label = ({
+      not_computable_missing_scope: "未限定范围，仅供对照",
+      not_computable_missing_campaign_fees: "活动未绑定自担费用",
+      not_computable_unverified_fees: "费用凭证待核",
+      not_computable_nonpositive_net_investment: "无正向自费净投入",
+      not_computable_missing_baseline: "缺少基期订单",
+      not_computable_missing_cost: "成本待核",
+      not_computable_empty_window: "窗口无有效订单",
+      not_computable_post_review_reversal: "存在跨期红冲",
+      not_computable_overlapping_baseline: "基期与观察期重叠",
+      unconfigured_threshold: "未设健康线",
+      healthy: "达到健康线",
+      below_health_line: "低于健康线",
+    })[hs] || hs;
     const hsCls = hs === "healthy" ? "p-g" : hs.startsWith("not_computable") ? "p-r" : "p-o";
     const kpis = [
-      ["健康状态", pill(hs, hsCls)],
+      ["健康状态", pill(label, hsCls)],
       ["ROI", r.roi == null ? "锁定" : escHtml(String(r.roi))],
       ["自费净投入（元）", escHtml(fmtCents(r.self_funded_net_investment_cents))],
       ["复盘期毛利增量（元）", escHtml(fmtCents(r.review_uplift_gross_profit_cents))],
@@ -408,7 +428,7 @@
     const windows = [r.campaign, r.baseline, r.review].filter(Boolean).map((w) =>
       `<tr><td class="l">${escHtml(w.label)}</td><td class="l">${escHtml(w.start_date)} ~ ${escHtml(w.end_date)}</td><td>${escHtml(w.days)}</td><td>${escHtml(w.order_count)}</td><td>${escHtml(fmtCents(w.net_sales_cents))}</td><td>${escHtml(fmtCents(w.gross_profit_cents))}</td><td>${escHtml(w.missing_cost_line_count)}</td></tr>`
     ).join("");
-    return `<div class="verdict">${pill(hs, hsCls)}<div>活动 ${escHtml(r.campaign_id)} · T+${escHtml(r.t_plus_days)} · 季节系数 ${r.seasonal_factor_applied ? "已施加" : "未施加（恒不施加）"}</div></div>` +
+    return `<div class="verdict">${pill(label, hsCls)}<div>活动 ${escHtml(r.campaign_id)} · T+${escHtml(r.t_plus_days)} · 季节系数 ${r.seasonal_factor_applied ? "已施加" : "未施加（恒不施加）"}</div></div>` +
       kpiHtml(kpis, "g5") +
       `<div class="tw"><table><thead><tr><th class="l">窗口</th><th class="l">区间</th><th>天数</th><th>订单数</th><th>净销售（元）</th><th>毛利（元）</th><th>缺成本行</th></tr></thead><tbody>${windows}</tbody></table></div>` +
       disclosuresHtml(r.disclosures);
@@ -723,12 +743,21 @@
     const body = $("roi-body");
     body.className = "loading-box"; body.textContent = "正在评估…";
     try {
-      const r = await get("/api/v2/finance/self-funded-roi", {
+      const params = new URLSearchParams({
         campaign_id: $("roi-cid").value.trim(),
         campaign_period: $("roi-camp").value,
         baseline_period: $("roi-base").value,
         t_plus_days: $("roi-tn").value,
       });
+      for (const [field, param] of [["roi-products", "product_ids"], ["roi-customers", "customer_ids"]]) {
+        const ids = $(field).value.trim();
+        if (!ids) continue;
+        for (const id of ids.split(/[,，\s]+/)) {
+          if (!/^[1-9]\d*$/.test(id)) throw new Error("商品和客户 ID 需为正整数，多个用逗号分隔。");
+          params.append(param, id);
+        }
+      }
+      const r = await get("/api/v2/finance/self-funded-roi?" + params.toString());
       body.className = ""; body.innerHTML = renderRoi(r);
     } catch (err) {
       if (redirectToLoginIfUnauth(err)) return;
@@ -953,6 +982,34 @@
   $("btn-today").addEventListener("click", () => { clearMsg(); loadToday(); });
   $("btn-wf").addEventListener("click", () => { clearMsg(); loadWaterfall(); });
   $("btn-va").addEventListener("click", () => { clearMsg(); loadVoucherAudit(); });
+  if ($("roi-claim")) $("roi-claim").hidden = isDemoQuery;
+  if ($("roi-claim-form")) $("roi-claim-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const msg = $("roi-claim-status");
+    const campaign = $("roi-cid").value.trim();
+    const period = $("roi-camp").value;
+    const amount = $("roi-advance").value;
+    if (!campaign || !period || !/^\d+(?:\.\d{1,2})?$/.test(amount)) {
+      msg.textContent = "请先填写活动 ID、活动期和垫付金额（最多两位小数）。";
+      return;
+    }
+    const [yuan, fen = ""] = amount.split(".");
+    try {
+      const result = await post("/api/workbench/target-profit/fee-claims", {
+        campaign_id: campaign,
+        period,
+        counterparty: $("roi-vendor").value.trim(),
+        item_name: $("roi-item").value.trim(),
+        advanced_cents: Number(yuan + fen.padEnd(2, "0")),
+        create_only: true,
+      });
+      msg.textContent = `活动 ${campaign} 已登记台账 #${result.entry_id}，请重新评估 ROI。`;
+      $("roi-claim-form").reset();
+      $("roi-body").textContent = "";
+    } catch (err) {
+      if (!redirectToLoginIfUnauth(err)) msg.textContent = errMsg(err);
+    }
+  });
   $("btn-roi").addEventListener("click", () => { clearMsg(); loadRoi(); });
   $("btn-inv2").addEventListener("click", () => { clearMsg(); loadInversionWave2(); });
   $("btn-rt").addEventListener("click", () => { clearMsg(); loadRebateTiers(); });

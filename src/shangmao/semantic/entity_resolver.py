@@ -5,6 +5,9 @@
 2. resolve_entity：四类统一消歧（customer / product / pack / warehouse / party），
    精确命中 -> 别名命中 -> pg_trgm 相似度 -> 包含子串，
    多候选一律 AMBIGUOUS 强制反问，绝不瞎猜。
+   包含子串层为纯字符串匹配，不依赖 trgm（--locale=C 下中文无 trigram 也能消歧）：
+   完整店名出现在口述里优先认定；仅短别名包含或口述为店名前缀的松散命中，
+   只在唯一候选时才认定，多候选并入 AMBIGUOUS 强制反问。
 """
 
 from __future__ import annotations
@@ -88,6 +91,42 @@ def resolve_customer(
     if len(exact) > 1:
         return Ambiguous(tuple((int(c), str(n), 1.0) for c, n, _ in exact))
 
+    # 包含子串层：纯字符串匹配，不依赖 trgm，C locale 下中文同样可用。
+    # 分两档：完整店名出现在口述里优先认定；短别名包含 / 口述为店名前缀
+    # （前缀至少 2 字，防过短片段）属松散命中，只在唯一候选时才认定，
+    # 多候选一律 AMBIGUOUS（如"江岸餐饮"同时命中总部短别名"江岸"与两家门店前缀）。
+    contains = session.execute(
+        text(
+            """
+WITH hits AS (
+    SELECT DISTINCT v.customer_id, v.name, (position(v.name in :s) > 0) AS full_name_hit
+    FROM v_canonical_customers v
+    WHERE v.tenant_id = :t AND (
+        position(v.name in :s) > 0
+        OR EXISTS (SELECT 1 FROM unnest(v.aliases) AS a
+                   WHERE length(a) >= 2 AND position(a in :s) > 0)
+        OR EXISTS (SELECT 1 FROM ont_entity_aliases ea
+                   WHERE ea.tenant_id = :t AND ea.entity_type = 'customer'
+                     AND ea.status = 'confirmed' AND length(ea.alias_text) >= 2
+                     AND position(ea.alias_text in :s) > 0
+                     AND (ea.entity_key = v.natural_key
+                          OR ea.entity_key = v.canonical_key))
+        OR (char_length(:s) >= 2 AND position(:s in v.name) = 1)
+    )
+)
+SELECT customer_id, name FROM hits
+WHERE full_name_hit
+   OR NOT EXISTS (SELECT 1 FROM hits loose WHERE loose.full_name_hit)
+"""
+        ),
+        {"t": tenant, "s": spoken},
+    ).all()
+    if len(contains) == 1:
+        cid, name = contains[0]
+        return Resolved(int(cid), str(name), "contains")
+    if len(contains) > 1:
+        return Ambiguous(tuple((int(c), str(n), 0.99) for c, n in contains))
+
     fuzzy = session.execute(
         text(
             """
@@ -129,28 +168,6 @@ ORDER BY score DESC LIMIT 3
             cid, name, _ = top[0]
             return Resolved(cid, name, "fuzzy")
 
-    contains = session.execute(
-        text(
-            "SELECT DISTINCT v.customer_id, v.name FROM v_canonical_customers v"
-            " WHERE v.tenant_id = :t AND ("
-            "   position(v.name in :s) > 0"
-            "   OR EXISTS (SELECT 1 FROM unnest(v.aliases) AS a"
-            "              WHERE length(a) >= 2 AND position(a in :s) > 0)"
-            "   OR EXISTS (SELECT 1 FROM ont_entity_aliases ea"
-            "              WHERE ea.tenant_id = :t AND ea.entity_type = 'customer'"
-            "                AND ea.status = 'confirmed' AND length(ea.alias_text) >= 2"
-            "                AND position(ea.alias_text in :s) > 0"
-            "                AND (ea.entity_key = v.natural_key"
-            "                     OR ea.entity_key = v.canonical_key))"
-            " )"
-        ),
-        {"t": tenant, "s": spoken},
-    ).all()
-    if len(contains) == 1:
-        cid, name = contains[0]
-        return Resolved(int(cid), str(name), "contains")
-    if len(contains) > 1:
-        return Ambiguous(tuple((int(c), str(n), 0.99) for c, n in contains))
     return NotFound(spoken_name)
 
 

@@ -1,12 +1,12 @@
 {
-  "build_hash": "295b3e19e7a5341f",
+  "build_hash": "f7943d586c46aec2",
   "files": {
     "admin_users.js": "6d0b0d039ffdefd9",
     "ai_advisor.css": "86c07e6cae70ce4e",
-    "ai_advisor.js": "a6ffb4b03e5e9237",
+    "ai_advisor.js": "2b088d13015dae21",
     "ai_workbench.js": "8c213ddbc4ff095c",
     "api.js": "c78ab55237c1883d",
-    "app.js": "bab8802af5ab3588",
+    "app.js": "9157b42516ab259b",
     "charts.js": "7cf805341d96eb58",
     "cockpit.css": "8e6fef7430633fa0",
     "echarts.min.js": "b66b25aeb4df84e3",
@@ -15,17 +15,17 @@
     "mobile/mobile_charts.js": "0ea1ad4b6ef21ae6",
     "mobile/mobile_modules.js": "2dd0de558e91e29d",
     "mobile/mobile_ui.js": "67b0780ceaeb17fe",
-    "mobile/mobile_views.js": "cf0571a665d10e9d",
+    "mobile/mobile_views.js": "cca4de0f2860a24e",
     "mobile_qr.js": "aa415bd47760be1a",
     "module_builder.js": "035337caa9b56a2f",
     "module_renderer.js": "6bf56db7390076c7",
     "target_profit.css": "4697c276fc0fcab2",
-    "target_profit.js": "409fe686a5a00ab5",
+    "target_profit.js": "e479a51cf8118a96",
     "unified_nav.css": "a9bfa3d60999e6de",
     "unified_nav.js": "b0a156d65a331af5",
     "updates_center.js": "b4d1909a29e7ec90",
     "widgets.js": "99c9eaa66fdbb4a7"
   },
   "schema_version": "1",
-  "version": "1.7.4"
+  "version": "1.7.5"
 }

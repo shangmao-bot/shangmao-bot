@@ -550,7 +550,7 @@ class HiddenChurnCaseInput:
     last_order_vs_median_ratio: Decimal | None
     ar_balance_cents: int | None = None
     credit_limit_cents: int | None = None
-    recent_return_count: int = 0
+    recent_return_count: int | None = None
     recent_return_cents: int | None = None
     evidence_items: tuple[EvidenceItem, ...] = ()
     data_authenticity: DataAuthenticity = "erp_plus_terminal_live"
@@ -590,23 +590,29 @@ def diagnose_apparent_churn_hidden_blocker(
         and inp.credit_limit_cents > 0
         and inp.ar_balance_cents >= inp.credit_limit_cents
     )
-    return_blocked = inp.recent_return_count > 0
+    return_blocked = inp.recent_return_count is not None and inp.recent_return_count > 0
     overstock_digest = (
         inp.last_order_vs_median_ratio is not None
         and inp.last_order_vs_median_ratio >= Decimal("2.0")
     )
 
     gap_state: ChainStageState = (
-        "unknown_pending"
-        if not enough_history
-        else ("fail" if is_overdue else "pass")
+        "unknown_pending" if not enough_history else ("fail" if is_overdue else "pass")
     )
     ar_state: ChainStageState = (
         "fail"
         if ar_blocked
-        else ("unknown_pending" if inp.ar_balance_cents is None else "pass")
+        else (
+            "unknown_pending"
+            if inp.ar_balance_cents is None or not inp.credit_limit_cents
+            else "pass"
+        )
     )
-    ret_state: ChainStageState = "fail" if return_blocked else "pass"
+    ret_state: ChainStageState = (
+        "unknown_pending"
+        if inp.recent_return_count is None
+        else ("fail" if return_blocked else "pass")
+    )
     dig_state: ChainStageState = "fail" if overstock_digest else "pass"
 
     chain = (
@@ -634,7 +640,11 @@ def diagnose_apparent_churn_hidden_blocker(
                     f"应收余额 {_fmt_yuan(inp.ar_balance_cents)} 触及授信上限"
                     if ar_blocked
                     else (
-                        "未接入应收快照（待核）"
+                        (
+                            "缺应收快照，授信待核"
+                            if inp.ar_balance_cents is None
+                            else "缺合同授信上限，授信待核"
+                        )
                         if ar_state == "unknown_pending"
                         else "应收未超授信"
                     )
@@ -648,7 +658,7 @@ def diagnose_apparent_churn_hidden_blocker(
             (
                 f"停购前存在 {inp.recent_return_count} 笔退货记录"
                 if return_blocked
-                else "近期无异常退货记录"
+                else ("售后覆盖待核" if inp.recent_return_count is None else "近期无异常退货记录")
             ),
         ),
         BusinessChainStage(
@@ -972,11 +982,11 @@ def diagnose_apparent_churn_hidden_blocker(
         judgment = CurrentJudgment(
             "supported",
             fault_stage,
-            "已排除欠款锁单、近期退货与压货消化；高度疑似「真流失/竞品切货」，应优先回访",
+            "复购已超期，停购原因待核，建议优先回访",
             (
                 f"{g.store_display_name}距上次下单已 {inp.days_since_last_order} 天"
                 f"（自身中位间隔 {_fmt_dec(inp.median_gap_days)} 天），"
-                "且未见超授信、近期退货或上单压货，应由业务员尽快低成本回访定位真因。"
+                "先核对授信、应收和售后记录，再回访确认停购原因。"
             ),
             False,
         )
@@ -986,7 +996,7 @@ def diagnose_apparent_churn_hidden_blocker(
                 "竞品切货或外渠低价分流（真实流失）",
                 "reorder_gap_signal",
                 "rep_follow_up_churn",
-                "排除内部应收/售后/压货阻断后，竞品切货是最需第一时间拦截的外部原因。",
+                "复购超期只表明节奏改变，客户是否更换供货商还需现场确认。",
                 "现场回访看到竞品占满原排面，或店主反馈竞品给了搭赠/低价。",
                 "门店因装修歇业、更换采购或季节停业暂未订货。",
                 "归属业务员优先电话或巡店回访并登记停购真实原因。",
@@ -1031,8 +1041,9 @@ def diagnose_apparent_churn_hidden_blocker(
 
     extra_facts: dict[str, Any] = {
         "historical_purchase_count": inp.historical_order_count,
-        "recent_return_count": inp.recent_return_count,
     }
+    if inp.recent_return_count is not None:
+        extra_facts["recent_return_count"] = inp.recent_return_count
     if inp.days_since_last_order is not None:
         extra_facts["days_since_last_purchase"] = inp.days_since_last_order
     if inp.median_gap_days is not None:
@@ -1062,6 +1073,10 @@ def diagnose_apparent_churn_hidden_blocker(
     churn_blindspots: list[str] = [
         "ERP 未接入门店装修/市政修路歇业及店主更换等现场线索，须低成本核实"
     ]
+    if not inp.credit_limit_cents:
+        churn_blindspots.append("缺有效合同授信上限，不能认定未超授信")
+    if inp.recent_return_count is None:
+        churn_blindspots.append("缺近期待核售后期间的完整覆盖，未能排除退货争议")
     if inp.ar_balance_cents is None:
         churn_blindspots.append("缺最新应收快照，未能核实是否存在超授信锁单")
 
@@ -1222,7 +1237,12 @@ def diagnose_credit_fueled_growth_or_stuffing(
         ),
     )
 
-    if growth_ratio is None or collection_ratio is None or return_ratio is None:
+    if (
+        growth_ratio is None
+        or collection_ratio is None
+        or return_ratio is None
+        or (inp.top_sku_share_ratio is None and not low_collection and not high_return)
+    ):
         fault_stage = "pending_verification"
         judgment = CurrentJudgment(
             "provisional_insufficient_data",
@@ -1282,28 +1302,29 @@ def diagnose_credit_fueled_growth_or_stuffing(
                 ),
             ),
         )
-    elif is_surge and low_collection:
+    elif low_collection:
         fault_stage = "cash_collection_match"
         judgment = CurrentJudgment(
             "supported",
             fault_stage,
-            "高危「赊销虚假繁荣」：销售额大涨但回款严重掉队，应优先控授信追回款",
+            "放量但回款偏低，先核对账期与核销" if is_surge else "未触发放量条件，回款偏低仍需核查",
             (
                 f"{g.store_display_name}本期销售 {_fmt_yuan(inp.current_sales_cents)}"
                 f"（基期 {_fmt_yuan(inp.baseline_sales_cents)}），"
                 f"但同期收款仅 {_fmt_yuan(inp.period_payments_cents)}，"
                 f"应收余额 {_fmt_yuan(inp.latest_ar_balance_cents)}；"
-                "增长主要由放账赊销拉动，必须先锁风险再谈继续放量。"
+                f"同期退货 {_fmt_yuan(inp.period_returns_cents)}。"
+                "请按结算主体核对到期应收与核销明细，确认是否逾期。"
             ),
             False,
         )
         hypotheses = (
             CompetingHypothesis(
                 "H-CS-CREDIT-SURGE",
-                "靠放宽账期或超授信赊销冲出的虚假繁荣",
+                "账期延长或到期款未收回",
                 "cash_collection_match",
                 "tighten_credit_and_reconcile",
-                "订单暴涨同时回款率偏低，资金占用与坏账风险同步放大。",
+                "同期回款偏低可能反映资金占用增加，需逐单核查。",
                 "对账显示大量新单尚未到期或已逾期，客户以拖代进。",
                 "属于大型商超正常跨月集中结算账期且历史回款记录全额准时。",
                 "财务逐笔核对大额未核销订单的合同账期与历史准时回款率。",
@@ -1324,7 +1345,7 @@ def diagnose_credit_fueled_growth_or_stuffing(
         )
         priority_action = PriorityAction(
             "tighten_credit_and_reconcile",
-            "财务与老板联合核对书面账期与应收对账单，暂缓继续超额赊销冲量",
+            "请财务核对书面账期、到期应收和收款核销凭据",
             "finance",
             "low",
             False,
@@ -1345,17 +1366,18 @@ def diagnose_credit_fueled_growth_or_stuffing(
                 ),
             ),
         )
-    elif is_surge and (high_return or high_single_sku):
+    elif high_return or high_single_sku:
         fault_stage = "return_quality" if high_return else "mix_health"
         judgment = CurrentJudgment(
             "supported",
             fault_stage,
-            "疑似「压货透支型伪增长」：放量伴随退货抬头或单品畸形集中，先查终端真实消化",
+            ("放量伴随退货或组合异常，先查终端消化" if is_surge
+             else "未触发放量条件，仍需核对退货或商品集中度"),
             (
                 f"{g.store_display_name}本期销售 {_fmt_yuan(inp.current_sales_cents)}"
                 f"（基期 {_fmt_yuan(inp.baseline_sales_cents)}），"
                 f"同期退货 {_fmt_yuan(inp.period_returns_cents)}；"
-                "呈现冲量压货特征，需防次月复购断崖与临期退货反弹。"
+                "请核对退货原因和单品集中度，确认门店实际消化情况。"
             ),
             False,
         )
@@ -1501,6 +1523,8 @@ def diagnose_credit_fueled_growth_or_stuffing(
         else None
     )
     cs_blindspots: list[str] = []
+    if inp.period_returns_cents is None:
+        cs_blindspots.append("未证实本期退货覆盖，无法确认退货比例")
     if inp.period_payments_cents is None:
         cs_blindspots.append("缺本期银行/ERP收款实数，无法确认回款同步度")
     if inp.latest_ar_balance_cents is None:
@@ -1895,6 +1919,25 @@ def diagnose_whitespace_from_db(
     )
 
 
+def _returns_covered(session: Session, tenant_id: str, start: date, end: date) -> bool:
+    """空集只有在观察期每天最新一批售后数据均完整时才代表零退货。"""
+    covered = session.scalar(
+        text(
+            """
+            SELECT COUNT(*) FROM (
+                SELECT DISTINCT ON (business_date) status
+                  FROM sync_batch_coverage
+                 WHERE tenant_id = :t AND domain = 'returns'
+                   AND business_date >= :d0 AND business_date < :d1
+                 ORDER BY business_date, coverage_id DESC
+            ) latest WHERE status = 'complete'
+            """
+        ),
+        {"t": tenant_id, "d0": start, "d1": end},
+    )
+    return covered == (end - start).days
+
+
 def diagnose_hidden_churn_from_db(
     session: Session,
     tenant_id: str,
@@ -1929,6 +1972,10 @@ def diagnose_hidden_churn_from_db(
                   AND NOT l.is_free_gift
                   AND COALESCE(o.delivery_store_id, o.billing_customer_id) = ANY(:cids)
                   AND o.business_date >= :hs AND o.business_date <= :aod
+                  AND NOT EXISTS (
+                      SELECT 1 FROM std_sales_orders rv WHERE rv.tenant_id = :t
+                        AND rv.is_reversal AND rv.original_doc_id = o.order_id
+                        AND rv.order_status = 'confirmed' AND rv.business_date <= :aod)
                 GROUP BY o.order_id, o.doc_no, o.business_date
                 ORDER BY o.business_date ASC, o.order_id ASC
                 """
@@ -2010,7 +2057,9 @@ def diagnose_hidden_churn_from_db(
             text(
                 """
                 SELECT r.doc_no, r.business_date,
-                       COALESCE(SUM(rl.trade_qty * rl.trade_unit_price_cents), 0) AS ret_cents
+                       COALESCE(SUM(CASE WHEN rl.is_free_gift THEN 0
+                            ELSE rl.trade_qty * rl.trade_unit_price_cents END),
+                            r.header_return_amount_cents) AS ret_cents
                 FROM std_returns r
                 LEFT JOIN std_return_lines rl ON rl.return_id = r.return_id
                 WHERE r.tenant_id = :t
@@ -2018,6 +2067,10 @@ def diagnose_hidden_churn_from_db(
                   AND r.return_status = 'confirmed'
                   AND r.customer_id = ANY(:cids)
                   AND r.business_date >= :rs AND r.business_date <= :aod
+                  AND NOT EXISTS (
+                      SELECT 1 FROM std_returns rv WHERE rv.tenant_id = :t
+                        AND rv.is_reversal AND rv.original_doc_id = r.return_id
+                        AND rv.return_status = 'confirmed' AND rv.business_date <= :aod)
                 GROUP BY r.return_id, r.doc_no, r.business_date
                 ORDER BY r.business_date DESC
                 LIMIT 10
@@ -2028,11 +2081,15 @@ def diagnose_hidden_churn_from_db(
         .mappings()
         .all()
     )
-    ret_cnt = len(ret_rows)
+    ret_cnt = (
+        len(ret_rows) if ret_rows or _returns_covered(
+            session, tenant_id, ret_start, as_of_date + timedelta(days=1)
+        ) else None
+    )
     ret_cents = (
-        sum(round_cents_decimal(Decimal(str(r["ret_cents"] or 0))) for r in ret_rows)
-        if ret_rows
-        else 0
+        sum(round_cents_decimal(Decimal(str(r["ret_cents"]))) for r in ret_rows)
+        if ret_cnt is not None and all(r["ret_cents"] is not None for r in ret_rows)
+        else None
     )
     for idx, rr in enumerate(ret_rows[:3], 1):
         ev_list.append(
@@ -2120,37 +2177,40 @@ def diagnose_credit_stuffing_from_db(
     )
     hq_hint = "（按结算总部及关联门店合并口径）" if uses_hq_settlement else ""
 
-    def _sales_sum(d0: date, d1: date) -> tuple[int, str | None, date | None]:
-        row = (
-            session.execute(
-                text(
-                    """
-                    SELECT COALESCE(SUM(
-                               (CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
-                               * l.trade_qty * l.trade_unit_price_cents
-                           ), 0) AS amt,
-                           MAX(o.doc_no) AS doc_no,
-                           MAX(o.business_date) AS bdate
+    def _sales_sum(d0: date, d1: date) -> tuple[int, str | None, date | None, int]:
+        # 销售总额、单品集中度和抽样原单共用有效行。红冲单本身不能作核销凭据。
+        row = session.execute(
+            text(
+                """
+                WITH valid_lines AS (
+                    SELECT o.doc_no, o.business_date, o.order_id, l.product_id,
+                           ROUND(l.trade_qty * l.trade_unit_price_cents) AS amount
                     FROM std_sales_orders o
                     JOIN std_sales_order_lines l ON l.order_id = o.order_id
-                    WHERE o.tenant_id = :t
-                      AND o.order_status = 'confirmed'
-                      AND NOT l.is_free_gift
+                    WHERE o.tenant_id = :t AND o.order_status = 'confirmed'
+                      AND NOT o.is_reversal AND NOT l.is_free_gift
                       AND COALESCE(o.delivery_store_id, o.billing_customer_id) = ANY(:scids)
                       AND o.business_date >= :d0 AND o.business_date < :d1
-                    """
-                ),
-                {"t": tenant_id, "scids": sales_scope_ids, "d0": d0, "d1": d1},
-            )
-            .mappings()
-            .one()
-        )
-        return int(Decimal(str(row["amt"] or 0))), (
-            str(row["doc_no"]) if row["doc_no"] else None
-        ), row["bdate"]
+                      AND NOT EXISTS (
+                          SELECT 1 FROM std_sales_orders rv
+                           WHERE rv.tenant_id = :t AND rv.is_reversal
+                             AND rv.order_status = 'confirmed' AND rv.original_doc_id = o.order_id
+                             AND rv.business_date < :d1)
+                )
+                SELECT COALESCE(SUM(amount), 0),
+                       (ARRAY_AGG(doc_no ORDER BY business_date DESC, order_id DESC))[1],
+                       MAX(business_date),
+                       COALESCE((SELECT SUM(amount) FROM valid_lines
+                                  GROUP BY product_id ORDER BY SUM(amount) DESC LIMIT 1), 0)
+                FROM valid_lines
+                """
+            ),
+            {"t": tenant_id, "scids": sales_scope_ids, "d0": d0, "d1": d1},
+        ).one()
+        return int(row[0]), row[1], row[2], int(row[3])
 
-    base_cents, base_doc, base_dt = _sales_sum(baseline_start, baseline_end)
-    cur_cents, cur_doc, cur_dt = _sales_sum(current_start, current_end)
+    base_cents, base_doc, base_dt, _ = _sales_sum(baseline_start, baseline_end)
+    cur_cents, cur_doc, cur_dt, top_cents = _sales_sum(current_start, current_end)
     if cur_doc and cur_dt:
         ev_list.append(
             EvidenceItem(
@@ -2160,7 +2220,7 @@ def diagnose_credit_stuffing_from_db(
                 cur_doc,
                 cur_dt,
                 f"erp://std_sales_orders/{cur_doc}",
-                f"本期销售 {_fmt_yuan(cur_cents)}{hq_hint}",
+                f"本期销售合计（样例单据）{_fmt_yuan(cur_cents)}{hq_hint}",
             )
         )
     if base_doc and base_dt:
@@ -2172,7 +2232,7 @@ def diagnose_credit_stuffing_from_db(
                 base_doc,
                 base_dt,
                 f"erp://std_sales_orders/{base_doc}",
-                f"基期销售 {_fmt_yuan(base_cents)}{hq_hint}",
+                f"基期销售合计（样例单据）{_fmt_yuan(base_cents)}{hq_hint}",
             )
         )
 
@@ -2181,8 +2241,9 @@ def diagnose_credit_stuffing_from_db(
             text(
                 """
                 SELECT COUNT(*) AS cnt,
-                       COALESCE(SUM(amount_cents), 0) AS pay_amt,
-                       MAX(doc_no) AS doc_no,
+                        COALESCE(SUM(amount_cents), 0) AS pay_amt,
+                       (ARRAY_AGG(doc_no ORDER BY business_date DESC,
+                                  payment_id DESC))[1] AS doc_no,
                        MAX(business_date) AS bdate
                 FROM std_payments
                 WHERE tenant_id = :t AND customer_id = ANY(:pcids)
@@ -2194,13 +2255,8 @@ def diagnose_credit_stuffing_from_db(
         .mappings()
         .one()
     )
-    has_any_tenant_pay = bool(
-        session.execute(
-            text("SELECT EXISTS(SELECT 1 FROM std_payments WHERE tenant_id = :t)"),
-            {"t": tenant_id},
-        ).scalar()
-    )
-    pay_cents: int | None = int(pay_row["pay_amt"]) if has_any_tenant_pay else None
+    # 目前导入协议不含收款逐日覆盖声明。其他主体或期间的回单无法证明本期零收款。
+    pay_cents: int | None = int(pay_row["pay_amt"]) if pay_row["cnt"] else None
     if pay_row["doc_no"] and pay_row["bdate"]:
         ev_list.append(
             EvidenceItem(
@@ -2210,7 +2266,7 @@ def diagnose_credit_stuffing_from_db(
                 str(pay_row["doc_no"]),
                 pay_row["bdate"],
                 f"erp://std_payments/{pay_row['doc_no']}",
-                f"本期收款 {_fmt_yuan(pay_cents)}{hq_hint}",
+                f"本期收款合计（样例单据）{_fmt_yuan(pay_cents)}{hq_hint}",
             )
         )
 
@@ -2221,7 +2277,7 @@ def diagnose_credit_stuffing_from_db(
                 SELECT snapshot_date, SUM(balance_cents) AS bal
                 FROM std_ar_snapshots
                 WHERE tenant_id = :t AND customer_id = ANY(:pcids)
-                  AND snapshot_date <= :d1
+                  AND snapshot_date < :d1
                 GROUP BY snapshot_date
                 ORDER BY snapshot_date DESC LIMIT 1
                 """
@@ -2251,12 +2307,20 @@ def diagnose_credit_stuffing_from_db(
                 """
                 SELECT COALESCE(SUM(
                            (CASE WHEN r.is_reversal THEN -1 ELSE 1 END)
-                           * rl.trade_qty * rl.trade_unit_price_cents
+                           * CASE WHEN rl.line_id IS NULL THEN r.header_return_amount_cents
+                                  WHEN rl.is_free_gift OR src.is_free_gift THEN 0
+                                  ELSE rl.trade_qty * rl.trade_unit_price_cents END
                        ), 0) AS ret_amt,
-                       MAX(r.doc_no) AS doc_no,
+                       BOOL_OR(rl.line_id IS NULL) AS has_header,
+                       BOOL_OR(rl.line_id IS NULL AND r.header_return_amount_cents IS NULL)
+                           AS missing_amount,
+                       (ARRAY_AGG(r.doc_no ORDER BY r.business_date DESC,
+                                  r.return_id DESC))[1] AS doc_no,
                        MAX(r.business_date) AS bdate
                 FROM std_returns r
-                JOIN std_return_lines rl ON rl.return_id = r.return_id
+                LEFT JOIN std_return_lines rl ON rl.return_id = r.return_id
+                LEFT JOIN std_sales_order_lines src
+                  ON src.line_id = rl.source_line_id AND src.tenant_id = :t
                 WHERE r.tenant_id = :t AND r.customer_id = ANY(:scids)
                   AND r.return_status = 'confirmed'
                   AND r.business_date >= :d0 AND r.business_date < :d1
@@ -2267,7 +2331,12 @@ def diagnose_credit_stuffing_from_db(
         .mappings()
         .one()
     )
-    ret_cents = round_cents_decimal(Decimal(str(ret_row["ret_amt"] or 0)))
+    ret_cents = (
+        round_cents_decimal(Decimal(str(ret_row["ret_amt"])))
+        if not ret_row["missing_amount"] and (
+            ret_row["doc_no"] or _returns_covered(session, tenant_id, current_start, current_end)
+        ) else None
+    )
     if ret_row["doc_no"] and ret_row["bdate"]:
         ev_list.append(
             EvidenceItem(
@@ -2277,41 +2346,15 @@ def diagnose_credit_stuffing_from_db(
                 str(ret_row["doc_no"]),
                 ret_row["bdate"],
                 f"erp://std_returns/{ret_row['doc_no']}",
-                f"本期退货 {_fmt_yuan(ret_cents)}{hq_hint}",
+                f"本期退货合计（样例单据）{_fmt_yuan(ret_cents)}{hq_hint}"
+                + ("（含未拆明细退货）" if ret_row["has_header"] else ""),
             )
         )
 
-    # 单品集中度
-    top_sku_row = (
-        session.execute(
-            text(
-                """
-                SELECT SUM(
-                           (CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
-                           * l.trade_qty * l.trade_unit_price_cents
-                       ) AS sku_amt
-                FROM std_sales_orders o
-                JOIN std_sales_order_lines l ON l.order_id = o.order_id
-                WHERE o.tenant_id = :t
-                  AND o.order_status = 'confirmed'
-                  AND NOT l.is_free_gift
-                  AND COALESCE(o.delivery_store_id, o.billing_customer_id) = ANY(:scids)
-                  AND o.business_date >= :d0 AND o.business_date < :d1
-                GROUP BY l.product_id
-                ORDER BY sku_amt DESC
-                LIMIT 1
-                """
-            ),
-            {"t": tenant_id, "scids": sales_scope_ids, "d0": current_start, "d1": current_end},
-        )
-        .mappings()
-        .first()
+    top_share = (
+        (Decimal(top_cents) / Decimal(cur_cents)).quantize(Decimal("0.0001"))
+        if cur_cents > 0 else None
     )
-    top_share: Decimal | None = None
-    if top_sku_row is not None and cur_cents > 0:
-        top_share = (
-            Decimal(str(top_sku_row["sku_amt"] or 0)) / Decimal(cur_cents)
-        ).quantize(Decimal("0.0001"))
 
     grain = CaseGrain(
         store_canonical_key=ck,

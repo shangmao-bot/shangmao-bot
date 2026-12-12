@@ -741,7 +741,7 @@ def _verify_level_a_docs_in_db(
             "   AND NOT EXISTS ("
             "       SELECT 1 FROM public.std_sales_orders rv"
             "        WHERE rv.tenant_id = o.tenant_id AND rv.is_reversal = TRUE"
-            "          AND rv.original_doc_id = o.order_id"
+            "          AND rv.order_status = 'confirmed' AND rv.original_doc_id = o.order_id"
             "   )"
             "   AND o.business_date BETWEEN :min_dt AND :max_dt"
             f"{cust_bind}"
@@ -926,7 +926,7 @@ def _compute_level_b_metric_from_db(
         "   AND NOT EXISTS ("
         "       SELECT 1 FROM public.std_sales_orders rv"
         "        WHERE rv.tenant_id = o.tenant_id AND rv.is_reversal = TRUE"
-        "          AND rv.original_doc_id = o.order_id"
+        "          AND rv.order_status = 'confirmed' AND rv.original_doc_id = o.order_id"
         "          AND rv.business_date BETWEEN :d1 AND :d2"
         "   )"
     )
@@ -968,56 +968,18 @@ def _compute_level_b_metric_from_db(
             f"{active_return_filter}{ret_cust_clause}{ret_sku}"
         )
     elif metric_key == "net_sales_cents":
-        line_sku = " AND sp.sku = :sku" if "sku" in extra_params else ""
-        join_sp = (
-            " JOIN public.std_products sp ON sp.product_id = l.product_id AND sp.tenant_id = :t"
-            if "sku" in extra_params
-            else ""
-        )
-        if "sku" in extra_params:
-            ret_expr = (
-                "COALESCE((SELECT SUM(ROUND(rl.trade_qty * rl.trade_unit_price_cents))"
-                " FROM public.std_return_lines rl"
-                " JOIN public.std_returns r"
-                "   ON r.return_id = rl.return_id"
-                " JOIN public.std_products sp"
-                "   ON sp.product_id = rl.product_id AND sp.tenant_id = :t"
-                f"{active_return_filter}{ret_cust_clause} AND sp.sku = :sku), 0)"
-            )
-        else:
-            ret_expr = (
-                "COALESCE((SELECT SUM(COALESCE("
-                " r.header_return_amount_cents,"
-                " (SELECT SUM(ROUND(rl.trade_qty * rl.trade_unit_price_cents))"
-                "    FROM public.std_return_lines rl"
-                "   WHERE rl.return_id = r.return_id), 0))"
-                " FROM public.std_returns r"
-                f"{active_return_filter}{ret_cust_clause}), 0)"
-            )
-        stmt = (
-            "SELECT COALESCE(("
-            " SELECT SUM(ROUND(l.trade_qty * l.trade_unit_price_cents))"
-            " FROM public.std_sales_order_lines l"
-            " JOIN public.std_sales_orders o"
-            "   ON o.order_id = l.order_id"
-            f"{join_sp}{confirmed_order_filter}{cust_clause}{line_sku}"
-            f"), 0) - {ret_expr}"
-        )
+        stmt = "SELECT public.fn_action_net_sales(:t, :d1, :d2, :bc, :sku)"
+        extra_params = {"bc": eff_bc, "sku": extra_params.get("sku")}
     else:
         raise ValueError(f"不支持的观测指标: {metric_key!r}")
 
-    base_val = float(
-        session.execute(
-            text(stmt), {"t": tenant_id, "d1": base_start, "d2": base_end, **extra_params}
-        ).scalar()
-        or 0
+    base_val, obs_val = (
+        session.scalar(text(stmt), {"t": tenant_id, "d1": d1, "d2": d2, **extra_params})
+        for d1, d2 in ((base_start, base_end), (obs_start, obs_end))
     )
-    obs_val = float(
-        session.execute(
-            text(stmt), {"t": tenant_id, "d1": obs_start, "d2": obs_end, **extra_params}
-        ).scalar()
-        or 0
-    )
+    if base_val is None or obs_val is None:
+        raise ValueError("B 级核验发现未拆明细退货，无法确定实际净销，请先核对退货。")
+    base_val, obs_val = int(base_val), int(obs_val)
     return base_val, obs_val, scope_meta
 
 
@@ -1188,7 +1150,8 @@ def verify_and_close_action(
             session.execute(
                 text(
                     "SELECT a.action_id, a.signal_id, a.status, a.verification_level,"
-                    "       a.billing_customer_id, a.created_at, s.entity_type, s.entity_id"
+                    "       a.billing_customer_id, a.created_at, s.entity_type, s.entity_id,"
+                    "       s.signal_code"
                     " FROM act_action_records a"
                     " LEFT JOIN sig_signal_events s"
                     "   ON s.tenant_id = a.tenant_id AND s.signal_id = a.signal_id"
@@ -1204,7 +1167,8 @@ def verify_and_close_action(
             session.execute(
                 text(
                     "SELECT a.action_id, a.signal_id, a.status, a.verification_level,"
-                    "       a.billing_customer_id, a.created_at, s.entity_type, s.entity_id"
+                    "       a.billing_customer_id, a.created_at, s.entity_type, s.entity_id,"
+                    "       s.signal_code"
                     " FROM act_action_records a"
                     " LEFT JOIN sig_signal_events s"
                     "   ON s.tenant_id = a.tenant_id AND s.signal_id = a.signal_id"
@@ -1239,6 +1203,18 @@ def verify_and_close_action(
             entity_id=str(cur["entity_id"]) if cur["entity_id"] is not None else None,
             action_created_at=cur["created_at"],
         )
+        if cur["signal_code"] == "sf_02":
+            if validated_ev["doc_type"] != "payment" or not session.scalar(
+                text("SELECT public.fn_action_payment_cleared(:t, :sid, :docs, :cutoff)"),
+                {
+                    "t": t_id,
+                    "sid": cur["signal_id"],
+                    "docs": validated_ev["erp_doc_nos"],
+                    "cutoff": date.fromisoformat(validated_ev["verified_at"][:10]),
+                },
+            ):
+                raise ValueError("请提交本次异常对应的收款单，关联有效销售单并完成核销后才能结案。")
+            binding_meta["payment_allocations_verified"] = True
         validated_ev["erp_verified_by_db"] = True
         validated_ev["verified_doc_binding"] = binding_meta
     elif vlevel == "B_indirect_observation":

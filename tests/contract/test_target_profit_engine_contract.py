@@ -211,7 +211,7 @@ def test_gp1_matches_waterfall_exactly_and_bridges_legacy_finance(admin_engine, 
                 {"t": t_id, "rid": ret_sep, "p": p1, "soid": o_sep, "slid": l_sep},
             )
 
-            # 3) SKU-B 正常单 + 同期间红冲（互抵 0）+ 正常单 50*1000（主档成本 600）-> GP1=20_000
+            # 3) SKU-B 正常单 + 同期间红冲（互抵 0）+ 正常单 50*1000（仅主档有成本）-> 缺成本待核
             o_b_orig = _seed_order(s, t_id, bid, cid, "SO-B-ORIG", "2026-09-05")
             _seed_order_line(s, t_id, o_b_orig, p2, 30, 1000, 600)
             o_b_rev = _seed_order(
@@ -257,19 +257,20 @@ def test_gp1_matches_waterfall_exactly_and_bridges_legacy_finance(admin_engine, 
                 s, t_id, baseline_period="2026-08", current_period="2026-09"
             )
             # SKU-A: net_sales=90_000; net_cost=80_000+4_000-8_000=76_000; GP1=14_000
-            # SKU-B: net_sales=50_000; net_cost=30_000; GP1=20_000
-            # Total GP1 = 34_000
+            # SKU-B 有 50_000 分销售无行成本，不能拿当前主档回填历史毛利。
             row_a = next(b for b in tp.brands if b.brand_key == "tag:品牌A")
             row_b = next(b for b in tp.brands if b.brand_key == "tag:品牌B")
             assert row_a.front_gp1_cents == 14_000
             assert row_a.gift_cost_cents == 4_000
             assert row_a.ref_90d_gm_bps == 2000
-            assert row_b.front_gp1_cents == 20_000
+            assert row_b.front_gp1_cents is None
+            assert row_b.missing_cost_sales_cents == 50_000
+            assert row_b.cost_coverage_status == "missing"
 
             tp_total_gp1 = sum(b.front_gp1_cents or 0 for b in tp.brands)
-            assert tp_total_gp1 == wf.current_gross_margin_cents == 34_000
+            assert tp_total_gp1 == wf.current_gross_margin_cents == 14_000
 
-            # 统一口径后 finance 页与瀑布/目标页毛利一同口径完全一致（34_000）
+            # 统一口径后 finance 页与瀑布/目标页毛利一同口径完全一致（14_000）
             fin_env = query_finance(
                 s,
                 viewer,
@@ -280,7 +281,7 @@ def test_gp1_matches_waterfall_exactly_and_bridges_legacy_finance(admin_engine, 
                 ),
             )
             fin_gp1 = fin_env.data["kpi"]["gross_profit_one_cents"]
-            assert fin_gp1 == tp_total_gp1 == 34_000
+            assert fin_gp1 == tp_total_gp1 == 14_000
     finally:
         _cleanup_tenant(admin_engine, t_id)
 
@@ -390,7 +391,9 @@ def test_edge_locks_header_only_unallocated_cp_and_3table_orphans(admin_engine, 
             assert by_bk["tag:部分品牌"].missing_cost_sales_cents == 5_000
             assert by_bk["tag:部分品牌"].front_gp1_cents == 3_000
             assert by_bk["tag:部分品牌"].rebate_status == "unallocated_counterparty"
-            assert by_bk["tag:部分品牌"].break_even_status == "unallocated_counterparty"
+            assert by_bk["tag:部分品牌"].break_even_status == "margin_unavailable"
+            assert by_bk["tag:部分品牌"].margin_gap_cents is None
+            assert by_bk["tag:部分品牌"].risk_code == "missing_cost"
 
             assert by_bk["tag:红冲品牌"].cost_coverage_status == "locked"
             assert by_bk["tag:红冲品牌"].margin_lock_reason == "cross_period_reversal"

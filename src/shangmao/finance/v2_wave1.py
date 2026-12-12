@@ -26,6 +26,8 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from shangmao.finance.fee_ledger import safe_fee_totals
+
 _EVIDENCE_STATUSES: tuple[str, ...] = ("pending", "complete", "expired")
 _LIFECYCLE_STATES: tuple[str, ...] = ("declared", "accrued", "reconciled", "settled")
 _UNIQUE_OFFSET_TARGETS: tuple[str, ...] = (
@@ -177,6 +179,8 @@ def upsert_v2_fee_entry(
     invoice_discount_type: str = "source_unverified",
     is_shared_ka_fee: bool = False,
     subsidy_already_in_book_cost: bool = False,
+    preserve_extensions: bool = False,
+    create_only: bool = False,
 ) -> int:
     """写入/更新一条 V2 费用台账，返回 entry_id；写入门禁直接拦截结构性双计组合。"""
     t_id, _role, _user = _require_rls_context(session, tenant_id)
@@ -269,12 +273,17 @@ def upsert_v2_fee_entry(
             "  voucher_no = EXCLUDED.voucher_no,"
             "  voucher_amount_cents = EXCLUDED.voucher_amount_cents,"
             "  unique_offset_target = EXCLUDED.unique_offset_target,"
-            "  lifecycle_state = EXCLUDED.lifecycle_state,"
-            "  campaign_id = EXCLUDED.campaign_id,"
-            "  invoice_discount_type = EXCLUDED.invoice_discount_type,"
-            "  is_shared_ka_fee = EXCLUDED.is_shared_ka_fee,"
+            "  lifecycle_state = CASE WHEN :keep THEN fin_fee_ledger.lifecycle_state"
+            "    ELSE EXCLUDED.lifecycle_state END,"
+            "  campaign_id = CASE WHEN :keep AND EXCLUDED.campaign_id IS NULL"
+            "    THEN fin_fee_ledger.campaign_id ELSE EXCLUDED.campaign_id END,"
+            "  invoice_discount_type = CASE WHEN :keep THEN fin_fee_ledger.invoice_discount_type"
+            "    ELSE EXCLUDED.invoice_discount_type END,"
+            "  is_shared_ka_fee = CASE WHEN :keep THEN fin_fee_ledger.is_shared_ka_fee"
+            "    ELSE EXCLUDED.is_shared_ka_fee END,"
             "  subsidy_already_in_book_cost = EXCLUDED.subsidy_already_in_book_cost,"
             "  updated_at = now()"
+            " WHERE NOT :create_only"
             " RETURNING entry_id"
         ),
         {
@@ -298,8 +307,12 @@ def upsert_v2_fee_entry(
             "idt": idt,
             "ikf": is_shared_ka_fee,
             "sibc": subsidy_already_in_book_cost,
+            "keep": preserve_extensions,
+            "create_only": create_only,
         },
     ).scalar()
+    if row_id is None and create_only:
+        raise ValueError("本月同一往来方已登记此费用项目，未覆盖原台账。")
     if row_id is None:
         raise RuntimeError("写入 fin_fee_ledger 未返回 entry_id")
     return int(row_id)
@@ -1158,13 +1171,13 @@ def _window_stats(
         "SELECT COUNT(DISTINCT o.order_id) AS order_count,"
         " COUNT(l.line_id) AS line_count,"
         " COUNT(*) FILTER ("
-        "   WHERE COALESCE(NULLIF(l.unit_cost_cents, 0), NULLIF(p.unit_cost_cents, 0)) IS NULL"
+        "   WHERE NULLIF(l.unit_cost_cents, 0) IS NULL"
         " ) AS missing_cost_lines,"
         " COUNT(*) FILTER ("
-        "   WHERE l.unit_cost_cents = 0 OR (l.unit_cost_cents IS NULL AND p.unit_cost_cents = 0)"
+        "   WHERE l.unit_cost_cents = 0"
         " ) AS zero_cost_lines,"
         " COALESCE(ROUND(SUM(CASE WHEN"
-        "   COALESCE(NULLIF(l.unit_cost_cents, 0), NULLIF(p.unit_cost_cents, 0)) IS NULL"
+        "   NULLIF(l.unit_cost_cents, 0) IS NULL"
         "   AND COALESCE(l.is_free_gift, FALSE) = FALSE"
         "   THEN l.trade_qty * l.trade_unit_price_cents ELSE 0 END)), 0)::BIGINT"
         "   AS affected_net_sales_cents,"
@@ -1172,15 +1185,13 @@ def _window_stats(
         "   THEN l.trade_qty * l.trade_unit_price_cents ELSE 0 END)), 0)::BIGINT"
         "   AS net_sales_cents,"
         " COALESCE(ROUND(SUM(CASE WHEN"
-        "   COALESCE(NULLIF(l.unit_cost_cents, 0), NULLIF(p.unit_cost_cents, 0)) IS NOT NULL"
+        "   NULLIF(l.unit_cost_cents, 0) IS NOT NULL"
         "   THEN (CASE WHEN COALESCE(l.is_free_gift, FALSE) THEN 0"
         "              ELSE l.trade_qty * l.trade_unit_price_cents END)"
-        "        - (l.base_qty * COALESCE(NULLIF(l.unit_cost_cents, 0),"
-        "           NULLIF(p.unit_cost_cents, 0)))"
+        "        - (l.base_qty * l.unit_cost_cents)"
         "   ELSE 0 END)), 0)::BIGINT AS gross_profit_cents"
         " FROM std_sales_orders o"
         " JOIN std_sales_order_lines l ON l.order_id = o.order_id AND l.tenant_id = o.tenant_id"
-        " LEFT JOIN std_products p ON p.tenant_id = l.tenant_id AND p.product_id = l.product_id"
         " WHERE o.tenant_id = :t"
         "   AND o.order_status = 'confirmed'"
         "   AND COALESCE(o.is_reversal, FALSE) = FALSE"
@@ -1188,6 +1199,7 @@ def _window_stats(
         "   AND NOT EXISTS ("
         "       SELECT 1 FROM std_sales_orders rv"
         "        WHERE rv.tenant_id = o.tenant_id AND rv.is_reversal = TRUE"
+        "          AND rv.order_status = 'confirmed'"
         "          AND rv.original_doc_id = o.order_id"
         "          AND rv.business_date BETWEEN :d1 AND :d2"
         "   )"
@@ -1196,21 +1208,22 @@ def _window_stats(
     row = session.execute(sales_sql, params).one()
 
     # 同窗退货扣减（Fable P1-2 / Codex P1-5）：从净销售额与毛利一中同步扣除同窗未红冲退货明细
-    ret_eff_cost = "COALESCE(NULLIF(sol.unit_cost_cents, 0), NULLIF(p.unit_cost_cents, 0))"
+    ret_eff_cost = "NULLIF(sol.unit_cost_cents, 0)"
     ret_sql = text(
         "SELECT COUNT(rl.line_id) AS ret_line_count,"
         f" COUNT(*) FILTER (WHERE {ret_eff_cost} IS NULL) AS ret_missing_cost,"
         " COUNT(*) FILTER (WHERE sol.unit_cost_cents = 0"
-        "   OR (sol.unit_cost_cents IS NULL AND p.unit_cost_cents = 0)) AS ret_zero_cost,"
+        "  ) AS ret_zero_cost,"
         f" COALESCE(ROUND(SUM(CASE WHEN {ret_eff_cost} IS NULL"
-        "   AND COALESCE(rl.is_free_gift, FALSE) = FALSE"
+        "   AND NOT (COALESCE(rl.is_free_gift, FALSE) OR COALESCE(sol.is_free_gift, FALSE))"
         "   THEN rl.trade_qty * rl.trade_unit_price_cents ELSE 0 END)), 0)::BIGINT"
         "   AS ret_affected_sales,"
-        " COALESCE(ROUND(SUM(CASE WHEN COALESCE(rl.is_free_gift, FALSE) = FALSE"
+        " COALESCE(ROUND(SUM(CASE WHEN NOT (COALESCE(rl.is_free_gift, FALSE)"
+        " OR COALESCE(sol.is_free_gift, FALSE))"
         "   THEN rl.trade_qty * rl.trade_unit_price_cents ELSE 0 END)), 0)::BIGINT"
         "   AS ret_sales_cents,"
         f" COALESCE(ROUND(SUM(CASE WHEN {ret_eff_cost} IS NOT NULL"
-        "   THEN (CASE WHEN COALESCE(rl.is_free_gift, FALSE) THEN 0"
+        "   THEN (CASE WHEN rl.is_free_gift OR sol.is_free_gift THEN 0"
         "              ELSE rl.trade_qty * rl.trade_unit_price_cents END)"
         f"        - (rl.base_qty * {ret_eff_cost})"
         "   ELSE 0 END)), 0)::BIGINT AS ret_gp_cents"
@@ -1218,7 +1231,6 @@ def _window_stats(
         " JOIN std_return_lines rl ON rl.return_id = r.return_id AND rl.tenant_id = r.tenant_id"
         " LEFT JOIN std_sales_order_lines sol"
         "   ON sol.line_id = rl.source_line_id AND sol.tenant_id = r.tenant_id"
-        " LEFT JOIN std_products p ON p.tenant_id = rl.tenant_id AND p.product_id = rl.product_id"
         " WHERE r.tenant_id = :t AND COALESCE(r.is_reversal, FALSE) = FALSE"
         "   AND r.return_status = 'confirmed'"
         "   AND r.business_date BETWEEN :d1 AND :d2"
@@ -1248,6 +1260,7 @@ def _window_stats(
             "                      AND rl.tenant_id = r.tenant_id)"
             "   AND NOT EXISTS (SELECT 1 FROM std_returns rv"
             "                    WHERE rv.tenant_id = r.tenant_id AND rv.is_reversal = TRUE"
+            "                      AND rv.return_status = 'confirmed'"
             "                      AND rv.original_doc_id = r.return_id"
             "                      AND rv.business_date BETWEEN :d1 AND :d2)"
             f"{ret_cust_clause}"
@@ -1369,20 +1382,9 @@ def evaluate_self_funded_campaign_roi(
     cross_rev_count = int(rev_row.rev_count or 0)
     cross_rev_cents = int(rev_row.rev_cents or 0)
 
-    # 非共享 KA 费用（COALESCE 处理历史 NULL 行，并单独统计 NULL 行数，Opus P1）
-    ledger_row = session.execute(
-        text(
-            "SELECT COALESCE(SUM(advanced_cents), 0), COALESCE(SUM(confirmed_comp_cents), 0),"
-            "       COUNT(*) FILTER (WHERE is_shared_ka_fee IS NULL)"
-            " FROM fin_fee_ledger"
-            " WHERE tenant_id = :t AND campaign_id = :c"
-            "   AND COALESCE(is_shared_ka_fee, FALSE) = FALSE"
-        ),
-        {"t": t_id, "c": cid},
-    ).one()
-    advanced_total = int(ledger_row[0] or 0)
-    comp_total = int(ledger_row[1] or 0)
-    null_shared_cnt = int(ledger_row[2] or 0)
+    comp_total, advanced_total, _, invalid_rows, null_shared_cnt, fee_count = safe_fee_totals(
+        session, t_id, campaign_id=cid
+    )
     net_investment = advanced_total - comp_total
 
     # 共同 KA 费用四元组全量披露（垫付 + 确认补偿 + 成本冲减 + 行数，Opus P1）
@@ -1444,6 +1446,12 @@ def evaluate_self_funded_campaign_roi(
         health_status = "not_computable_post_review_reversal"
     elif campaign_baseline_overlap or review_baseline_overlap:
         health_status = "not_computable_overlapping_baseline"
+    elif invalid_rows:
+        health_status = "not_computable_unverified_fees"
+    elif not fee_count:
+        health_status = "not_computable_missing_campaign_fees"
+    elif clean_pids is None and clean_cids is None:
+        health_status = "not_computable_missing_scope"
     elif net_investment <= 0:
         health_status = "not_computable_nonpositive_net_investment"
     else:
@@ -1466,12 +1474,17 @@ def evaluate_self_funded_campaign_roi(
         f"T+{t_plus_days} 复盘期 {review_start} ~ {review_end} 对比基期日均表现",
     ]
     if clean_pids is None and clean_cids is None:
-        disclosures.append("未限定活动商品/客户范围，按全租户已确认净口径（扣同窗红冲与退货）汇总")
+        disclosures.append("未限定活动商品/客户范围，仅展示全公司同期变化，不能据此评价活动投产。")
     else:
         disclosures.append(
             f"活动范围限定：product_ids={clean_pids}, customer_ids={clean_cids}"
             "（已扣同窗红冲与同窗退货）"
         )
+    if not fee_count:
+        disclosures.append("未找到该活动绑定的自担费用，请核对申报时填写的活动 ID。")
+    if invalid_rows:
+        disclosures.append(f"{invalid_rows} 行费用凭证失衡或补偿冲突，已剔除待核补偿并锁定 ROI。")
+    disclosures.append("前后期对照不证明变化由活动引起。仅扣已确认红冲，待确认红冲未冲减。")
     if null_shared_cnt > 0:
         disclosures.append(
             f"存在 {null_shared_cnt} 行 is_shared_ka_fee 为 NULL 的台账，"

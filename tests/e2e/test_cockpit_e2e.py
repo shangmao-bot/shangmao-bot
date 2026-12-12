@@ -213,6 +213,20 @@ def test_wo28c_cockpit_full_e2e_trial_flow(
     with as_role(t, "boss-1", "boss") as s_boss:
         tag_fact_products(s_boss, t, fact_id, ["TEA-01"])
 
+    # 合成场景的确认日及覆盖时点须落在被检查的月份。
+    with seed.session() as s, s.begin():
+        s.execute(text(
+            "UPDATE kb_customer_matters SET confirmed_at='2026-10-15T10:00:00+08:00'"
+            " WHERE tenant_id=:t AND matter_id=:m"
+        ), {"t": t, "m": mid})
+        s.execute(text(
+            "INSERT INTO sync_batch_coverage (tenant_id, batch_id, domain, business_date, status)"
+            " SELECT :t, (SELECT MIN(batch_id) FROM sync_batches WHERE tenant_id=:t),"
+            " 'sales_lines', d, 'complete'"
+            " FROM generate_series(date '2026-09-01', date '2026-10-31', '1 day') d"
+            " ON CONFLICT DO NOTHING"
+        ), {"t": t})
+
     att_full = client.get(
         "/api/workbench/attribution?sku=TEA-01"
         "&current_start=2026-10-01&current_end=2026-11-01"

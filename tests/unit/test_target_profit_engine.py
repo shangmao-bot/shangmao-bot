@@ -330,7 +330,7 @@ def test_rebate_offset_target_unverified_and_split_voucher_and_over_received() -
         subsidy_already_in_book_cost=False,
     )
     # eligible_gross = 80_000, total_adv = 10_000 -> net_policy = 70_000
-    # margin_gap = 35_001 -> ceil(35001 * 100 / 70000) = 51%
+    # margin_gap = 35_001 -> ceil((35001 + 10000) * 100 / 80000) = 57%
     out_full = compute_rebate_pool_and_break_even(
         rows=[split_row],
         window_type="full_month",
@@ -343,7 +343,7 @@ def test_rebate_offset_target_unverified_and_split_voucher_and_over_received() -
     assert out_full.over_received_cents == 15_000
     assert out_full.net_policy_rebate_cents == 70_000
     assert out_full.break_even_status == "rebate_dependent"
-    assert out_full.break_even_fulfillment_pct == 51
+    assert out_full.break_even_fulfillment_pct == 57
 
     # 同组数据在 partial_month 下必须标 provisional
     out_part = compute_rebate_pool_and_break_even(
@@ -353,7 +353,7 @@ def test_rebate_offset_target_unverified_and_split_voucher_and_over_received() -
         front_surplus_cents=0,
     )
     assert out_part.break_even_status == "rebate_dependent_partial_month_provisional"
-    assert out_part.break_even_fulfillment_pct == 51
+    assert out_part.break_even_fulfillment_pct == 57
 
 
 def test_rebate_deficit_even_full_and_margin_gap_math() -> None:
@@ -447,3 +447,44 @@ def test_private_security_scanner_blocks_role_leaks() -> None:
     enforce_target_payload_safe(
         {"goals": [{"brand_key": "__ALL__", "actual_net_sales_cents": 120_000}]}, "sales"
     )
+
+
+def test_rebate_pool_break_even_fulfillment_math_full_month() -> None:
+    # receivable=claimed=10_000_000 -> eligible_gross=10_000_000, total_adv=5_000_000
+    row = FeeLedgerRowInput(
+        entry_id=401,
+        receivable_cents=10_000_000,
+        claimed_cents=10_000_000,
+        confirmed_comp_cents=10_000_000,
+        received_cents=10_000_000,
+        advanced_cents=5_000_000,
+        cost_offset_cents=0,
+        unique_offset_target="platform_or_promo_expense",
+        subsidy_already_in_book_cost=False,
+    )
+
+    def _run(gap: int, surplus: int):
+        return compute_rebate_pool_and_break_even(
+            rows=[row],
+            window_type="full_month",
+            margin_gap_cents=gap,
+            front_surplus_cents=surplus,
+        )
+
+    # gap=2_500_000 且 surplus=0 -> ceil((2.5M + 5M) * 100 / 10M) = 75%
+    out_a = _run(2_500_000, 0)
+    assert out_a.break_even_fulfillment_pct == 75
+
+    # gap=0 且 surplus=0 -> ceil(5M * 100 / 10M) = 50%
+    out_b = _run(0, 0)
+    assert out_b.break_even_fulfillment_pct == 50
+
+    # gap=0 且 surplus=5_000_000 -> 前置盈余抵平后 0
+    out_c = _run(0, 5_000_000)
+    assert out_c.break_even_fulfillment_pct == 0
+
+    # gap=6_000_000 且 surplus=0 -> 需 11M 仅 10M，封顶 100% 仍缺 1_000_000
+    out_d = _run(6_000_000, 0)
+    assert out_d.break_even_status == "deficit_even_full"
+    assert out_d.break_even_fulfillment_pct is None
+    assert out_d.break_even_deficit_cents == 1_000_000

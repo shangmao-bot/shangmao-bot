@@ -67,7 +67,13 @@ def test_business_health_diagnosis_all_roles_rls_and_clean_signal_packet(
         assert codes.count("gross_margin_rate") <= 1
         assert codes.count("store_churn_rate") <= 1
         assert len(fact_map) == len(pkt["signal_facts"])
-        assert len(entity_map) >= 1
+        # 公司级汇总不得绑定任一条分部或重点客户明细。
+        assert not entity_map
+        assert not any("entity_token" in fact for fact in pkt["signal_facts"])
+        assert "ar_overdue_ratio" not in codes and "expense_sales_ratio" not in codes
+        directions = {f["metric_code"]: f["direction"] for f in pkt["signal_facts"]}
+        assert directions["gross_margin_rate"] == "down"
+        assert directions["revenue_mom"] == "up"
 
     # 2. ops / scm / sales 严格按岗位权限裁剪，零财务/成本敏感词泄露
     for role in ("ops", "scm", "sales"):
@@ -92,5 +98,9 @@ def test_business_health_diagnosis_all_roles_rls_and_clean_signal_packet(
                 allow_llm_polish=False,
             )
         assert draft.intent == "business_health_diagnosis"
+        assert all(
+            "价格倒挂" not in item.summary and "毛利" not in item.summary
+            for item in draft.judgment_context
+        )
         ai_advisor._assert_response_text_clean(draft, role)
         verify_advisor_output(draft, viewer_role=role, effective_role=role)

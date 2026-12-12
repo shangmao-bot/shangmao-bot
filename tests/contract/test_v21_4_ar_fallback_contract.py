@@ -1,4 +1,4 @@
-"""V2.1.4 契约测试：应收快照日晚于销售截止日时自动回退最新快照，绝不误显 0。"""
+"""V2.1.4 契约测试：应收快照日晚于销售截止日时保留待核，不得穿越或误显 0。"""
 
 from __future__ import annotations
 
@@ -15,11 +15,11 @@ from shangmao.ingest.standard_package import StandardPackage
 from shangmao.ingest.tabular_importer import import_package
 
 
-def test_ar_snapshot_falls_back_to_latest_when_newer_than_as_of_date(
+def test_future_ar_snapshot_is_hidden_until_as_of_date(
     admin_engine: Any,
     app_engine: Any,
 ) -> None:
-    """当应收快照日(12-01)晚于筛选截止日(11-28)时，总览与财务均回退最新快照。"""
+    """当应收快照日(12-01)晚于筛选截止日(11-28)时，总览与财务均待核。"""
     tid = f"t_v214_ar_{uuid4().hex[:6]}"
     pkg = StandardPackage(
         tenant_id=tid,
@@ -88,9 +88,16 @@ def test_ar_snapshot_falls_back_to_latest_when_newer_than_as_of_date(
         ov = query_overview(rs, viewer, flt)
         fin = query_finance(rs, viewer, flt)
 
-    assert ov.data["kpi"]["ar_balance_cents"] == 88800
-    assert ov.data["kpi"]["ar_snapshot_date"] == "2026-12-01"
-    assert fin.data["kpi"]["ar_balance_cents"] == 88800
-    assert fin.data["kpi"]["ar_snapshot_date"] == "2026-12-01"
-    assert len(fin.data["ar_customers"]) == 1
-    assert fin.data["ar_customers"][0]["balance_cents"] == 88800
+        now = resolve_filters(
+            rs, viewer, period_start="2026-11-01", period_end="2026-12-02",
+            as_of_date="2026-12-01",
+        )
+        current = query_finance(rs, viewer, now)
+
+    for env in (ov, fin):
+        assert env.data["kpi"]["ar_balance_cents"] is None
+        assert env.data["kpi"]["ar_snapshot_date"] is None
+    assert fin.data["ar_customers"] == []
+    assert current.data["kpi"]["ar_balance_cents"] == 88800
+    assert current.data["kpi"]["ar_snapshot_date"] == "2026-12-01"
+    assert current.data["ar_customers"][0]["balance_cents"] == 88800

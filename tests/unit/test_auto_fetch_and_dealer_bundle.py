@@ -767,9 +767,10 @@ def test_login_grab_jwt_non_incognito_default_and_native_browser_discipline() ->
     assert help_proc.returncode == 0
     assert "--open-system-browser" in help_proc.stdout
 
+    internal_tree = (REPO_ROOT / "scripts/build_public_tree.py").is_file()
     for rel in (
-        "docs/public-agents.md",
-        "docs/public-claude.md",
+        "docs/public-agents.md" if internal_tree else "AGENTS.md",
+        "docs/public-claude.md" if internal_tree else "CLAUDE.md",
         "啄客AI_项目说明与AI自动部署指南.md",
         "START_HERE.md",
         "fetchers/zhoupu/API_SPEC.md",

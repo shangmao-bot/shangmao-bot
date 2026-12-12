@@ -183,7 +183,20 @@ def test_p1_ai_local_full_chain_contract(
         # 4) 毛利变动/毛利率排行/死货/履约签收/安全带 cents 与 ops 去重
         ans_margin = _ask(boss_c, {"message": "赚了多少毛利，对比上月差在哪"})
         assert "变动 待核" not in str(ans_margin["reply"])
-        assert "¥36,893.26" in str(ans_margin["reply"])
+        gross_profits = []
+        for month in (8, 9):
+            result = boss_c.get(
+                "/api/workbench/finance",
+                params={
+                    "period_start": f"2026-{month:02}-01",
+                    "period_end": f"2026-{month + 1:02}-01",
+                },
+            )
+            assert result.status_code == 200
+            gross_profits.append(result.json()["data"]["kpi"]["gross_profit_one_cents"])
+        delta = gross_profits[1] - gross_profits[0]
+        assert delta > 0
+        assert f"变动 ¥{delta / 100:,.2f}" in str(ans_margin["reply"])
         assert "净额毛利二" in str(ans_margin["metrics"])
         ans_sku_hi = _ask(boss_c, {"message": "毛利率最高的商品有哪些"})
         assert any("毛利率最高商品 TOP1" in str(b) for b in ans_sku_hi["bullets"])
@@ -250,7 +263,9 @@ def test_p1_ai_local_full_chain_contract(
             assert ans_t["intent"] == expected_intent, (non_rep_q, ans_t["intent"])
             assert "业务员名单中找到" not in str(ans_t["reply"]), (non_rep_q, ans_t["reply"])
         ans_lm = _ask(boss_c, {"message": "上个月的业绩怎么样"})
-        assert str(ans_lm["reply"]).startswith("【区间提示】")
+        assert ans_lm["query_scope"]["period_start"] == "2026-08-01"
+        assert ans_lm["query_scope"]["period_end"] == "2026-09-01"
+        assert "284,502.00" in ans_lm["reply"]
 
         # R4 P1-1: “业务员+时间词”同样不可当成人名
         for rep_time_q in (

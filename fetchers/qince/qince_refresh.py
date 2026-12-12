@@ -214,17 +214,16 @@ EXPORT_SPECS = {
 def _bridge_qince_to_root_bundle(period: str, standard_rows: list[dict[str, Any]], data_root: Path) -> None:
     """将勤策月度客户×商品发货汇总桥接至根目录标准三表（绝不伪造库存/退货/成本）。"""
     sales_fields = [
-        "order_id", "order_date", "store_id", "store_name",
+        "period", "store_id", "store_name",
         "sku_id", "sku_name", "category", "brand",
         "quantity", "unit_price", "cost_price", "amount",
         "cost_amount", "gross_profit", "source_system", "data_confidence",
     ]
     stores_fields = ["store_id", "store_name", "area", "store_type", "tier", "salesperson", "monthly_target"]
     inv_fields = ["sku_id", "sku_name", "category", "brand", "quantity", "unit_cost", "total_value", "warehouse"]
-    order_date = f"{period}-01" if len(period) == 7 else period[:10]
     sales_out: list[dict[str, Any]] = []
     stores_seen: dict[str, dict[str, Any]] = {}
-    for idx, r in enumerate(standard_rows, start=1):
+    for r in standard_rows:
         cid = str(r.get("customer_id") or "").strip()
         cname = str(r.get("customer_name") or "").strip()
         if cid or cname:
@@ -242,8 +241,7 @@ def _bridge_qince_to_root_bundle(period: str, standard_rows: list[dict[str, Any]
             )
         sales_out.append(
             {
-                "order_id": f"QINCE-{period}-{idx:06d}",
-                "order_date": order_date,
+                "period": period,
                 "store_id": cid,
                 "store_name": cname,
                 "sku_id": str(r.get("sku_id") or "").strip(),

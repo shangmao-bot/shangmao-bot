@@ -343,6 +343,17 @@ def test_wo36_b3_zhoupu_ambiguous_lines_order_independent(
             fin_env = c.get(f"/api/workbench/finance?{qs}", headers=hdrs).json()
             ov = ov_env["data"]
             fin = fin_env["data"]
+            assert any("同单同品无行号记录 2 条" in a["title"] for a in ov["alerts"])
+            same = c.get(
+                f"/api/workbench/overview?{qs}&sku=SYN-B001&category=饮料", headers=hdrs
+            ).json()["data"]
+            assert any("同单同品无行号记录 2 条" in a["title"] for a in same["alerts"])
+            for scope in (
+                "period_start=2026-10-11&period_end=2026-10-12", f"{qs}&sku=OTHER",
+                f"{qs}&category=其他", f"{qs}&dim_key=route&dim_node=other",
+            ):
+                other = c.get(f"/api/workbench/overview?{scope}", headers=hdrs).json()["data"]
+                assert not any("同单同品无行号记录" in a["title"] for a in other["alerts"])
             boot = c.get("/api/workbench/bootstrap", headers=hdrs).json()
             assert boot is not None
         from shangmao.security.signed_link import sign_detail_link
@@ -363,6 +374,16 @@ def test_wo36_b3_zhoupu_ambiguous_lines_order_independent(
                 footnote_period="2026-10-10~2026-10-11",
                 cutoff_at="2026-10-11",
             )
+            for scope_args in (
+                {"period_start": "2026-10-11", "period_end": "2026-10-12"},
+                {"period_start": "2026-10-10", "period_end": "2026-10-11",
+                 "customer_roles": ["distributor"]},
+            ):
+                other_answer = answer_question(
+                    s, template_name="period_net_sales", params=scope_args, footnote_obj="对照",
+                    footnote_caliber="期间净销售", footnote_period="对照", cutoff_at="2026-10-12",
+                )
+                assert not other_answer.rows[0].get("ambiguous_line_count")
             outcomes.append(
                 {
                     "ov_status": ov_env["availability"]["status"],

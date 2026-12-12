@@ -83,6 +83,21 @@ def _extract_date_from_filename(path: Path) -> str | None:
         return None
 
 
+def _normalize_po_status(raw: str) -> str:
+    status = raw.strip().lower()
+    if any(k in status for k in ("cancel", "void", "作废", "取消", "驳回")):
+        return "cancelled"
+    if "草稿" in status or "draft" in status:
+        return "draft"
+    if any(k in status for k in ("待审", "未审", "待确认", "未确认", "待入库", "未入库")):
+        return "pending"
+    if status in ("confirmed", "approved", "received", "completed") or any(
+        k in status for k in ("已审核", "已确认", "已完成", "已入库", "已收货", "已结算")
+    ):
+        return "confirmed"
+    return "pending"
+
+
 def _parse_qty_with_unit(raw: str | None) -> tuple[Decimal | None, str]:
     """解析带单位后缀的数量（如 '50袋' -> (50, '袋')，'12.5kg' -> (12.5, 'kg')）。"""
     if raw is None:

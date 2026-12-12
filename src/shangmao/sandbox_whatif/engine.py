@@ -461,7 +461,7 @@ def run_historical_whatif_sandbox(
         scope_label = f"品类/品牌 {clean_scope}（已确认净销售，扣退货，有可靠成本）"
 
     # 1) 已确认有效销售（base_qty × 有效正成本核算，行成本缺失回退主档成本；赠品/零价行缺成本锁定）
-    sales_eff_cost = "COALESCE(NULLIF(l.unit_cost_cents, 0), NULLIF(p.unit_cost_cents, 0))"
+    sales_eff_cost = "NULLIF(l.unit_cost_cents, 0)"
     sales_row = session.execute(
         text(
             "SELECT "

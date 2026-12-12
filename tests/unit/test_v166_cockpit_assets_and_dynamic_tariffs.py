@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 from shangmao.api import cloud_advisor, cockpit_assets, cockpit_routes
 from shangmao.api.app import create_app
 from shangmao.api.cockpit_auth import ViewerContext
-from shangmao.api.cockpit_schemas import AdvisorChatResponse, AdvisorMetric
+from shangmao.api.cockpit_schemas import AdvisorChatResponse, AdvisorMetric, AdvisorSignal
 
 pytestmark = pytest.mark.unit
 
@@ -212,6 +212,29 @@ def test_v166_old_cached_js_zero_credit_chat_graded_409_and_paid_job_exempt(
     )
     assert r_mismatch_chat.status_code == 200
     assert cloud_submit_called["count"] == 0
+
+    assert r_mismatch_chat.json()["cloud_cta"]["kind"] == "client_assets_stale"
+    assert r_mismatch_chat.headers["X-Cockpit-Assets-Stale"] == "1"
+
+    # 即使资源已更新，只有金额、没有适配的诊断指标也不得发起计费。
+    r_empty = client.post(
+        "/api/workbench/advisor/chat",
+        headers={"X-SMB-CSRF": "1", "X-Cockpit-Build": bh},
+        json={"message": "最近老店停购原因是什么", "advisor_channel": "cloud_expert"},
+    )
+    assert r_empty.status_code == 200
+    assert r_empty.json()["route_decision"] == "local_free"
+    assert r_empty.json()["cloud_cta"] is None
+    assert cloud_submit_called["count"] == 0
+
+    draft = _dummy_draft()
+    draft.metrics.append(AdvisorMetric(
+        label="销退率", value="17.4%",
+        signal=AdvisorSignal(code="return_rate", denominator="gross_sales", high_risk=True),
+    ))
+    monkeypatch.setattr(
+        cockpit_routes, "build_advisor_draft", lambda *_a, **_kw: (draft, _FakePolishCtx()),
+    )
 
     # 3) 带正确 X-Cockpit-Build：复杂归因先出 0 分本机 + 确认条，确认签发凭证后才发起云端任务
     monkeypatch.setattr(cloud_advisor, "lookup_cloud_advisor_cache", lambda *_a, **_kw: None)

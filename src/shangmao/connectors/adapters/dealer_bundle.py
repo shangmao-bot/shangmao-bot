@@ -25,6 +25,7 @@ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
+from shangmao.connectors.adapters._common import _normalize_po_status
 from shangmao.ingest.standard_package import StandardPackage
 from shangmao.ontology.discovery_probes import clean_rep_tokens, clean_single_rep_ref
 
@@ -275,9 +276,11 @@ def _map_customer_role(raw_type: str) -> str:
     return "terminal"
 
 
-def _compute_bundle_hash(source_system: str, bundle_dir: Path, files: list[Path]) -> str:
+def _compute_bundle_hash(source_system: str, files: list[Path], fallback_day: str | None) -> str:
     hasher = hashlib.sha256()
     hasher.update(f"dealer_bundle:v4:{source_system}\n".encode())
+    if fallback_day:
+        hasher.update(f"snapshot_date={fallback_day}\n".encode())
     for fp in sorted(files, key=lambda p: p.name):
         hasher.update(fp.name.encode("utf-8"))
         hasher.update(b"\0")
@@ -572,10 +575,21 @@ def build_standard_package_from_dealer_bundle(
     skipped_summary_sales = 0
     skipped_cancelled_sales = 0
     missing_unit_rows = 0
+    missing_price_docs: set[str] = set()
+    estimated_cost_lines = 0
     inline_ret_missing_amt = 0
     malformed_numeric_rows: list[str] = []
 
     for idx, r in enumerate(sales_rows, start=1):
+        if r.get("data_confidence") == "monthly_summary":
+            # 兼容旧桥接文件的月初占位日期；只保留原始月份和客户×商品粒度。
+            extra_raw_docs.append(("qince_monthly_report", {
+                "月份": (r.get("period") or r.get("order_date") or "")[:7],
+                "客户编码": r.get("store_id"), "客户名称": r.get("store_name"),
+                "商品编码": r.get("sku_id"), "商品名称": r.get("sku_name"),
+                "数量": r.get("quantity"), "金额": r.get("amount"),
+            }))
+            continue
         biz_date = _parse_date(r.get("order_date"))
         if biz_date is None:
             if _is_summary_row(r):
@@ -584,16 +598,23 @@ def build_standard_package_from_dealer_bundle(
                 skipped_bad_sales += 1
             continue
 
+        raw_doc = _clean_code(r.get("origin_order_no")) or _clean_code(r.get("order_id"))
         row_status = _normalize_order_status(r.get("order_status") or "")
         if row_status == "cancelled":
             skipped_cancelled_sales += 1
+            if raw_doc:
+                extra_raw_docs.append(("sales_cancelled", {
+                    "doc_no": raw_doc, "business_date": biz_date, "source_system": source_system,
+                    "source_status": r["order_status"],
+                }))
+            else:
+                warnings.append(f"sales.csv 第 {idx} 行作废单无原单号，无法核销，需人工核对")
             continue
         if row_status == "pending_confirmation":
             has_pending_orders = True
 
         _track_date(biz_date)
 
-        raw_doc = _clean_code(r.get("origin_order_no")) or _clean_code(r.get("order_id"))
         doc_no = raw_doc or f"{source_system.upper()}-{biz_date}-{idx:06d}"
 
         cust_code = _clean_code(r.get("store_id"))
@@ -655,7 +676,10 @@ def build_standard_package_from_dealer_bundle(
 
         # 确定成本单价（严禁缺成本补 0）
         resolved_cost: Decimal | None = None
-        if cost_price is not None and cost_price > 0:
+        estimated_cost = (r.get("data_confidence") or "").strip() == "current_cost_estimate"
+        if estimated_cost:
+            estimated_cost_lines += 1
+        elif cost_price is not None and cost_price > 0:
             resolved_cost = cost_price
         elif cost_amount is not None and cost_amount > 0 and qty is not None and qty != 0:
             resolved_cost = abs(cost_amount / qty)
@@ -731,6 +755,10 @@ def build_standard_package_from_dealer_bundle(
                 or (amount is None and unit_price is not None and unit_price == 0)
             )
             is_gift = explicit_zero_price and sale_qty > 0
+            if amount is None and unit_price is None:
+                missing_price_docs.add(doc_no)
+                row_status = "pending_confirmation"
+                has_pending_orders = True
 
             posted_iso_order = _parse_posted_at(
                 r.get("submit_time") or r.get("order_date"), biz_date
@@ -778,6 +806,9 @@ def build_standard_package_from_dealer_bundle(
             }
             if resolved_cost is not None:
                 line_row["unit_cost"] = _fmt_price(resolved_cost)
+            elif estimated_cost:
+                line_row["data_confidence"] = "current_cost_estimate"
+                line_row["estimated_unit_cost"] = r.get("cost_price")
             order_lines.append(line_row)
 
             # 若销售明细自带真实出库时间（如舟谱 stock_time），生成 L2 出库单（std_deliveries）
@@ -878,6 +909,8 @@ def build_standard_package_from_dealer_bundle(
                 ret_row["order_line_no"] = current_order_line_no
             return_lines.append(ret_row)
 
+    if any(kind == "qince_monthly_report" for kind, _ in extra_raw_docs):
+        disclosures.append("勤策月报仅保留客户与商品发货汇总，不推算日销售和订单数")
     if malformed_numeric_rows:
         raise ValueError(
             f"sales.csv 存在 {len(malformed_numeric_rows)} 行非法数值格式"
@@ -891,10 +924,21 @@ def build_standard_package_from_dealer_bundle(
             "已标 pending 待核，不伪造 0 元退货"
         )
 
+    if missing_price_docs:
+        warnings.append(
+            f"sales.csv 有 {len(missing_price_docs)} 单缺单价及金额，整单待核，"
+            f"请补全成交金额（{', '.join(sorted(missing_price_docs)[:5])}）"
+        )
+    if estimated_cost_lines:
+        disclosures.append(
+            f"销售中 {estimated_cost_lines} 行成本来自当前进价估算，未作为交易时点已核成本"
+        )
     if skipped_bad_sales:
         warnings.append(f"sales.csv 有 {skipped_bad_sales} 行缺合法营业日期，已跳过未计入")
     if skipped_cancelled_sales:
-        warnings.append(f"sales.csv 有 {skipped_cancelled_sales} 行作废/取消单据，已剔除未计入成交")
+        warnings.append(
+            f"sales.csv 有 {skipped_cancelled_sales} 行作废/取消记录，按来源和原单号核对"
+        )
     if has_pending_orders:
         disclosures.append(
             "存在待审批/待财务确认订单，已按 pending_confirmation 状态分列，不混入已确认成交额"
@@ -908,6 +952,7 @@ def build_standard_package_from_dealer_bundle(
     # 3. 库存快照（按 (snapshot_date, warehouse_name, sku) 聚合多批次并保留最早效期）
     # 实时库存快照默认取今日日期（绝不用历史查询截止日冒充当日盘点）
     default_snap_date = snapshot_date_fallback or date.today().isoformat()
+    fallback_day = None
     inv_agg: dict[tuple[str, str, str], dict[str, Any]] = {}
     for r in inv_rows:
         sku_code = _clean_code(r.get("sku_id"))
@@ -932,7 +977,9 @@ def build_standard_package_from_dealer_bundle(
             unit_cost=unit_cost,
         )
         wh_name = _ensure_warehouse((r.get("warehouse") or "").strip() or "全仓汇总")
-        snap_date = _parse_date(r.get("stocktake_at")) or default_snap_date
+        snap_date = _parse_date(r.get("stocktake_at"))
+        if not snap_date:
+            snap_date = fallback_day = default_snap_date
         exp_date = _parse_date(r.get("expiry_date"))
         avail_raw = r.get("available_quantity") if "available_quantity" in r else r.get("available")
         avail_dec = _parse_decimal(avail_raw)
@@ -948,6 +995,7 @@ def build_standard_package_from_dealer_bundle(
                 "available_dec": avail_dec,
                 "available_missing": avail_dec is None,
                 "expiry_date": exp_date,
+                "expiry_lots": [],
             }
         else:
             cur["on_hand_dec"] = cur["on_hand_dec"] + qty
@@ -958,9 +1006,55 @@ def build_standard_package_from_dealer_bundle(
                 cur["available_dec"] = cur["available_dec"] + avail_dec
             if exp_date and (cur["expiry_date"] is None or exp_date < cur["expiry_date"]):
                 cur["expiry_date"] = exp_date
+        unit_cents = (
+            int((unit_cost * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+            if unit_cost is not None and unit_cost > 0 else None
+        )
+        lots = inv_agg[key]["expiry_lots"]
+        if r.get("expiry_lots"):
+            detail = json.loads(r["expiry_lots"])
+            if not isinstance(detail, list) or not all(isinstance(x, dict) for x in detail):
+                raise ValueError(f"库存 {sku} 批次格式无效")
+            remaining = qty
+            start_lot = len(lots)
+            for lot in detail:
+                lot_qty = _parse_decimal(lot.get("on_hand"))
+                if lot_qty is None:
+                    lot_qty = _parse_decimal(lot.get("available"))
+                    if lot_qty is not None:
+                        disclosures.append(f"{wh_name}/{sku} 批次仅有可售数量，实物数待核")
+                if lot_qty is None or not 0 < lot_qty <= remaining:
+                    warnings.append(f"{wh_name}/{sku} 批次数量无效或超过结存，临期数量与货值待核")
+                    del lots[start_lot:]
+                    remaining = qty
+                    break
+                remaining -= lot_qty
+                lot_avail = _parse_decimal(lot.get("available"))
+                lots.append({
+                    "expiry_date": _parse_date(lot.get("expiry_date")),
+                    "on_hand": _fmt_qty(lot_qty) if lot.get("on_hand") else None,
+                    "available": _fmt_qty(lot_avail) if lot_avail is not None else None,
+                    "unit_cost_cents": unit_cents,
+                })
+            if remaining:
+                lots.append({"expiry_date": None, "on_hand": _fmt_qty(remaining)})
+        else:
+            lots.append({
+                "expiry_date": None if r.get("stock_basis") == "earliest_expiry_only" else exp_date,
+                "on_hand": _fmt_qty(qty),
+                "available": _fmt_qty(avail_dec) if avail_dec is not None else None,
+                "unit_cost_cents": unit_cents,
+            })
 
+    if fallback_day:
+        disclosures.append(f"库存缺源端盘点日的记录按采集日 {fallback_day} 归档，未核实实盘时间")
     inventory_snapshots: list[dict[str, Any]] = []
     for item in inv_agg.values():
+        if not item["expiry_date"]:
+            item["expiry_date"] = min(
+                (lot["expiry_date"] for lot in item["expiry_lots"] if lot["expiry_date"]),
+                default=None,
+            )
         snap_row: dict[str, Any] = {
             "snapshot_date": item["snapshot_date"],
             "warehouse_name": item["warehouse_name"],
@@ -968,6 +1062,8 @@ def build_standard_package_from_dealer_bundle(
             "on_hand": _fmt_qty(item["on_hand_dec"]),
             "expiry_date": item["expiry_date"],
         }
+        if item["expiry_date"]:
+            snap_row["expiry_lots"] = item["expiry_lots"]
         if not item["available_missing"] and item["available_dec"] is not None:
             snap_row["available"] = _fmt_qty(item["available_dec"])
         inventory_snapshots.append(snap_row)
@@ -984,7 +1080,9 @@ def build_standard_package_from_dealer_bundle(
             continue
         c_name = _ensure_customer(code, name, route=(r.get("area_name") or "").strip())
         # 应收快照行上的 salesman_name 不污染 stores 主档归属 std_assignments
-        snap_d = _parse_date(r.get("snapshot_date")) or default_snap_date
+        snap_d = _parse_date(r.get("snapshot_date"))
+        if not snap_d:
+            snap_d = fallback_day = default_snap_date
         ar_key = (snap_d, c_name)
         ar_agg[ar_key] = ar_agg.get(ar_key, Decimal("0")) + bal
 
@@ -1155,17 +1253,7 @@ def build_standard_package_from_dealer_bundle(
     po_line_agg: dict[tuple[str, str, str], dict[str, Any]] = {}
     skipped_unconfirmed_po_rows = 0
 
-    def _normalize_po_status(raw_ps: str) -> str:
-        txt = (raw_ps or "").strip().lower()
-        if not txt:
-            return "confirmed"
-        if any(k in txt for k in ("cancel", "void", "作废", "取消")):
-            return "cancelled"
-        if any(k in txt for k in ("draft", "草稿")):
-            return "draft"
-        if any(k in txt for k in ("pending", "un_approved", "待审", "未审")):
-            return "pending"
-        return "confirmed"
+    unconfirmed_states: set[str] = set()
 
     def _accum_po_line(
         doc_no: str,
@@ -1194,10 +1282,17 @@ def build_standard_package_from_dealer_bundle(
         biz_date = _parse_date(r.get("business_date"))
         if biz_date is None:
             continue
-        po_status = _normalize_po_status(r.get("po_status") or "")
+        raw_status = (r.get("po_status") or "").strip()
+        po_status = _normalize_po_status(raw_status) if "po_status" in r else "confirmed"
         # 严禁作废/草稿/待审采购计划单混入已确认采购单与采购总额
         if po_status in {"cancelled", "pending", "draft"}:
             skipped_unconfirmed_po_rows += 1
+            unconfirmed_states.add(raw_status or "空白")
+            if r.get("doc_no"):
+                extra_raw_docs.append((f"purchase_{po_status}", {
+                    "doc_no": _clean_code(r["doc_no"]), "business_date": biz_date,
+                    "source_system": source_system, "source_status": r.get("po_status"),
+                }))
             continue
         supplier = (r.get("supplier_name") or "").strip() or "未标注供应商"
         wh_po = _ensure_warehouse((r.get("warehouse") or "").strip() or "全仓汇总")
@@ -1277,6 +1372,7 @@ def build_standard_package_from_dealer_bundle(
         )
 
     if skipped_unconfirmed_po_rows > 0:
+        warnings.append(f"未计入已确认采购的原状态：{'、'.join(sorted(unconfirmed_states))}")
         disclosures.append(
             f"purchases.csv 有 {skipped_unconfirmed_po_rows} 行草稿/待审/作废采购计划，"
             "已剔除未计入已确认采购单与采购总额"
@@ -1439,7 +1535,11 @@ def build_standard_package_from_dealer_bundle(
     if inventory_moves:
         tables["inventory_moves"] = inventory_moves
 
-    if not tables:
+    if not tables and not any(
+        kind in {"sales_cancelled", "purchase_cancelled", "purchase_pending", "purchase_draft",
+                 "qince_monthly_report"}
+        for kind, _ in extra_raw_docs
+    ):
         raise ValueError("抓取产物中无任何可入库的有效业务行（sales/inventory/stores 均为空）")
 
     coverage: list[dict[str, Any]] = []
@@ -1528,7 +1628,7 @@ def build_standard_package_from_dealer_bundle(
 
     pkg = StandardPackage(
         tenant_id=tenant_id,
-        batch_hash=_compute_bundle_hash(source_system, bundle_dir, existing_csvs),
+        batch_hash=_compute_bundle_hash(source_system, existing_csvs, fallback_day),
         data_cutoff_at=datetime.now(timezone.utc).isoformat(),
         exporter_name=f"auto_fetch:{source_system}",
         tables=tables,

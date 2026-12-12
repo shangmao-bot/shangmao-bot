@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from shangmao.actions.loop import get_role_home_today_todos
 from shangmao.inventory.expiry_clearance_estimator import evaluate_expiry_clearance
 from shangmao.money import round_cents_decimal
+from shangmao.ontology.primitives import ambiguous_sales_line_count
 from shangmao.reconcile.master_dirty_checks import DirtyFinding, scan_master_dirty_db
 from shangmao.reconcile.metrics import net_sales_cents, return_coverage_for_period
 from shangmao.reconcile.safety_floor import SafetyFloorAlert, evaluate_safety_floor
@@ -138,7 +139,7 @@ LEFT JOIN (
 ) pa ON pa.order_id = o.order_id
 WHERE o.tenant_id = current_setting('app.tenant_id', true)
   AND o.billing_customer_id = :customer_id
-  AND o.order_status <> 'pending_confirmation'
+  AND o.order_status IN ('confirmed', 'header_only')
   AND NOT l.is_free_gift
 GROUP BY o.order_id, o.doc_no, o.business_date, pa.paid_cents
 ORDER BY o.business_date DESC
@@ -223,7 +224,7 @@ LEFT JOIN (
     GROUP BY rd.source_line_id
 ) r ON r.source_line_id = l.line_id
 WHERE o.tenant_id = current_setting('app.tenant_id', true)
-  AND o.order_status <> 'pending_confirmation'
+  AND o.order_status IN ('confirmed', 'header_only')
   AND o.doc_no = :doc_no
 ORDER BY l.line_id
 """,
@@ -353,6 +354,38 @@ class UnknownTemplate(KeyError):
     """模型请求了注册表之外的查询。"""
 
 
+def pending_confirmation_totals(
+    session: Session,
+    tenant: str,
+    start: str,
+    end: str,
+    customer_roles: list[str] | None = None,
+) -> tuple[int, int | None]:
+    """白名单问数与晚报共用。无行可用单头，非赠行缺价时整期金额待核。"""
+    row = session.execute(
+        text("""
+            WITH pending AS (
+                SELECT o.order_id, (CASE WHEN o.is_reversal THEN -1 ELSE 1 END) *
+                       CASE WHEN BOOL_OR(l.trade_unit_price_cents = 0) THEN NULL
+                            ELSE COALESCE(SUM(l.trade_qty * l.trade_unit_price_cents),
+                                          o.header_order_amount_cents) END AS amt
+                  FROM std_sales_orders o
+                  JOIN std_customers bill ON bill.customer_id = o.billing_customer_id
+                  LEFT JOIN std_sales_order_lines l
+                    ON l.order_id = o.order_id AND NOT l.is_free_gift
+                 WHERE o.tenant_id = :t AND o.order_status = 'pending_confirmation'
+                   AND o.business_date >= CAST(:ps AS date) AND o.business_date < CAST(:pe AS date)
+                   AND (CAST(:roles AS text[]) IS NULL
+                        OR bill.customer_role = ANY(CAST(:roles AS text[])))
+                 GROUP BY o.order_id
+            )
+            SELECT COUNT(*) AS cnt, COUNT(amt) AS priced, SUM(amt) AS total FROM pending
+        """),
+        {"t": tenant, "ps": start, "pe": end, "roles": customer_roles},
+    ).one()
+    return row.cnt, round_cents_decimal(row.total or 0) if row.priced == row.cnt else None
+
+
 def run_query(
     session: Session,
     template_name: str,
@@ -410,6 +443,16 @@ def run_query(
             if hdr_only_cnt > 0 and hdr_miss_amt_cnt == 0
             else None
         )
+        pend_cnt, pend_cents = pending_confirmation_totals(
+            session, str(tenant), bound["period_start"], bound["period_end"], roles_param
+        )
+        pending_fields = (
+            {
+                "pending_confirmation_order_count": pend_cnt,
+                "pending_confirmation_amount_cents": pend_cents,
+            }
+            if pend_cnt else {}
+        )
         if not ret_cov["complete"] or hdr_only_cnt > 0:
             gross_row = session.execute(
                 text(
@@ -425,34 +468,8 @@ def run_query(
                     WHERE o.tenant_id = :t
                       AND o.business_date >= CAST(:ps AS date)
                       AND o.business_date < CAST(:pe AS date)
-                      AND o.order_status <> 'pending_confirmation'
+                      AND o.order_status IN ('confirmed', 'header_only')
                       AND NOT l.is_free_gift
-                      AND (CAST(:roles AS text[]) IS NULL
-                           OR bill.customer_role = ANY(CAST(:roles AS text[])))
-                    """
-                ),
-                {
-                    "t": tenant,
-                    "ps": bound["period_start"],
-                    "pe": bound["period_end"],
-                    "roles": roles_param,
-                },
-            ).mappings().one()
-            pend_row = session.execute(
-                text(
-                    """
-                    SELECT COUNT(*) AS cnt,
-                           COALESCE(SUM(COALESCE((
-                               SELECT SUM(l.trade_qty * l.trade_unit_price_cents)
-                               FROM std_sales_order_lines l
-                               WHERE l.order_id = o.order_id AND NOT l.is_free_gift
-                           ), o.header_order_amount_cents, 0)), 0) AS amt_dec
-                    FROM std_sales_orders o
-                    JOIN std_customers bill ON bill.customer_id = o.billing_customer_id
-                    WHERE o.tenant_id = :t
-                      AND o.order_status = 'pending_confirmation'
-                      AND o.business_date >= CAST(:ps AS date)
-                      AND o.business_date < CAST(:pe AS date)
                       AND (CAST(:roles AS text[]) IS NULL
                            OR bill.customer_role = ANY(CAST(:roles AS text[])))
                     """
@@ -468,12 +485,11 @@ def run_query(
             gross_cents: int | None = (
                 None
                 if (hdr_only_cnt > 0 and line_order_cnt == 0)
+                or (ret_cov.get("sales_missing") and not pend_cnt)
                 else round_cents_decimal(Decimal(str(gross_row["gross_dec"] or 0)))
             )
-            pend_cnt = int(pend_row["cnt"] or 0)
-            pend_cents = round_cents_decimal(Decimal(str(pend_row["amt_dec"] or 0)))
             reason = (
-                "当前仅导入订单单头，缺商品明细行与退货凭据，退前已确认销售与净销售额均待核"
+                "当前仅导入订单单头，缺商品明细行，退前已确认销售与净销售额均待核"
                 if hdr_only_cnt > 0 and line_order_cnt == 0
                 else ret_cov["note"]
             )
@@ -484,29 +500,23 @@ def run_query(
                 "reason": reason,
                 "missing_dates": ret_cov["missing_dates"],
             }
-            amb_cnt = int(
-                session.scalar(
-                    text(
-                        "SELECT COUNT(*) FROM raw_documents"
-                        " WHERE tenant_id = :t AND doc_type = 'zhoupu_ambiguous_sales_line'"
-                    ),
-                    {"t": tenant},
-                )
-                or 0
+            amb_cnt = ambiguous_sales_line_count(
+                session, str(tenant), bound["period_start"], bound["period_end"],
+                customer_roles=roles_param,
             )
             if hdr_only_cnt > 0:
                 out_row["header_only_order_count"] = hdr_only_cnt
                 out_row["header_only_amount_cents"] = hdr_only_amt_cents
                 out_row["header_only_missing_amount_count"] = hdr_miss_amt_cnt
-            if pend_cnt > 0:
-                out_row["pending_confirmation_order_count"] = pend_cnt
-                out_row["pending_confirmation_amount_cents"] = pend_cents
+            out_row.update(pending_fields)
+            if ret_cov.get("sales_missing"):
+                out_row["sales_missing"] = True
             if amb_cnt > 0:
                 out_row["ambiguous_line_count"] = amb_cnt
             return [out_row]
         amount = net_sales_cents(session, tenant, bound["period_start"], bound["period_end"],
                                  customer_roles=bound.get("customer_roles"))
-        return [{"net_sales_cents": amount}]
+        return [{"net_sales_cents": amount, **pending_fields}]
     if template_name == "v2_today_actions":
         tenant, user_id, role = _read_session_gucs(session)
         if not tenant or not user_id or not role:

@@ -255,6 +255,9 @@ def query_attribution(
         (cs, ce),
         (bs, be),
         sku=filters.sku,
+        category=filters.category,
+        dimension_as_of=filters.dimension_as_of,
+        as_of_date=filters.as_of_date,
         dim_key=filters.dim_key,
         dim_node_code=filters.dim_node,
     )

@@ -136,6 +136,7 @@
     let selectedChannel = "auto";
     let lastTurnIntent = "";
     let lastTurnTs = 0;
+    let lastTurnScope = null;
     let activePollSeq = 0;
     let activeReqSeq = 0;
     let inputEl = null;
@@ -400,6 +401,7 @@
       if (!msgListEl) return;
       lastTurnIntent = "";
       lastTurnTs = 0;
+      lastTurnScope = null;
       activeReqSeq += 1;
       activePollSeq += 1;
       sending = false;
@@ -491,15 +493,9 @@
       return row;
     }
 
-    function localTodayIso() {
-      const d = new Date();
-      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-    }
-
     function buildDiagnosisFeedbackBar(data) {
       const box = el("div", "zk-fb-bar");
       const snapId = data.diagnosis_snapshot_id ? String(data.diagnosis_snapshot_id) : "";
-      const obsDate = data.diagnosis_as_of_date ? String(data.diagnosis_as_of_date) : "";
       const readOnly = isDemoMode() || isOfflineStandalone() || !snapId;
 
       const head = el("div", "zk-fb-head");
@@ -533,7 +529,7 @@
             "div",
             "zk-fb-hint",
             isDemoMode() || isOfflineStandalone()
-              ? "演示模式只读，正式账本登录后点一下反馈，系统会每周自动对照后续账本越学越准。"
+              ? "演示模式只读，登录正式账本后可反馈本次判断。"
               : "当前是只读模式，或者还没查到具体门店，暂时不能点反馈。",
           ),
         );
@@ -582,20 +578,16 @@
             actual_fault_stage: actualStage || "",
             actual_reason: actualReason || "",
           };
-          const today = localTodayIso();
-          if (obsDate && today < obsDate) {
-            payload.feedback_date = obsDate;
-          }
           await api.post("/api/v2/diagnosis/feedback", payload);
           btnRow.classList.add("hidden");
           formHost.replaceChildren();
           formHost.classList.add("hidden");
           const doneMsg =
             decision === "adopted"
-              ? "已记录：采纳执行 · 系统会在 7天 / 14天 / 30天 后自动查账核对这家店有没有恢复拿货。"
+              ? "已记录采纳。观察期账本到齐后，再核对门店是否恢复拿货。"
               : decision === "reclassified"
                 ? `已记下你的修正（实际原因：${actualStage}）· 同类情况多起来后，系统会提醒老板补一条新排查规则。`
-                : "已记录：先忽略 · 系统会记住这次判断，以后少给你误报。";
+                : "已记录本次忽略。";
           stateNode.textContent = doneMsg;
           stateNode.classList.remove("hidden");
           scrollToBottom();
@@ -1707,6 +1699,7 @@
         };
         if (cta.original_intent) payload.intent = String(cta.original_intent);
         if (cta.original_followup_focus) payload.followup_focus = String(cta.original_followup_focus);
+        if (cta._orig_scope) payload.prev_scope = cta._orig_scope;
         if (cta.original_prev_intent) payload.prev_intent = String(cta.original_prev_intent);
         if (typeof cta.original_prev_turn_ts === "number" && cta.original_prev_turn_ts > 0) {
           payload.prev_turn_ts = cta.original_prev_turn_ts;
@@ -1716,12 +1709,14 @@
         const qs = buildQueryString(filters);
         const res = await api.post(`/api/workbench/advisor/chat${qs}`, payload);
         if (typingNode && typingNode.parentNode) typingNode.parentNode.removeChild(typingNode);
-        if (res && res.intent) {
+        if (res && res.intent && res.query_scope) {
           lastTurnIntent = String(res.intent);
+          lastTurnScope = res.query_scope || null;
           lastTurnTs = Math.floor(Date.now() / 1000);
         }
         if (res && res.cloud_cta && typeof res.cloud_cta === "object") {
           res.cloud_cta._orig_filters = filters;
+          res.cloud_cta._orig_scope = payload.prev_scope;
           if (payload.demo_role_focus) res.cloud_cta._orig_demo_role_focus = payload.demo_role_focus;
           if (payload.role_lens) res.cloud_cta._orig_role_lens = payload.role_lens;
         }
@@ -1779,6 +1774,7 @@
         if (lastTurnIntent && lastTurnTs > 0) {
           payload.prev_intent = lastTurnIntent;
           payload.prev_turn_ts = lastTurnTs;
+          if (lastTurnScope) payload.prev_scope = lastTurnScope;
         }
         const lensRole = getActiveLensRole();
         if (isDemoMode()) {
@@ -1799,12 +1795,14 @@
         const res = await api.post(`/api/workbench/advisor/chat${qs}`, payload);
         if (typingNode && typingNode.parentNode) typingNode.parentNode.removeChild(typingNode);
         if (myReqSeq !== activeReqSeq) return;
-        if (res && res.intent) {
+        if (res && res.intent && res.query_scope) {
           lastTurnIntent = String(res.intent);
+          lastTurnScope = res.query_scope || null;
           lastTurnTs = Math.floor(Date.now() / 1000);
         }
         if (res && res.cloud_cta && typeof res.cloud_cta === "object") {
           res.cloud_cta._orig_filters = filters;
+          res.cloud_cta._orig_scope = payload.prev_scope;
           if (payload.demo_role_focus) res.cloud_cta._orig_demo_role_focus = payload.demo_role_focus;
           if (payload.role_lens) res.cloud_cta._orig_role_lens = payload.role_lens;
         }

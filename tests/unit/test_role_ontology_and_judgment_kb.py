@@ -179,7 +179,9 @@ def test_evaluate_judgment_conflicts_deterministic_three_state() -> None:
 
     # 缺毛利实数（NULL != 0） -> pending_data
     f_null = evaluate_judgment_conflicts([rule_margin], gross_margin_pct=None)
-    assert len(f_null) == 1
+    assert len(f_null) == 2
+    assert f_null[1].status == "pending_data"
+    assert "倒挂" in f_null[1].summary
     assert f_null[0].status == "pending_data"
     assert "待核" in f_null[0].summary
 

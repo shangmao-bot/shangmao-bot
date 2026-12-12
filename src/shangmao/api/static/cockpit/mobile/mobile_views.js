@@ -240,8 +240,7 @@
       const costConserves =
         gp1Num >= 0 &&
         confCost >= 0 &&
-        missRev >= 0 &&
-        Math.abs(gp1Num + confCost + missRev - gross) <= 1;
+        Math.abs(gp1Num + confCost + missRev - net) <= 1;
       if (!costConserves) {
         return {
           stages: [],
@@ -255,12 +254,11 @@
       return {
         stages: [
           {
-            title:
-              ret > 0
-                ? `退前毛销售 → 成本与毛利拆解（同期销退 ${UI().fmtYuan(ret)}）`
-                : "退前毛销售 → 成本与毛利拆解（守恒校验通过）",
-            totalText: UI().fmtYuan(gross),
-            totalValue: gross,
+            title: missRev < 0
+              ? `已核范围净销 → 成本与毛利（成本待核净额 ${UI().fmtYuan(missRev)}）`
+              : `净销售 → 成本与毛利拆解${ret > 0 ? "（已扣销退 " + UI().fmtYuan(ret) + "）" : ""}`,
+            totalText: UI().fmtYuan(missRev < 0 ? covSales : net),
+            totalValue: missRev < 0 ? covSales : net,
             segments: segs,
           },
         ],
@@ -319,6 +317,11 @@
     const d = env.data || {};
     const k = d.kpi || {};
     const frag = document.createDocumentFragment();
+
+    if (k.return_coverage_status === "no_data") {
+      container.replaceChildren(UI().makeVerdict("本期销售待核", d.verdict, "org"));
+      return;
+    }
 
     // 最小单表起步模式
     if (d.mode === "partial_scope") {
@@ -639,7 +642,7 @@
         .then((radarData) => {
           const active = (radarData && radarData.active_alerts) || [];
           const sum = (radarData && radarData.summary) || {};
-          if (!active.length) return;
+          if (!active.length && !sum.coverage_note) return;
           const mapped = active.slice(0, 6).map((a) => ({
             level: a.severity === "critical" ? "danger" : a.severity === "high" ? "warn" : "info",
             title: `${a.category_label ? `【${a.category_label}】` : ""}${a.title}`,
@@ -647,16 +650,13 @@
             tab: a.target_tab || "operations",
           }));
           const box = UI().el("div", "");
-          if (sum.total_impact_cents != null && Number(sum.total_impact_cents) > 0) {
-            const sub = UI().el(
-              "div",
-              "m-disc-line",
-              `待处置 ${sum.active_count || active.length} 项 · 核算涉及 ${UI().fmtYuan(sum.total_impact_cents)}`,
-            );
-            sub.style.marginBottom = "8px";
-            box.appendChild(sub);
-          }
-          box.appendChild(buildAlertAccordion(mapped, ctx));
+          const sub = UI().el(
+            "div", "m-disc-line", `待处置 ${sum.active_count || active.length} 项 · 高危 ${sum.critical_count || 0} 项`,
+          );
+          sub.style.marginBottom = "8px";
+          box.appendChild(sub);
+          if (sum.coverage_note) box.appendChild(UI().el("div", "m-disc-line", sum.coverage_note));
+          if (mapped.length) box.appendChild(buildAlertAccordion(mapped, ctx));
           radarSlot.replaceChildren(box);
         })
         .catch(() => {});

@@ -362,7 +362,7 @@ ORDER BY o.business_date
                     SEVERITY_CRITICAL,
                     f"结算主体 {info['name']} 应收累计 {_fmt_yuan(total)}"
                     f"{store_note}"
-                    f"超过授信线 {_fmt_yuan(credit_limit_cents)}",
+                    f"达到应收预警线 {_fmt_yuan(credit_limit_cents)}",
                     amount_cents=total,
                     billing_customer_id=entity_id,
                     source_entity_key=f"credit:{entity_id}",

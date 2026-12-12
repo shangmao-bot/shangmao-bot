@@ -77,6 +77,21 @@ def seeded(seed):
     return seed.tenant_id, ids
 
 
+@pytest.fixture(params=["trgm_alive", "trgm_blind"])
+def fuzzy_env(request):
+    """两种 pg_trgm 环境（WO-49 回归，覆盖中文两种 locale 行为）：
+    - trgm_alive：默认相似度阈值，UTF-8 locale 下 fuzzy 层可用；
+    - trgm_blind：把阈值提到 1.0 使 fuzzy 层必然空手，
+      等效模拟 PG16 --locale=C 下中文产不出 trigram、只剩包含子串层的环境。
+    断言在两种环境下必须一致，保证消歧结果不依赖 locale。"""
+    return request.param
+
+
+def _make_trgm_blind(session) -> None:
+    """当前事务内把 pg_trgm 相似度阈值提到 1.0，fuzzy 层即失效。"""
+    session.execute(text("SELECT set_config('pg_trgm.similarity_threshold', '1', true)"))
+
+
 class TestResolver:
     def test_exact_name_resolves(self, as_role, seeded):
         tenant, ids = seeded
@@ -91,16 +106,37 @@ class TestResolver:
             assert isinstance(r, Resolved) and r.via == "alias"
             assert r.customer_id == ids["江岸餐饮桥西店"]
 
-    def test_ambiguous_forces_reask(self, as_role, seeded):
-        tenant, _ = seeded
+    def test_ambiguous_forces_reask(self, as_role, seeded, fuzzy_env):
+        tenant, ids = seeded
         with as_role(tenant, "boss-1", "boss") as s:
-            resolve_customer(s, tenant, "江岸")
-            # "江岸" 同时是总部别名，精确命中一家 -> Resolved；
-            # 真正的歧义：两家都以"江岸餐饮"开头
+            if fuzzy_env == "trgm_blind":
+                _make_trgm_blind(s)
+            # "江岸" 是总部精确别名 -> 保留直接认定，不反问
+            r1 = resolve_customer(s, tenant, "江岸")
+            assert isinstance(r1, Resolved) and r1.customer_id == ids["江岸餐饮总部"]
+            # 真正的歧义：两家店都以"江岸餐饮"开头，
+            # 不能因总部短别名"江岸"被"江岸餐饮"包含就按短别名直接认总部
             r2 = resolve_customer(s, tenant, "江岸餐饮")
             assert isinstance(r2, Ambiguous)
             names = [n for _, n, _ in r2.candidates]
             assert "江岸餐饮总部" in names and "江岸餐饮桥西店" in names
+
+    def test_full_name_in_sentence_beats_short_alias(self, as_role, seeded, fuzzy_env):
+        """完整句中含完整店名 -> 优先认定该店，不因短别名同时出现而反问或认错店。"""
+        tenant, ids = seeded
+        with as_role(tenant, "boss-1", "boss") as s:
+            if fuzzy_env == "trgm_blind":
+                _make_trgm_blind(s)
+            r = resolve_customer(s, tenant, "帮我查江岸餐饮桥西店的对账单")
+            assert isinstance(r, Resolved) and r.customer_id == ids["江岸餐饮桥西店"]
+
+    def test_too_short_partial_never_pins_store(self, as_role, seeded, fuzzy_env):
+        """过短口述（单字）不得凭别名包含/店名前缀直接认定任何门店。"""
+        tenant, _ = seeded
+        with as_role(tenant, "boss-1", "boss") as s:
+            if fuzzy_env == "trgm_blind":
+                _make_trgm_blind(s)
+            assert isinstance(resolve_customer(s, tenant, "江"), NotFound)
 
     def test_not_found(self, as_role, seeded):
         tenant, _ = seeded

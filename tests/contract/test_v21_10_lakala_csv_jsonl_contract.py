@@ -674,7 +674,7 @@ def test_v2110_lakala_standardized_csv_e2e_zero_pending_and_v2_waterfall(
         )
         assert cov_cnt == 12
 
-    # 验证驾驶舱全部核心视角零误报待核 + V2 L1 毛利瀑布直接解锁！
+    # 验证驾驶舱全部核心视角按实际证据披露成本覆盖
     viewer = ViewerContext(tenant_id=tid, user_id="boss_t", role="boss", is_demo=False)
     flt_oct = CockpitFilters(
         period_start="2026-10-01",
@@ -720,14 +720,15 @@ def test_v2110_lakala_standardized_csv_e2e_zero_pending_and_v2_waterfall(
         fin = query_finance(s, viewer, flt_oct)
         assert fin.data["kpi"]["gross_profit_one_cents"] is not None
 
-        # V2 L1 毛利瀑布：2026-09-29..30 vs 2026-10-01..02 直接可算！
+        # 免费赠品只有主档进价，销售明细未提供有效成本。核对净销，暂停毛利归因。
         wf = compute_gross_margin_waterfall_db(
             s,
             tid,
             baseline_period=("2026-09-29", "2026-09-30"),
             current_period=("2026-10-01", "2026-10-02"),
         )
-        assert wf.computable is True, f"V2 瀑布未解锁: {wf.status} {wf.locked_reason}"
+        assert not wf.computable and wf.status == "locked_zero_price_missing_cost"
+        assert wf.excluded_missing_cost_disclosure.zero_price_missing_cost_line_count == 1
         assert wf.current_sales_cents == 31500
         assert wf.baseline_sales_cents == 34000
 

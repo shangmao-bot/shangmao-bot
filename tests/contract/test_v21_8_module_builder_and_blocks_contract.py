@@ -76,8 +76,9 @@ def test_v218_new_blocks_rbac_and_zero_false_pending(
         ],
     )
     _write_csv(
-        d / "应收款汇总表_20261201.csv",
+        d / "应收款汇总表_20261130.csv",
         [
+            ["统计时间：2026-11-01 ~ 2026-11-30"],
             ["客户名称", "期末余额"],
             ["合成商超乙", "350.00"],
         ],
@@ -157,7 +158,7 @@ def test_v218_new_blocks_rbac_and_zero_false_pending(
             cache, DATASET_CATALOG["finance.margin_waterfall"], "kpi_strip", {}
         )
         assert fin_avail.status == "ready"
-        assert all(not it.pending for it in fin_kpi.items)
+        assert all(not it.pending for it in fin_kpi.items), fin_kpi.items
 
         _, _, ar_hbar, ar_avail = project_dataset(
             cache, DATASET_CATALOG["finance.ar_top_balances"], "hbar", {"limit": 10}

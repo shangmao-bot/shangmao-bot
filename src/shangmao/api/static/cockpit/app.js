@@ -337,6 +337,23 @@
     return { main: exact, unit: "", exact, text: exact };
   }
 
+  function distributionGrade(pct) {
+    if (pct == null) return { label: "铺货待核", cls: "p-n" };
+    if (pct >= 80) return { label: "铺货优秀", cls: "p-g" };
+    if (pct >= 65) return { label: "铺货良好", cls: "p-b" };
+    return { label: "待拓展", cls: "p-o" };
+  }
+
+  function riskBreakdown(sum) {
+    return [
+      ["毛利蚀损", sum.profit_loss_impact_cents],
+      ["库存货值", sum.inventory_value_impact_cents],
+      ["人员销售下滑", sum.sales_drop_impact_cents],
+      ["预计月毛利流失", sum.estimated_profit_impact_cents],
+      ["预计月销流失", sum.estimated_sales_impact_cents],
+    ].filter(([, value]) => value > 0).map(([label, value]) => label + " " + fmtMoneyText(value));
+  }
+
   function fmtMoneyText(cents) {
     return compactMoneyParts(cents).text;
   }
@@ -1097,7 +1114,7 @@
     const alSum = (state.alertRadarData && state.alertRadarData.summary) || {};
     const actCnt = Number(alSum.active_count || 0);
     const critCnt = Number(alSum.critical_count || 0);
-    const impText = alSum.total_impact_cents ? fmtMoneyText(alSum.total_impact_cents) : "按量排序";
+    const impText = riskBreakdown(alSum).join(" · ") || "查看分项";
     openDrawer(
       "啄客AI 参谋 · 快捷诊断与工作台",
       `
@@ -1114,7 +1131,7 @@
           </button>
           <button type="button" class="ai-qa-card" id="ai-qa-alerts">
             <b>高危预警处置雷达（${actCnt} 项）</b>
-            <span>高危 ${critCnt} 项 · 核算涉及 ${esc(impText)}，支持派人跟进与原单核查。</span>
+            <span>高危 ${critCnt} 项 · ${esc(impText)}，支持登记跟进与原单核查。</span>
           </button>
           <button type="button" class="ai-qa-card" id="ai-qa-v2">
             <b>今日要办与三因子毛利瀑布</b>
@@ -1511,10 +1528,7 @@
 
     let riskSentence = "";
     if (alertSummary && Number(alertSummary.active_count || 0) > 0) {
-      const impStr =
-        showFin && alertSummary.total_impact_cents != null && Number(alertSummary.total_impact_cents) > 0
-          ? `涉及 <b class="hero-hl-warn">${esc(fmtMoneyText(alertSummary.total_impact_cents))}</b>`
-          : "";
+      const impStr = esc(riskBreakdown(alertSummary).join(" · "));
       const critStr = Number(alertSummary.critical_count || 0) > 0 ? `（含 <b class="hero-hl-neg">${alertSummary.critical_count} 项高危</b>）` : "";
       riskSentence = `；当前待处置预警 <b class="hero-hl-warn">${alertSummary.active_count} 项</b>${critStr}${impStr ? `，${impStr}` : ""}，建议早会优先跟进处置。`;
     } else if (alertSummary && Number(alertSummary.active_count || 0) === 0) {
@@ -1536,6 +1550,9 @@
     if (env.availability.status === "locked") return missBox("经营总览", env.availability);
     const d = env.data;
     const k = d.kpi || {};
+    if (k.return_coverage_status === "no_data") {
+      return `<div class="verdict org"><div class="verdict-body"><div class="lb">本期销售待核</div><div class="tx">${esc(d.verdict)}</div></div></div>`;
+    }
     if (d.mode === "partial_scope") {
       const capNotes = (d.capability_notes || []).map((n) => `<li>${esc(n)}</li>`).join("");
       const stockRows = (d.stock_items || []).map((x) => `<tr><td>${esc(x.snapshot_date)}</td><td>${esc(x.warehouse_name)}</td><td>${esc(x.sku)} · ${esc(x.product_name)}</td><td>${x.on_hand != null ? x.on_hand : "待核"}</td><td>${x.allocated != null ? x.allocated : "待核"}</td><td><b>${x.available != null ? x.available : "待核"}</b></td></tr>`).join("");
@@ -1602,7 +1619,7 @@
         badgeText: k.return_rate_pct != null ? `退货率 ${Number(k.return_rate_pct).toFixed(1)}%` : "净销售",
         badgeCls: (k.return_rate_pct || 0) > 5 ? "p-r" : "p-b",
       }),
-      moneyKpiBox("退前毛销售", k.gross_sales_cents, k.pending_confirmation_order_count ? `另有待审 ${k.pending_confirmation_order_count} 单 (${fmtMoneyText(k.pending_confirmation_amount_cents)})` : (k.gross_sales_cents == null ? "待核（无已确认销售明细行）" : "已财务确认订单行汇总"), k.gross_sales_cents == null ? "warn" : "", "b", {
+      moneyKpiBox("退前毛销售", k.gross_sales_cents, k.pending_confirmation_order_count ? `另有待审 ${k.pending_confirmation_order_count} 单 (${k.pending_confirmation_amount_cents == null ? "金额待核" : fmtMoneyText(k.pending_confirmation_amount_cents)})` : (k.gross_sales_cents == null ? "待核（无已确认销售明细行）" : "已财务确认订单行汇总"), k.gross_sales_cents == null ? "warn" : "", "b", {
         badgeText: `${k.valid_order_count || 0} 单`,
         badgeCls: "p-b",
       }),
@@ -1617,8 +1634,8 @@
       }),
       kpiBox("终端铺货率", distRatePct != null ? `${distRatePct.toFixed(1)}%` : "待核", `基数 ${(d.distribution_summary && d.distribution_summary.terminal_base_count) || 0} 家终端门店`, distRatePct != null && distRatePct >= 80 ? "pos" : "", distRatePct != null && distRatePct >= 80 ? "g" : "y", {
         rawValHtml: distRatePct != null ? `${distRatePct.toFixed(1)}<span class="unit">%</span>` : "待核",
-        badgeText: distRatePct == null ? "待核" : distRatePct >= 80 ? "铺货优秀" : distRatePct >= 65 ? "铺货良好" : "待拓展",
-        badgeCls: distRatePct == null ? "p-n" : distRatePct >= 80 ? "p-g" : distRatePct >= 65 ? "p-b" : "p-o",
+        badgeText: distributionGrade(distRatePct).label,
+        badgeCls: distributionGrade(distRatePct).cls,
       }),
     ];
     const showDemoFin = canSeeDemoFinance();
@@ -1667,7 +1684,7 @@
     }
 
     const hasCostSankey = showDemoFin && k.gross_profit_one_cents != null && Number(k.covered_cost_rows || 0) > 0;
-    const sankeyMeta = hasCostSankey ? "退前毛销售 → 成本 / 毛利一" : "毛销售 → 净销售 → 头部贡献";
+    const sankeyMeta = hasCostSankey ? "净销售 → 成本 / 毛利一" : "毛销售 → 净销售 → 头部贡献";
     let sankeySo = "";
     if (hasCostSankey && k.gross_sales_cents != null && Number(k.gross_sales_cents) > 0) {
       const grossV = Number(k.gross_sales_cents);
@@ -1763,7 +1780,7 @@
         </div>
         <div id="ov-action-board-slot" class="battle-panel">
           <div class="battle-hd"><div class="battle-title">今日要办与行动追踪</div></div>
-          <div class="sub">正在同步今日待决策任务与核验闭环进度…</div>
+          <div class="sub">正在同步今日待决策任务与核验处置进度…</div>
         </div>
       </section>
 
@@ -1826,7 +1843,7 @@
       C.gauge($("ov-gauge"), {
         value: distRate,
         unit: "%",
-        label: distRate == null ? "铺货待核" : distRate >= 80 ? "铺货优秀" : distRate >= 60 ? "铺货良好" : "铺货待提升",
+        label: distributionGrade(distRate).label,
         height: 175,
       });
     }
@@ -1881,8 +1898,7 @@
           const costConserves =
             gp1Num >= 0 &&
             confCost >= 0 &&
-            missRev >= 0 &&
-            Math.abs(gp1Num + confCost + missRev - gross) <= 1;
+            Math.abs(gp1Num + confCost + missRev - net) <= 1;
           if (!costConserves) {
             const wfRows = [
               { label: "退前毛销", value: gross, total: true },
@@ -1892,27 +1908,29 @@
             if (ret > 0) {
               wfRows.splice(1, 0, { label: "销退冲减", value: -ret });
             }
+            if (missRev) wfRows.splice(wfRows.length - 2, 0, { label: "剔除成本待核净额", value: -missRev });
             C.waterfall($("ov-sankey"), { rows: wfRows, height: 300 });
           } else {
-            const nodes = [{ name: "退前毛销售" }];
+            const root = missRev < 0 ? "已核范围净销" : "期间净销售";
+            const nodes = [{ name: root }];
             const links = [];
             if (confCost > 0) {
               nodes.push({ name: "已核销售成本" });
-              links.push({ source: "退前毛销售", target: "已核销售成本", value: confCost });
+              links.push({ source: root, target: "已核销售成本", value: confCost });
             }
             if (gp1Num > 0) {
               nodes.push({ name: "已核毛利一" });
-              links.push({ source: "退前毛销售", target: "已核毛利一", value: gp1Num });
+              links.push({ source: root, target: "已核毛利一", value: gp1Num });
             }
             if (missRev > 0) {
               nodes.push({ name: "缺成本待核销售" });
-              links.push({ source: "退前毛销售", target: "缺成本待核销售", value: missRev });
+              links.push({ source: root, target: "缺成本待核销售", value: missRev });
             }
             C.sankey($("ov-sankey"), {
               nodes,
               links,
-              rootName: "退前毛销售",
-              rootValue: gross,
+              rootName: root,
+              rootValue: missRev < 0 ? covSales : net,
               height: 300,
               emptyText: "暂无营收流向数据",
             });
@@ -2026,13 +2044,13 @@
     const disp = a.disposition || (a.action_status ? { action: a.action_status, note: a.action_note } : null);
     const dispBadge =
       disp && disp.action === "follow_up"
-        ? `<span class="pill p-g">跟进中${disp.assignee ? ` · ${esc(disp.assignee)}` : ""}</span>`
+        ? `<span class="pill p-g">已登记${disp.assignee ? ` · ${esc(disp.assignee)}` : ""}</span>`
         : "";
     const docPart = a.doc_no && a.detail_url ? `原单 ${docLinkHtml(a.doc_no, a.detail_url, "sales_order")}` : "";
     const metaParts = [a.category_label || a.category, a.route_name, a.owner_hint].filter(Boolean);
     const opsHtml = canAction
       ? `
-        <button type="button" class="ar-btn primary" data-ar-act="follow_up" data-ar-key="${esc(a.alert_key)}">${disp && disp.action === "follow_up" ? "更新跟进" : "派人跟进"}</button>
+        <button type="button" class="ar-btn primary" data-ar-act="follow_up" data-ar-key="${esc(a.alert_key)}">${disp && disp.action === "follow_up" ? "更新跟进" : "登记跟进"}</button>
         <button type="button" class="ar-btn ok" data-ar-act="resolved" data-ar-key="${esc(a.alert_key)}">已处理</button>
       `
       : "";
@@ -2074,7 +2092,6 @@
     const handledCnt = Number(sum.handled_count || 0) + followUps.length;
     const activeCnt = Number(sum.active_count || active.length || 0);
     const v2Cnt = v2Items.length;
-    const impactTxt = sum.total_impact_cents ? fmtMoneyText(sum.total_impact_cents) : "—";
 
     const vLevelMap = {
       A_direct_erp_doc: { txt: "A级 · 原单直证", cls: "p-r" },
@@ -2088,11 +2105,11 @@
       taskCards.push(`
         <div class="act-card">
           <div class="act-card-top">
-            <span class="pill p-g">跟进中</span>
+            <span class="pill p-g">已登记</span>
             <div class="act-card-title" title="${esc(f.title)}">${esc(f.title)}</div>
             ${f.impact_cents != null ? `<span class="pill p-r">${esc(fmtMoneyText(f.impact_cents))}</span>` : ""}
           </div>
-          <div class="act-card-desc">${esc(disp.note || f.suggested_action || "已派发责任人核实跟进")}</div>
+          <div class="act-card-desc">${esc(disp.note || f.suggested_action || "已登记，待联系责任人")}</div>
           <div class="act-card-meta">
             <span>责任人：${esc(disp.assignee || f.owner_hint || "待指定")}</span>
             <button type="button" class="ar-btn" data-goto="${esc(f.target_tab || "alerts")}">核查进展 →</button>
@@ -2131,11 +2148,11 @@
           taskCards.push(`
             <div class="act-card">
               <div class="act-card-top">
-                <span class="pill p-b">待派发</span>
+                <span class="pill p-b">待登记</span>
                 <div class="act-card-title" title="${esc(a.title)}">${esc(a.title)}</div>
                 ${a.impact_cents != null ? `<span class="pill p-r">${esc(fmtMoneyText(a.impact_cents))}</span>` : ""}
               </div>
-              <div class="act-card-desc">${esc(a.suggested_action || "点左侧「派人跟进」即可纳入今日行动追踪")}</div>
+              <div class="act-card-desc">${esc(a.suggested_action || "点左侧「登记跟进」即可纳入今日行动追踪")}</div>
               <div class="act-card-meta">
                 <span>建议责任人：${esc(a.owner_hint || "业务主管")}</span>
                 <button type="button" class="ar-btn" data-goto="${esc(a.target_tab || "alerts")}">前往核查 →</button>
@@ -2154,18 +2171,18 @@
       <div class="battle-hd">
         <div>
           <div class="battle-title">今日要办与行动追踪</div>
-          <div class="battle-sub">左侧派发或处置预警后，右侧进度实时同步</div>
+          <div class="battle-sub">预警登记与核验待办分开记录</div>
         </div>
         <a class="btn-ghost btn-sm" href="${esc(API.withDemo("/v2"))}">完整闭环 →</a>
       </div>
       <div class="act-kpi-grid">
-        <div class="act-mini grn"><div class="v">${handledCnt}</div><div class="k">跟进 / 已闭环</div></div>
+        <div class="act-mini grn"><div class="v">${handledCnt}</div><div class="k">登记 / 已处置</div></div>
         <div class="act-mini red"><div class="v">${activeCnt}</div><div class="k">待处置预警</div></div>
         <div class="act-mini"><div class="v">${v2Cnt}</div><div class="k">今日待办</div></div>
-        <div class="act-mini org"><div class="v" title="${sum.total_impact_cents ? esc(C.fmtYuan(sum.total_impact_cents)) : ""}">${esc(impactTxt)}</div><div class="k">${showFinUi ? "核算影响额" : "销售影响额"}</div></div>
+        <div class="act-mini org"><div class="v">${sum.critical_count || 0}</div><div class="k">其中高危预警</div></div>
       </div>
       <div class="act-list">
-        ${taskCards.join("") || '<div class="sub" style="padding:18px 8px;text-align:center">✅ 当前暂无积压待办，可在左侧对新预警一键派人跟进。</div>'}
+        ${taskCards.join("") || '<div class="sub" style="padding:18px 8px;text-align:center">✅ 当前暂无积压待办，可在左侧对新预警一键登记跟进。</div>'}
       </div>
       <div class="act-foot-cta">
         ${actFootCopy}
@@ -2193,7 +2210,7 @@
     const disp = a.disposition || (a.action_status ? { action: a.action_status, note: a.action_note } : null);
     let dispBadge = "";
     if (disp && disp.action === "follow_up") {
-      dispBadge = `<span class="pill p-g">跟进中${disp.assignee ? ` · ${esc(disp.assignee)}` : ""}</span>`;
+      dispBadge = `<span class="pill p-g">已登记${disp.assignee ? ` · ${esc(disp.assignee)}` : ""}</span>`;
     } else if (disp && disp.action === "resolved") {
       dispBadge = `<span class="pill p-g">已处理${disp.updated_by ? ` · ${esc(disp.updated_by)}` : ""}</span>`;
     } else if (disp && disp.action === "dismissed") {
@@ -2240,7 +2257,7 @@
           ? `<button type="button" class="ar-btn mute" data-ar-act="whitelist_customer" data-ar-key="${esc(a.alert_key)}" title="永久不再将该内部/测试/非终端账号列为预警">非终端加白名单</button>`
           : "";
         opsHtml = `
-          <button type="button" class="ar-btn primary" data-ar-act="follow_up" data-ar-key="${esc(a.alert_key)}">${disp && disp.action === "follow_up" ? "更新跟进" : "派人跟进"}</button>
+          <button type="button" class="ar-btn primary" data-ar-act="follow_up" data-ar-key="${esc(a.alert_key)}">${disp && disp.action === "follow_up" ? "更新跟进" : "登记跟进"}</button>
           <button type="button" class="ar-btn ok" data-ar-act="resolved" data-ar-key="${esc(a.alert_key)}">已处理</button>
           <button type="button" class="ar-btn mute" data-ar-act="dismissed" data-ar-key="${esc(a.alert_key)}">忽略30天</button>
           ${wlBtn}
@@ -2275,12 +2292,12 @@
 
   function openFollowUpDrawer(alertObj, onDone) {
     openDrawer(
-      "派人跟进预警",
+      "登记跟进预警",
       `
         <div class="verdict"><div class="verdict-body"><div class="lb">${esc(alertObj.category_label || "经营预警")}</div><div class="tx">${esc(alertObj.title)}</div></div></div>
         <div class="card" style="margin-top:12px">
           <div style="display:flex;flex-direction:column;gap:10px">
-            <label style="font-size:13px;font-weight:600">跟进责任人（业务员 / 仓管 / 主管）
+            <label style="font-size:13px;font-weight:600">跟进责任人（仅本地登记，不通知对方，不新建核验任务）
               <input type="text" id="ar-fu-assignee" value="${esc(alertObj.owner_hint || "")}" placeholder="如：王业务 / 仓管主管" style="width:100%;margin-top:5px">
             </label>
             <label style="font-size:13px;font-weight:600">跟进要求与核查备注（可选）
@@ -2288,7 +2305,7 @@
             </label>
             <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:4px">
               <button type="button" class="btn-ghost btn-sm" id="ar-fu-cancel">取消</button>
-              <button type="button" class="btn-primary btn-sm" id="ar-fu-submit">✅ 确认派发跟进</button>
+              <button type="button" class="btn-primary btn-sm" id="ar-fu-submit">✅ 保存跟进登记</button>
             </div>
           </div>
         </div>
@@ -2314,7 +2331,7 @@
           if (typeof onDone === "function") await onDone();
         } catch (err) {
           submitBtn.disabled = false;
-          openDrawer("派发失败", `<p class="neg">${esc(err && err.message ? err.message : String(err))}</p>`);
+          openDrawer("登记失败", `<p class="neg">${esc(err && err.message ? err.message : String(err))}</p>`);
         }
       });
     }
@@ -2531,39 +2548,22 @@
         ? pool.filter((a) => a.category === state.alertRadarCategory)
         : pool;
 
-    const breakdownParts = [];
-    if (sum.profit_loss_impact_cents != null) {
-      breakdownParts.push(`毛利蚀损 ${fmtMoneyText(sum.profit_loss_impact_cents)}`);
-    }
-    if (sum.inventory_value_impact_cents != null) {
-      breakdownParts.push(`压货货值 ${fmtMoneyText(sum.inventory_value_impact_cents)}`);
-    }
-    if (sum.sales_drop_impact_cents != null) {
-      breakdownParts.push(`掉单/异动差额 ${fmtMoneyText(sum.sales_drop_impact_cents)}`);
-    }
-    const impactSub = breakdownParts.length
-      ? `${breakdownParts.join(" · ")}${sum.impact_breakdown_note ? `（${sum.impact_breakdown_note}）` : ""}`
-      : canSeeFinanceUi()
-        ? "按毛利蚀损 / 压货货值 / 掉单差额汇总"
-        : "按门店掉单 / 效期滞留 / 动销异动汇总";
+    const breakdownParts = riskBreakdown(sum);
+    const impactSub = breakdownParts.join(" · ") || "暂无可量化分项";
     const kpiHtml = `
       <div class="grid g4">
         ${kpiBox("待处置高价值预警", `${sum.active_count || 0}`, `其中高危红线 ${sum.critical_count || 0} 项`, (sum.critical_count || 0) > 0 ? "neg" : "", (sum.critical_count || 0) > 0 ? "r" : "o", { rawValHtml: `${esc(sum.active_count || 0)}<span class="unit">项</span>`, badgeText: `高危 ${sum.critical_count || 0}`, badgeCls: (sum.critical_count || 0) > 0 ? "p-r" : "p-g" })}
-        ${moneyKpiBox(canSeeFinanceUi() ? "数据核算潜在影响额" : "数据核算销售影响额", sum.total_impact_cents, impactSub, sum.total_impact_cents > 0 ? "warn" : "", "r", { badgeText: "风险敞口", badgeCls: "p-r" })}
-        ${kpiBox("跟进中 / 已处置", `${sum.follow_up_count || 0} / ${sum.handled_count || 0}`, `已加入白名单账号 ${sum.whitelisted_customers_count || 0} 个`, "", "g", { badgeText: "闭环进度", badgeCls: "p-g" })}
+        ${kpiBox("风险分项", breakdownParts.length + " 类", impactSub, "", "r", { badgeText: "可能重叠", badgeCls: "p-r" })}
+        ${kpiBox("已登记 / 已处置", `${sum.follow_up_count || 0} / ${sum.handled_count || 0}`, `已加入白名单账号 ${sum.whitelisted_customers_count || 0} 个`, "", "g", { badgeText: "处置进度", badgeCls: "p-g" })}
         ${kpiBox("企业自动复购周期", cd.company_median_reorder_days != null ? `${cd.company_median_reorder_days} 天` : "自动测算", `核心盘 ${cd.pareto_core_stores || 0}/${cd.total_active_stores || 0} 店 · 阈值 ${cd.overdue_gap_multiplier || 2}×${cd.policy_calibrated ? `（自学习 v${cd.policy_version}）` : ""} · 过滤畅销临期 ${ne.filtered_fast_movers || 0} 批`, "", "b", { badgeText: cd.policy_calibrated ? "自学习校准" : "自适应阈值", badgeCls: cd.policy_calibrated ? "p-g" : "p-b" })}
       </div>
     `;
 
     // 卡片即筛选：分类预警小卡（直接点击筛选下方清单）
-    const catImpactMap = {};
-    active.forEach((a) => {
-      catImpactMap[a.category] = (catImpactMap[a.category] || 0) + Number(a.impact_cents || 0);
-    });
     const cafCards = [
-      `<button type="button" class="caf-card${!showingHandled && state.alertRadarCategory === "all" ? " on" : ""}" data-ar-cat="all"><span class="caf-k">全部待处置预警</span><span class="caf-v">${active.length} 项</span><span class="caf-s">涉及 ${esc(fmtMoneyText(sum.total_impact_cents))}</span></button>`,
+      `<button type="button" class="caf-card${!showingHandled && state.alertRadarCategory === "all" ? " on" : ""}" data-ar-cat="all"><span class="caf-k">全部待处置预警</span><span class="caf-v">${active.length} 项</span><span class="caf-s">按类别查看分项</span></button>`,
       ...cats.map((c) => {
-        const imp = catImpactMap[c.key] || 0;
+        const imp = c.impact_cents;
         const toneCls = c.count >= 4 ? "c-red" : c.count >= 2 ? "c-org" : "c-yel";
         return `<button type="button" class="caf-card ${toneCls}${!showingHandled && state.alertRadarCategory === c.key ? " on" : ""}" data-ar-cat="${esc(c.key)}"><span class="caf-k">${esc(c.label)}</span><span class="caf-v">${c.count} 项</span><span class="caf-s">${imp > 0 ? `涉及 ${esc(fmtMoneyText(imp))}` : "点击查看明细"}</span></button>`;
       }),
@@ -2582,6 +2582,7 @@
     return `
       ${sec("01", "经营预警雷达", "点击任意分类卡片立即筛选清单")}
       ${kpiHtml}
+      ${sum.coverage_note ? `<p class="sub">${esc(sum.coverage_note)}</p>` : ""}
       <div class="caf-strip">${cafCards}</div>
       ${methodHtml}
       ${listHtml}

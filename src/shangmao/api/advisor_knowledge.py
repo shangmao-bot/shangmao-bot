@@ -17,6 +17,7 @@ from datetime import date
 from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -25,6 +26,7 @@ from shangmao.api.cockpit_schemas import AdvisorKnowledgeItem
 from shangmao.knowledge.judgment_kb import (
     AUTHORITY_LABELS,
     DOMAIN_LABELS,
+    consolidate_rule_findings,
     evaluate_judgment_conflicts,
     list_judgment_rules,
 )
@@ -141,25 +143,87 @@ def _text_safe_for_role(text_val: str, role_id: str) -> bool:
     return pat.search(text_val) is None
 
 
+def _resolve_store_customer_id(
+    session: Session,
+    tenant_id: str,
+    store_id: str,
+) -> int | None:
+    """把调用方传入的门店标识解析为 customer_id；解析不到返回 None。
+
+    接受：customer_id 数字串、canonical_key、门店名或别名（在当前 RLS 权限内精确匹配）。
+    解析失败即无关联目标，调用方必须返回空，严禁检索无关门店顶数。
+    """
+    sid = str(store_id or "").strip()
+    if not sid:
+        return None
+    row = session.execute(
+        text(
+            "SELECT v.customer_id FROM v_canonical_customers v"
+            " WHERE v.tenant_id = :t"
+            "   AND (CAST(v.customer_id AS TEXT) = :sid"
+            "        OR v.canonical_key = :sid"
+            "        OR v.name = :sid"
+            "        OR :sid = ANY(v.aliases))"
+            " ORDER BY v.customer_id LIMIT 1"
+        ),
+        {"t": tenant_id, "sid": sid},
+    ).first()
+    return int(row[0]) if row is not None else None
+
+
 def _query_recent_company_facts(
     session: Session,
     tenant_id: str,
     role_id: str,
     *,
+    as_of_date: date | None = None,
+    store_id: str | None = None,
+    sku_id: str | None = None,
     limit: int = 2,
 ) -> list[AdvisorKnowledgeItem]:
+    """经 5 秒确认的公司现场事实：先匹配当前门店与截数日，再按相关 SKU 收窄。
+
+    - store_id 传入但解析不到可见门店时直接返回空（无本店证据即留空，绝不跨店顶数）；
+    - as_of_date 为历史复盘截数日时，仅采用该日当日及之前已确认的事实；
+    - sku_id 命中商品标签的事实保留，无任何商品标签的中性事实保留，其余 SKU 的事实剔除；
+    - store_id 未传（公司级取证）时命中跨店记录，须另列适用条件说明。
+    """
+    has_store_scope = bool(str(store_id or "").strip())
+    clauses = ["f.tenant_id = :t"]
+    qparams: dict[str, Any] = {"t": tenant_id, "lim": limit * 3}
+    if has_store_scope and store_id is not None:
+        cid = _resolve_store_customer_id(session, tenant_id, store_id)
+        if cid is None:
+            return []
+        clauses.append("f.customer_id = :cid")
+        qparams["cid"] = cid
+    if as_of_date is not None:
+        clauses.append("(f.created_at AT TIME ZONE 'Asia/Shanghai')::date <= :as_of")
+        qparams["as_of"] = as_of_date
+    tag_join = ""
+    sku = str(sku_id or "").strip()
+    if sku:
+        tag_join = (
+            " LEFT JOIN kb_fact_product_tags ptag"
+            " ON ptag.tenant_id = f.tenant_id AND ptag.fact_id = f.fact_id"
+        )
+        clauses.append("(ptag.canonical_sku = :sku OR ptag.canonical_sku IS NULL)")
+        qparams["sku"] = sku
     rows = session.execute(
         text(
-            "SELECT f.fact_id, f.fact_text, f.speaker_role, f.created_at,"
+            "SELECT DISTINCT f.fact_id, f.fact_text, f.speaker_role, f.created_at,"
             "       c.name AS customer_name"
             " FROM kb_company_customer_facts f"
             " JOIN std_customers c ON c.customer_id = f.customer_id"
-            " WHERE f.tenant_id = :t"
+            f"{tag_join}"
+            f" WHERE {' AND '.join(clauses)}"
             " ORDER BY f.created_at DESC, f.fact_id DESC"
             " LIMIT :lim"
         ),
-        {"t": tenant_id, "lim": limit * 3},
+        qparams,
     ).mappings().all()
+    # 跨店类比（公司级多门店取证）必须另列适用条件，防止被当成单一门店专属证据
+    scope_note = "" if has_store_scope else "（适用条件：公司级多门店取证，非单一门店专属证据）"
     items: list[AdvisorKnowledgeItem] = []
     for r in rows:
         cname = str(r["customer_name"] or "客户").strip()
@@ -167,7 +231,7 @@ def _query_recent_company_facts(
         if not ftxt:
             continue
         speaker = str(r["speaker_role"] or "一线反馈").strip()
-        summary = f"【{cname}】{ftxt}（来源：{speaker}）"
+        summary = f"【{cname}】{ftxt}（来源：{speaker}）{scope_note}"
         if not _text_safe_for_role(summary, role_id):
             continue
         items.append(
@@ -190,30 +254,25 @@ def _query_working_memory_summary(
     tenant_id: str,
     role_id: str,
     *,
-    as_of_iso: str,
+    as_of_date: date,
+    store_id: str | None,
+    sku_id: str | None,
 ) -> AdvisorKnowledgeItem | None:
-    disp_cnt = int(
-        session.execute(
-            text(
-                "SELECT COUNT(*) FROM ont_concept_params"
-                " WHERE tenant_id = :t"
-                "   AND concept_key = 'alert_radar_disposition'"
-                "   AND scope_filter = 'ACTIVE'"
-            ),
-            {"t": tenant_id},
-        ).scalar()
-        or 0
-    )
-    fb_cnt = int(
-        session.execute(
-            text(
-                "SELECT COUNT(*) FROM diag_feedbacks"
-                " WHERE tenant_id = :t"
-            ),
-            {"t": tenant_id},
-        ).scalar()
-        or 0
-    )
+    params = {"t": tenant_id, "as_of": as_of_date, "store": store_id, "sku": sku_id}
+    disp_cnt = 0
+    if not store_id and not sku_id:
+        disp_cnt = int(session.scalar(text(
+            "SELECT COUNT(*) FROM ont_concept_params WHERE tenant_id=:t"
+            " AND concept_key='alert_radar_disposition' AND scope_filter='ACTIVE'"
+            " AND (confirmed_at AT TIME ZONE 'Asia/Shanghai')::date <= :as_of"
+        ), params) or 0)
+    fb_cnt = int(session.scalar(text(
+        "SELECT COUNT(*) FROM diag_feedbacks f JOIN diag_snapshots s"
+        " ON s.tenant_id=f.tenant_id AND s.snapshot_id=f.snapshot_id"
+        " WHERE f.tenant_id=:t AND f.feedback_date <= :as_of"
+        " AND (CAST(:store AS text) IS NULL OR s.store_canonical_key=:store)"
+        " AND (CAST(:sku AS text) IS NULL OR s.canonical_sku=:sku)"
+    ), params) or 0)
     parts: list[str] = []
     if disp_cnt > 0:
         parts.append(f"已有 {disp_cnt} 项历史预警处置/静默记忆生效中")
@@ -221,7 +280,8 @@ def _query_working_memory_summary(
         parts.append(f"已沉淀 {fb_cnt} 条一线三态纠偏记录待回测")
     if not parts:
         return None
-    summary = "；".join(parts) + f"（截至 {as_of_iso}，不改动底层账本事实）。"
+    tail = f"（截至 {as_of_date.isoformat()}，不改动底层账本事实）。"
+    summary = "；".join(parts) + tail
     if not _text_safe_for_role(summary, role_id):
         return None
     return AdvisorKnowledgeItem(
@@ -287,6 +347,7 @@ def _query_company_process_baselines(
     tenant_id: str,
     role_id: str,
     *,
+    as_of_date: date,
     limit: int = 1,
 ) -> list[AdvisorKnowledgeItem]:
     """Level 3：只读消费经确认的本公司流程基线（ont_concept_params: process_baseline:*）。"""
@@ -296,10 +357,11 @@ def _query_company_process_baselines(
             " FROM ont_concept_params"
             " WHERE tenant_id = :t"
             "   AND concept_key LIKE 'process_baseline:%'"
+            "   AND (confirmed_at AT TIME ZONE 'Asia/Shanghai')::date <= :as_of"
             " ORDER BY confirmed_at DESC, concept_key, param_key"
             " LIMIT :lim"
         ),
-        {"t": tenant_id, "lim": limit * 3},
+        {"t": tenant_id, "as_of": as_of_date, "lim": limit * 3},
     ).all()
     items: list[AdvisorKnowledgeItem] = []
     for ckey, pkey, pval, sfilter in rows:
@@ -335,13 +397,24 @@ def hydrate_advisor_knowledge(
     return_rate_pct: Decimal | None = None,
     active_inversion_count: int | None = None,
     active_ar_alert_count: int | None = None,
+    store_id: str | None = None,
+    sku_id: str | None = None,
+    restricted_scope: bool = False,
     include_industry_framing: bool = False,
 ) -> HydratedRoleKnowledge:
-    """加载角色本体并装配本次回答对应的公司规则、现场事实、行业框架与工作记忆。"""
+    """加载角色本体并装配本次回答对应的公司规则、现场事实、行业框架与工作记忆。
+
+    可选取证范围参数（不传时保持既有公司级口径）：
+    - store_id：当前门店标识（customer_id 数字串 / canonical_key / 门店名或别名）；
+      传入但解析不到可见门店时，公司现场事实直接留空，绝不检索无关门店；
+    - sku_id：相关 SKU（canonical_sku），用于收窄现场事实；
+    - as_of_date 为必传截数日：历史复盘时仅采用当日已确认事实与已生效记忆。
+    """
     role_id = normalize_role_id(role)
     ont = get_role_ontology(role_id)
 
-    if engine_mode == "permission_denied" or intent == "help":
+    # 筛选后的商品、片区账不能套用公司整体阈值或跨店处置记忆。
+    if restricted_scope or engine_mode == "permission_denied" or intent == "help":
         return HydratedRoleKnowledge(ontology=ont, items=(), conflict_count=0)
 
     items: list[AdvisorKnowledgeItem] = []
@@ -356,16 +429,23 @@ def hydrate_advisor_knowledge(
         intent=intent,
         include_inactive=False,
         as_of_date=as_of_date,
-        limit=8,
+        limit=100,
     )
+    checks = rules if role_id in {"boss", "finance"} else [
+        rule for rule in rules
+        if not ({"floor_margin_pct", "zero_inversion_redline", "block_overdue_credit"}
+                & rule.params.keys())
+    ]
     findings = evaluate_judgment_conflicts(
-        rules,
+        checks,
         gross_margin_pct=gross_margin_pct if role_id in {"boss", "finance"} else None,
         return_rate_pct=return_rate_pct,
         active_inversion_count=active_inversion_count if role_id in {"boss", "finance"} else None,
         active_ar_alert_count=active_ar_alert_count if role_id in {"boss", "finance"} else None,
     )
-    findings_by_code = {f.rule_code: f for f in findings}
+    # 同一条规则的多项判据（如毛利底线 + 零倒挂）合并为一条：任一冲突优先，缺数单列，
+    # 严禁「前半项冲突被后半项合规覆盖」（WO-49 K04）
+    findings_by_code = {f.rule_code: f for f in consolidate_rule_findings(findings)}
 
     # 权威五级消费排序：
     # Level 0 资金安全带 > Level 1 老板签认公司硬规矩 > Level 2 老板签认流程白名单
@@ -391,10 +471,10 @@ def hydrate_advisor_knowledge(
     )
     added_rules = 0
     for rule in ordered_rules:
-        if added_rules >= 2:
-            break
         finding = findings_by_code.get(rule.rule_code)
         is_conflict = finding is not None and finding.status == "conflict"
+        if added_rules >= 2 and not is_conflict:
+            continue
         if finding is not None:
             summary = f"{finding.summary} 规矩原文：{rule.rule_statement}"
         else:
@@ -426,11 +506,28 @@ def hydrate_advisor_knowledge(
                 session, tenant_id, role_id, as_of_date=as_of_date, limit=1
             )
         )
-        items.extend(_query_company_process_baselines(session, tenant_id, role_id, limit=1))
+        items.extend(
+            _query_company_process_baselines(
+                session, tenant_id, role_id, as_of_date=as_of_date, limit=1
+            )
+        )
 
-    # 3) 经 5 秒确认的公司客户事实（严格 RLS 隔离，永不读个人私库）
-    if intent in _FACT_RELEVANT_INTENTS and "company_customer_facts" in ont.memory_sources:
-        items.extend(_query_recent_company_facts(session, tenant_id, role_id, limit=2))
+    # 3) 经 5 秒确认的公司客户事实（严格 RLS 隔离，永不读个人私库；按门店/截数日/SKU 过滤）
+    if (
+        intent in _FACT_RELEVANT_INTENTS and "company_customer_facts" in ont.memory_sources
+        and (intent != "growth_meta_diagnosis" or store_id)
+    ):
+        items.extend(
+            _query_recent_company_facts(
+                session,
+                tenant_id,
+                role_id,
+                as_of_date=as_of_date,
+                store_id=store_id,
+                sku_id=sku_id,
+                limit=2,
+            )
+        )
 
     # 4) Level 4 正向白名单授权行业洞见卡（默认不向对话界面暴露，仅在显式内部调用时水化）
     if include_industry_framing:
@@ -478,7 +575,9 @@ def hydrate_advisor_knowledge(
             session,
             tenant_id,
             role_id,
-            as_of_iso=as_of_date.isoformat(),
+            as_of_date=as_of_date,
+            store_id=store_id,
+            sku_id=sku_id,
         )
         if mem_item is not None:
             items.append(mem_item)

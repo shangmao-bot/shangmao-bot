@@ -728,6 +728,7 @@ def evaluate_brand_rebate_tiers_db(
             "    AND NOT EXISTS ("
             "      SELECT 1 FROM std_sales_orders rev "
             "      WHERE rev.tenant_id = :t AND rev.is_reversal = TRUE "
+            "        AND rev.business_date <= :cutoff "
             "        AND rev.order_status = 'confirmed' AND rev.original_doc_id = o.order_id"
             "    ) "
             "    AND o.business_date >= :s AND o.business_date <= :e "
@@ -741,6 +742,7 @@ def evaluate_brand_rebate_tiers_db(
             "    AND NOT EXISTS ("
             "      SELECT 1 FROM std_returns rev "
             "      WHERE rev.tenant_id = :t AND rev.is_reversal = TRUE "
+            "        AND rev.business_date <= :cutoff "
             "        AND rev.return_status = 'confirmed' AND rev.original_doc_id = r.return_id"
             "    ) "
             "    AND r.business_date >= :s AND r.business_date <= :e "
@@ -750,7 +752,7 @@ def evaluate_brand_rebate_tiers_db(
             "       COALESCE(s.qty, 0) - COALESCE(r.qty, 0) AS net_qty "
             "FROM eff_sales s FULL OUTER JOIN eff_returns r ON r.product_id = s.product_id"
         ),
-        {"t": t_id, "s": vel_start, "e": as_of_date},
+        {"t": t_id, "s": vel_start, "e": as_of_date, "cutoff": as_of_date},
     ).all()
     qty_90d_by_pid = {int(pid): Decimal(str(q)) for pid, q in vel_rows}
 
@@ -812,6 +814,7 @@ GROUP BY product_id
                             "      AND NOT EXISTS ("
                             "        SELECT 1 FROM std_sales_orders rev "
                             "        WHERE rev.tenant_id = :t AND rev.is_reversal = TRUE "
+                            "          AND rev.business_date <= :cutoff "
                             "          AND rev.order_status = 'confirmed' "
                             "          AND rev.original_doc_id = o.order_id"
                             "      ) "
@@ -824,11 +827,13 @@ GROUP BY product_id
                             "    LEFT JOIN std_sales_order_lines src "
                             "      ON src.line_id = rl.source_line_id AND src.tenant_id = :t "
                             "    WHERE rl.tenant_id = :t AND r.return_status = 'confirmed' "
+                            "      AND COALESCE(rl.is_free_gift, FALSE) = FALSE "
                             "      AND COALESCE(src.is_free_gift, FALSE) = FALSE "
                             "      AND COALESCE(r.is_reversal, FALSE) = FALSE "
                             "      AND NOT EXISTS ("
                             "        SELECT 1 FROM std_returns rev "
                             "        WHERE rev.tenant_id = :t AND rev.is_reversal = TRUE "
+                            "          AND rev.business_date <= :cutoff "
                             "          AND rev.return_status = 'confirmed' "
                             "          AND rev.original_doc_id = r.return_id"
                             "      ) "
@@ -836,7 +841,13 @@ GROUP BY product_id
                             "      AND r.business_date >= :s AND r.business_date <= :e), 0)"
                             ")"
                         ),
-                        {"t": t_id, "pids": pids, "s": proto.valid_from, "e": p_end},
+                        {
+                            "t": t_id,
+                            "pids": pids,
+                            "s": proto.valid_from,
+                            "e": p_end,
+                            "cutoff": as_of_date,
+                        },
                     ).scalar()
                     achieved = _round_cents(Decimal(str(val or 0)))
                 elif proto.protocol_basis in ("erp_net_purchase", "vendor_system_reference"):
@@ -852,13 +863,20 @@ GROUP BY product_id
                             "  AND NOT EXISTS ("
                             "    SELECT 1 FROM std_purchase_orders rev "
                             "    WHERE rev.tenant_id = :t AND rev.is_reversal = TRUE "
+                            "      AND rev.business_date <= :cutoff "
                             "      AND rev.po_status = 'confirmed' "
                             "      AND rev.original_doc_id = po.po_id"
                             "  ) "
                             "  AND pl.product_id = ANY(:pids) "
                             "  AND po.business_date >= :s AND po.business_date <= :e"
                         ),
-                        {"t": t_id, "pids": pids, "s": proto.valid_from, "e": p_end},
+                        {
+                            "t": t_id,
+                            "pids": pids,
+                            "s": proto.valid_from,
+                            "e": p_end,
+                            "cutoff": as_of_date,
+                        },
                     ).scalar()
                     achieved = _round_cents(Decimal(str(val or 0)))
                 else:

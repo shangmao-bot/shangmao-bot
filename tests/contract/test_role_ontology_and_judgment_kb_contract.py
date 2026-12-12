@@ -378,6 +378,14 @@ def test_advisor_role_ontology_hydration_and_downward_lens_api(
                 speaker_role="店长反馈",
             )
             confirm_matter(s, mid, confirmed_by=boss_user)
+            # 合成账截数为 9 月底；显式固定确认入档时间，避免依赖执行测试的系统日期。
+            s.execute(
+                text(
+                    "UPDATE kb_company_customer_facts SET created_at='2026-09-26T11:00:00+08:00'"
+                    " WHERE tenant_id=:t AND source_matter_id=:mid"
+                ),
+                {"t": DEMO_TENANT, "mid": mid},
+            )
 
         app_live = create_app()
         with TestClient(app_live) as boss_cli:

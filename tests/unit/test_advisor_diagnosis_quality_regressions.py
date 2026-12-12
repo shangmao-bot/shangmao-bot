@@ -25,7 +25,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from shangmao.api import advisor_router, ai_advisor, cloud_advisor
-from shangmao.api.cockpit_schemas import AdvisorChatResponse, AdvisorMetric
+from shangmao.api.cockpit_schemas import AdvisorChatResponse, AdvisorMetric, AdvisorSignal
 
 pytestmark = pytest.mark.unit
 
@@ -51,22 +51,32 @@ def _make_boss_health_draft() -> AdvisorChatResponse:
                 label="销退率",
                 value="14.4%",
                 sub="销退 8.77万",
+                signal=AdvisorSignal(code="return_rate", denominator="gross_sales", delta=10),
                 tone="bad",
             ),
             AdvisorMetric(
                 label="前台毛利率",
                 value="14.8%",
                 sub="毛利一 9.02万 · 按退货前口径、未扣销退",
+                signal=AdvisorSignal(
+                    code="gross_margin_rate", denominator="covered_sales", delta=-2,
+                    entity=("CAT", "华东碳酸饮料线"),
+                ),
                 tone="warn",
             ),
             AdvisorMetric(
-                label="应收欠款占比",
+                label="逾期应收占比",
+                signal=AdvisorSignal(
+                    code="ar_overdue_ratio", denominator="receivables", delta=4,
+                    entity=("STORE", "城东大润发连锁店"),
+                ),
                 value="42.5%",
                 sub="应收余额 22.18万",
                 tone="warn",
             ),
             AdvisorMetric(
                 label="沉默/流失门店占比",
+                signal=AdvisorSignal(code="store_churn_rate", denominator="stores", delta=5),
                 value="31.5%",
                 sub="沉默 18 · 流失风险 12（活跃 65 家）",
                 tone="bad",
@@ -189,9 +199,12 @@ def test_signal_bundle_accuracy_negative_risk_posture_and_entity_slots() -> None
     assert "revenue_yoy" not in m_codes
     assert m_codes.count("gross_margin_rate") == 1
     assert "return_rate" in m_codes
-    assert m_pkt["business_posture"] == "declining"
+    # 绝对水平和卡片颜色无法证明环比方向。
+    assert m_pkt["business_posture"] == "unknown"
+    assert all(f["direction"] == "neutral" for f in m_pkt["signal_facts"])
     # 纯金额卡去重后不再出现 "52.18万，¥521,817.16" 冗余双写
-    assert m_facts["F1"] == "本期净销售 52.18万"
+    assert all("52.18万" not in v for v in m_facts.values())
+    assert cloud_advisor._format_clean_local_fact(margin_draft.metrics[0]) == "本期净销售 52.18万"
 
     # 验证回填去重防病句 + 保留本机核验明细 + 接通云端 followups
     cat_tok = next(k for k in entity_map if k.startswith("CAT_"))
@@ -220,7 +233,7 @@ def test_signal_bundle_accuracy_negative_risk_posture_and_entity_slots() -> None
                 {
                     "fact_slot": "F1",
                     "stated_direction": "down",
-                    "statement": "营收同比 {{F1}} 下滑明显，规模端持续承压。",
+                    "statement": "营收环比 {{F1}} 下滑明显，规模端持续承压。",
                 },
                 {
                     "fact_slot": "F2",
@@ -302,3 +315,17 @@ def test_signal_hash_separates_different_questions_and_followup_focus() -> None:
         question_focus=cloud_advisor.compute_question_focus_signature(q3, draft.intent),
     )
     assert len({h1, h2, h3}) == 3
+
+
+def test_static_risk_prioritizes_topic_without_inventing_trend() -> None:
+    draft = _make_boss_health_draft()
+    draft.metrics = [AdvisorMetric(
+        label="沉默/流失门店占比", value="35%", tone="neutral",
+        signal=AdvisorSignal(code="store_churn_rate", denominator="stores", high_risk=True),
+    )]
+    packet, _, _, _ = cloud_advisor.build_cloud_signal_bundle(
+        local_draft=draft, viewer_role="boss", mode="expert",
+    )
+    assert packet["signal_facts"][0]["direction"] == "neutral"
+    assert packet["business_posture"] == "unknown"
+    assert packet["topic_codes"][0] == "store_churn"

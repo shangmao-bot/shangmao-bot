@@ -64,7 +64,7 @@ def _insert_order_with_line(
     biz_date: str,
     qty: int,
     unit_price_cents: int,
-    line_cost_cents: int | None = None,
+    line_cost_cents: int | None = 600,
     is_reversal: bool = False,
     original_doc_id: int | None = None,
 ) -> int:
@@ -542,6 +542,7 @@ class TestSelfFundedCampaignROIAndRLS:
                 s,
                 t,
                 campaign_id="CAMP-11",
+                product_ids=[p_ok],
                 campaign_period=("2026-11-01", "2026-11-05"),
                 baseline_period=("2026-10-01", "2026-10-10"),
                 roi_health_line=Decimal("1.5"),
@@ -554,12 +555,21 @@ class TestSelfFundedCampaignROIAndRLS:
             assert rep.review_uplift_gross_profit_cents == 2000
             assert rep.roi == Decimal("2")
             assert rep.health_status == "healthy"
+            whole = evaluate_self_funded_campaign_roi(
+                s, t, campaign_id="CAMP-11",
+                campaign_period=("2026-11-01", "2026-11-05"),
+                baseline_period=("2026-10-01", "2026-10-10"),
+                roi_health_line=Decimal("1.5"),
+            )
+            assert whole.roi is None and whole.health_status == "not_computable_missing_scope"
+            assert whole.review_uplift_gross_profit_cents == 2000
 
             # 未配置健康线 -> unconfigured_threshold；健康线 3.0 -> below_health_line
             rep_unconf = evaluate_self_funded_campaign_roi(
                 s,
                 t,
                 campaign_id="CAMP-11",
+                product_ids=[p_ok],
                 campaign_period=("2026-11-01", "2026-11-05"),
                 baseline_period=("2026-10-01", "2026-10-10"),
             )
@@ -568,6 +578,7 @@ class TestSelfFundedCampaignROIAndRLS:
                 s,
                 t,
                 campaign_id="CAMP-11",
+                product_ids=[p_ok],
                 campaign_period=("2026-11-01", "2026-11-05"),
                 baseline_period=("2026-10-01", "2026-10-10"),
                 roi_health_line=Decimal("3.0"),
@@ -646,6 +657,7 @@ class TestSelfFundedCampaignROIAndRLS:
                 bid,
                 cid,
                 p_zero,
+                line_cost_cents=0,
                 doc_no="SO-ZERO",
                 biz_date="2026-11-03",
                 qty=5,
@@ -788,7 +800,7 @@ class TestSelfFundedCampaignROIAndRLS:
             )
             _insert_order_with_line(
                 admin_s, t, bid, cid, int(p_other), doc_no="SO-F-BASE-OTH", biz_date="2026-10-05",
-                qty=100, unit_price_cents=2000,
+                qty=100, unit_price_cents=2000, line_cost_cents=500,
             )
             # 活动期（11-01..11-05）：p_ok 20件
             _insert_order_with_line(
@@ -825,8 +837,12 @@ class TestSelfFundedCampaignROIAndRLS:
                 text(
                     "INSERT INTO std_return_lines"
                     " (tenant_id, return_id, product_id, trade_unit, trade_qty,"
-                    "  trade_unit_price_cents, base_unit, base_qty)"
-                    " VALUES (:t, :rid, :pid, '件', 2, 1000, '件', 2)"
+                    "  trade_unit_price_cents, base_unit, base_qty, source_line_id)"
+                    " VALUES (:t, :rid, :pid, '件', 2, 1000, '件', 2,"
+                    " (SELECT l.line_id FROM std_sales_order_lines l"
+                    " JOIN std_sales_orders o ON o.order_id = l.order_id"
+                    " AND o.tenant_id = l.tenant_id"
+                    " WHERE o.tenant_id = :t AND o.doc_no = 'SO-F-REV-OK'))"
                 ),
                 {"t": t, "rid": ret_id, "pid": p_ok},
             )

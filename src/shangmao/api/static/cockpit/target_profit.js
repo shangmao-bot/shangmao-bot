@@ -208,7 +208,7 @@
 
   function breakEvenLabel(row) {
     const st = row.break_even_status;
-    if (st === "front_sufficient") return { text: "前台已够本", cls: "is-ok" };
+    if (st === "front_sufficient") return { text: "前台已达标准", cls: "is-ok" };
     if (st === "rebate_dependent") {
       return { text: `需兑现 ≥${row.break_even_fulfillment_pct}%`, cls: "is-purple" };
     }
@@ -692,22 +692,22 @@
         }
 
         // 厂投兑现打折压力测试（纯前端试算，显式标明测算）
-        if (br.net_policy_rebate_cents != null && br.net_policy_rebate_cents > 0 && br.margin_gap_cents != null) {
+        if (br.accrued_cents > 0 && br.margin_gap_cents != null) {
           const simRow = el("div", "tp-slider-row");
           simRow.appendChild(el("span", "", "若厂投按"));
           const slider = document.createElement("input");
           slider.type = "range";
           slider.min = "0";
           slider.max = "100";
-          slider.step = "5";
+          slider.step = "1";
           slider.value = "100";
           const pctLbl = el("strong", "", "100%");
           const simRes = el("span", "tp-chip");
           function updateSim() {
             const p = Number(slider.value);
             pctLbl.textContent = `${p}%`;
-            const effReb = Math.round((Number(br.net_policy_rebate_cents) * p) / 100);
-            const diff = effReb - Number(br.margin_gap_cents) + Number(br.front_surplus_cents || 0) - Number(br.advance_overhang_cents || 0);
+            const effReb = Math.round((Number(br.accrued_cents) * p) / 100);
+            const diff = effReb - Number(br.margin_gap_cents) + Number(br.front_surplus_cents || 0) - Number(br.total_advanced_cents || 0);
             if (diff >= 0) {
               simRes.className = "tp-chip is-ok";
               simRes.textContent = `试算盈余 ${fmtWan(diff)}`;
@@ -809,7 +809,7 @@
         [
           ["考核口径", br.target_basis === "confirmed_purchase" ? "厂家进货" : br.target_basis === "net_sales" ? "净销出货" : "未设目标"],
           ["完成率", br.completion_pct != null ? `${br.completion_pct}%` : "未设目标"],
-          ["库存可销", br.inventory_days != null ? `${br.inventory_days} 天` : "—"],
+          ["库存可销", br.inventory_days != null ? `${br.inventory_days} 天` : "待核"],
           ["状态", br.non_finance_risk_label || "—"],
         ].forEach(([k, v]) => {
           const item = el("div", "tp-kv-item");
@@ -1118,6 +1118,12 @@
     toolbar.appendChild(tRight);
     wrap.appendChild(toolbar);
 
+    if (uiState.windowMode === "7d") {
+      const recent = d.kpi && d.kpi.recent_7d_sales_cents;
+      wrap.appendChild(el("div", "tp-notice", "月任务按月初至截止日累计，近7天用于判断速度。" +
+        (recent != null ? ` 近7天净销 ${fmtWan(recent)}。` : "")));
+    }
+
     // 2. 业务员分支
     if (isSales) {
       wrap.appendChild(buildSalesView(d, ctx));
@@ -1134,6 +1140,12 @@
           "当前为跨月日期区间，仅展示区间净销与区间实际毛利一；切回单自然月即可核对月度任务与厂投底线。",
         ),
       );
+    }
+    if (d.unattributed_return_count > 0) {
+      const net = d.kpi && d.kpi.total_net_sales_cents;
+      wrap.appendChild(el("div", "tp-notice is-warn",
+        `${d.unattributed_return_count} 笔已确认退货未拆商品行（${fmtYuan(d.unattributed_return_cents)}），品牌净销和毛利待核。` +
+        (net != null ? ` 全盘净销 ${fmtYuan(net)}。` : "")));
     }
     if (d.unattributed_header_only_cents > 0) {
       wrap.appendChild(
@@ -1157,7 +1169,7 @@
       kGrid.appendChild(
         makeKpiCard(
           "净销任务进度",
-          k.net_sales_completion_pct != null ? `${k.net_sales_completion_pct}%` : "未设",
+          k.net_sales_completion_pct != null ? `${k.net_sales_completion_pct}%` : d.unattributed_return_count ? "待核" : "未设",
           k.net_sales_target_cents != null
             ? `${fmtWan(k.net_sales_actual_cents)} / ${fmtWan(k.net_sales_target_cents)}`
             : "点击右上角登记净销目标",
@@ -1180,8 +1192,9 @@
         makeKpiCard(
           "差标准毛利",
           k.total_margin_gap_cents != null ? fmtWan(k.total_margin_gap_cents) : "—",
-          `已定标准 ${k.confirmed_std_brand_count || 0} 个 · 待补 ${k.incomplete_brand_count || 0} 个`,
-          k.total_margin_gap_cents == null ? "" : k.total_margin_gap_cents > 0 ? "is-danger" : "is-ok",
+          `已定标准 ${k.confirmed_std_brand_count || 0} 个 · 待补 ${k.incomplete_brand_count || 0} 个` +
+            (k.missing_cost_sales_cents ? ` · 缺进价销售额 ${fmtYuan(k.missing_cost_sales_cents)}` : ""),
+          k.total_margin_gap_cents == null ? "" : k.total_margin_gap_cents > 0 ? "is-danger" : k.incomplete_brand_count ? "is-warn" : "is-ok",
           "margin_gap_kpi",
         ),
       );
@@ -1221,10 +1234,11 @@
       const brs = d.brands || [];
       const needSpeed = brs.filter((b) => b.pace_hint === "need_speedup").length;
       const hiInv = brs.filter((b) => b.inventory_days != null && b.inventory_days >= 35).length;
+      const pendingInv = brs.filter((b) => b.inventory_days == null).length;
       const kGrid = el("div", "tp-kpi-grid is-3");
       kGrid.appendChild(makeKpiCard("跟进品牌数", `${brs.length} 个`, vm === "ops" ? "运营净销与铺货视角" : "供应链进货与库存视角"));
       kGrid.appendChild(makeKpiCard("进度需提速", `${needSpeed} 个`, "日均需做 ≥ 近7天 1.25 倍", needSpeed > 0 ? "is-warn" : "is-ok"));
-      kGrid.appendChild(makeKpiCard("高库存品牌", `${hiInv} 个`, "可销天数 ≥ 35 天", hiInv > 0 ? "is-danger" : "is-ok"));
+      kGrid.appendChild(makeKpiCard("高库存品牌", `${hiInv} 个`, "可销天数 ≥ 35 天" + (pendingInv ? ` · ${pendingInv} 个待核` : ""), hiInv > 0 ? "is-danger" : pendingInv ? "is-warn" : "is-ok"));
       wrap.appendChild(kGrid);
     }
 
@@ -1427,6 +1441,9 @@
           if (r.front_gm_bps != null) {
             gmTd.appendChild(el("div", "", fmtBps(r.front_gm_bps)));
             gmTd.appendChild(el("div", "tp-brand-sub", fmtWan(r.front_gp1_cents)));
+            if (r.cost_coverage_status === "partial") {
+              gmTd.appendChild(el("div", "tp-brand-sub", `仅覆盖 ${fmtYuan(r.covered_net_sales_cents)} · 缺进价 ${fmtYuan(r.missing_cost_sales_cents)}`));
+            }
           } else {
             gmTd.appendChild(el("span", "tp-muted", r.cost_coverage_status === "locked" ? "暂锁定" : "待补进价"));
           }
@@ -1473,10 +1490,10 @@
             el(
               "td",
               "is-num",
-              r.net_sales_actual_cents != null ? fmtWan(r.net_sales_actual_cents) : "进货保密",
+              r.net_sales_actual_cents != null ? fmtWan(r.net_sales_actual_cents) : r.target_basis === "confirmed_purchase" ? "进货保密" : "待核",
             ),
           );
-          tr.appendChild(el("td", "is-num", r.inventory_days != null ? `${r.inventory_days} 天` : "—"));
+          tr.appendChild(el("td", "is-num", r.inventory_days != null ? `${r.inventory_days} 天` : "待核"));
           const stTd = document.createElement("td");
           stTd.appendChild(riskBadge(r.non_finance_risk_code, r.non_finance_risk_label));
           if (r.latest_decision && DECISION_LABELS[r.latest_decision.decision]) {
@@ -1497,7 +1514,7 @@
             ),
           );
           tr.appendChild(el("td", "is-num", fmtWan(r.net_sales_cents)));
-          tr.appendChild(el("td", "is-num", r.inventory_days != null ? `${r.inventory_days} 天` : "—"));
+          tr.appendChild(el("td", "is-num", r.inventory_days != null ? `${r.inventory_days} 天` : "待核"));
           const stTd = document.createElement("td");
           stTd.appendChild(riskBadge(r.non_finance_risk_code, r.non_finance_risk_label));
           if (r.latest_decision && DECISION_LABELS[r.latest_decision.decision]) {

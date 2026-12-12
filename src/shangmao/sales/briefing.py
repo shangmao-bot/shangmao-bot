@@ -22,6 +22,7 @@ from shangmao.reconcile.metrics import (
 )
 from shangmao.sales.category_scoring import ScoringResult, rank_leads
 from shangmao.semantic.footnote import caliber_footnote
+from shangmao.semantic.registry import pending_confirmation_totals
 
 
 @dataclass
@@ -86,49 +87,49 @@ class EveningSummary:
     footnote: str
     gross_sales_cents: int | None = 0
     pending_confirmation_order_count: int = 0
-    pending_confirmation_amount_cents: int = 0
+    pending_confirmation_amount_cents: int | None = 0
     return_coverage_status: str = "complete"
     missing_return_dates: list[str] = field(default_factory=list)
     header_only_order_count: int = 0
     header_only_amount_cents: int | None = None
+    sales_missing: bool = False
 
 
 def format_evening_text(summary: EveningSummary) -> str:
     """渲染晚间小结文案：区分已确认、仅单头与待确认，缺证时绝不把 0 或退前销售写成净销。"""
+    pending = ""
+    if summary.pending_confirmation_order_count:
+        amount = summary.pending_confirmation_amount_cents
+        label = f"计划金额 {amount / 100:.2f} 元" if amount is not None else "计划金额待核"
+        pending = f"{summary.pending_confirmation_order_count} 单待确认（{label}）"
     if summary.header_only_order_count > 0 and summary.gross_sales_cents is None:
         hdr_amt_str = (
             f"单头订货额 {summary.header_only_amount_cents / 100:.2f} 元"
             if summary.header_only_amount_cents is not None
             else "单头订货金额待核"
         )
-        miss = "、".join(summary.missing_return_dates) or "当日"
-        pend_tail = (
-            f"，另有 {summary.pending_confirmation_order_count} 单待确认"
-            f"（计划金额 {summary.pending_confirmation_amount_cents / 100:.2f} 元）"
-            if summary.pending_confirmation_order_count > 0
-            else ""
-        )
+        pend_tail = f"，另有 {pending}" if pending else ""
         return (
             f"今日 {summary.header_only_order_count} 单直营订货单头"
             f"（{hdr_amt_str}，非净销售）{pend_tail}，"
-            f"缺商品明细行与 {miss} 售后资料，退前已确认销售与净销售额均待核。 {summary.footnote}"
+            f"缺商品明细行，退前已确认销售与净销售额均待核。 {summary.footnote}"
         )
-    if summary.pending_confirmation_order_count > 0:
-        pend_yuan = summary.pending_confirmation_amount_cents / 100
-        order_part = (
-            f"今日 {summary.order_count} 单已确认、"
-            f"{summary.pending_confirmation_order_count} 单待确认（计划金额 {pend_yuan:.2f} 元）"
-        )
-    else:
-        order_part = f"今日 {summary.order_count} 单"
+    if summary.sales_missing and not pending:
+        return f"今日销售同步范围待核，退前已确认销售与净销售额均待核。 {summary.footnote}"
+    order_part = (
+        f"今日 {summary.order_count} 单已确认、{pending}"
+        if pending
+        else f"今日 {summary.order_count} 单"
+    )
     if summary.net_sales_cents is None:
         miss = "、".join(summary.missing_return_dates) or "当日"
         gross_str = (
             f"退前已确认销售 {summary.gross_sales_cents / 100:.2f} 元"
             if summary.gross_sales_cents is not None
-            else "缺商品明细行，退前已确认销售待核"
+            else "退前已确认销售待核"
         )
-        sales_part = f"{gross_str}，净销售额待核（缺 {miss} 售后资料）"
+        gap = "销售同步范围待核" if summary.sales_missing else f"缺 {miss} 售后资料"
+        sales_part = f"{gross_str}，净销售额待核（{gap}）"
     else:
         sales_part = f"净销售额 {summary.net_sales_cents / 100:.2f} 元"
     return f"{order_part}，{sales_part}。 {summary.footnote}"
@@ -144,7 +145,7 @@ def build_evening_summary(
         text(
             "SELECT COUNT(*) FROM std_sales_orders o"
             " WHERE o.tenant_id=:t AND o.business_date=:d"
-            "   AND o.order_status <> 'pending_confirmation'"
+            "   AND o.order_status IN ('confirmed', 'header_only')"
             "   AND (o.order_status <> 'header_only'"
             "        OR EXISTS ("
             "            SELECT 1 FROM std_sales_order_lines l WHERE l.order_id = o.order_id"
@@ -152,32 +153,24 @@ def build_evening_summary(
         ),
         {"t": tenant, "d": day_iso},
     )
-    hdr_row = session.execute(
-        text(
-            "SELECT COUNT(*) AS cnt,"
-            "       COUNT(*) FILTER (WHERE o.header_order_amount_cents IS NULL) AS miss_amt,"
-            "       COALESCE(SUM(o.header_order_amount_cents), 0) AS amt_dec"
-            " FROM std_sales_orders o"
-            " WHERE o.tenant_id=:t AND o.business_date=:d AND o.order_status='header_only'"
-            "   AND NOT EXISTS ("
-            "       SELECT 1 FROM std_sales_order_lines l WHERE l.order_id = o.order_id"
-            "   )"
-        ),
-        {"t": tenant, "d": day_iso},
-    ).mappings().one()
-    pend_row = session.execute(
-        text(
-            "SELECT COUNT(*) AS cnt,"
-            "       COALESCE(SUM(COALESCE(("
-            "           SELECT SUM(l.trade_qty * l.trade_unit_price_cents)"
-            "           FROM std_sales_order_lines l"
-            "           WHERE l.order_id = o.order_id AND NOT l.is_free_gift"
-            "       ), o.header_order_amount_cents, 0)), 0) AS amt_dec"
-            " FROM std_sales_orders o"
-            " WHERE o.tenant_id=:t AND o.business_date=:d AND o.order_status='pending_confirmation'"
-        ),
-        {"t": tenant, "d": day_iso},
-    ).mappings().one()
+    hdr_row = (
+        session.execute(
+            text(
+                "SELECT COUNT(*) AS cnt,"
+                "       COUNT(*) FILTER (WHERE o.header_order_amount_cents IS NULL) AS miss_amt,"
+                "       COALESCE(SUM(o.header_order_amount_cents), 0) AS amt_dec"
+                " FROM std_sales_orders o"
+                " WHERE o.tenant_id=:t AND o.business_date=:d AND o.order_status='header_only'"
+                "   AND NOT EXISTS ("
+                "       SELECT 1 FROM std_sales_order_lines l WHERE l.order_id = o.order_id"
+                "   )"
+            ),
+            {"t": tenant, "d": day_iso},
+        )
+        .mappings()
+        .one()
+    )
+    pend_count, pend_amount = pending_confirmation_totals(session, tenant, day_iso, next_day_iso)
     gross_dec = session.scalar(
         text(
             "SELECT COALESCE(SUM("
@@ -186,7 +179,7 @@ def build_evening_summary(
             "), 0)"
             " FROM std_sales_orders o JOIN std_sales_order_lines l USING(order_id)"
             " WHERE o.tenant_id=:t AND o.business_date=:d"
-            "   AND o.order_status <> 'pending_confirmation' AND NOT l.is_free_gift"
+            "   AND o.order_status IN ('confirmed', 'header_only') AND NOT l.is_free_gift"
         ),
         {"t": tenant, "d": day_iso},
     )
@@ -198,12 +191,13 @@ def build_evening_summary(
         else None
     )
     line_confirmed_cnt = int(confirmed_cnt or 0)
+    ret_cov = return_coverage_for_period(session, tenant, day_iso, next_day_iso)
     gross_cents: int | None = (
         None
         if (hdr_only_cnt > 0 and line_confirmed_cnt == 0)
+        or (ret_cov.get("sales_missing") and not pend_count)
         else int(Decimal(str(gross_dec or 0)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
     )
-    ret_cov = return_coverage_for_period(session, tenant, day_iso, next_day_iso)
     net_val: int | None = (
         net_sales_cents(session, tenant, day_iso, next_day_iso)
         if (ret_cov["complete"] and gross_cents is not None)
@@ -214,10 +208,9 @@ def build_evening_summary(
         net_sales_cents=net_val,
         footnote=caliber_footnote("全公司", "当日净销售额", str(day), cutoff_at),
         gross_sales_cents=gross_cents,
-        pending_confirmation_order_count=int(pend_row["cnt"] or 0),
-        pending_confirmation_amount_cents=int(
-            Decimal(str(pend_row["amt_dec"] or 0)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
-        ),
+        pending_confirmation_order_count=pend_count,
+        pending_confirmation_amount_cents=pend_amount,
+        sales_missing=bool(ret_cov.get("sales_missing")),
         return_coverage_status=str(ret_cov["status"]),
         missing_return_dates=list(ret_cov["missing_dates"]),
         header_only_order_count=hdr_only_cnt,

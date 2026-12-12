@@ -373,7 +373,13 @@ def backfill_diagnosis_outcomes_db(
     as_of_date: date,
     role: str = "boss",
 ) -> dict[str, Any]:
-    """按严格时间切分（outcome_date > observation_date）从 ERP 真实单据自动回填 T+7/14/30 实绩。"""
+    """按严格时间切分（outcome_date > observation_date）从 ERP 真实单据自动回填 T+7/14/30 实绩。
+
+    K06 口径：区分「历史判断是否准确」与「采纳后是否改善」——采纳（adopted）的改善窗口以
+    可核实的执行时点起算，仅有采纳记录时以采纳时间（feedback_date）为下限，绝不把采纳前的
+    单据记成采纳后的改善；观察窗未被完整数据覆盖时保留 pending 待核；证据单号与证据日期
+    必须取自同一行单据。
+    """
     if role not in FLYWHEEL_STAFF_ROLES:
         raise PermissionError(f"403: 岗位 {role} 无权执行 T+7/14/30 客观实绩回填")
 
@@ -408,10 +414,19 @@ def backfill_diagnosis_outcomes_db(
 
     for r in pending_rows:
         obs_date: date = r["observation_date"]
-        elapsed = (as_of_date - obs_date).days
+        skill_id = str(r["skill_id"])
+        decision = str(r["decision"])
+
+        # K06：采纳（adopted）的改善窗口以可核实的执行时点起算，仅有采纳记录时以采纳时间
+        # （feedback_date）为下限；其余决策按观测日开窗，复核的是历史判断本身是否准确。
+        outcome_start = (
+            max(obs_date, r["feedback_date"]) if decision == "adopted" else obs_date
+        )
+        elapsed = (as_of_date - outcome_start).days
         horizon = 30 if elapsed >= 30 else (14 if elapsed >= 14 else 7)
-        win_end = min(as_of_date, obs_date + timedelta(days=horizon))
-        if win_end <= obs_date:
+        win_end = min(as_of_date, outcome_start + timedelta(days=horizon))
+        if elapsed < 7 or win_end <= outcome_start:
+            # 观察窗尚未被完整数据覆盖：保留待核，等窗口覆盖后再算，绝不拿旧数据凑数。
             still_pending_count += 1
             continue
 
@@ -420,8 +435,6 @@ def backfill_diagnosis_outcomes_db(
             still_pending_count += 1
             continue
 
-        skill_id = str(r["skill_id"])
-        decision = str(r["decision"])
         sku = str(r["canonical_sku"] or "")
         baseline_m = (
             dict(r["baseline_metrics_json"])
@@ -429,13 +442,15 @@ def backfill_diagnosis_outcomes_db(
             else {}
         )
 
-        # 严格只查 observation_date 之后的真实确认订单与收款（绝不偷看之前数据）
+        # 严格只查 outcome_start 之后的真实确认订单与收款（绝不偷看之前数据；adopted 以采纳
+        # 时间为下限）。证据单号与证据日期取自同一行，避免最大单号与最大日期错配。
         ord_row = (
             session.execute(
                 text(
                     """
                     SELECT COUNT(DISTINCT o.order_id) AS cnt,
-                           MAX(o.doc_no) AS last_doc,
+                           (ARRAY_AGG(o.doc_no ORDER BY o.business_date DESC, o.order_id DESC))[1]
+                               AS last_doc,
                            MAX(o.business_date) AS last_date
                     FROM std_sales_orders o
                     WHERE o.tenant_id = :t
@@ -445,7 +460,7 @@ def backfill_diagnosis_outcomes_db(
                       AND o.business_date > :d0 AND o.business_date <= :d1
                     """
                 ),
-                {"t": tenant_id, "cids": cids, "d0": obs_date, "d1": win_end},
+                {"t": tenant_id, "cids": cids, "d0": outcome_start, "d1": win_end},
             )
             .mappings()
             .one()
@@ -459,7 +474,8 @@ def backfill_diagnosis_outcomes_db(
                 text(
                     """
                     SELECT COALESCE(SUM(p.amount_cents), 0) AS amt,
-                           MAX(p.doc_no) AS last_doc,
+                           (ARRAY_AGG(p.doc_no ORDER BY p.business_date DESC, p.doc_no DESC))[1]
+                               AS last_doc,
                            MAX(p.business_date) AS last_date
                     FROM std_payments p
                     WHERE p.tenant_id = :t
@@ -467,7 +483,7 @@ def backfill_diagnosis_outcomes_db(
                       AND p.business_date > :d0 AND p.business_date <= :d1
                     """
                 ),
-                {"t": tenant_id, "cids": cids, "d0": obs_date, "d1": win_end},
+                {"t": tenant_id, "cids": cids, "d0": outcome_start, "d1": win_end},
             )
             .mappings()
             .one()
@@ -485,7 +501,8 @@ def backfill_diagnosis_outcomes_db(
                     text(
                         """
                         SELECT COUNT(DISTINCT o.order_id) AS cnt,
-                               MAX(o.doc_no) AS last_doc,
+                               (ARRAY_AGG(o.doc_no ORDER BY
+                                   o.business_date DESC, o.order_id DESC))[1] AS last_doc,
                                MAX(o.business_date) AS last_date
                         FROM std_sales_orders o
                         JOIN std_sales_order_lines l ON l.order_id = o.order_id
@@ -498,7 +515,13 @@ def backfill_diagnosis_outcomes_db(
                           AND o.business_date > :d0 AND o.business_date <= :d1
                         """
                     ),
-                    {"t": tenant_id, "cids": cids, "sku": sku, "d0": obs_date, "d1": win_end},
+                    {
+                        "t": tenant_id,
+                        "cids": cids,
+                        "sku": sku,
+                        "d0": outcome_start,
+                        "d1": win_end,
+                    },
                 )
                 .mappings()
                 .one()
@@ -526,7 +549,7 @@ def backfill_diagnosis_outcomes_db(
                         ORDER BY snapshot_date DESC LIMIT 1
                         """
                     ),
-                    {"t": tenant_id, "cids": cids, "d0": obs_date, "d1": win_end},
+                    {"t": tenant_id, "cids": cids, "d0": outcome_start, "d1": win_end},
                 )
                 .mappings()
                 .first()
@@ -589,6 +612,25 @@ def backfill_diagnosis_outcomes_db(
                 new_status = "no_change"
                 ev_ref = f"dismissed_verified_T+{horizon}"
 
+        # 有明确单据可核实改善；没有单据不能替代“已完整采集且无交易”的证明。
+        if new_status == "no_change":
+            covered = session.scalar(
+                text(
+                    """
+                    SELECT COUNT(*) FROM (
+                        SELECT DISTINCT ON (business_date) status
+                        FROM sync_batch_coverage
+                        WHERE tenant_id=:t AND domain='sales_lines'
+                          AND business_date > :d0 AND business_date <= :d1
+                        ORDER BY business_date, coverage_id DESC
+                    ) AS days WHERE status='complete'
+                    """
+                ),
+                {"t": tenant_id, "d0": outcome_start, "d1": win_end},
+            )
+            if covered != horizon or skill_id == "credit_fueled_growth_or_stuffing":
+                # 销售覆盖不能证明回款数据到齐；无回款证据的赊销诊断保留待核。
+                new_status = None
         if new_status is None:
             still_pending_count += 1
             continue
@@ -632,6 +674,7 @@ def backfill_diagnosis_outcomes_db(
                 "snapshot_id": str(r["snapshot_id"]),
                 "skill_id": skill_id,
                 "outcome_status": new_status,
+                "outcome_start_date": outcome_start.isoformat(),
                 "outcome_date": ev_date.isoformat(),
                 "horizon_days": horizon,
                 "evidence_ref": ev_ref,

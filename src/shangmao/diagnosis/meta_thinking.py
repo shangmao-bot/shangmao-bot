@@ -441,47 +441,77 @@ def evaluate_erp_noise_filter(
         "账本里没有天气、节假日和门口修路等外部记录，若赶上恶劣天气或修路须现场核实。",
     ]
 
-    # 同租户参照门店大盘基线对照（排除目标门店，区分全区/全盘环境波动与单店独立问题）
+    # 同租户参照门店大盘基线对照（排除目标门店，区分全区/全盘环境波动与单店独立问题）。
+    # K03：先按观察日有效的本体片区（sales_region）绑定解析目标门店所属片区，参照集严格
+    # 限定为同片区可比门店（基期/近期同一批门店）；缺片区时只能作全公司参考，并取消
+    # 「主要是这家店自己的问题」单店因果断言。
     peer_cur_start = as_of_date - timedelta(days=29)
     peer_base_start = peer_cur_start - timedelta(days=60)
-    peer_row = (
+    area_row = (
         session.execute(
             text(
                 """
-                SELECT
-                    COUNT(DISTINCT COALESCE(o.delivery_store_id, o.billing_customer_id))
-                        FILTER (WHERE o.business_date >= :b0 AND o.business_date < :c0)
-                        AS base_stores,
-                    COUNT(DISTINCT o.order_id)
-                        FILTER (WHERE o.business_date >= :b0 AND o.business_date < :c0)
-                        AS base_orders,
-                    COUNT(DISTINCT o.order_id)
-                        FILTER (WHERE o.business_date >= :c0 AND o.business_date <= :aod)
-                        AS cur_orders
-                FROM std_sales_orders o
-                WHERE o.tenant_id = :t
-                  AND o.order_status = 'confirmed'
-                  AND NOT o.is_reversal
-                  AND NOT (COALESCE(o.delivery_store_id, o.billing_customer_id) = ANY(:cids))
-                  AND o.business_date >= :b0 AND o.business_date <= :aod
+                SELECT COALESCE(n.parent_node_key, n.node_key) AS area_key
+                FROM ont_entity_dimension_bindings b
+                JOIN ont_dimension_nodes n
+                  ON n.tenant_id = b.tenant_id AND n.node_key = b.node_key
+                WHERE b.tenant_id = :t
+                  AND b.entity_type = 'customer'
+                  AND b.dim_key = 'sales_region'
+                  AND b.entity_key = :ck
+                  AND b.valid_from <= :d
+                  AND (b.valid_to IS NULL OR :d <= b.valid_to)
+                ORDER BY b.valid_from DESC
+                LIMIT 1
                 """
             ),
-            {
-                "t": tenant_id,
-                "cids": cids,
-                "b0": peer_base_start,
-                "c0": peer_cur_start,
-                "aod": as_of_date,
-            },
+            {"t": tenant_id, "ck": _ck, "d": as_of_date},
         )
         .mappings()
-        .one()
+        .first()
     )
+    peer_area_key = str(area_row["area_key"]) if area_row else None
+    # 两期均统计同一批在基期有订单的可见老店，排除新开店对近期订单数的影响。
+    peer_row = session.execute(
+        text(
+            """
+            WITH peers AS (
+                SELECT v.canonical_key,
+                       COUNT(DISTINCT o.order_id) FILTER (WHERE o.business_date < :c0) AS before_n,
+                       COUNT(DISTINCT o.order_id) FILTER (WHERE o.business_date >= :c0) AS now_n
+                FROM std_sales_orders o
+                JOIN v_canonical_customers v
+                  ON v.tenant_id = o.tenant_id
+                 AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
+                WHERE o.tenant_id = :t AND o.order_status = 'confirmed' AND NOT o.is_reversal
+                  AND o.business_date BETWEEN :b0 AND :aod
+                  AND v.canonical_key <> :ck
+                  AND (CAST(:area AS TEXT) IS NULL OR EXISTS (
+                      SELECT 1 FROM ont_entity_dimension_bindings b
+                      JOIN ont_dimension_nodes n
+                        ON n.tenant_id = b.tenant_id AND n.node_key = b.node_key
+                      WHERE b.tenant_id = v.tenant_id AND b.entity_key = v.canonical_key
+                        AND b.entity_type = 'customer' AND b.dim_key = 'sales_region'
+                        AND b.valid_from <= :aod AND (b.valid_to IS NULL OR :aod <= b.valid_to)
+                        AND COALESCE(n.parent_node_key, n.node_key) = :area
+                  ))
+                GROUP BY v.canonical_key
+            )
+            SELECT COUNT(*) AS base_stores, SUM(before_n) AS base_orders, SUM(now_n) AS cur_orders
+            FROM peers WHERE before_n > 0
+            """
+        ),
+        {
+            "t": tenant_id, "ck": _ck, "b0": peer_base_start, "c0": peer_cur_start,
+            "aod": as_of_date, "area": peer_area_key,
+        },
+    ).mappings().one()
     peer_base_stores = int(peer_row["base_stores"] or 0)
     peer_base_orders = int(peer_row["base_orders"] or 0)
     peer_cur_orders = int(peer_row["cur_orders"] or 0)
     peer_checked = False
     peer_trend_summary: str | None = None
+    peer_scope_is_region = peer_area_key is not None
 
     if peer_base_stores >= 3 and peer_base_orders >= 3:
         peer_checked = True
@@ -489,26 +519,51 @@ def evaluate_erp_noise_filter(
         peer_ratio = Decimal(peer_cur_orders) / base_per_30d if base_per_30d > 0 else Decimal("1")
         if peer_ratio <= Decimal("0.70"):
             noise_tags.append("regional_market_wide_dip")
+            if peer_scope_is_region:
+                peer_trend_summary = (
+                    f"同片区其他 {peer_base_stores} 家店近 30 天合计下滑"
+                    f"（近 30 天 {peer_cur_orders} 单，之前月均 {base_per_30d} 单），"
+                    "可能是整体市场偏淡，不一定是这家店单独出事。"
+                )
+            else:
+                peer_trend_summary = (
+                    f"全公司其他 {peer_base_stores} 家店近 30 天合计下滑"
+                    f"（近 30 天 {peer_cur_orders} 单，之前月均 {base_per_30d} 单），"
+                    "该店未配置片区，这只是全公司参考，还不能断定是片区还是单店的原因。"
+                )
+            notes.append(peer_trend_summary)
+        elif peer_scope_is_region:
             peer_trend_summary = (
-                f"同片区其他 {peer_base_stores} 家店近 30 天也在下滑"
+                f"同片区其他 {peer_base_stores} 家店近 30 天合计未明显下滑"
                 f"（近 30 天 {peer_cur_orders} 单，之前月均 {base_per_30d} 单），"
-                "可能是整体市场偏淡，不一定是这家店单独出事。"
+                "仍须核实本店的补货周期和现场情况。"
             )
             notes.append(peer_trend_summary)
         else:
             peer_trend_summary = (
-                f"同片区其他 {peer_base_stores} 家店近 30 天都很平稳"
+                f"全公司其他 {peer_base_stores} 家店近 30 天合计未明显下滑"
                 f"（近 30 天 {peer_cur_orders} 单，之前月均 {base_per_30d} 单），"
-                "不是整体淡季，主要是这家店自己的问题。"
+                "但未按片区对照，只能作全公司参考，不能据此断定是这家店单独出问题。"
             )
             notes.append(peer_trend_summary)
-    else:
+    elif peer_scope_is_region:
         external_missing_list.append(
             "同片区可对照的门店不到 3 家，暂时不好判断是全区变淡还是单店出问题。"
         )
+    else:
+        external_missing_list.append(
+            "该店未配置片区档案，全公司口径可对照门店也不足 3 家，"
+            "暂时不好判断是整体变淡还是单店出问题。"
+        )
 
-    if not notes:
-        notes.append("这家店最近下单记录平稳，没有突然的团购大单干扰，可以接着往下查真正卡点。")
+    if not peer_scope_is_region:
+        external_missing_list.append(
+            "该店缺少观察日有效的片区档案，以上大盘对照仅为可见范围参考，"
+            "不能据此做单店归因。"
+        )
+
+    if not peer_checked:
+        notes.append("可比门店不足，暂无法判断是整体波动还是单店问题。")
 
     return NoiseFilterResult(
         checked=True,

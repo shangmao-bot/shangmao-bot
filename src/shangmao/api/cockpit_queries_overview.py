@@ -31,6 +31,7 @@ from shangmao.api.cockpit_queries_core import (
     _l1_ready,
     _meta,
     _month_in_period,
+    _pending_order_totals,
     _pick_num_or_none,
     _sales_cust_scope_sql,
     compute_period_gp2_components,
@@ -51,7 +52,7 @@ from shangmao.ontology.concepts import (
     stock_health_alerts,
     store_lifecycle,
 )
-from shangmao.ontology.primitives import run_primitive
+from shangmao.ontology.primitives import ambiguous_sales_line_count, run_primitive
 from shangmao.targets.models import classify_target_period, month_bounds_for_date
 from shangmao.targets.service import query_overview_target_banner
 
@@ -75,18 +76,18 @@ def _query_header_only_overview(
             text(
                 "SELECT COUNT(*) AS total_count,"
                 "       COUNT(*) FILTER ("
-                "         WHERE o.order_status IS DISTINCT FROM 'pending_confirmation'"
+                "         WHERE o.order_status IN ('confirmed', 'header_only')"
                 "       ) AS confirmed_count,"
                 "       COALESCE("
                 "         SUM(o.header_order_amount_cents)"
-                "           FILTER (WHERE o.order_status IS DISTINCT FROM 'pending_confirmation'),"
+                "           FILTER (WHERE o.order_status IN ('confirmed', 'header_only')),"
                 "         0"
                 "       ) AS total_amount_cents,"
                 "       COUNT(o.header_order_amount_cents)"
-                "         FILTER (WHERE o.order_status IS DISTINCT FROM 'pending_confirmation')"
+                "         FILTER (WHERE o.order_status IN ('confirmed', 'header_only'))"
                 "         AS priced_count,"
                 "       COUNT(*) FILTER ("
-                "         WHERE o.order_status IS DISTINCT FROM 'pending_confirmation'"
+                "         WHERE o.order_status IN ('confirmed', 'header_only')"
                 "           AND o.header_order_amount_cents IS NULL"
                 "       ) AS missing_amount_count,"
                 "       COUNT(*) FILTER (WHERE o.order_status = 'pending_confirmation')"
@@ -100,7 +101,7 @@ def _query_header_only_overview(
                 "         0"
                 "       ) AS pending_amount_cents,"
                 "       COUNT(DISTINCT o.billing_customer_id)"
-                "         FILTER (WHERE o.order_status IS DISTINCT FROM 'pending_confirmation')"
+                "         FILTER (WHERE o.order_status IN ('confirmed', 'header_only'))"
                 "         AS active_store_count"
                 " FROM std_sales_orders o"
                 " WHERE o.tenant_id = :t"
@@ -576,22 +577,7 @@ def _query_orders_without_lines_overview(
     """全行待核/待财务确认/挂起隔离导致无正式销售行时的三态经营总览（严禁报 0.00 / 成本齐全）。"""
     is_staff = viewer.role in STAFF_ROLE_SET
     can_cost = viewer.role in COST_VISIBLE_ROLES
-    pend_row = session.execute(
-        text(
-            "SELECT COUNT(*) AS cnt,"
-            "       COALESCE(SUM(COALESCE(o.header_order_amount_cents, 0)), 0) AS amt_dec"
-            " FROM std_sales_orders o"
-            " WHERE o.tenant_id = :t"
-            "   AND o.order_status = 'pending_confirmation'"
-            "   AND o.business_date >= :ps AND o.business_date < :pe"
-            + _sales_cust_scope_sql(
-                viewer, "COALESCE(o.delivery_store_id, o.billing_customer_id)"
-            )
-        ),
-        {"t": viewer.tenant_id, "ps": filters.period_start, "pe": filters.period_end},
-    ).mappings().one()
-    pend_cnt = int(pend_row["cnt"] or 0)
-    pend_amt = round_cents_decimal(Decimal(str(pend_row["amt_dec"] or 0)))
+    pend_cnt, pend_amt = _pending_order_totals(session, viewer, filters)
 
     kpi: dict[str, Any] = {
         "gross_sales_cents": None,
@@ -642,7 +628,10 @@ def _query_orders_without_lines_overview(
             {
                 "level": "info",
                 "title": f"待财务确认或歧义待核订单 {pend_cnt} 单",
-                "detail": f"涉及计划金额 {pend_amt / 100:.2f} 元已单列，未计入已确认销售",
+                "detail": (
+                    f"涉及计划金额 {pend_amt / 100:.2f} 元已单列，未计入已确认销售"
+                    if pend_amt is not None else "金额待核，未计入已确认销售"
+                ),
                 "tab": "overview",
             }
         )
@@ -661,15 +650,11 @@ def _query_orders_without_lines_overview(
             }
         )
     if is_staff:
-        amb_cnt = int(
-            session.scalar(
-                text(
-                    "SELECT COUNT(*) FROM raw_documents"
-                    " WHERE tenant_id = :t AND doc_type = 'zhoupu_ambiguous_sales_line'"
-                ),
-                {"t": viewer.tenant_id},
-            )
-            or 0
+        amb_cnt = ambiguous_sales_line_count(
+            session, viewer.tenant_id, filters.period_start, filters.period_end,
+            sku=filters.sku, category=filters.category, dim_key=filters.dim_key,
+            node=filters.dim_node,
+            as_of=filters.as_of_date if filters.dimension_as_of == "current" else None,
         )
         if amb_cnt > 0:
             alerts.append(
@@ -779,8 +764,6 @@ def query_overview(
         from shangmao.reconcile.metrics import ar_balance_cents
 
         ar_cents, ar_date = ar_balance_cents(session, viewer.tenant_id, filters.as_of_date)
-        if ar_date is None:
-            ar_cents, ar_date = ar_balance_cents(session, viewer.tenant_id, None)
         kpi["ar_balance_cents"] = ar_cents if ar_date is not None else None
         kpi["ar_snapshot_date"] = ar_date
 
@@ -813,6 +796,7 @@ def query_overview(
             group_by_dim=eff_dim,
             filter_dim_node=filters.dim_node,
             entity_filter=filters.sku,
+            product_category=filters.category,
             dimension_as_of=filters.dimension_as_of,
             as_of_date=filters.as_of_date,
         )
@@ -925,11 +909,15 @@ def query_overview(
         dim_key=eff_dim,
         dim_node_code=filters.dim_node,
         product_category=filters.category,
+        product_sku=filters.sku,
     )
 
     alerts: list[dict[str, Any]] = []
+    no_sales_data = (
+        kpi.get("gross_sales_cents") is None or kpi.get("return_coverage_status") == "no_data"
+    )
     silent_n = int(lc.summary.get("silent", 0)) + int(lc.summary.get("churn_risk", 0))
-    if silent_n > 0:
+    if not no_sales_data and silent_n > 0:
         alerts.append(
             {
                 "level": "warn",
@@ -942,7 +930,7 @@ def query_overview(
             }
         )
     overdue_n = int(rc.summary.get("overdue", 0))
-    if overdue_n > 0:
+    if not no_sales_data and overdue_n > 0:
         alerts.append(
             {
                 "level": "warn",
@@ -1000,7 +988,7 @@ def query_overview(
         so_n = int(sh.summary.get("stockout_risk", 0))
         os_n = int(sh.summary.get("overstock_risk", 0))
         ne_n = int(sh.summary.get("near_expiry", 0))
-        if so_n or os_n or ne_n:
+        if not no_sales_data and (so_n or os_n or ne_n):
             alerts.append(
                 {
                     "level": "danger" if (so_n + ne_n) > 0 else "warn",
@@ -1014,7 +1002,9 @@ def query_overview(
         alerts.append(
             {
                 "level": "warn",
-                "title": "部分或全部期间缺少售后/退货覆盖",
+                "title": (
+                    "本期尚未同步" if no_sales_data else "部分或全部期间缺少售后/退货覆盖"
+                ),
                 "detail": kpi.get("return_coverage_note") or "销退金额、净销售额与销退率已标待核",
                 "tab": "overview",
             }
@@ -1025,7 +1015,11 @@ def query_overview(
             {
                 "level": "info",
                 "title": f"待财务确认订单 {kpi['pending_confirmation_order_count']} 单",
-                "detail": f"涉及计划要货金额 {pend_yuan:.2f} 元已单列披露，未计入已确认销售",
+                "detail": (
+                    f"涉及计划要货金额 {pend_yuan:.2f} 元已单列披露，未计入已确认销售"
+                    if kpi["pending_confirmation_amount_cents"] is not None
+                    else "金额待核，未计入已确认销售"
+                ),
                 "tab": "overview",
             }
         )
@@ -1054,15 +1048,11 @@ def query_overview(
             }
         )
     if is_staff:
-        amb_cnt = int(
-            session.scalar(
-                text(
-                    "SELECT COUNT(*) FROM raw_documents"
-                    " WHERE tenant_id = :t AND doc_type = 'zhoupu_ambiguous_sales_line'"
-                ),
-                {"t": viewer.tenant_id},
-            )
-            or 0
+        amb_cnt = ambiguous_sales_line_count(
+            session, viewer.tenant_id, filters.period_start, filters.period_end,
+            sku=filters.sku, category=filters.category, dim_key=filters.dim_key,
+            node=filters.dim_node,
+            as_of=filters.as_of_date if filters.dimension_as_of == "current" else None,
         )
         if amb_cnt > 0:
             alerts.append(
@@ -1115,7 +1105,11 @@ def query_overview(
     dist_pct_str = round(float(dist_sku.summary["distribution_rate"]) * 100, 1)
     ns_c = kpi.get("net_sales_cents")
     gs_c = int(kpi.get("gross_sales_cents") or 0)
-    if ns_c is None:
+    if no_sales_data:
+        verdict = (
+            f"{filters.period_start}~{filters.period_end}：本期销售与退货未到数，暂不计算变动。"
+        )
+    elif ns_c is None:
         if kpi.get("return_coverage_status") == "unallocated_header_returns":
             ret_reason_str = "存在未拆分单头退单"
         else:
@@ -1149,12 +1143,18 @@ def query_overview(
         )
     if int(kpi.get("pending_confirmation_order_count") or 0) > 0:
         pend_y = int(kpi.get("pending_confirmation_amount_cents") or 0) / 100
-        verdict += f" 另待确认要货 {pend_y:,.2f} 元。"
+        if kpi["pending_confirmation_amount_cents"] is None:
+            verdict += f" 待确认要货 {kpi['pending_confirmation_order_count']} 单，金额待核。"
+        else:
+            verdict += f" 另待确认要货 {pend_y:,.2f} 元。"
     if can_cost and "gross_profit_one_cents" in kpi:
         gp1_out = kpi["gross_profit_one_cents"]
         cov_status = kpi.get("cost_coverage_status")
         if gp1_out is None:
-            verdict += " 毛利待核（未接商品进价）。"
+            if cov_status == "unverified_returns":
+                verdict += " 毛利待核（请核对退单金额及覆盖）。"
+            elif not no_sales_data:
+                verdict += " 毛利待核（未接商品进价）。"
         elif cov_status == "partial":
             verdict += (
                 f" 已核部分毛利一 {gp1_out / 100:,.2f} 元"
@@ -1185,12 +1185,13 @@ def query_overview(
         ns_for_fee = kpi.get("net_sales_cents")
         fee_rate = (
             safe_ratio_pct(fee_tot, int(ns_for_fee))
-            if (ns_for_fee is not None and int(ns_for_fee) > 0)
+            if not scope_filtered and ns_for_fee is not None and int(ns_for_fee) > 0
             else None
         )
         fee_summary = {
             "total_fee_cents": fee_tot,
             "fee_rate_pct": fee_rate,
+            "fee_rate_applicable": not scope_filtered,
             "ar_balance_cents": kpi.get("ar_balance_cents"),
         }
 
@@ -1208,8 +1209,8 @@ def query_overview(
     payload_data: dict[str, Any] = {
         "verdict": verdict,
         "kpi": kpi,
-        "distribution_summary": dist_sku.summary,
-        "lifecycle_summary": lc.summary,
+        "distribution_summary": {"distribution_rate": None} if no_sales_data else dist_sku.summary,
+        "lifecycle_summary": {} if no_sales_data else lc.summary,
         "stock_summary": stock_summary,
         "fulfillment_summary": fulfillment_summary,
         "fee_summary": fee_summary,

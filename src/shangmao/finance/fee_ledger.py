@@ -69,20 +69,23 @@ _SAFE_COMP_SQL = """
 """
 
 
-def gp2_components_for_period_range(
+def safe_fee_totals(
     session: Session,
     tenant: str,
-    period_start_ym: str,
-    period_end_ym: str,
-    gross_profit_one_cents: int,
-) -> tuple[int, int, int, int]:
-    """跨单月/多月统一安全口径核算毛利二：(确认补偿, 实际垫付, 毛利二, 已冲减成本披露)。
-
-    强制排除：
-    1. 跨期共同 KA 费用（is_shared_ka_fee=TRUE）；
-    2. 已冲减进货成本或与 cost_offset_cents 冲突的双计确认补偿；
-    3. 带凭证号但同凭证全期未通过守恒/超票面核验的确认补偿。
-    """
+    *,
+    period_start: str | None = None,
+    period_end: str | None = None,
+    campaign_id: str | None = None,
+) -> tuple[int, int, int, int, int, int]:
+    """先全期核验同凭证，再按期间或活动汇总非共享台账，供毛利二与活动复盘共用。"""
+    if campaign_id is not None:
+        scope = "f.campaign_id = :cid"
+        params = {"t": tenant, "cid": campaign_id}
+    elif period_start and period_end:
+        scope = "f.period BETWEEN :pstart AND :pend"
+        params = {"t": tenant, "pstart": period_start, "pend": period_end}
+    else:
+        raise ValueError("请指定费用期间或活动")
     comp_sql = (
         _SAFE_COMP_SQL.replace("confirmed_comp_cents", "f.confirmed_comp_cents")
         .replace("subsidy_already_in_book_cost", "f.subsidy_already_in_book_cost")
@@ -129,16 +132,41 @@ def gp2_components_for_period_range(
                        END
                    ), 0),
                    COALESCE(SUM(f.advanced_cents), 0),
-                   COALESCE(SUM(f.cost_offset_cents), 0)
+                   COALESCE(SUM(f.cost_offset_cents), 0),
+                   COUNT(*) FILTER (WHERE bv.voucher_no IS NOT NULL
+                                      OR ({comp_sql}) <> f.confirmed_comp_cents),
+                   COUNT(*) FILTER (WHERE f.is_shared_ka_fee IS NULL),
+                   COUNT(*)
             FROM fin_fee_ledger f
             LEFT JOIN bad_vouchers bv ON bv.voucher_no = f.voucher_no
             WHERE f.tenant_id = :t
-              AND f.period >= :pstart AND f.period <= :pend
+              AND {scope}
               AND COALESCE(f.is_shared_ka_fee, FALSE) = FALSE
             """
         ),
-        {"t": tenant, "pstart": period_start_ym, "pend": period_end_ym},
+        params,
     ).one()
+    # 确认补偿、垫付、冲减、待核行数、共享标记缺失行数、非共享总行数
+    return (int(row[0]), int(row[1]), int(row[2]), int(row[3]), int(row[4]), int(row[5]))
+
+
+def gp2_components_for_period_range(
+    session: Session,
+    tenant: str,
+    period_start_ym: str,
+    period_end_ym: str,
+    gross_profit_one_cents: int,
+) -> tuple[int, int, int, int]:
+    """跨单月/多月统一安全口径核算毛利二：(确认补偿, 实际垫付, 毛利二, 已冲减成本披露)。
+
+    强制排除：
+    1. 跨期共同 KA 费用（is_shared_ka_fee=TRUE）；
+    2. 已冲减进货成本或与 cost_offset_cents 冲突的双计确认补偿；
+    3. 带凭证号但同凭证全期未通过守恒/超票面核验的确认补偿。
+    """
+    row = safe_fee_totals(
+        session, tenant, period_start=period_start_ym, period_end=period_end_ym
+    )
     comp = int(row[0] or 0)
     advanced = int(row[1] or 0)
     offset = int(row[2] or 0)

@@ -310,7 +310,7 @@ def build_demo_package() -> StandardPackage:
                 west_cand = [s for s in active_stores if s[3] == 4 and s[0] not in silent_sep_codes]
                 if west_cand:
                     picked_stores.append(west_cand[0])
-            for new_c in new_sep_codes:
+            for new_c in sorted(new_sep_codes):
                 if not any(s[0] == new_c for s in picked_stores):
                     nc = [s for s in active_stores if s[0] == new_c]
                     if nc:
@@ -489,7 +489,16 @@ def build_demo_package() -> StandardPackage:
         ("2026-09-19", "城北·畅购平价超市", "DM-SNK-05", "82.00", "62.00", 2),
         ("2026-09-26", "城东·乐民便利超市", "DM-OIL-03", "78.00", "58.00", 1),
     ]
+    # 仅为合成账中可唯一匹配的同店、同品、同价退货补原单引用。
+    demo_orders = {o["doc_no"]: o for o in sales_orders}
     for r_date, c_name, sku, price_s, cost_s, r_qty in routine_return_dates:
+        matches = [
+            line for line in sales_order_lines
+            if line["sku"] == sku and line["trade_unit_price"] == price_s
+            and demo_orders[line["doc_no"]]["customer_name"] == c_name
+            and demo_orders[line["doc_no"]]["business_date"] <= r_date
+            and int(line["base_qty"]) >= r_qty
+        ]
         rt_no = f"RT-{r_date.replace('-', '')}-{return_seq}"
         return_seq += 1
         returns.append({"doc_no": rt_no, "business_date": r_date, "customer_name": c_name})
@@ -507,6 +516,9 @@ def build_demo_package() -> StandardPackage:
                 "unit_cost": cost_s,
             }
         )
+        if len(matches) == 1:
+            return_lines[-1]["order_doc_no"] = matches[0]["doc_no"]
+            return_lines[-1]["order_line_no"] = matches[0]["line_no"]
 
     # 4) 仓库库存快照（覆盖 24 品：正常周转 + 4 临期 + 3 滞销；过期死货单独隔离）
     inventory_snapshots: list[dict[str, Any]] = []
@@ -1321,10 +1333,11 @@ def _seed_demo_ontology_v2_and_facts(session: Session) -> None:
             },
         )
 
-    # 3) 已核现场业务事实（点亮「🔍 经营波动归因」抽屉里的已核实业务事实与原单关联）
+    # 3) 已核现场业务事实（点亮「🔍 经营波动归因」抽屉里的已核实业务事实）
     demo_facts = (
         (
             "demo_fact_vip_drop_01",
+            "2026-09-05T10:30:00+08:00",
             "城东·悦邻旗舰超市",
             "DM-OIL-02",
             "9 月初巡店核实：该旗舰店附近新开一家硬折扣店，"
@@ -1332,22 +1345,14 @@ def _seed_demo_ontology_v2_and_facts(session: Session) -> None:
         ),
         (
             "demo_fact_promo_inv_02",
+            "2026-09-26T10:30:00+08:00",
             "城东·青禾便利店",
             "000123",
             "9 月下旬终端反馈：清润绿茶与脆薯片中秋连带陈列动销良好，"
             "但气泡水竞品降价引发局部特批价倒挂。",
         ),
     )
-    first_line_id = session.execute(
-        text(
-            "SELECT l.line_id FROM std_sales_order_lines l"
-            " JOIN std_sales_orders o ON o.order_id = l.order_id"
-            " WHERE o.tenant_id = :t AND o.doc_no = 'DEMO-001' ORDER BY l.line_id LIMIT 1"
-        ),
-        {"t": DEMO_TENANT},
-    ).scalar()
-
-    for ikey, cname, tag_sku, ftxt in demo_facts:
+    for ikey, fact_at, cname, tag_sku, ftxt in demo_facts:
         cinfo = cust_by_name.get(cname)
         if cinfo is None:
             continue
@@ -1357,12 +1362,12 @@ def _seed_demo_ontology_v2_and_facts(session: Session) -> None:
                 "INSERT INTO kb_personal_records"
                 " (tenant_id, owner_user_id, source, content_text, recorded_at,"
                 "  speaker_label, consent_status, idempotency_key)"
-                " VALUES (:t, 'demo-viewer', 'wecom_note', :txt, '2026-09-26T10:30:00+08:00',"
+                " VALUES (:t, 'demo-viewer', 'wecom_note', :txt, :at,"
                 "  '业务主管巡店记录', 'consented', :ik)"
                 " ON CONFLICT (tenant_id, owner_user_id, idempotency_key) DO NOTHING"
                 " RETURNING record_id"
             ),
-            {"t": DEMO_TENANT, "txt": ftxt, "ik": ikey},
+            {"t": DEMO_TENANT, "txt": ftxt, "at": fact_at, "ik": ikey},
         ).scalar()
         if rec_id is None:
             rec_id = session.execute(
@@ -1390,10 +1395,11 @@ def _seed_demo_ontology_v2_and_facts(session: Session) -> None:
                 "INSERT INTO kb_customer_matters"
                 " (tenant_id, customer_id, matter_text, speaker_role, status,"
                 "  source_record_id, created_by, confirmed_at)"
-                " VALUES (:t, :cid, :txt, 'ops', 'confirmed', :rid, 'demo-viewer', now())"
+                " VALUES (:t, :cid, :txt, 'ops', 'confirmed', :rid, 'demo-viewer',"
+                "  :at)"
                 " RETURNING matter_id"
             ),
-            {"t": DEMO_TENANT, "cid": cid, "txt": ftxt, "rid": int(rec_id)},
+            {"t": DEMO_TENANT, "cid": cid, "txt": ftxt, "at": fact_at, "rid": int(rec_id)},
         ).scalar()
         if matter_id is None:
             continue
@@ -1401,11 +1407,12 @@ def _seed_demo_ontology_v2_and_facts(session: Session) -> None:
             text(
                 "INSERT INTO kb_company_customer_facts"
                 " (tenant_id, customer_id, fact_text, fact_kind, speaker_role,"
-                "  source_matter_id, created_by)"
-                " VALUES (:t, :cid, :txt, 'market_feedback', 'ops', :mid, 'demo-viewer')"
+                "  source_matter_id, created_by, created_at)"
+                " VALUES (:t, :cid, :txt, 'market_feedback', 'ops', :mid, 'demo-viewer',"
+                "  :at)"
                 " RETURNING fact_id"
             ),
-            {"t": DEMO_TENANT, "cid": cid, "txt": ftxt, "mid": int(matter_id)},
+            {"t": DEMO_TENANT, "cid": cid, "txt": ftxt, "at": fact_at, "mid": int(matter_id)},
         ).scalar()
         if fact_id is None:
             continue
@@ -1416,16 +1423,6 @@ def _seed_demo_ontology_v2_and_facts(session: Session) -> None:
             ),
             {"t": DEMO_TENANT, "fid": int(fact_id), "sku": tag_sku},
         )
-        if first_line_id is not None:
-            session.execute(
-                text(
-                    "INSERT INTO kb_matter_order_links"
-                    " (tenant_id, matter_id, erp_order_line_id, link_status)"
-                    " VALUES (:t, :mid, :lid, 'confirmed_by_ref')"
-                    " ON CONFLICT DO NOTHING"
-                ),
-                {"t": DEMO_TENANT, "mid": int(matter_id), "lid": int(first_line_id)},
-            )
 
     # 4) V2 行动闭环：预置 3 条高价值信号与老板「今日要办」待核验行动卡（告别 /v2 首屏空白）
     vip_cid = cust_by_name.get("城东·悦邻旗舰超市", (None, ""))[0]
@@ -1497,7 +1494,7 @@ def _seed_demo_ontology_v2_and_facts(session: Session) -> None:
                 "  billing_customer_id, severity, title, detail, amount_cents,"
                 "  evidence_docs, status)"
                 " VALUES (:t, :dk, :sc, :et, :eid, :bc, :sev, :ttl, :det, :amt,"
-                "  '[\"DEMO-001\"]'::jsonb, 'open')"
+                "  '[]'::jsonb, 'open')"
                 " ON CONFLICT (tenant_id, dedup_key) DO NOTHING"
                 " RETURNING signal_id"
             ),
@@ -1509,8 +1506,8 @@ def _seed_demo_ontology_v2_and_facts(session: Session) -> None:
                 "eid": eid,
                 "bc": bcid,
                 "sev": sev,
-                "ttl": title,
-                "det": detail,
+                "ttl": f"【9 月末演示任务快照】{title}",
+                "det": f"固定教学样例，按建单时的任务范围与单位列示，实时预警另计。{detail}",
                 "amt": amt,
             },
         ).scalar()

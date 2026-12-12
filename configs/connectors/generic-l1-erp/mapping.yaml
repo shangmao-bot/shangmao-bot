@@ -85,6 +85,7 @@ tables:
       doc_no: {source: 单据号}
       business_date: {source: 业务日期}
       customer_name: {source: 客户名称}
+      header_return_amount: {source: 退货金额, convert: amount}
   return_lines:
     file: return_lines.csv
     header_row: 1

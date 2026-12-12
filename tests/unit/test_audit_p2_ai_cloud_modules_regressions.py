@@ -113,15 +113,22 @@ def test_ca02_expense_sales_ratio_split_and_clean_prefix_fill() -> None:
     mcode = cloud_advisor._metric_label_to_code(m_exp.label, value=m_exp.value, sub=m_exp.sub)
     assert mcode == "expense_sales_ratio"
     assert mcode in cloud_advisor._NEGATIVE_RISK_METRICS
-    assert cloud_advisor._infer_metric_signal(m_exp, mcode) == ("up", "moderate")
+    assert cloud_advisor._infer_metric_signal(m_exp, mcode) == ("neutral", "normal")
     assert cloud_advisor._metric_label_to_code("返利覆盖率", value="42%") == "rebate_coverage_ratio"
 
     pkt, x_priv, lfm, lem = cloud_advisor.build_cloud_signal_bundle(
         local_draft=draft, viewer_role="boss", mode="expert"
     )
-    exp_slot = next(
-        f["slot"] for f in pkt["signal_facts"] if f["metric_code"] == "expense_sales_ratio"
+    # 当下的配套服务未开放费销比，严禁当作其他指标外发。仍复查旧任务的本地回填。
+    assert all(
+        f["metric_code"] not in {"expense_sales_ratio", "rebate_coverage_ratio"}
+        for f in pkt["signal_facts"]
     )
+    exp_slot = "F3"
+    pkt["signal_facts"].append(
+        {"slot": exp_slot, "metric_code": mcode, "direction": "up", "magnitude_band": "moderate"}
+    )
+    lfm[exp_slot] = cloud_advisor._format_clean_local_fact(m_exp)
     ctx = cloud_advisor._LocalJobContext(
         tenant_id="t_p2_unit",
         owner_user_id="boss_p2",
@@ -1690,3 +1697,63 @@ def test_p2_r5_prose_guard_ignorable_byok_and_composer_negation(tmp_path: Path) 
     )
     assert res_vm.engine_mode == "cloud_expert_verified"
     assert "健康周转周期（参考值：不超过30天）" in res_vm.reply
+
+
+@pytest.mark.parametrize(
+    "case", ["headline", "empty", "slot", "mixed", "direction", "root", "action", "ban", "safe"]
+)
+def test_wo49_local_reply_rechecks_claims_and_company_rules(case: str) -> None:
+    """用已加密但事实错绑、规则冲突的回包对照；标准档和专家档共用本机出口。"""
+    draft = _sample_draft()
+    draft.judgment_context = [
+        AdvisorKnowledgeItem(
+            kind="company_rule", title="合成账期制度",
+            summary="禁止额外延长赊销账期。", conflict_flag=case != "ban",
+        )
+    ]
+    packet, priv, local_facts, entities = cloud_advisor.build_cloud_signal_bundle(
+        local_draft=draft, viewer_role="boss", mode="expert"
+    )
+    assert "赊销" not in json.dumps(packet, ensure_ascii=False)
+    ctx = cloud_advisor._LocalJobContext(
+        tenant_id="test-wo49", owner_user_id="boss", job_token_hash="test", cloud_job_id="wo49",
+        mode="expert", x25519_priv=priv, packet=packet, local_fact_map=local_facts,
+        local_entity_map=entities, local_draft=draft, viewer_role="boss",
+        expires_at_epoch=9_999_999_999.0,
+    )
+    claim = {
+        "fact_slot": "F1", "stated_direction": "down", "statement": "{{F1}}下滑，需核实。",
+    }
+    if case == "slot":
+        claim["statement"] = "{{F2}}明显下滑，需要优先处理。"
+    if case == "mixed":
+        claim["statement"] = "{{F1}}与{{F2}}同时下降。"
+    if case == "direction":
+        claim["statement"] = "{{F1}}大幅上涨，表现良好。"
+    answer = {
+        "headline": "净销售大幅上涨" if case in {"headline", "empty"} else "请先复核销售账。",
+        "diagnosis_claims": [] if case == "empty" else [claim],
+        "root_causes": ["净销售大幅上涨"] if case == "root" else [],
+        "action_plan": [{
+            "priority": "high",
+            "action": (
+                "立即延长赊销账期" if case in {"action", "ban"} else "先核对门店下单记录"
+            ),
+            "expected_effect": "明确账期边界",
+        }],
+        "followups": [], "risk_warnings": [],
+    }
+    out = cloud_advisor._decrypt_and_assemble_reply(
+        ctx=ctx, credits_charged=0, balance_credits=0,
+        envelope=_encrypt_reply_v1(
+            packet["client_x25519_pubkey_b64"], {"reply": answer, "actual_tier": "expert"}, "wo49",
+        ),
+    )
+    assert "立即延长赊销账期" not in out.reply + "".join(out.bullets)
+    assert out.judgment_context == draft.judgment_context
+    if case == "safe":
+        assert out.engine_mode == "cloud_expert_verified"
+        assert "先核对门店下单记录" in "".join(out.bullets) and "冲突" in out.disclosure
+    else:
+        assert out.engine_mode == "deterministic"
+        assert out.reply == draft.reply

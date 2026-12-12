@@ -271,6 +271,18 @@ def evaluate_contract(
             "distinct_header_docs": len(header_docs),
             "orphan_line_docs": len(orphan_docs),
         }
+        if header_table == "returns":
+            line_doc_set = set(line_docs)
+            unpriced_header_docs = sum(
+                1 for r in header_rows if r.get("doc_no")
+                and str(r["doc_no"]).strip() not in line_doc_set
+                and r.get("header_return_amount") in (None, "")
+            )
+            header_line_relations[rel_name]["unpriced_header_docs"] = unpriced_header_docs
+            if unpriced_header_docs:
+                report_warnings.append(
+                    f"有 {unpriced_header_docs} 张退单缺明细与金额，本期退货与净销售待核"
+                )
         if dup_header_docs:
             sample_dup = ", ".join(dup_header_docs[:5])
             blocking_errors.append(

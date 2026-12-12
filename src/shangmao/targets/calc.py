@@ -267,29 +267,21 @@ def compute_rebate_pool_and_break_even(
         be_status = "margin_unavailable"
     else:
         surplus = front_surplus_cents or 0
-        # 第 4 步：垫付倒挂超过前台盈余，即使 margin_gap == 0 也必须红灯！
-        if advance_overhang > surplus:
-            be_status = "advance_exceeds_receivable"
-            be_deficit = margin_gap_cents + advance_overhang - surplus
-        # 第 5 步：前台达标且足以兜住全部垫付
-        elif margin_gap_cents == 0:
+        # 兑现率只作用于可兑总额。经销商已经支付的垫付款不随兑现率打折。
+        required = max(0, total_adv + margin_gap_cents - surplus)
+        if required == 0:
             be_status = "front_sufficient"
             be_pct = 0
-        # 第 6 步：无净厂投池可兜
-        elif net_policy_rebate == 0:
-            be_status = "no_rebate"
-            be_deficit = margin_gap_cents + advance_overhang
-        # 第 7 步：全额兑现仍不够补缺口
-        elif margin_gap_cents > net_policy_rebate:
-            be_status = "deficit_even_full"
-            be_deficit = margin_gap_cents - net_policy_rebate
-        # 第 8 步：需要兑现 >= X% 才够本
+        elif required > eligible_gross:
+            if total_adv > eligible_gross + surplus:
+                be_status = "advance_exceeds_receivable"
+            elif eligible_gross == 0:
+                be_status = "no_rebate"
+            else:
+                be_status = "deficit_even_full"
+            be_deficit = required - eligible_gross
         else:
-            be_pct = int(
-                (Decimal(margin_gap_cents) * Decimal(100) / Decimal(net_policy_rebate)).quantize(
-                    Decimal("1"), rounding=ROUND_CEILING
-                )
-            )
+            be_pct = (required * 100 + eligible_gross - 1) // eligible_gross
             be_status = (
                 "rebate_dependent"
                 if window_type == "full_month"

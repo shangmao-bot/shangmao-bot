@@ -798,8 +798,7 @@ _SALES_LINE_QUERY = text(
     "SELECT p.sku, p.base_category, p.channel_scope, p.attr_tags, o.route_name,"
     "       l.trade_qty, l.base_qty, l.trade_unit_price_cents,"
     "       COALESCE(l.is_free_gift, FALSE) AS is_free_gift,"
-    "       l.unit_cost_cents AS line_cost_cents,"
-    "       p.unit_cost_cents AS prod_cost_cents"
+    "       l.unit_cost_cents AS line_cost_cents"
     " FROM std_sales_orders o"
     " JOIN std_sales_order_lines l ON l.order_id = o.order_id AND l.tenant_id = o.tenant_id"
     " LEFT JOIN std_products p ON p.product_id = l.product_id AND p.tenant_id = o.tenant_id"
@@ -837,8 +836,7 @@ _RETURN_LINE_QUERY = text(
     "       ) AS route_name,"
     "       rl.trade_qty, rl.base_qty, rl.trade_unit_price_cents,"
     "       COALESCE(rl.is_free_gift, FALSE) AS is_free_gift,"
-    "       sol.unit_cost_cents AS line_cost_cents,"
-    "       p.unit_cost_cents AS prod_cost_cents"
+    "       sol.unit_cost_cents AS line_cost_cents"
     " FROM std_returns r"
     " JOIN std_return_lines rl ON rl.return_id = r.return_id AND rl.tenant_id = r.tenant_id"
     " LEFT JOIN std_sales_orders so ON so.order_id = rl.source_order_id"
@@ -1142,7 +1140,7 @@ def _load_period_buckets(
                 trade_unit_price_cents=r["trade_unit_price_cents"],
                 is_free_gift=r["is_free_gift"],
                 line_cost_cents=r["line_cost_cents"],
-                prod_cost_cents=r["prod_cost_cents"],
+                prod_cost_cents=None,
             )
             if ev.status == "invalid":
                 invalid_cnt += 1

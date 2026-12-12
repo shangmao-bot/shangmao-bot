@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
+from decimal import Decimal
 from typing import Any, Literal
 
 from pydantic import (
@@ -215,6 +216,22 @@ class AlertActionRequest(BaseModel):
     reclassify_stage: str = Field(default="", max_length=80)
 
 
+class AdvisorSignal(BaseModel):
+    """仅供本地组装。销售变化是相对上期净销的百分比，比率变化是百分点。"""
+
+    code: Literal[
+        "revenue_mom", "revenue_yoy", "gross_margin_rate", "return_rate",
+        "sku_distribution_rate", "store_churn_rate", "ar_overdue_ratio", "store_active_rate"
+    ]
+    delta: Decimal | None = None
+    high_risk: bool = False
+    entity: tuple[Literal["STORE", "SKU", "CAT"], str] | None = None
+    denominator: Literal[
+        "baseline_net_sales", "covered_sales", "gross_sales",
+        "stores", "receivables"
+    ]
+
+
 class AdvisorMetric(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -222,6 +239,7 @@ class AdvisorMetric(BaseModel):
     value: str
     sub: str = ""
     tone: Literal["neutral", "good", "warn", "bad"] = "neutral"
+    signal: AdvisorSignal | None = None
 
 
 class AdvisorDocRef(BaseModel):
@@ -274,6 +292,19 @@ class AdvisorKnowledgeItem(BaseModel):
     conflict_flag: bool = False
 
 
+class AdvisorScope(BaseModel):
+    """上轮查账范围，只用于恢复筛选；门店必须在新一轮重新按权限解析。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    period_start: date
+    period_end: date
+    as_of_date: date
+    category: str | None = Field(default=None, max_length=160)
+    sku: str | None = Field(default=None, max_length=160)
+    store_key: str | None = Field(default=None, max_length=256)
+
+
 class AdvisorChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -284,6 +315,7 @@ class AdvisorChatRequest(BaseModel):
     allow_llm_polish: bool = True
     advisor_channel: Literal["auto", "local", "cloud_standard", "cloud_expert", "byok"] = "auto"
     # v1.7.0 智能分流与防伪造确认凭证（前端仅允许传空/user_confirmed/auto_standard_rule）
+    prev_scope: AdvisorScope | None = None
     prev_intent: str | None = Field(default=None, max_length=40)
     prev_turn_ts: int | None = Field(default=None, ge=0)
     followup_focus: Literal[
@@ -333,6 +365,7 @@ class AdvisorChatResponse(BaseModel):
     role_stance: str = ""
     role_boundaries: list[str] = Field(default_factory=list)
     judgment_context: list[AdvisorKnowledgeItem] = Field(default_factory=list)
+    query_scope: AdvisorScope | None = None
     cloud_job_token: str | None = None
     cloud_poll_after_ms: int | None = None
     cloud_credits_charged: int | None = None

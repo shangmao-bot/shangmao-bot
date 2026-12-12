@@ -78,6 +78,7 @@ def query_products(
         dim_key=filters.dim_key,
         dim_node_code=filters.dim_node,
         product_category=filters.category,
+        product_sku=filters.sku,
     )
     term_base = int(dist_res.summary.get("terminal_base_count", 0))
 

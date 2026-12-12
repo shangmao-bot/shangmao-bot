@@ -41,6 +41,13 @@ def render_template_answer(
     if template_name == "period_net_sales" and rows:
         row = rows[0]
         raw_net = row.get("net_sales_cents")
+        pend_cnt = int(row.get("pending_confirmation_order_count") or 0)
+        pending = ""
+        if pend_cnt:
+            amount = row.get("pending_confirmation_amount_cents")
+            pending = f"；另有待财务确认 {pend_cnt} 单 " + (
+                f"{int(amount) / 100:.2f} 元" if amount is not None else "金额待核"
+            )
         if raw_net is None:
             miss = "、".join(str(d) for d in (row.get("missing_dates") or [])) or "当前期间"
             hdr_cnt = int(row.get("header_only_order_count") or 0)
@@ -53,24 +60,24 @@ def render_template_answer(
                 )
                 parts = [
                     f"期间净销售额：待核（缺商品明细行，退前已确认销售待核；"
-                    f"已录订货单头 {hdr_cnt} 单（{amt_part}）；另缺 {miss} 售后/退货资料"
+                    f"已录订货单头 {hdr_cnt} 单（{amt_part}）"
                 ]
             else:
-                parts = [f"期间净销售额：待核（缺 {miss} 售后/退货资料"]
+                gap = "销售同步范围待核" if row.get("sales_missing") else f"缺 {miss} 售后/退货资料"
+                parts = [f"期间净销售额：待核（{gap}"]
                 if row.get("gross_sales_cents") is not None:
                     gross_y = int(row["gross_sales_cents"]) / 100
                     parts.append(f"；退前已确认销售 {gross_y:.2f} 元")
-            pend_cnt = int(row.get("pending_confirmation_order_count") or 0)
-            if pend_cnt > 0:
-                pend_y = int(row.get("pending_confirmation_amount_cents") or 0) / 100
-                parts.append(f"；另有待财务确认 {pend_cnt} 单 {pend_y:.2f} 元")
+                elif row.get("sales_missing"):
+                    parts.append("；退前已确认销售待核")
+            parts.append(pending)
             amb_cnt = int(row.get("ambiguous_line_count") or 0)
             if amb_cnt > 0:
                 parts.append(f"；另有 {amb_cnt} 条同单同品缺行号/结算号记录整组待核")
             parts.append("）。")
             return "".join(parts) + footnote
         cents = int(raw_net)
-        return f"期间净销售额 {cents / 100:.2f} 元。{footnote}"
+        return f"期间净销售额 {cents / 100:.2f} 元{pending}。{footnote}"
     if template_name == "warehouse_stock":
         if not rows:
             return f"没有可售库存记录。{footnote}"

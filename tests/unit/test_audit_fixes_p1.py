@@ -49,6 +49,19 @@ class TestCase02UnifiedNetSales:
             assert metrics.net_sales_cents(s, t, "2026-11-01", "2026-12-01") == 0
             # 5 日当日口径：-500
             assert metrics.net_sales_cents(s, t, "2026-11-05", "2026-11-06") == -500_00
+            # 退货记录只能证明退货发生。先验证未确认当天零销售时不发布净额。
+            assert not metrics.return_coverage_for_period(
+                s, t, "2026-11-05", "2026-11-06"
+            )["complete"]
+            ev = build_evening_summary(s, t, date(2026, 11, 5), cutoff_at="2026-11-05 21:00")
+            assert ev.net_sales_cents is None
+            s.execute(text(
+                "INSERT INTO sync_batch_coverage"
+                " (tenant_id, batch_id, domain, business_date, status)"
+                " SELECT :t, batch_id, 'sales_lines', '2026-11-05', 'complete'"
+                " FROM std_returns WHERE tenant_id = :t AND doc_no = 'R-102'"
+            ), {"t": t})
+            s.commit()
             # 问答口径（白名单模板）—— 须走 rls 会话（模板内有 current_setting）
         from shangmao.db.engine import make_engine
         from shangmao.db.session import rls_session

@@ -170,6 +170,9 @@ cards:
     trigger_signal_ref: sf_02
     required_capability_bits: []
     candidate_actions:
+      - option_id: opt_check_payment_terms
+        label: 按结算主体核对账期、到期应收与回款凭据，逐笔核销
+        tradeoff: 能区分账期内赊销和真实逾期，需先核对合同与原销售单
       - option_id: opt_match_unallocated
         label: 导出未核销收款单并与原销售单、扣费通知单逐笔勾稽
         tradeoff: 彻底消除挂账黑箱，但涉及跨月扣点或费用抵货时核对工时较高

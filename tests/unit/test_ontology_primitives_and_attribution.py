@@ -405,15 +405,15 @@ def test_primitives_exact_parity_and_dimension_history(seed, as_role, tmp_path: 
         assert [r["node_code"] for r in ns_cur.rows] == ["WEST"]
         assert ns_cur.rows[0]["value"] == 50000
 
-        # 毛利一 + 毛利二（统一口径扣减确认销退，16000；GP2 = 16000 + 3000 - 500 = 18500）
+        # 毛利一 + 毛利二（无原单成本的退货单列，GP2 = 20000 + 3000 - 500）
         gp1_prim = run_primitive(rs, t, "gross_profit_one_cents", period=oct_period)
         m_gp1, m_miss_cnt, m_miss_rev = metrics.gross_profit_one_cents(rs, t, *oct_period)
-        assert gp1_prim.total == m_gp1 == 16000
-        assert gp1_prim.extra_metrics["missing_cost_rows"] == m_miss_cnt == 1
-        assert gp1_prim.extra_metrics["missing_cost_revenue_cents"] == m_miss_rev == 10000
+        assert gp1_prim.total == m_gp1 == 20000
+        assert gp1_prim.extra_metrics["missing_cost_rows"] == m_miss_cnt == 3
+        assert gp1_prim.extra_metrics["missing_cost_revenue_cents"] == m_miss_rev == 0
 
         gp2, offset = gross_profit_two_cents(rs, t, "2026-10", int(gp1_prim.total or 0))
-        assert gp2 == 18500 and offset == 800
+        assert gp2 == 22500 and offset == 800
 
         # 库存金额
         inv_prim = run_primitive(rs, t, "inventory_value_cents")
@@ -618,6 +618,16 @@ def test_product_fact_attribution_rls_and_verifier(seed, as_role) -> None:
         )
         assert tag_fact_products(s, t, f_a, ["TEA-1"]) == 1
         assert tag_fact_products(s, t, f_b, ["TEA-1"]) == 1
+        s.execute(text(
+            "UPDATE kb_customer_matters SET confirmed_at = '2026-10-12T10:00:00+08:00'"
+            " WHERE tenant_id = :t"
+        ), {"t": t})
+        s.execute(text(
+            "INSERT INTO sync_batch_coverage (tenant_id, batch_id, domain, business_date, status)"
+            " SELECT :t, (SELECT MIN(batch_id) FROM sync_batches WHERE tenant_id=:t),"
+            " 'sales_lines', d, 'complete'"
+            " FROM generate_series(date '2026-09-01', date '2026-10-31', '1 day') d"
+        ), {"t": t})
 
     # 3. rep-a 仅可见自己的事实和自己片区净销售；且出网守门剥除手机号
     with as_role(t, "rep-a", "sales") as s:
@@ -634,3 +644,8 @@ def test_product_fact_attribution_rls_and_verifier(seed, as_role) -> None:
         eg = guard.filter(rep_res.to_dict(), EgressContext.LLM)
         assert "13800138000" not in str(eg.payload)
         assert "138****" in str(eg.payload)
+
+        for kwargs in ({"category": "其他"}, {"as_of_date": "2026-10-11"}):
+            assert not fact_attribution(
+                s, t, ("2026-10-01", "2026-11-01"), ("2026-09-01", "2026-10-01"), **kwargs
+            ).verified_facts

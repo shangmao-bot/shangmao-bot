@@ -251,8 +251,8 @@ def _is_gift_flag(val: Any) -> bool:
 
 
 def _compute_mapped_control_yuan(rows: list[dict[str, Any]]) -> str | None:
-    """三态逐行按分 ROUND_HALF_UP 计算通用映射表的控制金额；任一行缺值/畸形返回 None。"""
-    total_cents = 0
+    """按约定的行结算或合计结算粒度取整，缺价返回 None。"""
+    total_cents = Decimal(0)
     for row in rows:
         if _is_gift_flag(row.get("is_free_gift")):
             continue
@@ -269,12 +269,71 @@ def _compute_mapped_control_yuan(rows: list[dict[str, Any]]) -> str | None:
             unit_cents = parse_cents(raw_price, "trade_unit_price")
         except (ImportRejected, ValueError, ArithmeticError):
             return None
-        line_cents = int(
-            (qty * Decimal(unit_cents)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
-        )
+        line_cents = qty * unit_cents
+        if row.get("settlement_grain") != "aggregate":
+            line_cents = line_cents.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
         total_cents += line_cents
     yuan = (Decimal(total_cents) / Decimal(100)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     return f"{yuan:.2f}"
+
+
+def _verify_mapped_amounts(
+    session: Session,
+    tenant_id: str,
+    batch_id: int,
+    receipt: dict[str, Any],
+    *,
+    pending: dict[str, int],
+    skipped: dict[str, int],
+) -> None:
+    """用本批已入账的标准行独立复核控制额，解挂和重放时同样重算。"""
+    totals = receipt.get("source_totals") or {}
+    if not totals.get("settlement_grain") or totals.get("official_control_total") is None:
+        return
+    # 挂起和跨批复用的交易行未计入当前 batch_id，不能拿部分金额与全量控制数比较。
+    tracked = ("sales_orders", "sales_order_lines", "returns", "return_lines")
+    has_pending = any(pending.get(k) for k in tracked)
+    if has_pending or any(skipped.get(k) for k in tracked):
+        totals["report_control_check"] = {
+            "status": "pending_quarantine" if has_pending else "skipped_existing",
+            "matched": None,
+            "comparisons": [],
+        }
+        totals["verified_metrics"] = dict.fromkeys(("sales", "returns", "net"), False)
+        return
+    sales, returns = session.execute(
+        text("""
+            SELECT
+              COALESCE((
+                SELECT SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
+                           * l.trade_qty * l.trade_unit_price_cents)
+                FROM std_sales_orders o JOIN std_sales_order_lines l USING (order_id)
+                WHERE o.tenant_id = :t AND o.batch_id = :b AND NOT l.is_free_gift
+                  AND o.order_status IN ('confirmed', 'header_only')
+              ), 0),
+              COALESCE((
+                SELECT SUM((CASE WHEN r.is_reversal THEN -1 ELSE 1 END)
+                           * CASE WHEN l.line_id IS NULL THEN r.header_return_amount_cents
+                                  WHEN l.is_free_gift THEN 0
+                                  ELSE l.trade_qty * l.trade_unit_price_cents END)
+                FROM std_returns r LEFT JOIN std_return_lines l USING (return_id)
+                WHERE r.tenant_id = :t AND r.batch_id = :b AND r.return_status = 'confirmed'
+              ), 0)
+        """),
+        {"t": tenant_id, "b": batch_id},
+    ).one()
+    priced = totals.get("control_return_amount_yuan") is not None
+    check = evaluate_official_control_total(
+        totals["official_control_total"],
+        computed_sales_yuan=str(sales / 100),
+        computed_return_yuan=str(returns / 100) if priced else None,
+        computed_net_yuan=str((sales - returns) / 100) if priced else None,
+    )
+    totals["report_control_check"] = check
+    verified = {c["metric"] for c in check["comparisons"] if c["matched"]}
+    totals["verified_metrics"] = {
+        metric: metric in verified for metric in ("sales", "returns", "net")
+    }
 
 
 def refresh_batch_reconciliation_receipt(
@@ -306,6 +365,9 @@ def refresh_batch_reconciliation_receipt(
     db_rows = measure_batch_db_rows(session, tenant_id, batch_id, tables=tracked_tables)
     pending_by_table, _ = measure_batch_pending_quarantine(session, tenant_id, batch_id)
     skipped_existing = dict(prev_db.get("skipped_existing_rows_per_table") or {})
+    _verify_mapped_amounts(
+        session, tenant_id, batch_id, receipt, pending=pending_by_table, skipped=skipped_existing
+    )
     receipt["db_reconciliation"] = build_db_reconciliation(
         batch_id=batch_id,
         skipped_as_duplicate=False,
@@ -404,6 +466,10 @@ def _finalize_import(
             prev_db = prev_receipt.get("db_reconciliation") or {}
             if isinstance(prev_db, dict):
                 skipped_existing = dict(prev_db.get("skipped_existing_rows_per_table") or {})
+    _verify_mapped_amounts(
+        session, pkg.tenant_id, summary.batch_id, report.reconciliation_receipt,
+        pending=active_q_per_table, skipped=skipped_existing,
+    )
     report.reconciliation_receipt["db_reconciliation"] = build_db_reconciliation(
         batch_id=summary.batch_id,
         skipped_as_duplicate=summary.skipped_as_duplicate,
@@ -550,6 +616,7 @@ def run_file_import_connector(
                         selected_tables or [],
                         source_system=source_system or manifest.system_code,
                         defer_catalog_check=quarantine_unresolved,
+                        settlement_grain=source_meta.get("settlement_grain", "line"),
                     )
                     source_diagnostics.extend(
                         {
@@ -565,20 +632,22 @@ def run_file_import_connector(
                         so_rows = pkg.tables["sales_order_lines"]
                         if so_rows or not pkg.tables.get("sales_orders"):
                             computed_sales_yuan = _compute_mapped_control_yuan(so_rows)
-                    if "return_lines" in pkg.tables:
-                        ret_rows = pkg.tables["return_lines"]
-                        if ret_rows or not pkg.tables.get("returns"):
-                            computed_return_yuan = _compute_mapped_control_yuan(ret_rows)
-                    elif pkg.tables.get("returns"):
-                        source_diagnostics.append(
-                            {
-                                "source": "returns",
-                                "status": "partial_grain",
-                                "detail": (
-                                    "存在退单单头但缺失退货明细行，"
-                                    "退货控制额保持待核（不按 0.00 计）"
-                                ),
-                            }
+                    ret_headers = pkg.tables.get("returns", [])
+                    ret_rows = pkg.tables.get("return_lines", [])
+                    pending = [r for r in ret_headers if r.get("return_status") == "pending"]
+                    if pending:
+                        source_diagnostics.append({
+                            "source": "returns", "status": "partial_grain",
+                            "detail": f"{len(pending)} 张退单无明细且无金额，退货及净销售待核",
+                        })
+                    elif "returns" in pkg.tables:
+                        with_lines = {row["doc_no"] for row in ret_rows}
+                        header_only = [
+                            {"trade_qty": "1", "trade_unit_price": ret["header_return_amount"]}
+                            for ret in ret_headers if ret["doc_no"] not in with_lines
+                        ]
+                        computed_return_yuan = _compute_mapped_control_yuan(
+                            [*ret_rows, *header_only]
                         )
                     official_ctrl = source_meta.get("official_control_total")
                     ctrl_check = evaluate_official_control_total(
@@ -589,6 +658,8 @@ def run_file_import_connector(
                     if ctrl_check["status"] == "mismatch":
                         mapped_integrity = "control_total_mismatch"
                         pre_errors.append(str(ctrl_check["note"]))
+                    elif pending:
+                        mapped_integrity = "incomplete_coverage"
                     elif ctrl_check["status"] == "matched":
                         mapped_integrity = "verified"
                     else:
@@ -633,11 +704,16 @@ def run_file_import_connector(
                             "control_return_amount_yuan": computed_return_yuan,
                             "official_control_total": official_ctrl,
                             "official_control_check": ctrl_check,
+                            "settlement_grain": source_meta.get("settlement_grain", "line"),
+                            "reconciliation_scope": (
+                                "sales_only" if "returns" not in pkg.tables else "sales_and_returns"
+                            ),
                             "integrity_status": mapped_integrity,
                             "integrity_note": str(ctrl_check["note"]),
                         },
                         ingestion_breakdown={
                             "skipped_subtotals": sum(int(v) for v in skipped.values()),
+                            "pending_return_headers": len(pending),
                         },
                         coverage_and_gaps={
                             "missing_pages": [],

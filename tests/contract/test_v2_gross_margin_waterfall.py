@@ -264,6 +264,7 @@ class TestWaterfallDBRLSReversalsAndEgress:
                 bid,
                 cid,
                 p_a,
+                line_cost_cents=600,
                 doc_no="SO-B-A",
                 biz_date="2026-10-10",
                 qty=10,
@@ -276,6 +277,7 @@ class TestWaterfallDBRLSReversalsAndEgress:
                 bid,
                 cid,
                 p_b,
+                line_cost_cents=900,
                 doc_no="SO-B-B",
                 biz_date="2026-10-12",
                 qty=10,
@@ -289,6 +291,7 @@ class TestWaterfallDBRLSReversalsAndEgress:
                 bid,
                 cid,
                 p_a,
+                line_cost_cents=600,
                 doc_no="SO-B-CAN",
                 biz_date="2026-10-15",
                 qty=5,
@@ -301,6 +304,7 @@ class TestWaterfallDBRLSReversalsAndEgress:
                 bid,
                 cid,
                 p_a,
+                line_cost_cents=600,
                 doc_no="SO-B-REV",
                 biz_date="2026-10-18",
                 qty=5,
@@ -316,6 +320,7 @@ class TestWaterfallDBRLSReversalsAndEgress:
                 bid,
                 cid,
                 p_a,
+                line_cost_cents=600,
                 doc_no="SO-B-PEND",
                 biz_date="2026-10-20",
                 qty=50,
@@ -330,6 +335,7 @@ class TestWaterfallDBRLSReversalsAndEgress:
                 bid,
                 cid,
                 p_a,
+                line_cost_cents=600,
                 doc_no="SO-C-A",
                 biz_date="2026-11-10",
                 qty=22,
@@ -342,6 +348,7 @@ class TestWaterfallDBRLSReversalsAndEgress:
                 bid,
                 cid,
                 p_b,
+                line_cost_cents=900,
                 doc_no="SO-C-B",
                 biz_date="2026-11-12",
                 qty=10,
@@ -362,8 +369,9 @@ class TestWaterfallDBRLSReversalsAndEgress:
                 text(
                     "INSERT INTO std_return_lines"
                     " (tenant_id, return_id, product_id, trade_unit, trade_qty,"
-                    "  trade_unit_price_cents, base_unit, base_qty, source_order_id)"
-                    " VALUES (:t, :rid, :pid, '箱', 2, 1000, '箱', 2, :soid)"
+                    " trade_unit_price_cents, base_unit, base_qty, source_order_id, source_line_id)"
+                    " VALUES (:t, :rid, :pid, '箱', 2, 1000, '箱', 2, :soid,"
+                    " (SELECT line_id FROM std_sales_order_lines WHERE order_id=:soid))"
                 ),
                 {"t": t, "rid": int(ret_id), "pid": p_a, "soid": so_ca},
             )
@@ -427,6 +435,7 @@ class TestWaterfallDBRLSReversalsAndEgress:
                 bid,
                 cid,
                 p_a,
+                line_cost_cents=600,
                 doc_no="SO-UNLINKED-REV",
                 biz_date="2026-11-19",
                 qty=2,
@@ -461,12 +470,13 @@ class TestWaterfallDBRLSReversalsAndEgress:
         with seed.session() as admin_s:
             bid, cid, p_a, _p_b, _p_miss = _seed_waterfall_world(admin_s, t, "r2")
             _seed_complete_coverage_range(admin_s, t, bid, "2026-10-01", "2026-11-30")
-            _insert_order_line(
+            base_oid = _insert_order_line(
                 admin_s,
                 t,
                 bid,
                 cid,
                 p_a,
+                line_cost_cents=600,
                 doc_no="SO-R2-BASE",
                 biz_date="2026-10-10",
                 qty=10,
@@ -479,6 +489,7 @@ class TestWaterfallDBRLSReversalsAndEgress:
                 bid,
                 cid,
                 p_a,
+                line_cost_cents=600,
                 doc_no="SO-R2-CURR",
                 biz_date="2026-11-10",
                 qty=12,
@@ -499,10 +510,11 @@ class TestWaterfallDBRLSReversalsAndEgress:
             admin_s.execute(
                 text(
                     "INSERT INTO std_return_lines (tenant_id, return_id, product_id,"
-                    " trade_qty, trade_unit, base_qty, base_unit, trade_unit_price_cents)"
-                    " VALUES (:t, :rid, :p, 1, '箱', 1, '箱', 1000)"
+                    " trade_qty, trade_unit, base_qty, base_unit, trade_unit_price_cents,"
+                    " source_line_id) VALUES (:t, :rid, :p, 1, '箱', 1, '箱', 1000,"
+                    " (SELECT line_id FROM std_sales_order_lines WHERE order_id=:oid))"
                 ),
-                {"t": t, "rid": ret_orig_id, "p": p_a},
+                {"t": t, "rid": ret_orig_id, "p": p_a, "oid": base_oid},
             )
             ret_rev_id = admin_s.execute(
                 text(
@@ -517,10 +529,11 @@ class TestWaterfallDBRLSReversalsAndEgress:
             admin_s.execute(
                 text(
                     "INSERT INTO std_return_lines (tenant_id, return_id, product_id,"
-                    " trade_qty, trade_unit, base_qty, base_unit, trade_unit_price_cents)"
-                    " VALUES (:t, :rid, :p, 1, '箱', 1, '箱', 1000)"
+                    " trade_qty, trade_unit, base_qty, base_unit, trade_unit_price_cents,"
+                    " source_line_id) VALUES (:t, :rid, :p, 1, '箱', 1, '箱', 1000,"
+                    " (SELECT line_id FROM std_sales_order_lines WHERE order_id=:oid))"
                 ),
-                {"t": t, "rid": ret_rev_id, "p": p_a},
+                {"t": t, "rid": ret_rev_id, "p": p_a, "oid": base_oid},
             )
             admin_s.commit()
 
@@ -570,11 +583,13 @@ class TestWaterfallDBRLSReversalsAndEgress:
         with seed.session() as admin_s:
             bid, cid, p_a, _p_b, p_missing = _seed_waterfall_world(admin_s, t, "cov")
             _insert_order_line(
-                admin_s, t, bid, cid, p_a, doc_no="SO-NC-B", biz_date="2026-10-10",
+                admin_s, t, bid, cid, p_a, line_cost_cents=600,
+                doc_no="SO-NC-B", biz_date="2026-10-10",
                 qty=10, price_cents=1000, seed_coverage=False,
             )
             _insert_order_line(
-                admin_s, t, bid, cid, p_a, doc_no="SO-NC-C", biz_date="2026-11-10",
+                admin_s, t, bid, cid, p_a, line_cost_cents=600,
+                doc_no="SO-NC-C", biz_date="2026-11-10",
                 qty=10, price_cents=1000, seed_coverage=False,
             )
             admin_s.commit()

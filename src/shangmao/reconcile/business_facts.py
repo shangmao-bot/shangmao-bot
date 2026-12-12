@@ -24,7 +24,7 @@ def ordered_base_qty(
         )
         FROM std_sales_order_lines l JOIN std_sales_orders o USING(order_id)
         JOIN std_products p USING(product_id)
-        WHERE o.order_status <> 'pending_confirmation'
+        WHERE o.order_status IN ('confirmed', 'header_only')
           AND (:sku = '' OR p.sku = :sku){where_period}
     """),
         params,
@@ -93,7 +93,7 @@ def delivery_coverage_summary(
         JOIN std_sales_orders o ON o.order_id = l.order_id
         JOIN std_products p ON p.product_id = l.product_id
         WHERE NOT o.is_reversal
-          AND o.order_status <> 'pending_confirmation'
+          AND o.order_status IN ('confirmed', 'header_only')
           AND (:sku = '' OR p.sku = :sku)
           {where_o_period}
         ORDER BY o.business_date, o.doc_no, l.line_id

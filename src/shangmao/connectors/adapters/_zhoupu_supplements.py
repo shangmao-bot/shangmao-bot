@@ -15,10 +15,12 @@ from shangmao.connectors.adapters import (
 )
 from shangmao.connectors.adapters._common import (
     _REP_SPLIT_RE,
+    _extract_date_from_filename,
     _extract_doc_date,
     _file_entry_meta,
     _fmt_qty,
     _fmt_yuan,
+    _normalize_po_status,
     _parse_qty_with_unit,
 )
 from shangmao.connectors.adapters._zhoupu_parsers import (
@@ -92,7 +94,7 @@ def load_zhoupu_supplemental_tables(
     expiry_by_wh_name: dict[tuple[str, str], str] = {}
     expiry_rows_loaded = 0
     expiry_enriched_snapshots = 0
-    standalone_expiry_rows: list[dict[str, Any]] = []
+    expiry_groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for exf in expiry_tab_files:
         ex_date_fb = datetime.fromtimestamp(exf.stat().st_mtime, tz=timezone.utc).date().isoformat()
         ex_res = load_tabular_with_meta(
@@ -113,7 +115,11 @@ def load_zhoupu_supplemental_tables(
         _record_empty_tail_notice(
             ex_res, role="临期库存明细", warnings=warnings, diagnostics=diagnostics
         )
-        ex_snap_date = _extract_preamble_end_date(ex_res.preamble_rows) or ex_date_fb
+        ex_snap_date = (
+            _extract_preamble_end_date(ex_res.preamble_rows)
+            or _extract_date_from_filename(exf)
+            or ex_date_fb
+        )
         for erec in ex_res.records:
             e_name = str(_pick_zp_opt(erec, ("商品名称", "商品")) or "").strip()
             e_wh = str(_pick_zp_opt(erec, ("仓库", "仓库名称")) or "").strip()
@@ -136,7 +142,17 @@ def load_zhoupu_supplemental_tables(
             prev_wn = expiry_by_wh_name.get((e_wh, e_name))
             if prev_wn is None or e_exp < prev_wn:
                 expiry_by_wh_name[(e_wh, e_name)] = e_exp
-            standalone_expiry_rows.append(
+            quantity, unit = _parse_qty_with_unit(_pick_zp_opt(erec, ("预警库存数量", "库存数量")))
+            if quantity is None or quantity <= 0:
+                continue
+            conv = product_conv_map.get(e_sku) or product_conv_map.get(e_name) or {}
+            if unit == conv.get("big_unit") and unit != conv.get("small_unit"):
+                if not conv.get("big_factor"):
+                    continue
+                quantity *= conv["big_factor"]
+            elif conv.get("small_unit") and unit not in ("个", conv["small_unit"]):
+                continue
+            expiry_groups.setdefault((ex_snap_date, e_wh, e_sku), []).append(
                 {
                     "snapshot_date": ex_snap_date,
                     "warehouse_name": e_wh,
@@ -144,50 +160,55 @@ def load_zhoupu_supplemental_tables(
                     "name": e_name,
                     "category": str(_pick_zp_opt(erec, ("类别",)) or "日配饮品"),
                     "expiry_date": e_exp,
-                    "raw_qty": _pick_zp_opt(erec, ("预警库存数量", "库存数量")),
+                    "on_hand": _fmt_qty(quantity),
                 }
             )
     if expiry_rows_loaded > 0:
-        if inventory_snapshots:
-            for snap_item in inventory_snapshots:
-                s_wh = str(snap_item["warehouse_name"])
-                s_sku = str(snap_item["sku"])
-                s_pname = str(products.get(s_sku, {}).get("name") or "")
-                matched_exp = expiry_by_wh_sku.get((s_wh, s_sku)) or (
-                    expiry_by_wh_name.get((s_wh, s_pname)) if s_pname else None
-                )
-                if matched_exp:
-                    snap_item["expiry_date"] = matched_exp
-                    expiry_enriched_snapshots += 1
-        else:
-            seen_exp_keys: set[tuple[str, str, str]] = set()
-            for er in standalone_expiry_rows:
-                ek = (er["snapshot_date"], er["warehouse_name"], er["sku"])
-                if ek in seen_exp_keys:
-                    continue
-                q_dec, _ = _parse_qty_with_unit(er["raw_qty"])
-                if q_dec is None:
-                    continue
-                seen_exp_keys.add(ek)
-                warehouses.setdefault(
-                    er["warehouse_name"], make_warehouse_record(er["warehouse_name"])
-                )
+        if not inventory_snapshots:
+            for (sd, warehouse, sku_code), entries in expiry_groups.items():
+                first = entries[0]
+                warehouses.setdefault(warehouse, make_warehouse_record(warehouse))
                 products.setdefault(
-                    er["sku"],
-                    {"sku": er["sku"], "name": er["name"], "base_category": er["category"]},
+                    sku_code,
+                    {"sku": sku_code, "name": first["name"], "base_category": first["category"]},
                 )
-                inventory_snapshots.append(
-                    {
-                        "snapshot_date": er["snapshot_date"],
-                        "warehouse_name": er["warehouse_name"],
-                        "sku": er["sku"],
-                        "on_hand": _fmt_qty(q_dec),
-                        "allocated": "0",
-                        "available": _fmt_qty(q_dec),
-                        "expiry_date": er["expiry_date"],
-                    }
-                )
-                expiry_enriched_snapshots += 1
+                inventory_snapshots.append({
+                    "snapshot_date": sd,
+                    "warehouse_name": warehouse,
+                    "sku": sku_code,
+                    "on_hand": _fmt_qty(sum(Decimal(er["on_hand"]) for er in entries)),
+                })
+        for snap_item in inventory_snapshots:
+            s_wh = str(snap_item["warehouse_name"])
+            s_sku = str(snap_item["sku"])
+            s_pname = str(products.get(s_sku, {}).get("name") or "")
+            matched_exp = expiry_by_wh_sku.get((s_wh, s_sku)) or (
+                expiry_by_wh_name.get((s_wh, s_pname)) if s_pname else None
+            )
+            if not matched_exp:
+                continue
+            snap_item["expiry_date"] = matched_exp
+            expiry_enriched_snapshots += 1
+            # 跨日最早效期仅作预警，只有同日、同仓、同品的实物数量可用于清库。
+            entries = expiry_groups.get((str(snap_item["snapshot_date"]), s_wh, s_sku), [])
+            stock_qty = Decimal(snap_item["on_hand"])
+            lot_qty = sum((Decimal(er["on_hand"]) for er in entries), Decimal(0))
+            if lot_qty > stock_qty:
+                warnings.append(f"{s_wh}/{s_sku} 批次合计超过结存，临期数量待核")
+                entries, lot_qty = [], Decimal(0)
+            acc = stock_cost_acc.get(s_sku)
+            unit_cents = (
+                int((acc[0] * 100 / acc[1]).quantize(Decimal(1), rounding=ROUND_HALF_UP))
+                if acc and acc[1] > 0 else None
+            )
+            lots = [
+                {"expiry_date": er["expiry_date"], "on_hand": er["on_hand"],
+                 "unit_cost_cents": unit_cents}
+                for er in entries
+            ]
+            if stock_qty > lot_qty:
+                lots.append({"expiry_date": None, "on_hand": _fmt_qty(stock_qty - lot_qty)})
+            snap_item["expiry_lots"] = lots
         diagnostics.append(
             {
                 "source": "临期库存明细",
@@ -222,7 +243,11 @@ def load_zhoupu_supplemental_tables(
         _record_empty_tail_notice(
             ar_res, role="应收款汇总表", warnings=warnings, diagnostics=diagnostics
         )
-        ar_snap_date = _extract_preamble_end_date(ar_res.preamble_rows) or ar_date_fb
+        ar_snap_date = (
+            _extract_preamble_end_date(ar_res.preamble_rows)
+            or _extract_date_from_filename(arf)
+            or ar_date_fb
+        )
         for arec in ar_res.records:
             c_name = str(_pick_zp_opt(arec, ("结算单位", "客户名称", "客户")) or "").strip()
             bal_raw = _pick_zp_opt(arec, ("期末余额", "应收余额", "当前应收"))
@@ -266,6 +291,7 @@ def load_zhoupu_supplemental_tables(
     po_unit_cost_fallback: dict[str, Decimal] = {}
     po_line_seq_by_doc: dict[str, int] = {}
     po_total_yuan = Decimal(0)
+    unconfirmed_states: set[str] = set()
     for pof in po_tab_files:
         po_res = load_tabular_with_meta(
             pof, expected_header_sets=_PO_HEADER_SETS, file_role="舟谱采购订货明细"
@@ -293,12 +319,21 @@ def load_zhoupu_supplemental_tables(
             if not po_doc or not po_prod or not po_supp or len(po_dt_raw) < 10:
                 continue
             po_status_raw = str(_pick_zp_opt(porec, ("订单状态", "状态")) or "").strip()
-            if any(tok in po_status_raw for tok in ("取消", "作废", "驳回")):
-                continue
             po_bdate = po_dt_raw[:10].replace("/", "-")
             try:
                 po_bdate = date.fromisoformat(po_bdate).isoformat()
             except ValueError:
+                continue
+            state = _normalize_po_status(po_status_raw)
+            if not po_status_raw:
+                received, _ = _parse_qty_with_unit(_pick_zp_opt(porec, ("采购入库数量",)))
+                if received and received > 0:
+                    state = "confirmed"
+            if state != "confirmed":
+                extra_raw_docs.append((f"purchase_{state}", {
+                    "doc_no": po_doc, "business_date": po_bdate, "source_status": po_status_raw,
+                }))
+                unconfirmed_states.add(po_status_raw or "空白")
                 continue
             po_posted = (
                 f"{po_dt_raw.replace('/', '-')}+08:00"
@@ -386,6 +421,8 @@ def load_zhoupu_supplemental_tables(
             )
             if not cp_bad and cp_dec is not None and cp_dec > Decimal(0):
                 po_unit_cost_fallback.setdefault(po_sku, cp_dec)
+    if unconfirmed_states:
+        warnings.append(f"未计入已确认采购的原状态：{'、'.join(sorted(unconfirmed_states))}")
     if purchase_orders:
         diagnostics.append(
             {

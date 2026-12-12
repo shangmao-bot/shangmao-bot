@@ -20,7 +20,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from shangmao.api import ai_advisor, cloud_advisor
 from shangmao.api.cockpit_auth import ViewerContext
-from shangmao.api.cockpit_schemas import AdvisorChatResponse, AdvisorMetric
+from shangmao.api.cockpit_schemas import AdvisorChatResponse, AdvisorMetric, AdvisorSignal
 from shangmao.updater.trust import (
     SignatureVerificationError,
     canonical_json_bytes,
@@ -54,8 +54,14 @@ def _make_draft(intent: str = "overview") -> AdvisorChatResponse:
         role_label="老板全局",
         reply="本期核心销售额同比下滑 12.5%，重点门店开单下滑明显。",
         metrics=[
-            AdvisorMetric(label="销售额同比", value="¥128.40万", sub="同比 -12.5%"),
-            AdvisorMetric(label="活跃门店", value="86家", sub="某连锁超市A店"),
+            AdvisorMetric(
+                label="销售额同比", value="¥128.40万", sub="同比 -12.5%",
+                signal=AdvisorSignal(
+                    code="revenue_yoy", denominator="baseline_net_sales", delta=-12.5,
+                    entity=("STORE", "某连锁超市A店"),
+                ),
+            ),
+            AdvisorMetric(label="活跃门店占比", value="86%", sub="可见范围"),
         ],
         bullets=["建议重点核查核心网点动销变化。"],
     )

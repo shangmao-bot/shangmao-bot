@@ -113,6 +113,38 @@ def customer_dim_join_sql(
     )
 
 
+def ambiguous_sales_line_count(
+    session: Session, tenant: str, start: str, end: str, *,
+    customer_roles: list[str] | None = None, sku: str | None = None,
+    category: str | None = None, dim_key: str | None = None, node: str | None = None,
+    as_of: str | None = None,
+) -> int:
+    """只统计本次范围内、当前单据对应批次仍待核的舟谱原行。"""
+    dim_join = customer_dim_join_sql(
+        "CAST(:as_of AS date)" if as_of else "o.business_date",
+        "COALESCE(o.delivery_store_id, o.billing_customer_id)",
+        join_kind="JOIN", node_code_param=":node",
+    ) if node and dim_key else ""
+    return int(session.scalar(text(f"""
+        SELECT COUNT(DISTINCT r.id)
+        FROM raw_documents r
+        JOIN std_sales_orders o ON o.tenant_id = r.tenant_id AND o.batch_id = r.batch_id
+            AND o.doc_no = r.payload->>'doc_no'
+        JOIN std_customers bill ON bill.customer_id = o.billing_customer_id
+        LEFT JOIN std_products p ON p.tenant_id = :t AND p.sku = r.payload->>'sku'
+        {dim_join}
+        WHERE r.tenant_id = :t AND r.doc_type = 'zhoupu_ambiguous_sales_line'
+          AND o.order_status = 'pending_confirmation'
+          AND o.business_date >= CAST(:ps AS date) AND o.business_date < CAST(:pe AS date)
+          AND (CAST(:roles AS text[]) IS NULL OR bill.customer_role = ANY(CAST(:roles AS text[])))
+          AND (CAST(:sku AS text) IS NULL OR r.payload->>'sku' = :sku)
+          AND (CAST(:category AS text) IS NULL OR p.base_category = :category)
+    """), {
+        "t": tenant, "ps": start, "pe": end, "roles": customer_roles,
+        "sku": sku, "category": category, "dk": dim_key, "node": node, "as_of": as_of,
+    }) or 0)
+
+
 def _dim_join_sql(
     target_type: str, date_expr: str, cust_id_expr: str, prod_alias: str = "p"
 ) -> str:
@@ -138,6 +170,7 @@ def run_primitive(
     group_by_dim: str | None = None,
     filter_dim_node: str | None = None,
     entity_filter: str | None = None,
+    product_category: str | None = None,
     dimension_as_of: Literal["event_date", "current"] = "event_date",
     as_of_date: str | None = None,
 ) -> PrimitiveResult:
@@ -175,6 +208,8 @@ def run_primitive(
             )
         else:
             where_all = where_sku
+        if product_category:
+            where_all += " AND p.base_category = :category"
         group_clause = (
             f"GROUP BY {sel_node}, {sel_name} ORDER BY node_code" if group_by_dim else ""
         )
@@ -191,7 +226,7 @@ def run_primitive(
                         FROM std_sales_orders o
                         JOIN std_sales_order_lines l ON l.order_id = o.order_id
                         WHERE o.tenant_id = :t AND NOT l.is_free_gift
-                          AND o.order_status <> 'pending_confirmation'
+                          AND o.order_status IN ('confirmed', 'header_only')
                           AND (CAST(:ps AS date) IS NULL OR o.business_date >= CAST(:ps AS date))
                           AND (CAST(:pe AS date) IS NULL OR o.business_date < CAST(:pe AS date))
                         UNION ALL
@@ -240,6 +275,7 @@ def run_primitive(
                     "dk": group_by_dim,
                     "ncode": filter_dim_node if group_by_dim else None,
                     "sku": entity_filter,
+                    "category": product_category,
                     "ref_day": ref_day,
                 },
             )
@@ -274,7 +310,7 @@ def run_primitive(
             ret_cov = return_coverage_for_period(session, tenant_id, ps, pe)
             extra["return_coverage"] = ret_cov
             has_unalloc_hdr_ret = bool(
-                (dim_target == "product" or entity_filter)
+                (dim_target == "product" or entity_filter or product_category)
                 and session.scalar(
                     text(
                         "SELECT 1 FROM std_returns r"
@@ -320,25 +356,20 @@ def run_primitive(
                         SELECT COALESCE(o.delivery_store_id, o.billing_customer_id) AS store_id,
                                o.business_date AS bdate,
                                l.product_id,
-                               CASE WHEN COALESCE(NULLIF(l.unit_cost_cents, 0),
-                                                  NULLIF(mp.unit_cost_cents, 0)) > 0
+                               CASE WHEN NULLIF(l.unit_cost_cents, 0) > 0
                                     THEN (CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
                                          * ((CASE WHEN COALESCE(l.is_free_gift, FALSE) THEN 0
                                                   ELSE l.trade_qty * l.trade_unit_price_cents END)
-                                            - l.base_qty * COALESCE(NULLIF(l.unit_cost_cents, 0),
-                                                                    NULLIF(mp.unit_cost_cents, 0)))
+                                            - l.base_qty * NULLIF(l.unit_cost_cents, 0))
                                     ELSE 0 END AS gp1,
-                               CASE WHEN COALESCE(NULLIF(l.unit_cost_cents, 0),
-                                                  NULLIF(mp.unit_cost_cents, 0)) > 0
+                               CASE WHEN NULLIF(l.unit_cost_cents, 0) > 0
                                     THEN (CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
                                          * (CASE WHEN COALESCE(l.is_free_gift, FALSE) THEN 0
                                                  ELSE l.trade_qty * l.trade_unit_price_cents END)
                                     ELSE 0 END AS cov_rev,
-                               CASE WHEN COALESCE(NULLIF(l.unit_cost_cents, 0),
-                                                  NULLIF(mp.unit_cost_cents, 0)) > 0
+                               CASE WHEN NULLIF(l.unit_cost_cents, 0) > 0
                                     THEN 0 ELSE 1 END AS miss_cnt,
-                               CASE WHEN COALESCE(NULLIF(l.unit_cost_cents, 0),
-                                                  NULLIF(mp.unit_cost_cents, 0)) > 0
+                               CASE WHEN NULLIF(l.unit_cost_cents, 0) > 0
                                     THEN 0
                                     ELSE (CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
                                          * (CASE WHEN COALESCE(l.is_free_gift, FALSE) THEN 0
@@ -346,35 +377,29 @@ def run_primitive(
                                     END AS miss_rev
                         FROM std_sales_orders o
                         JOIN std_sales_order_lines l ON l.order_id = o.order_id
-                        LEFT JOIN std_products mp
-                          ON mp.product_id = l.product_id AND mp.tenant_id = o.tenant_id
                         WHERE o.tenant_id = :t
-                          AND o.order_status <> 'pending_confirmation'
+                          AND o.order_status IN ('confirmed', 'header_only')
                           AND (CAST(:ps AS date) IS NULL OR o.business_date >= CAST(:ps AS date))
                           AND (CAST(:pe AS date) IS NULL OR o.business_date < CAST(:pe AS date))
                         UNION ALL
                         SELECT r.customer_id AS store_id,
                                r.business_date AS bdate,
                                rl.product_id,
-                               CASE WHEN COALESCE(NULLIF(sol.unit_cost_cents, 0),
-                                                  NULLIF(mp.unit_cost_cents, 0)) > 0
+                               CASE WHEN NULLIF(sol.unit_cost_cents, 0) > 0
                                     THEN (CASE WHEN r.is_reversal THEN 1 ELSE -1 END)
                                          * ((CASE WHEN COALESCE(rl.is_free_gift, FALSE) THEN 0
                                                   ELSE rl.trade_qty * rl.trade_unit_price_cents END)
-                                            - rl.base_qty * COALESCE(NULLIF(sol.unit_cost_cents, 0),
-                                                                     NULLIF(mp.unit_cost_cents, 0)))
+                                            - rl.base_qty * NULLIF(sol.unit_cost_cents, 0))
                                     ELSE 0 END AS gp1,
-                               CASE WHEN COALESCE(NULLIF(sol.unit_cost_cents, 0),
-                                                  NULLIF(mp.unit_cost_cents, 0)) > 0
+                               CASE WHEN NULLIF(sol.unit_cost_cents, 0) > 0
                                     THEN (CASE WHEN r.is_reversal THEN 1 ELSE -1 END)
                                          * (CASE WHEN COALESCE(rl.is_free_gift, FALSE) THEN 0
                                                  ELSE rl.trade_qty * rl.trade_unit_price_cents END)
                                     ELSE 0 END AS cov_rev,
-                               CASE WHEN COALESCE(NULLIF(sol.unit_cost_cents, 0),
-                                                  NULLIF(mp.unit_cost_cents, 0)) > 0
+                               CASE WHEN (rl.base_qty = 0 AND rl.trade_qty = 0)
+                                          OR sol.unit_cost_cents > 0
                                     THEN 0 ELSE 1 END AS miss_cnt,
-                               CASE WHEN COALESCE(NULLIF(sol.unit_cost_cents, 0),
-                                                  NULLIF(mp.unit_cost_cents, 0)) > 0
+                               CASE WHEN NULLIF(sol.unit_cost_cents, 0) > 0
                                     THEN 0
                                     ELSE (CASE WHEN r.is_reversal THEN 1 ELSE -1 END)
                                          * (CASE WHEN COALESCE(rl.is_free_gift, FALSE) THEN 0
@@ -384,8 +409,6 @@ def run_primitive(
                         JOIN std_return_lines rl ON rl.return_id = r.return_id
                         LEFT JOIN std_sales_order_lines sol
                           ON sol.line_id = rl.source_line_id AND sol.tenant_id = r.tenant_id
-                        LEFT JOIN std_products mp
-                          ON mp.product_id = rl.product_id AND mp.tenant_id = r.tenant_id
                         WHERE r.tenant_id = :t
                           AND r.return_status = 'confirmed'
                           AND (CAST(:ps AS date) IS NULL OR r.business_date >= CAST(:ps AS date))
@@ -601,7 +624,7 @@ def run_primitive(
                         FROM std_sales_orders o
                         JOIN std_sales_order_lines l ON l.order_id = o.order_id
                         WHERE o.tenant_id = :t
-                          AND o.order_status <> 'pending_confirmation'
+                          AND o.order_status IN ('confirmed', 'header_only')
                           AND (CAST(:ps AS date) IS NULL OR o.business_date >= CAST(:ps AS date))
                           AND (CAST(:pe AS date) IS NULL OR o.business_date < CAST(:pe AS date))
                     )
@@ -788,7 +811,7 @@ def run_primitive(
                             LEFT JOIN covered_all ca ON ca.line_id = l.line_id
                             WHERE o.tenant_id = :t
                               AND NOT o.is_reversal
-                              AND o.order_status <> 'pending_confirmation'
+                              AND o.order_status IN ('confirmed', 'header_only')
                               AND (CAST(:ps AS date) IS NULL
                                    OR o.business_date >= CAST(:ps AS date))
                               AND (CAST(:pe AS date) IS NULL

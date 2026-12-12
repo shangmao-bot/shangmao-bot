@@ -512,6 +512,10 @@ def preprocess_advisor_turn(
     inherited_context = False
     if (
         len(cleaned) <= 8
+        and (
+            effective_intent in {"overview", p_intent}
+            or (p_intent == "growth_meta_diagnosis" and effective_intent == "inventory_expiry")
+        )
         and p_intent
         and p_intent in ai_advisor._VALID_EXPLICIT_INTENTS
         and prev_turn_age_seconds is not None
@@ -519,7 +523,8 @@ def preprocess_advisor_turn(
         and any(cue in cleaned for cue in _SHORT_FOLLOWUP_CUES)
     ):
         inherited_context = True
-        effective_intent = p_intent
+        if effective_intent == "overview":
+            effective_intent = p_intent
 
     return TurnPreprocessResult(
         is_chitchat_or_empty=False,
@@ -609,13 +614,18 @@ def route_advisor_message(
     p_intent = str(prev_intent or "").strip().lower()
     if (
         len(cleaned) <= 8
+        and (
+            effective_intent in {"overview", p_intent}
+            or (p_intent == "growth_meta_diagnosis" and effective_intent == "inventory_expiry")
+        )
         and p_intent
         and prev_turn_age_seconds is not None
         and 0.0 <= float(prev_turn_age_seconds) <= 600.0
         and any(cue in cleaned for cue in _SHORT_FOLLOWUP_CUES)
     ):
         inherited_context = True
-        effective_intent = p_intent
+        if effective_intent == "overview":
+            effective_intent = p_intent
 
     # ---------- Step 4：软件售后（OR 规则）与答案形态优先（必然 L0 0 分） ----------
     if (

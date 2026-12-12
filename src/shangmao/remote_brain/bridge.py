@@ -1285,11 +1285,11 @@ def invoke_bleed_stop_diagnosis(
                 SELECT
                     COUNT(*) FILTER (
                         WHERE (l.trade_qty * l.trade_unit_price_cents)
-                            < (l.base_qty * COALESCE(l.unit_cost_cents, p.unit_cost_cents))
+                            < (l.base_qty * l.unit_cost_cents)
                     ) AS l1_lines,
                     COUNT(DISTINCT CASE
                         WHEN (l.trade_qty * l.trade_unit_price_cents)
-                           < (l.base_qty * COALESCE(l.unit_cost_cents, p.unit_cost_cents))
+                           < (l.base_qty * l.unit_cost_cents)
                         THEN l.product_id END
                     ) AS neg_skus
                 FROM std_sales_orders o
@@ -1302,8 +1302,8 @@ def invoke_bleed_stop_diagnosis(
                   AND o.is_reversal = FALSE
                   AND l.is_free_gift = FALSE
                   AND l.base_qty > 0
-                  AND COALESCE(l.unit_cost_cents, p.unit_cost_cents) IS NOT NULL
-                  AND COALESCE(l.unit_cost_cents, p.unit_cost_cents) > 0
+                  AND l.unit_cost_cents IS NOT NULL
+                  AND l.unit_cost_cents > 0
                   AND o.business_date BETWEEN :since_30 AND :as_of
                   AND NOT EXISTS (
                       SELECT 1 FROM std_sales_orders rev
@@ -1486,13 +1486,13 @@ def invoke_bleed_stop_diagnosis(
                         SUM(CASE WHEN o.business_date > :since_30 AND o.business_date <= :as_of
                                  THEN l.trade_qty * l.trade_unit_price_cents ELSE 0 END) AS cur_rev,
                         SUM(CASE WHEN o.business_date > :since_30 AND o.business_date <= :as_of
-                                 THEN l.base_qty * COALESCE(l.unit_cost_cents, p.unit_cost_cents)
+                                 THEN l.base_qty * l.unit_cost_cents
                                  ELSE 0 END) AS cur_cost,
                         SUM(CASE WHEN o.business_date >= :since_60 AND o.business_date <= :since_30
                                  THEN l.trade_qty * l.trade_unit_price_cents
                                  ELSE 0 END) AS prev_rev,
                         SUM(CASE WHEN o.business_date >= :since_60 AND o.business_date <= :since_30
-                                 THEN l.base_qty * COALESCE(l.unit_cost_cents, p.unit_cost_cents)
+                                 THEN l.base_qty * l.unit_cost_cents
                                  ELSE 0 END) AS prev_cost
                     FROM std_sales_orders o
                     JOIN std_sales_order_lines l
@@ -1504,8 +1504,8 @@ def invoke_bleed_stop_diagnosis(
                       AND o.is_reversal = FALSE
                       AND l.is_free_gift = FALSE
                       AND l.base_qty > 0
-                      AND COALESCE(l.unit_cost_cents, p.unit_cost_cents) IS NOT NULL
-                      AND COALESCE(l.unit_cost_cents, p.unit_cost_cents) > 0
+                      AND l.unit_cost_cents IS NOT NULL
+                      AND l.unit_cost_cents > 0
                       AND o.business_date BETWEEN :since_60 AND :as_of
                       AND NOT EXISTS (
                           SELECT 1 FROM std_sales_orders rev

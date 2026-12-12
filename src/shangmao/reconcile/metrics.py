@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
@@ -71,7 +72,7 @@ def return_coverage_for_period(
                 FROM std_sales_orders o
                 JOIN std_sales_order_lines l ON l.order_id = o.order_id
                 WHERE o.tenant_id = :t
-                  AND o.order_status <> 'pending_confirmation'
+                  AND o.order_status IN ('confirmed', 'header_only')
                   AND o.business_date >= CAST(:ps AS date)
                   AND o.business_date < CAST(:pe AS date)
                 ORDER BY 1
@@ -80,16 +81,42 @@ def return_coverage_for_period(
             {"t": tenant, "ps": period_start, "pe": period_end},
         ).all()
     ]
+    # 已接入逐日销售覆盖的来源按声明日期核验。旧包只有退货覆盖时保留已知交易，
+    # 不以静默日期推断“整段期间已采集且零销售”。
+    sales_coverage = session.execute(
+        text(
+            "SELECT DISTINCT ON (business_date) business_date, status"
+            " FROM sync_batch_coverage WHERE tenant_id = :t AND domain = 'sales_lines'"
+            " AND business_date >= CAST(:ps AS date) AND business_date < CAST(:pe AS date)"
+            " ORDER BY business_date, coverage_id DESC"
+        ),
+        {"t": tenant, "ps": period_start, "pe": period_end},
+    ).all()
+    days = (date.fromisoformat(str(period_end)) - date.fromisoformat(str(period_start))).days
+    sales_complete = sum(r.status == "complete" for r in sales_coverage) == days
+    if not sales_dates and not sales_complete:
+        # 仅收到退单无法证明全期零销售，仍保留退单的独立核查线索。
+        has_returns = rows or pending_ret_dates or session.scalar(
+            text(
+                "SELECT 1 FROM std_returns WHERE tenant_id = :t AND return_status = 'confirmed'"
+                " AND business_date >= CAST(:ps AS date) AND business_date < CAST(:pe AS date)"
+                " LIMIT 1"
+            ),
+            {"t": tenant, "ps": period_start, "pe": period_end},
+        )
+        return {
+            "complete": False,
+            "status": "partial" if has_returns or sales_coverage else "no_data",
+            "sales_missing": True,
+            "missing_dates": pending_ret_dates,
+            "covered_dates": [str(r["bdate"]) for r in rows if r["status"] == "complete"],
+            "reasons": ["未证实本期销售已完整同步"],
+            "note": "本期缺少完整销售覆盖，毛销、净销与变动待核"
+                    + ("，另有待核退单" if pending_ret_dates else ""),
+        }
     if not rows and not pending_ret_dates:
         if not sales_dates:
-            return {
-                "complete": True,
-                "status": "complete",
-                "missing_dates": [],
-                "covered_dates": [],
-                "reasons": [],
-                "note": "",
-            }
+            sales_dates = [str(r.business_date) for r in sales_coverage]
         span_sales = (
             f"{sales_dates[0]}~{sales_dates[-1]}（共 {len(sales_dates)} 天）"
             if len(sales_dates) > 3
@@ -152,6 +179,7 @@ def return_coverage_for_period(
         "status": "complete",
         "missing_dates": [],
         "covered_dates": covered_dates,
+        "comparable": (sales_complete if sales_coverage else len(sales_dates) == days),
         "reasons": [],
         "note": "",
     }
@@ -172,7 +200,7 @@ def net_sales_by_customer(
                      * l.trade_qty * l.trade_unit_price_cents AS amount
             FROM std_sales_orders o JOIN std_sales_order_lines l USING(order_id)
             WHERE o.tenant_id=:t AND o.business_date>=:start AND o.business_date<:end
-              AND o.order_status <> 'pending_confirmation'
+              AND o.order_status IN ('confirmed', 'header_only')
               AND NOT l.is_free_gift
               AND (CAST(:cutoff AS timestamptz) IS NULL
                    OR o.posted_at <= CAST(:cutoff AS timestamptz))
@@ -242,7 +270,7 @@ def gross_profit_one_cents(
     全站统一口径：
     - 净销 = 销售净额 - 已确认退货净额（赠品收入计 0，红冲反向）；
     - 成本 = 销售净成本 - 退货冲回成本 + 赠品净成本；
-    - 有效单价成本 = COALESCE(NULLIF(行成本, 0), NULLIF(商品主档成本, 0))，<= 0 或 NULL 视作缺成本；
+    - 销售只取单据行成本，退货只取关联原单行成本，数量非零且无有效成本时单列；
     - 缺成本行（含无明细单头退货与缺成本赠品）不计毛利，单列披露缺成本净收入。
     """
     row = session.execute(
@@ -255,15 +283,14 @@ WITH gp_rows AS (
               ELSE l.trade_qty * l.trade_unit_price_cents END) AS rev_unit,
         l.base_qty,
         CASE
-            WHEN COALESCE(NULLIF(l.unit_cost_cents, 0), NULLIF(p.unit_cost_cents, 0)) > 0
-            THEN COALESCE(NULLIF(l.unit_cost_cents, 0), NULLIF(p.unit_cost_cents, 0))
+            WHEN NULLIF(l.unit_cost_cents, 0) > 0
+            THEN NULLIF(l.unit_cost_cents, 0)
             ELSE NULL
         END AS eff_cost
     FROM std_sales_order_lines l
     JOIN std_sales_orders o ON o.order_id = l.order_id
-    LEFT JOIN std_products p ON p.product_id = l.product_id AND p.tenant_id = o.tenant_id
     WHERE o.tenant_id = :t AND o.business_date >= :ps AND o.business_date < :pe
-      AND o.order_status <> 'pending_confirmation'
+      AND o.order_status IN ('confirmed', 'header_only')
       AND (CAST(:cutoff AS timestamptz) IS NULL OR o.posted_at <= CAST(:cutoff AS timestamptz))
     UNION ALL
     SELECT
@@ -272,15 +299,15 @@ WITH gp_rows AS (
               ELSE rl.trade_qty * rl.trade_unit_price_cents END) AS rev_unit,
         rl.base_qty,
         CASE
-            WHEN COALESCE(NULLIF(sol.unit_cost_cents, 0), NULLIF(p.unit_cost_cents, 0)) > 0
-            THEN COALESCE(NULLIF(sol.unit_cost_cents, 0), NULLIF(p.unit_cost_cents, 0))
+            WHEN rl.base_qty = 0 AND rl.trade_qty = 0 THEN 0
+            WHEN NULLIF(sol.unit_cost_cents, 0) > 0
+            THEN NULLIF(sol.unit_cost_cents, 0)
             ELSE NULL
         END AS eff_cost
     FROM std_return_lines rl
     JOIN std_returns r ON r.return_id = rl.return_id
     LEFT JOIN std_sales_order_lines sol
       ON sol.line_id = rl.source_line_id AND sol.tenant_id = r.tenant_id
-    LEFT JOIN std_products p ON p.product_id = rl.product_id AND p.tenant_id = r.tenant_id
     WHERE r.tenant_id = :t AND r.business_date >= :ps AND r.business_date < :pe
       AND r.return_status = 'confirmed'
       AND (CAST(:cutoff AS timestamptz) IS NULL OR r.posted_at <= CAST(:cutoff AS timestamptz))

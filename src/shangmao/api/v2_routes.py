@@ -1013,6 +1013,8 @@ def build_v2_router(
         campaign_period: str = Query(min_length=1),
         baseline_period: str = Query(min_length=1),
         t_plus_days: int = 3,
+        product_ids: Annotated[list[int] | None, Query()] = None,
+        customer_ids: Annotated[list[int] | None, Query()] = None,
     ) -> dict[str, Any]:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         require_roles(viewer, FINANCE_ROLES, label="Wave 1 业财核验")
@@ -1031,6 +1033,8 @@ def build_v2_router(
                     campaign_period=campaign_period,
                     baseline_period=baseline_period,
                     t_plus_days=t_plus_days,
+                    product_ids=product_ids,
+                    customer_ids=customer_ids,
                 )
         except (PermissionError, ValueError, InvalidOperation) as exc:
             _raise_http(exc)

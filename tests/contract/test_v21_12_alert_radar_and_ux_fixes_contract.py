@@ -502,6 +502,14 @@ def test_v2112_alert_radar_ux_fixes_and_rls_end_to_end(
             session=s,
             instance_dir=inst_dir,
         )
+        # 补齐无交易日的采集凭据，允许判断整月掉单和人效。
+        s.execute(text(
+            "INSERT INTO sync_batch_coverage (tenant_id, batch_id, domain, business_date, status)"
+            " SELECT :t, (SELECT MIN(batch_id) FROM sync_batches WHERE tenant_id=:t),"
+            " 'sales_lines', d, 'complete'"
+            " FROM generate_series(date '2026-09-01', date '2026-09-30', '1 day') d"
+            " ON CONFLICT DO NOTHING"
+        ), {"t": tid})
         s.commit()
     rep = res.to_dict()
     assert rep["contract_status"] == "passed", rep

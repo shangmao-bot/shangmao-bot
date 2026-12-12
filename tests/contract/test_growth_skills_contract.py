@@ -404,6 +404,13 @@ def _seed_growth_tenant(seed: Any) -> dict[str, str]:
             ),
         )
 
+        # 有当期售后覆盖证明，才能把该客户退货空集记为 0。
+        s.execute(text("""
+            INSERT INTO sync_batch_coverage (tenant_id, batch_id, domain, business_date, status)
+            SELECT :t, (SELECT MAX(batch_id) FROM sync_batches WHERE tenant_id=:t),
+                   'returns', d::date, 'complete'
+              FROM generate_series('2026-11-01'::date,'2026-11-30'::date,'1 day') d
+        """), {"t": t})
         keys: dict[str, str] = {"tenant": t}
         for code in ("ST-GAP", "ST-P1", "ST-AR", "ST-RET", "ST-CR"):
             ck = str(

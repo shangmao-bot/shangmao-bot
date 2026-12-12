@@ -308,6 +308,10 @@ def _normalize_upsert_process_exception(
             raise ValueError("公司级白名单（scope_type='company'）的 scope_value 必须严格为 '*'")
         norm_sval = "*"
         scope_label = "全公司（company:*）"
+    elif expected_radar_scope and stype != expected_radar_scope:
+        raise ValueError(
+            f"流程类目 {pcode} 仅支持作用域 {expected_radar_scope!r} 或 'company'，收到 {stype!r}"
+        )
     elif stype == "customer":
         c_row = session.execute(
             text(
@@ -324,11 +328,6 @@ def _normalize_upsert_process_exception(
         norm_sval = str(c_row[2])
         scope_label = f"客户「{c_row[1]}」"
     else:
-        if expected_radar_scope and stype != expected_radar_scope:
-            raise ValueError(
-                f"流程类目 {pcode} 仅支持作用域 {expected_radar_scope!r} 或 'company'，"
-                f"收到 {stype!r}"
-            )
         norm_sval = raw_sval
         scope_label = f"{stype}:{norm_sval}"
 
@@ -403,8 +402,8 @@ def _preview_upsert_process_exception(
     matched_alerts: list[dict[str, Any]] = []
     if is_radar_wired and vf_s <= as_of.isoformat() <= rbd_s:
         flt = CockpitFilters(
-            period_start=(as_of - timedelta(days=60)).isoformat(),
-            period_end=as_of.isoformat(),
+            period_start=(as_of - timedelta(days=59)).isoformat(),
+            period_end=(as_of + timedelta(days=1)).isoformat(),
             as_of_date=as_of.isoformat(),
         )
         radar = query_alert_radar(session, viewer, flt, categories=frozenset({pcode}))

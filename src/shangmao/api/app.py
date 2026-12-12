@@ -663,7 +663,9 @@ def create_app(
                     else:
                         if is_demo:
                             link += "&demo=1"
-                    if order_status == "pending_confirmation":
+                    if order_status == "cancelled":
+                        amt_text = "已作废，不计入成交"
+                    elif order_status == "pending_confirmation":
                         if hdr_amt is not None:
                             amt_text = f"{int(hdr_amt) / 100:.2f} 元（待财务确认）"
                         else:
@@ -1042,7 +1044,13 @@ def create_app(
                         hdr_amt = raw_row["header_order_amount_cents"]
                         hdr_src = raw_row["header_amount_source"]
                         o_status = str(raw_row["order_status"] or "confirmed")
-                        if o_status == "pending_confirmation":
+                        if o_status == "cancelled":
+                            amt_cents = None
+                            amt_label = "已作废"
+                            amt_source = "来源系统已取消"
+                            amt_status = "cancelled"
+                            net_status = "已作废，不计入成交"
+                        elif o_status == "pending_confirmation":
                             amt_cents = (
                                 int(hdr_amt)
                                 if hdr_amt is not None
