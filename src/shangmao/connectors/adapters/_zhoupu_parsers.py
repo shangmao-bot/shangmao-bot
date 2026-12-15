@@ -56,6 +56,16 @@ _EXPIRY_HEADER_SETS: tuple[tuple[str, ...], ...] = (
 _AR_HEADER_SETS: tuple[tuple[str, ...], ...] = (
     ("结算单位", "期末余额"),
     ("客户名称", "期末余额"),
+    ("结算单位", "应收余额"),
+    ("客户名称", "应收余额"),
+    ("客户", "期末余额"),
+)
+_AP_HEADER_SETS: tuple[tuple[str, ...], ...] = (
+    ("供应商", "期末余额"),
+    ("供应商名称", "期末余额"),
+    ("供应商", "应付余额"),
+    ("供应商名称", "应付余额"),
+    ("supplier_name", "balance"),
 )
 _PO_HEADER_SETS: tuple[tuple[str, ...], ...] = (
     ("单据", "商品名称", "供应商", "单据时间"),

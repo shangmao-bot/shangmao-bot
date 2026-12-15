@@ -406,7 +406,30 @@ def load_zhoupu_package(
         source_dir, ("*商品档案*.csv", "*商品档案*.xlsx")
     )
     ar_tab_files = collect_unique_files(
-        source_dir, ("*应收款汇总*.csv", "*应收款汇总*.xlsx", "*客户应收*.csv", "*客户应收*.xlsx")
+        source_dir,
+        (
+            "*应收款汇总*.csv",
+            "*应收款汇总*.xlsx",
+            "*客户应收*.csv",
+            "*客户应收*.xlsx",
+            "*应收账龄*.csv",
+            "*应收账龄*.xlsx",
+        ),
+    )
+    ap_tab_files = collect_unique_files(
+        source_dir,
+        (
+            "*应付款汇总*.csv",
+            "*应付款汇总*.xlsx",
+            "*供应商应付*.csv",
+            "*供应商应付*.xlsx",
+            "*应付账龄*.csv",
+            "*应付账龄*.xlsx",
+            "*应付到期*.csv",
+            "*应付到期*.xlsx",
+            "payables.csv",
+            "payables_*.csv",
+        ),
     )
     po_tab_files = collect_unique_files(
         source_dir,
@@ -449,6 +472,7 @@ def load_zhoupu_package(
     has_standalone_returns = bool(return_json_files or return_tab_files)
     has_extra_tables = bool(
         ar_tab_files
+        or ap_tab_files
         or po_tab_files
         or expiry_tab_files
         or delivery_tab_files
@@ -492,6 +516,7 @@ def load_zhoupu_package(
     inventory_snapshots: list[dict[str, Any]] = []
     inventory_moves: list[dict[str, Any]] = []
     ar_snapshots: list[dict[str, Any]] = []
+    ap_snapshots: list[dict[str, Any]] = []
     assignments: list[dict[str, Any]] = []
     fee_items: list[dict[str, Any]] = []
     payments: list[dict[str, Any]] = []
@@ -2731,6 +2756,7 @@ def load_zhoupu_package(
         inventory_snapshots=inventory_snapshots,
         inventory_moves=inventory_moves,
         ar_snapshots=ar_snapshots,
+        ap_snapshots=ap_snapshots,
         purchase_orders=purchase_orders,
         purchase_order_lines=purchase_order_lines,
         assignments=assignments,
@@ -2745,6 +2771,7 @@ def load_zhoupu_package(
         diagnostics=diagnostics,
         expiry_tab_files=expiry_tab_files,
         ar_tab_files=ar_tab_files,
+        ap_tab_files=ap_tab_files,
         po_tab_files=po_tab_files,
         delivery_tab_files=delivery_tab_files,
         customer_master_files=customer_master_files,
@@ -2760,6 +2787,7 @@ def load_zhoupu_package(
         and not inventory_snapshots
         and not inventory_moves
         and not ar_snapshots
+        and not ap_snapshots
         and not purchase_orders
         and not assignments
         and not fee_items
@@ -2893,6 +2921,8 @@ def load_zhoupu_package(
         tables["inventory_moves"] = inventory_moves
     if ar_snapshots:
         tables["ar_snapshots"] = ar_snapshots
+    if ap_snapshots:
+        tables["ap_snapshots"] = ap_snapshots
     if fee_items:
         tables["fee_items"] = fee_items
     if payments:
@@ -2954,6 +2984,7 @@ def load_zhoupu_package(
             *[str(s["snapshot_date"]) for s in inventory_snapshots],
             *[str(r["business_date"]) for r in returns_hdr.values()],
             *[str(a["snapshot_date"]) for a in ar_snapshots],
+            *[str(ap["snapshot_date"]) for ap in ap_snapshots],
             *[str(po["business_date"]) for po in purchase_orders.values()],
             *[str(mv["business_date"]) for mv in inventory_moves],
             *[str(fi["business_date"]) for fi in fee_items],
@@ -2970,6 +3001,7 @@ def load_zhoupu_package(
             "inventory_snapshots": len(inventory_snapshots),
             "inventory_moves": len(inventory_moves),
             "ar_snapshots": len(ar_snapshots),
+            "ap_snapshots": len(ap_snapshots),
             "assignments": len(assignments),
             "fee_items": len(fee_items),
             "payments": len(payments),

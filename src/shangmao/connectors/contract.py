@@ -104,6 +104,7 @@ def evaluate_contract(
         and (
             pkg.tables.get("inventory_snapshots")
             or pkg.tables.get("ar_snapshots")
+            or pkg.tables.get("ap_snapshots")
             or pkg.tables.get("purchase_orders")
             or pkg.tables.get("deliveries")
             or pkg.tables.get("assignments")

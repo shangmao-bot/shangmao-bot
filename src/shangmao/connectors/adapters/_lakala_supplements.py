@@ -14,13 +14,19 @@ from shangmao.connectors.adapters import (
     parse_optional_decimal,
 )
 from shangmao.connectors.adapters._common import (
+    _extract_date_from_filename,
     _fmt_qty,
+    _fmt_yuan,
     _iter_jsonl_dicts,
     _open_csv_stream_with_meta,
     _split_reps,
+    extract_ap_snapshot_dict,
+    extract_ar_aging_extras,
 )
 from shangmao.connectors.adapters._lakala_parsers import (
     _HANDOVER_HEADER_SETS,
+    _STD_AP_CSV_HEADER_SETS,
+    _STD_AR_CSV_HEADER_SETS,
     _STD_PROMO_CSV_HEADER_SETS,
     _STD_STORE_CSV_HEADER_SETS,
     _is_deleted_store,
@@ -435,3 +441,183 @@ def load_lakala_handover_deliveries(
 
 
     return missing_handover_qty_rows, missing_handover_qty_details, None
+
+
+def load_lakala_ar_ap_snapshots(
+    *,
+    ar_files: list[Path],
+    ap_files: list[Path],
+    customers: dict[str, dict[str, Any]],
+    ar_snapshots: list[dict[str, Any]],
+    ap_snapshots: list[dict[str, Any]],
+    files_read_meta: list[dict[str, Any]],
+    diagnostics: list[dict[str, Any]],
+) -> AdapterResult | None:
+    """加载拉卡拉目录内的应收账龄与供应商应付到期表（严格 Decimal，坏数 Fail-Closed）。"""
+    from decimal import Decimal
+
+    seen_ar: set[tuple[str, str]] = set()
+    for arf in ar_files:
+        res = load_tabular_with_meta(
+            arf, expected_header_sets=_STD_AR_CSV_HEADER_SETS, file_role="拉卡拉应收账龄表"
+        )
+        files_read_meta.append(
+            {
+                "file": res.file,
+                "sheet_name": res.sheet_name,
+                "header_row_index": res.header_row_index,
+                "headers": res.headers,
+                "grain": "ar_snapshot",
+                "key_columns": ["customer_name/结算单位", "balance/期末余额"],
+                "raw_row_count": res.raw_row_count,
+                "skipped_cover_sheets": res.skipped_sheets,
+                "status": res.status,
+            }
+        )
+        if res.blocking_error:
+            return AdapterResult(
+                package=None,
+                pre_errors=[res.blocking_error],
+                source_diagnostics=diagnostics,
+            )
+        file_date = _extract_date_from_filename(arf)
+        bad_ar: list[str] = []
+        for idx, rec in enumerate(res.records, start=1):
+            c_name = str(
+                rec.get("customer_name")
+                or rec.get("store_name")
+                or rec.get("结算单位")
+                or rec.get("客户名称")
+                or ""
+            ).strip()
+            bal_raw = (
+                rec.get("balance")
+                if rec.get("balance") not in (None, "")
+                else (
+                    rec.get("期末余额")
+                    if rec.get("期末余额") not in (None, "")
+                    else rec.get("应收余额")
+                )
+            )
+            if not c_name or bal_raw in (None, ""):
+                continue
+            bal_dec, bal_bad = parse_optional_decimal(str(bal_raw).strip().lstrip("¥￥"))
+            if bal_bad or bal_dec is None:
+                bad_ar.append(f"第{idx}行({c_name})")
+                continue
+            snap_raw = str(
+                rec.get("snapshot_date") or rec.get("快照日期") or rec.get("截止日期") or ""
+            ).strip()
+            snap_d = _normalize_lakala_date(snap_raw) or file_date
+            if not snap_d:
+                bad_ar.append(f"第{idx}行({c_name}:缺截止日期)")
+                continue
+            extras, row_scope, bad_ex = extract_ar_aging_extras(rec)
+            if bad_ex:
+                bad_ar.append(f"第{idx}行({', '.join(bad_ex[:2])})")
+                continue
+            c_code = str(
+                rec.get("store_id") or rec.get("customer_code") or rec.get("客户编码") or c_name
+            ).strip()
+            customers.setdefault(
+                c_name,
+                {"external_code": c_code, "name": c_name, "customer_role": "terminal"},
+            )
+            ak = (snap_d, c_name)
+            if ak in seen_ar:
+                bad_ar.append(f"第{idx}行(同日重复客户:{c_name})")
+                continue
+            seen_ar.add(ak)
+            item: dict[str, Any] = {
+                "snapshot_date": snap_d,
+                "customer_name": c_name,
+                "balance": _fmt_yuan(bal_dec),
+                "snapshot_scope": row_scope or "full",
+            }
+            for ek, ev in extras.items():
+                item[ek] = _fmt_yuan(ev)
+            ar_snapshots.append(item)
+        if bad_ar:
+            return AdapterResult(
+                package=None,
+                pre_errors=[
+                    f"拉卡拉应收表 {arf.name} 存在 {len(bad_ar)} 处非法余额/账龄/日期"
+                    f"（{', '.join(bad_ar[:4])}），已 Fail-Closed 阻断"
+                ],
+                source_diagnostics=diagnostics,
+            )
+
+    seen_ap: set[tuple[str, str]] = set()
+    ap_total = Decimal(0)
+    for apf in ap_files:
+        res = load_tabular_with_meta(
+            apf, expected_header_sets=_STD_AP_CSV_HEADER_SETS, file_role="拉卡拉应付到期表"
+        )
+        files_read_meta.append(
+            {
+                "file": res.file,
+                "sheet_name": res.sheet_name,
+                "header_row_index": res.header_row_index,
+                "headers": res.headers,
+                "grain": "ap_snapshot",
+                "key_columns": ["supplier_name/供应商", "balance/期末余额"],
+                "raw_row_count": res.raw_row_count,
+                "skipped_cover_sheets": res.skipped_sheets,
+                "status": res.status,
+            }
+        )
+        if res.blocking_error:
+            return AdapterResult(
+                package=None,
+                pre_errors=[res.blocking_error],
+                source_diagnostics=diagnostics,
+            )
+        file_date = _extract_date_from_filename(apf)
+        bad_ap: list[str] = []
+        for idx, rec in enumerate(res.records, start=1):
+            ap_item, ap_errs = extract_ap_snapshot_dict(rec, default_snapshot_date=file_date)
+            if ap_errs:
+                bad_ap.extend(f"第{idx}行({e})" for e in ap_errs[:2])
+                continue
+            if ap_item is None:
+                continue
+            ap_k = (
+                str(ap_item["snapshot_date"]),
+                str(ap_item.get("supplier_code") or ap_item["supplier_name"]),
+            )
+            if ap_k in seen_ap:
+                bad_ap.append(f"第{idx}行(同日重复供应商:{ap_k[1]})")
+                continue
+            seen_ap.add(ap_k)
+            ap_snapshots.append(ap_item)
+            ap_total += Decimal(str(ap_item["balance"]))
+        if bad_ap:
+            return AdapterResult(
+                package=None,
+                pre_errors=[
+                    f"拉卡拉应付表 {apf.name} 存在 {len(bad_ap)} 处非法金额/日期或重复行"
+                    f"（{', '.join(bad_ap[:4])}），已 Fail-Closed 阻断"
+                ],
+                source_diagnostics=diagnostics,
+            )
+
+    if ar_snapshots:
+        diagnostics.append(
+            {
+                "source": "拉卡拉客户应收账龄表",
+                "status": "ok",
+                "detail": f"加载 {len(ar_snapshots)} 条客户应收快照",
+            }
+        )
+    if ap_snapshots:
+        diagnostics.append(
+            {
+                "source": "拉卡拉供应商应付到期表",
+                "status": "ok",
+                "detail": (
+                    f"加载 {len(ap_snapshots)} 条供应商应付快照"
+                    f"（净额合计 {_fmt_yuan(ap_total)} 元）"
+                ),
+            }
+        )
+    return None

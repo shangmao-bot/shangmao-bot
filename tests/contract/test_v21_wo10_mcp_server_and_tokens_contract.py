@@ -40,6 +40,7 @@ _EXPECTED_10_TOOLS = {
     "list_and_query_custom_boards",
     "get_cockpit_links",
     "run_growth_meta_diagnosis",
+    "get_working_capital_and_aging",
 }
 
 

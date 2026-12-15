@@ -22,8 +22,11 @@ from shangmao.connectors.adapters._common import (
     _fmt_yuan,
     _normalize_po_status,
     _parse_qty_with_unit,
+    extract_ap_snapshot_dict,
+    extract_ar_aging_extras,
 )
 from shangmao.connectors.adapters._zhoupu_parsers import (
+    _AP_HEADER_SETS,
     _AR_HEADER_SETS,
     _BANK_ACCOUNT_TOKENS,
     _CASHFLOW_HEADER_SETS,
@@ -53,6 +56,7 @@ def load_zhoupu_supplemental_tables(
     inventory_snapshots: list[dict[str, Any]],
     inventory_moves: list[dict[str, Any]],
     ar_snapshots: list[dict[str, Any]],
+    ap_snapshots: list[dict[str, Any]] | None = None,
     purchase_orders: dict[str, dict[str, Any]],
     purchase_order_lines: list[dict[str, Any]],
     assignments: list[dict[str, Any]],
@@ -67,6 +71,7 @@ def load_zhoupu_supplemental_tables(
     diagnostics: list[dict[str, Any]],
     expiry_tab_files: list[Path],
     ar_tab_files: list[Path],
+    ap_tab_files: list[Path] | None = None,
     po_tab_files: list[Path],
     delivery_tab_files: list[Path],
     customer_master_files: list[Path],
@@ -220,11 +225,10 @@ def load_zhoupu_supplemental_tables(
             }
         )
 
-    # 客户应收款汇总表 -> std_ar_snapshots
+    # 客户应收款汇总表（含可选原生账龄列） -> std_ar_snapshots
     seen_ar_keys: set[tuple[str, str]] = set()
     ar_total_yuan = Decimal(0)
     for arf in ar_tab_files:
-        ar_date_fb = datetime.fromtimestamp(arf.stat().st_mtime, tz=timezone.utc).date().isoformat()
         ar_res = load_tabular_with_meta(
             arf, expected_header_sets=_AR_HEADER_SETS, file_role="舟谱应收款汇总表"
         )
@@ -246,8 +250,16 @@ def load_zhoupu_supplemental_tables(
         ar_snap_date = (
             _extract_preamble_end_date(ar_res.preamble_rows)
             or _extract_date_from_filename(arf)
-            or ar_date_fb
         )
+        if not ar_snap_date:
+            ar_snap_date = (
+                datetime.fromtimestamp(arf.stat().st_mtime, tz=timezone.utc).date().isoformat()
+            )
+            warnings.append(
+                f"应收款汇总表 {arf.name} 缺少抬头/文件名截止日期，"
+                f"暂按文件日期 {ar_snap_date} 标注，建议在表头补齐截止日"
+            )
+        ar_bad_rows = 0
         for arec in ar_res.records:
             c_name = str(_pick_zp_opt(arec, ("结算单位", "客户名称", "客户")) or "").strip()
             bal_raw = _pick_zp_opt(arec, ("期末余额", "应收余额", "当前应收"))
@@ -255,6 +267,11 @@ def load_zhoupu_supplemental_tables(
                 continue
             bal_dec, bal_bad = parse_optional_decimal(bal_raw.lstrip("¥￥").strip())
             if bal_bad or bal_dec is None:
+                ar_bad_rows += 1
+                continue
+            extras, row_scope, bad_extras = extract_ar_aging_extras(arec)
+            if bad_extras:
+                ar_bad_rows += 1
                 continue
             c_code = str(
                 _pick_zp_opt(arec, ("客户编码", "结算单位编码")) or c_name
@@ -267,14 +284,20 @@ def load_zhoupu_supplemental_tables(
             if ak in seen_ar_keys:
                 continue
             seen_ar_keys.add(ak)
-            ar_snapshots.append(
-                {
-                    "snapshot_date": ar_snap_date,
-                    "customer_name": c_name,
-                    "balance": _fmt_yuan(bal_dec),
-                }
-            )
+            ar_entry: dict[str, Any] = {
+                "snapshot_date": ar_snap_date,
+                "customer_name": c_name,
+                "balance": _fmt_yuan(bal_dec),
+                "snapshot_scope": row_scope or "full",
+            }
+            for ek, ev in extras.items():
+                ar_entry[ek] = _fmt_yuan(ev)
+            ar_snapshots.append(ar_entry)
             ar_total_yuan += bal_dec
+        if ar_bad_rows:
+            warnings.append(
+                f"应收款汇总表 {arf.name} 有 {ar_bad_rows} 行非法余额/账龄格式已跳过，请核对原表"
+            )
     if ar_snapshots:
         diagnostics.append(
             {
@@ -286,6 +309,74 @@ def load_zhoupu_supplemental_tables(
                 ),
             }
         )
+
+    # 供应商应付款汇总/到期表 -> std_ap_snapshots（可选）
+    if ap_snapshots is not None and ap_tab_files:
+        seen_ap_keys: set[tuple[str, str]] = set()
+        ap_total_yuan = Decimal(0)
+        for apf in ap_tab_files:
+            ap_res = load_tabular_with_meta(
+                apf, expected_header_sets=_AP_HEADER_SETS, file_role="舟谱应付款汇总表"
+            )
+            if ap_res.blocking_error:
+                warnings.append(
+                    f"应付款汇总表 {apf.name} 未能识别表头，已忽略：{ap_res.blocking_error}"
+                )
+                continue
+            files_read_meta.append(
+                _file_entry_meta(
+                    ap_res,
+                    grain="ap_snapshot",
+                    key_columns=["供应商", "期末余额"],
+                )
+            )
+            _record_empty_tail_notice(
+                ap_res, role="应付款汇总表", warnings=warnings, diagnostics=diagnostics
+            )
+            ap_snap_date = _extract_preamble_end_date(
+                ap_res.preamble_rows
+            ) or _extract_date_from_filename(apf)
+            if not ap_snap_date:
+                warnings.append(
+                    f"应付款汇总表 {apf.name} 缺少明确财务截止日期"
+                    "（抬头/文件名/日期列），已拒收防错期"
+                )
+                continue
+            ap_bad_rows: list[str] = []
+            for aprec in ap_res.records:
+                ap_item, ap_errs = extract_ap_snapshot_dict(
+                    aprec, default_snapshot_date=ap_snap_date
+                )
+                if ap_errs:
+                    ap_bad_rows.extend(ap_errs[:2])
+                    continue
+                if ap_item is None:
+                    continue
+                ap_k = (
+                    str(ap_item["snapshot_date"]),
+                    str(ap_item.get("supplier_code") or ap_item["supplier_name"]),
+                )
+                if ap_k in seen_ap_keys:
+                    continue
+                seen_ap_keys.add(ap_k)
+                ap_snapshots.append(ap_item)
+                ap_total_yuan += Decimal(str(ap_item["balance"]))
+            if ap_bad_rows:
+                warnings.append(
+                    f"应付款汇总表 {apf.name} 存在 {len(ap_bad_rows)} 处非法金额格式"
+                    f"（{', '.join(ap_bad_rows[:3])}），已隔离未计入"
+                )
+        if ap_snapshots:
+            diagnostics.append(
+                {
+                    "source": "供应商应付款汇总表",
+                    "status": "ok",
+                    "detail": (
+                        f"读取 {len(ap_snapshots)} 家供应商应付快照"
+                        f"（净余额合计 {_fmt_yuan(ap_total_yuan)} 元）"
+                    ),
+                }
+            )
 
     # 采购订货明细表 -> std_purchase_orders + std_purchase_order_lines
     po_unit_cost_fallback: dict[str, Decimal] = {}

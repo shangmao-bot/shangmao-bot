@@ -1,10 +1,33 @@
 # 更新日志（Changelog）
 
-> **版本编号说明（2026-12-15）**：现行版本语义为 **1.x**（最新 `v1.7.8`，2026-12-15）。
+> **版本编号说明（2026-12-15）**：现行版本语义为 **1.x**（最新 `v1.7.9`，2026-12-15）。
 > 仓库内同时存在 `v2.1.x` 系列 Tag（2026-12-01～12-02），那是**旧编号体系遗留**，不是"比 1.5.1 更新"。
 > 按版本排序请用日期：`git for-each-ref --sort=-creatordate refs/tags`。
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 约定记录「啄客AI」（原经销商AI参谋 / 商贸Bot）公开版的重要变更。
+
+## [1.7.9] - 2026-12-15
+
+本版新增**应收账龄分档、应付账款到期节奏与经营资金占用四分量核算**全链路能力，补齐经销商老板最关心的资金占压与现金流到期预警短板。新增一次数据库迁移（`0040_ar_aging_ap_working_capital`，共 42 个迁移，唯一单头 `0040_ar_aging_ap_working_capital`）。
+
+### 本版变化
+
+- **数据库迁移与权限隔离（迁移 `0040_ar_aging_ap_working_capital`）**：
+  - 扩展 `std_ar_snapshots`：新增自然账龄 5 档（`0-30 / 31-60 / 61-90 / 91+ / 未知`）、贷方预收 `credit_advance_cents`、合同逾期 `overdue_amount_cents` 与 `aging_source` 及逐分守恒约束；`smb_sales` 仅保留列级白名单，不含应付/进价信息。
+  - 新建 `std_ap_snapshots`（`ENABLE + FORCE ROW LEVEL SECURITY`）：应付毛额与预付厂家款分列独立非负、`balance_cents = payable_cents - prepayment_cents`、滚动到期 5 档守恒（已逾期 / 0-7 天 / 8-30 天 / 31 天+ / 缺到期日待核）；`smb_sales` 零权限，`smb_staff` 仅限 `boss / finance / admin`。
+  - 为 `raw_documents` 追加 `RESTRICTIVE` 策略 `rls_raw_documents_ap_finance_only`，从数据库层物理隔离应付原始单据。
+- **9 表标准包与多厂商 ERP 适配**：
+  - 将 `ap_snapshots` 扩充为第 9 张可选标准表，贯通 `standard_package`、`tabular_importer`、通用 `dealer_bundle` 及舟谱/拉卡拉适配器（同步修复舟谱抓取导入金额折算采用 `Decimal ROUND_HALF_UP`）。
+  - 升级合成演示账套（`demo-showcase-v1.0.3`），内置完整应收账龄、应付到期与预付厂家款样例，并在降级重升场景具备幂等自愈能力。
+- **确定性资金占用引擎与多端集成**：
+  - 新增确定性核算引擎 `finance/working_capital.py`：以单全量快照日防止僵尸应收，严格执行四分量守恒 `经营资金占用 = 库存账面价值 + 应收净额 + 预付厂家款 - 应付账款（毛额）`，提供按店/按人/按品与供应商/按渠道/按经营单元 5 维最小经营单元切分与共享池对账。
+  - PC 驾驶舱「毛利与应收」页新增纯 DOM 资金占用、Q1 高危账龄与近期应付提醒、自然账龄/合同逾期切换与应付到期节奏组件（支持财务岗局部解锁）；同步接入手机竖屏摘要、离线单文件演示 HTML、本地 AI 参谋 `working_capital` 意图及第 11 个只读 MCP 工具 `get_working_capital_and_aging`。
+
+### 下载与升级
+
+- 完整源码包为 `zhuoke-ai-v1.7.9.zip`（含 Windows 启动脚本），另有 `shangmao_bot-1.7.9-py3-none-any.whl`、`shangmao_bot-1.7.9.tar.gz` 与免安装离线演示 `zhuoke-ai-v1.7.9-offline-demo.html`，下载后请对照 `SHA256SUMS.txt` 核验 SHA-256。
+- 从 v1.7.8 升级前，请先停止旧服务和内置数据库，完成数据备份并验证可恢复，再用新版执行 `uv run smb db upgrade`，升级完成后核对迁移单头为 `0040_ar_aging_ap_working_capital`。
+- **舟谱用户说明不变**：升级不会重写旧账，缺少交易凭据的历史成本继续标注待核，请按[舟谱历史账升级](START_HERE.md#舟谱历史账升级)在独立空库核对补证包。
 
 ## [1.7.8] - 2026-12-15
 

@@ -24,7 +24,7 @@ from shangmao.ingest.tabular_importer import import_package
 
 DEMO_TENANT = "smb-synthetic-demo"
 DEMO_IDENTITY = (DEMO_TENANT, "demo-viewer", "boss")
-DEMO_BATCH_HASH = "demo-showcase-v1.0.2"
+DEMO_BATCH_HASH = "demo-showcase-v1.0.3"
 DEMO_AS_OF = date(2026, 9, 30)
 
 # 6 名虚构业务员 × 6 条配送线路（零真实人名/地名）
@@ -544,6 +544,8 @@ def build_demo_package() -> StandardPackage:
             exp_d = (DEMO_AS_OF + timedelta(days=rng.randint(150, 300))).isoformat()
             on_hand = rng.randint(55, 165)
             alloc = rng.randint(0, 14)
+        unit_cost_dec = Decimal(_cost)
+        book_val_dec = (unit_cost_dec * Decimal(on_hand)).quantize(Decimal("0.01"))
         inventory_snapshots.append(
             {
                 "snapshot_date": DEMO_AS_OF.isoformat(),
@@ -553,6 +555,9 @@ def build_demo_package() -> StandardPackage:
                 "allocated": str(alloc),
                 "available": str(max(0, on_hand - alloc)),
                 "expiry_date": exp_d,
+                "unit_cost": f"{unit_cost_dec:.2f}",
+                "book_value": f"{book_val_dec:.2f}",
+                "cost_source": "snapshot_total",
             }
         )
 
@@ -644,30 +649,156 @@ def build_demo_package() -> StandardPackage:
                 }
             )
 
-    # 6) 应收快照 + 回款核销（点亮财务页与资金健康）
+    # 6) 应收快照（含原生四档账龄与合同逾期）+ 应付到期快照 + 回款核销
     ar_snapshots: list[dict[str, Any]] = []
-    ar_targets = [
-        ("城南·优选连锁总仓", "48600.00"),
-        ("城东·优鲜量贩超市", "36200.00"),
-        ("城西·合众二批商行", "29400.00"),
-        ("城南·盛华连锁超市", "26800.00"),
-        ("城北·万家汇综合商超", "21500.00"),
-        ("城东·恒泰副食商行", "18900.00"),
-        ("城南·云帆副食批发", "16400.00"),
-        ("城北·润泽副食批发", "12800.00"),
-        ("城东·悦邻旗舰超市", "11200.00"),
-        ("城西·丰泽量贩超市", "9600.00"),
-        ("城南·绿洲生活广场", "7400.00"),
-        ("城东·锦园生鲜百货", "5300.00"),
+    ar_targets: list[tuple[str, ...]] = [
+        # (客户名, 净余额, 0-30, 31-60, 61-90, 91+, 预收, 逾1-30, 逾31-60, 逾61+)
+        (
+            "城南·优选连锁总仓", "48600.00", "22000.00", "14600.00",
+            "8000.00", "4000.00", "0.00", "8000.00", "4000.00", "0.00",
+        ),
+        (
+            "城东·优鲜量贩超市", "36200.00", "18200.00", "9000.00",
+            "5500.00", "3500.00", "0.00", "5500.00", "3500.00", "0.00",
+        ),
+        (
+            "城西·合众二批商行", "29400.00", "10400.00", "7000.00",
+            "6000.00", "6000.00", "0.00", "7000.00", "6000.00", "6000.00",
+        ),
+        (
+            "城南·盛华连锁超市", "26800.00", "16800.00", "7000.00",
+            "3000.00", "0.00", "0.00", "3000.00", "0.00", "0.00",
+        ),
+        (
+            "城北·万家汇综合商超", "21500.00", "13500.00", "5000.00",
+            "3000.00", "0.00", "0.00", "0.00", "0.00", "0.00",
+        ),
+        (
+            "城东·恒泰副食商行", "18900.00", "8900.00", "4500.00",
+            "3000.00", "2500.00", "0.00", "4500.00", "3000.00", "2500.00",
+        ),
+        (
+            "城南·云帆副食批发", "16400.00", "11400.00", "5000.00",
+            "0.00", "0.00", "0.00", "0.00", "0.00", "0.00",
+        ),
+        (
+            "城北·润泽副食批发", "12800.00", "9800.00", "4000.00",
+            "0.00", "0.00", "1000.00", "0.00", "0.00", "0.00",
+        ),
+        (
+            "城东·悦邻旗舰超市", "11200.00", "11200.00", "0.00",
+            "0.00", "0.00", "0.00", "0.00", "0.00", "0.00",
+        ),
+        (
+            "城西·丰泽量贩超市", "9600.00", "6600.00", "3000.00",
+            "0.00", "0.00", "0.00", "0.00", "0.00", "0.00",
+        ),
+        (
+            "城南·绿洲生活广场", "7400.00", "7400.00", "0.00",
+            "0.00", "0.00", "0.00", "0.00", "0.00", "0.00",
+        ),
+        (
+            "城东·锦园生鲜百货", "5300.00", "5300.00", "0.00",
+            "0.00", "0.00", "0.00", "0.00", "0.00", "0.00",
+        ),
     ]
-    for c_name, bal in ar_targets:
+    for c_name, bal, b0, b1, b2, b3, cred, ov1, ov2, ov3 in ar_targets:
         ar_snapshots.append(
             {
                 "snapshot_date": DEMO_AS_OF.isoformat(),
                 "customer_name": c_name,
                 "balance": bal,
+                "snapshot_scope": "full",
+                "bucket_0_30": b0,
+                "bucket_31_60": b1,
+                "bucket_61_90": b2,
+                "bucket_91_plus": b3,
+                "bucket_unknown": "0.00",
+                "credit_balance": cred,
+                "overdue_1_30": ov1,
+                "overdue_31_60": ov2,
+                "overdue_61_plus": ov3,
+                "overdue_unknown": "0.00",
             }
         )
+
+    ap_snapshots: list[dict[str, Any]] = [
+        {
+            "snapshot_date": DEMO_AS_OF.isoformat(),
+            "snapshot_scope": "full",
+            "supplier_code": "SUP-DEMO-BEV",
+            "supplier_name": "星河饮品有限公司",
+            "brand_code": "饮料",
+            "balance": "68000.00",
+            "payable": "88000.00",
+            "prepayment": "20000.00",
+            "overdue": "12000.00",
+            "due_7d": "26000.00",
+            "due_30d": "34000.00",
+            "due_later": "16000.00",
+            "due_unknown": "0.00",
+        },
+        {
+            "snapshot_date": DEMO_AS_OF.isoformat(),
+            "snapshot_scope": "full",
+            "supplier_code": "SUP-DEMO-DRY",
+            "supplier_name": "晨光乳业有限公司",
+            "brand_code": "乳品",
+            "balance": "54000.00",
+            "payable": "54000.00",
+            "prepayment": "0.00",
+            "overdue": "0.00",
+            "due_7d": "18000.00",
+            "due_30d": "24000.00",
+            "due_later": "12000.00",
+            "due_unknown": "0.00",
+        },
+        {
+            "snapshot_date": DEMO_AS_OF.isoformat(),
+            "snapshot_scope": "full",
+            "supplier_code": "SUP-DEMO-SNK",
+            "supplier_name": "乐享食品有限公司",
+            "brand_code": "休闲食品",
+            "balance": "31500.00",
+            "payable": "31500.00",
+            "prepayment": "0.00",
+            "overdue": "0.00",
+            "due_7d": "9500.00",
+            "due_30d": "14000.00",
+            "due_later": "5000.00",
+            "due_unknown": "3000.00",
+        },
+        {
+            "snapshot_date": DEMO_AS_OF.isoformat(),
+            "snapshot_scope": "full",
+            "supplier_code": "SUP-DEMO-OIL",
+            "supplier_name": "丰年粮油有限公司",
+            "brand_code": "粮油调味",
+            "balance": "-35000.00",
+            "payable": "0.00",
+            "prepayment": "35000.00",
+            "overdue": "0.00",
+            "due_7d": "0.00",
+            "due_30d": "0.00",
+            "due_later": "0.00",
+            "due_unknown": "0.00",
+        },
+        {
+            "snapshot_date": DEMO_AS_OF.isoformat(),
+            "snapshot_scope": "full",
+            "supplier_code": "SUP-DEMO-HHC",
+            "supplier_name": "洁净日化有限公司",
+            "brand_code": "日化洗护",
+            "balance": "19500.00",
+            "payable": "19500.00",
+            "prepayment": "0.00",
+            "overdue": "0.00",
+            "due_7d": "4500.00",
+            "due_30d": "9000.00",
+            "due_later": "6000.00",
+            "due_unknown": "0.00",
+        },
+    ]
 
     for doc_no, bdate_s, store_name, order_total in sep_orders_for_pay[:22]:
         pay_no = f"PAY-{payment_seq}"
@@ -1054,6 +1185,7 @@ def build_demo_package() -> StandardPackage:
             "purchase_orders": purchase_orders,
             "purchase_order_lines": purchase_order_lines,
             "ar_snapshots": ar_snapshots,
+            "ap_snapshots": ap_snapshots,
             "payments": payments,
             "payment_allocations": payment_allocations,
             "stock_counts": stock_counts,
@@ -1073,7 +1205,43 @@ def build_demo_package() -> StandardPackage:
 def seed_demo(session: Session) -> int:
     """幂等写入去公司化全功能可视化演示租户，返回 batch_id。"""
     package = build_demo_package()
-    batch_id = import_package(session, package).batch_id
+    imp_res = import_package(session, package)
+    batch_id = imp_res.batch_id
+    if imp_res.skipped_as_duplicate:
+        has_demo_ap = bool(
+            session.scalar(
+                text("SELECT 1 FROM std_ap_snapshots WHERE tenant_id = :t LIMIT 1"),
+                {"t": DEMO_TENANT},
+            )
+        )
+        has_demo_ar_aging = bool(
+            session.scalar(
+                text(
+                    "SELECT 1 FROM std_ar_snapshots"
+                    " WHERE tenant_id = :t AND aging_source = 'erp_native' LIMIT 1"
+                ),
+                {"t": DEMO_TENANT},
+            )
+        )
+        if not has_demo_ap or not has_demo_ar_aging:
+            heal_idx = int(
+                session.scalar(
+                    text("SELECT COUNT(*) FROM sync_batches WHERE tenant_id = :t"),
+                    {"t": DEMO_TENANT},
+                )
+                or 0
+            )
+            heal_pkg = StandardPackage(
+                tenant_id=DEMO_TENANT,
+                batch_hash=f"{DEMO_BATCH_HASH}-wo55-heal-{heal_idx}",
+                data_cutoff_at=package.data_cutoff_at,
+                exporter_name=package.exporter_name,
+                tables={
+                    "ar_snapshots": list(package.tables.get("ar_snapshots") or []),
+                    "ap_snapshots": list(package.tables.get("ap_snapshots") or []),
+                },
+            )
+            import_package(session, heal_pkg)
 
     # 同步写入 2026-08 / 2026-09 厂家返利与费用台账（幂等 UPSERT）
     fee_rows = (

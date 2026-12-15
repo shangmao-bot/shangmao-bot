@@ -47,6 +47,7 @@ _DEMO_ADVISOR_INTENTS: tuple[tuple[str, str], ...] = (
     ("top_products_customers", "最近哪些商品最好卖，哪些重点老店停购了需要回访？"),
     ("inventory_expiry", "仓库里有哪些快过期卖不完的货和过期死货需要处理？"),
     ("expenses", "现在客户欠款、回款和费用花了多少？"),
+    ("working_capital", "现在经营资金占了多少钱，应收账龄和应付到期怎么分布？"),
     ("safety_floor", "帮我查一下资金风险和账本数据有没有错漏。"),
     ("efficiency", "业务员团队最近业绩和开单率排行怎么样？"),
     ("fulfillment", "仓配订单履约率、48小时发货率和盘点差异怎么样？"),
@@ -259,8 +260,9 @@ _SHIM_TEMPLATE = """/* 啄客AI UI 2.0 离线演示适配层（零服务器、�
   function classifyOfflineIntent(msg, explicitIntent) {
     const valid = [
       "overview", "alerts", "margin_waterfall", "attribution", "today_actions",
-      "top_products_customers", "inventory_expiry", "expenses", "safety_floor",
-      "efficiency", "fulfillment", "weekly", "growth_meta_diagnosis", "help",
+      "top_products_customers", "inventory_expiry", "expenses", "working_capital",
+      "safety_floor", "efficiency", "fulfillment", "weekly", "growth_meta_diagnosis",
+      "help",
     ];
     if (explicitIntent && valid.indexOf(String(explicitIntent).toLowerCase()) >= 0) {
       return String(explicitIntent).toLowerCase();
@@ -301,6 +303,11 @@ _SHIM_TEMPLATE = """/* 啄客AI UI 2.0 离线演示适配层（零服务器、�
         ["临期清库", 8], ["快过期", 9], ["卖不完", 7], ["过期死货", 8], ["临期", 7],
         ["死货", 7], ["过期", 6], ["效期", 6], ["库存", 6], ["积压", 6],
         ["缺货", 6], ["断货", 6], ["清库", 6], ["采购", 5], ["补货", 5], ["仓库", 4],
+      ]],
+      ["working_capital", [
+        ["经营资金占用", 12], ["资金占用", 11], ["占了多少钱", 10], ["占压", 9],
+        ["应收账龄", 11], ["账龄", 9], ["应付账款", 10], ["应付到期", 11],
+        ["应付", 8], ["预付厂家", 10], ["预付款", 9], ["90天以上", 10], ["91天", 10],
       ]],
       ["expenses", [
         ["应收账款", 8], ["客户欠款", 8], ["费用投产", 8], ["花了多少", 7], ["应收", 6],
@@ -995,6 +1002,7 @@ def export_standalone_demo_html(output_path: Path) -> dict[str, Any]:
         "module_renderer.js",
         "ai_advisor.js",
         "target_profit.js",
+        "working_capital.js",
         "app.js",
         "unified_nav.js",
     ]
@@ -1070,7 +1078,7 @@ def main() -> None:
         "output",
         type=Path,
         nargs="?",
-        default=Path("zhuoke-ai-v1.7.8-offline-demo.html"),
+        default=Path("zhuoke-ai-v1.7.9-offline-demo.html"),
         help="输出的离线单文件演示 HTML 路径",
     )
     args = parser.parse_args()

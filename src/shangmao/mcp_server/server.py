@@ -398,6 +398,24 @@ def create_shangmao_mcp_server(
             max_skills=max_skills,
         )
 
+    @server.tool(
+        name="get_working_capital_and_aging",
+        description=(
+            "确定性核算应收账龄四档（自然账龄与合同逾期）、应付滚动五档到期节奏与预付厂家款，"
+            "以及经营资金占用（库存+应收+预付-应付）和按店/人/品/渠道/经营单元四分量守恒穿透"
+            "（仅限老板/财务/管理员，严格三态待核≠0）。"
+        ),
+    )
+    @_surface_zero_egress
+    def get_working_capital_and_aging(
+        as_of_date: str = "",
+        unit_dim: str = "store",
+    ) -> dict[str, Any]:
+        return toolset.get_working_capital_and_aging(
+            as_of_date=as_of_date,
+            unit_dim=unit_dim,
+        )
+
     return server
 
 

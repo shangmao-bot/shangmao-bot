@@ -40,6 +40,7 @@ from shangmao.auth.viewer import (
     SENSITIVE_SALES_KEY_FRAGMENTS,
     contains_sensitive_keys,
 )
+from shangmao.finance.working_capital import query_working_capital_report
 from shangmao.ontology.concepts import (
     _same_session_disclosure,
     dead_lot_applies_as_of,
@@ -136,20 +137,23 @@ def query_finance(
         dim_key=filters.dim_key,
     )
     orders_without_lines = (not l1_ok) and _has_orders_without_lines(session, viewer)
-    if not l1_ok and not orders_without_lines:
+    has_ar_pre = table_has_rows(session, viewer, "std_ar_snapshots")
+    has_ap_pre = table_has_rows(session, viewer, "std_ap_snapshots")
+    financial_only = (not l1_ok) and (not orders_without_lines) and (has_ar_pre or has_ap_pre)
+    if not l1_ok and not orders_without_lines and not financial_only:
         return TabEnvelope(
             tab="finance",
             meta=_meta(viewer, filters),
             availability=AvailabilityBlock(
                 status="locked",
                 missing_tables=missing,
-                unlock_hint="请先导入 L1 基础销售与客户表以计算期间净销售与毛利",
+                unlock_hint="请先导入 L1 基础销售与客户表，或先导入应收/应付账款快照表解锁财务视角",
             ),
             data={},
             disclosure=_disclosure_out(disc, viewer),
         )
 
-    if orders_without_lines:
+    if orders_without_lines or financial_only:
         summary: dict[str, Any] = {
             "gross_sales_cents": None,
             "returns_cents": None,
@@ -185,12 +189,14 @@ def query_finance(
     gp1_rounding_diff = int(summary.get("gp1_rounding_diff_cents", 0))
 
     has_ledger = table_has_rows(session, viewer, "fin_fee_ledger")
-    has_ar = table_has_rows(session, viewer, "std_ar_snapshots")
+    has_ar = has_ar_pre
+    has_ap = has_ap_pre
     has_payments = table_has_rows(session, viewer, "std_payments")
     has_settle = table_has_rows(session, viewer, "std_settlements")
     has_fee = table_has_rows(session, viewer, "std_fee_items")
     gp2_applicable = (
         (not orders_without_lines)
+        and (not financial_only)
         and (not has_scope_filters(filters))
         and is_whole_calendar_months(filters.period_start, filters.period_end, filters.as_of_date)
         and (gp1_opt is not None)
@@ -205,9 +211,12 @@ def query_finance(
             session, viewer.tenant_id, filters.period_start, filters.as_of_date, gp1_opt
         )
 
-    ar_cents: int | None = None
-    ar_date: str | None = None
-    if has_ar:
+    wc_report = query_working_capital_report(
+        session, viewer.tenant_id, filters.as_of_date, role=viewer.role
+    )
+    ar_cents: int | None = wc_report["ar_aging"]["ar_net_balance_cents"]
+    ar_date: str | None = wc_report["ar_aging"]["snapshot_date"]
+    if ar_date is None and has_ar:
         ar_cents, ar_date = ar_balance_cents(session, viewer.tenant_id, filters.as_of_date)
         if ar_date is None:
             ar_cents = None
@@ -559,16 +568,26 @@ def query_finance(
         _settlement_rows_with_links(session, viewer, filters) if has_settle else []
     )
     missing_blocks = []
+    if financial_only:
+        for m_tbl in missing:
+            if m_tbl not in missing_blocks:
+                missing_blocks.append(m_tbl)
     if orders_without_lines:
         missing_blocks.append("std_sales_order_lines")
     if not has_ledger:
         missing_blocks.append("fin_fee_ledger")
     if not has_ar:
         missing_blocks.append("std_ar_snapshots")
+    if not has_ap:
+        missing_blocks.append("std_ap_snapshots")
     if missing_allocations:
         missing_blocks.append("std_payment_allocations")
     if not has_settle:
         missing_blocks.append("std_settlements")
+
+    wc_kpi = wc_report["working_capital"]
+    ar_aging_nat = wc_report["ar_aging"].get("natural_aging") or {}
+    ap_mat = wc_report["ap_maturity"].get("maturity") or {}
 
     return TabEnvelope(
         tab="finance",
@@ -577,14 +596,18 @@ def query_finance(
             status="ready" if not missing_blocks else "partial",
             missing_tables=missing_blocks,
             unlock_hint=(
-                "当前订单均处于待核/待财务确认或挂起状态，无已确认销售明细行，销售额与毛利一均保持待核"
-                if orders_without_lines
+                "当前仅导入应收/应付等财务快照表，已开放已核资金与账龄分析，补齐销售表后自动解锁损益毛利"
+                if financial_only
                 else (
-                    f"期间有 {missing_allocations} 张收款单缺少核销明细，核销总额待核"
-                    if missing_allocations
-                    else ""
-                    if not missing_blocks
-                    else "部分财务模块尚未接入，已按实际有数区块展示，缺数模块呈待接入状态"
+                    "当前订单均处于待核/待财务确认或挂起状态，无已确认销售明细行，销售额与毛利一均保持待核"
+                    if orders_without_lines
+                    else (
+                        f"期间有 {missing_allocations} 张收款单缺少核销明细，核销总额待核"
+                        if missing_allocations
+                        else ""
+                        if not missing_blocks
+                        else "部分财务模块尚未接入，已按实际有数区块展示，缺数模块呈待接入状态"
+                    )
                 )
             ),
         ),
@@ -613,10 +636,21 @@ def query_finance(
                 "ar_snapshot_date": ar_date,
                 "payment_total_cents": payment_total_cents if has_payments else None,
                 "allocated_total_cents": allocated_total_cents,
+                "working_capital_cents": wc_kpi["working_capital_cents"],
+                "working_capital_status": wc_kpi["status"],
+                "working_capital_basis": wc_kpi["basis"],
+                "payable_total_cents": wc_kpi["payable_total_cents"],
+                "prepayment_total_cents": wc_kpi["prepayment_total_cents"],
+                "ap_net_balance_cents": wc_kpi["ap_net_balance_cents"],
+                "known_inv_plus_ar_subtotal_cents": wc_kpi["known_inv_plus_ar_subtotal_cents"],
+                "ar_91_plus_cents": ar_aging_nat.get("bucket_91_plus_cents"),
+                "ap_overdue_cents": ap_mat.get("overdue_cents"),
+                "ap_due_7d_cents": ap_mat.get("due_7d_cents"),
             },
             "blocks": {
                 "fee_ledger_ready": has_ledger,
                 "ar_ready": has_ar,
+                "ap_ready": has_ap,
                 "payments_ready": has_payments,
                 "settlements_ready": has_settle,
             },
@@ -629,6 +663,7 @@ def query_finance(
             "recalc_diffs": diff_rows,
             "ar_customers": ar_top,
             "settlements": settlements,
+            "working_capital_report": wc_report,
         },
         disclosure=_disclosure_out(disc, viewer),
     )

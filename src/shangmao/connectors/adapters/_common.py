@@ -409,3 +409,143 @@ def _split_reps(raw: Any) -> list[str]:
         if t and t not in ("无", "-", "—", "none", "null"):
             out.append(t)
     return out
+
+
+_AR_AGING_FIELD_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("bucket_0_30", ("bucket_0_30", "0-30天", "0~30天", "30天以内", "30天内", "0-30")),
+    ("bucket_31_60", ("bucket_31_60", "31-60天", "31~60天", "31-60")),
+    ("bucket_61_90", ("bucket_61_90", "61-90天", "61~90天", "61-90")),
+    (
+        "bucket_91_plus",
+        ("bucket_91_plus", "bucket_90_plus", "91天以上", "90天以上", "90+", "91+", "超90天"),
+    ),
+    ("bucket_unknown", ("bucket_unknown", "未知账龄", "无日期账龄", "缺日期余额")),
+    ("credit_balance", ("credit_balance", "预收余额", "贷方余额", "预收款")),
+    ("overdue_1_30", ("overdue_1_30", "逾期1-30天", "逾期1~30天", "逾期30天内")),
+    ("overdue_31_60", ("overdue_31_60", "逾期31-60天", "逾期31~60天")),
+    (
+        "overdue_61_plus",
+        ("overdue_61_plus", "overdue_60_plus", "逾期61天以上", "逾期60天以上", "超60天逾期"),
+    ),
+    ("overdue_unknown", ("overdue_unknown", "缺账期余额", "逾期未知")),
+)
+
+_AP_OPTIONAL_MONEY_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("payable", ("payable", "应付毛额", "应付款", "应付货款", "货款应付")),
+    ("prepayment", ("prepayment", "预付款", "预付厂家款", "预付余额", "预付货款")),
+    ("overdue", ("overdue", "已逾期", "逾期应付", "已到期未付")),
+    ("due_7d", ("due_7d", "0-7天", "本周到期", "7天内到期", "0-7天到期")),
+    ("due_30d", ("due_30d", "8-30天", "本月到期", "30天内到期", "8-30天到期")),
+    ("due_later", ("due_later", "31天以上", "其余", "其余到期", "30天以上到期")),
+    ("due_unknown", ("due_unknown", "缺到期日", "缺到期日待核", "未知到期")),
+)
+
+
+def _pick_first_present(row: dict[str, Any], aliases: tuple[str, ...]) -> Any:
+    for key in aliases:
+        if key in row and row[key] not in (None, ""):
+            return row[key]
+    return None
+
+
+def _clean_currency_raw(raw: Any) -> Any:
+    if isinstance(raw, str):
+        return raw.strip().lstrip("¥￥").strip()
+    return raw
+
+
+def extract_ar_aging_extras(
+    row: dict[str, Any],
+) -> tuple[dict[str, Decimal], str | None, list[str]]:
+    """从应收快照行解析可选自然账龄、贷方预收与合同逾期列（纯 Decimal，坏数报错）。"""
+    parsed: dict[str, Decimal] = {}
+    bad_fields: list[str] = []
+    for field_name, aliases in _AR_AGING_FIELD_ALIASES:
+        raw = _pick_first_present(row, aliases)
+        if raw is None:
+            continue
+        dec, bad = parse_optional_decimal(_clean_currency_raw(raw))
+        if bad or dec is None:
+            bad_fields.append(f"{field_name}={raw!r}")
+            continue
+        if dec < Decimal(0):
+            bad_fields.append(f"{field_name}<0({raw!r})")
+            continue
+        parsed[field_name] = dec
+    scope_raw = str(
+        _pick_first_present(row, ("snapshot_scope", "快照范围", "覆盖范围")) or ""
+    ).strip().lower()
+    scope = scope_raw if scope_raw in ("full", "partial") else None
+    return parsed, scope, bad_fields
+
+
+def extract_ap_snapshot_dict(
+    row: dict[str, Any],
+    *,
+    default_snapshot_date: str | None,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """从应付快照行解析标准 ap_snapshots 字典（纯 Decimal，坏数与负毛额 Fail-Closed）。"""
+    errors: list[str] = []
+    sup_name = str(
+        _pick_first_present(
+            row, ("supplier_name", "供应商名称", "供应商", "往来单位", "厂家名称")
+        )
+        or ""
+    ).strip()
+    if not sup_name:
+        return None, errors
+    sup_code = str(
+        _pick_first_present(row, ("supplier_code", "供应商编码", "供应商ID", "往来编码")) or ""
+    ).strip()
+    bal_raw = _pick_first_present(
+        row, ("balance", "期末余额", "应付余额", "当前应付", "往来余额")
+    )
+    if bal_raw is None:
+        return None, errors
+    bal_dec, bal_bad = parse_optional_decimal(_clean_currency_raw(bal_raw))
+    if bal_bad or bal_dec is None:
+        errors.append(f"{sup_name}:balance={bal_raw!r}")
+        return None, errors
+    snap_raw = str(
+        _pick_first_present(row, ("snapshot_date", "快照日期", "截止日期", "日期")) or ""
+    ).strip()
+    snap_date = (
+        snap_raw[:10]
+        if len(snap_raw) >= 10 and snap_raw[4:5] == "-"
+        else default_snapshot_date
+    )
+    if not snap_date:
+        errors.append(f"{sup_name}:missing_snapshot_date")
+        return None, errors
+
+    out: dict[str, Any] = {
+        "snapshot_date": snap_date,
+        "supplier_name": sup_name,
+        "balance": _fmt_yuan(bal_dec),
+    }
+    if sup_code:
+        out["supplier_code"] = sup_code
+    brand_raw = str(
+        _pick_first_present(row, ("brand_code", "brand", "品牌", "品牌编码")) or ""
+    ).strip()
+    if brand_raw:
+        out["brand_code"] = brand_raw
+    party_raw = str(_pick_first_present(row, ("party_key",)) or "").strip()
+    if party_raw:
+        out["party_key"] = party_raw
+    scope_raw = str(
+        _pick_first_present(row, ("snapshot_scope", "快照范围", "覆盖范围")) or ""
+    ).strip().lower()
+    if scope_raw in ("full", "partial"):
+        out["snapshot_scope"] = scope_raw
+
+    for field_name, aliases in _AP_OPTIONAL_MONEY_ALIASES:
+        raw = _pick_first_present(row, aliases)
+        if raw is None:
+            continue
+        dec, bad = parse_optional_decimal(_clean_currency_raw(raw))
+        if bad or dec is None or dec < Decimal(0):
+            errors.append(f"{sup_name}:{field_name}={raw!r}")
+            continue
+        out[field_name] = _fmt_yuan(dec)
+    return out, errors

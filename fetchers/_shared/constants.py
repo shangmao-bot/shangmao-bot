@@ -23,6 +23,7 @@ INVENTORY_CSV = os.path.join(DATA_DIR, "inventory.csv")
 STORES_CSV = os.path.join(DATA_DIR, "stores.csv")
 # 扩展财务/采购/仓配标准文件（可选，由具备对应只读权限的 ERP 抓取器生成）
 RECEIVABLES_CSV = os.path.join(DATA_DIR, "receivables.csv")
+PAYABLES_CSV = os.path.join(DATA_DIR, "payables.csv")
 PAYMENTS_CSV = os.path.join(DATA_DIR, "payments.csv")
 PURCHASES_CSV = os.path.join(DATA_DIR, "purchases.csv")
 FEES_CSV = os.path.join(DATA_DIR, "fees.csv")
@@ -78,11 +79,26 @@ STORES_COLUMNS = [
     "tier", "salesperson", "monthly_target"
 ]
 
-# 扩展标准 CSV 字段（应收快照 / 资金流水与回款 / 采购入库 / 费用支出 / 库存调整异动）
+# 扩展标准 CSV 字段（应收快照 / 应付快照 / 资金流水与回款 / 采购入库 / 费用支出 / 库存调整异动）
 RECEIVABLES_COLUMNS = [
     "snapshot_date", "store_id", "store_name",
     "begin_balance", "period_ar", "period_paid", "balance",
     "days_since_last_sale", "salesman_name", "area_name",
+]
+
+# 应收账龄与合同逾期可选扩展列（与标准 9 表契约向后兼容，ERP 原生提供时写入）
+RECEIVABLES_AGING_OPTIONAL_COLUMNS = [
+    "snapshot_scope",
+    "bucket_0_30", "bucket_31_60", "bucket_61_90", "bucket_91_plus", "bucket_unknown",
+    "credit_balance",
+    "overdue_1_30", "overdue_31_60", "overdue_61_plus", "overdue_unknown",
+]
+
+PAYABLES_COLUMNS = [
+    "snapshot_date", "supplier_code", "supplier_name", "brand_code",
+    "balance", "payable", "prepayment",
+    "overdue", "due_7d", "due_30d", "due_later", "due_unknown",
+    "snapshot_scope",
 ]
 
 PAYMENTS_COLUMNS = [

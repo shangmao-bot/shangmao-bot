@@ -129,6 +129,7 @@ _TABLE_AFFECTED_TABS: dict[str, tuple[str, list[str]]] = {
     "std_stock_counts": ("L2", ["仓配履约与盘点"]),
     "std_stock_count_lines": ("L2", ["仓配履约与盘点"]),
     "std_ar_snapshots": ("L3", ["总览", "财务"]),
+    "std_ap_snapshots": ("L3", ["财务"]),
     "std_payments": ("L3", ["财务"]),
     "std_settlements": ("L3", ["财务", "费用与投产"]),
     "std_settlement_lines": ("L3", ["财务", "费用与投产"]),

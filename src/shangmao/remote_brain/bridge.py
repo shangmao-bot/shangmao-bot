@@ -129,7 +129,12 @@ def _compute_ar_overdue_bucket(
                 a.customer_id,
                 a.snapshot_date,
                 a.balance_cents,
-                COALESCE(e.payment_term_days, c.payment_term_days) AS term_days
+                COALESCE(e.payment_term_days, c.payment_term_days) AS term_days,
+                a.overdue_source,
+                a.overdue_1_30_cents,
+                a.overdue_31_60_cents,
+                a.overdue_61_plus_cents,
+                a.overdue_unknown_cents
             FROM std_ar_snapshots a
             LEFT JOIN std_customers c
               ON c.tenant_id = a.tenant_id AND c.customer_id = a.customer_id
@@ -144,16 +149,28 @@ def _compute_ar_overdue_bucket(
         ),
         params,
     ).all()
-    debtors = [
-        (int(cid), sdate, int(bal or 0), term)
-        for cid, sdate, bal, term in ar_rows
-        if int(bal or 0) > 0
-    ]
-    if not debtors:
-        return "none"
-
+    debtors = []
     max_overdue_days = 0
     has_unknown = False
+    for row in ar_rows:
+        cid, sdate, bal, term, ov_src, ov1, ov2, ov3, ovu = row
+        bal_i = int(bal or 0)
+        if bal_i <= 0:
+            continue
+        if str(ov_src or "") in ("erp_native", "term_derived"):
+            if int(ov3 or 0) > 0:
+                max_overdue_days = max(max_overdue_days, 61)
+            elif int(ov2 or 0) > 0:
+                max_overdue_days = max(max_overdue_days, 31)
+            elif int(ov1 or 0) > 0:
+                max_overdue_days = max(max_overdue_days, 1)
+            elif int(ovu or 0) > 0:
+                has_unknown = True
+            continue
+        debtors.append((int(cid), sdate, bal_i, term))
+    if not debtors and max_overdue_days == 0 and not has_unknown:
+        return "none"
+
     eligible_debtors: list[tuple[int, date, int, int]] = []
     for d_cid, snap_date, bal_cents, raw_term in debtors:
         if raw_term is None or int(raw_term) < 0:

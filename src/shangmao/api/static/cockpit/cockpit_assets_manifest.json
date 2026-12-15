@@ -1,5 +1,5 @@
 {
-  "build_hash": "75db197c543f39f0",
+  "build_hash": "a042c5be253e7e6e",
   "files": {
     "../radar/radar.css": "34c0ff9a1a6b7a04",
     "../radar/radar.js": "7ec3f2c9a3c1f7c3",
@@ -13,7 +13,7 @@
     "ai_advisor.js": "8feb6876a4b756c0",
     "ai_workbench.js": "8c213ddbc4ff095c",
     "api.js": "2886d91478b0332e",
-    "app.js": "1054ae7e2183973c",
+    "app.js": "ce76cc0d0aff7f2f",
     "charts.js": "7cf805341d96eb58",
     "cockpit.css": "1a6e053c86f116f0",
     "echarts.min.js": "b66b25aeb4df84e3",
@@ -22,7 +22,7 @@
     "mobile/mobile_charts.js": "0ea1ad4b6ef21ae6",
     "mobile/mobile_modules.js": "2dd0de558e91e29d",
     "mobile/mobile_ui.js": "67b0780ceaeb17fe",
-    "mobile/mobile_views.js": "3614246991af286a",
+    "mobile/mobile_views.js": "41b7ec1c69c9fd84",
     "mobile_qr.js": "aa415bd47760be1a",
     "module_builder.js": "035337caa9b56a2f",
     "module_renderer.js": "6bf56db7390076c7",
@@ -31,8 +31,9 @@
     "unified_nav.css": "a9bfa3d60999e6de",
     "unified_nav.js": "55c4c383ee73f1b1",
     "updates_center.js": "b4d1909a29e7ec90",
-    "widgets.js": "99c9eaa66fdbb4a7"
+    "widgets.js": "99c9eaa66fdbb4a7",
+    "working_capital.js": "c54dc26262c2a5b1"
   },
   "schema_version": "1",
-  "version": "1.7.8"
+  "version": "1.7.9"
 }

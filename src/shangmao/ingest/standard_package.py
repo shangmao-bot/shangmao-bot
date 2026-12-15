@@ -33,6 +33,7 @@ REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
     "payment_allocations": ("payment_doc_no", "order_doc_no", "amount"),
     "inventory_snapshots": ("snapshot_date", "warehouse_name", "sku", "on_hand"),
     "ar_snapshots": ("snapshot_date", "customer_name", "balance"),
+    "ap_snapshots": ("snapshot_date", "supplier_name", "balance"),
     "purchase_orders": ("doc_no", "business_date", "supplier_name"),
     "purchase_order_lines": ("doc_no", "sku", "trade_unit", "trade_qty", "trade_unit_price",
                              "base_unit", "base_qty"),
@@ -50,6 +51,7 @@ REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
 CUSTOMER_ROLES = ("terminal", "sub_distributor", "chain_hq", "walk_in_pool")
 WAREHOUSE_TYPES = ("main", "van", "damaged", "virtual")
 PO_STATUSES = ("confirmed", "draft", "pending", "cancelled")
+SNAPSHOT_SCOPES = ("full", "partial")
 
 
 class PackageContractError(ValueError):
@@ -91,4 +93,13 @@ def validate_package(pkg: StandardPackage) -> None:
                 if ps not in PO_STATUSES:
                     raise PackageContractError(
                         f"purchase_orders[{i}] 非法 po_status: {row['po_status']!r}"
+                    )
+            if table in ("ar_snapshots", "ap_snapshots") and row.get("snapshot_scope") not in (
+                None,
+                "",
+            ):
+                sc = str(row["snapshot_scope"]).strip().lower()
+                if sc not in SNAPSHOT_SCOPES:
+                    raise PackageContractError(
+                        f"{table}[{i}] 非法 snapshot_scope: {row['snapshot_scope']!r}"
                     )

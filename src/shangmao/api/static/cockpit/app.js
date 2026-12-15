@@ -65,6 +65,7 @@
     std_inventory_moves: "库存出入库流水",
     fin_fee_ledger: "费用与厂家返利台账",
     std_ar_snapshots: "客户应收账款表",
+    std_ap_snapshots: "供应商应付到期表",
     std_payments: "客户收款单",
     std_payment_allocations: "收款核销明细",
     std_settlements: "平台结算单",
@@ -93,6 +94,7 @@
     std_inventory_moves: "让库管导出「库存调拨 / 出入库流水」",
     fin_fee_ledger: "让财务导出「费用与厂家返利台账」",
     std_ar_snapshots: "让财务导出「客户应收账款余额表」",
+    std_ap_snapshots: "让财务导出「供应商应付账款/到期表」",
     std_settlements: "让财务导出「平台结算单与银行回单」",
     std_fee_items: "让财务导出「期间费用明细表」",
   };
@@ -3783,22 +3785,50 @@
         ? `<div style="margin-top:14px">${card("期间费用构成", `<p class="sub" style="padding:10px 4px">${esc(d.fee_mix_scope_note)}</p>`, "整月全盘口径")}</div>`
         : "");
 
+    const wcCard = k.working_capital_cents != null
+      ? moneyKpiBox(
+          "经营资金占用",
+          k.working_capital_cents,
+          k.working_capital_basis === "full_four_component"
+            ? `应付 ${fmtMoneyText(k.payable_total_cents)} · 预付 ${fmtMoneyText(k.prepayment_total_cents)}`
+            : "往来净额口径（毛额待核）",
+          "",
+          k.ap_overdue_cents > 0 ? "r" : "b",
+          {
+            badgeText: k.ap_overdue_cents > 0 ? "含逾期应付" : "库存+应收+预付−应付",
+            badgeCls: k.ap_overdue_cents > 0 ? "p-r" : "p-g",
+          },
+        )
+      : kpiBox(
+          "经营资金占用",
+          "待核",
+          k.known_inv_plus_ar_subtotal_cents != null
+            ? `库存已核+应收 ${fmtMoneyText(k.known_inv_plus_ar_subtotal_cents)}（缺应付或未核库存）`
+            : "补齐库存快照成本、应收与应付后核算",
+          "warn",
+          "o",
+          { badgeText: "待核", badgeCls: "p-o" },
+        );
+
     return `
       ${env.availability.status === "partial" ? missBox("部分财务报表", env.availability) : ""}
-      ${sec("01", "核心财务损益与应收", "金额按万规整 · 悬停查看精确到分原值")}
-      <div class="grid g4">
+      ${sec("01", "核心财务损益与资金占用", "金额按万规整 · 悬停查看精确到分原值")}
+      <div class="grid ${kpiGridClass(5)}">
         ${moneyKpiBox("净销售额", k.net_sales_cents, `退前 ${fmtMoneyText(k.gross_sales_cents)} · 退货 ${fmtMoneyText(k.returns_cents)}`, "", "b", { badgeText: "净销口径", badgeCls: "p-b" })}
         ${gp1Card}
         ${gp2Card}
         ${b.ar_ready ? moneyKpiBox("最新应收余额", k.ar_balance_cents, `快照 ${k.ar_snapshot_date || "—"}` + (b.payments_ready ? ` · 收款 ${fmtMoneyText(k.payment_total_cents)}` : ""), "", "o", { badgeText: "应收敞口", badgeCls: "p-o" }) : kpiBox("应收余额", "未接入", "待补客户应收表", "", "n", { badgeText: "未接入", badgeCls: "p-n" })}
+        ${wcCard}
       </div>
-      ${sec("02", "损益瀑布桥与区域分布")}
+      ${sec("02", "应收账龄分档、应付到期节奏与经营资金占用", "只做真实归属 · 四分量守恒对齐")}
+      <div id="fn-working-capital-slot"></div>
+      ${sec("03", "损益瀑布桥与区域分布")}
       <div class="grid g2">
         ${card("损益瀑布桥（毛销售 → 毛利一 → 毛利二）", '<div id="fn-waterfall" class="ch"></div>', "")}
         ${card(dimTitle, `<div class="tw"><table><thead><tr>${hasDimGp ? "<th>区域 / 维度</th><th>净销售额</th><th>毛利一</th><th>毛利率</th><th>缺成本行</th><th>缺成本收入</th>" : "<th>区域 / 维度</th><th>净销售额</th><th>销售行数</th>"}</tr></thead><tbody>${dimRows || `<tr><td colspan="${hasDimGp ? 6 : 3}" class="l">暂无区域数据</td></tr>`}</tbody></table></div>`, dimMeta)}
       </div>
       ${feeMixBlock}
-      ${sec("03", "冻结对账差异与客户应收")}
+      ${sec("04", "冻结对账差异与客户应收")}
       <div class="grid g2">
         ${card("月结冻结快照与跨月反过账差异", `<div class="tw"><table class="tbl-compact"><thead><tr><th>指标</th><th>期间</th><th>原冻结</th><th>重算值</th><th>差异</th><th class="l">变动原单</th></tr></thead><tbody>${diffRows || '<tr><td colspan="6" class="l">暂无跨月反过账差异</td></tr>'}</tbody></table></div>` + (frozenRows ? `<div class="tw" style="margin-top:10px"><table class="tbl-compact"><thead><tr><th>已冻结指标</th><th>期间</th><th>冻结值</th><th>截数时点</th></tr></thead><tbody>${frozenRows}</tbody></table></div>` : ""))}
         ${b.ar_ready ? card("客户应收余额排行", `<div class="tw"><table><thead><tr><th>客户</th><th>快照日</th><th>应收余额</th></tr></thead><tbody>${arRows || '<tr><td colspan="3" class="l">暂无应收明细</td></tr>'}</tbody></table></div>`) : missBox("客户应收账款", { missing_tables: ["std_ar_snapshots"], missing_dimensions: [], unlock_hint: "导入客户应收余额表后展示客户欠款排行" })}
@@ -3808,6 +3838,9 @@
 
   function mountFinanceCharts(env) {
     if (env.availability.status === "locked") return;
+    if (global.SMBWorkingCapital && $("fn-working-capital-slot")) {
+      global.SMBWorkingCapital.mount($("fn-working-capital-slot"), env.data.working_capital_report, C.fmtYuan);
+    }
     const wfRows = (env.data.waterfall || []).map((s) => ({
       ...s,
       displayLabel: BIZ_WF_LABELS[s.label] || s.label,

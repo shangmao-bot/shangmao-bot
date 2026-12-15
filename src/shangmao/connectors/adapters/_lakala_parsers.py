@@ -56,6 +56,20 @@ _STD_STORE_CSV_HEADER_SETS: tuple[tuple[str, ...], ...] = (
     ("store_id", "store_name"),
     ("customer_code", "store_name"),
 )
+_STD_AR_CSV_HEADER_SETS: tuple[tuple[str, ...], ...] = (
+    ("store_name", "balance"),
+    ("customer_name", "balance"),
+    ("结算单位", "期末余额"),
+    ("客户名称", "期末余额"),
+    ("客户名称", "应收余额"),
+)
+_STD_AP_CSV_HEADER_SETS: tuple[tuple[str, ...], ...] = (
+    ("supplier_name", "balance"),
+    ("供应商", "期末余额"),
+    ("供应商名称", "期末余额"),
+    ("供应商", "应付余额"),
+    ("供应商名称", "应付余额"),
+)
 _STD_PROMO_CSV_HEADER_SETS: tuple[tuple[str, ...], ...] = (
     ("promotion_id", "name"),
     ("promotion_id", "type"),

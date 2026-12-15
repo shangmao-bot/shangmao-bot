@@ -25,7 +25,11 @@ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
-from shangmao.connectors.adapters._common import _normalize_po_status
+from shangmao.connectors.adapters._common import (
+    _normalize_po_status,
+    extract_ap_snapshot_dict,
+    extract_ar_aging_extras,
+)
 from shangmao.ingest.standard_package import StandardPackage
 from shangmao.ontology.discovery_probes import clean_rep_tokens, clean_single_rep_ref
 
@@ -416,6 +420,7 @@ def build_standard_package_from_dealer_bundle(
     inv_path = bundle_dir / "inventory.csv"
     stores_path = bundle_dir / "stores.csv"
     receivables_path = bundle_dir / "receivables.csv"
+    payables_path = bundle_dir / "payables.csv"
     payments_path = bundle_dir / "payments.csv"
     purchases_path = bundle_dir / "purchases.csv"
     fees_path = bundle_dir / "fees.csv"
@@ -424,7 +429,14 @@ def build_standard_package_from_dealer_bundle(
     core_csvs = [p for p in (sales_path, inv_path, stores_path) if p.is_file()]
     optional_csvs = [
         p
-        for p in (receivables_path, payments_path, purchases_path, fees_path, moves_path)
+        for p in (
+            receivables_path,
+            payables_path,
+            payments_path,
+            purchases_path,
+            fees_path,
+            moves_path,
+        )
         if p.is_file()
     ]
     existing_csvs = [*core_csvs, *optional_csvs]
@@ -463,6 +475,7 @@ def build_standard_package_from_dealer_bundle(
     inv_rows = _read_csv_rows(inv_path)
     store_rows = _read_csv_rows(stores_path)
     receivable_rows = _read_csv_rows(receivables_path)
+    payable_rows = _read_csv_rows(payables_path)
     payment_rows = _read_csv_rows(payments_path)
     purchase_rows = _read_csv_rows(purchases_path)
     fee_rows = _read_csv_rows(fees_path)
@@ -481,6 +494,7 @@ def build_standard_package_from_dealer_bundle(
     }
     for opt_path, opt_data in (
         (receivables_path, receivable_rows),
+        (payables_path, payable_rows),
         (payments_path, payment_rows),
         (purchases_path, purchase_rows),
         (fees_path, fee_rows),
@@ -1407,8 +1421,8 @@ def build_standard_package_from_dealer_bundle(
             snap_row["available"] = _fmt_qty(item["available_dec"])
         inventory_snapshots.append(snap_row)
 
-    # 3b. 客户应收快照（receivables.csv → std_ar_snapshots）
-    ar_agg: dict[tuple[str, str], Decimal] = {}
+    # 3b. 客户应收快照（receivables.csv → std_ar_snapshots，含可选原生账龄/逾期）
+    ar_agg: dict[tuple[str, str], dict[str, Any]] = {}
     malformed_ar_rows: list[str] = []
     for ar_idx, r in enumerate(receivable_rows, start=1):
         bal, bal_bad = _parse_decimal_checked(r.get("balance"))
@@ -1423,27 +1437,81 @@ def build_standard_package_from_dealer_bundle(
         name = (r.get("store_name") or "").strip()
         if not code and not name:
             continue
+        extras, row_scope, bad_extras = extract_ar_aging_extras(r)
+        if bad_extras:
+            malformed_ar_rows.append(f"第{ar_idx}行({', '.join(bad_extras[:3])})")
+            continue
         c_name = _ensure_customer(code, name, route=(r.get("area_name") or "").strip())
         # 应收快照行上的 salesman_name 不污染 stores 主档归属 std_assignments
         snap_d = _parse_date(r.get("snapshot_date"))
         if not snap_d:
             snap_d = fallback_day = default_snap_date
         ar_key = (snap_d, c_name)
-        ar_agg[ar_key] = ar_agg.get(ar_key, Decimal("0")) + bal
+        slot = ar_agg.get(ar_key)
+        if slot is None:
+            ar_agg[ar_key] = {
+                "balance": bal,
+                "extras": dict(extras),
+                "has_aging": bool(extras),
+                "aging_mixed": False,
+                "scope": row_scope or "full",
+            }
+        else:
+            slot["balance"] += bal
+            if row_scope == "partial":
+                slot["scope"] = "partial"
+            if bool(extras) != bool(slot["has_aging"]):
+                slot["aging_mixed"] = True
+            for ek, ev in extras.items():
+                slot["extras"][ek] = slot["extras"].get(ek, Decimal("0")) + ev
     if malformed_ar_rows:
         raise ValueError(
-            f"receivables.csv 存在 {len(malformed_ar_rows)} 行非法应收余额格式"
+            f"receivables.csv 存在 {len(malformed_ar_rows)} 行非法应收或账龄金额格式"
             f"（{', '.join(malformed_ar_rows[:5])}），严禁静默丢行或清零"
         )
 
-    ar_snapshots: list[dict[str, Any]] = [
-        {
+    ar_snapshots: list[dict[str, Any]] = []
+    for (sd, c_name), slot in ar_agg.items():
+        ar_item: dict[str, Any] = {
             "snapshot_date": sd,
             "customer_name": c_name,
-            "balance": _fmt_yuan(bal_dec),
+            "balance": _fmt_yuan(slot["balance"]),
+            "snapshot_scope": slot["scope"],
         }
-        for (sd, c_name), bal_dec in ar_agg.items()
-    ]
+        if slot["aging_mixed"]:
+            ar_item["aging_source"] = "conflict"
+        elif slot["extras"]:
+            for ek, ev in slot["extras"].items():
+                ar_item[ek] = _fmt_yuan(ev)
+        ar_snapshots.append(ar_item)
+
+    # 3b2. 供应商应付/预付快照（payables.csv → std_ap_snapshots）
+    ap_snapshots: list[dict[str, Any]] = []
+    malformed_ap_rows: list[str] = []
+    seen_ap_keys: set[tuple[str, str]] = set()
+    for ap_idx, r in enumerate(payable_rows, start=1):
+        ap_rec, ap_errs = extract_ap_snapshot_dict(
+            r, default_snapshot_date=default_snap_date
+        )
+        if ap_errs:
+            malformed_ap_rows.append(f"第{ap_idx}行({', '.join(ap_errs[:3])})")
+            continue
+        if ap_rec is None:
+            continue
+        ap_k = (
+            str(ap_rec["snapshot_date"]),
+            str(ap_rec.get("supplier_code") or ap_rec["supplier_name"]),
+        )
+        if ap_k in seen_ap_keys:
+            malformed_ap_rows.append(f"第{ap_idx}行(同日同供应商重复:{ap_k[1]})")
+            continue
+        seen_ap_keys.add(ap_k)
+        ap_snapshots.append(ap_rec)
+    if malformed_ap_rows:
+        raise ValueError(
+            f"payables.csv 存在 {len(malformed_ap_rows)} 行非法应付金额或重复行"
+            f"（{', '.join(malformed_ap_rows[:5])}），严禁静默丢行或清零"
+        )
 
     # 3c. 资金收支明细（payments.csv → std_payments + std_bank_receipts + 银行手续费 fee_items）
     # 按 (原单号, 客户哈希, 账户哈希) 全内容确定性分键，零行序依赖，跨批/部分重跑 100% 幂等。
@@ -1956,6 +2024,8 @@ def build_standard_package_from_dealer_bundle(
         tables["inventory_snapshots"] = inventory_snapshots
     if ar_snapshots:
         tables["ar_snapshots"] = ar_snapshots
+    if ap_snapshots:
+        tables["ap_snapshots"] = ap_snapshots
     if payments:
         tables["payments"] = payments
     if bank_receipts:

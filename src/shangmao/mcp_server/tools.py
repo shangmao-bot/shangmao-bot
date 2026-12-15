@@ -53,6 +53,7 @@ from shangmao.diagnosis import (
     classify_query_and_select_skills,
     run_meta_thinking_diagnosis_from_db,
 )
+from shangmao.finance.working_capital import query_working_capital_report
 from shangmao.inventory.expiry_clearance_estimator import evaluate_expiry_clearance
 from shangmao.modules.compiler import execute_module_spec
 from shangmao.modules.store import ModuleNotFoundError, get_module_by_slug, list_visible_modules
@@ -948,6 +949,44 @@ class ShangmaoMcpToolset:
             data = _strip_forbidden_keys_for_role(_json_safe(meta_res.to_dict()), viewer.role)
             _assert_role_clean(data, viewer.role, tool_name="run_growth_meta_diagnosis")
         return _wrap_envelope("run_growth_meta_diagnosis", viewer, data)
+
+    # ── 工具 11：应收账龄、应付到期节奏与经营资金占用（仅 boss/finance/admin）────
+    def get_working_capital_and_aging(
+        self,
+        *,
+        as_of_date: str = "",
+        unit_dim: str = "store",
+    ) -> dict[str, Any]:
+        viewer = self._resolve_viewer()
+        self._assert_zero_egress_allowed(viewer)
+        if viewer.role not in FINANCE_ROLES:
+            raise PermissionError(
+                f"403: 当前岗位（{viewer.role}）无权查看应收账龄、应付到期与经营资金占用"
+                "（仅限老板/财务/管理员）"
+            )
+        eff_day = _parse_optional_date(as_of_date, "as_of_date") or _today_shanghai()
+        norm_dim = (unit_dim or "store").strip().lower()
+        if norm_dim not in ("store", "rep", "product", "channel", "unit"):
+            raise ValueError(f"unit_dim 必须为 store/rep/product/channel/unit，收到: {unit_dim!r}")
+
+        with rls_session(
+            viewer.tenant_id,
+            viewer.user_id,
+            viewer.role,
+            engine=self._eng(),
+            read_only=True,
+            statement_timeout_ms=_MCP_STATEMENT_TIMEOUT_MS,
+        ) as session:
+            rep = query_working_capital_report(
+                session,
+                viewer.tenant_id,
+                eff_day,
+                role=viewer.role,
+                unit_dim=norm_dim,
+            )
+        payload = _json_safe(rep)
+        _assert_role_clean(payload, viewer.role, tool_name="get_working_capital_and_aging")
+        return _wrap_envelope("get_working_capital_and_aging", viewer, payload)
 
 
 __all__ = ["ZERO_EGRESS_BLOCKED_CODE", "ShangmaoMcpToolset", "ZeroEgressBlockedError"]

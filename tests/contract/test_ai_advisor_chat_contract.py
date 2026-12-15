@@ -703,7 +703,7 @@ def test_standalone_demo_html_advisor_matrix_role_isolation_and_period_sync(
     monkeypatch.setenv("SMB_ZERO_EGRESS", "1")
     out_file = tmp_path / "offline_demo_verify.html"
     stats = export_standalone_demo_html(out_file)
-    assert stats["captured_advisor_cells"] == 4 * 4 * 14
+    assert stats["captured_advisor_cells"] == 4 * 4 * 15
 
     html_src = out_file.read_text(encoding="utf-8")
     m = re.search(r"const OFFLINE_ADVISOR = (\{.*?\});\n  const LOGO_URI =", html_src, re.S)
@@ -719,6 +719,7 @@ def test_standalone_demo_html_advisor_matrix_role_isolation_and_period_sync(
                 assert bad_w not in blob, f"离线 ops/{bucket}/{intent} 泄露 {bad_w}: {blob}"
         assert matrix["ops"][bucket]["margin_waterfall"]["engine_mode"] == "permission_denied"
         assert matrix["ops"][bucket]["expenses"]["engine_mode"] == "permission_denied"
+        assert matrix["ops"][bucket]["working_capital"]["engine_mode"] == "permission_denied"
 
         # scm 在全部区间绝不出现毛利/倒挂亏损/应收/费用
         for intent in ("overview", "alerts", "today_actions", "safety_floor"):
@@ -727,6 +728,9 @@ def test_standalone_demo_html_advisor_matrix_role_isolation_and_period_sync(
                 assert bad_w not in blob, f"离线 scm/{bucket}/{intent} 泄露 {bad_w}: {blob}"
         assert matrix["scm"][bucket]["margin_waterfall"]["engine_mode"] == "permission_denied"
         assert matrix["scm"][bucket]["expenses"]["engine_mode"] == "permission_denied"
+        assert matrix["scm"][bucket]["working_capital"]["engine_mode"] == "permission_denied"
+        assert matrix["boss"][bucket]["working_capital"]["engine_mode"] == "offline_demo"
+        assert matrix["finance"][bucket]["working_capital"]["engine_mode"] == "offline_demo"
 
     # 切换 30d 与 all 区间时，overview 与 attribution 返回真实不同区间数据
     assert matrix["boss"]["30d"]["overview"]["reply"] != matrix["boss"]["all"]["overview"]["reply"]

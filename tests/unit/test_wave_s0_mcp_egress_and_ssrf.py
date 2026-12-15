@@ -75,6 +75,7 @@ _TOOLS: dict[str, dict[str, Any]] = {
     "list_and_query_custom_boards": {},
     "get_cockpit_links": {},
     "run_growth_meta_diagnosis": {"query": "老店最近为什么不拿货了"},
+    "get_working_capital_and_aging": {"as_of_date": "2026-06-15", "unit_dim": "store"},
 }
 # 合成经营数据里的店名、品名与金额，任何拦截输出中都不得出现
 _SECRET_MARKERS = (

@@ -74,7 +74,7 @@ _ANALYZE_BATCH_THRESHOLD = 50
 _ANALYZE_STD_TABLES_SQL = (
     "ANALYZE std_sales_orders, std_sales_order_lines, std_products, std_customers, "
     "std_returns, std_return_lines, std_deliveries, std_delivery_lines, "
-    "std_inventory_snapshots, std_ar_snapshots, std_payments, std_fee_items"
+    "std_inventory_snapshots, std_ar_snapshots, std_ap_snapshots, std_payments, std_fee_items"
 )
 logger = logging.getLogger(__name__)
 
@@ -241,6 +241,7 @@ EXTRA_RECONCILED_TABLES: tuple[str, ...] = (
     "purchase_orders",
     "purchase_order_lines",
     "ar_snapshots",
+    "ap_snapshots",
     *FACT_TABLES.keys(),
 )
 ALL_RECONCILED_TABLES: tuple[str, ...] = (
@@ -443,6 +444,38 @@ def measure_batch_db_rows(
                 "         AND prev.doc_type = 'ar_snapshots'"
                 "         AND CAST(prev.payload->>'snapshot_date' AS date) = r.snapshot_date"
                 "         AND prev.payload->>'customer_name' = r.customer_name"
+                "   )"
+            )
+        elif tbl == "ap_snapshots":
+            sql = (
+                "SELECT COUNT(DISTINCT s.snapshot_id)"
+                " FROM std_ap_snapshots s"
+                " JOIN ("
+                "     SELECT DISTINCT"
+                "         CAST(payload->>'snapshot_date' AS date) AS snapshot_date,"
+                "         COALESCE("
+                "             NULLIF(btrim(payload->>'supplier_code'), ''),"
+                "             btrim(payload->>'supplier_name')"
+                "         ) AS raw_key,"
+                "         btrim(payload->>'supplier_name') AS supplier_name"
+                "     FROM raw_documents"
+                "     WHERE tenant_id = :t AND batch_id = :b"
+                "       AND doc_type = 'ap_snapshots'"
+                " ) r"
+                "   ON s.snapshot_date = r.snapshot_date"
+                "  AND (s.supplier_code = r.raw_key OR s.supplier_name = r.supplier_name)"
+                " WHERE s.tenant_id = :t"
+                "   AND NOT EXISTS ("
+                "       SELECT 1 FROM raw_documents prev"
+                "       WHERE prev.tenant_id = :t"
+                "         AND prev.batch_id < :b"
+                "         AND prev.doc_type = 'ap_snapshots'"
+                "         AND CAST(prev.payload->>'snapshot_date' AS date) = r.snapshot_date"
+                "         AND ("
+                "             COALESCE(NULLIF(btrim(prev.payload->>'supplier_code'), ''), '')"
+                "                 = s.supplier_code"
+                "             OR btrim(prev.payload->>'supplier_name') = r.supplier_name"
+                "         )"
                 "   )"
             )
         elif tbl == "payments":
@@ -3663,28 +3696,234 @@ def _map_to_std(
         ).scalar()
         if not was_inserted:
             _record_skip("inventory_snapshots")
+    def _opt_nonneg_cents(row: Mapping[str, Any], key: str, label: str) -> int | None:
+        raw = row.get(key)
+        if raw in (None, ""):
+            return None
+        val = parse_cents(raw, label)
+        if val < 0:
+            raise ImportRejected(f"{label} 不允许为负数: {raw!r}")
+        return val
+
     for r in pkg.tables.get("ar_snapshots", []):
         cid = _customer_id(session, t, r["customer_name"], cust_cache)
         if cid is None:
             raise ImportRejected(f"应收快照引用了不存在的客户: {r['customer_name']}")
+        ar_bal = parse_cents(r["balance"], "balance")
+        ar_scope = str(r.get("snapshot_scope") or "full").strip().lower() or "full"
+        if ar_scope not in ("full", "partial"):
+            raise ImportRejected(f"ar_snapshots.snapshot_scope 非法: {ar_scope!r}")
+        b0 = _opt_nonneg_cents(r, "bucket_0_30", "ar_snapshots.bucket_0_30")
+        b1 = _opt_nonneg_cents(r, "bucket_31_60", "ar_snapshots.bucket_31_60")
+        b2 = _opt_nonneg_cents(r, "bucket_61_90", "ar_snapshots.bucket_61_90")
+        b3 = _opt_nonneg_cents(r, "bucket_91_plus", "ar_snapshots.bucket_91_plus")
+        bu = _opt_nonneg_cents(r, "bucket_unknown", "ar_snapshots.bucket_unknown")
+        cred = _opt_nonneg_cents(r, "credit_balance", "ar_snapshots.credit_balance")
+        any_aging = any(x is not None for x in (b0, b1, b2, b3, bu, cred))
+        explicit_aging_src = str(r.get("aging_source") or "").strip().lower() or None
+        if explicit_aging_src not in (None, "erp_native", "missing", "conflict"):
+            raise ImportRejected(f"ar_snapshots.aging_source 非法: {explicit_aging_src!r}")
+        if not any_aging:
+            aging_src = explicit_aging_src if explicit_aging_src == "conflict" else "missing"
+        else:
+            core_all = all(x is not None for x in (b0, b1, b2, b3))
+            if core_all:
+                bu_eff = bu if bu is not None else 0
+                cred_eff = cred if cred is not None else 0
+                reconciles = (
+                    (b0 or 0) + (b1 or 0) + (b2 or 0) + (b3 or 0) + bu_eff - cred_eff == ar_bal
+                )
+                if reconciles and explicit_aging_src != "conflict":
+                    bu = bu_eff
+                    cred = cred_eff
+                    aging_src = "erp_native"
+                else:
+                    aging_src = "conflict"
+            else:
+                aging_src = "conflict"
+
+        ov1 = _opt_nonneg_cents(r, "overdue_1_30", "ar_snapshots.overdue_1_30")
+        ov2 = _opt_nonneg_cents(r, "overdue_31_60", "ar_snapshots.overdue_31_60")
+        ov3 = _opt_nonneg_cents(r, "overdue_61_plus", "ar_snapshots.overdue_61_plus")
+        ovu = _opt_nonneg_cents(r, "overdue_unknown", "ar_snapshots.overdue_unknown")
+        any_overdue = any(x is not None for x in (ov1, ov2, ov3, ovu))
+        explicit_ov_src = str(r.get("overdue_source") or "").strip().lower() or None
+        if explicit_ov_src not in (None, "erp_native", "term_derived", "missing", "conflict"):
+            raise ImportRejected(f"ar_snapshots.overdue_source 非法: {explicit_ov_src!r}")
+        if not any_overdue:
+            overdue_src = explicit_ov_src if explicit_ov_src == "conflict" else "missing"
+        else:
+            ov_sum = (ov1 or 0) + (ov2 or 0) + (ov3 or 0) + (ovu or 0)
+            if ar_bal >= 0 and ov_sum > ar_bal and cred in (None, 0):
+                overdue_src = "conflict"
+            elif explicit_ov_src in ("erp_native", "term_derived", "conflict"):
+                overdue_src = explicit_ov_src
+            else:
+                overdue_src = "erp_native"
+
         ar_inserted = session.execute(
             text(
                 "INSERT INTO std_ar_snapshots"
-                " (tenant_id, snapshot_date, customer_id, balance_cents)"
-                " VALUES (:t, :sd, :c, :bal)"
+                " (tenant_id, snapshot_date, customer_id, balance_cents, snapshot_scope,"
+                "  bucket_0_30_cents, bucket_31_60_cents, bucket_61_90_cents,"
+                "  bucket_91_plus_cents, bucket_unknown_cents, credit_balance_cents,"
+                "  overdue_1_30_cents, overdue_31_60_cents, overdue_61_plus_cents,"
+                "  overdue_unknown_cents, aging_source, overdue_source)"
+                " VALUES (:t, :sd, :c, :bal, :scope,"
+                "         :b0, :b1, :b2, :b3, :bu, :cred,"
+                "         :ov1, :ov2, :ov3, :ovu, :asrc, :osrc)"
                 " ON CONFLICT (tenant_id, snapshot_date, customer_id)"
-                " DO UPDATE SET balance_cents = EXCLUDED.balance_cents"
+                " DO UPDATE SET balance_cents = EXCLUDED.balance_cents,"
+                "               snapshot_scope = EXCLUDED.snapshot_scope,"
+                "               bucket_0_30_cents = EXCLUDED.bucket_0_30_cents,"
+                "               bucket_31_60_cents = EXCLUDED.bucket_31_60_cents,"
+                "               bucket_61_90_cents = EXCLUDED.bucket_61_90_cents,"
+                "               bucket_91_plus_cents = EXCLUDED.bucket_91_plus_cents,"
+                "               bucket_unknown_cents = EXCLUDED.bucket_unknown_cents,"
+                "               credit_balance_cents = EXCLUDED.credit_balance_cents,"
+                "               overdue_1_30_cents = EXCLUDED.overdue_1_30_cents,"
+                "               overdue_31_60_cents = EXCLUDED.overdue_31_60_cents,"
+                "               overdue_61_plus_cents = EXCLUDED.overdue_61_plus_cents,"
+                "               overdue_unknown_cents = EXCLUDED.overdue_unknown_cents,"
+                "               aging_source = EXCLUDED.aging_source,"
+                "               overdue_source = EXCLUDED.overdue_source,"
+                "               synced_at = now()"
                 " RETURNING (xmax = 0) AS inserted"
             ),
             {
                 "t": t,
                 "sd": _to_date_str(r["snapshot_date"], "ar_snapshots.snapshot_date"),
                 "c": cid,
-                "bal": parse_cents(r["balance"], "balance"),
+                "bal": ar_bal,
+                "scope": ar_scope,
+                "b0": b0,
+                "b1": b1,
+                "b2": b2,
+                "b3": b3,
+                "bu": bu,
+                "cred": cred,
+                "ov1": ov1,
+                "ov2": ov2,
+                "ov3": ov3,
+                "ovu": ovu,
+                "asrc": aging_src,
+                "osrc": overdue_src,
             },
         ).scalar()
         if not ar_inserted:
             _record_skip("ar_snapshots")
+
+    for r in pkg.tables.get("ap_snapshots", []):
+        sup_name = str(r.get("supplier_name") or "").strip()
+        if not sup_name:
+            raise ImportRejected("ap_snapshots.supplier_name 不能为空")
+        sup_code_raw = str(r.get("supplier_code") or "").strip()
+        sup_code = (
+            sup_code_raw
+            if sup_code_raw
+            else f"SUP-{hashlib.sha1(sup_name.encode('utf-8')).hexdigest()[:12]}"
+        )
+        ap_scope = str(r.get("snapshot_scope") or "full").strip().lower() or "full"
+        if ap_scope not in ("full", "partial"):
+            raise ImportRejected(f"ap_snapshots.snapshot_scope 非法: {ap_scope!r}")
+        ap_bal = parse_cents(r["balance"], "ap_snapshots.balance")
+        pay_raw = _opt_nonneg_cents(r, "payable", "ap_snapshots.payable")
+        pre_raw = _opt_nonneg_cents(r, "prepayment", "ap_snapshots.prepayment")
+        gross_conflict = False
+        if pay_raw is None and pre_raw is None:
+            pay_val: int | None = None
+            pre_val: int | None = None
+        elif pay_raw is not None and pre_raw is not None and (pay_raw - pre_raw) == ap_bal:
+            pay_val = pay_raw
+            pre_val = pre_raw
+        else:
+            # 毛额单边缺失或与净余额不平：不得倒推，毛额留空并标 conflict
+            pay_val = None
+            pre_val = None
+            gross_conflict = True
+
+        due_ov = _opt_nonneg_cents(r, "overdue", "ap_snapshots.overdue")
+        due_7 = _opt_nonneg_cents(r, "due_7d", "ap_snapshots.due_7d")
+        due_30 = _opt_nonneg_cents(r, "due_30d", "ap_snapshots.due_30d")
+        due_later = _opt_nonneg_cents(r, "due_later", "ap_snapshots.due_later")
+        due_unk = _opt_nonneg_cents(r, "due_unknown", "ap_snapshots.due_unknown")
+        any_due = any(x is not None for x in (due_ov, due_7, due_30, due_later, due_unk))
+        explicit_mat_src = str(r.get("maturity_source") or "").strip().lower() or None
+        if explicit_mat_src not in (None, "erp_native", "missing", "conflict"):
+            raise ImportRejected(f"ap_snapshots.maturity_source 非法: {explicit_mat_src!r}")
+        if gross_conflict or explicit_mat_src == "conflict":
+            mat_src = "conflict"
+        elif not any_due:
+            mat_src = "missing"
+        elif pay_val is not None and all(x is not None for x in (due_ov, due_7, due_30, due_later)):
+            due_unk_eff = due_unk if due_unk is not None else 0
+            due_sum = (
+                (due_ov or 0)
+                + (due_7 or 0)
+                + (due_30 or 0)
+                + (due_later or 0)
+                + due_unk_eff
+            )
+            if due_sum == pay_val:
+                due_unk = due_unk_eff
+                mat_src = "erp_native"
+            else:
+                mat_src = "conflict"
+        else:
+            mat_src = "conflict"
+
+        party_key = str(r.get("party_key") or "").strip() or None
+        brand_code = str(r.get("brand_code") or "").strip() or None
+        ap_inserted = session.execute(
+            text(
+                "INSERT INTO std_ap_snapshots"
+                " (tenant_id, snapshot_date, snapshot_scope, supplier_code, supplier_name,"
+                "  party_key, brand_code, balance_cents, payable_cents, prepayment_cents,"
+                "  overdue_cents, due_7d_cents, due_30d_cents, due_later_cents,"
+                "  due_unknown_cents, maturity_source, batch_id)"
+                " VALUES (:t, :sd, :scope, :scode, :sname,"
+                "         :pkey, :brand, :bal, :pay, :pre,"
+                "         :dov, :d7, :d30, :dlater, :dunk, :msrc, :b)"
+                " ON CONFLICT (tenant_id, snapshot_date, supplier_code)"
+                " DO UPDATE SET snapshot_scope = EXCLUDED.snapshot_scope,"
+                "               supplier_name = EXCLUDED.supplier_name,"
+                "               party_key = EXCLUDED.party_key,"
+                "               brand_code = EXCLUDED.brand_code,"
+                "               balance_cents = EXCLUDED.balance_cents,"
+                "               payable_cents = EXCLUDED.payable_cents,"
+                "               prepayment_cents = EXCLUDED.prepayment_cents,"
+                "               overdue_cents = EXCLUDED.overdue_cents,"
+                "               due_7d_cents = EXCLUDED.due_7d_cents,"
+                "               due_30d_cents = EXCLUDED.due_30d_cents,"
+                "               due_later_cents = EXCLUDED.due_later_cents,"
+                "               due_unknown_cents = EXCLUDED.due_unknown_cents,"
+                "               maturity_source = EXCLUDED.maturity_source,"
+                "               batch_id = EXCLUDED.batch_id,"
+                "               synced_at = now()"
+                " RETURNING (xmax = 0) AS inserted"
+            ),
+            {
+                "t": t,
+                "sd": _to_date_str(r["snapshot_date"], "ap_snapshots.snapshot_date"),
+                "scope": ap_scope,
+                "scode": sup_code,
+                "sname": sup_name,
+                "pkey": party_key,
+                "brand": brand_code,
+                "bal": ap_bal,
+                "pay": pay_val,
+                "pre": pre_val,
+                "dov": due_ov,
+                "d7": due_7,
+                "d30": due_30,
+                "dlater": due_later,
+                "dunk": due_unk,
+                "msrc": mat_src,
+                "b": batch_id,
+            },
+        ).scalar()
+        if not ap_inserted:
+            _record_skip("ap_snapshots")
 
     purchases: dict[str, int] = {}
     old_purchases: set[str] = set()

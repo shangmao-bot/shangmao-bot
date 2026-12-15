@@ -48,6 +48,7 @@ from shangmao.connectors.adapters._lakala_parsers import (
     _strip_lakala_pii,
 )
 from shangmao.connectors.adapters._lakala_supplements import (
+    load_lakala_ar_ap_snapshots,
     load_lakala_handover_deliveries,
     load_lakala_promotions_and_assignments,
     load_lakala_stores_and_reps,
@@ -130,6 +131,42 @@ def load_lakala_package(
         p
         for p in collect_unique_files(
             source_dir, ("promotions.csv", "promotions_*.csv", "*_promotions.csv")
+        )
+        if p.resolve() not in reserved_paths
+    ]
+    std_ar_files = [
+        p
+        for p in collect_unique_files(
+            source_dir,
+            (
+                "receivables.csv",
+                "receivables_*.csv",
+                "*应收款汇总*.csv",
+                "*应收款汇总*.xlsx",
+                "*应收账龄*.csv",
+                "*应收账龄*.xlsx",
+                "*客户应收*.csv",
+                "*客户应收*.xlsx",
+            ),
+        )
+        if p.resolve() not in reserved_paths
+    ]
+    std_ap_files = [
+        p
+        for p in collect_unique_files(
+            source_dir,
+            (
+                "payables.csv",
+                "payables_*.csv",
+                "*应付款汇总*.csv",
+                "*应付款汇总*.xlsx",
+                "*供应商应付*.csv",
+                "*供应商应付*.xlsx",
+                "*应付账龄*.csv",
+                "*应付账龄*.xlsx",
+                "*应付到期*.csv",
+                "*应付到期*.xlsx",
+            ),
         )
         if p.resolve() not in reserved_paths
     ]
@@ -318,8 +355,13 @@ def load_lakala_package(
     has_inv_source = bool(std_inv_csv_files or jsonl_inv_files)
     has_store_source = bool(std_store_csv_files or jsonl_store_files)
     has_promo_source = bool(std_promo_csv_files or jsonl_promo_files)
+    has_ar_ap_source = bool(std_ar_files or std_ap_files)
     has_structured_source = bool(
-        has_sales_source or has_inv_source or has_store_source or has_promo_source
+        has_sales_source
+        or has_inv_source
+        or has_store_source
+        or has_promo_source
+        or has_ar_ap_source
     )
 
     # 仅含云收银 POS 文件且无任何 B2B/CSV/JSONL 业务文件时保持原权限定界路径
@@ -438,6 +480,8 @@ def load_lakala_package(
     deliveries_hdr: dict[str, dict[str, Any]] = {}
     delivery_lines: list[dict[str, Any]] = []
     inventory_snapshots: list[dict[str, Any]] = []
+    ar_snapshots: list[dict[str, Any]] = []
+    ap_snapshots: list[dict[str, Any]] = []
     assignments: list[dict[str, Any]] = []
 
     store_area_map: dict[str, str] = {}
@@ -488,6 +532,17 @@ def load_lakala_package(
     )
     if store_err is not None:
         return store_err
+    ar_ap_err = load_lakala_ar_ap_snapshots(
+        ar_files=std_ar_files,
+        ap_files=std_ap_files,
+        customers=customers,
+        ar_snapshots=ar_snapshots,
+        ap_snapshots=ap_snapshots,
+        files_read_meta=files_read_meta,
+        diagnostics=diagnostics,
+    )
+    if ar_ap_err is not None:
+        return ar_ap_err
     # =========================================================================
     # B. 销售订单与内嵌退款（优先级：B2B 分页 JSON > 标准化 sales*.csv > 原始 JSONL）
     # =========================================================================
@@ -2209,6 +2264,10 @@ def load_lakala_package(
         tables["delivery_lines"] = delivery_lines
     if inventory_snapshots:
         tables["inventory_snapshots"] = inventory_snapshots
+    if ar_snapshots:
+        tables["ar_snapshots"] = ar_snapshots
+    if ap_snapshots:
+        tables["ap_snapshots"] = ap_snapshots
 
     expected_dates = [
         str(d).strip()[:10] for d in (source_meta.get("expected_dates") or []) if str(d).strip()
@@ -2240,7 +2299,13 @@ def load_lakala_package(
         tenant_id=tenant_id,
         account_name=account_name,
         files_read=files_read_meta,
-        business_dates=[*order_dates, *inv_dates, *pos_dates],
+        business_dates=[
+            *order_dates,
+            *inv_dates,
+            *pos_dates,
+            *[str(a["snapshot_date"]) for a in ar_snapshots],
+            *[str(ap["snapshot_date"]) for ap in ap_snapshots],
+        ],
         cutoff_at=cutoff_at,
         source_totals={
             "unique_headers": len(sales_orders) + len(returns_hdr) + len(deliveries_hdr),
@@ -2251,6 +2316,8 @@ def load_lakala_package(
             "delivery_lines": len(delivery_lines),
             "return_lines": len(return_lines),
             "inventory_snapshots": len(inventory_snapshots),
+            "ar_snapshots": len(ar_snapshots),
+            "ap_snapshots": len(ap_snapshots),
             "assignments": len(assignments),
             "cancelled_orders": len(cancelled_order_ids),
             "cancelled_order_lines": cancelled_order_lines,

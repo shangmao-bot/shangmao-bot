@@ -1076,7 +1076,11 @@ def normalize_receivables_rows(ar_records, snapshot_date):
             val = pick_first(src, (src_k,), None)
             if val not in (None, ""):
                 v_num, v_bad = _clean_number_strict(val)
-                row[dst_k] = str(val).strip() if v_bad else f"{float(v_num):.2f}"
+                if v_bad:
+                    row[dst_k] = str(val).strip()
+                else:
+                    dec_v = Decimal(str(v_num)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                    row[dst_k] = f"{dec_v:.2f}"
         days_raw = pick_first(src, ("daysSinceLastSale",), None)
         if days_raw not in (None, ""):
             try:

@@ -1687,6 +1687,21 @@
               stripe: "o",
             }
           : { label: "应收余额", value: "待开通", sub: "导入客户应收账款表后开通", stripe: "n" },
+        k.working_capital_cents != null
+          ? {
+              label: "经营资金占用",
+              value: UI().fmtYuan(k.working_capital_cents),
+              sub: `91天+应收 ${k.ar_91_plus_cents != null ? UI().fmtWan(k.ar_91_plus_cents) : "待核"} · 0-7天应付 ${k.ap_due_7d_cents != null ? UI().fmtWan(k.ap_due_7d_cents) : "待核"}`,
+              stripe: (k.ap_overdue_cents || 0) > 0 ? "r" : "b",
+            }
+          : {
+              label: "经营资金占用",
+              value: "待核",
+              sub: k.known_inv_plus_ar_subtotal_cents != null
+                ? `库存已核+应收 ${UI().fmtWan(k.known_inv_plus_ar_subtotal_cents)}（缺应付或未核库存）`
+                : "补齐应付/账龄/库存成本后核算",
+              stripe: "y",
+            },
       ]),
     );
 

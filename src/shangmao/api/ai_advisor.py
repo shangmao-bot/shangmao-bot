@@ -83,6 +83,7 @@ from shangmao.diagnosis import (
     classify_query_and_select_skills,
     run_meta_thinking_diagnosis_from_db,
 )
+from shangmao.finance.working_capital import query_working_capital_report
 from shangmao.inventory.expiry_clearance_estimator import evaluate_expiry_clearance
 from shangmao.llm.gateway import GatewayError, LLMGateway
 from shangmao.llm.verifier import verify_text
@@ -125,6 +126,7 @@ _LOCAL_ONLY_INTENTS: frozenset[str] = frozenset(
     {
         "margin_waterfall",
         "expenses",
+        "working_capital",
         "safety_floor",
         "inventory_expiry",
         "growth_meta_diagnosis",
@@ -148,6 +150,12 @@ _ADVISOR_EXTRA_DENY_FIELDS: frozenset[str] = frozenset(
         "total_impact_cents",
         "pending_confirmation_amount_cents",
         "ar_balance_cents",
+        "payable_cents",
+        "prepayment_cents",
+        "ap_net_balance_cents",
+        "working_capital_cents",
+        "supplier_name",
+        "supplier_code",
         "total_fee_cents",
         "product_name",
         "customer_name",
@@ -163,16 +171,19 @@ _ADVISOR_EXTRA_DENY_FIELDS: frozenset[str] = frozenset(
 # 外发文本禁词硬防线（任何命中直接拒绝外发，Fail-Closed 走本地确定性模板）
 _OUTBOUND_FORBIDDEN_WORDS_RE = re.compile(
     r"毛利|进价|成本价|单位成本|账面成本|底价|返利|倒挂|累计亏损|应收欠款|待确认要货"
+    r"|应付账款|应付余额|预付厂家|预付款|经营资金占用|逾期应付"
 )
 
 # 岗位最终文本纵深扫雷（仅用于非 permission_denied 正常数据回答）
 _SALES_TEXT_LEAK_RE = re.compile(
     r"已核毛利|毛利一|毛利二|前台毛利率|进价|单位成本|账面成本|库存估值|在库账面估值"
     r"|采购金额|价格倒挂|累计亏损|应收欠款|应收余额|费销比|期间总费用|单品费用投产"
+    r"|应付账款|应付余额|应付毛额|预付厂家|经营资金占用|逾期应付"
 )
 _OPS_TEXT_LEAK_RE = re.compile(
     r"已核毛利|毛利一|毛利二|前台毛利率|进价|成本价|单位成本|账面成本|库存估值|在库账面估值"
     r"|采购金额|价格倒挂|累计亏损|应收欠款|应收余额|费销比|期间总费用|单品费用投产"
+    r"|应付账款|应付余额|应付毛额|预付厂家|经营资金占用|逾期应付"
 )
 _SCM_TEXT_LEAK_RE = re.compile(
     r"已核毛利|毛利一|毛利二|前台毛利率|应收欠款|应收余额|费销比|期间总费用|单品费用投产"
@@ -459,6 +470,7 @@ _INTENT_LABELS: dict[str, str] = {
     "efficiency": "业务团队业绩排行",
     "fulfillment": "发货履约与仓库盘点",
     "expenses": "客户欠款与费用明细",
+    "working_capital": "应收账龄、应付到期与经营资金占用",
     "weekly": "最近几周走势",
     "growth_meta_diagnosis": "老店停购与业务排查",
     "business_health_diagnosis": "公司经营全盘体检",
@@ -683,6 +695,26 @@ _INTENT_RULES: tuple[tuple[str, tuple[tuple[str, int], ...]], ...] = (
             ("采购", 5),
             ("补货", 5),
             ("仓库", 4),
+        ),
+    ),
+    (
+        "working_capital",
+        (
+            ("经营资金占用", 14),
+            ("资金占用", 12),
+            ("应收账龄", 12),
+            ("账龄分档", 12),
+            ("账龄", 10),
+            ("应付账款", 12),
+            ("应付到期", 12),
+            ("本周到期应付", 13),
+            ("逾期应付", 12),
+            ("供应商应付", 12),
+            ("预付厂家", 12),
+            ("预付款", 9),
+            ("应付余额", 11),
+            ("91天以上", 11),
+            ("90天以上", 11),
         ),
     ),
     (
@@ -3536,6 +3568,106 @@ def build_advisor_draft(
                 AdvisorAction(label="进入毛利与应收页", kind="tab", target="finance"),
             ]
             disclosure = str(exp["disclosure"].get("caliber_note") or disclosure)
+
+    # ── 8b. 应收账龄、应付到期与经营资金占用（严格 FINANCE_ROLES，永不外发 LLM）────
+    elif intent == "working_capital":
+        if not can_fin:
+            engine_mode = "permission_denied"
+            polish_base_reply = (
+                f"当前岗位（{role_label}）无权查看公司级应收账龄、应付到期节奏与经营资金占用，"
+                "该视图仅对老板、财务与管理员岗位开放。"
+            )
+            bullets = ["你可以直接问我：本期片区销量、库存缺货/临期风险或今日要办。"]
+            actions = [AdvisorAction(label="看今日要办", kind="ask", target="今天有哪些今日要办？")]
+        else:
+            wc_rep = query_working_capital_report(
+                session, viewer.tenant_id, filters.as_of_date, role=viewer.role
+            )
+            wc = wc_rep["working_capital"]
+            ar = wc_rep["ar_aging"]
+            ap = wc_rep["ap_maturity"]
+            nat = ar.get("natural_aging") or {}
+            mat = ap.get("maturity") or {}
+
+            wc_val_txt = (
+                _fmt_yuan(wc["working_capital_cents"])
+                if wc["working_capital_cents"] is not None
+                else "待核"
+            )
+            ar_net_txt = (
+                _fmt_yuan(ar["ar_net_balance_cents"])
+                if ar["ar_net_balance_cents"] is not None
+                else "待核"
+            )
+            ar_91_txt = (
+                _fmt_yuan(nat["bucket_91_plus_cents"])
+                if nat.get("bucket_91_plus_cents") is not None
+                else "待核"
+            )
+            ap_due7_txt = (
+                _fmt_yuan(mat["due_7d_cents"])
+                if mat.get("due_7d_cents") is not None
+                else "待核"
+            )
+            ap_ov_txt = (
+                _fmt_yuan(mat["overdue_cents"])
+                if mat.get("overdue_cents") is not None
+                else "待核"
+            )
+            pre_txt = (
+                _fmt_yuan(ap["prepayment_total_cents"])
+                if ap["prepayment_total_cents"] is not None
+                else "待核"
+            )
+
+            metrics = [
+                AdvisorMetric(
+                    label="经营资金占用",
+                    value=wc_val_txt,
+                    sub=(
+                        "库存 + 应收 + 预付 − 应付"
+                        if wc["basis"] == "full_four_component"
+                        else (
+                            "往来净额口径（毛额待核）"
+                            if wc["basis"] == "net_ap_only"
+                            else "存在缺口（见口径披露）"
+                        )
+                    ),
+                    tone="good" if wc["status"] == "ready" else "warn",
+                ),
+                AdvisorMetric(
+                    label="91 天以上高危应收",
+                    value=ar_91_txt,
+                    sub=f"应收净额 {ar_net_txt}",
+                    tone="bad" if (nat.get("bucket_91_plus_cents") or 0) > 0 else "neutral",
+                ),
+                AdvisorMetric(
+                    label="已逾期 / 本周到期应付",
+                    value=f"{ap_ov_txt} / {ap_due7_txt}",
+                    sub=f"预付厂家款 {pre_txt}",
+                    tone="bad" if (mat.get("overdue_cents") or 0) > 0 else "warn",
+                ),
+            ]
+            polish_base_reply = (
+                f"截至 {wc_rep['as_of_date']}，公司经营资金占用为 {wc_val_txt}"
+                f"（应收净额 {ar_net_txt}，91 天以上应收 {ar_91_txt}；"
+                f"应付已逾期 {ap_ov_txt}，未来 0-7 天到期 {ap_due7_txt}）。"
+            )
+            for al in list(wc_rep.get("top_alerts") or [])[:4]:
+                amt_t = (
+                    _fmt_yuan(al["amount_cents"])
+                    if al.get("amount_cents") is not None
+                    else "待核"
+                )
+                bullets.append(f"[资金提醒] {al['title']}（{amt_t}）：{al['action_hint']}")
+            for d_msg in list(wc_rep.get("disclosures") or [])[:3]:
+                bullets.append(f"[口径披露] {d_msg}")
+            actions = [
+                AdvisorAction(label="打开毛利与应收页", kind="tab", target="finance"),
+                AdvisorAction(
+                    label="查看资金安全带", kind="ask", target="资金安全带有什么高危项？"
+                ),
+            ]
 
     # ── 9. 资金安全带与数据体检（sales 拦截，永不外发 LLM）───────────────────────
     elif intent == "safety_floor":
