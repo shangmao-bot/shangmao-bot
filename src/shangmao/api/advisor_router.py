@@ -418,6 +418,15 @@ class TurnPreprocessResult:
     inherited_context: bool = False
 
 
+COMPANY_RESET_RE = re.compile(
+    r"全公司|全盘|公司整体|公司总共|公司一共|总盘|全部门店|全部商品|全部客户|所有门店|所有商品"
+)
+
+
+def _has_company_reset_cue(cleaned: str) -> bool:
+    return bool(COMPANY_RESET_RE.search(cleaned))
+
+
 def preprocess_advisor_turn(
     message: str,
     *,
@@ -510,17 +519,48 @@ def preprocess_advisor_turn(
     )
 
     inherited_context = False
-    if (
-        len(cleaned) <= 8
+    is_anaphoric_followup = (
+        any(cue in cleaned for cue in _SHORT_FOLLOWUP_CUES)
         and (
             effective_intent in {"overview", p_intent}
             or (p_intent == "growth_meta_diagnosis" and effective_intent == "inventory_expiry")
         )
+    ) or (
+        effective_intent not in {"help", "connector_help"}
+        and (
+            cleaned.startswith(("那", "这", "它", "另外", "再看看"))
+            or cleaned.endswith(("呢", "呢？", "吗"))
+        )
+        and effective_intent != "business_health_diagnosis"
+    )
+    has_anaphoric_entity_ref = bool(
+        re.search(
+            r"(?:这个|这款|该|此|上面(?:那个|这个)?)(?:商品|单品|品项|SKU|sku|产品|货品|品类|门店|客户|店)"
+            r"|(?:这家|那家|该|此)(?:门店|店|客户)"
+            r"|它的|他的|她的|其(?:毛利|净销|销售|退货|库存|回款|应收)",
+            cleaned,
+        )
+    )
+    has_company_reset_cue = _has_company_reset_cue(cleaned)
+    followup_eligible = (
+        (len(cleaned) <= 8 and is_anaphoric_followup)
+        or (
+            len(cleaned) <= 32
+            and has_anaphoric_entity_ref
+            and effective_intent not in {"help", "connector_help", "business_health_diagnosis"}
+        )
+        or (
+            len(cleaned) <= 16
+            and has_company_reset_cue
+            and is_anaphoric_followup
+        )
+    )
+    if (
+        followup_eligible
         and p_intent
         and p_intent in ai_advisor._VALID_EXPLICIT_INTENTS
         and prev_turn_age_seconds is not None
         and 0.0 <= float(prev_turn_age_seconds) <= 600.0
-        and any(cue in cleaned for cue in _SHORT_FOLLOWUP_CUES)
     ):
         inherited_context = True
         if effective_intent == "overview":

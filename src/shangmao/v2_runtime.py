@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import copy
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -21,11 +22,21 @@ from pathlib import Path
 from typing import Any
 
 from shangmao.actions.cards import expand_capability_bits, extract_unlocked_card_bits
+from shangmao.auth.viewer import (
+    ROLE_FORBIDDEN_KEY_FRAGMENTS,
+    SENSITIVE_SALES_KEY_FRAGMENTS,
+    contains_sensitive_keys,
+)
+from shangmao.config import config_directory
 from shangmao.inventory.expiry_clearance_estimator import (
     ClearanceDiscountAssumptions,
     ExpiryTierRule,
 )
-from shangmao.reconcile.safety_floor import SafetyFloorAlert, SafetyFloorReport
+from shangmao.reconcile.safety_floor import (
+    SAFETY_FLOOR_INVARIANTS,
+    SafetyFloorAlert,
+    SafetyFloorReport,
+)
 from shangmao.security.egress import (
     PLATFORM_IMMUTABLE_LLM_DENY,
     DataEgressGuard,
@@ -121,20 +132,104 @@ _SAFETY_ALLOWED_CHANNELS_BY_ROLE: dict[str, frozenset[str]] = {
     "ops": frozenset({"ops_and_finance_private", "finance_and_ops_private"}),
     "scm": frozenset({"finance_and_scm_private", "finance_and_ops_private"}),
 }
+_SAFETY_CHANNEL_BY_SIGNAL_PREFIX: dict[str, str] = {
+    inv_id[:5]: channel for inv_id, _title, channel in SAFETY_FLOOR_INVARIANTS
+}
 _COST_SENSITIVE_DETAIL_RE = re.compile(
     r"倒挂|成本|进价|亏损|毛利|unit_cost|cost|margin", re.IGNORECASE
 )
 _SALES_MONEY_TEXT_RE = re.compile(
-    r"(?:(?:欠款|应收|授信|额度|金额|余额|成本|亏损|售价|回款|垫付|补贴)\s*[:：]?\s*)?"
-    r"\d+(?:[,\d]*)(?:\.\d+)?\s*(?:cents|分|元|万元|万)",
+    r"(?:[¥￥]\s*[\d,]+(?:\.\d+)?"
+    r"|(?:欠款|应收|授信|额度|金额|余额|成本|亏损|售价|回款|垫付|补贴)"
+    r"\s*[:：]?\s*\d[\d,]*(?:\.\d+)?"
+    r"|\d[\d,]*(?:\.\d+)?\s*(?:cents|分|元|万元|万))",
     re.IGNORECASE,
 )
+_DISCLOSURE_MONEY_RE = re.compile(
+    r"[¥￥]\s*\d[\d,]*(?:\.\d+)?"
+    r"|\d+(?:[,\d]*)(?:\.\d+)?\s*(?:cents|分|元|万元|万)"
+    r"|(?:\bID\b|#)\s*\d+",
+    re.IGNORECASE,
+)
+_DISCLOSURE_SENSITIVE_RE = re.compile(
+    r"应收|核销|实收|欠款|余额|单价|成本|售价|亏损|倒挂|返利|补贴|毛利|金额|单据|单号",
+    re.IGNORECASE,
+)
+_SIGNAL_PREFIX_RE = re.compile(r"sf_0[1-6]")
+_NON_FINANCE_HIDDEN_SIGNALS: frozenset[str] = frozenset(
+    {"S4", "sf_06", "sf_06_verified_cost_inversion_and_near_expiry"}
+)
+_OPS_TODO_COST_RE = re.compile(
+    r"进价|成本价|单位成本|账面成本|毛利|倒挂|累计亏损|应收欠款|应收余额|费销比|返利|货值"
+)
+_SCM_TODO_COST_RE = re.compile(
+    r"进价|成本价|单位成本|账面成本|毛利|倒挂|累计亏损|应收欠款|应收余额|费销比|返利"
+)
+_TENANT_ID_SAFE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+_LOCK_FILENAME = "effective_config.lock.yaml"
+_TENANT_CONFIG_PARENT_DIRS: tuple[str, ...] = ("tenants", "customers")
+
+
+def is_safe_tenant_id(tenant_id: str) -> bool:
+    """与认证层一致的租户标识校验：允许域名/冒号（如 acme.cn），严禁路径穿越与空白。"""
+    tid = (tenant_id or "").strip()
+    return bool(tid) and bool(_TENANT_ID_SAFE_RE.fullmatch(tid)) and ".." not in tid
+
+
+def iter_tenant_v2_lock_candidates(
+    config_dir: Path | None,
+    tenant_id: str,
+) -> tuple[Path, tuple[tuple[str, Path, bool], ...]]:
+    """全仓唯一租户 V2 策略锁候选目录顺序（供 v2_runtime / egress / compiler 共享）。
+
+    顺序固定：tenants/<tid> → customers/<tid> → <tid> → <root>。
+    前两档为标准租户专属目录，一旦目录存在却缺锁必须 Fail-Closed。
+    """
+    tid = (tenant_id or "").strip()
+    if not is_safe_tenant_id(tid):
+        raise ValueError(f"非法租户标识 {tenant_id!r}（疑似路径穿越），拒绝加载 V2 参数锁")
+    root = config_directory(config_dir).resolve()
+    candidates: tuple[tuple[str, Path, bool], ...] = (
+        *(
+            (f"{parent}/{tid}", root / parent / tid, True)
+            for parent in _TENANT_CONFIG_PARENT_DIRS
+        ),
+        (tid, root / tid, False),
+        (".", root, False),
+    )
+    return root, candidates
 SALES_SAFE_TODO_DETAIL = "请按已分配行动跟进门店回访与核验（应收金额、授信与财务明细由财务核定）。"
 
 
 def sanitize_sales_todo_text(text: str) -> str:
     """清除面向业务员标题中的应收/授信/成本金额数字，防止正文绕过字段剥离（Codex P1-2）。"""
     return _SALES_MONEY_TEXT_RE.sub("[金额已按岗位隐藏]", text)
+
+
+def _sanitize_disclosure_text(
+    text: str, *, role: str, allowed_channels: frozenset[str]
+) -> tuple[str, bool]:
+    raw = str(text or "")
+    prefixes = list(dict.fromkeys(_SIGNAL_PREFIX_RE.findall(raw)))
+    blocked = [
+        p
+        for p in prefixes
+        if _SAFETY_CHANNEL_BY_SIGNAL_PREFIX.get(p) not in allowed_channels
+    ]
+    if blocked:
+        return (
+            f"{'、'.join(blocked)} 披露涉及非本岗财务/成本明细，"
+            f"已按岗位权限（{role}）隐藏，请以本岗授权视图复核",
+            True,
+        )
+    if _DISCLOSURE_MONEY_RE.search(raw) or _DISCLOSURE_SENSITIVE_RE.search(raw):
+        prefix_note = f"{'、'.join(prefixes)} " if prefixes else ""
+        return (
+            f"{prefix_note}披露含金额/单据敏感明细，已按岗位权限（{role}）隐藏，"
+            "请在授权看板核对",
+            True,
+        )
+    return raw, False
 
 
 def sanitize_safety_floor_for_role(
@@ -144,6 +239,8 @@ def sanitize_safety_floor_for_role(
 
     - boss / finance / admin：完整可见全部 6 项安全带；
     - ops / scm：仅保留本岗允许通道的告警，且严禁暴露 sf_06 中的单位成本、售价与行亏损金额；
+      同时过滤/替换非本岗通道披露文本（如 sf_01/sf_02/sf_04 财务明细），并对全部披露做
+      金额与敏感词兜底复检；
     - sales 或未知岗位：直接拒绝（PermissionError）。
     """
     if role in _FINANCE_FULL_ROLES:
@@ -174,12 +271,110 @@ def sanitize_safety_floor_for_role(
             )
         else:
             filtered.append(replace(alert, amount_cents=None))
-    disclosures = list(report.disclosures)
+    disclosures: list[str] = []
+    for item in report.disclosures:
+        cleaned, changed = _sanitize_disclosure_text(
+            item, role=role, allowed_channels=allowed_channels
+        )
+        if changed:
+            redacted_any = True
+        disclosures.append(cleaned)
     if redacted_any:
         disclosures.append(
             f"已按岗位权限（{role}）过滤非本岗私密告警并隐藏单位成本与金额明细"
         )
     return replace(report, alerts=filtered, disclosures=disclosures)
+
+
+def _strip_role_sensitive_keys(payload: Any, role: str) -> Any:
+    fragments = ROLE_FORBIDDEN_KEY_FRAGMENTS.get(role, SENSITIVE_SALES_KEY_FRAGMENTS)
+    if isinstance(payload, dict):
+        return {
+            k: _strip_role_sensitive_keys(v, role)
+            for k, v in payload.items()
+            if not isinstance(k, str)
+            or not any(frag in k.lower() for frag in fragments)
+        }
+    if isinstance(payload, list):
+        return [_strip_role_sensitive_keys(v, role) for v in payload]
+    return payload
+
+
+def sanitize_today_actions_for_non_finance(
+    payload: dict[str, Any], role: str
+) -> dict[str, Any]:
+    """共享今日要办脱敏规则（sales/ops/scm），供 V2 路由与 MCP 工具统一调用。"""
+    if role in _FINANCE_FULL_ROLES:
+        return payload
+    out: dict[str, Any] = copy.deepcopy(payload)
+    if role == "sales":
+        cleaned_sales_items: list[dict[str, Any]] = []
+        for raw_item in out.get("items") or []:
+            if not isinstance(raw_item, dict):
+                continue
+            if str(raw_item.get("signal_code") or "") in _NON_FINANCE_HIDDEN_SIGNALS:
+                continue
+            item = dict(raw_item)
+            item.pop("amount_cents", None)
+            item["detail"] = SALES_SAFE_TODO_DETAIL
+            if isinstance(item.get("title"), str):
+                item["title"] = sanitize_sales_todo_text(item["title"])
+            if isinstance(item.get("decision_title"), str):
+                item["decision_title"] = sanitize_sales_todo_text(item["decision_title"])
+            if item.get("decision_detail") is not None:
+                item["decision_detail"] = SALES_SAFE_TODO_DETAIL
+            cleaned_sales_items.append(item)
+        out["items"] = cleaned_sales_items
+        hits = contains_sensitive_keys(out, "sales")
+        if hits:
+            stripped = _strip_role_sensitive_keys(out, "sales")
+            if not isinstance(stripped, dict):
+                raise RuntimeError("today_actions 脱敏结果结构异常")
+            stripped["disclosures"] = [
+                *(stripped.get("disclosures") or []),
+                f"已按业务员权限剥离敏感字段：{hits}",
+            ]
+            return stripped
+        return out
+    cost_re = _OPS_TODO_COST_RE if role == "ops" else _SCM_TODO_COST_RE
+    cleaned_items: list[dict[str, Any]] = []
+    for raw_item in out.get("items") or []:
+        if not isinstance(raw_item, dict):
+            continue
+        sig_code = str(raw_item.get("signal_code") or "")
+        if sig_code in _NON_FINANCE_HIDDEN_SIGNALS:
+            continue
+        item = dict(raw_item)
+        item.pop("amount_cents", None)
+        if isinstance(item.get("title"), str):
+            item["title"] = sanitize_sales_todo_text(item["title"])
+        if isinstance(item.get("decision_title"), str):
+            item["decision_title"] = sanitize_sales_todo_text(item["decision_title"])
+        detail = str(item.get("detail") or "")
+        if cost_re.search(detail):
+            item["detail"] = (
+                "请结合当前岗位权限在看板核查对应单据并推进闭环"
+                "（财务与成本测算仅对老板/财务开放）。"
+            )
+        d_detail = str(item.get("decision_detail") or "")
+        if d_detail and cost_re.search(d_detail):
+            item["decision_detail"] = (
+                "请结合当前岗位权限在看板核查对应单据并推进闭环"
+                "（财务与成本测算仅对老板/财务开放）。"
+            )
+        cleaned_items.append(item)
+    out["items"] = cleaned_items
+    hits = contains_sensitive_keys(out, role)
+    if hits:
+        stripped = _strip_role_sensitive_keys(out, role)
+        if not isinstance(stripped, dict):
+            raise RuntimeError("today_actions 脱敏结果结构异常")
+        stripped["disclosures"] = [
+            *(stripped.get("disclosures") or []),
+            f"已按岗位权限（{role}）剥离敏感字段：{hits}",
+        ]
+        return stripped
+    return out
 _FOOTNOTE_SCHEMA = ToolOutputSchema(
     tool_name="caliber_footnote",
     fields={"footnote": FieldSpec("footnote", EgressClass.PUBLIC_SAFE)},
@@ -528,3 +723,49 @@ def load_v2_runtime_context(
             f"锁文件 tenant_id={ctx.tenant_id!r} 与目标租户 {expected_tenant_id!r} 不匹配，拒绝加载"
         )
     return ctx
+
+
+def resolve_tenant_v2_runtime(
+    config_dir: Path | None,
+    tenant_id: str,
+) -> tuple[V2RuntimeContext | None, Path | None]:
+    """按全仓统一优先级加载租户 V2 参数锁：tenants/<t> → customers/<t> → <root>/<t> → <root>。
+
+    与 `security.egress.check_zero_egress_status` 共享同一候选顺序与 Fail-Closed 口径：
+    - 允许认证层合法租户名（含 `.` / `:` 如 `acme.cn`），严防 `..` 与符号链接越界；
+    - `tenants/<t>` 或 `customers/<t>` 目录已存在但缺锁时立即抛 ValueError（Fail-Closed）；
+    - 锁文件存在但损坏/篡改/租户不匹配时立即抛 ValueError，绝不静默降级；
+    - 多份合法锁并存时校验全部存在锁，若任一锁为纯本地或损坏即 Fail-Closed，避免与零外传门禁分裂。
+    """
+    tid = (tenant_id or "").strip()
+    root, candidates = iter_tenant_v2_lock_candidates(config_dir, tid)
+    first_hit: tuple[V2RuntimeContext, Path] | None = None
+    for label, candidate, fail_when_dir_without_lock in candidates:
+        if not (candidate.exists() or candidate.is_symlink()):
+            continue
+        try:
+            candidate.resolve().relative_to(root)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"租户配置目录越出允许根目录 {root}: {candidate}") from exc
+        lock_path = candidate / _LOCK_FILENAME
+        has_lock = lock_path.exists() or lock_path.is_symlink()
+        if not has_lock:
+            if fail_when_dir_without_lock:
+                raise ValueError(
+                    f"租户目录 {label} 已存在但缺少 {_LOCK_FILENAME}，按 Fail-Closed 拒绝静默降级"
+                )
+            continue
+        ctx = load_v2_runtime_context(
+            candidate, allowed_root=root, expected_tenant_id=tid
+        )
+        if ctx is None:
+            raise ValueError(
+                f"租户目录 {label} 策略锁校验返回空结果，按 Fail-Closed 拒绝静默降级"
+            )
+        if first_hit is None or (
+            ctx.is_pure_on_premise and not first_hit[0].is_pure_on_premise
+        ):
+            first_hit = (ctx, candidate)
+    if first_hit is not None:
+        return first_hit
+    return None, None

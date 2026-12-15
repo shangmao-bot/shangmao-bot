@@ -20,7 +20,10 @@ from sqlalchemy.orm import Session
 
 from shangmao.ontology.concepts import Disclosure, _same_session_disclosure, period_label
 from shangmao.ontology.registry import load_core_ontology
-from shangmao.reconcile.cost_evidence import COSTED_SALES_LINES_SQL
+from shangmao.reconcile.cost_evidence import (
+    COSTED_SALES_LINES_SQL,
+    over_returned_source_lines_sql,
+)
 from shangmao.reconcile.metrics import return_coverage_for_period
 
 
@@ -84,33 +87,36 @@ def customer_dim_join_sql(
     join_kind: str = "LEFT JOIN",
     node_code_param: str | None = None,
 ) -> str:
-    """构造可走 Hash Join 的客户维度时点归属子查询连接（避免 OR 退化为 Nested Loop）。"""
-    code_filter = f" AND dn.code = {node_code_param}" if node_code_param else ""
+    """构造客户维度严格时点回退连接（canonical_key 优先，该时点无绑定时才回退 natural_key）。"""
+    code_filter = f" AND _dn_dim.code = {node_code_param}" if node_code_param else ""
     return (
-        f" {join_kind} ("
-        "   SELECT v.customer_id, b.binding_key, b.valid_from, b.valid_to,"
-        "          dn.code, dn.name"
-        "   FROM v_canonical_customers v"
-        "   JOIN ont_entity_dimension_bindings b"
-        f"     ON b.tenant_id = :t AND b.entity_type = 'customer' AND b.dim_key = {dim_param}"
-        "    AND b.entity_key = v.canonical_key"
-        "   JOIN ont_dimension_nodes dn"
-        f"     ON dn.tenant_id = b.tenant_id AND dn.node_key = b.node_key{code_filter}"
-        "   WHERE v.tenant_id = :t"
-        "   UNION"
-        "   SELECT v.customer_id, b.binding_key, b.valid_from, b.valid_to,"
-        "          dn.code, dn.name"
-        "   FROM v_canonical_customers v"
-        "   JOIN ont_entity_dimension_bindings b"
-        f"     ON b.tenant_id = :t AND b.entity_type = 'customer' AND b.dim_key = {dim_param}"
-        "    AND b.entity_key = v.natural_key"
-        "   JOIN ont_dimension_nodes dn"
-        f"     ON dn.tenant_id = b.tenant_id AND dn.node_key = b.node_key{code_filter}"
-        "   WHERE v.tenant_id = :t AND v.natural_key <> v.canonical_key"
-        f" ) {alias}"
-        f"   ON {alias}.customer_id = {cust_id_expr}"
-        f"  AND {alias}.valid_from <= {date_expr}"
-        f"  AND ({alias}.valid_to IS NULL OR {date_expr} <= {alias}.valid_to)"
+        f" {join_kind} LATERAL ("
+        "   SELECT _v_dim.customer_id, _b_dim.binding_key, _b_dim.valid_from, _b_dim.valid_to,"
+        "          _dn_dim.code, _dn_dim.name"
+        "   FROM v_canonical_customers _v_dim"
+        "   JOIN ont_entity_dimension_bindings _b_dim"
+        f"     ON _b_dim.tenant_id = :t AND _b_dim.entity_type = 'customer'"
+        f"    AND _b_dim.dim_key = {dim_param}"
+        "    AND _b_dim.entity_key IN (_v_dim.canonical_key, _v_dim.natural_key)"
+        f"    AND _b_dim.valid_from <= {date_expr}"
+        f"    AND (_b_dim.valid_to IS NULL OR {date_expr} <= _b_dim.valid_to)"
+        "   JOIN ont_dimension_nodes _dn_dim"
+        f"     ON _dn_dim.tenant_id = _b_dim.tenant_id"
+        f"    AND _dn_dim.node_key = _b_dim.node_key{code_filter}"
+        f"   WHERE _v_dim.tenant_id = :t AND _v_dim.customer_id = {cust_id_expr}"
+        "     AND ("
+        "       _b_dim.entity_key = _v_dim.canonical_key"
+        "       OR NOT EXISTS ("
+        "         SELECT 1 FROM ont_entity_dimension_bindings _b2_dim"
+        "         WHERE _b2_dim.tenant_id = _b_dim.tenant_id"
+        "           AND _b2_dim.entity_type = 'customer'"
+        f"           AND _b2_dim.dim_key = {dim_param}"
+        "           AND _b2_dim.entity_key = _v_dim.canonical_key"
+        f"           AND _b2_dim.valid_from <= {date_expr}"
+        f"           AND (_b2_dim.valid_to IS NULL OR {date_expr} <= _b2_dim.valid_to)"
+        "       )"
+        "     )"
+        f" ) {alias} ON TRUE"
     )
 
 
@@ -349,28 +355,42 @@ def run_primitive(
         group_clause = (
             f"GROUP BY {sel_node}, {sel_name} ORDER BY node_code" if group_by_dim else ""
         )
+        over_ret_cte = over_returned_source_lines_sql(pe_param=":pe")
+        sale_ok = (
+            "l.line_id NOT IN (SELECT source_line_id FROM over_ret_lines)"
+            " AND COALESCE(NULLIF(l.cost_amount_cents, 0),"
+            "              l.base_qty * NULLIF(l.unit_cost_cents, 0)) > 0"
+        )
+        ret_ok = (
+            "rl.source_line_id NOT IN (SELECT source_line_id FROM over_ret_lines)"
+            " AND COALESCE(NULLIF(sol.cost_amount_cents, 0),"
+            "              sol.base_qty * NULLIF(sol.unit_cost_cents, 0)) > 0"
+        )
         rows = (
             session.execute(
                 text(
                     f"""
-                    WITH f AS (
+                    WITH over_ret_lines AS MATERIALIZED {over_ret_cte},
+                    f AS (
                         SELECT COALESCE(o.delivery_store_id, o.billing_customer_id) AS store_id,
                                o.business_date AS bdate,
                                l.product_id,
-                               CASE WHEN NULLIF(l.unit_cost_cents, 0) > 0
+                               CASE WHEN {sale_ok}
                                     THEN (CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
                                          * ((CASE WHEN COALESCE(l.is_free_gift, FALSE) THEN 0
                                                   ELSE l.trade_qty * l.trade_unit_price_cents END)
-                                            - l.base_qty * NULLIF(l.unit_cost_cents, 0))
+                                            - COALESCE(
+                                                NULLIF(l.cost_amount_cents, 0),
+                                                l.base_qty * NULLIF(l.unit_cost_cents, 0)))
                                     ELSE 0 END AS gp1,
-                               CASE WHEN NULLIF(l.unit_cost_cents, 0) > 0
+                               CASE WHEN {sale_ok}
                                     THEN (CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
                                          * (CASE WHEN COALESCE(l.is_free_gift, FALSE) THEN 0
                                                  ELSE l.trade_qty * l.trade_unit_price_cents END)
                                     ELSE 0 END AS cov_rev,
-                               CASE WHEN NULLIF(l.unit_cost_cents, 0) > 0
+                               CASE WHEN {sale_ok}
                                     THEN 0 ELSE 1 END AS miss_cnt,
-                               CASE WHEN NULLIF(l.unit_cost_cents, 0) > 0
+                               CASE WHEN {sale_ok}
                                     THEN 0
                                     ELSE (CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
                                          * (CASE WHEN COALESCE(l.is_free_gift, FALSE) THEN 0
@@ -386,21 +406,33 @@ def run_primitive(
                         SELECT r.customer_id AS store_id,
                                r.business_date AS bdate,
                                rl.product_id,
-                               CASE WHEN NULLIF(sol.unit_cost_cents, 0) > 0
+                               CASE WHEN {ret_ok}
                                     THEN (CASE WHEN r.is_reversal THEN 1 ELSE -1 END)
                                          * ((CASE WHEN COALESCE(rl.is_free_gift, FALSE) THEN 0
                                                   ELSE rl.trade_qty * rl.trade_unit_price_cents END)
-                                            - rl.base_qty * NULLIF(sol.unit_cost_cents, 0))
+                                            - (CASE WHEN NULLIF(sol.cost_amount_cents, 0)
+                                                         IS NOT NULL
+                                                         AND sol.base_qty > 0
+                                                    THEN rl.base_qty
+                                                         * sol.cost_amount_cents::numeric
+                                                         / sol.base_qty
+                                                    ELSE rl.base_qty
+                                                         * NULLIF(sol.unit_cost_cents, 0)
+                                               END))
                                     ELSE 0 END AS gp1,
-                               CASE WHEN NULLIF(sol.unit_cost_cents, 0) > 0
+                               CASE WHEN {ret_ok}
                                     THEN (CASE WHEN r.is_reversal THEN 1 ELSE -1 END)
                                          * (CASE WHEN COALESCE(rl.is_free_gift, FALSE) THEN 0
                                                  ELSE rl.trade_qty * rl.trade_unit_price_cents END)
                                     ELSE 0 END AS cov_rev,
                                CASE WHEN (rl.base_qty = 0 AND rl.trade_qty = 0)
-                                          OR sol.unit_cost_cents > 0
+                                          OR (rl.source_line_id NOT IN (
+                                                  SELECT source_line_id FROM over_ret_lines
+                                              )
+                                              AND (sol.unit_cost_cents > 0
+                                                   OR sol.cost_amount_cents > 0))
                                     THEN 0 ELSE 1 END AS miss_cnt,
-                               CASE WHEN NULLIF(sol.unit_cost_cents, 0) > 0
+                               CASE WHEN (rl.base_qty = 0 AND rl.trade_qty = 0) OR ({ret_ok})
                                     THEN 0
                                     ELSE (CASE WHEN r.is_reversal THEN 1 ELSE -1 END)
                                          * (CASE WHEN COALESCE(rl.is_free_gift, FALSE) THEN 0
@@ -549,23 +581,43 @@ def run_primitive(
                     f"""
                     WITH latest AS (
                         SELECT DISTINCT ON (s.warehouse_id, s.product_id)
-                               s.warehouse_id, s.product_id, s.on_hand
+                               s.warehouse_id, s.product_id, s.on_hand,
+                               s.book_value_cents, s.unit_cost_cents, s.cost_source
                         FROM std_inventory_snapshots s
                         WHERE s.tenant_id = :t
                           AND (
                               CAST(:as_of AS date) IS NULL
                               OR s.snapshot_date <= CAST(:as_of AS date)
                           )
-                        ORDER BY s.warehouse_id, s.product_id, s.snapshot_date DESC
+                        ORDER BY s.warehouse_id, s.product_id,
+                                 s.snapshot_date DESC, s.snapshot_id DESC
                     )
                     SELECT {sel_node} AS node_code,
                            {sel_name} AS node_name,
                            COUNT(*) AS row_count,
                            CAST(
-                               COALESCE(SUM(l.on_hand * p.unit_cost_cents), 0) AS BIGINT
+                               ROUND(COALESCE(SUM(
+                                   CASE
+                                       WHEN l.cost_source IN ('missing', 'conflict') THEN 0
+                                       WHEN l.book_value_cents IS NOT NULL
+                                            AND (l.book_value_cents > 0 OR l.on_hand = 0)
+                                       THEN l.book_value_cents::numeric
+                                       WHEN NULLIF(l.unit_cost_cents, 0) > 0
+                                       THEN l.on_hand * l.unit_cost_cents
+                                       WHEN l.cost_source IS NULL
+                                            AND NULLIF(p.unit_cost_cents, 0) > 0
+                                       THEN l.on_hand * p.unit_cost_cents
+                                       ELSE 0
+                                   END
+                               ), 0)) AS BIGINT
                            ) AS inv_cents,
-                           COALESCE(SUM(CASE WHEN p.unit_cost_cents IS NULL AND l.on_hand <> 0
-                                             THEN 1 ELSE 0 END), 0) AS missing_cost_skus
+                           COALESCE(SUM(CASE WHEN l.on_hand <> 0 AND (
+                               l.cost_source IN ('missing', 'conflict')
+                               OR ((l.book_value_cents IS NULL OR l.book_value_cents <= 0)
+                                   AND NULLIF(l.unit_cost_cents, 0) IS NULL
+                                   AND (l.cost_source IS NOT NULL
+                                        OR NULLIF(p.unit_cost_cents, 0) IS NULL))
+                           ) THEN 1 ELSE 0 END), 0) AS missing_cost_skus
                     FROM latest l
                     JOIN std_products p ON p.product_id = l.product_id
                     {join_sql}

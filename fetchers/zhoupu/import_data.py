@@ -13,7 +13,9 @@ import base64
 import csv
 import hashlib
 import json
+import math
 import os
+import re
 import shutil
 import ssl
 import sys
@@ -503,7 +505,13 @@ def build_goods_index(goods_records):
             ),
             None,
         )
-        base_cost = safe_float(raw_base_cost) if raw_base_cost not in (None, "") else 0.0
+        if raw_base_cost in (None, ""):
+            base_cost = 0.0
+        else:
+            parsed_bc, bc_bad = _clean_number_strict(raw_base_cost)
+            if bc_bad:
+                raise ValueError(f"商品档案进价格式非法: {raw_base_cost!r}")
+            base_cost = float(parsed_bc) if parsed_bc is not None else 0.0
         item = {
             "sku_id": str(gid) if gid not in (None, "") else "",
             "sku_name": str(name) if name not in (None, "") else "",
@@ -519,15 +527,32 @@ def build_goods_index(goods_records):
     return by_id, by_name
 
 
+def _clean_number_strict(val):
+    """严格数值清洗，返回 (float_or_none, is_invalid)。严禁把 '待结算' 等非数字文本静默清零。"""
+    if val in (None, ""):
+        return None, False
+    if isinstance(val, bool):
+        return None, True
+    if isinstance(val, (int, float)):
+        fval = float(val)
+        return (fval, False) if math.isfinite(fval) else (None, True)
+    s = str(val).replace(",", "").replace("%", "").replace("¥", "").replace("￥", "").strip()
+    if not s:
+        return None, False
+    m = re.match(r"^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)", s)
+    if not m:
+        return None, True
+    try:
+        parsed = float(m.group(1))
+    except ValueError:
+        return None, True
+    return (parsed, False) if math.isfinite(parsed) else (None, True)
+
+
 def _clean_number(val):
     """清洗舟谱数值字段：去逗号、去单位文字、去百分号，并完整保留科学计数法指数。"""
-    if val in (None, ""):
-        return 0
-    s = str(val).replace(",", "").replace("%", "").strip()
-    # 兼容科学计数法（如 1e-05 / 1.5E+06）及尾部中文单位（如 "16587袋"）
-    import re
-    m = re.match(r"^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)", s)
-    return float(m.group(1)) if m else 0
+    num, _bad = _clean_number_strict(val)
+    return num if num is not None else 0
 
 
 def pick_number(d, keys, default=0, skip_zero=False):
@@ -536,11 +561,21 @@ def pick_number(d, keys, default=0, skip_zero=False):
         raw = pick_first(d, (key,), None)
         if raw in (None, ""):
             continue
-        value = _clean_number(raw)
+        value, bad = _clean_number_strict(raw)
+        if bad or value is None:
+            continue
         if skip_zero and value == 0:
             continue
         return value
     return default
+
+
+def _pick_first_raw(d, keys):
+    for key in keys:
+        raw = pick_first(d, (key,), None)
+        if raw not in (None, ""):
+            return raw
+    return None
 
 
 def normalize_sales_rows(sales_records, goods_index_by_id, goods_index_by_name, default_date):
@@ -624,8 +659,10 @@ def normalize_sales_rows(sales_records, goods_index_by_id, goods_index_by_name, 
             "planBaseQuantity", "planQuantity",
             "saleNum", "quantity", "qty", "num",
         )
-        raw_qty_present = pick_first(src, qty_keys, None) not in ("", None)
-        qty = pick_number(src, qty_keys, 0)
+        raw_qty = _pick_first_raw(src, qty_keys)
+        raw_qty_present = raw_qty is not None
+        qty_parsed, qty_bad = _clean_number_strict(raw_qty)
+        qty = qty_parsed if qty_parsed is not None else 0.0
         base_qty_present = pick_first(src, ("financeSalesBaseQuantity",), None) is not None
         trade_qty_only = not base_qty_present and pick_first(
             src, ("financeSalesQuantity",), None
@@ -633,16 +670,19 @@ def normalize_sales_rows(sales_records, goods_index_by_id, goods_index_by_name, 
         price_keys = ("salePrice", "unitPrice", "price") if trade_qty_only else (
             "baseSalesPrice", "salePrice", "unitPrice", "price"
         )
-        raw_price = pick_first(src, price_keys, None)
-        raw_price_present = raw_price not in ("", None)
-        unit_price = safe_float(raw_price) if raw_price_present else 0.0
+        raw_price = _pick_first_raw(src, price_keys)
+        raw_price_present = raw_price is not None
+        price_parsed, price_bad = _clean_number_strict(raw_price)
+        unit_price = price_parsed if price_parsed is not None else 0.0
         amount_keys = (
             "financeSalesAmount",
             "salesPlanAmount", "planAmount",
             "saleAmount", "amount", "totalAmount",
         )
-        raw_amount_present = pick_first(src, amount_keys, None) not in ("", None)
-        amount = pick_number(src, amount_keys, 0)
+        raw_amount = _pick_first_raw(src, amount_keys)
+        raw_amount_present = raw_amount is not None
+        amount_parsed, amount_bad = _clean_number_strict(raw_amount)
+        amount = amount_parsed if amount_parsed is not None else 0.0
         # 商品档案只补描述字段，当前进价不能替代历史销售成本。
         goods_ref = None
         if row["sku_id"]:
@@ -666,22 +706,31 @@ def normalize_sales_rows(sales_records, goods_index_by_id, goods_index_by_name, 
                 or pick_first(src, ("unitName", "unit"))
             )
 
-        row["quantity"] = (
-            str(round(qty, 4))
-            if qty
-            else ("0" if raw_qty_present else "")
-        )
-        # 严守显式 0（如免费赠品 0 元）与缺失 None 区分：有字段且为 0 时保留 "0.00"
-        row["unit_price"] = (
-            str(round(unit_price, 4))
-            if unit_price
-            else ("0.00" if raw_price_present else "")
-        )
-        row["amount"] = (
-            str(round(amount, 2))
-            if amount
-            else ("0.00" if raw_amount_present else "")
-        )
+        if qty_bad:
+            row["quantity"] = str(raw_qty).strip()
+        else:
+            row["quantity"] = (
+                str(round(qty, 4))
+                if qty
+                else ("0" if raw_qty_present else "")
+            )
+        # 严守显式 0（如免费赠品 0 元）与缺失 None 及非法文本区分：非法原串透传给下游 Fail-Closed 拒收
+        if price_bad:
+            row["unit_price"] = str(raw_price).strip()
+        else:
+            row["unit_price"] = (
+                str(round(unit_price, 4))
+                if unit_price
+                else ("0.00" if raw_price_present else "")
+            )
+        if amount_bad:
+            row["amount"] = str(raw_amount).strip()
+        else:
+            row["amount"] = (
+                str(round(amount, 2))
+                if amount
+                else ("0.00" if raw_amount_present else "")
+            )
         # 单独保留交易凭据的原始精度，标准金额、数量和补全列不能替代来源值。
         raw_cost = pick_first(src, ("baseCostPrice",), None)
         raw_total = pick_first(src, ("financeCostAmount",), None)
@@ -690,11 +739,15 @@ def normalize_sales_rows(sales_records, goods_index_by_id, goods_index_by_name, 
         row["source_base_qty"] = base_qty_text.removesuffix(row["source_base_unit"]).strip()
         row["source_cost_price"] = str(raw_cost) if raw_cost is not None else ""
         row["source_cost_amount"] = str(raw_total) if raw_total is not None else ""
-        if raw_cost is not None:
-            row["cost_price"] = str(_clean_number(raw_cost))
-        if raw_total is not None:
-            row["cost_amount"] = str(
-                Decimal(str(_clean_number(raw_total))).quantize(Decimal("0.01"), ROUND_HALF_UP)
+        if raw_cost not in (None, ""):
+            cost_num, cost_bad = _clean_number_strict(raw_cost)
+            row["cost_price"] = str(raw_cost).strip() if cost_bad else str(cost_num)
+        if raw_total not in (None, ""):
+            tot_num, tot_bad = _clean_number_strict(raw_total)
+            row["cost_amount"] = (
+                str(raw_total).strip()
+                if tot_bad
+                else str(Decimal(str(tot_num)).quantize(Decimal("0.01"), ROUND_HALF_UP))
             )
         confidence = pick_first(src, ("data_confidence", "dataConfidence"))
         if confidence:
@@ -706,9 +759,12 @@ def normalize_sales_rows(sales_records, goods_index_by_id, goods_index_by_name, 
         elif raw_cost is not None:
             row["data_confidence"] = "baseCostPrice"
         raw_profit = pick_first(src, ("financeProfit",), None)
-        if raw_profit is not None:
-            row["gross_profit"] = str(
-                Decimal(str(_clean_number(raw_profit))).quantize(Decimal("0.01"), ROUND_HALF_UP)
+        if raw_profit not in (None, ""):
+            prof_num, prof_bad = _clean_number_strict(raw_profit)
+            row["gross_profit"] = (
+                str(raw_profit).strip()
+                if prof_bad
+                else str(Decimal(str(prof_num)).quantize(Decimal("0.01"), ROUND_HALF_UP))
             )
 
         # 舟谱不记配送/促销费金额，保留列名置空，等客户手填或使用代理变量
@@ -755,7 +811,12 @@ def normalize_sales_rows(sales_records, goods_index_by_id, goods_index_by_name, 
         raw_ret_amt = pick_first(src, ("financeReturnAmount", "returnAmount"), None)
         has_ret_amt_key = ("financeReturnAmount" in src) or ("returnAmount" in src)
         if raw_ret_amt not in ("", None):
-            row["return_amount"] = str(round(_clean_number(raw_ret_amt), 2))
+            ret_amt_num, ret_amt_bad = _clean_number_strict(raw_ret_amt)
+            row["return_amount"] = (
+                str(raw_ret_amt).strip()
+                if ret_amt_bad
+                else str(round(float(ret_amt_num), 2))
+            )
         elif has_ret_amt_key:
             row["return_amount"] = "0.00"
         else:
@@ -766,18 +827,33 @@ def normalize_sales_rows(sales_records, goods_index_by_id, goods_index_by_name, 
             ("financeReturnBaseQuantity" in src) or ("returnQuantity" in src)
         )
         if raw_ret_qty not in ("", None):
-            row["return_quantity"] = str(round(_clean_number(raw_ret_qty), 4))
+            ret_qty_num, ret_qty_bad = _clean_number_strict(raw_ret_qty)
+            row["return_quantity"] = (
+                str(raw_ret_qty).strip()
+                if ret_qty_bad
+                else str(round(float(ret_qty_num), 4))
+            )
         elif has_ret_qty_key:
             row["return_quantity"] = "0"
         else:
             row["return_quantity"] = ""
 
-        row["sign_diff_amount"] = str(
-            round(_clean_number(pick_first(src, ("signDifferenceAmount",), 0)), 2)
-        ) if pick_first(src, ("signDifferenceAmount",), "") not in ("", None) else ""
-        row["sign_diff_quantity"] = str(
-            round(_clean_number(pick_first(src, ("signDifferenceBaseQuantity",), 0)), 4)
-        ) if pick_first(src, ("signDifferenceBaseQuantity",), "") not in ("", None) else ""
+        raw_sda = pick_first(src, ("signDifferenceAmount",), "")
+        if raw_sda not in ("", None):
+            sda_num, sda_bad = _clean_number_strict(raw_sda)
+            row["sign_diff_amount"] = (
+                str(raw_sda).strip() if sda_bad else str(round(float(sda_num or 0), 2))
+            )
+        else:
+            row["sign_diff_amount"] = ""
+        raw_sdq = pick_first(src, ("signDifferenceBaseQuantity",), "")
+        if raw_sdq not in ("", None):
+            sdq_num, sdq_bad = _clean_number_strict(raw_sdq)
+            row["sign_diff_quantity"] = (
+                str(raw_sdq).strip() if sdq_bad else str(round(float(sdq_num or 0), 4))
+            )
+        else:
+            row["sign_diff_quantity"] = ""
         row["source_system"] = "zhoupu"
         row["source_table"] = "toliman_report_sales_detail"
         if row["return_amount"] or row["return_quantity"]:
@@ -802,7 +878,13 @@ def build_batch_expiry_index(batch_records):
             None,
         )
         available = pick_first(rec, ("availableAllBaseQuantity", "availableQuantity"), "")
-        if _clean_number(raw_qty if raw_qty not in (None, "") else available) <= 0:
+        raw_eff_qty = raw_qty if raw_qty not in (None, "") else available
+        if raw_eff_qty in (None, ""):
+            continue
+        eff_qty_num, eff_qty_bad = _clean_number_strict(raw_eff_qty)
+        if eff_qty_bad:
+            raise ValueError(f"批次库存数量格式非法: {raw_eff_qty!r}")
+        if eff_qty_num is None or eff_qty_num <= 0:
             continue
         exp = to_ymd(pick_first(rec, ("expiredDate", "expiryDate", "expireDate", "shelfLifeDate"), ""))
         if not exp or len(exp) < 10:
@@ -860,14 +942,16 @@ def normalize_inventory_rows(
             None,
         )
         qty_present = raw_qty not in (None, "")
-        qty = _clean_number(raw_qty) if qty_present else 0.0
+        qty_parsed, qty_bad = _clean_number_strict(raw_qty)
+        qty = qty_parsed if qty_parsed is not None else 0.0
         raw_avail = pick_first(
             src,
             ("availableQuantity", "availableBaseQuantity", "availableAllBaseQuantity"),
             None,
         )
         avail_present = raw_avail not in (None, "")
-        avail_qty = _clean_number(raw_avail) if avail_present else 0.0
+        avail_parsed, avail_bad = _clean_number_strict(raw_avail)
+        avail_qty = avail_parsed if avail_parsed is not None else 0.0
 
         # 仅取移动平均基本单位成本（绝不把 pkgCostPrice 整箱成本或 baseReferenceCostPrice 参考成本混作记账成本！）
         raw_unit_cost = pick_first(
@@ -875,14 +959,16 @@ def normalize_inventory_rows(
             ("baseCostPrice", "unitCost", "costPrice", "purchasePrice", "basePurchase"),
             None,
         )
-        unit_cost = _clean_number(raw_unit_cost) if raw_unit_cost not in (None, "") else 0.0
+        uc_parsed, uc_bad = _clean_number_strict(raw_unit_cost)
+        unit_cost = uc_parsed if uc_parsed is not None else 0.0
         # physicalCostAmount=实物库存移动平均成本总额（严禁混用 physicalReferenceCostAmount 参考成本总额）
         raw_total_value = pick_first(
             src,
             ("physicalCostAmount", "availableCostAmount", "stockAmount", "totalValue", "stockValue", "amount"),
             None,
         )
-        total_value = _clean_number(raw_total_value) if raw_total_value not in (None, "") else 0.0
+        tv_parsed, tv_bad = _clean_number_strict(raw_total_value)
+        total_value = tv_parsed if tv_parsed is not None else 0.0
 
         goods_ref = None
         if row["sku_id"]:
@@ -894,18 +980,44 @@ def normalize_inventory_rows(
                 row["category"] = goods_ref.get("category", "")
             if not row["brand"]:
                 row["brand"] = goods_ref.get("brand", "")
-            if not unit_cost and goods_ref.get("cost_price"):
-                unit_cost = safe_float(goods_ref.get("cost_price"))
             if not row["sku_id"]:
                 row["sku_id"] = goods_ref.get("sku_id", "")
 
-        if not total_value and qty_present and qty and unit_cost:
+        if (
+            raw_total_value in (None, "")
+            and not tv_bad
+            and not qty_bad
+            and qty_present
+            and qty > 0
+            and not uc_bad
+            and unit_cost > 0
+        ):
             total_value = qty * unit_cost
 
-        row["quantity"] = str(round(qty, 4)) if qty_present else ""
-        row["available_quantity"] = str(round(avail_qty, 4)) if avail_present else ""
-        row["unit_cost"] = str(round(unit_cost, 4)) if unit_cost > 0 else ""
-        row["total_value"] = str(round(total_value, 2)) if (total_value > 0 or (qty_present and qty == 0 and unit_cost > 0)) else ""
+        row["quantity"] = (
+            str(raw_qty).strip()
+            if qty_bad
+            else (str(round(qty, 4)) if qty_present else "")
+        )
+        row["available_quantity"] = (
+            str(raw_avail).strip()
+            if avail_bad
+            else (str(round(avail_qty, 4)) if avail_present else "")
+        )
+        row["unit_cost"] = (
+            str(raw_unit_cost).strip()
+            if uc_bad
+            else (str(round(unit_cost, 4)) if unit_cost > 0 else "")
+        )
+        row["total_value"] = (
+            str(raw_total_value).strip()
+            if tv_bad
+            else (
+                str(round(total_value, 2))
+                if (total_value > 0 or (not qty_bad and qty_present and qty == 0 and unit_cost > 0))
+                else ""
+            )
+        )
         row["unit_basis"] = str(
             pick_first(src, ("baseUnitName", "goodsBaseUnitName", "unitName", "unit"), "")
             or (goods_ref.get("base_unit", "") if goods_ref else "")
@@ -963,7 +1075,8 @@ def normalize_receivables_rows(ar_records, snapshot_date):
         ):
             val = pick_first(src, (src_k,), None)
             if val not in (None, ""):
-                row[dst_k] = f"{_clean_number(val):.2f}"
+                v_num, v_bad = _clean_number_strict(val)
+                row[dst_k] = str(val).strip() if v_bad else f"{float(v_num):.2f}"
         days_raw = pick_first(src, ("daysSinceLastSale",), None)
         if days_raw not in (None, ""):
             try:
@@ -1027,8 +1140,10 @@ def normalize_payments_rows(inout_records):
         ):
             raw_v = pick_first(src, (src_k,), None)
             if raw_v not in (None, ""):
-                num_v = _clean_number(raw_v)
-                if num_v != 0:
+                num_v, bad_v = _clean_number_strict(raw_v)
+                if bad_v:
+                    row[dst_k] = str(raw_v).strip()
+                elif num_v is not None and num_v != 0:
                     row[dst_k] = f"{num_v:.2f}"
         row["related_doc_no"] = str(pick_first(src, ("relatedBillStr",), "")).strip()
         row["salesman_name"] = str(pick_first(src, ("salesmanName",), "")).strip()
@@ -1065,19 +1180,21 @@ def normalize_purchases_rows(records_by_date, goods_index_by_id, goods_index_by_
             po_status = "confirmed"
 
         # 严格以已确认财务/入库口径为准，绝不把未审计划量 planPurchaseBaseQuantity 混作已确认入库
-        qty = _clean_number(
-            pick_first(rec, ("financePurchaseBaseQuantity", "purchaseBaseQuantity"), 0)
-        )
-        amt = _clean_number(
-            pick_first(rec, ("financePurchaseAmount", "purchaseAmount"), 0)
-        )
-        ret_qty = _clean_number(
-            pick_first(rec, ("financeReturnBaseQuantity", "returnBaseQuantity"), 0)
-        )
-        ret_amt = _clean_number(
-            pick_first(rec, ("financeReturnAmount", "returnAmount"), 0)
-        )
-        if qty == 0 and amt == 0 and ret_qty == 0 and ret_amt == 0:
+        raw_po_qty = pick_first(rec, ("financePurchaseBaseQuantity", "purchaseBaseQuantity"), None)
+        raw_po_amt = pick_first(rec, ("financePurchaseAmount", "purchaseAmount"), None)
+        raw_po_rqty = pick_first(rec, ("financeReturnBaseQuantity", "returnBaseQuantity"), None)
+        raw_po_ramt = pick_first(rec, ("financeReturnAmount", "returnAmount"), None)
+        qty, qty_bad = _clean_number_strict(raw_po_qty)
+        amt, amt_bad = _clean_number_strict(raw_po_amt)
+        ret_qty, ret_qty_bad = _clean_number_strict(raw_po_rqty)
+        ret_amt, ret_amt_bad = _clean_number_strict(raw_po_ramt)
+        if (
+            not (qty_bad or amt_bad or ret_qty_bad or ret_amt_bad)
+            and (qty or 0) == 0
+            and (amt or 0) == 0
+            and (ret_qty or 0) == 0
+            and (ret_amt or 0) == 0
+        ):
             # 纯未审计划量（planPurchaseBaseQuantity）绝不作为已确认入库落盘
             continue
 
@@ -1108,10 +1225,18 @@ def normalize_purchases_rows(records_by_date, goods_index_by_id, goods_index_by_
             pick_first(rec, ("goodsBaseUnitName", "baseUnitName", "unitName"), "")
             or (goods_ref.get("base_unit", "") if goods_ref else "")
         ).strip()
-        row["quantity"] = str(round(qty, 4)) if qty else ""
-        row["amount"] = f"{amt:.2f}" if amt else ""
-        row["return_quantity"] = str(round(ret_qty, 4)) if ret_qty else ""
-        row["return_amount"] = f"{ret_amt:.2f}" if ret_amt else ""
+        row["quantity"] = (
+            str(raw_po_qty).strip() if qty_bad else (str(round(qty, 4)) if qty else "")
+        )
+        row["amount"] = (
+            str(raw_po_amt).strip() if amt_bad else (f"{amt:.2f}" if amt else "")
+        )
+        row["return_quantity"] = (
+            str(raw_po_rqty).strip() if ret_qty_bad else (str(round(ret_qty, 4)) if ret_qty else "")
+        )
+        row["return_amount"] = (
+            str(raw_po_ramt).strip() if ret_amt_bad else (f"{ret_amt:.2f}" if ret_amt else "")
+        )
         row["po_status"] = po_status
         rows.append(row)
     return rows
@@ -1152,10 +1277,12 @@ def normalize_fees_rows(records_by_date):
         row["amount"] = f"{amt:.2f}"
         no_tax = pick_first(rec, ("noTaxAmount",), None)
         if no_tax not in (None, ""):
-            row["no_tax_amount"] = f"{_clean_number(no_tax):.2f}"
+            nt_num, nt_bad = _clean_number_strict(no_tax)
+            row["no_tax_amount"] = str(no_tax).strip() if nt_bad else f"{float(nt_num or 0):.2f}"
         tax = pick_first(rec, ("taxAmount",), None)
         if tax not in (None, ""):
-            row["tax_amount"] = f"{_clean_number(tax):.2f}"
+            tx_num, tx_bad = _clean_number_strict(tax)
+            row["tax_amount"] = str(tax).strip() if tx_bad else f"{float(tx_num or 0):.2f}"
         row["counterparty"] = bill_type_name
         row["note"] = f"舟谱费用分类汇总({bill_type_name})" if bill_type_name else ""
         rows.append(row)
@@ -1171,9 +1298,10 @@ def normalize_inventory_moves_rows(records_by_date, goods_index_by_id, goods_ind
         sku_name = str(pick_first(rec, ("goodsName", "skuName"), "")).strip()
         if not sku_id and not sku_name:
             continue
-        raw_qty = _clean_number(pick_first(rec, ("baseQuantity", "quantity"), 0))
-        abs_qty = abs(raw_qty)
-        if abs_qty == 0:
+        raw_mv_qty = pick_first(rec, ("baseQuantity", "quantity"), None)
+        raw_qty_num, qty_bad = _clean_number_strict(raw_mv_qty)
+        abs_qty = abs(raw_qty_num or 0)
+        if not qty_bad and abs_qty == 0:
             continue
 
         adj_type = str(pick_first(rec, ("adjustType",), "")).strip()
@@ -1183,7 +1311,7 @@ def normalize_inventory_moves_rows(records_by_date, goods_index_by_id, goods_ind
         elif adj_type == "2" or "亏" in adj_name or "损" in adj_name:
             direction = "loss"
         else:
-            direction = "gain" if raw_qty > 0 else "loss"
+            direction = "gain" if (raw_qty_num or 0) > 0 else "loss"
 
         goods_ref = goods_index_by_id.get(sku_id) if sku_id else None
         if not goods_ref and sku_name:
@@ -1201,7 +1329,9 @@ def normalize_inventory_moves_rows(records_by_date, goods_index_by_id, goods_ind
             line_no = f"{base_line_no}-{seq}"
         seen_doc_line.add((doc_no, line_no))
 
-        cost_amt = abs(_clean_number(pick_first(rec, ("adjustCostTotal",), 0)))
+        raw_mv_cost = pick_first(rec, ("adjustCostTotal",), None)
+        mv_cost_num, mv_cost_bad = _clean_number_strict(raw_mv_cost)
+        cost_amt = abs(mv_cost_num or 0)
         row = {k: "" for k in INVENTORY_MOVES_COLUMNS}
         row["doc_no"] = doc_no
         row["line_no"] = line_no
@@ -1222,8 +1352,10 @@ def normalize_inventory_moves_rows(records_by_date, goods_index_by_id, goods_ind
             pick_first(rec, ("goodsBaseUnitName", "baseUnitName"), "")
             or (goods_ref.get("base_unit", "") if goods_ref else "")
         ).strip()
-        row["quantity"] = str(round(abs_qty, 4))
-        row["cost_amount"] = f"{cost_amt:.2f}" if cost_amt > 0 else ""
+        row["quantity"] = str(raw_mv_qty).strip() if qty_bad else str(round(abs_qty, 4))
+        row["cost_amount"] = (
+            str(raw_mv_cost).strip() if mv_cost_bad else (f"{cost_amt:.2f}" if cost_amt > 0 else "")
+        )
         row["reason"] = adj_name or ("盘盈" if direction == "gain" else "盘亏")
         rows.append(row)
     return rows
@@ -2043,16 +2175,18 @@ def auto_fill_computed(data, data_type):
                 total = Decimal(str(qty)) * Decimal(str(cost))
                 row["cost_amount"] = str(total.quantize(Decimal("0.01"), ROUND_HALF_UP))
             if row.get("gross_profit") in (None, "") and row.get("amount") not in (None, ""):
-                cost_amt = safe_float(row.get("cost_amount"))
-                if cost_amt > 0:
-                    profit = Decimal(str(safe_float(row["amount"]))) - Decimal(str(cost_amt))
+                amt_num, amt_bad = _clean_number_strict(row.get("amount"))
+                cost_amt_num, cost_amt_bad = _clean_number_strict(row.get("cost_amount"))
+                if not amt_bad and not cost_amt_bad and amt_num is not None and cost_amt_num and cost_amt_num > 0:
+                    profit = Decimal(str(amt_num)) - Decimal(str(cost_amt_num))
                     row["gross_profit"] = str(profit.quantize(Decimal("0.01"), ROUND_HALF_UP))
 
         elif data_type == "inventory":
-            qty = safe_float(row.get("quantity"))
-            cost = safe_float(row.get("unit_cost"))
-            if not safe_float(row.get("total_value")) and qty and cost:
-                row["total_value"] = str(round(qty * cost, 2))
+            qty_num, qty_bad = _clean_number_strict(row.get("quantity"))
+            cost_num, cost_bad = _clean_number_strict(row.get("unit_cost"))
+            tv_num, tv_bad = _clean_number_strict(row.get("total_value"))
+            if not tv_bad and not tv_num and not qty_bad and not cost_bad and qty_num and cost_num:
+                row["total_value"] = str(round(qty_num * cost_num, 2))
 
     return data
 

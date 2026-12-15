@@ -22,9 +22,11 @@ from shangmao.connectors.adapters import (
     read_source_auth_status,
 )
 from shangmao.connectors.adapters._common import (
+    _filter_whitelisted_row,
     _fmt_price_preserve,
     _fmt_qty,
     _fmt_yuan,
+    _merge_whitelisted_columns,
 )
 from shangmao.connectors.manifest import ConnectorManifest
 from shangmao.ingest.date_utils import normalize_date_str
@@ -32,6 +34,112 @@ from shangmao.ingest.standard_package import StandardPackage
 
 _VOIDED_ORDER_STATUSES = frozenset({"已驳回", "已取消", "已作废", "作废", "取消"})
 _PENDING_ORDER_STATUSES = frozenset({"待审批", "待审核", "未审核", "草稿", "待财务确认"})
+_QINCE_EVIDENCE_KEYS: frozenset[str] = frozenset(
+    {
+        "订单号",
+        "单据号",
+        "doc_no",
+        "orderNo",
+        "订单编号",
+        "发货单号",
+        "出库单号",
+        "单据编号",
+        "原订单号",
+        "来源订单号",
+        "销售单号",
+        "order_doc_no",
+        "行号",
+        "line_no",
+        "来源行号",
+        "order_line_no",
+        "客户编码",
+        "客户ID",
+        "store_id",
+        "客户",
+        "客户名称",
+        "customer_name",
+        "商品编码",
+        "货号",
+        "sku",
+        "skuCode",
+        "商品名称",
+        "品名",
+        "name",
+        "skuName",
+        "品类",
+        "类别",
+        "base_category",
+        "交易单位",
+        "单位",
+        "trade_unit",
+        "salesUnit",
+        "基础单位",
+        "base_unit",
+        "订单日期",
+        "下单时间",
+        "business_date",
+        "订单状态",
+        "审批状态",
+        "状态",
+        "发货单状态",
+        "发货日期",
+        "出库日期",
+        "单据日期",
+        "发货时间",
+        "月份",
+        "统计月份",
+        "month",
+        "订货数量",
+        "交易数量",
+        "数量",
+        "trade_qty",
+        "quantity",
+        "基础数量",
+        "base_qty",
+        "订货基础数量",
+        "ordered_base_qty",
+        "实发数量",
+        "发货数量",
+        "出库数量",
+        "单价",
+        "成交单价",
+        "trade_unit_price",
+        "price",
+        "订货金额（元）",
+        "订货金额",
+        "订单金额",
+        "应支付金额",
+        "发货金额",
+        "金额",
+        "销售金额",
+        "直营订货总额",
+        "订货总额",
+        "销售额",
+        "订单数",
+        "销量",
+        "业务员",
+        "员工",
+        "员工/客户",
+        "temp_number",
+        "visitor",
+        "终端名称",
+        "customer",
+        "拜访时间",
+        "拜访日期",
+        "日期",
+        "时间",
+        "roster",
+        "selected_reports",
+        "submitted_employees",
+        "employee",
+        "reportDate",
+        "仓库",
+        "发货仓库",
+        "仓库名称",
+        "warehouse_name",
+        "warehouse",
+    }
+)
 
 _ORDER_HEADER_SETS: tuple[tuple[str, ...], ...] = (
     ("订单号", "客户"),
@@ -264,7 +372,9 @@ def load_qince_package(
         raw_status = _pick(str_rec, ("订单状态", "审批状态", "状态"))
         if raw_status in _VOIDED_ORDER_STATUSES:
             voided_order_docs.add(doc_no)
-            extra_raw_docs.append(("qince_voided_order", dict(str_rec)))
+            extra_raw_docs.append(
+                ("qince_voided_order", _filter_whitelisted_row(str_rec, _QINCE_EVIDENCE_KEYS))
+            )
             voided_orders_skipped += 1
             continue
         is_pending = raw_status in _PENDING_ORDER_STATUSES
@@ -304,8 +414,8 @@ def load_qince_package(
             "customer_name": cname,
             "order_status": order_status,
             "header_amount_source": src_note,
-            **str_rec,
         }
+        _merge_whitelisted_columns(order_row, str_rec, _QINCE_EVIDENCE_KEYS)
         if amt_bad:
             malformed_hdr_amt_docs.append(f"{doc_no}={amt!r}")
             control_hdr_valid = False
@@ -443,7 +553,9 @@ def load_qince_package(
             if not doc_no or not sku:
                 continue
             if doc_no in voided_order_docs:
-                extra_raw_docs.append(("qince_voided_order_line", dict(lr)))
+                extra_raw_docs.append(
+                    ("qince_voided_order_line", _filter_whitelisted_row(lr, _QINCE_EVIDENCE_KEYS))
+                )
                 continue
             if doc_no not in sales_orders:
                 orphan_sales_lines.append(f"{doc_no}/{sku}")
@@ -528,9 +640,7 @@ def load_qince_package(
                         Decimal("0.01"), rounding=ROUND_HALF_UP
                     )
                     control_sales_lines_amt += line_amt_yuan
-            for lk, lv in lr.items():
-                if lk not in line_row and lv != "":
-                    line_row[lk] = lv
+            _merge_whitelisted_columns(line_row, lr, _QINCE_EVIDENCE_KEYS)
             sales_order_lines.append(line_row)
             if doc_no in sales_orders and sales_orders[doc_no]["order_status"] == "header_only":
                 sales_orders[doc_no]["order_status"] = "confirmed"
@@ -572,9 +682,11 @@ def load_qince_package(
                 )
             v_bdate = str(vdata.get("business_date") or "")[:10]
             if vdata.get("daily"):
-                extra_raw_docs.append(
-                    ("qince_daily", {"business_date": v_bdate, **dict(vdata["daily"])})
-                )
+                daily_payload = {
+                    "business_date": v_bdate,
+                    **_filter_whitelisted_row(vdata["daily"], _QINCE_EVIDENCE_KEYS),
+                }
+                extra_raw_docs.append(("qince_daily", daily_payload))
                 daily_cnt += 1
             vrows = ((vdata.get("visits") or {}).get("rows")) or []
             files_read_meta.append(
@@ -595,7 +707,11 @@ def load_qince_package(
                     continue
                 if tnum:
                     seen_visits.add(visit_key)
-                extra_raw_docs.append(("qince_visit", {"business_date": v_bdate, **dict(vr)}))
+                visit_payload = {
+                    "business_date": v_bdate,
+                    **_filter_whitelisted_row(vr, _QINCE_EVIDENCE_KEYS),
+                }
+                extra_raw_docs.append(("qince_visit", visit_payload))
                 visit_cnt += 1
         else:
             vres = load_tabular_with_meta(
@@ -624,7 +740,9 @@ def load_qince_package(
                     package=None, pre_errors=[vres.blocking_error], source_diagnostics=diagnostics
                 )
             for vr in vres.records:
-                extra_raw_docs.append(("qince_visit", dict(vr)))
+                extra_raw_docs.append(
+                    ("qince_visit", _filter_whitelisted_row(vr, _QINCE_EVIDENCE_KEYS))
+                )
                 visit_cnt += 1
 
     if visit_cnt or daily_cnt:
@@ -725,7 +843,9 @@ def load_qince_package(
         if not has_sku:
             cur_cnt = 0
             for dr in drows:
-                extra_raw_docs.append(("qince_delivery_header", dict(dr)))
+                extra_raw_docs.append(
+                    ("qince_delivery_header", _filter_whitelisted_row(dr, _QINCE_EVIDENCE_KEYS))
+                )
                 deliv_hdr_cnt += 1
                 cur_cnt += 1
                 damt = _pick(dr, ("发货金额", "金额"))
@@ -927,7 +1047,9 @@ def load_qince_package(
             )
             continue
         for mr in mrows:
-            extra_raw_docs.append(("qince_monthly_report", dict(mr)))
+            extra_raw_docs.append(
+                ("qince_monthly_report", _filter_whitelisted_row(mr, _QINCE_EVIDENCE_KEYS))
+            )
             monthly_cnt += 1
         diagnostics.append(
             {

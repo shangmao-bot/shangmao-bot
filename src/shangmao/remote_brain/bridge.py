@@ -190,33 +190,61 @@ def _compute_ar_overdue_bucket(
                      AND NOT EXISTS (
                          SELECT 1 FROM std_sales_orders rev
                          WHERE rev.tenant_id = o.tenant_id
+                           AND rev.order_status = 'confirmed'
                            AND rev.is_reversal = TRUE
                            AND rev.original_doc_id = o.order_id
+                           AND rev.business_date <= :as_of
+                           AND NOT EXISTS (
+                               SELECT 1 FROM std_sales_order_lines rx
+                               WHERE rx.tenant_id = rev.tenant_id AND rx.order_id = rev.order_id
+                           )
                      )
                 ),
                 top_orders AS (
                     SELECT d_cid, order_id, business_date, rn
                     FROM ranked_orders
                     WHERE rn <= 500
+                ),
+                net_orders AS (
+                    SELECT t.d_cid,
+                           t.business_date,
+                           t.rn,
+                           GREATEST(
+                               0,
+                               COALESCE(
+                                   (SELECT SUM(l.trade_qty * l.trade_unit_price_cents)
+                                    FROM std_sales_order_lines l
+                                    WHERE l.tenant_id = :tid
+                                      AND l.order_id = t.order_id
+                                      AND l.is_free_gift = FALSE),
+                                   0
+                               ) - COALESCE(
+                                   (SELECT SUM(rl.trade_qty * rl.trade_unit_price_cents)
+                                    FROM std_sales_orders rev
+                                    JOIN std_sales_order_lines rl
+                                      ON rl.order_id = rev.order_id AND rl.tenant_id = rev.tenant_id
+                                    WHERE rev.tenant_id = :tid
+                                      AND rev.order_status = 'confirmed'
+                                      AND rev.is_reversal = TRUE
+                                      AND rev.original_doc_id = t.order_id
+                                      AND rev.business_date <= :as_of
+                                      AND rl.is_free_gift = FALSE),
+                                   0
+                               )
+                           ) AS order_cents
+                    FROM top_orders t
                 )
-                SELECT t.d_cid,
-                       t.business_date,
-                       COALESCE(
-                           (SELECT SUM(l.trade_qty * l.trade_unit_price_cents)
-                            FROM std_sales_order_lines l
-                            WHERE l.tenant_id = :tid
-                              AND l.order_id = t.order_id
-                              AND l.is_free_gift = FALSE),
-                           0
-                       ) AS order_cents
-                FROM top_orders t
-                ORDER BY t.d_cid, t.rn
+                SELECT d_cid, business_date, order_cents
+                FROM net_orders
+                WHERE order_cents > 0
+                ORDER BY d_cid, rn
                 """
             ),
             {
                 "tid": tenant_id,
                 "cids": [d[0] for d in eligible_debtors],
                 "snaps": [d[1] for d in eligible_debtors],
+                "as_of": as_of,
             },
         ).all()
         for row_cid, bd, ocents in ord_rows:
@@ -445,12 +473,18 @@ def build_anonymized_outlet_scoring_payload(
             WHERE s.tenant_id = :tid
               AND w.is_sellable = TRUE
               AND s.snapshot_date = (
-                  SELECT MAX(snapshot_date) FROM std_inventory_snapshots WHERE tenant_id = :tid
+                  SELECT MAX(s2.snapshot_date)
+                  FROM std_inventory_snapshots s2
+                  JOIN std_warehouses w2
+                    ON w2.warehouse_id = s2.warehouse_id AND w2.tenant_id = s2.tenant_id
+                  WHERE s2.tenant_id = :tid
+                    AND s2.snapshot_date <= :as_of
+                    AND w2.is_sellable = TRUE
               )
             GROUP BY product_id
             """
         ),
-        {"tid": tenant_id},
+        {"tid": tenant_id, "as_of": as_of},
     ).all()
     stock_map = {int(r[0]): float(r[1]) for r in stock_rows if r[1] is not None}
 
@@ -539,28 +573,75 @@ def build_anonymized_outlet_scoring_payload(
     fact_rows = session.execute(
         text(
             """
+            WITH orig_orders AS (
+                SELECT o.order_id,
+                       COALESCE(o.delivery_store_id, o.billing_customer_id) AS store_id,
+                       o.business_date
+                FROM std_sales_orders o
+                WHERE o.tenant_id = :tid
+                  AND o.order_status = 'confirmed'
+                  AND o.is_reversal = FALSE
+                  AND o.business_date BETWEEN :since_90 AND :as_of
+                  AND NOT EXISTS (
+                      SELECT 1 FROM std_sales_orders rev0
+                      WHERE rev0.tenant_id = o.tenant_id
+                        AND rev0.order_status = 'confirmed'
+                        AND rev0.is_reversal = TRUE
+                        AND rev0.original_doc_id = o.order_id
+                        AND rev0.business_date <= :as_of
+                        AND NOT EXISTS (
+                            SELECT 1 FROM std_sales_order_lines rx
+                            WHERE rx.tenant_id = rev0.tenant_id AND rx.order_id = rev0.order_id
+                        )
+                  )
+            ),
+            rev_sku AS (
+                SELECT rev.original_doc_id AS order_id,
+                       rl.product_id,
+                       SUM(rl.base_qty) AS rev_qty,
+                       SUM(rl.trade_qty * rl.trade_unit_price_cents) AS rev_amt
+                FROM std_sales_orders rev
+                JOIN std_sales_order_lines rl
+                  ON rl.order_id = rev.order_id AND rl.tenant_id = rev.tenant_id
+                WHERE rev.tenant_id = :tid
+                  AND rev.order_status = 'confirmed'
+                  AND rev.is_reversal = TRUE
+                  AND rev.original_doc_id IS NOT NULL
+                  AND rev.business_date <= :as_of
+                  AND rl.is_free_gift = FALSE
+                GROUP BY rev.original_doc_id, rl.product_id
+            ),
+            per_order_sku AS (
+                SELECT oo.order_id,
+                       oo.store_id,
+                       oo.business_date,
+                       l.product_id,
+                       SUM(l.base_qty) - COALESCE(rs.rev_qty, 0) AS net_qty,
+                       SUM(l.trade_qty * l.trade_unit_price_cents)
+                         - COALESCE(rs.rev_amt, 0) AS net_amt
+                FROM orig_orders oo
+                JOIN std_sales_order_lines l
+                  ON l.order_id = oo.order_id AND l.tenant_id = :tid
+                LEFT JOIN rev_sku rs
+                  ON rs.order_id = oo.order_id AND rs.product_id = l.product_id
+                WHERE l.is_free_gift = FALSE
+                  AND l.base_qty > 0
+                GROUP BY oo.order_id, oo.store_id, oo.business_date,
+                         l.product_id, rs.rev_qty, rs.rev_amt
+            )
             SELECT
-                COALESCE(o.delivery_store_id, o.billing_customer_id) AS store_id,
-                l.product_id,
-                COUNT(DISTINCT CASE WHEN o.business_date >= :since_60 THEN o.business_date END)
-                    AS days_60,
-                SUM(CASE WHEN o.business_date >= :since_60
-                    THEN l.trade_qty * l.trade_unit_price_cents ELSE 0 END) AS rev_60
-            FROM std_sales_orders o
-            JOIN std_sales_order_lines l
-              ON l.order_id = o.order_id AND l.tenant_id = o.tenant_id
-            WHERE o.tenant_id = :tid
-              AND o.is_reversal = FALSE
-              AND l.is_free_gift = FALSE
-              AND l.base_qty > 0
-              AND o.business_date BETWEEN :since_90 AND :as_of
-              AND NOT EXISTS (
-                  SELECT 1 FROM std_sales_orders rev
-                  WHERE rev.tenant_id = o.tenant_id
-                    AND rev.is_reversal = TRUE
-                    AND rev.original_doc_id = o.order_id
-              )
-            GROUP BY 1, 2
+                store_id,
+                product_id,
+                COUNT(DISTINCT CASE
+                    WHEN business_date >= :since_60 AND net_qty > 0 THEN business_date
+                END) AS days_60,
+                SUM(CASE
+                    WHEN business_date >= :since_60 AND net_qty > 0 THEN GREATEST(net_amt, 0)
+                    ELSE 0
+                END) AS rev_60
+            FROM per_order_sku
+            WHERE net_qty > 0
+            GROUP BY store_id, product_id
             """
         ),
         {"tid": tenant_id, "since_90": since_90, "since_60": since_60, "as_of": as_of},
@@ -792,6 +873,7 @@ def refresh_opportunities_with_brain(
             anon_map=anon_map,
             uploaded_store_count=len(payload["stores"]),
             out_of_stock_anon_skus=oos_anons,
+            local_payload=payload,
         )
         # 结合本机 PG 确定的清单 4/5 与云端驱动的清单 1/2/3 原子落库
         restock = compute_local_restock_due(session, tenant_id, as_of)
@@ -892,6 +974,14 @@ def refresh_opportunities_with_brain(
         run_mode=run_mode,
         engine_version=verified["engine_version"],
         records=records,
+        covered_list_types=(
+            "high_pot_prospect",
+            "high_pot_existing",
+            "gap_sell",
+            "brand_dist",
+            "restock_due",
+            "churn_alert",
+        ),
     )
     return {
         "batch_id": bid,
@@ -954,8 +1044,10 @@ def invoke_churn_diagnosis(
                   AND NOT EXISTS (
                       SELECT 1 FROM std_sales_orders rev
                       WHERE rev.tenant_id = o.tenant_id
+                        AND rev.order_status = 'confirmed'
                         AND rev.is_reversal = TRUE
                         AND rev.original_doc_id = o.order_id
+                        AND rev.business_date <= :as_of
                   )
                   AND o.business_date <= :as_of
                 ORDER BY o.business_date ASC
@@ -994,8 +1086,10 @@ def invoke_churn_diagnosis(
                       AND NOT EXISTS (
                           SELECT 1 FROM std_sales_orders rev
                           WHERE rev.tenant_id = o.tenant_id
+                            AND rev.order_status = 'confirmed'
                             AND rev.is_reversal = TRUE
                             AND rev.original_doc_id = o.order_id
+                            AND rev.business_date <= :as_of
                       )
                     """
                 ),
@@ -1035,8 +1129,10 @@ def invoke_churn_diagnosis(
                   AND NOT EXISTS (
                       SELECT 1 FROM std_returns rr
                       WHERE rr.tenant_id = r.tenant_id
+                        AND rr.return_status = 'confirmed'
                         AND rr.is_reversal = TRUE
                         AND rr.original_doc_id = r.return_id
+                        AND rr.business_date <= :as_of
                   )
                   AND r.business_date BETWEEN :since_d AND :as_of
                 """
@@ -1079,8 +1175,10 @@ def invoke_churn_diagnosis(
                           AND NOT EXISTS (
                               SELECT 1 FROM std_sales_orders rev
                               WHERE rev.tenant_id = o.tenant_id
+                                AND rev.order_status = 'confirmed'
                                 AND rev.is_reversal = TRUE
                                 AND rev.original_doc_id = o.order_id
+                                AND rev.business_date <= :as_of
                           )
                         """
                     ),
@@ -1125,8 +1223,10 @@ def invoke_churn_diagnosis(
               AND NOT EXISTS (
                   SELECT 1 FROM std_sales_orders rev
                   WHERE rev.tenant_id = o.tenant_id
+                    AND rev.order_status = 'confirmed'
                     AND rev.is_reversal = TRUE
                     AND rev.original_doc_id = o.order_id
+                    AND rev.business_date <= :as_of
               )
               AND o.business_date <= :as_of
             ORDER BY o.business_date DESC, o.order_id DESC LIMIT 1
@@ -1283,35 +1383,79 @@ def invoke_bleed_stop_diagnosis(
         row = session.execute(
             text(
                 f"""
+                WITH orig_orders AS (
+                    SELECT o.order_id
+                    FROM std_sales_orders o
+                    WHERE o.tenant_id = :tid
+                      AND o.order_status = 'confirmed'
+                      AND o.is_reversal = FALSE
+                      AND o.business_date BETWEEN :since_30 AND :as_of
+                      AND NOT EXISTS (
+                          SELECT 1 FROM std_sales_orders rev0
+                          WHERE rev0.tenant_id = o.tenant_id
+                            AND rev0.order_status = 'confirmed'
+                            AND rev0.is_reversal = TRUE
+                            AND rev0.original_doc_id = o.order_id
+                            AND rev0.business_date <= :as_of
+                            AND NOT EXISTS (
+                                SELECT 1 FROM std_sales_order_lines rx
+                                WHERE rx.tenant_id = rev0.tenant_id AND rx.order_id = rev0.order_id
+                            )
+                      )
+                ),
+                rev_agg AS (
+                    SELECT rev.original_doc_id AS order_id,
+                           rl.product_id,
+                           SUM(rl.base_qty) AS rev_qty,
+                           SUM(rl.trade_qty * rl.trade_unit_price_cents) AS rev_sale,
+                           SUM(COALESCE(
+                               NULLIF(rl.cost_amount_cents, 0),
+                               rl.base_qty * NULLIF(rl.unit_cost_cents, 0)
+                           )) AS rev_cost
+                    FROM std_sales_orders rev
+                    JOIN {COSTED_SALES_LINES_SQL} rl
+                      ON rl.order_id = rev.order_id AND rl.tenant_id = rev.tenant_id
+                    WHERE rev.tenant_id = :tid
+                      AND rev.order_status = 'confirmed'
+                      AND rev.is_reversal = TRUE
+                      AND rev.original_doc_id IS NOT NULL
+                      AND rev.business_date <= :as_of
+                      AND rl.is_free_gift = FALSE
+                    GROUP BY rev.original_doc_id, rl.product_id
+                ),
+                net_sku AS (
+                    SELECT oo.order_id,
+                           l.product_id,
+                           SUM(l.base_qty) - COALESCE(ra.rev_qty, 0) AS net_qty,
+                           SUM(l.trade_qty * l.trade_unit_price_cents)
+                             - COALESCE(ra.rev_sale, 0) AS net_sale,
+                           SUM(COALESCE(
+                               NULLIF(l.cost_amount_cents, 0),
+                               l.base_qty * NULLIF(l.unit_cost_cents, 0)
+                           )) - COALESCE(ra.rev_cost, 0) AS net_cost
+                    FROM orig_orders oo
+                    JOIN {COSTED_SALES_LINES_SQL} l
+                      ON l.order_id = oo.order_id AND l.tenant_id = :tid
+                    JOIN std_products p
+                      ON p.product_id = l.product_id AND p.tenant_id = :tid
+                    LEFT JOIN rev_agg ra
+                      ON ra.order_id = oo.order_id AND ra.product_id = l.product_id
+                    WHERE l.is_free_gift = FALSE
+                      AND l.base_qty > 0
+                      AND COALESCE(
+                          NULLIF(l.cost_amount_cents, 0), NULLIF(l.unit_cost_cents, 0)
+                      ) > 0
+                    GROUP BY oo.order_id, l.product_id, ra.rev_qty, ra.rev_sale, ra.rev_cost
+                )
                 SELECT
                     COUNT(*) FILTER (
-                        WHERE (l.trade_qty * l.trade_unit_price_cents)
-                            < (l.base_qty * l.unit_cost_cents)
+                        WHERE net_qty > 0 AND net_cost > 0 AND net_sale < net_cost
                     ) AS l1_lines,
                     COUNT(DISTINCT CASE
-                        WHEN (l.trade_qty * l.trade_unit_price_cents)
-                           < (l.base_qty * l.unit_cost_cents)
-                        THEN l.product_id END
+                        WHEN net_qty > 0 AND net_cost > 0 AND net_sale < net_cost
+                        THEN product_id END
                     ) AS neg_skus
-                FROM std_sales_orders o
-                JOIN {COSTED_SALES_LINES_SQL} l
-                  ON l.order_id = o.order_id AND l.tenant_id = o.tenant_id
-                JOIN std_products p
-                  ON p.product_id = l.product_id AND p.tenant_id = o.tenant_id
-                WHERE o.tenant_id = :tid
-                  AND o.order_status = 'confirmed'
-                  AND o.is_reversal = FALSE
-                  AND l.is_free_gift = FALSE
-                  AND l.base_qty > 0
-                  AND l.unit_cost_cents IS NOT NULL
-                  AND l.unit_cost_cents > 0
-                  AND o.business_date BETWEEN :since_30 AND :as_of
-                  AND NOT EXISTS (
-                      SELECT 1 FROM std_sales_orders rev
-                      WHERE rev.tenant_id = o.tenant_id
-                        AND rev.is_reversal = TRUE
-                        AND rev.original_doc_id = o.order_id
-                  )
+                FROM net_sku
                 """
             ),
             {"tid": tenant_id, "since_30": since_30, "as_of": as_of},
@@ -1334,7 +1478,11 @@ def invoke_bleed_stop_diagnosis(
             )
             with ctx_w2:
                 w2 = scan_three_level_inversions_db(
-                    session, tenant_id, period=as_of.strftime("%Y-%m"), limit=200
+                    session,
+                    tenant_id,
+                    period=as_of.strftime("%Y-%m"),
+                    limit=200,
+                    as_of_date=as_of,
                 )
             l1_cnt = min(100000, max(l1_cnt, int(w2.l1_inverted_count or 0)))
             l2_cnt = min(
@@ -1422,12 +1570,27 @@ def invoke_bleed_stop_diagnosis(
                             FROM fin_fee_ledger
                             WHERE tenant_id = :tid
                               AND evidence_status = 'pending'
+                              AND period <= :as_of_ym
+                              AND (claim_submitted_at IS NULL OR claim_submitted_at <= :as_of)
+                              AND NOT (
+                                  period = :as_of_ym
+                                  AND created_at >= (CAST(:as_of AS date) + INTERVAL '1 day')
+                                  AND created_at < (
+                                      date_trunc('month', CAST(:as_of AS date))
+                                      + INTERVAL '1 month'
+                                  )
+                              )
                               AND due_date IS NOT NULL
                               AND due_date <= :soon
                               AND receivable_cents > received_cents
                             """
                         ),
-                        {"tid": tenant_id, "soon": as_of + timedelta(days=30)},
+                        {
+                            "tid": tenant_id,
+                            "as_of": as_of,
+                            "as_of_ym": as_of.strftime("%Y-%m"),
+                            "soon": as_of + timedelta(days=30),
+                        },
                     ).scalar_one_or_none()
                     or 0,
                     0,
@@ -1448,9 +1611,14 @@ def invoke_bleed_stop_diagnosis(
                         text(
                             """
                             WITH latest_inv AS (
-                                SELECT MAX(snapshot_date) AS sd
-                                FROM std_inventory_snapshots
-                                WHERE tenant_id = :tid AND snapshot_date <= :as_of
+                                SELECT MAX(s0.snapshot_date) AS sd
+                                FROM std_inventory_snapshots s0
+                                JOIN std_warehouses w0
+                                  ON w0.warehouse_id = s0.warehouse_id
+                                 AND w0.tenant_id = s0.tenant_id
+                                WHERE s0.tenant_id = :tid
+                                  AND s0.snapshot_date <= :as_of
+                                  AND w0.is_sellable = TRUE
                             )
                             SELECT COUNT(DISTINCT s.product_id)
                             FROM std_inventory_snapshots s
@@ -1484,35 +1652,67 @@ def invoke_bleed_stop_diagnosis(
                 text(
                     f"""
                     SELECT
-                        SUM(CASE WHEN o.business_date > :since_30 AND o.business_date <= :as_of
-                                 THEN l.trade_qty * l.trade_unit_price_cents ELSE 0 END) AS cur_rev,
-                        SUM(CASE WHEN o.business_date > :since_30 AND o.business_date <= :as_of
-                                 THEN l.base_qty * l.unit_cost_cents
+                        SUM(CASE WHEN COALESCE(orig.business_date, o.business_date) > :since_30
+                                  AND COALESCE(orig.business_date, o.business_date) <= :as_of
+                                 THEN (CASE WHEN COALESCE(o.is_reversal, FALSE) THEN -1 ELSE 1 END)
+                                      * l.trade_qty * l.trade_unit_price_cents
+                                 ELSE 0 END) AS cur_rev,
+                        SUM(CASE WHEN COALESCE(orig.business_date, o.business_date) > :since_30
+                                  AND COALESCE(orig.business_date, o.business_date) <= :as_of
+                                 THEN (CASE WHEN COALESCE(o.is_reversal, FALSE) THEN -1 ELSE 1 END)
+                                      * COALESCE(
+                                          NULLIF(l.cost_amount_cents, 0),
+                                          l.base_qty * NULLIF(l.unit_cost_cents, 0)
+                                      )
                                  ELSE 0 END) AS cur_cost,
-                        SUM(CASE WHEN o.business_date >= :since_60 AND o.business_date <= :since_30
-                                 THEN l.trade_qty * l.trade_unit_price_cents
+                        SUM(CASE WHEN COALESCE(orig.business_date, o.business_date) >= :since_60
+                                  AND COALESCE(orig.business_date, o.business_date) <= :since_30
+                                 THEN (CASE WHEN COALESCE(o.is_reversal, FALSE) THEN -1 ELSE 1 END)
+                                      * l.trade_qty * l.trade_unit_price_cents
                                  ELSE 0 END) AS prev_rev,
-                        SUM(CASE WHEN o.business_date >= :since_60 AND o.business_date <= :since_30
-                                 THEN l.base_qty * l.unit_cost_cents
+                        SUM(CASE WHEN COALESCE(orig.business_date, o.business_date) >= :since_60
+                                  AND COALESCE(orig.business_date, o.business_date) <= :since_30
+                                 THEN (CASE WHEN COALESCE(o.is_reversal, FALSE) THEN -1 ELSE 1 END)
+                                      * COALESCE(
+                                          NULLIF(l.cost_amount_cents, 0),
+                                          l.base_qty * NULLIF(l.unit_cost_cents, 0)
+                                      )
                                  ELSE 0 END) AS prev_cost
                     FROM std_sales_orders o
                     JOIN {COSTED_SALES_LINES_SQL} l
                       ON l.order_id = o.order_id AND l.tenant_id = o.tenant_id
                     JOIN std_products p
                       ON p.product_id = l.product_id AND p.tenant_id = o.tenant_id
+                    LEFT JOIN std_sales_orders orig
+                      ON orig.order_id = o.original_doc_id AND orig.tenant_id = o.tenant_id
                     WHERE o.tenant_id = :tid
                       AND o.order_status = 'confirmed'
-                      AND o.is_reversal = FALSE
                       AND l.is_free_gift = FALSE
                       AND l.base_qty > 0
-                      AND l.unit_cost_cents IS NOT NULL
-                      AND l.unit_cost_cents > 0
-                      AND o.business_date BETWEEN :since_60 AND :as_of
-                      AND NOT EXISTS (
-                          SELECT 1 FROM std_sales_orders rev
-                          WHERE rev.tenant_id = o.tenant_id
-                            AND rev.is_reversal = TRUE
-                            AND rev.original_doc_id = o.order_id
+                      AND COALESCE(
+                          NULLIF(l.cost_amount_cents, 0), NULLIF(l.unit_cost_cents, 0)
+                      ) > 0
+                      AND o.business_date <= :as_of
+                      AND (
+                          (COALESCE(o.is_reversal, FALSE) = FALSE
+                           AND o.business_date BETWEEN :since_60 AND :as_of
+                           AND NOT EXISTS (
+                               SELECT 1 FROM std_sales_orders rev0
+                               WHERE rev0.tenant_id = o.tenant_id
+                                 AND rev0.order_status = 'confirmed'
+                                 AND rev0.is_reversal = TRUE
+                                 AND rev0.original_doc_id = o.order_id
+                                 AND rev0.business_date <= :as_of
+                                 AND NOT EXISTS (
+                                     SELECT 1 FROM std_sales_order_lines rx
+                                     WHERE rx.tenant_id = rev0.tenant_id
+                                       AND rx.order_id = rev0.order_id
+                                 )
+                           ))
+                          OR (COALESCE(o.is_reversal, FALSE) = TRUE
+                              AND orig.order_id IS NOT NULL
+                              AND orig.order_status = 'confirmed'
+                              AND orig.business_date BETWEEN :since_60 AND :as_of)
                       )
                     """
                 ),

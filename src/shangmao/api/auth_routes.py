@@ -9,8 +9,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
+import secrets
 from pathlib import Path
+from secrets import compare_digest
 from typing import Annotated, Any, Literal
 from urllib.parse import quote, urlparse
 
@@ -35,7 +38,7 @@ from shangmao.auth.api_tokens import (
     list_api_tokens,
     revoke_api_token,
 )
-from shangmao.auth.host_guard import parse_allowed_hosts
+from shangmao.auth.host_guard import is_direct_loopback_request, parse_allowed_hosts
 from shangmao.auth.network_info import (
     check_remote_https_connectivity,
     detect_lan_ipv4_addresses,
@@ -79,6 +82,7 @@ from shangmao.auth.sessions import (
 from shangmao.config import config_directory, template_dir
 from shangmao.db.engine import app_engine
 from shangmao.db.session import rls_session
+from shangmao.security.egress import is_zero_egress_locked
 from shangmao.security.startup_guard import is_loopback_host
 
 LocalCredentials = Annotated[HTTPBasicCredentials | None, Depends(HTTPBasic(auto_error=False))]
@@ -129,6 +133,7 @@ class SetupAdminRequest(_StrictModel):
     display_name: str = Field(min_length=1, max_length=80)
     password: str = Field(min_length=1, max_length=128)
     role: Literal["boss", "admin"] = "boss"
+    setup_token: str | None = Field(default=None, max_length=256)
 
 
 class LoginRequest(_StrictModel):
@@ -271,20 +276,41 @@ def build_auth_router(
         )
 
     def _is_loopback_setup_peer(request: Request) -> bool:
-        """检查底层 TCP 对端是否为本机回环（不信 X-Forwarded-For，防局域网抢注 /setup）。"""
+        """检查是否为纯本机回环直连（拒绝反代头及非回环 Host/Origin/Referer）。"""
         if os.getenv("SMB_ALLOW_REMOTE_SETUP") == "1":
             return True
-        peer = request.client.host if request.client else ""
-        if not peer or peer == "testclient":
-            return True
-        return is_loopback_host(peer)
+        return is_direct_loopback_request(request)
 
     def _is_strict_loopback_peer(request: Request) -> bool:
-        """严格检查底层 TCP 对端是否为本机回环（不认任何远程放行环境变量与转发头）。"""
-        peer = request.client.host if request.client else ""
-        if not peer or peer == "testclient":
-            return True
-        return is_loopback_host(peer)
+        """严格检查是否为纯本机回环直连（不认任何远程放行环境变量与转发头）。"""
+        return is_direct_loopback_request(request)
+
+    def _resolve_required_setup_token() -> tuple[str | None, Path | None]:
+        """当实例显式配置 SMB_SETUP_TOKEN 或处于公网/局域网暴露态时，启用本地一次性初始化口令。"""
+        if os.getenv("SMB_ALLOW_REMOTE_SETUP") == "1":
+            return None, None
+        env_tok = (os.getenv("SMB_SETUP_TOKEN") or "").strip()
+        if env_tok:
+            return env_tok, None
+        pub_env = (os.getenv("SMB_PUBLIC_BASE_URL") or "").strip()
+        pub_saved = load_remote_access_config(config_dir).public_base_url.strip()
+        if not (lan_enabled or pub_env or pub_saved):
+            return None, None
+        tok_path = config_directory(config_dir) / ".setup_bootstrap_token"
+        if tok_path.is_symlink():
+            tok_path.unlink()
+        if tok_path.is_file():
+            existing = tok_path.read_text(encoding="utf-8").strip()
+            if existing:
+                return existing, tok_path
+        generated = secrets.token_urlsafe(32)
+        tok_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(tok_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, (generated + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+        return generated, tok_path
 
     @router.get("/local-enter", response_class=HTMLResponse)
     def local_enter_page(request: Request) -> HTMLResponse:
@@ -306,6 +332,24 @@ def build_auth_router(
                 403,
                 "出于安全保护，首次创建管理员必须在本机浏览器访问 127.0.0.1 完成（已拦截远端抢注）",
             )
+        expected_setup_token, token_file_path = _resolve_required_setup_token()
+        if expected_setup_token is not None:
+            provided = (
+                (body.setup_token or "").strip()
+                or request.headers.get("X-SMB-Setup-Token", "").strip()
+            )
+            if not provided or not compare_digest(
+                provided.encode("utf-8"), expected_setup_token.encode("utf-8")
+            ):
+                hint = (
+                    f"（请在本机读取 {token_file_path.name} 或环境变量 SMB_SETUP_TOKEN）"
+                    if token_file_path is not None
+                    else "（请填写本机环境变量 SMB_SETUP_TOKEN）"
+                )
+                raise HTTPException(
+                    403,
+                    f"当前实例已开启外网/局域网暴露保护，首次初始化必须核验本机一次性口令{hint}",
+                )
         effective_tenant_id = body.tenant_id
         if effective_tenant_id.strip() == "default":
             try:
@@ -333,6 +377,9 @@ def build_auth_router(
             )
         except AuthError as exc:
             raise _auth_error_response(exc) from None
+        if token_file_path is not None:
+            with contextlib.suppress(OSError):
+                token_file_path.unlink(missing_ok=True)
 
         default_home = "/m" if is_mobile_user_agent(ua) else "/cockpit"
         resp = JSONResponse(
@@ -1146,7 +1193,14 @@ def build_auth_router(
         credentials: LocalCredentials,
         demo: int = 0,
     ) -> JSONResponse:
-        _require_admin_viewer(request, credentials, local_identity, demo=demo, is_write=True)
+        viewer = _require_admin_viewer(
+            request, credentials, local_identity, demo=demo, is_write=True
+        )
+        locked, lock_reason = is_zero_egress_locked(viewer.tenant_id, config_dir)
+        if locked:
+            raise HTTPException(
+                403, f"零外传模式已锁定，禁止发起外网 HTTPS 连通性探测：{lock_reason}"
+            )
         raw_target = (
             body.public_base_url
             if body.public_base_url is not None
@@ -1156,7 +1210,9 @@ def build_auth_router(
             normalized = validate_public_base_url(raw_target)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
-        result = check_remote_https_connectivity(normalized)
+        result = check_remote_https_connectivity(
+            normalized, tenant_id=viewer.tenant_id, config_dir=config_dir
+        )
         return JSONResponse(content=result, headers=_NO_STORE_HEADERS)
 
     # ============ 个人与管理员只读 API Token / WorkBuddy MCP 接入（V21-WO-10） ============

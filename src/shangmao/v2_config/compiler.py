@@ -42,7 +42,7 @@ from shangmao.v2_config.registry import (
 
 # 兼容全角/大小写/连字符/空格，但用下划线作编码边界以免误伤 SKU_M1_2026
 _GRADE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])[mMdD][-_ \u200b]?[1-4](?![A-Za-z0-9_])")
-_TENANT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_TENANT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
 _CAPABILITY_RANK: dict[str, int] = {"locked": 0, "partial": 1, "ready": 2}
 _ALLOWED_TAX_CALIBERS: frozenset[str] = frozenset({"tax_inclusive", "tax_exclusive"})
 _MAX_DAILY_PUSH_CAP = 3
@@ -900,8 +900,8 @@ def compile_config(
     disable_safety_floor: bool = False,
 ) -> CompiledConfig:
     """运行 8 条 Config Lint 并将候选配置编译为确定性 `CompiledConfig`。"""
-    if not _TENANT_ID_RE.fullmatch(tenant_id):
-        raise ValueError(f"非法 tenant_id（仅允许字母/数字/下划线/短横线）: {tenant_id!r}")
+    if not _TENANT_ID_RE.fullmatch(tenant_id) or ".." in tenant_id:
+        raise ValueError(f"非法 tenant_id（仅允许安全租户标识字符且不得含 ..）: {tenant_id!r}")
 
     reg = registry or load_param_registry()
     effective_previous_bits = previous_bits

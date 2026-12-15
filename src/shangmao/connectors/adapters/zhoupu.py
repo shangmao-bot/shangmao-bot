@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from datetime import datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from shangmao.connectors.adapters import (
     AdapterResult,
@@ -23,10 +25,13 @@ from shangmao.connectors.adapters import (
     read_source_auth_status,
 )
 from shangmao.connectors.adapters._common import (
+    _extract_date_from_filename,
     _file_entry_meta,
+    _filter_whitelisted_row,
     _fmt_price_preserve,
     _fmt_qty,
     _fmt_yuan,
+    _merge_whitelisted_columns,
     _norm_dec_sig,
 )
 from shangmao.connectors.adapters._zhoupu_parsers import (
@@ -69,6 +74,293 @@ def _safe_norm_date(raw: Any, field_name: str, warnings: list[str] | None = None
         return ""
 
 __all__ = ["_record_empty_tail_notice", "load_zhoupu_package"]
+
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+_ZHOUPU_EVIDENCE_KEYS: frozenset[str] = frozenset(
+    {
+        "orderId",
+        "订单编号",
+        "订单号",
+        "doc_no",
+        "originStr",
+        "lineNo",
+        "id",
+        "行号",
+        "line_no",
+        "结算单号",
+        "结算单编号",
+        "settlementNo",
+        "settlementId",
+        "单据编号",
+        "源订单号",
+        "发货单号",
+        "出库单号",
+        "配送单号",
+        "盘点盈亏单编号",
+        "单据",
+        "采购单号",
+        "状态",
+        "单据状态",
+        "订单状态",
+        "orderState",
+        "业务属性",
+        "businessAttrName",
+        "订单类型",
+        "单据类型",
+        "结款状态",
+        "发货单状态",
+        "订单时间",
+        "结算时间",
+        "单据时间",
+        "单据日期",
+        "业务日期",
+        "submitTime",
+        "orderDate",
+        "审核时间",
+        "快照日期",
+        "查询日期",
+        "创建时间",
+        "出库时间",
+        "盘点时间",
+        "计划数量",
+        "结算数量",
+        "planBaseQuantity",
+        "financeSalesBaseQuantity",
+        "结算价",
+        "baseSalesPrice",
+        "结算金额",
+        "financeSalesAmount",
+        "计划金额",
+        "planAmount",
+        "退货数量",
+        "退货金额",
+        "financeReturnBaseQuantity",
+        "financeReturnAmount",
+        "成本金额",
+        "成本价",
+        "采购入库数量",
+        "采购入库金额",
+        "采购价",
+        "参考成本价",
+        "已结款",
+        "实退金额",
+        "入库金额",
+        "签收金额",
+        "订单金额",
+        "未结款",
+        "费用金额(元)",
+        "费用金额（元）",
+        "费用金额",
+        "期末余额",
+        "应收余额",
+        "当前应收",
+        "预警库存数量",
+        "库存数量",
+        "实物库存",
+        "现存量",
+        "physicalQuantity",
+        "可售库存",
+        "可用库存",
+        "availableQuantity",
+        "占用库存",
+        "锁定库存",
+        "allocatedQuantity",
+        "实物库存（小）",
+        "实物库存（中）",
+        "实物库存（大）",
+        "可售库存（小）",
+        "可售库存（中）",
+        "可售库存（大）",
+        "占用库存（小）",
+        "占用库存（中）",
+        "占用库存（大）",
+        "单位名称（小）",
+        "单位名称（中）",
+        "单位名称（大）",
+        "实物成本金额",
+        "财务库存金额（元）",
+        "财务库存金额",
+        "库存成本金额",
+        "记账成本金额",
+        "盈亏数量（小）",
+        "盈亏数量(小)",
+        "盈亏数量",
+        "收入",
+        "收款金额",
+        "商品名称",
+        "商品",
+        "商品编码",
+        "条码",
+        "条形码",
+        "goodsId",
+        "goodsName",
+        "客户名称",
+        "客户",
+        "consumerId",
+        "consumerName",
+        "结算单位",
+        "仓库",
+        "仓库名称",
+        "warehouseName",
+        "片区",
+        "线路",
+        "客户区域",
+        "业务员",
+        "开单人",
+        "专属业务员",
+        "制单人",
+        "供应商",
+        "供应商名称",
+        "规格",
+        "specifications",
+        "单位",
+        "小单位",
+        "中单位",
+        "大单位",
+        "类别",
+        "品牌",
+        "渠道",
+        "费用类别",
+        "费用类型",
+        "费用项目",
+        "账户名称",
+        "盈亏类型",
+        "数量",
+        "金额",
+        "单价",
+        "生产日期",
+        "到期日期",
+        "批次号",
+        "批号",
+        "效期",
+    }
+)
+
+
+_ZHOUPU_SALES_VOID_EN_RE = re.compile(
+    r"\b(?:void(?:ed)?|cancel(?:led|ed)?|reject(?:ed)?|closed?)\b",
+    re.IGNORECASE,
+)
+_ZHOUPU_SALES_PENDING_EN_RE = re.compile(
+    r"\b(?:unconfirmed|unapproved|abnormal|unsettled|unfinished|"
+    r"not[\s_-]?confirmed|pending|draft)\b",
+    re.IGNORECASE,
+)
+_ZHOUPU_SALES_CONFIRMED_EN_RE = re.compile(
+    r"\b(?:confirmed|approved|completed|settled|normal|finished)\b",
+    re.IGNORECASE,
+)
+_ZHOUPU_SALES_STATUS_KEYS: tuple[str, ...] = (
+    "orderStateName",
+    "订单状态",
+    "单据状态",
+    "orderState",
+    "状态",
+    "settlementStateName",
+    "settlementState",
+    "statusName",
+    "status",
+)
+
+
+def _normalize_zhoupu_sales_status(raw: Any, *, allow_empty_default: bool = True) -> str:
+    """舟谱销售状态 Fail-Closed 归一化：先判作废与待确认/否定词，再按整词边界判已确认。"""
+    txt = str(raw or "").strip().lower()
+    if not txt:
+        return "confirmed" if allow_empty_default else "pending_confirmation"
+    if _ZHOUPU_SALES_VOID_EN_RE.search(txt) or any(
+        k in txt
+        for k in (
+            "作废",
+            "取消",
+            "撤单",
+            "撤销",
+            "阻断",
+            "驳回",
+            "关闭",
+        )
+    ):
+        return "voided"
+    if _ZHOUPU_SALES_PENDING_EN_RE.search(txt) or any(
+        k in txt
+        for k in (
+            "待财务",
+            "待审核",
+            "待审批",
+            "待确认",
+            "待结算",
+            "草稿",
+            "审核中",
+            "确认中",
+            "审批中",
+            "异常",
+            "非正常",
+            "不正常",
+            "未审核",
+            "未确认",
+            "未结算",
+            "未完成",
+            "未审",
+        )
+    ):
+        return "pending_confirmation"
+    if (
+        txt in {"确认", "完成", "出库", "审核"}
+        or _ZHOUPU_SALES_CONFIRMED_EN_RE.search(txt)
+        or any(
+            k in txt
+            for k in (
+                "财务确认",
+                "已确认",
+                "已完成",
+                "已出库",
+                "已审核",
+                "已结算",
+                "正常",
+            )
+        )
+    ):
+        return "confirmed"
+    return "pending_confirmation"
+
+
+def _resolve_zhoupu_sales_status(rec: dict[str, Any]) -> tuple[str, str]:
+    """从舟谱销售记录的全部状态列解析归一化状态（优先人类可读 *Name，并校验多列最严状态）。"""
+    has_status_col = any(k in rec for k in _ZHOUPU_SALES_STATUS_KEYS)
+    if not has_status_col:
+        return "confirmed", "财务确认"
+
+    candidates: list[str] = []
+    # (Name, Code) 成对字段优先采用非空可读名称，避免纯数字枚举码误判待确认
+    for name_key, code_key in (
+        ("orderStateName", "orderState"),
+        ("settlementStateName", "settlementState"),
+        ("statusName", "status"),
+    ):
+        name_val = str(rec.get(name_key) or "").strip()
+        code_val = str(rec.get(code_key) or "").strip()
+        if name_val:
+            candidates.append(name_val)
+        elif code_val:
+            candidates.append(code_val)
+    for cn_key in ("订单状态", "单据状态", "状态"):
+        cn_val = str(rec.get(cn_key) or "").strip()
+        if cn_val:
+            candidates.append(cn_val)
+
+    if not candidates:
+        return "pending_confirmation", ""
+
+    normalized = [
+        _normalize_zhoupu_sales_status(val, allow_empty_default=False)
+        for val in candidates
+    ]
+    joined_label = "/".join(dict.fromkeys(candidates))
+    if "voided" in normalized:
+        return "voided", joined_label
+    if "pending_confirmation" in normalized:
+        return "pending_confirmation", joined_label
+    return "confirmed", joined_label
 
 
 def load_zhoupu_package(
@@ -539,6 +831,8 @@ def load_zhoupu_package(
     # 第一遍：三态解析并按业务对 (doc_no, sku) 脱离格式/文件名边界做去重与歧义传播判定
     parsed_sales: list[dict[str, Any]] = []
     entries_by_pair: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    header_conflict_rows: list[str] = []
+    doc_status_seen: dict[str, str] = {}
     for entry_idx, (fname, row_idx, rec, is_json) in enumerate(raw_sales_entries):
         doc_no = str(
             rec.get("orderId") or rec.get("订单编号") or rec.get("originStr") or ""
@@ -608,9 +902,20 @@ def load_zhoupu_package(
         ).strip()
         goods_name = str(rec.get("goodsName") or rec.get("商品名称") or rec.get("商品") or sku)
         base_cat = str(rec.get("baseCategory") or rec.get("类别") or rec.get("品牌") or "日配饮品")
-        state_text = str(rec.get("orderState") or rec.get("状态") or "财务确认").strip()
-        is_pending = state_text == "待财务确认"
-        order_status = "pending_confirmation" if is_pending else "confirmed"
+        order_status, state_text = _resolve_zhoupu_sales_status(rec)
+        is_pending = order_status == "pending_confirmation"
+        # 同订单不同结算单（如正常销售结算 JS 与退货结算 THJS）允许独立处于不同审核状态；
+        # 仅当同一 (doc_no, settlement_no)（或无结算单号的同 doc_no）出现冲突状态时整包拒收。
+        status_scope_key = (
+            f"{doc_no}::{settlement_no}" if settlement_no else doc_no
+        )
+        prev_doc_status = doc_status_seen.get(status_scope_key)
+        if prev_doc_status is not None and prev_doc_status != order_status:
+            header_conflict_rows.append(
+                f"{status_scope_key}: 状态 {prev_doc_status} vs {order_status}（{state_text}）"
+            )
+        else:
+            doc_status_seen.setdefault(status_scope_key, order_status)
 
         plan_qty_raw = _pick_zp_opt(rec, ("planBaseQuantity", "计划数量"))
         plan_qty_dec, plan_qty_bad = parse_optional_decimal(plan_qty_raw)
@@ -701,6 +1006,7 @@ def load_zhoupu_package(
             "base_cat": base_cat,
             "state_text": state_text,
             "is_pending": is_pending,
+            "is_voided": order_status == "voided",
             "order_status": order_status,
             "plan_qty_dec": plan_qty_dec,
             "plan_qty_bad": plan_qty_bad,
@@ -722,6 +1028,12 @@ def load_zhoupu_package(
         }
         parsed_sales.append(item_entry)
         entries_by_pair.setdefault((doc_no, sku), []).append(item_entry)
+
+    if header_conflict_rows:
+        raise ValueError(
+            f"舟谱销售明细存在同单号跨门店/跨营业日/状态单头冲突"
+            f"（{', '.join(header_conflict_rows[:5])}），已整批拒收，请核对原单号"
+        )
 
     ambiguous_pairs: set[tuple[str, str]] = set()
     keyed_conflicts: list[str] = []
@@ -873,6 +1185,7 @@ def load_zhoupu_package(
     inline_attr_return_amt = Decimal(0)
     malformed_return_rows = 0
     malformed_return_details: list[str] = []
+    voided_sales_docs: dict[str, dict[str, Any]] = {}
     control_sales_amt = Decimal(0)
     control_sales_valid = True
     control_return_amt = Decimal(0)
@@ -887,7 +1200,7 @@ def load_zhoupu_package(
         _dn = str(_e.get("doc_no") or "").upper()
         _sn = str(_e.get("settlement_no") or "").upper()
         if (
-            not bool(_e["is_pending"])
+            str(_e.get("order_status") or "") == "confirmed"
             and (
                 "退货" in _ba
                 or _dn.startswith(("TD", "TH"))
@@ -918,6 +1231,17 @@ def load_zhoupu_package(
         is_pending = bool(entry["is_pending"])
         order_status = str(entry["order_status"])
 
+        if order_status == "voided":
+            if doc_no not in voided_sales_docs:
+                voided_sales_docs[doc_no] = {
+                    "doc_no": doc_no,
+                    "business_date": bdate,
+                    "posted_at": posted_at,
+                    "customer_name": cust_name,
+                    "source_status": str(entry.get("state_text") or ""),
+                }
+            continue
+
         if (doc_no, sku) in ambiguous_pairs:
             amb_amt = str(
                 rec.get("结算金额")
@@ -939,6 +1263,17 @@ def load_zhoupu_package(
                     "整组待核未计入已确认销售"
                 ),
             }
+            if doc_no in sales_orders:
+                prev_hdr = sales_orders[doc_no]
+                if (
+                    str(prev_hdr.get("business_date") or "") != bdate
+                    or str(prev_hdr.get("customer_name") or "") != cust_name
+                ):
+                    header_conflict_rows.append(
+                        f"{doc_no}: {prev_hdr.get('business_date')}/{prev_hdr.get('customer_name')}"
+                        f" vs {bdate}/{cust_name}"
+                    )
+                    continue
             ambiguous_lines.append(amb_item)
             if bdate:
                 ambiguous_dates.add(bdate)
@@ -1031,7 +1366,7 @@ def load_zhoupu_package(
             or settle_no_upper.startswith(("THJS", "TDJS"))
         )
         is_inline_credit_adj = (
-            not is_pending
+            order_status == "confirmed"
             and p_conf_qty is not None
             and any(tok in b_attr for tok in _PURE_AMOUNT_ATTR_TOKENS)
             and not p_settle_amt_bad
@@ -1040,7 +1375,7 @@ def load_zhoupu_package(
         )
         is_inline_attr_return = (
             fname in files_with_inline_attr_returns
-            and not is_pending
+            and order_status == "confirmed"
             and is_return_doc_marker
             and not p_settle_amt_bad
             and not p_conf_qty_bad
@@ -1085,6 +1420,18 @@ def load_zhoupu_package(
             ret_doc_no = (
                 f"ZP-RET-{doc_no}-{settlement_no}" if settlement_no else f"ZP-RET-{doc_no}"
             )
+            q_abs = abs_amt.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            if ret_doc_no in returns_hdr:
+                prev_ret = returns_hdr[ret_doc_no]
+                if (
+                    str(prev_ret.get("business_date") or "") != bdate
+                    or str(prev_ret.get("customer_name") or "") != cust_name
+                ):
+                    header_conflict_rows.append(
+                        f"{ret_doc_no}: {prev_ret.get('business_date')}/"
+                        f"{prev_ret.get('customer_name')} vs {bdate}/{cust_name}"
+                    )
+                    continue
             returns_hdr.setdefault(
                 ret_doc_no,
                 {
@@ -1095,6 +1442,11 @@ def load_zhoupu_package(
                     "return_status": "confirmed",
                 },
             )
+            if is_inline_attr_return and not is_inline_credit_adj:
+                prev_inline_ret_doc, prev_inline_ret_amt = inline_return_orders.get(
+                    doc_no, (ret_doc_no, Decimal(0))
+                )
+                inline_return_orders[doc_no] = (prev_inline_ret_doc, prev_inline_ret_amt + q_abs)
             ret_line_row: dict[str, Any] = {
                 "doc_no": ret_doc_no,
                 "line_no": cur_line_no,
@@ -1107,17 +1459,37 @@ def load_zhoupu_package(
                 "received_base_qty": r_rec_qty,
                 "refund_kind": r_kind,
             }
-            for rk, rv in rec.items():
-                if rk not in ret_line_row and rv not in (None, ""):
-                    ret_line_row[rk] = str(rv)
+            _merge_whitelisted_columns(ret_line_row, rec, _ZHOUPU_EVIDENCE_KEYS)
             return_lines.append(ret_line_row)
-            q_abs = abs_amt.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
             control_return_amt += q_abs
             inline_attr_return_lines += 1
             inline_attr_return_amt += q_abs
             if bdate:
                 confirmed_dates.add(bdate)
                 dates_with_explicit_ret.add(bdate)
+            continue
+        if is_return_doc_marker and is_pending:
+            ret_doc_no = (
+                f"ZP-RET-{doc_no}-{settlement_no}" if settlement_no else f"ZP-RET-{doc_no}"
+            )
+            returns_hdr.setdefault(
+                ret_doc_no,
+                {
+                    "doc_no": ret_doc_no,
+                    "business_date": bdate,
+                    "posted_at": posted_at,
+                    "customer_name": cust_name,
+                    "return_status": "pending_confirmation",
+                },
+            )
+            extra_raw_docs.append(
+                (
+                    "zhoupu_pending_return_line",
+                    _filter_whitelisted_row(rec, _ZHOUPU_EVIDENCE_KEYS),
+                )
+            )
+            if bdate:
+                pending_return_dates.add(bdate)
             continue
 
         if doc_no not in sales_orders:
@@ -1141,8 +1513,25 @@ def load_zhoupu_package(
                     _fmt_yuan(p_plan_amt) if (is_pending and p_plan_amt is not None) else None
                 ),
                 "header_amount_source": "舟谱待财务确认计划额" if is_pending else None,
-                **{k: str(v) for k, v in rec.items() if v is not None},
             }
+            _merge_whitelisted_columns(sales_orders[doc_no], rec, _ZHOUPU_EVIDENCE_KEYS)
+        else:
+            prev_hdr = sales_orders[doc_no]
+            prev_status = str(prev_hdr.get("order_status") or "")
+            if prev_status != order_status:
+                header_conflict_rows.append(
+                    f"{doc_no}: 状态 {prev_status} vs {order_status}"
+                )
+                continue
+            if (
+                str(prev_hdr.get("business_date") or "") != bdate
+                or str(prev_hdr.get("customer_name") or "") != cust_name
+            ):
+                header_conflict_rows.append(
+                    f"{doc_no}: {prev_hdr.get('business_date')}/{prev_hdr.get('customer_name')}"
+                    f" vs {bdate}/{cust_name}"
+                )
+                continue
 
         if is_pending:
             pend_qty = p_plan_qty if p_plan_qty is not None else p_conf_qty
@@ -1165,13 +1554,16 @@ def load_zhoupu_package(
                     "base_qty": _fmt_qty(pend_qty),
                     "ordered_base_qty": _fmt_qty(ordered_qty),
                 }
-                for rk, rv in rec.items():
-                    if rk not in sol_row and rv not in (None, ""):
-                        sol_row[rk] = str(rv)
+                _merge_whitelisted_columns(sol_row, rec, _ZHOUPU_EVIDENCE_KEYS)
                 sales_order_lines.append(sol_row)
             else:
                 # 待财务确认单缺单价或计划数量时保留原始待核证据，绝不捏造 0.00 商品行
-                extra_raw_docs.append(("zhoupu_pending_sales_line", dict(rec)))
+                extra_raw_docs.append(
+                    (
+                        "zhoupu_pending_sales_line",
+                        _filter_whitelisted_row(rec, _ZHOUPU_EVIDENCE_KEYS),
+                    )
+                )
         else:
             is_gift_line = (
                 any(tok in b_attr for tok in ("赠品", "搭赠", "赠送"))
@@ -1214,9 +1606,7 @@ def load_zhoupu_package(
                     "ordered_base_qty": "0",
                     **({"is_free_gift": True} if is_gift_line else {}),
                 }
-                for rk, rv in rec.items():
-                    if rk not in sol_row and rv not in (None, ""):
-                        sol_row[rk] = str(rv)
+                _merge_whitelisted_columns(sol_row, rec, _ZHOUPU_EVIDENCE_KEYS)
                 sales_order_lines.append(sol_row)
                 control_sales_amt += p_settle_amt.quantize(
                     Decimal("0.01"), rounding=ROUND_HALF_UP
@@ -1250,9 +1640,7 @@ def load_zhoupu_package(
                         "base_qty": _fmt_qty(p_conf_qty) if p_conf_qty is not None else None,
                         "ordered_base_qty": ordered_qty_val,
                     }
-                    for rk, rv in rec.items():
-                        if rk not in sol_row and rv not in (None, ""):
-                            sol_row[rk] = str(rv)
+                    _merge_whitelisted_columns(sol_row, rec, _ZHOUPU_EVIDENCE_KEYS)
                     sales_order_lines.append(sol_row)
                 elif p_conf_qty is not None and p_unit_price is not None:
                     if not is_pending and bdate and not is_gift_line and p_conf_qty > Decimal(0):
@@ -1304,6 +1692,7 @@ def load_zhoupu_package(
                         eff_trade_qty = _fmt_qty(p_conf_qty)
                         eff_trade_price = _fmt_price_preserve(p_unit_price)
                     matched_unit_cost_str: str | None = None
+                    matched_cost_amt_str: str | None = None
                     if (
                         p_conf_qty > Decimal(0)
                         and settlement_no
@@ -1325,7 +1714,12 @@ def load_zhoupu_package(
                             if dp_bucket:
                                 matched_cost_dec = dp_bucket.pop(0)
                         if matched_cost_dec is not None and matched_cost_dec >= Decimal(0):
-                            matched_unit_cost_str = _fmt_yuan(matched_cost_dec / p_conf_qty)
+                            matched_unit_cost_str = _fmt_price_preserve(
+                                (matched_cost_dec / p_conf_qty).quantize(
+                                    Decimal("0.00000001"), rounding=ROUND_HALF_UP
+                                )
+                            )
+                            matched_cost_amt_str = _fmt_yuan(matched_cost_dec)
                             sales_cost_matched_lines += 1
                             if (
                                 not is_pending
@@ -1347,11 +1741,10 @@ def load_zhoupu_package(
                         "base_qty": _fmt_qty(p_conf_qty),
                         "ordered_base_qty": _fmt_qty(ordered_qty),
                         **({"unit_cost": matched_unit_cost_str} if matched_unit_cost_str else {}),
+                        **({"cost_amount": matched_cost_amt_str} if matched_cost_amt_str else {}),
                         **({"is_free_gift": True} if is_gift_line else {}),
                     }
-                    for rk, rv in rec.items():
-                        if rk not in sol_row and rv not in (None, ""):
-                            sol_row[rk] = str(rv)
+                    _merge_whitelisted_columns(sol_row, rec, _ZHOUPU_EVIDENCE_KEYS)
                     sales_order_lines.append(sol_row)
                     raw_line_amt = (
                         p_settle_amt if p_settle_amt is not None else (p_conf_qty * p_unit_price)
@@ -1400,6 +1793,17 @@ def load_zhoupu_package(
                     ret_kind = "amount_only"
                 control_return_amt += ret_amt
                 ret_doc_no = f"RET-{doc_no}"
+                if ret_doc_no in returns_hdr:
+                    prev_ret = returns_hdr[ret_doc_no]
+                    if (
+                        str(prev_ret.get("business_date") or "") != bdate
+                        or str(prev_ret.get("customer_name") or "") != cust_name
+                    ):
+                        header_conflict_rows.append(
+                            f"{ret_doc_no}: {prev_ret.get('business_date')}/"
+                            f"{prev_ret.get('customer_name')} vs {bdate}/{cust_name}"
+                        )
+                        continue
                 prev_ret_doc, prev_ret_amt = inline_return_orders.get(
                     doc_no, (ret_doc_no, Decimal(0))
                 )
@@ -1430,6 +1834,40 @@ def load_zhoupu_package(
                 }
                 return_lines.append(ret_line)
 
+    if header_conflict_rows:
+        raise ValueError(
+            f"舟谱销售明细存在同单号跨门店/跨营业日/状态单头冲突"
+            f"（{', '.join(header_conflict_rows[:5])}），已整批拒收，请核对原单号"
+        )
+
+    for _vdoc, _vinfo in voided_sales_docs.items():
+        extra_raw_docs.append(
+            (
+                "sales_cancelled",
+                {
+                    "doc_no": _vdoc,
+                    "business_date": _vinfo["business_date"],
+                    "posted_at": _vinfo["posted_at"],
+                    "customer_name": _vinfo["customer_name"],
+                    "source_system": manifest.system_code,
+                    "source_status": _vinfo["source_status"] or "voided",
+                },
+            )
+        )
+        extra_raw_docs.append(
+            (
+                "zhoupu_voided_sales",
+                {
+                    "doc_no": _vdoc,
+                    "business_date": _vinfo["business_date"],
+                    "posted_at": _vinfo["posted_at"],
+                    "customer_name": _vinfo["customer_name"],
+                    "order_status": "voided",
+                    "source_status": _vinfo["source_status"] or "voided",
+                },
+            )
+        )
+
     if inline_attr_return_lines > 0:
         diagnostics.append(
             {
@@ -1438,6 +1876,17 @@ def load_zhoupu_package(
                 "detail": (
                     f"识别并拆分 {inline_attr_return_lines} 条内置退货明细行"
                     f"（合计 {_fmt_yuan(inline_attr_return_amt)} 元）至标准退货单"
+                ),
+            }
+        )
+    if voided_sales_docs:
+        diagnostics.append(
+            {
+                "source": "品牌销售明细-作废/取消单",
+                "status": "ok",
+                "detail": (
+                    f"识别 {len(voided_sales_docs)} 张作废/取消销售单，"
+                    "已退出成交口径并留存作废证据"
                 ),
             }
         )
@@ -1640,6 +2089,31 @@ def load_zhoupu_package(
 
         seen_standalone_returns: dict[str, tuple[str, str, str | None, str, str | None]] = {}
         confirmed_hdr_returns = 0
+
+        def _lookup_inline_return(
+            return_doc_no: str, orig_order_no: str
+        ) -> tuple[Decimal | None, str | None]:
+            # 优先精确匹配退单自身编号（如 TH-001/TD-001）或剥离 RET-/ZP-RET- 前缀后的单号，
+            # 其次才回退到原订单号，避免同原订单下其他独立退单误挂。
+            doc_candidates: list[str] = []
+            if return_doc_no:
+                doc_candidates.append(return_doc_no)
+            if return_doc_no.startswith("RET-"):
+                doc_candidates.append(return_doc_no[4:])
+            elif return_doc_no.startswith("ZP-RET-"):
+                rest = return_doc_no[len("ZP-RET-") :]
+                doc_candidates.append(rest)
+                for key_in in inline_return_orders:
+                    if rest == key_in or rest.startswith(key_in + "-"):
+                        doc_candidates.append(key_in)
+            for cand in sorted(set(doc_candidates), key=len, reverse=True):
+                if cand in inline_return_orders:
+                    return inline_return_orders[cand][1], cand
+            if orig_order_no and orig_order_no in inline_return_orders:
+                return inline_return_orders[orig_order_no][1], orig_order_no
+            return None, None
+
+        inline_matched_groups: dict[str, list[tuple[str, str, Decimal | None, str, str]]] = {}
         pending_hdr_returns = 0
         voided_hdr_returns = 0
         for rrec, row_date_col in raw_ret_entries:
@@ -1700,7 +2174,12 @@ def load_zhoupu_package(
                 voided_hdr_returns += 1
                 if bdate:
                     voided_standalone_return_dates.add(bdate)
-                extra_raw_docs.append(("zhoupu_voided_return", dict(rrec)))
+                extra_raw_docs.append(
+                    (
+                        "zhoupu_voided_return",
+                        _filter_whitelisted_row(rrec, _ZHOUPU_EVIDENCE_KEYS),
+                    )
+                )
                 continue
 
             is_confirmed_status = status_text in {"已结款", "已完成", "已审核", "已入库"}
@@ -1743,29 +2222,13 @@ def load_zhoupu_package(
                 continue
             seen_standalone_returns[dn] = ret_sig
 
-            # 防线：检测独立退单与销售行内嵌退货（RET-{order_no}）的重叠，杜绝双重计数
-            inline_hit_amt: Decimal | None = None
-            if dn in returns_hdr and dn.startswith("RET-"):
-                matched_order = dn[4:]
-                if matched_order in inline_return_orders:
-                    inline_hit_amt = inline_return_orders[matched_order][1]
-            elif orig_order_no and orig_order_no in inline_return_orders:
-                inline_hit_amt = inline_return_orders[orig_order_no][1]
+            # 防线：检测独立退单与销售行内嵌退货（RET-/ZP-RET-{order_no}）的重叠，杜绝双重计数；
+            # 按匹配键分组汇总独立退单总额后再核对，防止同原订单第二笔独立退单被静默吞掉。
+            inline_hit_amt, inline_matched_order = _lookup_inline_return(dn, orig_order_no)
 
-            if inline_hit_amt is not None:
-                if (
-                    ret_status == "confirmed"
-                    and amt_dec is not None
-                    and _norm_dec_sig(amt_dec, money=True)
-                    == _norm_dec_sig(inline_hit_amt, money=True)
-                ):
-                    inline_standalone_return_dedup_skipped += 1
-                    if bdate:
-                        confirmed_standalone_return_dates.add(bdate)
-                    continue
-                inline_return_conflicts.append(
-                    f"{dn}(关联订单 {orig_order_no or dn[4:]} 行内退货 {_fmt_yuan(inline_hit_amt)}"
-                    f" vs 独立退单 {_norm_dec_sig(amt_dec, money=True) or '待核'})"
+            if inline_hit_amt is not None and inline_matched_order is not None:
+                inline_matched_groups.setdefault(inline_matched_order, []).append(
+                    (dn, orig_order_no, amt_dec, ret_status, bdate)
                 )
                 continue
 
@@ -1817,7 +2280,37 @@ def load_zhoupu_package(
                     "return_status": ret_status,
                 }
             else:
-                extra_raw_docs.append(("zhoupu_pending_return", dict(rrec)))
+                extra_raw_docs.append(
+                    (
+                        "zhoupu_pending_return",
+                        _filter_whitelisted_row(rrec, _ZHOUPU_EVIDENCE_KEYS),
+                    )
+                )
+
+        for matched_key, grp in inline_matched_groups.items():
+            inline_amt = inline_return_orders[matched_key][1]
+            if all(st == "confirmed" and amt is not None for _d, _o, amt, st, _bd in grp):
+                grp_total = sum(
+                    (amt for _d, _o, amt, _st, _bd in grp if amt is not None), Decimal(0)
+                )
+                if _norm_dec_sig(grp_total, money=True) == _norm_dec_sig(inline_amt, money=True):
+                    inline_standalone_return_dedup_skipped += len(grp)
+                    for _d, _o, _amt, _st, bd in grp:
+                        if bd:
+                            confirmed_standalone_return_dates.add(bd)
+                    continue
+                doc_list = ",".join(d for d, _o, _a, _st, _bd in grp)
+                inline_return_conflicts.append(
+                    f"{doc_list}(关联订单 {matched_key}"
+                    f" 行内退货 {_fmt_yuan(inline_amt)}"
+                    f" vs 独立退单合计 {_fmt_yuan(grp_total)})"
+                )
+            else:
+                doc_list = ",".join(d for d, _o, _a, _st, _bd in grp)
+                inline_return_conflicts.append(
+                    f"{doc_list}(关联订单 {matched_key}"
+                    f" 行内退货 {_fmt_yuan(inline_amt)} vs 独立退单待核/金额缺失)"
+                )
 
         if dup_return_conflicts:
             conflict_desc = ", ".join(sorted(set(dup_return_conflicts))[:5])
@@ -1917,10 +2410,23 @@ def load_zhoupu_package(
             return AdapterResult(
                 package=None, pre_errors=[err_msg], source_diagnostics=diagnostics
             )
-        snap_date = _safe_norm_date(sdata.get("capturedAt"), "库存capturedAt")
+        raw_cap = sdata.get("capturedAt")
+        snap_date = _safe_norm_date(raw_cap, "库存capturedAt")
+        if raw_cap not in (None, "") and not snap_date:
+            warnings.append(
+                f"库存查询({jf.name}) capturedAt={raw_cap!r} 日期格式无效，已回退文件名/修改时间"
+            )
+        json_mtime_fallback = False
         if not snap_date:
-            snap_date = (
-                datetime.fromtimestamp(jf.stat().st_mtime, tz=timezone.utc).date().isoformat()
+            snap_date = _extract_date_from_filename(jf) or ""
+        if not snap_date:
+            snap_date = datetime.fromtimestamp(
+                jf.stat().st_mtime, tz=_SHANGHAI_TZ
+            ).date().isoformat()
+            json_mtime_fallback = True
+            warnings.append(
+                f"库存查询({jf.name}) 缺少显式快照日期且文件名无日期，"
+                f"已使用文件修改时间 {snap_date}（Asia/Shanghai）兜底（不覆盖已有同键快照）"
             )
         raw_srecs = sdata.get("records")
         if raw_srecs is not None and not isinstance(raw_srecs, list):
@@ -1954,7 +2460,12 @@ def load_zhoupu_package(
             if not sku:
                 continue
             if not wh_name:
-                extra_raw_docs.append(("zhoupu_inventory_raw", dict(srec)))
+                extra_raw_docs.append(
+                    (
+                        "zhoupu_inventory_raw",
+                        _filter_whitelisted_row(srec, _ZHOUPU_EVIDENCE_KEYS),
+                    )
+                )
                 unwh_stock_cnt += 1
                 continue
             products.setdefault(
@@ -1986,19 +2497,24 @@ def load_zhoupu_package(
                 missing_avail_cnt += 1
             elif avail_dec == 0:
                 zero_avail_cnt += 1
-            inventory_snapshots.append(
-                {
-                    "snapshot_date": snap_date,
-                    "warehouse_name": wh_name,
-                    "sku": sku,
-                    "on_hand": _fmt_qty(phys_dec),
-                    "allocated": _fmt_qty(alloc_dec) if alloc_dec is not None else None,
-                    "available": _fmt_qty(avail_dec) if avail_dec is not None else None,
-                }
-            )
+            json_snap: dict[str, Any] = {
+                "snapshot_date": snap_date,
+                "warehouse_name": wh_name,
+                "sku": sku,
+                "on_hand": _fmt_qty(phys_dec),
+                "allocated": _fmt_qty(alloc_dec) if alloc_dec is not None else None,
+                "available": _fmt_qty(avail_dec) if avail_dec is not None else None,
+            }
+            if json_mtime_fallback:
+                json_snap["snapshot_date_source"] = "mtime_fallback"
+            inventory_snapshots.append(json_snap)
     stock_cost_acc: dict[str, list[Decimal]] = {}
     for tf in stock_tab_files:
-        file_date = datetime.fromtimestamp(tf.stat().st_mtime, tz=timezone.utc).date().isoformat()
+        file_mtime_date = datetime.fromtimestamp(
+            tf.stat().st_mtime, tz=_SHANGHAI_TZ
+        ).date().isoformat()
+        filename_date = _extract_date_from_filename(tf)
+        used_mtime_fallback = False
         res = load_tabular_with_meta(
             tf, expected_header_sets=_STOCK_HEADER_SETS, file_role="舟谱库存查询"
         )
@@ -2034,17 +2550,35 @@ def load_zhoupu_package(
                 or ""
             ).strip()
             wh_name = str(srec.get("仓库") or srec.get("仓库名称") or "").strip()
-            raw_sd = _safe_norm_date(
-                srec.get("快照日期")
-                or srec.get("查询日期")
-                or (max(confirmed_dates) if confirmed_dates else ""),
-                "库存快照日期",
+            row_snap_raw = srec.get("快照日期") or srec.get("查询日期")
+            raw_sd = (
+                _safe_norm_date(row_snap_raw, "库存快照日期")
+                if row_snap_raw not in (None, "")
+                else ""
             )
-            snap_date = raw_sd or file_date
+            if row_snap_raw not in (None, "") and not raw_sd:
+                warnings.append(
+                    f"库存查询({tf.name}) 行内快照日期 {row_snap_raw!r} 格式无效，"
+                    "已回退文件名/修改时间"
+                )
+            row_mtime_fallback = False
+            if raw_sd:
+                snap_date = raw_sd
+            elif filename_date:
+                snap_date = filename_date
+            else:
+                snap_date = file_mtime_date
+                used_mtime_fallback = True
+                row_mtime_fallback = True
             if not sku:
                 continue
             if not wh_name:
-                extra_raw_docs.append(("zhoupu_inventory_raw", dict(srec)))
+                extra_raw_docs.append(
+                    (
+                        "zhoupu_inventory_raw",
+                        _filter_whitelisted_row(srec, _ZHOUPU_EVIDENCE_KEYS),
+                    )
+                )
                 unwh_stock_cnt += 1
                 continue
             products.setdefault(
@@ -2105,7 +2639,12 @@ def load_zhoupu_package(
                         lb, lm, ls, has_any=l_any, big_factor=big_f, mid_factor=mid_f
                     )
                     if p_mix or a_mix or l_mix:
-                        extra_raw_docs.append(("zhoupu_inventory_multiunit_pending", dict(srec)))
+                        extra_raw_docs.append(
+                            (
+                                "zhoupu_inventory_multiunit_pending",
+                                _filter_whitelisted_row(srec, _ZHOUPU_EVIDENCE_KEYS),
+                            )
+                        )
                         multiunit_pending_stock_cnt += 1
                         continue
             if phys_dec is None or phys_bad:
@@ -2131,15 +2670,27 @@ def load_zhoupu_package(
                     acc = stock_cost_acc.setdefault(sku, [Decimal(0), Decimal(0)])
                     acc[0] += sc_dec
                     acc[1] += phys_dec
-            inventory_snapshots.append(
-                {
-                    "snapshot_date": snap_date,
-                    "warehouse_name": wh_name,
-                    "sku": sku,
-                    "on_hand": _fmt_qty(phys_dec),
-                    "allocated": _fmt_qty(alloc_dec) if alloc_dec is not None else None,
-                    "available": _fmt_qty(avail_dec) if avail_dec is not None else None,
-                }
+            tab_snap: dict[str, Any] = {
+                "snapshot_date": snap_date,
+                "warehouse_name": wh_name,
+                "sku": sku,
+                "on_hand": _fmt_qty(phys_dec),
+                "allocated": _fmt_qty(alloc_dec) if alloc_dec is not None else None,
+                "available": _fmt_qty(avail_dec) if avail_dec is not None else None,
+            }
+            if raw_scost is not None and phys_dec > Decimal(0):
+                sc_dec2, sc_bad2 = parse_optional_decimal(raw_scost.lstrip("¥￥").strip())
+                if not sc_bad2 and sc_dec2 is not None and sc_dec2 >= Decimal(0):
+                    tab_snap["book_value"] = f"{sc_dec2:.2f}"
+                    tab_snap["unit_cost"] = f"{(sc_dec2 / phys_dec):.2f}"
+                    tab_snap["cost_source"] = "snapshot_total"
+            if row_mtime_fallback:
+                tab_snap["snapshot_date_source"] = "mtime_fallback"
+            inventory_snapshots.append(tab_snap)
+        if used_mtime_fallback:
+            warnings.append(
+                f"库存查询({tf.name}) 缺少显式快照日期且文件名无日期，"
+                f"已使用文件修改时间 {file_mtime_date}（Asia/Shanghai）作为快照日期兜底"
             )
 
     if inventory_snapshots or unwh_stock_cnt or multiunit_pending_stock_cnt:

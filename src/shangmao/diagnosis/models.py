@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any, Literal
 
@@ -676,6 +676,11 @@ class DiagnosisReport:
         dates = [
             self.grain.window_start.isoformat(),
             self.grain.window_end.isoformat(),
+            *(
+                [(self.grain.window_end - timedelta(days=1)).isoformat()]
+                if self.grain.window_end > self.grain.window_start
+                else []
+            ),
             *(e.business_date.isoformat() for e in self.case_evidence),
             *(u.business_date.isoformat() for u in self.unmapped_records if u.business_date),
         ]

@@ -54,6 +54,10 @@
           <label for="setup-password2">再次确认密码</label>
           <input id="setup-password2" name="password2" type="password" placeholder="请再输入一次密码" autocomplete="new-password" required>
         </div>
+        <div id="setup-token-field" class="field hidden">
+          <label for="setup-token">本机初始化口令（仅公网/局域网暴露或配置 SMB_SETUP_TOKEN 时需要）</label>
+          <input id="setup-token" name="setup_token" type="password" placeholder="填写本机 .setup_bootstrap_token 或 SMB_SETUP_TOKEN" autocomplete="one-time-code">
+        </div>
         <button id="setup-submit" class="btn-submit" type="submit">创建管理员并进入驾驶舱</button>
       </form>
 

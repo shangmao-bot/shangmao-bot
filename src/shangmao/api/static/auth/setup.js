@@ -88,6 +88,8 @@
       const role = $("setup-role").value || "boss";
       const password = $("setup-password").value || "";
       const password2 = $("setup-password2").value || "";
+      const tokenEl = $("setup-token");
+      const setupToken = tokenEl ? (tokenEl.value || "").trim() : "";
 
       if (!username || !displayName) {
         showError("请填写管理员登录账号和姓名。");
@@ -106,6 +108,16 @@
       btn.disabled = true;
       btn.textContent = "正在创建管理员…";
       try {
+        const payload = {
+          tenant_id: tenantId,
+          username,
+          display_name: displayName,
+          role,
+          password,
+        };
+        if (setupToken) {
+          payload.setup_token = setupToken;
+        }
         const resp = await fetch("/api/auth/setup", {
           method: "POST",
           credentials: "same-origin",
@@ -113,17 +125,16 @@
             "Content-Type": "application/json",
             "X-SMB-CSRF": "1",
           },
-          body: JSON.stringify({
-            tenant_id: tenantId,
-            username,
-            display_name: displayName,
-            role,
-            password,
-          }),
+          body: JSON.stringify(payload),
         });
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok) {
-          showError(formatDetail(data.detail, `初始化失败（HTTP ${resp.status}）`));
+          const msg = formatDetail(data.detail, `初始化失败（HTTP ${resp.status}）`);
+          if (resp.status === 403 && msg.includes("初始化口令")) {
+            const tf = $("setup-token-field");
+            if (tf) tf.classList.remove("hidden");
+          }
+          showError(msg);
           btn.disabled = false;
           btn.textContent = "创建管理员并进入驾驶舱";
           return;

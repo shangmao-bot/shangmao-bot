@@ -15,7 +15,7 @@
 
   --ink: #0f172a;
   --sub: #475569;
-  --muted: #8492a6;
+  --muted: #5b6b82;
   --line: rgba(15, 23, 42, 0.075);
   --line-strong: rgba(15, 23, 42, 0.135);
 
@@ -82,7 +82,7 @@
 
   --ink: #f5f7fa;
   --sub: #a3b1c6;
-  --muted: #7b8ba3;
+  --muted: #94a3b8;
   --line: rgba(255, 255, 255, 0.095);
   --line-strong: rgba(255, 255, 255, 0.17);
 
@@ -642,12 +642,20 @@ body {
   gap: 12px;
 }
 
-.tb-left,
+.tb-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
 .tb-right {
   display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
+  flex: 0 1 auto;
 }
 
 .tb-icon-btn {
@@ -760,6 +768,12 @@ body {
   background: var(--surface-soft);
 }
 
+.tb-filter-btn {
+  flex: 0 0 auto;
+  position: relative;
+  z-index: 2;
+}
+
 .tb-filter-btn.active {
   border-color: var(--blue-line);
   background: var(--blue-bg);
@@ -776,6 +790,10 @@ body {
   padding: 4.5px 10px;
   border-radius: 8px;
   white-space: nowrap;
+  flex: 0 1 auto;
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.01em;
 }
@@ -3135,8 +3153,11 @@ button.doc-link:hover { text-decoration: underline; }
 .ck-mobile-banner { display: none; }
 
 /* ── 响应式适配 ── */
-@media (max-width: 1260px) {
+@media (max-width: 1380px) {
   .tb-date-chip { display: none; }
+}
+
+@media (max-width: 1260px) {
   .g-battle { grid-template-columns: 1fr; }
 }
 
@@ -3202,6 +3223,10 @@ button.doc-link:hover { text-decoration: underline; }
   .attr-cols, .ai-qa-grid { grid-template-columns: 1fr; }
   .ck-main { padding: 12px 12px 84px; }
   .ck-topbar { padding: 0 12px; }
+}
+
+@media (max-width: 420px) {
+  .act-kpi-grid { grid-template-columns: 1fr; }
 }
 
 /* ── 无障碍基线：清晰键盘聚焦环 + 减弱动态适配（UI Design Harness UI-33 / UI-35） ── */

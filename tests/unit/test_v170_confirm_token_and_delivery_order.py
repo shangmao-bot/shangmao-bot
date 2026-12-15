@@ -34,6 +34,12 @@ class _FakeNonceResult:
     def __init__(self, rowcount: int) -> None:
         self.rowcount = rowcount
 
+    def __iter__(self) -> Any:
+        return iter(())
+
+    def all(self) -> list[Any]:
+        return []
+
 
 class _InMemoryNonceSession(Session):
     """仅用于单元测试的最小会话替身，模拟 sys_advisor_used_confirm_nonces 唯一主键约束。"""

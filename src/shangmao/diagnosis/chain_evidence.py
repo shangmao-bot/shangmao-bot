@@ -264,10 +264,26 @@ def _match_record_to_grain(
     if resolved_spec != (grain.canonical_sku, grain.pack_key):
         return False, None
 
-    # 3) 渠道粒度校验（如菜单与 POS 需与本案渠道一致）
+    # 3) 渠道粒度校验（如菜单与 POS 需与本案渠道一致；缺渠道记录不得放行混入）
     if require_channel_match:
         rec_channel = str(row.get("channel") or "").strip()
-        if rec_channel and rec_channel != grain.channel:
+        if not rec_channel:
+            return (
+                False,
+                UnmappedRecord(
+                    source_table=source_table,
+                    record_id=record_id,
+                    business_date=bdate,
+                    raw_store_ref=raw_store_ref,
+                    raw_sku_ref=raw_sku_ref,
+                    reason="missing_channel",
+                    raw_material_ref=raw_ref,
+                    not_merged_note=(
+                        "记录缺少渠道字段，未按门店/规格相近强行并入本案渠道聚合，已单列披露"
+                    ),
+                ),
+            )
+        if rec_channel != grain.channel:
             return False, None
 
     # 4) 时间窗口校验 [window_start, window_end)
@@ -401,7 +417,11 @@ def align_case_evidence(
     store_on_hand_latest: Decimal | None = None
     store_on_hand_date: date | None = None
     display_visible_latest: str | None = None
-    for row in observations.get("display_inventory") or ():
+    display_rows = sorted(
+        observations.get("display_inventory") or (),
+        key=lambda r: _to_date(r.get("business_date")) or date.min,
+    )
+    for row in display_rows:
         ok, unm = _match_record_to_grain(
             row,
             grain,
@@ -419,8 +439,12 @@ def align_case_evidence(
         oh = _to_decimal(row.get("on_hand_qty"))
         vis_raw = row.get("display_visible")
         vis = str(vis_raw).strip() if isinstance(vis_raw, str) and vis_raw.strip() else None
-        if store_on_hand_date is None or bdate >= store_on_hand_date:
+        if store_on_hand_date is None or bdate > store_on_hand_date:
             store_on_hand_date = bdate
+            # 遇到严格更新的日期先清空旧值：最新盘点缺失字段如实置空，同日两条互补记录互不覆盖
+            store_on_hand_latest = None
+            display_visible_latest = None
+        if bdate == store_on_hand_date:
             if oh is not None:
                 store_on_hand_latest = oh
             if vis is not None:
@@ -971,6 +995,17 @@ def fetch_erp_case_evidence_db(
                     JOIN std_sales_order_lines l ON l.order_id = o.order_id
                     WHERE o.tenant_id = :t
                       AND o.order_status = 'confirmed'
+                      AND (o.is_reversal OR NOT EXISTS (
+                          SELECT 1 FROM std_sales_orders rv0
+                          WHERE rv0.tenant_id = o.tenant_id AND rv0.is_reversal = TRUE
+                            AND rv0.order_status = 'confirmed'
+                            AND rv0.original_doc_id = o.order_id
+                            AND rv0.business_date < :d_end
+                            AND NOT EXISTS (
+                                SELECT 1 FROM std_sales_order_lines rl0
+                                WHERE rl0.order_id = rv0.order_id
+                            )
+                      ))
                       AND l.product_id = :pid
                       AND COALESCE(o.delivery_store_id, o.billing_customer_id) = ANY(:cids)
                       AND o.business_date >= :d_start

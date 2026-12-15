@@ -11,7 +11,16 @@
   let state = {
     summary: null,
     activeList: "churn_alert",
+    loadedListType: null,
     items: [],
+  };
+  let listReqSeq = 0;
+  let serverDemoMode = null;
+
+  const TIER_LABELS = {
+    strong_evidence: "强证据",
+    normal_review: "常规核查",
+    sales_safe: "片区可见",
   };
 
   function el(tag, cls, text) {
@@ -43,9 +52,15 @@
     return String(fallback || "请求处理失败");
   }
 
-  function withDemo(url) {
+  function isDemoActive() {
+    if (typeof serverDemoMode === "boolean") return serverDemoMode;
     const q = new URLSearchParams(window.location.search);
-    if (q.get("demo") !== "1") return url;
+    return q.get("demo") === "1";
+  }
+
+  function withDemo(url) {
+    if (!isDemoActive()) return url;
+    if (/(?:^|[?&])demo=1(?:&|$)/.test(url)) return url;
     return `${url}${url.includes("?") ? "&" : "?"}demo=1`;
   }
 
@@ -59,8 +74,7 @@
         ...((opts && opts.headers) || {}),
       },
     });
-    const q = new URLSearchParams(window.location.search);
-    const isDemo = q.get("demo") === "1";
+    const isDemo = isDemoActive();
     const data = await resp.json().catch(() => ({}));
     const detailMsg = formatDetail(data.detail || data.error_code, "");
     if (
@@ -108,6 +122,7 @@
 
   async function loadSummary() {
     const data = await apiJson("/api/workbench/radar/summary");
+    if (data && typeof data.is_demo === "boolean") serverDemoMode = data.is_demo;
     state.summary = data;
 
     document.getElementById("radar-mode-pill").textContent =
@@ -134,6 +149,7 @@
 
   async function loadList(listType) {
     state.activeList = listType;
+    const mySeq = ++listReqSeq;
     document.querySelectorAll(".r-tab").forEach((btn) => {
       btn.classList.toggle("active", btn.getAttribute("data-list") === listType);
     });
@@ -141,9 +157,15 @@
     host.textContent = "加载中…";
     try {
       const data = await apiJson(`/api/workbench/radar/lists/${encodeURIComponent(listType)}`);
+      if (mySeq !== listReqSeq || state.activeList !== listType) return;
+      const respListType = data && data.list_type ? String(data.list_type) : listType;
+      if (respListType !== listType) return;
+      state.loadedListType = respListType;
       state.items = data.items || [];
       renderList();
     } catch (err) {
+      if (mySeq !== listReqSeq || state.activeList !== listType) return;
+      state.loadedListType = null;
       state.items = [];
       const errBox = el("div", "r-box");
       errBox.appendChild(el("div", "r-row-sub", err && err.message ? err.message : "清单加载失败"));
@@ -191,7 +213,10 @@
         row.style.marginTop = "8px";
         row.appendChild(el("div", "", `▸ ${opt.action_text}`));
         row.appendChild(el("div", "r-row-sub", opt.tradeoff_text));
-        if (caps.can_adopt_to_v2) {
+        const canAdoptThis =
+          Boolean(caps.can_adopt_to_v2) ||
+          (adoptKind === "gap_sell" && Boolean(caps.can_adopt_gap_sell_to_v2));
+        if (canAdoptThis) {
           const adoptBtn = el("button", "r-btn primary", "采纳并转入 /v2 闭环");
           adoptBtn.type = "button";
           adoptBtn.style.marginTop = "4px";
@@ -207,7 +232,9 @@
                   customer_id: customerId || null,
                 }),
               });
-              adoptBtn.textContent = `已转入行动 #${res.action_id}`;
+              adoptBtn.textContent = res.reused
+                ? `已关联已有行动 #${res.action_id}`
+                : `已转入行动 #${res.action_id}`;
             } catch (err) {
               adoptBtn.disabled = false;
               alert(err.message);
@@ -238,10 +265,21 @@
     const caps = (state.summary && state.summary.capabilities) || {};
     const filtered = getFilteredItems();
     if (!filtered.length) {
-      host.replaceChildren(el("div", "r-row-sub", "当前清单暂无待处理条目。可先点右上角「刷新清单」或切换其他清单查看。"));
+      const searchEl = document.getElementById("radar-search");
+      const hasKw = Boolean(searchEl && searchEl.value && searchEl.value.trim());
+      let emptyMsg = "";
+      if (hasKw && state.items.length) {
+        emptyMsg = "未匹配到符合搜索词的条目，请清空关键词或切换其他清单。";
+      } else if (caps.can_refresh) {
+        emptyMsg = "当前清单暂无待处理条目。可先点右上角「刷新清单」或切换其他清单查看。";
+      } else {
+        emptyMsg = "当前清单暂无待处理条目（只读/演示模式），请切换其他清单查看。";
+      }
+      host.replaceChildren(el("div", "r-row-sub", emptyMsg));
       return;
     }
 
+    const tierLabels = TIER_LABELS;
     const frag = document.createDocumentFragment();
     filtered.forEach((it) => {
       const p = it.payload || {};
@@ -254,7 +292,7 @@
           : p.store_name || p.prospect_name || it.entity_key;
       const titleDiv = el("div", "r-row-title", titleText);
       const badgeCls = it.action_tier === "strong_evidence" ? "r-badge strong" : "r-badge";
-      titleDiv.appendChild(el("span", badgeCls, it.action_tier));
+      titleDiv.appendChild(el("span", badgeCls, tierLabels[it.action_tier] || it.action_tier));
       main.appendChild(titleDiv);
       main.appendChild(el("div", "r-row-sub", p.reason_text || "确定性本地核算条目"));
       row.appendChild(main);
@@ -286,16 +324,21 @@
           disBtn.type = "button";
           disBtn.addEventListener("click", async () => {
             try {
+              const verifiedListType =
+                state.loadedListType && state.loadedListType === state.activeList
+                  ? state.loadedListType
+                  : null;
+              if (!verifiedListType) return;
               await apiJson("/api/workbench/radar/dismiss", {
                 method: "POST",
                 body: JSON.stringify({
-                  list_type: state.activeList,
+                  list_type: verifiedListType,
                   entity_key: it.entity_key,
                   reason_code: "not_target",
                 }),
               });
               await loadSummary();
-              await loadList(state.activeList);
+              await loadList(verifiedListType);
             } catch (err) {
               alert(err.message);
             }
@@ -333,16 +376,24 @@
         it.entity_key,
         p.store_name || p.prospect_name || "",
         p.product_name || "",
-        it.action_tier || "",
+        TIER_LABELS[it.action_tier] || it.action_tier || "",
         p.reason_text || "",
       ];
       lines.push(cols.map(csvSafeCell).join(","));
     });
+    const exportListType =
+      state.loadedListType && state.loadedListType === state.activeList
+        ? state.loadedListType
+        : null;
+    if (!exportListType) {
+      openModal("导出提示", el("div", "r-box", "清单尚未加载完成或已切换，请等待当前清单加载完成后再导出。"));
+      return;
+    }
     const blob = new Blob(["\ufeff" + lines.join("\n")], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `shangmao_radar_${state.activeList}.csv`;
+    a.download = `shangmao_radar_${exportListType}.csv`;
     if (a.style) a.style.display = "none";
     if (document.body && typeof document.body.appendChild === "function") {
       document.body.appendChild(a);

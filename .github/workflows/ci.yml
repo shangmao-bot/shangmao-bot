@@ -1,12 +1,17 @@
 name: Community checks
 on:
+  workflow_dispatch:
   push:
-    branches: [main, 'zcode/**']
+    branches: [main]
+    paths-ignore: ['PROJECT_LOG.md', 'AI_HANDOVER.md']
   pull_request:
+    paths-ignore: ['PROJECT_LOG.md', 'AI_HANDOVER.md']
 permissions:
   contents: read
 jobs:
   verify:
+    # 公开仓跑常规测试；私仓仅按需手动触发。
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.repository.visibility == 'public' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false

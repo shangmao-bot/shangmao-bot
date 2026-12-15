@@ -28,9 +28,11 @@ from shangmao.api.ai_advisor import (
     ADVISOR_STATEMENT_TIMEOUT_MS,
     ADVISOR_TOTAL_DEADLINE_SECONDS,
     AdvisorRateLimitError,
+    _extract_asked_rep_name,
     advisor_request_slot,
     build_advisor_draft,
     match_advisor_products,
+    match_advisor_stores,
     maybe_polish_advisor_reply,
 )
 from shangmao.api.alert_radar import execute_alert_action, query_alert_radar
@@ -47,10 +49,12 @@ from shangmao.api.cockpit_assets import (
 )
 from shangmao.api.cockpit_auth import (
     ALL_ROLES,
+    SCM_COST_ROLES,
     STAFF_ROLE_SET,
     TAB_ROLES,
     ViewerContext,
     build_login_redirect,
+    contains_sensitive_keys,
     needs_login_redirect,
     require_not_demo,
     require_roles,
@@ -182,15 +186,15 @@ def _advisor_question_scope(
             as_of_date=previous.as_of_date.isoformat(),
             category=previous.category,
             sku=previous.sku,
+            store_key=previous.store_key,
         )
     if turn.inherited_context and turn.effective_intent == "growth_meta_diagnosis" and (
         not previous or not previous.store_key
     ):
         return filters, None, "请补充要继续核查的门店名称或编号，我会按当前权限重新查账。"
 
-    # 日期统一换成驾驶舱的半开区间。相对日期以当前账本截数日为锚点。
+    # 日期统一换成驾驶舱半开区间：相对日期锚定账本截数日，显式年月以 cutoff 为上界。
     anchor = date.fromisoformat(filters.as_of_date)
-    # 保留页面的自然月区间。只有该区间包含最后销售日时，才按它截取相对日期。
     latest = filters.latest_sales_date
     if latest is not None and date.fromisoformat(filters.period_start) <= latest < anchor:
         anchor = latest
@@ -198,6 +202,7 @@ def _advisor_question_scope(
     unsupported = "请在顶部选择要查询的日期区间，再按选定范围查账。"
     if len(time_tokens) > 1 or re.search(
         r"去年|前年|全年|季度|上半年|下半年|上旬|中旬|下旬|[上本这]周[一二三四五六日天]"
+        r"|(?<![0-9])\d{4}年度?(?!\s*\d{1,2}月)"
         r"|(?<![0-9])(?:[一二三四五六七八九十]+月|近[一二三四五六七八九十]+天)"
         r"|上(?:个)?月[0-9]|\d+[日号月]?[至到~-]\d+[日号月]|\d+月\d+(?![0-9日号])", msg
     ):
@@ -205,6 +210,7 @@ def _advisor_question_scope(
     if time_tokens and not re.search(r"(比|和|跟|与|较)上个?月", msg):
         token = time_tokens[0]
         key = token.group()
+        is_explicit_cal = bool(token[2] or token[5])
         start = anchor
         try:
             if token[2] or token[5]:
@@ -235,15 +241,20 @@ def _advisor_question_scope(
                 end = start + timedelta(days=1)
         except (ValueError, OverflowError):
             return filters, None, unsupported
-        if start > anchor:
-            return filters, None, f"查询日期晚于当前账本截数日 {anchor}，请先核实数据覆盖范围。"
-        end = min(end, anchor + timedelta(days=1))
+        ceiling = cutoff if is_explicit_cal else anchor
+        if start > ceiling:
+            return filters, None, f"查询日期晚于当前账本截数日 {ceiling}，请先核实数据覆盖范围。"
+        end = min(end, ceiling + timedelta(days=1))
         if start >= end:
             return filters, None, unsupported
         filters = replace(filters, period_start=start.isoformat(), period_end=end.isoformat(),
                           as_of_date=(end - timedelta(days=1)).isoformat())
 
-    if turn.effective_intent in {"overview", "top_products_customers", "attribution"}:
+    is_company_reset = bool(_advisor_router.COMPANY_RESET_RE.search(msg))
+    if is_company_reset:
+        filters = replace(filters, category=None, sku=None, store_key=None)
+
+    if not is_company_reset and turn.effective_intent not in {"help", "growth_meta_diagnosis"}:
         named, categories = match_advisor_products(session, viewer.tenant_id, msg)
         if len(categories) > 1 or len(named) > 1:
             return filters, None, "请指定一个商品或品类，我会分别核算。"
@@ -251,7 +262,197 @@ def _advisor_question_scope(
             filters = replace(filters, category=None, sku=named[0])
         elif categories:
             filters = replace(filters, category=categories.pop(), sku=None)
-    return filters, previous.store_key if previous else None, ""
+        matched_stores = match_advisor_stores(session, viewer.tenant_id, msg)
+        if len(matched_stores) > 1:
+            return filters, None, "请指定一个客户或门店，我会分别核算。"
+        if matched_stores:
+            filters = replace(filters, store_key=matched_stores[0][0])
+
+        # 业务员查询跨线/未授权门店：按 0029 有效归属直接拒答并提示，绝不返回假 ¥0.00 / 100% 铺货率
+        if viewer.role == "sales" and filters.store_key:
+            in_rep_scope = bool(
+                session.scalar(
+                    text(
+                        """
+                        SELECT 1
+                          FROM v_canonical_customers v
+                          JOIN std_assignments a
+                            ON a.tenant_id = v.tenant_id AND a.customer_id = v.customer_id
+                         WHERE v.tenant_id = :t
+                           AND v.canonical_key = :skey
+                           AND a.rep_user_id = :uid
+                           AND a.assignment_source IN ('erp_master', 'admin_grant')
+                           AND a.valid_from <= (
+                               CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Shanghai'
+                           )::date
+                           AND (
+                               a.valid_to IS NULL
+                               OR a.valid_to >= (
+                                   CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Shanghai'
+                               )::date
+                           )
+                         LIMIT 1
+                        """
+                    ),
+                    {"t": viewer.tenant_id, "skey": filters.store_key, "uid": viewer.user_id},
+                )
+            )
+            if not in_rep_scope:
+                return (
+                    filters,
+                    None,
+                    "该门店不在你当前账号的授权负责范围内，按行级权限无法查看其交易数据；"
+                    "如需核对请由管理账号查询，或查询你本人负责门店的数据。",
+                )
+
+        if (
+            not named
+            and not categories
+            and not matched_stores
+            and not is_company_reset
+            and not (
+                turn.inherited_context
+                and previous
+                and (previous.sku or previous.category or previous.store_key)
+            )
+        ):
+            clean_msg = ADVISOR_DATE_RE.sub(" ", msg)
+            _lead_verb_re = re.compile(
+                r"^(?:帮我看看|帮我查一下|帮我查下|帮我看下|请帮我|请问|查一下|查下|"
+                r"看看|看下|查询|查看|统计一下|统计|算一下|算下|告诉我|帮我|"
+                r"有哪些|哪些|哪家|哪个|什么|近期|最近|目前|当前|新开|"
+                r"销量下滑的?|下滑的?|亏损的?|沉默的?|流失的?|活跃的?|高潜的?)+"
+            )
+            _bad_stem_chars = set("哪什多怎如吗呢呀啊么吧么的里有没为最")
+
+            _generic_st_stems = {
+                "哪家", "哪些", "单个", "所有", "全部", "活跃", "沉默", "流失", "空白",
+                "重点", "核心", "同业态", "这家", "那家", "这个", "那个", "社区", "小型",
+                "大型", "连锁", "校园", "乡镇", "城区", "县城", "周边", "普通", "一般",
+            }
+            _st_suffix_re = re.compile(
+                r"(超市|便利店|商行|副食|小卖部|百货|烟酒|食杂|商场|卖场|批发部|大药房)$"
+            )
+
+            def _is_generic_store_phrase(cand_s: str) -> bool:
+                sm = _st_suffix_re.search(cand_s)
+                if not sm:
+                    return False
+                stem_s = cand_s[: -len(sm.group(1))]
+                return (
+                    len(stem_s) < 2
+                    or stem_s in _generic_st_stems
+                    or any(ch in _bad_stem_chars for ch in stem_s)
+                )
+
+            # 1) 门店未命中澄清：仅对显式「门店：X」或具体业态后缀实体名拦截，跳过“渠道/业态/泛词”
+            st_cand: str | None = None
+            colon_st = re.search(
+                r"(?:门店|客户)\s*[:：]\s*([\u4e00-\u9fa5A-Za-z0-9·_-]{2,18})",
+                clean_msg,
+            )
+            if colon_st:
+                st_cand = colon_st.group(1)
+            else:
+                st_m = re.search(
+                    r"(?:^|[，,。？！\s“\"「])([\u4e00-\u9fa5A-Za-z0-9·]{2,16}"
+                    r"(?:超市|便利店|商行|副食|小卖部|百货|烟酒|食杂|商场|卖场|批发部|大药房))"
+                    r"(?!(?:渠道|业态|类型|客户群|系统))",
+                    clean_msg,
+                )
+                if st_m:
+                    raw_st = _lead_verb_re.sub("", st_m.group(1)).strip()
+                    if not _is_generic_store_phrase(raw_st):
+                        st_cand = raw_st
+            if st_cand:
+                return (
+                    filters,
+                    None,
+                    f"未在当前账本中找到门店「{st_cand}」，请核对门店名称或编号后重试。",
+                )
+
+            # 2) 商品未命中澄清：仅匹配显式 SKU、冒号前缀「商品：X」，或紧跟指标的紧凑商品名
+            prod_cand: str | None = None
+            sku_m = re.search(r"(?:SKU|sku)\s*[:：]?\s*([A-Za-z0-9][A-Za-z0-9_-]{1,31})", clean_msg)
+            if sku_m:
+                prod_cand = sku_m.group(1)
+            else:
+                colon_prod = re.search(
+                    r"(?:商品|单品|货品|产品|品项)\s*[:：]\s*([^\s，,。？！]{2,18})",
+                    clean_msg,
+                )
+                if colon_prod:
+                    prod_cand = colon_prod.group(1)
+                else:
+                    prod_m = re.search(
+                        r"(?:商品|单品|货品|产品|品项)"
+                        r"([\u4e00-\u9fa5A-Za-z0-9·-]{2,14})"
+                        r"(?=(?:的?(?:毛利一?|毛利率|净销售额?|净销|销售额?|销量|退货额?|"
+                        r"销退率?|库存|进价|成本|单价|动销|铺货)))",
+                        clean_msg,
+                    )
+                    if prod_m:
+                        cand_p = prod_m.group(1).strip()
+                        if not any(ch in _bad_stem_chars for ch in cand_p):
+                            prod_cand = cand_p
+            _generic_prod_words = {
+                "排行", "排名", "结构", "组合", "清单", "列表", "明细", "汇总", "总计",
+                "毛利", "销售", "净销", "库存", "临期", "过期", "动销", "铺货", "滞销",
+                "畅销", "空白", "哪些", "哪个", "什么", "多少", "全部", "所有", "这个",
+                "这款", "那个", "那款", "主力", "核心", "重点", "异常", "亏损", "负毛利",
+                "高毛利", "低毛利", "缺货", "积压", "分类", "品类", "大类", "情况",
+                "数量", "金额", "表现",
+            }
+            if prod_cand and len(prod_cand) >= 2 and prod_cand not in _generic_prod_words:
+                return (
+                    filters,
+                    None,
+                    f"未在当前账本中找到商品「{prod_cand}」，请核对商品名称或 SKU 编码后重试。",
+                )
+
+            # 3) 属格主语「X的净销/毛利…」：先剥除前置问句动词再检验，跳过时间/通用主体/泛称后缀
+            poss_m = re.search(
+                r"(?:^|[，,。？！\s“\"「])([\u4e00-\u9fa5A-Za-z0-9·]{2,16})"
+                r"的(?:净?销售额?|净销|毛利一?|毛利率|退货额?|销退率?|进货额?|销量|动销|库存)",
+                clean_msg,
+            )
+            _generic_subjects = {
+                "全公司", "公司", "本月", "上月", "今年", "今天", "昨天", "前天", "本周", "上周",
+                "这周", "这个月", "上个月", "目前", "当前", "最近", "近期", "期间", "当期", "本期",
+                "我", "我们", "本人", "片区", "全盘", "整体", "所有", "全部", "这个商品",
+                "这款商品", "这家店", "那家店", "该店", "该商品", "门店", "客户", "商品", "产品",
+                "渠道", "终端", "二批", "团队", "业务员", "大家", "总计", "汇总", "各门店",
+                "各商品", "各品类", "全品类", "主力品", "核心品", "重点品", "仓库", "主仓",
+            }
+            if poss_m:
+                subj = _lead_verb_re.sub("", poss_m.group(1)).strip()
+                asked_rep = _extract_asked_rep_name(session, viewer.tenant_id, body.message)
+                if (
+                    len(subj) >= 2
+                    and subj not in _generic_subjects
+                    and not (asked_rep and (asked_rep in subj or subj in asked_rep))
+                    and not subj.endswith(
+                        (
+                            "日", "月", "年", "天", "周", "渠道", "业态", "门店", "客户",
+                            "商品", "产品", "团队", "公司", "片区", "区域", "情况", "数据",
+                        )
+                    )
+                    and not _is_generic_store_phrase(subj)
+                    and not any(ch in _bad_stem_chars for ch in subj)
+                ):
+                    return (
+                        filters,
+                        None,
+                        f"未在当前账本中找到「{subj}」对应的门店或商品，请核对名称或编号后重试。",
+                    )
+
+        if filters.store_key and turn.effective_intent in {"expenses", "alerts"}:
+            return (
+                filters,
+                None,
+                "当前费用/应收与经营预警口径暂不支持按单个门店单独筛选，请清除门店范围后查全盘汇总，或直接问该门店的销售额、毛利或断单原因。",
+            )
+    return filters, filters.store_key, ""
 
 
 def build_cockpit_router(
@@ -417,14 +618,24 @@ def build_cockpit_router(
             raise HTTPException(422, "as_of_date 必须落在 [period_start, period_end) 期间内")
         return filters
 
+    def _apply_demo_role_focus(
+        viewer: ViewerContext, demo_role_focus: str | None
+    ) -> ViewerContext:
+        if viewer.is_demo and demo_role_focus:
+            return replace(viewer, role=demo_role_focus)
+        return viewer
+
     @router.get("/api/workbench/overview", response_model=TabEnvelope)
     def api_overview(
         request: Request,
         credentials: LocalCredentials,
         f: FilterDep,
         demo: int = 0,
+        demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"]
+        | None = Query(default=None),
     ) -> TabEnvelope:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
+        viewer = _apply_demo_role_focus(viewer, demo_role_focus)
         require_roles(viewer, TAB_ROLES["overview"], label="经营总览")
         with http_readonly_rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
@@ -437,8 +648,11 @@ def build_cockpit_router(
         credentials: LocalCredentials,
         f: FilterDep,
         demo: int = 0,
+        demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"]
+        | None = Query(default=None),
     ) -> TabEnvelope:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
+        viewer = _apply_demo_role_focus(viewer, demo_role_focus)
         require_roles(viewer, TAB_ROLES["weekly"], label="周度看板")
         with http_readonly_rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
@@ -451,8 +665,11 @@ def build_cockpit_router(
         credentials: LocalCredentials,
         f: FilterDep,
         demo: int = 0,
+        demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"]
+        | None = Query(default=None),
     ) -> TabEnvelope:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
+        viewer = _apply_demo_role_focus(viewer, demo_role_focus)
         require_roles(viewer, TAB_ROLES["operations"], label="运营视角")
         with http_readonly_rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
@@ -465,8 +682,11 @@ def build_cockpit_router(
         credentials: LocalCredentials,
         f: FilterDep,
         demo: int = 0,
+        demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"]
+        | None = Query(default=None),
     ) -> TabEnvelope:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
+        viewer = _apply_demo_role_focus(viewer, demo_role_focus)
         require_roles(viewer, TAB_ROLES["products"], label="商品视角")
         with http_readonly_rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
@@ -479,8 +699,11 @@ def build_cockpit_router(
         credentials: LocalCredentials,
         f: FilterDep,
         demo: int = 0,
+        demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"]
+        | None = Query(default=None),
     ) -> TabEnvelope:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
+        viewer = _apply_demo_role_focus(viewer, demo_role_focus)
         require_roles(viewer, TAB_ROLES["efficiency"], label="人效视角")
         with http_readonly_rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
@@ -493,8 +716,11 @@ def build_cockpit_router(
         credentials: LocalCredentials,
         f: FilterDep,
         demo: int = 0,
+        demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"]
+        | None = Query(default=None),
     ) -> TabEnvelope:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
+        viewer = _apply_demo_role_focus(viewer, demo_role_focus)
         require_roles(viewer, TAB_ROLES["data-ontology"], label="数据接入与本体")
         with http_readonly_rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
@@ -512,8 +738,11 @@ def build_cockpit_router(
         credentials: LocalCredentials,
         f: FilterDep,
         demo: int = 0,
+        demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"]
+        | None = Query(default=None),
     ) -> TabEnvelope:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
+        viewer = _apply_demo_role_focus(viewer, demo_role_focus)
         require_roles(viewer, TAB_ROLES["finance"], label="财务视角")
         with http_readonly_rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
@@ -526,13 +755,28 @@ def build_cockpit_router(
         credentials: LocalCredentials,
         f: FilterDep,
         demo: int = 0,
+        demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"]
+        | None = Query(default=None),
     ) -> TabEnvelope:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
+        viewer = _apply_demo_role_focus(viewer, demo_role_focus)
         require_roles(viewer, TAB_ROLES["procurement"], label="采购与库存健康")
         with http_readonly_rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
         ) as session:
-            return query_procurement(session, viewer, _resolve_from_query(session, viewer, f))
+            envelope = query_procurement(
+                session, viewer, _resolve_from_query(session, viewer, f)
+            )
+            if viewer.role not in SCM_COST_ROLES:
+                hits = contains_sensitive_keys(
+                    envelope.model_dump(), viewer.role
+                )
+                if hits:
+                    raise HTTPException(
+                        500,
+                        f"采购视图权限守卫拦截敏感字段（{viewer.role}）：{hits}",
+                    )
+            return envelope
 
     @router.get("/api/workbench/fulfillment", response_model=TabEnvelope)
     def api_fulfillment(
@@ -540,8 +784,11 @@ def build_cockpit_router(
         credentials: LocalCredentials,
         f: FilterDep,
         demo: int = 0,
+        demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"]
+        | None = Query(default=None),
     ) -> TabEnvelope:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
+        viewer = _apply_demo_role_focus(viewer, demo_role_focus)
         require_roles(viewer, TAB_ROLES["fulfillment"], label="仓配履约与盘点")
         with http_readonly_rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
@@ -554,8 +801,11 @@ def build_cockpit_router(
         credentials: LocalCredentials,
         f: FilterDep,
         demo: int = 0,
+        demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"]
+        | None = Query(default=None),
     ) -> TabEnvelope:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
+        viewer = _apply_demo_role_focus(viewer, demo_role_focus)
         require_roles(viewer, TAB_ROLES["expenses-roi"], label="费用与投产")
         with http_readonly_rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
@@ -568,7 +818,9 @@ def build_cockpit_router(
         credentials: LocalCredentials,
         f: FilterDep,
         demo: int = 0,
-        demo_role_focus: Literal["boss", "finance", "ops", "scm"] | None = Query(default=None),
+        demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"] | None = Query(
+            default=None
+        ),
     ) -> dict[str, Any]:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         require_roles(viewer, ALL_ROLES, label="经营预警雷达")
@@ -763,8 +1015,12 @@ def build_cockpit_router(
         baseline_start: date | None = None,
         baseline_end: date | None = None,
         demo: int = 0,
+        demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"] | None = Query(
+            default=None
+        ),
     ) -> dict[str, Any]:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
+        viewer = _apply_demo_role_focus(viewer, demo_role_focus)
         require_roles(viewer, ALL_ROLES, label="波动归因")
         if bool(current_start) != bool(current_end):
             raise HTTPException(422, "current_start 与 current_end 必须成对传入")
@@ -884,6 +1140,7 @@ def build_cockpit_router(
                         allow_llm_polish=eff_allow_polish,
                         lens_switched=lens_switched,
                         authenticated_role=viewer.role,
+                        credit_limit_cents=body.credit_limit_cents,
                     )
                     if pre_turn.is_chitchat_or_empty:
                         draft = draft.model_copy(update={"route_decision": "local_free"})
@@ -972,6 +1229,7 @@ def build_cockpit_router(
                                 viewer=eff_viewer, authenticated_role=viewer.role,
                                 lens_switched=lens_switched, cfg=adv_cfg,
                                 mode="standard", daily_used=daily_used, intent=draft.intent,
+                                config_dir=config_dir,
                             )
                             if code == "local_only_intent_blocked":
                                 result = draft.model_copy(update={
@@ -1380,6 +1638,7 @@ def build_cockpit_router(
                                             intent=draft.intent,
                                             tariff_standard=std_price,
                                             tariff_expert=exp_price,
+                                            config_dir=config_dir,
                                         )
                                     )
                                     if not ok_elig:
@@ -1557,7 +1816,14 @@ def build_cockpit_router(
                                             allow_llm_polish=eff_allow_polish,
                                             lens_switched=lens_switched,
                                             authenticated_role=viewer.role,
+                                            credit_limit_cents=body.credit_limit_cents,
                                         )
+                                    has_signal = bool(_cloud_advisor.cloud_signal_metrics(draft))
+                                    if not has_signal:
+                                        result = draft.model_copy(
+                                            update={"route_decision": "local_free"}
+                                        )
+                                        handled_external = True
                                     q_sig_fn = _cloud_advisor.compute_question_focus_signature
                                     question_focus = q_sig_fn(
                                         body.message, draft.intent, eff_followup_focus
@@ -1572,7 +1838,9 @@ def build_cockpit_router(
                                         followup_focus=eff_followup_focus,
                                         question_focus=question_focus,
                                     )
-                                if route_res.decision == "local_free":
+                                if handled_external:
+                                    pass
+                                elif route_res.decision == "local_free":
                                     if (
                                         route_res.reason == "local_only_intent_no_waiver"
                                         and channel in {"auto", "cloud_standard", "cloud_expert"}
@@ -1588,6 +1856,7 @@ def build_cockpit_router(
                                                 intent=draft.intent,
                                                 tariff_standard=std_price,
                                                 tariff_expert=exp_price,
+                                                config_dir=config_dir,
                                             )
                                         )
                                         result = draft.model_copy(
@@ -1629,6 +1898,7 @@ def build_cockpit_router(
                                             intent=draft.intent,
                                             tariff_standard=std_price,
                                             tariff_expert=exp_price,
+                                            config_dir=config_dir,
                                         )
                                     )
                                     if not ok_elig:
@@ -2052,7 +2322,9 @@ def build_cockpit_router(
         ):
             response.headers[COCKPIT_ASSETS_STALE_HEADER] = "1"
             response.headers[COCKPIT_BUILD_EXPECTED_HEADER] = expected_build
-        promo = _cloud_advisor.load_advisor_channel_promo()
+        promo = _cloud_advisor.load_advisor_channel_promo(
+            tenant_id=viewer.tenant_id, config_dir=config_dir
+        )
         if viewer.is_demo or viewer.role == "sales" or viewer.auth_method != "session":
             return {
                 "eligible_for_cloud": False,
@@ -2213,7 +2485,9 @@ def build_cockpit_router(
         if not is_cockpit_build_current(request.headers.get(COCKPIT_BUILD_HEADER)):
             raise build_stale_assets_http_exception()
         response.headers["Cache-Control"] = "no-store"
-        promo = _cloud_advisor.load_advisor_channel_promo()
+        promo = _cloud_advisor.load_advisor_channel_promo(
+            tenant_id=viewer.tenant_id, config_dir=config_dir
+        )
         eff_base = body.cloud_base_url.strip() or str(promo.get("cloud_base_url") or "")
         if not eff_base:
             raise HTTPException(400, "尚未配置云端服务地址，请联系新经销官方客服或核对安装包配置")

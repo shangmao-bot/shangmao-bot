@@ -649,41 +649,50 @@ def evaluate_shadow_run_acceptance_db(
 
     # 门禁 2 & 3：严格按历史月结截止日（:e，Asia/Shanghai）冻结分子分母，
     # 并纳入上期遗留未关闭积压（due_date < :s 且进入本期时尚未关闭），防跨月事后回填虚高
-    closed_sh = "(closed_at AT TIME ZONE 'Asia/Shanghai')::date"
+    closed_sh = "(a.closed_at AT TIME ZONE 'Asia/Shanghai')::date"
+    in_period_eligible = (
+        f"((a.due_date >= :s AND a.due_date <= :e)"
+        f" OR (a.closed_at IS NOT NULL AND {closed_sh} >= :s AND {closed_sh} <= :e)"
+        f" OR (a.due_date < :s AND (a.closed_at IS NULL OR {closed_sh} >= :s)))"
+    )
+    reopened_carryover = (
+        "(a.status = 'verified_closed'"
+        " AND s.status IN ('open', 'acknowledged')"
+        f" AND (a.due_date <= :e OR (a.closed_at IS NOT NULL AND {closed_sh} <= :e)))"
+    )
     clean_reason_len = (
         "char_length(replace(replace(regexp_replace("
-        "COALESCE(verification_evidence->>'transition_reason', ''), "
+        "COALESCE(a.verification_evidence->>'transition_reason', ''), "
         "'\\s', '', 'g'), chr(12288), ''), chr(160), ''))"
     )
     act_row = session.execute(
         text(
-            "SELECT COUNT(*) FILTER (WHERE verification_level = 'A_direct_erp_doc' "
-            f"           AND ((due_date >= :s AND due_date <= :e) "
-            f"                OR (closed_at IS NOT NULL "
-            f"                    AND {closed_sh} >= :s AND {closed_sh} <= :e) "
-            f"                OR (due_date < :s "
-            f"                    AND (closed_at IS NULL OR {closed_sh} >= :s)))) "
+            "SELECT COUNT(*) FILTER (WHERE a.verification_level = 'A_direct_erp_doc' "
+            f"           AND ({in_period_eligible} OR {reopened_carryover})) "
             "           AS a_eligible_total, "
-            "       COUNT(*) FILTER (WHERE verification_level = 'A_direct_erp_doc' "
-            "           AND status = 'verified_closed' "
-            f"           AND closed_at IS NOT NULL AND {closed_sh} <= :e "
-            f"           AND ((due_date >= :s AND due_date <= :e) "
-            f"                OR ({closed_sh} >= :s AND {closed_sh} <= :e) "
-            f"                OR (due_date < :s AND {closed_sh} >= :s))) "
+            "       COUNT(*) FILTER (WHERE a.verification_level = 'A_direct_erp_doc' "
+            "           AND a.status = 'verified_closed' "
+            "           AND (s.signal_id IS NULL OR s.status IN ('closed', 'suppressed')) "
+            f"           AND a.closed_at IS NOT NULL AND {closed_sh} <= :e "
+            f"           AND {in_period_eligible}) "
             "           AS a_verified_closed, "
-            "       COUNT(*) FILTER (WHERE verification_level = 'A_direct_erp_doc' "
-            f"           AND (closed_at IS NULL OR {closed_sh} > :e) "
-            "           AND due_date <= :e) AS a_still_open, "
-            "       COUNT(*) FILTER (WHERE status = 'rejected' "
-            f"           AND closed_at IS NOT NULL "
+            "       COUNT(*) FILTER (WHERE a.verification_level = 'A_direct_erp_doc' "
+            f"           AND (((a.closed_at IS NULL OR {closed_sh} > :e) "
+            f"                 AND a.due_date <= :e AND {in_period_eligible}) "
+            f"                OR {reopened_carryover})) "
+            "           AS a_still_open, "
+            "       COUNT(*) FILTER (WHERE a.status = 'rejected' "
+            f"           AND a.closed_at IS NOT NULL "
             f"           AND {closed_sh} >= :s AND {closed_sh} <= :e) "
             "           AS rejected_total, "
-            "       COUNT(*) FILTER (WHERE status = 'rejected' "
-            f"           AND closed_at IS NOT NULL "
+            "       COUNT(*) FILTER (WHERE a.status = 'rejected' "
+            f"           AND a.closed_at IS NOT NULL "
             f"           AND {closed_sh} >= :s AND {closed_sh} <= :e "
             f"           AND {clean_reason_len} >= 4) AS rejected_with_reason "
-            "FROM act_action_records "
-            "WHERE tenant_id = :t"
+            "FROM act_action_records a "
+            "LEFT JOIN sig_signal_events s "
+            "  ON s.tenant_id = a.tenant_id AND s.signal_id = a.signal_id "
+            "WHERE a.tenant_id = :t"
         ),
         {"t": t_id, "s": start_dt, "e": end_dt},
     ).one()

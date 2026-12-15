@@ -318,7 +318,7 @@ class TestV2ApiAndRoleGuards:
         cfg_dir.mkdir()
 
         # 写入凭据台账 + 一条信号与两条分配给不同业务员的行动
-        with as_role(t, "u-fin", "finance") as s:
+        with as_role(t, "u-boss", "boss") as s:
             upsert_v2_fee_entry(
                 s,
                 t,
@@ -703,7 +703,7 @@ class TestWeComV2CommandsAndPatrol:
         monkeypatch.setenv("SMB_WECOM_TOKEN", "tok-v2-cmd")
         info = _seed_v2_wiring_tenant(seed)
         t, c1 = info["tenant_id"], info["c1"]
-        with as_role(t, "u-fin", "finance") as s:
+        with as_role(t, "u-boss", "boss") as s:
             sig = upsert_signal_event(
                 s,
                 t,

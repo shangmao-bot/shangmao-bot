@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import base64
+from pathlib import Path
 from typing import Annotated, Any
 
 import httpx
@@ -30,11 +31,13 @@ from shangmao.db.engine import app_engine
 from shangmao.db.session import rls_session
 from shangmao.modules.compiler import ModuleCompileError
 from shangmao.modules.store import QuotaExceededError
+from shangmao.security.egress import is_zero_egress_locked
 from shangmao.updater.app_updater import (
     AppUpdateError,
     check_app_update,
     get_cached_app_update,
 )
+from shangmao.updater.http_fetch import RemoteFetchError, UnsafeSourceUrlError
 from shangmao.updater.pack_schema import PackValidationError
 from shangmao.updater.trust import SignatureVerificationError
 
@@ -97,9 +100,11 @@ def _translate_updater_error(exc: Exception) -> HTTPException:
 
     if isinstance(exc, SignatureVerificationError):
         return HTTPException(400, f"签名校验失败：{exc}")
+    if isinstance(exc, UnsafeSourceUrlError):
+        return HTTPException(422, str(exc))
     if isinstance(exc, (PackValidationError, ModuleCompileError, QuotaExceededError)):
         return HTTPException(400, str(exc))
-    if isinstance(exc, (PackInstallError, AppUpdateError)):
+    if isinstance(exc, (PackInstallError, AppUpdateError, RemoteFetchError)):
         return HTTPException(400, str(exc))
     if isinstance(exc, httpx.HTTPError):
         return HTTPException(400, f"连接更新源失败：{exc}")
@@ -110,6 +115,7 @@ def build_updater_router(
     *,
     local_identity: tuple[str, str, str] | None = None,
     http_client_factory: Any = None,
+    config_dir: Path | None = None,
 ) -> APIRouter:
     """构建后台看板热更新中心与核心版本检测 API 路由器。"""
     from shangmao.updater.pack_manager import (
@@ -128,6 +134,13 @@ def build_updater_router(
 
     def _get_client() -> Any:
         return http_client_factory() if callable(http_client_factory) else None
+
+    def _require_remote_update_egress(viewer: ViewerContext) -> None:
+        locked, reason = is_zero_egress_locked(viewer.tenant_id, config_dir)
+        if locked:
+            raise HTTPException(
+                403, f"零外传模式已锁定，禁止访问远端更新源或执行在线更新：{reason}"
+            )
 
     @router.get("/api/admin/updates/summary")
     def api_updates_summary(
@@ -212,6 +225,7 @@ def build_updater_router(
         viewer = _require_updater_admin(
             request, credentials, local_identity, demo=demo, is_write=True
         )
+        _require_remote_update_egress(viewer)
         http_client = _get_client()
         packs_out: list[dict[str, Any]] = []
         packs_err: str | None = None
@@ -268,6 +282,7 @@ def build_updater_router(
         viewer = _require_updater_admin(
             request, credentials, local_identity, demo=demo, is_write=True
         )
+        _require_remote_update_egress(viewer)
         http_client = _get_client()
         try:
             with rls_session(

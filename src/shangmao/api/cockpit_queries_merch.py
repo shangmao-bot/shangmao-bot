@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any
@@ -84,7 +85,6 @@ def query_products(
 
     cte, params = _filtered_sales_base_sql(viewer, filters, include_cost=can_cost)
     as_of_d = date.fromisoformat(filters.as_of_date)
-    w7_start = (as_of_d - timedelta(days=6)).isoformat()
     gp_cols = gp1_agg_select_sql("fl", round_int=True) if can_cost else ""
     sku_rows = session.execute(
         text(
@@ -99,9 +99,7 @@ def query_products(
                    COUNT(DISTINCT CASE WHEN fl.kind='sale' AND NOT fl.is_reversal
                                             AND c.customer_role='terminal'
                                        THEN fl.store_id END)
-                     AS ordered_terminals,
-                   SUM(CASE WHEN fl.bdate >= CAST(:w7 AS date) AND fl.bdate <= CAST(:as_of AS date)
-                            THEN fl.net_amount ELSE 0 END) AS net_7d_dec
+                     AS ordered_terminals
                    {gp_cols}
             FROM filtered_lines fl
             JOIN std_customers c ON c.customer_id = fl.store_id
@@ -110,8 +108,58 @@ def query_products(
             ORDER BY gross_dec DESC, net_dec DESC
             """
         ),
-        {**params, "w7": w7_start},
+        params,
     ).mappings().all()
+
+    w7_start_d = as_of_d - timedelta(days=6)
+    w7_end_excl_d = as_of_d + timedelta(days=1)
+    w7_filters = replace(
+        filters,
+        period_start=w7_start_d.isoformat(),
+        period_end=w7_end_excl_d.isoformat(),
+    )
+    cte7, params7 = _filtered_sales_base_sql(viewer, w7_filters, include_cost=False)
+    net_7d_rows = session.execute(
+        text(
+            f"""
+            {cte7}
+            SELECT fl.sku, SUM(fl.net_amount) AS net_7d_dec
+            FROM filtered_lines fl
+            WHERE fl.sku IS NOT NULL
+            GROUP BY fl.sku
+            """
+        ),
+        params7,
+    ).mappings().all()
+    net_7d_by_sku = {
+        str(r["sku"]): round_cents_decimal(Decimal(str(r["net_7d_dec"] or 0)))
+        for r in net_7d_rows
+    }
+    ret_cov_w7 = return_coverage_for_period(
+        session,
+        viewer.tenant_id,
+        w7_start_d.isoformat(),
+        w7_end_excl_d.isoformat(),
+    )
+    has_unalloc_hdr_ret_w7, _, _ = _unallocated_header_return_scope(
+        session, viewer, w7_filters
+    )
+    tracks_sales_lines_w7 = bool(
+        session.scalar(
+            text(
+                "SELECT 1 FROM sync_batch_coverage"
+                " WHERE tenant_id = :t AND domain = 'sales_lines' LIMIT 1"
+            ),
+            {"t": viewer.tenant_id},
+        )
+    )
+    w7_covered_days = len(ret_cov_w7.get("covered_dates") or [])
+    w7_sales_ok = bool(ret_cov_w7.get("comparable")) if tracks_sales_lines_w7 else (
+        w7_covered_days >= 7
+    )
+    recent_7d_ok = (
+        bool(ret_cov_w7["complete"]) and w7_sales_ok and not has_unalloc_hdr_ret_w7
+    )
 
     ret_cov_prod = return_coverage_for_period(
         session, viewer.tenant_id, filters.period_start, filters.period_end
@@ -136,9 +184,7 @@ def query_products(
         dist_pct = safe_ratio_pct(ord_t, term_base)
 
         if sku_net_ok:
-            net_7d = round_cents_decimal(Decimal(str(r["net_7d_dec"] or 0)))
             period_daily: int | None = round_cents_decimal(Decimal(net_c) / Decimal(period_days))
-            recent_7d_daily: int | None = round_cents_decimal(Decimal(net_7d) / Decimal(7))
             net_out: int | None = net_c
             if total_net > 0:
                 cum += max(0, net_c)
@@ -166,6 +212,12 @@ def query_products(
             share_out = None
             cum_out = None
             period_daily = None
+            recent_7d_daily = None
+
+        if recent_7d_ok:
+            net_7d = net_7d_by_sku.get(str(r["sku"]), 0)
+            recent_7d_daily = round_cents_decimal(Decimal(net_7d) / Decimal(7))
+        else:
             recent_7d_daily = None
 
         item: dict[str, Any] = {
@@ -488,7 +540,13 @@ def query_products(
                   ON v.tenant_id = o.tenant_id
                  AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
                 WHERE o.tenant_id = :t
+                  AND o.order_status = 'confirmed'
                   AND NOT o.is_reversal
+                  AND NOT EXISTS (
+                      SELECT 1 FROM std_sales_orders rv
+                       WHERE rv.tenant_id = o.tenant_id AND rv.is_reversal = TRUE
+                         AND rv.order_status = 'confirmed' AND rv.original_doc_id = o.order_id
+                  )
                   AND NOT l.is_free_gift
                   AND v.canonical_key = ANY(CAST(:keys AS text[]))
                 GROUP BY v.canonical_key

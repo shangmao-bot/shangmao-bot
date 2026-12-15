@@ -121,6 +121,17 @@ def format_evening_text(summary: EveningSummary) -> str:
         if pending
         else f"今日 {summary.order_count} 单"
     )
+    hdr_suffix = ""
+    if summary.header_only_order_count > 0:
+        hdr_amt_str = (
+            f"单头订货额 {summary.header_only_amount_cents / 100:.2f} 元"
+            if summary.header_only_amount_cents is not None
+            else "单头订货金额待核"
+        )
+        hdr_suffix = (
+            f"，另有 {summary.header_only_order_count} 单直营订货单头"
+            f"（{hdr_amt_str}，缺明细不计入净销售）"
+        )
     if summary.net_sales_cents is None:
         miss = "、".join(summary.missing_return_dates) or "当日"
         gross_str = (
@@ -132,7 +143,7 @@ def format_evening_text(summary: EveningSummary) -> str:
         sales_part = f"{gross_str}，净销售额待核（{gap}）"
     else:
         sales_part = f"净销售额 {summary.net_sales_cents / 100:.2f} 元"
-    return f"{order_part}，{sales_part}。 {summary.footnote}"
+    return f"{order_part}，{sales_part}{hdr_suffix}。 {summary.footnote}"
 
 
 def build_evening_summary(

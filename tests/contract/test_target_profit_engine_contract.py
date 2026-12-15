@@ -240,6 +240,15 @@ def test_gp1_matches_waterfall_exactly_and_bridges_legacy_finance(admin_engine, 
                 ),
                 {"t": t_id, "b": bid},
             )
+            for d_cov in ("2026-09-03", "2026-09-05", "2026-09-06", "2026-09-10", "2026-09-11"):
+                s.execute(
+                    text(
+                        "INSERT INTO sync_batch_coverage("
+                        " tenant_id, batch_id, domain, business_date, status, reason"
+                        ") VALUES (:t, :b, 'returns', CAST(:d AS date), 'complete', 'test')"
+                    ),
+                    {"t": t_id, "b": bid, "d": d_cov},
+                )
             s.commit()
 
         viewer = ViewerContext(tenant_id=t_id, user_id="u_boss", role="boss", is_demo=False)
@@ -367,6 +376,15 @@ def test_edge_locks_header_only_unallocated_cp_and_3table_orphans(admin_engine, 
                 ),
                 {"t": t_id},
             )
+            for d_cov in ("2026-09-03", "2026-09-05", "2026-09-06", "2026-09-10", "2026-09-11"):
+                s.execute(
+                    text(
+                        "INSERT INTO sync_batch_coverage("
+                        " tenant_id, batch_id, domain, business_date, status, reason"
+                        ") VALUES (:t, :b, 'returns', CAST(:d AS date), 'complete', 'test')"
+                    ),
+                    {"t": t_id, "b": bid, "d": d_cov},
+                )
             s.commit()
 
         viewer = ViewerContext(tenant_id=t_id, user_id="u_boss", role="boss", is_demo=False)
@@ -438,6 +456,15 @@ def test_500_brands_4_months_performance_under_2s(admin_engine, app_engine) -> N
                         " FROM std_products p WHERE p.tenant_id = :t"
                     ),
                     {"t": t_id, "oid": oid},
+                )
+            for d_cov in ("2026-09-03", "2026-09-05", "2026-09-06", "2026-09-10", "2026-09-11"):
+                s.execute(
+                    text(
+                        "INSERT INTO sync_batch_coverage("
+                        " tenant_id, batch_id, domain, business_date, status, reason"
+                        ") VALUES (:t, :b, 'returns', CAST(:d AS date), 'complete', 'test')"
+                    ),
+                    {"t": t_id, "b": bid, "d": d_cov},
                 )
             s.commit()
 

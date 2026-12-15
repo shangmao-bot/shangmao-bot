@@ -274,12 +274,19 @@ def _render_detail_receipt_html(
             if kind == "sales_order"
             else ""
         )
+        reversal_notice = str(detail_out.get("reversal_notice") or "")
+        extra_rev = (
+            f"<li><strong>红冲状态提示</strong>：{escape(reversal_notice)}</li>"
+            if reversal_notice
+            else ""
+        )
         summary_block = (
             f"<ul>"
             f"<li><strong>单据号</strong>：{doc_no}（{escape(source_label)}）</li>"
             f"<li><strong>业务日期</strong>：{bdate} · <strong>开票客户</strong>：{cust}"
             f" · <strong>线路</strong>：{route}</li>"
             f"<li><strong>{amt_label}</strong>：{escape(amt_val)}（来源：{amt_src}）</li>"
+            f"{extra_rev}"
             f"{extra_net}"
             f"</ul>"
         )
@@ -357,6 +364,7 @@ def create_app(
     scheduler_runtime = SchedulerRuntime(
         enabled=enable_scheduler,
         http_client_factory=webhook_http_client_factory,
+        config_dir=config_dir,
     )
 
     @asynccontextmanager
@@ -484,16 +492,21 @@ def create_app(
         return await http_exception_handler(request, exc)
     app.add_middleware(SecurityHeadersAndBodyLimitMiddleware, max_body_bytes=max_body_bytes)
     app.add_middleware(HostGuardMiddleware, allowed_hosts=allowed_hosts, config_dir=config_dir)
+    from shangmao.auth.rate_limit import TrustedProxyMiddleware
+
+    app.add_middleware(TrustedProxyMiddleware)
     verifier = WeComAppAdapter()
     outbox = im  # 依赖注入：测试用内存适配器，生产接真实企微
 
     class _RevalidatingStaticFiles(StaticFiles):
-        """驾驶舱 JS/CSS 强制附带 Cache-Control: no-cache，保留 ETag 协商防升级后旧缓存滞留。"""
+        """驾驶舱/V2/雷达/移动端 JS/CSS 附带 Cache-Control: no-cache，保留 ETag 防旧缓存滞留。"""
 
         async def get_response(self, path: str, scope: Any) -> Response:
             resp = await super().get_response(path, scope)
             norm_path = path.replace("\\", "/").lstrip("/").lower()
-            if norm_path.startswith("cockpit/") and norm_path.endswith((".js", ".css")):
+            if norm_path.startswith(
+                ("cockpit/", "v2/", "radar/", "auth/", "mobile/")
+            ) and norm_path.endswith((".js", ".css")):
                 resp.headers.setdefault("Cache-Control", "no-cache")
             return resp
 
@@ -511,6 +524,7 @@ def create_app(
         build_updater_router(
             local_identity=local_identity,
             http_client_factory=updater_http_client_factory,
+            config_dir=config_dir,
         )
     )
     app.include_router(
@@ -928,7 +942,7 @@ def create_app(
                                 "SELECT r.return_id, r.doc_no, r.business_date,"
                                 "       c.name AS customer_name,"
                                 "       r.header_return_amount_cents, r.header_amount_source,"
-                                "       r.return_status,"
+                                "       r.return_status, r.is_reversal,"
                                 "       (SELECT COUNT(*) FROM std_return_lines l"
                                 "        WHERE l.return_id = r.return_id) AS line_count,"
                                 "       (SELECT SUM(l.trade_qty * l.trade_unit_price_cents)"
@@ -949,24 +963,30 @@ def create_app(
                         r_hdr_amt = ret_row["header_return_amount_cents"]
                         r_hdr_src = ret_row["header_amount_source"]
                         r_st = str(ret_row["return_status"] or "confirmed")
+                        r_is_rev = bool(ret_row["is_reversal"])
+                        r_direction = "反向退货（红冲）" if r_is_rev else ""
                         if r_st != "confirmed":
                             r_amt_cents = None
-                            r_amt_label = "退货金额待核"
+                            r_amt_label = f"{r_direction}金额待核" if r_is_rev else "退货金额待核"
                             r_amt_src = str(r_hdr_src or "退货状态或归属待核")
                             r_amt_status = "pending"
                         elif r_cnt > 0 and r_lines_amt is not None:
                             r_amt_cents = round_cents_decimal(Decimal(str(r_lines_amt)))
-                            r_amt_label = "已确认销退金额"
+                            r_amt_label = (
+                                "已确认反向退货（红冲）金额" if r_is_rev else "已确认销退金额"
+                            )
                             r_amt_src = "退货商品明细行"
-                            r_amt_status = "from_lines"
+                            r_amt_status = "reversal_from_lines" if r_is_rev else "from_lines"
                         elif r_hdr_amt is not None:
                             r_amt_cents = int(r_hdr_amt)
-                            r_amt_label = "已确认销退金额"
+                            r_amt_label = (
+                                "已确认反向退货（红冲）金额" if r_is_rev else "已确认销退金额"
+                            )
                             r_amt_src = str(r_hdr_src or "退货单头已结款金额")
-                            r_amt_status = "header_only"
+                            r_amt_status = "reversal_header_only" if r_is_rev else "header_only"
                         else:
                             r_amt_cents = None
-                            r_amt_label = "退货金额待核"
+                            r_amt_label = f"{r_direction}金额待核" if r_is_rev else "退货金额待核"
                             r_amt_src = str(r_hdr_src or "退货单缺金额与明细行")
                             r_amt_status = "pending"
                         ret_lines_raw = (
@@ -1002,6 +1022,28 @@ def create_app(
                             }
                             for idx, rl in enumerate(ret_lines_raw, 1)
                         ]
+                        rev_ret_docs = [
+                            str(x)
+                            for x in s.scalars(
+                                text(
+                                    "SELECT rr.doc_no FROM std_returns rr"
+                                    " WHERE rr.original_doc_id = :rid"
+                                    "   AND COALESCE(rr.is_reversal, FALSE) = TRUE"
+                                    "   AND rr.return_status = 'confirmed'"
+                                    " ORDER BY rr.business_date ASC, rr.return_id ASC"
+                                ),
+                                {"rid": ret_row["return_id"]},
+                            ).all()
+                            if x
+                        ] if not r_is_rev else []
+                        r_is_reversed = bool(rev_ret_docs)
+                        r_rev_notice = (
+                            f"原退货单已被红冲单 {', '.join(rev_ret_docs)} 冲销"
+                            if r_is_reversed
+                            else ""
+                        )
+                        if r_is_reversed:
+                            r_amt_src = f"{r_amt_src} · {r_rev_notice}"
                         detail_out = {
                             "doc_no": ret_row["doc_no"],
                             "business_date": ret_row["business_date"],
@@ -1011,6 +1053,15 @@ def create_app(
                             "amount_source": r_amt_src,
                             "amount_status": r_amt_status,
                             "return_status": r_st,
+                            "is_reversal": r_is_rev,
+                            "is_reversed": r_is_reversed,
+                            "reversed_by_doc_nos": rev_ret_docs,
+                            "reversal_notice": r_rev_notice,
+                            "direction_label": (
+                                "反向退货（红冲）"
+                                if r_is_rev
+                                else ("正向退货（原单已被冲销）" if r_is_reversed else "正向退货")
+                            ),
                             "line_count": r_cnt,
                             "lines": ret_lines_out,
                             "lines_truncated": r_cnt > len(ret_lines_out),
@@ -1141,10 +1192,23 @@ def create_app(
                         ]
                         linked_ret_dec = s.scalar(
                             text(
-                                "SELECT COALESCE(SUM(rl.trade_qty * rl.trade_unit_price_cents), 0)"
+                                "SELECT COALESCE(SUM(CASE WHEN COALESCE(r.is_reversal, FALSE)"
+                                " THEN -1 ELSE 1 END"
+                                " * rl.trade_qty * rl.trade_unit_price_cents), 0)"
                                 " FROM std_return_lines rl"
                                 " JOIN std_returns r ON r.return_id = rl.return_id"
                                 " WHERE r.return_status = 'confirmed'"
+                                "   AND (COALESCE(r.is_reversal, FALSE) = TRUE OR NOT EXISTS ("
+                                "       SELECT 1 FROM std_returns rrv0"
+                                "       WHERE rrv0.tenant_id = r.tenant_id"
+                                "         AND COALESCE(rrv0.is_reversal, FALSE) = TRUE"
+                                "         AND rrv0.return_status = 'confirmed'"
+                                "         AND rrv0.original_doc_id = r.return_id"
+                                "         AND NOT EXISTS ("
+                                "             SELECT 1 FROM std_return_lines rrl0"
+                                "             WHERE rrl0.return_id = rrv0.return_id"
+                                "         )"
+                                "   ))"
                                 "   AND (rl.source_order_id = :oid"
                                 "        OR rl.source_line_id IN ("
                                 "            SELECT l2.line_id FROM std_sales_order_lines l2"
@@ -1154,11 +1218,18 @@ def create_app(
                             {"oid": raw_row["order_id"]},
                         )
                         linked_ret_cents = round_cents_decimal(Decimal(str(linked_ret_dec or 0)))
+                        orphan_rev_return = linked_ret_cents < 0
                         net_amt_cents = (
                             amt_cents - linked_ret_cents
-                            if (amt_cents is not None and amt_status == "from_lines")
+                            if (
+                                amt_cents is not None
+                                and amt_status == "from_lines"
+                                and not orphan_rev_return
+                            )
                             else None
                         )
+                        if orphan_rev_return:
+                            net_status = "关联反向退货金额大于正向退货（待核，不向上虚增净销售）"
                         detail_out = {
                             "doc_no": raw_row["doc_no"],
                             "business_date": raw_row["business_date"],
@@ -1168,7 +1239,7 @@ def create_app(
                             "amount_label": amt_label,
                             "amount_source": amt_source,
                             "amount_status": amt_status,
-                            "returns_cents": linked_ret_cents if linked_ret_cents > 0 else 0,
+                            "returns_cents": linked_ret_cents if not orphan_rev_return else None,
                             "net_amount_cents": net_amt_cents,
                             "order_status": o_status,
                             "line_count": line_cnt,

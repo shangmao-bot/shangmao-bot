@@ -28,7 +28,10 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from shangmao.reconcile.cost_evidence import COSTED_SALES_LINES_SQL
+from shangmao.reconcile.cost_evidence import (
+    COSTED_SALES_LINES_SQL,
+    over_returned_source_lines_sql,
+)
 from shangmao.security.egress import (
     DataEgressGuard,
     EgressClass,
@@ -784,44 +787,43 @@ def _bucket_key_for_row(
     return f"{cat}::{region}"
 
 
-# 仅纳入 order_status='confirmed' 且剔除在同期间已被已确认红冲单抵消的原单（Opus P0-3 & P1-5）
-# 用 MATERIALIZED CTE + LEFT JOIN IS NULL 替代相关 NOT EXISTS，防 5 万行级退化为 O(N^2)
+_OVER_RET_WF_CTE = over_returned_source_lines_sql(pe_param=":d2", inclusive_end=True)
+
+# 仅纳入 order_status='confirmed' 的销售与红冲单，统一带符号逐行聚合：
+# 部分红冲按行净额留存剩余有效数量，全额红冲自然相抵归 0，绝不整单抹杀原单。
 _SALES_LINE_QUERY = text(
-    "WITH reversed_sales AS MATERIALIZED ("
-    "  SELECT DISTINCT rev.original_doc_id"
-    "  FROM std_sales_orders rev"
-    "  WHERE rev.tenant_id = :t"
-    "    AND rev.order_status = 'confirmed'"
-    "    AND rev.is_reversal = TRUE"
-    "    AND rev.original_doc_id IS NOT NULL"
-    "    AND rev.business_date BETWEEN :d1 AND :d2"
-    ")"
+    f"WITH over_ret_lines AS MATERIALIZED {_OVER_RET_WF_CTE} "
     "SELECT p.sku, p.base_category, p.channel_scope, p.attr_tags, o.route_name,"
     "       l.trade_qty, l.base_qty, l.trade_unit_price_cents,"
     "       COALESCE(l.is_free_gift, FALSE) AS is_free_gift,"
-    "       l.unit_cost_cents AS line_cost_cents"
+    "       CASE WHEN COALESCE(o.is_reversal, FALSE) THEN -1 ELSE 1 END AS line_sign,"
+    "       CASE WHEN l.line_id IN (SELECT source_line_id FROM over_ret_lines) THEN NULL"
+    "            WHEN NULLIF(l.cost_amount_cents, 0) IS NOT NULL AND l.base_qty > 0"
+    "            THEN l.cost_amount_cents::numeric / l.base_qty"
+    "            ELSE l.unit_cost_cents END AS line_cost_cents"
     " FROM std_sales_orders o"
     f" JOIN {COSTED_SALES_LINES_SQL} l ON l.order_id = o.order_id AND l.tenant_id = o.tenant_id"
     " LEFT JOIN std_products p ON p.product_id = l.product_id AND p.tenant_id = o.tenant_id"
-    " LEFT JOIN reversed_sales rs ON rs.original_doc_id = o.order_id"
     " WHERE o.tenant_id = :t"
     "   AND o.order_status = 'confirmed'"
-    "   AND COALESCE(o.is_reversal, FALSE) = FALSE"
     "   AND o.business_date BETWEEN :d1 AND :d2"
-    "   AND rs.original_doc_id IS NULL"
+    "   AND NOT (COALESCE(o.is_reversal, FALSE) = FALSE AND EXISTS ("
+    "     SELECT 1 FROM std_sales_orders rev0"
+    "     WHERE rev0.tenant_id = o.tenant_id"
+    "       AND rev0.is_reversal = TRUE"
+    "       AND rev0.order_status = 'confirmed'"
+    "       AND rev0.original_doc_id = o.order_id"
+    "       AND rev0.business_date BETWEEN :d1 AND :d2"
+    "       AND NOT EXISTS ("
+    "         SELECT 1 FROM std_sales_order_lines x"
+    "         WHERE x.order_id = rev0.order_id AND x.tenant_id = o.tenant_id"
+    "       )"
+    "   ))"
 )
 
-# 真实扣减独立退货表 std_returns + std_return_lines（剔除红冲退货及同期间被红冲退货，Opus P0-3）
+# 真实扣减独立退货表 std_returns + std_return_lines（红冲退货带负号净额回补，部分红冲同样净额）
 _RETURN_LINE_QUERY = text(
-    "WITH reversed_returns AS MATERIALIZED ("
-    "  SELECT DISTINCT rrev.original_doc_id"
-    "  FROM std_returns rrev"
-    "  WHERE rrev.tenant_id = :t"
-    "    AND rrev.is_reversal = TRUE"
-    "    AND rrev.return_status = 'confirmed'"
-    "    AND rrev.original_doc_id IS NOT NULL"
-    "    AND rrev.business_date BETWEEN :d1 AND :d2"
-    ")"
+    f"WITH over_ret_lines AS MATERIALIZED {_OVER_RET_WF_CTE} "
     "SELECT p.sku, p.base_category, p.channel_scope, p.attr_tags,"
     "       COALESCE("
     "         NULLIF(TRIM(so.route_name), ''),"
@@ -837,7 +839,11 @@ _RETURN_LINE_QUERY = text(
     "       ) AS route_name,"
     "       rl.trade_qty, rl.base_qty, rl.trade_unit_price_cents,"
     "       COALESCE(rl.is_free_gift, FALSE) AS is_free_gift,"
-    "       sol.unit_cost_cents AS line_cost_cents"
+    "       CASE WHEN COALESCE(r.is_reversal, FALSE) THEN -1 ELSE 1 END AS line_sign,"
+    "       CASE WHEN rl.source_line_id IN (SELECT source_line_id FROM over_ret_lines) THEN NULL"
+    "            WHEN NULLIF(sol.cost_amount_cents, 0) IS NOT NULL AND sol.base_qty > 0"
+    "            THEN sol.cost_amount_cents::numeric / sol.base_qty"
+    "            ELSE sol.unit_cost_cents END AS line_cost_cents"
     " FROM std_returns r"
     " JOIN std_return_lines rl ON rl.return_id = r.return_id AND rl.tenant_id = r.tenant_id"
     " LEFT JOIN std_sales_orders so ON so.order_id = rl.source_order_id"
@@ -845,12 +851,21 @@ _RETURN_LINE_QUERY = text(
     f" LEFT JOIN {COSTED_SALES_LINES_SQL} sol ON sol.line_id = rl.source_line_id"
     "   AND sol.tenant_id = r.tenant_id"
     " LEFT JOIN std_products p ON p.product_id = rl.product_id AND p.tenant_id = r.tenant_id"
-    " LEFT JOIN reversed_returns rr ON rr.original_doc_id = r.return_id"
     " WHERE r.tenant_id = :t"
-    "   AND COALESCE(r.is_reversal, FALSE) = FALSE"
     "   AND r.return_status = 'confirmed'"
     "   AND r.business_date BETWEEN :d1 AND :d2"
-    "   AND rr.original_doc_id IS NULL"
+    "   AND NOT (COALESCE(r.is_reversal, FALSE) = FALSE AND EXISTS ("
+    "     SELECT 1 FROM std_returns rrev0"
+    "     WHERE rrev0.tenant_id = r.tenant_id"
+    "       AND rrev0.is_reversal = TRUE"
+    "       AND rrev0.return_status = 'confirmed'"
+    "       AND rrev0.original_doc_id = r.return_id"
+    "       AND rrev0.business_date BETWEEN :d1 AND :d2"
+    "       AND NOT EXISTS ("
+    "         SELECT 1 FROM std_return_lines rx"
+    "         WHERE rx.return_id = rrev0.return_id AND rx.tenant_id = r.tenant_id"
+    "       )"
+    "   ))"
 )
 
 # LEFT JOIN 同时覆盖销售单红冲 + 退货单红冲（跨期与未关联原单均锁定，Opus P0-3 & P0-A）
@@ -892,13 +907,17 @@ _REVERSAL_AUDIT_QUERY = text(
     "  COUNT(DISTINCT doc_key) FILTER ("
     "    WHERE orig_found IS NOT NULL AND ("
     "      (orig_date BETWEEN :b1 AND :b2 AND NOT (rev_date BETWEEN :b1 AND :b2))"
+    "      OR (rev_date BETWEEN :b1 AND :b2 AND NOT (orig_date BETWEEN :b1 AND :b2))"
     "      OR (orig_date BETWEEN :c1 AND :c2 AND NOT (rev_date BETWEEN :c1 AND :c2))"
+    "      OR (rev_date BETWEEN :c1 AND :c2 AND NOT (orig_date BETWEEN :c1 AND :c2))"
     "    )"
     "  ) AS cross_cnt,"
     "  COALESCE(ROUND(SUM(line_abs_cents) FILTER ("
     "    WHERE orig_found IS NOT NULL AND ("
     "      (orig_date BETWEEN :b1 AND :b2 AND NOT (rev_date BETWEEN :b1 AND :b2))"
+    "      OR (rev_date BETWEEN :b1 AND :b2 AND NOT (orig_date BETWEEN :b1 AND :b2))"
     "      OR (orig_date BETWEEN :c1 AND :c2 AND NOT (rev_date BETWEEN :c1 AND :c2))"
+    "      OR (rev_date BETWEEN :c1 AND :c2 AND NOT (orig_date BETWEEN :c1 AND :c2))"
     "    )"
     "  )), 0)::BIGINT AS cross_cents,"
     "  COUNT(DISTINCT doc_key) FILTER ("
@@ -1135,6 +1154,8 @@ def _load_period_buckets(
         nonlocal neg_price_cnt, neg_qty_cnt, neg_both_cnt, neg_cost_cnt
         nonlocal null_qty_or_price_cnt, excluded_sales
         for r in rows:
+            doc_sign = int(r["line_sign"])
+            row_sign = sign * Decimal(doc_sign)
             ev = evaluate_line_revenue_and_cost(
                 trade_qty=r["trade_qty"],
                 base_qty=r["base_qty"],
@@ -1157,6 +1178,8 @@ def _load_period_buckets(
                     neg_cost_cnt += 1
                 continue
             if ev.status == "missing_cost":
+                # 任意缺成本行（含正常销售、正常退货、或自身缺成本的红冲行）均单调累加缺成本计数，
+                # 严禁红冲行用 -1 跨单抵消另一笔缺成本单据或被 max(0, -1) 吞零！
                 missing_cnt += 1
                 if ev.is_zero_cost_placeholder:
                     zero_cnt += 1
@@ -1174,8 +1197,8 @@ def _load_period_buckets(
                 attr_tags=r["attr_tags"],
                 route_name=r["route_name"],
             )
-            bucket_sales[bkey] = bucket_sales.get(bkey, Decimal("0")) + sign * ev.line_sales
-            bucket_gm[bkey] = bucket_gm.get(bkey, Decimal("0")) + sign * (
+            bucket_sales[bkey] = bucket_sales.get(bkey, Decimal("0")) + row_sign * ev.line_sales
+            bucket_gm[bkey] = bucket_gm.get(bkey, Decimal("0")) + row_sign * (
                 ev.line_sales - ev.line_cost
             )
 
@@ -1190,12 +1213,12 @@ def _load_period_buckets(
         )
         for k in sorted(bucket_sales)
     ]
-    excl_cents = int(excluded_sales.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    excl_cents = max(0, int(excluded_sales.quantize(Decimal("1"), rounding=ROUND_HALF_UP)))
     return _PeriodLoadResult(
         buckets=buckets,
-        missing_cnt=missing_cnt,
-        zero_cnt=zero_cnt,
-        zero_price_missing_cnt=zero_price_missing_cnt,
+        missing_cnt=max(0, missing_cnt),
+        zero_cnt=max(0, zero_cnt),
+        zero_price_missing_cnt=max(0, zero_price_missing_cnt),
         excluded_sales_cents=excl_cents,
         invalid_line_count=invalid_cnt,
         missing_skus=missing_skus,
@@ -1258,7 +1281,8 @@ def compute_gross_margin_waterfall_db(
     )
     total_invalid = base_res.invalid_line_count + curr_res.invalid_line_count
     extra_disclosures: list[str] = [
-        "口径声明：仅纳入 confirmed 订单，同期间红冲双向抵消并已净额扣减 std_returns 退货明细",
+        "口径声明：仅纳入 confirmed 订单，同期间红冲带符号净额抵减（部分红冲保留剩余有效数量）"
+        "并已净额扣减 std_returns 退货明细",
     ]
     if total_invalid > 0:
         neg_p = base_res.neg_price_cnt + curr_res.neg_price_cnt

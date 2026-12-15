@@ -37,7 +37,9 @@ COCKPIT_HTML_CACHE_HEADERS: dict[str, str] = {
 }
 
 _ASSET_ATTR_RE = re.compile(
-    r'(?P<attr>\b(?:src|href)\s*=\s*")(?P<path>/static/cockpit/[^"?#]+\.(?:js|css))(?P<q>\?[^"]*)?"',
+    r'(?P<attr>\b(?:src|href)\s*=\s*")'
+    r'(?P<path>/static/(?:cockpit|v2|radar|auth)/[^"?#]+\.(?:js|css))'
+    r'(?P<q>\?[^"]*)?"',
     flags=re.IGNORECASE,
 )
 _HEAD_CLOSE_RE = re.compile(r"</head>", flags=re.IGNORECASE)
@@ -48,7 +50,7 @@ _BUILD_META_RE = re.compile(
 
 
 def compute_cockpit_assets_manifest(static_dir: Path | None = None) -> dict[str, Any]:
-    """按排序后的全部驾驶舱 JS/CSS 文件内容确定性计算唯一构建哈希与文件清单。"""
+    """按排序后的驾驶舱/V2/雷达静态 JS/CSS 文件内容确定性计算唯一构建哈希与文件清单。"""
     base = static_dir or STATIC_COCKPIT_DIR
     files: dict[str, str] = {}
     master = hashlib.sha256()
@@ -60,6 +62,20 @@ def compute_cockpit_assets_manifest(static_dir: Path | None = None) -> dict[str,
         digest = hashlib.sha256(p.read_bytes()).hexdigest()[:16]
         files[rel] = digest
         master.update(f"{rel}:{digest}\n".encode())
+    # 默认清单同步纳入同级 v2/ 与 radar/ 静态脚本，保证任一页面改动都触发全局 build_hash 刷新
+    if static_dir is None or base.resolve() == STATIC_COCKPIT_DIR.resolve():
+        static_root = base.parent
+        for extra_sub in ("v2", "radar"):
+            sub_dir = static_root / extra_sub
+            if not sub_dir.is_dir():
+                continue
+            for p in sorted(sub_dir.rglob("*")):
+                if not p.is_file() or p.suffix.lower() not in {".js", ".css"}:
+                    continue
+                rel = f"../{extra_sub}/{p.relative_to(sub_dir).as_posix()}"
+                digest = hashlib.sha256(p.read_bytes()).hexdigest()[:16]
+                files[rel] = digest
+                master.update(f"{rel}:{digest}\n".encode())
     return {
         "schema_version": "1",
         "version": __version__,
@@ -71,7 +87,7 @@ def compute_cockpit_assets_manifest(static_dir: Path | None = None) -> dict[str,
 def write_cockpit_assets_manifest(static_dir: Path | None = None) -> dict[str, Any]:
     """生成并原子落盘唯一构建清单文件，供打包与静态门禁使用。"""
     base = static_dir or STATIC_COCKPIT_DIR
-    manifest = compute_cockpit_assets_manifest(base)
+    manifest = compute_cockpit_assets_manifest(static_dir)
     target = base / MANIFEST_FILENAME
     target.write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",

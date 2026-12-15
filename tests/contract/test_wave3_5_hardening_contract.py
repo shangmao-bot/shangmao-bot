@@ -788,9 +788,10 @@ def test_plan_a_launch_blockers_rls_timeout_preview_and_v14_bridge(
 
     repo_root = Path(__file__).resolve().parents[2]
 
-    # 1) 5 个 SETOF 辅助函数 + 11 条策略 + 全部 7 个 SECURITY DEFINER 函数属主 BYPASSRLS 校验
+    # 1) 6 个 SETOF 函数 + 12 条策略（含 0039 std_customers）+ 8 个 SECURITY DEFINER 属主校验
     expected_fns = (
         "fn_sales_visible_customer_ids",
+        "fn_sales_visible_customer_dim_ids",
         "fn_sales_visible_order_ids",
         "fn_sales_visible_return_ids",
         "fn_sales_visible_delivery_ids",
@@ -826,7 +827,7 @@ def test_plan_a_launch_blockers_rls_timeout_preview_and_v14_bridge(
             )
             or 0
         )
-        assert pol_cnt == 11, f"期望 11 条 SETOF 策略，实际 {pol_cnt}"
+        assert pol_cnt == 12, f"期望 12 条 SETOF 策略（含 0039 std_customers），实际 {pol_cnt}"
 
         owner_rows = s.execute(
             text(
@@ -1156,8 +1157,8 @@ def test_real_alembic_0026_legacy_self_heal_and_main_0027_upgrade_path(
                     )
                     or 0
                 )
-                assert fn_cnt == 5
-                assert pol_cnt == 11
+                assert fn_cnt == 6
+                assert pol_cnt == 12
         finally:
             tmp_eng.dispose()
     finally:

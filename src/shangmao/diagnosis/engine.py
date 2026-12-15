@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping, Sequence
 from datetime import date
 from decimal import Decimal
@@ -259,6 +260,24 @@ def _optional_llm_narrative(
     return candidate.strip(), None, "provider_agnostic_openai_compatible"
 
 
+_RETAIL_SHELF_PRICE_ALLOW_RE = re.compile(
+    r"(?:终端售价|同商圈对照价|对照价|零售价|标价|价签价|指导价)"
+    r"\s*[:：]?\s*[¥￥]?\d[\d,]*(?:\.\d+)?\s*(?:元|块)",
+)
+
+_ROLE_SENSITIVE_FIN_TEXT_RE = re.compile(
+    r"(?:应收余额|应收|授信上限|授信额度|授信|回款金额|回款|销售金额|本期销售|基期销售|"
+    r"收款合计|净销|毛利|利润|进价|采购价|成本价|成本|欠款|货款|返利|垫付|费销|货值)"
+    r"\s*[:：]?\s*(?:为|达|约|仅|共|有|已达)?\s*"
+    r"[¥￥]?\d[\d,]*(?:\.\d+)?\s*(?:亿元|万元|千元|亿|万|千|元|块钱|RMB|CNY)?"
+    r"|\d[\d,]*(?:\.\d+)?\s*(?:万元|千元|亿元|元|块钱|RMB|CNY)"
+    r"|(?:毛利率|净利率|回款率|费销比|返利率|欠款占比|应收占比|毛利占比)"
+    r"\s*[:：]?\s*(?:为|达|约|仅|约占)?\s*"
+    r"(?:\d+(?:\.\d+)?\s*[%％]|百分之[零〇一二两三四五六七八九十百千万亿]+)",
+    re.IGNORECASE,
+)
+
+
 def _scrub_for_role(payload: dict[str, Any], role: str) -> dict[str, Any]:
     fragments = ROLE_FORBIDDEN_KEY_FRAGMENTS.get(role, SENSITIVE_SALES_KEY_FRAGMENTS)
     if not fragments:
@@ -279,6 +298,27 @@ def _scrub_for_role(payload: dict[str, Any], role: str) -> dict[str, Any]:
     hits = contains_sensitive_keys(cleaned, role)
     if hits:
         raise PermissionError(f"安全守门拦截：诊断返回含岗位 {role} 禁用敏感字段 {hits}")
+    if role not in {"boss", "finance", "admin"}:
+        leaked_paths: list[str] = []
+
+        def _scan_text(node: Any, path: str) -> None:
+            if isinstance(node, dict):
+                for k, v in node.items():
+                    _scan_text(v, f"{path}.{k}" if path else str(k))
+            elif isinstance(node, list):
+                for i, v in enumerate(node):
+                    _scan_text(v, f"{path}[{i}]")
+            elif isinstance(node, str) and _ROLE_SENSITIVE_FIN_TEXT_RE.search(
+                _RETAIL_SHELF_PRICE_ALLOW_RE.sub("", node)
+            ):
+                leaked_paths.append(path or "<root>")
+
+        _scan_text(cleaned, "")
+        if leaked_paths:
+            raise PermissionError(
+                f"安全守门拦截：诊断返回文本含岗位 {role} 禁用敏感金额/应收授信表述 "
+                f"{sorted(set(leaked_paths))[:5]}"
+            )
     return cleaned
 
 

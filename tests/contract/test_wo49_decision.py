@@ -240,7 +240,20 @@ def test_payment_action_requires_original_reconciled_payment(seed, as_role):
             s.begin_nested(),
         ):
             s.execute(_DIRECT_CLOSE, {"t": t, "aid": act.action_id, "proof": json.dumps(proof)})
-        for dtype, doc in (("sales_order", "SO"), ("payment", "OTHER"), ("payment", "PAY")):
+        with pytest.raises(ValueError, match="不接受单据类型"):
+            verify_and_close_action(
+                s,
+                t,
+                action_id=act.action_id,
+                closed_by="fin",
+                as_of_date=day,
+                evidence={
+                    "erp_doc_nos": ["SO"],
+                    "doc_type": "sales_order",
+                    "verified_at": day.isoformat(),
+                },
+            )
+        for dtype, doc in (("payment", "OTHER"), ("payment", "PAY")):
             with pytest.raises(ValueError, match="核销"):
                 verify_and_close_action(
                     s,
@@ -293,6 +306,15 @@ def test_net_sales_requires_real_improvement_with_price_tagged_gifts(seed, as_ro
                 db, t, batch, customer, str(age), (day - timedelta(days=age)).isoformat()
             )
             _seed_order_line(db, t, order, pid, qty, 1000, 600, is_gift=gift)
+        db.execute(
+            text(
+                "INSERT INTO sync_batch_coverage"
+                " (tenant_id, batch_id, domain, business_date, status) "
+                "SELECT :t, :b, 'returns', d::date, 'complete' "
+                "FROM generate_series(:d1, :d2, INTERVAL '1 day') AS d"
+            ),
+            {"t": t, "b": batch, "d1": day - timedelta(days=14), "d2": day},
+        )
         db.commit()
     with as_role(t, "fin", "finance") as s:
         sig = upsert_signal_event(
@@ -317,6 +339,12 @@ def test_net_sales_requires_real_improvement_with_price_tagged_gifts(seed, as_ro
             as_of_date=day,
             unlocked_capability_bits={"net_sales_ready"},
         )
+        s.commit()
+    seed.backdate_action(
+        act.action_id,
+        f"{(day - timedelta(days=6)).isoformat()}T00:00:00+08:00",
+    )
+    with as_role(t, "fin", "finance") as s:
         args = {
             "action_id": act.action_id,
             "closed_by": "fin",
@@ -407,6 +435,15 @@ def test_target_audit_missing_cost_and_unattributed_return(seed, as_role):
         _seed_order_line(db, t, oid, pid, 90, 1000, None)
         oid2 = _seed_order(db, t, batch, customer, "SO2", "2026-11-19")
         _seed_order_line(db, t, oid2, pid, 10, 1000, 600)
+        db.execute(
+            text(
+                "INSERT INTO sync_batch_coverage"
+                " (tenant_id, batch_id, domain, business_date, status)"
+                " SELECT :t, :b, 'returns', d::date, 'complete'"
+                " FROM generate_series(DATE '2026-11-01', DATE '2026-11-21', INTERVAL '1 day') AS d"
+            ),
+            {"t": t, "b": batch},
+        )
         db.commit()
     viewer = ViewerContext(t, "fin", "finance", False)
     period = classify_target_period(
@@ -674,6 +711,15 @@ def test_unknown_sellable_and_reversed_new_distribution(seed, as_role):
                 " VALUES (:t,'2026-11-20',:w,:p,4000,3800,NULL,'2027-08-20')"
             ),
             {"t": t, "w": wh, "p": p},
+        )
+        db.execute(
+            text(
+                "INSERT INTO sync_batch_coverage"
+                " (tenant_id, batch_id, domain, business_date, status)"
+                " SELECT :t, :b, 'returns', d::date, 'complete'"
+                " FROM generate_series(DATE '2026-11-01', DATE '2026-11-21', INTERVAL '1 day') AS d"
+            ),
+            {"t": t, "b": b},
         )
         db.commit()
     with as_role(t, "fin", "finance") as s:

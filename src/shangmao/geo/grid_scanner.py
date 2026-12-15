@@ -108,6 +108,19 @@ def distance_m_to_band(distance_m: float | None) -> DistanceBand:
     return "gt_3000m"
 
 
+def estimate_polygon_scan_max_calls(
+    *,
+    max_depth: int = _QUADTREE_MAX_DEPTH,
+    max_pages_per_leaf: int = 8,
+) -> int:
+    """按自适应四叉树最大深度与单叶最多翻页数给出多边形扫描最坏调用上界。"""
+    depth = max(0, int(max_depth))
+    pages = max(1, int(max_pages_per_leaf))
+    internal_nodes = sum(4**d for d in range(depth))
+    leaf_calls = (4**depth) * pages
+    return internal_nodes + leaf_calls
+
+
 @dataclass(frozen=True)
 class DryRunScanEstimate:
     input_store_count: int
@@ -117,27 +130,36 @@ class DryRunScanEstimate:
     savings_ratio: float
     fits_monthly_cap: bool
     monthly_cap: int
+    used_this_month: int = 0
+    remaining_monthly_cap: int = 1500
 
 
 def estimate_grid_scan_cost(
     store_points: list[GeoPoint],
     *,
     monthly_cap: int = 1500,
+    polygon_scan_calls: int = 0,
+    used_this_month: int = 0,
 ) -> DryRunScanEstimate:
-    """--dry-run 预估 500m 网格共享后的高德调用次数与省流比例（零出网、零写库）。"""
+    """--dry-run 预估 500m 网格共享 + 多边形扫描后的高德调用次数与月度剩余额度（零出网）。"""
     calls_per_grid = len(FACILITY_TYPECODE_GROUPS) + 1  # 8 设施组 + 1 竞品圈
     unique_grids = {coord_to_grid_key(pt.lng, pt.lat) for pt in store_points}
-    raw_calls = len(store_points) * calls_per_grid
-    est_calls = len(unique_grids) * calls_per_grid
+    poly_calls = max(0, int(polygon_scan_calls))
+    used_cnt = max(0, int(used_this_month))
+    raw_calls = len(store_points) * calls_per_grid + poly_calls
+    est_calls = len(unique_grids) * calls_per_grid + poly_calls
     savings = round(1.0 - (est_calls / raw_calls), 4) if raw_calls > 0 else 0.0
+    remaining = max(0, monthly_cap - used_cnt)
     return DryRunScanEstimate(
         input_store_count=len(store_points),
         unique_grid_count=len(unique_grids),
         calls_without_sharing=raw_calls,
         estimated_calls=est_calls,
         savings_ratio=savings,
-        fits_monthly_cap=(est_calls <= monthly_cap),
+        fits_monthly_cap=(used_cnt + est_calls <= monthly_cap),
         monthly_cap=monthly_cap,
+        used_this_month=used_cnt,
+        remaining_monthly_cap=remaining,
     )
 
 

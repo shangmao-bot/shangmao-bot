@@ -14,6 +14,7 @@ from typing import Any
 
 from openpyxl.utils.exceptions import InvalidFileException
 from sqlalchemy import text
+from sqlalchemy.exc import DataError, IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from shangmao.connectors.adapters import (
@@ -383,6 +384,18 @@ def refresh_batch_reconciliation_receipt(
     return receipt
 
 
+def _safe_db_error_summary(exc: SQLAlchemyError) -> str:
+    """提取不含敏感取值的数据库错误摘要（仅异常类型与约束名）。"""
+    orig = getattr(exc, "orig", None)
+    diag = getattr(orig, "diag", None)
+    parts = [type(exc).__name__]
+    if diag is not None and getattr(diag, "constraint_name", None):
+        parts.append(str(diag.constraint_name)[:120])
+    elif orig is not None:
+        parts.append(type(orig).__name__)
+    return " / ".join(parts)
+
+
 def _finalize_import(
     report: ContractReport,
     pkg: StandardPackage | None,
@@ -415,6 +428,18 @@ def _finalize_import(
             )
     except (ImportRejected, PackageContractError) as exc:
         report.blocking_errors.append(f"标准包导入阻断: {exc}")
+        report.contract_status = "blocked"
+        report.allowed_downstream_scope = []
+        return ConnectorRunResult(
+            report=report,
+            package=pkg,
+            import_summary=None,
+            skipped_subtotals=skipped_subtotals,
+        )
+    except (DataError, IntegrityError) as exc:
+        report.blocking_errors.append(
+            f"标准包入库数据库校验失败，已整批拒收: {_safe_db_error_summary(exc)}"
+        )
         report.contract_status = "blocked"
         report.allowed_downstream_scope = []
         return ConnectorRunResult(

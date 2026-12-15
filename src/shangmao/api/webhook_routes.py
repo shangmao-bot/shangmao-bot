@@ -41,6 +41,7 @@ from shangmao.im.webhooks import (
     list_webhook_subscriptions,
     update_webhook_subscription,
 )
+from shangmao.security.egress import is_zero_egress_locked
 
 LocalCredentials = Annotated[HTTPBasicCredentials | None, Depends(HTTPBasic(auto_error=False))]
 _NO_STORE_HEADERS = {"Cache-Control": "no-store, private", "Pragma": "no-cache"}
@@ -267,7 +268,12 @@ def build_webhook_router(
                 cockpit_base_url=sub.cockpit_base_url or fallback_base,
             )
 
-        client = http_client_factory() if http_client_factory is not None else None
+        locked, _ = is_zero_egress_locked(viewer.tenant_id, config_dir)
+        client = (
+            http_client_factory()
+            if (http_client_factory is not None and not locked)
+            else None
+        )
         try:
             with rls_session(
                 viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
@@ -279,6 +285,7 @@ def build_webhook_router(
                     triggered_by=f"manual_test:{actor}",
                     http_client=client,
                     backoff_seconds=0.0 if client is not None else 0.5,
+                    config_dir=config_dir,
                 )
         finally:
             if client is not None and hasattr(client, "close"):

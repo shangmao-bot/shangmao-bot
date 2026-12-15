@@ -658,11 +658,9 @@
   }
 
   function isDemoContext() {
-    return Boolean(
-      global.__SMB_OFFLINE_STANDALONE__ ||
-        (API && API.isDemoQuery) ||
-        (state.boot && state.boot.user_id && String(state.boot.user_id).includes("demo")),
-    );
+    if (global.__SMB_OFFLINE_STANDALONE__) return true;
+    if (state.boot && typeof state.boot.is_demo === "boolean") return state.boot.is_demo;
+    return Boolean(API && API.isDemoQuery);
   }
 
   function getActiveRoleCfg() {
@@ -1489,6 +1487,11 @@
     return !isDemoContext() || state.demoRole === "boss" || state.demoRole === "finance";
   }
 
+  function canSeeProcurementCost() {
+    if (!isDemoContext()) return true;
+    return state.demoRole === "boss" || state.demoRole === "finance" || state.demoRole === "scm";
+  }
+
   function canSeeFinanceUi() {
     if (!canSeeDemoFinance()) return false;
     if (isDemoContext()) return true;
@@ -1615,15 +1618,15 @@
     const kpiCards = [
       moneyKpiBox("期间净销售额", k.net_sales_cents, retTitle, k.net_sales_cents == null ? "warn" : "", k.net_sales_cents == null ? "o" : "b", {
         badgeText: k.return_rate_pct != null ? `退货率 ${Number(k.return_rate_pct).toFixed(1)}%` : "净销售",
-        badgeCls: (k.return_rate_pct || 0) > 5 ? "p-r" : "p-b",
+        badgeCls: k.return_rate_pct == null ? "p-n" : (Number(k.return_rate_pct) > 5 ? "p-r" : "p-b"),
       }),
       moneyKpiBox("退前毛销售", k.gross_sales_cents, k.pending_confirmation_order_count ? `另有待审 ${k.pending_confirmation_order_count} 单 (${k.pending_confirmation_amount_cents == null ? "金额待核" : fmtMoneyText(k.pending_confirmation_amount_cents)})` : (k.gross_sales_cents == null ? "待核（无已确认销售明细行）" : "已财务确认订单行汇总"), k.gross_sales_cents == null ? "warn" : "", "b", {
         badgeText: `${k.valid_order_count || 0} 单`,
         badgeCls: "p-b",
       }),
-      moneyKpiBox("销退金额", k.returns_cents, k.return_rate_pct != null ? `占退前毛销售 ${fmtPct(k.return_rate_pct)}` : (k.return_coverage_note || "售后资料待核"), (k.return_rate_pct || 0) > 5 ? "warn" : "", (k.return_rate_pct || 0) > 5 ? "r" : "g", {
-        badgeText: k.return_rate_pct != null ? ((k.return_rate_pct || 0) > 5 ? "退货偏高" : "退货受控") : "待核",
-        badgeCls: (k.return_rate_pct || 0) > 5 ? "p-r" : "p-g",
+      moneyKpiBox("销退金额", k.returns_cents, k.return_rate_pct != null ? `占退前毛销售 ${fmtPct(k.return_rate_pct)}` : (k.return_coverage_note || "售后资料待核"), k.return_rate_pct == null ? "warn" : (Number(k.return_rate_pct) > 5 ? "warn" : ""), k.return_rate_pct == null ? "o" : (Number(k.return_rate_pct) > 5 ? "r" : "g"), {
+        badgeText: k.return_rate_pct != null ? (Number(k.return_rate_pct) > 5 ? "退货偏高" : "退货受控") : "待核",
+        badgeCls: k.return_rate_pct == null ? "p-o" : (Number(k.return_rate_pct) > 5 ? "p-r" : "p-g"),
       }),
       kpiBox("活跃终端 / 订单", `${k.active_store_count || 0}`, `有效订单 ${k.valid_order_count || 0} 单 · 动销 ${k.active_sku_count || 0} 品`, "", "b", {
         rawValHtml: `${esc(k.active_store_count || 0)}<span class="unit">家</span>`,
@@ -2507,25 +2510,59 @@
     bindAlertRadarActions(slot, shown, () => loadOverviewAlertRadar(overviewData));
   }
 
+  let overviewAlertSeq = 0;
+
   async function loadOverviewAlertRadar(overviewData) {
     const slot = $("ov-alert-radar-slot");
     if (!slot) return;
+    const mySeq = ++overviewAlertSeq;
     try {
+      let alertErr = null;
       const [alertRes, v2Res] = await Promise.all([
-        API.get("/api/workbench/alerts", demoRoleParams(state.filters)).catch(() => null),
+        API.get("/api/workbench/alerts", demoRoleParams(state.filters)).catch((e) => {
+          alertErr = e;
+          return null;
+        }),
         API.get("/api/v2/today-actions", demoRoleParams({})).catch(() => null),
       ]);
-      if (state.activeTab !== "overview") return;
+      if (mySeq !== overviewAlertSeq || state.activeTab !== "overview") return;
       if (alertRes) {
         state.alertRadarData = alertRes;
+        state.alertLastLoadedAt = new Date().toLocaleTimeString("zh-CN", {
+          hour: "2-digit",
+          minute: "2-digit",
+        });
         updateAlertRadarNavBadge((alertRes.summary && alertRes.summary.active_count) || 0);
         paintOverviewAlertSlot(alertRes, overviewData);
       } else {
-        slot.innerHTML = '<div class="battle-hd"><div class="battle-title">预警中心</div></div><div class="sub">当前模式暂未启用预警接口</div>';
+        const st = alertErr && alertErr.status ? Number(alertErr.status) : 0;
+        if (st === 404 || st === 501) {
+          slot.innerHTML =
+            '<div class="battle-hd"><div class="battle-title">预警中心</div></div>' +
+            '<div class="sub">当前模式暂未启用预警接口</div>';
+        } else if (st === 401 || st === 403) {
+          slot.innerHTML =
+            '<div class="battle-hd"><div class="battle-title">预警中心</div></div>' +
+            '<div class="sub">当前岗位或会话无权访问预警接口</div>';
+        } else {
+          const lastNote = state.alertLastLoadedAt
+            ? `（上次成功于 ${esc(state.alertLastLoadedAt)}）`
+            : "";
+          const errDetail = alertErr && alertErr.message ? `：${esc(alertErr.message)}` : "";
+          slot.innerHTML =
+            '<div class="battle-hd"><div class="battle-title">预警中心</div>' +
+            '<button type="button" class="tb-btn" id="btn-ov-alert-retry">重试</button></div>' +
+            `<div class="sub">预警接口暂时不可用（HTTP ${st || "网络异常"}）${errDetail}${lastNote}</div>`;
+          const retryBtn = $("btn-ov-alert-retry");
+          if (retryBtn) {
+            retryBtn.addEventListener("click", () => loadOverviewAlertRadar(overviewData));
+          }
+        }
       }
       state.v2TodayActions = v2Res;
       renderOverviewActionBoard(alertRes, v2Res);
     } catch (_err) {
+      if (mySeq !== overviewAlertSeq || state.activeTab !== "overview") return;
       if (slot) slot.innerHTML = "";
     }
   }
@@ -2623,8 +2660,9 @@
     const d = env.data;
     const lk = d.latest_week_kpi || {};
     const weeks = d.weeks || [];
-    const hasGp = weeks.some((w) => w.gross_profit_one_cents != null);
-    const missingCostHint = !hasGp && weeks.some((w) => w.gross_profit_one_cents !== undefined) ? " · 未接进价" : "";
+    const canSeeCost = canSeeDemoFinance();
+    const hasGp = canSeeCost && weeks.some((w) => w.gross_profit_one_cents != null);
+    const missingCostHint = canSeeCost && !hasGp && weeks.some((w) => w.gross_profit_one_cents !== undefined) ? " · 未接进价" : "";
 
     const wTable = `<div class="tw"><table class="sticky-col"><thead><tr><th>自然周</th><th>起止日期</th><th>天数</th><th>毛销售</th><th>销退</th><th>净销售额</th><th>日均净销</th><th>退货率</th><th>订单数</th><th>有单门店</th>${hasGp ? "<th>毛利一</th><th>毛利率</th>" : ""}</tr></thead><tbody>${weeks.map((w) => `<tr><td><b>${esc(w.week_label)}</b>${w.is_partial_week ? ' <span class="pill p-o">残周</span>' : ""}</td><td>${esc(w.week_start)}~${esc(w.week_end)}</td><td>${w.days_in_week}</td><td>${fmtYuanOrPending(w.gross_sales_cents)}</td><td>${fmtYuanOrPending(w.returns_cents)}</td><td><b>${fmtYuanOrPending(w.net_sales_cents)}</b></td><td>${fmtYuanOrPending(w.daily_avg_net_sales_cents)}</td><td>${fmtPct(w.return_rate_pct)}</td><td>${w.order_count}</td><td>${w.store_count}</td>${hasGp ? `<td>${w.gross_profit_one_cents != null ? C.fmtYuan(w.gross_profit_one_cents) : "—"}</td><td>${w.gross_margin_one_pct != null ? fmtPct(w.gross_margin_one_pct) : "—"}</td>` : ""}</tr>`).join("")}</tbody></table></div>`;
 
@@ -2896,8 +2934,9 @@
     const d = env.data;
     const k = d.kpi || {};
     const items = d.sku_items || [];
-    const hasGp = items.some((x) => x.gross_profit_one_cents != null);
-    const skuMissingCostHint = !hasGp && items.some((x) => x.gross_profit_one_cents !== undefined) ? "未接进价（暂不显示毛利）" : "";
+    const canSeeCost = canSeeDemoFinance();
+    const hasGp = canSeeCost && items.some((x) => x.gross_profit_one_cents != null);
+    const skuMissingCostHint = canSeeCost && !hasGp && items.some((x) => x.gross_profit_one_cents !== undefined) ? "未接进价（暂不显示毛利）" : "";
     const zeroCount = items.filter((x) => x.net_sales_cents != null && Number(x.net_sales_cents) === 0).length;
     const hasPos = items.some((x) => x.net_sales_cents != null && Number(x.net_sales_cents) > 0);
     const skuRows = buildProductSkuRowsHtml(items, hasGp, state.showZeroSkus, state.prodAbcFilter, state.prodCatFilter);
@@ -2928,7 +2967,7 @@
       ? `横轴为连续「期间净销售额」，纵轴为「终端铺货率(%)」。散点展示头部 <b>${pqDisp}</b> 个核心贡献品（合计 ${C.fmtWan(pq.display_net_cents)}）；其余 <b>${pqOmit}</b> 个长尾品（合计 ${C.fmtWan(pq.omitted_net_cents)}）未逐点堆叠；中位线仍按全部 <b>${pqPop}</b> 个动销品计算。`
       : `横轴为连续「期间净销售额」，纵轴为「终端铺货率(%)」，气泡大小代表有单门店数；中位线按全部 <b>${pqPop}</b> 个动销品计算，支持切换「聚焦主体 / 排名分位」。`;
     const catSummary = Array.isArray(d.category_summary) ? d.category_summary : [];
-    const catHasGp = catSummary.some((c) => c.gross_profit_one_cents != null);
+    const catHasGp = canSeeCost && catSummary.some((c) => c.gross_profit_one_cents != null);
     const catRows = catSummary
       .map(
         (c) =>
@@ -2972,7 +3011,7 @@
         ${kpiBox("动销商品数", `${k.active_sku_count}`, k.pending_abc_count ? `分级待核 ${k.pending_abc_count} 品` : `主力A ${k.a_count} · 腰部B ${k.b_count} · 长尾C ${k.c_count}`, "", "b", { rawValHtml: `${esc(k.active_sku_count)}<span class="unit">品</span>`, badgeText: `A类 ${k.a_count} 品`, badgeCls: "p-g" })}
         ${kpiBox("前 3 热销品占比", k.top3_concentration_pct != null ? fmtPct(k.top3_concentration_pct) : "待核", k.top3_concentration_pct != null ? "头部商品集中度" : "缺售后或无单品归属", "", "b", { badgeText: "集中度", badgeCls: "p-b" })}
         ${kpiBox("整体终端铺货率", fmtPct(k.overall_distribution_pct), `未铺货机会门店 ${k.opportunity_store_count} 家`, "", "g", { badgeText: `机会店 ${k.opportunity_store_count}`, badgeCls: "p-o" })}
-        ${k.missing_cost_sku_count !== undefined ? kpiBox("缺进价成本商品", `${k.missing_cost_sku_count} 个`, "缺成本处绝不按 0 估算", "", k.missing_cost_sku_count > 0 ? "y" : "g", { badgeText: k.missing_cost_sku_count > 0 ? "待补进价" : "成本齐全", badgeCls: k.missing_cost_sku_count > 0 ? "p-y" : "p-g" }) : kpiBox("权限范围", "不含进价成本", "当前岗位不展示进价与毛利", "", "n")}
+        ${canSeeCost && k.missing_cost_sku_count !== undefined ? kpiBox("缺进价成本商品", `${k.missing_cost_sku_count} 个`, "缺成本处绝不按 0 估算", "", k.missing_cost_sku_count > 0 ? "y" : "g", { badgeText: k.missing_cost_sku_count > 0 ? "待补进价" : "成本齐全", badgeCls: k.missing_cost_sku_count > 0 ? "p-y" : "p-g" }) : kpiBox("权限范围", "不含进价成本", "当前岗位不展示进价与毛利", "", "n")}
       </div>
       ${sec("02", "热销贡献与铺货四象限")}
       <div class="grid g2">
@@ -2994,7 +3033,7 @@
     if (env.availability.status === "locked") return;
     const d = env.data;
     const items = d.sku_items || [];
-    const hasGp = items.some((x) => x.gross_profit_one_cents != null);
+    const hasGp = canSeeDemoFinance() && items.some((x) => x.gross_profit_one_cents != null);
     const hasPos = items.some((x) => x.net_sales_cents != null && Number(x.net_sales_cents) > 0);
     C.pareto($("pr-pareto"), { rows: d.pareto || [], height: 340 });
 
@@ -3148,8 +3187,9 @@
     if (d.scope === "order_taker_derived") {
       const tk = d.team_kpi || {};
       const reps = d.rep_rows || [];
-      const hasGp = reps.some((r) => r.gross_profit_one_cents != null);
-      const missingCostTag = !hasGp && reps.some((r) => r.gross_profit_one_cents !== undefined) ? " · 未接进价" : "";
+      const canSeeCost = canSeeDemoFinance();
+      const hasGp = canSeeCost && reps.some((r) => r.gross_profit_one_cents != null);
+      const missingCostTag = canSeeCost && !hasGp && reps.some((r) => r.gross_profit_one_cents !== undefined) ? " · 未接进价" : "";
       const otRankSub = reps.length > 15 ? `开单销售额 Top 15（共 ${reps.length} 位）` : "开单销售额";
       const otShown = reps.slice(0, 100);
       const otRows = otShown
@@ -3191,7 +3231,8 @@
 
     const tk = d.team_kpi || {};
     const reps = d.rep_rows || [];
-    const hasGp = reps.some((r) => r.gross_profit_one_cents != null);
+    const canSeeCost = canSeeDemoFinance();
+    const hasGp = canSeeCost && reps.some((r) => r.gross_profit_one_cents != null);
     const hasFacts = reps.some((r) => (r.verified_fact_count || 0) > 0);
     const rankTotal = (d.ranking || []).length;
     const rankSub = rankTotal > 15 ? `按净销售额 Top 15（共 ${rankTotal} 位业务员）` : "按净销售额排序";
@@ -3211,22 +3252,27 @@
       .slice(0, 8)
       .map((r) => {
         const nm = r.rep_name || r.rep_user_id;
-        const openPct = r.terminal_open_rate_pct != null ? Number(r.terminal_open_rate_pct) : 0;
+        const openRaw = r.terminal_open_rate_pct;
+        const retRaw = r.return_rate_pct;
+        const openPct = openRaw == null ? null : Number(openRaw);
         const streak = streakMap[nm] || 0;
-        const retP = r.return_rate_pct != null ? Number(r.return_rate_pct) : 0;
+        const retP = retRaw == null ? null : Number(retRaw);
         const badge =
           streak >= 2
             ? `<span class="pill p-r">连降 ${streak} 周</span>`
-            : openPct < 70
-              ? `<span class="pill p-o">开单率偏低</span>`
-              : retP > 5
-                ? `<span class="pill p-o">退货 ${fmtPct(retP)}</span>`
-                : `<span class="pill p-g">节奏稳健</span>`;
-        const col = openPct >= 80 ? "#1f9d55" : openPct >= 60 ? "#2f6fde" : "#e8780c";
+            : openPct == null || retP == null
+              ? `<span class="pill p-n">数据待核</span>`
+              : openPct < 70
+                ? `<span class="pill p-o">开单率偏低</span>`
+                : retP > 5
+                  ? `<span class="pill p-o">退货 ${fmtPct(retP)}</span>`
+                  : `<span class="pill p-g">节奏稳健</span>`;
+        const col = openPct == null ? "#94a3b8" : openPct >= 80 ? "#1f9d55" : openPct >= 60 ? "#2f6fde" : "#e8780c";
+        const barWidth = openPct == null ? 0 : Math.max(4, Math.min(100, openPct));
         return `
           <div class="ef-side-item">
             <div class="ef-side-top"><b>${esc(nm)}</b>${badge}</div>
-            <div class="ef-side-bar"><i style="width:${Math.max(4, Math.min(100, openPct)).toFixed(1)}%;background:${col}"></i></div>
+            <div class="ef-side-bar"><i style="width:${barWidth.toFixed(1)}%;background:${col}"></i></div>
             <div class="ef-side-meta">
               <span>开单率 <b>${fmtPct(openPct)}</b>（${r.ordered_terminals}/${r.managed_terminals} 店）</span>
               <span>店均 <b>${r.avg_store_output_cents != null ? C.fmtWan(r.avg_store_output_cents) : "—"}</b></span>
@@ -3249,7 +3295,7 @@
         ${kpiBox("在岗业务员 / 团队净销", `${tk.active_rep_count}`, `去重总额 ${fmtMoneyText(tk.team_net_sales_cents)}`, "", "b", { rawValHtml: `${esc(tk.active_rep_count)}<span class="unit">人</span>`, badgeText: `净销 ${fmtMoneyText(tk.team_net_sales_cents)}`, badgeCls: "p-b" })}
         ${moneyKpiBox("人均净销售额", tk.avg_net_sales_per_rep_cents, `人均订单 ${tk.avg_orders_per_rep} 单 · 人均管店 ${tk.avg_terminals_per_rep} 家`, "", "b", { badgeText: `人均 ${tk.avg_orders_per_rep} 单`, badgeCls: "p-p" })}
         ${kpiBox("团队终端开单率", fmtPct(tk.team_terminal_open_rate_pct), `单店产出 ${tk.avg_store_output_cents != null ? fmtMoneyText(tk.avg_store_output_cents) : "待核"} · 共管店 ${tk.shared_terminal_count} 家`, "", "g", { badgeText: "开单达成", badgeCls: "p-g" })}
-        ${tk.team_gross_profit_one_cents !== undefined ? moneyKpiBox("人均已核毛利一", tk.avg_gross_profit_one_per_rep_cents, tk.team_gross_profit_one_cents != null ? `团队毛利一 ${fmtMoneyText(tk.team_gross_profit_one_cents)}` : `全部 ${tk.missing_cost_rows || 0} 行缺成本`, "", "y", { badgeText: tk.team_gross_profit_one_cents != null ? "已核成本" : "缺成本", badgeCls: tk.team_gross_profit_one_cents != null ? "p-g" : "p-n" }) : kpiBox("人均新开店", `${tk.avg_new_stores_per_rep} 家`, "当前岗位不展示进价与毛利", "", "n")}
+        ${canSeeCost && tk.team_gross_profit_one_cents !== undefined ? moneyKpiBox("人均已核毛利一", tk.avg_gross_profit_one_per_rep_cents, tk.team_gross_profit_one_cents != null ? `团队毛利一 ${fmtMoneyText(tk.team_gross_profit_one_cents)}` : `全部 ${tk.missing_cost_rows || 0} 行缺成本`, "", "y", { badgeText: tk.team_gross_profit_one_cents != null ? "已核成本" : "缺成本", badgeCls: tk.team_gross_profit_one_cents != null ? "p-g" : "p-n" }) : kpiBox("人均新开店", `${tk.avg_new_stores_per_rep} 家`, "当前岗位不展示进价与毛利", "", "n")}
       </div>
       ${sec("02", "人效四象限与排行")}
       <div class="grid g2">
@@ -3327,7 +3373,7 @@
     });
 
     const reps = d.rep_rows || [];
-    const hasGp = reps.some((r) => r.gross_profit_one_cents != null);
+    const hasGp = canSeeDemoFinance() && reps.some((r) => r.gross_profit_one_cents != null);
     const hasFacts = reps.some((r) => (r.verified_fact_count || 0) > 0);
     const repToggle = $("btn-toggle-all-reps");
     const repFilter = $("ef-rep-filter");
@@ -3694,7 +3740,7 @@
         gross_profit_two_cents: "扣费后毛利二",
       })[mn] || mn;
     const diffRows = (d.recalc_diffs || []).map((r) => `<tr><td>${esc(metricLabel(r.metric_name))}</td><td>${esc(r.period)}</td><td>${C.fmtYuan(r.old_value_cents)}</td><td>${C.fmtYuan(r.new_value_cents)}</td><td class="${r.delta_cents < 0 ? "neg" : "pos"}">${C.fmtYuan(r.delta_cents)}</td><td class="l">${renderMultiDocLinks(r.changed_docs, "evidence")}</td></tr>`).join("");
-    const frozenRows = (d.frozen_snapshots || []).map((f) => `<tr><td>${esc(metricLabel(f.metric_name))}</td><td>${esc(f.period)}</td><td><b>${C.fmtYuan(f.value_cents)}</b></td><td>${esc(String(f.cutoff_at || "").slice(0, 16).replace("T", " "))}</td></tr>`).join("");
+    const frozenRows = (d.frozen_snapshots || []).map((f) => `<tr><td>${esc(metricLabel(f.metric_name))}</td><td>${esc(f.period)}</td><td><b>${f.value_cents == null ? esc(f.status_note || "待核（全量缺成本）") : C.fmtYuan(f.value_cents)}</b></td><td>${esc(String(f.cutoff_at || "").slice(0, 16).replace("T", " "))}</td></tr>`).join("");
     const arRows = (d.ar_customers || []).map((a) => `<tr>${clipCell(a.customer_name)}<td>${esc(a.snapshot_date)}</td><td><b>${C.fmtYuan(a.balance_cents)}</b></td></tr>`).join("");
     const gp1Card = k.gross_profit_one_cents == null
       ? kpiBox("毛利一", "待核", pendingProfitHint(k), "", "n")
@@ -3803,23 +3849,24 @@
     const d = env.data;
     const k = d.kpi || {};
     const b = d.blocks || {};
+    const costVisible = canSeeProcurementCost() && Boolean(k.cost_visible);
     const hasFilterScope = Boolean(state.filters.warehouse || state.filters.sku);
     const scopeTag = hasFilterScope ? "（已按筛选同步）" : "";
     const stockList = d.stock_items || [];
     const hasExpiry = stockList.some((it) => it.expiry_status && !String(it.expiry_status).includes("缺效期依据"));
     const stockRows = buildProcStockRowsHtml(stockList, hasExpiry, state.procStatusFilter, state.procWhFilter);
-    const poRows = (d.purchase_orders || []).map((p) => `<tr><td>${docLinkHtml(p.doc_no, p.detail_url, "evidence")}</td><td>${esc(p.business_date)}</td>${clipCell(p.supplier_name)}<td>${p.line_count}</td><td>${p.total_base_qty}</td>${k.cost_visible ? `<td>${C.fmtYuan(p.amount_cents)}</td><td>${C.fmtYuan(p.min_unit_price_cents)}~${C.fmtYuan(p.max_unit_price_cents)}</td>` : ""}</tr>`).join("");
+    const poRows = (d.purchase_orders || []).map((p) => `<tr><td>${docLinkHtml(p.doc_no, p.detail_url, "evidence")}</td><td>${esc(p.business_date)}</td>${clipCell(p.supplier_name)}<td>${p.line_count}</td><td>${p.total_base_qty}</td>${costVisible ? `<td>${C.fmtYuan(p.amount_cents)}</td><td>${C.fmtYuan(p.min_unit_price_cents)}~${C.fmtYuan(p.max_unit_price_cents)}</td>` : ""}</tr>`).join("");
 
     const stockTotalCnt = Number(d.stock_items_total_count || stockList.length);
     const expiryTag = hasExpiry ? "" : " · 未接批次效期";
     const stockMeta = stockTotalCnt > stockList.length
       ? `前 ${stockList.length} / 共 ${stockTotalCnt} 项正常可售${expiryTag}`
       : `共 ${stockTotalCnt} 项正常可售${expiryTag}`;
-    const useQtyChart = Boolean(k.stock_chart_uses_qty || !k.cost_visible || k.inventory_value_cents == null);
+    const useQtyChart = Boolean(k.stock_chart_uses_qty || !costVisible || k.inventory_value_cents == null);
     const dead = d.expired_dead_stock || { lot_count: 0, sku_count: 0, total_qty: 0, items: [] };
     const deadLots = Number(dead.lot_count || 0);
     const deadItems = Array.isArray(dead.items) ? dead.items : [];
-    const hasSellableVal = k.cost_visible && k.sellable_inventory_value_cents != null;
+    const hasSellableVal = costVisible && k.sellable_inventory_value_cents != null;
     const invValCents = hasSellableVal ? k.sellable_inventory_value_cents : k.inventory_value_cents;
     const invValTitle = deadLots > 0 && k.expired_dead_stock_value_cents != null ? "有效可售库存货值" : "最新库存估值";
     const invValSubParts = [];
@@ -3831,7 +3878,7 @@
       invValSubParts.push("待补商品进价");
     }
     const deadRows = deadItems.map((it) => {
-      const valTd = k.cost_visible
+      const valTd = costVisible
         ? `<td class="neg" style="font-weight:600">${it.expired_value_cents != null ? C.fmtYuan(it.expired_value_cents) : "待核"}</td>`
         : "";
       return `<tr>${clipCell(it.warehouse_name, "cell-clip-sm")}${skuCellHtml(it.sku, it.product_name)}<td>${esc(it.production_date || "—")}</td><td>${esc(it.expiry_date || "—")}</td><td><span class="pill p-r">已过期 ${esc(it.days_expired)} 天</span></td><td>${esc(it.expired_qty)}</td>${valTd}</tr>`;
@@ -3841,10 +3888,10 @@
         <div style="margin-top:14px">
           ${card(
             "⚠️ 账面已过期未核销死货清单（已自动隔离，不污染可售库存）",
-            `<div class="dead-alert-box">以下 <b>${deadLots}</b> 个批次（涉及 <b>${dead.sku_count || 0}</b> 个商品，合计 <b>${dead.total_qty || 0}</b> 件${k.cost_visible && dead.total_value_cents != null ? `，账面估值 <b>${C.fmtYuan(dead.total_value_cents)}</b>` : ""}）已超过真实保质期但仍在 ERP 账面上未做报损核销。系统已将其自动剥离，避免影响正常在售库存的效期判断与周转测算。</div>
+            `<div class="dead-alert-box">以下 <b>${deadLots}</b> 个批次（涉及 <b>${dead.sku_count || 0}</b> 个商品，合计 <b>${dead.total_qty || 0}</b> 件${costVisible && dead.total_value_cents != null ? `，账面估值 <b>${C.fmtYuan(dead.total_value_cents)}</b>` : ""}）已超过真实保质期但仍在 ERP 账面上未做报损核销。系统已将其自动剥离，避免影响正常在售库存的效期判断与周转测算。</div>
             <details${deadLots <= 15 ? " open" : ""}>
               <summary style="cursor:pointer;font-size:13px;font-weight:600;color:var(--brand2);margin-bottom:8px">展开 / 收起待核销过期死货明细（共 ${deadLots} 批${dead.truncated ? "，展示前 100 批" : ""}）</summary>
-              <div class="tw"><table class="sticky-col"><thead><tr><th>仓库</th><th class="l">商品名称</th><th>生产日期</th><th>到期日期</th><th>过期天数</th><th>过期数量</th>${k.cost_visible ? "<th>待核销账面额</th>" : ""}</tr></thead><tbody>${deadRows}</tbody></table></div>
+              <div class="tw"><table class="sticky-col"><thead><tr><th>仓库</th><th class="l">商品名称</th><th>生产日期</th><th>到期日期</th><th>过期天数</th><th>过期数量</th>${costVisible ? "<th>待核销账面额</th>" : ""}</tr></thead><tbody>${deadRows}</tbody></table></div>
             </details>`,
             `${deadLots} 批待报损核销`
           )}
@@ -3877,9 +3924,9 @@
         ${b.stock_ready && k.stockout_risk != null
           ? kpiBox("缺货 / 积压 / 临期", `${k.stockout_risk} / ${k.overstock_risk} / ${k.near_expiry}`, `健康 ${k.healthy} 项` + (deadLots > 0 ? ` · 已隔离过期死货 ${deadLots} 批` : "") + (k.pending_available > 0 ? ` · 可售待核 ${k.pending_available}` : ""), "", k.stockout_risk > 0 ? "r" : "g", { badgeText: deadLots > 0 ? `死货 ${deadLots} 批` : "效期监控", badgeCls: deadLots > 0 || k.near_expiry > 0 ? "p-r" : "p-g" })
           : kpiBox("库存预警", "未接入", "待补仓库库存快照", "", "n", { badgeText: "未接入", badgeCls: "p-n" })}
-        ${k.cost_visible ? (invValCents != null ? moneyKpiBox(invValTitle, invValCents, invValSubParts.join(" · "), "", "b", { badgeText: "货值监控", badgeCls: "p-b" }) : kpiBox(invValTitle, "未接入", invValSubParts.join(" · "), "", "n")) : kpiBox("库存估值", "已脱敏", "当前岗位不展示进价", "", "n")}
+        ${costVisible ? (invValCents != null ? moneyKpiBox(invValTitle, invValCents, invValSubParts.join(" · "), "", "b", { badgeText: "货值监控", badgeCls: "p-b" }) : kpiBox(invValTitle, "未接入", invValSubParts.join(" · "), "", "n")) : kpiBox("库存估值", "已脱敏", "当前岗位不展示进价", "", "n")}
         ${kpiBox("采购订单 / 供应商", `${k.po_count}`, `供应商 ${k.supplier_count} 家`, "", "b", { rawValHtml: `${esc(k.po_count)}<span class="unit">单</span>`, badgeText: `${k.supplier_count} 家供应商`, badgeCls: "p-p" })}
-        ${k.cost_visible && b.po_ready ? moneyKpiBox("期间采购金额", k.total_po_amount_cents, "按采购订单汇总 · 悬停看精确原值", "", "b", { badgeText: "采买总额", badgeCls: "p-b" }) : kpiBox("采购金额", b.po_ready ? "已脱敏" : "未接入", b.po_ready ? "当前岗位不展示进价" : "待补采购订单", "", "n")}
+        ${costVisible && b.po_ready ? moneyKpiBox("期间采购金额", k.total_po_amount_cents, "按采购订单汇总 · 悬停看精确原值", "", "b", { badgeText: "采买总额", badgeCls: "p-b" }) : kpiBox("采购金额", b.po_ready ? "已脱敏" : "未接入", b.po_ready ? "当前岗位不展示进价" : "待补采购订单", "", "n")}
       </div>
       ${sec("02", "分仓结构与可售天数诊断")}
       <div class="grid g2">
@@ -3890,7 +3937,7 @@
       ${deadCardHtml}
       ${procCafHtml}
       <div style="margin-top:10px">${b.stock_ready ? card("仓 × 品正常可售库存周转明细", `<div class="tw"><table class="sticky-col"><thead><tr><th>仓库</th><th class="l">商品名称</th><th>可售量</th><th>日均销</th><th>可售天数</th><th>状态</th>${hasExpiry ? '<th class="l">效期判断</th>' : ""}</tr></thead><tbody id="proc-stock-tbody">${stockRows}</tbody></table></div>`, stockMeta) : missBox("仓库库存快照", { missing_tables: ["std_inventory_snapshots"], missing_dimensions: [], unlock_hint: "导入库存查询表解锁周转分析" })}</div>
-      <div style="margin-top:14px">${b.po_ready ? card("采购订单与供应商明细", `<div class="tw"><table><thead><tr><th>采购单号</th><th>业务日期</th><th>供应商</th><th>明细行</th><th>基础数量</th>${k.cost_visible ? "<th>订单金额</th><th>进价区间</th>" : ""}</tr></thead><tbody>${poRows || '<tr><td colspan="7" class="l">期间暂无采购单</td></tr>'}</tbody></table></div>`) : missBox("采购订单", { missing_tables: ["std_purchase_orders"], missing_dimensions: [], unlock_hint: "导入采购订单解锁进价追踪" })}</div>
+      <div style="margin-top:14px">${b.po_ready ? card("采购订单与供应商明细", `<div class="tw"><table><thead><tr><th>采购单号</th><th>业务日期</th><th>供应商</th><th>明细行</th><th>基础数量</th>${costVisible ? "<th>订单金额</th><th>进价区间</th>" : ""}</tr></thead><tbody>${poRows || '<tr><td colspan="7" class="l">期间暂无采购单</td></tr>'}</tbody></table></div>`) : missBox("采购订单", { missing_tables: ["std_purchase_orders"], missing_dimensions: [], unlock_hint: "导入采购订单解锁进价追踪" })}</div>
     `;
   }
 
@@ -3898,7 +3945,8 @@
     if (env.availability.status === "locked") return;
     C.donut($("pr-wh"), { rows: env.data.warehouse_distribution || [], centerTitle: "总可用量", height: 280 });
     const k = env.data.kpi || {};
-    const useQty = Boolean(k.stock_chart_uses_qty || !k.cost_visible || k.inventory_value_cents == null);
+    const costVisible = canSeeProcurementCost() && Boolean(k.cost_visible);
+    const useQty = Boolean(k.stock_chart_uses_qty || !costVisible || k.inventory_value_cents == null);
     const rawDos = env.data.sku_chart || [];
     const topDos = rawDos.length > 12
       ? [...rawDos].sort((a, b) => Number(b.barValue || 0) - Number(a.barValue || 0)).slice(0, 12)
@@ -4147,6 +4195,7 @@
   async function loadActiveTab() {
     const tab = state.activeTab;
     const seq = ++tabRequestSeq;
+    overviewAlertSeq += 1;
     const main = $("ck-main");
     if (C && typeof C.disposeAll === "function") C.disposeAll();
     main.innerHTML = '<div class="loading-box">正在计算确定性指标…</div>';
@@ -4240,7 +4289,7 @@
         });
         return;
       }
-      const env = await API.get(`/api/workbench/${tab}`, state.filters);
+      const env = await API.get(`/api/workbench/${tab}`, demoRoleParams(state.filters));
       if (seq !== tabRequestSeq || state.activeTab !== tab) return;
       state.lastTabPayload = { tab, env };
       renderDisclosure(env.disclosure);
@@ -4278,7 +4327,9 @@
     } catch (err) {
       if (seq !== tabRequestSeq || state.activeTab !== tab) return;
       if (redirectToLoginIfUnauth(err)) return;
-      main.innerHTML = `<div class="miss-box"><h4>无法加载 ${esc(tab)}</h4><p>${esc(err.message)}</p></div>`;
+      const tabObj = ((state.boot && state.boot.tabs) || []).find((t) => t.id === tab);
+      const tabLabel = bizTabTitle(tabObj || tab);
+      main.innerHTML = `<div class="miss-box"><h4>无法加载「${esc(tabLabel)}」</h4><p>${esc(err.message)}</p></div>`;
     }
   }
 
@@ -4288,8 +4339,12 @@
       (err.status === 401 ||
         (err.status === 403 &&
           (!state.boot || /需要已认证|尚未登录|会话/.test(String(err.message || "")))));
+    const demoMode =
+      state.boot && typeof state.boot.is_demo === "boolean"
+        ? state.boot.is_demo
+        : Boolean(API && API.isDemoQuery);
     if (
-      !API.isDemoQuery &&
+      !demoMode &&
       isUnauth &&
       global.location &&
       typeof global.location.replace === "function"
@@ -4391,11 +4446,25 @@
         state.demoRole = roleSel.value || "boss";
         state.alertRadarData = null;
         state.v2TodayActions = null;
+        state.lastTabPayload = null;
+        overviewAlertSeq += 1;
+        if (C && typeof C.disposeAll === "function") C.disposeAll();
+        closeDrawer();
+        if (calPop && calPop.classList) calPop.classList.add("hidden");
+        if (calBtn) calBtn.setAttribute("aria-expanded", "false");
+        const navMoreWrap = $("nav-more-wrap");
+        if (navMoreWrap && navMoreWrap.classList) navMoreWrap.classList.remove("open");
+        const navCustomWrap = $("nav-custom-wrap");
+        if (navCustomWrap && navCustomWrap.classList) navCustomWrap.classList.remove("open");
+        closeMobileSidebar();
         updateRoleSidebarUi();
         if (global.SMBAIAdvisor && typeof global.SMBAIAdvisor.syncRole === "function") {
           global.SMBAIAdvisor.syncRole(state.demoRole);
         }
         renderNav();
+        if (global.SMBTargetProfit && typeof global.SMBTargetProfit.resetTransientState === "function") {
+          global.SMBTargetProfit.resetTransientState();
+        }
         if (
           !canSeeDemoFinance() &&
           (state.activeTab === "finance" || state.activeTab === "expenses-roi")
@@ -4403,16 +4472,7 @@
           goTab("overview");
           return;
         }
-        if (global.SMBTargetProfit && typeof global.SMBTargetProfit.resetTransientState === "function") {
-          global.SMBTargetProfit.resetTransientState();
-        }
-        if (state.activeTab === "overview" && state.lastTabPayload && state.lastTabPayload.tab === "overview") {
-          if (C && typeof C.disposeAll === "function") C.disposeAll();
-          $("ck-main").innerHTML = renderOverview(state.lastTabPayload.env);
-          mountOverviewCharts(state.lastTabPayload.env);
-        } else if (state.activeTab === "alerts" || state.activeTab === "target-profit") {
-          loadActiveTab();
-        }
+        loadActiveTab();
       });
     }
 
@@ -4614,6 +4674,9 @@
       }
 
       state.boot = await API.get("/api/workbench/bootstrap");
+      if (API && typeof API.setServerDemoMode === "function") {
+        API.setServerDemoMode(state.boot && state.boot.is_demo);
+      }
       $("hd-identity").textContent = `${state.boot.tenant_source} · ${state.boot.user_id} (${state.boot.role})`;
       if ($("hd-v2-link")) $("hd-v2-link").href = API.withDemo("/v2");
       $("hd-legacy-link").href = API.withDemo("/");

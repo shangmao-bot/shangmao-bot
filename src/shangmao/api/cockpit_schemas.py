@@ -331,6 +331,7 @@ class AdvisorChatRequest(BaseModel):
     confirm_token: str | None = Field(default=None, max_length=512)
     confirm_message_id: str | None = Field(default=None, max_length=64)
     chosen_tier: Literal["standard", "expert"] | None = None
+    credit_limit_cents: int | None = Field(default=None, ge=0)
     expected_config_version: int | None = Field(default=None, ge=1)
 
 

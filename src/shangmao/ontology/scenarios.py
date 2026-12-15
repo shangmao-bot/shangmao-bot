@@ -114,6 +114,7 @@ def net_sales_by_dimension(
                     FROM std_sales_orders o
                     JOIN std_sales_order_lines l ON l.order_id = o.order_id
                     WHERE o.tenant_id = :t
+                      AND o.order_status = 'confirmed'
                       AND o.business_date >= :ps AND o.business_date < :pe
                       AND NOT l.is_free_gift
                     UNION ALL

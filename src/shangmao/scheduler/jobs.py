@@ -16,6 +16,7 @@ import os
 import re
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
@@ -38,6 +39,7 @@ from shangmao.inventory.expiry_clearance_estimator import evaluate_expiry_cleara
 from shangmao.reconcile.master_dirty_checks import scan_master_dirty_db
 from shangmao.reconcile.safety_floor import SafetyFloorAlert, evaluate_safety_floor
 from shangmao.sales.briefing import build_evening_summary, format_evening_text
+from shangmao.security.egress import is_zero_egress_locked
 from shangmao.semantic.gross_margin_waterfall import compute_gross_margin_waterfall_db
 
 if TYPE_CHECKING:
@@ -50,6 +52,7 @@ V2_WEEKLY_FLYWHEEL_JOB_ID = "v2_weekly_flywheel"
 V2_MONTHLY_REVIEW_JOB_ID = "v2_monthly_review"
 IM_MORNING_WEBHOOKS_JOB_ID = "im_morning_webhooks"
 IM_EVENING_WEBHOOKS_JOB_ID = "im_evening_webhooks"
+TELEMETRY_PURGE_JOB_ID = "telemetry_purge"
 MAX_PATROL_SIGNALS_PER_INVARIANT = 50
 MAX_GROWTH_PATROL_SIGNALS = 3
 MAX_GROWTH_PATROL_SCAN_STORES = 15
@@ -104,6 +107,9 @@ def create_scheduler(
     im_evening_webhooks: Callable[[], Any] | None = None,
     im_evening_hour: int = 20,
     im_evening_minute: int = 30,
+    telemetry_purge: Callable[[], Any] | None = None,
+    telemetry_purge_hour: int = 3,
+    telemetry_purge_minute: int = 20,
 ) -> BackgroundScheduler:
     """创建调度器（默认不 start，由应用生命周期管理）。
 
@@ -165,6 +171,15 @@ def create_scheduler(
             hour=im_evening_hour,
             minute=im_evening_minute,
             id=IM_EVENING_WEBHOOKS_JOB_ID,
+            **cron_opts,
+        )
+    if telemetry_purge is not None:
+        scheduler.add_job(
+            telemetry_purge,
+            "cron",
+            hour=telemetry_purge_hour,
+            minute=telemetry_purge_minute,
+            id=TELEMETRY_PURGE_JOB_ID,
             **cron_opts,
         )
     return scheduler
@@ -977,6 +992,7 @@ def run_im_webhook_briefs_cycle(
     backoff_seconds: float = 0.5,
     now_sh: datetime | None = None,
     respect_subscription_schedule: bool = False,
+    config_dir: Path | None = None,
 ) -> dict[str, Any]:
     """定时执行租户全部已启用的企微/飞书/钉钉群机器人早晚报推送（V21-WO-11，含同日幂等防重推与订阅自定义时间匹配）。"""
     from shangmao.im.webhooks import (
@@ -989,6 +1005,25 @@ def run_im_webhook_briefs_cycle(
     if report_kind not in {"morning", "evening", "test"}:
         raise ValueError(f"report_kind 仅支持 morning / evening / test，收到 {report_kind!r}")
     rk: ReportKind = report_kind  # type: ignore[assignment]
+
+    locked, lock_reason = is_zero_egress_locked(tenant, config_dir)
+    if locked:
+        return {
+            "kind": "im_webhook_briefs_cycle",
+            "tenant_id": tenant,
+            "report_kind": rk,
+            "report_date": report_date.isoformat(),
+            "total_matched": 0,
+            "sent_count": 0,
+            "failed_count": 0,
+            "blocked_count": 0,
+            "skipped_idempotent_count": 0,
+            "skipped_not_due_count": 0,
+            "zero_egress_blocked": True,
+            "blocked_reason": lock_reason,
+            "outcomes": [],
+        }
+
     eng = engine if engine is not None else app_engine()
     fallback_base_url = (
         default_cockpit_base_url or os.getenv("SMB_PUBLIC_BASE_URL") or ""
@@ -1107,6 +1142,7 @@ def run_im_webhook_briefs_cycle(
                 http_client=http_client,
                 max_retries=max_retries,
                 backoff_seconds=backoff_seconds,
+                config_dir=config_dir,
             )
             outcomes.append(out.to_dict())
 
@@ -1119,10 +1155,13 @@ def run_im_webhook_briefs_cycle(
         "sent_count": sum(1 for o in outcomes if o["status"] == "sent"),
         "failed_count": sum(1 for o in outcomes if o["status"] == "failed"),
         "blocked_count": sum(
-            1 for o in outcomes if o["status"] in {"blocked_sensitive", "blocked_ssrf"}
+            1
+            for o in outcomes
+            if o["status"] in {"blocked_sensitive", "blocked_ssrf", "blocked_zero_egress"}
         ),
         "skipped_idempotent_count": skipped_idempotent,
         "skipped_not_due_count": skipped_not_due,
+        "zero_egress_blocked": False,
         "outcomes": outcomes,
     }
 
@@ -1154,3 +1193,40 @@ def run_weekly_flywheel_cycle(
             triggered_by=triggered_by,
         )
     return {"kind": "v2_weekly_flywheel_cycle", **res}
+
+
+def run_telemetry_purge_cycle(
+    *,
+    engine: Engine | None = None,
+    actor_user_id: str = "scheduler",
+) -> dict[str, Any]:
+    """AR-F9：按租户发现并清理过期遥测事件（强制 RLS 隔离，逐租户独立事务）。"""
+    from shangmao.db.session import system_session
+    from shangmao.telemetry import purge_expired
+
+    eng = engine if engine is not None else app_engine()
+    with system_session(engine=eng) as sys_s:
+        tenants = [
+            str(tid)
+            for tid in sys_s.execute(
+                text("SELECT tenant_id FROM fn_scheduler_list_telemetry_tenants()")
+            ).scalars()
+            if tid
+        ]
+    deleted_total = 0
+    error_count = 0
+    for tid in tenants:
+        try:
+            with rls_session(tid, actor_user_id, "admin", engine=eng) as rls_s:
+                deleted_total += int(purge_expired(rls_s))
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "telemetry_purge_cycle failed for tenant=%s", tid, exc_info=True
+            )
+            error_count += 1
+    return {
+        "kind": "telemetry_purge_cycle",
+        "tenants_count": len(tenants),
+        "deleted_count": deleted_total,
+        "error_count": error_count,
+    }

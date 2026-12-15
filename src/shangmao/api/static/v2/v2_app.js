@@ -1,7 +1,16 @@
 (function () {
   "use strict";
 
-  const { escHtml, get, post, isDemoQuery, withDemo } = window.SMBAPI;
+  const { escHtml, get, post, withDemo } = window.SMBAPI;
+  let demoMode = Boolean(window.SMBAPI && window.SMBAPI.isDemoQuery);
+
+  function applyServerDemoMode(isDemo) {
+    if (typeof isDemo !== "boolean") return;
+    demoMode = isDemo;
+    if (window.SMBAPI && typeof window.SMBAPI.setServerDemoMode === "function") {
+      window.SMBAPI.setServerDemoMode(isDemo);
+    }
+  }
 
   const TABS = [
     { id: "today", label: "今日要办", roles: null },
@@ -52,7 +61,7 @@
           (!state.role || /需要已认证|尚未登录|会话/.test(msg))) ||
         /401|未登录|登录已失效|过期/.test(msg));
     if (
-      !isDemoQuery &&
+      !demoMode &&
       isUnauth &&
       typeof window !== "undefined" &&
       window.location &&
@@ -169,18 +178,25 @@
   }
 
   // ---- Tab 1: 今日要办 + A/B/C 三级核验关闭 ----
+  let todayReqSeq = 0;
+
   async function loadToday() {
     const body = $("today-body");
+    const mySeq = ++todayReqSeq;
     body.className = "loading-box";
     body.textContent = "正在加载今日要办…";
     try {
+      const showAll = $("today-all") && $("today-all").checked;
       const rep = await get("/api/v2/today-actions", {
         as_of_date: $("today-asof").value,
         daily_push_cap: $("today-cap").value,
+        include_all: showAll ? 1 : 0,
       });
+      if (mySeq !== todayReqSeq) return;
       body.className = "";
       body.innerHTML = renderToday(rep);
     } catch (err) {
+      if (mySeq !== todayReqSeq) return;
       if (redirectToLoginIfUnauth(err)) return;
       body.className = "";
       body.innerHTML = `<div class="miss-box"><h4>今日要办读取受限</h4><p>${escHtml(errMsg(err))}</p></div>`;
@@ -192,15 +208,21 @@
     const lvl = String(item.verification_level || "C_owner_report");
     let fields = "";
     if (lvl === "A_direct_erp_doc") {
+      const defaultType = item.signal_code === "sf_03" ? "stock_count" : "sales_order";
+      const optsList = [
+        ["sales_order", "sales_order（销售/清库单）"],
+        ["payment", "payment（收款回单）"],
+        ["return_order", "return_order（退货单）"],
+        ["purchase_order", "purchase_order（采购补货单）"],
+        ["stock_count", "stock_count（库存盘点单）"],
+        ["inventory_move", "inventory_move（库存调拨单）"],
+        ["delivery", "delivery（配送出库单）"],
+        ["policy", "policy（有效政策）"],
+      ];
       fields =
         `<label>ERP 核验单号（逗号分隔）<input type="text" class="vc-docs" placeholder="如 PAY-2026-001"></label>` +
         `<label>ERP 单据类型<select class="vc-dtype">` +
-          `<option value="sales_order">sales_order（销售/清库单）</option>` +
-          `<option value="payment">payment（收款回单）</option>` +
-          `<option value="return_order">return_order（退货单）</option>` +
-          `<option value="purchase_order">purchase_order（采购补货单）</option>` +
-          `<option value="delivery">delivery（配送出库单）</option>` +
-          `<option value="policy">policy（有效政策）</option>` +
+          optsList.map(([val, lbl]) => `<option value="${escHtml(val)}"${val === defaultType ? " selected" : ""}>${escHtml(lbl)}</option>`).join("") +
         `</select></label>` +
         `<label>核验日期<input type="date" class="vc-vdate" value="${escHtml(asOf)}"></label>`;
       if (item.signal_code === "sf_02") {
@@ -232,26 +254,32 @@
     state.userId = rep.user_id || state.userId;
     state.todayAsOf = rep.as_of_date || $("today-asof").value || todayIso();
     const items = rep.items || [];
-    const canCreate = ["boss", "finance", "ops", "scm", "admin"].includes(state.role) && !isDemoQuery;
-    const head = `<div class="verdict"><div><strong>岗位 ${escHtml(rep.role)}</strong> · 截至 ${escHtml(rep.as_of_date)} · 展示上限 ${escHtml(rep.effective_push_cap)} 条 · 待办 ${items.length} 项` +
-      `${rep.overflow_count ? `（另有 ${escHtml(rep.overflow_count)} 项已折叠）` : ""}` +
+    const totalCount = rep.total_count != null ? rep.total_count : (items.length + (rep.overflow_count || 0));
+    const canCreate = ["boss", "finance", "ops", "scm", "admin"].includes(state.role) && !demoMode;
+    const head = `<div class="verdict"><div><strong>岗位 ${escHtml(rep.role)}</strong> · 截至 ${escHtml(rep.as_of_date)} · 展示 ${items.length}/${escHtml(totalCount)} 项` +
+      `${rep.overflow_count ? `（另有 ${escHtml(rep.overflow_count)} 项未展开）` : ""}` +
       `${rep.v2_lock_applied ? " " + pill("V2.0 参数锁已生效", "p-b") : ""}` +
-      `${isDemoQuery ? " " + pill("演示模式只读", "p-o") : ""}</div></div>`;
+      `${demoMode ? " " + pill("演示模式只读", "p-o") : ""}</div></div>`;
     if (!items.length) {
       return head + `<div class="miss-box"><h4>今日暂无待办行动</h4><p>当前岗位名下没有未关闭的行动，也没有待响应的开放信号。</p></div>` + disclosuresHtml(rep.disclosures);
     }
+    const statusLabelMap = { open: "待接手", in_progress: "处理中", verified_closed: "已核验关闭", rejected: "已忽略", expired: "已过期" };
     const cards = items.map((item) => {
       const isAction = item.item_kind === "action";
       const kindPill = isAction ? pill("行动 #" + item.ref_id, "p-b") : pill("信号 #" + item.ref_id, "p-n");
+      const statusText = item.status ? (statusLabelMap[item.status] || item.status) : "";
+      const statusPill = statusText ? " " + pill(statusText, item.status === "in_progress" ? "p-o" : "p-n") : "";
       const due = item.due_date ? `截止 ${escHtml(item.due_date)}` : "待建立行动";
       const overdue = item.is_overdue ? " " + pill("已逾期", "p-r") : "";
       const amount = item.amount_cents != null ? ` · 涉及金额 ${escHtml(fmtCents(item.amount_cents))} 元` : "";
+      const ownerMeta = item.owner_user_id ? ` · 责任人 ${escHtml(item.owner_role || "")}/${escHtml(item.owner_user_id)}` : "";
+      const optMeta = item.selected_option ? ` · 选定方案 ${escHtml(item.selected_option)}` : "";
       const opts = item.candidate_options || [];
       const optionsHtml = opts.length
         ? `<details><summary>策略卡 ${escHtml(item.card_id || "")} 候选动作（${opts.length}）</summary><ul>${opts.map((o) => `<li><b>${escHtml(o.option_id)}</b> ${escHtml(o.label)}<div class="v2-note">取舍：${escHtml(o.tradeoff)}</div></li>`).join("")}</ul></details>`
         : "";
       let actionsHtml = "";
-      if (isAction && !isDemoQuery) {
+      if (isAction && !demoMode) {
         actionsHtml = `<div class="v2-actions">` +
           `<button type="button" class="btn-primary btn-sm" data-act="ack" data-id="${escHtml(item.ref_id)}">确认接手</button>` +
           `<input type="text" class="v2-reason" data-id="${escHtml(item.ref_id)}" placeholder="忽略原因（必填，至少 4 字）">` +
@@ -265,9 +293,9 @@
           `<button type="button" class="btn-ghost btn-sm" data-act="create" data-id="${escHtml(item.ref_id)}">按策略卡创建行动</button>` +
           `</div>`;
       }
-      return `<div class="card todo-item"><div class="card-hd"><h3>${kindPill} ${pill(item.severity || "—", sevCls(item.severity))}${overdue} ${escHtml(item.title)}</h3><small>${escHtml(item.signal_code)}</small></div>` +
+      return `<div class="card todo-item"><div class="card-hd"><h3>${kindPill}${statusPill} ${pill(item.severity || "—", sevCls(item.severity))}${overdue} ${escHtml(item.title)}</h3><small>${escHtml(item.signal_code)}</small></div>` +
         `<p>${escHtml(item.detail)}</p>` +
-        `<div class="card-foot">${due}${item.verification_level ? " · 核验级 " + escHtml(item.verification_level) : ""}${amount}</div>` +
+        `<div class="card-foot">${due}${item.verification_level ? " · 核验级 " + escHtml(item.verification_level) : ""}${ownerMeta}${optMeta}${amount}</div>` +
         `${optionsHtml}${actionsHtml}</div>`;
     }).join("");
     return head + `<div class="alert-list">${cards}</div>` + disclosuresHtml(rep.disclosures);
@@ -482,7 +510,17 @@
     const list = (r && r.ranked_results) || [];
     if (!list.length) { disposeChart("rebate_rank"); return; }
     mountChart("rebate_rank", "ch-rebate-rank", {
-      tooltip: { trigger: "axis", axisPointer: { type: "shadow" } },
+      tooltip: {
+        trigger: "axis",
+        axisPointer: { type: "shadow" },
+        formatter: (params) => {
+          const p = Array.isArray(params) ? params[0] : params;
+          if (!p) return "";
+          const raw = p.data && typeof p.data === "object" ? p.data._raw : p.value;
+          const valTxt = raw == null || raw === "" ? "—（不适用/停用）" : `${String(raw)} 元/万元资金`;
+          return `${String(p.name || "")}\n每万元占压资金换取返利：${valTxt}`;
+        },
+      },
       grid: { left: 100, right: 24, top: 16, bottom: 28 },
       xAxis: { type: "value", name: "元/万元资金" },
       yAxis: { type: "category", data: list.map((x) => x.brand).reverse() },
@@ -490,7 +528,8 @@
         name: "每万元占压资金换取返利",
         type: "bar",
         data: list.map((x) => ({
-          value: x.rebate_per_10k_capital != null ? Number(x.rebate_per_10k_capital) : 0,
+          value: x.rebate_per_10k_capital != null ? Number(x.rebate_per_10k_capital) : null,
+          _raw: x.rebate_per_10k_capital != null ? x.rebate_per_10k_capital : null,
           itemStyle: { color: x.status === "actionable" ? "#0f766e" : (x.anti_stuffing_cap_breached ? "#dc2626" : "#94a3b8") },
         })).reverse(),
       }],
@@ -693,21 +732,29 @@
     return head + `<pre class="v2-pre">${escHtml(cfg.markdown)}</pre>`;
   }
 
+  let configReqSeq = 0;
+
   async function loadConfig() {
     const body = $("cfg-body");
+    const mySeq = ++configReqSeq;
     try {
       const cfg = await get("/api/v2/config/explanation");
+      if (mySeq !== configReqSeq) return;
       body.className = "";
       body.innerHTML = renderConfig(cfg);
     } catch (err) {
+      if (mySeq !== configReqSeq) return;
       if (redirectToLoginIfUnauth(err)) return;
       body.className = "";
       body.innerHTML = `<div class="miss-box"><h4>解释单读取受限</h4><p>${escHtml(errMsg(err))}</p></div>`;
     }
   }
 
+  let waterfallReqSeq = 0;
+
   async function loadWaterfall() {
     const body = $("wf-body");
+    const mySeq = ++waterfallReqSeq;
     body.className = "loading-box"; body.textContent = "正在计算三因子毛利瀑布…";
     try {
       const r = await get("/api/v2/gross-margin-waterfall", {
@@ -715,16 +762,21 @@
         current_period: $("wf-curr").value,
         split_dimension: $("wf-dim").value,
       });
+      if (mySeq !== waterfallReqSeq) return;
       body.className = ""; body.innerHTML = renderWaterfall(r);
       drawWaterfallCharts(r);
     } catch (err) {
+      if (mySeq !== waterfallReqSeq) return;
       if (redirectToLoginIfUnauth(err)) return;
       body.className = ""; body.innerHTML = `<div class="miss-box"><h4>毛利瀑布读取受限</h4><p>${escHtml(errMsg(err))}</p></div>`;
     }
   }
 
+  let voucherAuditReqSeq = 0;
+
   async function loadVoucherAudit() {
     const body = $("va-body");
+    const mySeq = ++voucherAuditReqSeq;
     body.className = "loading-box"; body.textContent = "正在审计…";
     try {
       const r = await get("/api/v2/finance/voucher-audit", {
@@ -732,15 +784,20 @@
         gross_profit_one_cents: $("va-gp1").value,
         voucher_no: $("va-voucher").value.trim(),
       });
+      if (mySeq !== voucherAuditReqSeq) return;
       body.className = ""; body.innerHTML = renderVoucherAudit(r);
     } catch (err) {
+      if (mySeq !== voucherAuditReqSeq) return;
       if (redirectToLoginIfUnauth(err)) return;
       body.className = ""; body.innerHTML = `<div class="miss-box"><h4>审计读取受限</h4><p>${escHtml(errMsg(err))}</p></div>`;
     }
   }
 
+  let roiReqSeq = 0;
+
   async function loadRoi() {
     const body = $("roi-body");
+    const mySeq = ++roiReqSeq;
     body.className = "loading-box"; body.textContent = "正在评估…";
     try {
       const params = new URLSearchParams({
@@ -758,30 +815,40 @@
         }
       }
       const r = await get("/api/v2/finance/self-funded-roi?" + params.toString());
+      if (mySeq !== roiReqSeq) return;
       body.className = ""; body.innerHTML = renderRoi(r);
     } catch (err) {
+      if (mySeq !== roiReqSeq) return;
       if (redirectToLoginIfUnauth(err)) return;
       body.className = ""; body.innerHTML = `<div class="miss-box"><h4>ROI 评估受限</h4><p>${escHtml(errMsg(err))}</p></div>`;
     }
   }
 
+  let inversionReqSeq = 0;
+
   async function loadInversionWave2() {
     const body = $("inv2-body");
+    const mySeq = ++inversionReqSeq;
     body.className = "loading-box"; body.textContent = "正在扫描三级倒挂…";
     try {
       const r = await get("/api/v2/finance/inversion-wave2", {
         period: $("inv2-period").value,
         review_threshold: $("inv2-thresh").value.trim(),
       });
+      if (mySeq !== inversionReqSeq) return;
       body.className = ""; body.innerHTML = renderInversionWave2(r);
     } catch (err) {
+      if (mySeq !== inversionReqSeq) return;
       if (redirectToLoginIfUnauth(err)) return;
       body.className = ""; body.innerHTML = `<div class="miss-box"><h4>倒挂扫描受限</h4><p>${escHtml(errMsg(err))}</p></div>`;
     }
   }
 
+  let rebateReqSeq = 0;
+
   async function loadRebateTiers() {
     const body = $("rt-body");
+    const mySeq = ++rebateReqSeq;
     body.className = "loading-box"; body.textContent = "正在测算三本账…";
     try {
       const protocols = JSON.parse($("rt-json").value);
@@ -789,28 +856,38 @@
         as_of_date: $("rt-asof").value || null,
         protocols,
       });
+      if (mySeq !== rebateReqSeq) return;
       body.className = ""; body.innerHTML = renderRebateTiers(r);
       drawRebateChart(r);
     } catch (err) {
+      if (mySeq !== rebateReqSeq) return;
       if (redirectToLoginIfUnauth(err)) return;
       body.className = ""; body.innerHTML = `<div class="miss-box"><h4>返利三本账测算失败</h4><p>${escHtml(errMsg(err))}</p></div>`;
     }
   }
 
+  let shadowReqSeq = 0;
+
   async function loadShadowAcceptance() {
     const body = $("sh-body");
+    const mySeq = ++shadowReqSeq;
     body.className = "loading-box"; body.textContent = "正在汇总五门禁验收…";
     try {
       const r = await get("/api/v2/shadow-acceptance", { period: $("sh-period").value });
+      if (mySeq !== shadowReqSeq) return;
       body.className = ""; body.innerHTML = renderShadowAcceptance(r);
     } catch (err) {
+      if (mySeq !== shadowReqSeq) return;
       if (redirectToLoginIfUnauth(err)) return;
       body.className = ""; body.innerHTML = `<div class="miss-box"><h4>验收报告读取受限</h4><p>${escHtml(errMsg(err))}</p></div>`;
     }
   }
 
+  let healthReqSeq = 0;
+
   async function loadHealth() {
     const sf = $("sf-body"), exp = $("exp-body"), md = $("md-body");
+    const mySeq = ++healthReqSeq;
     sf.className = "loading-box"; sf.textContent = "正在运行资金安全带、临期清库与主数据体检…";
     exp.innerHTML = ""; md.innerHTML = "";
     const [sfRes, expRes, mdRes] = await Promise.allSettled([
@@ -818,6 +895,7 @@
       get("/api/v2/health/expiry-clearance", { as_of_date: $("hf-asof").value, limit: $("hf-limit").value, tier: $("hf-tier").value }),
       get("/api/v2/health/master-dirty", { as_of_date: $("hf-asof").value, limit: $("hf-limit").value, check_id: $("hf-check").value }),
     ]);
+    if (mySeq !== healthReqSeq) return;
     const safeRender = (el, res, fn, title) => {
       if (res.status !== "fulfilled") {
         if (redirectToLoginIfUnauth(res.reason)) return false;
@@ -839,8 +917,11 @@
     drawHealthCharts(sfOk ? sfRes.value : null, expOk ? expRes.value : null, mdOk ? mdRes.value : null);
   }
 
+  let sandboxReqSeq = 0;
+
   async function loadSandbox() {
     const body = $("sb-body");
+    const mySeq = ++sandboxReqSeq;
     body.className = "loading-box"; body.textContent = "正在开启只读事务执行三档情景试算…";
     try {
       const r = await post("/api/v2/sandbox/whatif", {
@@ -851,9 +932,11 @@
         extra_promo_fee_cents: Number($("sb-promo").value || 0),
         commission_delta_bps: Number($("sb-comm").value || 0),
       });
+      if (mySeq !== sandboxReqSeq) return;
       body.className = ""; body.innerHTML = renderSandbox(r);
       drawSandboxChart(r);
     } catch (err) {
+      if (mySeq !== sandboxReqSeq) return;
       if (redirectToLoginIfUnauth(err)) return;
       body.className = ""; body.innerHTML = `<div class="miss-box"><h4>历史沙盘试算受限</h4><p>${escHtml(errMsg(err))}</p></div>`;
     }
@@ -905,7 +988,7 @@
   main.addEventListener("click", async (e) => {
     const btn = e.target.closest("[data-act]");
     if (!btn) return;
-    if (isDemoQuery) {
+    if (demoMode) {
       showMsg("演示模式为只读视角，禁止写入或变更行动状态。", "err");
       return;
     }
@@ -980,9 +1063,10 @@
   });
 
   $("btn-today").addEventListener("click", () => { clearMsg(); loadToday(); });
+  if ($("today-all")) $("today-all").addEventListener("change", () => { clearMsg(); loadToday(); });
   $("btn-wf").addEventListener("click", () => { clearMsg(); loadWaterfall(); });
   $("btn-va").addEventListener("click", () => { clearMsg(); loadVoucherAudit(); });
-  if ($("roi-claim")) $("roi-claim").hidden = isDemoQuery;
+  if ($("roi-claim")) $("roi-claim").hidden = demoMode;
   if ($("roi-claim-form")) $("roi-claim-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const msg = $("roi-claim-status");
@@ -1021,13 +1105,12 @@
   async function init() {
     const setVal = (id, v) => { const el = $(id); if (el) el.value = v; };
     try {
-      if ($("hd-home")) $("hd-home").href = withDemo("/");
-      if ($("hd-cockpit")) $("hd-cockpit").href = withDemo("/cockpit");
       let defaultCurr = currMonth();
       let defaultBase = prevMonth();
       let defaultAsOf = todayIso();
       try {
         const boot = await get("/api/workbench/bootstrap");
+        applyServerDemoMode(boot && boot.is_demo);
         if (boot && boot.filters && boot.filters.default_as_of_date) {
           defaultAsOf = String(boot.filters.default_as_of_date);
         }
@@ -1043,6 +1126,9 @@
       } catch (_e) {
         // 保持自然月默认
       }
+      if ($("hd-home")) $("hd-home").href = withDemo("/");
+      if ($("hd-cockpit")) $("hd-cockpit").href = withDemo("/cockpit");
+      if ($("roi-claim")) $("roi-claim").hidden = demoMode;
       setVal("wf-base", defaultBase);
       setVal("wf-curr", defaultCurr);
       setVal("va-period", defaultCurr);
@@ -1057,7 +1143,7 @@
       const cfg = await get("/api/v2/config/explanation");
       state.role = cfg.role;
       if ($("hd-identity")) {
-        $("hd-identity").textContent = `岗位：${cfg.role}${isDemoQuery ? "（演示模式，只读）" : ""}`;
+        $("hd-identity").textContent = `岗位：${cfg.role}${demoMode ? "（演示模式，只读）" : ""}`;
       }
       if ($("cfg-body")) {
         $("cfg-body").className = "";
@@ -1098,7 +1184,7 @@
       if (window.SMBAIAdvisor && typeof window.SMBAIAdvisor.init === "function") {
         window.SMBAIAdvisor.init({
           getRole: () => state.role || "boss",
-          isDemo: () => Boolean(isDemoQuery),
+          isDemo: () => Boolean(demoMode),
           getFilters: () => ({}),
           goTab: (tabId) => {
             if (tabId === "evolution" && isTabAllowed("evolution")) {
@@ -1138,7 +1224,7 @@
           .catch(() => {});
       }
     } catch (err) {
-      if (!isDemoQuery) {
+      if (!demoMode) {
         try {
           const stResp = await fetch("/api/auth/status", { credentials: "same-origin" });
           if (stResp.ok) {

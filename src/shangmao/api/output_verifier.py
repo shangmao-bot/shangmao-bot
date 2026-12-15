@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -82,6 +83,7 @@ def inspect_advisor_output(
     viewer_role: str,
     effective_role: str,
     skip_text_scan: bool = False,
+    authoritative_company_rules: Sequence[Any] | None = None,
 ) -> OutputVerificationResult:
     """对参谋响应执行纯确定性三道出口校验（零副作用，可单测与审计复用）。"""
     violations: list[str] = []
@@ -149,10 +151,22 @@ def inspect_advisor_output(
             violations.append("命中公司红线冲突但输出未包含任何风险/冲突提示词")
     if response.engine_mode in _CLOUD_ASSEMBLED_MODES:
         # 规则即使尚未被当前实数触发，明确禁止的行动也不得作为新建议。
+        # 优先使用水化阶段保留的完整未截断权威禁令集，防止第 3 条以后红线被展示截断丢弃。
+        if authoritative_company_rules is not None:
+            rule_source: Sequence[Any] = authoritative_company_rules
+        else:
+            attached = getattr(response, "_authoritative_company_rules", None)
+            rule_source = (
+                attached
+                if attached is not None
+                else tuple(
+                    it for it in response.judgment_context if it.kind == "company_rule"
+                )
+            )
         rules = "。".join(
-            f"{it.title}。{it.summary}"
-            for it in response.judgment_context
-            if it.kind == "company_rule"
+            f"{getattr(it, 'title', '')}。{getattr(it, 'summary', '')}"
+            for it in rule_source
+            if getattr(it, "kind", None) == "company_rule"
         )
         if rules:
             proposed = "。".join([
@@ -181,6 +195,7 @@ def verify_advisor_output(
     viewer_role: str,
     effective_role: str,
     skip_text_scan: bool = False,
+    authoritative_company_rules: Sequence[Any] | None = None,
 ) -> OutputVerificationResult:
     """Fail-Closed 参谋出口校验门：任何权限或敏感词违规直接抛 PermissionError。"""
     res = inspect_advisor_output(
@@ -188,6 +203,7 @@ def verify_advisor_output(
         viewer_role=viewer_role,
         effective_role=effective_role,
         skip_text_scan=skip_text_scan,
+        authoritative_company_rules=authoritative_company_rules,
     )
     if not res.ok:
         raise PermissionError(f"参谋输出本体校验拦截：{'；'.join(res.violations)}")

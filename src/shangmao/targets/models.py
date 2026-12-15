@@ -62,6 +62,12 @@ class TargetPeriodSpec:
         # 近七天用于速度，月任务、成本和厂投仍按同月累计。
         return self.anchor_period + "-01" if self.window_mode == "7d" else self.period_start
 
+    @property
+    def effective_fact_end(self) -> str:
+        """事实查询右开上界：收敛至 min(period_end, as_of_date + 1 day)。"""
+        as_of_next = (date.fromisoformat(self.as_of_date) + timedelta(days=1)).isoformat()
+        return min(self.period_end, as_of_next)
+
 
 def shanghai_today(now_dt: datetime | None = None) -> date:
     """返回上海业务日当前日期。"""

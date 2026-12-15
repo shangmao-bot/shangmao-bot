@@ -42,18 +42,20 @@ from cryptography.hazmat.primitives.serialization import (
 )
 
 from shangmao import __version__ as SHANGMAO_VERSION
-from shangmao.config import config_directory
 from shangmao.remote_brain.anonymizer import (
     RemoteBrainResponseError,
     SessionAnonMap,
     validate_remote_brain_outbound,
 )
-from shangmao.v2_runtime import load_v2_runtime_context
+from shangmao.security.egress import (
+    is_global_zero_egress_enabled,
+)
+from shangmao.security.egress import (
+    is_zero_egress_locked as is_zero_egress_locked,
+)
 
 _GZIP_THRESHOLD_BYTES = 4096
 _SYNC_STORE_LIMIT = 300
-_TRUTHY_FLAGS: frozenset[str] = frozenset({"1", "true", "yes", "on"})
-_TENANT_CONFIG_PARENT_DIRS: tuple[str, ...] = ("customers", "tenants")
 _INSECURE_CLOUD_URL_ENV = "SMB_ALLOW_INSECURE_CLOUD_URL"
 _IPAddress = IPv4Address | IPv6Address
 _HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
@@ -87,49 +89,10 @@ class RemoteBrainUrlError(ValueError):
 
 
 def _env_flag_enabled(name: str) -> bool:
-    return os.environ.get(name, "").strip().lower() in _TRUTHY_FLAGS
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
-def is_zero_egress_locked(tenant_id: str, config_dir: Path | None = None) -> tuple[bool, str]:
-    """全仓统一的 Fail-Closed 零外传门禁，供云端大脑、MCP 只读工具等一切出网出口复用。
-
-    命中任一条即判定锁定：
-    1. 环境变量 SMB_ZERO_EGRESS=1/true/yes/on；
-    2. <config_dir>/customers/<tenant_id> 或 <config_dir>/tenants/<tenant_id> 任一存在，但策略锁文件
-       缺失、损坏、被篡改、租户不匹配，或加载过程抛出任何异常；
-    3. 合法策略锁的 deployment_mode 未显式签认脱敏出网（is_pure_on_premise）。
-    仅当租户目录不存在，或存在且持有显式签认脱敏出网的合法锁时才放行。
-    """
-    if _env_flag_enabled("SMB_ZERO_EGRESS"):
-        return True, "全局零外传开关 SMB_ZERO_EGRESS 已开启，禁止任何经营数据外传"
-    try:
-        root = config_directory(config_dir).resolve()
-        for parent in _TENANT_CONFIG_PARENT_DIRS:
-            tenant_path = root / parent / tenant_id
-            if not (tenant_path.exists() or tenant_path.is_symlink()):
-                continue
-            try:
-                v2_rt = load_v2_runtime_context(
-                    tenant_path, allowed_root=root, expected_tenant_id=tenant_id
-                )
-            except Exception as exc:
-                return True, (
-                    f"租户 V2 策略锁文件校验异常（{type(exc).__name__}），"
-                    "已按 Fail-Closed 判定为零外传锁定"
-                )
-            if v2_rt is None:
-                return True, (
-                    f"租户目录 {parent}/{tenant_id} 已存在但 V2 策略锁文件缺失、损坏或被篡改，"
-                    "已按 Fail-Closed 判定为零外传锁定"
-                )
-            if v2_rt.is_pure_on_premise:
-                return True, (
-                    f"租户 V2 策略锁（{parent}/{tenant_id}）锁定为 pure_on_premise_template_only，"
-                    "禁止任何经营数据外传"
-                )
-    except Exception as exc:
-        return True, f"零外传门禁核查异常（{type(exc).__name__}），已按 Fail-Closed 判定为锁定"
-    return False, ""
+_is_global_zero_egress_enabled = is_global_zero_egress_enabled
 
 
 def _is_public_unicast(ip: _IPAddress) -> bool:

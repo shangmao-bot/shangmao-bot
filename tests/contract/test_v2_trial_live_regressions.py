@@ -250,6 +250,15 @@ def test_sales_role_grade_b_net_sales_verify_close_no_privilege_error(
                 ),
                 {"t": t, "o": oid, "p": pid, "q": qty},
             )
+        s.execute(
+            text(
+                "INSERT INTO sync_batch_coverage"
+                " (tenant_id, batch_id, domain, business_date, status) "
+                "SELECT :t, :b, 'returns', d::date, 'complete' "
+                "FROM generate_series(:d1, :d2, INTERVAL '1 day') AS d"
+            ),
+            {"t": t, "b": bid, "d1": today - timedelta(days=30), "d2": today},
+        )
         s.commit()
 
     with as_role(t, "boss-reg", "boss") as s:
@@ -278,6 +287,10 @@ def test_sales_role_grade_b_net_sales_verify_close_no_privilege_error(
             unlocked_capability_bits=("net_sales_ready", "customer_assignment_ready"),
             billing_customer_id=cid,
         )
+    seed.backdate_action(
+        act.action_id,
+        f"{(today - timedelta(days=13)).isoformat()}T00:00:00+08:00",
+    )
 
     with as_role(t, "rep-b-reg", "sales") as s:
         closed = verify_and_close_action(

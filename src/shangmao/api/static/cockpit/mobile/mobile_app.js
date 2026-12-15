@@ -25,6 +25,13 @@
     return WH_SUPPORTED_TABS.has(viewId) || String(viewId || "").startsWith("m:");
   }
 
+  function isDemoNow() {
+    const boot = state.boot;
+    if (boot && typeof boot.is_demo === "boolean") return boot.is_demo;
+    const api = API();
+    return Boolean(api && api.isDemoQuery);
+  }
+
   function redirectToLoginIfUnauth(err) {
     const api = API();
     const msg = err && err.message ? String(err.message) : String(err || "");
@@ -35,7 +42,7 @@
           (!state.boot || /需要已认证|尚未登录|会话/.test(msg))) ||
         /401|未登录|登录已失效|过期/.test(msg));
     if (
-      !(api && api.isDemoQuery) &&
+      !isDemoNow() &&
       isUnauth &&
       api &&
       typeof api.redirectToLogin === "function"
@@ -109,7 +116,8 @@
       if (state.periodMode === "7d") subEl.textContent = "统计范围：近 7 天";
       else if (state.periodMode === "30d") subEl.textContent = "统计范围：近 30 天";
       else if (state.filters.period_start && state.filters.period_end) {
-        subEl.textContent = `统计范围：${state.filters.period_start} 至 ${API().addDays(state.filters.period_end, -1)}`;
+        const endDate = API().addDays(state.filters.period_end, -1);
+        subEl.textContent = `${state.filters.period_start} ~ ${endDate}`;
       } else {
         const cov = state.boot && state.boot.coverage_summary;
         subEl.textContent =
@@ -754,6 +762,9 @@
     bindEvents();
     try {
       state.boot = await API().get("/api/workbench/bootstrap");
+      if (API() && typeof API().setServerDemoMode === "function") {
+        API().setServerDemoMode(state.boot && state.boot.is_demo);
+      }
       const roleLbl = UI().ROLE_LABELS[state.boot.role] || state.boot.role || "";
       const pill = $("m-role-pill");
       if (pill && pill.dataset.smbUnifiedBound !== "1") {
@@ -770,7 +781,7 @@
       if (global.SMBAIAdvisor && typeof global.SMBAIAdvisor.init === "function") {
         global.SMBAIAdvisor.init({
           getRole: () => (state.boot && state.boot.role) || "boss",
-          isDemo: () => Boolean((state.boot && state.boot.is_demo) || API().isDemoQuery),
+          isDemo: () => isDemoNow(),
           getFilters: () => Object.assign({}, state.filters),
           goTab: (tabId) => {
             if (PRIMARY_NAV_IDS.has(tabId) || MORE_SUBVIEWS.has(tabId)) {
@@ -812,7 +823,7 @@
           .catch(() => {});
       }
     } catch (err) {
-      if (!API().isDemoQuery) {
+      if (!isDemoNow()) {
         try {
           const stResp = await fetch("/api/auth/status", { credentials: "same-origin" });
           if (stResp.ok) {

@@ -7,12 +7,13 @@ import json
 import os
 import re
 import sys
-from collections.abc import Awaitable, Callable, Iterable, MutableMapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping, MutableMapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from shangmao.auth.network_info import load_remote_access_config, resolve_remote_config_path
+from shangmao.security.startup_guard import is_loopback_host
 
 ASGIApp = Callable[
     [
@@ -24,6 +25,77 @@ ASGIApp = Callable[
 ]
 
 _HOST_CHAR_RE = re.compile(r"^[a-z0-9.\-:\[\]]+$")
+
+PROXY_FORWARD_HEADERS: tuple[str, ...] = (
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-forwarded-port",
+    "x-forwarded-server",
+    "x-real-ip",
+    "cf-connecting-ip",
+    "cf-ray",
+    "cf-visitor",
+    "true-client-ip",
+    "forwarded",
+    "via",
+)
+
+
+def has_proxy_forward_headers(headers: Mapping[str, str]) -> bool:
+    """判断请求头中是否携带任何反向代理/隧道转发标识。"""
+    lower_keys = {k.lower() for k in headers}
+    return any(hdr in lower_keys for hdr in PROXY_FORWARD_HEADERS)
+
+
+def is_direct_loopback_request(request: Any) -> bool:
+    """判断请求是否为未经过反代/隧道转发的纯本机回环直连。
+
+    同时校验：
+    1. 未携带任何反代/隧道转发头（含 X-Forwarded-* / CF-* / X-Real-IP / Forwarded / Via 等）；
+    2. 底层 TCP 对端地址严格为回环地址（仅 test/pytest 环境豁免 TestClient 的 testclient）；
+    3. HTTP Host 及若存在的 Origin / Referer 主机名均严格为回环地址（阻断无头 Nginx/frp/ssh -R
+       带公网域名 Host 或跨站来源访问本机受限入口）。
+    """
+    headers = request.headers
+    if has_proxy_forward_headers(headers):
+        return False
+    in_test = (
+        os.getenv("SMB_ENVIRONMENT", "").strip().lower() == "test"
+        or "pytest" in sys.modules
+    )
+    client = getattr(request, "client", None)
+    peer = (client.host if client else "") or ""
+    if not peer or peer == "testclient":
+        if not in_test:
+            return False
+    elif not is_loopback_host(peer):
+        return False
+
+    raw_host = headers.get("host", "")
+    norm_host = normalize_hostname(raw_host)
+    if norm_host is None:
+        return False
+    if norm_host == "testserver":
+        if not in_test:
+            return False
+    elif not is_loopback_host(norm_host):
+        return False
+
+    for hdr_name in ("origin", "referer"):
+        raw_url = (headers.get(hdr_name) or "").strip()
+        if not raw_url:
+            continue
+        parsed = urlparse(raw_url)
+        url_host = (parsed.hostname or "").strip().lower()
+        if not url_host:
+            return False
+        if url_host == "testserver":
+            if not in_test:
+                return False
+        elif not is_loopback_host(url_host):
+            return False
+    return True
 
 
 def normalize_hostname(raw_host: str) -> str | None:

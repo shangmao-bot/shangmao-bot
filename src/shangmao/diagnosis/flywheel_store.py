@@ -27,6 +27,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -56,6 +57,11 @@ _STAFF_ONLY_SKILLS: frozenset[str] = frozenset(
     {"sales_org_incentive_supply_diag", "credit_fueled_growth_or_stuffing"}
 )
 _BUMP_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _today_shanghai() -> date:
+    return datetime.now(_SHANGHAI_TZ).date()
 
 
 @dataclass(frozen=True)
@@ -252,10 +258,17 @@ def submit_diagnosis_feedback_db(
     actual_fault_stage: str = "",
     actual_reason: str = "",
     feedback_id: str | None = None,
+    as_of_date: date | None = None,
 ) -> dict[str, Any]:
     """提交一线三态反馈（adopted / reclassified / dismissed），自动防空话与脱敏校验。"""
     if decision not in _VALID_DECISIONS:
         raise ValueError(f"非法反馈状态: {decision!r}，仅支持 adopted / reclassified / dismissed")
+    max_feedback_date = as_of_date if as_of_date is not None else _today_shanghai()
+    if feedback_date > max_feedback_date:
+        raise ValueError(
+            f"反馈日期 {feedback_date.isoformat()} 不得晚于当前业务日/上界日期 "
+            f"{max_feedback_date.isoformat()}"
+        )
 
     snap_row = (
         session.execute(
@@ -396,10 +409,15 @@ def backfill_diagnosis_outcomes_db(
                 WHERE f.tenant_id = :t
                   AND f.outcome_status = 'pending'
                   AND s.observation_date <= :cutoff
+                  AND f.feedback_date <= :as_of
                 ORDER BY s.observation_date ASC, f.id ASC
                 """
             ),
-            {"t": tenant_id, "cutoff": as_of_date - timedelta(days=7)},
+            {
+                "t": tenant_id,
+                "cutoff": as_of_date - timedelta(days=7),
+                "as_of": as_of_date,
+            },
         )
         .mappings()
         .all()
@@ -448,16 +466,42 @@ def backfill_diagnosis_outcomes_db(
             session.execute(
                 text(
                     """
-                    SELECT COUNT(DISTINCT o.order_id) AS cnt,
+                    WITH rev_order AS (
+                        SELECT rv.original_doc_id,
+                               COALESCE(
+                                   SUM(CASE WHEN rl.line_id IS NOT NULL AND NOT rl.is_free_gift
+                                            THEN rl.base_qty ELSE 0 END),
+                                   0
+                               ) AS rev_qty,
+                               BOOL_OR(rl.line_id IS NULL) AS has_header_rev
+                        FROM std_sales_orders rv
+                        LEFT JOIN std_sales_order_lines rl ON rl.order_id = rv.order_id
+                        WHERE rv.tenant_id = :t AND rv.is_reversal AND rv.order_status = 'confirmed'
+                          AND rv.original_doc_id IS NOT NULL AND rv.business_date <= :d1
+                        GROUP BY rv.original_doc_id
+                    ),
+                    orig AS (
+                        SELECT o.order_id, o.doc_no, o.business_date,
+                               SUM(CASE WHEN NOT l.is_free_gift THEN l.base_qty ELSE 0 END)
+                                   AS orig_qty
+                        FROM std_sales_orders o
+                        JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                        WHERE o.tenant_id = :t
+                          AND o.order_status = 'confirmed'
+                          AND NOT o.is_reversal
+                          AND COALESCE(o.delivery_store_id, o.billing_customer_id) = ANY(:cids)
+                          AND o.business_date > :d0 AND o.business_date <= :d1
+                        GROUP BY o.order_id, o.doc_no, o.business_date
+                    )
+                    SELECT COUNT(*) AS cnt,
                            (ARRAY_AGG(o.doc_no ORDER BY o.business_date DESC, o.order_id DESC))[1]
                                AS last_doc,
                            MAX(o.business_date) AS last_date
-                    FROM std_sales_orders o
-                    WHERE o.tenant_id = :t
-                      AND o.order_status = 'confirmed'
-                      AND NOT o.is_reversal
-                      AND COALESCE(o.delivery_store_id, o.billing_customer_id) = ANY(:cids)
-                      AND o.business_date > :d0 AND o.business_date <= :d1
+                    FROM orig o
+                    LEFT JOIN rev_order rv ON rv.original_doc_id = o.order_id
+                    WHERE o.orig_qty > 0
+                      AND NOT COALESCE(rv.has_header_rev, FALSE)
+                      AND COALESCE(rv.rev_qty, 0) < o.orig_qty
                     """
                 ),
                 {"t": tenant_id, "cids": cids, "d0": outcome_start, "d1": win_end},
@@ -500,19 +544,56 @@ def backfill_diagnosis_outcomes_db(
                 session.execute(
                     text(
                         """
-                        SELECT COUNT(DISTINCT o.order_id) AS cnt,
+                        WITH rev_order AS (
+                            SELECT rv.original_doc_id,
+                                   COALESCE(
+                                       SUM(CASE WHEN rl.line_id IS NOT NULL AND NOT rl.is_free_gift
+                                                THEN rl.base_qty ELSE 0 END),
+                                       0
+                                   ) AS rev_qty,
+                                   COALESCE(
+                                       SUM(CASE WHEN rl.line_id IS NOT NULL
+                                                 AND NOT rl.is_free_gift AND p.sku = :sku
+                                                THEN rl.base_qty ELSE 0 END),
+                                       0
+                                   ) AS rev_sku_qty,
+                                   BOOL_OR(rl.line_id IS NULL) AS has_header_rev
+                            FROM std_sales_orders rv
+                            LEFT JOIN std_sales_order_lines rl ON rl.order_id = rv.order_id
+                            LEFT JOIN std_products p ON p.product_id = rl.product_id
+                            WHERE rv.tenant_id = :t AND rv.is_reversal
+                              AND rv.order_status = 'confirmed'
+                              AND rv.original_doc_id IS NOT NULL
+                              AND rv.business_date <= :d1
+                            GROUP BY rv.original_doc_id
+                        ),
+                        orig AS (
+                            SELECT o.order_id, o.doc_no, o.business_date,
+                                   SUM(CASE WHEN NOT l.is_free_gift THEN l.base_qty ELSE 0 END)
+                                       AS orig_qty,
+                                   SUM(CASE WHEN NOT l.is_free_gift AND p.sku = :sku
+                                            THEN l.base_qty ELSE 0 END) AS orig_sku_qty
+                            FROM std_sales_orders o
+                            JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                            JOIN std_products p ON p.product_id = l.product_id
+                            WHERE o.tenant_id = :t
+                              AND o.order_status = 'confirmed'
+                              AND NOT o.is_reversal
+                              AND COALESCE(o.delivery_store_id, o.billing_customer_id) = ANY(:cids)
+                              AND o.business_date > :d0 AND o.business_date <= :d1
+                            GROUP BY o.order_id, o.doc_no, o.business_date
+                        )
+                        SELECT COUNT(*) AS cnt,
                                (ARRAY_AGG(o.doc_no ORDER BY
                                    o.business_date DESC, o.order_id DESC))[1] AS last_doc,
                                MAX(o.business_date) AS last_date
-                        FROM std_sales_orders o
-                        JOIN std_sales_order_lines l ON l.order_id = o.order_id
-                        JOIN std_products p ON p.product_id = l.product_id
-                        WHERE o.tenant_id = :t
-                          AND o.order_status = 'confirmed'
-                          AND NOT o.is_reversal
-                          AND COALESCE(o.delivery_store_id, o.billing_customer_id) = ANY(:cids)
-                          AND p.sku = :sku
-                          AND o.business_date > :d0 AND o.business_date <= :d1
+                        FROM orig o
+                        LEFT JOIN rev_order rv ON rv.original_doc_id = o.order_id
+                        WHERE o.orig_qty > 0
+                          AND NOT COALESCE(rv.has_header_rev, FALSE)
+                          AND COALESCE(rv.rev_qty, 0) < o.orig_qty
+                          AND o.orig_sku_qty > 0
+                          AND COALESCE(rv.rev_sku_qty, 0) < o.orig_sku_qty
                         """
                     ),
                     {
@@ -694,7 +775,7 @@ def backfill_diagnosis_outcomes_db(
 
 
 def _load_persisted_snapshots_and_feedbacks(
-    session: Session, tenant_id: str
+    session: Session, tenant_id: str, *, as_of_date: date | None = None
 ) -> tuple[list[DiagnosisSnapshot], list[FeedbackRecord], dict[str, date | None]]:
     s_rows = (
         session.execute(
@@ -706,10 +787,11 @@ def _load_persisted_snapshots_and_feedbacks(
                        evidence_fingerprint, data_authenticity
                 FROM diag_snapshots
                 WHERE tenant_id = :t
+                  AND (CAST(:as_of AS date) IS NULL OR observation_date <= CAST(:as_of AS date))
                 ORDER BY observation_date ASC, id ASC
                 """
             ),
-            {"t": tenant_id},
+            {"t": tenant_id, "as_of": as_of_date},
         )
         .mappings()
         .all()
@@ -746,10 +828,11 @@ def _load_persisted_snapshots_and_feedbacks(
                        outcome_evidence_ref
                 FROM diag_feedbacks
                 WHERE tenant_id = :t
+                  AND (CAST(:as_of AS date) IS NULL OR feedback_date <= CAST(:as_of AS date))
                 ORDER BY feedback_date ASC, id ASC
                 """
             ),
-            {"t": tenant_id},
+            {"t": tenant_id, "as_of": as_of_date},
         )
         .mappings()
         .all()
@@ -806,22 +889,49 @@ def _run_erp_threshold_horse_race_db(
         hi=Decimal("2.5"),
     )
 
-    # 1) 严格 cutoff_date 及之前的门店订单日期序列
+    # 1) 严格 cutoff_date 及之前的门店订单日期序列（CTE 预聚合替代相关子查询）
     hist_rows = (
         session.execute(
             text(
                 """
-                SELECT v.canonical_key, o.business_date
-                FROM std_sales_orders o
-                JOIN v_canonical_customers v
-                  ON v.tenant_id = o.tenant_id
-                 AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
-                WHERE o.tenant_id = :t
-                  AND o.order_status = 'confirmed'
-                  AND NOT o.is_reversal
-                  AND o.business_date >= :d0 AND o.business_date <= :cut
-                GROUP BY v.canonical_key, o.business_date
-                ORDER BY v.canonical_key ASC, o.business_date ASC
+                WITH rev_order AS (
+                    SELECT rv.original_doc_id AS order_id,
+                           BOOL_OR(rl.line_id IS NULL) AS has_header_rev,
+                           COALESCE(
+                               SUM(CASE WHEN rl.line_id IS NOT NULL AND NOT rl.is_free_gift
+                                        THEN rl.base_qty ELSE 0 END),
+                               0
+                           ) AS rev_qty
+                    FROM std_sales_orders rv
+                    LEFT JOIN std_sales_order_lines rl ON rl.order_id = rv.order_id
+                    WHERE rv.tenant_id = :t AND rv.is_reversal
+                      AND rv.order_status = 'confirmed'
+                      AND rv.original_doc_id IS NOT NULL
+                      AND rv.business_date <= :cut
+                    GROUP BY rv.original_doc_id
+                ),
+                orig_order AS (
+                    SELECT o.order_id, v.canonical_key, o.business_date,
+                           SUM(CASE WHEN NOT l.is_free_gift THEN l.base_qty ELSE 0 END) AS orig_qty
+                    FROM std_sales_orders o
+                    JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                    JOIN v_canonical_customers v
+                      ON v.tenant_id = o.tenant_id
+                     AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
+                    WHERE o.tenant_id = :t
+                      AND o.order_status = 'confirmed'
+                      AND NOT o.is_reversal
+                      AND o.business_date >= :d0 AND o.business_date <= :cut
+                    GROUP BY o.order_id, v.canonical_key, o.business_date
+                )
+                SELECT oo.canonical_key, oo.business_date
+                FROM orig_order oo
+                LEFT JOIN rev_order ro ON ro.order_id = oo.order_id
+                WHERE oo.orig_qty > 0
+                  AND NOT COALESCE(ro.has_header_rev, FALSE)
+                  AND COALESCE(ro.rev_qty, 0) < oo.orig_qty
+                GROUP BY oo.canonical_key, oo.business_date
+                ORDER BY oo.canonical_key ASC, oo.business_date ASC
                 """
             ),
             {"t": tenant_id, "d0": lookback_start, "cut": cutoff_date},
@@ -833,20 +943,47 @@ def _run_erp_threshold_horse_race_db(
     for r in hist_rows:
         by_store.setdefault(str(r["canonical_key"]), []).append(r["business_date"])
 
-    # 2) 严格 cutoff_date 之后 (cut, outcome_end] 真实复购情况（客观裁判标签）
+    # 2) 严格 cutoff_date 之后 (cut, outcome_end] 真实复购情况（客观裁判标签，CTE 预聚合）
     post_set = set(
         session.execute(
             text(
                 """
-                SELECT DISTINCT v.canonical_key
-                FROM std_sales_orders o
-                JOIN v_canonical_customers v
-                  ON v.tenant_id = o.tenant_id
-                 AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
-                WHERE o.tenant_id = :t
-                  AND o.order_status = 'confirmed'
-                  AND NOT o.is_reversal
-                  AND o.business_date > :cut AND o.business_date <= :end_d
+                WITH rev_order AS (
+                    SELECT rv.original_doc_id AS order_id,
+                           BOOL_OR(rl.line_id IS NULL) AS has_header_rev,
+                           COALESCE(
+                               SUM(CASE WHEN rl.line_id IS NOT NULL AND NOT rl.is_free_gift
+                                        THEN rl.base_qty ELSE 0 END),
+                               0
+                           ) AS rev_qty
+                    FROM std_sales_orders rv
+                    LEFT JOIN std_sales_order_lines rl ON rl.order_id = rv.order_id
+                    WHERE rv.tenant_id = :t AND rv.is_reversal
+                      AND rv.order_status = 'confirmed'
+                      AND rv.original_doc_id IS NOT NULL
+                      AND rv.business_date <= :end_d
+                    GROUP BY rv.original_doc_id
+                ),
+                orig_order AS (
+                    SELECT o.order_id, v.canonical_key,
+                           SUM(CASE WHEN NOT l.is_free_gift THEN l.base_qty ELSE 0 END) AS orig_qty
+                    FROM std_sales_orders o
+                    JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                    JOIN v_canonical_customers v
+                      ON v.tenant_id = o.tenant_id
+                     AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
+                    WHERE o.tenant_id = :t
+                      AND o.order_status = 'confirmed'
+                      AND NOT o.is_reversal
+                      AND o.business_date > :cut AND o.business_date <= :end_d
+                    GROUP BY o.order_id, v.canonical_key
+                )
+                SELECT DISTINCT oo.canonical_key
+                FROM orig_order oo
+                LEFT JOIN rev_order ro ON ro.order_id = oo.order_id
+                WHERE oo.orig_qty > 0
+                  AND NOT COALESCE(ro.has_header_rev, FALSE)
+                  AND COALESCE(ro.rev_qty, 0) < oo.orig_qty
                 """
             ),
             {"t": tenant_id, "cut": cutoff_date, "end_d": outcome_end},
@@ -1105,7 +1242,7 @@ def run_flywheel_learning_cycle_db(
 
     # 2) 加载全部持久化快照与三态反馈
     snapshots, feedbacks, outcome_dates = _load_persisted_snapshots_and_feedbacks(
-        session, tenant_id
+        session, tenant_id, as_of_date=as_of_date
     )
     created_proposals: list[dict[str, Any]] = []
     backtest_runs: list[dict[str, Any]] = []
@@ -1238,14 +1375,20 @@ def run_flywheel_learning_cycle_db(
         for fb in evaluated_fbs:
             sp = pair_snaps.get(fb.snapshot_id)
             od = outcome_dates.get(fb.feedback_id)
-            if sp is not None and od is not None and od > sp.as_of_date:
+            if (
+                sp is not None
+                and od is not None
+                and od > sp.as_of_date
+                and sp.as_of_date <= as_of_date
+                and od <= as_of_date
+            ):
                 valid_pairs.append((sp, fb, od))
         if not valid_pairs:
             continue
 
         # 因果滚动时间切分（Walk-Forward）：全部满足 observation_date < outcome_date 的样本均参与，
         # 仅允许引用早于当条 observation_date 的历史改判经验（严防跨样本/未来信息泄露）
-        fb_cutoff = max(sp.as_of_date for sp, _fb, _od in valid_pairs)
+        fb_cutoff = min(max(sp.as_of_date for sp, _fb, _od in valid_pairs), as_of_date)
         eligible_pairs = list(valid_pairs)
 
         eligible_fbs = [fb for _sp, fb, _od in eligible_pairs]
@@ -1645,12 +1788,18 @@ def approve_learning_proposal_db(
             "仅 pending_human_promotion 允许签认升级"
         )
 
-    # 审批时二次独立复核四道门禁（防绕过回测或人工改库状态直接晋级）
+    # 审批时二次独立复核四道门禁（防绕过回测、清空 gate_results_json 或人工改库直接晋级）
+    # 注意：gate_human_signoff_ok=False 表示“尚待人工签认”，正是本次审批动作要闭合的门禁，
+    # 不得视作自动化门禁失败造成审批死锁；其余必填自动化门禁必须显式为 True（严禁缺键放行）。
     gate_results = dict(prop["gate_results_json"] or {})
+    if not gate_results:
+        raise ValueError(
+            f"提案 {proposal_id} 缺少安全门禁校验记录（gate_results_json 为空），拒绝签认"
+        )
     failed_gates = [
         k
         for k, v in gate_results.items()
-        if isinstance(v, bool) and v is False
+        if isinstance(v, bool) and v is False and k != "gate_human_signoff_ok"
     ]
     if failed_gates:
         raise ValueError(
@@ -1659,13 +1808,41 @@ def approve_learning_proposal_db(
     if isinstance(gate_results.get("passed"), bool) and not gate_results["passed"]:
         raise ValueError(f"提案 {proposal_id} 综合门禁未通过，拒绝签认")
 
+    prop_kind = str(prop["proposal_kind"])
+    if prop_kind in ("threshold_tuning", "candidate_case_pack"):
+        trio_a = (
+            gate_results.get("gate_backtest_ok") is True
+            and gate_results.get("gate_regression_ok") is True
+            and gate_results.get("gate_hygiene_ok") is True
+        )
+        trio_b = (
+            (
+                gate_results.get("gate_1_time_split_backtest") is True
+                or gate_results.get("gate_1_sample_and_improvement") is True
+            )
+            and gate_results.get("gate_2_regression_zero_break") is True
+            and gate_results.get("gate_3_safety_and_desensitized") is True
+        )
+        if not (trio_a or trio_b):
+            raise ValueError(
+                f"提案 {proposal_id} 缺少必填自动化门禁通过证明"
+                "（须同时满足回测/零回归/脱敏三道门禁为 True），拒绝签认"
+            )
+    elif prop_kind == "new_tool_incubation":
+        hyg_ok = (
+            gate_results.get("hygiene_ok") is True
+            or gate_results.get("gate_hygiene_ok") is True
+        )
+        if not hyg_ok or bool(gate_results.get("hygiene_issues")):
+            raise ValueError(f"提案 {proposal_id} 缺少脱敏与合规门禁通过证明，拒绝签认")
+
     skill_id = str(prop["skill_id"])
     target_ver = str(prop["target_version"])
     payload = dict(prop["payload_json"] or {})
     if contains_sensitive_sales_keys(payload):
         raise ValueError(f"提案 {proposal_id} 载荷包含受限敏感财务键，拒绝签认")
     bt_run_id = str(prop.get("backtest_run_id") or "").strip()
-    if prop["proposal_kind"] in ("threshold_tuning", "candidate_case_pack") and bt_run_id:
+    if prop_kind in ("threshold_tuning", "candidate_case_pack") and bt_run_id:
         bt_status = session.execute(
             text(
                 "SELECT gate_status FROM diag_backtest_runs"
@@ -1673,9 +1850,9 @@ def approve_learning_proposal_db(
             ),
             {"t": tenant_id, "rid": bt_run_id},
         ).scalar_one_or_none()
-        if bt_status is not None and str(bt_status) != "passed":
+        if bt_status is None or str(bt_status) != "passed":
             raise ValueError(
-                f"提案 {proposal_id} 关联回测 {bt_run_id} 状态为 {bt_status!r}，"
+                f"提案 {proposal_id} 关联回测 {bt_run_id} 不存在或状态为 {bt_status!r}，"
                 "需 passed 才允许签认"
             )
     new_params = dict(payload.get("params") or {})
@@ -1757,6 +1934,7 @@ def approve_learning_proposal_db(
             },
         )
 
+    gate_results["gate_human_signoff_ok"] = True
     session.execute(
         text(
             """
@@ -1766,6 +1944,7 @@ def approve_learning_proposal_db(
                 approved_at = now(),
                 decision_note = :note,
                 rollback_to_version = :rb,
+                gate_results_json = CAST(:gj AS jsonb),
                 updated_at = now()
             WHERE tenant_id = :t AND proposal_id = :pid
             """
@@ -1776,6 +1955,7 @@ def approve_learning_proposal_db(
             "aby": approved_by.strip(),
             "note": decision_note.strip()[:300],
             "rb": rollback_anchor,
+            "gj": json.dumps(gate_results, ensure_ascii=False),
         },
     )
     return {
@@ -1925,6 +2105,81 @@ def rollback_skill_policy_db(
     }
 
 
+_STRUCTURAL_EXPORT_KEYS: frozenset[str] = frozenset(
+    {
+        "schema_version",
+        "source_system",
+        "target_kb_endpoint",
+        "pack_kind",
+        "proposal_kind",
+        "skill_id",
+        "tool_id",
+        "broken_stage",
+        "channel_pattern",
+        "lesson_kind",
+        "usage",
+        "status",
+        "ontology_layer",
+        "strategy_domain",
+        "knowledge_form",
+        "category_l1_code",
+        "channel_l1_code",
+        "scale_band_coarse",
+        "city_tier_3band",
+        "erp_family",
+    }
+)
+
+
+def _scrub_master_terms_ci(text_val: str, master_terms: list[str]) -> str:
+    """按 NFKC + 大小写无关口径替换主数据词项（与 scan_export_text_fail_closed 对齐）。"""
+    import re as _re
+    import unicodedata as _ud
+
+    cleaned = _ud.normalize("NFKC", text_val)
+    for term in master_terms:
+        t = _ud.normalize("NFKC", str(term or "")).strip()
+        if len(t) < 2:
+            continue
+        if t.isascii() and t.isalnum() and len(t) <= 4:
+            pat = _re.compile(r"(?<![A-Za-z0-9])" + _re.escape(t) + r"(?![A-Za-z0-9])", _re.I)
+        else:
+            pat = _re.compile(_re.escape(t), _re.I)
+        cleaned = pat.sub("[已脱敏]", cleaned)
+    return cleaned
+
+
+def _sanitize_export_value(
+    value: Any, *, master_terms: list[str], _field_key: str | None = None
+) -> Any:
+    """递归脱敏导出包中的全部自由文本字符串，固定协议结构字段免遭短 ASCII 用户名误伤。"""
+    if isinstance(value, str):
+        if _field_key in _STRUCTURAL_EXPORT_KEYS:
+            return value
+        cleaned = _scrub_master_terms_ci(_scrub_blindspot_text(value), master_terms)
+        from shangmao.diagnosis.kb_feedback_v3 import scan_export_text_fail_closed
+
+        reasons = scan_export_text_fail_closed(
+            cleaned, master_terms=master_terms, max_chars=10000
+        )
+        if "pii_or_path_detected" in reasons or "master_entity_leak" in reasons:
+            raise PermissionError(
+                "跨端知识库回流包命中 PII 或主数据实名残留，已 Fail-Closed 阻断导出"
+            )
+        return cleaned
+    if isinstance(value, dict):
+        return {
+            k: _sanitize_export_value(v, master_terms=master_terms, _field_key=str(k))
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [
+            _sanitize_export_value(v, master_terms=master_terms, _field_key=_field_key)
+            for v in value
+        ]
+    return value
+
+
 def export_desensitized_kb_sync_pack_db(
     session: Session,
     tenant_id: str,
@@ -1935,12 +2190,17 @@ def export_desensitized_kb_sync_pack_db(
 ) -> dict[str, Any]:
     """导出严格脱敏跨端回流包（1:1 对齐知识库 /v1/skills/incubations，零客户真名与金额）。"""
     from shangmao.config import config_directory
-    from shangmao.diagnosis.kb_feedback_v3 import check_kb_feedback_export_gate
+    from shangmao.diagnosis.kb_feedback_v3 import (
+        check_kb_feedback_export_gate,
+        collect_tenant_master_terms_db,
+    )
 
     resolved_cfg = config_dir if config_dir is not None else config_directory()
     check_kb_feedback_export_gate(tenant_id, config_dir=resolved_cfg)
     if role not in BOSS_APPROVAL_ROLES:
         raise PermissionError(f"403: 仅老板/管理员可导出脱敏知识库回流包（当前岗位：{role}）")
+
+    master_terms = collect_tenant_master_terms_db(session, tenant_id)
 
     rows = (
         session.execute(
@@ -1970,11 +2230,8 @@ def export_desensitized_kb_sync_pack_db(
         if r["proposal_kind"] == "new_tool_incubation":
             kb_item = payload.get("kb_incubation_payload")
             if isinstance(kb_item, dict):
-                # 二次纵深脱敏，确保绝无 PII / 金额 / 空话泄露到外部知识库
-                safe_item = {
-                    k: (_scrub_blindspot_text(v) if isinstance(v, str) else v)
-                    for k, v in kb_item.items()
-                }
+                # 二次纵深脱敏，递归覆盖所有 dict 值与 list 元素，绝无 PII/实名/金额泄露
+                safe_item = _sanitize_export_value(kb_item, master_terms=master_terms)
                 kb_incubations.append(safe_item)
                 exported_ids.append(str(r["proposal_id"]))
         elif r["proposal_kind"] == "candidate_case_pack":
@@ -1991,8 +2248,11 @@ def export_desensitized_kb_sync_pack_db(
                             "lesson_kind": str(c.get("lesson_kind") or "counter_example"),
                             "usage": "hypothesis_only",
                             "is_fact_override": False,
-                            "candidate_explanation": _scrub_blindspot_text(
-                                str(c.get("candidate_explanation") or "")
+                            "candidate_explanation": str(
+                                _sanitize_export_value(
+                                    str(c.get("candidate_explanation") or ""),
+                                    master_terms=master_terms,
+                                )
                             ),
                         }
                     )
@@ -2022,7 +2282,8 @@ def export_desensitized_kb_sync_pack_db(
         "incubation_proposals": kb_incubations,
         "generic_mechanism_lessons": generic_lessons,
     }
-    # 最终敏感字段防线核查
+    # 最终全量递归脱敏与敏感字段防线核查
+    out = _sanitize_export_value(out, master_terms=master_terms)
     if contains_sensitive_sales_keys(out):
         raise PermissionError("跨端知识库回流包命中敏感字段防线，已 Fail-Closed 阻断导出")
     return out

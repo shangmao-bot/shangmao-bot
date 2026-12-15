@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -33,6 +34,7 @@ def _make_mock_client(
     key: str = "TEST_SECRET_AMAP_KEY_XYZ",
     monthly_cap: int = 100,
     max_qps: float = 2.5,
+    quota_state_path: Path | None = None,
 ) -> tuple[AmapClient, list[float]]:
     sleeps: list[float] = []
     now_ref = [100.0]
@@ -53,6 +55,7 @@ def _make_mock_client(
         http_client=http_cli,
         clock=_clock,
         sleeper=_sleep,
+        quota_state_path=quota_state_path,
     )
     return client, sleeps
 
@@ -70,7 +73,7 @@ def test_amap_doctor_and_missing_key_fail_closed(monkeypatch: pytest.MonkeyPatch
     assert "ENT_KEY_1234567890" not in json.dumps(info2)
 
 
-def test_amap_qps_throttle_quota_cap_and_error_redaction() -> None:
+def test_amap_qps_throttle_quota_cap_and_error_redaction(tmp_path: Path) -> None:
     secret_key = "SUPER_SECRET_KEY_999"
 
     def _handler(request: httpx.Request) -> httpx.Response:
@@ -81,7 +84,13 @@ def test_amap_qps_throttle_quota_cap_and_error_redaction() -> None:
             )
         return httpx.Response(200, json={"status": "1", "count": "3", "pois": []})
 
-    client, sleeps = _make_mock_client(_handler, key=secret_key, monthly_cap=3, max_qps=2.5)
+    client, sleeps = _make_mock_client(
+        _handler,
+        key=secret_key,
+        monthly_cap=3,
+        max_qps=2.5,
+        quota_state_path=tmp_path / "amap_quota.json",
+    )
     # 2.5 QPS -> min interval 0.4s between calls
     client.around_search(118.1, 31.2, types="120300")
     client.around_search(118.1, 31.2, types="120200")
@@ -112,7 +121,7 @@ def test_500m_grid_sharing_saves_over_75_percent_calls() -> None:
     assert est.fits_monthly_cap is True
 
 
-def test_collect_grid_prior_buckets_and_quadtree_splits_at_200() -> None:
+def test_collect_grid_prior_buckets_and_quadtree_splits_at_200(tmp_path: Path) -> None:
     split_calls = 0
 
     def _handler(request: httpx.Request) -> httpx.Response:
@@ -157,7 +166,9 @@ def test_collect_grid_prior_buckets_and_quadtree_splits_at_200() -> None:
             },
         )
 
-    client, _ = _make_mock_client(_handler, monthly_cap=100)
+    client, _ = _make_mock_client(
+        _handler, monthly_cap=100, quota_state_path=tmp_path / "amap_quota.json"
+    )
     gkey = coord_to_grid_key(118.101, 31.201)
     fb, cb = collect_grid_prior(client, gkey)
     assert fb["office"] == "gt_10"

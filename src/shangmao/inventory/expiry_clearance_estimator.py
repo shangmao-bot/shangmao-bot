@@ -26,6 +26,8 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from shangmao.reconcile.cost_evidence import snapshot_effective_unit_cost_sql
+
 _FINANCE_COST_ROLES: frozenset[str] = frozenset({"boss", "finance", "admin"})
 _ALLOWED_ROLES: frozenset[str] = frozenset({"boss", "finance", "admin", "ops", "scm"})
 _VALID_TIERS: tuple[str, ...] = (
@@ -61,6 +63,18 @@ def _round_cents(value: Decimal) -> int:
     with localcontext() as ctx:
         ctx.prec = 28
         return int(value.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def _parse_positive_unit_cost(raw: Any) -> Decimal | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        dec = Decimal(str(raw))
+    except (InvalidOperation, ValueError):
+        return None
+    if not dec.is_finite() or dec <= 0:
+        return None
+    return dec
 
 
 def _require_rls_context(session: Session, tenant_id: str) -> tuple[str, str, str]:
@@ -542,12 +556,16 @@ def evaluate_expiry_clearance(
         )
 
     # 3) 读取每个 warehouse×product 最新库存快照（防止已被新快照取代的旧效期行被重算为并发批次）
+    # 成本口径复用 0038 快照证据：missing/conflict 一律 NULL，无批次优先账面总值/快照单价，
+    # 仅 cost_source IS NULL 才兼容回退产品主档单价；有批次优先批次单价。
+    snap_cost_sql = snapshot_effective_unit_cost_sql("s", "p", "lot")
     inv_rows = session.execute(
         text(
-            """
+            f"""
 WITH latest AS (
     SELECT DISTINCT ON (warehouse_id, product_id)
-           snapshot_id, warehouse_id, product_id, on_hand, expiry_date, expiry_lots
+           snapshot_id, warehouse_id, product_id, on_hand, expiry_date, expiry_lots,
+           book_value_cents, unit_cost_cents, cost_source
     FROM std_inventory_snapshots
     WHERE tenant_id = :t AND snapshot_date <= :as_of
     ORDER BY warehouse_id, product_id, snapshot_date DESC, snapshot_id DESC
@@ -557,7 +575,7 @@ SELECT s.snapshot_id, s.warehouse_id, s.product_id,
        CASE WHEN s.expiry_lots IS NULL THEN s.expiry_date ELSE lot.expiry_date END,
        w.name AS warehouse_name, w.warehouse_type, w.is_sellable,
        p.sku, p.name AS product_name,
-       CASE WHEN s.expiry_lots IS NULL THEN p.unit_cost_cents ELSE lot.unit_cost_cents END,
+       {snap_cost_sql} AS unit_cost_cents,
        p.attr_tags, s.expiry_date AS earliest
 FROM latest s
 LEFT JOIN LATERAL jsonb_to_recordset(s.expiry_lots)
@@ -647,8 +665,11 @@ LEFT JOIN std_products p ON p.product_id = s.product_id AND p.tenant_id = :t
                 )
                 continue
             rem_days = (expiry_dt - as_of_date).days
-            raw_cost = int(cost_raw) if cost_raw is not None and int(cost_raw) > 0 else None
-            raw_book = _round_cents(on_hand * Decimal(raw_cost)) if raw_cost is not None else None
+            unit_cost_dec = _parse_positive_unit_cost(cost_raw)
+            raw_cost = _round_cents(unit_cost_dec) if unit_cost_dec is not None else None
+            raw_book = (
+                _round_cents(on_hand * unit_cost_dec) if unit_cost_dec is not None else None
+            )
             if raw_cost is None:
                 tier_missing_cost_counts["damaged_isolated"] += 1
             else:
@@ -731,8 +752,11 @@ LEFT JOIN std_products p ON p.product_id = s.product_id AND p.tenant_id = :t
             missing_shelf_life_count += 1
             batch_discs.append("缺保质期总天数，按绝对剩余天数分档（未猜测总保质期）")
 
-        raw_cost = int(cost_raw) if cost_raw is not None and int(cost_raw) > 0 else None
-        raw_book = _round_cents(on_hand * Decimal(raw_cost)) if raw_cost is not None else None
+        unit_cost_dec = _parse_positive_unit_cost(cost_raw)
+        raw_cost = _round_cents(unit_cost_dec) if unit_cost_dec is not None else None
+        raw_book = (
+            _round_cents(on_hand * unit_cost_dec) if unit_cost_dec is not None else None
+        )
         if raw_cost is None:
             tier_missing_cost_counts[tier] += 1
             missing_cost_discs.append(

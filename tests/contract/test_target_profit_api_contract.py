@@ -223,6 +223,16 @@ def _seed_tp_api_tenant(seed: Any, tmp_path: Path) -> tuple[str, Path]:
                 ),
                 {"t": t, "c": cid, "r": rep, "vf": vf, "vt": vt, "src": src, "b": bid},
             )
+        for cov_day in ("2026-09-05", "2026-09-08", "2026-09-12", "2026-09-15"):
+            for dom in ("returns", "sales_lines"):
+                s.execute(
+                    text(
+                        "INSERT INTO sync_batch_coverage ("
+                        " tenant_id, batch_id, domain, business_date, status, reason"
+                        ") VALUES (:t, :b, :d, CAST(:bd AS date), 'complete', 'tp-api-test')"
+                    ),
+                    {"t": t, "b": bid, "d": dom, "bd": cov_day},
+                )
     return t, cfg
 
 

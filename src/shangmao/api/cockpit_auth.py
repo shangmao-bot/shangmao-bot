@@ -11,6 +11,7 @@ from fastapi.responses import RedirectResponse
 from fastapi.security import HTTPBasicCredentials
 from sqlalchemy.exc import SQLAlchemyError
 
+from shangmao.auth.host_guard import is_direct_loopback_request
 from shangmao.auth.service import has_any_admin
 from shangmao.auth.sessions import SESSION_COOKIE_NAME, validate_token
 from shangmao.auth.viewer import (
@@ -34,7 +35,6 @@ from shangmao.db.engine import app_engine
 from shangmao.db.session import system_session
 from shangmao.demo import DEMO_IDENTITY
 from shangmao.im.notes import IdentityUnknown, resolve_identity
-from shangmao.security.startup_guard import is_loopback_host
 
 __all__ = [
     "ALL_ROLES",
@@ -68,10 +68,7 @@ def _extract_bearer_token(request: Request) -> str | None:
 def _is_local_basic_peer_allowed(request: Request) -> bool:
     if os.getenv("SMB_LOCAL_BASIC_ALLOW_NON_LOOPBACK") == "1":
         return True
-    peer = request.client.host if request.client else ""
-    if not peer or peer == "testclient":
-        return True
-    return is_loopback_host(peer)
+    return is_direct_loopback_request(request)
 
 
 def resolve_viewer(

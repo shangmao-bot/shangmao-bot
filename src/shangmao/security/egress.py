@@ -17,6 +17,7 @@ V2-WO-00 守门加固（只增不改，既有接口与行为保持不变）：
 
 from __future__ import annotations
 
+import os
 import re
 import unicodedata
 from collections.abc import Mapping, Sequence
@@ -26,6 +27,151 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+
+_TRUTHY_FLAGS: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+_TENANT_CONFIG_PARENT_DIRS: tuple[str, ...] = ("customers", "tenants")
+
+
+def is_global_zero_egress_enabled() -> bool:
+    """检查全局环境变量 SMB_ZERO_EGRESS 是否开启。"""
+    return os.environ.get("SMB_ZERO_EGRESS", "").strip().lower() in _TRUTHY_FLAGS
+
+
+_TENANT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+_LOCK_FILENAME = "effective_config.lock.yaml"
+INVISIBLE_AND_CTRL_RE = re.compile(
+    r"[\x00-\x1f\x7f\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e"
+    r"\u2060-\u2064\u2066-\u206f\ufeff]"
+)
+
+
+def strip_invisible_and_ctrl(text: str, *, preserve_whitespace: bool = True) -> str:
+    """移除全部不可见格式字符（Unicode Cf）与 ASCII 控制字符，默认保留 \\n/\\r/\\t 供脱敏器复用。"""
+    if not text:
+        return text
+    keep = "\n\r\t" if preserve_whitespace else ""
+
+    def _is_stripped(ch: str) -> bool:
+        code = ord(ch)
+        if code < 32 and ch not in keep:
+            return True
+        if code == 127:
+            return True
+        return ch in "\u00ad\u2060" or unicodedata.category(ch) == "Cf"
+
+    if not any(_is_stripped(ch) for ch in text):
+        return text
+    return "".join(ch for ch in text if not _is_stripped(ch))
+
+
+@dataclass(frozen=True)
+class EgressLockStatus:
+    """结构化零外传锁定状态（区分全局 SMB_ZERO_EGRESS 与租户 V2 策略锁）。"""
+
+    locked: bool
+    reason: str
+    global_env_locked: bool
+    tenant_v2_locked: bool
+
+
+def check_zero_egress_status(
+    tenant_id: str | None = None, config_dir: Path | None = None
+) -> EgressLockStatus:
+    """全仓统一的 Fail-Closed 零外传门禁（返回结构化锁来源，供本地 Ollama 豁免等策略精确判断）。
+
+    命中任一条即判定锁定：
+    1. 环境变量 SMB_ZERO_EGRESS=1/true/yes/on（标记 global_env_locked=True）；
+    2. 当传入 tenant_id 时，同时核查租户策略锁：
+       - <config_dir>/customers/<tenant_id> 或 <config_dir>/tenants/<tenant_id> 任一存在但策略锁
+         缺失、损坏、篡改或锁定为 pure_on_premise_template_only；
+       - <config_dir>/<tenant_id>/effective_config.lock.yaml 直挂锁文件存在且损坏/篡改/纯本地；
+       - <config_dir>/effective_config.lock.yaml 根目录锁文件存在且损坏/篡改/租户不匹配/纯本地
+         （与 v2_runtime.resolve_tenant_v2_runtime 保持一致）。
+    当全局与租户锁同时命中时，两个布尔标记均为 True，杜绝全局开关弱化租户纯本地锁。
+    """
+    global_locked = is_global_zero_egress_enabled()
+    global_reason = (
+        "全局零外传开关 SMB_ZERO_EGRESS 已开启，禁止任何经营数据外传"
+        if global_locked
+        else ""
+    )
+    tenant_locked = False
+    tenant_reason = ""
+
+    if tenant_id:
+        if (
+            not isinstance(tenant_id, str)
+            or not _TENANT_ID_RE.fullmatch(tenant_id)
+            or ".." in tenant_id
+        ):
+            tenant_locked = True
+            tenant_reason = "租户标识非法（疑似路径穿越），已按 Fail-Closed 判定为零外传锁定"
+        else:
+            try:
+                from shangmao.v2_runtime import (
+                    iter_tenant_v2_lock_candidates,
+                    load_v2_runtime_context,
+                )
+
+                root, candidates = iter_tenant_v2_lock_candidates(config_dir, tenant_id)
+                for label, tenant_path, fail_when_dir_without_lock in candidates:
+                    if not (tenant_path.exists() or tenant_path.is_symlink()):
+                        continue
+                    lock_file = tenant_path / _LOCK_FILENAME
+                    # 直挂目录及配置根目录仅在明确存在锁文件（含断链符号链接）时生效，
+                    # 避免误锁普通配置目录。
+                    if (
+                        not fail_when_dir_without_lock
+                        and not (lock_file.exists() or lock_file.is_symlink())
+                    ):
+                        continue
+                    try:
+                        v2_rt = load_v2_runtime_context(
+                            tenant_path, allowed_root=root, expected_tenant_id=tenant_id
+                        )
+                    except Exception as exc:
+                        tenant_locked = True
+                        tenant_reason = (
+                            f"租户 V2 策略锁文件校验异常（{type(exc).__name__}），"
+                            "已按 Fail-Closed 判定为零外传锁定"
+                        )
+                        break
+                    if v2_rt is None:
+                        tenant_locked = True
+                        tenant_reason = (
+                            f"租户目录 {label} 已存在但 V2 策略锁文件缺失、损坏或被篡改，"
+                            "已按 Fail-Closed 判定为零外传锁定"
+                        )
+                        break
+                    if v2_rt.is_pure_on_premise:
+                        tenant_locked = True
+                        tenant_reason = (
+                            f"租户 V2 策略锁（{label}）锁定为 pure_on_premise_template_only，"
+                            "禁止任何经营数据外传"
+                        )
+                        break
+            except Exception as exc:
+                tenant_locked = True
+                tenant_reason = (
+                    f"零外传门禁核查异常（{type(exc).__name__}），已按 Fail-Closed 判定为锁定"
+                )
+
+    locked = global_locked or tenant_locked
+    reason = tenant_reason or global_reason
+    return EgressLockStatus(
+        locked=locked,
+        reason=reason,
+        global_env_locked=global_locked,
+        tenant_v2_locked=tenant_locked,
+    )
+
+
+def is_zero_egress_locked(
+    tenant_id: str | None = None, config_dir: Path | None = None
+) -> tuple[bool, str]:
+    """全仓统一的 Fail-Closed 零外传门禁，供云端大脑、群推送、高德采集与 MCP 等一切出网出口复用。"""
+    status = check_zero_egress_status(tenant_id, config_dir)
+    return status.locked, status.reason
 
 
 class EgressContext(str, Enum):
@@ -100,6 +246,8 @@ def _extract_free_text_store_candidates(text: str) -> list[str]:
 PLATFORM_IMMUTABLE_LLM_DENY: frozenset[str] = frozenset(
     {
         "unit_cost_cents",
+        "cost_amount_cents",
+        "book_value_cents",
         "bank_account",
         "id_number",
         "cost",
@@ -123,6 +271,8 @@ PLATFORM_DERIVED_COST_KEYS: dict[str, tuple[str, ...]] = {
     "purchase_price": ("unit_cost_cents",),
     "purchase_price_cents": ("unit_cost_cents",),
     "inventory_cost_cents": ("unit_cost_cents",),
+    "book_value_cents": ("unit_cost_cents",),
+    "cost_amount_cents": ("unit_cost_cents",),
     "accrued_net_cost_cents": ("unit_cost_cents", "rebate_rate"),
     "breakeven_rebate_rate": ("unit_cost_cents", "accrued_net_cost_cents"),
     "bottom_price": ("unit_cost_cents",),

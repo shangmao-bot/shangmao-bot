@@ -146,6 +146,55 @@ class Seed:
     def session(self) -> Session:
         return Session(self.engine)
 
+    def backdate_action(
+        self, action_id: int, created_at: str, *, tenant_id: str | None = None
+    ) -> None:
+        """测试夹具专用：表所有者重建行以模拟历史创建日，全程保持所有触发器启用。"""
+        tid = tenant_id or self.tenant_id
+        with self.session() as adm:
+            row = (
+                adm.execute(
+                    text(
+                        "DELETE FROM act_action_records"
+                        " WHERE tenant_id = :t AND action_id = :aid"
+                        " RETURNING action_id, tenant_id, signal_id, card_id, selected_option,"
+                        "           owner_role, owner_user_id, billing_customer_id, status,"
+                        "           verification_level, due_date, decision_title,"
+                        "           decision_detail, source_ref, idempotency_key"
+                    ),
+                    {"t": tid, "aid": action_id},
+                )
+                .mappings()
+                .one()
+            )
+            params = dict(row)
+            params["created_at"] = created_at
+            adm.execute(
+                text(
+                    "INSERT INTO act_action_records"
+                    " (action_id, tenant_id, signal_id, card_id, selected_option,"
+                    "  owner_role, owner_user_id, billing_customer_id, status,"
+                    "  verification_level, verification_evidence, due_date,"
+                    "  decision_title, decision_detail, source_ref, idempotency_key, created_at)"
+                    " OVERRIDING SYSTEM VALUE"
+                    " VALUES (:action_id, :tenant_id, :signal_id, :card_id, :selected_option,"
+                    "  :owner_role, :owner_user_id, :billing_customer_id, 'open',"
+                    "  :verification_level, '{}'::jsonb, :due_date,"
+                    "  :decision_title, :decision_detail, :source_ref, :idempotency_key,"
+                    "  :created_at)"
+                ),
+                params,
+            )
+            if row["status"] != "open":
+                adm.execute(
+                    text(
+                        "UPDATE act_action_records SET status = :st"
+                        " WHERE tenant_id = :t AND action_id = :aid"
+                    ),
+                    {"st": row["status"], "t": tid, "aid": action_id},
+                )
+            adm.commit()
+
 
 @pytest.fixture
 def seed(admin_engine: Engine) -> Seed:

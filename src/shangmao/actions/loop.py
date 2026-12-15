@@ -23,7 +23,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import text
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from shangmao.actions.cards import (
@@ -59,6 +59,20 @@ LEVEL_A_DOC_TABLES: dict[str, tuple[str, str]] = {
     "return_order": ("public.std_returns", "doc_no"),
     "delivery": ("public.std_deliveries", "doc_no"),
     "policy": ("public.std_policies", "name"),
+    "stock_count": ("public.std_stock_counts", "doc_no"),
+    "inventory_move": ("public.std_inventory_moves", "doc_no"),
+}
+
+_LEVEL_A_ALLOWED_DOC_TYPES_BY_SIGNAL: dict[str, frozenset[str]] = {
+    "sf_01": frozenset({"payment"}),
+    "sf_02": frozenset({"payment"}),
+    "sf_03": frozenset({"stock_count", "inventory_move", "purchase_order"}),
+    "sf_04": frozenset({"return_order", "sales_order", "delivery"}),
+    "sf_05": frozenset({"policy", "sales_order"}),
+    "sf_06": frozenset({"policy", "sales_order", "purchase_order", "inventory_move"}),
+    "S1": frozenset({"purchase_order", "inventory_move", "sales_order", "delivery"}),
+    "S2": frozenset({"sales_order", "delivery", "inventory_move"}),
+    "S4": frozenset({"payment", "policy"}),
 }
 
 # Level B 允许服务端重算的真实经营观测指标
@@ -185,6 +199,10 @@ class ActionRecord:
     due_date: date
     closed_at: datetime | None
     closed_by: str | None
+    decision_title: str | None = None
+    decision_detail: str | None = None
+    source_ref: str | None = None
+    idempotency_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -210,6 +228,12 @@ class RoleHomeTodoItem:
     candidate_options: tuple[dict[str, str], ...] = ()
     verification_level: str | None = None
     evidence_docs: tuple[str, ...] = ()
+    status: str | None = None
+    selected_option: str | None = None
+    owner_role: str | None = None
+    owner_user_id: str | None = None
+    decision_title: str | None = None
+    decision_detail: str | None = None
 
 
 @dataclass(frozen=True)
@@ -221,6 +245,7 @@ class RoleHomeReport:
     items: tuple[RoleHomeTodoItem, ...]
     overflow_count: int
     disclosures: tuple[str, ...] = field(default_factory=tuple)
+    total_count: int = 0
 
 
 def upsert_signal_event(
@@ -239,6 +264,7 @@ def upsert_signal_event(
     amount_cents: int | None = None,
     evidence_docs: Iterable[str] = (),
     reopen_if_closed: bool = False,
+    preserve_existing_text: bool = False,
 ) -> SignalUpsertResult:
     """幂等写入经营异常信号。资金安全带（sf_*）永不永久静默，非安全带命中关闭/抑制态时显式披露。"""
     t_id, _role, _user = _require_rls_session_context(session, tenant_id)
@@ -312,6 +338,9 @@ def upsert_signal_event(
             " ELSE NULL END"
         )
 
+    title_expr = "sig_signal_events.title" if preserve_existing_text else "EXCLUDED.title"
+    detail_expr = "sig_signal_events.detail" if preserve_existing_text else "EXCLUDED.detail"
+
     row = (
         session.execute(
             text(
@@ -327,8 +356,8 @@ INSERT INTO sig_signal_events (
 )
 ON CONFLICT (tenant_id, dedup_key) DO UPDATE SET
     severity = EXCLUDED.severity,
-    title = EXCLUDED.title,
-    detail = EXCLUDED.detail,
+    title = {title_expr},
+    detail = {detail_expr},
     amount_cents = EXCLUDED.amount_cents,
     evidence_docs = EXCLUDED.evidence_docs,
     billing_customer_id = EXCLUDED.billing_customer_id,
@@ -439,6 +468,16 @@ def _row_to_action(row: Mapping[Any, Any]) -> ActionRecord:
         due_date=row["due_date"],
         closed_at=row["closed_at"],
         closed_by=str(row["closed_by"]) if row["closed_by"] is not None else None,
+        decision_title=(
+            str(row["decision_title"]) if row.get("decision_title") is not None else None
+        ),
+        decision_detail=(
+            str(row["decision_detail"]) if row.get("decision_detail") is not None else None
+        ),
+        source_ref=str(row["source_ref"]) if row.get("source_ref") is not None else None,
+        idempotency_key=(
+            str(row["idempotency_key"]) if row.get("idempotency_key") is not None else None
+        ),
     )
 
 
@@ -456,6 +495,10 @@ def create_action_from_signal(
     unlocked_capability_bits: Iterable[str] | None = None,
     owner_role_override: str | None = None,
     billing_customer_id: int | None = None,
+    decision_title: str | None = None,
+    decision_detail: str | None = None,
+    source_ref: str | None = None,
+    idempotency_key: str | None = None,
 ) -> ActionRecord:
     """将信号按合法策略卡实例化为行动记录（行锁信号防并发竞态，sales 走受控 SECURITY DEFINER）。"""
     t_id, s_role, s_user = _require_rls_session_context(session, tenant_id)
@@ -483,21 +526,41 @@ def create_action_from_signal(
             f"动作选项 {opt!r} 不在策略卡 {card.card_id} 候选集 {sorted(card.option_ids())} 中"
         )
 
-    owner_role = owner_role_override.strip() if owner_role_override else card.decision_owner_role
+    override_role = (
+        owner_role_override.strip()
+        if isinstance(owner_role_override, str) and owner_role_override.strip()
+        else None
+    )
+    owner_role = override_role or card.decision_owner_role
     if owner_role not in VALID_OWNER_ROLES:
         raise ValueError(f"非法 owner_role: {owner_role!r}")
+    if (
+        override_role is not None
+        and s_role not in ("boss", "admin")
+        and override_role != card.decision_owner_role
+    ):
+        raise PermissionError(
+            f"当前角色 {s_role!r} 不得将策略卡 {card.card_id} 责任角色 "
+            f"{card.decision_owner_role!r} 改写为 {override_role!r}"
+        )
+    if s_role == "finance" and owner_role == "sales":
+        raise PermissionError(
+            "财务岗位不可向业务员派发行动单，请交老板或业务主管统筹分派"
+        )
 
     if s_role == "sales":
         if owner_role != "sales" or uid != s_user:
             raise PermissionError("业务员仅可为本人创建 sales 责任行动")
         sig_query = (
-            "SELECT signal_id, signal_code, billing_customer_id, status"
+            "SELECT signal_id, signal_code, billing_customer_id, status,"
+            "       entity_type, entity_id"
             " FROM sig_signal_events"
             " WHERE tenant_id = :t AND signal_id = :sid"
         )
     else:
         sig_query = (
-            "SELECT signal_id, signal_code, billing_customer_id, status"
+            "SELECT signal_id, signal_code, billing_customer_id, status,"
+            "       entity_type, entity_id"
             " FROM sig_signal_events"
             " WHERE tenant_id = :t AND signal_id = :sid FOR UPDATE"
         )
@@ -524,15 +587,28 @@ def create_action_from_signal(
                 f"策略卡 {card.card_id} 缺少能力位 {missing}，按只降不升原则拒绝启用"
             )
 
-    final_bc = (
-        bc_override
-        if bc_override is not None
-        else (
-            int(sig_row["billing_customer_id"])
-            if sig_row["billing_customer_id"] is not None
-            else None
-        )
+    sig_bc = (
+        int(sig_row["billing_customer_id"])
+        if sig_row["billing_customer_id"] is not None
+        else None
     )
+    sig_etype = str(sig_row["entity_type"]) if sig_row["entity_type"] is not None else None
+    sig_eid = str(sig_row["entity_id"]) if sig_row["entity_id"] is not None else None
+    if sig_bc is not None and bc_override is not None and int(bc_override) != sig_bc:
+        raise ValueError("行动绑定客户与信号归属客户不一致，禁止跨店覆盖")
+    if sig_bc is None and sig_etype != "customer" and bc_override is not None:
+        if sig_etype == "product":
+            raise ValueError("产品级信号缺少结算主体，禁止用 billing_customer_id 覆盖绑定客户")
+        raise ValueError(
+            f"非客户级信号（{sig_etype or 'unknown'}）缺少结算主体，"
+            "禁止用 billing_customer_id 覆盖绑定客户"
+        )
+    if sig_bc is None and sig_etype == "customer" and bc_override is not None:
+        if sig_eid is None or not sig_eid.strip().isdigit():
+            raise ValueError("客户级信号标识非纯数字客户 ID，禁止用 billing_customer_id 覆盖绑定")
+        if int(bc_override) != int(sig_eid.strip()):
+            raise ValueError("行动绑定客户与信号归属客户不一致，禁止跨店覆盖")
+    final_bc = bc_override if bc_override is not None else sig_bc
 
     if s_role == "sales":
         new_id = session.execute(
@@ -556,7 +632,8 @@ def create_action_from_signal(
                     "SELECT action_id, tenant_id, signal_id, card_id, selected_option,"
                     "       owner_role, owner_user_id, billing_customer_id,"
                     "       status, verification_level, verification_evidence,"
-                    "       due_date, closed_at, closed_by"
+                    "       due_date, closed_at, closed_by,"
+                    "       decision_title, decision_detail, source_ref, idempotency_key"
                     " FROM act_action_records"
                     " WHERE tenant_id = :t AND action_id = :aid"
                 ),
@@ -567,6 +644,25 @@ def create_action_from_signal(
         )
         return _row_to_action(row)
 
+    clean_dtitle = (
+        decision_title.strip()
+        if isinstance(decision_title, str) and decision_title.strip()
+        else None
+    )
+    clean_ddetail = (
+        decision_detail.strip()
+        if isinstance(decision_detail, str) and decision_detail.strip()
+        else None
+    )
+    clean_sref = (
+        source_ref.strip() if isinstance(source_ref, str) and source_ref.strip() else None
+    )
+    clean_idem = (
+        idempotency_key.strip()
+        if isinstance(idempotency_key, str) and idempotency_key.strip()
+        else None
+    )
+
     row = (
         session.execute(
             text(
@@ -574,16 +670,19 @@ def create_action_from_signal(
 INSERT INTO act_action_records (
     tenant_id, signal_id, card_id, selected_option,
     owner_role, owner_user_id, billing_customer_id,
-    status, verification_level, due_date
+    status, verification_level, due_date,
+    decision_title, decision_detail, source_ref, idempotency_key
 ) VALUES (
     :t, :sid, :cid, :opt,
     :role, :uid, :bc,
-    'open', :vlevel, :due
+    'open', :vlevel, :due,
+    :dtitle, :ddetail, :sref, :idem
 )
 RETURNING action_id, tenant_id, signal_id, card_id, selected_option,
           owner_role, owner_user_id, billing_customer_id,
           status, verification_level, verification_evidence,
-          due_date, closed_at, closed_by
+          due_date, closed_at, closed_by,
+          decision_title, decision_detail, source_ref, idempotency_key
 """
             ),
             {
@@ -596,12 +695,99 @@ RETURNING action_id, tenant_id, signal_id, card_id, selected_option,
                 "bc": final_bc,
                 "vlevel": card.verification_level,
                 "due": due_date,
+                "dtitle": clean_dtitle,
+                "ddetail": clean_ddetail,
+                "sref": clean_sref,
+                "idem": clean_idem,
             },
         )
         .mappings()
         .one()
     )
     return _row_to_action(row)
+
+
+def create_or_reuse_action_from_signal(
+    session: Session,
+    tenant_id: str,
+    *,
+    signal_id: int,
+    card_id: str,
+    selected_option: str,
+    owner_user_id: str,
+    due_date: date,
+    as_of_date: date,
+    library: StrategyCardLibrary | None = None,
+    unlocked_capability_bits: Iterable[str] | None = None,
+    owner_role_override: str | None = None,
+    billing_customer_id: int | None = None,
+    decision_title: str | None = None,
+    decision_detail: str | None = None,
+    source_ref: str | None = None,
+    idempotency_key: str | None = None,
+) -> tuple[ActionRecord, bool]:
+    """按幂等键复用已有活动行动，无活动行动时新建；返回 (record, reused)。"""
+    t_id, _s_role, _s_user = _require_rls_session_context(session, tenant_id)
+    clean_idem = (
+        idempotency_key.strip()
+        if isinstance(idempotency_key, str) and idempotency_key.strip()
+        else None
+    )
+
+    def _find_active() -> ActionRecord | None:
+        if clean_idem is None:
+            return None
+        existing = (
+            session.execute(
+                text(
+                    "SELECT action_id, tenant_id, signal_id, card_id, selected_option,"
+                    "       owner_role, owner_user_id, billing_customer_id,"
+                    "       status, verification_level, verification_evidence,"
+                    "       due_date, closed_at, closed_by,"
+                    "       decision_title, decision_detail, source_ref, idempotency_key"
+                    " FROM act_action_records"
+                    " WHERE tenant_id = :t"
+                    "   AND idempotency_key = :ik"
+                    "   AND status IN ('open', 'in_progress')"
+                    " ORDER BY action_id ASC LIMIT 1"
+                ),
+                {"t": t_id, "ik": clean_idem},
+            )
+            .mappings()
+            .first()
+        )
+        return _row_to_action(existing) if existing is not None else None
+
+    found = _find_active()
+    if found is not None:
+        return found, True
+
+    try:
+        with session.begin_nested():
+            created = create_action_from_signal(
+                session,
+                t_id,
+                signal_id=signal_id,
+                card_id=card_id,
+                selected_option=selected_option,
+                owner_user_id=owner_user_id,
+                due_date=due_date,
+                as_of_date=as_of_date,
+                library=library,
+                unlocked_capability_bits=unlocked_capability_bits,
+                owner_role_override=owner_role_override,
+                billing_customer_id=billing_customer_id,
+                decision_title=decision_title,
+                decision_detail=decision_detail,
+                source_ref=source_ref,
+                idempotency_key=clean_idem,
+            )
+            return created, False
+    except IntegrityError:
+        found_after_race = _find_active()
+        if found_after_race is not None:
+            return found_after_race, True
+        raise
 
 
 def validate_verification_evidence(
@@ -682,12 +868,17 @@ def _resolve_action_billing_customer_id(
     billing_customer_id: int | None,
     entity_type: str | None,
     entity_id: str | None,
+    *,
+    signal_billing_customer_id: int | None = None,
 ) -> int | None:
-    if billing_customer_id is not None:
-        return billing_customer_id
+    """与 0039 数据库函数一致：严格以信号归属结算主体为准，禁止非客户信号借行动字段跨店劫持。"""
+    if signal_billing_customer_id is not None:
+        return int(signal_billing_customer_id)
     if entity_type == "customer" and isinstance(entity_id, str) and entity_id.strip().isdigit():
         return int(entity_id.strip())
-    return None
+    if entity_type is not None:
+        return None
+    return billing_customer_id
 
 
 def _verify_level_a_docs_in_db(
@@ -701,11 +892,43 @@ def _verify_level_a_docs_in_db(
     entity_type: str | None = None,
     entity_id: str | None = None,
     action_created_at: datetime | None = None,
+    signal_code: str | None = None,
+    signal_billing_customer_id: int | None = None,
+    server_today: date | None = None,
 ) -> dict[str, Any]:
-    """在真实 ERP 单据表中核验所有 erp_doc_nos 存在、已确认未红冲且绑定目标实体（Fable P0-4）。"""
+    """核验 ERP 单据存在、已确认未红冲且绑定目标实体（Fable P0-4 / P-01）。"""
+    allowed_for_signal = _LEVEL_A_ALLOWED_DOC_TYPES_BY_SIGNAL.get(signal_code or "")
+    if allowed_for_signal is not None and doc_type not in allowed_for_signal:
+        raise ValueError(
+            f"A 级核验失败：信号 {signal_code} 不接受单据类型 {doc_type!r}，"
+            f"允许：{sorted(allowed_for_signal)}"
+        )
     table_name, col_name = LEVEL_A_DOC_TABLES[doc_type]
     min_dt = as_of_date - timedelta(days=LEVEL_A_VERIFY_MAX_AGE_DAYS)
-    eff_bc = _resolve_action_billing_customer_id(billing_customer_id, entity_type, entity_id)
+    if server_today is not None:
+        min_dt = max(
+            min_dt, server_today - timedelta(days=LEVEL_A_VERIFY_MAX_AGE_DAYS)
+        )
+    if doc_type != "policy" and action_created_at is not None:
+        created_sh = (
+            action_created_at.astimezone(ZoneInfo("Asia/Shanghai")).date()
+            if action_created_at.tzinfo is not None
+            else action_created_at.date()
+        )
+        if created_sh <= as_of_date:
+            min_dt = max(min_dt, created_sh)
+    eff_bc = _resolve_action_billing_customer_id(
+        billing_customer_id,
+        entity_type,
+        entity_id,
+        signal_billing_customer_id=signal_billing_customer_id,
+    )
+    sku_scope = (
+        entity_id.strip()
+        if eff_bc is None and entity_type == "product" and isinstance(entity_id, str)
+        and entity_id.strip()
+        else None
+    )
     params: dict[str, Any] = {
         "t": tenant_id,
         "docs": doc_nos,
@@ -714,13 +937,20 @@ def _verify_level_a_docs_in_db(
     }
     if eff_bc is not None:
         params["bc"] = eff_bc
+    if sku_scope is not None:
+        params["sku_scope"] = sku_scope
 
     if doc_type == "policy":
+        policy_end_clause = (
+            " AND (valid_to IS NULL OR valid_to >= :max_dt)"
+            if signal_code == "sf_05"
+            else " AND (valid_to IS NULL OR valid_to >= :min_dt)"
+        )
         stmt = (
             f"SELECT {col_name} FROM {table_name}"
             f" WHERE tenant_id = :t AND {col_name} = ANY(:docs)"
             "   AND (valid_from IS NULL OR valid_from <= :max_dt)"
-            "   AND (valid_to IS NULL OR valid_to >= :min_dt)"
+            f"{policy_end_clause}"
         )
     elif doc_type == "sales_order":
         cust_bind = (
@@ -733,18 +963,34 @@ def _verify_level_a_docs_in_db(
             if eff_bc is not None
             else ""
         )
+        sku_bind = (
+            " AND EXISTS (SELECT 1 FROM public.std_sales_order_lines sl"
+            "             JOIN public.std_products sp"
+            "               ON sp.tenant_id = :t AND sp.product_id = sl.product_id"
+            "            WHERE sl.tenant_id = :t AND sl.order_id = o.order_id"
+            "              AND sp.sku = :sku_scope)"
+            if sku_scope is not None
+            else ""
+        )
+        rev_clause = (
+            "   AND COALESCE(o.is_reversal, FALSE) = TRUE"
+            if signal_code == "sf_05"
+            else (
+                "   AND COALESCE(o.is_reversal, FALSE) = FALSE"
+                "   AND NOT EXISTS ("
+                "       SELECT 1 FROM public.std_sales_orders rv"
+                "        WHERE rv.tenant_id = o.tenant_id AND rv.is_reversal = TRUE"
+                "          AND rv.order_status = 'confirmed' AND rv.original_doc_id = o.order_id"
+                "   )"
+            )
+        )
         stmt = (
             "SELECT o.doc_no FROM public.std_sales_orders o"
             " WHERE o.tenant_id = :t AND o.doc_no = ANY(:docs)"
             "   AND o.order_status = 'confirmed'"
-            "   AND COALESCE(o.is_reversal, FALSE) = FALSE"
-            "   AND NOT EXISTS ("
-            "       SELECT 1 FROM public.std_sales_orders rv"
-            "        WHERE rv.tenant_id = o.tenant_id AND rv.is_reversal = TRUE"
-            "          AND rv.order_status = 'confirmed' AND rv.original_doc_id = o.order_id"
-            "   )"
+            f"{rev_clause}"
             "   AND o.business_date BETWEEN :min_dt AND :max_dt"
-            f"{cust_bind}"
+            f"{cust_bind}{sku_bind}"
         )
     elif doc_type == "payment":
         cust_bind = (
@@ -798,6 +1044,15 @@ def _verify_level_a_docs_in_db(
             if eff_bc is not None
             else ""
         )
+        sku_bind = (
+            " AND EXISTS (SELECT 1 FROM public.std_delivery_lines dl"
+            "             JOIN public.std_products sp"
+            "               ON sp.tenant_id = :t AND sp.product_id = dl.product_id"
+            "            WHERE dl.tenant_id = :t AND dl.delivery_id = d.delivery_id"
+            "              AND sp.sku = :sku_scope)"
+            if sku_scope is not None
+            else ""
+        )
         stmt = (
             "SELECT d.doc_no FROM public.std_deliveries d"
             " WHERE d.tenant_id = :t AND d.doc_no = ANY(:docs)"
@@ -808,7 +1063,39 @@ def _verify_level_a_docs_in_db(
             "          AND drv.original_doc_id = d.delivery_id"
             "   )"
             "   AND d.business_date BETWEEN :min_dt AND :max_dt"
-            f"{cust_bind}"
+            f"{cust_bind}{sku_bind}"
+        )
+    elif doc_type == "stock_count":
+        sku_bind = " AND scl.sku = :sku_scope" if sku_scope is not None else ""
+        stmt = (
+            "SELECT sc.doc_no FROM public.std_stock_counts sc"
+            " WHERE sc.tenant_id = :t AND sc.doc_no = ANY(:docs)"
+            "   AND sc.business_date BETWEEN :min_dt AND :max_dt"
+            "   AND EXISTS ("
+            "       SELECT 1 FROM public.std_stock_count_lines scl"
+            "        WHERE scl.tenant_id = sc.tenant_id"
+            "          AND scl.doc_no = sc.doc_no"
+            "          AND scl.counted_qty >= 0"
+            f"{sku_bind}"
+            "   )"
+        )
+    elif doc_type == "inventory_move":
+        move_min_dt = min_dt
+        if action_created_at is not None:
+            created_sh = (
+                action_created_at.astimezone(ZoneInfo("Asia/Shanghai")).date()
+                if action_created_at.tzinfo is not None
+                else action_created_at.date()
+            )
+            if created_sh <= as_of_date:
+                move_min_dt = max(min_dt, created_sh)
+        params["move_min_dt"] = move_min_dt
+        sku_bind = " AND m.sku = :sku_scope" if sku_scope is not None else ""
+        stmt = (
+            "SELECT m.doc_no FROM public.std_inventory_moves m"
+            " WHERE m.tenant_id = :t AND m.doc_no = ANY(:docs)"
+            "   AND m.business_date BETWEEN :move_min_dt AND :max_dt"
+            f"{sku_bind}"
         )
     else:
         po_min_dt = min_dt
@@ -873,6 +1160,7 @@ def _compute_level_b_metric_from_db(
     billing_customer_id: int | None = None,
     entity_type: str | None = None,
     entity_id: str | None = None,
+    signal_billing_customer_id: int | None = None,
 ) -> tuple[float, float, dict[str, Any]]:
     """按行动归属实体范围由服务端从真实经营表重算基期与观测期指标（含退货/同窗红冲净额）。"""
     obs_start = as_of_date - timedelta(days=window_days - 1)
@@ -880,7 +1168,12 @@ def _compute_level_b_metric_from_db(
     base_end = obs_start - timedelta(days=1)
     base_start = base_end - timedelta(days=window_days - 1)
 
-    eff_bc = _resolve_action_billing_customer_id(billing_customer_id, entity_type, entity_id)
+    eff_bc = _resolve_action_billing_customer_id(
+        billing_customer_id,
+        entity_type,
+        entity_id,
+        signal_billing_customer_id=signal_billing_customer_id,
+    )
     extra_params: dict[str, Any] = {}
     scope_meta: dict[str, Any] = {"scope": "tenant"}
     cust_clause = ""
@@ -1141,9 +1434,14 @@ def verify_and_close_action(
     )
     if isinstance(action_id, bool) or not isinstance(action_id, int) or action_id <= 0:
         raise ValueError("action_id 必须为正整数")
-    eff_date = (
-        as_of_date if as_of_date is not None else datetime.now(ZoneInfo("Asia/Shanghai")).date()
-    )
+    today_sh = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    eff_date = as_of_date if as_of_date is not None else today_sh
+    min_eff_date = today_sh - timedelta(days=LEVEL_A_VERIFY_MAX_AGE_DAYS)
+    if eff_date > today_sh or eff_date < min_eff_date:
+        raise ValueError(
+            f"核验日期 {eff_date.isoformat()} 超出服务端有效时间窗 "
+            f"[{min_eff_date.isoformat()}, {today_sh.isoformat()}]"
+        )
 
     if s_role == "sales":
         cur = (
@@ -1151,7 +1449,8 @@ def verify_and_close_action(
                 text(
                     "SELECT a.action_id, a.signal_id, a.status, a.verification_level,"
                     "       a.billing_customer_id, a.created_at, s.entity_type, s.entity_id,"
-                    "       s.signal_code"
+                    "       s.signal_code,"
+                    "       s.billing_customer_id AS sig_billing_customer_id"
                     " FROM act_action_records a"
                     " LEFT JOIN sig_signal_events s"
                     "   ON s.tenant_id = a.tenant_id AND s.signal_id = a.signal_id"
@@ -1168,7 +1467,8 @@ def verify_and_close_action(
                 text(
                     "SELECT a.action_id, a.signal_id, a.status, a.verification_level,"
                     "       a.billing_customer_id, a.created_at, s.entity_type, s.entity_id,"
-                    "       s.signal_code"
+                    "       s.signal_code,"
+                    "       s.billing_customer_id AS sig_billing_customer_id"
                     " FROM act_action_records a"
                     " LEFT JOIN sig_signal_events s"
                     "   ON s.tenant_id = a.tenant_id AND s.signal_id = a.signal_id"
@@ -1184,10 +1484,33 @@ def verify_and_close_action(
     if str(cur["status"]) in TERMINAL_ACTION_STATUSES:
         raise ValueError(f"行动 {action_id} 已处于终态 {cur['status']}，不可重复关闭")
 
+    created_raw = cur["created_at"]
+    if isinstance(created_raw, datetime):
+        created_dt = (
+            created_raw.astimezone(ZoneInfo("Asia/Shanghai")).date()
+            if created_raw.tzinfo is not None
+            else created_raw.date()
+        )
+    elif isinstance(created_raw, date):
+        created_dt = created_raw
+    else:
+        created_dt = None
+    sig_bc = (
+        int(cur["sig_billing_customer_id"])
+        if cur["sig_billing_customer_id"] is not None
+        else None
+    )
+
     vlevel = str(cur["verification_level"])
     validated_ev = validate_verification_evidence(vlevel, evidence, as_of_date=eff_date)
 
     if vlevel == "A_direct_erp_doc":
+        ver_dt = date.fromisoformat(str(validated_ev["verified_at"])[:10])
+        if ver_dt > today_sh or ver_dt < min_eff_date:
+            raise ValueError(
+                f"verified_at={ver_dt.isoformat()} 超出服务端有效核验窗 "
+                f"[{min_eff_date.isoformat()}, {today_sh.isoformat()}]"
+            )
         binding_meta = _verify_level_a_docs_in_db(
             session,
             t_id,
@@ -1202,6 +1525,9 @@ def verify_and_close_action(
             entity_type=str(cur["entity_type"]) if cur["entity_type"] is not None else None,
             entity_id=str(cur["entity_id"]) if cur["entity_id"] is not None else None,
             action_created_at=cur["created_at"],
+            signal_code=str(cur["signal_code"]) if cur["signal_code"] is not None else None,
+            signal_billing_customer_id=sig_bc,
+            server_today=today_sh,
         )
         if cur["signal_code"] == "sf_02":
             if validated_ev["doc_type"] != "payment" or not session.scalar(
@@ -1218,11 +1544,19 @@ def verify_and_close_action(
         validated_ev["erp_verified_by_db"] = True
         validated_ev["verified_doc_binding"] = binding_meta
     elif vlevel == "B_indirect_observation":
+        win_days = int(validated_ev["observation_window_days"])
+        obs_start = eff_date - timedelta(days=win_days - 1)
+        if created_dt is not None and obs_start < created_dt:
+            raise ValueError(
+                f"B 级核验观测起始日 {obs_start.isoformat()}"
+                f"（as_of_date={eff_date.isoformat()}，窗口 {win_days} 天）"
+                f"早于行动创建日 {created_dt.isoformat()}，禁止回拨观测窗或用行动前数据提前结案"
+            )
         base_val, obs_val, scope_meta = _compute_level_b_metric_from_db(
             session,
             t_id,
             metric_key=validated_ev["metric_key"],
-            window_days=int(validated_ev["observation_window_days"]),
+            window_days=win_days,
             as_of_date=eff_date,
             billing_customer_id=(
                 int(cur["billing_customer_id"])
@@ -1231,6 +1565,7 @@ def verify_and_close_action(
             ),
             entity_type=str(cur["entity_type"]) if cur["entity_type"] is not None else None,
             entity_id=str(cur["entity_id"]) if cur["entity_id"] is not None else None,
+            signal_billing_customer_id=sig_bc,
         )
         # 若调用方提交了自填数字且与服务端真实重算不符，直接拒绝（防数字造假）
         if "baseline_value" in validated_ev and not math.isclose(
@@ -1270,38 +1605,40 @@ def verify_and_close_action(
     elif vlevel == "C_owner_report" and validated_ev["reported_by"] != s_user:
         raise PermissionError("C 级自报的 reported_by 必须与当前会话用户一致")
 
-    if s_role == "sales":
-        session.execute(
-            text(
-                "SELECT fn_sales_update_own_action("
-                " :t, :aid, 'verified_closed', CAST(:ev AS jsonb))"
-            ),
-            {
-                "t": t_id,
-                "aid": action_id,
-                "ev": json.dumps(validated_ev, ensure_ascii=False),
-            },
-        )
-        row = (
+    try:
+        if s_role == "sales":
             session.execute(
                 text(
-                    "SELECT action_id, tenant_id, signal_id, card_id, selected_option,"
-                    "       owner_role, owner_user_id, billing_customer_id,"
-                    "       status, verification_level, verification_evidence,"
-                    "       due_date, closed_at, closed_by"
-                    " FROM act_action_records"
-                    " WHERE tenant_id = :t AND action_id = :aid"
+                    "SELECT fn_sales_update_own_action("
+                    " :t, :aid, 'verified_closed', CAST(:ev AS jsonb))"
                 ),
-                {"t": t_id, "aid": action_id},
+                {
+                    "t": t_id,
+                    "aid": action_id,
+                    "ev": json.dumps(validated_ev, ensure_ascii=False),
+                },
             )
-            .mappings()
-            .one()
-        )
-    else:
-        row = (
-            session.execute(
-                text(
-                    """
+            row = (
+                session.execute(
+                    text(
+                        "SELECT action_id, tenant_id, signal_id, card_id, selected_option,"
+                        "       owner_role, owner_user_id, billing_customer_id,"
+                        "       status, verification_level, verification_evidence,"
+                        "       due_date, closed_at, closed_by,"
+                        "       decision_title, decision_detail, source_ref, idempotency_key"
+                        " FROM act_action_records"
+                        " WHERE tenant_id = :t AND action_id = :aid"
+                    ),
+                    {"t": t_id, "aid": action_id},
+                )
+                .mappings()
+                .one()
+            )
+        else:
+            row = (
+                session.execute(
+                    text(
+                        """
 UPDATE act_action_records
 SET status = 'verified_closed',
     verification_evidence = CAST(:ev AS jsonb),
@@ -1312,19 +1649,31 @@ WHERE tenant_id = :t AND action_id = :aid
 RETURNING action_id, tenant_id, signal_id, card_id, selected_option,
           owner_role, owner_user_id, billing_customer_id,
           status, verification_level, verification_evidence,
-          due_date, closed_at, closed_by
+          due_date, closed_at, closed_by,
+          decision_title, decision_detail, source_ref, idempotency_key
 """
-                ),
-                {
-                    "t": t_id,
-                    "aid": action_id,
-                    "ev": json.dumps(validated_ev, ensure_ascii=False),
-                    "actor": s_user,
-                },
+                    ),
+                    {
+                        "t": t_id,
+                        "aid": action_id,
+                        "ev": json.dumps(validated_ev, ensure_ascii=False),
+                        "actor": s_user,
+                    },
+                )
+                .mappings()
+                .one()
             )
-            .mappings()
-            .one()
-        )
+    except IntegrityError as exc:
+        msg = str(getattr(exc, "orig", exc)).splitlines()[0]
+        if "Level A inventory anomaly not resolved in DB" in msg:
+            raise ValueError(
+                "A 级核验失败：目标仓/SKU 异常库存尚未解决（需确认负库存已归零或提供盘点消除单）"
+            ) from None
+        if "Level A doc_type" in msg or "Level A payment evidence not reconciled" in msg:
+            raise ValueError(f"A 级核验失败：{msg}") from None
+        if "Level B " in msg:
+            raise ValueError(f"B 级核验失败：{msg}") from None
+        raise
     action = _row_to_action(row)
 
     disclosures: list[str] = []
@@ -1396,8 +1745,11 @@ def get_role_home_today_todos(
     unlocked_capability_bits: Iterable[str] | None = None,
     library: StrategyCardLibrary | None = None,
     allow_admin_role_lens: bool = False,
+    include_all: bool = False,
+    limit: int | None = None,
+    offset: int = 0,
 ) -> RoleHomeReport:
-    """生成岗位首页“今日要办”（强制绑定会话 GUC + RLS 隔离 + daily_push_cap <= 3 防刷屏）。"""
+    """生成岗位首页“今日要办”（强制绑定会话 GUC + RLS 隔离 + 支持全量/分页与防刷屏限额）。"""
     clean_role = _require_non_empty_str(role, "role")
     if clean_role not in VALID_OWNER_ROLES and clean_role != "admin":
         raise ValueError(f"非法岗位角色: {clean_role!r}")
@@ -1413,14 +1765,21 @@ def get_role_home_today_todos(
         raise ValueError("daily_push_cap 必须为整数")
     if daily_push_cap < 1:
         raise ValueError("daily_push_cap 必须 >= 1")
+    if offset < 0:
+        raise ValueError("offset 不能为负")
+    if limit is not None and limit < 1:
+        raise ValueError("limit 必须 >= 1")
 
     disclosures: list[str] = []
-    effective_cap = min(daily_push_cap, MAX_DAILY_PUSH_CAP)
-    if daily_push_cap > MAX_DAILY_PUSH_CAP:
-        disclosures.append(
-            f"daily_push_cap={daily_push_cap} 超过防刷屏硬上限 {MAX_DAILY_PUSH_CAP}，"
-            f"已钳位为 {effective_cap}"
-        )
+    if include_all:
+        effective_cap = limit if limit is not None else max(daily_push_cap, MAX_DAILY_PUSH_CAP)
+    else:
+        effective_cap = min(daily_push_cap, MAX_DAILY_PUSH_CAP)
+        if daily_push_cap > MAX_DAILY_PUSH_CAP:
+            disclosures.append(
+                f"daily_push_cap={daily_push_cap} 超过防刷屏硬上限 {MAX_DAILY_PUSH_CAP}，"
+                f"已钳位为 {effective_cap}"
+            )
 
     lib = library if library is not None else load_strategy_cards()
     candidates: list[tuple[tuple[int, int, int, int, int, int], RoleHomeTodoItem]] = []
@@ -1442,6 +1801,7 @@ def get_role_home_today_todos(
                         f"""
 SELECT a.action_id, a.signal_id, a.card_id, a.selected_option,
        a.owner_role, a.owner_user_id, a.status, a.verification_level, a.due_date,
+       a.decision_title, a.decision_detail,
        s.signal_code, s.severity, s.title, s.detail, s.amount_cents, s.evidence_docs
 FROM act_action_records a
 LEFT JOIN sig_signal_events s
@@ -1492,6 +1852,16 @@ ORDER BY a.due_date ASC, a.action_id ASC
             -(amt if amt is not None else -1),
             int(row["action_id"]),
         )
+        d_title = (
+            str(row["decision_title"])
+            if row.get("decision_title") is not None
+            else None
+        )
+        d_detail = (
+            str(row["decision_detail"])
+            if row.get("decision_detail") is not None
+            else None
+        )
         candidates.append(
             (
                 sort_key,
@@ -1501,14 +1871,20 @@ ORDER BY a.due_date ASC, a.action_id ASC
                     signal_code=sig_code,
                     severity=sev,
                     title=(
-                        str(row["title"])
-                        if row["title"] is not None
-                        else f"行动#{row['action_id']}"
+                        d_title
+                        or (
+                            str(row["title"])
+                            if row["title"] is not None
+                            else f"行动#{row['action_id']}"
+                        )
                     ),
                     detail=(
-                        str(row["detail"])
-                        if row["detail"] is not None
-                        else str(row["selected_option"])
+                        d_detail
+                        or (
+                            str(row["detail"])
+                            if row["detail"] is not None
+                            else str(row["selected_option"])
+                        )
                     ),
                     is_overdue=is_overdue,
                     due_date=due_dt,
@@ -1517,6 +1893,12 @@ ORDER BY a.due_date ASC, a.action_id ASC
                     candidate_options=opts,
                     verification_level=str(row["verification_level"]),
                     evidence_docs=docs,
+                    status=str(row["status"]),
+                    selected_option=str(row["selected_option"]),
+                    owner_role=str(row["owner_role"]),
+                    owner_user_id=str(row["owner_user_id"]),
+                    decision_title=d_title,
+                    decision_detail=d_detail,
                 ),
             )
         )
@@ -1623,13 +2005,21 @@ ORDER BY s.signal_id ASC
         )
 
     candidates.sort(key=lambda pair: pair[0])
-    top_items = tuple(item for _, item in candidates[:effective_cap])
-    overflow = max(0, len(candidates) - len(top_items))
-    if overflow > 0:
-        disclosures.append(
-            f"今日共有 {len(candidates)} 项待办，按上限 {effective_cap} 条展示，"
-            f"其余 {overflow} 项已折叠"
-        )
+    total_count = len(candidates)
+    if include_all:
+        end_idx = offset + limit if limit is not None else total_count
+        selected = candidates[offset:end_idx]
+        top_items = tuple(item for _, item in selected)
+        effective_cap = len(top_items) if limit is None else limit
+        overflow = max(0, total_count - (offset + len(top_items)))
+    else:
+        top_items = tuple(item for _, item in candidates[:effective_cap])
+        overflow = max(0, total_count - len(top_items))
+        if overflow > 0:
+            disclosures.append(
+                f"今日共有 {total_count} 项待办，按上限 {effective_cap} 条展示，"
+                f"其余 {overflow} 项已折叠"
+            )
 
     return RoleHomeReport(
         role=clean_role,
@@ -1639,4 +2029,5 @@ ORDER BY s.signal_id ASC
         items=top_items,
         overflow_count=overflow,
         disclosures=tuple(dict.fromkeys(disclosures)),
+        total_count=total_count,
     )

@@ -302,6 +302,7 @@ def test_wo49_radar_u06_summary_impact_buckets(
                     "customer_name": active_name,
                     "rep_user_id": "rep_a",
                     "valid_from": "2026-01-01",
+                    "assignment_source": "erp_master",
                 }
             ],
             "sales_orders": orders,

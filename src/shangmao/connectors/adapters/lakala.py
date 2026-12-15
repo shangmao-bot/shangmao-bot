@@ -26,6 +26,7 @@ from shangmao.connectors.adapters._common import (
     _add_days_to_iso_date,
     _cents_to_yuan_str,
     _extract_date_from_filename,
+    _fmt_price_preserve,
     _fmt_qty,
     _fmt_yuan,
     _iter_jsonl_dicts,
@@ -793,7 +794,8 @@ def load_lakala_package(
                         sales_lines_by_date[bdate] = sales_lines_by_date.get(bdate, 0) + 1
                     if has_line_cost and tc_dec is not None:
                         uc_yuan = (tc_dec / Decimal(100)) / base_qty
-                        sol_row["unit_cost"] = _fmt_yuan(uc_yuan)
+                        sol_row["unit_cost"] = _fmt_price_preserve(uc_yuan)
+                        sol_row["cost_amount"] = _fmt_yuan(tc_dec / Decimal(100))
                         sales_cost_rows_loaded += 1
                         cost_lines_by_date[bdate] = cost_lines_by_date.get(bdate, 0) + 1
                         prev_c, prev_q = sales_sku_cost_acc.get(sku, (Decimal(0), Decimal(0)))
@@ -1075,6 +1077,7 @@ def load_lakala_package(
                 cost_amt_dec, cost_amt_bad = parse_optional_decimal(row.get("cost_amount"))
                 cost_price_dec, cost_price_bad = parse_optional_decimal(row.get("cost_price"))
                 raw_base_cost: Decimal | None = None
+                csv_cost_amount_dec: Decimal | None = None
                 if (
                     not cost_amt_bad
                     and cost_amt_dec is not None
@@ -1082,12 +1085,15 @@ def load_lakala_package(
                     and base_qty > Decimal(0)
                 ):
                     raw_base_cost = cost_amt_dec / base_qty
+                    csv_cost_amount_dec = cost_amt_dec
                 elif (
                     not cost_price_bad
                     and cost_price_dec is not None
                     and cost_price_dec > Decimal(0)
                 ):
                     raw_base_cost = cost_price_dec / conv_dec
+                    if base_qty > Decimal(0):
+                        csv_cost_amount_dec = raw_base_cost * base_qty
 
                 is_gift = pre_return_yuan == Decimal(0) and ref_amt == Decimal(0)
                 sol_row = {
@@ -1107,12 +1113,19 @@ def load_lakala_package(
                 if not is_gift or has_csv_cost:
                     sales_lines_by_date[bdate] = sales_lines_by_date.get(bdate, 0) + 1
                 if has_csv_cost and raw_base_cost is not None:
-                    sol_row["unit_cost"] = _fmt_yuan(raw_base_cost)
+                    sol_row["unit_cost"] = _fmt_price_preserve(raw_base_cost)
+                    if csv_cost_amount_dec is not None:
+                        sol_row["cost_amount"] = _fmt_yuan(csv_cost_amount_dec)
                     sales_cost_rows_loaded += 1
                     cost_lines_by_date[bdate] = cost_lines_by_date.get(bdate, 0) + 1
                     prev_c, prev_q = sales_sku_cost_acc.get(sku, (Decimal(0), Decimal(0)))
+                    line_cost_total = (
+                        csv_cost_amount_dec
+                        if csv_cost_amount_dec is not None
+                        else raw_base_cost * base_qty
+                    )
                     sales_sku_cost_acc[sku] = (
-                        prev_c + raw_base_cost * base_qty,
+                        prev_c + line_cost_total,
                         prev_q + base_qty,
                     )
                 sales_order_lines.append(sol_row)
@@ -1396,7 +1409,8 @@ def load_lakala_package(
                             sales_lines_by_date[bdate] = sales_lines_by_date.get(bdate, 0) + 1
                         if has_jsonl_cost and tc_dec is not None:
                             uc_yuan = (tc_dec / Decimal(100)) / base_qty
-                            sol_row["unit_cost"] = _fmt_yuan(uc_yuan)
+                            sol_row["unit_cost"] = _fmt_price_preserve(uc_yuan)
+                            sol_row["cost_amount"] = _fmt_yuan(tc_dec / Decimal(100))
                             sales_cost_rows_loaded += 1
                             cost_lines_by_date[bdate] = cost_lines_by_date.get(bdate, 0) + 1
                             prev_c, prev_q = sales_sku_cost_acc.get(sku, (Decimal(0), Decimal(0)))
@@ -1623,6 +1637,9 @@ def load_lakala_package(
                 "expired_qty": Decimal(0),
                 "expired_lot_count": 0,
                 "lot_count": 0,
+                "book_value_yuan": Decimal(0),
+                "book_value_qty": Decimal(0),
+                "has_missing_lot_val": False,
             }
             inv_agg[k] = bucket
         bucket["on_hand"] += qty
@@ -1680,6 +1697,12 @@ def load_lakala_package(
                 if prev_exp is None or exp_date < prev_exp:
                     bucket["sellable_min_expiry"] = exp_date
 
+        if lot_value_yuan is not None and lot_value_yuan >= Decimal(0):
+            bucket["book_value_yuan"] += lot_value_yuan
+            if qty > Decimal(0):
+                bucket["book_value_qty"] += qty
+        elif qty != Decimal(0):
+            bucket["has_missing_lot_val"] = True
         if lot_value_yuan is not None and lot_value_yuan > Decimal(0) and qty > Decimal(0):
             prev_v, prev_q = inv_sku_val_qty.get(sku, (Decimal(0), Decimal(0)))
             inv_sku_val_qty[sku] = (prev_v + lot_value_yuan, prev_q + qty)
@@ -1917,6 +1940,16 @@ def load_lakala_package(
             "allocated": _fmt_qty(bucket["allocated"]) if bucket["has_allocated"] else "0",
             "lot_count": bucket["lot_count"],
         }
+        if not bucket["has_missing_lot_val"] and bucket["book_value_qty"] > Decimal(0):
+            snap_row["book_value"] = f"{bucket['book_value_yuan']:.2f}"
+            snap_row["unit_cost"] = (
+                f"{(bucket['book_value_yuan'] / bucket['on_hand']):.2f}"
+                if bucket["on_hand"] > Decimal(0)
+                else None
+            )
+            snap_row["cost_source"] = "snapshot_total"
+        elif bucket["has_missing_lot_val"] and bucket["on_hand"] != Decimal(0):
+            snap_row["cost_source"] = "missing"
         if has_sellable:
             if bucket["has_available"]:
                 snap_row["available"] = _fmt_qty(bucket["sellable_available"])

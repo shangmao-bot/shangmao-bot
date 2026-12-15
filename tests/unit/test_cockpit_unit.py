@@ -636,7 +636,7 @@ vm.runInContext(fs.readFileSync({json.dumps(str(cockpit_dir / "app.js"))}, 'utf8
   for (const fn of (docListeners.DOMContentLoaded || [])) await fn();
   await new Promise((r) => setTimeout(r, 20));
   const errHtml = els['ck-main'].innerHTML;
-  if (!errHtml.includes('无法加载 overview') || !errHtml.includes('模拟后端 500 故障')) {{
+  if (!errHtml.includes('无法加载「总览」') || !errHtml.includes('模拟后端 500 故障')) {{
     throw new Error('active load error was swallowed: ' + errHtml);
   }}
   // 触发过期失败请求(call 2)后立刻触发新成功请求(call 3)，再让 call 2 失败 -> 不得覆盖最新视图

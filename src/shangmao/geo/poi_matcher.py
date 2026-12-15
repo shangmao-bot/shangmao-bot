@@ -80,8 +80,8 @@ class ExistingStoreGeo:
     customer_id: int
     name: str
     format_code: FormatCode
-    lng: float
-    lat: float
+    lng: float | None = None
+    lat: float | None = None
     phone_digits: str = ""
     amap_poi_id: str = ""
     assigned_sales_rep_id: str | None = None
@@ -189,12 +189,16 @@ def match_poi_against_customers(
     if poi_id:
         for st in existing_stores:
             if st.amap_poi_id and st.amap_poi_id == poi_id:
-                dist = haversine_m(lng, lat, st.lng, st.lat)
+                dist = (
+                    haversine_m(lng, lat, st.lng, st.lat)
+                    if st.lng is not None and st.lat is not None
+                    else None
+                )
                 return PoiMatchDecision(
                     status="matched_existing",
                     matched_customer_id=st.customer_id,
                     similarity=1.0,
-                    distance_m=dist,
+                    distance_m=round(dist, 1) if dist is not None else None,
                     format_code=fmt,
                     chain_signal=chain_sig,
                     grid_key=grid_key,
@@ -203,9 +207,16 @@ def match_poi_against_customers(
     best_nearest_id: int | None = None
     best_nearest_dist: float | None = None
     nearby_same_fmt: list[int] = []
-    best_name_match: tuple[float, float, ExistingStoreGeo] | None = None
+    best_name_match: tuple[float, float | None, ExistingStoreGeo] | None = None
+    best_no_coord_match: tuple[float, ExistingStoreGeo] | None = None
 
     for st in existing_stores:
+        if st.lng is None or st.lat is None:
+            sim_nc = bigram_similarity(poi_name, st.name)
+            if sim_nc >= 0.72 and (best_no_coord_match is None or sim_nc > best_no_coord_match[0]):
+                best_no_coord_match = (sim_nc, st)
+            continue
+
         dist = haversine_m(lng, lat, st.lng, st.lat)
         if best_nearest_dist is None or dist < best_nearest_dist:
             best_nearest_dist = dist
@@ -232,13 +243,13 @@ def match_poi_against_customers(
                 best_name_match = (sim, dist, st)
 
     if best_name_match is not None:
-        sim, dist, st = best_name_match
-        if dist <= 80.0 and sim >= 0.72:
+        sim, dist_opt, st = best_name_match
+        if dist_opt is not None and dist_opt <= 80.0 and sim >= 0.72:
             return PoiMatchDecision(
                 status="matched_existing",
                 matched_customer_id=st.customer_id,
                 similarity=round(sim, 3),
-                distance_m=round(dist, 1),
+                distance_m=round(dist_opt, 1),
                 format_code=fmt,
                 chain_signal=chain_sig,
                 grid_key=grid_key,
@@ -248,11 +259,23 @@ def match_poi_against_customers(
                 status="ambiguous_review",
                 matched_customer_id=st.customer_id,
                 similarity=round(sim, 3),
-                distance_m=round(dist, 1),
+                distance_m=round(dist_opt, 1) if dist_opt is not None else None,
                 format_code=fmt,
                 chain_signal=chain_sig,
                 grid_key=grid_key,
             )
+
+    if best_no_coord_match is not None:
+        sim_nc, st_nc = best_no_coord_match
+        return PoiMatchDecision(
+            status="ambiguous_review",
+            matched_customer_id=st_nc.customer_id,
+            similarity=round(sim_nc, 3),
+            distance_m=None,
+            format_code=fmt,
+            chain_signal=chain_sig,
+            grid_key=grid_key,
+        )
 
     # Layer 3: blank prospect candidate (deterministic local prospect ID)
     raw_key = f"{poi_id or poi_name}|{grid_key}".encode()

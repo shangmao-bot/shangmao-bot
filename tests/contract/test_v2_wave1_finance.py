@@ -230,10 +230,17 @@ class TestAntiDoubleCounting95Minus100Rule:
                     unique_offset_target="split_by_voucher_evidence",
                 )
 
-        # 2) 绕过应用写入门禁、直接 SQL 注入脏行（模拟历史迁移脏数据）：审计必全数拦截
-        with seed.session() as admin_s:
+        # 2) 用会话临时表模拟历史脏行（严禁对共享库执行 ALTER TABLE DROP/ADD CONSTRAINT）
+        with as_role(t, "fin-1", "finance") as s:
+            s.execute(
+                text(
+                    "CREATE TEMP TABLE fin_fee_ledger"
+                    " (LIKE public.fin_fee_ledger INCLUDING DEFAULTS INCLUDING IDENTITY)"
+                    " ON COMMIT DROP"
+                )
+            )
             # a) 1分凭证绕过 PoC（Opus P0-2）
-            admin_s.execute(
+            s.execute(
                 text(
                     "INSERT INTO fin_fee_ledger"
                     " (tenant_id, period, counterparty, item_name, confirmed_comp_cents,"
@@ -245,7 +252,7 @@ class TestAntiDoubleCounting95Minus100Rule:
                 {"t": t},
             )
             # b) 净价开票已冲成本仍挂确认补偿（Opus P1）
-            admin_s.execute(
+            s.execute(
                 text(
                     "INSERT INTO fin_fee_ledger"
                     " (tenant_id, period, counterparty, item_name, confirmed_comp_cents,"
@@ -257,7 +264,7 @@ class TestAntiDoubleCounting95Minus100Rule:
                 {"t": t},
             )
             # c) 跨行双计：同一 1000 分凭证 V-CROSS，行1冲成本1000，行2挂补偿1000
-            admin_s.execute(
+            s.execute(
                 text(
                     "INSERT INTO fin_fee_ledger"
                     " (tenant_id, period, counterparty, item_name, confirmed_comp_cents,"
@@ -272,7 +279,7 @@ class TestAntiDoubleCounting95Minus100Rule:
                 {"t": t},
             )
             # d) 纯补偿跨行超配（Opus 二轮 PoC：1 分凭证两行各挂 1 分补偿，sum_off=0）
-            admin_s.execute(
+            s.execute(
                 text(
                     "INSERT INTO fin_fee_ledger"
                     " (tenant_id, period, counterparty, item_name, confirmed_comp_cents,"
@@ -286,10 +293,10 @@ class TestAntiDoubleCounting95Minus100Rule:
                 ),
                 {"t": t},
             )
-            admin_s.commit()
 
-        with as_role(t, "fin-1", "finance") as s:
-            rep = audit_promo_subsidy_double_counting(s, t, "2026-11", gross_profit_one_cents=500)
+            rep = audit_promo_subsidy_double_counting(
+                s, t, "2026-11", gross_profit_one_cents=500
+            )
             assert rep.empty_scope is False
             assert rep.violation_count == 5
             codes = {v.rule_code for v in rep.violations}

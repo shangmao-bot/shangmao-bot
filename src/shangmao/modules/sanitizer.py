@@ -26,6 +26,8 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from shangmao.security.egress import strip_invisible_and_ctrl
+
 if TYPE_CHECKING:
     from shangmao.auth.viewer import ViewerContext
 
@@ -44,12 +46,13 @@ _ENTITY_PREFIX: dict[str, str] = {
     "doc": "DOC",
 }
 
-# ── 正则脱敏规则（在 NFKC + 去零宽字符后执行，容忍空格/连字符/斜杠/破折号/千分位）──
-_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\ufeff]")
-_ID_CARD_RE = re.compile(r"(?<!\d)\d{6}[\s\-—–/]?\d{8}[\s\-—–/]?\d{3}[\dXx](?!\d)")
-_BANK_RE = re.compile(r"(?<!\d)(?:\d[\s\-—–/]?){15,18}\d(?!\d)")
-_PHONE_RE = re.compile(r"(?<!\d)(?:\+?86[\s.\-—–/]?)?1[3-9]\d(?:[\s.\-—–/]?\d){8}(?!\d)")
-_LANDLINE_RE = re.compile(r"(?<!\d)0\d{2,3}[\s\-—–/]?\d{3,4}[\s\-—–/]?\d{4}(?!\d)")
+# ── 正则脱敏规则（在 NFKC + 去不可见/控制字符后执行，容忍空格/连字符/斜杠/破折号/千分位）──
+_ID_CARD_RE = re.compile(
+    r"(?<!\d)(?:\d{6}[\s\-—–/|]?\d{8}[\s\-—–/|]?\d{3}[\dXx]|(?:\d[\-—–/|]?){17}[\dXx])(?!\d)"
+)
+_BANK_RE = re.compile(r"(?<!\d)(?:\d[\s\-—–/|]?){15,18}\d(?!\d)")
+_PHONE_RE = re.compile(r"(?<!\d)(?:\+?86[\s.\-—–/|]?)?1[3-9]\d(?:[\s.\-—–/|]?\d){8}(?!\d)")
+_LANDLINE_RE = re.compile(r"(?<!\d)0\d{2,3}[\s\-—–/|]?\d{3,4}[\s\-—–/|]?\d{4}(?!\d)")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _DOC_NO_RE = re.compile(
     r"(?<![A-Za-z0-9])[A-Za-z]{1,6}[-_](?=(?:[A-Za-z0-9_-]*\d){3})[A-Za-z0-9_-]{3,}(?![A-Za-z0-9])"
@@ -76,6 +79,17 @@ _MONEY_CONTEXT_RE = re.compile(
 _COMMA_NUM_RE = re.compile(r"(?<!\d)\d{1,3}(?:,\d{3})+(?:\.\d+)?(?!\d)")
 _LONG_NUM_RE = re.compile(r"(?<!\d)\d{5,}(?:\.\d+)?(?!\d)")
 
+# 跨字段拆分 PII 专用规则：字段尾部分隔符与换行可形成连续分隔符（如 "138-\n1234\n5678"），
+# 且身份证号可能按任意 4 位分段拆至多个字段，仅在命中区间跨越 >= 2 个字段时生效。
+_CROSS_FIELD_PII_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("ID", re.compile(r"(?<!\d)(?:\d[\s.\-—–/|]{0,4}){17}[\dXx](?!\d)")),
+    ("ACCT", re.compile(r"(?<!\d)(?:\d[\s.\-—–/|]{0,4}){15,18}\d(?!\d)")),
+    (
+        "TEL",
+        re.compile(r"(?<!\d)(?:\+?86[\s.\-—–/|]{0,4})?1[3-9]\d(?:[\s.\-—–/|]{0,4}\d){8}(?!\d)"),
+    ),
+    ("TEL", re.compile(r"(?<!\d)0\d{2,3}[\s.\-—–/|]{0,4}\d{3,4}[\s.\-—–/|]{0,4}\d{4}(?!\d)")),
+)
 # (prefix, pattern, keep_group_1)
 _REGEX_RULES: tuple[tuple[str, re.Pattern[str], bool], ...] = (
     ("ID", _ID_CARD_RE, False),
@@ -94,7 +108,7 @@ _REGEX_RULES: tuple[tuple[str, re.Pattern[str], bool], ...] = (
 
 # 仅允许在本地标题/副标题还原的单实体非 PII 展示前缀（重叠合并块 E、单号 DOC、PII 与金额绝不还原）
 _RESTORABLE_PREFIXES: frozenset[str] = frozenset({"C", "P", "S", "D", "W", "U"})
-_PLACEHOLDER_RE = re.compile(r"⟦([A-Z]+)(\d+)⟧")
+_PLACEHOLDER_RE = re.compile(r"⟦([A-Z_]+)(\d+)⟧")
 _WS_RE = re.compile(r"[\s\u3000]+")
 
 # 客户核心简称去后缀规则（用于把"北京华联综合超市股份有限公司"推导出"北京华联"参与匹配）
@@ -273,9 +287,10 @@ _STAFF_ACTORS_LOOKUP_SQL = text(
 
 
 def _normalize_input(raw: str) -> str:
-    """NFKC 归一化 + 去零宽字符 + 转义用户伪造占位符，避免与内部脱敏占位符冲突。"""
-    cleaned = _ZERO_WIDTH_RE.sub("", raw or "")
+    """NFKC 前后统一剥离不可见/格式/控制字符，并转义用户伪造占位符避免冲突。"""
+    cleaned = strip_invisible_and_ctrl(raw or "", preserve_whitespace=True)
     nfkc = unicodedata.normalize("NFKC", cleaned)
+    nfkc = strip_invisible_and_ctrl(nfkc, preserve_whitespace=True)
     return nfkc.replace("⟦", "〔").replace("⟧", "〕")
 
 
@@ -469,10 +484,27 @@ def sanitize_prompt_texts(
 ) -> tuple[list[str], SanitizationResult]:
     """对一组待发往大模型（或落库）的自由文本做统一区间合并实体脱敏与 PII/金额掩码。
 
+    跨字段拆分实体防逃逸：先记录每个字段在拼接全文中的精确字符跨度，在完整拼接文本上
+    匹配实体；凡匹配区间跨越字段边界（覆盖两个及以上字段），把落入各字段的对应片段
+    全部替换为不可还原占位符 `⟦ENT_SPLIT_k⟧` 并计入 entities_masked。
+
     Fail-Closed：字典加载失败直接抛 SanitizerLoadError，调用方不得放行请求 LLM。
     """
     normalized_inputs = [_normalize_input(t) for t in texts]
-    joined = "\n".join(t for t in normalized_inputs if t)
+
+    # 记录每个字段在完整 joined（含换行边界）中的精确字符跨度 [start_i, end_i)
+    joined_parts: list[str] = []
+    field_spans: list[tuple[int, int]] = []
+    cursor = 0
+    for idx, cur_text in enumerate(normalized_inputs):
+        if idx > 0:
+            joined_parts.append("\n")
+            cursor += 1
+        f_start = cursor
+        joined_parts.append(cur_text)
+        cursor += len(cur_text)
+        field_spans.append((f_start, cursor))
+    joined = "".join(joined_parts)
     matched = _query_matching_entities(session, viewer, joined)
 
     # 去重并编译空格容忍正则（长度降序）
@@ -493,9 +525,109 @@ def sanitize_prompt_texts(
     token_to_term: dict[str, str] = {}
     entities_masked = 0
     patterns_masked = 0
-    redacted_list: list[str] = []
 
-    for cur in normalized_inputs:
+    # 1) 跨字段拆分实体与跨字段拆分 PII：在完整 joined 文本上找命中区间，
+    #    先在全文坐标系合并重叠区间再分配唯一不可还原占位符与计数，避免同一处命中重复计数/多占位符
+    field_after_split = list(normalized_inputs)
+    if field_spans and (compiled_entities or _CROSS_FIELD_PII_RULES):
+        cross_replacements: dict[int, list[tuple[int, int, str]]] = {}
+        split_counter = 0
+        raw_ent_spans: list[tuple[int, int]] = []
+        for _norm_key, _kind, _term, pat in compiled_entities:
+            for m in pat.finditer(joined):
+                if m.end() <= m.start():
+                    continue
+                hit_fields = 0
+                for fs, fe in field_spans:
+                    if min(m.end(), fe) > max(m.start(), fs):
+                        hit_fields += 1
+                        if hit_fields >= 2:
+                            raw_ent_spans.append((m.start(), m.end()))
+                            break
+        if raw_ent_spans:
+            raw_ent_spans.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+            merged_ent_spans: list[tuple[int, int]] = []
+            cur_s, cur_e = raw_ent_spans[0]
+            for s_pos, e_pos in raw_ent_spans[1:]:
+                if s_pos < cur_e:
+                    if e_pos > cur_e:
+                        cur_e = e_pos
+                else:
+                    merged_ent_spans.append((cur_s, cur_e))
+                    cur_s, cur_e = s_pos, e_pos
+            merged_ent_spans.append((cur_s, cur_e))
+            for m_start, m_end in merged_ent_spans:
+                overlapped: list[tuple[int, int, int]] = []
+                for fi, (fs, fe) in enumerate(field_spans):
+                    ov_start = max(m_start, fs)
+                    ov_end = min(m_end, fe)
+                    if ov_end > ov_start:
+                        overlapped.append((fi, ov_start - fs, ov_end - fs))
+                if len(overlapped) < 2:
+                    continue
+                split_counter += 1
+                entities_masked += 1
+                tok = f"⟦ENT_SPLIT_{split_counter}⟧"
+                for fi, loc_start, loc_end in overlapped:
+                    cross_replacements.setdefault(fi, []).append((loc_start, loc_end, tok))
+
+        raw_pii_spans: list[tuple[int, int, int, str]] = []
+        for rule_idx, (pii_prefix, pii_pat) in enumerate(_CROSS_FIELD_PII_RULES):
+            for m in pii_pat.finditer(joined):
+                if m.end() <= m.start():
+                    continue
+                hit_fields = 0
+                for fs, fe in field_spans:
+                    if min(m.end(), fe) > max(m.start(), fs):
+                        hit_fields += 1
+                        if hit_fields >= 2:
+                            raw_pii_spans.append((m.start(), m.end(), rule_idx, pii_prefix))
+                            break
+        if raw_pii_spans:
+            raw_pii_spans.sort(key=lambda item: (item[0], -(item[1] - item[0]), item[2]))
+            merged_pii_spans: list[tuple[int, int, str]] = []
+            for m_start, m_end, _rule_idx, pii_prefix in raw_pii_spans:
+                if merged_pii_spans and m_start < merged_pii_spans[-1][1]:
+                    prev_s, prev_e, prev_pref = merged_pii_spans[-1]
+                    if m_end > prev_e:
+                        merged_pii_spans[-1] = (prev_s, m_end, prev_pref)
+                else:
+                    merged_pii_spans.append((m_start, m_end, pii_prefix))
+            for m_start, m_end, pii_prefix in merged_pii_spans:
+                overlapped_pii: list[tuple[int, int, int]] = []
+                for fi, (fs, fe) in enumerate(field_spans):
+                    ov_start = max(m_start, fs)
+                    ov_end = min(m_end, fe)
+                    if ov_end > ov_start:
+                        overlapped_pii.append((fi, ov_start - fs, ov_end - fs))
+                if len(overlapped_pii) < 2:
+                    continue
+                idx = counters.get(f"{pii_prefix}_SPLIT", 0) + 1
+                counters[f"{pii_prefix}_SPLIT"] = idx
+                patterns_masked += 1
+                tok = f"⟦{pii_prefix}_SPLIT_{idx}⟧"
+                for fi, loc_start, loc_end in overlapped_pii:
+                    cross_replacements.setdefault(fi, []).append((loc_start, loc_end, tok))
+        for fi, repls in cross_replacements.items():
+            src_text = normalized_inputs[fi]
+            repls.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+            rebuilt: list[str] = []
+            pos = 0
+            for loc_start, loc_end, tok in repls:
+                if loc_end <= pos:
+                    continue
+                if loc_start > pos:
+                    rebuilt.append(src_text[pos:loc_start])
+                elif loc_start < pos:
+                    # 与前一个区间重叠时只保留已覆盖部分，剩余尾部继续用同一占位符覆盖
+                    pass
+                rebuilt.append(tok)
+                pos = loc_end
+            rebuilt.append(src_text[pos:])
+            field_after_split[fi] = "".join(rebuilt)
+
+    redacted_list: list[str] = []
+    for cur in field_after_split:
         cur, ent_cnt = _replace_entities_merged(
             cur, compiled_entities, counters, term_to_token, token_to_term
         )
@@ -518,7 +650,6 @@ def sanitize_prompt_texts(
         placeholder_to_value=token_to_term,
     )
     return redacted_list, summary
-
 
 def sanitize_single_prompt(
     session: Session,

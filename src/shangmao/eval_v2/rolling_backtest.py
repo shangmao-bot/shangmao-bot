@@ -18,7 +18,7 @@ from __future__ import annotations
 import itertools
 import math
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
@@ -190,6 +190,8 @@ class DailyOrderObservation:
     net_cost_cents: int | None = None
     cost_missing: bool = False
     order_count: int = 1
+    reversed_on: date | None = None
+    effective_from: date | None = None
 
 
 @dataclass(frozen=True)
@@ -267,6 +269,9 @@ class ERPBacktestReport:
     reasons: tuple[str, ...]
     disclosures: tuple[str, ...]
     data_authenticity: DataAuthenticity
+    return_coverage_ok: bool | None = None
+    return_coverage_reasons: tuple[str, ...] = ()
+    unallocated_header_returns: int = 0
     is_business_acceptance: bool = False
     read_only: Literal[True] = True
     auto_writeback_allowed: Literal[False] = False
@@ -294,11 +299,14 @@ class ERPBacktestReport:
             "regime_break_detected": self.regime_break_detected,
             "cost_coverage_ok": self.cost_coverage_ok,
             "return_rows_observed": self.return_rows_observed,
+            "unallocated_header_returns": self.unallocated_header_returns,
             "baseline_strategy_id": self.baseline_strategy_id,
             "recommended_shadow_strategy_id": self.recommended_shadow_strategy_id,
         }
         if self.cost_missing_ratio is not None:
             facts["cost_missing_ratio"] = str(self.cost_missing_ratio)
+        if self.return_coverage_ok is not None:
+            facts["return_coverage_ok"] = self.return_coverage_ok
         for s in self.strategies:
             prefix = f"strategy_{s.strategy_id}"
             facts[f"{prefix}_store_win_count"] = s.store_win_count
@@ -334,6 +342,13 @@ class ERPBacktestReport:
             parts.append("检测到结构断点（regime_break），已阻断自动晋级，须人工复核。")
         if not self.cost_coverage_ok:
             parts.append("缺成本行占比越线，毛利口径已置空不估。")
+        if self.unallocated_header_returns > 0:
+            parts.append(
+                f"另有 {self.unallocated_header_returns} 笔已确认单头未分配退货"
+                "未计入净额，已披露待核。"
+            )
+        if self.return_coverage_ok is False:
+            parts.append("退货逐日覆盖不完整，已阻断自动晋级。")
         return " ".join(parts)
 
     def to_dict(self) -> dict[str, Any]:
@@ -360,6 +375,9 @@ class ERPBacktestReport:
                 str(self.cost_missing_ratio) if self.cost_missing_ratio is not None else None
             ),
             "return_rows_observed": self.return_rows_observed,
+            "unallocated_header_returns": self.unallocated_header_returns,
+            "return_coverage_ok": self.return_coverage_ok,
+            "return_coverage_reasons": list(self.return_coverage_reasons),
             "baseline_strategy_id": self.baseline_strategy_id,
             "recommended_shadow_strategy_id": self.recommended_shadow_strategy_id,
             "strategies": [s.to_dict() for s in self.strategies],
@@ -529,6 +547,9 @@ def run_erp_rolling_backtest(
     regime_break_max_gap_days: int = 7,
     return_rows_observed: int = 0,
     require_return_coverage: bool = False,
+    return_coverage_ok: bool | None = None,
+    return_coverage_reasons: Sequence[str] = (),
+    unallocated_header_returns: int = 0,
     data_authenticity: DataAuthenticity = "simulated",
     history_start: date | None = None,
     history_end: date | None = None,
@@ -545,6 +566,16 @@ def run_erp_rolling_backtest(
     ]
     if return_rows_observed == 0:
         disclosures.append("本区间未观察到独立退货单记录，已按已确认销售订单净量口径评测。")
+    if unallocated_header_returns > 0:
+        disclosures.append(
+            f"本区间存在 {unallocated_header_returns} 笔已确认单头未分配退货"
+            "（header_return_amount_cents 非空但缺 std_return_lines），净退货额待核。"
+        )
+    if require_return_coverage and return_coverage_ok is False:
+        disclosures.append(
+            "退货逐日覆盖不完整："
+            + "；".join(return_coverage_reasons or ("sync_batch_coverage 覆盖缺失",))
+        )
 
     if not observations:
         return ERPBacktestReport(
@@ -565,6 +596,9 @@ def run_erp_rolling_backtest(
             cost_coverage_ok=False,
             cost_missing_ratio=None,
             return_rows_observed=return_rows_observed,
+            return_coverage_ok=return_coverage_ok,
+            return_coverage_reasons=tuple(return_coverage_reasons),
+            unallocated_header_returns=unallocated_header_returns,
             baseline_strategy_id="ma28_baseline",
             recommended_shadow_strategy_id=None,
             strategies=(),
@@ -589,8 +623,11 @@ def run_erp_rolling_backtest(
 
     total_obs_rows = 0
     missing_cost_rows = 0
+    obs_in_range = [o for o in observations if h_start <= o.business_date <= h_end]
     for o in observations:
         if o.business_date < h_start or o.business_date > h_end:
+            continue
+        if o.reversed_on is not None and o.reversed_on <= h_end:
             continue
         total_obs_rows += 1
         if o.cost_missing or o.net_cost_cents is None:
@@ -655,6 +692,9 @@ def run_erp_rolling_backtest(
             cost_coverage_ok=cost_coverage_ok,
             cost_missing_ratio=cost_missing_ratio,
             return_rows_observed=return_rows_observed,
+            return_coverage_ok=return_coverage_ok,
+            return_coverage_reasons=tuple(return_coverage_reasons),
+            unallocated_header_returns=unallocated_header_returns,
             baseline_strategy_id="ma28_baseline",
             recommended_shadow_strategy_id=None,
             strategies=(),
@@ -702,6 +742,11 @@ def run_erp_rolling_backtest(
     total_pair_obs = 0
     short_window = min(14, train_window_days)
 
+    has_fold_reversals = any(
+        o.reversed_on is not None or o.effective_from is not None for o in observations
+    )
+    fold_seen_stores: set[str] = set()
+
     for fold in folds:
         train_dates = [
             fold.train_start + timedelta(days=i) for i in range(train_window_days)
@@ -711,17 +756,63 @@ def run_erp_rolling_backtest(
             fold.eval_start + timedelta(days=i) for i in range(horizon_days)
         ]
 
+        if has_fold_reversals:
+            fold_train_pair_qty: dict[tuple[str, str], dict[date, Decimal]] = defaultdict(
+                lambda: defaultdict(Decimal)
+            )
+            fold_train_store_qty: dict[str, dict[date, Decimal]] = defaultdict(
+                lambda: defaultdict(Decimal)
+            )
+            fold_eval_pair_qty: dict[tuple[str, str], dict[date, Decimal]] = defaultdict(
+                lambda: defaultdict(Decimal)
+            )
+            fold_eval_pair_rev: dict[tuple[str, str], dict[date, int]] = defaultdict(
+                lambda: defaultdict(int)
+            )
+            fold_eval_pair_cost: dict[tuple[str, str], dict[date, int | None]] = defaultdict(dict)
+            fold_store_roles: dict[str, str] = {}
+            for o in obs_in_range:
+                k = (o.store_key, o.sku)
+                if (
+                    fold.train_start <= o.business_date <= fold.cutoff_date
+                    and (o.reversed_on is None or o.reversed_on > fold.cutoff_date)
+                    and (o.effective_from is None or o.effective_from <= fold.cutoff_date)
+                ):
+                    fold_store_roles[o.store_key] = o.customer_role or "terminal"
+                    fold_train_pair_qty[k][o.business_date] += o.net_base_qty
+                    fold_train_store_qty[o.store_key][o.business_date] += o.net_base_qty
+                if (
+                    fold.eval_start <= o.business_date <= fold.eval_end
+                    and (o.reversed_on is None or o.reversed_on > fold.eval_end)
+                    and (o.effective_from is None or o.effective_from <= fold.eval_end)
+                ):
+                    fold_eval_pair_qty[k][o.business_date] += o.net_base_qty
+                    fold_eval_pair_rev[k][o.business_date] += o.net_revenue_cents
+                    ex_c = fold_eval_pair_cost[k].get(o.business_date, 0)
+                    if ex_c is None or o.cost_missing or o.net_cost_cents is None:
+                        fold_eval_pair_cost[k][o.business_date] = None
+                    else:
+                        fold_eval_pair_cost[k][o.business_date] = ex_c + o.net_cost_cents
+        else:
+            fold_train_pair_qty = pair_day_qty
+            fold_train_store_qty = store_day_qty
+            fold_eval_pair_qty = pair_day_qty
+            fold_eval_pair_rev = pair_day_rev
+            fold_eval_pair_cost = pair_day_cost
+            fold_store_roles = store_roles
+
         # 本折固定评估池：仅纳入在 train_start..cutoff_date 内有过正净销的 (store, sku)
         active_pairs: list[tuple[str, str]] = []
         active_stores_by_role: dict[str, set[str]] = defaultdict(set)
         train_pair_total: dict[tuple[str, str], Decimal] = {}
 
-        for (st, sku), dmap in pair_day_qty.items():
+        for (st, sku), dmap in fold_train_pair_qty.items():
             tr_tot = sum((dmap.get(d, _ZERO) for d in train_dates), _ZERO)
             if tr_tot > _ZERO:
                 active_pairs.append((st, sku))
                 train_pair_total[(st, sku)] = tr_tot
-                active_stores_by_role[store_roles.get(st, "terminal")].add(st)
+                active_stores_by_role[fold_store_roles.get(st, "terminal")].add(st)
+                fold_seen_stores.add(st)
 
         if not active_pairs:
             continue
@@ -729,10 +820,12 @@ def run_erp_rolling_backtest(
         # 按同类型门店计算「全同行均值（未卖同行记 0）」供 channel_hot_rank_baseline 使用
         role_sku_sum: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
         for (st, sku), tr_tot in train_pair_total.items():
-            r_name = store_roles.get(st, "terminal")
+            r_name = fold_store_roles.get(st, "terminal")
             role_sku_sum[(r_name, sku)] += tr_tot
 
-        wknd_mults = _estimate_store_weekend_multipliers(store_day_qty, store_roles, train_dates)
+        wknd_mults = _estimate_store_weekend_multipliers(
+            fold_train_store_qty, fold_store_roles, train_dates
+        )
 
         # 逐策略生成本折预测与实际值（严格零未来泄露）
         fold_preds: dict[str, dict[tuple[str, str], Decimal]] = defaultdict(dict)
@@ -740,7 +833,8 @@ def run_erp_rolling_backtest(
         fold_gp_map: dict[tuple[str, str], int | None] = {}
 
         for st, sku in active_pairs:
-            dmap = pair_day_qty[(st, sku)]
+            dmap = fold_train_pair_qty[(st, sku)]
+            eval_dmap = fold_eval_pair_qty.get((st, sku), {})
             series_full = [max(_ZERO, dmap.get(d, _ZERO)) for d in train_dates]
             series_short = [max(_ZERO, dmap.get(d, _ZERO)) for d in short_dates]
 
@@ -756,7 +850,7 @@ def run_erp_rolling_backtest(
             rate_wknd = rate_ma14 * wk_factor
 
             # 同类型全同行均值（扣除本店、未卖同行记 0，严格对齐 V0.2 2x2 消融结论）
-            r_name = store_roles.get(st, "terminal")
+            r_name = fold_store_roles.get(st, "terminal")
             peer_set = active_stores_by_role[r_name]
             peer_cnt = len(peer_set) - (1 if st in peer_set else 0)
             if peer_cnt > 0:
@@ -773,17 +867,15 @@ def run_erp_rolling_backtest(
             fold_preds["weekend_archetype_adjusted_shadow"][(st, sku)] = rate_wknd * h_dec
             fold_preds["channel_hot_rank_baseline"][(st, sku)] = rate_channel_hot * h_dec
 
-            act_qty = max(_ZERO, sum((dmap.get(d, _ZERO) for d in eval_dates), _ZERO))
+            act_qty = max(_ZERO, sum((eval_dmap.get(d, _ZERO) for d in eval_dates), _ZERO))
             fold_actuals[(st, sku)] = act_qty
 
             # 精确估算该评估窗有符号毛利（仅当全域 cost_coverage_ok 且本单元格无缺失成本时）
             if cost_coverage_ok:
-                rev_sum = sum(pair_day_rev[(st, sku)].get(d, 0) for d in eval_dates)
-                cost_vals = [
-                    pair_day_cost[(st, sku)][d]
-                    for d in eval_dates
-                    if d in pair_day_cost[(st, sku)]
-                ]
+                eval_rev_map = fold_eval_pair_rev.get((st, sku), {})
+                eval_cost_map = fold_eval_pair_cost.get((st, sku), {})
+                rev_sum = sum(eval_rev_map.get(d, 0) for d in eval_dates)
+                cost_vals = [eval_cost_map[d] for d in eval_dates if d in eval_cost_map]
                 if any(c is None for c in cost_vals):
                     fold_gp_map[(st, sku)] = None
                 else:
@@ -935,7 +1027,21 @@ def run_erp_rolling_backtest(
             f"有效门店×单品评估观测仅 {total_pair_obs} 条（或评估窗总实销为 0），"
             f"低于最小样本门槛 {min_samples}，返回 insufficient_data"
         )
-    elif require_return_coverage and return_rows_observed == 0:
+    elif require_return_coverage and unallocated_header_returns > 0:
+        gate_status = "insufficient_data"
+        reasons.append(
+            f"已开启退货覆盖强门禁，但本区间存在 {unallocated_header_returns} 笔"
+            "已确认单头未分配退货（缺 std_return_lines），无法证明净退货完整，"
+            "返回 insufficient_data"
+        )
+    elif require_return_coverage and return_coverage_ok is False:
+        gate_status = "insufficient_data"
+        reasons.append(
+            "已开启退货覆盖强门禁，但 sync_batch_coverage(domain='returns') 逐日覆盖不完整："
+            + "；".join(return_coverage_reasons or ("覆盖缺失",))
+            + "，返回 insufficient_data"
+        )
+    elif require_return_coverage and return_coverage_ok is None and return_rows_observed == 0:
         gate_status = "insufficient_data"
         reasons.append("已开启退货覆盖强门禁，但本区间缺退货单据覆盖，返回 insufficient_data")
     elif regime_break_detected:
@@ -969,7 +1075,7 @@ def run_erp_rolling_backtest(
         embargo_days=embargo_days,
         top_k=top_k,
         folds=folds,
-        active_store_count=len(all_stores),
+        active_store_count=len(fold_seen_stores) if fold_seen_stores else len(all_stores),
         active_pair_observations=total_pair_obs,
         gate_status=gate_status,
         regime_break_detected=regime_break_detected,
@@ -977,6 +1083,9 @@ def run_erp_rolling_backtest(
         cost_coverage_ok=cost_coverage_ok,
         cost_missing_ratio=cost_missing_ratio,
         return_rows_observed=return_rows_observed,
+        return_coverage_ok=return_coverage_ok,
+        return_coverage_reasons=tuple(return_coverage_reasons),
+        unallocated_header_returns=unallocated_header_returns,
         baseline_strategy_id=base_sid,
         recommended_shadow_strategy_id=recommended_shadow,
         strategies=tuple(summaries),
@@ -1022,18 +1131,25 @@ def _require_backtest_rls_readonly(session: Session, tenant_id: str) -> tuple[st
 
 _DB_SALES_OBSERVATIONS_SQL = text(
     f"""
-    WITH reversed_sales AS MATERIALIZED (
-        SELECT DISTINCT rev.original_doc_id
+    WITH hdr_rev_order AS MATERIALIZED (
+        SELECT rev.original_doc_id,
+               MIN(rev.business_date) AS header_rev_on
         FROM std_sales_orders rev
+        LEFT JOIN std_sales_order_lines rl
+          ON rl.order_id = rev.order_id AND rl.tenant_id = rev.tenant_id
         WHERE rev.tenant_id = :t
           AND rev.order_status = 'confirmed'
           AND rev.is_reversal = TRUE
           AND rev.original_doc_id IS NOT NULL
           AND (CAST(:d1 AS date) IS NULL OR rev.business_date >= CAST(:d1 AS date))
           AND (CAST(:d2 AS date) IS NULL OR rev.business_date <= CAST(:d2 AS date))
+        GROUP BY rev.original_doc_id
+        HAVING BOOL_OR(rl.line_id IS NULL)
     )
     SELECT
         o.business_date,
+        hro.header_rev_on AS reversed_on,
+        CAST(NULL AS date) AS effective_from,
         COALESCE(v.canonical_key, 'cust:id:' || c.customer_id::TEXT) AS store_key,
         COALESCE(c.customer_role, 'terminal') AS customer_role,
         p.sku,
@@ -1042,9 +1158,12 @@ _DB_SALES_OBSERVATIONS_SQL = text(
         l.base_qty,
         l.trade_unit_price_cents,
         COALESCE(l.is_free_gift, FALSE) AS is_free_gift,
-        l.unit_cost_cents AS line_cost_cents,
+        CASE WHEN NULLIF(l.cost_amount_cents, 0) IS NOT NULL AND l.base_qty > 0
+             THEN l.cost_amount_cents::numeric / l.base_qty
+             ELSE l.unit_cost_cents END AS line_cost_cents,
         CASE WHEN o.batch_id NOT IN ({ZHOUPU_BATCHES_SQL})
-             THEN p.unit_cost_cents END AS prod_cost_cents
+             THEN p.unit_cost_cents END AS prod_cost_cents,
+        1 AS obs_sign
     FROM std_sales_orders o
     JOIN {COSTED_SALES_LINES_SQL} l
       ON l.order_id = o.order_id AND l.tenant_id = o.tenant_id
@@ -1055,23 +1174,65 @@ _DB_SALES_OBSERVATIONS_SQL = text(
       ON v.customer_id = c.customer_id AND v.tenant_id = o.tenant_id
     JOIN std_products p
       ON p.product_id = l.product_id AND p.tenant_id = o.tenant_id
-    LEFT JOIN reversed_sales rs
-      ON rs.original_doc_id = o.order_id
+    LEFT JOIN hdr_rev_order hro ON hro.original_doc_id = o.order_id
     WHERE o.tenant_id = :t
       AND o.order_status = 'confirmed'
       AND COALESCE(o.is_reversal, FALSE) = FALSE
-      AND rs.original_doc_id IS NULL
       AND c.customer_role <> 'walk_in_pool'
       AND (CAST(:d1 AS date) IS NULL OR o.business_date >= CAST(:d1 AS date))
       AND (CAST(:d2 AS date) IS NULL OR o.business_date <= CAST(:d2 AS date))
-    ORDER BY o.business_date ASC
+    UNION ALL
+    SELECT
+        orig.business_date AS business_date,
+        hro.header_rev_on AS reversed_on,
+        rev.business_date AS effective_from,
+        COALESCE(v.canonical_key, 'cust:id:' || c.customer_id::TEXT) AS store_key,
+        COALESCE(c.customer_role, 'terminal') AS customer_role,
+        p.sku,
+        COALESCE(p.base_category, '未分类') AS base_category,
+        l.trade_qty,
+        l.base_qty,
+        l.trade_unit_price_cents,
+        COALESCE(l.is_free_gift, FALSE) AS is_free_gift,
+        CASE WHEN NULLIF(l.cost_amount_cents, 0) IS NOT NULL AND l.base_qty > 0
+             THEN l.cost_amount_cents::numeric / l.base_qty
+             ELSE l.unit_cost_cents END AS line_cost_cents,
+        CASE WHEN rev.batch_id NOT IN ({ZHOUPU_BATCHES_SQL})
+             THEN p.unit_cost_cents END AS prod_cost_cents,
+        -1 AS obs_sign
+    FROM std_sales_orders rev
+    JOIN std_sales_orders orig
+      ON orig.order_id = rev.original_doc_id
+     AND orig.tenant_id = rev.tenant_id
+     AND orig.order_status = 'confirmed'
+     AND COALESCE(orig.is_reversal, FALSE) = FALSE
+    JOIN {COSTED_SALES_LINES_SQL} l
+      ON l.order_id = rev.order_id AND l.tenant_id = rev.tenant_id
+    JOIN std_customers c
+      ON c.customer_id = COALESCE(orig.delivery_store_id, orig.billing_customer_id)
+     AND c.tenant_id = orig.tenant_id
+    LEFT JOIN v_canonical_customers v
+      ON v.customer_id = c.customer_id AND v.tenant_id = orig.tenant_id
+    JOIN std_products p
+      ON p.product_id = l.product_id AND p.tenant_id = rev.tenant_id
+    LEFT JOIN hdr_rev_order hro ON hro.original_doc_id = orig.order_id
+    WHERE rev.tenant_id = :t
+      AND rev.order_status = 'confirmed'
+      AND rev.is_reversal = TRUE
+      AND rev.original_doc_id IS NOT NULL
+      AND c.customer_role <> 'walk_in_pool'
+      AND (CAST(:d1 AS date) IS NULL OR orig.business_date >= CAST(:d1 AS date))
+      AND (CAST(:d2 AS date) IS NULL OR orig.business_date <= CAST(:d2 AS date))
+      AND (CAST(:d2 AS date) IS NULL OR rev.business_date <= CAST(:d2 AS date))
+    ORDER BY business_date ASC
     """
 )
+
 
 _DB_RETURN_OBSERVATIONS_SQL = text(
     f"""
     WITH reversed_returns AS MATERIALIZED (
-        SELECT DISTINCT rrev.original_doc_id
+        SELECT rrev.original_doc_id, MIN(rrev.business_date) AS reversed_on
         FROM std_returns rrev
         WHERE rrev.tenant_id = :t
           AND rrev.is_reversal = TRUE
@@ -1079,9 +1240,11 @@ _DB_RETURN_OBSERVATIONS_SQL = text(
           AND rrev.original_doc_id IS NOT NULL
           AND (CAST(:d1 AS date) IS NULL OR rrev.business_date >= CAST(:d1 AS date))
           AND (CAST(:d2 AS date) IS NULL OR rrev.business_date <= CAST(:d2 AS date))
+        GROUP BY rrev.original_doc_id
     )
     SELECT
         r.business_date,
+        rr.reversed_on,
         COALESCE(v.canonical_key, 'cust:id:' || c.customer_id::TEXT) AS store_key,
         COALESCE(c.customer_role, 'terminal') AS customer_role,
         p.sku,
@@ -1090,7 +1253,9 @@ _DB_RETURN_OBSERVATIONS_SQL = text(
         rl.base_qty,
         rl.trade_unit_price_cents,
         COALESCE(rl.is_free_gift, FALSE) AS is_free_gift,
-        sol.unit_cost_cents AS line_cost_cents,
+        CASE WHEN NULLIF(sol.cost_amount_cents, 0) IS NOT NULL AND sol.base_qty > 0
+             THEN sol.cost_amount_cents::numeric / sol.base_qty
+             ELSE sol.unit_cost_cents END AS line_cost_cents,
         CASE WHEN COALESCE(src.batch_id, r.batch_id) NOT IN ({ZHOUPU_BATCHES_SQL})
              THEN p.unit_cost_cents END AS prod_cost_cents
     FROM std_returns r
@@ -1111,7 +1276,6 @@ _DB_RETURN_OBSERVATIONS_SQL = text(
     WHERE r.tenant_id = :t
       AND r.return_status = 'confirmed'
       AND COALESCE(r.is_reversal, FALSE) = FALSE
-      AND rr.original_doc_id IS NULL
       AND c.customer_role <> 'walk_in_pool'
       AND (CAST(:d1 AS date) IS NULL OR r.business_date >= CAST(:d1 AS date))
       AND (CAST(:d2 AS date) IS NULL OR r.business_date <= CAST(:d2 AS date))
@@ -1139,6 +1303,8 @@ def _row_to_observation(row: Any, *, sign: int) -> DailyOrderObservation | None:
 
     sign_d = Decimal(sign)
     net_qty = base_qty * sign_d
+    rev_on = row.get("reversed_on") if isinstance(row, Mapping) else None
+    eff_from = row.get("effective_from") if isinstance(row, Mapping) else None
     net_rev = _q_int(trade_qty * price_cents * sign_d)
     if eff_cost is None:
         return DailyOrderObservation(
@@ -1152,6 +1318,8 @@ def _row_to_observation(row: Any, *, sign: int) -> DailyOrderObservation | None:
             net_cost_cents=None,
             cost_missing=True,
             order_count=1 if sign > 0 else 0,
+            reversed_on=rev_on,
+            effective_from=eff_from,
         )
     net_cost = _q_int(base_qty * eff_cost * sign_d)
     return DailyOrderObservation(
@@ -1165,6 +1333,8 @@ def _row_to_observation(row: Any, *, sign: int) -> DailyOrderObservation | None:
         net_cost_cents=net_cost,
         cost_missing=False,
         order_count=1 if sign > 0 else 0,
+        reversed_on=rev_on,
+        effective_from=eff_from,
     )
 
 
@@ -1194,7 +1364,7 @@ def run_erp_rolling_backtest_db(
 
     observations: list[DailyOrderObservation] = []
     for r in sales_rows:
-        obs = _row_to_observation(r, sign=1)
+        obs = _row_to_observation(r, sign=int(r["obs_sign"]))
         if obs is not None:
             observations.append(obs)
     ret_valid = 0
@@ -1203,6 +1373,55 @@ def run_erp_rolling_backtest_db(
         if obs is not None:
             ret_valid += 1
             observations.append(obs)
+
+    unallocated_header_returns = int(
+        session.scalar(
+            text(
+                """
+                SELECT COUNT(*)
+                FROM std_returns r
+                WHERE r.tenant_id = :t
+                  AND r.return_status = 'confirmed'
+                  AND COALESCE(r.is_reversal, FALSE) = FALSE
+                  AND r.header_return_amount_cents IS NOT NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM std_return_lines rl WHERE rl.return_id = r.return_id
+                  )
+                  AND (CAST(:d1 AS date) IS NULL OR r.business_date >= CAST(:d1 AS date))
+                  AND (CAST(:d2 AS date) IS NULL OR r.business_date <= CAST(:d2 AS date))
+                """
+            ),
+            params,
+        )
+        or 0
+    )
+
+    return_coverage_ok: bool | None = None
+    return_coverage_reasons: list[str] = []
+    if require_return_coverage:
+        from shangmao.reconcile.metrics import return_coverage_for_period
+
+        date_candidates = [
+            r["business_date"]
+            for r in [*sales_rows, *return_rows]
+            if isinstance(r.get("business_date"), date)
+        ]
+        cov_start = history_start or (min(date_candidates) if date_candidates else None)
+        cov_last = history_end or (max(date_candidates) if date_candidates else None)
+        if cov_start is not None and cov_last is not None:
+            cov = return_coverage_for_period(
+                session,
+                tenant_id,
+                cov_start.isoformat(),
+                (cov_last + timedelta(days=1)).isoformat(),
+            )
+            return_coverage_ok = bool(cov.get("complete"))
+            return_coverage_reasons = [str(x) for x in (cov.get("reasons") or [])]
+            if not return_coverage_ok and not return_coverage_reasons:
+                return_coverage_reasons = [str(cov.get("note") or "退货覆盖不完整")]
+        else:
+            return_coverage_ok = False
+            return_coverage_reasons = ["无法确定回测期间，退货逐日覆盖待核"]
 
     return run_erp_rolling_backtest(
         tenant_id=tenant_id,
@@ -1217,6 +1436,9 @@ def run_erp_rolling_backtest_db(
         max_missing_cost_ratio=max_missing_cost_ratio,
         return_rows_observed=ret_valid,
         require_return_coverage=require_return_coverage,
+        return_coverage_ok=return_coverage_ok,
+        return_coverage_reasons=tuple(return_coverage_reasons),
+        unallocated_header_returns=unallocated_header_returns,
         data_authenticity=data_authenticity,
         history_start=history_start,
         history_end=history_end,

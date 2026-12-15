@@ -4,6 +4,16 @@
 
   const params = new URLSearchParams(window.location.search);
   const isDemoQuery = params.get("demo") === "1";
+  let serverDemoMode = null;
+
+  function setServerDemoMode(value) {
+    serverDemoMode = typeof value === "boolean" ? value : null;
+  }
+
+  function isDemoActive() {
+    if (typeof serverDemoMode === "boolean") return serverDemoMode;
+    return isDemoQuery;
+  }
 
   function readCockpitBuildMeta() {
     try {
@@ -147,7 +157,7 @@
   }
 
   function withDemo(url) {
-    if (!isDemoQuery) return url;
+    if (!isDemoActive()) return url;
     if (/(?:^|[?&])demo=1(?:&|$)/.test(url)) return url;
     return url + (url.includes("?") ? "&" : "?") + "demo=1";
   }
@@ -166,7 +176,9 @@
     }
     const curQ = new URLSearchParams(global.location.search);
     const keepQ = new URLSearchParams(baseQuery);
-    if (curQ.get("demo") === "1") keepQ.set("demo", "1");
+    if (isDemoActive() && (curQ.get("demo") === "1" || serverDemoMode === true)) {
+      keepQ.set("demo", "1");
+    }
     if (curQ.get("local") === "1") keepQ.set("local", "1");
     const qs = keepQ.toString();
     return qs ? `${basePath}?${qs}` : basePath;
@@ -510,6 +522,8 @@
     addDays,
     escHtml,
     isDemoQuery,
+    isDemoActive,
+    setServerDemoMode,
     withDemo,
     buildSwitchUrl,
     redirectToLogin,

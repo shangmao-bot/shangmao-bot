@@ -288,7 +288,13 @@ def scan_export_text_fail_closed(
 
     for term in master_terms:
         t = unicodedata.normalize("NFKC", canonicalize_text(str(term or ""))).strip().lower()
-        if len(t) >= 2 and t in lowered:
+        if len(t) < 2:
+            continue
+        if t.isascii() and t.isalnum() and len(t) <= 4:
+            if re.search(r"(?<![a-z0-9])" + re.escape(t) + r"(?![a-z0-9])", lowered):
+                reasons.append("master_entity_leak")
+                break
+        elif t in lowered:
             reasons.append("master_entity_leak")
             break
     return reasons

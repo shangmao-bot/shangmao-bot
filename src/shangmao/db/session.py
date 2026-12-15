@@ -97,6 +97,7 @@ def rls_session(
     try:
         if read_only:
             session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
+            session.info["_smb_ro_cache_key"] = (tenant_id, user_id, role)
         if statement_timeout_ms is not None and statement_timeout_ms > 0:
             session.execute(
                 text("SELECT set_config('statement_timeout', :ms, true)"),

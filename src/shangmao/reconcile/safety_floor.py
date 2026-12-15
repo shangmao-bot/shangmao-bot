@@ -910,8 +910,13 @@ def _check_sf06(
         session,
         f"""
 SELECT l.line_id, o.doc_no, l.product_id, p.sku,
-       l.trade_qty, l.trade_unit_price_cents, l.base_qty, l.unit_cost_cents,
-       ROUND((l.base_qty * l.unit_cost_cents)
+       l.trade_qty, l.trade_unit_price_cents, l.base_qty,
+       COALESCE(
+           CASE WHEN NULLIF(l.cost_amount_cents, 0) IS NOT NULL AND l.base_qty > 0
+                THEN l.cost_amount_cents::numeric / l.base_qty END,
+           NULLIF(l.unit_cost_cents, 0)
+       ) AS eff_unit_cost_cents,
+       ROUND(COALESCE(NULLIF(l.cost_amount_cents, 0), l.base_qty * NULLIF(l.unit_cost_cents, 0))
              - (l.trade_qty * l.trade_unit_price_cents), 0)::BIGINT AS loss_cents
 FROM {COSTED_SALES_LINES_SQL} l
 JOIN std_sales_orders o ON o.order_id = l.order_id AND o.tenant_id = :t
@@ -926,8 +931,9 @@ WHERE l.tenant_id = :t AND NOT l.is_free_gift
   )
   AND o.business_date <= :as_of
   AND l.trade_qty > 0 AND l.base_qty > 0
-  AND l.unit_cost_cents IS NOT NULL AND l.unit_cost_cents > 0
-  AND (l.trade_qty * l.trade_unit_price_cents) < (l.base_qty * l.unit_cost_cents)
+  AND COALESCE(NULLIF(l.cost_amount_cents, 0), NULLIF(l.unit_cost_cents, 0)) > 0
+  AND (l.trade_qty * l.trade_unit_price_cents)
+      < COALESCE(NULLIF(l.cost_amount_cents, 0), l.base_qty * NULLIF(l.unit_cost_cents, 0))
 """,
         {"t": tenant_id, "as_of": as_of_date},
         disclosures,
@@ -943,13 +949,14 @@ WHERE l.tenant_id = :t AND NOT l.is_free_gift
                     f"sf_06 订单 {doc_no} 商品主数据不可见（{sku_label}），已保留倒挂告警"
                 )
             if t_qty == b_qty:
+                eff_uc = round_cents_decimal(Decimal(str(cost)))
                 inv_detail = (
                     f"订单 {doc_no} 的 {sku_label} 成本倒挂：售价 {_fmt_yuan(int(price))} "
-                    f"< 成本 {_fmt_yuan(int(cost))}，行亏损 {_fmt_yuan(int(loss))}"
+                    f"< 成本 {_fmt_yuan(eff_uc)}，行亏损 {_fmt_yuan(int(loss))}"
                 )
             else:
                 line_rev = round_cents_decimal(Decimal(str(t_qty)) * Decimal(int(price)))
-                line_cost = round_cents_decimal(Decimal(str(b_qty)) * Decimal(int(cost)))
+                line_cost = round_cents_decimal(Decimal(str(b_qty)) * Decimal(str(cost)))
                 inv_detail = (
                     f"订单 {doc_no} 的 {sku_label} 成本倒挂（多单位）："
                     f"行收入 {_fmt_yuan(line_rev)} "
@@ -990,7 +997,7 @@ WHERE l.tenant_id = :t AND NOT l.is_free_gift
          AND rv.business_date <= :as_of
   )
   AND o.business_date <= :as_of
-  AND (l.unit_cost_cents IS NULL OR l.unit_cost_cents <= 0)
+  AND (COALESCE(NULLIF(l.cost_amount_cents, 0), NULLIF(l.unit_cost_cents, 0)) IS NULL)
 GROUP BY COALESCE(p.sku, 'product#' || l.product_id::text)
 ORDER BY COUNT(*) DESC, COALESCE(p.sku, 'product#' || l.product_id::text) ASC
 """,

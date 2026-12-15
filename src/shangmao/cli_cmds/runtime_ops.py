@@ -332,6 +332,18 @@ def _run_serve_cmd(
         and settings.environment != "test"
         and os.getenv("SMB_SCHEDULER", "").strip().lower() not in {"0", "off", "false"}
     )
+    trusted_proxy_cidrs = (os.getenv("SMB_TRUSTED_PROXY_CIDRS") or "").strip()
+    if (os.getenv("SMB_PUBLIC_BASE_URL") or "").strip() and not trusted_proxy_cidrs:
+        print(
+            "安全提示：检测到已配置 SMB_PUBLIC_BASE_URL 但未配置 SMB_TRUSTED_PROXY_CIDRS；"
+            "若经本机反向代理/Cloudflare Tunnel 对外提供服务，建议配置 "
+            "SMB_TRUSTED_PROXY_CIDRS=127.0.0.1/32（Cloudflare 场景再加 "
+            "SMB_TRUSTED_CLOUDFLARE_PROXY=1），以便登录限流按真实客户端 IP 独立计数。",
+            file=sys.stderr,
+            flush=True,
+        )
+    # 统一由 create_app 最外层 TrustedProxyMiddleware 解析可信代理头（保留 smb_raw_peer 供
+    # CF-Connecting-IP 与限流器使用），避免 uvicorn ProxyHeadersMiddleware 抢先覆盖 client。
     uvicorn.run(
         create_app(
             config_dir=folder,
@@ -343,7 +355,6 @@ def _run_serve_cmd(
         ),
         host=effective_host,
         port=args.port,
-        proxy_headers=True,
-        forwarded_allow_ips="127.0.0.1",
+        proxy_headers=False,
     )
     return 0

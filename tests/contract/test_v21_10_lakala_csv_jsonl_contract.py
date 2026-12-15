@@ -711,8 +711,9 @@ def test_v2110_lakala_standardized_csv_e2e_zero_pending_and_v2_waterfall(
 
         proc = query_procurement(s, viewer, flt_oct)
         assert proc.data["blocks"]["stock_ready"] is True
-        # 库存估值 = 150*500 + 10*333 = 78330 分（存在 1 缺成本品项仍正常汇总，绝不归 None）
-        assert proc.data["kpi"]["inventory_value_cents"] == 78330
+        # 库存估值优先按快照精确账面价值汇总：750.00 + 33.34 = 78334 分
+        # （存在 1 缺成本品项仍正常汇总，绝不归 None）
+        assert proc.data["kpi"]["inventory_value_cents"] == 78334
         assert proc.data["kpi"]["missing_cost_skus"] == 1
         assert proc.data["kpi"]["stock_chart_uses_qty"] is False
         assert proc.data["kpi"]["near_expiry"] >= 1

@@ -46,7 +46,10 @@ SELECT p.sku, SUM(l.trade_qty * l.trade_unit_price_cents) AS sales_cents
 FROM {COSTED_SALES_LINES_SQL} l
 JOIN std_sales_orders o ON o.order_id = l.order_id
 JOIN std_products p ON p.product_id = l.product_id
-WHERE o.tenant_id = :t AND l.unit_cost_cents IS NULL AND NOT l.is_free_gift
+WHERE o.tenant_id = :t
+  AND l.unit_cost_cents IS NULL
+  AND NULLIF(l.cost_amount_cents, 0) IS NULL
+  AND NOT l.is_free_gift
 GROUP BY p.sku HAVING SUM(l.trade_qty * l.trade_unit_price_cents) >= :lim
 """
         ),
@@ -63,7 +66,10 @@ GROUP BY p.sku HAVING SUM(l.trade_qty * l.trade_unit_price_cents) >= :lim
 SELECT count(DISTINCT p.sku) FROM {COSTED_SALES_LINES_SQL} l
 JOIN std_sales_orders o ON o.order_id = l.order_id
 JOIN std_products p ON p.product_id = l.product_id
-WHERE o.tenant_id = :t AND l.unit_cost_cents IS NULL AND NOT l.is_free_gift
+WHERE o.tenant_id = :t
+  AND l.unit_cost_cents IS NULL
+  AND NULLIF(l.cost_amount_cents, 0) IS NULL
+  AND NOT l.is_free_gift
 """
         ),
         {"t": tenant},

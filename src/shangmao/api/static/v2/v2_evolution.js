@@ -204,7 +204,9 @@
 
     function isDemo() {
       const api = getApi();
-      return Boolean(api && api.isDemoQuery);
+      if (!api) return false;
+      if (typeof api.isDemoActive === "function") return Boolean(api.isDemoActive());
+      return Boolean(api.isDemoQuery);
     }
 
     function showBanner(msg, kind) {

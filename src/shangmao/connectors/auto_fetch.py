@@ -300,6 +300,10 @@ class AutoFetchResult:
     batch_id: int | None = None
     skipped_as_duplicate: bool = False
     db_rows_per_table: dict[str, int] = field(default_factory=dict)
+    updated_rows_per_table: dict[str, int] = field(default_factory=dict)
+    skipped_existing_rows_per_table: dict[str, int] = field(default_factory=dict)
+    backfill_diffs: list[str] = field(default_factory=list)
+    applied_status_changes: list[str] = field(default_factory=list)
     fetcher_stdout_tail: str = ""
     fetcher_stderr_tail: str = ""
 
@@ -322,6 +326,10 @@ class AutoFetchResult:
             "batch_id": self.batch_id,
             "skipped_as_duplicate": self.skipped_as_duplicate,
             "db_rows_per_table": self.db_rows_per_table,
+            "updated_rows_per_table": self.updated_rows_per_table,
+            "skipped_existing_rows_per_table": self.skipped_existing_rows_per_table,
+            "backfill_diffs": self.backfill_diffs,
+            "applied_status_changes": self.applied_status_changes,
         }
 
 
@@ -1520,12 +1528,18 @@ def run_auto_fetch(
             )
 
         # Step 3: 无损转译（实时库存快照日期默认取今日，绝不用历史 --end-date）
+        live_export_range = (
+            (eff_start, eff_end)
+            if spec.system_id in {"zhoupu", "zhongke-b2b", "zhuhang", "yifenxiao"}
+            else None
+        )
         converted = _convert_bundle_for_spec(
             target_dir,
             spec=spec,
             tenant_id=safe_tenant,
             snapshot_date_fallback=date.today().isoformat(),
             allow_blocked=allow_blocked,
+            export_date_range=live_export_range,
         )
         if import_to_db:
             if session is not None:
@@ -1604,6 +1618,7 @@ def _convert_bundle_for_spec(
     tenant_id: str,
     snapshot_date_fallback: str,
     allow_blocked: bool,
+    export_date_range: tuple[str, str] | None = None,
 ) -> BundleConvertResult:
     """按系统路由到最精准的无损转译器：拉卡拉直走专用适配器（防取消单/退货双扣/WMS效期误判）。"""
     if spec.system_id == "lakala":
@@ -1706,6 +1721,7 @@ def _convert_bundle_for_spec(
         source_system=spec.system_id,
         snapshot_date_fallback=snapshot_date_fallback,
         allow_blocked=allow_blocked,
+        export_date_range=export_date_range,
     )
 
 
@@ -1799,6 +1815,13 @@ def _build_success_result(
     stdout_tail: str,
     stderr_tail: str,
 ) -> AutoFetchResult:
+    out_warnings = list(converted.warnings)
+    backfill_diffs = list(summary.backfill_diffs) if summary is not None else []
+    applied_status_changes = (
+        list(summary.applied_status_changes) if summary is not None else []
+    )
+    updated_rows = dict(summary.updated_rows_per_table) if summary is not None else {}
+    skipped_rows = dict(summary.skipped_existing_rows_per_table) if summary is not None else {}
     if summary is None:
         msg = f"{spec.display_name} 抓取成功，三表已落盘至 {target_dir}（跳过入库）"
     elif summary.skipped_as_duplicate:
@@ -1809,13 +1832,30 @@ def _build_success_result(
         if spec.system_id == "zhoupu":
             msg += "旧版可能混用档案进价，历史毛利仍需核对原单成本。"
     else:
+        upd_lines = updated_rows.get("sales_order_lines", 0)
+        upd_orders = updated_rows.get("sales_orders", 0)
+        kept_lines = skipped_rows.get("sales_order_lines", 0)
+        kept_orders = skipped_rows.get("sales_orders", 0)
         msg = (
             f"{spec.display_name} 一键拉取并入库成功（批次 #{summary.batch_id}）："
-            f"销售单 {summary.rows_per_table.get('sales_orders', 0)} 单 / "
-            f"明细 {summary.rows_per_table.get('sales_order_lines', 0)} 行 / "
+            f"销售单新增 {summary.rows_per_table.get('sales_orders', 0)} 单 / "
+            f"明细新增 {summary.rows_per_table.get('sales_order_lines', 0)} 行 / "
             f"库存 {summary.rows_per_table.get('inventory_snapshots', 0)} 条 / "
             f"门店 {summary.rows_per_table.get('customers', 0)} 家"
         )
+        if upd_orders or upd_lines:
+            msg += f"；已授权更正：销售单 {upd_orders} 单 / 明细 {upd_lines} 行"
+        if applied_status_changes:
+            msg += f"；已应用状态变更 {len(applied_status_changes)} 条"
+        if kept_orders or kept_lines:
+            msg += f"；保留已有：销售单 {kept_orders} 单 / 明细 {kept_lines} 行"
+        if backfill_diffs and not (upd_orders or upd_lines):
+            msg += f"；待复核回补差异 {len(backfill_diffs)} 条（默认保留原单未覆盖）"
+            out_warnings.append(
+                "检测到已确认单回补差异，默认保留原单未覆盖"
+                "（核对后如需更正可带 --allow-confirmed-update 重放）："
+                + "；".join(backfill_diffs[:5])
+            )
     return AutoFetchResult(
         ok=True,
         system_id=spec.system_id,
@@ -1830,10 +1870,14 @@ def _build_success_result(
         source_rows=converted.source_rows,
         date_range=converted.date_range,
         disclosures=converted.disclosures,
-        warnings=converted.warnings,
+        warnings=out_warnings,
         batch_id=summary.batch_id if summary is not None else None,
         skipped_as_duplicate=summary.skipped_as_duplicate if summary is not None else False,
         db_rows_per_table=dict(summary.db_rows_per_table) if summary is not None else {},
+        updated_rows_per_table=updated_rows,
+        skipped_existing_rows_per_table=skipped_rows,
+        backfill_diffs=backfill_diffs,
+        applied_status_changes=applied_status_changes,
         fetcher_stdout_tail=stdout_tail,
         fetcher_stderr_tail=stderr_tail,
     )

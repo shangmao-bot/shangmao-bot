@@ -202,10 +202,14 @@ def _proj_sales_kpi_summary(
     ns = kpi.get("net_sales_cents")
     gs = kpi.get("gross_sales_cents")
     ret = kpi.get("returns_cents")
-    valid_orders = int(kpi.get("valid_order_count") or 0)
-    active_stores = int(kpi.get("active_store_count") or 0)
-    active_skus = int(kpi.get("active_sku_count") or 0)
-    dist_rate_pct = round(float(dist.get("distribution_rate") or 0.0) * 100.0, 1)
+    raw_orders = kpi.get("valid_order_count")
+    raw_stores = kpi.get("active_store_count")
+    raw_skus = kpi.get("active_sku_count")
+    valid_orders = None if raw_orders is None else int(raw_orders)
+    active_stores = None if raw_stores is None else int(raw_stores)
+    active_skus = None if raw_skus is None else int(raw_skus)
+    raw_dist = dist.get("distribution_rate")
+    dist_rate_pct = None if raw_dist is None else round(float(raw_dist) * 100.0, 1)
 
     raw_proj = {
         "net_sales_cents": ns,
@@ -236,28 +240,40 @@ def _proj_sales_kpi_summary(
             label="有效订单数",
             value=valid_orders,
             unit="count",
-            sub="已剔除作废与待确认",
+            sub="已剔除作废与待确认" if valid_orders is not None else "有效订单数待核",
+            tone="warn" if valid_orders is None else "neutral",
+            pending=valid_orders is None,
         ),
         KpiItemOut(
             key="active_store_count",
             label="活跃下单门店",
             value=active_stores,
             unit="count",
-            sub="期间有非赠品有效单",
+            sub="期间有非赠品有效单" if active_stores is not None else "活跃门店数待核",
+            tone="warn" if active_stores is None else "neutral",
+            pending=active_stores is None,
         ),
         KpiItemOut(
             key="distribution_rate_pct",
             label="终端铺货率",
             value=dist_rate_pct,
             unit="pct",
-            sub=f"动销商品 {active_skus} 品",
+            sub=(
+                f"动销商品 {active_skus} 品"
+                if active_skus is not None
+                else "铺货率待核"
+            ),
+            tone="warn" if dist_rate_pct is None else "neutral",
+            pending=dist_rate_pct is None,
         ),
         KpiItemOut(
             key="active_sku_count",
             label="动销商品数",
             value=active_skus,
             unit="count",
-            sub="期间有成交 SKU",
+            sub="期间有成交 SKU" if active_skus is not None else "动销商品数待核",
+            tone="warn" if active_skus is None else "neutral",
+            pending=active_skus is None,
         ),
     ]
     return raw_proj, KpiStripPayload(items=items), _locked_empty_availability(env)
@@ -1109,6 +1125,12 @@ def _proj_finance_margin_waterfall(
             "missing_cost_rows": kpi.get("missing_cost_rows"),
         }
         miss_r = int(kpi.get("missing_cost_rows") or 0)
+        if gp1 is None:
+            gp1_sub = "毛利一待核（缺已确认销售明细或成本凭据）"
+        elif miss_r > 0:
+            gp1_sub = f"缺成本 {miss_r} 行已单列"
+        else:
+            gp1_sub = "全量销售行已核成本"
         items = [
             KpiItemOut(
                 key="net_sales_cents",
@@ -1122,7 +1144,7 @@ def _proj_finance_margin_waterfall(
                 label="毛利一（已核成本）",
                 value=gp1,
                 unit="cents",
-                sub=f"缺成本 {miss_r} 行已单列" if miss_r > 0 else "全量销售行已核成本",
+                sub=gp1_sub,
                 tone="warn" if gp1 is None else "pos",
                 pending=gp1 is None,
             ),

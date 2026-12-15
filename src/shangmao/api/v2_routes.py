@@ -142,11 +142,10 @@ from shangmao.v2_config import (
 )
 from shangmao.v2_config.compiler import render_explanation_sheet
 from shangmao.v2_runtime import (
-    SALES_SAFE_TODO_DETAIL,
     V2RuntimeContext,
     load_v2_runtime_context,
     sanitize_safety_floor_for_role,
-    sanitize_sales_todo_text,
+    sanitize_today_actions_for_non_finance,
 )
 
 LocalCredentials = Annotated[HTTPBasicCredentials | None, Depends(HTTPBasic(auto_error=False))]
@@ -674,47 +673,6 @@ def _compiled_from_lock(lock_doc: Mapping[str, Any]) -> CompiledConfig:
     )
 
 
-_NON_FINANCE_HIDDEN_SIGNALS = frozenset(
-    {"S4", "sf_06", "sf_06_verified_cost_inversion_and_near_expiry"}
-)
-_OPS_TODO_COST_RE = re.compile(
-    r"进价|成本价|单位成本|账面成本|毛利|倒挂|累计亏损|应收欠款|应收余额|费销比|返利|货值"
-)
-_SCM_TODO_COST_RE = re.compile(
-    r"进价|成本价|单位成本|账面成本|毛利|倒挂|累计亏损|应收欠款|应收余额|费销比|返利"
-)
-
-
-def _sanitize_today_actions_for_non_finance(
-    payload: dict[str, Any], role: str
-) -> dict[str, Any]:
-    """非财务岗位（ops/scm）过滤价格倒挂等纯财务信号，并剥离残余成本/毛利文案与金额。"""
-    if role in FINANCE_ROLES or role == "sales":
-        return payload
-    cost_re = _OPS_TODO_COST_RE if role == "ops" else _SCM_TODO_COST_RE
-    cleaned_items: list[dict[str, Any]] = []
-    for raw_item in payload.get("items") or []:
-        if not isinstance(raw_item, dict):
-            continue
-        sig_code = str(raw_item.get("signal_code") or "")
-        if sig_code in _NON_FINANCE_HIDDEN_SIGNALS:
-            continue
-        item = dict(raw_item)
-        item.pop("amount_cents", None)
-        if isinstance(item.get("title"), str):
-            item["title"] = sanitize_sales_todo_text(item["title"])
-        detail = str(item.get("detail") or "")
-        if cost_re.search(detail):
-            item["detail"] = (
-                "请结合当前岗位权限在看板核查对应单据并推进闭环"
-                "（财务与成本测算仅对老板/财务开放）。"
-            )
-        cleaned_items.append(item)
-    out = dict(payload)
-    out["items"] = cleaned_items
-    return out
-
-
 def build_v2_router(
     *,
     config_dir: Path | None = None,
@@ -742,8 +700,14 @@ def build_v2_router(
             )
         if needs_login_redirect(request, credentials, local_identity, demo=demo):
             return build_login_redirect(request, fallback_path="/v2")
+        from shangmao.api.cockpit_assets import (
+            COCKPIT_HTML_CACHE_HEADERS,
+            inject_cockpit_asset_versions,
+        )
+
         html = inject_agpl_footer((_STATIC_V2 / "index.html").read_text(encoding="utf-8"))
-        return HTMLResponse(content=html)
+        html = inject_cockpit_asset_versions(html)
+        return HTMLResponse(content=html, headers=COCKPIT_HTML_CACHE_HEADERS)
 
     @router.get("/api/v2/today-actions")
     def api_today_actions(
@@ -752,6 +716,9 @@ def build_v2_router(
         demo: int = 0,
         as_of_date: date | None = None,
         daily_push_cap: int = MAX_DAILY_PUSH_CAP,
+        include_all: bool = False,
+        limit: int | None = Query(default=None, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
         demo_role_focus: Literal["boss", "finance", "ops", "scm"] | None = Query(default=None),
     ) -> dict[str, Any]:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
@@ -770,7 +737,7 @@ def build_v2_router(
             ) as session:
                 _lock_readonly_tx(session)
                 runtime = _load_runtime(config_root, eff_viewer.tenant_id)
-                if runtime is not None:
+                if runtime is not None and not include_all:
                     cap = min(cap, runtime.daily_push_cap)
                 report = get_role_home_today_todos(
                     session,
@@ -782,27 +749,16 @@ def build_v2_router(
                     unlocked_capability_bits=(
                         runtime.unlocked_card_bits if runtime is not None else None
                     ),
+                    include_all=include_all,
+                    limit=limit,
+                    offset=offset,
                 )
         except (PermissionError, ValueError, LookupError) as exc:
             _raise_http(exc)
         payload: dict[str, Any] = dict(_json_safe(report))
         payload["v2_lock_applied"] = runtime is not None
-        if eff_viewer.role == "sales":
-            for item in payload.get("items") or []:
-                if isinstance(item, dict):
-                    item.pop("amount_cents", None)
-                    item["detail"] = SALES_SAFE_TODO_DETAIL
-                    if isinstance(item.get("title"), str):
-                        item["title"] = sanitize_sales_todo_text(item["title"])
-            hits = contains_sensitive_sales_keys(payload)
-            if hits:
-                payload = dict(_strip_sensitive_keys(payload))
-                payload["disclosures"] = [
-                    *(payload.get("disclosures") or []),
-                    f"已按业务员权限剥离敏感字段：{hits}",
-                ]
-        elif eff_viewer.role not in FINANCE_ROLES:
-            payload = _sanitize_today_actions_for_non_finance(payload, eff_viewer.role)
+        if eff_viewer.role not in FINANCE_ROLES:
+            payload = sanitize_today_actions_for_non_finance(payload, eff_viewer.role)
         return payload
 
     @router.post("/api/v2/actions")

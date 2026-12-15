@@ -22,7 +22,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from shangmao.llm.verifier import verify_text
-from shangmao.reconcile.cost_evidence import COSTED_SALES_LINES_SQL, ZHOUPU_BATCHES_SQL
+from shangmao.reconcile.cost_evidence import COSTED_SALES_LINES_SQL
 from shangmao.sandbox_whatif.guard import (
     SANDBOX_MANDATORY_BANNER,
     assert_transaction_read_only,
@@ -235,12 +235,17 @@ def run_whatif_simulation_pure(
             (Decimal(base_margin) / Decimal(baseline_sales_cents)).quantize(
                 Decimal("0.0001"), rounding=ROUND_HALF_UP
             )
-            if baseline_sales_cents > 0
+            if (baseline_sales_cents > 0 and baseline_cost_cents > 0)
             else None
         )
 
     eff_max_ratio = min(max_missing_cost_ratio, _HARD_MAX_MISSING_COST_RATIO)
     if baseline_sales_cents <= 0 or baseline_cost_cents <= 0:
+        empty_reason = (
+            "所选历史期间净成本非正（退货成本大于或等于销售成本），无法计算真实毛利率，试算已锁定"
+            if (baseline_sales_cents > 0 and baseline_cost_cents <= 0)
+            else "所选历史期间无有效有成本销售额，试算已锁定"
+        )
         locked_rep = WhatIfSandboxReport(
             is_simulation=True,
             simulation_banner=SANDBOX_MANDATORY_BANNER,
@@ -252,7 +257,7 @@ def run_whatif_simulation_pure(
             baseline_sales_cents=baseline_sales_cents,
             baseline_cost_cents=baseline_cost_cents,
             baseline_gross_margin_cents=base_margin,
-            baseline_margin_rate=base_rate,
+            baseline_margin_rate=None,
             missing_cost_line_count=missing_cost_line_count,
             missing_cost_sales_ratio=missing_cost_sales_ratio,
             levers=levers,
@@ -260,7 +265,7 @@ def run_whatif_simulation_pure(
             summary_text="",
             verifier_ok=True,
             verifier_violations=(),
-            disclosures=(*disclosures, "所选历史期间无有效有成本销售额，试算已锁定"),
+            disclosures=(*disclosures, empty_reason),
         )
         summary = render_whatif_summary(locked_rep)
         v_res = verify_text(summary, [locked_rep.to_verifier_tool_payload()])
@@ -461,76 +466,146 @@ def run_historical_whatif_sandbox(
         ]
         scope_label = f"品类/品牌 {clean_scope}（已确认净销售，扣退货，有可靠成本）"
 
-    # 1) 已确认有效销售（base_qty × 有效正成本核算，行成本缺失回退主档成本；赠品/零价行缺成本锁定）
-    sales_eff_cost = "NULLIF(l.unit_cost_cents, 0)"
+    # 1) 已确认有效销售（带符号逐行聚合：部分红冲按净额留存、全额红冲归零；
+    #    行成本缺失回退主档成本；赠品/零价行缺成本锁定）
+    sales_eff_cost = (
+        "(CASE WHEN NULLIF(l.cost_amount_cents, 0) IS NOT NULL AND l.base_qty > 0"
+        " THEN l.cost_amount_cents::numeric / l.base_qty"
+        " ELSE NULLIF(l.unit_cost_cents, 0) END)"
+    )
+    sales_sign = "CASE WHEN COALESCE(o.is_reversal, FALSE) THEN -1 ELSE 1 END"
+    sales_missing = f"({sales_eff_cost} IS NULL OR {sales_eff_cost} <= 0)"
     sales_row = session.execute(
         text(
             "SELECT "
             f"  COALESCE(SUM(CASE WHEN {sales_eff_cost} IS NOT NULL AND {sales_eff_cost} > 0 "
             "    AND COALESCE(l.is_free_gift, FALSE) = FALSE "
-            "    THEN (l.trade_qty * l.trade_unit_price_cents) ELSE 0 END), 0), "
+            f"    THEN {sales_sign} * (l.trade_qty * l.trade_unit_price_cents) ELSE 0 END), 0), "
             f"  COALESCE(SUM(CASE WHEN {sales_eff_cost} IS NOT NULL AND {sales_eff_cost} > 0 "
-            f"    THEN (l.base_qty * {sales_eff_cost}) ELSE 0 END), 0), "
-            f"  COUNT(*) FILTER (WHERE {sales_eff_cost} IS NULL OR {sales_eff_cost} <= 0), "
-            f"  COUNT(*) FILTER (WHERE ({sales_eff_cost} IS NULL OR {sales_eff_cost} <= 0) "
+            f"    THEN {sales_sign} * (l.base_qty * {sales_eff_cost}) ELSE 0 END), 0), "
+            f"  COALESCE(SUM(CASE WHEN {sales_missing} THEN 1 ELSE 0 END), 0), "
+            f"  COALESCE(SUM(CASE WHEN {sales_missing} "
             "    AND (COALESCE(l.is_free_gift, FALSE) = TRUE "
-            "         OR l.trade_unit_price_cents <= 0)), "
+            "         OR l.trade_unit_price_cents <= 0) THEN 1 ELSE 0 END), 0), "
             "  COALESCE(SUM(CASE WHEN COALESCE(l.is_free_gift, FALSE) = FALSE "
             "    AND l.trade_unit_price_cents > 0 "
-            f"    AND ({sales_eff_cost} IS NULL OR {sales_eff_cost} <= 0) "
-            "    THEN (l.trade_qty * l.trade_unit_price_cents) ELSE 0 END), 0), "
+            f"    AND {sales_missing} "
+            "    THEN ABS(l.trade_qty * l.trade_unit_price_cents) ELSE 0 END), 0), "
             "  COALESCE(SUM(CASE WHEN COALESCE(l.is_free_gift, FALSE) = FALSE "
-            "    THEN (l.trade_qty * l.trade_unit_price_cents) ELSE 0 END), 0) "
+            f"    THEN {sales_sign} * (l.trade_qty * l.trade_unit_price_cents) ELSE 0 END), 0) "
             f"FROM {COSTED_SALES_LINES_SQL} l "
             "JOIN std_sales_orders o ON o.order_id = l.order_id AND o.tenant_id = :t "
             "LEFT JOIN std_products p ON p.product_id = l.product_id AND p.tenant_id = :t "
             "WHERE l.tenant_id = :t AND o.order_status = 'confirmed' "
-            "  AND COALESCE(o.is_reversal, FALSE) = FALSE "
-            "  AND NOT EXISTS ("
-            "    SELECT 1 FROM std_sales_orders rev "
-            "    WHERE rev.tenant_id = :t AND rev.is_reversal = TRUE "
-            "      AND rev.order_status = 'confirmed' AND rev.original_doc_id = o.order_id"
-            "  ) "
-            "  AND o.business_date >= :s AND o.business_date < :e_next"
+            "  AND o.business_date >= :s AND o.business_date < :e_next "
+            "  AND NOT (COALESCE(o.is_reversal, FALSE) = FALSE AND EXISTS ("
+            "    SELECT 1 FROM std_sales_orders rev0 "
+            "    WHERE rev0.tenant_id = o.tenant_id AND rev0.is_reversal = TRUE "
+            "      AND rev0.order_status = 'confirmed' "
+            "      AND rev0.original_doc_id = o.order_id "
+            "      AND rev0.business_date >= :s AND rev0.business_date < :e_next "
+            "      AND NOT EXISTS ("
+            "        SELECT 1 FROM std_sales_order_lines x "
+            "        WHERE x.order_id = rev0.order_id AND x.tenant_id = o.tenant_id"
+            "      )"
+            "  ))"
             f"{scope_sql}"
         ),
         params,
     ).one()
 
-    # 2) 已确认有效客户退货（赠品退回收入计0、成本照常冲回；关联原行缺成本严禁拿主档代冲）
+    # 2) 已确认有效客户退货（赠品退回收入计0、成本照常冲回；
+    #    无原单成本凭据的退货统一置 NULL 进缺成本锁，严禁拿当前产品主档成本兜底）
     ret_eff_cost = (
-        "CASE WHEN rl.source_line_id IS NOT NULL THEN src.unit_cost_cents "
-        f"WHEN r.batch_id IN ({ZHOUPU_BATCHES_SQL}) THEN NULL ELSE p.unit_cost_cents END"
+        "CASE WHEN rl.source_line_id IS NOT NULL THEN "
+        "(CASE WHEN NULLIF(src.cost_amount_cents, 0) IS NOT NULL AND src.base_qty > 0"
+        " THEN src.cost_amount_cents::numeric / src.base_qty"
+        " ELSE src.unit_cost_cents END) "
+        "ELSE NULL END"
     )
+    ret_sign = "CASE WHEN COALESCE(r.is_reversal, FALSE) THEN -1 ELSE 1 END"
+    ret_missing = f"(({ret_eff_cost}) IS NULL OR ({ret_eff_cost}) <= 0)"
     ret_row = session.execute(
         text(
             "SELECT "
             f"  COALESCE(SUM(CASE WHEN ({ret_eff_cost}) IS NOT NULL AND ({ret_eff_cost}) > 0 "
             "    AND COALESCE(rl.is_free_gift, FALSE) = FALSE "
-            "    THEN (rl.trade_qty * rl.trade_unit_price_cents) ELSE 0 END), 0), "
+            f"    THEN {ret_sign} * (rl.trade_qty * rl.trade_unit_price_cents) ELSE 0 END), 0), "
             f"  COALESCE(SUM(CASE WHEN ({ret_eff_cost}) IS NOT NULL AND ({ret_eff_cost}) > 0 "
-            f"    THEN (rl.base_qty * ({ret_eff_cost})) ELSE 0 END), 0), "
-            f"  COUNT(*) FILTER (WHERE ({ret_eff_cost}) IS NULL OR ({ret_eff_cost}) <= 0) "
+            f"    THEN {ret_sign} * (rl.base_qty * ({ret_eff_cost})) ELSE 0 END), 0), "
+            f"  COALESCE(SUM(CASE WHEN {ret_missing} THEN 1 ELSE 0 END), 0) "
             "FROM std_return_lines rl "
             "JOIN std_returns r ON r.return_id = rl.return_id AND r.tenant_id = :t "
             f"LEFT JOIN {COSTED_SALES_LINES_SQL} src "
             "  ON src.line_id = rl.source_line_id AND src.tenant_id = :t "
             "LEFT JOIN std_products p ON p.product_id = rl.product_id AND p.tenant_id = :t "
             "WHERE rl.tenant_id = :t AND r.return_status = 'confirmed' "
-            "  AND COALESCE(r.is_reversal, FALSE) = FALSE "
-            "  AND NOT EXISTS ("
-            "    SELECT 1 FROM std_returns rev "
-            "    WHERE rev.tenant_id = :t AND rev.is_reversal = TRUE "
-            "      AND rev.return_status = 'confirmed' AND rev.original_doc_id = r.return_id"
-            "  ) "
-            "  AND r.business_date >= :s AND r.business_date < :e_next"
+            "  AND r.business_date >= :s AND r.business_date < :e_next "
+            "  AND NOT (COALESCE(r.is_reversal, FALSE) = FALSE AND EXISTS ("
+            "    SELECT 1 FROM std_returns rrev0 "
+            "    WHERE rrev0.tenant_id = r.tenant_id AND rrev0.is_reversal = TRUE "
+            "      AND rrev0.return_status = 'confirmed' "
+            "      AND rrev0.original_doc_id = r.return_id "
+            "      AND rrev0.business_date >= :s AND rrev0.business_date < :e_next "
+            "      AND NOT EXISTS ("
+            "        SELECT 1 FROM std_return_lines rx "
+            "        WHERE rx.return_id = rrev0.return_id AND rx.tenant_id = r.tenant_id"
+            "      )"
+            "  ))"
             f"{scope_sql}"
         ),
         params,
     ).one()
 
-    # 3) 完备性硬门禁：当期存在无明细头级退货、待核退货（pending）或仅单头销售（header_only），
-    # 无法核实真实净销售与成本冲回，必须触发 Fail-Closed 锁定，绝不静默跳过退货！
+    # 3) 完备性硬门禁：当期存在无明细头级退货、待核退货（pending）、仅单头销售（header_only），
+    #    或跨期/未关联原单红冲（按 scope_sql 作用域隔离，避免 A 品牌跨期红冲误锁 B 品牌），
+    #    无法核实真实净销售与成本冲回，必须触发 Fail-Closed 锁定！
+    sales_rev_scope_clause = (
+        " AND ("
+        "   EXISTS ("
+        "     SELECT 1 FROM std_sales_order_lines sl"
+        "     JOIN std_products p ON p.product_id = sl.product_id AND p.tenant_id = :t"
+        "     WHERE sl.tenant_id = :t"
+        "       AND (sl.order_id = rev.order_id OR sl.order_id = rev.original_doc_id)"
+        f"      {scope_sql}"
+        "   )"
+        "   OR ("
+        "     NOT EXISTS ("
+        "       SELECT 1 FROM std_sales_order_lines sx"
+        "       WHERE sx.tenant_id = :t AND sx.order_id = rev.order_id"
+        "     )"
+        "     AND (rev.original_doc_id IS NULL OR NOT EXISTS ("
+        "       SELECT 1 FROM std_sales_order_lines ox"
+        "       WHERE ox.tenant_id = :t AND ox.order_id = rev.original_doc_id"
+        "     ))"
+        "   )"
+        " )"
+        if scope_sql
+        else ""
+    )
+    ret_rev_scope_clause = (
+        " AND ("
+        "   EXISTS ("
+        "     SELECT 1 FROM std_return_lines rsl"
+        "     JOIN std_products p ON p.product_id = rsl.product_id AND p.tenant_id = :t"
+        "     WHERE rsl.tenant_id = :t"
+        "       AND (rsl.return_id = rrev.return_id OR rsl.return_id = rrev.original_doc_id)"
+        f"      {scope_sql}"
+        "   )"
+        "   OR ("
+        "     NOT EXISTS ("
+        "       SELECT 1 FROM std_return_lines rsx"
+        "       WHERE rsx.tenant_id = :t AND rsx.return_id = rrev.return_id"
+        "     )"
+        "     AND (rrev.original_doc_id IS NULL OR NOT EXISTS ("
+        "       SELECT 1 FROM std_return_lines rox"
+        "       WHERE rox.tenant_id = :t AND rox.return_id = rrev.original_doc_id"
+        "     ))"
+        "   )"
+        " )"
+        if scope_sql
+        else ""
+    )
     unlined_doc_row = session.execute(
         text(
             "SELECT "
@@ -542,7 +617,8 @@ def run_historical_whatif_sandbox(
             "       SELECT 1 FROM std_returns rev "
             "       WHERE rev.tenant_id = :t AND rev.is_reversal = TRUE "
             "         AND rev.return_status = 'confirmed' "
-            "         AND rev.original_doc_id = r.return_id"
+            "         AND rev.original_doc_id = r.return_id "
+            "         AND rev.business_date >= :s AND rev.business_date < :e_next"
             "     ) "
             "     AND (r.return_status = 'pending' "
             "          OR (r.return_status = 'confirmed' "
@@ -554,38 +630,81 @@ def run_historical_whatif_sandbox(
             "   WHERE o.tenant_id = :t "
             "     AND COALESCE(o.is_reversal, FALSE) = FALSE "
             "     AND o.order_status = 'header_only' "
-            "     AND o.business_date >= :s AND o.business_date < :e_next)"
+            "     AND o.business_date >= :s AND o.business_date < :e_next), "
+            "  (SELECT COUNT(*) FROM std_sales_orders rev "
+            "   LEFT JOIN std_sales_orders orig "
+            "     ON orig.order_id = rev.original_doc_id AND orig.tenant_id = rev.tenant_id "
+            "   WHERE rev.tenant_id = :t AND rev.is_reversal = TRUE "
+            "     AND rev.order_status = 'confirmed' "
+            "     AND ("
+            "       (rev.business_date >= :s AND rev.business_date < :e_next "
+            "        AND (orig.order_id IS NULL "
+            "             OR orig.business_date < :s OR orig.business_date >= :e_next)) "
+            "       OR (orig.order_id IS NOT NULL "
+            "           AND orig.business_date >= :s AND orig.business_date < :e_next "
+            "           AND (rev.business_date < :s OR rev.business_date >= :e_next))"
+            "     )"
+            f"    {sales_rev_scope_clause}) "
+            "  + (SELECT COUNT(*) FROM std_returns rrev "
+            "   LEFT JOIN std_returns rorig "
+            "     ON rorig.return_id = rrev.original_doc_id AND rorig.tenant_id = rrev.tenant_id "
+            "   WHERE rrev.tenant_id = :t AND rrev.is_reversal = TRUE "
+            "     AND rrev.return_status = 'confirmed' "
+            "     AND ("
+            "       (rrev.business_date >= :s AND rrev.business_date < :e_next "
+            "        AND (rorig.return_id IS NULL "
+            "             OR rorig.business_date < :s OR rorig.business_date >= :e_next)) "
+            "       OR (rorig.return_id IS NOT NULL "
+            "           AND rorig.business_date >= :s AND rorig.business_date < :e_next "
+            "           AND (rrev.business_date < :s OR rrev.business_date >= :e_next))"
+            "     )"
+            f"    {ret_rev_scope_clause})"
         ),
-        {"t": t_id, "s": start_dt, "e_next": end_next_dt},
+        params,
     ).one()
 
     assert_transaction_read_only(session)
 
     sales_valid = _round_cents(Decimal(str(sales_row[0] or 0)))
     cost_valid = _round_cents(Decimal(str(sales_row[1] or 0)))
-    missing_sales_cnt = int(sales_row[2] or 0)
-    missing_unpriced_cnt = int(sales_row[3] or 0)
+    missing_sales_cnt = max(0, int(sales_row[2] or 0))
+    missing_unpriced_cnt = max(0, int(sales_row[3] or 0))
     missing_sales_amt = max(0, _round_cents(Decimal(str(sales_row[4] or 0))))
     gross_sales_amt = max(0, _round_cents(Decimal(str(sales_row[5] or 0))))
 
     ret_sales = _round_cents(Decimal(str(ret_row[0] or 0)))
     ret_cost = _round_cents(Decimal(str(ret_row[1] or 0)))
-    missing_ret_cost_cnt = int(ret_row[2] or 0)
+    missing_ret_cost_cnt = max(0, int(ret_row[2] or 0))
     incomplete_ret_docs = int(unlined_doc_row[0] or 0)
     header_only_sales_docs = int(unlined_doc_row[1] or 0)
+    cross_rev_docs = int(unlined_doc_row[2] or 0)
 
-    net_sales = max(0, sales_valid - ret_sales)
-    net_cost = max(0, cost_valid - ret_cost)
+    raw_net_sales = sales_valid - ret_sales
+    raw_net_cost = cost_valid - ret_cost
+    # 严禁各自独立 max(0) 掩盖净成本<=0 或净销售<=0 异常：任一非正均锁定
+    if raw_net_sales <= 0 or raw_net_cost <= 0:
+        net_sales = max(0, raw_net_sales)
+        net_cost = 0 if raw_net_cost <= 0 else max(0, raw_net_cost)
+        if raw_net_sales <= 0:
+            net_sales = 0
+    else:
+        net_sales = raw_net_sales
+        net_cost = raw_net_cost
     total_missing_cnt = (
-        missing_sales_cnt + missing_ret_cost_cnt + incomplete_ret_docs + header_only_sales_docs
+        missing_sales_cnt
+        + missing_ret_cost_cnt
+        + incomplete_ret_docs
+        + header_only_sales_docs
+        + cross_rev_docs
     )
 
-    # 缺成本赠品/零价行、缺成本退货行或无明细头级单据无法按销售额比例度量毛利扭曲，直接锁定
+    # 缺成本赠品/零价行、缺成本退货行、无明细头级单据或跨期红冲无法度量毛利扭曲，直接锁定
     if (
         missing_unpriced_cnt > 0
         or missing_ret_cost_cnt > 0
         or incomplete_ret_docs > 0
         or header_only_sales_docs > 0
+        or cross_rev_docs > 0
     ):
         missing_ratio: Decimal | None = None
     elif gross_sales_amt > 0:

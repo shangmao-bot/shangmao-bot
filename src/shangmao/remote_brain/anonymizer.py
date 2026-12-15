@@ -15,7 +15,6 @@ import math
 import re
 import secrets
 from collections.abc import Mapping, Sequence
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +54,8 @@ _FORBIDDEN_INBOUND_KEYS: frozenset[str] = frozenset(
         "affinity_matrix",
         "formula_weights",
         "unit_cost_cents",
+        "cost_amount_cents",
+        "book_value_cents",
         "gross_profit_one_cents",
         "gross_margin_rate",
     }
@@ -69,22 +70,59 @@ class RemoteBrainResponseError(ValueError):
     """云端回包未通过本地常识边界校验或 Verifier 2.0 复核，触发降级。"""
 
 
-@lru_cache(maxsize=1)
+_FROZEN_SCHEMA_CACHE: dict[str, Any] | None = None
+_FROZEN_SCHEMA_CACHE_KEY: tuple[str, str] | None = None
+
+
+def _clear_frozen_contract_schema_cache() -> None:
+    global _FROZEN_SCHEMA_CACHE, _FROZEN_SCHEMA_CACHE_KEY
+    _FROZEN_SCHEMA_CACHE = None
+    _FROZEN_SCHEMA_CACHE_KEY = None
+
+
+def _load_and_verify_frozen_contract() -> tuple[dict[str, Any], str]:
+    """读取并按冻结契约 SHA-256 强校验；缺失/篡改一律抛 RemoteBrainEgressError 阻断出网。"""
+    global _FROZEN_SCHEMA_CACHE, _FROZEN_SCHEMA_CACHE_KEY
+    try:
+        raw_text = CONTRACT_SCHEMA_PATH.read_text(encoding="utf-8")
+    except Exception as exc:
+        raise RemoteBrainEgressError("冻结契约 schema 文件缺失或不可读") from exc
+    try:
+        expected = CONTRACT_SHA256_PATH.read_text(encoding="utf-8").strip()
+    except Exception as exc:
+        raise RemoteBrainEgressError("冻结契约 SHA-256 校验文件缺失或不可读") from exc
+    if not expected:
+        raise RemoteBrainEgressError("冻结契约 SHA-256 校验文件为空")
+    try:
+        schema = json.loads(raw_text)
+    except Exception as exc:
+        raise RemoteBrainEgressError("remote_brain_v1.schema.json 格式非法") from exc
+    if not isinstance(schema, dict):
+        raise RemoteBrainEgressError("remote_brain_v1.schema.json 格式非法")
+    canonical = json.dumps(schema, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    actual = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    if actual != expected:
+        raise RemoteBrainEgressError(f"冻结契约哈希不一致: actual={actual} != expected={expected}")
+    cache_key = (raw_text, expected)
+    if cache_key == _FROZEN_SCHEMA_CACHE_KEY and _FROZEN_SCHEMA_CACHE is not None:
+        return _FROZEN_SCHEMA_CACHE, actual
+    _FROZEN_SCHEMA_CACHE = schema
+    _FROZEN_SCHEMA_CACHE_KEY = cache_key
+    return schema, actual
+
+
 def load_frozen_contract_schema() -> dict[str, Any]:
-    raw = json.loads(CONTRACT_SCHEMA_PATH.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        raise ValueError("remote_brain_v1.schema.json 格式非法")
-    return raw
+    schema, _actual = _load_and_verify_frozen_contract()
+    return schema
 
 
 def verify_frozen_contract_hash() -> str:
-    schema = load_frozen_contract_schema()
-    canonical = json.dumps(schema, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    actual = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-    expected = CONTRACT_SHA256_PATH.read_text(encoding="utf-8").strip()
-    if actual != expected:
-        raise ValueError(f"契约哈希不一致: actual={actual} != expected={expected}")
+    _schema, actual = _load_and_verify_frozen_contract()
     return actual
+
+
+# 兼容既有测试/调用方对旧 lru_cache 接口的 cache_clear 清理
+load_frozen_contract_schema.cache_clear = _clear_frozen_contract_schema_cache  # type: ignore[attr-defined]
 
 
 class SessionAnonMap:
@@ -323,6 +361,8 @@ def validate_remote_brain_outbound(
     anon_map: SessionAnonMap | None = None,
 ) -> bytes:
     """出网铁闸：契约 JSON Schema 白名单 + DataEgressGuard(REMOTE_BRAIN) + 序列化零真名强检。"""
+    # 0. 冻结契约 SHA-256 运行时强制接电，哈希不一致或 .sha256 缺失即 Fail-Closed 阻断出网
+    verify_frozen_contract_hash()
     # 1. 递归禁列检查
     _walk_forbidden_outbound(payload, "$")
 
@@ -566,6 +606,13 @@ def _render_and_verify_template(
                 raise RemoteBrainResponseError(
                     f"{label}枚举槽位非法: {enum_key}={raw_val!r}"
                 )
+            if enum_key in trusted_facts and trusted_facts[enum_key] is not None:
+                local_val = str(trusted_facts[enum_key])
+                if raw_val != local_val:
+                    raise RemoteBrainResponseError(
+                        f"{label}枚举槽位与本地事实不一致: {enum_key}="
+                        f"{raw_val!r} != local={local_val!r}"
+                    )
             verify_slots[enum_key] = f"[{enum_key.upper()}]"
             zh_map = _ENUM_SLOT_ZH.get(enum_key)
             if zh_map and raw_val in zh_map:
@@ -620,17 +667,104 @@ def _as_int(val: Any, label: str) -> int:
         raise RemoteBrainResponseError(f"{label}整数格式非法: {val!r}") from None
 
 
+def _extract_local_outlet_truth_index(
+    local_payload: dict[str, Any] | None,
+) -> tuple[
+    dict[str, dict[str, Any]],
+    dict[str, dict[str, Any]],
+    dict[str, dict[str, Any]],
+]:
+    """从本地上送脱敏载荷提取权威门店/空白售点/商品真值映射，供云端售点回包硬校验。"""
+    if not isinstance(local_payload, dict):
+        return {}, {}, {}
+    grids_by_anon: dict[str, dict[str, Any]] = {}
+    for g in local_payload.get("grids") or []:
+        if isinstance(g, dict) and g.get("anon_grid_id"):
+            grids_by_anon[str(g["anon_grid_id"])] = g
+
+    def _merge_grid(ent: dict[str, Any]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k in (
+            "format_code",
+            "chain_signal",
+            "has_cooler",
+            "has_freezer",
+            "credit_blocked",
+            "nearest_distance_band",
+        ):
+            if k in ent and ent[k] is not None:
+                out[k] = ent[k]
+                if k == "nearest_distance_band":
+                    out["distance_band"] = ent[k]
+        bp = ent.get("business_proxy")
+        if isinstance(bp, dict):
+            for bk in ("open_status", "rating_band", "cost_band"):
+                if bk in bp and bp[bk] is not None:
+                    out[bk] = bp[bk]
+        ag = ent.get("anon_grid_id")
+        if ag and str(ag) in grids_by_anon:
+            g = grids_by_anon[str(ag)]
+            for gk in ("trade_area_code", "poi_density_band", "region_tier"):
+                if gk in g and g[gk] is not None:
+                    out[gk] = g[gk]
+        return out
+
+    stores_truth: dict[str, dict[str, Any]] = {}
+    for st in local_payload.get("stores") or []:
+        if isinstance(st, dict) and st.get("anon_store_id"):
+            stores_truth[str(st["anon_store_id"])] = _merge_grid(st)
+
+    prospects_truth: dict[str, dict[str, Any]] = {}
+    for pr in local_payload.get("prospects") or []:
+        if isinstance(pr, dict) and pr.get("anon_prospect_id"):
+            prospects_truth[str(pr["anon_prospect_id"])] = _merge_grid(pr)
+
+    skus_truth: dict[str, dict[str, Any]] = {}
+    for sk in local_payload.get("products") or []:
+        if isinstance(sk, dict) and sk.get("anon_sku_id"):
+            skus_truth[str(sk["anon_sku_id"])] = {
+                k: sk[k]
+                for k in ("category_code", "stock_status", "price_band")
+                if k in sk and sk[k] is not None
+            }
+    return stores_truth, prospects_truth, skus_truth
+
+
+def _assert_matches_local_truth(
+    cloud_map: dict[str, Any],
+    local_truth: dict[str, Any],
+    *,
+    label: str,
+) -> None:
+    """云端回包中的枚举/属性字段凡与本地上送真值重叠者，必须逐项严格一致，严禁自圆其说篡改。"""
+    for k, local_val in local_truth.items():
+        if k not in cloud_map or cloud_map[k] is None:
+            continue
+        cloud_val = cloud_map[k]
+        if isinstance(local_val, bool):
+            if not isinstance(cloud_val, bool) or cloud_val != local_val:
+                raise RemoteBrainResponseError(
+                    f"{label} 字段 {k} 与本地真值不一致: cloud={cloud_val!r} != local={local_val!r}"
+                )
+        elif str(cloud_val).strip() != str(local_val).strip():
+            raise RemoteBrainResponseError(
+                f"{label} 字段 {k} 与本地真值不一致: cloud={cloud_val!r} != local={local_val!r}"
+            )
+
+
 def verify_and_render_outlet_response(
     response: dict[str, Any],
     *,
     anon_map: SessionAnonMap,
     uploaded_store_count: int,
     out_of_stock_anon_skus: frozenset[str],
+    local_payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """本地常识边界核验 + Verifier 2.0 复核 + 还原真实店名/品名。"""
+    """本地常识边界核验 + 本地真值枚举强一致 + Verifier 2.0 复核 + 还原真实店名/品名。"""
     if not isinstance(response, dict):
         raise RemoteBrainResponseError("云端售点回包非 JSON 对象")
     _assert_no_forbidden_inbound_keys(response)
+    stores_truth, prospects_truth, skus_truth = _extract_local_outlet_truth_index(local_payload)
 
     verified_gaps: list[dict[str, Any]] = []
     for item in _as_dict_list(response.get("gap_sell_items"), "gap_sell_items"):
@@ -657,9 +791,18 @@ def verify_and_render_outlet_response(
                 )
 
         slots = _as_dict(item.get("reason_slots"), "reason_slots")
+        local_gap_truth = {**stores_truth.get(sid, {}), **skus_truth.get(pid, {})}
+        if local_gap_truth:
+            _assert_matches_local_truth(
+                ef, local_gap_truth, label="云端缺货/该卖未卖 evidence_facts"
+            )
+            _assert_matches_local_truth(
+                slots, local_gap_truth, label="云端缺货/该卖未卖 reason_slots"
+            )
+        trusted_gap = {**ef, **local_gap_truth}
         tpl_key = str(item.get("reason_template_key", ""))
         rendered = _render_and_verify_template(
-            tpl_key, slots, trusted_facts=ef, label="云端缺货/该卖未卖文案"
+            tpl_key, slots, trusted_facts=trusted_gap, label="云端缺货/该卖未卖文案"
         )
 
         pr_rank = _as_int(item.get("priority_rank"), "priority_rank")
@@ -689,6 +832,14 @@ def verify_and_render_outlet_response(
             raise RemoteBrainResponseError("云端回包包含未知的匿名空白售点 ID")
         pr_ef = _as_dict(pr_item.get("evidence_facts"), "high_potential_prospects.evidence_facts")
         slots = _as_dict(pr_item.get("reason_slots"), "high_potential_prospects.reason_slots")
+        local_pr_truth = prospects_truth.get(ap, {})
+        if local_pr_truth:
+            _assert_matches_local_truth(
+                pr_ef, local_pr_truth, label="云端空白高潜 evidence_facts"
+            )
+            _assert_matches_local_truth(
+                slots, local_pr_truth, label="云端空白高潜 reason_slots"
+            )
         nearby_cnt = pr_ef.get("nearby_peer_count", slots.get("nearby_peer_count"))
         if nearby_cnt is not None:
             nc_i = _as_int(nearby_cnt, "nearby_peer_count")
@@ -705,7 +856,7 @@ def verify_and_render_outlet_response(
         tier_val = str(pr_item.get("tier") or "").strip()
         if not tier_val:
             raise RemoteBrainResponseError("云端空白高潜缺少 tier")
-        trusted_pr = dict(pr_ef)
+        trusted_pr = {**pr_ef, **local_pr_truth}
         if "nearby_peer_count" not in trusted_pr and nearby_cnt is not None:
             trusted_pr["nearby_peer_count"] = _as_int(nearby_cnt, "nearby_peer_count")
         if "valid_factor_count" not in trusted_pr and valid_fc is not None:
@@ -741,6 +892,14 @@ def verify_and_render_outlet_response(
         slots = _as_dict(
             ex_item.get("reason_slots"), "high_potential_existing_stores.reason_slots"
         )
+        local_ex_truth = stores_truth.get(sid, {})
+        if local_ex_truth:
+            _assert_matches_local_truth(
+                ex_ef, local_ex_truth, label="云端老店深挖 evidence_facts"
+            )
+            _assert_matches_local_truth(
+                slots, local_ex_truth, label="云端老店深挖 reason_slots"
+            )
         ex_pn = ex_ef.get("peer_n", slots.get("peer_n"))
         if ex_pn is not None:
             pn_i = _as_int(ex_pn, "peer_n")
@@ -757,7 +916,7 @@ def verify_and_render_outlet_response(
         tier_val = str(ex_item.get("tier") or "").strip()
         if not tier_val:
             raise RemoteBrainResponseError("云端存量深挖缺少 tier")
-        trusted_ex = dict(ex_ef)
+        trusted_ex = {**ex_ef, **local_ex_truth}
         if "peer_n" not in trusted_ex and ex_pn is not None:
             trusted_ex["peer_n"] = _as_int(ex_pn, "peer_n")
         if "sku_width_gap" not in trusted_ex and sku_gap is not None:
@@ -790,6 +949,145 @@ def verify_and_render_outlet_response(
     }
 
 
+_LOCAL_RISK_COUNT_KEYS: tuple[str, ...] = (
+    "safety_floor_count",
+    "unclaimed_promo_expiring_count",
+    "expiry_risk_sku_count",
+    "l1_count",
+    "l2_count",
+    "l3_count",
+    "negative_margin_sku_count",
+)
+
+
+def _local_evidence_indicates_risk(trusted_facts: Mapping[str, Any]) -> bool:
+    ar_bucket = trusted_facts.get("ar_overdue_bucket")
+    if ar_bucket is not None and str(ar_bucket).strip().lower() not in {"", "none"}:
+        return True
+    for key in _LOCAL_RISK_COUNT_KEYS:
+        val = trusted_facts.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            return True
+    sf_codes = trusted_facts.get("safety_floor_codes")
+    if isinstance(sf_codes, (list, tuple, set, frozenset)) and len(sf_codes) > 0:
+        return True
+    inv_counts = trusted_facts.get("inversion_tier_counts")
+    if isinstance(inv_counts, Mapping) and any(
+        isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0
+        for v in inv_counts.values()
+    ):
+        return True
+    if str(trusted_facts.get("margin_band") or "").strip().lower() in {
+        "negative",
+        "below_floor",
+    }:
+        return True
+    if str(trusted_facts.get("margin_trend_band") or "").strip().lower() in {
+        "sharp_drop",
+        "mild_drop",
+    }:
+        return True
+    if str(trusted_facts.get("recent_return_rate_band") or "").strip().lower() in {
+        "high_5_10pct",
+        "severe_gt_10pct",
+    }:
+        return True
+    return trusted_facts.get("unallocated_receipt_flag") is True
+
+
+def _is_healthy_label_or_template(key: str) -> bool:
+    k = (key or "").strip().lower()
+    return (
+        "_healthy" in k
+        or k.endswith("_no_risk")
+        or "_no_risk" in k
+        or k == "opt_keep_routine_monitor_act"
+    )
+
+
+def _has_active_safety_floor(trusted_facts: Mapping[str, Any]) -> bool:
+    sf_cnt = trusted_facts.get("safety_floor_count")
+    if isinstance(sf_cnt, (int, float)) and not isinstance(sf_cnt, bool) and sf_cnt > 0:
+        return True
+    sf_codes = trusted_facts.get("safety_floor_codes")
+    return isinstance(sf_codes, (list, tuple, set, frozenset)) and len(sf_codes) > 0
+
+
+def _has_ar_return_or_price_anomaly(trusted_facts: Mapping[str, Any]) -> bool:
+    ar_bucket = str(trusted_facts.get("ar_overdue_bucket") or "").strip().lower()
+    if ar_bucket and ar_bucket not in {"none", "0", "0d", "normal", "no_overdue", "unknown"}:
+        return True
+    if trusted_facts.get("credit_lock_flag") is True:
+        return True
+    if trusted_facts.get("unallocated_receipt_flag") is True:
+        return True
+    ret_band = str(trusted_facts.get("recent_return_rate_band") or "").strip().lower()
+    if ret_band in {"high_5_10pct", "severe_gt_10pct", "elevated", "high", "severe"}:
+        return True
+    if trusted_facts.get("return_anomaly_flag") is True:
+        return True
+    price_band = str(trusted_facts.get("price_change_band") or "").strip().lower()
+    return price_band in {
+        "price_up",
+        "price_down",
+        "up",
+        "down",
+        "hike",
+        "cut",
+        "drop",
+        "rise",
+        "volatile",
+        "abnormal",
+    }
+
+
+def _validate_diagnosis_keys_against_local_evidence(
+    response: Mapping[str, Any],
+    trusted_base: Mapping[str, Any],
+) -> None:
+    """按模板语义对照本地事实拦截健康掩盖与矛盾归因（不依赖 _healthy 后缀）。"""
+    label_key = str(response.get("diagnosis_label_key") or "").strip()
+    summary_key = str(response.get("summary_template_key") or "").strip()
+    has_risk = _local_evidence_indicates_risk(trusted_base)
+    has_sf = _has_active_safety_floor(trusted_base)
+    has_ar_ret_price = _has_ar_return_or_price_anomaly(trusted_base)
+
+    if has_risk:
+        for key_field, key_val in (
+            ("diagnosis_label_key", label_key),
+            ("summary_template_key", summary_key),
+        ):
+            if _is_healthy_label_or_template(key_val):
+                raise RemoteBrainResponseError(
+                    f"云端诊断尝试用健康标签/模板掩盖本地风险事实: {key_field}={key_val!r}"
+                )
+        raw_opts = response.get("boss_options")
+        if isinstance(raw_opts, list):
+            for opt in raw_opts:
+                if isinstance(opt, Mapping):
+                    act_key = str(opt.get("action_template_key") or "").strip()
+                    if _is_healthy_label_or_template(act_key):
+                        raise RemoteBrainResponseError(
+                            "云端诊断在本地存在风险事实时不得建议无需干预: "
+                            f"action_template_key={act_key!r}"
+                        )
+
+    if has_ar_ret_price and (
+        label_key == "diag_label_churn_competitor_or_relation"
+        or summary_key == "diag_summary_churn_competitor"
+    ):
+        raise RemoteBrainResponseError(
+            "云端诊断宣称账务/售后/价盘无明显异常，与本地账龄/退货/价盘风险事实矛盾: "
+            f"label={label_key!r}, summary={summary_key!r}"
+        )
+
+    if has_sf and summary_key == "diag_summary_bleed_margin_drift":
+        raise RemoteBrainResponseError(
+            "云端诊断选用“暂未触发紧急安全带”模板，与本地已触发资金安全带红线事实矛盾: "
+            f"summary_template_key={summary_key!r}"
+        )
+
+
 def verify_and_render_diagnosis_response(
     response: dict[str, Any],
     *,
@@ -812,6 +1110,7 @@ def verify_and_render_diagnosis_response(
             else summary_slots
         )
     )
+    _validate_diagnosis_keys_against_local_evidence(response, trusted_base)
     summary_text = _render_and_verify_template(
         str(response.get("summary_template_key", "")),
         summary_slots,

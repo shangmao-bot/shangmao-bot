@@ -27,7 +27,10 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from shangmao.finance.fee_ledger import safe_fee_totals
-from shangmao.reconcile.cost_evidence import COSTED_SALES_LINES_SQL
+from shangmao.reconcile.cost_evidence import (
+    COSTED_SALES_LINES_SQL,
+    over_returned_source_lines_sql,
+)
 
 _EVIDENCE_STATUSES: tuple[str, ...] = ("pending", "complete", "expired")
 _LIFECYCLE_STATES: tuple[str, ...] = ("declared", "accrued", "reconciled", "settled")
@@ -179,7 +182,7 @@ def upsert_v2_fee_entry(
     campaign_id: str | None = None,
     invoice_discount_type: str = "source_unverified",
     is_shared_ka_fee: bool = False,
-    subsidy_already_in_book_cost: bool = False,
+    subsidy_already_in_book_cost: bool | None = None,
     preserve_extensions: bool = False,
     create_only: bool = False,
 ) -> int:
@@ -217,8 +220,13 @@ def upsert_v2_fee_entry(
         )
     if not isinstance(is_shared_ka_fee, bool):
         raise ValueError("is_shared_ka_fee 必须是 bool")
-    if not isinstance(subsidy_already_in_book_cost, bool):
-        raise ValueError("subsidy_already_in_book_cost 必须是 bool")
+    if subsidy_already_in_book_cost is not None and not isinstance(
+        subsidy_already_in_book_cost, bool
+    ):
+        raise ValueError("subsidy_already_in_book_cost 必须是 bool 或 None")
+    sibc_explicit = subsidy_already_in_book_cost is not None
+    sibc_val = bool(subsidy_already_in_book_cost) if sibc_explicit else False
+    keep_sibc = preserve_extensions and not sibc_explicit
 
     # 写入门禁：结构性双计与残缺凭证直接拒绝，让脏账进不来（Opus P1）
     if target == "purchase_cost" and confirmed_comp_cents > 0:
@@ -229,12 +237,12 @@ def upsert_v2_fee_entry(
         raise ValueError(
             "唯一归属为 platform_or_promo_expense 时禁止填写 cost_offset_cents > 0（严防补贴双计）"
         )
-    if subsidy_already_in_book_cost and confirmed_comp_cents > 0:
+    if sibc_val and confirmed_comp_cents > 0:
         raise ValueError(
             "subsidy_already_in_book_cost=True（净价开票已冲成本）"
             "时禁止填写 confirmed_comp_cents > 0"
         )
-    if subsidy_already_in_book_cost and target == "split_by_voucher_evidence":
+    if sibc_val and target == "split_by_voucher_evidence":
         raise ValueError(
             "subsidy_already_in_book_cost=True 与 split_by_voucher_evidence 互斥"
         )
@@ -251,6 +259,27 @@ def upsert_v2_fee_entry(
             raise ValueError(
                 f"split_by_voucher_evidence 单行合计 {confirmed_comp_cents + cost_offset_cents}"
                 f" 超过票面金额 {voucher_amount_cents}"
+            )
+
+    if keep_sibc and (confirmed_comp_cents > 0 or target == "split_by_voucher_evidence"):
+        existing_sibc = session.execute(
+            text(
+                "SELECT subsidy_already_in_book_cost FROM fin_fee_ledger"
+                " WHERE tenant_id = :t AND period = :p"
+                "   AND counterparty = :cp AND item_name = :it"
+                " FOR UPDATE"
+            ),
+            {"t": t_id, "p": norm_period, "cp": cp, "it": item},
+        ).scalar()
+        if bool(existing_sibc):
+            if confirmed_comp_cents > 0:
+                raise ValueError(
+                    "原台账 subsidy_already_in_book_cost=True（净价开票已冲成本），"
+                    "本次不可写入 confirmed_comp_cents > 0（严防补贴双计）"
+                )
+            raise ValueError(
+                "原台账 subsidy_already_in_book_cost=True（净价开票已冲成本），"
+                "与 split_by_voucher_evidence 互斥"
             )
 
     row_id = session.execute(
@@ -282,7 +311,9 @@ def upsert_v2_fee_entry(
             "    ELSE EXCLUDED.invoice_discount_type END,"
             "  is_shared_ka_fee = CASE WHEN :keep THEN fin_fee_ledger.is_shared_ka_fee"
             "    ELSE EXCLUDED.is_shared_ka_fee END,"
-            "  subsidy_already_in_book_cost = EXCLUDED.subsidy_already_in_book_cost,"
+            "  subsidy_already_in_book_cost = CASE"
+            "    WHEN :keep_sibc THEN fin_fee_ledger.subsidy_already_in_book_cost"
+            "    ELSE EXCLUDED.subsidy_already_in_book_cost END,"
             "  updated_at = now()"
             " WHERE NOT :create_only"
             " RETURNING entry_id"
@@ -307,8 +338,9 @@ def upsert_v2_fee_entry(
             "cid": cid,
             "idt": idt,
             "ikf": is_shared_ka_fee,
-            "sibc": subsidy_already_in_book_cost,
+            "sibc": sibc_val,
             "keep": preserve_extensions,
+            "keep_sibc": keep_sibc,
             "create_only": create_only,
         },
     ).scalar()
@@ -1168,85 +1200,141 @@ def _window_stats(
             "                   AND COALESCE(c.billing_customer_id, c.customer_id) = ANY(:cids)))"
         )
 
+    over_ret_cte = over_returned_source_lines_sql(pe_param=":d2", inclusive_end=True)
+    sales_eff_cost = (
+        "(CASE WHEN l.line_id IN (SELECT source_line_id FROM over_ret_lines) THEN NULL"
+        " ELSE COALESCE(NULLIF(l.cost_amount_cents, 0),"
+        "               l.base_qty * NULLIF(l.unit_cost_cents, 0)) END)"
+    )
+    sales_missing = (
+        "(l.line_id IN (SELECT source_line_id FROM over_ret_lines)"
+        " OR (NULLIF(l.unit_cost_cents, 0) IS NULL"
+        "     AND NULLIF(l.cost_amount_cents, 0) IS NULL))"
+    )
+    ret_sign = "CASE WHEN COALESCE(r.is_reversal, FALSE) THEN -1 ELSE 1 END"
     sales_sql = text(
-        "SELECT COUNT(DISTINCT o.order_id) AS order_count,"
-        " COUNT(l.line_id) AS line_count,"
-        " COUNT(*) FILTER ("
-        "   WHERE NULLIF(l.unit_cost_cents, 0) IS NULL"
-        " ) AS missing_cost_lines,"
-        " COUNT(*) FILTER ("
-        "   WHERE l.unit_cost_cents = 0"
-        " ) AS zero_cost_lines,"
-        " COALESCE(ROUND(SUM(CASE WHEN"
-        "   NULLIF(l.unit_cost_cents, 0) IS NULL"
-        "   AND COALESCE(l.is_free_gift, FALSE) = FALSE"
-        "   THEN l.trade_qty * l.trade_unit_price_cents ELSE 0 END)), 0)::BIGINT"
-        "   AS affected_net_sales_cents,"
-        " COALESCE(ROUND(SUM(CASE WHEN COALESCE(l.is_free_gift, FALSE) = FALSE"
-        "   THEN l.trade_qty * l.trade_unit_price_cents ELSE 0 END)), 0)::BIGINT"
-        "   AS net_sales_cents,"
-        " COALESCE(ROUND(SUM(CASE WHEN"
-        "   NULLIF(l.unit_cost_cents, 0) IS NOT NULL"
-        "   THEN (CASE WHEN COALESCE(l.is_free_gift, FALSE) THEN 0"
-        "              ELSE l.trade_qty * l.trade_unit_price_cents END)"
-        "        - (l.base_qty * l.unit_cost_cents)"
-        "   ELSE 0 END)), 0)::BIGINT AS gross_profit_cents"
+        f"WITH over_ret_lines AS MATERIALIZED {over_ret_cte}, "
+        "scoped_sales AS ("
+        " SELECT o.order_id, o.is_reversal, o.original_doc_id, l.line_id, l.product_id,"
+        "        l.base_qty, l.trade_qty, l.trade_unit_price_cents, l.is_free_gift,"
+        "        l.unit_cost_cents, l.cost_amount_cents,"
+        f"       {sales_missing} AS is_missing_cost,"
+        f"       {sales_eff_cost} AS eff_cost"
         " FROM std_sales_orders o"
         f" JOIN {COSTED_SALES_LINES_SQL} l ON l.order_id = o.order_id AND l.tenant_id = o.tenant_id"
         " WHERE o.tenant_id = :t"
         "   AND o.order_status = 'confirmed'"
-        "   AND COALESCE(o.is_reversal, FALSE) = FALSE"
         "   AND o.business_date BETWEEN :d1 AND :d2"
-        "   AND NOT EXISTS ("
-        "       SELECT 1 FROM std_sales_orders rv"
-        "        WHERE rv.tenant_id = o.tenant_id AND rv.is_reversal = TRUE"
-        "          AND rv.order_status = 'confirmed'"
-        "          AND rv.original_doc_id = o.order_id"
-        "          AND rv.business_date BETWEEN :d1 AND :d2"
-        "   )"
+        "   AND NOT (COALESCE(o.is_reversal, FALSE) = FALSE AND EXISTS ("
+        "     SELECT 1 FROM std_sales_orders rev0"
+        "     WHERE rev0.tenant_id = o.tenant_id AND rev0.is_reversal = TRUE"
+        "       AND rev0.order_status = 'confirmed'"
+        "       AND rev0.original_doc_id = o.order_id"
+        "       AND rev0.business_date BETWEEN :d1 AND :d2"
+        "       AND NOT EXISTS ("
+        "         SELECT 1 FROM std_sales_order_lines x"
+        "         WHERE x.order_id = rev0.order_id AND x.tenant_id = o.tenant_id"
+        "       )"
+        "   ))"
         f"{prod_clause}{cust_clause}"
+        "), rev_by_orig_sku AS ("
+        " SELECT original_doc_id AS order_id, product_id, SUM(base_qty) AS rev_qty"
+        " FROM scoped_sales"
+        " WHERE COALESCE(is_reversal, FALSE) = TRUE AND original_doc_id IS NOT NULL"
+        " GROUP BY original_doc_id, product_id"
+        "), active_orig_skus AS ("
+        " SELECT s.order_id, s.product_id"
+        " FROM scoped_sales s"
+        " WHERE COALESCE(s.is_reversal, FALSE) = FALSE"
+        " GROUP BY s.order_id, s.product_id"
+        " HAVING SUM(s.base_qty) > COALESCE(("
+        "   SELECT r.rev_qty FROM rev_by_orig_sku r"
+        "   WHERE r.order_id = s.order_id AND r.product_id = s.product_id"
+        " ), 0)"
+        ") "
+        "SELECT "
+        " (SELECT COUNT(DISTINCT order_id) FROM active_orig_skus) AS order_count,"
+        " COUNT(s.line_id) FILTER ("
+        "   WHERE COALESCE(s.is_reversal, FALSE) = FALSE"
+        "     AND EXISTS (SELECT 1 FROM active_orig_skus a"
+        "                 WHERE a.order_id = s.order_id AND a.product_id = s.product_id)"
+        " ) AS line_count,"
+        " COALESCE(SUM(CASE WHEN s.is_missing_cost THEN 1 ELSE 0 END), 0)"
+        "   AS missing_cost_lines,"
+        " COALESCE(SUM(CASE WHEN s.unit_cost_cents = 0"
+        "   AND NULLIF(s.cost_amount_cents, 0) IS NULL"
+        "   THEN 1 ELSE 0 END), 0) AS zero_cost_lines,"
+        " COALESCE(ROUND(SUM(CASE WHEN s.is_missing_cost"
+        "   AND COALESCE(s.is_free_gift, FALSE) = FALSE"
+        "   THEN ABS(s.trade_qty * s.trade_unit_price_cents)"
+        "   ELSE 0 END)), 0)::BIGINT AS affected_net_sales_cents,"
+        " COALESCE(ROUND(SUM(CASE WHEN COALESCE(s.is_free_gift, FALSE) = FALSE"
+        "   THEN (CASE WHEN COALESCE(s.is_reversal, FALSE) THEN -1 ELSE 1 END)"
+        "        * s.trade_qty * s.trade_unit_price_cents"
+        "   ELSE 0 END)), 0)::BIGINT AS net_sales_cents,"
+        " COALESCE(ROUND(SUM(CASE WHEN s.eff_cost > 0"
+        "   THEN (CASE WHEN COALESCE(s.is_reversal, FALSE) THEN -1 ELSE 1 END)"
+        "        * ((CASE WHEN COALESCE(s.is_free_gift, FALSE) THEN 0"
+        "                 ELSE s.trade_qty * s.trade_unit_price_cents END)"
+        "           - s.eff_cost)"
+        "   ELSE 0 END)), 0)::BIGINT AS gross_profit_cents"
+        " FROM scoped_sales s"
     )
     row = session.execute(sales_sql, params).one()
 
-    # 同窗退货扣减（Fable P1-2 / Codex P1-5）：从净销售额与毛利一中同步扣除同窗未红冲退货明细
-    ret_eff_cost = "NULLIF(sol.unit_cost_cents, 0)"
+    # 同窗退货扣减（带符号逐行净额：退货红冲按负号回补净销与毛利一）
+    ret_eff_cost = (
+        "(CASE WHEN rl.source_line_id IN (SELECT source_line_id FROM over_ret_lines) THEN NULL"
+        " WHEN NULLIF(sol.cost_amount_cents, 0) IS NOT NULL AND sol.base_qty > 0"
+        " THEN sol.cost_amount_cents::numeric / sol.base_qty"
+        " ELSE NULLIF(sol.unit_cost_cents, 0) END)"
+    )
+    ret_missing = f"{ret_eff_cost} IS NULL"
     ret_sql = text(
+        f"WITH over_ret_lines AS MATERIALIZED {over_ret_cte} "
         "SELECT COUNT(rl.line_id) AS ret_line_count,"
-        f" COUNT(*) FILTER (WHERE {ret_eff_cost} IS NULL) AS ret_missing_cost,"
-        " COUNT(*) FILTER (WHERE sol.unit_cost_cents = 0"
-        "  ) AS ret_zero_cost,"
-        f" COALESCE(ROUND(SUM(CASE WHEN {ret_eff_cost} IS NULL"
+        f" COALESCE(SUM(CASE WHEN {ret_missing} THEN 1 ELSE 0 END), 0)"
+        "   AS ret_missing_cost,"
+        " COALESCE(SUM(CASE WHEN sol.unit_cost_cents = 0"
+        "   AND NULLIF(sol.cost_amount_cents, 0) IS NULL"
+        "   THEN 1 ELSE 0 END), 0) AS ret_zero_cost,"
+        f" COALESCE(ROUND(SUM(CASE WHEN {ret_missing}"
         "   AND NOT (COALESCE(rl.is_free_gift, FALSE) OR COALESCE(sol.is_free_gift, FALSE))"
-        "   THEN rl.trade_qty * rl.trade_unit_price_cents ELSE 0 END)), 0)::BIGINT"
-        "   AS ret_affected_sales,"
+        "   THEN ABS(rl.trade_qty * rl.trade_unit_price_cents)"
+        "   ELSE 0 END)), 0)::BIGINT AS ret_affected_sales,"
         " COALESCE(ROUND(SUM(CASE WHEN NOT (COALESCE(rl.is_free_gift, FALSE)"
         " OR COALESCE(sol.is_free_gift, FALSE))"
-        "   THEN rl.trade_qty * rl.trade_unit_price_cents ELSE 0 END)), 0)::BIGINT"
-        "   AS ret_sales_cents,"
+        f"   THEN {ret_sign} * rl.trade_qty * rl.trade_unit_price_cents"
+        "   ELSE 0 END)), 0)::BIGINT AS ret_sales_cents,"
         f" COALESCE(ROUND(SUM(CASE WHEN {ret_eff_cost} IS NOT NULL"
-        "   THEN (CASE WHEN rl.is_free_gift OR sol.is_free_gift THEN 0"
+        f"   THEN ((CASE WHEN rl.is_free_gift OR sol.is_free_gift THEN 0"
         "              ELSE rl.trade_qty * rl.trade_unit_price_cents END)"
-        f"        - (rl.base_qty * {ret_eff_cost})"
+        f"        - (rl.base_qty * {ret_eff_cost})) * {ret_sign}"
         "   ELSE 0 END)), 0)::BIGINT AS ret_gp_cents"
         " FROM std_returns r"
         " JOIN std_return_lines rl ON rl.return_id = r.return_id AND rl.tenant_id = r.tenant_id"
         f" LEFT JOIN {COSTED_SALES_LINES_SQL} sol"
         "   ON sol.line_id = rl.source_line_id AND sol.tenant_id = r.tenant_id"
-        " WHERE r.tenant_id = :t AND COALESCE(r.is_reversal, FALSE) = FALSE"
+        " WHERE r.tenant_id = :t"
         "   AND r.return_status = 'confirmed'"
         "   AND r.business_date BETWEEN :d1 AND :d2"
-        "   AND NOT EXISTS ("
-        "       SELECT 1 FROM std_returns rv"
-        "        WHERE rv.tenant_id = r.tenant_id AND rv.is_reversal = TRUE"
-        "          AND rv.return_status = 'confirmed'"
-        "          AND rv.original_doc_id = r.return_id"
-        "          AND rv.business_date BETWEEN :d1 AND :d2"
-        "   )"
+        "   AND NOT (COALESCE(r.is_reversal, FALSE) = FALSE AND EXISTS ("
+        "     SELECT 1 FROM std_returns rev0"
+        "     WHERE rev0.tenant_id = r.tenant_id AND rev0.is_reversal = TRUE"
+        "       AND rev0.return_status = 'confirmed'"
+        "       AND rev0.original_doc_id = r.return_id"
+        "       AND rev0.business_date BETWEEN :d1 AND :d2"
+        "       AND NOT EXISTS ("
+        "         SELECT 1 FROM std_return_lines x"
+        "         WHERE x.return_id = rev0.return_id AND x.tenant_id = r.tenant_id"
+        "       )"
+        "   ))"
         f"{ret_prod_clause}{ret_cust_clause}"
     )
     rrow = session.execute(ret_sql, params).one()
 
-    # 无明细单头退货：即使限定 product_ids 或单头金额 NULL/0 也必计入缺口锁定 ROI（Fable D）
+    # 无明细单头退货：仅统计未被已确认红冲抵消的非红冲无明细退货
+    # （防止有明细退货的单头红冲跨单抵消未拆退货）
     hrow = session.execute(
         text(
             "SELECT COUNT(*) AS cnt,"
@@ -1285,12 +1373,15 @@ def _window_stats(
         days=days,
         order_count=int(row.order_count or 0),
         line_count=int(row.line_count or 0),
-        missing_cost_line_count=(
+        missing_cost_line_count=max(
+            0,
             int(row.missing_cost_lines or 0)
             + int(rrow.ret_missing_cost or 0)
-            + hdr_ret_missing
+            + hdr_ret_missing,
         ),
-        zero_cost_line_count=int(row.zero_cost_lines or 0) + int(rrow.ret_zero_cost or 0),
+        zero_cost_line_count=max(
+            0, int(row.zero_cost_lines or 0) + int(rrow.ret_zero_cost or 0)
+        ),
         affected_net_sales_cents=(
             int(row.affected_net_sales_cents or 0)
             + int(rrow.ret_affected_sales or 0)
@@ -1344,8 +1435,17 @@ def evaluate_self_funded_campaign_roi(
         product_ids=clean_pids, customer_ids=clean_cids,
     )
 
-    # 跨期红冲侦测：活动期/复盘期原单在窗口结束后被红冲（Opus P1 + 支持活动范围过滤）
-    rev_params: dict[str, Any] = {"t": t_id, "orig_d1": campaign_start, "orig_d2": review_end}
+    # 跨期红冲侦测：基期/活动期/复盘期任一对窗口出现原单与红冲跨窗错配均锁定
+    # （含活动/基期原单在复盘期冲回、早于基期原单在基期/活动/复盘期冲回，Opus P1）
+    rev_params: dict[str, Any] = {
+        "t": t_id,
+        "bs": baseline_start,
+        "be": baseline_end,
+        "cs": campaign_start,
+        "ce": campaign_end,
+        "rs": review_start,
+        "re": review_end,
+    }
     rev_extra = ""
     if clean_pids is not None:
         rev_params["pids"] = list(clean_pids)
@@ -1360,7 +1460,9 @@ def evaluate_self_funded_campaign_roi(
         rev_params["cids"] = list(clean_cids)
         rev_extra += (
             " AND (orig.billing_customer_id = ANY(:cids)"
-            "      OR orig.delivery_store_id = ANY(:cids))"
+            "      OR orig.delivery_store_id = ANY(:cids)"
+            "      OR rev.billing_customer_id = ANY(:cids)"
+            "      OR rev.delivery_store_id = ANY(:cids))"
         )
     rev_row = session.execute(
         text(
@@ -1368,14 +1470,32 @@ def evaluate_self_funded_campaign_roi(
             " COALESCE(ROUND(SUM(ABS(rl.trade_qty * rl.trade_unit_price_cents))), 0)::BIGINT"
             "   AS rev_cents"
             " FROM std_sales_orders rev"
-            " JOIN std_sales_orders orig ON orig.order_id = rev.original_doc_id"
+            " LEFT JOIN std_sales_orders orig ON orig.order_id = rev.original_doc_id"
             "   AND orig.tenant_id = rev.tenant_id"
             " LEFT JOIN std_sales_order_lines rl ON rl.order_id = rev.order_id"
             "   AND rl.tenant_id = rev.tenant_id"
             " WHERE rev.tenant_id = :t AND rev.is_reversal = TRUE"
             "   AND rev.order_status = 'confirmed'"
-            "   AND orig.business_date BETWEEN :orig_d1 AND :orig_d2"
-            "   AND rev.business_date > :orig_d2"
+            "   AND ("
+            "     (orig.order_id IS NOT NULL AND orig.order_status = 'confirmed'"
+            "      AND orig.business_date BETWEEN :bs AND :be"
+            "      AND NOT (rev.business_date BETWEEN :bs AND :be))"
+            "     OR (rev.business_date BETWEEN :bs AND :be"
+            "         AND (orig.order_id IS NULL OR orig.order_status <> 'confirmed'"
+            "              OR NOT (orig.business_date BETWEEN :bs AND :be)))"
+            "     OR (orig.order_id IS NOT NULL AND orig.order_status = 'confirmed'"
+            "         AND orig.business_date BETWEEN :cs AND :ce"
+            "         AND NOT (rev.business_date BETWEEN :cs AND :ce))"
+            "     OR (rev.business_date BETWEEN :cs AND :ce"
+            "         AND (orig.order_id IS NULL OR orig.order_status <> 'confirmed'"
+            "              OR NOT (orig.business_date BETWEEN :cs AND :ce)))"
+            "     OR (orig.order_id IS NOT NULL AND orig.order_status = 'confirmed'"
+            "         AND orig.business_date BETWEEN :rs AND :re"
+            "         AND NOT (rev.business_date BETWEEN :rs AND :re))"
+            "     OR (rev.business_date BETWEEN :rs AND :re"
+            "         AND (orig.order_id IS NULL OR orig.order_status <> 'confirmed'"
+            "              OR NOT (orig.business_date BETWEEN :rs AND :re)))"
+            "   )"
             f"{rev_extra}"
         ),
         rev_params,
@@ -1508,8 +1628,8 @@ def evaluate_self_funded_campaign_roi(
         )
     if cross_rev_count > 0:
         disclosures.append(
-            f"发现 {cross_rev_count} 张跨期红冲单（涉及原单额 {cross_rev_cents} 分）"
-            "在复盘期后冲回活动/复盘期原单，ROI 已锁定防高估"
+            f"发现 {cross_rev_count} 张跨期/跨窗口红冲单（涉及红冲额 {cross_rev_cents} 分）"
+            "冲回基期/活动期/复盘期原单，ROI 已锁定防高估"
         )
     if campaign_baseline_overlap:
         disclosures.append("活动期与基期存在时间重叠，增量失真，ROI 已锁定")

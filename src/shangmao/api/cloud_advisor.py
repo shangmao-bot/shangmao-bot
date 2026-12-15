@@ -57,6 +57,7 @@ from shangmao.api import ai_advisor
 from shangmao.api.cockpit_auth import ViewerContext
 from shangmao.api.cockpit_schemas import (
     AdvisorChatResponse,
+    AdvisorKnowledgeItem,
     AdvisorMetric,
     AdvisorSuggestion,
 )
@@ -64,6 +65,10 @@ from shangmao.api.output_verifier import verify_advisor_output
 from shangmao.auth.qr_svg import render_qr_svg
 from shangmao.instance_env import secret_fingerprint, trusted_instance_dir
 from shangmao.remote_brain.client import ensure_local_ed25519_keypair, sign_canonical_request
+from shangmao.security.egress import (
+    EgressLockStatus,
+    check_zero_egress_status,
+)
 from shangmao.updater.trust import canonical_json_bytes, verify_ed25519_signature
 
 logger = logging.getLogger("shangmao.cloud_advisor")
@@ -72,7 +77,7 @@ logger = logging.getLogger("shangmao.cloud_advisor")
 ADVISOR_DELIVERY_TTL_SECONDS = 86_400
 ORPHAN_EPHEMERAL_KEY_MAX_AGE_SECONDS = 25 * 3600
 CONFIRM_TOKEN_TTL_SECONDS = 600
-CACHE_RENDER_SCHEMA_VER = "v1.7.7"
+CACHE_RENDER_SCHEMA_VER = "v1.7.8"
 _LEGACY_SCORE_DISC_RE = re.compile(
     r"(?:·\s*)?(?:本次实扣\s*\d+\s*积分(?:\s*·\s*剩余\s*\d+\s*积分)?|"
     r"0\s*(?:积分|扣分)|实扣\s*\d+\s*分)"
@@ -583,6 +588,60 @@ class CloudAdvisorError(ValueError):
         self.extra = extra or {}
 
 
+def _egress_lock_status(
+    tenant_id: str | None = None,
+    config_dir: Path | None = None,
+) -> EgressLockStatus:
+    """统一零外传结构化状态：明确区分全局 SMB_ZERO_EGRESS 与租户 V2 策略锁。"""
+    status = check_zero_egress_status(tenant_id, config_dir)
+    if not status.global_env_locked and ai_advisor._zero_egress_active():
+        return EgressLockStatus(
+            locked=True,
+            reason=status.reason or "当前已开启严格断网模式（SMB_ZERO_EGRESS）",
+            global_env_locked=True,
+            tenant_v2_locked=status.tenant_v2_locked,
+        )
+    return status
+
+
+def _is_egress_locked(
+    tenant_id: str | None = None,
+    config_dir: Path | None = None,
+) -> tuple[bool, str]:
+    """统一零外传门禁：全局 SMB_ZERO_EGRESS + 租户 V2 策略锁/pure_on_premise/损坏锁。"""
+    status = _egress_lock_status(tenant_id, config_dir)
+    return status.locked, status.reason
+
+
+def _is_ollama_loopback_exempt(
+    base_url: str,
+    *,
+    allow_local_ollama: bool,
+    allow_loopback_under_zero_egress: bool,
+    status: EgressLockStatus,
+) -> bool:
+    """仅当锁定纯粹源于全局 SMB_ZERO_EGRESS（无租户 V2 锁）且显式授权本机 Ollama 时豁免。"""
+    if not (allow_local_ollama and allow_loopback_under_zero_egress):
+        return False
+    if status.tenant_v2_locked or not status.global_env_locked:
+        return False
+    cleaned = str(base_url or "").strip().rstrip("/")
+    return cleaned in _LOCAL_OLLAMA_LITERALS
+
+
+_DIRECTION_PATTERNS: dict[str, re.Pattern[str]] = {
+    "up": re.compile(
+        r"上涨|上升|增长|回升|走高|走强|攀升|飙升|抬升|拉升|提升|增加|扩增|"
+        r"翻倍|暴涨|大涨|上扬|好转|回暖|改善"
+    ),
+    "down": re.compile(
+        r"下降|下跌|下滑|回落|走低|走弱|下行|减少|降低|降幅|暴跌|大跌|"
+        r"跳水|骤降|缩水|收窄|萎缩|疲软|恶化"
+    ),
+    "flat": re.compile(r"持平|(?<!一成)不变|无变化|没有变化|平稳"),
+}
+
+
 class AdvisorChannelManifest(BaseModel):
     """独立 Ed25519 验签的云端参谋与获客配置清单（绝不与 updater/ 共享 schema）。"""
 
@@ -677,6 +736,35 @@ def _safe_int(val: Any, default: int = 0) -> int:
         return int(val)
     except (TypeError, ValueError, OverflowError):
         return default
+
+
+def _local_draft_has_active_risk(draft: AdvisorChatResponse) -> bool:
+    """判断本地确定性草稿是否含活跃风险/告警/负向指标或缺失数据待核。"""
+    for item in draft.judgment_context:
+        if getattr(item, "conflict_flag", False):
+            return True
+    for m in draft.metrics:
+        tone = str(getattr(m, "tone", "") or "").strip().lower()
+        if tone in {"bad", "warn", "warning", "danger", "critical"}:
+            return True
+        sig = getattr(m, "signal", None)
+        delta = getattr(sig, "delta", None)
+        if delta is not None and delta < 0:
+            return True
+    parts: list[str] = [
+        str(draft.reply or ""),
+        str(draft.disclosure or ""),
+        *(str(b or "") for b in draft.bullets),
+    ]
+    parts.extend(str(getattr(m, "sub", "") or "") for m in draft.metrics)
+    parts.extend(str(getattr(m, "value", "") or "") for m in draft.metrics)
+    parts.extend(str(getattr(it, "summary", "") or "") for it in draft.judgment_context)
+    blob = " ".join(parts)
+    risk_markers = (
+        "待核", "缺失", "尚未同步", "未同步", "告警", "预警", "风险", "下降", "下滑",
+        "下跌", "亏损", "逾期", "倒挂", "临期", "高危", "流失", "断供", "退货",
+    )
+    return any(mk in blob for mk in risk_markers)
 
 
 def _parse_json_dict(resp: httpx.Response, *, code: str, msg: str) -> dict[str, Any]:
@@ -863,6 +951,8 @@ def validate_and_pin_endpoint(
     allow_loopback_under_zero_egress: bool = False,
     allowed_hosts: tuple[str, ...] = (),
     resolver: Any | None = None,
+    tenant_id: str | None = None,
+    config_dir: Path | None = None,
 ) -> tuple[str, str, str, int, bool]:
     """严格校验出网地址并单次固定目标 IP。
 
@@ -872,12 +962,33 @@ def validate_and_pin_endpoint(
     if not cleaned:
         raise CloudAdvisorError("empty_url", "目标服务地址不能为空", 400)
 
-    is_zero = ai_advisor._zero_egress_active() if zero_egress is None else bool(zero_egress)
+    lock_status = _egress_lock_status(tenant_id, config_dir)
+    if tenant_id and lock_status.locked and not _is_ollama_loopback_exempt(
+        cleaned,
+        allow_local_ollama=allow_local_ollama,
+        allow_loopback_under_zero_egress=allow_loopback_under_zero_egress,
+        status=lock_status,
+    ):
+        raise CloudAdvisorError(
+            "zero_egress_blocked",
+            lock_status.reason or "当前处于严格本地零外传锁定模式，禁止一切出网",
+            403,
+        )
+    base_global_zero = (
+        ai_advisor._zero_egress_active() if zero_egress is None else bool(zero_egress)
+    )
+    is_zero = bool(base_global_zero) or lock_status.locked
 
     # 精确字面本机 Ollama 豁免（仅 127.0.0.1:11434 / [::1]:11434，拒其他端口与 localhost）
     if cleaned in _LOCAL_OLLAMA_LITERALS:
         if not allow_local_ollama:
             raise CloudAdvisorError("local_ollama_disabled", "未开启本机 Ollama 显式授权开关", 403)
+        if lock_status.tenant_v2_locked:
+            raise CloudAdvisorError(
+                "zero_egress_blocked",
+                lock_status.reason or "当前租户处于严格本地零外传锁定模式，禁止调用本机 Ollama",
+                403,
+            )
         if is_zero and not allow_loopback_under_zero_egress:
             raise CloudAdvisorError(
                 "zero_egress_blocked", "当前已开启严格断网模式（SMB_ZERO_EGRESS）", 403
@@ -1004,11 +1115,25 @@ def _make_pinned_client(
     allowed_hosts: tuple[str, ...] = (),
     http_client: httpx.Client | None = None,
     resolver: Any | None = None,
+    tenant_id: str | None = None,
+    config_dir: Path | None = None,
 ) -> tuple[httpx.Client, str, bool, bool]:
     """构造安全出网客户端；测试传入 http_client 时复用且不关闭。
 
     返回 (client, base_url, is_ollama, owned)。
     """
+    lock_status = _egress_lock_status(tenant_id, config_dir)
+    if lock_status.locked and not _is_ollama_loopback_exempt(
+        base_url,
+        allow_local_ollama=allow_local_ollama,
+        allow_loopback_under_zero_egress=allow_loopback_under_zero_egress,
+        status=lock_status,
+    ):
+        raise CloudAdvisorError(
+            "zero_egress_blocked",
+            lock_status.reason or "当前处于严格本地零外传锁定模式，禁止公网出网",
+            403,
+        )
     if http_client is not None:
         cleaned = str(base_url or "").strip().rstrip("/")
         return http_client, cleaned, cleaned in _LOCAL_OLLAMA_LITERALS, False
@@ -1018,6 +1143,8 @@ def _make_pinned_client(
         allow_loopback_under_zero_egress=allow_loopback_under_zero_egress,
         allowed_hosts=allowed_hosts,
         resolver=resolver,
+        tenant_id=tenant_id,
+        config_dir=config_dir,
     )
     transport = SafePinnedHttpTransport(
         pinned_ip=pinned_ip,
@@ -1201,6 +1328,10 @@ def _save_ephemeral_job_context(ctx: _LocalJobContext, *, config_dir: Path | Non
         "local_fact_map": ctx.local_fact_map,
         "local_entity_map": ctx.local_entity_map,
         "local_draft": ctx.local_draft.model_dump(mode="json"),
+        "authoritative_company_rules": [
+            it.model_dump(mode="json")
+            for it in (getattr(ctx.local_draft, "_authoritative_company_rules", None) or ())
+        ],
         "viewer_role": ctx.viewer_role,
         "expires_at_epoch": ctx.expires_at_epoch,
         "principal_id": ctx.principal_id,
@@ -1257,6 +1388,14 @@ def _load_ephemeral_job_context(
         if exp_epoch <= time.time():
             return None
         draft = AdvisorChatResponse.model_validate(data["local_draft"])
+        raw_auth_rules = data.get("authoritative_company_rules")
+        if isinstance(raw_auth_rules, list):
+            restored_rules = tuple(
+                AdvisorKnowledgeItem.model_validate(r)
+                for r in raw_auth_rules
+                if isinstance(r, dict)
+            )
+            object.__setattr__(draft, "_authoritative_company_rules", restored_rules)
         return _LocalJobContext(
             tenant_id=tenant_id,
             owner_user_id=owner_user_id,
@@ -1499,13 +1638,197 @@ def verify_and_consume_confirm_token(
     return True, "ok"
 
 
+_BYOK_MASTER_KEY_ENV = "SMB_BYOK_MASTER_KEY"
+_BYOK_MASTER_KEY_FILE_ENV = "SMB_BYOK_MASTER_KEY_FILE"
+_BYOK_MASTER_KEY_FILENAME = ".master.key"
+_BYOK_KDF_SALT = b"shangmao-byok-master-kdf-v2"
+_BYOK_KDF_ITERATIONS = 200_000
+
+
+def _byok_master_key_path(config_dir: Path | None = None) -> Path:
+    base_dir = trusted_instance_dir(config_dir)
+    if base_dir.is_symlink():
+        raise CloudAdvisorError("unsafe_config_dir", "实例目录不得为符号链接", 500)
+    byok_dir = base_dir / "byok"
+    if byok_dir.is_symlink():
+        raise CloudAdvisorError("unsafe_byok_dir", "BYOK 密钥目录不得为符号链接", 500)
+    return byok_dir / _BYOK_MASTER_KEY_FILENAME
+
+
+def _byok_v2_seal_path(tenant_id: str, config_dir: Path | None = None) -> Path:
+    tid = _validate_tenant_id(tenant_id)
+    base_dir = trusted_instance_dir(config_dir)
+    byok_dir = base_dir / "byok"
+    if byok_dir.is_symlink():
+        raise CloudAdvisorError("unsafe_byok_dir", "BYOK 密钥目录不得为符号链接", 500)
+    digest = hashlib.sha256(tid.encode("utf-8")).hexdigest()[:16]
+    return byok_dir / f".v2_sealed_{digest}"
+
+
+def _mark_tenant_byok_v2_sealed(tenant_id: str, config_dir: Path | None = None) -> None:
+    seal = _byok_v2_seal_path(tenant_id, config_dir)
+    if seal.is_symlink():
+        raise CloudAdvisorError("unsafe_byok_file", "BYOK 密封标记不得为符号链接", 500)
+    if seal.exists():
+        return
+    seal.parent.mkdir(parents=True, exist_ok=True)
+    tmp = seal.with_name(f".{seal.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tmp), flags, 0o600)
+    try:
+        try:
+            os.write(fd, b"v2\n")
+            if os.name != "nt":
+                os.fchmod(fd, 0o600)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            os.link(tmp, seal)
+        except FileExistsError:
+            pass
+        except OSError:
+            if not seal.exists():
+                os.replace(tmp, seal)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+
+
+def _derive_byok_master_key(raw: str, *, legacy_sha256: bool = False) -> bytes:
+    cleaned = str(raw or "").strip()
+    if not cleaned:
+        raise CloudAdvisorError("invalid_byok_master_key", "BYOK 主密钥为空", 500)
+    if re.fullmatch(r"[0-9a-fA-F]{64}", cleaned):
+        return bytes.fromhex(cleaned)
+    try:
+        decoded = base64.b64decode(cleaned.encode("ascii"), validate=True)
+        if len(decoded) == 32:
+            return decoded
+    except Exception:
+        pass
+    if legacy_sha256:
+        return hashlib.sha256(cleaned.encode("utf-8")).digest()
+    return hashlib.pbkdf2_hmac(
+        "sha256",
+        cleaned.encode("utf-8"),
+        _BYOK_KDF_SALT,
+        _BYOK_KDF_ITERATIONS,
+        dklen=32,
+    )
+
+
+def _read_byok_key_file_secure(path: Path, *, allow_text_kdf: bool = False) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        raise CloudAdvisorError(
+            "unsafe_byok_master_key", "BYOK 主密钥文件不可安全打开", 500
+        ) from exc
+    fd_owned = True
+    try:
+        st = os.fstat(fd)
+        max_sz = 4096 if allow_text_kdf else 32
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > max_sz:
+            raise CloudAdvisorError("unsafe_byok_master_key", "BYOK 主密钥文件格式异常", 500)
+        if not allow_text_kdf and st.st_size != 32:
+            raise CloudAdvisorError("unsafe_byok_master_key", "BYOK 主密钥文件格式异常", 500)
+        if os.name != "nt" and (st.st_uid != os.getuid() or (st.st_mode & 0o077) != 0):
+            raise CloudAdvisorError(
+                "unsafe_byok_perm", "BYOK 主密钥文件权限不安全（要求 0o600）", 500
+            )
+        rfh = os.fdopen(fd, "rb")
+        fd_owned = False
+        with rfh:
+            raw_bytes = rfh.read(max_sz + 1)
+    except BaseException:
+        if fd_owned:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        raise
+    if not allow_text_kdf:
+        if len(raw_bytes) != 32:
+            raise CloudAdvisorError("unsafe_byok_master_key", "BYOK 主密钥长度异常", 500)
+        return raw_bytes
+    if len(raw_bytes) == 32:
+        try:
+            as_txt = raw_bytes.decode("ascii").strip()
+            if not as_txt or not as_txt.isprintable():
+                return raw_bytes
+        except UnicodeDecodeError:
+            return raw_bytes
+    return _derive_byok_master_key(raw_bytes.decode("utf-8", errors="strict"))
+
+
+def _load_byok_master_key(
+    config_dir: Path | None = None,
+    *,
+    create: bool = True,
+    legacy_sha256: bool = False,
+) -> bytes:
+    """加载或原子生成 0o600 BYOK 主密钥；支持 SMB_BYOK_MASTER_KEY(_FILE) 外置覆盖，绝不落日志。"""
+    env_key = os.environ.get(_BYOK_MASTER_KEY_ENV)
+    if env_key is not None and env_key.strip():
+        return _derive_byok_master_key(env_key, legacy_sha256=legacy_sha256)
+    env_file = os.environ.get(_BYOK_MASTER_KEY_FILE_ENV)
+    if env_file is not None and env_file.strip():
+        ext_path = Path(env_file.strip()).expanduser()
+        if ext_path.is_symlink() or not ext_path.exists():
+            raise CloudAdvisorError(
+                "unsafe_byok_master_key", "外置 BYOK 主密钥文件不存在或为符号链接", 500
+            )
+        return _read_byok_key_file_secure(ext_path, allow_text_kdf=True)
+    path = _byok_master_key_path(config_dir)
+    if path.is_symlink():
+        raise CloudAdvisorError("unsafe_byok_master_key", "BYOK 主密钥文件不得为符号链接", 500)
+    if not path.exists():
+        if not create:
+            raise CloudAdvisorError(
+                "byok_master_key_missing", "BYOK 主密钥缺失，无法解密已加密密钥文件", 500
+            )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            with contextlib.suppress(OSError):
+                os.chmod(path.parent, 0o700)
+        key = secrets.token_bytes(32)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(tmp), flags, 0o600)
+        try:
+            try:
+                os.write(fd, key)
+                if os.name != "nt":
+                    os.fchmod(fd, 0o600)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            try:
+                os.link(tmp, path)
+                return key
+            except FileExistsError:
+                pass
+            except OSError:
+                if not path.exists() and not path.is_symlink():
+                    os.replace(tmp, path)
+                    return key
+        finally:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+    return _read_byok_key_file_secure(path, allow_text_kdf=False)
+
+
+def _byok_aad(tenant_id: str) -> bytes:
+    return f"byok-v2:{tenant_id}".encode("utf-8")
+
+
 def write_tenant_byok_secret(
     tenant_id: str,
     *,
     api_key: str,
     config_dir: Path | None = None,
 ) -> str:
-    """按租户物理隔离原子落盘 BYOK API Key（0o600 原子写），返回末4位指纹。"""
+    """按租户物理隔离原子落盘 BYOK API Key（AES-256-GCM 密文信封，0o600），返回末4位指纹。"""
     path = _byok_secret_path(tenant_id, config_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     if os.name != "nt":
@@ -1513,12 +1836,26 @@ def write_tenant_byok_secret(
             os.chmod(path.parent, 0o700)
     if path.is_symlink():
         raise CloudAdvisorError("unsafe_byok_file", "BYOK 密钥文件不得为符号链接", 500)
+    tid = _validate_tenant_id(tenant_id)
     cleaned_key = str(api_key or "").strip()
-    payload = json.dumps(
-        {"tenant_id": _validate_tenant_id(tenant_id), "api_key": cleaned_key},
+    master_key = _load_byok_master_key(config_dir, create=True)
+    plaintext = json.dumps(
+        {"tenant_id": tid, "api_key": cleaned_key},
         ensure_ascii=False,
         separators=(",", ":"),
     ).encode("utf-8")
+    if len(plaintext) > _BYOK_SECRET_MAX_BYTES:
+        raise CloudAdvisorError("byok_secret_too_large", "BYOK 密钥配置体积超限", 400)
+    nonce = os.urandom(12)
+    ciphertext = AESGCM(master_key).encrypt(nonce, plaintext, _byok_aad(tid))
+    envelope = {
+        "version": 2,
+        "alg": "AES-256-GCM",
+        "tenant_id": tid,
+        "nonce_b64": base64.b64encode(nonce).decode("ascii"),
+        "ct_b64": base64.b64encode(ciphertext).decode("ascii"),
+    }
+    payload = json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if len(payload) > _BYOK_SECRET_MAX_BYTES:
         raise CloudAdvisorError("byok_secret_too_large", "BYOK 密钥配置体积超限", 400)
 
@@ -1537,11 +1874,12 @@ def write_tenant_byok_secret(
         with contextlib.suppress(OSError):
             tmp.unlink()
         raise
+    _mark_tenant_byok_v2_sealed(tid, config_dir)
     return secret_fingerprint(cleaned_key) if cleaned_key else ""
 
 
 def read_tenant_byok_secret(tenant_id: str, config_dir: Path | None = None) -> str:
-    """使用 O_NOFOLLOW + fstat 消除 TOCTOU 后读取租户 BYOK API Key（缺失返回空串）。"""
+    """使用 O_NOFOLLOW + fstat 读取并认证解密租户 BYOK API Key（缺失返回空串）。"""
     path = _byok_secret_path(tenant_id, config_dir)
     if not path.exists() and not path.is_symlink():
         return ""
@@ -1573,15 +1911,90 @@ def read_tenant_byok_secret(tenant_id: str, config_dir: Path | None = None) -> s
         raise
     if len(raw) > _BYOK_SECRET_MAX_BYTES:
         raise CloudAdvisorError("unsafe_byok_file", "BYOK 密钥文件体积超限", 500)
+    tid = _validate_tenant_id(tenant_id)
     try:
         data = json.loads(raw.decode("utf-8"))
     except Exception as exc:
         raise CloudAdvisorError("corrupt_byok_file", "BYOK 密钥文件损坏", 500) from exc
-    if not isinstance(data, dict) or str(data.get("tenant_id") or "") != _validate_tenant_id(
-        tenant_id
-    ):
+    if not isinstance(data, dict) or str(data.get("tenant_id") or "") != tid:
         raise CloudAdvisorError("tenant_byok_mismatch", "BYOK 密钥租户归属校验失败", 500)
-    return str(data.get("api_key") or "").strip()
+
+    version = data.get("version", 1)
+    if version == 2:
+        if str(data.get("alg") or "") != "AES-256-GCM":
+            raise CloudAdvisorError("corrupt_byok_file", "BYOK 密钥信封算法非法", 500)
+        try:
+            nonce = base64.b64decode(
+                str(data.get("nonce_b64") or "").encode("ascii"), validate=True
+            )
+            ciphertext = base64.b64decode(
+                str(data.get("ct_b64") or "").encode("ascii"), validate=True
+            )
+        except Exception as exc:
+            raise CloudAdvisorError("corrupt_byok_file", "BYOK 密文信封编码损坏", 500) from exc
+        if len(nonce) != 12 or not ciphertext:
+            raise CloudAdvisorError("corrupt_byok_file", "BYOK 密文信封结构异常", 500)
+        master_key = _load_byok_master_key(config_dir, create=False)
+        decrypted_via_legacy_kdf = False
+        try:
+            plaintext = AESGCM(master_key).decrypt(nonce, ciphertext, _byok_aad(tid))
+        except Exception as exc:
+            env_k = os.environ.get(_BYOK_MASTER_KEY_ENV)
+            if env_k is not None and env_k.strip():
+                legacy_key = _load_byok_master_key(config_dir, create=False, legacy_sha256=True)
+                if legacy_key != master_key:
+                    try:
+                        plaintext = AESGCM(legacy_key).decrypt(
+                            nonce, ciphertext, _byok_aad(tid)
+                        )
+                        decrypted_via_legacy_kdf = True
+                    except Exception:
+                        raise CloudAdvisorError(
+                            "byok_integrity_failed",
+                            "BYOK 密钥文件认证标签校验失败（疑似篡改）",
+                            500,
+                        ) from None
+                else:
+                    raise CloudAdvisorError(
+                        "byok_integrity_failed",
+                        "BYOK 密钥文件认证标签校验失败（疑似篡改）",
+                        500,
+                    ) from exc
+            else:
+                raise CloudAdvisorError(
+                    "byok_integrity_failed", "BYOK 密钥文件认证标签校验失败（疑似篡改）", 500
+                ) from exc
+        try:
+            inner = json.loads(plaintext.decode("utf-8"))
+        except Exception as exc:
+            raise CloudAdvisorError("corrupt_byok_file", "BYOK 密文明文损坏", 500) from exc
+        if (
+            not isinstance(inner, dict)
+            or str(inner.get("tenant_id") or "") != tid
+            or not isinstance(inner.get("api_key"), str)
+        ):
+            raise CloudAdvisorError("tenant_byok_mismatch", "BYOK 密钥内层租户校验失败", 500)
+        res_key = str(inner.get("api_key") or "").strip()
+        if decrypted_via_legacy_kdf:
+            write_tenant_byok_secret(tenant_id, api_key=res_key, config_dir=config_dir)
+        else:
+            _mark_tenant_byok_v2_sealed(tid, config_dir)
+        return res_key
+
+    if version in (None, 1) and isinstance(data.get("api_key"), str):
+        # 已启用 v2 加密密封的租户严禁回退/注入 v1 明文文件；仅首次升级允许一次性迁移
+        seal = _byok_v2_seal_path(tid, config_dir)
+        if seal.is_symlink() or seal.exists():
+            raise CloudAdvisorError(
+                "byok_plaintext_downgrade_blocked",
+                "该租户已启用加密存储，拒绝回退加载 v1 明文密钥文件",
+                500,
+            )
+        legacy_v1_api_key = str(data.get("api_key") or "").strip()
+        write_tenant_byok_secret(tenant_id, api_key=legacy_v1_api_key, config_dir=config_dir)
+        return legacy_v1_api_key
+
+    raise CloudAdvisorError("corrupt_byok_file", "BYOK 密钥文件版本不受支持", 500)
 
 
 def delete_tenant_byok_secret(tenant_id: str, config_dir: Path | None = None) -> None:
@@ -1651,6 +2064,8 @@ def load_advisor_channel_promo(
     manifest_url: str | None = None,
     http_client: httpx.Client | None = None,
     extra_pubkeys: dict[str, str] | None = None,
+    tenant_id: str | None = None,
+    config_dir: Path | None = None,
 ) -> dict[str, Any]:
     """安全拉取并验签云端获客渠道清单；任何失败绝不抛异常影响主程序或 updater/。"""
     fallback = {
@@ -1669,7 +2084,7 @@ def load_advisor_channel_promo(
         if manifest_url is not None
         else os.environ.get("SMB_ADVISOR_MANIFEST_URL", DEFAULT_ADVISOR_MANIFEST_URL)
     ).strip()
-    if not url or ai_advisor._zero_egress_active():
+    if not url or _is_egress_locked(tenant_id, config_dir)[0]:
         return fallback
     try:
         parsed = urlsplit(url)
@@ -2426,8 +2841,9 @@ def evaluate_cloud_advisor_eligibility(
     intent: str,
     tariff_standard: int | None = None,
     tariff_expert: int | None = None,
+    config_dir: Path | None = None,
 ) -> tuple[bool, str, str]:
-    """6 条件云端门禁 + _LOCAL_ONLY_INTENTS 预检。返回 (allowed, reason_code, user_message)。"""
+    """6 条件云端门禁 + 租户 V2 零出网锁 + _LOCAL_ONLY_INTENTS 预检。"""
     if viewer.is_demo:
         return False, "demo_forbidden", "演示模式下严禁调用云端专家智囊团，仅执行本机演示推理"
     if viewer.read_only_token or viewer.auth_method != "session":
@@ -2442,8 +2858,16 @@ def evaluate_cloud_advisor_eligibility(
             "lens_switched_forbidden",
             "切换角色视角体验时已自动关闭云端外发，仅显示本机台账结果",
         )
-    if ai_advisor._zero_egress_active():
-        return False, "zero_egress", "当前处于严格本地断网模式，仅使用本机确定性台账分析"
+    zero_locked, _zero_reason = _is_egress_locked(viewer.tenant_id, config_dir)
+    cfg_tid = str(getattr(cfg, "tenant_id", "") or "")
+    if not zero_locked and cfg_tid and cfg_tid != viewer.tenant_id:
+        zero_locked, _zero_reason = _is_egress_locked(cfg_tid, config_dir)
+    if zero_locked:
+        return (
+            False,
+            "zero_egress",
+            "当前处于严格本地断网/纯本地零外传锁定模式，仅使用本机确定性台账分析",
+        )
     if not cfg.cloud_enabled or not cfg.instance_id or not cfg.cloud_base_url:
         return False, "not_activated", "尚未激活专家智囊团 AI 参谋"
     if authenticated_role not in cfg.allowed_roles or viewer.role not in cfg.allowed_roles:
@@ -2835,6 +3259,13 @@ def activate_cloud_advisor(
     norm_code = re.sub(r"[\s-]+", "", str(activation_code or "").strip()).upper()
     if len(norm_code) < 16 or not re.fullmatch(r"[A-Z0-9]{16,64}", norm_code):
         raise CloudAdvisorError("invalid_activation_code", "激活码格式不正确，请核对后重试", 400)
+    locked, reason = _is_egress_locked(tenant_id, config_dir)
+    if locked:
+        raise CloudAdvisorError(
+            "zero_egress_blocked",
+            reason or "当前处于严格本地零外传锁定模式，禁止云端激活",
+            403,
+        )
 
     priv, pub_b64, fp = ensure_local_ed25519_keypair(_ed25519_key_path(tenant_id, config_dir))
     c_hash = hashlib.sha256(norm_code.encode("utf-8")).hexdigest()
@@ -2847,6 +3278,8 @@ def activate_cloud_advisor(
         timeout=12.0,
         allowed_hosts=get_allowed_cloud_hosts(),
         http_client=http_client,
+        tenant_id=tenant_id,
+        config_dir=config_dir,
     )
     try:
         resp = client.post(
@@ -2935,7 +3368,7 @@ def fetch_cloud_wallet(
 ) -> dict[str, Any] | None:
     if not (cfg.cloud_enabled and cfg.cloud_base_url and cfg.instance_id):
         return None
-    if ai_advisor._zero_egress_active() and http_client is None:
+    if _is_egress_locked(cfg.tenant_id, config_dir)[0]:
         return None
     path = "/v1/ext/zhuoke/wallet"
     hdrs = _signed_headers(
@@ -2952,6 +3385,8 @@ def fetch_cloud_wallet(
             timeout=float(timeout),
             allowed_hosts=get_allowed_cloud_hosts(),
             http_client=http_client,
+            tenant_id=cfg.tenant_id,
+            config_dir=config_dir,
         )
         try:
             r = client.get(f"{norm_base}{path}", headers=hdrs)
@@ -2978,6 +3413,13 @@ def redeem_cloud_topup(
 ) -> dict[str, Any]:
     if not (cfg.cloud_enabled and cfg.cloud_base_url and cfg.instance_id):
         raise CloudAdvisorError("not_activated", "请先激活专家智囊团后再充值", 400)
+    locked, reason = _is_egress_locked(cfg.tenant_id, config_dir)
+    if locked:
+        raise CloudAdvisorError(
+            "zero_egress_blocked",
+            reason or "当前处于严格本地零外传锁定模式，禁止云端充值",
+            403,
+        )
     raw = json.dumps({"topup_code": str(topup_code or "").strip()}, ensure_ascii=False).encode(
         "utf-8"
     )
@@ -2995,6 +3437,8 @@ def redeem_cloud_topup(
         timeout=10.0,
         allowed_hosts=get_allowed_cloud_hosts(),
         http_client=http_client,
+        tenant_id=cfg.tenant_id,
+        config_dir=config_dir,
     )
     try:
         r = client.post(
@@ -3045,6 +3489,16 @@ def submit_cloud_advisor_job(
     followup_focus: str = "",
 ) -> dict[str, Any]:
     """构造封闭信号包（v1/v2）→ 提交云端异步任务 → 落用户绑定 job_token 与 0600 X25519 解密私钥。"""
+    locked, reason = _is_egress_locked(viewer.tenant_id, config_dir)
+    cfg_tid = str(getattr(cfg, "tenant_id", "") or "")
+    if not locked and cfg_tid and cfg_tid != viewer.tenant_id:
+        locked, reason = _is_egress_locked(cfg_tid, config_dir)
+    if locked:
+        raise CloudAdvisorError(
+            "zero_egress_blocked",
+            reason or "当前处于严格本地零外传锁定模式，禁止提交云端任务",
+            403,
+        )
     opaque_uid = _opaque_owner_user_id(viewer.tenant_id, viewer.user_id)
     packet, x_priv, local_fact_map, local_entity_map = build_cloud_signal_bundle(
         local_draft=local_draft,
@@ -3073,6 +3527,8 @@ def submit_cloud_advisor_job(
         timeout=12.0,
         allowed_hosts=get_allowed_cloud_hosts(),
         http_client=http_client,
+        tenant_id=cfg.tenant_id,
+        config_dir=config_dir,
     )
     try:
         r = client.post(
@@ -3240,6 +3696,8 @@ def ack_cloud_advisor_job(
     """第 ③ 步：本地解密复检并完成明文持久化后向云端发 ACK，触发云端立即物理删除密文。"""
     if not (cfg.cloud_enabled and cfg.cloud_base_url and cfg.instance_id and cloud_job_id):
         return False
+    if _is_egress_locked(cfg.tenant_id, config_dir)[0]:
+        return False
     path = f"/v1/ext/zhuoke/advisor-chat/jobs/{cloud_job_id}/ack"
     raw = b"{}"
     hdrs = _signed_headers(
@@ -3256,6 +3714,8 @@ def ack_cloud_advisor_job(
             timeout=6.0,
             allowed_hosts=get_allowed_cloud_hosts(),
             http_client=http_client,
+            tenant_id=cfg.tenant_id,
+            config_dir=config_dir,
         )
         try:
             r = client.post(
@@ -3423,25 +3883,46 @@ def _decrypt_and_assemble_reply(
 
     conflict_rules = any(it.conflict_flag for it in ctx.local_draft.judgment_context)
     fact_refs = re.compile(r"\{\{(F\d+)\}\}")
-    directions = {
-        "up": re.compile("上涨|上升|增长|回升|走高|攀升|飙升|抬升|增加|翻倍|暴涨"),
-        "down": re.compile("下降|下跌|下滑|回落|走低|减少|降幅|暴跌|萎缩"),
-        "flat": re.compile("持平|不变|无变化|没有变化|平稳"),
-    }
+    directions = _DIRECTION_PATTERNS
+    prescriptive_cue = re.compile(
+        r"(?:建议|需要|应当|应该|优先|尽快|计划|安排|落实|推进|加强|督促|控制|优化|通过|预计|力争|争取|旨在)"
+    )
+    operational_obj = re.compile(
+        r"(?:拜访|铺货|陈列|跟进|回款|催收|沟通|巡店|网点|补货|备货|库存|周转|动销|"
+        r"账期|赊销|压货|控货|停供|促销|试销|投放|活动|品项|SKU|门店|退货|损耗|效期|临期|频次|覆盖)"
+    )
+    observed_metric_cue = re.compile(
+        r"(?:本期|当期|上期|环比|同比|已上涨|已下降|出现上涨|出现下降|大幅上涨|大幅提升|"
+        r"走强|好转|回暖|走弱|暴跌|跳水|飙升|暴涨)"
+    )
 
-    def _facts_match(text: str, slot: str = "") -> bool:
-        # 论断只能引用自身。标题和根因中的变化也须绑定已声明的、方向一致的事实。
+    def _is_prescriptive_action_clause(clause: str, *, is_action_field: bool = False) -> bool:
+        if fact_refs.search(clause) or observed_metric_cue.search(clause):
+            return False
+        if is_action_field and operational_obj.search(clause):
+            return True
+        return bool(prescriptive_cue.search(clause) and operational_obj.search(clause))
+
+    def _facts_match(text: str, slot: str = "", *, is_action_field: bool = False) -> bool:
+        # 论断只能引用自身；标题/根因/行动分句校验，行动建议执行动词（如“建议增加拜访”）不误杀。
         prose = "".join(unicodedata.normalize("NFKC", _strip_invisible_cf(text)).split())
-        refs = set(fact_refs.findall(prose))
-        if slot and refs != {slot}:
+        all_refs = set(fact_refs.findall(prose))
+        if slot and all_refs != {slot}:
             return False
-        if not slot and not refs.issubset(claim_slots):
+        if not slot and not all_refs.issubset(claim_slots):
             return False
-        for direction, pattern in directions.items():
-            if pattern.search(prose) and (
-                not refs or any(fact_dir_map[ref] != direction for ref in refs)
+        clauses = [c for c in re.split(r"[。；，,;！!\n]+", prose) if c]
+        for clause in clauses:
+            if not slot and _is_prescriptive_action_clause(
+                clause, is_action_field=is_action_field
             ):
-                return False
+                continue
+            c_refs = set(fact_refs.findall(clause)) or (all_refs if slot else set())
+            for direction, pattern in directions.items():
+                if pattern.search(clause) and (
+                    not c_refs or any(fact_dir_map[ref] != direction for ref in c_refs)
+                ):
+                    return False
         return True
 
     claim_slots: set[str] = set()
@@ -3509,6 +3990,26 @@ def _decrypt_and_assemble_reply(
             prose_parts.append(fu_lbl or "")
         if not _facts_match(raw_hl or "") or any(
             not _facts_match(root) for root in raw_roots or []
+        ):
+            return False
+        for act in raw_actions or []:
+            if not isinstance(act, dict):
+                return False
+            if not _facts_match(
+                str(act.get("action") or ""), is_action_field=True
+            ) or not _facts_match(
+                str(act.get("expected_effect") or ""), is_action_field=True
+            ):
+                return False
+        if any(not _facts_match(str(warn or "")) for warn in raw_warns or []):
+            return False
+        if _local_draft_has_active_risk(ctx.local_draft) and any(
+            isinstance(part, str)
+            and part
+            and ai_advisor._FALSE_ALL_CLEAR_RE.search(
+                unicodedata.normalize("NFKC", _strip_invisible_cf(part))
+            )
+            for part in prose_parts
         ):
             return False
         # 建议可描述期望目标，引用的事实仍必须来自诊断论断。
@@ -3701,6 +4202,9 @@ def _decrypt_and_assemble_reply(
             assembled,
             viewer_role=ctx.viewer_role,
             effective_role=ctx.viewer_role,
+            authoritative_company_rules=getattr(
+                ctx.local_draft, "_authoritative_company_rules", None
+            ),
         )
     except Exception:
         logger.warning("云端组装响应未通过岗位/输出复检，自动回退本地确定性草稿")
@@ -3756,6 +4260,16 @@ def poll_cloud_advisor_job(
     tok = str(job_token or "").strip()
     if len(tok) < 16 or len(tok) > 128:
         raise CloudAdvisorError("job_not_found", "任务不存在", 404)
+    locked, reason = _is_egress_locked(viewer.tenant_id, config_dir)
+    cfg_tid = str(getattr(cfg, "tenant_id", "") or "")
+    if not locked and cfg_tid and cfg_tid != viewer.tenant_id:
+        locked, reason = _is_egress_locked(cfg_tid, config_dir)
+    if locked:
+        raise CloudAdvisorError(
+            "zero_egress_blocked",
+            reason or "当前处于严格本地零外传锁定模式，禁止轮询云端任务",
+            403,
+        )
     tok_hash = hashlib.sha256(tok.encode("utf-8")).hexdigest()
 
     row = (
@@ -3829,6 +4343,8 @@ def poll_cloud_advisor_job(
         timeout=10.0,
         allowed_hosts=get_allowed_cloud_hosts(),
         http_client=http_client,
+        tenant_id=cfg.tenant_id,
+        config_dir=config_dir,
     )
     try:
         r = client.get(f"{norm_base}{path}", headers=hdrs)
@@ -4165,6 +4681,8 @@ def save_byok_config(
             allow_local_ollama=allow_local_ollama,
             allow_loopback_under_zero_egress=allow_loopback_under_zero_egress,
             resolver=resolver,
+            tenant_id=tenant_id,
+            config_dir=config_dir,
         )
         if allow_freeform_ollama and not is_ollama:
             raise CloudAdvisorError(
@@ -4241,6 +4759,17 @@ def test_byok_connection(
     resolver: Any | None = None,
 ) -> dict[str, Any]:
     """BYOK 连通性探测：严格 SSRF + Ollama /api/tags 指纹 + 仅返通用 ok/fail。"""
+    lock_status = _egress_lock_status(tenant_id, config_dir)
+    if lock_status.locked and not _is_ollama_loopback_exempt(
+        base_url,
+        allow_local_ollama=allow_local_ollama,
+        allow_loopback_under_zero_egress=allow_loopback_under_zero_egress,
+        status=lock_status,
+    ):
+        return {
+            "ok": False,
+            "message": lock_status.reason or "当前处于严格本地零外传锁定模式，禁止测试外部模型",
+        }
     try:
         client, norm_base, is_ollama, owned = _make_pinned_client(
             base_url,
@@ -4249,6 +4778,8 @@ def test_byok_connection(
             allow_loopback_under_zero_egress=allow_loopback_under_zero_egress,
             http_client=http_client,
             resolver=resolver,
+            tenant_id=tenant_id,
+            config_dir=config_dir,
         )
     except CloudAdvisorError as exc:
         return {"ok": False, "message": exc.message}
@@ -4318,6 +4849,26 @@ def run_byok_advisor_reply(
             }
         )
 
+    lock_status = _egress_lock_status(viewer.tenant_id, config_dir)
+    cfg_tid = str(getattr(cfg, "tenant_id", "") or "")
+    if cfg_tid and cfg_tid != viewer.tenant_id:
+        cfg_status = _egress_lock_status(cfg_tid, config_dir)
+        lock_status = EgressLockStatus(
+            locked=lock_status.locked or cfg_status.locked,
+            reason=lock_status.reason or cfg_status.reason,
+            global_env_locked=lock_status.global_env_locked or cfg_status.global_env_locked,
+            tenant_v2_locked=lock_status.tenant_v2_locked or cfg_status.tenant_v2_locked,
+        )
+    if lock_status.locked and not _is_ollama_loopback_exempt(
+        cfg.byok_base_url,
+        allow_local_ollama=cfg.byok_allow_local_ollama,
+        allow_loopback_under_zero_egress=cfg.byok_allow_loopback_under_zero_egress,
+        status=lock_status,
+    ):
+        return _fallback_byok(
+            lock_status.reason or "当前处于严格本地零外传锁定模式，禁止调用自配大模型"
+        )
+
     if (
         viewer.is_demo
         or viewer.read_only_token
@@ -4353,6 +4904,8 @@ def run_byok_advisor_reply(
             allow_loopback_under_zero_egress=cfg.byok_allow_loopback_under_zero_egress,
             http_client=http_client,
             resolver=resolver,
+            tenant_id=viewer.tenant_id,
+            config_dir=config_dir,
         )
     except CloudAdvisorError as exc:
         logger.warning("BYOK 客户端初始化或密钥读取失败，安全回退本地草稿: %s", exc.code)
@@ -4453,6 +5006,53 @@ def run_byok_advisor_reply(
         allowed_ph = set(local_fact_map.keys()) | set(local_entity_map.keys())
         if not _validate_cloud_or_byok_prose([hl, *bls], allowed_ph, allow_digits=False):
             return _fallback_byok("模型输出含未授权数字、内部代号或格式异常")
+        if _local_draft_has_active_risk(local_draft) and any(
+            ai_advisor._FALSE_ALL_CLEAR_RE.search(
+                unicodedata.normalize("NFKC", _strip_invisible_cf(str(t or "")))
+            )
+            for t in [hl, *bls]
+        ):
+            return _fallback_byok("模型输出虚假一切正常/无风险，与本机风险事实矛盾")
+        byok_fact_dir_map = {
+            f["slot"]: f["direction"] for f in packet.get("signal_facts") or []
+        }
+        byok_fact_refs = re.compile(r"\{\{(F\d+)\}\}")
+        byok_directions = _DIRECTION_PATTERNS
+        byok_prescriptive = re.compile(
+            r"(?:建议|需要|应当|应该|优先|尽快|计划|安排|落实|推进|加强|督促|控制|优化|通过|预计|力争|争取|旨在)"
+        )
+        byok_op_obj = re.compile(
+            r"(?:拜访|铺货|陈列|跟进|回款|催收|沟通|巡店|网点|补货|备货|库存|周转|动销|"
+            r"账期|赊销|压货|控货|停供|促销|试销|投放|活动|品项|SKU|门店|退货|损耗|效期|临期|频次|覆盖)"
+        )
+        byok_obs_cue = re.compile(
+            r"(?:本期|当期|上期|环比|同比|已上涨|已下降|出现上涨|出现下降|大幅上涨|大幅提升|"
+            r"走强|好转|回暖|走弱|暴跌|跳水|飙升|暴涨)"
+        )
+
+        def _byok_facts_match(fact_text: str) -> bool:
+            prose = "".join(
+                unicodedata.normalize("NFKC", _strip_invisible_cf(str(fact_text or ""))).split()
+            )
+            clauses = [c for c in re.split(r"[。；，,;！!\n]+", prose) if c]
+            for clause in clauses:
+                refs = set(byok_fact_refs.findall(clause))
+                if (
+                    not refs
+                    and not byok_obs_cue.search(clause)
+                    and byok_prescriptive.search(clause)
+                    and byok_op_obj.search(clause)
+                ):
+                    continue
+                for direction, pattern in byok_directions.items():
+                    if pattern.search(clause):
+                        bound = [byok_fact_dir_map[r] for r in refs if r in byok_fact_dir_map]
+                        if not bound or any(d != direction for d in bound):
+                            return False
+            return True
+
+        if not _byok_facts_match(hl) or any(not _byok_facts_match(b) for b in bls):
+            return _fallback_byok("模型输出涨跌方向与本机事实不一致")
 
         def _sub(t: str) -> str:
             norm_t = unicodedata.normalize("NFKC", _strip_invisible_cf(str(t or "")))
@@ -4494,6 +5094,9 @@ def run_byok_advisor_reply(
             out,
             viewer_role=viewer.role,
             effective_role=viewer.role,
+            authoritative_company_rules=getattr(
+                local_draft, "_authoritative_company_rules", None
+            ),
         )
         return out
     except Exception:

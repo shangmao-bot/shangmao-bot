@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import copy
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 import yaml
@@ -202,10 +203,20 @@ class TestActionLoopAndThreeLevelVerification:
                 {"t": t},
             ).scalar()
             assert sku09 is not None
-            # 基期（10-24..11-06）1 单，观测期（11-07..11-20）2 单（绑定 SKU-09）
-            _seed_order(admin_s, t, batch, c1, "SO-BASE-1", "2026-10-30", product_id=int(sku09))
-            _seed_order(admin_s, t, batch, c1, "SO-OBS-1", "2026-11-10", product_id=int(sku09))
-            _seed_order(admin_s, t, batch, c1, "SO-OBS-2", "2026-11-18", product_id=int(sku09))
+            # 基期（today-27..today-14）1 单，观测期（today-13..today）2 单（绑定 SKU-09）
+            today_sh = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+            _seed_order(
+                admin_s, t, batch, c1, "SO-BASE-1",
+                (today_sh - timedelta(days=20)).isoformat(), product_id=int(sku09),
+            )
+            _seed_order(
+                admin_s, t, batch, c1, "SO-OBS-1",
+                (today_sh - timedelta(days=8)).isoformat(), product_id=int(sku09),
+            )
+            _seed_order(
+                admin_s, t, batch, c1, "SO-OBS-2",
+                (today_sh - timedelta(days=2)).isoformat(), product_id=int(sku09),
+            )
             admin_s.commit()
 
         with as_role(t, "fin-1", "finance") as s:
@@ -331,10 +342,17 @@ class TestActionLoopAndThreeLevelVerification:
                 card_id="SC-03",
                 selected_option="opt_store_display_check",
                 owner_user_id="ops-1",
-                due_date=date(2026, 11, 25),
-                as_of_date=AS_OF,
+                due_date=today_sh + timedelta(days=5),
+                as_of_date=today_sh,
                 unlocked_capability_bits={"net_sales_ready", "inventory_ready"},
             )
+            s.commit()
+        # 模拟该 B 级行动在 14 天观察窗起点创建，以便核验完整 14 天行动后窗口
+        seed.backdate_action(
+            act_b.action_id,
+            f"{(today_sh - timedelta(days=13)).isoformat()}T00:00:00+08:00",
+        )
+        with as_role(t, "fin-1", "finance") as s:
             # 伪造数字 -> 拒绝
             with pytest.raises(ValueError, match="与真实库重算值"):
                 verify_and_close_action(
@@ -342,7 +360,7 @@ class TestActionLoopAndThreeLevelVerification:
                     t,
                     action_id=act_b.action_id,
                     closed_by="fin-1",
-                    as_of_date=AS_OF,
+                    as_of_date=today_sh,
                     evidence={
                         "metric_key": "order_count",
                         "observation_window_days": 14,
@@ -356,7 +374,7 @@ class TestActionLoopAndThreeLevelVerification:
                 t,
                 action_id=act_b.action_id,
                 closed_by="fin-1",
-                as_of_date=AS_OF,
+                as_of_date=today_sh,
                 evidence={"metric_key": "order_count", "observation_window_days": 14},
             )
             assert closed_b.action.verification_evidence["baseline_value"] == 1.0
@@ -829,13 +847,26 @@ class TestFableCodexWO02SecurityHardening:
                 text(
                     "INSERT INTO act_action_records"
                     " (tenant_id, signal_id, card_id, selected_option, owner_role,"
-                    "  owner_user_id, billing_customer_id, status, verification_level, due_date)"
+                    "  owner_user_id, billing_customer_id, status, verification_level,"
+                    "  due_date, created_at)"
                     " VALUES (:t, :sid, 'SC-05', 'opt_rep_visit', 'sales',"
-                    "  'rep-a', :ca, 'open', 'B_indirect_observation', '2026-11-28')"
+                    "  'rep-a', :ca, 'open', 'B_indirect_observation', '2026-11-28',"
+                    "  '2026-11-07T00:00:00+08:00')"
                     " RETURNING action_id"
                 ),
                 {"t": t, "sid": sig_s5, "ca": c_a},
             ).scalar()
+            admin_s.execute(
+                text(
+                    "INSERT INTO sync_batch_coverage"
+                    " (tenant_id, batch_id, domain, business_date, status)"
+                    " SELECT :t, :b, 'sales_lines', d::date, 'complete'"
+                    " FROM generate_series("
+                    "   DATE '2026-10-20', DATE '2026-11-25', INTERVAL '1 day'"
+                    " ) AS d"
+                ),
+                {"t": t, "b": batch},
+            )
             admin_s.commit()
 
         # 1) Fable P0-1：smb_sales 即使 SET LOCAL app.role='finance' 也无权执行关闭函数（ACL 硬拒）
@@ -978,34 +1009,62 @@ class TestFableCodexWO02SecurityHardening:
                 ),
                 {"t": t},
             ).scalar()
-            # 观测期（11-07..11-20）：正常单 2000 + 被同窗红冲单 2000 + 退货 500 -> 净额 = 1500
-            _seed_order(admin_s, t, batch, c1, "SO-OK", "2026-11-10", product_id=int(p1))
+            # 观测期（today-13..today）：正常单 2000 + 被同窗红冲单 2000 + 退货 500 -> 净额 = 1500
+            today_sh = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+            d_ok = (today_sh - timedelta(days=10)).isoformat()
+            d_rev_orig = (today_sh - timedelta(days=9)).isoformat()
+            d_rev_cxl = (today_sh - timedelta(days=8)).isoformat()
+            d_ret = (today_sh - timedelta(days=5)).isoformat()
+            _seed_order(admin_s, t, batch, c1, "SO-OK", d_ok, product_id=int(p1))
             rev_orig = _seed_order(
-                admin_s, t, batch, c1, "SO-REV-ORIG", "2026-11-11", product_id=int(p1)
+                admin_s, t, batch, c1, "SO-REV-ORIG", d_rev_orig, product_id=int(p1)
             )
             admin_s.execute(
                 text(
                     "INSERT INTO std_sales_orders"
                     " (tenant_id, doc_no, business_date, posted_at, billing_customer_id,"
                     "  delivery_store_id, is_reversal, original_doc_id, batch_id)"
-                    " VALUES (:t, 'SO-REV-CXL', '2026-11-12', '2026-11-12T10:00:00Z',"
+                    " VALUES (:t, 'SO-REV-CXL', :d, :ts,"
                     "  :cid, :cid, TRUE, :orig, :b)"
                 ),
-                {"t": t, "cid": c1, "orig": rev_orig, "b": batch},
+                {
+                    "t": t,
+                    "d": d_rev_cxl,
+                    "ts": f"{d_rev_cxl}T10:00:00Z",
+                    "cid": c1,
+                    "orig": rev_orig,
+                    "b": batch,
+                },
             )
             admin_s.execute(
                 text(
                     "INSERT INTO std_returns"
                     " (tenant_id, doc_no, business_date, posted_at, customer_id,"
                     "  header_return_amount_cents, is_reversal, batch_id)"
-                    " VALUES (:t, 'RT-B1', '2026-11-15', '2026-11-15T10:00:00Z',"
+                    " VALUES (:t, 'RT-B1', :d, :ts,"
                     "  :cid, 500, FALSE, :b)"
                 ),
-                {"t": t, "cid": c1, "b": batch},
+                {"t": t, "d": d_ret, "ts": f"{d_ret}T10:00:00Z", "cid": c1, "b": batch},
+            )
+            admin_s.execute(
+                text(
+                    "INSERT INTO sync_batch_coverage"
+                    " (tenant_id, batch_id, domain, business_date, status)"
+                    " SELECT :t, :b, 'returns', d::date, 'complete'"
+                    " FROM generate_series("
+                    "   CAST(:d0 AS date), CAST(:d1 AS date), INTERVAL '1 day'"
+                    " ) AS d"
+                ),
+                {
+                    "t": t,
+                    "b": batch,
+                    "d0": (today_sh - timedelta(days=30)).isoformat(),
+                    "d1": today_sh.isoformat(),
+                },
             )
             admin_s.commit()
 
-        with as_role(t, "fin-1", "finance") as s:
+        with as_role(t, "boss-1", "boss") as s:
             up = upsert_signal_event(
                 s,
                 t,
@@ -1024,18 +1083,24 @@ class TestFableCodexWO02SecurityHardening:
                 signal_id=up.signal_id,
                 card_id="SC-05",
                 selected_option="opt_rep_visit",
-                owner_user_id="fin-1",
-                owner_role_override="finance",
-                due_date=date(2026, 11, 25),
-                as_of_date=AS_OF,
+                owner_user_id="rep-a",
+                owner_role_override="sales",
+                due_date=today_sh + timedelta(days=5),
+                as_of_date=today_sh,
                 unlocked_capability_bits={"net_sales_ready", "terminal_baseline"},
             )
+            s.commit()
+        seed.backdate_action(
+            act.action_id,
+            f"{(today_sh - timedelta(days=13)).isoformat()}T00:00:00+08:00",
+        )
+        with as_role(t, "fin-1", "finance") as s:
             res = verify_and_close_action(
                 s,
                 t,
                 action_id=act.action_id,
                 closed_by="fin-1",
-                as_of_date=AS_OF,
+                as_of_date=today_sh,
                 evidence={"metric_key": "net_sales_cents", "observation_window_days": 14},
             )
             assert res.action.verification_evidence["observed_value"] == 1500.0
@@ -1071,35 +1136,46 @@ class TestFableCodexWO02SecurityHardening:
                 {"t": t, "ea": str(c_a), "ca": c_a},
             ).scalar_one()
             # 退货 + 同窗退货红冲 -> net_sales_cents / return_count 均应剔除已红冲退货
+            today_sh = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+            d_r_orig = (today_sh - timedelta(days=8)).isoformat()
+            d_r_base = (today_sh - timedelta(days=20)).isoformat()
+            d_r_rev = (today_sh - timedelta(days=7)).isoformat()
             ret_orig = admin_s.execute(
                 text(
                     "INSERT INTO std_returns"
                     " (tenant_id, doc_no, business_date, posted_at, customer_id,"
                     "  header_return_amount_cents, is_reversal, batch_id)"
-                    " VALUES (:t, 'RT-R2-ORIG', '2026-11-12', '2026-11-12T10:00:00Z',"
+                    " VALUES (:t, 'RT-R2-ORIG', :d, :ts,"
                     "  :ca, 900, FALSE, :b) RETURNING return_id"
                 ),
-                {"t": t, "ca": c_a, "b": batch},
+                {"t": t, "d": d_r_orig, "ts": f"{d_r_orig}T10:00:00Z", "ca": c_a, "b": batch},
             ).scalar_one()
             admin_s.execute(
                 text(
                     "INSERT INTO std_returns"
                     " (tenant_id, doc_no, business_date, posted_at, customer_id,"
                     "  header_return_amount_cents, is_reversal, batch_id)"
-                    " VALUES (:t, 'RT-R2-BASE', '2026-11-01', '2026-11-01T10:00:00Z',"
+                    " VALUES (:t, 'RT-R2-BASE', :d, :ts,"
                     "  :ca, 900, FALSE, :b)"
                 ),
-                {"t": t, "ca": c_a, "b": batch},
+                {"t": t, "d": d_r_base, "ts": f"{d_r_base}T10:00:00Z", "ca": c_a, "b": batch},
             )
             admin_s.execute(
                 text(
                     "INSERT INTO std_returns"
                     " (tenant_id, doc_no, business_date, posted_at, customer_id,"
                     "  header_return_amount_cents, is_reversal, original_doc_id, batch_id)"
-                    " VALUES (:t, 'RT-R2-REV', '2026-11-13', '2026-11-13T10:00:00Z',"
+                    " VALUES (:t, 'RT-R2-REV', :d, :ts,"
                     "  :ca, 900, TRUE, :orig, :b)"
                 ),
-                {"t": t, "ca": c_a, "orig": ret_orig, "b": batch},
+                {
+                    "t": t,
+                    "d": d_r_rev,
+                    "ts": f"{d_r_rev}T10:00:00Z",
+                    "ca": c_a,
+                    "orig": ret_orig,
+                    "b": batch,
+                },
             )
             admin_s.commit()
 
@@ -1214,6 +1290,25 @@ class TestFableCodexWO02SecurityHardening:
                     {"t": t, "sid": sig_fin},
                 )
 
+        with seed.session() as admin_s2:
+            admin_s2.execute(
+                text(
+                    "INSERT INTO sync_batch_coverage"
+                    " (tenant_id, batch_id, domain, business_date, status)"
+                    " SELECT :t, :b, 'returns', d::date, 'complete'"
+                    " FROM generate_series("
+                    "   CAST(:d0 AS date), CAST(:d1 AS date), INTERVAL '1 day'"
+                    " ) AS d"
+                ),
+                {
+                    "t": t,
+                    "b": batch,
+                    "d0": (today_sh - timedelta(days=30)).isoformat(),
+                    "d1": today_sh.isoformat(),
+                },
+            )
+            admin_s2.commit()
+
         # 3) Fable Slice C P1-2：smb_sales 试图把 SC-05 从 B 级降级为 C 级建卡 -> DB 拦截
         with as_role(t, "rep-a", "sales") as s:
             with pytest.raises(Exception, match="strategy card contract"), s.begin_nested():
@@ -1228,9 +1323,15 @@ class TestFableCodexWO02SecurityHardening:
             # 合法 SC-05（B 级）建卡并在已红冲退货场景下重算 return_count == 0 正常关闭
             act_ok = create_action_from_signal(
                 s, t, signal_id=int(sig_s5), card_id="SC-05", selected_option="opt_rep_visit",
-                owner_user_id="rep-a", due_date=date(2026, 11, 28), as_of_date=AS_OF,
+                owner_user_id="rep-a", due_date=today_sh + timedelta(days=8), as_of_date=today_sh,
                 unlocked_capability_bits={"net_sales_ready", "terminal_baseline"},
             )
+            s.commit()
+        seed.backdate_action(
+            act_ok.action_id,
+            f"{(today_sh - timedelta(days=13)).isoformat()}T00:00:00+08:00",
+        )
+        with as_role(t, "rep-a", "sales") as s:
             # Round-4/5 Codex P1-1：逐键缺失与 JSON null 全矩阵均须被 DB 层拒绝
             bad_b_payloads = [
                 # 双缺
@@ -1300,7 +1401,7 @@ class TestFableCodexWO02SecurityHardening:
                         {"t": t, "aid": act_ok.action_id, "ev": bad_ev},
                     )
             closed_ok = verify_and_close_action(
-                s, t, action_id=act_ok.action_id, closed_by="rep-a", as_of_date=AS_OF,
+                s, t, action_id=act_ok.action_id, closed_by="rep-a", as_of_date=today_sh,
                 evidence={"metric_key": "return_count", "observation_window_days": 14},
             )
             assert closed_ok.action.verification_evidence["observed_value"] == 0.0

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
@@ -114,7 +114,12 @@ def load_events(log_path: Path, *, tenant_id: str | None = None) -> list[Ontolog
         if not stripped:
             continue
         try:
-            event = OntologyEvent.model_validate(json.loads(stripped))
+            parsed = json.loads(stripped)
+            if isinstance(parsed, dict):
+                for envelope_key in ("seq", "prev_hash", "event_hash"):
+                    if envelope_key in parsed:
+                        parsed.pop(envelope_key)
+            event = OntologyEvent.model_validate(parsed)
         except Exception as exc:
             raise ValueError(f"{log_path.name} 第 {line_no} 行事件格式有误: {exc}") from exc
         if tenant_id is None or event.tenant_id == tenant_id:
@@ -530,6 +535,7 @@ def _apply_dimension(session: Session, ev: OntologyEvent) -> None:
     if vf is None:
         raise ValueError("REASSIGN_DIMENSION 必须提供明确生效日期 valid_from")
     vt = _normalize_date(p.get("valid_to"), default_neg_inf=False)
+    bk = str(p.get("binding_key") or f"{et}:{ek}:{dk}:{nk}:{vf}")
     if ev.event_type == "REASSIGN_DIMENSION":
         session.execute(
             text(
@@ -541,7 +547,200 @@ def _apply_dimension(session: Session, ev: OntologyEvent) -> None:
             ),
             {"t": ev.tenant_id, "et": et, "ek": ek, "dk": dk, "vf": vf},
         )
-    bk = str(p.get("binding_key") or f"{et}:{ek}:{dk}:{nk}:{vf}")
+    allow_multi_raw = session.execute(
+        text(
+            "SELECT allow_multi_bind FROM ont_dimensions"
+            " WHERE tenant_id = :t AND dim_key = :dk"
+        ),
+        {"t": ev.tenant_id, "dk": dk},
+    ).scalar_one_or_none()
+    allow_multi = bool(allow_multi_raw) if allow_multi_raw is not None else False
+    if not allow_multi:
+        if str(vf).strip().lower() == "-infinity":
+            # 无生效日基线重导（-infinity）：只替换同为 -infinity 的基线绑定，
+            # 绝不删除已有明确生效日期的 REASSIGN_DIMENSION 历史记录；若存在更晚有限生效期，
+            # 自动将本基线绑定的 valid_to 收口至最早有限生效日前一日以防区间重叠。
+            session.execute(
+                text(
+                    "DELETE FROM ont_entity_dimension_bindings"
+                    " WHERE tenant_id = :t AND entity_type = :et AND entity_key = :ek"
+                    "   AND dim_key = :dk AND binding_key <> :bk"
+                    "   AND valid_from = DATE '-infinity'"
+                ),
+                {"t": ev.tenant_id, "et": et, "ek": ek, "dk": dk, "bk": bk},
+            )
+            earliest_finite = session.execute(
+                text(
+                    "SELECT MIN(valid_from) FROM ont_entity_dimension_bindings"
+                    " WHERE tenant_id = :t AND entity_type = :et AND entity_key = :ek"
+                    "   AND dim_key = :dk AND binding_key <> :bk"
+                    "   AND valid_from > DATE '-infinity'"
+                ),
+                {"t": ev.tenant_id, "et": et, "ek": ek, "dk": dk, "bk": bk},
+            ).scalar_one_or_none()
+            if earliest_finite is not None:
+                cap_dt = earliest_finite - timedelta(days=1)
+                if vt is None or cap_dt < date.fromisoformat(str(vt)):
+                    vt = cap_dt.isoformat()
+        elif vt is not None:
+            # 有界区间 [vf, vt] 单值维度区间减法：
+            # 1) 旧起点 < vf 且旧终点 > vt（或 NULL）：截断前段至 vf-1，补回 [vt+1, old_vt] 尾段；
+            # 2) 旧起点在 [vf, vt] 且旧终点 > vt（或 NULL）：起点后移至 vt+1（绝不丢尾段）；
+            # 3) 完全落入 [vf, vt] 的旧绑定删除；4) 旧起点 < vf 且旧终点在 [vf, vt] 截断至 vf-1。
+            vf_dt = date.fromisoformat(str(vf))
+            vt_dt = date.fromisoformat(str(vt))
+            tail_start = (vt_dt + timedelta(days=1)).isoformat()
+            prev_end = (vf_dt - timedelta(days=1)).isoformat()
+            spanning_rows = session.execute(
+                text(
+                    "SELECT binding_key, node_key, valid_from, valid_to,"
+                    "       source, evidence_ref, confirmed_by, confirmed_at"
+                    " FROM ont_entity_dimension_bindings"
+                    " WHERE tenant_id = :t AND entity_type = :et AND entity_key = :ek"
+                    "   AND dim_key = :dk AND binding_key <> :bk"
+                    "   AND valid_from < CAST(:vf AS date)"
+                    "   AND (valid_to IS NULL OR valid_to > CAST(:vt AS date))"
+                ),
+                {
+                    "t": ev.tenant_id,
+                    "et": et,
+                    "ek": ek,
+                    "dk": dk,
+                    "bk": bk,
+                    "vf": vf,
+                    "vt": vt,
+                },
+            ).mappings().all()
+            # 1) 完全包含在 [vf, vt] 内的旧绑定删除
+            session.execute(
+                text(
+                    "DELETE FROM ont_entity_dimension_bindings"
+                    " WHERE tenant_id = :t AND entity_type = :et AND entity_key = :ek"
+                    "   AND dim_key = :dk AND binding_key <> :bk"
+                    "   AND valid_from >= CAST(:vf AS date)"
+                    "   AND valid_to IS NOT NULL AND valid_to <= CAST(:vt AS date)"
+                ),
+                {
+                    "t": ev.tenant_id,
+                    "et": et,
+                    "ek": ek,
+                    "dk": dk,
+                    "bk": bk,
+                    "vf": vf,
+                    "vt": vt,
+                },
+            )
+            # 2) 起点在 [vf, vt] 内但延伸到 vt 之后的旧绑定：保留尾段，起点推迟至 vt + 1 天
+            session.execute(
+                text(
+                    "UPDATE ont_entity_dimension_bindings"
+                    " SET valid_from = CAST(:tail_start AS date)"
+                    " WHERE tenant_id = :t AND entity_type = :et AND entity_key = :ek"
+                    "   AND dim_key = :dk AND binding_key <> :bk"
+                    "   AND valid_from >= CAST(:vf AS date)"
+                    "   AND valid_from <= CAST(:vt AS date)"
+                    "   AND (valid_to IS NULL OR valid_to > CAST(:vt AS date))"
+                ),
+                {
+                    "t": ev.tenant_id,
+                    "et": et,
+                    "ek": ek,
+                    "dk": dk,
+                    "bk": bk,
+                    "vf": vf,
+                    "vt": vt,
+                    "tail_start": tail_start,
+                },
+            )
+            # 3) 起点 < vf 且与 [vf, vt] 重叠的旧绑定截断至 vf - 1 天
+            session.execute(
+                text(
+                    "UPDATE ont_entity_dimension_bindings"
+                    " SET valid_to = CAST(:prev_end AS date)"
+                    " WHERE tenant_id = :t AND entity_type = :et AND entity_key = :ek"
+                    "   AND dim_key = :dk AND binding_key <> :bk"
+                    "   AND valid_from < CAST(:vf AS date)"
+                    "   AND (valid_to IS NULL OR valid_to >= CAST(:vf AS date))"
+                ),
+                {
+                    "t": ev.tenant_id,
+                    "et": et,
+                    "ek": ek,
+                    "dk": dk,
+                    "bk": bk,
+                    "vf": vf,
+                    "prev_end": prev_end,
+                },
+            )
+            # 4) 为跨越整个 [vf, vt] 的长旧绑定补回 [vt + 1 天, old_vt] 尾段
+            for srow in spanning_rows:
+                old_bk = str(srow["binding_key"])
+                tail_bk = f"{old_bk}:tail:{tail_start}"
+                old_vt = srow["valid_to"].isoformat() if srow["valid_to"] is not None else None
+                session.execute(
+                    text(
+                        "INSERT INTO ont_entity_dimension_bindings"
+                        " (tenant_id, binding_key, entity_type, entity_key, dim_key, node_key,"
+                        "  valid_from, valid_to, source, evidence_ref, confirmed_by, confirmed_at)"
+                        " VALUES (:t, :tbk, :et, :ek, :dk, :nk, CAST(:vf AS date),"
+                        "  CAST(:vt AS date), :src, :ev, :by, :at)"
+                        " ON CONFLICT (tenant_id, binding_key) DO UPDATE"
+                        " SET node_key = EXCLUDED.node_key, valid_from = EXCLUDED.valid_from,"
+                        "     valid_to = EXCLUDED.valid_to"
+                    ),
+                    {
+                        "t": ev.tenant_id,
+                        "tbk": tail_bk,
+                        "et": et,
+                        "ek": ek,
+                        "dk": dk,
+                        "nk": str(srow["node_key"]),
+                        "vf": tail_start,
+                        "vt": old_vt,
+                        "src": str(srow["source"] or "manual"),
+                        "ev": srow["evidence_ref"],
+                        "by": srow["confirmed_by"],
+                        "at": srow["confirmed_at"],
+                    },
+                )
+        else:
+            # 无上界有限生效日 [vf, +inf) 单值维度防重叠双计：同起点/更晚起点重叠旧绑定清理，
+            # 更早起点旧绑定在新区间起点前一日截断，确保同一实体同维度时点唯一。
+            session.execute(
+                text(
+                    "DELETE FROM ont_entity_dimension_bindings"
+                    " WHERE tenant_id = :t AND entity_type = :et AND entity_key = :ek"
+                    "   AND dim_key = :dk AND binding_key <> :bk"
+                    "   AND valid_from >= CAST(:vf AS date)"
+                    "   AND (valid_to IS NULL OR valid_to >= CAST(:vf AS date))"
+                ),
+                {
+                    "t": ev.tenant_id,
+                    "et": et,
+                    "ek": ek,
+                    "dk": dk,
+                    "bk": bk,
+                    "vf": vf,
+                },
+            )
+            session.execute(
+                text(
+                    "UPDATE ont_entity_dimension_bindings"
+                    " SET valid_to = (CAST(:vf AS date) - INTERVAL '1 day')::date"
+                    " WHERE tenant_id = :t AND entity_type = :et AND entity_key = :ek"
+                    "   AND dim_key = :dk AND binding_key <> :bk"
+                    "   AND valid_from < CAST(:vf AS date)"
+                    "   AND (valid_to IS NULL OR valid_to >= CAST(:vf AS date))"
+                ),
+                {
+                    "t": ev.tenant_id,
+                    "et": et,
+                    "ek": ek,
+                    "dk": dk,
+                    "bk": bk,
+                    "vf": vf,
+                },
+            )
     session.execute(
         text(
             "INSERT INTO ont_entity_dimension_bindings"

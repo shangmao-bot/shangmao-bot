@@ -67,7 +67,15 @@ def _compute(
         value, missing, revenue = metrics.gross_profit_one_cents(
             session, tenant, ps, pe, cutoff_at=cutoff_at
         )
-        return value, {"missing_cost_lines": missing, "excluded_revenue_cents": revenue}
+        covered, _ = metrics.gross_profit_one_coverage_counts(
+            session, tenant, ps, pe, cutoff_at=cutoff_at
+        )
+        return value, {
+            "missing_cost_lines": missing,
+            "excluded_revenue_cents": revenue,
+            "covered_cost_lines": covered,
+            "all_cost_missing": bool(missing > 0 and covered == 0),
+        }
     raise ValueError(f"未知冻结指标: {metric_name}")
 
 

@@ -69,11 +69,10 @@ from shangmao.semantic.gross_margin_waterfall import (
     render_waterfall_summary,
 )
 from shangmao.v2_runtime import (
-    SALES_SAFE_TODO_DETAIL,
     V2RuntimeContext,
-    load_v2_runtime_context,
+    resolve_tenant_v2_runtime,
     sanitize_safety_floor_for_role,
-    sanitize_sales_todo_text,
+    sanitize_today_actions_for_non_finance,
 )
 
 _MCP_STATEMENT_TIMEOUT_MS = 10_000
@@ -210,12 +209,9 @@ def _resolve_cockpit_filters(
 
 
 def _load_runtime(config_root: Path, tenant_id: str) -> V2RuntimeContext | None:
-    tenant_dir = (config_root / "tenants" / tenant_id).resolve()
-    return load_v2_runtime_context(
-        tenant_dir,
-        allowed_root=config_root.resolve(),
-        expected_tenant_id=tenant_id,
-    )
+    """复用统一租户 V2 锁解析器：root/<t> → tenants/<t> → customers/<t> → root。"""
+    ctx, _used = resolve_tenant_v2_runtime(config_root, tenant_id)
+    return ctx
 
 
 def _wrap_envelope(
@@ -642,14 +638,8 @@ class ShangmaoMcpToolset:
             )
         payload: dict[str, Any] = dict(_json_safe(report))
         payload["v2_lock_applied"] = runtime is not None
-        if viewer.role == "sales":
-            for item in payload.get("items") or []:
-                if isinstance(item, dict):
-                    item.pop("amount_cents", None)
-                    item["detail"] = SALES_SAFE_TODO_DETAIL
-                    if isinstance(item.get("title"), str):
-                        item["title"] = sanitize_sales_todo_text(item["title"])
-            payload = dict(_strip_forbidden_keys_for_role(payload, viewer.role))
+        if viewer.role not in {"boss", "finance", "admin"}:
+            payload = sanitize_today_actions_for_non_finance(payload, viewer.role)
         return _wrap_envelope("get_today_actions", viewer, payload)
 
     # ── 工具 8：列出并查询自定义看板与热更新看板包数据 ─────────────────────────

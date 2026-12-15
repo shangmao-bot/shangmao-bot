@@ -1666,6 +1666,7 @@
         }
         return;
       }
+      const myReqSeq = ++activeReqSeq;
       sending = true;
       if (sendBtnEl) sendBtnEl.disabled = true;
       if (statusNoteEl) {
@@ -1708,6 +1709,10 @@
         if (cta._orig_role_lens) payload.role_lens = cta._orig_role_lens;
         const qs = buildQueryString(filters);
         const res = await api.post(`/api/workbench/advisor/chat${qs}`, payload);
+        if (myReqSeq !== activeReqSeq) {
+          if (typingNode && typingNode.parentNode) typingNode.parentNode.removeChild(typingNode);
+          return;
+        }
         if (typingNode && typingNode.parentNode) typingNode.parentNode.removeChild(typingNode);
         if (res && res.intent && res.query_scope) {
           lastTurnIntent = String(res.intent);
@@ -1728,6 +1733,7 @@
         }
       } catch (err) {
         if (typingNode && typingNode.parentNode) typingNode.parentNode.removeChild(typingNode);
+        if (myReqSeq !== activeReqSeq) return;
         if (Array.isArray(actionBtns)) {
           actionBtns.forEach((b) => {
             b.disabled = false;
@@ -1735,9 +1741,11 @@
         }
         appendErrorBubble(err && err.message ? err.message : String(err));
       } finally {
-        sending = false;
-        if (sendBtnEl) sendBtnEl.disabled = false;
-        if (inputEl) inputEl.focus();
+        if (myReqSeq === activeReqSeq) {
+          sending = false;
+          if (sendBtnEl) sendBtnEl.disabled = false;
+          if (inputEl) inputEl.focus();
+        }
       }
     }
 

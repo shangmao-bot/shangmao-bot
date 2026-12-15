@@ -29,7 +29,10 @@ from shangmao.ontology.concepts import (
     period_label,
 )
 from shangmao.ontology.primitives import customer_dim_join_sql
-from shangmao.reconcile.cost_evidence import COSTED_SALES_LINES_SQL
+from shangmao.reconcile.cost_evidence import (
+    COSTED_SALES_LINES_SQL,
+    over_returned_source_lines_sql,
+)
 from shangmao.reconcile.metrics import net_sales_cents, return_coverage_for_period
 from shangmao.security.signed_link import sign_detail_link
 
@@ -147,6 +150,7 @@ class CockpitFilters:
     warehouse: str | None = None
     sku: str | None = None
     category: str | None = None
+    store_key: str | None = None
     latest_sales_date: date | None = None
 
     @property
@@ -239,7 +243,8 @@ store_latest_route AS MATERIALIZED (
            COALESCE(delivery_store_id, billing_customer_id) AS store_id,
            NULLIF(TRIM(route_name), '') AS route_name
     FROM std_sales_orders
-    WHERE tenant_id = :t AND NULLIF(TRIM(route_name), '') IS NOT NULL
+    WHERE tenant_id = :t AND order_status = 'confirmed'
+      AND NULLIF(TRIM(route_name), '') IS NOT NULL
     ORDER BY COALESCE(delivery_store_id, billing_customer_id),
              business_date DESC, order_id DESC
 )
@@ -253,7 +258,7 @@ def _has_order_route_names(session: Session, viewer: ViewerContext) -> bool:
         session.scalar(
             text(
                 f"SELECT 1 FROM std_sales_orders o"
-                f" WHERE o.tenant_id = :t"
+                f" WHERE o.tenant_id = :t AND o.order_status = 'confirmed'"
                 f"   AND NULLIF(TRIM(o.route_name), '') IS NOT NULL"
                 f"   {_sales_cust_scope_sql(viewer, cust_expr)}"
                 f" LIMIT 1"
@@ -337,9 +342,23 @@ def _meta(viewer: ViewerContext, filters: CockpitFilters) -> CockpitMeta:
 
 def table_has_rows(session: Session, viewer: ViewerContext, table_name: str) -> bool:
     """在 rls_session 内检查某表对当前岗位是否有可见行（严禁越权触碰无权表）。"""
+    ro_key = session.info.get("_smb_ro_cache_key")
+    thr_cache: dict[Any, bool] | None = None
+    thr_k: Any = None
+    if ro_key is not None:
+        thr_cache = session.info.setdefault("_smb_ro_table_has_rows", {})
+        thr_k = (ro_key, viewer.tenant_id, viewer.role, viewer.user_id, table_name)
+        if thr_k in thr_cache:
+            return thr_cache[thr_k]
+
+    def _memo(val: bool) -> bool:
+        if thr_cache is not None and thr_k is not None:
+            thr_cache[thr_k] = val
+        return val
+
     if viewer.role not in STAFF_ROLE_SET:
         if table_name not in _SALES_READABLE_TABLES:
-            return False
+            return _memo(False)
         if table_name == "std_assignments":
             hit = session.scalar(
                 text(
@@ -349,7 +368,7 @@ def table_has_rows(session: Session, viewer: ViewerContext, table_name: str) -> 
                 ),
                 {"t": viewer.tenant_id},
             )
-            return bool(hit)
+            return _memo(bool(hit))
         if table_name == "std_sales_order_lines":
             hit = session.scalar(
                 text(
@@ -359,7 +378,7 @@ def table_has_rows(session: Session, viewer: ViewerContext, table_name: str) -> 
                 ),
                 {"t": viewer.tenant_id},
             )
-            return bool(hit)
+            return _memo(bool(hit))
         if table_name == "std_return_lines":
             hit = session.scalar(
                 text(
@@ -369,7 +388,7 @@ def table_has_rows(session: Session, viewer: ViewerContext, table_name: str) -> 
                 ),
                 {"t": viewer.tenant_id},
             )
-            return bool(hit)
+            return _memo(bool(hit))
         if table_name == "std_customers":
             hit = session.scalar(
                 text(
@@ -382,7 +401,7 @@ def table_has_rows(session: Session, viewer: ViewerContext, table_name: str) -> 
                 ),
                 {"t": viewer.tenant_id},
             )
-            return bool(hit)
+            return _memo(bool(hit))
 
     if table_name not in _TABLE_AFFECTED_TABS and table_name not in _SALES_READABLE_TABLES:
         raise ValueError(f"未登记的表名: {table_name}")
@@ -390,7 +409,7 @@ def table_has_rows(session: Session, viewer: ViewerContext, table_name: str) -> 
         text(f"SELECT 1 FROM {table_name} WHERE tenant_id = :t LIMIT 1"),
         {"t": viewer.tenant_id},
     )
-    return bool(hit)
+    return _memo(bool(hit))
 
 
 def resolve_filters(
@@ -511,19 +530,26 @@ def _sales_cust_scope_sql(viewer: ViewerContext, cust_id_expr: str) -> str:
 def _dim_filter_join_and_where(
     filters: CockpitFilters, store_expr: str, date_expr: str
 ) -> tuple[str, str]:
-    # 仅在选定了具体维度节点时才需下推过滤；未选节点时不做多余三表连接
-    if not filters.dim_key or not filters.dim_node:
-        return "", ""
-    dim_date = date_expr if filters.dimension_as_of == "event_date" else "CAST(:as_of AS date)"
-    join_sql = customer_dim_join_sql(
-        dim_date,
-        store_expr,
-        alias="fdn",
-        dim_param=":dk",
-        join_kind="JOIN",
-        node_code_param=":dnode",
-    )
-    return join_sql, ""
+    # 仅在选定了具体维度节点或单店条件时才下推过滤；未选时不做多余三表连接
+    join_sql = ""
+    where_sql = ""
+    if filters.dim_key and filters.dim_node:
+        dim_date = date_expr if filters.dimension_as_of == "event_date" else "CAST(:as_of AS date)"
+        join_sql = customer_dim_join_sql(
+            dim_date,
+            store_expr,
+            alias="fdn",
+            dim_param=":dk",
+            join_kind="JOIN",
+            node_code_param=":dnode",
+        )
+    if filters.store_key:
+        where_sql = (
+            f" AND {store_expr} IN ("
+            "SELECT vc.customer_id FROM v_canonical_customers vc"
+            " WHERE vc.tenant_id = :t AND vc.canonical_key = CAST(:skey AS text))"
+        )
+    return join_sql, where_sql
 
 
 _GP1_COST_KINDS = "('sale', 'return', 'gift_sale', 'gift_return')"
@@ -581,15 +607,28 @@ def _filtered_sales_base_sql(
         filters, "r.customer_id", "r.business_date"
     )
     sales_lines = COSTED_SALES_LINES_SQL if include_cost else "std_sales_order_lines"
-    eff_o_cost = "NULLIF(l.unit_cost_cents, 0)"
+    eff_o_cost = (
+        "(CASE WHEN l.line_id IN (SELECT source_line_id FROM over_ret_lines) THEN NULL"
+        " WHEN NULLIF(l.cost_amount_cents, 0) IS NOT NULL AND l.base_qty > 0"
+        " THEN l.cost_amount_cents::numeric / l.base_qty"
+        " ELSE NULLIF(l.unit_cost_cents, 0) END)"
+    )
+    eff_o_total_cost = (
+        "COALESCE(NULLIF(l.cost_amount_cents, 0), l.base_qty * NULLIF(l.unit_cost_cents, 0))"
+    )
     cost_expr_o = (
         f"(CASE WHEN {eff_o_cost} > 0"
-        f" THEN (CASE WHEN o.is_reversal THEN -1 ELSE 1 END) * l.base_qty * {eff_o_cost}"
+        f" THEN (CASE WHEN o.is_reversal THEN -1 ELSE 1 END) * ({eff_o_total_cost})"
         " ELSE NULL END)"
         if include_cost
         else "CAST(NULL AS numeric)"
     )
-    eff_r_cost = "NULLIF(sol.unit_cost_cents, 0)"
+    eff_r_cost = (
+        "(CASE WHEN l.source_line_id IN (SELECT source_line_id FROM over_ret_lines) THEN NULL"
+        " WHEN NULLIF(sol.cost_amount_cents, 0) IS NOT NULL AND sol.base_qty > 0"
+        " THEN sol.cost_amount_cents::numeric / sol.base_qty"
+        " ELSE NULLIF(sol.unit_cost_cents, 0) END)"
+    )
     cost_expr_r = (
         "(CASE WHEN l.base_qty = 0 AND l.trade_qty = 0 THEN 0"
         f" WHEN {eff_r_cost} > 0"
@@ -706,8 +745,13 @@ def _filtered_sales_base_sql(
           {dim_where_r}
           {_sales_cust_scope_sql(viewer, "r.customer_id")}"""
 
+    over_cte = (
+        f"over_ret_lines AS MATERIALIZED {over_returned_source_lines_sql(pe_param=':pe')},\n    "
+        if include_cost
+        else ""
+    )
     sql = f"""
-    WITH filtered_lines AS (
+    WITH {over_cte}filtered_lines AS (
         SELECT 'sale'::text AS kind,
                o.order_id AS doc_id,
                o.doc_no,
@@ -784,6 +828,7 @@ def _filtered_sales_base_sql(
         "dnode": filters.dim_node,
         "sku": filters.sku,
         "cat": filters.category,
+        "skey": filters.store_key,
     }
     return sql, params
 
@@ -847,8 +892,14 @@ def _has_partial_scope_data(session: Session, viewer: ViewerContext) -> bool:
 
 
 def has_scope_filters(filters: CockpitFilters) -> bool:
-    """判断是否存在会缩窄营业范围的筛选（节点/SKU/品类）；仅选分组 dim_key 不算缩窄。"""
-    return bool(filters.dim_node or filters.sku or filters.category)
+    """判断是否存在会缩窄营业范围的筛选（节点/SKU/品类/仓库/门店）；仅选分组 dim_key 不算缩窄。"""
+    return bool(
+        filters.dim_node
+        or filters.sku
+        or filters.category
+        or filters.warehouse
+        or filters.store_key
+    )
 
 
 def is_whole_calendar_months(
@@ -878,7 +929,13 @@ def compute_period_gp2_components(
 
 
 def _has_any_active_filters(filters: CockpitFilters) -> bool:
-    return bool(filters.dim_key or filters.dim_node or filters.sku or filters.category)
+    return bool(
+        filters.dim_key
+        or filters.dim_node
+        or filters.sku
+        or filters.category
+        or filters.store_key
+    )
 
 
 def _unallocated_header_return_scope(
@@ -916,6 +973,7 @@ def _unallocated_header_return_scope(
             "as_of": filters.as_of_date,
             "dk": filters.dim_key,
             "dnode": filters.dim_node,
+            "skey": filters.store_key,
         },
     ).mappings().all()
     dates_s = {str(r["bdate"]) for r in rows}
@@ -956,7 +1014,7 @@ def _pending_order_totals(
         {
             "t": viewer.tenant_id, "ps": filters.period_start, "pe": filters.period_end,
             "sku": filters.sku, "cat": filters.category, "as_of": filters.as_of_date,
-            "dk": filters.dim_key, "dnode": filters.dim_node,
+            "dk": filters.dim_key, "dnode": filters.dim_node, "skey": filters.store_key,
         },
     ).mappings().one()
     count = int(row["cnt"])
@@ -969,7 +1027,38 @@ def _compute_period_summary(
     session: Session, viewer: ViewerContext, filters: CockpitFilters
 ) -> dict[str, Any]:
     include_cost = viewer.role in COST_VISIBLE_ROLES
+    ro_key = session.info.get("_smb_ro_cache_key")
+    sum_cache: dict[Any, dict[str, Any]] | None = None
+    sum_k: Any = None
+    if ro_key is not None:
+        sum_cache = session.info.setdefault("_smb_ro_period_summary", {})
+        sum_k = (
+            ro_key,
+            viewer.tenant_id,
+            viewer.role,
+            viewer.user_id,
+            include_cost,
+            filters.period_start,
+            filters.period_end,
+            filters.as_of_date,
+            filters.dim_key,
+            filters.dim_node,
+            filters.dimension_as_of,
+            filters.warehouse,
+            filters.sku,
+            filters.category,
+            filters.store_key,
+        )
+        if sum_k in sum_cache:
+            cached = dict(sum_cache[sum_k])
+            if isinstance(cached.get("return_coverage_missing_dates"), list):
+                cached["return_coverage_missing_dates"] = list(
+                    cached["return_coverage_missing_dates"]
+                )
+            return cached
+
     cte, params = _filtered_sales_base_sql(viewer, filters, include_cost=include_cost)
+    gp_cols_sql = f", {gp1_agg_select_sql()}" if include_cost else ""
     row = session.execute(
         text(
             f"""
@@ -984,6 +1073,7 @@ def _compute_period_summary(
                   AS active_store_count,
                 COUNT(DISTINCT CASE WHEN kind = 'sale' AND NOT is_reversal THEN sku END)
                   AS active_sku_count
+                {gp_cols_sql}
             FROM filtered_lines
             """
         ),
@@ -1050,23 +1140,12 @@ def _compute_period_summary(
     }
 
     if include_cost:
-        gp_row = session.execute(
-            text(
-                f"""
-                {cte}
-                SELECT
-                    {gp1_agg_select_sql()}
-                FROM filtered_lines
-                """
-            ),
-            params,
-        ).mappings().one()
-        gp1_raw = round_cents_decimal(Decimal(str(gp_row["gp1_dec"] or 0)))
-        cov_rows = int(gp_row["covered_cost_rows"] or 0)
-        miss_rows = int(gp_row["missing_cost_rows"] or 0)
+        gp1_raw = round_cents_decimal(Decimal(str(row["gp1_dec"] or 0)))
+        cov_rows = int(row["covered_cost_rows"] or 0)
+        miss_rows = int(row["missing_cost_rows"] or 0)
         tot_cost_rows = cov_rows + miss_rows
-        cov_sales = round_cents_decimal(Decimal(str(gp_row["covered_sales_dec"] or 0)))
-        conf_cost = round_cents_decimal(Decimal(str(gp_row["confirmed_cost_dec"] or 0)))
+        cov_sales = round_cents_decimal(Decimal(str(row["covered_sales_dec"] or 0)))
+        conf_cost = round_cents_decimal(Decimal(str(row["confirmed_cost_dec"] or 0)))
         gp1_rounding_diff = (cov_sales - conf_cost) - gp1_raw
         if not ret_ok or tot_cost_rows == 0 or (miss_rows > 0 and cov_rows == 0):
             cov_status = (
@@ -1091,11 +1170,18 @@ def _compute_period_summary(
         summary["cost_coverage_status"] = cov_status
         summary["missing_cost_rows"] = miss_rows
         summary["missing_cost_revenue_cents"] = round_cents_decimal(
-            Decimal(str(gp_row["missing_cost_rev_dec"] or 0))
+            Decimal(str(row["missing_cost_rev_dec"] or 0))
         )
         summary["covered_sales_cents"] = cov_sales
         summary["confirmed_cost_cents"] = conf_cost
         summary["gp1_rounding_diff_cents"] = gp1_rounding_diff
+    if sum_cache is not None and sum_k is not None:
+        saved = dict(summary)
+        if isinstance(saved.get("return_coverage_missing_dates"), list):
+            saved["return_coverage_missing_dates"] = list(
+                saved["return_coverage_missing_dates"]
+            )
+        sum_cache[sum_k] = saved
     return summary
 
 

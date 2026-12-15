@@ -127,7 +127,15 @@ _RE_CURRENCY_PREFIX = re.compile(
 )
 _APPROX = r"(?:多|余|左右|以上|以下)?"
 _RE_CN_PCT = re.compile(
-    rf"百分之\s*({_NUM}|[零一二两三四五六七八九十百千万点]+)"
+    rf"(?P<prefix>百分之|千分之|万分之)\s*"
+    rf"(?P<val>{_NUM}|[零一二两三四五六七八九十百千万点]+)"
+)
+# 中文倍数表达（一倍/两倍/三倍/N倍/翻倍/翻一番/增长了两番/两番等）
+_RE_CN_MULT = re.compile(
+    rf"(?P<fan>翻(?:了)?(?:[一二两兩三四五六七八九十百\d]+)?(?:番|倍))"
+    rf"|(?P<fan_bare>(?:增长|增加|涨|扩|大)(?:了)?(?:[一二两兩三四五六七八九十百\d]+)\s*番)"
+    rf"|(?P<bare_fan>(?:[二两兩三四五六七八九十百\d]+)\s*番)"
+    rf"|(?P<num>{_NUM}|[零一二两兩三四五六七八九十百千万点]+)\s*倍"
 )
 _RE_NUM_UNIT = re.compile(
     rf"({_NUM}|[零一二两三四五六七八九十百千万亿]+(?:点[零一二两三四五六七八九]+)?)\s*"
@@ -150,14 +158,20 @@ _RE_ISO_YM = re.compile(r"(?<!\d)(\d{4})-(0[1-9]|1[0-2])(?!-\d|\d)")
 _RE_CN_DATE = re.compile(r"(\d{1,2})月(\d{1,2})日")
 _RE_YM = re.compile(r"(\d{4})年(\d{1,2})月(?!\d{1,2}日)")
 _RE_HM = re.compile(r"(?<![\d:])([01]?\d|2[0-3]):([0-5]\d)(?!\d)")
-# 严格编码豁免：必须以字母开头（或明确术语 B2B/O2O/2B/2C），绝不吞 1.5w / 50k / n=12999
+# 严格编码豁免：仅豁免已知技术/系统前缀或白名单连接符编码，绝不吞 1.5w/50k/n=12999/k999999/v100000
 _RE_CODE = re.compile(
-    r"(?<![A-Za-z0-9_.=])(?:"
-    r"[A-Za-z]{1,8}[-_][A-Za-z0-9][A-Za-z0-9\-_]*"
-    r"|[A-Za-z]{1,6}(?:\d+(?:\.\d+)?|\+\d+)"
-    r"|B2B|O2O|2B|2C"
-    r")(?![A-Za-z0-9_])"
+    r"(?<![A-Za-z0-9_.=-])(?:"
+    r"(?:SKU|SO|PO|RET|DOC|EV|TEA|STORE|CAT|S)[-_][A-Za-z0-9][A-Za-z0-9\-_]*"
+    r"|(?:SKU|SO|PO|RET|DOC|EV|TEA)\d{1,6}(?:\.\d+)?"
+    r"|(?:TOP|Top|top)(?:[1-5]|10)"
+    r"|[FELVSMPTBOAC]\d{1,2}(?:\.\d+)?"
+    r"|[FELVSMPBOAC]\+\d{1,2}"
+    r"|T\+(?:1|3|7|14|30)"
+    r"|2B|2C"
+    r")(?![A-Za-z0-9_-])"
+    r"|(?<![A-Za-z0-9])(?:[Bb]2[BbCc]|[Oo]2[Oo]|[Ss]2[Bb]|[Cc]2[Mm])(?![A-Za-z0-9])"
 )
+_PAYMENT_TERM_CUE_RE = re.compile(r"(?:账期|赊销|授信|压到|延长|缩短|信用期)")
 _RE_SCI = re.compile(
     r"(?<![A-Za-z0-9_])[-+]?\d[\d,]*(?:\.\d+)?[eE][+-]?\d+(?![A-Za-z0-9_])"
 )
@@ -268,12 +282,14 @@ def _pct_ok(v: Decimal, bucket: set[Decimal], *, allow_neg_abs: bool = False) ->
 class _Facts:
     money: set[Decimal] = field(default_factory=set)
     pct: set[Decimal] = field(default_factory=set)
+    change_pct: set[Decimal] = field(default_factory=set)
     duration_days: set[Decimal] = field(default_factory=set)
     duration_weeks: set[Decimal] = field(default_factory=set)
     duration_months: set[Decimal] = field(default_factory=set)
     duration_hours: set[Decimal] = field(default_factory=set)
     duration_generic: set[Decimal] = field(default_factory=set)
     qty: set[Decimal] = field(default_factory=set)
+    multiple: set[Decimal] = field(default_factory=set)
     unknown: set[Decimal] = field(default_factory=set)
     list_counts: set[Decimal] = field(default_factory=set)
     dates: set[str] = field(default_factory=set)
@@ -361,6 +377,24 @@ def _collect(tool_results: list[dict[str, Any]]) -> _Facts:
             val = d
             bucket = f.unknown
         bucket.add(val)
+        if bucket is f.pct and any(
+            ctok in k
+            for ctok in (
+                "change", "growth", "delta", "yoy", "mom", "dod", "wow",
+                "increase", "decrease", "drop", "rise", "surge",
+                "涨", "降", "增", "变动", "环比", "同比",
+            )
+        ):
+            f.change_pct.add(val)
+        if (
+            any(
+                tok in k
+                for tok in ("multiple", "multiplier", "fold", "times_of", "ratio_multiple")
+            )
+            or "倍" in k
+            or (("growth" in k or "change" in k) and "ratio" in k and abs(d) >= 1)
+        ):
+            f.multiple.add(d)
         if active_entity is not None:
             f.entity_values.setdefault(active_entity, set()).update((val, abs(val)))
         matched_dom = False
@@ -511,18 +545,104 @@ def verify_text(
                 report("日期", m.group(0))
             consume(m.start(), m.end())
 
-    # 1.5 "百分之X" 中文百分比优先提取
+    # 1.5 "百分之X/千分之X/万分之X" 中文百分比优先提取
     for m in _RE_CN_PCT.finditer("".join(chars)):
-        tok = m.group(1)
+        prefix = m.group("prefix")
+        tok = m.group("val")
         v = _dec(tok) if (tok[0].isdigit() or tok[0] in "+-") else _cn_dec(tok)
+        if v is not None:
+            if prefix == "千分之":
+                v = v / Decimal(10)
+            elif prefix == "万分之":
+                v = v / Decimal(100)
         if v is None:
             report("不可解析数字", m.group(0))
         else:
             prev_ctx = text[max(0, m.start() - 8):m.start()]
             allow_neg = any(w in prev_ctx for w in _NEG_WORDS)
-            if not _pct_ok(v, f.pct, allow_neg_abs=allow_neg):
+            if prefix in ("千分之", "万分之"):
+                tol_small = Decimal("0.005")
+                ok_pct = any(abs(v - c) <= tol_small for c in f.pct)
+                if not ok_pct and allow_neg:
+                    ok_pct = any(
+                        c < 0 and v > 0 and abs(v + c) <= tol_small for c in f.pct
+                    )
+            else:
+                ok_pct = _pct_ok(v, f.pct, allow_neg_abs=allow_neg)
+            if not ok_pct:
                 report("百分比", m.group(0))
             hits.append((m.start(), m.end(), v, m.group(0), False))
+        consume(m.start(), m.end())
+
+    # 1.6 中文倍数表达（一倍/两倍/三倍/N倍/翻倍/翻一番/增长了两番）同样必须可溯源，绝不静默放行
+    for m in _RE_CN_MULT.finditer("".join(chars)):
+        tok = m.group(0)
+        factor_candidates: tuple[Decimal, ...] = ()
+        is_growth_word = False
+        if m.group("fan") is not None:
+            fan_txt = m.group("fan")
+            tail = fan_txt[1:]
+            if tail.startswith("了"):
+                tail = tail[1:]
+            is_fan_power = tail.endswith("番")
+            tail = re.sub(r"(?:番|倍)$", "", tail)
+            if not tail or tail in ("一", "1"):
+                factor_candidates = (Decimal(2),)
+            else:
+                cnt = _dec(tail) if (tail[0].isdigit() or tail[0] in "+-") else _cn_dec(tail)
+                if cnt is not None:
+                    if is_fan_power:
+                        # 中文“翻N番”为 2^N（翻一番=2倍，翻两番=4倍，翻三番=8倍）
+                        if cnt == int(cnt) and 1 <= int(cnt) <= 20:
+                            factor_candidates = (Decimal(2) ** int(cnt),)
+                    else:
+                        factor_candidates = (cnt + Decimal(1),) if cnt >= 2 else (Decimal(2),)
+        elif m.group("fan_bare") is not None or m.group("bare_fan") is not None:
+            raw_fb = m.group("fan_bare") or m.group("bare_fan") or ""
+            num_part = re.sub(r"^(?:增长|增加|涨|扩|大)(?:了)?", "", raw_fb)
+            num_part = re.sub(r"\s*番$", "", num_part)
+            cnt = (
+                _dec(num_part)
+                if (num_part and (num_part[0].isdigit() or num_part[0] in "+-"))
+                else _cn_dec(num_part)
+            )
+            if cnt is not None and cnt == int(cnt) and 1 <= int(cnt) <= 20:
+                factor_candidates = (Decimal(2) ** int(cnt),)
+            is_growth_word = True
+        else:
+            num_txt = m.group("num")
+            cnt = (
+                _dec(num_txt)
+                if (num_txt and (num_txt[0].isdigit() or num_txt[0] in "+-"))
+                else _cn_dec(num_txt or "")
+            )
+            prev_mult_ctx = text[max(0, m.start() - 4):m.start()]
+            is_growth_word = any(w in prev_mult_ctx for w in ("增长", "增加", "涨", "多", "高"))
+            if cnt is not None:
+                if cnt == Decimal(1):
+                    # “增长一倍”明确为 2x (+100%)，绝不匹配 1x/0%；裸“一倍”仅匹配显式倍数
+                    factor_candidates = (
+                        (Decimal(2),) if is_growth_word else (Decimal(1), Decimal(2))
+                    )
+                else:
+                    factor_candidates = (cnt,)
+        if not factor_candidates:
+            report("不可解析数字", tok)
+        else:
+            ok_mult = any(
+                fac in f.multiple
+                or (
+                    fac != Decimal(1)
+                    and (
+                        _pct_ok((fac - 1) * Decimal(100), f.change_pct)
+                        or (is_growth_word and _pct_ok(fac * Decimal(100), f.change_pct))
+                    )
+                )
+                for fac in factor_candidates
+            )
+            if not ok_mult:
+                report("倍数", tok)
+            hits.append((m.start(), m.end(), factor_candidates[0], tok, False))
         consume(m.start(), m.end())
 
     # 2. 英文数量级简写（1.5w / 50k）优先提取，防被 _RE_CODE 吞掉
@@ -732,19 +852,30 @@ def verify_text(
         def _blank(mm: re.Match[str]) -> str:
             return " " * (mm.end() - mm.start())
 
-        s = _RE_CODE.sub(_blank, _RE_SCI.sub(_sci, "".join(chars)))
+        def _blank_code(mm: re.Match[str]) -> str:
+            tok_c = mm.group(0)
+            if tok_c.startswith("T+"):
+                prev_c = text[max(0, mm.start() - 8):mm.start()]
+                if _PAYMENT_TERM_CUE_RE.search(prev_c):
+                    return tok_c
+            return " " * (mm.end() - mm.start())
+
+        # 先把工具证据中原文出现的单号/编码整串抹空（带数字边界防 "1.5" 吞掉 "11.5"）
+        s = _RE_SCI.sub(_sci, "".join(chars))
         for r in sorted(
             (
                 r
                 for r in f.raw_strings
-                if 1 < len(r) <= 32
+                if 1 < len(r) <= 64
                 and any(c.isdigit() for c in r)
                 and any(not c.isdigit() for c in r)
             ),
             key=len,
             reverse=True,
         ):
-            s = s.replace(r, " " * len(r))
+            pat_r = re.compile(r"(?<![0-9.])" + re.escape(r) + r"(?![0-9])")
+            s = pat_r.sub(_blank, s)
+        s = _RE_CODE.sub(_blank_code, s)
         s = _RE_ORD.sub(_blank, _RE_YEAR.sub(_blank, _RE_CAL.sub(_blank, s)))
         for m in _RE_BARE.finditer(s):
             v = _dec(m.group(0))

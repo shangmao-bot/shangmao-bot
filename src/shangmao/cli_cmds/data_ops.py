@@ -102,9 +102,7 @@ def _run_ontology_cmd(
                     dim_key=args.dim_key,
                     sheet=args.sheet,
                 )
-            print(
-                json.dumps({"imported_events": cnt, "log": str(log_path)}, ensure_ascii=False)
-            )
+            print(json.dumps({"imported_events": cnt, "log": str(log_path)}, ensure_ascii=False))
             return 0
         except (OSError, ValueError) as exc:
             parser.exit(2, f"{exc}\n")
@@ -149,9 +147,7 @@ def _run_ontology_cmd(
                 overwrite=bool(getattr(args, "overwrite", False)),
             )
         print(
-            json.dumps(
-                {"exported_events": cnt, "out_file": str(args.out_file)}, ensure_ascii=False
-            )
+            json.dumps({"exported_events": cnt, "out_file": str(args.out_file)}, ensure_ascii=False)
         )
         return 0
 
@@ -339,9 +335,7 @@ def _run_ontology_cmd(
                 )
         except ValueError as exc:
             parser.exit(2, f"{exc}\n")
-        print(
-            json.dumps({"rule_id": args.rule_id, "revoked_links": rev_cnt}, ensure_ascii=False)
-        )
+        print(json.dumps({"rule_id": args.rule_id, "revoked_links": rev_cnt}, ensure_ascii=False))
         return 0
 
     if cmd == "confirm":
@@ -621,9 +615,8 @@ def _run_connectors_cmd(
         if args.json:
             print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2))
         else:
-            src_dir_resolved = (
-                res.report.reconciliation_receipt.get("source_dir")
-                or (str(args.source_dir.resolve()) if args.source_dir else "-")
+            src_dir_resolved = res.report.reconciliation_receipt.get("source_dir") or (
+                str(args.source_dir.resolve()) if args.source_dir else "-"
             )
             print(
                 f"[{res.report.contract_status}] {res.report.connector_id} "
@@ -690,13 +683,17 @@ def _run_connectors_cmd(
             from shangmao.db.session import owner_session
 
             with owner_session() as s:
-                batches = s.execute(
-                    text(
-                        "SELECT batch_id, exporter_name, data_cutoff_at::text"
-                        " FROM sync_batches WHERE tenant_id = :t ORDER BY batch_id"
-                    ),
-                    {"t": args.tenant},
-                ).mappings().all()
+                batches = (
+                    s.execute(
+                        text(
+                            "SELECT batch_id, exporter_name, data_cutoff_at::text"
+                            " FROM sync_batches WHERE tenant_id = :t ORDER BY batch_id"
+                        ),
+                        {"t": args.tenant},
+                    )
+                    .mappings()
+                    .all()
+                )
                 inv["db_batches"] = [dict(b) for b in batches]
         if args.json:
             print(json.dumps(inv, ensure_ascii=False, indent=2))
@@ -784,9 +781,7 @@ def _run_connectors_cmd(
     return 0
 
 
-def _run_fetch_cmd(
-    args: argparse.Namespace, folder: Path, parser: argparse.ArgumentParser
-) -> int:
+def _run_fetch_cmd(args: argparse.Namespace, folder: Path, parser: argparse.ArgumentParser) -> int:
     """统一 10 大 ERP 自动抓取命令族（smb fetch list / login / run / import-bundle）。"""
     import getpass
 
@@ -821,9 +816,7 @@ def _run_fetch_cmd(
                 sess = item["session"]
                 if sess["has_session"] and sess["valid"]:
                     rem = sess.get("remaining_days")
-                    sess_txt = (
-                        f"已登录（剩余约 {rem} 天）" if rem is not None else "已缓存有效会话"
-                    )
+                    sess_txt = f"已登录（剩余约 {rem} 天）" if rem is not None else "已缓存有效会话"
                 elif sess["has_session"]:
                     sess_txt = "会话已过期（需重登）"
                 else:
@@ -971,8 +964,10 @@ def _run_fetch_cmd(
             from shangmao.connectors.zhoupu_evidence import write_zhoupu_evidence
 
             if (
-                spec.system_id != "zhoupu" or not args.dry_run
-                or allow_blocked or allow_confirmed_update
+                spec.system_id != "zhoupu"
+                or not args.dry_run
+                or allow_blocked
+                or allow_confirmed_update
             ):
                 parser.exit(2, "--evidence-out 仅用于舟谱 --dry-run，不允许放行阻断或更新旧单。\n")
             try:
@@ -1021,6 +1016,8 @@ def _run_fetch_cmd(
             print(f"{tag}  {result.message}")
             for d in result.disclosures:
                 print(f"INFO  {d}")
+            for diff in result.backfill_diffs:
+                print(f"DIFF  {diff}")
             for w in result.warnings:
                 print(f"WARN  {w}")
         return 0 if result.ok else 2
@@ -1083,6 +1080,8 @@ def _run_fetch_cmd(
                 print(f"      覆盖日期: {result.date_range[0]} ~ {result.date_range[1]}")
             for d in result.disclosures:
                 print(f"INFO  {d}")
+            for diff in result.backfill_diffs:
+                print(f"DIFF  {diff}")
             for w in result.warnings:
                 print(f"WARN  {w}")
         return 0 if result.ok else 2
@@ -1094,26 +1093,36 @@ def _run_geo_cmd(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
     """执行 smb geo doctor / scan-area / build-lists（V22-WO-02）。"""
     from datetime import date
 
+    from sqlalchemy import text
+
+    from shangmao.config import config_directory
     from shangmao.db.engine import app_engine
     from shangmao.db.session import rls_session
     from shangmao.geo import (
         AmapClient,
         AmapNotConfiguredError,
+        AmapQuotaExceededError,
+        AmapZeroEgressBlockedError,
+        ExistingStoreGeo,
         GeoPoint,
         collect_grid_prior,
         doctor_check_amap,
         estimate_grid_scan_cost,
+        estimate_polygon_scan_max_calls,
         match_poi_against_customers,
         persist_blank_prospect,
         scan_polygon_adaptive,
         upsert_grid_prior,
     )
-    from shangmao.geo.amap_client import load_amap_monthly_cap_from_env
+    from shangmao.geo.amap_client import load_amap_monthly_cap_from_env, read_amap_monthly_usage
     from shangmao.sales.local_fallback_lists import build_and_persist_local_offline_lists
+    from shangmao.security.egress import is_zero_egress_locked
 
+    raw_cfg_dir = getattr(args, "config_dir", None)
+    folder = config_directory(Path(raw_cfg_dir)) if raw_cfg_dir is not None else None
     cmd = args.geo_command
     if cmd == "doctor":
-        info = doctor_check_amap()
+        info = doctor_check_amap(tenant_id=getattr(args, "tenant", None), config_dir=folder)
         print(json.dumps(info, ensure_ascii=False, indent=2))
         return 0
 
@@ -1133,7 +1142,29 @@ def _run_geo_cmd(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
                 sample_pts.append(GeoPoint(lng=lng_cur, lat=lat_cur))
                 lng_cur += 0.0052
             lat_cur += 0.0045
-        est = estimate_grid_scan_cost(sample_pts, monthly_cap=load_amap_monthly_cap_from_env())
+        monthly_cap = load_amap_monthly_cap_from_env()
+        try:
+            used_month = read_amap_monthly_usage(config_dir=folder)
+        except AmapQuotaExceededError as exc:
+            print(
+                json.dumps(
+                    {
+                        "mode": "quota_exceeded",
+                        "amap_calls_used": 0,
+                        "monthly_cap": monthly_cap,
+                        "reason": str(exc),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 2
+        est = estimate_grid_scan_cost(
+            sample_pts,
+            monthly_cap=monthly_cap,
+            polygon_scan_calls=estimate_polygon_scan_max_calls(),
+            used_this_month=used_month,
+        )
         if args.dry_run or not args.apply:
             print(
                 json.dumps(
@@ -1141,6 +1172,8 @@ def _run_geo_cmd(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
                         "mode": "dry_run",
                         "unique_grid_count": est.unique_grid_count,
                         "estimated_calls": est.estimated_calls,
+                        "used_this_month": est.used_this_month,
+                        "remaining_monthly_cap": est.remaining_monthly_cap,
                         "fits_monthly_cap": est.fits_monthly_cap,
                         "monthly_cap": est.monthly_cap,
                     },
@@ -1149,20 +1182,110 @@ def _run_geo_cmd(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
                 )
             )
             return 0
+        locked, lock_reason = is_zero_egress_locked(args.tenant, folder)
+        if locked:
+            print(
+                json.dumps(
+                    {
+                        "mode": "blocked_zero_egress",
+                        "amap_calls_used": 0,
+                        "grids_updated": 0,
+                        "prospects_upserted": 0,
+                        "reason": lock_reason,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 2
         try:
-            client = AmapClient()
+            client = AmapClient(tenant_id=args.tenant, config_dir=folder)
+        except AmapZeroEgressBlockedError as exc:
+            parser.exit(2, f"{exc}\n")
         except AmapNotConfiguredError as exc:
             parser.exit(2, f"{exc}\n")
-        pois = scan_polygon_adaptive(client, lng_min, lat_min, lng_max, lat_max)
+        try:
+            pois = scan_polygon_adaptive(client, lng_min, lat_min, lng_max, lat_max)
+        except AmapQuotaExceededError as exc:
+            print(
+                json.dumps(
+                    {
+                        "mode": "quota_exceeded",
+                        "amap_calls_used": client.call_count,
+                        "grids_updated": 0,
+                        "prospects_upserted": 0,
+                        "ambiguous_review_count": 0,
+                        "reason": str(exc),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 2
         grids_touched: set[str] = set()
         prospect_count = 0
+        ambiguous_count = 0
+        quota_error_msg: str | None = None
         with rls_session(args.tenant, "cli-geo", "admin", engine=app_engine()) as session:
+            existing_rows = (
+                session.execute(
+                    text(
+                        """
+                        SELECT
+                            c.customer_id,
+                            c.name,
+                            c.customer_role,
+                            MAX(el.external_id) FILTER (
+                                WHERE el.external_system IN ('amap_poi', 'amap')
+                            ) AS amap_poi_id,
+                            MAX(sa.rep_user_id) AS rep_user_id
+                        FROM std_customers c
+                        LEFT JOIN v_canonical_customers v
+                          ON v.tenant_id = c.tenant_id AND v.customer_id = c.customer_id
+                        LEFT JOIN ont_external_id_links el
+                          ON el.tenant_id = c.tenant_id
+                         AND el.entity_type = 'customer'
+                         AND el.entity_key = v.canonical_key
+                         AND el.external_system IN ('amap_poi', 'amap')
+                         AND el.status IN ('confirmed_by_rule', 'confirmed_by_instance')
+                        LEFT JOIN std_assignments sa
+                          ON sa.tenant_id = c.tenant_id
+                         AND sa.customer_id = c.customer_id
+                         AND (sa.valid_to IS NULL OR sa.valid_to >= CURRENT_DATE)
+                        WHERE c.tenant_id = :tid
+                          AND c.customer_role IN ('terminal', 'sub_distributor')
+                        GROUP BY c.customer_id, c.name, c.customer_role
+                        """
+                    ),
+                    {"tid": args.tenant},
+                )
+                .mappings()
+                .all()
+            )
+            existing_stores = [
+                ExistingStoreGeo(
+                    customer_id=int(r["customer_id"]),
+                    name=str(r["name"]),
+                    format_code="mini_mart",
+                    lng=None,
+                    lat=None,
+                    amap_poi_id=str(r["amap_poi_id"] or ""),
+                    assigned_sales_rep_id=(
+                        str(r["rep_user_id"]) if r["rep_user_id"] is not None else None
+                    ),
+                )
+                for r in existing_rows
+            ]
             for poi in pois:
-                dec = match_poi_against_customers(poi, [])
+                dec = match_poi_against_customers(poi, existing_stores)
                 if dec is None:
                     continue
                 if dec.grid_key and dec.grid_key not in grids_touched:
-                    fb, cb = collect_grid_prior(client, dec.grid_key)
+                    try:
+                        fb, cb = collect_grid_prior(client, dec.grid_key)
+                    except AmapQuotaExceededError as exc:
+                        quota_error_msg = str(exc)
+                        break
                     upsert_grid_prior(session, args.tenant, dec.grid_key, fb, cb)
                     grids_touched.add(dec.grid_key)
                 if dec.status == "blank_prospect":
@@ -1173,6 +1296,24 @@ def _run_geo_cmd(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
                         poi_name=str(poi.get("name") or "未命名门店"),
                     )
                     prospect_count += 1
+                elif dec.status == "ambiguous_review":
+                    ambiguous_count += 1
+        if quota_error_msg is not None:
+            print(
+                json.dumps(
+                    {
+                        "mode": "quota_exceeded",
+                        "amap_calls_used": client.call_count,
+                        "grids_updated": len(grids_touched),
+                        "prospects_upserted": prospect_count,
+                        "ambiguous_review_count": ambiguous_count,
+                        "reason": quota_error_msg,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 2
         print(
             json.dumps(
                 {
@@ -1180,6 +1321,7 @@ def _run_geo_cmd(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
                     "amap_calls_used": client.call_count,
                     "grids_updated": len(grids_touched),
                     "prospects_upserted": prospect_count,
+                    "ambiguous_review_count": ambiguous_count,
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -1342,4 +1484,14 @@ def _run_mapping_or_import_cmd(
         )
     except (OSError, ValueError) as exc:
         parser.exit(2, f"{exc}\n请核对 smb mapping check <映射路径> 和来源表头。\n")
+    except Exception as exc:
+        from sqlalchemy.exc import DataError, IntegrityError
+
+        if isinstance(exc, (DataError, IntegrityError)):
+            parser.exit(
+                2,
+                f"入库数据库约束校验失败（{type(exc).__name__}），已整批回滚。\n"
+                "请核对源表外键、数值范围与唯一键后重试。\n",
+            )
+        raise
     return 0

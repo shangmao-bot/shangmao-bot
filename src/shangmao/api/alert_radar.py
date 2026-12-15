@@ -59,7 +59,10 @@ from shangmao.ontology.threshold_resolver import (
     batch_active_process_exceptions,
     resolve_process_threshold,
 )
-from shangmao.reconcile.cost_evidence import COSTED_SALES_LINES_SQL
+from shangmao.reconcile.cost_evidence import (
+    COSTED_SALES_LINES_SQL,
+    snapshot_effective_unit_cost_sql,
+)
 from shangmao.telemetry.pilot_metrics import log_event
 
 AlertCategory = Literal[
@@ -324,12 +327,64 @@ def _detect_core_customer_drops(
     """引擎 1：核心利润/销售贡献大户掉单预警（帕累托 80% 贡献盘 × 单店自身复购中位周期）。"""
     hist_start = as_of - timedelta(days=180)
     sales_lines = COSTED_SALES_LINES_SQL if can_cost else "std_sales_order_lines"
-    cost_expr = (
-        ", COALESCE(SUM(CASE WHEN l.unit_cost_cents IS NOT NULL AND l.unit_cost_cents > 0"
-        " THEN (l.trade_qty * l.trade_unit_price_cents) - (l.base_qty * l.unit_cost_cents)"
-        " ELSE 0 END), 0) AS order_gp_dec"
-        ", COALESCE(SUM(CASE WHEN l.unit_cost_cents IS NOT NULL AND l.unit_cost_cents > 0"
+    orig_sku_cost_cte = (
+        """,
+            orig_sku_cost AS (
+                SELECT p.order_id,
+                       l.product_id,
+                       SUM(
+                           COALESCE(
+                               NULLIF(l.cost_amount_cents, 0),
+                               l.base_qty * NULLIF(l.unit_cost_cents, 0)
+                           )
+                       ) / NULLIF(SUM(l.base_qty), 0) AS orig_unit_cost
+                FROM prim p
+                JOIN {sl} l ON l.order_id = p.order_id
+                WHERE NOT l.is_free_gift
+                  AND COALESCE(
+                      NULLIF(l.cost_amount_cents, 0), NULLIF(l.unit_cost_cents, 0)
+                  ) > 0
+                GROUP BY p.order_id, l.product_id
+            )""".format(sl=sales_lines)
+        if can_cost
+        else ""
+    )
+    rev_gp_select = (
+        ", COALESCE(SUM(CASE WHEN COALESCE("
+        "NULLIF(l.cost_amount_cents, 0), NULLIF(l.unit_cost_cents, 0), osc.orig_unit_cost) > 0"
+        " THEN (l.trade_qty * l.trade_unit_price_cents)"
+        "      - COALESCE(NULLIF(l.cost_amount_cents, 0),"
+        "                 l.base_qty * NULLIF(l.unit_cost_cents, 0),"
+        "                 l.base_qty * osc.orig_unit_cost)"
+        " ELSE 0 END), 0) AS gp_dec"
+        ", COALESCE(SUM(CASE WHEN COALESCE("
+        "NULLIF(l.cost_amount_cents, 0), NULLIF(l.unit_cost_cents, 0), osc.orig_unit_cost) > 0"
         " THEN 1 ELSE 0 END), 0) AS cost_line_cnt"
+        if can_cost
+        else ""
+    )
+    rev_osc_join = (
+        "LEFT JOIN orig_sku_cost osc"
+        "  ON osc.order_id = r.original_doc_id AND osc.product_id = l.product_id"
+        if can_cost
+        else ""
+    )
+    gp_select = (
+        ", COALESCE(SUM(CASE WHEN COALESCE("
+        "NULLIF(l.cost_amount_cents, 0), NULLIF(l.unit_cost_cents, 0)) > 0"
+        " THEN (l.trade_qty * l.trade_unit_price_cents)"
+        "      - COALESCE(NULLIF(l.cost_amount_cents, 0),"
+        "                 l.base_qty * NULLIF(l.unit_cost_cents, 0))"
+        " ELSE 0 END), 0) AS gp_dec"
+        ", COALESCE(SUM(CASE WHEN COALESCE("
+        "NULLIF(l.cost_amount_cents, 0), NULLIF(l.unit_cost_cents, 0)) > 0"
+        " THEN 1 ELSE 0 END), 0) AS cost_line_cnt"
+        if can_cost
+        else ""
+    )
+    cost_net_select = (
+        ", pa.gp_dec - COALESCE(ra.gp_dec, 0) AS order_gp_dec"
+        ", CASE WHEN pa.cost_line_cnt > 0 THEN 1 ELSE 0 END AS cost_line_cnt"
         if can_cost
         else ""
     )
@@ -341,31 +396,87 @@ def _detect_core_customer_drops(
     rows = session.execute(
         text(
             f"""
-            WITH order_agg AS (
+            WITH prim AS (
                 SELECT o.order_id,
                        o.doc_no,
                        o.business_date AS bdate,
                        o.route_name,
                        v.canonical_key,
-                       v.name AS customer_name,
-                       COALESCE(SUM(
-                           (CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
-                           * l.trade_qty * l.trade_unit_price_cents
-                       ), 0) AS order_sales_dec
-                       {cost_expr}
+                       v.name AS customer_name
                 FROM std_sales_orders o
-                JOIN {sales_lines} l ON l.order_id = o.order_id
                 JOIN v_canonical_customers v
                   ON v.tenant_id = o.tenant_id
                  AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
                 WHERE o.tenant_id = :t
                   AND o.order_status = 'confirmed'
-                  AND NOT o.is_reversal
+                  AND COALESCE(o.is_reversal, FALSE) = FALSE
                   AND o.business_date BETWEEN :hs AND :as_of
-                  AND NOT l.is_free_gift
                   AND v.customer_role = 'terminal'
-                GROUP BY o.order_id, o.doc_no, o.business_date, o.route_name,
-                         v.canonical_key, v.name
+                  AND NOT EXISTS (
+                      SELECT 1 FROM std_sales_orders rev0
+                      WHERE rev0.tenant_id = o.tenant_id
+                        AND rev0.order_status = 'confirmed'
+                        AND COALESCE(rev0.is_reversal, FALSE) = TRUE
+                        AND rev0.original_doc_id = o.order_id
+                        AND rev0.business_date <= :as_of
+                        AND NOT EXISTS (
+                            SELECT 1 FROM std_sales_order_lines rl0
+                            WHERE rl0.order_id = rev0.order_id
+                        )
+                  )
+            ),
+            rev AS (
+                SELECT o.order_id, o.original_doc_id
+                FROM std_sales_orders o
+                WHERE o.tenant_id = :t
+                  AND o.order_status = 'confirmed'
+                  AND COALESCE(o.is_reversal, FALSE) = TRUE
+                  AND o.original_doc_id IS NOT NULL
+                  AND o.business_date <= :as_of
+            ),
+            prim_agg AS (
+                SELECT p.order_id,
+                       p.doc_no,
+                       p.bdate,
+                       p.route_name,
+                       p.canonical_key,
+                       p.customer_name,
+                       COALESCE(SUM(l.trade_qty * l.trade_unit_price_cents), 0) AS sales_dec,
+                       COALESCE(SUM(l.base_qty), 0) AS qty_dec
+                       {gp_select}
+                FROM prim p
+                JOIN {sales_lines} l ON l.order_id = p.order_id
+                WHERE NOT l.is_free_gift
+                GROUP BY p.order_id, p.doc_no, p.bdate, p.route_name,
+                         p.canonical_key, p.customer_name
+            ){orig_sku_cost_cte},
+            rev_agg AS (
+                SELECT r.original_doc_id AS order_id,
+                       COALESCE(SUM(l.trade_qty * l.trade_unit_price_cents), 0) AS sales_dec,
+                       COALESCE(SUM(l.base_qty), 0) AS qty_dec
+                       {rev_gp_select}
+                FROM rev r
+                JOIN {sales_lines} l ON l.order_id = r.order_id
+                {rev_osc_join}
+                WHERE NOT l.is_free_gift
+                GROUP BY r.original_doc_id
+            ),
+            order_net AS (
+                SELECT pa.order_id,
+                       pa.doc_no,
+                       pa.bdate,
+                       pa.route_name,
+                       pa.canonical_key,
+                       pa.customer_name,
+                       pa.sales_dec - COALESCE(ra.sales_dec, 0) AS order_sales_dec,
+                       pa.qty_dec - COALESCE(ra.qty_dec, 0) AS net_qty
+                       {cost_net_select}
+                FROM prim_agg pa
+                LEFT JOIN rev_agg ra ON ra.order_id = pa.order_id
+            ),
+            order_agg AS (
+                SELECT * FROM order_net
+                WHERE order_sales_dec > 0 OR net_qty > 0
             ),
             cust_day_gaps AS (
                 SELECT canonical_key,
@@ -615,17 +726,16 @@ def _detect_near_expiry_unsellable(
     """引擎 2：动销测算真临期抢救预警（仅对到期前按当前日销卖不完的批次报警）。"""
     horizon_date = as_of + timedelta(days=120)
     win_start = as_of - timedelta(days=29)
-    cost_col = (
-        ", CASE WHEN ls.expiry_lots IS NULL THEN p.unit_cost_cents "
-        "ELSE lot.unit_cost_cents END AS unit_cost_cents" if can_scm_cost else ""
-    )
+    snap_cost_expr = snapshot_effective_unit_cost_sql("ls", "p", "lot")
+    cost_col = f", {snap_cost_expr} AS unit_cost_cents" if can_scm_cost else ""
     rows = session.execute(
         text(
             f"""
             WITH latest_snap AS (
                 SELECT DISTINCT ON (s.warehouse_id, s.product_id)
                        s.warehouse_id, s.product_id, s.snapshot_date,
-                       s.available, s.expiry_date, s.expiry_lots
+                       s.on_hand, s.available, s.expiry_date, s.expiry_lots,
+                       s.cost_source, s.book_value_cents, s.unit_cost_cents
                 FROM std_inventory_snapshots s
                 WHERE s.tenant_id = :t
                   AND s.snapshot_date <= :as_of
@@ -699,9 +809,10 @@ def _detect_near_expiry_unsellable(
         impact_c: int | None = None
         impact_lbl = "预计到期压货损失"
         if can_scm_cost and r.get("unit_cost_cents") is not None:
-            uc = int(r["unit_cost_cents"])
-            impact_c = round_cents_decimal(unsellable * Decimal(uc))
-        else:
+            uc_dec = Decimal(str(r["unit_cost_cents"]))
+            if uc_dec > 0:
+                impact_c = round_cents_decimal(unsellable * uc_dec)
+        if impact_c is None:
             impact_lbl = "预计到期滞留量"
 
         severity = (
@@ -798,8 +909,11 @@ def _detect_price_inversion_and_margin_bleed(
                        SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
                            * l.trade_qty * l.trade_unit_price_cents) AS sales,
                        SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
-                           * l.base_qty * l.unit_cost_cents) AS cost,
-                       SUM(l.base_qty * l.unit_cost_cents - l.trade_qty * l.trade_unit_price_cents)
+                           * COALESCE(NULLIF(l.cost_amount_cents, 0),
+                                      l.base_qty * NULLIF(l.unit_cost_cents, 0))) AS cost,
+                       SUM(COALESCE(NULLIF(l.cost_amount_cents, 0),
+                                    l.base_qty * NULLIF(l.unit_cost_cents, 0))
+                           - l.trade_qty * l.trade_unit_price_cents)
                            FILTER (WHERE o.is_reversal) AS offset_amt,
                        COUNT(DISTINCT o.order_id) AS evidence_orders,
                        STRING_AGG(l.line_id::text, ',' ORDER BY l.line_id) AS lines
@@ -808,8 +922,12 @@ def _detect_price_inversion_and_margin_bleed(
                 JOIN std_products p ON p.product_id = l.product_id
                 WHERE o.tenant_id = :t AND o.order_status = 'confirmed'
                   AND o.business_date >= :ps AND o.business_date < :pe
-                  AND NOT l.is_free_gift AND l.unit_cost_cents > 0
-                  AND l.trade_qty * l.trade_unit_price_cents < l.base_qty * l.unit_cost_cents
+                  AND NOT l.is_free_gift
+                  AND COALESCE(NULLIF(l.cost_amount_cents, 0),
+                               NULLIF(l.unit_cost_cents, 0)) > 0
+                  AND l.trade_qty * l.trade_unit_price_cents
+                      < COALESCE(NULLIF(l.cost_amount_cents, 0),
+                                 l.base_qty * NULLIF(l.unit_cost_cents, 0))
                 GROUP BY p.sku, p.name, p.base_category, oid
                 HAVING BOOL_OR(NOT o.is_reversal)
             )
@@ -901,13 +1019,15 @@ def _detect_price_inversion_and_margin_bleed(
                        * l.trade_qty * l.trade_unit_price_cents)
                        FILTER (WHERE o.business_date >= :ps), 0) AS cur_sales,
                    COALESCE(SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
-                       * l.base_qty * l.unit_cost_cents)
+                       * COALESCE(NULLIF(l.cost_amount_cents, 0),
+                                  l.base_qty * NULLIF(l.unit_cost_cents, 0)))
                        FILTER (WHERE o.business_date >= :ps), 0) AS cur_cost,
                    COALESCE(SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
                        * l.trade_qty * l.trade_unit_price_cents)
                        FILTER (WHERE o.business_date < :ps), 0) AS prev_sales,
                    COALESCE(SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
-                       * l.base_qty * l.unit_cost_cents)
+                       * COALESCE(NULLIF(l.cost_amount_cents, 0),
+                                  l.base_qty * NULLIF(l.unit_cost_cents, 0)))
                        FILTER (WHERE o.business_date < :ps), 0) AS prev_cost
             FROM std_sales_orders o
             JOIN {COSTED_SALES_LINES_SQL} l
@@ -920,7 +1040,8 @@ def _detect_price_inversion_and_margin_bleed(
               AND o.order_status = 'confirmed'
               AND o.business_date >= :prior_s AND o.business_date < :pe
               AND NOT l.is_free_gift
-              AND l.unit_cost_cents IS NOT NULL AND l.unit_cost_cents > 0
+              AND COALESCE(NULLIF(l.cost_amount_cents, 0),
+                           NULLIF(l.unit_cost_cents, 0)) > 0
             GROUP BY p.sku, p.name, p.base_category
             HAVING COALESCE(SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
                        * l.trade_qty * l.trade_unit_price_cents)
@@ -1043,31 +1164,43 @@ def _detect_expired_dead_stock(
         sku_str = str(pl.get("sku") or "")
         b = by_wh.setdefault(
             wh,
-            {"lots": 0, "skus": set(), "qty": Decimal(0), "val_cents": 0, "has_val": False},
+            {
+                "lots": 0,
+                "skus": set(),
+                "qty": Decimal(0),
+                "val_cents": 0,
+                "has_val": False,
+                "missing_val_lots": 0,
+            },
         )
         b["lots"] += 1
         b["skus"].add(sku_str)
         if sku_str:
             lakala_wh_skus.add((wh, sku_str))
         b["qty"] += Decimal(str(pl.get("expired_qty") or "0"))
-        if can_scm_cost and pl.get("expired_value_yuan") not in (None, ""):
-            b["val_cents"] += round_cents_decimal(
-                Decimal(str(pl["expired_value_yuan"])) * Decimal(100)
-            )
-            b["has_val"] = True
+        if can_scm_cost:
+            if pl.get("expired_value_yuan") not in (None, ""):
+                b["val_cents"] += round_cents_decimal(
+                    Decimal(str(pl["expired_value_yuan"])) * Decimal(100)
+                )
+                b["has_val"] = True
+            else:
+                b["missing_val_lots"] += 1
 
     # 补充标准库存快照的已过期批次（按 (仓, SKU) 细粒度去重，避免同仓新过期 SKU 漏报）
     if as_of is not None:
+        snap_cost_expr = snapshot_effective_unit_cost_sql("l", "p", "lot")
         cost_col = (
-            "CASE WHEN l.expiry_lots IS NULL THEN p.unit_cost_cents ELSE lot.unit_cost_cents END"
-            if can_scm_cost else "CAST(NULL AS BIGINT)"
+            snap_cost_expr if can_scm_cost else "CAST(NULL AS BIGINT)"
         )
         std_expired = session.execute(
             text(
                 f"""
                 WITH latest_snap AS (
                     SELECT DISTINCT ON (s.warehouse_id, s.product_id)
-                           s.warehouse_id, s.product_id, s.expiry_date, s.on_hand, s.expiry_lots
+                           s.warehouse_id, s.product_id, s.expiry_date, s.on_hand,
+                           s.expiry_lots, s.cost_source, s.book_value_cents,
+                           s.unit_cost_cents
                     FROM std_inventory_snapshots s
                     WHERE s.tenant_id = :t
                       AND s.snapshot_date <= CAST(:as_of AS date)
@@ -1098,20 +1231,49 @@ def _detect_expired_dead_stock(
                 continue
             b = by_wh.setdefault(
                 wh,
-                {"lots": 0, "skus": set(), "qty": Decimal(0), "val_cents": 0, "has_val": False},
+                {
+                    "lots": 0,
+                    "skus": set(),
+                    "qty": Decimal(0),
+                    "val_cents": 0,
+                    "has_val": False,
+                    "missing_val_lots": 0,
+                },
             )
             b["lots"] += 1
             b["skus"].add(sku_str)
             qty_d = Decimal(str(on_hand_val or "0"))
             b["qty"] += qty_d
-            if can_scm_cost and unit_cost_val is not None and int(unit_cost_val) > 0:
-                b["val_cents"] += round_cents_decimal(qty_d * Decimal(int(unit_cost_val)))
-                b["has_val"] = True
+            if can_scm_cost:
+                if unit_cost_val is not None:
+                    uc_dec = Decimal(str(unit_cost_val))
+                    if uc_dec > 0:
+                        b["val_cents"] += round_cents_decimal(qty_d * uc_dec)
+                        b["has_val"] = True
+                    else:
+                        b["missing_val_lots"] += 1
+                else:
+                    b["missing_val_lots"] += 1
 
     alerts: list[dict[str, Any]] = []
     for wh, info in sorted(by_wh.items(), key=lambda kv: -kv[1]["val_cents"]):
-        impact_c = int(info["val_cents"]) if (can_scm_cost and info["has_val"]) else None
-        val_txt = f"，账面挂账货值约 {_fmt_yuan_zh(impact_c)}" if impact_c is not None else ""
+        miss_lots = int(info.get("missing_val_lots") or 0)
+        # NULL ≠ 0：同仓只要存在缺成本批次，整仓货值不按 0 混加，impact_cents 置 None 并显式披露
+        if can_scm_cost and info["has_val"] and miss_lots == 0:
+            impact_c: int | None = int(info["val_cents"])
+            val_txt = f"，账面挂账货值约 {_fmt_yuan_zh(impact_c)}"
+        elif can_scm_cost and info["has_val"] and miss_lots > 0:
+            impact_c = None
+            val_txt = (
+                f"，其中 {miss_lots} 批缺成本待核"
+                f"（已核部分货值约 {_fmt_yuan_zh(int(info['val_cents']))}，整仓货值待核）"
+            )
+        elif can_scm_cost and miss_lots > 0:
+            impact_c = None
+            val_txt = f"（{miss_lots} 批缺成本，账面货值待核）"
+        else:
+            impact_c = None
+            val_txt = ""
         alerts.append(
             {
                 "alert_key": f"dead_stock:{wh}",
@@ -1154,78 +1316,195 @@ def _detect_rep_anomalies(
         return [], {"team_median_sales_cents": None}
     ps = date.fromisoformat(filters.period_start)
     pe = date.fromisoformat(filters.period_end)
+    as_of_d = date.fromisoformat(filters.as_of_date)
     period_days = max(1, (pe - ps).days)
     prior_start = ps - timedelta(days=period_days)
 
-    rows = session.execute(
+    store_rows = session.execute(
         text(
             """
-            WITH cur AS (
-                SELECT a.rep_user_id,
-                       COUNT(DISTINCT o.billing_customer_id) AS cur_stores,
-                       SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
-                           * l.trade_qty * l.trade_unit_price_cents) AS cur_sales
+            WITH active_assign AS (
+                SELECT DISTINCT a.rep_user_id, a.customer_id
+                FROM std_assignments a
+                WHERE a.tenant_id = :t
+                  AND a.assignment_source IN ('erp_master', 'admin_grant')
+                  AND a.valid_from <= CAST(:as_of AS date)
+                  AND (a.valid_to IS NULL OR a.valid_to >= CAST(:as_of AS date))
+            ),
+            cur_events AS (
+                -- 本期正常销售行与带明细红冲行（排除被本期单头红冲抵消的本期原单）
+                SELECT COALESCE(o.delivery_store_id, o.billing_customer_id) AS store_id,
+                       (CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
+                           * l.trade_qty * l.trade_unit_price_cents AS amt_dec
                 FROM std_sales_orders o
                 JOIN std_sales_order_lines l ON l.order_id = o.order_id
-                JOIN std_assignments a
-                  ON a.tenant_id = o.tenant_id
-                 AND a.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
-                 AND a.valid_to IS NULL
                 WHERE o.tenant_id = :t
                   AND o.order_status = 'confirmed'
                   AND o.business_date >= :ps AND o.business_date < :pe
                   AND NOT l.is_free_gift
-                GROUP BY a.rep_user_id
+                  AND NOT (COALESCE(o.is_reversal, FALSE) = FALSE AND EXISTS (
+                      SELECT 1 FROM std_sales_orders rev0
+                      WHERE rev0.tenant_id = o.tenant_id
+                        AND rev0.order_status = 'confirmed'
+                        AND COALESCE(rev0.is_reversal, FALSE) = TRUE
+                        AND rev0.original_doc_id = o.order_id
+                        AND rev0.business_date >= :ps AND rev0.business_date < :pe
+                        AND NOT EXISTS (
+                            SELECT 1 FROM std_sales_order_lines rl0
+                            WHERE rl0.order_id = rev0.order_id
+                        )
+                  ))
+                UNION ALL
+                -- 跨期无明细单头红冲：红冲发生在本期、原单早于本期，按原单有效额在本期扣减
+                SELECT COALESCE(orig.delivery_store_id, orig.billing_customer_id) AS store_id,
+                       -(l.trade_qty * l.trade_unit_price_cents) AS amt_dec
+                FROM std_sales_orders rev
+                JOIN std_sales_orders orig
+                  ON orig.tenant_id = rev.tenant_id AND orig.order_id = rev.original_doc_id
+                JOIN std_sales_order_lines l ON l.order_id = orig.order_id
+                WHERE rev.tenant_id = :t
+                  AND rev.order_status = 'confirmed'
+                  AND COALESCE(rev.is_reversal, FALSE) = TRUE
+                  AND rev.original_doc_id IS NOT NULL
+                  AND rev.business_date >= :ps AND rev.business_date < :pe
+                  AND orig.order_status = 'confirmed'
+                  AND COALESCE(orig.is_reversal, FALSE) = FALSE
+                  AND orig.business_date < :ps
+                  AND NOT l.is_free_gift
+                  AND NOT EXISTS (
+                      SELECT 1 FROM std_sales_order_lines rl0
+                      WHERE rl0.order_id = rev.order_id
+                  )
             ),
-            prev AS (
-                SELECT a.rep_user_id,
-                       COUNT(DISTINCT o.billing_customer_id) AS prev_stores,
-                       SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
-                           * l.trade_qty * l.trade_unit_price_cents) AS prev_sales
+            prev_events AS (
+                SELECT COALESCE(o.delivery_store_id, o.billing_customer_id) AS store_id,
+                       (CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
+                           * l.trade_qty * l.trade_unit_price_cents AS amt_dec
                 FROM std_sales_orders o
                 JOIN std_sales_order_lines l ON l.order_id = o.order_id
-                JOIN std_assignments a
-                  ON a.tenant_id = o.tenant_id
-                 AND a.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
-                 AND a.valid_to IS NULL
                 WHERE o.tenant_id = :t
                   AND o.order_status = 'confirmed'
                   AND o.business_date >= :prior_s AND o.business_date < :ps
                   AND NOT l.is_free_gift
-                GROUP BY a.rep_user_id
+                  AND NOT (COALESCE(o.is_reversal, FALSE) = FALSE AND EXISTS (
+                      SELECT 1 FROM std_sales_orders rev0
+                      WHERE rev0.tenant_id = o.tenant_id
+                        AND rev0.order_status = 'confirmed'
+                        AND COALESCE(rev0.is_reversal, FALSE) = TRUE
+                        AND rev0.original_doc_id = o.order_id
+                        AND rev0.business_date >= :prior_s AND rev0.business_date < :ps
+                        AND NOT EXISTS (
+                            SELECT 1 FROM std_sales_order_lines rl0
+                            WHERE rl0.order_id = rev0.order_id
+                        )
+                  ))
+                UNION ALL
+                SELECT COALESCE(orig.delivery_store_id, orig.billing_customer_id) AS store_id,
+                       -(l.trade_qty * l.trade_unit_price_cents) AS amt_dec
+                FROM std_sales_orders rev
+                JOIN std_sales_orders orig
+                  ON orig.tenant_id = rev.tenant_id AND orig.order_id = rev.original_doc_id
+                JOIN std_sales_order_lines l ON l.order_id = orig.order_id
+                WHERE rev.tenant_id = :t
+                  AND rev.order_status = 'confirmed'
+                  AND COALESCE(rev.is_reversal, FALSE) = TRUE
+                  AND rev.original_doc_id IS NOT NULL
+                  AND rev.business_date >= :prior_s AND rev.business_date < :ps
+                  AND orig.order_status = 'confirmed'
+                  AND COALESCE(orig.is_reversal, FALSE) = FALSE
+                  AND orig.business_date < :prior_s
+                  AND NOT l.is_free_gift
+                  AND NOT EXISTS (
+                      SELECT 1 FROM std_sales_order_lines rl0
+                      WHERE rl0.order_id = rev.order_id
+                  )
+            ),
+            cur_store AS (
+                SELECT store_id, SUM(amt_dec) AS net_sales
+                FROM cur_events
+                GROUP BY store_id
+            ),
+            prev_store AS (
+                SELECT store_id, SUM(amt_dec) AS net_sales
+                FROM prev_events
+                GROUP BY store_id
             )
-            SELECT prev.rep_user_id,
-                   prev.prev_sales,
-                   prev.prev_stores,
-                   COALESCE(cur.cur_sales, 0) AS cur_sales,
-                   COALESCE(cur.cur_stores, 0) AS cur_stores
-            FROM prev
-            LEFT JOIN cur ON cur.rep_user_id = prev.rep_user_id
-            WHERE prev.prev_sales > 0
+            SELECT aa.rep_user_id,
+                   aa.customer_id AS store_id,
+                   COALESCE(ps.net_sales, 0) AS prev_sales,
+                   COALESCE(cs.net_sales, 0) AS cur_sales
+            FROM active_assign aa
+            LEFT JOIN prev_store ps ON ps.store_id = aa.customer_id
+            LEFT JOIN cur_store cs ON cs.store_id = aa.customer_id
+            WHERE COALESCE(ps.net_sales, 0) <> 0 OR COALESCE(cs.net_sales, 0) <> 0
             """
         ),
-        {"t": viewer.tenant_id, "ps": ps, "pe": pe, "prior_s": prior_start},
+        {
+            "t": viewer.tenant_id,
+            "ps": ps,
+            "pe": pe,
+            "prior_s": prior_start,
+            "as_of": as_of_d,
+        },
     ).mappings().all()
 
+    if not store_rows:
+        return [], {"team_median_sales_cents": None}
+
+    rep_acc: dict[str, dict[str, Any]] = {}
+    store_prev_map: dict[int, Decimal] = {}
+    store_cur_map: dict[int, Decimal] = {}
+    for sr in store_rows:
+        rep_id = str(sr["rep_user_id"])
+        sid = int(sr["store_id"])
+        p_dec = Decimal(str(sr["prev_sales"] or 0))
+        c_dec = Decimal(str(sr["cur_sales"] or 0))
+        store_prev_map[sid] = p_dec
+        store_cur_map[sid] = c_dec
+        ra = rep_acc.setdefault(
+            rep_id,
+            {
+                "prev_sales": Decimal(0),
+                "cur_sales": Decimal(0),
+                "prev_stores": 0,
+                "cur_stores": 0,
+                "store_ids": set(),
+            },
+        )
+        ra["prev_sales"] += p_dec
+        ra["cur_sales"] += c_dec
+        if p_dec > 0:
+            ra["prev_stores"] += 1
+        if c_dec > 0:
+            ra["cur_stores"] += 1
+        ra["store_ids"].add(sid)
+
+    rows = [
+        {"rep_user_id": rep_id, **info}
+        for rep_id, info in rep_acc.items()
+        if info["prev_sales"] > 0
+    ]
     if not rows:
         return [], {"team_median_sales_cents": None}
 
-    prev_vals = [round_cents_decimal(Decimal(str(r["prev_sales"] or 0))) for r in rows]
+    prev_vals = [round_cents_decimal(r["prev_sales"]) for r in rows]
     team_med = int(statistics.median(prev_vals)) if prev_vals else 0
     # 至少达到团队中位一半或 ¥5,000 基数才预警，避免实习生/兼职噪音
     min_base = max(500000, team_med // 2)
 
     alerts: list[dict[str, Any]] = []
+    flagged_store_ids: set[int] = set()
     for r in rows:
         rep = str(r["rep_user_id"])
-        prev_c = round_cents_decimal(Decimal(str(r["prev_sales"] or 0)))
-        cur_c = round_cents_decimal(Decimal(str(r["cur_sales"] or 0)))
+        prev_c = round_cents_decimal(r["prev_sales"])
+        cur_c = round_cents_decimal(r["cur_sales"])
         if prev_c < min_base or cur_c >= prev_c:
             continue
         drop_c = prev_c - cur_c
         drop_pct = round((drop_c / prev_c) * 100, 1)
         if drop_pct < 30.0:
             continue
+        flagged_store_ids.update(r["store_ids"])
         prev_st = int(r["prev_stores"] or 0)
         cur_st = int(r["cur_stores"] or 0)
         alerts.append(
@@ -1259,7 +1538,31 @@ def _detect_rep_anomalies(
         )
 
     alerts.sort(key=lambda a: -int(a["impact_cents"] or 0))
-    return alerts[:15], {"team_median_sales_cents": team_med}
+    top_alerts = alerts[:15]
+    top_reps = {str(a["entity_key"]) for a in top_alerts}
+    top_store_ids: set[int] = set()
+    for rep_id in top_reps:
+        top_store_ids.update(rep_acc[rep_id]["store_ids"])
+    deduped_drop_c = (
+        max(
+            0,
+            round_cents_decimal(
+                sum((store_prev_map.get(s, Decimal(0)) for s in top_store_ids), Decimal(0))
+                - sum((store_cur_map.get(s, Decimal(0)) for s in top_store_ids), Decimal(0))
+            ),
+        )
+        if top_store_ids
+        else 0
+    )
+    return top_alerts, {
+        "team_median_sales_cents": team_med,
+        "deduped_sales_drop_cents": deduped_drop_c,
+        "rep_store_map": {
+            rep_id: set(rep_acc[rep_id]["store_ids"]) for rep_id in top_reps
+        },
+        "store_prev_map": store_prev_map,
+        "store_cur_map": store_cur_map,
+    }
 
 
 _IMPACT_BASIS_BY_CATEGORY: dict[str, str] = {
@@ -1449,6 +1752,34 @@ def query_alert_radar(
         session, viewer, as_of, active_alerts, can_cost=can_cost
     )
 
+    rep_store_map_meta = rep_meta.pop("rep_store_map", None)
+    store_prev_meta = rep_meta.pop("store_prev_map", None)
+    store_cur_meta = rep_meta.pop("store_cur_map", None)
+    rep_meta.pop("deduped_sales_drop_cents", None)
+
+    def _deduped_rep_drop(rep_items: list[dict[str, Any]]) -> int:
+        if not rep_items:
+            return 0
+        if (
+            isinstance(rep_store_map_meta, dict)
+            and isinstance(store_prev_meta, dict)
+            and isinstance(store_cur_meta, dict)
+        ):
+            union_stores: set[int] = set()
+            for item in rep_items:
+                union_stores.update(rep_store_map_meta.get(str(item.get("entity_key") or ""), ()))
+            if union_stores:
+                return max(
+                    0,
+                    round_cents_decimal(
+                        sum((store_prev_meta.get(s, Decimal(0)) for s in union_stores), Decimal(0))
+                        - sum(
+                            (store_cur_meta.get(s, Decimal(0)) for s in union_stores), Decimal(0)
+                        )
+                    ),
+                )
+        return sum(int(a["impact_cents"] or 0) for a in rep_items)
+
     by_category: dict[str, dict[str, Any]] = {}
     for cat_key, cat_lbl in _CATEGORY_LABELS_ZH.items():
         if not is_staff and cat_key != "core_customer_drop":
@@ -1456,7 +1787,11 @@ def query_alert_radar(
         if not can_cost and cat_key == "price_inversion_margin_bleed":
             continue
         cat_items = [a for a in active_alerts if a["category"] == cat_key]
-        cat_impact = sum(int(a["impact_cents"] or 0) for a in cat_items)
+        cat_impact = (
+            _deduped_rep_drop(cat_items)
+            if cat_key == "rep_performance_anomaly"
+            else sum(int(a["impact_cents"] or 0) for a in cat_items)
+        )
         by_category[cat_key] = {
             "key": cat_key,
             "label": cat_lbl,
@@ -1494,8 +1829,9 @@ def query_alert_radar(
     inventory_value_impact_cents = _bucket_impact(
         {"near_expiry_unsellable", "expired_dead_stock_writeoff"}, is_staff and can_scm_cost
     )
-    # U06：销售下滑分项仅收人员异动环比差额；大户月度预估（毛利/月销）单列，严禁跨口径混加
-    sales_drop_impact_cents = _bucket_impact({"rep_performance_anomaly"}, True)
+    # U06：销售下滑分项仅收人员异动环比差额（共管门店按门店并集去重，绝不双计）
+    active_rep_items = [a for a in active_alerts if a["category"] == "rep_performance_anomaly"]
+    sales_drop_impact_cents = _deduped_rep_drop(active_rep_items)
     estimated_profit_impact_cents = (
         _bucket_estimated_core_drop(_IMPACT_LABEL_EST_MONTHLY_GP) if can_cost else None
     )
@@ -1524,9 +1860,12 @@ def query_alert_radar(
     # （预估与已实现可能重叠），多种口径并存时留空并在分项说明中披露。
     impacted_alerts = [a for a in active_alerts if a.get("impact_cents") is not None]
     impact_bases = {_impact_basis_of(a) for a in impacted_alerts}
-    total_impact_cents = (
-        sum(int(a["impact_cents"]) for a in impacted_alerts) if len(impact_bases) == 1 else None
-    )
+    if impact_bases == {"period_sales_delta"}:
+        total_impact_cents: int | None = sales_drop_impact_cents
+    elif len(impact_bases) == 1:
+        total_impact_cents = sum(int(a["impact_cents"]) for a in impacted_alerts)
+    else:
+        total_impact_cents = None
     critical_cnt = sum(1 for a in active_alerts if a["severity"] == "critical")
     followup_cnt = sum(
         1

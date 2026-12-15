@@ -396,6 +396,20 @@ def _rule_visible_for_role_read(rule: JudgmentRule, viewer_role: str) -> bool:
     return not (vr == "scm" and rule.visibility_tier not in {"public", "staff", "scm_cost"})
 
 
+def _norm_scope_token(value: Any) -> str:
+    return str(value or "").strip().casefold()
+
+
+def _rule_matches_scope(rule: JudgmentRule, scope_type: str, scope_value: str) -> bool:
+    rt = (rule.scope_type or "").strip().lower()
+    st = (scope_type or "").strip().lower()
+    if rt != st:
+        return False
+    if st == "company":
+        return True
+    return _norm_scope_token(rule.scope_value) == _norm_scope_token(scope_value)
+
+
 def list_judgment_rules(
     session: Session,
     tenant_id: str,
@@ -407,8 +421,20 @@ def list_judgment_rules(
     include_inactive: bool = False,
     as_of_date: date | None = None,
     limit: int = 50,
+    scope_type: str | None = None,
+    scope_value: str | None = None,
+    category: str | None = None,
+    store_id: str | None = None,
+    sku_id: str | None = None,
 ) -> list[JudgmentRule]:
-    """按调用者权限、有效期与权威优先级列出公司价值判断规则。"""
+    """按调用者权限、有效期与权威优先级列出公司价值判断规则。
+
+    查询范围对齐：
+    - 无品类/门店/SKU 筛选的全盘查询只适用 scope_type='company' 的公司级规则，
+      绝不把某一品类或门店的局部阈值错套全公司；
+    - 明确筛选某品类/门店/SKU 时只精准匹配对应 scope_type + scope_value 的规则，
+      不再把公司整体阈值套到局部切片上。
+    """
     vr = (viewer_role or "").strip().lower()
     eff_include_inactive = bool(include_inactive and vr in {"boss", "admin"})
     clauses = ["tenant_id = :t"]
@@ -451,14 +477,43 @@ def list_judgment_rules(
     rows = session.execute(text(sql), sql_params).mappings().all()
     rules = [_row_to_rule(r) for r in rows]
     filtered = [r for r in rules if _rule_visible_for_role_read(r, vr)]
-    if intent == "business_health_diagnosis":
-        # 公司级体检核对全公司底线，不能把某一品类或门店的阈值套在全盘数据上。
+
+    scope_filters: list[tuple[str, str]] = []
+    if scope_type is not None or scope_value is not None:
+        st_clean = (scope_type or "").strip().lower()
+        sv_clean = str(scope_value if scope_value is not None else "*").strip()
+        if st_clean in VALID_SCOPE_TYPES:
+            scope_filters.append((st_clean, sv_clean))
+    for st_key, val in (
+        ("category", category),
+        ("customer", store_id),
+        ("sku", sku_id),
+    ):
+        if val is not None and str(val).strip():
+            scope_filters.append((st_key, str(val).strip()))
+
+    if scope_filters:
+        filtered = [
+            rule
+            for rule in filtered
+            if any(_rule_matches_scope(rule, st, sv) for st, sv in scope_filters)
+        ]
+    elif intent is not None:
+        # 全盘查询（overview/sales/finance 等所有 intent）仅适用公司级规则；
+        # 不传 intent 的管理列表接口保持返回全部规则供老板维护。
         filtered = [rule for rule in filtered if rule.scope_type == "company"]
-    elif intent:
-        # 显式命中 intent 的排在最前，target_intents 为空的通用域规则次之
-        matched_exact = [r for r in filtered if intent in r.target_intents]
-        matched_general = [r for r in filtered if not r.target_intents]
-        filtered = matched_exact + matched_general
+
+    if intent:
+        if intent == "business_health_diagnosis":
+            # 全盘体检必须核对全部已配置公司底线，不因 target_intents 未列该意图而漏检
+            matched_exact = [r for r in filtered if intent in r.target_intents]
+            rest = [r for r in filtered if intent not in r.target_intents]
+            filtered = matched_exact + rest
+        else:
+            # 显式命中 intent 的排在最前，target_intents 为空的通用域规则次之
+            matched_exact = [r for r in filtered if intent in r.target_intents]
+            matched_general = [r for r in filtered if not r.target_intents]
+            filtered = matched_exact + matched_general
     return filtered[: int(params["lim"])]
 
 

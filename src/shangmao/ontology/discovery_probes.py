@@ -180,6 +180,7 @@ def detect_centralized_clerks(
         date_cond += " AND o.business_date <= :d1"
         params["d1"] = window_end
 
+    params["d1"] = window_end
     rows = session.execute(
         text(
             "SELECT o.order_id, COALESCE(NULLIF(btrim(a.salesman_ref), ''), btrim(a.creator_ref))"
@@ -192,7 +193,9 @@ def detect_centralized_clerks(
             " LEFT JOIN std_assignments asn"
             "   ON asn.tenant_id = o.tenant_id"
             "  AND asn.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)"
-            "  AND asn.valid_to IS NULL"
+            "  AND asn.valid_from <= COALESCE(CAST(:d1 AS date), CURRENT_DATE)"
+            "  AND (asn.valid_to IS NULL"
+            "       OR asn.valid_to >= COALESCE(CAST(:d1 AS date), CURRENT_DATE))"
             "  AND asn.assignment_source = 'erp_master'"
             " WHERE o.tenant_id = :t"
             "   AND o.order_status = 'confirmed'"
@@ -334,9 +337,10 @@ def probe_ownership_alignment(
             "           AS master_cnt,"
             "       COUNT(*) FILTER (WHERE assignment_source = 'legacy_unknown') AS legacy_cnt"
             " FROM std_assignments"
-            " WHERE tenant_id = :t AND valid_to IS NULL"
+            " WHERE tenant_id = :t"
+            "   AND valid_from <= :d1 AND (valid_to IS NULL OR valid_to >= :d1)"
         ),
-        {"t": tenant_id},
+        {"t": tenant_id, "d1": end_d},
     ).one()
     active_master_assignments = int(asn_cov[0] or 0)
     active_legacy_assignments = int(asn_cov[1] or 0)
@@ -347,12 +351,41 @@ def probe_ownership_alignment(
     # 3) 金额聚合子查询下推日期窗与可选 customer_ids 过滤，杜绝全表扫描。
     rows = session.execute(
         text(
-            "WITH scoped_orders AS ("
+            "WITH rev_order AS ("
+            "    SELECT rv.original_doc_id AS order_id,"
+            "           BOOL_OR(rl.line_id IS NULL) AS has_header_rev,"
+            "           COALESCE(SUM(CASE WHEN rl.line_id IS NOT NULL AND NOT rl.is_free_gift"
+            "                             THEN rl.base_qty ELSE 0 END), 0) AS rev_qty,"
+            "           COALESCE(SUM(CASE WHEN rl.line_id IS NOT NULL AND NOT rl.is_free_gift"
+            "                             THEN rl.trade_qty * rl.trade_unit_price_cents"
+            "                             ELSE 0 END), 0) AS rev_amt"
+            "    FROM std_sales_orders rv"
+            "    LEFT JOIN std_sales_order_lines rl ON rl.order_id = rv.order_id"
+            "    WHERE rv.tenant_id = :t AND rv.is_reversal"
+            "      AND rv.order_status = 'confirmed'"
+            "      AND rv.original_doc_id IS NOT NULL"
+            "      AND rv.business_date <= :d1"
+            "    GROUP BY rv.original_doc_id"
+            "), orig_agg AS ("
+            "    SELECT o.order_id,"
+            "           SUM(CASE WHEN NOT l.is_free_gift THEN l.base_qty ELSE 0 END) AS orig_qty,"
+            "           SUM(CASE WHEN NOT l.is_free_gift"
+            "                    THEN l.trade_qty * l.trade_unit_price_cents ELSE 0 END)"
+            "               AS orig_amt"
+            "    FROM std_sales_orders o"
+            "    JOIN std_sales_order_lines l ON l.order_id = o.order_id"
+            "    WHERE o.tenant_id = :t AND o.order_status = 'confirmed' AND NOT o.is_reversal"
+            "      AND o.business_date >= :d0 AND o.business_date <= :d1"
+            "    GROUP BY o.order_id"
+            "), scoped_orders AS ("
             "    SELECT o.order_id, c.customer_id, c.source_system, c.external_code, c.name,"
             "           asn.rep_user_id AS nominal_rep,"
             "           COALESCE(NULLIF(btrim(act.salesman_ref), ''), btrim(act.creator_ref))"
-            "               AS raw_actor"
+            "               AS raw_actor,"
+            "           GREATEST(oa.orig_amt - COALESCE(ro.rev_amt, 0), 0) AS amt_cents"
             "    FROM std_sales_orders o"
+            "    JOIN orig_agg oa ON oa.order_id = o.order_id"
+            "    LEFT JOIN rev_order ro ON ro.order_id = o.order_id"
             "    JOIN std_sales_order_actors act"
             "      ON act.tenant_id = o.tenant_id AND act.order_id = o.order_id"
             "    JOIN std_customers c"
@@ -361,29 +394,23 @@ def probe_ownership_alignment(
             "    JOIN std_assignments asn"
             "      ON asn.tenant_id = c.tenant_id"
             "     AND asn.customer_id = c.customer_id"
-            "     AND asn.valid_to IS NULL"
+            "     AND asn.valid_from <= :d1"
+            "     AND (asn.valid_to IS NULL OR asn.valid_to >= :d1)"
             "     AND asn.assignment_source = 'erp_master'"
             "    WHERE o.tenant_id = :t"
             "      AND o.order_status = 'confirmed'"
             "      AND NOT o.is_reversal"
             "      AND c.key_quality = 'external_code'"
             "      AND o.business_date >= :d0 AND o.business_date <= :d1"
+            "      AND oa.orig_qty > 0"
+            "      AND NOT COALESCE(ro.has_header_rev, FALSE)"
+            "      AND COALESCE(ro.rev_qty, 0) < oa.orig_qty"
             f"     {cid_filter}"
-            "), ord_val AS ("
-            "    SELECT l.order_id,"
-            "           SUM(CASE WHEN NOT l.is_free_gift"
-            "                    THEN l.trade_qty * l.trade_unit_price_cents ELSE 0 END)"
-            "           AS amt_cents"
-            "    FROM std_sales_order_lines l"
-            "    WHERE l.tenant_id = :t"
-            "      AND l.order_id IN (SELECT DISTINCT order_id FROM scoped_orders)"
-            "    GROUP BY l.order_id"
             ")"
             " SELECT so.customer_id, so.source_system, so.external_code, so.name,"
             "        so.nominal_rep, so.order_id, so.raw_actor,"
-            "        COALESCE(ov.amt_cents, 0) AS order_amt_cents"
+            "        COALESCE(so.amt_cents, 0) AS order_amt_cents"
             " FROM scoped_orders so"
-            " LEFT JOIN ord_val ov ON ov.order_id = so.order_id"
         ),
         params,
     ).all()
@@ -703,28 +730,49 @@ def probe_boss_day1_fact_exemptions(
     }
 
     # 统一取 v_canonical_customers.canonical_key（与 alert_radar / 流程白名单函数同键）
-    # 1) 赠品行数量/折算笔数 Top 5 客户
+    # 1) 赠品行数量/折算笔数 Top 5 客户（剔除单头红冲并扣减明细红冲赠品量）
     gift_rows = session.execute(
         text(
-            "SELECT c.customer_id, c.external_code, c.name, vc.canonical_key,"
-            "       COUNT(DISTINCT o.order_id) AS gift_order_cnt,"
-            "       SUM(l.base_qty) AS gift_base_qty"
-            " FROM std_sales_orders o"
-            " JOIN std_sales_order_lines l ON l.order_id = o.order_id"
-            " JOIN std_customers c"
-            "   ON c.tenant_id = o.tenant_id"
-            "  AND c.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)"
+            "WITH rev_gift AS ("
+            "    SELECT rv.original_doc_id AS order_id,"
+            "           BOOL_OR(rl.line_id IS NULL) AS has_header_rev,"
+            "           COALESCE(SUM(CASE WHEN rl.line_id IS NOT NULL AND rl.is_free_gift = TRUE"
+            "                             THEN rl.base_qty ELSE 0 END), 0) AS rev_gift_qty"
+            "    FROM std_sales_orders rv"
+            "    LEFT JOIN std_sales_order_lines rl ON rl.order_id = rv.order_id"
+            "    WHERE rv.tenant_id = :t AND rv.is_reversal"
+            "      AND rv.order_status = 'confirmed'"
+            "      AND rv.original_doc_id IS NOT NULL"
+            "      AND rv.business_date <= :d"
+            "    GROUP BY rv.original_doc_id"
+            "), ord_gift AS ("
+            "    SELECT o.order_id,"
+            "           COALESCE(o.delivery_store_id, o.billing_customer_id) AS cid,"
+            "           SUM(l.base_qty) - COALESCE(rg.rev_gift_qty, 0) AS net_gift_qty"
+            "    FROM std_sales_orders o"
+            "    JOIN std_sales_order_lines l ON l.order_id = o.order_id"
+            "    LEFT JOIN rev_gift rg ON rg.order_id = o.order_id"
+            "    WHERE o.tenant_id = :t"
+            "      AND o.order_status = 'confirmed'"
+            "      AND NOT o.is_reversal"
+            "      AND o.business_date <= :d"
+            "      AND l.is_free_gift = TRUE"
+            "      AND NOT COALESCE(rg.has_header_rev, FALSE)"
+            "    GROUP BY o.order_id, cid, rg.rev_gift_qty"
+            ")"
+            " SELECT c.customer_id, c.external_code, c.name, vc.canonical_key,"
+            "        COUNT(DISTINCT og.order_id) AS gift_order_cnt,"
+            "        SUM(og.net_gift_qty) AS gift_base_qty"
+            " FROM ord_gift og"
+            " JOIN std_customers c ON c.tenant_id = :t AND c.customer_id = og.cid"
             " JOIN v_canonical_customers vc"
             "   ON vc.tenant_id = c.tenant_id AND vc.customer_id = c.customer_id"
-            " WHERE o.tenant_id = :t"
-            "   AND o.order_status = 'confirmed'"
-            "   AND NOT o.is_reversal"
-            "   AND l.is_free_gift = TRUE"
+            " WHERE og.net_gift_qty > 0"
             " GROUP BY c.customer_id, c.external_code, c.name, vc.canonical_key"
             " ORDER BY gift_base_qty DESC, gift_order_cnt DESC, c.customer_id"
             " LIMIT 10"
         ),
-        {"t": tenant_id},
+        {"t": tenant_id, "d": ref_day},
     ).all()
     top_gifts = [
         {
@@ -744,22 +792,45 @@ def probe_boss_day1_fact_exemptions(
         for r in gift_rows
     ][:5]
 
-    # 2) 单笔最大成交额 Top 5 客户
+    # 2) 单笔最大成交额 Top 5 客户（剔除单头与全额红冲，部分红冲按净额）
     big_order_rows = session.execute(
         text(
-            "WITH ord_totals AS ("
+            "WITH rev_order AS ("
+            "    SELECT rv.original_doc_id AS order_id,"
+            "           BOOL_OR(rl.line_id IS NULL) AS has_header_rev,"
+            "           COALESCE(SUM(CASE WHEN rl.line_id IS NOT NULL AND NOT rl.is_free_gift"
+            "                             THEN rl.base_qty ELSE 0 END), 0) AS rev_qty,"
+            "           COALESCE(SUM(CASE WHEN rl.line_id IS NOT NULL AND NOT rl.is_free_gift"
+            "                             THEN rl.trade_qty * rl.trade_unit_price_cents"
+            "                             ELSE 0 END), 0) AS rev_amt"
+            "    FROM std_sales_orders rv"
+            "    LEFT JOIN std_sales_order_lines rl ON rl.order_id = rv.order_id"
+            "    WHERE rv.tenant_id = :t AND rv.is_reversal"
+            "      AND rv.order_status = 'confirmed'"
+            "      AND rv.original_doc_id IS NOT NULL"
+            "      AND rv.business_date <= :d"
+            "    GROUP BY rv.original_doc_id"
+            "), ord_totals AS ("
             "    SELECT o.order_id,"
             "           COALESCE(o.delivery_store_id, o.billing_customer_id) AS cid,"
             "           o.doc_no, o.business_date,"
-            "           SUM(CASE WHEN NOT l.is_free_gift"
-            "                    THEN l.trade_qty * l.trade_unit_price_cents ELSE 0 END)"
-            "           AS amt_cents"
+            "           SUM(CASE WHEN NOT l.is_free_gift THEN l.base_qty ELSE 0 END) AS orig_qty,"
+            "           GREATEST("
+            "               SUM(CASE WHEN NOT l.is_free_gift"
+            "                        THEN l.trade_qty * l.trade_unit_price_cents ELSE 0 END)"
+            "               - COALESCE(ro.rev_amt, 0), 0"
+            "           ) AS amt_cents,"
+            "           COALESCE(ro.has_header_rev, FALSE) AS has_header_rev,"
+            "           COALESCE(ro.rev_qty, 0) AS rev_qty"
             "    FROM std_sales_orders o"
             "    JOIN std_sales_order_lines l ON l.order_id = o.order_id"
+            "    LEFT JOIN rev_order ro ON ro.order_id = o.order_id"
             "    WHERE o.tenant_id = :t"
             "      AND o.order_status = 'confirmed'"
             "      AND NOT o.is_reversal"
-            "    GROUP BY o.order_id, cid, o.doc_no, o.business_date"
+            "      AND o.business_date <= :d"
+            "    GROUP BY o.order_id, cid, o.doc_no, o.business_date,"
+            "             ro.rev_amt, ro.has_header_rev, ro.rev_qty"
             ")"
             " SELECT c.customer_id, c.external_code, c.name, vc.canonical_key,"
             "        MAX(ot.amt_cents) AS max_order_cents,"
@@ -768,12 +839,13 @@ def probe_boss_day1_fact_exemptions(
             " JOIN std_customers c ON c.tenant_id = :t AND c.customer_id = ot.cid"
             " JOIN v_canonical_customers vc"
             "   ON vc.tenant_id = c.tenant_id AND vc.customer_id = c.customer_id"
-            " WHERE ot.amt_cents > 0"
+            " WHERE ot.amt_cents > 0 AND ot.orig_qty > 0"
+            "   AND NOT ot.has_header_rev AND ot.rev_qty < ot.orig_qty"
             " GROUP BY c.customer_id, c.external_code, c.name, vc.canonical_key"
             " ORDER BY max_order_cents DESC, c.customer_id"
             " LIMIT 5"
         ),
-        {"t": tenant_id},
+        {"t": tenant_id, "d": ref_day},
     ).all()
     top_big_orders = [
         {
@@ -793,28 +865,54 @@ def probe_boss_day1_fact_exemptions(
         for r in big_order_rows
     ]
 
-    # 3) 系统已标记连锁总部 / 二批商客户
+    # 3) 系统已标记连锁总部 / 二批商客户（剔除已红冲原单并扣减部分红冲净额）
     special_role_rows = session.execute(
         text(
-            "SELECT c.customer_id, c.external_code, c.name, c.customer_role, vc.canonical_key,"
-            "       COALESCE(SUM(CASE WHEN NOT l.is_free_gift"
-            "                         THEN l.trade_qty * l.trade_unit_price_cents ELSE 0 END), 0)"
-            "       AS total_sales_cents"
+            "WITH rev_order AS ("
+            "    SELECT rv.original_doc_id AS order_id,"
+            "           BOOL_OR(rl.line_id IS NULL) AS has_header_rev,"
+            "           COALESCE(SUM(CASE WHEN rl.line_id IS NOT NULL AND NOT rl.is_free_gift"
+            "                             THEN rl.base_qty ELSE 0 END), 0) AS rev_qty,"
+            "           COALESCE(SUM(CASE WHEN rl.line_id IS NOT NULL AND NOT rl.is_free_gift"
+            "                             THEN rl.trade_qty * rl.trade_unit_price_cents"
+            "                             ELSE 0 END), 0) AS rev_amt"
+            "    FROM std_sales_orders rv"
+            "    LEFT JOIN std_sales_order_lines rl ON rl.order_id = rv.order_id"
+            "    WHERE rv.tenant_id = :t AND rv.is_reversal"
+            "      AND rv.order_status = 'confirmed'"
+            "      AND rv.original_doc_id IS NOT NULL"
+            "      AND rv.business_date <= :d"
+            "    GROUP BY rv.original_doc_id"
+            "), net_orders AS ("
+            "    SELECT COALESCE(o.delivery_store_id, o.billing_customer_id) AS cid,"
+            "           GREATEST("
+            "               SUM(CASE WHEN NOT l.is_free_gift"
+            "                        THEN l.trade_qty * l.trade_unit_price_cents ELSE 0 END)"
+            "               - COALESCE(ro.rev_amt, 0), 0"
+            "           ) AS net_amt"
+            "    FROM std_sales_orders o"
+            "    JOIN std_sales_order_lines l ON l.order_id = o.order_id"
+            "    LEFT JOIN rev_order ro ON ro.order_id = o.order_id"
+            "    WHERE o.tenant_id = :t AND o.order_status = 'confirmed' AND NOT o.is_reversal"
+            "      AND o.business_date <= :d"
+            "      AND NOT COALESCE(ro.has_header_rev, FALSE)"
+            "    GROUP BY o.order_id, cid, ro.rev_amt, ro.rev_qty"
+            "    HAVING SUM(CASE WHEN NOT l.is_free_gift THEN l.base_qty ELSE 0 END)"
+            "           > COALESCE(ro.rev_qty, 0)"
+            ")"
+            " SELECT c.customer_id, c.external_code, c.name, c.customer_role, vc.canonical_key,"
+            "        COALESCE(SUM(no.net_amt), 0) AS total_sales_cents"
             " FROM std_customers c"
             " JOIN v_canonical_customers vc"
             "   ON vc.tenant_id = c.tenant_id AND vc.customer_id = c.customer_id"
-            " LEFT JOIN std_sales_orders o"
-            "   ON o.tenant_id = c.tenant_id"
-            "  AND COALESCE(o.delivery_store_id, o.billing_customer_id) = c.customer_id"
-            "  AND o.order_status = 'confirmed' AND NOT o.is_reversal"
-            " LEFT JOIN std_sales_order_lines l ON l.order_id = o.order_id"
+            " LEFT JOIN net_orders no ON no.cid = c.customer_id"
             " WHERE c.tenant_id = :t"
             "   AND c.customer_role IN ('chain_hq', 'sub_distributor')"
             " GROUP BY c.customer_id, c.external_code, c.name, c.customer_role, vc.canonical_key"
             " ORDER BY total_sales_cents DESC, c.customer_id"
             " LIMIT 5"
         ),
-        {"t": tenant_id},
+        {"t": tenant_id, "d": ref_day},
     ).all()
     special_roles = [
         {
@@ -848,21 +946,61 @@ def probe_objective_baseline_facts(
     as_of_date: date | None = None,
 ) -> dict[str, Any]:
     """补充客观底盘（默认折叠）：门店帕累托 A/B/C + 可选应收余额 Top & 超期仍发货（零虚构 DSO）。"""
+    as_of = as_of_date
+    if as_of is None:
+        max_order_date = session.scalar(
+            text(
+                "SELECT MAX(business_date) FROM std_sales_orders"
+                " WHERE tenant_id = :t AND order_status = 'confirmed' AND NOT is_reversal"
+            ),
+            {"t": tenant_id},
+        )
+        as_of = max_order_date if isinstance(max_order_date, date) else date.today()
     sales_rows = session.execute(
         text(
-            "SELECT COALESCE(o.delivery_store_id, o.billing_customer_id) AS cid,"
-            "       SUM(CASE WHEN NOT l.is_free_gift"
-            "                THEN l.trade_qty * l.trade_unit_price_cents ELSE 0 END) AS amt_cents,"
-            "       MAX(o.business_date) AS last_date"
-            " FROM std_sales_orders o"
-            " JOIN std_sales_order_lines l ON l.order_id = o.order_id"
-            " WHERE o.tenant_id = :t AND o.order_status = 'confirmed' AND NOT o.is_reversal"
-            " GROUP BY 1"
-            " HAVING SUM(CASE WHEN NOT l.is_free_gift"
-            "                 THEN l.trade_qty * l.trade_unit_price_cents ELSE 0 END) > 0"
+            "WITH rev_order AS ("
+            "    SELECT rv.original_doc_id AS order_id,"
+            "           BOOL_OR(rl.line_id IS NULL) AS has_header_rev,"
+            "           COALESCE(SUM(CASE WHEN rl.line_id IS NOT NULL AND NOT rl.is_free_gift"
+            "                             THEN rl.base_qty ELSE 0 END), 0) AS rev_qty,"
+            "           COALESCE(SUM(CASE WHEN rl.line_id IS NOT NULL AND NOT rl.is_free_gift"
+            "                             THEN rl.trade_qty * rl.trade_unit_price_cents"
+            "                             ELSE 0 END), 0) AS rev_amt"
+            "    FROM std_sales_orders rv"
+            "    LEFT JOIN std_sales_order_lines rl ON rl.order_id = rv.order_id"
+            "    WHERE rv.tenant_id = :t AND rv.is_reversal"
+            "      AND rv.order_status = 'confirmed'"
+            "      AND rv.original_doc_id IS NOT NULL"
+            "      AND rv.business_date <= :as_of"
+            "    GROUP BY rv.original_doc_id"
+            "), ord_agg AS ("
+            "    SELECT o.order_id,"
+            "           COALESCE(o.delivery_store_id, o.billing_customer_id) AS cid,"
+            "           o.business_date,"
+            "           SUM(CASE WHEN NOT l.is_free_gift THEN l.base_qty ELSE 0 END) AS orig_qty,"
+            "           GREATEST("
+            "               SUM(CASE WHEN NOT l.is_free_gift"
+            "                        THEN l.trade_qty * l.trade_unit_price_cents ELSE 0 END)"
+            "               - COALESCE(ro.rev_amt, 0), 0"
+            "           ) AS net_amt,"
+            "           COALESCE(ro.has_header_rev, FALSE) AS has_header_rev,"
+            "           COALESCE(ro.rev_qty, 0) AS rev_qty"
+            "    FROM std_sales_orders o"
+            "    JOIN std_sales_order_lines l ON l.order_id = o.order_id"
+            "    LEFT JOIN rev_order ro ON ro.order_id = o.order_id"
+            "    WHERE o.tenant_id = :t AND o.order_status = 'confirmed' AND NOT o.is_reversal"
+            "      AND o.business_date <= :as_of"
+            "    GROUP BY o.order_id, cid, o.business_date,"
+            "             ro.rev_amt, ro.has_header_rev, ro.rev_qty"
+            ")"
+            " SELECT cid, SUM(net_amt) AS amt_cents, MAX(business_date) AS last_date"
+            " FROM ord_agg"
+            " WHERE orig_qty > 0 AND NOT has_header_rev AND rev_qty < orig_qty"
+            " GROUP BY cid"
+            " HAVING SUM(net_amt) > 0"
             " ORDER BY amt_cents DESC"
         ),
-        {"t": tenant_id},
+        {"t": tenant_id, "as_of": as_of},
     ).all()
 
     total_gmv = sum(int(r[1] or 0) for r in sales_rows)
@@ -879,10 +1017,7 @@ def probe_objective_baseline_facts(
             tier_counts["C"] += 1
         cum += amt
 
-    ref_day = as_of_date or max(
-        (r[2] for r in sales_rows if isinstance(r[2], date)),
-        default=date.today(),
-    )
+    ref_day = as_of
     lifecycle = {"active_30d": 0, "cooling_31_60d": 0, "dormant_over_60d": 0}
     for _cid, _amt, ld in sales_rows:
         if not isinstance(ld, date):
@@ -897,32 +1032,62 @@ def probe_objective_baseline_facts(
 
     # 可选应收快照：仅出客观应收 Top 与超期仍发货清单（绝不虚构 DSO 数字）
     latest_ar_date = session.scalar(
-        text("SELECT MAX(snapshot_date) FROM std_ar_snapshots WHERE tenant_id = :t"),
-        {"t": tenant_id},
+        text(
+            "SELECT MAX(snapshot_date) FROM std_ar_snapshots"
+            " WHERE tenant_id = :t AND snapshot_date <= :as_of"
+        ),
+        {"t": tenant_id, "as_of": as_of},
     )
     ar_top: list[dict[str, Any]] = []
     overdue_still_shipping: list[dict[str, Any]] = []
+    overdue_pending: list[dict[str, Any]] = []
     if isinstance(latest_ar_date, date):
         ar_rows = session.execute(
             text(
-                "SELECT c.customer_id, c.name, a.balance_cents, c.payment_term_days,"
-                "       (SELECT MAX(o.business_date) FROM std_sales_orders o"
-                "        WHERE o.tenant_id = a.tenant_id"
-                "          AND COALESCE(o.delivery_store_id, o.billing_customer_id) = c.customer_id"
-                "          AND o.order_status = 'confirmed' AND NOT o.is_reversal)"
-                "       AS last_order_date"
+                "WITH rev_order AS ("
+                "  SELECT rv.original_doc_id AS order_id,"
+                "         BOOL_OR(rl.line_id IS NULL) AS has_header_rev,"
+                "         COALESCE(SUM(CASE WHEN rl.line_id IS NOT NULL AND NOT rl.is_free_gift"
+                "                           THEN rl.base_qty ELSE 0 END), 0) AS rev_qty"
+                "  FROM std_sales_orders rv"
+                "  LEFT JOIN std_sales_order_lines rl ON rl.order_id = rv.order_id"
+                "  WHERE rv.tenant_id = :t AND rv.is_reversal"
+                "    AND rv.order_status = 'confirmed'"
+                "    AND rv.original_doc_id IS NOT NULL"
+                "    AND rv.business_date <= :as_of"
+                "  GROUP BY rv.original_doc_id"
+                "), valid_last_orders AS ("
+                "  SELECT COALESCE(o.delivery_store_id, o.billing_customer_id) AS cid,"
+                "         MAX(o.business_date) AS last_order_date"
+                "  FROM std_sales_orders o"
+                "  JOIN std_sales_order_lines l ON l.order_id = o.order_id"
+                "  LEFT JOIN rev_order ro ON ro.order_id = o.order_id"
+                "  WHERE o.tenant_id = :t AND o.order_status = 'confirmed' AND NOT o.is_reversal"
+                "    AND o.business_date <= :as_of"
+                "    AND NOT COALESCE(ro.has_header_rev, FALSE)"
+                "  GROUP BY o.order_id, cid, ro.rev_qty"
+                "  HAVING SUM(CASE WHEN NOT l.is_free_gift THEN l.base_qty ELSE 0 END)"
+                "         > COALESCE(ro.rev_qty, 0)"
+                "), cust_last_order AS ("
+                "  SELECT cid, MAX(last_order_date) AS last_order_date"
+                "  FROM valid_last_orders GROUP BY cid"
+                ")"
+                " SELECT c.customer_id, c.name, a.balance_cents, c.payment_term_days,"
+                "        clo.last_order_date"
                 " FROM std_ar_snapshots a"
                 " JOIN std_customers c"
                 "   ON c.tenant_id = a.tenant_id AND c.customer_id = a.customer_id"
+                " LEFT JOIN cust_last_order clo ON clo.cid = c.customer_id"
                 " WHERE a.tenant_id = :t AND a.snapshot_date = :sd AND a.balance_cents > 0"
                 " ORDER BY a.balance_cents DESC, c.customer_id"
                 " LIMIT 10"
             ),
-            {"t": tenant_id, "sd": latest_ar_date},
+            {"t": tenant_id, "sd": latest_ar_date, "as_of": as_of},
         ).all()
         for cid_raw, cname, bal, term_days, last_od in ar_rows:
+            cid = int(cid_raw)
             item = {
-                "customer_id": int(cid_raw),
+                "customer_id": cid,
                 "customer_name": str(cname),
                 "ar_balance_cents": int(bal or 0),
                 "payment_term_days": int(term_days) if term_days is not None else None,
@@ -930,8 +1095,96 @@ def probe_objective_baseline_facts(
             }
             if len(ar_top) < 5:
                 ar_top.append(item)
-            if isinstance(last_od, date) and (latest_ar_date - last_od).days <= 14:
+            if not isinstance(last_od, date) or (latest_ar_date - last_od).days > 14:
+                continue
+            term_val = int(term_days) if term_days is not None else None
+            if term_val is None or term_val <= 0:
+                overdue_pending.append(item)
+                continue
+            overdue_cutoff = latest_ar_date - timedelta(days=term_val)
+            # 持续欠款证据：截止日前有正余额快照且至 :sd 期间不存在已清零（<= 0）快照
+            has_old_ar = bool(
+                session.scalar(
+                    text(
+                        "SELECT EXISTS("
+                        "  SELECT 1 FROM std_ar_snapshots a2"
+                        "  WHERE a2.tenant_id = :t AND a2.customer_id = :cid"
+                        "    AND a2.snapshot_date <= :cut AND a2.snapshot_date < :sd"
+                        "    AND a2.balance_cents > 0"
+                        "    AND NOT EXISTS ("
+                        "      SELECT 1 FROM std_ar_snapshots a3"
+                        "      WHERE a3.tenant_id = :t AND a3.customer_id = :cid"
+                        "        AND a3.snapshot_date > a2.snapshot_date"
+                        "        AND a3.snapshot_date < :sd"
+                        "        AND a3.balance_cents <= 0"
+                        "    ))"
+                    ),
+                    {"t": tenant_id, "cid": cid, "cut": overdue_cutoff, "sd": latest_ar_date},
+                )
+            )
+            has_old_unsettled_order = False
+            if not has_old_ar:
+                has_old_unsettled_order = bool(
+                    session.scalar(
+                        text(
+                            "WITH rev_order AS ("
+                            "  SELECT rv.original_doc_id AS order_id,"
+                            "         BOOL_OR(rl.line_id IS NULL) AS has_header_rev,"
+                            "         COALESCE(SUM(CASE WHEN rl.line_id IS NOT NULL"
+                            "           AND NOT rl.is_free_gift THEN rl.base_qty ELSE 0 END), 0)"
+                            "           AS rev_qty,"
+                            "         COALESCE(SUM(CASE WHEN rl.line_id IS NOT NULL"
+                            "                           AND NOT rl.is_free_gift"
+                            "                           THEN rl.trade_qty"
+                            "                                * rl.trade_unit_price_cents"
+                            "                           ELSE 0 END), 0) AS rev_amt"
+                            "  FROM std_sales_orders rv"
+                            "  LEFT JOIN std_sales_order_lines rl ON rl.order_id = rv.order_id"
+                            "  WHERE rv.tenant_id = :t AND rv.is_reversal"
+                            "    AND rv.order_status = 'confirmed'"
+                            "    AND rv.original_doc_id IS NOT NULL"
+                            "    AND rv.business_date <= :sd"
+                            "  GROUP BY rv.original_doc_id"
+                            ")"
+                            " SELECT EXISTS ("
+                            "  SELECT 1 FROM ("
+                            "    SELECT o.order_id,"
+                            "           GREATEST("
+                            "               SUM(CASE WHEN NOT l.is_free_gift"
+                            "                        THEN l.trade_qty * l.trade_unit_price_cents"
+                            "                        ELSE 0 END) - COALESCE(ro.rev_amt, 0), 0"
+                            "           ) AS amt_cents"
+                            "    FROM std_sales_orders o"
+                            "    JOIN std_sales_order_lines l ON l.order_id = o.order_id"
+                            "    LEFT JOIN rev_order ro ON ro.order_id = o.order_id"
+                            "    WHERE o.tenant_id = :t"
+                            "      AND COALESCE(o.delivery_store_id, o.billing_customer_id) = :cid"
+                            "      AND o.order_status = 'confirmed' AND NOT o.is_reversal"
+                            "      AND o.business_date <= :cut"
+                            "      AND NOT COALESCE(ro.has_header_rev, FALSE)"
+                            "    GROUP BY o.order_id, ro.rev_qty, ro.rev_amt"
+                            "    HAVING SUM(CASE WHEN NOT l.is_free_gift"
+                            "                    THEN l.base_qty ELSE 0 END)"
+                            "           > COALESCE(ro.rev_qty, 0)"
+                            "  ) oo"
+                            "  WHERE oo.amt_cents > COALESCE(("
+                            "    SELECT SUM(pa.amount_cents)"
+                            "    FROM std_payment_allocations pa"
+                            "    JOIN std_payments p"
+                            "      ON p.payment_id = pa.payment_id"
+                            "     AND p.tenant_id = pa.tenant_id"
+                            "    WHERE pa.tenant_id = :t AND pa.order_id = oo.order_id"
+                            "      AND p.business_date <= :sd"
+                            "  ), 0)"
+                            ")"
+                        ),
+                        {"t": tenant_id, "cid": cid, "cut": overdue_cutoff, "sd": latest_ar_date},
+                    )
+                )
+            if has_old_ar or has_old_unsettled_order:
                 overdue_still_shipping.append(item)
+            else:
+                overdue_pending.append(item)
 
     return {
         "as_of_date": ref_day.isoformat(),
@@ -942,6 +1195,7 @@ def probe_objective_baseline_facts(
         ),
         "ar_top_customers": ar_top,
         "overdue_still_shipping": overdue_still_shipping[:5],
+        "overdue_still_shipping_pending": overdue_pending[:5],
     }
 
 
@@ -965,6 +1219,7 @@ def build_l1_onboarding_cards(
     if viewer_role not in ("boss", "finance", "admin"):
         folded["ar_top_customers"] = []
         folded["overdue_still_shipping"] = []
+        folded["overdue_still_shipping_pending"] = []
         folded["ar_snapshot_date"] = None
 
     active_exc_rows = session.execute(

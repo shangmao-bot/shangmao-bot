@@ -20,7 +20,10 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from shangmao.reconcile.cost_evidence import COSTED_SALES_LINES_SQL
+from shangmao.reconcile.cost_evidence import (
+    COSTED_SALES_LINES_SQL,
+    over_returned_source_lines_sql,
+)
 
 
 def fee_fetch_failed_for_period(
@@ -49,6 +52,28 @@ def return_coverage_for_period(
     session: Session, tenant: str, period_start: str, period_end: str
 ) -> dict[str, Any]:
     """检查期间内各业务日售后/退货覆盖是否完整；缺任意日覆盖或存在待核退单即返回 complete=False。"""
+    ro_key = session.info.get("_smb_ro_cache_key")
+    cache_bucket: dict[Any, dict[str, Any]] | None = None
+    cache_k: Any = None
+    if ro_key is not None:
+        cache_bucket = session.info.setdefault("_smb_ro_ret_cov", {})
+        cache_k = (ro_key, tenant, str(period_start), str(period_end))
+        if cache_k in cache_bucket:
+            cached = dict(cache_bucket[cache_k])
+            for list_k in ("missing_dates", "covered_dates", "reasons"):
+                if isinstance(cached.get(list_k), list):
+                    cached[list_k] = list(cached[list_k])
+            return cached
+
+    def _store_and_return(res: dict[str, Any]) -> dict[str, Any]:
+        if cache_bucket is not None and cache_k is not None:
+            saved = dict(res)
+            for list_k in ("missing_dates", "covered_dates", "reasons"):
+                if isinstance(saved.get(list_k), list):
+                    saved[list_k] = list(saved[list_k])
+            cache_bucket[cache_k] = saved
+        return res
+
     rows = (
         session.execute(
             text(
@@ -105,8 +130,8 @@ def return_coverage_for_period(
             {"t": tenant, "ps": period_start, "pe": period_end},
         ).all()
     ]
-    # 已接入逐日销售覆盖的来源按声明日期核验。旧包只有退货覆盖时保留已知交易，
-    # 不以静默日期推断“整段期间已采集且零销售”。
+    # 已启用 sales_lines 逐日覆盖的租户按全销售日严格闭环（含整期缺行/部分断日均拦截）；
+    # 尚未接入 sales_lines 域的旧单域包或单表连接器保留退货主表校验，避免误伤毛销显示。
     sales_coverage = session.execute(
         text(
             "SELECT DISTINCT ON (business_date) business_date, status"
@@ -116,6 +141,15 @@ def return_coverage_for_period(
         ),
         {"t": tenant, "ps": period_start, "pe": period_end},
     ).all()
+    tenant_tracks_sales_lines = bool(sales_coverage) or bool(
+        session.scalar(
+            text(
+                "SELECT 1 FROM sync_batch_coverage"
+                " WHERE tenant_id = :t AND domain = 'sales_lines' LIMIT 1"
+            ),
+            {"t": tenant},
+        )
+    )
     days = (date.fromisoformat(str(period_end)) - date.fromisoformat(str(period_start))).days
     sales_complete = sum(r.status == "complete" for r in sales_coverage) == days
     if not sales_dates and not sales_complete:
@@ -128,7 +162,7 @@ def return_coverage_for_period(
             ),
             {"t": tenant, "ps": period_start, "pe": period_end},
         )
-        return {
+        return _store_and_return({
             "complete": False,
             "status": "partial" if has_returns or sales_coverage else "no_data",
             "sales_missing": True,
@@ -137,7 +171,7 @@ def return_coverage_for_period(
             "reasons": ["未证实本期销售已完整同步"],
             "note": "本期缺少完整销售覆盖，毛销、净销与变动待核"
                     + ("，另有待核退单" if pending_ret_dates else ""),
-        }
+        })
     if not rows and not pending_ret_dates:
         if not sales_dates:
             sales_dates = [str(r.business_date) for r in sales_coverage]
@@ -147,7 +181,7 @@ def return_coverage_for_period(
             else "、".join(sales_dates)
         )
         note = f"未接入售后/退货表（{span_sales}），销退与净销待核"
-        return {
+        return _store_and_return({
             "complete": False,
             "status": "unverified",
             "missing_dates": sales_dates,
@@ -156,12 +190,23 @@ def return_coverage_for_period(
                 "期间存在已确认销售日但 sync_batch_coverage 无退货覆盖证明，不可视为零退货"
             ],
             "note": note,
+        })
+    if tenant_tracks_sales_lines:
+        sales_complete_dates = {
+            str(r.business_date) for r in sales_coverage if str(r.status) == "complete"
         }
+        sales_incomplete_dates = sorted(
+            {str(r.business_date) for r in sales_coverage if str(r.status) != "complete"}
+            | {d for d in sales_dates if d not in sales_complete_dates}
+        )
+    else:
+        sales_incomplete_dates = []
     covered_dates_all = {str(r["bdate"]) for r in rows}
     unverified_sales_dates = [d for d in sales_dates if d not in covered_dates_all]
     missing_set = {str(r["bdate"]) for r in rows if str(r["status"]) != "complete"}
     missing_set.update(pending_ret_dates)
     missing_set.update(unverified_sales_dates)
+    missing_set.update(sales_incomplete_dates)
     covered_dates = sorted(
         str(r["bdate"])
         for r in rows
@@ -173,6 +218,8 @@ def return_coverage_for_period(
         for r in rows
         if str(r["status"]) != "complete" and str(r["reason"] or "").strip()
     ]
+    if sales_incomplete_dates:
+        reasons.append("存在销售明细未完整核实入账日（部分/待核或隔离拒收）")
     if unverified_sales_dates:
         reasons.append("部分已确认销售日缺少售后/退货覆盖校验记录")
     if pending_ret_dates and not any("退单" in rs or "待核" in rs for rs in reasons):
@@ -189,24 +236,25 @@ def return_coverage_for_period(
             else ", ".join(missing_dates)
         )
         reason_tail = f"（{reasons[0]}）" if reasons else ""
-        note = f"缺少售后/退货覆盖（{span_miss}），销退与净销待核{reason_tail}"
-        return {
+        note = f"缺少完整销售/售后覆盖（{span_miss}），指标待核{reason_tail}"
+        return _store_and_return({
             "complete": False,
             "status": status,
+            "sales_missing": bool(sales_incomplete_dates),
             "missing_dates": missing_dates,
             "covered_dates": covered_dates,
             "reasons": reasons,
             "note": note,
-        }
-    return {
+        })
+    return _store_and_return({
         "complete": True,
         "status": "complete",
         "missing_dates": [],
         "covered_dates": covered_dates,
-        "comparable": (sales_complete if sales_coverage else len(sales_dates) == days),
+        "comparable": (sales_complete if tenant_tracks_sales_lines else len(sales_dates) == days),
         "reasons": [],
         "note": "",
-    }
+    })
 
 
 def net_sales_by_customer(
@@ -215,6 +263,22 @@ def net_sales_by_customer(
     cutoff_at: str | None = None,
 ) -> dict[str, int]:
     """按履约门店归集，按开票客户角色筛选。所有出口共用同一组期间流水。"""
+    ro_key = session.info.get("_smb_ro_cache_key")
+    cache_bucket: dict[Any, dict[str, int]] | None = None
+    cache_k: Any = None
+    if ro_key is not None:
+        cache_bucket = session.info.setdefault("_smb_ro_net_sales_cust", {})
+        cache_k = (
+            ro_key,
+            tenant,
+            str(start),
+            str(end),
+            tuple(customer_roles) if customer_roles is not None else None,
+            cutoff_at,
+        )
+        if cache_k in cache_bucket:
+            return dict(cache_bucket[cache_k])
+
     rows = session.execute(text("""
         SELECT area.name, SUM(m.amount)
         FROM (
@@ -272,6 +336,8 @@ def net_sales_by_customer(
         cents = int(total.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
         result[area] = cents - previous_cents
         previous_cents = cents
+    if cache_bucket is not None and cache_k is not None:
+        cache_bucket[cache_k] = dict(result)
     return result
 
 
@@ -297,16 +363,21 @@ def gross_profit_one_cents(
     - 销售只取单据行成本，退货只取关联原单行成本，数量非零且无有效成本时单列；
     - 缺成本行（含无明细单头退货与缺成本赠品）不计毛利，单列披露缺成本净收入。
     """
+    over_sql = over_returned_source_lines_sql(pe_param=":pe", cutoff_param=":cutoff")
     row = session.execute(
         text(
             f"""
-WITH gp_rows AS (
+WITH over_ret_lines AS MATERIALIZED {over_sql},
+gp_rows AS (
     SELECT
         (CASE WHEN o.is_reversal THEN -1 ELSE 1 END) AS sgn,
         (CASE WHEN COALESCE(l.is_free_gift, FALSE) THEN 0
               ELSE l.trade_qty * l.trade_unit_price_cents END) AS rev_unit,
         l.base_qty,
         CASE
+            WHEN l.line_id IN (SELECT source_line_id FROM over_ret_lines) THEN NULL
+            WHEN NULLIF(l.cost_amount_cents, 0) IS NOT NULL AND l.base_qty > 0
+            THEN l.cost_amount_cents::numeric / l.base_qty
             WHEN NULLIF(l.unit_cost_cents, 0) > 0
             THEN NULLIF(l.unit_cost_cents, 0)
             ELSE NULL
@@ -324,6 +395,9 @@ WITH gp_rows AS (
         rl.base_qty,
         CASE
             WHEN rl.base_qty = 0 AND rl.trade_qty = 0 THEN 0
+            WHEN rl.source_line_id IN (SELECT source_line_id FROM over_ret_lines) THEN NULL
+            WHEN NULLIF(sol.cost_amount_cents, 0) IS NOT NULL AND sol.base_qty > 0
+            THEN sol.cost_amount_cents::numeric / sol.base_qty
             WHEN NULLIF(sol.unit_cost_cents, 0) > 0
             THEN NULLIF(sol.unit_cost_cents, 0)
             ELSE NULL
@@ -368,6 +442,62 @@ FROM gp_rows
     return gp1, miss_cnt, miss_rev
 
 
+def gross_profit_one_coverage_counts(
+    session: Session,
+    tenant: str,
+    period_start: str,
+    period_end: str,
+    *,
+    cutoff_at: str | None = None,
+) -> tuple[int, int]:
+    """返回 (已核成本明细行数, 缺成本明细行数)，供结账冻结识别全量缺成本。"""
+    over_sql = over_returned_source_lines_sql(pe_param=":pe", cutoff_param=":cutoff")
+    row = session.execute(
+        text(
+            f"""
+WITH over_ret_lines AS MATERIALIZED {over_sql},
+gp_rows AS (
+    SELECT CASE WHEN l.line_id NOT IN (SELECT source_line_id FROM over_ret_lines)
+                     AND COALESCE(NULLIF(l.cost_amount_cents, 0),
+                                  l.base_qty * NULLIF(l.unit_cost_cents, 0)) > 0
+                THEN 1 ELSE NULL END AS eff_cost
+    FROM {COSTED_SALES_LINES_SQL} l
+    JOIN std_sales_orders o ON o.order_id = l.order_id
+    WHERE o.tenant_id = :t AND o.business_date >= :ps AND o.business_date < :pe
+      AND o.order_status IN ('confirmed', 'header_only')
+      AND (CAST(:cutoff AS timestamptz) IS NULL OR o.posted_at <= CAST(:cutoff AS timestamptz))
+    UNION ALL
+    SELECT CASE WHEN rl.base_qty = 0 AND rl.trade_qty = 0 THEN 0
+                WHEN rl.source_line_id NOT IN (SELECT source_line_id FROM over_ret_lines)
+                     AND COALESCE(NULLIF(sol.cost_amount_cents, 0),
+                                  sol.base_qty * NULLIF(sol.unit_cost_cents, 0)) > 0 THEN 1
+                ELSE NULL END AS eff_cost
+    FROM std_return_lines rl
+    JOIN std_returns r ON r.return_id = rl.return_id
+    LEFT JOIN {COSTED_SALES_LINES_SQL} sol
+      ON sol.line_id = rl.source_line_id AND sol.tenant_id = r.tenant_id
+    WHERE r.tenant_id = :t AND r.business_date >= :ps AND r.business_date < :pe
+      AND r.return_status = 'confirmed'
+      AND (CAST(:cutoff AS timestamptz) IS NULL OR r.posted_at <= CAST(:cutoff AS timestamptz))
+    UNION ALL
+    SELECT NULL::integer AS eff_cost
+    FROM std_returns r
+    WHERE r.tenant_id = :t AND r.business_date >= :ps AND r.business_date < :pe
+      AND r.return_status = 'confirmed'
+      AND r.header_return_amount_cents IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM std_return_lines rl WHERE rl.return_id = r.return_id)
+      AND (CAST(:cutoff AS timestamptz) IS NULL OR r.posted_at <= CAST(:cutoff AS timestamptz))
+)
+SELECT COALESCE(SUM(CASE WHEN eff_cost IS NOT NULL THEN 1 ELSE 0 END), 0) AS cov_cnt,
+       COALESCE(SUM(CASE WHEN eff_cost IS NULL THEN 1 ELSE 0 END), 0) AS miss_cnt
+FROM gp_rows
+"""
+        ),
+        {"t": tenant, "ps": period_start, "pe": period_end, "cutoff": cutoff_at},
+    ).one()
+    return int(row[0] or 0), int(row[1] or 0)
+
+
 def ar_balance_cents(
     session: Session, tenant: str, as_of: str | None = None
 ) -> tuple[int, str | None]:
@@ -398,16 +528,30 @@ def inventory_value_cents(
             """
 WITH latest AS (
     SELECT DISTINCT ON (warehouse_id, product_id)
-        warehouse_id, product_id, on_hand
+        warehouse_id, product_id, on_hand,
+        book_value_cents, unit_cost_cents, cost_source
     FROM std_inventory_snapshots
     WHERE tenant_id = :t
       AND (CAST(:as_of AS date) IS NULL OR snapshot_date <= CAST(:as_of AS date))
     ORDER BY warehouse_id, product_id, snapshot_date DESC, snapshot_id DESC
 )
-SELECT CAST(COALESCE(SUM(l.on_hand * p.unit_cost_cents), 0) AS BIGINT),
-       COALESCE(SUM(CASE WHEN (p.unit_cost_cents IS NULL OR p.unit_cost_cents <= 0)
-                              AND l.on_hand <> 0
-                         THEN 1 ELSE 0 END), 0)
+SELECT CAST(ROUND(COALESCE(SUM(
+           CASE
+               WHEN l.cost_source IN ('missing', 'conflict') THEN 0
+               WHEN l.book_value_cents IS NOT NULL AND (l.book_value_cents > 0 OR l.on_hand = 0)
+               THEN l.book_value_cents::numeric
+               WHEN NULLIF(l.unit_cost_cents, 0) > 0 THEN l.on_hand * l.unit_cost_cents
+               WHEN l.cost_source IS NULL AND NULLIF(p.unit_cost_cents, 0) > 0
+               THEN l.on_hand * p.unit_cost_cents
+               ELSE 0
+           END
+       ), 0)) AS BIGINT),
+       COALESCE(SUM(CASE WHEN l.on_hand <> 0 AND (
+           l.cost_source IN ('missing', 'conflict')
+           OR ((l.book_value_cents IS NULL OR l.book_value_cents <= 0)
+               AND NULLIF(l.unit_cost_cents, 0) IS NULL
+               AND (l.cost_source IS NOT NULL OR NULLIF(p.unit_cost_cents, 0) IS NULL))
+       ) THEN 1 ELSE 0 END), 0)
 FROM latest l
 JOIN std_products p ON p.product_id = l.product_id
 """

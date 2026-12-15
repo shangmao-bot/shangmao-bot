@@ -110,8 +110,10 @@ def test_frontend_defects_mobile_loop_csv_formula_and_echarts_dispose() -> None:
     assert "const C = global.SMBCharts;" in app_js
     assert "SMBCockpitCharts" not in app_js
     assert (
-        'if (C && typeof C.disposeAll === "function") C.disposeAll();\n'
-        '          $("ck-main").innerHTML = renderOverview(state.lastTabPayload.env);'
+        'state.lastTabPayload = null;\n'
+        '        overviewAlertSeq += 1;\n'
+        '        if (C && typeof C.disposeAll === "function") C.disposeAll();\n'
+        '        closeDrawer();'
     ) in app_js
 
     # 用 Node 实际执行 radar.js 中的 csvSafeCell 逻辑验证公式中和与双引号转义

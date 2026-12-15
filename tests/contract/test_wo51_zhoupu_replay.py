@@ -36,6 +36,7 @@ def _legacy(seed, tmp_path):
     old.batch_hash = "wo51-before-upgrade"
     line = old.tables["sales_order_lines"][0]
     line.pop("cost_evidence", None)
+    line.pop("cost_amount", None)
     line.update(line_no="1", line_key_kind="explicit", unit_cost="8.00")
     with seed.session() as s, s.begin():
         assert not import_package(s, old).skipped_as_duplicate

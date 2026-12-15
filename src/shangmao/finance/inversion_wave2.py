@@ -257,6 +257,7 @@ def scan_three_level_inversions_db(
     period: str,
     review_threshold: Decimal | None = None,
     limit: int = 100,
+    as_of_date: date | None = None,
 ) -> InversionWave2ScanReport:
     """扫描指定月度（YYYY-MM）非赠品销售行的 L1 账面倒挂与保本返利率（严格 RLS）。"""
     t_id, _role, _user = _require_finance_rls(session, tenant_id)
@@ -273,25 +274,36 @@ def scan_three_level_inversions_db(
 
     year, month = int(period[:4]), int(period[5:7])
     start_dt = date(year, month, 1)
-    end_next_dt = date(year, month, calendar.monthrange(year, month)[1]) + timedelta(days=1)
+    month_end_next_dt = date(year, month, calendar.monthrange(year, month)[1]) + timedelta(days=1)
+    if as_of_date is not None:
+        as_of_next = as_of_date + timedelta(days=1)
+        end_next_dt = min(month_end_next_dt, max(start_dt, as_of_next))
+    else:
+        end_next_dt = month_end_next_dt
 
-    base_where = (
-        "WHERE l.tenant_id = :t "
-        "  AND COALESCE(l.is_free_gift, FALSE) = FALSE "
-        "  AND l.trade_qty > 0 "
-        "  AND l.base_qty > 0 "
-        "  AND o.order_status = 'confirmed' "
-        "  AND COALESCE(o.is_reversal, FALSE) = FALSE "
-        "  AND NOT EXISTS ("
-        "      SELECT 1 FROM std_sales_orders rev "
-        "      WHERE rev.tenant_id = :t AND rev.is_reversal = TRUE "
-        "        AND rev.order_status = 'confirmed' "
-        "        AND rev.original_doc_id = o.order_id"
-        "  ) "
-        "  AND o.business_date >= :s AND o.business_date < :e_next "
+    eff_where = (
+        "((e.net_trade_qty > 0 AND e.net_base_qty > 0 AND NOT e.has_neg_price)"
+        " OR e.is_over_reversed)"
     )
-    effective_where = base_where + "  AND l.trade_unit_price_cents >= 0 "
-    eff_cost_sql = "NULLIF(l.unit_cost_cents, 0)"
+    header_rev_cond = (
+        " AND NOT EXISTS (SELECT 1 FROM std_sales_orders rev0"
+        " WHERE rev0.tenant_id = o.tenant_id AND rev0.order_status = 'confirmed'"
+        " AND rev0.is_reversal AND rev0.original_doc_id = o.order_id"
+        " AND rev0.business_date < :e_next"
+        " AND NOT EXISTS (SELECT 1 FROM std_sales_order_lines x"
+        " WHERE x.order_id = rev0.order_id AND x.tenant_id = o.tenant_id))"
+    )
+    inv_cond = (
+        "e.net_trade_qty > 0 AND e.net_base_qty > 0 AND NOT e.has_neg_price "
+        "AND NOT e.is_over_reversed AND NOT e.is_missing_cost "
+        "AND e.net_cost_cents IS NOT NULL AND e.net_cost_cents > 0 "
+        "AND e.net_sale_cents < e.net_cost_cents"
+    )
+    missing_cond = (
+        "((e.net_trade_qty > 0 AND e.net_base_qty > 0 AND NOT e.has_neg_price"
+        "  AND (e.is_missing_cost OR e.net_cost_cents IS NULL"
+        "       OR e.net_cost_cents <= 0)) OR e.is_over_reversed)"
+    )
 
     stats_params: dict[str, Any] = {
         "t": t_id,
@@ -300,67 +312,229 @@ def scan_three_level_inversions_db(
     }
     if thresh is not None:
         exceeds_expr = (
-            f"COUNT(*) FILTER (WHERE l.trade_unit_price_cents >= 0 "
-            f"AND {eff_cost_sql} IS NOT NULL AND {eff_cost_sql} > 0 "
-            f"AND (l.trade_qty * l.trade_unit_price_cents) < (l.base_qty * {eff_cost_sql}) "
-            f"AND ROUND((((l.base_qty * {eff_cost_sql}) "
-            "  - (l.trade_qty * l.trade_unit_price_cents))::numeric "
-            f"  / (l.base_qty * {eff_cost_sql})::numeric), 4) >= :thr) "
-            "AS exceeds_thr_lines "
+            f"COUNT(*) FILTER (WHERE {inv_cond} "
+            "AND ROUND((e.net_cost_cents - e.net_sale_cents)::numeric"
+            "  / e.net_cost_cents::numeric, 4) >= :thr) AS exceeds_thr_lines "
         )
         stats_params["thr"] = thresh
     else:
         exceeds_expr = "0 AS exceeds_thr_lines "
 
+    # W2B-P2-1/2/10：优先按 (order_id, product_id, trade_unit_price_cents) 逐价位冲减，
+    # 防止同单同品盈利行掩盖倒挂行；未命中价位或超额/错品红冲统一按 Fail-Closed 标记超冲；
+    # o.order_status = 'confirmed' 与 rev.order_status = 'confirmed' 直接内联在 SQL 字面量中。
+    eff_lines_cte_sql = (
+        "WITH orig_orders AS ("
+        " SELECT o.order_id, o.doc_no"
+        " FROM std_sales_orders o"
+        " WHERE o.tenant_id = :t AND o.order_status = 'confirmed'"
+        "   AND COALESCE(o.is_reversal, FALSE) = FALSE"
+        "   AND o.business_date >= :s AND o.business_date < :e_next"
+        f"{header_rev_cond}"
+        "), orig_lines AS ("
+        " SELECT oo.order_id, oo.doc_no, l.line_id, l.product_id,"
+        "        l.trade_qty, l.base_qty, l.trade_unit_price_cents,"
+        "        l.trade_qty * l.trade_unit_price_cents AS line_sale_cents,"
+        "        (CASE WHEN NULLIF(l.cost_amount_cents, 0) IS NOT NULL"
+        "                   AND l.base_qty > 0"
+        "              THEN l.cost_amount_cents::numeric / l.base_qty"
+        "              ELSE NULLIF(l.unit_cost_cents, 0) END) AS eff_unit_cost,"
+        "        l.base_qty * (CASE WHEN NULLIF(l.cost_amount_cents, 0) IS NOT NULL"
+        "                   AND l.base_qty > 0"
+        "              THEN l.cost_amount_cents::numeric / l.base_qty"
+        "              ELSE NULLIF(l.unit_cost_cents, 0) END) AS line_cost_cents"
+        " FROM orig_orders oo"
+        f" JOIN {COSTED_SALES_LINES_SQL} l"
+        "   ON l.order_id = oo.order_id AND l.tenant_id = :t"
+        " WHERE COALESCE(l.is_free_gift, FALSE) = FALSE"
+        "   AND l.trade_qty > 0 AND l.base_qty > 0"
+        "), rev_lines AS ("
+        " SELECT rev.original_doc_id AS orig_order_id, oo.doc_no, rl.line_id, rl.product_id,"
+        "        rl.trade_qty, rl.base_qty, rl.trade_unit_price_cents,"
+        "        rl.trade_qty * rl.trade_unit_price_cents AS rev_sale_cents,"
+        "        (CASE WHEN ("
+        "          (NULLIF(rl.cost_amount_cents, 0) IS NOT NULL AND rl.base_qty > 0)"
+        "          OR NULLIF(rl.unit_cost_cents, 0) > 0"
+        "        ) THEN rl.base_qty * ("
+        "          CASE WHEN NULLIF(rl.cost_amount_cents, 0) IS NOT NULL"
+        "                    AND rl.base_qty > 0"
+        "               THEN rl.cost_amount_cents::numeric / rl.base_qty"
+        "               ELSE NULLIF(rl.unit_cost_cents, 0) END"
+        "        ) END) AS rev_cost_cents,"
+        "        (NOT ((NULLIF(rl.cost_amount_cents, 0) IS NOT NULL AND rl.base_qty > 0)"
+        "              OR NULLIF(rl.unit_cost_cents, 0) > 0)) AS rev_missing"
+        " FROM std_sales_orders rev"
+        " JOIN orig_orders oo ON oo.order_id = rev.original_doc_id"
+        f" JOIN {COSTED_SALES_LINES_SQL} rl"
+        "   ON rl.order_id = rev.order_id AND rl.tenant_id = rev.tenant_id"
+        " WHERE rev.tenant_id = :t AND rev.is_reversal = TRUE"
+        "   AND rev.order_status = 'confirmed'"
+        "   AND rev.business_date < :e_next"
+        "   AND rev.original_doc_id IS NOT NULL"
+        "   AND COALESCE(rl.is_free_gift, FALSE) = FALSE"
+        "), orig_price_agg AS ("
+        " SELECT order_id, doc_no, product_id, trade_unit_price_cents,"
+        "        MIN(line_id) AS line_id,"
+        "        SUM(trade_qty) AS trade_qty, SUM(base_qty) AS base_qty,"
+        "        SUM(line_sale_cents) AS sale_cents,"
+        "        COALESCE(SUM(line_cost_cents), 0) AS cost_cents,"
+        "        COUNT(*) FILTER (WHERE eff_unit_cost IS NULL"
+        "                          OR eff_unit_cost <= 0) AS missing_cnt,"
+        "        BOOL_OR(trade_unit_price_cents < 0) AS has_neg_price"
+        " FROM orig_lines"
+        " GROUP BY order_id, doc_no, product_id, trade_unit_price_cents"
+        "), rev_price_agg AS ("
+        " SELECT orig_order_id, product_id, trade_unit_price_cents,"
+        "        SUM(trade_qty) AS rev_trade_qty,"
+        "        SUM(base_qty) AS rev_base_qty,"
+        "        SUM(rev_sale_cents) AS rev_sale_cents,"
+        "        SUM(rev_cost_cents) AS rev_cost_cents,"
+        "        COUNT(*) FILTER (WHERE rev_missing) AS rev_missing_cnt"
+        " FROM rev_lines"
+        " GROUP BY orig_order_id, product_id, trade_unit_price_cents"
+        "), orig_sku_agg AS ("
+        " SELECT order_id, doc_no, product_id, MIN(line_id) AS line_id,"
+        "        SUM(trade_qty) AS trade_qty, SUM(base_qty) AS base_qty,"
+        "        SUM(line_sale_cents) AS sale_cents,"
+        "        COALESCE(SUM(line_cost_cents), 0) AS cost_cents,"
+        "        MAX(trade_unit_price_cents) AS max_unit_price_cents,"
+        "        COUNT(*) FILTER (WHERE eff_unit_cost IS NULL"
+        "                          OR eff_unit_cost <= 0) AS missing_cnt,"
+        "        BOOL_OR(trade_unit_price_cents < 0) AS has_neg_price"
+        " FROM orig_lines"
+        " GROUP BY order_id, doc_no, product_id"
+        "), rev_sku_agg AS ("
+        " SELECT orig_order_id, MIN(doc_no) AS doc_no, MIN(line_id) AS line_id, product_id,"
+        "        SUM(trade_qty) AS rev_trade_qty,"
+        "        SUM(base_qty) AS rev_base_qty,"
+        "        SUM(rev_sale_cents) AS rev_sale_cents,"
+        "        SUM(rev_cost_cents) AS rev_cost_cents,"
+        "        COUNT(*) FILTER (WHERE rev_missing) AS rev_missing_cnt"
+        " FROM rev_lines"
+        " GROUP BY orig_order_id, product_id"
+        "), sku_needs_fallback AS ("
+        " SELECT DISTINCT r.orig_order_id AS order_id, r.product_id"
+        " FROM rev_price_agg r"
+        " JOIN orig_sku_agg os"
+        "   ON os.order_id = r.orig_order_id AND os.product_id = r.product_id"
+        " LEFT JOIN orig_price_agg op"
+        "   ON op.order_id = r.orig_order_id AND op.product_id = r.product_id"
+        "  AND op.trade_unit_price_cents = r.trade_unit_price_cents"
+        " WHERE op.order_id IS NULL"
+        "    OR r.rev_trade_qty > op.trade_qty"
+        "    OR r.rev_base_qty > op.base_qty"
+        "    OR r.rev_sale_cents > op.sale_cents"
+        "), eff_lines AS ("
+        " SELECT l.order_id, l.doc_no, l.line_id, l.product_id,"
+        "        l.trade_qty AS net_trade_qty,"
+        "        l.base_qty AS net_base_qty,"
+        "        l.line_sale_cents AS net_sale_cents,"
+        "        l.line_cost_cents AS net_cost_cents,"
+        "        (l.eff_unit_cost IS NULL OR l.eff_unit_cost <= 0) AS is_missing_cost,"
+        "        FALSE AS is_over_reversed,"
+        "        (l.trade_unit_price_cents < 0) AS has_neg_price"
+        " FROM orig_lines l"
+        " LEFT JOIN sku_needs_fallback fb"
+        "   ON fb.order_id = l.order_id AND fb.product_id = l.product_id"
+        " LEFT JOIN rev_price_agg rp"
+        "   ON rp.orig_order_id = l.order_id AND rp.product_id = l.product_id"
+        "  AND rp.trade_unit_price_cents = l.trade_unit_price_cents"
+        " WHERE fb.order_id IS NULL"
+        "   AND COALESCE(rp.rev_trade_qty, 0) = 0"
+        " UNION ALL"
+        " SELECT op.order_id, op.doc_no, op.line_id, op.product_id,"
+        "        op.trade_qty - rp.rev_trade_qty,"
+        "        op.base_qty - rp.rev_base_qty,"
+        "        op.sale_cents - COALESCE(rp.rev_sale_cents, 0),"
+        "        op.cost_cents - COALESCE(rp.rev_cost_cents, 0),"
+        "        (op.missing_cnt > 0 OR COALESCE(rp.rev_missing_cnt, 0) > 0),"
+        "        (rp.rev_trade_qty > op.trade_qty"
+        "         OR rp.rev_base_qty > op.base_qty"
+        "         OR rp.rev_sale_cents > op.sale_cents"
+        "         OR (op.missing_cnt = 0 AND COALESCE(rp.rev_missing_cnt, 0) = 0"
+        "             AND COALESCE(rp.rev_cost_cents, 0) > op.cost_cents)),"
+        "        op.has_neg_price"
+        " FROM orig_price_agg op"
+        " JOIN rev_price_agg rp"
+        "   ON rp.orig_order_id = op.order_id AND rp.product_id = op.product_id"
+        "  AND rp.trade_unit_price_cents = op.trade_unit_price_cents"
+        " LEFT JOIN sku_needs_fallback fb"
+        "   ON fb.order_id = op.order_id AND fb.product_id = op.product_id"
+        " WHERE fb.order_id IS NULL"
+        "   AND COALESCE(rp.rev_trade_qty, 0) <> 0"
+        " UNION ALL"
+        " SELECT a.order_id, a.doc_no, a.line_id, a.product_id,"
+        "        a.trade_qty - r.rev_trade_qty,"
+        "        a.base_qty - r.rev_base_qty,"
+        "        a.sale_cents - COALESCE(r.rev_sale_cents, 0),"
+        "        a.cost_cents - COALESCE(r.rev_cost_cents, 0),"
+        "        (a.missing_cnt > 0 OR COALESCE(r.rev_missing_cnt, 0) > 0),"
+        "        (r.rev_trade_qty > a.trade_qty"
+        "         OR r.rev_base_qty > a.base_qty"
+        "         OR r.rev_sale_cents > a.sale_cents"
+        "         OR (r.rev_trade_qty > 0 AND a.max_unit_price_cents >= 0"
+        "             AND r.rev_sale_cents > r.rev_trade_qty * a.max_unit_price_cents)"
+        "         OR (a.missing_cnt = 0 AND COALESCE(r.rev_missing_cnt, 0) = 0"
+        "             AND COALESCE(r.rev_cost_cents, 0) > a.cost_cents)),"
+        "        a.has_neg_price"
+        " FROM orig_sku_agg a"
+        " JOIN sku_needs_fallback fb"
+        "   ON fb.order_id = a.order_id AND fb.product_id = a.product_id"
+        " JOIN rev_sku_agg r"
+        "   ON r.orig_order_id = a.order_id AND r.product_id = a.product_id"
+        " UNION ALL"
+        " SELECT r.orig_order_id, r.doc_no, r.line_id, r.product_id,"
+        "        -r.rev_trade_qty, -r.rev_base_qty,"
+        "        -COALESCE(r.rev_sale_cents, 0), -COALESCE(r.rev_cost_cents, 0),"
+        "        TRUE, TRUE, FALSE"
+        " FROM rev_sku_agg r"
+        " LEFT JOIN orig_sku_agg a"
+        "   ON a.order_id = r.orig_order_id AND a.product_id = r.product_id"
+        " WHERE a.order_id IS NULL"
+        "   AND (COALESCE(r.rev_trade_qty, 0) <> 0 OR COALESCE(r.rev_sale_cents, 0) <> 0)"
+        ") "
+    )
+
     stats_row = session.execute(
         text(
-            "SELECT COUNT(*) FILTER (WHERE l.trade_unit_price_cents >= 0) AS total_lines, "
-            "       COUNT(*) FILTER (WHERE l.trade_unit_price_cents >= 0 "
-            f"           AND ({eff_cost_sql} IS NULL OR {eff_cost_sql} <= 0)) "
-            "           AS missing_cost_lines, "
-            f"       COUNT(*) FILTER (WHERE l.trade_unit_price_cents >= 0 "
-            f"           AND {eff_cost_sql} IS NOT NULL AND {eff_cost_sql} > 0 "
-            "           AND (l.trade_qty * l.trade_unit_price_cents) "
-            f"               < (l.base_qty * {eff_cost_sql})) AS inv_lines, "
-            "       COALESCE(SUM(CASE WHEN l.trade_unit_price_cents >= 0 "
-            f"           AND {eff_cost_sql} IS NOT NULL "
-            f"           AND {eff_cost_sql} > 0 "
-            "           AND (l.trade_qty * l.trade_unit_price_cents) "
-            f"               < (l.base_qty * {eff_cost_sql}) "
-            f"           THEN ROUND((l.base_qty * {eff_cost_sql}) "
-            "                      - (l.trade_qty * l.trade_unit_price_cents), 0)::bigint "
-            "           ELSE 0 END), 0) AS total_loss, "
-            "       COUNT(*) FILTER (WHERE l.trade_unit_price_cents < 0) AS neg_price_lines, "
-            "       " + exceeds_expr + f"FROM {COSTED_SALES_LINES_SQL} l "
-            "JOIN std_sales_orders o ON o.order_id = l.order_id AND o.tenant_id = :t "
-            "LEFT JOIN std_products p ON p.product_id = l.product_id AND p.tenant_id = :t "
-            + base_where
+            eff_lines_cte_sql
+            + "SELECT "
+            + f"  COUNT(*) FILTER (WHERE {eff_where}) AS total_lines, "
+            + f"  COUNT(*) FILTER (WHERE {missing_cond}) AS missing_cost_lines, "
+            + f"  COUNT(*) FILTER (WHERE {inv_cond}) AS inv_lines, "
+            + "  COALESCE(SUM(CASE WHEN "
+            + f"    {inv_cond} "
+            + "    THEN ROUND(e.net_cost_cents - e.net_sale_cents, 0)::bigint "
+            + "    ELSE 0 END), 0) AS total_loss, "
+            + "  COUNT(*) FILTER (WHERE e.net_trade_qty > 0 AND e.net_base_qty > 0"
+            + "                      AND e.has_neg_price) AS neg_price_lines, "
+            + "  "
+            + exceeds_expr
+            + ", "
+            + "  COUNT(*) FILTER (WHERE e.is_over_reversed) AS over_reversed_lines "
+            + "FROM eff_lines e"
         ),
         stats_params,
     ).one()
 
     inv_rows = session.execute(
         text(
-            "SELECT l.line_id, o.doc_no, "
-            "       COALESCE(p.sku, 'product#' || l.product_id::text) AS sku, "
-            f"       l.trade_qty, l.trade_unit_price_cents, l.base_qty, "
-            f"       {eff_cost_sql} AS eff_cost_cents "
-            f"FROM {COSTED_SALES_LINES_SQL} l "
-            "JOIN std_sales_orders o ON o.order_id = l.order_id AND o.tenant_id = :t "
-            "LEFT JOIN std_products p ON p.product_id = l.product_id AND p.tenant_id = :t "
-            + effective_where
-            + f"  AND {eff_cost_sql} IS NOT NULL AND {eff_cost_sql} > 0 "
-            f"  AND (l.trade_qty * l.trade_unit_price_cents) < (l.base_qty * {eff_cost_sql}) "
-            f"ORDER BY ROUND((l.base_qty * {eff_cost_sql}) "
-            "               - (l.trade_qty * l.trade_unit_price_cents), 0) DESC, l.line_id ASC "
-            "LIMIT :lim"
+            eff_lines_cte_sql
+            + "SELECT e.line_id, e.doc_no, "
+            + "       COALESCE(p.sku, 'product#' || e.product_id::text) AS sku, "
+            + "       e.net_trade_qty, e.net_base_qty, e.net_sale_cents, e.net_cost_cents "
+            + "FROM eff_lines e "
+            + "LEFT JOIN std_products p ON p.product_id = e.product_id AND p.tenant_id = :t "
+            + f"WHERE {inv_cond} "
+            + "ORDER BY ROUND(e.net_cost_cents - e.net_sale_cents, 0) DESC, e.line_id ASC "
+            + "LIMIT :lim"
         ),
         {"t": t_id, "s": start_dt, "e_next": end_next_dt, "lim": limit},
     ).all()
 
     items: list[ThreeLevelInversionResult] = []
     mixed_unit_rows = 0
-    for line_id, doc_no, sku, t_qty, t_price, b_qty, b_cost in inv_rows:
+    for line_id, doc_no, sku, t_qty, b_qty, net_sale, net_cost in inv_rows:
         t_qty_d = Decimal(str(t_qty))
         b_qty_d = Decimal(str(b_qty))
         if t_qty_d != b_qty_d:
@@ -368,14 +542,10 @@ def scan_three_level_inversions_db(
         with localcontext() as ctx:
             ctx.prec = 28
             eff_sale_c = int(
-                (t_qty_d * Decimal(int(t_price))).quantize(
-                    Decimal("1"), rounding=ROUND_HALF_UP
-                )
+                Decimal(str(net_sale)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
             )
             eff_cost_c = int(
-                (b_qty_d * Decimal(int(b_cost))).quantize(
-                    Decimal("1"), rounding=ROUND_HALF_UP
-                )
+                Decimal(str(net_cost)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
             )
         items.append(
             evaluate_three_level_inversion(
@@ -390,10 +560,12 @@ def scan_three_level_inversions_db(
     l1_total_cnt = int(stats_row[2] or 0)
     neg_price_cnt = int(stats_row[4] or 0)
     exceeds_cnt = int(stats_row[5] or 0) if thresh is not None else 0
+    over_reversed_cnt = int(stats_row[6] or 0)
     is_truncated = l1_total_cnt > len(items)
     disclosures: list[str] = [
-        "仅纳入已确认（confirmed）且未被红冲的正向非赠品销售行；"
-        "明细与汇总统一按整行实销收入 vs 整行成本核算（缺失行成本单列待核）；"
+        "仅纳入已确认（confirmed）的非赠品销售行，按原单行扣除关联红冲行后净额评估，"
+        "部分红冲保留剩余有效数量、全额红冲自然归零；"
+        "明细与汇总统一按整行净收入 vs 整行净成本核算（缺失行成本单列待核）；"
         "标准 ERP 销售明细不含逐行平台结算费与履约费凭据，"
         "本次数据库扫描仅出具已证 L1 账面倒挂与票面保本返利率；"
         "L2/L3 净倒挂需由财务传入平台费/履约费/书面补贴凭据后启用"
@@ -416,7 +588,13 @@ def scan_three_level_inversions_db(
     missing_cnt = int(stats_row[1] or 0)
     if missing_cnt > 0:
         disclosures.append(
-            f"本期有 {missing_cnt} 行非赠品缺有效成本或 0 成本占位，已停算倒挂绝不按 0 推算"
+            f"本期有 {missing_cnt} 行非赠品缺有效成本、0 成本占位或红冲超冲待核，"
+            "已停算倒挂绝不按 0 推算"
+        )
+    if over_reversed_cnt > 0:
+        disclosures.append(
+            f"本期有 {over_reversed_cnt} 行红冲数量/金额超过原单或错品红冲（超冲 Fail-Closed），"
+            "已排除倒挂计算并计入待核"
         )
     if thresh is None:
         disclosures.append(

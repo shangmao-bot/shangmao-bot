@@ -20,7 +20,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -214,6 +214,15 @@ def _fmt_price(dec: Decimal) -> str:
     return str(dec.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP))
 
 
+def _fmt_cost_price(dec: Decimal) -> str:
+    """至少保留 4 位小数（兼容 6.0000 契约），超过 4 位小数的来源成本单价保真不截断。"""
+    norm = dec.normalize()
+    exp = int(norm.as_tuple().exponent) if isinstance(norm.as_tuple().exponent, int) else 0
+    if exp < -4:
+        return format(norm, "f")
+    return _fmt_price(dec)
+
+
 def _fmt_yuan(dec: Decimal) -> str:
     return str(dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
@@ -304,12 +313,18 @@ def _read_csv_rows(path: Path) -> list[dict[str, str]]:
             continue
     if text is None:
         text = raw_bytes.decode("utf-8", errors="replace")
+    from shangmao.ingest.redaction import is_pii_key, redact_pii_text
+
     reader = csv.DictReader(text.splitlines())
     rows: list[dict[str, str]] = []
     for row in reader:
         if not row:
             continue
-        cleaned = {str(k).strip(): str(v or "").strip() for k, v in row.items() if k is not None}
+        cleaned = {
+            str(k).strip(): redact_pii_text(str(v or "").strip())
+            for k, v in row.items()
+            if k is not None and not is_pii_key(str(k).strip())
+        }
         if any(cleaned.values()):
             rows.append(cleaned)
     return rows
@@ -394,6 +409,7 @@ def build_standard_package_from_dealer_bundle(
     source_system: str,
     snapshot_date_fallback: str | None = None,
     allow_blocked: bool = False,
+    export_date_range: tuple[str, str] | None = None,
 ) -> BundleConvertResult:
     """将抓取器产出的标准三表目录转换为可直接入库的 StandardPackage。"""
     sales_path = bundle_dir / "sales.csv"
@@ -666,6 +682,8 @@ def build_standard_package_from_dealer_bundle(
     unverified_zhoupu_costs = 0
     inline_ret_missing_amt = 0
     malformed_numeric_rows: list[str] = []
+    header_conflict_rows: list[str] = []
+    cost_conflict_rows: list[str] = []
 
     zhoupu = source_system == "zhoupu"
     if zhoupu:
@@ -778,12 +796,17 @@ def build_standard_package_from_dealer_bundle(
             or bool((r.get("return_quantity") or "").strip())
         )
 
-        # 确定成本单价（严禁缺成本补 0）
+        # 确定成本单价与行总成本（严禁缺成本补 0，单价与总额冲突时标待核）
         resolved_cost: Decimal | None = None
+        resolved_cost_amount: Decimal | None = None
         confidence = (r.get("data_confidence") or "").strip()
         estimated_cost = confidence == "current_cost_estimate"
         if zhoupu:
             resolved_cost, cost_evidence = _zhoupu_sales_cost(r, qty, cost_price, cost_amount)
+            if resolved_cost is not None and qty is not None and qty > 0:
+                resolved_cost_amount = (qty * resolved_cost).quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_UP
+                )
             if estimated_cost:
                 estimated_cost_lines += 1
             elif (
@@ -795,14 +818,62 @@ def build_standard_package_from_dealer_bundle(
                 unverified_zhoupu_costs += 1
         elif estimated_cost:
             estimated_cost_lines += 1
+        elif cost_price is not None and cost_amount is not None:
+            if cost_price <= 0 and cost_amount <= 0:
+                pass
+            elif cost_price <= 0 or cost_amount <= 0:
+                cost_conflict_rows.append(f"第{idx}行({doc_no})")
+            elif qty is not None and qty > 0:
+                cp_total_cents = int(
+                    (qty * cost_price * Decimal(100)).quantize(
+                        Decimal("1"), rounding=ROUND_HALF_UP
+                    )
+                )
+                ca_total_cents = int(
+                    (cost_amount * Decimal(100)).quantize(
+                        Decimal("1"), rounding=ROUND_HALF_UP
+                    )
+                )
+                if abs(cp_total_cents - ca_total_cents) > 1:
+                    cost_conflict_rows.append(f"第{idx}行({doc_no})")
+                else:
+                    resolved_cost = cost_price
+                    resolved_cost_amount = cost_amount.quantize(
+                        Decimal("0.01"), rounding=ROUND_HALF_UP
+                    )
+            else:
+                resolved_cost = cost_price
+                resolved_cost_amount = cost_amount.quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_UP
+                )
+        elif cost_amount is not None and cost_amount > 0:
+            resolved_cost_amount = cost_amount.quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+            if qty is not None and qty > 0:
+                total_cents = int(
+                    (cost_amount * Decimal(100)).quantize(
+                        Decimal("1"), rounding=ROUND_HALF_UP
+                    )
+                )
+                per_unit_cents = int(
+                    ((cost_amount / qty) * Decimal(100)).quantize(
+                        Decimal("1"), rounding=ROUND_HALF_UP
+                    )
+                )
+                if (qty * Decimal(per_unit_cents)) == Decimal(total_cents):
+                    resolved_cost = Decimal(per_unit_cents) / Decimal(100)
         elif cost_price is not None and cost_price > 0:
             resolved_cost = cost_price
-        elif cost_amount is not None and cost_amount > 0 and qty is not None and qty != 0:
-            resolved_cost = abs(cost_amount / qty)
-        if resolved_cost is not None:
+            if qty is not None and qty > 0:
+                resolved_cost_amount = (qty * cost_price).quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_UP
+                )
+        if resolved_cost is not None or resolved_cost_amount is not None:
             has_cost_data = True
 
-        sku = _ensure_product(sku_code, sku_name, category=category, unit_cost=resolved_cost)
+        # 销售行成本绝不写入商品档案默认进价（防止随销售行序漂移库存估值）
+        sku = _ensure_product(sku_code, sku_name, category=category)
 
         # 2a. 负数量或负金额行（含 qty > 0 且 amount < 0 的负调账行）统一拆入退货单
         is_negative_return = (qty is not None and qty < 0) or (amount is not None and amount < 0)
@@ -825,6 +896,14 @@ def build_standard_package_from_dealer_bundle(
                     "customer_name": cust_name,
                     "return_status": "confirmed",
                 }
+            else:
+                prev_r = returns_by_doc[r_doc]
+                if prev_r["business_date"] != biz_date or prev_r["customer_name"] != cust_name:
+                    header_conflict_rows.append(
+                        f"第{idx}行({r_doc}: {prev_r['business_date']}/{prev_r['customer_name']}"
+                        f" vs {biz_date}/{cust_name})"
+                    )
+                    continue
             line_seq_by_return[r_doc] = line_seq_by_return.get(r_doc, 0) + 1
             neg_ret_row: dict[str, Any] = {
                 "doc_no": r_doc,
@@ -893,6 +972,13 @@ def build_standard_package_from_dealer_bundle(
                     order_hdr["creator_ref"] = order_creator_ref
                 orders_by_doc[doc_no] = order_hdr
             else:
+                prev_hdr = orders_by_doc[doc_no]
+                if prev_hdr["business_date"] != biz_date or prev_hdr["customer_name"] != cust_name:
+                    header_conflict_rows.append(
+                        f"第{idx}行({doc_no}: {prev_hdr['business_date']}/"
+                        f"{prev_hdr['customer_name']} vs {biz_date}/{cust_name})"
+                    )
+                    continue
                 if (
                     str(orders_by_doc[doc_no].get("posted_at") or "").endswith("T18:00:00+08:00")
                     and (r.get("submit_time") or "").strip()
@@ -923,8 +1009,10 @@ def build_standard_package_from_dealer_bundle(
             elif not line_no:
                 line_row["line_key_kind"] = "file_ordinal"
             if resolved_cost is not None:
-                line_row["unit_cost"] = _fmt_price(resolved_cost)
-            elif estimated_cost:
+                line_row["unit_cost"] = _fmt_cost_price(resolved_cost)
+            if resolved_cost_amount is not None:
+                line_row["cost_amount"] = _fmt_yuan(resolved_cost_amount)
+            elif resolved_cost is None and estimated_cost:
                 line_row["data_confidence"] = "current_cost_estimate"
                 line_row["estimated_unit_cost"] = r.get("cost_price")
             order_lines.append(line_row)
@@ -972,7 +1060,7 @@ def build_standard_package_from_dealer_bundle(
                 delivery_lines.append(d_line)
 
             total_sale_lines_by_date[biz_date] = total_sale_lines_by_date.get(biz_date, 0) + 1
-            if resolved_cost is not None:
+            if resolved_cost is not None or resolved_cost_amount is not None:
                 cost_lines_by_date[biz_date] = cost_lines_by_date.get(biz_date, 0) + 1
             if (row_has_return_evidence or has_inline_ret) and not (
                 has_inline_ret
@@ -1007,8 +1095,16 @@ def build_standard_package_from_dealer_bundle(
                     "customer_name": cust_name,
                     "return_status": ret_status,
                 }
-            elif ret_status == "pending":
-                returns_by_doc[r_doc]["return_status"] = "pending"
+            else:
+                prev_r = returns_by_doc[r_doc]
+                if prev_r["business_date"] != biz_date or prev_r["customer_name"] != cust_name:
+                    header_conflict_rows.append(
+                        f"第{idx}行({r_doc}: {prev_r['business_date']}/{prev_r['customer_name']}"
+                        f" vs {biz_date}/{cust_name})"
+                    )
+                    continue
+                if ret_status == "pending":
+                    returns_by_doc[r_doc]["return_status"] = "pending"
             line_seq_by_return[r_doc] = line_seq_by_return.get(r_doc, 0) + 1
             ret_row: dict[str, Any] = {
                 "doc_no": r_doc,
@@ -1043,6 +1139,16 @@ def build_standard_package_from_dealer_bundle(
         raise ValueError(
             f"sales.csv 存在 {len(malformed_numeric_rows)} 行非法数值格式"
             f"（{', '.join(malformed_numeric_rows[:5])}），严禁静默清零或捏造数量"
+        )
+    if header_conflict_rows:
+        raise ValueError(
+            f"sales.csv 存在同单号跨门店/跨营业日单头冲突"
+            f"（{', '.join(header_conflict_rows[:5])}），已整批拒收，请核对原单号"
+        )
+    if cost_conflict_rows:
+        disclosures.append(
+            f"sales.csv 有 {len(cost_conflict_rows)} 行成本单价与总成本冲突"
+            f"（{', '.join(cost_conflict_rows[:5])}），对应毛利标待核"
         )
     if skipped_summary_sales:
         disclosures.append(f"sales.csv 已自动过滤 {skipped_summary_sales} 行合计/小计汇总行")
@@ -1087,40 +1193,70 @@ def build_standard_package_from_dealer_bundle(
             "已按「基本单位」入库（未臆造件/箱换算）"
         )
 
-    # 3. 库存快照（按 (snapshot_date, warehouse_name, sku) 聚合多批次并保留最早效期）
+    # 3. 库存快照（按 (snapshot_date, warehouse_name, sku) 聚合多批次并保留来源金额与最早效期）
     # 实时库存快照默认取今日日期（绝不用历史查询截止日冒充当日盘点）
     default_snap_date = snapshot_date_fallback or date.today().isoformat()
     fallback_day = None
     inv_agg: dict[tuple[str, str, str], dict[str, Any]] = {}
-    for r in inv_rows:
+    malformed_inv_rows: list[str] = []
+    for inv_idx, r in enumerate(inv_rows, start=1):
         sku_code = _clean_code(r.get("sku_id"))
         sku_name = (r.get("sku_name") or "").strip()
         if not sku_code and not sku_name:
             continue
-        qty = _parse_decimal(r.get("quantity"))
+        qty, qty_bad = _parse_decimal_checked(r.get("quantity"))
+        unit_cost_raw, uc_bad = _parse_decimal_checked(r.get("unit_cost"))
+        total_val_raw, tv_bad = _parse_decimal_checked(r.get("total_value"))
+        avail_raw = r.get("available_quantity") if "available_quantity" in r else r.get("available")
+        avail_dec, avail_bad = _parse_decimal_checked(avail_raw)
+        if qty_bad or uc_bad or tv_bad or avail_bad:
+            malformed_inv_rows.append(f"第{inv_idx}行({sku_code or sku_name})")
+            continue
         if qty is None:
             continue
-        unit_cost = _parse_decimal(r.get("unit_cost"))
-        if unit_cost is None:
-            total_val = _parse_decimal(r.get("total_value"))
-            if total_val is not None and total_val > 0 and qty > 0:
-                unit_cost = total_val / qty
-        if unit_cost is not None and unit_cost > 0:
+
+        row_cost_src: str | None = None
+        row_book_val: Decimal | None = None
+        row_unit_cost: Decimal | None = None
+        row_cost_missing = False
+        row_cost_conflict = False
+        has_uc = unit_cost_raw is not None and unit_cost_raw > 0
+        has_tv = total_val_raw is not None and total_val_raw > 0
+        if has_uc and has_tv and qty > 0:
+            assert unit_cost_raw is not None and total_val_raw is not None
+            if abs((qty * unit_cost_raw) - total_val_raw) > Decimal("0.015"):
+                row_cost_conflict = True
+            else:
+                row_book_val = total_val_raw
+                row_unit_cost = total_val_raw / qty
+                row_cost_src = "snapshot_total"
+        elif has_tv:
+            assert total_val_raw is not None
+            row_book_val = total_val_raw
+            row_unit_cost = (total_val_raw / qty) if qty > 0 else unit_cost_raw
+            row_cost_src = "snapshot_total"
+        elif has_uc:
+            assert unit_cost_raw is not None
+            row_unit_cost = unit_cost_raw
+            row_book_val = qty * unit_cost_raw
+            row_cost_src = "snapshot_unit"
+        elif qty != 0:
+            row_cost_missing = True
+
+        if row_unit_cost is not None and row_unit_cost > 0:
             has_cost_data = True
 
         sku = _ensure_product(
             sku_code,
             sku_name,
             category=(r.get("category") or r.get("brand") or "").strip(),
-            unit_cost=unit_cost,
+            unit_cost=row_unit_cost,
         )
         wh_name = _ensure_warehouse((r.get("warehouse") or "").strip() or "全仓汇总")
         snap_date = _parse_date(r.get("stocktake_at"))
         if not snap_date:
             snap_date = fallback_day = default_snap_date
         exp_date = _parse_date(r.get("expiry_date"))
-        avail_raw = r.get("available_quantity") if "available_quantity" in r else r.get("available")
-        avail_dec = _parse_decimal(avail_raw)
 
         key = (snap_date, wh_name, sku)
         cur = inv_agg.get(key)
@@ -1134,6 +1270,12 @@ def build_standard_package_from_dealer_bundle(
                 "available_missing": avail_dec is None,
                 "expiry_date": exp_date,
                 "expiry_lots": [],
+                "book_value_dec": (
+                    None if (row_cost_missing or row_cost_conflict) else row_book_val
+                ),
+                "cost_missing": row_cost_missing,
+                "cost_conflict": row_cost_conflict,
+                "cost_sources": {row_cost_src} if row_cost_src else set(),
             }
         else:
             cur["on_hand_dec"] = cur["on_hand_dec"] + qty
@@ -1144,9 +1286,24 @@ def build_standard_package_from_dealer_bundle(
                 cur["available_dec"] = cur["available_dec"] + avail_dec
             if exp_date and (cur["expiry_date"] is None or exp_date < cur["expiry_date"]):
                 cur["expiry_date"] = exp_date
+            if row_cost_conflict:
+                cur["cost_conflict"] = True
+                cur["book_value_dec"] = None
+            elif row_cost_missing:
+                cur["cost_missing"] = True
+                cur["book_value_dec"] = None
+            elif not cur["cost_conflict"] and not cur["cost_missing"] and row_book_val is not None:
+                cur["book_value_dec"] = (cur["book_value_dec"] or Decimal("0")) + row_book_val
+                if row_cost_src:
+                    cur["cost_sources"].add(row_cost_src)
         unit_cents = (
-            int((unit_cost * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-            if unit_cost is not None and unit_cost > 0 else None
+            int((row_unit_cost * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+            if row_unit_cost is not None and row_unit_cost > 0 else None
+        )
+        row_unit_cost_str = (
+            _fmt_price(row_unit_cost)
+            if row_unit_cost is not None and row_unit_cost > 0
+            else None
         )
         lots = inv_agg[key]["expiry_lots"]
         if r.get("expiry_lots"):
@@ -1168,22 +1325,52 @@ def build_standard_package_from_dealer_bundle(
                     break
                 remaining -= lot_qty
                 lot_avail = _parse_decimal(lot.get("available"))
-                lots.append({
+                lot_uc_yuan_raw = _parse_decimal(lot.get("unit_cost"))
+                lot_uc_raw = _parse_decimal(lot.get("unit_cost_cents"))
+                if lot_uc_yuan_raw is not None and lot_uc_yuan_raw > 0:
+                    lot_uc_str: str | None = _fmt_price(lot_uc_yuan_raw)
+                    rounded_uc = int(
+                        (lot_uc_yuan_raw * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+                    )
+                    lot_uc: int | None = rounded_uc if rounded_uc > 0 else unit_cents
+                elif lot_uc_raw is not None and lot_uc_raw > 0:
+                    lot_uc = int(lot_uc_raw)
+                    lot_uc_str = _fmt_price(lot_uc_raw / Decimal(100))
+                else:
+                    lot_uc = unit_cents
+                    lot_uc_str = row_unit_cost_str
+                lot_entry: dict[str, Any] = {
                     "expiry_date": _parse_date(lot.get("expiry_date")),
                     "on_hand": _fmt_qty(lot_qty) if lot.get("on_hand") else None,
                     "available": _fmt_qty(lot_avail) if lot_avail is not None else None,
-                    "unit_cost_cents": unit_cents,
-                })
+                    "unit_cost_cents": lot_uc,
+                }
+                if lot_uc_str is not None:
+                    lot_entry["unit_cost"] = lot_uc_str
+                lots.append(lot_entry)
             if remaining:
-                lots.append({"expiry_date": None, "on_hand": _fmt_qty(remaining)})
+                rem_entry: dict[str, Any] = {"expiry_date": None, "on_hand": _fmt_qty(remaining)}
+                if unit_cents is not None:
+                    rem_entry["unit_cost_cents"] = unit_cents
+                if row_unit_cost_str is not None:
+                    rem_entry["unit_cost"] = row_unit_cost_str
+                lots.append(rem_entry)
         else:
-            lots.append({
+            single_entry: dict[str, Any] = {
                 "expiry_date": None if r.get("stock_basis") == "earliest_expiry_only" else exp_date,
                 "on_hand": _fmt_qty(qty),
                 "available": _fmt_qty(avail_dec) if avail_dec is not None else None,
                 "unit_cost_cents": unit_cents,
-            })
+            }
+            if row_unit_cost_str is not None:
+                single_entry["unit_cost"] = row_unit_cost_str
+            lots.append(single_entry)
 
+    if malformed_inv_rows:
+        raise ValueError(
+            f"inventory.csv 存在 {len(malformed_inv_rows)} 行非法数值格式"
+            f"（{', '.join(malformed_inv_rows[:5])}），严禁静默丢行或清零"
+        )
     if fallback_day:
         disclosures.append(f"库存缺源端盘点日的记录按采集日 {fallback_day} 归档，未核实实盘时间")
     inventory_snapshots: list[dict[str, Any]] = []
@@ -1200,6 +1387,20 @@ def build_standard_package_from_dealer_bundle(
             "on_hand": _fmt_qty(item["on_hand_dec"]),
             "expiry_date": item["expiry_date"],
         }
+        if item["cost_conflict"]:
+            snap_row["cost_source"] = "conflict"
+        elif item["cost_missing"]:
+            snap_row["cost_source"] = "missing"
+        elif item["book_value_dec"] is not None:
+            snap_row["book_value"] = _fmt_yuan(item["book_value_dec"])
+            if item["on_hand_dec"] > 0:
+                snap_row["unit_cost"] = _fmt_price(item["book_value_dec"] / item["on_hand_dec"])
+            srcs = item["cost_sources"]
+            snap_row["cost_source"] = (
+                "lots_sum"
+                if len(item["expiry_lots"]) > 1
+                else (next(iter(srcs)) if len(srcs) == 1 else "snapshot_unit")
+            )
         if item["expiry_date"]:
             snap_row["expiry_lots"] = item["expiry_lots"]
         if not item["available_missing"] and item["available_dec"] is not None:
@@ -1208,8 +1409,14 @@ def build_standard_package_from_dealer_bundle(
 
     # 3b. 客户应收快照（receivables.csv → std_ar_snapshots）
     ar_agg: dict[tuple[str, str], Decimal] = {}
-    for r in receivable_rows:
-        bal = _parse_decimal(r.get("balance"))
+    malformed_ar_rows: list[str] = []
+    for ar_idx, r in enumerate(receivable_rows, start=1):
+        bal, bal_bad = _parse_decimal_checked(r.get("balance"))
+        if bal_bad:
+            malformed_ar_rows.append(
+                f"第{ar_idx}行({r.get('store_id') or r.get('store_name') or '未知客户'})"
+            )
+            continue
         if bal is None:
             continue
         code = _clean_code(r.get("store_id"))
@@ -1223,6 +1430,11 @@ def build_standard_package_from_dealer_bundle(
             snap_d = fallback_day = default_snap_date
         ar_key = (snap_d, c_name)
         ar_agg[ar_key] = ar_agg.get(ar_key, Decimal("0")) + bal
+    if malformed_ar_rows:
+        raise ValueError(
+            f"receivables.csv 存在 {len(malformed_ar_rows)} 行非法应收余额格式"
+            f"（{', '.join(malformed_ar_rows[:5])}），严禁静默丢行或清零"
+        )
 
     ar_snapshots: list[dict[str, Any]] = [
         {
@@ -1394,6 +1606,7 @@ def build_standard_package_from_dealer_bundle(
     skipped_unconfirmed_po_rows = 0
 
     unconfirmed_states: set[str] = set()
+    malformed_po_rows: list[str] = []
 
     def _accum_po_line(
         doc_no: str,
@@ -1418,9 +1631,12 @@ def build_standard_package_from_dealer_bundle(
             if line_amt is not None and line_amt >= 0:
                 cur["amt"] = (cur["amt"] or Decimal("0")) + line_amt
 
-    for r in purchase_rows:
-        biz_date = _parse_date(r.get("business_date"))
+    for po_idx, r in enumerate(purchase_rows, start=1):
+        raw_po_bdate = r.get("business_date")
+        biz_date = _parse_date(raw_po_bdate)
         if biz_date is None:
+            if str(raw_po_bdate or "").strip():
+                malformed_po_rows.append(f"第{po_idx}行日期={raw_po_bdate!r}")
             continue
         raw_status = (r.get("po_status") or "").strip()
         po_status = _normalize_po_status(raw_status) if "po_status" in r else "confirmed"
@@ -1440,10 +1656,15 @@ def build_standard_package_from_dealer_bundle(
         sku_name = (r.get("sku_name") or "").strip()
         if not sku_code and not sku_name:
             continue
-        qty = _parse_decimal(r.get("quantity"))
-        amt = _parse_decimal(r.get("amount"))
-        ret_qty = _parse_decimal(r.get("return_quantity"))
-        ret_amt = _parse_decimal(r.get("return_amount"))
+        qty, qty_bad = _parse_decimal_checked(r.get("quantity"))
+        amt, amt_bad = _parse_decimal_checked(r.get("amount"))
+        ret_qty, ret_qty_bad = _parse_decimal_checked(r.get("return_quantity"))
+        ret_amt, ret_amt_bad = _parse_decimal_checked(r.get("return_amount"))
+        if qty_bad or amt_bad or ret_qty_bad or ret_amt_bad:
+            malformed_po_rows.append(
+                f"第{po_idx}行({r.get('doc_no') or sku_name or sku_code})"
+            )
+            continue
         unit_label = (r.get("unit_basis") or "").strip() or "基本单位"
 
         implied_cost: Decimal | None = None
@@ -1511,6 +1732,11 @@ def build_standard_package_from_dealer_bundle(
             }
         )
 
+    if malformed_po_rows:
+        raise ValueError(
+            f"purchases.csv 存在 {len(malformed_po_rows)} 行非法数值/日期格式"
+            f"（{', '.join(malformed_po_rows[:5])}），严禁静默清零"
+        )
     if skipped_unconfirmed_po_rows > 0:
         warnings.append(f"未计入已确认采购的原状态：{'、'.join(sorted(unconfirmed_states))}")
         disclosures.append(
@@ -1569,9 +1795,42 @@ def build_standard_package_from_dealer_bundle(
     # 3f. 库存盘盈盘亏/调整异动（inventory_moves.csv → std_inventory_moves）
     inventory_moves: list[dict[str, Any]] = []
     seen_move_keys: set[tuple[str, str]] = set()
-    for r in move_rows:
-        biz_date = _parse_date(r.get("business_date"))
-        qty = _parse_decimal(r.get("quantity"))
+    _MOVE_KIND_ALIASES: dict[str, str] = {
+        "opening": "opening",
+        "期初": "opening",
+        "purchase_in": "purchase_in",
+        "采购入库": "purchase_in",
+        "purchase_return": "purchase_return",
+        "采购退货": "purchase_return",
+        "shipment": "shipment",
+        "出库": "shipment",
+        "发货": "shipment",
+        "sale_return": "sale_return",
+        "销售退货": "sale_return",
+        "transfer": "transfer",
+        "调拨": "transfer",
+        "移库": "transfer",
+        "仓间调拨": "transfer",
+        "adjust": "adjust",
+        "调整": "adjust",
+        "盘盈": "adjust",
+        "盘亏": "adjust",
+    }
+    for move_idx, r in enumerate(move_rows, start=1):
+        raw_bdate = r.get("business_date")
+        biz_date = _parse_date(raw_bdate)
+        if biz_date is None and str(raw_bdate or "").strip():
+            raise ValueError(f"inventory_moves.csv 第{move_idx}行营业日期格式非法: {raw_bdate!r}")
+        qty, qty_bad = _parse_decimal_checked(r.get("quantity"))
+        if qty_bad:
+            raise ValueError(
+                f"inventory_moves.csv 第{move_idx}行数量格式非法: {r.get('quantity')!r}"
+            )
+        _, move_cost_bad = _parse_decimal_checked(r.get("cost_amount"))
+        if move_cost_bad:
+            raise ValueError(
+                f"inventory_moves.csv 第{move_idx}行成本金额格式非法: {r.get('cost_amount')!r}"
+            )
         if biz_date is None or qty is None or qty == 0:
             continue
         sku_code = _clean_code(r.get("sku_id"))
@@ -1583,31 +1842,56 @@ def build_standard_package_from_dealer_bundle(
             sku_name,
             category=(r.get("category") or r.get("brand") or "").strip(),
         )
-        wh_name = _ensure_warehouse((r.get("warehouse") or "").strip() or "全仓汇总")
-        move_kind = (r.get("move_kind") or "adjust").strip().lower()
-        if move_kind not in {
-            "opening", "purchase_in", "purchase_return",
-            "shipment", "sale_return", "transfer", "adjust",
-        }:
-            move_kind = "adjust"
+        raw_kind = (r.get("move_kind") or "adjust").strip()
+        move_kind = _MOVE_KIND_ALIASES.get(raw_kind.lower())
+        if move_kind is None:
+            raise ValueError(
+                f"inventory_moves.csv 第{move_idx}行不支持的异动类型 {raw_kind!r}，"
+                "严禁降级计入盘盈/盘亏"
+            )
         direction = (r.get("direction") or "").strip().lower()
         if not direction:
-            direction = "gain" if qty > 0 else "loss"
+            if raw_kind == "盘盈":
+                direction = "gain"
+            elif raw_kind == "盘亏":
+                direction = "loss"
+            else:
+                direction = "gain" if qty > 0 else "loss"
 
         from_wh: str | None = None
         to_wh: str | None = None
-        if move_kind in {"opening", "purchase_in", "sale_return"}:
-            to_wh = wh_name
-        elif move_kind in {"shipment", "purchase_return"}:
-            from_wh = wh_name
-        elif move_kind == "adjust":
-            if direction in {"gain", "in", "盘盈"}:
-                to_wh = wh_name
-            else:
-                from_wh = wh_name
+        if move_kind == "transfer":
+            raw_from = (
+                r.get("from_warehouse")
+                or r.get("out_warehouse")
+                or r.get("source_warehouse")
+                or ""
+            ).strip()
+            raw_to = (
+                r.get("to_warehouse")
+                or r.get("in_warehouse")
+                or r.get("target_warehouse")
+                or ""
+            ).strip()
+            if not raw_from or not raw_to or raw_from == raw_to:
+                raise ValueError(
+                    f"inventory_moves.csv 第{move_idx}行调拨必须提供互异的调出仓与调入仓"
+                    f"（收到 from={raw_from!r}, to={raw_to!r}）"
+                )
+            from_wh = _ensure_warehouse(raw_from)
+            to_wh = _ensure_warehouse(raw_to)
+            wh_name = from_wh
         else:
-            # transfer 缺少双仓时降级跳过，避免触碰 CHECK 约束
-            continue
+            wh_name = _ensure_warehouse((r.get("warehouse") or "").strip() or "全仓汇总")
+            if move_kind in {"opening", "purchase_in", "sale_return"}:
+                to_wh = wh_name
+            elif move_kind in {"shipment", "purchase_return"}:
+                from_wh = wh_name
+            else:
+                if direction in {"gain", "in", "盘盈"}:
+                    to_wh = wh_name
+                else:
+                    from_wh = wh_name
 
         wh_sig = hashlib.sha1(wh_name.encode("utf-8")).hexdigest()[:8]
         m_doc = _clean_code(r.get("doc_no")) or f"ADJ-{biz_date}-{wh_sig}"
@@ -1715,7 +1999,7 @@ def build_standard_package_from_dealer_bundle(
         if not cost_complete:
             any_missing_cost_day = True
 
-        if day_total > 0:
+        if day_total > 0 or skipped_bad_sales > 0:
             # 销售循环中除作废单/空零行外，任何缺合法营业日期的行都会计入 skipped_bad_sales；
             # 只要全批存在缺日期跳行即保守将各日 sales_lines 标为 missing（防漏单误判完整）
             sales_lines_ok = skipped_bad_sales == 0
@@ -1768,13 +2052,53 @@ def build_standard_package_from_dealer_bundle(
         if not cost_complete and day_cost + referenced_returns_by_date.get(bd, 0) == day_total:
             coverage[-1]["check_return_cost"] = True
 
+    if export_date_range is not None and skipped_bad_sales == 0:
+        try:
+            rng_start = date.fromisoformat(export_date_range[0][:10])
+            rng_end = date.fromisoformat(export_date_range[1][:10])
+        except ValueError:
+            rng_start = date.max
+            rng_end = date.min
+        covered_set = set(covered_dates)
+        ret_gapless = (not any_missing_return_day) and bool(covered_dates)
+        cur_day = rng_start
+        while cur_day <= rng_end:
+            bd_iso = cur_day.isoformat()
+            if bd_iso not in covered_set:
+                coverage.append(
+                    {
+                        "domain": "sales_lines",
+                        "business_date": bd_iso,
+                        "status": "complete",
+                        "reason": (
+                            f"auto_fetch:{source_system} 该营业日（抓取窗口 "
+                            f"{rng_start.isoformat()}..{rng_end.isoformat()}）确认无新增销售行"
+                        ),
+                    }
+                )
+                if ret_gapless:
+                    coverage.append(
+                        {
+                            "domain": "returns",
+                            "business_date": bd_iso,
+                            "status": "complete",
+                            "reason": (
+                                f"auto_fetch:{source_system} 该营业日（抓取窗口 "
+                                f"{rng_start.isoformat()}..{rng_end.isoformat()}）确认无退货行"
+                            ),
+                        }
+                    )
+            cur_day += timedelta(days=1)
+
     if referenced_returns_by_date:
         disclosures.append("独立退货仅按唯一匹配的原销售行冲回成本，原单缺失或关联冲突时成本待核")
     if not has_cost_data and order_lines:
         disclosures.append(
             "本批销售明细缺少可核实的交易成本，无法据此确认毛利与毛利率"
         )
-    elif any_missing_cost_day and any("unit_cost" not in line for line in order_lines):
+    elif any_missing_cost_day and any(
+        "unit_cost" not in line and "cost_amount" not in line for line in order_lines
+    ):
         disclosures.append("部分营业日存在缺成本销售行，对应期间毛利将按缺口标「待核」（NULL ≠ 0）")
     if any_missing_return_day and orders_by_doc:
         disclosures.append("部分或全部营业日缺少完整售后/退货证据，对应期间销退与净销售将标「待核」")

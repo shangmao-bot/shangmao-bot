@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -56,7 +57,12 @@ from shangmao.modules.spec import (
     VisibilityScope,
 )
 from shangmao.remote_brain.client import _env_flag_enabled
-from shangmao.security.egress import DataEgressGuard, EgressContext, EgressPolicy
+from shangmao.security.egress import (
+    DataEgressGuard,
+    EgressContext,
+    EgressPolicy,
+    is_zero_egress_locked,
+)
 from shangmao.v2_runtime import V2RuntimeContext, load_v2_runtime_context
 
 ComposeMode = Literal["compose", "clarify", "unsupported"]
@@ -914,11 +920,25 @@ def _resolve_zero_egress_policy(
     config_dir: Path | None = None,
     v2_runtime: V2RuntimeContext | None = None,
 ) -> tuple[bool, str]:
-    """Fail-Closed 核查零外传策略：全局开关或租户 V2 锁为纯本地模式/锁校验异常时一律禁出网。"""
-    if _env_flag_enabled("SMB_ZERO_EGRESS"):
+    """Fail-Closed 核查零外传策略：中央门禁 + 租户 V2 锁纯本地/校验异常时一律禁出网。"""
+    locked, reason = is_zero_egress_locked(tenant_id, config_dir)
+    if locked:
+        if "SMB_ZERO_EGRESS" in reason:
+            return (
+                True,
+                "已启用全局零外传开关（SMB_ZERO_EGRESS=1），"
+                "拒绝调用外部大模型，已自动切换本地零出网规则模式。",
+            )
+        if "pure_on_premise_template_only" in reason:
+            return (
+                True,
+                "当前租户策略锁定为纯本地零出网模式（pure_on_premise_template_only），"
+                "已拒绝外部大模型调用并切换本地规则模式。",
+            )
         return (
             True,
-            "已启用全局零外传开关（SMB_ZERO_EGRESS=1），拒绝调用外部大模型，已自动切换本地零出网规则模式。",
+            f"租户 V2 参数锁文件校验失败，已按零外传 Fail-Closed 策略拒绝调用外部大模型，"
+            f"已切换本地规则模式（原因：{reason}）。",
         )
     if v2_runtime is not None:
         if v2_runtime.is_pure_on_premise:
@@ -950,7 +970,7 @@ def _resolve_zero_egress_policy(
         rt = load_v2_runtime_context(
             lock_dir, allowed_root=root, expected_tenant_id=tenant_id
         )
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OSError, yaml.YAMLError):
         return (
             True,
             "租户 V2 参数锁文件校验失败，按零外传 Fail-Closed 策略拒绝调用外部大模型，"

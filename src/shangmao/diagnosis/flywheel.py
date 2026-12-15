@@ -47,9 +47,14 @@ _OVERCLAIM_RE = re.compile(
 )
 
 _PII_RE = re.compile(
-    r"(?<!\d)1[3-9]\d{9}(?!\d)|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
+    r"(?<!\d)1[3-9]\d(?:[\s.\-—–/]?\d){8}(?!\d)"
+    r"|(?<!\d)0\d{2,3}[\s\-—–]?\d{7,8}(?!\d)"
+    r"|(?<!\d)[1-9]\d{5}(?:18|19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)"
+    r"|(?<!\d)(?:62\d{14,17}|(?:\d{4}[\s\-]){3}\d{4,7})(?!\d)"
+    r"|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
 )
 _MONEY_RE = re.compile(r"\d+(?:\.\d+)?\s*(?:万元|千元|亿元|元|块钱|RMB|CNY)", re.IGNORECASE)
+_PCT_RE = re.compile(r"(?<!\d)\d+(?:\.\d+)?\s*[%％]|百分之[零〇一二两三四五六七八九十百千万亿]+")
 _KNOWN_BUILTIN_STAGES: frozenset[str] = frozenset(
     {
         "none_detected",
@@ -77,6 +82,7 @@ _KNOWN_BUILTIN_STAGES: frozenset[str] = frozenset(
 def _scrub_blindspot_text(raw: str) -> str:
     txt = _PII_RE.sub("[已脱敏]", raw)
     txt = _MONEY_RE.sub("[脱敏金额]", txt)
+    txt = _PCT_RE.sub("[脱敏百分比]", txt)
     return re.sub(r"\s+", " ", txt).strip()
 
 

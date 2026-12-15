@@ -716,36 +716,68 @@ def evaluate_brand_rebate_tiers_db(
                 (int(pid), str(sku), str(pname), int(ucost) if ucost is not None else 0)
             )
 
-    # 读取近 90 天各商品有效净动销量（仅 confirmed 有效销售 − confirmed 有效退货）
+    # 读取近 90 天各商品有效净动销量（带符号聚合：部分红冲按净额抵减，截止日后红冲不追溯）
     vel_rows = session.execute(
         text(
             "WITH eff_sales AS ("
-            "  SELECT l.product_id, SUM(l.base_qty) AS qty "
-            "  FROM std_sales_order_lines l "
-            "  JOIN std_sales_orders o ON o.order_id = l.order_id AND o.tenant_id = :t "
-            "  WHERE l.tenant_id = :t AND o.order_status = 'confirmed' "
-            "    AND COALESCE(o.is_reversal, FALSE) = FALSE "
-            "    AND NOT EXISTS ("
-            "      SELECT 1 FROM std_sales_orders rev "
-            "      WHERE rev.tenant_id = :t AND rev.is_reversal = TRUE "
-            "        AND rev.business_date <= :cutoff "
-            "        AND rev.order_status = 'confirmed' AND rev.original_doc_id = o.order_id"
-            "    ) "
-            "    AND o.business_date >= :s AND o.business_date <= :e "
+            "  SELECT l.product_id,"
+            "         SUM(CASE WHEN COALESCE(o.is_reversal, FALSE) THEN -1 ELSE 1 END"
+            "             * l.base_qty) AS qty"
+            "  FROM std_sales_order_lines l"
+            "  JOIN std_sales_orders o ON o.order_id = l.order_id AND o.tenant_id = :t"
+            "  LEFT JOIN std_sales_orders orig ON orig.order_id = o.original_doc_id"
+            "    AND orig.tenant_id = o.tenant_id"
+            "  WHERE l.tenant_id = :t AND o.order_status = 'confirmed'"
+            "    AND o.business_date <= :cutoff"
+            "    AND ("
+            "      (COALESCE(o.is_reversal, FALSE) = FALSE"
+            "       AND o.business_date >= :s AND o.business_date <= :e"
+            "       AND NOT EXISTS ("
+            "         SELECT 1 FROM std_sales_orders rev0"
+            "         WHERE rev0.tenant_id = o.tenant_id AND rev0.is_reversal = TRUE"
+            "           AND rev0.order_status = 'confirmed'"
+            "           AND rev0.original_doc_id = o.order_id"
+            "           AND rev0.business_date <= :cutoff"
+            "           AND NOT EXISTS ("
+            "             SELECT 1 FROM std_sales_order_lines rx"
+            "             WHERE rx.order_id = rev0.order_id AND rx.tenant_id = o.tenant_id"
+            "           )"
+            "       ))"
+            "      OR (COALESCE(o.is_reversal, FALSE) = TRUE"
+            "          AND orig.order_id IS NOT NULL"
+            "          AND orig.order_status = 'confirmed'"
+            "          AND orig.business_date >= :s AND orig.business_date <= :e)"
+            "    )"
             "  GROUP BY l.product_id"
             "), eff_returns AS ("
-            "  SELECT rl.product_id, SUM(rl.base_qty) AS qty "
-            "  FROM std_return_lines rl "
-            "  JOIN std_returns r ON r.return_id = rl.return_id AND r.tenant_id = :t "
-            "  WHERE rl.tenant_id = :t AND r.return_status = 'confirmed' "
-            "    AND COALESCE(r.is_reversal, FALSE) = FALSE "
-            "    AND NOT EXISTS ("
-            "      SELECT 1 FROM std_returns rev "
-            "      WHERE rev.tenant_id = :t AND rev.is_reversal = TRUE "
-            "        AND rev.business_date <= :cutoff "
-            "        AND rev.return_status = 'confirmed' AND rev.original_doc_id = r.return_id"
-            "    ) "
-            "    AND r.business_date >= :s AND r.business_date <= :e "
+            "  SELECT rl.product_id,"
+            "         SUM(CASE WHEN COALESCE(r.is_reversal, FALSE) THEN -1 ELSE 1 END"
+            "             * rl.base_qty) AS qty"
+            "  FROM std_return_lines rl"
+            "  JOIN std_returns r ON r.return_id = rl.return_id AND r.tenant_id = :t"
+            "  LEFT JOIN std_returns orig ON orig.return_id = r.original_doc_id"
+            "    AND orig.tenant_id = r.tenant_id"
+            "  WHERE rl.tenant_id = :t AND r.return_status = 'confirmed'"
+            "    AND r.business_date <= :cutoff"
+            "    AND ("
+            "      (COALESCE(r.is_reversal, FALSE) = FALSE"
+            "       AND r.business_date >= :s AND r.business_date <= :e"
+            "       AND NOT EXISTS ("
+            "         SELECT 1 FROM std_returns rrev0"
+            "         WHERE rrev0.tenant_id = r.tenant_id AND rrev0.is_reversal = TRUE"
+            "           AND rrev0.return_status = 'confirmed'"
+            "           AND rrev0.original_doc_id = r.return_id"
+            "           AND rrev0.business_date <= :cutoff"
+            "           AND NOT EXISTS ("
+            "             SELECT 1 FROM std_return_lines rrx"
+            "             WHERE rrx.return_id = rrev0.return_id AND rrx.tenant_id = r.tenant_id"
+            "           )"
+            "       ))"
+            "      OR (COALESCE(r.is_reversal, FALSE) = TRUE"
+            "          AND orig.return_id IS NOT NULL"
+            "          AND orig.return_status = 'confirmed'"
+            "          AND orig.business_date >= :s AND orig.business_date <= :e)"
+            "    )"
             "  GROUP BY rl.product_id"
             ") "
             "SELECT COALESCE(s.product_id, r.product_id) AS product_id, "
@@ -796,6 +828,7 @@ GROUP BY product_id
         prods = brand_to_prods.get(proto.brand, [])
         pids = [p[0] for p in prods]
         achieved = 0
+        unlinked_rev_count = 0
         if pids and proto.valid_from is not None and proto.valid_to is not None:
             p_end = min(as_of_date, proto.valid_to)
             if proto.valid_from <= p_end:
@@ -803,42 +836,80 @@ GROUP BY product_id
                     val = session.execute(
                         text(
                             "SELECT ("
-                            "  COALESCE((SELECT SUM(l.trade_qty * l.trade_unit_price_cents) "
-                            "    FROM std_sales_order_lines l "
-                            "    JOIN std_sales_orders o "
-                            "      ON o.order_id = l.order_id AND o.tenant_id = :t "
-                            "    WHERE l.tenant_id = :t "
-                            "      AND COALESCE(l.is_free_gift, FALSE) = FALSE "
-                            "      AND o.order_status = 'confirmed' "
-                            "      AND COALESCE(o.is_reversal, FALSE) = FALSE "
-                            "      AND NOT EXISTS ("
-                            "        SELECT 1 FROM std_sales_orders rev "
-                            "        WHERE rev.tenant_id = :t AND rev.is_reversal = TRUE "
-                            "          AND rev.business_date <= :cutoff "
-                            "          AND rev.order_status = 'confirmed' "
-                            "          AND rev.original_doc_id = o.order_id"
-                            "      ) "
-                            "      AND l.product_id = ANY(:pids) "
-                            "      AND o.business_date >= :s AND o.business_date <= :e), 0)"
-                            "  - COALESCE((SELECT SUM(rl.trade_qty * rl.trade_unit_price_cents) "
-                            "    FROM std_return_lines rl "
-                            "    JOIN std_returns r "
-                            "      ON r.return_id = rl.return_id AND r.tenant_id = :t "
-                            "    LEFT JOIN std_sales_order_lines src "
-                            "      ON src.line_id = rl.source_line_id AND src.tenant_id = :t "
-                            "    WHERE rl.tenant_id = :t AND r.return_status = 'confirmed' "
-                            "      AND COALESCE(rl.is_free_gift, FALSE) = FALSE "
-                            "      AND COALESCE(src.is_free_gift, FALSE) = FALSE "
-                            "      AND COALESCE(r.is_reversal, FALSE) = FALSE "
-                            "      AND NOT EXISTS ("
-                            "        SELECT 1 FROM std_returns rev "
-                            "        WHERE rev.tenant_id = :t AND rev.is_reversal = TRUE "
-                            "          AND rev.business_date <= :cutoff "
-                            "          AND rev.return_status = 'confirmed' "
-                            "          AND rev.original_doc_id = r.return_id"
-                            "      ) "
-                            "      AND rl.product_id = ANY(:pids) "
-                            "      AND r.business_date >= :s AND r.business_date <= :e), 0)"
+                            "  COALESCE((SELECT SUM("
+                            "    CASE WHEN COALESCE(o.is_reversal, FALSE) THEN -1 ELSE 1 END"
+                            "    * l.trade_qty * l.trade_unit_price_cents)"
+                            "    FROM std_sales_order_lines l"
+                            "    JOIN std_sales_orders o"
+                            "      ON o.order_id = l.order_id AND o.tenant_id = :t"
+                            "    LEFT JOIN std_sales_orders orig"
+                            "      ON orig.order_id = o.original_doc_id"
+                            "     AND orig.tenant_id = o.tenant_id"
+                            "    WHERE l.tenant_id = :t"
+                            "      AND COALESCE(l.is_free_gift, FALSE) = FALSE"
+                            "      AND o.order_status = 'confirmed'"
+                            "      AND o.business_date <= :cutoff"
+                            "      AND ("
+                            "        (COALESCE(o.is_reversal, FALSE) = FALSE"
+                            "         AND o.business_date >= :s AND o.business_date <= :e"
+                            "         AND NOT EXISTS ("
+                            "           SELECT 1 FROM std_sales_orders rev0"
+                            "           WHERE rev0.tenant_id = o.tenant_id"
+                            "             AND rev0.is_reversal = TRUE"
+                            "             AND rev0.order_status = 'confirmed'"
+                            "             AND rev0.original_doc_id = o.order_id"
+                            "             AND rev0.business_date <= :cutoff"
+                            "             AND NOT EXISTS ("
+                            "               SELECT 1 FROM std_sales_order_lines rx"
+                            "               WHERE rx.order_id = rev0.order_id"
+                            "                 AND rx.tenant_id = o.tenant_id"
+                            "             )"
+                            "         ))"
+                            "        OR (COALESCE(o.is_reversal, FALSE) = TRUE"
+                            "            AND orig.order_id IS NOT NULL"
+                            "            AND orig.order_status = 'confirmed'"
+                            "            AND orig.business_date >= :s"
+                            "            AND orig.business_date <= :e)"
+                            "      )"
+                            "      AND l.product_id = ANY(:pids)), 0)"
+                            "  - COALESCE((SELECT SUM("
+                            "    CASE WHEN COALESCE(r.is_reversal, FALSE) THEN -1 ELSE 1 END"
+                            "    * rl.trade_qty * rl.trade_unit_price_cents)"
+                            "    FROM std_return_lines rl"
+                            "    JOIN std_returns r"
+                            "      ON r.return_id = rl.return_id AND r.tenant_id = :t"
+                            "    LEFT JOIN std_sales_order_lines src"
+                            "      ON src.line_id = rl.source_line_id AND src.tenant_id = :t"
+                            "    LEFT JOIN std_returns orig"
+                            "      ON orig.return_id = r.original_doc_id"
+                            "     AND orig.tenant_id = r.tenant_id"
+                            "    WHERE rl.tenant_id = :t AND r.return_status = 'confirmed'"
+                            "      AND COALESCE(rl.is_free_gift, FALSE) = FALSE"
+                            "      AND COALESCE(src.is_free_gift, FALSE) = FALSE"
+                            "      AND r.business_date <= :cutoff"
+                            "      AND ("
+                            "        (COALESCE(r.is_reversal, FALSE) = FALSE"
+                            "         AND r.business_date >= :s AND r.business_date <= :e"
+                            "         AND NOT EXISTS ("
+                            "           SELECT 1 FROM std_returns rrev0"
+                            "           WHERE rrev0.tenant_id = r.tenant_id"
+                            "             AND rrev0.is_reversal = TRUE"
+                            "             AND rrev0.return_status = 'confirmed'"
+                            "             AND rrev0.original_doc_id = r.return_id"
+                            "             AND rrev0.business_date <= :cutoff"
+                            "             AND NOT EXISTS ("
+                            "               SELECT 1 FROM std_return_lines rrx"
+                            "               WHERE rrx.return_id = rrev0.return_id"
+                            "                 AND rrx.tenant_id = r.tenant_id"
+                            "             )"
+                            "         ))"
+                            "        OR (COALESCE(r.is_reversal, FALSE) = TRUE"
+                            "            AND orig.return_id IS NOT NULL"
+                            "            AND orig.return_status = 'confirmed'"
+                            "            AND orig.business_date >= :s"
+                            "            AND orig.business_date <= :e)"
+                            "      )"
+                            "      AND rl.product_id = ANY(:pids)), 0)"
                             ")"
                         ),
                         {
@@ -850,25 +921,84 @@ GROUP BY product_id
                         },
                     ).scalar()
                     achieved = _round_cents(Decimal(str(val or 0)))
+                    unlinked_rev_count = int(
+                        session.execute(
+                            text(
+                                "SELECT "
+                                "  (SELECT COUNT(DISTINCT o.order_id)"
+                                "   FROM std_sales_orders o"
+                                "   JOIN std_sales_order_lines l"
+                                "     ON l.order_id = o.order_id AND l.tenant_id = o.tenant_id"
+                                "   LEFT JOIN std_sales_orders orig"
+                                "     ON orig.order_id = o.original_doc_id"
+                                "    AND orig.tenant_id = o.tenant_id"
+                                "   WHERE o.tenant_id = :t AND o.is_reversal = TRUE"
+                                "     AND o.order_status = 'confirmed'"
+                                "     AND o.business_date >= :s AND o.business_date <= :cutoff"
+                                "     AND l.product_id = ANY(:pids)"
+                                "     AND (orig.order_id IS NULL"
+                                "          OR orig.order_status <> 'confirmed'))"
+                                "  + (SELECT COUNT(DISTINCT r.return_id)"
+                                "   FROM std_returns r"
+                                "   JOIN std_return_lines rl"
+                                "     ON rl.return_id = r.return_id AND rl.tenant_id = r.tenant_id"
+                                "   LEFT JOIN std_returns orig"
+                                "     ON orig.return_id = r.original_doc_id"
+                                "    AND orig.tenant_id = r.tenant_id"
+                                "   WHERE r.tenant_id = :t AND r.is_reversal = TRUE"
+                                "     AND r.return_status = 'confirmed'"
+                                "     AND r.business_date >= :s AND r.business_date <= :cutoff"
+                                "     AND rl.product_id = ANY(:pids)"
+                                "     AND (orig.return_id IS NULL"
+                                "          OR orig.return_status <> 'confirmed'))"
+                            ),
+                            {
+                                "t": t_id,
+                                "pids": pids,
+                                "s": proto.valid_from,
+                                "cutoff": as_of_date,
+                            },
+                        ).scalar()
+                        or 0
+                    )
                 elif proto.protocol_basis in ("erp_net_purchase", "vendor_system_reference"):
                     val = session.execute(
                         text(
-                            "SELECT COALESCE(SUM(pl.trade_qty * pl.trade_unit_price_cents), 0) "
+                            "SELECT COALESCE(SUM("
+                            "  CASE WHEN COALESCE(po.is_reversal, FALSE) THEN -1 ELSE 1 END"
+                            "  * pl.trade_qty * pl.trade_unit_price_cents), 0) "
                             "FROM std_purchase_order_lines pl "
                             "JOIN std_purchase_orders po "
                             "  ON po.po_id = pl.po_id AND po.tenant_id = :t "
+                            "LEFT JOIN std_purchase_orders orig "
+                            "  ON orig.po_id = po.original_doc_id"
+                            " AND orig.tenant_id = po.tenant_id "
                             "WHERE pl.tenant_id = :t "
                             "  AND po.po_status = 'confirmed' "
-                            "  AND COALESCE(po.is_reversal, FALSE) = FALSE "
-                            "  AND NOT EXISTS ("
-                            "    SELECT 1 FROM std_purchase_orders rev "
-                            "    WHERE rev.tenant_id = :t AND rev.is_reversal = TRUE "
-                            "      AND rev.business_date <= :cutoff "
-                            "      AND rev.po_status = 'confirmed' "
-                            "      AND rev.original_doc_id = po.po_id"
+                            "  AND po.business_date <= :cutoff "
+                            "  AND ("
+                            "    (COALESCE(po.is_reversal, FALSE) = FALSE"
+                            "     AND po.business_date >= :s AND po.business_date <= :e"
+                            "     AND NOT EXISTS ("
+                            "       SELECT 1 FROM std_purchase_orders prev0"
+                            "       WHERE prev0.tenant_id = po.tenant_id"
+                            "         AND prev0.is_reversal = TRUE"
+                            "         AND prev0.po_status = 'confirmed'"
+                            "         AND prev0.original_doc_id = po.po_id"
+                            "         AND prev0.business_date <= :cutoff"
+                            "         AND NOT EXISTS ("
+                            "           SELECT 1 FROM std_purchase_order_lines prx"
+                            "           WHERE prx.po_id = prev0.po_id"
+                            "             AND prx.tenant_id = po.tenant_id"
+                            "         )"
+                            "     ))"
+                            "    OR (COALESCE(po.is_reversal, FALSE) = TRUE"
+                            "        AND orig.po_id IS NOT NULL"
+                            "        AND orig.po_status = 'confirmed'"
+                            "        AND orig.business_date >= :s"
+                            "        AND orig.business_date <= :e)"
                             "  ) "
-                            "  AND pl.product_id = ANY(:pids) "
-                            "  AND po.business_date >= :s AND po.business_date <= :e"
+                            "  AND pl.product_id = ANY(:pids)"
                         ),
                         {
                             "t": t_id,
@@ -879,6 +1009,31 @@ GROUP BY product_id
                         },
                     ).scalar()
                     achieved = _round_cents(Decimal(str(val or 0)))
+                    unlinked_rev_count = int(
+                        session.execute(
+                            text(
+                                "SELECT COUNT(DISTINCT po.po_id)"
+                                " FROM std_purchase_orders po"
+                                " JOIN std_purchase_order_lines pl"
+                                "   ON pl.po_id = po.po_id AND pl.tenant_id = po.tenant_id"
+                                " LEFT JOIN std_purchase_orders orig"
+                                "   ON orig.po_id = po.original_doc_id"
+                                "  AND orig.tenant_id = po.tenant_id"
+                                " WHERE po.tenant_id = :t AND po.is_reversal = TRUE"
+                                "   AND po.po_status = 'confirmed'"
+                                "   AND po.business_date >= :s AND po.business_date <= :cutoff"
+                                "   AND pl.product_id = ANY(:pids)"
+                                "   AND (orig.po_id IS NULL OR orig.po_status <> 'confirmed')"
+                            ),
+                            {
+                                "t": t_id,
+                                "pids": pids,
+                                "s": proto.valid_from,
+                                "cutoff": as_of_date,
+                            },
+                        ).scalar()
+                        or 0
+                    )
                 else:
                     # 非法 protocol_basis 不查表，交由 evaluate_brand_rebate_tier 停用
                     achieved = 0
@@ -919,12 +1074,37 @@ GROUP BY product_id
                     has_negative_warehouse=has_neg,
                 )
             )
+        res = evaluate_brand_rebate_tier(
+            proto,
+            achieved_cents=achieved,
+            as_of_date=as_of_date,
+            candidates=cands,
+        )
+        extra_disclosures: list[str] = [
+            "返利达成按 confirmed 单据业务日期窗口 [协议起始日, min(截止日, 协议截止日)] "
+            "带符号净额聚合：窗口内部分红冲按行净额抵减，晚于协议期但截至截止日的"
+            "红冲按原单归属抵减，截止日之后红冲不追溯。",
+        ]
+        if unlinked_rev_count > 0 and res.enabled:
+            lock_msg = (
+                f"检测到 {unlinked_rev_count} 张未关联有效已确认原单的红冲单据，"
+                "无法核实是否归属本返利协议期，已按 Fail-Closed 锁定凑单测算，待财务核对原单关联。"
+            )
+            extra_disclosures.append(lock_msg)
+            res = replace(
+                res,
+                enabled=False,
+                status="locked_unlinked_reversal",
+                eligible_candidates=(),
+                working_capital_tied_cents=0,
+                rebate_per_10k_capital=None,
+                capital_efficiency_rank=None,
+                recommendation=lock_msg,
+            )
         results.append(
-            evaluate_brand_rebate_tier(
-                proto,
-                achieved_cents=achieved,
-                as_of_date=as_of_date,
-                candidates=cands,
+            replace(
+                res,
+                disclosures=(*res.disclosures, *extra_disclosures),
             )
         )
     return rank_multi_brand_rebate_tiers(results)

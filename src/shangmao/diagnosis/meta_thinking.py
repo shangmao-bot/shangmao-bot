@@ -389,17 +389,52 @@ def evaluate_erp_noise_filter(
         session.execute(
             text(
                 """
+                WITH rev_order AS (
+                    SELECT rv.original_doc_id,
+                           COALESCE(
+                               SUM(CASE WHEN rl.line_id IS NOT NULL AND NOT rl.is_free_gift
+                                        THEN rl.base_qty ELSE 0 END),
+                               0
+                           ) AS rev_qty,
+                           COALESCE(
+                               SUM(CASE WHEN rl.line_id IS NOT NULL AND NOT rl.is_free_gift
+                                        THEN rl.trade_qty * rl.trade_unit_price_cents
+                                        ELSE 0 END),
+                               0
+                           ) AS rev_amt,
+                           BOOL_OR(rl.line_id IS NULL) AS has_header_rev
+                    FROM std_sales_orders rv
+                    LEFT JOIN std_sales_order_lines rl ON rl.order_id = rv.order_id
+                    WHERE rv.tenant_id = :t AND rv.is_reversal
+                      AND rv.order_status = 'confirmed'
+                      AND rv.original_doc_id IS NOT NULL
+                      AND rv.business_date <= :aod
+                    GROUP BY rv.original_doc_id
+                ),
+                orig AS (
+                    SELECT o.order_id, o.doc_no, o.business_date,
+                           SUM(CASE WHEN NOT l.is_free_gift THEN l.base_qty ELSE 0 END)
+                               AS orig_qty,
+                           SUM(CASE WHEN NOT l.is_free_gift
+                                    THEN l.trade_qty * l.trade_unit_price_cents ELSE 0 END)
+                               AS orig_amt
+                    FROM std_sales_orders o
+                    JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                    WHERE o.tenant_id = :t
+                      AND o.order_status = 'confirmed'
+                      AND NOT o.is_reversal
+                      AND COALESCE(o.delivery_store_id, o.billing_customer_id) = ANY(:cids)
+                      AND o.business_date >= :d0 AND o.business_date <= :aod
+                    GROUP BY o.order_id, o.doc_no, o.business_date
+                )
                 SELECT o.doc_no, o.business_date,
-                       COALESCE(SUM(l.trade_qty * l.trade_unit_price_cents), 0) AS ord_cents
-                FROM std_sales_orders o
-                JOIN std_sales_order_lines l ON l.order_id = o.order_id
-                WHERE o.tenant_id = :t
-                  AND o.order_status = 'confirmed'
-                  AND NOT o.is_reversal
-                  AND NOT l.is_free_gift
-                  AND COALESCE(o.delivery_store_id, o.billing_customer_id) = ANY(:cids)
-                  AND o.business_date >= :d0 AND o.business_date <= :aod
-                GROUP BY o.order_id, o.doc_no, o.business_date
+                       GREATEST(o.orig_amt - COALESCE(rv.rev_amt, 0), 0) AS ord_cents,
+                       (o.orig_amt < COALESCE(rv.rev_amt, 0)) AS amt_over_rev
+                FROM orig o
+                LEFT JOIN rev_order rv ON rv.original_doc_id = o.order_id
+                WHERE o.orig_qty > 0
+                  AND NOT COALESCE(rv.has_header_rev, FALSE)
+                  AND COALESCE(rv.rev_qty, 0) < o.orig_qty
                 ORDER BY o.business_date ASC, o.order_id ASC
                 """
             ),
@@ -413,6 +448,15 @@ def evaluate_erp_noise_filter(
     ev_refs: list[str] = []
     notes: list[str] = []
     requires_hold = False
+
+    over_rev_docs = [str(r["doc_no"]) for r in rows if r["amt_over_rev"]]
+    if over_rev_docs:
+        noise_tags.append("amount_over_reversal_clamped")
+        ev_refs.extend(f"std_sales_orders#{doc_no}" for doc_no in over_rev_docs[:3])
+        notes.append(
+            f"存在 {len(over_rev_docs)} 笔部分红冲订单的冲销金额高于原单金额"
+            f"（如 {over_rev_docs[0]}），已按 0 下限截断并单列待核，请财务核对原单与红冲价差。"
+        )
 
     if len(rows) < 2:
         noise_tags.append("insufficient_baseline_data")
@@ -447,6 +491,26 @@ def evaluate_erp_noise_filter(
     # 「主要是这家店自己的问题」单店因果断言。
     peer_cur_start = as_of_date - timedelta(days=29)
     peer_base_start = peer_cur_start - timedelta(days=60)
+    target_natural_keys = session.execute(
+        text(
+            "SELECT ARRAY_AGG(DISTINCT natural_key) FROM v_canonical_customers"
+            " WHERE tenant_id = :t AND canonical_key = :ck"
+        ),
+        {"t": tenant_id, "ck": _ck},
+    ).scalar()
+    area_keys = [str(_ck)] + [
+        str(x)
+        for x in (target_natural_keys or [])
+        if x and str(x) != str(_ck)
+    ]
+    target_role_raw = session.execute(
+        text(
+            "SELECT customer_role FROM v_canonical_customers"
+            " WHERE tenant_id = :t AND canonical_key = :ck LIMIT 1"
+        ),
+        {"t": tenant_id, "ck": _ck},
+    ).scalar_one_or_none()
+    target_role = str(target_role_raw) if target_role_raw else "terminal"
     area_row = (
         session.execute(
             text(
@@ -458,57 +522,202 @@ def evaluate_erp_noise_filter(
                 WHERE b.tenant_id = :t
                   AND b.entity_type = 'customer'
                   AND b.dim_key = 'sales_region'
-                  AND b.entity_key = :ck
+                  AND b.entity_key = ANY(CAST(:keys AS TEXT[]))
                   AND b.valid_from <= :d
                   AND (b.valid_to IS NULL OR :d <= b.valid_to)
-                ORDER BY b.valid_from DESC
+                ORDER BY CASE WHEN b.entity_key = :ck THEN 0 ELSE 1 END,
+                         b.valid_from DESC
                 LIMIT 1
                 """
             ),
-            {"t": tenant_id, "ck": _ck, "d": as_of_date},
+            {"t": tenant_id, "ck": _ck, "keys": area_keys, "d": as_of_date},
         )
         .mappings()
         .first()
     )
     peer_area_key = str(area_row["area_key"]) if area_row else None
     # 两期均统计同一批在基期有订单的可见老店，排除新开店对近期订单数的影响。
-    peer_row = session.execute(
-        text(
-            """
-            WITH peers AS (
-                SELECT v.canonical_key,
-                       COUNT(DISTINCT o.order_id) FILTER (WHERE o.business_date < :c0) AS before_n,
-                       COUNT(DISTINCT o.order_id) FILTER (WHERE o.business_date >= :c0) AS now_n
-                FROM std_sales_orders o
-                JOIN v_canonical_customers v
-                  ON v.tenant_id = o.tenant_id
-                 AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
-                WHERE o.tenant_id = :t AND o.order_status = 'confirmed' AND NOT o.is_reversal
-                  AND o.business_date BETWEEN :b0 AND :aod
-                  AND v.canonical_key <> :ck
-                  AND (CAST(:area AS TEXT) IS NULL OR EXISTS (
-                      SELECT 1 FROM ont_entity_dimension_bindings b
-                      JOIN ont_dimension_nodes n
-                        ON n.tenant_id = b.tenant_id AND n.node_key = b.node_key
-                      WHERE b.tenant_id = v.tenant_id AND b.entity_key = v.canonical_key
-                        AND b.entity_type = 'customer' AND b.dim_key = 'sales_region'
-                        AND b.valid_from <= :aod AND (b.valid_to IS NULL OR :aod <= b.valid_to)
-                        AND COALESCE(n.parent_node_key, n.node_key) = :area
-                  ))
-                GROUP BY v.canonical_key
-            )
-            SELECT COUNT(*) AS base_stores, SUM(before_n) AS base_orders, SUM(now_n) AS cur_orders
-            FROM peers WHERE before_n > 0
-            """
-        ),
-        {
-            "t": tenant_id, "ck": _ck, "b0": peer_base_start, "c0": peer_cur_start,
-            "aod": as_of_date, "area": peer_area_key,
-        },
-    ).mappings().one()
-    peer_base_stores = int(peer_row["base_stores"] or 0)
-    peer_base_orders = int(peer_row["base_orders"] or 0)
-    peer_cur_orders = int(peer_row["cur_orders"] or 0)
+    ro_key = session.info.get("_smb_ro_cache_key")
+    if ro_key is not None:
+        peers_cache = session.info.setdefault("_smb_ro_noise_peers", {})
+        peers_k = (
+            ro_key, tenant_id, peer_base_start, peer_cur_start, as_of_date, target_role
+        )
+        if peers_k not in peers_cache:
+            peer_rows = session.execute(
+                text(
+                    """
+                    WITH rev_order AS (
+                        SELECT rv.original_doc_id,
+                               COALESCE(
+                                   SUM(CASE WHEN rl.line_id IS NOT NULL AND NOT rl.is_free_gift
+                                            THEN rl.base_qty ELSE 0 END),
+                                   0
+                               ) AS rev_qty,
+                               BOOL_OR(rl.line_id IS NULL) AS has_header_rev
+                        FROM std_sales_orders rv
+                        LEFT JOIN std_sales_order_lines rl ON rl.order_id = rv.order_id
+                        WHERE rv.tenant_id = :t
+                          AND rv.is_reversal = TRUE
+                          AND rv.order_status = 'confirmed'
+                          AND rv.original_doc_id IS NOT NULL
+                          AND rv.business_date <= :aod
+                        GROUP BY rv.original_doc_id
+                    ),
+                    orig_order AS (
+                        SELECT o.order_id, o.business_date, v.canonical_key, v.natural_key,
+                               SUM(CASE WHEN NOT l.is_free_gift THEN l.base_qty ELSE 0 END)
+                                   AS orig_qty
+                        FROM std_sales_orders o
+                        JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                        JOIN v_canonical_customers v
+                          ON v.tenant_id = o.tenant_id
+                         AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
+                        WHERE o.tenant_id = :t
+                          AND o.order_status = 'confirmed'
+                          AND NOT o.is_reversal
+                          AND v.customer_role = :target_role
+                          AND o.business_date BETWEEN :b0 AND :aod
+                        GROUP BY o.order_id, o.business_date, v.canonical_key, v.natural_key
+                    ),
+                    store_orders AS (
+                        SELECT oo.canonical_key,
+                               ARRAY_AGG(DISTINCT oo.natural_key) AS natural_keys,
+                               COUNT(DISTINCT oo.order_id) FILTER (
+                                   WHERE oo.business_date < :c0
+                               ) AS before_n,
+                               COUNT(DISTINCT oo.order_id) FILTER (
+                                   WHERE oo.business_date >= :c0
+                               ) AS now_n
+                        FROM orig_order oo
+                        LEFT JOIN rev_order ro ON ro.original_doc_id = oo.order_id
+                        WHERE oo.orig_qty > 0
+                          AND NOT COALESCE(ro.has_header_rev, FALSE)
+                          AND COALESCE(ro.rev_qty, 0) < oo.orig_qty
+                        GROUP BY oo.canonical_key
+                        HAVING COUNT(DISTINCT oo.order_id) FILTER (WHERE oo.business_date < :c0) > 0
+                    )
+                    SELECT so.canonical_key,
+                           so.before_n,
+                           so.now_n,
+                           ARRAY(
+                               SELECT DISTINCT COALESCE(n.parent_node_key, n.node_key)
+                               FROM ont_entity_dimension_bindings b
+                               JOIN ont_dimension_nodes n
+                                 ON n.tenant_id = b.tenant_id AND n.node_key = b.node_key
+                               WHERE b.tenant_id = :t
+                                 AND (b.entity_key = so.canonical_key
+                                      OR b.entity_key = ANY(so.natural_keys))
+                                 AND b.entity_type = 'customer'
+                                 AND b.dim_key = 'sales_region'
+                                 AND b.valid_from <= :aod
+                                 AND (b.valid_to IS NULL OR :aod <= b.valid_to)
+                           ) AS areas
+                    FROM store_orders so
+                    """
+                ),
+                {
+                    "t": tenant_id, "b0": peer_base_start, "c0": peer_cur_start,
+                    "aod": as_of_date, "target_role": target_role,
+                },
+            ).mappings().all()
+            peers_cache[peers_k] = [
+                (
+                    str(r["canonical_key"]),
+                    int(r["before_n"] or 0),
+                    int(r["now_n"] or 0),
+                    frozenset(str(a) for a in (r["areas"] or ())),
+                )
+                for r in peer_rows
+            ]
+        peer_base_stores = 0
+        peer_base_orders = 0
+        peer_cur_orders = 0
+        for p_ck, b_n, n_n, areas in peers_cache[peers_k]:
+            if p_ck == _ck:
+                continue
+            if peer_area_key is not None and peer_area_key not in areas:
+                continue
+            peer_base_stores += 1
+            peer_base_orders += b_n
+            peer_cur_orders += n_n
+    else:
+        peer_row = session.execute(
+            text(
+                """
+                WITH rev_order AS (
+                    SELECT rv.original_doc_id,
+                           COALESCE(
+                               SUM(CASE WHEN rl.line_id IS NOT NULL AND NOT rl.is_free_gift
+                                        THEN rl.base_qty ELSE 0 END),
+                               0
+                           ) AS rev_qty,
+                           BOOL_OR(rl.line_id IS NULL) AS has_header_rev
+                    FROM std_sales_orders rv
+                    LEFT JOIN std_sales_order_lines rl ON rl.order_id = rv.order_id
+                    WHERE rv.tenant_id = :t
+                      AND rv.is_reversal = TRUE
+                      AND rv.order_status = 'confirmed'
+                      AND rv.original_doc_id IS NOT NULL
+                      AND rv.business_date <= :aod
+                    GROUP BY rv.original_doc_id
+                ),
+                orig_order AS (
+                    SELECT o.order_id, o.business_date, v.tenant_id, v.canonical_key, v.natural_key,
+                           SUM(CASE WHEN NOT l.is_free_gift THEN l.base_qty ELSE 0 END)
+                               AS orig_qty
+                    FROM std_sales_orders o
+                    JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                    JOIN v_canonical_customers v
+                      ON v.tenant_id = o.tenant_id
+                     AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
+                    WHERE o.tenant_id = :t AND o.order_status = 'confirmed' AND NOT o.is_reversal
+                      AND v.customer_role = :target_role
+                      AND o.business_date BETWEEN :b0 AND :aod
+                      AND v.canonical_key <> :ck
+                    GROUP BY o.order_id, o.business_date,
+                             v.tenant_id, v.canonical_key, v.natural_key
+                ),
+                peers AS (
+                    SELECT oo.canonical_key,
+                           COUNT(DISTINCT oo.order_id) FILTER (
+                               WHERE oo.business_date < :c0
+                           ) AS before_n,
+                           COUNT(DISTINCT oo.order_id) FILTER (
+                               WHERE oo.business_date >= :c0
+                           ) AS now_n
+                    FROM orig_order oo
+                    LEFT JOIN rev_order ro ON ro.original_doc_id = oo.order_id
+                    WHERE oo.orig_qty > 0
+                      AND NOT COALESCE(ro.has_header_rev, FALSE)
+                      AND COALESCE(ro.rev_qty, 0) < oo.orig_qty
+                      AND (CAST(:area AS TEXT) IS NULL OR EXISTS (
+                          SELECT 1 FROM ont_entity_dimension_bindings b
+                          JOIN ont_dimension_nodes n
+                            ON n.tenant_id = b.tenant_id AND n.node_key = b.node_key
+                          WHERE b.tenant_id = oo.tenant_id
+                            AND (b.entity_key = oo.canonical_key
+                                 OR b.entity_key = oo.natural_key)
+                            AND b.entity_type = 'customer' AND b.dim_key = 'sales_region'
+                            AND b.valid_from <= :aod AND (b.valid_to IS NULL OR :aod <= b.valid_to)
+                            AND COALESCE(n.parent_node_key, n.node_key) = :area
+                      ))
+                    GROUP BY oo.canonical_key
+                )
+                SELECT COUNT(*) AS base_stores,
+                       SUM(before_n) AS base_orders,
+                       SUM(now_n) AS cur_orders
+                FROM peers WHERE before_n > 0
+                """
+            ),
+            {
+                "t": tenant_id, "ck": _ck, "b0": peer_base_start, "c0": peer_cur_start,
+                "aod": as_of_date, "area": peer_area_key, "target_role": target_role,
+            },
+        ).mappings().one()
+        peer_base_stores = int(peer_row["base_stores"] or 0)
+        peer_base_orders = int(peer_row["base_orders"] or 0)
+        peer_cur_orders = int(peer_row["cur_orders"] or 0)
     peer_checked = False
     peer_trend_summary: str | None = None
     peer_scope_is_region = peer_area_key is not None

@@ -46,10 +46,12 @@ def _run_v2_cmd(args: argparse.Namespace, folder: Path, parser: argparse.Argumen
         from shangmao.v2_config.compiler import (
             ConfigCandidate,
             compile_config,
+            load_v2_config_or_none,
             render_explanation_sheet,
             write_lock_file,
         )
         from shangmao.v2_config.registry import load_param_registry
+        from shangmao.v2_runtime import iter_tenant_v2_lock_candidates
 
         reg = load_param_registry()
         answers_path = Path(args.answers)
@@ -95,19 +97,110 @@ def _run_v2_cmd(args: argparse.Namespace, folder: Path, parser: argparse.Argumen
                     evidence_ref=evidence_ref if isinstance(evidence_ref, str) else None,
                 )
             )
+        out_dir = Path(args.out)
+        discovered_prev_locks: list[Mapping[str, Any]] = []
+        seen_lock_dirs: set[Path] = set()
+        old_lock_path = out_dir / "effective_config.lock.yaml"
+        if old_lock_path.exists() or old_lock_path.is_symlink():
+            try:
+                loaded_prev = load_v2_config_or_none(out_dir)
+            except Exception as exc:
+                parser.exit(
+                    2,
+                    f"既有锁文件 {old_lock_path} 读取/完整性校验失败，"
+                    f"拒绝丢弃旧锁编译（{type(exc).__name__}）\n",
+                )
+            if loaded_prev is None:
+                parser.exit(
+                    2,
+                    f"既有锁文件 {old_lock_path} 损坏或被篡改，拒绝静默丢弃旧锁编译\n",
+                )
+            prev_tenant = str(loaded_prev.get("tenant_id") or "").strip()
+            if prev_tenant != args.tenant:
+                parser.exit(
+                    2,
+                    f"既有锁文件租户 {prev_tenant!r} 与目标租户 {args.tenant!r} 不匹配，"
+                    "拒绝覆盖\n",
+                )
+            discovered_prev_locks.append(loaded_prev)
+            seen_lock_dirs.add(out_dir.resolve())
+
+        # 同时扫描当前实例配置目录中该租户已生效的 V2 参数锁，防止通过 --out 指向新目录绕过单调守卫
         try:
-            probe_facts = _load_probe_facts(args.probe)
-            compiled = compile_config(
-                args.tenant,
-                candidates,
-                probe_facts=probe_facts or None,
-                available_evidence_refs=frozenset(ev_refs) if ev_refs else None,
-                allowed_signoff_owners=frozenset(signoff_owners) if signoff_owners else None,
-                as_of_date=_parse_cli_date(args.as_of),
-            )
+            cfg_root, lock_candidates = iter_tenant_v2_lock_candidates(folder, args.tenant)
         except ValueError as exc:
             parser.exit(2, f"{exc}\n")
-        out_dir = Path(args.out)
+        for label, cand_dir, _fail_without_lock in lock_candidates:
+            cand_lock = cand_dir / "effective_config.lock.yaml"
+            if not (cand_lock.exists() or cand_lock.is_symlink()):
+                continue
+            try:
+                cand_resolved = cand_dir.resolve()
+                cand_resolved.relative_to(cfg_root)
+            except (OSError, ValueError) as exc:
+                parser.exit(
+                    2,
+                    f"既有租户锁目录 {cand_dir} 越界或不可解析，拒绝编译（{type(exc).__name__}）\n",
+                )
+            if cand_resolved in seen_lock_dirs:
+                continue
+            try:
+                loaded_cand = load_v2_config_or_none(cand_resolved, allowed_root=cfg_root)
+            except Exception as exc:
+                parser.exit(
+                    2,
+                    f"既有租户锁文件 {cand_lock} 读取/完整性校验失败，"
+                    f"拒绝跨目录绕过旧锁编译（{type(exc).__name__}）\n",
+                )
+            if loaded_cand is None:
+                parser.exit(
+                    2,
+                    f"既有租户锁文件 {cand_lock} 损坏或被篡改，拒绝跨目录绕过旧锁编译\n",
+                )
+            cand_tenant = str(loaded_cand.get("tenant_id") or "").strip()
+            if cand_tenant != args.tenant:
+                if label == "root":
+                    continue
+                parser.exit(
+                    2,
+                    f"既有租户锁文件 {cand_lock} 租户 {cand_tenant!r} 与目标租户"
+                    f" {args.tenant!r} 不匹配，拒绝编译\n",
+                )
+            discovered_prev_locks.append(loaded_cand)
+            seen_lock_dirs.add(cand_resolved)
+
+        try:
+            probe_facts = _load_probe_facts(args.probe)
+            if not discovered_prev_locks:
+                compiled = compile_config(
+                    args.tenant,
+                    candidates,
+                    probe_facts=probe_facts or None,
+                    previous_lock=None,
+                    available_evidence_refs=frozenset(ev_refs) if ev_refs else None,
+                    allowed_signoff_owners=frozenset(signoff_owners) if signoff_owners else None,
+                    as_of_date=_parse_cli_date(args.as_of),
+                )
+            else:
+                compiled_first = None
+                for prev_lock in discovered_prev_locks:
+                    cur_compiled = compile_config(
+                        args.tenant,
+                        candidates,
+                        probe_facts=probe_facts or None,
+                        previous_lock=prev_lock,
+                        available_evidence_refs=frozenset(ev_refs) if ev_refs else None,
+                        allowed_signoff_owners=(
+                            frozenset(signoff_owners) if signoff_owners else None
+                        ),
+                        as_of_date=_parse_cli_date(args.as_of),
+                    )
+                    if compiled_first is None:
+                        compiled_first = cur_compiled
+                assert compiled_first is not None
+                compiled = compiled_first
+        except ValueError as exc:
+            parser.exit(2, f"{exc}\n")
         lock_path = write_lock_file(compiled, out_dir)
         for role in ("boss", "finance", "ops", "scm", "sales"):
             sheet = render_explanation_sheet(compiled, role)

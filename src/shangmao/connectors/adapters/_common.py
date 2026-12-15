@@ -13,6 +13,17 @@ from pathlib import Path
 from typing import Any
 
 from shangmao.connectors.adapters import TabularReadResult, parse_optional_decimal
+from shangmao.ingest.redaction import filter_whitelisted as _filter_whitelisted_row
+from shangmao.ingest.redaction import is_pii_key as _is_pii_key
+from shangmao.ingest.redaction import merge_whitelisted as _merge_whitelisted_columns
+from shangmao.ingest.redaction import sanitize_payload as _sanitize_raw_payload
+
+__all__ = [
+    "_filter_whitelisted_row",
+    "_is_pii_key",
+    "_merge_whitelisted_columns",
+    "_sanitize_raw_payload",
+]
 
 _SUBTOTAL_LABELS = ("合计", "总计", "小计")
 _NUMERIC_TOKEN_RE = re.compile(r"^[+-]?[\d,]+(?:\.\d+)?$")
@@ -71,16 +82,17 @@ def _add_days_to_iso_date(iso_date: str, days: int) -> str | None:
 
 
 def _extract_date_from_filename(path: Path) -> str | None:
-    m = _FILENAME_DATE_RE.search(path.name)
-    if not m:
-        return None
-    y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
-    if y < 1990 or y > 2100:
-        return None
-    try:
-        return date(y, mo, d).isoformat()
-    except ValueError:
-        return None
+    """从文件名提取日期；若包含日期区间（如 20261001-20261031），取最晚有效日期防时间穿越。"""
+    valid_dates: list[date] = []
+    for m in _FILENAME_DATE_RE.finditer(path.name):
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if y < 1990 or y > 2100:
+            continue
+        try:
+            valid_dates.append(date(y, mo, d))
+        except ValueError:
+            continue
+    return max(valid_dates).isoformat() if valid_dates else None
 
 
 def _normalize_po_status(raw: str) -> str:

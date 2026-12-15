@@ -23,7 +23,8 @@ import socket
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
@@ -33,6 +34,7 @@ from sqlalchemy.orm import Session
 
 from shangmao.reconcile.safety_floor import evaluate_safety_floor
 from shangmao.sales.briefing import build_evening_summary, format_evening_text
+from shangmao.security.egress import is_zero_egress_locked
 
 WebhookChannel = Literal["wecom_webhook", "feishu_webhook", "dingtalk_webhook"]
 AudienceLevel = Literal["executive", "sales_team"]
@@ -190,14 +192,22 @@ def validate_webhook_url(
     cleaned = (url or "").strip()
     if not cleaned or len(cleaned) > 512:
         raise WebhookValidationError("Webhook 地址不能为空且长度不得超过 512 字符")
-    parsed = urlparse(cleaned)
-    if parsed.scheme.lower() != "https":
+    try:
+        parsed = urlparse(cleaned)
+        scheme = parsed.scheme.lower()
+        username = parsed.username
+        password = parsed.password
+        port = parsed.port
+        raw_hostname = parsed.hostname
+    except ValueError:
+        raise WebhookValidationError("Webhook 地址格式非法（含非法端口或畸形主机）") from None
+    if scheme != "https":
         raise WebhookSsrfError("SSRF 防护拦截：群机器人 Webhook 必须使用 HTTPS 协议")
-    if parsed.username or parsed.password:
+    if username or password:
         raise WebhookSsrfError("SSRF 防护拦截：Webhook 地址禁止携带账号密码凭据")
-    if parsed.port is not None and parsed.port != 443:
+    if port is not None and port != 443:
         raise WebhookSsrfError("SSRF 防护拦截：Webhook 地址仅允许标准 443 端口")
-    hostname = (parsed.hostname or "").strip().lower()
+    hostname = (raw_hostname or "").strip().lower()
     if hostname not in allowed_hosts:
         raise WebhookSsrfError(
             f"SSRF 防护拦截：渠道 {channel} 仅允许官方域名 {sorted(allowed_hosts)}，"
@@ -240,10 +250,18 @@ def validate_cockpit_base_url(raw: str) -> str:
         return ""
     if len(cleaned) > 256:
         raise WebhookValidationError("看板跳转地址长度不得超过 256 字符")
-    parsed = urlparse(cleaned)
-    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+    try:
+        parsed = urlparse(cleaned)
+        scheme = parsed.scheme.lower()
+        hostname = parsed.hostname
+        _ = parsed.port
+        username = parsed.username
+        password = parsed.password
+    except ValueError:
+        raise WebhookValidationError("Webhook 地址格式非法（含非法端口或畸形主机）") from None
+    if scheme not in {"http", "https"} or not hostname:
         raise WebhookValidationError("看板跳转基址必须为有效的 http:// 或 https:// 地址")
-    if parsed.username or parsed.password:
+    if username or password:
         raise WebhookValidationError("看板跳转基址禁止携带账号凭据")
     return cleaned
 
@@ -337,10 +355,13 @@ def build_group_brief(
         is_demo=False,
         auth_method="session",
     )
+    period_end_dt = report_date + timedelta(days=1)
+    period_start_dt = report_date - timedelta(days=6)
     filters = resolve_filters(
         session,
         viewer,
-        preset="7d",
+        period_start=period_start_dt.isoformat(),
+        period_end=period_end_dt.isoformat(),
         as_of_date=report_date.isoformat(),
     )
     ov = query_overview(session, viewer, filters)
@@ -391,14 +412,17 @@ def build_group_brief(
         sf_report = evaluate_safety_floor(session, tenant_id, as_of_date=report_date)
         crit_cnt = sum(1 for a in sf_report.alerts if a.severity == "critical")
         warn_cnt = sum(1 for a in sf_report.alerts if a.severity in {"high", "warning"})
-        structured["gross_profit_one_cents"] = kpi.get("gross_profit_cents")
-        structured["gross_margin_pct"] = kpi.get("gross_margin_pct")
+        sf_disclosures = [str(d).strip() for d in (sf_report.disclosures or ()) if str(d).strip()]
+        structured["gross_profit_one_cents"] = kpi.get("gross_profit_one_cents")
+        structured["gross_margin_pct"] = kpi.get("gross_margin_one_pct")
         structured["safety_critical_count"] = crit_cnt
         structured["safety_warning_count"] = warn_cnt
+        if sf_disclosures:
+            structured["safety_disclosures"] = sf_disclosures
 
         highlights.append(f"当日单据与销售：{format_evening_text(evening)}")
-        gp1_str = _fmt_yuan(kpi.get("gross_profit_cents"))
-        gm_str = _fmt_pct(kpi.get("gross_margin_pct"))
+        gp1_str = _fmt_yuan(kpi.get("gross_profit_one_cents"))
+        gm_str = _fmt_pct(kpi.get("gross_margin_one_pct"))
         highlights.append(
             f"近 7 天经营全貌：退前销售 {_fmt_yuan(kpi.get('gross_sales_cents'))}，"
             f"净销售 {_fmt_yuan(kpi.get('net_sales_cents'))}，"
@@ -408,6 +432,8 @@ def build_group_brief(
             f"资金安全带体检：严重红线 {crit_cnt} 条，一般预警 {warn_cnt} 条"
             "（详见 V2.0 行动闭环工作台）"
         )
+        if sf_disclosures:
+            highlights.append("安全带核验披露：" + "；".join(sf_disclosures[:3]))
         try:
             from shangmao.api.alert_radar import query_alert_radar
 
@@ -643,8 +669,39 @@ def deliver_webhook_brief(
     max_retries: int = 3,
     backoff_seconds: float = 0.5,
     sleep_fn: Callable[[float], None] = time.sleep,
+    config_dir: Path | None = None,
+    record_zero_egress_log: bool = True,
 ) -> DeliveryOutcome:
     """执行单条群机器人订阅的安全校验、渲染、重试推送与审计落库。"""
+    locked, lock_reason = is_zero_egress_locked(sub.tenant_id, config_dir)
+    if locked:
+        did: int | None = None
+        if record_zero_egress_log:
+            did = _record_delivery_log(
+                session,
+                sub=sub,
+                report_kind=brief.report_kind,
+                report_date=date.fromisoformat(brief.report_date),
+                status="blocked_zero_egress",
+                attempts=0,
+                http_status=None,
+                error_message=lock_reason,
+                payload_sha256="",
+                triggered_by=triggered_by,
+            )
+        return DeliveryOutcome(
+            delivery_id=did,
+            subscription_id=sub.subscription_id,
+            channel=sub.channel,
+            audience_level=sub.audience_level,
+            report_kind=brief.report_kind,
+            status="blocked_zero_egress",
+            attempts=0,
+            http_status=None,
+            error_message=lock_reason,
+            payload_sha256="",
+        )
+
     should_resolve_dns = (http_client is None) if resolve_dns is None else resolve_dns
 
     # 1. SSRF 域名白名单 + HTTPS + DNS 公网校验

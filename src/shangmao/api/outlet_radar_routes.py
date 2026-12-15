@@ -20,7 +20,7 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
 
-from shangmao.actions.loop import create_action_from_signal, upsert_signal_event
+from shangmao.actions.loop import create_or_reuse_action_from_signal, upsert_signal_event
 from shangmao.api.cockpit_auth import (
     BOSS_ADMIN_ROLES,
     ViewerContext,
@@ -162,8 +162,11 @@ def build_outlet_radar_router(
     ) -> Response:
         if needs_login_redirect(request, credentials, local_identity, demo=demo):
             return build_login_redirect(request, fallback_path="/radar")
+        from shangmao.api.cockpit_assets import inject_cockpit_asset_versions
+
         html = _STATIC_RADAR_HTML.read_text(encoding="utf-8")
         html = html.replace("<!--AGPL_FOOTER-->", render_agpl_footer_html())
+        html = inject_cockpit_asset_versions(html)
         return HTMLResponse(content=html, headers=_NO_STORE_HEADERS)
 
     @router.get("/api/workbench/radar/summary")
@@ -177,6 +180,8 @@ def build_outlet_radar_router(
         locked, lock_reason = is_zero_egress_locked(ctx.tenant_id, folder)
         amap_info = doctor_check_amap()
         is_mgmt = ctx.role in _MGMT_RADAR_ROLES
+        is_sales = ctx.role == "sales"
+        sh_today = "(CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Shanghai')::date"
 
         with rls_session(ctx.tenant_id, ctx.user_id, ctx.role, engine=app_engine()) as session:
             brain_cfg = (
@@ -194,18 +199,76 @@ def build_outlet_radar_router(
                             AND (d.expires_at IS NULL OR d.expires_at > now())
                       )
                 """
-                if ctx.role != "sales"
+                if not is_sales
+                else ""
+            )
+            sales_scope_clause = (
+                f"""
+                      AND s.sensitivity_tier = 'sales_safe'
+                      AND (
+                          s.assigned_sales_rep_id = current_setting('app.user_id', true)
+                          OR (
+                              s.customer_id IS NOT NULL
+                              AND EXISTS (
+                                  SELECT 1 FROM std_assignments a
+                                  WHERE a.tenant_id = s.tenant_id
+                                    AND a.customer_id = s.customer_id
+                                    AND a.rep_user_id = current_setting('app.user_id', true)
+                                    AND a.assignment_source IN ('erp_master', 'admin_grant')
+                                    AND a.valid_from <= {sh_today}
+                                    AND (a.valid_to IS NULL OR a.valid_to >= {sh_today})
+                              )
+                          )
+                      )
+                """
+                if is_sales
+                else ""
+            )
+            sales_list_filter = (
+                " AND s.list_type IN ('gap_sell', 'brand_dist', 'restock_due', 'churn_alert')"
+                if is_sales
+                else ""
+            )
+            sales_batch_filter = (
+                " AND b.list_type IN ('gap_sell', 'brand_dist', 'restock_due', 'churn_alert')"
+                if is_sales
                 else ""
             )
             counts_rows = session.execute(
                 text(
                     f"""
-                    WITH latest_per_type AS (
-                        SELECT DISTINCT ON (list_type) list_type, batch_id, as_of_date,
-                               run_mode, engine_version
-                        FROM sales_opportunity_snapshots
-                        WHERE tenant_id = :tid
-                        ORDER BY list_type, as_of_date DESC, created_at DESC
+                    WITH legacy_untracked AS (
+                        SELECT DISTINCT ON (s.list_type, s.batch_id)
+                               s.list_type, s.batch_id, s.as_of_date, s.created_at,
+                               s.run_mode, s.engine_version, 1 AS src_priority
+                        FROM sales_opportunity_snapshots s
+                        WHERE s.tenant_id = :tid
+                          {sales_list_filter}
+                          AND NOT EXISTS (
+                              SELECT 1 FROM sales_opportunity_batches bx
+                              WHERE bx.tenant_id = s.tenant_id
+                                AND bx.list_type = s.list_type
+                                AND bx.batch_id = s.batch_id
+                          )
+                        ORDER BY s.list_type, s.batch_id, s.created_at DESC
+                    ),
+                    combined_sources AS (
+                        SELECT b.list_type, b.batch_id, b.as_of_date, b.created_at,
+                               b.run_mode, b.engine_version, 0 AS src_priority
+                        FROM sales_opportunity_batches b
+                        WHERE b.tenant_id = :tid
+                          AND b.status = 'succeeded'
+                          {sales_batch_filter}
+                        UNION ALL
+                        SELECT list_type, batch_id, as_of_date, created_at,
+                               run_mode, engine_version, src_priority
+                        FROM legacy_untracked
+                    ),
+                    latest_per_type AS (
+                        SELECT DISTINCT ON (list_type)
+                               list_type, batch_id, as_of_date, run_mode, engine_version
+                        FROM combined_sources
+                        ORDER BY list_type, as_of_date DESC, created_at DESC, src_priority ASC
                     )
                     SELECT l.list_type, l.as_of_date, l.run_mode, l.engine_version,
                            COUNT(s.snapshot_id) AS cnt
@@ -215,27 +278,47 @@ def build_outlet_radar_router(
                      AND s.list_type = l.list_type
                      AND s.batch_id = l.batch_id
                      {dismiss_clause}
+                     {sales_scope_clause}
                     GROUP BY l.list_type, l.as_of_date, l.run_mode, l.engine_version
                     """
                 ),
                 {"tid": ctx.tenant_id},
             ).all()
 
-            store_total = int(
-                session.execute(
-                    text(
-                        "SELECT COUNT(*) FROM std_customers"
-                        " WHERE tenant_id = :tid"
-                        " AND customer_role IN ('terminal', 'sub_distributor')"
-                    ),
-                    {"tid": ctx.tenant_id},
-                ).scalar_one()
+            if is_sales:
+                store_total = int(
+                    session.execute(
+                        text(
+                            "SELECT COUNT(*) FROM std_customers c"
+                            " WHERE c.tenant_id = :tid"
+                            " AND c.customer_role IN ('terminal', 'sub_distributor')"
+                            " AND c.customer_id IN (SELECT fn_sales_visible_customer_ids())"
+                        ),
+                        {"tid": ctx.tenant_id},
+                    ).scalar_one()
+                )
+            else:
+                store_total = int(
+                    session.execute(
+                        text(
+                            "SELECT COUNT(*) FROM std_customers"
+                            " WHERE tenant_id = :tid"
+                            " AND customer_role IN ('terminal', 'sub_distributor')"
+                        ),
+                        {"tid": ctx.tenant_id},
+                    ).scalar_one()
+                )
+            prospect_sales_clause = (
+                " AND assigned_sales_rep_id = current_setting('app.user_id', true)"
+                if is_sales
+                else ""
             )
             prospect_total = int(
                 session.execute(
                     text(
                         "SELECT COUNT(*) FROM mkt_prospect_outlets"
                         " WHERE tenant_id = :tid AND boss_status = 'active'"
+                        f"{prospect_sales_clause}"
                     ),
                     {"tid": ctx.tenant_id},
                 ).scalar_one()
@@ -272,6 +355,11 @@ def build_outlet_radar_router(
             content={
                 "role": ctx.role,
                 "is_demo": ctx.is_demo,
+                "data_scope_note": (
+                    "业务员仅返回本人片区可见统计，不暴露全公司或他区门店/机会数据"
+                    if is_sales
+                    else "管理岗可见全公司统计"
+                ),
                 "run_mode": run_mode,
                 "as_of_date": as_of_str,
                 "engine_version": engine_ver,
@@ -284,6 +372,7 @@ def build_outlet_radar_router(
                 "funnel": {
                     "existing_stores": store_total,
                     "blank_prospects": prospect_total,
+                    "scope": "own_territory" if is_sales else "company",
                 },
                 "list_counts": list_counts,
                 "capabilities": {
@@ -293,7 +382,8 @@ def build_outlet_radar_router(
                     "can_activate_cloud": ctx.role in BOSS_ADMIN_ROLES and not ctx.is_demo,
                     "can_diagnose_churn": is_mgmt,
                     "can_diagnose_bleed_stop": ctx.role in _FIN_RADAR_ROLES,
-                    "can_adopt_to_v2": is_mgmt and not ctx.is_demo,
+                    "can_adopt_to_v2": ctx.role in BOSS_ADMIN_ROLES and not ctx.is_demo,
+                    "can_adopt_gap_sell_to_v2": ctx.role in _BOSS_OPS_ROLES and not ctx.is_demo,
                 },
             },
         )
@@ -482,8 +572,11 @@ def build_outlet_radar_router(
         credentials: LocalCredentials,
         demo: int = Query(default=0),
     ) -> JSONResponse:
+        allowed_adopt_roles = (
+            _BOSS_OPS_ROLES if body.kind == "gap_sell" else BOSS_ADMIN_ROLES
+        )
         ctx = _resolve(
-            request, credentials, demo=demo, allowed_roles=_MGMT_RADAR_ROLES, is_write=True
+            request, credentials, demo=demo, allowed_roles=allowed_adopt_roles, is_write=True
         )
         as_of = _today_shanghai()
         due = as_of + timedelta(days=body.due_days)
@@ -491,7 +584,7 @@ def build_outlet_radar_router(
             sig_code, card_id, opt_id = "S5", "SC-05", "opt_order_and_ar_check"
             ent_type = "customer"
             ent_id = str(body.customer_id or "tenant")
-            owner_role = "boss"
+            owner_role: str | None = "boss"
         elif body.kind == "gap_sell":
             sig_code, card_id, opt_id = "S6", "SC-06", "opt_focus_seed_stores"
             ent_type = "customer" if body.customer_id else "tenant"
@@ -503,40 +596,54 @@ def build_outlet_radar_router(
             ent_id = ctx.tenant_id
             owner_role = "boss"
 
-        dedup = f"radar:{body.kind}:{ent_id}:{as_of.isoformat()}"
-        with rls_session(ctx.tenant_id, ctx.user_id, ctx.role, engine=app_engine()) as session:
-            sig = upsert_signal_event(
-                session,
-                ctx.tenant_id,
-                dedup_key=dedup,
-                signal_code=sig_code,
-                entity_type=ent_type,
-                entity_id=ent_id,
-                severity="high",
-                title=body.title,
-                detail=body.detail,
-                billing_customer_id=body.customer_id,
-                reopen_if_closed=True,
-            )
-            action = create_action_from_signal(
-                session,
-                ctx.tenant_id,
-                signal_id=sig.signal_id,
-                card_id=card_id,
-                selected_option=opt_id,
-                owner_user_id=ctx.user_id,
-                due_date=due,
-                as_of_date=as_of,
-                unlocked_capability_bits=("net_sales_ready", "customer_assignment_ready"),
-                owner_role_override=owner_role,
-                billing_customer_id=body.customer_id,
-            )
+        dedup = f"radar:{body.kind}:{ent_id}"
+        idem_key = f"radar:{body.kind}:{ent_id}:{body.customer_id or ''}"
+        try:
+            with rls_session(ctx.tenant_id, ctx.user_id, ctx.role, engine=app_engine()) as session:
+                sig = upsert_signal_event(
+                    session,
+                    ctx.tenant_id,
+                    dedup_key=dedup,
+                    signal_code=sig_code,
+                    entity_type=ent_type,
+                    entity_id=ent_id,
+                    severity="high",
+                    title=body.title,
+                    detail=body.detail,
+                    billing_customer_id=body.customer_id,
+                    reopen_if_closed=True,
+                    preserve_existing_text=True,
+                )
+                action, reused = create_or_reuse_action_from_signal(
+                    session,
+                    ctx.tenant_id,
+                    signal_id=sig.signal_id,
+                    card_id=card_id,
+                    selected_option=opt_id,
+                    owner_user_id=ctx.user_id,
+                    due_date=due,
+                    as_of_date=as_of,
+                    unlocked_capability_bits=("net_sales_ready", "customer_assignment_ready"),
+                    owner_role_override=owner_role,
+                    billing_customer_id=body.customer_id,
+                    decision_title=body.title,
+                    decision_detail=body.detail,
+                    source_ref=dedup,
+                    idempotency_key=idem_key,
+                )
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc)) from None
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
         return JSONResponse(
             headers=_NO_STORE_HEADERS,
             content={
                 "ok": True,
                 "signal_id": sig.signal_id,
                 "action_id": action.action_id,
+                "reused": reused,
                 "v2_url": "/v2",
             },
         )

@@ -157,7 +157,15 @@ class TestCase09MissingCost:
             frozen = s.execute(text(
                 "SELECT value_cents, cost_coverage FROM metric_frozen_snapshots"
                 " WHERE tenant_id = :t"), {"t": seed.tenant_id}).one()
-            assert frozen == (0, {"missing_cost_lines": 1, "excluded_revenue_cents": 200_00})
+            assert frozen == (
+                0,
+                {
+                    "missing_cost_lines": 1,
+                    "excluded_revenue_cents": 200_00,
+                    "covered_cost_lines": 0,
+                    "all_cost_missing": True,
+                },
+            )
 
 
 class TestCaseBackfillAndFreeze:

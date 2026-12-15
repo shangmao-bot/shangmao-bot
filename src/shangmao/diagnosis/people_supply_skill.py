@@ -99,6 +99,7 @@ class PeopleSupplyCaseInput:
     data_authenticity: DataAuthenticity = "erp_plus_terminal_live"
     baseline_window_days: int | None = None
     current_window_days: int | None = None
+    extra_disclosures: tuple[str, ...] = ()
 
 
 def diagnose_sales_org_incentive_supply(
@@ -112,7 +113,7 @@ def diagnose_sales_org_incentive_supply(
     """诊断业务员换人断档、高应收主动降低销售供给与片区停摆（严格只读、Verifier 2.0 溯源）。"""
     spec = load_skill_spec(_SPEC_PATH)
     g = inp.grain
-    is_sales = role == "sales"
+    hide_fin_amounts = role not in {"boss", "finance", "admin"}
 
     # 确定性计算指标（全 Decimal/整型，严守 NULL != 0）
     if inp.store_baseline_orders > 0:
@@ -234,7 +235,7 @@ def diagnose_sales_org_incentive_supply(
         ar_state = "fail"
         ar_sum = (
             "门店存在待财务核对的高应收压力提示"
-            if is_sales
+            if hide_fin_amounts
             else (
                 f"最新应收余额 {_fmt_yuan(inp.ar_balance_cents)} 处于高压力区"
                 + (
@@ -248,7 +249,7 @@ def diagnose_sales_org_incentive_supply(
         ar_state = "pass"
         ar_sum = (
             "未见明显高应收压力提示"
-            if is_sales
+            if hide_fin_amounts
             else f"最新应收余额 {_fmt_yuan(inp.ar_balance_cents)}，未达高应收压迫线"
         )
 
@@ -485,7 +486,7 @@ def diagnose_sales_org_incentive_supply(
         dual_path = build_people_supply_dual_path(business_posture=inp.business_posture)
         ar_desc = (
             "高应收压力区"
-            if is_sales
+            if hide_fin_amounts
             else f"应收余额 {_fmt_yuan(inp.ar_balance_cents)} 处于高压力区"
         )
         judgment = CurrentJudgment(
@@ -707,16 +708,20 @@ def diagnose_sales_org_incentive_supply(
         "rep_other_active_stores_baseline": inp.rep_other_active_stores_baseline,
         "rep_other_active_stores_current": inp.rep_other_active_stores_current,
     }
+    if inp.current_rep_user_id:
+        extra_facts["current_rep_user_id"] = inp.current_rep_user_id
+    if inp.prior_rep_user_id:
+        extra_facts["prior_rep_user_id"] = inp.prior_rep_user_id
     if inp.assignment_changed_within_days is not None:
         extra_facts["assignment_changed_within_days"] = inp.assignment_changed_within_days
     if inp.days_since_last_store_order is not None:
         extra_facts["days_since_last_store_order"] = inp.days_since_last_store_order
-    if not is_sales and inp.ar_balance_cents is not None:
+    if not hide_fin_amounts and inp.ar_balance_cents is not None:
         extra_facts["ar_balance_cents"] = inp.ar_balance_cents
         extra_facts["ar_balance_yuan"] = (
             Decimal(inp.ar_balance_cents) / Decimal(100)
         ).quantize(Decimal("0.01"))
-    if not is_sales and inp.credit_limit_cents is not None:
+    if not hide_fin_amounts and inp.credit_limit_cents is not None:
         extra_facts["credit_limit_cents"] = inp.credit_limit_cents
         extra_facts["credit_limit_yuan"] = (
             Decimal(inp.credit_limit_cents) / Decimal(100)
@@ -738,6 +743,7 @@ def diagnose_sales_org_incentive_supply(
         )
     if inp.data_authenticity == "simulated":
         disclosures.append("当前为模拟数据流程验证，不可替代真实账本业务验收。")
+    disclosures.extend(inp.extra_disclosures)
 
     return DiagnosisReport(
         skill_id=spec.skill_id,
@@ -896,23 +902,68 @@ def diagnose_people_supply_from_db(
             )
 
     # 3) 目标门店基期与近期确认订单节奏 + 基期月均销售额
-    def _store_order_stats(d0: date, d1_excl: date) -> tuple[int, int, str | None, date | None]:
+    def _store_order_stats(
+        d0: date, d1_excl: date
+    ) -> tuple[int, int, str | None, date | None, int]:
         row = (
             session.execute(
                 text(
                     """
-                    SELECT COUNT(DISTINCT o.order_id) AS cnt,
-                           COALESCE(SUM(l.trade_qty * l.trade_unit_price_cents), 0) AS amt_cents,
-                           MAX(o.doc_no) AS last_doc,
-                           MAX(o.business_date) AS last_date
-                    FROM std_sales_orders o
-                    JOIN std_sales_order_lines l ON l.order_id = o.order_id
-                    WHERE o.tenant_id = :t
-                      AND o.order_status = 'confirmed'
-                      AND NOT o.is_reversal
-                      AND NOT l.is_free_gift
-                      AND COALESCE(o.delivery_store_id, o.billing_customer_id) = ANY(:cids)
-                      AND o.business_date >= :d0 AND o.business_date < :d1
+                    WITH rev_order AS (
+                        SELECT rv.original_doc_id,
+                               COALESCE(
+                                   SUM(CASE WHEN rl.line_id IS NOT NULL AND NOT rl.is_free_gift
+                                            THEN rl.base_qty ELSE 0 END),
+                                   0
+                               ) AS rev_qty,
+                               COALESCE(
+                                   SUM(CASE WHEN rl.line_id IS NOT NULL AND NOT rl.is_free_gift
+                                            THEN rl.trade_qty * rl.trade_unit_price_cents
+                                            ELSE 0 END),
+                                   0
+                               ) AS rev_amt,
+                               BOOL_OR(rl.line_id IS NULL) AS has_header_rev
+                        FROM std_sales_orders rv
+                        LEFT JOIN std_sales_order_lines rl ON rl.order_id = rv.order_id
+                        WHERE rv.tenant_id = :t AND rv.is_reversal
+                          AND rv.order_status = 'confirmed'
+                          AND rv.original_doc_id IS NOT NULL
+                          AND rv.business_date < :d1
+                        GROUP BY rv.original_doc_id
+                    ),
+                    orig AS (
+                        SELECT o.order_id, o.doc_no, o.business_date,
+                               SUM(CASE WHEN NOT l.is_free_gift THEN l.base_qty ELSE 0 END)
+                                   AS orig_qty,
+                               SUM(CASE WHEN NOT l.is_free_gift
+                                        THEN l.trade_qty * l.trade_unit_price_cents
+                                        ELSE 0 END) AS orig_amt
+                        FROM std_sales_orders o
+                        JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                        WHERE o.tenant_id = :t
+                          AND o.order_status = 'confirmed'
+                          AND NOT o.is_reversal
+                          AND COALESCE(o.delivery_store_id, o.billing_customer_id) = ANY(:cids)
+                          AND o.business_date >= :d0 AND o.business_date < :d1
+                        GROUP BY o.order_id, o.doc_no, o.business_date
+                    ),
+                    eff AS (
+                        SELECT o.order_id, o.doc_no, o.business_date,
+                               GREATEST(o.orig_amt - COALESCE(rv.rev_amt, 0), 0) AS amt_cents,
+                               (o.orig_amt < COALESCE(rv.rev_amt, 0)) AS amt_over_rev
+                        FROM orig o
+                        LEFT JOIN rev_order rv ON rv.original_doc_id = o.order_id
+                        WHERE o.orig_qty > 0
+                          AND NOT COALESCE(rv.has_header_rev, FALSE)
+                          AND COALESCE(rv.rev_qty, 0) < o.orig_qty
+                    )
+                    SELECT COUNT(*) AS cnt,
+                           COALESCE(SUM(amt_cents), 0) AS amt_cents,
+                           (ARRAY_AGG(doc_no ORDER BY business_date DESC, order_id DESC))[1]
+                               AS last_doc,
+                           MAX(business_date) AS last_date,
+                           COUNT(*) FILTER (WHERE amt_over_rev) AS over_rev_cnt
+                    FROM eff
                     """
                 ),
                 {"t": tenant_id, "cids": cids, "d0": d0, "d1": d1_excl},
@@ -925,14 +976,21 @@ def diagnose_people_supply_from_db(
             int(Decimal(str(row["amt_cents"] or 0))),
             str(row["last_doc"]) if row["last_doc"] else None,
             row["last_date"],
+            int(row["over_rev_cnt"] or 0),
         )
 
-    base_ord_cnt, base_sales_cents, base_doc, base_last_dt = _store_order_stats(
+    base_ord_cnt, base_sales_cents, base_doc, base_last_dt, base_over_rev = _store_order_stats(
         base_start, base_end
     )
-    cur_ord_cnt, _cur_sales_cents, cur_doc, cur_last_dt = _store_order_stats(
+    cur_ord_cnt, _cur_sales_cents, cur_doc, cur_last_dt, cur_over_rev = _store_order_stats(
         cur_start, as_of_date + timedelta(days=1)
     )
+    ps_extra_discs: list[str] = []
+    if base_over_rev + cur_over_rev > 0:
+        ps_extra_discs.append(
+            f"存在 {base_over_rev + cur_over_rev} 笔部分红冲订单的冲销金额高于原单金额，"
+            "已按 0 下限截断并单列待核，请财务核对原单与红冲价差。"
+        )
     last_dt = cur_last_dt or base_last_dt
     days_since_last = (as_of_date - last_dt).days if last_dt is not None else None
     monthly_sales_cents: int | None = (
@@ -1016,6 +1074,17 @@ def diagnose_people_supply_from_db(
                 WHERE o.tenant_id = :t
                   AND o.order_status = 'confirmed'
                   AND NOT l.is_free_gift
+                  AND (o.is_reversal OR NOT EXISTS (
+                      SELECT 1 FROM std_sales_orders rv0
+                      WHERE rv0.tenant_id = o.tenant_id AND rv0.is_reversal = TRUE
+                        AND rv0.order_status = 'confirmed'
+                        AND rv0.original_doc_id = o.order_id
+                        AND rv0.business_date < :d1
+                        AND NOT EXISTS (
+                            SELECT 1 FROM std_sales_order_lines rl0
+                            WHERE rl0.order_id = rv0.order_id
+                        )
+                  ))
                   AND COALESCE(o.delivery_store_id, o.billing_customer_id) = ANY(:gids)
                   AND o.business_date >= :d0 AND o.business_date < :d1
                 """
@@ -1059,7 +1128,11 @@ def diagnose_people_supply_from_db(
                 _safe_rec_id("AR", ck),
                 ar_row["snapshot_date"],
                 f"erp://std_ar_snapshots/{ck}",
-                f"最新应收余额 {_fmt_yuan(ar_bal)}{ar_hint}",
+                (
+                    "已核查门店最新应收快照"
+                    if role not in {"boss", "finance", "admin"}
+                    else f"最新应收余额 {_fmt_yuan(ar_bal)}{ar_hint}"
+                ),
             )
         )
 
@@ -1067,6 +1140,15 @@ def diagnose_people_supply_from_db(
     rep_other_base = 0
     rep_other_cur = 0
     if current_rep is not None:
+        target_role_row = session.scalar(
+            text(
+                "SELECT customer_role FROM v_canonical_customers"
+                " WHERE tenant_id = :t AND canonical_key = :ck LIMIT 1"
+            ),
+            {"t": tenant_id, "ck": ck},
+        )
+        target_role = str(target_role_row) if target_role_row else "terminal"
+
         def _rep_other_active_cnt(d0: date, d1_excl: date) -> int:
             val = session.execute(
                 text(
@@ -1079,16 +1161,50 @@ def diagnose_people_supply_from_db(
                          AND v.customer_id = a.customer_id
                         WHERE a.tenant_id = :t
                           AND a.rep_user_id = :rep
+                          AND a.assignment_source IN ('erp_master', 'admin_grant')
+                          AND v.customer_role = :target_role
                           AND v.canonical_key != :ck
                     ),
-                    period_orders AS MATERIALIZED (
-                        SELECT COALESCE(o.delivery_store_id, o.billing_customer_id) AS store_id,
-                               o.business_date
+                    rev_order AS (
+                        SELECT rv.original_doc_id,
+                               COALESCE(
+                                   SUM(CASE WHEN rl.line_id IS NOT NULL AND NOT rl.is_free_gift
+                                            THEN rl.base_qty ELSE 0 END),
+                                   0
+                               ) AS rev_qty,
+                               BOOL_OR(rl.line_id IS NULL) AS has_header_rev
+                        FROM std_sales_orders rv
+                        LEFT JOIN std_sales_order_lines rl ON rl.order_id = rv.order_id
+                        WHERE rv.tenant_id = :t
+                          AND rv.is_reversal = TRUE
+                          AND rv.order_status = 'confirmed'
+                          AND rv.original_doc_id IS NOT NULL
+                          AND rv.business_date < :d1
+                        GROUP BY rv.original_doc_id
+                    ),
+                    orig_order AS (
+                        SELECT o.order_id,
+                               COALESCE(o.delivery_store_id, o.billing_customer_id) AS store_id,
+                               o.business_date,
+                               SUM(CASE WHEN NOT l.is_free_gift THEN l.base_qty ELSE 0 END)
+                                   AS orig_qty
                         FROM std_sales_orders o
+                        JOIN std_sales_order_lines l ON l.order_id = o.order_id
                         WHERE o.tenant_id = :t
                           AND o.order_status = 'confirmed'
                           AND NOT o.is_reversal
                           AND o.business_date >= :d0 AND o.business_date < :d1
+                        GROUP BY o.order_id,
+                                 COALESCE(o.delivery_store_id, o.billing_customer_id),
+                                 o.business_date
+                    ),
+                    period_orders AS MATERIALIZED (
+                        SELECT oo.store_id, oo.business_date
+                        FROM orig_order oo
+                        LEFT JOIN rev_order ro ON ro.original_doc_id = oo.order_id
+                        WHERE oo.orig_qty > 0
+                          AND NOT COALESCE(ro.has_header_rev, FALSE)
+                          AND COALESCE(ro.rev_qty, 0) < oo.orig_qty
                     )
                     SELECT COUNT(DISTINCT rs.canonical_key)
                     FROM period_orders po
@@ -1098,7 +1214,14 @@ def diagnose_people_supply_from_db(
                      AND (rs.valid_to IS NULL OR rs.valid_to >= po.business_date)
                     """
                 ),
-                {"t": tenant_id, "rep": current_rep, "ck": ck, "d0": d0, "d1": d1_excl},
+                {
+                    "t": tenant_id,
+                    "rep": current_rep,
+                    "ck": ck,
+                    "d0": d0,
+                    "d1": d1_excl,
+                    "target_role": target_role,
+                },
             ).scalar()
             return int(val or 0)
 
@@ -1171,6 +1294,7 @@ def diagnose_people_supply_from_db(
             data_authenticity="erp_plus_terminal_live",
             baseline_window_days=base_days,
             current_window_days=rec_days,
+            extra_disclosures=tuple(ps_extra_discs),
         ),
         role=role,
         order_drop_ratio=eff_drop,

@@ -25,7 +25,11 @@ from sqlalchemy.orm import Session
 from shangmao.auth.viewer import FINANCE_ROLES, ViewerContext
 from shangmao.finance.v2_wave1 import upsert_v2_fee_entry
 from shangmao.money import round_cents_decimal
-from shangmao.reconcile.cost_evidence import COSTED_SALES_LINES_SQL
+from shangmao.reconcile.cost_evidence import (
+    COSTED_SALES_LINES_SQL,
+    over_returned_source_lines_sql,
+)
+from shangmao.reconcile.metrics import return_coverage_for_period
 from shangmao.semantic.gross_margin_waterfall import evaluate_line_revenue_and_cost
 from shangmao.targets.calc import (
     FeeLedgerRowInput,
@@ -107,18 +111,12 @@ _PRODUCTS_WITH_BRAND_SQL = text(
     """
 )
 
+_OVER_RET_SALES_CTE = over_returned_source_lines_sql(pe_param=":pe")
+_OVER_RET_3M_CTE = over_returned_source_lines_sql(pe_param=":m3_end")
+
 _SALES_LINES_CONFIRMED_SQL = text(
     f"""
-    WITH reversed_sales AS MATERIALIZED (
-        SELECT DISTINCT rev.original_doc_id
-        FROM std_sales_orders rev
-        WHERE rev.tenant_id = :t
-          AND rev.order_status = 'confirmed'
-          AND rev.is_reversal = TRUE
-          AND rev.original_doc_id IS NOT NULL
-          AND rev.business_date >= CAST(:ps AS date)
-          AND rev.business_date < CAST(:pe AS date)
-    )
+    WITH over_ret_lines AS MATERIALIZED {_OVER_RET_SALES_CTE}
     SELECT l.product_id,
            p.sku,
            p.base_category,
@@ -126,36 +124,29 @@ _SALES_LINES_CONFIRMED_SQL = text(
            l.base_qty,
            l.trade_unit_price_cents,
            COALESCE(l.is_free_gift, FALSE) AS is_free_gift,
-           l.unit_cost_cents AS line_cost_cents,
+           COALESCE(o.is_reversal, FALSE) AS is_reversal,
+           CASE WHEN l.line_id IN (SELECT source_line_id FROM over_ret_lines) THEN NULL
+                WHEN NULLIF(l.cost_amount_cents, 0) IS NOT NULL AND l.base_qty > 0
+                THEN l.cost_amount_cents::numeric / l.base_qty
+                ELSE l.unit_cost_cents END AS line_cost_cents,
            o.business_date,
-           COALESCE(o.delivery_store_id, o.billing_customer_id) AS store_id
+           COALESCE(o.delivery_store_id, o.billing_customer_id) AS store_id,
+           COALESCE(o.original_doc_id, o.order_id) AS root_doc_id
     FROM std_sales_orders o
     JOIN {COSTED_SALES_LINES_SQL} l
       ON l.order_id = o.order_id AND l.tenant_id = o.tenant_id
     JOIN std_products p
       ON p.product_id = l.product_id AND p.tenant_id = o.tenant_id
-    LEFT JOIN reversed_sales rs ON rs.original_doc_id = o.order_id
     WHERE o.tenant_id = :t
       AND o.order_status = 'confirmed'
-      AND COALESCE(o.is_reversal, FALSE) = FALSE
       AND o.business_date >= CAST(:ps AS date)
       AND o.business_date < CAST(:pe AS date)
-      AND rs.original_doc_id IS NULL
     """
 )
 
 _RETURN_LINES_CONFIRMED_SQL = text(
     f"""
-    WITH reversed_returns AS MATERIALIZED (
-        SELECT DISTINCT rrev.original_doc_id
-        FROM std_returns rrev
-        WHERE rrev.tenant_id = :t
-          AND rrev.return_status = 'confirmed'
-          AND rrev.is_reversal = TRUE
-          AND rrev.original_doc_id IS NOT NULL
-          AND rrev.business_date >= CAST(:ps AS date)
-          AND rrev.business_date < CAST(:pe AS date)
-    )
+    WITH over_ret_lines AS MATERIALIZED {_OVER_RET_SALES_CTE}
     SELECT rl.product_id,
            p.sku,
            p.base_category,
@@ -163,9 +154,14 @@ _RETURN_LINES_CONFIRMED_SQL = text(
            rl.base_qty,
            rl.trade_unit_price_cents,
            COALESCE(rl.is_free_gift, FALSE) OR COALESCE(sol.is_free_gift, FALSE) AS is_free_gift,
-           sol.unit_cost_cents AS line_cost_cents,
+           COALESCE(r.is_reversal, FALSE) AS is_reversal,
+           CASE WHEN rl.source_line_id IN (SELECT source_line_id FROM over_ret_lines) THEN NULL
+                WHEN NULLIF(sol.cost_amount_cents, 0) IS NOT NULL AND sol.base_qty > 0
+                THEN sol.cost_amount_cents::numeric / sol.base_qty
+                ELSE sol.unit_cost_cents END AS line_cost_cents,
            r.business_date,
-           r.customer_id AS store_id
+           r.customer_id AS store_id,
+           COALESCE(r.original_doc_id, r.return_id) AS root_doc_id
     FROM std_returns r
     JOIN std_return_lines rl
       ON rl.return_id = r.return_id AND rl.tenant_id = r.tenant_id
@@ -173,77 +169,52 @@ _RETURN_LINES_CONFIRMED_SQL = text(
       ON sol.line_id = rl.source_line_id AND sol.tenant_id = r.tenant_id
     JOIN std_products p
       ON p.product_id = rl.product_id AND p.tenant_id = r.tenant_id
-    LEFT JOIN reversed_returns rr ON rr.original_doc_id = r.return_id
     WHERE r.tenant_id = :t
       AND r.return_status = 'confirmed'
-      AND COALESCE(r.is_reversal, FALSE) = FALSE
       AND r.business_date >= CAST(:ps AS date)
       AND r.business_date < CAST(:pe AS date)
-      AND rr.original_doc_id IS NULL
     """
 )
 
 # 业务员（smb_sales）无 unit_cost_cents 列权限：独立零成本列静态 SQL
 _REP_SALES_LINES_CONFIRMED_SQL = text(
     """
-    WITH reversed_sales AS MATERIALIZED (
-        SELECT DISTINCT rev.original_doc_id
-        FROM std_sales_orders rev
-        WHERE rev.tenant_id = :t
-          AND rev.order_status = 'confirmed'
-          AND rev.is_reversal = TRUE
-          AND rev.original_doc_id IS NOT NULL
-          AND rev.business_date >= CAST(:ps AS date)
-          AND rev.business_date < CAST(:pe AS date)
-    )
     SELECT l.product_id,
            l.trade_qty,
            l.trade_unit_price_cents,
            COALESCE(l.is_free_gift, FALSE) AS is_free_gift,
+           COALESCE(o.is_reversal, FALSE) AS is_reversal,
            o.business_date,
-           COALESCE(o.delivery_store_id, o.billing_customer_id) AS store_id
+           COALESCE(o.delivery_store_id, o.billing_customer_id) AS store_id,
+           COALESCE(o.original_doc_id, o.order_id) AS root_doc_id
     FROM std_sales_orders o
     JOIN std_sales_order_lines l
       ON l.order_id = o.order_id
-    LEFT JOIN reversed_sales rs ON rs.original_doc_id = o.order_id
     WHERE o.tenant_id = :t
       AND o.order_status = 'confirmed'
-      AND COALESCE(o.is_reversal, FALSE) = FALSE
       AND o.business_date >= CAST(:ps AS date)
       AND o.business_date < CAST(:pe AS date)
-      AND rs.original_doc_id IS NULL
     """
 )
 
 _REP_RETURN_LINES_CONFIRMED_SQL = text(
     """
-    WITH reversed_returns AS MATERIALIZED (
-        SELECT DISTINCT rrev.original_doc_id
-        FROM std_returns rrev
-        WHERE rrev.tenant_id = :t
-          AND rrev.return_status = 'confirmed'
-          AND rrev.is_reversal = TRUE
-          AND rrev.original_doc_id IS NOT NULL
-          AND rrev.business_date >= CAST(:ps AS date)
-          AND rrev.business_date < CAST(:pe AS date)
-    )
     SELECT rl.product_id,
            rl.trade_qty,
            rl.trade_unit_price_cents,
            COALESCE(rl.is_free_gift, FALSE) OR COALESCE(sol.is_free_gift, FALSE) AS is_free_gift,
+           COALESCE(r.is_reversal, FALSE) AS is_reversal,
            r.business_date,
-           r.customer_id AS store_id
+           r.customer_id AS store_id,
+           COALESCE(r.original_doc_id, r.return_id) AS root_doc_id
     FROM std_returns r
     JOIN std_return_lines rl
       ON rl.return_id = r.return_id
     LEFT JOIN std_sales_order_lines sol ON sol.line_id = rl.source_line_id
-    LEFT JOIN reversed_returns rr ON rr.original_doc_id = r.return_id
     WHERE r.tenant_id = :t
       AND r.return_status = 'confirmed'
-      AND COALESCE(r.is_reversal, FALSE) = FALSE
       AND r.business_date >= CAST(:ps AS date)
       AND r.business_date < CAST(:pe AS date)
-      AND rr.original_doc_id IS NULL
     """
 )
 
@@ -318,6 +289,17 @@ _UNALLOCATED_RETURNS_SQL = text(
           AND rv.is_reversal AND rv.return_status = 'confirmed'
           AND rv.business_date < CAST(:pe AS date)
       )
+    """
+)
+
+_PENDING_REP_RETURNS_SQL = text(
+    """
+    SELECT DISTINCT r.customer_id
+    FROM std_returns r
+    WHERE r.tenant_id = :t
+      AND r.return_status = 'pending'
+      AND r.business_date >= CAST(:ps AS date)
+      AND r.business_date < CAST(:pe AS date)
     """
 )
 
@@ -448,57 +430,49 @@ _INVENTORY_BY_PRODUCT_SQL = text(
 
 _PRIOR_3M_PRODUCT_MONTHLY_SQL = text(
     f"""
-    WITH reversed_sales AS MATERIALIZED (
-        SELECT DISTINCT rev.original_doc_id
-        FROM std_sales_orders rev
-        WHERE rev.tenant_id = :t
-          AND rev.order_status = 'confirmed'
-          AND rev.is_reversal = TRUE
-          AND rev.original_doc_id IS NOT NULL
-          AND rev.business_date >= CAST(:m3_start AS date)
-          AND rev.business_date < CAST(:m3_end AS date)
-    ),
-    reversed_returns AS MATERIALIZED (
-        SELECT DISTINCT rrev.original_doc_id
-        FROM std_returns rrev
-        WHERE rrev.tenant_id = :t
-          AND rrev.return_status = 'confirmed'
-          AND rrev.is_reversal = TRUE
-          AND rrev.original_doc_id IS NOT NULL
-          AND rrev.business_date >= CAST(:m3_start AS date)
-          AND rrev.business_date < CAST(:m3_end AS date)
-    ),
+    WITH over_ret_lines AS MATERIALIZED {_OVER_RET_3M_CTE},
     sales_agg AS (
         SELECT to_char(o.business_date, 'YYYY-MM') AS ym,
                l.product_id,
                SUM(
-                   CASE WHEN COALESCE(l.is_free_gift, FALSE) THEN 0
-                        ELSE l.trade_qty * l.trade_unit_price_cents END
+                   (CASE WHEN COALESCE(o.is_reversal, FALSE) THEN -1 ELSE 1 END)
+                   * CASE WHEN COALESCE(l.is_free_gift, FALSE) THEN 0
+                          ELSE l.trade_qty * l.trade_unit_price_cents END
                ) AS rev_dec,
-               SUM(l.base_qty * l.unit_cost_cents) AS cost_dec
+               SUM(
+                   (CASE WHEN COALESCE(o.is_reversal, FALSE) THEN -1 ELSE 1 END)
+                   * COALESCE(
+                       NULLIF(l.cost_amount_cents, 0),
+                       l.base_qty * NULLIF(l.unit_cost_cents, 0)
+                   )
+               ) AS cost_dec
         FROM std_sales_orders o
         JOIN {COSTED_SALES_LINES_SQL} l
           ON l.order_id = o.order_id
         JOIN std_products p
           ON p.product_id = l.product_id AND p.tenant_id = o.tenant_id
-        LEFT JOIN reversed_sales rs ON rs.original_doc_id = o.order_id
         WHERE o.tenant_id = :t
           AND o.order_status = 'confirmed'
-          AND COALESCE(o.is_reversal, FALSE) = FALSE
           AND o.business_date >= CAST(:m3_start AS date)
           AND o.business_date < CAST(:m3_end AS date)
-          AND rs.original_doc_id IS NULL
-          AND l.unit_cost_cents > 0
+          AND l.line_id NOT IN (SELECT source_line_id FROM over_ret_lines)
+          AND (l.unit_cost_cents > 0 OR l.cost_amount_cents > 0)
         GROUP BY 1, 2
     ),
     ret_agg AS (
         SELECT to_char(r.business_date, 'YYYY-MM') AS ym,
                rl.product_id,
                SUM(
-                   CASE WHEN rl.is_free_gift OR sol.is_free_gift THEN 0
-                        ELSE rl.trade_qty * rl.trade_unit_price_cents END
+                   (CASE WHEN COALESCE(r.is_reversal, FALSE) THEN -1 ELSE 1 END)
+                   * CASE WHEN rl.is_free_gift OR sol.is_free_gift THEN 0
+                          ELSE rl.trade_qty * rl.trade_unit_price_cents END
                ) AS rev_dec,
-               SUM(rl.base_qty * sol.unit_cost_cents) AS cost_dec
+               SUM(
+                   (CASE WHEN COALESCE(r.is_reversal, FALSE) THEN -1 ELSE 1 END)
+                   * CASE WHEN NULLIF(sol.cost_amount_cents, 0) IS NOT NULL AND sol.base_qty > 0
+                          THEN rl.base_qty * sol.cost_amount_cents::numeric / sol.base_qty
+                          ELSE rl.base_qty * sol.unit_cost_cents END
+               ) AS cost_dec
         FROM std_returns r
         JOIN std_return_lines rl
           ON rl.return_id = r.return_id AND rl.tenant_id = r.tenant_id
@@ -506,14 +480,13 @@ _PRIOR_3M_PRODUCT_MONTHLY_SQL = text(
           ON sol.line_id = rl.source_line_id AND sol.tenant_id = r.tenant_id
         JOIN std_products p
           ON p.product_id = rl.product_id AND p.tenant_id = r.tenant_id
-        LEFT JOIN reversed_returns rr ON rr.original_doc_id = r.return_id
         WHERE r.tenant_id = :t
           AND r.return_status = 'confirmed'
-          AND COALESCE(r.is_reversal, FALSE) = FALSE
           AND r.business_date >= CAST(:m3_start AS date)
           AND r.business_date < CAST(:m3_end AS date)
-          AND rr.original_doc_id IS NULL
-          AND sol.unit_cost_cents > 0
+          AND (rl.source_line_id IS NULL
+               OR rl.source_line_id NOT IN (SELECT source_line_id FROM over_ret_lines))
+          AND (sol.unit_cost_cents > 0 OR sol.cost_amount_cents > 0)
         GROUP BY 1, 2
     )
     SELECT ym, product_id, SUM(rev_dec) AS net_rev_dec, SUM(cost_dec) AS net_cost_dec
@@ -823,7 +796,7 @@ def _evaluate_brand_sales_and_margin(
     - store_by_brand_pid: 用于开单门店计数
     - ordered_store_cnt: 区间有效开单门店总数
     """
-    params = {"t": tenant_id, "ps": period.target_start, "pe": period.period_end}
+    params = {"t": tenant_id, "ps": period.target_start, "pe": period.effective_fact_end}
     sales_rows = session.execute(_SALES_LINES_CONFIRMED_SQL, params).mappings().all()
     ret_rows = session.execute(_RETURN_LINES_CONFIRMED_SQL, params).mappings().all()
     locked_pids = {
@@ -835,7 +808,13 @@ def _evaluate_brand_sales_and_margin(
     w30_start = as_of_d - timedelta(days=29)
 
     brand_acc: dict[str, dict[str, Any]] = {}
-    ordered_stores: set[int] = set()
+    store_sales_net: dict[int, Decimal] = defaultdict(Decimal)
+    store_qty_net: dict[int, Decimal] = defaultdict(Decimal)
+    brand_store_sales_net: dict[tuple[str, int], Decimal] = defaultdict(Decimal)
+    brand_store_qty_net: dict[tuple[str, int], Decimal] = defaultdict(Decimal)
+    # 按 (brand_key, doc_kind, root_doc_id, product_id) 聚合缺成本敞口：
+    # 仅同一原单同品在同期内被完整红冲抵零时归零，严禁跨单/跨期红冲抵消另一笔缺成本单据
+    missing_buckets: dict[tuple[str, str, int, int], dict[str, Any]] = {}
     neg_margin_lines = 0
 
     def _ensure(pid: int) -> dict[str, Any] | None:
@@ -858,6 +837,7 @@ def _evaluate_brand_sales_and_margin(
                 "missing_cnt": 0,
                 "zero_price_missing_cnt": 0,
                 "invalid_cnt": 0,
+                "covered_cnt": 0,
                 "recent_7d_sales_dec": Decimal("0"),
                 "recent_30d_base_qty": Decimal("0"),
                 "cross_rev_locked": False,
@@ -877,9 +857,7 @@ def _evaluate_brand_sales_and_margin(
                 continue
             bdate = r["business_date"]
             sid = int(r["store_id"]) if r["store_id"] is not None else None
-            if sign > 0 and sid is not None:
-                ordered_stores.add(sid)
-                acc["store_ids"].add(sid)
+            row_sign = -sign if bool(r["is_reversal"]) else sign
 
             ev = evaluate_line_revenue_and_cost(
                 trade_qty=r["trade_qty"],
@@ -893,30 +871,74 @@ def _evaluate_brand_sales_and_margin(
                 acc["invalid_cnt"] += 1
                 continue
 
-            acc["total_net_sales_dec"] += sign * ev.line_sales
+            if sign > 0 and sid is not None:
+                bqty_raw = Decimal(str(r["base_qty"] or 0))
+                rev_sign = Decimal("-1") if bool(r["is_reversal"]) else Decimal("1")
+                store_sales_net[sid] += rev_sign * ev.line_sales
+                store_qty_net[sid] += rev_sign * bqty_raw
+                brand_store_sales_net[(acc["brand_key"], sid)] += rev_sign * ev.line_sales
+                brand_store_qty_net[(acc["brand_key"], sid)] += rev_sign * bqty_raw
+
+            acc["total_net_sales_dec"] += row_sign * ev.line_sales
             if bdate >= w7_start and bdate <= as_of_d:
-                acc["recent_7d_sales_dec"] += sign * ev.line_sales
+                acc["recent_7d_sales_dec"] += row_sign * ev.line_sales
             if sign > 0 and bdate >= w30_start and bdate <= as_of_d:
                 bqty = Decimal(str(r["base_qty"] or 0))
                 if bqty > 0:
-                    acc["recent_30d_base_qty"] += bqty
+                    acc["recent_30d_base_qty"] += (-bqty if bool(r["is_reversal"]) else bqty)
 
             if ev.status == "missing_cost":
-                acc["missing_cnt"] += 1
-                acc["missing_sales_dec"] += ev.excluded_abs_sales
+                doc_kind = "sales" if sign > 0 else "return"
+                root_id = int(r["root_doc_id"])
+                rev_sign_int = -1 if bool(r["is_reversal"]) else 1
+                rev_sign_dec = Decimal(rev_sign_int)
+                bqty_miss = Decimal(str(r["base_qty"] or 0))
+                mkey = (acc["brand_key"], doc_kind, root_id, pid)
+                mb = missing_buckets.get(mkey)
+                if mb is None:
+                    mb = {
+                        "net_lines": 0,
+                        "net_qty": Decimal("0"),
+                        "net_sales": Decimal("0"),
+                        "net_zp_lines": 0,
+                        "net_zp_qty": Decimal("0"),
+                    }
+                    missing_buckets[mkey] = mb
+                mb["net_lines"] += rev_sign_int
+                mb["net_qty"] += rev_sign_dec * bqty_miss
+                mb["net_sales"] += rev_sign_dec * ev.excluded_abs_sales
                 if ev.is_zero_price_missing:
-                    acc["zero_price_missing_cnt"] += 1
+                    mb["net_zp_lines"] += rev_sign_int
+                    mb["net_zp_qty"] += rev_sign_dec * bqty_miss
                 continue
 
-            acc["covered_sales_dec"] += sign * ev.line_sales
-            acc["covered_gp1_dec"] += sign * (ev.line_sales - ev.line_cost)
+            acc["covered_sales_dec"] += row_sign * ev.line_sales
+            acc["covered_gp1_dec"] += row_sign * (ev.line_sales - ev.line_cost)
+            acc["covered_cnt"] += 1
             if ev.is_gift:
-                acc["gift_cost_dec"] += sign * ev.line_cost
-            if sign > 0 and not ev.is_gift and ev.line_sales < ev.line_cost:
+                acc["gift_cost_dec"] += row_sign * ev.line_cost
+            if row_sign > 0 and not ev.is_gift and ev.line_sales < ev.line_cost:
                 neg_margin_lines += 1
 
     _consume(list(sales_rows), Decimal("1"))
     _consume(list(ret_rows), Decimal("-1"))
+    for (bk, _doc_kind, _root_id, _pid), mb in missing_buckets.items():
+        if mb["net_qty"] == 0 and mb["net_sales"] == 0:
+            continue
+        acc_b = brand_acc[bk]
+        acc_b["missing_cnt"] += max(1, abs(int(mb["net_lines"])))
+        acc_b["missing_sales_dec"] += abs(mb["net_sales"])
+        if mb["net_zp_qty"] != 0:
+            acc_b["zero_price_missing_cnt"] += max(1, abs(int(mb["net_zp_lines"])))
+    ordered_stores = {
+        sid
+        for sid in (store_sales_net.keys() | store_qty_net.keys())
+        if store_sales_net[sid] > 0 or store_qty_net[sid] > 0
+    }
+    for key in brand_store_sales_net.keys() | brand_store_qty_net.keys():
+        bk, sid = key
+        if (brand_store_sales_net[key] > 0 or brand_store_qty_net[key] > 0) and bk in brand_acc:
+            brand_acc[bk]["store_ids"].add(sid)
     return brand_acc, neg_margin_lines, {}, len(ordered_stores)
 
 
@@ -928,7 +950,7 @@ def _load_purchase_by_brand(
 ) -> dict[str, int]:
     rows = session.execute(
         _PURCHASE_BY_PRODUCT_SQL,
-        {"t": tenant_id, "ps": period.target_start, "pe": period.period_end},
+        {"t": tenant_id, "ps": period.target_start, "pe": period.effective_fact_end},
     ).mappings().all()
     acc: dict[str, Decimal] = defaultdict(Decimal)
     for r in rows:
@@ -964,7 +986,10 @@ def _load_inventory_days_by_brand(
         1,
         min(
             30,
-            (date.fromisoformat(period.period_end) - date.fromisoformat(period.target_start)).days,
+            (
+                date.fromisoformat(period.effective_fact_end)
+                - date.fromisoformat(period.target_start)
+            ).days,
         ),
     )
     out: dict[str, int | None] = {}
@@ -1058,7 +1083,7 @@ def _query_rep_sales_and_stores(
     if not cust_to_reps:
         return {}, {}, {}, sorted(reps_seen), set()
 
-    params = {"t": tenant_id, "ps": period.target_start, "pe": period.period_end}
+    params = {"t": tenant_id, "ps": period.target_start, "pe": period.effective_fact_end}
     sales_rows = session.execute(_REP_SALES_LINES_CONFIRMED_SQL, params).mappings().all()
     ret_rows = session.execute(_REP_RETURN_LINES_CONFIRMED_SQL, params).mappings().all()
     as_of_d = date.fromisoformat(period.as_of_date)
@@ -1068,7 +1093,7 @@ def _query_rep_sales_and_stores(
 
     net_dec: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
     w7_dec: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
-    stores: dict[tuple[str, str], set[int]] = defaultdict(set)
+    store_sales_net: dict[tuple[str, str, int], Decimal] = defaultdict(Decimal)
 
     def _apply(rows: list[Any], sign: Decimal) -> None:
         for r in rows:
@@ -1087,23 +1112,32 @@ def _query_rep_sales_and_stores(
                 continue
             amt = Decimal(str(r["trade_qty"] or 0)) * Decimal(str(r["trade_unit_price_cents"] or 0))
             bdate = r["business_date"]
+            row_sign = -sign if bool(r["is_reversal"]) else sign
             for rid in rids:
-                net_dec[(rid, "__ALL__")] += sign * amt
-                net_dec[(rid, bkey)] += sign * amt
+                net_dec[(rid, "__ALL__")] += row_sign * amt
+                net_dec[(rid, bkey)] += row_sign * amt
                 if bdate >= w7_start and bdate <= as_of_d:
-                    w7_dec[(rid, "__ALL__")] += sign * amt
-                    w7_dec[(rid, bkey)] += sign * amt
+                    w7_dec[(rid, "__ALL__")] += row_sign * amt
+                    w7_dec[(rid, bkey)] += row_sign * amt
                 if sign > 0:
-                    stores[(rid, "__ALL__")].add(sid)
-                    stores[(rid, bkey)].add(sid)
+                    s_delta = -amt if bool(r["is_reversal"]) else amt
+                    store_sales_net[(rid, "__ALL__", sid)] += s_delta
+                    store_sales_net[(rid, bkey, sid)] += s_delta
 
     _apply(list(sales_rows), Decimal("1"))
     _apply(list(ret_rows), Decimal("-1"))
+    stores: dict[tuple[str, str], set[int]] = defaultdict(set)
+    for (rid, bscope, sid), tot in store_sales_net.items():
+        if tot > 0:
+            stores[(rid, bscope)].add(sid)
 
-    # 仅锁定存在未拆退货的客户对应的业务员，不将单头金额强分至具体品牌。
+    # 锁定存在未拆退货或待核（pending）退货（无论单头还是带明细）的客户对应业务员。
     pending_reps: set[str] = set()
     for ret in session.execute(_UNALLOCATED_RETURNS_SQL, params):
         for rid in cust_to_reps.get(ret.customer_id, ()):
+            pending_reps.add(rid)
+    for pending_cid in session.execute(_PENDING_REP_RETURNS_SQL, params).scalars().all():
+        for rid in cust_to_reps.get(int(pending_cid), ()):
             pending_reps.add(rid)
     net_cents = {k: round_cents_decimal(v) for k, v in net_dec.items()}
     w7_daily = {k: round_cents_decimal(v / Decimal(w7_days)) for k, v in w7_dec.items()}
@@ -1129,7 +1163,7 @@ def _query_sales_gap_stores_0029(
             "t": tenant_id,
             "rep": target_rep,
             "ps": period.target_start,
-            "pe": period.period_end,
+            "pe": period.effective_fact_end,
         },
     ).mappings().all()
     if not rows:
@@ -1215,6 +1249,15 @@ def query_sales_my_targets(
     net_map, store_map, w7_map, _, pending_reps = _query_rep_sales_and_stores(
         session, viewer.tenant_id, period, prod_brand, rep_filter=target_rep
     )
+    ret_cov = return_coverage_for_period(
+        session, viewer.tenant_id, period.target_start, period.effective_fact_end
+    )
+    ret_incomplete = not bool(ret_cov["complete"])
+    rep_unavailable = (
+        period.window_type == "cross_month"
+        or ret_incomplete
+        or target_rep in pending_reps
+    )
 
     goals_out: list[SalesMyGoalRowOut] = []
     if goal_rows:
@@ -1225,12 +1268,10 @@ def query_sales_my_targets(
             tgt_c = int(raw_tgt_c) if raw_tgt_c is not None else None
             tgt_d = int(raw_tgt_d) if raw_tgt_d is not None else None
             act_c = (
-                net_map.get((target_rep, bk), 0)
-                if period.window_type != "cross_month" and target_rep not in pending_reps
-                else None
+                net_map.get((target_rep, bk), 0) if not rep_unavailable else None
             )
             act_d = store_map.get((target_rep, bk), 0)
-            if period.window_type == "cross_month":
+            if rep_unavailable:
                 pct, rem, req_d, pace = None, None, None, "unavailable"
             else:
                 pct, rem, req_d, pace = compute_pace_metrics(
@@ -1262,7 +1303,7 @@ def query_sales_my_targets(
                 net_sales_target_cents=None,
                 actual_net_sales_cents=(
                     net_map.get((target_rep, "__ALL__"), 0)
-                    if target_rep not in pending_reps
+                    if not rep_unavailable
                     else None
                 ),
                 completion_pct=None,
@@ -1298,6 +1339,8 @@ def _build_team_and_unallocated(
     period: TargetPeriodSpec,
     prod_brand: dict[int, tuple[str, str, BrandSource, str]],
     plans_by_brand: dict[str, Any],
+    *,
+    ret_incomplete: bool = False,
 ) -> tuple[
     list[TeamRepProgressOut],
     list[UnallocatedBrandGapOut],
@@ -1330,13 +1373,14 @@ def _build_team_and_unallocated(
         tgt_d = int(raw_tgt_d) if raw_tgt_d is not None else None
         if bk != "__ALL__" and tgt_c is not None:
             alloc_sum_by_brand[bk] += tgt_c
-        act_c = (
-            net_map.get((rid, bk), 0)
-            if period.window_type != "cross_month" and rid not in pending_reps
-            else None
+        rep_unavailable = (
+            period.window_type == "cross_month"
+            or ret_incomplete
+            or rid in pending_reps
         )
+        act_c = net_map.get((rid, bk), 0) if not rep_unavailable else None
         act_d = store_map.get((rid, bk), 0)
-        if period.window_type == "cross_month":
+        if rep_unavailable:
             pct, rem, req_d, pace = None, None, None, "unavailable"
         else:
             pct, rem, req_d, pace = compute_pace_metrics(
@@ -1410,13 +1454,13 @@ def query_target_profit_overview(
     hdr_only_cents = int(
         session.scalar(
             _HEADER_ONLY_SUM_SQL,
-            {"t": viewer.tenant_id, "ps": period.target_start, "pe": period.period_end},
+            {"t": viewer.tenant_id, "ps": period.target_start, "pe": period.effective_fact_end},
         )
         or 0
     )
     hdr_returns = session.execute(
         _UNALLOCATED_RETURNS_SQL,
-        {"t": viewer.tenant_id, "ps": period.target_start, "pe": period.period_end},
+        {"t": viewer.tenant_id, "ps": period.target_start, "pe": period.effective_fact_end},
     ).all()
     hdr_return_cents = (
         sum(int(r.amount) for r in hdr_returns)
@@ -1454,12 +1498,12 @@ def query_target_profit_overview(
     if is_short:
         ret_row = session.execute(
             _SHORT_WIN_RETURNS_SQL,
-            {"t": viewer.tenant_id, "ps": period.target_start, "pe": period.period_end},
+            {"t": viewer.tenant_id, "ps": period.target_start, "pe": period.effective_fact_end},
         ).mappings().one()
         new_dist = int(
             session.scalar(
                 _NEW_DIST_STORES_SQL,
-                {"t": viewer.tenant_id, "ps": period.target_start, "pe": period.period_end},
+                {"t": viewer.tenant_id, "ps": period.target_start, "pe": period.effective_fact_end},
             )
             or 0
         )
@@ -1481,8 +1525,18 @@ def query_target_profit_overview(
                 new_dist_store_count=new_dist,
             )
 
+    all_brand_keys = sorted(set(brand_acc.keys()) | set(plans_by_brand.keys()))
+    ret_cov = return_coverage_for_period(
+        session, viewer.tenant_id, period.target_start, period.effective_fact_end
+    )
+    ret_incomplete = not bool(ret_cov["complete"])
     team_goals, unalloc_by_brand, active_reps, team_orphans = _build_team_and_unallocated(
-        session, viewer.tenant_id, period, prod_brand, plans_by_brand
+        session,
+        viewer.tenant_id,
+        period,
+        prod_brand,
+        plans_by_brand,
+        ret_incomplete=ret_incomplete,
     )
 
     orphans: list[OrphanBrandKeyOut] = list(team_orphans)
@@ -1495,12 +1549,10 @@ def query_target_profit_overview(
                     label=str(pl["brand_display"]),
                 )
             )
-
-    all_brand_keys = sorted(set(brand_acc.keys()) | set(plans_by_brand.keys()))
     target_period_status: Literal["ready", "partial", "cross_month_unsupported"] = (
         "cross_month_unsupported"
         if period.window_type == "cross_month"
-        else ("partial" if hdr_only_cents > 0 or hdr_returns else "ready")
+        else ("partial" if hdr_only_cents > 0 or hdr_returns or ret_incomplete else "ready")
     )
 
     as_of_d = date.fromisoformat(period.as_of_date)
@@ -1532,8 +1584,11 @@ def query_target_profit_overview(
             inv_d = inv_days_map.get(bk)
             latest_dec = decisions_by_brand.get(bk)
 
-            if period.window_type == "cross_month" or basis is None or tgt_amt is None or (
-                hdr_returns and basis == "net_sales"
+            if (
+                period.window_type == "cross_month"
+                or basis is None
+                or tgt_amt is None
+                or (basis == "net_sales" and (hdr_returns or ret_incomplete))
             ):
                 act_basis: int | None = None
                 pct, rem, req_d, pace = None, None, None, "unavailable"
@@ -1554,7 +1609,9 @@ def query_target_profit_overview(
                     recent_7d_daily_cents=w7_daily,
                 )
 
-            if hdr_returns and basis != "confirmed_purchase":
+            if ret_incomplete and basis != "confirmed_purchase":
+                nf_code, nf_lbl = "return_unverified", "售后/退货覆盖待核"
+            elif hdr_returns and basis != "confirmed_purchase":
                 nf_code, nf_lbl = "unallocated_returns", "退货归属待核"
             elif inv_d is not None and inv_d >= 35:
                 nf_code, nf_lbl = "high_inventory", f"库存可卖 {inv_d} 天"
@@ -1576,9 +1633,15 @@ def query_target_profit_overview(
                         owner_name=owner,
                         target_basis=basis,
                         net_sales_target_amount_cents=tgt_amt if is_ns else None,
-                        net_sales_actual_cents=net_c
-                        if basis != "confirmed_purchase" and not hdr_returns
-                        else None,
+                        net_sales_actual_cents=(
+                            net_c
+                            if (
+                                basis != "confirmed_purchase"
+                                and not hdr_returns
+                                and not ret_incomplete
+                            )
+                            else None
+                        ),
                         net_sales_remaining_cents=rem if is_ns else None,
                         net_sales_required_daily_cents=req_d if is_ns else None,
                         completion_pct=pct,
@@ -1604,7 +1667,7 @@ def query_target_profit_overview(
                         remaining_cents=rem,
                         required_daily_cents=req_d,
                         pace_hint=pace,
-                        net_sales_cents=None if hdr_returns else net_c,
+                        net_sales_cents=None if (hdr_returns or ret_incomplete) else net_c,
                         inventory_days=inv_d,
                         non_finance_risk_code=nf_code,
                         non_finance_risk_label=nf_lbl,
@@ -1690,7 +1753,7 @@ def query_target_profit_overview(
 
         net_c = round_cents_decimal(acc["total_net_sales_dec"]) if acc else 0
         cov_c = round_cents_decimal(acc["covered_sales_dec"]) if acc else 0
-        miss_c = round_cents_decimal(acc["missing_sales_dec"]) if acc else 0
+        miss_c = max(0, round_cents_decimal(acc["missing_sales_dec"])) if acc else 0
         gift_cost_c = round_cents_decimal(acc["gift_cost_dec"]) if acc else 0
         w7_daily = (
             round_cents_decimal(acc["recent_7d_sales_dec"] / Decimal(w7_days)) if acc else None
@@ -1701,7 +1764,7 @@ def query_target_profit_overview(
             period.window_type == "cross_month"
             or basis is None
             or tgt_amt is None
-            or (hdr_returns and basis == "net_sales")
+            or (basis == "net_sales" and (hdr_returns or ret_incomplete))
         ):
             act_basis = None
             pct, rem, req_d, pace = None, None, None, "unavailable"
@@ -1729,25 +1792,54 @@ def query_target_profit_overview(
         front_gm_bps: int | None = None
         margin_gap_c: int | None = None
         front_surplus_c: int | None = None
+        zero_net_complete = False
 
         if is_short:
             cost_cov_status = "locked"
             margin_lock_reason = "short_window_behavior_only"
+        elif ret_incomplete:
+            cost_cov_status = "locked"
+            margin_lock_reason = "return_coverage_incomplete"
         elif hdr_returns:
             cost_cov_status = "locked"
             margin_lock_reason = "unallocated_header_returns"
-        elif acc is None or (acc["covered_sales_dec"] == 0 and acc["missing_cnt"] == 0):
-            cost_cov_status = "missing"
-        elif acc["cross_rev_locked"]:
+        elif acc is not None and acc["cross_rev_locked"]:
             cost_cov_status = "locked"
             margin_lock_reason = "cross_period_reversal"
-        elif acc["zero_price_missing_cnt"] > 0 or acc["invalid_cnt"] > 0:
+        elif acc is None:
+            cost_cov_status = "missing"
+        elif (
+            max(0, int(acc["zero_price_missing_cnt"])) > 0
+            or max(0, int(acc["invalid_cnt"])) > 0
+        ):
             cost_cov_status = "locked"
             margin_lock_reason = "zero_price_missing_or_invalid_cost"
+        elif (
+            acc["covered_sales_dec"] <= 0 and max(0, int(acc["missing_cnt"])) == 0
+        ):
+            # 存在有效有成本明细但销售与退货/红冲相抵为 0 或跨期退货超销售为负净销：
+            # 成本覆盖完整，不再误标 missing_cost；毛利一如实取 covered_gp1_dec，
+            # 毛利率因分母 <= 0 置 None。
+            if int(acc.get("covered_cnt", 0)) > 0:
+                cost_cov_status = "full"
+                zero_net_complete = True
+                front_gp1_c = round_cents_decimal(acc["covered_gp1_dec"])
+                front_gm_bps = None
+                if (
+                    period.window_type in ("full_month", "partial_month")
+                    and std_gm_bps is not None
+                ):
+                    _, margin_gap_c, front_surplus_c = compute_margin_gap_and_surplus(
+                        covered_net_sales_cents=max(0, cov_c),
+                        actual_gp1_cents=front_gp1_c,
+                        std_front_gm_bps=std_gm_bps,
+                    )
+            else:
+                cost_cov_status = "missing"
         elif cov_c <= 0:
             cost_cov_status = "missing"
         else:
-            cost_cov_status = "partial" if acc["missing_cnt"] > 0 else "full"
+            cost_cov_status = "partial" if max(0, int(acc["missing_cnt"])) > 0 else "full"
             front_gp1_c = round_cents_decimal(acc["covered_gp1_dec"])
             front_gm_bps = compute_rate_bps(front_gp1_c, cov_c)
             if (
@@ -1770,7 +1862,9 @@ def query_target_profit_overview(
         )
 
         # 确定性大白话风险码与标签
-        if hdr_returns:
+        if ret_incomplete:
+            rk_code, rk_lbl = "return_unverified", "售后/退货覆盖待核"
+        elif hdr_returns:
             rk_code, rk_lbl = "unallocated_returns", "退货归属待核"
         elif cost_cov_status == "partial":
             rk_code, rk_lbl = "missing_cost", "部分缺进价，达标待核"
@@ -1820,8 +1914,10 @@ def query_target_profit_overview(
                 remaining_cents=rem,
                 required_daily_cents=req_d,
                 pace_hint=pace,
-                net_sales_cents=None if hdr_returns else net_c,
-                covered_net_sales_cents=cov_c if cov_c > 0 else None,
+                net_sales_cents=None if (hdr_returns or ret_incomplete) else net_c,
+                covered_net_sales_cents=(
+                    cov_c if ((cov_c > 0 or zero_net_complete) and not ret_incomplete) else None
+                ),
                 missing_cost_sales_cents=miss_c,
                 cost_coverage_status=cost_cov_status,
                 margin_lock_reason=margin_lock_reason,
@@ -1955,7 +2051,7 @@ def query_target_profit_overview(
                 )
                 + hdr_only_cents
                 - hdr_return_cents
-                if hdr_return_cents is not None
+                if hdr_return_cents is not None and not ret_incomplete
                 else None
             ),
             "missing_cost_sales_cents": sum(br.missing_cost_sales_cents for br in fin_rows),
@@ -1963,12 +2059,12 @@ def query_target_profit_overview(
                 round_cents_decimal(
                     sum((a["recent_7d_sales_dec"] for a in brand_acc.values()), Decimal(0))
                 )
-                if not hdr_returns
+                if not hdr_returns and not ret_incomplete
                 else None
             ),
             "net_sales_target_cents": ns_target_sum if ns_target_sum > 0 else None,
             "net_sales_actual_cents": ns_actual_sum
-            if ns_target_sum > 0 and not hdr_returns
+            if ns_target_sum > 0 and not hdr_returns and not ret_incomplete
             else None,
             "net_sales_completion_pct": (
                 int(
@@ -1976,7 +2072,10 @@ def query_target_profit_overview(
                         Decimal("1"), rounding=ROUND_HALF_UP
                     )
                 )
-                if ns_target_sum > 0 and not hdr_returns and period.window_type != "cross_month"
+                if ns_target_sum > 0
+                and not hdr_returns
+                and not ret_incomplete
+                and period.window_type != "cross_month"
                 else None
             ),
             "purchase_target_cents": po_target_sum if po_target_sum > 0 else None,
@@ -2323,6 +2422,11 @@ def upsert_fee_claim(
     session: Session, viewer: ViewerContext, req: FeeClaimUpsertRequest
 ) -> dict[str, Any]:
     """复用 v2_wave1 防双计写入门禁，并同步写入 brand_key / claimed_cents / claim_submitted_at。"""
+    fields_set = req.model_fields_set
+    has_brand_key = "brand_key" in fields_set
+    has_subsidy_flag = "subsidy_already_in_book_cost" in fields_set
+    has_claimed_cents = "claimed_cents" in fields_set
+    has_claim_submitted_at = "claim_submitted_at" in fields_set
     entry_id = upsert_v2_fee_entry(
         session,
         viewer.tenant_id,
@@ -2340,27 +2444,35 @@ def upsert_fee_claim(
         voucher_no=req.voucher_no,
         voucher_amount_cents=req.voucher_amount_cents,
         unique_offset_target=req.unique_offset_target,
-        subsidy_already_in_book_cost=req.subsidy_already_in_book_cost,
+        subsidy_already_in_book_cost=(
+            bool(req.subsidy_already_in_book_cost) if has_subsidy_flag else None
+        ),
         campaign_id=req.campaign_id,
         preserve_extensions=True,
         create_only=req.create_only,
     )
-    session.execute(
+    actual_bk = session.execute(
         text(
             "UPDATE fin_fee_ledger"
-            " SET brand_key = :bk, claimed_cents = :cl, claim_submitted_at = :csd,"
+            " SET brand_key = CASE WHEN :has_bk THEN :bk ELSE brand_key END,"
+            "     claimed_cents = CASE WHEN :has_cl THEN :cl ELSE claimed_cents END,"
+            "     claim_submitted_at = CASE WHEN :has_csd THEN :csd ELSE claim_submitted_at END,"
             "     updated_at = now()"
             " WHERE tenant_id = :t AND entry_id = :eid"
+            " RETURNING brand_key"
         ),
         {
             "t": viewer.tenant_id,
             "eid": entry_id,
+            "has_bk": has_brand_key,
             "bk": req.brand_key,
+            "has_cl": has_claimed_cents,
             "cl": req.claimed_cents,
+            "has_csd": has_claim_submitted_at,
             "csd": req.claim_submitted_at,
         },
-    )
-    return {"entry_id": entry_id, "period": req.period, "brand_key": req.brand_key}
+    ).scalar()
+    return {"entry_id": entry_id, "period": req.period, "brand_key": actual_bk}
 
 
 def create_brand_decision(

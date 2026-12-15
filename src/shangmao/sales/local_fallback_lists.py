@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import secrets
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from statistics import median
@@ -157,6 +158,7 @@ def compute_local_restock_due(
             JOIN std_products p
               ON p.product_id = l.product_id AND p.tenant_id = o.tenant_id
             WHERE o.tenant_id = :tid
+              AND o.order_status = 'confirmed'
               AND o.is_reversal = FALSE
               AND l.is_free_gift = FALSE
               AND l.base_qty > 0
@@ -164,8 +166,10 @@ def compute_local_restock_due(
               AND NOT EXISTS (
                   SELECT 1 FROM std_sales_orders rev
                   WHERE rev.tenant_id = o.tenant_id
+                    AND rev.order_status = 'confirmed'
                     AND rev.is_reversal = TRUE
                     AND rev.original_doc_id = o.order_id
+                    AND rev.business_date <= :as_of
               )
             ORDER BY store_id, l.product_id, o.business_date ASC
             """
@@ -289,13 +293,16 @@ def compute_local_churn_alerts(
               ON c.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
              AND c.tenant_id = o.tenant_id
             WHERE o.tenant_id = :tid
+              AND o.order_status = 'confirmed'
               AND o.is_reversal = FALSE
               AND o.business_date BETWEEN :since_date AND :as_of
               AND NOT EXISTS (
                   SELECT 1 FROM std_sales_orders rev
                   WHERE rev.tenant_id = o.tenant_id
+                    AND rev.order_status = 'confirmed'
                     AND rev.is_reversal = TRUE
                     AND rev.original_doc_id = o.order_id
+                    AND rev.business_date <= :as_of
               )
             ORDER BY store_id, o.business_date ASC
             """
@@ -327,6 +334,7 @@ def compute_local_churn_alerts(
             SELECT customer_id, count(*) AS cnt
             FROM std_returns
             WHERE tenant_id = :tid
+              AND return_status = 'confirmed'
               AND is_reversal = FALSE
               AND business_date BETWEEN :ret_since AND :as_of
             GROUP BY customer_id
@@ -447,6 +455,7 @@ def compute_local_fallback_gap_lists(
             JOIN std_products p
               ON p.product_id = l.product_id AND p.tenant_id = o.tenant_id
             WHERE o.tenant_id = :tid
+              AND o.order_status = 'confirmed'
               AND o.is_reversal = FALSE
               AND l.is_free_gift = FALSE
               AND l.base_qty > 0
@@ -454,8 +463,10 @@ def compute_local_fallback_gap_lists(
               AND NOT EXISTS (
                   SELECT 1 FROM std_sales_orders rev
                   WHERE rev.tenant_id = o.tenant_id
+                    AND rev.order_status = 'confirmed'
                     AND rev.is_reversal = TRUE
                     AND rev.original_doc_id = o.order_id
+                    AND rev.business_date <= :as_of
               )
             """
         ),
@@ -576,10 +587,18 @@ def persist_opportunity_batch(
     engine_version: str,
     records: list[OpportunityRowRecord],
     batch_id: str | None = None,
+    covered_list_types: Iterable[str] | None = None,
 ) -> str:
-    """将一批逐行机会快照原子写入 sales_opportunity_snapshots（替换同日同类型旧快照）。"""
+    """将一批逐行机会快照与批次元数据原子写入（即使空批也登记批头，避免回退陈旧快照）。"""
     bid = batch_id or f"opp_{as_of.strftime('%Y%m%d')}_{secrets.token_hex(4)}"
-    list_types = sorted({r.list_type for r in records})
+    list_types = sorted(
+        set(covered_list_types)
+        if covered_list_types is not None
+        else {r.list_type for r in records}
+    )
+    counts_by_type: dict[str, int] = defaultdict(int)
+    for rec in records:
+        counts_by_type[rec.list_type] += 1
     if list_types:
         session.execute(
             text(
@@ -591,6 +610,35 @@ def persist_opportunity_batch(
                 """
             ),
             {"tid": tenant_id, "as_of": as_of, "ltypes": list_types},
+        )
+    for ltype in list_types:
+        session.execute(
+            text(
+                """
+                INSERT INTO sales_opportunity_batches (
+                    tenant_id, batch_id, list_type, as_of_date, run_mode,
+                    engine_version, status, item_count, error_note
+                )
+                VALUES (:tid, :bid, :ltype, :as_of, :mode, :ever, 'succeeded', :cnt, '')
+                ON CONFLICT (tenant_id, batch_id, list_type) DO UPDATE SET
+                    as_of_date = EXCLUDED.as_of_date,
+                    run_mode = EXCLUDED.run_mode,
+                    engine_version = EXCLUDED.engine_version,
+                    status = 'succeeded',
+                    item_count = EXCLUDED.item_count,
+                    error_note = '',
+                    created_at = now()
+                """
+            ),
+            {
+                "tid": tenant_id,
+                "bid": bid,
+                "ltype": ltype,
+                "as_of": as_of,
+                "mode": run_mode,
+                "ever": engine_version,
+                "cnt": counts_by_type.get(ltype, 0),
+            },
         )
     for rec in records:
         session.execute(
@@ -653,6 +701,7 @@ def build_and_persist_local_offline_lists(
         run_mode="local_fallback",
         engine_version="local-fallback-2.2.0",
         records=all_rows,
+        covered_list_types=("gap_sell", "brand_dist", "restock_due", "churn_alert"),
     )
     return {
         "batch_id": bid,
@@ -728,10 +777,36 @@ def query_latest_opportunity_list(
     latest = session.execute(
         text(
             """
-            SELECT batch_id, as_of_date, run_mode, engine_version
-            FROM sales_opportunity_snapshots
-            WHERE tenant_id = :tid AND list_type = :ltype
-            ORDER BY as_of_date DESC, created_at DESC
+            WITH legacy_untracked AS (
+                SELECT DISTINCT ON (s.batch_id)
+                       s.batch_id, s.as_of_date, s.created_at,
+                       s.run_mode, s.engine_version, 1 AS item_count, 1 AS src_priority
+                FROM sales_opportunity_snapshots s
+                WHERE s.tenant_id = :tid
+                  AND s.list_type = :ltype
+                  AND NOT EXISTS (
+                      SELECT 1 FROM sales_opportunity_batches bx
+                      WHERE bx.tenant_id = s.tenant_id
+                        AND bx.list_type = s.list_type
+                        AND bx.batch_id = s.batch_id
+                  )
+                ORDER BY s.batch_id, s.created_at DESC
+            ),
+            combined_sources AS (
+                SELECT b.batch_id, b.as_of_date, b.created_at,
+                       b.run_mode, b.engine_version, b.item_count, 0 AS src_priority
+                FROM sales_opportunity_batches b
+                WHERE b.tenant_id = :tid
+                  AND b.list_type = :ltype
+                  AND b.status = 'succeeded'
+                UNION ALL
+                SELECT batch_id, as_of_date, created_at,
+                       run_mode, engine_version, item_count, src_priority
+                FROM legacy_untracked
+            )
+            SELECT batch_id, as_of_date, run_mode, engine_version, item_count, src_priority
+            FROM combined_sources
+            ORDER BY as_of_date DESC, created_at DESC, src_priority ASC
             LIMIT 1
             """
         ),
@@ -746,8 +821,18 @@ def query_latest_opportunity_list(
             "engine_version": None,
             "items": [],
         }
-
-    batch_id, as_of_date, run_mode, engine_version = latest
+    batch_id, as_of_date, run_mode, engine_version, item_count, src_priority = latest
+    if int(src_priority) == 0 and int(item_count or 0) == 0:
+        return {
+            "list_type": list_type,
+            "batch_id": str(batch_id),
+            "as_of_date": (
+                as_of_date.isoformat() if isinstance(as_of_date, date) else str(as_of_date)
+            ),
+            "run_mode": str(run_mode),
+            "engine_version": str(engine_version),
+            "items": [],
+        }
     params: dict[str, Any] = {
         "tid": tenant_id,
         "bid": batch_id,
@@ -766,9 +851,7 @@ def query_latest_opportunity_list(
         params["pid"] = product_id
 
     # Note: smb_sales has zero SELECT privilege on opportunity_dismissals; only join for staff
-    role = str(
-        session.execute(text("SELECT current_setting('app.role', true)")).scalar_one() or ""
-    )
+    role = str(session.execute(text("SELECT current_setting('app.role', true)")).scalar_one() or "")
     if not include_dismissed and role != "sales":
         filters.append(
             """
@@ -788,7 +871,7 @@ def query_latest_opportunity_list(
             s.assigned_sales_rep_id, s.region_label, s.priority_rank, s.action_tier,
             s.payload_json
         FROM sales_opportunity_snapshots s
-        WHERE {' AND '.join(filters)}
+        WHERE {" AND ".join(filters)}
         ORDER BY s.priority_rank ASC, s.snapshot_id ASC
         LIMIT :lim
     """

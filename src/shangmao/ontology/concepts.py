@@ -153,7 +153,9 @@ def _visible_terminals(
                 """
                 SELECT v.canonical_key,
                        MIN(v.name) AS display_name,
-                       ARRAY_AGG(v.customer_id ORDER BY v.customer_id) AS customer_ids
+                       ARRAY_AGG(v.customer_id ORDER BY v.customer_id) AS customer_ids,
+                       ARRAY_AGG(DISTINCT v.natural_key ORDER BY v.natural_key)
+                           AS natural_keys
                 FROM v_canonical_customers v
                 WHERE v.tenant_id = :t
                   AND v.customer_role = 'terminal'
@@ -196,7 +198,13 @@ def _visible_terminals(
     unbound = 0
     for item in terminals:
         ck = str(item["canonical_key"])
+        natural_keys = [str(x) for x in (item.pop("natural_keys", None) or [])]
         hit = by_ckey.get(ck)
+        if hit is None:
+            for nk in natural_keys:
+                hit = by_ckey.get(nk)
+                if hit is not None:
+                    break
         if hit is None:
             unbound += 1
             continue
@@ -229,37 +237,53 @@ def store_lifecycle(
     order_stats = session.execute(
         text(
             """
-            SELECT v.canonical_key,
-                   MIN(o.business_date) AS first_date,
-                   MAX(o.business_date) AS last_date,
-                   (ARRAY_AGG(o.doc_no ORDER BY o.business_date DESC, o.order_id DESC))[1]
+            WITH rev_order AS (
+                SELECT rv.original_doc_id AS order_id,
+                       BOOL_OR(rl.line_id IS NULL) AS has_header_rev,
+                       COALESCE(
+                           SUM(CASE WHEN rl.line_id IS NOT NULL AND NOT rl.is_free_gift
+                                    THEN rl.base_qty ELSE 0 END),
+                           0
+                       ) AS rev_qty
+                FROM std_sales_orders rv
+                LEFT JOIN std_sales_order_lines rl ON rl.order_id = rv.order_id
+                WHERE rv.tenant_id = :t AND rv.is_reversal = TRUE
+                  AND rv.order_status = 'confirmed'
+                  AND rv.original_doc_id IS NOT NULL
+                  AND rv.business_date <= :d
+                GROUP BY rv.original_doc_id
+            ),
+            orig_order AS (
+                SELECT o.order_id, v.canonical_key, o.business_date, o.doc_no, o.route_name,
+                       SUM(CASE WHEN NOT l.is_free_gift THEN l.base_qty ELSE 0 END) AS orig_qty
+                FROM std_sales_orders o
+                JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                JOIN v_canonical_customers v
+                  ON v.tenant_id = o.tenant_id
+                 AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
+                WHERE o.tenant_id = :t
+                  AND o.business_date <= :d
+                  AND o.order_status = 'confirmed'
+                  AND NOT o.is_reversal
+                  AND v.customer_role = 'terminal'
+                  AND NOT l.is_free_gift
+                GROUP BY o.order_id, v.canonical_key, o.business_date, o.doc_no, o.route_name
+            )
+            SELECT oo.canonical_key,
+                   MIN(oo.business_date) AS first_date,
+                   MAX(oo.business_date) AS last_date,
+                   (ARRAY_AGG(oo.doc_no ORDER BY oo.business_date DESC, oo.order_id DESC))[1]
                      AS last_doc_no,
-                   (ARRAY_AGG(o.route_name ORDER BY o.business_date DESC, o.order_id DESC)
-                    FILTER (WHERE NULLIF(TRIM(COALESCE(o.route_name, '')), '') IS NOT NULL))[1]
+                   (ARRAY_AGG(oo.route_name ORDER BY oo.business_date DESC, oo.order_id DESC)
+                    FILTER (WHERE NULLIF(TRIM(COALESCE(oo.route_name, '')), '') IS NOT NULL))[1]
                      AS latest_route_name,
-                   COUNT(DISTINCT o.doc_no) AS order_cnt
-            FROM std_sales_orders o
-            JOIN v_canonical_customers v
-              ON v.tenant_id = o.tenant_id
-             AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
-            WHERE o.tenant_id = :t
-              AND o.business_date <= :d
-              AND o.order_status = 'confirmed'
-              AND NOT o.is_reversal
-              AND NOT EXISTS (
-                  SELECT 1 FROM std_sales_orders rv
-                   WHERE rv.tenant_id = o.tenant_id AND rv.is_reversal = TRUE
-                     AND rv.order_status = 'confirmed'
-                     AND rv.original_doc_id = o.order_id
-                     AND rv.business_date <= :d
-              )
-              AND v.customer_role = 'terminal'
-              AND EXISTS (
-                  SELECT 1 FROM std_sales_order_lines l
-                  WHERE l.order_id = o.order_id
-                    AND NOT l.is_free_gift
-              )
-            GROUP BY v.canonical_key
+                   COUNT(DISTINCT oo.doc_no) AS order_cnt
+            FROM orig_order oo
+            LEFT JOIN rev_order ro ON ro.order_id = oo.order_id
+            WHERE oo.orig_qty > 0
+              AND NOT COALESCE(ro.has_header_rev, FALSE)
+              AND COALESCE(ro.rev_qty, 0) < oo.orig_qty
+            GROUP BY oo.canonical_key
             """
         ),
         {"t": tenant_id, "d": as_of},
@@ -352,28 +376,60 @@ def distribution_and_active_skus(
     rows = session.execute(
         text(
             """
-            SELECT v.canonical_key, p.sku
-            FROM std_sales_orders o
-            JOIN std_sales_order_lines l ON l.order_id = o.order_id
-            JOIN std_products p ON p.product_id = l.product_id
-            JOIN v_canonical_customers v
-              ON v.tenant_id = o.tenant_id
-             AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
-            WHERE o.tenant_id = :t
-              AND o.business_date BETWEEN :ws AND :we
-              AND o.order_status = 'confirmed'
-              AND NOT o.is_reversal
-              AND NOT EXISTS (
-                  SELECT 1 FROM std_sales_orders rv
-                   WHERE rv.tenant_id = o.tenant_id AND rv.is_reversal = TRUE
-                     AND rv.order_status = 'confirmed'
-                     AND rv.original_doc_id = o.order_id
-                     AND rv.business_date <= :we
-              )
-              AND NOT l.is_free_gift
-              AND v.customer_role = 'terminal'
-              AND (CAST(:cat AS text) IS NULL OR p.base_category = CAST(:cat AS text))
-              AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
+            WITH orig_orders AS (
+                SELECT o.order_id, v.canonical_key
+                FROM std_sales_orders o
+                JOIN v_canonical_customers v
+                  ON v.tenant_id = o.tenant_id
+                 AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
+                WHERE o.tenant_id = :t
+                  AND o.business_date BETWEEN :ws AND :we
+                  AND o.order_status = 'confirmed'
+                  AND NOT o.is_reversal
+                  AND v.customer_role = 'terminal'
+            ),
+            rev_hdr AS (
+                SELECT rv.original_doc_id AS order_id,
+                       BOOL_OR(rl.line_id IS NULL) AS has_header_rev
+                FROM std_sales_orders rv
+                JOIN orig_orders oo ON oo.order_id = rv.original_doc_id
+                LEFT JOIN std_sales_order_lines rl ON rl.order_id = rv.order_id
+                WHERE rv.tenant_id = :t AND rv.is_reversal = TRUE
+                  AND rv.order_status = 'confirmed'
+                  AND rv.business_date <= :we
+                GROUP BY rv.original_doc_id
+            ),
+            rev_sku AS (
+                SELECT rv.original_doc_id AS order_id, rl.product_id,
+                       SUM(rl.base_qty) AS rev_qty
+                FROM std_sales_orders rv
+                JOIN orig_orders oo ON oo.order_id = rv.original_doc_id
+                JOIN std_sales_order_lines rl ON rl.order_id = rv.order_id
+                WHERE rv.tenant_id = :t AND rv.is_reversal = TRUE
+                  AND rv.order_status = 'confirmed'
+                  AND rv.business_date <= :we
+                  AND NOT rl.is_free_gift
+                GROUP BY rv.original_doc_id, rl.product_id
+            ),
+            per_order_sku AS (
+                SELECT oo.canonical_key, oo.order_id, p.sku,
+                       SUM(l.base_qty) - COALESCE(rs.rev_qty, 0) AS net_qty
+                FROM orig_orders oo
+                JOIN std_sales_order_lines l ON l.order_id = oo.order_id
+                JOIN std_products p ON p.product_id = l.product_id
+                LEFT JOIN rev_hdr rh ON rh.order_id = oo.order_id
+                LEFT JOIN rev_sku rs
+                  ON rs.order_id = oo.order_id AND rs.product_id = l.product_id
+                WHERE NOT l.is_free_gift
+                  AND NOT COALESCE(rh.has_header_rev, FALSE)
+                  AND (CAST(:cat AS text) IS NULL OR p.base_category = CAST(:cat AS text))
+                  AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
+                GROUP BY oo.canonical_key, oo.order_id, p.sku, rs.rev_qty
+            )
+            SELECT canonical_key, sku
+            FROM per_order_sku
+            GROUP BY canonical_key, sku
+            HAVING SUM(GREATEST(net_qty, 0)) > 0
             """
         ),
         {"t": tenant_id, "ws": win_start, "we": as_of, "cat": product_category, "sku": product_sku},
@@ -514,24 +570,52 @@ def reorder_cycle_alerts(
     rows = session.execute(
         text(
             """
-            WITH pair_dates AS (
-                SELECT COALESCE(o.delivery_store_id, o.billing_customer_id) AS cid,
-                       l.product_id,
-                       array_agg(DISTINCT o.business_date ORDER BY o.business_date) AS bdates
+            WITH rev_order AS (
+                SELECT rv.original_doc_id AS order_id,
+                       BOOL_OR(rl.line_id IS NULL) AS has_header_rev,
+                       COALESCE(
+                           SUM(CASE WHEN rl.line_id IS NOT NULL AND NOT rl.is_free_gift
+                                    THEN rl.base_qty ELSE 0 END),
+                           0
+                       ) AS rev_qty
+                FROM std_sales_orders rv
+                LEFT JOIN std_sales_order_lines rl ON rl.order_id = rv.order_id
+                WHERE rv.tenant_id = :t AND rv.is_reversal = TRUE
+                  AND rv.order_status = 'confirmed'
+                  AND rv.original_doc_id IS NOT NULL
+                  AND rv.business_date <= :d
+                GROUP BY rv.original_doc_id
+            ),
+            orig_qty AS (
+                SELECT o.order_id,
+                       SUM(CASE WHEN NOT l0.is_free_gift THEN l0.base_qty ELSE 0 END) AS orig_qty
                 FROM std_sales_orders o
-                JOIN std_sales_order_lines l
-                  ON l.order_id = o.order_id
+                JOIN std_sales_order_lines l0 ON l0.order_id = o.order_id
                 WHERE o.tenant_id = :t
                   AND o.business_date <= :d
                   AND o.order_status = 'confirmed'
                   AND NOT o.is_reversal
-                  AND NOT EXISTS (
-                      SELECT 1 FROM std_sales_orders rv
-                       WHERE rv.tenant_id = o.tenant_id AND rv.is_reversal = TRUE
-                         AND rv.order_status = 'confirmed'
-                         AND rv.original_doc_id = o.order_id
-                         AND rv.business_date <= :d
-                  )
+                GROUP BY o.order_id
+            ),
+            valid_orders AS (
+                SELECT oq.order_id
+                FROM orig_qty oq
+                LEFT JOIN rev_order ro ON ro.order_id = oq.order_id
+                WHERE oq.orig_qty > 0
+                  AND NOT COALESCE(ro.has_header_rev, FALSE)
+                  AND COALESCE(ro.rev_qty, 0) < oq.orig_qty
+            ),
+            pair_dates AS (
+                SELECT COALESCE(o.delivery_store_id, o.billing_customer_id) AS cid,
+                       l.product_id,
+                       array_agg(DISTINCT o.business_date ORDER BY o.business_date) AS bdates
+                FROM std_sales_orders o
+                JOIN valid_orders vo ON vo.order_id = o.order_id
+                JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                WHERE o.tenant_id = :t
+                  AND o.business_date <= :d
+                  AND o.order_status = 'confirmed'
+                  AND NOT o.is_reversal
                   AND NOT l.is_free_gift
                 GROUP BY 1, 2
             )
@@ -611,6 +695,11 @@ def reorder_cycle_alerts(
     )
 
 
+def _fmt_lot_qty(q: Decimal) -> str:
+    s = format(q.normalize(), "f")
+    return s.rstrip("0").rstrip(".") if "." in s else s
+
+
 def stock_health_alerts(
     session: Session,
     tenant_id: str,
@@ -627,21 +716,34 @@ def stock_health_alerts(
     near_exp_days = int(params.get("near_expiry_days", 30))
     win_start = as_of - timedelta(days=avg_win - 1)
 
+    has_lots_col = bool(
+        session.scalar(
+            text(
+                "SELECT has_column_privilege("
+                "  current_user, 'std_inventory_snapshots', 'expiry_lots', 'SELECT'"
+                ")"
+            )
+        )
+    )
+    lots_expr = "s.expiry_lots" if has_lots_col else "NULL::jsonb AS expiry_lots"
     snaps = (
         session.execute(
             text(
-                """
+                f"""
                 WITH latest AS (
                     SELECT DISTINCT ON (s.warehouse_id, s.product_id)
                            s.warehouse_id, s.product_id, s.snapshot_date,
-                           s.on_hand, s.available, s.expiry_date
+                           s.on_hand, s.available, s.expiry_date,
+                           {lots_expr}
                     FROM std_inventory_snapshots s
                     WHERE s.tenant_id = :t AND s.snapshot_date <= :d
-                    ORDER BY s.warehouse_id, s.product_id, s.snapshot_date DESC
+                    ORDER BY s.warehouse_id, s.product_id,
+                             s.snapshot_date DESC, s.snapshot_id DESC
                 )
                 SELECT w.name AS warehouse_name, p.sku, p.name AS product_name,
                        p.base_category,
-                       l.snapshot_date, l.on_hand, l.available, l.expiry_date
+                       l.snapshot_date, l.on_hand, l.available, l.expiry_date,
+                       l.expiry_lots
                 FROM latest l
                 JOIN std_warehouses w ON w.warehouse_id = l.warehouse_id
                 JOIN std_products p ON p.product_id = l.product_id
@@ -666,8 +768,19 @@ def stock_health_alerts(
             JOIN std_sales_order_lines l ON l.order_id = o.order_id
             JOIN std_products p ON p.product_id = l.product_id
             WHERE o.tenant_id = :t
+              AND o.order_status = 'confirmed'
               AND o.business_date BETWEEN :ws AND :we
               AND NOT l.is_free_gift
+              AND (o.is_reversal OR NOT EXISTS (
+                  SELECT 1 FROM std_sales_orders rv0
+                  WHERE rv0.tenant_id = o.tenant_id AND rv0.is_reversal = TRUE
+                    AND rv0.order_status = 'confirmed'
+                    AND rv0.original_doc_id = o.order_id
+                    AND rv0.business_date <= :we
+                    AND NOT EXISTS (
+                        SELECT 1 FROM std_sales_order_lines rl0 WHERE rl0.order_id = rv0.order_id
+                    )
+              ))
             GROUP BY p.sku
             """
         ),
@@ -691,16 +804,139 @@ def stock_health_alerts(
     for snap in snaps:
         sku = str(snap["sku"])
         raw_avail = snap["available"]
-        avail: Decimal | None = Decimal(str(raw_avail)) if raw_avail is not None else None
-        daily = daily_map.get(sku, Decimal(0))
-        dos: float | None = (
-            float(avail / daily) if (avail is not None and daily > 0) else None
+        source_avail: Decimal | None = (
+            Decimal(str(raw_avail)) if raw_avail is not None else None
         )
+        daily = daily_map.get(sku, Decimal(0))
         exp = snap["expiry_date"]
+        raw_lots = snap.get("expiry_lots")
+        lots_list = raw_lots if isinstance(raw_lots, list) else []
+        expired_lot_qty_d = Decimal(0)
+        sellable_lot_qty_d = Decimal(0)
+        near_lot_qty_d = Decimal(0)
+        earliest_sellable_exp: date | None = None
+        earliest_expired_exp: date | None = None
+        lot_missing_exp = 0
+        expired_lot_details: list[dict[str, Any]] = []
+        has_valid_lots = False
+        for lot in lots_list:
+            if not isinstance(lot, dict):
+                continue
+            raw_lq = lot.get("on_hand")
+            if raw_lq in (None, ""):
+                raw_lq = lot.get("available")
+            if raw_lq in (None, ""):
+                raw_lq = lot.get("qty")
+            if raw_lq in (None, ""):
+                continue
+            try:
+                lq = Decimal(str(raw_lq))
+            except Exception:
+                continue
+            if lq <= 0:
+                continue
+            has_valid_lots = True
+            raw_lexp = lot.get("expiry_date")
+            lexp: date | None = None
+            if raw_lexp not in (None, ""):
+                try:
+                    lexp = (
+                        raw_lexp
+                        if isinstance(raw_lexp, date)
+                        else date.fromisoformat(str(raw_lexp)[:10])
+                    )
+                except Exception:
+                    lexp = None
+            if lexp is None:
+                lot_missing_exp += 1
+                sellable_lot_qty_d += max(Decimal(0), lq)
+                continue
+            lrem = (lexp - as_of).days
+            if lrem < 0 and lq > 0:
+                expired_lot_qty_d += lq
+                if earliest_expired_exp is None or lexp < earliest_expired_exp:
+                    earliest_expired_exp = lexp
+                expired_lot_details.append(
+                    {
+                        "expiry_date": lexp.isoformat(),
+                        "expired_qty": str(lq),
+                        "days_expired": abs(lrem),
+                        "batch_no": str(lot.get("batch_no") or ""),
+                        "unit_cost": lot.get("unit_cost"),
+                        "unit_cost_cents": lot.get("unit_cost_cents"),
+                    }
+                )
+            else:
+                sellable_lot_qty_d += max(Decimal(0), lq)
+                if 0 <= lrem <= near_exp_days and lq > 0:
+                    near_lot_qty_d += lq
+                if earliest_sellable_exp is None or lexp < earliest_sellable_exp:
+                    earliest_sellable_exp = lexp
+
+        eff_avail: Decimal | None
+        if has_valid_lots and expired_lot_qty_d > 0:
+            if source_avail is None:
+                eff_avail = None
+            else:
+                eff_avail = max(
+                    Decimal(0),
+                    min(
+                        source_avail,
+                        max(sellable_lot_qty_d, source_avail - expired_lot_qty_d),
+                    ),
+                )
+        else:
+            eff_avail = source_avail
+        dos: float | None = (
+            float(eff_avail / daily) if (eff_avail is not None and daily > 0) else None
+        )
+
         is_expired = False
+        has_partial_expiry = False
         is_near_expiry = False
         days_to_expiry: int | None = None
-        if exp is None:
+        display_exp: date | None = exp
+        if has_valid_lots:
+            has_partial_expiry = expired_lot_qty_d > 0 and (
+                sellable_lot_qty_d > 0
+                or lot_missing_exp > 0
+                or (eff_avail is not None and eff_avail > Decimal(0))
+            )
+            if has_partial_expiry:
+                display_exp = earliest_sellable_exp
+                sellable_disp = eff_avail if eff_avail is not None else sellable_lot_qty_d
+                expiry_status = (
+                    f"部分批次已过期（{_fmt_lot_qty(expired_lot_qty_d)}过期/"
+                    f"{_fmt_lot_qty(sellable_disp)}可售）"
+                )
+                is_near_expiry = near_lot_qty_d > 0
+                if earliest_sellable_exp is not None:
+                    days_to_expiry = (earliest_sellable_exp - as_of).days
+                elif lot_missing_exp > 0:
+                    missing_expiry += 1
+            elif expired_lot_qty_d > 0:
+                is_expired = True
+                display_exp = earliest_expired_exp or exp
+                if display_exp is not None:
+                    rem = (display_exp - as_of).days
+                    days_to_expiry = rem
+                    expiry_status = f"已过期 {abs(rem)} 天（待核销）"
+                else:
+                    expiry_status = "已过期（待核销）"
+            else:
+                display_exp = earliest_sellable_exp or exp
+                if display_exp is None:
+                    missing_expiry += 1
+                    expiry_status = "待核（缺效期依据）"
+                else:
+                    rem = (display_exp - as_of).days
+                    days_to_expiry = rem
+                    if rem <= near_exp_days:
+                        is_near_expiry = True
+                        expiry_status = f"临期（剩余 {rem} 天）"
+                    else:
+                        expiry_status = f"正常（剩余 {rem} 天）"
+        elif exp is None:
             missing_expiry += 1
             expiry_status = "待核（缺效期依据）"
         else:
@@ -717,7 +953,7 @@ def stock_health_alerts(
 
         if is_expired:
             risk = "expired_dead_stock"
-        elif avail is None:
+        elif eff_avail is None:
             risk = "pending_available"
         elif dos is None:
             risk = "no_sales"
@@ -740,14 +976,19 @@ def stock_health_alerts(
                     str(snap["base_category"]) if snap["base_category"] is not None else None
                 ),
                 "on_hand": str(snap["on_hand"]) if snap["on_hand"] is not None else None,
-                "available": str(avail) if avail is not None else None,
+                "available": str(eff_avail) if eff_avail is not None else None,
+                "source_available": str(source_avail) if source_avail is not None else None,
                 "daily_avg_base_qty": f"{daily:.2f}",
                 "days_of_supply": round(dos, 1) if dos is not None else None,
                 "stock_status": risk,
                 "expiry_status": expiry_status,
-                "expiry_date": exp.isoformat() if exp is not None else None,
+                "expiry_date": display_exp.isoformat() if display_exp is not None else None,
                 "days_to_expiry": days_to_expiry,
                 "is_expired": is_expired,
+                "has_partial_expiry": has_partial_expiry,
+                "expired_lot_qty": str(expired_lot_qty_d) if expired_lot_qty_d > 0 else None,
+                "sellable_lot_qty": str(sellable_lot_qty_d) if has_valid_lots else None,
+                "expired_lots_detail": expired_lot_details,
             }
         )
 

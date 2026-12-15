@@ -78,7 +78,6 @@ from shangmao.api.cockpit_schemas import (
     AdvisorSuggestion,
 )
 from shangmao.api.output_verifier import verify_advisor_output
-from shangmao.config import config_directory
 from shangmao.diagnosis import (
     BusinessPosture,
     classify_query_and_select_skills,
@@ -109,7 +108,6 @@ from shangmao.semantic.gross_margin_waterfall import compute_gross_margin_waterf
 from shangmao.v2_runtime import (
     SALES_SAFE_TODO_DETAIL,
     V2RuntimeContext,
-    load_v2_runtime_context,
     sanitize_safety_floor_for_role,
     sanitize_sales_todo_text,
 )
@@ -232,10 +230,15 @@ _DOWN_WORDS: tuple[str, ...] = (
     "恶化",
 )
 _FALSE_ALL_CLEAR_RE = re.compile(
-    r"一切正常|无需处理|没有预警|无预警|零预警|暂无风险|放心忽略|"
-    r"(?:整体|全部|全都|所有|公司|生意|账本|经营|各项|完全|均).{0,4}"
-    r"(?:没有问题|无问题|没问题|无大碍|没大碍|可放心|不必担心|无需担心)|"
-    r"一切向好|全面健康|非常健康|全部正常|全面向好|全盘健康|无任何风险|零风险|完全健康|均正常|都很健康"
+    r"一切(?:正常|良好|向好|安好|顺利|平稳|无虞)|"
+    r"(?:无需|不必|不用)(?:处理|干预|担忧|担心|操心|理会)|"
+    r"(?:无|没有|未见|暂无|并无|零)(?:任何|明显|异常|重大)?(?:风险|预警|告警|异常|隐患|大碍)|"
+    r"(?:无|没有|未见|暂无|并无)(?:任何|明显|重大)问题|"
+    r"(?:风险|预警|告警|隐患|异常)(?:已|均已|全部)(?:解除|消除|清零|排除|消失)|"
+    r"放心忽略|"
+    r"(?:整体|全部|全都|所有|公司|生意|账本|经营|状况|总体|目前|当前|基本|运行|各项|完全|全盘|均|都很).{0,4}"
+    r"(?:正常|良好|健康|向好|没有问题|无问题|没问题|无大碍|没大碍|可放心|不必担心|无需担心)|"
+    r"全面(?:健康|向好|正常|良好)|非常(?:健康|良好)|完全(?:健康|正常)"
 )
 _QUOTED_ENTITY_RE = re.compile(r"(?:「[^」]+」|【[^】]+】|《[^》]+》)")
 _DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -245,7 +248,11 @@ _CN_MD_RE = re.compile(r"(?<!\d)\d{1,2}月\d{1,2}日")
 _HTML_TAG_RE = re.compile(r"<[a-zA-Z/!][^>]*>")
 _VAGUE_CN_APPROX_RE = re.compile(
     r"一半以上|半数以上|十几[家个单品箱瓶]|几十[家个单品箱瓶]|"
-    r"上百[家个单品箱瓶]|数[千万百][家元万]|成倍"
+    r"上百[家个单品箱瓶]|数[千万百][家元万]|成倍|"
+    r"千分之[零一二两三四五六七八九十百千万点\d.]+|"
+    r"万分之[零一二两三四五六七八九十百千万点\d.]+|"
+    r"翻(?:了)?(?:[一二两兩三四五六七八九十百\d]+)?(?:番|倍)|"
+    r"(?:[一二两兩三四五六七八九十百\d.]+)\s*倍"
 )
 _CENTS_RAW_RE = re.compile(r"(?<!\d)(-?\d[\d,]*(?:\.\d+)?)\s*cents\b", re.IGNORECASE)
 _EXPLICIT_REP_PREFIX_RE = re.compile(
@@ -317,6 +324,8 @@ _NUM_TOKEN_RE = re.compile(
     r"(?P<sign>[+-])?\s*(?:¥|￥)?\s*(?P<num>\d+(?:,\d{3})*(?:\.\d+)?)"
     r"\s*(?P<unit>亿元|万元|亿|万|%|元)?"
 )
+_POLISH_MONEY_TOL = Decimal("0.01")
+_POLISH_PCT_TOL = Decimal("0.05")
 _ENTITY_PLACEHOLDER_RE = re.compile(r"⟦(?:C|P|S|D|W|U|DOC|TEL|ID|ACCT|MAIL|E)\d+⟧")
 
 # ── 限流与并发守卫（防 Starlette 线程池耗尽与外部模型刷费）────────────────────
@@ -1104,28 +1113,160 @@ def match_advisor_products(
         text("""
             SELECT sku, name, base_category FROM std_products
             WHERE tenant_id=:tenant AND (
-                (length(base_category) >= 2 AND position(base_category IN :msg) > 0)
-                OR (length(sku) >= 2 AND position(sku IN :msg) > 0)
-                OR (length(name) >= 2 AND position(name IN :msg) > 0)
+                (length(base_category) >= 2 AND position(lower(base_category) IN lower(:msg)) > 0)
+                OR (length(sku) >= 2 AND position(lower(sku) IN lower(:msg)) > 0)
+                OR (length(name) >= 2 AND position(lower(name) IN lower(:msg)) > 0)
+                OR (
+                    length(
+                        split_part(
+                            regexp_replace(trim(coalesce(name, '')), '[[:space:]　]+', ' ', 'g'),
+                            ' ',
+                            1
+                        )
+                    ) >= 2
+                    AND position(
+                        lower(
+                            split_part(
+                                regexp_replace(
+                                    trim(coalesce(name, '')), '[[:space:]　]+', ' ', 'g'
+                                ),
+                                ' ',
+                                1
+                            )
+                        ) IN lower(:msg)
+                    ) > 0
+                )
             )
         """),
         {"tenant": tenant_id, "msg": product_text},
-    )
+    ).all()
     matches: dict[str, int] = {}
     categories: set[str] = set()
+    product_text_lower = product_text.lower()
     for sku, name, category in rows:
-        for label in (sku, name):
+        name_str = str(name or "").strip()
+        base_nm = (
+            name_str.split()[0]
+            if name_str and (" " in name_str or "\u3000" in name_str)
+            else ""
+        )
+        candidates = [(str(sku), True), (name_str, False)]
+        if len(base_nm) >= 2 and base_nm != category:
+            candidates.append((base_nm, False))
+        for label, is_sku_tok in candidates:
             if not label or len(label) < 2:
                 continue
-            if label in (numbers if label.isdecimal() else product_text):
+            if label.isdecimal():
+                hit = label in numbers
+            elif is_sku_tok and label.isascii():
+                hit = (
+                    re.search(
+                        rf"(?<![A-Za-z0-9]){re.escape(label)}(?![A-Za-z0-9])",
+                        product_text,
+                        re.IGNORECASE,
+                    )
+                    is not None
+                )
+            else:
+                hit = label.lower() in product_text_lower
+            if hit:
                 matches[sku] = max(matches.get(sku, 0), len(label))
-        if (
-            category and len(category) >= 2
-            and category in (numbers if category.isdecimal() else product_text)
-        ):
-            categories.add(category)
+        if category and len(category) >= 2:
+            cat_hit = (
+                category in numbers
+                if category.isdecimal()
+                else category.lower() in product_text_lower
+            )
+            if cat_hit:
+                categories.add(category)
     # 门店诊断沿用最长匹配规则；全盘问数在多个候选时先向用户澄清。
     return sorted(matches, key=lambda sku: (-matches[sku], sku)), categories
+
+
+def match_advisor_stores(
+    session: Session, tenant_id: str, message: str
+) -> list[tuple[str, str]]:
+    """在当前 RLS 可见客户/门店中按名称或外码匹配，纯数字外码须整段命中，去重子串后返回。"""
+    clean_text = ADVISOR_DATE_RE.sub(" ", message)
+    numbers = set(re.findall(r"(?<![A-Za-z0-9])\d+(?![A-Za-z0-9])", clean_text))
+    rows = session.execute(
+        text(
+            """
+            SELECT DISTINCT v.canonical_key, v.name, v.external_code,
+                   GREATEST(
+                       CASE WHEN LENGTH(TRIM(COALESCE(v.name, ''))) >= 2
+                             AND POSITION(TRIM(v.name) IN :msg) > 0
+                            THEN LENGTH(TRIM(v.name)) ELSE 0 END,
+                       CASE WHEN LENGTH(REPLACE(TRIM(COALESCE(v.name, '')), '·', '')) >= 2
+                             AND POSITION(REPLACE(TRIM(COALESCE(v.name, '')), '·', '') IN :msg) > 0
+                            THEN LENGTH(REPLACE(TRIM(COALESCE(v.name, '')), '·', '')) ELSE 0 END,
+                       CASE WHEN POSITION('·' IN TRIM(COALESCE(v.name, ''))) > 0
+                             AND LENGTH(TRIM(SPLIT_PART(TRIM(v.name), '·', 2))) >= 2
+                             AND POSITION(TRIM(SPLIT_PART(TRIM(v.name), '·', 2)) IN :msg) > 0
+                            THEN LENGTH(TRIM(SPLIT_PART(TRIM(v.name), '·', 2))) ELSE 0 END,
+                       CASE WHEN LENGTH(TRIM(COALESCE(v.external_code, ''))) >= 2
+                             AND POSITION(LOWER(TRIM(v.external_code)) IN LOWER(:msg)) > 0
+                            THEN LENGTH(TRIM(v.external_code)) ELSE 0 END
+                   ) AS mlen
+            FROM v_canonical_customers v
+            WHERE v.tenant_id = :t
+              AND (
+                  (LENGTH(TRIM(COALESCE(v.name, ''))) >= 2
+                   AND POSITION(TRIM(v.name) IN :msg) > 0)
+                  OR (LENGTH(REPLACE(TRIM(COALESCE(v.name, '')), '·', '')) >= 2
+                      AND POSITION(REPLACE(TRIM(COALESCE(v.name, '')), '·', '') IN :msg) > 0)
+                  OR (POSITION('·' IN TRIM(COALESCE(v.name, ''))) > 0
+                      AND LENGTH(TRIM(SPLIT_PART(TRIM(v.name), '·', 2))) >= 2
+                      AND POSITION(TRIM(SPLIT_PART(TRIM(v.name), '·', 2)) IN :msg) > 0)
+                  OR (LENGTH(TRIM(COALESCE(v.external_code, ''))) >= 2
+                      AND POSITION(LOWER(TRIM(v.external_code)) IN LOWER(:msg)) > 0)
+              )
+            ORDER BY mlen DESC, v.name ASC
+            """
+        ),
+        {"t": tenant_id, "msg": clean_text},
+    ).all()
+    picked: list[tuple[str, str]] = []
+    seen_names: list[str] = []
+    for ck, nm, ext_code, _mlen in rows:
+        ck_s = str(ck or "").strip()
+        nm_s = str(nm or "").strip()
+        ext_s = str(ext_code or "").strip()
+        if not ck_s or not nm_s:
+            continue
+        name_hits = [
+            cand
+            for cand in (
+                nm_s,
+                nm_s.replace("·", ""),
+                nm_s.split("·", 1)[1].strip() if "·" in nm_s else "",
+            )
+            if len(cand) >= 2 and cand in (numbers if cand.isdecimal() else clean_text)
+        ]
+        if len(ext_s) < 2:
+            ext_hit = False
+        elif ext_s.isdecimal():
+            ext_hit = ext_s in numbers
+        elif ext_s.isascii():
+            ext_hit = (
+                re.search(
+                    rf"(?<![A-Za-z0-9]){re.escape(ext_s)}(?![A-Za-z0-9])",
+                    clean_text,
+                    re.IGNORECASE,
+                )
+                is not None
+            )
+        else:
+            ext_hit = ext_s.lower() in clean_text.lower()
+        if not name_hits and not ext_hit:
+            continue
+        if any(nm_s != prev and nm_s in prev for prev in seen_names):
+            continue
+        if any(k == ck_s for k, _ in picked):
+            continue
+        picked.append((ck_s, nm_s))
+        seen_names.append(nm_s)
+    return picked
 
 
 def _resolve_advisor_diag_target(
@@ -1138,16 +1279,31 @@ def _resolve_advisor_diag_target(
 ) -> tuple[str | None, str | None, bool, str | None]:
     """在当前 RLS 会话内从提问中 SQL 下推全量匹配可见门店与 SKU；未点名时按提问场景抽样本店。"""
     eff_as_of = as_of_date or date.today()
-    exact_row = (
+    clean_text = ADVISOR_DATE_RE.sub(" ", message)
+    numbers = set(re.findall(r"(?<![A-Za-z0-9])\d+(?![A-Za-z0-9])", clean_text))
+    candidate_rows = (
         session.execute(
             text(
                 """
                 SELECT v.canonical_key,
                        v.name,
+                       v.external_code,
                        GREATEST(
                            CASE WHEN LENGTH(TRIM(COALESCE(v.name, ''))) >= 2
                                  AND POSITION(TRIM(v.name) IN :msg) > 0
                                 THEN LENGTH(TRIM(v.name)) ELSE 0 END,
+                           CASE WHEN LENGTH(REPLACE(TRIM(COALESCE(v.name, '')), '·', '')) >= 2
+                                 AND POSITION(
+                                     REPLACE(TRIM(COALESCE(v.name, '')), '·', '') IN :msg
+                                 ) > 0
+                                THEN LENGTH(REPLACE(TRIM(COALESCE(v.name, '')), '·', ''))
+                                ELSE 0 END,
+                           CASE WHEN POSITION('·' IN TRIM(COALESCE(v.name, ''))) > 0
+                                 AND LENGTH(TRIM(SPLIT_PART(TRIM(v.name), '·', 2))) >= 2
+                                 AND POSITION(
+                                     TRIM(SPLIT_PART(TRIM(v.name), '·', 2)) IN :msg
+                                 ) > 0
+                                THEN LENGTH(TRIM(SPLIT_PART(TRIM(v.name), '·', 2))) ELSE 0 END,
                            CASE WHEN LENGTH(TRIM(COALESCE(v.external_code, ''))) >= 2
                                  AND POSITION(TRIM(v.external_code) IN :msg) > 0
                                 THEN LENGTH(TRIM(v.external_code)) ELSE 0 END,
@@ -1172,20 +1328,47 @@ def _resolve_advisor_diag_target(
                       v.canonical_key = CAST(:previous AS text)
                       OR (LENGTH(TRIM(COALESCE(v.name, ''))) >= 2
                        AND POSITION(TRIM(v.name) IN :msg) > 0)
+                      OR (LENGTH(REPLACE(TRIM(COALESCE(v.name, '')), '·', '')) >= 2
+                       AND POSITION(REPLACE(TRIM(COALESCE(v.name, '')), '·', '') IN :msg) > 0)
+                      OR (POSITION('·' IN TRIM(COALESCE(v.name, ''))) > 0
+                       AND LENGTH(TRIM(SPLIT_PART(TRIM(v.name), '·', 2))) >= 2
+                       AND POSITION(TRIM(SPLIT_PART(TRIM(v.name), '·', 2)) IN :msg) > 0)
                       OR (LENGTH(TRIM(COALESCE(v.external_code, ''))) >= 2
                           AND POSITION(TRIM(v.external_code) IN :msg) > 0)
                       OR (LENGTH(TRIM(COALESCE(v.canonical_key, ''))) >= 2
                           AND POSITION(TRIM(v.canonical_key) IN :msg) > 0)
                   )
                 ORDER BY match_len DESC, v.customer_id ASC
-                LIMIT 1
+                LIMIT 200
                 """
             ),
-            {"t": tenant_id, "aod": eff_as_of, "msg": message, "previous": previous_store},
+            {"t": tenant_id, "aod": eff_as_of, "msg": clean_text, "previous": previous_store},
         )
         .mappings()
-        .first()
+        .all()
     )
+    exact_row = None
+    for cand_r in candidate_rows:
+        ck_c = str(cand_r["canonical_key"] or "").strip()
+        nm_c = str(cand_r["name"] or "").strip()
+        ext_c = str(cand_r["external_code"] or "").strip()
+        if previous_store and ck_c == previous_store:
+            exact_row = cand_r
+            break
+        hit_labels = [
+            s
+            for s in (
+                nm_c,
+                nm_c.replace("·", ""),
+                nm_c.split("·", 1)[1].strip() if "·" in nm_c else "",
+                ext_c,
+                ck_c,
+            )
+            if len(s) >= 2 and s in (numbers if s.isdecimal() else clean_text)
+        ]
+        if hit_labels:
+            exact_row = cand_r
+            break
     matched_ck: str | None = None
     matched_nm: str | None = None
     explicit = False
@@ -1334,54 +1517,30 @@ def _default_mcp_or_demo_action(viewer: ViewerContext) -> AdvisorAction:
 def _load_runtime_strict(
     config_dir: Path | None, tenant_id: str
 ) -> tuple[V2RuntimeContext | None, bool, str]:
-    """统一按全仓锁目录顺序加载租户 V2 参数锁；锁异常/篡改/越界一律 Fail-Closed 禁止出网。
+    """统一复用中央零外传门禁加载租户 V2 参数锁；目录缺锁/损坏/篡改/越界一律 Fail-Closed。
 
     返回：(runtime, pure_on_premise_blocked, notice)
     """
-    try:
-        root = config_directory(config_dir).resolve()
-    except OSError:
-        return (
-            None,
-            True,
-            "配置根目录不可访问，已按零外传 Fail-Closed 策略禁用外部大模型。",
-        )
-
-    candidates: list[Path] = []
-    if _TENANT_DIR_RE.fullmatch(tenant_id):
-        candidates.append(root / tenant_id)
-        candidates.append(root / "tenants" / tenant_id)
-        candidates.append(root / "customers" / tenant_id)
-    candidates.append(root)
-
-    lock_dir: Path | None = None
-    for cand in candidates:
-        lock_file = cand / _LOCK_FILENAME
-        if lock_file.exists() or lock_file.is_symlink():
-            lock_dir = cand
-            break
-    if lock_dir is None:
-        return None, False, ""
+    from shangmao.security.egress import check_zero_egress_status
+    from shangmao.v2_runtime import resolve_tenant_v2_runtime
 
     try:
-        rt = load_v2_runtime_context(
-            lock_dir,
-            allowed_root=root,
-            expected_tenant_id=tenant_id,
-        )
-    except (ValueError, TypeError, OSError):
+        rt, _ = resolve_tenant_v2_runtime(config_dir, tenant_id)
+    except Exception:
         return (
             None,
             True,
             "租户 V2 参数锁校验失败，已按零外传 Fail-Closed 策略禁用外部大模型并切至本地模式。",
         )
-
     if rt is not None and rt.is_pure_on_premise:
         return (
             rt,
             True,
             "当前租户策略锁定为纯本地零出网模式，已禁用外部大模型调用。",
         )
+    status = check_zero_egress_status(tenant_id, config_dir)
+    if status.tenant_v2_locked:
+        return rt, True, status.reason
     return rt, False, ""
 
 
@@ -1544,8 +1703,15 @@ def _prepare_outbound_polish_payload(
     return True, safe_q, safe_draft, filtered_facts, pseudonymizer, ""
 
 
+_ORD_STRIP_RE = re.compile(
+    r"(?:(?<=^)|(?<=[\s。；？！\n：:，,]))"
+    r"(?:[(（]\s*[1-9]\d?\s*[)）]|[1-9]\d?\s*[、）)](?!\d)|[1-9]\d?[.．](?=\s|$))"
+    r"|第\s*[1-9]\d?"
+)
+
+
 def _extract_canonical_numbers_with_tol(text: str) -> list[tuple[Decimal, Decimal]]:
-    """提取文本中除日期/年份外的全部数值及其单位容差（万元/亿元允许合理舍入尾差）。"""
+    """提取文本中除日期/年份/列表序号外的全部数值及其单位容差（万元/亿元允许合理舍入尾差）。"""
     norm = _strip_invisible_cf(str(text or "")).translate(_FW_NUM_TRANS)
     norm = re.sub(
         r"(?<!\.\d)(?<!\.\d\d)(?<!\.\d\d\d)(?<!\.\d\d\d\d)(?<=\d)，(?=\d{3}(?!\d))",
@@ -1556,6 +1722,7 @@ def _extract_canonical_numbers_with_tol(text: str) -> list[tuple[Decimal, Decima
     stripped = _YM_STRIP_RE.sub(" ", stripped)
     stripped = _CN_YEAR_RE.sub(" ", stripped)
     stripped = _CN_MD_RE.sub(" ", stripped)
+    stripped = _ORD_STRIP_RE.sub(" ", stripped)
     out: list[tuple[Decimal, Decimal]] = []
     for m in _NUM_TOKEN_RE.finditer(stripped):
         raw_num = m.group("num").replace(",", "")
@@ -1667,8 +1834,58 @@ def _verify_advisor_polish(candidate: str, polish_ctx: AdvisorPolishContext) -> 
     base_has_zero = any(n == Decimal(0) for n in base_nums)
     if not base_has_zero and any(n == Decimal(0) for n in cand_nums):
         return False
+    base_has_down = any(w in base for w in _DOWN_WORDS)
+    cand_has_down = any(w in clean_cand for w in _DOWN_WORDS)
+
+    def _num_matches(val_a: Decimal, val_b: Decimal, tol: Decimal) -> bool:
+        if abs(val_a - val_b) <= tol:
+            return True
+        # 支持 "-5%" <-> "下降 5%" 双向合法润色（第 8 节另行强绑定涨跌方向词防反转）
+        if (val_a < 0 and val_b > 0 and cand_has_down) or (
+            val_b < 0 and val_a > 0 and base_has_down
+        ):
+            return abs(abs(val_a) - abs(val_b)) <= tol
+        return False
+
     for bn in base_nums:
-        if not any(abs(cn - bn) <= c_tol for cn, c_tol in cand_nums_tol):
+        if not any(_num_matches(bn, cn, c_tol) for cn, c_tol in cand_nums_tol):
+            return False
+    # 6.5 严格拒绝候选文本新增未在确定性草稿/证据中出现过的数字（防夹带编造数字）
+    base_nums_tol = _extract_canonical_numbers_with_tol(base)
+    evidence_nums_tol: list[tuple[Decimal, Decimal]] = []
+
+    def _collect_evidence_nums(obj: Any, key: str = "") -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                _collect_evidence_nums(v, str(k))
+        elif isinstance(obj, (list, tuple)):
+            for item in obj:
+                _collect_evidence_nums(item, key)
+        elif isinstance(obj, bool) or obj is None:
+            return
+        elif isinstance(obj, (int, float, Decimal)):
+            try:
+                v = Decimal(str(obj))
+            except InvalidOperation:
+                return
+            kl = key.lower()
+            if kl.endswith("cents") or kl == "cents":
+                evidence_nums_tol.append((v / Decimal(100), _POLISH_MONEY_TOL))
+            elif "rate" in kl or "ratio" in kl or "pct" in kl:
+                evidence_nums_tol.append((v, _POLISH_PCT_TOL))
+                if abs(v) <= 1:
+                    evidence_nums_tol.append((v * Decimal(100), _POLISH_PCT_TOL))
+            else:
+                evidence_nums_tol.append((v, Decimal(0)))
+        elif isinstance(obj, str):
+            evidence_nums_tol.extend(_extract_canonical_numbers_with_tol(obj))
+
+    _collect_evidence_nums(polish_ctx.safe_tool_rows)
+    allowed_nums_tol = [*base_nums_tol, *evidence_nums_tol]
+    for cn, c_tol in cand_nums_tol:
+        if not any(
+            _num_matches(an, cn, max(c_tol, a_tol)) for an, a_tol in allowed_nums_tol
+        ):
             return False
 
     # 7. 有活跃预警时禁止输出“一切正常/无需处理”
@@ -1783,6 +2000,7 @@ def build_advisor_draft(
     authenticated_role: str | None = None,
     previous_store: str | None = None,
     period_resolved: bool = False,
+    credit_limit_cents: int | None = None,
 ) -> tuple[AdvisorChatResponse, AdvisorPolishContext]:
     """第一段（只读 RLS 事务内）：确定性 SQL 取数、岗位校验并准备脱敏后的润色载荷。"""
     if (
@@ -1815,7 +2033,7 @@ def build_advisor_draft(
     polish_base_reply = ""
     local_reply_suffix = ""
     diag_snapshot_candidate: tuple[Any, date] | None = None
-    store_ck: str | None = None
+    store_ck: str | None = None if intent in {"alerts", "expenses"} else filters.store_key
     matched_sku = filters.sku
     obs_margin_pct: Decimal | None = None
     obs_return_rate_pct: Decimal | None = None
@@ -1842,6 +2060,24 @@ def build_advisor_draft(
             f"所选区间（{period_span}）的销售与退货数据尚未同步，请同步后再查。"
         )
         disclosure = "当前没有可核算的销售与退货记录。"
+    elif (
+        intent in {"alerts", "expenses"}
+        and filters.store_key
+        and (intent == "alerts" or can_fin)
+    ):
+        intent_allows_polish = False
+        if intent == "alerts":
+            polish_base_reply = (
+                "当前经营预警口径暂不支持按单个门店单独筛选，"
+                "请清除门店范围后查全盘预警，或直接问该门店的销售额或断单原因。"
+            )
+            disclosure = "当前经营预警暂不支持单店口径筛选，未输出全公司汇总指标。"
+        else:
+            polish_base_reply = (
+                "当前费用/应收与经营预警口径暂不支持按单个门店单独筛选，"
+                "请清除门店范围后查全盘汇总，或直接问该门店的销售额、毛利或断单原因。"
+            )
+            disclosure = "当前费用/应收暂不支持单店口径筛选，未输出全公司汇总指标。"
     # ── 1. 帮助与接入指南 ───────────────────────────────────────────────────────
     elif intent == "help":
         scope_desc = (
@@ -1903,7 +2139,11 @@ def build_advisor_draft(
             )
             wf_payload: dict[str, Any] = {}
             if _is_single_month_span(filters, cur_m) and not (
-                filters.sku or filters.category or filters.dim_node or filters.warehouse
+                filters.sku
+                or filters.category
+                or filters.dim_node
+                or filters.warehouse
+                or filters.store_key
             ):
                 wf = compute_gross_margin_waterfall_db(
                     session,
@@ -3750,6 +3990,7 @@ def build_advisor_draft(
                     role=diag_role,
                     case_id=f"ADVISOR-{actor_tag}-{store_ck[-16:]}",
                     canonical_sku=matched_sku,
+                    credit_limit_cents=credit_limit_cents if can_fin else None,
                     business_posture=posture,
                 )
             except LookupError as exc:
@@ -4032,12 +4273,13 @@ def build_advisor_draft(
                 "如需看全公司业绩请切回「老板全局」，或点击下方「团队人效」查看各业务员数据。"
             )
         else:
+            dist_txt = "" if filters.store_key else f" · 近30天铺货率 {_fmt_pct(dist_pct_val)}"
             polish_base_reply = (
                 f"{period_span}："
                 f"净销售 {_fmt_yuan(ok.get('net_sales_cents'))}{ret_bit}，"
                 f"{_fmt_int(ok.get('valid_order_count'))} 单 · "
-                f"{_fmt_int(ok.get('active_store_count'))} 家店 · "
-                f"铺货率 {_fmt_pct(dist_pct_val)}"
+                f"{_fmt_int(ok.get('active_store_count'))} 家店"
+                f"{dist_txt}"
                 f"（{_fmt_int(ok.get('active_sku_count'))} 品动销）。"
             )
             if act_cnt > 0:
@@ -4154,6 +4396,7 @@ def build_advisor_draft(
         active_ar_alert_count=obs_ar_alert_cnt,
         store_id=store_ck,
         sku_id=matched_sku,
+        category=filters.category,
         restricted_scope=(
             no_sales_data
             or (scoped and intent != "growth_meta_diagnosis")
@@ -4173,15 +4416,39 @@ def build_advisor_draft(
     )
     if intent == "top_products_customers" and (filters.sku or filters.category):
         local_reply_suffix += f" 查询范围：{filters.sku or filters.category}。"
-    if intent in {"overview", "attribution"}:
+    scope_prefix = ""
+    if intent in {
+        "overview",
+        "attribution",
+        "margin_waterfall",
+        "top_products_customers",
+        "expenses",
+        "fulfillment",
+        "alerts",
+    }:
+        scope_tags: list[str] = []
+        if filters.store_key and store_ck == filters.store_key:
+            store_nm_row = session.scalar(
+                text(
+                    "SELECT name FROM v_canonical_customers"
+                    " WHERE tenant_id = :t AND canonical_key = :ck LIMIT 1"
+                ),
+                {"t": viewer.tenant_id, "ck": filters.store_key},
+            )
+            if store_nm_row:
+                scope_tags.append(f"【门店：{store_nm_row}】")
         if filters.sku:
-            cross_prefix += f"【商品：{filters.sku}】"
+            scope_tags.append(f"【商品：{filters.sku}】")
         elif filters.category:
-            cross_prefix += f"【品类：{filters.category}】"
+            scope_tags.append(f"【品类：{filters.category}】")
+        if scope_tags and intent in {"overview", "attribution", "margin_waterfall"}:
+            scope_prefix = "".join(scope_tags)
     if cross_prefix:
         intent_allows_polish = False
 
-    full_deterministic_reply = f"{cross_prefix}{polish_base_reply}{local_reply_suffix}"
+    full_deterministic_reply = (
+        f"{cross_prefix}{scope_prefix}{polish_base_reply}{local_reply_suffix}"
+    )
     response = AdvisorChatResponse(
         intent=intent,
         intent_label=_INTENT_LABELS.get(intent, "经营智能诊断"),
@@ -4213,6 +4480,10 @@ def build_advisor_draft(
             category=filters.category,
         ),
     )
+    # 完整未截断权威禁令集随响应携带（不改变对外展示字段），供云端/BYOK 出口门复核
+    object.__setattr__(
+        response, "_authoritative_company_rules", hydrated.authoritative_company_rules
+    )
     # 最终响应文本二次岗位防漏扫雷 + Wave 3.5 统一输出侧本体校验门（任何侧漏回 403）
     _assert_response_text_clean(response, role)
     verify_advisor_output(
@@ -4220,6 +4491,7 @@ def build_advisor_draft(
         viewer_role=authenticated_role or viewer.role,
         effective_role=role,
         skip_text_scan=(engine_mode == "permission_denied" or intent == "help"),
+        authoritative_company_rules=hydrated.authoritative_company_rules,
     )
 
     # 仅在非 Demo、非只读 API Token、非业务员、非零出网且允许润色时准备脱敏外发载荷

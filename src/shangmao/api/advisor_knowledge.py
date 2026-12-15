@@ -103,6 +103,15 @@ class HydratedRoleKnowledge:
     ontology: RoleOntology
     items: tuple[AdvisorKnowledgeItem, ...]
     conflict_count: int
+    authoritative_company_rules: tuple[AdvisorKnowledgeItem, ...] = ()
+
+    @property
+    def all_company_rules(self) -> tuple[AdvisorKnowledgeItem, ...]:
+        return self.authoritative_company_rules
+
+    @property
+    def company_rule_bans(self) -> tuple[AdvisorKnowledgeItem, ...]:
+        return self.authoritative_company_rules
 
 
 def _insight_cards_dir() -> Path:
@@ -399,6 +408,9 @@ def hydrate_advisor_knowledge(
     active_ar_alert_count: int | None = None,
     store_id: str | None = None,
     sku_id: str | None = None,
+    category: str | None = None,
+    scope_type: str | None = None,
+    scope_value: str | None = None,
     restricted_scope: bool = False,
     include_industry_framing: bool = False,
 ) -> HydratedRoleKnowledge:
@@ -413,11 +425,23 @@ def hydrate_advisor_knowledge(
     role_id = normalize_role_id(role)
     ont = get_role_ontology(role_id)
 
-    # 筛选后的商品、片区账不能套用公司整体阈值或跨店处置记忆。
-    if restricted_scope or engine_mode == "permission_denied" or intent == "help":
+    if engine_mode == "permission_denied" or intent == "help":
+        return HydratedRoleKnowledge(ontology=ont, items=(), conflict_count=0)
+
+    has_query_scope = bool(
+        str(category or "").strip()
+        or str(store_id or "").strip()
+        or str(sku_id or "").strip()
+        or scope_type
+        or scope_value
+    )
+    # 无任何查询范围的受限调用（如无销售数据/帮助桥接）保持空结果；
+    # 明确筛选品类/门店/SKU 时仍精准加载对应范围的规则，绝不把公司整体阈值套局部切片。
+    if restricted_scope and not has_query_scope:
         return HydratedRoleKnowledge(ontology=ont, items=(), conflict_count=0)
 
     items: list[AdvisorKnowledgeItem] = []
+    authoritative_items: list[AdvisorKnowledgeItem] = []
     conflict_count = 0
 
     # 1) 公司级价值判断知识库 + 确定性 Decimal 冲突检核
@@ -430,6 +454,11 @@ def hydrate_advisor_knowledge(
         include_inactive=False,
         as_of_date=as_of_date,
         limit=100,
+        scope_type=scope_type,
+        scope_value=scope_value,
+        category=category,
+        store_id=store_id,
+        sku_id=sku_id,
     )
     checks = rules if role_id in {"boss", "finance"} else [
         rule for rule in rules
@@ -473,8 +502,6 @@ def hydrate_advisor_knowledge(
     for rule in ordered_rules:
         finding = findings_by_code.get(rule.rule_code)
         is_conflict = finding is not None and finding.status == "conflict"
-        if added_rules >= 2 and not is_conflict:
-            continue
         if finding is not None:
             summary = f"{finding.summary} 规矩原文：{rule.rule_statement}"
         else:
@@ -483,24 +510,77 @@ def hydrate_advisor_knowledge(
             summary = f"{summary}（例外：{rule.counter_example}）"
         if not (_text_safe_for_role(rule.title, role_id) and _text_safe_for_role(summary, role_id)):
             continue
-        if is_conflict:
-            conflict_count += 1
         dom_lbl = DOMAIN_LABELS.get(rule.domain, rule.domain)
         auth_lbl = AUTHORITY_LABELS.get(rule.authority_level, "公司规矩")
-        items.append(
-            AdvisorKnowledgeItem(
-                kind="company_rule",
-                title=f"{rule.title}（{dom_lbl}）",
-                summary=summary[:300],
-                authority_label=f"{auth_lbl} · v{rule.rule_version}",
-                source_ref=f"judgment_rule:{rule.rule_code}",
-                conflict_flag=is_conflict,
-            )
+        rule_item = AdvisorKnowledgeItem(
+            kind="company_rule",
+            title=f"{rule.title}（{dom_lbl}）",
+            summary=summary[:300],
+            authority_label=f"{auth_lbl} · v{rule.rule_version}",
+            source_ref=f"judgment_rule:{rule.rule_code}",
+            conflict_flag=is_conflict,
         )
+        # 完整未截断权威禁令集：保留全文（不截断 300 字）供 output_verifier 拦截云端/自配建议
+        authoritative_items.append(
+            rule_item.model_copy(update={"summary": summary})
+        )
+        if is_conflict:
+            conflict_count += 1
+        if added_rules >= 2 and not is_conflict:
+            continue
+        items.append(rule_item)
         added_rules += 1
 
+    # 局部范围查询（按品类/门店/SKU 切片）时：
+    # - 数值阈值冲突检核与展示 items 仍严格只用本范围规则，绝不将公司整体数值阈值误套单店/单品；
+    # - 但公司级权威红线禁令（safety_floor / company_rule）仍须并入 authoritative_company_rules，
+    #   防止云端/BYOK 在门店/品类局部问句下给出违反全公司红线（如禁止延长赊销账期）的建议。
+    if has_query_scope:
+        seen_auth_refs = {it.source_ref for it in authoritative_items}
+        company_redlines = list_judgment_rules(
+            session,
+            tenant_id,
+            role_id,
+            domains=ont.judgment_domains,
+            intent=intent,
+            include_inactive=False,
+            as_of_date=as_of_date,
+            limit=100,
+            scope_type="company",
+            scope_value="*",
+        )
+        for comp_rule in company_redlines:
+            if comp_rule.authority_level not in {"safety_floor", "company_rule"}:
+                continue
+            ref = f"judgment_rule:{comp_rule.rule_code}"
+            if ref in seen_auth_refs:
+                continue
+            comp_summary = comp_rule.rule_statement
+            if comp_rule.counter_example:
+                comp_summary = f"{comp_summary}（例外：{comp_rule.counter_example}）"
+            if not (
+                _text_safe_for_role(comp_rule.title, role_id)
+                and _text_safe_for_role(comp_summary, role_id)
+            ):
+                continue
+            dom_lbl = DOMAIN_LABELS.get(comp_rule.domain, comp_rule.domain)
+            auth_lbl = AUTHORITY_LABELS.get(comp_rule.authority_level, "公司规矩")
+            authoritative_items.append(
+                AdvisorKnowledgeItem(
+                    kind="company_rule",
+                    title=f"{comp_rule.title}（{dom_lbl}）",
+                    summary=comp_summary,
+                    authority_label=f"{auth_lbl} · v{comp_rule.rule_version}",
+                    source_ref=ref,
+                    conflict_flag=False,
+                )
+            )
+            seen_auth_refs.add(ref)
+
     # 2) Level 2 合法流程白名单（仅管理岗可读，绝不暴露给 sales）与 Level 3 本公司流程基线
-    if intent in _FACT_RELEVANT_INTENTS or intent in ("fulfillment", "safety_floor"):
+    if not restricted_scope and (
+        intent in _FACT_RELEVANT_INTENTS or intent in ("fulfillment", "safety_floor")
+    ):
         items.extend(
             _query_active_process_exceptions(
                 session, tenant_id, role_id, as_of_date=as_of_date, limit=1
@@ -512,9 +592,16 @@ def hydrate_advisor_knowledge(
             )
         )
 
+    cross_store_unsafe = bool(
+        str(category or "").strip() or str(sku_id or "").strip()
+    ) and not str(store_id or "").strip()
+
     # 3) 经 5 秒确认的公司客户事实（严格 RLS 隔离，永不读个人私库；按门店/截数日/SKU 过滤）
     if (
-        intent in _FACT_RELEVANT_INTENTS and "company_customer_facts" in ont.memory_sources
+        not restricted_scope
+        and not cross_store_unsafe
+        and intent in _FACT_RELEVANT_INTENTS
+        and "company_customer_facts" in ont.memory_sources
         and (intent != "growth_meta_diagnosis" or store_id)
     ):
         items.extend(
@@ -530,7 +617,7 @@ def hydrate_advisor_knowledge(
         )
 
     # 4) Level 4 正向白名单授权行业洞见卡（默认不向对话界面暴露，仅在显式内部调用时水化）
-    if include_industry_framing:
+    if not restricted_scope and include_industry_framing:
         lib = _load_bundled_insight_library_cached(
             str(_insight_cards_dir()), as_of_date.isoformat()
         )
@@ -568,8 +655,14 @@ def hydrate_advisor_knowledge(
                         break
 
     # 4) 岗位连续工作记忆摘要
-    if intent in _MEMORY_RELEVANT_INTENTS and (
-        "alert_dispositions" in ont.memory_sources or "diagnosis_feedbacks" in ont.memory_sources
+    if (
+        not restricted_scope
+        and not cross_store_unsafe
+        and intent in _MEMORY_RELEVANT_INTENTS
+        and (
+            "alert_dispositions" in ont.memory_sources
+            or "diagnosis_feedbacks" in ont.memory_sources
+        )
     ):
         mem_item = _query_working_memory_summary(
             session,
@@ -586,4 +679,5 @@ def hydrate_advisor_knowledge(
         ontology=ont,
         items=tuple(items[:6]),
         conflict_count=conflict_count,
+        authoritative_company_rules=tuple(authoritative_items),
     )

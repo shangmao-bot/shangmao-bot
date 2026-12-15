@@ -17,6 +17,7 @@ import os
 import re
 import threading
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -29,6 +30,7 @@ from shangmao.db.session import rls_session, system_session
 from shangmao.scheduler.jobs import (
     IM_EVENING_WEBHOOKS_JOB_ID,
     IM_MORNING_WEBHOOKS_JOB_ID,
+    TELEMETRY_PURGE_JOB_ID,
     V2_MONTHLY_REVIEW_JOB_ID,
     V2_PATROL_JOB_ID,
     V2_WEEKLY_BRIEF_JOB_ID,
@@ -38,9 +40,11 @@ from shangmao.scheduler.jobs import (
     create_scheduler,
     on_sync_completed,
     run_im_webhook_briefs_cycle,
+    run_telemetry_purge_cycle,
     run_v2_daily_patrol_cycle,
     run_weekly_flywheel_cycle,
 )
+from shangmao.v2_runtime import resolve_tenant_v2_runtime
 
 logger = logging.getLogger("shangmao.scheduler.runtime")
 
@@ -98,12 +102,14 @@ class SchedulerRuntime:
         evening_time: str | None = None,
         http_client_factory: Any | None = None,
         digest_handler: Any | None = None,
+        config_dir: Path | None = None,
     ) -> None:
         self._requested_enabled = bool(enabled)
         self._engine = engine
         self._lock_key = advisory_lock_key
         self._http_client_factory = http_client_factory
         self._digest_handler = digest_handler
+        self._config_dir = config_dir
         self._webhook_lock = threading.Lock()
         self._morning_hm = parse_hhmm(
             morning_time if morning_time is not None else os.getenv("SMB_IM_MORNING_TIME"),
@@ -223,6 +229,7 @@ class SchedulerRuntime:
             "sent_count": 0,
             "failed_count": 0,
             "blocked_count": 0,
+            "zero_egress_blocked_tenants": 0,
             "skipped_idempotent_count": 0,
             "error_count": 0,
         }
@@ -254,13 +261,18 @@ class SchedulerRuntime:
                         http_client=hc,
                         now_sh=now_sh,
                         respect_subscription_schedule=respect_subscription_schedule,
+                        config_dir=self._config_dir,
                     )
                 finally:
                     if hc is not None:
                         hc.close()
                 summary["sent_count"] += int(res.get("sent_count", 0))
                 summary["failed_count"] += int(res.get("failed_count", 0))
-                summary["blocked_count"] += int(res.get("blocked_count", 0))
+                if res.get("zero_egress_blocked"):
+                    summary["zero_egress_blocked_tenants"] += 1
+                    summary["blocked_count"] += max(1, int(res.get("blocked_count", 0)))
+                else:
+                    summary["blocked_count"] += int(res.get("blocked_count", 0))
                 summary["skipped_idempotent_count"] += int(
                     res.get("skipped_idempotent_count", 0)
                 )
@@ -387,8 +399,11 @@ class SchedulerRuntime:
         summary["tenants_count"] = len(tenants)
         for tid in tenants:
             try:
+                # 仅无锁时返回 (None, None)；若锁文件存在却损坏/篡改，
+                # 必须 Fail-Closed 阻断本租户调度，严禁静默降级为无锁默认阈值并推送错报！
+                rt, _used = resolve_tenant_v2_runtime(self._config_dir, tid)
                 with rls_session(tid, "scheduler", "admin", engine=eng, read_only=True) as ro_s:
-                    brief = build_v2_weekly_brief(ro_s, tid, today)
+                    brief = build_v2_weekly_brief(ro_s, tid, today, v2_runtime=rt)
                 actions_s = brief.get("actions_summary") or {}
                 dirty_s = brief.get("master_dirty_summary") or {}
                 exp_s = brief.get("near_expiry_summary") or {}
@@ -400,6 +415,7 @@ class SchedulerRuntime:
                     "verified_closed_7d": int(actions_s.get("verified_closed_7d", 0)),
                     "blocking_dirty_count": int(dirty_s.get("blocking_count", 0)),
                     "near_expiry_sellable_count": int(exp_s.get("sellable_batch_count", 0)),
+                    "v2_lock_applied": bool(rt is not None),
                 }
                 with self._lock:
                     self._tenant_digests.setdefault(tid, {})[V2_WEEKLY_BRIEF_JOB_ID] = compact
@@ -441,9 +457,15 @@ class SchedulerRuntime:
         summary["tenants_count"] = len(tenants)
         for tid in tenants:
             try:
+                # 若锁文件存在却损坏/篡改，Fail-Closed 隔离本租户并记录错误，不以无锁口径推送错报
+                rt, _used = resolve_tenant_v2_runtime(self._config_dir, tid)
                 with rls_session(tid, "scheduler", "admin", engine=eng, read_only=True) as ro_s:
                     rev = build_v2_monthly_close_review(
-                        ro_s, tid, baseline_period=base_period, current_period=cur_period
+                        ro_s,
+                        tid,
+                        baseline_period=base_period,
+                        current_period=cur_period,
+                        v2_runtime=rt,
                     )
                 wf = rev.get("gross_margin_waterfall") or {}
                 vc = rev.get("voucher_conservation_summary") or {}
@@ -453,6 +475,7 @@ class SchedulerRuntime:
                     "current_period": cur_period,
                     "waterfall_computable": bool(wf.get("computable")),
                     "imbalanced_vouchers": int(vc.get("imbalanced_count", 0)),
+                    "v2_lock_applied": bool(rt is not None),
                 }
                 with self._lock:
                     self._tenant_digests.setdefault(tid, {})[V2_MONTHLY_REVIEW_JOB_ID] = compact
@@ -531,6 +554,16 @@ class SchedulerRuntime:
         self._retry_thread = t
         t.start()
 
+    def run_telemetry_purge_job(self) -> dict[str, Any]:
+        """每日清理过期遥测事件（逐租户 RLS 隔离执行）。"""
+        now_sh = datetime.now(ZoneInfo("Asia/Shanghai"))
+        eng = self._effective_engine()
+        res = run_telemetry_purge_cycle(engine=eng)
+        summary = {"job_id": TELEMETRY_PURGE_JOB_ID, "ran_at": now_sh.isoformat(), **res}
+        with self._lock:
+            self._last_runs[TELEMETRY_PURGE_JOB_ID] = summary
+        return summary
+
     def start(self, *, allow_retry: bool = True) -> bool:
         """按安全边界与 PG 咨询锁条件启动后台调度器；库未就绪时后台有限重试，绝不拖垮 Web 启动。"""
         with self._lock:
@@ -569,6 +602,7 @@ class SchedulerRuntime:
                 ),
                 im_evening_hour=self._evening_hm[0],
                 im_evening_minute=self._evening_hm[1],
+                telemetry_purge=self.run_telemetry_purge_job,
             )
             sched.add_job(
                 self.run_webhook_schedule_tick_job,

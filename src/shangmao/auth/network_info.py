@@ -164,9 +164,16 @@ def validate_public_base_url(raw_url: str) -> str:
     if host in {"localhost", "127.0.0.1", "::1"} or host.endswith(".local"):
         raise ValueError("外网入口不能填写本机回环或 .local 地址；局域网访问请直接使用局域网扫码页")
     try:
-        ip_obj = ipaddress.ip_address(host)
+        ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(host)
     except ValueError:
         ip_obj = None
+    if ip_obj is None:
+        # 拦截十进制/缩写 IPv4（如 127.1、2130706433、0x7f000001），防止绕过字面 IP 检查
+        try:
+            packed = socket.inet_aton(host)
+            ip_obj = ipaddress.IPv4Address(packed)
+        except OSError:
+            ip_obj = None
     if ip_obj is not None and not is_strictly_public_ip(ip_obj):
         raise ValueError("外网入口不能填写内网、CGNAT 或保留 IP 地址")
     port_part = f":{parsed.port}" if parsed.port and parsed.port != 443 else ""
@@ -215,14 +222,16 @@ def save_remote_access_config(
     return load_remote_access_config(config_dir)
 
 
-def _assert_public_dns_target(hostname: str, port: int) -> None:
-    """SSRF 阻断：解析目标域名全部 A/AAAA 记录，任何一条指向内网/回环/元数据段一律拒绝。"""
+def _assert_public_dns_target(hostname: str, port: int) -> str:
+    """SSRF 阻断：解析目标域名全部 A/AAAA 记录，任何一条指向非公网段一律拒绝，返回固定公网 IP。"""
     try:
         infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
         raise ValueError(f"域名解析失败（{hostname}）：{exc}") from None
     if not infos:
         raise ValueError(f"域名 {hostname} 未解析到任何可用 IP")
+    ipv4_first: str | None = None
+    any_ip: str | None = None
     for info in infos:
         ip_str = str(info[4][0])
         addr = ipaddress.ip_address(ip_str)
@@ -231,14 +240,65 @@ def _assert_public_dns_target(hostname: str, port: int) -> None:
                 f"安全拦截：域名 {hostname} 解析到了非公网地址（{ip_str}），"
                 "已阻断连通性探测以防 SSRF"
             )
+        if any_ip is None:
+            any_ip = str(addr)
+        if ipv4_first is None and isinstance(addr, ipaddress.IPv4Address):
+            ipv4_first = str(addr)
+    assert any_ip is not None
+    return ipv4_first or any_ip
+
+
+class _PinnedHttpsTransport(httpx.BaseTransport):
+    """单次 DNS 固定 IP + 强制原始 Host/SNI 的安全传输层，彻底消除 DNS Rebinding TOCTOU。"""
+
+    def __init__(self, *, pinned_ip: str, original_host: str, original_port: int) -> None:
+        self._pinned_ip = pinned_ip
+        self._original_host = original_host
+        self._original_port = int(original_port)
+        self._inner = httpx.HTTPTransport(verify=True, retries=0)
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        pinned_url = request.url.copy_with(host=self._pinned_ip)
+        headers = httpx.Headers(request.headers)
+        headers["host"] = (
+            self._original_host
+            if self._original_port == 443
+            else f"{self._original_host}:{self._original_port}"
+        )
+        extensions = dict(request.extensions)
+        extensions["sni_hostname"] = self._original_host.encode("ascii")
+        pinned_req = httpx.Request(
+            method=request.method,
+            url=pinned_url,
+            headers=headers,
+            content=request.content,
+            extensions=extensions,
+        )
+        return self._inner.handle_request(pinned_req)
+
+    def close(self) -> None:
+        self._inner.close()
 
 
 def check_remote_https_connectivity(
     public_base_url: str,
     *,
     timeout_seconds: float = 4.0,
+    tenant_id: str | None = None,
+    config_dir: Path | None = None,
 ) -> dict[str, Any]:
     """安全探测外网 HTTPS 入口的 /healthz 连通性（仅 HTTPS、禁重定向、防 SSRF）。"""
+    from shangmao.security.egress import is_zero_egress_locked
+
+    locked, reason = is_zero_egress_locked(tenant_id, config_dir)
+    if locked:
+        return {
+            "ok": False,
+            "status_code": None,
+            "latency_ms": None,
+            "message": f"零外传模式已锁定，已拒绝外网 HTTPS 连通性探测：{reason}",
+            "warnings": ["已按零外传策略禁止任何外网探测请求。"],
+        }
     normalized = validate_public_base_url(public_base_url)
     if not normalized:
         return {
@@ -253,7 +313,7 @@ def check_remote_https_connectivity(
     host = parsed.hostname or ""
     port = parsed.port or 443
     try:
-        _assert_public_dns_target(host, port)
+        pinned_ip = _assert_public_dns_target(host, port)
     except ValueError as exc:
         return {
             "ok": False,
@@ -265,12 +325,18 @@ def check_remote_https_connectivity(
 
     health_url = f"{normalized}/healthz"
     t0 = time.monotonic()
+    transport = _PinnedHttpsTransport(
+        pinned_ip=pinned_ip,
+        original_host=host,
+        original_port=port,
+    )
     try:
         with httpx.Client(
             timeout=timeout_seconds,
             follow_redirects=False,
             verify=True,
             trust_env=False,
+            transport=transport,
         ) as client:
             resp = client.get(health_url)
         latency_ms = int((time.monotonic() - t0) * 1000)

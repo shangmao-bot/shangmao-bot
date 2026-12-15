@@ -518,8 +518,8 @@
         label: "销退金额 / 退货率",
         value: UI().fmtYuan(k.returns_cents),
         sub: k.return_rate_pct != null ? `退货率 ${UI().fmtPct(k.return_rate_pct)}` : k.return_coverage_note || "售后资料待核",
-        valCls: (k.return_rate_pct || 0) > 5 ? "warn" : "",
-        stripe: (k.return_rate_pct || 0) > 5 ? "r" : "g",
+        valCls: k.return_rate_pct == null ? "warn" : (Number(k.return_rate_pct) > 5 ? "warn" : ""),
+        stripe: k.return_rate_pct == null ? "o" : (Number(k.return_rate_pct) > 5 ? "r" : "g"),
       },
       {
         label: "有效订单 / 活跃终端",
@@ -1122,7 +1122,7 @@
   function renderMoreHub(container, ctx) {
     const boot = ctx.boot || {};
     const tabs = boot.tabs || [];
-    const moreOrder = ["weekly", "efficiency", "finance", "procurement", "fulfillment", "expenses-roi", "data-ontology"];
+    const moreOrder = ["target-profit", "weekly", "efficiency", "finance", "procurement", "fulfillment", "expenses-roi", "data-ontology"];
     const tabMap = new Map(tabs.map((t) => [t.id, t]));
     const visibleMore = moreOrder.filter((id) => tabMap.has(id)).map((id) => tabMap.get(id));
 
@@ -1850,17 +1850,30 @@
       ]),
     );
 
-    const whHost = UI().el("div", "");
-    frag.appendChild(UI().makeCard("仓库可用库存分布", { bodyNode: whHost }).card);
+    const whDistRows = d.warehouse_distribution || [];
+    const skuChartRows = d.sku_chart || [];
+    const whHost = whDistRows.length ? UI().el("div", "") : null;
+    if (whHost) {
+      frag.appendChild(UI().makeCard("仓库可用库存分布", { bodyNode: whHost }).card);
+    }
 
-    const dosHost = UI().el("div", "m-chart-box");
+    const dosHost = skuChartRows.length ? UI().el("div", "m-chart-box") : null;
     const useQtyChart = Boolean(k.stock_chart_uses_qty || !costVisible || k.inventory_value_cents == null);
-    frag.appendChild(
-      UI().makeCard("重点商品库存与可售天数", {
-        sub: useQtyChart ? "柱=可售数量 · 线=可售天数" : "柱=库存估值 · 线=可售天数",
-        bodyNode: dosHost,
-      }).card,
-    );
+    if (dosHost) {
+      frag.appendChild(
+        UI().makeCard("重点商品库存与可售天数", {
+          sub: useQtyChart ? "柱=可售数量 · 线=可售天数" : "柱=库存估值 · 线=可售天数",
+          bodyNode: dosHost,
+        }).card,
+      );
+    }
+    if (!whHost && !dosHost) {
+      frag.appendChild(
+        UI().makeCard("仓库分布与周转走势", {
+          bodyNode: UI().el("div", "m-empty", "当前条件下暂无可绘制的仓库分布或商品周转数据，请查看下方清单明细。"),
+        }).card,
+      );
+    }
 
     const stockItems = d.stock_items || [];
     const stockTotalCnt = Number(d.stock_items_total_count || stockItems.length);
@@ -1943,24 +1956,26 @@
 
     container.replaceChildren(frag);
 
-    MC().donut(whHost, { rows: d.warehouse_distribution || [], centerTitle: "总可用量" });
-    MC().barLine(dosHost, {
-      rows: (d.sku_chart || []).slice(0, 10).map((r) => {
-        const disp = String(r.display_label || r.label || "").trim();
-        return {
-          label: disp,
-          fullLabel: disp,
-          subtitle: r.display_label && r.display_label !== r.label ? `条码：${r.label}` : "",
-          barValue: r.barValue,
-          lineValue: r.lineValue,
-        };
-      }),
-      barName: useQtyChart ? "可售数量" : "库存估值",
-      lineName: "可售天数",
-      lineUnit: "天",
-      formatBar: useQtyChart ? (v) => String(v) : UI().fmtYuan,
-      barShort: useQtyChart ? (v) => String(Math.round(Number(v))) : (v) => UI().fmtShortYuan(v),
-    });
+    if (whHost) MC().donut(whHost, { rows: whDistRows, centerTitle: "总可用量" });
+    if (dosHost) {
+      MC().barLine(dosHost, {
+        rows: skuChartRows.slice(0, 10).map((r) => {
+          const disp = String(r.display_label || r.label || "").trim();
+          return {
+            label: disp,
+            fullLabel: disp,
+            subtitle: r.display_label && r.display_label !== r.label ? `条码：${r.label}` : "",
+            barValue: r.barValue,
+            lineValue: r.lineValue,
+          };
+        }),
+        barName: useQtyChart ? "可售数量" : "库存估值",
+        lineName: "可售天数",
+        lineUnit: "天",
+        formatBar: useQtyChart ? (v) => String(v) : UI().fmtYuan,
+        barShort: useQtyChart ? (v) => String(Math.round(Number(v))) : (v) => UI().fmtShortYuan(v),
+      });
+    }
   }
 
   // ── 视角 9：仓配与盘点（WO-48B）──

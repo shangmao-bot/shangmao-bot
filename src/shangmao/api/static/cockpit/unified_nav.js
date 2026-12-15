@@ -11,7 +11,10 @@
     sales: "业务员",
   };
 
+  let serverDemoMode = null;
+
   function isDemoQuery() {
+    if (typeof serverDemoMode === "boolean") return serverDemoMode;
     const q = new URLSearchParams(window.location.search);
     return q.get("demo") === "1";
   }
@@ -36,7 +39,9 @@
     try {
       const resp = await fetch(withDemo("/api/auth/me"), { credentials: "same-origin" });
       if (!resp.ok) return null;
-      return await resp.json();
+      const me = await resp.json();
+      if (me && typeof me.is_demo === "boolean") serverDemoMode = me.is_demo;
+      return me;
     } catch (_err) {
       return null;
     }

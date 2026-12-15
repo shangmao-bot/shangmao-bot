@@ -112,21 +112,22 @@ _PII_EXACT_KEYS: frozenset[str] = frozenset(
         "备注",
     }
 )
-_PII_SUBSTRINGS: tuple[str, ...] = ("phone", "mobile", "address", "tel", "remark", "memo")
 _PII_SAFE_EXCEPTIONS: frozenset[str] = frozenset({"warehouse_area", "area_name", "areaname"})
 
 
 def _strip_lakala_pii(rec: dict[str, Any]) -> dict[str, Any]:
-    """严格剔除拉卡拉导出中的个人隐私字段（手机号、联系人、详细地址、个人备注等）。"""
+    """复用全仓共享脱敏器剔除拉卡拉导出中的个人隐私字段，并叠加拉卡拉专有扩展键剥离。"""
+    from shangmao.ingest.redaction import is_pii_key, sanitize_payload
+
     out: dict[str, Any] = {}
     for k, v in rec.items():
         kl = str(k).strip().lower()
         if kl in _PII_SAFE_EXCEPTIONS:
-            out[k] = v
+            out[k] = sanitize_payload(v, safe_exceptions=_PII_SAFE_EXCEPTIONS)
             continue
-        if kl in _PII_EXACT_KEYS or any(sub in kl for sub in _PII_SUBSTRINGS):
+        if kl in _PII_EXACT_KEYS or is_pii_key(k, safe_exceptions=_PII_SAFE_EXCEPTIONS):
             continue
-        out[k] = v
+        out[k] = sanitize_payload(v, safe_exceptions=_PII_SAFE_EXCEPTIONS)
     return out
 
 
