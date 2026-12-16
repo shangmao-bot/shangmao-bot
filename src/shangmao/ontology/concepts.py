@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
@@ -234,9 +235,10 @@ def store_lifecycle(
         session, tenant_id, as_of, dim_key=dim_key, dim_node_code=dim_node_code
     )
 
-    order_stats = session.execute(
-        text(
-            """
+    order_stats = (
+        session.execute(
+            text(
+                """
             WITH rev_order AS (
                 SELECT rv.original_doc_id AS order_id,
                        BOOL_OR(rl.line_id IS NULL) AS has_header_rev,
@@ -285,9 +287,12 @@ def store_lifecycle(
               AND COALESCE(ro.rev_qty, 0) < oo.orig_qty
             GROUP BY oo.canonical_key
             """
-        ),
-        {"t": tenant_id, "d": as_of},
-    ).mappings().all()
+            ),
+            {"t": tenant_id, "d": as_of},
+        )
+        .mappings()
+        .all()
+    )
     stat_map = {str(r["canonical_key"]): dict(r) for r in order_stats}
 
     counts = {"new": 0, "active": 0, "silent": 0, "churn_risk": 0, "never_ordered": 0}
@@ -803,10 +808,12 @@ def stock_health_alerts(
     missing_expiry = 0
     for snap in snaps:
         sku = str(snap["sku"])
-        raw_avail = snap["available"]
-        source_avail: Decimal | None = (
-            Decimal(str(raw_avail)) if raw_avail is not None else None
+        raw_oh_row = snap.get("on_hand")
+        source_on_hand: Decimal | None = (
+            Decimal(str(raw_oh_row)) if raw_oh_row is not None else None
         )
+        raw_avail = snap["available"]
+        source_avail: Decimal | None = Decimal(str(raw_avail)) if raw_avail is not None else None
         daily = daily_map.get(sku, Decimal(0))
         exp = snap["expiry_date"]
         raw_lots = snap.get("expiry_lots")
@@ -814,28 +821,23 @@ def stock_health_alerts(
         expired_lot_qty_d = Decimal(0)
         sellable_lot_qty_d = Decimal(0)
         near_lot_qty_d = Decimal(0)
+        total_declared_lot_qty_d = Decimal(0)
+        max_single_lot_qty_d = Decimal(0)
         earliest_sellable_exp: date | None = None
         earliest_expired_exp: date | None = None
         lot_missing_exp = 0
         expired_lot_details: list[dict[str, Any]] = []
+        near_lot_details_for_conflict: list[dict[str, Any]] = []
+        unquantified_expired_lots: list[dict[str, Any]] = []
+        unquantified_near_lots: list[dict[str, Any]] = []
+        unquantified_other_lots = 0
+        has_declared_lots = False
         has_valid_lots = False
+        lot_any_field_conflict = False
         for lot in lots_list:
             if not isinstance(lot, dict):
                 continue
-            raw_lq = lot.get("on_hand")
-            if raw_lq in (None, ""):
-                raw_lq = lot.get("available")
-            if raw_lq in (None, ""):
-                raw_lq = lot.get("qty")
-            if raw_lq in (None, ""):
-                continue
-            try:
-                lq = Decimal(str(raw_lq))
-            except Exception:
-                continue
-            if lq <= 0:
-                continue
-            has_valid_lots = True
+            has_declared_lots = True
             raw_lexp = lot.get("expiry_date")
             lexp: date | None = None
             if raw_lexp not in (None, ""):
@@ -847,6 +849,78 @@ def stock_health_alerts(
                     )
                 except Exception:
                     lexp = None
+            raw_oh = lot.get("on_hand")
+            raw_qa = lot.get("qty")
+            raw_la = lot.get("available")
+            oh_d: Decimal | None = None
+            qa_d: Decimal | None = None
+            la_d: Decimal | None = None
+            if raw_oh not in (None, ""):
+                with contextlib.suppress(Exception):
+                    oh_d = Decimal(str(raw_oh))
+            if raw_qa not in (None, ""):
+                with contextlib.suppress(Exception):
+                    qa_d = Decimal(str(raw_qa))
+            if raw_la not in (None, ""):
+                with contextlib.suppress(Exception):
+                    la_d = Decimal(str(raw_la))
+            used_qty_alias = False
+            lot_this_conflict = False
+            lq: Decimal | None = None
+            if oh_d is not None and qa_d is not None and oh_d != qa_d:
+                lot_this_conflict = True
+            elif oh_d is not None:
+                lq = oh_d
+            elif qa_d is not None:
+                lq = qa_d
+                used_qty_alias = True
+            if lq is not None and lq < 0:
+                lot_this_conflict = True
+                lq = None
+            if lq is not None and la_d is not None and la_d > lq:
+                lot_this_conflict = True
+                lq = None
+            if lot_this_conflict:
+                lot_any_field_conflict = True
+            if lq is None:
+                if lexp is not None:
+                    lrem_u = (lexp - as_of).days
+                    if lrem_u < 0:
+                        if earliest_expired_exp is None or lexp < earliest_expired_exp:
+                            earliest_expired_exp = lexp
+                        unquantified_expired_lots.append(
+                            {
+                                "expiry_date": lexp.isoformat(),
+                                "days_expired": abs(lrem_u),
+                                "batch_no": str(lot.get("batch_no") or ""),
+                                "reconcile_conflict": lot_this_conflict,
+                            }
+                        )
+                    elif 0 <= lrem_u <= near_exp_days:
+                        if earliest_sellable_exp is None or lexp < earliest_sellable_exp:
+                            earliest_sellable_exp = lexp
+                        unquantified_near_lots.append(
+                            {
+                                "expiry_date": lexp.isoformat(),
+                                "days_remaining": lrem_u,
+                                "batch_no": str(lot.get("batch_no") or ""),
+                                "reconcile_conflict": lot_this_conflict,
+                            }
+                        )
+                    else:
+                        if earliest_sellable_exp is None or lexp < earliest_sellable_exp:
+                            earliest_sellable_exp = lexp
+                        unquantified_other_lots += 1
+                else:
+                    lot_missing_exp += 1
+                    unquantified_other_lots += 1
+                continue
+            if lq <= 0:
+                continue
+            has_valid_lots = True
+            total_declared_lot_qty_d += lq
+            if lq > max_single_lot_qty_d:
+                max_single_lot_qty_d = lq
             if lexp is None:
                 lot_missing_exp += 1
                 sellable_lot_qty_d += max(Decimal(0), lq)
@@ -864,17 +938,77 @@ def stock_health_alerts(
                         "batch_no": str(lot.get("batch_no") or ""),
                         "unit_cost": lot.get("unit_cost"),
                         "unit_cost_cents": lot.get("unit_cost_cents"),
+                        "qty_from_alias": used_qty_alias,
                     }
                 )
             else:
                 sellable_lot_qty_d += max(Decimal(0), lq)
                 if 0 <= lrem <= near_exp_days and lq > 0:
                     near_lot_qty_d += lq
+                    near_lot_details_for_conflict.append(
+                        {
+                            "expiry_date": lexp.isoformat(),
+                            "days_remaining": lrem,
+                            "batch_no": str(lot.get("batch_no") or ""),
+                            "declared_qty": str(lq),
+                        }
+                    )
                 if earliest_sellable_exp is None or lexp < earliest_sellable_exp:
                     earliest_sellable_exp = lexp
 
+        lot_reconcile_conflict = bool(
+            has_declared_lots
+            and (
+                lot_any_field_conflict
+                or (
+                    source_on_hand is not None
+                    and (
+                        total_declared_lot_qty_d > source_on_hand
+                        or max_single_lot_qty_d > source_on_hand
+                    )
+                )
+            )
+        )
+        if lot_reconcile_conflict:
+            for ld_c in expired_lot_details:
+                unquantified_expired_lots.append(
+                    {
+                        "expiry_date": ld_c.get("expiry_date"),
+                        "days_expired": int(ld_c.get("days_expired") or 0),
+                        "batch_no": str(ld_c.get("batch_no") or ""),
+                        "reconcile_conflict": True,
+                        "declared_qty": str(ld_c.get("expired_qty") or ""),
+                        "declared_total_qty": _fmt_lot_qty(total_declared_lot_qty_d),
+                        "row_on_hand": _fmt_lot_qty(source_on_hand)
+                        if source_on_hand is not None
+                        else "",
+                    }
+                )
+            for nd_c in near_lot_details_for_conflict:
+                unquantified_near_lots.append(
+                    {
+                        "expiry_date": nd_c.get("expiry_date"),
+                        "days_remaining": int(nd_c.get("days_remaining") or 0),
+                        "batch_no": str(nd_c.get("batch_no") or ""),
+                        "reconcile_conflict": True,
+                        "declared_qty": str(nd_c.get("declared_qty") or ""),
+                        "declared_total_qty": _fmt_lot_qty(total_declared_lot_qty_d),
+                        "row_on_hand": _fmt_lot_qty(source_on_hand)
+                        if source_on_hand is not None
+                        else "",
+                    }
+                )
+            expired_lot_details = []
+            expired_lot_qty_d = Decimal(0)
+            sellable_lot_qty_d = Decimal(0)
+            near_lot_qty_d = Decimal(0)
+            has_valid_lots = False
+
         eff_avail: Decimal | None
-        if has_valid_lots and expired_lot_qty_d > 0:
+        if lot_reconcile_conflict or unquantified_expired_lots:
+            # 存在批总对账冲突或已过期缺批级数量的批次：无法证明剩余可售量，严禁当 0 或整行报损
+            eff_avail = None
+        elif has_valid_lots and expired_lot_qty_d > 0:
             if source_avail is None:
                 eff_avail = None
             else:
@@ -896,46 +1030,78 @@ def stock_health_alerts(
         is_near_expiry = False
         days_to_expiry: int | None = None
         display_exp: date | None = exp
-        if has_valid_lots:
-            has_partial_expiry = expired_lot_qty_d > 0 and (
-                sellable_lot_qty_d > 0
-                or lot_missing_exp > 0
-                or (eff_avail is not None and eff_avail > Decimal(0))
+        if has_declared_lots:
+            has_unquant_any = bool(
+                unquantified_expired_lots or unquantified_near_lots or unquantified_other_lots > 0
             )
-            if has_partial_expiry:
-                display_exp = earliest_sellable_exp
-                sellable_disp = eff_avail if eff_avail is not None else sellable_lot_qty_d
-                expiry_status = (
-                    f"部分批次已过期（{_fmt_lot_qty(expired_lot_qty_d)}过期/"
-                    f"{_fmt_lot_qty(sellable_disp)}可售）"
-                )
-                is_near_expiry = near_lot_qty_d > 0
-                if earliest_sellable_exp is not None:
-                    days_to_expiry = (earliest_sellable_exp - as_of).days
-                elif lot_missing_exp > 0:
-                    missing_expiry += 1
-            elif expired_lot_qty_d > 0:
-                is_expired = True
-                display_exp = earliest_expired_exp or exp
+            if lot_reconcile_conflict:
+                missing_expiry += 1
+                display_exp = earliest_sellable_exp or earliest_expired_exp or exp
                 if display_exp is not None:
-                    rem = (display_exp - as_of).days
-                    days_to_expiry = rem
-                    expiry_status = f"已过期 {abs(rem)} 天（待核销）"
-                else:
-                    expiry_status = "已过期（待核销）"
+                    days_to_expiry = (display_exp - as_of).days
+                row_oh_txt = _fmt_lot_qty(source_on_hand) if source_on_hand is not None else "—"
+                expiry_status = (
+                    f"待核（批级数量合计 {_fmt_lot_qty(total_declared_lot_qty_d)} "
+                    f"与整行在手 {row_oh_txt} 冲突，需先盘点对账）"
+                )
             else:
-                display_exp = earliest_sellable_exp or exp
-                if display_exp is None:
-                    missing_expiry += 1
-                    expiry_status = "待核（缺效期依据）"
-                else:
-                    rem = (display_exp - as_of).days
-                    days_to_expiry = rem
-                    if rem <= near_exp_days:
-                        is_near_expiry = True
-                        expiry_status = f"临期（剩余 {rem} 天）"
+                has_partial_expiry = bool(unquantified_expired_lots) or (
+                    expired_lot_qty_d > 0
+                    and (
+                        sellable_lot_qty_d > 0
+                        or lot_missing_exp > 0
+                        or has_unquant_any
+                        or (eff_avail is not None and eff_avail > Decimal(0))
+                    )
+                )
+                if has_partial_expiry:
+                    display_exp = earliest_sellable_exp
+                    if unquantified_expired_lots:
+                        expiry_status = "部分批次已过期（缺批级在手数量，待核）"
                     else:
-                        expiry_status = f"正常（剩余 {rem} 天）"
+                        sellable_disp = eff_avail if eff_avail is not None else sellable_lot_qty_d
+                        expiry_status = (
+                            f"部分批次已过期（{_fmt_lot_qty(expired_lot_qty_d)}过期/"
+                            f"{_fmt_lot_qty(sellable_disp)}可售）"
+                        )
+                    is_near_expiry = near_lot_qty_d > 0
+                    if earliest_sellable_exp is not None:
+                        days_to_expiry = (earliest_sellable_exp - as_of).days
+                    elif lot_missing_exp > 0:
+                        missing_expiry += 1
+                elif expired_lot_qty_d > 0 and not has_unquant_any:
+                    is_expired = True
+                    display_exp = earliest_expired_exp or exp
+                    if display_exp is not None:
+                        rem = (display_exp - as_of).days
+                        days_to_expiry = rem
+                        expiry_status = f"已过期 {abs(rem)} 天（待核销）"
+                    else:
+                        expiry_status = "已过期（待核销）"
+                elif has_valid_lots:
+                    display_exp = earliest_sellable_exp or exp
+                    if display_exp is None:
+                        missing_expiry += 1
+                        expiry_status = "待核（缺效期依据）"
+                    else:
+                        rem = (display_exp - as_of).days
+                        days_to_expiry = rem
+                        if near_lot_qty_d > 0:
+                            is_near_expiry = True
+                            expiry_status = f"临期（剩余 {rem} 天）"
+                        elif unquantified_near_lots:
+                            missing_expiry += 1
+                            expiry_status = f"待核（临期批次缺在手数量，最早剩余 {rem} 天）"
+                        else:
+                            expiry_status = f"正常（剩余 {rem} 天）"
+                else:
+                    missing_expiry += 1
+                    display_exp = earliest_sellable_exp or exp
+                    if unquantified_near_lots and display_exp is not None:
+                        days_to_expiry = (display_exp - as_of).days
+                        expiry_status = "待核（临期批次缺在手数量）"
+                    else:
+                        expiry_status = "待核（缺批级在手数量）"
         elif exp is None:
             missing_expiry += 1
             expiry_status = "待核（缺效期依据）"
@@ -985,10 +1151,15 @@ def stock_health_alerts(
                 "expiry_date": display_exp.isoformat() if display_exp is not None else None,
                 "days_to_expiry": days_to_expiry,
                 "is_expired": is_expired,
+                "is_near_expiry": is_near_expiry,
+                "has_declared_lots": has_declared_lots,
                 "has_partial_expiry": has_partial_expiry,
                 "expired_lot_qty": str(expired_lot_qty_d) if expired_lot_qty_d > 0 else None,
                 "sellable_lot_qty": str(sellable_lot_qty_d) if has_valid_lots else None,
                 "expired_lots_detail": expired_lot_details,
+                "unquantified_expired_lots_detail": unquantified_expired_lots,
+                "unquantified_near_lots_detail": unquantified_near_lots,
+                "lot_reconcile_conflict": lot_reconcile_conflict,
             }
         )
 
@@ -1036,9 +1207,7 @@ def dead_lot_applies_as_of(
         return True
     if cutoff_date is not None:
         cutoff_iso = (
-            cutoff_date.isoformat()
-            if hasattr(cutoff_date, "isoformat")
-            else str(cutoff_date)[:10]
+            cutoff_date.isoformat() if hasattr(cutoff_date, "isoformat") else str(cutoff_date)[:10]
         )
         return cutoff_iso <= as_of_str
     return False

@@ -20,9 +20,26 @@
     "data-ontology",
   ]);
   const WH_SUPPORTED_TABS = new Set(["procurement", "fulfillment"]);
+  const SCOPE_UNSUPPORTED_VIEWS = new Set(["target-profit", "alerts", "data-ontology"]);
 
   function isWarehouseSupported(viewId) {
     return WH_SUPPORTED_TABS.has(viewId) || String(viewId || "").startsWith("m:");
+  }
+
+  function isScopeUnsupportedView(viewId) {
+    return SCOPE_UNSUPPORTED_VIEWS.has(viewId);
+  }
+
+  function clearUnsupportedScopeFilters(viewId) {
+    if (isScopeUnsupportedView(viewId)) {
+      state.filters.dim_node = "";
+      state.filters.dimension_as_of = "event_date";
+      state.filters.warehouse = "";
+      state.filters.category = "";
+      state.filters.sku = "";
+    } else if (!isWarehouseSupported(viewId) && state.filters.warehouse) {
+      state.filters.warehouse = "";
+    }
   }
 
   function isDemoNow() {
@@ -198,8 +215,7 @@
     const f = (state.boot && state.boot.filters) || {};
     const draft = Object.assign({}, state.filters);
     let draftMode = state.periodMode;
-    const scopeUnsupported =
-      state.activeView === "target-profit" || state.activeView === "alerts";
+    const scopeUnsupported = isScopeUnsupportedView(state.activeView);
     const whAllowed = !scopeUnsupported && isWarehouseSupported(state.activeView);
 
     const nodes = [];
@@ -433,7 +449,9 @@
         state.filters.period_start = psInp.value;
         state.filters.period_end = peInp.value;
       }
-      if (!scopeUnsupported) {
+      if (scopeUnsupported) {
+        clearUnsupportedScopeFilters(state.activeView);
+      } else {
         state.filters.dim_key = dimSel.value;
         state.filters.dim_node = nodeSel.value;
         state.filters.dimension_as_of = asofSel.value;
@@ -494,9 +512,7 @@
     } else if (viewId.startsWith("m:")) {
       state.parentNav = "modules";
     }
-    if (!isWarehouseSupported(viewId) && state.filters.warehouse) {
-      state.filters.warehouse = "";
-    }
+    clearUnsupportedScopeFilters(viewId);
     state.activeView = viewId;
     global.scrollTo({ top: 0, behavior: "auto" });
     loadActiveView();
@@ -784,6 +800,10 @@
           isDemo: () => isDemoNow(),
           getFilters: () => Object.assign({}, state.filters),
           goTab: (tabId) => {
+            if (tabId === "alerts") {
+              openMobileAlertsSheet();
+              return;
+            }
             if (PRIMARY_NAV_IDS.has(tabId) || MORE_SUBVIEWS.has(tabId)) {
               goView(tabId);
               return;
@@ -800,7 +820,25 @@
             );
             UI().openSheet("打开完整工作台", [tip, link]);
           },
-          openAttribution: (sku) => UI().openAttributionSheet(state.filters, sku || "", ""),
+          openMcpGuide: () => {
+            const p1 = UI().el(
+              "p",
+              "",
+              "手机端专注快速看数与追问；如需在电脑端 Claude / Cursor / WorkBuddy 接入本机只读 MCP 查账，请使用电脑浏览器访问驾驶舱右上角「连接电脑 AI 助手」获取只读密钥与配置片段。",
+            );
+            const deskLink = UI().el("a", "m-btn-primary", "打开电脑版获取 MCP 配置 →");
+            deskLink.setAttribute("href", API().withDemo("/cockpit?desktop=1"));
+            deskLink.style.display = "block";
+            deskLink.style.textAlign = "center";
+            deskLink.style.textDecoration = "none";
+            UI().openSheet("连接电脑 AI 助手（MCP）", [p1, deskLink]);
+          },
+          openAttribution: (sku, scopeFilters) =>
+            UI().openAttributionSheet(
+              scopeFilters && typeof scopeFilters === "object" ? scopeFilters : state.filters,
+              sku || "",
+              "",
+            ),
           openReceipt: (docRef) => {
             if (docRef) UI().openDetailSheet(docRef, "");
           },
@@ -862,6 +900,58 @@
       box.appendChild(setupLink);
       $("m-main").replaceChildren(box);
     }
+  }
+
+  function openMobileAlertsSheet() {
+    const loading = UI().el("div", "m-loading", "正在加载风险预警雷达…");
+    UI().openSheet("经营风险预警", [loading]);
+    const cleanF = Object.assign({}, state.filters, {
+      dim_node: "",
+      warehouse: "",
+      category: "",
+      sku: "",
+    });
+    API()
+      .get("/api/workbench/alerts", cleanF)
+      .then((al) => {
+        const items = Array.isArray(al && al.active_alerts) ? al.active_alerts : [];
+        const nodes = [];
+        if (!items.length) {
+          nodes.push(UI().el("p", "", "截至当前截数日，权限范围内暂无待处理风险预警。"));
+        } else {
+          const sum = (al && al.summary) || {};
+          nodes.push(
+            UI().el(
+              "p",
+              "m-sub",
+              `共 ${sum.active_count || items.length} 项待处理风险（其中高危 ${sum.critical_count || 0} 项）。`,
+            ),
+          );
+          items.slice(0, 12).forEach((it) => {
+            const card = UI().el("div", "m-card");
+            const sev = it.severity === "critical" ? "高危" : "关注";
+            card.appendChild(
+              UI().el("strong", "", `[${sev} · ${it.category_label || "预警"}] ${it.title || ""}`),
+            );
+            if (it.suggested_action) {
+              card.appendChild(UI().el("p", "m-sub", `建议：${it.suggested_action}`));
+            }
+            nodes.push(card);
+          });
+        }
+        const deskLink = UI().el("a", "m-btn-ghost", "去电脑版批量派单/闭环 →");
+        deskLink.setAttribute("href", API().withDemo("/cockpit?desktop=1"));
+        deskLink.style.display = "block";
+        deskLink.style.textAlign = "center";
+        deskLink.style.textDecoration = "none";
+        nodes.push(deskLink);
+        UI().openSheet("经营风险预警", nodes);
+      })
+      .catch((err) => {
+        UI().openSheet("经营风险预警", [
+          UI().el("p", "", `加载风险预警失败：${err && err.message ? err.message : String(err)}`),
+        ]);
+      });
   }
 
   document.addEventListener("DOMContentLoaded", boot);

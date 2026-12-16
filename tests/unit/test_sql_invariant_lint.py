@@ -43,7 +43,6 @@ _STD_SALES_ORDER_STATUS_ALLOWLIST: dict[tuple[str, str], str] = {
         "issue_detail_link",
     ): "单号签发详情链路按 doc_no 定位原单（支持未过账/挂起原单追查）",
     ("api/cockpit_queries.py", "query_bootstrap"): "引导页扫描可用月份及全量品类选项",
-    ("api/cockpit_queries_core.py", "resolve_filters"): "默认日期探测取 MAX(business_date)",
     (
         "api/cockpit_queries_core.py",
         "table_has_rows",

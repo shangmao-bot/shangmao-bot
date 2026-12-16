@@ -35,8 +35,10 @@ from shangmao.remote_brain.client import (
     RemoteBrainClient,
     RemoteBrainCredentials,
     RemoteBrainOfflineError,
+    RemoteBrainUrlError,
     is_zero_egress_locked,
     validate_cloud_base_url,
+    validate_remote_brain_key_path,
 )
 from shangmao.sales.local_fallback_lists import (
     OpportunityRowRecord,
@@ -157,14 +159,16 @@ def _compute_ar_overdue_bucket(
         bal_i = int(bal or 0)
         if bal_i <= 0:
             continue
-        if str(ov_src or "") in ("erp_native", "term_derived"):
-            if int(ov3 or 0) > 0:
+        if str(ov_src or "") in ("erp_native", "term_derived") and all(
+            x is not None for x in (ov1, ov2, ov3, ovu)
+        ):
+            if int(ov3) > 0:
                 max_overdue_days = max(max_overdue_days, 61)
-            elif int(ov2 or 0) > 0:
+            elif int(ov2) > 0:
                 max_overdue_days = max(max_overdue_days, 31)
-            elif int(ov1 or 0) > 0:
+            elif int(ov1) > 0:
                 max_overdue_days = max(max_overdue_days, 1)
-            elif int(ovu or 0) > 0:
+            elif int(ovu) > 0:
                 has_unknown = True
             continue
         debtors.append((int(cid), sdate, bal_i, term))
@@ -362,8 +366,10 @@ def save_remote_brain_config(
     is_enabled: bool,
     updated_by: str,
     last_engine_version: str = "",
+    config_dir: Path | None = None,
 ) -> None:
     normalized_url = validate_cloud_base_url(cloud_base_url)
+    validated_key = validate_remote_brain_key_path(key_file_ref, config_dir=config_dir)
     session.execute(
         text(
             """
@@ -391,7 +397,7 @@ def save_remote_brain_config(
             "url": normalized_url,
             "iid": instance_id,
             "fp": pubkey_fingerprint,
-            "kref": key_file_ref,
+            "kref": str(validated_key),
             "en": is_enabled,
             "ver": last_engine_version,
             "actor": updated_by,
@@ -409,7 +415,10 @@ def _build_client_from_db(
     cfg = load_remote_brain_config(session, tenant_id)
     if cfg is None or not cfg["is_enabled"] or not cfg["cloud_base_url"] or not cfg["instance_id"]:
         return None
-    key_path = Path(cfg["key_file_ref"])
+    try:
+        key_path = validate_remote_brain_key_path(cfg["key_file_ref"], config_dir=config_dir)
+    except RemoteBrainUrlError:
+        return None
     creds = RemoteBrainCredentials(
         base_url=cfg["cloud_base_url"],
         instance_id=cfg["instance_id"],

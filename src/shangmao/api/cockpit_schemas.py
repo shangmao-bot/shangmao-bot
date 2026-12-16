@@ -220,15 +220,20 @@ class AdvisorSignal(BaseModel):
     """仅供本地组装。销售变化是相对上期净销的百分比，比率变化是百分点。"""
 
     code: Literal[
-        "revenue_mom", "revenue_yoy", "gross_margin_rate", "return_rate",
-        "sku_distribution_rate", "store_churn_rate", "ar_overdue_ratio", "store_active_rate"
+        "revenue_mom",
+        "revenue_yoy",
+        "gross_margin_rate",
+        "return_rate",
+        "sku_distribution_rate",
+        "store_churn_rate",
+        "ar_overdue_ratio",
+        "store_active_rate",
     ]
     delta: Decimal | None = None
     high_risk: bool = False
     entity: tuple[Literal["STORE", "SKU", "CAT"], str] | None = None
     denominator: Literal[
-        "baseline_net_sales", "covered_sales", "gross_sales",
-        "stores", "receivables"
+        "baseline_net_sales", "covered_sales", "gross_sales", "stores", "receivables"
     ]
 
 
@@ -303,6 +308,9 @@ class AdvisorScope(BaseModel):
     category: str | None = Field(default=None, max_length=160)
     sku: str | None = Field(default=None, max_length=160)
     store_key: str | None = Field(default=None, max_length=256)
+    forbid_remote: bool = False
+    forbid_paid: bool = False
+    forbid_polish: bool = False
 
 
 class AdvisorChatRequest(BaseModel):
@@ -317,7 +325,8 @@ class AdvisorChatRequest(BaseModel):
     # v1.7.0 智能分流与防伪造确认凭证（前端仅允许传空/user_confirmed/auto_standard_rule）
     prev_scope: AdvisorScope | None = None
     prev_intent: str | None = Field(default=None, max_length=40)
-    prev_turn_ts: int | None = Field(default=None, ge=0)
+    prev_turn_ts: int | float | None = Field(default=None, ge=0)
+    origin_source: Literal["", "manual", "card"] = ""
     followup_focus: Literal[
         "",
         "store_drilldown",
@@ -333,6 +342,9 @@ class AdvisorChatRequest(BaseModel):
     chosen_tier: Literal["standard", "expert"] | None = None
     credit_limit_cents: int | None = Field(default=None, ge=0)
     expected_config_version: int | None = Field(default=None, ge=1)
+    forbid_remote: bool = False
+    forbid_paid: bool = False
+    forbid_polish: bool = False
 
 
 class AdvisorChatResponse(BaseModel):
@@ -367,6 +379,7 @@ class AdvisorChatResponse(BaseModel):
     role_boundaries: list[str] = Field(default_factory=list)
     judgment_context: list[AdvisorKnowledgeItem] = Field(default_factory=list)
     query_scope: AdvisorScope | None = None
+    cloud_job_id: str | None = None
     cloud_job_token: str | None = None
     cloud_poll_after_ms: int | None = None
     cloud_credits_charged: int | None = None
@@ -404,6 +417,7 @@ class CloudAdvisorSettingsRequest(BaseModel):
     per_user_daily_credit_cap: int | None = Field(default=None, ge=0, le=50_000)
     admin_auto_expert_enabled: bool | None = None
     admin_auto_expert_daily_cap: int | None = Field(default=None, ge=0, le=10_000)
+    role_lens: Literal["boss", "finance", "sales", "ops", "scm"] | None = None
 
 
 class CloudAdvisorByokRequest(BaseModel):

@@ -70,10 +70,10 @@ _MONEY_CN_RE = re.compile(
     r"[一二三四五六七八九十百千万两零]+(?:点[零一二三四五六七八九]+)?"
     r"\s*(?:亿元|万元|千元|百元|元|块钱|块|亿|万)"
 )
-# 带业务上下文词的金额/成本数字：保留前缀词（如"进价是 "）仅掩码数值部分
+# 带业务上下文词的金额/成本数字：保留前缀词（含穿插实体占位符）仅掩码数值（Z-P1-09）
 _MONEY_CONTEXT_RE = re.compile(
     r"((?:进价|成本价|成本|单价|售价|报价|底价|毛利|利润|余额|欠款|回款|应收)"
-    r"\s*(?:[:：]|是|为|大概|大约|约|在)?\s*)"
+    r"(?:[\s,:：、/—\-]|是|为|大概|大约|约|在|的|按|约合|⟦[A-Z_]+\d+⟧){0,12})"
     r"(\d+(?:,\d{3})*(?:\.\d+)?)"
 )
 _COMMA_NUM_RE = re.compile(r"(?<!\d)\d{1,3}(?:,\d{3})+(?:\.\d+)?(?!\d)")
@@ -462,7 +462,9 @@ def _apply_regex_skipping_placeholders(
 
     def _sub(m: re.Match[str]) -> str:
         nonlocal count
-        if _overlaps_placeholder(m.start(), m.end()):
+        check_s = m.start(2) if keep_group_1 else m.start()
+        check_e = m.end(2) if keep_group_1 else m.end()
+        if _overlaps_placeholder(check_s, check_e):
             return m.group(0)
         count += 1
         idx = counters.get(prefix, 0) + 1
@@ -642,6 +644,62 @@ def sanitize_prompt_texts(
             patterns_masked += pat_cnt
 
         redacted_list.append(cur)
+
+    # 3) 跨字段金额上下文防逃逸（Z-P1-09）：如 ["进价是", "32.8"] 或 ["进价是", "⟦P1⟧", "32.8"]
+    if len(redacted_list) >= 2:
+        r_parts: list[str] = []
+        r_spans: list[tuple[int, int]] = []
+        r_cur = 0
+        for idx, cur_text in enumerate(redacted_list):
+            if idx > 0:
+                r_parts.append("\n")
+                r_cur += 1
+            rs = r_cur
+            r_parts.append(cur_text)
+            r_cur += len(cur_text)
+            r_spans.append((rs, r_cur))
+        r_joined = "".join(r_parts)
+        r_protected = [(pm.start(), pm.end()) for pm in _PLACEHOLDER_RE.finditer(r_joined)]
+
+        def _field_idx_of(pos: int) -> int | None:
+            for fi, (fs, fe) in enumerate(r_spans):
+                if fs <= pos < fe:
+                    return fi
+            return None
+
+        amt_split_repls: dict[int, list[tuple[int, int, str]]] = {}
+        for m in _MONEY_CONTEXT_RE.finditer(r_joined):
+            num_s, num_e = m.start(2), m.end(2)
+            if any(num_s < pe and num_e > ps for ps, pe in r_protected):
+                continue
+            kw_fi = _field_idx_of(m.start(1))
+            num_fi = _field_idx_of(num_s)
+            if kw_fi is None or num_fi is None or kw_fi == num_fi:
+                continue
+            fs, fe = r_spans[num_fi]
+            if num_e > fe:
+                continue
+            amt_idx = counters.get("AMT_SPLIT", 0) + 1
+            counters["AMT_SPLIT"] = amt_idx
+            patterns_masked += 1
+            tok = f"⟦AMT_SPLIT_{amt_idx}⟧"
+            token_to_term[tok] = m.group(2)
+            amt_split_repls.setdefault(num_fi, []).append((num_s - fs, num_e - fs, tok))
+
+        for fi, repls in amt_split_repls.items():
+            src_f = redacted_list[fi]
+            repls.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+            rebuilt_f: list[str] = []
+            pos_f = 0
+            for ls, le, tok in repls:
+                if le <= pos_f:
+                    continue
+                if ls > pos_f:
+                    rebuilt_f.append(src_f[pos_f:ls])
+                rebuilt_f.append(tok)
+                pos_f = le
+            rebuilt_f.append(src_f[pos_f:])
+            redacted_list[fi] = "".join(rebuilt_f)
 
     summary = SanitizationResult(
         redacted_text=redacted_list[0] if redacted_list else "",

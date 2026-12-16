@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal
@@ -44,18 +45,14 @@ from shangmao.reconcile.metrics import return_coverage_for_period
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def query_products(
-    session: Session, viewer: ViewerContext, filters: CockpitFilters
-) -> TabEnvelope:
+def query_products(session: Session, viewer: ViewerContext, filters: CockpitFilters) -> TabEnvelope:
     _l1_ok, missing = _l1_ready(session, viewer)
     if not table_has_rows(session, viewer, "std_products") and "std_products" not in missing:
         missing.append("std_products")
     disc = _same_session_disclosure(
         session,
         viewer.tenant_id,
-        caliber_note=(
-            f"商品铺货与动销（期间 {filters.period_label}；剔除赠品行）"
-        ),
+        caliber_note=(f"商品铺货与动销（期间 {filters.period_label}；剔除赠品行）"),
         dim_key=filters.dim_key,
     )
     if missing:
@@ -86,9 +83,10 @@ def query_products(
     cte, params = _filtered_sales_base_sql(viewer, filters, include_cost=can_cost)
     as_of_d = date.fromisoformat(filters.as_of_date)
     gp_cols = gp1_agg_select_sql("fl", round_int=True) if can_cost else ""
-    sku_rows = session.execute(
-        text(
-            f"""
+    sku_rows = (
+        session.execute(
+            text(
+                f"""
             {cte}
             SELECT fl.sku,
                    fl.product_name,
@@ -107,9 +105,12 @@ def query_products(
             GROUP BY fl.sku, fl.product_name, fl.base_category
             ORDER BY gross_dec DESC, net_dec DESC
             """
-        ),
-        params,
-    ).mappings().all()
+            ),
+            params,
+        )
+        .mappings()
+        .all()
+    )
 
     w7_start_d = as_of_d - timedelta(days=6)
     w7_end_excl_d = as_of_d + timedelta(days=1)
@@ -119,21 +120,24 @@ def query_products(
         period_end=w7_end_excl_d.isoformat(),
     )
     cte7, params7 = _filtered_sales_base_sql(viewer, w7_filters, include_cost=False)
-    net_7d_rows = session.execute(
-        text(
-            f"""
+    net_7d_rows = (
+        session.execute(
+            text(
+                f"""
             {cte7}
             SELECT fl.sku, SUM(fl.net_amount) AS net_7d_dec
             FROM filtered_lines fl
             WHERE fl.sku IS NOT NULL
             GROUP BY fl.sku
             """
-        ),
-        params7,
-    ).mappings().all()
+            ),
+            params7,
+        )
+        .mappings()
+        .all()
+    )
     net_7d_by_sku = {
-        str(r["sku"]): round_cents_decimal(Decimal(str(r["net_7d_dec"] or 0)))
-        for r in net_7d_rows
+        str(r["sku"]): round_cents_decimal(Decimal(str(r["net_7d_dec"] or 0))) for r in net_7d_rows
     }
     ret_cov_w7 = return_coverage_for_period(
         session,
@@ -141,9 +145,7 @@ def query_products(
         w7_start_d.isoformat(),
         w7_end_excl_d.isoformat(),
     )
-    has_unalloc_hdr_ret_w7, _, _ = _unallocated_header_return_scope(
-        session, viewer, w7_filters
-    )
+    has_unalloc_hdr_ret_w7, _, _ = _unallocated_header_return_scope(session, viewer, w7_filters)
     tracks_sales_lines_w7 = bool(
         session.scalar(
             text(
@@ -154,12 +156,10 @@ def query_products(
         )
     )
     w7_covered_days = len(ret_cov_w7.get("covered_dates") or [])
-    w7_sales_ok = bool(ret_cov_w7.get("comparable")) if tracks_sales_lines_w7 else (
-        w7_covered_days >= 7
+    w7_sales_ok = (
+        bool(ret_cov_w7.get("comparable")) if tracks_sales_lines_w7 else (w7_covered_days >= 7)
     )
-    recent_7d_ok = (
-        bool(ret_cov_w7["complete"]) and w7_sales_ok and not has_unalloc_hdr_ret_w7
-    )
+    recent_7d_ok = bool(ret_cov_w7["complete"]) and w7_sales_ok and not has_unalloc_hdr_ret_w7
 
     ret_cov_prod = return_coverage_for_period(
         session, viewer.tenant_id, filters.period_start, filters.period_end
@@ -301,9 +301,10 @@ def query_products(
         )
 
     # 品类级贡献与铺货汇总（应对数千 SKU 目录，先看品类大盘再钻单品）
-    cat_agg_rows = session.execute(
-        text(
-            f"""
+    cat_agg_rows = (
+        session.execute(
+            text(
+                f"""
             {cte}
             SELECT fl.base_category AS category,
                    COUNT(DISTINCT CASE WHEN fl.kind = 'sale' THEN fl.sku END) AS sku_count,
@@ -320,9 +321,12 @@ def query_products(
             ORDER BY net_dec DESC, gross_dec DESC
             LIMIT 20
             """
-        ),
-        params,
-    ).mappings().all()
+            ),
+            params,
+        )
+        .mappings()
+        .all()
+    )
     category_summary: list[dict[str, Any]] = []
     for cr in cat_agg_rows:
         c_net = round_cents_decimal(Decimal(str(cr["net_dec"] or 0))) if sku_net_ok else None
@@ -392,9 +396,7 @@ def query_products(
         ).all()
         st_map: dict[str, dict[str, int]] = {}
         for sk, dt_s, ndec in st_raw:
-            st_map.setdefault(str(sk), {})[str(dt_s)] = round_cents_decimal(
-                Decimal(str(ndec or 0))
-            )
+            st_map.setdefault(str(sk), {})[str(dt_s)] = round_cents_decimal(Decimal(str(ndec or 0)))
         miss_d_set = set(ret_cov_prod["missing_dates"])
         for sk in trend_skus:
             dvals = [
@@ -587,9 +589,10 @@ def query_products(
     if top_a_specs:
         top_a_codes = [s[0] for s in top_a_specs]
         top_a_name_map = dict(top_a_specs)
-        store_sku_rows = session.execute(
-            text(
-                f"""
+        store_sku_rows = (
+            session.execute(
+                text(
+                    f"""
                 {cte},
                 {_STORE_LATEST_ROUTE_CTE},
                 canon_terminals AS MATERIALIZED (
@@ -625,9 +628,12 @@ def query_products(
                 ORDER BY period_gross_dec DESC
                 LIMIT 60
                 """
-            ),
-            {**params, "top_a_codes": top_a_codes},
-        ).mappings().all()
+                ),
+                {**params, "top_a_codes": top_a_codes},
+            )
+            .mappings()
+            .all()
+        )
         for r in store_sku_rows:
             bought_set = {str(s) for s in (r["bought_skus"] or [])}
             missing_codes = [c for c in top_a_codes if c not in bought_set]
@@ -700,8 +706,7 @@ def query_efficiency(
         session,
         viewer.tenant_id,
         caliber_note=(
-            f"业务员人效分析（期间 {filters.period_label}；"
-            "共管门店在团队总额中严格去重）"
+            f"业务员人效分析（期间 {filters.period_label}；共管门店在团队总额中严格去重）"
         ),
         dim_key=filters.dim_key,
     )
@@ -710,9 +715,10 @@ def query_efficiency(
             can_cost = viewer.role in COST_VISIBLE_ROLES
             cte, params = _filtered_sales_base_sql(viewer, filters, include_cost=can_cost)
             gp_sql = gp1_agg_select_sql("fl", round_int=True) if can_cost else ""
-            ot_rows = session.execute(
-                text(
-                    f"""
+            ot_rows = (
+                session.execute(
+                    text(
+                        f"""
                     {cte},
                     latest_ord_sp AS (
                         SELECT DISTINCT ON (payload->>'doc_no')
@@ -745,9 +751,12 @@ def query_efficiency(
                     GROUP BY rep_name
                     ORDER BY gross_dec DESC
                     """
-                ),
-                params,
-            ).mappings().all()
+                    ),
+                    params,
+                )
+                .mappings()
+                .all()
+            )
             rep_rows_ot: list[dict[str, Any]] = []
             for r in ot_rows:
                 gc = round_cents_decimal(Decimal(str(r["gross_dec"] or 0)))
@@ -838,9 +847,7 @@ def query_efficiency(
 
     is_sales = viewer.role == "sales"
     can_cost = viewer.role in COST_VISIBLE_ROLES
-    rep_filter_sql = (
-        " AND a.rep_user_id = current_setting('app.user_id', true)" if is_sales else ""
-    )
+    rep_filter_sql = " AND a.rep_user_id = current_setting('app.user_id', true)" if is_sales else ""
 
     # 先对同一 (rep_user_id, customer_id) 去重，防止多品线归属导致单人内部重复计数
     assign_rows = session.execute(
@@ -881,9 +888,10 @@ def query_efficiency(
 
     cte, params = _filtered_sales_base_sql(viewer, filters, include_cost=can_cost)
     gp_sql = gp1_agg_select_sql("fl", round_int=True) if can_cost else ""
-    rep_sales_rows = session.execute(
-        text(
-            f"""
+    rep_sales_rows = (
+        session.execute(
+            text(
+                f"""
             {cte},
             active_assign AS (
                 SELECT DISTINCT a.rep_user_id, a.customer_id
@@ -910,9 +918,12 @@ def query_efficiency(
             GROUP BY aa.rep_user_id
             ORDER BY net_dec DESC, aa.rep_user_id
             """
-        ),
-        params,
-    ).mappings().all()
+            ),
+            params,
+        )
+        .mappings()
+        .all()
+    )
 
     # 门店生命周期按终端汇总（仅一次查询）
     lc = store_lifecycle(
@@ -1001,9 +1012,34 @@ def query_efficiency(
         else (False, set(), set())
     )
     ret_eff_ok = bool(ret_cov_eff["complete"]) and not has_unalloc_eff
+    display_by_rep: dict[str, str] = {}
+    if viewer.role in {"boss", "admin"}:
+        user_rows = session.execute(
+            text(
+                "SELECT username, display_name, sales_rep_id"
+                " FROM sys_users WHERE tenant_id = :t AND is_active = TRUE"
+            ),
+            {"t": viewer.tenant_id},
+        ).all()
+        for uname, dname, srep in user_rows:
+            dn = str(dname or "").strip()
+            if not dn:
+                continue
+            if srep and str(srep).strip():
+                display_by_rep[str(srep).strip()] = dn
+            if uname and str(uname).strip():
+                display_by_rep.setdefault(str(uname).strip(), dn)
+    elif is_sales:
+        raw_dn = getattr(viewer, "display_name", None)
+        dn_self = str(raw_dn or "").strip()
+        if dn_self:
+            display_by_rep.setdefault(viewer.user_id, dn_self)
+
     rep_rows: list[dict[str, Any]] = []
     for r in rep_sales_rows:
         rid = str(r["rep_user_id"])
+        short_default = re.split(r"[（(]", rid, maxsplit=1)[0].strip() or rid
+        rep_disp = display_by_rep.get(rid, short_default)
         managed_terms = rep_terminals.get(rid, set())
         managed_cnt = len(managed_terms)
         ord_terms = int(r["ordered_terminals"] or 0)
@@ -1022,6 +1058,7 @@ def query_efficiency(
 
         row_item: dict[str, Any] = {
             "rep_user_id": rid,
+            "rep_display_name": rep_disp,
             "managed_terminals": managed_cnt,
             "ordered_terminals": ord_terms,
             "terminal_open_rate_pct": safe_ratio_pct(ord_terms, managed_cnt),
@@ -1162,6 +1199,43 @@ def query_efficiency(
         else ([], None, None)
     )
 
+    ranking_out: list[dict[str, Any]] = []
+    if ret_eff_ok:
+        rank_source = sorted(
+            (r for r in rep_rows if r.get("net_sales_cents") is not None),
+            key=lambda x: (-int(x["net_sales_cents"]), str(x["rep_user_id"])),
+        )
+        net_counts: dict[int, int] = {}
+        for sr in rank_source:
+            nv = int(sr["net_sales_cents"])
+            net_counts[nv] = net_counts.get(nv, 0) + 1
+        asc_nets = sorted(
+            rank_source, key=lambda x: (int(x["net_sales_cents"]), str(x["rep_user_id"]))
+        )
+        bottom_rank_by_val: dict[int, int] = {}
+        for b_pos, b_sr in enumerate(asc_nets, start=1):
+            b_nv = int(b_sr["net_sales_cents"])
+            if b_nv not in bottom_rank_by_val:
+                bottom_rank_by_val[b_nv] = b_pos
+        cur_rank = 0
+        prev_net: int | None = None
+        for pos_idx, sr in enumerate(rank_source, start=1):
+            nv = int(sr["net_sales_cents"])
+            if prev_net is None or nv != prev_net:
+                cur_rank = pos_idx
+                prev_net = nv
+            ranking_out.append(
+                {
+                    "rep_user_id": sr["rep_user_id"],
+                    "rep_display_name": sr.get("rep_display_name") or sr["rep_user_id"],
+                    "net_sales_cents": nv,
+                    "rank": cur_rank,
+                    "bottom_rank": bottom_rank_by_val[nv],
+                    "tied": net_counts[nv] > 1,
+                    "tied_count": net_counts[nv],
+                }
+            )
+
     return TabEnvelope(
         tab="efficiency",
         meta=_meta(viewer, filters),
@@ -1170,19 +1244,11 @@ def query_efficiency(
             "scope": "team",
             "team_kpi": team_kpi,
             "quadrant": {"items": quad_items, "x_median": x_med, "y_median": y_med},
-            "ranking": (
-                [
-                    {"rep_user_id": r["rep_user_id"], "net_sales_cents": r["net_sales_cents"]}
-                    for r in rep_rows
-                ]
-                if ret_eff_ok
-                else []
-            ),
+            "ranking_metric": "net_sales_cents" if ret_eff_ok else None,
+            "ranking": ranking_out,
             "week_labels": week_labels,
             "weekly_matrix": rep_weekly_matrix,
             "rep_rows": rep_rows,
         },
         disclosure=_disclosure_out(disc, viewer),
     )
-
-

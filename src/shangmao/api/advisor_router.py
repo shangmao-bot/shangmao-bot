@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import re
+import time
 import unicodedata
 from dataclasses import dataclass
 from typing import Literal
@@ -114,15 +115,124 @@ _DIALECT_AND_TYPO_MAP: tuple[tuple[str, str], ...] = (
     ("铺市", "铺货"),
 )
 
-# Step 1：整句否定（明确只要本地数字/不要分析），除非后续紧跟明确归因词
-_NEGATION_FORCE_LOCAL_RE = re.compile(
+# Step 1：把“双否定（不要只报数字 / 并不是不让上云）”“禁远端/仅本地”
+# “禁扣费/禁花钱”“禁分析/仅看数”拆开独立判定。
+# 明确禁止上云、禁止扣分、仅限本机直查的指令属于单向减权约束，绝不能被后续“为什么/给建议”覆盖。
+_DOUBLE_NEG_ONLY_RE = re.compile(
+    r"(?:不要|别|不是|并非|不能|勿|莫)\s*(?:只|光|单|仅)"
+    r"(?:要|看|报|给|查|出|列|说|展示|提供)?(?:数字|数据|结果|明细|名单|数|账)?"
+)
+_DOUBLE_NEG_ALLOW_RE = re.compile(
+    r"(?:并不是|并非|不是|也不是)\s*"
+    r"(?:不让|不许|不准|不能|不允许|不想|不愿|不愿意|不肯|不打算|舍不得)\s*"
+    r"(?:上云|用云端|走云端|调云端|云服务|联网|外发|扣积分|扣分|花积分|花钱|付费|收费|分析|诊断)?"
+)
+_EPISTEMIC_OR_SYMPTOM_NEG_RE = re.compile(
+    r"不(?:知道|清楚|明白|了解|懂|确定|晓得|赚钱|挣钱|拿货|进货|订货|要货|动销|回款|增长|达标|够卖)"
+    r"|(?:卖|销|铺|货发)不出去"
+)
+_FORBID_REMOTE_LOCAL_ONLY_RE = re.compile(
+    r"(?:"
+    r"(?:只|仅|光|单|纯|全|一律|必须|务必)(?:限|用|走|看|查|要|在|留(?:在)?|跑(?:在)?)?"
+    r"(?:本地|本机|离线|断网|脱机|内网|单机)"
+    r"|(?:本地|本机|离线|断网|脱机|单机)(?:直查|模式|运行|回答|核算|计算|处理|看账|查询)"
+    r"|看本机数字就行"
+    r"|(?:就在|留在|不出|别出|勿出|不离开|别离开)(?:本地|本机|电脑|内网|局域网)"
+    r"|(?:不要|别|不|严禁|禁止|不许|不准|不得|不能|请勿|切勿|勿)(?:外发|外传|联网|上外网|出本机|出本地)"
+    r")"
+)
+_CLAUSE_PROHIBIT_NEG_RE = re.compile(
+    r"(?:"
+    r"严禁|禁止|禁|绝不|决不|绝对不|千万别|千万不|万万不|请勿|切勿|勿|莫|"
+    r"不要|别|不许|不准|不得|不能|不可|不允许|不让|不想|不愿|不愿意|不打算|不肯|舍不得|"
+    r"拒绝|不用|无需|不必|免得|省得"
+    r"|不(?:上|走|用|调|连|发|传|出|给|送|让|扣|花|动|收|付|耗|消)"
+    r")"
+)
+_REMOTE_EGRESS_CONCEPT_RE = re.compile(
+    r"(?:"
+    r"上云|走云端|用云端|调云端|云端|云服务|云平台|云参谋|云模型|云接口|云上|云会诊|"
+    r"联网|上外网|连外网|外网|公网|互联网|外发|外传|外送|"
+    r"第三方|外部(?:平台|服务|模型|接口|系统|服务器|网络)|发往外部|调外部|"
+    r"远程(?:服务|模型|平台|接口)|"
+    r"离开(?:电脑|本机|本地|内网|局域网)|出(?:本机|本地|内网)|"
+    r"(?:发|传|送|上传|提交|同步)(?:到|给|往|向|至)?(?:云|外网|公网|第三方|外部)"
+    r")"
+)
+_DATA_NOUN_EGRESS_RE = re.compile(
+    r"(?:数据|账本|账目|台账|明细|隐私|资料)[^，,。；;！？!?\n]{0,12}?"
+    r"(?:传出去|发出去|送出去|流出去|给外人|给别人)"
+    r"|(?:传出去|发出去|送出去)"
+)
+_PAID_CREDIT_CONCEPT_RE = re.compile(
+    r"(?:积分|参谋分|扣分|扣费|付费|收费(?:服务|功能|模式|分析|通道)?|有偿(?:服务)?)"
+)
+_PAID_MONEY_ACTION_RE = re.compile(r"(?:花|掏|扣|动|动用|收|付|消费|消耗|用掉|支出|产生)")
+_PAID_MONEY_OBJECT_RE = re.compile(
+    r"(?:钱|一[分毛块]钱?|半[分毛]钱?|分文|余额|账户余额|账上余额|额度|费用|开销)"
+)
+_THIRD_PARTY_SUBJECT_RE = re.compile(r"(?:客户|门店|终端|消费者|买家|老板们)")
+_ZERO_CREDIT_RE = re.compile(r"(?:零积分|0积分|0费用|零费用|免费模式)")
+_EXPLICIT_RESTRICTION_RESET_RE = re.compile(
+    r"(?:^(?:新问题|换个问题|重新问|另问一个|开启新对话)"
+    r"|(?:允许|可以|开启|恢复|同意)(?:上云|走云端|用云端|云端分析|扣积分|扣分|花钱|付费))"
+)
+_CONTINUATION_FOLLOWUP_RE = re.compile(
+    r"(?:^那(?!么)|^(?:它|另外|还有|再看看|接着|继续|顺着|沿用|照着|就着|延续|接上文|接上面)|"
+    r"(?:接着|继续|顺着|基于|按|沿用|照着|就着|延续)(?:刚才|刚刚|上面|上文|上一轮|上一问|前一问|前一条|前面|上次|上回)|"
+    r"(?:刚才|刚刚|上次|上回|前一问|上一问)(?:说的|讲的|那条|那个|那套|的话|的问题))"
+)
+_FORBID_ANALYSIS_RE = re.compile(
     r"(?:不用分析|别分析|不要分析|不用诊断|别诊断|不要诊断|不需要分析|不需要诊断|"
     r"只要数字|只看数|只要数据|只看数据|只要结果|只要明细|只要名单|只查数|只查一下|"
-    r"不要建议|不用建议|别给建议|不需要建议|别废话|不用展开|不要展开|不要废话|"
-    r"不要花积分|别扣分|别扣积分|不扣分|不扣积分|别走云端|不用云端|不要用云端|"
-    r"只要本地|仅查本地|本机直查就行|看本机数字就行)"
+    r"不要建议|不用建议|别给建议|不需要建议)"
 )
+_STYLE_TERSE_RE = re.compile(r"(?:别废话|不用展开|不要展开|不要废话)")
 _EXPLICIT_CAUSAL_AFTER_NEG_RE = re.compile(r"(?:为什么|什么原因|根因是什么|怎么解决|怎么破)")
+_ANALYZE_CAUSE_RE = re.compile(r"(?:分析|诊断|剖析|深挖|查明|找找|讲讲|说说).{0,12}原因")
+_CALIBER_FORMULA_FOLLOWUP_RE = re.compile(
+    r"(?:怎么算(?:的|出来)?(?=[，,。？！?\s]|$)|如何计算|计算公式|计算口径|统计口径|"
+    r"口径(?:是什么|怎么|说明)|数据(?:从哪|来源|出处)|(?:从)?哪(?:里|儿)来(?:的)?|"
+    r"来源是什么|退前.*销退|销售总额.*销退|毛销.*销退|净额.*(?:怎么|来源))"
+)
+_NO_LEDGER_EXPLICIT_RE = re.compile(
+    r"(?:"
+    r"(?:不用|不要|别|无需|不必|不需|切勿|严禁|勿|不)(?:去|要)?"
+    r"(?:查|查询|看|读取|调取|引用|依赖|使用|动用)"
+    r"(?:我(?:们|司)?|公司|本机|系统)?(?:的)?(?:真实|实际|当前|本机|系统)?"
+    r"(?:账本|账套|经营数据|真实数据|财务数据|报表|ERP|账)"
+    r"|(?:不涉及|脱离|无关)(?:公司)?真实(?:账本|数据)"
+    r")"
+)
+_FICTIONAL_PREMISE_RE = re.compile(
+    r"(?:纯假设|纯算术|纯数学|虚构(?:一个|一下|场景|案例|题|数据)?|"
+    r"假设一个虚构|这是一道(?:虚构|假设|纯假设))"
+)
+_HYPOTHETICAL_LEAD_RE = re.compile(r"(?:假设|假如|如果|设)")
+_HYPOTHETICAL_COST_NUM_RE = re.compile(
+    r"(?:进价|采购价|成本价?|进货价|拿货价)\s*(?:为|是|=|约)?\s*\d+(?:\.\d+)?"
+)
+_HYPOTHETICAL_PRICE_NUM_RE = re.compile(
+    r"(?:售价|卖价|零售价|出货价|销售价|卖)\s*(?:为|是|=|约)?\s*\d+(?:\.\d+)?"
+)
+
+
+def is_fictional_no_ledger_request(message: str) -> bool:
+    """判定是否为显式禁止查真实账本或纯假设/虚构题（严禁查库、严禁被本机报表覆盖或误扣云端积分）。"""
+    raw = str(message or "").strip()
+    if not raw:
+        return False
+    if _NO_LEDGER_EXPLICIT_RE.search(raw) is not None:
+        return True
+    if _FICTIONAL_PREMISE_RE.search(raw) is not None:
+        return True
+    return bool(
+        _HYPOTHETICAL_LEAD_RE.search(raw)
+        and _HYPOTHETICAL_COST_NUM_RE.search(raw)
+        and _HYPOTHETICAL_PRICE_NUM_RE.search(raw)
+        and not re.search(r"(?:我们|公司|本公司|账本|门店|客户|本月|上月|最近)", raw)
+    )
+
 
 # Step 2：精确闲聊/测试词集（仅当无问号且完全相等时命中，严禁子串匹配！）
 _EXACT_CHITCHAT_TEST_SET: frozenset[str] = frozenset(
@@ -264,7 +374,14 @@ _SHORT_FOLLOWUP_CUES: tuple[str, ...] = (
     "环比呢",
     "这个月呢",
     "那本月呢",
+    "那今天呢",
+    "今天呢",
+    "再往前一个月",
+    "往前一个月",
     "还有别的吗",
+)
+_PREV_MONTH_SHIFT_RE = re.compile(
+    r"(?:(?:再)?(?:往前|向前|朝前|往回|向回|朝回)(?:再)?(?:推|挪|移|倒|翻|查|看|算|数)?一?个?月|再上(?:一)?个?月)"
 )
 _SHORT_FOLLOWUP_CAUSAL_RE = re.compile(r"(?:为什么|为啥|啥原因|怎么破|怎么解决|怎么救|怎么挽回)")
 _OFFTOPIC_CHITCHAT_RE = re.compile(
@@ -320,6 +437,7 @@ _EXPERT_COMPLEX_RE = re.compile(
     r"(?:"
     # 1) 因果/根因/深度归因/诊断类
     r"为什么|为啥|啥原因|什么原因|原因是什么|哪些原因|根本原因|深层原因|核心原因|根因|归因|"
+    r"(?:分析|剖析|深挖|查明|找找|讲讲|说说).{0,12}原因|"
     r"深度诊断|全面诊断|系统诊断|全盘诊断|机制诊断|隐性逻辑|深度分析|系统分析|全面分析|深度复盘|经营复盘|"
     r"专家诊断|请专家|专家怎么看|行业专家|诊断.{0,12}(?:风险|隐患|问题|根因|原因|是否|存在|一下)|"
     r"到底.{0,10}(?:出|卡|错|怎么|哪|是)|哪个环节卡|出了什么问题|问题出在哪|瓶颈|漏洞在哪|致命隐患|隐患在哪|"
@@ -389,6 +507,17 @@ _PURE_FACT_ONLY_RE = re.compile(
 
 
 @dataclass(frozen=True)
+class UtteranceChannelDirectives:
+    """用户本句显式表达的通道、付费、润色与仅查数减权限制。"""
+
+    forbid_remote: bool = False
+    forbid_paid: bool = False
+    forbid_polish: bool = False
+    forbid_analysis: bool = False
+    matched_directive: str = ""
+
+
+@dataclass(frozen=True)
 class SmartRouteResult:
     """确定性 6 步口语路由判定结果。"""
 
@@ -401,6 +530,9 @@ class SmartRouteResult:
     is_complex_expert: bool = False
     force_local_fact: bool = False
     show_paid_cta: bool = False
+    forbid_remote: bool = False
+    forbid_paid: bool = False
+    forbid_polish: bool = False
     matched_business_term: str = ""
     matched_advisory_term: str = ""
     matched_expert_term: str = ""
@@ -418,13 +550,129 @@ class TurnPreprocessResult:
     inherited_context: bool = False
 
 
+GLOBAL_COMPANY_RESET_RE = re.compile(r"全公司|全盘|公司整体|公司总共|公司一共|总盘")
+STORE_SCOPE_RESET_RE = re.compile(r"全部门店|所有门店|全部客户|所有客户|各门店|不限门店")
+PRODUCT_SCOPE_RESET_RE = re.compile(
+    r"全部商品|所有商品|全部单品|所有单品|全部品项|所有品项|全品类|不限商品"
+)
 COMPANY_RESET_RE = re.compile(
-    r"全公司|全盘|公司整体|公司总共|公司一共|总盘|全部门店|全部商品|全部客户|所有门店|所有商品"
+    r"全公司|全盘|公司整体|公司总共|公司一共|总盘|"
+    r"全部门店|全部商品|全部客户|所有门店|所有商品|各门店|全品类|不限门店|不限商品"
 )
 
 
 def _has_company_reset_cue(cleaned: str) -> bool:
     return bool(COMPANY_RESET_RE.search(cleaned))
+
+
+def compute_turn_age_seconds(
+    prev_turn_ts: int | float | None, *, now_ts: float | None = None
+) -> float | None:
+    """统一计算上一轮时间戳距今秒数（保留负号以拒绝未来时间戳，严禁截断为 0）。"""
+    if prev_turn_ts is None:
+        return None
+    now_val = time.time() if now_ts is None else float(now_ts)
+    return now_val - float(prev_turn_ts)
+
+
+def _evaluate_followup_inheritance(
+    *,
+    cleaned: str,
+    effective_intent: str,
+    p_intent: str,
+    prev_turn_age_seconds: float | None,
+) -> tuple[bool, str]:
+    """预处理、智能分流与 BYOK 重算共用的单一多轮追问继承判据（严格 [0, 600] 秒）。"""
+    if (
+        not p_intent
+        or p_intent not in ai_advisor._VALID_EXPLICIT_INTENTS
+        or prev_turn_age_seconds is None
+        or not (0.0 <= float(prev_turn_age_seconds) <= 600.0)
+    ):
+        return False, effective_intent
+
+    is_anaphoric_followup = (
+        any(cue in cleaned for cue in _SHORT_FOLLOWUP_CUES)
+        and (
+            effective_intent in {"overview", p_intent}
+            or (p_intent == "growth_meta_diagnosis" and effective_intent == "inventory_expiry")
+        )
+    ) or (
+        effective_intent not in {"help", "connector_help"}
+        and (
+            cleaned.startswith(("那", "这", "它", "另外", "再看看"))
+            or cleaned.endswith(("呢", "呢？", "吗"))
+            or _PREV_MONTH_SHIFT_RE.search(cleaned) is not None
+        )
+        and effective_intent != "business_health_diagnosis"
+    )
+    has_anaphoric_entity_ref = bool(
+        re.search(
+            r"(?:这个|这款|该|此|上面(?:那个|这个)?)(?:商品|单品|品项|SKU|sku|产品|货品|品类|门店|客户|店)"
+            r"|(?:这家|那家|同一家|同一|还是这家|原|该|此)(?:门店|店|客户)?"
+            r"|它的|他的|她的|其(?:毛利|净销|销售|退货|库存|回款|应收)",
+            cleaned,
+        )
+    )
+    has_company_reset_cue = _has_company_reset_cue(cleaned)
+    has_continuation_cue = _CONTINUATION_FOLLOWUP_RE.search(cleaned) is not None
+    has_caliber_followup_cue = _CALIBER_FORMULA_FOLLOWUP_RE.search(cleaned) is not None
+    followup_eligible = (
+        (len(cleaned) <= 8 and is_anaphoric_followup)
+        or (len(cleaned) <= 14 and _PREV_MONTH_SHIFT_RE.search(cleaned) is not None)
+        or (
+            len(cleaned) <= 32
+            and has_anaphoric_entity_ref
+            and effective_intent not in {"help", "connector_help", "business_health_diagnosis"}
+        )
+        or (
+            len(cleaned) <= 28
+            and has_continuation_cue
+            and effective_intent not in {"help", "connector_help", "business_health_diagnosis"}
+        )
+        or (
+            len(cleaned) <= 44
+            and has_caliber_followup_cue
+            and effective_intent in {"overview", "margin_waterfall", "attribution", "expenses"}
+            and p_intent
+            in {
+                "overview",
+                "margin_waterfall",
+                "attribution",
+                "expenses",
+                "business_health_diagnosis",
+            }
+        )
+        or (len(cleaned) <= 16 and has_company_reset_cue and is_anaphoric_followup)
+    )
+    if not followup_eligible:
+        return False, effective_intent
+    resolved_intent = p_intent if effective_intent == "overview" else effective_intent
+    return True, resolved_intent
+
+
+def is_explicit_restriction_reset_utterance(message: str) -> bool:
+    """判断用户是否显式发起全新话题或明确解除上轮禁上云/禁付费限制。"""
+    cleaned, _ = _strip_polite_affixes(message)
+    if not cleaned:
+        return False
+    if _EXPLICIT_RESTRICTION_RESET_RE.search(cleaned) is not None:
+        return True
+    return _DOUBLE_NEG_ALLOW_RE.search(cleaned) is not None
+
+
+def is_continuation_utterance(message: str) -> bool:
+    """判断本句是否显式承接上一轮语境（用于单向继承禁付费/禁上云减权约束，不依赖短句字数上限）。"""
+    cleaned, _ = _strip_polite_affixes(message)
+    if not cleaned:
+        return False
+    if is_explicit_restriction_reset_utterance(message):
+        return False
+    if _CONTINUATION_FOLLOWUP_RE.search(cleaned) is not None:
+        return True
+    if any(cue in cleaned for cue in _SHORT_FOLLOWUP_CUES) and len(cleaned) <= 16:
+        return True
+    return _PREV_MONTH_SHIFT_RE.search(cleaned) is not None
 
 
 def preprocess_advisor_turn(
@@ -468,8 +716,13 @@ def preprocess_advisor_turn(
     is_pure_digits = compact_no_punct.isdigit() and not any(
         k in cleaned for k in ("单", "号", "年", "月")
     )
-    if is_pure_digits and not has_fresh_prev and not (
-        explicit_intent and explicit_intent.strip().lower() in ai_advisor._VALID_EXPLICIT_INTENTS
+    if (
+        is_pure_digits
+        and not has_fresh_prev
+        and not (
+            explicit_intent
+            and explicit_intent.strip().lower() in ai_advisor._VALID_EXPLICIT_INTENTS
+        )
     ):
         return TurnPreprocessResult(
             is_chitchat_or_empty=True,
@@ -490,13 +743,21 @@ def preprocess_advisor_turn(
 
     if explicit_intent and explicit_intent.strip().lower() in ai_advisor._VALID_EXPLICIT_INTENTS:
         base_intent = explicit_intent.strip().lower()
+        inherited_for_explicit = False
+        if has_fresh_prev and base_intent not in {"help", "connector_help"}:
+            inherited_for_explicit, _ = _evaluate_followup_inheritance(
+                cleaned=cleaned,
+                effective_intent=base_intent,
+                p_intent=p_intent,
+                prev_turn_age_seconds=prev_turn_age_seconds,
+            )
         return TurnPreprocessResult(
             is_chitchat_or_empty=False,
             reason="explicit_intent",
             cleaned_message=cleaned,
             normalized_message=normalized,
             effective_intent=base_intent,
-            inherited_context=False,
+            inherited_context=inherited_for_explicit,
         )
 
     if is_pure_digits and has_fresh_prev:
@@ -518,53 +779,12 @@ def preprocess_advisor_turn(
         else raw_intent
     )
 
-    inherited_context = False
-    is_anaphoric_followup = (
-        any(cue in cleaned for cue in _SHORT_FOLLOWUP_CUES)
-        and (
-            effective_intent in {"overview", p_intent}
-            or (p_intent == "growth_meta_diagnosis" and effective_intent == "inventory_expiry")
-        )
-    ) or (
-        effective_intent not in {"help", "connector_help"}
-        and (
-            cleaned.startswith(("那", "这", "它", "另外", "再看看"))
-            or cleaned.endswith(("呢", "呢？", "吗"))
-        )
-        and effective_intent != "business_health_diagnosis"
+    inherited_context, effective_intent = _evaluate_followup_inheritance(
+        cleaned=cleaned,
+        effective_intent=effective_intent,
+        p_intent=p_intent,
+        prev_turn_age_seconds=prev_turn_age_seconds,
     )
-    has_anaphoric_entity_ref = bool(
-        re.search(
-            r"(?:这个|这款|该|此|上面(?:那个|这个)?)(?:商品|单品|品项|SKU|sku|产品|货品|品类|门店|客户|店)"
-            r"|(?:这家|那家|该|此)(?:门店|店|客户)"
-            r"|它的|他的|她的|其(?:毛利|净销|销售|退货|库存|回款|应收)",
-            cleaned,
-        )
-    )
-    has_company_reset_cue = _has_company_reset_cue(cleaned)
-    followup_eligible = (
-        (len(cleaned) <= 8 and is_anaphoric_followup)
-        or (
-            len(cleaned) <= 32
-            and has_anaphoric_entity_ref
-            and effective_intent not in {"help", "connector_help", "business_health_diagnosis"}
-        )
-        or (
-            len(cleaned) <= 16
-            and has_company_reset_cue
-            and is_anaphoric_followup
-        )
-    )
-    if (
-        followup_eligible
-        and p_intent
-        and p_intent in ai_advisor._VALID_EXPLICIT_INTENTS
-        and prev_turn_age_seconds is not None
-        and 0.0 <= float(prev_turn_age_seconds) <= 600.0
-    ):
-        inherited_context = True
-        if effective_intent == "overview":
-            effective_intent = p_intent
 
     return TurnPreprocessResult(
         is_chitchat_or_empty=False,
@@ -600,6 +820,91 @@ def _normalize_dialect(text: str) -> str:
     return out
 
 
+def _clause_forbids_remote_or_paid(clause: str) -> tuple[bool, bool, bool]:
+    """在单子句内按「否定意图 × 目标概念」判定是否禁远端外传或禁收费扣分（支持正序与宾语前置）。"""
+    c = clause.strip()
+    if not c:
+        return False, False, False
+    forbid_local = bool(_FORBID_REMOTE_LOCAL_ONLY_RE.search(c))
+    c_clean = _EPISTEMIC_OR_SYMPTOM_NEG_RE.sub(" ", c)
+    has_neg = bool(_CLAUSE_PROHIBIT_NEG_RE.search(c_clean))
+    forbid_cloud = False
+    forbid_paid_hit = bool(_ZERO_CREDIT_RE.search(c_clean))
+    if has_neg:
+        if _REMOTE_EGRESS_CONCEPT_RE.search(c_clean) is not None or (
+            _DATA_NOUN_EGRESS_RE.search(c_clean) is not None
+        ):
+            forbid_cloud = True
+        if _PAID_CREDIT_CONCEPT_RE.search(c_clean) is not None or (
+            _PAID_MONEY_ACTION_RE.search(c_clean) is not None
+            and _PAID_MONEY_OBJECT_RE.search(c_clean) is not None
+            and _THIRD_PARTY_SUBJECT_RE.search(c_clean) is None
+        ):
+            forbid_paid_hit = True
+    return forbid_local, forbid_cloud, forbid_paid_hit
+
+
+def evaluate_utterance_channel_directives(message: str) -> UtteranceChannelDirectives:
+    """把“是否要分析”“是否允许远端”“是否允许收费”“是否允许润色”分开判定。
+
+    - 双否定（如“不要只报数字”“并不是不让上云”）先掩码，绝不误判成禁用分析或禁上云；
+    - 子句级「否定意图 × 远端/计费概念」组合判定，覆盖宾语前置与口语代词；
+    - 禁上云/仅本地/禁扣分/禁花钱属于硬性减权约束，绝不被后面的“为什么/建议”覆盖；
+    - 仅口语催促词（如“别废话，直接说为什么…”）允许被后续明确因果问题覆盖。
+    """
+    cleaned, _ = _strip_polite_affixes(message)
+    if not cleaned:
+        return UtteranceChannelDirectives()
+    masked = _DOUBLE_NEG_ONLY_RE.sub(" ", cleaned)
+    masked = _DOUBLE_NEG_ALLOW_RE.sub(" ", masked)
+    forbid_local = False
+    forbid_cloud = False
+    forbid_paid_hit = False
+    for clause in re.split(r"[，,。；;！？!?\n]+", masked):
+        c_local, c_cloud, c_paid = _clause_forbids_remote_or_paid(clause)
+        forbid_local = forbid_local or c_local
+        forbid_cloud = forbid_cloud or c_cloud
+        forbid_paid_hit = forbid_paid_hit or c_paid
+
+    forbid_remote = forbid_local or forbid_cloud
+    forbid_paid = forbid_remote or forbid_paid_hit
+    # 价格不明或禁止远端时均关闭外部润色网关，留在本机确定性查账
+    forbid_polish = forbid_remote or forbid_paid
+
+    forbid_analysis = False
+    m_ana = _FORBID_ANALYSIS_RE.search(masked)
+    if m_ana is not None:
+        forbid_analysis = True
+    else:
+        m_terse = _STYLE_TERSE_RE.search(masked)
+        if m_terse is not None:
+            after_terse = _normalize_dialect(masked[m_terse.end() :])
+            if not _EXPLICIT_CAUSAL_AFTER_NEG_RE.search(after_terse):
+                forbid_analysis = True
+
+    if forbid_analysis:
+        forbid_polish = True
+
+    tag = (
+        "local_only"
+        if forbid_local
+        else (
+            "forbid_cloud"
+            if forbid_cloud
+            else (
+                "forbid_paid" if forbid_paid_hit else ("forbid_analysis" if forbid_analysis else "")
+            )
+        )
+    )
+    return UtteranceChannelDirectives(
+        forbid_remote=forbid_remote,
+        forbid_paid=forbid_paid,
+        forbid_polish=forbid_polish,
+        forbid_analysis=forbid_analysis,
+        matched_directive=tag,
+    )
+
+
 def route_advisor_message(
     message: str,
     *,
@@ -608,8 +913,10 @@ def route_advisor_message(
     prev_turn_age_seconds: float | None = None,
     cloud_sensitive_signal_waiver: bool = False,
     explicit_channel: str = "auto",
+    forbid_remote: bool = False,
+    forbid_paid: bool = False,
 ) -> SmartRouteResult:
-    """执行确定性 6 步口语智能分流，保证闲聊/测试/售后/纯查数/短追问 0 误扣。"""
+    """执行确定性 6 步口语智能分流，保证闲聊/测试/售后/纯查数/短追问/禁付费 0 误扣。"""
     cleaned, has_q = _strip_polite_affixes(message)
     normalized = _normalize_dialect(cleaned)
 
@@ -624,13 +931,13 @@ def route_advisor_message(
             show_paid_cta=False,
         )
 
-    # 整句否定判定（否定词后紧跟明确归因词时不强制纯查数；先在 cleaned 上切片再归一防偏移错位）
-    neg_match = _NEGATION_FORCE_LOCAL_RE.search(cleaned)
-    force_local_fact = False
-    if neg_match is not None:
-        after_neg = _normalize_dialect(cleaned[neg_match.end() :])
-        if not _EXPLICIT_CAUSAL_AFTER_NEG_RE.search(after_neg):
-            force_local_fact = True
+    directives = evaluate_utterance_channel_directives(message)
+    eff_forbid_remote = bool(
+        forbid_remote or directives.forbid_remote or explicit_channel == "local"
+    )
+    eff_forbid_paid = bool(forbid_paid or directives.forbid_paid or eff_forbid_remote)
+    eff_forbid_polish = bool(directives.forbid_polish or eff_forbid_remote or eff_forbid_paid)
+    force_local_fact = directives.forbid_analysis
 
     # ---------- Step 2：精确闲聊/测试拦截（无问号 + 完全相等，严禁子串匹配） ----------
     compact_no_punct = _PUNCT_STRIP_RE.sub("", cleaned).lower()
@@ -644,28 +951,47 @@ def route_advisor_message(
             show_paid_cta=False,
         )
 
-    # ---------- Step 3：10 分钟内短追问继承（<=8 字 + 追问词 + <=600s） ----------
-    inherited_context = False
+    # ---------- Step 2.5：纯假设/虚构且要求不查真实账本题（零查账、零误扣） ----------
+    if is_fictional_no_ledger_request(message):
+        return SmartRouteResult(
+            decision="local_free",
+            reason="fictional_no_ledger",
+            cleaned_message=cleaned,
+            normalized_message=normalized,
+            effective_intent=intent,
+            show_paid_cta=False,
+            forbid_remote=True,
+            forbid_paid=True,
+            forbid_polish=True,
+        )
+
+    # ---------- Step 3：10 分钟内多轮追问继承（与 preprocess_advisor_turn 完全同源） ----------
     effective_intent = intent
     if effective_intent == "overview" and normalized:
         reclassified = ai_advisor.classify_advisor_intent(normalized)
         if reclassified != "overview":
             effective_intent = reclassified
     p_intent = str(prev_intent or "").strip().lower()
+    is_pure_digits = compact_no_punct.isdigit() and not any(
+        k in cleaned for k in ("单", "号", "年", "月")
+    )
     if (
-        len(cleaned) <= 8
-        and (
-            effective_intent in {"overview", p_intent}
-            or (p_intent == "growth_meta_diagnosis" and effective_intent == "inventory_expiry")
-        )
+        is_pure_digits
         and p_intent
+        and p_intent in ai_advisor._VALID_EXPLICIT_INTENTS
         and prev_turn_age_seconds is not None
         and 0.0 <= float(prev_turn_age_seconds) <= 600.0
-        and any(cue in cleaned for cue in _SHORT_FOLLOWUP_CUES)
     ):
         inherited_context = True
         if effective_intent == "overview":
             effective_intent = p_intent
+    else:
+        inherited_context, effective_intent = _evaluate_followup_inheritance(
+            cleaned=cleaned,
+            effective_intent=effective_intent,
+            p_intent=p_intent,
+            prev_turn_age_seconds=prev_turn_age_seconds,
+        )
 
     # ---------- Step 4：软件售后（OR 规则）与答案形态优先（必然 L0 0 分） ----------
     if (
@@ -685,6 +1011,48 @@ def route_advisor_message(
             show_paid_cta=False,
         )
 
+    if explicit_channel == "local":
+        return SmartRouteResult(
+            decision="local_free",
+            reason="user_selected_local",
+            cleaned_message=cleaned,
+            normalized_message=normalized,
+            effective_intent=effective_intent,
+            inherited_context=inherited_context,
+            show_paid_cta=False,
+            forbid_remote=True,
+            forbid_paid=True,
+            forbid_polish=True,
+        )
+
+    if eff_forbid_remote:
+        return SmartRouteResult(
+            decision="local_free",
+            reason=f"utterance_{directives.matched_directive or 'forbid_remote'}",
+            cleaned_message=cleaned,
+            normalized_message=normalized,
+            effective_intent=effective_intent,
+            inherited_context=inherited_context,
+            show_paid_cta=False,
+            forbid_remote=True,
+            forbid_paid=True,
+            forbid_polish=True,
+        )
+
+    if eff_forbid_paid:
+        return SmartRouteResult(
+            decision="local_free",
+            reason=f"utterance_{directives.matched_directive or 'forbid_paid'}",
+            cleaned_message=cleaned,
+            normalized_message=normalized,
+            effective_intent=effective_intent,
+            inherited_context=inherited_context,
+            show_paid_cta=False,
+            forbid_remote=False,
+            forbid_paid=True,
+            forbid_polish=True,
+        )
+
     if force_local_fact:
         return SmartRouteResult(
             decision="local_free",
@@ -695,6 +1063,7 @@ def route_advisor_message(
             inherited_context=inherited_context,
             force_local_fact=True,
             show_paid_cta=False,
+            forbid_polish=True,
         )
 
     if (
@@ -709,17 +1078,9 @@ def route_advisor_message(
             effective_intent=effective_intent,
             inherited_context=inherited_context,
             show_paid_cta=False,
-        )
-
-    if explicit_channel == "local":
-        return SmartRouteResult(
-            decision="local_free",
-            reason="user_selected_local",
-            cleaned_message=cleaned,
-            normalized_message=normalized,
-            effective_intent=effective_intent,
-            inherited_context=inherited_context,
-            show_paid_cta=False,
+            forbid_remote=eff_forbid_remote,
+            forbid_paid=eff_forbid_paid,
+            forbid_polish=eff_forbid_polish,
         )
 
     # ---------- Step 5 先判 Step 6 复杂专家谓词 ----------
@@ -757,8 +1118,17 @@ def route_advisor_message(
             show_paid_cta=False,
         )
 
-    # 复杂经营归因/危机/策略决策（须同时具备业务语境，危机词须配建议/问法，防裸词误触发）
-    is_complex_expert = bool(m_exp is not None and m_biz is not None)
+    # 复杂经营归因/危机/策略决策（须同时具备业务语境，或已明确要求分析原因且落入归因意图）
+    is_complex_expert = bool(
+        m_exp is not None
+        and (
+            m_biz is not None
+            or (
+                effective_intent == "attribution"
+                and _ANALYZE_CAUSE_RE.search(normalized) is not None
+            )
+        )
+    )
     if not is_complex_expert and m_crisis is not None and m_biz is not None and m_adv is not None:
         is_complex_expert = True
     if (

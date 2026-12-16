@@ -240,6 +240,52 @@ def run_whatif_simulation_pure(
         )
 
     eff_max_ratio = min(max_missing_cost_ratio, _HARD_MAX_MISSING_COST_RATIO)
+    missing_ratio_unknown = missing_cost_line_count > 0 and missing_cost_sales_ratio is None
+    missing_cost_breached = bool(
+        missing_ratio_unknown
+        or (missing_cost_sales_ratio is not None and missing_cost_sales_ratio > eff_max_ratio)
+        or (missing_cost_line_count > 0 and (baseline_sales_cents <= 0 or baseline_cost_cents <= 0))
+    )
+    if missing_cost_breached:
+        reason_disc = (
+            f"存在 {missing_cost_line_count} 行/张缺成本或零明细单据（含赠品/退货/无行确认单），"
+            "按 Fail-Closed 原则试算已锁定"
+            if (missing_ratio_unknown or baseline_sales_cents <= 0 or baseline_cost_cents <= 0)
+            else f"历史期间缺有效成本销售额占比 {missing_cost_sales_ratio:.2%} > 上限 "
+            f"{eff_max_ratio:.2%}，试算已锁定"
+        )
+        locked_rep = WhatIfSandboxReport(
+            is_simulation=True,
+            simulation_banner=SANDBOX_MANDATORY_BANNER,
+            tenant_id=tenant_id,
+            period=period,
+            scope_label=scope_label,
+            computable=False,
+            status="locked_missing_cost",
+            baseline_sales_cents=baseline_sales_cents,
+            baseline_cost_cents=baseline_cost_cents,
+            baseline_gross_margin_cents=base_margin,
+            baseline_margin_rate=base_rate,
+            missing_cost_line_count=missing_cost_line_count,
+            missing_cost_sales_ratio=missing_cost_sales_ratio,
+            levers=levers,
+            scenarios=(),
+            summary_text="",
+            verifier_ok=True,
+            verifier_violations=(),
+            disclosures=(*disclosures, reason_disc),
+        )
+        summary = render_whatif_summary(locked_rep)
+        v_res = verify_text(summary, [locked_rep.to_verifier_tool_payload()])
+        return WhatIfSandboxReport(
+            **{
+                **locked_rep.__dict__,
+                "summary_text": summary,
+                "verifier_ok": v_res.ok,
+                "verifier_violations": tuple(v_res.violations),
+            }
+        )
+
     if baseline_sales_cents <= 0 or baseline_cost_cents <= 0:
         empty_reason = (
             "所选历史期间净成本非正（退货成本大于或等于销售成本），无法计算真实毛利率，试算已锁定"
@@ -266,49 +312,6 @@ def run_whatif_simulation_pure(
             verifier_ok=True,
             verifier_violations=(),
             disclosures=(*disclosures, empty_reason),
-        )
-        summary = render_whatif_summary(locked_rep)
-        v_res = verify_text(summary, [locked_rep.to_verifier_tool_payload()])
-        return WhatIfSandboxReport(
-            **{
-                **locked_rep.__dict__,
-                "summary_text": summary,
-                "verifier_ok": v_res.ok,
-                "verifier_violations": tuple(v_res.violations),
-            }
-        )
-
-    missing_ratio_unknown = missing_cost_line_count > 0 and missing_cost_sales_ratio is None
-    if missing_ratio_unknown or (
-        missing_cost_sales_ratio is not None and missing_cost_sales_ratio > eff_max_ratio
-    ):
-        reason_disc = (
-            f"存在 {missing_cost_line_count} 行缺有效成本（含赠品/退货成本缺失），"
-            "但未提供可核验占比，按 Fail-Closed 原则试算已锁定"
-            if missing_ratio_unknown
-            else f"历史期间缺有效成本销售额占比 {missing_cost_sales_ratio:.2%} > 上限 "
-            f"{eff_max_ratio:.2%}，试算已锁定"
-        )
-        locked_rep = WhatIfSandboxReport(
-            is_simulation=True,
-            simulation_banner=SANDBOX_MANDATORY_BANNER,
-            tenant_id=tenant_id,
-            period=period,
-            scope_label=scope_label,
-            computable=False,
-            status="locked_missing_cost",
-            baseline_sales_cents=baseline_sales_cents,
-            baseline_cost_cents=baseline_cost_cents,
-            baseline_gross_margin_cents=base_margin,
-            baseline_margin_rate=base_rate,
-            missing_cost_line_count=missing_cost_line_count,
-            missing_cost_sales_ratio=missing_cost_sales_ratio,
-            levers=levers,
-            scenarios=(),
-            summary_text="",
-            verifier_ok=True,
-            verifier_violations=(),
-            disclosures=(*disclosures, reason_disc),
         )
         summary = render_whatif_summary(locked_rep)
         v_res = verify_text(summary, [locked_rep.to_verifier_tool_payload()])
@@ -629,8 +632,20 @@ def run_historical_whatif_sandbox(
             "  (SELECT COUNT(*) FROM std_sales_orders o "
             "   WHERE o.tenant_id = :t "
             "     AND COALESCE(o.is_reversal, FALSE) = FALSE "
-            "     AND o.order_status = 'header_only' "
-            "     AND o.business_date >= :s AND o.business_date < :e_next), "
+            "     AND o.business_date >= :s AND o.business_date < :e_next "
+            "     AND NOT EXISTS ("
+            "       SELECT 1 FROM std_sales_orders orev "
+            "       WHERE orev.tenant_id = :t AND orev.is_reversal = TRUE "
+            "         AND orev.order_status = 'confirmed' "
+            "         AND orev.original_doc_id = o.order_id "
+            "         AND orev.business_date >= :s AND orev.business_date < :e_next"
+            "     ) "
+            "     AND (o.order_status = 'header_only' "
+            "          OR (o.order_status = 'confirmed' "
+            "              AND NOT EXISTS ("
+            "                SELECT 1 FROM std_sales_order_lines sl0 "
+            "                WHERE sl0.tenant_id = :t AND sl0.order_id = o.order_id"
+            "              )))), "
             "  (SELECT COUNT(*) FROM std_sales_orders rev "
             "   LEFT JOIN std_sales_orders orig "
             "     ON orig.order_id = rev.original_doc_id AND orig.tenant_id = rev.tenant_id "

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import copy
+from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -66,9 +67,7 @@ from shangmao.reconcile.metrics import (
 def _settlement_rows_with_links(
     session: Session, viewer: ViewerContext, filters: CockpitFilters
 ) -> list[dict[str, Any]]:
-    records = settlement_evidence(
-        session, "", period=(filters.period_start, filters.period_end)
-    )
+    records = settlement_evidence(session, "", period=(filters.period_start, filters.period_end))
     out: list[dict[str, Any]] = []
     for r in records:
         doc_no = str(r["doc_no"])
@@ -121,9 +120,7 @@ def _settlement_rows_with_links(
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def query_finance(
-    session: Session, viewer: ViewerContext, filters: CockpitFilters
-) -> TabEnvelope:
+def query_finance(session: Session, viewer: ViewerContext, filters: CockpitFilters) -> TabEnvelope:
     from shangmao.api.cockpit_queries import _has_orders_without_lines
 
     l1_ok, missing = _l1_ready(session, viewer)
@@ -167,10 +164,15 @@ def query_finance(
             "total_cost_rows": 0,
             "cost_coverage_status": "none",
             "missing_cost_rows": 0,
+            "missing_sale_cost_rows": 0,
             "missing_cost_revenue_cents": 0,
             "covered_sales_cents": 0,
             "confirmed_cost_cents": 0,
             "gp1_rounding_diff_cents": 0,
+            "return_reversal_status": "unverified_returns",
+            "covered_return_rows": 0,
+            "unreversed_return_rows": 0,
+            "unreversed_return_cents": 0,
         }
         gross_sales_opt: int | None = None
     else:
@@ -183,10 +185,15 @@ def query_finance(
     tot_cost_rows = int(summary.get("total_cost_rows", 0))
     cost_cov_status = str(summary.get("cost_coverage_status") or "none")
     miss_cost_rows = int(summary.get("missing_cost_rows", 0))
+    miss_sale_rows = int(summary.get("missing_sale_cost_rows", 0))
     miss_cost_rev = int(summary.get("missing_cost_revenue_cents", 0))
     covered_sales = int(summary.get("covered_sales_cents", 0))
     confirmed_cost = int(summary.get("confirmed_cost_cents", 0))
     gp1_rounding_diff = int(summary.get("gp1_rounding_diff_cents", 0))
+    ret_rev_status = str(summary.get("return_reversal_status") or "no_returns")
+    cov_ret_rows = int(summary.get("covered_return_rows", 0))
+    unrev_ret_rows = int(summary.get("unreversed_return_rows", 0))
+    unrev_ret_cents = int(summary.get("unreversed_return_cents", 0))
 
     has_ledger = table_has_rows(session, viewer, "fin_fee_ledger")
     has_ar = has_ar_pre
@@ -214,6 +221,20 @@ def query_finance(
     wc_report = query_working_capital_report(
         session, viewer.tenant_id, filters.as_of_date, role=viewer.role
     )
+    wc_scope_note = ""
+    if has_scope_filters(filters):
+        wc_scope_note = (
+            "当前存在局部筛选条件；经营资金占用、应收账龄与应付到期为公司级全盘台账，"
+            "未按当前商品/品类/仓库/门店/片区筛选拆分。"
+        )
+        wc_report = {
+            **wc_report,
+            "scope_applied": False,
+            "scope_note": wc_scope_note,
+            "disclosures": [wc_scope_note, *list(wc_report.get("disclosures") or [])],
+        }
+    else:
+        wc_report = {**wc_report, "scope_applied": True, "scope_note": ""}
     ar_cents: int | None = wc_report["ar_aging"]["ar_net_balance_cents"]
     ar_date: str | None = wc_report["ar_aging"]["snapshot_date"]
     if ar_date is None and has_ar:
@@ -358,9 +379,10 @@ def query_finance(
     elif eff_dim == "route" and not orders_without_lines:
         ret_complete = summary.get("return_coverage_status") == "complete"
         cte_f, params_f = _filtered_sales_base_sql(viewer, filters, include_cost=True)
-        ord_route_rows = session.execute(
-            text(
-                f"""
+        ord_route_rows = (
+            session.execute(
+                text(
+                    f"""
                 {cte_f},
                 {_STORE_LATEST_ROUTE_CTE},
                 fl_fin_agg AS MATERIALIZED (
@@ -413,16 +435,17 @@ def query_finance(
                 GROUP BY route_label
                 ORDER BY net_dec DESC
                 """
-            ),
-            params_f,
-        ).mappings().all()
+                ),
+                params_f,
+            )
+            .mappings()
+            .all()
+        )
         if any(str(rr["route_label"]) != "未填区域" for rr in ord_route_rows):
             dim_margin_mode = "order_route"
             for rr in ord_route_rows:
                 ns_v = (
-                    round_cents_decimal(Decimal(str(rr["net_dec"] or 0)))
-                    if ret_complete
-                    else None
+                    round_cents_decimal(Decimal(str(rr["net_dec"] or 0))) if ret_complete else None
                 )
                 cov_r = int(rr["cov_rows"] or 0)
                 miss_r = int(rr["miss_rows"] or 0)
@@ -564,9 +587,7 @@ def query_finance(
         if not missing_allocations and alloc_row is not None:
             allocated_total_cents = int(alloc_row)
 
-    settlements = (
-        _settlement_rows_with_links(session, viewer, filters) if has_settle else []
-    )
+    settlements = _settlement_rows_with_links(session, viewer, filters) if has_settle else []
     missing_blocks = []
     if financial_only:
         for m_tbl in missing:
@@ -625,8 +646,15 @@ def query_finance(
                 "total_cost_rows": tot_cost_rows,
                 "cost_coverage_status": cost_cov_status,
                 "missing_cost_rows": miss_cost_rows,
+                "missing_sale_cost_rows": miss_sale_rows,
                 "missing_cost_revenue_cents": miss_cost_rev,
+                "covered_sales_cents": covered_sales if gp1_opt is not None else None,
+                "confirmed_cost_cents": confirmed_cost if gp1_opt is not None else None,
                 "gp1_rounding_diff_cents": gp1_rounding_diff,
+                "return_reversal_status": ret_rev_status,
+                "covered_return_rows": cov_ret_rows,
+                "unreversed_return_rows": unrev_ret_rows,
+                "unreversed_return_cents": unrev_ret_cents,
                 "gp2_applicable": gp2_applicable,
                 "confirmed_comp_cents": comp_cents if (has_ledger and gp2_applicable) else None,
                 "advanced_cents": adv_cents if (has_ledger and gp2_applicable) else None,
@@ -664,6 +692,7 @@ def query_finance(
             "ar_customers": ar_top,
             "settlements": settlements,
             "working_capital_report": wc_report,
+            "working_capital_scope_note": wc_scope_note,
         },
         disclosure=_disclosure_out(disc, viewer),
     )
@@ -678,8 +707,7 @@ def _strip_role_forbidden_keys(payload: Any, role: str) -> Any:
         return {
             k: _strip_role_forbidden_keys(v, role)
             for k, v in payload.items()
-            if not isinstance(k, str)
-            or not any(frag in k.lower() for frag in fragments)
+            if not isinstance(k, str) or not any(frag in k.lower() for frag in fragments)
         }
     if isinstance(payload, list):
         return [_strip_role_forbidden_keys(v, role) for v in payload]
@@ -728,8 +756,75 @@ def query_procurement(
     inv_val: int | None = None
     miss_cost_skus: int | None = None
     stock_chart_uses_qty = not can_cost
+    has_snap_as_of = False
+    latest_snap_date: str | None = None
+    scope_snapshot_rows = 0
+    win_start_30 = (date.fromisoformat(filters.as_of_date) - timedelta(days=29)).isoformat()
+    sales_velocity_available = bool(
+        session.scalar(
+            text(
+                "SELECT 1 FROM sync_batch_coverage"
+                " WHERE tenant_id = :t AND domain = 'sales_lines'"
+                "   AND status = 'complete'"
+                "   AND business_date BETWEEN CAST(:ws AS date) AND CAST(:we AS date)"
+                " LIMIT 1"
+            ),
+            {"t": viewer.tenant_id, "ws": win_start_30, "we": filters.as_of_date},
+        )
+        or session.scalar(
+            text(
+                "SELECT 1 FROM std_sales_orders"
+                " WHERE tenant_id = :t AND order_status = 'confirmed'"
+                "   AND business_date BETWEEN CAST(:ws AS date) AND CAST(:we AS date)"
+                " LIMIT 1"
+            ),
+            {"t": viewer.tenant_id, "ws": win_start_30, "we": filters.as_of_date},
+        )
+    )
 
     if has_snap:
+        raw_latest_snap = session.scalar(
+            text(
+                "SELECT MAX(snapshot_date)::text FROM std_inventory_snapshots"
+                " WHERE tenant_id = :t AND snapshot_date <= CAST(:as_of AS date)"
+            ),
+            {"t": viewer.tenant_id, "as_of": filters.as_of_date},
+        )
+        latest_snap_date = str(raw_latest_snap) if raw_latest_snap else None
+        has_snap_as_of = latest_snap_date is not None
+        if has_snap_as_of:
+            scope_snapshot_rows = int(
+                session.scalar(
+                    text(
+                        """
+                        WITH latest AS (
+                            SELECT DISTINCT ON (s.warehouse_id, s.product_id)
+                                   s.warehouse_id, s.product_id
+                            FROM std_inventory_snapshots s
+                            WHERE s.tenant_id = :t
+                              AND s.snapshot_date <= CAST(:as_of AS date)
+                            ORDER BY s.warehouse_id, s.product_id,
+                                     s.snapshot_date DESC, s.snapshot_id DESC
+                        )
+                        SELECT COUNT(*)
+                        FROM latest l
+                        JOIN std_warehouses w ON w.warehouse_id = l.warehouse_id
+                        JOIN std_products p ON p.product_id = l.product_id
+                        WHERE (CAST(:wh AS text) IS NULL OR w.name = CAST(:wh AS text))
+                          AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
+                          AND (CAST(:cat AS text) IS NULL OR p.base_category = CAST(:cat AS text))
+                        """
+                    ),
+                    {
+                        "t": viewer.tenant_id,
+                        "as_of": filters.as_of_date,
+                        "wh": filters.warehouse,
+                        "sku": filters.sku,
+                        "cat": filters.category,
+                    },
+                )
+                or 0
+            )
         sh = stock_health_alerts(session, viewer.tenant_id, filters.as_of_date)
         disc = sh.disclosure
         filtered_items = [
@@ -741,8 +836,7 @@ def query_procurement(
         ]
         if not can_cost:
             filtered_items = [
-                _strip_role_forbidden_keys(copy.deepcopy(it), viewer.role)
-                for it in filtered_items
+                _strip_role_forbidden_keys(copy.deepcopy(it), viewer.role) for it in filtered_items
             ]
         # P0-9: 仓库/商品/品类筛选生效时，顶部 KPI 计数严格与下方明细表同口径重算
         if filters.warehouse or filters.sku or filters.category:
@@ -756,7 +850,11 @@ def query_procurement(
                 "near_expiry": sum(
                     1
                     for x in filtered_items
-                    if str(x.get("expiry_status") or "").startswith("临期")
+                    if (
+                        x.get("is_near_expiry")
+                        if "is_near_expiry" in x
+                        else str(x.get("expiry_status") or "").startswith("临期")
+                    )
                 ),
                 "expired_dead_stock": sum(
                     1 for x in filtered_items if x.get("stock_status") == "expired_dead_stock"
@@ -781,12 +879,15 @@ def query_procurement(
         expired_snapshot_items = [
             it
             for it in filtered_items
-            if it.get("stock_status") == "expired_dead_stock" or it.get("has_partial_expiry")
+            if (
+                it.get("stock_status") == "expired_dead_stock"
+                or it.get("has_partial_expiry")
+                or bool(it.get("unquantified_expired_lots_detail"))
+            )
         ]
         if not can_cost:
             sellable_items = [
-                _strip_role_forbidden_keys(copy.deepcopy(it), viewer.role)
-                for it in sellable_items
+                _strip_role_forbidden_keys(copy.deepcopy(it), viewer.role) for it in sellable_items
             ]
             expired_snapshot_items = [
                 _strip_role_forbidden_keys(copy.deepcopy(it), viewer.role)
@@ -885,9 +986,11 @@ def query_procurement(
                 and r["resolved_val_cents"] is not None
             )
             raw_val_dec = sum(
-                (Decimal(str(r["resolved_val_cents"]))
-                 for r in snap_cost_rows
-                 if r["resolved_val_cents"] is not None),
+                (
+                    Decimal(str(r["resolved_val_cents"]))
+                    for r in snap_cost_rows
+                    if r["resolved_val_cents"] is not None
+                ),
                 Decimal(0),
             )
             inv_val = (
@@ -923,9 +1026,7 @@ def query_procurement(
                     it["stock_value_cents"] = val_c
                 else:
                     q_val = (
-                        it.get("on_hand")
-                        if it.get("on_hand") is not None
-                        else it.get("available")
+                        it.get("on_hand") if it.get("on_hand") is not None else it.get("available")
                     )
                     it["stock_value_cents"] = (
                         round_cents_decimal(Decimal(str(q_val)) * uc_dec)
@@ -941,11 +1042,7 @@ def query_procurement(
                     else None
                 )
                 bar_val: Any = (
-                    (
-                        float(Decimal(str(it["available"])))
-                        if it["available"] is not None
-                        else None
-                    )
+                    (float(Decimal(str(it["available"]))) if it["available"] is not None else None)
                     if stock_chart_uses_qty
                     else avail_val_c
                 )
@@ -984,16 +1081,6 @@ def query_procurement(
     expired_val_conflict = False
     expired_sku_set: set[tuple[str, str]] = set()
     if has_snap and viewer.role in STAFF_ROLE_SET:
-        has_snap_as_of = bool(
-            session.scalar(
-                text(
-                    "SELECT 1 FROM std_inventory_snapshots"
-                    " WHERE tenant_id = :t AND snapshot_date <= CAST(:as_of AS date)"
-                    " LIMIT 1"
-                ),
-                {"t": viewer.tenant_id, "as_of": filters.as_of_date},
-            )
-        )
         raw_dead_rows = session.execute(
             text(
                 """
@@ -1076,6 +1163,7 @@ def query_procurement(
                     continue
                 expired_sku_set.add(pair)
                 lot_details = it.get("expired_lots_detail") or []
+                unquant_exp_details = it.get("unquantified_expired_lots_detail") or []
                 snap_oh_d, snap_val_d = (
                     snap_cost_by_pair.get(pair, (Decimal(0), None))
                     if can_cost
@@ -1102,7 +1190,7 @@ def query_procurement(
                         return q_dec * val_d / oh_d
                     return None
 
-                if lot_details:
+                if lot_details or unquant_exp_details:
                     for ld in lot_details:
                         eq_str = str(ld.get("expired_qty") or "0")
                         eq_dec = Decimal(eq_str)
@@ -1117,6 +1205,8 @@ def query_procurement(
                             "expiry_date": ld.get("expiry_date"),
                             "days_expired": int(ld.get("days_expired") or 0),
                             "expired_qty": eq_str,
+                            "qty_unknown": False,
+                            "qty_from_alias": bool(ld.get("qty_from_alias")),
                         }
                         if can_cost:
                             lv_dec = _resolve_lot_val_dec(ld, eq_dec)
@@ -1127,7 +1217,31 @@ def query_procurement(
                                 lot_item["expired_value_cents"] = None
                                 sku_lot_missing = True
                         sku_lot_items.append(lot_item)
-                else:
+                    for uld in unquant_exp_details:
+                        sku_lot_missing = True
+                        lot_item = {
+                            "warehouse_name": pair[0],
+                            "sku": pair[1],
+                            "product_name": str(it.get("product_name") or pair[1]),
+                            "category": str(it.get("base_category") or "未分类"),
+                            "batch_no": str(uld.get("batch_no") or ""),
+                            "production_date": None,
+                            "expiry_date": uld.get("expiry_date"),
+                            "days_expired": int(uld.get("days_expired") or 0),
+                            "expired_qty": None,
+                            "qty_unknown": True,
+                            "reconcile_conflict": bool(uld.get("reconcile_conflict")),
+                            "declared_qty": uld.get("declared_qty"),
+                            "declared_total_qty": uld.get("declared_total_qty"),
+                            "row_on_hand": uld.get("row_on_hand"),
+                        }
+                        if can_cost:
+                            lot_item["expired_value_cents"] = None
+                        sku_lot_items.append(lot_item)
+                elif (
+                    not it.get("has_declared_lots")
+                    and it.get("stock_status") == "expired_dead_stock"
+                ):
                     d_exp = abs(int(it.get("days_to_expiry") or 0))
                     eq_str = str(it.get("expired_lot_qty") or it.get("on_hand") or "0")
                     eq_dec = Decimal(eq_str)
@@ -1142,6 +1256,7 @@ def query_procurement(
                         "expiry_date": it.get("expiry_date"),
                         "days_expired": d_exp,
                         "expired_qty": eq_str,
+                        "qty_unknown": False,
                     }
                     if can_cost:
                         lv_dec = _resolve_lot_val_dec(None, eq_dec)
@@ -1294,16 +1409,29 @@ def query_procurement(
         missing_tables.append("std_purchase_orders")
 
     pending_available_cnt: int | None = (
-        sum(1 for it in filtered_items if it["available"] is None) if has_snap else None
+        sum(1 for it in filtered_items if it["available"] is None) if has_snap_as_of else None
     )
 
     kpi: dict[str, Any] = {
-        "stockout_risk": int(stock_summary.get("stockout_risk", 0)) if has_snap else None,
-        "overstock_risk": int(stock_summary.get("overstock_risk", 0)) if has_snap else None,
-        "near_expiry": int(stock_summary.get("near_expiry", 0)) if has_snap else None,
+        "snapshot_available": has_snap_as_of,
+        "latest_snapshot_date": latest_snap_date,
+        "scope_snapshot_rows": scope_snapshot_rows,
+        "po_available": has_po,
+        "sales_velocity_available": sales_velocity_available,
+        "stockout_risk": (
+            int(stock_summary.get("stockout_risk", 0))
+            if (has_snap_as_of and sales_velocity_available)
+            else None
+        ),
+        "overstock_risk": (
+            int(stock_summary.get("overstock_risk", 0))
+            if (has_snap_as_of and sales_velocity_available)
+            else None
+        ),
+        "near_expiry": int(stock_summary.get("near_expiry", 0)) if has_snap_as_of else None,
         "expired_dead_stock_lots": len(expired_lots_out) if has_snap else 0,
         "expired_dead_stock_skus": len(expired_sku_set) if has_snap else 0,
-        "healthy": int(stock_summary.get("healthy", 0)) if has_snap else None,
+        "healthy": int(stock_summary.get("healthy", 0)) if has_snap_as_of else None,
         "pending_available": pending_available_cnt,
         "po_count": total_po_count,
         "supplier_count": total_supplier_count,
@@ -1362,10 +1490,13 @@ def query_procurement(
             kpi["sellable_inventory_value_cents"] = inv_val
         kpi["expired_value_status"] = expired_value_status
 
+    unquant_dead_cnt = sum(1 for it in expired_lots_out if it.get("qty_unknown"))
     dead_stock_payload: dict[str, Any] = {
         "lot_count": len(expired_lots_out),
+        "quantified_lot_count": len(expired_lots_out) - unquant_dead_cnt,
+        "unquantified_lot_count": unquant_dead_cnt,
         "sku_count": len(expired_sku_set),
-        "total_qty": float(expired_total_qty),
+        "total_qty": None if unquant_dead_cnt > 0 else float(expired_total_qty),
         "items": expired_lots_out[:100],
         "truncated": len(expired_lots_out) > 100,
     }
@@ -1933,9 +2064,7 @@ def query_fulfillment(
                     "product_name": cd_prod_map.get(sku_code) or sku_code,
                     "expected": float(cd["expected"]) if cd["expected"] is not None else None,
                     "counted_qty": float(cd["counted_qty"]),
-                    "difference": float(cd["difference"])
-                    if cd["difference"] is not None
-                    else None,
+                    "difference": float(cd["difference"]) if cd["difference"] is not None else None,
                 }
             )
 
@@ -2174,9 +2303,10 @@ def query_fulfillment(
             ful_dim_join = customer_dim_join_sql(
                 ful_dim_date, "fl.store_id", alias="mn", dim_param=":rdk"
             )
-            rr_raw = session.execute(
-                text(
-                    f"""
+            rr_raw = (
+                session.execute(
+                    text(
+                        f"""
                     {ret_cte}
                     SELECT COALESCE(mn.name, '未绑定线路') AS gname,
                            COALESCE(SUM(fl.gross_sale_amount), 0) AS gross_dec,
@@ -2185,13 +2315,17 @@ def query_fulfillment(
                     {ful_dim_join}
                     GROUP BY gname
                     """
-                ),
-                {**ret_params, "rdk": eff_dim or "route"},
-            ).mappings().all()
+                    ),
+                    {**ret_params, "rdk": eff_dim or "route"},
+                )
+                .mappings()
+                .all()
+            )
         else:
-            rr_raw = session.execute(
-                text(
-                    f"""
+            rr_raw = (
+                session.execute(
+                    text(
+                        f"""
                     {ret_cte}
                     SELECT c.name AS gname,
                            COALESCE(SUM(fl.gross_sale_amount), 0) AS gross_dec,
@@ -2200,9 +2334,12 @@ def query_fulfillment(
                     JOIN std_customers c ON c.customer_id = fl.store_id
                     GROUP BY c.name
                     """
-                ),
-                ret_params,
-            ).mappings().all()
+                    ),
+                    ret_params,
+                )
+                .mappings()
+                .all()
+            )
 
         for rr in rr_raw:
             gv = round_cents_decimal(Decimal(str(rr["gross_dec"] or 0)))
@@ -2384,9 +2521,10 @@ def query_expenses_roi(
 
         # 按 SKU 汇总净销售额，用于计算单品费销比
         sales_cte, sales_params = _filtered_sales_base_sql(viewer, filters, include_cost=False)
-        sku_sales_raw = session.execute(
-            text(
-                f"""
+        sku_sales_raw = (
+            session.execute(
+                text(
+                    f"""
                 {sales_cte}
                 SELECT fl.sku, MAX(fl.product_name) AS product_name,
                        COALESCE(SUM(fl.net_amount), 0) AS net_dec
@@ -2394,9 +2532,12 @@ def query_expenses_roi(
                 WHERE fl.sku IS NOT NULL
                 GROUP BY fl.sku
                 """
-            ),
-            sales_params,
-        ).mappings().all()
+                ),
+                sales_params,
+            )
+            .mappings()
+            .all()
+        )
         sku_sales_map = {
             str(r["sku"]): (
                 str(r["product_name"]),
@@ -2547,9 +2688,7 @@ def query_expenses_roi(
                     ledger_totals[k] = (cur_val or 0) + int(lr[k])
             ledger_rows.append(row_d)
 
-    settlements = (
-        _settlement_rows_with_links(session, viewer, filters) if has_settle else []
-    )
+    settlements = _settlement_rows_with_links(session, viewer, filters) if has_settle else []
     bank_receipts_count: int | None = None
     bank_receipts_total_cents: int | None = None
     if has_receipts:
@@ -2590,7 +2729,9 @@ def query_expenses_roi(
         availability=AvailabilityBlock(
             status="ready" if not missing_tables else "partial",
             missing_tables=missing_tables,
-            unlock_hint=fee_issue if failed else ""
+            unlock_hint=fee_issue
+            if failed
+            else ""
             if not missing_tables
             else "缺银行回单时仅到账显示「到账待核」，不影响结算与费用明细展示",
         ),

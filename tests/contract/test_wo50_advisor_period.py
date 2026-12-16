@@ -52,9 +52,17 @@ def _ask(client, question, **filters):
 
 @pytest.mark.parametrize("days,start,amount", [(7, "2026-11-30", 120), (30, "2026-11-07", 150)])
 def test_partial_month_question_matches_preset_and_ui(ledger, days, start, amount):
+    from datetime import date, datetime
+    from zoneinfo import ZoneInfo
+
     boot = ledger.get("/api/workbench/bootstrap").json()["filters"]
     ui = {"period_start": boot["default_period_start"], "period_end": boot["default_period_end"]}
-    assert ui == {"period_start": "2026-12-01", "period_end": "2027-01-01"}
+    today_sh = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    # WO-57 B1.1：进行中自然月默认收束至实际可证截数次日（2026-12-07），历史完整月保持 2027-01-01
+    expected_end = (
+        "2026-12-07" if date(2026, 12, 1) <= today_sh < date(2026, 12, 31) else "2027-01-01"
+    )
+    assert ui == {"period_start": "2026-12-01", "period_end": expected_end}
     selected = _ask(ledger, "本期净销售额是多少？", preset=f"{days}d")
     assert f"{amount}.00" in selected["reply"]
     for params in ({}, ui):

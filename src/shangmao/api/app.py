@@ -77,6 +77,7 @@ class CallbackMessage(BaseModel):
     msg_id: str
     from_user: str
     text: str
+    corp_id: str = ""
 
 
 class CallbackBody(BaseModel):
@@ -104,11 +105,15 @@ _PREFETCH_BOT_TOKENS: tuple[str, ...] = (
 def _is_prefetch_or_preview_request(request: Request) -> bool:
     """识别浏览器预取或 IM 链接卡片预览爬虫，避免误触发消费一次性 /d 短链。"""
     purpose = (
-        request.headers.get("Purpose")
-        or request.headers.get("X-Purpose")
-        or request.headers.get("X-Moz")
-        or ""
-    ).strip().lower()
+        (
+            request.headers.get("Purpose")
+            or request.headers.get("X-Purpose")
+            or request.headers.get("X-Moz")
+            or ""
+        )
+        .strip()
+        .lower()
+    )
     if purpose in {"prefetch", "preview", "prerender"}:
         return True
     sec_purpose = request.headers.get("Sec-Purpose", "").strip().lower()
@@ -240,15 +245,16 @@ def _render_detail_receipt_html(
             tbl = escape(str(rec.get("table") or ""))
             batch = escape(str(rec.get("batch") or ""))
             row_txt = escape(str(rec.get("row") or ""))
-            rows_html.append(f"<tr><td>{tbl}</td><td>{batch}</td><td><code>{row_txt}</code></td></tr>")
+            rows_html.append(
+                f"<tr><td>{tbl}</td><td>{batch}</td><td><code>{row_txt}</code></td></tr>"
+            )
         table_block = (
             "<table><caption>原始单据凭据记录</caption>"
             "<thead><tr><th>来源表</th><th>批次</th><th>原始字段</th></tr></thead>"
             f"<tbody>{''.join(rows_html) or '<tr><td colspan=3>无明细</td></tr>'}</tbody></table>"
         )
         summary_block = (
-            f"<p>凭据参考号：<strong>{escape(doc)}</strong> · "
-            f"口径来源：{escape(source_label)}</p>"
+            f"<p>凭据参考号：<strong>{escape(doc)}</strong> · 口径来源：{escape(source_label)}</p>"
         )
     else:
         doc_no = escape(str(detail_out.get("doc_no") or doc))
@@ -264,9 +270,7 @@ def _render_detail_receipt_html(
             else ""
         )
         ret_val = (
-            _fmt_rmb_cents(detail_out.get("returns_cents"))
-            if "returns_cents" in detail_out
-            else ""
+            _fmt_rmb_cents(detail_out.get("returns_cents")) if "returns_cents" in detail_out else ""
         )
         extra_net = (
             f"<li>关联销退：{escape(ret_val)} · 净销售参考：{escape(net_val)}"
@@ -461,8 +465,7 @@ def create_app(
                 else "您访问的页面不存在，或当前岗位无权查看该内容。"
             )
             is_demo_req = (
-                request.query_params.get("demo") == "1"
-                and os.getenv("SMB_DEMO_MODE") == "1"
+                request.query_params.get("demo") == "1" and os.getenv("SMB_DEMO_MODE") == "1"
             )
             cockpit_href = "/cockpit?demo=1" if is_demo_req else "/cockpit"
             classic_href = "/?classic=1&demo=1" if is_demo_req else "/?classic=1"
@@ -490,6 +493,7 @@ def create_app(
                 headers={"Cache-Control": "no-store, private"},
             )
         return await http_exception_handler(request, exc)
+
     app.add_middleware(SecurityHeadersAndBodyLimitMiddleware, max_body_bytes=max_body_bytes)
     app.add_middleware(HostGuardMiddleware, allowed_hosts=allowed_hosts, config_dir=config_dir)
     from shangmao.auth.rate_limit import TrustedProxyMiddleware
@@ -534,9 +538,7 @@ def create_app(
             http_client_factory=webhook_http_client_factory,
         )
     )
-    app.include_router(
-        build_cockpit_router(config_dir=config_dir, local_identity=local_identity)
-    )
+    app.include_router(build_cockpit_router(config_dir=config_dir, local_identity=local_identity))
     app.include_router(build_v2_router(config_dir=config_dir, local_identity=local_identity))
     app.include_router(
         build_outlet_radar_router(
@@ -603,16 +605,13 @@ def create_app(
                 suffix = "&amp;demo=1" if is_demo else ""
                 nav_items: list[str] = []
                 if identity[2] != "sales":
-                    nav_items.append(
-                        f"<a href='/?page=_ontology{suffix}'>本体覆盖度地图</a>"
-                    )
+                    nav_items.append(f"<a href='/?page=_ontology{suffix}'>本体覆盖度地图</a>")
                     nav_items.extend(
                         f"<a href='/?page={escape(key, quote=True)}{suffix}'>{escape(p.title)}</a>"
                         for key, p in pages.items()
                     )
                 nav_items.extend(
-                    f"<a href='/?page={escape(tid, quote=True)}{suffix}'>"
-                    f"{escape(sc['title'])}</a>"
+                    f"<a href='/?page={escape(tid, quote=True)}{suffix}'>{escape(sc['title'])}</a>"
                     for tid, sc in scenarios.items()
                 )
                 if nav_items:
@@ -710,8 +709,7 @@ def create_app(
                         "提示：当前未配置电子回单签名密钥（SMB_LINK_SECRET），"
                         "原单回单下钻已暂停。"
                         "请在本机终端运行 <code>uv run smb setup-security</code> "
-                        "后重启服务启用。</p>"
-                        + facts
+                        "后重启服务启用。</p>" + facts
                     )
         elif local_identity:
             status = '<a href="/?local=1">登录本机工作台</a> · <a href="/login">多账号登录</a>'
@@ -763,8 +761,7 @@ def create_app(
         return template.substitute(
             status=status,
             cockpit_link=(
-                f'<a href="{cockpit_href}">经营驾驶舱</a>'
-                f' <a href="{v2_href}">V2.0 行动闭环</a>'
+                f'<a href="{cockpit_href}">经营驾驶舱</a> <a href="{v2_href}">V2.0 行动闭环</a>'
             ),
             hero_banner=hero_banner,
             hidden=hidden,
@@ -836,13 +833,25 @@ def create_app(
     ) -> dict[str, str]:
         if not verifier.verify_callback(msg_signature, timestamp, nonce, body.encrypt_msg):
             raise HTTPException(status_code=401, detail="signature invalid")
-        if decode_callback is None:
-            raise HTTPException(status_code=503, detail="callback decoder not configured")
-        message = decode_callback(body.encrypt_msg)
+        if decode_callback is not None:
+            message = decode_callback(body.encrypt_msg)
+        else:
+            try:
+                decoded = verifier.decode_from_env(body.encrypt_msg)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+            if decoded is None:
+                raise HTTPException(
+                    status_code=503,
+                    detail="callback decoder not configured",
+                )
+            message = CallbackMessage(**decoded)
         engine = app_engine()
         with system_session(engine=engine) as s:
             try:
-                tenant, user, role = resolve_identity(s, "wecom_app", message.from_user)
+                tenant, user, role = resolve_identity(
+                    s, "wecom_app", message.from_user, corp_id=message.corp_id
+                )
             except IdentityUnknown:
                 raise HTTPException(status_code=403, detail="user not bound") from None
         with rls_session(tenant, user, role, engine=engine) as s:
@@ -1022,20 +1031,24 @@ def create_app(
                             }
                             for idx, rl in enumerate(ret_lines_raw, 1)
                         ]
-                        rev_ret_docs = [
-                            str(x)
-                            for x in s.scalars(
-                                text(
-                                    "SELECT rr.doc_no FROM std_returns rr"
-                                    " WHERE rr.original_doc_id = :rid"
-                                    "   AND COALESCE(rr.is_reversal, FALSE) = TRUE"
-                                    "   AND rr.return_status = 'confirmed'"
-                                    " ORDER BY rr.business_date ASC, rr.return_id ASC"
-                                ),
-                                {"rid": ret_row["return_id"]},
-                            ).all()
-                            if x
-                        ] if not r_is_rev else []
+                        rev_ret_docs = (
+                            [
+                                str(x)
+                                for x in s.scalars(
+                                    text(
+                                        "SELECT rr.doc_no FROM std_returns rr"
+                                        " WHERE rr.original_doc_id = :rid"
+                                        "   AND COALESCE(rr.is_reversal, FALSE) = TRUE"
+                                        "   AND rr.return_status = 'confirmed'"
+                                        " ORDER BY rr.business_date ASC, rr.return_id ASC"
+                                    ),
+                                    {"rid": ret_row["return_id"]},
+                                ).all()
+                                if x
+                            ]
+                            if not r_is_rev
+                            else []
+                        )
                         r_is_reversed = bool(rev_ret_docs)
                         r_rev_notice = (
                             f"原退货单已被红冲单 {', '.join(rev_ret_docs)} 冲销"
@@ -1139,16 +1152,20 @@ def create_app(
                             net_status = "净销售待核（缺金额与商品明细行）"
                         amb_rows = []
                         if role != "sales" and line_cnt == 0 and o_status == "pending_confirmation":
-                            amb_raw = s.execute(
-                                text(
-                                    "SELECT payload FROM raw_documents"
-                                    " WHERE tenant_id = :t"
-                                    "   AND doc_type = 'zhoupu_ambiguous_sales_line'"
-                                    "   AND payload->>'doc_no' = :dn"
-                                    " ORDER BY id"
-                                ),
-                                {"t": tenant, "dn": ref},
-                            ).scalars().all()
+                            amb_raw = (
+                                s.execute(
+                                    text(
+                                        "SELECT payload FROM raw_documents"
+                                        " WHERE tenant_id = :t"
+                                        "   AND doc_type = 'zhoupu_ambiguous_sales_line'"
+                                        "   AND payload->>'doc_no' = :dn"
+                                        " ORDER BY id"
+                                    ),
+                                    {"t": tenant, "dn": ref},
+                                )
+                                .scalars()
+                                .all()
+                            )
                             amb_rows = [dict(r) for r in amb_raw if r]
                             if amb_rows:
                                 amt_status = "ambiguous_pending"

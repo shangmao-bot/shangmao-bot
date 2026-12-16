@@ -831,6 +831,14 @@
         if (logoutBtn) {
           logoutBtn.classList.remove("hidden");
           logoutBtn.addEventListener("click", async () => {
+            if (window.SMBAIAdvisor) {
+              if (typeof window.SMBAIAdvisor.beginLogout === "function") {
+                window.SMBAIAdvisor.beginLogout();
+              }
+              if (typeof window.SMBAIAdvisor.reset === "function") {
+                window.SMBAIAdvisor.reset();
+              }
+            }
             try {
               await API.post("/api/auth/logout", {});
             } finally {

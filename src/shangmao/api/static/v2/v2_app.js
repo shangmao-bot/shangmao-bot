@@ -38,7 +38,101 @@
     tier_60d: "预警(46-60天)",
     damaged_isolated: "残次仓隔离",
   };
-  const state = { role: null, userId: null, todayAsOf: null, active: null, charts: {} };
+  const state = {
+    role: null,
+    userId: null,
+    todayAsOf: null,
+    active: null,
+    charts: {},
+    defaultPeriodStart: "",
+    defaultPeriodEnd: "",
+    defaultAsOf: "",
+    filters: {
+      period_start: "",
+      period_end: "",
+      as_of_date: "",
+      preset: "",
+    },
+  };
+
+  function addIsoDays(isoDate, deltaDays) {
+    if (!isoDate) return "";
+    const parts = String(isoDate).split("-").map(Number);
+    if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return "";
+    const dt = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2] + deltaDays));
+    const y = dt.getUTCFullYear();
+    const m = String(dt.getUTCMonth() + 1).padStart(2, "0");
+    const d = String(dt.getUTCDate()).padStart(2, "0");
+    return `${y}-${m}-${d}`;
+  }
+
+  function syncV2PeriodBarUI() {
+    const psEl = $("v2-period-start");
+    const peEl = $("v2-period-end");
+    const badge = $("v2-period-badge");
+    const inclEnd =
+      state.filters.as_of_date ||
+      (state.filters.period_end ? addIsoDays(state.filters.period_end, -1) : "");
+    if (psEl && state.filters.period_start) psEl.value = state.filters.period_start;
+    if (peEl && inclEnd) peEl.value = inclEnd;
+    if (badge) {
+      if (state.filters.preset === "7d") {
+        badge.textContent = `当前参谋与面板口径：近 7 天（截至 ${inclEnd || state.defaultAsOf || "—"}）`;
+      } else if (state.filters.preset === "30d") {
+        badge.textContent = `当前参谋与面板口径：近 30 天（截至 ${inclEnd || state.defaultAsOf || "—"}）`;
+      } else if (state.filters.period_start && inclEnd) {
+        badge.textContent = `当前参谋与面板口径：${state.filters.period_start} ~ ${inclEnd}`;
+      } else {
+        badge.textContent = "跟随账本最新有效账期";
+      }
+    }
+    const activePreset = state.filters.preset || (state.filters.period_start === state.defaultPeriodStart ? "default" : "");
+    document.querySelectorAll("[data-v2-preset]").forEach((btn) => {
+      btn.classList.toggle("is-active", btn.getAttribute("data-v2-preset") === activePreset);
+    });
+  }
+
+  function applyV2GlobalDateRange(ps, inclEnd, preset) {
+    if (preset === "7d" || preset === "30d") {
+      const anchor = state.defaultAsOf || todayIso();
+      const span = preset === "7d" ? 6 : 29;
+      state.filters = {
+        period_start: addIsoDays(anchor, -span),
+        period_end: addIsoDays(anchor, 1),
+        as_of_date: anchor,
+        preset,
+      };
+    } else if (preset === "default") {
+      state.filters = {
+        period_start: state.defaultPeriodStart,
+        period_end: state.defaultPeriodEnd,
+        as_of_date: state.defaultAsOf,
+        preset: "",
+      };
+    } else {
+      if (!ps || !inclEnd || ps > inclEnd) {
+        showMsg("起始日期不能晚于截止日期。", "err");
+        return false;
+      }
+      state.filters = {
+        period_start: ps,
+        period_end: addIsoDays(inclEnd, 1),
+        as_of_date: inclEnd,
+        preset: "",
+      };
+    }
+    clearMsg();
+    const asOfVal = state.filters.as_of_date || state.defaultAsOf;
+    if (asOfVal) {
+      if ($("today-asof")) $("today-asof").value = asOfVal;
+      if ($("hf-asof")) $("hf-asof").value = asOfVal;
+      if ($("rt-asof")) $("rt-asof").value = asOfVal;
+    }
+    syncV2PeriodBarUI();
+    if (state.active === "today") loadToday();
+    else if (state.active === "health") loadHealth();
+    return true;
+  }
 
   const $ = (id) => document.getElementById(id);
   const main = $("v2-main");
@@ -1108,11 +1202,21 @@
       let defaultCurr = currMonth();
       let defaultBase = prevMonth();
       let defaultAsOf = todayIso();
+      let defaultPeriodStart = `${defaultCurr}-01`;
+      let defaultPeriodEnd = addIsoDays(defaultAsOf, 1);
       try {
         const boot = await get("/api/workbench/bootstrap");
         applyServerDemoMode(boot && boot.is_demo);
         if (boot && boot.filters && boot.filters.default_as_of_date) {
           defaultAsOf = String(boot.filters.default_as_of_date);
+        }
+        if (boot && boot.filters && boot.filters.default_period_start) {
+          defaultPeriodStart = String(boot.filters.default_period_start);
+        }
+        if (boot && boot.filters && boot.filters.default_period_end) {
+          defaultPeriodEnd = String(boot.filters.default_period_end);
+        } else {
+          defaultPeriodEnd = addIsoDays(defaultAsOf, 1);
         }
         const ms = (boot && boot.filters && Array.isArray(boot.filters.months))
           ? boot.filters.months
@@ -1126,6 +1230,31 @@
       } catch (_e) {
         // 保持自然月默认
       }
+      state.defaultPeriodStart = defaultPeriodStart;
+      state.defaultPeriodEnd = defaultPeriodEnd;
+      state.defaultAsOf = defaultAsOf;
+      state.filters = {
+        period_start: defaultPeriodStart,
+        period_end: defaultPeriodEnd,
+        as_of_date: defaultAsOf,
+        preset: "",
+      };
+      syncV2PeriodBarUI();
+      const applyBtn = $("btn-v2-period-apply");
+      if (applyBtn) {
+        applyBtn.addEventListener("click", () => {
+          applyV2GlobalDateRange(
+            $("v2-period-start") ? $("v2-period-start").value : "",
+            $("v2-period-end") ? $("v2-period-end").value : "",
+            "",
+          );
+        });
+      }
+      document.querySelectorAll("[data-v2-preset]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          applyV2GlobalDateRange("", "", btn.getAttribute("data-v2-preset") || "default");
+        });
+      });
       if ($("hd-home")) $("hd-home").href = withDemo("/");
       if ($("hd-cockpit")) $("hd-cockpit").href = withDemo("/cockpit");
       if ($("roi-claim")) $("roi-claim").hidden = demoMode;
@@ -1185,7 +1314,17 @@
         window.SMBAIAdvisor.init({
           getRole: () => state.role || "boss",
           isDemo: () => Boolean(demoMode),
-          getFilters: () => ({}),
+          getFilters: () => {
+            const f = {};
+            if (state.filters.preset) {
+              f.preset = state.filters.preset;
+            } else {
+              if (state.filters.period_start) f.period_start = state.filters.period_start;
+              if (state.filters.period_end) f.period_end = state.filters.period_end;
+            }
+            if (state.filters.as_of_date) f.as_of_date = state.filters.as_of_date;
+            return f;
+          },
           goTab: (tabId) => {
             if (tabId === "evolution" && isTabAllowed("evolution")) {
               activate("evolution");
@@ -1195,8 +1334,19 @@
               activate("waterfall");
               return;
             }
-            if (tabId === "data-ontology" && isTabAllowed("health")) {
+            if (tabId === "expenses-roi" && isTabAllowed("finance")) {
+              activate("finance");
+              return;
+            }
+            if (
+              (tabId === "data-ontology" || tabId === "alerts" || tabId === "procurement") &&
+              isTabAllowed("health")
+            ) {
               activate("health");
+              return;
+            }
+            if (tabId === "today_actions" && isTabAllowed("today")) {
+              activate("today");
               return;
             }
             window.location.assign(withDemo("/cockpit"));

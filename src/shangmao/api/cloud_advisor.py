@@ -30,6 +30,7 @@ import re
 import secrets
 import socket
 import stat
+import sys
 import threading
 import time
 import unicodedata
@@ -54,6 +55,7 @@ from sqlalchemy.orm import Session
 
 from shangmao import __version__ as _APP_VERSION
 from shangmao.api import ai_advisor
+from shangmao.api.advisor_knowledge import hydrate_advisor_knowledge
 from shangmao.api.cockpit_auth import ViewerContext
 from shangmao.api.cockpit_schemas import (
     AdvisorChatResponse,
@@ -61,7 +63,10 @@ from shangmao.api.cockpit_schemas import (
     AdvisorMetric,
     AdvisorSuggestion,
 )
-from shangmao.api.output_verifier import verify_advisor_output
+from shangmao.api.output_verifier import (
+    finalize_advisor_response_for_delivery,
+    verify_advisor_output,
+)
 from shangmao.auth.qr_svg import render_qr_svg
 from shangmao.instance_env import secret_fingerprint, trusted_instance_dir
 from shangmao.remote_brain.client import ensure_local_ed25519_keypair, sign_canonical_request
@@ -77,7 +82,7 @@ logger = logging.getLogger("shangmao.cloud_advisor")
 ADVISOR_DELIVERY_TTL_SECONDS = 86_400
 ORPHAN_EPHEMERAL_KEY_MAX_AGE_SECONDS = 25 * 3600
 CONFIRM_TOKEN_TTL_SECONDS = 600
-CACHE_RENDER_SCHEMA_VER = "v1.7.9"
+CACHE_RENDER_SCHEMA_VER = "v1.7.10"
 _LEGACY_SCORE_DISC_RE = re.compile(
     r"(?:·\s*)?(?:本次实扣\s*\d+\s*积分(?:\s*·\s*剩余\s*\d+\s*积分)?|"
     r"0\s*(?:积分|扣分)|实扣\s*\d+\s*分)"
@@ -118,12 +123,46 @@ def _sanitize_stored_response_dict(stored: Any) -> Any:
         cleaned_disc = re.sub(r"\s*·\s*·\s*", " · ", cleaned_disc).strip(" ·")
         out["disclosure"] = cleaned_disc
     return out
+
+
 HKDF_INFO = b"zhuoke-cloud-advisor-v1"
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
-# 开源仓零硬编码生产域名/微信号（由安装包 runtime.env 注入）
+# 官方公开签名渠道清单（对应 trust.py 内置公钥 xjx-ext-bundle-2026，不含内部域名或个人微信号）
+OFFICIAL_ADVISOR_MANIFEST_URL = "https://xinjingxiao.com/zhuoke/advisor-channel-manifest.json"
 DEFAULT_ADVISOR_MANIFEST_URL = ""
 DEFAULT_ALLOWED_CLOUD_HOSTS: tuple[str, ...] = ()
+
+_CHANNEL_PROMO_CACHE_LOCK = threading.Lock()
+_CHANNEL_PROMO_CACHE: dict[tuple[str, tuple[str, ...]], tuple[float, dict[str, Any]]] = {}
+_CHANNEL_PROMO_OK_TTL_SECONDS = 600.0
+_CHANNEL_PROMO_ERR_TTL_SECONDS = 60.0
+
+
+def reset_channel_promo_cache() -> None:
+    """清空渠道清单内存缓存（供测试或配置变更后立即重拉）。"""
+    with _CHANNEL_PROMO_CACHE_LOCK:
+        _CHANNEL_PROMO_CACHE.clear()
+
+
+def _is_test_runtime() -> bool:
+    if os.environ.get("SMB_ENVIRONMENT") == "test":
+        return True
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        return True
+    return "pytest" in sys.modules
+
+
+def _resolve_effective_manifest_url(
+    manifest_url: str | None, *, has_env_base: bool = False
+) -> str:
+    if manifest_url is not None:
+        return str(manifest_url).strip()
+    if "SMB_ADVISOR_MANIFEST_URL" in os.environ:
+        return os.environ.get("SMB_ADVISOR_MANIFEST_URL", "").strip()
+    if has_env_base or _is_test_runtime():
+        return DEFAULT_ADVISOR_MANIFEST_URL
+    return DEFAULT_ADVISOR_MANIFEST_URL or OFFICIAL_ADVISOR_MANIFEST_URL
 
 _TENANT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _PLACEHOLDER_RE = re.compile(r"\{\{([A-Z0-9_]{2,20})\}\}")
@@ -529,11 +568,7 @@ def compute_question_focus_signature(
 ) -> str:
     """基于封闭领域桶、问句方向与脱敏结构摘要提取焦点签名（不含原文），防止同账期不同追问撞缓存。"""
     low = str(message or "").strip().lower()
-    hits = sorted(
-        bucket
-        for bucket, kws in _QUESTION_FOCUS_BUCKETS
-        if any(kw in low for kw in kws)
-    )
+    hits = sorted(bucket for bucket, kws in _QUESTION_FOCUS_BUCKETS if any(kw in low for kw in kws))
     has_up = any(
         kw in low
         for kw in ("上涨", "增长", "提升", "改善", "回升", "扩张", "高毛利", "畅销", "盈利", "涨了")
@@ -558,15 +593,11 @@ def compute_question_focus_signature(
         )
     )
     dir_tag = (
-        "mix"
-        if (has_up and has_down)
-        else ("up" if has_up else ("down" if has_down else "none"))
+        "mix" if (has_up and has_down) else ("up" if has_up else ("down" if has_down else "none"))
     )
     sanitized_cues = re.sub(r"[\s，。？！、,.?!:：；;0-9０-９]+", "", low)
     cue_digest = (
-        hashlib.sha256(sanitized_cues.encode("utf-8")).hexdigest()[:12]
-        if sanitized_cues
-        else ""
+        hashlib.sha256(sanitized_cues.encode("utf-8")).hexdigest()[:12] if sanitized_cues else ""
     )
     return f"{intent}|{followup_focus}|{','.join(hits)}|dir:{dir_tag}|{cue_digest}"
 
@@ -631,15 +662,313 @@ def _is_ollama_loopback_exempt(
 
 _DIRECTION_PATTERNS: dict[str, re.Pattern[str]] = {
     "up": re.compile(
+        r"由跌转涨|扭跌为涨|止跌回升|止跌转升|转涨|转升|转增|转正|回正|"
         r"上涨|上升|增长|回升|走高|走强|攀升|飙升|抬升|拉升|提升|增加|扩增|"
-        r"翻倍|暴涨|大涨|上扬|好转|回暖|改善"
+        r"翻倍|暴涨|大涨|上扬|好转|回暖|改善|反弹|涨(?!价|幅)|"
+        r"卖得?(?:更|比[^，,。；]{0,6})?多|多卖|"
+        r"(?:高|多|超|大|好|优)于(?:上月|上个月|上一个月|上期|基期|之前|以前)|"
+        r"超过(?:上月|上个月|上一个月|上期|基期)|"
+        r"比(?:上月|上个月|上一个月|上期|基期|之前|以前)(?:卖得?)?(?:更)?(?:多|高|好|强|涨|增)"
     ),
     "down": re.compile(
+        r"由涨转跌|冲高回落|见顶回落|转跌|转降|"
         r"下降|下跌|下滑|回落|走低|走弱|下行|减少|降低|降幅|暴跌|大跌|"
-        r"跳水|骤降|缩水|收窄|萎缩|疲软|恶化"
+        r"跳水|骤降|缩水|收窄|萎缩|疲软|恶化|"
+        r"跌(?!破|幅)|掉(?!队|链)|(?<!下)(?<!压)降(?!价|本|级|温|幅|低)|"
+        r"卖得?(?:更|比[^，,。；]{0,6})?少|少卖|"
+        r"(?:低|少|差|逊)于(?:上月|上个月|上一个月|上期|基期|之前|以前)|"
+        r"(?:不及|不如|赶不上|比不上)(?:上月|上个月|上一个月|上期|基期|之前|以前|从前)|"
+        r"比(?:上月|上个月|上一个月|上期|基期|之前|以前)(?:卖得?)?(?:更)?(?:少|低|差|弱|跌|降)"
     ),
-    "flat": re.compile(r"持平|(?<!一成)不变|无变化|没有变化|平稳"),
+    "flat": re.compile(r"持平|(?<!一成)不变|无变化|没有变化|平稳|企稳|保持稳定"),
 }
+_DIRECTION_NEGATION_PREFIX_RE = re.compile(
+    r"(?:根本就没|压根就没|压根没|完全没|其实没|丝毫没|并未|并没有|未见|未出现|没有|没再|没|不再|并非|不是|不曾|未|无)"
+    r"(?:有|出现|发生|明显|继续|进一步|真正|实际)?$"
+)
+_REVERSAL_OPPOSITE_MAP: dict[str, tuple[str, ...]] = {
+    "up": ("由跌转涨", "扭跌为涨", "止跌回升", "止跌转升"),
+    "down": ("由涨转跌", "冲高回落", "见顶回落"),
+}
+
+_FACT_SLOT_REF_RE = re.compile(r"\{\{(F\d+)\}\}")
+_ENTITY_SLOT_REF_RE = re.compile(r"\{\{((?:STORE|CAT|SKU|REP)_[A-Z0-9]+)\}\}")
+_PRESCRIPTIVE_CUE_RE = re.compile(
+    r"(?:建议|需要|应当|应该|优先|尽快|计划|安排|落实|推进|加强|督促|控制|优化|通过|预计|力争|争取|旨在)"
+)
+_OPERATIONAL_OBJ_RE = re.compile(
+    r"(?:拜访|铺货|陈列|跟进|回款|催收|沟通|巡店|网点|补货|备货|库存|周转|动销|"
+    r"账期|赊销|压货|控货|停供|促销|试销|投放|活动|品项|SKU|门店|退货|销退|损耗|效期|"
+    r"临期|频次|覆盖|价盘|红线|查清|排查)"
+)
+_OBSERVED_METRIC_CUE_RE = re.compile(
+    r"(?:本期|当期|上期|环比|同比|已上涨|已下降|出现上涨|出现下降|大幅上涨|大幅提升|"
+    r"走强|好转|回暖|走弱|暴跌|跳水|飙升|暴涨|明显反弹)"
+)
+_YOY_BASIS_RE = re.compile(
+    r"(?:同比|(?:较|比|与|跟|对比|相比)?(?:去年|上年)(?:同期|同月|同季|同周|同日|本月|当月|这个月|\d{1,2}月)?)"
+)
+_MOM_BASIS_RE = re.compile(r"(?:环比|较上(?:一)?个?月|比上(?:一)?个?月|较上期|比上期)")
+_UNKNOWN_FALSE_SAFE_RE = re.compile(r"安全(?:平稳|无虞)|无需(?:担忧|担心)")
+
+_METRIC_CODE_EVIDENCE_SPEC: dict[str, tuple[str, str]] = {
+    "revenue_mom": ("revenue", "mom"),
+    "revenue_yoy": ("revenue", "yoy"),
+    "return_rate": ("return_rate", ""),
+    "gross_margin_rate": ("gross_margin", ""),
+    "margin_change_pp": ("gross_margin", "mom"),
+    "rebate_coverage_ratio": ("rebate_coverage", ""),
+    "ar_overdue_ratio": ("ar_overdue", ""),
+    "ar_aging_90d_ratio": ("ar_overdue", ""),
+    "credit_sales_ratio": ("credit_sales", ""),
+    "slow_moving_sku_ratio": ("inventory_slow", ""),
+    "inventory_turnover_days": ("inventory_turnover", ""),
+    "stockout_ratio": ("stockout", ""),
+    "store_churn_rate": ("store_churn", ""),
+    "store_active_rate": ("store_active", ""),
+    "sku_distribution_rate": ("distribution", ""),
+    "rep_visit_completion": ("rep_visit", ""),
+    "order_frequency": ("order_frequency", ""),
+    "avg_order_value_trend": ("avg_order_value", ""),
+}
+
+_CLAUSE_METRIC_FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "store_churn",
+        re.compile(
+            r"(?:门店|老店|网点|客户|终端|沉默)?流失(?:率|比例|比重|占比|份额|度|数|家数)?|"
+            r"沉默/?流失(?:门店|客户)?(?:占比|率|比例|比重)"
+        ),
+    ),
+    ("store_active", re.compile(r"活跃(?:门店|网点|客户)?(?:占比|率|比例|比重|数|家数)")),
+    ("return_rate", re.compile(r"(?:销退|退货)(?:率|占比|比例|比重|金额|额)")),
+    ("gross_margin", re.compile(r"(?:前台)?毛利率|利润率|毛利点|毛利(?:额|一|二)?|净利润?")),
+    ("rebate_coverage", re.compile(r"返利(?:覆盖)?(?:率|占比|比例|比重|金额|额)")),
+    (
+        "ar_overdue",
+        re.compile(
+            r"(?:逾期应收|应收逾期|逾期欠款|长账龄|应收账款|应收余额|欠款)(?:率|占比|比例|比重|额)?"
+        ),
+    ),
+    ("credit_sales", re.compile(r"赊销(?:率|占比|比例|比重|额)")),
+    ("inventory_slow", re.compile(r"(?:滞销|不动销)(?:品|SKU)?(?:率|占比|比例|比重)")),
+    ("inventory_turnover", re.compile(r"(?:库存)?周转(?:天数|周期|效率|率)")),
+    ("stockout", re.compile(r"(?:缺货|断货)(?:率|占比|比例|比重)")),
+    ("distribution", re.compile(r"(?:铺货|覆盖)(?:率|比例|比重|占比)")),
+    ("rep_visit", re.compile(r"拜访(?:完成|达标)?(?:率|比例|比重)")),
+    (
+        "order_frequency",
+        re.compile(r"(?:下单|订货|拿货|开单)(?:频次|频率|次数|单数|笔数)|订单(?:数|量|笔数)"),
+    ),
+    ("avg_order_value", re.compile(r"(?:客单价|单均金额|平均单产)")),
+    ("expense_ratio", re.compile(r"(?:期间)?费用(?:率|占比|比例|额)?|费销比")),
+    ("repurchase", re.compile(r"(?:复购|重购|留存|回头)(?:率|频次|频率|比例|比重|占比|金额|额)?")),
+    ("stop_purchase", re.compile(r"(?:停购|断购|断档|脱销)(?:率|比例|比重|占比|数|家数)?")),
+    ("collection", re.compile(r"(?:回款|收款|到账|实收)(?:率|金额|额|规模|比例|比重|占比)?")),
+    ("procurement", re.compile(r"(?:采购|进货|补货)(?:率|金额|额|量|规模|比例|占比)?")),
+    ("revenue", re.compile(r"(?:净销售(?:额)?|销售额|营收|营业额|销售规模|销量)")),
+)
+_GENERIC_SLOT_METRIC_NOUN_RE = re.compile(
+    r"[\u4e00-\u9fff]{2,7}(?:率|金额|总额|净额|余额|欠款|收款|回款|销量|单量|笔数|家数|店数|"
+    r"单数|频次|占比|比重|比例|份额|单价|客单|周转|毛利|利润|成本|费用|返利|复购|停购|留存)"
+)
+_GENERIC_SLOT_META_EXEMPT_RE = re.compile(r"(?:增长率|下降率|变化率|变动率)$")
+
+
+def _nearest_metric_family(window: str, *, prefer_rightmost: bool) -> str:
+    best_fam = ""
+    best_pos = -1 if prefer_rightmost else 10**9
+    for fam, pat in _CLAUSE_METRIC_FAMILY_PATTERNS:
+        for m in pat.finditer(window):
+            pos = m.end() if prefer_rightmost else m.start()
+            if (prefer_rightmost and pos > best_pos) or (not prefer_rightmost and pos < best_pos):
+                best_pos = pos
+                best_fam = fam
+    return best_fam
+
+
+def _verify_signal_slot_clause(
+    text_in: str,
+    *,
+    signal_facts: list[dict[str, Any]],
+    slot: str = "",
+    claim_slots: set[str] | None = None,
+    is_action_field: bool = False,
+) -> bool:
+    """统一核对云端专家与 BYOK 的证据槽位绑定（指标、主体代号、统计基准期与涨跌方向）。"""
+    prose = "".join(unicodedata.normalize("NFKC", _strip_invisible_cf(str(text_in or ""))).split())
+    if not prose:
+        return not bool(slot)
+    fact_by_slot: dict[str, dict[str, Any]] = {
+        str(f["slot"]): f for f in (signal_facts or []) if isinstance(f, dict) and f.get("slot")
+    }
+    all_refs = set(_FACT_SLOT_REF_RE.findall(prose))
+    if any(r not in fact_by_slot for r in all_refs):
+        return False
+    if slot and all_refs != {slot}:
+        return False
+    if not slot and claim_slots is not None and not all_refs.issubset(claim_slots):
+        return False
+
+    clauses = [c for c in re.split(r"[。；，,;！!\n]+", prose) if c]
+    for clause in clauses:
+        ref_matches = list(_FACT_SLOT_REF_RE.finditer(clause))
+        c_refs = {m.group(1) for m in ref_matches} or (all_refs if slot else set())
+        is_prescriptive = (
+            not c_refs
+            and not _OBSERVED_METRIC_CUE_RE.search(clause)
+            and (
+                (is_action_field and bool(_OPERATIONAL_OBJ_RE.search(clause)))
+                or (
+                    bool(_PRESCRIPTIVE_CUE_RE.search(clause))
+                    and bool(_OPERATIONAL_OBJ_RE.search(clause))
+                )
+            )
+        )
+        if not slot and is_prescriptive:
+            continue
+
+        clause_has_dir_claim = False
+        # 先剥离反转复合词中被覆盖的前态词（例如“由跌转涨”只计最终方向 up，不把“跌”与“转涨”混判）
+        dir_probe_clause = clause
+        for rev_dir, rev_phrases in _REVERSAL_OPPOSITE_MAP.items():
+            for rp in rev_phrases:
+                if rp in dir_probe_clause:
+                    clause_has_dir_claim = True
+                    if not c_refs or any(
+                        str(fact_by_slot[ref].get("direction") or "") != rev_dir for ref in c_refs
+                    ):
+                        return False
+                    dir_probe_clause = dir_probe_clause.replace(rp, "")
+
+        for direction, pattern in _DIRECTION_PATTERNS.items():
+            for dm in pattern.finditer(dir_probe_clause):
+                clause_has_dir_claim = True
+                neg_win = dir_probe_clause[max(0, dm.start() - 8) : dm.start()]
+                if _DIRECTION_NEGATION_PREFIX_RE.search(neg_win):
+                    # 否定方向（如“净销售并未下降 {{F1}}”）颠倒了事实结论，直接拒绝核验
+                    return False
+                if not c_refs or any(
+                    str(fact_by_slot[ref].get("direction") or "") != direction for ref in c_refs
+                ):
+                    return False
+
+        if not c_refs:
+            continue
+
+        c_ent_refs = set(_ENTITY_SLOT_REF_RE.findall(clause))
+        if c_ent_refs:
+            slot_entities = {
+                str(fact_by_slot[ref].get("entity_token") or "")
+                for ref in c_refs
+                if fact_by_slot[ref].get("entity_token")
+            }
+            if not c_ent_refs.issubset(slot_entities):
+                return False
+
+        clean_clause_no_ph = _PLACEHOLDER_RE.sub(" ", clause)
+        slot_specs = [
+            _METRIC_CODE_EVIDENCE_SPEC.get(
+                str(fact_by_slot[ref].get("metric_code") or ""), ("", "")
+            )
+            for ref in c_refs
+        ]
+        allowed_slot_fams = {fam for fam, _per in slot_specs if fam}
+        allowed_slot_periods = {per for _fam, per in slot_specs if per}
+
+        # 封闭世界原子指标集校验：凡含证据槽位或涨跌断言的子句，每个提及指标都须有槽位支撑
+        if ref_matches or clause_has_dir_claim:
+            mentioned_fams = {
+                fam for fam, pat in _CLAUSE_METRIC_FAMILY_PATTERNS if pat.search(clean_clause_no_ph)
+            }
+            for gtok in _GENERIC_SLOT_METRIC_NOUN_RE.findall(clean_clause_no_ph):
+                if _GENERIC_SLOT_META_EXEMPT_RE.search(gtok):
+                    continue
+                if not any(pat.search(gtok) for _fam, pat in _CLAUSE_METRIC_FAMILY_PATTERNS):
+                    mentioned_fams.add(f"__unmapped__:{gtok}")
+            if (
+                mentioned_fams
+                and allowed_slot_fams
+                and not mentioned_fams.issubset(allowed_slot_fams)
+            ):
+                return False
+
+        # 比较基准校验：子句只要提及同比（即使同时写“同比环比均下降”），就必须有 yoy 槽位；
+        # 提及环比且仅有 yoy 槽位也拒绝
+        clause_has_yoy = bool(_YOY_BASIS_RE.search(clean_clause_no_ph))
+        clause_has_mom = bool(_MOM_BASIS_RE.search(clean_clause_no_ph))
+        if clause_has_yoy and "yoy" not in allowed_slot_periods:
+            return False
+        if clause_has_mom and allowed_slot_periods and "mom" not in allowed_slot_periods:
+            return False
+
+        probe_items = (
+            [(m.group(1), m.start(), m.end()) for m in ref_matches]
+            if ref_matches
+            else (
+                [(ref, len(clause), len(clause)) for ref in c_refs] if clause_has_dir_claim else []
+            )
+        )
+        for ref_slot, s_idx, e_idx in probe_items:
+            mcode = str(fact_by_slot[ref_slot].get("metric_code") or "")
+            slot_fam, slot_period = _METRIC_CODE_EVIDENCE_SPEC.get(mcode, ("", ""))
+            left_win = _PLACEHOLDER_RE.sub("", clause[max(0, s_idx - 18) : s_idx])
+            right_win = _PLACEHOLDER_RE.sub("", clause[e_idx : min(len(clause), e_idx + 14)])
+            claimed_fam = _nearest_metric_family(left_win, prefer_rightmost=True) or (
+                _nearest_metric_family(right_win, prefer_rightmost=False)
+            )
+            if claimed_fam and slot_fam and claimed_fam != slot_fam:
+                return False
+            period_win = f"{left_win} {right_win}"
+            has_yoy = bool(_YOY_BASIS_RE.search(period_win))
+            has_mom = bool(_MOM_BASIS_RE.search(period_win))
+            if has_yoy and slot_period == "mom":
+                return False
+            if has_mom and slot_period == "yoy":
+                return False
+    return True
+
+
+def _verify_assembled_prose_grounding(
+    segments: list[str],
+    *,
+    local_draft: AdvisorChatResponse,
+    local_entity_map: dict[str, str],
+) -> bool:
+    """对云端专家与 BYOK 回填后的中文正文统一执行 ZK1-13 主体、无据因果/停业与退货回冲口径复核。"""
+    allowed_entity_corpus = " ".join(
+        [local_draft.reply, *local_draft.bullets, *local_entity_map.values()]
+    )
+    grounded_fact_corpus = " ".join([local_draft.reply, *local_draft.bullets])
+    returns_reversed = (
+        any(k in grounded_fact_corpus for k in ("销退成本已全额", "已扣销退", "已冲回", "全额冲回"))
+        and "未回冲" not in grounded_fact_corpus
+        and "未扣" not in grounded_fact_corpus
+    )
+
+    for raw_seg in segments:
+        clean_seg = unicodedata.normalize("NFKC", _strip_invisible_cf(str(raw_seg or ""))).strip()
+        if not clean_seg:
+            continue
+        for raw_st in ai_advisor._UNQUOTED_STORE_MENTION_RE.findall(clean_seg):
+            cand_st = ai_advisor._STORE_MENTION_LEAD_STRIP_RE.sub("", raw_st).strip()
+            cand_st = ai_advisor._GENERIC_STORE_PREFIX_RE.sub("", cand_st).strip()
+            if not cand_st or cand_st in ai_advisor._GENERIC_STORE_TERMS:
+                continue
+            stem = ai_advisor._STORE_SUFFIX_RE.sub("", cand_st).strip()
+            if len(stem) < 2 or ai_advisor._GENERIC_STORE_STEM_RE.fullmatch(stem):
+                continue
+            if any(ch in "哪什多怎如吗呢呀啊么吧的里有没为最" for ch in stem):
+                continue
+            if cand_st not in allowed_entity_corpus and stem not in allowed_entity_corpus:
+                return False
+
+        if returns_reversed and ai_advisor._FALSE_UNREVERSED_RETURN_RE.search(clean_seg):
+            return False
+
+        if ai_advisor.text_has_ungrounded_certainty_or_cause(clean_seg, grounded_fact_corpus):
+            return False
+    return True
 
 
 class AdvisorChannelManifest(BaseModel):
@@ -761,8 +1090,24 @@ def _local_draft_has_active_risk(draft: AdvisorChatResponse) -> bool:
     parts.extend(str(getattr(it, "summary", "") or "") for it in draft.judgment_context)
     blob = " ".join(parts)
     risk_markers = (
-        "待核", "缺失", "尚未同步", "未同步", "告警", "预警", "风险", "下降", "下滑",
-        "下跌", "亏损", "逾期", "倒挂", "临期", "高危", "流失", "断供", "退货",
+        "待核",
+        "缺失",
+        "尚未同步",
+        "未同步",
+        "告警",
+        "预警",
+        "风险",
+        "下降",
+        "下滑",
+        "下跌",
+        "亏损",
+        "逾期",
+        "倒挂",
+        "临期",
+        "高危",
+        "流失",
+        "断供",
+        "退货",
     )
     return any(mk in blob for mk in risk_markers)
 
@@ -963,11 +1308,15 @@ def validate_and_pin_endpoint(
         raise CloudAdvisorError("empty_url", "目标服务地址不能为空", 400)
 
     lock_status = _egress_lock_status(tenant_id, config_dir)
-    if tenant_id and lock_status.locked and not _is_ollama_loopback_exempt(
-        cleaned,
-        allow_local_ollama=allow_local_ollama,
-        allow_loopback_under_zero_egress=allow_loopback_under_zero_egress,
-        status=lock_status,
+    if (
+        tenant_id
+        and lock_status.locked
+        and not _is_ollama_loopback_exempt(
+            cleaned,
+            allow_local_ollama=allow_local_ollama,
+            allow_loopback_under_zero_egress=allow_loopback_under_zero_egress,
+            status=lock_status,
+        )
     ):
         raise CloudAdvisorError(
             "zero_egress_blocked",
@@ -1106,6 +1455,55 @@ class SafePinnedHttpTransport(httpx.BaseTransport):
         self._inner.close()
 
 
+def _validate_url_structure_no_dns(
+    base_url: str,
+    *,
+    allow_local_ollama: bool = False,
+    allowed_hosts: tuple[str, ...] = (),
+) -> tuple[str, str, int, bool]:
+    """同步校验出网地址语法、HTTPS、私网字面量与白名单（不做 DNS，供验签与注入客户端共用）。"""
+    cleaned = str(base_url or "").strip().rstrip("/")
+    if not cleaned:
+        raise CloudAdvisorError("empty_url", "目标服务地址不能为空", 400)
+    if cleaned in _LOCAL_OLLAMA_LITERALS:
+        if not allow_local_ollama:
+            raise CloudAdvisorError("local_ollama_disabled", "未开启本机 Ollama 显式授权开关", 403)
+        pinned = "::1" if "[::1]" in cleaned else "127.0.0.1"
+        return cleaned, pinned, 11434, True
+
+    parsed = urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme != "https":
+        raise CloudAdvisorError("https_required", "公网接口必须使用 https:// 协议", 400)
+    if "@" in parsed.netloc or parsed.query or parsed.fragment:
+        raise CloudAdvisorError("invalid_url_components", "接口地址禁止包含凭据、查询串或锚点", 400)
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise CloudAdvisorError("missing_host", "接口地址缺少主机名", 400)
+    if (
+        host in {"localhost", "localhost.localdomain"}
+        or host.endswith(".local")
+        or host.endswith(".internal")
+    ):
+        raise CloudAdvisorError("forbidden_internal_host", "禁止访问本机或内网域名", 403)
+    port = parsed.port or 443
+    if not (1 <= port <= 65535):
+        raise CloudAdvisorError("invalid_port", "端口范围非法", 400)
+
+    if allowed_hosts:
+        norm_allowed = {h.strip().lower() for h in allowed_hosts if h.strip()}
+        if norm_allowed and host not in norm_allowed:
+            raise CloudAdvisorError("host_not_allowed", f"目标主机 {host} 不在受信任白名单内", 403)
+
+    try:
+        lit_ip = ip_address(host)
+    except ValueError:
+        lit_ip = None
+    if lit_ip is not None and not _is_public_routable_ip(lit_ip):
+        raise CloudAdvisorError("private_ip_blocked", "禁止访问内网、回环或云元数据 IP 地址", 403)
+    return cleaned, host, port, False
+
+
 def _make_pinned_client(
     base_url: str,
     *,
@@ -1117,8 +1515,9 @@ def _make_pinned_client(
     resolver: Any | None = None,
     tenant_id: str | None = None,
     config_dir: Path | None = None,
+    allow_unvalidated_client: bool = False,
 ) -> tuple[httpx.Client, str, bool, bool]:
-    """构造安全出网客户端；测试传入 http_client 时复用且不关闭。
+    """构造安全出网客户端；测试传入 http_client 时仍做结构/私网/白名单校验（除非显式豁免）。
 
     返回 (client, base_url, is_ollama, owned)。
     """
@@ -1135,8 +1534,15 @@ def _make_pinned_client(
             403,
         )
     if http_client is not None:
-        cleaned = str(base_url or "").strip().rstrip("/")
-        return http_client, cleaned, cleaned in _LOCAL_OLLAMA_LITERALS, False
+        if allow_unvalidated_client:
+            cleaned = str(base_url or "").strip().rstrip("/")
+            return http_client, cleaned, cleaned in _LOCAL_OLLAMA_LITERALS, False
+        cleaned, _, _, is_ollama = _validate_url_structure_no_dns(
+            base_url,
+            allow_local_ollama=allow_local_ollama,
+            allowed_hosts=allowed_hosts,
+        )
+        return http_client, cleaned, is_ollama, False
     norm_url, pinned_ip, host, port, is_ollama = validate_and_pin_endpoint(
         base_url,
         allow_local_ollama=allow_local_ollama,
@@ -1638,6 +2044,92 @@ def verify_and_consume_confirm_token(
     return True, "ok"
 
 
+JOB_RECOVERY_TOKEN_PREFIX = "zkrec."
+JOB_RECOVERY_TOKEN_TTL_SECONDS = 900
+
+
+def issue_job_recovery_token(
+    *,
+    tenant_id: str,
+    user_id: str,
+    role: str,
+    tok_hash: str,
+    config_dir: Path | None = None,
+    now_epoch: float | None = None,
+) -> str:
+    """签发仅限当前已认证租户+用户+角色短时使用的本地恢复句柄，不暴露原始令牌。"""
+    clean_hash = str(tok_hash or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", clean_hash):
+        raise CloudAdvisorError("invalid_job_token_hash", "任务哈希格式非法", 400)
+    now_ts = int(time.time() if now_epoch is None else now_epoch)
+    payload = {
+        "kind": "job_recovery_v1",
+        "tenant_id": str(tenant_id),
+        "user_id": str(user_id),
+        "role": str(role),
+        "tok_hash": clean_hash,
+        "exp": now_ts + JOB_RECOVERY_TOKEN_TTL_SECONDS,
+    }
+    raw_bytes = json.dumps(
+        payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+    ).encode("utf-8")
+    key = _ensure_local_confirm_hmac_key(tenant_id, config_dir)
+    sig = hmac.new(key, raw_bytes, hashlib.sha256).digest()
+    p_b64 = base64.urlsafe_b64encode(raw_bytes).decode("ascii").rstrip("=")
+    s_b64 = base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
+    return f"{JOB_RECOVERY_TOKEN_PREFIX}{p_b64}.{s_b64}"
+
+
+def verify_job_recovery_token(
+    *,
+    tenant_id: str,
+    user_id: str,
+    role: str,
+    token: str,
+    config_dir: Path | None = None,
+    now_epoch: float | None = None,
+) -> str:
+    """校验短时本地任务恢复句柄并返回 64 位 job_token_hash；越权、跨岗位或过期一律拒绝。"""
+    raw_tok = str(token or "").strip()
+    if not raw_tok.startswith(JOB_RECOVERY_TOKEN_PREFIX) or len(raw_tok) > 512:
+        raise CloudAdvisorError("job_not_found", "任务不存在", 404)
+    rest = raw_tok[len(JOB_RECOVERY_TOKEN_PREFIX) :]
+    if "." not in rest:
+        raise CloudAdvisorError("job_not_found", "任务不存在", 404)
+    p_b64, s_b64 = rest.split(".", 1)
+    try:
+        raw_bytes = base64.urlsafe_b64decode(p_b64 + "=" * (-len(p_b64) % 4))
+        sig_bytes = base64.urlsafe_b64decode(s_b64 + "=" * (-len(s_b64) % 4))
+        payload = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise CloudAdvisorError("job_not_found", "任务不存在", 404)
+    except CloudAdvisorError:
+        raise
+    except Exception:
+        raise CloudAdvisorError("job_not_found", "任务不存在", 404) from None
+
+    key = _ensure_local_confirm_hmac_key(tenant_id, config_dir)
+    expected_sig = hmac.new(key, raw_bytes, hashlib.sha256).digest()
+    if not hmac.compare_digest(sig_bytes, expected_sig):
+        raise CloudAdvisorError("job_not_found", "任务不存在", 404)
+    if payload.get("kind") != "job_recovery_v1":
+        raise CloudAdvisorError("job_not_found", "任务不存在", 404)
+    if str(payload.get("tenant_id") or "") != str(tenant_id):
+        raise CloudAdvisorError("job_not_found", "任务不存在", 404)
+    if str(payload.get("user_id") or "") != str(user_id):
+        raise CloudAdvisorError("job_not_found", "任务不存在", 404)
+    if str(payload.get("role") or "") != str(role):
+        raise CloudAdvisorError("role_changed", "当前岗位已变更，旧任务恢复句柄已失效", 403)
+    now_ts = int(time.time() if now_epoch is None else now_epoch)
+    exp = _safe_int(payload.get("exp"), 0)
+    if not (now_ts < exp <= now_ts + JOB_RECOVERY_TOKEN_TTL_SECONDS + 5):
+        raise CloudAdvisorError("recovery_expired", "恢复凭证已过期，请刷新会话后重试", 410)
+    tok_hash = str(payload.get("tok_hash") or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", tok_hash):
+        raise CloudAdvisorError("job_not_found", "任务不存在", 404)
+    return tok_hash
+
+
 _BYOK_MASTER_KEY_ENV = "SMB_BYOK_MASTER_KEY"
 _BYOK_MASTER_KEY_FILE_ENV = "SMB_BYOK_MASTER_KEY_FILE"
 _BYOK_MASTER_KEY_FILENAME = ".master.key"
@@ -1944,9 +2436,7 @@ def read_tenant_byok_secret(tenant_id: str, config_dir: Path | None = None) -> s
                 legacy_key = _load_byok_master_key(config_dir, create=False, legacy_sha256=True)
                 if legacy_key != master_key:
                     try:
-                        plaintext = AESGCM(legacy_key).decrypt(
-                            nonce, ciphertext, _byok_aad(tid)
-                        )
+                        plaintext = AESGCM(legacy_key).decrypt(nonce, ciphertext, _byok_aad(tid))
                         decrypted_via_legacy_kdf = True
                     except Exception:
                         raise CloudAdvisorError(
@@ -2022,8 +2512,9 @@ def parse_and_verify_channel_manifest(
     *,
     extra_pubkeys: dict[str, str] | None = None,
     now_utc: datetime | None = None,
+    allowed_hosts: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
-    """严格验签独立 `advisor-channel-manifest.json` 并离线渲染微信 SVG 二维码。"""
+    """严格验签独立 `advisor-channel-manifest.json`、复验云端地址并离线渲染微信 SVG 二维码。"""
     manifest = AdvisorChannelManifest.model_validate(manifest_payload)
     canonical = canonical_json_bytes(manifest_payload)
     verify_ed25519_signature(
@@ -2037,6 +2528,13 @@ def parse_and_verify_channel_manifest(
     if exp_dt <= now:
         raise CloudAdvisorError("manifest_expired", "渠道清单已过期", 400)
 
+    eff_allowed = get_allowed_cloud_hosts() if allowed_hosts is None else allowed_hosts
+    norm_cloud_base, _, _, _ = _validate_url_structure_no_dns(
+        manifest.cloud_base_url,
+        allow_local_ollama=False,
+        allowed_hosts=eff_allowed,
+    )
+
     qr_data_uri = ""
     if manifest.wechat_qr_text:
         svg_str = render_qr_svg(
@@ -2049,7 +2547,10 @@ def parse_and_verify_channel_manifest(
 
     return {
         "verified": True,
-        "cloud_base_url": manifest.cloud_base_url.rstrip("/"),
+        "manifest_status": "verified",
+        "manifest_error_code": "",
+        "manifest_hint": "",
+        "cloud_base_url": norm_cloud_base,
         "wechat_display_name": manifest.wechat_display_name,
         "wechat_qr_data_uri": qr_data_uri,
         "promo_headline": manifest.promo_headline,
@@ -2057,6 +2558,23 @@ def parse_and_verify_channel_manifest(
         "initial_free_credits": manifest.initial_free_credits,
         "expires_at": manifest.expires_at,
     }
+
+
+def _env_fallback_cloud_base_url() -> str:
+    """读取可选运行环境预置地址（SMB_ADVISOR_CLOUD_BASE_URL），严格校验 HTTPS/非私网/白名单。"""
+    raw = os.environ.get("SMB_ADVISOR_CLOUD_BASE_URL", "").strip()
+    if not raw:
+        return ""
+    try:
+        cleaned, _, _, _ = _validate_url_structure_no_dns(
+            raw,
+            allow_local_ollama=False,
+            allowed_hosts=get_allowed_cloud_hosts(),
+        )
+    except CloudAdvisorError:
+        logger.warning("SMB_ADVISOR_CLOUD_BASE_URL 未通过安全校验，已忽略")
+        return ""
+    return cleaned
 
 
 def load_advisor_channel_promo(
@@ -2067,9 +2585,15 @@ def load_advisor_channel_promo(
     tenant_id: str | None = None,
     config_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """安全拉取并验签云端获客渠道清单；任何失败绝不抛异常影响主程序或 updater/。"""
-    fallback = {
+    """安全拉取并验签云端获客渠道清单；明确区分未配置/零外传/拉取失败/验签失败/过期，绝不抛异常。"""
+    fallback: dict[str, Any] = {
         "verified": False,
+        "manifest_status": "unconfigured",
+        "manifest_error_code": "unconfigured",
+        "manifest_hint": (
+            "当前运行环境未预置云端渠道清单（SMB_ADVISOR_MANIFEST_URL）；"
+            "请手动填入官方云端服务地址，或联系管理员核对安装包 runtime.env。"
+        ),
         "cloud_base_url": "",
         "wechat_display_name": "新经销官方顾问",
         "wechat_qr_data_uri": "",
@@ -2079,38 +2603,118 @@ def load_advisor_channel_promo(
         ),
         "initial_free_credits": 2000,
     }
-    url = str(
-        manifest_url
-        if manifest_url is not None
-        else os.environ.get("SMB_ADVISOR_MANIFEST_URL", DEFAULT_ADVISOR_MANIFEST_URL)
-    ).strip()
-    if not url or _is_egress_locked(tenant_id, config_dir)[0]:
+    locked, lock_reason = _is_egress_locked(tenant_id, config_dir)
+    if locked:
+        fallback["manifest_status"] = "zero_egress_locked"
+        fallback["manifest_error_code"] = "zero_egress_locked"
+        fallback["manifest_hint"] = (
+            lock_reason or "当前处于严格断网/零外传锁定模式，已禁用云端清单拉取与云端激活。"
+        )
         return fallback
+
+    env_base = _env_fallback_cloud_base_url()
+    url = _resolve_effective_manifest_url(manifest_url, has_env_base=bool(env_base))
+    if not url:
+        if env_base:
+            fallback["cloud_base_url"] = env_base
+            fallback["manifest_status"] = "env_base_configured"
+            fallback["manifest_error_code"] = ""
+            fallback["manifest_hint"] = "已从运行环境读取预置云端服务地址。"
+        return fallback
+    use_cache = http_client is None and extra_pubkeys is None
+    eff_hosts = get_allowed_cloud_hosts()
+    cache_key = (url, eff_hosts)
+    if use_cache:
+        now_mono = time.monotonic()
+        with _CHANNEL_PROMO_CACHE_LOCK:
+            cached = _CHANNEL_PROMO_CACHE.get(cache_key)
+            if cached is not None and cached[0] > now_mono:
+                return dict(cached[1])
+
+    def _finish(result: dict[str, Any]) -> dict[str, Any]:
+        if use_cache:
+            ttl = (
+                _CHANNEL_PROMO_OK_TTL_SECONDS
+                if result.get("verified")
+                else _CHANNEL_PROMO_ERR_TTL_SECONDS
+            )
+            with _CHANNEL_PROMO_CACHE_LOCK:
+                _CHANNEL_PROMO_CACHE[cache_key] = (time.monotonic() + ttl, dict(result))
+        return result
+
     try:
         parsed = urlsplit(url)
         base = f"{parsed.scheme}://{parsed.netloc}"
         client, _, _, owned = _make_pinned_client(
             base,
             timeout=5.0,
-            allowed_hosts=get_allowed_cloud_hosts(),
+            allowed_hosts=eff_hosts,
             http_client=http_client,
+            tenant_id=tenant_id,
+            config_dir=config_dir,
         )
         try:
             r_json = client.get(url)
             r_sig = client.get(f"{url}.sig")
             if r_json.status_code != 200 or r_sig.status_code != 200:
-                return fallback
-            return parse_and_verify_channel_manifest(
-                r_json.json(),
-                r_sig.text.strip(),
-                extra_pubkeys=extra_pubkeys,
+                fallback["manifest_status"] = "manifest_fetch_failed"
+                fallback["manifest_error_code"] = "manifest_fetch_failed"
+                fallback["manifest_hint"] = (
+                    f"拉取云端渠道清单失败（HTTP {r_json.status_code}/{r_sig.status_code}），"
+                    "请检查网络连接或手动填写云端服务地址。"
+                )
+                if env_base:
+                    fallback["cloud_base_url"] = env_base
+                return _finish(fallback)
+            return _finish(
+                parse_and_verify_channel_manifest(
+                    r_json.json(),
+                    r_sig.text.strip(),
+                    extra_pubkeys=extra_pubkeys,
+                    allowed_hosts=eff_hosts,
+                )
             )
         finally:
             if owned:
                 client.close()
+    except CloudAdvisorError as exc:
+        logger.warning("拉取或验签 advisor-channel-manifest 被拒绝（%s）", exc.code)
+        if exc.code == "manifest_expired":
+            st_code = "manifest_expired"
+            hint = (
+                "云端渠道清单已过期，已按安全策略拒绝自动填入地址，请联系官方更新或手动核验地址。"
+            )
+        elif exc.code in {"signature_invalid", "unknown_key_id", "invalid_signature_format"}:
+            st_code = "manifest_signature_invalid"
+            hint = "云端渠道清单数字签名校验未通过，已拒绝自动填入服务地址。"
+        elif exc.code in {
+            "host_not_allowed",
+            "https_required",
+            "private_ip_blocked",
+            "forbidden_internal_host",
+            "dns_rebind_blocked",
+        }:
+            st_code = "manifest_url_rejected"
+            hint = f"云端渠道清单或服务地址未通过安全校验（{exc.message}）。"
+        else:
+            st_code = "manifest_fetch_failed"
+            hint = f"渠道清单处理失败（{exc.message}），请检查网络或手动填写云端服务地址。"
+        fallback["manifest_status"] = st_code
+        fallback["manifest_error_code"] = exc.code
+        fallback["manifest_hint"] = hint
+        if env_base and st_code == "manifest_fetch_failed":
+            fallback["cloud_base_url"] = env_base
+        return _finish(fallback)
     except Exception:
         logger.warning("拉取或验签 advisor-channel-manifest 失败，已静默回退默认文案")
-        return fallback
+        fallback["manifest_status"] = "manifest_fetch_failed"
+        fallback["manifest_error_code"] = "manifest_fetch_failed"
+        fallback["manifest_hint"] = (
+            "无法连接云端渠道清单服务器，请检查本机网络状态或手动填入官方云端服务地址。"
+        )
+        if env_base:
+            fallback["cloud_base_url"] = env_base
+        return _finish(fallback)
 
 
 # ==============================================================================
@@ -2207,18 +2811,268 @@ def load_cloud_advisor_config(session: Session, tenant_id: str) -> CloudAdvisorC
     )
 
 
+_SETTLED_VERIFIED_AUTO_STD_SQL = (
+    "COALESCE(("
+    "  SELECT SUM(j.settled_credits) FROM sys_cloud_advisor_jobs j "
+    "  WHERE j.tenant_id = :tid AND j.owner_user_id = :uid "
+    "    AND j.status IN ('ready', 'failed') "
+    "    AND j.result_payload_json IS NOT NULL "
+    "    AND (j.result_payload_json->>'engine_mode') = 'cloud_expert_verified' "
+    "    AND j.trigger_source = 'auto_standard_rule' "
+    "    AND (j.created_at AT TIME ZONE 'Asia/Shanghai')::date = :d"
+    "), 0)"
+)
+_SETTLED_VERIFIED_ADMIN_EXP_SQL = (
+    "COALESCE(("
+    "  SELECT SUM(j.settled_credits) FROM sys_cloud_advisor_jobs j "
+    "  WHERE j.tenant_id = :tid AND j.owner_user_id = :uid "
+    "    AND j.status IN ('ready', 'failed') "
+    "    AND j.result_payload_json IS NOT NULL "
+    "    AND (j.result_payload_json->>'engine_mode') = 'cloud_expert_verified' "
+    "    AND j.trigger_source = 'admin_auto_expert' "
+    "    AND (j.created_at AT TIME ZONE 'Asia/Shanghai')::date = :d"
+    "), 0)"
+)
+_UNSETTLED_MANUAL_RUNNING_SQL = (
+    "COALESCE(("
+    "  SELECT SUM(CASE WHEN j.mode = 'expert' THEN :exp_tariff ELSE :std_tariff END) "
+    "  FROM sys_cloud_advisor_jobs j "
+    "  WHERE j.tenant_id = :tid AND j.owner_user_id = :uid "
+    "    AND j.status = 'running' AND j.expires_at > now() "
+    "    AND j.trigger_source NOT IN ('auto_standard_rule', 'admin_auto_expert') "
+    "    AND (j.created_at AT TIME ZONE 'Asia/Shanghai')::date = :d"
+    "), 0)"
+)
+_EFFECTIVE_COMMITTED_USAGE_EXPR_SQL = (
+    "(credits_used "
+    f"+ GREATEST(0, auto_standard_credits_used - {_SETTLED_VERIFIED_AUTO_STD_SQL}) "
+    f"+ GREATEST(0, admin_auto_expert_credits_used - {_SETTLED_VERIFIED_ADMIN_EXP_SQL}) "
+    f"+ {_UNSETTLED_MANUAL_RUNNING_SQL})"
+)
+
+_AMBIGUOUS_SUBMIT_TTL_SECONDS = 300.0
+_AMBIGUOUS_SUBMIT_LOCK = threading.Lock()
+_AMBIGUOUS_SUBMIT_RECORDS: dict[tuple[str, str, str, str], tuple[float, str]] = {}
+
+
+def _is_real_db_session(session: Any) -> bool:
+    return isinstance(session, Session) and (
+        getattr(session, "bind", None) is not None or bool(getattr(session, "binds", None))
+    )
+
+
+def _ambiguous_submit_sig(signal_hash: str, mode: str) -> str:
+    return hashlib.sha256(f"{signal_hash}|{mode}".encode("utf-8")).hexdigest()[:24]
+
+
+def record_ambiguous_cloud_submit(
+    *,
+    tenant_id: str,
+    user_id: str,
+    signal_hash: str,
+    mode: str,
+    req_id: str,
+) -> None:
+    if not (tenant_id and user_id and signal_hash and req_id):
+        return
+    now_m = time.monotonic()
+    key = (tenant_id, user_id, signal_hash, mode)
+    with _AMBIGUOUS_SUBMIT_LOCK:
+        expired_keys = [
+            k
+            for k, (ts, _) in _AMBIGUOUS_SUBMIT_RECORDS.items()
+            if (now_m - ts) > _AMBIGUOUS_SUBMIT_TTL_SECONDS
+        ]
+        for k in expired_keys:
+            _AMBIGUOUS_SUBMIT_RECORDS.pop(k, None)
+        _AMBIGUOUS_SUBMIT_RECORDS[key] = (now_m, req_id)
+
+
+def get_pending_ambiguous_cloud_submit(
+    *,
+    tenant_id: str,
+    user_id: str,
+    signal_hash: str,
+    mode: str,
+    session: Session | None = None,
+) -> str | None:
+    if not (tenant_id and user_id and signal_hash):
+        return None
+    now_m = time.monotonic()
+    key = (tenant_id, user_id, signal_hash, mode)
+    with _AMBIGUOUS_SUBMIT_LOCK:
+        hit = _AMBIGUOUS_SUBMIT_RECORDS.get(key)
+        if hit is not None:
+            ts, req_id = hit
+            if (now_m - ts) > _AMBIGUOUS_SUBMIT_TTL_SECONDS:
+                _AMBIGUOUS_SUBMIT_RECORDS.pop(key, None)
+            else:
+                return req_id
+    if session is not None and _is_real_db_session(session):
+        amb_sig = _ambiguous_submit_sig(signal_hash, mode)
+        prefix = f"unknown:{amb_sig}:%"
+        with contextlib.suppress(Exception):
+            db_cjid = session.scalar(
+                text(
+                    "SELECT cloud_job_id FROM sys_cloud_advisor_jobs "
+                    "WHERE tenant_id = :tid AND owner_user_id = :uid "
+                    "  AND mode = :mode AND status = 'running' "
+                    "  AND expires_at > now() "
+                    "  AND cloud_job_id LIKE :prefix "
+                    "ORDER BY created_at DESC LIMIT 1"
+                ),
+                {
+                    "tid": tenant_id,
+                    "uid": user_id,
+                    "mode": mode,
+                    "prefix": prefix,
+                },
+            )
+            if isinstance(db_cjid, str) and db_cjid.startswith(f"unknown:{amb_sig}:"):
+                found_req_id = db_cjid.split(":", 2)[2] or "pending"
+                record_ambiguous_cloud_submit(
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    signal_hash=signal_hash,
+                    mode=mode,
+                    req_id=found_req_id,
+                )
+                return found_req_id
+    return None
+
+
+def clear_ambiguous_cloud_submits() -> None:
+    with _AMBIGUOUS_SUBMIT_LOCK:
+        _AMBIGUOUS_SUBMIT_RECORDS.clear()
+
+
 def get_user_daily_credits_used(
-    session: Session, tenant_id: str, user_id: str, today: date | None = None
+    session: Session,
+    tenant_id: str,
+    user_id: str,
+    today: date | None = None,
+    *,
+    std_tariff: int = _DEFAULT_TARIFF_STANDARD,
+    exp_tariff: int = _DEFAULT_TARIFF_EXPERT,
 ) -> int:
+    return get_user_effective_daily_credits_used(
+        session,
+        tenant_id,
+        user_id,
+        std_tariff=std_tariff,
+        exp_tariff=exp_tariff,
+        today=today,
+    )
+
+
+def get_user_effective_daily_credits_used(
+    session: Session,
+    tenant_id: str,
+    user_id: str,
+    *,
+    std_tariff: int = _DEFAULT_TARIFF_STANDARD,
+    exp_tariff: int = _DEFAULT_TARIFF_EXPERT,
+    today: date | None = None,
+) -> int:
+    """统一按「当日全部已结总额 + 未结自动标准预占 + 未结免确认专家预占 + 未结手工在途」计算占用。
+
+    已结自动档只计一次，绝不因 `GREATEST` 漏算混合手工+在途占用，也不重复累加。
+    """
     d = today or datetime.now(_SHANGHAI_TZ).date()
-    val = session.execute(
+    usage = get_user_daily_usage_detail(session, tenant_id, user_id, today=d)
+    settled_total = int(usage.get("credits_used") or 0)
+    auto_std = int(usage.get("auto_standard_credits_used") or 0)
+    admin_exp = int(usage.get("admin_auto_expert_credits_used") or 0)
+    try:
+        row = (
+            session.execute(
+                text(
+                    "SELECT "
+                    f"  {_SETTLED_VERIFIED_AUTO_STD_SQL} AS settled_auto_std, "
+                    f"  {_SETTLED_VERIFIED_ADMIN_EXP_SQL} AS settled_admin_exp, "
+                    f"  {_UNSETTLED_MANUAL_RUNNING_SQL} AS unsettled_manual"
+                ),
+                {
+                    "tid": tenant_id,
+                    "uid": user_id,
+                    "d": d,
+                    "std_tariff": max(1, int(std_tariff or _DEFAULT_TARIFF_STANDARD)),
+                    "exp_tariff": max(1, int(exp_tariff or _DEFAULT_TARIFF_EXPERT)),
+                },
+            )
+            .mappings()
+            .first()
+        )
+        settled_auto_std = int((row["settled_auto_std"] if row is not None else 0) or 0)
+        settled_admin_exp = int((row["settled_admin_exp"] if row is not None else 0) or 0)
+        unsettled_manual = int((row["unsettled_manual"] if row is not None else 0) or 0)
+    except Exception:
+        settled_auto_std = 0
+        settled_admin_exp = 0
+        unsettled_manual = 0
+    return (
+        settled_total
+        + max(0, auto_std - settled_auto_std)
+        + max(0, admin_exp - settled_admin_exp)
+        + max(0, unsettled_manual)
+    )
+
+
+def lock_and_verify_daily_credit_headroom(
+    session: Session,
+    *,
+    tenant_id: str,
+    user_id: str,
+    need_credits: int,
+    total_daily_cap: int,
+    std_tariff: int = _DEFAULT_TARIFF_STANDARD,
+    exp_tariff: int = _DEFAULT_TARIFF_EXPERT,
+    today: date | None = None,
+) -> bool:
+    """在写事务中行锁当日额度记录并复核已结+未结总占用，防止确认提交并发穿透日上限。"""
+    tot_cap = max(0, int(total_daily_cap))
+    need = max(0, int(need_credits))
+    if tot_cap <= 0:
+        return True
+    d = today or datetime.now(_SHANGHAI_TZ).date()
+    if not isinstance(session, Session) or (
+        getattr(session, "bind", None) is None and not getattr(session, "binds", None)
+    ):
+        used_mock = get_user_daily_credits_used(
+            session,
+            tenant_id,
+            user_id,
+            today=d,
+            std_tariff=std_tariff,
+            exp_tariff=exp_tariff,
+        )
+        return (used_mock + need) <= tot_cap
+    session.execute(
         text(
-            "SELECT credits_used FROM sys_cloud_advisor_daily_usage "
-            "WHERE tenant_id = :tid AND user_id = :uid AND usage_date = :d"
+            "INSERT INTO sys_cloud_advisor_daily_usage("
+            "tenant_id, user_id, usage_date, credits_used, call_count, "
+            "auto_standard_credits_used, admin_auto_expert_credits_used, updated_at"
+            ") VALUES(:tid, :uid, :d, 0, 0, 0, 0, now()) "
+            "ON CONFLICT(tenant_id, user_id, usage_date) DO NOTHING"
+        ),
+        {"tid": tenant_id, "uid": user_id, "d": d},
+    )
+    session.execute(
+        text(
+            "SELECT 1 FROM sys_cloud_advisor_daily_usage "
+            "WHERE tenant_id = :tid AND user_id = :uid AND usage_date = :d FOR UPDATE"
         ),
         {"tid": tenant_id, "uid": user_id, "d": d},
     ).scalar_one_or_none()
-    return int(val or 0)
+    used_now = get_user_effective_daily_credits_used(
+        session,
+        tenant_id,
+        user_id,
+        std_tariff=std_tariff,
+        exp_tariff=exp_tariff,
+        today=d,
+    )
+    return (used_now + need) <= tot_cap
 
 
 def get_user_daily_usage_detail(
@@ -2258,15 +3112,19 @@ def try_reserve_local_auto_standard_cap(
     credits_delta: int,
     daily_auto_cap: int,
     total_daily_cap: int,
+    std_tariff: int = _DEFAULT_TARIFF_STANDARD,
+    exp_tariff: int = _DEFAULT_TARIFF_EXPERT,
     today: date | None = None,
 ) -> tuple[bool, int]:
-    """单一本地 DB 事务原子校验并预占当日标准自动扣分封顶，彻底杜绝并发绕过封顶。"""
+    """单一本地 DB 事务先锁当日用量行、再起新语句刷新 MVCC 快照重算总占用并预占封顶。"""
     delta = max(0, int(credits_delta))
     auto_cap = max(0, int(daily_auto_cap))
     tot_cap = max(0, int(total_daily_cap))
     if auto_cap <= 0 or delta > auto_cap:
         return False, 0
     d = today or datetime.now(_SHANGHAI_TZ).date()
+    eff_std = max(1, int(std_tariff or delta or _DEFAULT_TARIFF_STANDARD))
+    eff_exp = max(1, int(exp_tariff or _DEFAULT_TARIFF_EXPERT))
     session.execute(
         text(
             "INSERT INTO sys_cloud_advisor_daily_usage("
@@ -2277,6 +3135,26 @@ def try_reserve_local_auto_standard_cap(
         ),
         {"tid": tenant_id, "uid": user_id, "d": d},
     )
+    locked_auto = session.execute(
+        text(
+            "SELECT auto_standard_credits_used FROM sys_cloud_advisor_daily_usage "
+            "WHERE tenant_id = :tid AND user_id = :uid AND usage_date = :d FOR UPDATE"
+        ),
+        {"tid": tenant_id, "uid": user_id, "d": d},
+    ).scalar_one_or_none()
+    if locked_auto is None or (int(locked_auto or 0) + delta) > auto_cap:
+        return False, 0
+    if tot_cap > 0:
+        used_now = get_user_effective_daily_credits_used(
+            session,
+            tenant_id,
+            user_id,
+            std_tariff=eff_std,
+            exp_tariff=eff_exp,
+            today=d,
+        )
+        if (used_now + delta) > tot_cap:
+            return False, 0
     res = session.execute(
         text(
             "UPDATE sys_cloud_advisor_daily_usage "
@@ -2284,10 +3162,6 @@ def try_reserve_local_auto_standard_cap(
             "    updated_at = now() "
             "WHERE tenant_id = :tid AND user_id = :uid AND usage_date = :d "
             "  AND (auto_standard_credits_used + :delta) <= :auto_cap "
-            "  AND (:tot_cap = 0 OR ("
-            "    GREATEST(credits_used, "
-            "      auto_standard_credits_used + admin_auto_expert_credits_used)"
-            "    + :delta) <= :tot_cap) "
             "RETURNING auto_standard_credits_used"
         ),
         {
@@ -2296,7 +3170,6 @@ def try_reserve_local_auto_standard_cap(
             "d": d,
             "delta": delta,
             "auto_cap": auto_cap,
-            "tot_cap": tot_cap,
         },
     ).scalar_one_or_none()
     if res is None:
@@ -2335,15 +3208,19 @@ def try_reserve_local_admin_auto_expert_cap(
     credits_delta: int,
     admin_auto_cap: int,
     total_daily_cap: int,
+    std_tariff: int = _DEFAULT_TARIFF_STANDARD,
+    exp_tariff: int = _DEFAULT_TARIFF_EXPERT,
     today: date | None = None,
 ) -> bool:
-    """单一本地 DB 事务原子校验管理员「专家免确认」当日上限。"""
+    """单一本地 DB 事务先锁当日用量行、再起新语句刷新 MVCC 快照校验管理员「专家免确认」上限。"""
     delta = max(0, int(credits_delta))
     cap = max(0, int(admin_auto_cap))
     tot_cap = max(0, int(total_daily_cap))
     if cap <= 0 or delta > cap:
         return False
     d = today or datetime.now(_SHANGHAI_TZ).date()
+    eff_std = max(1, int(std_tariff or _DEFAULT_TARIFF_STANDARD))
+    eff_exp = max(1, int(exp_tariff or delta or _DEFAULT_TARIFF_EXPERT))
     session.execute(
         text(
             "INSERT INTO sys_cloud_advisor_daily_usage("
@@ -2354,6 +3231,26 @@ def try_reserve_local_admin_auto_expert_cap(
         ),
         {"tid": tenant_id, "uid": user_id, "d": d},
     )
+    locked_admin = session.execute(
+        text(
+            "SELECT admin_auto_expert_credits_used FROM sys_cloud_advisor_daily_usage "
+            "WHERE tenant_id = :tid AND user_id = :uid AND usage_date = :d FOR UPDATE"
+        ),
+        {"tid": tenant_id, "uid": user_id, "d": d},
+    ).scalar_one_or_none()
+    if locked_admin is None or (int(locked_admin or 0) + delta) > cap:
+        return False
+    if tot_cap > 0:
+        used_now = get_user_effective_daily_credits_used(
+            session,
+            tenant_id,
+            user_id,
+            std_tariff=eff_std,
+            exp_tariff=eff_exp,
+            today=d,
+        )
+        if (used_now + delta) > tot_cap:
+            return False
     res = session.execute(
         text(
             "UPDATE sys_cloud_advisor_daily_usage "
@@ -2361,10 +3258,6 @@ def try_reserve_local_admin_auto_expert_cap(
             "    updated_at = now() "
             "WHERE tenant_id = :tid AND user_id = :uid AND usage_date = :d "
             "  AND (admin_auto_expert_credits_used + :delta) <= :cap "
-            "  AND (:tot_cap = 0 OR ("
-            "    GREATEST(credits_used, "
-            "      auto_standard_credits_used + admin_auto_expert_credits_used)"
-            "    + :delta) <= :tot_cap) "
             "RETURNING admin_auto_expert_credits_used"
         ),
         {
@@ -2373,7 +3266,6 @@ def try_reserve_local_admin_auto_expert_cap(
             "d": d,
             "delta": delta,
             "cap": cap,
-            "tot_cap": tot_cap,
         },
     ).scalar_one_or_none()
     return res is not None
@@ -2520,6 +3412,86 @@ def _local_day_end_utc(now_utc: datetime | None = None) -> datetime:
     return end_cst.astimezone(UTC)
 
 
+def _current_shanghai_date() -> date:
+    return datetime.now(_SHANGHAI_TZ).date()
+
+
+def _rehydrate_delivery_rules(
+    session: Session,
+    *,
+    tenant_id: str,
+    viewer_role: str,
+    target_resp: AdvisorChatResponse,
+) -> tuple[tuple[AdvisorKnowledgeItem, ...], tuple[AdvisorKnowledgeItem, ...]]:
+    """按当前数据库最新生效规则与流程特例重新水化，绝不假设反序列化对象自带最新私有规则。"""
+    if not isinstance(session, Session):
+        existing_disp = tuple(target_resp.judgment_context)
+        existing_auth = tuple(
+            getattr(target_resp, "_authoritative_company_rules", None)
+            or [
+                it
+                for it in target_resp.judgment_context
+                if it.kind in {"company_rule", "process_exception"}
+            ]
+        )
+        return existing_disp, existing_auth
+    scope = target_resp.query_scope
+    today = _current_shanghai_date()
+    aod = scope.as_of_date if scope is not None else today
+    restricted = bool(scope and (scope.store_key or scope.category or scope.sku))
+    hyd = hydrate_advisor_knowledge(
+        session,
+        tenant_id=tenant_id,
+        role=viewer_role,
+        intent=target_resp.intent,
+        as_of_date=aod,
+        engine_mode="deterministic",
+        store_id=(scope.store_key if scope is not None else None),
+        category=(scope.category if scope is not None else None),
+        sku_id=(scope.sku if scope is not None else None),
+        restricted_scope=restricted,
+    )
+    disp_items = list(hyd.items)
+    auth_rules = list(hyd.authoritative_company_rules)
+    if today > aod:
+        hyd_today = hydrate_advisor_knowledge(
+            session,
+            tenant_id=tenant_id,
+            role=viewer_role,
+            intent=target_resp.intent,
+            as_of_date=today,
+            engine_mode="deterministic",
+            store_id=(scope.store_key if scope is not None else None),
+            category=(scope.category if scope is not None else None),
+            sku_id=(scope.sku if scope is not None else None),
+            restricted_scope=restricted,
+        )
+        today_active_exc_refs = {
+            it.source_ref
+            for it in hyd_today.authoritative_company_rules
+            if it.kind == "process_exception" and it.source_ref
+        }
+        # 动作豁免交付时必须在当前真实业务日（today）与账日（aod）同时有效，
+        # 已过复核截止日的特例一律剥离
+        auth_rules = [
+            it
+            for it in auth_rules
+            if it.kind != "process_exception" or (it.source_ref in today_active_exc_refs)
+        ]
+        disp_items = [
+            it
+            for it in disp_items
+            if it.kind != "process_exception" or (it.source_ref in today_active_exc_refs)
+        ]
+        seen_refs = {it.source_ref for it in auth_rules if it.source_ref}
+        for it in hyd_today.authoritative_company_rules:
+            if it.kind == "company_rule" and (not it.source_ref or it.source_ref not in seen_refs):
+                auth_rules.append(it)
+                if it.source_ref:
+                    seen_refs.add(it.source_ref)
+    return tuple(disp_items), tuple(auth_rules)
+
+
 def lookup_cloud_advisor_cache(
     session: Session,
     *,
@@ -2532,6 +3504,8 @@ def lookup_cloud_advisor_cache(
     requested_tier: Literal["standard", "expert"],
     cloud_content_epoch: str,
     data_import_epoch: str,
+    viewer_role: str | None = None,
+    local_draft: AdvisorChatResponse | None = None,
 ) -> tuple[AdvisorChatResponse, Literal["standard", "expert"]] | None:
     """严格在 evaluate_cloud_advisor_eligibility() 通过后执行：
     standard 探 [standard, expert]，expert 仅探 [expert]。
@@ -2591,12 +3565,27 @@ def lookup_cloud_advisor_cache(
                 "judgment_context": [
                     it for it in cached.judgment_context if it.kind != "industry_framing"
                 ],
-                "disclosure": (
-                    f"同账期秒回（{src_lbl}）· 所有数值均由本机台账确定性核算"
-                ),
+                "disclosure": (f"同账期秒回（{src_lbl}）· 所有数值均由本机台账确定性核算"),
             }
         )
-        return reused, tier
+        eff_role = str(viewer_role or reused.role or "boss")
+        disp_items, auth_rules = _rehydrate_delivery_rules(
+            session,
+            tenant_id=tenant_id,
+            viewer_role=eff_role,
+            target_resp=(local_draft if local_draft is not None else reused),
+        )
+        final_cached = finalize_advisor_response_for_delivery(
+            reused,
+            viewer_role=eff_role,
+            effective_role=str(reused.role or eff_role),
+            authoritative_company_rules=auth_rules,
+            refreshed_display_items=disp_items,
+            fallback_draft=local_draft,
+            require_verified_evidence=True,
+            is_cache_hit=True,
+        )
+        return final_cached, tier
     return None
 
 
@@ -3002,8 +3991,13 @@ def _infer_metric_signal(metric: AdvisorMetric, mcode: str) -> tuple[str, str]:
     thresholds = (30, 15, 5) if signal.denominator == "baseline_net_sales" else (8, 4, 1.5)
     size = abs(change)
     band = (
-        "extreme" if size >= thresholds[0] else "sharp" if size >= thresholds[1]
-        else "moderate" if size >= thresholds[2] else "mild"
+        "extreme"
+        if size >= thresholds[0]
+        else "sharp"
+        if size >= thresholds[1]
+        else "moderate"
+        if size >= thresholds[2]
+        else "mild"
     )
     return ("up" if change > 0 else "down"), band
 
@@ -3090,14 +4084,21 @@ def build_cloud_signal_bundle(
         rng.shuffle(pool)
     pool_idx: dict[str, int] = dict.fromkeys(token_pools, 0)
 
+    entity_key_to_tok: dict[tuple[str, str], str] = {}
+
     def _alloc_entity(kind: str, real_name: str) -> str:
+        norm_name = real_name[:40]
+        dedup_key = (kind, norm_name)
+        if dedup_key in entity_key_to_tok:
+            return entity_key_to_tok[dedup_key]
         pool = token_pools.get(kind) or token_pools["STORE"]
         idx = pool_idx.get(kind, 0)
         if idx >= len(pool):
             return ""
         tok = pool[idx]
         pool_idx[kind] = idx + 1
-        local_entity_map[tok] = real_name[:40]
+        local_entity_map[tok] = norm_name
+        entity_key_to_tok[dedup_key] = tok
         return tok
 
     deteriorate_votes = 0
@@ -3168,9 +4169,7 @@ def build_cloud_signal_bundle(
     elif improve_votes > 0 and deteriorate_votes > 0:
         posture = "volatile"
     else:
-        posture = (
-            "stable" if any(f["direction"] == "flat" for f in signal_facts) else "unknown"
-        )
+        posture = "stable" if any(f["direction"] == "flat" for f in signal_facts) else "unknown"
 
     proto = "2" if str(protocol_version) == "2" else "1"
     packet: dict[str, Any] = {
@@ -3310,9 +4309,7 @@ def activate_cloud_advisor(
         raise CloudAdvisorError(
             "activation_rejected", "激活码无效、已使用或已过期，请核对后重试", 400
         )
-    data = _parse_json_dict(
-        resp, code="activation_invalid_response", msg="云端激活响应格式异常"
-    )
+    data = _parse_json_dict(resp, code="activation_invalid_response", msg="云端激活响应格式异常")
     inst_id = str(data.get("instance_id") or "").strip()
     pid = str(data.get("principal_id") or "").strip()
     if not inst_id or not pid:
@@ -3530,6 +4527,50 @@ def submit_cloud_advisor_job(
         tenant_id=cfg.tenant_id,
         config_dir=config_dir,
     )
+
+    def _persist_and_raise_unknown_submit(reason_label: str) -> None:
+        amb_req_id = str(packet.get("req_id") or "") or f"zkreq_{secrets.token_hex(8)}"
+        eff_sig_seed = signal_hash or hashlib.sha256(raw).hexdigest()[:32]
+        record_ambiguous_cloud_submit(
+            tenant_id=viewer.tenant_id,
+            user_id=viewer.user_id,
+            signal_hash=eff_sig_seed,
+            mode=mode,
+            req_id=amb_req_id,
+        )
+        if _is_real_db_session(session):
+            amb_sig = _ambiguous_submit_sig(eff_sig_seed, mode)
+            unk_hash = hashlib.sha256(
+                f"unknown:{viewer.tenant_id}:{viewer.user_id}:{amb_sig}:{secrets.token_hex(16)}".encode()
+            ).hexdigest()
+            unk_exp = datetime.now(UTC) + timedelta(seconds=_AMBIGUOUS_SUBMIT_TTL_SECONDS)
+            with contextlib.suppress(Exception):
+                session.execute(
+                    text(
+                        "INSERT INTO sys_cloud_advisor_jobs("
+                        "job_token_hash, tenant_id, owner_user_id, cloud_job_id, mode, status, "
+                        "trigger_source, expires_at"
+                        ") VALUES(:h, :tid, :uid, :cjid, :mode, 'running', :trig, :exp)"
+                    ),
+                    {
+                        "h": unk_hash,
+                        "tid": viewer.tenant_id,
+                        "uid": viewer.user_id,
+                        "cjid": f"unknown:{amb_sig}:{amb_req_id}",
+                        "mode": mode,
+                        "trig": str(trigger_source or "")[:32],
+                        "exp": unk_exp,
+                    },
+                )
+                session.commit()
+        raise CloudAdvisorError(
+            "cloud_submit_timeout_unknown",
+            f"云端提交后连接中断或响应待核（{reason_label}），受理与费用状态待核"
+            "（未重复提交，请以账户明细为准）",
+            504,
+            {"req_id": amb_req_id, "error_type": reason_label},
+        )
+
     try:
         r = client.post(
             f"{norm_base}{path}",
@@ -3538,6 +4579,26 @@ def submit_cloud_advisor_job(
         )
     except CloudAdvisorError:
         raise
+    except (
+        httpx.ConnectError,
+        httpx.ConnectTimeout,
+        httpx.PoolTimeout,
+        httpx.UnsupportedProtocol,
+        httpx.InvalidURL,
+    ) as exc:
+        raise CloudAdvisorError(
+            "cloud_unreachable", f"云端专家服务暂不可达：{type(exc).__name__}", 502
+        ) from None
+    except (
+        httpx.TimeoutException,
+        httpx.ReadError,
+        httpx.WriteError,
+        httpx.RemoteProtocolError,
+        httpx.CloseError,
+        httpx.DecodingError,
+        httpx.TransportError,
+    ) as exc:
+        _persist_and_raise_unknown_submit(type(exc).__name__)
     except Exception as exc:
         raise CloudAdvisorError(
             "cloud_unreachable", f"云端专家服务暂不可达：{type(exc).__name__}", 502
@@ -3611,17 +4672,22 @@ def submit_cloud_advisor_job(
             429,
             err_extra,
         )
+    if r.status_code >= 500:
+        _persist_and_raise_unknown_submit(f"HTTP_{r.status_code}")
     if r.status_code not in (200, 202):
         raise CloudAdvisorError(
             "cloud_submit_failed", f"云端推理任务提交失败（HTTP {r.status_code}）", 502
         )
 
-    resp_data = detail or _parse_json_dict(
-        r, code="cloud_submit_invalid", msg="云端提交响应格式异常"
-    )
+    try:
+        resp_data = detail or _parse_json_dict(
+            r, code="cloud_submit_invalid", msg="云端提交响应格式异常"
+        )
+    except CloudAdvisorError:
+        _persist_and_raise_unknown_submit(f"HTTP_{r.status_code}_invalid_json")
     cloud_job_id = str(resp_data.get("job_id") or "").strip()
     if not cloud_job_id:
-        raise CloudAdvisorError("cloud_submit_invalid", "云端未返回有效任务编号", 502)
+        _persist_and_raise_unknown_submit(f"HTTP_{r.status_code}_missing_job_id")
 
     job_token = secrets.token_urlsafe(32)
     tok_hash = hashlib.sha256(job_token.encode("utf-8")).hexdigest()
@@ -3732,9 +4798,7 @@ def ack_cloud_advisor_job(
         return False
 
 
-_CLOUD_FAILED_MSG = (
-    "云端专家分析未能完成，已保留本机确定性台账结论（费用以账户明细为准）"
-)
+_CLOUD_FAILED_MSG = "云端专家分析未能完成，已保留本机确定性台账结论（费用以账户明细为准）"
 
 
 def _sanitize_job_ref(raw_id: Any) -> str:
@@ -3751,9 +4815,7 @@ def _build_charge_fallback_hint(ctx: _LocalJobContext, auth_credits_charged: int
         ctx.reserved_auto_standard_credits > 0 or ctx.reserved_admin_auto_expert_credits > 0
     )
     refund_note = "已退还本机自动封顶占用，" if has_reserved else ""
-    return (
-        f"已按账户明细结算（任务单号 {safe_job}，{refund_note}如有疑问可凭单号联系客服核对）"
-    )
+    return f"已按账户明细结算（任务单号 {safe_job}，{refund_note}如有疑问可凭单号联系客服核对）"
 
 
 def _decrypt_and_assemble_reply(
@@ -3780,9 +4842,7 @@ def _decrypt_and_assemble_reply(
         ct = base64.b64decode(str(envelope["ciphertext_b64"]).encode("ascii"), validate=True)
         aad_ver = "v2" if str(envelope.get("aad_version") or "v1") == "v2" else "v1"
         if str(ctx.packet.get("schema_version") or "1") == "2" and aad_ver != "v2":
-            raise CloudAdvisorError(
-                "aad_downgrade_rejected", "v2 协议拒绝降级为 v1 AAD 解密", 502
-            )
+            raise CloudAdvisorError("aad_downgrade_rejected", "v2 协议拒绝降级为 v1 AAD 解密", 502)
         if aad_ver == "v2":
             env_tier = str(envelope.get("actual_tier") or ctx.mode)
             raw_sc = (
@@ -3809,6 +4869,35 @@ def _decrypt_and_assemble_reply(
         ) from None
     if not isinstance(clear, dict) or not isinstance(clear.get("reply"), dict):
         raise CloudAdvisorError("decrypt_schema_invalid", "云端回包结构异常", 502)
+
+    # Z-P1-12：v2 AAD 解密后强制校验明文 actual_tier / settled_credits 与外层认证信封完全一致
+    if aad_ver == "v2":
+        raw_clear_tier_check = (
+            clear.get("actual_tier")
+            if clear.get("actual_tier") is not None
+            else clear.get("mode_executed")
+        )
+        if raw_clear_tier_check is not None and str(raw_clear_tier_check) != env_tier:
+            raise CloudAdvisorError(
+                "aad_plaintext_mismatch",
+                "云端回包明文档位与信封认证档位不一致",
+                502,
+            )
+        if "settled_credits" in clear and clear["settled_credits"] is not None:
+            if isinstance(clear["settled_credits"], bool) or not isinstance(
+                clear["settled_credits"], int
+            ):
+                raise CloudAdvisorError(
+                    "aad_plaintext_mismatch",
+                    "云端回包明文实扣分类型异常",
+                    502,
+                )
+            if int(clear["settled_credits"]) != env_credits:
+                raise CloudAdvisorError(
+                    "aad_plaintext_mismatch",
+                    "云端回包明文实扣分与信封认证实扣分不一致",
+                    502,
+                )
 
     # 前端展示档位与实扣分严格取自经 AAD 认证的明文载荷（白名单校验）
     raw_auth_tier = str(clear.get("actual_tier") or clear.get("mode_executed") or ctx.mode)
@@ -3861,9 +4950,7 @@ def _decrypt_and_assemble_reply(
                 if isinstance(raw_val, float) and not math.isfinite(raw_val):
                     method_consts_valid = False
                     break
-                clean_val = unicodedata.normalize(
-                    "NFKC", _strip_invisible_cf(str(raw_val))
-                ).strip()
+                clean_val = unicodedata.normalize("NFKC", _strip_invisible_cf(str(raw_val))).strip()
                 if (
                     not clean_val
                     or len(clean_val) > 32
@@ -3874,7 +4961,9 @@ def _decrypt_and_assemble_reply(
                 method_consts[mc_k] = {"label": clean_lbl, "value": clean_val}
         if not method_consts_valid:
             method_consts = {}
-    fact_dir_map = {f["slot"]: f["direction"] for f in ctx.packet.get("signal_facts") or []}
+    signal_facts_list: list[dict[str, Any]] = list(ctx.packet.get("signal_facts") or [])
+    fact_dir_map = {f["slot"]: f["direction"] for f in signal_facts_list}
+    unknown_posture = str(ctx.packet.get("business_posture") or "") == "unknown"
     allowed_ph = (
         set(ctx.local_fact_map.keys())
         | set(ctx.local_entity_map.keys())
@@ -3882,50 +4971,40 @@ def _decrypt_and_assemble_reply(
     )
 
     conflict_rules = any(it.conflict_flag for it in ctx.local_draft.judgment_context)
-    fact_refs = re.compile(r"\{\{(F\d+)\}\}")
-    directions = _DIRECTION_PATTERNS
-    prescriptive_cue = re.compile(
-        r"(?:建议|需要|应当|应该|优先|尽快|计划|安排|落实|推进|加强|督促|控制|优化|通过|预计|力争|争取|旨在)"
-    )
-    operational_obj = re.compile(
-        r"(?:拜访|铺货|陈列|跟进|回款|催收|沟通|巡店|网点|补货|备货|库存|周转|动销|"
-        r"账期|赊销|压货|控货|停供|促销|试销|投放|活动|品项|SKU|门店|退货|损耗|效期|临期|频次|覆盖)"
-    )
-    observed_metric_cue = re.compile(
-        r"(?:本期|当期|上期|环比|同比|已上涨|已下降|出现上涨|出现下降|大幅上涨|大幅提升|"
-        r"走强|好转|回暖|走弱|暴跌|跳水|飙升|暴涨)"
+    fact_refs = _FACT_SLOT_REF_RE
+    claim_slots: set[str] = set()
+    _redundant_fact_prefix_re = re.compile(
+        r"(?:营收同比|营收环比|销售额同比|毛利率口径|前台毛利率|毛利率|销退率|退货率|"
+        r"返利覆盖率|返利率|费销比|费用率|期间费用|"
+        r"应收逾期占比|逾期应收占比|逾期率|赊销占比|沉默流失率|门店流失率|门店活跃率|铺货率|库存周转|滞销占比)"
+        r"[\s：:]*(\{\{F\d+\}\})"
     )
 
-    def _is_prescriptive_action_clause(clause: str, *, is_action_field: bool = False) -> bool:
-        if fact_refs.search(clause) or observed_metric_cue.search(clause):
-            return False
-        if is_action_field and operational_obj.search(clause):
-            return True
-        return bool(prescriptive_cue.search(clause) and operational_obj.search(clause))
+    def _strip_redundant_fact_prefix(raw_in: str) -> str:
+        norm_in = unicodedata.normalize("NFKC", _strip_invisible_cf(str(raw_in or "")))
+        return _redundant_fact_prefix_re.sub(
+            lambda mm: (
+                mm.group(1)
+                if (
+                    mm.group(1)[2:-2] in ctx.local_fact_map
+                    and re.match(
+                        r"^[\u4e00-\u9fff]{2,}",
+                        str(ctx.local_fact_map.get(mm.group(1)[2:-2]) or ""),
+                    )
+                )
+                else mm.group(0)
+            ),
+            norm_in,
+        )
 
     def _facts_match(text: str, slot: str = "", *, is_action_field: bool = False) -> bool:
-        # 论断只能引用自身；标题/根因/行动分句校验，行动建议执行动词（如“建议增加拜访”）不误杀。
-        prose = "".join(unicodedata.normalize("NFKC", _strip_invisible_cf(text)).split())
-        all_refs = set(fact_refs.findall(prose))
-        if slot and all_refs != {slot}:
-            return False
-        if not slot and not all_refs.issubset(claim_slots):
-            return False
-        clauses = [c for c in re.split(r"[。；，,;！!\n]+", prose) if c]
-        for clause in clauses:
-            if not slot and _is_prescriptive_action_clause(
-                clause, is_action_field=is_action_field
-            ):
-                continue
-            c_refs = set(fact_refs.findall(clause)) or (all_refs if slot else set())
-            for direction, pattern in directions.items():
-                if pattern.search(clause) and (
-                    not c_refs or any(fact_dir_map[ref] != direction for ref in c_refs)
-                ):
-                    return False
-        return True
-
-    claim_slots: set[str] = set()
+        return _verify_signal_slot_clause(
+            _strip_redundant_fact_prefix(text),
+            signal_facts=signal_facts_list,
+            slot=slot,
+            claim_slots=(None if slot else claim_slots),
+            is_action_field=is_action_field,
+        )
 
     # 本地纵深复检（R4 P2-B + R8 P1-1）：禁裸数字/代号/Cf，占位符、followups、常量与引用摘要全校验
     def _local_defense_ok() -> bool:
@@ -3997,17 +5076,23 @@ def _decrypt_and_assemble_reply(
                 return False
             if not _facts_match(
                 str(act.get("action") or ""), is_action_field=True
-            ) or not _facts_match(
-                str(act.get("expected_effect") or ""), is_action_field=True
-            ):
+            ) or not _facts_match(str(act.get("expected_effect") or ""), is_action_field=True):
                 return False
         if any(not _facts_match(str(warn or "")) for warn in raw_warns or []):
             return False
-        if _local_draft_has_active_risk(ctx.local_draft) and any(
+        if (_local_draft_has_active_risk(ctx.local_draft) or unknown_posture) and any(
             isinstance(part, str)
             and part
-            and ai_advisor._FALSE_ALL_CLEAR_RE.search(
-                unicodedata.normalize("NFKC", _strip_invisible_cf(part))
+            and (
+                ai_advisor._FALSE_ALL_CLEAR_RE.search(
+                    unicodedata.normalize("NFKC", _strip_invisible_cf(part))
+                )
+                or (
+                    unknown_posture
+                    and _UNKNOWN_FALSE_SAFE_RE.search(
+                        unicodedata.normalize("NFKC", _strip_invisible_cf(part))
+                    )
+                )
             )
             for part in prose_parts
         ):
@@ -4027,9 +5112,7 @@ def _decrypt_and_assemble_reply(
             cite_texts: list[str] = []
             raw_exps = raw_cites.get("expert_labels")
             if raw_exps is not None:
-                if not isinstance(raw_exps, list) or any(
-                    not isinstance(x, str) for x in raw_exps
-                ):
+                if not isinstance(raw_exps, list) or any(not isinstance(x, str) for x in raw_exps):
                     return False
                 cite_texts.extend(raw_exps)
             raw_skill_name = raw_cites.get("skill_display_name")
@@ -4061,24 +5144,9 @@ def _decrypt_and_assemble_reply(
             }
         )
 
-    _REDUNDANT_FACT_PREFIX_RE = re.compile(
-        r"(?:营收同比|营收环比|销售额同比|毛利率口径|前台毛利率|毛利率|销退率|退货率|"
-        r"返利覆盖率|返利率|费销比|费用率|期间费用|"
-        r"应收逾期占比|逾期应收占比|逾期率|赊销占比|沉默流失率|门店流失率|门店活跃率|铺货率|库存周转|滞销占比)"
-        r"[\s：:]*(\{\{F\d+\}\})"
-    )
-
     def _fill(s: str) -> str:
-        raw_s = unicodedata.normalize("NFKC", _strip_invisible_cf(str(s or "")))
         # P0-4 防病句：当云端在 {{Fx}} 前面自写指标类型前缀且本地 fact 已自带指标名时，剥离重复前缀
-        raw_s = _REDUNDANT_FACT_PREFIX_RE.sub(
-            lambda mm: (
-                mm.group(1)
-                if mm.group(1)[2:-2] in ctx.local_fact_map
-                else mm.group(0)
-            ),
-            raw_s,
-        )
+        raw_s = _strip_redundant_fact_prefix(str(s or ""))
 
         def _repl(match: re.Match[str]) -> str:
             tok = match.group(1)
@@ -4152,7 +5220,59 @@ def _decrypt_and_assemble_reply(
         else list(ctx.local_draft.suggestions)
     )
 
+    # 有效交付门：空回包（reply={}）或纯空白正文/无行动要点严禁标为 cloud_expert_verified
+    if not (headline or claim_lines or cloud_bullets):
+        logger.warning(
+            "云端回包缺少有效分析正文与行动建议（空回包），安全回退至本机确定性草稿 job=%s",
+            ctx.cloud_job_id,
+        )
+        charge_hint = _build_charge_fallback_hint(ctx, auth_credits_charged)
+        return ctx.local_draft.model_copy(
+            update={
+                "engine_mode": "deterministic",
+                "cloud_credits_charged": auth_credits_charged,
+                "cloud_balance_credits": safe_balance_credits,
+                "cloud_actual_tier": auth_actual_tier,
+                "cloud_trigger_source": auth_trigger_source,
+                "disclosure": (
+                    f"{ctx.local_draft.disclosure} · 云端未返回有效分析内容，"
+                    f"已自动回退本机确定性结论（{charge_hint}）"
+                ).strip(" ·"),
+            }
+        )
+
     reply_text = "\n".join([x for x in [headline, *claim_lines] if x]) or ctx.local_draft.reply
+
+    if not _verify_assembled_prose_grounding(
+        [
+            headline,
+            *claim_lines,
+            *root_lines,
+            *action_lines,
+            *warn_lines,
+            *(s.label for s in cloud_suggestions),
+        ],
+        local_draft=ctx.local_draft,
+        local_entity_map=ctx.local_entity_map,
+    ):
+        logger.warning(
+            "云端参谋主体/因果/回冲事实复核未通过，安全回退至本机确定性草稿 job=%s",
+            ctx.cloud_job_id,
+        )
+        charge_hint = _build_charge_fallback_hint(ctx, auth_credits_charged)
+        return ctx.local_draft.model_copy(
+            update={
+                "engine_mode": "deterministic",
+                "cloud_credits_charged": auth_credits_charged,
+                "cloud_balance_credits": safe_balance_credits,
+                "cloud_actual_tier": auth_actual_tier,
+                "cloud_trigger_source": auth_trigger_source,
+                "disclosure": (
+                    f"{ctx.local_draft.disclosure} · 云端复检未通过，"
+                    f"已自动回退本机确定性结论（{charge_hint}）"
+                ).strip(" ·"),
+            }
+        )
 
     raw_cites = clear.get("citations_summary")
     cites: dict[str, Any] = raw_cites if isinstance(raw_cites, dict) else {}
@@ -4244,6 +5364,336 @@ def finalize_cloud_advisor_job_delivery(
     return acked
 
 
+def _verify_job_role_and_scope(
+    session: Session,
+    *,
+    viewer: ViewerContext,
+    cfg: CloudAdvisorConfigRow,
+    expected_role: str | None,
+    query_scope_obj: Any,
+) -> None:
+    """核验取回/恢复请求与原任务在岗位授权、当前角色与门店可见范围上完全一致。"""
+    if viewer.is_demo or viewer.read_only_token or viewer.auth_method != "session":
+        raise CloudAdvisorError("job_not_found", "任务不存在", 404)
+    if viewer.role == "sales" or viewer.role not in cfg.allowed_roles:
+        raise CloudAdvisorError("role_not_allowed", "当前岗位无权取回云端专家任务", 403)
+    if expected_role and str(expected_role).strip() != str(viewer.role).strip():
+        raise CloudAdvisorError("role_changed", "当前岗位已变更，原任务结果不可跨岗位取回", 403)
+    store_key = ""
+    as_of_val: date | None = None
+    if isinstance(query_scope_obj, dict):
+        store_key = str(query_scope_obj.get("store_key") or "").strip()
+        raw_aod = query_scope_obj.get("as_of_date")
+        if isinstance(raw_aod, date):
+            as_of_val = raw_aod
+        elif isinstance(raw_aod, str) and raw_aod:
+            with contextlib.suppress(ValueError):
+                as_of_val = date.fromisoformat(raw_aod[:10])
+    elif query_scope_obj is not None:
+        store_key = str(getattr(query_scope_obj, "store_key", None) or "").strip()
+        raw_aod2 = getattr(query_scope_obj, "as_of_date", None)
+        if isinstance(raw_aod2, date):
+            as_of_val = raw_aod2
+    if store_key:
+        eff_aod = as_of_val or date.today()
+        vis = session.execute(
+            text(
+                """
+                SELECT 1
+                FROM v_canonical_customers v
+                WHERE v.tenant_id = :t
+                  AND v.canonical_key = :sk
+                  AND (
+                      current_setting('app.role', true)
+                          IN ('boss','finance','ops','scm','admin')
+                      OR EXISTS (
+                          SELECT 1 FROM std_assignments a
+                          WHERE a.tenant_id = v.tenant_id
+                            AND a.customer_id = v.customer_id
+                            AND TRIM(a.rep_user_id)
+                                = TRIM(current_setting('app.user_id', true))
+                            AND (a.valid_from IS NULL OR a.valid_from <= CAST(:aod AS date))
+                            AND (a.valid_to IS NULL OR a.valid_to >= CAST(:aod AS date))
+                      )
+                  )
+                LIMIT 1
+                """
+            ),
+            {"t": viewer.tenant_id, "sk": store_key, "aod": eff_aod},
+        ).scalar()
+        if vis is None:
+            raise CloudAdvisorError(
+                "scope_revoked",
+                "当前账号对原查询门店的可见范围已变更，拒绝取回旧任务",
+                403,
+            )
+
+
+def list_recoverable_cloud_advisor_jobs(
+    session: Session,
+    *,
+    viewer: ViewerContext,
+    cfg: CloudAdvisorConfigRow,
+    config_dir: Path | None = None,
+    cursor: str | None = None,
+    limit: int = 5,
+) -> dict[str, Any]:
+    """按认证会话 `(tenant_id, user_id, role)` 枚举当前用户可恢复任务（支持 keyset 续页游标）。"""
+    if (
+        viewer.is_demo
+        or viewer.read_only_token
+        or viewer.auth_method != "session"
+        or viewer.role == "sales"
+        or viewer.role not in cfg.allowed_roles
+    ):
+        return {"items": [], "has_more": False, "next_cursor": None}
+
+    eff_limit = max(1, min(int(limit or 5), 20))
+    cur_dt: datetime | None = None
+    cur_hash = ""
+    raw_cur = str(cursor or "").strip()
+    if raw_cur and "|" in raw_cur:
+        c_ts_part, c_hash_part = raw_cur.split("|", 1)
+        with contextlib.suppress(Exception):
+            parsed_dt = datetime.fromisoformat(c_ts_part)
+            cur_dt = parsed_dt if parsed_dt.tzinfo is not None else parsed_dt.replace(tzinfo=UTC)
+            cur_hash = c_hash_part.strip()
+
+    fetch_cap = max(30, eff_limit * 6)
+    if cur_dt is not None and cur_hash:
+        rows = (
+            session.execute(
+                text(
+                    "SELECT job_token_hash, cloud_job_id, mode, status, actual_tier, "
+                    "settled_credits, result_payload_json, acked_at, expires_at, created_at "
+                    "FROM sys_cloud_advisor_jobs "
+                    "WHERE tenant_id = :tid AND owner_user_id = :uid "
+                    "  AND expires_at > now() AND status <> 'expired' "
+                    "  AND cloud_job_id NOT LIKE 'unknown:%' "
+                    "  AND (created_at < :cur_dt "
+                    "       OR (created_at = :cur_dt AND job_token_hash < :cur_h)) "
+                    "ORDER BY created_at DESC, job_token_hash DESC LIMIT :fcap"
+                ),
+                {
+                    "tid": viewer.tenant_id,
+                    "uid": viewer.user_id,
+                    "cur_dt": cur_dt,
+                    "cur_h": cur_hash,
+                    "fcap": fetch_cap,
+                },
+            )
+            .mappings()
+            .all()
+        )
+    else:
+        rows = (
+            session.execute(
+                text(
+                    "SELECT job_token_hash, cloud_job_id, mode, status, actual_tier, "
+                    "settled_credits, result_payload_json, acked_at, expires_at, created_at "
+                    "FROM sys_cloud_advisor_jobs "
+                    "WHERE tenant_id = :tid AND owner_user_id = :uid "
+                    "  AND expires_at > now() AND status <> 'expired' "
+                    "  AND cloud_job_id NOT LIKE 'unknown:%' "
+                    "ORDER BY created_at DESC, job_token_hash DESC LIMIT :fcap"
+                ),
+                {"tid": viewer.tenant_id, "uid": viewer.user_id, "fcap": fetch_cap},
+            )
+            .mappings()
+            .all()
+        )
+    items: list[dict[str, Any]] = []
+    item_cursors: list[str] = []
+    has_more = False
+    for row in rows:
+        if len(items) >= eff_limit:
+            # 确认至少还有一条同权限合法任务后才置 has_more=True
+            tok_h_probe = str(row["job_token_hash"])
+            st_probe = str(row["status"])
+            if st_probe == "expired":
+                continue
+            ctx_p = _JOB_CACHE.get(viewer.tenant_id, viewer.user_id, tok_h_probe)
+            if ctx_p is None and st_probe == "running":
+                ctx_p = _load_ephemeral_job_context(
+                    viewer.tenant_id, viewer.user_id, tok_h_probe, config_dir=config_dir
+                )
+            stored_p: dict[str, Any] | None = None
+            if row["result_payload_json"] is not None:
+                raw_p = row["result_payload_json"]
+                if isinstance(raw_p, str):
+                    with contextlib.suppress(Exception):
+                        raw_p = json.loads(raw_p)
+                if isinstance(raw_p, dict):
+                    stored_p = _sanitize_stored_response_dict(raw_p)
+            exp_role_p: str | None = (
+                ctx_p.viewer_role
+                if ctx_p is not None
+                else (str(stored_p.get("role")) if stored_p and stored_p.get("role") else None)
+            )
+            q_scope_p: Any = (
+                ctx_p.local_draft.query_scope
+                if ctx_p is not None
+                else (stored_p.get("query_scope") if stored_p else None)
+            )
+            try:
+                _verify_job_role_and_scope(
+                    session,
+                    viewer=viewer,
+                    cfg=cfg,
+                    expected_role=exp_role_p,
+                    query_scope_obj=q_scope_p,
+                )
+            except CloudAdvisorError:
+                continue
+            if st_probe == "running" or (st_probe in ("ready", "failed") and stored_p is not None):
+                has_more = True
+                break
+            continue
+        tok_hash = str(row["job_token_hash"])
+        st = str(row["status"])
+        if st == "expired":
+            continue
+        ctx = _JOB_CACHE.get(viewer.tenant_id, viewer.user_id, tok_hash)
+        if ctx is None and st == "running":
+            ctx = _load_ephemeral_job_context(
+                viewer.tenant_id, viewer.user_id, tok_hash, config_dir=config_dir
+            )
+            if ctx is not None:
+                _JOB_CACHE.put(ctx)
+        stored_obj: dict[str, Any] | None = None
+        if row["result_payload_json"] is not None:
+            raw_rp = row["result_payload_json"]
+            if isinstance(raw_rp, str):
+                with contextlib.suppress(Exception):
+                    raw_rp = json.loads(raw_rp)
+            if isinstance(raw_rp, dict):
+                stored_obj = _sanitize_stored_response_dict(raw_rp)
+
+        exp_role: str | None = (
+            ctx.viewer_role
+            if ctx is not None
+            else (str(stored_obj.get("role")) if stored_obj and stored_obj.get("role") else None)
+        )
+        q_scope: Any = (
+            ctx.local_draft.query_scope
+            if ctx is not None
+            else (stored_obj.get("query_scope") if stored_obj else None)
+        )
+        try:
+            _verify_job_role_and_scope(
+                session,
+                viewer=viewer,
+                cfg=cfg,
+                expected_role=exp_role,
+                query_scope_obj=q_scope,
+            )
+        except CloudAdvisorError:
+            continue
+
+        rec_tok = issue_job_recovery_token(
+            tenant_id=viewer.tenant_id,
+            user_id=viewer.user_id,
+            role=viewer.role,
+            tok_hash=tok_hash,
+            config_dir=config_dir,
+        )
+        cjid = str(row["cloud_job_id"])
+        safe_job = _sanitize_job_ref(cjid)
+        created_dt = row.get("created_at")
+        created_ts = int(created_dt.timestamp()) if isinstance(created_dt, datetime) else None
+        row_cur_token = ""
+        if isinstance(created_dt, datetime):
+            norm_dt = (
+                created_dt if created_dt.tzinfo is not None else created_dt.replace(tzinfo=UTC)
+            ).astimezone(UTC)
+            row_cur_token = f"{norm_dt.isoformat()}|{tok_hash}"
+        added_this = False
+        if st == "running":
+            if ctx is None:
+                items.append(
+                    {
+                        "cloud_job_id": cjid,
+                        "status": "expired",
+                        "mode": str(row["mode"]),
+                        "recovery_token": rec_tok,
+                        "context_missing": True,
+                        "created_at_ts": created_ts,
+                        "message": (
+                            f"检测到近期已受理任务（单号 {safe_job}），本机临时解密密钥已失效，"
+                            "无法恢复云端回包；未自动重新购买，费用状态待核（请以账户明细为准）。"
+                        ),
+                    }
+                )
+                added_this = True
+            else:
+                draft_dump = ctx.local_draft.model_copy(
+                    update={
+                        "engine_mode": "cloud_expert_pending",
+                        "cloud_actual_tier": ctx.mode,
+                        "cloud_job_id": cjid,
+                    }
+                ).model_dump(mode="json")
+                items.append(
+                    {
+                        "cloud_job_id": cjid,
+                        "status": "running",
+                        "mode": str(row["mode"]),
+                        "recovery_token": rec_tok,
+                        "context_missing": False,
+                        "created_at_ts": created_ts,
+                        "local_draft": draft_dump,
+                    }
+                )
+                added_this = True
+        elif st in ("ready", "failed") and stored_obj is not None:
+            settled_rec_sc = max(0, _safe_int(row.get("settled_credits"), 0))
+            if st == "ready":
+                try:
+                    parsed_rec = AdvisorChatResponse.model_validate(stored_obj)
+                    disp_rec, auth_rec = _rehydrate_delivery_rules(
+                        session,
+                        tenant_id=viewer.tenant_id,
+                        viewer_role=viewer.role,
+                        target_resp=parsed_rec,
+                    )
+                    rec_hint = (
+                        f"已按账户明细结算（任务单号 {safe_job}，如有疑问可凭单号联系客服核对）"
+                        if settled_rec_sc > 0
+                        else ""
+                    )
+                    final_rec = finalize_advisor_response_for_delivery(
+                        parsed_rec,
+                        viewer_role=viewer.role,
+                        effective_role=str(parsed_rec.role or viewer.role),
+                        authoritative_company_rules=auth_rec,
+                        refreshed_display_items=disp_rec,
+                        require_verified_evidence=True,
+                        settled_credits=settled_rec_sc,
+                        balance_credits=parsed_rec.cloud_balance_credits,
+                        charge_disclosure_hint=rec_hint,
+                    )
+                    stored_obj = final_rec.model_dump(mode="json")
+                except Exception:
+                    continue
+            items.append(
+                {
+                    "cloud_job_id": cjid,
+                    "status": st,
+                    "mode": str(row["mode"]),
+                    "recovery_token": rec_tok,
+                    "context_missing": False,
+                    "created_at_ts": created_ts,
+                    "acked": row.get("acked_at") is not None,
+                    "response": stored_obj,
+                }
+            )
+            added_this = True
+        if added_this and row_cur_token:
+            item_cursors.append(row_cur_token)
+    next_cursor = item_cursors[-1] if (has_more and item_cursors) else None
+    return {"items": items, "has_more": has_more, "next_cursor": next_cursor}
+
+
 def poll_cloud_advisor_job(
     session: Session,
     *,
@@ -4254,12 +5704,23 @@ def poll_cloud_advisor_job(
     http_client: httpx.Client | None = None,
     defer_post_commit_ack: bool = False,
 ) -> dict[str, Any]:
-    """按用户绑定 job_token 轮询云端加密任务结果；
+    """按用户绑定 job_token（或短时恢复句柄 zkrec.*）轮询云端加密任务结果；
     严格顺序：①解密复检→②明文落库+缓存→③发ACK→④擦除私钥。
     """
     tok = str(job_token or "").strip()
-    if len(tok) < 16 or len(tok) > 128:
-        raise CloudAdvisorError("job_not_found", "任务不存在", 404)
+    if tok.startswith(JOB_RECOVERY_TOKEN_PREFIX):
+        tok_hash = verify_job_recovery_token(
+            tenant_id=viewer.tenant_id,
+            user_id=viewer.user_id,
+            role=viewer.role,
+            token=tok,
+            config_dir=config_dir,
+        )
+    else:
+        if len(tok) < 16 or len(tok) > 128:
+            raise CloudAdvisorError("job_not_found", "任务不存在", 404)
+        tok_hash = hashlib.sha256(tok.encode("utf-8")).hexdigest()
+
     locked, reason = _is_egress_locked(viewer.tenant_id, config_dir)
     cfg_tid = str(getattr(cfg, "tenant_id", "") or "")
     if not locked and cfg_tid and cfg_tid != viewer.tenant_id:
@@ -4270,13 +5731,13 @@ def poll_cloud_advisor_job(
             reason or "当前处于严格本地零外传锁定模式，禁止轮询云端任务",
             403,
         )
-    tok_hash = hashlib.sha256(tok.encode("utf-8")).hexdigest()
 
     row = (
         session.execute(
             text(
                 "SELECT cloud_job_id, mode, status, actual_tier, settled_credits, "
-                "result_payload_json, expires_at FROM sys_cloud_advisor_jobs "
+                "result_payload_json, expires_at, (expires_at <= now()) AS is_expired "
+                "FROM sys_cloud_advisor_jobs "
                 "WHERE job_token_hash = :h AND tenant_id = :tid AND owner_user_id = :uid LIMIT 1"
             ),
             {"h": tok_hash, "tid": viewer.tenant_id, "uid": viewer.user_id},
@@ -4284,23 +5745,72 @@ def poll_cloud_advisor_job(
         .mappings()
         .first()
     )
-    if row is None:
+    if row is None or str(row["cloud_job_id"] or "").startswith("unknown:"):
         raise CloudAdvisorError("job_not_found", "任务不存在", 404)
+    if viewer.role == "sales" or viewer.role not in cfg.allowed_roles:
+        raise CloudAdvisorError("role_not_allowed", "当前岗位无权取回云端专家任务", 403)
 
-    # 已完成或已终态的任务直接幂等返回（即使云端密文已被 ACK 清理或私钥已擦除！）
     row_status = str(row["status"])
+    exp_dt_val = row.get("expires_at")
+    row_is_expired = bool(row.get("is_expired"))
+    if not row_is_expired and isinstance(exp_dt_val, datetime):
+        exp_aware = exp_dt_val if exp_dt_val.tzinfo is not None else exp_dt_val.replace(tzinfo=UTC)
+        row_is_expired = exp_aware <= datetime.now(UTC)
+    if row_status == "expired" or row_is_expired:
+        return {"status": "expired", "message": "云端分析结果已过 24 小时交付期，请重新发起提问"}
+
+    # 已完成或已终态且仍在 24 小时交付期内的任务直接幂等返回
+    # （即使云端密文已被 ACK 清理或私钥已擦除！）
     if row_status == "ready" and row["result_payload_json"] is not None:
         stored = row["result_payload_json"]
         if isinstance(stored, str):
             stored = json.loads(stored)
         clean_stored = _sanitize_stored_response_dict(stored)
+        exp_stored_role = (
+            (clean_stored or {}).get("role") if isinstance(clean_stored, dict) else None
+        )
+        _verify_job_role_and_scope(
+            session,
+            viewer=viewer,
+            cfg=cfg,
+            expected_role=exp_stored_role,
+            query_scope_obj=(clean_stored or {}).get("query_scope")
+            if isinstance(clean_stored, dict)
+            else None,
+        )
+        settled_sc = max(0, _safe_int(row["settled_credits"], 0))
+        bal_sc = max(0, _safe_int((clean_stored or {}).get("cloud_balance_credits"), 0))
+        if isinstance(clean_stored, dict):
+            parsed_stored = AdvisorChatResponse.model_validate(clean_stored)
+            disp_items, auth_rules = _rehydrate_delivery_rules(
+                session,
+                tenant_id=viewer.tenant_id,
+                viewer_role=viewer.role,
+                target_resp=parsed_stored,
+            )
+            safe_ready_job = _sanitize_job_ref(row["cloud_job_id"])
+            ready_charge_hint = (
+                f"已按账户明细结算（任务单号 {safe_ready_job}，如有疑问可凭单号联系客服核对）"
+                if settled_sc > 0
+                else ""
+            )
+            final_stored = finalize_advisor_response_for_delivery(
+                parsed_stored,
+                viewer_role=viewer.role,
+                effective_role=str(parsed_stored.role or viewer.role),
+                authoritative_company_rules=auth_rules,
+                refreshed_display_items=disp_items,
+                require_verified_evidence=True,
+                settled_credits=settled_sc,
+                balance_credits=bal_sc,
+                charge_disclosure_hint=ready_charge_hint,
+            )
+            clean_stored = final_stored.model_dump(mode="json")
         return {
             "status": "ready",
-            "credits_charged": max(0, _safe_int(row["settled_credits"], 0)),
+            "credits_charged": settled_sc,
             "actual_tier": str(row["actual_tier"] or row["mode"]),
-            "balance_credits": max(
-                0, _safe_int((clean_stored or {}).get("cloud_balance_credits"), 0)
-            ),
+            "balance_credits": bal_sc,
             "response": clean_stored,
         }
     if row_status == "expired":
@@ -4309,6 +5819,14 @@ def poll_cloud_advisor_job(
         stored_fail = row["result_payload_json"]
         if isinstance(stored_fail, str):
             stored_fail = json.loads(stored_fail)
+        if isinstance(stored_fail, dict):
+            _verify_job_role_and_scope(
+                session,
+                viewer=viewer,
+                cfg=cfg,
+                expected_role=stored_fail.get("role"),
+                query_scope_obj=stored_fail.get("query_scope"),
+            )
         return {
             "status": "failed",
             "message": _CLOUD_FAILED_MSG,
@@ -4325,8 +5843,18 @@ def poll_cloud_advisor_job(
     if ctx is None:
         return {
             "status": "expired",
-            "message": "本地会话密钥已过期或任务超过 24 小时交付期，请重新发起提问",
+            "message": (
+                "本地会话临时解密密钥已过期或任务超过 24 小时交付期，"
+                "未自动重新购买，费用状态待核（请以账户明细为准）"
+            ),
         }
+    _verify_job_role_and_scope(
+        session,
+        viewer=viewer,
+        cfg=cfg,
+        expected_role=ctx.viewer_role,
+        query_scope_obj=ctx.local_draft.query_scope,
+    )
 
     cloud_job_id = str(row["cloud_job_id"])
     path = f"/v1/ext/zhuoke/advisor-chat/jobs/{cloud_job_id}"
@@ -4379,9 +5907,7 @@ def poll_cloud_advisor_job(
     def _mark_terminal_and_refund(
         target_status: str, *, payload_obj: dict[str, Any] | None = None
     ) -> bool:
-        rp_json = (
-            json.dumps(payload_obj, ensure_ascii=False) if payload_obj is not None else None
-        )
+        rp_json = json.dumps(payload_obj, ensure_ascii=False) if payload_obj is not None else None
         upd = session.execute(
             text(
                 "UPDATE sys_cloud_advisor_jobs "
@@ -4422,8 +5948,7 @@ def poll_cloud_advisor_job(
         }
     if st == "failed":
         had_reserved = (
-            ctx.reserved_auto_standard_credits > 0
-            or ctx.reserved_admin_auto_expert_credits > 0
+            ctx.reserved_auto_standard_credits > 0 or ctx.reserved_admin_auto_expert_credits > 0
         )
         local_fail = ctx.local_draft.model_dump(mode="json")
         _mark_terminal_and_refund("failed", payload_obj=local_fail)
@@ -4443,6 +5968,7 @@ def poll_cloud_advisor_job(
     credits_charged = max(0, _safe_int(body.get("credits_charged"), 0))
     balance_credits = max(0, _safe_int(body.get("balance_credits"), 0))
     safe_job = _sanitize_job_ref(cloud_job_id)
+
     def _record_capped_fail_charge() -> None:
         if credits_charged <= 0:
             return
@@ -4458,7 +5984,32 @@ def poll_cloud_advisor_job(
             min(credits_charged, max_cap_charge),
         )
 
-    # 步骤 ①：解密并完成本地纵深复检；验签/协议降级/载荷结构属确定性终态错误，须退额封单
+    # 步骤 ①：按当前数据库最新生效规则刷新任务上下文后解密并完成本地纵深复检
+    live_disp_items, live_auth_rules = _rehydrate_delivery_rules(
+        session,
+        tenant_id=viewer.tenant_id,
+        viewer_role=viewer.role,
+        target_resp=ctx.local_draft,
+    )
+    if live_disp_items and not ctx.local_draft.judgment_context:
+        ctx.local_draft = ctx.local_draft.model_copy(
+            update={"judgment_context": list(live_disp_items)}
+        )
+    merged_auth_rules = list(live_auth_rules)
+    seen_live_refs = {it.source_ref for it in merged_auth_rules if it.source_ref}
+    for old_it in getattr(ctx.local_draft, "_authoritative_company_rules", None) or ():
+        if not getattr(old_it, "source_ref", "") and old_it not in merged_auth_rules:
+            merged_auth_rules.append(old_it)
+        elif (
+            getattr(old_it, "source_ref", "")
+            and old_it.source_ref not in seen_live_refs
+            and not str(old_it.source_ref).startswith(("judgment_rule:", "process_exception:"))
+        ):
+            # 仅补充同事务内存注入的测试规则；数据库过期/归档规则已由 _rehydrate_delivery_rules 过滤
+            merged_auth_rules.append(old_it)
+            seen_live_refs.add(old_it.source_ref)
+    object.__setattr__(ctx.local_draft, "_authoritative_company_rules", tuple(merged_auth_rules))
+
     try:
         assembled = _decrypt_and_assemble_reply(
             ctx=ctx,
@@ -4466,10 +6017,23 @@ def poll_cloud_advisor_job(
             credits_charged=credits_charged,
             balance_credits=balance_credits,
         )
+        assembled = finalize_advisor_response_for_delivery(
+            assembled,
+            viewer_role=viewer.role,
+            effective_role=ctx.viewer_role,
+            authoritative_company_rules=tuple(merged_auth_rules),
+            refreshed_display_items=live_disp_items or None,
+            fallback_draft=ctx.local_draft,
+            require_verified_evidence=True,
+            settled_credits=max(0, _safe_int(assembled.cloud_credits_charged, credits_charged)),
+            balance_credits=balance_credits,
+            charge_disclosure_hint=_build_charge_fallback_hint(
+                ctx, max(0, _safe_int(assembled.cloud_credits_charged, credits_charged))
+            ),
+        )
     except InvalidTag:
         had_reserved = (
-            ctx.reserved_auto_standard_credits > 0
-            or ctx.reserved_admin_auto_expert_credits > 0
+            ctx.reserved_auto_standard_credits > 0 or ctx.reserved_admin_auto_expert_credits > 0
         )
         local_fail = ctx.local_draft.model_dump(mode="json")
         if _mark_terminal_and_refund("failed", payload_obj=local_fail):
@@ -4493,8 +6057,7 @@ def poll_cloud_advisor_job(
             "invalid_envelope_credits",
         }:
             had_reserved = (
-                ctx.reserved_auto_standard_credits > 0
-                or ctx.reserved_admin_auto_expert_credits > 0
+                ctx.reserved_auto_standard_credits > 0 or ctx.reserved_admin_auto_expert_credits > 0
             )
             local_fail = ctx.local_draft.model_dump(mode="json")
             if _mark_terminal_and_refund("failed", payload_obj=local_fail):
@@ -4518,8 +6081,7 @@ def poll_cloud_advisor_job(
             exc_info=True,
         )
         had_reserved = (
-            ctx.reserved_auto_standard_credits > 0
-            or ctx.reserved_admin_auto_expert_credits > 0
+            ctx.reserved_auto_standard_credits > 0 or ctx.reserved_admin_auto_expert_credits > 0
         )
         local_fail = ctx.local_draft.model_dump(mode="json")
         if _mark_terminal_and_refund("failed", payload_obj=local_fail):
@@ -4838,6 +6400,7 @@ def run_byok_advisor_reply(
     resolver: Any | None = None,
 ) -> AdvisorChatResponse:
     """客户自有模型分析自有脱敏信号（0 积分，零访问新经销知识库/专家卡/闭源技能）。"""
+
     def _fallback_byok(reason: str) -> AdvisorChatResponse:
         return local_draft.model_copy(
             update={
@@ -4882,7 +6445,7 @@ def run_byok_advisor_reply(
     ):
         return local_draft
     if intent in ai_advisor._LOCAL_ONLY_INTENTS and not cfg.cloud_sensitive_signal_waiver:
-        return local_draft
+        return _fallback_byok("当前问题涉及财务/成本/敏感口径且未开启敏感信号脱敏外发授权")
 
     packet, _, local_fact_map, local_entity_map = build_cloud_signal_bundle(
         local_draft=local_draft,
@@ -4929,11 +6492,25 @@ def run_byok_advisor_reply(
             endpoint = f"{norm_base}/chat/completions"
             headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
 
+        allowed_fact_phs = [f"{{{{{k}}}}}" for k in sorted(local_fact_map.keys())]
+        allowed_entity_phs = [f"{{{{{k}}}}}" for k in sorted(local_entity_map.keys())]
+        allowed_all_phs = [*allowed_fact_phs, *allowed_entity_phs]
+        if allowed_all_phs:
+            ph_clause = (
+                "本次唯一允许引用的占位符为："
+                + "、".join(allowed_all_phs)
+                + "；严禁使用上述清单之外的任何 {{...}} 占位符"
+            )
+            if not allowed_entity_phs:
+                ph_clause += "（本次输入未提供任何门店或客户占位符，严禁输出任何门店代号）"
+        else:
+            ph_clause = "本次输入未提供任何占位符，严禁输出任何 {{...}} 占位符"
         sys_prompt = (
             "你是经销商老板自配的通用经营分析助手。请依据脱敏经营趋势输出中文 JSON：\n"
-            '{"headline":"不含数字的总结","bullets":["基于趋势的建议（仅可用 {{F1}}、'
-            '{{STORE_A}}，严禁出现任何阿拉伯数字或中文数词金额）"]}\n'
-            "绝对禁止自行编造任何数字或金额。"
+            '{"headline":"不含数字的定性总结",'
+            '"bullets":["基于趋势的建议（严禁出现任何阿拉伯数字或中文数词金额）"]}\n'
+            f"{ph_clause}；提及具体指标涨跌趋势时请紧跟对应槽位。\n"
+            "绝对禁止自行编造任何数字、金额、比例或未提供的代号。"
         )
         r = client.post(
             endpoint,
@@ -4967,7 +6544,10 @@ def run_byok_advisor_reply(
     # ByokReplyGuard：支持受控 Ollama 自由文本、严禁裸数字/裸占位符/岗位敏感词泄漏
     try:
         s = re.sub(
-            r"<think(?:ing)?>[\s\S]*?(?:</think(?:ing)?>|\Z)", "", raw_txt, flags=re.IGNORECASE
+            r"<think(?:ing)?(?:\s[^>]*)?>[\s\S]*?(?:</think(?:ing)?\s*>|\Z)",
+            "",
+            raw_txt,
+            flags=re.IGNORECASE,
         ).strip()
         s = re.sub(r"\A```(?:json)?\s*|\s*```\Z", "", s, flags=re.IGNORECASE).strip()
         raw_obj: dict[str, Any] | None = None
@@ -4989,9 +6569,7 @@ def run_byok_advisor_reply(
             bls = [x.strip() for x in raw_bls if x.strip()][:6]
         elif is_ollama and cfg.byok_allow_freeform_ollama:
             free_lines = [
-                re.sub(r"^\s*[-*•]+\s*", "", ln).strip()
-                for ln in s.splitlines()
-                if ln.strip()
+                re.sub(r"^\s*[-*•]+\s*", "", ln).strip() for ln in s.splitlines() if ln.strip()
             ]
             if not free_lines:
                 return _fallback_byok("本机模型返回内容为空")
@@ -5006,53 +6584,26 @@ def run_byok_advisor_reply(
         allowed_ph = set(local_fact_map.keys()) | set(local_entity_map.keys())
         if not _validate_cloud_or_byok_prose([hl, *bls], allowed_ph, allow_digits=False):
             return _fallback_byok("模型输出含未授权数字、内部代号或格式异常")
-        if _local_draft_has_active_risk(local_draft) and any(
+        byok_signals: list[dict[str, Any]] = list(packet.get("signal_facts") or [])
+        byok_unknown_posture = str(packet.get("business_posture") or "") == "unknown"
+        if (_local_draft_has_active_risk(local_draft) or byok_unknown_posture) and any(
             ai_advisor._FALSE_ALL_CLEAR_RE.search(
                 unicodedata.normalize("NFKC", _strip_invisible_cf(str(t or "")))
             )
+            or (
+                byok_unknown_posture
+                and _UNKNOWN_FALSE_SAFE_RE.search(
+                    unicodedata.normalize("NFKC", _strip_invisible_cf(str(t or "")))
+                )
+            )
             for t in [hl, *bls]
         ):
-            return _fallback_byok("模型输出虚假一切正常/无风险，与本机风险事实矛盾")
-        byok_fact_dir_map = {
-            f["slot"]: f["direction"] for f in packet.get("signal_facts") or []
-        }
-        byok_fact_refs = re.compile(r"\{\{(F\d+)\}\}")
-        byok_directions = _DIRECTION_PATTERNS
-        byok_prescriptive = re.compile(
-            r"(?:建议|需要|应当|应该|优先|尽快|计划|安排|落实|推进|加强|督促|控制|优化|通过|预计|力争|争取|旨在)"
-        )
-        byok_op_obj = re.compile(
-            r"(?:拜访|铺货|陈列|跟进|回款|催收|沟通|巡店|网点|补货|备货|库存|周转|动销|"
-            r"账期|赊销|压货|控货|停供|促销|试销|投放|活动|品项|SKU|门店|退货|损耗|效期|临期|频次|覆盖)"
-        )
-        byok_obs_cue = re.compile(
-            r"(?:本期|当期|上期|环比|同比|已上涨|已下降|出现上涨|出现下降|大幅上涨|大幅提升|"
-            r"走强|好转|回暖|走弱|暴跌|跳水|飙升|暴涨)"
-        )
+            return _fallback_byok("模型输出虚假一切正常/无风险，与本机风险或未知变化矛盾")
 
-        def _byok_facts_match(fact_text: str) -> bool:
-            prose = "".join(
-                unicodedata.normalize("NFKC", _strip_invisible_cf(str(fact_text or ""))).split()
-            )
-            clauses = [c for c in re.split(r"[。；，,;！!\n]+", prose) if c]
-            for clause in clauses:
-                refs = set(byok_fact_refs.findall(clause))
-                if (
-                    not refs
-                    and not byok_obs_cue.search(clause)
-                    and byok_prescriptive.search(clause)
-                    and byok_op_obj.search(clause)
-                ):
-                    continue
-                for direction, pattern in byok_directions.items():
-                    if pattern.search(clause):
-                        bound = [byok_fact_dir_map[r] for r in refs if r in byok_fact_dir_map]
-                        if not bound or any(d != direction for d in bound):
-                            return False
-            return True
-
-        if not _byok_facts_match(hl) or any(not _byok_facts_match(b) for b in bls):
-            return _fallback_byok("模型输出涨跌方向与本机事实不一致")
+        if not _verify_signal_slot_clause(hl, signal_facts=byok_signals) or any(
+            not _verify_signal_slot_clause(b, signal_facts=byok_signals) for b in bls
+        ):
+            return _fallback_byok("模型输出指标、主体、期间或涨跌方向与本机证据槽位不一致")
 
         def _sub(t: str) -> str:
             norm_t = unicodedata.normalize("NFKC", _strip_invisible_cf(str(t or "")))
@@ -5063,16 +6614,24 @@ def run_byok_advisor_reply(
                 norm_t,
             )
 
+        byok_reply_text = _sub(hl)
+        byok_bullets = [_sub(b) for b in bls]
+        if not _verify_assembled_prose_grounding(
+            [byok_reply_text, *byok_bullets],
+            local_draft=local_draft,
+            local_entity_map=local_entity_map,
+        ):
+            return _fallback_byok("模型输出含无账本依据的主体、因果或停业断言")
+
         byok_local_ev = [
             (b if b.startswith(("【", "[")) else f"【本机核验】{b}")
             for b in list(local_draft.bullets)[:3]
             if str(b or "").strip()
         ]
-        byok_bullets = [_sub(b) for b in bls]
         out = local_draft.model_copy(
             update={
                 "engine_mode": "byok_verified",
-                "reply": _sub(hl),
+                "reply": byok_reply_text,
                 "bullets": (
                     [*byok_bullets, *byok_local_ev][:10]
                     if byok_bullets
@@ -5094,9 +6653,7 @@ def run_byok_advisor_reply(
             out,
             viewer_role=viewer.role,
             effective_role=viewer.role,
-            authoritative_company_rules=getattr(
-                local_draft, "_authoritative_company_rules", None
-            ),
+            authoritative_company_rules=getattr(local_draft, "_authoritative_company_rules", None),
         )
         return out
     except Exception:

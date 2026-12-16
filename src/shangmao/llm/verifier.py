@@ -485,12 +485,32 @@ def _find_event_domain(text: str, pos: int, end_pos: int) -> str:
     dom = best_leftmost(text[end_pos:sub_end][:12])
     if dom:
         return dom
-    # 最后跨逗号在同整句内向前 14 字（拦截 "成本，5000 元"）
+    # 最后跨逗号在同整句内向前 14 字（拦截 "成本，5000 元"）；
+    # 若该前序域词之后在逗号前已有数字（如 "退货率 0.6%，一共 75 单"），不错绑后续子句
     sent_start = pos - 1
     while sent_start >= 0 and text[sent_start] not in "。；？！\n":
         sent_start -= 1
     sent_start += 1
-    return best_rightmost(text[sent_start:pos][-14:])
+    cross_seg = text[sent_start:pos][-14:]
+    best_i, best_d, best_end = -1, "", -1
+    for dm, spec in EVENT_DOMAINS.items():
+        for w in spec["words"]:
+            i = cross_seg.rfind(w)
+            if i > best_i:
+                best_i, best_d, best_end = i, dm, i + len(w)
+    if not best_d:
+        return ""
+    after_word = cross_seg[best_end:]
+    comma_idx = -1
+    for sep in ("，", ",", ";", "、"):
+        ci = after_word.find(sep)
+        if ci != -1 and (comma_idx == -1 or ci < comma_idx):
+            comma_idx = ci
+    if comma_idx != -1 and re.search(
+        r"[\d%％零一二两三四五六七八九十百千万亿]", after_word[:comma_idx]
+    ):
+        return ""
+    return best_d
 
 
 def verify_text(

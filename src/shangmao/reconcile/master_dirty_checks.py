@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
@@ -26,6 +26,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from shangmao.auth.viewer import FINANCE_ROLES
 from shangmao.money import round_cents_decimal
 
 RECENT_DAYS = 90
@@ -923,6 +924,103 @@ def scan_master_dirty_snapshot(
     )
 
 
+_MD05_AMOUNT_CLAUSE_RE = re.compile(
+    r"（[^（）]*(?:近期销售|应收)[^（）]*）"
+)
+_MD03_PRICE_RANGE_RE = re.compile(
+    r"非赠品单价\s*\d+\s*~\s*\d+\s*cents（([0-9.]+)\s*倍）"
+)
+_GENERIC_CENTS_RE = re.compile(r"-?\d[\d,]*(?:\.\d+)?\s*cents", re.IGNORECASE)
+_GENERIC_YUAN_RE = re.compile(r"[¥￥]\s*-?\d[\d,]*(?:\.\d+)?")
+
+
+def _scrub_dirty_amounts(text_value: str) -> str:
+    cleaned = _MD05_AMOUNT_CLAUSE_RE.sub("", text_value)
+    cleaned = _MD03_PRICE_RANGE_RE.sub(
+        r"非赠品单价离散达 \1 倍（具体单价已按岗位权限隐藏）", cleaned
+    )
+    cleaned = cleaned.replace("近期有成交/应收", "近期仍有业务往来")
+    cleaned = _GENERIC_CENTS_RE.sub("（金额已隐藏）", cleaned)
+    cleaned = _GENERIC_YUAN_RE.sub("（金额已隐藏）", cleaned)
+    return cleaned
+
+
+def _sanitize_finding_for_role(finding: DirtyFinding, role: str) -> DirtyFinding:
+    norm_role = (role or "").strip().lower()
+    if norm_role in FINANCE_ROLES:
+        return finding
+
+    if norm_role == "scm":
+        if finding.check_id == "md_05_terminated_rep_orphan_customer":
+            if finding.severity is DirtySeverity.BLOCKING:
+                detail = (
+                    "存在历史业务员归属已全部过期的离职遗留活跃客户"
+                    "（客户明细与财务金额已按仓配岗位权限隐藏）"
+                )
+            else:
+                detail = (
+                    "存在从未建立业务员归属记录的活跃客户"
+                    "（客户明细与财务金额已按仓配岗位权限隐藏）"
+                )
+            return replace(
+                finding,
+                entity_key="redacted_customer",
+                detail=detail,
+                affected_amount_cents=0,
+            )
+        if finding.check_id == "md_06_duplicate_customer_candidate":
+            return replace(
+                finding,
+                entity_key="redacted_customer",
+                detail="存在疑似重名或共享平台店 ID 的客户主数据（客户明细已按仓配岗位权限隐藏）",
+                affected_amount_cents=0,
+            )
+        if finding.check_id == "md_07_missing_payment_term_or_role":
+            return replace(
+                finding,
+                entity_key="redacted_customer",
+                detail="存在活跃客户缺账期或客户角色字段（客户明细与财务金额已按仓配岗位权限隐藏）",
+                affected_amount_cents=0,
+            )
+
+    clean_detail = _scrub_dirty_amounts(finding.detail)
+    if (
+        finding.check_id == "md_05_terminated_rep_orphan_customer"
+        and "财务金额已按岗位权限隐藏" not in clean_detail
+    ):
+        clean_detail = f"{clean_detail}（财务金额已按岗位权限隐藏）"
+    return replace(
+        finding,
+        detail=clean_detail,
+        affected_amount_cents=0,
+    )
+
+
+def sanitize_master_dirty_for_role(report: DirtyCheckReport, role: str) -> DirtyCheckReport:
+    """按岗位对主数据体检报告执行纵深脱敏（Z-P0-01）。
+
+    - boss / finance / admin：保留完整财务金额与客户明细；
+    - ops：保留运营排障所需客户名，彻底剥离近期销售/应收/单价金额并清零 affected_amount_cents；
+    - scm：同时剥离客户明细与全部财务金额，仅保留仓配可见的异常数量与非客户类商品体检；
+    - sales / 未知岗位：按最严非财务口径剥离全部财务金额并清零 affected_amount_cents。
+    """
+    norm_role = (role or "").strip().lower()
+    if norm_role in FINANCE_ROLES:
+        return report
+
+    sanitized_findings = [_sanitize_finding_for_role(f, norm_role) for f in report.findings]
+    sanitized_ranked = [_sanitize_finding_for_role(f, norm_role) for f in report.todo_ranked]
+    sanitized_disclosures = [_scrub_dirty_amounts(d) for d in report.disclosures]
+    return DirtyCheckReport(
+        findings=sanitized_findings,
+        blocking_count=report.blocking_count,
+        todo_ranked=sanitized_ranked,
+        disclosures=sanitized_disclosures,
+        unconfirmed_checks=tuple(report.unconfirmed_checks),
+        data_complete=report.data_complete,
+    )
+
+
 def scan_master_dirty_db(
     session: Session, tenant_id: str, *, as_of_date: date
 ) -> DirtyCheckReport:
@@ -933,10 +1031,21 @@ def scan_master_dirty_db(
     all_empty = not inaccessible and all(not rows for rows in raw.values())
     if all_empty and not disclosures:
         disclosures.append("本次无可评估主数据（全部表返回 0 行），不视为无脏点")
-    return _run_checks(
+    report = _run_checks(
         raw,
         as_of_date,
         inaccessible_tables=inaccessible,
         initial_disclosures=disclosures,
         all_empty=all_empty,
     )
+    app_role: str | None = None
+    try:
+        with session.begin_nested():
+            val = session.execute(text("SELECT current_setting('app.role', true)")).scalar()
+            if isinstance(val, str) and val.strip():
+                app_role = val.strip().lower()
+    except SQLAlchemyError:
+        app_role = None
+    if app_role and app_role not in FINANCE_ROLES:
+        return sanitize_master_dirty_for_role(report, app_role)
+    return report

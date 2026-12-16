@@ -394,6 +394,98 @@ def _query_company_process_baselines(
     return items
 
 
+def _query_scoped_verifiable_exceptions(
+    session: Session,
+    tenant_id: str,
+    role_id: str,
+    *,
+    as_of_date: date,
+    store_id: str | None = None,
+    category: str | None = None,
+    sku_id: str | None = None,
+    scope_type: str | None = None,
+    scope_value: str | None = None,
+) -> list[AdvisorKnowledgeItem]:
+    """查询严格匹配当前主体范围与有效期的已签认流程特例（仅作为可复验授权依据）。"""
+    if role_id == "sales":
+        return []
+    rows = session.execute(
+        text(
+            "SELECT exception_id, process_code, scope_type, scope_value, reason, review_by_date"
+            " FROM ont_process_exceptions"
+            " WHERE tenant_id = :t"
+            "   AND status = 'active'"
+            "   AND valid_from <= :d"
+            "   AND review_by_date >= :d"
+            " ORDER BY updated_at DESC, exception_id"
+            " LIMIT 50"
+        ),
+        {"t": tenant_id, "d": as_of_date},
+    ).all()
+    if not rows:
+        return []
+
+    store_tokens: set[str] = set()
+    if store_id and str(store_id).strip():
+        sid = str(store_id).strip()
+        store_tokens.add(sid.casefold())
+        vrow = session.execute(
+            text(
+                "SELECT v.customer_id, v.canonical_key, v.name, v.aliases"
+                " FROM v_canonical_customers v"
+                " WHERE v.tenant_id = :t"
+                "   AND (CAST(v.customer_id AS TEXT) = :sid"
+                "        OR v.canonical_key = :sid"
+                "        OR v.name = :sid"
+                "        OR :sid = ANY(v.aliases))"
+                " ORDER BY v.customer_id LIMIT 1"
+            ),
+            {"t": tenant_id, "sid": sid},
+        ).mappings().first()
+        if vrow is not None:
+            for val in (vrow["customer_id"], vrow["canonical_key"], vrow["name"]):
+                if val is not None and str(val).strip():
+                    store_tokens.add(str(val).strip().casefold())
+            for al in vrow["aliases"] or ():
+                if al and str(al).strip():
+                    store_tokens.add(str(al).strip().casefold())
+
+    cat_tok = str(category or "").strip().casefold()
+    sku_tok = str(sku_id or "").strip().casefold()
+    explicit_st = str(scope_type or "").strip().lower()
+    explicit_sv = str(scope_value or "").strip().casefold()
+
+    out: list[AdvisorKnowledgeItem] = []
+    for eid, pcode, stype, sval, reason, rbd in rows:
+        st = str(stype or "").strip().lower()
+        sv = str(sval or "").strip().casefold()
+        matched = bool(
+            (st == "company" and sv in {"*", "company", "all", ""})
+            or (st == "customer" and store_tokens and sv in store_tokens)
+            or (st == "category" and cat_tok and sv == cat_tok)
+            or (st == "sku" and sku_tok and sv == sku_tok)
+            or (explicit_st and st == explicit_st and (explicit_sv == sv or sv == "*"))
+        )
+        if not matched:
+            continue
+        title = f"已签认流程特例白名单 · {pcode}"
+        summary = (
+            f"作用域 {stype}:{sval} 已获老板签认合法豁免（复核期至 {rbd}）"
+            + (f"，原因：{reason}" if str(reason or "").strip() else "。")
+        )
+        out.append(
+            AdvisorKnowledgeItem(
+                kind="process_exception",
+                title=title,
+                summary=summary,
+                authority_label="Level 2 · 合法流程白名单",
+                source_ref=f"process_exception:{eid}",
+                conflict_flag=False,
+            )
+        )
+    return out
+
+
 def hydrate_advisor_knowledge(
     session: Session,
     *,
@@ -406,9 +498,15 @@ def hydrate_advisor_knowledge(
     return_rate_pct: Decimal | None = None,
     active_inversion_count: int | None = None,
     active_ar_alert_count: int | None = None,
+    distribution_pct: Decimal | None = None,
+    observed_ar_days: int | Decimal | None = None,
     store_id: str | None = None,
     sku_id: str | None = None,
     category: str | None = None,
+    brand: str | None = None,
+    warehouse: str | None = None,
+    dim_key: str | None = None,
+    dim_node: str | None = None,
     scope_type: str | None = None,
     scope_value: str | None = None,
     restricted_scope: bool = False,
@@ -428,17 +526,111 @@ def hydrate_advisor_knowledge(
     if engine_mode == "permission_denied" or intent == "help":
         return HydratedRoleKnowledge(ontology=ont, items=(), conflict_count=0)
 
-    has_query_scope = bool(
+    def _load_company_redlines(seen_refs: set[str]) -> list[AdvisorKnowledgeItem]:
+        out_red: list[AdvisorKnowledgeItem] = []
+        company_redlines = list_judgment_rules(
+            session,
+            tenant_id,
+            role_id,
+            domains=ont.judgment_domains,
+            intent=intent,
+            include_inactive=False,
+            as_of_date=as_of_date,
+            limit=100,
+            scope_type="company",
+            scope_value="*",
+        )
+        for comp_rule in company_redlines:
+            if comp_rule.authority_level not in {"safety_floor", "company_rule"}:
+                continue
+            ref = f"judgment_rule:{comp_rule.rule_code}"
+            if ref in seen_refs:
+                continue
+            comp_summary = comp_rule.rule_statement
+            if not (
+                _text_safe_for_role(comp_rule.title, role_id)
+                and _text_safe_for_role(comp_summary, role_id)
+            ):
+                continue
+            dom_lbl = DOMAIN_LABELS.get(comp_rule.domain, comp_rule.domain)
+            auth_lbl = AUTHORITY_LABELS.get(comp_rule.authority_level, "公司规矩")
+            out_red.append(
+                AdvisorKnowledgeItem(
+                    kind="company_rule",
+                    title=f"{comp_rule.title}（{dom_lbl}）",
+                    summary=comp_summary,
+                    authority_label=f"{auth_lbl} · v{comp_rule.rule_version}",
+                    source_ref=ref,
+                    conflict_flag=False,
+                )
+            )
+            seen_refs.add(ref)
+        return out_red
+
+    eff_brand = str(brand or "").strip() or None
+    if eff_brand is None and str(sku_id or "").strip():
+        sku_clean = str(sku_id).strip()
+        br_row = session.execute(
+            text(
+                "SELECT value_text FROM ont_entity_attributes"
+                " WHERE tenant_id = :t AND entity_type = 'product'"
+                "   AND attr_key = 'brand' AND entity_key = :sk"
+                "   AND valid_from <= :as_of"
+                "   AND (valid_to IS NULL OR valid_to >= :as_of)"
+                " LIMIT 1"
+            ),
+            {"t": tenant_id, "sk": sku_clean, "as_of": as_of_date},
+        ).scalar()
+        if br_row and str(br_row).strip():
+            eff_brand = str(br_row).strip()
+        else:
+            tag_row = session.execute(
+                text(
+                    "SELECT attr_tags FROM std_products"
+                    " WHERE tenant_id = :t AND sku = :sk LIMIT 1"
+                ),
+                {"t": tenant_id, "sk": sku_clean},
+            ).scalar()
+            for tg in tag_row or ():
+                m_br = re.match(r"^(?:brand|品牌)[:=](.+)$", str(tg).strip(), re.IGNORECASE)
+                if m_br and m_br.group(1).strip():
+                    eff_brand = m_br.group(1).strip()
+                    break
+
+    eff_scope_type = scope_type
+    eff_scope_value = scope_value
+    if (
+        not eff_scope_type
+        and str(dim_key or "").strip().lower() in {"channel", "route"}
+        and str(dim_node or "").strip()
+    ):
+        eff_scope_type = str(dim_key).strip().lower()
+        eff_scope_value = str(dim_node).strip()
+
+    has_rule_matchable_scope = bool(
         str(category or "").strip()
+        or str(eff_brand or "").strip()
         or str(store_id or "").strip()
         or str(sku_id or "").strip()
-        or scope_type
-        or scope_value
+        or eff_scope_type
+        or eff_scope_value
     )
-    # 无任何查询范围的受限调用（如无销售数据/帮助桥接）保持空结果；
-    # 明确筛选品类/门店/SKU 时仍精准加载对应范围的规则，绝不把公司整体阈值套局部切片。
-    if restricted_scope and not has_query_scope:
-        return HydratedRoleKnowledge(ontology=ont, items=(), conflict_count=0)
+    has_query_scope = bool(
+        has_rule_matchable_scope
+        or str(warehouse or "").strip()
+        or str(dim_node or "").strip()
+    )
+    # Z-P1-06：即便受限或无销售/仅仓库切片不展示公司阈值卡片，也严禁清空公司级权威红线禁令集
+    if (restricted_scope and not has_rule_matchable_scope) or (
+        has_query_scope and not has_rule_matchable_scope
+    ):
+        auth_only = _load_company_redlines(set())
+        return HydratedRoleKnowledge(
+            ontology=ont,
+            items=(),
+            conflict_count=0,
+            authoritative_company_rules=tuple(auth_only),
+        )
 
     items: list[AdvisorKnowledgeItem] = []
     authoritative_items: list[AdvisorKnowledgeItem] = []
@@ -454,16 +646,24 @@ def hydrate_advisor_knowledge(
         include_inactive=False,
         as_of_date=as_of_date,
         limit=100,
-        scope_type=scope_type,
-        scope_value=scope_value,
+        scope_type=eff_scope_type,
+        scope_value=eff_scope_value,
         category=category,
+        brand=eff_brand,
         store_id=store_id,
         sku_id=sku_id,
     )
     checks = rules if role_id in {"boss", "finance"} else [
         rule for rule in rules
-        if not ({"floor_margin_pct", "zero_inversion_redline", "block_overdue_credit"}
-                & rule.params.keys())
+        if not (
+            {
+                "floor_margin_pct",
+                "zero_inversion_redline",
+                "block_overdue_credit",
+                "max_ar_days",
+            }
+            & rule.params.keys()
+        )
     ]
     findings = evaluate_judgment_conflicts(
         checks,
@@ -471,6 +671,8 @@ def hydrate_advisor_knowledge(
         return_rate_pct=return_rate_pct,
         active_inversion_count=active_inversion_count if role_id in {"boss", "finance"} else None,
         active_ar_alert_count=active_ar_alert_count if role_id in {"boss", "finance"} else None,
+        distribution_pct=distribution_pct,
+        observed_ar_days=observed_ar_days if role_id in {"boss", "finance"} else None,
     )
     # 同一条规则的多项判据（如毛利底线 + 零倒挂）合并为一条：任一冲突优先，缺数单列，
     # 严禁「前半项冲突被后半项合规覆盖」（WO-49 K04）
@@ -503,11 +705,14 @@ def hydrate_advisor_knowledge(
         finding = findings_by_code.get(rule.rule_code)
         is_conflict = finding is not None and finding.status == "conflict"
         if finding is not None:
-            summary = f"{finding.summary} 规矩原文：{rule.rule_statement}"
+            auth_summary = f"{finding.summary} 规矩原文：{rule.rule_statement}"
         else:
-            summary = rule.rule_statement
-        if rule.counter_example:
-            summary = f"{summary}（例外：{rule.counter_example}）"
+            auth_summary = rule.rule_statement
+        summary = (
+            f"{auth_summary}（例外：{rule.counter_example}）"
+            if rule.counter_example
+            else auth_summary
+        )
         if not (_text_safe_for_role(rule.title, role_id) and _text_safe_for_role(summary, role_id)):
             continue
         dom_lbl = DOMAIN_LABELS.get(rule.domain, rule.domain)
@@ -520,9 +725,9 @@ def hydrate_advisor_knowledge(
             source_ref=f"judgment_rule:{rule.rule_code}",
             conflict_flag=is_conflict,
         )
-        # 完整未截断权威禁令集：保留全文（不截断 300 字）供 output_verifier 拦截云端/自配建议
+        # 完整未截断权威禁令集：保留全文（不拼 counter_example 反例文字，避免反例顶替审批）
         authoritative_items.append(
-            rule_item.model_copy(update={"summary": summary})
+            rule_item.model_copy(update={"summary": auth_summary})
         )
         if is_conflict:
             conflict_count += 1
@@ -537,45 +742,22 @@ def hydrate_advisor_knowledge(
     #   防止云端/BYOK 在门店/品类局部问句下给出违反全公司红线（如禁止延长赊销账期）的建议。
     if has_query_scope:
         seen_auth_refs = {it.source_ref for it in authoritative_items}
-        company_redlines = list_judgment_rules(
+        authoritative_items.extend(_load_company_redlines(seen_auth_refs))
+
+    # 将严格匹配当前查询范围与有效期的已签认流程特例（ont_process_exceptions）并入权威判定集
+    authoritative_items.extend(
+        _query_scoped_verifiable_exceptions(
             session,
             tenant_id,
             role_id,
-            domains=ont.judgment_domains,
-            intent=intent,
-            include_inactive=False,
             as_of_date=as_of_date,
-            limit=100,
-            scope_type="company",
-            scope_value="*",
+            store_id=store_id,
+            category=category,
+            sku_id=sku_id,
+            scope_type=eff_scope_type,
+            scope_value=eff_scope_value,
         )
-        for comp_rule in company_redlines:
-            if comp_rule.authority_level not in {"safety_floor", "company_rule"}:
-                continue
-            ref = f"judgment_rule:{comp_rule.rule_code}"
-            if ref in seen_auth_refs:
-                continue
-            comp_summary = comp_rule.rule_statement
-            if comp_rule.counter_example:
-                comp_summary = f"{comp_summary}（例外：{comp_rule.counter_example}）"
-            if not (
-                _text_safe_for_role(comp_rule.title, role_id)
-                and _text_safe_for_role(comp_summary, role_id)
-            ):
-                continue
-            dom_lbl = DOMAIN_LABELS.get(comp_rule.domain, comp_rule.domain)
-            auth_lbl = AUTHORITY_LABELS.get(comp_rule.authority_level, "公司规矩")
-            authoritative_items.append(
-                AdvisorKnowledgeItem(
-                    kind="company_rule",
-                    title=f"{comp_rule.title}（{dom_lbl}）",
-                    summary=comp_summary,
-                    authority_label=f"{auth_lbl} · v{comp_rule.rule_version}",
-                    source_ref=ref,
-                    conflict_flag=False,
-                )
-            )
-            seen_auth_refs.add(ref)
+    )
 
     # 2) Level 2 合法流程白名单（仅管理岗可读，绝不暴露给 sales）与 Level 3 本公司流程基线
     if not restricted_scope and (

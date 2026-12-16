@@ -58,7 +58,11 @@ from shangmao.inventory.expiry_clearance_estimator import evaluate_expiry_cleara
 from shangmao.modules.compiler import execute_module_spec
 from shangmao.modules.store import ModuleNotFoundError, get_module_by_slug, list_visible_modules
 from shangmao.ontology.concepts import stock_health_alerts
-from shangmao.reconcile.master_dirty_checks import MASTER_DIRTY_CHECKS, scan_master_dirty_db
+from shangmao.reconcile.master_dirty_checks import (
+    MASTER_DIRTY_CHECKS,
+    sanitize_master_dirty_for_role,
+    scan_master_dirty_db,
+)
 from shangmao.reconcile.safety_floor import (
     SAFETY_FLOOR_INVARIANTS,
     SafetyFloorAlert,
@@ -554,7 +558,8 @@ class ShangmaoMcpToolset:
         ) as session:
             raw_sf = evaluate_safety_floor(session, viewer.tenant_id, as_of_date=eff_day)
             sf_report = sanitize_safety_floor_for_role(raw_sf, viewer.role)
-            dirty_report = scan_master_dirty_db(session, viewer.tenant_id, as_of_date=eff_day)
+            raw_dirty = scan_master_dirty_db(session, viewer.tenant_id, as_of_date=eff_day)
+            dirty_report = sanitize_master_dirty_for_role(raw_dirty, viewer.role)
 
         all_alerts = list(sf_report.alerts)
         matching_sf = (

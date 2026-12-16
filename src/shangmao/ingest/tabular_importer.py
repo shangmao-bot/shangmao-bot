@@ -3705,6 +3705,19 @@ def _map_to_std(
             raise ImportRejected(f"{label} 不允许为负数: {raw!r}")
         return val
 
+    ar_batch_scopes: dict[str, set[str]] = {}
+    for r in pkg.tables.get("ar_snapshots", []):
+        sd_key = _to_date_str(r["snapshot_date"], "ar_snapshots.snapshot_date")
+        sc_val = str(r.get("snapshot_scope") or "full").strip().lower() or "full"
+        if sc_val not in ("full", "partial"):
+            raise ImportRejected(f"ar_snapshots.snapshot_scope 非法: {sc_val!r}")
+        ar_batch_scopes.setdefault(sd_key, set()).add(sc_val)
+    for sd_key, sc_set in ar_batch_scopes.items():
+        if len(sc_set) > 1:
+            raise ImportRejected(
+                f"ar_snapshots 在同一快照日 {sd_key} 混用了 full 与 partial，请拆分或统一覆盖范围"
+            )
+
     for r in pkg.tables.get("ar_snapshots", []):
         cid = _customer_id(session, t, r["customer_name"], cust_cache)
         if cid is None:
@@ -3753,13 +3766,19 @@ def _map_to_std(
         if not any_overdue:
             overdue_src = explicit_ov_src if explicit_ov_src == "conflict" else "missing"
         else:
-            ov_sum = (ov1 or 0) + (ov2 or 0) + (ov3 or 0) + (ovu or 0)
-            if ar_bal >= 0 and ov_sum > ar_bal and cred in (None, 0):
+            # Z-P1-07：合同逾期四档必须全非空且合计不超过可用应收毛额才可标 erp_native/term_derived
+            all_ov_present = all(x is not None for x in (ov1, ov2, ov3, ovu))
+            if not all_ov_present:
                 overdue_src = "conflict"
-            elif explicit_ov_src in ("erp_native", "term_derived", "conflict"):
-                overdue_src = explicit_ov_src
             else:
-                overdue_src = "erp_native"
+                ov_sum = (ov1 or 0) + (ov2 or 0) + (ov3 or 0) + (ovu or 0)
+                max_allowed = max(ar_bal, 0) + (cred or 0)
+                if ov_sum > max_allowed or explicit_ov_src == "conflict":
+                    overdue_src = "conflict"
+                elif explicit_ov_src in ("erp_native", "term_derived"):
+                    overdue_src = explicit_ov_src
+                else:
+                    overdue_src = "erp_native"
 
         ar_inserted = session.execute(
             text(
@@ -3812,6 +3831,19 @@ def _map_to_std(
         ).scalar()
         if not ar_inserted:
             _record_skip("ar_snapshots")
+
+    ap_batch_scopes: dict[str, set[str]] = {}
+    for r in pkg.tables.get("ap_snapshots", []):
+        sd_key = _to_date_str(r["snapshot_date"], "ap_snapshots.snapshot_date")
+        sc_val = str(r.get("snapshot_scope") or "full").strip().lower() or "full"
+        if sc_val not in ("full", "partial"):
+            raise ImportRejected(f"ap_snapshots.snapshot_scope 非法: {sc_val!r}")
+        ap_batch_scopes.setdefault(sd_key, set()).add(sc_val)
+    for sd_key, sc_set in ap_batch_scopes.items():
+        if len(sc_set) > 1:
+            raise ImportRejected(
+                f"ap_snapshots 在同一快照日 {sd_key} 混用了 full 与 partial，请拆分或统一覆盖范围"
+            )
 
     for r in pkg.tables.get("ap_snapshots", []):
         sup_name = str(r.get("supplier_name") or "").strip()

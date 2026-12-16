@@ -162,6 +162,13 @@ class DeliveryOutcome:
         }
 
 
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s'\"<>)\]}]+", re.IGNORECASE)
+_SENSITIVE_KV_RE = re.compile(
+    r"((?:key|access_token|token|sign)\s*=\s*)([^\s&'\"<>)\]}]+)",
+    re.IGNORECASE,
+)
+
+
 def mask_webhook_url(url: str) -> str:
     """对 Webhook URL 内的敏感 key / access_token / 路径末段做脱敏展示。"""
     parsed = urlparse(url)
@@ -177,6 +184,41 @@ def mask_webhook_url(url: str) -> str:
     return urlunparse(
         (parsed.scheme, parsed.netloc, "/".join(parts), "", urlencode(masked_q), "")
     )
+
+
+def sanitize_webhook_error_message(message: str, *, webhook_url: str = "") -> str:
+    """脱敏投递错误日志中的完整 Webhook URL、路径 token 与查询凭据（Z-P1-13）。"""
+    text_val = str(message or "")
+    if not text_val:
+        return ""
+    if webhook_url:
+        masked_raw = mask_webhook_url(webhook_url)
+        text_val = text_val.replace(webhook_url, masked_raw)
+        parsed = urlparse(webhook_url)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=True):
+            if k.lower() in {"key", "access_token", "token", "sign"} and len(v) >= 6:
+                text_val = text_val.replace(v, "***")
+        path_tail = parsed.path.rsplit("/", 1)[-1]
+        if len(path_tail) >= 10:
+            text_val = text_val.replace(path_tail, f"{path_tail[:4]}***{path_tail[-3:]}")
+
+    def _mask_url_match(m: re.Match[str]) -> str:
+        raw_u = m.group(0)
+        try:
+            return mask_webhook_url(raw_u)
+        except Exception:
+            return "[masked-url]"
+
+    text_val = _URL_IN_TEXT_RE.sub(_mask_url_match, text_val)
+
+    def _mask_kv_match(m: re.Match[str]) -> str:
+        val = m.group(2)
+        if "***" in val or len(val) <= 4:
+            return m.group(0)
+        return f"{m.group(1)}***"
+
+    text_val = _SENSITIVE_KV_RE.sub(_mask_kv_match, text_val)
+    return text_val[:400]
 
 
 def validate_webhook_url(
@@ -650,7 +692,9 @@ def _record_delivery_log(
             "st": status,
             "att": attempts,
             "hst": http_status,
-            "err": (error_message or "")[:400],
+            "err": sanitize_webhook_error_message(
+                error_message or "", webhook_url=sub.webhook_url
+            ),
             "sha": (payload_sha256 or "")[:64],
             "trig": (triggered_by or "scheduler")[:80],
         },
@@ -801,10 +845,12 @@ def deliver_webhook_brief(
                     sent_ok = True
                     last_err = ""
                     break
-                last_err = err_detail
+                last_err = sanitize_webhook_error_message(err_detail, webhook_url=final_url)
             except Exception as exc:
                 last_status = None
-                last_err = f"{exc.__class__.__name__}: {str(exc)[:180]}"
+                last_err = sanitize_webhook_error_message(
+                    f"{exc.__class__.__name__}: {exc}", webhook_url=final_url
+                )[:220]
             if attempt < total_attempts and backoff_seconds > 0:
                 sleep_fn(backoff_seconds * (2 ** (attempt - 1)))
     finally:
@@ -1068,7 +1114,7 @@ def list_webhook_delivery_logs(
             "status": str(r["status"]),
             "attempts": int(r["attempts"]),
             "http_status": int(r["http_status"]) if r["http_status"] is not None else None,
-            "error_message": str(r["error_message"] or ""),
+            "error_message": sanitize_webhook_error_message(str(r["error_message"] or "")),
             "payload_sha256": str(r["payload_sha256"] or ""),
             "triggered_by": str(r["triggered_by"] or ""),
             "created_at": r["created_at"].isoformat() if r["created_at"] else None,
@@ -1100,6 +1146,7 @@ __all__ = [
     "list_webhook_subscriptions",
     "mask_webhook_url",
     "render_webhook_payload",
+    "sanitize_webhook_error_message",
     "update_webhook_subscription",
     "validate_cockpit_base_url",
     "validate_webhook_url",

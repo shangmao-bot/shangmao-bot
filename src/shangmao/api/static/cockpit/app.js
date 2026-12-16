@@ -569,7 +569,11 @@
     return `<a class="doc-link" href="${esc(detailUrl)}" data-doc-ref="${esc(docRef)}">${esc(docNo)}</a>`;
   }
 
+  let activeDrawerSessionSeq = 0;
+
   function openDrawer(title, html) {
+    const seq = (openDrawer._sessionSeq = (openDrawer._sessionSeq || 0) + 1);
+    activeDrawerSessionSeq = seq;
     const bodyEl = $("drawer-body");
     if (bodyEl) {
       delete bodyEl.dataset.builderToken;
@@ -581,9 +585,11 @@
     $("drawer-body").innerHTML = html;
     $("ck-drawer").classList.remove("hidden");
     $("ck-drawer").setAttribute("aria-hidden", "false");
+    return seq;
   }
 
   function closeDrawer() {
+    activeDrawerSessionSeq = openDrawer._sessionSeq = (openDrawer._sessionSeq || 0) + 1;
     const bodyEl = $("drawer-body");
     if (bodyEl) {
       delete bodyEl.dataset.builderToken;
@@ -593,6 +599,19 @@
     if (panel) panel.classList.remove("wide");
     $("ck-drawer").classList.add("hidden");
     $("ck-drawer").setAttribute("aria-hidden", "true");
+  }
+
+  function openDetailLinkGuarded(docRef, href) {
+    const detailToken = openDrawer(
+      "原单明细核验中",
+      '<div class="loading-box">正在校验权限并读取原始单据…</div>',
+    );
+    return API.openDetailLink(docRef, href, (title, html) => {
+      if (detailToken !== activeDrawerSessionSeq) return;
+      const dr = $("ck-drawer");
+      if (dr && dr.classList && dr.classList.contains("hidden")) return;
+      openDrawer(title, html);
+    });
   }
 
   async function refreshCustomModules(focusSlug, switchToFocus) {
@@ -1802,24 +1821,80 @@
     `;
   }
 
-  async function openAttributionDrawer(sku, productName) {
+  function formatAttributionPeriodSub(pair, endInclusive) {
+    if (!Array.isArray(pair) || pair.length < 2) return "";
+    const s = String(pair[0] || "");
+    if (endInclusive) return `${s}~${endInclusive}`;
+    const e = String(pair[1] || "");
+    if (e > s && API && typeof API.addDays === "function") {
+      return `${s}~${API.addDays(e, -1)}`;
+    }
+    return `${s}~${e}`;
+  }
+
+  async function openAttributionDrawer(sku, productName, scopeFilters) {
+    const reqSeq = (openAttributionDrawer._seq = (openAttributionDrawer._seq || 0) + 1);
     const dispTitle = productName || sku;
-    openDrawer(dispTitle ? `商品波动归因 · ${dispTitle}` : "经营波动归因", '<div class="loading-box">正在对比期次并检索已核现场事实…</div>');
+    const drawerToken = openDrawer(
+      dispTitle ? `商品波动归因 · ${dispTitle}` : "经营波动归因",
+      '<div class="loading-box">正在对比期次并检索已核现场事实…</div>',
+    );
+    const isDrawerStillMine = () => {
+      if (reqSeq !== openAttributionDrawer._seq) return false;
+      if (
+        typeof drawerToken === "number" &&
+        typeof openDrawer._sessionSeq === "number" &&
+        drawerToken !== openDrawer._sessionSeq
+      ) {
+        return false;
+      }
+      if (
+        typeof drawerToken === "number" &&
+        typeof activeDrawerSessionSeq === "number" &&
+        drawerToken !== activeDrawerSessionSeq
+      ) {
+        return false;
+      }
+      if (typeof $ === "function") {
+        const dr = $("ck-drawer");
+        if (
+          dr &&
+          dr.classList &&
+          typeof dr.classList.contains === "function" &&
+          dr.classList.contains("hidden")
+        ) {
+          return false;
+        }
+      }
+      return true;
+    };
     try {
-      const q = { ...state.filters };
+      const baseFilters = scopeFilters && typeof scopeFilters === "object" ? scopeFilters : state.filters;
+      const q = { ...baseFilters };
       if (sku) q.sku = sku;
       const res = await API.get("/api/workbench/attribution", q);
+      if (!isDrawerStillMine()) return;
       const badgeCls = res.conclusion === "PENDING_DECISION" ? "p-b" : res.conclusion === "INSUFFICIENT_EVIDENCE" ? "p-o" : "p-g";
       const conclText = BIZ_CONCLUSION_LABELS[res.conclusion] || res.conclusion;
       const factsHtml = (res.verified_facts || []).length
         ? res.verified_facts.map((f) => `<div class="card" style="margin-bottom:8px"><b>${esc(f.customer_name)}</b> <span class="pill p-g">${esc(f.fact_kind)}</span><p style="margin:4px 0">${esc(f.fact_text)}</p><small>原单：${renderMultiDocLinks(f.order_links || [], "sales_order")}</small></div>`).join("")
         : '<p class="warn">暂无已确认的客户或商品现场记录。</p>';
       const causesHtml = (res.unverified_causes || []).map((c) => `<li>${esc(bizSanitizeText(c))}</li>`).join("");
-      openDrawer(dispTitle ? `商品波动归因 · ${dispTitle}` : "经营波动归因", `
+      const storeLabel = res.store_name ? String(res.store_name) : "";
+      const resolvedTitle = dispTitle && storeLabel
+        ? `商品波动归因 · ${storeLabel} · ${dispTitle}`
+        : dispTitle
+          ? `商品波动归因 · ${dispTitle}`
+          : storeLabel
+            ? `门店波动归因 · ${storeLabel}`
+            : "经营波动归因";
+      const curPeriodSub = formatAttributionPeriodSub(res.current_period, res.current_end_inclusive);
+      const basePeriodSub = formatAttributionPeriodSub(res.baseline_period, res.baseline_end_inclusive);
+      openDrawer(resolvedTitle, `
         <div class="verdict"><div class="verdict-body"><div class="lb">归因判定</div><div class="tx"><span class="pill ${badgeCls}">${esc(conclText)}</span> <span style="margin-left:6px">${esc(bizSanitizeText(res.summary_text))}</span></div></div></div>
         <div class="grid g3">
-          ${moneyKpiBox("本期净销售", res.current_cents, `${res.current_period[0]}~${res.current_period[1]}`, "", "b")}
-          ${moneyKpiBox("基期净销售", res.baseline_cents, `${res.baseline_period[0]}~${res.baseline_period[1]}`, "", "n")}
+          ${moneyKpiBox("本期净销售", res.current_cents, curPeriodSub, "", "b")}
+          ${moneyKpiBox("基期净销售", res.baseline_cents, basePeriodSub, "", "n")}
           ${moneyKpiBox("变动额 / 幅度", res.delta_cents, res.change_pct != null ? `${res.change_pct}%` : "基期为0", res.delta_cents < 0 ? "neg" : "pos", res.delta_cents < 0 ? "r" : "g")}
         </div>
         <div class="attr-cols">
@@ -1828,6 +1903,7 @@
         </div>
       `);
     } catch (err) {
+      if (!isDrawerStillMine()) return;
       openDrawer("归因加载失败", `<p class="neg">${esc(err.message)}</p>`);
     }
   }
@@ -4568,7 +4644,7 @@
       if (detailLinkInFlight) return;
       detailLinkInFlight = true;
       try {
-        await API.openDetailLink(a.dataset.docRef, a.getAttribute("href"), openDrawer);
+        await openDetailLinkGuarded(a.dataset.docRef, a.getAttribute("href"));
       } finally {
         detailLinkInFlight = false;
       }
@@ -4732,10 +4808,10 @@
           isDemo: () => isDemoContext(),
           getFilters: () => state.filters,
           goTab: (tabId) => goTab(tabId),
-          openAttribution: (sku) => openAttributionDrawer(sku || ""),
+          openAttribution: (sku, scopeFilters) => openAttributionDrawer(sku || "", "", scopeFilters),
           openReceipt: async (docRef) => {
             if (!docRef) return;
-            await API.openDetailLink(docRef, "", openDrawer);
+            await openDetailLinkGuarded(docRef, "");
           },
           openErpGuide: () => {
             openWorkBuddyGuide(

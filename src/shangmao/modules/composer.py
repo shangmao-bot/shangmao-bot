@@ -1000,6 +1000,12 @@ def prepare_compose_context(
     egress_blocked, egress_block_notice = _resolve_zero_egress_policy(
         viewer.tenant_id, config_dir=config_dir, v2_runtime=v2_runtime
     )
+    if viewer.role == "sales" and not egress_blocked:
+        # Z-P2-10：业务员视角因 RLS 无供应商/员工全量词源，强制本地零出网，杜绝未脱敏词外发
+        egress_blocked = True
+        egress_block_notice = (
+            "业务员岗位强制使用本地零出网规则模式，已自动阻断外部大模型调用。"
+        )
     clar_map = dict(clarifications or {})
     texts_to_sanitize = [prompt]
     clar_keys = sorted(clar_map.keys())
@@ -1072,6 +1078,11 @@ def run_compose_llm_no_db(
     deadline_seconds: float = _DEFAULT_LLM_DEADLINE_SECONDS,
 ) -> LLMDraftResult:
     """Phase 2（零 DB 连接）：总截止时间保护下调用 LLM，并以内存版 G1–G4/G6 门禁自愈最多 2 轮。"""
+    if viewer.role == "sales":
+        return LLMDraftResult(
+            use_offline_fallback=True,
+            fallback_notice="业务员岗位强制使用本地零出网规则模式，已自动阻断外部大模型调用。",
+        )
     if ctx.egress_blocked:
         return LLMDraftResult(
             use_offline_fallback=True,

@@ -23,6 +23,8 @@ from sqlalchemy.orm import Session
 from shangmao.api import advisor_router as _advisor_router
 from shangmao.api import cloud_advisor as _cloud_advisor
 from shangmao.api.ai_advisor import (
+    _GENERIC_STORE_STEM_RE,
+    _GENERIC_STORE_TERMS,
     _ROLE_LABELS,
     ADVISOR_DATE_RE,
     ADVISOR_STATEMENT_TIMEOUT_MS,
@@ -31,6 +33,7 @@ from shangmao.api.ai_advisor import (
     _extract_asked_rep_name,
     advisor_request_slot,
     build_advisor_draft,
+    build_fictional_no_ledger_response,
     match_advisor_products,
     match_advisor_stores,
     maybe_polish_advisor_reply,
@@ -108,6 +111,7 @@ from shangmao.api.cockpit_schemas import (
     TabEnvelope,
 )
 from shangmao.api.legal import inject_agpl_footer
+from shangmao.api.output_verifier import finalize_advisor_response_for_delivery
 from shangmao.api.target_profit_routes import register_target_profit_routes
 from shangmao.db.engine import app_engine
 from shangmao.db.session import http_readonly_rls_session, rls_session
@@ -150,6 +154,28 @@ def _common_filters(
 FilterDep = Annotated[dict[str, str | None], Depends(_common_filters)]
 
 
+_EXPLICIT_DATE_RANGE_RE = re.compile(
+    r"(?:(?P<sy>\d{4})年)?(?P<sm>\d{1,2})月(?P<sd>\d{1,2})[日号]?"
+    r"\s*(?:至|到|~|～|—|–|-)\s*"
+    r"(?:(?P<ey>\d{4})年)?(?:(?P<em>\d{1,2})月)?(?P<ed>\d{1,2})[日号]"
+    r"|(?<![A-Za-z0-9])(?P<isy>\d{4})[-/](?P<ism>\d{1,2})[-/](?P<isd>\d{1,2})"
+    r"\s*(?:至|到|~|～|—|–|-)\s*"
+    r"(?:(?P<iey>\d{4})[-/])?(?P<iem>\d{1,2})[-/](?P<ied>\d{1,2})(?![0-9])"
+    r"|(?<![A-Za-z0-9])(?P<ssm>\d{1,2})/(?P<ssd>\d{1,2})"
+    r"\s*(?:至|到|~|～|-)\s*"
+    r"(?P<sem>\d{1,2})/(?P<sed>\d{1,2})(?![0-9])"
+)
+_KEEP_PREV_STORE_RE = re.compile(r"这家|那家|该店|原门店|同一家|同一门店|同门店|这店|那店|本门店")
+_KEEP_PREV_PRODUCT_RE = re.compile(r"同款|这款|这个商品|这款商品|该商品|原商品|同一商品|这品|该品")
+_COMPARE_CUE_RE = re.compile(
+    r"(?:对比|比较|相比|相较|比一下|比一比|PK|pk|vs|VS|"
+    r"哪个(?:卖得|更|表现)?(?:好|多|高|强|差|低)|"
+    r"哪款(?:卖得|更|表现)?(?:好|多|高|强|差|低)|"
+    r"哪家(?:卖得|更|表现)?(?:好|多|高|强|差|低)|"
+    r"谁(?:卖得|更)?(?:多|好|高)|差多少|差距)"
+)
+
+
 def _advisor_question_scope(
     session: Session,
     viewer: ViewerContext,
@@ -160,17 +186,53 @@ def _advisor_question_scope(
     """问题中明确指定的对象优先。追问只恢复筛选条件，取数仍走本轮权限。"""
     # 去掉中文日期间的空格，保留 “SKU 2026” 等英文与编号间的分隔。
     msg = re.sub(r"(?<![A-Za-z0-9]) | (?![A-Za-z0-9])", "", " ".join(body.message.split()))
-    previous = body.prev_scope if turn.inherited_context else None
+    req_turn_age_sec = _advisor_router.compute_turn_age_seconds(body.prev_turn_ts)
+    is_explicit_card_origin = bool(
+        body.prev_scope is not None
+        and body.prev_turn_ts is not None
+        and (body.origin_source == "card" or bool(body.intent))
+    )
+    if (
+        is_explicit_card_origin
+        and req_turn_age_sec is not None
+        and not (0.0 <= float(req_turn_age_sec) <= 600.0)
+    ):
+        return (
+            filters,
+            None,
+            (
+                "来源卡片已超过 10 分钟有效期，已停止按旧卡范围查询以免误查全公司数据；"
+                "请重新发起提问生成新卡片。"
+            ),
+        )
+    is_fresh_card_origin = bool(
+        is_explicit_card_origin
+        and req_turn_age_sec is not None
+        and 0.0 <= float(req_turn_age_sec) <= 600.0
+    )
+    previous = body.prev_scope if (turn.inherited_context or is_fresh_card_origin) else None
     cutoff = date.fromisoformat(filters.as_of_date)
+    # 先保存本轮有效查询上界（cutoff）与账本时钟（clock_anchor），
+    # 严禁被上轮历史统计期末日（previous.as_of_date）覆盖成新的“今天/本月”。
+    clock_anchor = cutoff
+    latest = filters.latest_sales_date
+    if latest is not None and date.fromisoformat(filters.period_start) <= latest < clock_anchor:
+        clock_anchor = latest
     if re.search("文章|原文|出处|引用来源|原始报道", msg) and re.search(
         "知识库|新经销|内参|查找|检索|搜索|引用|报道", msg
     ):
-        return filters, None, (
-            "本轮没有检索新经销公司知识库原文，无法提供文章或出处。"
-            "请在公司知识库中检索原文。如要查本机账本，可直接问库存或销售情况。"
+        return (
+            filters,
+            None,
+            (
+                "本轮没有检索新经销公司知识库原文，无法提供文章或出处。"
+                "请在公司知识库中检索原文。如要查本机账本，可直接问库存或销售情况。"
+            ),
         )
-    if re.search("退货|销退", msg) and re.search("门店|哪家|客户", msg) and re.search(
-        "最大|最高|最多|排行|排名|排第|前几", msg
+    if (
+        re.search("退货|销退", msg)
+        and re.search("门店|哪家|客户", msg)
+        and re.search("最大|最高|最多|排行|排名|排第|前几", msg)
     ):
         return filters, None, "暂不支持按门店对退货金额排序，请按门店核对退货明细。"
     if previous:
@@ -188,198 +250,663 @@ def _advisor_question_scope(
             sku=previous.sku,
             store_key=previous.store_key,
         )
-    if turn.inherited_context and turn.effective_intent == "growth_meta_diagnosis" and (
-        not previous or not previous.store_key
+    if (
+        turn.inherited_context
+        and turn.effective_intent == "growth_meta_diagnosis"
+        and (not previous or not previous.store_key)
     ):
         return filters, None, "请补充要继续核查的门店名称或编号，我会按当前权限重新查账。"
 
-    # 日期统一换成驾驶舱半开区间：相对日期锚定账本截数日，显式年月以 cutoff 为上界。
-    anchor = date.fromisoformat(filters.as_of_date)
-    latest = filters.latest_sales_date
-    if latest is not None and date.fromisoformat(filters.period_start) <= latest < anchor:
-        anchor = latest
-    time_tokens = list(ADVISOR_DATE_RE.finditer(msg))
+    # 日期换成半开区间：相对日期锚定 clock_anchor，显式年月与起止区间以 cutoff 为上界。
+    anchor = clock_anchor
+    msg_for_dates = re.sub(
+        r"(?:比|和|跟|与|较|不如|不及|赶不上|比不上|差于|逊于|相对|对比)上(?:一)?个?月",
+        " ",
+        msg,
+    )
     unsupported = "请在顶部选择要查询的日期区间，再按选定范围查账。"
-    if len(time_tokens) > 1 or re.search(
+    _unsup_cal_re = re.compile(
         r"去年|前年|全年|季度|上半年|下半年|上旬|中旬|下旬|[上本这]周[一二三四五六日天]"
         r"|(?<![0-9])\d{4}年度?(?!\s*\d{1,2}月)"
         r"|(?<![0-9])(?:[一二三四五六七八九十]+月|近[一二三四五六七八九十]+天)"
-        r"|上(?:个)?月[0-9]|\d+[日号月]?[至到~-]\d+[日号月]|\d+月\d+(?![0-9日号])", msg
-    ):
-        return filters, None, unsupported
-    if time_tokens and not re.search(r"(比|和|跟|与|较)上个?月", msg):
-        token = time_tokens[0]
-        key = token.group()
-        is_explicit_cal = bool(token[2] or token[5])
-        start = anchor
+        r"|上(?:个)?月[0-9]|\d+[日号月]?[至到~-]\d+[日号月]|\d+月\d+(?![0-9日号])"
+    )
+    range_matches = list(_EXPLICIT_DATE_RANGE_RE.finditer(msg_for_dates))
+    if len(range_matches) == 1:
+        rm = range_matches[0]
+        msg_without_range = msg_for_dates[: rm.start()] + " " + msg_for_dates[rm.end() :]
+        if list(ADVISOR_DATE_RE.finditer(msg_without_range)) or _unsup_cal_re.search(
+            msg_without_range
+        ):
+            return filters, None, unsupported
         try:
-            if token[2] or token[5]:
-                start = date(
-                    int(token[1] or token[4] or anchor.year),
-                    int(token[2] or token[5]), int(token[3] or token[6] or 1)
-                )
-                end = start + timedelta(days=1)
-                if not (token[3] or token[6]):
-                    end = (start + timedelta(days=32)).replace(day=1)
-            elif key in {"上月", "上个月"}:
-                end = anchor.replace(day=1)
-                start = (end - timedelta(days=1)).replace(day=1)
-            elif key in {"本月", "这个月"}:
-                start = anchor.replace(day=1)
-                end = anchor + timedelta(days=1)
-            elif key in {"本周", "这周"}:
-                start = anchor - timedelta(days=anchor.weekday())
-                end = anchor + timedelta(days=1)
-            elif key in {"上周", "上星期"}:
-                end = anchor - timedelta(days=anchor.weekday())
-                start = end - timedelta(days=7)
-            elif token[7]:
-                end = anchor + timedelta(days=1)
-                start = end - timedelta(days=int(token[7]))
+            if rm.group("sm"):
+                sy = int(rm.group("sy") or anchor.year)
+                sm = int(rm.group("sm"))
+                sd = int(rm.group("sd"))
+                ey = int(rm.group("ey") or sy)
+                em = int(rm.group("em") or sm)
+                ed = int(rm.group("ed"))
+            elif rm.group("ism"):
+                sy = int(rm.group("isy"))
+                sm = int(rm.group("ism"))
+                sd = int(rm.group("isd"))
+                ey = int(rm.group("iey") or sy)
+                em = int(rm.group("iem"))
+                ed = int(rm.group("ied"))
             else:
-                start = anchor - timedelta(days={"昨天": 1, "昨日": 1, "前天": 2}.get(key, 0))
-                end = start + timedelta(days=1)
-        except (ValueError, OverflowError):
+                sy = anchor.year
+                sm = int(rm.group("ssm"))
+                sd = int(rm.group("ssd"))
+                ey = sy
+                em = int(rm.group("sem"))
+                ed = int(rm.group("sed"))
+            start = date(sy, sm, sd)
+            end_incl = date(ey, em, ed)
+        except (TypeError, ValueError, OverflowError):
             return filters, None, unsupported
-        ceiling = cutoff if is_explicit_cal else anchor
-        if start > ceiling:
-            return filters, None, f"查询日期晚于当前账本截数日 {ceiling}，请先核实数据覆盖范围。"
-        end = min(end, ceiling + timedelta(days=1))
-        if start >= end:
+        if start > end_incl:
+            return filters, None, "起止日期顺序有误，请确认开始日期不晚于结束日期。"
+        if start > cutoff:
+            return filters, None, f"查询日期晚于当前账本截数日 {cutoff}，请先核实数据覆盖范围。"
+        eff_end_incl = min(end_incl, cutoff)
+        filters = replace(
+            filters,
+            period_start=start.isoformat(),
+            period_end=(eff_end_incl + timedelta(days=1)).isoformat(),
+            as_of_date=eff_end_incl.isoformat(),
+            default_period_fallback_note=None,
+        )
+    else:
+        time_tokens = list(ADVISOR_DATE_RE.finditer(msg_for_dates))
+        if len(range_matches) > 1 or len(time_tokens) > 1 or _unsup_cal_re.search(msg):
             return filters, None, unsupported
-        filters = replace(filters, period_start=start.isoformat(), period_end=end.isoformat(),
-                          as_of_date=(end - timedelta(days=1)).isoformat())
-
-    is_company_reset = bool(_advisor_router.COMPANY_RESET_RE.search(msg))
-    if is_company_reset:
-        filters = replace(filters, category=None, sku=None, store_key=None)
-
-    if not is_company_reset and turn.effective_intent not in {"help", "growth_meta_diagnosis"}:
-        named, categories = match_advisor_products(session, viewer.tenant_id, msg)
-        if len(categories) > 1 or len(named) > 1:
-            return filters, None, "请指定一个商品或品类，我会分别核算。"
-        if named:
-            filters = replace(filters, category=None, sku=named[0])
-        elif categories:
-            filters = replace(filters, category=categories.pop(), sku=None)
-        matched_stores = match_advisor_stores(session, viewer.tenant_id, msg)
-        if len(matched_stores) > 1:
-            return filters, None, "请指定一个客户或门店，我会分别核算。"
-        if matched_stores:
-            filters = replace(filters, store_key=matched_stores[0][0])
-
-        # 业务员查询跨线/未授权门店：按 0029 有效归属直接拒答并提示，绝不返回假 ¥0.00 / 100% 铺货率
-        if viewer.role == "sales" and filters.store_key:
-            in_rep_scope = bool(
-                session.scalar(
-                    text(
-                        """
-                        SELECT 1
-                          FROM v_canonical_customers v
-                          JOIN std_assignments a
-                            ON a.tenant_id = v.tenant_id AND a.customer_id = v.customer_id
-                         WHERE v.tenant_id = :t
-                           AND v.canonical_key = :skey
-                           AND a.rep_user_id = :uid
-                           AND a.assignment_source IN ('erp_master', 'admin_grant')
-                           AND a.valid_from <= (
-                               CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Shanghai'
-                           )::date
-                           AND (
-                               a.valid_to IS NULL
-                               OR a.valid_to >= (
-                                   CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Shanghai'
-                               )::date
-                           )
-                         LIMIT 1
-                        """
-                    ),
-                    {"t": viewer.tenant_id, "skey": filters.store_key, "uid": viewer.user_id},
-                )
-            )
-            if not in_rep_scope:
+        if time_tokens:
+            token = time_tokens[0]
+            key = token.group()
+            is_prev_month_shift = bool(_advisor_router._PREV_MONTH_SHIFT_RE.fullmatch(key))
+            is_explicit_cal = bool(token[2] or token[5] or is_prev_month_shift)
+            start = anchor
+            try:
+                if token[2] or token[5]:
+                    start = date(
+                        int(token[1] or token[4] or anchor.year),
+                        int(token[2] or token[5]),
+                        int(token[3] or token[6] or 1),
+                    )
+                    end = start + timedelta(days=1)
+                    if not (token[3] or token[6]):
+                        end = (start + timedelta(days=32)).replace(day=1)
+                elif is_prev_month_shift:
+                    base_m_start = (
+                        previous.period_start
+                        if previous is not None
+                        else date.fromisoformat(filters.period_start)
+                    ).replace(day=1)
+                    end = base_m_start
+                    start = (end - timedelta(days=1)).replace(day=1)
+                elif key in {"上月", "上个月"}:
+                    end = anchor.replace(day=1)
+                    start = (end - timedelta(days=1)).replace(day=1)
+                elif key in {"本月", "当月", "这个月", "这月"}:
+                    start = anchor.replace(day=1)
+                    end = anchor + timedelta(days=1)
+                elif key in {"本周", "这周"}:
+                    start = anchor - timedelta(days=anchor.weekday())
+                    end = anchor + timedelta(days=1)
+                elif key in {"上周", "上星期"}:
+                    end = anchor - timedelta(days=anchor.weekday())
+                    start = end - timedelta(days=7)
+                elif token[7]:
+                    end = anchor + timedelta(days=1)
+                    start = end - timedelta(days=int(token[7]))
+                else:
+                    start = anchor - timedelta(days={"昨天": 1, "昨日": 1, "前天": 2}.get(key, 0))
+                    end = start + timedelta(days=1)
+            except (ValueError, OverflowError):
+                return filters, None, unsupported
+            ceiling = cutoff if is_explicit_cal else anchor
+            if start > ceiling:
                 return (
                     filters,
                     None,
-                    "该门店不在你当前账号的授权负责范围内，按行级权限无法查看其交易数据；"
-                    "如需核对请由管理账号查询，或查询你本人负责门店的数据。",
+                    f"查询日期晚于当前账本截数日 {ceiling}，请先核实数据覆盖范围。",
                 )
-
-        if (
-            not named
-            and not categories
-            and not matched_stores
-            and not is_company_reset
-            and not (
-                turn.inherited_context
-                and previous
-                and (previous.sku or previous.category or previous.store_key)
+            end = min(end, ceiling + timedelta(days=1))
+            if start >= end:
+                return filters, None, unsupported
+            filters = replace(
+                filters,
+                period_start=start.isoformat(),
+                period_end=end.isoformat(),
+                as_of_date=(end - timedelta(days=1)).isoformat(),
+                default_period_fallback_note=None,
             )
+
+    is_global_reset = bool(_advisor_router.GLOBAL_COMPANY_RESET_RE.search(msg))
+    is_store_reset = bool(_advisor_router.STORE_SCOPE_RESET_RE.search(msg))
+    is_product_reset = bool(_advisor_router.PRODUCT_SCOPE_RESET_RE.search(msg))
+    is_explicit_prod_switch = bool(
+        re.search(
+            r"(?:换个|换一款|换一个|另查|改查|换成|换查|改看|换看)(?:品|商品|单品|货品|产品|品项)?",
+            msg,
+        )
+    )
+    if is_global_reset:
+        filters = replace(
+            filters,
+            category=None,
+            sku=None,
+            store_key=None,
+            dim_key=None,
+            dim_node=None,
+            warehouse=None,
+        )
+    else:
+        if is_store_reset:
+            filters = replace(filters, store_key=None)
+        if is_product_reset or is_explicit_prod_switch:
+            filters = replace(filters, category=None, sku=None)
+
+    if turn.effective_intent not in {"help", "growth_meta_diagnosis"}:
+        msg_for_entities = _EXPLICIT_DATE_RANGE_RE.sub(" ", msg)
+        has_compare_cue = bool(_COMPARE_CUE_RE.search(msg_for_entities))
+        named, categories = match_advisor_products(session, viewer.tenant_id, msg_for_entities)
+        matched_stores = match_advisor_stores(session, viewer.tenant_id, msg_for_entities)
+        compare_targets: tuple[Literal["sku", "category", "store"], tuple[str, str]] | None = None
+        if has_compare_cue and len(named) == 2 and not categories and len(matched_stores) <= 1:
+            compare_targets = ("sku", (named[0], named[1]))
+        elif has_compare_cue and len(categories) == 2 and not named and len(matched_stores) <= 1:
+            cat_pair = sorted(categories)
+            compare_targets = ("category", (cat_pair[0], cat_pair[1]))
+        elif (
+            has_compare_cue
+            and len(matched_stores) == 2
+            and len(named) <= 1
+            and len(categories) <= 1
         ):
-            clean_msg = ADVISOR_DATE_RE.sub(" ", msg)
-            _lead_verb_re = re.compile(
-                r"^(?:帮我看看|帮我查一下|帮我查下|帮我看下|请帮我|请问|查一下|查下|"
-                r"看看|看下|查询|查看|统计一下|统计|算一下|算下|告诉我|帮我|"
-                r"有哪些|哪些|哪家|哪个|什么|近期|最近|目前|当前|新开|"
-                r"销量下滑的?|下滑的?|亏损的?|沉默的?|流失的?|活跃的?|高潜的?)+"
-            )
-            _bad_stem_chars = set("哪什多怎如吗呢呀啊么吧么的里有没为最")
+            compare_targets = ("store", (matched_stores[0][0], matched_stores[1][0]))
 
-            _generic_st_stems = {
-                "哪家", "哪些", "单个", "所有", "全部", "活跃", "沉默", "流失", "空白",
-                "重点", "核心", "同业态", "这家", "那家", "这个", "那个", "社区", "小型",
-                "大型", "连锁", "校园", "乡镇", "城区", "县城", "周边", "普通", "一般",
-            }
-            _st_suffix_re = re.compile(
-                r"(超市|便利店|商行|副食|小卖部|百货|烟酒|食杂|商场|卖场|批发部|大药房)$"
+        if compare_targets is None:
+            if len(categories) > 1 or len(named) > 1:
+                return filters, None, "请指定一个商品或品类，我会分别核算。"
+            if len(matched_stores) > 1:
+                return filters, None, "请指定一个客户或门店，我会分别核算。"
+        matched_cat: str | None = None
+        if compare_targets is not None and compare_targets[0] in {"sku", "category"}:
+            clear_prev_store = bool(
+                previous is not None
+                and previous.store_key
+                and not matched_stores
+                and not _KEEP_PREV_STORE_RE.search(msg)
             )
-
-            def _is_generic_store_phrase(cand_s: str) -> bool:
-                sm = _st_suffix_re.search(cand_s)
-                if not sm:
-                    return False
-                stem_s = cand_s[: -len(sm.group(1))]
-                return (
-                    len(stem_s) < 2
-                    or stem_s in _generic_st_stems
-                    or any(ch in _bad_stem_chars for ch in stem_s)
+            filters = replace(
+                filters,
+                category=None,
+                sku=None,
+                store_key=(None if clear_prev_store else filters.store_key),
+                compare_targets=compare_targets,
+            )
+        elif named:
+            # 防前缀误匹配（如仅建档「清润绿茶」时问「清润绿茶柠檬味」，严禁忽略未建档口味给绿茶数）
+            p_nm_row = session.execute(
+                text("SELECT name FROM std_products WHERE tenant_id = :t AND sku = :s LIMIT 1"),
+                {"t": viewer.tenant_id, "s": named[0]},
+            ).first()
+            matched_p_name = str(p_nm_row[0] or "").strip() if p_nm_row else ""
+            if len(matched_p_name) >= 2:
+                var_m = re.search(
+                    rf"{re.escape(matched_p_name)}"
+                    r"([\u4e00-\u9fa5A-Za-z0-9]{1,8}?"
+                    r"(?:口味|味|款|版|装|礼盒|系列|\d+(?:ml|ML|毫升|L|升|g|G|克|kg|KG|千克)))",
+                    msg,
                 )
+                if var_m:
+                    tail_v = var_m.group(1).strip()
+                    if tail_v and not tail_v.startswith(("的", "在", "卖", "销", "有", "是")):
+                        full_var = f"{matched_p_name}{tail_v}"
+                        return (
+                            filters,
+                            None,
+                            (
+                                f"未在当前账本中找到商品「{full_var}」"
+                                f"（当前仅建档「{matched_p_name}」），"
+                                "请先确认具体品项或 SKU 编码后重试。"
+                            ),
+                        )
+            # Z-P1-10：跨轮切商品且本轮未点名门店或“这家店”指代时，清空残留旧门店
+            clear_prev_store = bool(
+                previous is not None
+                and previous.store_key
+                and not matched_stores
+                and not _KEEP_PREV_STORE_RE.search(msg)
+            )
+            filters = replace(
+                filters,
+                category=None,
+                sku=named[0],
+                store_key=(None if clear_prev_store else filters.store_key),
+            )
+        elif categories:
+            matched_cat = next(iter(categories))
+            clear_prev_store = bool(
+                previous is not None
+                and previous.store_key
+                and not matched_stores
+                and not _KEEP_PREV_STORE_RE.search(msg)
+            )
+            filters = replace(
+                filters,
+                category=matched_cat,
+                sku=None,
+                store_key=(None if clear_prev_store else filters.store_key),
+            )
+        if compare_targets is not None and compare_targets[0] == "store":
+            clear_prev_prod = bool(
+                previous is not None
+                and (previous.sku or previous.category)
+                and not named
+                and not categories
+                and not _KEEP_PREV_PRODUCT_RE.search(msg)
+            )
+            filters = replace(
+                filters,
+                store_key=None,
+                sku=(None if clear_prev_prod else filters.sku),
+                category=(None if clear_prev_prod else filters.category),
+                compare_targets=compare_targets,
+            )
+        elif matched_stores:
+            # Z-P1-10：跨轮切门店且本轮未点名商品/品类或“同款/该商品”指代时，清空残留旧商品/品类
+            clear_prev_prod = bool(
+                previous is not None
+                and (previous.sku or previous.category)
+                and not named
+                and not categories
+                and not _KEEP_PREV_PRODUCT_RE.search(msg)
+            )
+            filters = replace(
+                filters,
+                store_key=matched_stores[0][0],
+                sku=(None if clear_prev_prod else filters.sku),
+                category=(None if clear_prev_prod else filters.category),
+            )
 
-            # 1) 门店未命中澄清：仅对显式「门店：X」或具体业态后缀实体名拦截，跳过“渠道/业态/泛词”
+        # 逐维检查未命中的显式门店与显式商品（严禁命中一维后静默丢弃另一维未知条件）
+        clean_msg = _advisor_router.COMPANY_RESET_RE.sub(
+            " ", ADVISOR_DATE_RE.sub(" ", msg_for_entities)
+        )
+        clean_msg = _advisor_router.STORE_SCOPE_RESET_RE.sub(" ", clean_msg)
+        clean_msg = _advisor_router.PRODUCT_SCOPE_RESET_RE.sub(" ", clean_msg)
+        _lead_verb_re = re.compile(
+            r"^(?:那换个(?:品|商品|单品|产品|货品|品项)[，,：:\s]*|"
+            r"换个(?:品|商品|单品|产品|货品|品项)[，,：:\s]*|"
+            r"换一款(?:品|商品|单品|产品)?[，,：:\s]*|"
+            r"那|另外|再看看|还有|顺便|改查|换成|换查|改看|换看|再查|查查|那查|帮我看看|帮我查一下|"
+            r"帮我查下|帮我看下|请帮我|请问|公司|全公司|咱们公司|我们公司|"
+            r"查一下|查下|看看|看下|查询|查看|统计一下|统计|算一下|算下|告诉我|帮我|"
+            r"还有多少|有多少|一共多少|总共多少|还差多少|还欠多少|"
+            r"有哪些|哪些|哪家|哪个|什么|近期|最近|目前|当前|现在|眼下|当下|迄今|账上|账面|新开|"
+            r"销量下滑的?|下滑的?|亏损的?|沉默的?|流失的?|活跃的?|高潜的?)+"
+        )
+        _metric_noun_pat = (
+            r"(?:净销售额?|毛销售额?|销售额?|毛销|净销|销量|销售量|销售|营收|业绩|"
+            r"毛利一|毛利二|毛利三|毛利额?|毛利率|利润额?|利润率?|"
+            r"退货额?|退货率?|退货量?|销退额?|销退率?|退货|销退|"
+            r"进货额?|进货量?|采购额?|库存额?|库存量?|库存|临期|过期|死货|"
+            r"应收账款|应收余额|应收款?|欠款额?|欠款|回款额?|回款率?|回款|收款|"
+            r"费用额?|费用率?|费销比|费用|返利额?|返利|"
+            r"客单价|单店产出|订单数|订单量|开单数|开单量|开单率|铺货率|动销率|周转天数)"
+        )
+        _metric_coord_re = re.compile(
+            rf"^(?:{_metric_noun_pat})(?:[\s、，,/和与及跟或]|以及|还有|对比|相比)*(?:{_metric_noun_pat})?(?:[和与及跟或]|以及|还有)?$"
+        )
+        _bad_stem_chars = set("哪什多怎如吗呢呀啊么吧的里有没为最")
+        _generic_st_stems = {
+            "哪家",
+            "哪些",
+            "单个",
+            "所有",
+            "全部",
+            "活跃",
+            "沉默",
+            "流失",
+            "空白",
+            "重点",
+            "核心",
+            "高潜",
+            "腰部",
+            "尾部",
+            "头部",
+            "标杆",
+            "样板",
+            "问题",
+            "亏损",
+            "异常",
+            "夫妻",
+            "夫妻老婆",
+            "终端",
+            "渠道",
+            "同城",
+            "新开",
+            "拜访",
+            "同业态",
+            "这家",
+            "那家",
+            "同一家",
+            "同一",
+            "还是这家",
+            "还是那家",
+            "这个",
+            "那个",
+            "社区",
+            "小型",
+            "大型",
+            "连锁",
+            "乡镇",
+            "城区",
+            "县城",
+            "周边",
+            "普通",
+            "一般",
+        }
+        _st_suffix_pat = (
+            r"(?:生鲜超市|生鲜店|零食店|折扣店|烟酒店|杂货店|食杂店|副食店|水果店|母婴店|"
+            r"专卖店|专营店|集合店|旗舰店|连锁店|校园店|社区店|体验店|形象店|直营店|加盟店|"
+            r"烘焙店|饮品店|奶茶店|餐饮店|药店|饭店|酒店|"
+            r"总店|分店|[一二三四五六七八九十\d]+店|中心店|广场店|车站店|"
+            r"购物中心|供销社|门市部|经营部|批发部|服务部|"
+            r"超市|便利店|商行|士多|驿站|小铺|商超|门市|副食|小卖部|百货|烟酒|食杂|商场|卖场|大药房)"
+        )
+        _st_suffix_re = re.compile(rf"({_st_suffix_pat})$")
+        _generic_prod_words = {
+            "排行",
+            "排名",
+            "结构",
+            "组合",
+            "清单",
+            "列表",
+            "明细",
+            "汇总",
+            "总计",
+            "毛利",
+            "毛利一",
+            "毛利率",
+            "销售",
+            "销售额",
+            "净销",
+            "净销售额",
+            "库存",
+            "临期",
+            "过期",
+            "动销",
+            "铺货",
+            "滞销",
+            "畅销",
+            "空白",
+            "哪些",
+            "哪个",
+            "什么",
+            "多少",
+            "全部",
+            "所有",
+            "这个",
+            "这款",
+            "那个",
+            "那款",
+            "主力",
+            "核心",
+            "重点",
+            "异常",
+            "亏损",
+            "负毛利",
+            "高毛利",
+            "低毛利",
+            "缺货",
+            "积压",
+            "分类",
+            "品类",
+            "大类",
+            "情况",
+            "数量",
+            "金额",
+            "货款",
+            "业绩",
+            "营收",
+            "订单",
+            "单子",
+            "东西",
+            "应收",
+            "欠款",
+            "回款",
+            "费用",
+            "返利",
+            "原因",
+            "建议",
+            "继续",
+            "具体",
+            "表现",
+        }
+        _generic_subjects = {
+            "全公司",
+            "公司",
+            "本月",
+            "当月",
+            "这月",
+            "上月",
+            "今年",
+            "今天",
+            "昨天",
+            "前天",
+            "本周",
+            "上周",
+            "这周",
+            "这个月",
+            "上个月",
+            "目前",
+            "当前",
+            "最近",
+            "近期",
+            "期间",
+            "当期",
+            "本期",
+            "我",
+            "我们",
+            "本人",
+            "片区",
+            "全盘",
+            "整体",
+            "所有",
+            "全部",
+            "这个商品",
+            "这款商品",
+            "这家店",
+            "那家店",
+            "同一家店",
+            "同一门店",
+            "同一客户",
+            "还是这家",
+            "还是这家店",
+            "原门店",
+            "该店",
+            "该商品",
+            "这家门店",
+            "那家门店",
+            "该门店",
+            "此店",
+            "此门店",
+            "此商品",
+            "它",
+            "其",
+            "门店",
+            "客户",
+            "商品",
+            "产品",
+            "渠道",
+            "终端",
+            "二批",
+            "团队",
+            "业务员",
+            "大家",
+            "总计",
+            "汇总",
+            "各门店",
+            "各商品",
+            "各品类",
+            "全品类",
+            "主力品",
+            "核心品",
+            "重点品",
+            "仓库",
+            "主仓",
+            "这段时间",
+            "这阵子",
+            "那段时间",
+            "最近这段时间",
+            "这段",
+            "平时",
+            "往常",
+            "日常",
+            "一共",
+            "总共",
+            "累计",
+            "生意",
+            "业绩",
+            "营收",
+            "订单",
+            "开单",
+        }
+
+        def _is_generic_store_phrase(cand_s: str) -> bool:
+            if cand_s in _GENERIC_STORE_TERMS or cand_s.endswith(
+                ("门店", "网店", "巡店", "进店", "入店", "开店", "关店", "驻店", "探店")
+            ):
+                return True
+            sm = _st_suffix_re.search(cand_s)
+            if not sm:
+                return False
+            stem_s = cand_s[: -len(sm.group(1))]
+            return (
+                len(stem_s) < 2
+                or stem_s in _generic_st_stems
+                or bool(_GENERIC_STORE_STEM_RE.fullmatch(stem_s))
+                or any(ch in _bad_stem_chars for ch in stem_s)
+            )
+
+        def _is_metric_or_generic_cand(cand_p: str) -> bool:
+            c = cand_p.strip()
+            if len(c) < 2 or c in _generic_prod_words or c in _generic_subjects:
+                return True
+            if re.search(
+                r"(?:业务员|销售员|销售代表|团队|排行|排名|名次|人效|人员|员工|"
+                r"刚才|上一条|上一轮|前面|上面|思路|接着|继续|顺着|展开|说说|讲讲|聊聊)",
+                c,
+            ):
+                return True
+            if c.startswith(("按", "按照", "依据")) or c.endswith(("按", "按照")):
+                return True
+            if _metric_coord_re.fullmatch(c) is not None:
+                return True
+            return c.endswith(("和", "与", "及", "跟")) and (
+                _metric_coord_re.fullmatch(c[:-1].strip()) is not None
+            )
+
+        # 1) 门店维未命中澄清（即使本句已命中有效商品，也必须拦截未知门店；
+        # 先剥离已知商品名与介词“在”）
+        if not matched_stores and not is_store_reset:
+            msg_for_store = clean_msg
+            if named or categories:
+                matched_p_rows = session.execute(
+                    text("SELECT sku, name, base_category FROM std_products WHERE tenant_id = :t"),
+                    {"t": viewer.tenant_id},
+                ).all()
+                for p_sku, p_name, p_cat in matched_p_rows:
+                    if p_sku in named:
+                        if p_name:
+                            msg_for_store = msg_for_store.replace(str(p_name), " ")
+                        if p_sku:
+                            msg_for_store = msg_for_store.replace(str(p_sku), " ")
+                    if p_cat and p_cat in categories:
+                        msg_for_store = msg_for_store.replace(str(p_cat), " ")
             st_cand: str | None = None
+            st_kind_zh = "门店"
             colon_st = re.search(
                 r"(?:门店|客户)\s*[:：]\s*([\u4e00-\u9fa5A-Za-z0-9·_-]{2,18})",
-                clean_msg,
+                msg_for_store,
             )
             if colon_st:
                 st_cand = colon_st.group(1)
             else:
+                demo_st = re.search(
+                    r"(?:^|[，,。？！、\s“\"「在于给到往向从把对和与及跟或]|"
+                    r"帮我看看|帮我查一下|帮我查下|帮我看下|看看|看下|看一下|查一下|查下|查查|查询|查看|查|看|问一下|问下|问问)"
+                    r"([\u4e00-\u9fa5A-Za-z0-9·_-]{2,14}?)"
+                    r"(?:这家|这个|这位|那家|那个|该)(?:客户|门店|店)",
+                    msg_for_store,
+                )
+                if demo_st:
+                    cand_demo = _lead_verb_re.sub("", demo_st.group(1)).strip()
+                    if (
+                        len(cand_demo) >= 2
+                        and not _is_generic_store_phrase(cand_demo)
+                        and not _is_metric_or_generic_cand(cand_demo)
+                        and cand_demo not in _generic_st_stems
+                        and not any(ch in _bad_stem_chars for ch in cand_demo)
+                    ):
+                        st_cand = cand_demo
+                        if demo_st.group(0).endswith("客户"):
+                            st_kind_zh = "客户"
+            if not st_cand:
                 st_m = re.search(
-                    r"(?:^|[，,。？！\s“\"「])([\u4e00-\u9fa5A-Za-z0-9·]{2,16}"
-                    r"(?:超市|便利店|商行|副食|小卖部|百货|烟酒|食杂|商场|卖场|批发部|大药房))"
+                    rf"(?:^|[，,。？！、\s“\"「在于给到往向从把对和与及跟或])"
+                    rf"([\u4e00-\u9fa5A-Za-z0-9·]{{2,16}}{_st_suffix_pat})"
                     r"(?!(?:渠道|业态|类型|客户群|系统))",
-                    clean_msg,
+                    msg_for_store,
                 )
                 if st_m:
-                    raw_st = _lead_verb_re.sub("", st_m.group(1)).strip()
+                    raw_st = st_m.group(1).strip()
+                    if any(
+                        prep in raw_st
+                        for prep in ("在", "于", "给", "往", "向", "从", "和", "与", "及", "跟")
+                    ):
+                        raw_st = re.split(r"[在于给往向从和与及跟]", raw_st)[-1].strip()
+                    raw_st = _lead_verb_re.sub("", raw_st).strip()
                     if not _is_generic_store_phrase(raw_st):
                         st_cand = raw_st
             if st_cand:
                 return (
                     filters,
                     None,
-                    f"未在当前账本中找到门店「{st_cand}」，请核对门店名称或编号后重试。",
+                    f"未在当前账本中找到{st_kind_zh}「{st_cand}」，请核对{st_kind_zh}名称或编号后重试。",
                 )
 
-            # 2) 商品未命中澄清：仅匹配显式 SKU、冒号前缀「商品：X」，或紧跟指标的紧凑商品名
+        # 2) 商品维未命中澄清（即使已命中有效门店、承接了旧范围或写了“全公司/所有门店”，
+        # 也必须拦截未知商品）
+        if not named and not categories and not is_product_reset:
+            msg_no_store = clean_msg
+            for _ck, st_nm in matched_stores:
+                if st_nm:
+                    msg_no_store = msg_no_store.replace(st_nm, " ")
+                    msg_no_store = msg_no_store.replace(st_nm.replace("·", ""), " ")
+            # 剥离指代门店前缀（如“那这家店的乌梅汤卖了多少钱？”“还是这家，椰蓉面包卖了几箱？”）
+            msg_no_store = re.sub(
+                r"(?:(?:还是这家|还是那家|同一家)(?:门店|店|客户)?|(?:同一|原|这家|那家|该|此|这个|那个)(?:门店|店|客户))(?:的)?[，,\s]*",
+                " ",
+                msg_no_store,
+            )
             prod_cand: str | None = None
-            sku_m = re.search(r"(?:SKU|sku)\s*[:：]?\s*([A-Za-z0-9][A-Za-z0-9_-]{1,31})", clean_msg)
+            sku_m = re.search(
+                r"(?:SKU|sku)\s*[:：]\s*([A-Za-z0-9][A-Za-z0-9_-]{1,31})"
+                r"|(?<![A-Za-z0-9])((?:SKU|sku)-[A-Za-z0-9_-]{1,31})(?![A-Za-z0-9])"
+                r"|(?:SKU|sku)\s+([A-Za-z0-9][A-Za-z0-9_-]{1,31})",
+                msg_no_store,
+            )
             if sku_m:
-                prod_cand = sku_m.group(1)
+                prod_cand = sku_m.group(1) or sku_m.group(2) or sku_m.group(3)
             else:
                 colon_prod = re.search(
                     r"(?:商品|单品|货品|产品|品项)\s*[:：]\s*([^\s，,。？！]{2,18})",
-                    clean_msg,
+                    msg_no_store,
                 )
                 if colon_prod:
                     prod_cand = colon_prod.group(1)
@@ -388,62 +915,295 @@ def _advisor_question_scope(
                         r"(?:商品|单品|货品|产品|品项)"
                         r"([\u4e00-\u9fa5A-Za-z0-9·-]{2,14})"
                         r"(?=(?:的?(?:毛利一?|毛利率|净销售额?|净销|销售额?|销量|退货额?|"
-                        r"销退率?|库存|进价|成本|单价|动销|铺货)))",
-                        clean_msg,
+                        r"销退率?|库存|进价|成本|单价|动销|铺货|应收账款|应收余额|应收|欠款)))",
+                        msg_no_store,
                     )
                     if prod_m:
                         cand_p = prod_m.group(1).strip()
-                        if not any(ch in _bad_stem_chars for ch in cand_p):
+                        if not any(
+                            ch in _bad_stem_chars for ch in cand_p
+                        ) and not _is_metric_or_generic_cand(cand_p):
                             prod_cand = cand_p
-            _generic_prod_words = {
-                "排行", "排名", "结构", "组合", "清单", "列表", "明细", "汇总", "总计",
-                "毛利", "销售", "净销", "库存", "临期", "过期", "动销", "铺货", "滞销",
-                "畅销", "空白", "哪些", "哪个", "什么", "多少", "全部", "所有", "这个",
-                "这款", "那个", "那款", "主力", "核心", "重点", "异常", "亏损", "负毛利",
-                "高毛利", "低毛利", "缺货", "积压", "分类", "品类", "大类", "情况",
-                "数量", "金额", "表现",
-            }
-            if prod_cand and len(prod_cand) >= 2 and prod_cand not in _generic_prod_words:
+                    if not prod_cand:
+                        rem = re.sub(r"^[\s，,。：:的在里中]+", "", msg_no_store).strip()
+                        if not re.match(
+                            r"^(?:卖了?(?:多少|几)|卖出去(?:多少|几)|卖出(?:多少|几)|卖过|有卖过|卖得|销售了?(?:多少|几)|销了?(?:多少|几))",
+                            rem,
+                        ):
+                            rem = re.sub(r"^(?:卖|销售)\s*", "", rem).strip()
+                        rem = _lead_verb_re.sub("", rem).strip()
+                        rem = re.sub(r"^[\s，,。：:的在里中]+", "", rem).strip()
+                        _qty_unit_pat = (
+                            r"(?:货|量|钱|元|块|箱|件|瓶|包|盒|袋|提|罐|桶|听|条|单|笔)?"
+                        )
+                        # 2a) 前置宾语：「<未知品> + 指标/卖了多少/卖了几箱/这款产品有多少应收」
+                        qual_m = re.match(
+                            r"^([\u4e00-\u9fa5A-Za-z0-9·-]{2,14}?)\s*"
+                            r"(?:(?:这款|这个|那款|该|此)?(?:产品|商品|单品|品项|货品)?\s*"
+                            r"(?:还有|一共|总共|目前|账上)?(?:有多少|还有多少|差多少|欠多少)?\s*"
+                            r"(?:的)?(?:净?销售额?|净销|毛利一?|毛利率|退货额?|销退率?|进货额?|销量|销售量|动销|库存|应收账款|应收余额|应收款?|欠款额?|欠款|回款)"
+                            r"|(?:一共|总共|合计|累计|最近)?(?:卖了?(?:多少|几)"
+                            + _qty_unit_pat
+                            + r"|卖出去(?:多少|几)"
+                            + _qty_unit_pat
+                            + r"|卖出(?:多少|几)"
+                            + _qty_unit_pat
+                            + r"|销了?(?:多少|几)"
+                            + _qty_unit_pat
+                            + r"|销售了?(?:多少|几)"
+                            + _qty_unit_pat
+                            + r"|卖得?(?:怎么样|如何|好不好|好吗)|"
+                            r"出了?(?:多少|几)"
+                            + _qty_unit_pat
+                            + r"|出货(?:多少|几)"
+                            + _qty_unit_pat
+                            + r"|走了?(?:多少|几)"
+                            + _qty_unit_pat
+                            + r"|赚了?多少|退了?(?:多少|几)"
+                            + _qty_unit_pat
+                            + r"|进了?(?:多少|几)"
+                            + _qty_unit_pat
+                            + r"))",
+                            rem,
+                        )
+                        if qual_m:
+                            cand_q = _lead_verb_re.sub("", qual_m.group(1)).strip()
+                            asked_rep_q = _extract_asked_rep_name(
+                                session, viewer.tenant_id, body.message
+                            )
+                            if (
+                                not _is_metric_or_generic_cand(cand_q)
+                                and not (
+                                    asked_rep_q and (asked_rep_q in cand_q or cand_q in asked_rep_q)
+                                )
+                                and not cand_q.endswith(
+                                    (
+                                        "日",
+                                        "月",
+                                        "年",
+                                        "天",
+                                        "周",
+                                        "时间",
+                                        "渠道",
+                                        "业态",
+                                        "门店",
+                                        "客户",
+                                        "商品",
+                                        "产品",
+                                        "团队",
+                                        "公司",
+                                        "片区",
+                                        "区域",
+                                        "情况",
+                                        "数据",
+                                    )
+                                )
+                                and not _is_generic_store_phrase(cand_q)
+                                and not any(ch in _bad_stem_chars for ch in cand_q)
+                            ):
+                                prod_cand = cand_q
+                        # 2b) 动宾后置：「卖出去多少乌梅汤？」「卖了几瓶青柠汽水？」
+                        if not prod_cand:
+                            post_vo = re.search(
+                                r"(?:有(?:没有)?|曾)?(?:卖出去|卖出|卖了|卖过|销售过|销售了|销了|走了|出了|出过|进过|进了|退过|退了)"
+                                r"(?:多少|几)?"
+                                r"(?:箱|件|瓶|包|盒|袋|提|罐|桶|听|条)?\s*"
+                                r"([\u4e00-\u9fa5A-Za-z0-9·-]{2,14}?)"
+                                r"(?:吗|呢|呀|啊|吧|么|没有)?[？?。！!\s]*$",
+                                rem,
+                            ) or re.search(
+                                r"(?:还有|有|欠|差)?(?:多少|几笔?)\s*"
+                                r"([\u4e00-\u9fa5A-Za-z0-9·-]{2,14}?)"
+                                r"的(?:应收账款|应收余额|应收款?|欠款额?|欠款|货款|未收|回款)",
+                                msg_no_store,
+                            )
+                            if post_vo:
+                                cand_vo = _lead_verb_re.sub("", post_vo.group(1)).strip()
+                                if (
+                                    not _is_metric_or_generic_cand(cand_vo)
+                                    and not cand_vo.startswith(("多少", "几"))
+                                    and not cand_vo.endswith(
+                                        (
+                                            "钱",
+                                            "元",
+                                            "块",
+                                            "万",
+                                            "单",
+                                            "箱",
+                                            "件",
+                                            "瓶",
+                                            "包",
+                                            "盒",
+                                            "袋",
+                                            "提",
+                                            "罐",
+                                            "桶",
+                                            "听",
+                                            "条",
+                                            "次",
+                                            "家",
+                                        )
+                                    )
+                                    and not any(ch in _bad_stem_chars for ch in cand_vo)
+                                ):
+                                    prod_cand = cand_vo
+                        # 2c) 显式换品短问：「那换个品，青梅汁呢」「换查青梅汁」
+                        if not prod_cand and is_explicit_prod_switch:
+                            sw_p = re.search(
+                                r"(?:换个|换一款|换一个|另查|改查|换成|换查|改看|换看)"
+                                r"(?:品|商品|单品|货品|产品|品项)?[，,：:\s]*"
+                                r"([\u4e00-\u9fa5A-Za-z0-9·-]{2,14}?)"
+                                r"(?:呢|吗|呀|啊|怎么样|如何)?[？?。！!\s]*$",
+                                msg_no_store,
+                            )
+                            if sw_p:
+                                cand_sw = _lead_verb_re.sub("", sw_p.group(1)).strip()
+                                if not _is_metric_or_generic_cand(cand_sw) and not any(
+                                    ch in _bad_stem_chars for ch in cand_sw
+                                ):
+                                    prod_cand = cand_sw
+            if prod_cand and not _is_metric_or_generic_cand(prod_cand):
+                # 无门店上下文时同样返回未知商品提示，严禁吞掉未知条件退回全盘汇总
                 return (
                     filters,
                     None,
                     f"未在当前账本中找到商品「{prod_cand}」，请核对商品名称或 SKU 编码后重试。",
                 )
 
-            # 3) 属格主语「X的净销/毛利…」：先剥除前置问句动词再检验，跳过时间/通用主体/泛称后缀
+        # 3) 属格主语与短切换追问（「X的净销/应收…」「那黑糖麻花呢？」「改查乌梅汤呢？」）：
+        #    显式出现的新未知对象必须澄清，严禁沿用上一轮旧商品或旧门店键
+        if not named and not categories and not matched_stores and not is_product_reset:
+            subj_cand: str | None = None
             poss_m = re.search(
                 r"(?:^|[，,。？！\s“\"「])([\u4e00-\u9fa5A-Za-z0-9·]{2,16})"
-                r"的(?:净?销售额?|净销|毛利一?|毛利率|退货额?|销退率?|进货额?|销量|动销|库存)",
+                r"的(?:净?销售额?|净销|毛利一?|毛利率|退货额?|销退率?|进货额?|销量|动销|库存|应收账款|应收余额|应收|欠款|回款)",
                 clean_msg,
             )
-            _generic_subjects = {
-                "全公司", "公司", "本月", "上月", "今年", "今天", "昨天", "前天", "本周", "上周",
-                "这周", "这个月", "上个月", "目前", "当前", "最近", "近期", "期间", "当期", "本期",
-                "我", "我们", "本人", "片区", "全盘", "整体", "所有", "全部", "这个商品",
-                "这款商品", "这家店", "那家店", "该店", "该商品", "门店", "客户", "商品", "产品",
-                "渠道", "终端", "二批", "团队", "业务员", "大家", "总计", "汇总", "各门店",
-                "各商品", "各品类", "全品类", "主力品", "核心品", "重点品", "仓库", "主仓",
-            }
             if poss_m:
-                subj = _lead_verb_re.sub("", poss_m.group(1)).strip()
+                subj_cand = _lead_verb_re.sub("", poss_m.group(1)).strip()
+            else:
+                sw_m = re.match(
+                    r"^\s*(?:改查|换成|换查|改看|换看|查查|再查|那查|那)\s*"
+                    r"([\u4e00-\u9fa5A-Za-z0-9·-]{2,14}?)\s*"
+                    r"(?:呢|吗|呀|啊|怎么样|如何)?[？?。！!\s]*$",
+                    clean_msg,
+                )
+                if sw_m:
+                    raw_sw = _lead_verb_re.sub("", sw_m.group(1)).strip()
+                    if raw_sw not in _advisor_router._SHORT_FOLLOWUP_CUES:
+                        subj_cand = raw_sw
+            if subj_cand:
                 asked_rep = _extract_asked_rep_name(session, viewer.tenant_id, body.message)
                 if (
-                    len(subj) >= 2
-                    and subj not in _generic_subjects
-                    and not (asked_rep and (asked_rep in subj or subj in asked_rep))
-                    and not subj.endswith(
-                        (
-                            "日", "月", "年", "天", "周", "渠道", "业态", "门店", "客户",
-                            "商品", "产品", "团队", "公司", "片区", "区域", "情况", "数据",
+                    not _is_metric_or_generic_cand(subj_cand)
+                    and not (asked_rep and (asked_rep in subj_cand or subj_cand in asked_rep))
+                    and not any(
+                        kw in subj_cand
+                        for kw in (
+                            "继续",
+                            "刚才",
+                            "上面",
+                            "原因",
+                            "建议",
+                            "为什么",
+                            "为啥",
+                            "怎么",
+                            "风险",
+                            "预警",
+                            "待办",
+                            "走势",
+                            "趋势",
+                            "排行",
+                            "排名",
+                            "体检",
                         )
                     )
-                    and not _is_generic_store_phrase(subj)
-                    and not any(ch in _bad_stem_chars for ch in subj)
+                    and not subj_cand.endswith(
+                        (
+                            "日",
+                            "月",
+                            "年",
+                            "天",
+                            "周",
+                            "渠道",
+                            "业态",
+                            "门店",
+                            "客户",
+                            "商品",
+                            "产品",
+                            "团队",
+                            "公司",
+                            "片区",
+                            "区域",
+                            "情况",
+                            "数据",
+                        )
+                    )
+                    and not _is_generic_store_phrase(subj_cand)
+                    and not any(ch in _bad_stem_chars for ch in subj_cand)
                 ):
                     return (
                         filters,
                         None,
-                        f"未在当前账本中找到「{subj}」对应的门店或商品，请核对名称或编号后重试。",
+                        f"未在当前账本中找到「{subj_cand}」对应的门店或商品，请核对名称或编号后重试。",
+                    )
+
+        # 4) 传入或继承的 store_key（含双店对比）一律按本轮身份与 RLS 重新核验可见性与归属
+        store_keys_to_check: list[str] = []
+        if filters.store_key:
+            store_keys_to_check.append(filters.store_key)
+        if filters.compare_targets and filters.compare_targets[0] == "store":
+            store_keys_to_check.extend(filters.compare_targets[1])
+        for sk_chk in store_keys_to_check:
+            visible_store = bool(
+                session.scalar(
+                    text(
+                        "SELECT 1 FROM v_canonical_customers"
+                        " WHERE tenant_id = :t AND canonical_key = :skey LIMIT 1"
+                    ),
+                    {"t": viewer.tenant_id, "skey": sk_chk},
+                )
+            )
+            if not visible_store:
+                return (
+                    filters,
+                    None,
+                    "当前权限下没有可见门店与传入范围匹配，请重新指定要查询的门店。",
+                )
+            if viewer.role == "sales":
+                in_rep_scope = bool(
+                    session.scalar(
+                        text(
+                            """
+                            SELECT 1
+                              FROM v_canonical_customers v
+                              JOIN std_assignments a
+                                ON a.tenant_id = v.tenant_id AND a.customer_id = v.customer_id
+                             WHERE v.tenant_id = :t
+                               AND v.canonical_key = :skey
+                               AND a.rep_user_id = :uid
+                               AND a.assignment_source IN ('erp_master', 'admin_grant')
+                               AND a.valid_from <= (
+                                   CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Shanghai'
+                               )::date
+                               AND (
+                                   a.valid_to IS NULL
+                                   OR a.valid_to >= (
+                                       CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Shanghai'
+                                   )::date
+                               )
+                             LIMIT 1
+                            """
+                        ),
+                        {"t": viewer.tenant_id, "skey": sk_chk, "uid": viewer.user_id},
+                    )
+                )
+                if not in_rep_scope:
+                    return (
+                        filters,
+                        None,
+                        "该门店不在你当前账号的授权负责范围内，按行级权限无法查看其交易数据；"
+                        "如需核对请由管理账号查询，或查询你本人负责门店的数据。",
                     )
 
         if filters.store_key and turn.effective_intent in {"expenses", "alerts"}:
@@ -462,6 +1222,7 @@ def build_cockpit_router(
 ) -> APIRouter:
     """构建驾驶舱静态入口与只读/受控交互 JSON API 路由器。"""
     router = APIRouter()
+    _lock_daily_cap = _cloud_advisor.lock_and_verify_daily_credit_headroom
 
     _BASIC_CHALLENGE = {"WWW-Authenticate": 'Basic realm="ShangmaoBot"'}
 
@@ -618,9 +1379,7 @@ def build_cockpit_router(
             raise HTTPException(422, "as_of_date 必须落在 [period_start, period_end) 期间内")
         return filters
 
-    def _apply_demo_role_focus(
-        viewer: ViewerContext, demo_role_focus: str | None
-    ) -> ViewerContext:
+    def _apply_demo_role_focus(viewer: ViewerContext, demo_role_focus: str | None) -> ViewerContext:
         if viewer.is_demo and demo_role_focus:
             return replace(viewer, role=demo_role_focus)
         return viewer
@@ -631,8 +1390,9 @@ def build_cockpit_router(
         credentials: LocalCredentials,
         f: FilterDep,
         demo: int = 0,
-        demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"]
-        | None = Query(default=None),
+        demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"] | None = Query(
+            default=None
+        ),
     ) -> TabEnvelope:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         viewer = _apply_demo_role_focus(viewer, demo_role_focus)
@@ -648,8 +1408,9 @@ def build_cockpit_router(
         credentials: LocalCredentials,
         f: FilterDep,
         demo: int = 0,
-        demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"]
-        | None = Query(default=None),
+        demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"] | None = Query(
+            default=None
+        ),
     ) -> TabEnvelope:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         viewer = _apply_demo_role_focus(viewer, demo_role_focus)
@@ -665,8 +1426,9 @@ def build_cockpit_router(
         credentials: LocalCredentials,
         f: FilterDep,
         demo: int = 0,
-        demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"]
-        | None = Query(default=None),
+        demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"] | None = Query(
+            default=None
+        ),
     ) -> TabEnvelope:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         viewer = _apply_demo_role_focus(viewer, demo_role_focus)
@@ -682,8 +1444,9 @@ def build_cockpit_router(
         credentials: LocalCredentials,
         f: FilterDep,
         demo: int = 0,
-        demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"]
-        | None = Query(default=None),
+        demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"] | None = Query(
+            default=None
+        ),
     ) -> TabEnvelope:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         viewer = _apply_demo_role_focus(viewer, demo_role_focus)
@@ -699,8 +1462,9 @@ def build_cockpit_router(
         credentials: LocalCredentials,
         f: FilterDep,
         demo: int = 0,
-        demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"]
-        | None = Query(default=None),
+        demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"] | None = Query(
+            default=None
+        ),
     ) -> TabEnvelope:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         viewer = _apply_demo_role_focus(viewer, demo_role_focus)
@@ -716,8 +1480,9 @@ def build_cockpit_router(
         credentials: LocalCredentials,
         f: FilterDep,
         demo: int = 0,
-        demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"]
-        | None = Query(default=None),
+        demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"] | None = Query(
+            default=None
+        ),
     ) -> TabEnvelope:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         viewer = _apply_demo_role_focus(viewer, demo_role_focus)
@@ -738,8 +1503,9 @@ def build_cockpit_router(
         credentials: LocalCredentials,
         f: FilterDep,
         demo: int = 0,
-        demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"]
-        | None = Query(default=None),
+        demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"] | None = Query(
+            default=None
+        ),
     ) -> TabEnvelope:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         viewer = _apply_demo_role_focus(viewer, demo_role_focus)
@@ -755,8 +1521,9 @@ def build_cockpit_router(
         credentials: LocalCredentials,
         f: FilterDep,
         demo: int = 0,
-        demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"]
-        | None = Query(default=None),
+        demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"] | None = Query(
+            default=None
+        ),
     ) -> TabEnvelope:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         viewer = _apply_demo_role_focus(viewer, demo_role_focus)
@@ -764,13 +1531,9 @@ def build_cockpit_router(
         with http_readonly_rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
         ) as session:
-            envelope = query_procurement(
-                session, viewer, _resolve_from_query(session, viewer, f)
-            )
+            envelope = query_procurement(session, viewer, _resolve_from_query(session, viewer, f))
             if viewer.role not in SCM_COST_ROLES:
-                hits = contains_sensitive_keys(
-                    envelope.model_dump(), viewer.role
-                )
+                hits = contains_sensitive_keys(envelope.model_dump(), viewer.role)
                 if hits:
                     raise HTTPException(
                         500,
@@ -784,8 +1547,9 @@ def build_cockpit_router(
         credentials: LocalCredentials,
         f: FilterDep,
         demo: int = 0,
-        demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"]
-        | None = Query(default=None),
+        demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"] | None = Query(
+            default=None
+        ),
     ) -> TabEnvelope:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         viewer = _apply_demo_role_focus(viewer, demo_role_focus)
@@ -801,8 +1565,9 @@ def build_cockpit_router(
         credentials: LocalCredentials,
         f: FilterDep,
         demo: int = 0,
-        demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"]
-        | None = Query(default=None),
+        demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"] | None = Query(
+            default=None
+        ),
     ) -> TabEnvelope:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         viewer = _apply_demo_role_focus(viewer, demo_role_focus)
@@ -871,9 +1636,7 @@ def build_cockpit_router(
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from None
             with contextlib.suppress(Exception), session.begin_nested():
-                _cloud_advisor.invalidate_cloud_advisor_cache(
-                    session, tenant_id=viewer.tenant_id
-                )
+                _cloud_advisor.invalidate_cloud_advisor_cache(session, tenant_id=viewer.tenant_id)
             return res
 
     @router.get("/api/workbench/detail-link", response_model=DetailLinkResponse)
@@ -1014,6 +1777,7 @@ def build_cockpit_router(
         current_end: date | None = None,
         baseline_start: date | None = None,
         baseline_end: date | None = None,
+        store_key: str | None = Query(default=None, max_length=256),
         demo: int = 0,
         demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"] | None = Query(
             default=None
@@ -1030,18 +1794,106 @@ def build_cockpit_router(
             raise HTTPException(422, "current_start 必须早于 current_end")
         if baseline_start and baseline_end and baseline_start >= baseline_end:
             raise HTTPException(422, "baseline_start 必须早于 baseline_end")
+        if (
+            baseline_start
+            and baseline_end
+            and current_start
+            and current_end
+            and baseline_end > current_start
+        ):
+            raise HTTPException(422, "baseline 期间必须早于且不与 current 期间重叠")
         with http_readonly_rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
         ) as session:
-            return query_attribution(
-                session,
-                viewer,
-                _resolve_from_query(session, viewer, f),
-                current_start=current_start.isoformat() if current_start else None,
-                current_end=current_end.isoformat() if current_end else None,
-                baseline_start=baseline_start.isoformat() if baseline_start else None,
-                baseline_end=baseline_end.isoformat() if baseline_end else None,
+            resolved_filters = _resolve_from_query(session, viewer, f)
+            eff_cs_dt = (
+                current_start
+                if current_start is not None
+                else date.fromisoformat(resolved_filters.period_start)
             )
+            eff_ce_dt = (
+                current_end
+                if current_end is not None
+                else date.fromisoformat(resolved_filters.period_end)
+            )
+            if resolved_filters.as_of_date:
+                ceil_end_dt = date.fromisoformat(resolved_filters.as_of_date) + timedelta(days=1)
+                if current_end is not None and current_end > ceil_end_dt:
+                    raise HTTPException(
+                        422,
+                        f"current_end 不能超过当前账本截数日上界 {ceil_end_dt.isoformat()}",
+                    )
+                if baseline_end is not None and baseline_end > ceil_end_dt:
+                    raise HTTPException(
+                        422,
+                        f"baseline_end 不能超过当前账本截数日上界 {ceil_end_dt.isoformat()}",
+                    )
+                eff_ce_dt = min(eff_ce_dt, ceil_end_dt)
+            if eff_cs_dt >= eff_ce_dt:
+                raise HTTPException(422, "current 有效统计区间为空或超过当前截数日")
+            if baseline_start is not None and baseline_end is not None:
+                if baseline_start >= baseline_end:
+                    raise HTTPException(422, "baseline_start 必须早于 baseline_end")
+                if baseline_end > eff_cs_dt:
+                    raise HTTPException(422, "baseline 期间必须早于且不与 current 期间重叠")
+            if store_key is not None:
+                clean_skey = store_key.strip()
+                if not clean_skey:
+                    raise HTTPException(422, "store_key 不能为空")
+                visible_store = bool(
+                    session.scalar(
+                        text(
+                            "SELECT 1 FROM v_canonical_customers"
+                            " WHERE tenant_id = :t AND canonical_key = :skey LIMIT 1"
+                        ),
+                        {"t": viewer.tenant_id, "skey": clean_skey},
+                    )
+                )
+                if not visible_store:
+                    raise HTTPException(404, "当前权限下没有可见门店与传入范围匹配")
+                if viewer.role == "sales":
+                    in_rep_scope = bool(
+                        session.scalar(
+                            text(
+                                """
+                                SELECT 1
+                                  FROM v_canonical_customers v
+                                  JOIN std_assignments a
+                                    ON a.tenant_id = v.tenant_id AND a.customer_id = v.customer_id
+                                 WHERE v.tenant_id = :t
+                                   AND v.canonical_key = :skey
+                                   AND a.rep_user_id = :uid
+                                   AND a.assignment_source IN ('erp_master', 'admin_grant')
+                                   AND a.valid_from <= (
+                                       CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Shanghai'
+                                   )::date
+                                   AND (
+                                       a.valid_to IS NULL
+                                       OR a.valid_to >= (
+                                           CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Shanghai'
+                                       )::date
+                                   )
+                                 LIMIT 1
+                                """
+                            ),
+                            {"t": viewer.tenant_id, "skey": clean_skey, "uid": viewer.user_id},
+                        )
+                    )
+                    if not in_rep_scope:
+                        raise HTTPException(403, "该门店不在当前账号授权负责范围内")
+                resolved_filters = replace(resolved_filters, store_key=clean_skey)
+            try:
+                return query_attribution(
+                    session,
+                    viewer,
+                    resolved_filters,
+                    current_start=current_start.isoformat() if current_start else None,
+                    current_end=current_end.isoformat() if current_end else None,
+                    baseline_start=baseline_start.isoformat() if baseline_start else None,
+                    baseline_end=baseline_end.isoformat() if baseline_end else None,
+                )
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
 
     @router.post("/api/workbench/advisor/chat", response_model=AdvisorChatResponse)
     def api_advisor_chat(
@@ -1074,24 +1926,89 @@ def build_cockpit_router(
             eff_viewer = replace(viewer, role=eff_lens) if lens_switched else viewer
             rls_role = viewer.role
 
-        # 演示身份、只读 API Token 或向下切换至受限视角时强禁外部模型润色
-        eff_allow_polish = (
-            body.allow_llm_polish
-            and not eff_viewer.is_demo
-            and not eff_viewer.read_only_token
-            and eff_viewer.auth_method != "api_token"
-            and not (lens_switched and eff_viewer.role in {"sales", "ops", "scm"})
-        )
         client_ip = request.client.host if request.client else "unknown"
         t0 = time.monotonic()
-        pre_turn_age_sec: float | None = None
-        if body.prev_turn_ts is not None:
-            pre_turn_age_sec = time.time() - float(body.prev_turn_ts)
+        # B2.1：纯假设/虚构或明示「不查询真实账本」题在进库前直接确定性处理，
+        # 零数据库账本读取、零日期/实体误拦截、零外部模型扣费。
+        if _advisor_router.is_fictional_no_ledger_request(body.message):
+            response.headers["Cache-Control"] = "no-store"
+            return build_fictional_no_ledger_response(body.message, eff_viewer.role)
+        req_now_ts = time.time()
+        pre_turn_age_sec = _advisor_router.compute_turn_age_seconds(
+            body.prev_turn_ts, now_ts=req_now_ts
+        )
         pre_turn = _advisor_router.preprocess_advisor_turn(
             body.message,
             prev_intent=body.prev_intent,
             prev_turn_age_seconds=pre_turn_age_sec,
             explicit_intent=body.intent,
+        )
+        channel = body.advisor_channel
+        utt_directives = _advisor_router.evaluate_utterance_channel_directives(body.message)
+        has_fresh_prev_scope = bool(
+            body.prev_scope is not None
+            and pre_turn_age_sec is not None
+            and 0.0 <= float(pre_turn_age_sec) <= 600.0
+        )
+        explicit_restriction_reset = _advisor_router.is_explicit_restriction_reset_utterance(
+            body.message
+        )
+        prev_has_restriction = bool(
+            body.prev_scope is not None
+            and (
+                body.prev_scope.forbid_remote
+                or body.prev_scope.forbid_paid
+                or body.prev_scope.forbid_polish
+            )
+        )
+        inherit_prev_restrictions = bool(
+            has_fresh_prev_scope
+            and not explicit_restriction_reset
+            and (
+                prev_has_restriction
+                or pre_turn.inherited_context
+                or _advisor_router.is_continuation_utterance(body.message)
+                or body.forbid_remote
+                or body.forbid_paid
+                or body.forbid_polish
+            )
+        )
+        inh_scope = body.prev_scope if inherit_prev_restrictions else None
+        sticky_forbid_remote = bool(
+            body.forbid_remote
+            or utt_directives.forbid_remote
+            or (inh_scope is not None and inh_scope.forbid_remote)
+        )
+        sticky_forbid_paid = bool(
+            sticky_forbid_remote
+            or body.forbid_paid
+            or utt_directives.forbid_paid
+            or (inh_scope is not None and inh_scope.forbid_paid)
+        )
+        sticky_forbid_polish = bool(
+            sticky_forbid_remote
+            or sticky_forbid_paid
+            or body.forbid_polish
+            or utt_directives.forbid_polish
+            or utt_directives.forbid_analysis
+            or (inh_scope is not None and inh_scope.forbid_polish)
+        )
+        turn_forbid_remote = bool(channel == "local" or sticky_forbid_remote)
+        turn_forbid_paid = bool(turn_forbid_remote or sticky_forbid_paid)
+        turn_forbid_polish = bool(
+            turn_forbid_remote or turn_forbid_paid or channel == "local" or sticky_forbid_polish
+        )
+        # 通道授权隔离：仅 auto 且非切视角/演示/只读/业务员/禁外发允许系统 Gateway 润色；
+        # 显式 local/byok/cloud_standard/cloud_expert 或切视角预演绝不暗换系统 Gateway。
+        eff_allow_polish = (
+            body.allow_llm_polish
+            and channel == "auto"
+            and not turn_forbid_polish
+            and not eff_viewer.is_demo
+            and not eff_viewer.read_only_token
+            and eff_viewer.auth_method != "api_token"
+            and eff_viewer.role != "sales"
+            and not lens_switched
         )
         eff_explicit_intent = (
             "help"
@@ -1100,9 +2017,7 @@ def build_cockpit_router(
                 body.intent
                 if body.intent
                 else (
-                    pre_turn.effective_intent
-                    if pre_turn.effective_intent != "overview"
-                    else None
+                    pre_turn.effective_intent if pre_turn.effective_intent != "overview" else None
                 )
             )
         )
@@ -1123,9 +2038,12 @@ def build_cockpit_router(
                     if clarification:
                         response.headers["Cache-Control"] = "no-store"
                         return AdvisorChatResponse(
-                            intent=pre_turn.effective_intent, intent_label="请确认查询条件",
-                            role=eff_viewer.role, role_label=_ROLE_LABELS.get(eff_viewer.role, ""),
-                            reply=clarification, engine_mode="deterministic",
+                            intent=pre_turn.effective_intent,
+                            intent_label="请确认查询条件",
+                            role=eff_viewer.role,
+                            role_label=_ROLE_LABELS.get(eff_viewer.role, ""),
+                            reply=clarification,
+                            engine_mode="deterministic",
                             route_decision="local_free",
                         )
                     draft, polish_ctx = build_advisor_draft(
@@ -1141,25 +2059,49 @@ def build_cockpit_router(
                         lens_switched=lens_switched,
                         authenticated_role=viewer.role,
                         credit_limit_cents=body.credit_limit_cents,
+                        advisor_channel=channel,
                     )
+                    if draft.query_scope is not None and (
+                        sticky_forbid_remote or sticky_forbid_paid or sticky_forbid_polish
+                    ):
+                        draft = draft.model_copy(
+                            update={
+                                "query_scope": draft.query_scope.model_copy(
+                                    update={
+                                        "forbid_remote": sticky_forbid_remote,
+                                        "forbid_paid": sticky_forbid_paid,
+                                        "forbid_polish": sticky_forbid_polish,
+                                    }
+                                )
+                            }
+                        )
                     if pre_turn.is_chitchat_or_empty:
                         draft = draft.model_copy(update={"route_decision": "local_free"})
                 # 二段式零占连接：关闭只读事务后按通道分发至智能路由 / 云端专家 / BYOK / 本地润色
-                channel = body.advisor_channel
                 has_signal = bool(_cloud_advisor.cloud_signal_metrics(draft))
                 if not has_signal:
                     notice = (
                         " · 没有可供外部分析的同口径指标，保留本机结果，未发起外部请求。"
-                        if channel in {"cloud_standard", "cloud_expert", "byok"} else ""
+                        if (
+                            channel in {"cloud_standard", "cloud_expert", "byok"}
+                            and not turn_forbid_remote
+                            and not turn_forbid_paid
+                        )
+                        else ""
                     )
-                    draft = draft.model_copy(update={
-                        "route_decision": "local_free", "disclosure": draft.disclosure + notice
-                    })
+                    draft = draft.model_copy(
+                        update={
+                            "route_decision": "local_free",
+                            "disclosure": draft.disclosure + notice,
+                        }
+                    )
                 handled_external = False
                 if (
-                    (
+                    not turn_forbid_remote
+                    and not turn_forbid_paid
+                    and (
                         channel in {"auto", "cloud_standard", "cloud_expert", "byok"}
-                        or body.trigger_source == "user_confirmed"
+                        or (body.trigger_source == "user_confirmed" and channel != "local")
                     )
                     and not eff_viewer.is_demo
                     and not eff_viewer.read_only_token
@@ -1174,8 +2116,18 @@ def build_cockpit_router(
                         adv_cfg = _cloud_advisor.load_cloud_advisor_config(
                             cfg_sess, eff_viewer.tenant_id
                         )
+                        cached_wallet_init = _cloud_advisor.get_cached_wallet_metadata(
+                            eff_viewer.tenant_id
+                        )
+                        policy_init = _cloud_advisor.resolve_live_billing_policy(
+                            cached_wallet_init, adv_cfg
+                        )
                         daily_used = _cloud_advisor.get_user_daily_credits_used(
-                            cfg_sess, eff_viewer.tenant_id, eff_viewer.user_id
+                            cfg_sess,
+                            eff_viewer.tenant_id,
+                            eff_viewer.user_id,
+                            std_tariff=int(policy_init["standard"]),
+                            exp_tariff=int(policy_init["expert"]),
                         )
                         data_import_epoch = _cloud_advisor.get_data_import_epoch(
                             cfg_sess, eff_viewer.tenant_id
@@ -1193,49 +2145,55 @@ def build_cockpit_router(
                         or (channel == "auto" and adv_cfg.cloud_enabled)
                     )
 
-                    if want_cloud:
-                        raw_client_build = str(
-                            request.headers.get(COCKPIT_BUILD_HEADER) or ""
-                        ).strip()
-                        if not is_cockpit_build_current(raw_client_build or None):
-                            expected_build = get_cockpit_build_hash()
-                            response.headers[COCKPIT_ASSETS_STALE_HEADER] = "1"
-                            response.headers[COCKPIT_BUILD_EXPECTED_HEADER] = expected_build
-                            stale_msg = (
-                                "检测到浏览器缓存了旧版页面，已自动切回本机直查，"
-                                "请刷新页面后继续使用云端专家服务。"
-                            )
-                            result = draft.model_copy(
-                                update={
-                                    "route_decision": "local_free",
-                                    "cloud_cta": {
-                                        "kind": "client_assets_stale",
-                                        "expected_build": expected_build,
-                                        "message": stale_msg,
-                                    },
-                                    "disclosure": (
-                                        draft.disclosure
-                                        + " · 检测到旧版缓存页面，已切回本机直查，请刷新页面"
-                                    ).strip(" ·"),
-                                }
-                            )
-                            handled_external = True
-                        elif pre_turn.is_chitchat_or_empty:
+                    raw_client_build = str(request.headers.get(COCKPIT_BUILD_HEADER) or "").strip()
+                    if (want_cloud or want_byok) and not is_cockpit_build_current(
+                        raw_client_build or None
+                    ):
+                        expected_build = get_cockpit_build_hash()
+                        response.headers[COCKPIT_ASSETS_STALE_HEADER] = "1"
+                        response.headers[COCKPIT_BUILD_EXPECTED_HEADER] = expected_build
+                        stale_msg = (
+                            "检测到浏览器缓存了旧版页面，已自动切回本机直查，"
+                            "请刷新页面后继续使用外部模型与云端专家服务。"
+                        )
+                        result = draft.model_copy(
+                            update={
+                                "route_decision": "local_free",
+                                "cloud_cta": {
+                                    "kind": "client_assets_stale",
+                                    "expected_build": expected_build,
+                                    "message": stale_msg,
+                                },
+                                "disclosure": (
+                                    draft.disclosure
+                                    + " · 检测到旧版缓存页面，已切回本机直查，请刷新页面"
+                                ).strip(" ·"),
+                            }
+                        )
+                        handled_external = True
+                    elif want_cloud:
+                        if pre_turn.is_chitchat_or_empty:
                             result = draft.model_copy(update={"route_decision": "local_free"})
                             handled_external = True
                         elif not has_signal:
                             result = draft
                             _, code, msg = _cloud_advisor.evaluate_cloud_advisor_eligibility(
-                                viewer=eff_viewer, authenticated_role=viewer.role,
-                                lens_switched=lens_switched, cfg=adv_cfg,
-                                mode="standard", daily_used=daily_used, intent=draft.intent,
+                                viewer=eff_viewer,
+                                authenticated_role=viewer.role,
+                                lens_switched=lens_switched,
+                                cfg=adv_cfg,
+                                mode="standard",
+                                daily_used=daily_used,
+                                intent=draft.intent,
                                 config_dir=config_dir,
                             )
                             if code == "local_only_intent_blocked":
-                                result = draft.model_copy(update={
-                                    "cloud_cta": {"kind": code, "message": msg},
-                                    "disclosure": draft.disclosure + " · " + msg,
-                                })
+                                result = draft.model_copy(
+                                    update={
+                                        "cloud_cta": {"kind": code, "message": msg},
+                                        "disclosure": draft.disclosure + " · " + msg,
+                                    }
+                                )
                             handled_external = True
                         else:
                             cached_wallet = _cloud_advisor.get_cached_wallet_metadata(
@@ -1256,7 +2214,8 @@ def build_cockpit_router(
                             filters_sig = (
                                 f"{resolved.dim_key or ''}|{resolved.dim_node or ''}|"
                                 f"{resolved.dimension_as_of}|{resolved.warehouse or ''}|"
-                                f"{resolved.sku or ''}|{resolved.category or ''}"
+                                f"{resolved.sku or ''}|{resolved.category or ''}|"
+                                f"{resolved.store_key or ''}"
                             )
                             data_scope_hash = hashlib.sha256(
                                 (
@@ -1281,11 +2240,11 @@ def build_cockpit_router(
                                 followup_focus=eff_followup_focus,
                                 question_focus=question_focus,
                             )
-                            prev_turn_age_sec: float | None = None
-                            if body.prev_turn_ts is not None:
-                                now_ts = time.time()
-                                if float(body.prev_turn_ts) <= now_ts + 60.0:
-                                    prev_turn_age_sec = max(0.0, now_ts - float(body.prev_turn_ts))
+                            prev_turn_age_sec = pre_turn_age_sec
+
+                            def _tier_affordable(price: int) -> bool:
+                                cap_tot = int(adv_cfg.per_user_daily_credit_cap or 0)
+                                return cap_tot <= 0 or (daily_used + int(price)) <= cap_tot
 
                             def _make_confirm_cta(
                                 *,
@@ -1298,16 +2257,22 @@ def build_cockpit_router(
                                 p_eco: int = eco_price,
                                 include_expert: bool = True,
                             ) -> dict[str, Any]:
+                                allow_std = _tier_affordable(p_std)
+                                allow_exp = bool(include_expert and _tier_affordable(p_exp))
                                 c_msg_id = f"msg_{secrets.token_hex(12)}"
-                                std_tok = _cloud_advisor.issue_confirm_token(
-                                    tenant_id=eff_viewer.tenant_id,
-                                    user_id=eff_viewer.user_id,
-                                    principal_id=adv_cfg.principal_id,
-                                    message_id=c_msg_id,
-                                    signal_hash=signal_hash,
-                                    config_version=cv,
-                                    chosen_tier="standard",
-                                    config_dir=config_dir,
+                                std_tok = (
+                                    _cloud_advisor.issue_confirm_token(
+                                        tenant_id=eff_viewer.tenant_id,
+                                        user_id=eff_viewer.user_id,
+                                        principal_id=adv_cfg.principal_id,
+                                        message_id=c_msg_id,
+                                        signal_hash=signal_hash,
+                                        config_version=cv,
+                                        chosen_tier="standard",
+                                        config_dir=config_dir,
+                                    )
+                                    if allow_std
+                                    else ""
                                 )
                                 exp_tok = (
                                     _cloud_advisor.issue_confirm_token(
@@ -1320,12 +2285,10 @@ def build_cockpit_router(
                                         chosen_tier="expert",
                                         config_dir=config_dir,
                                     )
-                                    if include_expert
+                                    if allow_exp
                                     else ""
                                 )
-                                default_msg = (
-                                    "检测到复杂经营归因，是否请新经销专家团深度会诊？"
-                                )
+                                default_msg = "检测到复杂经营归因，是否请新经销专家团深度会诊？"
                                 return {
                                     "kind": kind,
                                     "reason": reason,
@@ -1353,6 +2316,23 @@ def build_cockpit_router(
                                 refund_auto_std: int = 0,
                                 refund_admin_exp: int = 0,
                             ) -> AdvisorChatResponse:
+                                if c_exc.code == "cloud_submit_timeout_unknown":
+                                    # 提交请求已发出但响应超时或连接中断、受理与扣费状态未知：
+                                    # 严禁自动重提、提前释放自动封顶占用或伪称已退款/未收费
+                                    ex_meta = c_exc.extra if isinstance(c_exc.extra, dict) else {}
+                                    amb_req = str(ex_meta.get("req_id") or "").strip()
+                                    req_note = f"请求号 {amb_req}，" if amb_req else ""
+                                    return draft.model_copy(
+                                        update={
+                                            "route_decision": "local_free",
+                                            "disclosure": (
+                                                draft.disclosure + " · 云端提交连接中断或响应超时，"
+                                                "受理与费用状态待核"
+                                                f"（{req_note}未重复提交，费用以账户明细为准），"
+                                                "已先直出本机账本数字"
+                                            ).strip(" ·"),
+                                        }
+                                    )
                                 if refund_auto_std > 0 or refund_admin_exp > 0:
                                     with (
                                         contextlib.suppress(Exception),
@@ -1578,8 +2558,7 @@ def build_cockpit_router(
                                     update={
                                         "route_decision": "local_free",
                                         "disclosure": (
-                                            f"{draft.disclosure} · {hint}"
-                                            "（费用以账户明细为准）"
+                                            f"{draft.disclosure} · {hint}（费用以账户明细为准）"
                                         ).strip(" ·"),
                                     }
                                 )
@@ -1605,6 +2584,36 @@ def build_cockpit_router(
                                             requested_tier=req_tier,
                                             cloud_content_epoch=content_epoch,
                                             data_import_epoch=data_import_epoch,
+                                            viewer_role=eff_viewer.role,
+                                            local_draft=draft,
+                                        )
+                                except Exception:
+                                    return None
+
+                            def _check_ambiguous_submit(
+                                req_tier: Literal["standard", "expert"],
+                            ) -> str | None:
+                                mem_hit = _cloud_advisor.get_pending_ambiguous_cloud_submit(
+                                    tenant_id=eff_viewer.tenant_id,
+                                    user_id=eff_viewer.user_id,
+                                    signal_hash=signal_hash,
+                                    mode=req_tier,
+                                )
+                                if mem_hit:
+                                    return mem_hit
+                                try:
+                                    with http_readonly_rls_session(
+                                        eff_viewer.tenant_id,
+                                        eff_viewer.user_id,
+                                        rls_role,
+                                        engine=app_engine(),
+                                    ) as amb_sess:
+                                        return _cloud_advisor.get_pending_ambiguous_cloud_submit(
+                                            tenant_id=eff_viewer.tenant_id,
+                                            user_id=eff_viewer.user_id,
+                                            signal_hash=signal_hash,
+                                            mode=req_tier,
+                                            session=amb_sess,
                                         )
                                 except Exception:
                                     return None
@@ -1721,67 +2730,140 @@ def build_cockpit_router(
                                                 result = cached_hit[0]
                                                 handled_external = True
                                             else:
-                                                try:
-                                                    with rls_session(
-                                                        eff_viewer.tenant_id,
-                                                        eff_viewer.user_id,
-                                                        rls_role,
-                                                        engine=app_engine(),
-                                                    ) as job_sess:
-                                                        sub = (
-                                                            _cloud_advisor.submit_cloud_advisor_job(
-                                                                job_sess,
-                                                                viewer=eff_viewer,
-                                                                cfg=adv_cfg,
-                                                                local_draft=draft,
-                                                                mode=chosen,
-                                                                config_dir=config_dir,
-                                                                req_id=req_id,
-                                                                protocol_version=proto_ver,
-                                                                expected_config_version=cfg_version,
-                                                                trigger_source="user_confirmed",
-                                                                client_js_build=raw_client_build,
-                                                                data_scope_hash=data_scope_hash,
-                                                                signal_hash=signal_hash,
-                                                                cloud_content_epoch=content_epoch,
-                                                                data_import_epoch=data_import_epoch,
-                                                                followup_focus=eff_followup_focus,
-                                                            )
-                                                        )
-                                                    tier_tag = (
-                                                        "专家团会诊"
-                                                        if chosen == "expert"
-                                                        else "资深专家分析"
+                                                amb_hit = _check_ambiguous_submit(chosen)
+                                                if amb_hit:
+                                                    amb_txt = (
+                                                        " · 上一笔同范围云端请求"
+                                                        f"（请求号 {amb_hit}）"
+                                                        "受理与费用状态待核，为防重复扣费暂未重复提交，"
+                                                        "已先直出本机账本数字"
                                                     )
-                                                    trig_user = "user_confirmed"
                                                     result = draft.model_copy(
                                                         update={
-                                                            "engine_mode": "cloud_expert_pending",
-                                                            "cloud_job_token": sub["job_token"],
-                                                            "cloud_poll_after_ms": sub[
-                                                                "poll_after_ms"
-                                                            ],
-                                                            "cloud_actual_tier": chosen,
-                                                            "cloud_trigger_source": trig_user,
-                                                            "route_decision": trig_user,
+                                                            "route_decision": "local_free",
                                                             "disclosure": (
-                                                                draft.disclosure
-                                                                + f" · 已发起云端{tier_tag}"
-                                                                + "，稍候自动呈现"
+                                                                draft.disclosure + amb_txt
                                                             ).strip(" ·"),
                                                         }
                                                     )
                                                     handled_external = True
-                                                except _cloud_advisor.CloudAdvisorError as c_exc:
-                                                    result = _handle_cloud_err(
-                                                        c_exc, silent_auto_standard=False
-                                                    )
-                                                    handled_external = True
-                                                except HTTPException:
-                                                    raise
-                                                except Exception as exc:
-                                                    result = _handle_unexpected_cloud_err(exc)
-                                                    handled_external = True
+                                                else:
+                                                    try:
+                                                        need_c = (
+                                                            exp_price
+                                                            if chosen == "expert"
+                                                            else std_price
+                                                        )
+                                                        cap_locked_ok = True
+                                                        sub: dict[str, Any] = {}
+                                                        with rls_session(
+                                                            eff_viewer.tenant_id,
+                                                            eff_viewer.user_id,
+                                                            rls_role,
+                                                            engine=app_engine(),
+                                                        ) as job_sess:
+                                                            ca_mod = _cloud_advisor
+                                                            tot_cap = (
+                                                                adv_cfg.per_user_daily_credit_cap
+                                                            )
+                                                            cap_locked_ok = _lock_daily_cap(
+                                                                job_sess,
+                                                                tenant_id=eff_viewer.tenant_id,
+                                                                user_id=eff_viewer.user_id,
+                                                                need_credits=need_c,
+                                                                total_daily_cap=tot_cap,
+                                                                std_tariff=std_price,
+                                                                exp_tariff=exp_price,
+                                                            )
+                                                            if cap_locked_ok:
+                                                                sub_fn = (
+                                                                    ca_mod.submit_cloud_advisor_job
+                                                                )
+                                                                sub = sub_fn(
+                                                                    job_sess,
+                                                                    viewer=eff_viewer,
+                                                                    cfg=adv_cfg,
+                                                                    local_draft=draft,
+                                                                    mode=chosen,
+                                                                    config_dir=config_dir,
+                                                                    req_id=req_id,
+                                                                    protocol_version=proto_ver,
+                                                                    expected_config_version=cfg_version,
+                                                                    trigger_source="user_confirmed",
+                                                                    client_js_build=raw_client_build,
+                                                                    data_scope_hash=data_scope_hash,
+                                                                    signal_hash=signal_hash,
+                                                                    cloud_content_epoch=content_epoch,
+                                                                    data_import_epoch=data_import_epoch,
+                                                                    followup_focus=eff_followup_focus,
+                                                                )
+                                                        if not cap_locked_ok:
+                                                            cap_ex_msg = (
+                                                                "今日个人云端分析已达每日上限，"
+                                                                "已自动切换本机台账直查"
+                                                            )
+                                                            cap_cta = {
+                                                                "kind": "daily_cap_exceeded",
+                                                                "message": cap_ex_msg,
+                                                            }
+                                                            result = draft.model_copy(
+                                                                update={
+                                                                    "route_decision": "local_free",
+                                                                    "cloud_cta": cap_cta,
+                                                                    "disclosure": (
+                                                                        draft.disclosure
+                                                                        + " · "
+                                                                        + cap_ex_msg
+                                                                    ).strip(" ·"),
+                                                                }
+                                                            )
+                                                        else:
+                                                            tier_tag = (
+                                                                "专家团会诊"
+                                                                if chosen == "expert"
+                                                                else "资深专家分析"
+                                                            )
+                                                            trig_user = "user_confirmed"
+                                                            pend_mode = "cloud_expert_pending"
+                                                            c_jid = (
+                                                                str(sub.get("cloud_job_id") or "")
+                                                                or None
+                                                            )
+                                                            result = draft.model_copy(
+                                                                update={
+                                                                    "engine_mode": pend_mode,
+                                                                    "cloud_job_id": c_jid,
+                                                                    "cloud_job_token": sub[
+                                                                        "job_token"
+                                                                    ],
+                                                                    "cloud_poll_after_ms": sub[
+                                                                        "poll_after_ms"
+                                                                    ],
+                                                                    "cloud_actual_tier": chosen,
+                                                                    "cloud_trigger_source": (
+                                                                        trig_user
+                                                                    ),
+                                                                    "route_decision": trig_user,
+                                                                    "disclosure": (
+                                                                        draft.disclosure
+                                                                        + f" · 已发起云端{tier_tag}"
+                                                                        + "，稍候自动呈现"
+                                                                    ).strip(" ·"),
+                                                                }
+                                                            )
+                                                        handled_external = True
+                                                    except (
+                                                        _cloud_advisor.CloudAdvisorError
+                                                    ) as c_exc:
+                                                        result = _handle_cloud_err(
+                                                            c_exc, silent_auto_standard=False
+                                                        )
+                                                        handled_external = True
+                                                    except HTTPException:
+                                                        raise
+                                                    except Exception as exc:
+                                                        result = _handle_unexpected_cloud_err(exc)
+                                                        handled_external = True
 
                             # ---------- 分支 B：常态对话（确定性 6 步口语智能分流） ----------
                             else:
@@ -1792,6 +2874,8 @@ def build_cockpit_router(
                                     prev_turn_age_seconds=prev_turn_age_sec,
                                     cloud_sensitive_signal_waiver=adv_cfg.cloud_sensitive_signal_waiver,
                                     explicit_channel=channel,
+                                    forbid_remote=turn_forbid_remote,
+                                    forbid_paid=turn_forbid_paid,
                                 )
                                 # P0-1：若分流器升级或继承了目标意图，重算本机草稿与信号摘要
                                 if (
@@ -1817,6 +2901,21 @@ def build_cockpit_router(
                                             lens_switched=lens_switched,
                                             authenticated_role=viewer.role,
                                             credit_limit_cents=body.credit_limit_cents,
+                                            advisor_channel=channel,
+                                        )
+                                    if draft.query_scope is not None and (
+                                        turn_forbid_remote or turn_forbid_paid or turn_forbid_polish
+                                    ):
+                                        draft = draft.model_copy(
+                                            update={
+                                                "query_scope": draft.query_scope.model_copy(
+                                                    update={
+                                                        "forbid_remote": turn_forbid_remote,
+                                                        "forbid_paid": turn_forbid_paid,
+                                                        "forbid_polish": turn_forbid_polish,
+                                                    }
+                                                )
+                                            }
                                         )
                                     has_signal = bool(_cloud_advisor.cloud_signal_metrics(draft))
                                     if not has_signal:
@@ -1926,42 +3025,103 @@ def build_cockpit_router(
                                             result = cached_hit[0]
                                             handled_external = True
                                         elif route_res.decision == "auto_standard":
-                                            # Step 5：单一本地 DB 事务原子校验并累加当日自动标准封顶
-                                            with rls_session(
-                                                eff_viewer.tenant_id,
-                                                eff_viewer.user_id,
-                                                rls_role,
-                                                engine=app_engine(),
-                                            ) as cap_sess:
-                                                cap_ok, _after_auto = (
-                                                    _cloud_advisor.try_reserve_local_auto_standard_cap(
-                                                        cap_sess,
-                                                        tenant_id=eff_viewer.tenant_id,
-                                                        user_id=eff_viewer.user_id,
-                                                        credits_delta=std_price,
-                                                        daily_auto_cap=daily_auto_std_cap,
-                                                        total_daily_cap=adv_cfg.per_user_daily_credit_cap,
-                                                    )
+                                            amb_auto = _check_ambiguous_submit("standard")
+                                            if amb_auto:
+                                                amb_auto_txt = (
+                                                    f" · 上一笔同范围云端请求（请求号 {amb_auto}）"
+                                                    "受理与费用状态待核，为防重复扣费暂未重复提交，"
+                                                    "已先直出本机账本数字"
                                                 )
-                                            if not cap_ok:
                                                 result = draft.model_copy(
                                                     update={
-                                                        "route_decision": "confirm_expert",
-                                                        "cloud_cta": _make_confirm_cta(
-                                                            kind="confirm_cloud_diagnosis",
-                                                            reason="daily_auto_cap_reached",
-                                                            message_text=(
-                                                                "今日自动云端分析已达每日上限，"
-                                                                "如需继续请手动选择专家档位："
-                                                            ),
-                                                        ),
+                                                        "route_decision": "local_free",
                                                         "disclosure": (
-                                                            draft.disclosure
-                                                            + " · 今日自动分析上限已满，"
-                                                            + "已直出本机账本数字"
+                                                            draft.disclosure + amb_auto_txt
                                                         ).strip(" ·"),
                                                     }
                                                 )
+                                                handled_external = True
+                                                cap_ok = False
+                                            else:
+                                                # Step 5：本地 DB 事务原子校验当日自动标准封顶
+                                                with rls_session(
+                                                    eff_viewer.tenant_id,
+                                                    eff_viewer.user_id,
+                                                    rls_role,
+                                                    engine=app_engine(),
+                                                ) as cap_sess:
+                                                    cap_ok, _after_auto = (
+                                                        _cloud_advisor.try_reserve_local_auto_standard_cap(
+                                                            cap_sess,
+                                                            tenant_id=eff_viewer.tenant_id,
+                                                            user_id=eff_viewer.user_id,
+                                                            credits_delta=std_price,
+                                                            daily_auto_cap=daily_auto_std_cap,
+                                                            total_daily_cap=adv_cfg.per_user_daily_credit_cap,
+                                                            std_tariff=std_price,
+                                                            exp_tariff=exp_price,
+                                                        )
+                                                    )
+                                                    if not cap_ok:
+                                                        with contextlib.suppress(Exception):
+                                                            ca_mod = _cloud_advisor
+                                                            used_fn = (
+                                                                ca_mod.get_user_daily_credits_used
+                                                            )
+                                                            daily_used = used_fn(
+                                                                cap_sess,
+                                                                eff_viewer.tenant_id,
+                                                                eff_viewer.user_id,
+                                                                std_tariff=std_price,
+                                                                exp_tariff=exp_price,
+                                                            )
+                                            if handled_external:
+                                                pass
+                                            elif not cap_ok:
+                                                if not _tier_affordable(std_price):
+                                                    cap_msg = (
+                                                        "今日个人云端分析已达每日上限，"
+                                                        "已自动切换本机台账直查"
+                                                    )
+                                                    result = draft.model_copy(
+                                                        update={
+                                                            "route_decision": "local_free",
+                                                            "cloud_cta": (
+                                                                {
+                                                                    "kind": "daily_cap_exceeded",
+                                                                    "message": cap_msg,
+                                                                }
+                                                                if channel
+                                                                in {
+                                                                    "cloud_standard",
+                                                                    "cloud_expert",
+                                                                }
+                                                                else None
+                                                            ),
+                                                            "disclosure": (
+                                                                draft.disclosure + " · " + cap_msg
+                                                            ).strip(" ·"),
+                                                        }
+                                                    )
+                                                else:
+                                                    result = draft.model_copy(
+                                                        update={
+                                                            "route_decision": "confirm_expert",
+                                                            "cloud_cta": _make_confirm_cta(
+                                                                kind="confirm_cloud_diagnosis",
+                                                                reason="daily_auto_cap_reached",
+                                                                message_text=(
+                                                                    "今日自动云端分析已达每日上限，"
+                                                                    "如需继续请手动选择专家档位："
+                                                                ),
+                                                            ),
+                                                            "disclosure": (
+                                                                draft.disclosure
+                                                                + " · 今日自动分析上限已满，"
+                                                                + "已直出本机账本数字"
+                                                            ).strip(" ·"),
+                                                        }
+                                                    )
                                                 handled_external = True
                                             else:
                                                 try:
@@ -1996,6 +3156,10 @@ def build_cockpit_router(
                                                     result = draft.model_copy(
                                                         update={
                                                             "engine_mode": "cloud_expert_pending",
+                                                            "cloud_job_id": str(
+                                                                sub.get("cloud_job_id") or ""
+                                                            )
+                                                            or None,
                                                             "cloud_job_token": sub["job_token"],
                                                             "cloud_poll_after_ms": sub[
                                                                 "poll_after_ms"
@@ -2026,31 +3190,64 @@ def build_cockpit_router(
                                                     )
                                                     handled_external = True
                                         elif channel == "cloud_standard":
-                                            # 用户显式在“日常”模式下触发复杂问题或短追问：
-                                            # 严禁静默扣分，仅签发标准档确认条供用户确认！
-                                            result = draft.model_copy(
-                                                update={
-                                                    "route_decision": "confirm_expert",
-                                                    "cloud_cta": _make_confirm_cta(
-                                                        kind="confirm_cloud_diagnosis",
-                                                        reason=route_res.reason,
-                                                        message_text=(
-                                                            "是否请资深专家进行云端分析？"
+                                            amb_std_manual = _check_ambiguous_submit("standard")
+                                            if amb_std_manual:
+                                                amb_std_txt = (
+                                                    " · 上一笔同范围云端请求"
+                                                    f"（请求号 {amb_std_manual}）"
+                                                    "受理与费用状态待核，为防重复扣费暂未重复提交，"
+                                                    "已先直出本机账本数字"
+                                                )
+                                                result = draft.model_copy(
+                                                    update={
+                                                        "route_decision": "local_free",
+                                                        "disclosure": (
+                                                            draft.disclosure + amb_std_txt
+                                                        ).strip(" ·"),
+                                                    }
+                                                )
+                                            else:
+                                                # 用户显式在“日常”模式下触发复杂问题或短追问：
+                                                # 严禁静默扣分，仅签发标准档确认条供用户确认！
+                                                result = draft.model_copy(
+                                                    update={
+                                                        "route_decision": "confirm_expert",
+                                                        "cloud_cta": _make_confirm_cta(
+                                                            kind="confirm_cloud_diagnosis",
+                                                            reason=route_res.reason,
+                                                            message_text=(
+                                                                "是否请资深专家进行云端分析？"
+                                                            ),
+                                                            include_expert=False,
                                                         ),
-                                                        include_expert=False,
-                                                    ),
-                                                    "disclosure": (
-                                                        draft.disclosure
-                                                        + " · 已先直出本机账本数字，"
-                                                        + "如需资深专家分析请点下方确认"
-                                                    ).strip(" ·"),
-                                                }
-                                            )
+                                                        "disclosure": (
+                                                            draft.disclosure
+                                                            + " · 已先直出本机账本数字，"
+                                                            + "如需资深专家分析请点下方确认"
+                                                        ).strip(" ·"),
+                                                    }
+                                                )
                                             handled_external = True
                                         else:
                                             # Step 6：专家深度（检查管理员专家免确认开关）
+                                            amb_admin = _check_ambiguous_submit("expert")
                                             admin_auto_reserved = False
-                                            if (
+                                            if amb_admin:
+                                                amb_adm_txt = (
+                                                    f" · 上一笔同范围云端请求（请求号 {amb_admin}）"
+                                                    "受理与费用状态待核，为防重复扣费暂未重复提交，"
+                                                    "已先直出本机账本数字"
+                                                )
+                                                result = draft.model_copy(
+                                                    update={
+                                                        "route_decision": "local_free",
+                                                        "disclosure": (
+                                                            draft.disclosure + amb_adm_txt
+                                                        ).strip(" ·"),
+                                                    }
+                                                )
+                                                handled_external = True
+                                            elif (
                                                 adv_cfg.admin_auto_expert_enabled
                                                 and viewer.role in {"boss", "admin"}
                                                 and adv_cfg.admin_auto_expert_daily_cap > 0
@@ -2070,9 +3267,24 @@ def build_cockpit_router(
                                                             credits_delta=exp_price,
                                                             admin_auto_cap=adv_cfg.admin_auto_expert_daily_cap,
                                                             total_daily_cap=adv_cfg.per_user_daily_credit_cap,
+                                                            std_tariff=std_price,
+                                                            exp_tariff=exp_price,
                                                         )
                                                     )
-                                            if admin_auto_reserved:
+                                                    if not admin_auto_reserved:
+                                                        with contextlib.suppress(Exception):
+                                                            daily_used = (
+                                                                ca.get_user_daily_credits_used(
+                                                                    a_sess,
+                                                                    eff_viewer.tenant_id,
+                                                                    eff_viewer.user_id,
+                                                                    std_tariff=std_price,
+                                                                    exp_tariff=exp_price,
+                                                                )
+                                                            )
+                                            if handled_external:
+                                                pass
+                                            elif admin_auto_reserved:
                                                 req_id = f"zkreq_{secrets.token_hex(16)}"
                                                 int_msg_id = f"auto_{secrets.token_hex(12)}"
                                                 int_tok = _cloud_advisor.issue_confirm_token(
@@ -2156,6 +3368,7 @@ def build_cockpit_router(
                                                                 signal_hash=signal_hash,
                                                                 cloud_content_epoch=content_epoch,
                                                                 data_import_epoch=data_import_epoch,
+                                                                reserved_admin_auto_expert_credits=exp_price,
                                                                 followup_focus=eff_followup_focus,
                                                             )
                                                         trig_admin = "admin_auto_expert"
@@ -2163,6 +3376,10 @@ def build_cockpit_router(
                                                         result = draft.model_copy(
                                                             update={
                                                                 "engine_mode": eng_pend,
+                                                                "cloud_job_id": str(
+                                                                    sub.get("cloud_job_id") or ""
+                                                                )
+                                                                or None,
                                                                 "cloud_job_token": sub["job_token"],
                                                                 "cloud_poll_after_ms": sub[
                                                                     "poll_after_ms"
@@ -2213,20 +3430,17 @@ def build_cockpit_router(
                                                 )
                                                 handled_external = True
                     elif want_byok and has_signal and not pre_turn.is_chitchat_or_empty:
-                        byok_skip = False
-                        if channel == "auto":
+                        byok_skip = bool(turn_forbid_remote or turn_forbid_paid)
+                        if not byok_skip and channel == "auto":
                             byok_route = _advisor_router.route_advisor_message(
                                 body.message,
                                 intent=draft.intent,
                                 prev_intent=body.prev_intent,
-                                prev_turn_age_seconds=(
-                                    max(0.0, time.time() - float(body.prev_turn_ts))
-                                    if body.prev_turn_ts is not None
-                                    and float(body.prev_turn_ts) <= time.time() + 60.0
-                                    else None
-                                ),
+                                prev_turn_age_seconds=pre_turn_age_sec,
                                 cloud_sensitive_signal_waiver=adv_cfg.cloud_sensitive_signal_waiver,
                                 explicit_channel=channel,
+                                forbid_remote=turn_forbid_remote,
+                                forbid_paid=turn_forbid_paid,
                             )
                             if byok_route.decision == "local_free":
                                 byok_skip = True
@@ -2245,8 +3459,35 @@ def build_cockpit_router(
                         handled_external = True
 
                 if not handled_external:
-                    if pre_turn.is_chitchat_or_empty or (not has_signal and channel != "local"):
-                        result = draft
+                    if (
+                        lens_switched
+                        and channel in {"byok", "cloud_standard", "cloud_expert"}
+                        and not turn_forbid_remote
+                        and not turn_forbid_paid
+                        and not pre_turn.is_chitchat_or_empty
+                        and draft.engine_mode != "permission_denied"
+                        and has_signal
+                    ):
+                        ch_zh = "自配大模型" if channel == "byok" else "云端专家"
+                        result = draft.model_copy(
+                            update={
+                                "route_decision": "local_free",
+                                "disclosure": (
+                                    f"{draft.disclosure} · 切换视角预演模式下暂不调用{ch_zh}，"
+                                    "已直出本机确定性结论"
+                                ).strip(" ·"),
+                            }
+                        )
+                    elif (
+                        not eff_allow_polish
+                        or pre_turn.is_chitchat_or_empty
+                        or (not has_signal and channel != "local")
+                    ):
+                        result = (
+                            draft.model_copy(update={"route_decision": "local_free"})
+                            if (turn_forbid_remote or turn_forbid_paid or channel == "local")
+                            else draft
+                        )
                     else:
                         remaining = ADVISOR_TOTAL_DEADLINE_SECONDS - (time.monotonic() - t0)
                         result = maybe_polish_advisor_reply(
@@ -2255,6 +3496,20 @@ def build_cockpit_router(
                             timeout_seconds=remaining,
                             authenticated_role=viewer.role,
                         )
+                if result.query_scope is not None and (
+                    sticky_forbid_remote or sticky_forbid_paid or sticky_forbid_polish
+                ):
+                    result = result.model_copy(
+                        update={
+                            "query_scope": result.query_scope.model_copy(
+                                update={
+                                    "forbid_remote": sticky_forbid_remote,
+                                    "forbid_paid": sticky_forbid_paid,
+                                    "forbid_polish": sticky_forbid_polish,
+                                }
+                            )
+                        }
+                    )
                 # 四层增长诊断在正式非只读会话下写入不可变快照，供一线直接在对话框一键三态反馈
                 if (
                     polish_ctx.diagnosis_snapshot_candidate is not None
@@ -2283,6 +3538,19 @@ def build_cockpit_router(
                             "diagnosis_as_of_date": snap_obs_date.isoformat(),
                         }
                     )
+                result = finalize_advisor_response_for_delivery(
+                    result,
+                    viewer_role=viewer.role,
+                    effective_role=eff_viewer.role,
+                    skip_text_scan=(
+                        result.engine_mode == "permission_denied"
+                        or (result.engine_mode == "deterministic" and draft.intent == "help")
+                    ),
+                    authoritative_company_rules=getattr(
+                        draft, "_authoritative_company_rules", None
+                    ),
+                    fallback_draft=draft,
+                )
         except AdvisorRateLimitError as exc:
             raise HTTPException(
                 429,
@@ -2311,9 +3579,21 @@ def build_cockpit_router(
         response: Response,
         credentials: LocalCredentials,
         demo: int = 0,
+        role_lens: str | None = None,
     ) -> dict[str, Any]:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         require_roles(viewer, ALL_ROLES, label="云端专家参谋状态")
+        lens_switched = False
+        eff_viewer = viewer
+        if not viewer.is_demo and role_lens:
+            try:
+                eff_lens, lens_switched = resolve_effective_role_lens(viewer.role, role_lens)
+            except PermissionError as exc:
+                raise HTTPException(403, str(exc)) from None
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from None
+            if lens_switched:
+                eff_viewer = replace(viewer, role=eff_lens)
         response.headers["Cache-Control"] = "no-store"
         expected_build = get_cockpit_build_hash()
         raw_client_build = request.headers.get(COCKPIT_BUILD_HEADER)
@@ -2322,10 +3602,15 @@ def build_cockpit_router(
         ):
             response.headers[COCKPIT_ASSETS_STALE_HEADER] = "1"
             response.headers[COCKPIT_BUILD_EXPECTED_HEADER] = expected_build
-        promo = _cloud_advisor.load_advisor_channel_promo(
-            tenant_id=viewer.tenant_id, config_dir=config_dir
-        )
-        if viewer.is_demo or viewer.role == "sales" or viewer.auth_method != "session":
+        if (
+            viewer.is_demo
+            or eff_viewer.role == "sales"
+            or lens_switched
+            or viewer.auth_method != "session"
+        ):
+            promo = _cloud_advisor.load_advisor_channel_promo(
+                manifest_url="", tenant_id=viewer.tenant_id, config_dir=config_dir
+            )
             return {
                 "eligible_for_cloud": False,
                 "can_manage": False,
@@ -2337,6 +3622,9 @@ def build_cockpit_router(
                 "promo": promo,
                 "byok_providers": _cloud_advisor.ALLOWED_BYOK_PROVIDERS,
             }
+        promo = _cloud_advisor.load_advisor_channel_promo(
+            tenant_id=viewer.tenant_id, config_dir=config_dir
+        )
         with http_readonly_rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
         ) as session:
@@ -2354,9 +3642,7 @@ def build_cockpit_router(
                     session, viewer.tenant_id, viewer.user_id
                 )
         wallet_from_cache = True
-        wallet = _cloud_advisor.get_cached_wallet_metadata(
-            viewer.tenant_id, max_age_seconds=30.0
-        )
+        wallet = _cloud_advisor.get_cached_wallet_metadata(viewer.tenant_id, max_age_seconds=30.0)
         if wallet is None:
             wallet_from_cache = False
             wallet = _cloud_advisor.fetch_cloud_wallet(cfg, config_dir=config_dir, timeout=2.5)
@@ -2391,6 +3677,12 @@ def build_cockpit_router(
             "tariffs": _cloud_advisor.resolve_live_tariffs(wallet, cfg),
             "billing_policy": billing_policy,
             "cloud_base_url": cfg.cloud_base_url or promo.get("cloud_base_url", ""),
+            "cloud_url_status": (
+                "configured"
+                if cfg.cloud_base_url
+                else str(promo.get("manifest_status") or "unconfigured")
+            ),
+            "cloud_url_hint": "" if cfg.cloud_base_url else str(promo.get("manifest_hint") or ""),
             "privacy_tier": cfg.privacy_tier,
             "cloud_sensitive_signal_waiver": cfg.cloud_sensitive_signal_waiver,
             "allowed_roles": list(cfg.allowed_roles),
@@ -2411,6 +3703,50 @@ def build_cockpit_router(
             "byok_providers": _cloud_advisor.ALLOWED_BYOK_PROVIDERS,
         }
 
+    @router.get("/api/workbench/advisor/cloud/jobs-recent")
+    def api_advisor_cloud_recent_jobs(
+        request: Request,
+        response: Response,
+        credentials: LocalCredentials,
+        demo: int = 0,
+        role_lens: str | None = None,
+        cursor: str | None = Query(default=None, max_length=256),
+        limit: int = Query(default=5, ge=1, le=20),
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        response.headers["Cache-Control"] = "no-store"
+        lens_switched = False
+        eff_viewer = viewer
+        if not viewer.is_demo and role_lens:
+            try:
+                eff_lens, lens_switched = resolve_effective_role_lens(viewer.role, role_lens)
+            except PermissionError as exc:
+                raise HTTPException(403, str(exc)) from None
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from None
+            if lens_switched:
+                eff_viewer = replace(viewer, role=eff_lens)
+        if (
+            viewer.is_demo
+            or viewer.auth_method != "session"
+            or viewer.read_only_token
+            or eff_viewer.role == "sales"
+            or lens_switched
+        ):
+            return {"items": [], "has_more": False, "next_cursor": None}
+        with http_readonly_rls_session(
+            viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+        ) as session:
+            cfg = _cloud_advisor.load_cloud_advisor_config(session, viewer.tenant_id)
+            return _cloud_advisor.list_recoverable_cloud_advisor_jobs(
+                session,
+                viewer=eff_viewer,
+                cfg=cfg,
+                config_dir=config_dir,
+                cursor=cursor,
+                limit=limit,
+            )
+
     @router.get("/api/workbench/advisor/cloud/jobs/{job_token}")
     def api_advisor_cloud_poll_job(
         job_token: str,
@@ -2418,11 +3754,25 @@ def build_cockpit_router(
         response: Response,
         credentials: LocalCredentials,
         demo: int = 0,
+        role_lens: str | None = None,
     ) -> dict[str, Any]:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         require_not_demo(viewer)
+        lens_switched = False
+        eff_viewer = viewer
+        if role_lens:
+            try:
+                eff_lens, lens_switched = resolve_effective_role_lens(viewer.role, role_lens)
+            except PermissionError as exc:
+                raise HTTPException(403, str(exc)) from None
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from None
+            if lens_switched:
+                eff_viewer = replace(viewer, role=eff_lens)
         if viewer.auth_method != "session" or viewer.read_only_token or viewer.role == "sales":
             raise HTTPException(404, "任务不存在")
+        if lens_switched or eff_viewer.role == "sales":
+            raise HTTPException(403, "当前处于受限角色视角，已暂停取回更高权限的云端专家任务")
         response.headers["Cache-Control"] = "no-store"
         with rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
@@ -2431,7 +3781,7 @@ def build_cockpit_router(
             try:
                 res = _cloud_advisor.poll_cloud_advisor_job(
                     session,
-                    viewer=viewer,
+                    viewer=eff_viewer,
                     cfg=cfg,
                     job_token=job_token,
                     config_dir=config_dir,
@@ -2490,7 +3840,17 @@ def build_cockpit_router(
         )
         eff_base = body.cloud_base_url.strip() or str(promo.get("cloud_base_url") or "")
         if not eff_base:
-            raise HTTPException(400, "尚未配置云端服务地址，请联系新经销官方客服或核对安装包配置")
+            m_status = str(promo.get("manifest_status") or "unconfigured")
+            m_hint = str(promo.get("manifest_hint") or "").strip()
+            http_st = 403 if m_status == "zero_egress_locked" else 400
+            raise HTTPException(
+                http_st,
+                m_hint
+                or (
+                    f"尚未配置云端服务地址（原因：{m_status}），"
+                    "请手动填写官方云端服务地址或核对安装包 runtime.env 配置"
+                ),
+            )
         with rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
         ) as session:
@@ -2542,9 +3902,20 @@ def build_cockpit_router(
         credentials: LocalCredentials,
         body: CloudAdvisorSettingsRequest,
         demo: int = 0,
+        role_lens: str | None = None,
     ) -> dict[str, Any]:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         require_write_allowed(request, viewer)
+        req_lens = body.role_lens or role_lens
+        if req_lens:
+            try:
+                eff_lens, lens_sw = resolve_effective_role_lens(viewer.role, req_lens)
+            except PermissionError as exc:
+                raise HTTPException(403, str(exc)) from None
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from None
+            if lens_sw or eff_lens not in {"boss", "admin"}:
+                raise HTTPException(403, "受限视角下禁止修改云端专家参谋配置")
         require_roles(viewer, frozenset({"boss", "admin"}), label="修改云端专家参谋配置")
         if viewer.auth_method != "session":
             raise HTTPException(403, "仅限网页登录会话修改配置")

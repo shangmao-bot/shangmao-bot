@@ -178,6 +178,7 @@ def run_primitive(
     filter_dim_node: str | None = None,
     entity_filter: str | None = None,
     product_category: str | None = None,
+    store_key: str | None = None,
     dimension_as_of: Literal["event_date", "current"] = "event_date",
     as_of_date: str | None = None,
 ) -> PrimitiveResult:
@@ -217,6 +218,12 @@ def run_primitive(
             where_all = where_sku
         if product_category:
             where_all += " AND p.base_category = :category"
+        if store_key:
+            where_all += (
+                " AND f.store_id IN ("
+                "SELECT vc.customer_id FROM v_canonical_customers vc"
+                " WHERE vc.tenant_id = :t AND vc.canonical_key = CAST(:skey AS text))"
+            )
         group_clause = (
             f"GROUP BY {sel_node}, {sel_name} ORDER BY node_code" if group_by_dim else ""
         )
@@ -283,6 +290,7 @@ def run_primitive(
                     "ncode": filter_dim_node if group_by_dim else None,
                     "sku": entity_filter,
                     "category": product_category,
+                    "skey": store_key,
                     "ref_day": ref_day,
                 },
             )
@@ -326,11 +334,16 @@ def run_primitive(
                         "   AND r.header_return_amount_cents <> 0"
                         "   AND r.business_date >= CAST(:ps AS date)"
                         "   AND r.business_date < CAST(:pe AS date)"
+                        "   AND (CAST(:skey AS text) IS NULL OR r.customer_id IN ("
+                        "       SELECT vc.customer_id FROM v_canonical_customers vc"
+                        "       WHERE vc.tenant_id = :t"
+                        "         AND vc.canonical_key = CAST(:skey AS text)"
+                        "   ))"
                         "   AND NOT EXISTS ("
                         "       SELECT 1 FROM std_return_lines rl WHERE rl.return_id = r.return_id"
                         "   ) LIMIT 1"
                     ),
-                    {"t": tenant_id, "ps": ps, "pe": pe},
+                    {"t": tenant_id, "ps": ps, "pe": pe, "skey": store_key},
                 )
             )
             if not ret_cov["complete"] or has_unalloc_hdr_ret:

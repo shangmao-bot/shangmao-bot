@@ -57,6 +57,8 @@ from shangmao.security.egress import (
 _GZIP_THRESHOLD_BYTES = 4096
 _SYNC_STORE_LIMIT = 300
 _INSECURE_CLOUD_URL_ENV = "SMB_ALLOW_INSECURE_CLOUD_URL"
+_REMOTE_BRAIN_ALLOWED_HOSTS_ENV = "SMB_REMOTE_BRAIN_ALLOWED_HOSTS"
+_ADVISOR_ALLOWED_HOSTS_ENV = "SMB_ADVISOR_ALLOWED_HOSTS"
 _IPAddress = IPv4Address | IPv6Address
 _HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _NUMERIC_HOST_RE = re.compile(
@@ -172,21 +174,118 @@ def _resolve_host_addresses(host: str, port: int) -> list[_IPAddress]:
     return addresses
 
 
-def validate_cloud_base_url(
+def get_allowed_remote_brain_hosts() -> tuple[str, ...]:
+    """读取远端智脑允许域名白名单：优先 SMB_REMOTE_BRAIN_ALLOWED_HOSTS，
+    否则共享 SMB_ADVISOR_ALLOWED_HOSTS。"""
+    raw = os.environ.get(_REMOTE_BRAIN_ALLOWED_HOSTS_ENV, "").strip()
+    if not raw:
+        raw = os.environ.get(_ADVISOR_ALLOWED_HOSTS_ENV, "").strip()
+    if not raw:
+        return ()
+    return tuple(h.strip().lower().rstrip(".") for h in raw.split(",") if h.strip())
+
+
+def validate_remote_brain_key_path(
+    key_file_ref: str | Path,
+    *,
+    config_dir: Path | None = None,
+) -> Path:
+    """校验本地 Ed25519 私钥路径：禁空值、控制符、`..` 穿越与符号链接；
+    传入 config_dir 时强制收口于该目录内。"""
+    raw = str(key_file_ref or "").strip()
+    if not raw:
+        raise RemoteBrainUrlError("云端智脑私钥路径不能为空")
+    if "\x00" in raw or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise RemoteBrainUrlError("云端智脑私钥路径不得包含控制字符")
+    p = Path(raw)
+    if ".." in p.parts:
+        raise RemoteBrainUrlError("云端智脑私钥路径禁止包含上级目录穿越（..）")
+    if p.is_symlink():
+        raise RemoteBrainUrlError("云端智脑私钥路径禁止为符号链接")
+    if config_dir is not None:
+        base_resolved = config_dir.resolve()
+        probe = p if p.is_absolute() else (base_resolved / p)
+        resolved = probe.resolve()
+        try:
+            resolved.relative_to(base_resolved)
+        except ValueError as exc:
+            raise RemoteBrainUrlError(
+                "云端智脑私钥路径越界：必须位于当前实例配置目录内"
+            ) from exc
+        # 仅检查 config_dir 内部各级目录/文件不得为符号链接（兼容 macOS /var -> /private/var）
+        for anchor in (config_dir, base_resolved):
+            try:
+                inner_rel = probe.relative_to(anchor)
+            except ValueError:
+                continue
+            walk = anchor
+            for part in inner_rel.parts:
+                walk = walk / part
+                if walk.is_symlink():
+                    raise RemoteBrainUrlError("云端智脑私钥路径祖先目录禁止包含符号链接")
+            break
+        return resolved
+    return p
+
+
+class _RemoteBrainPinnedTransport(httpx.BaseTransport):
+    """独立 DNS 固定 IP + 原始 SNI/Host + 禁 3xx 重定向传输层（Z-P1-15，零反向依赖 api）。"""
+
+    def __init__(
+        self,
+        *,
+        pinned_ip: str,
+        original_host: str,
+        original_port: int,
+        inner_transport: httpx.BaseTransport | None = None,
+    ) -> None:
+        self._pinned_ip = pinned_ip
+        self._original_host = original_host.strip().lower()
+        self._original_port = int(original_port)
+        self._inner = inner_transport or httpx.HTTPTransport(retries=0)
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        req_host = (request.url.host or "").strip().lower()
+        req_port = request.url.port or (443 if request.url.scheme == "https" else 80)
+        if req_host != self._original_host or req_port != self._original_port:
+            raise RemoteBrainOfflineError("远端智脑请求目标与已校验固定主机不符，已拦截")
+        pinned_url = request.url.copy_with(host=self._pinned_ip)
+        headers = httpx.Headers(request.headers)
+        host_header = (
+            self._original_host
+            if (request.url.scheme == "https" and self._original_port == 443)
+            or (request.url.scheme == "http" and self._original_port == 80)
+            else f"{self._original_host}:{self._original_port}"
+        )
+        headers["host"] = host_header
+        extensions = dict(request.extensions)
+        if request.url.scheme == "https":
+            extensions["sni_hostname"] = self._original_host.encode("ascii")
+        pinned_req = httpx.Request(
+            method=request.method,
+            url=pinned_url,
+            headers=headers,
+            content=request.content,
+            extensions=extensions,
+        )
+        resp = self._inner.handle_request(pinned_req)
+        if 300 <= resp.status_code < 400:
+            resp.close()
+            raise RemoteBrainOfflineError("安全策略禁止远端智脑接口 3xx 重定向跳转")
+        return resp
+
+    def close(self) -> None:
+        self._inner.close()
+
+
+def _validate_and_resolve_cloud_url(
     url: str,
     *,
     allow_insecure_dev: bool | None = None,
     resolve_dns: bool = False,
-) -> str:
-    """校验并规范化云端大脑地址，拦截 SSRF（本机/内网/云元数据）与明文 http 传输。
-
-    默认按生产模式强校验：仅 https、不含用户名密码、不含查询串与片段、
-    主机须为公网域名或公网 IP 字面量（含 IPv4 映射 IPv6 等内嵌形式）。
-    仅当 allow_insecure_dev=True 或环境变量 SMB_ALLOW_INSECURE_CLOUD_URL 显式开启时，
-    才额外放行 http 与回环/内网地址；云元数据链路本地地址任何模式下都拒绝。
-    resolve_dns=True 时对域名做真实解析，解析失败或任一结果非公网地址均 Fail-Closed 拒绝。
-    返回去除首尾空白与末尾 `/` 的规范化地址。
-    """
+    allowed_hosts: tuple[str, ...] | None = None,
+) -> tuple[str, str | None, str, int]:
+    """校验云端大脑地址并可选解析固定公网 IP，返回 (normalized_url, pinned_ip, host, port)。"""
     insecure_dev = allow_insecure_dev is True or _env_flag_enabled(_INSECURE_CLOUD_URL_ENV)
     normalized = (url or "").strip().rstrip("/")
     if not normalized:
@@ -217,17 +316,58 @@ def validate_cloud_base_url(
     if port is not None and not 1 <= port <= 65535:
         raise RemoteBrainUrlError("云端智脑地址端口非法，须为 1~65535")
 
+    eff_port = int(port or (80 if scheme == "http" else 443))
+    eff_host = host.strip().lower()
     try:
-        ip: _IPAddress | None = ip_address(host)
+        ip: _IPAddress | None = ip_address(eff_host)
     except ValueError:
         ip = None
-    _validate_cloud_host(host, ip, insecure_dev=insecure_dev)
-    if ip is None and resolve_dns:
-        for resolved in _resolve_host_addresses(host, port or (80 if scheme == "http" else 443)):
-            if not _ip_allowed(resolved, insecure_dev=insecure_dev):
-                raise RemoteBrainUrlError(
-                    f"云端智脑域名 {host} 解析到本机、内网或云元数据地址，已按 Fail-Closed 拒绝"
-                )
+    _validate_cloud_host(eff_host, ip, insecure_dev=insecure_dev)
+
+    eff_allowed = (
+        tuple(h.strip().lower() for h in allowed_hosts if h.strip())
+        if allowed_hosts is not None
+        else get_allowed_remote_brain_hosts()
+    )
+    if eff_allowed and not insecure_dev and eff_host not in eff_allowed:
+        raise RemoteBrainUrlError(
+            f"云端智脑主机 {eff_host} 不在允许白名单内，已按 Fail-Closed 拒绝"
+        )
+
+    pinned_ip: str | None = None
+    if resolve_dns:
+        if ip is not None:
+            pinned_ip = str(ip)
+        else:
+            resolved_ips = _resolve_host_addresses(eff_host, eff_port)
+            for resolved in resolved_ips:
+                if not _ip_allowed(resolved, insecure_dev=insecure_dev):
+                    raise RemoteBrainUrlError(
+                        f"云端智脑域名 {eff_host} 解析到本机、内网或云元数据地址，"
+                        "已按 Fail-Closed 拒绝"
+                    )
+            chosen = next(
+                (addr for addr in resolved_ips if isinstance(addr, IPv4Address)),
+                resolved_ips[0],
+            )
+            pinned_ip = str(chosen)
+    return normalized, pinned_ip, eff_host, eff_port
+
+
+def validate_cloud_base_url(
+    url: str,
+    *,
+    allow_insecure_dev: bool | None = None,
+    resolve_dns: bool = False,
+    allowed_hosts: tuple[str, ...] | None = None,
+) -> str:
+    """校验并规范化云端大脑地址，拦截 SSRF、域名白名单越界与明文 http 传输。"""
+    normalized, _, _, _ = _validate_and_resolve_cloud_url(
+        url,
+        allow_insecure_dev=allow_insecure_dev,
+        resolve_dns=resolve_dns,
+        allowed_hosts=allowed_hosts,
+    )
     return normalized
 
 
@@ -396,14 +536,18 @@ class RemoteBrainClient:
         if locked:
             raise RemoteBrainOfflineError(reason)
 
-    def _validated_base_url(self, base_url: str) -> str:
-        """出网前校验云端地址；仅真实出网（未注入 http_client）时强制 DNS 解析，Fail-Closed。"""
+    def _validated_target(self, base_url: str) -> tuple[str, str | None, str, int]:
+        """出网前校验云端地址并固定解析 IP；仅真实出网（未注入 http_client）时强制 DNS 解析。"""
         try:
-            return validate_cloud_base_url(
+            return _validate_and_resolve_cloud_url(
                 base_url, resolve_dns=self._external_client is None
             )
         except RemoteBrainUrlError as exc:
             raise RemoteBrainOfflineError(str(exc)) from exc
+
+    def _validated_base_url(self, base_url: str) -> str:
+        normalized, _, _, _ = self._validated_target(base_url)
+        return normalized
 
     def _send(
         self,
@@ -417,7 +561,7 @@ class RemoteBrainClient:
         self._assert_egress_allowed()
         if self._creds is None or not self._creds.base_url:
             raise RemoteBrainOfflineError("尚未配置或激活云端智脑地址")
-        base = self._validated_base_url(self._creds.base_url)
+        base, pinned_ip, orig_host, orig_port = self._validated_target(self._creds.base_url)
         url = f"{base}{path}"
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if extra_headers:
@@ -425,7 +569,13 @@ class RemoteBrainClient:
         if signed:
             if not self._creds.instance_id:
                 raise RemoteBrainOfflineError("尚未完成社区激活，缺少 instance_id")
-            priv, _, _ = ensure_local_ed25519_keypair(self._creds.key_path)
+            try:
+                safe_key = validate_remote_brain_key_path(
+                    self._creds.key_path, config_dir=self._config_dir
+                )
+            except RemoteBrainUrlError as exc:
+                raise RemoteBrainOfflineError(str(exc)) from exc
+            priv, _, _ = ensure_local_ed25519_keypair(safe_key)
             ts = int(time.time())
             nonce = secrets.token_hex(8)
             sig = sign_canonical_request(
@@ -446,10 +596,24 @@ class RemoteBrainClient:
                 return self._external_client.request(
                     method, url, content=raw_body, headers=headers, timeout=self._timeout
                 )
+            pinned_transport = (
+                _RemoteBrainPinnedTransport(
+                    pinned_ip=pinned_ip,
+                    original_host=orig_host,
+                    original_port=orig_port,
+                )
+                if pinned_ip is not None
+                else None
+            )
             with httpx.Client(
-                timeout=self._timeout, follow_redirects=False, trust_env=False
+                timeout=self._timeout,
+                follow_redirects=False,
+                trust_env=False,
+                transport=pinned_transport,
             ) as cli:
                 return cli.request(method, url, content=raw_body, headers=headers)
+        except RemoteBrainOfflineError:
+            raise
         except Exception as exc:
             raise RemoteBrainOfflineError(f"云端智脑不可达，已自动回退本地模式: {exc}") from None
 
@@ -463,7 +627,11 @@ class RemoteBrainClient:
     ) -> dict[str, Any]:
         self._assert_egress_allowed()
         normalized_url = self._validated_base_url(base_url)
-        _, pub_b64, fingerprint = ensure_local_ed25519_keypair(key_path)
+        try:
+            safe_key = validate_remote_brain_key_path(key_path, config_dir=self._config_dir)
+        except RemoteBrainUrlError as exc:
+            raise RemoteBrainOfflineError(str(exc)) from exc
+        _, pub_b64, fingerprint = ensure_local_ed25519_keypair(safe_key)
         payload = {
             "contract_version": "1.0",
             "activation_code": activation_code,
@@ -556,10 +724,11 @@ class RemoteBrainClient:
                 if pdata.get("encrypted_result") is not None:
                     return _decrypt_x25519_envelope(pdata["encrypted_result"], ephemeral_priv)
                 if pdata.get("result") is not None:
-                    if not isinstance(pdata["result"], dict):
-                        raise RemoteBrainResponseError("异步作业 result 非 JSON 对象")
-                    return dict(pdata["result"])
-                raise RemoteBrainOfflineError("异步作业回包缺少结果体")
+                    raise RemoteBrainResponseError(
+                        "异步售点作业强制要求 X25519 密文回包（encrypted_result），"
+                        "拒绝明文 result 降级"
+                    )
+                raise RemoteBrainOfflineError("异步作业回包缺少加密结果体")
             if st == "failed":
                 raise RemoteBrainOfflineError("异步售点作业在云端执行失败")
             rem = deadline - time.monotonic()

@@ -224,9 +224,24 @@ def test_wo55_financial_truth_three_state_conservation_and_idempotency(
             {"external_code": "C4", "name": "无归属散店", "customer_role": "terminal"},
         ],
         assignments=[
-            {"customer_name": "单责超市", "rep_user_id": "rep-A", "valid_from": "2026-01-01"},
-            {"customer_name": "共享大卖场", "rep_user_id": "rep-A", "valid_from": "2026-01-01"},
-            {"customer_name": "共享大卖场", "rep_user_id": "rep-B", "valid_from": "2026-01-01"},
+            {
+                "customer_name": "单责超市",
+                "rep_user_id": "rep-A",
+                "valid_from": "2026-01-01",
+                "assignment_source": "erp_master",
+            },
+            {
+                "customer_name": "共享大卖场",
+                "rep_user_id": "rep-A",
+                "valid_from": "2026-01-01",
+                "assignment_source": "erp_master",
+            },
+            {
+                "customer_name": "共享大卖场",
+                "rep_user_id": "rep-B",
+                "valid_from": "2026-01-01",
+                "assignment_source": "erp_master",
+            },
         ],
         ar_rows=[
             {

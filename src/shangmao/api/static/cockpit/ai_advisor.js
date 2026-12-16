@@ -137,10 +137,179 @@
     let lastTurnIntent = "";
     let lastTurnTs = 0;
     let lastTurnScope = null;
+    let sessionEpoch = 0;
+    let nextCardSeq = 0;
+    let latestCardOrigin = null;
     let activePollSeq = 0;
     let activeReqSeq = 0;
+    let cloudStatusReqSeq = 0;
+    let isLoggingOut = false;
+    let channelSwitchedSinceLatestCard = false;
+    let walletClock = 0;
+    let latestSettledWalletClock = 0;
+    let settledWalletBalance = null;
+    let nextRecoveryCursor = null;
+    const activeJobPolls = new Map();
+    const recoveredJobIds = new Set();
+    const jobCardsByJobId = new Map();
+    const lensTranscripts = new Map();
+    let restoringTranscript = false;
     let inputEl = null;
     let sendBtnEl = null;
+
+    function getCurrentLensKey() {
+      return `${getEffectiveRole()}::${getActiveLensRole()}`;
+    }
+
+    function clearAllLensTranscripts() {
+      lensTranscripts.clear();
+    }
+
+    function getOrCreateLensBucket(lensKey) {
+      const k = lensKey || getCurrentLensKey();
+      if (!lensTranscripts.has(k)) {
+        lensTranscripts.set(k, {
+          entries: [],
+          lastTurnIntent: "",
+          lastTurnTs: 0,
+          lastTurnScope: null,
+        });
+      }
+      return lensTranscripts.get(k);
+    }
+
+    function recordTranscriptEntry(entry) {
+      if (restoringTranscript || isLoggingOut || !entry) return;
+      const bucket = getOrCreateLensBucket(getCurrentLensKey());
+      bucket.entries.push(entry);
+      if (bucket.entries.length > 24) {
+        bucket.entries.splice(0, bucket.entries.length - 24);
+      }
+      bucket.lastTurnIntent = lastTurnIntent;
+      bucket.lastTurnTs = lastTurnTs;
+      bucket.lastTurnScope = clonePlainObject(lastTurnScope);
+    }
+
+    function updateTranscriptBotEntry(cardId, data, origin) {
+      if (restoringTranscript || isLoggingOut || !cardId || !data) return;
+      const bucket = lensTranscripts.get(getCurrentLensKey());
+      if (!bucket || !Array.isArray(bucket.entries)) return;
+      for (let i = bucket.entries.length - 1; i >= 0; i -= 1) {
+        const item = bucket.entries[i];
+        if (item && item.kind === "bot" && item.cardId === cardId) {
+          item.data = clonePlainObject(data);
+          item.originMeta = origin
+            ? {
+                intent: origin.intent || "",
+                queryScope: clonePlainObject(origin.queryScope),
+                origFilters: clonePlainObject(origin.origFilters),
+                turnTs: origin.turnTs || 0,
+                channel: origin.channel || "auto",
+              }
+            : item.originMeta;
+          bucket.lastTurnIntent = lastTurnIntent;
+          bucket.lastTurnTs = lastTurnTs;
+          bucket.lastTurnScope = clonePlainObject(lastTurnScope);
+          return;
+        }
+      }
+    }
+
+    function appendNoticeBubble(text) {
+      if (!msgListEl || !text) return;
+      const note = el("div", "zk-msg-notice", String(text));
+      msgListEl.appendChild(note);
+    }
+
+    function cancelAllJobPolls() {
+      activeJobPolls.forEach((entry) => {
+        entry.cancelled = true;
+        if (entry.timerId) {
+          clearTimeout(entry.timerId);
+          entry.timerId = null;
+        }
+      });
+      activeJobPolls.clear();
+      recoveredJobIds.clear();
+      jobCardsByJobId.clear();
+      nextRecoveryCursor = null;
+      latestSettledWalletClock = 0;
+      settledWalletBalance = null;
+    }
+
+    function clonePlainObject(obj) {
+      if (!obj || typeof obj !== "object") return null;
+      return JSON.parse(JSON.stringify(obj));
+    }
+
+    function sanitizeCeilingFilters(rawFilters) {
+      const clean = {};
+      Object.entries(rawFilters || {}).forEach(([k, v]) => {
+        if (k === "category" || k === "sku" || k === "store_key") return;
+        if (v !== undefined && v !== null && v !== "") {
+          clean[k] = v;
+        }
+      });
+      return clean;
+    }
+
+    function buildAttributionScopeFromOrigin(origin) {
+      const out = sanitizeCeilingFilters(origin && origin.origFilters);
+      const qs = origin && origin.queryScope;
+      if (qs && typeof qs === "object") {
+        if (qs.period_start) out.period_start = String(qs.period_start);
+        if (qs.period_end) out.period_end = String(qs.period_end);
+        if (qs.as_of_date) out.as_of_date = String(qs.as_of_date);
+        if (qs.category) out.category = String(qs.category);
+        if (qs.sku) out.sku = String(qs.sku);
+        if (qs.store_key) out.store_key = String(qs.store_key);
+      }
+      return out;
+    }
+
+    function validateCardOrigin(origin, requireFreshTs) {
+      if (!origin || typeof origin !== "object") {
+        return { ok: false, reason: "missing_origin" };
+      }
+      if (origin.sessionEpoch !== sessionEpoch) {
+        return { ok: false, reason: "session_changed" };
+      }
+      if (
+        origin.effectiveRole !== getEffectiveRole() ||
+        origin.roleLens !== getActiveLensRole()
+      ) {
+        return { ok: false, reason: "role_changed" };
+      }
+      const qs = origin.queryScope;
+      if (
+        !qs ||
+        typeof qs !== "object" ||
+        !qs.period_start ||
+        !qs.period_end ||
+        !qs.as_of_date
+      ) {
+        return { ok: false, reason: "missing_scope" };
+      }
+      if (requireFreshTs) {
+        const nowSec = Math.floor(Date.now() / 1000);
+        const turnSec = Number(origin.turnTs);
+        const ageSec = nowSec - turnSec;
+        if (!Number.isFinite(turnSec) || turnSec <= 0 || ageSec < 0 || ageSec > 600) {
+          return { ok: false, reason: "expired" };
+        }
+      }
+      return { ok: true, reason: "" };
+    }
+
+    function explainInvalidOrigin(reason) {
+      if (reason === "expired") {
+        return "该历史卡片已超过 10 分钟有效期，为防止串入错误范围，请重新输入要查询的门店、商品或账期。";
+      }
+      if (reason === "role_changed" || reason === "session_changed") {
+        return "当前岗位视角或会话已切换，旧卡片操作已失效，请在新视角下重新提问。";
+      }
+      return "该卡片缺少可复用的查账范围，请重新输入完整问题确认，不会退回全公司汇总。";
+    }
 
     const PRIMARY_LENSES = [
       { id: "boss", label: "老板全局" },
@@ -172,6 +341,93 @@
       return baseRole;
     }
 
+    function isRestrictedLensActive() {
+      return (
+        !isDemoMode() &&
+        canSwitchRoleLens() &&
+        Boolean(selectedRoleLens) &&
+        selectedRoleLens !== getEffectiveRole()
+      );
+    }
+
+    function withRoleLensQuery(url) {
+      if (!isDemoMode() && canSwitchRoleLens() && selectedRoleLens) {
+        const sep = url.includes("?") ? "&" : "?";
+        return `${url}${sep}role_lens=${encodeURIComponent(selectedRoleLens)}`;
+      }
+      return url;
+    }
+
+    function isExplicitTopicResetUtterance(rawTxt) {
+      const s = String(rawTxt || "").trim();
+      return /^(?:新问题|换个问题|重新问|另问一个|开启新对话)/.test(s);
+    }
+
+    function isExplicitRestrictionUnlockUtterance(rawTxt) {
+      const s = String(rawTxt || "").trim();
+      if (!s) return false;
+      return /(?:允许|可以|恢复|开启|解除)(?:使用)?(?:上云|云端|联网|外传|扣积分|扣费|付费|专家(?:团|分析|诊断)?)|解除(?:本机|离线|禁扣|零外传)(?:限制|锁定)?/.test(
+        s,
+      );
+    }
+
+    function detectTextLocalOrFreeDirective(rawTxt) {
+      const s = String(rawTxt || "").trim();
+      if (!s || isExplicitRestrictionUnlockUtterance(s)) {
+        return { forbidRemote: false, forbidPaid: false };
+      }
+      if (/并不是(?:不让|不要|禁止|不能)(?:上云|走云端|联网|扣积分|付费)/.test(s)) {
+        return { forbidRemote: false, forbidPaid: false };
+      }
+      const forbidRemote =
+        /(?:别|不要|禁止|不准|不得|不能|不让|切勿|请勿|不想|无需|不用)[^，。！？；,!;]{0,12}(?:上云|走云端|发(?:给|送到)?云|联网|外传|传出|离开(?:本机|电脑)|发(?:给|送到)?(?:外部|第三方)|给第三方)|(?:只|仅)(?:走|用|限|在)(?:本机|本地|离线)|零外传/.test(
+          s,
+        );
+      const forbidPaid =
+        forbidRemote ||
+        /(?:别|不要|禁止|不准|不得|不能|切勿|请勿|不想|无需|不用)[^，。！？；,!;]{0,12}(?:扣积分|扣费|花钱|花一分钱|付费|消费积分|动(?:我的|咱们|账户|账上)?(?:余额|积分)|扣(?:我的|咱们|账户|账上)?(?:余额|积分))|钱我不想花|积分(?:别|不要)扣/.test(
+          s,
+        );
+      return { forbidRemote, forbidPaid };
+    }
+
+    function isManualFollowupUtterance(rawTxt) {
+      const s = String(rawTxt || "").trim();
+      if (!s) return false;
+      if (isExplicitTopicResetUtterance(s)) return false;
+      if (
+        /^(?:那(?!么)|它|另外|还有|再看看|接着|继续|顺着|展开|详细|再说说|多说点|具体呢|然后呢|下一步|沿用|照着|接上文|就着|延续|同一家|还是这家)/.test(
+          s,
+        )
+      ) {
+        return true;
+      }
+      if (
+        /(?:展开|详细|具体|深入)(?:说说|讲讲|聊聊|分析|看看)|(?:接着|继续|顺着|基于|按|沿用|照着|就着)(?:刚才|上面|上一轮|前一条|前面|上文)|刚才(?:说的|讲的|那条|那个|的话)|同一家(?:店|门店|客户)?|还是这家(?:店|门店|客户)?/.test(
+          s,
+        )
+      ) {
+        return true;
+      }
+      if (
+        /(?:这个|这款|该|此|上面(?:那个|这个)?)(?:商品|单品|品项|SKU|sku|产品|货品|品类|门店|客户|店)|(?:这家|那家)(?:门店|店|客户)|它的/.test(
+          s,
+        )
+      ) {
+        return true;
+      }
+      if (
+        s.length <= 14 &&
+        (/[呢吗][？?]?$/.test(s) ||
+          /(?:上个?月|本月|这个月|今天|(?:往前|朝前).*月|为什么|为啥|怎么回事|怎么破|怎么办)/.test(
+            s,
+          ))
+      ) {
+        return true;
+      }
+      return false;
+    }
+
     function renderLensBar() {
       if (!lensBarEl) return;
       if (!canSwitchRoleLens()) {
@@ -194,10 +450,81 @@
         btn.type = "button";
         btn.setAttribute("data-lens", item.id);
         btn.addEventListener("click", () => {
-          if (selectedRoleLens === item.id) return;
-          selectedRoleLens = item.id;
+          const baseRole = getEffectiveRole();
+          const nextLens =
+            item.id === baseRole || (item.id === "boss" && baseRole === "admin")
+              ? ""
+              : item.id;
+          if (selectedRoleLens === nextLens && isCurrent) return;
+          const prevLensKey = getCurrentLensKey();
+          const prevLensRole = getActiveLensRole();
+          const prevBucket = lensTranscripts.get(prevLensKey);
+          const prevCount = prevBucket && Array.isArray(prevBucket.entries)
+            ? prevBucket.entries.length
+            : 0;
+          if (prevBucket) {
+            prevBucket.lastTurnIntent = lastTurnIntent;
+            prevBucket.lastTurnTs = lastTurnTs;
+            prevBucket.lastTurnScope = clonePlainObject(lastTurnScope);
+          }
+          selectedRoleLens = nextLens;
+          const nextLensKey = getCurrentLensKey();
+          const nextLensRole = getActiveLensRole();
+          closeCloudModal();
+          cloudStatusReqSeq += 1;
+          cloudStatus = null;
           updateHeaderBadges();
           renderWelcomeMessage();
+          const savedNext = lensTranscripts.get(nextLensKey);
+          if (savedNext && Array.isArray(savedNext.entries) && savedNext.entries.length > 0) {
+            restoringTranscript = true;
+            try {
+              savedNext.entries.forEach((ent) => {
+                if (!ent) return;
+                if (ent.kind === "user") {
+                  appendUserBubble(ent.text || "");
+                } else if (ent.kind === "bot" && ent.data) {
+                  const restoredOrigin = ent.originMeta
+                    ? {
+                        cardId: ent.cardId || `zk-card-${++nextCardSeq}`,
+                        cloudJobId: "",
+                        isRecovered: false,
+                        walletSubmitClock: ++walletClock,
+                        sessionEpoch,
+                        intent: ent.originMeta.intent || "",
+                        queryScope: clonePlainObject(ent.originMeta.queryScope),
+                        origFilters: clonePlainObject(ent.originMeta.origFilters),
+                        turnTs: ent.originMeta.turnTs || 0,
+                        effectiveRole: getEffectiveRole(),
+                        roleLens: nextLensRole,
+                        demoRoleFocus: isDemoMode() ? nextLensRole : "",
+                        selectedRoleLens,
+                        channel: ent.originMeta.channel || selectedChannel || "auto",
+                        forbidRemote: false,
+                        forbidPaid: false,
+                        forbidPolish: false,
+                      }
+                    : null;
+                  appendBotResponseBubble(ent.data, restoredOrigin);
+                }
+              });
+              lastTurnIntent = savedNext.lastTurnIntent || "";
+              lastTurnTs = savedNext.lastTurnTs || 0;
+              lastTurnScope = clonePlainObject(savedNext.lastTurnScope);
+            } finally {
+              restoringTranscript = false;
+            }
+            appendNoticeBubble(
+              `已切回【${ROLE_LABELS[nextLensRole] || nextLensRole}】视角并恢复本视角最近对话（各视角会话严格隔离，点右上角「新对话」可清空）。`,
+            );
+            scrollToBottom();
+          } else if (prevCount > 0) {
+            appendNoticeBubble(
+              `已切换至【${ROLE_LABELS[nextLensRole] || nextLensRole}】视角；原【${ROLE_LABELS[prevLensRole] || prevLensRole}】对话已暂存，切回即可恢复。`,
+            );
+          }
+          renderCloudBar();
+          refreshCloudStatus();
         });
         lensBarEl.appendChild(btn);
       });
@@ -226,9 +553,23 @@
 
     function scrollRowIntoView(row) {
       if (!msgListEl || !row) return;
-      if (row.offsetHeight > msgListEl.clientHeight * 0.72) {
-        const topTarget = Math.max(0, row.offsetTop - msgListEl.offsetTop - 10);
-        msgListEl.scrollTop = topTarget;
+      const viewH = Number(msgListEl.clientHeight) || 0;
+      const rowH = Number(row.offsetHeight) || 0;
+      if (viewH > 0 && rowH > viewH * 0.72) {
+        let relTop = 0;
+        if (row.offsetParent === msgListEl) {
+          relTop = Number(row.offsetTop) || 0;
+        } else if (
+          typeof row.getBoundingClientRect === "function" &&
+          typeof msgListEl.getBoundingClientRect === "function"
+        ) {
+          const rRect = row.getBoundingClientRect();
+          const mRect = msgListEl.getBoundingClientRect();
+          relTop = (Number(msgListEl.scrollTop) || 0) + (rRect.top - mRect.top);
+        } else {
+          relTop = Math.max(0, (Number(row.offsetTop) || 0) - (Number(msgListEl.offsetTop) || 0));
+        }
+        msgListEl.scrollTop = Math.max(0, Math.round(relTop - 10));
       } else {
         scrollToBottom();
       }
@@ -316,10 +657,10 @@
       return { cards, chips };
     }
 
-    function triggerAction(action) {
+    function triggerAction(action, cardOrigin) {
       if (!action) return;
       if (action.kind === "ask") {
-        sendQuestion(action.target, "");
+        sendQuestion(action.target, "", "", cardOrigin);
         return;
       }
       if (action.kind === "tab") {
@@ -330,6 +671,22 @@
         return;
       }
       if (action.kind === "drawer_attribution") {
+        if (cardOrigin !== undefined && cardOrigin !== null) {
+          const chk = validateCardOrigin(cardOrigin, true);
+          if (!chk.ok) {
+            appendErrorBubble(explainInvalidOrigin(chk.reason));
+            return;
+          }
+          if (ctx && typeof ctx.openAttribution === "function") {
+            const attrScope = buildAttributionScopeFromOrigin(cardOrigin);
+            const skuArg =
+              cardOrigin.queryScope && cardOrigin.queryScope.sku
+                ? String(cardOrigin.queryScope.sku)
+                : "";
+            ctx.openAttribution(skuArg, attrScope);
+          }
+          return;
+        }
         if (ctx && typeof ctx.openAttribution === "function") {
           ctx.openAttribution("");
         }
@@ -344,6 +701,16 @@
         const demoBtn = document.getElementById("btn-tb-demo");
         if (demoBtn && !demoBtn.classList.contains("hidden")) {
           demoBtn.click();
+          return;
+        }
+        if (ctx && typeof ctx.openMcpGuide === "function") {
+          close();
+          ctx.openMcpGuide();
+          return;
+        }
+        if (ctx && typeof ctx.openErpGuide === "function") {
+          close();
+          ctx.openErpGuide();
         }
         return;
       }
@@ -398,14 +765,17 @@
     }
 
     function renderWelcomeMessage() {
-      if (!msgListEl) return;
+      sessionEpoch += 1;
+      latestCardOrigin = null;
       lastTurnIntent = "";
       lastTurnTs = 0;
       lastTurnScope = null;
       activeReqSeq += 1;
       activePollSeq += 1;
+      cancelAllJobPolls();
       sending = false;
       if (sendBtnEl) sendBtnEl.disabled = false;
+      if (!msgListEl) return;
       msgListEl.replaceChildren();
       const role = getActiveLensRole();
       const roleLbl = ROLE_LABELS[role] || role;
@@ -445,7 +815,7 @@
         btn.type = "button";
         btn.appendChild(el("strong", "zk-sc-title", c.title));
         btn.appendChild(el("span", "zk-sc-desc", c.desc));
-        btn.addEventListener("click", () => sendQuestion(c.prompt, c.intent));
+        btn.addEventListener("click", () => sendQuestion(c.prompt, c.intent, "", { isStarter: true }));
         grid.appendChild(btn);
       });
       bubble.appendChild(grid);
@@ -454,7 +824,7 @@
       chips.forEach((ch) => {
         const b = el("button", "zk-chip", ch.label);
         b.type = "button";
-        b.addEventListener("click", () => sendQuestion(ch.prompt, ch.intent));
+        b.addEventListener("click", () => sendQuestion(ch.prompt, ch.intent, "", { isStarter: true }));
         chipRow.appendChild(b);
       });
       bubble.appendChild(chipRow);
@@ -470,6 +840,7 @@
       bubble.appendChild(el("p", "zk-b-text", keepNegTogether(text)));
       row.appendChild(bubble);
       msgListEl.appendChild(row);
+      recordTranscriptEntry({ kind: "user", text: String(text || "") });
       scrollRowIntoView(row);
     }
 
@@ -677,14 +1048,9 @@
       return box;
     }
 
-    function appendBotResponseBubble(data) {
-      if (!msgListEl) return;
-      const row = el("div", "zk-msg zk-msg-bot");
-      const avWrap = el("div", "zk-msg-av");
-      avWrap.appendChild(makeAvatarImg("zk-av-img", 30));
-      row.appendChild(avWrap);
-
-      const bubble = el("div", "zk-bubble zk-bubble-bot");
+    function renderBotBubbleContents(bubble, data, cardOrigin, row) {
+      bubble.replaceChildren();
+      const localHost = el("div", "zk-card-local");
 
       // Meta row
       const meta = el("div", "zk-b-meta");
@@ -711,10 +1077,11 @@
       } else if (typeof data.cloud_credits_charged === "number" && data.cloud_credits_charged > 0) {
         engText = "本机账本直答";
       }
-      meta.appendChild(el("span", `zk-b-eng ${engInfo.cls}`, engText));
+      const engBadgeNode = el("span", `zk-b-eng ${engInfo.cls}`, engText);
+      meta.appendChild(engBadgeNode);
       const ts = nowTimeLabel();
       if (ts) meta.appendChild(el("span", "zk-b-time", ts));
-      bubble.appendChild(meta);
+      localHost.appendChild(meta);
 
       // Reply paragraph (P2-5 修复：多行云端结论拆为加粗首行结论 + 分条判断，告别流水账)
       const replyLines = String(data.reply || "已完成数据核对。")
@@ -722,18 +1089,18 @@
         .map((ln) => cleanPlainLine(ln))
         .filter(Boolean);
       if (replyLines.length <= 1) {
-        bubble.appendChild(
+        localHost.appendChild(
           el("p", "zk-b-text", keepNegTogether(replyLines[0] || "已完成数据核对。")),
         );
       } else {
         const leadP = el("p", "zk-b-text zk-b-lead");
         leadP.appendChild(el("strong", "", keepNegTogether(replyLines[0])));
-        bubble.appendChild(leadP);
+        localHost.appendChild(leadP);
         const claimUl = el("ul", "zk-b-list zk-b-claims");
         replyLines.slice(1).forEach((ln) => {
           claimUl.appendChild(el("li", "", keepNegTogether(ln)));
         });
-        bubble.appendChild(claimUl);
+        localHost.appendChild(claimUl);
       }
 
       // Metrics grid
@@ -747,7 +1114,7 @@
           if (m.sub) card.appendChild(el("div", "zk-kpi-sub", keepNegTogether(m.sub)));
           mGrid.appendChild(card);
         });
-        bubble.appendChild(mGrid);
+        localHost.appendChild(mGrid);
       }
 
       // Bullet takeaways
@@ -757,7 +1124,7 @@
         bullets.forEach((bTxt) => {
           ul.appendChild(el("li", "", keepNegTogether(cleanPlainLine(bTxt))));
         });
-        bubble.appendChild(ul);
+        localHost.appendChild(ul);
       }
 
       // Clickable ERP receipts
@@ -769,13 +1136,20 @@
           const btn = el("button", "zk-doc-pill", dr.label || dr.doc_ref);
           btn.type = "button";
           btn.addEventListener("click", () => {
+            if (cardOrigin !== undefined && cardOrigin !== null) {
+              const chk = validateCardOrigin(cardOrigin, true);
+              if (!chk.ok) {
+                appendErrorBubble(explainInvalidOrigin(chk.reason));
+                return;
+              }
+            }
             if (ctx && typeof ctx.openReceipt === "function") {
               ctx.openReceipt(dr.doc_ref);
             }
           });
           docBox.appendChild(btn);
         });
-        bubble.appendChild(docBox);
+        localHost.appendChild(docBox);
       }
 
       // Action buttons
@@ -785,10 +1159,10 @@
         actions.forEach((act) => {
           const btn = el("button", "zk-act-btn", act.label || "查看");
           btn.type = "button";
-          btn.addEventListener("click", () => triggerAction(act));
+          btn.addEventListener("click", () => triggerAction(act, cardOrigin));
           actRow.appendChild(btn);
         });
-        bubble.appendChild(actRow);
+        localHost.appendChild(actRow);
       }
 
       // Follow-up suggestion chips
@@ -801,17 +1175,17 @@
           const b = el("button", "zk-chip", sg.label || sg.prompt);
           b.type = "button";
           b.addEventListener("click", () =>
-            sendQuestion(sg.prompt || sg.label, sg.intent || "", sg.followup_focus || ""),
+            sendQuestion(sg.prompt || sg.label, sg.intent || "", sg.followup_focus || "", cardOrigin),
           );
           chipRow.appendChild(b);
         });
         sugBox.appendChild(chipRow);
-        bubble.appendChild(sugBox);
+        localHost.appendChild(sugBox);
       }
 
       // 3-state feedback bar for growth_meta_diagnosis (100% pure DOM API, zero innerHTML)
       if (data.intent === "growth_meta_diagnosis") {
-        bubble.appendChild(buildDiagnosisFeedbackBar(data));
+        localHost.appendChild(buildDiagnosisFeedbackBar(data));
       }
 
       // Company-owned judgment KB context only (hide industry methodology framing cards from UI)
@@ -852,12 +1226,12 @@
           }
           kbBox.appendChild(itemEl);
         });
-        bubble.appendChild(kbBox);
+        localHost.appendChild(kbBox);
       }
 
       // Disclosure footer
       if (data.disclosure) {
-        bubble.appendChild(el("div", "zk-b-disc", data.disclosure));
+        localHost.appendChild(el("div", "zk-b-disc", data.disclosure));
       }
 
       // Cloud confirmation bar / exhausted / activation CTA (100% pure DOM)
@@ -889,7 +1263,7 @@
               actionBtns.forEach((b) => {
                 b.disabled = true;
               });
-              sendConfirmedCloudDiagnosis(cta, "expert", statusNote, actionBtns);
+              sendConfirmedCloudDiagnosis(cta, "expert", statusNote, actionBtns, cardOrigin, row);
             });
             actionBtns.push(expBtn);
             ctaBtns.appendChild(expBtn);
@@ -909,7 +1283,7 @@
               actionBtns.forEach((b) => {
                 b.disabled = true;
               });
-              sendConfirmedCloudDiagnosis(cta, "standard", statusNote, actionBtns);
+              sendConfirmedCloudDiagnosis(cta, "standard", statusNote, actionBtns, cardOrigin, row);
             });
             actionBtns.push(stdBtn);
             ctaBtns.appendChild(stdBtn);
@@ -960,11 +1334,69 @@
           }
           ctaBox.appendChild(ctaBtns);
         }
-        bubble.appendChild(ctaBox);
+        localHost.appendChild(ctaBox);
       }
+
+      // 独立云端异步任务状态区（与本机正文物理分离，轮询更新/异常/超时绝不抹除 localHost）
+      const cloudSlot = el("div", "zk-card-cloud-slot hidden");
+      if (data.engine_mode === "cloud_expert_pending") {
+        cloudSlot.classList.remove("hidden");
+        cloudSlot.appendChild(
+          el(
+            "div",
+            "zk-cloud-cta-msg",
+            "已受理云端专家分析，正在取回结果（上方本机确定性数字可直接使用）…",
+          ),
+        );
+      }
+
+      bubble.appendChild(localHost);
+      bubble.appendChild(cloudSlot);
+      if (row) {
+        const initReply = data && data.reply ? String(data.reply).trim() : "";
+        if (
+          !row._zkInitialLocalReply &&
+          initReply &&
+          initReply !== "已恢复刷新前已受理的云端专家任务，正在取回结果…"
+        ) {
+          row._zkInitialLocalReply = initReply;
+        }
+        row._zkBubble = bubble;
+        row._zkLocalHost = localHost;
+        row._zkCloudSlot = cloudSlot;
+        row._zkEngBadge = engBadgeNode;
+        row._zkCardOrigin = cardOrigin || null;
+      }
+    }
+
+    function appendBotResponseBubble(data, cardOrigin) {
+      if (!msgListEl) return null;
+      const row = el("div", "zk-msg zk-msg-bot");
+      const cid = (cardOrigin && cardOrigin.cardId) || `zk-card-${++nextCardSeq}`;
+      row.setAttribute("data-card-id", cid);
+      const avWrap = el("div", "zk-msg-av");
+      avWrap.appendChild(makeAvatarImg("zk-av-img", 30));
+      row.appendChild(avWrap);
+
+      const bubble = el("div", "zk-bubble zk-bubble-bot");
+      renderBotBubbleContents(bubble, data, cardOrigin, row);
 
       row.appendChild(bubble);
       msgListEl.appendChild(row);
+      recordTranscriptEntry({
+        kind: "bot",
+        cardId: cid,
+        data: clonePlainObject(data),
+        originMeta: cardOrigin
+          ? {
+              intent: cardOrigin.intent || "",
+              queryScope: clonePlainObject(cardOrigin.queryScope),
+              origFilters: clonePlainObject(cardOrigin.origFilters),
+              turnTs: cardOrigin.turnTs || 0,
+              channel: cardOrigin.channel || "auto",
+            }
+          : null,
+      });
       scrollRowIntoView(row);
       return row;
     }
@@ -1011,7 +1443,14 @@
     function renderCloudBar() {
       if (!cloudBarEl) return;
       cloudBarEl.replaceChildren();
-      if (isDemoMode() || isOfflineStandalone() || !cloudStatus) {
+      if (
+        isLoggingOut ||
+        isDemoMode() ||
+        isOfflineStandalone() ||
+        isRestrictedLensActive() ||
+        getActiveLensRole() === "sales" ||
+        !cloudStatus
+      ) {
         cloudBarEl.classList.add("hidden");
         return;
       }
@@ -1049,7 +1488,10 @@
             const b = el("button", `zk-cloud-mode-btn${selectedChannel === m.id ? " is-active" : ""}`, m.label);
             b.type = "button";
             b.addEventListener("click", () => {
-              selectedChannel = m.id;
+              if (selectedChannel !== m.id) {
+                selectedChannel = m.id;
+                channelSwitchedSinceLatestCard = true;
+              }
               renderCloudBar();
             });
             modeGroup.appendChild(b);
@@ -1139,7 +1581,10 @@
         const b = el("button", `zk-cloud-mode-btn${selectedChannel === m.id ? " is-active" : ""}`, m.label);
         b.type = "button";
         b.addEventListener("click", () => {
-          selectedChannel = m.id;
+          if (selectedChannel !== m.id) {
+            selectedChannel = m.id;
+            channelSwitchedSinceLatestCard = true;
+          }
           renderCloudBar();
         });
         modeGroup.appendChild(b);
@@ -1149,32 +1594,100 @@
     }
 
     async function refreshCloudStatus() {
-      if (isDemoMode() || isOfflineStandalone()) {
+      const mySeq = ++cloudStatusReqSeq;
+      if (
+        isLoggingOut ||
+        isDemoMode() ||
+        isOfflineStandalone() ||
+        isRestrictedLensActive() ||
+        getActiveLensRole() === "sales"
+      ) {
         cloudStatus = null;
         renderCloudBar();
-        return;
+        return false;
       }
       const api = getApi();
-      if (!api || typeof api.get !== "function") return;
+      if (!api || typeof api.get !== "function") return false;
+      const myEpoch = sessionEpoch;
+      const myRole = getEffectiveRole();
+      const myLens = getActiveLensRole();
+      const reqStartClock = ++walletClock;
+      const isStaleStatusCall = () =>
+        isLoggingOut ||
+        mySeq !== cloudStatusReqSeq ||
+        myEpoch !== sessionEpoch ||
+        myRole !== getEffectiveRole() ||
+        myLens !== getActiveLensRole() ||
+        isRestrictedLensActive() ||
+        getActiveLensRole() === "sales";
       try {
-        cloudStatus = await api.get("/api/workbench/advisor/cloud/status");
+        const nextStatus = await api.get(withRoleLensQuery("/api/workbench/advisor/cloud/status"));
+        if (isStaleStatusCall()) {
+          return false;
+        }
+        if (
+          nextStatus &&
+          nextStatus.wallet &&
+          typeof nextStatus.wallet.balance_credits === "number"
+        ) {
+          if (reqStartClock > latestSettledWalletClock) {
+            settledWalletBalance = nextStatus.wallet.balance_credits;
+            latestSettledWalletClock = ++walletClock;
+          } else if (settledWalletBalance !== null) {
+            nextStatus.wallet.balance_credits = settledWalletBalance;
+          }
+        }
+        cloudStatus = nextStatus;
         renderCloudBar();
+        return true;
       } catch (_e) {
+        if (isStaleStatusCall()) {
+          return false;
+        }
         cloudStatus = null;
         renderCloudBar();
+        return false;
       }
     }
 
     function closeCloudModal() {
-      if (cloudModalEl && cloudModalEl.parentNode) {
+      if (
+        cloudModalEl &&
+        cloudModalEl.parentNode &&
+        typeof cloudModalEl.parentNode.removeChild === "function"
+      ) {
         cloudModalEl.parentNode.removeChild(cloudModalEl);
+      } else if (cloudModalEl && typeof cloudModalEl.remove === "function") {
+        cloudModalEl.remove();
       }
       cloudModalEl = null;
     }
 
     function openCloudModal(initialTab) {
       closeCloudModal();
+      if (
+        isLoggingOut ||
+        isDemoMode() ||
+        isOfflineStandalone() ||
+        isRestrictedLensActive() ||
+        getActiveLensRole() === "sales"
+      ) {
+        return;
+      }
       const api = getApi();
+      const modalEpoch = sessionEpoch;
+      const modalRole = getEffectiveRole();
+      const modalLens = getActiveLensRole();
+      function isModalIdentityValid() {
+        return (
+          !isLoggingOut &&
+          modalEpoch === sessionEpoch &&
+          modalRole === getEffectiveRole() &&
+          modalLens === getActiveLensRole() &&
+          !isRestrictedLensActive() &&
+          getActiveLensRole() !== "sales"
+        );
+      }
       const initStatus = cloudStatus || {};
       let activeTab = initialTab === "byok" ? "byok" : "cloud";
 
@@ -1255,8 +1768,12 @@
             urlInp.className = "zk-fb-input";
             urlInp.type = "url";
             urlInp.value = status.cloud_base_url || "";
-            urlInp.placeholder = "云端服务地址（安装包已内置时可留空）";
+            urlInp.placeholder = "云端服务地址（https://...，安装包已内置时可留空）";
             if (!status.cloud_base_url) {
+              const urlHint = status.cloud_url_hint || promo.manifest_hint || "";
+              if (urlHint) {
+                bodyHost.appendChild(el("p", "zk-cmodal-p zk-cmodal-hint", urlHint));
+              }
               bodyHost.appendChild(urlInp);
             }
 
@@ -1272,7 +1789,10 @@
             const actBtn = el("button", "zk-cloud-cta-btn is-primary", "立即激活并领取 2,000 积分");
             actBtn.type = "button";
             actBtn.addEventListener("click", async () => {
-              if (!api) return;
+              if (!api || !isModalIdentityValid()) {
+                closeCloudModal();
+                return;
+              }
               actBtn.disabled = true;
               try {
                 const res = await api.post("/api/workbench/advisor/cloud/activate", {
@@ -1316,7 +1836,10 @@
             const redBtn = el("button", "zk-cloud-cta-btn is-primary", "兑换充值码");
             redBtn.type = "button";
             redBtn.addEventListener("click", async () => {
-              if (!api) return;
+              if (!api || !isModalIdentityValid()) {
+                closeCloudModal();
+                return;
+              }
               redBtn.disabled = true;
               try {
                 const res = await api.post("/api/workbench/advisor/cloud/redeem", {
@@ -1346,12 +1869,19 @@
                 el("span", "", "允许毛利/效期/成本类提问也发送脱敏比例信号给云端专家分析（默认仅本机直查）"),
               );
               waivCb.addEventListener("change", async () => {
-                if (!api) return;
+                if (!api || !isModalIdentityValid()) {
+                  waivCb.checked = !waivCb.checked;
+                  closeCloudModal();
+                  return;
+                }
                 const nextChecked = Boolean(waivCb.checked);
+                const settingsBody = {
+                  cloud_sensitive_signal_waiver: nextChecked,
+                };
+                if (selectedRoleLens) settingsBody.role_lens = selectedRoleLens;
                 try {
-                  await api.post("/api/workbench/advisor/cloud/settings", {
-                    cloud_sensitive_signal_waiver: nextChecked,
-                  });
+                  await api.post("/api/workbench/advisor/cloud/settings", settingsBody);
+                  if (!isModalIdentityValid()) return;
                   showFeedback("隐私授权设置已保存", false);
                   await refreshCloudStatus();
                 } catch (e) {
@@ -1391,13 +1921,19 @@
               const capSaveBtn = el("button", "zk-cloud-cta-btn", "保存免确认设置");
               capSaveBtn.type = "button";
               capSaveBtn.addEventListener("click", async () => {
-                if (!api) return;
+                if (!api || !isModalIdentityValid()) {
+                  closeCloudModal();
+                  return;
+                }
                 capSaveBtn.disabled = true;
+                const capBody = {
+                  admin_auto_expert_enabled: Boolean(autoExpCb.checked),
+                  admin_auto_expert_daily_cap: Math.max(0, Math.round(Number(capInp.value) || 0)),
+                };
+                if (selectedRoleLens) capBody.role_lens = selectedRoleLens;
                 try {
-                  await api.post("/api/workbench/advisor/cloud/settings", {
-                    admin_auto_expert_enabled: Boolean(autoExpCb.checked),
-                    admin_auto_expert_daily_cap: Math.max(0, Math.round(Number(capInp.value) || 0)),
-                  });
+                  await api.post("/api/workbench/advisor/cloud/settings", capBody);
+                  if (!isModalIdentityValid()) return;
                   showFeedback("专家免确认设置已保存", false);
                   await refreshCloudStatus();
                 } catch (e) {
@@ -1479,7 +2015,10 @@
           const testBtn = el("button", "zk-cloud-cta-btn", "测试连接");
           testBtn.type = "button";
           testBtn.addEventListener("click", async () => {
-            if (!api) return;
+            if (!api || !isModalIdentityValid()) {
+              closeCloudModal();
+              return;
+            }
             testBtn.disabled = true;
             try {
               const r = await api.post("/api/workbench/advisor/cloud/byok-test", {
@@ -1505,7 +2044,10 @@
             if (disableBtn) disableBtn.disabled = busy;
           };
           saveBtn.addEventListener("click", async () => {
-            if (!api) return;
+            if (!api || !isModalIdentityValid()) {
+              closeCloudModal();
+              return;
+            }
             setByokBusy(true);
             try {
               await api.post("/api/workbench/advisor/cloud/byok", {
@@ -1532,7 +2074,10 @@
             disableBtn = el("button", "zk-cloud-cta-btn", "停用自有模型");
             disableBtn.type = "button";
             disableBtn.addEventListener("click", async () => {
-              if (!api) return;
+              if (!api || !isModalIdentityValid()) {
+                closeCloudModal();
+                return;
+              }
               setByokBusy(true);
               try {
                 await api.post("/api/workbench/advisor/cloud/byok", {
@@ -1579,66 +2124,456 @@
       cloudModalEl = overlay;
     }
 
-    async function pollCloudAdvisorResult(jobToken, pendingRow, initialDelayMs) {
-      const mySeq = ++activePollSeq;
-      const api = getApi();
-      if (!api || typeof api.get !== "function") return;
-      const clearPending = () => {
-        if (pendingRow && pendingRow.parentNode) {
-          pendingRow.parentNode.removeChild(pendingRow);
-        }
-      };
-      let delay = Math.min(10000, Math.max(800, Number(initialDelayMs) || 1500));
-      let consecutiveErrors = 0;
-      for (let attempt = 0; attempt < 45; attempt++) {
-        await new Promise((resolve) => setTimeout(resolve, delay));
-        if (mySeq !== activePollSeq) {
-          clearPending();
-          return;
-        }
-        try {
-          const poll = await api.get(`/api/workbench/advisor/cloud/jobs/${encodeURIComponent(jobToken)}`);
-          consecutiveErrors = 0;
-          if (mySeq !== activePollSeq) {
-            clearPending();
-            return;
-          }
-          if (poll.status === "running") {
-            delay = Math.min(10000, Math.max(1000, Number(poll.poll_after_ms) || 1500));
-            continue;
-          }
-          if (poll.status === "ready" && poll.response) {
-            clearPending();
-            appendBotResponseBubble(poll.response);
-            if (cloudStatus && cloudStatus.wallet && typeof poll.balance_credits === "number") {
-              cloudStatus.wallet.balance_credits = poll.balance_credits;
-              renderCloudBar();
-            }
-            return;
-          }
-          if (poll.status === "failed" && poll.response) {
-            clearPending();
-            const failedResp = Object.assign({}, poll.response);
-            if (poll.message) {
-              failedResp.disclosure = [failedResp.disclosure, poll.message].filter(Boolean).join(" · ");
-            }
-            appendBotResponseBubble(failedResp);
-            return;
-          }
-          clearPending();
-          appendErrorBubble(poll.message || "云端分析未能完成（费用以账户明细为准），请重试");
-          return;
-        } catch (_err) {
-          consecutiveErrors += 1;
-          if (consecutiveErrors >= 3) {
-            clearPending();
-            appendErrorBubble("云端结果取回中断，已保留您的本机确定性账本结论");
-            return;
-          }
+    function setCardCloudSlotStatus(targetRow, badgeLabel, statusMsg, refetchFn) {
+      if (!targetRow) return;
+      if (targetRow._zkEngBadge && badgeLabel) {
+        targetRow._zkEngBadge.className = "zk-b-eng zk-eng-sql";
+        targetRow._zkEngBadge.textContent = badgeLabel;
+      }
+      const slot = targetRow._zkCloudSlot;
+      if (!slot) return;
+      slot.replaceChildren();
+      slot.classList.remove("hidden");
+      slot.appendChild(el("div", "zk-cloud-cta-msg", statusMsg));
+      if (typeof refetchFn === "function") {
+        const btnWrap = el("div", "zk-cloud-cta-btns");
+        const refetchBtn = el("button", "zk-cloud-cta-btn zk-job-refetch-btn", "重新取回");
+        refetchBtn.type = "button";
+        refetchBtn.addEventListener("click", () => {
+          refetchBtn.disabled = true;
+          refetchFn(refetchBtn);
+        });
+        btnWrap.appendChild(refetchBtn);
+        slot.appendChild(btnWrap);
+      }
+    }
+
+    function overlayScopeDatesOnFilters(baseFilters, scopeObj) {
+      const clean = sanitizeCeilingFilters(baseFilters);
+      if (scopeObj && typeof scopeObj === "object") {
+        if (scopeObj.period_start) clean.period_start = String(scopeObj.period_start);
+        if (scopeObj.period_end) clean.period_end = String(scopeObj.period_end);
+        if (scopeObj.as_of_date) clean.as_of_date = String(scopeObj.as_of_date);
+      }
+      return clean;
+    }
+
+    function applyCompletedJobPayloadToCard(targetRow, poll, cardOrigin) {
+      if (isLoggingOut || !targetRow || !targetRow._zkBubble || !poll || !poll.response) return;
+      const effOrigin = (targetRow && targetRow._zkCardOrigin) || cardOrigin;
+      if (
+        poll.response.role &&
+        String(poll.response.role) !== getActiveLensRole() &&
+        isRestrictedLensActive()
+      ) {
+        return;
+      }
+      if (effOrigin && poll.response.query_scope && typeof poll.response.query_scope === "object") {
+        effOrigin.queryScope = clonePlainObject(poll.response.query_scope);
+        if (effOrigin.isRecovered) {
+          effOrigin.origFilters = overlayScopeDatesOnFilters(
+            effOrigin.origFilters,
+            poll.response.query_scope,
+          );
         }
       }
-      clearPending();
-      appendErrorBubble("云端深度研判等待超时，请稍后重试或先参考上方本机账本数字");
+      if (effOrigin && effOrigin.cloudJobId && jobCardsByJobId.has(effOrigin.cloudJobId)) {
+        const reg = jobCardsByJobId.get(effOrigin.cloudJobId);
+        reg.settled = true;
+        reg.polling = false;
+      }
+      let respToRender = poll.response;
+      const origLocal = targetRow._zkInitialLocalReply || "";
+      if (origLocal) {
+        const nextReply = String(poll.response.reply || "");
+        const nextBullets = Array.isArray(poll.response.bullets) ? poll.response.bullets : [];
+        const combinedBullets = nextBullets.join("\n");
+        if (!nextReply.includes(origLocal) && !combinedBullets.includes(origLocal)) {
+          respToRender = Object.assign({}, poll.response, {
+            bullets: [`【本机核验】${origLocal}`].concat(nextBullets),
+          });
+        }
+      }
+      renderBotBubbleContents(targetRow._zkBubble, respToRender, effOrigin, targetRow);
+      updateTranscriptBotEntry(
+        targetRow.getAttribute("data-card-id") || (effOrigin && effOrigin.cardId) || "",
+        respToRender,
+        effOrigin,
+      );
+      scrollRowIntoView(targetRow);
+      if (typeof poll.balance_credits === "number") {
+        const submitClk = Number((effOrigin && effOrigin.walletSubmitClock) || 0);
+        if (settledWalletBalance === null || submitClk > latestSettledWalletClock) {
+          settledWalletBalance = poll.balance_credits;
+          latestSettledWalletClock = ++walletClock;
+        } else {
+          settledWalletBalance = Math.min(settledWalletBalance, poll.balance_credits);
+        }
+        if (cloudStatus && cloudStatus.wallet) {
+          cloudStatus.wallet.balance_credits = settledWalletBalance;
+          renderCloudBar();
+        }
+      }
+    }
+
+    async function fetchSingleCloudJobResult(jobToken, targetRow, cardOrigin, myEpoch) {
+      const api = getApi();
+      if (
+        isLoggingOut ||
+        !api ||
+        typeof api.get !== "function" ||
+        myEpoch !== sessionEpoch
+      ) {
+        return null;
+      }
+      const expectedLens = (cardOrigin && cardOrigin.roleLens) || getActiveLensRole();
+      if (
+        isRestrictedLensActive() ||
+        getActiveLensRole() === "sales" ||
+        getActiveLensRole() !== expectedLens
+      ) {
+        return { terminal: true };
+      }
+      if (isOfflineStandalone()) {
+        setCardCloudSlotStatus(
+          targetRow,
+          "本机账本直查",
+          "当前处于离线/零出网锁定环境，暂停远程取回，已保留上方本机账本结论。",
+          null,
+        );
+        return { terminal: true };
+      }
+      const poll = await api.get(
+        withRoleLensQuery(`/api/workbench/advisor/cloud/jobs/${encodeURIComponent(jobToken)}`),
+      );
+      if (
+        isLoggingOut ||
+        myEpoch !== sessionEpoch ||
+        isRestrictedLensActive() ||
+        getActiveLensRole() === "sales" ||
+        getActiveLensRole() !== expectedLens
+      ) {
+        return { terminal: true };
+      }
+      if (!poll || poll.status === "running") {
+        return {
+          terminal: false,
+          pollAfterMs: Math.min(10000, Math.max(1000, Number(poll && poll.poll_after_ms) || 1500)),
+        };
+      }
+      if (poll.status === "ready" && poll.response) {
+        applyCompletedJobPayloadToCard(targetRow, poll, cardOrigin);
+        return { terminal: true };
+      }
+      const effOrigin = (targetRow && targetRow._zkCardOrigin) || cardOrigin;
+      if (effOrigin && effOrigin.cloudJobId && jobCardsByJobId.has(effOrigin.cloudJobId)) {
+        const reg = jobCardsByJobId.get(effOrigin.cloudJobId);
+        reg.settled = true;
+        reg.polling = false;
+      }
+      if (poll.status === "failed") {
+        if (poll.response && targetRow && targetRow._zkBubble) {
+          const failedResp = Object.assign({}, poll.response);
+          if (poll.message) {
+            failedResp.disclosure = [failedResp.disclosure, poll.message].filter(Boolean).join(" · ");
+          }
+          renderBotBubbleContents(targetRow._zkBubble, failedResp, effOrigin, targetRow);
+        }
+        setCardCloudSlotStatus(
+          targetRow,
+          "本机账本直查",
+          poll.message || "云端专家分析未能完成，已保留本机确定性结论（费用以账户明细为准）",
+          null,
+        );
+        return { terminal: true };
+      }
+      setCardCloudSlotStatus(
+        targetRow,
+        "本机账本直查",
+        poll.message || "云端任务已过交付期或不可恢复，已保留上方本机结论（未自动重购，费用以账户明细为准）",
+        null,
+      );
+      return { terminal: true };
+    }
+
+    async function pollCloudAdvisorResult(jobToken, pendingRow, initialDelayMs, cardOrigin) {
+      const api = getApi();
+      if (!api || typeof api.get !== "function" || !jobToken || !pendingRow) return;
+      if (isOfflineStandalone()) {
+        setCardCloudSlotStatus(
+          pendingRow,
+          "本机账本直查",
+          "当前处于离线/零出网锁定环境，未发起远程轮询，已保留本机账本结论。",
+          null,
+        );
+        return;
+      }
+      const myEpoch = sessionEpoch;
+      const pollKey = `${(cardOrigin && cardOrigin.cardId) || "card"}:${jobToken}`;
+      if (activeJobPolls.has(pollKey)) {
+        const prev = activeJobPolls.get(pollKey);
+        prev.cancelled = true;
+        if (prev.timerId) clearTimeout(prev.timerId);
+      }
+      const entry = { cancelled: false, timerId: null };
+      activeJobPolls.set(pollKey, entry);
+
+      const makeManualRefetch = () => async (btnEl) => {
+        if (myEpoch !== sessionEpoch) return;
+        setCardCloudSlotStatus(
+          pendingRow,
+          "云端结果取回中…",
+          "正在取回原已受理任务结果（不重复扣费）…",
+          null,
+        );
+        try {
+          const res = await fetchSingleCloudJobResult(jobToken, pendingRow, cardOrigin, myEpoch);
+          if (myEpoch !== sessionEpoch) return;
+          if (res && !res.terminal) {
+            setCardCloudSlotStatus(
+              pendingRow,
+              "本机账本直查",
+              "云端专家仍在研判中，已保留本机确定性结论，您可稍后再次点重新取回（不重购）。",
+              makeManualRefetch(),
+            );
+          }
+        } catch (err) {
+          if (myEpoch !== sessionEpoch) return;
+          if (btnEl) btnEl.disabled = false;
+          const errMsg = err && err.message ? String(err.message) : "";
+          setCardCloudSlotStatus(
+            pendingRow,
+            "本机账本直查",
+            errMsg
+              ? `取回暂未成功（${errMsg}），已保留本机结论，未重复扣费。`
+              : "云端结果暂未取回，已保留本机确定性结论（未重复扣费）。",
+            makeManualRefetch(),
+          );
+        }
+      };
+
+      let delay = Math.min(10000, Math.max(800, Number(initialDelayMs) || 1500));
+      let consecutiveErrors = 0;
+      try {
+        for (let attempt = 0; attempt < 45; attempt++) {
+          await new Promise((resolve) => {
+            entry.timerId = setTimeout(() => {
+              entry.timerId = null;
+              resolve();
+            }, delay);
+          });
+          if (entry.cancelled || myEpoch !== sessionEpoch) {
+            return;
+          }
+          try {
+            const step = await fetchSingleCloudJobResult(jobToken, pendingRow, cardOrigin, myEpoch);
+            if (entry.cancelled || myEpoch !== sessionEpoch) return;
+            consecutiveErrors = 0;
+            if (!step || step.terminal) {
+              return;
+            }
+            delay = step.pollAfterMs;
+          } catch (err) {
+            if (entry.cancelled || myEpoch !== sessionEpoch) return;
+            const errTxt = err && err.message ? String(err.message) : "";
+            if (
+              errTxt.includes("零外传") ||
+              errTxt.includes("zero_egress") ||
+              errTxt.includes("无权取回") ||
+              errTxt.includes("岗位已变更") ||
+              errTxt.includes("可见范围已变更")
+            ) {
+              setCardCloudSlotStatus(
+                pendingRow,
+                "本机账本直查",
+                `${errTxt}（已停止远程轮询并保留本机确定性结论）`,
+                null,
+              );
+              return;
+            }
+            consecutiveErrors += 1;
+            if (consecutiveErrors >= 3) {
+              setCardCloudSlotStatus(
+                pendingRow,
+                "本机账本直查",
+                "云端结果取回暂遇网络中断，已完整保留上方本机确定性结论（可点重新取回，不重购）。",
+                makeManualRefetch(),
+              );
+              return;
+            }
+          }
+        }
+        if (!entry.cancelled && myEpoch === sessionEpoch) {
+          setCardCloudSlotStatus(
+            pendingRow,
+            "本机账本直查",
+            "云端深度研判等待超时，已保留上方本机账本结论（可稍后点击重新取回，绝不重复购买）。",
+            makeManualRefetch(),
+          );
+        }
+      } finally {
+        if (activeJobPolls.get(pollKey) === entry) {
+          activeJobPolls.delete(pollKey);
+        }
+      }
+    }
+
+    function renderRecoverMoreButton() {
+      if (!msgListEl) return;
+      Array.from(msgListEl.children || []).forEach((ch) => {
+        if (ch && String(ch.className || "").includes("zk-recover-more-row")) {
+          msgListEl.removeChild(ch);
+        }
+      });
+      if (!nextRecoveryCursor || isLoggingOut) return;
+      const curToLoad = nextRecoveryCursor;
+      const moreRow = el("div", "zk-msg zk-msg-bot zk-recover-more-row");
+      const moreBtn = el("button", "zk-cloud-cta-btn zk-recover-more-btn", "加载更多历史分析");
+      moreBtn.type = "button";
+      moreBtn.addEventListener("click", () => {
+        moreBtn.disabled = true;
+        recoverRecentCloudJobs(curToLoad);
+      });
+      moreRow.appendChild(moreBtn);
+      msgListEl.appendChild(moreRow);
+    }
+
+    async function recoverRecentCloudJobs(cursorOpt) {
+      if (
+        isLoggingOut ||
+        isDemoMode() ||
+        isOfflineStandalone() ||
+        isRestrictedLensActive() ||
+        getActiveLensRole() === "sales"
+      ) {
+        return;
+      }
+      const api = getApi();
+      if (!api || typeof api.get !== "function") return;
+      const myEpoch = sessionEpoch;
+      const expectedRole = getEffectiveRole();
+      const expectedLens = getActiveLensRole();
+      const cursorParam =
+        typeof cursorOpt === "string" && cursorOpt.trim()
+          ? `?cursor=${encodeURIComponent(cursorOpt.trim())}`
+          : "";
+      try {
+        const res = await api.get(
+          withRoleLensQuery(`/api/workbench/advisor/cloud/jobs-recent${cursorParam}`),
+        );
+        if (
+          isLoggingOut ||
+          myEpoch !== sessionEpoch ||
+          getEffectiveRole() !== expectedRole ||
+          isRestrictedLensActive() ||
+          getActiveLensRole() !== expectedLens ||
+          !res ||
+          !Array.isArray(res.items)
+        ) {
+          return;
+        }
+        res.items.forEach((item) => {
+          if (!item || !item.cloud_job_id) return;
+          const jid = String(item.cloud_job_id);
+          if (recoveredJobIds.has(jid) || jobCardsByJobId.has(jid)) {
+            recoveredJobIds.add(jid);
+            return;
+          }
+          const itemRole =
+            (item.response && item.response.role) ||
+            (item.local_draft && item.local_draft.role) ||
+            "";
+          if (itemRole && String(itemRole) !== expectedLens) {
+            return;
+          }
+          recoveredJobIds.add(jid);
+          const curFilters =
+            ctx && typeof ctx.getFilters === "function" ? { ...(ctx.getFilters() || {}) } : {};
+          const recOpts = {
+            updateLatestManual: false,
+            isRecovered: true,
+            cloudJobId: jid,
+            turnTsOverride:
+              typeof item.created_at_ts === "number" && item.created_at_ts > 0
+                ? item.created_at_ts
+                : null,
+          };
+          if (item.context_missing) {
+            const infoData = {
+              intent: "overview",
+              intent_label: "历史任务状态",
+              engine_mode: "deterministic",
+              reply:
+                item.message ||
+                "检测到近期已受理任务，本机临时密钥已失效，未自动重购，费用状态请以账户明细为准。",
+              metrics: [],
+              bullets: [],
+              doc_refs: [],
+              actions: [],
+              suggestions: [],
+              disclosure: "刷新恢复核查 · 零自动重购",
+            };
+            const row = appendBotResponseBubble(infoData, null);
+            jobCardsByJobId.set(jid, { row, origin: null, polling: false, settled: true });
+            return;
+          }
+          if (item.status === "running" && item.recovery_token) {
+            const draftData =
+              item.local_draft && typeof item.local_draft === "object"
+                ? Object.assign({}, item.local_draft, { engine_mode: "cloud_expert_pending" })
+                : {
+                    intent: "overview",
+                    intent_label: "恢复云端任务",
+                    engine_mode: "cloud_expert_pending",
+                    cloud_actual_tier: item.mode || "standard",
+                    reply: "已恢复刷新前已受理的云端专家任务，正在取回结果…",
+                    metrics: [],
+                    bullets: [],
+                    doc_refs: [],
+                    actions: [],
+                    suggestions: [],
+                    disclosure: "刷新恢复 · 未重复扣费",
+                  };
+            const recFilters = overlayScopeDatesOnFilters(curFilters, draftData.query_scope);
+            const recOrigin = makeCardOriginFromResponse(
+              draftData,
+              recFilters,
+              null,
+              selectedChannel,
+              expectedLens,
+              recOpts,
+            );
+            const row = appendBotResponseBubble(draftData, recOrigin);
+            jobCardsByJobId.set(jid, { row, origin: recOrigin, polling: true, settled: false });
+            pollCloudAdvisorResult(item.recovery_token, row, 800, recOrigin);
+            return;
+          }
+          if ((item.status === "ready" || item.status === "failed") && item.response) {
+            const recFilters = overlayScopeDatesOnFilters(
+              curFilters,
+              (item.response && item.response.query_scope) ||
+                (item.local_draft && item.local_draft.query_scope),
+            );
+            const recOrigin = makeCardOriginFromResponse(
+              item.response,
+              recFilters,
+              null,
+              selectedChannel,
+              expectedLens,
+              recOpts,
+            );
+            const row = appendBotResponseBubble(item.response, recOrigin);
+            jobCardsByJobId.set(jid, { row, origin: recOrigin, polling: false, settled: true });
+          }
+        });
+        nextRecoveryCursor =
+          res.has_more && typeof res.next_cursor === "string" && res.next_cursor
+            ? res.next_cursor
+            : null;
+        renderRecoverMoreButton();
+      } catch (_e) {
+        /* 恢复探测失败不阻断本机正常查账 */
+      }
     }
 
     function appendErrorBubble(msg) {
@@ -1655,8 +2590,200 @@
       scrollRowIntoView(row);
     }
 
-    async function sendConfirmedCloudDiagnosis(cta, chosenTier, statusNoteEl, actionBtns) {
-      if (!cta || sending) return;
+    function makeCardOriginFromResponse(res, ceilingFilters, payload, effChannel, lensRole, opts) {
+      const qsObj =
+        res && res.query_scope && typeof res.query_scope === "object"
+          ? clonePlainObject(res.query_scope)
+          : null;
+      const turnTs =
+        opts && typeof opts.turnTsOverride === "number" && opts.turnTsOverride > 0
+          ? opts.turnTsOverride
+          : Math.floor(Date.now() / 1000);
+      const textDir = detectTextLocalOrFreeDirective(payload && payload.message);
+      const forbidRemote = Boolean(
+        (qsObj && qsObj.forbid_remote) ||
+          (res && (res.forbid_remote || res.forbid_cloud)) ||
+          (payload && payload.forbid_remote) ||
+          textDir.forbidRemote,
+      );
+      const forbidPaid = Boolean(
+        forbidRemote ||
+          (qsObj && qsObj.forbid_paid) ||
+          (res && res.forbid_paid) ||
+          (payload && payload.forbid_paid) ||
+          textDir.forbidPaid,
+      );
+      const forbidPolish = Boolean(
+        forbidPaid ||
+          (qsObj && qsObj.forbid_polish) ||
+          (res && res.forbid_polish) ||
+          (payload && payload.forbid_polish),
+      );
+      if (qsObj) {
+        if (forbidRemote) qsObj.forbid_remote = true;
+        if (forbidPaid) qsObj.forbid_paid = true;
+        if (forbidPolish) qsObj.forbid_polish = true;
+      }
+      const cloudJobId =
+        (opts && opts.cloudJobId && String(opts.cloudJobId)) ||
+        (res && res.cloud_job_id && String(res.cloud_job_id)) ||
+        "";
+      const isRecovered = Boolean(opts && opts.isRecovered);
+      const cleanOrigFilters = isRecovered
+        ? overlayScopeDatesOnFilters(ceilingFilters, qsObj)
+        : sanitizeCeilingFilters(ceilingFilters);
+      const origin = {
+        cardId: `zk-card-${++nextCardSeq}`,
+        cloudJobId,
+        isRecovered,
+        walletSubmitClock: ++walletClock,
+        sessionEpoch,
+        intent: res && res.intent ? String(res.intent) : "",
+        queryScope: qsObj,
+        origFilters: cleanOrigFilters,
+        turnTs,
+        effectiveRole: getEffectiveRole(),
+        roleLens: lensRole || getActiveLensRole(),
+        demoRoleFocus: (payload && payload.demo_role_focus) || "",
+        selectedRoleLens: (payload && payload.role_lens) || "",
+        channel: effChannel || selectedChannel || "auto",
+        forbidRemote,
+        forbidPaid,
+        forbidPolish,
+      };
+      const updateManual = !opts || opts.updateLatestManual !== false;
+      if (updateManual && origin.intent && origin.queryScope) {
+        latestCardOrigin = origin;
+        lastTurnIntent = origin.intent;
+        lastTurnScope = origin.queryScope;
+        lastTurnTs = origin.turnTs;
+        channelSwitchedSinceLatestCard = false;
+      }
+      return origin;
+    }
+
+    function bindOrAppendChatResultCard(res, newOrigin, targetRow) {
+      const jid = res && res.cloud_job_id ? String(res.cloud_job_id) : "";
+      const isPendingJob = Boolean(
+        res && res.engine_mode === "cloud_expert_pending" && res.cloud_job_token,
+      );
+      if (jid && jobCardsByJobId.has(jid)) {
+        const existing = jobCardsByJobId.get(jid);
+        recoveredJobIds.add(jid);
+        existing.origin = newOrigin;
+        if (existing.row && existing.row.parentNode === msgListEl) {
+          existing.row._zkCardOrigin = newOrigin;
+          if (!existing.settled && existing.row._zkBubble) {
+            renderBotBubbleContents(existing.row._zkBubble, res, newOrigin, existing.row);
+            updateTranscriptBotEntry(
+              existing.row.getAttribute("data-card-id") || newOrigin.cardId,
+              res,
+              newOrigin,
+            );
+          }
+          if (isPendingJob && !existing.polling && !existing.settled) {
+            existing.polling = true;
+            pollCloudAdvisorResult(
+              res.cloud_job_token,
+              existing.row,
+              res.cloud_poll_after_ms,
+              newOrigin,
+            );
+          }
+          scrollRowIntoView(existing.row);
+          return existing.row;
+        }
+      }
+      if (targetRow && targetRow._zkBubble && targetRow.parentNode === msgListEl) {
+        const prevCardId = targetRow.getAttribute("data-card-id") || "";
+        if (newOrigin && newOrigin.cardId) {
+          targetRow.setAttribute("data-card-id", newOrigin.cardId);
+        }
+        targetRow._zkCardOrigin = newOrigin;
+        renderBotBubbleContents(targetRow._zkBubble, res, newOrigin, targetRow);
+        if (prevCardId) {
+          const bucket = lensTranscripts.get(getCurrentLensKey());
+          if (bucket && Array.isArray(bucket.entries)) {
+            for (let i = bucket.entries.length - 1; i >= 0; i -= 1) {
+              if (bucket.entries[i] && bucket.entries[i].cardId === prevCardId) {
+                bucket.entries[i].cardId = (newOrigin && newOrigin.cardId) || prevCardId;
+                break;
+              }
+            }
+          }
+        }
+        updateTranscriptBotEntry(
+          targetRow.getAttribute("data-card-id") || (newOrigin && newOrigin.cardId) || "",
+          res,
+          newOrigin,
+        );
+        if (jid) {
+          recoveredJobIds.add(jid);
+          jobCardsByJobId.set(jid, {
+            row: targetRow,
+            origin: newOrigin,
+            polling: isPendingJob,
+            settled: !isPendingJob,
+          });
+        }
+        if (isPendingJob) {
+          pollCloudAdvisorResult(res.cloud_job_token, targetRow, res.cloud_poll_after_ms, newOrigin);
+        } else if (res && res.cloud_cta && res.cloud_cta.kind === "tariff_changed") {
+          refreshCloudStatus();
+        }
+        scrollRowIntoView(targetRow);
+        return targetRow;
+      }
+      const addedRow = appendBotResponseBubble(res, newOrigin);
+      if (jid) {
+        recoveredJobIds.add(jid);
+        jobCardsByJobId.set(jid, {
+          row: addedRow,
+          origin: newOrigin,
+          polling: isPendingJob,
+          settled: !isPendingJob,
+        });
+      }
+      if (isPendingJob) {
+        pollCloudAdvisorResult(res.cloud_job_token, addedRow, res.cloud_poll_after_ms, newOrigin);
+      } else if (res && res.cloud_cta && res.cloud_cta.kind === "tariff_changed") {
+        refreshCloudStatus();
+      }
+      return addedRow;
+    }
+
+    async function sendConfirmedCloudDiagnosis(
+      cta,
+      chosenTier,
+      statusNoteEl,
+      actionBtns,
+      cardOrigin,
+      sourceRow,
+    ) {
+      if (isLoggingOut || !cta || sending) return;
+      if (
+        cardOrigin &&
+        (cardOrigin.sessionEpoch !== sessionEpoch ||
+          cardOrigin.effectiveRole !== getEffectiveRole() ||
+          cardOrigin.roleLens !== getActiveLensRole())
+      ) {
+        if (statusNoteEl) {
+          statusNoteEl.textContent = "当前岗位视角或会话已切换，旧确认入口已失效，请重新提问。";
+          statusNoteEl.classList.remove("hidden");
+        }
+        return;
+      }
+      if (
+        selectedChannel === "local" ||
+        (cardOrigin && (cardOrigin.forbidRemote || cardOrigin.forbidPaid)) ||
+        (cta._orig_scope && (cta._orig_scope.forbid_remote || cta._orig_scope.forbid_paid))
+      ) {
+        if (statusNoteEl) {
+          statusNoteEl.textContent = "当前已限制为本机直查或禁扣积分，未发起云端扣分请求。";
+          statusNoteEl.classList.remove("hidden");
+        }
+        return;
+      }
       const token =
         chosenTier === "expert" ? cta.expert_confirm_token : cta.standard_confirm_token;
       if (!token) {
@@ -1667,6 +2794,7 @@
         return;
       }
       const myReqSeq = ++activeReqSeq;
+      const myEpoch = sessionEpoch;
       sending = true;
       if (sendBtnEl) sendBtnEl.disabled = true;
       if (statusNoteEl) {
@@ -1685,12 +2813,14 @@
         const filters =
           cta._orig_filters && typeof cta._orig_filters === "object"
             ? { ...cta._orig_filters }
-            : ctx && typeof ctx.getFilters === "function"
-              ? { ...(ctx.getFilters() || {}) }
-              : {};
+            : cardOrigin && cardOrigin.origFilters
+              ? { ...cardOrigin.origFilters }
+              : ctx && typeof ctx.getFilters === "function"
+                ? { ...(ctx.getFilters() || {}) }
+                : {};
         const payload = {
           message: String(cta.original_message || ""),
-          allow_llm_polish: true,
+          allow_llm_polish: false,
           advisor_channel: chosenTier === "expert" ? "cloud_expert" : "cloud_standard",
           trigger_source: "user_confirmed",
           confirm_token: token,
@@ -1700,7 +2830,7 @@
         };
         if (cta.original_intent) payload.intent = String(cta.original_intent);
         if (cta.original_followup_focus) payload.followup_focus = String(cta.original_followup_focus);
-        if (cta._orig_scope) payload.prev_scope = cta._orig_scope;
+        if (cta._orig_scope) payload.prev_scope = clonePlainObject(cta._orig_scope);
         if (cta.original_prev_intent) payload.prev_intent = String(cta.original_prev_intent);
         if (typeof cta.original_prev_turn_ts === "number" && cta.original_prev_turn_ts > 0) {
           payload.prev_turn_ts = cta.original_prev_turn_ts;
@@ -1709,37 +2839,40 @@
         if (cta._orig_role_lens) payload.role_lens = cta._orig_role_lens;
         const qs = buildQueryString(filters);
         const res = await api.post(`/api/workbench/advisor/chat${qs}`, payload);
-        if (myReqSeq !== activeReqSeq) {
+        if (isLoggingOut || myReqSeq !== activeReqSeq || myEpoch !== sessionEpoch) {
           if (typingNode && typingNode.parentNode) typingNode.parentNode.removeChild(typingNode);
           return;
         }
         if (typingNode && typingNode.parentNode) typingNode.parentNode.removeChild(typingNode);
-        if (res && res.intent && res.query_scope) {
-          lastTurnIntent = String(res.intent);
-          lastTurnScope = res.query_scope || null;
-          lastTurnTs = Math.floor(Date.now() / 1000);
-        }
+        const newOrigin = makeCardOriginFromResponse(
+          res,
+          filters,
+          payload,
+          payload.advisor_channel,
+          payload.role_lens || getActiveLensRole(),
+        );
         if (res && res.cloud_cta && typeof res.cloud_cta === "object") {
           res.cloud_cta._orig_filters = filters;
           res.cloud_cta._orig_scope = payload.prev_scope;
           if (payload.demo_role_focus) res.cloud_cta._orig_demo_role_focus = payload.demo_role_focus;
           if (payload.role_lens) res.cloud_cta._orig_role_lens = payload.role_lens;
         }
-        const addedRow = appendBotResponseBubble(res);
-        if (res && res.engine_mode === "cloud_expert_pending" && res.cloud_job_token) {
-          pollCloudAdvisorResult(res.cloud_job_token, addedRow, res.cloud_poll_after_ms);
-        } else if (res && res.cloud_cta && res.cloud_cta.kind === "tariff_changed") {
-          refreshCloudStatus();
-        }
+        bindOrAppendChatResultCard(res, newOrigin, sourceRow);
       } catch (err) {
         if (typingNode && typingNode.parentNode) typingNode.parentNode.removeChild(typingNode);
-        if (myReqSeq !== activeReqSeq) return;
+        if (myReqSeq !== activeReqSeq || myEpoch !== sessionEpoch) return;
         if (Array.isArray(actionBtns)) {
           actionBtns.forEach((b) => {
             b.disabled = false;
           });
         }
-        appendErrorBubble(err && err.message ? err.message : String(err));
+        const errText = err && err.message ? err.message : String(err);
+        if (statusNoteEl) {
+          statusNoteEl.textContent = `发起失败：${errText}`;
+          statusNoteEl.classList.remove("hidden");
+        } else {
+          appendErrorBubble(errText);
+        }
       } finally {
         if (myReqSeq === activeReqSeq) {
           sending = false;
@@ -1749,12 +2882,45 @@
       }
     }
 
-    async function sendQuestion(rawText, explicitIntent, followupFocus) {
+    async function sendQuestion(rawText, explicitIntent, followupFocus, sourceOrigin) {
       const text = String(rawText || "").trim();
-      if (!text || sending) return;
+      if (isLoggingOut || !text || sending) return;
       if (!isOpen) open();
 
+      const isExplicitCardClick =
+        sourceOrigin !== undefined && sourceOrigin !== null && !sourceOrigin.isStarter;
+      if (isExplicitCardClick) {
+        const chk = validateCardOrigin(sourceOrigin, true);
+        if (!chk.ok) {
+          appendErrorBubble(explainInvalidOrigin(chk.reason));
+          return;
+        }
+      }
+
+      const explicitUnlock = isExplicitRestrictionUnlockUtterance(text);
+      const latestChk = validateCardOrigin(latestCardOrigin, true);
+      const latestHasActiveLock = Boolean(
+        latestChk.ok &&
+          latestCardOrigin &&
+          (latestCardOrigin.forbidRemote || latestCardOrigin.forbidPaid) &&
+          !explicitUnlock,
+      );
+      const isExplicitNewTopic =
+        !isExplicitCardClick &&
+        (isExplicitTopicResetUtterance(text) ||
+          (!latestHasActiveLock &&
+            channelSwitchedSinceLatestCard &&
+            !isManualFollowupUtterance(text)));
+
+      let inheritedOrigin = null;
+      if (isExplicitCardClick) {
+        inheritedOrigin = sourceOrigin;
+      } else if ((!sourceOrigin || !sourceOrigin.isStarter) && !isExplicitNewTopic && latestChk.ok) {
+        inheritedOrigin = latestCardOrigin;
+      }
+
       const myReqSeq = ++activeReqSeq;
+      const myEpoch = sessionEpoch;
       appendUserBubble(text);
       if (inputEl) {
         inputEl.value = "";
@@ -1770,21 +2936,60 @@
         if (!api || typeof api.post !== "function") {
           throw new Error("未初始化 API 客户端");
         }
-        const filters =
-          ctx && typeof ctx.getFilters === "function" ? { ...(ctx.getFilters() || {}) } : {};
+        const filters = isExplicitCardClick
+          ? sanitizeCeilingFilters(sourceOrigin.origFilters)
+          : ctx && typeof ctx.getFilters === "function"
+            ? { ...(ctx.getFilters() || {}) }
+            : {};
+        const curTextDir = detectTextLocalOrFreeDirective(text);
+        const cardClickLocal = Boolean(
+          isExplicitCardClick && sourceOrigin && sourceOrigin.channel === "local",
+        );
+        const originForbidsRemote = Boolean(
+          curTextDir.forbidRemote ||
+            (!explicitUnlock &&
+              (cardClickLocal || (inheritedOrigin && inheritedOrigin.forbidRemote))),
+        );
+        const originForbidsPaid = Boolean(
+          originForbidsRemote ||
+            curTextDir.forbidPaid ||
+            (!explicitUnlock && inheritedOrigin && inheritedOrigin.forbidPaid),
+        );
+        const originForbidsPolish = Boolean(
+          originForbidsPaid ||
+            (!explicitUnlock && inheritedOrigin && inheritedOrigin.forbidPolish),
+        );
+        const effChannel = originForbidsRemote ? "local" : (selectedChannel || "auto");
         const payload = {
           message: text,
-          allow_llm_polish: true,
-          advisor_channel: selectedChannel || "auto",
+          allow_llm_polish:
+            effChannel !== "local" &&
+            !originForbidsRemote &&
+            !originForbidsPaid &&
+            !originForbidsPolish,
+          advisor_channel: effChannel,
         };
+        if (isExplicitCardClick) payload.origin_source = "card";
         if (explicitIntent) payload.intent = explicitIntent;
         if (followupFocus) payload.followup_focus = String(followupFocus);
-        if (lastTurnIntent && lastTurnTs > 0) {
-          payload.prev_intent = lastTurnIntent;
-          payload.prev_turn_ts = lastTurnTs;
-          if (lastTurnScope) payload.prev_scope = lastTurnScope;
+        if (originForbidsRemote) payload.forbid_remote = true;
+        if (originForbidsPaid) payload.forbid_paid = true;
+        if (originForbidsPolish) payload.forbid_polish = true;
+        if (inheritedOrigin) {
+          payload.prev_intent = inheritedOrigin.intent;
+          payload.prev_turn_ts = inheritedOrigin.turnTs;
+          if (inheritedOrigin.queryScope) {
+            payload.prev_scope = clonePlainObject(inheritedOrigin.queryScope);
+            if (explicitUnlock) {
+              payload.prev_scope.forbid_remote = false;
+              payload.prev_scope.forbid_paid = false;
+              payload.prev_scope.forbid_polish = false;
+            }
+          }
         }
-        const lensRole = getActiveLensRole();
+        const lensRole = isExplicitCardClick
+          ? sourceOrigin.roleLens || getActiveLensRole()
+          : getActiveLensRole();
         if (isDemoMode()) {
           if (
             lensRole === "boss" ||
@@ -1796,33 +3001,32 @@
             payload.demo_role_focus = lensRole;
             payload.role_lens = lensRole;
           }
+        } else if (isExplicitCardClick && sourceOrigin.selectedRoleLens) {
+          payload.role_lens = sourceOrigin.selectedRoleLens;
         } else if (canSwitchRoleLens() && selectedRoleLens) {
           payload.role_lens = selectedRoleLens;
         }
         const qs = buildQueryString(filters);
         const res = await api.post(`/api/workbench/advisor/chat${qs}`, payload);
         if (typingNode && typingNode.parentNode) typingNode.parentNode.removeChild(typingNode);
-        if (myReqSeq !== activeReqSeq) return;
-        if (res && res.intent && res.query_scope) {
-          lastTurnIntent = String(res.intent);
-          lastTurnScope = res.query_scope || null;
-          lastTurnTs = Math.floor(Date.now() / 1000);
-        }
+        if (isLoggingOut || myReqSeq !== activeReqSeq || myEpoch !== sessionEpoch) return;
+        const newOrigin = makeCardOriginFromResponse(
+          res,
+          filters,
+          payload,
+          effChannel,
+          lensRole,
+        );
         if (res && res.cloud_cta && typeof res.cloud_cta === "object") {
           res.cloud_cta._orig_filters = filters;
           res.cloud_cta._orig_scope = payload.prev_scope;
           if (payload.demo_role_focus) res.cloud_cta._orig_demo_role_focus = payload.demo_role_focus;
           if (payload.role_lens) res.cloud_cta._orig_role_lens = payload.role_lens;
         }
-        const addedRow = appendBotResponseBubble(res);
-        if (res && res.engine_mode === "cloud_expert_pending" && res.cloud_job_token) {
-          pollCloudAdvisorResult(res.cloud_job_token, addedRow, res.cloud_poll_after_ms);
-        } else if (res && res.cloud_cta && res.cloud_cta.kind === "tariff_changed") {
-          refreshCloudStatus();
-        }
+        bindOrAppendChatResultCard(res, newOrigin);
       } catch (err) {
         if (typingNode && typingNode.parentNode) typingNode.parentNode.removeChild(typingNode);
-        if (myReqSeq !== activeReqSeq) return;
+        if (myReqSeq !== activeReqSeq || myEpoch !== sessionEpoch) return;
         appendErrorBubble(err && err.message ? err.message : String(err));
       } finally {
         if (myReqSeq === activeReqSeq) {
@@ -1919,7 +3123,10 @@
       clearBtn.id = "zk-advisor-reset";
       clearBtn.type = "button";
       clearBtn.title = "清空当前对话重新提问";
-      clearBtn.addEventListener("click", renderWelcomeMessage);
+      clearBtn.addEventListener("click", () => {
+        lensTranscripts.delete(getCurrentLensKey());
+        renderWelcomeMessage();
+      });
       headOps.appendChild(clearBtn);
 
       const closeBtn = el("button", "zk-head-x", "×");
@@ -1996,6 +3203,9 @@
         const aiBtn = document.getElementById("btn-ai-workbench");
         if (aiBtn && !aiBtn.classList.contains("hidden")) {
           aiBtn.click();
+        } else if (ctx && typeof ctx.openMcpGuide === "function") {
+          close();
+          ctx.openMcpGuide();
         } else {
           triggerAction({ kind: "drawer_demo_guide", target: "demo" });
         }
@@ -2022,10 +3232,29 @@
     }
 
     function open() {
+      if (isLoggingOut) return;
       ensureMounted();
       isOpen = true;
       updateHeaderBadges();
-      refreshCloudStatus();
+      const openEpoch = sessionEpoch;
+      const openRole = getEffectiveRole();
+      const openLens = getActiveLensRole();
+      refreshCloudStatus().then((applied) => {
+        if (
+          !applied ||
+          isLoggingOut ||
+          openEpoch !== sessionEpoch ||
+          openRole !== getEffectiveRole() ||
+          openLens !== getActiveLensRole() ||
+          isRestrictedLensActive() ||
+          getActiveLensRole() === "sales"
+        ) {
+          return;
+        }
+        if (cloudStatus && cloudStatus.activated && cloudStatus.eligible_for_cloud !== false) {
+          recoverRecentCloudJobs();
+        }
+      });
       if (wrapEl) {
         wrapEl.classList.remove("hidden");
         wrapEl.setAttribute("aria-hidden", "false");
@@ -2059,13 +3288,32 @@
       }
     }
 
+    function beginLogout() {
+      isLoggingOut = true;
+      clearAllLensTranscripts();
+      closeCloudModal();
+      cloudStatusReqSeq += 1;
+      cloudStatus = null;
+      renderWelcomeMessage();
+      renderCloudBar();
+      close();
+    }
+
     function init(options) {
+      isLoggingOut = false;
+      clearAllLensTranscripts();
       ctx = options || {};
       activeRole = getEffectiveRole();
+      selectedRoleLens = "";
       ensureMounted();
       updateHeaderBadges();
       renderWelcomeMessage();
       syncThemeBrandAssets();
+    }
+
+    function resetCurrentLens() {
+      lensTranscripts.delete(getCurrentLensKey());
+      renderWelcomeMessage();
     }
 
     function syncAlertBadge(count) {
@@ -2081,6 +3329,21 @@
       const changed = nextRole !== activeRole;
       activeRole = nextRole;
       selectedRoleLens = "";
+      if (changed) {
+        clearAllLensTranscripts();
+        closeCloudModal();
+        cloudStatusReqSeq += 1;
+        cloudStatus = null;
+        sessionEpoch += 1;
+        latestCardOrigin = null;
+        lastTurnIntent = "";
+        lastTurnTs = 0;
+        lastTurnScope = null;
+        activeReqSeq += 1;
+        activePollSeq += 1;
+        cancelAllJobPolls();
+        renderCloudBar();
+      }
       updateHeaderBadges();
       // 切换演示岗位时立即清空上一岗位历史对话，杜绝旧视角毛利卡片残留在面板中
       if (
@@ -2098,6 +3361,11 @@
       init,
       open,
       close,
+      beginLogout,
+      reset: resetCurrentLens,
+      recoverJobs: recoverRecentCloudJobs,
+      loadMoreJobs: () =>
+        nextRecoveryCursor ? recoverRecentCloudJobs(nextRecoveryCursor) : Promise.resolve(),
       ask: sendQuestion,
       syncAlertBadge,
       syncRole,

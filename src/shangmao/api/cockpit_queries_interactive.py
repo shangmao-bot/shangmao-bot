@@ -71,9 +71,7 @@ def query_discover(
     focus: Literal["quarantine", "merges", "links", "parties"] | None = None,
     limit: int = 10,
 ) -> dict[str, Any]:
-    rep = discover_candidates(
-        session, viewer.tenant_id, role=viewer.role, focus=focus, limit=limit
-    )
+    rep = discover_candidates(session, viewer.tenant_id, role=viewer.role, focus=focus, limit=limit)
     rules_rows = [
         {
             "rule_id": str(r["rule_id"]),
@@ -249,6 +247,19 @@ def query_attribution(
     else:
         bs, be = _previous_period(cs, ce)
 
+    if filters.as_of_date:
+        ceiling_end = (date.fromisoformat(filters.as_of_date) + timedelta(days=1)).isoformat()
+        if ce > ceiling_end:
+            ce = ceiling_end
+        if be > ceiling_end:
+            be = ceiling_end
+    if cs >= ce:
+        raise ValueError("current 有效统计区间为空或超过当前截数日")
+    if bs >= be:
+        raise ValueError("baseline 有效统计区间为空或超过当前截数日")
+    if be > cs:
+        raise ValueError("baseline 期间必须早于且不与 current 期间重叠")
+
     res = fact_attribution(
         session,
         viewer.tenant_id,
@@ -256,11 +267,75 @@ def query_attribution(
         (bs, be),
         sku=filters.sku,
         category=filters.category,
+        store_key=filters.store_key,
         dimension_as_of=filters.dimension_as_of,
         as_of_date=filters.as_of_date,
         dim_key=filters.dim_key,
         dim_node_code=filters.dim_node,
     )
+    store_name: str | None = None
+    scope_order_links: list[dict[str, str]] = []
+    if filters.store_key:
+        raw_sname = session.scalar(
+            text(
+                "SELECT MIN(v.name) FROM v_canonical_customers v"
+                " WHERE v.tenant_id = :t AND v.canonical_key = :skey"
+            ),
+            {"t": viewer.tenant_id, "skey": filters.store_key},
+        )
+        store_name = str(raw_sname).strip() if raw_sname else None
+        order_rows = session.execute(
+            text(
+                """
+                SELECT o.doc_no, MAX(o.business_date) AS max_bdate
+                  FROM std_sales_orders o
+                  JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                  JOIN std_products p ON p.product_id = l.product_id
+                 WHERE o.tenant_id = :t
+                   AND o.order_status IN ('confirmed', 'header_only')
+                   AND (
+                       (
+                           o.business_date >= CAST(:bs AS date)
+                           AND o.business_date < CAST(:be AS date)
+                       )
+                       OR (
+                           o.business_date >= CAST(:cs AS date)
+                           AND o.business_date < CAST(:ce AS date)
+                       )
+                   )
+                   AND o.business_date <= CAST(:as_of AS date)
+                   AND COALESCE(o.delivery_store_id, o.billing_customer_id) IN (
+                       SELECT vc.customer_id FROM v_canonical_customers vc
+                        WHERE vc.tenant_id = :t AND vc.canonical_key = :skey
+                   )
+                   AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
+                   AND (CAST(:cat AS text) IS NULL OR p.base_category = CAST(:cat AS text))
+                 GROUP BY o.doc_no
+                 ORDER BY max_bdate DESC, o.doc_no DESC
+                 LIMIT 4
+                """
+            ),
+            {
+                "t": viewer.tenant_id,
+                "bs": bs,
+                "be": be,
+                "cs": cs,
+                "ce": ce,
+                "as_of": filters.as_of_date or ce,
+                "skey": filters.store_key,
+                "sku": filters.sku,
+                "cat": filters.category,
+            },
+        ).all()
+        scope_order_links = [
+            {
+                "doc_no": str(doc_no),
+                "detail_url": make_detail_issuer_url(
+                    f"sales_order:{doc_no}", is_demo=viewer.is_demo
+                ),
+            }
+            for doc_no, _max_bdate in order_rows
+        ]
     facts_out: list[dict[str, Any]] = []
     for vf in res.verified_facts:
         order_links = [
@@ -275,14 +350,15 @@ def query_attribution(
         facts_out.append({**vf, "order_links": order_links})
 
     disc_out = (
-        _disclosure_out(res.disclosure, viewer).model_dump()
-        if res.disclosure is not None
-        else None
+        _disclosure_out(res.disclosure, viewer).model_dump() if res.disclosure is not None else None
     )
     return {
         "current_period": list(res.current_period),
         "baseline_period": list(res.baseline_period),
         "sku": res.sku,
+        "store_key": filters.store_key,
+        "store_name": store_name,
+        "scope_order_links": scope_order_links,
         "current_cents": res.current_cents,
         "baseline_cents": res.baseline_cents,
         "delta_cents": res.delta_cents,

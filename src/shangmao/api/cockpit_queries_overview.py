@@ -711,6 +711,11 @@ def query_overview(
         viewer.tenant_id,
         caliber_note=(
             f"经营总览（期间 {filters.period_label}；单事实域净销售口径）"
+            + (
+                f"；{filters.default_period_fallback_note}"
+                if filters.default_period_fallback_note
+                else ""
+            )
         ),
         dim_key=filters.dim_key,
     )
@@ -1228,6 +1233,17 @@ def query_overview(
     }
     if overview_target_banner is not None:
         payload_data["overview_target_banner"] = overview_target_banner
+
+    if (
+        filters.default_period_fallback_note
+        and filters.default_period_fallback_note not in (disc.caliber_note or "")
+    ):
+        from dataclasses import replace as _dc_replace
+
+        disc = _dc_replace(
+            disc,
+            caliber_note=f"{disc.caliber_note}；{filters.default_period_fallback_note}".strip("；"),
+        )
 
     return TabEnvelope(
         tab="overview",

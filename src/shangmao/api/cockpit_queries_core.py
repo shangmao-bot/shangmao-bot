@@ -6,10 +6,11 @@ import contextlib
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, Literal
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -84,18 +85,23 @@ def is_likely_internal_account(name: str | None) -> bool:
 
 def load_alert_excluded_customer_keys(session: Session, tenant_id: str) -> set[str]:
     """读取租户内老板已加入白名单（永久免预警）的客户标识集合（受 FORCE RLS 保护）。"""
-    rows = session.execute(
-        text(
-            "SELECT entity_key FROM ont_entity_attributes"
-            " WHERE tenant_id = :t"
-            "   AND entity_type = 'customer'"
-            "   AND attr_key = 'alert_exclude'"
-            "   AND COALESCE(value_bool, FALSE) = TRUE"
-            "   AND valid_to IS NULL"
-        ),
-        {"t": tenant_id},
-    ).scalars().all()
+    rows = (
+        session.execute(
+            text(
+                "SELECT entity_key FROM ont_entity_attributes"
+                " WHERE tenant_id = :t"
+                "   AND entity_type = 'customer'"
+                "   AND attr_key = 'alert_exclude'"
+                "   AND COALESCE(value_bool, FALSE) = TRUE"
+                "   AND valid_to IS NULL"
+            ),
+            {"t": tenant_id},
+        )
+        .scalars()
+        .all()
+    )
     return {str(k) for k in rows if k is not None}
+
 
 _TAB_META: tuple[tuple[str, str, Literal["L1", "L2", "L3"]], ...] = (
     ("overview", "总览", "L1"),
@@ -153,6 +159,8 @@ class CockpitFilters:
     category: str | None = None
     store_key: str | None = None
     latest_sales_date: date | None = None
+    default_period_fallback_note: str | None = None
+    compare_targets: tuple[Literal["sku", "category", "store"], tuple[str, str]] | None = None
 
     @property
     def period_label(self) -> str:
@@ -206,9 +214,7 @@ def median_quadrant(
     """按中位数划分四象限：(高x高y, 低x高y, 高x低y, 低x低y)；缺失坐标不按 0 补齐，标待核。"""
     if not items:
         return [], None, None
-    valid = [
-        item for item in items if item.get(x_key) is not None and item.get(y_key) is not None
-    ]
+    valid = [item for item in items if item.get(x_key) is not None and item.get(y_key) is not None]
     if not valid:
         return [{**item, "quadrant": "待核"} for item in items], None, None
     xs = sorted(float(item[x_key]) for item in valid)
@@ -428,20 +434,40 @@ def resolve_filters(
     sku: str | None = None,
     category: str | None = None,
 ) -> CockpitFilters:
-    """解析默认期间与筛选条件（默认取最新有数自然月）。"""
-    max_bdate = session.scalar(
-        text("SELECT MAX(business_date) FROM std_sales_orders WHERE tenant_id = :t"),
+    """解析默认期间与筛选条件（默认取最新有数自然月；进行中自然月按上海今天与可证覆盖截断，绝不越至未来月末）。"""
+    today_sh = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    max_bdate_row = session.execute(
+        text(
+            "SELECT MAX(business_date) FILTER (WHERE order_status IN ('confirmed', 'header_only')),"
+            "       MAX(business_date)"
+            " FROM std_sales_orders WHERE tenant_id = :t"
+        ),
         {"t": viewer.tenant_id},
+    ).one()
+    max_bdate = (
+        max_bdate_row[0]
+        if isinstance(max_bdate_row[0], date)
+        else (max_bdate_row[1] if isinstance(max_bdate_row[1], date) else None)
     )
     ref_d: date | None = max_bdate if isinstance(max_bdate, date) else None
+    snap_max = session.scalar(
+        text(
+            "SELECT MAX(snapshot_date) FROM std_inventory_snapshots"
+            " WHERE tenant_id = :t AND snapshot_date <= :today_sh"
+        ),
+        {"t": viewer.tenant_id, "today_sh": today_sh},
+    )
     if ref_d is None:
         raw_dates: list[date] = []
-        snap_max = session.scalar(
-            text("SELECT MAX(snapshot_date) FROM std_inventory_snapshots WHERE tenant_id = :t"),
-            {"t": viewer.tenant_id},
-        )
         if isinstance(snap_max, date):
             raw_dates.append(snap_max)
+        else:
+            snap_any = session.scalar(
+                text("SELECT MAX(snapshot_date) FROM std_inventory_snapshots WHERE tenant_id = :t"),
+                {"t": viewer.tenant_id},
+            )
+            if isinstance(snap_any, date):
+                raw_dates.append(snap_any)
         if viewer.role in STAFF_ROLE_SET:
             rd_rows = session.execute(
                 text(
@@ -463,9 +489,7 @@ def resolve_filters(
                         pl.get("发货日期") or pl.get("发货时间") or pl.get("business_date") or ""
                     )[:10]
                 elif rdt == "qince_monthly_report":
-                    ym_raw = str(
-                        pl.get("月份") or pl.get("统计月份") or pl.get("month") or ""
-                    )
+                    ym_raw = str(pl.get("月份") or pl.get("统计月份") or pl.get("month") or "")
                     ym = ym_raw.replace("/", "-")[:7]
                     if len(ym) == 7 and ym[4] == "-":
                         cand = f"{ym}-01"
@@ -474,14 +498,15 @@ def resolve_filters(
                         pl.get("创建时间") or pl.get("出库时间") or pl.get("出库日期") or ""
                     )[:10]
                 elif rdt == "lakala_sales_summary":
-                    cand = str(
-                        pl.get("日期") or pl.get("业务日期") or pl.get("统计日期") or ""
-                    )[:10]
+                    cand = str(pl.get("日期") or pl.get("业务日期") or pl.get("统计日期") or "")[
+                        :10
+                    ]
                 if cand:
                     with contextlib.suppress(ValueError):
                         raw_dates.append(date.fromisoformat(cand))
-        ref_d = max(raw_dates) if raw_dates else date.today()
+        ref_d = max(raw_dates) if raw_dates else today_sh
 
+    fallback_note: str | None = None
     if period_start and period_end:
         ps = period_start
         pe = period_end
@@ -496,6 +521,32 @@ def resolve_filters(
         ps, pe, as_of = start_d.isoformat(), end_d.isoformat(), (as_of_date or ref_d.isoformat())
     else:
         ps, pe, default_as_of = _month_bounds(ref_d.strftime("%Y-%m"))
+        month_start_d = date.fromisoformat(ps)
+        month_end_d = date.fromisoformat(default_as_of)
+        # 仅对“当前进行中的自然月”按上海业务今天与可证覆盖收束右界；
+        # 历史完整月（month_end_d <= today_sh）与显式未来测试夹具（ref_d > today_sh）绝不误截短。
+        if month_start_d <= today_sh < month_end_d and ref_d <= today_sh:
+            cov_max = session.scalar(
+                text(
+                    "SELECT MAX(business_date) FROM sync_batch_coverage"
+                    " WHERE tenant_id = :t AND status = 'complete'"
+                    "   AND business_date >= :ms AND business_date <= :today_sh"
+                ),
+                {"t": viewer.tenant_id, "ms": month_start_d, "today_sh": today_sh},
+            )
+            provable = [
+                d
+                for d in (ref_d, cov_max, snap_max)
+                if isinstance(d, date) and month_start_d <= d <= today_sh
+            ]
+            eff_as_of_d = max(provable) if provable else today_sh
+            pe = (eff_as_of_d + timedelta(days=1)).isoformat()
+            default_as_of = eff_as_of_d.isoformat()
+        elif (today_sh.year, today_sh.month) > (ref_d.year, ref_d.month) and not viewer.is_demo:
+            fallback_note = (
+                f"当前自然月（{today_sh.strftime('%Y-%m')}）尚无已确认销售记录，"
+                f"已默认定位至最近有数月（{ref_d.strftime('%Y-%m')}）"
+            )
         as_of = as_of_date or default_as_of
 
     clean_dim_key = (dim_key or "").strip() or None
@@ -514,6 +565,7 @@ def resolve_filters(
         sku=(sku or "").strip() or None,
         category=(category or "").strip() or None,
         latest_sales_date=max_bdate,
+        default_period_fallback_note=fallback_note,
     )
 
 
@@ -590,7 +642,16 @@ def gp1_agg_select_sql(alias: str = "", *, round_int: bool = False) -> str:
         f"{miss_rev_expr} AS missing_cost_rev_dec, "
         f"{cov_sales_expr} AS covered_sales_dec, "
         f"COALESCE(SUM(CASE WHEN {p}kind IN {_GP1_COST_KINDS} AND {p}missing_cost_flag = 0 "
-        f"THEN {p}cost_amount ELSE 0 END), 0) AS confirmed_cost_dec"
+        f"THEN {p}cost_amount ELSE 0 END), 0) AS confirmed_cost_dec, "
+        f"COALESCE(SUM(CASE WHEN {p}kind IN ('return', 'gift_return') "
+        f"AND {p}missing_cost_flag = 0 THEN 1 ELSE 0 END), 0) AS covered_return_rows, "
+        f"COALESCE(SUM(CASE WHEN {p}kind IN ('return', 'return_header', 'gift_return') "
+        f"AND {p}missing_cost_flag = 1 THEN 1 ELSE 0 END), 0) AS unreversed_return_rows, "
+        f"COALESCE(SUM(CASE WHEN {p}kind IN ('return', 'return_header', 'gift_return') "
+        f"AND {p}missing_cost_flag = 1 THEN {p}return_amount ELSE 0 END), 0) "
+        f"AS unreversed_return_dec, "
+        f"COALESCE(SUM(CASE WHEN {p}kind IN ('sale', 'gift_sale') "
+        f"AND {p}missing_cost_flag = 1 THEN 1 ELSE 0 END), 0) AS missing_sale_cost_rows"
     )
 
 
@@ -931,11 +992,7 @@ def compute_period_gp2_components(
 
 def _has_any_active_filters(filters: CockpitFilters) -> bool:
     return bool(
-        filters.dim_key
-        or filters.dim_node
-        or filters.sku
-        or filters.category
-        or filters.store_key
+        filters.dim_key or filters.dim_node or filters.sku or filters.category or filters.store_key
     )
 
 
@@ -946,9 +1003,10 @@ def _unallocated_header_return_scope(
     dim_join_r, dim_where_r = _dim_filter_join_and_where(
         filters, "r.customer_id", "r.business_date"
     )
-    rows = session.execute(
-        text(
-            f"""
+    rows = (
+        session.execute(
+            text(
+                f"""
             SELECT DISTINCT
                    r.business_date::text AS bdate,
                    to_char(date_trunc('week', r.business_date)::date, 'IYYY-"W"IW') AS wlabel
@@ -966,17 +1024,20 @@ def _unallocated_header_return_scope(
               {dim_where_r}
               {_sales_cust_scope_sql(viewer, "r.customer_id")}
             """
-        ),
-        {
-            "t": viewer.tenant_id,
-            "ps": filters.period_start,
-            "pe": filters.period_end,
-            "as_of": filters.as_of_date,
-            "dk": filters.dim_key,
-            "dnode": filters.dim_node,
-            "skey": filters.store_key,
-        },
-    ).mappings().all()
+            ),
+            {
+                "t": viewer.tenant_id,
+                "ps": filters.period_start,
+                "pe": filters.period_end,
+                "as_of": filters.as_of_date,
+                "dk": filters.dim_key,
+                "dnode": filters.dim_node,
+                "skey": filters.store_key,
+            },
+        )
+        .mappings()
+        .all()
+    )
     dates_s = {str(r["bdate"]) for r in rows}
     weeks_s = {str(r["wlabel"]) for r in rows}
     return bool(rows), dates_s, weeks_s
@@ -987,9 +1048,10 @@ def _pending_order_totals(
 ) -> tuple[int, int | None]:
     store = "COALESCE(o.delivery_store_id, o.billing_customer_id)"
     dim_join, dim_where = _dim_filter_join_and_where(filters, store, "o.business_date")
-    row = session.execute(
-        text(
-            f"""
+    row = (
+        session.execute(
+            text(
+                f"""
             WITH pending AS (
                 SELECT o.order_id,
                     (CASE WHEN o.is_reversal THEN -1 ELSE 1 END) *
@@ -1011,13 +1073,22 @@ def _pending_order_totals(
             )
             SELECT COUNT(*) AS cnt, COUNT(amt) AS priced, SUM(amt) AS total FROM pending
             """
-        ),
-        {
-            "t": viewer.tenant_id, "ps": filters.period_start, "pe": filters.period_end,
-            "sku": filters.sku, "cat": filters.category, "as_of": filters.as_of_date,
-            "dk": filters.dim_key, "dnode": filters.dim_node, "skey": filters.store_key,
-        },
-    ).mappings().one()
+            ),
+            {
+                "t": viewer.tenant_id,
+                "ps": filters.period_start,
+                "pe": filters.period_end,
+                "sku": filters.sku,
+                "cat": filters.category,
+                "as_of": filters.as_of_date,
+                "dk": filters.dim_key,
+                "dnode": filters.dim_node,
+                "skey": filters.store_key,
+            },
+        )
+        .mappings()
+        .one()
+    )
     count = int(row["cnt"])
     if row["priced"] != count:
         return count, None
@@ -1060,9 +1131,10 @@ def _compute_period_summary(
 
     cte, params = _filtered_sales_base_sql(viewer, filters, include_cost=include_cost)
     gp_cols_sql = f", {gp1_agg_select_sql()}" if include_cost else ""
-    row = session.execute(
-        text(
-            f"""
+    row = (
+        session.execute(
+            text(
+                f"""
             {cte}
             SELECT
                 COALESCE(SUM(gross_sale_amount), 0) AS gross_sales_dec,
@@ -1077,9 +1149,12 @@ def _compute_period_summary(
                 {gp_cols_sql}
             FROM filtered_lines
             """
-        ),
-        params,
-    ).mappings().one()
+            ),
+            params,
+        )
+        .mappings()
+        .one()
+    )
 
     ret_cov = return_coverage_for_period(
         session, viewer.tenant_id, filters.period_start, filters.period_end
@@ -1147,7 +1222,21 @@ def _compute_period_summary(
         tot_cost_rows = cov_rows + miss_rows
         cov_sales = round_cents_decimal(Decimal(str(row["covered_sales_dec"] or 0)))
         conf_cost = round_cents_decimal(Decimal(str(row["confirmed_cost_dec"] or 0)))
+        cov_ret_rows = int(row["covered_return_rows"] or 0)
+        unrev_ret_rows = int(row["unreversed_return_rows"] or 0)
+        unrev_ret_cents = round_cents_decimal(Decimal(str(row["unreversed_return_dec"] or 0)))
+        miss_sale_rows = int(row["missing_sale_cost_rows"] or 0)
         gp1_rounding_diff = (cov_sales - conf_cost) - gp1_raw
+        if not ret_ok:
+            rev_status = "unverified_returns"
+        elif (returns_out or 0) == 0 and cov_ret_rows == 0 and unrev_ret_rows == 0:
+            rev_status = "no_returns"
+        elif unrev_ret_rows == 0:
+            rev_status = "complete"
+        elif cov_ret_rows > 0:
+            rev_status = "partial"
+        else:
+            rev_status = "unreversed_missing_source"
         if not ret_ok or tot_cost_rows == 0 or (miss_rows > 0 and cov_rows == 0):
             cov_status = (
                 "unverified_returns"
@@ -1170,21 +1259,23 @@ def _compute_period_summary(
         summary["total_cost_rows"] = tot_cost_rows
         summary["cost_coverage_status"] = cov_status
         summary["missing_cost_rows"] = miss_rows
+        summary["missing_sale_cost_rows"] = miss_sale_rows
         summary["missing_cost_revenue_cents"] = round_cents_decimal(
             Decimal(str(row["missing_cost_rev_dec"] or 0))
         )
         summary["covered_sales_cents"] = cov_sales
         summary["confirmed_cost_cents"] = conf_cost
         summary["gp1_rounding_diff_cents"] = gp1_rounding_diff
+        summary["return_reversal_status"] = rev_status
+        summary["covered_return_rows"] = cov_ret_rows
+        summary["unreversed_return_rows"] = unrev_ret_rows
+        summary["unreversed_return_cents"] = unrev_ret_cents
     if sum_cache is not None and sum_k is not None:
         saved = dict(summary)
         if isinstance(saved.get("return_coverage_missing_dates"), list):
-            saved["return_coverage_missing_dates"] = list(
-                saved["return_coverage_missing_dates"]
-            )
+            saved["return_coverage_missing_dates"] = list(saved["return_coverage_missing_dates"])
         sum_cache[sum_k] = saved
     return summary
-
 
 
 def _pick_num_or_none(payload: dict[str, Any], keys: tuple[str, ...]) -> float | None:
@@ -1231,7 +1322,6 @@ def _month_in_period(raw_val: Any, ps: str, pe: str) -> bool:
     if pe_last < ps_d:
         return ym == ps_d.strftime("%Y-%m")
     return ps_d.strftime("%Y-%m") <= ym <= pe_last.strftime("%Y-%m")
-
 
 
 def _compute_delivery_timeliness(
@@ -1348,9 +1438,7 @@ def _compute_delivery_timeliness(
         round(float(max(Decimal(0), shipped_dec - signed_dec)), 2) if signed_complete else None
     )
     signed_rate_pct = (
-        safe_ratio_pct(signed_dec, shipped_dec)
-        if (signed_complete and shipped_dec > 0)
-        else None
+        safe_ratio_pct(signed_dec, shipped_dec) if (signed_complete and shipped_dec > 0) else None
     )
     wh_breakdown = [
         {
@@ -1417,7 +1505,6 @@ def _compute_delivery_timeliness(
     }
 
 
-
 def _build_week_matrix(
     raw_rows: Sequence[Any],
     week_labels: list[str],
@@ -1463,4 +1550,3 @@ def _build_week_matrix(
             }
         )
     return matrix
-

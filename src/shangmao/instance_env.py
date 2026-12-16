@@ -56,6 +56,7 @@ ALLOWED_RUNTIME_ENV_KEYS: frozenset[str] = frozenset(
         "SMB_PACKS_MANIFEST_URL",
         "SMB_PACKS_MIRROR_URL",
         "SMB_ADVISOR_MANIFEST_URL",
+        "SMB_ADVISOR_CLOUD_BASE_URL",
         "SMB_ADVISOR_ALLOWED_HOSTS",
         "SMB_LLM_BASE_URL",
         "SMB_LLM_MODEL",

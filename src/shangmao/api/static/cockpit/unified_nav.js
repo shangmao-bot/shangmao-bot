@@ -48,6 +48,14 @@
   }
 
   async function doLogout() {
+    if (window.SMBAIAdvisor) {
+      if (typeof window.SMBAIAdvisor.beginLogout === "function") {
+        window.SMBAIAdvisor.beginLogout();
+      }
+      if (typeof window.SMBAIAdvisor.reset === "function") {
+        window.SMBAIAdvisor.reset();
+      }
+    }
     try {
       await fetch("/api/auth/logout", {
         method: "POST",

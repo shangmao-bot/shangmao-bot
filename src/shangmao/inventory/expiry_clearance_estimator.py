@@ -117,9 +117,7 @@ class ExpiryTierRule:
 
     def __post_init__(self) -> None:
         if not isinstance(self.mode, str) or self.mode not in _VALID_EXPIRY_MODES:
-            raise ValueError(
-                f"mode 必须是 {sorted(_VALID_EXPIRY_MODES)} 之一，收到 {self.mode!r}"
-            )
+            raise ValueError(f"mode 必须是 {sorted(_VALID_EXPIRY_MODES)} 之一，收到 {self.mode!r}")
         ratio = _require_decimal(self.remaining_ratio_threshold, "remaining_ratio_threshold")
         if ratio <= Decimal("0") or ratio >= Decimal("1"):
             raise ValueError("remaining_ratio_threshold 必须位于 (0, 1) 之间")
@@ -204,6 +202,8 @@ class ExpiryBatchAssessment:
     suggested_actions: tuple[str, ...]
     evidence_docs: tuple[str, ...]
     disclosures: tuple[str, ...]
+    batch_no: str | None = None
+    snapshot_date: date | None = None
 
 
 @dataclass(frozen=True)
@@ -395,8 +395,7 @@ def _match_expiry_policy(
             forbidden_channels=(),
             clearance_guidance="存在格式异常的品牌/SKU 临期政策，无法确认是否命中本品，已降级待核",
             disclosure=(
-                f"需确认品牌临期政策：政策 #{pid}({pname}) {why}，"
-                "按 Fail-Closed 拒绝放行清库"
+                f"需确认品牌临期政策：政策 #{pid}({pname}) {why}，按 Fail-Closed 拒绝放行清库"
             ),
         )
 
@@ -434,9 +433,7 @@ def _match_expiry_policy(
             if isinstance(ra, bool):
                 ret_flags.append(ra)
 
-        ret_allowed: bool | None = (
-            all(ret_flags) if ret_flags else None
-        )
+        ret_allowed: bool | None = all(ret_flags) if ret_flags else None
         forb = tuple(all_forb)
         guidance = str(primary_details.get("clearance_guidance") or "").strip()
         if not guidance:
@@ -469,9 +466,7 @@ def _match_expiry_policy(
     )
 
 
-def _suggested_actions_for(
-    tier: str, compliance: PolicyComplianceResult
-) -> tuple[str, ...]:
+def _suggested_actions_for(tier: str, compliance: PolicyComplianceResult) -> tuple[str, ...]:
     if tier == "damaged_isolated":
         return ("已按残次仓隔离，仅走报损/待退厂审批流，严禁流入可售清库池",)
     if tier == "expired":
@@ -498,9 +493,7 @@ def _suggested_actions_for(
     return tuple(actions)
 
 
-def _cap_disclosures(
-    target: list[str], items: Sequence[str], summary_fn: Any
-) -> None:
+def _cap_disclosures(target: list[str], items: Sequence[str], summary_fn: Any) -> None:
     if not items:
         return
     target.extend(items[:_MAX_DISCLOSURES_PER_CAT])
@@ -515,6 +508,9 @@ def evaluate_expiry_clearance(
     as_of_date: date,
     rule: ExpiryTierRule | None = None,
     discount_assumptions: ClearanceDiscountAssumptions | None = None,
+    sku: str | None = None,
+    category: str | None = None,
+    warehouse: str | None = None,
 ) -> ExpiryClearanceReport:
     """在调用者 RLS 会话内按批次评估临期分级、品牌条款合规与清库回收测算。"""
     t_id, viewer_role, _viewer_user = _require_rls_context(session, tenant_id)
@@ -564,27 +560,45 @@ def evaluate_expiry_clearance(
             f"""
 WITH latest AS (
     SELECT DISTINCT ON (warehouse_id, product_id)
-           snapshot_id, warehouse_id, product_id, on_hand, expiry_date, expiry_lots,
+           snapshot_id, snapshot_date, warehouse_id, product_id, on_hand, expiry_date, expiry_lots,
            book_value_cents, unit_cost_cents, cost_source
     FROM std_inventory_snapshots
     WHERE tenant_id = :t AND snapshot_date <= :as_of
     ORDER BY warehouse_id, product_id, snapshot_date DESC, snapshot_id DESC
 )
 SELECT s.snapshot_id, s.warehouse_id, s.product_id,
-       CASE WHEN s.expiry_lots IS NULL THEN s.on_hand ELSE lot.on_hand END,
+       CASE WHEN s.expiry_lots IS NULL THEN s.on_hand ELSE COALESCE(lot.on_hand, lot.qty) END,
        CASE WHEN s.expiry_lots IS NULL THEN s.expiry_date ELSE lot.expiry_date END,
        w.name AS warehouse_name, w.warehouse_type, w.is_sellable,
        p.sku, p.name AS product_name,
        {snap_cost_sql} AS unit_cost_cents,
-       p.attr_tags, s.expiry_date AS earliest
+       p.attr_tags, s.expiry_date AS earliest,
+       s.on_hand AS row_on_hand, s.expiry_lots AS raw_expiry_lots,
+       CASE
+           WHEN s.expiry_lots IS NULL THEN NULL
+           ELSE NULLIF(TRIM(COALESCE(lot.batch_no, '')), '')
+       END AS batch_no,
+       s.snapshot_date
 FROM latest s
 LEFT JOIN LATERAL jsonb_to_recordset(s.expiry_lots)
-    AS lot(on_hand numeric, expiry_date date, unit_cost_cents bigint) ON TRUE
+    AS lot(
+        on_hand numeric, qty numeric, available numeric,
+        expiry_date date, unit_cost_cents bigint, batch_no text
+    ) ON TRUE
 LEFT JOIN std_warehouses w ON w.warehouse_id = s.warehouse_id AND w.tenant_id = :t
 LEFT JOIN std_products p ON p.product_id = s.product_id AND p.tenant_id = :t
+WHERE (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
+  AND (CAST(:cat AS text) IS NULL OR p.base_category = CAST(:cat AS text))
+  AND (CAST(:wh AS text) IS NULL OR w.name = CAST(:wh AS text))
 """
         ),
-        {"t": t_id, "as_of": as_of_date},
+        {
+            "t": t_id,
+            "as_of": as_of_date,
+            "sku": sku,
+            "cat": category,
+            "wh": warehouse,
+        },
     ).all()
 
     sellable_items: list[ExpiryBatchAssessment] = []
@@ -621,6 +635,43 @@ LEFT JOIN std_products p ON p.product_id = s.product_id AND p.tenant_id = :t
             f"依据：{discount_assumptions.evidence_ref}）"
         )
 
+    conflicted_snap_ids: set[int] = set()
+    reported_conflict_snaps: set[int] = set()
+    for pre_row in inv_rows:
+        p_snap_id = int(pre_row[0])
+        if p_snap_id in conflicted_snap_ids:
+            continue
+        p_row_oh = Decimal(str(pre_row[13])) if pre_row[13] is not None else None
+        p_raw_lots = pre_row[14]
+        if not isinstance(p_raw_lots, list) or not p_raw_lots:
+            continue
+        lot_sum = Decimal(0)
+        lot_max = Decimal(0)
+        bad_lot = False
+        for l_obj in p_raw_lots:
+            if not isinstance(l_obj, dict):
+                continue
+            r_oh = l_obj.get("on_hand")
+            r_qa = l_obj.get("qty")
+            r_la = l_obj.get("available")
+            d_oh = Decimal(str(r_oh)) if r_oh not in (None, "") else None
+            d_qa = Decimal(str(r_qa)) if r_qa not in (None, "") else None
+            d_la = Decimal(str(r_la)) if r_la not in (None, "") else None
+            if d_oh is not None and d_qa is not None and d_oh != d_qa:
+                bad_lot = True
+                break
+            d_q = d_oh if d_oh is not None else d_qa
+            if d_q is not None:
+                if d_q < 0 or (d_la is not None and d_la > d_q):
+                    bad_lot = True
+                    break
+                if d_q > 0:
+                    lot_sum += d_q
+                    if d_q > lot_max:
+                        lot_max = d_q
+        if bad_lot or (p_row_oh is not None and (lot_sum > p_row_oh or lot_max > p_row_oh)):
+            conflicted_snap_ids.add(p_snap_id)
+
     for (
         snap_id,
         wh_id,
@@ -635,7 +686,19 @@ LEFT JOIN std_products p ON p.product_id = s.product_id AND p.tenant_id = :t
         cost_raw,
         attr_tags,
         earliest,
+        row_on_hand_raw,
+        _raw_expiry_lots,
+        lot_batch_no,
+        snap_date_raw,
     ) in inv_rows:
+        if int(snap_id) in conflicted_snap_ids:
+            if int(snap_id) not in reported_conflict_snaps:
+                reported_conflict_snaps.add(int(snap_id))
+                missing_expiry_discs.append(
+                    f"{wh_name}/{sku} 批级数量与整行在手（{row_on_hand_raw}）冲突，"
+                    "已冻结临期清库与报损估算，请先实盘对账"
+                )
+            continue
         if on_hand_raw is None:
             missing_expiry_discs.append(
                 f"{wh_name}/{sku} 最早效期 {earliest or expiry_dt}，"
@@ -667,9 +730,7 @@ LEFT JOIN std_products p ON p.product_id = s.product_id AND p.tenant_id = :t
             rem_days = (expiry_dt - as_of_date).days
             unit_cost_dec = _parse_positive_unit_cost(cost_raw)
             raw_cost = _round_cents(unit_cost_dec) if unit_cost_dec is not None else None
-            raw_book = (
-                _round_cents(on_hand * unit_cost_dec) if unit_cost_dec is not None else None
-            )
+            raw_book = _round_cents(on_hand * unit_cost_dec) if unit_cost_dec is not None else None
             if raw_cost is None:
                 tier_missing_cost_counts["damaged_isolated"] += 1
             else:
@@ -707,9 +768,13 @@ LEFT JOIN std_products p ON p.product_id = s.product_id AND p.tenant_id = :t
                         clearance_guidance="残次仓锁定待退/报损批次，不参与可售清库测算",
                         disclosure="残次仓批次已物理隔离",
                     ),
-                    suggested_actions=("已按残次仓隔离，仅走报损/待退厂审批流，严禁流入可售清库池",),
+                    suggested_actions=(
+                        "已按残次仓隔离，仅走报损/待退厂审批流，严禁流入可售清库池",
+                    ),
                     evidence_docs=(f"INV-{int(snap_id)}",),
                     disclosures=("残次仓批次已按 warehouse_type='damaged' 隔离",),
+                    batch_no=(str(lot_batch_no).strip() or None) if lot_batch_no else None,
+                    snapshot_date=snap_date_raw if isinstance(snap_date_raw, date) else None,
                 )
             )
             continue
@@ -727,8 +792,7 @@ LEFT JOIN std_products p ON p.product_id = s.product_id AND p.tenant_id = :t
         if expiry_dt is None:
             if earliest:
                 missing_expiry_discs.append(
-                    f"{wh_label}/{sku_label} 最早效期 {earliest}，"
-                    "未分配批次的临期数量与货值待核"
+                    f"{wh_label}/{sku_label} 最早效期 {earliest}，未分配批次的临期数量与货值待核"
                 )
                 continue
             missing_expiry_discs.append(
@@ -754,9 +818,7 @@ LEFT JOIN std_products p ON p.product_id = s.product_id AND p.tenant_id = :t
 
         unit_cost_dec = _parse_positive_unit_cost(cost_raw)
         raw_cost = _round_cents(unit_cost_dec) if unit_cost_dec is not None else None
-        raw_book = (
-            _round_cents(on_hand * unit_cost_dec) if unit_cost_dec is not None else None
-        )
+        raw_book = _round_cents(on_hand * unit_cost_dec) if unit_cost_dec is not None else None
         if raw_cost is None:
             tier_missing_cost_counts[tier] += 1
             missing_cost_discs.append(
@@ -819,6 +881,8 @@ LEFT JOIN std_products p ON p.product_id = s.product_id AND p.tenant_id = :t
                 suggested_actions=_suggested_actions_for(tier, compliance),
                 evidence_docs=(f"INV-{int(snap_id)}",),
                 disclosures=tuple(batch_discs),
+                batch_no=(str(lot_batch_no).strip() or None) if lot_batch_no else None,
+                snapshot_date=snap_date_raw if isinstance(snap_date_raw, date) else None,
             )
         )
 
@@ -954,9 +1018,7 @@ def build_expiry_clearance_grade_a_evidence(
         params["exp"] = batch_expiry_date
     sales_sql += "ORDER BY o.doc_no LIMIT 21"
 
-    raw_docs = sorted(
-        {str(r[0]) for r in session.execute(text(sales_sql), params).all()}
-    )
+    raw_docs = sorted({str(r[0]) for r in session.execute(text(sales_sql), params).all()})
     if not raw_docs:
         return None
     truncated = len(raw_docs) > 20

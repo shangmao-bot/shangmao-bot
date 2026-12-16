@@ -26,6 +26,8 @@ from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, InvalidOperation, localc
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from shangmao.targets.calc import resolve_brand_identity
+
 _FINANCE_ROLES: frozenset[str] = frozenset({"boss", "finance", "admin"})
 _VALID_TIER_MODES: tuple[str, ...] = ("cliff_all_units", "marginal_excess")
 _VALID_PROTOCOL_BASES: tuple[str, ...] = (
@@ -693,28 +695,55 @@ def evaluate_brand_rebate_tiers_db(
     vel_start = as_of_date - timedelta(days=89)
     exp_cutoff = as_of_date + timedelta(days=near_expiry_days)
 
-    # 读取商品维度与品牌标签
+    # 读取商品维度与品牌身份（与 targets.calc.resolve_brand_identity 同源，Z-P1-14）
     prod_rows = session.execute(
         text(
-            "SELECT product_id, sku, name, base_category, unit_cost_cents, attr_tags "
-            "FROM std_products WHERE tenant_id = :t"
+            """
+            WITH active_brand_bind AS (
+                SELECT DISTINCT ON (b.entity_key)
+                       b.entity_key,
+                       n.code AS node_code,
+                       n.name AS node_name
+                FROM ont_entity_dimension_bindings b
+                JOIN ont_dimension_nodes n
+                  ON n.tenant_id = b.tenant_id AND n.node_key = b.node_key
+                WHERE b.tenant_id = :t
+                  AND b.entity_type = 'product'
+                  AND b.dim_key = 'brand'
+                  AND b.valid_from <= :as_of
+                  AND (b.valid_to IS NULL OR b.valid_to >= :as_of)
+                ORDER BY b.entity_key, b.valid_from DESC, b.confirmed_at DESC
+            )
+            SELECT p.product_id, p.sku, p.name, p.base_category, p.unit_cost_cents,
+                   p.attr_tags, ab.node_code, ab.node_name
+            FROM std_products p
+            LEFT JOIN active_brand_bind ab ON ab.entity_key = ('sku:' || p.sku)
+            WHERE p.tenant_id = :t
+            """
         ),
-        {"t": t_id},
+        {"t": t_id, "as_of": as_of_date},
     ).all()
     brand_to_prods: dict[str, list[tuple[int, str, str, int]]] = {}
-    for pid, sku, pname, bcat, ucost, tags in prod_rows:
-        brand_val: str | None = None
-        for tag in tags or ():
-            s_tag = str(tag).strip()
-            if s_tag.lower().startswith(("brand:", "brand=", "品牌:", "品牌=")):
-                brand_val = s_tag.split(":", 1)[-1].split("=", 1)[-1].strip()
-                break
-        if not brand_val:
-            brand_val = str(bcat or "").strip()
-        if brand_val:
-            brand_to_prods.setdefault(brand_val, []).append(
-                (int(pid), str(sku), str(pname), int(ucost) if ucost is not None else 0)
-            )
+    brand_seen_pids: dict[str, set[int]] = {}
+    for pid, sku, pname, bcat, ucost, tags, node_code, node_name in prod_rows:
+        prod_entry = (int(pid), str(sku), str(pname), int(ucost) if ucost is not None else 0)
+        b_key, b_disp, _b_src = resolve_brand_identity(
+            ontology_node_code=node_code,
+            ontology_node_name=node_name,
+            attr_tags=tags,
+            base_category=bcat,
+        )
+        candidate_keys: set[str] = {b_key, b_disp}
+        if node_code and str(node_code).strip():
+            candidate_keys.add(str(node_code).strip())
+        for alias in candidate_keys:
+            clean_alias = alias.strip()
+            if not clean_alias:
+                continue
+            seen = brand_seen_pids.setdefault(clean_alias, set())
+            if prod_entry[0] not in seen:
+                seen.add(prod_entry[0])
+                brand_to_prods.setdefault(clean_alias, []).append(prod_entry)
 
     # 读取近 90 天各商品有效净动销量（带符号聚合：部分红冲按净额抵减，截止日后红冲不追溯）
     vel_rows = session.execute(
@@ -825,7 +854,7 @@ GROUP BY product_id
 
     results: list[RebateTierThreeLedgerResult] = []
     for proto in protocols:
-        prods = brand_to_prods.get(proto.brand, [])
+        prods = brand_to_prods.get(proto.brand.strip(), [])
         pids = [p[0] for p in prods]
         achieved = 0
         unlinked_rev_count = 0
@@ -1085,7 +1114,24 @@ GROUP BY product_id
             "带符号净额聚合：窗口内部分红冲按行净额抵减，晚于协议期但截至截止日的"
             "红冲按原单归属抵减，截止日之后红冲不追溯。",
         ]
-        if unlinked_rev_count > 0 and res.enabled:
+        if not pids and res.enabled:
+            not_found_msg = (
+                f"品牌/品类键 {proto.brand!r} 未匹配到任何商品档案"
+                "（已按统一品牌解析器兼容 ont:/tag:/cat: 与品牌/品类原名），"
+                "已标 brand_not_found 停用测算，严禁将未命中品牌静默显示为达成 0 元。"
+            )
+            extra_disclosures.append(not_found_msg)
+            res = replace(
+                res,
+                enabled=False,
+                status="brand_not_found",
+                eligible_candidates=(),
+                working_capital_tied_cents=0,
+                rebate_per_10k_capital=None,
+                capital_efficiency_rank=None,
+                recommendation=not_found_msg,
+            )
+        elif unlinked_rev_count > 0 and res.enabled:
             lock_msg = (
                 f"检测到 {unlinked_rev_count} 张未关联有效已确认原单的红冲单据，"
                 "无法核实是否归属本返利协议期，已按 Fail-Closed 锁定凑单测算，待财务核对原单关联。"

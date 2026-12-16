@@ -48,9 +48,22 @@ RADAR_PROCESS_SCOPE_MAP: dict[str, str] = {
     "rep_performance_anomaly": "rep",
 }
 
+# 参谋公司红线受控动作族精确豁免码（读写唯一真源，历史异码或拒绝码一律不豁免）
+ADVISOR_RULE_EXEMPTION_CODES_BY_FAMILY: dict[str, frozenset[str]] = {
+    "extend_credit_term": frozenset({"CREDIT_TERM_EXTENSION_APPROVED"}),
+    "expand_credit_limit": frozenset({"CREDIT_LIMIT_EXPANSION_APPROVED"}),
+    "open_credit_sale": frozenset({"OPEN_CREDIT_SALE_APPROVED"}),
+    "advance_funds": frozenset({"EXPENSE_ADVANCE_APPROVED"}),
+    "below_cost_sale": frozenset({"BELOW_COST_CLEARANCE_APPROVED"}),
+}
+ADVISOR_APPROVED_EXEMPTION_CODES: frozenset[str] = frozenset(
+    code for codes in ADVISOR_RULE_EXEMPTION_CODES_BY_FAMILY.values() for code in codes
+)
+
 # 卡 2 事实排序类业务政策备忘（供参谋与人工复核参考，当前不静默雷达预警，预演显式明示 0 条）
-POLICY_MEMO_PROCESS_CODES: frozenset[str] = frozenset(
-    {"free_gift_threshold", "large_order_credit", "channel_special_terms"}
+POLICY_MEMO_PROCESS_CODES: frozenset[str] = (
+    frozenset({"free_gift_threshold", "large_order_credit", "channel_special_terms"})
+    | ADVISOR_APPROVED_EXEMPTION_CODES
 )
 
 ALLOWED_PROCESS_CODES: frozenset[str] = (
@@ -226,7 +239,9 @@ def _preview_grant_rep_scope(
     if kq == "name_fallback":
         warnings.append("该客户缺少 ERP 客户编码（name_fallback），建议先在卡 1 核验编码后再授权。")
     if already_granted:
-        warnings.append(f"业务员「{new_rep}」当前已拥有该门店有效视野，确认将按幂等规则不重复插行。")
+        warnings.append(
+            f"业务员「{new_rep}」当前已拥有该门店有效视野，确认将按幂等规则不重复插行。"
+        )
 
     old_desc = "、".join(current_reps) if current_reps else "无有效主档归属"
     summary_lines = (
@@ -552,7 +567,9 @@ def _preview_upsert_rep_alias(
             f" rep:{canon_rep}。"
         )
     if raw_ref in clerks:
-        warnings.append(f"「{raw_ref}」已被识别为内勤集中录单账号，请确认是否确需归一到个人业务员。")
+        warnings.append(
+            f"「{raw_ref}」已被识别为内勤集中录单账号，请确认是否确需归一到个人业务员。"
+        )
 
     summary_lines = (
         f"将开单标识「{raw_ref}」归一映射至规范业务员「{canon_rep}」。",
@@ -645,8 +662,7 @@ def preview_ontology_action(
         raise ValueError(f"未登记的本体动作类型: {action_type}")
     if viewer.role not in spec.allowed_roles:
         raise PermissionError(
-            f"岗位 {viewer.role} 无权预演动作 {action_type}，"
-            f"仅允许 {sorted(spec.allowed_roles)}"
+            f"岗位 {viewer.role} 无权预演动作 {action_type}，仅允许 {sorted(spec.allowed_roles)}"
         )
     _assert_readonly_tx(session)
     eff_date = as_of_date or date.today()
@@ -683,8 +699,7 @@ def execute_ontology_action(
         raise ValueError(f"未登记的本体动作类型: {action_type}")
     if viewer.role not in spec.allowed_roles:
         raise PermissionError(
-            f"岗位 {viewer.role} 无权执行动作 {action_type}，"
-            f"仅允许 {sorted(spec.allowed_roles)}"
+            f"岗位 {viewer.role} 无权执行动作 {action_type}，仅允许 {sorted(spec.allowed_roles)}"
         )
     eff_date = as_of_date or date.today()
     norm = spec.normalize_fn(session, viewer, payload, eff_date)

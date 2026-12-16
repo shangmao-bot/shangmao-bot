@@ -43,6 +43,7 @@ from shangmao.api import cloud_advisor as _cloud_advisor
 from shangmao.api.cockpit_auth import (
     ALL_ROLES,
     FINANCE_ROLES,
+    ROLE_FORBIDDEN_KEY_FRAGMENTS,
     SENSITIVE_SALES_KEY_FRAGMENTS,
     STAFF_ROLE_SET,
     ViewerContext,
@@ -119,7 +120,11 @@ from shangmao.knowledge.judgment_kb import (
     rollback_judgment_rule,
     upsert_judgment_rule,
 )
-from shangmao.reconcile.master_dirty_checks import MASTER_DIRTY_CHECKS, scan_master_dirty_db
+from shangmao.reconcile.master_dirty_checks import (
+    MASTER_DIRTY_CHECKS,
+    sanitize_master_dirty_for_role,
+    scan_master_dirty_db,
+)
 from shangmao.reconcile.safety_floor import (
     SAFETY_FLOOR_INVARIANTS,
     SafetyFloorAlert,
@@ -558,6 +563,22 @@ def _strip_sensitive_keys(payload: Any) -> Any:
         }
     if isinstance(payload, list):
         return [_strip_sensitive_keys(v) for v in payload]
+    return payload
+
+
+def _strip_forbidden_keys_for_role(payload: Any, role: str) -> Any:
+    """递归移除指定岗位禁止出现的敏感键（Z-P2-01，与 ROLE_FORBIDDEN_KEY_FRAGMENTS 同口径）。"""
+    fragments = ROLE_FORBIDDEN_KEY_FRAGMENTS.get(role, SENSITIVE_SALES_KEY_FRAGMENTS)
+    if not fragments:
+        return payload
+    if isinstance(payload, dict):
+        return {
+            k: _strip_forbidden_keys_for_role(v, role)
+            for k, v in payload.items()
+            if not any(frag in str(k).lower() for frag in fragments)
+        }
+    if isinstance(payload, list):
+        return [_strip_forbidden_keys_for_role(v, role) for v in payload]
     return payload
 
 
@@ -1084,8 +1105,11 @@ def build_v2_router(
                 engine=app_engine(),
             ) as session:
                 _lock_readonly_tx(session)
-                report = scan_master_dirty_db(
-                    session, viewer.tenant_id, as_of_date=as_of_date or _today_shanghai()
+                report = sanitize_master_dirty_for_role(
+                    scan_master_dirty_db(
+                        session, viewer.tenant_id, as_of_date=as_of_date or _today_shanghai()
+                    ),
+                    viewer.role,
                 )
         except (PermissionError, ValueError, InvalidOperation) as exc:
             _raise_http(exc)
@@ -1192,6 +1216,8 @@ def build_v2_router(
         payload["matching_batches"] = matching
         payload["returned_count"] = len(sliced)
         payload["truncated"] = truncated
+        if ROLE_FORBIDDEN_KEY_FRAGMENTS.get(viewer.role, SENSITIVE_SALES_KEY_FRAGMENTS):
+            payload = dict(_strip_forbidden_keys_for_role(payload, viewer.role))
         return payload
 
     @router.get("/api/v2/finance/inversion-wave2")

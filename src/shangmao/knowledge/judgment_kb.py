@@ -410,6 +410,36 @@ def _rule_matches_scope(rule: JudgmentRule, scope_type: str, scope_value: str) -
     return _norm_scope_token(rule.scope_value) == _norm_scope_token(scope_value)
 
 
+def _expand_customer_scope_tokens(
+    session: Session, tenant_id: str, raw_store_id: str
+) -> set[str]:
+    sid = str(raw_store_id or "").strip()
+    if not sid:
+        return set()
+    tokens = {_norm_scope_token(sid)}
+    row = session.execute(
+        text(
+            "SELECT v.customer_id, v.canonical_key, v.name, v.aliases"
+            " FROM v_canonical_customers v"
+            " WHERE v.tenant_id = :t"
+            "   AND (CAST(v.customer_id AS TEXT) = :sid"
+            "        OR v.canonical_key = :sid"
+            "        OR v.name = :sid"
+            "        OR :sid = ANY(v.aliases))"
+            " ORDER BY v.customer_id LIMIT 1"
+        ),
+        {"t": tenant_id, "sid": sid},
+    ).mappings().first()
+    if row is not None:
+        for val in (row["customer_id"], row["canonical_key"], row["name"]):
+            if val is not None and str(val).strip():
+                tokens.add(_norm_scope_token(val))
+        for al in row["aliases"] or ():
+            if al and str(al).strip():
+                tokens.add(_norm_scope_token(al))
+    return tokens
+
+
 def list_judgment_rules(
     session: Session,
     tenant_id: str,
@@ -424,6 +454,7 @@ def list_judgment_rules(
     scope_type: str | None = None,
     scope_value: str | None = None,
     category: str | None = None,
+    brand: str | None = None,
     store_id: str | None = None,
     sku_id: str | None = None,
 ) -> list[JudgmentRule]:
@@ -470,7 +501,7 @@ def list_judgment_rules(
         "   WHEN 'company_rule' THEN 1"
         "   WHEN 'verified_pattern' THEN 2"
         "   ELSE 3 END,"
-        "   updated_at DESC, rule_id DESC"
+        "   rule_version DESC, updated_at DESC, rule_id DESC"
     )
     # 先按岗位可见性过滤再截断 LIMIT，防止高敏规则把老板向下切换低敏视角时的合法条目挤空
     sql_params = {k: v for k, v in params.items() if k != "lim"}
@@ -486,11 +517,14 @@ def list_judgment_rules(
             scope_filters.append((st_clean, sv_clean))
     for st_key, val in (
         ("category", category),
-        ("customer", store_id),
+        ("brand", brand),
         ("sku", sku_id),
     ):
         if val is not None and str(val).strip():
             scope_filters.append((st_key, str(val).strip()))
+    if store_id is not None and str(store_id).strip():
+        for st_tok in _expand_customer_scope_tokens(session, tenant_id, str(store_id)):
+            scope_filters.append(("customer", st_tok))
 
     if scope_filters:
         filtered = [
@@ -906,6 +940,8 @@ def evaluate_judgment_conflicts(
     return_rate_pct: Decimal | None = None,
     active_inversion_count: int | None = None,
     active_ar_alert_count: int | None = None,
+    distribution_pct: Decimal | None = None,
+    observed_ar_days: int | Decimal | None = None,
 ) -> list[RuleConflictFinding]:
     """确定性 Decimal 规则-现实冲突检核（严守 NULL != 0，缺实数标待核）。"""
     findings: list[RuleConflictFinding] = []
@@ -1020,6 +1056,86 @@ def evaluate_judgment_conflicts(
                         ),
                     )
                 )
+
+        if "min_distribution_pct" in p:
+            min_dist = Decimal(str(p["min_distribution_pct"]))
+            if distribution_pct is None:
+                findings.append(
+                    RuleConflictFinding(
+                        rule_code=rule.rule_code,
+                        rule_title=rule.title,
+                        status="pending_data",
+                        summary=(
+                            f"对照公司最低铺货率底线（≥ {min_dist:.1f}%）："
+                            "当前范围铺货率待核，暂不判定是否触线。"
+                        ),
+                    )
+                )
+            elif distribution_pct < min_dist:
+                findings.append(
+                    RuleConflictFinding(
+                        rule_code=rule.rule_code,
+                        rule_title=rule.title,
+                        status="conflict",
+                        summary=(
+                            f"已触碰铺货红线：当前实际铺货率 {distribution_pct:.2f}% "
+                            f"低于公司底线 {min_dist:.1f}%。"
+                        ),
+                    )
+                )
+            else:
+                findings.append(
+                    RuleConflictFinding(
+                        rule_code=rule.rule_code,
+                        rule_title=rule.title,
+                        status="compliant",
+                        summary=(
+                            f"符合铺货底线：当前铺货率 {distribution_pct:.2f}% "
+                            f"达到设定底线 {min_dist:.1f}%。"
+                        ),
+                    )
+                )
+
+        if "max_ar_days" in p:
+            max_days = Decimal(str(int(p["max_ar_days"])))
+            if observed_ar_days is None:
+                findings.append(
+                    RuleConflictFinding(
+                        rule_code=rule.rule_code,
+                        rule_title=rule.title,
+                        status="pending_data",
+                        summary=(
+                            f"对照公司账期上限（≤ {int(max_days)} 天）："
+                            "缺少同粒度精确账龄实数，暂标待核。"
+                        ),
+                    )
+                )
+            else:
+                obs_days_dec = Decimal(str(observed_ar_days))
+                if obs_days_dec > max_days:
+                    findings.append(
+                        RuleConflictFinding(
+                            rule_code=rule.rule_code,
+                            rule_title=rule.title,
+                            status="conflict",
+                            summary=(
+                                f"已超公司账期红线：当前已核最大账龄 {int(obs_days_dec)} 天 "
+                                f"高于设定上限 {int(max_days)} 天。"
+                            ),
+                        )
+                    )
+                else:
+                    findings.append(
+                        RuleConflictFinding(
+                            rule_code=rule.rule_code,
+                            rule_title=rule.title,
+                            status="compliant",
+                            summary=(
+                                f"账期受控：当前已核最大账龄 {int(obs_days_dec)} 天 "
+                                f"在公司上限 {int(max_days)} 天以内。"
+                            ),
+                        )
+                    )
 
         if (
             p.get("block_overdue_credit") is True

@@ -18,7 +18,7 @@ import base64
 import json
 import sys
 import uuid
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -460,6 +460,45 @@ def test_v2_wo05_to_wo08_full_pg_rls_and_api_contract(
                     "d3": date(sh_today.year, sh_today.month, 3),
                 },
             )
+        # 若真实日已晚于历史基期 _AS_OF，补录一张当期清库确认单以通过 PG 30 天 A 级核验防重放窗
+        close_as_of = sh_today if sh_today > _AS_OF else _AS_OF
+        close_doc_no = "SO-NOV-01"
+        if sh_today > _AS_OF:
+            cur_batch = conn.execute(
+                text(
+                    "SELECT batch_id FROM sync_batches"
+                    " WHERE tenant_id = :t ORDER BY batch_id LIMIT 1"
+                ),
+                {"t": tenant},
+            ).scalar_one()
+            close_doc_no = f"SO-CLOSE-{sh_today.strftime('%Y%m%d')}"
+            so_cur = int(
+                conn.execute(
+                    text(
+                        "INSERT INTO std_sales_orders "
+                        "(tenant_id, doc_no, business_date, posted_at,"
+                        " billing_customer_id, batch_id) "
+                        "VALUES (:t, :dn, :bd, now(), :c, :b) RETURNING order_id"
+                    ),
+                    {
+                        "t": tenant,
+                        "dn": close_doc_no,
+                        "bd": sh_today,
+                        "c": ids["cust_id"],
+                        "b": cur_batch,
+                    },
+                ).scalar_one()
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO std_sales_order_lines "
+                    "(tenant_id, order_id, product_id, trade_unit, trade_qty,"
+                    " trade_unit_price_cents, base_unit, base_qty,"
+                    " unit_cost_cents, batch_expiry_date) VALUES "
+                    "(:t, :o, :p1, '箱', 1, 4600, '箱', 1, 5000, '2027-01-09')"
+                ),
+                {"t": tenant, "o": so_cur, "p1": ids["p1"]},
+            )
 
     with rls_session(tenant, "u-boss", "boss", engine=eng) as s:
         upsert_v2_fee_entry(
@@ -484,7 +523,7 @@ def test_v2_wo05_to_wo08_full_pg_rls_and_api_contract(
             severity="high",
             title="临期预警",
             detail="SKU-DRINK-01 临期清库",
-            evidence_docs=["SO-NOV-01"],
+            evidence_docs=[close_doc_no],
         )
         act_a = create_action_from_signal(
             s,
@@ -494,11 +533,15 @@ def test_v2_wo05_to_wo08_full_pg_rls_and_api_contract(
             selected_option="opt_channel_markdown",
             owner_user_id="u-boss",
             due_date=sh_today,
-            as_of_date=_AS_OF,
+            as_of_date=close_as_of,
             unlocked_capability_bits={"inventory_expiry_ready"},
         )
         ev_a = build_expiry_clearance_grade_a_evidence(
-            s, tenant, product_id=ids["p1"], since_date=date(2026, 11, 1), as_of_date=_AS_OF
+            s,
+            tenant,
+            product_id=ids["p1"],
+            since_date=close_as_of - timedelta(days=15),
+            as_of_date=close_as_of,
         )
         assert ev_a is not None
         verify_and_close_action(
@@ -507,7 +550,7 @@ def test_v2_wo05_to_wo08_full_pg_rls_and_api_contract(
             action_id=act_a.action_id,
             closed_by="u-boss",
             evidence=ev_a,
-            as_of_date=_AS_OF,
+            as_of_date=close_as_of,
         )
         sig_rej = upsert_signal_event(
             s,
@@ -623,7 +666,8 @@ def test_v2_wo05_to_wo08_full_pg_rls_and_api_contract(
         "/api/v2/health/expiry-clearance", params={"as_of_date": "2026-11-20"}, headers=hdr_o
     )
     assert r_ec_o.status_code == 200
-    assert r_ec_o.json()["total_known_book_cost_cents"] is None
+    assert "total_known_book_cost_cents" not in r_ec_o.json()
+    assert r_ec_o.json().get("total_known_book_cost_cents") is None
     assert (
         sales_client.get(
             "/api/v2/health/expiry-clearance", params={"as_of_date": "2026-11-20"}, headers=hdr_s

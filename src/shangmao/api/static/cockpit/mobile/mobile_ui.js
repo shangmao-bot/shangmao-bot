@@ -1025,6 +1025,21 @@
     }
   }
 
+  function formatInclusivePeriodPair(pair, endInclusive) {
+    if (!Array.isArray(pair) || pair.length < 2) return "";
+    const s = String(pair[0] || "");
+    if (endInclusive) return `${s}~${endInclusive}`;
+    const e = String(pair[1] || "");
+    if (e > s) {
+      const d = new Date(`${e}T00:00:00Z`);
+      if (!Number.isNaN(d.getTime())) {
+        d.setUTCDate(d.getUTCDate() - 1);
+        return `${s}~${d.toISOString().slice(0, 10)}`;
+      }
+    }
+    return `${s}~${e}`;
+  }
+
   // ── 经营波动归因抽屉（纯 DOM）──
   async function openAttributionSheet(filters, sku, productName) {
     const API = global.SMBAPI;
@@ -1036,6 +1051,20 @@
       if (sku) q.sku = sku;
       const res = await API.get("/api/workbench/attribution", q);
       if (!isSheetActive(token)) return;
+
+      const storeLabel = res.store_name ? String(res.store_name) : "";
+      const resolvedTitle =
+        dispTitle && storeLabel
+          ? `波动归因 · ${storeLabel} · ${dispTitle}`
+          : dispTitle
+            ? `波动归因 · ${dispTitle}`
+            : storeLabel
+              ? `门店波动归因 · ${storeLabel}`
+              : title;
+      const sheetTitleNode = document.getElementById("m-sheet-title");
+      if (sheetTitleNode) {
+        sheetTitleNode.textContent = resolvedTitle;
+      }
 
       const badgeCls =
         res.conclusion === "PENDING_DECISION"
@@ -1056,13 +1085,13 @@
           {
             label: "本期净销售",
             value: fmtYuan(res.current_cents),
-            sub: Array.isArray(res.current_period) ? `${res.current_period[0]}~${res.current_period[1]}` : "",
+            sub: formatInclusivePeriodPair(res.current_period, res.current_end_inclusive),
             stripe: "b",
           },
           {
             label: "基期净销售",
             value: fmtYuan(res.baseline_cents),
-            sub: Array.isArray(res.baseline_period) ? `${res.baseline_period[0]}~${res.baseline_period[1]}` : "",
+            sub: formatInclusivePeriodPair(res.baseline_period, res.baseline_end_inclusive),
             stripe: "n",
           },
           {
@@ -1122,7 +1151,7 @@
         nodes.push(makeCard("待进一步核实的原因", { bodyNode: cList }).card);
       }
 
-      openSheet(title, nodes);
+      openSheet(resolvedTitle, nodes);
     } catch (err) {
       if (!isSheetActive(token)) return;
       openSheet("归因加载失败", [

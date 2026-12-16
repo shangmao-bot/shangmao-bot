@@ -41,7 +41,7 @@ def _select_latest_snapshot_date(
     tenant_id: str,
     as_of: date,
 ) -> tuple[date | None, str | None]:
-    """优先取 <= as_of 最新全量快照日，否则退回最新局部快照日并标 partial。"""
+    """优先取 <= as_of 最新含 full 的快照日，否则退回最新 partial 快照日；同日混用返回 mixed。"""
     full_dt = session.scalar(
         text(
             f"SELECT MAX(snapshot_date) FROM {table}"
@@ -50,18 +50,31 @@ def _select_latest_snapshot_date(
         ),
         {"t": tenant_id, "as_of": as_of},
     )
-    if full_dt is not None:
-        return full_dt, "full"
-    part_dt = session.scalar(
-        text(
-            f"SELECT MAX(snapshot_date) FROM {table}"
-            " WHERE tenant_id = :t AND snapshot_date <= :as_of"
-        ),
-        {"t": tenant_id, "as_of": as_of},
-    )
-    if part_dt is not None:
-        return part_dt, "partial"
-    return None, None
+    snap_dt = full_dt
+    if snap_dt is None:
+        snap_dt = session.scalar(
+            text(
+                f"SELECT MAX(snapshot_date) FROM {table}"
+                " WHERE tenant_id = :t AND snapshot_date <= :as_of"
+            ),
+            {"t": tenant_id, "as_of": as_of},
+        )
+    if snap_dt is None:
+        return None, None
+    scopes = {
+        str(s or "full").strip().lower()
+        for s in session.scalars(
+            text(
+                f"SELECT DISTINCT snapshot_scope FROM {table}"
+                " WHERE tenant_id = :t AND snapshot_date = :sd"
+            ),
+            {"t": tenant_id, "sd": snap_dt},
+        ).all()
+    }
+    if len(scopes) > 1:
+        return snap_dt, "mixed"
+    only_scope = next(iter(scopes), "partial")
+    return snap_dt, ("full" if only_scope == "full" else "partial")
 
 
 def compute_ar_aging(
@@ -100,10 +113,14 @@ def compute_ar_aging(
             "disclosures": ["尚未导入客户应收快照表，应收余额与账龄保持待核"],
         }
 
+    scope_clause = "" if snap_scope == "mixed" else "AND a.snapshot_scope = :scope"
+    query_params: dict[str, Any] = {"t": tenant_id, "sd": snap_dt}
+    if snap_scope != "mixed":
+        query_params["scope"] = snap_scope
     rows = (
         session.execute(
             text(
-                """
+                f"""
                 SELECT a.customer_id,
                        a.balance_cents,
                        a.bucket_0_30_cents,
@@ -121,10 +138,10 @@ def compute_ar_aging(
                 FROM std_ar_snapshots a
                 WHERE a.tenant_id = :t
                   AND a.snapshot_date = :sd
-                  AND a.snapshot_scope = :scope
+                  {scope_clause}
                 """
             ),
-            {"t": tenant_id, "sd": snap_dt, "scope": snap_scope},
+            query_params,
         )
         .mappings()
         .all()
@@ -154,14 +171,26 @@ def compute_ar_aging(
             ar_neg_bal_abs += -bal
 
         asrc = str(r["aging_source"] or "missing")
+        aging_cols = (
+            r["bucket_0_30_cents"],
+            r["bucket_31_60_cents"],
+            r["bucket_61_90_cents"],
+            r["bucket_91_plus_cents"],
+            r["bucket_unknown_cents"],
+            r["credit_balance_cents"],
+        )
         if asrc == "erp_native":
-            aging_ok_cnt += 1
-            b0 += int(r["bucket_0_30_cents"] or 0)
-            b1 += int(r["bucket_31_60_cents"] or 0)
-            b2 += int(r["bucket_61_90_cents"] or 0)
-            b3 += int(r["bucket_91_plus_cents"] or 0)
-            bu += int(r["bucket_unknown_cents"] or 0)
-            cred += int(r["credit_balance_cents"] or 0)
+            if all(v is not None for v in aging_cols):
+                aging_ok_cnt += 1
+                b0 += int(aging_cols[0])
+                b1 += int(aging_cols[1])
+                b2 += int(aging_cols[2])
+                b3 += int(aging_cols[3])
+                bu += int(aging_cols[4])
+                cred += int(aging_cols[5])
+            else:
+                aging_conflict_cnt += 1
+                aging_pending_bal += bal
         elif asrc == "conflict":
             aging_conflict_cnt += 1
             aging_pending_bal += bal
@@ -170,12 +199,21 @@ def compute_ar_aging(
             aging_pending_bal += bal
 
         osrc = str(r["overdue_source"] or "missing")
+        ov_cols = (
+            r["overdue_1_30_cents"],
+            r["overdue_31_60_cents"],
+            r["overdue_61_plus_cents"],
+            r["overdue_unknown_cents"],
+        )
         if osrc in ("erp_native", "term_derived"):
-            ov_ok_cnt += 1
-            ov1 += int(r["overdue_1_30_cents"] or 0)
-            ov2 += int(r["overdue_31_60_cents"] or 0)
-            ov3 += int(r["overdue_61_plus_cents"] or 0)
-            ovu += int(r["overdue_unknown_cents"] or 0)
+            if all(v is not None for v in ov_cols):
+                ov_ok_cnt += 1
+                ov1 += int(ov_cols[0])
+                ov2 += int(ov_cols[1])
+                ov3 += int(ov_cols[2])
+                ovu += int(ov_cols[3])
+            else:
+                ov_conflict_cnt += 1
         elif osrc == "conflict":
             ov_conflict_cnt += 1
         else:
@@ -184,7 +222,12 @@ def compute_ar_aging(
     row_cnt = len(rows)
     disclosures: list[str] = []
     balance_status = "ready" if snap_scope == "full" else "partial_scope"
-    if snap_scope != "full":
+    if snap_scope == "mixed":
+        disclosures.append(
+            f"截至 {snap_dt.isoformat()} 同一快照日同时存在 full 与 partial 应收记录，"
+            "已全量纳入避免静默遗漏，但公司应收总盘按局部范围（partial_scope）标待核"
+        )
+    elif snap_scope != "full":
         disclosures.append(
             f"截至 {snap_dt.isoformat()} 仅有局部范围（partial）应收快照，公司应收总盘不完整"
         )
@@ -311,10 +354,14 @@ def compute_ap_maturity(
             "disclosures": ["尚未导入供应商应付快照表，应付到期与净经营资金占用保持待核"],
         }
 
+    ap_scope_clause = "" if snap_scope == "mixed" else "AND snapshot_scope = :scope"
+    ap_params: dict[str, Any] = {"t": tenant_id, "sd": snap_dt}
+    if snap_scope != "mixed":
+        ap_params["scope"] = snap_scope
     rows = (
         session.execute(
             text(
-                """
+                f"""
                 SELECT supplier_code,
                        supplier_name,
                        party_key,
@@ -331,12 +378,12 @@ def compute_ap_maturity(
                 FROM std_ap_snapshots
                 WHERE tenant_id = :t
                   AND snapshot_date = :sd
-                  AND snapshot_scope = :scope
+                  {ap_scope_clause}
                 ORDER BY COALESCE(payable_cents, GREATEST(balance_cents, 0)) DESC,
                          supplier_code ASC
                 """
             ),
-            {"t": tenant_id, "sd": snap_dt, "scope": snap_scope},
+            ap_params,
         )
         .mappings()
         .all()
@@ -444,7 +491,12 @@ def compute_ap_maturity(
     row_cnt = len(rows)
     disclosures: list[str] = []
     balance_status = "ready" if snap_scope == "full" else "partial_scope"
-    if snap_scope != "full":
+    if snap_scope == "mixed":
+        disclosures.append(
+            f"截至 {snap_dt.isoformat()} 同一快照日同时存在 full 与 partial 应付记录，"
+            "已全量纳入避免静默遗漏，但公司应付总盘按局部范围（partial_scope）标待核"
+        )
+    elif snap_scope != "full":
         disclosures.append(
             f"截至 {snap_dt.isoformat()} 仅有局部范围（partial）应付快照，公司应付总盘不完整"
         )
@@ -604,6 +656,9 @@ def compute_inventory_capital(
     virtual_rows = 0
     sku_rows: list[dict[str, Any]] = []
 
+    # Z-P1-01：库存过期判定严格以最新快照日为基准（不按未来截数日推演未到期库存）
+    eff_expiry_ref = min(as_of, snap_dt)
+
     for r in rows:
         wh_type = str(r["warehouse_type"] or "main")
         if wh_type == "virtual":
@@ -629,7 +684,7 @@ def compute_inventory_capital(
 
         is_sellable = bool(r["is_sellable"]) and wh_type != "damaged"
         exp_d = r["expiry_date"]
-        is_expired = exp_d is not None and exp_d <= as_of
+        is_expired = exp_d is not None and exp_d <= eff_expiry_ref
 
         verified_total += bv
         if not is_sellable:
@@ -656,6 +711,11 @@ def compute_inventory_capital(
         )
 
     disclosures: list[str] = []
+    if snap_dt < as_of:
+        disclosures.append(
+            f"库存过期判定严格以最新库存快照日 {snap_dt.isoformat()} 为基准"
+            f"（未按未来截数日 {as_of.isoformat()} 推演未到期批次）"
+        )
     if virtual_rows > 0:
         disclosures.append(
             f"已排除 {virtual_rows} 条虚拟仓（virtual）记录，未默认计入实物资金占用"
@@ -712,49 +772,77 @@ def _build_ar_unit_breakdowns(
     if ar_snap_date is None or ar_snap_scope is None:
         return {"store": [], "rep": [], "channel": [], "unit": []}
 
-    # 1) 查每客户最新全量快照行及客户主档（含结算主体归并 + 当前生效唯一业务员判定）
+    # Z-P1-02 / Z-P1-08：归属与维度绑定统一按 min(as_of, ar_snap_date) 观测，
+    # 业务员限定 0029 白名单，维度按 canonical_key（兼容旧键）并含 valid_to 当日
+    eff_obs = min(as_of, ar_snap_date)
+    ar_scope_clause = "" if ar_snap_scope == "mixed" else "AND a.snapshot_scope = :scope"
+    ar_params: dict[str, Any] = {"t": tenant_id, "sd": ar_snap_date, "eff_obs": eff_obs}
+    if ar_snap_scope != "mixed":
+        ar_params["scope"] = ar_snap_scope
+
+    # 1) 查每客户快照行及客户主档（含结算主体归并 + 观测日生效唯一业务员判定）
     ar_rows = (
         session.execute(
             text(
-                """
+                f"""
                 WITH active_reps AS (
                     SELECT a.customer_id,
                            COUNT(DISTINCT a.rep_user_id) AS rep_cnt,
                            MIN(a.rep_user_id) AS single_rep
                     FROM std_assignments a
                     WHERE a.tenant_id = :t
-                      AND a.valid_from <= :as_of
-                      AND (a.valid_to IS NULL OR a.valid_to >= :as_of)
+                      AND a.assignment_source IN ('erp_master', 'admin_grant')
+                      AND a.valid_from <= :eff_obs
+                      AND (a.valid_to IS NULL OR a.valid_to >= :eff_obs)
                     GROUP BY a.customer_id
                 ),
+                cust_keys AS (
+                    SELECT c.customer_id,
+                           vc.canonical_key,
+                           'cust:' || COALESCE(c.external_code, c.customer_id::text) AS legacy_key
+                    FROM std_customers c
+                    LEFT JOIN v_canonical_customers vc
+                      ON vc.tenant_id = c.tenant_id AND vc.customer_id = c.customer_id
+                    WHERE c.tenant_id = :t
+                ),
                 dim_channel AS (
-                    SELECT b.entity_key,
+                    SELECT ck.customer_id,
                            COUNT(DISTINCT b.node_key) AS cnt,
                            MIN(n.name) AS node_name
-                    FROM ont_entity_dimension_bindings b
+                    FROM cust_keys ck
+                    JOIN ont_entity_dimension_bindings b
+                      ON b.tenant_id = :t
+                     AND b.entity_type = 'customer'
+                     AND b.dim_key = 'channel'
+                     AND (
+                         b.entity_key = ck.canonical_key
+                         OR b.entity_key = ck.legacy_key
+                     )
+                     AND b.valid_from <= :eff_obs
+                     AND (b.valid_to IS NULL OR b.valid_to >= :eff_obs)
                     JOIN ont_dimension_nodes n
                       ON n.tenant_id = b.tenant_id AND n.node_key = b.node_key
-                    WHERE b.tenant_id = :t
-                      AND b.entity_type = 'customer'
-                      AND b.dim_key = 'channel'
-                      AND b.valid_from <= :as_of
-                      AND (b.valid_to IS NULL OR b.valid_to > :as_of)
-                    GROUP BY b.entity_key
+                    GROUP BY ck.customer_id
                 ),
                 dim_unit AS (
-                    SELECT b.entity_key,
+                    SELECT ck.customer_id,
                            b.dim_key,
                            COUNT(DISTINCT b.node_key) AS cnt,
                            MIN(n.name) AS node_name
-                    FROM ont_entity_dimension_bindings b
+                    FROM cust_keys ck
+                    JOIN ont_entity_dimension_bindings b
+                      ON b.tenant_id = :t
+                     AND b.entity_type = 'customer'
+                     AND b.dim_key IN ('business_unit', 'sales_region', 'route')
+                     AND (
+                         b.entity_key = ck.canonical_key
+                         OR b.entity_key = ck.legacy_key
+                     )
+                     AND b.valid_from <= :eff_obs
+                     AND (b.valid_to IS NULL OR b.valid_to >= :eff_obs)
                     JOIN ont_dimension_nodes n
                       ON n.tenant_id = b.tenant_id AND n.node_key = b.node_key
-                    WHERE b.tenant_id = :t
-                      AND b.entity_type = 'customer'
-                      AND b.dim_key IN ('business_unit', 'sales_region', 'route')
-                      AND b.valid_from <= :as_of
-                      AND (b.valid_to IS NULL OR b.valid_to > :as_of)
-                    GROUP BY b.entity_key, b.dim_key
+                    GROUP BY ck.customer_id, b.dim_key
                 )
                 SELECT a.customer_id,
                        c.name AS customer_name,
@@ -793,22 +881,22 @@ def _build_ar_unit_breakdowns(
                  AND e.tenant_id = a.tenant_id
                 LEFT JOIN active_reps ar ON ar.customer_id = a.customer_id
                 LEFT JOIN dim_channel dc
-                  ON dc.entity_key = 'cust:' || COALESCE(c.external_code, c.customer_id::text)
+                  ON dc.customer_id = a.customer_id
                 LEFT JOIN dim_unit du_bu
-                  ON du_bu.entity_key = 'cust:' || COALESCE(c.external_code, c.customer_id::text)
+                  ON du_bu.customer_id = a.customer_id
                  AND du_bu.dim_key = 'business_unit'
                 LEFT JOIN dim_unit du_reg
-                  ON du_reg.entity_key = 'cust:' || COALESCE(c.external_code, c.customer_id::text)
+                  ON du_reg.customer_id = a.customer_id
                  AND du_reg.dim_key = 'sales_region'
                 LEFT JOIN dim_unit du_rt
-                  ON du_rt.entity_key = 'cust:' || COALESCE(c.external_code, c.customer_id::text)
+                  ON du_rt.customer_id = a.customer_id
                  AND du_rt.dim_key = 'route'
                 WHERE a.tenant_id = :t
                   AND a.snapshot_date = :sd
-                  AND a.snapshot_scope = :scope
+                  {ar_scope_clause}
                 """
             ),
-            {"t": tenant_id, "sd": ar_snap_date, "scope": ar_snap_scope, "as_of": as_of},
+            ar_params,
         )
         .mappings()
         .all()
@@ -837,20 +925,36 @@ def _build_ar_unit_breakdowns(
     def _accum(slot: dict[str, Any], r: Any) -> None:
         slot["customer_count"] += 1
         slot["ar_net_balance_cents"] += int(r["balance_cents"] or 0)
-        if str(r["aging_source"] or "missing") == "erp_native":
-            slot["bucket_0_30_cents"] += int(r["bucket_0_30_cents"] or 0)
-            slot["bucket_31_60_cents"] += int(r["bucket_31_60_cents"] or 0)
-            slot["bucket_61_90_cents"] += int(r["bucket_61_90_cents"] or 0)
-            slot["bucket_91_plus_cents"] += int(r["bucket_91_plus_cents"] or 0)
-            slot["bucket_unknown_cents"] += int(r["bucket_unknown_cents"] or 0)
-            slot["credit_balance_cents"] += int(r["credit_balance_cents"] or 0)
+        aging_cols = (
+            r["bucket_0_30_cents"],
+            r["bucket_31_60_cents"],
+            r["bucket_61_90_cents"],
+            r["bucket_91_plus_cents"],
+            r["bucket_unknown_cents"],
+            r["credit_balance_cents"],
+        )
+        if str(r["aging_source"] or "missing") == "erp_native" and all(
+            v is not None for v in aging_cols
+        ):
+            slot["bucket_0_30_cents"] += int(aging_cols[0])
+            slot["bucket_31_60_cents"] += int(aging_cols[1])
+            slot["bucket_61_90_cents"] += int(aging_cols[2])
+            slot["bucket_91_plus_cents"] += int(aging_cols[3])
+            slot["bucket_unknown_cents"] += int(aging_cols[4])
+            slot["credit_balance_cents"] += int(aging_cols[5])
         else:
             slot["aging_complete"] = False
-        if str(r["overdue_source"] or "missing") in ("erp_native", "term_derived"):
+        ov_cols = (
+            r["overdue_1_30_cents"],
+            r["overdue_31_60_cents"],
+            r["overdue_61_plus_cents"],
+            r["overdue_unknown_cents"],
+        )
+        if str(r["overdue_source"] or "missing") in ("erp_native", "term_derived") and all(
+            v is not None for v in ov_cols
+        ):
             slot["overdue_total_cents"] += (
-                int(r["overdue_1_30_cents"] or 0)
-                + int(r["overdue_31_60_cents"] or 0)
-                + int(r["overdue_61_plus_cents"] or 0)
+                int(ov_cols[0]) + int(ov_cols[1]) + int(ov_cols[2])
             )
         else:
             slot["overdue_complete"] = False
@@ -1075,8 +1179,13 @@ def query_working_capital_report(
     sev_order = {"critical": 0, "high": 1, "warn": 2}
     top_alerts.sort(key=lambda x: (sev_order.get(x["severity"], 9), -(x["amount_cents"] or 0)))
 
-    # 四分量独立总分守恒核验（0 分误差）
+    # 四分量独立总分守恒核验（0 分误差；缺失或待核分量严禁假绿，Z-P2-02）
     inv_sku_sum = sum(int(x["book_value_cents"]) for x in inv["sku_rows"])
+    inv_quality_sum = (
+        int(inv["sellable_main_value_cents"])
+        + int(inv["damaged_or_unsellable_value_cents"])
+        + int(inv["expired_in_sellable_value_cents"])
+    )
     ap_net_sum = sum(int(x["ap_net_balance_cents"]) for x in ap["suppliers"])
     ap_pay_sum = sum(
         int(x["payable_cents"]) for x in ap["suppliers"] if x["payable_cents"] is not None
@@ -1084,19 +1193,38 @@ def query_working_capital_report(
     ap_pre_sum = sum(
         int(x["prepayment_cents"]) for x in ap["suppliers"] if x["prepayment_cents"] is not None
     )
+    ar_ready = ar["balance_status"] == "ready" and ar_net is not None
+    ap_ready = ap["balance_status"] == "ready" and ap_net is not None
+    ap_gross_ready = (
+        ap_ready
+        and ap["gross_status"] == "ready"
+        and pay_tot is not None
+        and pre_tot is not None
+    )
+    inv_ready = inv["inventory_status"] == "ready" and inv_total is not None
     conservation = {
-        "inventory_ok": inv_sku_sum == int(inv_sub or 0),
+        "inventory_ok": (
+            inv_ready and inv_sku_sum == inv_total and inv_quality_sum == inv_total
+        ),
         "ar_store_ok": (
-            sum(x["ar_net_balance_cents"] for x in ar_units["store"]) == int(ar_net or 0)
+            ar_ready
+            and sum(x["ar_net_balance_cents"] for x in ar_units["store"]) == ar_net
         ),
-        "ar_rep_ok": sum(x["ar_net_balance_cents"] for x in ar_units["rep"]) == int(ar_net or 0),
+        "ar_rep_ok": (
+            ar_ready
+            and sum(x["ar_net_balance_cents"] for x in ar_units["rep"]) == ar_net
+        ),
         "ar_channel_ok": (
-            sum(x["ar_net_balance_cents"] for x in ar_units["channel"]) == int(ar_net or 0)
+            ar_ready
+            and sum(x["ar_net_balance_cents"] for x in ar_units["channel"]) == ar_net
         ),
-        "ar_unit_ok": sum(x["ar_net_balance_cents"] for x in ar_units["unit"]) == int(ar_net or 0),
-        "ap_net_ok": ap_net_sum == int(ap_net or 0),
-        "ap_payable_ok": ap_pay_sum == int(ap["verified_payable_subtotal_cents"] or 0),
-        "ap_prepayment_ok": ap_pre_sum == int(ap["verified_prepayment_subtotal_cents"] or 0),
+        "ar_unit_ok": (
+            ar_ready
+            and sum(x["ar_net_balance_cents"] for x in ar_units["unit"]) == ar_net
+        ),
+        "ap_net_ok": ap_ready and ap_net_sum == ap_net,
+        "ap_payable_ok": ap_gross_ready and ap_pay_sum == pay_tot,
+        "ap_prepayment_ok": ap_gross_ready and ap_pre_sum == pre_tot,
     }
     conservation["all_ok"] = all(conservation.values())
 

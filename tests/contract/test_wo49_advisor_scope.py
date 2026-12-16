@@ -66,7 +66,13 @@ def test_advisor_scope_and_signals_match_ledger(seed, monkeypatch) -> None:
             assert actual["query_scope"] == manual["query_scope"]
         assert ask("昨天卖了多少")["query_scope"]["period_start"] == "2026-09-29"
         assert ask("上周卖了多少")["query_scope"]["period_start"] == "2026-09-21"
-        assert not ask("9月1日到2日净销售是多少")["metrics"]
+        # WO-57 B1.3：显式单区间（9月1日到2日）直接查账（16,206.80 + 15,556.80 = 31,763.60）
+        rng_12 = ask("9月1日到2日净销售是多少")
+        assert rng_12["query_scope"]["period_start"] == "2026-09-01"
+        assert rng_12["query_scope"]["period_end"] == "2026-09-03"
+        assert rng_12["query_scope"]["as_of_date"] == "2026-09-02"
+        assert "31,763.60" in rng_12["reply"]
+        assert not ask("去年上半年净销售是多少")["metrics"]
         assert not ask("2月31日净销售是多少")["metrics"]
         ai_advisor.reset_advisor_rate_limits()
         assert not ask("10月净销售是多少")["metrics"]
