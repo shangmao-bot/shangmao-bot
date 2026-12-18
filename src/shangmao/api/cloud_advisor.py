@@ -37,6 +37,7 @@ import unicodedata
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address
 from pathlib import Path
 from typing import Any, Literal
@@ -50,7 +51,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import text
+from sqlalchemy import Engine, text
 from sqlalchemy.orm import Session
 
 from shangmao import __version__ as _APP_VERSION
@@ -61,6 +62,7 @@ from shangmao.api.cockpit_schemas import (
     AdvisorChatResponse,
     AdvisorKnowledgeItem,
     AdvisorMetric,
+    AdvisorSignal,
     AdvisorSuggestion,
 )
 from shangmao.api.output_verifier import (
@@ -68,6 +70,7 @@ from shangmao.api.output_verifier import (
     verify_advisor_output,
 )
 from shangmao.auth.qr_svg import render_qr_svg
+from shangmao.db.session import rls_session
 from shangmao.instance_env import secret_fingerprint, trusted_instance_dir
 from shangmao.remote_brain.client import ensure_local_ed25519_keypair, sign_canonical_request
 from shangmao.security.egress import (
@@ -82,7 +85,7 @@ logger = logging.getLogger("shangmao.cloud_advisor")
 ADVISOR_DELIVERY_TTL_SECONDS = 86_400
 ORPHAN_EPHEMERAL_KEY_MAX_AGE_SECONDS = 25 * 3600
 CONFIRM_TOKEN_TTL_SECONDS = 600
-CACHE_RENDER_SCHEMA_VER = "v1.7.10"
+CACHE_RENDER_SCHEMA_VER = "v1.7.11"
 _LEGACY_SCORE_DISC_RE = re.compile(
     r"(?:·\s*)?(?:本次实扣\s*\d+\s*积分(?:\s*·\s*剩余\s*\d+\s*积分)?|"
     r"0\s*(?:积分|扣分)|实扣\s*\d+\s*分)"
@@ -683,8 +686,79 @@ _DIRECTION_PATTERNS: dict[str, re.Pattern[str]] = {
     "flat": re.compile(r"持平|(?<!一成)不变|无变化|没有变化|平稳|企稳|保持稳定"),
 }
 _DIRECTION_NEGATION_PREFIX_RE = re.compile(
-    r"(?:根本就没|压根就没|压根没|完全没|其实没|丝毫没|并未|并没有|未见|未出现|没有|没再|没|不再|并非|不是|不曾|未|无)"
-    r"(?:有|出现|发生|明显|继续|进一步|真正|实际)?$"
+    r"(?<!并非)(?<!不是)(?<!并不是)"
+    r"(?:听说|据说|据传|据称|传闻|传言|网传|坊间传闻|相传|有人说|怀疑|质疑|看似|貌似|表面上(?:看)?|形式上|名义上|"
+    r"根本就没|压根就没|压根没|完全没|其实没|丝毫没|谈不上|算不上|称不上|说不上|"
+    r"决不可能|绝不可能|不太可能|不大可能|不可能|未必会?|不见得会?|大概不会|恐怕不会|恐难|断难|很难说|难言|无从|谈何|"
+    r"(?:又)?有谁说(?:不)?|谁说(?:不)?|谁敢说|哪有|哪里有|何来|岂会|岂能|怎会|怎能|哪能|远未|远没|"
+    r"并未|并没有|并不是|并非|未曾|未见|不见|未出现|没有|没再|没出现|不再|不是|不曾|绝非|毫无|不存在|"
+    r"不(?!仅|光|单|只|止|但)|没|未|无)"
+    r"(?![^，,。；;且但却而]{0,6}(?:不(?!仅|光|单|只|止|但)|没|未|无))"
+    r"[^，,。；;且但却而]{0,16}$"
+)
+_SLOT_HEARSAY_SENT_FRAME_RE = re.compile(
+    r"(?:(?:如|正如|就像|好比|按|照|依|据)?(?:传闻|传言|网传|外传|坊间[^，,。；;！!\n]{0,6}|小道消息|道听途说|内部消息|朋友圈)"
+    r"(?:所言|所说|所讲|传的|说的|讲的|那样)?|"
+    r"听说|据说|据传|据称|相传|传得沸沸扬扬|有人(?:说|讲|传)|大家(?:都)?(?:在)?(?:说|讲|传)|"
+    r"(?:听|据)[^，,。；;！!\n]{0,8}(?:说|讲|传|透露|爆料|反映)|"
+    r"(?:网上|坊间|外面|外头|外界|同行|朋友(?:圈)?|群里|市面上)[^，,。；;！!\n]{0,6}(?:都在)?(?:说|讲|传|议论))"
+)
+_DIRECTION_POST_ANAPHORA_STRIP_RE = re.compile(
+    r"^(?:[了过着的吗么呢吧啊呀，,。；;？?！!：:（）()【】\[\]—\-\s]+|"
+    r"(?:(?:这|那|此|该)(?:回事|种事|件事|事|一点|个|种|一|番|类)?(?:儿)?"
+    r"(?:词|字眼|概念|说法|说辞|讲法|一说|判断|结论|论断|论调|传言|观点|看法|定论|迹象|趋势|现象|情况)?|"
+    r"的?(?:词|字眼|概念|说法|说辞|讲法|一说|判断|结论|论断|论调|传言|观点|看法|定论|迹象|趋势|现象|情况|这事儿?|此事)|之说)[，,\s]*)+"
+)
+_SLOT_CAUSE_DISCLAIMER_SUBCLAUSE_RE = re.compile(
+    r"(?:(?:具体|外部|现场)?(?:根因|原因|外因|诱因|归因)(?:尚待|有待|仍待|待|需|仍需)(?:进一步|现场)?(?:核实|确认|排查|查明)[^，,。；;！!\n]*|"
+    r"(?:可能|或|是否)(?:与|和|跟|因|由|系|存在)[^。；;！!\n]*?(?:有关|相关|所致)"
+    r"(?:[，,\s]*(?:尚待|有待|仍待|待|需)(?:进一步|现场)?(?:核实|确认|排查))?)"
+)
+_SLOT_SENT_REFUTATION_OR_DOUBT_RE = re.compile(
+    r"(?:"
+    r"(?:表示|持|抱有?|存有?)(?:怀疑|疑问|异议|保留)(?:态度)?|对此(?:怀疑|存疑|保留)|保留意见|存疑"
+    r"|(?:很难|难以|无法|不太敢|不敢)(?:相信|置信|苟同|认同|认可|接受|信服)"
+    r"|(?:我|我们|个人)?(?:并不|不|不太|不大|没法|无法|难以)(?:认同|认可|同意|采信|信服|相信)"
+    r"|(?:数据|数字|账目|结果|结论|判断|说法|情况)?[^。；;！!\n]{0,8}"
+    r"(?:根本|完全|明显|显然|好像|似乎|可能|恐|恐怕|估计|怕是)?"
+    r"(?:对不上(?:号|账)?|算错了?|搞错了?|弄错了?|统计错了?|是错的|可能有误|有误|有问题|"
+    r"(?:有|存在)(?:偏差|出入|误差|水分|猫腻)|编出来的?|不可信|不能全信|(?:据说|好像|似乎)?是假(?:的|消息)|假消息|"
+    r"漏了(?:门店|数据|单)?|统计不全|失实|失真|"
+    r"不准|不准确|不真实|不靠谱|没谱|站不住(?:脚)?|立不住(?:脚)?|靠不住|经不起推敲|说不通|讲不通|不成立|不属实|不存在)"
+    r"|(?:觉得|我看|看着|看起来|看来|显得|恐怕|大概|估计|多半|着实|实在|有点|这事儿?)(?:很|挺|太)?"
+    r"(?:悬|够呛|玄乎|蹊跷|可疑|不对劲|有点怪|古怪)"
+    r"|(?:恐怕|大概|多半|其实|实际上|我看)?(?:未必(?:见得)?|不见得|未见得|恐怕不然|并非如此|并非事实|并不属实|不尽然|恰恰相反|完全相反|根本不可能|绝不可能|不太可能|不大可能)"
+    r"|(?:结论|判断|定论)?(?:下得|言之|为时)(?:太早|过早|尚早)|尚无定论|难下定论|未可定论"
+    r"|(?:有待|尚待|仍待)(?:进一步)?(?:核实|确认|证实|验证|商榷|考证)|值得(?:商榷|怀疑|推敲)"
+    r"|(?:完全|根本|毫无|并无|缺乏|没有)(?:任何|事实)?(?:依据|根据|支撑|道理|说服力)"
+    r"|无稽之谈|子虚乌有|无中生有|胡说八道|胡说|瞎说|瞎扯|瞎掰|扯淡|胡扯|鬼话|谣言|假话|谎言|谬论|"
+    r"误读|误判|误传|误导|臆断|臆测|臆想|妄断|杜撰|编造|伪造|臆造|胡编|瞎编|虚构|捏造|空穴来风|捕风捉影|一派胡言|大错特错|纯属假象|只是假象|只是表象"
+    r")"
+)
+_DIRECTION_NEGATION_SUFFIX_RE = re.compile(
+    r"^(?:(?:我(?:们)?(?:个人)?(?:看|觉得|认为|以为)?|依我看|照我看|目前看|现在看|经过核对|经核对|核对后)[，,\s]*)*"
+    r"(?:"
+    r"(?:并不|并非|尚不|还不|根本不|完全不|压根(?:儿)?不|决不|绝不|未必|不见得|很难说|很难讲|不好说|不好讲|难言|不太|不大|不|未见?|没)"
+    r"(?:成立|属实|存在|准确|正确|真实|明显|可能|靠谱|可信|当真|作数|对|信|同意|认同|认可|谱)(?:的|吧|吗|呢|呀|啊)?"
+    r"|不见得(?:吧|吗|呢|如此)?|未必(?:吧|呢|哦|如此|属实|成立)?|未见得|恐怕不然|恐怕未必|不一定(?:吧)?|悬|够呛|不靠谱|没谱"
+    r"|难说|很难讲|不好说|不好讲|说不准|讲不好|未可定论|存疑|有待(?:进一步)?(?:商榷|核实|确认|证实)|尚待核实|待核实|尚待确认|待确认|尚待证实"
+    r"|(?:根本|完全|尚|还|压根)?(?:不能说|不好说|谈不上|算不上|称不上)"
+    r"|(?:毫无|没有|没啥|并无|缺乏)(?:道理|逻辑|说服力)"
+    r"|言之过早|为时过早|下得太早|难下定论|尚无定论|只是表面现象|只是表象|只是假象|表面现象"
+    r"|谈何说起|从何说起|从何谈起|哪有这回事|哪有的事|绝无此事|并无此事|不存在的?|别瞎说|别胡说|休想"
+    r"|大错特错|(?:显然|完全|根本|纯属|实属|简直)?(?:不对|有误|失实|荒谬|荒唐|离谱|可笑)"
+    r"|难以置信|无法相信|很难相信|令人怀疑|值得怀疑|值得商榷|表示怀疑|持怀疑态度|保留意见"
+    r"|(?:根本|完全|实在|简直|压根(?:儿)?)?(?:站不住脚?|立不住脚?|对不上(?:号|账)?|算错了?|无从谈起|无从证实|说不通|讲不通|经不起推敲)"
+    r"|并非事实|并非如此|并不属实|不尽然|恰恰相反|完全相反|难以苟同"
+    r"|缺乏(?:事实)?(?:依据|支撑)|并无(?:事实)?依据|毫无(?:事实)?依据|完全没有(?:事实)?依据|没有(?:事实)?依据|毫无根据|并无根据"
+    r"|(?:(?:纯属|纯系|纯粹是?|简直是?|完全是?|根本是?|实属|属于|系|是|乃|是在|只是|不过是|仅是)?\s*"
+    r"(?:主观|个人|片面|武断)?\s*"
+    r"(?:无稽之谈|子虚乌有|无中生有|胡说八道|胡说|瞎说|瞎扯|瞎掰|扯淡|胡扯|鬼话|谣言|假话|谎言|谬论|"
+    r"误读|误判|误传|误导|臆断|臆测|臆想|妄断|猜测|杜撰|编造|伪造|臆造|胡编|瞎编|虚构|捏造|假的|错的|空穴来风|捕风捉影|一派胡言))"
+    r")"
+)
+_CITATION_ONLY_TAIL_CLAUSE_RE = re.compile(
+    r"^(?:详见|参见|参看|见|如|对应|依据|据|参考)?(?:\{\{F\d+\}\})+$"
 )
 _REVERSAL_OPPOSITE_MAP: dict[str, tuple[str, ...]] = {
     "up": ("由跌转涨", "扭跌为涨", "止跌回升", "止跌转升"),
@@ -694,21 +768,28 @@ _REVERSAL_OPPOSITE_MAP: dict[str, tuple[str, ...]] = {
 _FACT_SLOT_REF_RE = re.compile(r"\{\{(F\d+)\}\}")
 _ENTITY_SLOT_REF_RE = re.compile(r"\{\{((?:STORE|CAT|SKU|REP)_[A-Z0-9]+)\}\}")
 _PRESCRIPTIVE_CUE_RE = re.compile(
-    r"(?:建议|需要|应当|应该|优先|尽快|计划|安排|落实|推进|加强|督促|控制|优化|通过|预计|力争|争取|旨在)"
+    r"(?:建议|需要|应当|应该|优先|尽快|计划|安排|落实|推进|加强|督促|控制|优化|通过|预计|力争|争取|旨在|"
+    r"预防|防止|以防|防范|避免|提前)"
 )
 _OPERATIONAL_OBJ_RE = re.compile(
     r"(?:拜访|铺货|陈列|跟进|回款|催收|沟通|巡店|网点|补货|备货|库存|周转|动销|"
     r"账期|赊销|压货|控货|停供|促销|试销|投放|活动|品项|SKU|门店|退货|销退|损耗|效期|"
-    r"临期|频次|覆盖|价盘|红线|查清|排查)"
+    r"临期|频次|覆盖|价盘|红线|查清|排查|客流|客户|流失)"
 )
 _OBSERVED_METRIC_CUE_RE = re.compile(
     r"(?:本期|当期|上期|环比|同比|已上涨|已下降|出现上涨|出现下降|大幅上涨|大幅提升|"
     r"走强|好转|回暖|走弱|暴跌|跳水|飙升|暴涨|明显反弹)"
 )
 _YOY_BASIS_RE = re.compile(
-    r"(?:同比|(?:较|比|与|跟|对比|相比)?(?:去年|上年)(?:同期|同月|同季|同周|同日|本月|当月|这个月|\d{1,2}月)?)"
+    r"(?:同比"
+    r"|(?:较|比|与|跟|对比|对照|相比|相对)?(?:去年|上年|前一年|上一年|前年|大前年|往年)度?"
+    r"(?:同(?:一)?(?:期|月份|月|季|季度|周|日)|本月|当月|这个月|\d{1,2}月|[一二三四五六七八九十]{1,2}月)?"
+    r"|(?:较|比|与|跟|对比|对照|相比|相对)?\s*(?:(?:12|十二)\s*个月|(?:一|1|两|二|2)\s*年)(?:前|以前|之前)(?:同(?:一)?(?:期|月|季|度)|相比|对比)?"
+    r"|(?:较|比|与|跟|对比|对照|相比|相对)\s*(?:202[0-5]|二[〇零○]二[〇零○一二三四五])\s*年度?)"
 )
-_MOM_BASIS_RE = re.compile(r"(?:环比|较上(?:一)?个?月|比上(?:一)?个?月|较上期|比上期)")
+_MOM_BASIS_RE = re.compile(
+    r"(?:环比|较上(?:一)?个?月|比上(?:一)?个?月|较上期|比上期|较上一?账期|比上一?账期)"
+)
 _UNKNOWN_FALSE_SAFE_RE = re.compile(r"安全(?:平稳|无虞)|无需(?:担忧|担心)")
 
 _METRIC_CODE_EVIDENCE_SPEC: dict[str, tuple[str, str]] = {
@@ -762,6 +843,20 @@ _CLAUSE_METRIC_FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     ("avg_order_value", re.compile(r"(?:客单价|单均金额|平均单产)")),
     ("expense_ratio", re.compile(r"(?:期间)?费用(?:率|占比|比例|额)?|费销比")),
+    (
+        "cost_and_overhead",
+        re.compile(
+            r"(?:单位)?成本|运费|物流费?|人力|人工|薪资|工资|薪酬|税额|税费|税金|损耗|报损|"
+            r"租金|房租|水电费?|能耗|开支|支出|折旧|利息|客诉|赔付|罚款"
+        ),
+    ),
+    ("satisfaction", re.compile(r"满意度|忠诚度|口碑|评分|好评率|投诉率")),
+    ("efficiency_metric", re.compile(r"坪效|人效")),
+    (
+        "traffic",
+        re.compile(r"客流|人流|到店人数|进店人数|访客数?|人数|人次|流量|曝光|点击|转化"),
+    ),
+    ("payable", re.compile(r"应付(?:账款|余额|款)?")),
     ("repurchase", re.compile(r"(?:复购|重购|留存|回头)(?:率|频次|频率|比例|比重|占比|金额|额)?")),
     ("stop_purchase", re.compile(r"(?:停购|断购|断档|脱销)(?:率|比例|比重|占比|数|家数)?")),
     ("collection", re.compile(r"(?:回款|收款|到账|实收)(?:率|金额|额|规模|比例|比重|占比)?")),
@@ -769,10 +864,12 @@ _CLAUSE_METRIC_FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("revenue", re.compile(r"(?:净销售(?:额)?|销售额|营收|营业额|销售规模|销量)")),
 )
 _GENERIC_SLOT_METRIC_NOUN_RE = re.compile(
-    r"[\u4e00-\u9fff]{2,7}(?:率|金额|总额|净额|余额|欠款|收款|回款|销量|单量|笔数|家数|店数|"
-    r"单数|频次|占比|比重|比例|份额|单价|客单|周转|毛利|利润|成本|费用|返利|复购|停购|留存)"
+    r"(?:(?![和与及跟或且并、])[\u4e00-\u9fff]){1,6}"
+    r"(?:率|金额|总额|净额|余额|欠款|收款|回款|销量|单量|笔数|家数|店数|"
+    r"单数|频次|占比|比重|比例|份额|单价|客单|周转|毛利|利润|成本|费用|支出|开支|租金|房租|水电|"
+    r"薪资|工资|薪酬|人工|返利|复购|停购|留存|人数|人次|客流|人流|流量|曝光|点击|转化|度|效|税|损)"
 )
-_GENERIC_SLOT_META_EXEMPT_RE = re.compile(r"(?:增长率|下降率|变化率|变动率)$")
+_GENERIC_SLOT_META_EXEMPT_RE = re.compile(r"(?:增长率|下降率|变化率|变动率|大概率|高概率|小概率)$")
 
 
 def _nearest_metric_family(window: str, *, prefer_rightmost: bool) -> str:
@@ -794,8 +891,9 @@ def _verify_signal_slot_clause(
     slot: str = "",
     claim_slots: set[str] | None = None,
     is_action_field: bool = False,
+    local_entity_map: dict[str, str] | None = None,
 ) -> bool:
-    """统一核对云端专家与 BYOK 的证据槽位绑定（指标、主体代号、统计基准期与涨跌方向）。"""
+    """统一核对云端专家与 BYOK 的证据槽位绑定（指标、主体代号与真名配对、统计基准期与涨跌方向）。"""
     prose = "".join(unicodedata.normalize("NFKC", _strip_invisible_cf(str(text_in or ""))).split())
     if not prose:
         return not bool(slot)
@@ -810,7 +908,51 @@ def _verify_signal_slot_clause(
     if not slot and claim_slots is not None and not all_refs.issubset(claim_slots):
         return False
 
-    clauses = [c for c in re.split(r"[。；，,;！!\n]+", prose) if c]
+    # 整段跨标点（逗号/问号/括号/指代词/主语评述）方向否定与传闻模态预检
+    if slot or all_refs:
+        prose_dir_probe = prose
+        for _rev_d, rev_phrases in _REVERSAL_OPPOSITE_MAP.items():
+            for rp in rev_phrases:
+                if rp in prose_dir_probe:
+                    prose_dir_probe = prose_dir_probe.replace(rp, "")
+        for _d_name, d_pat in _DIRECTION_PATTERNS.items():
+            for dm_full in d_pat.finditer(prose_dir_probe):
+                neg_win_full = _PLACEHOLDER_RE.sub(
+                    "", prose_dir_probe[max(0, dm_full.start() - 24) : dm_full.start()]
+                )
+                raw_post_full = _PLACEHOLDER_RE.sub(
+                    "", prose_dir_probe[dm_full.end() : dm_full.end() + 48]
+                )
+                post_win_full = _DIRECTION_POST_ANAPHORA_STRIP_RE.sub("", raw_post_full)
+                if _DIRECTION_NEGATION_PREFIX_RE.search(
+                    neg_win_full
+                ) or _DIRECTION_NEGATION_SUFFIX_RE.search(post_win_full):
+                    return False
+                sent_before = re.split(r"[。；;！!\n]+", prose_dir_probe[: dm_full.start()])[-1]
+                sent_before_clean = _PLACEHOLDER_RE.sub("", sent_before)
+                if _SLOT_HEARSAY_SENT_FRAME_RE.search(sent_before_clean):
+                    return False
+                sent_after = re.split(r"[。；;！!\n]+", prose_dir_probe[dm_full.end() :])[0]
+                sent_after_clean = _SLOT_CAUSE_DISCLAIMER_SUBCLAUSE_RE.sub(
+                    " ", _PLACEHOLDER_RE.sub("", sent_after)
+                )
+                if _SLOT_SENT_REFUTATION_OR_DOUBT_RE.search(sent_after_clean):
+                    return False
+
+    # 先按句号级切句，再在句内将“，见{{F1}}”等纯引用尾子句合并回前一子句，保证云端与 BYOK 完全对称
+    clauses: list[str] = []
+    for sent_block in re.split(r"[。；;！!\n]+", prose):
+        if not sent_block:
+            continue
+        sub_parts = [c for c in re.split(r"[，,]+", sent_block) if c]
+        merged_sub: list[str] = []
+        for sp in sub_parts:
+            if merged_sub and _CITATION_ONLY_TAIL_CLAUSE_RE.fullmatch(sp):
+                merged_sub[-1] = f"{merged_sub[-1]}，{sp}"
+            else:
+                merged_sub.append(sp)
+        clauses.extend(merged_sub)
+
     for clause in clauses:
         ref_matches = list(_FACT_SLOT_REF_RE.finditer(clause))
         c_refs = {m.group(1) for m in ref_matches} or (all_refs if slot else set())
@@ -841,12 +983,19 @@ def _verify_signal_slot_clause(
                         return False
                     dir_probe_clause = dir_probe_clause.replace(rp, "")
 
+        if c_refs and ("?" in clause or "？" in clause):
+            return False
+
         for direction, pattern in _DIRECTION_PATTERNS.items():
             for dm in pattern.finditer(dir_probe_clause):
                 clause_has_dir_claim = True
-                neg_win = dir_probe_clause[max(0, dm.start() - 8) : dm.start()]
-                if _DIRECTION_NEGATION_PREFIX_RE.search(neg_win):
-                    # 否定方向（如“净销售并未下降 {{F1}}”）颠倒了事实结论，直接拒绝核验
+                neg_win = dir_probe_clause[max(0, dm.start() - 22) : dm.start()]
+                raw_post_win = _PLACEHOLDER_RE.sub("", dir_probe_clause[dm.end() : dm.end() + 32])
+                post_win = _DIRECTION_POST_ANAPHORA_STRIP_RE.sub("", raw_post_win)
+                if _DIRECTION_NEGATION_PREFIX_RE.search(
+                    neg_win
+                ) or _DIRECTION_NEGATION_SUFFIX_RE.search(post_win):
+                    # 否定方向（如“净销售没有出现任何幅度的下降”或“下降的说法不成立”）直接拒绝
                     return False
                 if not c_refs or any(
                     str(fact_by_slot[ref].get("direction") or "") != direction for ref in c_refs
@@ -856,17 +1005,90 @@ def _verify_signal_slot_clause(
         if not c_refs:
             continue
 
+        slot_entities = {
+            str(fact_by_slot[ref].get("entity_token") or "")
+            for ref in c_refs
+            if fact_by_slot[ref].get("entity_token")
+        }
         c_ent_refs = set(_ENTITY_SLOT_REF_RE.findall(clause))
-        if c_ent_refs:
-            slot_entities = {
-                str(fact_by_slot[ref].get("entity_token") or "")
-                for ref in c_refs
-                if fact_by_slot[ref].get("entity_token")
-            }
-            if not c_ent_refs.issubset(slot_entities):
-                return False
+        if c_ent_refs and not c_ent_refs.issubset(slot_entities):
+            return False
 
         clean_clause_no_ph = _PLACEHOLDER_RE.sub(" ", clause)
+        if local_entity_map:
+            slot_entity_names = {
+                str(local_entity_map.get(et) or "").strip()
+                for et in slot_entities
+                if str(local_entity_map.get(et) or "").strip()
+            }
+            specific_slot_names = {
+                sn for sn in slot_entity_names if sn not in {"全盘", "全公司", "公司", "整体"}
+            }
+            specific_slot_stems = {
+                ai_advisor._STORE_SUFFIX_RE.sub("", sn).strip()
+                for sn in specific_slot_names
+                if len(ai_advisor._STORE_SUFFIX_RE.sub("", sn).strip()) >= 2
+            }
+            for _et, ename in local_entity_map.items():
+                en_s = str(ename or "").strip()
+                if len(en_s) < 2 or en_s in {"全盘", "全公司", "公司", "整体"}:
+                    continue
+                e_stem = ai_advisor._STORE_SUFFIX_RE.sub("", en_s).strip()
+                has_other_mention = en_s in clean_clause_no_ph or (
+                    len(e_stem) >= 2
+                    and not ai_advisor._GENERIC_STORE_STEM_RE.fullmatch(e_stem)
+                    and (f"{e_stem}店" in clean_clause_no_ph or e_stem in clean_clause_no_ph)
+                )
+                if has_other_mention and (
+                    not specific_slot_names
+                    or (en_s not in specific_slot_names and e_stem not in specific_slot_stems)
+                ):
+                    return False
+            bare_dian_mentions = re.findall(r"([\u4e00-\u9fff]{2,8}店)", clean_clause_no_ph)
+            for raw_st in [
+                *ai_advisor._UNQUOTED_STORE_MENTION_RE.findall(clean_clause_no_ph),
+                *bare_dian_mentions,
+            ]:
+                cand_st = ai_advisor._STORE_MENTION_LEAD_STRIP_RE.sub("", raw_st).strip()
+                cand_st = ai_advisor._GENERIC_STORE_PREFIX_RE.sub("", cand_st).strip()
+                if not cand_st or cand_st in ai_advisor._GENERIC_STORE_TERMS:
+                    continue
+                if cand_st.endswith(
+                    (
+                        "门店",
+                        "老店",
+                        "新店",
+                        "单店",
+                        "全店",
+                        "网店",
+                        "本店",
+                        "该店",
+                        "各店",
+                        "进店",
+                        "到店",
+                        "巡店",
+                        "驻店",
+                        "探店",
+                        "开店",
+                        "关店",
+                        "闭店",
+                        "撤店",
+                    )
+                ):
+                    continue
+                stem = (
+                    cand_st[:-1].strip()
+                    if cand_st.endswith("店") and not ai_advisor._STORE_SUFFIX_RE.search(cand_st)
+                    else ai_advisor._STORE_SUFFIX_RE.sub("", cand_st).strip()
+                )
+                if len(stem) < 2 or ai_advisor._GENERIC_STORE_STEM_RE.fullmatch(stem):
+                    continue
+                if any(ch in "哪什多怎如吗呢呀啊么吧的里有没为最" for ch in stem):
+                    continue
+                if not specific_slot_names or not any(
+                    cand_st in sn or sn in cand_st or stem in sn for sn in specific_slot_names
+                ):
+                    return False
         slot_specs = [
             _METRIC_CODE_EVIDENCE_SPEC.get(
                 str(fact_by_slot[ref].get("metric_code") or ""), ("", "")
@@ -886,6 +1108,40 @@ def _verify_signal_slot_clause(
                     continue
                 if not any(pat.search(gtok) for _fam, pat in _CLAUSE_METRIC_FAMILY_PATTERNS):
                     mentioned_fams.add(f"__unmapped__:{gtok}")
+            # 并列主语与无后缀未知指标封闭校验（防“净销售与商誉双双下降”或“成本环比下降”逃逸）
+            if clause_has_dir_claim and allowed_slot_fams:
+                subj_before_trend = re.split(
+                    r"(?:环比|同比|较上(?:一)?(?:期|个?月|账期)|双双|均|都|同步|下降|下跌|下滑|减少|回落|增长|上涨|上升|增加|提升)",
+                    clean_clause_no_ph,
+                    maxsplit=1,
+                )[0].strip()
+                if local_entity_map:
+                    for ename in local_entity_map.values():
+                        en_s = str(ename or "").strip()
+                        if en_s:
+                            subj_before_trend = subj_before_trend.replace(en_s, " ")
+                subj_before_trend = re.sub(
+                    r"(?:本期|当期|本月|这个月|上期|上月|整体|全盘|目前|当前|该店|门店|其中|结合|可见|核心|明显|显著|持续|有所|出现|但|且|并|\s)+",
+                    "",
+                    subj_before_trend,
+                ).strip("的：: ")
+                if not ref_matches and subj_before_trend and not mentioned_fams:
+                    return False
+                if subj_before_trend:
+                    coord_legs = [
+                        lg.strip()
+                        for lg in re.split(r"[与和及跟、]|以及|连同", subj_before_trend)
+                        if lg.strip()
+                    ]
+                    if len(coord_legs) >= 2:
+                        leg_fam_list = [
+                            {fam for fam, pat in _CLAUSE_METRIC_FAMILY_PATTERNS if pat.search(lg)}
+                            for lg in coord_legs
+                        ]
+                        if any(leg_fam_list) and any(
+                            not lf or not lf.issubset(allowed_slot_fams) for lf in leg_fam_list
+                        ):
+                            return False
             if (
                 mentioned_fams
                 and allowed_slot_fams
@@ -1053,6 +1309,7 @@ class _LocalJobContext:
     trigger_source: str = ""
     reserved_auto_standard_credits: int = 0
     reserved_admin_auto_expert_credits: int = 0
+    orig_filters: dict[str, str] | None = None
     config_dir: Path | None = None
 
 
@@ -1750,6 +2007,7 @@ def _save_ephemeral_job_context(ctx: _LocalJobContext, *, config_dir: Path | Non
         "trigger_source": ctx.trigger_source,
         "reserved_auto_standard_credits": ctx.reserved_auto_standard_credits,
         "reserved_admin_auto_expert_credits": ctx.reserved_admin_auto_expert_credits,
+        "orig_filters": ctx.orig_filters,
     }
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     tmp = path.with_suffix(".ctx.tmp")
@@ -1826,6 +2084,15 @@ def _load_ephemeral_job_context(
             reserved_auto_standard_credits=int(data.get("reserved_auto_standard_credits") or 0),
             reserved_admin_auto_expert_credits=int(
                 data.get("reserved_admin_auto_expert_credits") or 0
+            ),
+            orig_filters=(
+                {
+                    str(k): str(v)
+                    for k, v in data["orig_filters"].items()
+                    if v is not None and str(v) != ""
+                }
+                if isinstance(data.get("orig_filters"), dict)
+                else None
             ),
             config_dir=config_dir,
         )
@@ -2838,7 +3105,7 @@ _UNSETTLED_MANUAL_RUNNING_SQL = (
     "  SELECT SUM(CASE WHEN j.mode = 'expert' THEN :exp_tariff ELSE :std_tariff END) "
     "  FROM sys_cloud_advisor_jobs j "
     "  WHERE j.tenant_id = :tid AND j.owner_user_id = :uid "
-    "    AND j.status = 'running' AND j.expires_at > now() "
+    "    AND j.status = 'running' "
     "    AND j.trigger_source NOT IN ('auto_standard_rule', 'admin_auto_expert') "
     "    AND (j.created_at AT TIME ZONE 'Asia/Shanghai')::date = :d"
     "), 0)"
@@ -2855,10 +3122,26 @@ _AMBIGUOUS_SUBMIT_LOCK = threading.Lock()
 _AMBIGUOUS_SUBMIT_RECORDS: dict[tuple[str, str, str, str], tuple[float, str]] = {}
 
 
+_VALID_CLOUD_JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{1,127}$")
+
+
 def _is_real_db_session(session: Any) -> bool:
     return isinstance(session, Session) and (
         getattr(session, "bind", None) is not None or bool(getattr(session, "binds", None))
     )
+
+
+def _extract_session_engine(session: Any) -> Engine | None:
+    if not isinstance(session, Session):
+        return None
+    with contextlib.suppress(Exception):
+        bind = session.get_bind()
+        if isinstance(bind, Engine):
+            return bind
+        eng = getattr(bind, "engine", None)
+        if isinstance(eng, Engine):
+            return eng
+    return None
 
 
 def _ambiguous_submit_sig(signal_hash: str, mode: str) -> str:
@@ -2910,25 +3193,30 @@ def get_pending_ambiguous_cloud_submit(
                 return req_id
     if session is not None and _is_real_db_session(session):
         amb_sig = _ambiguous_submit_sig(signal_hash, mode)
-        prefix = f"unknown:{amb_sig}:%"
+        unk_prefix = f"unknown:{amb_sig}:%"
+        sub_prefix = f"submitting:{amb_sig}:%"
         with contextlib.suppress(Exception):
             db_cjid = session.scalar(
                 text(
                     "SELECT cloud_job_id FROM sys_cloud_advisor_jobs "
                     "WHERE tenant_id = :tid AND owner_user_id = :uid "
                     "  AND mode = :mode AND status = 'running' "
-                    "  AND expires_at > now() "
-                    "  AND cloud_job_id LIKE :prefix "
+                    "  AND created_at > now() - interval '300 seconds' "
+                    "  AND (cloud_job_id LIKE :unk_prefix OR cloud_job_id LIKE :sub_prefix) "
                     "ORDER BY created_at DESC LIMIT 1"
                 ),
                 {
                     "tid": tenant_id,
                     "uid": user_id,
                     "mode": mode,
-                    "prefix": prefix,
+                    "unk_prefix": unk_prefix,
+                    "sub_prefix": sub_prefix,
                 },
             )
-            if isinstance(db_cjid, str) and db_cjid.startswith(f"unknown:{amb_sig}:"):
+            if isinstance(db_cjid, str) and (
+                db_cjid.startswith(f"unknown:{amb_sig}:")
+                or db_cjid.startswith(f"submitting:{amb_sig}:")
+            ):
                 found_req_id = db_cjid.split(":", 2)[2] or "pending"
                 record_ambiguous_cloud_submit(
                     tenant_id=tenant_id,
@@ -4484,6 +4772,7 @@ def submit_cloud_advisor_job(
     reserved_auto_standard_credits: int = 0,
     reserved_admin_auto_expert_credits: int = 0,
     followup_focus: str = "",
+    orig_filters: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """构造封闭信号包（v1/v2）→ 提交云端异步任务 → 落用户绑定 job_token 与 0600 X25519 解密私钥。"""
     locked, reason = _is_egress_locked(viewer.tenant_id, config_dir)
@@ -4528,9 +4817,92 @@ def submit_cloud_advisor_job(
         config_dir=config_dir,
     )
 
+    amb_req_id = str(packet.get("req_id") or "") or f"zkreq_{secrets.token_hex(8)}"
+    eff_sig_seed = signal_hash or hashlib.sha256(raw).hexdigest()[:32]
+    amb_sig = _ambiguous_submit_sig(eff_sig_seed, mode)
+    eng = _extract_session_engine(session)
+    rls_role = (
+        "sales"
+        if viewer.role == "sales"
+        else (viewer.role if viewer.role in {"boss", "finance", "ops", "scm", "admin"} else "boss")
+    )
+    pre_tok_hash: str | None = None
+    if eng is not None:
+        with rls_session(viewer.tenant_id, viewer.user_id, rls_role, engine=eng) as claim_sess:
+            claim_sess.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:lk))"),
+                {"lk": f"zk1_sub:{viewer.tenant_id}:{viewer.user_id}:{amb_sig}"},
+            )
+            dup_cjid = claim_sess.scalar(
+                text(
+                    "SELECT cloud_job_id FROM sys_cloud_advisor_jobs "
+                    "WHERE tenant_id = :tid AND owner_user_id = :uid "
+                    "  AND mode = :mode AND status = 'running' "
+                    "  AND created_at > now() - interval '300 seconds' "
+                    "  AND (cloud_job_id LIKE :unk_pfx OR cloud_job_id LIKE :sub_pfx) "
+                    "ORDER BY created_at DESC LIMIT 1"
+                ),
+                {
+                    "tid": viewer.tenant_id,
+                    "uid": viewer.user_id,
+                    "mode": mode,
+                    "unk_pfx": f"unknown:{amb_sig}:%",
+                    "sub_pfx": f"submitting:{amb_sig}:%",
+                },
+            )
+            if isinstance(dup_cjid, str) and ":" in dup_cjid:
+                if owned:
+                    client.close()
+                dup_req = dup_cjid.split(":", 2)[2] if dup_cjid.count(":") >= 2 else "pending"
+                raise CloudAdvisorError(
+                    "cloud_submit_duplicate_inflight",
+                    "上一笔同范围云端请求正在提交或受理待核，未重复提交",
+                    504,
+                    {"req_id": dup_req},
+                )
+            pre_tok_hash = hashlib.sha256(
+                (
+                    f"submitting:{viewer.tenant_id}:{viewer.user_id}:"
+                    f"{amb_sig}:{secrets.token_hex(16)}"
+                ).encode()
+            ).hexdigest()
+            pre_exp = datetime.now(UTC) + timedelta(seconds=_AMBIGUOUS_SUBMIT_TTL_SECONDS)
+            claim_sess.execute(
+                text(
+                    "INSERT INTO sys_cloud_advisor_jobs("
+                    "job_token_hash, tenant_id, owner_user_id, cloud_job_id, mode, status, "
+                    "trigger_source, expires_at"
+                    ") VALUES(:h, :tid, :uid, :cjid, :mode, 'running', :trig, :exp)"
+                ),
+                {
+                    "h": pre_tok_hash,
+                    "tid": viewer.tenant_id,
+                    "uid": viewer.user_id,
+                    "cjid": f"submitting:{amb_sig}:{amb_req_id}",
+                    "mode": mode,
+                    "trig": str(trigger_source or "")[:32],
+                    "exp": pre_exp,
+                },
+            )
+
+    def _cleanup_preclaimed_submit() -> None:
+        nonlocal pre_tok_hash
+        if eng is not None and pre_tok_hash:
+            with (
+                contextlib.suppress(Exception),
+                rls_session(viewer.tenant_id, viewer.user_id, rls_role, engine=eng) as clean_sess,
+            ):
+                clean_sess.execute(
+                    text(
+                        "DELETE FROM sys_cloud_advisor_jobs "
+                        "WHERE tenant_id = :tid AND owner_user_id = :uid AND job_token_hash = :h"
+                    ),
+                    {"tid": viewer.tenant_id, "uid": viewer.user_id, "h": pre_tok_hash},
+                )
+        pre_tok_hash = None
+
     def _persist_and_raise_unknown_submit(reason_label: str) -> None:
-        amb_req_id = str(packet.get("req_id") or "") or f"zkreq_{secrets.token_hex(8)}"
-        eff_sig_seed = signal_hash or hashlib.sha256(raw).hexdigest()[:32]
+        nonlocal pre_tok_hash
         record_ambiguous_cloud_submit(
             tenant_id=viewer.tenant_id,
             user_id=viewer.user_id,
@@ -4538,12 +4910,61 @@ def submit_cloud_advisor_job(
             mode=mode,
             req_id=amb_req_id,
         )
-        if _is_real_db_session(session):
-            amb_sig = _ambiguous_submit_sig(eff_sig_seed, mode)
+        unk_exp = datetime.now(UTC) + timedelta(seconds=_AMBIGUOUS_SUBMIT_TTL_SECONDS)
+        unk_cjid = f"unknown:{amb_sig}:{amb_req_id}"
+        if eng is not None:
+            with (
+                contextlib.suppress(Exception),
+                rls_session(viewer.tenant_id, viewer.user_id, rls_role, engine=eng) as unk_sess,
+            ):
+                updated_rows = 0
+                if pre_tok_hash:
+                    upd_res = unk_sess.execute(
+                        text(
+                            "UPDATE sys_cloud_advisor_jobs "
+                            "SET cloud_job_id = :cjid, expires_at = :exp "
+                            "WHERE tenant_id = :tid AND owner_user_id = :uid "
+                            "  AND job_token_hash = :h "
+                            "RETURNING 1"
+                        ),
+                        {
+                            "cjid": unk_cjid,
+                            "exp": unk_exp,
+                            "tid": viewer.tenant_id,
+                            "uid": viewer.user_id,
+                            "h": pre_tok_hash,
+                        },
+                    )
+                    updated_rows = 1 if upd_res.first() is not None else 0
+                if updated_rows == 0:
+                    unk_hash = hashlib.sha256(
+                        (
+                            f"unknown:{viewer.tenant_id}:{viewer.user_id}:"
+                            f"{amb_sig}:{secrets.token_hex(16)}"
+                        ).encode()
+                    ).hexdigest()
+                    unk_sess.execute(
+                        text(
+                            "INSERT INTO sys_cloud_advisor_jobs("
+                            "job_token_hash, tenant_id, owner_user_id, cloud_job_id, mode, "
+                            "status, trigger_source, expires_at"
+                            ") VALUES(:h, :tid, :uid, :cjid, :mode, 'running', :trig, :exp)"
+                        ),
+                        {
+                            "h": unk_hash,
+                            "tid": viewer.tenant_id,
+                            "uid": viewer.user_id,
+                            "cjid": unk_cjid,
+                            "mode": mode,
+                            "trig": str(trigger_source or "")[:32],
+                            "exp": unk_exp,
+                        },
+                    )
+            pre_tok_hash = None
+        elif _is_real_db_session(session):
             unk_hash = hashlib.sha256(
                 f"unknown:{viewer.tenant_id}:{viewer.user_id}:{amb_sig}:{secrets.token_hex(16)}".encode()
             ).hexdigest()
-            unk_exp = datetime.now(UTC) + timedelta(seconds=_AMBIGUOUS_SUBMIT_TTL_SECONDS)
             with contextlib.suppress(Exception):
                 session.execute(
                     text(
@@ -4556,7 +4977,7 @@ def submit_cloud_advisor_job(
                         "h": unk_hash,
                         "tid": viewer.tenant_id,
                         "uid": viewer.user_id,
-                        "cjid": f"unknown:{amb_sig}:{amb_req_id}",
+                        "cjid": unk_cjid,
                         "mode": mode,
                         "trig": str(trigger_source or "")[:32],
                         "exp": unk_exp,
@@ -4578,6 +4999,7 @@ def submit_cloud_advisor_job(
             headers={**hdrs, "Content-Type": "application/json"},
         )
     except CloudAdvisorError:
+        _cleanup_preclaimed_submit()
         raise
     except (
         httpx.ConnectError,
@@ -4586,6 +5008,7 @@ def submit_cloud_advisor_job(
         httpx.UnsupportedProtocol,
         httpx.InvalidURL,
     ) as exc:
+        _cleanup_preclaimed_submit()
         raise CloudAdvisorError(
             "cloud_unreachable", f"云端专家服务暂不可达：{type(exc).__name__}", 502
         ) from None
@@ -4600,6 +5023,7 @@ def submit_cloud_advisor_job(
     ) as exc:
         _persist_and_raise_unknown_submit(type(exc).__name__)
     except Exception as exc:
+        _cleanup_preclaimed_submit()
         raise CloudAdvisorError(
             "cloud_unreachable", f"云端专家服务暂不可达：{type(exc).__name__}", 502
         ) from None
@@ -4617,6 +5041,7 @@ def submit_cloud_advisor_job(
     err_extra = detail.get("extra") if isinstance(detail.get("extra"), dict) else {}
 
     if r.status_code == 402:
+        _cleanup_preclaimed_submit()
         raise CloudAdvisorError(
             "credits_exhausted",
             "专家智囊团积分已用完，您可以输入充值码继续使用，或免费切换接入自己的大模型。",
@@ -4624,6 +5049,7 @@ def submit_cloud_advisor_job(
             detail,
         )
     if r.status_code == 409:
+        _cleanup_preclaimed_submit()
         if err_code == "tariff_changed":
             raise CloudAdvisorError(
                 "tariff_changed",
@@ -4645,6 +5071,7 @@ def submit_cloud_advisor_job(
             err_extra or detail,
         )
     if r.status_code == 429:
+        _cleanup_preclaimed_submit()
         if err_code == "team_expert_busy":
             raise CloudAdvisorError(
                 "team_expert_busy",
@@ -4675,6 +5102,7 @@ def submit_cloud_advisor_job(
     if r.status_code >= 500:
         _persist_and_raise_unknown_submit(f"HTTP_{r.status_code}")
     if r.status_code not in (200, 202):
+        _cleanup_preclaimed_submit()
         raise CloudAdvisorError(
             "cloud_submit_failed", f"云端推理任务提交失败（HTTP {r.status_code}）", 502
         )
@@ -4685,31 +5113,57 @@ def submit_cloud_advisor_job(
         )
     except CloudAdvisorError:
         _persist_and_raise_unknown_submit(f"HTTP_{r.status_code}_invalid_json")
-    cloud_job_id = str(resp_data.get("job_id") or "").strip()
-    if not cloud_job_id:
-        _persist_and_raise_unknown_submit(f"HTTP_{r.status_code}_missing_job_id")
+    raw_job_id = resp_data.get("job_id")
+    if (
+        not isinstance(raw_job_id, str)
+        or not _VALID_CLOUD_JOB_ID_RE.fullmatch(raw_job_id.strip())
+        or raw_job_id.strip().startswith(("unknown:", "submitting:"))
+    ):
+        _persist_and_raise_unknown_submit(f"HTTP_{r.status_code}_invalid_job_id")
+    assert isinstance(raw_job_id, str)
+    cloud_job_id = raw_job_id.strip()
 
     job_token = secrets.token_urlsafe(32)
     tok_hash = hashlib.sha256(job_token.encode("utf-8")).hexdigest()
     exp_dt = datetime.now(UTC) + timedelta(seconds=ADVISOR_DELIVERY_TTL_SECONDS)
 
-    session.execute(
-        text(
-            "INSERT INTO sys_cloud_advisor_jobs("
-            "job_token_hash, tenant_id, owner_user_id, cloud_job_id, mode, status, "
-            "trigger_source, expires_at"
-            ") VALUES(:h, :tid, :uid, :cjid, :mode, 'running', :trig, :exp)"
-        ),
-        {
-            "h": tok_hash,
-            "tid": viewer.tenant_id,
-            "uid": viewer.user_id,
-            "cjid": cloud_job_id,
-            "mode": mode,
-            "trig": str(trigger_source or "")[:32],
-            "exp": exp_dt,
-        },
-    )
+    updated_claim = 0
+    if pre_tok_hash:
+        upd_claim = session.execute(
+            text(
+                "UPDATE sys_cloud_advisor_jobs "
+                "SET job_token_hash = :h, cloud_job_id = :cjid, expires_at = :exp "
+                "WHERE tenant_id = :tid AND owner_user_id = :uid AND job_token_hash = :pre_h "
+                "RETURNING 1"
+            ),
+            {
+                "h": tok_hash,
+                "cjid": cloud_job_id,
+                "exp": exp_dt,
+                "tid": viewer.tenant_id,
+                "uid": viewer.user_id,
+                "pre_h": pre_tok_hash,
+            },
+        )
+        updated_claim = 1 if upd_claim.first() is not None else 0
+    if updated_claim == 0:
+        session.execute(
+            text(
+                "INSERT INTO sys_cloud_advisor_jobs("
+                "job_token_hash, tenant_id, owner_user_id, cloud_job_id, mode, status, "
+                "trigger_source, expires_at"
+                ") VALUES(:h, :tid, :uid, :cjid, :mode, 'running', :trig, :exp)"
+            ),
+            {
+                "h": tok_hash,
+                "tid": viewer.tenant_id,
+                "uid": viewer.user_id,
+                "cjid": cloud_job_id,
+                "mode": mode,
+                "trig": str(trigger_source or "")[:32],
+                "exp": exp_dt,
+            },
+        )
     local_ctx = _LocalJobContext(
         tenant_id=viewer.tenant_id,
         owner_user_id=viewer.user_id,
@@ -4733,6 +5187,17 @@ def submit_cloud_advisor_job(
         trigger_source=trigger_source,
         reserved_auto_standard_credits=reserved_auto_standard_credits,
         reserved_admin_auto_expert_credits=reserved_admin_auto_expert_credits,
+        orig_filters=(
+            {
+                str(k): str(v)
+                for k, v in orig_filters.items()
+                if k in {"period_start", "period_end", "as_of_date"}
+                and v is not None
+                and str(v) != ""
+            }
+            if isinstance(orig_filters, dict)
+            else None
+        ),
         config_dir=config_dir,
     )
     try:
@@ -5004,6 +5469,7 @@ def _decrypt_and_assemble_reply(
             slot=slot,
             claim_slots=(None if slot else claim_slots),
             is_action_field=is_action_field,
+            local_entity_map=ctx.local_entity_map,
         )
 
     # 本地纵深复检（R4 P2-B + R8 P1-1）：禁裸数字/代号/Cf，占位符、followups、常量与引用摘要全校验
@@ -5297,10 +5763,33 @@ def _decrypt_and_assemble_reply(
     if degraded:
         disc_parts.append("提示：已自动切换专家档位完成分析")
 
+    anchored_metrics: list[AdvisorMetric] = []
+    for m_it in ctx.local_draft.metrics:
+        if m_it.signal is None and m_it.sub:
+            m_pct = re.search(
+                r"(?:环比|同比|较上期|比上期|较上月)\s*([+-]?\d+(?:\.\d+)?)%",
+                str(m_it.sub),
+            )
+            if m_pct:
+                anchored_metrics.append(
+                    m_it.model_copy(
+                        update={
+                            "signal": AdvisorSignal(
+                                code="revenue_mom",
+                                denominator="baseline_net_sales",
+                                delta=Decimal(m_pct.group(1)),
+                            )
+                        }
+                    )
+                )
+                continue
+        anchored_metrics.append(m_it)
+
     assembled = ctx.local_draft.model_copy(
         update={
             "engine_mode": "cloud_expert_verified",
             "reply": reply_text,
+            "metrics": anchored_metrics,
             "bullets": merged_bullets[:12],
             "suggestions": merged_suggestions,
             "judgment_context": kb_items,
@@ -5459,238 +5948,303 @@ def list_recoverable_cloud_advisor_jobs(
             cur_dt = parsed_dt if parsed_dt.tzinfo is not None else parsed_dt.replace(tzinfo=UTC)
             cur_hash = c_hash_part.strip()
 
-    fetch_cap = max(30, eff_limit * 6)
-    if cur_dt is not None and cur_hash:
-        rows = (
-            session.execute(
-                text(
-                    "SELECT job_token_hash, cloud_job_id, mode, status, actual_tier, "
-                    "settled_credits, result_payload_json, acked_at, expires_at, created_at "
-                    "FROM sys_cloud_advisor_jobs "
-                    "WHERE tenant_id = :tid AND owner_user_id = :uid "
-                    "  AND expires_at > now() AND status <> 'expired' "
-                    "  AND cloud_job_id NOT LIKE 'unknown:%' "
-                    "  AND (created_at < :cur_dt "
-                    "       OR (created_at = :cur_dt AND job_token_hash < :cur_h)) "
-                    "ORDER BY created_at DESC, job_token_hash DESC LIMIT :fcap"
-                ),
-                {
-                    "tid": viewer.tenant_id,
-                    "uid": viewer.user_id,
-                    "cur_dt": cur_dt,
-                    "cur_h": cur_hash,
-                    "fcap": fetch_cap,
-                },
-            )
-            .mappings()
-            .all()
-        )
-    else:
-        rows = (
-            session.execute(
-                text(
-                    "SELECT job_token_hash, cloud_job_id, mode, status, actual_tier, "
-                    "settled_credits, result_payload_json, acked_at, expires_at, created_at "
-                    "FROM sys_cloud_advisor_jobs "
-                    "WHERE tenant_id = :tid AND owner_user_id = :uid "
-                    "  AND expires_at > now() AND status <> 'expired' "
-                    "  AND cloud_job_id NOT LIKE 'unknown:%' "
-                    "ORDER BY created_at DESC, job_token_hash DESC LIMIT :fcap"
-                ),
-                {"tid": viewer.tenant_id, "uid": viewer.user_id, "fcap": fetch_cap},
-            )
-            .mappings()
-            .all()
-        )
+    batch_size = max(200, eff_limit * 20)
     items: list[dict[str, Any]] = []
     item_cursors: list[str] = []
     has_more = False
-    for row in rows:
-        if len(items) >= eff_limit:
-            # 确认至少还有一条同权限合法任务后才置 has_more=True
-            tok_h_probe = str(row["job_token_hash"])
-            st_probe = str(row["status"])
-            if st_probe == "expired":
-                continue
-            ctx_p = _JOB_CACHE.get(viewer.tenant_id, viewer.user_id, tok_h_probe)
-            if ctx_p is None and st_probe == "running":
-                ctx_p = _load_ephemeral_job_context(
-                    viewer.tenant_id, viewer.user_id, tok_h_probe, config_dir=config_dir
+    max_batches = 200
+    hit_batch_cap_with_full_page = False
+
+    for _batch_idx in range(max_batches):
+        if cur_dt is not None and cur_hash:
+            rows = (
+                session.execute(
+                    text(
+                        "SELECT job_token_hash, cloud_job_id, mode, status, actual_tier, "
+                        "settled_credits, result_payload_json, acked_at, expires_at, created_at "
+                        "FROM sys_cloud_advisor_jobs "
+                        "WHERE tenant_id = :tid AND owner_user_id = :uid "
+                        "  AND expires_at > now() AND status <> 'expired' "
+                        "  AND cloud_job_id NOT LIKE 'unknown:%' "
+                        "  AND cloud_job_id NOT LIKE 'submitting:%' "
+                        "  AND (status = 'running' OR result_payload_json IS NULL "
+                        "       OR COALESCE(result_payload_json->>'role', :vrole) = :vrole) "
+                        "  AND (created_at < :cur_dt "
+                        "       OR (created_at = :cur_dt AND job_token_hash < :cur_h)) "
+                        "ORDER BY created_at DESC, job_token_hash DESC LIMIT :fcap"
+                    ),
+                    {
+                        "tid": viewer.tenant_id,
+                        "uid": viewer.user_id,
+                        "vrole": viewer.role,
+                        "cur_dt": cur_dt,
+                        "cur_h": cur_hash,
+                        "fcap": batch_size,
+                    },
                 )
-            stored_p: dict[str, Any] | None = None
-            if row["result_payload_json"] is not None:
-                raw_p = row["result_payload_json"]
-                if isinstance(raw_p, str):
-                    with contextlib.suppress(Exception):
-                        raw_p = json.loads(raw_p)
-                if isinstance(raw_p, dict):
-                    stored_p = _sanitize_stored_response_dict(raw_p)
-            exp_role_p: str | None = (
-                ctx_p.viewer_role
-                if ctx_p is not None
-                else (str(stored_p.get("role")) if stored_p and stored_p.get("role") else None)
+                .mappings()
+                .all()
             )
-            q_scope_p: Any = (
-                ctx_p.local_draft.query_scope
-                if ctx_p is not None
-                else (stored_p.get("query_scope") if stored_p else None)
+        else:
+            rows = (
+                session.execute(
+                    text(
+                        "SELECT job_token_hash, cloud_job_id, mode, status, actual_tier, "
+                        "settled_credits, result_payload_json, acked_at, expires_at, created_at "
+                        "FROM sys_cloud_advisor_jobs "
+                        "WHERE tenant_id = :tid AND owner_user_id = :uid "
+                        "  AND expires_at > now() AND status <> 'expired' "
+                        "  AND cloud_job_id NOT LIKE 'unknown:%' "
+                        "  AND cloud_job_id NOT LIKE 'submitting:%' "
+                        "  AND (status = 'running' OR result_payload_json IS NULL "
+                        "       OR COALESCE(result_payload_json->>'role', :vrole) = :vrole) "
+                        "ORDER BY created_at DESC, job_token_hash DESC LIMIT :fcap"
+                    ),
+                    {
+                        "tid": viewer.tenant_id,
+                        "uid": viewer.user_id,
+                        "vrole": viewer.role,
+                        "fcap": batch_size,
+                    },
+                )
+                .mappings()
+                .all()
+            )
+        if not rows:
+            break
+        if _batch_idx == max_batches - 1 and len(rows) == batch_size:
+            hit_batch_cap_with_full_page = True
+
+        for row in rows:
+            if len(items) >= eff_limit:
+                # 确认至少还有一条同权限合法任务后才置 has_more=True
+                tok_h_probe = str(row["job_token_hash"])
+                st_probe = str(row["status"])
+                if st_probe == "expired":
+                    continue
+                ctx_p = _JOB_CACHE.get(viewer.tenant_id, viewer.user_id, tok_h_probe)
+                if ctx_p is None and st_probe == "running":
+                    ctx_p = _load_ephemeral_job_context(
+                        viewer.tenant_id, viewer.user_id, tok_h_probe, config_dir=config_dir
+                    )
+                stored_p: dict[str, Any] | None = None
+                if row["result_payload_json"] is not None:
+                    raw_p = row["result_payload_json"]
+                    if isinstance(raw_p, str):
+                        with contextlib.suppress(Exception):
+                            raw_p = json.loads(raw_p)
+                    if isinstance(raw_p, dict):
+                        clean_raw_p = {k: v for k, v in raw_p.items() if k != "_orig_filters"}
+                        stored_p = _sanitize_stored_response_dict(clean_raw_p)
+                exp_role_p: str | None = (
+                    ctx_p.viewer_role
+                    if ctx_p is not None
+                    else (str(stored_p.get("role")) if stored_p and stored_p.get("role") else None)
+                )
+                q_scope_p: Any = (
+                    ctx_p.local_draft.query_scope
+                    if ctx_p is not None
+                    else (stored_p.get("query_scope") if stored_p else None)
+                )
+                try:
+                    _verify_job_role_and_scope(
+                        session,
+                        viewer=viewer,
+                        cfg=cfg,
+                        expected_role=exp_role_p,
+                        query_scope_obj=q_scope_p,
+                    )
+                except CloudAdvisorError:
+                    continue
+                if st_probe == "running" or (
+                    st_probe in ("ready", "failed") and stored_p is not None
+                ):
+                    has_more = True
+                    break
+                continue
+
+            tok_hash = str(row["job_token_hash"])
+            st = str(row["status"])
+            if st == "expired":
+                continue
+            ctx = _JOB_CACHE.get(viewer.tenant_id, viewer.user_id, tok_hash)
+            if ctx is None and st == "running":
+                ctx = _load_ephemeral_job_context(
+                    viewer.tenant_id, viewer.user_id, tok_hash, config_dir=config_dir
+                )
+                if ctx is not None:
+                    _JOB_CACHE.put(ctx)
+            stored_obj: dict[str, Any] | None = None
+            stored_orig_filters: dict[str, str] | None = (
+                dict(ctx.orig_filters) if (ctx is not None and ctx.orig_filters) else None
+            )
+            if row["result_payload_json"] is not None:
+                raw_rp = row["result_payload_json"]
+                if isinstance(raw_rp, str):
+                    with contextlib.suppress(Exception):
+                        raw_rp = json.loads(raw_rp)
+                if isinstance(raw_rp, dict):
+                    raw_of = raw_rp.get("_orig_filters")
+                    if isinstance(raw_of, dict):
+                        stored_orig_filters = {
+                            str(k): str(v)
+                            for k, v in raw_of.items()
+                            if k in {"period_start", "period_end", "as_of_date"}
+                            and v is not None
+                            and str(v) != ""
+                        } or stored_orig_filters
+                    clean_raw_rp = {k: v for k, v in raw_rp.items() if k != "_orig_filters"}
+                    stored_obj = _sanitize_stored_response_dict(clean_raw_rp)
+
+            exp_role: str | None = (
+                ctx.viewer_role
+                if ctx is not None
+                else (
+                    str(stored_obj.get("role")) if stored_obj and stored_obj.get("role") else None
+                )
+            )
+            q_scope: Any = (
+                ctx.local_draft.query_scope
+                if ctx is not None
+                else (stored_obj.get("query_scope") if stored_obj else None)
             )
             try:
                 _verify_job_role_and_scope(
                     session,
                     viewer=viewer,
                     cfg=cfg,
-                    expected_role=exp_role_p,
-                    query_scope_obj=q_scope_p,
+                    expected_role=exp_role,
+                    query_scope_obj=q_scope,
                 )
             except CloudAdvisorError:
                 continue
-            if st_probe == "running" or (st_probe in ("ready", "failed") and stored_p is not None):
-                has_more = True
-                break
-            continue
-        tok_hash = str(row["job_token_hash"])
-        st = str(row["status"])
-        if st == "expired":
-            continue
-        ctx = _JOB_CACHE.get(viewer.tenant_id, viewer.user_id, tok_hash)
-        if ctx is None and st == "running":
-            ctx = _load_ephemeral_job_context(
-                viewer.tenant_id, viewer.user_id, tok_hash, config_dir=config_dir
-            )
-            if ctx is not None:
-                _JOB_CACHE.put(ctx)
-        stored_obj: dict[str, Any] | None = None
-        if row["result_payload_json"] is not None:
-            raw_rp = row["result_payload_json"]
-            if isinstance(raw_rp, str):
-                with contextlib.suppress(Exception):
-                    raw_rp = json.loads(raw_rp)
-            if isinstance(raw_rp, dict):
-                stored_obj = _sanitize_stored_response_dict(raw_rp)
 
-        exp_role: str | None = (
-            ctx.viewer_role
-            if ctx is not None
-            else (str(stored_obj.get("role")) if stored_obj and stored_obj.get("role") else None)
-        )
-        q_scope: Any = (
-            ctx.local_draft.query_scope
-            if ctx is not None
-            else (stored_obj.get("query_scope") if stored_obj else None)
-        )
-        try:
-            _verify_job_role_and_scope(
-                session,
-                viewer=viewer,
-                cfg=cfg,
-                expected_role=exp_role,
-                query_scope_obj=q_scope,
+            rec_tok = issue_job_recovery_token(
+                tenant_id=viewer.tenant_id,
+                user_id=viewer.user_id,
+                role=viewer.role,
+                tok_hash=tok_hash,
+                config_dir=config_dir,
             )
-        except CloudAdvisorError:
-            continue
-
-        rec_tok = issue_job_recovery_token(
-            tenant_id=viewer.tenant_id,
-            user_id=viewer.user_id,
-            role=viewer.role,
-            tok_hash=tok_hash,
-            config_dir=config_dir,
-        )
-        cjid = str(row["cloud_job_id"])
-        safe_job = _sanitize_job_ref(cjid)
-        created_dt = row.get("created_at")
-        created_ts = int(created_dt.timestamp()) if isinstance(created_dt, datetime) else None
-        row_cur_token = ""
-        if isinstance(created_dt, datetime):
-            norm_dt = (
-                created_dt if created_dt.tzinfo is not None else created_dt.replace(tzinfo=UTC)
-            ).astimezone(UTC)
-            row_cur_token = f"{norm_dt.isoformat()}|{tok_hash}"
-        added_this = False
-        if st == "running":
-            if ctx is None:
+            cjid = str(row["cloud_job_id"])
+            safe_job = _sanitize_job_ref(cjid)
+            created_dt = row.get("created_at")
+            created_ts = int(created_dt.timestamp()) if isinstance(created_dt, datetime) else None
+            row_cur_token = ""
+            if isinstance(created_dt, datetime):
+                norm_dt = (
+                    created_dt if created_dt.tzinfo is not None else created_dt.replace(tzinfo=UTC)
+                ).astimezone(UTC)
+                row_cur_token = f"{norm_dt.isoformat()}|{tok_hash}"
+            added_this = False
+            if st == "running":
+                if ctx is None:
+                    items.append(
+                        {
+                            "cloud_job_id": cjid,
+                            "status": "expired",
+                            "mode": str(row["mode"]),
+                            "recovery_token": rec_tok,
+                            "context_missing": True,
+                            "created_at_ts": created_ts,
+                            "message": (
+                                f"检测到近期已受理任务（单号 {safe_job}），本机临时解密密钥已失效，"
+                                "无法恢复云端回包；未自动重新购买，费用状态待核（请以账户明细为准）。"
+                            ),
+                        }
+                    )
+                    added_this = True
+                else:
+                    draft_dump = ctx.local_draft.model_copy(
+                        update={
+                            "engine_mode": "cloud_expert_pending",
+                            "cloud_actual_tier": ctx.mode,
+                            "cloud_job_id": cjid,
+                        }
+                    ).model_dump(mode="json")
+                    items.append(
+                        {
+                            "cloud_job_id": cjid,
+                            "status": "running",
+                            "mode": str(row["mode"]),
+                            "recovery_token": rec_tok,
+                            "context_missing": False,
+                            "created_at_ts": created_ts,
+                            "local_draft": draft_dump,
+                            **(
+                                {"orig_filters": stored_orig_filters} if stored_orig_filters else {}
+                            ),
+                        }
+                    )
+                    added_this = True
+            elif st in ("ready", "failed") and stored_obj is not None:
+                settled_rec_sc = max(0, _safe_int(row.get("settled_credits"), 0))
+                if st == "ready":
+                    try:
+                        parsed_rec = AdvisorChatResponse.model_validate(stored_obj)
+                        disp_rec, auth_rec = _rehydrate_delivery_rules(
+                            session,
+                            tenant_id=viewer.tenant_id,
+                            viewer_role=viewer.role,
+                            target_resp=parsed_rec,
+                        )
+                        rec_hint = (
+                            f"已按账户明细结算（任务单号 {safe_job}，如有疑问可凭单号联系客服核对）"
+                            if settled_rec_sc > 0
+                            else ""
+                        )
+                        final_rec = finalize_advisor_response_for_delivery(
+                            parsed_rec,
+                            viewer_role=viewer.role,
+                            effective_role=str(parsed_rec.role or viewer.role),
+                            authoritative_company_rules=auth_rec,
+                            refreshed_display_items=disp_rec,
+                            require_verified_evidence=True,
+                            settled_credits=settled_rec_sc,
+                            balance_credits=parsed_rec.cloud_balance_credits,
+                            charge_disclosure_hint=rec_hint,
+                        )
+                        stored_obj = final_rec.model_dump(mode="json")
+                    except Exception:
+                        continue
                 items.append(
                     {
                         "cloud_job_id": cjid,
-                        "status": "expired",
-                        "mode": str(row["mode"]),
-                        "recovery_token": rec_tok,
-                        "context_missing": True,
-                        "created_at_ts": created_ts,
-                        "message": (
-                            f"检测到近期已受理任务（单号 {safe_job}），本机临时解密密钥已失效，"
-                            "无法恢复云端回包；未自动重新购买，费用状态待核（请以账户明细为准）。"
-                        ),
-                    }
-                )
-                added_this = True
-            else:
-                draft_dump = ctx.local_draft.model_copy(
-                    update={
-                        "engine_mode": "cloud_expert_pending",
-                        "cloud_actual_tier": ctx.mode,
-                        "cloud_job_id": cjid,
-                    }
-                ).model_dump(mode="json")
-                items.append(
-                    {
-                        "cloud_job_id": cjid,
-                        "status": "running",
+                        "status": st,
                         "mode": str(row["mode"]),
                         "recovery_token": rec_tok,
                         "context_missing": False,
                         "created_at_ts": created_ts,
-                        "local_draft": draft_dump,
+                        "acked": row.get("acked_at") is not None,
+                        "response": stored_obj,
+                        **({"orig_filters": stored_orig_filters} if stored_orig_filters else {}),
                     }
                 )
                 added_this = True
-        elif st in ("ready", "failed") and stored_obj is not None:
-            settled_rec_sc = max(0, _safe_int(row.get("settled_credits"), 0))
-            if st == "ready":
-                try:
-                    parsed_rec = AdvisorChatResponse.model_validate(stored_obj)
-                    disp_rec, auth_rec = _rehydrate_delivery_rules(
-                        session,
-                        tenant_id=viewer.tenant_id,
-                        viewer_role=viewer.role,
-                        target_resp=parsed_rec,
-                    )
-                    rec_hint = (
-                        f"已按账户明细结算（任务单号 {safe_job}，如有疑问可凭单号联系客服核对）"
-                        if settled_rec_sc > 0
-                        else ""
-                    )
-                    final_rec = finalize_advisor_response_for_delivery(
-                        parsed_rec,
-                        viewer_role=viewer.role,
-                        effective_role=str(parsed_rec.role or viewer.role),
-                        authoritative_company_rules=auth_rec,
-                        refreshed_display_items=disp_rec,
-                        require_verified_evidence=True,
-                        settled_credits=settled_rec_sc,
-                        balance_credits=parsed_rec.cloud_balance_credits,
-                        charge_disclosure_hint=rec_hint,
-                    )
-                    stored_obj = final_rec.model_dump(mode="json")
-                except Exception:
-                    continue
-            items.append(
-                {
-                    "cloud_job_id": cjid,
-                    "status": st,
-                    "mode": str(row["mode"]),
-                    "recovery_token": rec_tok,
-                    "context_missing": False,
-                    "created_at_ts": created_ts,
-                    "acked": row.get("acked_at") is not None,
-                    "response": stored_obj,
-                }
-            )
-            added_this = True
-        if added_this and row_cur_token:
-            item_cursors.append(row_cur_token)
-    next_cursor = item_cursors[-1] if (has_more and item_cursors) else None
+            if added_this and row_cur_token:
+                item_cursors.append(row_cur_token)
+
+        if has_more or len(rows) < batch_size:
+            break
+        last_row = rows[-1]
+        last_dt = last_row.get("created_at")
+        if not isinstance(last_dt, datetime):
+            break
+        cur_dt = (
+            last_dt if last_dt.tzinfo is not None else last_dt.replace(tzinfo=UTC)
+        ).astimezone(UTC)
+        cur_hash = str(last_row["job_token_hash"])
+
+    fallback_scan_cursor = (
+        f"{cur_dt.isoformat()}|{cur_hash}" if (cur_dt is not None and cur_hash) else None
+    )
+    if hit_batch_cap_with_full_page and not has_more:
+        has_more = True
+    next_cursor = (
+        item_cursors[-1]
+        if (has_more and item_cursors)
+        else (fallback_scan_cursor if has_more else None)
+    )
     return {"items": items, "has_more": has_more, "next_cursor": next_cursor}
 
 
@@ -5745,7 +6299,7 @@ def poll_cloud_advisor_job(
         .mappings()
         .first()
     )
-    if row is None or str(row["cloud_job_id"] or "").startswith("unknown:"):
+    if row is None or str(row["cloud_job_id"] or "").startswith(("unknown:", "submitting:")):
         raise CloudAdvisorError("job_not_found", "任务不存在", 404)
     if viewer.role == "sales" or viewer.role not in cfg.allowed_roles:
         raise CloudAdvisorError("role_not_allowed", "当前岗位无权取回云端专家任务", 403)
@@ -5765,6 +6319,8 @@ def poll_cloud_advisor_job(
         stored = row["result_payload_json"]
         if isinstance(stored, str):
             stored = json.loads(stored)
+        if isinstance(stored, dict) and "_orig_filters" in stored:
+            stored = {k: v for k, v in stored.items() if k != "_orig_filters"}
         clean_stored = _sanitize_stored_response_dict(stored)
         exp_stored_role = (
             (clean_stored or {}).get("role") if isinstance(clean_stored, dict) else None
@@ -5819,6 +6375,8 @@ def poll_cloud_advisor_job(
         stored_fail = row["result_payload_json"]
         if isinstance(stored_fail, str):
             stored_fail = json.loads(stored_fail)
+        if isinstance(stored_fail, dict) and "_orig_filters" in stored_fail:
+            stored_fail = {k: v for k, v in stored_fail.items() if k != "_orig_filters"}
         if isinstance(stored_fail, dict):
             _verify_job_role_and_scope(
                 session,
@@ -5907,7 +6465,12 @@ def poll_cloud_advisor_job(
     def _mark_terminal_and_refund(
         target_status: str, *, payload_obj: dict[str, Any] | None = None
     ) -> bool:
-        rp_json = json.dumps(payload_obj, ensure_ascii=False) if payload_obj is not None else None
+        to_persist = (
+            {**payload_obj, "_orig_filters": dict(ctx.orig_filters)}
+            if (payload_obj is not None and ctx.orig_filters)
+            else payload_obj
+        )
+        rp_json = json.dumps(to_persist, ensure_ascii=False) if to_persist is not None else None
         upd = session.execute(
             text(
                 "UPDATE sys_cloud_advisor_jobs "
@@ -6101,7 +6664,10 @@ def poll_cloud_advisor_job(
 
     # 步骤 ②：条件原子更新 sys_cloud_advisor_jobs；复检驳回亦锁定 settled_credits 与日账防刷
     if row_status != "ready":
-        persisted_json = json.dumps(assembled.model_dump(mode="json"), ensure_ascii=False)
+        persisted_dict = assembled.model_dump(mode="json")
+        if ctx.orig_filters:
+            persisted_dict["_orig_filters"] = dict(ctx.orig_filters)
+        persisted_json = json.dumps(persisted_dict, ensure_ascii=False)
         upd_res = session.execute(
             text(
                 "UPDATE sys_cloud_advisor_jobs "
@@ -6600,8 +7166,13 @@ def run_byok_advisor_reply(
         ):
             return _fallback_byok("模型输出虚假一切正常/无风险，与本机风险或未知变化矛盾")
 
-        if not _verify_signal_slot_clause(hl, signal_facts=byok_signals) or any(
-            not _verify_signal_slot_clause(b, signal_facts=byok_signals) for b in bls
+        if not _verify_signal_slot_clause(
+            hl, signal_facts=byok_signals, local_entity_map=local_entity_map
+        ) or any(
+            not _verify_signal_slot_clause(
+                b, signal_facts=byok_signals, local_entity_map=local_entity_map
+            )
+            for b in bls
         ):
             return _fallback_byok("模型输出指标、主体、期间或涨跌方向与本机证据槽位不一致")
 

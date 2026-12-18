@@ -324,7 +324,7 @@ def main() -> int:
 
     password = args.password
     if args.stdin_json:
-        raw = sys.stdin.read().strip()
+        raw = sys.stdin.read().lstrip("\ufeff").strip()
         if raw:
             obj = json.loads(raw)
             if isinstance(obj, dict) and obj.get("password"):

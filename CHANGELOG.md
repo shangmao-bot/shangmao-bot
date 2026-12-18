@@ -1,10 +1,32 @@
 # 更新日志（Changelog）
 
-> **版本编号说明（2026-12-16）**：现行版本语义为 **1.x**（最新 `v1.7.10`，2026-12-16）。
+> **版本编号说明（2026-12-18）**：现行版本语义为 **1.x**（最新 `v1.7.11`，2026-12-18）。
 > 仓库内同时存在 `v2.1.x` 系列 Tag（2026-12-01～12-02），那是**旧编号体系遗留**，不是"比 1.5.1 更新"。
 > 按版本排序请用日期：`git for-each-ref --sort=-creatordate refs/tags`。
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 约定记录「啄客AI」（原经销商AI参谋 / 商贸Bot）公开版的重要变更。
+
+## [1.7.11] - 2026-12-18
+
+本版新增**好帮你 D 系列（浙江奋德软件 ERP）8 表只读自动抓取器**（内置抓取器增至 11 套，其中 6 家一键就绪）、完成 **Windows PowerShell 5.1 / GBK 管道与跨时区东八区营业日兼容加固**，并合流 **AI 参谋第一阶段第 4～9 轮闭世界可靠性封板加固**。本版**无新增数据库迁移**（维持 43 个迁移，唯一单头 `0041_wo56_rls_and_ar_guards`）。
+
+### 本版变化
+
+- **新增好帮你 D 系列（浙江奋德 ERP）只读自动抓取器（`haobangni`）**：
+  - 完整注册进统一抓取引擎 `smb fetch`（支持中文别名 `好帮你` / `好帮你D系列` / `奋德` / `haobangni` / `hbn`，归类为 `verified_ready` 一键就绪），自动支持 SHA-1 登录、PUT 3 秒 / POST 60 秒 MD5 `nonce` 签名、`-15001` 令牌过期自动刷新、7 天分片拉取与 HTTP 5xx/429 指数退避重试。
+  - 全量覆盖标准 8 表（`sales.csv`、`inventory.csv`、`stores.csv`、`receivables.csv`、`payables.csv`、`payments.csv`、`purchases.csv`、`fees.csv`）与 `summary.json`：自动过滤小计行/期初行/作废收款单，内置官方销售汇总守恒校验、跨日同单号防冲突隔离、移动平均成本 1 分守恒及零库存显式 `0.00` 货值、AP 应付毛额与预付精确守恒（不虚构到期桶）、严格零 PII 剔除（跳过联系人、电话、地址、税号、银行账号），扩展表缺权优雅降级并清理旧表。
+  - 同时支持**经销商本机单文件零依赖独立运行**（`python3 fetchers/haobangni/haobangni_auto_refresh.py`，纯 Python 3 标准库内置兜底，终端交互无回显输密码，明文密码绝不落盘、绝不进命令行参数或日志）。
+- **Windows 实机兼容性与跨时区营业日加固**：
+  - 修复 Windows PowerShell 5.1 UTF-8 管道自带 BOM（`\ufeff`）以及未设 `PYTHONUTF8=1`（默认 GBK/CP936 控制台）时 `--creds-stdin` / `--token-stdin` 解析失败问题，改由 `sys.stdin.buffer` 原生按 `utf-8-sig` → `gb18030` 自动解码，并同步加固 Windows 终端编码安全输出。
+  - 统一抓取器与编排层（`auto_fetch.py`、`haobangni_auto_refresh.py`）的默认截数日、快照基准日与 `summary.json` 生成时间为中国北京时间（UTC+8），消除美西等非东八区 Windows 主机截数滞后一天的问题。
+- **AI 参谋第一阶段（第 4～9 轮）闭世界可靠性与去过拦截封板加固（ZK1）**：
+  - 收口正向结构契约、多模型对抗交叉审计发现、锚定解锁与真闭世界单位/通道/槽位/因果/缓存契约，同步优化实用性去过拦截与机制守卫。
+
+### 下载与升级
+
+- 完整源码包为 `zhuoke-ai-v1.7.11.zip`（含 Windows 启动脚本），另有 `shangmao_bot-1.7.11-py3-none-any.whl`、`shangmao_bot-1.7.11.tar.gz` 与免安装离线演示 `zhuoke-ai-v1.7.11-offline-demo.html`，下载后请对照 `SHA256SUMS.txt` 核验 SHA-256。
+- 从 v1.7.10 升级前请先停止旧服务和内置数据库并完成数据备份；本版无新增数据库迁移，升级后执行 `uv run smb db upgrade` 核对迁移单头保持为 `0041_wo56_rls_and_ar_guards`。
+- **舟谱用户说明不变**：升级不会重写旧账，缺少交易凭据的历史成本继续标注待核，请按[舟谱历史账升级](START_HERE.md#舟谱历史账升级)在独立空库核对补证包。
 
 ## [1.7.10] - 2026-12-16
 

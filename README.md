@@ -41,13 +41,13 @@ SMB_DEMO_MODE=1 SMB_LINK_SECRET=demo-local-only-secret-0123456789 uv run smb ser
 - 手机单手竖屏版：`http://127.0.0.1:8000/m?demo=1`
 - 业财核验与毛利瀑布：`http://127.0.0.1:8000/v2?demo=1`
 
-> 完整开发与生产实例接入步骤见 [START_HERE.md](START_HERE.md)、[企业 AI 接入说明](docs/for-agents.md)、**[ERP 只读抓数与 8 表标准适配完全手册](docs/erp-fetch-playbook.md)**（含 10 套财务/进销存系统 6 大抓数范式与低等级 AI 分流决策树）、**[舟谱 11 接口字段规范](fetchers/zhoupu/API_SPEC.md)** 与 [三系统接入手册](docs/vendor-onboarding.md)。
+> 完整开发与生产实例接入步骤见 [START_HERE.md](START_HERE.md)、[企业 AI 接入说明](docs/for-agents.md)、**[ERP 只读抓数与 8 表标准适配完全手册](docs/erp-fetch-playbook.md)**（含 11 套财务/进销存系统 6 大抓数范式与低等级 AI 分流决策树）、**[舟谱 11 接口字段规范](fetchers/zhoupu/API_SPEC.md)** 与 [三系统接入手册](docs/vendor-onboarding.md)。
 
 ---
 
-## 核心能力全景（v1.7.10）
+## 核心能力全景（v1.7.11）
 
-> 旧版升级前请先停止服务并验证数据库备份。从 v1.7.9 升级新增 `0041_wo56_rls_and_ar_guards` 迁移（共 43 个迁移，单头 `0041_wo56_rls_and_ar_guards`），深化应收快照跨岗位 RLS 与逾期四档守恒护栏，并全面升级 AI 参谋可靠性、本机问数能力、BYOK/云端协议及驾驶舱对话交互。舟谱旧账缺少原交易成本时，毛利仍显示待核。请查看[历史账升级步骤](START_HERE.md#舟谱历史账升级)和[更新日志](CHANGELOG.md)。离线 HTML 只回放预设数据，实际查账请使用本机安装版。
+> 旧版升级前请先停止服务并验证数据库备份。从 v1.7.10 升级**无新增数据库迁移**（维持 43 个迁移，唯一单头 `0041_wo56_rls_and_ar_guards`），新增**好帮你 D 系列（浙江奋德 ERP）8 表只读自动抓取器**（内置抓取器增至 11 套，其中 6 家一键就绪）、加固 Windows PowerShell 5.1 / GBK 管道与东八区营业日兼容，并合流 AI 参谋第一阶段 4～9 轮闭世界可靠性封板加固。舟谱旧账缺少原交易成本时，毛利仍显示待核。请查看[历史账升级步骤](START_HERE.md#舟谱历史账升级)和[更新日志](CHANGELOG.md)。离线 HTML 只回放预设数据，实际查账请使用本机安装版。
 
 - **全盘经营体检、高精度脱敏信号包与多轮追问质量升级（v1.7.1）**：
   - 新增「公司经营全盘体检」综合意图，问“为什么不赚钱 / 公司问题出在哪”自动联动销售环比、销退、毛利（含未扣销退口径提示）、费用、应收、门店流失、临期滞销与高危预警 8 维实账；
@@ -72,7 +72,7 @@ SMB_DEMO_MODE=1 SMB_LINK_SECRET=demo-local-only-secret-0123456789 uv run smb ser
 - **五岗位角色本体 + 公司经营判断知识库 + 三本体自运转工作台（NEW）**：老板/财务/运营/仓配/业务员五大岗位均配备独立权责本体、跨岗交接协议与统一出口把关门；`/v2` 新增三张确认卡（L1 主数据与员工别名体检、老板特例白名单、门店归属偏差核对），全部治理写入走「先只读干跑预演影响面 → 防篡改令牌确认 → 成对撤销」闭环，并支持双时间轴防穿越复盘。
 - **66 万行大账套 175 倍提速与平滑升级桥接（NEW）**：PostgreSQL 业务员 RLS 全面升级为 SETOF 辅助函数 Hash/Index Semi Join（66 万行账套业务员参谋概览 154s → <1s），只读 HTTP 路由内置 10s 保护超时防拖垮；老版本（`v1.4.0`/`v1.4.1`）升级前运行 `uv run python scripts/reconcile_alembic_public_v14.py --apply` 即可无缝桥接后执行 `uv run smb db upgrade`。
 
-- **内置 10 套 ERP 只读抓取器与 `smb fetch` 一键拉数入库（NEW · 成熟度分级公开）**：开箱内置 **5 家一键就绪**（舟谱云管家 `zhoupu`、拉卡拉云掌柜 `lakala`、中科 B2B `zhongke-b2b`、助航 ERP `zhuhang`、管家婆 A8 内网包 `guanjiapo-a8`）、**3 家首次抓会话后自动拉**（益分销 `yifenxiao`、用友 T+ `yonyou-tplus`、用友好业财 `yongyou-haoyecai`）及 **2 家实验性抓取器**（勤策 SFA `qince`、来肯蜂翅 `laiken-fengchi`，详见 [fetchers/README.md](fetchers/README.md)）。全程**零聊天密码**：带滑块系统通过非无痕原生桌面窗 `--manual` 或日常浏览器 + `--token-stdin` 由老板亲自登录完成，无滑块直连系统由本机终端无回显输入，明文密码绝不进对话记录、命令行/历史或日志——首次自动换取只读令牌（如舟谱约 14 天 JWT）→ 全量拉取三表 → 1 分钱守恒无损转译并幂等写入本地 PostgreSQL 数据库 → 在电脑原生浏览器直接点亮经营看板！
+- **内置 11 套 ERP 只读抓取器与 `smb fetch` 一键拉数入库（NEW · 成熟度分级公开）**：开箱内置 **6 家一键就绪**（舟谱云管家 `zhoupu`、好帮你 D 系列 `haobangni`、拉卡拉云掌柜 `lakala`、中科 B2B `zhongke-b2b`、助航 ERP `zhuhang`、管家婆 A8 内网包 `guanjiapo-a8`）、**3 家首次抓会话后自动拉**（益分销 `yifenxiao`、用友 T+ `yonyou-tplus`、用友好业财 `yongyou-haoyecai`）及 **2 家实验性抓取器**（勤策 SFA `qince`、来肯蜂翅 `laiken-fengchi`，详见 [fetchers/README.md](fetchers/README.md)）。全程**零聊天密码**：带滑块系统通过非无痕原生桌面窗 `--manual` 或日常浏览器 + `--token-stdin` 由老板亲自登录完成，无滑块直连系统由本机终端无回显输入，明文密码绝不进对话记录、命令行/历史或日志——首次自动换取只读令牌（如舟谱约 14 天 JWT）→ 全量拉取三表 → 1 分钱守恒无损转译并幂等写入本地 PostgreSQL 数据库 → 在电脑原生浏览器直接点亮经营看板！
 
 - **内置「啄客AI 参谋鸟」网页确定性对话机器人（PC / 手机 `/m` / `/v2` 全端接入）**：点击右下角或顶栏参谋鸟图标即可直接对话查数，支持 13 类快消经营意图（全貌速览、高危预警、营收归因、三因子毛利瀑布、今日要办、畅滞销与沉默店、临期死货、应收费用、资金安全带、团队人效、仓配履约、周度趋势与接入指南），100% 底层确定性 SQL 直算、附可点中文电子原单与三层岗位硬隔离（可选脱敏大模型润色 + Verifier 2.0 逐数字分句复核，零毛利/零成本/零用户原话外发）；离线单文件演示版同步内置 208 格单源确定性矩阵，支持演示岗位全屏同步隔离与预警处置实时联动。
 

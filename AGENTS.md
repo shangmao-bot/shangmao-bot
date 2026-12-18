@@ -1,7 +1,7 @@
 <!-- ZHUOKE_AI_PUBLIC_AGENTS_ENTRYPOINT -->
 # 啄客AI（商贸Bot）· 面向用户侧 AI 助手的执行入口（AGENTS.md）
 
-欢迎接手「啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.7.10）」开源仓库。
+欢迎接手「啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.7.11）」开源仓库。
 
 ## 0. 能力边界与防卡死熔断铁律（执行前必读）
 
@@ -26,8 +26,8 @@
 - 请**优先完整阅读**仓库根目录的 **[《啄客AI_项目说明与AI自动部署指南.md》](啄客AI_项目说明与AI自动部署指南.md)**，严格按「第二部分 · 确定性 5 步状态机」执行：
   1. **拉代码 + 免 Docker 自动装机**：检出最新 `v1.*` 标签（国内直连慢时走 `https://xinjingxiao.com/zhuoke/latest/zhuoke-ai-latest.zip` 并核 SHA-256），跑前置体检（`scripts/preflight.sh` / `scripts/preflight.ps1`），**不碰 Docker**。Windows 用 [单机安装与启动](START_HERE.md) 的 `scripts/windows-local.ps1`，先 Install，再 Start；超时先 Status。其他系统执行 `uv sync` → `uv run smb setup-security --pg-port <空闲端口> --skip-db-alter` → `uv run smb db start --pg-port <空闲端口>` → `uv run smb setup-security --pg-port <空闲端口>` → `uv run smb db upgrade` → `uv run smb init`（从 `v1.4.0`/`v1.4.1` 升级先跑 `scripts/reconcile_alembic_public_v14.py --apply`）。
   2. **询问 ERP 并按零对话密码分级熔断自动拉数入库**：
-     - 仓库 `fetchers/` 已内置 **10 套 ERP 只读抓取器**（`uv run smb fetch list` 查成熟度分级）：
-       - **一键就绪（5 家）**：舟谱云管家（`zhoupu`）、拉卡拉云掌柜（`lakala`）、中科 B2B（`zhongke-b2b`）、助航 ERP（`zhuhang`）、管家婆 A8 内网数据包（`guanjiapo-a8`）；
+     - 仓库 `fetchers/` 已内置 **11 套 ERP 只读抓取器**（`uv run smb fetch list` 查成熟度分级）：
+       - **一键就绪（6 家）**：舟谱云管家（`zhoupu`）、好帮你 D 系列（`haobangni`）、拉卡拉云掌柜（`lakala`）、中科 B2B（`zhongke-b2b`）、助航 ERP（`zhuhang`）、管家婆 A8 内网数据包（`guanjiapo-a8`）；
        - **首次抓会话后自动拉（3 家）**：益分销（`yifenxiao`）、用友 T+（`yonyou-tplus`）、用友好业财（`yongyou-haoyecai`）；
        - **实验性（2 家，推荐 `smb connectors` 导表）**：勤策 SFA（`qince`）、来肯蜂翅（`laiken-fengchi`）。
      - **带滑块系统（如舟谱）**：① **首选零 F12**：运行 `uv run smb fetch run zhoupu --tenant default --days 30 --manual` 拉起独立非无痕原生 Edge/Chrome 窗口（专用目录，绝不扫日常 Cookie），老板亲登+拖滑块后本机 CDP 自动取 14 天令牌并拉数入库（无需按 F12）；② 一旦报 `BROWSER_CDP_UNAVAILABLE`/`WEBVIEW_BLANK_SCREEN`/`WEBVIEW_MSHTML_FALLBACK` 或风控受阻，**立即熔断不再重复弹窗**，改用 `Start-Process` / `open` 唤起电脑原生正常浏览器请老板亲登并复制 `Copy as cURL` / `copy(document.cookie)` / `authorization` 之一，经 `--token-stdin` 导入拉数；③ 不想碰 F12 则直接导 `.xlsx`/`.csv` 走 `smb connectors`。

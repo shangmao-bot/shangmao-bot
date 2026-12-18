@@ -1,4 +1,4 @@
-"""内置 10 大 ERP 自动抓取器套件与标准三表转译器单元测试（含 v1.3.1 红队回归门禁）。"""
+"""内置 11 大 ERP 自动抓取器套件与标准三表转译器单元测试（含 v1.3.1 红队回归门禁）。"""
 
 from __future__ import annotations
 
@@ -64,7 +64,7 @@ def _load_module(name: str, path: Path) -> Any:
 
 
 def test_all_ten_fetchers_registered_with_honest_maturity_and_scripts(tmp_path: Path) -> None:
-    assert len(FETCHER_SPECS) == 10
+    assert len(FETCHER_SPECS) == 11
     root = find_repo_fetchers_root(REPO_ROOT)
     assert (root / "_shared" / "readonly_guard.py").is_file()
 
@@ -75,6 +75,9 @@ def test_all_ten_fetchers_registered_with_honest_maturity_and_scripts(tmp_path: 
         "龙虾": "zhongke-b2b",
         "zksr": "zhongke-b2b",
         "助航": "zhuhang",
+        "好帮你": "haobangni",
+        "好帮你D系列": "haobangni",
+        "奋德": "haobangni",
         "勤策": "qince",
         "用友T+": "yonyou-tplus",
         "好业财": "yongyou-haoyecai",
@@ -86,13 +89,14 @@ def test_all_ten_fetchers_registered_with_honest_maturity_and_scripts(tmp_path: 
         assert resolve_fetcher_spec(alias).system_id == expected
 
     items = list_fetchers_status(tmp_path, repo_root=REPO_ROOT)
-    assert len(items) == 10
+    assert len(items) == 11
     assert all(item["script_ready"] is True for item in items), items
     maturity_by_id = {item["system_id"]: item["maturity"] for item in items}
     assert maturity_by_id["zhoupu"] == "verified_ready"
     assert maturity_by_id["lakala"] == "verified_ready"
     assert maturity_by_id["zhongke-b2b"] == "verified_ready"
     assert maturity_by_id["zhuhang"] == "verified_ready"
+    assert maturity_by_id["haobangni"] == "verified_ready"
     assert maturity_by_id["guanjiapo-a8"] == "verified_ready"
     assert maturity_by_id["yifenxiao"] == "session_capture"
     assert maturity_by_id["yonyou-tplus"] == "session_capture"
@@ -114,6 +118,7 @@ def test_all_fetcher_entrypoints_help_smoke() -> None:
         "fetchers/yongyou_haoyecai/chanjet_hyc_auto_refresh.py",
         "fetchers/yongyou_haoyecai/capture_session.py",
         "fetchers/zhuhang/zhuhang_auto_refresh.py",
+        "fetchers/haobangni/haobangni_auto_refresh.py",
         "fetchers/yifenxiao/yifenxiao_auto_refresh.py",
         "fetchers/yifenxiao/capture_session.py",
         "fetchers/laiken_fengchi/fengchi_auto_refresh.py",

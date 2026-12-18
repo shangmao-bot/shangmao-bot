@@ -4,10 +4,10 @@
 
 ---
 
-## 零、首选路径：内置 10 套 ERP 只读自动抓取器（`smb fetch`，5 家一键就绪 + 3 家首次抓会话 + 2 家实验性）
+## 零、首选路径：内置 11 套 ERP 只读自动抓取器（`smb fetch`，6 家一键就绪 + 3 家首次抓会话 + 2 家实验性）
 
-`v1.3.1` 已在仓库 `fetchers/` 正式内置 **10 套 ERP 只读抓取器**（并按成熟度分级，详见 `fetchers/README.md`）：
-- **一键就绪（5 家）**：舟谱云管家（`zhoupu`）、拉卡拉云掌柜（`lakala`）、中科 B2B（`zhongke-b2b`）、助航 ERP（`zhuhang`）、管家婆 A8 内网数据包（`guanjiapo-a8`）；
+仓库 `fetchers/` 正式内置 **11 套 ERP 只读抓取器**（并按成熟度分级，详见 `fetchers/README.md`）：
+- **一键就绪（6 家）**：舟谱云管家（`zhoupu`）、好帮你 D 系列（`haobangni`）、拉卡拉云掌柜（`lakala`）、中科 B2B（`zhongke-b2b`）、助航 ERP（`zhuhang`）、管家婆 A8 内网数据包（`guanjiapo-a8`）；
 - **首次抓会话后自动拉（3 家）**：益分销（`yifenxiao`）、用友 T+（`yonyou-tplus`）、用友好业财（`yongyou-haoyecai`）；
 - **实验性（2 家，稳定场景推荐下文 `smb connectors` 导表）**：勤策 SFA（`qince`）、来肯蜂翅（`laiken-fengchi`）。
 

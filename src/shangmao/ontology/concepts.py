@@ -10,7 +10,6 @@
 
 from __future__ import annotations
 
-import contextlib
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
@@ -822,6 +821,7 @@ def stock_health_alerts(
         sellable_lot_qty_d = Decimal(0)
         near_lot_qty_d = Decimal(0)
         total_declared_lot_qty_d = Decimal(0)
+        total_lower_bound_lot_qty_d = Decimal(0)
         max_single_lot_qty_d = Decimal(0)
         earliest_sellable_exp: date | None = None
         earliest_expired_exp: date | None = None
@@ -833,19 +833,27 @@ def stock_health_alerts(
         unquantified_other_lots = 0
         has_declared_lots = False
         has_valid_lots = False
-        lot_any_field_conflict = False
+        lot_any_field_conflict = bool(
+            (source_on_hand is not None and source_on_hand < 0)
+            or (source_avail is not None and source_avail < 0)
+            or (
+                source_on_hand is not None
+                and source_avail is not None
+                and source_avail > source_on_hand
+            )
+        )
         for lot in lots_list:
             if not isinstance(lot, dict):
                 continue
             has_declared_lots = True
             raw_lexp = lot.get("expiry_date")
             lexp: date | None = None
-            if raw_lexp not in (None, ""):
+            if raw_lexp is not None and str(raw_lexp).strip() != "":
                 try:
                     lexp = (
                         raw_lexp
                         if isinstance(raw_lexp, date)
-                        else date.fromisoformat(str(raw_lexp)[:10])
+                        else date.fromisoformat(str(raw_lexp).strip()[:10])
                     )
                 except Exception:
                     lexp = None
@@ -855,17 +863,23 @@ def stock_health_alerts(
             oh_d: Decimal | None = None
             qa_d: Decimal | None = None
             la_d: Decimal | None = None
-            if raw_oh not in (None, ""):
-                with contextlib.suppress(Exception):
-                    oh_d = Decimal(str(raw_oh))
-            if raw_qa not in (None, ""):
-                with contextlib.suppress(Exception):
-                    qa_d = Decimal(str(raw_qa))
-            if raw_la not in (None, ""):
-                with contextlib.suppress(Exception):
-                    la_d = Decimal(str(raw_la))
-            used_qty_alias = False
             lot_this_conflict = False
+            if raw_oh is not None and str(raw_oh).strip() != "":
+                try:
+                    oh_d = Decimal(str(raw_oh).strip())
+                except Exception:
+                    lot_this_conflict = True
+            if raw_qa is not None and str(raw_qa).strip() != "":
+                try:
+                    qa_d = Decimal(str(raw_qa).strip())
+                except Exception:
+                    lot_this_conflict = True
+            if raw_la is not None and str(raw_la).strip() != "":
+                try:
+                    la_d = Decimal(str(raw_la).strip())
+                except Exception:
+                    lot_this_conflict = True
+            used_qty_alias = False
             lq: Decimal | None = None
             if oh_d is not None and qa_d is not None and oh_d != qa_d:
                 lot_this_conflict = True
@@ -874,12 +888,19 @@ def stock_health_alerts(
             elif qa_d is not None:
                 lq = qa_d
                 used_qty_alias = True
+            if la_d is not None and la_d < 0:
+                lot_this_conflict = True
+                lq = None
             if lq is not None and lq < 0:
                 lot_this_conflict = True
                 lq = None
             if lq is not None and la_d is not None and la_d > lq:
                 lot_this_conflict = True
                 lq = None
+            if lq is not None and lq > 0:
+                total_lower_bound_lot_qty_d += lq
+            elif lq is None and la_d is not None and la_d > 0:
+                total_lower_bound_lot_qty_d += la_d
             if lot_this_conflict:
                 lot_any_field_conflict = True
             if lq is None:
@@ -956,20 +977,30 @@ def stock_health_alerts(
                 if earliest_sellable_exp is None or lexp < earliest_sellable_exp:
                     earliest_sellable_exp = lexp
 
+        eff_lower_total = max(total_declared_lot_qty_d, total_lower_bound_lot_qty_d)
         lot_reconcile_conflict = bool(
-            has_declared_lots
-            and (
-                lot_any_field_conflict
-                or (
-                    source_on_hand is not None
-                    and (
-                        total_declared_lot_qty_d > source_on_hand
-                        or max_single_lot_qty_d > source_on_hand
-                    )
+            lot_any_field_conflict
+            or (
+                has_declared_lots
+                and source_on_hand is not None
+                and (
+                    total_declared_lot_qty_d > source_on_hand
+                    or total_lower_bound_lot_qty_d > source_on_hand
+                    or max_single_lot_qty_d > source_on_hand
                 )
             )
         )
         if lot_reconcile_conflict:
+            row_oh_str = _fmt_lot_qty(source_on_hand) if source_on_hand is not None else ""
+            decl_tot_str = _fmt_lot_qty(eff_lower_total)
+            for u_existing in unquantified_expired_lots:
+                u_existing["reconcile_conflict"] = True
+                u_existing.setdefault("declared_total_qty", decl_tot_str)
+                u_existing.setdefault("row_on_hand", row_oh_str)
+            for u_near_ex in unquantified_near_lots:
+                u_near_ex["reconcile_conflict"] = True
+                u_near_ex.setdefault("declared_total_qty", decl_tot_str)
+                u_near_ex.setdefault("row_on_hand", row_oh_str)
             for ld_c in expired_lot_details:
                 unquantified_expired_lots.append(
                     {
@@ -978,10 +1009,8 @@ def stock_health_alerts(
                         "batch_no": str(ld_c.get("batch_no") or ""),
                         "reconcile_conflict": True,
                         "declared_qty": str(ld_c.get("expired_qty") or ""),
-                        "declared_total_qty": _fmt_lot_qty(total_declared_lot_qty_d),
-                        "row_on_hand": _fmt_lot_qty(source_on_hand)
-                        if source_on_hand is not None
-                        else "",
+                        "declared_total_qty": decl_tot_str,
+                        "row_on_hand": row_oh_str,
                     }
                 )
             for nd_c in near_lot_details_for_conflict:
@@ -992,10 +1021,8 @@ def stock_health_alerts(
                         "batch_no": str(nd_c.get("batch_no") or ""),
                         "reconcile_conflict": True,
                         "declared_qty": str(nd_c.get("declared_qty") or ""),
-                        "declared_total_qty": _fmt_lot_qty(total_declared_lot_qty_d),
-                        "row_on_hand": _fmt_lot_qty(source_on_hand)
-                        if source_on_hand is not None
-                        else "",
+                        "declared_total_qty": decl_tot_str,
+                        "row_on_hand": row_oh_str,
                     }
                 )
             expired_lot_details = []

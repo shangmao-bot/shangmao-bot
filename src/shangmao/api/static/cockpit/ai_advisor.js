@@ -146,12 +146,15 @@
     let isLoggingOut = false;
     let channelSwitchedSinceLatestCard = false;
     let walletClock = 0;
-    let latestSettledWalletClock = 0;
-    let settledWalletBalance = null;
+    let lastStatusDoneClock = 0;
+    let lastDebitDoneClock = 0;
+    let authoritativeWalletBalance = null;
     let nextRecoveryCursor = null;
     const activeJobPolls = new Map();
     const recoveredJobIds = new Set();
     const jobCardsByJobId = new Map();
+    const inflightRecoveryByCursor = new Map();
+    const rememberedJobOrigFilters = new Map();
     const lensTranscripts = new Map();
     let restoringTranscript = false;
     let inputEl = null;
@@ -232,9 +235,11 @@
       activeJobPolls.clear();
       recoveredJobIds.clear();
       jobCardsByJobId.clear();
+      inflightRecoveryByCursor.clear();
       nextRecoveryCursor = null;
-      latestSettledWalletClock = 0;
-      settledWalletBalance = null;
+      lastStatusDoneClock = 0;
+      lastDebitDoneClock = 0;
+      authoritativeWalletBalance = null;
     }
 
     function clonePlainObject(obj) {
@@ -363,32 +368,209 @@
       return /^(?:新问题|换个问题|重新问|另问一个|开启新对话)/.test(s);
     }
 
-    function isExplicitRestrictionUnlockUtterance(rawTxt) {
+    function parseExplicitRestrictionUnlocks(rawTxt) {
       const s = String(rawTxt || "").trim();
-      if (!s) return false;
-      return /(?:允许|可以|恢复|开启|解除)(?:使用)?(?:上云|云端|联网|外传|扣积分|扣费|付费|专家(?:团|分析|诊断)?)|解除(?:本机|离线|禁扣|零外传)(?:限制|锁定)?/.test(
-        s,
-      );
+      if (!s) {
+        return { topicReset: false, unlockRemote: false, unlockPaid: false };
+      }
+      const topicReset = isExplicitTopicResetUtterance(s);
+      let unlockRemote = false;
+      let unlockPaid = false;
+      const doubleNegAllowRe =
+        /(?:并不是|并非|不是|也不是|并没有|并未|并不|没有)\s*(?:禁止|严禁|不让|不许|不准|不能|不允许|不可|不想|不愿|不愿意|不肯|不打算|舍不得|反对|拒绝|排斥)\s*(?:使用|调用|走|用|去)?\s*(?:上云|用云端|走云端|调云端|云端|云服务|联网|外发|外传|扣积分|扣分|花积分|花钱|付费|收费|分析|诊断)|不反对(?:用|走)?云端/g;
+      const benignStyleNegRe =
+        /(?:不用|不要|不必|无需|无须|毋须|毋需|别)(?:(?:写|说|讲|搞|弄|做|分析|诊断|展开|解释|介绍|描述)(?:得)?)?(?:太(?:长|复杂|啰嗦|详细|繁琐|多|细|深|慢)|多(?:说|讲|写|解释|废话)|展开|废话|啰嗦|客气|担心|怕|犹豫|顾虑|耽误(?:时间)?|磨蹭|等了?)/g;
+      const frameTaintRe =
+        /(?:说|说的|讲|讲的|提到|提示|意思|看来|说来|说明|意味着|认为|觉得|以为|听说|据说|据称|假如|如果|假设|要是|倘若|若是|万一|一旦|假使|设若|哪怕|就算|即使|除非|按理|照理|按常理|按规定|理论上|原则上|一般(?:来说|而言)|通常(?:来说|而言)|正常情况|照此|按你|照你|依你|据你|可能|好像|似乎|大概|也许|或许|应该|估计|恐怕|问(?:一下|下)?|询问|请教|咨询|确认(?:一下|下)|确认(?!(?:允许|可以|开启|启用|开放|恢复|同意|批准|准许|放开|解除))|核实(?:一下|下)?|打听|想知道|难道|莫非|凭什么|谁说|谁让|谁允许|谁同意)/;
+      const negOrQRe =
+        /(?:没有|没|未|并未|并不是|并非|不是|不许|不准|不能|不可|不允许|不让|不要|别|勿|莫|禁|甭|能否|能不能|可否|可不可以|可以吗|行吗|是否|是不是|行不行|好不好|对不对|有没有|难道|莫非|岂(?:非|不是|能|可)?|凭什么|谁说|谁让|谁允许|谁同意|哪有|怎么就|怎能|吗)/;
+      const coordSplitRe =
+        /[，,]+|(?:并且|而且|同时|以及|并(?=(?:也|都)?(?:可以|允许|开启|启用|开放|恢复|同意|批准|准许|放开|解除))|且(?=(?:也|都)?(?:可以|允许|开启|启用|开放|恢复|同意|批准|准许|放开|解除)))/;
+      const tagQuestionRe =
+        /(?:确认(?:一下|下)?|核实|确定|当真|真的|属实|算数|作数|靠谱|合规|违规|安全|放心|稳妥|有把握|把握吗|敢用|保证吗|真的假的|你说呢|你看呢|觉得呢|怎么样|咋样|同步|上传|外传|外发|泄露|外泄|允许吗|同意吗|批准吗|准话|ok\s*[吗吧?？]?|能行|行得通|阔以吗|中不中|要钱吗|收费吗|扣分吗|扣积分吗|扣多少|收多少|花多少|可以吗|行吗|好吗|成吗|妥吗|中吗|合适吗|对吗|是吗|没问题|对吧|是吧|行吧|好吧|成吧|妥吧|对不对|是不是|行不行|好不好|可不可以|能不能|成不成|妥不妥|算不算)/i;
+      const imperativeContRe =
+        /^(?:(?:那|那就|现在|咱们?|我们|请|麻烦|快|赶紧)?(?:帮我|替我|给我)?(?:继续|开始|查(?:一下|看|账)?|看(?:一下|看)?|算(?:一下)?|分析(?:一下)?|诊断(?:一下)?|跑(?:一下)?|执行|走起)(?:吧|呗|哈|呀|啊)?)$/;
+      const bizQueryNounRe =
+        /(?:销售|净销|毛销|毛利|利润|营收|营业额|库存|临期|效期|死货|缺货|应收|应付|欠款|回款|收款|返利|费用|成本|进价|门店|客户|超市|便利店|商行|商品|单品|品类|业务员|订单|退货|销退|动销|铺货|复购|流失|业绩|生意|账|原因|归因|建议|诊断|分析|排行|排名|预警|那.+呢)/;
+      const unlockRemoteFullRe =
+        /^(?:(?:我|本人|咱们?|我们))?(?:现在|这次|本轮|这轮|这回|今天|当前|接下来)?(?:(?:已经|已|明确|正式|坚决|再次|决定)\s*){0,3}(?:确认(?=(?:允许|可以|开启|启用|开放|恢复|同意|批准|准许|放开|解除)))?(?:现在|这次|本轮|这轮|这回|今天|当前|接下来)?(?:也|都)?(?:(?:允许|可以|开启|启用|开放|恢复|同意|批准|准许|放开)(?:你|系统|参谋)?(?:使用|调用|走|用|上)?(?:上云|走云端|用云端|调云端|云端(?:大模型|模型|分析|参谋|服务|模式|通道)?|联网|外传|外发|远端|远程|外部模型|专家(?:团|智囊|分析|诊断|模式)?)(?:限制|锁定|约束)?|解除(?:本机|本地|离线|断网|脱机|内(?:部)?网|零外传)(?:限制|锁定|约束|模式)?)(?:了|啦|哈)?$/;
+      const unlockPaidFullRe =
+        /^(?:(?:我|本人|咱们?|我们))?(?:现在|这次|本轮|这轮|这回|今天|当前|接下来)?(?:(?:已经|已|明确|正式|坚决|再次|决定)\s*){0,3}(?:确认(?=(?:允许|可以|开启|启用|开放|恢复|同意|批准|准许|放开|解除)))?(?:现在|这次|本轮|这轮|这回|今天|当前|接下来)?(?:也|都)?(?:(?:允许|可以|开启|启用|开放|恢复|同意|批准|准许|放开)(?:你|系统|参谋)?(?:使用|动用|消耗)?(?:扣积分|扣分|花积分|用积分|消费积分|动用积分|专家积分|积分|扣费|花钱|付费|收费|有偿(?:服务|模式|分析)?)(?:限制|锁定|约束)?|解除(?:禁扣|免扣|不扣分|零积分|零扣费|免费|积分)(?:限制|锁定|约束|模式)?)(?:了|啦|哈)?$/;
+      const rawSents = s
+        .split(/[。；;！!\n]+|(?<=[？?])/)
+        .map((x) => String(x || "").trim())
+        .filter(Boolean);
+      rawSents.forEach((sent, idxSent) => {
+        if (/[?？]/.test(sent) && !/[，,]/.test(sent)) return;
+        let subseqQInvalid = false;
+        for (let kNext = idxSent + 1; kNext < rawSents.length; kNext += 1) {
+          const nxtS = rawSents[kNext];
+          const nxtM = nxtS
+            .replace(doubleNegAllowRe, " ")
+            .replace(benignStyleNegRe, " ")
+            .trim();
+          if (!nxtM || imperativeContRe.test(nxtS)) continue;
+          const isNxtQ =
+            /[?？]/.test(nxtS) ||
+            /[吗呢吧么不]$/.test(nxtS) ||
+            negOrQRe.test(nxtM);
+          if (tagQuestionRe.test(nxtM) || (isNxtQ && !bizQueryNounRe.test(nxtS))) {
+            subseqQInvalid = true;
+            break;
+          }
+        }
+        if (subseqQInvalid) return;
+        const segs = sent
+          .split(coordSplitRe)
+          .map((x) => String(x || "").trim())
+          .filter(Boolean);
+        if (!segs.length) return;
+        const maskedSegs = segs.map((sg) =>
+          sg.replace(doubleNegAllowRe, " ").replace(benignStyleNegRe, " ").trim(),
+        );
+        if (maskedSegs.some((ms) => ms && frameTaintRe.test(ms))) return;
+        for (let idxS = 0; idxS < segs.length; idxS += 1) {
+          const cl = segs[idxS];
+          if (/[?？]/.test(cl) || /[吗呢吧么]$/.test(cl)) continue;
+          const masked = maskedSegs[idxS];
+          if (negOrQRe.test(masked) || masked.includes("不")) continue;
+          let trailingInvalid = false;
+          for (let jS = idxS + 1; jS < segs.length; jS += 1) {
+            const tailC = segs[jS];
+            const tailM = maskedSegs[jS];
+            if (!tailM || imperativeContRe.test(tailC)) continue;
+            const isTailQ =
+              /[?？]/.test(tailC) ||
+              /[吗呢吧么]$/.test(tailC) ||
+              negOrQRe.test(tailM);
+            if (
+              tagQuestionRe.test(tailM) ||
+              (isTailQ && !bizQueryNounRe.test(tailC))
+            ) {
+              trailingInvalid = true;
+              break;
+            }
+          }
+          if (trailingInvalid) continue;
+          if (unlockRemoteFullRe.test(cl)) {
+            unlockRemote = true;
+          }
+          if (unlockPaidFullRe.test(cl)) {
+            unlockPaid = true;
+          }
+        }
+      });
+      return { topicReset, unlockRemote, unlockPaid };
     }
 
     function detectTextLocalOrFreeDirective(rawTxt) {
       const s = String(rawTxt || "").trim();
-      if (!s || isExplicitRestrictionUnlockUtterance(s)) {
+      if (!s) {
         return { forbidRemote: false, forbidPaid: false };
       }
-      if (/并不是(?:不让|不要|禁止|不能)(?:上云|走云端|联网|扣积分|付费)/.test(s)) {
-        return { forbidRemote: false, forbidPaid: false };
-      }
-      const forbidRemote =
-        /(?:别|不要|禁止|不准|不得|不能|不让|切勿|请勿|不想|无需|不用)[^，。！？；,!;]{0,12}(?:上云|走云端|发(?:给|送到)?云|联网|外传|传出|离开(?:本机|电脑)|发(?:给|送到)?(?:外部|第三方)|给第三方)|(?:只|仅)(?:走|用|限|在)(?:本机|本地|离线)|零外传/.test(
-          s,
-        );
-      const forbidPaid =
-        forbidRemote ||
-        /(?:别|不要|禁止|不准|不得|不能|切勿|请勿|不想|无需|不用)[^，。！？；,!;]{0,12}(?:扣积分|扣费|花钱|花一分钱|付费|消费积分|动(?:我的|咱们|账户|账上)?(?:余额|积分)|扣(?:我的|咱们|账户|账上)?(?:余额|积分))|钱我不想花|积分(?:别|不要)扣/.test(
-          s,
-        );
-      return { forbidRemote, forbidPaid };
+      const unlocks = parseExplicitRestrictionUnlocks(s);
+      const doubleNegRe =
+        /(?:并不是|并非|不是|也不是|并没有|并未|并不|没有)\s*(?:不让|不要|不允许|不准|禁止|严禁|不能|不可|不想|不愿|不愿意|反对|拒绝)\s*(?:使用|调用|走|用|去)?\s*(?:上云|走云端|用云端|调云端|云端|云服务|联网|外传|外发|扣积分|扣分|花积分|花钱|付费|收费)|不反对(?:用|走)?云端/g;
+      const benignStyleNegRe =
+        /(?:不用|不要|不必|无需|无须|毋须|毋需|别)(?:(?:写|说|讲|搞|弄|做|分析|诊断|展开|解释|介绍|描述)(?:得)?)?(?:太(?:长|复杂|啰嗦|详细|繁琐|多|细|深|慢)|多(?:说|讲|写|解释|废话)|展开|废话|啰嗦|客气|担心|怕|犹豫|顾虑|耽误(?:时间)?|磨蹭|等了?)/g;
+      const epistemicSymptomNegRe =
+        /不(?:知道|清楚|明白|了解|懂|确定|晓得|赚钱|挣钱|拿货|进货|订货|要货|动销|回款|增长|达标|够卖)|(?:卖|销|铺|货发)不出去/g;
+      const anotaModalRe =
+        /(?:能不能|可不可以|是不是(?:可以|能)?|行不行|好不好|要不要)(?:先|就|只|暂时)?/g;
+      const releasePhraseRe =
+        /解除(?:本机|本地|离线|断网|脱机|内网|内部网|零外传)(?:限制|锁定|约束|模式)?/g;
+      const localOnlyRe =
+        /(?:只|仅|光|单|单就|就|纯|全|全部|所有|一切|统统|通通|一律|一概|必须|务必)(?:都|均|全|统统|通通|一律|一概)*(?:限|准|许|可|能|允许|限于|准许)?(?:用|走|看|查|要|在|留(?:在|于)?|放(?:在|到)?|锁(?:在)?|交(?:给|由)|跑(?:在)?|算|做)?(?:(?:咱们?|我们|我)(?:自己|自家)?的?|(?:自己|自家)的?)?(?:(?:这台|本台|当前|内部|公司(?:内部)?)(?:的)?(?:本地|本机|电脑|机器|设备|终端|主机|离线|断网|脱机|内(?:部)?网|局域网|单机)?|(?:本地|本机|电脑|机器|设备|终端|主机|离线|断网|脱机|内(?:部)?网|局域网|单机))(?:里|上|内|中)?(?:算|跑|查|看|做|运行|核算|计算|加总|汇总|统计|运算|分析|处理|完成|搞定|用)(?:账|数)?(?:就行|即可|就好)?|(?:只|仅|光|单|单就|全部|所有|一切|统统|通通|一律|一概|必须|务必)(?:都|均|全|统统|通通|一律|一概)*(?:限|准|许|可|能|允许|限于|准许|用|走|看|查|要|在|留(?:在|于)?|放(?:在|到)?|交(?:给|由)|跑(?:在)?)+(?:(?:咱们?|我们|我)(?:自己|自家)?的?|(?:自己|自家)的?)?(?:这台|本台|当前|内部|公司)?(?:本地|本机|电脑|机器|设备|终端|主机|离线|断网|脱机|内(?:部)?网|局域网|单机)|(?:(?:在|用|靠|拿|凭|交给|交由)(?:(?:咱们?|我们|我)(?:自己|自家)?的?|(?:自己|自家)的?)(?:这台|本台)?(?:电脑|机器|设备|终端|主机|本机|本地|内(?:部)?网|局域网)|(?:(?:咱们?|我们|我)?(?:自己|自家)的?(?:电脑|机器|设备|终端|主机|本机)|内部网|局域网|本地|本机|离线|断网|脱机|内网|单机))(?:里|上|内|中)?(?:直查|模式|运行|回答|核算|计算|加总|汇总|统计|运算|处理|分析|看账|算账|查账|查询|跑|算|查)(?:账|数)?(?:就行|即可|就好)?|公司内部(?:里|内)?(?:算|查|跑|加总|汇总|统计|处理|分析|转|流转)(?:就行|即可|就好)?|(?:所有|全部|一切)?(?:的)?(?:数据|账本|账目|台账|流水|明细|资料|信息)[^，,。；;！？!?\n]{0,10}(?:只|仅|全|全部|都|统统|通通|一律|一概)*(?:能|可|准|许)?(?:在|留(?:在)?|放(?:在)?|交(?:给|由))(?:(?:咱们?|我们|我)?(?:自己|自家)?的?)?(?:这台|本台)?(?:本地|本机|电脑|机器|设备|内(?:部)?网|局域网|公司)(?:里|上|内|中)?(?:转|流转|用|看|查|算|跑|加总|汇总|统计|运算|处理|分析)|(?:(?:所有|全部|一切)?(?:的)?(?:数据|账本|账目|台账|流水|明细|资料|信息)[^，,。；;！？!?\n]{0,10})?(?:(?:全部|全|都|统统|通通|一律|一概|只|仅)*(?:就在|留在|放在|存在|待在|保持在|锁在)|不出|别出|勿出|不离开|别离开)(?:(?:咱们?|我们|我)?(?:自己|自家)?的?)?(?:这台|本台|本)?(?:本地|本机|电脑|机器|设备|终端|主机|内(?:部)?网|局域网|公司|店)(?:里|上|内|中)?(?:门)?|(?:不要|别|不|严禁|禁止|不许|不准|不得|不能|请勿|切勿|勿|甭)(?:(?:往外|向外|对外)(?:面|头|边)?(?:发|传|送|流|露|弄|搬|导)|外发|外传|上传|上网|联网|上外网|出本机|出本地|出内网|出公司)|看本机数字就行|零外传/;
+      const preNegRe =
+        /(?:严禁|禁止|禁|绝不|决不|绝对不|千万别|千万不|万万不|请勿|切勿|勿|莫(?!非)|甭|(?:没有|没|未|并未|并非|不是)(?:允许|同意|授权|批准|准许)|不要|别|不许|不准|不得|不能|不可|不可以|不允许|不让|不(?:太|大|怎么|很|甚)?(?:想|希望|愿|愿意|打算|准备|考虑|肯|接受|同意|赞成)|没(?:有)?(?:打算|准备|考虑|(?:什么|啥)?(?:必要|理由|意义))|有(?:什么|啥)(?:必要|意义|理由)|(?:干嘛|何必|凭什么|凭啥)(?:非要|非得|要)?|谁(?:要|想|稀罕|愿意)|(?:上|走|用|连)(?:什么|啥|哪门子)云|扣(?:什么|啥|哪门子)(?:积分|分)|不干|不弄|不搞|舍不得|不划算|不值得?|划不来|犯不上|不费(?:这个)?心|不宜|不适合|不合适|不太合适|不太妥|不靠谱|不需要|没必要|用不着|犯不着|(?:暂时|目前|现在|眼下)?用不上|拒绝|不用|无需|无须|毋须|毋需|不必了?|大可不必|多此一举|省省(?:吧)?|歇着(?:吧)?|歇歇(?:吧)?|免得|省得|(?:就)?别提了?|别了(?:吧|哈|呀|啊)?|(?<!特)(?<!分)(?<!区)(?<!识)(?<!判)(?<!级)(?<!类)(?<!个)(?<!性)(?<!差)别[\u4e00-\u9fff]{1,5}|打住|叫停|喊停|到此为止|(?:先|暂且|暂时)?不(?:谈|提|聊|议|碰)(?:这个|这事|此事|它|了)?|(?:先|暂(?:时|且)?|目前|眼下)?(?:放一放|缓一缓|搁一搁|搁置|暂缓|延后|推后)|(?:以后|改天|下次|回头|晚点|过阵子|等(?:一等|会儿?|以后))?再说(?:吧|哈)?|(?:预算|经费|资金)[^，,。；;！？!?\n]{0,6}(?:不够|不足|没批|砍了|砍掉|已经砍|卡住|有限|紧张|没了|没有)|没(?:有)?(?:这个|这笔)?预算|(?:真)?没钱|钱不够|(?:老板|领导|财务|总部|上面)[^，,。；;！？!?\n]{0,6}(?:不点头|不同意|不答应|不松口|不让|不批|过不了|走不通|通不过|卡住)|走不通|行不通|搞不定|冒(?:不起)?这个险|不想冒(?:这个)?险|风险太(?:大|高)|不敢(?:用|上|走|试|弄|搞)?|打消[^，,。；;！？!?\n]{0,6}(?:念头|想法|主意|打算|计划)|死了?(?:这条)?心|趁早(?:放弃|算了|打住)|(?:这事儿?|此事|那事儿?)?(?:黄了|吹了|凉了|泡汤了?|告吹了?)|不批|没批|未批|不给批|不准批|不予批准|批不下来|通不过|过不了|驳回|否了|否决|卡住了?|想都别想|别想|甭想|休想|没门|门儿?都没(?:有)?|没戏|不作数|绝无可能|不可能|不(?:往外|向外|对外|上|走|用|调|连|发|传|出|给|送|让|扣|花|动|收|付|耗|消|离开))/;
+      const postNegRe =
+        /(?:不行|不好|不可|不可以|不妥|不太妥|不合适|不太合适|不靠谱|不适合|不现实|不允许|不准|不得|不能|不要|不需要|没必要|用不上|不考虑|不干|不划算|不值得?|划不来|犯不上|不必了?|大可不必|多此一举|不用了?|别了|别弄了?|别搞了?|别折腾了?|别费劲了?|别费心了?|省省(?:吧)?|歇着(?:吧)?|打住|叫停|喊停|到此为止|先不谈|不谈了?|先不提|不提了?|不聊这个|先放一放|放一放|先缓一缓|缓一缓|搁置|暂缓|再说吧|预算不够|预算不足|砍掉了?|走不通|行不通|不点头|不敢用|打消[^，,。；;！？!?\n]{0,6}(?:念头|想法|主意|打算|计划)|死了?(?:这条)?心|黄了|吹了|凉了|泡汤了?|告吹了?|不批|没批|未批|不给批|不予批准|批不下来|通不过|过不了|驳回|否了|否决|想都别想|别想|甭想|休想|没门|门儿?都没(?:有)?|没戏|不作数|绝无可能|不可能|不接受|不同意|不赞成|免了|免谈|免提|算了|就算了|省了|罢了|拉倒|作罢|别提了?)(?:的|吧|哈|呀|啊|了)?$/;
+      const postDismissRe =
+        /(?:免了|免谈|免提|算了|就算了|省了|省省(?:吧)?|歇着(?:吧)?|罢了|拉倒|作罢|不必了?|大可不必|多此一举|想都别想|别想|甭想|休想|没门|门儿?都没(?:有)?|没戏|不作数|别提了?|别了|打住|叫停|喊停|到此为止|先不谈|不谈了?|先不提|不提了?|不聊这个|先放一放|放一放|先缓一缓|缓一缓|搁置|暂缓|再说吧|打消[^，,。；;！？!?\n]{0,6}(?:念头|想法|主意|打算)|黄了|吹了|凉了|泡汤了?|告吹了?|不批|没批|未批|不予批准|批不下来|走不通|行不通|驳回|否决)(?:吧|哈|呀|啊|了)?$/;
+      const refusalCommentPredRe =
+        /(?:免了|免谈|免提|算了|就算了|省了|省省(?:吧)?|歇着(?:吧)?|歇歇(?:吧)?|罢了|拉倒|作罢|不必了?|大可不必|多此一举|不用了?|用不上|不考虑|不干|不行|不好|不可|不可以|不妥|不太妥|不合适|不太合适|不靠谱|不允许|不准|不得|不能|不要|不需要|没必要|用不着|犯不着|犯不上|不弄|不搞|不费(?:这个)?心|不划算|不值得?|划不来|舍不得|拒绝|别提了?|别了(?:吧|哈|呀|啊)?|(?<!特)(?<!分)(?<!区)(?<!识)(?<!判)(?<!级)(?<!类)(?<!个)(?<!性)(?<!差)别[\u4e00-\u9fff]{1,5}|甭[\u4e00-\u9fff]{1,5}|打住|叫停|喊停|到此为止|(?:先|暂且|暂时)?不(?:谈|提|聊|议|碰)(?:这个|这事|此事|它|了)?|(?:先|暂(?:时|且)?|目前|眼下)?(?:放一放|缓一缓|搁一搁|搁置|暂缓|延后|推后)|(?:以后|改天|下次|回头|晚点|过阵子|等(?:一等|会儿?|以后))?再说(?:吧|哈)?|(?:预算|经费|资金)[^，,。；;！？!?\n]{0,6}(?:不够|不足|没批|砍了|砍掉|已经砍|卡住|有限|紧张|没了|没有)|没(?:有)?(?:这个|这笔)?预算|(?:真)?没钱|钱不够|(?:老板|领导|财务|总部|上面)[^，,。；;！？!?\n]{0,6}(?:不点头|不同意|不答应|不松口|不让|不批|过不了|走不通|通不过|卡住)|走不通|行不通|搞不定|冒(?:不起)?这个险|不想冒(?:这个)?险|风险太(?:大|高)|不敢(?:用|上|走|试|弄|搞)?|打消[^，,。；;！？!?\n]{0,6}(?:念头|想法|主意|打算|计划)|死了?(?:这条)?心|趁早(?:放弃|算了|打住)|(?:这事儿?|此事|那事儿?)?(?:黄了|吹了|凉了|泡汤了?|告吹了?)|不批|没批|未批|不给批|不准批|不予批准|批不下来|通不过|过不了|驳回|否了|否决|卡住了?|想都别想|别想|甭想|休想|没门|门儿?都没(?:有)?|没戏|不作数|绝无可能|不可能|不接受|不同意|不赞成)/;
+      const ledgerSymptomOrQueryRe =
+        /(?:销售|净销|毛销|毛利|利润|营收|营业额|生意|业绩|动销|铺货|复购|流失|回款|收款|欠款|应收|应付|库存|临期|效期|死货|缺货|销量|单量|订单|开单|出货|退货|销退|返利|进价|成本|门店|超市|便利店|商行|单品|商品|品类|业务员|卖得|卖不|为什么|为啥|怎么提升|有什么建议|有何建议|如何提升)/;
+      const remoteConceptRe =
+        /(?:上云|(?:上|走|用|连)(?:什么|啥|哪门子)云|连云(?:端|上)?|走云端?|用云端?|调云端?|在云(?:端|上)(?:处理|算|跑|查|分析)?|云端(?:的)?(?:大模型|模型|处理|分析|参谋|服务|东西|接口|算力|平台|系统|这事|这块|的事|模式|通道)?|云(?:服务|平台|参谋|模型|接口|上|会诊|这块|这事|这头|那边|方面|模式|通道)|联网|上网|连网|走网络|上外网|连外网|外网|公网|互联网|因特网|外发|外传|外送|上传|第三方|(?:外部|外边|外面|外头|第三方|公网|外网|互联网|因特网|网上|网络|线上|在线|云端|云上|云|远端|远程|海外|境外|国外)(?:上|里|边|面|头)?(?:的)?(?:大模型|模型|AI|ai|人工智能|服务商|平台|服务|接口|API|api|系统|服务器|网络|算力|通道|参谋|助手|东西)|发往外(?:部|面|边|头)|调外(?:部|面|边|头)|(?:远端|远程)|离开(?:(?:咱们?|我们|我)?(?:自己|自家)?的?)?(?:这台|本台)?(?:电脑|机器|设备|终端|本机|本地|内(?:部)?网|局域网|公司)|(?:拿出|搬出|带出|传出|发出|流出|出)(?:这台|本台)?(?:机器|电脑|设备|终端|本机|本地|内(?:部)?网|公司)(?:门)?|(?:往外|向外|对外)(?:面|头|边)?(?:发|传|送|流|露|弄|搬|导)(?:去)?|(?:发|传|送|上传|提交|同步|交给|弄|搬|导|放)(?:到|给|往|向|至)?(?:云(?:端|上)?|外网|公网|网上|第三方|外部|外边|外面|外头)(?:去)?|(?:数据|账本|账目|台账|流水|明细|隐私|资料|信息)[^，,。；;！？!?\n]{0,14}?(?:(?:往外|向外)(?:面|头|边)?(?:发|传|送|弄|搬|导)|传出去|发出去|送出去|流出去|弄到外(?:面|头|边)|交给外|给外人|给别人|给外部|给第三方|上网|上传|离开公司|(?:拿出|带出|出)(?:这台|本台)?(?:机器|电脑|设备|本机|本地|公司)(?:门)?))/;
+      const zeroCreditRe =
+        /(?:零积分|0积分|0费用|零费用|免费(?:模式|版|通道)?|(?:这单|这次|本轮|本次|这条)(?:要|走|用)?免费|不要钱)/;
+      const paidConceptRe =
+        /(?:积分|参谋分|扣分|扣(?:什么|啥|哪门子)(?:积分|分)|扣费|付费|收费(?:服务|功能|模式|分析|通道)?|有偿(?:服务|模式|分析)?|(?:扣|花|耗|动|动用|消费|消耗)(?:掉)?(?:我(?:们)?|咱们?|账号|账户|账上|公司)?(?:里|上|中|内)?(?:的)?(?:参谋)?(?:积分|点数|分|额度|余额)|(?:我(?:们)?|咱们?|账号|账户|账上)(?:里|上|中|内)?的(?:参谋)?(?:积分|点数|分|额度|余额)|(?:花|掏|扣|动|动用|收|付|消费|消耗|用掉|支出)(?:我的|咱们?|账户|账上|公司|一[分毛块]|半[分毛个])?(?:钱|分文|余额|额度|费用|开销))/;
+      const moneyObjRe = /(?:钱|分文|余额|额度|费用|开销|积分|参谋分|点数|(?:我(?:们)?|咱们?|账户|账号)(?:里|上)?的?分)/;
+
+      let hitRemote = false;
+      let hitPaid = false;
+      const evalClauses = [];
+      s.split(/[。；;！!\n]+/).forEach((rawSentBlk) => {
+        const sBlk = String(rawSentBlk || "").trim();
+        if (!sBlk) return;
+        const sentClauses = sBlk
+          .split(/[，,？?]+/)
+          .map((x) => String(x || "").trim())
+          .filter(Boolean);
+        evalClauses.push(...sentClauses);
+        for (let i = 1; i < sentClauses.length; i += 1) {
+          const curRaw = sentClauses[i];
+          const curClean = curRaw
+            .replace(doubleNegRe, " ")
+            .replace(benignStyleNegRe, " ")
+            .trim();
+          if (!curClean) continue;
+          if (
+            ledgerSymptomOrQueryRe.test(curClean) ||
+            /(?:能不能|可不可以|是不是(?:可以|能)?|行不行|好不好|要不要)/.test(curClean) ||
+            /[吗么]$/.test(curRaw)
+          ) {
+            continue;
+          }
+          if (!refusalCommentPredRe.test(curClean)) continue;
+          for (let j = i - 1; j >= 0; j -= 1) {
+            const prevClean = sentClauses[j].replace(doubleNegRe, " ").trim();
+            if (!prevClean) continue;
+            const hasTopicConcept =
+              remoteConceptRe.test(prevClean) ||
+              paidConceptRe.test(prevClean) ||
+              moneyObjRe.test(prevClean);
+            if (!hasTopicConcept) {
+              continue;
+            }
+            evalClauses.push(`${prevClean} ${curRaw}`);
+          }
+        }
+      });
+      evalClauses.forEach((rawCl) => {
+        const cl = String(rawCl || "").replace(doubleNegRe, " ").trim();
+        if (!cl) return;
+        const localProbe = cl.replace(releasePhraseRe, " ");
+        if (localOnlyRe.test(localProbe)) {
+          hitRemote = true;
+        }
+        const clClean = cl
+          .replace(epistemicSymptomNegRe, " ")
+          .replace(benignStyleNegRe, " ")
+          .trim();
+        if (zeroCreditRe.test(clClean)) {
+          hitPaid = true;
+        }
+        const negProbe = clClean.replace(anotaModalRe, " ").trim();
+        const hasNeg = preNegRe.test(negProbe) || postNegRe.test(negProbe);
+        if (hasNeg) {
+          if (remoteConceptRe.test(clClean)) {
+            hitRemote = true;
+          }
+          if (
+            paidConceptRe.test(clClean) ||
+            (postDismissRe.test(negProbe) && moneyObjRe.test(clClean))
+          ) {
+            hitPaid = true;
+          }
+        }
+      });
+      return {
+        forbidRemote: !unlocks.unlockRemote && hitRemote,
+        forbidPaid: !unlocks.unlockPaid && hitPaid,
+      };
     }
 
     function isManualFollowupUtterance(rawTxt) {
@@ -396,14 +578,14 @@
       if (!s) return false;
       if (isExplicitTopicResetUtterance(s)) return false;
       if (
-        /^(?:那(?!么)|它|另外|还有|再看看|接着|继续|顺着|展开|详细|再说说|多说点|具体呢|然后呢|下一步|沿用|照着|接上文|就着|延续|同一家|还是这家)/.test(
+        /^(?:那(?!么)|它|另外|还有|再看看|接着|继续|顺着|展开|详细|再说说|多说点|多讲|照旧|具体呢|然后呢|下一步|沿用|照着|接上文|就着|延续|同一家|还是这家)/.test(
           s,
         )
       ) {
         return true;
       }
       if (
-        /(?:展开|详细|具体|深入)(?:说说|讲讲|聊聊|分析|看看)|(?:接着|继续|顺着|基于|按|沿用|照着|就着)(?:刚才|上面|上一轮|前一条|前面|上文)|刚才(?:说的|讲的|那条|那个|的话)|同一家(?:店|门店|客户)?|还是这家(?:店|门店|客户)?/.test(
+        /(?:展开|详细|具体|深入|再|多)(?:说说|说点|讲讲|讲两句|聊聊|分析|看看)|(?:接着|继续|顺着|基于|按|沿用|照着|照旧|就着)(?:刚才|上面|上一轮|前一条|前面|上文)?|(?:刚才|刚说的)(?:说的|讲的|那条|那个|那家|的话)|同一家(?:店|门店|超市|客户)?|还是(?:原来)?(?:这家|那家|那个)(?:店|门店|超市|客户)?/.test(
           s,
         )
       ) {
@@ -1630,11 +1812,11 @@
           nextStatus.wallet &&
           typeof nextStatus.wallet.balance_credits === "number"
         ) {
-          if (reqStartClock > latestSettledWalletClock) {
-            settledWalletBalance = nextStatus.wallet.balance_credits;
-            latestSettledWalletClock = ++walletClock;
-          } else if (settledWalletBalance !== null) {
-            nextStatus.wallet.balance_credits = settledWalletBalance;
+          if (reqStartClock > lastDebitDoneClock) {
+            authoritativeWalletBalance = nextStatus.wallet.balance_credits;
+            lastStatusDoneClock = ++walletClock;
+          } else if (authoritativeWalletBalance !== null) {
+            nextStatus.wallet.balance_credits = authoritativeWalletBalance;
           }
         }
         cloudStatus = nextStatus;
@@ -2170,12 +2352,6 @@
       }
       if (effOrigin && poll.response.query_scope && typeof poll.response.query_scope === "object") {
         effOrigin.queryScope = clonePlainObject(poll.response.query_scope);
-        if (effOrigin.isRecovered) {
-          effOrigin.origFilters = overlayScopeDatesOnFilters(
-            effOrigin.origFilters,
-            poll.response.query_scope,
-          );
-        }
       }
       if (effOrigin && effOrigin.cloudJobId && jobCardsByJobId.has(effOrigin.cloudJobId)) {
         const reg = jobCardsByJobId.get(effOrigin.cloudJobId);
@@ -2201,16 +2377,27 @@
         effOrigin,
       );
       scrollRowIntoView(targetRow);
+      const fee =
+        typeof poll.credits_charged === "number"
+          ? poll.credits_charged
+          : poll.response && typeof poll.response.cloud_credits_charged === "number"
+            ? poll.response.cloud_credits_charged
+            : null;
       if (typeof poll.balance_credits === "number") {
-        const submitClk = Number((effOrigin && effOrigin.walletSubmitClock) || 0);
-        if (settledWalletBalance === null || submitClk > latestSettledWalletClock) {
-          settledWalletBalance = poll.balance_credits;
-          latestSettledWalletClock = ++walletClock;
-        } else {
-          settledWalletBalance = Math.min(settledWalletBalance, poll.balance_credits);
+        if (typeof fee === "number" && fee > 0) {
+          const submitClk =
+            effOrigin && !effOrigin.isRecovered ? Number(effOrigin.walletSubmitClock || 0) : 0;
+          if (authoritativeWalletBalance === null || submitClk > lastDebitDoneClock) {
+            authoritativeWalletBalance = poll.balance_credits;
+          } else {
+            authoritativeWalletBalance = Math.min(authoritativeWalletBalance, poll.balance_credits);
+          }
+          lastDebitDoneClock = ++walletClock;
+        } else if (authoritativeWalletBalance === null) {
+          authoritativeWalletBalance = poll.balance_credits;
         }
-        if (cloudStatus && cloudStatus.wallet) {
-          cloudStatus.wallet.balance_credits = settledWalletBalance;
+        if (cloudStatus && cloudStatus.wallet && authoritativeWalletBalance !== null) {
+          cloudStatus.wallet.balance_credits = authoritativeWalletBalance;
           renderCloudBar();
         }
       }
@@ -2415,6 +2602,13 @@
         if (activeJobPolls.get(pollKey) === entry) {
           activeJobPolls.delete(pollKey);
         }
+        const effJid = cardOrigin && cardOrigin.cloudJobId ? String(cardOrigin.cloudJobId) : "";
+        if (effJid && jobCardsByJobId.has(effJid)) {
+          const reg = jobCardsByJobId.get(effJid);
+          if (reg && !reg.settled) {
+            reg.polling = false;
+          }
+        }
       }
     }
 
@@ -2453,127 +2647,183 @@
       const myEpoch = sessionEpoch;
       const expectedRole = getEffectiveRole();
       const expectedLens = getActiveLensRole();
-      const cursorParam =
-        typeof cursorOpt === "string" && cursorOpt.trim()
-          ? `?cursor=${encodeURIComponent(cursorOpt.trim())}`
-          : "";
-      try {
-        const res = await api.get(
-          withRoleLensQuery(`/api/workbench/advisor/cloud/jobs-recent${cursorParam}`),
-        );
-        if (
-          isLoggingOut ||
-          myEpoch !== sessionEpoch ||
-          getEffectiveRole() !== expectedRole ||
-          isRestrictedLensActive() ||
-          getActiveLensRole() !== expectedLens ||
-          !res ||
-          !Array.isArray(res.items)
-        ) {
-          return;
-        }
-        res.items.forEach((item) => {
-          if (!item || !item.cloud_job_id) return;
-          const jid = String(item.cloud_job_id);
-          if (recoveredJobIds.has(jid) || jobCardsByJobId.has(jid)) {
-            recoveredJobIds.add(jid);
-            return;
-          }
-          const itemRole =
-            (item.response && item.response.role) ||
-            (item.local_draft && item.local_draft.role) ||
-            "";
-          if (itemRole && String(itemRole) !== expectedLens) {
-            return;
-          }
-          recoveredJobIds.add(jid);
-          const curFilters =
-            ctx && typeof ctx.getFilters === "function" ? { ...(ctx.getFilters() || {}) } : {};
-          const recOpts = {
-            updateLatestManual: false,
-            isRecovered: true,
-            cloudJobId: jid,
-            turnTsOverride:
-              typeof item.created_at_ts === "number" && item.created_at_ts > 0
-                ? item.created_at_ts
-                : null,
-          };
-          if (item.context_missing) {
-            const infoData = {
-              intent: "overview",
-              intent_label: "历史任务状态",
-              engine_mode: "deterministic",
-              reply:
-                item.message ||
-                "检测到近期已受理任务，本机临时密钥已失效，未自动重购，费用状态请以账户明细为准。",
-              metrics: [],
-              bullets: [],
-              doc_refs: [],
-              actions: [],
-              suggestions: [],
-              disclosure: "刷新恢复核查 · 零自动重购",
-            };
-            const row = appendBotResponseBubble(infoData, null);
-            jobCardsByJobId.set(jid, { row, origin: null, polling: false, settled: true });
-            return;
-          }
-          if (item.status === "running" && item.recovery_token) {
-            const draftData =
-              item.local_draft && typeof item.local_draft === "object"
-                ? Object.assign({}, item.local_draft, { engine_mode: "cloud_expert_pending" })
-                : {
-                    intent: "overview",
-                    intent_label: "恢复云端任务",
-                    engine_mode: "cloud_expert_pending",
-                    cloud_actual_tier: item.mode || "standard",
-                    reply: "已恢复刷新前已受理的云端专家任务，正在取回结果…",
-                    metrics: [],
-                    bullets: [],
-                    doc_refs: [],
-                    actions: [],
-                    suggestions: [],
-                    disclosure: "刷新恢复 · 未重复扣费",
-                  };
-            const recFilters = overlayScopeDatesOnFilters(curFilters, draftData.query_scope);
-            const recOrigin = makeCardOriginFromResponse(
-              draftData,
-              recFilters,
-              null,
-              selectedChannel,
-              expectedLens,
-              recOpts,
-            );
-            const row = appendBotResponseBubble(draftData, recOrigin);
-            jobCardsByJobId.set(jid, { row, origin: recOrigin, polling: true, settled: false });
-            pollCloudAdvisorResult(item.recovery_token, row, 800, recOrigin);
-            return;
-          }
-          if ((item.status === "ready" || item.status === "failed") && item.response) {
-            const recFilters = overlayScopeDatesOnFilters(
-              curFilters,
-              (item.response && item.response.query_scope) ||
-                (item.local_draft && item.local_draft.query_scope),
-            );
-            const recOrigin = makeCardOriginFromResponse(
-              item.response,
-              recFilters,
-              null,
-              selectedChannel,
-              expectedLens,
-              recOpts,
-            );
-            const row = appendBotResponseBubble(item.response, recOrigin);
-            jobCardsByJobId.set(jid, { row, origin: recOrigin, polling: false, settled: true });
-          }
-        });
-        nextRecoveryCursor =
-          res.has_more && typeof res.next_cursor === "string" && res.next_cursor
-            ? res.next_cursor
-            : null;
-        renderRecoverMoreButton();
-      } catch (_e) {
-        /* 恢复探测失败不阻断本机正常查账 */
+      const cursorKey = typeof cursorOpt === "string" ? cursorOpt.trim() : "";
+      const inflightKey = `${myEpoch}:${expectedLens}:${cursorKey}`;
+      if (inflightRecoveryByCursor.has(inflightKey)) {
+        return inflightRecoveryByCursor.get(inflightKey);
       }
+      const cursorParam = cursorKey ? `?cursor=${encodeURIComponent(cursorKey)}` : "";
+      const runPromise = (async () => {
+        try {
+          const res = await api.get(
+            withRoleLensQuery(`/api/workbench/advisor/cloud/jobs-recent${cursorParam}`),
+          );
+          if (
+            isLoggingOut ||
+            myEpoch !== sessionEpoch ||
+            getEffectiveRole() !== expectedRole ||
+            isRestrictedLensActive() ||
+            getActiveLensRole() !== expectedLens ||
+            !res ||
+            !Array.isArray(res.items)
+          ) {
+            return;
+          }
+          res.items.forEach((item) => {
+            if (!item || !item.cloud_job_id) return;
+            const jid = String(item.cloud_job_id);
+            const itemRole =
+              (item.response && item.response.role) ||
+              (item.local_draft && item.local_draft.role) ||
+              "";
+            if (itemRole && String(itemRole) !== expectedLens) {
+              return;
+            }
+            if (jobCardsByJobId.has(jid)) {
+              const existing = jobCardsByJobId.get(jid);
+              recoveredJobIds.add(jid);
+              if (
+                existing &&
+                !existing.settled &&
+                existing.row &&
+                existing.row.parentNode === msgListEl
+              ) {
+                if ((item.status === "ready" || item.status === "failed") && item.response) {
+                  if (item.status === "ready") {
+                    applyCompletedJobPayloadToCard(
+                      existing.row,
+                      {
+                        status: "ready",
+                        response: item.response,
+                        credits_charged:
+                          typeof item.response.cloud_credits_charged === "number"
+                            ? item.response.cloud_credits_charged
+                            : null,
+                        balance_credits:
+                          typeof item.response.cloud_balance_credits === "number"
+                            ? item.response.cloud_balance_credits
+                            : null,
+                      },
+                      existing.origin,
+                    );
+                  } else {
+                    existing.settled = true;
+                    existing.polling = false;
+                    renderBotBubbleContents(
+                      existing.row._zkBubble,
+                      item.response,
+                      existing.origin,
+                      existing.row,
+                    );
+                  }
+                } else if (item.status === "running" && item.recovery_token && !existing.polling) {
+                  existing.polling = true;
+                  pollCloudAdvisorResult(item.recovery_token, existing.row, 800, existing.origin);
+                }
+              }
+              return;
+            }
+            if (recoveredJobIds.has(jid)) {
+              return;
+            }
+            recoveredJobIds.add(jid);
+            const curFilters =
+              ctx && typeof ctx.getFilters === "function" ? { ...(ctx.getFilters() || {}) } : {};
+            const baseCeiling =
+              (item.orig_filters && typeof item.orig_filters === "object" && item.orig_filters) ||
+              rememberedJobOrigFilters.get(jid) ||
+              curFilters;
+            const recFilters = sanitizeCeilingFilters(baseCeiling);
+            const validCreatedTs =
+              typeof item.created_at_ts === "number" &&
+              Number.isFinite(item.created_at_ts) &&
+              item.created_at_ts > 0
+                ? item.created_at_ts
+                : 0;
+            const recOpts = {
+              updateLatestManual: false,
+              isRecovered: true,
+              cloudJobId: jid,
+              turnTsOverride: validCreatedTs,
+            };
+            if (item.context_missing) {
+              const infoData = {
+                intent: "overview",
+                intent_label: "历史任务状态",
+                engine_mode: "deterministic",
+                reply:
+                  item.message ||
+                  "检测到近期已受理任务，本机临时密钥已失效，未自动重购，费用状态请以账户明细为准。",
+                metrics: [],
+                bullets: [],
+                doc_refs: [],
+                actions: [],
+                suggestions: [],
+                disclosure: "刷新恢复核查 · 零自动重购",
+              };
+              const row = appendBotResponseBubble(infoData, null);
+              jobCardsByJobId.set(jid, { row, origin: null, polling: false, settled: true });
+              return;
+            }
+            if (item.status === "running" && item.recovery_token) {
+              const draftData =
+                item.local_draft && typeof item.local_draft === "object"
+                  ? Object.assign({}, item.local_draft, { engine_mode: "cloud_expert_pending" })
+                  : {
+                      intent: "overview",
+                      intent_label: "恢复云端任务",
+                      engine_mode: "cloud_expert_pending",
+                      cloud_actual_tier: item.mode || "standard",
+                      reply: "已恢复刷新前已受理的云端专家任务，正在取回结果…",
+                      metrics: [],
+                      bullets: [],
+                      doc_refs: [],
+                      actions: [],
+                      suggestions: [],
+                      disclosure: "刷新恢复 · 未重复扣费",
+                    };
+              const recOrigin = makeCardOriginFromResponse(
+                draftData,
+                recFilters,
+                null,
+                selectedChannel,
+                expectedLens,
+                recOpts,
+              );
+              const row = appendBotResponseBubble(draftData, recOrigin);
+              jobCardsByJobId.set(jid, { row, origin: recOrigin, polling: true, settled: false });
+              pollCloudAdvisorResult(item.recovery_token, row, 800, recOrigin);
+              return;
+            }
+            if ((item.status === "ready" || item.status === "failed") && item.response) {
+              const recOrigin = makeCardOriginFromResponse(
+                item.response,
+                recFilters,
+                null,
+                selectedChannel,
+                expectedLens,
+                recOpts,
+              );
+              const row = appendBotResponseBubble(item.response, recOrigin);
+              jobCardsByJobId.set(jid, { row, origin: recOrigin, polling: false, settled: true });
+            }
+          });
+          nextRecoveryCursor =
+            res.has_more && typeof res.next_cursor === "string" && res.next_cursor
+              ? res.next_cursor
+              : null;
+          renderRecoverMoreButton();
+        } catch (_e) {
+          /* 恢复或加载更多失败时恢复按钮可点击态，允许网络恢复后原地重试 */
+          if (!isLoggingOut && myEpoch === sessionEpoch) {
+            renderRecoverMoreButton();
+          }
+        } finally {
+          inflightRecoveryByCursor.delete(inflightKey);
+        }
+      })();
+      inflightRecoveryByCursor.set(inflightKey, runPromise);
+      return runPromise;
     }
 
     function appendErrorBubble(msg) {
@@ -2595,8 +2845,15 @@
         res && res.query_scope && typeof res.query_scope === "object"
           ? clonePlainObject(res.query_scope)
           : null;
-      const turnTs =
-        opts && typeof opts.turnTsOverride === "number" && opts.turnTsOverride > 0
+      const isRecovered = Boolean(opts && opts.isRecovered);
+      const turnTs = isRecovered
+        ? opts &&
+          typeof opts.turnTsOverride === "number" &&
+          Number.isFinite(opts.turnTsOverride) &&
+          opts.turnTsOverride > 0
+          ? opts.turnTsOverride
+          : 0
+        : opts && typeof opts.turnTsOverride === "number" && opts.turnTsOverride > 0
           ? opts.turnTsOverride
           : Math.floor(Date.now() / 1000);
       const textDir = detectTextLocalOrFreeDirective(payload && payload.message);
@@ -2607,14 +2864,14 @@
           textDir.forbidRemote,
       );
       const forbidPaid = Boolean(
-        forbidRemote ||
-          (qsObj && qsObj.forbid_paid) ||
+        (qsObj && qsObj.forbid_paid) ||
           (res && res.forbid_paid) ||
           (payload && payload.forbid_paid) ||
           textDir.forbidPaid,
       );
       const forbidPolish = Boolean(
-        forbidPaid ||
+        forbidRemote ||
+          forbidPaid ||
           (qsObj && qsObj.forbid_polish) ||
           (res && res.forbid_polish) ||
           (payload && payload.forbid_polish),
@@ -2628,10 +2885,10 @@
         (opts && opts.cloudJobId && String(opts.cloudJobId)) ||
         (res && res.cloud_job_id && String(res.cloud_job_id)) ||
         "";
-      const isRecovered = Boolean(opts && opts.isRecovered);
-      const cleanOrigFilters = isRecovered
-        ? overlayScopeDatesOnFilters(ceilingFilters, qsObj)
-        : sanitizeCeilingFilters(ceilingFilters);
+      const cleanOrigFilters = sanitizeCeilingFilters(ceilingFilters);
+      if (!isRecovered && cloudJobId && Object.keys(cleanOrigFilters).length > 0) {
+        rememberedJobOrigFilters.set(cloudJobId, clonePlainObject(cleanOrigFilters));
+      }
       const origin = {
         cardId: `zk-card-${++nextCardSeq}`,
         cloudJobId,
@@ -2897,17 +3154,26 @@
         }
       }
 
-      const explicitUnlock = isExplicitRestrictionUnlockUtterance(text);
+      const unlocks = parseExplicitRestrictionUnlocks(text);
       const latestChk = validateCardOrigin(latestCardOrigin, true);
-      const latestHasActiveLock = Boolean(
+      const latestRemainsRemoteLocked = Boolean(
         latestChk.ok &&
           latestCardOrigin &&
-          (latestCardOrigin.forbidRemote || latestCardOrigin.forbidPaid) &&
-          !explicitUnlock,
+          latestCardOrigin.forbidRemote &&
+          !unlocks.unlockRemote,
+      );
+      const latestRemainsPaidLocked = Boolean(
+        latestChk.ok &&
+          latestCardOrigin &&
+          latestCardOrigin.forbidPaid &&
+          !unlocks.unlockPaid,
+      );
+      const latestHasActiveLock = Boolean(
+        !unlocks.topicReset && (latestRemainsRemoteLocked || latestRemainsPaidLocked),
       );
       const isExplicitNewTopic =
         !isExplicitCardClick &&
-        (isExplicitTopicResetUtterance(text) ||
+        (unlocks.topicReset ||
           (!latestHasActiveLock &&
             channelSwitchedSinceLatestCard &&
             !isManualFollowupUtterance(text)));
@@ -2947,19 +3213,27 @@
         );
         const originForbidsRemote = Boolean(
           curTextDir.forbidRemote ||
-            (!explicitUnlock &&
+            (!unlocks.unlockRemote &&
               (cardClickLocal || (inheritedOrigin && inheritedOrigin.forbidRemote))),
         );
         const originForbidsPaid = Boolean(
-          originForbidsRemote ||
-            curTextDir.forbidPaid ||
-            (!explicitUnlock && inheritedOrigin && inheritedOrigin.forbidPaid),
+          curTextDir.forbidPaid ||
+            (!unlocks.unlockPaid && inheritedOrigin && inheritedOrigin.forbidPaid),
         );
         const originForbidsPolish = Boolean(
-          originForbidsPaid ||
-            (!explicitUnlock && inheritedOrigin && inheritedOrigin.forbidPolish),
+          originForbidsRemote ||
+            originForbidsPaid ||
+            (!(unlocks.unlockRemote && unlocks.unlockPaid) &&
+              inheritedOrigin &&
+              inheritedOrigin.forbidPolish),
         );
-        const effChannel = originForbidsRemote ? "local" : (selectedChannel || "auto");
+        const rawSelChannel = selectedChannel || "auto";
+        const effChannel = originForbidsRemote
+          ? "local"
+          : originForbidsPaid &&
+              (rawSelChannel === "cloud_expert" || rawSelChannel === "cloud_standard")
+            ? "auto"
+            : rawSelChannel;
         const payload = {
           message: text,
           allow_llm_polish:
@@ -2980,9 +3254,13 @@
           payload.prev_turn_ts = inheritedOrigin.turnTs;
           if (inheritedOrigin.queryScope) {
             payload.prev_scope = clonePlainObject(inheritedOrigin.queryScope);
-            if (explicitUnlock) {
+            if (unlocks.unlockRemote) {
               payload.prev_scope.forbid_remote = false;
+            }
+            if (unlocks.unlockPaid) {
               payload.prev_scope.forbid_paid = false;
+            }
+            if (!originForbidsRemote && !originForbidsPaid && unlocks.unlockRemote && unlocks.unlockPaid) {
               payload.prev_scope.forbid_polish = false;
             }
           }
@@ -3294,6 +3572,7 @@
       closeCloudModal();
       cloudStatusReqSeq += 1;
       cloudStatus = null;
+      rememberedJobOrigFilters.clear();
       renderWelcomeMessage();
       renderCloudBar();
       close();
@@ -3302,12 +3581,17 @@
     function init(options) {
       isLoggingOut = false;
       clearAllLensTranscripts();
+      closeCloudModal();
+      cloudStatusReqSeq += 1;
+      cloudStatus = null;
+      rememberedJobOrigFilters.clear();
       ctx = options || {};
       activeRole = getEffectiveRole();
       selectedRoleLens = "";
       ensureMounted();
       updateHeaderBadges();
       renderWelcomeMessage();
+      renderCloudBar();
       syncThemeBrandAssets();
     }
 
@@ -3334,6 +3618,7 @@
         closeCloudModal();
         cloudStatusReqSeq += 1;
         cloudStatus = null;
+        rememberedJobOrigFilters.clear();
         sessionEpoch += 1;
         latestCardOrigin = null;
         lastTurnIntent = "";

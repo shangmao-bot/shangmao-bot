@@ -277,13 +277,15 @@ _VAGUE_CN_APPROX_RE = re.compile(
 _CENTS_RAW_RE = re.compile(r"(?<!\d)(-?\d[\d,]*(?:\.\d+)?)\s*cents\b", re.IGNORECASE)
 _EXPLICIT_REP_PREFIX_RE = re.compile(
     r"(?:业务员|销售员|销售代表|销售主管)\s*[:：]?\s*[「【]?"
-    r"(?!(?:按|根据|依据|以|用|看|查|问|排|谁|哪|在|里|中|的|都|各|总|全|本|上|这|有|净销|毛销|毛利|订单|开单|铺货|回款))"
+    r"(?!(?:按|根据|依据|以|用|看|查|问|排|谁|哪|在|里|中|的|都|各|总|全|本|上|这|有|净销|毛销|毛利|订单|开单|铺货|回款|坪效|人效|签收|履约|周转|满意|服务|客户|库存))"
     r"([\u4e00-\u9fff]{2,4}?)"
-    r"[」】]?(?=$|[？?，,。！!\s]|的?(?:业绩|销量|销售额|开单|排名|表现|怎么样|如何))"
+    r"[」】]?(?=$|[？?，,。！!\s]|的(?:业绩|销量|销售额|开单|排名|排行|名次|表现|怎么样|如何)|(?:业绩|销量|销售额|开单|表现|怎么样|如何))"
 )
 _EXPLICIT_REP_STOP_RE = re.compile(
     r"(?:^的|按|根据|依据|哪个|哪些|哪位|谁|最差|最好|垫底|倒数|业绩|销量|销售额|净销|毛销|"
-    r"毛利|订单|开单|铺货|回款|收款|应收|客单|退货|动销|拜访|排名|排行|名次|第一|第二|第三|第四|第五|最后|末位|表现|"
+    r"毛利|利润|订单|开单|铺货|回款|收款|应收|欠款|逾期|客单|退货|销退|动销|拜访|坪效|签收|履约|周转|"
+    r"满意|满意度|服务|成本|费用|返利|提成|考勤|损耗|投诉|客诉|流失|活跃|陈列|库存|门店|"
+    r"排名|排行|名次|第一|第二|第三|第四|第五|最后|末位|表现|"
     r"怎么|如何|多少|人效|团队|全部|所有|情况|问题|名单|数据|对比|比较|平均|人均|各位|"
     r"每位|每个|大家|整体|全体|昨天|昨日|今天|今日|明天|明日|前天|当天|当日|今早|今晚|"
     r"近期|近日|本日|这周|最近|本月|上月|目前|现在|这段|前阵|日常)"
@@ -302,7 +304,9 @@ _GENERIC_STORE_PREFIX_RE = re.compile(
 _STORE_SUFFIX_RE = re.compile(
     r"(生鲜超市|生鲜店|零食店|折扣店|烟酒店|杂货店|食杂店|副食店|水果店|母婴店|"
     r"专卖店|专营店|集合店|旗舰店|连锁店|校园店|社区店|体验店|形象店|直营店|加盟店|"
+    r"烘焙店|饮品店|奶茶店|餐饮店|快闪店|快闪柜|专柜|总店|分店|分号|"
     r"购物中心|供销社|门市部|经营部|批发部|服务部|"
+    r"商贸行|贸易行|批发行|食杂铺|杂货铺|售货亭|报刊亭|便利亭|小栈|客栈|茶社|茶楼|酒馆|餐厅|餐馆|食堂|"
     r"超市|便利店|商行|士多|驿站|小铺|商超|门市|副食|小卖部|百货|烟酒|食杂|商场|卖场|大药房)$"
 )
 _STORE_MORPHOLOGY_RE = re.compile(
@@ -1017,9 +1021,21 @@ def classify_advisor_intent_with_score(
             score = max(score, 14)
         elif (
             intent_key == "efficiency"
-            and re.search(r"(?:业务员|销售员|销售代表|开单人|人效|员工)", text_low)
+            and (
+                re.search(r"(?:业务员|销售员|销售代表|开单人|人效|员工)", text_low)
+                or (
+                    re.search(
+                        r"谁(?:排(?:行|名|第|在|倒数)|是(?:第|倒数|销冠|冠军|榜首|垫底)|卖得最|垫底)",
+                        text_low,
+                    )
+                    and not re.search(
+                        r"(?:哪[个家款些]|什么)(?:门店|店|超市|客户|商品|产品|单品|品项|品类)",
+                        text_low,
+                    )
+                )
+            )
             and re.search(
-                r"(?:排(?:行|名|第|在)|名次|谁是第|第[一二两三四五六七八九十\d]+(?:名|位)?|"
+                r"(?:排(?:行|名|第|在|倒数)|名次|谁是第|第[一二两三四五六七八九十\d]+(?:名|位)?|"
                 r"倒数第|销冠|榜首|冠军|亚军|季军|垫底|谁卖得最)",
                 text_low,
             )
@@ -2113,7 +2129,7 @@ def _prepare_outbound_polish_payload(
 
 
 _ORD_STRIP_RE = re.compile(
-    r"(?:(?<=^)|(?<=[\s。；？！\n：:，,]))"
+    r"(?:(?<=^)|(?<=[\s。；;？?！!\n：:，,]))"
     r"(?:[(（]\s*[1-9]\d?\s*[)）]|[1-9]\d?\s*[、）)](?!\d)|[1-9]\d?[.．](?=\s|$))"
     r"|第\s*[1-9]\d?"
 )
@@ -2196,18 +2212,316 @@ def _check_alert_count_swap(cand_clauses: list[str], safe_tool_rows: list[dict[s
     return True
 
 
+_FX_CURR_NAME_PAT = (
+    r"(?:数字人民币|央行数字货币|数字货币|虚拟货币|加密货币|比特币|以太坊|泰达币|狗狗币|"
+    r"美元|美金(?:元|现钞)?|美圆|米元|美刀|港元|港币(?:现钞)?|港纸|澳门币|澳门元|澳纸|葡币|葡纸|"
+    r"欧元|欧罗|欧币|日元|日圆|日円|日币|日本币|日纸|円|英镑|英磅|英币|韩元|韩币|新台币|台币|台纸|"
+    r"卢布|卢比|泰铢|泰币|越南盾|越币|荷兰盾|印尼盾|盾|令吉|林吉特|马来西亚币|马来币|马币|"
+    r"菲币|菲律宾比索|阿根廷比索|墨西哥比索|智利比索|哥伦比亚比索|比索|披索|"
+    r"印尼币|瑞郎|瑞士法郎|瑞士币|法郎|马克(?![杯笔思])|克朗|科朗|兹罗提|里拉|谢克尔|新谢克尔|迪拉姆|雷亚尔|里亚尔|"
+    r"先令|第纳尔|兰特|瑞尔|奈拉|福林|坚戈|格查尔|索尔|玻利瓦尔|图格里克|曼纳特|马纳特|苏姆|索姆|"
+    r"塔卡|基普|阿富汗尼|夸查|塞地|普拉|瓦图|阿里亚里|乌吉亚|帕安加|伦皮拉|科多巴|巴波亚|瓜拉尼|列伊|列弗|拉里|德拉姆|"
+    r"澳元|澳币|加元|加币|新元|新币|新加坡元|新加坡币|新西兰元|新西兰币|缅元|缅甸元|"
+    r"美分|欧分|便士|外币|外汇|"
+    r"[\u4e00-\u9fff]{1,6}(?<!人民)(?<!本)(?<!法)(?<!货)币|"
+    r"[\u4e00-\u9fff]{1,6}(?:镑|铢|卢比|卢布|比索|披索|令吉|林吉特|法郎|克朗|科朗|里拉|迪拉姆|谢克尔|"
+    r"雷亚尔|里亚尔|先令|第纳尔|兹罗提|兰特|瑞尔|奈拉|福林|坚戈|格查尔|索尔|玻利瓦尔|图格里克|曼纳特|马纳特|苏姆|索姆|塔卡|基普))"
+)
+_NON_CNY_CODE_MASK_RE = re.compile(
+    r"(?:\{\{[A-Z0-9_]+\}\}|(?<![A-Za-z0-9])(?:SKU|CUST|DOC|SO|RET|PO|PAY|STORE|SC|WO|LF)-[A-Za-z0-9_-]+)"
+)
+_NON_CNY_CN_NUMERAL_RE = re.compile(
+    r"(?<!万)(?<!千)(?<!仟)[零〇一二两三四五六七八九十壹贰叁肆伍陆柒捌玖拾]+"
+    r"[十百千万亿拾佰仟][零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟]*"
+)
+_NON_CNY_POST_NUM_LATIN_RE = re.compile(
+    r"\d+(?:,\d{3})*(?:\.\d+)?\s*(?:[（(]\s*)?([A-Za-z]{2,12})(?![A-Za-z0-9_-])"
+)
+_NON_CNY_PRE_NUM_LATIN_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])([A-Za-z]{2,6})\s+[-+]?\d+(?:,\d{3})*(?:\.\d+)?"
+)
+_NON_CNY_POST_NUM_YUAN_VAR_RE = re.compile(
+    r"\d+(?:,\d{3})*(?:\.\d+)?\s*(?:[（(]\s*)?([\u4e00-\u9fff]{0,8}(?:元|圆|円))"
+)
+_NON_CNY_POST_NUM_SHIELD_RE = re.compile(
+    r"\d+(?:,\d{3})*(?:\.\d+)?\s*(?:[（(]\s*)?([\u4e00-\u9fff]{0,6}盾|美?刀(?![具片把])|[\u4e00-\u9fff]{1,4}纸)"
+)
+_NON_CNY_POST_NUM_CJK_TOKEN_RE = re.compile(
+    r"\d+(?:,\d{3})*(?:\.\d+)?[ \t]*([\u4e00-\u9fff]{1,10})"
+)
+_NON_CNY_POST_NUM_PAREN_UNIT_RE = re.compile(
+    r"\d+(?:,\d{3})*(?:\.\d+)?\s*[（(]\s*([\u4e00-\u9fff]{1,8})\s*[)）]"
+)
+_APPROVED_PAREN_TAG_SET: frozenset[str] = frozenset(
+    {
+        "待核",
+        "已核",
+        "本机",
+        "含税",
+        "不含税",
+        "未税",
+        "税前",
+        "税后",
+        "净额",
+        "毛额",
+        "合计",
+        "小计",
+        "总计",
+        "预估",
+        "暂估",
+        "持平",
+        "新增",
+    }
+)
+_APPROVED_POST_NUM_CJK_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"人民币元?|本币|亿元|万元|千元|百元|十元|元整|元|块(?:钱)?|角|毛(?!里)|分(?:钱|钟)?|亿|万|千|百|"
+    r"个?(?:百分点|千分点|万分点|基点|点|自然周|自然日|自然月|工作日|季度|账期|周期|批次|小时|钟头|星期|礼拜|"
+    r"月|商品|产品|畅销品|滞销品|动销品|爆品|新品|品类|品种|品项|单品|品牌|厂家|供应商|"
+    r"门店|重点店|大店|老店|新店|网点|客户|大客户|老客户|重点客户|终端|仓库|仓位|渠道|"
+    r"业务员|人员|员工|代表|席位|等级|档位|层级|维度|阶段|步骤|动作|问题|风险|信号|指标|口径)|"
+    r"千分之|万分之|百分之|"
+    r"年|月|日(?!(?:元|圆|円|币|纸|本))|号|天|周|季|时|秒|倍|成|折|"
+    r"单|笔|家|店|户|座|间|条|项|批|次|回|轮|趟|遍|件|箱|瓶|包|袋|盒|提|罐|桶|听|支|根|张|份|套|组|托|板|车|辆|柜|台(?!(?:币|湾币|纸|新))|"
+    r"吨|千克|公斤|克(?!(?:朗|罗))|毫克|斤|两|升|毫升|千米|公里|厘米|毫米|平方米|平米|平方|米(?!(?:元|刀|金))|千瓦(?:时)?|瓦|度|"
+    r"人次|人|名|位|个|只|款|种|类|品|码|页|行|列|字|句|段|篇|章|节|"
+    r"增长|上涨|上升|下降|下跌|下滑|回落|持平|减少|增加|多卖|少卖|提升|改善|恶化|波动|变化|变动|"
+    r"环比|同比|较|比(?!(?:索|特|尔|利时))|占|达|达到|超|超过|不足|不到|低于|高于|多于|少于|优于|差于|约(?!旦)|"
+    r"处于|属于|位于|存在|出现|发生|以上|以下|以内|之内|左右|上下|出头|开外|待核|需|仍|尚|未|已|不|没|均|都|也(?!门)|"
+    r"但|而|且|并|或|和|与|及|的|地|得|为|是|有|无|在|于|至|到|起|止|后|前|内|外|中(?!非法郎)|里(?!(?:拉|亚尔))|上|下|间|余|多(?!米尼)|来"
+    r")"
+)
+_BARE_SCALE_OR_GENERIC_UNIT_SET: frozenset[str] = frozenset(
+    {"万", "亿", "千", "百", "千万", "百万", "十万", "个", "元"}
+)
+_APPROVED_POST_SCALE_TAIL_RE = re.compile(
+    r"^(?:元|人民币|本币|以上|以下|以内|之内|左右|上下|出头|开外|余|多(?!米尼)|来|"
+    r"超市|便利店|商行|订单|客户|门店|重点店|大店|老店|新店|网点|"
+    r"商品|产品|畅销品|滞销品|动销品|爆品|新品|单品|品类|品项|品牌|厂家|供应商|冰柜|设备|仓库|电|车|箱|"
+    r"增长|下降|下跌|下滑|上涨|达|占|为|是|有|的|但|而|且|并|或|和|与|及)"
+)
+_NON_CNY_FX_CONV_RE = re.compile(
+    r"(?:按(?:当前|实时|最新)?汇率|汇率(?:折算|换算|折合|兑换)|"
+    r"(?:折算|换算|折合|兑换|折成|换成|转成|兑成|转为|换为|折为|兑为|折|合|换|兑|转)\s*(?:成|为)?)\s*"
+    r"([A-Za-z]{2,10}|[\u4e00-\u9fff]{0,8}(?:币|元|圆|円|金|刀|纸|镑|磅|铢|盾|卢比|卢布|比索|披索|令吉|林吉特|"
+    r"法郎|瑞郎|克朗|科朗|里拉|迪拉姆|谢克尔|雷亚尔|里亚尔|马克|先令|第纳尔|兹罗提|兰特|瑞尔|奈拉|福林|坚戈|格查尔|索尔|玻利瓦尔|图格里克|曼纳特|马纳特|苏姆|索姆|塔卡|基普))"
+)
+_ALLOWED_LATIN_AFTER_NUM: frozenset[str] = frozenset(
+    {
+        "cny",
+        "rmb",
+        "bp",
+        "bps",
+        "pp",
+        "pct",
+        "sku",
+        "skus",
+        "spu",
+        "spus",
+        "roi",
+        "gmv",
+        "kpi",
+        "sla",
+        "arpu",
+        "aov",
+        "yoy",
+        "mom",
+        "qoq",
+        "cagr",
+        "mg",
+        "ug",
+        "g",
+        "kg",
+        "t",
+        "lb",
+        "oz",
+        "ml",
+        "cl",
+        "dl",
+        "l",
+        "mm",
+        "cm",
+        "m",
+        "km",
+        "ms",
+        "s",
+        "sec",
+        "secs",
+        "min",
+        "mins",
+        "h",
+        "hr",
+        "hrs",
+    }
+)
+_ALLOWED_LATIN_BEFORE_NUM: frozenset[str] = frozenset(
+    {
+        "cny",
+        "rmb",
+        "sku",
+        "skus",
+        "spu",
+        "roi",
+        "gmv",
+        "kpi",
+        "sla",
+        "arpu",
+        "aov",
+        "yoy",
+        "mom",
+        "qoq",
+        "cagr",
+        "top",
+        "no",
+        "sc",
+        "wo",
+        "lf",
+        "id",
+        "v",
+        "ver",
+    }
+)
+_ALLOWED_YUAN_SUFFIX_SET: frozenset[str] = frozenset(
+    {"元", "万元", "亿元", "千元", "百元", "十元", "元整", "人民币元"}
+)
+_ALLOWED_CONV_TARGET_SET: frozenset[str] = frozenset(
+    {"元", "万元", "亿元", "千元", "百元", "十元", "人民币", "人民币元", "本币"}
+)
+
+
+def _expand_cn_numerals_for_currency_probe(text_in: str) -> str:
+    def _repl(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        if tok in {"千万", "十万火急", "百货", "百年", "千方百计"}:
+            return tok
+        return " 999 "
+
+    return _NON_CNY_CN_NUMERAL_RE.sub(_repl, text_in)
+
+
+def has_non_cny_currency_or_unit(text_in: str, allowed_corpus: str = "") -> bool:
+    """封闭世界人民币单位白名单校验：除合法人民币/比例/计数单位及基文固有词外，一切外币/数字货币/非标币种单位一律拒收。"""
+    s = unicodedata.normalize("NFKC", _strip_invisible_cf(str(text_in or ""))).strip()
+    if not s:
+        return False
+    corpus = unicodedata.normalize("NFKC", _strip_invisible_cf(str(allowed_corpus or "")))
+    if re.search(
+        r"(?:数字人民币|(?:央行)?数字货币|虚拟货币|虚拟币|加密货币|加密币|稳定币|外币|外汇)",
+        s,
+    ):
+        return True
+    s_expanded = _expand_cn_numerals_for_currency_probe(s)
+    if _FOREIGN_CURRENCY_RE.search(s) or _FOREIGN_CURRENCY_RE.search(s_expanded):
+        return True
+    s_no_cny = re.sub(r"人民币元?|本币|法币|货币资金|货币", " ", s_expanded)
+    for m_bi in re.finditer(r"[\u4e00-\u9fffA-Za-z]{1,8}币", s_no_cny):
+        w_bi = m_bi.group(0)
+        if w_bi not in corpus:
+            return True
+    s_masked = _NON_CNY_CODE_MASK_RE.sub(" ", _mask_dates_and_ordinals_keep_len(s_no_cny))
+    for m_lat in _NON_CNY_POST_NUM_LATIN_RE.finditer(s_masked):
+        tok_l = m_lat.group(1)
+        if tok_l.lower() not in _ALLOWED_LATIN_AFTER_NUM and tok_l not in corpus:
+            return True
+    for m_pre in _NON_CNY_PRE_NUM_LATIN_RE.finditer(s_masked):
+        tok_p = m_pre.group(1)
+        if tok_p.lower() not in _ALLOWED_LATIN_BEFORE_NUM and tok_p not in corpus:
+            return True
+    for m_yv in _NON_CNY_POST_NUM_YUAN_VAR_RE.finditer(s_masked):
+        tok_y = m_yv.group(1)
+        if (
+            tok_y not in _ALLOWED_YUAN_SUFFIX_SET
+            and not tok_y.endswith(("单元", "多元", "公元", "纪元", "状元", "开元"))
+            and tok_y not in corpus
+        ):
+            return True
+    for m_sh in _NON_CNY_POST_NUM_SHIELD_RE.finditer(s_masked):
+        tok_s = m_sh.group(1)
+        if not tok_s.endswith(("矛盾", "后盾", "护盾")) and tok_s not in corpus:
+            return True
+    for m_cjk in _NON_CNY_POST_NUM_CJK_TOKEN_RE.finditer(s_masked):
+        tok_c = m_cjk.group(1)
+        m_pref = _APPROVED_POST_NUM_CJK_PREFIX_RE.search(tok_c)
+        if m_pref is None and tok_c not in corpus:
+            return True
+        if m_pref is not None and tok_c not in corpus:
+            rem_c = tok_c
+            while rem_c:
+                mp_step = _APPROVED_POST_NUM_CJK_PREFIX_RE.search(rem_c)
+                if mp_step is None or mp_step.group(0) not in _BARE_SCALE_OR_GENERIC_UNIT_SET:
+                    break
+                rem_c = rem_c[mp_step.end() :]
+                if rem_c and (
+                    _APPROVED_POST_SCALE_TAIL_RE.search(rem_c) is None
+                    and _APPROVED_POST_NUM_CJK_PREFIX_RE.search(rem_c) is None
+                ):
+                    return True
+                if (
+                    rem_c
+                    and _APPROVED_POST_NUM_CJK_PREFIX_RE.search(rem_c) is not None
+                    and _APPROVED_POST_NUM_CJK_PREFIX_RE.search(rem_c).group(0)  # type: ignore[union-attr]
+                    not in _BARE_SCALE_OR_GENERIC_UNIT_SET
+                    and _APPROVED_POST_SCALE_TAIL_RE.search(rem_c) is None
+                ):
+                    break
+    for m_pu in _NON_CNY_POST_NUM_PAREN_UNIT_RE.finditer(s_masked):
+        tok_pu = m_pu.group(1)
+        if (
+            tok_pu not in _APPROVED_PAREN_TAG_SET
+            and _APPROVED_POST_NUM_CJK_PREFIX_RE.search(tok_pu) is None
+            and tok_pu not in corpus
+        ):
+            return True
+    for m_cv in _NON_CNY_FX_CONV_RE.finditer(s_expanded):
+        tgt = m_cv.group(1)
+        if tgt not in _ALLOWED_CONV_TARGET_SET and tgt.lower() not in {"cny", "rmb"}:
+            return True
+    return False
+
+
 _CLAIM_TOKEN_SCAN_RE = re.compile(
-    r"(?P<sign>[+-])?\s*(?P<curr>¥|￥|\$|€|£)?\s*(?P<num>\d+(?:,\d{3})*(?:\.\d+)?)"
-    r"\s*(?P<unit>个自然周|个百分点|百分点|亿元|万元|小时|个点|基点|bp|BP|"
-    r"美元|美金|港元|港币|欧元|日元|日圆|英镑|韩元|USD|HKD|EUR|JPY|GBP|"
-    r"亿|万|%|元|块|单|笔|家|店|条|项|批|件|箱|瓶|人|周|天|日)?"
+    r"(?P<sign>[+-])?\s*(?P<curr>¥|￥|\$|€|£|₹|₩|₽|฿|₫|₱|₪|₴|₦|₲|₵|₡|₸|₺|₼|₾|₿)?\s*"
+    r"(?P<num>\d+(?:,\d{3})*(?:\.\d+)?)"
+    r"\s*(?P<unit>个自然周|个百分点|百分点|个千分点|千分点|千分之|千分比|个万分点|万分点|万分之|个基点|亿元|万元|小时|个点|基点|"
+    r"个\s*bps|个\s*BP|bps|BPS|bp|BP|‰|‱|"
+    + _FX_CURR_NAME_PAT[3:-1]
+    + r"|刀|"
+    r"USD|HKD|MOP|EUR|JPY|GBP|KRW|INR|THB|SGD|AUD|CAD|TWD|MYR|VND|IDR|PHP|RUB|CHF|PLN|SEK|NOK|DKK|NZD|AED|ARS|TRY|BTC|ETH|USDT|"
+    r"亿|万|%|元|块|单|笔|家|店|条|项|批|件|箱|瓶|人|周|天|日)?",
+    re.IGNORECASE,
 )
 _FOREIGN_CURRENCY_RE = re.compile(
-    r"(?:(?:\$|€|£)\s*[-+]?\d"
-    r"|(?<![A-Za-z])(?:USD|HKD|EUR|JPY|GBP|KRW|AUD|CAD|SGD|TWD|US\$|HK\$)\s*[-+]?\d"
-    r"|\d+(?:,\d{3})*(?:\.\d+)?\s*"
-    r"(?:美元|美金|港元|港币|欧元|日元|日圆|英镑|韩元|新台币|卢布|"
-    r"(?:USD|HKD|EUR|JPY|GBP|KRW|AUD|CAD|SGD|TWD)(?![A-Za-z])))"
+    r"(?:(?:\$|€|£|₹|₩|₽|฿|₫|₱|₪|₴|₦|₲|₵|₡|₸|₺|₼|₾|₿|R\$|US\$|HK\$|NT\$|S\$|A\$|C\$|NZ\$)\s*[-+]?\d"
+    r"|(?<![A-Za-z])(?:Rs\.?|RM|Rp|kr|zł|USD|HKD|MOP|EUR|JPY|GBP|KRW|AUD|CAD|SGD|TWD|INR|THB|MYR|VND|PHP|IDR|RUB|CHF|NZD|ZAR|BRL|MXN|AED|SAR|TRY|ARS|PLN|SEK|NOK|DKK|BTC|ETH|USDT)\s*[-+]?\d"
+    r"|(?:"
+    + _FX_CURR_NAME_PAT
+    + r"\s*[-+]?\d)"
+    r"|\d+(?:,\d{3})*(?:\.\d+)?\s*(?:[（(]\s*)?(?:(?:千|百|十)?(?:万|亿)\s*)?(?:"
+    + _FX_CURR_NAME_PAT[3:-1]
+    + r"|刀|円|盾|"
+    r"(?:USD|HKD|MOP|EUR|JPY|GBP|KRW|AUD|CAD|SGD|TWD|INR|THB|MYR|VND|PHP|IDR|RUB|CHF|NZD|ZAR|BRL|MXN|AED|SAR|TRY|ARS|PLN|SEK|NOK|DKK|BTC|ETH|USDT)(?![A-Za-z]))"
+    r"|(?:(?:人民币|本币)以外的(?:币种[：:\s]*)?"
+    + _FX_CURR_NAME_PAT
+    + r")"
+    r"|(?:"
+    + _FX_CURR_NAME_PAT
+    + r"\s*(?:计价|结算|报价|标价|折算|换算|现钞|等值|口径))"
+    r"|(?:(?:以|按|用|采|采用|标价为)\s*(?:(?:千|百|十)?(?:万|亿)\s*)?"
+    + _FX_CURR_NAME_PAT
+    + r"\s*(?:为口径|口径|计价?|结算|折算|换算|报价|标价|表示|核算|统计)?)"
+    r"|(?:按(?:当前|实时|最新)?汇率|汇率(?:折算|换算|折合|兑换)|"
+    r"(?:折算|换算|折合|兑换|折成|换成|转成|兑成|转为|换为|折为|兑为|折|合|换|兑|转)\s*(?:成|为)?\s*"
+    + _FX_CURR_NAME_PAT
+    + r"))",
+    re.IGNORECASE,
+)
+_OFFTOPIC_LITERARY_HALLUCINATION_RE = re.compile(
+    r"(?:情景剧|短剧|网剧|微电影|话剧|音乐剧|快板|相声|小品|评书|说唱|顺口溜|绕口令|三句半|脱口秀|"
+    r"[\u4e00-\u9fff]{1,8}(?:文案|话术|口播|台词|软文|推文|剧本)|"
+    r"(?:公众号|朋友圈|小红书|抖音|短视频|直播(?:间)?|带货|营销|社群|私域(?:运营)?|电商|商品详情页|详情页|宣传|推广|种草|探店|促销)"
+    r"(?:文案|话术|脚本|口播|台词|开场白|软文|推文|笔记|海报)|"
+    r"软文|推文|种草笔记|探店脚本|促销海报|直播话术|带货话术|直播开场白|广告脚本|广告文案|活动策划(?:案|书)?|宣传片(?:脚本)?|Vlog|藏头诗|打油诗|主持词|演讲稿)",
+    re.IGNORECASE,
 )
 _DOC_CONFIRMED_STATUS_RE = re.compile(
     r"(?:已确认|经确认)(?:的)?(?:采购单|采购订单|销售单|订单|退货单|结算单|回款单|单据|收款单)"
@@ -2225,10 +2539,87 @@ _CERTAINTY_CAUSE_MARKER_RE = re.compile(
     r"查明|证实|确系|确属|确定是|完全是|主因是|根本原因是|直接原因是|核心原因是|真正原因是|"
     r"归因于|主要是因为|系因|原因是)"
 )
+_ADVERSATIVE_SUBCLAUSE_SPLIT_RE = re.compile(
+    r"[，,]+|(?=(?:但是|但|然而|不过|只是|可是|实则|实际上|同时|与此同时|而且|并且|"
+    r"所以|因此|因而|进而|从而|于是|结果|以致|以至于|导致|致使|造成|引发|使得))"
+    r"|(?<=[\u4e00-\u9fff]{5})(?=(?:却|反而|反倒|偏偏))"
+    r"|(?<!从)(?<!进)而(?!(?:已|言))"
+)
+_CAUSAL_ASSERTION_VERB_RE = re.compile(
+    r"(?:直接导致|导致了?|造成了?|引发了?|引起的?|带来的?|致使|使得|拖垮了?|抢走了?|抢光了?|分流了?|吸走了?|归咎于)"
+)
+_PREVENTIVE_OR_HYPOTHETICAL_MODAL_RE = re.compile(
+    r"(?:防止|以防|避免|严防|防范|以免|免得|省得|预防|谨防|防备|杜绝|"
+    r"(?<!相)(?<!自)若|如果|假如|假使|倘若|(?<!主)(?<!首)(?<!重)(?<!必)(?<!需)要是|一旦|万一|否则)"
+)
+_PRESCRIPTIVE_OR_HYPOTHETICAL_CAUSE_RE = re.compile(
+    r"(?:建议|需要|应当|应该|优先|尽快|检查|巡检|巡店|维护|补货|"
+    r"防止|以防|避免|严防|防范|以免|免得|省得|预防|谨防|若|如果|假如|一旦|否则)"
+)
+_HARD_EXTERNAL_MUNICIPAL_OR_CLOSURE_RE = re.compile(
+    r"(?:(?:封|修|挖|堵|拦)(?:了|着|过|住|死)?[^。；，,\n]{0,4}(?:路|街|道|门)|"
+    r"(?:路|道路|街道|路段|门口|整条街)[^。；，,\n]{0,6}(?:被|给|已经|已|在|正在)?(?:封|修|堵|挖|围挡|施工|管制|整治|停摆)|"
+    r"修地铁|围挡|施工|拆迁|城管(?:整治)?|极端天气|暴雨|台风|暴雪|冰雹|寒潮|高温|停水|停电|断网|火灾|罢工|"
+    r"音乐节|演唱会|展会|展销会|赛事|球赛|马拉松|庙会|集市|夜市|大卖场(?:开业)?|开了?新店|新开(?:了一家|业|店|卖场|商场|超市)?|商圈(?:改造|重开)|"
+    r"封控|疫情|搬(?:走|迁|离|去)|迁(?:走|址|离)|不再营业|停止营业|暂停营业|停摆|停业|歇业|关店|闭店|关门|闭门|倒闭|撤(?:店|走|场|柜)|退租|破产|跑路)"
+)
+_SEVERE_COLLAPSE_OR_LOSS_RE = re.compile(
+    r"(?:(?:客流|人流|客源|人气|生源|客户|顾客|客人|消费者|买家|生意|营业额|销售额|营收|销量|订单)[^。；，,\n]{0,10}"
+    r"(?:枯竭|腰斩|断崖|骤降|锐减|暴跌|清零|归零|消失|流失(?:了)?(?:[一二两三四五六七八九十\d]+成|一大?半|一半|许多|很多)?|"
+    r"没了|光了|跑光|走光|散光|减少|下滑|下降|"
+    r"(?:掉|降|跌|少|缩水|砍|减)(?:了)?(?:[一二两三四五六七八九十\d]+成|一大?截|大截|一大?半|一半(?:还多)?|半数|许多|很多|不少|大半|好几成))"
+    r"|(?:客流|人流|客源|人气|生源|客户|顾客|客人|消费者|买家|生意|订单|销量|营业额|销售额|营收)[^。；，,\n]{0,10}"
+    r"(?:被|给|叫|让)[^。；，,\n]{0,10}[\u4e00-\u9fff]{1,3}(?:走|光|跑|没|黄|垮|死|空|绝|断)(?:了)?"
+    r"|(?:抢|分流|吸|拉|撬)(?:走|光|跑)(?:了)?[^。；，,\n]{0,6}(?:客流|客源|客户|顾客|客人|生意)"
+    r"|(?:把|将)(?:客流|客源|客户|顾客|客人|生意)[^。；，,\n]{0,6}(?:都|全)?(?:抢|分流|吸|拉|撬)(?:走|光|跑)(?:了)?"
+    r"|(?:客人|顾客|客户|消费者)[^。；，,\n]{0,8}(?:都|全|基本|几乎)?(?:不进门|不上门|不来|不敢来)(?:了)?"
+    r"|(?:生意|门店|店里|经营|买卖|整条街|街上)[^。；，,\n]{0,10}"
+    r"(?:不好做|越来越难做|难做|太难做|没法做|差了(?:一大?截|很多|不少)|一落千丈|"
+    r"冷清|冷冷清清|萧条|惨淡|做不下去|干不下去|撑不下去|停摆|黄了|垮了|(?:基本|几乎|都|全)?没人(?:了)?)"
+    r"|冷冷清清|无人问津|门可罗雀)"
+)
+_HARD_COLLAPSE_OR_CLOSURE_FACT_RE = re.compile(
+    r"(?:(?:客流|人流|客源|人气|生源|客户|顾客|客人|消费者|买家|生意|营业额|销售额|营收|销量|订单)[^。；，,\n]{0,10}"
+    r"(?:枯竭|腰斩|断崖|骤降|锐减|暴跌|清零|归零|消失|"
+    r"流失(?:了)?(?:[一二两三四五六七八九十\d]+成|一大?半|一半|许多|很多)|"
+    r"没了|光了|跑光|走光|散光|"
+    r"(?:掉|降|跌|少|缩水|砍|减)(?:了)?(?:[一二两三四五六七八九十\d]+成|一大?截|大截|一大?半|一半(?:还多)?|半数|许多|很多|不少|大半|好几成))"
+    r"|(?:客流|人流|客源|人气|生源|客户|顾客|客人|消费者|买家|生意|订单|销量|营业额|销售额|营收)[^。；，,\n]{0,10}"
+    r"(?:被|给|叫|让)[^。；，,\n]{0,10}[\u4e00-\u9fff]{1,3}(?:走|光|跑|没|黄|垮|死|空|绝|断)(?:了)?"
+    r"|(?:抢|分流|吸|拉|撬)(?:走|光|跑)(?:了)?[^。；，,\n]{0,6}(?:客流|客源|客户|顾客|客人|生意)"
+    r"|(?:把|将)(?:客流|客源|客户|顾客|客人|生意)[^。；，,\n]{0,6}(?:都|全)?(?:抢|分流|吸|拉|撬)(?:走|光|跑)(?:了)?"
+    r"|(?:客人|顾客|客户|消费者)[^。；，,\n]{0,8}(?:都|全|基本|几乎)?(?:不进门|不上门|不来|不敢来)(?:了)?"
+    r"|(?:生意|门店|店里|经营|买卖|整条街|街上)[^。；，,\n]{0,10}"
+    r"(?:不好做|越来越难做|难做|太难做|没法做|差了(?:一大?截|很多|不少)|一落千丈|"
+    r"冷清|冷冷清清|萧条|惨淡|做不下去|干不下去|撑不下去|停摆|黄了|垮了|(?:基本|几乎|都|全)?没人(?:了)?)"
+    r"|冷冷清清|无人问津|门可罗雀|"
+    r"不再营业|停止营业|暂停营业|停摆|停业|歇业|关店|闭店|关门|闭门|倒闭|撤(?:店|走|场|柜)|退租|破产|跑路)"
+)
+_SENT_HYPOTHETICAL_OR_ADVANCE_PREVENT_RE = re.compile(
+    r"(?:(?<!相)(?<!自)若|如果|假如|假使|倘若|(?<!主)(?<!首)(?<!重)(?<!必)(?<!需)要是|一旦|万一|"
+    r"提前[^。；;！!\n]{0,14}(?:预防|防止|以防|防范|备货|应对|安排|准备))"
+)
 _EXTERNAL_OR_FIELD_CAUSE_NOUN_RE = re.compile(
-    r"(?:竞争门店|竞争对手|竞品|对手|友商|大促|降价|买断|窜货|断供|断货|冰柜|冷柜|修路|封门|封道|封路|围挡|施工|拆迁|极端天气|暴雨|台风|罢工|"
+    r"(?:竞争门店|竞争对手|竞品|对手|友商|大促|降价|买断|窜货|断供|断货|冰柜|冷柜|"
+    r"(?:封|修|挖|堵|拦)(?:了|着|过|住|死)?[^。；，,\n]{0,4}(?:路|街|道|门)|"
+    r"(?:路|道路|街道|路段|门口|整条街)[^。；，,\n]{0,6}(?:被|给|已经|已|在|正在)?(?:封|修|堵|挖|围挡|施工|管制|整治|停摆)|"
+    r"修地铁|围挡|施工|拆迁|城管(?:整治)?|极端天气|暴雨|台风|暴雪|冰雹|寒潮|高温|停水|停电|断网|火灾|罢工|"
+    r"音乐节|演唱会|展会|展销会|赛事|球赛|马拉松|庙会|集市|夜市|大卖场(?:开业)?|开了?新店|新开(?:了一家|业|店|卖场|商场|超市)?|商圈(?:改造|重开)|"
+    r"(?:客流|人流|客源|人气|生源|客户|顾客|客人|消费者|买家|生意|营业额|销售额|营收|销量|订单)[^。；，,\n]{0,10}"
+    r"(?:枯竭|腰斩|断崖|骤降|锐减|暴跌|流失(?:了)?(?:[一二两三四五六七八九十\d]+成|一大?半|一半|许多|很多)?|"
+    r"清零|归零|消失|没了|光了|跑光|走光|散光|减少|下滑|下降|"
+    r"(?:掉|降|跌|少|缩水|砍|减)(?:了)?(?:[一二两三四五六七八九十\d]+成|一大?截|大截|一大?半|一半(?:还多)?|半数|许多|很多|不少|大半|好几成))|"
+    r"(?:客流|人流|客源|人气|生源|客户|顾客|客人|消费者|买家|生意|订单|销量|营业额|销售额|营收)[^。；，,\n]{0,10}"
+    r"(?:被|给|叫|让)[^。；，,\n]{0,10}[\u4e00-\u9fff]{1,3}(?:走|光|跑|没|黄|垮|死|空|绝|断)(?:了)?|"
+    r"(?:抢|分流|吸|拉|撬)(?:走|光|跑)(?:了)?[^。；，,\n]{0,6}(?:客流|客源|客户|顾客|客人|生意)|"
+    r"(?:把|将)(?:客流|客源|客户|顾客|客人|生意)[^。；，,\n]{0,6}(?:都|全)?(?:抢|分流|吸|拉|撬)(?:走|光|跑)(?:了)?|"
+    r"(?:客人|顾客|客户|消费者)[^。；，,\n]{0,8}(?:都|全|基本|几乎)?(?:不进门|不上门|不来|不敢来)(?:了)?|"
+    r"(?:生意|门店|店里|经营|买卖|整条街|街上)[^。；，,\n]{0,10}"
+    r"(?:不好做|越来越难做|难做|太难做|没法做|差了(?:一大?截|很多|不少)|一落千丈|"
+    r"冷清|冷冷清清|萧条|惨淡|做不下去|干不下去|撑不下去|停摆|黄了|垮了|(?:基本|几乎|都|全)?没人(?:了)?)|"
+    r"冷冷清清|无人问津|门可罗雀|"
     r"地铁站?|公交站?|工厂|学校|商场开业|放假|封控|疫情|"
-    r"搬迁|迁址|装修|换老板|转让|不再营业|停止营业|暂停营业|停业|歇业|关店|闭店|关门|闭门|倒闭|撤店|退租|破产|跑路)"
+    r"搬(?:走|迁|离|去)|迁(?:走|址|离)|装修|换老板|转让|不再营业|停止营业|暂停营业|停摆|停业|歇业|关店|闭店|关门|闭门|倒闭|撤(?:店|走|场|柜)|退租|破产|跑路)"
 )
 _DIRECT_CLOSURE_OR_INCIDENT_RE = re.compile(
     r"(?:(?:已|已经|现已|处于|出现|遭遇|发生|永久|彻底|突然).{0,6}"
@@ -2311,8 +2702,10 @@ def text_has_ungrounded_certainty_or_cause(text_in: str, grounded_fact_corpus: s
     corpus = unicodedata.normalize("NFKC", _strip_invisible_cf(str(grounded_fact_corpus or "")))
     for sent in (s.strip() for s in re.split(r"[。；;！？!\n]+", clean_txt) if s.strip()):
         sent_probe = _DOC_CONFIRMED_STATUS_RE.sub(" ", sent)
-        # 先按子句检查，但将悬空的“经确认，…”前缀跨逗号合并到后一子句
-        raw_subclauses = [c.strip() for c in re.split(r"[，,]+", sent_probe) if c.strip()]
+        # 按逗号与无标点转折连词（「…但已确认…」）切分子句，且将悬空“经确认，…”前缀合并到后一子句
+        raw_subclauses = [
+            c.strip() for c in _ADVERSATIVE_SUBCLAUSE_SPLIT_RE.split(sent_probe) if c.strip()
+        ]
         merged_clauses: list[str] = []
         idx_sc = 0
         while idx_sc < len(raw_subclauses):
@@ -2328,12 +2721,61 @@ def text_has_ungrounded_certainty_or_cause(text_in: str, grounded_fact_corpus: s
                 merged_clauses.append(cur_sc)
                 idx_sc += 1
 
+        sent_is_hypo_or_adv_prevent = (
+            _CERTAINTY_CAUSE_MARKER_RE.search(sent_probe) is None
+            and _NEGATIVE_EVIDENCE_DISCLAIMER_RE.search(sent_probe) is None
+            and _SENT_HYPOTHETICAL_OR_ADVANCE_PREVENT_RE.search(sent_probe) is not None
+            and not any(
+                m.group(0) not in corpus
+                for m in _HARD_COLLAPSE_OR_CLOSURE_FACT_RE.finditer(sent_probe)
+            )
+        )
         for cl in merged_clauses:
-            if _NEGATIVE_EVIDENCE_DISCLAIMER_RE.search(cl):
-                continue
+            m_disc = _NEGATIVE_EVIDENCE_DISCLAIMER_RE.search(cl)
             m_cert = _CERTAINTY_CAUSE_MARKER_RE.search(cl)
+            if m_disc is not None and (m_cert is None or m_cert.start() <= m_disc.end()):
+                after_disc = re.sub(
+                    r"^.*?(?:表明|显示|证明|证实|支持|说明|断定|认定)",
+                    "",
+                    cl[m_disc.start() :],
+                    count=1,
+                ).strip()
+                if (
+                    after_disc
+                    and "或" not in after_disc
+                    and "还是" not in after_disc
+                    and _SEVERE_COLLAPSE_OR_LOSS_RE.search(after_disc) is not None
+                ):
+                    disc_incs = [
+                        m.group(0)
+                        for m in _EXTERNAL_OR_FIELD_CAUSE_NOUN_RE.finditer(after_disc)
+                        if m.group(0) not in corpus
+                    ]
+                    if len(disc_incs) >= 2:
+                        return True
+                continue
             has_cert = m_cert is not None
             has_uncertain = bool(_UNCERTAIN_QUALIFIER_RE.search(cl)) and not has_cert
+            has_prevent_modal = _PREVENTIVE_OR_HYPOTHETICAL_MODAL_RE.search(cl) is not None
+            has_hard_ext_or_causal = (
+                _CAUSAL_ASSERTION_VERB_RE.search(cl) is not None
+                or any(
+                    m.group(0) not in corpus
+                    for m in _HARD_EXTERNAL_MUNICIPAL_OR_CLOSURE_RE.finditer(cl)
+                )
+            )
+            has_severe_collapse_fact = (
+                not has_prevent_modal
+                and any(
+                    m.group(0) not in corpus for m in _SEVERE_COLLAPSE_OR_LOSS_RE.finditer(cl)
+                )
+            )
+            is_prescriptive_prevent = sent_is_hypo_or_adv_prevent or (
+                not has_cert
+                and not has_hard_ext_or_causal
+                and not has_severe_collapse_fact
+                and _PRESCRIPTIVE_OR_HYPOTHETICAL_CAUSE_RE.search(cl) is not None
+            )
             if has_cert and m_cert is not None:
                 # 封闭世界校验：确定性断言的具体谓词/事件必须在已核事实库中出现
                 body = (cl[: m_cert.start()] + " " + cl[m_cert.end() :]).strip()
@@ -2351,8 +2793,28 @@ def text_has_ungrounded_certainty_or_cause(text_in: str, grounded_fact_corpus: s
                     return True
             cause_nouns = _EXTERNAL_OR_FIELD_CAUSE_NOUN_RE.findall(cl)
             ungrounded_nouns = [n for n in cause_nouns if n not in corpus]
-            if ungrounded_nouns and (has_cert or not has_uncertain):
+            if ungrounded_nouns and (
+                has_cert or (not has_uncertain and not is_prescriptive_prevent)
+            ):
                 return True
+            m_causal_v = _CAUSAL_ASSERTION_VERB_RE.search(cl)
+            if (
+                m_causal_v is not None
+                and not has_uncertain
+                and not has_prevent_modal
+            ):
+                cause_subj = cl[: m_causal_v.start()].strip()
+                subj_runs = re.findall(r"[\u4e00-\u9fff]{2,}", cause_subj)
+                subj_bigrams: list[str] = []
+                for run in subj_runs:
+                    for bi_pos in range(len(run) - 1):
+                        bg = run[bi_pos : bi_pos + 2]
+                        if bg not in _GENERIC_CERTAINTY_STOP_BIGRAMS:
+                            subj_bigrams.append(bg)
+                if subj_bigrams:
+                    subj_hits = sum(1 for bg in subj_bigrams if bg in corpus)
+                    if subj_hits == 0 or (subj_hits / len(subj_bigrams)) < 0.6:
+                        return True
             inc_m = _DIRECT_CLOSURE_OR_INCIDENT_RE.search(cl)
             if inc_m is not None and not has_uncertain and inc_m.group(0) not in corpus:
                 noun_hits = _EXTERNAL_OR_FIELD_CAUSE_NOUN_RE.findall(inc_m.group(0))
@@ -2362,9 +2824,15 @@ def text_has_ungrounded_certainty_or_cause(text_in: str, grounded_fact_corpus: s
 
 
 _YOY_CLAIM_RE = re.compile(
-    r"(?:同比|(?:较|比|与|跟|对比|相比)?(?:去年|上年)(?:同期|同月|同季|同周|同日|本月|当月|这个月|\d{1,2}月)?)"
+    r"(?:同比"
+    r"|(?:较|比|与|跟|对比|对照|相比|相对)?(?:去年|上年|前一年|上一年|前年|大前年|往年)度?"
+    r"(?:同(?:一)?(?:期|月份|月|季|季度|周|日)|本月|当月|这个月|\d{1,2}月|[一二三四五六七八九十]{1,2}月)?"
+    r"|(?:较|比|与|跟|对比|对照|相比|相对)?\s*(?:(?:12|十二)\s*个月|(?:一|1|两|二|2)\s*年)(?:前|以前|之前)(?:同(?:一)?(?:期|月|季|度)|相比|对比)?"
+    r"|(?:较|比|与|跟|对比|对照|相比|相对)\s*(?:202[0-5]|二[〇零○]二[〇零○一二三四五])\s*年度?)"
 )
-_MOM_CLAIM_RE = re.compile(r"(?:环比|较上期|比上期|较上(?:一)?个?月|比上(?:一)?个?月)")
+_MOM_CLAIM_RE = re.compile(
+    r"(?:环比|较上期|比上期|较上一?账期|比上一?账期|较上(?:一)?个?月|比上(?:一)?个?月)"
+)
 _YOY_DISCLAIMER_RE = re.compile(
     r"(?:暂无|不含|缺少|未提供|无法计算|不能[^。；，,\n]{0,14}?计算|未核)"
     r"[^。；，,\n]{0,8}(?:同比|去年同)"
@@ -2378,7 +2846,9 @@ _UNQUOTED_STORE_MENTION_RE = re.compile(
     r"([\u4e00-\u9fffA-Za-z0-9·]{2,16}"
     r"(?:生鲜超市|生鲜店|零食店|折扣店|烟酒店|杂货店|食杂店|副食店|水果店|母婴店|"
     r"专卖店|专营店|集合店|旗舰店|连锁店|校园店|社区店|体验店|形象店|直营店|加盟店|"
+    r"烘焙店|饮品店|奶茶店|餐饮店|快闪店|快闪柜|专柜|总店|分店|分号|"
     r"购物中心|供销社|门市部|经营部|批发部|服务部|"
+    r"商贸行|贸易行|批发行|食杂铺|杂货铺|售货亭|报刊亭|便利亭|小栈|客栈|茶社|茶楼|酒馆|餐厅|餐馆|食堂|"
     r"超市|便利店|商行|士多|驿站|小铺|商超|门市|副食|小卖部|百货|食杂|商场|卖场|大药房))"
 )
 _STORE_MENTION_LEAD_STRIP_RE = re.compile(
@@ -2522,7 +2992,29 @@ def _mask_dates_and_ordinals_keep_len(text_in: str) -> str:
 
 def _classify_token_unit(curr_sym: str, raw_unit: str) -> tuple[str | None, str]:
     u = raw_unit.strip()
-    if curr_sym in ("$", "€", "£") or u in (
+    u_up = u.upper()
+    if curr_sym in {
+        "$",
+        "€",
+        "£",
+        "₹",
+        "₩",
+        "₽",
+        "฿",
+        "₫",
+        "₱",
+        "₪",
+        "₴",
+        "₦",
+        "₲",
+        "₵",
+        "₡",
+        "₸",
+        "₺",
+        "₼",
+        "₾",
+        "₿",
+    } or u_up in {
         "美元",
         "美金",
         "港元",
@@ -2532,17 +3024,40 @@ def _classify_token_unit(curr_sym: str, raw_unit: str) -> tuple[str | None, str]
         "日圆",
         "英镑",
         "韩元",
+        "韩币",
+        "泰铢",
+        "卢比",
+        "卢布",
+        "越南盾",
+        "令吉",
+        "比索",
+        "法郎",
         "USD",
         "HKD",
         "EUR",
         "JPY",
         "GBP",
-    ):
+        "KRW",
+        "INR",
+        "THB",
+        "SGD",
+        "AUD",
+        "CAD",
+        "TWD",
+        "MYR",
+        "VND",
+        "RUB",
+        "CHF",
+    }:
         return "foreign_currency", u or curr_sym
     if u == "%":
         return "pct", u
-    if u in ("百分点", "个百分点", "个点", "基点", "bp", "BP"):
+    if u in ("百分点", "个百分点", "个点", "基点", "个基点") or u_up in ("BP", "BPS"):
         return "pp", u
+    if u in ("‰", "千分点", "个千分点", "千分之"):
+        return "permille", u
+    if u in ("‱", "万分点", "个万分点", "万分之"):
+        return "permyriad", u
     if curr_sym in ("¥", "￥") or u in ("元", "块", "万元", "亿元", "万", "亿"):
         return "yuan", u
     if u in ("个自然周", "周"):
@@ -2569,17 +3084,27 @@ _PERIOD_ROLE_CUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "baseline",
-        re.compile(r"(?:上期|基期|上月|上个月|上一个月|同期|去年同期|去年同月|上年同月|前期|此前)"),
+        re.compile(
+            r"(?:上期|基期|上月|上个月|上一个月|上一账期|上个账期|前一账期|上账期|上一统计期|上统计期|上一期|上周期|上一周期|同期|去年同期|去年同月|上年同月|前期|此前)"
+        ),
     ),
     (
         "current",
-        re.compile(r"(?:本期|当期|本月|这个月|这段时间|当前区间|本轮|实际卖了|期间净销)"),
+        re.compile(
+            r"(?:本期|当期|本月|这个月|这个账期|本账期|当前账期|这一账期|本统计期|当前统计期|这一期|本周期|当前周期|这段时间|当前区间|本轮|实际卖了|期间净销)"
+        ),
     ),
 )
 
 
 def _strip_balanced_parens(s: str) -> str:
-    return re.sub(r"（[^（）]*）|\([^()]*\)", " ", s)
+    cur = s
+    for _ in range(6):
+        nxt = re.sub(r"（[^（）]*）|\([^()]*\)", " ", cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
 
 
 def _infer_claimed_period_role(
@@ -2665,8 +3190,9 @@ def _verify_claim_bindings(clean_cand: str, base: str, polish_ctx: AdvisorPolish
         return_reversal_status=polish_ctx.return_reversal_status,
     )
 
-    # A0. 账本全量采用人民币核算：任何外币符号或外币单位一律拒绝核验（E09）
-    if _FOREIGN_CURRENCY_RE.search(clean_cand):
+    # A0. 账本全量采用人民币核算：封闭世界白名单拦截任何外币符号、非标币种单位或汇率折算（E09/E14）
+    cand_nfkc = unicodedata.normalize("NFKC", clean_cand)
+    if has_non_cny_currency_or_unit(cand_nfkc, base):
         return False
 
     # A. 未加引号的裸门店/商户主体核对：候选不得把数字安到基文/作用域之外的另一家门店
@@ -2719,16 +3245,39 @@ def _verify_claim_bindings(clean_cand: str, base: str, polish_ctx: AdvisorPolish
     norm_text = re.sub(
         r"(?<!\.\d)(?<!\.\d\d)(?<!\.\d\d\d)(?<!\.\d\d\d\d)(?<=\d)，(?=\d{3}(?!\d))",
         ",",
-        clean_cand.translate(_FW_NUM_TRANS),
+        unicodedata.normalize("NFKC", clean_cand.translate(_FW_NUM_TRANS)),
     )
     masked = _mask_dates_and_ordinals_keep_len(norm_text)
     tok_matches = list(_CLAIM_TOKEN_SCAN_RE.finditer(masked))
     available_roles = {b.period_role for b in bindings}
 
+    def _paren_depth_at(span_start: int, pos: int) -> int:
+        depth = 0
+        for ch in masked[span_start:pos]:
+            if ch in ("（", "("):
+                depth += 1
+            elif ch in ("）", ")") and depth > 0:
+                depth -= 1
+        return depth
+
     def _sentence_span_around(pos: int) -> tuple[int, int]:
-        # 句内逗号（如“本期净销售，¥7,000.00，上期，¥9,800.00”）严禁切断前序期间与指标标签！
+        # 句内逗号或误作冒号的分号（如“本期净销售；¥7,000.00”）不得切断前序期间与指标标签！
         s = pos - 1
-        while s >= 0 and masked[s] not in "。；？！\n;":
+        while s >= 0:
+            ch = masked[s]
+            if ch in "。？！\n":
+                break
+            if ch in "；;":
+                # 仅当该分号左侧到前一句界之间已包含数值时，才视作独立分句边界
+                k = s - 1
+                has_digit_before = False
+                while k >= 0 and masked[k] not in "。？！\n；;":
+                    if masked[k].isdigit():
+                        has_digit_before = True
+                        break
+                    k -= 1
+                if has_digit_before:
+                    break
             s -= 1
         e = pos
         while e < len(masked) and masked[e] not in "。；？！\n;":
@@ -2760,19 +3309,27 @@ def _verify_claim_bindings(clean_cand: str, base: str, polish_ctx: AdvisorPolish
         if c_start != active_sent_start:
             active_sent_start = c_start
             active_sent_metric = None
-        # 若当前数值在括号外，前序括号内的数值不应截断括号外的主句标签（覆盖 E07b）
-        in_parens = (
-            "（" in masked[c_start : m.start()] and "）" not in masked[c_start : m.start()]
-        ) or ("(" in masked[c_start : m.start()] and ")" not in masked[c_start : m.start()])
+        # 计算括号嵌套深度（支持双层括号如“本期净销售（（¥7,000.00）），上期（（¥9,800.00））”）
+        in_parens = _paren_depth_at(c_start, m.start()) > 0
         prev_end = c_start
         for p_idx in range(idx - 1, -1, -1):
             pm = tok_matches[p_idx]
             if pm.end() < c_start:
                 break
-            pm_in_parens = (
-                "（" in masked[c_start : pm.start()] and "）" not in masked[c_start : pm.start()]
-            ) or ("(" in masked[c_start : pm.start()] and ")" not in masked[c_start : pm.start()])
-            if pm_in_parens == in_parens:
+            pm_in_parens = _paren_depth_at(c_start, pm.start()) > 0
+            if not in_parens or pm_in_parens == in_parens:
+                # 若前一个数值位于已闭合括号内而当前数值在括号外：
+                # 若括号后紧跟新的期间词（如“（（¥7,000.00）），上期”），以闭合括号结尾为起点；
+                # 若括号是前序标签的附注（如“本期净销售（含税）¥7,000.00”），整段已做平衡剥离
+                if pm_in_parens and not in_parens:
+                    close_pos = pm.end()
+                    while close_pos < m.start() and masked[close_pos] in ("）", ")", " "):
+                        close_pos += 1
+                    after_close = masked[close_pos : m.start()]
+                    if any(p_re.search(after_close) for _, p_re in _PERIOD_ROLE_CUE_PATTERNS):
+                        prev_end = close_pos
+                        break
+                    continue
                 prev_end = pm.end()
                 break
         next_start = (
@@ -2903,10 +3460,14 @@ def _verify_advisor_polish(candidate: str, polish_ctx: AdvisorPolishContext) -> 
     if clean_cand.count("待核") != base.count("待核"):
         return False
 
-    # 3. 禁止凭空冒出敏感财务/成本词（基文没有就不许出现）
+    # 3. 禁止凭空冒出敏感财务/成本词或无关文艺/营销话术生成（基文没有就不许出现）
     for m in _OUTBOUND_FORBIDDEN_WORDS_RE.finditer(clean_cand):
         if m.group(0) not in base:
             return False
+    if _OFFTOPIC_LITERARY_HALLUCINATION_RE.search(
+        clean_cand
+    ) and not _OFFTOPIC_LITERARY_HALLUCINATION_RE.search(base):
+        return False
 
     # 4. 禁止凭空杜撰「」【】《》实体名、年份或模糊中文概数
     for ent in _QUOTED_ENTITY_RE.findall(clean_cand):
@@ -5477,6 +6038,28 @@ def build_advisor_draft(
                     f"{dead_desc}、"
                     f"{turn_desc}{po_desc}。"
                 )
+                unbatched_gap_notes: list[str] = []
+                for s_it_g in proc["data"].get("stock_items") or []:
+                    if (
+                        s_it_g.get("has_declared_lots")
+                        and not s_it_g.get("lot_reconcile_conflict")
+                        and not (s_it_g.get("unquantified_expired_lots_detail") or [])
+                        and not (s_it_g.get("unquantified_near_lots_detail") or [])
+                    ):
+                        try:
+                            r_oh_g = Decimal(str(s_it_g.get("on_hand") or "0"))
+                            exp_q_g = Decimal(str(s_it_g.get("expired_lot_qty") or "0"))
+                            sel_q_g = Decimal(str(s_it_g.get("sellable_lot_qty") or "0"))
+                            if r_oh_g > 0 and (exp_q_g + sel_q_g) == 0:
+                                unbatched_gap_notes.append(
+                                    f"库存分批差异提示【{s_it_g.get('product_name')}】"
+                                    f"（{s_it_g.get('warehouse_name')}）："
+                                    f"已登记效期批次数量均为 0，与整行在手 {_fmt_num(r_oh_g)} "
+                                    "存在未分批差额，其余库存效期待核。"
+                                )
+                        except Exception:
+                            pass
+                bullets.extend(unbatched_gap_notes[:2])
                 for lot in true_near_lots[:4]:
                     cost_part = (
                         f"，账面成本 {_fmt_yuan(lot.book_cost_cents)}"
@@ -5498,12 +6081,18 @@ def build_advisor_draft(
                     un_batch_txt = f"批号 {un_bn}" if un_bn else "批号未提供"
                     rem_note = f"（剩 {un_rem} 天）" if un_rem is not None else ""
                     if u_near.get("reconcile_conflict"):
+                        dec_tot = u_near.get("declared_total_qty")
+                        r_oh = u_near.get("row_on_hand")
+                        conflict_desc = (
+                            f"批级数量合计（{dec_tot or '—'}）与整行在手（{r_oh or '—'}）冲突"
+                            if str(dec_tot or "") != str(r_oh or "")
+                            else "库存快照整行在手、可用量与效期分批数量存在对账冲突"
+                        )
                         bullets.append(
                             f"临期批次对账冲突待核【{s_it_u.get('product_name')}】"
                             f"（{s_it_u.get('warehouse_name')}，{un_batch_txt}）："
                             f"到期日 {un_exp}{rem_note}，"
-                            f"批级数量合计（{u_near.get('declared_total_qty') or '—'}）"
-                            f"与整行在手（{u_near.get('row_on_hand') or '—'}）冲突，"
+                            f"{conflict_desc}，"
                             "已冻结临期清库处置建议，请先实盘对账。"
                         )
                     else:
@@ -6214,7 +6803,41 @@ def build_advisor_draft(
                 str(it.get("rep_user_id")): it for it in ranking_list if it.get("rep_user_id")
             }
             _supported_rank_metric_re = re.compile(
-                r"^(?:已核)?(?:净销售额?|净销|销售额?|销售业绩|业绩|销售|卖货|营收)$"
+                r"^(?:已核)?(?:净销售额?|净销|销售额?|销售业绩|人效业绩|业绩|人效|营业额|营收|卖货|销售)$"
+            )
+            _non_metric_rank_words = frozenset(
+                {
+                    "倒数",
+                    "正数",
+                    "人数",
+                    "次数",
+                    "分数",
+                    "多数",
+                    "少数",
+                    "悉数",
+                    "全数",
+                    "名次",
+                    "排行",
+                    "排名",
+                    "榜首",
+                    "业务员",
+                    "销售员",
+                    "销售代表",
+                    "代表",
+                    "团队",
+                    "人员",
+                    "员工",
+                    "今天",
+                    "本月",
+                    "当月",
+                    "这个月",
+                    "上月",
+                    "上个月",
+                    "今年",
+                    "目前",
+                    "现在",
+                    "近期",
+                }
             )
             _has_rank_cue = bool(
                 re.search(
@@ -6223,52 +6846,88 @@ def build_advisor_draft(
                 )
             )
             _explicit_non_net_metric = False
+            matched_rows, matched_tok = _match_visible_reps_in_message(message, rep_rows)
+            _known_rep_tokens = {
+                str(r.get(k) or "").strip()
+                for r in rep_rows
+                for k in ("rep_user_id", "rep_display_name", "rep_name")
+                if str(r.get(k) or "").strip()
+            }
             if _has_rank_cue:
-                for m_by in re.finditer(
+                # 1) 显式介词或主题限定：「按X…」「X这项，…」「业务员的?X，谁排/排名…」
+                for pat_dim in (
                     r"(?:按照|依据|根据|按)\s*([\u4e00-\u9fa5A-Za-z0-9]{1,12}?)"
                     r"(?=(?:来|去|看|算|统计|排|名次|谁|哪|业务员|销售员|销售代表|团队|[，,。？！\s]|$))",
-                    message,
+                    r"(?:^|[，,。？！\s])([\u4e00-\u9fa5A-Za-z0-9]{2,12}?)(?:这项|这一项|这一指标|指标|维度|方面)[，,\s]*",
+                    r"(?:业务员|销售员|销售代表|团队|员工|人员)(?:们)?的([\u4e00-\u9fa5A-Za-z0-9]{2,10}?)"
+                    r"(?=[，,\s]*(?:排行|排名|名次|排第|谁排|谁是|哪位|哪个|倒数|最高|最低|最多|最少))",
+                    r"(?:业务员|销售员|销售代表|团队|员工|人员)(?:们)?(?:的)?\s*"
+                    r"(?!谁|哪|排|第|名次|倒数)"
+                    r"([\u4e00-\u9fa5A-Za-z0-9]{2,12}?)"
+                    r"(?=[，,\s]*(?:谁排|排名|排行|名次|排第|谁是第|第一|第二|第三|第四|第五|倒数|最高|最低|最多|最少|最好|最差))",
                 ):
-                    cand_dim = re.sub(
-                        r"(?:业务员|销售员|销售代表|团队|人员|员工)$", "", m_by.group(1).strip()
-                    ).strip()
-                    if cand_dim and _supported_rank_metric_re.fullmatch(cand_dim) is None:
-                        _explicit_non_net_metric = True
-                        break
-                if not _explicit_non_net_metric:
-                    for m_pos in re.finditer(
-                        r"(?:业务员|销售员|销售代表|团队)(?:的|里|中)?([\u4e00-\u9fa5]{2,10}?)"
-                        r"(?:排行|排名|名次|排第|谁排|谁是第|倒数第|最高|最低|最多|最少)",
-                        message,
-                    ):
-                        cand_pos = m_pos.group(1).strip("的里中 ")
+                    for m_dim in re.finditer(pat_dim, message):
+                        cand_dim = re.sub(
+                            r"(?:业务员|销售员|销售代表|团队|人员|员工)$",
+                            "",
+                            m_dim.group(1).strip("的里中 "),
+                        ).strip()
+                        cand_dim = re.sub(
+                            r"^(?:按照|依据|根据|按|今天|本月|当月|这个月|上月|上个月|今年|本期|当期|上期|近期|目前|现在|整体|全队|全部|所有|\s)+",
+                            "",
+                            cand_dim,
+                        ).strip("的 ")
+                        cand_dim = re.sub(r"(?:来|去|看|算|统计)+$", "", cand_dim).strip("的 ")
                         if (
-                            cand_pos
-                            and cand_pos
-                            not in {
-                                "今天",
-                                "本月",
-                                "当月",
-                                "这个月",
-                                "上月",
-                                "上个月",
-                                "今年",
-                                "按",
-                            }
-                            and not cand_pos.startswith("按")
-                            and _supported_rank_metric_re.fullmatch(cand_pos) is None
+                            cand_dim
+                            and cand_dim not in _non_metric_rank_words
+                            and cand_dim not in _known_rep_tokens
+                            and not (
+                                matched_tok and (cand_dim == matched_tok or matched_tok in cand_dim)
+                            )
+                            and _supported_rank_metric_re.fullmatch(cand_dim) is None
                         ):
+                            _explicit_non_net_metric = True
+                            break
+                    if _explicit_non_net_metric:
+                        break
+                # 2) 封闭世界形态扫描：出现任何其他指标词（X率/X额/X数/X度/X周转/服务门店等）
+                #    只要不属于已核净销售口径，一律拒绝按净销售额冒充排名！
+                if not _explicit_non_net_metric:
+                    msg_scrub = re.sub(
+                        r"(?:已核)?(?:净销售额|净销额|净销|毛销售额|销售额|营业额|销售业绩|人效业绩)",
+                        lambda mm: " " if "毛销" not in mm.group(0) else mm.group(0),
+                        message,
+                    )
+                    msg_scrub = re.sub(
+                        r"倒数第?[一二两三四五六七八九十\d]*|第[一二两三四五六七八九十\d]+(?:名|位)?",
+                        " ",
+                        msg_scrub,
+                    )
+                    for m_tok in re.finditer(
+                        r"[\u4e00-\u9fa5]{1,7}(?:率|额|数|量|值|价|比|款|费|利|度|效|周转|产出|产值|天数|时长|频次|笔数|家数|店数)",
+                        msg_scrub,
+                    ):
+                        tok_m = m_tok.group(0)
+                        if tok_m in {
+                            "人数",
+                            "多数",
+                            "少数",
+                            "悉数",
+                            "全数",
+                            "人效",
+                        } or tok_m.endswith("人效"):
+                            continue
+                        if _supported_rank_metric_re.fullmatch(tok_m) is None:
                             _explicit_non_net_metric = True
                             break
             requested_other_metric = _explicit_non_net_metric or bool(
                 _has_rank_cue
                 and re.search(
-                    r"(毛利率?|毛利额?|毛销|毛销售额|退货率?|退货额?|销退|"
-                    r"订单数|订单量|开单数|开单数量|开单量|单数|单量|成单数|成交笔数|成交单数|笔数|"
-                    r"客户数|客户家数|成交家数|覆盖店数|"
-                    r"开单率|铺货率|铺货数|铺货家数|网点数|门店数|开店家数|"
-                    r"回款|收款|回款额|回款金额|回款率|应收|欠款|费用|费销比|"
-                    r"拜访|新开店|客单价|单店产出|动销品?|件数|箱数|销量)",
+                    r"(毛利|毛销|退货|销退|订单|开单|单数|单量|成单|成交笔|客户数|覆盖店|服务门店|管辖门店|"
+                    r"满意度|库存周转|周转|坪效|签收|履约|投诉|客诉|考勤|提成|"
+                    r"铺货|网点数|门店数|开店家数|回款|收款|应收|欠款|逾期|费用|费销比|"
+                    r"拜访|新开店|客单|单店产出|人均产值|有效终端|陈列|准时|配送|复购|留存|动销|件数|箱数|销量)",
                     message,
                 )
             )
@@ -6277,7 +6936,6 @@ def build_advisor_draft(
                 and ranking_metric == "net_sales_cents"
                 and not requested_other_metric
             )
-            matched_rows, matched_tok = _match_visible_reps_in_message(message, rep_rows)
 
             _cn_num_map = {
                 "一": 1,

@@ -560,7 +560,8 @@ def evaluate_expiry_clearance(
             f"""
 WITH latest AS (
     SELECT DISTINCT ON (warehouse_id, product_id)
-           snapshot_id, snapshot_date, warehouse_id, product_id, on_hand, expiry_date, expiry_lots,
+           snapshot_id, snapshot_date, warehouse_id, product_id,
+           on_hand, available, expiry_date, expiry_lots,
            book_value_cents, unit_cost_cents, cost_source
     FROM std_inventory_snapshots
     WHERE tenant_id = :t AND snapshot_date <= :as_of
@@ -574,17 +575,48 @@ SELECT s.snapshot_id, s.warehouse_id, s.product_id,
        {snap_cost_sql} AS unit_cost_cents,
        p.attr_tags, s.expiry_date AS earliest,
        s.on_hand AS row_on_hand, s.expiry_lots AS raw_expiry_lots,
+       s.available AS row_available,
        CASE
            WHEN s.expiry_lots IS NULL THEN NULL
            ELSE NULLIF(TRIM(COALESCE(lot.batch_no, '')), '')
        END AS batch_no,
        s.snapshot_date
 FROM latest s
-LEFT JOIN LATERAL jsonb_to_recordset(s.expiry_lots)
-    AS lot(
-        on_hand numeric, qty numeric, available numeric,
-        expiry_date date, unit_cost_cents bigint, batch_no text
-    ) ON TRUE
+LEFT JOIN LATERAL (
+    SELECT
+        CASE WHEN jsonb_typeof(le->'on_hand') = 'number' THEN (le->>'on_hand')::numeric
+             WHEN jsonb_typeof(le->'on_hand') = 'string'
+                  AND BTRIM(le->>'on_hand') ~ '^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)$'
+             THEN BTRIM(le->>'on_hand')::numeric
+             ELSE NULL END AS on_hand,
+        CASE WHEN jsonb_typeof(le->'qty') = 'number' THEN (le->>'qty')::numeric
+             WHEN jsonb_typeof(le->'qty') = 'string'
+                  AND BTRIM(le->>'qty') ~ '^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)$'
+             THEN BTRIM(le->>'qty')::numeric
+             ELSE NULL END AS qty,
+        CASE WHEN jsonb_typeof(le->'available') = 'number' THEN (le->>'available')::numeric
+             WHEN jsonb_typeof(le->'available') = 'string'
+                  AND BTRIM(le->>'available') ~ '^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)$'
+             THEN BTRIM(le->>'available')::numeric
+             ELSE NULL END AS available,
+        CASE WHEN jsonb_typeof(le->'expiry_date') = 'string'
+                  AND BTRIM(le->>'expiry_date') ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}'
+             THEN SUBSTRING(BTRIM(le->>'expiry_date') FROM 1 FOR 10)::date
+             ELSE NULL END AS expiry_date,
+        CASE WHEN jsonb_typeof(le->'unit_cost_cents') = 'number'
+                  AND (le->>'unit_cost_cents') ~ '^[+-]?[0-9]+$'
+             THEN (le->>'unit_cost_cents')::bigint
+             WHEN jsonb_typeof(le->'unit_cost_cents') = 'string'
+                  AND BTRIM(le->>'unit_cost_cents') ~ '^[+-]?[0-9]+$'
+             THEN BTRIM(le->>'unit_cost_cents')::bigint
+             ELSE NULL END AS unit_cost_cents,
+        CASE WHEN jsonb_typeof(le->'batch_no') IN ('string', 'number')
+             THEN NULLIF(BTRIM(COALESCE(le->>'batch_no', '')), '')
+             ELSE NULL END AS batch_no
+    FROM jsonb_array_elements(
+        CASE WHEN jsonb_typeof(s.expiry_lots) = 'array' THEN s.expiry_lots ELSE '[]'::jsonb END
+    ) AS le
+) AS lot ON s.expiry_lots IS NOT NULL
 LEFT JOIN std_warehouses w ON w.warehouse_id = s.warehouse_id AND w.tenant_id = :t
 LEFT JOIN std_products p ON p.product_id = s.product_id AND p.tenant_id = :t
 WHERE (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
@@ -643,9 +675,18 @@ WHERE (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
             continue
         p_row_oh = Decimal(str(pre_row[13])) if pre_row[13] is not None else None
         p_raw_lots = pre_row[14]
+        p_row_av = Decimal(str(pre_row[15])) if pre_row[15] is not None else None
+        if (
+            (p_row_oh is not None and p_row_oh < 0)
+            or (p_row_av is not None and p_row_av < 0)
+            or (p_row_oh is not None and p_row_av is not None and p_row_av > p_row_oh)
+        ):
+            conflicted_snap_ids.add(p_snap_id)
+            continue
         if not isinstance(p_raw_lots, list) or not p_raw_lots:
             continue
         lot_sum = Decimal(0)
+        lot_lower_sum = Decimal(0)
         lot_max = Decimal(0)
         bad_lot = False
         for l_obj in p_raw_lots:
@@ -654,9 +695,30 @@ WHERE (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
             r_oh = l_obj.get("on_hand")
             r_qa = l_obj.get("qty")
             r_la = l_obj.get("available")
-            d_oh = Decimal(str(r_oh)) if r_oh not in (None, "") else None
-            d_qa = Decimal(str(r_qa)) if r_qa not in (None, "") else None
-            d_la = Decimal(str(r_la)) if r_la not in (None, "") else None
+            d_oh: Decimal | None = None
+            d_qa: Decimal | None = None
+            d_la: Decimal | None = None
+            if r_oh is not None and str(r_oh).strip() != "":
+                try:
+                    d_oh = Decimal(str(r_oh).strip())
+                except Exception:
+                    bad_lot = True
+                    break
+            if r_qa is not None and str(r_qa).strip() != "":
+                try:
+                    d_qa = Decimal(str(r_qa).strip())
+                except Exception:
+                    bad_lot = True
+                    break
+            if r_la is not None and str(r_la).strip() != "":
+                try:
+                    d_la = Decimal(str(r_la).strip())
+                except Exception:
+                    bad_lot = True
+                    break
+            if d_la is not None and d_la < 0:
+                bad_lot = True
+                break
             if d_oh is not None and d_qa is not None and d_oh != d_qa:
                 bad_lot = True
                 break
@@ -667,9 +729,15 @@ WHERE (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
                     break
                 if d_q > 0:
                     lot_sum += d_q
+                    lot_lower_sum += d_q
                     if d_q > lot_max:
                         lot_max = d_q
-        if bad_lot or (p_row_oh is not None and (lot_sum > p_row_oh or lot_max > p_row_oh)):
+            elif d_la is not None and d_la > 0:
+                lot_lower_sum += d_la
+        if bad_lot or (
+            p_row_oh is not None
+            and (lot_sum > p_row_oh or lot_lower_sum > p_row_oh or lot_max > p_row_oh)
+        ):
             conflicted_snap_ids.add(p_snap_id)
 
     for (
@@ -688,6 +756,7 @@ WHERE (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
         earliest,
         row_on_hand_raw,
         _raw_expiry_lots,
+        _row_available_raw,
         lot_batch_no,
         snap_date_raw,
     ) in inv_rows:

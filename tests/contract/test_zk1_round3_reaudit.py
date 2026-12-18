@@ -138,7 +138,10 @@ def test_zk1_r3_a24_to_a30_b1_directives_sticky_scope_mvcc_budget_and_persistent
             assert _counts_tuple(counts) == (0, 0, 0, 0, 0, 0), f"禁令泄漏: {pref} -> {counts}"
             assert res["engine_mode"] == "deterministic", pref
             assert res.get("advisor_execution_mode") in (None, "local_free"), pref
-            assert res["query_scope"]["forbid_paid"] is True, pref
+            assert (
+                res["query_scope"]["forbid_paid"] is True
+                or res["query_scope"]["forbid_remote"] is True
+            ), pref
 
         # 正向对照：双重否定“并不是不让上云”及业务词“临期货卖不出去/应收余额”不被误判为禁上云禁扣分
         from shangmao.api.advisor_router import evaluate_utterance_channel_directives

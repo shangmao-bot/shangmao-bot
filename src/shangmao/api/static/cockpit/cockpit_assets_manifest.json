@@ -1,5 +1,5 @@
 {
-  "build_hash": "3fc45ae1aeeb9c60",
+  "build_hash": "16dbc1b1f5ceba8b",
   "files": {
     "../radar/radar.css": "34c0ff9a1a6b7a04",
     "../radar/radar.js": "7ec3f2c9a3c1f7c3",
@@ -10,7 +10,7 @@
     "../v2/v2_ontology_cards.js": "49d816d388207097",
     "admin_users.js": "c044e1e4a8cad35a",
     "ai_advisor.css": "fe49f7f15bdd5aca",
-    "ai_advisor.js": "3ce8fe89a6c3e1da",
+    "ai_advisor.js": "9fceb27f4510e16f",
     "ai_workbench.js": "8c213ddbc4ff095c",
     "api.js": "2886d91478b0332e",
     "app.js": "9f03e4fdcc972505",
@@ -35,5 +35,5 @@
     "working_capital.js": "c54dc26262c2a5b1"
   },
   "schema_version": "1",
-  "version": "1.7.10"
+  "version": "1.7.11"
 }

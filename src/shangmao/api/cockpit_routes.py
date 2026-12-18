@@ -154,6 +154,10 @@ def _common_filters(
 FilterDep = Annotated[dict[str, str | None], Depends(_common_filters)]
 
 
+def _lock_cloud_daily_cap(session: Session, **kwargs: Any) -> bool:
+    return _cloud_advisor.lock_and_verify_daily_credit_headroom(session, **kwargs)
+
+
 _EXPLICIT_DATE_RANGE_RE = re.compile(
     r"(?:(?P<sy>\d{4})年)?(?P<sm>\d{1,2})月(?P<sd>\d{1,2})[日号]?"
     r"\s*(?:至|到|~|～|—|–|-)\s*"
@@ -187,6 +191,20 @@ def _advisor_question_scope(
     # 去掉中文日期间的空格，保留 “SKU 2026” 等英文与编号间的分隔。
     msg = re.sub(r"(?<![A-Za-z0-9]) | (?![A-Za-z0-9])", "", " ".join(body.message.split()))
     req_turn_age_sec = _advisor_router.compute_turn_age_seconds(body.prev_turn_ts)
+    if body.origin_source == "card" and (
+        body.prev_scope is None
+        or body.prev_turn_ts is None
+        or req_turn_age_sec is None
+        or not (0.0 <= float(req_turn_age_sec) <= 600.0)
+    ):
+        return (
+            filters,
+            None,
+            (
+                "来源卡片已超过 10 分钟有效期，已停止按旧卡范围查询以免误查全公司数据；"
+                "请重新发起提问生成新卡片。"
+            ),
+        )
     is_explicit_card_origin = bool(
         body.prev_scope is not None
         and body.prev_turn_ts is not None
@@ -259,11 +277,32 @@ def _advisor_question_scope(
 
     # 日期换成半开区间：相对日期锚定 clock_anchor，显式年月与起止区间以 cutoff 为上界。
     anchor = clock_anchor
-    msg_for_dates = re.sub(
-        r"(?:比|和|跟|与|较|不如|不及|赶不上|比不上|差于|逊于|相对|对比)上(?:一)?个?月",
-        " ",
-        msg,
+    _rel_cmp_period = r"(?:上(?:一)?个?(?:月|账期|周期)|上月|上一期|上期|上周|上星期|昨天|昨日)"
+    _rel_cmp_mod = (
+        r"(?:(?:的)?(?:同(?:一)?(?:时期|期)|平均值|均值|平均|整体|综合|"
+        r"水平|表现|业绩|数据|销售|销量|营收|情况|数字|结果|口径|基数|标准))*"
     )
+    _rel_cmp_as_bench = (
+        r"(?:为|是|系|属于|作|作为|做|做成|当|当作|当做|当成|看作|看成|视作|视为|用作|拿来作?|拿来当(?:作|做)?|算作)\s*"
+        r"(?:基准|参照(?:物|系|口径|标准)?|参考(?:值|系|口径|标准)?|对比(?:基准|口径)?|比较(?:基准|口径)?|"
+        r"相比|比起来?|对照(?:口径|标准)?|基期|基数|标准|口径|标尺|标杆|尺度)"
+    )
+    _rel_cmp_strip_re = re.compile(
+        rf"(?:比起|相比(?:于|起|之下|下来)?|相较(?:于|起|之下)?|较之(?:于)?|对比(?:起|之下|下来)?|对照(?:起|下来)?|相对(?:于)?|参照|参考|"
+        rf"不如|不及|赶不上|比不上|不比|差于|逊于|少于|低于|高于|多于|超过|优于|(?:还)?(?:没有|没)|比|和|跟|与|较)\s*"
+        rf"{_rel_cmp_period}{_rel_cmp_mod}"
+        rf"(?:\s*(?:{_rel_cmp_as_bench}|"
+        rf"(?:基准|参照|参考|对比|比较|相比|比起来?|对照|基期|口径|标尺|标杆)|"
+        rf"(?:来|去)?(?:对比|比较|相比|对照|衡量|看|说|算|比)(?:着看|一下|下来|起来|分析)?|着看|多|少|高|低|好|差|强|弱|而言))?"
+        rf"|(?:按照|依照|根据|以|拿|用|按|照|依|据|把|将|视|和|跟|与|同|比|较)\s*{_rel_cmp_period}{_rel_cmp_mod}\s*"
+        rf"(?:{_rel_cmp_as_bench}|"
+        rf"(?:的)?(?:口径|基准|参照|参考|基数|基期|标准|标尺|标杆)(?:\s*(?:来|去)?(?:衡量|对比|比较|相比|对照|看|说|算|比)(?:着看|一下|下来|起来|分析)?)?|"
+        rf"(?:来|去)?(?:相比|比较|对比|比起来?|对照|衡量|看|说|算|比)(?:着看|一下|下来|之下|起来|分析)?|着看|而言)"
+        rf"|{_rel_cmp_period}{_rel_cmp_mod}\s*"
+        rf"(?:{_rel_cmp_as_bench}|"
+        rf"(?:的)?(?:对比|比较|相比|对照)(?:着看|一下|下来|之下|起来|分析)?|比起来)"
+    )
+    msg_for_dates = _rel_cmp_strip_re.sub(" ", msg)
     unsupported = "请在顶部选择要查询的日期区间，再按选定范围查账。"
     _unsup_cal_re = re.compile(
         r"去年|前年|全年|季度|上半年|下半年|上旬|中旬|下旬|[上本这]周[一二三四五六日天]"
@@ -388,7 +427,8 @@ def _advisor_question_scope(
     is_product_reset = bool(_advisor_router.PRODUCT_SCOPE_RESET_RE.search(msg))
     is_explicit_prod_switch = bool(
         re.search(
-            r"(?:换个|换一款|换一个|另查|改查|换成|换查|改看|换看)(?:品|商品|单品|货品|产品|品项)?",
+            r"(?:换个|换一款|换一个|另查|改查|换成|改成|改为|换为|换查|改看|换看)"
+            r"(?:品|商品|单品|货品|产品|品项)?",
             msg,
         )
     )
@@ -409,6 +449,94 @@ def _advisor_question_scope(
             filters = replace(filters, category=None, sku=None)
 
     if turn.effective_intent not in {"help", "growth_meta_diagnosis"}:
+        _variant_tail_lookahead = (
+            r"(?![^，,。；;！？!?\n]{0,28}"
+            r"(?:礼盒|家庭(?:分享)?装|分享装|餐饮装|量贩装|便携(?:小包)?装|迷你装|试用装|旅行装|组合套装|套装|整箱装|"
+            r"新包装|大包装|小包装|软包装|硬包装|散装|混装|精装|简装|罐装|盒装|袋装|瓶装|桶装|听装|杯装|支装|条装|独立包装|"
+            r"整箱|大瓶|小瓶|大罐|小罐|大桶|小桶|大袋|小袋|新规格|大规格|小规格|"
+            r"定制版|升级版|纪念版|限定版|尊享版|礼享版|青春版|经典版|加强版|浓缩版|低卡版(?:本)?|无糖版(?:本)?|新版本?|"
+            r"新口味|原味|甜味|咸味|辣味|酸味|果味|茶味|奶味|柠檬味|蜜桃味|葡萄味|草莓味|桂花味|茉莉味|薄荷味|"
+            r"[\u4e00-\u9fff]{1,4}(?<!哪些)(?<!什么)(?<!哪种)(?<!几种)(?<!啥)(?<!多少)口味|"
+            r"[\u4e00-\u9fff]{1,3}(?<!哪些)(?<!什么)(?<!哪种)(?<!几种)(?<!啥)(?<!多少)香型|"
+            r"无糖|不加糖|零糖|0糖|低糖|微糖|半糖|少糖|有糖|加糖|含糖(?!量|率|度)|代糖|蔗糖|冰糖|木糖醇|赤藓糖醇|"
+            r"脱脂|低脂|零脂|0脂|全脂|低卡|零卡|0卡|低盐|无盐|海盐|无添加|气泡|含气|无气|冰镇|"
+            r"\d+\s*(?:毫升|升|克|千克|斤|两|ml|ML|l|L|g|kg|KG)))"
+        )
+        _post_entity_ok_re = re.compile(
+            r"^(?:"
+            r"[，,。；;！？!?、：:\"”'’」\s]"
+            r"|的|在|于|给|到|往|向|从|对|跟|和|与|及|或|以及|呢|吗|呀|啊|吧|么|了"
+            r"|这块|这边|那边|那里|这里|里|中|上"
+            r"|(?:这款|这个|那款|那个|该|此)(?:产品|商品|单品|品项|货品|货|门店|店|客户)?"
+            r"|(?:这家|那家)(?:门店|店|客户)?"
+            r"|\d{4}年|\d{1,2}(?:月|日|号)|近\d+天"
+            r"|今天|今日|昨天|昨日|前天|本月|上月|这个月|上个月|当月|本周|上周|这周|今年|去年"
+            r"|最近|近期|目前|现在|当前|这段|本期|当期|上期|一共|总共|合计|累计|全部|所有|整体|全盘"
+            r"|日常|平时|也|都|只|仅|光|再|又|已经|已|曾|别|对比|比较|相比|相较|比|PK|pk|vs|VS"
+            r"|(?:含糖量|含糖率|糖度|甜度|酒精度|度数|配料(?:表)?|成分|热量|卡路里|保质期|效期|产地|厂家|品牌|规格|条码|编码|香型|口味)"
+            r"(?=\s*(?:是|为|有|多少|几|怎么|咋|如何|高|低|好|多久|多长|呢|吗|[？?]))"
+            rf"|{_variant_tail_lookahead}(?:还有|还|有|没有|没|未|不)"
+            r"|为啥|为什么|为何|怎么|咋|如何|是不是|好不好|能|可|是"
+            r"|做|搞|弄|看|查|算|问|说|讲|聊|谈|拿|用|把|被|让|要|想|该|应|需|值得|适合|建议|经营|相关|有关|方面"
+            r"|净销|毛销|销售|卖|销|毛利|利润|退货|销退|退回|退了|进货|采购|进了"
+            r"|出货|出库|出了|走了|发了|发货|开了|开单|拿货|进价|成本|单价|客单"
+            r"|库存|在库|临期|过期|死货|积压|缺货|断货|动销|铺货|应收|欠款|欠账|货款|回款|收款|费用|返利"
+            r"|账期|赊销|业绩|营收|订单|单量|排行|排名|名次|生意|情况|表现|走势|趋势|波动"
+            r"|下滑|下降|下跌|增长|上涨|少卖|多卖|掉量|掉单|亏损|倒挂|赚钱|预警|风险|待办"
+            r"|资金|安全带|目标|达成|进度|瀑布|健康|体检"
+            r"|归因|诊断|分析|核查|盘点|多少|几"
+            r")"
+        )
+        _post_entity_stop_re = re.compile(
+            r"(?=[，,。；;！？!?、：:\s]|的|在|和|与|及|呢|吗|呀|啊|吧|"
+            r"净销|毛销|销售|卖|销|毛利|退货|销退|库存|临期|应收|欠款|回款|资金|安全带|目标|达成|进度|出货|出库|走了|发了|多少|几|$)"
+        )
+
+        def _form_regex(f: str) -> re.Pattern[str]:
+            if f.isascii():
+                return re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(f)}", re.IGNORECASE)
+            return re.compile(re.escape(f))
+
+        def _extract_unmatched_entity_tail(
+            text_src: str, hit_forms: list[str], peer_tokens: list[str]
+        ) -> tuple[str, str] | None:
+            valid_forms = sorted(
+                {
+                    f
+                    for f in hit_forms
+                    if f and len(f) >= 2 and _form_regex(f).search(text_src) is not None
+                },
+                key=len,
+                reverse=True,
+            )
+            if not valid_forms:
+                return None
+            best_form = valid_forms[0]
+            pat = _form_regex(best_form)
+            for m_hit in pat.finditer(text_src):
+                after = text_src[m_hit.end() :]
+                if not after:
+                    continue
+                if any(pt and len(pt) >= 2 and after.startswith(pt) for pt in peer_tokens):
+                    continue
+                if _post_entity_ok_re.search(after) is not None:
+                    continue
+                br_m = re.match(r"^([（(【\[][^）)】\]]{1,18}[）)】\]])", after)
+                if br_m:
+                    return best_form, br_m.group(1)
+                sp = _post_entity_stop_re.split(after, maxsplit=1)[0].strip()
+                if (
+                    sp
+                    and len(sp) <= 16
+                    and not re.search(
+                        r"(?:怎么|如何|怎样|啥样|什么样|好不好|行不行|大不大|高不高|多不多|"
+                        r"做个|做一|算个|算一|看个|看一|查个|查一|经营体检|健康体检)",
+                        sp,
+                    )
+                ):
+                    return best_form, sp
+            return None
+
         msg_for_entities = _EXPLICIT_DATE_RANGE_RE.sub(" ", msg)
         has_compare_cue = bool(_COMPARE_CUE_RE.search(msg_for_entities))
         named, categories = match_advisor_products(session, viewer.tenant_id, msg_for_entities)
@@ -432,6 +560,68 @@ def _advisor_question_scope(
                 return filters, None, "请指定一个商品或品类，我会分别核算。"
             if len(matched_stores) > 1:
                 return filters, None, "请指定一个客户或门店，我会分别核算。"
+
+        msg_entity_probe = ADVISOR_DATE_RE.sub(" ", msg_for_entities)
+        matched_p_name = ""
+        matched_p_forms: list[str] = []
+        for idx_p, sku_p in enumerate(named):
+            p_nm_row = session.execute(
+                text("SELECT name FROM std_products WHERE tenant_id = :t AND sku = :s LIMIT 1"),
+                {"t": viewer.tenant_id, "s": sku_p},
+            ).first()
+            cur_p_name = str(p_nm_row[0] or "").strip() if p_nm_row else ""
+            if idx_p == 0:
+                matched_p_name = cur_p_name
+            p_no_sp = re.sub(r"\s+", "", cur_p_name)
+            p_base = re.split(r"[\s（(【\[]", cur_p_name, maxsplit=1)[0].strip()
+            matched_p_forms.extend([x for x in (cur_p_name, p_no_sp, str(sku_p), p_base) if x])
+
+        matched_s_name = matched_stores[0][1] if matched_stores else ""
+        matched_s_forms: list[str] = []
+        for _s_key, cur_s_name in matched_stores:
+            if cur_s_name:
+                s_no_dot = cur_s_name.replace("·", "")
+                s_tail = cur_s_name.split("·", 1)[1].strip() if "·" in cur_s_name else ""
+                matched_s_forms.extend([x for x in (cur_s_name, s_no_dot, s_tail) if x])
+
+        if compare_targets is None and named and matched_p_forms:
+            p_tail_hit = _extract_unmatched_entity_tail(
+                msg_entity_probe, matched_p_forms, [*matched_s_forms, *categories]
+            )
+            if p_tail_hit is not None:
+                hit_lbl, tail_v = p_tail_hit
+                full_var = f"{hit_lbl}{tail_v}"
+                return (
+                    filters,
+                    None,
+                    (
+                        f"未在当前账本中找到商品「{full_var}」"
+                        f"（当前仅建档「{matched_p_name or hit_lbl}」），"
+                        "请先确认具体品项或 SKU 编码后重试。"
+                    ),
+                )
+
+        _store_branch_tail_re = re.compile(
+            r"^(?:[（(【\[·_-]|.*"
+            r"(?:店|分号|柜|档口|窗口|点|站|部|门市|商行|超市|便利店|商场|卖场|专卖|亭|铺|栈|社|坊|馆|中心|广场|大厦|校区|院|号|区)$)"
+        )
+        if compare_targets is None and matched_stores and matched_s_forms:
+            s_tail_hit = _extract_unmatched_entity_tail(
+                msg_entity_probe, matched_s_forms, [*matched_p_forms, *categories]
+            )
+            if s_tail_hit is not None and _store_branch_tail_re.search(s_tail_hit[1]):
+                hit_slbl, stail_v = s_tail_hit
+                full_svar = f"{hit_slbl}{stail_v}"
+                return (
+                    filters,
+                    None,
+                    (
+                        f"未在当前账本中找到门店「{full_svar}」"
+                        f"（当前仅建档「{matched_s_name}」），"
+                        "请核对门店名称或编号后重试。"
+                    ),
+                )
+
         matched_cat: str | None = None
         if compare_targets is not None and compare_targets[0] in {"sku", "category"}:
             clear_prev_store = bool(
@@ -448,32 +638,6 @@ def _advisor_question_scope(
                 compare_targets=compare_targets,
             )
         elif named:
-            # 防前缀误匹配（如仅建档「清润绿茶」时问「清润绿茶柠檬味」，严禁忽略未建档口味给绿茶数）
-            p_nm_row = session.execute(
-                text("SELECT name FROM std_products WHERE tenant_id = :t AND sku = :s LIMIT 1"),
-                {"t": viewer.tenant_id, "s": named[0]},
-            ).first()
-            matched_p_name = str(p_nm_row[0] or "").strip() if p_nm_row else ""
-            if len(matched_p_name) >= 2:
-                var_m = re.search(
-                    rf"{re.escape(matched_p_name)}"
-                    r"([\u4e00-\u9fa5A-Za-z0-9]{1,8}?"
-                    r"(?:口味|味|款|版|装|礼盒|系列|\d+(?:ml|ML|毫升|L|升|g|G|克|kg|KG|千克)))",
-                    msg,
-                )
-                if var_m:
-                    tail_v = var_m.group(1).strip()
-                    if tail_v and not tail_v.startswith(("的", "在", "卖", "销", "有", "是")):
-                        full_var = f"{matched_p_name}{tail_v}"
-                        return (
-                            filters,
-                            None,
-                            (
-                                f"未在当前账本中找到商品「{full_var}」"
-                                f"（当前仅建档「{matched_p_name}」），"
-                                "请先确认具体品项或 SKU 编码后重试。"
-                            ),
-                        )
             # Z-P1-10：跨轮切商品且本轮未点名门店或“这家店”指代时，清空残留旧门店
             clear_prev_store = bool(
                 previous is not None
@@ -533,18 +697,37 @@ def _advisor_question_scope(
             )
 
         # 逐维检查未命中的显式门店与显式商品（严禁命中一维后静默丢弃另一维未知条件）
+        msg_for_clean = _EXPLICIT_DATE_RANGE_RE.sub(" ", msg_for_dates)
         clean_msg = _advisor_router.COMPANY_RESET_RE.sub(
-            " ", ADVISOR_DATE_RE.sub(" ", msg_for_entities)
+            " ", ADVISOR_DATE_RE.sub(" ", msg_for_clean)
         )
         clean_msg = _advisor_router.STORE_SCOPE_RESET_RE.sub(" ", clean_msg)
         clean_msg = _advisor_router.PRODUCT_SCOPE_RESET_RE.sub(" ", clean_msg)
+        kept_clauses: list[str] = []
+        for raw_cl in re.split(r"[，,；;。！？!\n]+", clean_msg):
+            cl_s = raw_cl.strip()
+            if not cl_s:
+                continue
+            cl_dir = _advisor_router.evaluate_utterance_channel_directives(cl_s)
+            _tr, cl_ur, cl_up = _advisor_router.parse_explicit_restriction_unlocks(cl_s)
+            if (
+                cl_dir.forbid_remote or cl_dir.forbid_paid or cl_dir.forbid_polish or cl_ur or cl_up
+            ) and not any(
+                tok and tok in cl_s for tok in [*matched_p_forms, *matched_s_forms, *categories]
+            ):
+                continue
+            kept_clauses.append(cl_s)
+        clean_msg = "，".join(kept_clauses)
         _lead_verb_re = re.compile(
             r"^(?:那换个(?:品|商品|单品|产品|货品|品项)[，,：:\s]*|"
             r"换个(?:品|商品|单品|产品|货品|品项)[，,：:\s]*|"
             r"换一款(?:品|商品|单品|产品)?[，,：:\s]*|"
+            r"(?:(?:我(?:们)?|咱们?)(?:想|要|先|再|来)?|(?:想|要))"
+            r"(?:看看|看下|看一下|查看|查询|查查|查下|查一下|了解(?:一下)?|问问|问一下|算算|算一下|统计(?:一下)?)[，,：:\s]*|"
             r"那|另外|再看看|还有|顺便|改查|换成|换查|改看|换看|再查|查查|那查|帮我看看|帮我查一下|"
-            r"帮我查下|帮我看下|请帮我|请问|公司|全公司|咱们公司|我们公司|"
-            r"查一下|查下|看看|看下|查询|查看|统计一下|统计|算一下|算下|告诉我|帮我|"
+            r"帮我查下|帮我看下|帮我了解一下|请帮我|请问|公司|全公司|咱们公司|我们公司|"
+            r"查一下|查下|看看|看下|查询|查看|了解一下|了解|统计一下|统计|算一下|算下|告诉我|帮我|"
+            r"结合|综合|根据|依据|基于|参照|参考|围绕|配合|"
             r"还有多少|有多少|一共多少|总共多少|还差多少|还欠多少|"
             r"有哪些|哪些|哪家|哪个|什么|近期|最近|目前|当前|现在|眼下|当下|迄今|账上|账面|新开|"
             r"销量下滑的?|下滑的?|亏损的?|沉默的?|流失的?|活跃的?|高潜的?)+"
@@ -597,6 +780,13 @@ def _advisor_question_scope(
             "同一",
             "还是这家",
             "还是那家",
+            "仍是",
+            "还是",
+            "依然是",
+            "依旧是",
+            "原来",
+            "仍是原来",
+            "还是原来",
             "这个",
             "那个",
             "社区",
@@ -613,9 +803,10 @@ def _advisor_question_scope(
         _st_suffix_pat = (
             r"(?:生鲜超市|生鲜店|零食店|折扣店|烟酒店|杂货店|食杂店|副食店|水果店|母婴店|"
             r"专卖店|专营店|集合店|旗舰店|连锁店|校园店|社区店|体验店|形象店|直营店|加盟店|"
-            r"烘焙店|饮品店|奶茶店|餐饮店|药店|饭店|酒店|"
-            r"总店|分店|[一二三四五六七八九十\d]+店|中心店|广场店|车站店|"
+            r"烘焙店|饮品店|奶茶店|餐饮店|药店|饭店|酒店|快闪店|快闪柜|专柜|"
+            r"总店|分店|分号|[一二三四五六七八九十\d]+号?店|中心店|广场店|车站店|"
             r"购物中心|供销社|门市部|经营部|批发部|服务部|"
+            r"商贸行|贸易行|批发行|食杂铺|杂货铺|售货亭|报刊亭|便利亭|小栈|客栈|茶社|茶楼|餐厅|餐馆|食堂|"
             r"超市|便利店|商行|士多|驿站|小铺|商超|门市|副食|小卖部|百货|烟酒|食杂|商场|卖场|大药房)"
         )
         _st_suffix_re = re.compile(rf"({_st_suffix_pat})$")
@@ -686,6 +877,12 @@ def _advisor_question_scope(
             "继续",
             "具体",
             "表现",
+            "着看",
+            "结合",
+            "综合",
+            "根据",
+            "依据",
+            "基于",
         }
         _generic_subjects = {
             "全公司",
@@ -720,6 +917,12 @@ def _advisor_question_scope(
             "全部",
             "这个商品",
             "这款商品",
+            "这个品",
+            "这款品",
+            "此品",
+            "该品",
+            "那个品",
+            "那款品",
             "这家店",
             "那家店",
             "同一家店",
@@ -799,7 +1002,21 @@ def _advisor_question_scope(
                 return True
             if re.search(
                 r"(?:业务员|销售员|销售代表|团队|排行|排名|名次|人效|人员|员工|"
-                r"刚才|上一条|上一轮|前面|上面|思路|接着|继续|顺着|展开|说说|讲讲|聊聊)",
+                r"时效|盘点|差异|履约|签收|配送|仓配|仓储|物流|发运|拣货|分拣|周转|账龄|投产|准时率|缺货率|"
+                r"过期|临期|死货|缺货|断货|滞销|畅销|热销|积压|预警|高危|三因子|瀑布|安全带|资金|"
+                r"上云|云端|离线|本机|本地|内网|外网|联网|积分|扣费|免费|模式|权限|视角|角色|"
+                r"比起|相比|相较|较之|对比|对照|相对|参照|参考|基准|口径|"
+                r"现在|目前|当前|眼下|今天|今日|昨天|昨日|前天|本月|当月|上月|今年|去年|最近|近期|本期|上期|当期|"
+                r"对方|那边|这边|账上|账本|台账|系统|老板|财务|仓管|采购|供应商|厂家|品牌方|上游|下游|"
+                r"刚才|上一条|上一轮|前面|上面|思路|接着|继续|顺着|展开|说说|讲讲|聊聊|"
+                r"^(?:我|咱们?|我们)(?:不是|不想|不要|并没|没有|想|要)|"
+                r"^(?:前台|后台|账面|实际|真实|综合|平均|日均|月均|店均|单均|人均|同期|同比|环比|"
+                r"税前|税后|含税|未税|退前|退后|折前|折后|扣后|在途|在手|可用|可售|有效|正常|异常|常规|"
+                r"临期|滞销|畅销|高毛利|低毛利|负毛利|倒挂|逾期|未结清|已核|未核)|"
+                r"(?:客户|门店|终端|渠道|业态|品类|分类|大类|小类|单品|新品|老品|爆品|赠品|样品|"
+                r"营业额|销售额|营收|利润|毛利|净利|净销|毛销|销量|退货|销退|库存|应收|应付|欠款|货款|账款|尾款|回款|收款|账期|欠条|费用|返利|成本)$|"
+                r"(?:不是不想|不想|能否|能不能|可否|怎么|如何|怎样|如果|假如)|"
+                r"(?:提高|提升|改善|拉升|扩大|优化|增加|减少|降低|控制|稳住|解决|分析|诊断|催收|追回|压降)$)",
                 c,
             ):
                 return True
@@ -848,6 +1065,10 @@ def _advisor_question_scope(
                     cand_demo = _lead_verb_re.sub("", demo_st.group(1)).strip()
                     if (
                         len(cand_demo) >= 2
+                        and not re.match(
+                            r"^(?:仍是|还是|依然|依旧|原来|刚才?|上面|前面|上次|同一)",
+                            cand_demo,
+                        )
                         and not _is_generic_store_phrase(cand_demo)
                         and not _is_metric_or_generic_cand(cand_demo)
                         and cand_demo not in _generic_st_stems
@@ -873,6 +1094,45 @@ def _advisor_question_scope(
                     raw_st = _lead_verb_re.sub("", raw_st).strip()
                     if not _is_generic_store_phrase(raw_st):
                         st_cand = raw_st
+                if not st_cand:
+                    loc_m = re.search(
+                        r"在\s*([\u4e00-\u9fa5A-Za-z0-9·_-]{2,16}?)\s*"
+                        r"(?:的(?:净?销售额?|净销|销量|销售额?|毛利|退货|库存|应收|欠款)|"
+                        r"卖了?|销了?|销售|出了?|走了?|发了?|开了?)",
+                        msg_for_store,
+                    )
+                    if loc_m:
+                        cand_loc = _lead_verb_re.sub("", loc_m.group(1)).strip()
+                        if (
+                            cand_loc
+                            and not _is_generic_store_phrase(cand_loc)
+                            and not _is_metric_or_generic_cand(cand_loc)
+                            and not any(
+                                gw in cand_loc
+                                for gw in (
+                                    "电脑",
+                                    "本机",
+                                    "本地",
+                                    "内网",
+                                    "离线",
+                                    "账本",
+                                    "台账",
+                                    "系统",
+                                    "仓库",
+                                    "库里",
+                                    "主仓",
+                                    "所有",
+                                    "全部",
+                                    "各家",
+                                    "各个",
+                                    "公司",
+                                    "团队",
+                                    "渠道",
+                                )
+                            )
+                            and not any(ch in _bad_stem_chars for ch in cand_loc)
+                        ):
+                            st_cand = cand_loc
             if st_cand:
                 return (
                     filters,
@@ -888,9 +1148,12 @@ def _advisor_question_scope(
                 if st_nm:
                     msg_no_store = msg_no_store.replace(st_nm, " ")
                     msg_no_store = msg_no_store.replace(st_nm.replace("·", ""), " ")
-            # 剥离指代门店前缀（如“那这家店的乌梅汤卖了多少钱？”“还是这家，椰蓉面包卖了几箱？”）
+            # 剥离指代门店前缀（如“那这家店的乌梅汤…”“仍是那家门店，…”“还是原来那个客户，…”）
             msg_no_store = re.sub(
-                r"(?:(?:还是这家|还是那家|同一家)(?:门店|店|客户)?|(?:同一|原|这家|那家|该|此|这个|那个)(?:门店|店|客户))(?:的)?[，,\s]*",
+                r"(?:^\s*(?:那|那么|另外|还有)\s*)?"
+                r"(?:(?:仍是|还是|依然是|依旧是|就刚说的|刚才说的|刚说的)?(?:原来)?"
+                r"(?:(?:同一家|还是这家|还是那家|这家|那家|这间|那间)(?:门店|店|超市|便利店|客户)?|"
+                r"(?:同一|原|该|此|这个|那个)(?:门店|店|超市|便利店|客户)))(?:的)?[，,\s]*",
                 " ",
                 msg_no_store,
             )
@@ -914,8 +1177,9 @@ def _advisor_question_scope(
                     prod_m = re.search(
                         r"(?:商品|单品|货品|产品|品项)"
                         r"([\u4e00-\u9fa5A-Za-z0-9·-]{2,14})"
-                        r"(?=(?:的?(?:毛利一?|毛利率|净销售额?|净销|销售额?|销量|退货额?|"
-                        r"销退率?|库存|进价|成本|单价|动销|铺货|应收账款|应收余额|应收|欠款)))",
+                        r"(?=(?:的?(?:毛利一?|毛利率|利润率?|净利|利润|净销售额?|净销|销售额?|营业额|营收|销量|退货额?|"
+                        r"销退率?|库存|进价|成本|单价|动销|铺货|应收账款|应收余额|应收|应付账款|应付|"
+                        r"赊销(?:欠款|款|额|金额)?|赊欠(?:金额|额|款)?|赊账|挂账|账款|货款|尾款|欠款|欠账|欠钱|欠条|账期|催款|回款|收款)))",
                         msg_no_store,
                     )
                     if prod_m:
@@ -933,39 +1197,178 @@ def _advisor_question_scope(
                             rem = re.sub(r"^(?:卖|销售)\s*", "", rem).strip()
                         rem = _lead_verb_re.sub("", rem).strip()
                         rem = re.sub(r"^[\s，,。：:的在里中]+", "", rem).strip()
-                        _qty_unit_pat = (
-                            r"(?:货|量|钱|元|块|箱|件|瓶|包|盒|袋|提|罐|桶|听|条|单|笔)?"
+                        # 2a-0) 显式范围限定：「只看玫瑰露，…」「只查玫瑰露，…」「单看乌梅汤…」
+                        only_m = re.search(
+                            r"(?:只看|只查|只算|只统计|单看|单查|仅看|仅查|光看|光查|针对|关于)\s*"
+                            r"([\u4e00-\u9fa5A-Za-z0-9·-]{2,14}?)"
+                            r"(?:(?:这款|这个|那款)?(?:产品|商品|单品|品项|货品|货))?"
+                            r"(?=[，,。？！\s]|的|$)",
+                            msg_no_store,
                         )
-                        # 2a) 前置宾语：「<未知品> + 指标/卖了多少/卖了几箱/这款产品有多少应收」
-                        qual_m = re.match(
-                            r"^([\u4e00-\u9fa5A-Za-z0-9·-]{2,14}?)\s*"
-                            r"(?:(?:这款|这个|那款|该|此)?(?:产品|商品|单品|品项|货品)?\s*"
-                            r"(?:还有|一共|总共|目前|账上)?(?:有多少|还有多少|差多少|欠多少)?\s*"
-                            r"(?:的)?(?:净?销售额?|净销|毛利一?|毛利率|退货额?|销退率?|进货额?|销量|销售量|动销|库存|应收账款|应收余额|应收款?|欠款额?|欠款|回款)"
-                            r"|(?:一共|总共|合计|累计|最近)?(?:卖了?(?:多少|几)"
-                            + _qty_unit_pat
-                            + r"|卖出去(?:多少|几)"
-                            + _qty_unit_pat
-                            + r"|卖出(?:多少|几)"
-                            + _qty_unit_pat
-                            + r"|销了?(?:多少|几)"
-                            + _qty_unit_pat
-                            + r"|销售了?(?:多少|几)"
-                            + _qty_unit_pat
-                            + r"|卖得?(?:怎么样|如何|好不好|好吗)|"
-                            r"出了?(?:多少|几)"
-                            + _qty_unit_pat
-                            + r"|出货(?:多少|几)"
-                            + _qty_unit_pat
-                            + r"|走了?(?:多少|几)"
-                            + _qty_unit_pat
-                            + r"|赚了?多少|退了?(?:多少|几)"
-                            + _qty_unit_pat
-                            + r"|进了?(?:多少|几)"
-                            + _qty_unit_pat
-                            + r"))",
-                            rem,
+                        if only_m:
+                            cand_only = _lead_verb_re.sub("", only_m.group(1)).strip()
+                            if (
+                                not _is_metric_or_generic_cand(cand_only)
+                                and not _is_generic_store_phrase(cand_only)
+                                and not any(ch in _bad_stem_chars for ch in cand_only)
+                            ):
+                                prod_cand = cand_only
+                        # 2a) 前置宾语与商品限定正向熔断：按子句核查，未建档商品一律澄清
+                        _prod_scope_boundary_pat = (
+                            r"(?:的|[，,\s]|"
+                            r"(?:这款|这个|那款|那个|该|此|这|那)(?:产品|商品|单品|品项|货品|品|货|笔款?|单|批)|"
+                            r"现在|目前|当前|最近|近期|今年|本月|上月|今天|昨天|在|里|上|那边|这边|对方|我们|咱们|公司|客户|门店|厂家|供应商|账上|账面|库里|"
+                            r"还有|一共|总共|合计|累计|有(?:没有)?|没(?:有)?|曾(?:经)?|是否|能(?:不能|否)?|可(?:以|否)?|还(?:有|没|欠|差|剩|能|了)?|剩(?:下|余|多少)?|都|也|只|已经|已|未|"
+                            r"净?销售额?|毛销售额?|净销|毛销|营收|营业额|毛利一?|毛利率|利润率?|净利|利润|"
+                            r"退货|退单|退回|退了|退过|销退|进货|进过|进了|进价|拿货|拿过|采购|成本|单价|"
+                            r"出货|出库|出了|出过|走了|发了|发货|发过|卖|好卖|不好卖|好不好卖|畅销|滞销|销|成交|开单|订单|动销|铺货|复购|库存|在库|临期|缺货|断货|"
+                            r"应收|应付|赊销|赊账|赊欠|挂账|挂着|欠款|欠账|欠钱|欠不欠|欠条|欠了|欠过|赊了|挂了|差了|压了|压着|"
+                            r"账款|货款|尾款|账期|账龄|回款|收款|收到|收回|催款|催收|结清|结了|结算|还钱|还清|逾期|坏账|赚了|亏了)"
                         )
+                        _prod_scope_predicate_re = re.compile(
+                            r"(?:净?销售额?|毛销售额?|净销|毛销|营收|营业额|毛利一?|毛利率|利润率?|净利|利润|"
+                            r"退货|退单|退回|退了|退过货?|销退|进货|进过货|进了|拿货|拿过货|采购|进价|成本|单价|"
+                            r"出货|出库|出了|出过(?:货|库)?|发了|发货|发过货|走了|卖了?|卖出去|卖出|卖过|卖得|好卖|不好卖|好不好卖|畅销|滞销|销了?|销售了?|销过|成交|"
+                            r"动销|铺货|库存|在库|临期|缺货|断货|还剩|剩(?:下|余|多少)|(?:还)?有(?:没有|多少)?货|没货|这货|压了?(?:多少)?货|压货|"
+                            r"应收|应付|赊销|赊账|赊欠|挂账|挂(?:着|了)|欠款|欠账|欠钱|欠不欠|欠条|欠(?:着|了|过|多少)?|欠.{0,6}钱|"
+                            r"账款|货款|尾款|账龄|账期|回款|收款|收到钱|收回来|催款|催收|未结清|结清|还了|还钱|还清|"
+                            r"压.{0,6}款|(?:账|款)还能收|逾期|坏账|赚了?多少|亏了?多少|客诉|投诉|报损|损耗|陈列)"
+                            r"(?!(?:提升|策略|方案|培训|代表|人员|团队|部门))"
+                        )
+                        _prod_time_prefix_re = re.compile(
+                            r"^(?:今天|今日|昨天|昨日|前天|本月|当月|这个月|这月|上月|上个月|本周|这周|上周|上星期|"
+                            r"今年|去年|最近|近期|目前|现在|当前|眼下|本期|当期|上期|"
+                            r"公司|全公司|咱们公司|我们公司|全盘|整体|全部|所有)[，,\s的]*"
+                        )
+                        _non_prod_topic_clause_re = re.compile(
+                            r"(?:云|联网|外网|外传|外发|本机|本地|离线|内网|积分|扣分|扣费|付费|免费|润色|"
+                            r"全公司|全盘|整体|总体|全部|所有|不限|切换|换个|换一|刚才|上面|上一|接上|顺着|沿用|照着|就着|延续|"
+                            r"继续|接着|开始|另外|此外|还有|新问题|重新问|你好|您好|请问|谢谢|对比|相比|环比|同比|参照|基准|着看|"
+                            r"话题|顺便|其实|总之|一般|通常|正常|平均|综合|讲真|说实话|老实说|"
+                            r"打住|叫停|喊停|算了|免了|免谈|免提|拉倒|作罢|罢了|省了|费用|数据|销售|生意|门店|客户|利润|成本|"
+                            r"[不没未别莫勿甭我你他她它咱这那哪谁啥怎为还也都很太更最先再就才只光单有是能可会要想定让给把被跟和与同对从在按比但而所因若如])"
+                        )
+                        _topic_follow_question_re = re.compile(
+                            r"(?:多少|几|怎么|如何|怎样|多不多|高不高|好不好|有没有|还有|还欠|欠着|压了|客诉|[吗呢？?])"
+                        )
+                        qual_m = None
+                        if not prod_cand:
+                            raw_rem_cls = [
+                                c.strip()
+                                for c in re.split(r"[，,；;。！？!\n]+", rem)
+                                if c.strip()
+                            ]
+                            merged_rem_cls: list[str] = []
+                            idx_rc = 0
+                            while idx_rc < len(raw_rem_cls):
+                                cur_rc = raw_rem_cls[idx_rc]
+                                cur_rc_norm = _lead_verb_re.sub("", cur_rc).strip()
+                                keep_short_q = (
+                                    "那",
+                                    "这",
+                                    "哪",
+                                    "什",
+                                    "怎",
+                                    "还",
+                                    "具体",
+                                    "名单",
+                                    "原因",
+                                    "建议",
+                                )
+                                if not cur_rc_norm.startswith(keep_short_q):
+                                    cur_rc_norm = re.sub(
+                                        r"(?:的(?:情况|表现|数据)|呢|呀|啊|这块|这边)$",
+                                        "",
+                                        cur_rc_norm,
+                                    ).strip()
+                                has_topic_pron_tail = bool(
+                                    re.search(
+                                        r"(?:这款|这个|那款|那个|该|此)(?:产品|商品|单品|品项|货品|品|货)$",
+                                        cur_rc,
+                                    )
+                                )
+                                has_next_pron_head = (idx_rc + 1) < len(raw_rem_cls) and bool(
+                                    re.match(
+                                        r"^(?:这款|这个|那款|那个|该|此)(?:产品|商品|单品|品项|货品|品|货)",
+                                        raw_rem_cls[idx_rc + 1],
+                                    )
+                                )
+                                is_bare_prod_topic = (
+                                    (idx_rc + 1) < len(raw_rem_cls)
+                                    and 2 <= len(cur_rc_norm) <= 10
+                                    and not _is_metric_or_generic_cand(cur_rc_norm)
+                                    and not _is_generic_store_phrase(cur_rc_norm)
+                                    and not any(ch in _bad_stem_chars for ch in cur_rc_norm)
+                                    and not _prod_scope_predicate_re.search(cur_rc_norm)
+                                    and (
+                                        has_next_pron_head
+                                        or (
+                                            idx_rc == 0
+                                            and not _non_prod_topic_clause_re.search(cur_rc_norm)
+                                            and bool(
+                                                _prod_scope_predicate_re.search(
+                                                    raw_rem_cls[idx_rc + 1]
+                                                )
+                                                or _topic_follow_question_re.search(
+                                                    raw_rem_cls[idx_rc + 1]
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                                if (idx_rc + 1) < len(raw_rem_cls) and (
+                                    has_topic_pron_tail or is_bare_prod_topic
+                                ):
+                                    if (
+                                        idx_rc == 0
+                                        and is_bare_prod_topic
+                                        and not has_topic_pron_tail
+                                    ):
+                                        asked_rep_t = _extract_asked_rep_name(
+                                            session, viewer.tenant_id, body.message
+                                        )
+                                        if not (
+                                            asked_rep_t
+                                            and (
+                                                asked_rep_t in cur_rc_norm
+                                                or cur_rc_norm in asked_rep_t
+                                            )
+                                        ):
+                                            prod_cand = cur_rc_norm
+                                            break
+                                    topic_head = cur_rc if has_topic_pron_tail else cur_rc_norm
+                                    merged_rem_cls.append(f"{topic_head} {raw_rem_cls[idx_rc + 1]}")
+                                    idx_rc += 2
+                                else:
+                                    merged_rem_cls.append(cur_rc)
+                                    idx_rc += 1
+                            for rc_cl in merged_rem_cls:
+                                rc_clean = _prod_time_prefix_re.sub(
+                                    "", _lead_verb_re.sub("", rc_cl).strip()
+                                ).strip()
+                                if not rc_clean or not _prod_scope_predicate_re.search(rc_clean):
+                                    continue
+                                m_try = re.match(
+                                    rf"^([\u4e00-\u9fa5A-Za-z0-9·-]{{2,14}}?)\s*(?={_prod_scope_boundary_pat})",
+                                    rc_clean,
+                                )
+                                if m_try is not None:
+                                    cand_try = _lead_verb_re.sub("", m_try.group(1)).strip()
+                                    skip_pron = (
+                                        "我",
+                                        "你",
+                                        "咱",
+                                        "他",
+                                        "她",
+                                        "担心",
+                                        "害怕",
+                                        "觉得",
+                                        "认为",
+                                    )
+                                    if cand_try.startswith(skip_pron):
+                                        continue
+                                    qual_m = m_try
+                                    break
                         if qual_m:
                             cand_q = _lead_verb_re.sub("", qual_m.group(1)).strip()
                             asked_rep_q = _extract_asked_rep_name(
@@ -1002,20 +1405,31 @@ def _advisor_question_scope(
                                 and not any(ch in _bad_stem_chars for ch in cand_q)
                             ):
                                 prod_cand = cand_q
-                        # 2b) 动宾后置：「卖出去多少乌梅汤？」「卖了几瓶青柠汽水？」
+                        # 2b) 动宾后置与判断句：「卖出去多少乌梅汤？」「应收款有多少是玫瑰露的？」
                         if not prod_cand:
-                            post_vo = re.search(
-                                r"(?:有(?:没有)?|曾)?(?:卖出去|卖出|卖了|卖过|销售过|销售了|销了|走了|出了|出过|进过|进了|退过|退了)"
-                                r"(?:多少|几)?"
-                                r"(?:箱|件|瓶|包|盒|袋|提|罐|桶|听|条)?\s*"
-                                r"([\u4e00-\u9fa5A-Za-z0-9·-]{2,14}?)"
-                                r"(?:吗|呢|呀|啊|吧|么|没有)?[？?。！!\s]*$",
-                                rem,
-                            ) or re.search(
-                                r"(?:还有|有|欠|差)?(?:多少|几笔?)\s*"
-                                r"([\u4e00-\u9fa5A-Za-z0-9·-]{2,14}?)"
-                                r"的(?:应收账款|应收余额|应收款?|欠款额?|欠款|货款|未收|回款)",
-                                msg_no_store,
+                            post_vo = (
+                                re.search(
+                                    r"(?:(?:有(?:没有)?|曾)?(?:卖出去|卖出|卖了|销售了|销了|走了|出了|出库|发了|发货|进了|退回(?:来)?|退了)"
+                                    r"(?:多少|几)"
+                                    r"|(?:有(?:没有)?|曾)?(?:卖过|销售过|出过|进过|退过)(?:多少|几)?)"
+                                    r"(?:箱|件|瓶|包|盒|袋|提|罐|桶|听|条)?\s*"
+                                    r"([\u4e00-\u9fa5A-Za-z0-9·-]{2,14}?)"
+                                    r"(?:吗|呢|呀|啊|吧|么|没有)?[？?。！!\s]*$",
+                                    rem,
+                                )
+                                or re.search(
+                                    r"(?:还有|有|欠|赊|差)?(?:多少|几笔?)\s*"
+                                    r"([\u4e00-\u9fa5A-Za-z0-9·-]{2,14}?)"
+                                    r"的(?:应收账款|应收余额|应收款?|应付账款|赊销(?:欠款|款|额|金额)?|赊欠(?:金额|额|款)?|赊账|挂账|欠款额?|欠款|欠账|账款|货款|尾款|未收|回款)",
+                                    msg_no_store,
+                                )
+                                or re.search(
+                                    r"(?:应收账款|应收余额|应收款?|应付账款|赊销(?:欠款|款|额|金额)?|赊欠(?:金额|额|款)?|赊账|挂账|欠款额?|欠款|欠账|账款|货款|尾款|毛利一?|退货额?|销退|净?销售额?|销量)"
+                                    r"[^，,。？！]{0,10}?(?:是|属于)\s*"
+                                    r"([\u4e00-\u9fa5A-Za-z0-9·-]{2,14}?)"
+                                    r"的(?:吗|呢|呀|啊|么)?[？?。！!\s]*$",
+                                    msg_no_store,
+                                )
                             )
                             if post_vo:
                                 cand_vo = _lead_verb_re.sub("", post_vo.group(1)).strip()
@@ -1047,10 +1461,10 @@ def _advisor_question_scope(
                                     and not any(ch in _bad_stem_chars for ch in cand_vo)
                                 ):
                                     prod_cand = cand_vo
-                        # 2c) 显式换品短问：「那换个品，青梅汁呢」「换查青梅汁」
+                        # 2c) 显式换品短问：「那换个品，青梅汁呢」「这家店改成桂圆露呢？」
                         if not prod_cand and is_explicit_prod_switch:
                             sw_p = re.search(
-                                r"(?:换个|换一款|换一个|另查|改查|换成|换查|改看|换看)"
+                                r"(?:换个|换一款|换一个|另查|改查|换成|改成|改为|换为|换查|改看|换看)"
                                 r"(?:品|商品|单品|货品|产品|品项)?[，,：:\s]*"
                                 r"([\u4e00-\u9fa5A-Za-z0-9·-]{2,14}?)"
                                 r"(?:呢|吗|呀|啊|怎么样|如何)?[？?。！!\s]*$",
@@ -1076,7 +1490,7 @@ def _advisor_question_scope(
             subj_cand: str | None = None
             poss_m = re.search(
                 r"(?:^|[，,。？！\s“\"「])([\u4e00-\u9fa5A-Za-z0-9·]{2,16})"
-                r"的(?:净?销售额?|净销|毛利一?|毛利率|退货额?|销退率?|进货额?|销量|动销|库存|应收账款|应收余额|应收|欠款|回款)",
+                r"的(?:净?销售额?|净销|营业额|营收|毛利一?|毛利率|利润率?|净利|利润|退货额?|销退率?|进货额?|销量|动销|库存|应收账款|应收余额|应收|欠款|欠条|账款|货款|尾款|账期|回款|收款)",
                 clean_msg,
             )
             if poss_m:
@@ -1950,8 +2364,8 @@ def build_cockpit_router(
             and pre_turn_age_sec is not None
             and 0.0 <= float(pre_turn_age_sec) <= 600.0
         )
-        explicit_restriction_reset = _advisor_router.is_explicit_restriction_reset_utterance(
-            body.message
+        topic_reset, unlock_remote, unlock_paid = (
+            _advisor_router.parse_explicit_restriction_unlocks(body.message)
         )
         prev_has_restriction = bool(
             body.prev_scope is not None
@@ -1963,7 +2377,7 @@ def build_cockpit_router(
         )
         inherit_prev_restrictions = bool(
             has_fresh_prev_scope
-            and not explicit_restriction_reset
+            and not topic_reset
             and (
                 prev_has_restriction
                 or pre_turn.inherited_context
@@ -1974,24 +2388,29 @@ def build_cockpit_router(
             )
         )
         inh_scope = body.prev_scope if inherit_prev_restrictions else None
+        inh_remote = bool(inh_scope is not None and inh_scope.forbid_remote and not unlock_remote)
+        inh_paid = bool(inh_scope is not None and inh_scope.forbid_paid and not unlock_paid)
+        inh_polish = bool(
+            inh_scope is not None
+            and inh_scope.forbid_polish
+            and not (unlock_remote and unlock_paid)
+        )
         sticky_forbid_remote = bool(
-            body.forbid_remote
-            or utt_directives.forbid_remote
-            or (inh_scope is not None and inh_scope.forbid_remote)
+            body.forbid_remote or utt_directives.forbid_remote or inh_remote
         )
-        sticky_forbid_paid = bool(
-            sticky_forbid_remote
-            or body.forbid_paid
-            or utt_directives.forbid_paid
-            or (inh_scope is not None and inh_scope.forbid_paid)
-        )
+        sticky_forbid_paid = bool(body.forbid_paid or utt_directives.forbid_paid or inh_paid)
         sticky_forbid_polish = bool(
             sticky_forbid_remote
             or sticky_forbid_paid
             or body.forbid_polish
             or utt_directives.forbid_polish
             or utt_directives.forbid_analysis
-            or (inh_scope is not None and inh_scope.forbid_polish)
+            or (
+                inh_polish
+                and (
+                    sticky_forbid_remote or sticky_forbid_paid or not (unlock_remote or unlock_paid)
+                )
+            )
         )
         turn_forbid_remote = bool(channel == "local" or sticky_forbid_remote)
         turn_forbid_paid = bool(turn_forbid_remote or sticky_forbid_paid)
@@ -2031,9 +2450,14 @@ def build_cockpit_router(
                     read_only=True,
                     statement_timeout_ms=ADVISOR_STATEMENT_TIMEOUT_MS,
                 ) as session:
-                    resolved = _resolve_from_query(session, eff_viewer, f)
+                    top_resolved = _resolve_from_query(session, eff_viewer, f)
+                    top_orig_filters = {
+                        "period_start": top_resolved.period_start,
+                        "period_end": top_resolved.period_end,
+                        "as_of_date": top_resolved.as_of_date,
+                    }
                     resolved, previous_store, clarification = _advisor_question_scope(
-                        session, eff_viewer, resolved, body, pre_turn
+                        session, eff_viewer, top_resolved, body, pre_turn
                     )
                     if clarification:
                         response.headers["Cache-Control"] = "no-store"
@@ -2357,6 +2781,21 @@ def build_cockpit_router(
                                                 user_id=eff_viewer.user_id,
                                                 credits_delta=refund_admin_exp,
                                             )
+                                if c_exc.code == "cloud_submit_duplicate_inflight":
+                                    ex_dup = c_exc.extra if isinstance(c_exc.extra, dict) else {}
+                                    dup_req = str(ex_dup.get("req_id") or "").strip()
+                                    dup_note = f"（请求号 {dup_req}）" if dup_req else ""
+                                    return draft.model_copy(
+                                        update={
+                                            "route_decision": "local_free",
+                                            "disclosure": (
+                                                draft.disclosure
+                                                + f" · 上一笔同范围云端请求{dup_note}"
+                                                "受理与费用状态待核，为防重复扣费暂未重复提交，"
+                                                "已先直出本机账本数字"
+                                            ).strip(" ·"),
+                                        }
+                                    )
                                 if c_exc.code == "tariff_changed":
                                     ex = c_exc.extra if isinstance(c_exc.extra, dict) else {}
                                     ex_cv = ex.get("config_version") or ex.get(
@@ -2763,15 +3202,14 @@ def build_cockpit_router(
                                                             engine=app_engine(),
                                                         ) as job_sess:
                                                             ca_mod = _cloud_advisor
-                                                            tot_cap = (
-                                                                adv_cfg.per_user_daily_credit_cap
-                                                            )
-                                                            cap_locked_ok = _lock_daily_cap(
+                                                            cap_locked_ok = _lock_cloud_daily_cap(
                                                                 job_sess,
                                                                 tenant_id=eff_viewer.tenant_id,
                                                                 user_id=eff_viewer.user_id,
                                                                 need_credits=need_c,
-                                                                total_daily_cap=tot_cap,
+                                                                total_daily_cap=(
+                                                                    adv_cfg.per_user_daily_credit_cap
+                                                                ),
                                                                 std_tariff=std_price,
                                                                 exp_tariff=exp_price,
                                                             )
@@ -2796,6 +3234,7 @@ def build_cockpit_router(
                                                                     cloud_content_epoch=content_epoch,
                                                                     data_import_epoch=data_import_epoch,
                                                                     followup_focus=eff_followup_focus,
+                                                                    orig_filters=top_orig_filters,
                                                                 )
                                                         if not cap_locked_ok:
                                                             cap_ex_msg = (
@@ -3151,6 +3590,7 @@ def build_cockpit_router(
                                                             data_import_epoch=data_import_epoch,
                                                             reserved_auto_standard_credits=std_price,
                                                             followup_focus=eff_followup_focus,
+                                                            orig_filters=top_orig_filters,
                                                         )
                                                     trig_auto = "auto_standard_rule"
                                                     result = draft.model_copy(
@@ -3370,6 +3810,7 @@ def build_cockpit_router(
                                                                 data_import_epoch=data_import_epoch,
                                                                 reserved_admin_auto_expert_credits=exp_price,
                                                                 followup_focus=eff_followup_focus,
+                                                                orig_filters=top_orig_filters,
                                                             )
                                                         trig_admin = "admin_auto_expert"
                                                         eng_pend = "cloud_expert_pending"

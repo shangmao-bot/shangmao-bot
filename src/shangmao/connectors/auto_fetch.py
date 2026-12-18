@@ -1,4 +1,4 @@
-"""统一 10 大 ERP 自动抓取编排引擎（自动登录换令牌 → 分页拉数 → 无损转译 → 一键入库）。
+"""统一 11 大 ERP 自动抓取编排引擎（自动登录换令牌 → 分页拉数 → 无损转译 → 一键入库）。
 
 安全与架构不变量：
 - 支持中英文别名识别（如「舟谱」→ `zhoupu`、「拉卡拉」→ `lakala`）；
@@ -48,6 +48,12 @@ from shangmao.ingest.tabular_importer import ImportSummary, import_package, prec
 
 AuthKind = Literal["jwt_browser", "direct_password", "session_capture", "local_package"]
 MaturityLevel = Literal["verified_ready", "session_capture", "experimental"]
+_CN_TZ = timezone(timedelta(hours=8))
+
+
+def _beijing_today() -> date:
+    """统一返回中国北京时间（UTC+8）营业日，防止非东八区主机（如美西 Windows）抓取截数差一天。"""
+    return datetime.now(_CN_TZ).date()
 
 _TENANT_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:@-]{0,63}$")
 _METADATA_HOSTS = frozenset(
@@ -139,6 +145,34 @@ FETCHER_SPECS: tuple[FetcherSpec, ...] = (
         required_fields=("host", "account", "password"),
         optional_fields=(),
         notes="纯 Python 标准库直连企业专属地址 XML 只读接口，拉取毛利明细、分仓库存与客户资料",
+    ),
+    FetcherSpec(
+        system_id="haobangni",
+        display_name="好帮你 D 系列（奋德 ERP）",
+        aliases=(
+            "haobangni",
+            "haobangni-d",
+            "haobangni_erp",
+            "hbn",
+            "fende",
+            "好帮你",
+            "好帮你d",
+            "好帮你d系列",
+            "奋德",
+            "奋德好帮你",
+        ),
+        auth_kind="direct_password",
+        maturity="verified_ready",
+        script_rel="fetchers/haobangni/haobangni_auto_refresh.py",
+        default_host="",
+        allowed_host_suffixes=(),
+        allow_http_host=True,
+        required_fields=("host", "account", "password"),
+        optional_fields=(),
+        notes=(
+            "纯 Python 标准库直连好帮你 D 系列 REST 只读接口（SHA-1 登录 + MD5 防重放签名），"
+            "自动分页拉取销售明细/退货/折扣、实时分仓库存、客户档案及应收/应付/回款/采购/费用 8 表"
+        ),
     ),
     FetcherSpec(
         system_id="guanjiapo-a8",
@@ -557,7 +591,9 @@ def resolve_fetcher_spec(name: str) -> FetcherSpec:
             if key == norm:
                 return spec
     available = ", ".join(f"{s.system_id}({s.display_name})" for s in FETCHER_SPECS)
-    raise ValueError(f"未识别的 ERP 系统「{name}」。当前已内置 10 个抓取器：{available}")
+    raise ValueError(
+        f"未识别的 ERP 系统「{name}」。当前已内置 {len(FETCHER_SPECS)} 个抓取器：{available}"
+    )
 
 
 def token_config_path(home_dir: Path, system_id: str) -> Path:
@@ -640,7 +676,7 @@ def _read_session_status(home_dir: Path, spec: FetcherSpec) -> dict[str, Any]:
 
 
 def list_fetchers_status(home_dir: Path, repo_root: Path | None = None) -> list[dict[str, Any]]:
-    """列出全部 10 个内置 ERP 抓取器及其成熟度分级与本地登录态。"""
+    """列出全部内置 ERP 抓取器及其成熟度分级与本地登录态。"""
     try:
         fetchers_root = find_repo_fetchers_root(repo_root)
     except FileNotFoundError:
@@ -1013,6 +1049,18 @@ def _build_ephemeral_config(
                 "password": creds.password,
             },
         }
+    if spec.system_id == "haobangni":
+        if not validated_host or not creds.account or not creds.password:
+            raise ValueError("好帮你 D 系列需要系统地址、账号和密码")
+        return {
+            "data_source": "haobangni",
+            "fetch_days": fetch_days,
+            "haobangni": {
+                "base_url": validated_host.rstrip("/"),
+                "username": creds.account,
+                "password": creds.password,
+            },
+        }
     if spec.system_id == "qince":
         if not creds.erp_tenant or not creds.account or not creds.password:
             raise ValueError("勤策 SFA 需要企业账号、用户名和密码")
@@ -1143,7 +1191,7 @@ def run_auto_fetch(
     spec = resolve_fetcher_spec(system)
     safe_tenant = validate_tenant_id(tenant_id)
 
-    eff_end = end_date or date.today().isoformat()
+    eff_end = end_date or _beijing_today().isoformat()
     default_start = (date.fromisoformat(eff_end) - timedelta(days=max(1, days))).isoformat()
     eff_start = start_date or default_start
 
@@ -1372,6 +1420,22 @@ def run_auto_fetch(
             ]
             if dry_run:
                 cmd.append("--dry-run")
+        elif spec.system_id == "haobangni":
+            assert cfg_path_for_run is not None
+            cmd = [
+                sys.executable,
+                str(script_path),
+                "--config",
+                str(cfg_path_for_run),
+                "--out-dir",
+                str(target_dir),
+                "--start-date",
+                eff_start,
+                "--end-date",
+                eff_end,
+            ]
+            if dry_run:
+                cmd.append("--dry-run")
         elif spec.system_id == "qince":
             assert cfg_path_for_run is not None
             if explicit_range:
@@ -1530,14 +1594,14 @@ def run_auto_fetch(
         # Step 3: 无损转译（实时库存快照日期默认取今日，绝不用历史 --end-date）
         live_export_range = (
             (eff_start, eff_end)
-            if spec.system_id in {"zhoupu", "zhongke-b2b", "zhuhang", "yifenxiao"}
+            if spec.system_id in {"zhoupu", "zhongke-b2b", "zhuhang", "haobangni", "yifenxiao"}
             else None
         )
         converted = _convert_bundle_for_spec(
             target_dir,
             spec=spec,
             tenant_id=safe_tenant,
-            snapshot_date_fallback=date.today().isoformat(),
+            snapshot_date_fallback=_beijing_today().isoformat(),
             allow_blocked=allow_blocked,
             export_date_range=live_export_range,
         )
@@ -1734,8 +1798,8 @@ def read_existing_bundle(
     if not snapshot_file.is_file():
         snapshot_file = bundle_dir / "receivables.csv"
     fallback = (
-        datetime.fromtimestamp(snapshot_file.stat().st_mtime, timezone(timedelta(hours=8))).date()
-        if snapshot_file.is_file() else date.today()
+        datetime.fromtimestamp(snapshot_file.stat().st_mtime, _CN_TZ).date()
+        if snapshot_file.is_file() else _beijing_today()
     )
     return _convert_bundle_for_spec(
         bundle_dir,

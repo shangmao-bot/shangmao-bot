@@ -218,19 +218,23 @@ def _query_recent_company_facts(
         )
         clauses.append("(ptag.canonical_sku = :sku OR ptag.canonical_sku IS NULL)")
         qparams["sku"] = sku
-    rows = session.execute(
-        text(
-            "SELECT DISTINCT f.fact_id, f.fact_text, f.speaker_role, f.created_at,"
-            "       c.name AS customer_name"
-            " FROM kb_company_customer_facts f"
-            " JOIN std_customers c ON c.customer_id = f.customer_id"
-            f"{tag_join}"
-            f" WHERE {' AND '.join(clauses)}"
-            " ORDER BY f.created_at DESC, f.fact_id DESC"
-            " LIMIT :lim"
-        ),
-        qparams,
-    ).mappings().all()
+    rows = (
+        session.execute(
+            text(
+                "SELECT DISTINCT f.fact_id, f.fact_text, f.speaker_role, f.created_at,"
+                "       c.name AS customer_name"
+                " FROM kb_company_customer_facts f"
+                " JOIN std_customers c ON c.customer_id = f.customer_id"
+                f"{tag_join}"
+                f" WHERE {' AND '.join(clauses)}"
+                " ORDER BY f.created_at DESC, f.fact_id DESC"
+                " LIMIT :lim"
+            ),
+            qparams,
+        )
+        .mappings()
+        .all()
+    )
     # 跨店类比（公司级多门店取证）必须另列适用条件，防止被当成单一门店专属证据
     scope_note = "" if has_store_scope else "（适用条件：公司级多门店取证，非单一门店专属证据）"
     items: list[AdvisorKnowledgeItem] = []
@@ -270,18 +274,30 @@ def _query_working_memory_summary(
     params = {"t": tenant_id, "as_of": as_of_date, "store": store_id, "sku": sku_id}
     disp_cnt = 0
     if not store_id and not sku_id:
-        disp_cnt = int(session.scalar(text(
-            "SELECT COUNT(*) FROM ont_concept_params WHERE tenant_id=:t"
-            " AND concept_key='alert_radar_disposition' AND scope_filter='ACTIVE'"
-            " AND (confirmed_at AT TIME ZONE 'Asia/Shanghai')::date <= :as_of"
-        ), params) or 0)
-    fb_cnt = int(session.scalar(text(
-        "SELECT COUNT(*) FROM diag_feedbacks f JOIN diag_snapshots s"
-        " ON s.tenant_id=f.tenant_id AND s.snapshot_id=f.snapshot_id"
-        " WHERE f.tenant_id=:t AND f.feedback_date <= :as_of"
-        " AND (CAST(:store AS text) IS NULL OR s.store_canonical_key=:store)"
-        " AND (CAST(:sku AS text) IS NULL OR s.canonical_sku=:sku)"
-    ), params) or 0)
+        disp_cnt = int(
+            session.scalar(
+                text(
+                    "SELECT COUNT(*) FROM ont_concept_params WHERE tenant_id=:t"
+                    " AND concept_key='alert_radar_disposition' AND scope_filter='ACTIVE'"
+                    " AND (confirmed_at AT TIME ZONE 'Asia/Shanghai')::date <= :as_of"
+                ),
+                params,
+            )
+            or 0
+        )
+    fb_cnt = int(
+        session.scalar(
+            text(
+                "SELECT COUNT(*) FROM diag_feedbacks f JOIN diag_snapshots s"
+                " ON s.tenant_id=f.tenant_id AND s.snapshot_id=f.snapshot_id"
+                " WHERE f.tenant_id=:t AND f.feedback_date <= :as_of"
+                " AND (CAST(:store AS text) IS NULL OR s.store_canonical_key=:store)"
+                " AND (CAST(:sku AS text) IS NULL OR s.canonical_sku=:sku)"
+            ),
+            params,
+        )
+        or 0
+    )
     parts: list[str] = []
     if disp_cnt > 0:
         parts.append(f"已有 {disp_cnt} 项历史预警处置/静默记忆生效中")
@@ -330,9 +346,8 @@ def _query_active_process_exceptions(
     items: list[AdvisorKnowledgeItem] = []
     for eid, pcode, stype, sval, reason, rbd in rows:
         title = f"已签认流程特例白名单 · {pcode}"
-        summary = (
-            f"作用域 {stype}:{sval} 已获老板签认合法豁免（复核期至 {rbd}）"
-            + (f"，原因：{reason}" if str(reason or "").strip() else "。")
+        summary = f"作用域 {stype}:{sval} 已获老板签认合法豁免（复核期至 {rbd}）" + (
+            f"，原因：{reason}" if str(reason or "").strip() else "。"
         )
         if not (_text_safe_for_role(title, role_id) and _text_safe_for_role(summary, role_id)):
             continue
@@ -429,19 +444,23 @@ def _query_scoped_verifiable_exceptions(
     if store_id and str(store_id).strip():
         sid = str(store_id).strip()
         store_tokens.add(sid.casefold())
-        vrow = session.execute(
-            text(
-                "SELECT v.customer_id, v.canonical_key, v.name, v.aliases"
-                " FROM v_canonical_customers v"
-                " WHERE v.tenant_id = :t"
-                "   AND (CAST(v.customer_id AS TEXT) = :sid"
-                "        OR v.canonical_key = :sid"
-                "        OR v.name = :sid"
-                "        OR :sid = ANY(v.aliases))"
-                " ORDER BY v.customer_id LIMIT 1"
-            ),
-            {"t": tenant_id, "sid": sid},
-        ).mappings().first()
+        vrow = (
+            session.execute(
+                text(
+                    "SELECT v.customer_id, v.canonical_key, v.name, v.aliases"
+                    " FROM v_canonical_customers v"
+                    " WHERE v.tenant_id = :t"
+                    "   AND (CAST(v.customer_id AS TEXT) = :sid"
+                    "        OR v.canonical_key = :sid"
+                    "        OR v.name = :sid"
+                    "        OR :sid = ANY(v.aliases))"
+                    " ORDER BY v.customer_id LIMIT 1"
+                ),
+                {"t": tenant_id, "sid": sid},
+            )
+            .mappings()
+            .first()
+        )
         if vrow is not None:
             for val in (vrow["customer_id"], vrow["canonical_key"], vrow["name"]):
                 if val is not None and str(val).strip():
@@ -455,8 +474,13 @@ def _query_scoped_verifiable_exceptions(
     explicit_st = str(scope_type or "").strip().lower()
     explicit_sv = str(scope_value or "").strip().casefold()
 
+    from shangmao.ontology.action_registry import ALLOWED_PROCESS_CODES
+
     out: list[AdvisorKnowledgeItem] = []
     for eid, pcode, stype, sval, reason, rbd in rows:
+        pcode_str = str(pcode or "").strip()
+        if pcode_str not in ALLOWED_PROCESS_CODES:
+            continue
         st = str(stype or "").strip().lower()
         sv = str(sval or "").strip().casefold()
         matched = bool(
@@ -468,21 +492,21 @@ def _query_scoped_verifiable_exceptions(
         )
         if not matched:
             continue
-        title = f"已签认流程特例白名单 · {pcode}"
-        summary = (
-            f"作用域 {stype}:{sval} 已获老板签认合法豁免（复核期至 {rbd}）"
-            + (f"，原因：{reason}" if str(reason or "").strip() else "。")
+        title = f"已签认流程特例白名单 · {pcode_str}"
+        summary = f"作用域 {stype}:{sval} 已获老板签认合法豁免（复核期至 {rbd}）" + (
+            f"，原因：{reason}" if str(reason or "").strip() else "。"
         )
-        out.append(
-            AdvisorKnowledgeItem(
-                kind="process_exception",
-                title=title,
-                summary=summary,
-                authority_label="Level 2 · 合法流程白名单",
-                source_ref=f"process_exception:{eid}",
-                conflict_flag=False,
-            )
+        item_obj = AdvisorKnowledgeItem(
+            kind="process_exception",
+            title=title,
+            summary=summary,
+            authority_label="Level 2 · 合法流程白名单",
+            source_ref=f"process_exception:{eid}",
+            conflict_flag=False,
         )
+        object.__setattr__(item_obj, "_process_code", pcode_str)
+        object.__setattr__(item_obj, "_scoped_as_of_date", as_of_date)
+        out.append(item_obj)
     return out
 
 
@@ -653,18 +677,23 @@ def hydrate_advisor_knowledge(
         store_id=store_id,
         sku_id=sku_id,
     )
-    checks = rules if role_id in {"boss", "finance"} else [
-        rule for rule in rules
-        if not (
-            {
-                "floor_margin_pct",
-                "zero_inversion_redline",
-                "block_overdue_credit",
-                "max_ar_days",
-            }
-            & rule.params.keys()
-        )
-    ]
+    checks = (
+        rules
+        if role_id in {"boss", "finance"}
+        else [
+            rule
+            for rule in rules
+            if not (
+                {
+                    "floor_margin_pct",
+                    "zero_inversion_redline",
+                    "block_overdue_credit",
+                    "max_ar_days",
+                }
+                & rule.params.keys()
+            )
+        ]
+    )
     findings = evaluate_judgment_conflicts(
         checks,
         gross_margin_pct=gross_margin_pct if role_id in {"boss", "finance"} else None,
@@ -726,9 +755,7 @@ def hydrate_advisor_knowledge(
             conflict_flag=is_conflict,
         )
         # 完整未截断权威禁令集：保留全文（不拼 counter_example 反例文字，避免反例顶替审批）
-        authoritative_items.append(
-            rule_item.model_copy(update={"summary": auth_summary})
-        )
+        authoritative_items.append(rule_item.model_copy(update={"summary": auth_summary}))
         if is_conflict:
             conflict_count += 1
         if added_rules >= 2 and not is_conflict:
@@ -774,9 +801,10 @@ def hydrate_advisor_knowledge(
             )
         )
 
-    cross_store_unsafe = bool(
-        str(category or "").strip() or str(sku_id or "").strip()
-    ) and not str(store_id or "").strip()
+    cross_store_unsafe = (
+        bool(str(category or "").strip() or str(sku_id or "").strip())
+        and not str(store_id or "").strip()
+    )
 
     # 3) 经 5 秒确认的公司客户事实（严格 RLS 隔离，永不读个人私库；按门店/截数日/SKU 过滤）
     if (

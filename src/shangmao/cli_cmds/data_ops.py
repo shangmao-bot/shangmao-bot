@@ -782,7 +782,7 @@ def _run_connectors_cmd(
 
 
 def _run_fetch_cmd(args: argparse.Namespace, folder: Path, parser: argparse.ArgumentParser) -> int:
-    """统一 10 大 ERP 自动抓取命令族（smb fetch list / login / run / import-bundle）。"""
+    """统一内置 ERP 自动抓取命令族（smb fetch list / login / run / import-bundle）。"""
     import getpass
 
     from shangmao.connectors.auto_fetch import (
@@ -842,6 +842,18 @@ def _run_fetch_cmd(args: argparse.Namespace, folder: Path, parser: argparse.Argu
             parser.exit(2, "--token-stdin 与 --manual 不可同时使用\n")
         if use_token_stdin and spec_id != "zhoupu":
             parser.exit(2, "--token-stdin 当前仅支持舟谱（zhoupu）JWT 令牌导入\n")
+        def _read_stdin_text() -> str:
+            buf = getattr(sys.stdin, "buffer", None)
+            if buf is not None:
+                raw_bytes = buf.read()
+                for enc in ("utf-8-sig", "gb18030"):
+                    try:
+                        return raw_bytes.decode(enc)
+                    except UnicodeDecodeError:
+                        continue
+                return raw_bytes.decode("utf-8-sig", errors="replace")
+            return sys.stdin.read().lstrip("\ufeff")
+
         if use_token_stdin:
             if sys.stdin.isatty():
                 parser.exit(
@@ -849,7 +861,7 @@ def _run_fetch_cmd(args: argparse.Namespace, folder: Path, parser: argparse.Argu
                     "--token-stdin 需要通过管道传入令牌，例如："
                     "pbpaste | uv run smb fetch login zhoupu --token-stdin\n",
                 )
-            raw_token = sys.stdin.read().strip()
+            raw_token = _read_stdin_text().strip()
             if not raw_token:
                 parser.exit(2, "--token-stdin 标准输入为空，未收到令牌\n")
             try:
@@ -866,7 +878,7 @@ def _run_fetch_cmd(args: argparse.Namespace, folder: Path, parser: argparse.Argu
             if parsed_tok.get("host"):
                 creds.host = parsed_tok["host"]
         if use_creds_stdin:
-            raw_stdin = sys.stdin.read().strip()
+            raw_stdin = _read_stdin_text().strip()
             if raw_stdin:
                 try:
                     parsed = json.loads(raw_stdin)

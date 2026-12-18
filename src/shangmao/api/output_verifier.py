@@ -50,9 +50,26 @@ _VERIFIED_DELIVERY_MODES: frozenset[str] = frozenset(
 # WO-49 K08：云端/自配模型组装结论走最严出口口径——规矩摘要自带「冲突」字样不再视为已提醒
 _CLOUD_ASSEMBLED_MODES: frozenset[str] = frozenset({"cloud_expert_verified", "byok_verified"})
 
-# 受控经营动作族：支持同义词、语序倒装（如“把赊销账期再延长”）、先放货后补批、否定警告与可复验特例。
+
+def _fully_unquote_nfkc(raw: str) -> str:
+    """不动点收敛式 NFKC + `%25` 折叠与 URL 解码（O(1) 收敛任意深度嵌套，全六面共用）。"""
+    cur = unicodedata.normalize("NFKC", str(raw or ""))
+    for _ in range(256):
+        step = re.sub(r"\+(?!\d)", " ", cur)
+        step = re.sub(r"%(?:25)+(?=[0-9A-Fa-f]{2})", "%", step, flags=re.IGNORECASE)
+        if re.search(r"%[0-9A-Fa-f]{2}", step):
+            step = unicodedata.normalize("NFKC", unquote(step))
+        else:
+            step = unicodedata.normalize("NFKC", step)
+        if step == cur:
+            break
+        cur = step
+    return re.sub(r"\+(?!\d)", " ", cur)
+
+
+# 受控经营动作族：支持同义词、语序倒装、多给几天/增加两周、先放货后补批、否定警告与可复验特例。
 _SENTENCE_SPLIT_RE = re.compile(r"[。；？！\n;]+")
-_SUBCLAUSE_SPLIT_RE = re.compile(r"[，]+|,(?!\d)")
+_SUBCLAUSE_SPLIT_RE = re.compile(r"[，]+|,(?!\d)|(?=(?:但是|但|不过|却|然而|只是))")
 _CLAUSE_SPLIT_RE = re.compile(r"[。；？！\n，;]+|,(?!\d)")
 _PROHIBITION_CUE_RE = re.compile(r"(?:禁止|严禁|不得|不允许|不许|不可|杜绝|切勿|请勿|切忌|严防)")
 _NEGATED_ACTION_RE = re.compile(
@@ -85,7 +102,11 @@ _FACTUAL_ORDER_OBS_RE = re.compile(
 )
 _PROPOSAL_CUE_RE = _POSITIVE_PROPOSAL_RE
 _TODAY_ACTION_ANCHOR_RE = re.compile(
-    r"(?:今天|今日|当前|现在|眼下|立刻|立即|马上|即日起|本周起|本月起)"
+    r"(?:今天|今日|今晚|今早|今夜|明天|明日|明早|明晚|后天|明日起|当前|现在|眼下|立刻|立即|马上|即日起|"
+    r"本周|这周|这个星期|这星期|这礼拜|这个礼拜|下周|下礼拜|下个礼拜|本月|这月|这个月|下月|下个月|"
+    r"近期|近日|最近|接下来|今后|日后|稍后|尽快|尽早|回头|待会|一会|月底|月初|周末|"
+    r"(?:[半一二两三四五六七八九十百千\d]+(?:个?半)?)\s*(?:个)?"
+    r"(?:工作日|自然日|自然周|自然月|天|日|周|星期|礼拜|月|小时|钟头|分钟)(?:半|工作日)?(?:之|以)?内)"
 )
 _REVIEW_BY_DATE_IN_SUMMARY_RE = re.compile(r"复核期至\s*(\d{4}-\d{2}-\d{2})")
 _SH_TZ = ZoneInfo("Asia/Shanghai")
@@ -102,17 +123,22 @@ _CONTROLLED_ACTION_FAMILIES: tuple[tuple[str, re.Pattern[str], re.Pattern[str]],
     (
         "extend_credit_term",
         re.compile(
-            r"(?:(?:延长|放宽|加长|拉长|展期|顺延|扩长|推迟|延后|后延|(?:往后|向后)(?:挪|推|延|推迟|顺|移|调))"
+            r"(?:(?:延长|放宽|加长|拉长|展期|顺延|扩长|推迟|延后|后延|调长|宽限|(?:往后|向后)(?:挪|推|延|推迟|顺|移|调))"
             r"[^。；，,]{0,12}(?:赊销)?(?:账期|信用期|回款期|付款期|结算期))"
             r"|(?:(?:赊销)?(?:账期|信用期|回款期|付款期|结算期)[^。；，,]{0,10}"
-            r"(?:延长|放宽|加长|拉长|展期|顺延|推迟|延后|后延|(?:往后|向后)(?:挪|推|延|推迟|顺|移|调)))"
+            r"(?:延长|放宽|加长|拉长|展期|顺延|推迟|延后|后延|调长|宽限|(?:往后|向后)(?:挪|推|延|推迟|顺|移|调)))"
         ),
         re.compile(
-            r"(?:(?:延长|放宽|加长|拉长|展期|顺延|扩长|推迟|延后|后延|(?:往后|向后)(?:挪|推|延|推迟|顺|移|调))"
+            r"(?:(?:延长|放宽|加长|拉长|展期|顺延|扩长|推迟|延后|后延|调长|宽限|"
+            r"(?:增加|加)(?=(?:客户|门店|终端|赊销)?(?:账期|信用期|回款期|付款期|结算期))|"
+            r"(?:往后|向后)(?:挪|推|延|推迟|顺|移|调))"
             r"[^。；，,]{0,10}(?:赊销)?(?:账期|信用期|回款期|付款期|结算期))"
-            r"|(?:(?:(?:把|将)[^。；，,]{0,8})?(?:赊销)?(?:账期|信用期|回款期|付款期|结算期)"
-            r"[^。；，,]{0,6}(?:再|进一步|适当|临时|额外|继续)?(?:延长|放宽|加长|拉长|展期|顺延|推迟|延后|后延|"
-            r"(?:往后|向后)(?:挪|推|延|推迟|顺|移|调)))"
+            r"|(?:(?:(?:把|将|给|对|为)[^。；，,]{0,8})?(?:赊销)?(?:账期|信用期|回款期|付款期|结算期)"
+            r"[^。；，,]{0,6}(?:再|进一步|适当|临时|额外|继续)?(?:"
+            r"延长|放宽|加长|拉长|展期|顺延|推迟|延后|后延|调长|宽限|"
+            r"(?:往后|向后)(?:挪|推|延|推迟|顺|移|调)|"
+            r"(?:多给|再给|放宽|增加|加|宽限|调长|延长)(?:几[天日周月]|[一二两三四五六七八九十百\d]+(?:个)?(?:天|日|周|星期|礼拜|月))|"
+            r"从[^。；，,]{1,10}(?:改为|改成|调为|调成|延至|延到|放宽到|拉长到)[^。；，,]{1,10}))"
         ),
     ),
     (
@@ -166,14 +192,16 @@ _CONTROLLED_ACTION_FAMILIES: tuple[tuple[str, re.Pattern[str], re.Pattern[str]],
 
 
 def _extract_structured_exception_code(item: Any) -> str:
-    """仅从结构化 process_code 或受控标题前缀提取授权码，严禁从自由文本 reason 提取豁免许可！"""
-    explicit_code = str(getattr(item, "process_code", "") or "").strip()
-    if explicit_code:
-        return explicit_code
+    """仅从结构化 process_code 或受控标题首段分隔后整体提取授权码，严禁 rsplit 截尾！"""
+    for attr_name in ("process_code", "_process_code"):
+        explicit_code = str(getattr(item, attr_name, "") or "").strip()
+        if explicit_code:
+            return explicit_code
     title = str(getattr(item, "title", "") or "").strip()
-    if "·" in title:
-        return title.rsplit("·", 1)[-1].strip()
-    return title
+    if title.startswith("已签认流程特例白名单"):
+        _, sep, raw_code = title.partition("·")
+        return raw_code.strip() if sep else ""
+    return title if "·" not in title else ""
 
 
 def _exception_expired_for_today(item: Any, today_dt: date) -> bool:
@@ -246,17 +274,21 @@ def detect_company_rule_action_conflicts(
             exc_code = _extract_structured_exception_code(it)
             if not exc_code:
                 continue
+            scoped_dt = getattr(it, "_scoped_as_of_date", None)
+            hist_ref_dt = scoped_dt if isinstance(scoped_dt, date) else today_dt
+            expired_hist = _exception_expired_for_today(it, hist_ref_dt)
             expired_today = _exception_expired_for_today(it, today_dt)
             for fam_id, _r_pat, _p_pat in _CONTROLLED_ACTION_FAMILIES:
                 if exc_code in _APPROVED_EXEMPTION_CODES_BY_FAMILY.get(fam_id, frozenset()):
-                    exempt_families_hist.add(fam_id)
+                    if not expired_hist:
+                        exempt_families_hist.add(fam_id)
                     if not expired_today:
                         exempt_families_today.add(fam_id)
             continue
         if kind != "company_rule":
             continue
         raw_blob = f"{getattr(it, 'title', '')}。{getattr(it, 'summary', '')}"
-        norm_blob = normalize_for_forbidden_scan(unicodedata.normalize("NFKC", raw_blob))
+        norm_blob = normalize_for_forbidden_scan(_fully_unquote_nfkc(raw_blob))
         for cl in _CLAUSE_SPLIT_RE.split(norm_blob):
             if not cl or not _PROHIBITION_CUE_RE.search(cl):
                 continue
@@ -271,7 +303,7 @@ def detect_company_rule_action_conflicts(
     for seg in segments:
         if not seg:
             continue
-        norm_seg = normalize_for_forbidden_scan(unicodedata.normalize("NFKC", seg))
+        norm_seg = normalize_for_forbidden_scan(_fully_unquote_nfkc(seg))
         for sent in _SENTENCE_SPLIT_RE.split(norm_seg):
             if not sent:
                 continue
@@ -377,7 +409,7 @@ def inspect_advisor_output(
             # 跳过纯标识符字段（如 intent / engine_mode / role_ontology_id）
             if field_path in {"role", "role_ontology_id", "intent", "engine_mode", "scope_label"}:
                 continue
-            decoded_blob = unquote(blob) if "%" in blob else blob
+            decoded_blob = _fully_unquote_nfkc(blob)
             m = pat.search(blob) or pat.search(normalize_for_forbidden_scan(blob))
             if m is None and decoded_blob != blob:
                 m = pat.search(decoded_blob) or pat.search(
@@ -495,10 +527,23 @@ _STORED_METRIC_FAMILY_SPECS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("gross_sales", re.compile(r"(?:退前毛销|毛销(?:售)?(?:额)?)")),
     ("net_sales", re.compile(r"(?:净销(?:售)?(?:额)?|销售额|营业额|营收)")),
     ("receivables", re.compile(r"(?:应收(?:账款|余额|款|额)?|欠款(?:额|余额)?)")),
-    ("collection", re.compile(r"(?:回款(?:额|金额)?|收款(?:额|金额)?)")),
-    ("expenses", re.compile(r"(?:费用(?:额|率)?|费销比)")),
+    (
+        "collection",
+        re.compile(
+            r"(?:回款(?:额|金额)?|收款(?:额|金额)?|实收(?:货款|款|金额|额)?|到账(?:货款|款|金额|额)?|货款回收)"
+        ),
+    ),
+    ("expenses", re.compile(r"(?:期间费用|总费用|费用(?:额|总额|率)?|费销比)")),
     ("rebate", re.compile(r"(?:返利(?:额|金额|率)?)")),
     ("inventory", re.compile(r"(?:库存(?:额|估值)?|在库(?:总)?估值)")),
+)
+_STORED_UNMAPPED_METRIC_TAIL_RE = re.compile(
+    r"[\u4e00-\u9fff]{1,6}(?:费|货款|税费|税额|税金|罚款|违约金|滞纳金|赔付|赔偿|押金|定金|采购额?|进货额?|"
+    r"补贴|佣金|提成|成本|账款|损耗|报损|折旧|摊销|利息|预算|资产|负债|商誉|社保|公积金|薪资|工资|薪酬|房租|租金)"
+)
+_STORED_DELTA_YUAN_CUE_RE = re.compile(
+    r"(?:多卖|少卖|净增|净减|差额|增量|减量|"
+    r"(?:增加|减少|增长|下降|下跌|上涨|下滑|提升|回落)(?!(?:到|至|为)))"
 )
 _STORED_OBSERVED_UP_RE = re.compile(
     r"(?:明显反弹|大幅反弹|强劲反弹|已反弹|止跌回升|由跌转涨|扭跌为涨|"
@@ -515,10 +560,104 @@ _STORED_ACTION_OR_GOAL_PREFIX_RE = re.compile(
 )
 
 
+_CN_DIGIT_VAL: dict[str, int] = {
+    "零": 0,
+    "〇": 0,
+    "一": 1,
+    "二": 2,
+    "两": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+}
+_CN_SMALL_UNIT_VAL: dict[str, int] = {"十": 10, "百": 100, "千": 1000}
+_CN_NUM_BEFORE_MONEY_UNIT_RE = re.compile(
+    r"(?<![一二两三四五六七八九十百千万亿零〇])"
+    r"([零〇一二两三四五六七八九十百千万]+(?:点[零〇一二三四五六七八九]+)?)"
+    r"(?=\s*(?:亿元|万元|千元|百元|十元|元|块(?:钱)?|%))"
+)
+_CN_NUM_AFTER_METRIC_NOUN_RE = re.compile(
+    r"((?:费|税|款|额|金|利(?![一二])|润|销|收|支|本|债|产|资|薪|酬|租|预算|罚款|补贴|佣金|提成|社保|公积金|损耗|折旧|摊销|利息|商誉)"
+    r"[^，,。；;！？!\n\d¥￥]{0,6}?)"
+    r"([零〇一二两三四五六七八九十]+[十百千万][零〇一二两三四五六七八九十百千万]*)"
+)
+_STORED_METRIC_ATTACHED_UNITLESS_RE = re.compile(
+    r"(?:毛利率|利润率|毛利(?:一|二|额)?|利润|净利|退货率|销退率|"
+    r"(?:退货|销退|毛销|净销|销售|营业|应收|欠款|回款|收款|实收|到账|期间费用|总费用|费用|返利|库存)(?:额|金额|余额|估值)?|"
+    r"营收|费销比|"
+    r"[\u4e00-\u9fff]{1,6}(?:费|货款|税费|税额|税金|罚款|违约金|滞纳金|赔付|赔偿|押金|定金|采购额?|进货额?|"
+    r"补贴|佣金|提成|成本|账款|损耗|报损|折旧|摊销|利息|预算|资产|负债|商誉|社保|公积金|薪资|工资|薪酬|房租|租金))"
+    r"(?:[：:=＝/\s，,]|合计|共计|总计|共|约|大概|大约|达|达到|高达|多达|为|是|有|"
+    r"支出|开支|花费|花了|花掉|用掉|交了|缴了|付了|支付|扣了|报了|报销|入账|列支|计提|摊了|发生|产生|成本|金额|规模|"
+    r"(?:增长|上涨|上升|下降|下跌|回落|增加|减少|净增|净减)(?:了|到|至|为)?){0,4}"
+    r"(?P<sign>[-+])?(?<!¥)(?<!￥)(?<![A-Za-z0-9_.-])"
+    r"(?P<num>\d+(?:,\d{3})*(?:\.\d+)?)"
+    r"(?![0-9A-Za-z_%‰‱年月日号天周季时分秒次单笔家店户座间件箱瓶包袋盒提罐桶听人名位个只款种类品码页行列条项批倍成折万亿元块点.-])"
+)
+
+
+def _parse_cn_number_str(cn_raw: str) -> str | None:
+    if not cn_raw or cn_raw in {"千万", "万一", "一般", "一定", "一旦", "一致", "一样", "一起"}:
+        return None
+    int_part_s, _, frac_s = cn_raw.partition("点")
+
+    def _parse_under_10k(seg: str) -> int:
+        if not seg:
+            return 0
+        if all(ch in _CN_DIGIT_VAL for ch in seg):
+            val_d = 0
+            for ch in seg:
+                val_d = val_d * 10 + _CN_DIGIT_VAL[ch]
+            return val_d
+        total_s = 0
+        cur_d = 0
+        has_d = False
+        for ch in seg:
+            if ch in _CN_DIGIT_VAL:
+                cur_d = _CN_DIGIT_VAL[ch]
+                has_d = True
+            elif ch in _CN_SMALL_UNIT_VAL:
+                u_v = _CN_SMALL_UNIT_VAL[ch]
+                total_s += (cur_d if has_d else 1) * u_v
+                cur_d = 0
+                has_d = False
+        return total_s + cur_d
+
+    if "万" in int_part_s:
+        hi_s, _, lo_s = int_part_s.partition("万")
+        hi_v = _parse_under_10k(hi_s) if hi_s else 1
+        int_val = hi_v * 10000 + _parse_under_10k(lo_s)
+    else:
+        int_val = _parse_under_10k(int_part_s)
+    if frac_s:
+        frac_digits = "".join(str(_CN_DIGIT_VAL.get(c, 0)) for c in frac_s)
+        return f"{int_val}.{frac_digits}"
+    return str(int_val)
+
+
+def _normalize_cn_financial_numerals(text_in: str) -> str:
+    def _sub_unit(m: re.Match[str]) -> str:
+        parsed = _parse_cn_number_str(m.group(1))
+        return parsed if parsed is not None else m.group(0)
+
+    def _sub_metric(m: re.Match[str]) -> str:
+        parsed = _parse_cn_number_str(m.group(2))
+        return f"{m.group(1)}{parsed}" if parsed is not None else m.group(0)
+
+    out = _CN_NUM_BEFORE_MONEY_UNIT_RE.sub(_sub_unit, text_in)
+    return _CN_NUM_AFTER_METRIC_NOUN_RE.sub(_sub_metric, out)
+
+
 def _extract_fin_quantities(blob: str) -> list[tuple[str, Decimal]]:
     out: list[tuple[str, Decimal]] = []
-    norm = unicodedata.normalize("NFKC", str(blob or ""))
+    norm = _normalize_cn_financial_numerals(unicodedata.normalize("NFKC", str(blob or "")))
+    covered_spans: list[tuple[int, int]] = []
     for m in _STORED_FIN_NUM_RE.finditer(norm):
+        covered_spans.append((m.start(), m.end()))
         if m.group("curr"):
             raw = m.group("cnum").replace(",", "")
             sign = m.group("sign") or ""
@@ -548,7 +687,66 @@ def _extract_fin_quantities(blob: str) -> list[tuple[str, Decimal]]:
         elif scale == "万":
             dec *= Decimal(10_000)
         out.append((kind, dec))
+    for mu in _STORED_METRIC_ATTACHED_UNITLESS_RE.finditer(norm):
+        ns, ne = mu.span("num")
+        if any(not (ne <= cs or ns >= ce) for cs, ce in covered_spans):
+            continue
+        if ns >= 2 and norm[max(0, ns - 3) : ns].lstrip().startswith(("¥", "￥")):
+            continue
+        try:
+            dec_u = Decimal(mu.group("num").replace(",", ""))
+        except InvalidOperation:
+            continue
+        if (mu.group("sign") or "") == "-":
+            dec_u = -dec_u
+        out.append(("yuan", dec_u))
     return out
+
+
+def _iter_yuan_token_spans(blob: str) -> tuple[str, list[tuple[int, int, Decimal]]]:
+    out: list[tuple[int, int, Decimal]] = []
+    norm = _normalize_cn_financial_numerals(unicodedata.normalize("NFKC", str(blob or "")))
+    covered_spans: list[tuple[int, int]] = []
+    for m in _STORED_FIN_NUM_RE.finditer(norm):
+        covered_spans.append((m.start(), m.end()))
+        if m.group("curr"):
+            raw = m.group("cnum").replace(",", "")
+            sign = m.group("sign") or ""
+            scale = m.group("cscale") or ""
+        else:
+            unit = m.group("unit") or ""
+            if unit in {"%", "百分点", "个百分点", "个点"}:
+                continue
+            raw = m.group("unum").replace(",", "")
+            sign = m.group("sign2") or ""
+            scale = "亿" if "亿" in unit else ("万" if "万" in unit else "")
+        try:
+            dec = Decimal(raw)
+        except InvalidOperation:
+            continue
+        if sign == "-":
+            dec = -dec
+        if scale == "亿":
+            dec *= Decimal(100_000_000)
+        elif scale == "万":
+            dec *= Decimal(10_000)
+        out.append((m.start(), m.end(), dec))
+    for mu in _STORED_METRIC_ATTACHED_UNITLESS_RE.finditer(norm):
+        ns, ne = mu.span("num")
+        if any(not (ne <= cs or ns >= ce) for cs, ce in covered_spans):
+            continue
+        if ns >= 2 and norm[max(0, ns - 3) : ns].lstrip().startswith(("¥", "￥")):
+            continue
+        s_start = mu.start("sign") if mu.group("sign") else ns
+        try:
+            dec_u = Decimal(mu.group("num").replace(",", ""))
+        except InvalidOperation:
+            continue
+        if (mu.group("sign") or "") == "-":
+            dec_u = -dec_u
+        out.append((s_start, ne, dec_u))
+    out.sort(key=lambda item: item[0])
+    return norm, out
 
 
 def _detect_stored_metric_family(text_in: str) -> str | None:
@@ -559,50 +757,91 @@ def _detect_stored_metric_family(text_in: str) -> str | None:
             if m.end() >= best_pos:
                 best_pos = m.end()
                 best_fam = fam
-    return best_fam
+    if best_fam is not None:
+        return best_fam
+    if _STORED_UNMAPPED_METRIC_TAIL_RE.search(text_in):
+        return "__unmapped__"
+    return None
 
 
 def _build_stored_evidence_context(
     resp: AdvisorChatResponse,
     fallback_draft: AdvisorChatResponse | None,
-) -> tuple[str, list[tuple[str, Decimal]], dict[str, list[Decimal]], set[str]]:
-    local_bullets = [b for b in resp.bullets if str(b).startswith("【本机核验】")]
+) -> tuple[str, list[tuple[str, Decimal]], dict[str, list[Decimal]], list[Decimal], set[str]]:
+    """构建权威本机证据池：
+    - 有 fallback_draft 时仅信任本机草稿（绝不把候选响应的 bullets 或 metrics.sub 当自证来源）；
+    - 无 fallback_draft（如离线缓存重取）时仅信任结构化指标卡的 label + value + signal.delta，
+      绝不把候选 bullets（即使带“【本机核验】”前缀）或 metrics.sub 纳入权威数值池！
+    """
     src_metrics = fallback_draft.metrics if fallback_draft is not None else resp.metrics
-    evidence_texts: list[str] = [*local_bullets]
+    trusted_bullets = list(fallback_draft.bullets) if fallback_draft is not None else []
+    evidence_texts: list[str] = []
     for m in src_metrics:
-        # 仅当 m.sub 不含句子级断定或矛盾金额时才纳入证据池；m.label + m.value + m.signal 始终权威
         evidence_texts.extend([m.label, m.value])
         if m.signal is not None and m.signal.delta is not None:
             evidence_texts.append(f"{m.signal.delta}%")
         if fallback_draft is not None and m.sub:
             evidence_texts.append(m.sub)
-        elif m.sub:
-            # 仅保留指标卡副文中的百分率（如“环比 -20.0%”），绝不把副文自由文本或元金额当自证来源！
-            for k_sub, v_sub in _extract_fin_quantities(m.sub):
-                if k_sub in {"pct", "pp"}:
-                    evidence_texts.append(f"{v_sub}%" if k_sub == "pct" else f"{v_sub}个百分点")
     if fallback_draft is not None:
-        evidence_texts.extend([fallback_draft.reply, *fallback_draft.bullets])
+        evidence_texts.extend([fallback_draft.reply, *trusted_bullets])
     grounded_corpus = " ".join(t for t in evidence_texts if t)
     allowed_vals = _extract_fin_quantities(grounded_corpus)
 
     cur_yuan_by_fam: dict[str, list[Decimal]] = {}
+    base_yuan_vals: list[Decimal] = []
     for m in src_metrics:
-        lbl = str(m.label or "")
+        lbl = str(m.label or "").strip()
+        vals = [v for k, v in _extract_fin_quantities(m.value) if k == "yuan"]
+        if not vals:
+            continue
+        if re.search(r"(?:上期|上月|上个月|上一账期|基期)", lbl):
+            base_yuan_vals.extend(vals)
+            continue
+        is_delta_lbl = bool(re.search(r"(?:变动|增减|差额|增量|净增|净减|多卖|少卖)", lbl))
         fam = _detect_stored_metric_family(lbl)
-        if fam:
-            vals = [v for k, v in _extract_fin_quantities(m.value) if k == "yuan"]
-            if vals:
-                cur_yuan_by_fam.setdefault(fam, []).extend(vals)
-    for lb in local_bullets:
-        for cl in (c.strip() for c in re.split(r"[。；，,;！？!\n]+", lb) if c.strip()):
-            if re.search(r"(?:多卖|少卖|增加|减少|差额|上期|上月|基期)", cl):
+        if is_delta_lbl:
+            if lbl:
+                cur_yuan_by_fam.setdefault(f"delta_label:{lbl}", []).extend(vals)
+            if fam and fam != "__unmapped__":
+                cur_yuan_by_fam.setdefault(f"delta:{fam}", []).extend(vals)
+            continue
+        if lbl:
+            cur_yuan_by_fam.setdefault(f"label:{lbl}", []).extend(vals)
+        if fam and fam != "__unmapped__":
+            cur_yuan_by_fam.setdefault(fam, []).extend(vals)
+    if base_yuan_vals:
+        for fk, fvs in list(cur_yuan_by_fam.items()):
+            if fk.startswith(("label:", "delta:", "delta_label:")):
                 continue
-            fam = _detect_stored_metric_family(cl)
-            if fam:
-                vals = [v for k, v in _extract_fin_quantities(cl) if k == "yuan"]
-                if vals:
-                    cur_yuan_by_fam.setdefault(fam, []).extend(vals)
+            for cv in fvs:
+                for bv in base_yuan_vals:
+                    cur_yuan_by_fam.setdefault(f"delta:{fk}", []).extend([cv - bv, abs(cv - bv)])
+    for lb in [*trusted_bullets, *([fallback_draft.reply] if fallback_draft is not None else [])]:
+        last_lb_fam: str | None = None
+        for cl in (c.strip() for c in re.split(r"[。；，,;！？!\n]+", lb) if c.strip()):
+            cl_vals = [v for k, v in _extract_fin_quantities(cl) if k == "yuan"]
+            cl_fam = _detect_stored_metric_family(cl)
+            if cl_fam and cl_fam != "__unmapped__":
+                last_lb_fam = cl_fam
+            if not cl_vals:
+                continue
+            is_prior_lb = bool(re.search(r"(?:上期|上月|上个月|上一账期|基期)", cl))
+            if is_prior_lb and not _STORED_DELTA_YUAN_CUE_RE.search(cl):
+                base_yuan_vals.extend(cl_vals)
+                continue
+            if _STORED_DELTA_YUAN_CUE_RE.search(cl):
+                d_fam = (
+                    cl_fam
+                    if (cl_fam and cl_fam != "__unmapped__")
+                    else ("net_sales" if re.search(r"(?:多卖|少卖)", cl) else last_lb_fam)
+                )
+                if d_fam:
+                    cur_yuan_by_fam.setdefault(f"delta:{d_fam}", []).extend(
+                        [v for val in cl_vals for v in (val, abs(val))]
+                    )
+                continue
+            if cl_fam and cl_fam != "__unmapped__":
+                cur_yuan_by_fam.setdefault(cl_fam, []).extend(cl_vals)
 
     verified_dirs: set[str] = set()
     for m in src_metrics:
@@ -613,18 +852,19 @@ def _build_stored_evidence_context(
                 verified_dirs.add("down")
             else:
                 verified_dirs.add("flat")
-        sub_txt = str(m.sub or "")
-        if re.search(r"(?:环比|同比)\s*\+\d|(?:增长|上涨|上升|多卖)", sub_txt):
-            verified_dirs.add("up")
-        if re.search(r"(?:环比|同比)\s*-\d|(?:下降|下跌|下滑|少卖)", sub_txt):
-            verified_dirs.add("down")
-    for lb in [*local_bullets, *([fallback_draft.reply] if fallback_draft is not None else [])]:
+        if fallback_draft is not None and m.sub:
+            sub_txt = str(m.sub or "")
+            if re.search(r"(?:环比|同比)\s*\+\d|(?:增长|上涨|上升|多卖)", sub_txt):
+                verified_dirs.add("up")
+            if re.search(r"(?:环比|同比)\s*-\d|(?:下降|下跌|下滑|少卖)", sub_txt):
+                verified_dirs.add("down")
+    for lb in [*trusted_bullets, *([fallback_draft.reply] if fallback_draft is not None else [])]:
         if re.search(r"(?:环比|同比)[^。；，,]{0,6}(?:增长|上涨|上升|\+\d)|多卖了?\s*[¥￥\d]", lb):
             verified_dirs.add("up")
         if re.search(r"(?:环比|同比)[^。；，,]{0,6}(?:下降|下跌|下滑|-\d)|少卖了?\s*[¥￥\d]", lb):
             verified_dirs.add("down")
 
-    return grounded_corpus, allowed_vals, cur_yuan_by_fam, verified_dirs
+    return grounded_corpus, allowed_vals, cur_yuan_by_fam, base_yuan_vals, verified_dirs
 
 
 def _surface_segment_matches_evidence(
@@ -633,19 +873,23 @@ def _surface_segment_matches_evidence(
     grounded_corpus: str,
     allowed_vals: list[tuple[str, Decimal]],
     cur_yuan_by_fam: dict[str, list[Decimal]],
+    base_yuan_vals: list[Decimal],
     verified_dirs: set[str],
     own_metric_yuan: list[Decimal] | None = None,
 ) -> bool:
     from shangmao.api import ai_advisor as _ai_adv
 
     raw_s = str(raw_seg or "")
-    # 若含 URL 百分号编码（如 %E5%85%88），须先解码再提取数值（防 UTF-8 字节 85%E6 误当 85%）
-    decoded_s = unquote(raw_s) if re.search(r"%[0-9A-Fa-f]{2}", raw_s) else raw_s
+    # 多轮收敛 NFKC + URL 解码，防止全角编码/多重编码绕过或 UTF-8 字节误当百分比
+    decoded_s = _fully_unquote_nfkc(raw_s)
     candidates = [decoded_s]
 
     eff_allowed = list(allowed_vals)
     if own_metric_yuan:
         eff_allowed.extend(("yuan", v) for v in own_metric_yuan)
+    for fk_d, fvs_d in cur_yuan_by_fam.items():
+        if fk_d.startswith(("delta:", "delta_label:")):
+            eff_allowed.extend(("yuan", dv) for dv in fvs_d)
 
     for seg_variant in candidates:
         clean_seg = unicodedata.normalize("NFKC", seg_variant).strip()
@@ -657,7 +901,14 @@ def _surface_segment_matches_evidence(
             if ("?prompt=" in clean_seg or "&prompt=" in clean_seg)
             else clean_seg
         )
-        if _STORED_FOREIGN_CURR_RE.search(prose_probe):
+        if _ai_adv.has_non_cny_currency_or_unit(
+            prose_probe, grounded_corpus
+        ) or _STORED_FOREIGN_CURR_RE.search(prose_probe):
+            return False
+        if (
+            _ai_adv._OFFTOPIC_LITERARY_HALLUCINATION_RE.search(prose_probe)
+            and not _ai_adv._OFFTOPIC_LITERARY_HALLUCINATION_RE.search(grounded_corpus)
+        ):
             return False
         if _ai_adv.text_has_ungrounded_certainty_or_cause(prose_probe, grounded_corpus):
             return False
@@ -674,31 +925,186 @@ def _surface_segment_matches_evidence(
             ):
                 return False
 
-        for cl in (c.strip() for c in re.split(r"[。；，,;！？!\n]+", prose_probe) if c.strip()):
-            # 1) 本期显式指标族与金额核对（防“本期毛利 ¥300”冒用“本期净销售 ¥300”，G13c/G15）
-            if re.search(r"(?:本期|当期|本月|期间)", cl) and not re.search(
-                r"(?:多卖|少卖|增加|减少|差额)", cl
-            ):
-                cl_yuan = [v for k, v in _extract_fin_quantities(cl) if k == "yuan"]
-                if cl_yuan:
-                    fam = _detect_stored_metric_family(cl)
-                    if fam is not None:
-                        fam_vals = cur_yuan_by_fam.get(fam)
-                        if not fam_vals:
-                            return False
-                        for val in cl_yuan:
-                            v_tol = (
-                                Decimal("50") if abs(val) >= Decimal("10000") else Decimal("0.05")
-                            )
-                            if not any(abs(fv - val) <= v_tol for fv in fam_vals):
-                                return False
-            elif re.search(r"(?:上期|上月|上个月|基期)", cl):
-                cl_yuan_base = [v for k, v in _extract_fin_quantities(cl) if k == "yuan"]
-                if cl_yuan_base and not re.search(
-                    r"(?:上期|上月|上个月|基期|环比|同比)", grounded_corpus
+        # 1) 逐金额 Token 跨逗号/冒号/换行/悬空句号的封闭世界指标归属核对（含涨跌、无单位/中文数字）
+        prose_norm, yuan_spans = _iter_yuan_token_spans(prose_probe)
+        prev_y_end = 0
+        last_verified_fam: str | None = None
+        has_any_verified_level = any(
+            not fk.startswith(("delta:", "delta_label:")) for fk in cur_yuan_by_fam
+        )
+        for y_start, y_end, y_val in yuan_spans:
+            y_tol = Decimal("50") if abs(y_val) >= Decimal("10000") else Decimal("0.05")
+            raw_between = prose_norm[prev_y_end:y_start]
+            prev_y_end = y_end
+            sent_breaks = list(re.finditer(r"[。；;！？!]+", raw_between))
+            if sent_breaks:
+                post_break = raw_between[sent_breaks[-1].end() :]
+                post_subst = re.sub(
+                    r"(?:按本机账本核对[：:]?|【本机核验】|本期|当期|本月|这个月|这个账期|本账期|期间|目前|当前|"
+                    r"合计|共计|总计|共|约|大概|大约|达|达到|为|是|有|其中|[，,：:—\-\s])+",
+                    "",
+                    post_break,
+                )
+                if len(re.findall(r"[\u4e00-\u9fff]", post_subst)) >= 2:
+                    subj_ctx = post_break
+                    last_verified_fam = None
+                else:
+                    subj_ctx = raw_between
+            else:
+                subj_ctx = raw_between
+
+            # 若当前金额位于未闭合括号内（如“环比下降（水岸净销售：¥600.00，环比 -25.0%）”），
+            # 且括号内已有实质指标词，优先以该未闭合左括号内的局部标签作为归属上下文
+            subj_ctx_unwrapped = re.sub(r"（[^（）]{0,32}）|\([^()]{0,32}\)", " ", subj_ctx)
+            last_open_p = max(subj_ctx_unwrapped.rfind("（"), subj_ctx_unwrapped.rfind("("))
+            if last_open_p >= 0:
+                inner_p = subj_ctx_unwrapped[last_open_p + 1 :]
+                if len(re.findall(r"[\u4e00-\u9fff]", inner_p)) >= 2:
+                    subj_ctx_unwrapped = inner_p
+
+            delta_matches = list(_STORED_DELTA_YUAN_CUE_RE.finditer(subj_ctx_unwrapped))
+            delta_m = delta_matches[-1] if delta_matches else None
+            if delta_m is not None:
+                after_delta = subj_ctx_unwrapped[delta_m.end() :]
+                if _detect_stored_metric_family(after_delta) is not None or any(
+                    fk.startswith("label:") and fk[6:] and fk[6:] in after_delta
+                    for fk in cur_yuan_by_fam
                 ):
+                    delta_m = None
+            is_prior = bool(
+                re.search(r"(?:上期|上月|上个月|上一账期|上个账期|基期)", subj_ctx_unwrapped)
+            )
+            if is_prior and delta_m is None:
+                if not base_yuan_vals or not any(abs(bv - y_val) <= y_tol for bv in base_yuan_vals):
+                    return False
+                prior_fam = _detect_stored_metric_family(subj_ctx_unwrapped)
+                if prior_fam == "__unmapped__":
+                    return False
+                continue
+
+            raw_subj = (
+                subj_ctx_unwrapped[: delta_m.start()]
+                if delta_m is not None
+                else subj_ctx_unwrapped
+            )
+            subj_clean = re.sub(
+                r"(?:按本机账本核对[：:]?|【[^】]{1,32}】|"
+                r"\d{4}-\d{2}-\d{2}\s*[~～至-]\s*\d{4}-\d{2}-\d{2}[：:\s]*|"
+                r"(?:较|比)?(?:上期|上月|上个月|上一账期|上个账期|基期)|环比|同比|"
+                r"本期|当期|本月|这个月|这个账期|本账期|期间|目前|当前|整体|全盘|其中)",
+                " ",
+                raw_subj,
+            )
+            subj_clean = re.sub(
+                r"^(?:[，,。；;：:！？!—\-\s]|合计|共计|总计|共|约|大概|大约)+|"
+                r"(?:合计|共计|总计|支出|开支|花费|花了|花掉|用掉|交了|缴了|付了|支付|扣了|报了|报销|入账|列支|计提|摊了|发生|产生|"
+                r"成本|收入|金额|规模|水平|高达|多达|达|达到|为|是|有|共|约|大概|大约|"
+                r"(?:增长|上涨|上升|下降|下跌|回落|增加|减少)(?:到|至|为)|[，,。；;：:！？!—\-\s])+$",
+                "",
+                subj_clean,
+            ).strip()
+
+            legs = [
+                re.sub(r"(?:一样|一致|相同|相等)?(?:都|均)?(?:是|为)?$", "", lg).strip()
+                for lg in re.split(r"(?:与|和|及|以及|、|连同|加上|外加|跟|同)", subj_clean)
+                if lg.strip()
+            ]
+            legs = [lg for lg in legs if lg]
+
+            if delta_m is not None:
+                delta_cue_txt = delta_m.group(0)
+                if not legs:
+                    if own_metric_yuan and any(abs(ov - y_val) <= y_tol for ov in own_metric_yuan):
+                        continue
+                    imp_fam = (
+                        "net_sales"
+                        if ("多卖" in delta_cue_txt or "少卖" in delta_cue_txt)
+                        else last_verified_fam
+                    )
+                    d_vals = list(cur_yuan_by_fam.get(f"delta:{imp_fam}", [])) if imp_fam else []
+                    if not d_vals or not any(
+                        abs(dv - y_val) <= y_tol or abs(abs(dv) - abs(y_val)) <= y_tol
+                        for dv in d_vals
+                    ):
+                        return False
+                    continue
+                delta_leg_pools: list[list[Decimal]] = []
+                for lg in legs:
+                    for sub_fee in re.findall(r"[\u4e00-\u9fff]{1,6}费", lg):
+                        if sub_fee not in {"期间费", "总费"} and sub_fee not in grounded_corpus:
+                            return False
+                    lg_fam = _detect_stored_metric_family(lg)
+                    lg_dlbl = [
+                        v
+                        for fk, fvs in cur_yuan_by_fam.items()
+                        if fk.startswith("delta_label:") and fk[12:] and fk[12:] in lg
+                        for v in fvs
+                    ]
+                    if lg_fam == "__unmapped__" and not lg_dlbl:
+                        return False
+                    if lg_fam is not None and lg_fam != "__unmapped__":
+                        pool = list(cur_yuan_by_fam.get(f"delta:{lg_fam}", [])) + lg_dlbl
+                        if not pool:
+                            return False
+                        delta_leg_pools.append(pool)
+                    elif lg_dlbl:
+                        delta_leg_pools.append(lg_dlbl)
+                    elif re.search(r"[\u4e00-\u9fff]{2,}", lg) and lg not in grounded_corpus:
+                        return False
+                if not delta_leg_pools:
+                    return False
+                for pool in delta_leg_pools:
+                    if not any(
+                        abs(dv - y_val) <= y_tol or abs(abs(dv) - abs(y_val)) <= y_tol
+                        for dv in pool
+                    ):
+                        return False
+                continue
+
+            # 非基期、非涨跌的当期水平金额断言
+            if not legs:
+                if own_metric_yuan and any(abs(ov - y_val) <= y_tol for ov in own_metric_yuan):
+                    continue
+                if has_any_verified_level:
+                    return False
+                continue
+
+            level_leg_pools: list[list[Decimal]] = []
+            for lg in legs:
+                for sub_fee in re.findall(r"[\u4e00-\u9fff]{1,6}费", lg):
+                    if sub_fee not in {"期间费", "总费"} and sub_fee not in grounded_corpus:
+                        return False
+                lg_fam = _detect_stored_metric_family(lg)
+                lg_lbl_vals = [
+                    v
+                    for fk, fvs in cur_yuan_by_fam.items()
+                    if fk.startswith("label:") and fk[6:] and fk[6:] in lg
+                    for v in fvs
+                ]
+                if lg_fam == "__unmapped__" and not lg_lbl_vals:
+                    return False
+                if lg_fam is not None and lg_fam != "__unmapped__":
+                    pool = list(cur_yuan_by_fam.get(lg_fam, [])) + lg_lbl_vals
+                    if not pool:
+                        return False
+                    level_leg_pools.append(pool)
+                    last_verified_fam = lg_fam
+                elif lg_lbl_vals:
+                    level_leg_pools.append(lg_lbl_vals)
+                elif re.search(r"[\u4e00-\u9fff]{2,}", lg) and lg not in grounded_corpus:
                     return False
 
+            if not level_leg_pools:
+                if own_metric_yuan and any(abs(ov - y_val) <= y_tol for ov in own_metric_yuan):
+                    continue
+                if has_any_verified_level and subj_clean not in grounded_corpus:
+                    return False
+            else:
+                for pool in level_leg_pools:
+                    if not any(abs(fv - y_val) <= y_tol for fv in pool):
+                        return False
+
+        for cl in (c.strip() for c in re.split(r"[。；，,;！？!\n]+", prose_probe) if c.strip()):
             # 2) 涨跌趋势断言核对：无比较期证据或与已知涨跌相反时拒绝（覆盖 G15d“净销售明显反弹。”）
             if not _STORED_ACTION_OR_GOAL_PREFIX_RE.search(cl):
                 claims_up = bool(_STORED_OBSERVED_UP_RE.search(cl))
@@ -714,17 +1120,21 @@ def _verify_stored_prose_against_evidence(
     resp: AdvisorChatResponse,
     fallback_draft: AdvisorChatResponse | None,
 ) -> bool:
-    """全六面（reply、bullets、metrics.sub、suggestions、actions）复核已存响应与本机证据一致性。"""
-    grounded_corpus, allowed_vals, cur_yuan_by_fam, verified_dirs = _build_stored_evidence_context(
-        resp, fallback_draft
-    )
-    non_local_bullets = [b for b in resp.bullets if not str(b).startswith("【本机核验】")]
-    for seg in [resp.reply, *non_local_bullets]:
+    """全六面（reply/bullets/sub/suggestions/actions）复核已存响应与本机证据一致性。"""
+    (
+        grounded_corpus,
+        allowed_vals,
+        cur_yuan_by_fam,
+        base_yuan_vals,
+        verified_dirs,
+    ) = _build_stored_evidence_context(resp, fallback_draft)
+    for seg in [resp.reply, *resp.bullets]:
         if not _surface_segment_matches_evidence(
             seg,
             grounded_corpus=grounded_corpus,
             allowed_vals=allowed_vals,
             cur_yuan_by_fam=cur_yuan_by_fam,
+            base_yuan_vals=base_yuan_vals,
             verified_dirs=verified_dirs,
         ):
             return False
@@ -736,6 +1146,7 @@ def _verify_stored_prose_against_evidence(
                 grounded_corpus=grounded_corpus,
                 allowed_vals=allowed_vals,
                 cur_yuan_by_fam=cur_yuan_by_fam,
+                base_yuan_vals=base_yuan_vals,
                 verified_dirs=verified_dirs,
                 own_metric_yuan=own_yuan,
             ):
@@ -747,6 +1158,7 @@ def _verify_stored_prose_against_evidence(
                 grounded_corpus=grounded_corpus,
                 allowed_vals=allowed_vals,
                 cur_yuan_by_fam=cur_yuan_by_fam,
+                base_yuan_vals=base_yuan_vals,
                 verified_dirs=verified_dirs,
             ):
                 return False
@@ -757,6 +1169,7 @@ def _verify_stored_prose_against_evidence(
                 grounded_corpus=grounded_corpus,
                 allowed_vals=allowed_vals,
                 cur_yuan_by_fam=cur_yuan_by_fam,
+                base_yuan_vals=base_yuan_vals,
                 verified_dirs=verified_dirs,
             ):
                 return False
@@ -765,9 +1178,13 @@ def _verify_stored_prose_against_evidence(
 
 def _synthesize_safe_local_fallback_from_metrics(resp: AdvisorChatResponse) -> AdvisorChatResponse:
     """历史记录缺少 fallback_draft 且任意展示面失真时，剥离全六面失真内容并回退至本机指标事实。"""
-    grounded_corpus, allowed_vals, cur_yuan_by_fam, verified_dirs = _build_stored_evidence_context(
-        resp, None
-    )
+    (
+        grounded_corpus,
+        allowed_vals,
+        cur_yuan_by_fam,
+        base_yuan_vals,
+        verified_dirs,
+    ) = _build_stored_evidence_context(resp, None)
     safe_metrics = []
     for m in resp.metrics:
         own_yuan = [v for k, v in _extract_fin_quantities(m.value) if k == "yuan"]
@@ -776,6 +1193,7 @@ def _synthesize_safe_local_fallback_from_metrics(resp: AdvisorChatResponse) -> A
             grounded_corpus=grounded_corpus,
             allowed_vals=allowed_vals,
             cur_yuan_by_fam=cur_yuan_by_fam,
+            base_yuan_vals=base_yuan_vals,
             verified_dirs=verified_dirs,
             own_metric_yuan=own_yuan,
         ):
@@ -792,6 +1210,7 @@ def _synthesize_safe_local_fallback_from_metrics(resp: AdvisorChatResponse) -> A
                 grounded_corpus=grounded_corpus,
                 allowed_vals=allowed_vals,
                 cur_yuan_by_fam=cur_yuan_by_fam,
+                base_yuan_vals=base_yuan_vals,
                 verified_dirs=verified_dirs,
             )
             for sf in (s_it.label, s_it.prompt)
@@ -807,12 +1226,25 @@ def _synthesize_safe_local_fallback_from_metrics(resp: AdvisorChatResponse) -> A
                 grounded_corpus=grounded_corpus,
                 allowed_vals=allowed_vals,
                 cur_yuan_by_fam=cur_yuan_by_fam,
+                base_yuan_vals=base_yuan_vals,
                 verified_dirs=verified_dirs,
             )
             for af in (a_it.label, a_it.target)
         )
     ]
-    local_bullets = [b for b in resp.bullets if str(b).startswith("【本机核验】")]
+    local_bullets = [
+        b
+        for b in resp.bullets
+        if str(b).startswith("【本机核验】")
+        and _surface_segment_matches_evidence(
+            b,
+            grounded_corpus=grounded_corpus,
+            allowed_vals=allowed_vals,
+            cur_yuan_by_fam=cur_yuan_by_fam,
+            base_yuan_vals=base_yuan_vals,
+            verified_dirs=verified_dirs,
+        )
+    ]
     if local_bullets:
         safe_reply = str(local_bullets[0]).removeprefix("【本机核验】").strip()
     elif safe_metrics:
@@ -856,10 +1288,9 @@ def _strip_prohibited_interactive_items(
             if not t:
                 continue
             expanded.append(t)
-            if "%" in t:
-                dt = unquote(t)
-                if dt != t:
-                    expanded.append(dt)
+            dt = _fully_unquote_nfkc(t)
+            if dt != t:
+                expanded.append(dt)
         if rule_source and detect_company_rule_action_conflicts(expanded, rule_source):
             return True
         if pat is not None:

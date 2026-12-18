@@ -1050,7 +1050,7 @@ def _read_credentials(args: argparse.Namespace) -> tuple[str, str, str]:
     password = os.environ.get("SMB_ERP_PASSWORD") or ""
 
     if args.stdin_json:
-        raw = sys.stdin.read().strip()
+        raw = sys.stdin.read().lstrip("\ufeff").strip()
         if raw:
             data = json.loads(raw)
             if isinstance(data, dict):
@@ -1122,7 +1122,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         # 路径 0：直接从 stdin 导入常用浏览器登录后复制的 14 天 JWT（零浏览器弹窗）
         if args.token_stdin:
-            raw_token_text = sys.stdin.read()
+            raw_token_text = sys.stdin.read().lstrip("\ufeff")
             parsed = parse_token_input(raw_token_text)
             host = (args.host or parsed.get("host") or os.environ.get("SMB_ERP_HOST") or DEFAULT_HOST).strip()
             validate_http_url(host, allowed_hosts=ALLOWED_ZHOUPU_HOSTS, allow_http=False)

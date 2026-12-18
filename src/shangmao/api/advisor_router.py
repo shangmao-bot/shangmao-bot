@@ -42,7 +42,7 @@ _LEADING_POLITE_RE = re.compile(
     re.IGNORECASE,
 )
 _TRAILING_POLITE_RE = re.compile(
-    r"[\s，,。、！!~～]*(?:谢谢你|谢谢您|谢谢|非常感谢|感谢|多谢|辛苦了|拜托了|麻烦了|"
+    r"[\s，,。、！!~～]*(?:谢谢你|谢谢您|谢谢|非常感谢|感谢|多谢|(?<!别)(?<!不用)(?<!不要)(?<!不必)(?:辛苦了|拜托了|麻烦了)|"
     r"哈+|啊+|呀+|呢|吧|哦+|嘛|啦)[\s，,。、！!~～]*$",
     re.IGNORECASE,
 )
@@ -123,59 +123,245 @@ _DOUBLE_NEG_ONLY_RE = re.compile(
     r"(?:要|看|报|给|查|出|列|说|展示|提供)?(?:数字|数据|结果|明细|名单|数|账)?"
 )
 _DOUBLE_NEG_ALLOW_RE = re.compile(
-    r"(?:并不是|并非|不是|也不是)\s*"
-    r"(?:不让|不许|不准|不能|不允许|不想|不愿|不愿意|不肯|不打算|舍不得)\s*"
-    r"(?:上云|用云端|走云端|调云端|云服务|联网|外发|扣积分|扣分|花积分|花钱|付费|收费|分析|诊断)?"
+    r"(?:并不是|并非|不是|也不是|并没有|并未|并不|没有)\s*"
+    r"(?:禁止|严禁|不让|不许|不准|不能|不允许|不可|不想|不愿|不愿意|不肯|不打算|舍不得|反对|拒绝|排斥)\s*"
+    r"(?:使用|调用|走|用|去)?\s*"
+    r"(?:上云|用云端|走云端|调云端|云端|云服务|联网|外发|外传|扣积分|扣分|花积分|花钱|付费|收费|分析|诊断)"
 )
 _EPISTEMIC_OR_SYMPTOM_NEG_RE = re.compile(
     r"不(?:知道|清楚|明白|了解|懂|确定|晓得|赚钱|挣钱|拿货|进货|订货|要货|动销|回款|增长|达标|够卖)"
     r"|(?:卖|销|铺|货发)不出去"
 )
+_ANOTA_MODAL_FRAME_RE = re.compile(
+    r"(?:能不能|可不可以|是不是(?:可以|能)?|行不行|好不好|要不要)(?:先|就|只|暂时)?"
+)
+_RELEASE_RESTRICTION_PHRASE_RE = re.compile(
+    r"解除(?:本机|本地|离线|断网|脱机|内网|内部网|零外传)(?:限制|锁定|约束|模式)?"
+)
 _FORBID_REMOTE_LOCAL_ONLY_RE = re.compile(
     r"(?:"
-    r"(?:只|仅|光|单|纯|全|一律|必须|务必)(?:限|用|走|看|查|要|在|留(?:在)?|跑(?:在)?)?"
-    r"(?:本地|本机|离线|断网|脱机|内网|单机)"
-    r"|(?:本地|本机|离线|断网|脱机|单机)(?:直查|模式|运行|回答|核算|计算|处理|看账|查询)"
-    r"|看本机数字就行"
-    r"|(?:就在|留在|不出|别出|勿出|不离开|别离开)(?:本地|本机|电脑|内网|局域网)"
-    r"|(?:不要|别|不|严禁|禁止|不许|不准|不得|不能|请勿|切勿|勿)(?:外发|外传|联网|上外网|出本机|出本地)"
+    r"(?:只|仅|光|单|单就|就|纯|全|全部|所有|一切|统统|通通|一律|一概|必须|务必)"
+    r"(?:都|均|全|统统|通通|一律|一概)*"
+    r"(?:限|准|许|可|能|允许|限于|准许)?"
+    r"(?:用|走|看|查|要|在|留(?:在|于)?|放(?:在|到)?|锁(?:在)?|交(?:给|由)|跑(?:在)?|算|做)?"
+    r"(?:(?:咱们?|我们|我)(?:自己|自家)?的?|(?:自己|自家)的?)?"
+    r"(?:(?:这台|本台|当前|内部|公司(?:内部)?)(?:的)?"
+    r"(?:本地|本机|电脑|机器|设备|终端|主机|离线|断网|脱机|内(?:部)?网|局域网|单机)?|"
+    r"(?:本地|本机|电脑|机器|设备|终端|主机|离线|断网|脱机|内(?:部)?网|局域网|单机))"
+    r"(?:里|上|内|中)?(?:算|跑|查|看|做|运行|核算|计算|加总|汇总|统计|运算|分析|处理|完成|搞定|用)"
+    r"(?:账|数)?(?:就行|即可|就好)?"
+    r"|(?:只|仅|光|单|单就|全部|所有|一切|统统|通通|一律|一概|必须|务必)"
+    r"(?:都|均|全|统统|通通|一律|一概)*"
+    r"(?:限|准|许|可|能|允许|限于|准许|用|走|看|查|要|在|留(?:在|于)?|放(?:在|到)?|交(?:给|由)|跑(?:在)?)+"
+    r"(?:(?:咱们?|我们|我)(?:自己|自家)?的?|(?:自己|自家)的?)?"
+    r"(?:这台|本台|当前|内部|公司)?"
+    r"(?:本地|本机|电脑|机器|设备|终端|主机|离线|断网|脱机|内(?:部)?网|局域网|单机)"
+    r"|(?:(?:在|用|靠|拿|凭|交给|交由)(?:(?:咱们?|我们|我)(?:自己|自家)?的?|(?:自己|自家)的?)"
+    r"(?:这台|本台)?(?:电脑|机器|设备|终端|主机|本机|本地|内(?:部)?网|局域网)|"
+    r"(?:(?:咱们?|我们|我)?(?:自己|自家)的?(?:电脑|机器|设备|终端|主机|本机)|"
+    r"内部网|局域网|本地|本机|离线|断网|脱机|内网|单机))"
+    r"(?:里|上|内|中)?(?:直查|模式|运行|回答|核算|计算|加总|汇总|统计|运算|处理|分析|看账|算账|查账|查询|跑|算|查)"
+    r"(?:账|数)?(?:就行|即可|就好)?"
+    r"|公司内部(?:里|内)?(?:算|查|跑|加总|汇总|统计|处理|分析|转|流转)(?:就行|即可|就好)?"
+    r"|(?:所有|全部|一切)?(?:的)?(?:数据|账本|账目|台账|流水|明细|资料|信息)[^，,。；;！？!?\n]{0,10}"
+    r"(?:只|仅|全|全部|都|统统|通通|一律|一概)*(?:能|可|准|许)?(?:在|留(?:在)?|放(?:在)?|交(?:给|由))"
+    r"(?:(?:咱们?|我们|我)?(?:自己|自家)?的?)?(?:这台|本台)?"
+    r"(?:本地|本机|电脑|机器|设备|内(?:部)?网|局域网|公司)(?:里|上|内|中)?"
+    r"(?:转|流转|用|看|查|算|跑|加总|汇总|统计|运算|处理|分析)"
+    r"|看本机数字就行|零外传"
+    r"|(?:(?:所有|全部|一切)?(?:的)?(?:数据|账本|账目|台账|流水|明细|资料|信息)[^，,。；;！？!?\n]{0,10})?"
+    r"(?:(?:全部|全|都|统统|通通|一律|一概|只|仅)*(?:就在|留在|放在|存在|待在|保持在|锁在)|不出|别出|勿出|不离开|别离开)"
+    r"(?:(?:咱们?|我们|我)?(?:自己|自家)?的?)?(?:这台|本台|本)?"
+    r"(?:本地|本机|电脑|机器|设备|终端|主机|内(?:部)?网|局域网|公司|店)(?:里|上|内|中)?(?:门)?"
+    r"|(?:不要|别|不|严禁|禁止|不许|不准|不得|不能|请勿|切勿|勿|甭)"
+    r"(?:(?:往外|向外|对外)(?:面|头|边)?(?:发|传|送|流|露|弄|搬|导)|"
+    r"外发|外传|上传|上网|联网|上外网|出本机|出本地|出内网|出公司)"
     r")"
+)
+_BENIGN_STYLE_OR_META_NEG_RE = re.compile(
+    r"(?:不用|不要|不必|无需|无须|毋须|毋需|别)"
+    r"(?:(?:写|说|讲|搞|弄|做|分析|诊断|展开|解释|介绍|描述)(?:得)?)?"
+    r"(?:太(?:长|复杂|啰嗦|详细|繁琐|多|细|深|慢)|多(?:说|讲|写|解释|废话)|"
+    r"展开|废话|啰嗦|客气|担心|怕|犹豫|顾虑|耽误(?:时间)?|磨蹭|等了?)"
 )
 _CLAUSE_PROHIBIT_NEG_RE = re.compile(
     r"(?:"
-    r"严禁|禁止|禁|绝不|决不|绝对不|千万别|千万不|万万不|请勿|切勿|勿|莫|"
-    r"不要|别|不许|不准|不得|不能|不可|不允许|不让|不想|不愿|不愿意|不打算|不肯|舍不得|"
-    r"拒绝|不用|无需|不必|免得|省得"
-    r"|不(?:上|走|用|调|连|发|传|出|给|送|让|扣|花|动|收|付|耗|消)"
+    r"严禁|禁止|禁|绝不|决不|绝对不|千万别|千万不|万万不|请勿|切勿|勿|莫(?!非)|甭|"
+    r"(?:没有|没|未|并未|并非|不是)(?:允许|同意|授权|批准|准许)|"
+    r"不要|别|不许|不准|不得|不能|不可|不允许|不让|"
+    r"不(?:太|大|怎么|很|甚)?(?:想|希望|愿|愿意|打算|准备|考虑|肯|接受|同意|赞成)|"
+    r"没(?:有)?(?:打算|准备|考虑|(?:什么|啥)?(?:必要|理由|意义))|"
+    r"有(?:什么|啥)(?:必要|意义|理由)|(?:干嘛|何必|凭什么|凭啥)(?:非要|非得|要)?|谁(?:要|想|稀罕|愿意)|"
+    r"(?:上|走|用|连)(?:什么|啥|哪门子)云|扣(?:什么|啥|哪门子)(?:积分|分)|"
+    r"不干|不弄|不搞|舍不得|不划算|不值得?|划不来|犯不上|不费(?:这个)?心|"
+    r"不宜|不适合|不合适|不太合适|不太妥|不靠谱|不需要|没必要|用不着|犯不着|(?:暂时|目前|现在|眼下)?用不上|"
+    r"拒绝|不用|无需|无须|毋须|毋需|不必了?|大可不必|多此一举|省省(?:吧)?|歇着(?:吧)?|歇歇(?:吧)?|免得|省得|(?:就)?别提了?|"
+    r"别了(?:吧|哈|呀|啊)?|(?<!特)(?<!分)(?<!区)(?<!识)(?<!判)(?<!级)(?<!类)(?<!个)(?<!性)(?<!差)别[\u4e00-\u9fff]{1,5}|"
+    r"打住|叫停|喊停|到此为止|(?:先|暂且|暂时)?不(?:谈|提|聊|议|碰)(?:这个|这事|此事|它|了)?|"
+    r"(?:先|暂(?:时|且)?|目前|眼下)?(?:放一放|缓一缓|搁一搁|搁置|暂缓|延后|推后)|"
+    r"(?:以后|改天|下次|回头|晚点|过阵子|等(?:一等|会儿?|以后))?再说(?:吧|哈)?|"
+    r"(?:预算|经费|资金)[^，,。；;！？!?\n]{0,6}(?:不够|不足|没批|砍了|砍掉|已经砍|卡住|有限|紧张|没了|没有)|"
+    r"没(?:有)?(?:这个|这笔)?预算|(?:真)?没钱|钱不够|"
+    r"(?:老板|领导|财务|总部|上面)[^，,。；;！？!?\n]{0,6}(?:不点头|不同意|不答应|不松口|不让|不批|过不了|走不通|通不过|卡住)|"
+    r"走不通|行不通|搞不定|冒(?:不起)?这个险|不想冒(?:这个)?险|风险太(?:大|高)|不敢(?:用|上|走|试|弄|搞)?|"
+    r"打消[^，,。；;！？!?\n]{0,6}(?:念头|想法|主意|打算|计划)|死了?(?:这条)?心|趁早(?:放弃|算了|打住)|"
+    r"(?:这事儿?|此事|那事儿?)?(?:黄了|吹了|凉了|泡汤了?|告吹了?)|"
+    r"不批|没批|未批|不给批|不准批|不予批准|批不下来|通不过|过不了|驳回|否了|否决|卡住了?|"
+    r"想都别想|别想|甭想|休想|没门|门儿?都没(?:有)?|没戏|不作数|绝无可能|不可能"
+    r"|不(?:往外|向外|对外|上|走|用|调|连|发|传|出|给|送|让|扣|花|动|收|付|耗|消|离开)"
     r")"
+)
+_CLAUSE_POST_DISMISS_RE = re.compile(
+    r"(?:免了|免谈|免提|算了|就算了|省了|省省(?:吧)?|歇着(?:吧)?|罢了|拉倒|作罢|不必了?|大可不必|多此一举|"
+    r"想都别想|别想|甭想|休想|没门|门儿?都没(?:有)?|没戏|不作数|别提了?|别了|打住|叫停|喊停|到此为止|"
+    r"先不谈|不谈了?|先不提|不提了?|不聊这个|先放一放|放一放|先缓一缓|缓一缓|搁置|暂缓|再说吧|"
+    r"打消[^，,。；;！？!?\n]{0,6}(?:念头|想法|主意|打算)|"
+    r"黄了|吹了|凉了|泡汤了?|告吹了?|不批|没批|未批|不予批准|批不下来|走不通|行不通|驳回|否决)"
+    r"(?:吧|哈|呀|啊|了)?$"
+)
+_CLAUSE_POST_PROHIBIT_RE = re.compile(
+    r"(?:不行|不好|不可|不可以|不妥|不太妥|不合适|不太合适|不靠谱|不适合|不现实|不允许|不准|不得|不能|不要|"
+    r"不需要|没必要|用不上|不考虑|不干|不划算|不值得?|划不来|犯不上|不必了?|大可不必|多此一举|不用了?|"
+    r"别了|别弄了?|别搞了?|别折腾了?|别费劲了?|别费心了?|省省(?:吧)?|歇着(?:吧)?|打住|叫停|喊停|到此为止|"
+    r"先不谈|不谈了?|先不提|不提了?|不聊这个|先放一放|放一放|先缓一缓|缓一缓|搁置|暂缓|再说吧|"
+    r"预算不够|预算不足|砍掉了?|走不通|行不通|不点头|不敢用|"
+    r"打消[^，,。；;！？!?\n]{0,6}(?:念头|想法|主意|打算|计划)|死了?(?:这条)?心|"
+    r"黄了|吹了|凉了|泡汤了?|告吹了?|不批|没批|未批|不给批|不予批准|批不下来|通不过|过不了|驳回|否了|否决|"
+    r"想都别想|别想|甭想|休想|没门|门儿?都没(?:有)?|没戏|不作数|绝无可能|不可能|不接受|不同意|不赞成|"
+    r"免了|免谈|免提|算了|就算了|省了|罢了|拉倒|作罢|别提了?)(?:的|吧|哈|呀|啊|了)?$"
+)
+_REFUSAL_COMMENT_PRED_RE = re.compile(
+    r"(?:免了|免谈|免提|算了|就算了|省了|省省(?:吧)?|歇着(?:吧)?|歇歇(?:吧)?|罢了|拉倒|作罢|不必了?|大可不必|多此一举|"
+    r"不用了?|用不上|不考虑|不干|不行|不好|不可|不可以|不妥|不太妥|不合适|不太合适|不靠谱|"
+    r"不允许|不准|不得|不能|不要|不需要|没必要|用不着|犯不着|犯不上|不弄|不搞|不费(?:这个)?心|"
+    r"不划算|不值得?|划不来|舍不得|拒绝|别提了?|别了(?:吧|哈|呀|啊)?|"
+    r"(?<!特)(?<!分)(?<!区)(?<!识)(?<!判)(?<!级)(?<!类)(?<!个)(?<!性)(?<!差)别[\u4e00-\u9fff]{1,5}|甭[\u4e00-\u9fff]{1,5}|"
+    r"打住|叫停|喊停|到此为止|(?:先|暂且|暂时)?不(?:谈|提|聊|议|碰)(?:这个|这事|此事|它|了)?|"
+    r"(?:先|暂(?:时|且)?|目前|眼下)?(?:放一放|缓一缓|搁一搁|搁置|暂缓|延后|推后)|"
+    r"(?:以后|改天|下次|回头|晚点|过阵子|等(?:一等|会儿?|以后))?再说(?:吧|哈)?|"
+    r"(?:预算|经费|资金)[^，,。；;！？!?\n]{0,6}(?:不够|不足|没批|砍了|砍掉|已经砍|卡住|有限|紧张|没了|没有)|"
+    r"没(?:有)?(?:这个|这笔)?预算|(?:真)?没钱|钱不够|"
+    r"(?:老板|领导|财务|总部|上面)[^，,。；;！？!?\n]{0,6}(?:不点头|不同意|不答应|不松口|不让|不批|过不了|走不通|通不过|卡住)|"
+    r"走不通|行不通|搞不定|冒(?:不起)?这个险|不想冒(?:这个)?险|风险太(?:大|高)|不敢(?:用|上|走|试|弄|搞)?|"
+    r"打消[^，,。；;！？!?\n]{0,6}(?:念头|想法|主意|打算|计划)|死了?(?:这条)?心|趁早(?:放弃|算了|打住)|"
+    r"(?:这事儿?|此事|那事儿?)?(?:黄了|吹了|凉了|泡汤了?|告吹了?)|"
+    r"不批|没批|未批|不给批|不准批|不予批准|批不下来|通不过|过不了|驳回|否了|否决|卡住了?|"
+    r"想都别想|别想|甭想|休想|没门|门儿?都没(?:有)?|"
+    r"没戏|不作数|绝无可能|不可能|不接受|不同意|不赞成)"
+)
+_LEDGER_SYMPTOM_OR_QUERY_RE = re.compile(
+    r"(?:销售|净销|毛销|毛利|利润|营收|营业额|生意|业绩|动销|铺货|复购|流失|回款|收款|欠款|应收|应付|"
+    r"库存|临期|效期|死货|缺货|销量|单量|订单|开单|出货|退货|销退|返利|进价|成本|门店|超市|便利店|商行|"
+    r"单品|商品|品类|业务员|卖得|卖不|为什么|为啥|怎么提升|有什么建议|有何建议|如何提升)"
 )
 _REMOTE_EGRESS_CONCEPT_RE = re.compile(
     r"(?:"
-    r"上云|走云端|用云端|调云端|云端|云服务|云平台|云参谋|云模型|云接口|云上|云会诊|"
-    r"联网|上外网|连外网|外网|公网|互联网|外发|外传|外送|"
-    r"第三方|外部(?:平台|服务|模型|接口|系统|服务器|网络)|发往外部|调外部|"
-    r"远程(?:服务|模型|平台|接口)|"
-    r"离开(?:电脑|本机|本地|内网|局域网)|出(?:本机|本地|内网)|"
-    r"(?:发|传|送|上传|提交|同步)(?:到|给|往|向|至)?(?:云|外网|公网|第三方|外部)"
+    r"上云|(?:上|走|用|连)(?:什么|啥|哪门子)云|连云(?:端|上)?|走云端?|用云端?|调云端?|在云(?:端|上)(?:处理|算|跑|查|分析)?|"
+    r"云端(?:的)?(?:大模型|模型|处理|分析|参谋|服务|东西|接口|算力|平台|系统|这事|这块|的事|模式|通道)?|"
+    r"云(?:服务|平台|参谋|模型|接口|上|会诊|这块|这事|这头|那边|方面|模式|通道)|"
+    r"联网|上网|连网|走网络|上外网|连外网|外网|公网|互联网|因特网|外发|外传|外送|上传|"
+    r"第三方|(?:外部|外边|外面|外头|第三方|公网|外网|互联网|因特网|网上|网络|线上|在线|云端|云上|云|远端|远程|海外|境外|国外)"
+    r"(?:上|里|边|面|头)?(?:的)?"
+    r"(?:大模型|模型|AI|ai|人工智能|服务商|平台|服务|接口|API|api|系统|服务器|网络|算力|通道|参谋|助手|东西)|"
+    r"发往外(?:部|面|边|头)|调外(?:部|面|边|头)|(?:远端|远程)|"
+    r"离开(?:(?:咱们?|我们|我)?(?:自己|自家)?的?)?(?:这台|本台)?(?:电脑|机器|设备|终端|本机|本地|内(?:部)?网|局域网|公司)|"
+    r"(?:拿出|搬出|带出|传出|发出|流出|出)(?:这台|本台)?(?:机器|电脑|设备|终端|本机|本地|内(?:部)?网|公司)(?:门)?|"
+    r"(?:往外|向外|对外)(?:面|头|边)?(?:发|传|送|流|露|弄|搬|导)(?:去)?|"
+    r"(?:发|传|送|上传|提交|同步|交给|弄|搬|导|放)(?:到|给|往|向|至)?(?:云(?:端|上)?|外网|公网|网上|第三方|外部|外边|外面|外头)(?:去)?"
     r")"
 )
 _DATA_NOUN_EGRESS_RE = re.compile(
-    r"(?:数据|账本|账目|台账|明细|隐私|资料)[^，,。；;！？!?\n]{0,12}?"
-    r"(?:传出去|发出去|送出去|流出去|给外人|给别人)"
-    r"|(?:传出去|发出去|送出去)"
+    r"(?:数据|账本|账目|台账|流水|明细|隐私|资料|信息)[^，,。；;！？!?\n]{0,14}?"
+    r"(?:(?:往外|向外)(?:面|头|边)?(?:发|传|送|弄|搬|导)|传出去|发出去|送出去|流出去|弄到外(?:面|头|边)|"
+    r"交给外|给外人|给别人|给外部|给第三方|上网|上传|离开公司|(?:拿出|带出|出)(?:这台|本台)?(?:机器|电脑|设备|本机|本地|公司)(?:门)?)"
+    r"|(?:(?:往外|向外)(?:面|头|边)?(?:发|传|送)|传出去|发出去|送出去|弄到外(?:面|头|边)去?)"
 )
 _PAID_CREDIT_CONCEPT_RE = re.compile(
-    r"(?:积分|参谋分|扣分|扣费|付费|收费(?:服务|功能|模式|分析|通道)?|有偿(?:服务)?)"
+    r"(?:积分|参谋分|扣分|扣(?:什么|啥|哪门子)(?:积分|分)|扣费|付费|收费(?:服务|功能|模式|分析|通道)?|有偿(?:服务|模式|分析)?|"
+    r"(?:扣|花|耗|动|动用|消费|消耗)(?:掉)?(?:我(?:们)?|咱们?|账号|账户|账上|公司)?(?:里|上|中|内)?(?:的)?(?:参谋)?(?:积分|点数|分|额度|余额)|"
+    r"(?:我(?:们)?|咱们?|账号|账户|账上)(?:里|上|中|内)?的(?:参谋)?(?:积分|点数|分|额度|余额))"
 )
 _PAID_MONEY_ACTION_RE = re.compile(r"(?:花|掏|扣|动|动用|收|付|消费|消耗|用掉|支出|产生)")
 _PAID_MONEY_OBJECT_RE = re.compile(
-    r"(?:钱|一[分毛块]钱?|半[分毛]钱?|分文|余额|账户余额|账上余额|额度|费用|开销)"
+    r"(?:钱|一[分毛块]钱?|半[分毛个]钱?|分文|余额|账户余额|账上余额|额度|费用|开销|积分|参谋分|点数|(?:我(?:们)?|咱们?|账户|账号)(?:里|上)?的?分)"
 )
-_THIRD_PARTY_SUBJECT_RE = re.compile(r"(?:客户|门店|终端|消费者|买家|老板们)")
-_ZERO_CREDIT_RE = re.compile(r"(?:零积分|0积分|0费用|零费用|免费模式)")
-_EXPLICIT_RESTRICTION_RESET_RE = re.compile(
-    r"(?:^(?:新问题|换个问题|重新问|另问一个|开启新对话)"
-    r"|(?:允许|可以|开启|恢复|同意)(?:上云|走云端|用云端|云端分析|扣积分|扣分|花钱|付费))"
+_THIRD_PARTY_DIRECT_PAYER_RE = re.compile(
+    r"(?:客户|门店|终端|消费者|买家|老板们)(?:自己|那边)?(?:不肯|不愿|不想|不)(?:花钱|付钱|付款|掏钱|买单)"
+)
+_FIRST_PERSON_ASSET_RE = re.compile(r"(?:我的|咱(?:们)?|我一|账户|账上|公司账)")
+_ZERO_CREDIT_RE = re.compile(
+    r"(?:零积分|0积分|0费用|零费用|免费(?:模式|版|通道)?|(?:这单|这次|本轮|本次|这条)(?:要|走|用)?免费|不要钱)"
+)
+_TOPIC_RESET_HEAD_RE = re.compile(r"^(?:新问题|换个问题|重新问|另问一个|开启新对话)")
+_CLAUSE_INTERROGATIVE_OR_NEG_RE = re.compile(
+    r"(?:没有|没|未|并未|并不是|并非|不是|不许|不准|不能|不可|不允许|不让|不要|别|勿|莫|禁|甭|"
+    r"能否|能不能|可否|可不可以|可以吗|行吗|是否|是不是|行不行|好不好|对不对|有没有|"
+    r"难道|莫非|岂(?:非|不是|能|可)?|凭什么|谁说|谁让|谁允许|谁同意|哪有|怎么就|怎能|"
+    r"说|说的|听说|据说|据称|看到|以为|原以为|还以为|意思|说来|说明|可见|按理|照理|理论上|原则上|"
+    r"可能|好像|似乎|大概|也许|或许|应该|估计|恐怕|"
+    r"问(?:一下|下)?|询问|请教|咨询|确认(?:一下|下)|"
+    r"确认(?!(?:允许|可以|开启|启用|开放|恢复|同意|批准|准许|放开|解除))|"
+    r"核实(?:一下|下)?|打听|想知道|"
+    r"假如|如果|假设|要是|倘若|若是|万一|一旦|假使|设若|哪怕|就算|即使|除非|吗)"
+)
+_UNLOCK_SENTENCE_SPLIT_RE = re.compile(r"[。；;！!\n]+|(?<=[？?])")
+_UNLOCK_COORD_SPLIT_RE = re.compile(
+    r"[，,]+|(?:并且|而且|同时|以及|"
+    r"并(?=(?:也|都)?(?:可以|允许|开启|启用|开放|恢复|同意|批准|准许|放开|解除))|"
+    r"且(?=(?:也|都)?(?:可以|允许|开启|启用|开放|恢复|同意|批准|准许|放开|解除)))"
+)
+_UNLOCK_NON_AFFIRM_FRAME_HEAD_RE = re.compile(
+    r"(?:说|说的|讲|讲的|提到|提示|意思|看来|说来|说明|意味着|认为|觉得|以为|听说|据说|据称|"
+    r"假如|如果|假设|要是|倘若|若是|万一|一旦|假使|设若|哪怕|就算|即使|除非|"
+    r"按理|照理|按常理|按规定|理论上|原则上|一般(?:来说|而言)|通常(?:来说|而言)|正常情况|照此|按你|照你|依你|据你|"
+    r"可能|好像|似乎|大概|也许|或许|应该|估计|恐怕|"
+    r"问(?:一下|下)?|询问|请教|咨询|确认(?:一下|下)|"
+    r"确认(?!(?:允许|可以|开启|启用|开放|恢复|同意|批准|准许|放开|解除))|"
+    r"核实(?:一下|下)?|打听|想知道|"
+    r"难道|莫非|凭什么|谁说|谁让|谁允许|谁同意)"
+)
+_UNLOCK_TAG_QUESTION_RE = re.compile(
+    r"(?:确认(?:一下|下)?|核实|确定|当真|真的|属实|算数|作数|靠谱|合规|违规|安全|放心|稳妥|"
+    r"有把握|把握吗|敢用|保证吗|真的假的|你说呢|你看呢|觉得呢|怎么样|咋样|"
+    r"同步|上传|外传|外发|泄露|外泄|允许吗|同意吗|批准吗|准话|"
+    r"(?:ok|OK)\s*[吗吧?？]?|能行|行得通|阔以吗|中不中|"
+    r"要钱吗|收费吗|扣分吗|扣积分吗|扣多少|收多少|花多少|"
+    r"可以吗|行吗|好吗|成吗|妥吗|中吗|合适吗|对吗|是吗|没问题|"
+    r"对吧|是吧|行吧|好吧|成吧|妥吧|对不对|是不是|行不行|好不好|可不可以|能不能|成不成|妥不妥|算不算)",
+    re.IGNORECASE,
+)
+_UNLOCK_IMPERATIVE_CONT_RE = re.compile(
+    r"^(?:(?:那|那就|现在|咱们?|我们|请|麻烦|快|赶紧)?(?:帮我|替我|给我)?"
+    r"(?:继续|开始|查(?:一下|看|账)?|看(?:一下|看)?|算(?:一下)?|分析(?:一下)?|诊断(?:一下)?|跑(?:一下)?|执行|走起)"
+    r"(?:吧|呗|哈|呀|啊)?)$"
+)
+_UNLOCK_BUSINESS_QUERY_NOUN_RE = re.compile(
+    r"(?:销售|净销|毛销|毛利|利润|营收|营业额|库存|临期|效期|死货|缺货|应收|应付|欠款|回款|收款|"
+    r"返利|费用|成本|进价|门店|客户|超市|便利店|商行|商品|单品|品类|业务员|订单|退货|销退|"
+    r"动销|铺货|复购|流失|业绩|生意|账|原因|归因|建议|诊断|分析|排行|排名|预警|那.+呢)"
+)
+_AFFIRM_UNLOCK_LEAD_PAT = (
+    r"^(?:(?:我|本人|咱们?|我们))?"
+    r"(?:现在|这次|本轮|这轮|这回|今天|当前|接下来)?"
+    r"(?:(?:已经|已|明确|正式|坚决|再次|决定)\s*){0,3}"
+    r"(?:确认(?=(?:允许|可以|开启|启用|开放|恢复|同意|批准|准许|放开|解除)))?"
+    r"(?:现在|这次|本轮|这轮|这回|今天|当前|接下来)?(?:也|都)?"
+)
+_AFFIRM_UNLOCK_REMOTE_RE = re.compile(
+    _AFFIRM_UNLOCK_LEAD_PAT
+    + r"(?:(?:允许|可以|开启|启用|开放|恢复|同意|批准|准许|放开)"
+    r"(?:你|系统|参谋)?(?:使用|调用|走|用|上)?"
+    r"(?:上云|走云端|用云端|调云端|云端(?:大模型|模型|分析|参谋|服务|模式|通道)?|"
+    r"联网|外传|外发|远端|远程|外部模型|专家(?:团|智囊|分析|诊断|模式)?)(?:限制|锁定|约束)?"
+    r"|解除(?:本机|本地|离线|断网|脱机|内(?:部)?网|零外传)(?:限制|锁定|约束|模式)?)(?:了|啦|哈)?$"
+)
+_AFFIRM_UNLOCK_PAID_RE = re.compile(
+    _AFFIRM_UNLOCK_LEAD_PAT
+    + r"(?:(?:允许|可以|开启|启用|开放|恢复|同意|批准|准许|放开)"
+    r"(?:你|系统|参谋)?(?:使用|动用|消耗)?"
+    r"(?:扣积分|扣分|花积分|用积分|消费积分|动用积分|专家积分|积分|"
+    r"扣费|花钱|付费|收费|有偿(?:服务|模式|分析)?)(?:限制|锁定|约束)?"
+    r"|解除(?:禁扣|免扣|不扣分|零积分|零扣费|免费|积分)(?:限制|锁定|约束|模式)?)(?:了|啦|哈)?$"
 )
 _CONTINUATION_FOLLOWUP_RE = re.compile(
     r"(?:^那(?!么)|^(?:它|另外|还有|再看看|接着|继续|顺着|沿用|照着|就着|延续|接上文|接上面)|"
@@ -183,7 +369,8 @@ _CONTINUATION_FOLLOWUP_RE = re.compile(
     r"(?:刚才|刚刚|上次|上回|前一问|上一问)(?:说的|讲的|那条|那个|那套|的话|的问题))"
 )
 _FORBID_ANALYSIS_RE = re.compile(
-    r"(?:不用分析|别分析|不要分析|不用诊断|别诊断|不要诊断|不需要分析|不需要诊断|"
+    r"(?:(?:不用分析|别分析|不要分析|不用诊断|别诊断|不要诊断|不需要分析|不需要诊断)"
+    r"(?!(?:得)?太(?:细|深|长|多|复杂|详细|啰嗦))|"
     r"只要数字|只看数|只要数据|只看数据|只要结果|只要明细|只要名单|只查数|只查一下|"
     r"不要建议|不用建议|别给建议|不需要建议)"
 )
@@ -608,8 +795,10 @@ def _evaluate_followup_inheritance(
     )
     has_anaphoric_entity_ref = bool(
         re.search(
-            r"(?:这个|这款|该|此|上面(?:那个|这个)?)(?:商品|单品|品项|SKU|sku|产品|货品|品类|门店|客户|店)"
-            r"|(?:这家|那家|同一家|同一|还是这家|原|该|此)(?:门店|店|客户)?"
+            r"(?:这个|这款|那款|该|此|上面(?:那个|这个)?)(?:商品|单品|品项|SKU|sku|产品|货品|货|品类|门店|客户|店)"
+            r"|(?:(?:仍是|还是|依然是|依旧是|就刚说的|刚才说的|刚说的)?(?:原来)?"
+            r"(?:这家|那家|这间|那间|同一家|同一|原|该|此|这个|那个))(?:门店|店|超市|便利店|客户)"
+            r"|(?:这家|那家|同一家|同一|还是这家)"
             r"|它的|他的|她的|其(?:毛利|净销|销售|退货|库存|回款|应收)",
             cleaned,
         )
@@ -651,14 +840,92 @@ def _evaluate_followup_inheritance(
     return True, resolved_intent
 
 
-def is_explicit_restriction_reset_utterance(message: str) -> bool:
-    """判断用户是否显式发起全新话题或明确解除上轮禁上云/禁付费限制。"""
-    cleaned, _ = _strip_polite_affixes(message)
+def parse_explicit_restriction_unlocks(message: str) -> tuple[bool, bool, bool]:
+    """按维度解析肯定式解禁指令，返回 (topic_reset, unlock_remote, unlock_paid)。
+
+    询问句（“能否允许上云”“我问能否解除离线限制”）、否定句（“我没有允许上云”）
+    及假设句绝不解锁任何维度；允许上云与允许扣分彼此独立解锁。
+    """
+    raw = str(message or "").strip()
+    if not raw:
+        return False, False, False
+    cleaned, _ = _strip_polite_affixes(raw)
     if not cleaned:
-        return False
-    if _EXPLICIT_RESTRICTION_RESET_RE.search(cleaned) is not None:
-        return True
-    return _DOUBLE_NEG_ALLOW_RE.search(cleaned) is not None
+        return False, False, False
+    if _TOPIC_RESET_HEAD_RE.search(cleaned) is not None:
+        return True, True, True
+    unlock_remote = False
+    unlock_paid = False
+    raw_sents = [st.strip() for st in _UNLOCK_SENTENCE_SPLIT_RE.split(raw) if st.strip()]
+    for idx_sent, s_trim in enumerate(raw_sents):
+        if any(qch in s_trim for qch in ("?", "？")) and not re.search(r"[，,]", s_trim):
+            continue
+        subsequent_question_invalid = False
+        for k_next in range(idx_sent + 1, len(raw_sents)):
+            nxt_s = raw_sents[k_next]
+            nxt_m = _BENIGN_STYLE_OR_META_NEG_RE.sub(
+                " ", _DOUBLE_NEG_ALLOW_RE.sub(" ", nxt_s)
+            ).strip()
+            if not nxt_m or _UNLOCK_IMPERATIVE_CONT_RE.fullmatch(nxt_s) is not None:
+                continue
+            is_nxt_q = (
+                any(qch in nxt_s for qch in ("?", "？"))
+                or nxt_s.endswith(("吗", "呢", "吧", "么", "不"))
+                or _CLAUSE_INTERROGATIVE_OR_NEG_RE.search(nxt_m) is not None
+            )
+            if _UNLOCK_TAG_QUESTION_RE.search(nxt_m) is not None or (
+                is_nxt_q and _UNLOCK_BUSINESS_QUERY_NOUN_RE.search(nxt_s) is None
+            ):
+                subsequent_question_invalid = True
+                break
+        if subsequent_question_invalid:
+            continue
+        segs = [sg.strip() for sg in _UNLOCK_COORD_SPLIT_RE.split(s_trim) if sg.strip()]
+        if not segs:
+            continue
+        masked_segs = [
+            _BENIGN_STYLE_OR_META_NEG_RE.sub(" ", _DOUBLE_NEG_ALLOW_RE.sub(" ", sg)).strip()
+            for sg in segs
+        ]
+        if any(
+            ms and _UNLOCK_NON_AFFIRM_FRAME_HEAD_RE.search(ms) is not None for ms in masked_segs
+        ):
+            continue
+        for idx_s, c in enumerate(segs):
+            if any(qch in c for qch in ("?", "？")) or c.endswith(("吗", "呢", "吧", "么")):
+                continue
+            c_masked = masked_segs[idx_s]
+            if _CLAUSE_INTERROGATIVE_OR_NEG_RE.search(c_masked) is not None or "不" in c_masked:
+                continue
+            trailing_invalid = False
+            for j_s in range(idx_s + 1, len(segs)):
+                tail_c = segs[j_s]
+                tail_m = masked_segs[j_s]
+                if not tail_m or _UNLOCK_IMPERATIVE_CONT_RE.fullmatch(tail_c) is not None:
+                    continue
+                is_tail_q = (
+                    any(qch in tail_c for qch in ("?", "？"))
+                    or tail_c.endswith(("吗", "呢", "吧", "么"))
+                    or _CLAUSE_INTERROGATIVE_OR_NEG_RE.search(tail_m) is not None
+                )
+                if _UNLOCK_TAG_QUESTION_RE.search(tail_m) is not None or (
+                    is_tail_q and _UNLOCK_BUSINESS_QUERY_NOUN_RE.search(tail_c) is None
+                ):
+                    trailing_invalid = True
+                    break
+            if trailing_invalid:
+                continue
+            if _AFFIRM_UNLOCK_REMOTE_RE.fullmatch(c) is not None:
+                unlock_remote = True
+            if _AFFIRM_UNLOCK_PAID_RE.fullmatch(c) is not None:
+                unlock_paid = True
+    return False, unlock_remote, unlock_paid
+
+
+def is_explicit_restriction_reset_utterance(message: str) -> bool:
+    """判断用户是否显式发起全新话题或明确解除全部两个维度的限制。"""
+    topic_reset, unlock_remote, unlock_paid = parse_explicit_restriction_unlocks(message)
+    return bool(topic_reset or (unlock_remote and unlock_paid))
 
 
 def is_continuation_utterance(message: str) -> bool:
@@ -821,13 +1088,24 @@ def _normalize_dialect(text: str) -> str:
 
 
 def _clause_forbids_remote_or_paid(clause: str) -> tuple[bool, bool, bool]:
-    """在单子句内按「否定意图 × 目标概念」判定是否禁远端外传或禁收费扣分（支持正序与宾语前置）。"""
-    c = clause.strip()
+    """在单子句内按「否定意图 × 目标概念」（前置或后置谓词否定）判定是否禁远端或禁收费。"""
+    c_raw = clause.strip()
+    if not c_raw:
+        return False, False, False
+    # 双重否定仅在当前子句内部掩码（严禁跨子句抹除另一子句的禁令，OPUS-3）
+    c = _DOUBLE_NEG_ONLY_RE.sub(" ", c_raw)
+    c = _DOUBLE_NEG_ALLOW_RE.sub(" ", c).strip()
     if not c:
         return False, False, False
-    forbid_local = bool(_FORBID_REMOTE_LOCAL_ONLY_RE.search(c))
-    c_clean = _EPISTEMIC_OR_SYMPTOM_NEG_RE.sub(" ", c)
-    has_neg = bool(_CLAUSE_PROHIBIT_NEG_RE.search(c_clean))
+    # 剥离“解除离线限制”宾语后再检本机限定，且仅剥离正反疑问外壳保留真实否定词（OPUS-1）
+    c_local_probe = _RELEASE_RESTRICTION_PHRASE_RE.sub(" ", c)
+    forbid_local = bool(_FORBID_REMOTE_LOCAL_ONLY_RE.search(c_local_probe))
+    c_clean = _BENIGN_STYLE_OR_META_NEG_RE.sub(" ", _EPISTEMIC_OR_SYMPTOM_NEG_RE.sub(" ", c))
+    c_neg_probe = _ANOTA_MODAL_FRAME_RE.sub(" ", c_clean)
+    has_post_dismiss = bool(_CLAUSE_POST_DISMISS_RE.search(c_neg_probe))
+    has_neg = bool(
+        _CLAUSE_PROHIBIT_NEG_RE.search(c_neg_probe) or _CLAUSE_POST_PROHIBIT_RE.search(c_neg_probe)
+    )
     forbid_cloud = False
     forbid_paid_hit = bool(_ZERO_CREDIT_RE.search(c_clean))
     if has_neg:
@@ -835,40 +1113,85 @@ def _clause_forbids_remote_or_paid(clause: str) -> tuple[bool, bool, bool]:
             _DATA_NOUN_EGRESS_RE.search(c_clean) is not None
         ):
             forbid_cloud = True
-        if _PAID_CREDIT_CONCEPT_RE.search(c_clean) is not None or (
-            _PAID_MONEY_ACTION_RE.search(c_clean) is not None
-            and _PAID_MONEY_OBJECT_RE.search(c_clean) is not None
-            and _THIRD_PARTY_SUBJECT_RE.search(c_clean) is None
+        third_party_paying = (
+            _THIRD_PARTY_DIRECT_PAYER_RE.search(c_clean) is not None
+            and _FIRST_PERSON_ASSET_RE.search(c_clean) is None
+        )
+        if (
+            _PAID_CREDIT_CONCEPT_RE.search(c_clean) is not None
+            or (
+                _PAID_MONEY_ACTION_RE.search(c_clean) is not None
+                and _PAID_MONEY_OBJECT_RE.search(c_clean) is not None
+                and not third_party_paying
+            )
+            or (
+                has_post_dismiss
+                and _PAID_MONEY_OBJECT_RE.search(c_clean) is not None
+                and not third_party_paying
+            )
         ):
             forbid_paid_hit = True
     return forbid_local, forbid_cloud, forbid_paid_hit
 
 
 def evaluate_utterance_channel_directives(message: str) -> UtteranceChannelDirectives:
-    """把“是否要分析”“是否允许远端”“是否允许收费”“是否允许润色”分开判定。
-
-    - 双否定（如“不要只报数字”“并不是不让上云”）先掩码，绝不误判成禁用分析或禁上云；
-    - 子句级「否定意图 × 远端/计费概念」组合判定，覆盖宾语前置与口语代词；
-    - 禁上云/仅本地/禁扣分/禁花钱属于硬性减权约束，绝不被后面的“为什么/建议”覆盖；
-    - 仅口语催促词（如“别废话，直接说为什么…”）允许被后续明确因果问题覆盖。
-    """
+    """把“是否要分析”“是否允许远端”“是否允许收费”“是否允许润色”按子句独立判定。"""
     cleaned, _ = _strip_polite_affixes(message)
     if not cleaned:
         return UtteranceChannelDirectives()
-    masked = _DOUBLE_NEG_ONLY_RE.sub(" ", cleaned)
-    masked = _DOUBLE_NEG_ALLOW_RE.sub(" ", masked)
     forbid_local = False
     forbid_cloud = False
     forbid_paid_hit = False
-    for clause in re.split(r"[，,。；;！？!?\n]+", masked):
+    eval_clauses: list[str] = []
+    for sent_block in re.split(r"[。；;！!\n]+", cleaned):
+        s_blk = sent_block.strip()
+        if not s_blk:
+            continue
+        sent_clauses = [c.strip() for c in re.split(r"[，,？?]+", s_blk) if c.strip()]
+        eval_clauses.extend(sent_clauses)
+        for idx_c in range(1, len(sent_clauses)):
+            cur_raw = sent_clauses[idx_c]
+            cur_after_dn = _BENIGN_STYLE_OR_META_NEG_RE.sub(
+                " ",
+                _DOUBLE_NEG_ALLOW_RE.sub(" ", _DOUBLE_NEG_ONLY_RE.sub(" ", cur_raw)),
+            ).strip()
+            if not cur_after_dn:
+                continue
+            if (
+                _LEDGER_SYMPTOM_OR_QUERY_RE.search(cur_after_dn) is not None
+                or _ANOTA_MODAL_FRAME_RE.search(cur_after_dn) is not None
+                or cur_raw.endswith(("吗", "么"))
+            ):
+                continue
+            if _REFUSAL_COMMENT_PRED_RE.search(cur_after_dn) is None:
+                continue
+            for j_prev in range(idx_c - 1, -1, -1):
+                prev_raw = sent_clauses[j_prev]
+                prev_after_dn = _DOUBLE_NEG_ALLOW_RE.sub(
+                    " ", _DOUBLE_NEG_ONLY_RE.sub(" ", prev_raw)
+                ).strip()
+                if not prev_after_dn:
+                    continue
+                has_topic_concept = bool(
+                    _REMOTE_EGRESS_CONCEPT_RE.search(prev_after_dn)
+                    or _DATA_NOUN_EGRESS_RE.search(prev_after_dn)
+                    or _PAID_CREDIT_CONCEPT_RE.search(prev_after_dn)
+                    or _PAID_MONEY_OBJECT_RE.search(prev_after_dn)
+                )
+                if not has_topic_concept:
+                    continue
+                eval_clauses.append(f"{prev_after_dn} {cur_raw}")
+    for clause in eval_clauses:
         c_local, c_cloud, c_paid = _clause_forbids_remote_or_paid(clause)
         forbid_local = forbid_local or c_local
         forbid_cloud = forbid_cloud or c_cloud
         forbid_paid_hit = forbid_paid_hit or c_paid
 
+    masked = _DOUBLE_NEG_ONLY_RE.sub(" ", cleaned)
+    masked = _DOUBLE_NEG_ALLOW_RE.sub(" ", masked)
+
     forbid_remote = forbid_local or forbid_cloud
-    forbid_paid = forbid_remote or forbid_paid_hit
-    # 价格不明或禁止远端时均关闭外部润色网关，留在本机确定性查账
+    forbid_paid = forbid_paid_hit
     forbid_polish = forbid_remote or forbid_paid
 
     forbid_analysis = False
