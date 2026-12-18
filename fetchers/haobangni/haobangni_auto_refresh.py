@@ -14,9 +14,10 @@
 - 每次业务请求均经过 `assert_readonly_request()` 校验（禁 PUT/PATCH/DELETE 与写操作关键词、禁云元数据 IP）；
 - 明文密码仅驻内存（前端同等 SHA-1 摘要提交），绝不落盘、绝不写入命令行参数或日志；
 - 严格跳过客户联系人、联系电话、地址、银行账号、税号等个人隐私（PII）字段；
-- 核心 3 表（`sales.csv`、`inventory.csv`、`stores.csv`）与 5 张扩展表
-  （`receivables.csv`、`payables.csv`、`payments.csv`、`purchases.csv`、`fees.csv`）
-  按 8 表标准契约原子写入，扩展模块单点权限缺失时优雅降级且清理过期旧表。
+- 核心 3 表（`sales.csv`、`inventory.csv`、`stores.csv`）与 6 张扩展表
+  （`receivables.csv`、`payables.csv`、`payments.csv`、`purchases.csv`、`fees.csv`、`inventory_moves.csv`）
+  按 9 表标准契约原子写入，支持客户自然账龄/合同逾期与供应商到期节奏精确对齐（严守分分守恒、绝不臆造 0 元桶）、
+  长历史超页/超时自适应二分切段（7天→3天→1天）与 `--resume` 断点续拉；扩展模块单点权限缺失时优雅降级且清理过期旧表。
 """
 
 from __future__ import annotations
@@ -48,9 +49,11 @@ try:
     from constants import (
         FEES_COLUMNS,
         INVENTORY_COLUMNS,
+        INVENTORY_MOVES_COLUMNS,
         PAYABLES_COLUMNS,
         PAYMENTS_COLUMNS,
         PURCHASES_COLUMNS,
+        RECEIVABLES_AGING_OPTIONAL_COLUMNS,
         RECEIVABLES_COLUMNS,
         SALES_COLUMNS,
         STORES_COLUMNS,
@@ -114,6 +117,12 @@ except ImportError:
         "begin_balance", "period_ar", "period_paid", "balance",
         "days_since_last_sale", "salesman_name", "area_name",
     ]
+    RECEIVABLES_AGING_OPTIONAL_COLUMNS = [
+        "snapshot_scope",
+        "bucket_0_30", "bucket_31_60", "bucket_61_90", "bucket_91_plus", "bucket_unknown",
+        "credit_balance",
+        "overdue_1_30", "overdue_31_60", "overdue_61_plus", "overdue_unknown",
+    ]
     PAYABLES_COLUMNS = [
         "snapshot_date", "supplier_code", "supplier_name", "brand_code",
         "balance", "payable", "prepayment",
@@ -136,6 +145,12 @@ except ImportError:
         "charge_type", "bill_type_name",
         "amount", "no_tax_amount", "tax_amount",
         "counterparty", "note",
+    ]
+    INVENTORY_MOVES_COLUMNS = [
+        "doc_no", "line_no", "business_date", "source_doc_no",
+        "move_kind", "direction", "warehouse",
+        "sku_id", "sku_name", "category", "brand", "unit_basis",
+        "quantity", "cost_amount", "reason",
     ]
 
     class ReadOnlyGuardError(RuntimeError):  # type: ignore[no-redef]
@@ -318,11 +333,19 @@ STOCK_BATCH_PATH = "/api/invoicing/storage/stockBatch/search"
 CUSTOMER_INFO_PATH = "/api/basisfiles/customer/info/search"
 GOODS_INFO_PATH = "/api/basisfiles/goods/goodsInfo/search"
 AR_REPORT_PATH = "/api/invoicing/report/customerReceivableReport/search"
+AR_PAYMENT_DAYS_SET_PATH = "/api/invoicing/report/reportPaymentdaysSet/search"
+AR_ANALYSIS_PATH = "/api/invoicing/report/customerReceivableAnalysis/search"
+AR_BILL_REPORT_PATH = "/api/invoicing/report/customerReceivableBillReport/search"
 AP_REPORT_PATH = "/api/invoicing/report/supplierPayableReport/search"
 AP_DUE_PATH = "/api/invoicing/report/supplierPayableDueReport/search"
+AP_BILL_REPORT_PATH = "/api/invoicing/report/supplierPayableBillReport/search"
 COLLECTION_ORDERS_PATH = "/api/invoicing/receivable/collectionOrders/search"
 PURCHASE_FLOW_PATH = "/api/invoicing/report/purchaseArrivalFlowReport/search"
 FEE_DETAIL_PATH = "/api/fee/report/allFeeDetailReport/search"
+STORAGE_PL_PATH = "/api/invoicing/report/storageProfitAndLossReport/search"
+
+RECEIVABLES_FULL_COLUMNS: list[str] = [*RECEIVABLES_COLUMNS, *RECEIVABLES_AGING_OPTIONAL_COLUMNS]
+RESUME_STATE_FILENAME = ".haobangni_resume.json"
 
 # 好帮你客户类型码表（来自 /api/platform/system/code/all -> customerType）
 CUSTOMER_TYPE_MAP: dict[str, str] = {
@@ -797,7 +820,7 @@ class HaoBangNiClient:
             )
         return parsed
 
-    def fetch_all_pages(
+    def _fetch_all_pages_detailed(
         self,
         path: str,
         base_payload: dict[str, Any],
@@ -805,18 +828,18 @@ class HaoBangNiClient:
         page_size: int = PAGE_SIZE,
         max_pages: int = DEFAULT_MAX_PAGES,
         warnings_list: list[str] | None = None,
-    ) -> tuple[list[dict[str, Any]], dict[str, Any], int]:
-        """通用分页拉取（支持整页 SHA-256 去重熔断与自动适配实际页长）。
-
-        返回 `(all_rows, last_summary, declared_total)`。
-        """
+    ) -> tuple[list[dict[str, Any]], dict[str, Any], int, bool, bool]:
+        """通用分页拉取底层实现，额外返回 `(truncated, looped)` 供自适应二分切段判定。"""
         rows: list[dict[str, Any]] = []
         summary: dict[str, Any] = {}
         declared_total = 0
         seen_fps: set[str] = set()
         eff_size = max(1, int(page_size))
+        eff_max_pages = max(1, int(max_pages))
+        truncated = False
+        looped = False
 
-        for page_no in range(1, max_pages + 1):
+        for page_no in range(1, eff_max_pages + 1):
             body = dict(base_payload)
             body["page"] = page_no
             body["rows"] = eff_size
@@ -843,6 +866,7 @@ class HaoBangNiClient:
                 break
             fp = page_fingerprint_sha256(batch)
             if fp in seen_fps:
+                looped = True
                 if warnings_list is not None:
                     record_module_warning(
                         warnings_list,
@@ -865,19 +889,219 @@ class HaoBangNiClient:
             elif len(batch) < eff_size and declared_total <= 0:
                 break
         else:
-            if warnings_list is not None and declared_total > len(rows):
-                record_module_warning(
-                    warnings_list,
-                    "pagination_truncated",
-                    f"{path} 达到最大页数上限 {max_pages}（已拉 {len(rows)}/{declared_total}），请缩短日期窗口",
-                    secrets=self.secret_values(),
-                )
+            if declared_total > len(rows) or (declared_total <= 0 and len(rows) >= eff_max_pages * eff_size):
+                truncated = True
+                if warnings_list is not None:
+                    record_module_warning(
+                        warnings_list,
+                        "pagination_truncated",
+                        f"{path} 达到最大页数上限 {eff_max_pages}（已拉 {len(rows)}/{declared_total}），请缩短日期窗口",
+                        secrets=self.secret_values(),
+                    )
 
+        return rows, summary, declared_total, truncated, looped
+
+    def fetch_all_pages(
+        self,
+        path: str,
+        base_payload: dict[str, Any],
+        *,
+        page_size: int = PAGE_SIZE,
+        max_pages: int = DEFAULT_MAX_PAGES,
+        warnings_list: list[str] | None = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any], int]:
+        """通用分页拉取（支持整页 SHA-256 去重熔断与自动适配实际页长）。
+
+        返回 `(all_rows, last_summary, declared_total)`。
+        """
+        rows, summary, declared_total, _truncated, _looped = self._fetch_all_pages_detailed(
+            path,
+            base_payload,
+            page_size=page_size,
+            max_pages=max_pages,
+            warnings_list=warnings_list,
+        )
         return rows, summary, declared_total
+
+    def fetch_date_range_adaptive(
+        self,
+        path: str,
+        base_payload: dict[str, Any],
+        *,
+        start_date: str,
+        end_date: str,
+        chunk_days: int = DATE_CHUNK_DAYS,
+        page_size: int = PAGE_SIZE,
+        max_pages: int = DEFAULT_MAX_PAGES,
+        warnings_list: list[str] | None = None,
+        resume_store: _ResumeStore | None = None,
+        resume_module: str = "",
+        attach_chunk_date_key: str = "",
+    ) -> tuple[list[dict[str, Any]], int]:
+        """按日期分片拉取并在超页截断/翻页循环/瞬态超时时自动二分切段（7天→3天→1天）。
+
+        保证长历史窗口（90天/365天/730天）不会因单周爆量而被静默截断，同时可选支持 `--resume` 断点续拉。
+        返回 `(all_rows, bisection_count)`。
+        """
+        initial_chunks = list(iter_date_chunks(start_date, end_date, chunk_days=max(1, int(chunk_days))))
+        pending: list[tuple[str, str]] = list(reversed(initial_chunks))
+        all_rows: list[dict[str, Any]] = []
+        bisections = 0
+
+        while pending:
+            seg_start, seg_end = pending.pop()
+            seg_key = f"{resume_module}:{seg_start}:{seg_end}" if resume_module else ""
+            if resume_store is not None and seg_key:
+                cached = resume_store.get_chunk(seg_key)
+                if cached is not None:
+                    all_rows.extend(cached)
+                    continue
+
+            payload = dict(base_payload)
+            payload["startDate"] = seg_start
+            payload["endDate"] = seg_end
+            local_warnings: list[str] = []
+            can_split = seg_start < seg_end
+
+            try:
+                seg_rows, _seg_sum, _seg_tot, truncated, looped = self._fetch_all_pages_detailed(
+                    path,
+                    payload,
+                    page_size=page_size,
+                    max_pages=max_pages,
+                    warnings_list=local_warnings,
+                )
+            except (RuntimeError, OSError, error.URLError) as exc:
+                if can_split and _is_bisectable_error(exc):
+                    s_dt = date.fromisoformat(seg_start)
+                    e_dt = date.fromisoformat(seg_end)
+                    mid_dt = s_dt + timedelta(days=(e_dt - s_dt).days // 2)
+                    right_start = (mid_dt + timedelta(days=1)).isoformat()
+                    bisections += 1
+                    pending.append((right_start, seg_end))
+                    pending.append((seg_start, mid_dt.isoformat()))
+                    continue
+                raise
+
+            if (truncated or looped) and can_split:
+                s_dt = date.fromisoformat(seg_start)
+                e_dt = date.fromisoformat(seg_end)
+                mid_dt = s_dt + timedelta(days=(e_dt - s_dt).days // 2)
+                right_start = (mid_dt + timedelta(days=1)).isoformat()
+                bisections += 1
+                pending.append((right_start, seg_end))
+                pending.append((seg_start, mid_dt.isoformat()))
+                continue
+
+            if local_warnings and warnings_list is not None:
+                warnings_list.extend(local_warnings)
+
+            if attach_chunk_date_key:
+                for item in seg_rows:
+                    if not _to_ymd(item.get("businessDate")):
+                        item = dict(item)
+                        item[attach_chunk_date_key] = seg_end
+                    all_rows.append(item)
+                chunk_for_cache = all_rows[-len(seg_rows):] if seg_rows else []
+            else:
+                all_rows.extend(seg_rows)
+                chunk_for_cache = seg_rows
+
+            if resume_store is not None and seg_key:
+                resume_store.save_chunk(seg_key, chunk_for_cache)
+
+        return all_rows, bisections
+
+
+_PII_RESUME_KEY_RE = re.compile(
+    r"(?:phone|mobile|tel|contact|address|addr|taxno|tax_no|bankaccount|bank_account|"
+    r"bankcard|cardno|accountno|idcard|email|wechat|qq|remark|note|memo|password|token)",
+    re.IGNORECASE,
+)
+
+
+def _is_bisectable_error(exc: Exception) -> bool:
+    """判定该异常是否适合通过日期二分切段降载恢复（排除权限/路径不存在/只读守卫）。"""
+    if isinstance(exc, ReadOnlyGuardError):
+        return False
+    if isinstance(exc, (TimeoutError, OSError, error.URLError)):
+        return True
+    msg = str(exc)
+    if any(code in msg for code in ("HTTP 401", "HTTP 403", "HTTP 404", "HTTP 400", "HTTP 405")):
+        return False
+    low = msg.lower()
+    return any(
+        tok in low
+        for tok in (
+            "http 429",
+            "http 500",
+            "http 502",
+            "http 503",
+            "http 504",
+            "timeout",
+            "timed out",
+            "超时",
+            "too many",
+            "过大",
+            "上限",
+            "limit",
+        )
+    )
+
+
+def _scrub_pii_row(row: dict[str, Any]) -> dict[str, Any]:
+    """断点续拉缓存落盘前剥离可能存在的联系/地址/税号/备注等隐私键。"""
+    return {k: v for k, v in row.items() if not _PII_RESUME_KEY_RE.search(str(k))}
+
+
+class _ResumeStore:
+    """长历史断点续拉本地状态缓存（0600 原子落盘，零明文密码/零令牌/零PII，完成后自动清理）。"""
+
+    def __init__(self, state_path: Path, signature: str, *, enabled: bool) -> None:
+        self.state_path = state_path
+        self.signature = signature
+        self.enabled = enabled
+        self._chunks: dict[str, list[dict[str, Any]]] = {}
+        if self.enabled and self.state_path.is_file():
+            try:
+                raw = json.loads(self.state_path.read_text(encoding="utf-8-sig"))
+                if (
+                    isinstance(raw, dict)
+                    and raw.get("signature") == self.signature
+                    and isinstance(raw.get("chunks"), dict)
+                ):
+                    for k, v in raw["chunks"].items():
+                        if isinstance(k, str) and isinstance(v, list):
+                            self._chunks[k] = [r for r in v if isinstance(r, dict)]
+            except Exception:
+                self._chunks = {}
+
+    def get_chunk(self, key: str) -> list[dict[str, Any]] | None:
+        if not self.enabled:
+            return None
+        cached = self._chunks.get(key)
+        return list(cached) if cached is not None else None
+
+    def save_chunk(self, key: str, rows: list[dict[str, Any]]) -> None:
+        if not self.enabled:
+            return
+        self._chunks[key] = [_scrub_pii_row(r) for r in rows]
+        write_secure_json(
+            self.state_path,
+            {"signature": self.signature, "chunks": self._chunks},
+        )
+
+    def clear(self) -> None:
+        self._chunks.clear()
+        try:
+            if self.state_path.is_file():
+                self.state_path.unlink()
+        except OSError:
+            pass
 
 
 # ---------------------------------------------------------------------------
-# 8 张标准 CSV 转换函数（纯函数，便于单元测试与严格三态守恒）
+# 9 张标准 CSV 转换函数（纯函数，便于单元测试与严格三态守恒）
 # ---------------------------------------------------------------------------
 
 def _is_subtotal_row(row: dict[str, Any], *, required_code_key: str) -> bool:
@@ -1238,12 +1462,480 @@ def transform_sales(
     return out, stats
 
 
+def _ci_get(row: dict[str, Any], *keys: str) -> Any:
+    """大小写不敏感读取好帮你接口字段（兼容 customerCode / customercode 等混写）。"""
+    for k in keys:
+        if k in row and row[k] not in (None, ""):
+            return row[k]
+    lowered = {str(k).lower(): v for k, v in row.items() if v not in (None, "")}
+    for k in keys:
+        lk = k.lower()
+        if lk in lowered:
+            return lowered[lk]
+    return None
+
+
+def _parse_int_opt(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    s = str(val).strip()
+    if not s:
+        return None
+    try:
+        return int(Decimal(s))
+    except (InvalidOperation, ValueError):
+        return None
+
+
+_RANGE_RE = re.compile(r"(\d+)\s*(?:至|-|~|—|到|_)\s*(\d+)")
+_GT_RE = re.compile(r"(?:超过|大于|>)\s*(\d+)")
+_GE_PLUS_RE = re.compile(r"(\d+)\s*(?:天以上|以上|\+|_plus)", re.IGNORECASE)
+_LE_RE = re.compile(r"(?:(\d+)\s*天?以?内|<=\s*(\d+))")
+
+
+def _parse_hbn_day_bounds(
+    begin_day: Any = None, end_day: Any = None, label: str = ""
+) -> tuple[int, int | None] | None:
+    """将好帮你账期配置行或动态列名解析为闭区间 `(lo, hi)`（`hi=None` 表无上限）。"""
+    lo = _parse_int_opt(begin_day)
+    hi = _parse_int_opt(end_day)
+    lbl = _clean_text(label)
+    unbounded_hint = any(tok in lbl for tok in ("以上", "超过", "+", ">", "plus", "over"))
+    if lo is not None and lo >= 0:
+        if hi is not None and hi >= lo and hi < 9999 and not (hi == 0 and lo > 0):
+            return (lo, hi)
+        if end_day in (None, "", 0, "0") or (hi is not None and hi >= 9999) or unbounded_hint:
+            return (lo, None)
+        if lo == 0 and hi == 0:
+            return (0, 0)
+        return None
+
+    if not lbl:
+        return None
+    m = _RANGE_RE.search(lbl)
+    if m:
+        a, b = int(m.group(1)), int(m.group(2))
+        return (a, b) if b >= a else None
+    m_gt = _GT_RE.search(lbl)
+    if m_gt:
+        return (int(m_gt.group(1)) + 1, None)
+    m_ge = _GE_PLUS_RE.search(lbl)
+    if m_ge:
+        n = int(m_ge.group(1))
+        # 标准会计“90天以上/90+”紧接“61-90天”意为 >90（91+）；其余边界保留原下界确保跨档自动失败闭合
+        return (91, None) if n == 90 else (n, None)
+    m_le = _LE_RE.search(lbl)
+    if m_le:
+        n_str = m_le.group(1) or m_le.group(2)
+        if n_str:
+            return (0, int(n_str))
+    return None
+
+
+def _map_bounds_to_aging_slot(lo: int, hi: int | None) -> str | None:
+    """严格无跨档映射自然账龄四档；任何跨界桶（如 >31天）返回 None 触发失败闭合。"""
+    if lo >= 0 and hi is not None and hi <= 30:
+        return "bucket_0_30"
+    if lo >= 31 and hi is not None and hi <= 60:
+        return "bucket_31_60"
+    if lo >= 61 and hi is not None and hi <= 90:
+        return "bucket_61_90"
+    if lo >= 91:
+        return "bucket_91_plus"
+    return None
+
+
+def _map_bounds_to_overdue_slot(lo: int, hi: int | None) -> str | None:
+    """严格无跨档映射合同逾期三档；跨界桶返回 None 触发失败闭合。"""
+    if lo >= 1 and hi is not None and hi <= 30:
+        return "overdue_1_30"
+    if lo >= 31 and hi is not None and hi <= 60:
+        return "overdue_31_60"
+    if lo >= 61:
+        return "overdue_61_plus"
+    return None
+
+
+def _cents_to_yuan_str(cents: int) -> str:
+    return f"{(Decimal(cents) / Decimal(100)):.2f}"
+
+
+def _extract_ar_from_bills(
+    bills: list[dict[str, Any]],
+    *,
+    bal_cents: int,
+    snap_dt: date,
+) -> tuple[dict[str, str] | None, dict[str, str] | None]:
+    """基于逐单未核销明细计算自然账龄四档与合同逾期三档（严守分分守恒，绝不臆造）。"""
+    if not bills:
+        return None, None
+    b0 = b1 = b2 = b3 = bu = cred = 0
+    ov1 = ov2 = ov3 = 0
+    all_pos_have_due = True
+    saw_any_bill = False
+
+    for bill in bills:
+        amt = _to_dec(
+            _ci_get(
+                bill,
+                "unwriteoffAmount",
+                "unWriteOffAmount",
+                "unReceiptAmount",
+                "noReceiptAmount",
+                "leftAmount",
+                "remainAmount",
+                "receivableEndAmount",
+                "receivableAmount",
+                "actualReceivableAmount",
+            )
+        )
+        if amt is None or amt == 0:
+            continue
+        saw_any_bill = True
+        amt_c = _to_cents(amt)
+        if amt_c < 0:
+            cred += -amt_c
+            continue
+
+        bill_ymd = _to_ymd(
+            _ci_get(bill, "businessDate", "billDate", "createDate", "auditDate", "orderDate")
+        )
+        age_days: int | None = None
+        if bill_ymd:
+            age_days = (snap_dt - date.fromisoformat(bill_ymd)).days
+        else:
+            age_days = _parse_int_opt(_ci_get(bill, "agingDays", "arDays", "accountDays", "billDays"))
+
+        if age_days is None or age_days < 0:
+            bu += amt_c
+        elif age_days <= 30:
+            b0 += amt_c
+        elif age_days <= 60:
+            b1 += amt_c
+        elif age_days <= 90:
+            b2 += amt_c
+        else:
+            b3 += amt_c
+
+        due_ymd = _to_ymd(
+            _ci_get(bill, "dueDate", "paymentDate", "expireDate", "shouldPayDate", "receivableDate")
+        )
+        ov_days: int | None = None
+        if due_ymd:
+            ov_days = (snap_dt - date.fromisoformat(due_ymd)).days
+        else:
+            ov_days = _parse_int_opt(_ci_get(bill, "overdueDays", "overDueDays", "expireDays"))
+
+        if ov_days is None:
+            all_pos_have_due = False
+        elif ov_days > 0:
+            if ov_days <= 30:
+                ov1 += amt_c
+            elif ov_days <= 60:
+                ov2 += amt_c
+            else:
+                ov3 += amt_c
+
+    if not saw_any_bill:
+        return None, None
+
+    aging_out: dict[str, str] | None = None
+    if (b0 + b1 + b2 + b3 + bu - cred) == bal_cents:
+        aging_out = {
+            "bucket_0_30": _cents_to_yuan_str(b0),
+            "bucket_31_60": _cents_to_yuan_str(b1),
+            "bucket_61_90": _cents_to_yuan_str(b2),
+            "bucket_91_plus": _cents_to_yuan_str(b3),
+            "bucket_unknown": _cents_to_yuan_str(bu),
+            "credit_balance": _cents_to_yuan_str(cred),
+        }
+
+    overdue_out: dict[str, str] | None = None
+    if all_pos_have_due:
+        ov_sum = ov1 + ov2 + ov3
+        max_allowed = max(bal_cents, 0) + (cred if aging_out is not None else 0)
+        if ov_sum <= max_allowed:
+            overdue_out = {
+                "overdue_1_30": _cents_to_yuan_str(ov1),
+                "overdue_31_60": _cents_to_yuan_str(ov2),
+                "overdue_61_plus": _cents_to_yuan_str(ov3),
+                "overdue_unknown": "0.00",
+            }
+    return aging_out, overdue_out
+
+
+def _extract_analysis_bucket_pairs(
+    row: dict[str, Any],
+    payment_days_cfg: list[dict[str, Any]],
+) -> list[tuple[tuple[int, int | None], int]]:
+    """从 customerReceivableAnalysis 单行中提取 `[(day_bounds, amount_cents), ...]`。"""
+    pairs: list[tuple[tuple[int, int | None], int]] = []
+
+    # 形态 1：嵌套数组（dayList / paymentDaysList / agingList）
+    for list_key in ("dayList", "paymentDaysList", "agingList", "bucketList"):
+        nested = _ci_get(row, list_key)
+        if isinstance(nested, list) and nested:
+            for item in nested:
+                if not isinstance(item, dict):
+                    continue
+                b = _parse_hbn_day_bounds(
+                    _ci_get(item, "beginDay", "startDay"),
+                    _ci_get(item, "endDay"),
+                    str(_ci_get(item, "days", "detail", "label", "name") or ""),
+                )
+                amt = _to_dec(_ci_get(item, "amount", "receivableAmount", "value", "money"))
+                if b is not None and amt is not None:
+                    pairs.append((b, _to_cents(amt)))
+            if pairs:
+                return pairs
+
+    # 形态 2：配合 reportPaymentdaysSet 序号列（days1/amount1/day1/stage1/aging1/col1/bucket1）
+    if payment_days_cfg:
+        ordered_cfg = sorted(
+            [c for c in payment_days_cfg if isinstance(c, dict)],
+            key=lambda x: _parse_int_opt(_ci_get(x, "seq", "sort", "id")) or 0,
+        )
+        matched_cfg_pairs: list[tuple[tuple[int, int | None], int]] = []
+        for idx, cfg in enumerate(ordered_cfg, start=1):
+            seq = _parse_int_opt(_ci_get(cfg, "seq")) or idx
+            lbl = str(_ci_get(cfg, "days", "detail", "name") or "")
+            b = _parse_hbn_day_bounds(
+                _ci_get(cfg, "beginDay", "startDay"),
+                _ci_get(cfg, "endDay"),
+                lbl,
+            )
+            if b is None:
+                continue
+            cand_keys = [
+                f"amount{seq}",
+                f"days{seq}",
+                f"day{seq}",
+                f"aging{seq}",
+                f"stage{seq}",
+                f"bucket{seq}",
+                f"col{seq}",
+                f"period{seq}",
+                f"paymentDays{seq}",
+                f"d{seq}",
+            ]
+            if lbl:
+                cand_keys.append(lbl)
+            raw_val = _ci_get(row, *cand_keys)
+            amt = _to_dec(raw_val)
+            if amt is not None:
+                matched_cfg_pairs.append((b, _to_cents(amt)))
+        if matched_cfg_pairs and len(matched_cfg_pairs) == len(ordered_cfg):
+            return matched_cfg_pairs
+
+    # 形态 3：直接带明确天数区间的键名（如 bucket_0_30 / day0_30 / 1-30天 / 31-60天 / 超过90天）
+    skip_keys = {
+        "customercode",
+        "customerid",
+        "customername",
+        "receivableamount",
+        "receivablenormalamount",
+        "overdueamount",
+        "unwriteoffamount",
+        "actualreceivableamount",
+        "salesusername",
+        "salesareaname",
+        "id",
+    }
+    for k, v in row.items():
+        lk = str(k).lower()
+        if lk in skip_keys or lk.startswith("overdue"):
+            continue
+        if not any(ch.isdigit() for ch in lk):
+            continue
+        amt = _to_dec(v)
+        if amt is None:
+            continue
+        b = _parse_hbn_day_bounds(label=str(k))
+        if b is not None:
+            pairs.append((b, _to_cents(amt)))
+    return pairs
+
+
+def _extract_ar_from_analysis(
+    analysis_row: dict[str, Any],
+    payment_days_cfg: list[dict[str, Any]],
+    *,
+    bal_cents: int,
+) -> tuple[dict[str, str] | None, dict[str, str] | None]:
+    """基于 customerReceivableAnalysis + reportPaymentdaysSet 严格无跨档对齐账龄与合同逾期。"""
+    aging_out: dict[str, str] | None = None
+    overdue_out: dict[str, str] | None = None
+
+    unwriteoff_dec = _to_dec(_ci_get(analysis_row, "unwriteoffamount", "unWriteOffAmount"))
+    rec_amt_dec = _to_dec(_ci_get(analysis_row, "receivableamount", "receivableAmount"))
+    normal_amt_dec = _to_dec(
+        _ci_get(analysis_row, "receivablenormalamount", "receivableNormalAmount")
+    )
+    overdue_amt_dec = _to_dec(
+        _ci_get(analysis_row, "overdueamount", "overdueAmount", "overDueAmount")
+    )
+
+    cred_c = 0
+    if unwriteoff_dec is not None and _to_cents(unwriteoff_dec) > 0:
+        cred_c = _to_cents(unwriteoff_dec)
+    elif bal_cents < 0 and rec_amt_dec is not None and _to_cents(rec_amt_dec) == 0:
+        cred_c = -bal_cents
+
+    # 1) 自然账龄对齐：严禁跨档归并！若任意跨档桶金额 != 0，整户自然账龄立即失败闭合（留空）
+    pairs = _extract_analysis_bucket_pairs(analysis_row, payment_days_cfg)
+    if pairs:
+        slots = {
+            "bucket_0_30": 0,
+            "bucket_31_60": 0,
+            "bucket_61_90": 0,
+            "bucket_91_plus": 0,
+        }
+        straddled = False
+        for (lo, hi), amt_c in pairs:
+            if amt_c < 0:
+                straddled = True
+                break
+            slot = _map_bounds_to_aging_slot(lo, hi)
+            if slot is None:
+                if amt_c != 0:
+                    straddled = True
+                    break
+            else:
+                slots[slot] += amt_c
+        if not straddled:
+            gross_sum = sum(slots.values())
+            # 若 unwriteoff 为 0 且 bal_cents < 0 但 gross_sum == 0，确认是否为纯预收
+            if (gross_sum - cred_c) == bal_cents:
+                aging_out = {
+                    "bucket_0_30": _cents_to_yuan_str(slots["bucket_0_30"]),
+                    "bucket_31_60": _cents_to_yuan_str(slots["bucket_31_60"]),
+                    "bucket_61_90": _cents_to_yuan_str(slots["bucket_61_90"]),
+                    "bucket_91_plus": _cents_to_yuan_str(slots["bucket_91_plus"]),
+                    "bucket_unknown": "0.00",
+                    "credit_balance": _cents_to_yuan_str(cred_c),
+                }
+            elif cred_c == 0 and gross_sum == bal_cents:
+                aging_out = {
+                    "bucket_0_30": _cents_to_yuan_str(slots["bucket_0_30"]),
+                    "bucket_31_60": _cents_to_yuan_str(slots["bucket_31_60"]),
+                    "bucket_61_90": _cents_to_yuan_str(slots["bucket_61_90"]),
+                    "bucket_91_plus": _cents_to_yuan_str(slots["bucket_91_plus"]),
+                    "bucket_unknown": "0.00",
+                    "credit_balance": "0.00",
+                }
+    elif (
+        bal_cents <= 0
+        and rec_amt_dec is not None
+        and _to_cents(rec_amt_dec) == 0
+        and (-bal_cents) == cred_c
+    ):
+        # 经核实的零应收或纯预收客户（无欠款发票）
+        aging_out = {
+            "bucket_0_30": "0.00",
+            "bucket_31_60": "0.00",
+            "bucket_61_90": "0.00",
+            "bucket_91_plus": "0.00",
+            "bucket_unknown": "0.00",
+            "credit_balance": _cents_to_yuan_str(cred_c),
+        }
+
+    # 2) 合同逾期对齐：
+    #    - 若显式核实 overdueamount == 0 且 (normal == receivable 或 receivable == 0)，则 4 档精确 0.00；
+    #    - 若 overdueamount > 0，仅在存在精确无跨档逾期子桶（1-30/31-60/61+）且总和等于 overdueamount 时落盘；
+    #      否则留空（overdue_source='missing'），绝不填 0.00 误导逾期总额为 0！
+    max_allowed = max(bal_cents, 0) + (
+        _to_cents(Decimal(aging_out["credit_balance"])) if aging_out is not None else 0
+    )
+    if overdue_amt_dec is not None:
+        ov_c = _to_cents(overdue_amt_dec)
+        if ov_c == 0:
+            rec_c = _to_cents(rec_amt_dec) if rec_amt_dec is not None else None
+            norm_c = _to_cents(normal_amt_dec) if normal_amt_dec is not None else None
+            verified_zero = (
+                (rec_c is not None and norm_c is not None and rec_c == norm_c)
+                or (rec_c == 0)
+                or (bal_cents <= 0)
+            )
+            if verified_zero and 0 <= max_allowed:
+                overdue_out = {
+                    "overdue_1_30": "0.00",
+                    "overdue_31_60": "0.00",
+                    "overdue_61_plus": "0.00",
+                    "overdue_unknown": "0.00",
+                }
+        elif ov_c > 0 and ov_c <= max_allowed:
+            ov_slots = {"overdue_1_30": 0, "overdue_31_60": 0, "overdue_61_plus": 0}
+            found_ov_bucket = False
+            ov_straddled = False
+            for k, v in analysis_row.items():
+                lk = str(k).lower()
+                if "overdue" not in lk or lk in ("overdueamount", "overduedays"):
+                    continue
+                if not any(ch.isdigit() for ch in lk):
+                    continue
+                amt = _to_dec(v)
+                if amt is None:
+                    continue
+                b = _parse_hbn_day_bounds(label=str(k))
+                if b is None:
+                    continue
+                found_ov_bucket = True
+                amt_c = _to_cents(amt)
+                slot = _map_bounds_to_overdue_slot(b[0], b[1])
+                if slot is None:
+                    if amt_c != 0:
+                        ov_straddled = True
+                        break
+                elif amt_c < 0:
+                    ov_straddled = True
+                    break
+                else:
+                    ov_slots[slot] += amt_c
+            if found_ov_bucket and not ov_straddled and sum(ov_slots.values()) == ov_c:
+                overdue_out = {
+                    "overdue_1_30": _cents_to_yuan_str(ov_slots["overdue_1_30"]),
+                    "overdue_31_60": _cents_to_yuan_str(ov_slots["overdue_31_60"]),
+                    "overdue_61_plus": _cents_to_yuan_str(ov_slots["overdue_61_plus"]),
+                    "overdue_unknown": "0.00",
+                }
+
+    return aging_out, overdue_out
+
+
 def transform_receivables(
     raw_ar: list[dict[str, Any]],
     *,
     snapshot_date: str,
+    raw_ar_bills: list[dict[str, Any]] | None = None,
+    raw_ar_analysis: list[dict[str, Any]] | None = None,
+    raw_payment_days: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, str]]:
-    """customerReceivableReport → 标准 receivables.csv（保留正负号：正=欠款，负=预收）。"""
+    """customerReceivableReport + 可选账龄/逐单接口 → 标准 receivables.csv。
+
+    保留正负号（正=欠款，负=预收）；严守自然账龄分分守恒与合同逾期无跨档约束，
+    任一校验未通过或存在跨界桶（如“超过31天”非零）时自动失败闭合留空（aging_source='missing'）。
+    """
+    snap_dt = date.fromisoformat(snapshot_date[:10])
+    bills_by_key: dict[str, list[dict[str, Any]]] = {}
+    for b in raw_ar_bills or []:
+        ck = _clean_code(_ci_get(b, "customerCode", "customerId")) or _clean_text(
+            _ci_get(b, "customerName")
+        )
+        if ck:
+            bills_by_key.setdefault(ck, []).append(b)
+
+    analysis_by_key: dict[str, dict[str, Any]] = {}
+    for a in raw_ar_analysis or []:
+        ck = _clean_code(_ci_get(a, "customerCode", "customerId")) or _clean_text(
+            _ci_get(a, "customerName")
+        )
+        if ck:
+            analysis_by_key[ck] = a
+
+    pdays_cfg = list(raw_payment_days or [])
+
     out: list[dict[str, str]] = []
     for r in raw_ar:
         code = _clean_code(r.get("customerCode") or r.get("customerId"))
@@ -1253,24 +1945,117 @@ def transform_receivables(
         bal = _to_dec(r.get("receivableEndAmount"))
         if bal is None:
             continue
+        bal_c = _to_cents(bal)
         begin_bal = _to_dec(r.get("receivableBeginAmount"))
         period_ar = _to_dec(r.get("salesAmount"))
         period_paid = _to_dec(r.get("receivableAmount"))
-        out.append(
-            {
-                "snapshot_date": snapshot_date,
-                "store_id": code,
-                "store_name": name,
-                "begin_balance": _fmt_yuan(begin_bal) if begin_bal is not None else "",
-                "period_ar": _fmt_yuan(period_ar) if period_ar is not None else "",
-                "period_paid": _fmt_yuan(period_paid) if period_paid is not None else "",
-                "balance": _fmt_yuan(bal),
-                "days_since_last_sale": "",
-                "salesman_name": _clean_text(r.get("customerSalesUserName") or r.get("salesUserName")),
-                "area_name": _clean_text(r.get("salesAreaName")),
-            }
+
+        # 优先级 1：逐单未核销明细精确算账龄与合同逾期；优先级 2：账龄分析表无跨档对齐
+        cust_bills = bills_by_key.get(code) or bills_by_key.get(name) or []
+        aging_cols, overdue_cols = _extract_ar_from_bills(
+            cust_bills, bal_cents=bal_c, snap_dt=snap_dt
         )
+        a_row = analysis_by_key.get(code) or analysis_by_key.get(name)
+        if a_row is not None and (aging_cols is None or overdue_cols is None):
+            a_aging, a_overdue = _extract_ar_from_analysis(
+                a_row, pdays_cfg, bal_cents=bal_c
+            )
+            if aging_cols is None:
+                aging_cols = a_aging
+            if overdue_cols is None:
+                overdue_cols = a_overdue
+
+        row_dict: dict[str, str] = {
+            "snapshot_date": snapshot_date,
+            "store_id": code,
+            "store_name": name,
+            "begin_balance": _fmt_yuan(begin_bal) if begin_bal is not None else "",
+            "period_ar": _fmt_yuan(period_ar) if period_ar is not None else "",
+            "period_paid": _fmt_yuan(period_paid) if period_paid is not None else "",
+            "balance": _fmt_yuan(bal),
+            "days_since_last_sale": "",
+            "salesman_name": _clean_text(r.get("customerSalesUserName") or r.get("salesUserName")),
+            "area_name": _clean_text(r.get("salesAreaName")),
+            "snapshot_scope": "full",
+            "bucket_0_30": aging_cols["bucket_0_30"] if aging_cols else "",
+            "bucket_31_60": aging_cols["bucket_31_60"] if aging_cols else "",
+            "bucket_61_90": aging_cols["bucket_61_90"] if aging_cols else "",
+            "bucket_91_plus": aging_cols["bucket_91_plus"] if aging_cols else "",
+            "bucket_unknown": aging_cols["bucket_unknown"] if aging_cols else "",
+            "credit_balance": aging_cols["credit_balance"] if aging_cols else "",
+            "overdue_1_30": overdue_cols["overdue_1_30"] if overdue_cols else "",
+            "overdue_31_60": overdue_cols["overdue_31_60"] if overdue_cols else "",
+            "overdue_61_plus": overdue_cols["overdue_61_plus"] if overdue_cols else "",
+            "overdue_unknown": overdue_cols["overdue_unknown"] if overdue_cols else "",
+        }
+        out.append(row_dict)
     return out
+
+
+def _extract_ap_maturity_from_bills(
+    bills: list[dict[str, Any]],
+    *,
+    gross_pay_cents: int,
+    snap_dt: date,
+) -> dict[str, str] | None:
+    """基于供应商逐单应付到期日精确核算五档到期节奏（严守分分守恒，缺到期日即失败闭合）。"""
+    if not bills:
+        return None
+    d_ov = d_7 = d_30 = d_later = 0
+    saw_pos = False
+    for bill in bills:
+        amt = _to_dec(
+            _ci_get(
+                bill,
+                "unwriteoffAmount",
+                "unWriteOffAmount",
+                "unPayAmount",
+                "noPayAmount",
+                "leftAmount",
+                "remainAmount",
+                "payableEndAmount",
+                "payableAmount",
+            )
+        )
+        if amt is None or amt <= 0:
+            continue
+        saw_pos = True
+        amt_c = _to_cents(amt)
+        due_ymd = _to_ymd(
+            _ci_get(bill, "dueDate", "paymentDate", "expireDate", "shouldPayDate", "payableDate")
+        )
+        if due_ymd:
+            days_left = (date.fromisoformat(due_ymd) - snap_dt).days
+        else:
+            remain_d = _parse_int_opt(_ci_get(bill, "remainDays", "daysToDue"))
+            ov_d = _parse_int_opt(_ci_get(bill, "overdueDays", "overDueDays"))
+            if remain_d is not None:
+                days_left = remain_d
+            elif ov_d is not None:
+                days_left = -ov_d
+            else:
+                return None
+
+        if days_left < 0:
+            d_ov += amt_c
+        elif days_left <= 7:
+            d_7 += amt_c
+        elif days_left <= 30:
+            d_30 += amt_c
+        else:
+            d_later += amt_c
+
+    if not saw_pos and gross_pay_cents > 0:
+        return None
+    if (d_ov + d_7 + d_30 + d_later) != gross_pay_cents:
+        return None
+    return {
+        "overdue": _cents_to_yuan_str(d_ov),
+        "due_7d": _cents_to_yuan_str(d_7),
+        "due_30d": _cents_to_yuan_str(d_30),
+        "due_later": _cents_to_yuan_str(d_later),
+        "due_unknown": "0.00",
+    }
 
 
 def transform_payables(
@@ -1278,21 +2063,32 @@ def transform_payables(
     raw_ap_due: list[dict[str, Any]],
     *,
     snapshot_date: str,
+    raw_ap_bills: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, str]]:
-    """supplierPayableReport + supplierPayableDueReport → 标准 payables.csv。
+    """supplierPayableReport + supplierPayableDueReport (+ 可选逐单到期) → 标准 payables.csv。
 
     严格遵守 std_ap_snapshots 守恒约束：
     - `balance` = 净应付（`apReport.payableAmount` = 应付金额减余额，正=净欠供应商，负=净预付）；
     - 仅当 `apDue.payableAmount >= 0`、`apReport.balance >= 0` 且
       `cents(payable) - cents(prepayment) == cents(balance)` 严格相等时才同时写入 `payable` 与 `prepayment`；
-    - 好帮你仅分正常期/超账期两档，未拆分 7天/30天/31天+ 到期明细，故到期列留空（maturity_source='missing'），
-      绝不臆造 0 元到期桶。
+    - 到期节奏五档仅在以下两种严格可证明情形写入（否则全部留空，maturity_source='missing'，绝不臆造 0 元到期桶）：
+      1) 逐单应付明细每笔正余额均有明确到期日，且五档之和分分等于 `payable`；
+      2) `apDue` 显式核实 `normalAmount == 0` 且 `overDueAmount == payable`（含全额已超期或纯预付零应付场景）。
     """
+    snap_dt = date.fromisoformat(snapshot_date[:10])
     due_by_code: dict[str, dict[str, Any]] = {}
     for d in raw_ap_due:
         key = _clean_code(d.get("supplierCode") or d.get("supplierId")) or _clean_text(d.get("supplierName"))
         if key:
             due_by_code[key] = d
+
+    bills_by_sup: dict[str, list[dict[str, Any]]] = {}
+    for b in raw_ap_bills or []:
+        sk = _clean_code(_ci_get(b, "supplierCode", "supplierId")) or _clean_text(
+            _ci_get(b, "supplierName")
+        )
+        if sk:
+            bills_by_sup.setdefault(sk, []).append(b)
 
     out: list[dict[str, str]] = []
     seen: set[str] = set()
@@ -1319,15 +2115,42 @@ def transform_payables(
 
         out_payable = ""
         out_prepayment = ""
-        if (
+        gross_conserved = (
             gross_pay is not None
             and prepay is not None
             and gross_pay >= 0
             and prepay >= 0
             and (_to_cents(gross_pay) - _to_cents(prepay)) == _to_cents(net_bal)
-        ):
+        )
+        if gross_conserved and gross_pay is not None and prepay is not None:
             out_payable = _fmt_yuan(gross_pay)
             out_prepayment = _fmt_yuan(prepay)
+
+        mat_cols: dict[str, str] | None = None
+        if gross_conserved and gross_pay is not None:
+            gross_c = _to_cents(gross_pay)
+            sup_bills = bills_by_sup.get(sup_code) or bills_by_sup.get(sup_name) or []
+            if sup_bills:
+                mat_cols = _extract_ap_maturity_from_bills(
+                    sup_bills, gross_pay_cents=gross_c, snap_dt=snap_dt
+                )
+            if mat_cols is None:
+                norm_dec = _to_dec(_ci_get(due_row, "normalAmount", "payableNormalAmount"))
+                ov_dec = _to_dec(_ci_get(due_row, "overDueAmount", "overdueAmount"))
+                if (
+                    norm_dec is not None
+                    and ov_dec is not None
+                    and _to_cents(norm_dec) == 0
+                    and _to_cents(ov_dec) == gross_c
+                    and gross_c >= 0
+                ):
+                    mat_cols = {
+                        "overdue": _cents_to_yuan_str(gross_c),
+                        "due_7d": "0.00",
+                        "due_30d": "0.00",
+                        "due_later": "0.00",
+                        "due_unknown": "0.00",
+                    }
 
         out.append(
             {
@@ -1338,11 +2161,11 @@ def transform_payables(
                 "balance": _fmt_yuan(net_bal),
                 "payable": out_payable,
                 "prepayment": out_prepayment,
-                "overdue": "",
-                "due_7d": "",
-                "due_30d": "",
-                "due_later": "",
-                "due_unknown": "",
+                "overdue": mat_cols["overdue"] if mat_cols else "",
+                "due_7d": mat_cols["due_7d"] if mat_cols else "",
+                "due_30d": mat_cols["due_30d"] if mat_cols else "",
+                "due_later": mat_cols["due_later"] if mat_cols else "",
+                "due_unknown": mat_cols["due_unknown"] if mat_cols else "",
                 "snapshot_scope": "full",
             }
         )
@@ -1531,6 +2354,106 @@ def transform_fees(raw_fees: list[dict[str, Any]]) -> list[dict[str, str]]:
     return out
 
 
+def transform_inventory_moves(
+    raw_moves: list[dict[str, Any]],
+    *,
+    goods_index: dict[str, dict[str, str]],
+    default_date: str = "",
+) -> list[dict[str, str]]:
+    """storageProfitAndLossReport → 标准 inventory_moves.csv（盘盈盘亏/库存调整，严格零 PII）。"""
+    out: list[dict[str, str]] = []
+    seen_ids: set[str] = set()
+    seen_keys: dict[tuple[str, str], int] = {}
+    for r in raw_moves:
+        sku_id = _clean_code(r.get("goodsCode") or r.get("goodsId"))
+        gmeta = goods_index.get(sku_id, {})
+        sku_name = _clean_text(r.get("goodsName")) or gmeta.get("name", "")
+        if not sku_id and not sku_name:
+            continue
+
+        bdate = (
+            _to_ymd(
+                r.get("businessDate")
+                or r.get("billDate")
+                or r.get("createTime")
+                or r.get("_chunk_end_date")
+            )
+            or _to_ymd(default_date)
+        )
+        if not bdate:
+            continue
+
+        qty = _to_dec(
+            r.get("unitNum")
+            if r.get("unitNum") not in (None, "")
+            else (
+                r.get("profitLossNum")
+                if r.get("profitLossNum") not in (None, "")
+                else r.get("adjustNum")
+            )
+        )
+        if qty is None or qty == 0:
+            continue
+
+        rid = _clean_code(r.get("id"))
+        if rid:
+            if rid in seen_ids:
+                continue
+            seen_ids.add(rid)
+
+        direction = "gain" if qty > 0 else "loss"
+        abs_qty = abs(qty)
+        amt = _to_dec(
+            r.get("amount")
+            if r.get("amount") not in (None, "")
+            else (
+                r.get("costAmount")
+                if r.get("costAmount") not in (None, "")
+                else r.get("profitLossAmount")
+            )
+        )
+        cost_amt_str = _fmt_yuan(abs(amt)) if (amt is not None and amt != 0) else ""
+        wh = _clean_text(r.get("storageName")) or "默认仓"
+        raw_doc = _clean_code(r.get("billNo") or r.get("orderNo"))
+        source_doc_no = _clean_code(r.get("sourceNo"))
+        reason = _clean_text(r.get("orderTypeName") or r.get("billTypeName")) or (
+            "盘盈" if direction == "gain" else "盘亏"
+        )
+        unit_basis = _clean_text(r.get("unitName")) or gmeta.get("unit", "")
+        category = _clean_text(r.get("goodsCategoryName")) or gmeta.get("category", "")
+        brand = _clean_text(r.get("brandName")) or gmeta.get("brand", "")
+
+        wh_sig = _sha1_hex(f"{bdate}|{wh}")[:8]
+        doc_no = raw_doc or f"HBN-ADJ-{bdate}-{wh_sig}"
+        content_sig = f"{bdate}|{doc_no}|{wh}|{sku_id}|{direction}|{abs_qty}|{cost_amt_str}"
+        base_line = rid or _sha1_hex(content_sig)[:12]
+        k = (doc_no, base_line)
+        dup_n = seen_keys.get(k, 0) + 1
+        seen_keys[k] = dup_n
+        line_no = base_line if dup_n == 1 else f"{base_line}-{dup_n}"
+
+        out.append(
+            {
+                "doc_no": doc_no,
+                "line_no": line_no,
+                "business_date": bdate,
+                "source_doc_no": source_doc_no or doc_no,
+                "move_kind": "adjust",
+                "direction": direction,
+                "warehouse": wh,
+                "sku_id": sku_id,
+                "sku_name": sku_name,
+                "category": category,
+                "brand": brand,
+                "unit_basis": unit_basis,
+                "quantity": _fmt_qty(abs_qty),
+                "cost_amount": cost_amt_str,
+                "reason": reason,
+            }
+        )
+    return out
+
+
 # ---------------------------------------------------------------------------
 # 数据契约体检报告（summary.json）
 # ---------------------------------------------------------------------------
@@ -1640,10 +2563,15 @@ def run_fetch(
     end_date: str,
     dry_run: bool = False,
     skip_extended: bool = False,
+    chunk_days: int = DATE_CHUNK_DAYS,
+    max_pages: int = DEFAULT_MAX_PAGES,
+    resume: bool = False,
 ) -> dict[str, Any]:
     """执行登录 → 只读拉数 → 原子落盘（dry-run 时只做连通与只读预检，零落盘）。"""
     warnings_list: list[str] = []
     snapshot_date = _beijing_today_iso()
+    eff_chunk_days = max(1, int(chunk_days))
+    eff_max_pages = max(1, int(max_pages))
 
     print(f"[好帮你] 正在登录 {client.base_url} ...", file=sys.stderr)
     _login_info = client.login()
@@ -1675,12 +2603,20 @@ def run_fetch(
         return {"ok": True, "dry_run": True, "probe_counts": probe_counts}
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    resume_sig = hashlib.sha256(
+        f"{client.base_url}|{start_date}|{end_date}|{eff_chunk_days}|{eff_max_pages}".encode("utf-8")
+    ).hexdigest()[:24]
+    resume_store = _ResumeStore(
+        out_dir / RESUME_STATE_FILENAME, resume_sig, enabled=bool(resume)
+    )
+    bisections_by_module: dict[str, int] = {}
+    enrichment_stats: dict[str, Any] = {}
 
     # 1. 商品主档案（用于补全单位/分类/品牌）
-    print("[好帮你] 1/8 正在拉取商品档案（补全基本单位与分类）...", file=sys.stderr)
+    print("[好帮你] 1/9 正在拉取商品档案（补全基本单位与分类）...", file=sys.stderr)
     try:
         raw_goods, _gs, _gt = client.fetch_all_pages(
-            GOODS_INFO_PATH, {}, warnings_list=warnings_list
+            GOODS_INFO_PATH, {}, max_pages=eff_max_pages, warnings_list=warnings_list
         )
     except Exception as exc:
         raw_goods = []
@@ -1694,14 +2630,14 @@ def run_fetch(
     goods_index = build_goods_index(raw_goods)
 
     # 2. 客户/门店主档案（核心表 stores.csv）
-    print("[好帮你] 2/8 正在拉取客户档案 → stores.csv ...", file=sys.stderr)
+    print("[好帮你] 2/9 正在拉取客户档案 → stores.csv ...", file=sys.stderr)
     raw_customers, _cs, _ct = client.fetch_all_pages(
-        CUSTOMER_INFO_PATH, {}, warnings_list=warnings_list
+        CUSTOMER_INFO_PATH, {}, max_pages=eff_max_pages, warnings_list=warnings_list
     )
     store_rows = transform_stores(raw_customers)
 
     # 3. 实时库存 + 可选批次效期（核心表 inventory.csv）
-    print("[好帮你] 3/8 正在拉取实时分仓库存 → inventory.csv ...", file=sys.stderr)
+    print("[好帮你] 3/9 正在拉取实时分仓库存 → inventory.csv ...", file=sys.stderr)
     raw_stock, _ss, _st = client.fetch_all_pages(
         STOCK_STATS_PATH,
         {
@@ -1725,6 +2661,7 @@ def run_fetch(
             "storageTypes": [],
             "buyDeptIdList": [],
         },
+        max_pages=eff_max_pages,
         warnings_list=warnings_list,
     )
     raw_shelf: list[dict[str, Any]] = []
@@ -1733,6 +2670,7 @@ def run_fetch(
         raw_shelf, _, _ = client.fetch_all_pages(
             SHELF_LIFE_PATH,
             {"stockShow": "0", "rate": 100, "alertRate": 100},
+            max_pages=eff_max_pages,
             warnings_list=warnings_list,
         )
     except Exception as exc:
@@ -1745,7 +2683,7 @@ def run_fetch(
         )
     try:
         raw_batch, _, _ = client.fetch_all_pages(
-            STOCK_BATCH_PATH, {}, warnings_list=warnings_list
+            STOCK_BATCH_PATH, {}, max_pages=eff_max_pages, warnings_list=warnings_list
         )
     except Exception:
         raw_batch = []
@@ -1757,20 +2695,25 @@ def run_fetch(
         snapshot_date=snapshot_date,
     )
 
-    # 4. 销售明细/退货/折扣（核心表 sales.csv，按 7 天切片防超时）
-    chunks = iter_date_chunks(start_date, end_date, chunk_days=DATE_CHUNK_DAYS)
+    # 4. 销售明细/退货/折扣（核心表 sales.csv，按日期自适应二分防截断/超时）
+    chunks_count = len(iter_date_chunks(start_date, end_date, chunk_days=eff_chunk_days))
     print(
-        f"[好帮你] 4/8 正在按 {DATE_CHUNK_DAYS} 天切段拉取销售流水（{start_date} ~ {end_date}，共 {len(chunks)} 段）→ sales.csv ...",
+        f"[好帮你] 4/9 正在按 {eff_chunk_days} 天切段拉取销售流水（{start_date} ~ {end_date}，初始 {chunks_count} 段，支持超页自适应二分）→ sales.csv ...",
         file=sys.stderr,
     )
-    raw_sales_all: list[dict[str, Any]] = []
-    for seg_start, seg_end in chunks:
-        seg_rows, _seg_sum, _seg_tot = client.fetch_all_pages(
-            SALES_FLOW_PATH,
-            {"startDate": seg_start, "endDate": seg_end},
-            warnings_list=warnings_list,
-        )
-        raw_sales_all.extend(seg_rows)
+    raw_sales_all, sales_bisections = client.fetch_date_range_adaptive(
+        SALES_FLOW_PATH,
+        {},
+        start_date=start_date,
+        end_date=end_date,
+        chunk_days=eff_chunk_days,
+        max_pages=eff_max_pages,
+        warnings_list=warnings_list,
+        resume_store=resume_store,
+        resume_module="sales",
+    )
+    if sales_bisections:
+        bisections_by_module["sales"] = sales_bisections
     sales_rows, sales_stats = transform_sales(
         raw_sales_all, goods_index=goods_index, warnings_list=warnings_list
     )
@@ -1813,8 +2756,8 @@ def run_fetch(
 
     extra_counts: dict[str, int] = {}
     if not skip_extended:
-        # 5. 客户应收快照 → receivables.csv
-        print("[好帮你] 5/8 正在拉取客户应收快照 → receivables.csv ...", file=sys.stderr)
+        # 5. 客户应收快照 + 可选账龄/逾期明细 → receivables.csv
+        print("[好帮你] 5/9 正在拉取客户应收快照与账龄/逾期明细 → receivables.csv ...", file=sys.stderr)
         try:
             raw_ar, _, _ = client.fetch_all_pages(
                 AR_REPORT_PATH,
@@ -1824,11 +2767,62 @@ def run_fetch(
                     "customerStatusList": ["0", "1"],
                     "groupCols": [],
                 },
+                max_pages=eff_max_pages,
                 warnings_list=warnings_list,
             )
-            ar_rows = transform_receivables(raw_ar, snapshot_date=snapshot_date)
-            atomic_write_csv(out_dir / "receivables.csv", RECEIVABLES_COLUMNS, ar_rows)
+            raw_ar_bills: list[dict[str, Any]] = []
+            try:
+                raw_ar_bills, _, _ = client.fetch_all_pages(
+                    AR_BILL_REPORT_PATH,
+                    {"startDate": start_date, "endDate": snapshot_date},
+                    max_pages=eff_max_pages,
+                    warnings_list=None,
+                )
+            except Exception:
+                raw_ar_bills = []
+
+            raw_payment_days: list[dict[str, Any]] = []
+            try:
+                raw_payment_days, _, _ = client.fetch_all_pages(
+                    AR_PAYMENT_DAYS_SET_PATH,
+                    {},
+                    max_pages=20,
+                    warnings_list=None,
+                )
+            except Exception:
+                raw_payment_days = []
+
+            raw_ar_analysis: list[dict[str, Any]] = []
+            try:
+                raw_ar_analysis, _, _ = client.fetch_all_pages(
+                    AR_ANALYSIS_PATH,
+                    {
+                        "endDate": snapshot_date,
+                        "customerStatusList": ["0", "1"],
+                    },
+                    max_pages=eff_max_pages,
+                    warnings_list=None,
+                )
+            except Exception:
+                raw_ar_analysis = []
+
+            ar_rows = transform_receivables(
+                raw_ar,
+                snapshot_date=snapshot_date,
+                raw_ar_bills=raw_ar_bills,
+                raw_ar_analysis=raw_ar_analysis,
+                raw_payment_days=raw_payment_days,
+            )
+            atomic_write_csv(out_dir / "receivables.csv", RECEIVABLES_FULL_COLUMNS, ar_rows)
             extra_counts["receivables"] = len(ar_rows)
+            enrichment_stats["ar"] = {
+                "rows_total": len(ar_rows),
+                "aging_ready_rows": sum(1 for r in ar_rows if r.get("bucket_0_30") != ""),
+                "overdue_ready_rows": sum(1 for r in ar_rows if r.get("overdue_1_30") != ""),
+                "bills_fetched": len(raw_ar_bills),
+                "analysis_fetched": len(raw_ar_analysis),
+                "payment_days_buckets": len(raw_payment_days),
+            }
         except Exception as exc:
             _remove_stale_csv(out_dir, "receivables.csv")
             record_module_warning(
@@ -1839,8 +2833,8 @@ def run_fetch(
                 secrets=client.secret_values(),
             )
 
-        # 6. 供应商应付快照 → payables.csv
-        print("[好帮你] 6/8 正在拉取供应商应付快照 → payables.csv ...", file=sys.stderr)
+        # 6. 供应商应付快照 + 可选逐单到期 → payables.csv
+        print("[好帮你] 6/9 正在拉取供应商应付快照与到期节奏 → payables.csv ...", file=sys.stderr)
         try:
             raw_ap, _, _ = client.fetch_all_pages(
                 AP_REPORT_PATH,
@@ -1849,6 +2843,7 @@ def run_fetch(
                     "endDate": snapshot_date,
                     "groupCols": ["supplier_id"],
                 },
+                max_pages=eff_max_pages,
                 warnings_list=warnings_list,
             )
             raw_ap_due: list[dict[str, Any]] = []
@@ -1860,16 +2855,39 @@ def run_fetch(
                         "endDate": snapshot_date,
                         "groupCols": ["supplier_id"],
                     },
+                    max_pages=eff_max_pages,
                     warnings_list=warnings_list,
                 )
             except Exception:
                 raw_ap_due = []
-            ap_rows = transform_payables(raw_ap, raw_ap_due, snapshot_date=snapshot_date)
+
+            raw_ap_bills: list[dict[str, Any]] = []
+            try:
+                raw_ap_bills, _, _ = client.fetch_all_pages(
+                    AP_BILL_REPORT_PATH,
+                    {"startDate": start_date, "endDate": snapshot_date},
+                    max_pages=eff_max_pages,
+                    warnings_list=None,
+                )
+            except Exception:
+                raw_ap_bills = []
+
+            ap_rows = transform_payables(
+                raw_ap,
+                raw_ap_due,
+                snapshot_date=snapshot_date,
+                raw_ap_bills=raw_ap_bills,
+            )
             if ap_rows:
                 atomic_write_csv(out_dir / "payables.csv", PAYABLES_COLUMNS, ap_rows)
                 extra_counts["payables"] = len(ap_rows)
             else:
                 _remove_stale_csv(out_dir, "payables.csv")
+            enrichment_stats["ap"] = {
+                "rows_total": len(ap_rows),
+                "maturity_ready_rows": sum(1 for r in ap_rows if r.get("due_7d") != ""),
+                "bills_fetched": len(raw_ap_bills),
+            }
         except Exception as exc:
             _remove_stale_csv(out_dir, "payables.csv")
             record_module_warning(
@@ -1881,16 +2899,21 @@ def run_fetch(
             )
 
         # 7. 客户收款与采购流水 → payments.csv & purchases.csv
-        print("[好帮你] 7/8 正在拉取客户收款与采购进货流水 → payments.csv / purchases.csv ...", file=sys.stderr)
+        print("[好帮你] 7/9 正在拉取客户收款与采购进货流水 → payments.csv / purchases.csv ...", file=sys.stderr)
         try:
-            raw_col_all: list[dict[str, Any]] = []
-            for seg_start, seg_end in chunks:
-                seg_rows, _, _ = client.fetch_all_pages(
-                    COLLECTION_ORDERS_PATH,
-                    {"billType": "1", "startDate": seg_start, "endDate": seg_end},
-                    warnings_list=warnings_list,
-                )
-                raw_col_all.extend(seg_rows)
+            raw_col_all, col_bisections = client.fetch_date_range_adaptive(
+                COLLECTION_ORDERS_PATH,
+                {"billType": "1"},
+                start_date=start_date,
+                end_date=end_date,
+                chunk_days=eff_chunk_days,
+                max_pages=eff_max_pages,
+                warnings_list=warnings_list,
+                resume_store=resume_store,
+                resume_module="payments",
+            )
+            if col_bisections:
+                bisections_by_module["payments"] = col_bisections
             pay_rows = transform_payments(raw_col_all)
             atomic_write_csv(out_dir / "payments.csv", PAYMENTS_COLUMNS, pay_rows)
             extra_counts["payments"] = len(pay_rows)
@@ -1905,14 +2928,19 @@ def run_fetch(
             )
 
         try:
-            raw_po_all: list[dict[str, Any]] = []
-            for seg_start, seg_end in chunks:
-                seg_rows, _, _ = client.fetch_all_pages(
-                    PURCHASE_FLOW_PATH,
-                    {"startDate": seg_start, "endDate": seg_end},
-                    warnings_list=warnings_list,
-                )
-                raw_po_all.extend(seg_rows)
+            raw_po_all, po_bisections = client.fetch_date_range_adaptive(
+                PURCHASE_FLOW_PATH,
+                {},
+                start_date=start_date,
+                end_date=end_date,
+                chunk_days=eff_chunk_days,
+                max_pages=eff_max_pages,
+                warnings_list=warnings_list,
+                resume_store=resume_store,
+                resume_module="purchases",
+            )
+            if po_bisections:
+                bisections_by_module["purchases"] = po_bisections
             po_rows = transform_purchases(raw_po_all, goods_index=goods_index)
             atomic_write_csv(out_dir / "purchases.csv", PURCHASES_COLUMNS, po_rows)
             extra_counts["purchases"] = len(po_rows)
@@ -1927,16 +2955,21 @@ def run_fetch(
             )
 
         # 8. 总费用明细 → fees.csv
-        print("[好帮你] 8/8 正在拉取经营费用明细 → fees.csv ...", file=sys.stderr)
+        print("[好帮你] 8/9 正在拉取经营费用明细 → fees.csv ...", file=sys.stderr)
         try:
-            raw_fee_all: list[dict[str, Any]] = []
-            for seg_start, seg_end in chunks:
-                seg_rows, _, _ = client.fetch_all_pages(
-                    FEE_DETAIL_PATH,
-                    {"startDate": seg_start, "endDate": seg_end},
-                    warnings_list=warnings_list,
-                )
-                raw_fee_all.extend(seg_rows)
+            raw_fee_all, fee_bisections = client.fetch_date_range_adaptive(
+                FEE_DETAIL_PATH,
+                {},
+                start_date=start_date,
+                end_date=end_date,
+                chunk_days=eff_chunk_days,
+                max_pages=eff_max_pages,
+                warnings_list=warnings_list,
+                resume_store=resume_store,
+                resume_module="fees",
+            )
+            if fee_bisections:
+                bisections_by_module["fees"] = fee_bisections
             fee_rows = transform_fees(raw_fee_all)
             atomic_write_csv(out_dir / "fees.csv", FEES_COLUMNS, fee_rows)
             extra_counts["fees"] = len(fee_rows)
@@ -1950,6 +2983,52 @@ def run_fetch(
                 secrets=client.secret_values(),
             )
 
+        # 9. 库存盘盈盘亏/仓库盈亏报表 → inventory_moves.csv
+        print("[好帮你] 9/9 正在拉取库存盘盈盘亏报表 → inventory_moves.csv ...", file=sys.stderr)
+        try:
+            raw_moves_all, move_bisections = client.fetch_date_range_adaptive(
+                STORAGE_PL_PATH,
+                {
+                    "brandIdList": [],
+                    "goodsIdList": [],
+                    "supplierIdList": [],
+                    "storageIdList": [],
+                    "orderTypeList": [],
+                    "sendTypeList": ["3"],
+                    "enterTypeList": ["3"],
+                    "groupCols": [],
+                },
+                start_date=start_date,
+                end_date=end_date,
+                chunk_days=eff_chunk_days,
+                max_pages=eff_max_pages,
+                warnings_list=warnings_list,
+                resume_store=resume_store,
+                resume_module="inventory_moves",
+                attach_chunk_date_key="_chunk_end_date",
+            )
+            if move_bisections:
+                bisections_by_module["inventory_moves"] = move_bisections
+            move_rows = transform_inventory_moves(
+                raw_moves_all, goods_index=goods_index, default_date=end_date
+            )
+            atomic_write_csv(out_dir / "inventory_moves.csv", INVENTORY_MOVES_COLUMNS, move_rows)
+            extra_counts["inventory_moves"] = len(move_rows)
+        except Exception as exc:
+            _remove_stale_csv(out_dir, "inventory_moves.csv")
+            record_module_warning(
+                warnings_list,
+                "inventory_moves_fetch_failed",
+                "库存盘盈盘亏报表拉取失败（已降级跳过）",
+                exc=exc,
+                secrets=client.secret_values(),
+            )
+
+    if bisections_by_module:
+        reconciliation["adaptive_bisections"] = bisections_by_module
+    if enrichment_stats:
+        reconciliation["enrichment"] = enrichment_stats
+
     summary = build_summary_report(
         sales_rows=sales_rows,
         inv_rows=inv_rows,
@@ -1962,13 +3041,14 @@ def run_fetch(
         reconciliation=reconciliation,
     )
     write_secure_json(out_dir / "summary.json", summary)
+    resume_store.clear()
 
     print(
         f"[好帮你] 抓取完成 -> {out_dir} | "
         f"销售 {len(sales_rows)} 行 / 库存 {len(inv_rows)} 条 / 客户 {len(store_rows)} 家 / "
         f"应收 {extra_counts.get('receivables', 0)} / 应付 {extra_counts.get('payables', 0)} / "
         f"回款 {extra_counts.get('payments', 0)} / 采购 {extra_counts.get('purchases', 0)} / "
-        f"费用 {extra_counts.get('fees', 0)}",
+        f"费用 {extra_counts.get('fees', 0)} / 盘盈盘亏 {extra_counts.get('inventory_moves', 0)}",
         file=sys.stderr,
     )
     return summary
@@ -2036,7 +3116,7 @@ def _load_runtime_creds(args: argparse.Namespace) -> tuple[str, str, str, str, i
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="好帮你 D 系列（浙江奋德 ERP）只读自动拉数脚本（产出标准 8 表 CSV + summary.json）"
+        description="好帮你 D 系列（浙江奋德 ERP）只读自动拉数脚本（产出标准 9 表 CSV + summary.json）"
     )
     parser.add_argument("--config", default="", help="临时或本地 JSON 配置文件路径（含 haobangni 节）")
     parser.add_argument("--host", default="", help="好帮你系统根地址（如 http://xxx:8001 或 https://xxx）")
@@ -2052,7 +3132,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--start-date", default="", help="开始日期 YYYY-MM-DD（优先于 --days）")
     parser.add_argument("--end-date", default="", help="结束日期 YYYY-MM-DD（默认今日）")
     parser.add_argument("--dry-run", action="store_true", help="仅做登录与核心三表只读连通性预检，不落盘")
-    parser.add_argument("--skip-extended", action="store_true", help="仅拉取核心三表（跳过应收/应付/回款/采购/费用）")
+    parser.add_argument("--skip-extended", action="store_true", help="仅拉取核心三表（跳过应收/应付/回款/采购/费用/盘盈盘亏）")
+    parser.add_argument("--chunk-days", type=int, default=DATE_CHUNK_DAYS, help="日期分片初始天数（默认 7；超页/超时时自动二分至 3天→1天）")
+    parser.add_argument("--max-pages", type=int, default=DEFAULT_MAX_PAGES, help="单分片最大翻页上限（默认 500，触达且可拆分时自动二分）")
+    parser.add_argument("--resume", action="store_true", help="启用断点续拉（长历史窗口中断后重跑复用已完成分片，完成后自动清理缓存）")
     parser.add_argument("--timeout", type=float, default=45.0, help="单次 HTTP 请求超时秒数（默认 45）")
     return parser
 
@@ -2092,6 +3175,9 @@ def main(argv: list[str] | None = None) -> int:
             end_date=end_d,
             dry_run=bool(args.dry_run),
             skip_extended=bool(args.skip_extended),
+            chunk_days=max(1, int(args.chunk_days)),
+            max_pages=max(1, int(args.max_pages)),
+            resume=bool(args.resume),
         )
         print(json.dumps({"ok": True, "system_id": SOURCE_SYSTEM, "out_dir": str(out_dir), "summary": result}, ensure_ascii=False))
         return 0

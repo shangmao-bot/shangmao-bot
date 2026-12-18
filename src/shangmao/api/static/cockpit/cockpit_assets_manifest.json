@@ -1,5 +1,5 @@
 {
-  "build_hash": "16dbc1b1f5ceba8b",
+  "build_hash": "0b24ccfe50a99e0c",
   "files": {
     "../radar/radar.css": "34c0ff9a1a6b7a04",
     "../radar/radar.js": "7ec3f2c9a3c1f7c3",
@@ -35,5 +35,5 @@
     "working_capital.js": "c54dc26262c2a5b1"
   },
   "schema_version": "1",
-  "version": "1.7.11"
+  "version": "1.7.12"
 }

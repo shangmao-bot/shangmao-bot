@@ -171,7 +171,8 @@ FETCHER_SPECS: tuple[FetcherSpec, ...] = (
         optional_fields=(),
         notes=(
             "纯 Python 标准库直连好帮你 D 系列 REST 只读接口（SHA-1 登录 + MD5 防重放签名），"
-            "自动分页拉取销售明细/退货/折扣、实时分仓库存、客户档案及应收/应付/回款/采购/费用 8 表"
+            "自动自适应二分切段与断点续拉，产出销售明细/退货/折扣、实时分仓库存、客户档案及"
+            "应收（含可选原生账龄/逾期）、应付（含可选到期节奏）、回款、采购、费用、盘盈盘亏 9 表"
         ),
     ),
     FetcherSpec(
@@ -1436,6 +1437,8 @@ def run_auto_fetch(
             ]
             if dry_run:
                 cmd.append("--dry-run")
+            else:
+                cmd.append("--resume")
         elif spec.system_id == "qince":
             assert cfg_path_for_run is not None
             if explicit_range:

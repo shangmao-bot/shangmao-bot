@@ -47,14 +47,26 @@ def _make_mock_hbn_server(
     expected_pass: str = "Secret#2026",
     expire_once_on_sales: bool = False,
     forbid_fees: bool = False,
+    forbid_inventory_moves: bool = False,
+    enable_ar_bills: bool = False,
+    enable_ar_analysis: bool = False,
+    ar_analysis_straddling: bool = False,
+    enable_ap_bills: bool = False,
+    include_zero_normal_supplier: bool = False,
+    sales_by_date: dict[str, list[dict[str, Any]]] | None = None,
+    truncate_sales_span_gt_days: int | None = None,
+    fail_sales_once_for_span: tuple[str, str] | None = None,
+    crash_sales_after_calls: int | None = None,
 ) -> tuple[ThreadingHTTPServer, str, dict[str, Any]]:
-    """启动纯本地合成好帮你 D 系列后端，验证签名、鉴权、分页、续期与 8 表数据流。"""
+    """启动纯本地合成好帮你 D 系列后端，验证签名、分页、自适应二分、账龄/到期与 9 表数据流。"""
     expected_sha1 = hashlib.sha1(expected_pass.encode("utf-8")).hexdigest()
     state: dict[str, Any] = {
         "login_calls": 0,
         "refresh_calls": 0,
         "sales_calls": 0,
+        "sales_segments": [],
         "expired_once": False,
+        "failed_span_once": False,
         "requests": [],
     }
 
@@ -304,10 +316,66 @@ def _make_mock_hbn_server(
 
             if self.path == "/api/invoicing/report/salesFlowReport/search":
                 state["sales_calls"] += 1
+                s_start = str(payload.get("startDate") or "")
+                s_end = str(payload.get("endDate") or "")
+                state["sales_segments"].append((s_start, s_end, page))
+                if (
+                    crash_sales_after_calls is not None
+                    and state["sales_calls"] > crash_sales_after_calls
+                ):
+                    self._send_json(503, {"flag": False, "code": 503, "msg": "simulated crash"})
+                    return
+                if (
+                    fail_sales_once_for_span is not None
+                    and not state["failed_span_once"]
+                    and (s_start, s_end) == fail_sales_once_for_span
+                ):
+                    state["failed_span_once"] = True
+                    self._send_json(504, {"flag": False, "code": 504, "msg": "segment timeout"})
+                    return
                 if expire_once_on_sales and not state["expired_once"]:
                     state["expired_once"] = True
                     self._send_json(
                         200, {"flag": False, "code": -15001, "msg": "token expired"}
+                    )
+                    return
+                if sales_by_date is not None:
+                    from datetime import date as _d
+
+                    d1 = _d.fromisoformat(s_start)
+                    d2 = _d.fromisoformat(s_end)
+                    span_days = (d2 - d1).days + 1
+                    matched: list[dict[str, Any]] = []
+                    for dk in sorted(sales_by_date.keys()):
+                        if s_start <= dk <= s_end:
+                            matched.extend(sales_by_date[dk])
+                    if (
+                        truncate_sales_span_gt_days is not None
+                        and span_days > truncate_sales_span_gt_days
+                    ):
+                        # 模拟单周数据爆量触达 max_pages 截断：每页仅吐 1 条且 declared_total 巨大
+                        page_rows = matched[(page - 1) : page]
+                        self._send_json(
+                            200,
+                            {
+                                "flag": True,
+                                "code": 200,
+                                "data": {
+                                    "total": max(len(matched) + 50, 100),
+                                    "list": page_rows,
+                                    "isLastPage": False,
+                                },
+                            },
+                        )
+                        return
+                    rows_out = matched if page == 1 else []
+                    self._send_json(
+                        200,
+                        {
+                            "flag": True,
+                            "code": 200,
+                            "data": {"total": len(matched), "list": rows_out, "isLastPage": True},
+                        },
                     )
                     return
                 rows = (
@@ -454,40 +522,176 @@ def _make_mock_hbn_server(
                 return
 
             if self.path == "/api/invoicing/report/supplierPayableReport/search":
-                rows = (
-                    [
+                ap_list = [
+                    {
+                        "supplierCode": "S001",
+                        "supplierName": "合成厂家甲",
+                        "payableAmount": 800.0,  # 净应付 = 1000 - 200
+                        "balance": 200.0,  # 预付余额
+                    }
+                ]
+                if include_zero_normal_supplier:
+                    ap_list.append(
                         {
-                            "supplierCode": "S001",
-                            "supplierName": "合成厂家甲",
-                            "payableAmount": 800.0,  # 净应付 = 1000 - 200
-                            "balance": 200.0,  # 预付余额
+                            "supplierCode": "S002",
+                            "supplierName": "合成厂家乙",
+                            "payableAmount": 400.0,
+                            "balance": 0.0,
                         }
-                    ]
-                    if page == 1
-                    else []
-                )
+                    )
+                rows = ap_list if page == 1 else []
                 self._send_json(
-                    200, {"flag": True, "code": 200, "data": {"total": 1, "list": rows}}
+                    200, {"flag": True, "code": 200, "data": {"total": len(ap_list), "list": rows}}
                 )
                 return
 
             if self.path == "/api/invoicing/report/supplierPayableDueReport/search":
-                rows = (
+                due_list = [
+                    {
+                        "supplierCode": "S001",
+                        "supplierName": "合成厂家甲",
+                        "payableAmount": 1000.0,  # 毛应付
+                        "normalAmount": 700.0,
+                        "overDueAmount": 300.0,
+                        "endAmount": 200.0,
+                    }
+                ]
+                if include_zero_normal_supplier:
+                    due_list.append(
+                        {
+                            "supplierCode": "S002",
+                            "supplierName": "合成厂家乙",
+                            "payableAmount": 400.0,
+                            "normalAmount": 0.0,
+                            "overDueAmount": 400.0,
+                            "endAmount": 0.0,
+                        }
+                    )
+                rows = due_list if page == 1 else []
+                self._send_json(
+                    200, {"flag": True, "code": 200, "data": {"total": len(due_list), "list": rows}}
+                )
+                return
+
+            if self.path == "/api/invoicing/report/customerReceivableBillReport/search":
+                if not enable_ar_bills:
+                    self._send_json(404, {"flag": False, "code": 404, "msg": "not enabled"})
+                    return
+                from datetime import date as _d
+                from datetime import timedelta as _td
+
+                snap_d = _d.fromisoformat(str(payload.get("endDate") or "2026-12-18"))
+                bill_rows = (
                     [
                         {
-                            "supplierCode": "S001",
-                            "supplierName": "合成厂家甲",
-                            "payableAmount": 1000.0,  # 毛应付
-                            "normalAmount": 700.0,
-                            "overDueAmount": 300.0,
-                            "endAmount": 200.0,
+                            "customerCode": "C001",
+                            "customerName": "合成示范便利店",
+                            "businessDate": (snap_d - _td(days=10)).isoformat(),
+                            "dueDate": (snap_d + _td(days=20)).isoformat(),
+                            "unwriteoffAmount": 100.0,
+                        },
+                        {
+                            "customerCode": "C001",
+                            "customerName": "合成示范便利店",
+                            "businessDate": (snap_d - _td(days=45)).isoformat(),
+                            "dueDate": (snap_d - _td(days=15)).isoformat(),
+                            "unwriteoffAmount": 95.0,
+                        },
+                    ]
+                    if page == 1
+                    else []
+                )
+                self._send_json(
+                    200, {"flag": True, "code": 200, "data": {"total": 2, "list": bill_rows}}
+                )
+                return
+
+            if self.path == "/api/invoicing/report/reportPaymentdaysSet/search":
+                if not enable_ar_analysis:
+                    self._send_json(404, {"flag": False, "code": 404, "msg": "not enabled"})
+                    return
+                pdays = (
+                    [
+                        {"seq": 1, "beginDay": 1, "endDay": 7, "days": "1至7天"},
+                        {"seq": 2, "beginDay": 8, "endDay": 15, "days": "8至15天"},
+                        {"seq": 3, "beginDay": 16, "endDay": 30, "days": "16至30天"},
+                        {"seq": 4, "beginDay": 31, "endDay": None, "days": "超过31天"},
+                    ]
+                    if page == 1
+                    else []
+                )
+                self._send_json(
+                    200, {"flag": True, "code": 200, "data": {"total": 4, "list": pdays}}
+                )
+                return
+
+            if self.path == "/api/invoicing/report/customerReceivableAnalysis/search":
+                if not enable_ar_analysis:
+                    self._send_json(404, {"flag": False, "code": 404, "msg": "not enabled"})
+                    return
+                ar_an = (
+                    [
+                        {
+                            "customercode": "C001",
+                            "customername": "合成示范便利店",
+                            "receivableamount": 195.0,
+                            "receivablenormalamount": 100.0 if ar_analysis_straddling else 195.0,
+                            "overdueamount": 95.0 if ar_analysis_straddling else 0.0,
+                            "unwriteoffamount": 0.0,
+                            "amount1": 50.0,
+                            "amount2": 45.0,
+                            "amount3": 5.0 if ar_analysis_straddling else 100.0,
+                            "amount4": 95.0 if ar_analysis_straddling else 0.0,
                         }
                     ]
                     if page == 1
                     else []
                 )
                 self._send_json(
-                    200, {"flag": True, "code": 200, "data": {"total": 1, "list": rows}}
+                    200, {"flag": True, "code": 200, "data": {"total": 1, "list": ar_an}}
+                )
+                return
+
+            if self.path == "/api/invoicing/report/supplierPayableBillReport/search":
+                if not enable_ap_bills:
+                    self._send_json(404, {"flag": False, "code": 404, "msg": "not enabled"})
+                    return
+                from datetime import date as _d
+                from datetime import timedelta as _td
+
+                snap_d = _d.fromisoformat(str(payload.get("endDate") or "2026-12-18"))
+                ap_bills = (
+                    [
+                        {
+                            "supplierCode": "S001",
+                            "supplierName": "合成厂家甲",
+                            "dueDate": (snap_d - _td(days=10)).isoformat(),
+                            "unwriteoffAmount": 300.0,
+                        },
+                        {
+                            "supplierCode": "S001",
+                            "supplierName": "合成厂家甲",
+                            "dueDate": (snap_d + _td(days=5)).isoformat(),
+                            "unwriteoffAmount": 200.0,
+                        },
+                        {
+                            "supplierCode": "S001",
+                            "supplierName": "合成厂家甲",
+                            "dueDate": (snap_d + _td(days=20)).isoformat(),
+                            "unwriteoffAmount": 300.0,
+                        },
+                        {
+                            "supplierCode": "S001",
+                            "supplierName": "合成厂家甲",
+                            "dueDate": (snap_d + _td(days=45)).isoformat(),
+                            "unwriteoffAmount": 200.0,
+                        },
+                    ]
+                    if page == 1
+                    else []
+                )
+                self._send_json(
+                    200, {"flag": True, "code": 200, "data": {"total": 4, "list": ap_bills}}
                 )
                 return
 
@@ -600,6 +804,47 @@ def _make_mock_hbn_server(
                 )
                 self._send_json(
                     200, {"flag": True, "code": 200, "data": {"total": 1, "list": rows}}
+                )
+                return
+
+            if self.path == "/api/invoicing/report/storageProfitAndLossReport/search":
+                if forbid_inventory_moves:
+                    self._send_json(403, {"flag": False, "code": 403, "msg": "无权查看盘盈盘亏"})
+                    return
+                rows = (
+                    [
+                        {
+                            "id": "PL01",
+                            "billNo": "PD20261212001",
+                            "businessDate": "2026-12-12",
+                            "storageName": "一号主仓",
+                            "goodsCode": "SKU001",
+                            "goodsName": "合成纯净水550ml",
+                            "brandName": "示例品牌A",
+                            "unitName": "瓶",
+                            "unitNum": 5,
+                            "amount": 6.0,
+                            "orderTypeName": "盘点盘盈",
+                        },
+                        {
+                            "id": "PL02",
+                            "billNo": "PD20261212002",
+                            "businessDate": "2026-12-12",
+                            "storageName": "一号主仓",
+                            "goodsCode": "SKU002",
+                            "goodsName": "合成薯片原味",
+                            "brandName": "示例品牌B",
+                            "unitName": "袋",
+                            "unitNum": -2,
+                            "amount": -8.0,
+                            "orderTypeName": "破损盘亏",
+                        },
+                    ]
+                    if page == 1
+                    else []
+                )
+                self._send_json(
+                    200, {"flag": True, "code": 200, "data": {"total": 2, "list": rows}}
                 )
                 return
 
@@ -727,6 +972,7 @@ def test_haobangni_full_8_table_fetch_refresh_pii_redaction_and_precheck(tmp_pat
             "payments": 1,
             "purchases": 2,
             "fees": 1,
+            "inventory_moves": 2,
         }
 
         # 3) 零 PII 泄露断言：所有产出文件不得包含联系人、手机号、地址、税号、银行账号或密码
@@ -748,6 +994,7 @@ def test_haobangni_full_8_table_fetch_refresh_pii_redaction_and_precheck(tmp_pat
             "payments.csv",
             "purchases.csv",
             "fees.csv",
+            "inventory_moves.csv",
             "summary.json",
         ):
             content = (out_dir / fname).read_text(encoding="utf-8-sig")
@@ -787,6 +1034,14 @@ def test_haobangni_full_8_table_fetch_refresh_pii_redaction_and_precheck(tmp_pat
         assert len(converted.package.tables["payments"]) == 1
         assert len(converted.package.tables["purchase_orders"]) == 2
         assert len(converted.package.tables["fee_items"]) == 1
+        assert len(converted.package.tables["inventory_moves"]) == 2
+        moves_by_sku = {m["sku"]: m for m in converted.package.tables["inventory_moves"]}
+        assert moves_by_sku["SKU001"]["to_warehouse"] == "一号主仓"
+        assert moves_by_sku["SKU001"]["from_warehouse"] is None
+        assert moves_by_sku["SKU001"]["base_qty"] == "5"
+        assert moves_by_sku["SKU002"]["from_warehouse"] == "一号主仓"
+        assert moves_by_sku["SKU002"]["to_warehouse"] is None
+        assert moves_by_sku["SKU002"]["base_qty"] == "2"
     finally:
         server.shutdown()
         server.server_close()
@@ -870,3 +1125,231 @@ def test_creds_stdin_handles_windows_utf8_bom(monkeypatch: pytest.MonkeyPatch) -
     assert base_url2 == "http://127.0.0.1:8001"
     assert username2 == "gbk_u"
     assert password2 == "p2"
+
+
+def test_haobangni_ar_aging_overdue_and_straddling_fail_closed(tmp_path: Path) -> None:
+    """验证 AR 自然账龄与合同逾期：逐单精确核算、无跨档分析对齐、跨界桶失败闭合。"""
+    mod = _load_hbn_module("_test_hbn_ar_aging")
+
+    # 1) 逐单明细精确核算：C001 余额 195.00 = 0-30(100.00) + 31-60(95.00)，合同逾期 1-30(95.00)
+    srv1, url1, _ = _make_mock_hbn_server(enable_ar_bills=True)
+    try:
+        out1 = tmp_path / "ar_bills"
+        summary1 = mod.run_fetch(
+            mod.HaoBangNiClient(url1, "demo_boss", "Secret#2026"),
+            out_dir=out1,
+            start_date="2026-12-11",
+            end_date="2026-12-12",
+        )
+        assert summary1["contract_status"] == "pass"
+        assert summary1["reconciliation"]["enrichment"]["ar"]["aging_ready_rows"] == 1
+        assert summary1["reconciliation"]["enrichment"]["ar"]["overdue_ready_rows"] == 1
+        with (out1 / "receivables.csv").open("r", encoding="utf-8-sig") as fh:
+            r1 = next(iter(csv.DictReader(fh)))
+        assert r1["snapshot_scope"] == "full"
+        assert r1["bucket_0_30"] == "100.00"
+        assert r1["bucket_31_60"] == "95.00"
+        assert r1["bucket_61_90"] == "0.00"
+        assert r1["bucket_91_plus"] == "0.00"
+        assert r1["bucket_unknown"] == "0.00"
+        assert r1["credit_balance"] == "0.00"
+        assert r1["overdue_1_30"] == "95.00"
+        assert r1["overdue_31_60"] == "0.00"
+        assert r1["overdue_61_plus"] == "0.00"
+        assert r1["overdue_unknown"] == "0.00"
+    finally:
+        srv1.shutdown()
+        srv1.server_close()
+
+    # 2) 账龄分析无跨档（超过31天==0 且 逾期==0）：全部精确落入 0-30 与 0.00 逾期
+    srv2, url2, _ = _make_mock_hbn_server(enable_ar_analysis=True, ar_analysis_straddling=False)
+    try:
+        out2 = tmp_path / "ar_analysis_aligned"
+        mod.run_fetch(
+            mod.HaoBangNiClient(url2, "demo_boss", "Secret#2026"),
+            out_dir=out2,
+            start_date="2026-12-11",
+            end_date="2026-12-12",
+        )
+        with (out2 / "receivables.csv").open("r", encoding="utf-8-sig") as fh:
+            r2 = next(iter(csv.DictReader(fh)))
+        assert r2["bucket_0_30"] == "195.00"
+        assert r2["bucket_31_60"] == "0.00"
+        assert r2["overdue_1_30"] == "0.00"
+        assert r2["overdue_unknown"] == "0.00"
+    finally:
+        srv2.shutdown()
+        srv2.server_close()
+
+    # 3) 跨界桶非零（超过31天=95.00）且未拆分逾期子桶：必须严格失败闭合（全部留空，绝不造假0）
+    srv3, url3, _ = _make_mock_hbn_server(enable_ar_analysis=True, ar_analysis_straddling=True)
+    try:
+        out3 = tmp_path / "ar_analysis_straddling"
+        mod.run_fetch(
+            mod.HaoBangNiClient(url3, "demo_boss", "Secret#2026"),
+            out_dir=out3,
+            start_date="2026-12-11",
+            end_date="2026-12-12",
+        )
+        with (out3 / "receivables.csv").open("r", encoding="utf-8-sig") as fh:
+            r3 = next(iter(csv.DictReader(fh)))
+        assert r3["bucket_0_30"] == ""
+        assert r3["bucket_31_60"] == ""
+        assert r3["overdue_1_30"] == ""
+        assert r3["overdue_unknown"] == ""
+    finally:
+        srv3.shutdown()
+        srv3.server_close()
+
+
+def test_haobangni_ap_maturity_bill_level_and_zero_normal(tmp_path: Path) -> None:
+    """验证 AP 五档到期节奏：逐单精确核算 + 全额超期/零正常精确推导。"""
+    mod = _load_hbn_module("_test_hbn_ap_mat")
+    srv, url, _ = _make_mock_hbn_server(enable_ap_bills=True, include_zero_normal_supplier=True)
+    try:
+        out_dir = tmp_path / "ap_mat"
+        summary = mod.run_fetch(
+            mod.HaoBangNiClient(url, "demo_boss", "Secret#2026"),
+            out_dir=out_dir,
+            start_date="2026-12-11",
+            end_date="2026-12-12",
+        )
+        assert summary["contract_status"] == "pass"
+        assert summary["reconciliation"]["enrichment"]["ap"]["maturity_ready_rows"] == 2
+        with (out_dir / "payables.csv").open("r", encoding="utf-8-sig") as fh:
+            ap_by_code = {r["supplier_code"]: r for r in csv.DictReader(fh)}
+        # S001: 逐单到期 300/200/300/200，合计 1000.00
+        s1 = ap_by_code["S001"]
+        assert (s1["overdue"], s1["due_7d"], s1["due_30d"], s1["due_later"], s1["due_unknown"]) == (
+            "300.00",
+            "200.00",
+            "300.00",
+            "200.00",
+            "0.00",
+        )
+        # S002: normalAmount=0, overDueAmount=400.00 -> 全额已超期，无需逐单也可精确落盘
+        s2 = ap_by_code["S002"]
+        assert (s2["overdue"], s2["due_7d"], s2["due_30d"], s2["due_later"], s2["due_unknown"]) == (
+            "400.00",
+            "0.00",
+            "0.00",
+            "0.00",
+            "0.00",
+        )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_haobangni_adaptive_bisection_and_resume_checkpoint(tmp_path: Path) -> None:
+    """验证超页/超时自适应二分切段（7天→3天→1天）与 --resume 断点续拉（零 PII、完跑自动清盘）。"""
+    mod = _load_hbn_module("_test_hbn_bisect")
+
+    # 构造 10 天每日 1 单的销售数据（2026-12-01 ~ 2026-12-10，共 10 行）
+    sales_by_date: dict[str, list[dict[str, Any]]] = {}
+    for day_i in range(1, 11):
+        dstr = f"2026-12-{day_i:02d}"
+        sales_by_date[dstr] = [
+            {
+                "id": f"S-{day_i:02d}",
+                "businessDate": dstr,
+                "salesFlowBillType": "1",
+                "salesFlowBillTypeName": "发货单",
+                "billNo": f"FH202612{day_i:02d}01",
+                "storageName": "一号主仓",
+                "customerCode": "C001",
+                "customerName": "合成示范便利店",
+                "goodsCode": "SKU001",
+                "goodsName": "合成纯净水550ml",
+                "unitName": "瓶",
+                "unitNum": 10,
+                "taxPrice": 2.0,
+                "taxAmount": 20.0,
+                "costTaxPrice": 1.2,
+                "costTaxAmount": 12.0,
+                "linkmanPhone": "13900001234",
+                "addr": "绝密测试路88号",
+            }
+        ]
+
+    # 场景 A：>2 天区间触发超页截断 + 首段额外触发 HTTP 504，验证自动二分全量找回 10 行且零截断告警
+    srv_a, url_a, state_a = _make_mock_hbn_server(
+        sales_by_date=sales_by_date,
+        truncate_sales_span_gt_days=2,
+        fail_sales_once_for_span=("2026-12-01", "2026-12-07"),
+    )
+    try:
+        out_a = tmp_path / "bisect_ok"
+        summary_a = mod.run_fetch(
+            mod.HaoBangNiClient(url_a, "demo_boss", "Secret#2026"),
+            out_dir=out_a,
+            start_date="2026-12-01",
+            end_date="2026-12-10",
+            chunk_days=7,
+            max_pages=2,
+            skip_extended=True,
+        )
+        assert summary_a["standard_rows"]["sales"] == 10
+        assert not any("pagination_truncated" in w for w in summary_a["warnings"])
+        assert summary_a["reconciliation"]["adaptive_bisections"]["sales"] >= 3
+        assert state_a["failed_span_once"] is True
+    finally:
+        srv_a.shutdown()
+        srv_a.server_close()
+
+    # 场景 B：--resume 断点续拉——前 2 段后模拟 503 中断，验缓存零 PII，第 2 轮续跑并自动清盘
+    out_b = tmp_path / "resume_ok"
+    srv_b1, url_b1, _ = _make_mock_hbn_server(
+        sales_by_date=sales_by_date,
+        crash_sales_after_calls=2,
+    )
+    try:
+        with pytest.raises(RuntimeError):
+            mod.run_fetch(
+                mod.HaoBangNiClient(url_b1, "demo_boss", "Secret#2026"),
+                out_dir=out_b,
+                start_date="2026-12-01",
+                end_date="2026-12-10",
+                chunk_days=3,
+                skip_extended=True,
+                resume=True,
+            )
+    finally:
+        srv_b1.shutdown()
+        srv_b1.server_close()
+
+    resume_file = out_b / mod.RESUME_STATE_FILENAME
+    assert resume_file.is_file()
+    resume_raw = resume_file.read_text(encoding="utf-8")
+    assert "13900001234" not in resume_raw
+    assert "绝密测试路88号" not in resume_raw
+    assert "Secret#2026" not in resume_raw
+    assert "hbn-tok-" not in resume_raw
+    saved_obj = json.loads(resume_raw)
+    assert len(saved_obj["chunks"]) == 2
+
+    # 重写 signature 对齐新临时端口，模拟同 ERP 地址中断后重跑恢复
+    srv_b2, url_b2, state_b2 = _make_mock_hbn_server(sales_by_date=sales_by_date)
+    try:
+        new_sig = hashlib.sha256(
+            f"{url_b2}|2026-12-01|2026-12-10|3|{mod.DEFAULT_MAX_PAGES}".encode()
+        ).hexdigest()[:24]
+        saved_obj["signature"] = new_sig
+        resume_file.write_text(json.dumps(saved_obj, ensure_ascii=False), encoding="utf-8")
+
+        summary_b = mod.run_fetch(
+            mod.HaoBangNiClient(url_b2, "demo_boss", "Secret#2026"),
+            out_dir=out_b,
+            start_date="2026-12-01",
+            end_date="2026-12-10",
+            chunk_days=3,
+            skip_extended=True,
+            resume=True,
+        )
+        assert summary_b["standard_rows"]["sales"] == 10
+        # 共 4 段（1-3, 4-6, 7-9, 10-10），前 2 段命中缓存，故仅向服务器发 2 次 sales 请求
+        assert state_b2["sales_calls"] == 2
+        assert not resume_file.exists()
+    finally:
+        srv_b2.shutdown()
+        srv_b2.server_close()

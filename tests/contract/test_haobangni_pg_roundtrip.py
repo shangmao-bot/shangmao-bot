@@ -24,6 +24,7 @@ from shangmao.api.cockpit_queries_l23 import (
 )
 from shangmao.connectors.auto_fetch import AutoFetchCredentials, run_auto_fetch
 from shangmao.db.session import owner_session, rls_session
+from shangmao.finance.working_capital import compute_ap_maturity, compute_ar_aging
 from tests.unit.test_haobangni_fetcher import REPO_ROOT, _make_mock_hbn_server
 
 pytestmark = pytest.mark.contract
@@ -123,6 +124,21 @@ def test_haobangni_auto_fetch_pg_roundtrip_idempotent_and_cockpit_unlock(
             assert exp.availability.status != "locked"
             assert exp.data["kpi"]["total_fee_cents"] == 3_500
 
+            # 第 9 表盘盈盘亏（std_inventory_moves）：1 盘盈 + 1 盘亏
+            move_rows = s.execute(
+                text(
+                    "SELECT move_kind, base_qty, from_warehouse, to_warehouse "
+                    "FROM std_inventory_moves WHERE tenant_id = :t ORDER BY base_qty DESC"
+                ),
+                {"t": t},
+            ).mappings().all()
+            assert len(move_rows) == 2
+            assert move_rows[0]["move_kind"] == "adjust"
+            assert move_rows[0]["to_warehouse"] == "一号主仓"
+            assert move_rows[0]["from_warehouse"] is None
+            assert move_rows[1]["from_warehouse"] == "一号主仓"
+            assert move_rows[1]["to_warehouse"] is None
+
         # 业务员角色物理零权限隔离 AP（PostgreSQL 表级 REVOKE + FORCE RLS 验证）
         with (
             rls_session(t, "业务员甲", "sales") as s_sales,
@@ -132,6 +148,62 @@ def test_haobangni_auto_fetch_pg_roundtrip_idempotent_and_cockpit_unlock(
                 text("SELECT COUNT(*) FROM std_ap_snapshots WHERE tenant_id = :t"),
                 {"t": t},
             ).scalar()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_haobangni_pg_ar_aging_overdue_and_ap_maturity_ready(
+    seed, tmp_path: Path
+) -> None:
+    """验证启用逐单 AR/AP 接口后，PostgreSQL 内自然账龄、合同逾期与应付五档到期全部 ready。"""
+    t = seed.tenant_id
+    server, base_url, _state = _make_mock_hbn_server(
+        enable_ar_bills=True,
+        enable_ap_bills=True,
+        include_zero_normal_supplier=True,
+    )
+    try:
+        out_dir = tmp_path / "hbn_pg_wc_out"
+        home_dir = tmp_path / "hbn_pg_wc_home"
+        creds = AutoFetchCredentials(
+            host=base_url,
+            account="demo_boss",
+            password="Secret#2026",
+        )
+        with owner_session() as db:
+            res = run_auto_fetch(
+                "haobangni",
+                tenant_id=t,
+                home_dir=home_dir,
+                creds=creds,
+                session=db,
+                start_date="2026-12-11",
+                end_date="2026-12-12",
+                out_dir=out_dir,
+                import_to_db=True,
+                repo_root=REPO_ROOT,
+            )
+        assert res.ok is True, res.message
+
+        today_iso = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+        with rls_session(t, "boss-user", "boss") as s:
+            ar_wc = compute_ar_aging(s, t, today_iso, role="boss")
+            assert ar_wc["aging_status"] == "ready"
+            assert ar_wc["overdue_status"] == "ready"
+            assert ar_wc["natural_aging"]["bucket_0_30_cents"] == 10_000
+            assert ar_wc["natural_aging"]["bucket_31_60_cents"] == 9_500
+            assert ar_wc["contract_overdue"]["overdue_1_30_cents"] == 9_500
+            assert ar_wc["contract_overdue"]["overdue_total_cents"] == 9_500
+
+            ap_wc = compute_ap_maturity(s, t, today_iso, role="boss")
+            assert ap_wc["gross_status"] == "ready"
+            assert ap_wc["maturity_status"] == "ready"
+            # S001 (300/200/300/200) + S002 (400/0/0/0) -> overdue=700, 7d=200, 30d=300, later=200
+            assert ap_wc["maturity"]["overdue_cents"] == 70_000
+            assert ap_wc["maturity"]["due_7d_cents"] == 20_000
+            assert ap_wc["maturity"]["due_30d_cents"] == 30_000
+            assert ap_wc["maturity"]["due_later_cents"] == 20_000
     finally:
         server.shutdown()
         server.server_close()

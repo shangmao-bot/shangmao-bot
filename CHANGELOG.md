@@ -1,10 +1,30 @@
 # 更新日志（Changelog）
 
-> **版本编号说明（2026-12-18）**：现行版本语义为 **1.x**（最新 `v1.7.11`，2026-12-18）。
+> **版本编号说明（2026-12-18）**：现行版本语义为 **1.x**（最新 `v1.7.12`，2026-12-18）。
 > 仓库内同时存在 `v2.1.x` 系列 Tag（2026-12-01～12-02），那是**旧编号体系遗留**，不是"比 1.5.1 更新"。
 > 按版本排序请用日期：`git for-each-ref --sort=-creatordate refs/tags`。
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 约定记录「啄客AI」（原经销商AI参谋 / 商贸Bot）公开版的重要变更。
+
+## [1.7.12] - 2026-12-18
+
+本版对**好帮你 D 系列（浙江奋德软件 ERP）只读自动抓取器**进行完整补齐与长历史抗截断加固（从 8 表升级为全 9 表、新增可选 AR 自然账龄/合同逾期与 AP 五档到期节奏无跨档对齐、长历史超页/超时自适应二分切段与 `--resume` 断点续拉）。本版**无新增数据库迁移**（维持 43 个迁移，唯一单头 `0041_wo56_rls_and_ar_guards`）。
+
+### 本版变化
+
+- **好帮你 D 系列抓取器全量补齐第 9 表与资金账龄/到期守恒对齐**：
+  - 新增第 9 张标准表 **`inventory_moves.csv`（库存盘盈盘亏/仓库盈亏报表）**：接入 `/api/invoicing/report/storageProfitAndLossReport/search`，自动区分盘盈（`move_kind=adjust, direction=gain`）与盘亏（`direction=loss`），纯内容 SHA-1 生成幂等单号/行号，缺权优雅降级并清理旧表。
+  - **应收自然账龄与合同逾期精确对齐（`receivables.csv`）**：输出 `snapshot_scope="full"` 与完整自然账龄/合同逾期列，优先通过可选逐单未核销接口（`customerReceivableBillReport/search`）精确计算 0-30/31-60/61-90/91+ 账龄与 1-30/31-60/61+ 合同逾期，其次按账期配置（`reportPaymentdaysSet/search` + `customerReceivableAnalysis/search`）严格无跨档对齐；凡遇跨界桶非零（如“超过31天”非零）或与期末余额分差不为 0，自动失败闭合留空（`missing`），绝不臆造 0 元桶或破坏分分守恒。
+  - **应付到期节奏守恒补齐（`payables.csv`）**：支持可选供应商逐单到期接口（`supplierPayableBillReport/search`）精确拆分 `overdue / due_7d / due_30d / due_later / due_unknown`，并在 `supplierPayableDueReport` 显式核实 `normalAmount == 0` 且 `overDueAmount == payable` 时精确落盘全额已超期；有正常未到期余额且缺逐单到期日时严格留空（`maturity_source=missing`），绝不虚构本周到期 ¥0。
+- **长历史零静默截断与断点续拉加固（支持 90 天 / 365 天 / 730 天历史拉数）**：
+  - 所有日期分片流水接口（销售、回款、采购、费用、盘盈盘亏）统一升级为自适应二分切段（默认 7 天，遇超页上限 `pagination_truncated`、翻页循环 `pagination_loop` 或 5xx/超时自动递归拆分 `7天 → 3天 → 1天`），新增 `--chunk-days` 与 `--max-pages` 命令行调参。
+  - 新增 `--resume` 断点续拉能力（`smb fetch run haobangni` 正式抓取自动启用）：`0600` 原子落盘分片进度、自动剥离全部 PII 与凭据键、异常中断后重跑无缝复用已完成分片、完整跑完后自动清理缓存文件。
+
+### 下载与升级
+
+- 完整源码包为 `zhuoke-ai-v1.7.12.zip`（含 Windows 启动脚本），另有 `shangmao_bot-1.7.12-py3-none-any.whl`、`shangmao_bot-1.7.12.tar.gz` 与免安装离线演示 `zhuoke-ai-v1.7.12-offline-demo.html`，下载后请对照 `SHA256SUMS.txt` 核验 SHA-256。
+- 从 v1.7.11 / v1.7.10 升级前请先停止旧服务和内置数据库并完成数据备份；本版无新增数据库迁移，升级后执行 `uv run smb db upgrade` 核对迁移单头保持为 `0041_wo56_rls_and_ar_guards`。
+- **舟谱用户说明不变**：升级不会重写旧账，缺少交易凭据的历史成本继续标注待核，请按[舟谱历史账升级](START_HERE.md#舟谱历史账升级)在独立空库核对补证包。
 
 ## [1.7.11] - 2026-12-18
 

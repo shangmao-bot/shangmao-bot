@@ -1078,7 +1078,7 @@ def main() -> None:
         "output",
         type=Path,
         nargs="?",
-        default=Path("zhuoke-ai-v1.7.11-offline-demo.html"),
+        default=Path("zhuoke-ai-v1.7.12-offline-demo.html"),
         help="输出的离线单文件演示 HTML 路径",
     )
     args = parser.parse_args()
