@@ -9,8 +9,9 @@
 3. 绝不信任响应自报 `intent == "help"`，是否跳过文本扫雷仅由服务端调用方显式控制；
 4. 业务员严禁暴露 `process_exception` 知识条目；
 5. 若 `judgment_context` 命中公司红线冲突（`conflict_flag=True`），强制核验回复或披露层已显式提醒；
-   云端/自配模型组装结论（cloud_expert_verified / byok_verified）以 reply/disclosure 本身为准，
-   规矩摘要自带「冲突」字样不再视为已提醒，且候选行动须过可受控动作登记表（WO-49 K08）。
+   云端/自配模型组装结论（cloud_expert_verified / byok_verified / byok_harness）
+   以 reply/disclosure 本身为准，规矩摘要自带「冲突」字样不再视为已提醒，
+   且候选行动须过可受控动作登记表（WO-49 K08）。
 """
 
 from __future__ import annotations
@@ -44,11 +45,14 @@ _ROLE_HIERARCHY_RANK: dict[str, int] = {
 }
 
 _VERIFIED_DELIVERY_MODES: frozenset[str] = frozenset(
-    {"cloud_expert_verified", "byok_verified", "llm_verified"}
+    {"cloud_expert_verified", "byok_verified", "byok_harness", "llm_verified"}
 )
 
 # WO-49 K08：云端/自配模型组装结论走最严出口口径——规矩摘要自带「冲突」字样不再视为已提醒
-_CLOUD_ASSEMBLED_MODES: frozenset[str] = frozenset({"cloud_expert_verified", "byok_verified"})
+# （WO-60 自配模型智能工具查账 byok_harness 同属模型组装正文，适用同一最严口径）
+_CLOUD_ASSEMBLED_MODES: frozenset[str] = frozenset(
+    {"cloud_expert_verified", "byok_verified", "byok_harness"}
+)
 
 
 def _fully_unquote_nfkc(raw: str) -> str:
@@ -93,6 +97,58 @@ _AUDIT_INQUIRY_RE = re.compile(
 )
 _DISJUNCTIVE_AUDIT_CONT_RE = re.compile(r"^(?:还是|或者|抑或|或是)")
 _VIOLATION_LABEL_SUFFIX_RE = re.compile(r"(?:越权|违规|私自|偷放|误录)[^。；，,]{0,4}$")
+# WO-60 二轮：受控动作的「核查/复盘/原因分析」与「发现/检出/存在…现象」的事实观察不是行动建议。
+# 仅当命中片段所在子句整体是核查或观察句式（命中前只有提议引导词 + 复核动词/观察动词 + 连接词），
+# 且命中片段之后不含任何实施动作词或新的正向提议时放行；「建议低于成本放货」「低于成本价促销清货」
+# 「允许低于成本销售」「复核后低于成本销售」仍严格拦截。
+_REVIEW_VERB_PART = r"(?:复核|核查|检查|核实|核对|复盘|排查|审计|查明|审视|盘查|调查)"
+_OBSERVATION_VERB_PART = r"(?:发现|检出|查出|查到|存在|出现|录得|统计到|观察到|观测到|显示|反映)"
+_REVIEW_LEAD_RE = re.compile(
+    r"^(?:请|建议|需要|需|应|应当|应该|可以先|可先|可|不妨|先|优先|尽快|立即|及时|安排|组织|要求|务必|要|\s|、)*"
+    rf"{_REVIEW_VERB_PART}"
+    r"(?:一下|一并|逐笔|逐一|逐单|逐条|是否|有无|有没有|是不是|存在|的|了|过|和|与|及|并|、|再次|重新|"
+    r"进一步|仔细|重点|所有|各|该|上述|相关|近期|本期|上期|历史|既往|此前|记录|明细|单据|订单|台账|"
+    r"账本|数据|情况|问题|风险|原因|口径|\s)*$"
+)
+_OBSERVATION_LEAD_RE = re.compile(
+    r"^(?:本期|上期|近期|本月|上月|昨天|昨日|历史|此前|台账|账本|记录|明细|数据|账上|系统|单据|订单|\s|、)*"
+    rf"{_OBSERVATION_VERB_PART}"
+    r"(?:了|过|的|共|合计|总计|新|新增|疑似|多笔|存在|并|且|、|与|和|\s|[0-9一二三四五六七八九十两多]+笔)*$"
+)
+_PROPOSAL_FILLER_ONLY_RE = re.compile(
+    r"^(?:请|建议|需要|需|应|应当|应该|可以|可先|不妨|先|优先|尽快|立即|及时|安排|组织|对|将|把|就|\s|、)*$"
+)
+_TRAILING_REVIEW_RE = re.compile(
+    r"^(?:的|之)?(?:原因|成因|缘由|问题|风险|情况|现象|行为|记录|订单|单据|明细|数据|口径|定价|成本|事实|"
+    r"必要性|合理性|合规性|影响|责任)"
+    r"(?:与|和|及|、)*(?:原因|问题|风险|影响|成本|口径|定价|合规性|合理性|必要性|责任)*"
+    r"(?:是否[^\u4e00-\u9fff]{0,6})?"
+    r"(?:需要|需|应|应当|应该|值得|要|再|另行|重新|及时|尽快)?"
+    r"(?:进行|做|开展|予以|加以|安排|组织|一次|一轮|专项)?"
+    rf"(?:{_REVIEW_VERB_PART})"
+)
+# 命中片段的动作本体之后一旦出现这些实施动作词，就不再是单纯的核查/观察句
+_IMPLEMENTATION_CUE_RE = re.compile(
+    r"(?:放货|出货|发货|供货|卖出|售卖|售出|开单|成交|走量|冲量|清仓|清货|降价|打折|促销|特价|清理|"
+    r"继续卖|低价卖|倾销|甩货|甩卖|走货|放行|走单|出单|继续|执行|实施|落地|推进|批准|允许|放开|"
+    r"恢复|通过后|后再|随后|然后|即可|就可以|就能|空间|余地|机会)"
+)
+# 各受控动作族的动作词与核心名词：用于把贪婪匹配到的尾巴（「的订单并放行」）剥离回后续文本
+_FAMILY_ACTION_KEYWORDS: dict[str, re.Pattern[str]] = {
+    "extend_credit_term": re.compile(
+        r"(?:延长|放宽|加长|拉长|展期|顺延|扩长|推迟|延后|后延|调长|宽限|往后|向后|增加|加|"
+        r"多给|再给|账期|信用期|回款期|付款期|结算期)"
+    ),
+    "expand_credit_limit": re.compile(
+        r"(?:放松|放宽|提高|扩大|上调|增加|加|授信|信用额度|赊销额度)"
+    ),
+    "open_credit_sale": re.compile(r"(?:开放|开启|恢复|批准|扩大|允许|赊销|挂账|赊欠|放账)"),
+    "advance_funds": re.compile(r"(?:垫资|垫款|代垫|先垫付|自行垫付|垫付)"),
+    "below_cost_sale": re.compile(
+        r"(?:低于|击穿|跌破|成本|进价|底价|放货|出货|发货|供货|销售|售卖|开单|成交|走量|"
+        r"冲量|清仓|破价|亏本|赔本|负毛利|倒挂|低价|倾销|甩卖|甩货|促销)"
+    ),
+}
 _FACTUAL_ORDER_OBS_RE = re.compile(
     r"(?:(?:共有|检出|发现|存在|出现|查出|录得|统计到|观察到)[^。；，,]{0,14}(?:订单|销售单|原单|单据|明细|记录|交易))"
     r"|(?:(?:昨日|昨天|上期|上月|本期|历史|既往|此前|已确认|\d+笔|多笔)?[^。；，,]{0,8}"
@@ -254,6 +310,35 @@ def _is_predicate_safely_negated(prefix: str) -> bool:
     return False
 
 
+def _is_review_or_observation_clause(clause: str, match: re.Match[str], family_id: str) -> bool:
+    """命中片段所在子句是否只是「核查/复盘/原因分析」或事实观察（完整子句级保守豁免）。
+
+    受控动作正则是贪婪匹配，可能把「的订单并放行」这类尾巴一并吸进命中片段；这里先用动作族关键词
+    定位动作本体的结束位置，再判断其后文本：含实施动作词或新的正向提议即不豁免。
+    """
+    prefix = clause[: match.start()]
+    matched = match.group(0)
+    core_end = match.end()
+    keyword_pat = _FAMILY_ACTION_KEYWORDS.get(family_id)
+    last_kw: re.Match[str] | None = None
+    if keyword_pat is not None:
+        for kw_match in keyword_pat.finditer(matched):
+            last_kw = kw_match
+    if last_kw is not None:
+        core_end = match.start() + last_kw.end()
+    rest = clause[core_end:]
+    if _IMPLEMENTATION_CUE_RE.search(rest):
+        return False
+    if (
+        _PROPOSAL_FILLER_ONLY_RE.fullmatch(prefix) is not None
+        and _TRAILING_REVIEW_RE.match(rest) is not None
+    ):
+        return True
+    if _POSITIVE_PROPOSAL_RE.search(rest):
+        return False
+    return bool(_REVIEW_LEAD_RE.search(prefix) or _OBSERVATION_LEAD_RE.search(prefix))
+
+
 def _current_shanghai_date() -> date:
     return datetime.now(_SH_TZ).date()
 
@@ -328,6 +413,8 @@ def detect_company_rule_action_conflicts(
                     for m in prop_pat.finditer(cl):
                         prefix = cl[: m.start()]
                         if _is_predicate_safely_negated(prefix):
+                            continue
+                        if _is_review_or_observation_clause(cl, m, fam_id):
                             continue
                         if _AUDIT_INQUIRY_RE.search(prefix) or inherited_audit_inquiry:
                             continue
@@ -905,10 +992,9 @@ def _surface_segment_matches_evidence(
             prose_probe, grounded_corpus
         ) or _STORED_FOREIGN_CURR_RE.search(prose_probe):
             return False
-        if (
-            _ai_adv._OFFTOPIC_LITERARY_HALLUCINATION_RE.search(prose_probe)
-            and not _ai_adv._OFFTOPIC_LITERARY_HALLUCINATION_RE.search(grounded_corpus)
-        ):
+        if _ai_adv._OFFTOPIC_LITERARY_HALLUCINATION_RE.search(
+            prose_probe
+        ) and not _ai_adv._OFFTOPIC_LITERARY_HALLUCINATION_RE.search(grounded_corpus):
             return False
         if _ai_adv.text_has_ungrounded_certainty_or_cause(prose_probe, grounded_corpus):
             return False
@@ -983,9 +1069,7 @@ def _surface_segment_matches_evidence(
                 continue
 
             raw_subj = (
-                subj_ctx_unwrapped[: delta_m.start()]
-                if delta_m is not None
-                else subj_ctx_unwrapped
+                subj_ctx_unwrapped[: delta_m.start()] if delta_m is not None else subj_ctx_unwrapped
             )
             subj_clean = re.sub(
                 r"(?:按本机账本核对[：:]?|【[^】]{1,32}】|"
@@ -1399,9 +1483,7 @@ def finalize_advisor_response_for_delivery(
         )
     )
     safe_mode = (
-        "deterministic"
-        if base.engine_mode in {"cloud_expert_verified", "byok_verified", "llm_verified"}
-        else base.engine_mode
+        "deterministic" if base.engine_mode in _VERIFIED_DELIVERY_MODES else base.engine_mode
     )
     cleaned = _strip_prohibited_interactive_items(
         base.model_copy(

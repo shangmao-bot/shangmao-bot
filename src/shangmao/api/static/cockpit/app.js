@@ -29,6 +29,7 @@
     procurement: svgIc('<path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"/><line x1="3" y1="6" x2="21" y2="6"/><path d="M16 10a4 4 0 0 1-8 0"/>'),
     fulfillment: svgIc('<rect x="1" y="3" width="15" height="13" rx="1"/><polygon points="16 8 20 8 23 11 23 16 16 16 16 8"/><circle cx="5.5" cy="18.5" r="2.5"/><circle cx="18.5" cy="18.5" r="2.5"/>'),
     "expenses-roi": svgIc('<polyline points="23 6 13.5 15.5 8.5 10.5 1 18"/><polyline points="17 6 23 6 23 12"/>'),
+    "distill-insights": svgIc('<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><circle cx="17.5" cy="6.5" r="3.5"/><path d="M6.5 14v7"/><path d="M3 17.5h7"/>'),
   };
 
   const BIZ_TAB_TITLES = {
@@ -44,6 +45,7 @@
     fulfillment: "仓配与盘点",
     "expenses-roi": "费用与返利",
     "data-ontology": "数据健康",
+    "distill-insights": "商圈与卖进",
   };
 
   const BIZ_TABLE_LABELS = {
@@ -174,7 +176,7 @@
 
   const TAB_GROUPS = [
     { label: "经营总览", ids: ["overview", "target-profit", "alerts", "weekly"] },
-    { label: "业务分析", ids: ["operations", "products", "efficiency"] },
+    { label: "业务分析", ids: ["operations", "products", "distill-insights", "efficiency"] },
     { label: "财务与供应链", ids: ["finance", "procurement", "fulfillment", "expenses-roi"] },
     { label: "数据与底座", ids: ["data-ontology"] },
   ];
@@ -195,7 +197,7 @@
       avatar: "运",
       scope: "门店动销与人效 · 演示切换",
       greeting: "运营经理",
-      focusTabs: ["operations", "products", "efficiency", "alerts"],
+      focusTabs: ["operations", "products", "distill-insights", "efficiency", "alerts"],
       focusHint: "优先盯防大户掉单、终端铺货缺口与业务员开单率",
     },
     finance: {
@@ -226,6 +228,10 @@
     demoRole: "boss",
     ovAlertSev: "all",
     opsWarnFilter: "all",
+    opsRegionFilter: "all",
+    opsQuadFilter: "all",
+    opsStoreSearch: "",
+    opsShowAllStores: false,
     prodAbcFilter: "all",
     prodCatFilter: "all",
     procStatusFilter: "all",
@@ -773,7 +779,9 @@
 
   function syncFilterAvailability() {
     const scopeUnsupported =
-      state.activeTab === "target-profit" || state.activeTab === "alerts";
+      state.activeTab === "target-profit" ||
+      state.activeTab === "alerts" ||
+      state.activeTab === "distill-insights";
     const whEl = $("flt-wh");
     const allowWh =
       !scopeUnsupported &&
@@ -807,7 +815,9 @@
     if (!dot) return;
     const f = state.filters;
     const scopeUnsupported =
-      state.activeTab === "target-profit" || state.activeTab === "alerts";
+      state.activeTab === "target-profit" ||
+      state.activeTab === "alerts" ||
+      state.activeTab === "distill-insights";
     const allowWh =
       !scopeUnsupported &&
       (state.activeTab === "procurement" ||
@@ -2794,36 +2804,231 @@
     });
   }
 
-  function buildOpsWarnRowsHtml(list, filterStatus) {
-    const filtered = !filterStatus || filterStatus === "all"
-      ? list
-      : list.filter((w) => w.status === filterStatus);
+  const OPS_QUAD_OPTIONS = [
+    ["all", "全部"],
+    ["核心高频店", "核心高频店"],
+    ["高潜培育店", "高潜培育店"],
+    ["低频大单店", "低频大单店"],
+    ["待激活店", "待激活店"],
+  ];
+
+  function opsQuadPillCls(quad) {
+    if (quad === "核心高频店") return "p-g";
+    if (quad === "高潜培育店") return "p-b";
+    if (quad === "低频大单店") return "p-o";
+    if (quad === "待核") return "p-y";
+    return "p-n";
+  }
+
+  function filterOpsStores(items, regionFilter, quadFilter, searchRaw) {
+    const q = String(searchRaw || "").trim().toLowerCase();
+    return (Array.isArray(items) ? items : []).filter((r) => {
+      if (regionFilter && regionFilter !== "all") {
+        const rNames = Array.isArray(r.region_names) && r.region_names.length
+          ? r.region_names.map(String)
+          : [String(r.region_name || "")];
+        if (!rNames.includes(regionFilter)) return false;
+      }
+      if (quadFilter && quadFilter !== "all" && String(r.quadrant || "") !== quadFilter) {
+        return false;
+      }
+      if (q) {
+        const hay = `${r.store_name || ""} ${r.region_name || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  function buildOpsStoreRowsHtml(items, showFin, regionFilter, quadFilter, searchRaw, showAll) {
+    const filtered = filterOpsStores(items, regionFilter, quadFilter, searchRaw);
+    const colSpan = showFin ? 12 : 9;
     if (!filtered.length) {
-      return '<tr><td colspan="6" class="l">当前筛选下暂无预警门店</td></tr>';
+      return {
+        html: `<tr><td colspan="${colSpan}" class="l">当前筛选下暂无匹配门店</td></tr>`,
+        filteredCount: 0,
+        shownCount: 0,
+      };
     }
-    return filtered
-      .map((w) => `<tr>${clipCell(w.customer_name, "cell-clip-sm")}${clipCell(w.dim_node_name, "cell-clip-sm")}<td title="${w.hist_sales_cents != null ? esc(C.fmtYuan(w.hist_sales_cents)) : ""}">${w.hist_sales_cents != null ? esc(fmtMoneyText(w.hist_sales_cents)) : "—"}</td><td><span class="pill ${w.status === "churn_risk" ? "p-r" : "p-o"}">${w.status === "churn_risk" ? "流失" : "沉默"}</span></td><td>${docLinkHtml(w.last_doc_no, w.detail_url, "sales_order")}</td><td>${w.days_since_last != null ? w.days_since_last + " 天" : "-"}</td></tr>`)
+    const visible = showAll ? filtered : filtered.slice(0, 50);
+    const html = visible
+      .map((r) => {
+        const netCell = r.net_sales_cents != null ? esc(C.fmtYuan(r.net_sales_cents)) : "待核";
+        const aovCell = r.avg_order_value_cents != null ? esc(C.fmtYuan(r.avg_order_value_cents)) : "待核";
+        const retRateCell = r.return_rate_pct != null ? esc(fmtPct(r.return_rate_pct)) : "待核";
+        const finCells = showFin
+          ? `<td>${r.gross_profit_one_cents != null ? `${esc(C.fmtYuan(r.gross_profit_one_cents))}${Number(r.missing_cost_rows || 0) > 0 ? '<span class="num-sub"> 部分待核</span>' : ""}` : "待核"}</td><td style="color:${marginColor(r.gross_margin_one_pct)}">${r.gross_margin_one_pct != null ? esc(fmtPct(r.gross_margin_one_pct)) : "待核"}</td><td>${r.has_overdue_ar === true ? '<span class="pill p-r">有逾期欠款</span>' : r.has_overdue_ar === false ? '<span class="pill p-g">正常</span>' : "—"}</td>`
+          : "";
+        return `<tr>${clipCell(r.store_name, "cell-clip-sm")}${clipCell(r.region_name || "—", "cell-clip-sm")}<td><span class="pill ${opsQuadPillCls(r.quadrant)}">${esc(r.quadrant || "待核")}</span></td><td>${netCell}</td><td>${esc(r.order_count || 0)}</td><td>${aovCell}</td><td>${esc(r.active_skus || 0)}</td><td>${retRateCell}</td>${finCells}<td>${docLinkHtml(r.last_doc_no, r.detail_url, "sales_order")}</td></tr>`;
+      })
       .join("");
+    return { html, filteredCount: filtered.length, shownCount: visible.length };
   }
 
   function renderOperations(env) {
     if (env.availability.status === "locked") return missBox("门店与区域", env.availability);
-    const d = env.data;
+    const d = env.data || {};
     const k = d.kpi || {};
-    const warnList = d.warning_stores || [];
-    const churnCnt = warnList.filter((w) => w.status === "churn_risk").length;
-    const silentCnt = warnList.filter((w) => w.status !== "churn_risk").length;
-    const warnRows = buildOpsWarnRowsHtml(warnList, state.opsWarnFilter);
-    const warnFilterBar = warnList.length
-      ? `<div class="ar-chips" style="margin:0 0 8px"><button type="button" class="ar-chip${state.opsWarnFilter === "all" ? " on" : ""}" data-ops-wf="all">全部预警 <span class="ar-cnt">${warnList.length}</span></button><button type="button" class="ar-chip${state.opsWarnFilter === "churn_risk" ? " on" : ""}" data-ops-wf="churn_risk">流失预警 <span class="ar-cnt">${churnCnt}</span></button><button type="button" class="ar-chip${state.opsWarnFilter === "silent" ? " on" : ""}" data-ops-wf="silent">沉默预警 <span class="ar-cnt">${silentCnt}</span></button></div>`
-      : "";
-    const warnMeta = Number(d.excluded_internal_warning_count || 0) > 0
-      ? `按历史采购额排序 · 已自动剔除 ${d.excluded_internal_warning_count} 个内部/测试号 · 点击单号看电子小票`
-      : "按历史采购额排序 · 点击单号看电子小票";
-    const reRows = (d.reorder_alerts || []).map((r) => `<tr>${clipCell(r.customer_name, "cell-clip-sm")}${skuCellHtml(r.sku, r.product_name, "cell-clip-sm")}<td>${r.order_count}</td><td>${r.median_cycle_days != null ? r.median_cycle_days + " 天" : "下单较少"}</td><td>${r.days_since_last} 天</td><td><span class="pill ${r.status === "overdue" ? "p-r" : "p-n"}">${r.status === "overdue" ? "超期未订" : "下单较少"}</span></td></tr>`).join("");
+    const showFin = canSeeFinanceUi();
+    const canDistill = ((state.boot && state.boot.tabs) || []).some((t) => t.id === "distill-insights");
     const opRetBanner = k.return_coverage_status && k.return_coverage_status !== "complete"
-      ? `<div class="verdict org"><div class="verdict-body"><div class="lb">口径披露</div><div class="tx">${esc(k.return_coverage_note || "部分日期缺售后资料，缺售后日的日净销售与四象限净销标待核")}</div></div></div>`
+      ? `<div class="verdict org"><div class="verdict-body"><div class="lb">口径披露</div><div class="tx">${esc(k.return_coverage_note || "部分日期缺售后资料，缺售后日的日净销售、销退率与门店产出标待核")}</div></div></div>`
       : "";
+
+    const kpiCardsHtml = showFin
+      ? [
+          moneyKpiBox(
+            "终端期间净销售",
+            k.terminal_net_sales_cents,
+            `退前毛销 ${k.terminal_gross_sales_cents != null ? fmtMoneyText(k.terminal_gross_sales_cents) : "待核"} · 销退率 ${k.terminal_return_rate_pct != null ? fmtPct1(k.terminal_return_rate_pct) : "待核"}`,
+            "",
+            "b",
+            { badgeText: "终端口径", badgeCls: "p-b" },
+          ),
+          moneyKpiBox(
+            "终端已核毛利一",
+            k.terminal_gp1_cents,
+            `毛利率 ${k.terminal_gm1_pct != null ? fmtPct1(k.terminal_gm1_pct) : "待核"}${Number(k.terminal_missing_cost_rows || 0) > 0 ? ` · ${k.terminal_missing_cost_rows} 行成本待核` : ""}`,
+            k.terminal_gp1_cents != null && k.terminal_gp1_cents < 0 ? "neg" : "",
+            k.terminal_gp1_cents != null && k.terminal_gp1_cents < 0 ? "r" : "g",
+            { badgeText: `毛利率 ${k.terminal_gm1_pct != null ? fmtPct1(k.terminal_gm1_pct) : "待核"}`, badgeCls: "p-g" },
+          ),
+          moneyKpiBox(
+            "店均净销产出",
+            k.avg_store_output_cents,
+            `客单价 ${k.avg_order_value_cents != null ? fmtMoneyText(k.avg_order_value_cents) : "待核"} · ${k.terminal_order_count || 0} 笔订单`,
+            "",
+            "b",
+            { badgeText: `${k.ordered_terminal_count || 0} 店有单`, badgeCls: "p-b" },
+          ),
+          kpiBox(
+            "终端开单率",
+            fmtPct(k.terminal_order_rate_pct),
+            `有单 ${k.ordered_terminal_count || 0} / 建档 ${k.total_terminals || 0} 家`,
+            "",
+            "g",
+            { badgeText: `${k.ordered_terminal_count || 0} 家有单`, badgeCls: "p-g" },
+          ),
+          k.overdue_ar_terminal_count != null
+            ? kpiBox(
+                "逾期欠款门店",
+                `${k.overdue_ar_terminal_count} 家`,
+                `新开 ${k.new_terminals || 0} · 活跃 ${k.active_terminals || 0} 家`,
+                k.overdue_ar_terminal_count > 0 ? "warn" : "",
+                k.overdue_ar_terminal_count > 0 ? "r" : "g",
+                {
+                  badgeText: k.overdue_ar_terminal_count > 0 ? "需关注" : "正常",
+                  badgeCls: k.overdue_ar_terminal_count > 0 ? "p-r" : "p-g",
+                },
+              )
+            : kpiBox(
+                "新开 / 活跃客户",
+                `${k.new_terminals || 0} / ${k.active_terminals || 0}`,
+                `单品依赖店 ${fmtPct1(k.single_sku_store_ratio_pct)}`,
+                "",
+                "y",
+                { badgeText: "活跃底盘", badgeCls: "p-y" },
+              ),
+        ].join("")
+      : [
+          moneyKpiBox(
+            "终端期间净销售",
+            k.terminal_net_sales_cents,
+            `退前毛销 ${k.terminal_gross_sales_cents != null ? fmtMoneyText(k.terminal_gross_sales_cents) : "待核"} · 销退率 ${k.terminal_return_rate_pct != null ? fmtPct1(k.terminal_return_rate_pct) : "待核"}`,
+            "",
+            "b",
+            { badgeText: "终端口径", badgeCls: "p-b" },
+          ),
+          moneyKpiBox(
+            "店均净销产出",
+            k.avg_store_output_cents,
+            `有单终端 ${k.ordered_terminal_count || 0} 家`,
+            "",
+            "b",
+            { badgeText: "产出效率", badgeCls: "p-b" },
+          ),
+          moneyKpiBox(
+            "单均订单金额",
+            k.avg_order_value_cents,
+            `共 ${k.terminal_order_count || 0} 笔有效订单`,
+            "",
+            "b",
+            { badgeText: `${k.terminal_order_count || 0} 笔`, badgeCls: "p-b" },
+          ),
+          kpiBox(
+            "终端开单率",
+            fmtPct(k.terminal_order_rate_pct),
+            `有单 ${k.ordered_terminal_count || 0} / 建档 ${k.total_terminals || 0} 家`,
+            "",
+            "g",
+            { badgeText: `${k.ordered_terminal_count || 0} 家有单`, badgeCls: "p-g" },
+          ),
+          kpiBox(
+            "新开 / 活跃客户",
+            `${k.new_terminals || 0} / ${k.active_terminals || 0}`,
+            `单品依赖店占比 ${fmtPct1(k.single_sku_store_ratio_pct)}`,
+            "",
+            "y",
+            { badgeText: "活跃底盘", badgeCls: "p-y" },
+          ),
+        ].join("");
+
+    const triageBarAction = canDistill
+      ? `<button type="button" class="btn-primary btn-sm" data-goto="distill-insights">前往「商圈与卖进」排噪与扩品 →</button>`
+      : `<a class="btn-primary btn-sm" href="${esc(API.withDemo("/cockpit/m"))}">打开手机版「顺路三卡」看进店话术 →</a>`;
+    const triageGuideBar = `
+      <div class="wb-inline-bar" style="margin:12px 0 6px">
+        <span>本页聚焦已发生的「区域与单店绩效产出账」。老店停购排噪（剔除节假日/大雨假异常）与同商圈未铺好品挖潜已统一收口至作战台。</span>
+        ${triageBarAction}
+      </div>
+    `;
+
+    // Section 02: 区域 / 线路绩效产出对比
+    const rp = d.region_performance || {};
+    const regRows = Array.isArray(rp.rows) ? rp.rows : [];
+    const activeRegFilter = regRows.some((r) => r.region_name === state.opsRegionFilter)
+      ? state.opsRegionFilter
+      : "all";
+    let regionCardHtml = "";
+    if (regRows.length > 0) {
+      const overlapSuffix = rp.has_multi_bind_overlap
+        ? " · 含共管重叠（总额以顶部去重净销为准）"
+        : "";
+      const regMeta = (rp.mode === "dimension"
+        ? "按区域维度档案 · 点击行联动筛选下方门店"
+        : "按销售单线路 · 点击行联动筛选下方门店") + overlapSuffix;
+      const regTbody = regRows
+        .map((r) => {
+          const isOn = activeRegFilter === r.region_name;
+          const storeCntCell = r.total_terminals != null
+            ? `${esc(r.ordered_terminals)}/${esc(r.total_terminals)} (${r.order_rate_pct != null ? esc(fmtPct1(r.order_rate_pct)) : "—"})`
+            : `${esc(r.ordered_terminals)} 家`;
+          const shareCell = r.share_pct != null
+            ? esc(fmtPct(r.share_pct))
+            : (rp.has_multi_bind_overlap && r.net_sales_cents != null ? "共管不计占比" : "待核");
+          const regFinCells = showFin
+            ? `<td>${r.gross_profit_one_cents != null ? `${esc(C.fmtYuan(r.gross_profit_one_cents))}${Number(r.missing_cost_rows || 0) > 0 ? '<span class="num-sub"> 部分待核</span>' : ""}` : "待核"}</td><td style="color:${marginColor(r.gross_margin_one_pct)}">${r.gross_margin_one_pct != null ? esc(fmtPct(r.gross_margin_one_pct)) : "待核"}</td>`
+            : "";
+          return `<tr class="${isOn ? "is-selected" : ""}" style="cursor:pointer${isOn ? ";background:var(--brand-bg, rgba(47,111,222,0.08))" : ""}" data-ops-region="${esc(r.region_name)}">${clipCell(r.region_name, "cell-clip-sm")}<td>${storeCntCell}</td><td>${r.net_sales_cents != null ? esc(C.fmtYuan(r.net_sales_cents)) : "待核"}</td><td>${shareCell}</td><td>${r.avg_store_output_cents != null ? esc(C.fmtYuan(r.avg_store_output_cents)) : "待核"}</td><td>${esc(r.order_count || 0)}</td><td>${esc(r.active_skus || 0)}</td><td>${r.return_rate_pct != null ? esc(fmtPct(r.return_rate_pct)) : "待核"}</td>${regFinCells}</tr>`;
+        })
+        .join("");
+      regionCardHtml = card(
+        "区域 / 线路绩效产出对比表",
+        `<div class="tw"><table class="sticky-col"><thead><tr><th class="l">区域 / 线路</th><th>有单门店</th><th>期间净销售</th><th>销售占比</th><th>店均产出</th><th>订单数</th><th>动销品数</th><th>销退率</th>${showFin ? "<th>已核毛利一</th><th>毛利率</th>" : ""}</tr></thead><tbody id="op-region-tbody">${regTbody}</tbody></table></div>`,
+        regMeta,
+      );
+    } else {
+      const regEmptyText = showFin
+        ? "补充客户区域档案或含线路的销售单后，自动点亮分区域营收与毛利绩效对比。"
+        : "补充客户区域档案或含线路的销售单后，自动点亮分区域营收绩效对比。";
+      regionCardHtml = card(
+        "区域 / 线路绩效产出对比表",
+        `<p style="color:var(--sub);line-height:1.8;margin:4px 0">${esc(regEmptyText)}</p>`,
+        "待补充区域归属",
+      );
+    }
+
+    // Section 03: 四象限与每日节奏 + 精简生命周期摘要
     const sq = d.store_quadrant || {};
     const medPop = sq.median_population_count || sq.total_ordered_stores || (sq.items || []).length;
     const dispCnt = sq.display_count || (sq.items || []).length;
@@ -2834,109 +3039,86 @@
     const quadFoot = omitCnt > 0
       ? `散点展示净销前 <b>${dispCnt}</b> 家（合计 ${C.fmtWan(sq.display_net_cents)}）；其余 <b>${omitCnt}</b> 家合计 ${C.fmtWan(sq.omitted_net_cents)} 未逐点绘制；中位线按全部 <b>${medPop}</b> 家有单客户计算。`
       : `气泡大小代表该店动销商品数；中位线按全部 <b>${medPop}</b> 家有单客户计算，可切换「聚焦主体 / 排名分位」查看分布。`;
-    const fc = d.fulfillment_card || {};
-    const fulMsg = bizSanitizeText(fc.message || "导入发货出库单后自动展示发货时效。");
-    const hasFulStats = Boolean(fc.available && fc.delivery_count != null);
-    let fulCardBody = "";
-    let fulCardMeta = "导出出库单后点亮";
-    if (hasFulStats) {
-      fulCardMeta = `已接入 ${fc.delivery_count} 单出库 · 实时核算`;
-      const whRowsHtml = (fc.warehouse_breakdown || [])
-        .map(
-          (w) =>
-            `<div class="ful-wh-row"><span><b>${esc(w.warehouse)}</b> · 出库 ${w.deliveries} 单（${w.shipped_qty} 件）</span><span class="pill ${w.signed_rate_pct != null && w.signed_rate_pct >= 98 ? "p-g" : "p-b"}">${w.signed_rate_pct != null ? `签收 ${fmtPct(w.signed_rate_pct)}` : "签收待核"}</span></div>`,
-        )
-        .join("");
-      fulCardBody = `
-        <div class="ful-mini-grid">
-          <div class="ful-mini">
-            <div class="k">订单出库覆盖率</div>
-            <div class="v" style="color:${fc.order_delivery_rate_pct != null && fc.order_delivery_rate_pct >= 95 ? "var(--grn)" : "var(--brand)"}">${fc.order_delivery_rate_pct != null ? fmtPct(fc.order_delivery_rate_pct) : "待核"}</div>
-            <div class="s">覆盖 ${fc.covered_order_count || 0} / ${fc.total_order_count || 0} 笔订单</div>
-          </div>
-          <div class="ful-mini">
-            <div class="k">当日发货率</div>
-            <div class="v" style="color:${fc.same_day_rate_pct != null && fc.same_day_rate_pct >= 70 ? "var(--grn)" : "var(--org)"}">${fc.same_day_rate_pct != null ? fmtPct(fc.same_day_rate_pct) : "待核"}</div>
-            <div class="s">48h内 ${fc.within_48h_rate_pct != null ? fmtPct(fc.within_48h_rate_pct) : "待核"} · 均耗 ${fc.avg_lead_days != null ? fc.avg_lead_days + "天" : "—"}</div>
-          </div>
-          <div class="ful-mini">
-            <div class="k">期间实发总量</div>
-            <div class="v">${fc.shipped_qty != null ? fc.shipped_qty : "—"} <small style="font-size:12px;font-weight:500;color:var(--sub)">基础件</small></div>
-            <div class="s">共 ${fc.delivery_count || 0} 张出库单</div>
-          </div>
-          <div class="ful-mini">
-            <div class="k">终端签收完好率</div>
-            <div class="v" style="color:${fc.signed_rate_pct != null && fc.signed_rate_pct >= 98 ? "var(--grn)" : "var(--org)"}">${fc.signed_rate_pct != null ? fmtPct(fc.signed_rate_pct) : "待核"}</div>
-            <div class="s">${fc.shortage_qty != null ? `发后短缺 ${fc.shortage_qty} 件` : "缺签收明细标待核"}</div>
-          </div>
+    const lc = d.lifecycle_summary || {};
+    const lcSummaryHtml = `<div class="ar-chips" style="margin:8px 0 0"><span class="pill p-b">新开 ${esc(lc.new || 0)}</span><span class="pill p-g">活跃 ${esc(lc.active || 0)}</span><span class="pill p-o">沉默 ${esc(lc.silent || 0)}</span><span class="pill p-r">流失 ${esc(lc.churn_risk || 0)}</span><span class="pill p-n">未下单 ${esc(lc.never_ordered || 0)}</span></div>`;
+
+    // Section 04: 门店绩效产出排行明细表
+    const sp = d.store_performance || {};
+    const spItems = Array.isArray(sp.items) ? sp.items : [];
+    const quadCounts = { all: spItems.length };
+    spItems.forEach((item) => {
+      const qk = String(item.quadrant || "");
+      quadCounts[qk] = (quadCounts[qk] || 0) + 1;
+    });
+    const quadChipsHtml = OPS_QUAD_OPTIONS
+      .filter(([key]) => key === "all" || (quadCounts[key] || 0) > 0)
+      .map(
+        ([key, lbl]) =>
+          `<button type="button" class="ar-chip${state.opsQuadFilter === key ? " on" : ""}" data-ops-qf="${esc(key)}">${esc(lbl)} <span class="ar-cnt">${quadCounts[key] || 0}</span></button>`,
+      )
+      .join("");
+    const regFilterBadge = activeRegFilter !== "all"
+      ? `<span class="pill p-b" id="op-region-active-pill">区域：${esc(activeRegFilter)}</span><button type="button" class="btn-ghost btn-sm" id="op-region-clear">清除区域筛选</button>`
+      : "";
+    const storeRes = buildOpsStoreRowsHtml(
+      spItems,
+      showFin,
+      activeRegFilter,
+      state.opsQuadFilter,
+      state.opsStoreSearch,
+      state.opsShowAllStores,
+    );
+    const storeToolsHtml = `
+      <div class="tbl-bar" style="flex-wrap:wrap;gap:8px;margin-bottom:8px">
+        <div class="ar-chips" style="margin:0">${quadChipsHtml}</div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span id="op-region-badge" style="display:inline-flex;align-items:center;gap:6px">${regFilterBadge}</span>
+          <input type="search" id="op-store-search" value="${esc(state.opsStoreSearch)}" placeholder="搜索门店名或区域…" aria-label="搜索门店名或区域" />
         </div>
-        <div id="op-ful-chart" style="width:100%;min-height:155px"></div>
-        ${whRowsHtml ? `<div class="ful-wh-list">${whRowsHtml}</div>` : ""}
-        <div class="ful-foot-bar">
-          <span class="sub">按出库单与原订单日期差确定性核算</span>
-          <button type="button" class="btn-ghost btn-sm" data-goto="fulfillment">核查逐单履约 →</button>
-        </div>
-      `;
-    } else {
-      fulCardBody = `
-        <p style="line-height:1.9;color:var(--sub);margin-bottom:10px">${esc(fulMsg)}</p>
-        <div class="wb-inline-bar">
-          <span class="sub">补充导出发货出库单后，自动点亮当日发货率、平均耗时与分仓签收率。</span>
-          <button type="button" class="btn-primary btn-sm" data-wb-open-guide="1" data-wb-title="仓配发货时效" data-wb-tables="std_deliveries,std_delivery_lines">📋 复制补表指令</button>
-        </div>
-      `;
-    }
+      </div>
+    `;
+    const spMeta = sp.truncated
+      ? `展示净销前 ${spItems.length} 家（全量有单 ${sp.total_count} 家）`
+      : `共 ${sp.total_count || spItems.length} 家有单终端`;
+    const storeFootHtml = `
+      <div class="wb-inline-bar" style="margin-top:0" id="op-store-foot">
+        <span id="op-store-count-text">当前显示 ${storeRes.shownCount} / ${storeRes.filteredCount} 家匹配门店</span>
+        ${storeRes.filteredCount > 50 ? `<button type="button" class="btn-ghost btn-sm" id="op-store-expand">${state.opsShowAllStores ? "收起至前 50 家" : `展开全部 ${storeRes.filteredCount} 家门店`}</button>` : ""}
+      </div>
+    `;
 
     return `
       ${opRetBanner}
-      ${sec("01", "客户活跃与复购健康", "点击预警门店状态标签即时筛选清单")}
+      ${sec("01", "门店与区域绩效产出总览", "终端口径确定性核算，严守缺售后/缺成本三态待核")}
       <div class="grid g5">
-        ${kpiBox("客户开单率", fmtPct(k.terminal_order_rate_pct), `有单 ${k.ordered_terminal_count} / 建档 ${k.total_terminals} 家`, "", "b", { badgeText: `${k.ordered_terminal_count} 家有单`, badgeCls: "p-b" })}
-        ${kpiBox("新开 / 活跃客户", `${k.new_terminals} / ${k.active_terminals}`, "按当前客户台账统计", "", "g", { badgeText: "健康主力", badgeCls: "p-g" })}
-        ${kpiBox("沉默 / 流失预警", `${k.silent_terminals} / ${k.churn_risk_terminals}`, "建议业务员优先回访", (k.silent_terminals + k.churn_risk_terminals) > 0 ? "warn" : "", (k.silent_terminals + k.churn_risk_terminals) > 0 ? "r" : "g", { badgeText: (k.silent_terminals + k.churn_risk_terminals) > 0 ? "需回访" : "稳定", badgeCls: (k.silent_terminals + k.churn_risk_terminals) > 0 ? "p-r" : "p-g" })}
-        ${kpiBox("复购超期提醒", `${k.overdue_reorder_count} 组`, "仅对有规律复购的门店预警", "", k.overdue_reorder_count > 0 ? "o" : "b", { badgeText: k.overdue_reorder_count > 0 ? "超期未订" : "正常", badgeCls: k.overdue_reorder_count > 0 ? "p-o" : "p-g" })}
-        ${kpiBox("单品依赖店占比", fmtPct(k.single_sku_store_ratio_pct), "仅进过 1 个单品的客户占比", "", "y", { badgeText: "连带空间", badgeCls: "p-y" })}
+        ${kpiCardsHtml}
       </div>
-      ${sec("02", "客户结构与每日下单节奏")}
+      ${triageGuideBar}
+      ${sec("02", "区域 / 线路绩效产出对比")}
+      <div>${regionCardHtml}</div>
+      ${sec("03", "门店价值四象限与客户节奏")}
       <div class="grid g2">
-        ${card("客户生命周期分布", '<div id="op-life" class="ch s"></div>', "按当前客户台账统计")}
-        ${card("每日下单节奏（净销 vs 门店数）", '<div id="op-daily" class="ch s"></div>', "柱=日净销售 · 线=下单门店数")}
-      </div>
-      <div class="grid g12">
         ${card("门店价值四象限（净销售 × 下单频次）", '<div id="op-quad" class="ch l"></div>', quadMeta, quadFoot)}
-        ${card("仓配发货时效", fulCardBody, fulCardMeta)}
+        ${card("每日下单节奏（净销 vs 门店数）", `<div id="op-daily" class="ch s"></div>${lcSummaryHtml}`, "柱=日净销售 · 线=下单门店数")}
       </div>
-      ${sec("03", "近14日日销热力与重点回访清单")}
-      <div>${card("近14日区域 / 头部门店日销热力图", '<div id="op-heat" class="ch"></div>', (d.daily_heatmap && d.daily_heatmap.mode === "dimension") ? "按归属线路" : "按头部门店")}</div>
-      <div class="grid g2" style="margin-top:14px">
-        ${card("沉默与流失预警门店清单", `${warnFilterBar}<div class="tw"><table><thead><tr><th>门店</th><th>线路</th><th>历史额</th><th>状态</th><th>末单号(查小票)</th><th>距今</th></tr></thead><tbody id="op-warn-tbody">${warnRows}</tbody></table></div>`, warnMeta)}
-        ${card("门店复购提醒清单", `<div class="tw"><table><thead><tr><th>门店</th><th class="l">商品</th><th>单数</th><th>周期</th><th>距上次</th><th>状态</th></tr></thead><tbody>${reRows || '<tr><td colspan="6" class="l">暂无超期记录</td></tr>'}</tbody></table></div>`, "按门店历史复购间隔判断")}
-      </div>
+      ${sec("04", "门店绩效产出排行明细与近期日销热力")}
+      <div>${card("门店绩效产出排行明细表", `${storeToolsHtml}<div class="tw"><table class="sticky-col"><thead><tr><th class="l">门店名称</th><th class="l">区域 / 线路</th><th>价值分层</th><th>期间净销售</th><th>订单数</th><th>客单价</th><th>动销品数</th><th>销退率</th>${showFin ? "<th>已核毛利一</th><th>毛利率</th><th>应收风险</th>" : ""}<th>最近原单</th></tr></thead><tbody id="op-store-tbody">${storeRes.html}</tbody></table></div>`, spMeta, storeFootHtml)}</div>
+      <div style="margin-top:14px">${card("近14日区域 / 头部门店日销热力图", '<div id="op-heat" class="ch"></div>', (d.daily_heatmap && d.daily_heatmap.mode === "dimension") ? "按归属线路" : "按头部门店")}</div>
     `;
   }
 
   function mountOperationsCharts(env) {
     if (env.availability.status === "locked") return;
-    const lc = env.data.lifecycle_summary || {};
-    C.donut($("op-life"), {
-      rows: [
-        { label: "新开店", value: lc.new || 0, color: "#0ea5e9" },
-        { label: "活跃店", value: lc.active || 0, color: "#1f9d55" },
-        { label: "沉默预警", value: lc.silent || 0, color: "#e8780c" },
-        { label: "流失预警", value: lc.churn_risk || 0, color: "#d9363e" },
-        { label: "从未下单", value: lc.never_ordered || 0, color: "#94a3b8" },
-      ],
-      centerTitle: "建档客户",
-      height: 280,
-    });
+    const d = env.data || {};
+    const showFin = canSeeFinanceUi();
     C.barLine($("op-daily"), {
-      rows: (env.data.daily_series || []).filter((r) => r.net_sales_cents != null).map((r) => ({ label: r.date.slice(5), barValue: r.net_sales_cents, lineValue: r.store_count })),
+      rows: (d.daily_series || []).filter((r) => r.net_sales_cents != null).map((r) => ({ label: r.date.slice(5), barValue: r.net_sales_cents, lineValue: r.store_count })),
       barName: "日净销售",
       lineName: "下单门店数",
       lineColor: "#e8780c",
       height: 280,
     });
-    const q = env.data.store_quadrant || {};
+    const q = d.store_quadrant || {};
     C.scatterQuadrant($("op-quad"), {
       rows: (q.items || []).filter((x) => x.net_sales_cents != null).map((x) => ({
         label: x.store_name,
@@ -2954,39 +3136,139 @@
       formatX: C.fmtYuan,
       height: 340,
     });
-    const dh = env.data.daily_heatmap || {};
+    const dh = d.daily_heatmap || {};
     C.heatmap($("op-heat"), { cols: dh.cols || [], rows: dh.rows || [], showTotal: true, emptyText: "暂无近14日门店热力数据" });
 
-    const fc = env.data.fulfillment_card || {};
-    if ($("op-ful-chart") && fc.available && Array.isArray(fc.delay_buckets) && fc.delay_buckets.length) {
-      C.hbar($("op-ful-chart"), {
-        rows: fc.delay_buckets.map((b) => ({
-          label: b.label,
-          value: b.value,
-          color: b.color,
-        })),
-        formatValue: (v) => `${v} 单`,
-        axisFormat: (v) => String(v),
-        height: 155,
-      });
-    }
     document.querySelectorAll("[data-goto]").forEach((el) => {
       el.addEventListener("click", (ev) => {
         ev.stopPropagation();
         goTab(el.dataset.goto);
       });
     });
-    const warnList = env.data.warning_stores || [];
-    document.querySelectorAll("button[data-ops-wf]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        state.opsWarnFilter = btn.dataset.opsWf || "all";
-        document.querySelectorAll("button[data-ops-wf]").forEach((b) => {
-          if (b.classList) b.classList.toggle("on", b === btn);
-        });
-        const tbody = $("op-warn-tbody");
-        if (tbody) tbody.innerHTML = buildOpsWarnRowsHtml(warnList, state.opsWarnFilter);
+
+    const spItems = (d.store_performance && Array.isArray(d.store_performance.items))
+      ? d.store_performance.items
+      : [];
+    const regRows = (d.region_performance && Array.isArray(d.region_performance.rows))
+      ? d.region_performance.rows
+      : [];
+
+    const refreshStoreTable = () => {
+      const effRegion = regRows.some((r) => r.region_name === state.opsRegionFilter)
+        ? state.opsRegionFilter
+        : "all";
+      const res = buildOpsStoreRowsHtml(
+        spItems,
+        showFin,
+        effRegion,
+        state.opsQuadFilter,
+        state.opsStoreSearch,
+        state.opsShowAllStores,
+      );
+      const tbody = $("op-store-tbody");
+      if (tbody) tbody.innerHTML = res.html;
+      const countEl = $("op-store-count-text");
+      if (countEl) {
+        countEl.textContent = `当前显示 ${res.shownCount} / ${res.filteredCount} 家匹配门店`;
+      }
+      const badgeEl = $("op-region-badge");
+      if (badgeEl) {
+        badgeEl.innerHTML = effRegion !== "all"
+          ? `<span class="pill p-b" id="op-region-active-pill">区域：${esc(effRegion)}</span><button type="button" class="btn-ghost btn-sm" id="op-region-clear">清除区域筛选</button>`
+          : "";
+        const clearBtn = $("op-region-clear");
+        if (clearBtn) {
+          clearBtn.addEventListener("click", () => {
+            state.opsRegionFilter = "all";
+            state.opsShowAllStores = false;
+            syncRegionHighlights();
+            refreshStoreTable();
+          });
+        }
+      }
+      const footEl = $("op-store-foot");
+      if (footEl) {
+        const oldExpand = $("op-store-expand");
+        if (res.filteredCount > 50) {
+          if (oldExpand) {
+            oldExpand.textContent = state.opsShowAllStores
+              ? "收起至前 50 家"
+              : `展开全部 ${res.filteredCount} 家门店`;
+          } else {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "btn-ghost btn-sm";
+            btn.id = "op-store-expand";
+            btn.textContent = state.opsShowAllStores
+              ? "收起至前 50 家"
+              : `展开全部 ${res.filteredCount} 家门店`;
+            btn.addEventListener("click", () => {
+              state.opsShowAllStores = !state.opsShowAllStores;
+              refreshStoreTable();
+            });
+            footEl.appendChild(btn);
+          }
+        } else if (oldExpand && oldExpand.parentNode) {
+          oldExpand.parentNode.removeChild(oldExpand);
+        }
+      }
+    };
+
+    const syncRegionHighlights = () => {
+      document.querySelectorAll("tr[data-ops-region]").forEach((tr) => {
+        const isOn = tr.dataset.opsRegion === state.opsRegionFilter;
+        if (tr.classList) tr.classList.toggle("is-selected", isOn);
+        if (tr.style) tr.style.background = isOn ? "var(--brand-bg, rgba(47,111,222,0.08))" : "";
+      });
+    };
+
+    document.querySelectorAll("tr[data-ops-region]").forEach((tr) => {
+      tr.addEventListener("click", () => {
+        const name = tr.dataset.opsRegion || "all";
+        state.opsRegionFilter = state.opsRegionFilter === name ? "all" : name;
+        state.opsShowAllStores = false;
+        syncRegionHighlights();
+        refreshStoreTable();
       });
     });
+
+    document.querySelectorAll("button[data-ops-qf]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.opsQuadFilter = btn.dataset.opsQf || "all";
+        state.opsShowAllStores = false;
+        document.querySelectorAll("button[data-ops-qf]").forEach((b) => {
+          if (b.classList) b.classList.toggle("on", b === btn);
+        });
+        refreshStoreTable();
+      });
+    });
+
+    const searchInput = $("op-store-search");
+    if (searchInput) {
+      searchInput.addEventListener("input", () => {
+        state.opsStoreSearch = searchInput.value || "";
+        state.opsShowAllStores = false;
+        refreshStoreTable();
+      });
+    }
+
+    const clearInit = $("op-region-clear");
+    if (clearInit) {
+      clearInit.addEventListener("click", () => {
+        state.opsRegionFilter = "all";
+        state.opsShowAllStores = false;
+        syncRegionHighlights();
+        refreshStoreTable();
+      });
+    }
+
+    const expandInit = $("op-store-expand");
+    if (expandInit) {
+      expandInit.addEventListener("click", () => {
+        state.opsShowAllStores = !state.opsShowAllStores;
+        refreshStoreTable();
+      });
+    }
   }
 
   function buildProductSkuRowsHtml(items, hasGp, showZero, abcFilter, catFilter) {
@@ -3082,6 +3364,10 @@
       </div>
     `;
 
+    const canDistillProd = ((state.boot && state.boot.tabs) || []).some((t) => t.id === "distill-insights");
+    const oppFootHtml = canDistillProd
+      ? `<div class="wb-inline-bar" style="margin-top:0"><span>此处按全盘 A 类大品粗筛；如需剔除亏损品、逾期户与节雨噪的同业态精准推荐：</span><button type="button" class="btn-ghost btn-sm" data-goto="distill-insights">去「商圈与卖进」精准扩品 →</button></div>`
+      : "";
     return `
       ${retBanner}
       ${sec("01", "商品动销与 ABC 结构", "点击下方 ABC 或品类小卡直接筛选单品明细")}
@@ -3101,7 +3387,7 @@
       ${abcCafHtml}
       <div>${card("商品动销明细表（近7日 vs 期间日均）", `${toggleHtml}<div class="tw"><table class="sticky-col"><thead><tr><th>商品名称</th><th>品类</th><th>ABC</th><th>净销售额</th><th>销售占比</th><th>有单店</th><th>铺货率</th><th>近7日/期间日均</th>${hasGp ? "<th>毛利一</th><th>毛利率</th>" : ""}<th>归因</th></tr></thead><tbody id="pr-sku-tbody">${skuRows}</tbody></table></div>`, skuMissingCostHint)}</div>
       <div class="grid g2" style="margin-top:14px">
-        ${card("铺货机会门店（未开单 + 缺主力 A 品）", `<div class="tw"><table class="tbl-compact"><thead><tr><th>门店 / 缺品线索</th><th class="l">线路</th><th>历史规模</th><th>机会</th></tr></thead><tbody>${oppRows || '<tr><td colspan="4" class="l">全部门店已铺齐主力商品</td></tr>'}</tbody></table></div>`, oppMeta)}
+        ${card("铺货机会门店（未开单 + 缺主力 A 品）", `<div class="tw"><table class="tbl-compact"><thead><tr><th>门店 / 缺品线索</th><th class="l">线路</th><th>历史规模</th><th>机会</th></tr></thead><tbody>${oppRows || '<tr><td colspan="4" class="l">全部门店已铺齐主力商品</td></tr>'}</tbody></table></div>`, oppMeta, oppFootHtml)}
         ${card(prHeatTitle, '<div id="pr-heat" class="ch"></div>', prHeatMeta)}
       </div>
     `;
@@ -3234,6 +3520,12 @@
         renderProductScatter();
       });
     }
+    document.querySelectorAll("[data-goto]").forEach((el) => {
+      el.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        goTab(el.dataset.goto);
+      });
+    });
   }
 
   function buildEfficiencyRepRowsHtml(reps, hasGp, showAll, query, hasFacts = true) {
@@ -4307,6 +4599,13 @@
     overviewAlertSeq += 1;
     const main = $("ck-main");
     if (C && typeof C.disposeAll === "function") C.disposeAll();
+    if (
+      tab !== "distill-insights" &&
+      global.SMBDistillInsights &&
+      typeof global.SMBDistillInsights.closeOverlays === "function"
+    ) {
+      global.SMBDistillInsights.closeOverlays();
+    }
     main.innerHTML = '<div class="loading-box">正在计算确定性指标…</div>';
     try {
       if (tab.startsWith("m:")) {
@@ -4396,6 +4695,25 @@
           role: (state.boot && state.boot.role) || "boss",
           queryParams: demoRoleParams(state.filters),
         });
+        return;
+      }
+      if (tab === "distill-insights") {
+        if (global.SMBDistillInsights && typeof global.SMBDistillInsights.render === "function") {
+          const dsQuery = global.SMBDistillInsights.buildRequestParams(state.filters, demoRoleParams({}));
+          const dsEnv = await API.get("/api/workbench/distill-insights", dsQuery);
+          if (seq !== tabRequestSeq || state.activeTab !== tab) return;
+          state.lastTabPayload = null;
+          renderDisclosure(dsEnv.disclosure);
+          global.SMBDistillInsights.render(main, dsEnv, {
+            reload: () => loadActiveTab(),
+            isDemo: isDemoContext(),
+            role: (state.boot && state.boot.role) || "boss",
+            openDetailLink: (docRef) => openDetailLinkGuarded(docRef, ""),
+            openLockedTabGuide,
+          });
+        } else {
+          main.innerHTML = `<div class="miss-box"><h4>无法加载「商圈与卖进」</h4><p>页面组件尚未就绪，请刷新后重试。</p></div>`;
+        }
         return;
       }
       const env = await API.get(`/api/workbench/${tab}`, demoRoleParams(state.filters));
@@ -4573,6 +4891,9 @@
         renderNav();
         if (global.SMBTargetProfit && typeof global.SMBTargetProfit.resetTransientState === "function") {
           global.SMBTargetProfit.resetTransientState();
+        }
+        if (global.SMBDistillInsights && typeof global.SMBDistillInsights.resetTransientState === "function") {
+          global.SMBDistillInsights.resetTransientState();
         }
         if (
           !canSeeDemoFinance() &&

@@ -14,9 +14,10 @@ import base64
 import hashlib
 import json
 import sys
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi.testclient import TestClient
@@ -261,14 +262,24 @@ def _seed_v2_wiring_tenant(seed) -> dict[str, Any]:
             ),
             {"t": t},
         )
+        sh_today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+        sh_posted = datetime(
+            sh_today.year, sh_today.month, sh_today.day, 10, 0, tzinfo=ZoneInfo("Asia/Shanghai")
+        )
         s.execute(
             text(
                 "INSERT INTO std_payments (tenant_id, doc_no, business_date, posted_at,"
                 " customer_id, amount_cents, batch_id)"
-                " VALUES (:t, 'PAY-2026-1118', '2026-11-18', '2026-11-18T10:00:00Z',"
+                " VALUES (:t, 'PAY-2026-1118', :biz_dt, :posted_at,"
                 " :c1, 20000, :b)"
             ),
-            {"t": t, "c1": cust_map["C1"], "b": imp.batch_id},
+            {
+                "t": t,
+                "biz_dt": sh_today,
+                "posted_at": sh_posted,
+                "c1": cust_map["C1"],
+                "b": imp.batch_id,
+            },
         )
     return {"tenant_id": t, "c1": cust_map["C1"], "c2": cust_map["C2"]}
 
@@ -589,7 +600,8 @@ class TestV2ApiAndRoleGuards:
         )
         assert ack_b.status_code in (403, 404, 422)
 
-        # Finance 通过 Level A 真实回款单核验关闭该行动
+        # Finance 通过 Level A 真实回款单核验关闭该行动（锚定上海当日防 30 天窗过期）
+        sh_verify_day = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
         fin_client = TestClient(
             create_app(config_dir=cfg_dir, local_identity=(t, "u-fin", "finance"))
         )
@@ -597,12 +609,12 @@ class TestV2ApiAndRoleGuards:
             f"/api/v2/actions/{act_sales_a.action_id}/verify-close",
             headers={**_basic_auth("u-fin", "pw-v2"), "X-SMB-CSRF": "1"},
             json={
-                "as_of_date": _AS_OF.isoformat(),
+                "as_of_date": sh_verify_day,
                 "evidence": {
                     "confidence_tier": "level_a_erp_fact",
                     "doc_type": "payment",
                     "erp_doc_nos": ["PAY-2026-1118"],
-                    "verified_at": _AS_OF.isoformat(),
+                    "verified_at": sh_verify_day,
                 },
             },
         )

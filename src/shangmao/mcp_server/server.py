@@ -16,6 +16,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import AnyHttpUrl
 from sqlalchemy import Engine
+from sqlalchemy.exc import DBAPIError
 
 from shangmao import __version__
 from shangmao.auth.api_tokens import lookup_api_token
@@ -53,6 +54,13 @@ def _surface_zero_egress(fn: Callable[_P, dict[str, Any]]) -> Callable[_P, dict[
             return fn(*args, **kwargs)
         except (ZeroEgressBlockedError, PermissionError, ValueError, LookupError) as exc:
             raise ToolError(str(exc)) from exc
+        except DBAPIError as exc:
+            orig = getattr(exc, "orig", None)
+            sqlstate = str(getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None) or "")
+            if sqlstate in {"57014", "25P03"} or type(orig).__name__ == "QueryCanceled":
+                raise ToolError("数据库查询超时，请缩小起止日期（如按单月查询）后重试") from None
+            # 不向 MCP 客户端回传 SQL、连接串或数据库原始错误。
+            raise ToolError("数据库查询失败，请稍后重试；如持续失败请联系管理员") from None
 
     return _wrapped
 
@@ -110,7 +118,7 @@ def create_shangmao_mcp_server(
     config_dir: Path | None = None,
     engine: Engine | None = None,
 ) -> MCPServer:
-    """构建商贸Bot 只读 MCPServer，注册 10 个确定性经营查询工具。
+    """构建商贸Bot 只读 MCPServer，注册 18 个确定性经营查询工具。
 
     鉴权铁律：
     - streamable-http 模式：每个 HTTP 请求均由 ShangmaoTokenVerifier 实时核验 Bearer Token；
@@ -130,9 +138,7 @@ def create_shangmao_mcp_server(
             return _session_to_viewer(sess)
 
         raw = (
-            stdio_token
-            if stdio_token is not None
-            else (os.getenv("SMB_API_TOKEN") or "")
+            stdio_token if stdio_token is not None else (os.getenv("SMB_API_TOKEN") or "")
         ).strip()
         if not raw:
             raise PermissionError(
@@ -329,8 +335,7 @@ def create_shangmao_mcp_server(
     @server.tool(
         name="list_and_query_custom_boards",
         description=(
-            "列出当前岗位可见的全部自定义/热更新看板；"
-            "传入 slug 时直接查询该看板的实时确定性数据。"
+            "列出当前岗位可见的全部自定义/热更新看板；传入 slug 时直接查询该看板的实时确定性数据。"
         ),
     )
     @_surface_zero_egress
@@ -414,6 +419,156 @@ def create_shangmao_mcp_server(
         return toolset.get_working_capital_and_aging(
             as_of_date=as_of_date,
             unit_dim=unit_dim,
+        )
+
+    @server.tool(
+        name="search_entities",
+        description="搜索品牌、SKU、品类、客户和片区线路，并对同名片区/客户显式消歧。",
+    )
+    @_surface_zero_egress
+    def search_entities(
+        query: str,
+        entity_types: list[str] | None = None,
+        limit: int = 12,
+    ) -> dict[str, Any]:
+        return toolset.search_entities(query=query, entity_types=entity_types, limit=limit)
+
+    @server.tool(
+        name="get_returns_analysis",
+        description="按商品与客户双维分析已确认退货、退货占比、折扣折让虚拟品和退货单据样本。",
+    )
+    @_surface_zero_egress
+    def get_returns_analysis(
+        period_start: str = "",
+        period_end: str = "",
+        preset: str = "",
+        as_of_date: str = "",
+        group_by: str = "product",
+        keyword: str = "",
+        dim_node: str = "",
+        top_n: int = 10,
+    ) -> dict[str, Any]:
+        return toolset.get_returns_analysis(
+            period_start=period_start,
+            period_end=period_end,
+            preset=preset,
+            as_of_date=as_of_date,
+            group_by=group_by,
+            keyword=keyword,
+            dim_node=dim_node,
+            top_n=top_n,
+        )
+
+    @server.tool(
+        name="get_profit_and_loss_ranking",
+        description="查询毛利亏损与价格倒挂明细（仅老板/财务/管理员；缺成本行单列且不补零）。",
+    )
+    @_surface_zero_egress
+    def get_profit_and_loss_ranking(
+        period_start: str = "",
+        period_end: str = "",
+        preset: str = "",
+        as_of_date: str = "",
+        sort_by: str = "lowest_margin_pct",
+        keyword: str = "",
+        dim_node: str = "",
+        top_n: int = 10,
+    ) -> dict[str, Any]:
+        return toolset.get_profit_and_loss_ranking(
+            period_start=period_start,
+            period_end=period_end,
+            preset=preset,
+            as_of_date=as_of_date,
+            sort_by=sort_by,
+            keyword=keyword,
+            dim_node=dim_node,
+            top_n=top_n,
+        )
+
+    @server.tool(
+        name="get_ar_and_fee_summary",
+        description="查询应收欠款排行、账龄/核销覆盖与费用投产（费用缺失不影响应收；仅财务岗）。",
+    )
+    @_surface_zero_egress
+    def get_ar_and_fee_summary(
+        period_start: str = "",
+        period_end: str = "",
+        preset: str = "",
+        as_of_date: str = "",
+        top_n: int = 10,
+    ) -> dict[str, Any]:
+        return toolset.get_ar_and_fee_summary(
+            period_start=period_start,
+            period_end=period_end,
+            preset=preset,
+            as_of_date=as_of_date,
+            top_n=top_n,
+        )
+
+    @server.tool(
+        name="get_sales_rep_performance",
+        description="查询团队与业务员净销、开单门店和排名；业务员经 RLS 仅见本人且无成本毛利。",
+    )
+    @_surface_zero_egress
+    def get_sales_rep_performance(
+        period_start: str = "",
+        period_end: str = "",
+        preset: str = "",
+        as_of_date: str = "",
+        rep_name: str = "",
+        top_n: int = 15,
+    ) -> dict[str, Any]:
+        return toolset.get_sales_rep_performance(
+            period_start=period_start,
+            period_end=period_end,
+            preset=preset,
+            as_of_date=as_of_date,
+            rep_name=rep_name,
+            top_n=top_n,
+        )
+
+    @server.tool(
+        name="compare_periods_or_entities",
+        description=(
+            "对比期间环比/自定义基期或区域、品牌关键词、品类、门店；未满整月附上月同天数 MTD。"
+        ),
+    )
+    @_surface_zero_egress
+    def compare_periods_or_entities(
+        mode: str,
+        left: str = "",
+        right: str = "",
+        period_start: str = "",
+        period_end: str = "",
+        as_of_date: str = "",
+        baseline_start: str = "",
+        baseline_end: str = "",
+    ) -> dict[str, Any]:
+        return toolset.compare_periods_or_entities(
+            mode=mode,
+            left=left,
+            right=right,
+            period_start=period_start,
+            period_end=period_end,
+            as_of_date=as_of_date,
+            baseline_start=baseline_start,
+            baseline_end=baseline_end,
+        )
+
+    @server.tool(
+        name="get_data_completeness_audit",
+        description="审计销售/退货/成本/库存效期及财务应收应付覆盖，所有缺口均给 pending 原因。",
+    )
+    @_surface_zero_egress
+    def get_data_completeness_audit(
+        period_start: str = "",
+        period_end: str = "",
+        as_of_date: str = "",
+    ) -> dict[str, Any]:
+        return toolset.get_data_completeness_audit(
+            period_start=period_start,
+            period_end=period_end,
+            as_of_date=as_of_date,
         )
 
     return server

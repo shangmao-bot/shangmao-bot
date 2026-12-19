@@ -348,16 +348,14 @@ _AFFIRM_UNLOCK_LEAD_PAT = (
     r"(?:现在|这次|本轮|这轮|这回|今天|当前|接下来)?(?:也|都)?"
 )
 _AFFIRM_UNLOCK_REMOTE_RE = re.compile(
-    _AFFIRM_UNLOCK_LEAD_PAT
-    + r"(?:(?:允许|可以|开启|启用|开放|恢复|同意|批准|准许|放开)"
+    _AFFIRM_UNLOCK_LEAD_PAT + r"(?:(?:允许|可以|开启|启用|开放|恢复|同意|批准|准许|放开)"
     r"(?:你|系统|参谋)?(?:使用|调用|走|用|上)?"
     r"(?:上云|走云端|用云端|调云端|云端(?:大模型|模型|分析|参谋|服务|模式|通道)?|"
     r"联网|外传|外发|远端|远程|外部模型|专家(?:团|智囊|分析|诊断|模式)?)(?:限制|锁定|约束)?"
     r"|解除(?:本机|本地|离线|断网|脱机|内(?:部)?网|零外传)(?:限制|锁定|约束|模式)?)(?:了|啦|哈)?$"
 )
 _AFFIRM_UNLOCK_PAID_RE = re.compile(
-    _AFFIRM_UNLOCK_LEAD_PAT
-    + r"(?:(?:允许|可以|开启|启用|开放|恢复|同意|批准|准许|放开)"
+    _AFFIRM_UNLOCK_LEAD_PAT + r"(?:(?:允许|可以|开启|启用|开放|恢复|同意|批准|准许|放开)"
     r"(?:你|系统|参谋)?(?:使用|动用|消耗)?"
     r"(?:扣积分|扣分|花积分|用积分|消费积分|动用积分|专家积分|积分|"
     r"扣费|花钱|付费|收费|有偿(?:服务|模式|分析)?)(?:限制|锁定|约束)?"
@@ -612,6 +610,7 @@ _SOFTWARE_SUPPORT_RE = re.compile(
 # 综合经营全盘体检判定：问公司整体问题/为什么不赚钱/全面诊断（且非单一窄标的查数）
 _HOLISTIC_HEALTH_DIAG_RE = re.compile(
     r"(?:为什么不赚钱|为啥不赚钱|怎么不赚钱|不赚钱|问题出在哪|出了什么问题|"
+    r"最(?:大|核心|突出|严重|紧迫)的?.{0,4}问题|"
     r"主要.{0,4}问题|哪里在漏钱|利润去哪了|全面诊断|全盘诊断|系统诊断|深度诊断|"
     r"经营诊断|经营体检|全面体检|诊断.{0,12}(?:经营|公司|生意|问题|一下)|"
     r"公司经营.{0,12}(?:问题|诊断|把脉|怎么))"
@@ -627,7 +626,8 @@ _EXPERT_COMPLEX_RE = re.compile(
     r"(?:分析|剖析|深挖|查明|找找|讲讲|说说).{0,12}原因|"
     r"深度诊断|全面诊断|系统诊断|全盘诊断|机制诊断|隐性逻辑|深度分析|系统分析|全面分析|深度复盘|经营复盘|"
     r"专家诊断|请专家|专家怎么看|行业专家|诊断.{0,12}(?:风险|隐患|问题|根因|原因|是否|存在|一下)|"
-    r"到底.{0,10}(?:出|卡|错|怎么|哪|是)|哪个环节卡|出了什么问题|问题出在哪|瓶颈|漏洞在哪|致命隐患|隐患在哪|"
+    r"到底.{0,10}(?:出|卡|错|怎么|哪|是)|哪个环节卡|出了什么问题|问题出在哪|"
+    r"最(?:大|核心|突出|严重|紧迫)的?.{0,4}问题|瓶颈|漏洞在哪|致命隐患|隐患在哪|"
     r"是不是.{0,14}(?:虚假|压货|截留|倒挂|造成|导致|因为|被)|"
     # 2) 战略破局 / 止损 / 挽回 / 重构 / 转型 / 方案设计 / 重大权衡取舍
     r"破局|怎么破|如何破|应对|怎么转型|如何转型|怎么改革|如何改革|"
@@ -691,6 +691,53 @@ _PURE_FACT_ONLY_RE = re.compile(
     r"日报|周报|月报|晨报|总览|概况|全貌|趋势图|走势|数据)",
     re.IGNORECASE,
 )
+
+# 自动模式（0 积分）下允许下沉至客户自配 BYOK 模型做针对性问答的开放对话谓词（纯查数/名单不走 BYOK）
+_BYOK_CONVERSATIONAL_CUE_RE = re.compile(
+    r"(?:怎么样|如何|怎么看|怎么分析|怎么理解|怎么评价|分析|总结|点评|评估|解读|看法|思路|建议|方向|"
+    r"重点|优先|抓哪|注意什么|说明什么|意味着|问题|短板|隐患|亮点|状态|表现|情况|"
+    r"帮我看|给我看|讲讲|说说|聊聊|展开|详细|把把脉)"
+)
+_BYOK_PURE_LOOKUP_HEAD_RE = re.compile(
+    r"(?:是多少|多少钱|多少元|多少单|多少家|有几家|有几个|哪几家|名单|明细表|明细清单|列表|排行|排名)"
+)
+_BYOK_EXPLICIT_OPINION_RE = re.compile(
+    r"(?:分析|点评|解读|评估|怎么看|说明什么|意味着|建议|总结|思路|重点)"
+)
+_BYOK_SHORT_FOLLOWUP_FACT_ONLY_RE = re.compile(r"(?:哪几家|哪家|哪个|是谁|名单|数字|明细)")
+
+
+def should_auto_fallback_to_byok(message: str, route_res: SmartRouteResult) -> bool:
+    """判定自动模式下 L0 零积分对话是否应调用客户已配置的 BYOK 大模型做针对性作答。"""
+    if route_res.decision != "local_free":
+        return False
+    if route_res.reason not in {
+        "pure_fact_or_unrecognized_local_free",
+        "short_followup_local_free",
+    }:
+        return False
+    if (
+        route_res.forbid_remote
+        or route_res.forbid_paid
+        or route_res.forbid_polish
+        or route_res.force_local_fact
+    ):
+        return False
+    if ai_advisor._PENDING_DATA_AUDIT_RE.search(str(message or "")):
+        return False
+    probe = f"{route_res.cleaned_message} {route_res.normalized_message}".strip()
+    if not probe:
+        return False
+    if route_res.reason == "short_followup_local_free":
+        return not (
+            _BYOK_SHORT_FOLLOWUP_FACT_ONLY_RE.search(probe)
+            and not _BYOK_EXPLICIT_OPINION_RE.search(probe)
+        )
+    if not _BYOK_CONVERSATIONAL_CUE_RE.search(probe):
+        return False
+    return not (
+        _BYOK_PURE_LOOKUP_HEAD_RE.search(probe) and not _BYOK_EXPLICIT_OPINION_RE.search(probe)
+    )
 
 
 @dataclass(frozen=True)
@@ -1316,7 +1363,22 @@ def route_advisor_message(
             prev_turn_age_seconds=prev_turn_age_seconds,
         )
 
-    # ---------- Step 4：软件售后（OR 规则）与答案形态优先（必然 L0 0 分） ----------
+    # ---------- Step 4：软件售后（OR 规则）、待核台账体检与答案形态优先（必然 L0 0 分） ----------
+    if ai_advisor._PENDING_DATA_AUDIT_RE.search(
+        message
+    ) or ai_advisor._PENDING_DATA_AUDIT_RE.search(cleaned):
+        return SmartRouteResult(
+            decision="local_free",
+            reason="pending_data_audit",
+            cleaned_message=cleaned,
+            normalized_message=normalized,
+            effective_intent="safety_floor",
+            inherited_context=inherited_context,
+            force_local_fact=True,
+            show_paid_cta=False,
+            forbid_polish=True,
+        )
+
     if (
         intent in {"help", "safety_floor"}
         or effective_intent in {"help", "safety_floor"}

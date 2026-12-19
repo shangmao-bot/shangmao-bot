@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Any
 
 from sqlalchemy import Engine, create_engine
 
@@ -10,7 +11,11 @@ from shangmao.config import Settings
 
 
 def make_engine(url: str) -> Engine:
-    return create_engine(url, pool_pre_ping=True)
+    connect_args: dict[str, Any] = {}
+    if "psycopg" in url:
+        # 禁用 psycopg3 自动服务端 prepared statement，避免连接池第 11 次执行切换到慢 generic plan
+        connect_args["prepare_threshold"] = None
+    return create_engine(url, pool_pre_ping=True, connect_args=connect_args)
 
 
 @lru_cache(maxsize=1)

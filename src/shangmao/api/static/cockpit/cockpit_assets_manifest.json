@@ -1,5 +1,5 @@
 {
-  "build_hash": "0b24ccfe50a99e0c",
+  "build_hash": "4e57c39d30430cbe",
   "files": {
     "../radar/radar.css": "34c0ff9a1a6b7a04",
     "../radar/radar.js": "7ec3f2c9a3c1f7c3",
@@ -9,20 +9,23 @@
     "../v2/v2_judgment_kb.js": "4ec1a134f19b9c19",
     "../v2/v2_ontology_cards.js": "49d816d388207097",
     "admin_users.js": "c044e1e4a8cad35a",
-    "ai_advisor.css": "fe49f7f15bdd5aca",
-    "ai_advisor.js": "9fceb27f4510e16f",
+    "ai_advisor.css": "a0aa616a42423f3c",
+    "ai_advisor.js": "f0c47816bb57bab6",
     "ai_workbench.js": "8c213ddbc4ff095c",
     "api.js": "2886d91478b0332e",
-    "app.js": "9f03e4fdcc972505",
+    "app.js": "9aec9f3dd47f525e",
     "charts.js": "7cf805341d96eb58",
     "cockpit.css": "1a6e053c86f116f0",
+    "distill_insights.css": "ee8a6779490e2f9d",
+    "distill_insights.js": "b35aabae775dda1f",
     "echarts.min.js": "b66b25aeb4df84e3",
-    "mobile/mobile.css": "e545d462d63847fa",
-    "mobile/mobile_app.js": "67137540ce2203af",
+    "mobile/mobile.css": "aa1917cde4e334c1",
+    "mobile/mobile_app.js": "9a2baf64e008b24f",
     "mobile/mobile_charts.js": "0ea1ad4b6ef21ae6",
     "mobile/mobile_modules.js": "2dd0de558e91e29d",
-    "mobile/mobile_ui.js": "33b5c1151c641bb8",
-    "mobile/mobile_views.js": "41b7ec1c69c9fd84",
+    "mobile/mobile_ui.js": "509a3ebf93bb7565",
+    "mobile/mobile_views.js": "5d050e096785bcf5",
+    "mobile/mobile_visit_cards.js": "f409a57d248d0c91",
     "mobile_qr.js": "aa415bd47760be1a",
     "module_builder.js": "035337caa9b56a2f",
     "module_renderer.js": "6bf56db7390076c7",
@@ -35,5 +38,5 @@
     "working_capital.js": "c54dc26262c2a5b1"
   },
   "schema_version": "1",
-  "version": "1.7.12"
+  "version": "1.7.13"
 }

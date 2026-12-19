@@ -679,7 +679,9 @@ def _filtered_sales_base_sql(
         "COALESCE(NULLIF(l.cost_amount_cents, 0), l.base_qty * NULLIF(l.unit_cost_cents, 0))"
     )
     cost_expr_o = (
-        f"(CASE WHEN {eff_o_cost} > 0"
+        "(CASE WHEN l.base_qty = 0 AND NOT l.is_free_gift THEN 0"
+        " WHEN l.is_free_gift AND l.cost_amount_cents = 0 THEN 0"
+        f" WHEN {eff_o_cost} > 0"
         f" THEN (CASE WHEN o.is_reversal THEN -1 ELSE 1 END) * ({eff_o_total_cost})"
         " ELSE NULL END)"
         if include_cost
@@ -692,9 +694,11 @@ def _filtered_sales_base_sql(
         " ELSE NULLIF(sol.unit_cost_cents, 0) END)"
     )
     cost_expr_r = (
-        "(CASE WHEN l.base_qty = 0 AND l.trade_qty = 0 THEN 0"
+        "(CASE WHEN l.base_qty = 0 AND (l.trade_qty = 0 OR l.received_base_qty = 0) THEN 0"
         f" WHEN {eff_r_cost} > 0"
         f" THEN (CASE WHEN r.is_reversal THEN 1 ELSE -1 END) * l.base_qty * {eff_r_cost}"
+        " WHEN erc.cost_cents IS NOT NULL"
+        " THEN (CASE WHEN r.is_reversal THEN 1 ELSE -1 END) * erc.cost_cents"
         " ELSE NULL END)"
         if include_cost
         else "CAST(NULL AS numeric)"
@@ -704,6 +708,8 @@ def _filtered_sales_base_sql(
     sol_join = (
         f"\n        LEFT JOIN {COSTED_SALES_LINES_SQL} sol"
         "\n          ON sol.line_id = l.source_line_id AND sol.tenant_id = r.tenant_id"
+        "\n        LEFT JOIN erp_ret_costs erc"
+        "\n          ON erc.doc_no = r.doc_no AND erc.line_no = COALESCE(l.source_line_no, '')"
         if include_cost
         else ""
     )
@@ -808,7 +814,17 @@ def _filtered_sales_base_sql(
           {_sales_cust_scope_sql(viewer, "r.customer_id")}"""
 
     over_cte = (
-        f"over_ret_lines AS MATERIALIZED {over_returned_source_lines_sql(pe_param=':pe')},\n    "
+        f"over_ret_lines AS MATERIALIZED {over_returned_source_lines_sql(pe_param=':pe')},\n"
+        "    erp_ret_costs AS MATERIALIZED (\n"
+        "        SELECT DISTINCT ON (d.payload->>'doc_no', kv.key)\n"
+        "               d.payload->>'doc_no' AS doc_no,\n"
+        "               kv.key AS line_no,\n"
+        "               (kv.value)::numeric AS cost_cents\n"
+        "        FROM raw_documents d\n"
+        "        CROSS JOIN LATERAL jsonb_each_text(COALESCE(d.payload->'lines', '{}'::jsonb)) kv\n"
+        "        WHERE d.tenant_id = :t AND d.doc_type = 'erp_return_cost'\n"
+        "        ORDER BY d.payload->>'doc_no', kv.key, d.id DESC\n"
+        "    ),\n    "
         if include_cost
         else ""
     )

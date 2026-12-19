@@ -329,7 +329,7 @@ def _detect_core_customer_drops(
     sales_lines = COSTED_SALES_LINES_SQL if can_cost else "std_sales_order_lines"
     orig_sku_cost_cte = (
         """,
-            orig_sku_cost AS (
+            orig_sku_cost AS MATERIALIZED (
                 SELECT p.order_id,
                        l.product_id,
                        SUM(
@@ -396,7 +396,20 @@ def _detect_core_customer_drops(
     rows = session.execute(
         text(
             f"""
-            WITH prim AS (
+            WITH header_rev_ids AS MATERIALIZED (
+                SELECT DISTINCT rev0.original_doc_id
+                FROM std_sales_orders rev0
+                WHERE rev0.tenant_id = :t
+                  AND rev0.order_status = 'confirmed'
+                  AND COALESCE(rev0.is_reversal, FALSE) = TRUE
+                  AND rev0.original_doc_id IS NOT NULL
+                  AND rev0.business_date <= :as_of
+                  AND NOT EXISTS (
+                      SELECT 1 FROM std_sales_order_lines rl0
+                      WHERE rl0.order_id = rev0.order_id
+                  )
+            ),
+            prim AS MATERIALIZED (
                 SELECT o.order_id,
                        o.doc_no,
                        o.business_date AS bdate,
@@ -407,25 +420,16 @@ def _detect_core_customer_drops(
                 JOIN v_canonical_customers v
                   ON v.tenant_id = o.tenant_id
                  AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
+                LEFT JOIN header_rev_ids hri
+                  ON hri.original_doc_id = o.order_id
                 WHERE o.tenant_id = :t
                   AND o.order_status = 'confirmed'
                   AND COALESCE(o.is_reversal, FALSE) = FALSE
                   AND o.business_date BETWEEN :hs AND :as_of
                   AND v.customer_role = 'terminal'
-                  AND NOT EXISTS (
-                      SELECT 1 FROM std_sales_orders rev0
-                      WHERE rev0.tenant_id = o.tenant_id
-                        AND rev0.order_status = 'confirmed'
-                        AND COALESCE(rev0.is_reversal, FALSE) = TRUE
-                        AND rev0.original_doc_id = o.order_id
-                        AND rev0.business_date <= :as_of
-                        AND NOT EXISTS (
-                            SELECT 1 FROM std_sales_order_lines rl0
-                            WHERE rl0.order_id = rev0.order_id
-                        )
-                  )
+                  AND hri.original_doc_id IS NULL
             ),
-            rev AS (
+            rev AS MATERIALIZED (
                 SELECT o.order_id, o.original_doc_id
                 FROM std_sales_orders o
                 WHERE o.tenant_id = :t
@@ -434,7 +438,7 @@ def _detect_core_customer_drops(
                   AND o.original_doc_id IS NOT NULL
                   AND o.business_date <= :as_of
             ),
-            prim_agg AS (
+            prim_agg AS MATERIALIZED (
                 SELECT p.order_id,
                        p.doc_no,
                        p.bdate,
@@ -450,7 +454,7 @@ def _detect_core_customer_drops(
                 GROUP BY p.order_id, p.doc_no, p.bdate, p.route_name,
                          p.canonical_key, p.customer_name
             ){orig_sku_cost_cte},
-            rev_agg AS (
+            rev_agg AS MATERIALIZED (
                 SELECT r.original_doc_id AS order_id,
                        COALESCE(SUM(l.trade_qty * l.trade_unit_price_cents), 0) AS sales_dec,
                        COALESCE(SUM(l.base_qty), 0) AS qty_dec
@@ -474,7 +478,7 @@ def _detect_core_customer_drops(
                 FROM prim_agg pa
                 LEFT JOIN rev_agg ra ON ra.order_id = pa.order_id
             ),
-            order_agg AS (
+            order_agg AS MATERIALIZED (
                 SELECT * FROM order_net
                 WHERE order_sales_dec > 0 OR net_qty > 0
             ),
@@ -488,14 +492,14 @@ def _detect_core_customer_drops(
                     SELECT DISTINCT canonical_key, bdate FROM order_agg
                 ) d
             ),
-            gap_stats AS (
+            gap_stats AS MATERIALIZED (
                 SELECT canonical_key,
                        PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY gap_days) AS med_gap
                 FROM cust_day_gaps
                 WHERE gap_days IS NOT NULL AND gap_days > 0
                 GROUP BY canonical_key
             ),
-            cust_summary AS (
+            cust_summary AS MATERIALIZED (
                 SELECT oa.canonical_key,
                        MAX(oa.customer_name) AS customer_name,
                        MIN(oa.bdate) AS first_date,
@@ -1323,13 +1327,45 @@ def _detect_rep_anomalies(
     store_rows = session.execute(
         text(
             """
-            WITH active_assign AS (
+            WITH active_assign AS MATERIALIZED (
                 SELECT DISTINCT a.rep_user_id, a.customer_id
                 FROM std_assignments a
                 WHERE a.tenant_id = :t
                   AND a.assignment_source IN ('erp_master', 'admin_grant')
                   AND a.valid_from <= CAST(:as_of AS date)
                   AND (a.valid_to IS NULL OR a.valid_to >= CAST(:as_of AS date))
+            ),
+            cur_header_revs AS MATERIALIZED (
+                SELECT rev0.order_id, rev0.original_doc_id
+                FROM std_sales_orders rev0
+                WHERE rev0.tenant_id = :t
+                  AND rev0.order_status = 'confirmed'
+                  AND COALESCE(rev0.is_reversal, FALSE) = TRUE
+                  AND rev0.original_doc_id IS NOT NULL
+                  AND rev0.business_date >= :ps AND rev0.business_date < :pe
+                  AND NOT EXISTS (
+                      SELECT 1 FROM std_sales_order_lines rl0
+                      WHERE rl0.order_id = rev0.order_id
+                  )
+            ),
+            cur_header_rev_targets AS MATERIALIZED (
+                SELECT DISTINCT original_doc_id FROM cur_header_revs
+            ),
+            prev_header_revs AS MATERIALIZED (
+                SELECT rev0.order_id, rev0.original_doc_id
+                FROM std_sales_orders rev0
+                WHERE rev0.tenant_id = :t
+                  AND rev0.order_status = 'confirmed'
+                  AND COALESCE(rev0.is_reversal, FALSE) = TRUE
+                  AND rev0.original_doc_id IS NOT NULL
+                  AND rev0.business_date >= :prior_s AND rev0.business_date < :ps
+                  AND NOT EXISTS (
+                      SELECT 1 FROM std_sales_order_lines rl0
+                      WHERE rl0.order_id = rev0.order_id
+                  )
+            ),
+            prev_header_rev_targets AS MATERIALIZED (
+                SELECT DISTINCT original_doc_id FROM prev_header_revs
             ),
             cur_events AS (
                 -- 本期正常销售行与带明细红冲行（排除被本期单头红冲抵消的本期原单）
@@ -1338,43 +1374,26 @@ def _detect_rep_anomalies(
                            * l.trade_qty * l.trade_unit_price_cents AS amt_dec
                 FROM std_sales_orders o
                 JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                LEFT JOIN cur_header_rev_targets chr
+                  ON COALESCE(o.is_reversal, FALSE) = FALSE
+                 AND chr.original_doc_id = o.order_id
                 WHERE o.tenant_id = :t
                   AND o.order_status = 'confirmed'
                   AND o.business_date >= :ps AND o.business_date < :pe
                   AND NOT l.is_free_gift
-                  AND NOT (COALESCE(o.is_reversal, FALSE) = FALSE AND EXISTS (
-                      SELECT 1 FROM std_sales_orders rev0
-                      WHERE rev0.tenant_id = o.tenant_id
-                        AND rev0.order_status = 'confirmed'
-                        AND COALESCE(rev0.is_reversal, FALSE) = TRUE
-                        AND rev0.original_doc_id = o.order_id
-                        AND rev0.business_date >= :ps AND rev0.business_date < :pe
-                        AND NOT EXISTS (
-                            SELECT 1 FROM std_sales_order_lines rl0
-                            WHERE rl0.order_id = rev0.order_id
-                        )
-                  ))
+                  AND chr.original_doc_id IS NULL
                 UNION ALL
                 -- 跨期无明细单头红冲：红冲发生在本期、原单早于本期，按原单有效额在本期扣减
                 SELECT COALESCE(orig.delivery_store_id, orig.billing_customer_id) AS store_id,
                        -(l.trade_qty * l.trade_unit_price_cents) AS amt_dec
-                FROM std_sales_orders rev
+                FROM cur_header_revs rev
                 JOIN std_sales_orders orig
-                  ON orig.tenant_id = rev.tenant_id AND orig.order_id = rev.original_doc_id
+                  ON orig.tenant_id = :t AND orig.order_id = rev.original_doc_id
                 JOIN std_sales_order_lines l ON l.order_id = orig.order_id
-                WHERE rev.tenant_id = :t
-                  AND rev.order_status = 'confirmed'
-                  AND COALESCE(rev.is_reversal, FALSE) = TRUE
-                  AND rev.original_doc_id IS NOT NULL
-                  AND rev.business_date >= :ps AND rev.business_date < :pe
-                  AND orig.order_status = 'confirmed'
+                WHERE orig.order_status = 'confirmed'
                   AND COALESCE(orig.is_reversal, FALSE) = FALSE
                   AND orig.business_date < :ps
                   AND NOT l.is_free_gift
-                  AND NOT EXISTS (
-                      SELECT 1 FROM std_sales_order_lines rl0
-                      WHERE rl0.order_id = rev.order_id
-                  )
             ),
             prev_events AS (
                 SELECT COALESCE(o.delivery_store_id, o.billing_customer_id) AS store_id,
@@ -1382,49 +1401,32 @@ def _detect_rep_anomalies(
                            * l.trade_qty * l.trade_unit_price_cents AS amt_dec
                 FROM std_sales_orders o
                 JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                LEFT JOIN prev_header_rev_targets phr
+                  ON COALESCE(o.is_reversal, FALSE) = FALSE
+                 AND phr.original_doc_id = o.order_id
                 WHERE o.tenant_id = :t
                   AND o.order_status = 'confirmed'
                   AND o.business_date >= :prior_s AND o.business_date < :ps
                   AND NOT l.is_free_gift
-                  AND NOT (COALESCE(o.is_reversal, FALSE) = FALSE AND EXISTS (
-                      SELECT 1 FROM std_sales_orders rev0
-                      WHERE rev0.tenant_id = o.tenant_id
-                        AND rev0.order_status = 'confirmed'
-                        AND COALESCE(rev0.is_reversal, FALSE) = TRUE
-                        AND rev0.original_doc_id = o.order_id
-                        AND rev0.business_date >= :prior_s AND rev0.business_date < :ps
-                        AND NOT EXISTS (
-                            SELECT 1 FROM std_sales_order_lines rl0
-                            WHERE rl0.order_id = rev0.order_id
-                        )
-                  ))
+                  AND phr.original_doc_id IS NULL
                 UNION ALL
                 SELECT COALESCE(orig.delivery_store_id, orig.billing_customer_id) AS store_id,
                        -(l.trade_qty * l.trade_unit_price_cents) AS amt_dec
-                FROM std_sales_orders rev
+                FROM prev_header_revs rev
                 JOIN std_sales_orders orig
-                  ON orig.tenant_id = rev.tenant_id AND orig.order_id = rev.original_doc_id
+                  ON orig.tenant_id = :t AND orig.order_id = rev.original_doc_id
                 JOIN std_sales_order_lines l ON l.order_id = orig.order_id
-                WHERE rev.tenant_id = :t
-                  AND rev.order_status = 'confirmed'
-                  AND COALESCE(rev.is_reversal, FALSE) = TRUE
-                  AND rev.original_doc_id IS NOT NULL
-                  AND rev.business_date >= :prior_s AND rev.business_date < :ps
-                  AND orig.order_status = 'confirmed'
+                WHERE orig.order_status = 'confirmed'
                   AND COALESCE(orig.is_reversal, FALSE) = FALSE
                   AND orig.business_date < :prior_s
                   AND NOT l.is_free_gift
-                  AND NOT EXISTS (
-                      SELECT 1 FROM std_sales_order_lines rl0
-                      WHERE rl0.order_id = rev.order_id
-                  )
             ),
-            cur_store AS (
+            cur_store AS MATERIALIZED (
                 SELECT store_id, SUM(amt_dec) AS net_sales
                 FROM cur_events
                 GROUP BY store_id
             ),
-            prev_store AS (
+            prev_store AS MATERIALIZED (
                 SELECT store_id, SUM(amt_dec) AS net_sales
                 FROM prev_events
                 GROUP BY store_id

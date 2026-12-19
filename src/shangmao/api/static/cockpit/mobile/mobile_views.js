@@ -691,58 +691,108 @@
     MC().flowBar(flowHost, flowInfo);
   }
 
-  // ── 视角 2：门店与区域 ──
-  function renderOperations(container, env) {
+  // ── 视角 2：门店与区域（存量绩效产出账，纯 DOM 零 innerHTML）──
+  function renderOperations(container, env, ctx) {
     if (env.availability.status === "locked") {
       container.replaceChildren(UI().makeMissBox("门店与区域", env.availability));
       return;
     }
     const d = env.data || {};
     const k = d.kpi || {};
+    const hasFin = k.terminal_gp1_cents !== undefined;
     const frag = document.createDocumentFragment();
 
-    const warnTotal = Number(k.silent_terminals || 0) + Number(k.churn_risk_terminals || 0);
     if (k.return_coverage_status && k.return_coverage_status !== "complete") {
       frag.appendChild(
         UI().makeVerdict(
           "口径披露",
-          k.return_coverage_note || "部分日期缺售后资料，缺售后日的日净销售与四象限净销标待核",
+          k.return_coverage_note || "部分日期缺售后资料，缺售后日的日净销售、销退率与门店产出标待核",
           "org",
         ),
       );
     } else {
-      const summaryLine = `建档 ${k.total_terminals || 0} 家客户中，本期有单 ${k.ordered_terminal_count || 0} 家（开单率 ${UI().fmtPct(k.terminal_order_rate_pct)}）；当前沉默/流失预警 ${warnTotal} 家、复购超期 ${k.overdue_reorder_count || 0} 组。`;
-      frag.appendChild(UI().makeVerdict("门店活跃摘要", summaryLine, warnTotal > 0 ? "org" : "grn"));
+      const summaryLine = `建档 ${k.total_terminals || 0} 家终端中本期有单 ${k.ordered_terminal_count || 0} 家（开单率 ${UI().fmtPct(k.terminal_order_rate_pct)}），终端期间净销 ${UI().fmtWan(k.terminal_net_sales_cents)}，店均产出 ${UI().fmtYuan(k.avg_store_output_cents)}。`;
+      frag.appendChild(UI().makeVerdict("绩效产出摘要", summaryLine, "grn"));
     }
 
+    const kpiItems = hasFin
+      ? [
+          {
+            label: "终端期间净销售",
+            value: UI().fmtWan(k.terminal_net_sales_cents),
+            sub: `销退率 ${UI().fmtPct(k.terminal_return_rate_pct)}`,
+            stripe: "b",
+          },
+          {
+            label: "终端已核毛利一",
+            value: UI().fmtWan(k.terminal_gp1_cents),
+            sub: `毛利率 ${UI().fmtPct(k.terminal_gm1_pct)}${Number(k.terminal_missing_cost_rows || 0) > 0 ? ` · ${k.terminal_missing_cost_rows}行待核` : ""}`,
+            valCls: k.terminal_gp1_cents != null && k.terminal_gp1_cents < 0 ? "neg" : "",
+            stripe: k.terminal_gp1_cents != null && k.terminal_gp1_cents < 0 ? "r" : "g",
+          },
+          {
+            label: "店均产出",
+            value: UI().fmtYuan(k.avg_store_output_cents),
+            sub: `客单价 ${UI().fmtYuan(k.avg_order_value_cents)}`,
+            stripe: "b",
+          },
+          {
+            label: "客户开单率",
+            value: UI().fmtPct(k.terminal_order_rate_pct),
+            sub: `有单 ${k.ordered_terminal_count || 0} / 建档 ${k.total_terminals || 0} 家`,
+            stripe: "g",
+          },
+        ]
+      : [
+          {
+            label: "终端期间净销售",
+            value: UI().fmtWan(k.terminal_net_sales_cents),
+            sub: `销退率 ${UI().fmtPct(k.terminal_return_rate_pct)}`,
+            stripe: "b",
+          },
+          {
+            label: "店均产出",
+            value: UI().fmtYuan(k.avg_store_output_cents),
+            sub: `有单 ${k.ordered_terminal_count || 0} 家终端`,
+            stripe: "b",
+          },
+          {
+            label: "单均订单金额",
+            value: UI().fmtYuan(k.avg_order_value_cents),
+            sub: `共 ${k.terminal_order_count || 0} 笔订单`,
+            stripe: "b",
+          },
+          {
+            label: "客户开单率",
+            value: UI().fmtPct(k.terminal_order_rate_pct),
+            sub: `有单 ${k.ordered_terminal_count || 0} / 建档 ${k.total_terminals || 0} 家`,
+            stripe: "g",
+          },
+        ];
+    frag.appendChild(UI().makeKpiGrid(kpiItems));
+
+    // 进店卖进与停购排噪引导卡（纯 DOM 按钮跳转顺路三卡）
+    const guideBody = UI().el("div", "");
+    guideBody.appendChild(
+      UI().el(
+        "p",
+        "m-card-sub",
+        "本页聚焦已发生的区域与单店绩效产出；老店停购排噪与同商圈补货扩品已统一收口至「顺路三卡」。",
+      ),
+    );
+    const vcBtn = UI().el("button", "m-btn-primary", "打开「顺路三卡」看今日进店话术 ›");
+    vcBtn.type = "button";
+    vcBtn.style.marginTop = "8px";
+    vcBtn.style.width = "100%";
+    vcBtn.addEventListener("click", () => {
+      if (ctx && typeof ctx.goTab === "function") ctx.goTab("visit-cards");
+    });
+    guideBody.appendChild(vcBtn);
     frag.appendChild(
-      UI().makeKpiGrid([
-        {
-          label: "客户开单率",
-          value: UI().fmtPct(k.terminal_order_rate_pct),
-          sub: `有单 ${k.ordered_terminal_count || 0} / 建档 ${k.total_terminals || 0} 家`,
-          stripe: "b",
-        },
-        {
-          label: "新开 / 活跃客户",
-          value: `${k.new_terminals || 0} / ${k.active_terminals || 0}`,
-          sub: "按当前客户台账统计",
-          stripe: "g",
-        },
-        {
-          label: "沉默 / 流失预警",
-          value: `${k.silent_terminals || 0} / ${k.churn_risk_terminals || 0}`,
-          sub: "建议业务员优先回访",
-          valCls: warnTotal > 0 ? "warn" : "",
-          stripe: warnTotal > 0 ? "r" : "g",
-        },
-        {
-          label: "复购超期 / 单品依赖",
-          value: `${k.overdue_reorder_count || 0} 组`,
-          sub: `单品依赖店占比 ${UI().fmtPct(k.single_sku_store_ratio_pct)}`,
-          stripe: (k.overdue_reorder_count || 0) > 0 ? "o" : "b",
-        },
-      ]),
+      UI().makeCard("进店卖进与停购排噪", {
+        sub: "先排节假日与大雨假异常，再看可卖进机会",
+        bodyNode: guideBody,
+      }).card,
     );
 
     const dailyHost = UI().el("div", "m-chart-box");
@@ -768,56 +818,111 @@
       }).card,
     );
 
-    // 沉默与流失预警门店卡片流
-    frag.appendChild(UI().makeSecTitle("重点回访清单", "点击单号查原单"));
-    frag.appendChild(
-      UI().makeCard("沉默与流失预警门店", {
-        sub: `共 ${(d.warning_stores || []).length} 家`,
-        bodyNode: UI().makeExpandableList(
-          d.warning_stores || [],
-          (w) =>
-            UI().makeBizCard({
-              title: w.customer_name || "-",
-              sub: `区域/线路：${w.dim_node_name || "-"}`,
-              badge: {
-                text: w.status === "churn_risk" ? "流失预警" : "沉默预警",
-                cls: w.status === "churn_risk" ? "p-r" : "p-o",
-              },
-              metrics: [
-                { k: "末单日期", v: w.last_order_date || "-" },
-                { k: "距今天数", v: w.days_since_last != null ? `${w.days_since_last} 天` : "-" },
-              ],
-              footLeft: UI().makeDocLinkButton(w.last_doc_no, w.detail_url, "sales_order"),
-              footRight: "点击查末次原单 ›",
-            }),
-          { defaultRows: 8, emptyText: "当前暂无沉默或流失预警门店" },
-        ),
-      }).card,
-    );
+    // 区域 / 线路产出排行
+    const rp = d.region_performance || {};
+    const regRows = Array.isArray(rp.rows) ? rp.rows : [];
+    if (regRows.length > 0) {
+      frag.appendChild(UI().makeSecTitle("区域产出", rp.mode === "dimension" ? "按区域档案" : "按销售单线路"));
+      frag.appendChild(
+        UI().makeCard("区域 / 线路产出排行", {
+          sub: `共 ${regRows.length} 个区域`,
+          bodyNode: UI().makeExpandableList(
+            regRows,
+            (r) => {
+              const metrics = [
+                { k: "期间净销", v: UI().fmtWan(r.net_sales_cents) },
+                { k: "销售占比", v: r.share_pct != null ? UI().fmtPct(r.share_pct) : "待核" },
+                {
+                  k: "开单情况",
+                  v: r.total_terminals != null
+                    ? `${r.ordered_terminals}/${r.total_terminals} (${UI().fmtPct(r.order_rate_pct)})`
+                    : `${r.ordered_terminals} 家`,
+                },
+                { k: "店均产出", v: UI().fmtYuan(r.avg_store_output_cents) },
+              ];
+              if (hasFin) {
+                metrics.push({
+                  k: "已核毛利一",
+                  v: r.gross_profit_one_cents != null
+                    ? UI().fmtWan(r.gross_profit_one_cents)
+                    : "待核",
+                });
+                metrics.push({
+                  k: "毛利率",
+                  v: r.gross_margin_one_pct != null
+                    ? UI().fmtPct(r.gross_margin_one_pct)
+                    : "待核",
+                });
+              }
+              return UI().makeBizCard({
+                title: r.region_name || "-",
+                sub: `${r.order_count || 0} 笔订单 · ${r.active_skus || 0} 个动销品`,
+                metrics,
+              });
+            },
+            { defaultRows: 6, emptyText: "暂无区域产出数据" },
+          ),
+        }).card,
+      );
+    }
 
-    // 复购超期提醒卡片流
+    // 门店绩效产出榜
+    const sp = d.store_performance || {};
+    const spItems = Array.isArray(sp.items) ? sp.items : [];
+    frag.appendChild(UI().makeSecTitle("门店产出排行", "点击单号查原单"));
     frag.appendChild(
-      UI().makeCard("门店复购提醒清单", {
-        sub: `按历史复购间隔判断 · 共 ${(d.reorder_alerts || []).length} 组`,
+      UI().makeCard("门店绩效产出榜", {
+        sub: sp.truncated
+          ? `展示前 ${spItems.length} 家（共 ${sp.total_count} 家）`
+          : `共 ${sp.total_count || spItems.length} 家有单终端`,
         bodyNode: UI().makeExpandableList(
-          d.reorder_alerts || [],
-          (r) => {
-            const pd = UI().productDisplay(r.sku, r.product_name);
+          spItems,
+          (s) => {
+            const metrics = [
+              { k: "期间净销", v: UI().fmtYuan(s.net_sales_cents) },
+              { k: "订单 / 客单价", v: `${s.order_count || 0}笔 · ${UI().fmtYuan(s.avg_order_value_cents)}` },
+              { k: "销退率", v: s.return_rate_pct != null ? UI().fmtPct(s.return_rate_pct) : "待核" },
+            ];
+            if (hasFin) {
+              metrics.push({
+                k: "已核毛利一",
+                v: s.gross_profit_one_cents != null
+                  ? UI().fmtYuan(s.gross_profit_one_cents)
+                  : "待核",
+              });
+              metrics.push({
+                k: "毛利率",
+                v: s.gross_margin_one_pct != null
+                  ? UI().fmtPct(s.gross_margin_one_pct)
+                  : "待核",
+              });
+            }
+            const subParts = [`区域：${s.region_name || "—"}`];
+            if (hasFin && s.has_overdue_ar === true) subParts.push("有逾期欠款");
+            const badgeCls =
+              hasFin && s.has_overdue_ar === true
+                ? "p-r"
+                : s.quadrant === "核心高频店"
+                  ? "p-g"
+                  : s.quadrant === "高潜培育店"
+                    ? "p-b"
+                    : s.quadrant === "低频大单店"
+                      ? "p-o"
+                      : "p-n";
+            const badgeText =
+              hasFin && s.has_overdue_ar === true
+                ? "有逾期欠款"
+                : s.quadrant || "待核";
             return UI().makeBizCard({
-              title: pd.title,
-              sub: [r.customer_name, pd.sub].filter(Boolean).join(" · "),
-              badge: {
-                text: r.status === "overdue" ? "超期未订" : "下单较少",
-                cls: r.status === "overdue" ? "p-r" : "p-n",
-              },
-              metrics: [
-                { k: "历史单数", v: `${r.order_count || 0} 单` },
-                { k: "常规周期", v: r.median_cycle_days != null ? `${r.median_cycle_days} 天` : "较少" },
-                { k: "距上次", v: `${r.days_since_last != null ? r.days_since_last : "-"} 天`, cls: r.status === "overdue" ? "neg" : "" },
-              ],
+              title: s.store_name || "-",
+              sub: subParts.join(" · "),
+              badge: { text: badgeText, cls: badgeCls },
+              metrics,
+              footLeft: UI().makeDocLinkButton(s.last_doc_no, s.detail_url, "sales_order"),
+              footRight: s.last_doc_no ? "点击查末次原单 ›" : "",
             });
           },
-          { defaultRows: 8, emptyText: "当前暂无复购超期记录" },
+          { defaultRows: 8, emptyText: "当前期间暂无有单终端门店" },
         ),
       }).card,
     );

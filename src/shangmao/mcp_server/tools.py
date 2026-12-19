@@ -1,8 +1,9 @@
 """商贸Bot 只读 MCP 工具集（V21-WO-10 + 四层增长元思考，WorkBuddy / Claude / Cursor 直连）。
 
 安全与确定性红线：
-1. 全部 10 个工具强制在令牌绑定员工的 `rls_session(..., read_only=True)` 只读事务内执行；
-2. 模型永不算账：100% 复用驾驶舱与 V2.0 确定性查询引擎，与 `/api/workbench/*` 数值完全一致；
+1. 全部 18 个工具强制在令牌绑定员工的 `rls_session(..., read_only=True)` 只读事务内执行；
+2. 模型永不算账：复用驾驶舱确定性查询与权威 SQL 口径；
+   网页同源工具保持输出一致，新增查询明确披露范围与待核项；
 3. 严禁任何工具接收 password / secret / token 参数；
 4. 硬岗位隔离 + `contains_sensitive_keys` 二次扫雷，业务员越权请求一律硬拦截；
 5. 全部返回附带口径披露与 `NULL ≠ 0` 三态声明，严禁把缺失指标补成 0。
@@ -14,8 +15,8 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import fields, is_dataclass
-from datetime import date, datetime
+from dataclasses import fields, is_dataclass, replace
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
@@ -23,6 +24,7 @@ from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import Engine, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from shangmao.actions.loop import MAX_DAILY_PUSH_CAP, get_role_home_today_todos
@@ -37,13 +39,18 @@ from shangmao.api.cockpit_auth import (
 )
 from shangmao.api.cockpit_queries import (
     CockpitFilters,
+    _compute_period_summary,
+    _filtered_sales_base_sql,
+    _unallocated_header_return_scope,
+    query_efficiency,
     query_operations,
     query_overview,
     query_products,
     query_weekly,
     resolve_filters,
+    safe_ratio_pct,
 )
-from shangmao.api.cockpit_queries_l23 import query_procurement
+from shangmao.api.cockpit_queries_l23 import query_expenses_roi, query_procurement
 from shangmao.auth.network_info import detect_lan_ipv4_addresses, load_remote_access_config
 from shangmao.config import config_directory
 from shangmao.db.engine import app_engine
@@ -57,12 +64,15 @@ from shangmao.finance.working_capital import query_working_capital_report
 from shangmao.inventory.expiry_clearance_estimator import evaluate_expiry_clearance
 from shangmao.modules.compiler import execute_module_spec
 from shangmao.modules.store import ModuleNotFoundError, get_module_by_slug, list_visible_modules
+from shangmao.money import round_cents_decimal
 from shangmao.ontology.concepts import stock_health_alerts
+from shangmao.reconcile.cost_evidence import COSTED_SALES_LINES_SQL, EFF_SALES_UNIT_COST_SQL
 from shangmao.reconcile.master_dirty_checks import (
     MASTER_DIRTY_CHECKS,
     sanitize_master_dirty_for_role,
     scan_master_dirty_db,
 )
+from shangmao.reconcile.metrics import return_coverage_for_period
 from shangmao.reconcile.safety_floor import (
     SAFETY_FLOOR_INVARIANTS,
     SafetyFloorAlert,
@@ -80,6 +90,29 @@ from shangmao.v2_runtime import (
     sanitize_today_actions_for_non_finance,
 )
 
+ALL_MCP_TOOL_NAMES: tuple[str, ...] = (
+    "get_company_overview",
+    "get_weekly_trend",
+    "get_gross_margin_waterfall",
+    "get_top_products_and_customers",
+    "get_inventory_and_expiry_alerts",
+    "get_safety_floor_and_dirty_check",
+    "get_today_actions",
+    "list_and_query_custom_boards",
+    "get_cockpit_links",
+    "run_growth_meta_diagnosis",
+    "get_working_capital_and_aging",
+    "search_entities",
+    "get_returns_analysis",
+    "get_profit_and_loss_ranking",
+    "get_ar_and_fee_summary",
+    "get_sales_rep_performance",
+    "compare_periods_or_entities",
+    "get_data_completeness_audit",
+)
+_DATA_ONLY_ENVELOPE_TOOLS = frozenset(ALL_MCP_TOOL_NAMES[-7:])
+_METHODOLOGY_KEYS = frozenset({"check_cost_level", "lowest_cost_check", "cost_level"})
+
 _MCP_STATEMENT_TIMEOUT_MS = 10_000
 _HARD_MAX_MISSING_COST_RATIO = Decimal("0.05")
 _DEFAULT_SPLIT_DIMENSION = "brand_x_channel"
@@ -95,9 +128,9 @@ _CALIBER_NOTICE = (
 )
 ZERO_EGRESS_BLOCKED_CODE = "ZERO_EGRESS_BLOCKED"
 _ZERO_EGRESS_BLOCKED_MESSAGE = (
-    f"{ZERO_EGRESS_BLOCKED_CODE}: 企业已启用零外传/纯本地模板模式，"
-    "MCP 禁止输出经营数据与金额"
+    f"{ZERO_EGRESS_BLOCKED_CODE}: 企业已启用零外传/纯本地模板模式，MCP 禁止输出经营数据与金额"
 )
+_DIM_NODE_NO_MATCH_DISCLOSURE = "未命中该线路订单或当前岗位无权查看；金额为 null，不按 0 解释。"
 
 
 class ZeroEgressBlockedError(PermissionError):
@@ -126,23 +159,49 @@ def _json_safe(obj: Any) -> Any:
     return str(obj)
 
 
-def _strip_forbidden_keys_for_role(obj: Any, role: str) -> Any:
+def _strip_forbidden_keys_for_role(
+    obj: Any, role: str, *, preserve_methodology_fields: bool = False
+) -> Any:
     fragments = ROLE_FORBIDDEN_KEY_FRAGMENTS.get(role, SENSITIVE_SALES_KEY_FRAGMENTS)
+    if role not in FINANCE_ROLES:
+        fragments = tuple(
+            dict.fromkeys(
+                (
+                    *fragments,
+                    "cost",
+                    "margin",
+                    "gross_profit",
+                    "purchase_price",
+                    "inversion",
+                    "payable",
+                )
+            )
+        )
     if not fragments:
         return obj
     if isinstance(obj, dict):
         return {
-            k: _strip_forbidden_keys_for_role(v, role)
+            k: _strip_forbidden_keys_for_role(
+                v, role, preserve_methodology_fields=preserve_methodology_fields
+            )
             for k, v in obj.items()
-            if not any(frag in str(k).lower() for frag in fragments)
+            if (preserve_methodology_fields and str(k).lower() in _METHODOLOGY_KEYS)
+            or not any(frag in str(k).lower() for frag in fragments)
         }
     if isinstance(obj, list):
-        return [_strip_forbidden_keys_for_role(v, role) for v in obj]
+        return [
+            _strip_forbidden_keys_for_role(
+                v, role, preserve_methodology_fields=preserve_methodology_fields
+            )
+            for v in obj
+        ]
     return obj
 
 
 def _assert_role_clean(payload: Any, role: str, *, tool_name: str) -> None:
     hits = contains_sensitive_keys(payload, role)
+    if tool_name == "run_growth_meta_diagnosis":
+        hits = [key for key in hits if key.lower() not in _METHODOLOGY_KEYS]
     if hits:
         raise PermissionError(
             f"安全守门拦截：工具 {tool_name} 检测到岗位 {role} 禁止访问的敏感字段 {hits}"
@@ -165,6 +224,270 @@ def _parse_optional_date(raw: str, field_name: str) -> date | None:
         return date.fromisoformat(cleaned)
     except ValueError as exc:
         raise ValueError(f"{field_name} 必须为 YYYY-MM-DD 格式，收到 {raw!r}") from exc
+
+
+def _gp1_agg_select_sql(alias: str = "", *, round_int: bool = False) -> str:
+    """驾驶舱毛利一聚合的本地镜像；Track A 隔离下不得新增 core 反向依赖。"""
+    p = f"{alias}." if alias else ""
+    cost_kinds = "('sale', 'return', 'gift_sale', 'gift_return')"
+    all_kinds = "('sale', 'return', 'return_header', 'gift_sale', 'gift_return')"
+    gp1_expr = (
+        f"COALESCE(SUM(CASE WHEN {p}kind IN {cost_kinds} AND {p}missing_cost_flag = 0"
+        f" THEN {p}net_amount - {p}cost_amount ELSE 0 END), 0)"
+    )
+    cov_sales_expr = (
+        f"COALESCE(SUM(CASE WHEN {p}kind IN {cost_kinds} AND {p}missing_cost_flag = 0"
+        f" THEN {p}net_amount ELSE 0 END), 0)"
+    )
+    miss_rev_expr = (
+        f"COALESCE(SUM(CASE WHEN {p}kind IN {all_kinds} AND {p}missing_cost_flag = 1"
+        f" THEN {p}net_amount ELSE 0 END), 0)"
+    )
+    if round_int:
+        return (
+            f", CAST(ROUND({gp1_expr}) AS BIGINT) AS gp1_cents"
+            f", CAST(ROUND({cov_sales_expr}) AS BIGINT) AS cov_cents"
+            f", COALESCE(SUM(CASE WHEN {p}kind IN {cost_kinds} AND {p}missing_cost_flag = 0"
+            f" THEN 1 ELSE 0 END), 0) AS cov_cost_rows"
+            f", COALESCE(SUM(CASE WHEN {p}kind IN {all_kinds}"
+            f" THEN {p}missing_cost_flag ELSE 0 END), 0) AS miss_cost_rows"
+        )
+    return (
+        f"{gp1_expr} AS gp1_dec, "
+        f"COALESCE(SUM(CASE WHEN {p}kind IN {cost_kinds} AND {p}missing_cost_flag = 0 "
+        f"THEN 1 ELSE 0 END), 0) AS covered_cost_rows, "
+        f"COALESCE(SUM(CASE WHEN {p}kind IN {all_kinds} "
+        f"THEN {p}missing_cost_flag ELSE 0 END), 0) AS missing_cost_rows, "
+        f"{miss_rev_expr} AS missing_cost_rev_dec, "
+        f"{cov_sales_expr} AS covered_sales_dec, "
+        f"COALESCE(SUM(CASE WHEN {p}kind IN {cost_kinds} AND {p}missing_cost_flag = 0 "
+        f"THEN {p}cost_amount ELSE 0 END), 0) AS confirmed_cost_dec, "
+        f"COALESCE(SUM(CASE WHEN {p}kind IN ('return', 'gift_return') "
+        f"AND {p}missing_cost_flag = 0 THEN 1 ELSE 0 END), 0) AS covered_return_rows, "
+        f"COALESCE(SUM(CASE WHEN {p}kind IN ('return', 'return_header', 'gift_return') "
+        f"AND {p}missing_cost_flag = 1 THEN 1 ELSE 0 END), 0) AS unreversed_return_rows, "
+        f"COALESCE(SUM(CASE WHEN {p}kind IN ('return', 'return_header', 'gift_return') "
+        f"AND {p}missing_cost_flag = 1 THEN {p}return_amount ELSE 0 END), 0) "
+        f"AS unreversed_return_dec, "
+        f"COALESCE(SUM(CASE WHEN {p}kind IN ('sale', 'gift_sale') "
+        f"AND {p}missing_cost_flag = 1 THEN 1 ELSE 0 END), 0) AS missing_sale_cost_rows"
+    )
+
+
+def _ilike_contains(value: str) -> str:
+    """生成字面量 ILIKE contains 参数，禁用用户输入中的通配符注入。"""
+    escaped = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+def _route_attribution_ctes() -> str:
+    """集合式事件线路归属：每个唯一门店×退货日仅做两路索引 LATERAL 查询。"""
+    return """
+    return_route_keys AS MATERIALIZED (
+        SELECT DISTINCT fl.store_id, fl.bdate
+        FROM filtered_lines fl
+        WHERE fl.kind IN ('return', 'gift_return', 'return_header')
+    ),
+    return_route_attribution AS MATERIALIZED (
+        SELECT rk.store_id, rk.bdate, latest_order.route_name
+        FROM return_route_keys rk
+        LEFT JOIN LATERAL (
+            SELECT candidate.route_name
+            FROM (
+                SELECT NULLIF(TRIM(o.route_name), '') AS route_name,
+                       o.business_date, o.order_id
+                FROM std_sales_orders o
+                WHERE o.tenant_id = :t
+                  AND o.order_status = 'confirmed' AND NOT o.is_reversal
+                  AND o.delivery_store_id = rk.store_id
+                  AND o.business_date <= rk.bdate
+                UNION ALL
+                SELECT NULLIF(TRIM(o.route_name), '') AS route_name,
+                       o.business_date, o.order_id
+                FROM std_sales_orders o
+                WHERE o.tenant_id = :t
+                  AND o.order_status = 'confirmed' AND NOT o.is_reversal
+                  AND o.delivery_store_id IS NULL
+                  AND o.billing_customer_id = rk.store_id
+                  AND o.business_date <= rk.bdate
+            ) candidate
+            ORDER BY candidate.business_date DESC, candidate.order_id DESC
+            LIMIT 1
+        ) latest_order ON TRUE
+    )
+    """
+
+
+def _route_scoped_cte(base_cte: str) -> str:
+    """在权威销售/退货 CTE 上追加快照无关的事件线路过滤与未归属证据。"""
+    return f"""
+    {base_cte},
+    {_route_attribution_ctes()},
+    routed_lines AS MATERIALIZED (
+        SELECT fl.*,
+               CASE
+                   WHEN fl.kind IN ('sale', 'gift_sale') THEN fl.route_name
+                   WHEN fl.kind IN ('return', 'gift_return', 'return_header')
+                       THEN rra.route_name
+                   ELSE NULL
+               END AS event_route
+        FROM filtered_lines fl
+        LEFT JOIN return_route_attribution rra
+          ON rra.store_id = fl.store_id AND rra.bdate = fl.bdate
+         AND fl.kind IN ('return', 'gift_return', 'return_header')
+    ),
+    scoped_lines AS (
+        SELECT * FROM routed_lines WHERE event_route = CAST(:route_name AS text)
+    )
+    """
+
+
+def _is_query_timeout(exc: DBAPIError) -> bool:
+    orig = getattr(exc, "orig", None)
+    sqlstate = str(getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None) or "")
+    return sqlstate in {"57014", "25P03"} or type(orig).__name__ == "QueryCanceled"
+
+
+def _execute_profit_query(session: Session, statement: Any, params: dict[str, Any]) -> Any:
+    """毛利大区间查询失败时只返回安全、可执行的降级提示。"""
+    try:
+        return session.execute(statement, params)
+    except DBAPIError as exc:
+        if _is_query_timeout(exc):
+            raise ValueError("查询区间跨度较大，请缩小起止日期（如按单月查询）后重试") from None
+        raise ValueError("毛利亏损查询暂时不可用，请缩小查询区间或稍后重试") from None
+
+
+_VALID_ENTITY_TYPES = frozenset({"brands", "products", "categories", "customers", "regions"})
+_VALID_COMPARE_MODES = frozenset(
+    {"period_mom", "period_custom", "region", "brand_keyword", "category", "store"}
+)
+
+
+def _period_payload(filters: CockpitFilters) -> dict[str, str]:
+    return {
+        "period_start": filters.period_start,
+        "period_end": filters.period_end,
+        "as_of_date": filters.as_of_date,
+    }
+
+
+def _previous_month_bounds(filters: CockpitFilters) -> tuple[str, str]:
+    """返回当前区间首月之前的完整自然月（period_end 为排他日期）。"""
+    current_start = date.fromisoformat(filters.period_start)
+    right_end = current_start.replace(day=1)
+    previous_last = right_end - timedelta(days=1)
+    return previous_last.replace(day=1).isoformat(), right_end.isoformat()
+
+
+def _stock_sample(item: dict[str, Any]) -> dict[str, Any]:
+    """库存样本只投影非财务字段，避免把批次成本带进任何岗位。"""
+    keys = (
+        "warehouse_name",
+        "sku",
+        "product_name",
+        "base_category",
+        "on_hand",
+        "available",
+        "daily_avg_base_qty",
+        "days_of_supply",
+        "stock_status",
+        "expiry_status",
+        "expiry_date",
+        "days_to_expiry",
+    )
+    return {key: item.get(key) for key in keys}
+
+
+def _latest_inventory_coverage(
+    session: Session,
+    tenant_id: str,
+    as_of: date,
+    *,
+    include_cost: bool,
+) -> dict[str, Any]:
+    missing_cost_sql = (
+        "COUNT(*) FILTER (WHERE s.on_hand > 0 AND (s.cost_source IN ('missing', 'conflict') "
+        "OR (COALESCE(s.book_value_cents, 0) <= 0 "
+        "AND COALESCE(s.unit_cost_cents, 0) <= 0)))"
+        if include_cost
+        else "CAST(NULL AS BIGINT)"
+    )
+    row = (
+        session.execute(
+            text(
+                f"""
+                WITH latest_day AS (
+                    SELECT MAX(snapshot_date) AS snapshot_date
+                    FROM std_inventory_snapshots
+                    WHERE tenant_id = :t AND snapshot_date <= :as_of
+                )
+                SELECT COUNT(*) AS total_rows,
+                       COUNT(*) FILTER (WHERE s.on_hand > 0) AS in_stock_rows,
+                       COUNT(*) FILTER (WHERE s.on_hand <= 0) AS zero_or_neg_stock_rows,
+                       COUNT(*) FILTER (
+                           WHERE s.on_hand > 0
+                             AND (NOT w.is_sellable OR w.warehouse_type = 'damaged')
+                       ) AS unsellable_in_stock_rows,
+                       COUNT(*) FILTER (
+                           WHERE s.on_hand > 0 AND s.expiry_date IS NULL
+                       ) AS missing_expiry_rows,
+                       COUNT(*) FILTER (
+                           WHERE s.on_hand > 0 AND s.expiry_date IS NULL
+                             AND w.is_sellable AND w.warehouse_type <> 'damaged'
+                       ) AS sellable_in_stock_missing_rows,
+                       ARRAY_AGG(DISTINCT s.snapshot_date ORDER BY s.snapshot_date)
+                         AS snapshot_dates,
+                       {missing_cost_sql} AS missing_cost_rows
+                FROM std_inventory_snapshots s
+                JOIN latest_day ld ON ld.snapshot_date = s.snapshot_date
+                JOIN std_warehouses w
+                  ON w.tenant_id = s.tenant_id AND w.warehouse_id = s.warehouse_id
+                WHERE s.tenant_id = :t
+                """
+            ),
+            {"t": tenant_id, "as_of": as_of},
+        )
+        .mappings()
+        .one()
+    )
+    total = int(row["total_rows"] or 0)
+    in_stock = int(row["in_stock_rows"] or 0)
+    zero_or_neg = int(row["zero_or_neg_stock_rows"] or 0)
+    missing = int(row["missing_expiry_rows"] or 0)
+    covered = in_stock - missing
+    status = (
+        "complete" if in_stock > 0 and missing == 0 else ("partial" if covered > 0 else "missing")
+    )
+    note = (
+        f"最新库存共 {in_stock} 个在库品项（总记录 {total} 行，含 {zero_or_neg} 行零/负库存），"
+        f"其中 {missing} 个在库品项未在源 ERP 维护效期，临期/过期状态待核，严禁报 0 批。"
+        if missing > 0
+        else (
+            f"最新库存共 {in_stock} 个在库品项（总记录 {total} 行，含 {zero_or_neg} 行零/负库存），"
+            "全部在库品项均已维护源 ERP 效期。"
+            if total > 0
+            else "无库存快照，效期覆盖待核。"
+        )
+    )
+    result: dict[str, Any] = {
+        "total_rows": total,
+        "in_stock_rows": in_stock,
+        "zero_or_neg_stock_rows": zero_or_neg,
+        "unsellable_in_stock_rows": int(row["unsellable_in_stock_rows"] or 0),
+        "missing_expiry_rows": missing,
+        "sellable_in_stock_missing_rows": int(row["sellable_in_stock_missing_rows"] or 0),
+        "covered_rows": covered,
+        "snapshot_dates": [str(value) for value in (row["snapshot_dates"] or [])],
+        "snapshot_scope": (
+            "与网页参谋一致：全仓不晚于截数日的统一最新快照日；效期缺口仅统计 on_hand > 0"
+        ),
+        "status": status,
+        "note": note,
+    }
+    if include_cost:
+        result["missing_cost_rows"] = int(row["missing_cost_rows"] or 0)
+    return result
 
 
 def _resolve_cockpit_filters(
@@ -224,24 +547,32 @@ def _wrap_envelope(
     viewer: ViewerContext,
     payload: dict[str, Any],
 ) -> dict[str, Any]:
-    out = {
+    out: dict[str, Any] = {
         "tool": tool_name,
-        "viewer": {
+        "role": viewer.role,
+        "tenant_id": viewer.tenant_id,
+        "null_semantics": "NULL != 0：缺失、未接入或覆盖不完整时不返回 0，必须标待核。",
+        "caliber_notice": _CALIBER_NOTICE,
+    }
+    if tool_name in _DATA_ONLY_ENVELOPE_TOOLS:
+        # 新增工具只保留一份业务载荷，禁止 data + **payload 双写。
+        out["data"] = payload
+    else:
+        # 既有工具保持扁平契约；overview/weekly 的 data 是查询载荷自身字段。
+        out["viewer"] = {
             "tenant_id": viewer.tenant_id,
             "user_id": viewer.user_id,
             "role": viewer.role,
             "display_name": viewer.display_name or viewer.user_id,
             "read_only": True,
-        },
-        "caliber_notice": _CALIBER_NOTICE,
-        **payload,
-    }
+        }
+        out.update(payload)
     _assert_role_clean(out, viewer.role, tool_name=tool_name)
     return out
 
 
 class ShangmaoMcpToolset:
-    """商贸Bot 确定性只读 MCP 10 大工具实现（零 LLM 算账、全 RLS 只读事务）。"""
+    """商贸Bot 确定性只读 MCP 18 个工具实现（零 LLM 算账、全 RLS 只读事务）。"""
 
     def __init__(
         self,
@@ -260,7 +591,7 @@ class ShangmaoMcpToolset:
         return self._engine if self._engine is not None else app_engine()
 
     def _resolve_viewer(self) -> ViewerContext:
-        """全部工具统一经此取得访问者：身份解析后立即执行零外传门禁，确保 10 个工具 100% 无遗漏。"""
+        """全部工具统一经此取得访问者：身份解析后立即执行零外传门禁，确保 18 个工具无遗漏。"""
         viewer = self._viewer_resolver()
         self._assert_zero_egress_allowed(viewer)
         return viewer
@@ -436,10 +767,66 @@ class ShangmaoMcpToolset:
             )
             products_env = query_products(session, viewer, filters).model_dump(mode="json")
             operations_env = query_operations(session, viewer, filters).model_dump(mode="json")
+        product_data = products_env.get("data")
+        sku_items = product_data.get("sku_items", []) if isinstance(product_data, dict) else []
+        kpi = product_data.get("kpi", {}) if isinstance(product_data, dict) else {}
+        sku_net_ok = isinstance(kpi, dict) and kpi.get("return_coverage_status") == "complete"
+        ranked: list[dict[str, Any]] = []
+        slow_moving: list[dict[str, Any]] = []
+        if sku_net_ok and isinstance(sku_items, list):
+            # 只排序独立副本，严禁改写网页 products 的 sku_items / pareto。
+            ranked = sorted(
+                (dict(item) for item in sku_items if isinstance(item, dict)),
+                key=lambda item: (
+                    -int(item.get("net_sales_cents") or 0),
+                    str(item.get("sku") or ""),
+                ),
+            )
+            for item in sorted(
+                ranked,
+                key=lambda row: (
+                    int(row.get("net_sales_cents") or 0),
+                    int(row.get("recent_7d_daily_cents") or 0),
+                    str(row.get("sku") or ""),
+                ),
+            )[:10]:
+                gross = int(item.get("gross_sales_cents") or 0)
+                net = int(item.get("net_sales_cents") or 0)
+                return_only = gross <= 0 and net < 0
+                slow_moving.append(
+                    {
+                        "sku": str(item.get("sku") or ""),
+                        "product_name": str(item.get("product_name") or ""),
+                        "base_category": item.get("base_category"),
+                        "kind": "return_only" if return_only else "low_turnover",
+                        "gross_sales_cents": item.get("gross_sales_cents"),
+                        "net_sales_cents": item.get("net_sales_cents"),
+                        "recent_7d_daily_cents": item.get("recent_7d_daily_cents"),
+                        "ordered_terminals": item.get("ordered_terminals"),
+                        "slow_reason": (
+                            "期间只有退货、没有正向销售，优先核查退货回冲"
+                            if return_only
+                            else "期间零/低正向动销，结合近 7 日动销与库存复核"
+                        ),
+                    }
+                )
         return _wrap_envelope(
             "get_top_products_and_customers",
             viewer,
-            {"products": products_env, "operations": operations_env},
+            {
+                "products": products_env,
+                "operations": operations_env,
+                "top_products_by_net_sales": ranked[:50] if sku_net_ok else None,
+                "top_products_by_net_sales_total_count": len(ranked) if sku_net_ok else None,
+                "top_products_by_net_sales_status": "complete" if sku_net_ok else "待核",
+                "top_products_by_net_sales_note": (
+                    "按已核实净销售额降序保留前 50 条；products 载荷与网页 "
+                    "/api/workbench/products 完全一致。"
+                    if sku_net_ok
+                    else "退货覆盖不全或存在无法分摊单头退货，单品净销待核，不生成畅销榜。"
+                ),
+                "slow_moving_products": slow_moving if sku_net_ok else [],
+            },
         )
 
     # ── 工具 5：库存健康与临期预警（按岗位严格隔离成本与估值）────────────────────
@@ -466,9 +853,39 @@ class ShangmaoMcpToolset:
             read_only=True,
             statement_timeout_ms=_MCP_STATEMENT_TIMEOUT_MS,
         ) as session:
+            concept = stock_health_alerts(session, viewer.tenant_id, as_of_date=eff_day)
+            expiry_coverage = _latest_inventory_coverage(
+                session,
+                viewer.tenant_id,
+                eff_day,
+                include_cost=viewer.role in FINANCE_ROLES,
+            )
+            overstock_samples = [
+                _stock_sample(dict(item))
+                for item in sorted(
+                    (
+                        item
+                        for item in concept.items
+                        if item.get("stock_status") == "overstock_risk"
+                    ),
+                    key=lambda item: (
+                        -(float(item.get("days_of_supply") or 0)),
+                        str(item.get("sku") or ""),
+                    ),
+                )[:8]
+            ]
+            stockout_samples = [
+                _stock_sample(dict(item))
+                for item in sorted(
+                    (item for item in concept.items if item.get("stock_status") == "stockout_risk"),
+                    key=lambda item: (
+                        float(item.get("days_of_supply") or 0),
+                        str(item.get("sku") or ""),
+                    ),
+                )[:8]
+            ]
             if viewer.role not in STAFF_ROLE_SET:
                 # 业务员：只读安全非成本库存提醒，不触碰采购单、成本价与清库成本估值
-                concept = stock_health_alerts(session, viewer.tenant_id, as_of_date=eff_day)
                 safe_alerts = [
                     _strip_forbidden_keys_for_role(_json_safe(item), viewer.role)
                     for item in list(concept.items)[:clamped_limit]
@@ -476,6 +893,9 @@ class ShangmaoMcpToolset:
                 payload: dict[str, Any] = {
                     "as_of_date": eff_day.isoformat(),
                     "stock_alerts": safe_alerts,
+                    "expiry_coverage": expiry_coverage,
+                    "overstock_samples": overstock_samples,
+                    "stockout_samples": stockout_samples,
                     "expiry_clearance": None,
                     "disclosures": [
                         concept.disclosure.caliber_note,
@@ -487,9 +907,7 @@ class ShangmaoMcpToolset:
                 }
                 return _wrap_envelope("get_inventory_and_expiry_alerts", viewer, payload)
 
-            filters = _resolve_cockpit_filters(
-                session, viewer, as_of_date=eff_day.isoformat()
-            )
+            filters = _resolve_cockpit_filters(session, viewer, as_of_date=eff_day.isoformat())
             proc_env = query_procurement(session, viewer, filters).model_dump(mode="json")
             runtime = _load_runtime(self._config_root, viewer.tenant_id)
             exp_report = evaluate_expiry_clearance(
@@ -519,6 +937,9 @@ class ShangmaoMcpToolset:
             {
                 "as_of_date": eff_day.isoformat(),
                 "procurement": proc_env,
+                "expiry_coverage": expiry_coverage,
+                "overstock_samples": overstock_samples,
+                "stockout_samples": stockout_samples,
                 "expiry_clearance": exp_payload,
             },
         )
@@ -917,7 +1338,9 @@ class ShangmaoMcpToolset:
                             "请传入 store_key（可用上述可见门店编码或店名）以执行单店全链取证。"
                         ),
                     }
-                    safe_p = _strip_forbidden_keys_for_role(_json_safe(payload), viewer.role)
+                    safe_p = _strip_forbidden_keys_for_role(
+                        _json_safe(payload), viewer.role, preserve_methodology_fields=True
+                    )
                     _assert_role_clean(safe_p, viewer.role, tool_name="run_growth_meta_diagnosis")
                     return _wrap_envelope("run_growth_meta_diagnosis", viewer, safe_p)
 
@@ -934,7 +1357,9 @@ class ShangmaoMcpToolset:
                     "routing_plan": plan.to_dict(),
                     "hint": "当前账号可见范围内暂无门店档案，无法执行单店账表取证。",
                 }
-                safe_e = _strip_forbidden_keys_for_role(_json_safe(empty_p), viewer.role)
+                safe_e = _strip_forbidden_keys_for_role(
+                    _json_safe(empty_p), viewer.role, preserve_methodology_fields=True
+                )
                 _assert_role_clean(safe_e, viewer.role, tool_name="run_growth_meta_diagnosis")
                 return _wrap_envelope("run_growth_meta_diagnosis", viewer, safe_e)
 
@@ -951,7 +1376,9 @@ class ShangmaoMcpToolset:
                 business_posture=posture,
                 max_skills=max_skills,
             )
-            data = _strip_forbidden_keys_for_role(_json_safe(meta_res.to_dict()), viewer.role)
+            data = _strip_forbidden_keys_for_role(
+                _json_safe(meta_res.to_dict()), viewer.role, preserve_methodology_fields=True
+            )
             _assert_role_clean(data, viewer.role, tool_name="run_growth_meta_diagnosis")
         return _wrap_envelope("run_growth_meta_diagnosis", viewer, data)
 
@@ -992,6 +1419,1643 @@ class ShangmaoMcpToolset:
         payload = _json_safe(rep)
         _assert_role_clean(payload, viewer.role, tool_name="get_working_capital_and_aging")
         return _wrap_envelope("get_working_capital_and_aging", viewer, payload)
+
+    # ── 工具 12：实体搜索（品牌、商品、品类、客户与线路消歧）────────────────────
+    def search_entities(
+        self,
+        *,
+        query: str,
+        entity_types: list[str] | None = None,
+        limit: int = 12,
+    ) -> dict[str, Any]:
+        viewer = self._resolve_viewer()
+        clean_q = (query or "").strip()
+        if not clean_q:
+            raise ValueError("query 不能为空")
+        requested = set(entity_types) if entity_types is not None else set(_VALID_ENTITY_TYPES)
+        unknown = requested - _VALID_ENTITY_TYPES
+        if unknown:
+            raise ValueError(f"entity_types 含非法枚举：{sorted(unknown)}")
+        row_limit = max(1, min(50, int(limit)))
+        data: dict[str, Any] = {
+            "query": clean_q,
+            "brands": [],
+            "products": [],
+            "categories": [],
+            "customers": [],
+            "regions": [],
+            "ambiguity_notes": [],
+        }
+        with rls_session(
+            viewer.tenant_id,
+            viewer.user_id,
+            viewer.role,
+            engine=self._eng(),
+            read_only=True,
+            statement_timeout_ms=_MCP_STATEMENT_TIMEOUT_MS,
+        ) as session:
+            params = {"t": viewer.tenant_id, "q": _ilike_contains(clean_q), "lim": row_limit}
+            product_rows: list[dict[str, Any]] = []
+            if requested & {"brands", "products"}:
+                product_rows = [
+                    dict(row)
+                    for row in session.execute(
+                        text(
+                            """
+                            SELECT sku, name, base_category
+                            FROM std_products
+                            WHERE tenant_id = :t
+                              AND (sku ILIKE :q ESCAPE '\\' OR name ILIKE :q ESCAPE '\\')
+                            ORDER BY name, sku
+                            LIMIT :lim
+                            """
+                        ),
+                        params,
+                    ).mappings()
+                ]
+            if "products" in requested:
+                data["products"] = [
+                    {
+                        "sku": str(row["sku"]),
+                        "name": str(row["name"]),
+                        "base_category": str(row["base_category"] or ""),
+                    }
+                    for row in product_rows[:row_limit]
+                ]
+            if "brands" in requested:
+                prefix_rows = [row for row in product_rows if str(row["name"]).startswith(clean_q)]
+                if prefix_rows:
+                    data["brands"] = [
+                        {
+                            "brand_keyword": clean_q,
+                            "sku_count": len(prefix_rows),
+                            "sample_skus": [str(row["sku"]) for row in prefix_rows[:3]],
+                            "sample_names": [str(row["name"]) for row in prefix_rows[:3]],
+                        }
+                    ]
+                    data["brand_query_hint"] = (
+                        f"「{clean_q}」是商品名称前缀/品牌关键词，不是组织维度节点。"
+                        "查该品牌销售、毛利、退货或同比环比，请传 keyword 参数给 "
+                        "get_returns_analysis / get_profit_and_loss_ranking / "
+                        "compare_periods_or_entities(mode='brand_keyword')，"
+                        "不要对 get_company_overview 传 dim_key='brand'。"
+                    )
+            if "categories" in requested:
+                data["categories"] = [
+                    {
+                        "category": str(row["category"]),
+                        "sku_count": int(row["sku_count"] or 0),
+                        "is_generic_bucket": str(row["category"]).strip() == "其他",
+                    }
+                    for row in session.execute(
+                        text(
+                            """
+                            SELECT base_category AS category, COUNT(*) AS sku_count
+                            FROM std_products
+                            WHERE tenant_id = :t AND base_category ILIKE :q ESCAPE '\\'
+                            GROUP BY base_category ORDER BY sku_count DESC, base_category
+                            LIMIT :lim
+                            """
+                        ),
+                        params,
+                    ).mappings()
+                ]
+            if "customers" in requested:
+                data["customers"] = [
+                    {
+                        "store_key": str(row["canonical_key"]),
+                        "name": str(row["name"] or ""),
+                        "external_code": str(row["external_code"] or ""),
+                        "recent_90d_order_count": int(row["order_count"] or 0),
+                        "is_low_confidence": bool(
+                            int(row["order_count"] or 0) == 0
+                            or any(
+                                marker in str(row["name"] or "")
+                                for marker in ("测试", "自用", "访客")
+                            )
+                        ),
+                    }
+                    for row in session.execute(
+                        text(
+                            """
+                            WITH anchor AS (
+                                SELECT COALESCE(
+                                    (SELECT MAX(business_date) FROM std_sales_orders
+                                     WHERE tenant_id = :t AND order_status = 'confirmed'
+                                       AND NOT is_reversal),
+                                    CURRENT_DATE
+                                ) AS as_of
+                            ), visible_customers AS (
+                                SELECT DISTINCT ON (canonical_key)
+                                       canonical_key, external_code, name
+                                FROM v_canonical_customers
+                                WHERE tenant_id = :t
+                                  AND (name ILIKE :q ESCAPE '\\'
+                                       OR external_code ILIKE :q ESCAPE '\\'
+                                       OR canonical_key ILIKE :q ESCAPE '\\')
+                                ORDER BY canonical_key, customer_id
+                            ), order_counts AS (
+                                SELECT v.canonical_key, COUNT(*) AS order_count
+                                FROM v_canonical_customers v
+                                JOIN std_sales_orders o
+                                  ON o.tenant_id = v.tenant_id
+                                 AND COALESCE(o.delivery_store_id, o.billing_customer_id)
+                                   = v.customer_id
+                                 AND o.order_status = 'confirmed' AND NOT o.is_reversal
+                                CROSS JOIN anchor a
+                                WHERE v.tenant_id = :t
+                                  AND o.business_date > a.as_of - INTERVAL '90 days'
+                                  AND o.business_date <= a.as_of
+                                GROUP BY v.canonical_key
+                            )
+                            SELECT vc.canonical_key, vc.external_code, vc.name,
+                                   COALESCE(oc.order_count, 0) AS order_count
+                            FROM visible_customers vc
+                            LEFT JOIN order_counts oc ON oc.canonical_key = vc.canonical_key
+                            ORDER BY order_count DESC, vc.name LIMIT :lim
+                            """
+                        ),
+                        params,
+                    ).mappings()
+                ]
+            if "regions" in requested:
+                data["regions"] = [
+                    {"route_name": str(row["route_name"]), "order_count": int(row["order_count"])}
+                    for row in session.execute(
+                        text(
+                            """
+                            SELECT route_name, COUNT(*) AS order_count
+                            FROM std_sales_orders
+                            WHERE tenant_id = :t AND order_status = 'confirmed'
+                              AND NOT is_reversal AND route_name ILIKE :q ESCAPE '\\'
+                            GROUP BY route_name ORDER BY order_count DESC, route_name
+                            LIMIT :lim
+                            """
+                        ),
+                        params,
+                    ).mappings()
+                ]
+        if data["regions"] and data["customers"]:
+            customer_orders = sum(int(row["recent_90d_order_count"]) for row in data["customers"])
+            region_orders = sum(int(row["order_count"]) for row in data["regions"])
+            data["ambiguity_notes"].append(
+                f"“{clean_q}”同时命中片区/线路与客户：片区是 route_name 分组"
+                f"（累计确认订单 {region_orders} 单），客户是门店档案"
+                f"（近 90 日确认订单 {customer_orders} 单，以最新确认销售业务日期为锚点），"
+                "片区订单为全量已同步历史累计，两者时间口径不同且不可混用。"
+            )
+        return _wrap_envelope("search_entities", viewer, data)
+
+    # ── 工具 13：退货商品/客户双维分析 ───────────────────────────────────────
+    def get_returns_analysis(
+        self,
+        *,
+        period_start: str = "",
+        period_end: str = "",
+        preset: str = "",
+        as_of_date: str = "",
+        group_by: str = "product",
+        keyword: str = "",
+        dim_node: str = "",
+        top_n: int = 10,
+    ) -> dict[str, Any]:
+        viewer = self._resolve_viewer()
+        norm_group = (group_by or "product").strip()
+        if norm_group not in {"product", "customer", "both"}:
+            raise ValueError("group_by 仅支持 product / customer / both")
+        row_limit = max(1, min(100, int(top_n)))
+        clean_keyword = (keyword or "").strip()
+        clean_dim_node = (dim_node or "").strip()
+        with rls_session(
+            viewer.tenant_id,
+            viewer.user_id,
+            viewer.role,
+            engine=self._eng(),
+            read_only=True,
+            statement_timeout_ms=_MCP_STATEMENT_TIMEOUT_MS,
+        ) as session:
+            filters = _resolve_cockpit_filters(
+                session,
+                viewer,
+                period_start=period_start,
+                period_end=period_end,
+                preset=preset,
+                as_of_date=as_of_date,
+            )
+            cte, params = _filtered_sales_base_sql(viewer, filters, include_cost=False)
+            line_table = "filtered_lines"
+            if clean_dim_node:
+                cte = _route_scoped_cte(cte)
+                line_table = "scoped_lines"
+            params["route_name"] = clean_dim_node or None
+            params.update(
+                {
+                    "kw": clean_keyword,
+                    "kw_like": _ilike_contains(clean_keyword),
+                    "lim": row_limit,
+                }
+            )
+            keyword_sql = (
+                " AND (CAST(:kw AS text) = '' OR fl.product_name ILIKE :kw_like ESCAPE '\\'"
+                " OR fl.kind = 'return_header')"
+            )
+            unattributed_sql = (
+                """, (SELECT COALESCE(SUM(rl.return_amount), 0)
+                       FROM routed_lines rl
+                      WHERE rl.kind IN ('return', 'gift_return', 'return_header')
+                        AND rl.event_route IS NULL) AS unattributed_return_dec,
+                      (SELECT COUNT(*) FROM routed_lines rl
+                      WHERE rl.kind IN ('return', 'gift_return', 'return_header')
+                        AND rl.event_route IS NULL) AS unattributed_return_lines"""
+                if clean_dim_node
+                else (
+                    ", CAST(0 AS numeric) AS unattributed_return_dec"
+                    ", CAST(0 AS BIGINT) AS unattributed_return_lines"
+                )
+            )
+            route_match_sql = (
+                f""", EXISTS (
+                    SELECT 1 FROM {line_table} scope_fl
+                    WHERE (scope_fl.kind = 'sale' AND NOT scope_fl.is_reversal)
+                       OR scope_fl.kind IN ('return', 'return_header', 'gift_return')
+                ) AS route_matched"""
+                if clean_dim_node
+                else ", TRUE AS route_matched"
+            )
+            total = (
+                session.execute(
+                    text(
+                        f"""
+                        {cte}
+                        SELECT COALESCE(SUM(fl.gross_sale_amount), 0) AS gross_dec,
+                               COALESCE(SUM(fl.return_amount), 0) AS return_dec,
+                               COALESCE(SUM(fl.net_amount), 0) AS net_dec,
+                               COUNT(DISTINCT CASE
+                                   WHEN fl.kind IN ('return', 'return_header', 'gift_return')
+                                   THEN fl.doc_no END) AS return_doc_count
+                               {unattributed_sql}
+                               {route_match_sql}
+                        FROM {line_table} fl
+                        WHERE 1 = 1 {keyword_sql}
+                        """
+                    ),
+                    params,
+                )
+                .mappings()
+                .one()
+            )
+            product_rows = (
+                session.execute(
+                    text(
+                        f"""
+                        {cte}
+                        SELECT fl.sku, MAX(fl.product_name) AS product_name,
+                               COALESCE(SUM(fl.return_amount), 0) AS return_dec,
+                               COUNT(*) AS return_line_count
+                        FROM {line_table} fl
+                        WHERE fl.kind = 'return' AND fl.sku IS NOT NULL {keyword_sql}
+                        GROUP BY fl.sku ORDER BY return_dec DESC, fl.sku LIMIT :lim
+                        """
+                    ),
+                    params,
+                )
+                .mappings()
+                .all()
+            )
+            customer_rows = (
+                session.execute(
+                    text(
+                        f"""
+                        {cte}
+                        SELECT vc.canonical_key AS store_key, MAX(vc.name) AS customer_name,
+                               COALESCE(SUM(fl.return_amount), 0) AS return_dec,
+                               COUNT(DISTINCT fl.doc_no) AS return_doc_count
+                        FROM {line_table} fl
+                        JOIN v_canonical_customers vc
+                          ON vc.tenant_id = :t AND vc.customer_id = fl.store_id
+                        WHERE fl.kind IN ('return', 'return_header', 'gift_return') {keyword_sql}
+                        GROUP BY vc.canonical_key
+                        ORDER BY return_dec DESC, store_key LIMIT :lim
+                        """
+                    ),
+                    params,
+                )
+                .mappings()
+                .all()
+            )
+            doc_rows = (
+                session.execute(
+                    text(
+                        f"""
+                        {cte}
+                        SELECT DISTINCT fl.doc_no
+                        FROM {line_table} fl
+                        WHERE fl.kind IN ('return', 'return_header', 'gift_return') {keyword_sql}
+                        ORDER BY fl.doc_no LIMIT :lim
+                        """
+                    ),
+                    params,
+                )
+                .mappings()
+                .all()
+            )
+            ret_cov = return_coverage_for_period(
+                session, viewer.tenant_id, filters.period_start, filters.period_end
+            )
+            has_unallocated_header = False
+            if clean_keyword or filters.sku or filters.category:
+                has_unallocated_header, _, _ = _unallocated_header_return_scope(
+                    session, viewer, filters
+                )
+        route_matched = bool(total["route_matched"])
+        returns_cents = round_cents_decimal(Decimal(str(total["return_dec"] or 0)))
+        gross_cents = round_cents_decimal(Decimal(str(total["gross_dec"] or 0)))
+        net_cents = round_cents_decimal(Decimal(str(total["net_dec"] or 0)))
+        coverage_complete = bool(ret_cov["complete"]) and not has_unallocated_header
+        unattributed_returns = round_cents_decimal(
+            Decimal(str(total["unattributed_return_dec"] or 0))
+        )
+        unattributed_lines = int(total["unattributed_return_lines"] or 0)
+        attribution_status = "partial_route_attribution" if unattributed_lines > 0 else "complete"
+
+        def share(value: int) -> float | None:
+            return safe_ratio_pct(value, returns_cents) if coverage_complete else None
+
+        data = {
+            "period": _period_payload(filters),
+            "scope": {
+                "dim_node": clean_dim_node or None,
+                "route_filter_applied": bool(clean_dim_node),
+                "matched": route_matched if clean_dim_node else None,
+                "unattributed_returns_cents": unattributed_returns,
+                "unattributed_return_lines": unattributed_lines,
+                "attribution_status": attribution_status,
+            },
+            "summary": {
+                "gross_sales_cents": gross_cents if route_matched else None,
+                "returns_cents": (returns_cents if coverage_complete and route_matched else None),
+                "net_sales_cents": net_cents if coverage_complete and route_matched else None,
+                "return_rate_pct": (
+                    safe_ratio_pct(returns_cents, gross_cents)
+                    if coverage_complete and route_matched
+                    else None
+                ),
+                "return_doc_count": int(total["return_doc_count"] or 0),
+                "return_coverage_status": (
+                    "partial_route_attribution"
+                    if attribution_status != "complete"
+                    else (
+                        "complete"
+                        if coverage_complete
+                        else (
+                            "unallocated_header_returns"
+                            if has_unallocated_header
+                            else ret_cov["status"]
+                        )
+                    )
+                ),
+                "unattributed_returns_cents": unattributed_returns,
+                "unattributed_return_lines": unattributed_lines,
+            },
+            "top_return_products": [
+                {
+                    "sku": str(row["sku"]),
+                    "product_name": str(row["product_name"] or ""),
+                    "returns_cents": (
+                        amount := round_cents_decimal(Decimal(str(row["return_dec"] or 0)))
+                    ),
+                    "return_share_pct": share(amount),
+                    "return_line_count": int(row["return_line_count"] or 0),
+                    "is_discount_adjustment": any(
+                        marker in f"{row['sku']} {row['product_name'] or ''}"
+                        for marker in ("折扣", "折让")
+                    ),
+                }
+                for row in product_rows
+            ],
+            "top_return_customers": [
+                {
+                    "store_key": str(row["store_key"]),
+                    "customer_name": str(row["customer_name"] or ""),
+                    "returns_cents": (
+                        amount := round_cents_decimal(Decimal(str(row["return_dec"] or 0)))
+                    ),
+                    "return_share_pct": share(amount),
+                    "return_doc_count": int(row["return_doc_count"] or 0),
+                }
+                for row in customer_rows
+            ],
+            "sample_return_doc_refs": [
+                {
+                    "label": str(row["doc_no"]),
+                    "doc_ref": f"return:{row['doc_no']}",
+                    "doc_type": "return",
+                }
+                for row in doc_rows
+            ],
+        }
+        if not route_matched:
+            data["disclosure"] = _DIM_NODE_NO_MATCH_DISCLOSURE
+        safe_data = _strip_forbidden_keys_for_role(data, viewer.role)
+        _assert_role_clean(safe_data, viewer.role, tool_name="get_returns_analysis")
+        return _wrap_envelope("get_returns_analysis", viewer, safe_data)
+
+    # ── 工具 14：毛利亏损排行与真实价格倒挂（仅财务岗）────────────────────────
+    def get_profit_and_loss_ranking(
+        self,
+        *,
+        period_start: str = "",
+        period_end: str = "",
+        preset: str = "",
+        as_of_date: str = "",
+        sort_by: str = "lowest_margin_pct",
+        keyword: str = "",
+        dim_node: str = "",
+        top_n: int = 10,
+    ) -> dict[str, Any]:
+        viewer = self._resolve_viewer()
+        if viewer.role not in FINANCE_ROLES:
+            raise PermissionError("403: 仅老板、财务或管理员可查询毛利亏损与价格倒挂排行")
+        norm_sort = (sort_by or "lowest_margin_pct").strip()
+        valid_sorts = {
+            "lowest_margin_pct",
+            "highest_loss_cents",
+            "highest_profit_cents",
+            "inversion_alerts",
+        }
+        if norm_sort not in valid_sorts:
+            raise ValueError(f"sort_by 仅支持 {sorted(valid_sorts)}")
+        row_limit = max(1, min(100, int(top_n)))
+        clean_keyword = (keyword or "").strip()
+        clean_dim_node = (dim_node or "").strip()
+        with rls_session(
+            viewer.tenant_id,
+            viewer.user_id,
+            viewer.role,
+            engine=self._eng(),
+            read_only=True,
+            statement_timeout_ms=_MCP_STATEMENT_TIMEOUT_MS,
+        ) as session:
+            filters = _resolve_cockpit_filters(
+                session,
+                viewer,
+                period_start=period_start,
+                period_end=period_end,
+                preset=preset,
+                as_of_date=as_of_date,
+            )
+            cte, params = _filtered_sales_base_sql(viewer, filters, include_cost=True)
+            line_table = "filtered_lines"
+            if clean_dim_node:
+                cte = _route_scoped_cte(cte)
+                line_table = "scoped_lines"
+            params.update(
+                {
+                    "kw": clean_keyword,
+                    "kw_like": _ilike_contains(clean_keyword),
+                    "lim": row_limit,
+                    "route_name": clean_dim_node or None,
+                }
+            )
+            keyword_sql = (
+                " AND (CAST(:kw AS text) = '' OR fl.product_name ILIKE :kw_like ESCAPE '\\')"
+            )
+            unattributed_sql = (
+                """, (SELECT COALESCE(SUM(rl.return_amount), 0)
+                       FROM routed_lines rl
+                      WHERE rl.kind IN ('return', 'gift_return', 'return_header')
+                        AND rl.event_route IS NULL) AS unattributed_return_dec,
+                      (SELECT COUNT(*) FROM routed_lines rl
+                      WHERE rl.kind IN ('return', 'gift_return', 'return_header')
+                        AND rl.event_route IS NULL) AS unattributed_return_lines"""
+                if clean_dim_node
+                else (
+                    ", CAST(0 AS numeric) AS unattributed_return_dec"
+                    ", CAST(0 AS BIGINT) AS unattributed_return_lines"
+                )
+            )
+            route_match_sql = (
+                f""", EXISTS (
+                    SELECT 1 FROM {line_table} scope_fl
+                    WHERE (scope_fl.kind = 'sale' AND NOT scope_fl.is_reversal)
+                       OR scope_fl.kind IN ('return', 'return_header', 'gift_return')
+                ) AS route_matched"""
+                if clean_dim_node
+                else ", TRUE AS route_matched"
+            )
+            # 总计与单品一次扫描：GROUPING SETS 避免两条重复的重成本查询。
+            aggregate_rows = (
+                _execute_profit_query(
+                    session,
+                    text(
+                        f"""
+                        {cte}
+                        SELECT fl.sku, MAX(fl.product_name) AS product_name,
+                               GROUPING(fl.sku) AS sku_grouping,
+                               COALESCE(SUM(fl.gross_sale_amount), 0) AS gross_dec,
+                               COALESCE(SUM(fl.return_amount), 0) AS return_dec,
+                               COALESCE(SUM(fl.net_amount), 0) AS net_dec,
+                               {_gp1_agg_select_sql("fl")}
+                               {unattributed_sql}
+                               {route_match_sql}
+                        FROM {line_table} fl
+                        WHERE 1 = 1 {keyword_sql}
+                        GROUP BY GROUPING SETS ((), (fl.sku))
+                        """
+                    ),
+                    params,
+                )
+                .mappings()
+                .all()
+            )
+            # PostgreSQL GROUPING：总计行为 1，单品分组行为 0。
+            total = next(row for row in aggregate_rows if int(row["sku_grouping"]) == 1)
+            rows = [
+                row
+                for row in aggregate_rows
+                if int(row["sku_grouping"]) == 0 and row["sku"] is not None
+            ]
+            inversion_params = {
+                "t": viewer.tenant_id,
+                "ps": filters.period_start,
+                "pe": filters.period_end,
+                "kw": clean_keyword,
+                "kw_like": _ilike_contains(clean_keyword),
+                "dnode": clean_dim_node or None,
+                "lim": row_limit,
+            }
+            inversion_rows = (
+                _execute_profit_query(
+                    session,
+                    text(
+                        f"""
+                        WITH inversion_base AS (
+                            SELECT p.sku, p.name AS product_name, o.doc_no, o.business_date,
+                                   l.base_qty,
+                                   (l.trade_qty * l.trade_unit_price_cents)
+                                     / NULLIF(l.base_qty, 0) AS unit_price,
+                                   {EFF_SALES_UNIT_COST_SQL} AS unit_cost
+                            FROM std_sales_orders o
+                            JOIN {COSTED_SALES_LINES_SQL} l
+                              ON l.tenant_id = o.tenant_id AND l.order_id = o.order_id
+                            JOIN std_products p
+                              ON p.tenant_id = o.tenant_id AND p.product_id = l.product_id
+                            WHERE o.tenant_id = :t
+                              AND o.order_status = 'confirmed' AND NOT o.is_reversal
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM std_sales_orders reversal
+                                  WHERE reversal.tenant_id = o.tenant_id
+                                    AND reversal.original_doc_id = o.order_id
+                                    AND reversal.order_status = 'confirmed'
+                                    AND reversal.is_reversal
+                                    AND reversal.business_date < CAST(:pe AS date)
+                              )
+                              AND o.business_date >= CAST(:ps AS date)
+                              AND o.business_date < CAST(:pe AS date)
+                              AND NOT l.is_free_gift AND l.base_qty > 0
+                              AND (CAST(:kw AS text) = '' OR p.name ILIKE :kw_like ESCAPE '\\')
+                              AND (CAST(:dnode AS text) IS NULL
+                                   OR o.route_name = CAST(:dnode AS text))
+                        )
+                        SELECT sku, product_name, doc_no, business_date::text AS business_date,
+                               CAST(ROUND(unit_price) AS BIGINT) AS unit_price_cents,
+                               CAST(ROUND(unit_cost) AS BIGINT) AS unit_cost_cents,
+                               CAST(ROUND((unit_cost - unit_price) * base_qty) AS BIGINT)
+                                 AS loss_cents
+                        FROM inversion_base
+                        WHERE unit_cost IS NOT NULL AND unit_price < unit_cost
+                        ORDER BY loss_cents DESC, doc_no, sku LIMIT :lim
+                        """
+                    ),
+                    inversion_params,
+                )
+                .mappings()
+                .all()
+            )
+            ret_cov = return_coverage_for_period(
+                session, viewer.tenant_id, filters.period_start, filters.period_end
+            )
+            has_unallocated_header = False
+            if clean_keyword or filters.sku or filters.category:
+                has_unallocated_header, _, _ = _unallocated_header_return_scope(
+                    session, viewer, filters
+                )
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            covered = int(row["covered_cost_rows"] or 0)
+            missing = int(row["missing_cost_rows"] or 0)
+            gp1 = round_cents_decimal(Decimal(str(row["gp1_dec"] or 0)))
+            covered_sales = round_cents_decimal(Decimal(str(row["covered_sales_dec"] or 0)))
+            has_verified_cost = covered > 0
+            items.append(
+                {
+                    "sku": str(row["sku"]),
+                    "product_name": str(row["product_name"] or ""),
+                    "gross_sales_cents": round_cents_decimal(Decimal(str(row["gross_dec"] or 0))),
+                    "returns_cents": round_cents_decimal(Decimal(str(row["return_dec"] or 0))),
+                    "net_sales_cents": round_cents_decimal(Decimal(str(row["net_dec"] or 0))),
+                    "gross_profit_one_cents": gp1 if has_verified_cost else None,
+                    "gross_margin_one_pct": (
+                        safe_ratio_pct(gp1, covered_sales) if has_verified_cost else None
+                    ),
+                    "missing_cost_rows": missing,
+                }
+            )
+        inversion_skus = {str(row["sku"]) for row in inversion_rows}
+        if norm_sort == "lowest_margin_pct":
+            items.sort(
+                key=lambda item: (
+                    item["gross_margin_one_pct"] is None,
+                    float(item["gross_margin_one_pct"] or 0),
+                    item["sku"],
+                )
+            )
+        elif norm_sort == "highest_loss_cents":
+            items.sort(
+                key=lambda item: (
+                    item["gross_profit_one_cents"] is None,
+                    int(item["gross_profit_one_cents"] or 0),
+                    item["sku"],
+                )
+            )
+        elif norm_sort == "highest_profit_cents":
+            items.sort(
+                key=lambda item: (
+                    item["gross_profit_one_cents"] is None,
+                    -int(item["gross_profit_one_cents"] or 0),
+                    item["sku"],
+                )
+            )
+        else:
+            items.sort(
+                key=lambda item: (
+                    item["sku"] not in inversion_skus,
+                    item["gross_margin_one_pct"] is None,
+                    float(item["gross_margin_one_pct"] or 0),
+                    item["sku"],
+                )
+            )
+        route_matched = bool(total["route_matched"])
+        ret_complete = bool(ret_cov["complete"]) and not has_unallocated_header
+        covered_rows = int(total["covered_cost_rows"] or 0)
+        missing_rows = int(total["missing_cost_rows"] or 0)
+        total_rows = covered_rows + missing_rows
+        covered_sales_total = round_cents_decimal(Decimal(str(total["covered_sales_dec"] or 0)))
+        gp1_total = round_cents_decimal(Decimal(str(total["gp1_dec"] or 0)))
+        can_report_gp = route_matched and ret_complete and covered_rows > 0
+        if not ret_complete and total_rows > 0 and covered_rows > 0:
+            cost_status = "unverified_returns"
+        elif total_rows == 0 or covered_rows == 0:
+            cost_status = "none"
+        else:
+            cost_status = "partial" if missing_rows > 0 else "complete"
+        covered_return_rows = int(total["covered_return_rows"] or 0)
+        unreversed_return_rows = int(total["unreversed_return_rows"] or 0)
+        returns_total = round_cents_decimal(Decimal(str(total["return_dec"] or 0)))
+        if not ret_complete:
+            reversal_status = "unverified_returns"
+        elif returns_total == 0 and covered_return_rows == 0 and unreversed_return_rows == 0:
+            reversal_status = "no_returns"
+        elif unreversed_return_rows == 0:
+            reversal_status = "complete"
+        else:
+            reversal_status = "partial" if covered_return_rows > 0 else "unreversed_missing_source"
+        unattributed_returns = round_cents_decimal(
+            Decimal(str(total["unattributed_return_dec"] or 0))
+        )
+        unattributed_lines = int(total["unattributed_return_lines"] or 0)
+        attribution_status = "partial_route_attribution" if unattributed_lines > 0 else "complete"
+        data = {
+            "period": _period_payload(filters),
+            "scope": {
+                "dim_node": clean_dim_node or None,
+                "route_filter_applied": bool(clean_dim_node),
+                "matched": route_matched if clean_dim_node else None,
+                "unattributed_returns_cents": unattributed_returns,
+                "unattributed_return_lines": unattributed_lines,
+                "attribution_status": attribution_status,
+            },
+            "summary": {
+                "net_sales_cents": (
+                    round_cents_decimal(Decimal(str(total["net_dec"] or 0)))
+                    if ret_complete and route_matched
+                    else None
+                ),
+                "gross_profit_one_cents": gp1_total if can_report_gp else None,
+                "gross_margin_one_pct": (
+                    safe_ratio_pct(gp1_total, covered_sales_total) if can_report_gp else None
+                ),
+                "covered_cost_rows": covered_rows,
+                "total_cost_rows": total_rows,
+                "missing_cost_rows": missing_rows,
+                "cost_coverage_status": cost_status,
+                "return_reversal_status": reversal_status,
+                "unattributed_returns_cents": unattributed_returns,
+                "unattributed_return_lines": unattributed_lines,
+                "attribution_status": attribution_status,
+            },
+            "items": items[:row_limit],
+            "inversion_items": [dict(row) for row in inversion_rows],
+            "sample_doc_refs": [
+                {
+                    "label": str(row["doc_no"]),
+                    "doc_ref": f"sales_order:{row['doc_no']}",
+                    "doc_type": "sales_order",
+                }
+                for row in inversion_rows
+            ],
+        }
+        if not route_matched:
+            data["disclosure"] = _DIM_NODE_NO_MATCH_DISCLOSURE
+        _assert_role_clean(data, viewer.role, tool_name="get_profit_and_loss_ranking")
+        return _wrap_envelope("get_profit_and_loss_ranking", viewer, data)
+
+    # ── 工具 15：应收欠款与费用投产（费用缺失不影响应收排行）──────────────────
+    def get_ar_and_fee_summary(
+        self,
+        *,
+        period_start: str = "",
+        period_end: str = "",
+        preset: str = "",
+        as_of_date: str = "",
+        top_n: int = 10,
+    ) -> dict[str, Any]:
+        viewer = self._resolve_viewer()
+        if viewer.role not in FINANCE_ROLES:
+            raise PermissionError("403: 仅老板、财务或管理员可查询应收欠款与费用明细")
+        row_limit = max(1, min(100, int(top_n)))
+        with rls_session(
+            viewer.tenant_id,
+            viewer.user_id,
+            viewer.role,
+            engine=self._eng(),
+            read_only=True,
+            statement_timeout_ms=_MCP_STATEMENT_TIMEOUT_MS,
+        ) as session:
+            filters = _resolve_cockpit_filters(
+                session,
+                viewer,
+                period_start=period_start,
+                period_end=period_end,
+                preset=preset,
+                as_of_date=as_of_date,
+            )
+            expenses_env = query_expenses_roi(session, viewer, filters).model_dump(mode="json")
+            ar_rows = [
+                dict(row)
+                for row in session.execute(
+                    text(
+                        """
+                        WITH latest_day AS (
+                            SELECT MAX(snapshot_date) AS snapshot_date
+                            FROM std_ar_snapshots
+                            WHERE tenant_id = :t AND snapshot_date <= CAST(:as_of AS date)
+                        )
+                        SELECT s.snapshot_date::text AS snapshot_date, s.customer_id,
+                               s.balance_cents, s.snapshot_scope,
+                               s.bucket_0_30_cents, s.bucket_31_60_cents,
+                               s.bucket_61_90_cents, s.bucket_91_plus_cents,
+                               s.bucket_unknown_cents,
+                               vc.canonical_key, vc.name AS customer_name
+                        FROM std_ar_snapshots s
+                        JOIN latest_day ld ON ld.snapshot_date = s.snapshot_date
+                        LEFT JOIN v_canonical_customers vc
+                          ON vc.tenant_id = s.tenant_id AND vc.customer_id = s.customer_id
+                        WHERE s.tenant_id = :t
+                        """
+                    ),
+                    {"t": viewer.tenant_id, "as_of": filters.as_of_date},
+                ).mappings()
+            ]
+            allocation = (
+                session.execute(
+                    text(
+                        """
+                        WITH allocated AS (
+                            SELECT payment_id, COUNT(*) AS allocation_count,
+                                   SUM(amount_cents) AS allocated_cents
+                            FROM std_payment_allocations
+                            WHERE tenant_id = :t GROUP BY payment_id
+                        )
+                        SELECT COUNT(p.payment_id) AS payment_count,
+                               COUNT(p.payment_id) FILTER (
+                                   WHERE COALESCE(a.allocation_count, 0) > 0
+                               ) AS covered_count,
+                               COUNT(p.payment_id) FILTER (
+                                   WHERE COALESCE(a.allocation_count, 0) > 0
+                                     AND a.allocated_cents = p.amount_cents
+                               ) AS reconciled_count
+                        FROM std_payments p
+                        LEFT JOIN allocated a ON a.payment_id = p.payment_id
+                        WHERE p.tenant_id = :t
+                        """
+                    ),
+                    {"t": viewer.tenant_id},
+                )
+                .mappings()
+                .one()
+            )
+            payment = (
+                session.execute(
+                    text(
+                        """
+                        SELECT COUNT(*) AS receipt_count,
+                               CAST(COALESCE(SUM(amount_cents), 0) AS BIGINT) AS receipt_cents
+                        FROM std_payments
+                        WHERE tenant_id = :t AND business_date >= CAST(:ps AS date)
+                          AND business_date < CAST(:pe AS date)
+                        """
+                    ),
+                    {
+                        "t": viewer.tenant_id,
+                        "ps": filters.period_start,
+                        "pe": filters.period_end,
+                    },
+                )
+                .mappings()
+                .one()
+            )
+        grouped: dict[str, dict[str, Any]] = {}
+        for row in ar_rows:
+            key = str(row["canonical_key"] or f"customer_id:{row['customer_id']}")
+            bucket = grouped.setdefault(
+                key,
+                {
+                    "store_key": key,
+                    "customer_name": str(row["customer_name"] or key),
+                    "balance_cents": 0,
+                    "snapshot_date": str(row["snapshot_date"]),
+                },
+            )
+            bucket["balance_cents"] += int(row["balance_cents"] or 0)
+        top_debtors = sorted(
+            grouped.values(),
+            key=lambda row: (-int(row["balance_cents"]), str(row["store_key"])),
+        )[:row_limit]
+        bucket_keys = (
+            "bucket_0_30_cents",
+            "bucket_31_60_cents",
+            "bucket_61_90_cents",
+            "bucket_91_plus_cents",
+            "bucket_unknown_cents",
+        )
+        aging_complete = bool(ar_rows) and all(
+            all(row[key] is not None for key in bucket_keys) for row in ar_rows
+        )
+        payment_count = int(allocation["payment_count"] or 0)
+        covered_count = int(allocation["covered_count"] or 0)
+        reconciled_count = int(allocation["reconciled_count"] or 0)
+        allocation_complete = (
+            payment_count > 0
+            and covered_count == payment_count
+            and reconciled_count == payment_count
+        )
+        all_full = bool(ar_rows) and all(row["snapshot_scope"] == "full" for row in ar_rows)
+        ar_balance = sum(int(row["balance_cents"] or 0) for row in ar_rows) if all_full else None
+        snapshot_date = str(ar_rows[0]["snapshot_date"]) if ar_rows else None
+        note_parts = []
+        if not ar_rows:
+            note_parts.append("截至截数日无应收快照，应收总额待核")
+        if ar_rows and not all_full:
+            note_parts.append("最新应收快照含 partial 范围，合计不按全司余额披露")
+        if not aging_complete:
+            note_parts.append("账龄 bucket 未完整接入，账龄覆盖待核")
+        if not allocation_complete:
+            note_parts.append("收款核销未全覆盖或金额未完全勾稽，核销覆盖待核")
+        fee_data = expenses_env.get("data") or {}
+        fee_kpi = fee_data.get("kpi") or {}
+        data = {
+            "period": _period_payload(filters),
+            "ar_summary": {
+                "ar_balance_cents": ar_balance,
+                "snapshot_date": snapshot_date,
+                "customer_count": len(grouped),
+                "aging_coverage_status": "complete" if aging_complete else "pending",
+                "allocation_coverage_status": ("complete" if allocation_complete else "pending"),
+                "note": "；".join(note_parts) or "应收、账龄与核销覆盖完整。",
+            },
+            "top_debtors": top_debtors,
+            "fee_summary": {
+                "total_fee_cents": fee_kpi.get("total_fee_cents"),
+                "fee_sales_ratio_pct": fee_kpi.get("fee_rate_pct"),
+                "payment_receipt_count": int(payment["receipt_count"] or 0),
+                "payment_receipt_cents": int(payment["receipt_cents"] or 0),
+                "fee_mix": list(fee_data.get("fee_mix") or []),
+            },
+            "fee_availability": expenses_env.get("availability"),
+        }
+        _assert_role_clean(data, viewer.role, tool_name="get_ar_and_fee_summary")
+        return _wrap_envelope("get_ar_and_fee_summary", viewer, data)
+
+    # ── 工具 16：业务员人效（复用驾驶舱归属/开单人口径）────────────────────────
+    def get_sales_rep_performance(
+        self,
+        *,
+        period_start: str = "",
+        period_end: str = "",
+        preset: str = "",
+        as_of_date: str = "",
+        rep_name: str = "",
+        top_n: int = 15,
+    ) -> dict[str, Any]:
+        viewer = self._resolve_viewer()
+        row_limit = max(1, min(100, int(top_n)))
+        clean_rep = (rep_name or "").strip()
+        with rls_session(
+            viewer.tenant_id,
+            viewer.user_id,
+            viewer.role,
+            engine=self._eng(),
+            read_only=True,
+            statement_timeout_ms=_MCP_STATEMENT_TIMEOUT_MS,
+        ) as session:
+            filters = _resolve_cockpit_filters(
+                session,
+                viewer,
+                period_start=period_start,
+                period_end=period_end,
+                preset=preset,
+                as_of_date=as_of_date,
+            )
+            efficiency_env = query_efficiency(session, viewer, filters).model_dump(mode="json")
+        eff_data = efficiency_env.get("data") or {}
+        raw_team = dict(eff_data.get("team_kpi") or {})
+        raw_rows = [dict(row) for row in (eff_data.get("rep_rows") or [])]
+        ranking_metric = eff_data.get("ranking_metric")
+        raw_ranking = list(eff_data.get("ranking") or [])
+        ranking_available = (
+            viewer.role != "sales" and ranking_metric is not None and bool(raw_ranking)
+        )
+        ranking_status = (
+            "self_only_no_rank"
+            if viewer.role == "sales"
+            else ("complete" if ranking_available else "待核")
+        )
+        rank_by_rep = (
+            {
+                str(row.get("rep_user_id") or ""): int(row["rank"])
+                for row in raw_ranking
+                if row.get("rank") is not None
+            }
+            if ranking_available
+            else {}
+        )
+        rep_items: list[dict[str, Any]] = []
+        for row in raw_rows:
+            name = str(
+                row.get("rep_display_name") or row.get("rep_name") or row.get("rep_user_id") or ""
+            )
+            if clean_rep and clean_rep not in name:
+                continue
+            rep_id = str(row.get("rep_user_id") or "")
+            rep_items.append(
+                {
+                    "rep_name": name,
+                    "net_sales_cents": row.get("net_sales_cents"),
+                    "order_count": int(row.get("order_count") or 0),
+                    "ordered_stores": int(
+                        row.get("ordered_stores") or row.get("ordered_terminals") or 0
+                    ),
+                    "rank": rank_by_rep.get(rep_id) if ranking_available else None,
+                    "ranking_status": ranking_status,
+                    **(
+                        {
+                            key: row[key]
+                            for key in ("gross_profit_one_cents", "gross_margin_one_pct")
+                            if key in row
+                        }
+                        if viewer.role in FINANCE_ROLES
+                        else {}
+                    ),
+                }
+            )
+        rep_items.sort(
+            key=lambda row: (
+                row["net_sales_cents"] is None,
+                -int(row["net_sales_cents"] or 0),
+                row["rep_name"],
+            )
+        )
+        if viewer.role == "sales":
+            self_row = dict(eff_data.get("self_kpi") or {})
+            raw_team = {
+                "scope": "self",
+                "self_net_sales_cents": self_row.get("net_sales_cents"),
+                "self_order_count": int(self_row.get("order_count") or 0),
+                "self_active_store_count": int(self_row.get("ordered_terminals") or 0),
+                "team_ranking_visible": False,
+            }
+        else:
+            raw_team.update({"scope": "team", "team_ranking_visible": ranking_available})
+        data = {
+            "period": _period_payload(filters),
+            "scope": "self" if viewer.role == "sales" else "team",
+            "team_summary": raw_team,
+            "rep_items": rep_items[:row_limit],
+            "ranking_metric": ranking_metric if ranking_available else None,
+            "ranking_status": ranking_status,
+            "team_ranking_visible": ranking_available,
+            "availability": efficiency_env.get("availability"),
+            "disclosure": efficiency_env.get("disclosure"),
+        }
+        safe_data = _strip_forbidden_keys_for_role(data, viewer.role)
+        _assert_role_clean(safe_data, viewer.role, tool_name="get_sales_rep_performance")
+        return _wrap_envelope("get_sales_rep_performance", viewer, safe_data)
+
+    def _compare_metrics(
+        self,
+        session: Session,
+        viewer: ViewerContext,
+        filters: CockpitFilters,
+        *,
+        brand_keyword: str = "",
+        route_name: str = "",
+    ) -> dict[str, Any]:
+        include_cost = viewer.role in FINANCE_ROLES
+        cte, params = _filtered_sales_base_sql(viewer, filters, include_cost=include_cost)
+        clean_keyword = brand_keyword.strip()
+        clean_route = route_name.strip()
+        line_table = "filtered_lines"
+        if clean_route:
+            cte = _route_scoped_cte(cte)
+            line_table = "scoped_lines"
+        params.update(
+            {
+                "kw": clean_keyword,
+                "kw_like": _ilike_contains(clean_keyword),
+                "route_name": clean_route or None,
+            }
+        )
+        gp_sql = f", {_gp1_agg_select_sql('fl')}" if include_cost else ""
+        unattributed_sql = (
+            """, (SELECT COALESCE(SUM(rl.return_amount), 0)
+                   FROM routed_lines rl
+                  WHERE rl.kind IN ('return', 'gift_return', 'return_header')
+                    AND rl.event_route IS NULL) AS unattributed_return_dec,
+                  (SELECT COUNT(*) FROM routed_lines rl
+                  WHERE rl.kind IN ('return', 'gift_return', 'return_header')
+                    AND rl.event_route IS NULL) AS unattributed_return_lines"""
+            if clean_route
+            else (
+                ", CAST(0 AS numeric) AS unattributed_return_dec"
+                ", CAST(0 AS BIGINT) AS unattributed_return_lines"
+            )
+        )
+        row = (
+            session.execute(
+                text(
+                    f"""
+                    {cte}
+                    SELECT COALESCE(SUM(fl.gross_sale_amount), 0) AS gross_dec,
+                           COALESCE(SUM(fl.return_amount), 0) AS return_dec,
+                           COALESCE(SUM(fl.net_amount), 0) AS net_dec,
+                           COUNT(DISTINCT CASE WHEN fl.kind = 'sale' AND NOT fl.is_reversal
+                                               THEN fl.doc_no END) AS order_count,
+                           COUNT(DISTINCT CASE WHEN fl.kind = 'sale' AND NOT fl.is_reversal
+                                               THEN fl.store_id END) AS active_stores,
+                           COUNT(DISTINCT CASE WHEN fl.kind = 'sale' AND NOT fl.is_reversal
+                                               THEN fl.sku END) AS active_skus
+                           {unattributed_sql}
+                           {gp_sql}
+                    FROM {line_table} fl
+                    WHERE (CAST(:kw AS text) = '' OR fl.product_name ILIKE :kw_like ESCAPE '\\')
+                    """
+                ),
+                params,
+            )
+            .mappings()
+            .one()
+        )
+        ret_cov = return_coverage_for_period(
+            session, viewer.tenant_id, filters.period_start, filters.period_end
+        )
+        has_unallocated_header = False
+        if brand_keyword or filters.sku or filters.category:
+            has_unallocated_header, _, _ = _unallocated_header_return_scope(
+                session, viewer, filters
+            )
+        gross = round_cents_decimal(Decimal(str(row["gross_dec"] or 0)))
+        returns = round_cents_decimal(Decimal(str(row["return_dec"] or 0)))
+        net = round_cents_decimal(Decimal(str(row["net_dec"] or 0)))
+        ret_complete = bool(ret_cov["complete"]) and not has_unallocated_header
+        unattributed_returns = round_cents_decimal(
+            Decimal(str(row["unattributed_return_dec"] or 0))
+        )
+        unattributed_lines = int(row["unattributed_return_lines"] or 0)
+        attribution_status = "partial_route_attribution" if unattributed_lines > 0 else "complete"
+        metrics: dict[str, Any] = {
+            **_period_payload(filters),
+            "gross_sales_cents": gross,
+            "returns_cents": returns if ret_complete else None,
+            "net_sales_cents": net if ret_complete else None,
+            "return_rate_pct": safe_ratio_pct(returns, gross) if ret_complete else None,
+            "order_count": int(row["order_count"] or 0),
+            "active_stores": int(row["active_stores"] or 0),
+            "active_skus": int(row["active_skus"] or 0),
+            "return_coverage_status": (
+                "partial_route_attribution"
+                if attribution_status != "complete"
+                else (
+                    "complete"
+                    if ret_complete
+                    else (
+                        "unallocated_header_returns"
+                        if has_unallocated_header
+                        else ret_cov["status"]
+                    )
+                )
+            ),
+            "unattributed_returns_cents": unattributed_returns,
+            "unattributed_return_lines": unattributed_lines,
+            "attribution_status": attribution_status,
+        }
+        if include_cost:
+            covered = int(row["covered_cost_rows"] or 0)
+            missing = int(row["missing_cost_rows"] or 0)
+            gp1 = round_cents_decimal(Decimal(str(row["gp1_dec"] or 0)))
+            covered_sales = round_cents_decimal(Decimal(str(row["covered_sales_dec"] or 0)))
+            metrics.update(
+                {
+                    "gross_profit_one_cents": gp1 if ret_complete and covered > 0 else None,
+                    "gross_margin_one_pct": (
+                        safe_ratio_pct(gp1, covered_sales) if ret_complete and covered > 0 else None
+                    ),
+                    "covered_cost_rows": covered,
+                    "missing_cost_rows": missing,
+                    "cost_coverage_status": (
+                        "unverified_returns"
+                        if not ret_complete
+                        else (
+                            "none" if covered == 0 else ("partial" if missing > 0 else "complete")
+                        )
+                    ),
+                }
+            )
+        return metrics
+
+    # ── 工具 17：期间环比/自定义与区域、品牌、品类、门店对比 ───────────────────
+    def compare_periods_or_entities(
+        self,
+        *,
+        mode: str,
+        left: str = "",
+        right: str = "",
+        period_start: str = "",
+        period_end: str = "",
+        as_of_date: str = "",
+        baseline_start: str = "",
+        baseline_end: str = "",
+    ) -> dict[str, Any]:
+        viewer = self._resolve_viewer()
+        norm_mode = (mode or "").strip()
+        if norm_mode not in _VALID_COMPARE_MODES:
+            raise ValueError(f"mode 仅支持 {sorted(_VALID_COMPARE_MODES)}")
+        left_value = (left or "").strip()
+        right_value = (right or "").strip()
+        if norm_mode in {"region", "brand_keyword", "category", "store"} and not (
+            left_value and right_value
+        ):
+            raise ValueError(f"mode={norm_mode} 时 left 与 right 均不能为空")
+        with rls_session(
+            viewer.tenant_id,
+            viewer.user_id,
+            viewer.role,
+            engine=self._eng(),
+            read_only=True,
+            statement_timeout_ms=_MCP_STATEMENT_TIMEOUT_MS,
+        ) as session:
+            current = _resolve_cockpit_filters(
+                session,
+                viewer,
+                period_start=period_start,
+                period_end=period_end,
+                as_of_date=as_of_date,
+            )
+            notes: list[str] = [
+                "所有期间均采用左闭右开区间 [period_start, period_end)：含起日、不含止日。"
+            ]
+            right_mtd_metrics: dict[str, Any] | None = None
+            if norm_mode == "period_mom":
+                baseline_ps, baseline_pe = _previous_month_bounds(current)
+                baseline = replace(
+                    current,
+                    period_start=baseline_ps,
+                    period_end=baseline_pe,
+                    as_of_date=(date.fromisoformat(baseline_pe) - timedelta(days=1)).isoformat(),
+                )
+                left_metrics = self._compare_metrics(session, viewer, current)
+                right_metrics = self._compare_metrics(session, viewer, baseline)
+                left_label = f"本期 [{current.period_start}, {current.period_end})"
+                right_label = f"上月整月 [{baseline_ps}, {baseline_pe})"
+                current_ps = date.fromisoformat(current.period_start)
+                current_pe = date.fromisoformat(current.period_end)
+                next_month = (
+                    current_ps.replace(year=current_ps.year + 1, month=1, day=1)
+                    if current_ps.month == 12
+                    else current_ps.replace(month=current_ps.month + 1, day=1)
+                )
+                is_full_month = current_ps.day == 1 and current_pe == next_month
+                if not is_full_month and current_ps.day != 1:
+                    notes.append(
+                        "本期不是月初起算且并非完整自然月；上月整月仅供参照，"
+                        "不自动生成跨月同天数 MTD，避免伪造同口径环比。"
+                    )
+                if not is_full_month and current_ps.day == 1:
+                    elapsed_days = (current_pe - current_ps).days
+                    mtd_start = date.fromisoformat(baseline_ps)
+                    mtd_end = mtd_start + timedelta(days=elapsed_days)
+                    if mtd_end <= date.fromisoformat(baseline_pe):
+                        mtd_filters = replace(
+                            current,
+                            period_start=mtd_start.isoformat(),
+                            period_end=mtd_end.isoformat(),
+                            as_of_date=(mtd_end - timedelta(days=1)).isoformat(),
+                        )
+                        right_mtd_metrics = self._compare_metrics(session, viewer, mtd_filters)
+                        notes.append(
+                            "本期未满整月：除上月整月外，right_mtd_metrics 提供上月同天数 MTD；"
+                            "deltas 按同天数 MTD 计算，避免把半月与整月直接相比。"
+                        )
+            elif norm_mode == "period_custom":
+                if not baseline_start.strip() or not baseline_end.strip():
+                    raise ValueError(
+                        "mode=period_custom 时 baseline_start 与 baseline_end 均不能为空"
+                    )
+                baseline_start_d = _parse_optional_date(baseline_start, "baseline_start")
+                baseline_end_d = _parse_optional_date(baseline_end, "baseline_end")
+                assert baseline_start_d is not None and baseline_end_d is not None
+                if baseline_start_d >= baseline_end_d:
+                    raise ValueError("baseline_start 必须早于 baseline_end")
+                baseline = replace(
+                    current,
+                    period_start=baseline_start_d.isoformat(),
+                    period_end=baseline_end_d.isoformat(),
+                    as_of_date=(baseline_end_d - timedelta(days=1)).isoformat(),
+                )
+                left_metrics = self._compare_metrics(session, viewer, current)
+                right_metrics = self._compare_metrics(session, viewer, baseline)
+                left_label = f"本期 [{current.period_start}, {current.period_end})"
+                right_label = f"基期 [{baseline_start_d}, {baseline_end_d})"
+            else:
+                left_filters = current
+                right_filters = current
+                left_keyword = ""
+                right_keyword = ""
+                if norm_mode == "region":
+                    left_keyword = ""
+                    right_keyword = ""
+                elif norm_mode == "category":
+                    left_filters = replace(current, category=left_value)
+                    right_filters = replace(current, category=right_value)
+                elif norm_mode == "store":
+                    left_filters = replace(current, store_key=left_value)
+                    right_filters = replace(current, store_key=right_value)
+                else:
+                    left_keyword = left_value
+                    right_keyword = right_value
+                    notes.append("品牌按商品名称子串匹配；无 SKU 的单头退货不强行分摊到品牌。")
+                left_metrics = self._compare_metrics(
+                    session,
+                    viewer,
+                    left_filters,
+                    brand_keyword=left_keyword,
+                    route_name=left_value if norm_mode == "region" else "",
+                )
+                right_metrics = self._compare_metrics(
+                    session,
+                    viewer,
+                    right_filters,
+                    brand_keyword=right_keyword,
+                    route_name=right_value if norm_mode == "region" else "",
+                )
+                left_label = f"{left_value}（本期 [{current.period_start}, {current.period_end})）"
+                right_label = (
+                    f"{right_value}（本期 [{current.period_start}, {current.period_end})）"
+                )
+                if norm_mode == "region":
+                    notes.append(
+                        "销售按本单 route_name 归属；退货按退货日前最近一张确认订单的"
+                        "事件时线路归属，同店跨线路不会整店重复计入。"
+                    )
+                    if int(left_metrics["unattributed_return_lines"]) > 0:
+                        unattr_yuan = Decimal(int(left_metrics["unattributed_returns_cents"])) / 100
+                        notes.append(
+                            f"本期间另有 {unattr_yuan:.2f} 元"
+                            f"（{left_metrics['unattributed_return_lines']} 行）"
+                            "无法归属具体线路的退货未计入各线路，各线路之和不等于全公司总计。"
+                        )
+        entity_mode = norm_mode in {"region", "brand_keyword", "category", "store"}
+        left_matched = not entity_mode or bool(
+            int(left_metrics["order_count"]) > 0 or int(left_metrics["active_skus"]) > 0
+        )
+        right_matched = not entity_mode or bool(
+            int(right_metrics["order_count"]) > 0 or int(right_metrics["active_skus"]) > 0
+        )
+        if entity_mode:
+            amount_keys = (
+                "gross_sales_cents",
+                "returns_cents",
+                "net_sales_cents",
+                "return_rate_pct",
+                "gross_profit_one_cents",
+                "gross_margin_one_pct",
+            )
+            for matched, metrics in ((left_matched, left_metrics), (right_matched, right_metrics)):
+                metrics["matched"] = matched
+                if not matched:
+                    for key in amount_keys:
+                        if key in metrics:
+                            metrics[key] = None
+        delta_right = right_mtd_metrics if right_mtd_metrics is not None else right_metrics
+        left_net = left_metrics.get("net_sales_cents")
+        right_net = delta_right.get("net_sales_cents")
+        net_diff = (
+            int(left_net) - int(right_net)
+            if left_net is not None and right_net is not None
+            else None
+        )
+        left_rate = left_metrics.get("return_rate_pct")
+        right_rate = delta_right.get("return_rate_pct")
+        deltas: dict[str, Any] = {
+            "net_sales_diff_cents": net_diff,
+            "net_sales_pct": safe_ratio_pct(net_diff, int(right_net))
+            if net_diff is not None and right_net is not None
+            else None,
+            "return_rate_diff_pp": (
+                round(float(left_rate) - float(right_rate), 2)
+                if left_rate is not None and right_rate is not None
+                else None
+            ),
+            "order_count_diff": (
+                int(left_metrics["order_count"]) - int(delta_right["order_count"])
+                if left_matched and right_matched
+                else None
+            ),
+            "active_stores_diff": (
+                int(left_metrics["active_stores"]) - int(delta_right["active_stores"])
+                if left_matched and right_matched
+                else None
+            ),
+        }
+        if viewer.role in FINANCE_ROLES:
+            left_gp = left_metrics.get("gross_profit_one_cents")
+            right_gp = delta_right.get("gross_profit_one_cents")
+            deltas["gross_profit_one_diff_cents"] = (
+                int(left_gp) - int(right_gp)
+                if left_gp is not None and right_gp is not None
+                else None
+            )
+        data: dict[str, Any] = {
+            "mode": norm_mode,
+            "period_semantics": "[period_start, period_end)，含起日、不含止日",
+            "matched": left_matched and right_matched,
+            "left_label": left_label,
+            "right_label": right_label,
+            "left_metrics": left_metrics,
+            "right_metrics": right_metrics,
+            "deltas": deltas,
+            "notes": notes,
+        }
+        if norm_mode == "region":
+            data.update(
+                {
+                    "unattributed_returns_cents": left_metrics["unattributed_returns_cents"],
+                    "unattributed_return_lines": left_metrics["unattributed_return_lines"],
+                    "attribution_status": left_metrics["attribution_status"],
+                }
+            )
+        if right_mtd_metrics is not None:
+            data["right_mtd_metrics"] = right_mtd_metrics
+        safe_data = _strip_forbidden_keys_for_role(data, viewer.role)
+        _assert_role_clean(safe_data, viewer.role, tool_name="compare_periods_or_entities")
+        return _wrap_envelope("compare_periods_or_entities", viewer, safe_data)
+
+    # ── 工具 18：全库同步与本期数据完整性审计 ────────────────────────────────
+    def get_data_completeness_audit(
+        self,
+        *,
+        period_start: str = "",
+        period_end: str = "",
+        as_of_date: str = "",
+    ) -> dict[str, Any]:
+        viewer = self._resolve_viewer()
+        is_finance = viewer.role in FINANCE_ROLES
+        with rls_session(
+            viewer.tenant_id,
+            viewer.user_id,
+            viewer.role,
+            engine=self._eng(),
+            read_only=True,
+            statement_timeout_ms=_MCP_STATEMENT_TIMEOUT_MS,
+        ) as session:
+            filters = _resolve_cockpit_filters(
+                session,
+                viewer,
+                period_start=period_start,
+                period_end=period_end,
+                as_of_date=as_of_date,
+            )
+            sync_row = (
+                session.execute(
+                    text(
+                        """
+                        WITH docs AS (
+                            SELECT business_date, doc_no, 'sale' AS kind
+                            FROM std_sales_orders
+                            WHERE tenant_id = :t AND order_status = 'confirmed'
+                              AND NOT is_reversal
+                            UNION ALL
+                            SELECT business_date, doc_no, 'return' AS kind
+                            FROM std_returns
+                            WHERE tenant_id = :t AND return_status = 'confirmed'
+                              AND NOT is_reversal
+                        )
+                        SELECT MIN(business_date)::text AS min_date,
+                               MAX(business_date)::text AS max_date,
+                               COUNT(DISTINCT business_date) AS business_days,
+                               COUNT(*) FILTER (WHERE kind = 'sale') AS confirmed_orders,
+                               COUNT(*) FILTER (WHERE kind = 'return') AS confirmed_returns
+                        FROM docs
+                        """
+                    ),
+                    {"t": viewer.tenant_id},
+                )
+                .mappings()
+                .one()
+            )
+            customer_count = int(
+                session.scalar(
+                    text(
+                        "SELECT COUNT(DISTINCT canonical_key) FROM v_canonical_customers"
+                        " WHERE tenant_id = :t"
+                    ),
+                    {"t": viewer.tenant_id},
+                )
+                or 0
+            )
+            ret_cov = return_coverage_for_period(
+                session, viewer.tenant_id, filters.period_start, filters.period_end
+            )
+            period_summary = _compute_period_summary(session, viewer, filters)
+            inventory = _latest_inventory_coverage(
+                session,
+                viewer.tenant_id,
+                date.fromisoformat(filters.as_of_date),
+                include_cost=is_finance,
+            )
+            ar_ap: dict[str, Any] = {}
+            if is_finance:
+                ar_row = (
+                    session.execute(
+                        text(
+                            """
+                            WITH latest_day AS (
+                                SELECT MAX(snapshot_date) AS snapshot_date
+                                FROM std_ar_snapshots
+                                WHERE tenant_id = :t AND snapshot_date <= CAST(:as_of AS date)
+                            )
+                            SELECT COUNT(*) AS row_count,
+                                   BOOL_AND(
+                                       s.bucket_0_30_cents IS NOT NULL
+                                       AND s.bucket_31_60_cents IS NOT NULL
+                                       AND s.bucket_61_90_cents IS NOT NULL
+                                       AND s.bucket_91_plus_cents IS NOT NULL
+                                       AND s.bucket_unknown_cents IS NOT NULL
+                                   ) AS aging_complete,
+                                   BOOL_AND(s.snapshot_scope = 'full') AS full_scope
+                            FROM std_ar_snapshots s
+                            JOIN latest_day ld ON ld.snapshot_date = s.snapshot_date
+                            WHERE s.tenant_id = :t
+                            """
+                        ),
+                        {"t": viewer.tenant_id, "as_of": filters.as_of_date},
+                    )
+                    .mappings()
+                    .one()
+                )
+                allocation_row = (
+                    session.execute(
+                        text(
+                            """
+                            SELECT COUNT(DISTINCT p.payment_id) AS payment_count,
+                                   COUNT(DISTINCT a.payment_id) AS allocated_count
+                            FROM std_payments p
+                            LEFT JOIN std_payment_allocations a
+                              ON a.tenant_id = p.tenant_id AND a.payment_id = p.payment_id
+                            WHERE p.tenant_id = :t
+                            """
+                        ),
+                        {"t": viewer.tenant_id},
+                    )
+                    .mappings()
+                    .one()
+                )
+                ap_row = (
+                    session.execute(
+                        text(
+                            """
+                            WITH latest_day AS (
+                                SELECT MAX(snapshot_date) AS snapshot_date
+                                FROM std_ap_snapshots
+                                WHERE tenant_id = :t AND snapshot_date <= CAST(:as_of AS date)
+                            )
+                            SELECT COUNT(*) AS row_count,
+                                   BOOL_AND(
+                                       s.maturity_source = 'erp_native'
+                                       AND s.overdue_cents IS NOT NULL
+                                       AND s.due_7d_cents IS NOT NULL
+                                       AND s.due_30d_cents IS NOT NULL
+                                       AND s.due_later_cents IS NOT NULL
+                                       AND s.due_unknown_cents IS NOT NULL
+                                   ) AS maturity_complete
+                            FROM std_ap_snapshots s
+                            JOIN latest_day ld ON ld.snapshot_date = s.snapshot_date
+                            WHERE s.tenant_id = :t
+                            """
+                        ),
+                        {"t": viewer.tenant_id, "as_of": filters.as_of_date},
+                    )
+                    .mappings()
+                    .one()
+                )
+                payment_count = int(allocation_row["payment_count"] or 0)
+                allocated_count = int(allocation_row["allocated_count"] or 0)
+                ar_ap = {
+                    "ar_aging_coverage_status": (
+                        "complete"
+                        if int(ar_row["row_count"] or 0) > 0 and ar_row["aging_complete"]
+                        else "pending"
+                    ),
+                    "ar_snapshot_scope_status": (
+                        "complete"
+                        if int(ar_row["row_count"] or 0) > 0 and ar_row["full_scope"]
+                        else "pending"
+                    ),
+                    "payment_allocation_coverage_status": (
+                        "complete"
+                        if payment_count > 0 and allocated_count == payment_count
+                        else "pending"
+                    ),
+                    "ap_maturity_coverage_status": (
+                        "complete"
+                        if int(ap_row["row_count"] or 0) > 0 and ap_row["maturity_complete"]
+                        else "pending"
+                    ),
+                }
+        pending_reasons: list[str] = []
+        if int(sync_row["confirmed_orders"] or 0) == 0:
+            pending_reasons.append("当前可见范围无已确认非红冲销售订单，销售同步覆盖待核")
+        if not bool(ret_cov["complete"]):
+            pending_reasons.append(str(ret_cov.get("note") or "本期退货覆盖待核"))
+        if is_finance and period_summary.get("cost_coverage_status") != "complete":
+            pending_reasons.append(
+                f"本期成本覆盖为 {period_summary.get('cost_coverage_status')}，"
+                f"缺成本 {int(period_summary.get('missing_cost_rows') or 0)} 行，未按 0 估算"
+            )
+        if int(inventory["missing_expiry_rows"] or 0) > 0:
+            pending_reasons.append(str(inventory["note"]))
+        if int(inventory["total_rows"] or 0) == 0:
+            pending_reasons.append("无最新有效库存快照，库存效期与成本覆盖待核")
+        if is_finance:
+            for key, value in ar_ap.items():
+                if value != "complete":
+                    pending_reasons.append(f"{key}=pending，相关账龄/到期/核销明细未完整接入")
+        period_coverage: dict[str, Any] = {
+            "period_start": filters.period_start,
+            "period_end": filters.period_end,
+            "return_coverage_status": (
+                "complete" if bool(ret_cov["complete"]) else ret_cov["status"]
+            ),
+            "cost_coverage_status": (
+                period_summary.get("cost_coverage_status") if is_finance else None
+            ),
+            "covered_cost_rows": (
+                int(period_summary.get("covered_cost_rows") or 0) if is_finance else None
+            ),
+            "total_cost_rows": (
+                int(period_summary.get("total_cost_rows") or 0) if is_finance else None
+            ),
+            "missing_cost_rows": (
+                int(period_summary.get("missing_cost_rows") or 0) if is_finance else None
+            ),
+        }
+        data = {
+            "sync_span": {
+                "min_date": sync_row["min_date"],
+                "max_date": sync_row["max_date"],
+                "business_days": int(sync_row["business_days"] or 0),
+                "confirmed_orders": int(sync_row["confirmed_orders"] or 0),
+                "confirmed_returns": int(sync_row["confirmed_returns"] or 0),
+                "customer_count": customer_count,
+            },
+            "period_coverage": period_coverage,
+            "inventory_expiry_coverage": inventory,
+            "ar_ap_coverage": ar_ap,
+            "pending_reasons": pending_reasons,
+        }
+        safe_data = _strip_forbidden_keys_for_role(data, viewer.role)
+        _assert_role_clean(safe_data, viewer.role, tool_name="get_data_completeness_audit")
+        return _wrap_envelope("get_data_completeness_audit", viewer, safe_data)
 
 
 __all__ = ["ZERO_EGRESS_BLOCKED_CODE", "ShangmaoMcpToolset", "ZeroEgressBlockedError"]

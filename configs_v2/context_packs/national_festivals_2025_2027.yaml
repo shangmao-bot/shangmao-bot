@@ -1,0 +1,186 @@
+# 商贸Bot WO-58：离线法定假日与区域节庆情境包（100% 离线零出网）
+# 用途：真假停购排噪宽限。仅结合门店自身采购周期顺延停购观察宽限期，绝不联网、不拉取任何外部天气/地理编码。
+# 说明：法定长假日期为 2025–2027 参考口径；区域情境包为四类中性模板，实际片区归属由运营在
+#       distill_area_context_configs 里按 area_key 绑定，本文件只提供离线兜底，缺表时优雅回退。
+
+calendar_data_version: "2026.12"
+
+national_festivals:
+  # ---- 2025 ----
+  - key: new_year_2025
+    name: 元旦
+    start_date: "2025-01-01"
+    end_date: "2025-01-01"
+    grace_days: 1
+  - key: spring_festival_2025
+    name: 春节
+    start_date: "2025-01-28"
+    end_date: "2025-02-04"
+    grace_days: 3
+  - key: qingming_2025
+    name: 清明节
+    start_date: "2025-04-04"
+    end_date: "2025-04-06"
+    grace_days: 1
+  - key: labor_day_2025
+    name: 五一
+    start_date: "2025-05-01"
+    end_date: "2025-05-05"
+    grace_days: 2
+  - key: dragon_boat_2025
+    name: 端午
+    start_date: "2025-05-31"
+    end_date: "2025-06-02"
+    grace_days: 1
+  - key: mid_autumn_2025
+    name: 中秋
+    start_date: "2025-10-06"
+    end_date: "2025-10-06"
+    grace_days: 1
+  - key: national_day_2025
+    name: 国庆
+    start_date: "2025-10-01"
+    end_date: "2025-10-08"
+    grace_days: 3
+  # ---- 2026 ----
+  - key: new_year_2026
+    name: 元旦
+    start_date: "2026-01-01"
+    end_date: "2026-01-03"
+    grace_days: 1
+  - key: spring_festival_2026
+    name: 春节
+    start_date: "2026-02-15"
+    end_date: "2026-02-23"
+    grace_days: 3
+  - key: qingming_2026
+    name: 清明节
+    start_date: "2026-04-04"
+    end_date: "2026-04-06"
+    grace_days: 1
+  - key: labor_day_2026
+    name: 五一
+    start_date: "2026-05-01"
+    end_date: "2026-05-05"
+    grace_days: 2
+  - key: dragon_boat_2026
+    name: 端午
+    start_date: "2026-06-19"
+    end_date: "2026-06-21"
+    grace_days: 1
+  - key: mid_autumn_2026
+    name: 中秋
+    start_date: "2026-09-25"
+    end_date: "2026-09-27"
+    grace_days: 1
+  - key: national_day_2026
+    name: 国庆
+    start_date: "2026-10-01"
+    end_date: "2026-10-07"
+    grace_days: 3
+  # ---- 2027 ----
+  - key: new_year_2027
+    name: 元旦
+    start_date: "2027-01-01"
+    end_date: "2027-01-03"
+    grace_days: 1
+  - key: spring_festival_2027
+    name: 春节
+    start_date: "2027-02-05"
+    end_date: "2027-02-12"
+    grace_days: 3
+  - key: qingming_2027
+    name: 清明节
+    start_date: "2027-04-04"
+    end_date: "2027-04-06"
+    grace_days: 1
+  - key: labor_day_2027
+    name: 五一
+    start_date: "2027-05-01"
+    end_date: "2027-05-05"
+    grace_days: 2
+  - key: dragon_boat_2027
+    name: 端午
+    start_date: "2027-06-09"
+    end_date: "2027-06-11"
+    grace_days: 1
+  - key: mid_autumn_2027
+    name: 中秋
+    start_date: "2027-09-15"
+    end_date: "2027-09-17"
+    grace_days: 1
+  - key: national_day_2027
+    name: 国庆
+    start_date: "2027-10-01"
+    end_date: "2027-10-07"
+    grace_days: 3
+
+# 四类区域情境模板（中性命名，仅离线排噪语义）
+regional_contexts:
+  east_central_monsoon:
+    code: east_central_monsoon
+    name: 东中部季风区
+    description: 梅雨与盛夏集中降雨，节庆以春节、端午、中秋为主
+    default_grace_days: 2
+    optional_festivals:
+      - key: university_winter_vacation
+        name: 高校寒假窗口
+        months: [1, 2]
+        grace_days: 2
+      - key: university_summer_vacation
+        name: 高校暑假窗口
+        months: [7, 8]
+        grace_days: 2
+      - key: market_day
+        name: 赶集日
+        months: []
+        grace_days: 0
+        note: 赶集周期按片区实际由运营配置，此处仅作离线占位
+  south_coastal_typhoon:
+    code: south_coastal_typhoon
+    name: 南部沿海台风区
+    description: 夏秋台风季降雨集中，节庆以春节、端午、中秋为主
+    default_grace_days: 3
+    optional_festivals:
+      - key: typhoon_season
+        name: 台风季窗口
+        months: [7, 8, 9]
+        grace_days: 3
+      - key: market_day
+        name: 赶集日
+        months: []
+        grace_days: 0
+        note: 赶集周期按片区实际由运营配置，此处仅作离线占位
+  north_severe_winter:
+    code: north_severe_winter
+    name: 北部严寒越冬区
+    description: 冬季严寒与降雪影响配送，节庆以春节、元旦为主
+    default_grace_days: 2
+    optional_festivals:
+      - key: severe_winter
+        name: 严寒越冬窗口
+        months: [12, 1]
+        grace_days: 3
+      - key: university_winter_vacation
+        name: 高校寒假窗口
+        months: [1, 2]
+        grace_days: 2
+  plateau_dry_wet_tourism:
+    code: plateau_dry_wet_tourism
+    name: 高原干湿季文旅区
+    description: 干湿季分明，旺季客流与节庆节点叠加
+    default_grace_days: 2
+    optional_festivals:
+      - key: march_street_fair
+        name: 三月街
+        months: [4]
+        grace_days: 2
+      - key: torch_festival
+        name: 火把节
+        months: [7, 8]
+        grace_days: 2
+      - key: market_day
+        name: 赶集日
+        months: []
+        grace_days: 0
+        note: 赶集周期按片区实际由运营配置，此处仅作离线占位

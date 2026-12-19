@@ -19,7 +19,7 @@ SCM_COST_ROLES: frozenset[str] = frozenset({"boss", "finance", "scm", "admin"})
 STAFF_ROLE_SET: frozenset[str] = frozenset(STAFF_ROLES)
 ALL_ROLES: frozenset[str] = STAFF_ROLE_SET | {"sales"}
 
-# 11 个驾驶舱视角与允许岗位矩阵
+# 12 个驾驶舱视角与允许岗位矩阵
 TAB_ROLES: dict[str, frozenset[str]] = {
     "overview": ALL_ROLES,
     "target-profit": ALL_ROLES,
@@ -32,6 +32,8 @@ TAB_ROLES: dict[str, frozenset[str]] = {
     "procurement": STAFF_ROLE_SET,
     "fulfillment": STAFF_ROLE_SET,
     "expenses-roi": FINANCE_ROLES,
+    # 商圈洞察含毛利四象限与同商圈缺口，仅管理岗可见（sales 直接 403）
+    "distill-insights": STAFF_ROLE_SET,
 }
 
 # 按敏感度分档的键名片段（用于纵深防御扫雷，扫描投影前的原始载荷）

@@ -230,8 +230,10 @@ def test_wo28a_role_rls_penetration_and_metrics_consistency(
     assert boss_client.get("/cockpit", headers=bh).status_code == 200
 
     boot = boss_client.get("/api/workbench/bootstrap", headers=bh).json()
-    assert len(boot["tabs"]) == 11
+    # WO-58 新增「商圈洞察」页签（仅管理岗可见）：boss 可见页签 11 -> 12
+    assert len(boot["tabs"]) == 12
     assert boot["coverage_summary"] is not None
+    assert "distill-insights" in {tab["id"] for tab in boot["tabs"]}
 
     ov = boss_client.get("/api/workbench/overview", headers=bh).json()
     wk = boss_client.get("/api/workbench/weekly", headers=bh).json()
@@ -268,6 +270,8 @@ def test_wo28a_role_rls_penetration_and_metrics_consistency(
     ops_boot = ops_client.get("/api/workbench/bootstrap", headers=oh).json()
     ops_tab_ids = {x["id"] for x in ops_boot["tabs"]}
     assert "finance" not in ops_tab_ids and "expenses-roi" not in ops_tab_ids
+    # ops 可见页签 9 -> 10（含 WO-58「商圈洞察」）
+    assert len(ops_boot["tabs"]) == 10 and "distill-insights" in ops_tab_ids
     ops_ef = ops_client.get("/api/workbench/efficiency", headers=oh).json()
     assert "team_gross_profit_one_cents" not in ops_ef["data"]["team_kpi"]
     assert all("gross_profit_one_cents" not in r for r in ops_ef["data"]["rep_rows"])

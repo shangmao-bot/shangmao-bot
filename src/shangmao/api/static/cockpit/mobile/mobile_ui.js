@@ -167,11 +167,13 @@
     fulfillment: "仓配与盘点",
     "expenses-roi": "费用与返利",
     "data-ontology": "数据健康",
+    "distill-insights": "商圈与卖进",
   };
 
   const BIZ_TAB_DESCS = {
     "target-profit": "品牌任务达成、前台毛利标准、厂投底线与个人进度",
     weekly: "自然周节奏、残周日均折算与下滑预警",
+    "distill-insights": "可卖进选品池、同商圈补货缺口与节雨排噪停购抢救",
     efficiency: "团队与个人开单产出、开单率与单店产值",
     finance: "毛利一/毛利二瀑布桥、区域毛利与客户应收",
     procurement: "缺货/积压/临期预警、库存周转与采购单",

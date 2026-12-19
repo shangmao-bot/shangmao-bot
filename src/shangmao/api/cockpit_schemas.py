@@ -151,6 +151,8 @@ class BootstrapResponse(BaseModel):
     user_id: str
     is_demo: bool
     can_write_ontology: bool
+    # 当前访问身份是否为只读 API 令牌：前端据此禁用一切写按钮并给出中文提示
+    read_only_token: bool = False
     tabs: list[TabDescriptor]
     filters: FilterOptions
     coverage_summary: dict[str, Any] | None = None
@@ -313,10 +315,33 @@ class AdvisorScope(BaseModel):
     forbid_polish: bool = False
 
 
+class AdvisorChatHistoryItem(BaseModel):
+    """WO-60 Harness 多轮上下文：仅承载当前角色视角的纯文本历史（切角色/清屏即清空）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=1500)
+
+
+class AdvisorToolTraceItem(BaseModel):
+    """WO-60 Harness 本轮工具调用轨迹：只含工具名、展示标签、耗时与确定性摘要，不回传原始明细。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tool: str = Field(min_length=1, max_length=80)
+    label: str = Field(default="", max_length=40)
+    ok: bool = True
+    duration_ms: int = Field(default=0, ge=0)
+    args: dict[str, Any] = Field(default_factory=dict)
+    summary: str = Field(default="", max_length=120)
+
+
 class AdvisorChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     message: str = Field(min_length=1, max_length=600)
+    chat_history: list[AdvisorChatHistoryItem] = Field(default_factory=list, max_length=12)
     intent: str | None = Field(default=None, max_length=40)
     demo_role_focus: Literal["boss", "ops", "finance", "scm", "sales"] | None = None
     role_lens: Literal["boss", "finance", "sales", "ops", "scm"] | None = None
@@ -360,6 +385,7 @@ class AdvisorChatResponse(BaseModel):
         "cloud_expert_pending",
         "cloud_expert_verified",
         "byok_verified",
+        "byok_harness",
     ]
     role: str
     role_label: str
@@ -368,6 +394,7 @@ class AdvisorChatResponse(BaseModel):
     bullets: list[str] = Field(default_factory=list)
     doc_refs: list[AdvisorDocRef] = Field(default_factory=list)
     actions: list[AdvisorAction] = Field(default_factory=list)
+    tool_trace: list[AdvisorToolTraceItem] = Field(default_factory=list)
     suggestions: list[AdvisorSuggestion] = Field(default_factory=list)
     disclosure: str = ""
     diagnosis_snapshot_id: str | None = None
@@ -431,6 +458,9 @@ class CloudAdvisorByokRequest(BaseModel):
     allow_local_ollama: bool = False
     allow_freeform_ollama: bool = False
     allow_loopback_under_zero_egress: bool = False
+    # WO-60：智能工具查账（Harness）默认关闭；开启必须同时勾选明文查账结果外发知情同意
+    harness_enabled: bool = False
+    harness_plaintext_consent: bool = False
 
 
 class CloudAdvisorByokTestRequest(BaseModel):
@@ -444,3 +474,17 @@ class CloudAdvisorByokTestRequest(BaseModel):
     api_key: str | None = Field(default=None, max_length=512)
     allow_local_ollama: bool = False
     allow_loopback_under_zero_egress: bool = False
+
+
+class ExpertMembershipActivateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    subscription_code: str = Field(min_length=8, max_length=512)
+    mcp_base_url: str = Field(default="", max_length=256)
+    consent_accepted: bool = False
+
+
+class ExpertMembershipToggleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool

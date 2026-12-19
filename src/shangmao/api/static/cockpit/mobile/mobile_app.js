@@ -8,6 +8,10 @@
   const Views = () => global.SMBMobileViews;
   const Mods = () => global.SMBMobileModules;
 
+  const VISIT_CARDS_VIEW = "visit-cards";
+  // 虚拟视图：不在 boot.tabs 里，但全岗位可用，数据范围由接口按身份收窄
+  const VIRTUAL_VIEWS = new Set([VISIT_CARDS_VIEW]);
+
   const PRIMARY_NAV_IDS = new Set(["overview", "operations", "products", "modules", "more"]);
   const MORE_SUBVIEWS = new Set([
     "target-profit",
@@ -20,7 +24,7 @@
     "data-ontology",
   ]);
   const WH_SUPPORTED_TABS = new Set(["procurement", "fulfillment"]);
-  const SCOPE_UNSUPPORTED_VIEWS = new Set(["target-profit", "alerts", "data-ontology"]);
+  const SCOPE_UNSUPPORTED_VIEWS = new Set(["target-profit", "alerts", "data-ontology", "visit-cards"]);
 
   function isWarehouseSupported(viewId) {
     return WH_SUPPORTED_TABS.has(viewId) || String(viewId || "").startsWith("m:");
@@ -114,12 +118,13 @@
     const dotEl = $("m-filter-dot");
 
     const v = state.activeView;
-    const isSubPage = MORE_SUBVIEWS.has(v) || v.startsWith("m:");
+    const isSubPage = MORE_SUBVIEWS.has(v) || v.startsWith("m:") || VIRTUAL_VIEWS.has(v);
     if (backBtn) backBtn.classList.toggle("hidden", !isSubPage);
 
     if (titleEl) {
       if (v === "modules") titleEl.textContent = "我的模块";
       else if (v === "more") titleEl.textContent = "更多经营视角";
+      else if (v === VISIT_CARDS_VIEW) titleEl.textContent = "顺路三卡";
       else if (v.startsWith("m:")) {
         const slug = v.slice(2);
         const mod = ((state.boot && state.boot.custom_modules) || []).find((m) => m.slug === slug);
@@ -130,7 +135,8 @@
     }
 
     if (subEl) {
-      if (state.periodMode === "7d") subEl.textContent = "统计范围：近 7 天";
+      if (v === VISIT_CARDS_VIEW) subEl.textContent = "一店三卡 · 整店异常已归并";
+      else if (state.periodMode === "7d") subEl.textContent = "统计范围：近 7 天";
       else if (state.periodMode === "30d") subEl.textContent = "统计范围：近 30 天";
       else if (state.filters.period_start && state.filters.period_end) {
         const endDate = API().addDays(state.filters.period_end, -1);
@@ -145,7 +151,7 @@
     }
 
     if (stripEl) {
-      stripEl.classList.toggle("hidden", v === "more" || v === "modules");
+      stripEl.classList.toggle("hidden", v === "more" || v === "modules" || v === VISIT_CARDS_VIEW);
     }
 
     document.querySelectorAll(".m-preset-btn").forEach((btn) => {
@@ -159,7 +165,8 @@
     }
 
     // 底部 5 格高亮
-    const activeBottom = MORE_SUBVIEWS.has(v) ? "more" : v.startsWith("m:") ? "modules" : v;
+    const activeBottom =
+      MORE_SUBVIEWS.has(v) || VIRTUAL_VIEWS.has(v) ? "more" : v.startsWith("m:") ? "modules" : v;
     document.querySelectorAll(".m-tab-btn").forEach((btn) => {
       btn.classList.toggle("on", btn.dataset.nav === activeBottom);
     });
@@ -478,6 +485,9 @@
       },
       goTab: (tabId) => goView(tabId),
       reload: () => loadActiveView(),
+      get activeView() {
+        return state.activeView;
+      },
       refreshModules: async (targetSlug, openTarget) => {
         const res = await API().get("/api/workbench/modules");
         if (state.boot) {
@@ -494,7 +504,14 @@
   }
 
   function goView(viewId) {
-    if (!viewId.startsWith("m:") && viewId !== "modules" && viewId !== "more" && state.boot && Array.isArray(state.boot.tabs)) {
+    if (
+      !viewId.startsWith("m:") &&
+      viewId !== "modules" &&
+      viewId !== "more" &&
+      !VIRTUAL_VIEWS.has(viewId) &&
+      state.boot &&
+      Array.isArray(state.boot.tabs)
+    ) {
       const targetTab = state.boot.tabs.find((t) => t.id === viewId);
       if (!targetTab) {
         UI().showToast("当前岗位无权访问该视角");
@@ -507,7 +524,7 @@
     }
     if (PRIMARY_NAV_IDS.has(viewId)) {
       state.parentNav = viewId;
-    } else if (MORE_SUBVIEWS.has(viewId)) {
+    } else if (MORE_SUBVIEWS.has(viewId) || VIRTUAL_VIEWS.has(viewId)) {
       state.parentNav = "more";
     } else if (viewId.startsWith("m:")) {
       state.parentNav = "modules";
@@ -531,6 +548,9 @@
     if (view === "more") {
       renderDisclosure(null);
       Views().renderMoreHub(main, ctx);
+      if (global.SMBMobileVisitCards) {
+        global.SMBMobileVisitCards.decorateMoreHub(main, ctx);
+      }
       return;
     }
     if (view === "modules") {
@@ -590,13 +610,28 @@
         return;
       }
 
+      if (view === VISIT_CARDS_VIEW) {
+        renderDisclosure(null);
+        const Cards = global.SMBMobileVisitCards;
+        if (Cards && typeof Cards.renderView === "function") {
+          await Cards.renderView(main, ctx);
+        } else {
+          main.replaceChildren(UI().el("div", "m-empty", "顺路三卡组件尚未就绪，请刷新后重试。"));
+        }
+        return;
+      }
+
       const env = await API().get(`/api/workbench/${view}`, state.filters);
       if (seq !== requestSeq || state.activeView !== view) return;
       renderDisclosure(env.disclosure);
 
       const v = Views();
-      if (view === "overview") v.renderOverview(main, env, ctx);
-      else if (view === "operations") v.renderOperations(main, env, ctx);
+      if (view === "overview") {
+        v.renderOverview(main, env, ctx);
+        if (global.SMBMobileVisitCards) {
+          global.SMBMobileVisitCards.injectOverviewEntry(main, ctx);
+        }
+      } else if (view === "operations") v.renderOperations(main, env, ctx);
       else if (view === "products") v.renderProducts(main, env, ctx);
       else if (view === "weekly" && v.renderWeekly) v.renderWeekly(main, env, ctx);
       else if (view === "efficiency" && v.renderEfficiency) v.renderEfficiency(main, env, ctx);
@@ -610,8 +645,9 @@
     } catch (err) {
       if (seq !== requestSeq || state.activeView !== view) return;
       if (redirectToLoginIfUnauth(err)) return;
+      const viewLabel = view === VISIT_CARDS_VIEW ? "顺路三卡" : UI().bizTabTitle(view);
       const box = UI().el("div", "m-miss-box");
-      box.appendChild(UI().el("h4", "", `无法加载「${UI().bizTabTitle(view)}」`));
+      box.appendChild(UI().el("h4", "", `无法加载「${viewLabel}」`));
       box.appendChild(UI().el("p", "", err && err.message ? err.message : String(err)));
       main.replaceChildren(box);
     }
@@ -739,7 +775,7 @@
     if (backBtn) {
       backBtn.addEventListener("click", () => {
         if (state.activeView.startsWith("m:")) goView("modules");
-        else if (MORE_SUBVIEWS.has(state.activeView)) goView("more");
+        else if (MORE_SUBVIEWS.has(state.activeView) || VIRTUAL_VIEWS.has(state.activeView)) goView("more");
         else goView("overview");
       });
     }
@@ -804,7 +840,7 @@
               openMobileAlertsSheet();
               return;
             }
-            if (PRIMARY_NAV_IDS.has(tabId) || MORE_SUBVIEWS.has(tabId)) {
+            if (PRIMARY_NAV_IDS.has(tabId) || MORE_SUBVIEWS.has(tabId) || VIRTUAL_VIEWS.has(tabId)) {
               goView(tabId);
               return;
             }

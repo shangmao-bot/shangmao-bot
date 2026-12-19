@@ -1,4 +1,4 @@
-"""V21-WO-10 契约测试：个人只读 API Token、商贸Bot 只读 MCP 10 大工具、权限硬隔离与即时吊销。"""
+"""V21-WO-10 契约测试：个人只读 API Token、商贸Bot 只读 MCP 18 工具、权限硬隔离与即时吊销。"""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from shangmao.auth.api_tokens import lookup_api_token
 from shangmao.auth.rate_limit import get_login_rate_limiter
 from shangmao.auth.service import create_user_account
 from shangmao.mcp_server.server import create_shangmao_mcp_server
-from shangmao.mcp_server.tools import ShangmaoMcpToolset
+from shangmao.mcp_server.tools import ALL_MCP_TOOL_NAMES, ShangmaoMcpToolset
 from shangmao.updater.trust import generate_ed25519_keypair
 from tests.contract.test_v21_wo07_board_pack_hotfix_contract import (
     EXAMPLES_DIR,
@@ -29,19 +29,7 @@ from tests.contract.test_v21_wo07_board_pack_hotfix_contract import (
 pytestmark = pytest.mark.contract
 _CSRF = {"X-SMB-CSRF": "1"}
 
-_EXPECTED_10_TOOLS = {
-    "get_company_overview",
-    "get_weekly_trend",
-    "get_gross_margin_waterfall",
-    "get_top_products_and_customers",
-    "get_inventory_and_expiry_alerts",
-    "get_safety_floor_and_dirty_check",
-    "get_today_actions",
-    "list_and_query_custom_boards",
-    "get_cockpit_links",
-    "run_growth_meta_diagnosis",
-    "get_working_capital_and_aging",
-}
+_EXPECTED_18_TOOLS = ALL_MCP_TOOL_NAMES
 
 
 def _seed_wo10_business_data(admin_engine: Engine, tid: str) -> None:
@@ -71,13 +59,13 @@ def _seed_wo10_business_data(admin_engine: Engine, tid: str) -> None:
         ).scalar_one()
         s.execute(
             text(
-                'WITH _ins AS (INSERT INTO sync_batches (tenant_id, data_cutoff_at, '
+                "WITH _ins AS (INSERT INTO sync_batches (tenant_id, data_cutoff_at, "
                 "exporter_name, batch_hash) SELECT CAST(:t AS text), now(), 'test-fixture', "
                 "'test-assign-' || CAST(:t AS text) WHERE NOT EXISTS (SELECT 1 FROM "
-                'sync_batches WHERE tenant_id = CAST(:t AS text)) ON CONFLICT (tenant_id, '
-                'batch_hash) DO NOTHING RETURNING batch_id), _b AS (SELECT batch_id FROM _ins '
-                'UNION ALL SELECT batch_id FROM sync_batches WHERE tenant_id = CAST(:t AS '
-                'text)) INSERT INTO std_assignments (tenant_id, customer_id, rep_user_id, '
+                "sync_batches WHERE tenant_id = CAST(:t AS text)) ON CONFLICT (tenant_id, "
+                "batch_hash) DO NOTHING RETURNING batch_id), _b AS (SELECT batch_id FROM _ins "
+                "UNION ALL SELECT batch_id FROM sync_batches WHERE tenant_id = CAST(:t AS "
+                "text)) INSERT INTO std_assignments (tenant_id, customer_id, rep_user_id, "
                 "valid_from, assignment_source, import_batch_id) VALUES (:t, :ca, '张三', "
                 "'2026-01-01', 'erp_master', (SELECT batch_id FROM _b LIMIT 1)),        (:t, "
                 ":cb, '李四', '2026-01-01', 'erp_master', (SELECT batch_id FROM _b LIMIT 1))"
@@ -177,7 +165,7 @@ def _cleanup_wo10_tenant(admin_engine: Engine, tid: str) -> None:
             s.execute(text(f"DELETE FROM {tbl} WHERE tenant_id = :t"), {"t": tid})
 
 
-def test_mcp_9_tools_parity_role_isolation_hotfix_board_and_instant_revoke(
+def test_mcp_tool_parity_role_isolation_hotfix_board_and_instant_revoke(
     admin_engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     get_login_rate_limiter().reset()
@@ -305,18 +293,18 @@ def test_mcp_9_tools_parity_role_isolation_hotfix_board_and_instant_revoke(
         )
         assert r_inst.status_code == 200, r_inst.text
 
-        # 3. 校验 MCPServer 注册的全部 10 个工具清单与参数安全（严禁含 password/secret/token 参数）
+        # 3. 校验 MCPServer 注册的全部 18 个工具清单与参数安全（严禁含 password/secret/token 参数）
         boss_mcp = create_shangmao_mcp_server(stdio_token=boss_raw_token, enable_http_auth=False)
         listed_tools = asyncio.run(boss_mcp.list_tools())
         tool_names = {t.name for t in listed_tools}
-        assert tool_names == _EXPECTED_10_TOOLS
+        assert tool_names == set(_EXPECTED_18_TOOLS)
         for t in listed_tools:
             props = (t.input_schema or {}).get("properties") or {}
             for pname in props:
                 pl = pname.lower()
-                assert not any(
-                    bad in pl for bad in ("password", "passwd", "secret", "token")
-                ), f"工具 {t.name} 严禁暴露敏感参数 {pname}"
+                assert not any(bad in pl for bad in ("password", "passwd", "secret", "token")), (
+                    f"工具 {t.name} 严禁暴露敏感参数 {pname}"
+                )
 
         # 4. 校验老板 Token 通过 MCP 查询与 /api/workbench/* 100% 数值一致
         boss_http_ov = boss_c.get(
@@ -340,9 +328,7 @@ def test_mcp_9_tools_parity_role_isolation_hotfix_board_and_instant_revoke(
         boss_http_wk = boss_c.get(
             "/api/workbench/weekly?period_start=2026-06-01&period_end=2026-07-01"
         ).json()
-        mcp_wk = boss_toolset.get_weekly_trend(
-            period_start="2026-06-01", period_end="2026-07-01"
-        )
+        mcp_wk = boss_toolset.get_weekly_trend(period_start="2026-06-01", period_end="2026-07-01")
         assert mcp_wk["data"] == boss_http_wk["data"]
 
         mcp_top = boss_toolset.get_top_products_and_customers(
@@ -465,17 +451,13 @@ def test_mcp_9_tools_parity_role_isolation_hotfix_board_and_instant_revoke(
             assert all_adm.status_code == 200
             assert len(all_adm.json()["tokens"]) == 2
 
-            r_rev_sales = boss_c.post(
-                f"/api/admin/api-tokens/{sales_tok_id}/revoke", headers=_CSRF
-            )
+            r_rev_sales = boss_c.post(f"/api/admin/api-tokens/{sales_tok_id}/revoke", headers=_CSRF)
             assert r_rev_sales.status_code == 200
             assert lookup_api_token(sales_raw_token, touch=False) is None
             with pytest.raises(PermissionError, match="401"):
                 sales_toolset.get_cockpit_links()
 
-            r_rev_boss = boss_c.post(
-                f"/api/auth/api-tokens/{boss_tok_id}/revoke", headers=_CSRF
-            )
+            r_rev_boss = boss_c.post(f"/api/auth/api-tokens/{boss_tok_id}/revoke", headers=_CSRF)
             assert r_rev_boss.status_code == 200
             assert (
                 mc.post(

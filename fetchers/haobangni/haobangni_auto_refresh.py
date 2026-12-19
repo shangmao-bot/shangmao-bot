@@ -1228,10 +1228,10 @@ def transform_inventory(
                     out_unit_cost = _fmt_price(cost_price)
                 else:
                     out_unit_cost = ""
-        elif cost_amount is not None and cost_amount == 0 and qty == 0:
+        elif cost_amount is not None and cost_amount == 0 and qty >= 0:
             out_total_val = "0.00"
-            if cost_price is not None and cost_price > 0:
-                out_unit_cost = _fmt_price(cost_price)
+            if cost_price is not None and cost_price >= 0:
+                out_unit_cost = _fmt_price(cost_price) if cost_price > 0 else "0.00"
         elif cost_price is not None and cost_price > 0:
             out_unit_cost = _fmt_price(cost_price)
             if qty >= 0:
@@ -1364,26 +1364,66 @@ def transform_sales(
         if cost_amount is not None:
             net_cost_acc += cost_amount
 
-        # 仅在正向销售行写入精确核对通过的记账成本（abs(qty * cost_price - cost_amount) <= 1 分）
+        # 正向销售、0 成本赠品、价差单与 ERP 原生已核算退货均保留精确记账成本证据
         out_cost_price = ""
         out_cost_amount = ""
+        is_negative_flow = is_return or (
+            is_discount and tax_amount is not None and tax_amount < 0
+        )
         if not is_return and not is_discount:
-            if cost_amount is not None and cost_amount > 0:
-                out_cost_amount = _fmt_yuan(cost_amount)
+            eff_cost_amt = cost_amount
+            if (
+                (eff_cost_amt is None or eff_cost_amt == 0)
+                and tax_amount is not None
+                and profit_amount is not None
+            ):
+                derived_ca = (tax_amount - profit_amount).quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_UP
+                )
+                if derived_ca > 0:
+                    eff_cost_amt = derived_ca
+                elif derived_ca == 0 and tax_amount == 0:
+                    eff_cost_amt = Decimal("0.00")
+            if eff_cost_amt is not None and eff_cost_amt > 0:
+                out_cost_amount = _fmt_yuan(eff_cost_amt)
                 if cost_price is not None and cost_price > 0 and qty is not None and qty > 0:
-                    if abs(_to_cents(qty * cost_price) - _to_cents(cost_amount)) <= 1:
+                    if abs(_to_cents(qty * cost_price) - _to_cents(eff_cost_amt)) <= 1:
                         out_cost_price = _fmt_price(cost_price)
                     else:
                         out_cost_price = ""
                 elif cost_price is not None and cost_price > 0:
                     out_cost_price = _fmt_price(cost_price)
+            elif (
+                eff_cost_amt is not None
+                and eff_cost_amt == 0
+                and tax_amount is not None
+                and tax_amount == 0
+            ):
+                out_cost_amount = "0.00"
+                out_cost_price = "0.00"
             elif cost_price is not None and cost_price > 0 and qty is not None and qty > 0:
                 out_cost_price = _fmt_price(cost_price)
                 out_cost_amount = _fmt_yuan(qty * cost_price)
+        elif is_discount and tax_amount is not None and tax_amount > 0:
+            out_cost_amount = "0.00"
+            out_cost_price = "0.00"
+        elif is_return:
+            ret_ca: Decimal | None = abs(cost_amount) if (cost_amount is not None and cost_amount != 0) else None
+            if ret_ca is None and tax_amount is not None and profit_amount is not None:
+                derived_ret = (tax_amount - profit_amount).quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_UP
+                )
+                if derived_ret <= 0:
+                    ret_ca = abs(derived_ret)
+            if ret_ca is not None and (ret_ca > 0 or (tax_amount is not None and tax_amount == 0)):
+                out_cost_amount = _fmt_yuan(ret_ca)
+                if cost_price is not None and cost_price > 0 and qty is not None and abs(qty) > 0:
+                    if abs(_to_cents(abs(qty) * cost_price) - _to_cents(ret_ca)) <= 1:
+                        out_cost_price = _fmt_price(cost_price)
 
-        # 三态铁律：salesFlowReport 全量覆盖当日发货/退货/折扣，正向行无同行内嵌退货故标 0.00/0
-        ret_amt_col = "" if (is_return or is_discount) else "0.00"
-        ret_qty_col = "" if (is_return or is_discount) else "0"
+        # 三态铁律：salesFlowReport 全量覆盖当日发货/退货/折扣，所有进入正向分支的行均标 0.00/0
+        ret_amt_col = "" if is_negative_flow else "0.00"
+        ret_qty_col = "" if is_negative_flow else "0"
         unit_basis = _clean_text(r.get("unitName")) or gmeta.get("unit", "")
         category = _clean_text(r.get("goodsCategoryName")) or gmeta.get("category", "")
         brand = _clean_text(r.get("brandName")) or gmeta.get("brand", "")

@@ -175,9 +175,8 @@ def _zhoupu_sales_cost(
 
     booked = _parse_decimal(row.get("source_cost_amount"))
     unit = _parse_decimal(row.get("source_cost_price"))
-    if (
-        (booked is None and (source == "financeCostAmount" or row.get("source_cost_amount")))
-        or (unit is None and (source == "baseCostPrice" or row.get("source_cost_price")))
+    if (booked is None and (source == "financeCostAmount" or row.get("source_cost_amount"))) or (
+        unit is None and (source == "baseCostPrice" or row.get("source_cost_price"))
     ):
         return None, "missing_evidence"
     if booked == 0 or unit == 0:
@@ -197,9 +196,8 @@ def _zhoupu_sales_cost(
     if unit <= 0:
         return None, "cost_conflict"
     exact_total = base_qty * unit
-    if (
-        unit != unit.quantize(Decimal("0.01"))
-        or exact_total != exact_total.quantize(Decimal("0.01"))
+    if unit != unit.quantize(Decimal("0.01")) or exact_total != exact_total.quantize(
+        Decimal("0.01")
     ):
         return None, "inexact_cost"
     if total is not None and total != exact_total:
@@ -297,7 +295,15 @@ def _normalize_order_status(raw: str) -> str:
     if any(
         k in txt
         for k in (
-            "pending", "draft", "待审", "待审核", "待财务", "待确认", "草稿", "未审", "未确认",
+            "pending",
+            "draft",
+            "待审",
+            "待审核",
+            "待财务",
+            "待确认",
+            "草稿",
+            "未审",
+            "未确认",
         )
     ):
         return "pending_confirmation"
@@ -355,6 +361,50 @@ def _map_customer_role(raw_type: str) -> str:
         if kw in cleaned:
             return role
     return "terminal"
+
+
+def _is_true_flag(raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    return str(raw or "").strip().lower() in {"1", "true", "yes", "y", "t", "是"}
+
+
+def _classify_return_kind(
+    sources: list[dict[str, str]],
+    lines: list[dict[str, Any]],
+    disclosures: list[str] | None = None,
+) -> str:
+    """按整单物理数量与来源单据性质区分真退货、折让和调差。"""
+    has_goods_movement = False
+    has_price_adjust = False
+    explicit_rebate = False
+    for source in sources:
+        qty = _parse_decimal(source.get("quantity"))
+        amount = _parse_decimal(source.get("amount"))
+        ret_qty = _parse_decimal(source.get("return_quantity"))
+        if (qty is not None and qty < 0) or (ret_qty is not None and ret_qty != 0):
+            has_goods_movement = True
+        if qty is not None and qty > 0 and amount is not None and amount < 0:
+            has_price_adjust = True
+        bill_from = str(source.get("bill_from") or "")
+        if str(source.get("bill_type") or "").strip() == "4" or any(
+            token in bill_from for token in ("折扣", "返利")
+        ):
+            explicit_rebate = True
+    if has_goods_movement:
+        if disclosures is not None and (explicit_rebate or has_price_adjust):
+            disclosures.append("检测到混合退货折让单据，已按实物退货优先归类")
+        return "goods_return"
+    if has_price_adjust:
+        return "price_adjust"
+    all_amount_only = bool(lines) and all(
+        line.get("refund_kind") == "amount_only"
+        or (_parse_decimal(line.get("base_qty")) == Decimal("0"))
+        for line in lines
+    )
+    if explicit_rebate or all_amount_only:
+        return "rebate_discount"
+    return "goods_return"
 
 
 def _compute_bundle_hash(source_system: str, files: list[Path], fallback_day: str | None) -> str:
@@ -513,6 +563,7 @@ def build_standard_package_from_dealer_bundle(
     order_lines: list[dict[str, Any]] = []
     returns_by_doc: dict[str, dict[str, Any]] = {}
     return_lines: list[dict[str, Any]] = []
+    return_sources_by_doc: dict[str, list[dict[str, str]]] = {}
     deliveries_by_doc: dict[str, dict[str, Any]] = {}
     delivery_doc_by_key: dict[tuple[str, str, str], str] = {}
     delivery_split_seq_by_order: dict[str, int] = {}
@@ -521,11 +572,10 @@ def build_standard_package_from_dealer_bundle(
     raw_assignments: list[tuple[str, str]] = []
     line_seq_by_order: dict[str, int] = {}
     line_seq_by_return: dict[str, int] = {}
+    erp_return_costs_by_doc: dict[str, dict[str, int]] = {}
 
     inv_warehouses = {
-        (r.get("warehouse") or "").strip()
-        for r in inv_rows
-        if (r.get("warehouse") or "").strip()
+        (r.get("warehouse") or "").strip() for r in inv_rows if (r.get("warehouse") or "").strip()
     }
     default_delivery_wh = next(iter(inv_warehouses)) if len(inv_warehouses) == 1 else "全仓汇总"
 
@@ -562,7 +612,12 @@ def build_standard_package_from_dealer_bundle(
     missing_return_refs = 0
 
     def _record_standalone_return(
-        item: dict[str, Any], source: dict[str, str], day: str, *, has_amount: bool
+        item: dict[str, Any],
+        source: dict[str, str],
+        day: str,
+        *,
+        has_amount: bool,
+        has_verified_cost: bool = False,
     ) -> None:
         nonlocal missing_return_refs
         original = _clean_code(source.get("order_doc_no"))
@@ -576,6 +631,8 @@ def build_standard_package_from_dealer_bundle(
         total_sale_lines_by_date[day] = total_sale_lines_by_date.get(day, 0) + 1
         if has_amount:
             return_evidence_lines_by_date[day] = return_evidence_lines_by_date.get(day, 0) + 1
+        if has_verified_cost:
+            cost_lines_by_date[day] = cost_lines_by_date.get(day, 0) + 1
 
     def _track_date(d: str) -> None:
         nonlocal min_date, max_date
@@ -584,10 +641,18 @@ def build_standard_package_from_dealer_bundle(
         if max_date is None or d > max_date:
             max_date = d
 
-    def _ensure_customer(code: str, name: str, *, role: str = "terminal", route: str = "") -> str:
+    def _ensure_customer(
+        code: str,
+        name: str,
+        *,
+        role: str = "terminal",
+        route: str = "",
+        erp_category_raw: str = "",
+    ) -> str:
         """以 (external_code, name) 为规范归并键；缺码显式标 key_quality='name_fallback'。"""
         clean_code = code.strip()
         raw_name = name.strip() or (f"客户_{clean_code}" if clean_code else "未命名客户")
+        category_raw = erp_category_raw.strip()[:64]
 
         if clean_code:
             existing_key = customer_key_by_code.get(clean_code)
@@ -595,6 +660,8 @@ def build_standard_package_from_dealer_bundle(
                 existing = customers_by_key[existing_key]
                 if not existing.get("route_name") and route:
                     existing["route_name"] = route
+                if category_raw and not existing.get("erp_category_raw"):
+                    existing["erp_category_raw"] = category_raw
                 return str(existing["name"])
 
             display_name = raw_name
@@ -611,6 +678,7 @@ def build_standard_package_from_dealer_bundle(
                 "customer_role": role,
                 "route_name": route or None,
                 "key_quality": "external_code",
+                **({"erp_category_raw": category_raw} if category_raw else {}),
                 "aliases": aliases,
             }
             customer_key_by_code[clean_code] = ckey
@@ -623,6 +691,8 @@ def build_standard_package_from_dealer_bundle(
             existing = customers_by_key[matched_keys[0]]
             if not existing.get("route_name") and route:
                 existing["route_name"] = route
+            if category_raw and not existing.get("erp_category_raw"):
+                existing["erp_category_raw"] = category_raw
             return str(existing["name"])
 
         fb_key = ("", raw_name)
@@ -630,6 +700,8 @@ def build_standard_package_from_dealer_bundle(
         if existing_fb is not None:
             if not existing_fb.get("route_name") and route:
                 existing_fb["route_name"] = route
+            if category_raw and not existing_fb.get("erp_category_raw"):
+                existing_fb["erp_category_raw"] = category_raw
             return str(existing_fb["name"])
 
         display_name = raw_name
@@ -643,6 +715,7 @@ def build_standard_package_from_dealer_bundle(
             "customer_role": role,
             "route_name": route or None,
             "key_quality": "name_fallback",
+            **({"erp_category_raw": category_raw} if category_raw else {}),
             "aliases": [],
         }
         customer_keys_by_raw_name.setdefault(raw_name, []).append(fb_key)
@@ -682,7 +755,13 @@ def build_standard_package_from_dealer_bundle(
             continue
         role = _map_customer_role(r.get("store_type") or "")
         route = (r.get("area") or "").strip()
-        c_name = _ensure_customer(code, name, role=role, route=route)
+        c_name = _ensure_customer(
+            code,
+            name,
+            role=role,
+            route=route,
+            erp_category_raw=r.get("store_type") or "",
+        )
         _record_master_assignments(c_name, r.get("salesperson") or r.get("salesman_name") or "")
 
     # 2. 销售明细（自动拆单头 + 明细行 + 显式退货行 + 负金额调账）
@@ -707,12 +786,20 @@ def build_standard_package_from_dealer_bundle(
     for idx, r in enumerate(sales_rows, start=1):
         if not zhoupu and r.get("data_confidence") == "monthly_summary":
             # 兼容旧桥接文件的月初占位日期；只保留原始月份和客户×商品粒度。
-            extra_raw_docs.append(("qince_monthly_report", {
-                "月份": (r.get("period") or r.get("order_date") or "")[:7],
-                "客户编码": r.get("store_id"), "客户名称": r.get("store_name"),
-                "商品编码": r.get("sku_id"), "商品名称": r.get("sku_name"),
-                "数量": r.get("quantity"), "金额": r.get("amount"),
-            }))
+            extra_raw_docs.append(
+                (
+                    "qince_monthly_report",
+                    {
+                        "月份": (r.get("period") or r.get("order_date") or "")[:7],
+                        "客户编码": r.get("store_id"),
+                        "客户名称": r.get("store_name"),
+                        "商品编码": r.get("sku_id"),
+                        "商品名称": r.get("sku_name"),
+                        "数量": r.get("quantity"),
+                        "金额": r.get("amount"),
+                    },
+                )
+            )
             continue
         biz_date = _parse_date(r.get("order_date"))
         if biz_date is None:
@@ -727,10 +814,17 @@ def build_standard_package_from_dealer_bundle(
         if row_status == "cancelled":
             skipped_cancelled_sales += 1
             if raw_doc:
-                extra_raw_docs.append(("sales_cancelled", {
-                    "doc_no": raw_doc, "business_date": biz_date, "source_system": source_system,
-                    "source_status": r["order_status"],
-                }))
+                extra_raw_docs.append(
+                    (
+                        "sales_cancelled",
+                        {
+                            "doc_no": raw_doc,
+                            "business_date": biz_date,
+                            "source_system": source_system,
+                            "source_status": r["order_status"],
+                        },
+                    )
+                )
             else:
                 warnings.append(f"sales.csv 第 {idx} 行作废单无原单号，无法核销，需人工核对")
             continue
@@ -758,28 +852,21 @@ def build_standard_package_from_dealer_bundle(
             cust_code,
             r.get("store_name") or "",
             route=(r.get("area_name") or "").strip(),
+            erp_category_raw=r.get("store_group") or "",
         )
         # 严格红线：sales.csv 开单人/制单人绝不污染 std_assignments，只写入订单伴生表
         order_salesman_ref = clean_single_rep_ref(
             r.get("salesman_name") or r.get("salesperson") or ""
         )
         order_creator_ref = clean_single_rep_ref(
-            r.get("creator_name")
-            or r.get("operator")
-            or r.get("maker")
-            or r.get("制单人")
-            or ""
+            r.get("creator_name") or r.get("operator") or r.get("maker") or r.get("制单人") or ""
         )
 
         sku_code = _clean_code(r.get("sku_id"))
         sku_name = (r.get("sku_name") or "").strip()
         category = (r.get("category") or r.get("brand") or "").strip()
         unit_label = (
-            r.get("unit_basis")
-            or r.get("base_unit")
-            or r.get("trade_unit")
-            or r.get("unit")
-            or ""
+            r.get("unit_basis") or r.get("base_unit") or r.get("trade_unit") or r.get("unit") or ""
         ).strip()
         if not unit_label:
             missing_unit_rows += 1
@@ -790,6 +877,7 @@ def build_standard_package_from_dealer_bundle(
         unit_price, price_bad = _parse_decimal_checked(r.get("unit_price"))
         cost_price, cost_price_bad = _parse_decimal_checked(r.get("cost_price"))
         cost_amount, cost_amt_bad = _parse_decimal_checked(r.get("cost_amount"))
+        gross_profit_dec, gp_bad = _parse_decimal_checked(r.get("gross_profit"))
         ret_qty, ret_qty_bad = _parse_decimal_checked(r.get("return_quantity"))
         ret_amt, ret_amt_bad = _parse_decimal_checked(r.get("return_amount"))
 
@@ -801,14 +889,19 @@ def build_standard_package_from_dealer_bundle(
             or ret_amt_bad
             or cost_price_bad
             or cost_amt_bad
+            or gp_bad
         ):
             malformed_numeric_rows.append(f"第{idx}行({doc_no})")
             continue
 
-        row_has_return_evidence = ("return_amount" in r or "return_quantity" in r) and (
-            bool((r.get("return_amount") or "").strip())
-            or bool((r.get("return_quantity") or "").strip())
-        )
+        is_erp_flow_report = (r.get("return_source") or "").strip() == "erp_sales_flow_report"
+        row_has_return_evidence = (
+            ("return_amount" in r or "return_quantity" in r)
+            and (
+                bool((r.get("return_amount") or "").strip())
+                or bool((r.get("return_quantity") or "").strip())
+            )
+        ) or is_erp_flow_report
 
         # 确定成本单价与行总成本（严禁缺成本补 0，单价与总额冲突时标待核）
         resolved_cost: Decimal | None = None
@@ -824,7 +917,8 @@ def build_standard_package_from_dealer_bundle(
             if estimated_cost:
                 estimated_cost_lines += 1
             elif (
-                cost_evidence == "missing_evidence" and not confidence
+                cost_evidence == "missing_evidence"
+                and not confidence
                 and r.get("source_table") == "toliman_report_sales_detail"
             ):
                 legacy_zhoupu_costs += 1
@@ -839,14 +933,10 @@ def build_standard_package_from_dealer_bundle(
                 cost_conflict_rows.append(f"第{idx}行({doc_no})")
             elif qty is not None and qty > 0:
                 cp_total_cents = int(
-                    (qty * cost_price * Decimal(100)).quantize(
-                        Decimal("1"), rounding=ROUND_HALF_UP
-                    )
+                    (qty * cost_price * Decimal(100)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
                 )
                 ca_total_cents = int(
-                    (cost_amount * Decimal(100)).quantize(
-                        Decimal("1"), rounding=ROUND_HALF_UP
-                    )
+                    (cost_amount * Decimal(100)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
                 )
                 if abs(cp_total_cents - ca_total_cents) > 1:
                     cost_conflict_rows.append(f"第{idx}行({doc_no})")
@@ -857,18 +947,12 @@ def build_standard_package_from_dealer_bundle(
                     )
             else:
                 resolved_cost = cost_price
-                resolved_cost_amount = cost_amount.quantize(
-                    Decimal("0.01"), rounding=ROUND_HALF_UP
-                )
+                resolved_cost_amount = cost_amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         elif cost_amount is not None and cost_amount > 0:
-            resolved_cost_amount = cost_amount.quantize(
-                Decimal("0.01"), rounding=ROUND_HALF_UP
-            )
+            resolved_cost_amount = cost_amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
             if qty is not None and qty > 0:
                 total_cents = int(
-                    (cost_amount * Decimal(100)).quantize(
-                        Decimal("1"), rounding=ROUND_HALF_UP
-                    )
+                    (cost_amount * Decimal(100)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
                 )
                 per_unit_cents = int(
                     ((cost_amount / qty) * Decimal(100)).quantize(
@@ -883,6 +967,53 @@ def build_standard_package_from_dealer_bundle(
                 resolved_cost_amount = (qty * cost_price).quantize(
                     Decimal("0.01"), rounding=ROUND_HALF_UP
                 )
+
+        is_verified_erp_row = confidence == "erp_verified"
+        if (
+            not zhoupu
+            and is_verified_erp_row
+            and resolved_cost is None
+            and resolved_cost_amount is None
+        ):
+            # 1) 0 实物量正向价差/折扣调整行 或 2) ERP 核实的 0 元 0 成本/0 毛利赠品：成本确定为 0
+            if ((qty is None or qty == 0) and amount is not None and amount > 0) or (
+                qty is not None
+                and qty > 0
+                and amount is not None
+                and amount == 0
+                and (
+                    (cost_amount is not None and cost_amount == 0)
+                    or (gross_profit_dec is not None and gross_profit_dec == 0)
+                )
+            ):
+                resolved_cost = Decimal("0")
+                resolved_cost_amount = Decimal("0.00")
+            # 3) 正向销售行未填 cost_amount 但 ERP 同时给出销售额与毛利且差额 > 0：精确还原记账成本
+            elif (
+                qty is not None
+                and qty > 0
+                and amount is not None
+                and amount > 0
+                and gross_profit_dec is not None
+            ):
+                derived_pos_ca = (amount - gross_profit_dec).quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_UP
+                )
+                if derived_pos_ca > 0:
+                    resolved_cost_amount = derived_pos_ca
+                    tot_c = int(
+                        (derived_pos_ca * Decimal(100)).quantize(
+                            Decimal("1"), rounding=ROUND_HALF_UP
+                        )
+                    )
+                    per_c = int(
+                        ((derived_pos_ca / qty) * Decimal(100)).quantize(
+                            Decimal("1"), rounding=ROUND_HALF_UP
+                        )
+                    )
+                    if (qty * Decimal(per_c)) == Decimal(tot_c):
+                        resolved_cost = Decimal(per_c) / Decimal(100)
+
         if resolved_cost is not None or resolved_cost_amount is not None:
             has_cost_data = True
 
@@ -930,13 +1061,48 @@ def build_standard_package_from_dealer_bundle(
                 "base_unit": b_unit,
                 "base_qty": b_qty,
             }
-            if abs_qty is None and b_qty == "0" and t_qty != "0":
+            is_amt_only_ret = abs_qty is None and b_qty == "0" and t_qty != "0"
+            if is_amt_only_ret:
                 neg_ret_row["refund_kind"] = "amount_only"
                 neg_ret_row["received_base_qty"] = "0"
+            ret_verified_cost_cents: int | None = None
+            if is_amt_only_ret:
+                ret_verified_cost_cents = 0
+            elif not zhoupu and is_verified_erp_row:
+                ret_ca_dec: Decimal | None = None
+                if cost_amount is not None and abs(cost_amount) > 0:
+                    ret_ca_dec = abs(cost_amount)
+                elif (
+                    cost_amount is not None
+                    and cost_amount == 0
+                    and amount is not None
+                    and amount == 0
+                ):
+                    ret_ca_dec = Decimal("0.00")
+                elif amount is not None and gross_profit_dec is not None:
+                    # 退货行 amount <= 0, gross_profit <= 0，signed_cost <= 0
+                    signed_rc = (amount - gross_profit_dec).quantize(
+                        Decimal("0.01"), rounding=ROUND_HALF_UP
+                    )
+                    if signed_rc < 0 or (signed_rc == 0 and amount == 0):
+                        ret_ca_dec = abs(signed_rc)
+                if ret_ca_dec is not None:
+                    ret_verified_cost_cents = int(
+                        (ret_ca_dec * Decimal(100)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+                    )
+                    erp_return_costs_by_doc.setdefault(r_doc, {})[str(neg_ret_row["line_no"])] = (
+                        ret_verified_cost_cents
+                    )
+                    has_cost_data = True
             _record_standalone_return(
-                neg_ret_row, r, biz_date, has_amount=abs_amt is not None or unit_price is not None
+                neg_ret_row,
+                r,
+                biz_date,
+                has_amount=abs_amt is not None or unit_price is not None,
+                has_verified_cost=(ret_verified_cost_cents is not None),
             )
             return_lines.append(neg_ret_row)
+            return_sources_by_doc.setdefault(r_doc, []).append(r)
             continue
 
         # 2b. 正常销售单头 + 明细行
@@ -957,9 +1123,8 @@ def build_standard_package_from_dealer_bundle(
                 unit_label,
             )
             # 仅当源数据显式标 0 金额或 0 单价且存在正销量时标赠品；缺价行绝不标赠品！
-            explicit_zero_price = (
-                (amount is not None and amount == 0)
-                or (amount is None and unit_price is not None and unit_price == 0)
+            explicit_zero_price = (amount is not None and amount == 0) or (
+                amount is None and unit_price is not None and unit_price == 0
             )
             is_gift = explicit_zero_price and sale_qty > 0
             if amount is None and unit_price is None:
@@ -1018,6 +1183,10 @@ def build_standard_package_from_dealer_bundle(
                 "base_qty": b_qty,
                 "is_free_gift": is_gift,
             }
+            if str(r.get("business_attr") or "").strip().lower() == "cx" or _is_true_flag(
+                r.get("is_promo")
+            ):
+                line_row["is_promo_line"] = True
             if zhoupu:
                 line_row.update(line_evidence, cost_evidence=cost_evidence)
             elif not line_no:
@@ -1142,7 +1311,20 @@ def build_standard_package_from_dealer_bundle(
                     ret_row, r, biz_date, has_amount=not inline_ret_missing_amount
                 )
             return_lines.append(ret_row)
+            return_sources_by_doc.setdefault(r_doc, []).append(r)
 
+    return_lines_by_doc: dict[str, list[dict[str, Any]]] = {}
+    for return_line in return_lines:
+        return_lines_by_doc.setdefault(str(return_line["doc_no"]), []).append(return_line)
+    for r_doc, return_header in returns_by_doc.items():
+        return_header["return_kind"] = _classify_return_kind(
+            return_sources_by_doc.get(r_doc, []),
+            return_lines_by_doc.get(r_doc, []),
+            disclosures,
+        )
+
+    for r_doc_key, r_line_costs in sorted(erp_return_costs_by_doc.items()):
+        extra_raw_docs.append(("erp_return_cost", {"doc_no": r_doc_key, "lines": r_line_costs}))
     if missing_return_refs:
         disclosures.append(
             f"{missing_return_refs} 行独立退货未提供原销售单号，保留退货金额，原销售成本待核"
@@ -1188,8 +1370,7 @@ def build_standard_package_from_dealer_bundle(
         )
     if unverified_zhoupu_costs:
         disclosures.append(
-            f"舟谱销售有 {unverified_zhoupu_costs} 行成本缺证、为零或无法逐分核对，"
-            "未计入已核毛利"
+            f"舟谱销售有 {unverified_zhoupu_costs} 行成本缺证、为零或无法逐分核对，未计入已核毛利"
         )
     if skipped_bad_sales:
         warnings.append(f"sales.csv 有 {skipped_bad_sales} 行缺合法营业日期，已跳过未计入")
@@ -1254,6 +1435,9 @@ def build_standard_package_from_dealer_bundle(
             row_unit_cost = unit_cost_raw
             row_book_val = qty * unit_cost_raw
             row_cost_src = "snapshot_unit"
+        elif qty == 0 and total_val_raw is not None and total_val_raw == 0:
+            row_book_val = Decimal("0.00")
+            row_cost_src = "snapshot_total"
         elif qty != 0:
             row_cost_missing = True
 
@@ -1312,12 +1496,11 @@ def build_standard_package_from_dealer_bundle(
                     cur["cost_sources"].add(row_cost_src)
         unit_cents = (
             int((row_unit_cost * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-            if row_unit_cost is not None and row_unit_cost > 0 else None
-        )
-        row_unit_cost_str = (
-            _fmt_price(row_unit_cost)
             if row_unit_cost is not None and row_unit_cost > 0
             else None
+        )
+        row_unit_cost_str = (
+            _fmt_price(row_unit_cost) if row_unit_cost is not None and row_unit_cost > 0 else None
         )
         lots = inv_agg[key]["expiry_lots"]
         if r.get("expiry_lots"):
@@ -1490,9 +1673,7 @@ def build_standard_package_from_dealer_bundle(
     malformed_ap_rows: list[str] = []
     seen_ap_keys: set[tuple[str, str]] = set()
     for ap_idx, r in enumerate(payable_rows, start=1):
-        ap_rec, ap_errs = extract_ap_snapshot_dict(
-            r, default_snapshot_date=default_snap_date
-        )
+        ap_rec, ap_errs = extract_ap_snapshot_dict(r, default_snapshot_date=default_snap_date)
         if ap_errs:
             malformed_ap_rows.append(f"第{ap_idx}行({', '.join(ap_errs[:3])})")
             continue
@@ -1577,12 +1758,9 @@ def build_standard_package_from_dealer_bundle(
             )
             raw_doc = f"PAY-{biz_date}-{hashlib.sha1(fb_sig.encode('utf-8')).hexdigest()[:12]}"
 
-        is_customer_receipt = (
-            trader_type == "STORE"
-            or (
-                not trader_type
-                and bill_type in {"CONSUMER_PAID", "CONSUMER_PREPAY", "SALE_RECEIPT", "RECEIPT"}
-            )
+        is_customer_receipt = trader_type == "STORE" or (
+            not trader_type
+            and bill_type in {"CONSUMER_PAID", "CONSUMER_PREPAY", "SALE_RECEIPT", "RECEIPT"}
         )
         if is_customer_receipt and inc is not None and inc > 0:
             c_code = _clean_code(r.get("trader_id"))
@@ -1713,10 +1891,17 @@ def build_standard_package_from_dealer_bundle(
             skipped_unconfirmed_po_rows += 1
             unconfirmed_states.add(raw_status or "空白")
             if r.get("doc_no"):
-                extra_raw_docs.append((f"purchase_{po_status}", {
-                    "doc_no": _clean_code(r["doc_no"]), "business_date": biz_date,
-                    "source_system": source_system, "source_status": r.get("po_status"),
-                }))
+                extra_raw_docs.append(
+                    (
+                        f"purchase_{po_status}",
+                        {
+                            "doc_no": _clean_code(r["doc_no"]),
+                            "business_date": biz_date,
+                            "source_system": source_system,
+                            "source_status": r.get("po_status"),
+                        },
+                    )
+                )
             continue
         supplier = (r.get("supplier_name") or "").strip() or "未标注供应商"
         wh_po = _ensure_warehouse((r.get("warehouse") or "").strip() or "全仓汇总")
@@ -1729,9 +1914,7 @@ def build_standard_package_from_dealer_bundle(
         ret_qty, ret_qty_bad = _parse_decimal_checked(r.get("return_quantity"))
         ret_amt, ret_amt_bad = _parse_decimal_checked(r.get("return_amount"))
         if qty_bad or amt_bad or ret_qty_bad or ret_amt_bad:
-            malformed_po_rows.append(
-                f"第{po_idx}行({r.get('doc_no') or sku_name or sku_code})"
-            )
+            malformed_po_rows.append(f"第{po_idx}行({r.get('doc_no') or sku_name or sku_code})")
             continue
         unit_label = (r.get("unit_basis") or "").strip() or "基本单位"
 
@@ -1930,16 +2113,10 @@ def build_standard_package_from_dealer_bundle(
         to_wh: str | None = None
         if move_kind == "transfer":
             raw_from = (
-                r.get("from_warehouse")
-                or r.get("out_warehouse")
-                or r.get("source_warehouse")
-                or ""
+                r.get("from_warehouse") or r.get("out_warehouse") or r.get("source_warehouse") or ""
             ).strip()
             raw_to = (
-                r.get("to_warehouse")
-                or r.get("in_warehouse")
-                or r.get("target_warehouse")
-                or ""
+                r.get("to_warehouse") or r.get("in_warehouse") or r.get("target_warehouse") or ""
             ).strip()
             if not raw_from or not raw_to or raw_from == raw_to:
                 raise ValueError(
@@ -2040,8 +2217,14 @@ def build_standard_package_from_dealer_bundle(
         tables["inventory_moves"] = inventory_moves
 
     if not tables and not any(
-        kind in {"sales_cancelled", "purchase_cancelled", "purchase_pending", "purchase_draft",
-                 "qince_monthly_report"}
+        kind
+        in {
+            "sales_cancelled",
+            "purchase_cancelled",
+            "purchase_pending",
+            "purchase_draft",
+            "qince_monthly_report",
+        }
         for kind, _ in extra_raw_docs
     ):
         raise ValueError("抓取产物中无任何可入库的有效业务行（sales/inventory/stores 均为空）")
@@ -2163,15 +2346,15 @@ def build_standard_package_from_dealer_bundle(
     if referenced_returns_by_date:
         disclosures.append("独立退货仅按唯一匹配的原销售行冲回成本，原单缺失或关联冲突时成本待核")
     if not has_cost_data and order_lines:
-        disclosures.append(
-            "本批销售明细缺少可核实的交易成本，无法据此确认毛利与毛利率"
-        )
+        disclosures.append("本批销售明细缺少可核实的交易成本，无法据此确认毛利与毛利率")
     elif any_missing_cost_day and any(
         "unit_cost" not in line and "cost_amount" not in line for line in order_lines
     ):
         disclosures.append("部分营业日存在缺成本销售行，对应期间毛利将按缺口标「待核」（NULL ≠ 0）")
     if any_missing_return_day and orders_by_doc:
-        disclosures.append("部分或全部营业日缺少完整售后/退货证据，对应期间销退与净销售将标「待核」")
+        disclosures.append(
+            "部分或全部营业日缺少完整售后/退货证据，对应期间销退与净销售将标「待核」"
+        )
     if not inventory_snapshots:
         disclosures.append("本次未抓到库存快照行，库存总额与临期预警暂为「待核」（绝不补 0）")
 

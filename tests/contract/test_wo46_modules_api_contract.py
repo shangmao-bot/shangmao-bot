@@ -326,9 +326,10 @@ def test_wo46_end_to_end_publish_role_parity_archive_rollback_and_bootstrap(
     sh = {**_auth("sales-1", "wo46-pass"), "X-SMB-CSRF": "1"}
 
     # 1. 无模块时 bootstrap：各岗位原生 tabs 不变，custom_modules 为 []，sales 200 不报 500
+    # （WO-58「商圈洞察」仅管理岗可见：boss 11 -> 12，ops 9 -> 10，sales 保持 6）
     for c, h, exp_tabs, exp_create in (
-        (boss_c, bh, 11, True),
-        (ops_c, oh, 9, True),
+        (boss_c, bh, 12, True),
+        (ops_c, oh, 10, True),
         (sales_c, sh, 6, False),
     ):
         boot = c.get("/api/workbench/bootstrap", headers=h)
@@ -402,9 +403,9 @@ def test_wo46_end_to_end_publish_role_parity_archive_rollback_and_bootstrap(
 
     # 4. sales 与 ops 读取 bootstrap 与 /data：零敏感键泄漏 + 与原生 overview/products 0.00 一致
     for role, client, hdr, exp_tabs in (
-        ("ops", ops_c, oh, 9),
+        ("ops", ops_c, oh, 10),
         ("sales", sales_c, sh, 6),
-        ("boss", boss_c, bh, 11),
+        ("boss", boss_c, bh, 12),
     ):
         b_resp = client.get("/api/workbench/bootstrap", headers=hdr)
         assert b_resp.status_code == 200

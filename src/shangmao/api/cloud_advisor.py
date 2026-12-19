@@ -85,7 +85,7 @@ logger = logging.getLogger("shangmao.cloud_advisor")
 ADVISOR_DELIVERY_TTL_SECONDS = 86_400
 ORPHAN_EPHEMERAL_KEY_MAX_AGE_SECONDS = 25 * 3600
 CONFIRM_TOKEN_TTL_SECONDS = 600
-CACHE_RENDER_SCHEMA_VER = "v1.7.12"
+CACHE_RENDER_SCHEMA_VER = "v1.7.13"
 _LEGACY_SCORE_DISC_RE = re.compile(
     r"(?:·\s*)?(?:本次实扣\s*\d+\s*积分(?:\s*·\s*剩余\s*\d+\s*积分)?|"
     r"0\s*(?:积分|扣分)|实扣\s*\d+\s*分)"
@@ -156,9 +156,7 @@ def _is_test_runtime() -> bool:
     return "pytest" in sys.modules
 
 
-def _resolve_effective_manifest_url(
-    manifest_url: str | None, *, has_env_base: bool = False
-) -> str:
+def _resolve_effective_manifest_url(manifest_url: str | None, *, has_env_base: bool = False) -> str:
     if manifest_url is not None:
         return str(manifest_url).strip()
     if "SMB_ADVISOR_MANIFEST_URL" in os.environ:
@@ -166,6 +164,7 @@ def _resolve_effective_manifest_url(
     if has_env_base or _is_test_runtime():
         return DEFAULT_ADVISOR_MANIFEST_URL
     return DEFAULT_ADVISOR_MANIFEST_URL or OFFICIAL_ADVISOR_MANIFEST_URL
+
 
 _TENANT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _PLACEHOLDER_RE = re.compile(r"\{\{([A-Z0-9_]{2,20})\}\}")
@@ -1310,6 +1309,7 @@ class _LocalJobContext:
     reserved_auto_standard_credits: int = 0
     reserved_admin_auto_expert_credits: int = 0
     orig_filters: dict[str, str] | None = None
+    user_message: str = ""
     config_dir: Path | None = None
 
 
@@ -2008,6 +2008,7 @@ def _save_ephemeral_job_context(ctx: _LocalJobContext, *, config_dir: Path | Non
         "reserved_auto_standard_credits": ctx.reserved_auto_standard_credits,
         "reserved_admin_auto_expert_credits": ctx.reserved_admin_auto_expert_credits,
         "orig_filters": ctx.orig_filters,
+        "user_message": ctx.user_message,
     }
     raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     tmp = path.with_suffix(".ctx.tmp")
@@ -2094,6 +2095,7 @@ def _load_ephemeral_job_context(
                 if isinstance(data.get("orig_filters"), dict)
                 else None
             ),
+            user_message=str(data.get("user_message") or "")[:200],
             config_dir=config_dir,
         )
     except Exception:
@@ -4773,6 +4775,7 @@ def submit_cloud_advisor_job(
     reserved_admin_auto_expert_credits: int = 0,
     followup_focus: str = "",
     orig_filters: dict[str, str] | None = None,
+    user_message: str = "",
 ) -> dict[str, Any]:
     """构造封闭信号包（v1/v2）→ 提交云端异步任务 → 落用户绑定 job_token 与 0600 X25519 解密私钥。"""
     locked, reason = _is_egress_locked(viewer.tenant_id, config_dir)
@@ -5198,6 +5201,7 @@ def submit_cloud_advisor_job(
             if isinstance(orig_filters, dict)
             else None
         ),
+        user_message=str(user_message or "")[:200],
         config_dir=config_dir,
     )
     try:
@@ -6513,13 +6517,34 @@ def poll_cloud_advisor_job(
         had_reserved = (
             ctx.reserved_auto_standard_credits > 0 or ctx.reserved_admin_auto_expert_credits > 0
         )
-        local_fail = ctx.local_draft.model_dump(mode="json")
-        _mark_terminal_and_refund("failed", payload_obj=local_fail)
+        fail_resp_obj = ctx.local_draft
         msg = (
             "云端专家分析未能完成，已退还本机自动额度并保留本机确定性台账结论（费用以账户明细为准）"
             if had_reserved
             else _CLOUD_FAILED_MSG
         )
+        if cfg.byok_enabled and ctx.trigger_source == "auto_standard_rule":
+            with contextlib.suppress(Exception):
+                byok_failover = run_byok_advisor_reply(
+                    viewer=viewer,
+                    authenticated_role=viewer.role,
+                    lens_switched=False,
+                    cfg=cfg,
+                    local_draft=ctx.local_draft,
+                    intent=ctx.local_draft.intent,
+                    user_message=ctx.user_message,
+                    config_dir=config_dir,
+                )
+                if byok_failover.engine_mode == "byok_verified":
+                    fail_resp_obj = byok_failover.model_copy(
+                        update={"route_decision": "local_free"}
+                    )
+                    msg = (
+                        "云端专家通道本次复检未过（已退还预占额度、实扣 0 积分），"
+                        "已自动切换自有大模型为您针对性作答"
+                    )
+        local_fail = fail_resp_obj.model_dump(mode="json")
+        _mark_terminal_and_refund("failed", payload_obj=local_fail)
         return {
             "status": "failed",
             "message": msg,
@@ -6953,6 +6978,67 @@ def test_byok_connection(
             client.close()
 
 
+_BYOK_REDUNDANT_FACT_PREFIX_RE = re.compile(
+    r"(?:营收同比|营收环比|销售额同比|毛利率口径|前台毛利率|毛利率|销退率|退货率|"
+    r"返利覆盖率|返利率|费销比|费用率|期间费用|"
+    r"应收逾期占比|逾期应收占比|逾期率|赊销占比|沉默流失率|门店流失率|门店活跃率|终端铺货率|铺货率|库存周转|滞销占比)"
+    r"[\s：:]*(\{\{F\d+\}\})"
+)
+
+
+def _sanitize_question_for_byok(
+    user_message: str,
+    local_entity_map: dict[str, str],
+    *,
+    allow_sensitive_terms: bool = False,
+) -> str:
+    """对发往客户自配 BYOK 模型的用户提问做严格脱敏（剥离实体真名、引号专名、金额与全部数字）。"""
+    raw = unicodedata.normalize("NFKC", _strip_invisible_cf(str(user_message or ""))).strip()
+    if not raw:
+        return ""
+    s = re.sub(r"\s+", " ", raw)
+    # 1) 优先将已知门店/客户/单品/业务员真名替换为对应占位符（最长优先）
+    ent_pairs: list[tuple[str, str]] = []
+    for tok, real_name in (local_entity_map or {}).items():
+        nm = str(real_name or "").strip()
+        if len(nm) >= 2 and nm not in {"全盘", "全公司", "公司", "整体"}:
+            ent_pairs.append((nm, f"{{{{{tok}}}}}"))
+            no_dot = nm.replace("·", "")
+            if len(no_dot) >= 2 and no_dot != nm:
+                ent_pairs.append((no_dot, f"{{{{{tok}}}}}"))
+            if "·" in nm:
+                tail = nm.split("·", 1)[1].strip()
+                if len(tail) >= 2:
+                    ent_pairs.append((tail, f"{{{{{tok}}}}}"))
+    ent_pairs.sort(key=lambda it: len(it[0]), reverse=True)
+    for surface, ph in ent_pairs:
+        s = s.replace(surface, ph)
+    # 2) 遮蔽用户手输引号内可能残留的未命中专名（保留合法 {{...}} 占位符）
+    s = re.sub(
+        r"[「『【“\"']([^」』】”\"'{}]{2,24})[」』】”\"']",
+        "「该对象」",
+        s,
+    )
+    # 3) 剥离一切货币符号、阿拉伯数字、日期与百分比字面值（占位符 {{F1}} 内部数字先临时保护再还原）
+    saved_phs: list[str] = []
+
+    def _save_ph(m: re.Match[str]) -> str:
+        idx = len(saved_phs)
+        saved_phs.append(m.group(0))
+        tag = "".join(chr(ord("A") + ((idx >> (4 * k)) & 0xF)) for k in range(3))
+        return f"__ZKPH_{tag}__"
+
+    s = _PLACEHOLDER_RE.sub(_save_ph, s)
+    s = re.sub(r"[¥￥$€£]\s*\d+(?:[.,]\d+)*\s*[万亿元块%]*", "该金额", s)
+    s = re.sub(r"\d+(?:[.,:/-]\d+)*\s*%?", "该数值", s)
+    if not allow_sensitive_terms:
+        s = ai_advisor._OUTBOUND_FORBIDDEN_WORDS_RE.sub("核心经营指标", s)
+    for idx_ph, orig_ph in enumerate(saved_phs):
+        tag = "".join(chr(ord("A") + ((idx_ph >> (4 * k)) & 0xF)) for k in range(3))
+        s = s.replace(f"__ZKPH_{tag}__", orig_ph)
+    return s[:120].strip()
+
+
 def run_byok_advisor_reply(
     *,
     viewer: ViewerContext,
@@ -6961,6 +7047,7 @@ def run_byok_advisor_reply(
     cfg: CloudAdvisorConfigRow,
     local_draft: AdvisorChatResponse,
     intent: str,
+    user_message: str = "",
     config_dir: Path | None = None,
     http_client: httpx.Client | None = None,
     resolver: Any | None = None,
@@ -7018,8 +7105,23 @@ def run_byok_advisor_reply(
         viewer_role=viewer.role,
         mode="standard",
     )
-    # 移除云端专用的 X25519 公钥字段，仅传脱敏比例信号给客户自有模型
+    # 移除云端专用的 X25519 公钥字段，仅传脱敏比例信号与脱敏提问焦点给客户自有模型
     byok_packet = {k: v for k, v in packet.items() if k not in {"client_x25519_pubkey_b64", "mode"}}
+    sanitized_focus = _sanitize_question_for_byok(
+        user_message,
+        local_entity_map,
+        allow_sensitive_terms=bool(
+            cfg.cloud_sensitive_signal_waiver and viewer.role in {"boss", "finance", "admin"}
+        ),
+    )
+    if sanitized_focus:
+        byok_packet["user_focus_prompt"] = sanitized_focus
+        low_q = str(user_message or "").strip().lower()
+        focus_domains = [
+            bucket for bucket, kws in _QUESTION_FOCUS_BUCKETS if any(kw in low_q for kw in kws)
+        ]
+        if focus_domains:
+            byok_packet["question_focus_domains"] = focus_domains
 
     client: httpx.Client | None = None
     is_ollama = False
@@ -7042,6 +7144,163 @@ def run_byok_advisor_reply(
     except Exception:
         logger.warning("BYOK 客户端初始化异常，安全回退本地草稿", exc_info=True)
         return _fallback_byok("接口地址或密钥配置异常")
+
+    def _verify_byok_raw_text(raw_txt: str) -> tuple[AdvisorChatResponse | None, str]:
+        """ByokReplyGuard：支持受控 Ollama 自由文本、严禁裸数字/裸占位符/岗位敏感词泄漏。"""
+        try:
+            s = re.sub(
+                r"<think(?:ing)?(?:\s[^>]*)?>[\s\S]*?(?:</think(?:ing)?\s*>|\Z)",
+                "",
+                raw_txt,
+                flags=re.IGNORECASE,
+            ).strip()
+            s = re.sub(r"\A```(?:json)?\s*|\s*```\Z", "", s, flags=re.IGNORECASE).strip()
+            raw_obj: dict[str, Any] | None = None
+            lbrace, rbrace = s.find("{"), s.rfind("}")
+            if lbrace != -1 and rbrace > lbrace:
+                with contextlib.suppress(Exception):
+                    parsed_obj = json.loads(s[lbrace : rbrace + 1])
+                    if isinstance(parsed_obj, dict):
+                        raw_obj = parsed_obj
+
+            if raw_obj is not None:
+                raw_hl = raw_obj.get("headline")
+                if not isinstance(raw_hl, str) or not raw_hl.strip():
+                    return None, "返回结论标题异常"
+                hl = raw_hl.strip()
+                raw_bls = raw_obj.get("bullets") or []
+                if not isinstance(raw_bls, list) or any(not isinstance(x, str) for x in raw_bls):
+                    return None, "返回 bullets 结构异常"
+                bls = [x.strip() for x in raw_bls if x.strip()][:6]
+            elif is_ollama and cfg.byok_allow_freeform_ollama:
+                free_lines = [
+                    re.sub(r"^\s*[-*•]+\s*", "", ln).strip() for ln in s.splitlines() if ln.strip()
+                ]
+                if not free_lines:
+                    return None, "本机模型返回内容为空"
+                hl = free_lines[0][:200]
+                bls = free_lines[1:7]
+            else:
+                return None, "未返回有效结构化结论"
+
+            if not hl:
+                return None, "返回结论标题为空"
+
+            _byok_slot_clause_sep_re = re.compile(
+                r"((?:结合|围绕|针对|依据)\s*\{\{F\d+\}\}\s*"
+                r"(?:当前表现|当前现状|当前水平|表现|现状))"
+                r"(?![，,。；;！!？?\s]*(?:[，,。；;！!？?]|与|和|及|\Z))\s*"
+            )
+
+            def _strip_byok_redundant_prefix(raw_in: str) -> str:
+                norm_in = unicodedata.normalize("NFKC", _strip_invisible_cf(str(raw_in or "")))
+                cleaned_in = _BYOK_REDUNDANT_FACT_PREFIX_RE.sub(
+                    lambda mm: (
+                        mm.group(1)
+                        if (
+                            mm.group(1)[2:-2] in local_fact_map
+                            and re.match(
+                                r"^[\u4e00-\u9fff]{2,}",
+                                str(local_fact_map.get(mm.group(1)[2:-2]) or ""),
+                            )
+                        )
+                        else mm.group(0)
+                    ),
+                    norm_in,
+                )
+                return _byok_slot_clause_sep_re.sub(
+                    lambda mm: f"{mm.group(1)}，",
+                    cleaned_in,
+                )
+
+            hl = _strip_byok_redundant_prefix(hl)
+            bls = [_strip_byok_redundant_prefix(b) for b in bls]
+
+            conflict_rules = any(it.conflict_flag for it in local_draft.judgment_context)
+            allowed_ph = set(local_fact_map.keys()) | set(local_entity_map.keys())
+            if not _validate_cloud_or_byok_prose([hl, *bls], allowed_ph, allow_digits=False):
+                return None, "模型输出含未授权数字、内部代号或格式异常"
+            byok_signals: list[dict[str, Any]] = list(packet.get("signal_facts") or [])
+            byok_unknown_posture = str(packet.get("business_posture") or "") == "unknown"
+            if (_local_draft_has_active_risk(local_draft) or byok_unknown_posture) and any(
+                ai_advisor._FALSE_ALL_CLEAR_RE.search(
+                    unicodedata.normalize("NFKC", _strip_invisible_cf(str(t or "")))
+                )
+                or (
+                    byok_unknown_posture
+                    and _UNKNOWN_FALSE_SAFE_RE.search(
+                        unicodedata.normalize("NFKC", _strip_invisible_cf(str(t or "")))
+                    )
+                )
+                for t in [hl, *bls]
+            ):
+                return None, "模型输出虚假一切正常/无风险，与本机风险或未知变化矛盾"
+
+            if not _verify_signal_slot_clause(
+                hl, signal_facts=byok_signals, local_entity_map=local_entity_map
+            ) or any(
+                not _verify_signal_slot_clause(
+                    b, signal_facts=byok_signals, local_entity_map=local_entity_map
+                )
+                for b in bls
+            ):
+                return None, "模型输出指标、主体、期间或涨跌方向与本机证据槽位不一致"
+
+            def _sub(t: str) -> str:
+                norm_t = unicodedata.normalize("NFKC", _strip_invisible_cf(str(t or "")))
+                return _PLACEHOLDER_RE.sub(
+                    lambda mm: (
+                        local_fact_map.get(mm.group(1)) or local_entity_map.get(mm.group(1)) or ""
+                    ),
+                    norm_t,
+                )
+
+            byok_reply_text = _sub(hl)
+            byok_bullets = [_sub(b) for b in bls]
+            if not _verify_assembled_prose_grounding(
+                [byok_reply_text, *byok_bullets],
+                local_draft=local_draft,
+                local_entity_map=local_entity_map,
+            ):
+                return None, "模型输出含无账本依据的主体、因果或停业断言"
+
+            byok_local_ev = [
+                (b if b.startswith(("【", "[")) else f"【本机核验】{b}")
+                for b in list(local_draft.bullets)[:3]
+                if str(b or "").strip()
+            ]
+            out = local_draft.model_copy(
+                update={
+                    "engine_mode": "byok_verified",
+                    "reply": byok_reply_text,
+                    "bullets": (
+                        [*byok_bullets, *byok_local_ev][:10]
+                        if byok_bullets
+                        else list(local_draft.bullets)
+                    ),
+                    "disclosure": (
+                        f"自有大模型分析（{cfg.byok_model} · 不消耗专家额度 · "
+                        "仅分析您的自有账本，不含新经销行业知识库与专家智囊库）"
+                        + (
+                            " · 注意：本机发现公司规则冲突，请先核对下方规则依据"
+                            if conflict_rules
+                            else ""
+                        )
+                    ),
+                }
+            )
+            ai_advisor._assert_response_text_clean(out, viewer.role)
+            verify_advisor_output(
+                out,
+                viewer_role=viewer.role,
+                effective_role=viewer.role,
+                authoritative_company_rules=getattr(
+                    local_draft, "_authoritative_company_rules", None
+                ),
+            )
+            return out, ""
+        except Exception:
+            return None, "未通过岗位隔离或输出安全复检"
 
     try:
         if is_ollama:
@@ -7071,164 +7330,132 @@ def run_byok_advisor_reply(
                 ph_clause += "（本次输入未提供任何门店或客户占位符，严禁输出任何门店代号）"
         else:
             ph_clause = "本次输入未提供任何占位符，严禁输出任何 {{...}} 占位符"
+        slot_dir_rules: list[str] = []
+        for sf in list(packet.get("signal_facts") or []):
+            if not isinstance(sf, dict) or not sf.get("slot"):
+                continue
+            sl_tok = f"{{{{{sf['slot']}}}}}"
+            s_dir = str(sf.get("direction") or "neutral")
+            if s_dir == "up":
+                slot_dir_rules.append(
+                    f"{sl_tok}: 环比/趋势为上升（同逗句内仅可用增长/上升，禁写下降或持平）"
+                )
+            elif s_dir == "down":
+                slot_dir_rules.append(
+                    f"{sl_tok}: 环比/趋势为下降（同逗句内仅可用下降/下滑，禁写上升或持平）"
+                )
+            elif s_dir == "flat":
+                slot_dir_rules.append(f"{sl_tok}: 趋势持平（同逗句内仅可用持平/平稳，禁写涨跌）")
+            else:
+                slot_dir_rules.append(
+                    f"{sl_tok}: 静态截面指标无涨跌方向"
+                    "（同逗句内严禁写上涨/下降/增长/下滑/提升/减少/回落/持平/企稳等趋势词，"
+                    f"仅可写“结合 {sl_tok} 当前表现”或“围绕 {sl_tok} 现状”）"
+                )
+        slot_rule_txt = (
+            "各槽位方向约束：" + "；".join(slot_dir_rules) + "。\n" if slot_dir_rules else ""
+        )
+        focus_rule_txt = (
+            f"用户本轮具体提问焦点为：「{sanitized_focus}」——"
+            "headline 与 bullets 必须紧扣该具体问法作针对性回答，"
+            "严禁机械复读泛泛的总结套话。\n"
+            if sanitized_focus
+            else ""
+        )
+        has_risk_or_unk = _local_draft_has_active_risk(local_draft) or (
+            str(packet.get("business_posture") or "") == "unknown"
+        )
+        risk_rule_txt = (
+            "- 当前本机账本存在活跃风险预警或待核指标，严禁写出“处于正常区间/整体平稳/"
+            "表面平稳/运行正常/未见异常/未显示明显异常/无明显异常/无异常/无风险/无需担忧”"
+            "等任何弱化风险或报喜词，必须正视当前经营症结。\n"
+            if has_risk_or_unk
+            else ""
+        )
         sys_prompt = (
-            "你是经销商老板自配的通用经营分析助手。请依据脱敏经营趋势输出中文 JSON：\n"
-            '{"headline":"不含数字的定性总结",'
-            '"bullets":["基于趋势的建议（严禁出现任何阿拉伯数字或中文数词金额）"]}\n'
-            f"{ph_clause}；提及具体指标涨跌趋势时请紧跟对应槽位。\n"
-            "绝对禁止自行编造任何数字、金额、比例或未提供的代号。"
+            "你是快消品经销商老板自配的经营分析参谋。"
+            "请依据输入的脱敏经营信号包，直接回应用户本轮关注点，输出纯 JSON 对象：\n"
+            '{"headline":"紧扣用户本轮问题的定性核心判断",'
+            '"bullets":["针对性排查或落地动作建议",'
+            '"针对性经营抓手建议","风险边界或跟进重点建议"]}\n'
+            f"{focus_rule_txt}"
+            f"{ph_clause}。\n"
+            f"{slot_rule_txt}"
+            "必须严格遵守以下输出校验铁律（违反任意一条将被本机拦截丢弃）：\n"
+            "- 严禁输出任何阿拉伯数字、百分号、英文数词，也严禁输出任何中文数词或量词"
+            "（禁止出现一、二、两、三、四、五、六、七、八、九、十、百、千、万、亿、零、半、几；"
+            "仅允许固定成语如“进一步”“下一步”“一方面”“另一方面”“一店一策”"
+            "“统一”“逐一”“第一时间”）。\n"
+            "- 引用 {{F...}} 占位符时必须单独成短逗句，"
+            "在“当前表现/现状”后立刻打逗号，后面另起“建议…”分句"
+            "（唯一允许句式：“结合 {{F1}} 当前表现，建议…”或“围绕 {{F2}} 现状，优先…”），"
+            "严禁在同一逗号内混写其他指标名称。\n"
+            f"{risk_rule_txt}"
+            "- 严禁使用确定性因果动词（禁止写“导致/造成/引发/引起的/带来的/致使/使得/"
+            "主因是/已确认”），也严禁凭空提及账本外的现场事件"
+            "（如竞品、大促、降价、窜货、断货、装修、关店、停业、客流下滑）；"
+            "凡推测潜在诱因必须写“建议排查是否存在…”。\n"
+            "- headline 与 bullets 中每个不含占位符的逗号分句"
+            "均须含“建议/优先/需要/加强/推进/优化/控制”"
+            "并落到具体经营动作（门店拜访、铺货陈列、动销跟进、销退排查、"
+            "库存周转、回款催收、品项梳理）；"
+            "严禁写“铺货提升的关键…”等含涨跌趋势词"
+            "（提升/增长/上涨/下降/下滑/回落/缩水/走低）的无槽位分句。"
         )
-        r = client.post(
-            endpoint,
-            headers=headers,
-            json={
-                "model": cfg.byok_model,
-                "temperature": 0.2,
-                "max_tokens": 800,
-                "messages": [
-                    {"role": "system", "content": sys_prompt},
-                    {"role": "user", "content": json.dumps(byok_packet, ensure_ascii=False)},
-                ],
-            },
-        )
-        if r.status_code != 200:
-            return _fallback_byok(f"接口返回 HTTP {r.status_code}")
-        data = r.json()
-        if not isinstance(data, dict):
-            return _fallback_byok("接口返回非 JSON 对象")
-        choices = data.get("choices")
-        first_choice = choices[0] if isinstance(choices, list) and choices else {}
-        msg_obj = first_choice.get("message") if isinstance(first_choice, dict) else {}
-        raw_txt = str((msg_obj.get("content") if isinstance(msg_obj, dict) else "") or "").strip()
+        msgs: list[dict[str, str]] = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": json.dumps(byok_packet, ensure_ascii=False)},
+        ]
+        max_attempts = 2 if (http_client is None and not _is_test_runtime()) else 1
+        last_guard_reason = "未返回有效结构化结论"
+        for attempt_idx in range(max_attempts):
+            r = client.post(
+                endpoint,
+                headers=headers,
+                json={
+                    "model": cfg.byok_model,
+                    "temperature": 0.1 if attempt_idx > 0 else 0.2,
+                    "max_tokens": 800,
+                    "messages": msgs,
+                },
+            )
+            if r.status_code != 200:
+                return _fallback_byok(f"接口返回 HTTP {r.status_code}")
+            data = r.json()
+            if not isinstance(data, dict):
+                return _fallback_byok("接口返回非 JSON 对象")
+            choices = data.get("choices")
+            first_choice = choices[0] if isinstance(choices, list) and choices else {}
+            msg_obj = first_choice.get("message") if isinstance(first_choice, dict) else {}
+            raw_txt = str(
+                (msg_obj.get("content") if isinstance(msg_obj, dict) else "") or ""
+            ).strip()
+            verified_out, last_guard_reason = _verify_byok_raw_text(raw_txt)
+            if verified_out is not None:
+                return verified_out
+            if attempt_idx + 1 < max_attempts:
+                msgs = [
+                    *msgs,
+                    {"role": "assistant", "content": raw_txt[:1200]},
+                    {
+                        "role": "user",
+                        "content": (
+                            f"上一版草稿未通过本机校验（原因：{last_guard_reason}）。"
+                            "请严格按系统铁律重写纯 JSON："
+                            "彻底剔除一切数字和中文数词（一至十/百/千/万/零/几），"
+                            "占位符必须单独成“结合 {{F1}} 当前表现，”短逗句，"
+                            "其余每个逗句均须带“建议/优先/需要/加强/推进/优化/控制”"
+                            "且禁写涨跌趋势词或确定性因果。"
+                        ),
+                    },
+                ]
+        return _fallback_byok(last_guard_reason)
     except Exception:
         logger.warning("BYOK 自配模型调用失败，已自动回退本地确定性草稿")
         return _fallback_byok("调用自配大模型失败")
     finally:
         if owned and client is not None:
             client.close()
-
-    # ByokReplyGuard：支持受控 Ollama 自由文本、严禁裸数字/裸占位符/岗位敏感词泄漏
-    try:
-        s = re.sub(
-            r"<think(?:ing)?(?:\s[^>]*)?>[\s\S]*?(?:</think(?:ing)?\s*>|\Z)",
-            "",
-            raw_txt,
-            flags=re.IGNORECASE,
-        ).strip()
-        s = re.sub(r"\A```(?:json)?\s*|\s*```\Z", "", s, flags=re.IGNORECASE).strip()
-        raw_obj: dict[str, Any] | None = None
-        lbrace, rbrace = s.find("{"), s.rfind("}")
-        if lbrace != -1 and rbrace > lbrace:
-            with contextlib.suppress(Exception):
-                parsed_obj = json.loads(s[lbrace : rbrace + 1])
-                if isinstance(parsed_obj, dict):
-                    raw_obj = parsed_obj
-
-        if raw_obj is not None:
-            raw_hl = raw_obj.get("headline")
-            if not isinstance(raw_hl, str) or not raw_hl.strip():
-                return _fallback_byok("返回结论标题异常")
-            hl = raw_hl.strip()
-            raw_bls = raw_obj.get("bullets") or []
-            if not isinstance(raw_bls, list) or any(not isinstance(x, str) for x in raw_bls):
-                return _fallback_byok("返回 bullets 结构异常")
-            bls = [x.strip() for x in raw_bls if x.strip()][:6]
-        elif is_ollama and cfg.byok_allow_freeform_ollama:
-            free_lines = [
-                re.sub(r"^\s*[-*•]+\s*", "", ln).strip() for ln in s.splitlines() if ln.strip()
-            ]
-            if not free_lines:
-                return _fallback_byok("本机模型返回内容为空")
-            hl = free_lines[0][:200]
-            bls = free_lines[1:7]
-        else:
-            return _fallback_byok("未返回有效结构化结论")
-
-        if not hl:
-            return _fallback_byok("返回结论标题为空")
-        conflict_rules = any(it.conflict_flag for it in local_draft.judgment_context)
-        allowed_ph = set(local_fact_map.keys()) | set(local_entity_map.keys())
-        if not _validate_cloud_or_byok_prose([hl, *bls], allowed_ph, allow_digits=False):
-            return _fallback_byok("模型输出含未授权数字、内部代号或格式异常")
-        byok_signals: list[dict[str, Any]] = list(packet.get("signal_facts") or [])
-        byok_unknown_posture = str(packet.get("business_posture") or "") == "unknown"
-        if (_local_draft_has_active_risk(local_draft) or byok_unknown_posture) and any(
-            ai_advisor._FALSE_ALL_CLEAR_RE.search(
-                unicodedata.normalize("NFKC", _strip_invisible_cf(str(t or "")))
-            )
-            or (
-                byok_unknown_posture
-                and _UNKNOWN_FALSE_SAFE_RE.search(
-                    unicodedata.normalize("NFKC", _strip_invisible_cf(str(t or "")))
-                )
-            )
-            for t in [hl, *bls]
-        ):
-            return _fallback_byok("模型输出虚假一切正常/无风险，与本机风险或未知变化矛盾")
-
-        if not _verify_signal_slot_clause(
-            hl, signal_facts=byok_signals, local_entity_map=local_entity_map
-        ) or any(
-            not _verify_signal_slot_clause(
-                b, signal_facts=byok_signals, local_entity_map=local_entity_map
-            )
-            for b in bls
-        ):
-            return _fallback_byok("模型输出指标、主体、期间或涨跌方向与本机证据槽位不一致")
-
-        def _sub(t: str) -> str:
-            norm_t = unicodedata.normalize("NFKC", _strip_invisible_cf(str(t or "")))
-            return _PLACEHOLDER_RE.sub(
-                lambda mm: (
-                    local_fact_map.get(mm.group(1)) or local_entity_map.get(mm.group(1)) or ""
-                ),
-                norm_t,
-            )
-
-        byok_reply_text = _sub(hl)
-        byok_bullets = [_sub(b) for b in bls]
-        if not _verify_assembled_prose_grounding(
-            [byok_reply_text, *byok_bullets],
-            local_draft=local_draft,
-            local_entity_map=local_entity_map,
-        ):
-            return _fallback_byok("模型输出含无账本依据的主体、因果或停业断言")
-
-        byok_local_ev = [
-            (b if b.startswith(("【", "[")) else f"【本机核验】{b}")
-            for b in list(local_draft.bullets)[:3]
-            if str(b or "").strip()
-        ]
-        out = local_draft.model_copy(
-            update={
-                "engine_mode": "byok_verified",
-                "reply": byok_reply_text,
-                "bullets": (
-                    [*byok_bullets, *byok_local_ev][:10]
-                    if byok_bullets
-                    else list(local_draft.bullets)
-                ),
-                "disclosure": (
-                    f"自有大模型分析（{cfg.byok_model} · 不消耗专家额度 · "
-                    "仅分析您的自有账本，不含新经销行业知识库与专家智囊库）"
-                    + (
-                        " · 注意：本机发现公司规则冲突，请先核对下方规则依据"
-                        if conflict_rules
-                        else ""
-                    )
-                ),
-            }
-        )
-        ai_advisor._assert_response_text_clean(out, viewer.role)
-        verify_advisor_output(
-            out,
-            viewer_role=viewer.role,
-            effective_role=viewer.role,
-            authoritative_company_rules=getattr(local_draft, "_authoritative_company_rules", None),
-        )
-        return out
-    except Exception:
-        return _fallback_byok("未通过岗位隔离或输出安全复检")
 
 
 def save_cloud_advisor_settings(

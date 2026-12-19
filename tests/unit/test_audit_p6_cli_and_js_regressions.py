@@ -370,7 +370,7 @@ Promise.resolve(readyCb()).then(() => {
 
     entry = "AI_HANDOVER.md" if INTERNAL_TREE else "START_HERE.md"
     handover = (REPO_ROOT / entry).read_text(encoding="utf-8")
-    expected = "PC 11 大视角驾驶舱" if INTERNAL_TREE else "PC 11 大视角经营驾驶舱"
+    expected = "PC 12 大视角驾驶舱" if INTERNAL_TREE else "PC 11 大视角经营驾驶舱"
     assert expected in handover
     assert "PC 十视角" not in handover
 

@@ -23,7 +23,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
-from sqlalchemy import text
+from sqlalchemy import TextClause, text
 from sqlalchemy.orm import Session
 
 from shangmao.ingest.date_utils import (
@@ -109,6 +109,38 @@ _BACKFILL_LINE_TABLES = frozenset(
 )
 _BOOL_TRUE_TOKENS = frozenset({"true", "1", "yes", "y", "t", "是"})
 _BOOL_FALSE_TOKENS = frozenset({"false", "0", "no", "n", "f", "否"})
+_WO58_STD_COLUMNS = frozenset(
+    {
+        "std_customers.erp_category_raw",
+        "std_sales_order_lines.is_promo_line",
+        "std_returns.return_kind",
+    }
+)
+
+
+def _has_wo58_std_column(session: Session, qualified_name: str) -> bool:
+    """历史迁移自愈合纵期间允许旧 schema 导入；每个会话只探测一次系统目录。"""
+    if qualified_name not in _WO58_STD_COLUMNS:
+        raise ValueError(f"未登记的可选标准列: {qualified_name}")
+    cache_key = "_wo58_available_std_columns"
+    available = session.info.get(cache_key)
+    if available is None:
+        available = frozenset(
+            str(row[0])
+            for row in session.execute(
+                text(
+                    "SELECT table_name || '.' || column_name"
+                    " FROM information_schema.columns"
+                    " WHERE table_schema = 'public'"
+                    "   AND table_name IN"
+                    "       ('std_customers', 'std_sales_order_lines', 'std_returns')"
+                    "   AND column_name IN"
+                    "       ('erp_category_raw', 'is_promo_line', 'return_kind')"
+                )
+            )
+        )
+        session.info[cache_key] = available
+    return qualified_name in available
 
 
 def _parse_bool(value: Any, field_name: str, *, default: bool = False) -> bool:
@@ -388,91 +420,106 @@ def measure_batch_db_rows(
             sql = "SELECT COUNT(*) FROM std_deliveries WHERE tenant_id = :t AND batch_id = :b"
         elif tbl == "inventory_snapshots":
             sql = (
+                "WITH cur_raw AS MATERIALIZED ("
+                "    SELECT DISTINCT"
+                "        CAST(payload->>'snapshot_date' AS date) AS snapshot_date,"
+                "        payload->>'warehouse_name' AS warehouse_name,"
+                "        payload->>'sku' AS sku"
+                "    FROM raw_documents"
+                "    WHERE tenant_id = :t AND batch_id = :b"
+                "      AND doc_type = 'inventory_snapshots'"
+                "),"
+                "prev_raw AS MATERIALIZED ("
+                "    SELECT DISTINCT"
+                "        CAST(payload->>'snapshot_date' AS date) AS snapshot_date,"
+                "        payload->>'warehouse_name' AS warehouse_name,"
+                "        payload->>'sku' AS sku"
+                "    FROM raw_documents"
+                "    WHERE tenant_id = :t AND batch_id < :b"
+                "      AND doc_type = 'inventory_snapshots'"
+                ")"
                 "SELECT COUNT(DISTINCT s.snapshot_id)"
                 " FROM std_inventory_snapshots s"
                 " JOIN std_warehouses w"
                 "   ON w.warehouse_id = s.warehouse_id AND w.tenant_id = s.tenant_id"
                 " JOIN std_products p"
                 "   ON p.product_id = s.product_id AND p.tenant_id = s.tenant_id"
-                " JOIN ("
-                "     SELECT DISTINCT"
-                "         CAST(payload->>'snapshot_date' AS date) AS snapshot_date,"
-                "         payload->>'warehouse_name' AS warehouse_name,"
-                "         payload->>'sku' AS sku"
-                "     FROM raw_documents"
-                "     WHERE tenant_id = :t AND batch_id = :b"
-                "       AND doc_type = 'inventory_snapshots'"
-                " ) r"
+                " JOIN cur_raw r"
                 "   ON s.snapshot_date = r.snapshot_date"
                 "  AND w.name = r.warehouse_name"
                 "  AND p.sku = r.sku"
+                " LEFT JOIN prev_raw prev"
+                "   ON prev.snapshot_date = r.snapshot_date"
+                "  AND prev.warehouse_name = r.warehouse_name"
+                "  AND prev.sku = r.sku"
                 " WHERE s.tenant_id = :t"
-                "   AND NOT EXISTS ("
-                "       SELECT 1 FROM raw_documents prev"
-                "       WHERE prev.tenant_id = :t"
-                "         AND prev.batch_id < :b"
-                "         AND prev.doc_type = 'inventory_snapshots'"
-                "         AND CAST(prev.payload->>'snapshot_date' AS date) = r.snapshot_date"
-                "         AND prev.payload->>'warehouse_name' = r.warehouse_name"
-                "         AND prev.payload->>'sku' = r.sku"
-                "   )"
+                "   AND prev.sku IS NULL"
             )
         elif tbl == "ar_snapshots":
             sql = (
+                "WITH cur_raw AS MATERIALIZED ("
+                "    SELECT DISTINCT"
+                "        CAST(payload->>'snapshot_date' AS date) AS snapshot_date,"
+                "        payload->>'customer_name' AS customer_name"
+                "    FROM raw_documents"
+                "    WHERE tenant_id = :t AND batch_id = :b"
+                "      AND doc_type = 'ar_snapshots'"
+                "),"
+                "prev_raw AS MATERIALIZED ("
+                "    SELECT DISTINCT"
+                "        CAST(payload->>'snapshot_date' AS date) AS snapshot_date,"
+                "        payload->>'customer_name' AS customer_name"
+                "    FROM raw_documents"
+                "    WHERE tenant_id = :t AND batch_id < :b"
+                "      AND doc_type = 'ar_snapshots'"
+                ")"
                 "SELECT COUNT(DISTINCT s.snapshot_id)"
                 " FROM std_ar_snapshots s"
                 " JOIN std_customers c"
                 "   ON c.customer_id = s.customer_id AND c.tenant_id = s.tenant_id"
-                " JOIN ("
-                "     SELECT DISTINCT"
-                "         CAST(payload->>'snapshot_date' AS date) AS snapshot_date,"
-                "         payload->>'customer_name' AS customer_name"
-                "     FROM raw_documents"
-                "     WHERE tenant_id = :t AND batch_id = :b"
-                "       AND doc_type = 'ar_snapshots'"
-                " ) r"
+                " JOIN cur_raw r"
                 "   ON s.snapshot_date = r.snapshot_date"
                 "  AND c.name = r.customer_name"
+                " LEFT JOIN prev_raw prev"
+                "   ON prev.snapshot_date = r.snapshot_date"
+                "  AND prev.customer_name = r.customer_name"
                 " WHERE s.tenant_id = :t"
-                "   AND NOT EXISTS ("
-                "       SELECT 1 FROM raw_documents prev"
-                "       WHERE prev.tenant_id = :t"
-                "         AND prev.batch_id < :b"
-                "         AND prev.doc_type = 'ar_snapshots'"
-                "         AND CAST(prev.payload->>'snapshot_date' AS date) = r.snapshot_date"
-                "         AND prev.payload->>'customer_name' = r.customer_name"
-                "   )"
+                "   AND prev.customer_name IS NULL"
             )
         elif tbl == "ap_snapshots":
             sql = (
+                "WITH cur_raw AS MATERIALIZED ("
+                "    SELECT DISTINCT"
+                "        CAST(payload->>'snapshot_date' AS date) AS snapshot_date,"
+                "        COALESCE("
+                "            NULLIF(btrim(payload->>'supplier_code'), ''),"
+                "            btrim(payload->>'supplier_name')"
+                "        ) AS raw_key,"
+                "        btrim(payload->>'supplier_name') AS supplier_name"
+                "    FROM raw_documents"
+                "    WHERE tenant_id = :t AND batch_id = :b"
+                "      AND doc_type = 'ap_snapshots'"
+                "),"
+                "prev_raw AS MATERIALIZED ("
+                "    SELECT DISTINCT"
+                "        CAST(payload->>'snapshot_date' AS date) AS snapshot_date,"
+                "        COALESCE(NULLIF(btrim(payload->>'supplier_code'), ''), '') AS prev_code,"
+                "        btrim(payload->>'supplier_name') AS supplier_name"
+                "    FROM raw_documents"
+                "    WHERE tenant_id = :t AND batch_id < :b"
+                "      AND doc_type = 'ap_snapshots'"
+                ")"
                 "SELECT COUNT(DISTINCT s.snapshot_id)"
                 " FROM std_ap_snapshots s"
-                " JOIN ("
-                "     SELECT DISTINCT"
-                "         CAST(payload->>'snapshot_date' AS date) AS snapshot_date,"
-                "         COALESCE("
-                "             NULLIF(btrim(payload->>'supplier_code'), ''),"
-                "             btrim(payload->>'supplier_name')"
-                "         ) AS raw_key,"
-                "         btrim(payload->>'supplier_name') AS supplier_name"
-                "     FROM raw_documents"
-                "     WHERE tenant_id = :t AND batch_id = :b"
-                "       AND doc_type = 'ap_snapshots'"
-                " ) r"
+                " JOIN cur_raw r"
                 "   ON s.snapshot_date = r.snapshot_date"
                 "  AND (s.supplier_code = r.raw_key OR s.supplier_name = r.supplier_name)"
                 " WHERE s.tenant_id = :t"
                 "   AND NOT EXISTS ("
-                "       SELECT 1 FROM raw_documents prev"
-                "       WHERE prev.tenant_id = :t"
-                "         AND prev.batch_id < :b"
-                "         AND prev.doc_type = 'ap_snapshots'"
-                "         AND CAST(prev.payload->>'snapshot_date' AS date) = r.snapshot_date"
-                "         AND ("
-                "             COALESCE(NULLIF(btrim(prev.payload->>'supplier_code'), ''), '')"
-                "                 = s.supplier_code"
-                "             OR btrim(prev.payload->>'supplier_name') = r.supplier_name"
-                "         )"
+                "       SELECT 1 FROM prev_raw prev"
+                "       WHERE prev.snapshot_date = r.snapshot_date"
+                "         AND (prev.prev_code = s.supplier_code"
+                "              OR prev.supplier_name = r.supplier_name)"
                 "   )"
             )
         elif tbl == "payments":
@@ -748,7 +795,14 @@ def precheck_package(
                     else "2000-01-01"
                 )
                 _row_posted_at(row, bd_ref)
-            for bkey in ("is_reversal", "is_free_gift", "has_cooler", "has_freezer", "is_sellable"):
+            for bkey in (
+                "is_reversal",
+                "is_free_gift",
+                "is_promo_line",
+                "has_cooler",
+                "has_freezer",
+                "is_sellable",
+            ):
                 if bkey in row and row[bkey] is not None:
                     _parse_bool(row[bkey], f"{tbl_name}.{bkey}")
             for ckey in ("sku", "external_code", "barcode"):
@@ -764,6 +818,9 @@ def precheck_package(
     for row in pkg.tables.get("returns", []):
         if row.get("header_return_amount") not in (None, ""):
             parse_cents(row["header_return_amount"], "header_return_amount")
+        return_kind = str(row.get("return_kind") or "goods_return")
+        if return_kind not in ("goods_return", "rebate_discount", "price_adjust"):
+            raise ImportRejected(f"returns.return_kind 非法值: {return_kind!r}")
     for row in pkg.tables.get("products", []):
         if row.get("unit_cost") not in (None, ""):
             parse_cents(row["unit_cost"], "products.unit_cost")
@@ -1166,6 +1223,8 @@ def _has_unapplied_confirmed_updates(
             {"t": t},
         ).all()
     }
+    has_promo_column = _has_wo58_std_column(session, "std_sales_order_lines.is_promo_line")
+    promo_select = ", is_promo_line" if has_promo_column else ", FALSE"
     for dn, rows_in_doc in lines_by_doc.items():
         hit = hdr_map.get(dn)
         if hit is None:
@@ -1177,8 +1236,9 @@ def _has_unapplied_confirmed_updates(
                 "       trade_unit_price_cents, base_unit, base_qty,"
                 "       unit_cost_cents, is_free_gift, batch_expiry_date,"
                 "       source_line_no, line_key_kind, cost_amount_cents"
-                " FROM std_sales_order_lines"
-                " WHERE tenant_id = :t AND order_id = :o ORDER BY line_id ASC"
+                + promo_select
+                + " FROM std_sales_order_lines"
+                + " WHERE tenant_id = :t AND order_id = :o ORDER BY line_id ASC"
             ),
             {"t": t, "o": oid},
         ).all()
@@ -1252,6 +1312,7 @@ def _has_unapplied_confirmed_updates(
                 and db_camt == new_p["camt"]
                 and bool(matched[8]) == bool(new_p["gift"])
                 and db_exp == new_p["exp"]
+                and (not has_promo_column or bool(matched[13]) == bool(new_p["promo"]))
             )
             if not same_core:
                 _assert_period_not_frozen(session, t, old_bd[:7], dn)
@@ -1734,6 +1795,8 @@ def _upsert_customer_record(
     ext = (str(r.get("external_code") or "")).strip()
     name = str(r["name"]).strip()
     explicit_kq = str(r.get("key_quality") or "").strip()
+    erp_category_raw = str(r.get("erp_category_raw") or "").strip()[:64] or None
+    has_category_column = _has_wo58_std_column(session, "std_customers.erp_category_raw")
     _, key_quality = customer_natural_key(source_system, ext, name)
     if explicit_kq == "name_fallback":
         key_quality = "name_fallback"
@@ -1744,9 +1807,10 @@ def _upsert_customer_record(
         else:
             batch_seen_ext_codes.add(ext)
     if ext and key_quality == "external_code":
+        category_select = ", erp_category_raw" if has_category_column else ", NULL"
         existing = session.execute(
             text(
-                "SELECT customer_id, name, aliases FROM std_customers"
+                "SELECT customer_id, name, aliases" + category_select + " FROM std_customers"
                 " WHERE tenant_id = :t AND source_system = :src"
                 "   AND external_code = :ec AND key_quality = 'external_code'"
             ),
@@ -1758,6 +1822,19 @@ def _upsert_customer_record(
                 str(existing[1]),
                 list(existing[2] or []),
             )
+            category_changed = (
+                has_category_column
+                and erp_category_raw is not None
+                and existing[3] != erp_category_raw
+            )
+            if category_changed:
+                session.execute(
+                    text(
+                        "UPDATE std_customers SET erp_category_raw = :ecr"
+                        " WHERE customer_id = :cid"
+                    ),
+                    {"ecr": erp_category_raw, "cid": cid},
+                )
             if old_name != name:
                 name_taken = session.execute(
                     text(
@@ -1775,7 +1852,7 @@ def _upsert_customer_record(
                             {"al": old_aliases, "cid": cid},
                         )
                         return True
-                    return False
+                    return category_changed
                 if old_name not in old_aliases:
                     old_aliases.append(old_name)
                 session.execute(
@@ -1787,7 +1864,7 @@ def _upsert_customer_record(
                     {"n": name, "al": old_aliases, "cid": cid},
                 )
                 return True
-            return False
+            return category_changed
 
     insert_name = name
     if ext and key_quality == "external_code":
@@ -1816,12 +1893,18 @@ def _upsert_customer_record(
         if r.get("has_freezer") is not None
         else None
     )
+    category_insert = ", erp_category_raw" if has_category_column else ""
+    category_value = ", :ecr" if has_category_column else ""
     inserted_cid = session.execute(
         text(
             "INSERT INTO std_customers"
             " (tenant_id, source_system, external_code, name, customer_role, aliases,"
-            "  has_cooler, has_freezer, payment_term_days, key_quality)"
-            " VALUES (:t, :src, :ec, :n, :r, :al, :hc, :hf, :pt, :kq)"
+            "  has_cooler, has_freezer, payment_term_days, key_quality"
+            + category_insert
+            + ")"
+            " VALUES (:t, :src, :ec, :n, :r, :al, :hc, :hf, :pt, :kq"
+            + category_value
+            + ")"
             " ON CONFLICT (tenant_id, name) DO NOTHING"
             " RETURNING customer_id"
         ),
@@ -1836,6 +1919,7 @@ def _upsert_customer_record(
             "hf": hf,
             "pt": r.get("payment_term_days"),
             "kq": key_quality,
+            "ecr": erp_category_raw,
         },
     ).scalar()
     return inserted_cid is not None
@@ -2005,10 +2089,26 @@ _SALES_LINE_INSERT_STMT = text(
     " (tenant_id, order_id, product_id, trade_unit, trade_qty,"
     "  trade_unit_price_cents, base_unit, base_qty, ordered_base_qty,"
     "  unit_cost_cents, cost_amount_cents,"
+    "  is_free_gift, is_promo_line, gift_promo_id, batch_expiry_date,"
+    "  source_line_no, line_key_kind)"
+    " VALUES (:t, :o, :p, :tu, :tq, :tp, :bu, :bq, :obq, :cost, :camt,"
+    "         :gift, :promo, :gp, :exp, :sln, :lkk)"
+)
+_LEGACY_SALES_LINE_INSERT_STMT = text(
+    "INSERT INTO std_sales_order_lines"
+    " (tenant_id, order_id, product_id, trade_unit, trade_qty,"
+    "  trade_unit_price_cents, base_unit, base_qty, ordered_base_qty,"
+    "  unit_cost_cents, cost_amount_cents,"
     "  is_free_gift, gift_promo_id, batch_expiry_date, source_line_no, line_key_kind)"
     " VALUES (:t, :o, :p, :tu, :tq, :tp, :bu, :bq, :obq, :cost, :camt,"
     "         :gift, :gp, :exp, :sln, :lkk)"
 )
+
+
+def _sales_line_insert_stmt(session: Session) -> TextClause:
+    if _has_wo58_std_column(session, "std_sales_order_lines.is_promo_line"):
+        return _SALES_LINE_INSERT_STMT
+    return _LEGACY_SALES_LINE_INSERT_STMT
 
 
 def _sales_order_line_params(
@@ -2057,6 +2157,9 @@ def _sales_order_line_params(
         "cost": uc_cents,
         "camt": ca_cents,
         "gift": _parse_bool(r.get("is_free_gift"), "sales_order_lines.is_free_gift", default=False),
+        "promo": _parse_bool(
+            r.get("is_promo_line"), "sales_order_lines.is_promo_line", default=False
+        ),
         "gp": r.get("gift_promo_id"),
         "exp": _to_optional_date_str(
             r.get("batch_expiry_date"), "sales_order_lines.batch_expiry_date"
@@ -2076,7 +2179,7 @@ def _insert_sales_order_line(
     mark_header_corrected: bool = False,
 ) -> None:
     session.execute(
-        _SALES_LINE_INSERT_STMT,
+        _sales_line_insert_stmt(session),
         _sales_order_line_params(tenant, order_id, product_id, r),
     )
     if mark_header_corrected:
@@ -2111,14 +2214,20 @@ def _upsert_return_header(
     bd_str = _to_date_str(r["business_date"], "returns.business_date")
     pa_str = _row_posted_at(r, bd_str)
     is_rev = _parse_bool(r.get("is_reversal"), "returns.is_reversal", default=False)
+    return_kind = str(r.get("return_kind") or "goods_return")
+    has_kind_column = _has_wo58_std_column(session, "std_returns.return_kind")
+    kind_insert = ", return_kind" if has_kind_column else ""
+    kind_value = ", :rk" if has_kind_column else ""
     rid = session.execute(
         text(
             "INSERT INTO std_returns"
             " (tenant_id, source_system, doc_no, business_date, posted_at,"
-            "  customer_id, batch_id, is_reversal,"
-            "  header_return_amount_cents, header_amount_source, return_status)"
-            " VALUES (:t, :src, :dn, :bd, CAST(:pa AS timestamptz), :c, :b, :rev,"
-            "         :hra, :hasrc, :rst)"
+            "  customer_id, batch_id, is_reversal"
+            + kind_insert
+            + ", header_return_amount_cents, header_amount_source, return_status)"
+            " VALUES (:t, :src, :dn, :bd, CAST(:pa AS timestamptz), :c, :b, :rev"
+            + kind_value
+            + ", :hra, :hasrc, :rst)"
             " ON CONFLICT (tenant_id, doc_no) DO NOTHING"
             " RETURNING return_id"
         ),
@@ -2131,6 +2240,7 @@ def _upsert_return_header(
             "c": customer_id,
             "b": batch_id,
             "rev": is_rev,
+            "rk": return_kind,
             "hra": hdr_amt,
             "hasrc": hdr_src,
             "rst": ret_status,
@@ -2138,17 +2248,24 @@ def _upsert_return_header(
     ).scalar()
     if rid is not None:
         return int(rid), False
+    kind_select = ", return_kind" if has_kind_column else ", 'goods_return'"
     existing_row = session.execute(
         text(
             "SELECT return_id, header_return_amount_cents, return_status, business_date,"
             "       source_system, customer_id"
-            " FROM std_returns WHERE tenant_id = :t AND doc_no = :d"
+            + kind_select
+            + " FROM std_returns WHERE tenant_id = :t AND doc_no = :d"
         ),
         {"t": tenant, "d": r["doc_no"]},
     ).first()
     if existing_row is None:
         raise RuntimeError(f"退货单回查失败: {r['doc_no']}")
     existing_rid = int(existing_row[0])
+    if has_kind_column and "return_kind" in r and str(existing_row[6]) != return_kind:
+        session.execute(
+            text("UPDATE std_returns SET return_kind = :rk WHERE return_id = :rid"),
+            {"rk": return_kind, "rid": existing_rid},
+        )
     upgraded_return = str(existing_row[2]) == "pending" and ret_status == "confirmed"
     if upgraded_return:
         dn = str(r["doc_no"])
@@ -2917,6 +3034,8 @@ def _map_to_std(
             raise ImportRejected(f"销售红冲单 {dn} 原单 {original} 不存在或关联不符")
 
     pending_sol_batch: list[dict[str, Any]] = []
+    sales_line_insert_stmt = _sales_line_insert_stmt(session)
+    has_promo_column = _has_wo58_std_column(session, "std_sales_order_lines.is_promo_line")
     existing_sol_cache: dict[int, Sequence[Any]] = {}
     consumed_sol_ids: set[int] = set()
     updated_existing_oids: set[int] = set()
@@ -3032,6 +3151,7 @@ def _map_to_std(
         if dn in existing_order_policy:
             mutable_lines = existing_order_policy[dn]
             if oid_opt not in existing_sol_cache:
+                promo_select = ", is_promo_line" if has_promo_column else ", FALSE"
                 existing_sol_cache[oid_opt] = session.execute(
                     text(
                         "SELECT line_id, product_id, trade_unit, trade_qty,"
@@ -3039,8 +3159,9 @@ def _map_to_std(
                         "       ordered_base_qty, unit_cost_cents, is_free_gift,"
                         "       batch_expiry_date, source_line_no, line_key_kind,"
                         "       cost_amount_cents"
-                        " FROM std_sales_order_lines"
-                        " WHERE tenant_id = :t AND order_id = :o ORDER BY line_id ASC"
+                        + promo_select
+                        + " FROM std_sales_order_lines"
+                        + " WHERE tenant_id = :t AND order_id = :o ORDER BY line_id ASC"
                     ),
                     {"t": t, "o": oid_opt},
                 ).all()
@@ -3132,6 +3253,7 @@ def _map_to_std(
                 and db_camt == new_p["camt"]
                 and bool(matched_row[9]) == bool(new_p["gift"])
                 and db_exp == new_p["exp"]
+                and (not has_promo_column or bool(matched_row[14]) == bool(new_p["promo"]))
             )
             if same_core:
                 _record_skip("sales_order_lines")
@@ -3164,6 +3286,7 @@ def _map_to_std(
                     )
             elif mutable_lines:
                 _assert_period_not_frozen(session, t, bdate[:7], dn)
+                promo_update = ", is_promo_line = :promo" if has_promo_column else ""
                 session.execute(
                     text(
                         "UPDATE std_sales_order_lines"
@@ -3171,8 +3294,9 @@ def _map_to_std(
                         "     trade_unit_price_cents = :tp, base_unit = :bu, base_qty = :bq,"
                         "     ordered_base_qty = COALESCE(:obq, ordered_base_qty),"
                         "     unit_cost_cents = :cost, cost_amount_cents = :camt,"
-                        "     is_free_gift = :gift,"
-                        "     batch_expiry_date = CAST(:exp AS date)"
+                        "     is_free_gift = :gift"
+                        + promo_update
+                        + ", batch_expiry_date = CAST(:exp AS date)"
                         " WHERE line_id = :lid AND tenant_id = :t"
                     ),
                     {**new_p, "lid": lid_hit},
@@ -3197,14 +3321,14 @@ def _map_to_std(
 
         pending_sol_batch.append(new_p)
         if len(pending_sol_batch) >= _BULK_CHUNK_SIZE:
-            session.execute(_SALES_LINE_INSERT_STMT, pending_sol_batch)
+            session.execute(sales_line_insert_stmt, pending_sol_batch)
             pending_sol_batch.clear()
         if dn in repaired_orders:
             repaired_orders[dn]["lines"].append(
                 {"line_no": r.get("line_no"), "sku": resolved_sku, "base_qty": str(r["base_qty"])}
             )
     if pending_sol_batch:
-        session.execute(_SALES_LINE_INSERT_STMT, pending_sol_batch)
+        session.execute(sales_line_insert_stmt, pending_sol_batch)
         pending_sol_batch.clear()
     for upd_oid in sorted(updated_existing_oids):
         session.execute(

@@ -19,7 +19,16 @@
     cloud_expert_pending: { text: "云端专家研判中…", cls: "zk-eng-cloud" },
     cloud_expert_verified: { text: "新经销专家智囊", cls: "zk-eng-cloud" },
     byok_verified: { text: "自有大模型", cls: "zk-eng-byok" },
+    byok_harness: { text: "自有大模型 · 工具查账", cls: "zk-eng-byok" },
   };
+
+  // WO-60 智能工具查账（Harness）流式问答：单次 SSE 最长等待与心跳容错
+  const HARNESS_STREAM_TIMEOUT_MS = 75000;
+  const HARNESS_HISTORY_MAX_ITEMS = 12;
+  const HARNESS_HISTORY_MAX_TURNS = 6;
+  const HARNESS_HISTORY_MAX_CHARS = 1500;
+  // 与服务端 advisor_harness.HARNESS_SUPPORTED_PROVIDERS 保持一致（Tool-Calling 协议已验证的供应商）
+  const HARNESS_SUPPORTED_PROVIDERS = ["deepseek", "openai_compatible", "ollama_local"];
 
   function el(tag, cls, text) {
     const node = document.createElement(tag);
@@ -946,6 +955,108 @@
       return s;
     }
 
+    function isMembershipMcpMode(status) {
+      const st = status || cloudStatus;
+      return Boolean(
+        st &&
+          typeof st === "object" &&
+          st.expert_membership &&
+          typeof st.expert_membership === "object",
+      );
+    }
+
+    function renderWelcomeDom() {
+      if (!msgListEl) return;
+      msgListEl.replaceChildren();
+      const role = getActiveLensRole();
+      const roleLbl = ROLE_LABELS[role] || role;
+      const canFin = roleCanFinance(role);
+      const harnessReady = Boolean(cloudStatus && cloudStatus.byok_harness_enabled);
+      const mem = cloudStatus && cloudStatus.expert_membership ? cloudStatus.expert_membership : null;
+      const mcpMounted = Boolean(mem && mem.mcp_mounted);
+
+      const row = el("div", "zk-msg zk-msg-bot zk-msg-welcome");
+      const avWrap = el("div", "zk-msg-av");
+      avWrap.appendChild(makeAvatarImg("zk-av-img", 30));
+      row.appendChild(avWrap);
+
+      const bubble = el("div", "zk-bubble zk-bubble-bot is-conv-bubble");
+      const meta = el("div", "zk-b-meta");
+      meta.appendChild(el("span", "zk-b-name", "啄客AI 参谋"));
+      meta.appendChild(
+        el(
+          "span",
+          isOfflineStandalone()
+            ? "zk-b-eng zk-eng-demo"
+            : harnessReady
+              ? "zk-b-eng zk-eng-byok"
+              : "zk-b-eng zk-eng-sql",
+          isOfflineStandalone()
+            ? "离线体验模式"
+            : harnessReady
+              ? "自有大模型 · 工具查账"
+              : "本机账本直查",
+        ),
+      );
+      if (mcpMounted) {
+        meta.appendChild(el("span", "zk-b-mcp-pill", "专家会员 MCP 已挂载"));
+      }
+      bubble.appendChild(meta);
+
+      const introText = harnessReady
+        ? `你好！我是你的快消经营参谋（当前：${roleLbl}视角）。已连接本机只读账本${mcpMounted ? "与新经销专家会员 MCP" : ""}，你可以像平时聊天一样直接问我任何生意问题，也可以点下面试试：`
+        : `你好，现在按【${roleLbl}】视角帮你看账。账本数字全部只读实查，缺数据直说“待核”。可以直接打字问我，或点下面常见问题：`;
+      bubble.appendChild(el("p", "zk-b-text zk-conv-p", introText));
+
+      const starterPrompts = [
+        {
+          label: "现在公司最大的问题是什么",
+          prompt: mcpMounted
+            ? "现在公司最大的问题是什么？结合新经销专家方法论帮我诊断一下"
+            : "现在最要紧的风险有哪些，哪几件要先处理？",
+          intent: "alerts",
+        },
+        canFin
+          ? {
+              label: mcpMounted ? "算单店保本线与倒挂亏钱品" : "看毛利盈亏与倒挂商品",
+              prompt: mcpMounted
+                ? "帮我查一下当前毛利和倒挂亏损商品，并用专家方法算算单店保本线怎么调整"
+                : "这段时间赚了多少毛利、毛利率怎么样？对比上月差在哪？",
+              intent: "margin_waterfall",
+            }
+          : {
+              label: "哪些品好卖、哪些老店停购",
+              prompt: "最近哪些商品最好卖，哪些重点老店停购了需要回访？",
+              intent: "top_products_customers",
+            },
+        {
+          label: "哪些客户和商品退货最严重",
+          prompt: "帮我查查最近退货金额和退货率最高的客户与商品，原因出在哪？",
+          intent: "overview",
+        },
+        {
+          label: "查积压库存与效期待核项",
+          prompt: "仓库里有哪些积压卖不动的货，库存效期覆盖情况怎么样？",
+          intent: "inventory_expiry",
+        },
+      ];
+
+      const chipRow = el("div", "zk-chip-row");
+      starterPrompts.forEach((ch) => {
+        const b = el("button", "zk-chip", ch.label);
+        b.type = "button";
+        b.addEventListener("click", () => {
+          const liveHarness = Boolean(cloudStatus && cloudStatus.byok_harness_enabled);
+          sendQuestion(ch.prompt, liveHarness ? "" : ch.intent, "", { isStarter: true });
+        });
+        chipRow.appendChild(b);
+      });
+      bubble.appendChild(chipRow);
+
+      row.appendChild(bubble);
+      msgListEl.appendChild(row);
+    }
+
     function renderWelcomeMessage() {
       sessionEpoch += 1;
       latestCardOrigin = null;
@@ -957,62 +1068,7 @@
       cancelAllJobPolls();
       sending = false;
       if (sendBtnEl) sendBtnEl.disabled = false;
-      if (!msgListEl) return;
-      msgListEl.replaceChildren();
-      const role = getActiveLensRole();
-      const roleLbl = ROLE_LABELS[role] || role;
-      const { cards, chips } = buildStarterCards(role);
-
-      const row = el("div", "zk-msg zk-msg-bot zk-msg-welcome");
-      const avWrap = el("div", "zk-msg-av");
-      avWrap.appendChild(makeAvatarImg("zk-av-img", 30));
-      row.appendChild(avWrap);
-
-      const bubble = el("div", "zk-bubble zk-bubble-bot");
-      const meta = el("div", "zk-b-meta");
-      meta.appendChild(el("span", "zk-b-name", "啄客AI 参谋"));
-      meta.appendChild(
-        el(
-          "span",
-          isOfflineStandalone() ? "zk-b-eng zk-eng-demo" : "zk-b-eng zk-eng-sql",
-          isOfflineStandalone() ? "离线体验模式" : "本机账本直查",
-        ),
-      );
-      bubble.appendChild(meta);
-
-      const welcomeScope = roleCanFinance(role)
-        ? "所有销售额、毛利、库存和预警数字"
-        : "你权限范围内的销售额、门店、库存和预警数字";
-      bubble.appendChild(
-        el(
-          "p",
-          "zk-b-text",
-          `你好，现在按【${roleLbl}】视角帮你看账。${welcomeScope}都直接查本机真实账本，缺数据会直说“待核”，绝不瞎猜。直接点下面问题，或在底部打字问我就行：`,
-        ),
-      );
-
-      const grid = el("div", "zk-starter-grid");
-      cards.forEach((c) => {
-        const btn = el("button", "zk-starter-card");
-        btn.type = "button";
-        btn.appendChild(el("strong", "zk-sc-title", c.title));
-        btn.appendChild(el("span", "zk-sc-desc", c.desc));
-        btn.addEventListener("click", () => sendQuestion(c.prompt, c.intent, "", { isStarter: true }));
-        grid.appendChild(btn);
-      });
-      bubble.appendChild(grid);
-
-      const chipRow = el("div", "zk-chip-row");
-      chips.forEach((ch) => {
-        const b = el("button", "zk-chip", ch.label);
-        b.type = "button";
-        b.addEventListener("click", () => sendQuestion(ch.prompt, ch.intent, "", { isStarter: true }));
-        chipRow.appendChild(b);
-      });
-      bubble.appendChild(chipRow);
-
-      row.appendChild(bubble);
-      msgListEl.appendChild(row);
+      renderWelcomeDom();
     }
 
     function appendUserBubble(text) {
@@ -1230,8 +1286,195 @@
       return box;
     }
 
+    function appendTraceDetails(hostNode, toolTrace) {
+      const traceArr = Array.isArray(toolTrace) ? toolTrace : [];
+      const traceItems = traceArr.filter((t) => t && typeof t === "object");
+      if (!traceItems.length) return 0;
+      const traceBox = document.createElement("details");
+      traceBox.className = "zk-trace-box";
+      const traceSummary = document.createElement("summary");
+      traceSummary.className = "zk-trace-summary";
+      const traceOk = traceItems.filter((t) => t.ok !== false).length;
+      traceSummary.appendChild(
+        el("span", "zk-trace-title", `本轮工具查账 ${traceItems.length} 步`),
+      );
+      traceSummary.appendChild(
+        el(
+          "span",
+          "zk-trace-meta",
+          `成功 ${traceOk} · 未执行 ${traceItems.length - traceOk} · 点击展开`,
+        ),
+      );
+      traceBox.appendChild(traceSummary);
+      const traceList = el("ul", "zk-trace-list");
+      traceItems.forEach((t) => {
+        const li = el("li", `zk-trace-item${t.ok === false ? " is-failed" : ""}`);
+        const itemHead = el("div", "zk-trace-item-head");
+        itemHead.appendChild(el("span", "zk-trace-step", t.label || t.tool || "查账步骤"));
+        const durMs = Number(t.duration_ms);
+        itemHead.appendChild(
+          el("span", "zk-trace-dur", Number.isFinite(durMs) ? `${Math.max(0, Math.round(durMs))}ms` : ""),
+        );
+        li.appendChild(itemHead);
+        if (t.summary) {
+          li.appendChild(el("div", "zk-trace-sum", t.summary));
+        }
+        const argPairs = Object.keys(t.args || {})
+          .filter((k) => {
+            const v = t.args[k];
+            return v !== null && v !== undefined && v !== "";
+          })
+          .map((k) => {
+            const v = t.args[k];
+            return `${k}=${Array.isArray(v) ? v.join("/") : String(v)}`;
+          });
+        if (argPairs.length) {
+          li.appendChild(el("div", "zk-trace-args", argPairs.join(" · ")));
+        }
+        traceList.appendChild(li);
+      });
+      traceBox.appendChild(traceList);
+      hostNode.appendChild(traceBox);
+      return traceItems.length;
+    }
+
     function renderBotBubbleContents(bubble, data, cardOrigin, row) {
       bubble.replaceChildren();
+
+      // WO-61：DeepSeek Agent Harness 纯净自然对话气泡（彻底剔除旧版 6 宫格报表老卡与固定跳转按钮）
+      if (data && data.engine_mode === "byok_harness") {
+        bubble.classList.add("is-conv-bubble");
+        const localHost = el("div", "zk-card-local zk-bubble-conv");
+        const meta = el("div", "zk-b-meta");
+        meta.appendChild(el("span", "zk-b-name", "啄客AI 参谋"));
+        const engBadgeNode = el("span", "zk-b-eng zk-eng-byok", "自有大模型 · 工具查账");
+        meta.appendChild(engBadgeNode);
+        const rawTrace = Array.isArray(data.tool_trace) ? data.tool_trace : [];
+        const usedExpertMcp = Boolean(
+          (data.intent_label && String(data.intent_label).indexOf("专家会员") >= 0) ||
+            rawTrace.some(
+              (t) => t && String(t.tool || "").indexOf("expert_mcp_") === 0 && t.ok !== false,
+            ),
+        );
+        if (usedExpertMcp) {
+          meta.appendChild(el("span", "zk-b-mcp-pill", "新经销专家会员 MCP"));
+        }
+        const tsConv = nowTimeLabel();
+        if (tsConv) meta.appendChild(el("span", "zk-b-time", tsConv));
+        localHost.appendChild(meta);
+
+        const convBody = el("div", "zk-conv-body");
+        const rawLines = String(data.reply || "")
+          .split(/\r?\n+/)
+          .map((ln) => String(ln || "").trim())
+          .filter(Boolean);
+        let activeUl = null;
+        if (rawLines.length) {
+          rawLines.forEach((rawLn) => {
+            const isBulletLn = /^(?:[*•]\s+|-(?!\s*[\d¥￥])\s+)/.test(rawLn);
+            const cleaned = cleanPlainLine(rawLn);
+            if (!cleaned) return;
+            if (isBulletLn) {
+              if (!activeUl) {
+                activeUl = el("ul", "zk-b-list zk-conv-list");
+                convBody.appendChild(activeUl);
+              }
+              activeUl.appendChild(el("li", "", keepNegTogether(cleaned)));
+            } else {
+              activeUl = null;
+              convBody.appendChild(el("p", "zk-b-text zk-conv-p", keepNegTogether(cleaned)));
+            }
+          });
+        } else {
+          convBody.appendChild(el("p", "zk-b-text zk-conv-p", "已完成回复。"));
+        }
+        const convBullets = Array.isArray(data.bullets) ? data.bullets : [];
+        if (convBullets.length) {
+          const ul = activeUl || el("ul", "zk-b-list zk-conv-list");
+          convBullets.forEach((bTxt) => {
+            const cleanB = cleanPlainLine(bTxt);
+            if (cleanB) ul.appendChild(el("li", "", keepNegTogether(cleanB)));
+          });
+          if (!activeUl && ul.children.length) convBody.appendChild(ul);
+        }
+        localHost.appendChild(convBody);
+
+        const docRefs = Array.isArray(data.doc_refs) ? data.doc_refs : [];
+        if (docRefs.length) {
+          const docBox = el("div", "zk-doc-box");
+          docBox.appendChild(el("span", "zk-doc-lbl", "相关原单："));
+          docRefs.forEach((dr) => {
+            const btn = el("button", "zk-doc-pill", dr.label || dr.doc_ref);
+            btn.type = "button";
+            btn.addEventListener("click", () => {
+              if (cardOrigin !== undefined && cardOrigin !== null) {
+                const chk = validateCardOrigin(cardOrigin, true);
+                if (!chk.ok) {
+                  appendErrorBubble(explainInvalidOrigin(chk.reason));
+                  return;
+                }
+              }
+              if (ctx && typeof ctx.openReceipt === "function") {
+                ctx.openReceipt(dr.doc_ref);
+              }
+            });
+            docBox.appendChild(btn);
+          });
+          localHost.appendChild(docBox);
+        }
+
+        const linkActions = (Array.isArray(data.actions) ? data.actions : []).filter(
+          (act) => act && act.kind === "link",
+        );
+        if (linkActions.length) {
+          const actRow = el("div", "zk-act-row");
+          linkActions.forEach((act) => {
+            const btn = el("button", "zk-act-btn", act.label || "打开");
+            btn.type = "button";
+            btn.addEventListener("click", () => triggerAction(act, cardOrigin));
+            actRow.appendChild(btn);
+          });
+          localHost.appendChild(actRow);
+        }
+
+        const conflictRules = (
+          Array.isArray(data.judgment_context) ? data.judgment_context : []
+        ).filter((it) => it && it.conflict_flag);
+        if (conflictRules.length) {
+          const kbBox = el("div", "zk-kb-box");
+          conflictRules.forEach((it) => {
+            const itemEl = el("div", "zk-kb-item is-conflict");
+            const itemTop = el("div", "zk-kb-item-top");
+            itemTop.appendChild(el("span", "zk-kb-badge is-conflict", "触碰公司红线"));
+            itemTop.appendChild(el("span", "zk-kb-item-title", it.title || ""));
+            itemEl.appendChild(itemTop);
+            if (it.summary) {
+              itemEl.appendChild(el("div", "zk-kb-item-sum", keepNegTogether(it.summary)));
+            }
+            kbBox.appendChild(itemEl);
+          });
+          localHost.appendChild(kbBox);
+        }
+
+        const traceCount = appendTraceDetails(localHost, rawTrace);
+        if (data.disclosure && (traceCount > 0 || conflictRules.length > 0)) {
+          localHost.appendChild(el("div", "zk-b-disc zk-conv-disc", data.disclosure));
+        }
+
+        const cloudSlot = el("div", "zk-card-cloud-slot hidden");
+        bubble.appendChild(localHost);
+        bubble.appendChild(cloudSlot);
+        if (row) {
+          row._zkBubble = bubble;
+          row._zkLocalHost = localHost;
+          row._zkCloudSlot = cloudSlot;
+          row._zkEngBadge = engBadgeNode;
+          row._zkCardOrigin = cardOrigin || null;
+        }
+        return;
+      }
+
+      bubble.classList.remove("is-conv-bubble");
       const localHost = el("div", "zk-card-local");
 
       // Meta row
@@ -1415,6 +1658,9 @@
       if (data.disclosure) {
         localHost.appendChild(el("div", "zk-b-disc", data.disclosure));
       }
+
+      // WO-60 Harness：本轮工具调用轨迹折叠展示（100% 纯 DOM，零 innerHTML）
+      appendTraceDetails(localHost, data.tool_trace);
 
       // Cloud confirmation bar / exhausted / activation CTA (100% pure DOM)
       if (data.cloud_cta && data.cloud_cta.kind) {
@@ -1646,6 +1892,73 @@
         return;
       }
 
+      // WO-61：纯净「自配大模型免费对话查账 + 新经销专家会员 MCP（订阅制）」顶栏，彻底移除积分与 5 档切换
+      if (isMembershipMcpMode(cloudStatus)) {
+        cloudBarEl.classList.remove("hidden");
+        selectedChannel = cloudStatus.byok_enabled && eligible ? "byok" : "local";
+        const mem = cloudStatus.expert_membership || {};
+        const bar = el("div", "zk-cloud-active-bar zk-mcp-status-bar");
+        const leftGroup = el("div", "zk-mcp-bar-group");
+
+        const modelReady = Boolean(cloudStatus.byok_enabled);
+        const modelText = modelReady
+          ? `${cloudStatus.byok_model || "自有大模型"} 对话已就绪`
+          : "未连接大模型 · 点击配置";
+        const modelBtn = el(
+          "button",
+          `zk-cloud-bal${modelReady ? "" : " is-low"}`,
+          modelText,
+        );
+        modelBtn.type = "button";
+        modelBtn.title = canManage
+          ? "点击配置自有大模型密钥与工具查账开关（查本机账本永久免费）"
+          : "当前企业大模型连接状态";
+        if (canManage) {
+          modelBtn.addEventListener("click", () => openCloudModal("byok"));
+        } else {
+          modelBtn.disabled = true;
+        }
+        leftGroup.appendChild(modelBtn);
+
+        if (cloudStatus.byok_harness_enabled) {
+          leftGroup.appendChild(buildHarnessTag());
+        }
+
+        let memLabel = "开通新经销专家会员 MCP";
+        let memCls = "zk-mcp-sub-btn";
+        if (mem.status === "active" && mem.mcp_mounted) {
+          memLabel = mem.expires_date
+            ? `专家会员 MCP 已挂载 · 至 ${mem.expires_date}`
+            : "专家会员 MCP 已挂载";
+          memCls = "zk-mcp-sub-btn is-active";
+        } else if (mem.status === "active" && !mem.enabled) {
+          memLabel = "专家会员 MCP 已暂停";
+          memCls = "zk-mcp-sub-btn is-paused";
+        } else if (mem.status === "expired") {
+          memLabel = "专家会员已到期 · 续订";
+          memCls = "zk-mcp-sub-btn is-expired";
+        }
+        const memBtn = el("button", memCls, memLabel);
+        memBtn.id = "zk-mcp-membership-btn";
+        memBtn.type = "button";
+        memBtn.title = "查看新经销专家订阅会员状态、有效期与已挂载的专家 MCP 工具集";
+        memBtn.addEventListener("click", () => openCloudModal("membership"));
+        leftGroup.appendChild(memBtn);
+        bar.appendChild(leftGroup);
+
+        if (canManage) {
+          const setBtn = el("button", "zk-cloud-btn", "设置");
+          setBtn.id = "zk-advisor-settings-btn";
+          setBtn.type = "button";
+          setBtn.addEventListener("click", () =>
+            openCloudModal(cloudStatus.byok_enabled ? "membership" : "byok"),
+          );
+          bar.appendChild(setBtn);
+        }
+        cloudBarEl.appendChild(bar);
+        return;
+      }
+
       if (!cloudStatus.activated) {
         if (cloudStatus.byok_enabled) {
           cloudBarEl.classList.remove("hidden");
@@ -1659,6 +1972,9 @@
             labelBtn.disabled = true;
           }
           bar.appendChild(labelBtn);
+          if (cloudStatus.byok_harness_enabled) {
+            bar.appendChild(buildHarnessTag());
+          }
           const modes = [];
           if (eligible) modes.push({ id: "byok", label: "自有模型" });
           modes.push({ id: "local", label: "本机直查" });
@@ -1772,7 +2088,17 @@
         modeGroup.appendChild(b);
       });
       bar.appendChild(modeGroup);
+      if (cloudStatus.byok_harness_enabled) {
+        bar.appendChild(buildHarnessTag());
+      }
       cloudBarEl.appendChild(bar);
+    }
+
+    function buildHarnessTag() {
+      const tag = el("span", "zk-cloud-harness-tag", "工具查账已启用");
+      tag.title =
+        "已开启智能工具查账：自有模型可多步调用本机只读工具，明文查账结果仅直发您自配的模型接口";
+      return tag;
     }
 
     async function refreshCloudStatus() {
@@ -1821,6 +2147,14 @@
         }
         cloudStatus = nextStatus;
         renderCloudBar();
+        if (
+          msgListEl &&
+          msgListEl.children.length === 1 &&
+          msgListEl.firstChild &&
+          msgListEl.firstChild.classList.contains("zk-msg-welcome")
+        ) {
+          renderWelcomeDom();
+        }
         return true;
       } catch (_e) {
         if (isStaleStatusCall()) {
@@ -1871,14 +2205,29 @@
         );
       }
       const initStatus = cloudStatus || {};
-      let activeTab = initialTab === "byok" ? "byok" : "cloud";
+      const useMembershipMcpModal = isMembershipMcpMode(initStatus);
+      let activeTab = useMembershipMcpModal
+        ? initialTab === "membership" || initialTab === "cloud"
+          ? "membership"
+          : "byok"
+        : initialTab === "byok"
+          ? "byok"
+          : "cloud";
 
       const overlay = el("div", "zk-cmodal-overlay");
       overlay.id = "zk-cloud-modal";
       const box = el("div", "zk-cmodal-box");
 
       const mHead = el("div", "zk-cmodal-head");
-      mHead.appendChild(el("h4", "zk-cmodal-title", "啄客AI 专家智囊团与大模型设置"));
+      mHead.appendChild(
+        el(
+          "h4",
+          "zk-cmodal-title",
+          useMembershipMcpModal
+            ? "啄客AI 大模型连接与专家会员 MCP 设置"
+            : "啄客AI 专家智囊团与大模型设置",
+        ),
+      );
       const mClose = el("button", "zk-head-x", "×");
       mClose.type = "button";
       mClose.addEventListener("click", closeCloudModal);
@@ -1886,12 +2235,29 @@
       box.appendChild(mHead);
 
       const tabs = el("div", "zk-cmodal-tabs");
-      const tabCloud = el("button", "zk-cmodal-tab", initStatus.activated ? "积分充值与授权" : "领码激活（送2000分）");
+      const tabCloud = el(
+        "button",
+        "zk-cmodal-tab",
+        useMembershipMcpModal
+          ? "专家会员 MCP（订阅制）"
+          : initStatus.activated
+            ? "积分充值与授权"
+            : "领码激活（送2000分）",
+      );
       tabCloud.type = "button";
-      const tabByok = el("button", "zk-cmodal-tab", "接入自有大模型");
+      const tabByok = el(
+        "button",
+        "zk-cmodal-tab",
+        useMembershipMcpModal ? "大模型连接（免费查账）" : "接入自有大模型",
+      );
       tabByok.type = "button";
-      tabs.appendChild(tabCloud);
-      tabs.appendChild(tabByok);
+      if (useMembershipMcpModal) {
+        tabs.appendChild(tabByok);
+        tabs.appendChild(tabCloud);
+      } else {
+        tabs.appendChild(tabCloud);
+        tabs.appendChild(tabByok);
+      }
       box.appendChild(tabs);
 
       const bodyHost = el("div", "zk-cmodal-body");
@@ -1908,15 +2274,232 @@
       function renderBody() {
         const status = cloudStatus || {};
         const promo = status.promo || {};
+        const mcpMode = isMembershipMcpMode(status);
         const canManage =
           status.can_manage !== undefined
             ? Boolean(status.can_manage)
             : status.eligible_for_cloud === undefined;
-        tabCloud.textContent = status.activated ? "积分充值与授权" : "领码激活（送2000分）";
-        tabCloud.classList.toggle("is-active", activeTab === "cloud");
-        tabByok.classList.toggle("is-active", activeTab === "byok");
+        if (mcpMode) {
+          tabByok.textContent = "大模型连接（免费查账）";
+          tabCloud.textContent = "专家会员 MCP（订阅制）";
+          tabByok.classList.toggle("is-active", activeTab === "byok");
+          tabCloud.classList.toggle("is-active", activeTab === "membership");
+        } else {
+          tabCloud.textContent = status.activated ? "积分充值与授权" : "领码激活（送2000分）";
+          tabCloud.classList.toggle("is-active", activeTab === "cloud");
+          tabByok.classList.toggle("is-active", activeTab === "byok");
+        }
         feedbackEl.classList.add("hidden");
         bodyHost.replaceChildren();
+
+        if (mcpMode && activeTab === "membership") {
+          const mem = status.expert_membership || {};
+          const memCard = el(
+            "div",
+            `zk-mcp-card${mem.status === "active" ? " is-active" : mem.status === "expired" ? " is-expired" : ""}`,
+          );
+          let badgeTxt = "未开通订阅";
+          if (mem.status === "active" && mem.mcp_mounted) badgeTxt = "订阅生效中 · MCP 已挂载";
+          else if (mem.status === "active") badgeTxt = "订阅有效 · 已暂停挂载";
+          else if (mem.status === "expired") badgeTxt = "订阅已到期";
+          const headLine = el("div", "zk-mcp-card-head");
+          headLine.appendChild(
+            el("strong", "zk-mcp-card-plan", mem.plan_label || "新经销快消专家智囊订阅会员"),
+          );
+          headLine.appendChild(el("span", "zk-mcp-card-badge", badgeTxt));
+          memCard.appendChild(headLine);
+
+          if (mem.status === "active" || mem.status === "expired") {
+            const daysInfo =
+              mem.status === "active" && typeof mem.days_remaining === "number"
+                ? `（剩余 ${mem.days_remaining} 天 · 有效期内不限次调用）`
+                : "";
+            memCard.appendChild(
+              el(
+                "div",
+                "zk-mcp-card-exp",
+                `订阅有效期至：${mem.expires_date || "--"}${daysInfo}`,
+              ),
+            );
+          } else {
+            memCard.appendChild(
+              el(
+                "div",
+                "zk-mcp-card-exp",
+                "本机 18 个账本查账工具永久免费；开通专家会员后，对话自动挂载新经销远端专家 MCP 工具集，按期订阅、不限次调用、无单次扣分。",
+              ),
+            );
+          }
+          memCard.appendChild(
+            el(
+              "div",
+              "zk-mcp-card-priv",
+              "隐私边界：专家 MCP 仅接收脱敏后的销退率、毛利率等比例特征与业态枚举，绝不外发客户名、手机号或原始单据。",
+            ),
+          );
+          bodyHost.appendChild(memCard);
+
+          const tools = Array.isArray(mem.tools) ? mem.tools : [];
+          if (tools.length) {
+            const tList = el("div", "zk-mcp-tool-list");
+            tools.forEach((toolItem) => {
+              const rowEl = el("div", "zk-mcp-tool-item");
+              const rowTop = el("div", "zk-mcp-tool-top");
+              rowTop.appendChild(el("span", "zk-mcp-tool-name", toolItem.label || toolItem.name));
+              rowTop.appendChild(
+                el(
+                  "span",
+                  `zk-mcp-tool-st${mem.mcp_mounted ? " is-on" : ""}`,
+                  mem.mcp_mounted ? "已挂载" : "待挂载",
+                ),
+              );
+              rowEl.appendChild(rowTop);
+              if (toolItem.description) {
+                rowEl.appendChild(el("div", "zk-mcp-tool-desc", toolItem.description));
+              }
+              tList.appendChild(rowEl);
+            });
+            bodyHost.appendChild(tList);
+          }
+
+          if (!canManage) {
+            bodyHost.appendChild(
+              el("p", "zk-cmodal-p", "仅公司老板或系统管理员可激活、续期或开关新经销专家会员 MCP。"),
+            );
+            return;
+          }
+
+          if (mem.status === "active") {
+            const mountLbl = el("label", "zk-cmodal-check");
+            const mountCb = document.createElement("input");
+            mountCb.type = "checkbox";
+            mountCb.checked = Boolean(mem.enabled);
+            mountLbl.appendChild(mountCb);
+            mountLbl.appendChild(
+              el("span", "", "在 AI 参谋对话中自动挂载新经销专家会员 MCP 工具集"),
+            );
+            mountCb.addEventListener("change", async () => {
+              if (!api || !isModalIdentityValid()) {
+                mountCb.checked = !mountCb.checked;
+                closeCloudModal();
+                return;
+              }
+              const nextEnabled = Boolean(mountCb.checked);
+              mountCb.disabled = true;
+              try {
+                await api.post("/api/workbench/advisor/membership/toggle", {
+                  enabled: nextEnabled,
+                });
+                await refreshCloudStatus();
+                if (!isModalIdentityValid()) return;
+                renderBody();
+                showFeedback(
+                  nextEnabled ? "已挂载新经销专家会员 MCP 工具集" : "已暂停挂载专家会员 MCP 工具集",
+                  false,
+                );
+              } catch (e) {
+                mountCb.checked = !nextEnabled;
+                showFeedback(e && e.message ? e.message : "切换失败", true);
+              } finally {
+                mountCb.disabled = false;
+              }
+            });
+            bodyHost.appendChild(mountLbl);
+          }
+
+          if (mem.status !== "active" && promo.wechat_qr_data_uri) {
+            const qrWrap = el("div", "zk-cmodal-qr");
+            const qrImg = document.createElement("img");
+            qrImg.src = promo.wechat_qr_data_uri;
+            qrImg.alt = "新经销官方顾问微信二维码";
+            qrImg.width = 136;
+            qrImg.height = 136;
+            qrWrap.appendChild(qrImg);
+            qrWrap.appendChild(
+              el(
+                "div",
+                "zk-cmodal-qr-lbl",
+                `${promo.wechat_display_name || "新经销官方顾问"} · 微信联系获取专家会员订阅码`,
+              ),
+            );
+            bodyHost.appendChild(qrWrap);
+          }
+
+          const subBox = el("div", "zk-cmodal-subbox");
+          subBox.appendChild(
+            el(
+              "div",
+              "zk-mcp-sub-title",
+              mem.status === "active" ? "续期或更新会员订阅码" : "输入会员订阅码开通专家 MCP",
+            ),
+          );
+          const subCodeInp = document.createElement("input");
+          subCodeInp.id = "zk-mcp-sub-code-input";
+          subCodeInp.className = "zk-fb-input";
+          subCodeInp.type = "text";
+          subCodeInp.placeholder = "请输入新经销专家会员订阅码";
+          subBox.appendChild(subCodeInp);
+
+          const subUrlInp = document.createElement("input");
+          subUrlInp.className = "zk-fb-input";
+          subUrlInp.type = "url";
+          subUrlInp.value = mem.mcp_base_url || status.cloud_base_url || "";
+          subUrlInp.placeholder = "远端专家 MCP 服务地址（https://...，官方签名订阅码可留空）";
+          if (!subUrlInp.value) {
+            subBox.appendChild(subUrlInp);
+          }
+
+          const subConsentLbl = el("label", "zk-cmodal-check");
+          const subConsentCb = document.createElement("input");
+          subConsentCb.id = "zk-mcp-sub-consent-cb";
+          subConsentCb.type = "checkbox";
+          subConsentCb.checked = Boolean(mem.consent_accepted);
+          subConsentLbl.appendChild(subConsentCb);
+          subConsentLbl.appendChild(
+            el(
+              "span",
+              "",
+              "我已知晓并同意：调用专家会员 MCP 时仅发送脱敏后的经营比率与业态枚举，不上传任何客户实名与原始单据。",
+            ),
+          );
+          subBox.appendChild(subConsentLbl);
+
+          const subActBtn = el(
+            "button",
+            "zk-cloud-cta-btn is-primary",
+            mem.status === "active" ? "确认续期订阅" : "激活专家会员并挂载 MCP",
+          );
+          subActBtn.id = "zk-mcp-sub-activate-btn";
+          subActBtn.type = "button";
+          subActBtn.addEventListener("click", async () => {
+            if (!api || !isModalIdentityValid()) {
+              closeCloudModal();
+              return;
+            }
+            subActBtn.disabled = true;
+            try {
+              const res = await api.post("/api/workbench/advisor/membership/activate", {
+                subscription_code: subCodeInp.value.trim(),
+                mcp_base_url: subUrlInp.value.trim(),
+                consent_accepted: Boolean(subConsentCb.checked),
+              });
+              await refreshCloudStatus();
+              if (!isModalIdentityValid()) return;
+              renderBody();
+              showFeedback(
+                `专家会员已生效（有效期至 ${res.expires_date || "--"}），专家 MCP 工具集已自动挂载！`,
+                false,
+              );
+            } catch (e) {
+              showFeedback(e && e.message ? e.message : "订阅码验证失败", true);
+            } finally {
+              subActBtn.disabled = false;
+            }
+          });
+          subBox.appendChild(subActBtn);
+          bodyHost.appendChild(subBox);
+          return;
+        }
 
         if (activeTab === "cloud") {
           if (!status.activated) {
@@ -2135,7 +2718,9 @@
             el(
               "p",
               "zk-cmodal-p",
-              "接入您自己的大模型不消耗专家额度，仅用于分析您自己的账本趋势，不包含新经销行业知识库、专家智囊库与闭源诊断技能。",
+              mcpMode
+                ? "连接您自己的大模型密钥（推荐 DeepSeek deepseek-chat 或本机 Ollama），即可免费不限次多轮对话并调用本机 18 个只读查账工具；开通专家会员后还会自动挂载新经销专家 MCP 工具集。"
+                : "接入您自己的大模型不消耗专家额度，仅用于分析您自己的账本趋势，不包含新经销行业知识库、专家智囊库与闭源诊断技能。",
             ),
           );
           if (!canManage) {
@@ -2154,6 +2739,13 @@
             if (k === (status.byok_provider || "deepseek")) opt.selected = true;
             provSel.appendChild(opt);
           });
+          const initialProvKey = Object.keys(providers);
+          const initialProv =
+            status.byok_provider &&
+            Object.prototype.hasOwnProperty.call(providers, status.byok_provider)
+              ? status.byok_provider
+              : initialProvKey[0] || "";
+          if (initialProv) provSel.value = initialProv;
           bodyHost.appendChild(provSel);
 
           const bUrl = document.createElement("input");
@@ -2184,6 +2776,57 @@
           ollLbl.appendChild(el("span", "", "显式授权连接本机 Ollama（127.0.0.1:11434）"));
           bodyHost.appendChild(ollLbl);
 
+          // WO-60 智能工具查账（Harness）：默认关闭，开启必须同时勾选明文查账结果外发知情同意
+          const harnessBox = el("div", "zk-cmodal-subbox zk-harness-box");
+          const harnessLbl = el("label", "zk-cmodal-check zk-harness-check");
+          const harnessCb = document.createElement("input");
+          harnessCb.type = "checkbox";
+          harnessCb.checked = Boolean(status.byok_harness_enabled);
+          harnessLbl.appendChild(harnessCb);
+          harnessLbl.appendChild(
+            el("span", "", "启用智能工具查账（DeepSeek Harness，支持自由口语与多步查账）"),
+          );
+          harnessBox.appendChild(harnessLbl);
+
+          const harnessConsentLbl = el("label", "zk-cmodal-check zk-harness-consent");
+          const harnessConsentCb = document.createElement("input");
+          harnessConsentCb.type = "checkbox";
+          harnessConsentCb.checked = Boolean(status.byok_harness_consent_at);
+          harnessConsentLbl.appendChild(harnessConsentCb);
+          harnessConsentLbl.appendChild(
+            el(
+              "span",
+              "",
+              "我已知悉并同意：启用后，本机查账工具返回的结构化明细（含商品、客户名称与金额）及本视角对话上下文将直发到我自配的模型接口，用于生成回答，不再剥离名称和金额；平台不留存这些数据。未勾选则无法启用。",
+            ),
+          );
+          harnessBox.appendChild(harnessConsentLbl);
+
+          const harnessHint = el(
+            "div",
+            "zk-cmodal-hint zk-harness-hint hidden",
+            "当前供应商暂不支持工具调用，请选择 DeepSeek、OpenAI 兼容接口或本机 Ollama 后再启用智能工具查账。",
+          );
+          harnessBox.appendChild(harnessHint);
+          bodyHost.appendChild(harnessBox);
+
+          const syncHarnessAvailability = () => {
+            const supported = HARNESS_SUPPORTED_PROVIDERS.indexOf(provSel.value) !== -1;
+            harnessCb.disabled = !supported;
+            if (supported) {
+              harnessHint.classList.add("hidden");
+            } else {
+              harnessHint.classList.remove("hidden");
+            }
+          };
+          syncHarnessAvailability();
+          // 知情同意必须由本人显式勾选：勾选启用但未勾同意时只提示，绝不代为勾选
+          harnessCb.addEventListener("change", () => {
+            if (harnessCb.checked && !harnessConsentCb.checked) {
+              showFeedback("启用智能工具查账前必须先勾选明文查账结果外发知情同意", true);
+            }
+          });
+
           provSel.addEventListener("change", () => {
             const p = providers[provSel.value];
             if (p) {
@@ -2191,6 +2834,7 @@
               bModel.value = p.default_model || "";
               ollCb.checked = provSel.value === "ollama_local";
             }
+            syncHarnessAvailability();
           });
 
           const btnRow = el("div", "zk-cloud-cta-btns");
@@ -2230,6 +2874,14 @@
               closeCloudModal();
               return;
             }
+            if (
+              harnessCb.checked &&
+              !harnessCb.disabled &&
+              !harnessConsentCb.checked
+            ) {
+              showFeedback("启用智能工具查账前必须先勾选明文查账结果外发知情同意", true);
+              return;
+            }
             setByokBusy(true);
             try {
               await api.post("/api/workbench/advisor/cloud/byok", {
@@ -2239,11 +2891,21 @@
                 model: bModel.value.trim(),
                 api_key: bKey.value.trim() ? bKey.value.trim() : null,
                 allow_local_ollama: Boolean(ollCb.checked),
+                harness_enabled: Boolean(harnessCb.checked && !harnessCb.disabled),
+                harness_plaintext_consent: Boolean(harnessConsentCb.checked),
               });
               selectedChannel = "byok";
               await refreshCloudStatus();
               renderBody();
-              showFeedback("自有大模型已保存并启用（不消耗专家额度）", false);
+              const harnessTurnedOn = Boolean(
+                harnessCb.checked && !harnessCb.disabled && harnessConsentCb.checked,
+              );
+              showFeedback(
+                harnessTurnedOn
+                  ? "自有大模型已保存并启用（不消耗专家额度），智能工具查账已开启"
+                  : "自有大模型已保存并启用（不消耗专家额度）",
+                false,
+              );
             } catch (e) {
               showFeedback(e && e.message ? e.message : "保存失败", true);
             } finally {
@@ -2289,7 +2951,7 @@
       }
 
       tabCloud.addEventListener("click", () => {
-        activeTab = "cloud";
+        activeTab = isMembershipMcpMode(cloudStatus) ? "membership" : "cloud";
         renderBody();
       });
       tabByok.addEventListener("click", () => {
@@ -3009,6 +3671,353 @@
       return addedRow;
     }
 
+    // ── WO-60 智能工具查账（Harness）：多轮上下文、进度气泡与 SSE 流式消费（100% 纯 DOM） ──
+
+    function buildHarnessChatHistory() {
+      // 仅取当前激活角色视角（lensKey 隔离）最近 6 轮的纯文本；切角色/清屏时随对话记录一并清空
+      const bucket = lensTranscripts.get(getCurrentLensKey());
+      const entries = bucket && Array.isArray(bucket.entries) ? bucket.entries : [];
+      const maxItems = HARNESS_HISTORY_MAX_TURNS * 2;
+      const picked = [];
+      for (let i = Math.max(0, entries.length - maxItems); i < entries.length; i += 1) {
+        const ent = entries[i];
+        if (!ent) continue;
+        if (ent.kind === "user") {
+          const txt = String(ent.text || "").trim().slice(0, 600);
+          if (txt) picked.push({ role: "user", content: txt });
+        } else if (ent.kind === "bot" && ent.data && typeof ent.data === "object") {
+          if (ent.data.engine_mode === "permission_denied") continue;
+          const parts = [];
+          if (ent.data.reply) parts.push(String(ent.data.reply));
+          if (Array.isArray(ent.data.bullets)) {
+            ent.data.bullets.slice(0, 3).forEach((b) => parts.push(String(b)));
+          }
+          const txt = parts.join("；").slice(0, HARNESS_HISTORY_MAX_CHARS);
+          if (txt) picked.push({ role: "assistant", content: txt });
+        }
+      }
+      return picked.slice(-HARNESS_HISTORY_MAX_ITEMS);
+    }
+
+    function shouldUseHarnessStream(effChannel, forbidRemote, forbidPaid) {
+      return Boolean(
+        cloudStatus &&
+          cloudStatus.byok_harness_enabled &&
+          (effChannel === "auto" || effChannel === "byok") &&
+          !forbidRemote &&
+          !forbidPaid,
+      );
+    }
+
+    function appendHarnessProgressRow(initialMessage) {
+      if (!msgListEl) return null;
+      const row = el("div", "zk-msg zk-msg-bot zk-msg-harness");
+      const avWrap = el("div", "zk-msg-av");
+      avWrap.appendChild(makeAvatarImg("zk-av-img", 30));
+      row.appendChild(avWrap);
+      const bubble = el("div", "zk-bubble zk-bubble-bot zk-harness-bubble");
+      const statusNode = el("div", "zk-harness-status", initialMessage || "正在准备智能工具查账…");
+      bubble.appendChild(statusNode);
+      const stepList = el("ul", "zk-harness-steps");
+      bubble.appendChild(stepList);
+      row.appendChild(bubble);
+      msgListEl.appendChild(row);
+      scrollToBottom();
+      const pendingByTool = new Map();
+      let lastStarted = null;
+      const markStep = (li, state, durationMs) => {
+        const ico = li.firstChild;
+        if (ico) {
+          ico.className = `zk-harness-step-ico is-${state}`;
+          ico.textContent = state === "done" ? "完成" : state === "failed" ? "未执行" : "进行中";
+        }
+        li.className = `zk-harness-step is-${state}`;
+        if (typeof durationMs === "number" && Number.isFinite(durationMs)) {
+          li.appendChild(
+            el("span", "zk-harness-step-dur", ` · ${Math.max(0, Math.round(durationMs))}ms`),
+          );
+        }
+        scrollToBottom();
+      };
+      return {
+        row,
+        setStatus(message) {
+          statusNode.textContent = String(message || "");
+          scrollToBottom();
+        },
+        startStep(ev) {
+          const raw = String((ev && (ev.message || ev.label)) || "查账");
+          const li = el("li", "zk-harness-step is-running");
+          li.appendChild(el("span", "zk-harness-step-ico is-running", "进行中"));
+          li.appendChild(el("span", "zk-harness-step-txt", raw.endsWith("…") ? raw : `正在${raw}…`));
+          stepList.appendChild(li);
+          const toolName = String((ev && ev.tool) || "");
+          if (!pendingByTool.has(toolName)) pendingByTool.set(toolName, []);
+          pendingByTool.get(toolName).push(li);
+          lastStarted = li;
+          scrollToBottom();
+        },
+        doneStep(ev) {
+          const toolName = String((ev && ev.tool) || "");
+          const waiting = pendingByTool.get(toolName);
+          const li = waiting && waiting.length ? waiting.shift() : lastStarted;
+          lastStarted = null;
+          if (!li) return;
+          const ok = Boolean(ev && ev.ok);
+          markStep(li, ok ? "done" : "failed", ev && ev.duration_ms);
+          if (ev && ev.summary && !ok) {
+            li.appendChild(el("span", "zk-harness-step-note", `（${ev.summary}）`));
+          }
+        },
+        remove() {
+          if (row.parentNode && typeof row.parentNode.removeChild === "function") {
+            row.parentNode.removeChild(row);
+          } else if (typeof row.remove === "function") {
+            row.remove();
+          }
+        },
+      };
+    }
+
+    // 流式结果状态：final 正常拿到 final；fallback 仅限「尚未收到任何 SSE 事件」就不支持流式（可安全改走同步）；
+    // cancelled（登出/切角色/被新请求覆盖）、timeout、http_error（含 429）一律不得重放同步 /chat，
+    // 已收到部分事件后的中断与流内 error 事件直接抛错由调用方如实提示
+    const HARNESS_STREAM_FINAL = "final";
+    const HARNESS_STREAM_FALLBACK = "fallback";
+    const HARNESS_STREAM_CANCELLED = "cancelled";
+    const HARNESS_STREAM_TIMEOUT = "timeout";
+    const HARNESS_STREAM_HTTP_ERROR = "http_error";
+    // 仅这些状态码代表「服务端没有流式接口」；429/5xx/401/403 说明请求已到达服务端，严禁自动重放
+    const HARNESS_STREAM_FALLBACK_STATUSES = [404, 405, 501];
+    const HARNESS_STREAM_STALE_WATCH_MS = 400;
+    const HARNESS_STREAM_TIMEOUT_MESSAGE = "智能工具查账超时，请稍后重试或缩小问题范围";
+
+    function readStreamHttpMessage(resp) {
+      const status = resp && resp.status ? Number(resp.status) : 0;
+      const fallback = `HTTP ${status || ""}`.trim();
+      if (resp && typeof resp.json === "function") {
+        try {
+          return resp
+            .json()
+            .then((j) => {
+              const detail = j && j.detail;
+              if (typeof detail === "string" && detail) return detail;
+              if (detail && typeof detail === "object" && detail.message) return String(detail.message);
+              return fallback;
+            })
+            .catch(() => fallback);
+        } catch (_e) {
+          return Promise.resolve(fallback);
+        }
+      }
+      return Promise.resolve(fallback);
+    }
+
+    function harnessHttpErrorMessage(status, rawMessage) {
+      const msg = String(rawMessage || "").trim();
+      if (status === 429) return msg && msg !== "HTTP 429" ? msg : "提问过于频繁，请稍后再试";
+      if (status === 401 || status === 403) {
+        return msg && msg.indexOf("HTTP") !== 0 ? msg : "会话或权限校验未通过，请刷新页面后重试";
+      }
+      if (msg && msg.indexOf("HTTP") !== 0) return msg;
+      return "智能工具查账服务暂不可用，请稍后重试";
+    }
+
+    async function consumeHarnessChatStream(url, payload, progress, isStale) {
+      // 逐行解析 SSE（event: / data:），返回明确状态对象；调用方只在 fallback 且会话仍有效时才改走同步 /chat
+      if (typeof global.fetch !== "function") {
+        return { status: HARNESS_STREAM_FALLBACK, reason: "fetch_unavailable" };
+      }
+      const api = getApi();
+      const headers = { "Content-Type": "application/json", "X-SMB-CSRF": "1" };
+      const build = api && typeof api.cockpitBuild === "string" ? api.cockpitBuild : "";
+      if (build && !global.__SMB_OFFLINE_STANDALONE__) headers["X-Cockpit-Build"] = build;
+      const streamUrl = api && typeof api.withDemo === "function" ? api.withDemo(url) : url;
+      const hasAbort = typeof AbortController === "function";
+      const ctrl = hasAbort ? new AbortController() : null;
+      let timedOut = false;
+      let staleAbort = false;
+      let reader = null;
+      const timer = ctrl
+        ? setTimeout(() => {
+            timedOut = true;
+            try {
+              ctrl.abort();
+            } catch (_e) {
+              /* ignore */
+            }
+          }, HARNESS_STREAM_TIMEOUT_MS)
+        : null;
+      // 登出 / 切角色 / 被新请求覆盖时立即中止读取并取消流，不等下一个数据块
+      const staleWatch =
+        ctrl && typeof setInterval === "function"
+          ? setInterval(() => {
+              if (staleAbort || !ctrl) return;
+              let stale = false;
+              try {
+                stale = typeof isStale === "function" && isStale();
+              } catch (_e) {
+                stale = false;
+              }
+              if (stale) {
+                staleAbort = true;
+                try {
+                  ctrl.abort();
+                } catch (_e) {
+                  /* ignore */
+                }
+              }
+            }, HARNESS_STREAM_STALE_WATCH_MS)
+          : null;
+      const fetchOpts = { method: "POST", headers, credentials: "same-origin", body: JSON.stringify(payload) };
+      if (ctrl) fetchOpts.signal = ctrl.signal;
+      let sawEvent = false;
+      let finalData = null;
+      let streamError = "";
+      const cancelReader = () => {
+        if (!reader || typeof reader.cancel !== "function") return;
+        try {
+          const p = reader.cancel();
+          if (p && typeof p.catch === "function") p.catch(() => {});
+        } catch (_e) {
+          /* ignore */
+        }
+      };
+      const settle = (outcome) => {
+        if (ctrl) {
+          try {
+            ctrl.abort();
+          } catch (_e) {
+            /* ignore */
+          }
+        }
+        cancelReader();
+        return outcome;
+      };
+      const isCancelledNow = () => {
+        if (staleAbort) return true;
+        try {
+          return Boolean(typeof isStale === "function" && isStale());
+        } catch (_e) {
+          return false;
+        }
+      };
+      const handleFrame = (frame) => {
+        let eventName = "";
+        const dataLines = [];
+        String(frame || "").split(/\r?\n/).forEach((line) => {
+          if (!line || line.charAt(0) === ":") return;
+          if (line.indexOf("event:") === 0) eventName = line.slice(6).trim();
+          else if (line.indexOf("data:") === 0) dataLines.push(line.slice(5).replace(/^ /, ""));
+        });
+        if (!dataLines.length) return;
+        let evt = null;
+        try {
+          evt = JSON.parse(dataLines.join("\n"));
+        } catch (_e) {
+          return;
+        }
+        if (!evt || typeof evt !== "object") return;
+        const type = String(evt.type || eventName || "");
+        sawEvent = true;
+        if (type === "status") {
+          progress.setStatus(evt.message || "正在查账…");
+        } else if (type === "tool_start") {
+          progress.startStep(evt);
+        } else if (type === "tool_done") {
+          progress.doneStep(evt);
+        } else if (type === "final") {
+          finalData = evt.response && typeof evt.response === "object" ? evt.response : null;
+        } else if (type === "error") {
+          streamError = String(evt.message || "查询失败");
+        }
+      };
+      try {
+        const resp = await fetch(streamUrl, fetchOpts);
+        if (!resp) {
+          return settle({ status: HARNESS_STREAM_FALLBACK, reason: "no_response" });
+        }
+        if (!resp.ok || !resp.body || typeof resp.body.getReader !== "function") {
+          if (!resp.ok && HARNESS_STREAM_FALLBACK_STATUSES.indexOf(resp.status) >= 0) {
+            return settle({ status: HARNESS_STREAM_FALLBACK, reason: "stream_unsupported" });
+          }
+          if (!resp.ok) {
+            const rawMsg = await readStreamHttpMessage(resp);
+            return settle({
+              status: HARNESS_STREAM_HTTP_ERROR,
+              httpStatus: resp.status,
+              message: harnessHttpErrorMessage(resp.status, rawMsg),
+            });
+          }
+          return settle({ status: HARNESS_STREAM_FALLBACK, reason: "stream_unreadable" });
+        }
+        // 与 api.js 同源：流式响应同样要响应页面版本过期头，交由统一防循环刷新逻辑处理
+        if (
+          resp.headers &&
+          typeof resp.headers.get === "function" &&
+          resp.headers.get("X-Cockpit-Assets-Stale") === "1" &&
+          !global.__SMB_OFFLINE_STANDALONE__ &&
+          api &&
+          typeof api.handleStaleAssets === "function"
+        ) {
+          api.handleStaleAssets(resp.headers.get("X-Cockpit-Build-Expected") || "", false);
+        }
+        reader = resp.body.getReader();
+        const decoder = typeof TextDecoder === "function" ? new TextDecoder("utf-8") : null;
+        let buffer = "";
+        for (;;) {
+          const chunk = await reader.read();
+          if (!chunk || chunk.done) break;
+          buffer += decoder ? decoder.decode(chunk.value, { stream: true }) : String(chunk.value);
+          for (;;) {
+            const sep = buffer.indexOf("\n\n");
+            if (sep === -1) break;
+            handleFrame(buffer.slice(0, sep));
+            buffer = buffer.slice(sep + 2);
+          }
+          if (finalData || streamError) break;
+          if (isCancelledNow()) break;
+        }
+        if (isCancelledNow()) {
+          return settle({ status: HARNESS_STREAM_CANCELLED });
+        }
+        if (timedOut) {
+          return settle({ status: HARNESS_STREAM_TIMEOUT, message: HARNESS_STREAM_TIMEOUT_MESSAGE });
+        }
+        if (!finalData && !streamError && buffer.trim()) handleFrame(buffer);
+        if (streamError) {
+          const streamErr = new Error(streamError);
+          streamErr.fromStream = true;
+          throw streamErr;
+        }
+        if (finalData) {
+          return settle({ status: HARNESS_STREAM_FINAL, data: finalData });
+        }
+        // 流正常结束却没有任何 final：服务端已受理过请求，不得重放，交调用方按错误提示
+        const incomplete = new Error("连接中断，未取得完整结果，请稍后重试");
+        incomplete.fromStream = true;
+        throw incomplete;
+      } catch (err) {
+        if (isCancelledNow()) {
+          return settle({ status: HARNESS_STREAM_CANCELLED });
+        }
+        if (timedOut || (err && err.name === "AbortError")) {
+          return settle({ status: HARNESS_STREAM_TIMEOUT, message: HARNESS_STREAM_TIMEOUT_MESSAGE });
+        }
+        settle(null);
+        if (err && err.fromStream) throw err;
+        if (!sawEvent) {
+          // 连响应头都没拿到（连接失败 / 不支持流式）：服务端未确认受理，可安全改走同步通道
+          return { status: HARNESS_STREAM_FALLBACK, reason: "network_error" };
+        }
+        // 已收到部分 SSE 事件后中断：请求已被受理，严禁自动重放，直接如实报错
+        throw err;
+      } finally {
+        if (timer) clearTimeout(timer);
+        if (staleWatch && typeof clearInterval === "function") clearInterval(staleWatch);
+      }
+    }
+
     async function sendConfirmedCloudDiagnosis(
       cta,
       chosenTier,
@@ -3187,6 +4196,8 @@
 
       const myReqSeq = ++activeReqSeq;
       const myEpoch = sessionEpoch;
+      // 必须在写入本轮提问之前取历史，避免把当前问题重复塞进 chat_history
+      const pendingChatHistory = buildHarnessChatHistory();
       appendUserBubble(text);
       if (inputEl) {
         inputEl.value = "";
@@ -3196,6 +4207,7 @@
       sending = true;
       if (sendBtnEl) sendBtnEl.disabled = true;
       const typingNode = appendTypingBubble();
+      let progressRow = null;
 
       try {
         const api = getApi();
@@ -3285,8 +4297,70 @@
           payload.role_lens = selectedRoleLens;
         }
         const qs = buildQueryString(filters);
-        const res = await api.post(`/api/workbench/advisor/chat${qs}`, payload);
-        if (typingNode && typingNode.parentNode) typingNode.parentNode.removeChild(typingNode);
+        // WO-60：Harness 已启用且通道允许远端时走 SSE 流式；
+        // 仅「尚未收到任何 SSE 事件就不支持流式」且会话/角色/当前请求均未变时才回落同步 /chat
+        const useHarnessStream = shouldUseHarnessStream(
+          effChannel,
+          originForbidsRemote,
+          originForbidsPaid,
+        );
+        const myLensKey = getCurrentLensKey();
+        const turnStale = () =>
+          isLoggingOut ||
+          myReqSeq !== activeReqSeq ||
+          myEpoch !== sessionEpoch ||
+          myLensKey !== getCurrentLensKey();
+        const removeTransientBubbles = () => {
+          if (typingNode && typingNode.parentNode) typingNode.parentNode.removeChild(typingNode);
+          if (progressRow) {
+            progressRow.remove();
+            progressRow = null;
+          }
+        };
+        let res = null;
+        let syncFallback = true;
+        let turnCancelled = false;
+        if (useHarnessStream) {
+          syncFallback = false;
+          if (pendingChatHistory.length) payload.chat_history = pendingChatHistory;
+          if (typingNode && typingNode.parentNode) typingNode.parentNode.removeChild(typingNode);
+          progressRow = appendHarnessProgressRow();
+          if (progressRow) {
+            const outcome = await consumeHarnessChatStream(
+              `/api/workbench/advisor/chat/stream${qs}`,
+              payload,
+              progressRow,
+              turnStale,
+            );
+            const streamStatus = outcome && outcome.status ? outcome.status : "";
+            if (streamStatus === HARNESS_STREAM_FINAL) {
+              res = outcome.data;
+            } else if (turnStale() || streamStatus === HARNESS_STREAM_CANCELLED) {
+              // 登出 / 切角色 / 被新请求覆盖：既不渲染旧结果，也绝不重放同步 /chat
+              turnCancelled = true;
+            } else if (streamStatus === HARNESS_STREAM_FALLBACK) {
+              syncFallback = true;
+            } else {
+              // 超时 / 429 / 5xx / 权限失败：请求已被服务端受理或被限流，严禁自动重放同步 /chat
+              const streamFailure = new Error(
+                (outcome && outcome.message) || "智能工具查账未完成，请稍后重试",
+              );
+              streamFailure.status = (outcome && outcome.httpStatus) || 0;
+              throw streamFailure;
+            }
+          } else {
+            syncFallback = true;
+          }
+        }
+        if (turnCancelled) {
+          removeTransientBubbles();
+          return;
+        }
+        if (syncFallback) {
+          if (progressRow) progressRow.setStatus("改用标准通道查询…");
+          res = await api.post(`/api/workbench/advisor/chat${qs}`, payload);
+        }
+        removeTransientBubbles();
         if (isLoggingOut || myReqSeq !== activeReqSeq || myEpoch !== sessionEpoch) return;
         const newOrigin = makeCardOriginFromResponse(
           res,
@@ -3304,6 +4378,10 @@
         bindOrAppendChatResultCard(res, newOrigin);
       } catch (err) {
         if (typingNode && typingNode.parentNode) typingNode.parentNode.removeChild(typingNode);
+        if (progressRow) {
+          progressRow.remove();
+          progressRow = null;
+        }
         if (myReqSeq !== activeReqSeq || myEpoch !== sessionEpoch) return;
         appendErrorBubble(err && err.message ? err.message : String(err));
       } finally {
@@ -3529,7 +4607,12 @@
         ) {
           return;
         }
-        if (cloudStatus && cloudStatus.activated && cloudStatus.eligible_for_cloud !== false) {
+        if (
+          !isMembershipMcpMode(cloudStatus) &&
+          cloudStatus &&
+          cloudStatus.activated &&
+          cloudStatus.eligible_for_cloud !== false
+        ) {
           recoverRecentCloudJobs();
         }
       });

@@ -5,23 +5,29 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import logging
+import queue
 import re
 import secrets
+import threading
 import time
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi.responses import HTMLResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
+from shangmao.api import advisor_harness as _advisor_harness
 from shangmao.api import advisor_router as _advisor_router
 from shangmao.api import cloud_advisor as _cloud_advisor
+from shangmao.api import expert_membership_mcp as _expert_membership
+from shangmao.api.advisor_knowledge import hydrate_advisor_knowledge
 from shangmao.api.ai_advisor import (
     _GENERIC_STORE_STEM_RE,
     _GENERIC_STORE_TERMS,
@@ -29,6 +35,7 @@ from shangmao.api.ai_advisor import (
     ADVISOR_DATE_RE,
     ADVISOR_STATEMENT_TIMEOUT_MS,
     ADVISOR_TOTAL_DEADLINE_SECONDS,
+    AdvisorPolishContext,
     AdvisorRateLimitError,
     _extract_asked_rep_name,
     advisor_request_slot,
@@ -105,10 +112,19 @@ from shangmao.api.cockpit_schemas import (
     CloudAdvisorSettingsRequest,
     ConfirmRuleRequest,
     DetailLinkResponse,
+    ExpertMembershipActivateRequest,
+    ExpertMembershipToggleRequest,
     PreviewRuleRequest,
     ReplayQuarantineRequest,
     RevokeRuleRequest,
+    TabDescriptor,
     TabEnvelope,
+)
+from shangmao.api.distill_routes import (
+    DISTILL_TAB_ID,
+    DISTILL_TAB_TITLE,
+    probe_distill_tab_status,
+    register_distill_routes,
 )
 from shangmao.api.legal import inject_agpl_footer
 from shangmao.api.output_verifier import finalize_advisor_response_for_delivery
@@ -178,6 +194,65 @@ _COMPARE_CUE_RE = re.compile(
     r"哪家(?:卖得|更|表现)?(?:好|多|高|强|差|低)|"
     r"谁(?:卖得|更)?(?:多|好|高)|差多少|差距)"
 )
+# 无同口径信号时的外发提示；Harness 接管本轮时会剥离该句（它确实会发起外部查账请求）
+_NO_SIGNAL_NO_EGRESS_NOTICE = " · 没有可供外部分析的同口径指标，保留本机结果，未发起外部请求。"
+_SSE_HEARTBEAT_SECONDS = 10.0
+
+
+def _http_detail_text(detail: Any) -> str:
+    if isinstance(detail, dict):
+        return str(detail.get("message") or detail.get("code") or "请求失败")
+    return str(detail or "请求失败")
+
+
+_HARNESS_CONSENT_REQUIRED_MESSAGE = "启用智能工具查账前必须先勾选明文查账结果外发知情同意"
+
+
+def _harness_effectively_enabled(
+    cfg: _cloud_advisor.CloudAdvisorConfigRow, harness_cfg: _advisor_harness.HarnessSettings
+) -> bool:
+    return bool(cfg.byok_enabled and harness_cfg.enabled and harness_cfg.plaintext_consent)
+
+
+def _sync_harness_after_byok(
+    viewer: ViewerContext,
+    byok_res: Mapping[str, Any],
+    body: CloudAdvisorByokRequest,
+    config_dir: Path | None,
+) -> dict[str, Any]:
+    """BYOK 保存后同步 Harness 开关并回传生效态。
+
+    - BYOK 开启：按勾选写入；停用 BYOK：Harness 依赖 BYOK，随之关闭（知情同意记录保留）。
+    """
+    if byok_res.get("byok_enabled"):
+        settings = _advisor_harness.save_harness_settings(
+            viewer.tenant_id,
+            bool(body.harness_enabled),
+            bool(body.harness_plaintext_consent),
+            viewer.user_id,
+            config_dir,
+        )
+        return {
+            "byok_harness_enabled": settings.enabled and settings.plaintext_consent,
+            "byok_harness_consent_at": settings.consent_accepted_at,
+        }
+    current = _advisor_harness.load_harness_settings(viewer.tenant_id, config_dir)
+    if not current.enabled:
+        return {
+            "byok_harness_enabled": False,
+            "byok_harness_consent_at": current.consent_accepted_at,
+        }
+    closed = _advisor_harness.save_harness_settings(
+        viewer.tenant_id,
+        False,
+        current.plaintext_consent,
+        viewer.user_id,
+        config_dir,
+    )
+    return {
+        "byok_harness_enabled": False,
+        "byok_harness_consent_at": closed.consent_accepted_at,
+    }
 
 
 def _advisor_question_scope(
@@ -1254,9 +1329,7 @@ def _advisor_question_scope(
                         qual_m = None
                         if not prod_cand:
                             raw_rem_cls = [
-                                c.strip()
-                                for c in re.split(r"[，,；;。！？!\n]+", rem)
-                                if c.strip()
+                                c.strip() for c in re.split(r"[，,；;。！？!\n]+", rem) if c.strip()
                             ]
                             merged_rem_cls: list[str] = []
                             idx_rc = 0
@@ -1629,6 +1702,20 @@ def _advisor_question_scope(
     return filters, filters.store_key, ""
 
 
+def _append_distill_tab(boot: BootstrapResponse, session: Session, viewer: ViewerContext) -> None:
+    """bootstrap 页签清单按 TAB_ROLES 暴露「商圈洞察」，排在商品视角之后。"""
+    if any(tab.id == DISTILL_TAB_ID for tab in boot.tabs):
+        return
+    tab = TabDescriptor(
+        id=DISTILL_TAB_ID,
+        title=DISTILL_TAB_TITLE,
+        stage="L2",
+        status=probe_distill_tab_status(session, viewer),
+    )
+    anchor = next((i for i, item in enumerate(boot.tabs) if item.id == "products"), None)
+    boot.tabs.insert(anchor + 1 if anchor is not None else len(boot.tabs), tab)
+
+
 def build_cockpit_router(
     *,
     config_dir: Path | None = None,
@@ -1754,7 +1841,12 @@ def build_cockpit_router(
         with http_readonly_rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
         ) as session:
-            return query_bootstrap(session, viewer)
+            boot = query_bootstrap(session, viewer)
+            # 只读访问令牌标记随 bootstrap 下发，前端据此禁用写按钮（与 require_not_demo 同口径）
+            boot = boot.model_copy(update={"read_only_token": viewer.read_only_token})
+            if viewer.role in TAB_ROLES[DISTILL_TAB_ID]:
+                _append_distill_tab(boot, session, viewer)
+            return boot
 
     def _resolve_from_query(
         session: object, viewer: object, raw: dict[str, str | None]
@@ -2309,15 +2401,24 @@ def build_cockpit_router(
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from None
 
-    @router.post("/api/workbench/advisor/chat", response_model=AdvisorChatResponse)
-    def api_advisor_chat(
+    def _advisor_chat_impl(
         request: Request,
         response: Response,
         credentials: LocalCredentials,
         f: FilterDep,
         body: AdvisorChatRequest,
         demo: int = 0,
+        *,
+        event_sink: Callable[[dict[str, Any]], None] | None = None,
+        allow_harness: bool = True,
+        slot_preheld: bool = False,
     ) -> AdvisorChatResponse:
+        """参谋问答实现：同步 /chat 与流式 /chat/stream 共用同一条鉴权、限流与路由链路。
+
+        - `event_sink`：非空时把 Harness 的 status / tool_start / tool_done 事件实时推给 SSE；
+        - `allow_harness`：流式入口在页面版本过期时置 False，绝不触发智能工具查账外发；
+        - `slot_preheld`：流式入口已提前占用 advisor_request_slot（保证限流能返回真实 429）。
+        """
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         require_roles(viewer, ALL_ROLES, label="啄客AI 参谋问答")
         require_same_origin(request, require_csrf_header=True)
@@ -2417,18 +2518,26 @@ def build_cockpit_router(
         turn_forbid_polish = bool(
             turn_forbid_remote or turn_forbid_paid or channel == "local" or sticky_forbid_polish
         )
-        # 通道授权隔离：仅 auto 且非切视角/演示/只读/业务员/禁外发允许系统 Gateway 润色；
+        # 页面版本统一门禁：进入任何外部分发（云端 / 自配模型 / Harness）与系统润色前只判定一次。
+        # 页面明确上报了过期版本号时四者全部零调用；未上报版本号的非浏览器客户端沿用既有润色行为
+        raw_client_build = str(request.headers.get(COCKPIT_BUILD_HEADER) or "").strip()
+        client_build_current = is_cockpit_build_current(raw_client_build or None)
+        reported_stale_build = bool(raw_client_build) and not client_build_current
+        # 通道授权隔离：仅 auto 且非切视角/演示/只读/业务员/禁外发的 session 身份允许系统润色；
         # 显式 local/byok/cloud_standard/cloud_expert 或切视角预演绝不暗换系统 Gateway。
-        eff_allow_polish = (
+        # Basic / 企微 / API Token 等非 session 身份与 Cloud / BYOK / Harness 边界对齐，一律不润色
+        polish_wanted = (
             body.allow_llm_polish
             and channel == "auto"
             and not turn_forbid_polish
             and not eff_viewer.is_demo
             and not eff_viewer.read_only_token
-            and eff_viewer.auth_method != "api_token"
+            and eff_viewer.auth_method == "session"
             and eff_viewer.role != "sales"
             and not lens_switched
         )
+        eff_allow_polish = polish_wanted and not reported_stale_build
+        harness_pre_cfg = _advisor_harness.load_harness_settings(eff_viewer.tenant_id, config_dir)
         eff_explicit_intent = (
             "help"
             if pre_turn.is_chitchat_or_empty
@@ -2440,8 +2549,34 @@ def build_cockpit_router(
                 )
             )
         )
+        slot_scope = (
+            contextlib.nullcontext()
+            if slot_preheld
+            else advisor_request_slot(eff_viewer.tenant_id, eff_viewer.user_id, client_ip)
+        )
+        # WO-60 二轮：Harness 轻量候选判定必须在 _advisor_question_scope 之前完成——
+        # 老板显式启用并签署明文外发知情同意后，脆弱正则的「请确认查询条件」
+        # 不得把口语提问挡在 Harness 之外
+        harness_pre_candidate = (
+            allow_harness
+            and harness_pre_cfg.enabled
+            and harness_pre_cfg.plaintext_consent
+            and body.trigger_source != "user_confirmed"
+            and channel in {"auto", "byok"}
+            and bool(str(body.message or "").strip())
+            and not turn_forbid_remote
+            and not turn_forbid_paid
+            and not turn_forbid_polish
+            and not eff_viewer.is_demo
+            and not eff_viewer.read_only_token
+            and eff_viewer.auth_method == "session"
+            and not lens_switched
+            and eff_viewer.role != "sales"
+        )
+        harness_clarification_draft: AdvisorChatResponse | None = None
+        harness_scope: dict[str, str] = {}
         try:
-            with advisor_request_slot(eff_viewer.tenant_id, eff_viewer.user_id, client_ip):
+            with slot_scope:
                 with rls_session(
                     eff_viewer.tenant_id,
                     eff_viewer.user_id,
@@ -2459,9 +2594,40 @@ def build_cockpit_router(
                     resolved, previous_store, clarification = _advisor_question_scope(
                         session, eff_viewer, top_resolved, body, pre_turn
                     )
+
+                    def _harness_scope_defaults(period_src: CockpitFilters) -> dict[str, str]:
+                        """Harness 只沿用区间/截止日与前端明确筛选的维度。
+
+                        绝不把问句里误猜的实体名塞进工具全局筛选。
+                        """
+                        merged = {
+                            "period_start": period_src.period_start,
+                            "period_end": period_src.period_end,
+                            "as_of_date": period_src.as_of_date,
+                            "sku": top_resolved.sku,
+                            "category": top_resolved.category,
+                            "warehouse": top_resolved.warehouse,
+                            "dim_key": top_resolved.dim_key,
+                            "dim_node": top_resolved.dim_node,
+                        }
+                        return {key: val for key, val in merged.items() if val}
+
                     if clarification:
                         response.headers["Cache-Control"] = "no-store"
-                        return AdvisorChatResponse(
+                        if not harness_pre_candidate:
+                            return AdvisorChatResponse(
+                                intent=pre_turn.effective_intent,
+                                intent_label="请确认查询条件",
+                                role=eff_viewer.role,
+                                role_label=_ROLE_LABELS.get(eff_viewer.role, ""),
+                                reply=clarification,
+                                engine_mode="deterministic",
+                                route_decision="local_free",
+                            )
+                        # Harness 候选轮次：澄清文案只作兜底草稿，请求继续进入外部分发段；
+                        # Harness 未通过门禁或异常时原样回落它（Harness 未启用时上面已按原逻辑早退）
+                        harness_scope = _harness_scope_defaults(resolved)
+                        harness_clarification_draft = AdvisorChatResponse(
                             intent=pre_turn.effective_intent,
                             intent_label="请确认查询条件",
                             role=eff_viewer.role,
@@ -2470,42 +2636,113 @@ def build_cockpit_router(
                             engine_mode="deterministic",
                             route_decision="local_free",
                         )
-                    draft, polish_ctx = build_advisor_draft(
-                        session,
-                        eff_viewer,
-                        resolved,
-                        message=body.message,
-                        explicit_intent=eff_explicit_intent,
-                        previous_store=previous_store,
-                        period_resolved=True,
-                        config_dir=config_dir,
-                        allow_llm_polish=eff_allow_polish,
-                        lens_switched=lens_switched,
-                        authenticated_role=viewer.role,
-                        credit_limit_cents=body.credit_limit_cents,
-                        advisor_channel=channel,
-                    )
-                    if draft.query_scope is not None and (
-                        sticky_forbid_remote or sticky_forbid_paid or sticky_forbid_polish
-                    ):
-                        draft = draft.model_copy(
-                            update={
-                                "query_scope": draft.query_scope.model_copy(
-                                    update={
-                                        "forbid_remote": sticky_forbid_remote,
-                                        "forbid_paid": sticky_forbid_paid,
-                                        "forbid_polish": sticky_forbid_polish,
-                                    }
-                                )
-                            }
+                        # 跳过了 build_advisor_draft，仍必须带上完整权威公司禁令集，
+                        # Harness 出口的公司规则复核才不缺位
+                        try:
+                            hydrated_rules = hydrate_advisor_knowledge(
+                                session,
+                                tenant_id=eff_viewer.tenant_id,
+                                role=eff_viewer.role,
+                                intent=pre_turn.effective_intent or "overview",
+                                as_of_date=date.fromisoformat(top_resolved.as_of_date),
+                                engine_mode="deterministic",
+                            )
+                            object.__setattr__(
+                                harness_clarification_draft,
+                                "_authoritative_company_rules",
+                                tuple(hydrated_rules.authoritative_company_rules),
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "Harness 澄清兜底草稿加载公司规则失败，按空规则集继续：%s",
+                                type(exc).__name__,
+                            )
+                        draft = harness_clarification_draft
+                        polish_ctx: AdvisorPolishContext | None = None
+                        resolved = top_resolved
+                        previous_store = None
+                        eff_allow_polish = False
+                    elif harness_pre_candidate and pre_turn.is_chitchat_or_empty:
+                        # WO-61：打招呼/寒暄直接走 DeepSeek Harness 自然对话，告别旧版使用指南老卡
+                        harness_scope = _harness_scope_defaults(top_resolved)
+                        harness_clarification_draft = AdvisorChatResponse(
+                            intent="chitchat",
+                            intent_label="AI 参谋",
+                            role=eff_viewer.role,
+                            role_label=_ROLE_LABELS.get(eff_viewer.role, ""),
+                            reply=(
+                                "你好！我是啄客AI 参谋，"
+                                "你可以直接问我销售、退货、毛利、库存或渠道经营诊断问题。"
+                            ),
+                            engine_mode="deterministic",
+                            route_decision="local_free",
                         )
-                    if pre_turn.is_chitchat_or_empty:
-                        draft = draft.model_copy(update={"route_decision": "local_free"})
+                        try:
+                            hydrated_rules = hydrate_advisor_knowledge(
+                                session,
+                                tenant_id=eff_viewer.tenant_id,
+                                role=eff_viewer.role,
+                                intent="overview",
+                                as_of_date=date.fromisoformat(top_resolved.as_of_date),
+                                engine_mode="deterministic",
+                            )
+                            object.__setattr__(
+                                harness_clarification_draft,
+                                "_authoritative_company_rules",
+                                tuple(hydrated_rules.authoritative_company_rules),
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "Harness 寒暄兜底草稿加载公司规则失败，按空规则集继续：%s",
+                                type(exc).__name__,
+                            )
+                        draft = harness_clarification_draft
+                        polish_ctx = None
+                        resolved = top_resolved
+                        previous_store = None
+                        eff_allow_polish = False
+                    else:
+                        harness_scope = _harness_scope_defaults(resolved)
+                        draft, polish_ctx = build_advisor_draft(
+                            session,
+                            eff_viewer,
+                            resolved,
+                            message=body.message,
+                            explicit_intent=eff_explicit_intent,
+                            previous_store=previous_store,
+                            period_resolved=True,
+                            config_dir=config_dir,
+                            allow_llm_polish=eff_allow_polish,
+                            lens_switched=lens_switched,
+                            authenticated_role=viewer.role,
+                            credit_limit_cents=body.credit_limit_cents,
+                            advisor_channel=channel,
+                        )
+                        if draft.query_scope is not None and (
+                            sticky_forbid_remote or sticky_forbid_paid or sticky_forbid_polish
+                        ):
+                            draft = draft.model_copy(
+                                update={
+                                    "query_scope": draft.query_scope.model_copy(
+                                        update={
+                                            "forbid_remote": sticky_forbid_remote,
+                                            "forbid_paid": sticky_forbid_paid,
+                                            "forbid_polish": sticky_forbid_polish,
+                                        }
+                                    )
+                                }
+                            )
+                        if pre_turn.is_chitchat_or_empty:
+                            draft = draft.model_copy(update={"route_decision": "local_free"})
                 # 二段式零占连接：关闭只读事务后按通道分发至智能路由 / 云端专家 / BYOK / 本地润色
-                has_signal = bool(_cloud_advisor.cloud_signal_metrics(draft))
+                # Harness 澄清兜底轮次没有本机信号卡：置为有信号，
+                # 避免被「无同口径信号」分支改写或分流
+                has_signal = harness_clarification_draft is not None or bool(
+                    _cloud_advisor.cloud_signal_metrics(draft)
+                )
                 if not has_signal:
                     notice = (
-                        " · 没有可供外部分析的同口径指标，保留本机结果，未发起外部请求。"
+                        _NO_SIGNAL_NO_EGRESS_NOTICE
                         if (
                             channel in {"cloud_standard", "cloud_expert", "byok"}
                             and not turn_forbid_remote
@@ -2569,10 +2806,111 @@ def build_cockpit_router(
                         or (channel == "auto" and adv_cfg.cloud_enabled)
                     )
 
-                    raw_client_build = str(request.headers.get(COCKPIT_BUILD_HEADER) or "").strip()
-                    if (want_cloud or want_byok) and not is_cockpit_build_current(
-                        raw_client_build or None
-                    ):
+                    # WO-60 智能工具查账（Harness）：默认关闭；
+                    # 仅老板显式启用且勾选明文外发知情同意时才参与分流
+                    harness_cfg = harness_pre_cfg
+                    harness_base_ok = (
+                        allow_harness
+                        and adv_cfg.byok_enabled
+                        and harness_cfg.enabled
+                        and harness_cfg.plaintext_consent
+                        and body.trigger_source != "user_confirmed"
+                        and channel in {"auto", "byok"}
+                        and bool(str(body.message or "").strip())
+                        and not turn_forbid_remote
+                        and not turn_forbid_paid
+                        and not turn_forbid_polish
+                    )
+                    if harness_base_ok:
+                        harness_base_ok, _harness_code = (
+                            _advisor_harness.evaluate_harness_preflight(
+                                viewer=eff_viewer,
+                                authenticated_role=viewer.role,
+                                lens_switched=lens_switched,
+                                cfg=adv_cfg,
+                                harness_cfg=harness_cfg,
+                                config_dir=config_dir,
+                            )
+                        )
+                    # 默认 auto 与显式 byok 通道一律由 Harness 优先接管（即使开通了云端专家）；
+                    # 数据完整性盘点类提问同样交给 Harness 调 get_data_completeness_audit 回答。
+                    # 点「专家会诊确认条」或显式选云端/local 通道仍走用户指定的通道
+                    want_harness = harness_base_ok
+
+                    def _run_harness_turn() -> AdvisorChatResponse:
+                        """跑一轮 Harness：返回 byok_harness 结果或已优雅降级的本机草稿。"""
+                        base_draft = draft
+                        if not has_signal and base_draft.disclosure.endswith(
+                            _NO_SIGNAL_NO_EGRESS_NOTICE
+                        ):
+                            base_draft = base_draft.model_copy(
+                                update={
+                                    "disclosure": base_draft.disclosure[
+                                        : -len(_NO_SIGNAL_NO_EGRESS_NOTICE)
+                                    ].strip(" ·")
+                                }
+                            )
+                        run_kwargs: dict[str, Any] = {
+                            "viewer": eff_viewer,
+                            "authenticated_role": viewer.role,
+                            "lens_switched": lens_switched,
+                            "cfg": adv_cfg,
+                            "harness_cfg": harness_cfg,
+                            "local_draft": base_draft,
+                            "message": body.message,
+                            "chat_history": body.chat_history,
+                            "config_dir": config_dir,
+                            "toolset": _advisor_harness.build_harness_toolset(
+                                lambda: eff_viewer,
+                                config_dir=config_dir,
+                                engine=app_engine(),
+                                web_base_url=str(request.base_url).rstrip("/"),
+                            ),
+                            "scope_defaults": dict(harness_scope),
+                        }
+                        if event_sink is None:
+                            return _advisor_harness.run_advisor_harness(**run_kwargs)
+                        streamed: AdvisorChatResponse | None = None
+                        for harness_ev in _advisor_harness.iter_advisor_harness_events(
+                            **run_kwargs
+                        ):
+                            if harness_ev.get("type") == "final":
+                                payload = harness_ev.get("response")
+                                if isinstance(payload, dict):
+                                    streamed = AdvisorChatResponse.model_validate(payload)
+                            elif event_sink is not None:
+                                with contextlib.suppress(Exception):
+                                    event_sink(harness_ev)
+                        if streamed is None:
+                            raise RuntimeError("harness_stream_without_final")
+                        return streamed
+
+                    def _run_harness_or_local() -> AdvisorChatResponse:
+                        """Harness 生效则用其结果；未生效或异常一律回落本机草稿，绝不 500。"""
+                        try:
+                            return _run_harness_turn().model_copy(
+                                update={"route_decision": "local_free"}
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "智能工具查账异常，已回退原有本机链路：%s", type(exc).__name__
+                            )
+                            return draft.model_copy(update={"route_decision": "local_free"})
+
+                    # 页面版本统一门禁：云端 / 自配模型 / Harness / 系统 Gateway 润色共用一次判定，
+                    # 过期时四者全部零调用并统一返回 client_assets_stale + 过期响应头
+                    # （保持 200 降级契约，不改状态码）
+                    external_want = want_cloud or want_byok or want_harness
+                    stale_external = external_want and not client_build_current
+                    stale_polish = (
+                        not external_want
+                        and polish_wanted
+                        and reported_stale_build
+                        and harness_clarification_draft is None
+                        and has_signal
+                        and not pre_turn.is_chitchat_or_empty
+                    )
+                    if stale_external or stale_polish:
                         expected_build = get_cockpit_build_hash()
                         response.headers[COCKPIT_ASSETS_STALE_HEADER] = "1"
                         response.headers[COCKPIT_BUILD_EXPECTED_HEADER] = expected_build
@@ -2594,6 +2932,21 @@ def build_cockpit_router(
                                 ).strip(" ·"),
                             }
                         )
+                        handled_external = True
+                    elif harness_clarification_draft is not None and not want_harness:
+                        # Harness 候选的澄清轮次未通过门禁：原样回落「请确认查询条件」，
+                        # 绝不外发、绝不被云端分流劫持
+                        result = draft.model_copy(update={"route_decision": "local_free"})
+                        handled_external = True
+                    elif want_harness:
+                        result = _run_harness_or_local()
+                        if (
+                            harness_clarification_draft is not None
+                            and result.engine_mode == "byok_harness"
+                            and result.intent_label == "请确认查询条件"
+                        ):
+                            # Harness 已接管作答：卡片标题不能再停留在兜底用的「请确认查询条件」
+                            result = result.model_copy(update={"intent_label": "智能工具查账"})
                         handled_external = True
                     elif want_cloud:
                         if pre_turn.is_chitchat_or_empty:
@@ -2909,6 +3262,39 @@ def build_cockpit_router(
                                             ).strip(" ·"),
                                         }
                                     )
+                                if (
+                                    silent_auto_standard
+                                    and channel == "auto"
+                                    and adv_cfg.byok_enabled
+                                    and not turn_forbid_remote
+                                    and not turn_forbid_paid
+                                    and not turn_forbid_polish
+                                ):
+                                    with contextlib.suppress(Exception):
+                                        byok_fb = _cloud_advisor.run_byok_advisor_reply(
+                                            viewer=eff_viewer,
+                                            authenticated_role=viewer.role,
+                                            lens_switched=lens_switched,
+                                            cfg=adv_cfg,
+                                            local_draft=draft,
+                                            intent=draft.intent,
+                                            user_message=body.message,
+                                            config_dir=config_dir,
+                                        )
+                                        if byok_fb.engine_mode == "byok_verified":
+                                            upd_fb: dict[str, Any] = {
+                                                "route_decision": "local_free",
+                                                "disclosure": (
+                                                    f"{byok_fb.disclosure}"
+                                                    " · 云端通道暂未就绪（实扣 0 积分），"
+                                                    "已自动切换自有大模型作答"
+                                                ).strip(" ·"),
+                                            }
+                                            if c_exc.code == "credits_exhausted":
+                                                upd_fb["cloud_balance_credits"] = int(
+                                                    c_exc.extra.get("balance_credits") or 0
+                                                )
+                                            return byok_fb.model_copy(update=upd_fb)
                                 if c_exc.code == "credits_exhausted":
                                     return draft.model_copy(
                                         update={
@@ -3409,6 +3795,43 @@ def build_cockpit_router(
                                                 ).strip(" ·"),
                                             }
                                         )
+                                    elif (
+                                        harness_base_ok
+                                        and channel == "auto"
+                                        and not (
+                                            route_res.forbid_remote
+                                            or route_res.forbid_paid
+                                            or route_res.forbid_polish
+                                            or route_res.force_local_fact
+                                        )
+                                    ):
+                                        result = _run_harness_or_local()
+                                    elif (
+                                        channel == "auto"
+                                        and adv_cfg.byok_enabled
+                                        and has_signal
+                                        and not pre_turn.is_chitchat_or_empty
+                                        and not turn_forbid_remote
+                                        and not turn_forbid_paid
+                                        and not turn_forbid_polish
+                                        and draft.engine_mode != "permission_denied"
+                                        and _advisor_router.should_auto_fallback_to_byok(
+                                            body.message, route_res
+                                        )
+                                    ):
+                                        byok_res = _cloud_advisor.run_byok_advisor_reply(
+                                            viewer=eff_viewer,
+                                            authenticated_role=viewer.role,
+                                            lens_switched=lens_switched,
+                                            cfg=adv_cfg,
+                                            local_draft=draft,
+                                            intent=draft.intent,
+                                            user_message=body.message,
+                                            config_dir=config_dir,
+                                        )
+                                        result = byok_res.model_copy(
+                                            update={"route_decision": "local_free"}
+                                        )
                                     else:
                                         result = draft.model_copy(
                                             update={"route_decision": "local_free"}
@@ -3591,6 +4014,7 @@ def build_cockpit_router(
                                                             reserved_auto_standard_credits=std_price,
                                                             followup_focus=eff_followup_focus,
                                                             orig_filters=top_orig_filters,
+                                                            user_message=body.message,
                                                         )
                                                     trig_auto = "auto_standard_rule"
                                                     result = draft.model_copy(
@@ -3883,7 +4307,12 @@ def build_cockpit_router(
                                 forbid_remote=turn_forbid_remote,
                                 forbid_paid=turn_forbid_paid,
                             )
-                            if byok_route.decision == "local_free":
+                            if (
+                                byok_route.decision == "local_free"
+                                and not _advisor_router.should_auto_fallback_to_byok(
+                                    body.message, byok_route
+                                )
+                            ):
                                 byok_skip = True
                         if byok_skip:
                             result = draft.model_copy(update={"route_decision": "local_free"})
@@ -3895,6 +4324,7 @@ def build_cockpit_router(
                                 cfg=adv_cfg,
                                 local_draft=draft,
                                 intent=draft.intent,
+                                user_message=body.message,
                                 config_dir=config_dir,
                             )
                         handled_external = True
@@ -3921,6 +4351,7 @@ def build_cockpit_router(
                         )
                     elif (
                         not eff_allow_polish
+                        or polish_ctx is None
                         or pre_turn.is_chitchat_or_empty
                         or (not has_signal and channel != "local")
                     ):
@@ -3953,7 +4384,8 @@ def build_cockpit_router(
                     )
                 # 四层增长诊断在正式非只读会话下写入不可变快照，供一线直接在对话框一键三态反馈
                 if (
-                    polish_ctx.diagnosis_snapshot_candidate is not None
+                    polish_ctx is not None
+                    and polish_ctx.diagnosis_snapshot_candidate is not None
                     and not eff_viewer.is_demo
                     and not eff_viewer.read_only_token
                 ):
@@ -4010,6 +4442,117 @@ def build_cockpit_router(
         response.headers["Cache-Control"] = "no-store"
         return result
 
+    @router.post("/api/workbench/advisor/chat", response_model=AdvisorChatResponse)
+    def api_advisor_chat(
+        request: Request,
+        response: Response,
+        credentials: LocalCredentials,
+        f: FilterDep,
+        body: AdvisorChatRequest,
+        demo: int = 0,
+    ) -> AdvisorChatResponse:
+        return _advisor_chat_impl(request, response, credentials, f, body, demo)
+
+    @router.post("/api/workbench/advisor/chat/stream")
+    def api_advisor_chat_stream(
+        request: Request,
+        credentials: LocalCredentials,
+        f: FilterDep,
+        body: AdvisorChatRequest,
+        demo: int = 0,
+    ) -> StreamingResponse:
+        """流式参谋问答（SSE）：与同步 /chat 共用同一实现与门禁。
+
+        鉴权、同源校验、并发槽/频控与页面版本判定都在响应开始前完成，失败返回真实 HTTP 状态码
+        （前端据此自动降级同步 /chat）；满足 Harness 条件时实时推 status / tool_start / tool_done，
+        否则直接执行原有同步问答，最后必推一条 final。
+        """
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, ALL_ROLES, label="啄客AI 参谋问答")
+        require_same_origin(request, require_csrf_header=True)
+        if not viewer.is_demo and body.role_lens:
+            try:
+                resolve_effective_role_lens(viewer.role, body.role_lens)
+            except PermissionError as exc:
+                raise HTTPException(403, str(exc)) from None
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from None
+        client_ip = request.client.host if request.client else "unknown"
+        build_current = bool(is_cockpit_build_current(request.headers.get(COCKPIT_BUILD_HEADER)))
+        slot = advisor_request_slot(viewer.tenant_id, viewer.user_id, client_ip)
+        try:
+            slot.__enter__()
+        except AdvisorRateLimitError as exc:
+            raise HTTPException(
+                429,
+                str(exc),
+                headers={"Retry-After": str(exc.retry_after_seconds)},
+            ) from None
+
+        events: queue.Queue[dict[str, Any] | None] = queue.Queue()
+
+        def _worker() -> None:
+            try:
+                result = _advisor_chat_impl(
+                    request,
+                    Response(),
+                    credentials,
+                    f,
+                    body,
+                    demo,
+                    event_sink=events.put,
+                    allow_harness=build_current,
+                    slot_preheld=True,
+                )
+                events.put({"type": "final", "response": result.model_dump(mode="json")})
+            except HTTPException as exc:
+                events.put(
+                    {
+                        "type": "error",
+                        "status": exc.status_code,
+                        "message": _http_detail_text(exc.detail),
+                    }
+                )
+            except AdvisorRateLimitError as exc:
+                events.put({"type": "error", "status": 429, "message": str(exc)})
+            except PermissionError as exc:
+                events.put({"type": "error", "status": 403, "message": str(exc)})
+            except Exception:
+                logger.warning("流式参谋问答异常，已通过 SSE error 事件告知前端", exc_info=True)
+                events.put({"type": "error", "status": 500, "message": "参谋查询失败，请稍后重试"})
+            finally:
+                events.put(None)
+                # 客户端中途断开也要等后台查询收尾后再释放并发槽，防止同一用户叠加请求
+                slot.__exit__(None, None, None)
+
+        # 并发槽已占用：Thread 创建/启动失败时工作协程不会执行上面的 finally，必须在此立即释放再上抛
+        try:
+            threading.Thread(target=_worker, name="advisor-chat-stream", daemon=True).start()
+        except BaseException as exc:
+            slot.__exit__(type(exc), exc, exc.__traceback__)
+            raise
+
+        def _stream() -> Iterator[str]:
+            while True:
+                try:
+                    stream_ev = events.get(timeout=_SSE_HEARTBEAT_SECONDS)
+                except queue.Empty:
+                    yield ": keep-alive\n\n"
+                    continue
+                if stream_ev is None:
+                    break
+                yield _advisor_harness.format_sse_event(stream_ev)
+
+        stream_headers: dict[str, str] = {
+            "Cache-Control": "no-cache, no-store",
+            "X-Accel-Buffering": "no",
+        }
+        if not build_current:
+            expected_build = get_cockpit_build_hash()
+            stream_headers[COCKPIT_ASSETS_STALE_HEADER] = "1"
+            stream_headers[COCKPIT_BUILD_EXPECTED_HEADER] = expected_build
+        return StreamingResponse(_stream(), media_type="text/event-stream", headers=stream_headers)
+
     # ==========================================================================
     # 啄客AI 云端专家智囊团与客户自配模型（BYOK）专用接口（仅对话窗口登录态可见）
     # ==========================================================================
@@ -4058,11 +4601,23 @@ def build_cockpit_router(
                 "cloud_enabled": False,
                 "activated": False,
                 "byok_enabled": False,
+                "byok_harness_enabled": False,
+                "byok_harness_consent_at": "",
+                "expert_membership": {
+                    "status": "inactive",
+                    "enabled": False,
+                    "mcp_mounted": False,
+                    "plan_label": "新经销快消专家智囊订阅会员",
+                    "expires_date": "",
+                    "days_remaining": None,
+                    "tools": list(_expert_membership.EXPERT_MCP_CATALOG),
+                },
                 "cockpit_build": expected_build,
                 "tariffs": _cloud_advisor.resolve_live_tariffs(None),
                 "promo": promo,
                 "byok_providers": _cloud_advisor.ALLOWED_BYOK_PROVIDERS,
             }
+        harness_cfg = _advisor_harness.load_harness_settings(viewer.tenant_id, config_dir)
         promo = _cloud_advisor.load_advisor_channel_promo(
             tenant_id=viewer.tenant_id, config_dir=config_dir
         )
@@ -4109,11 +4664,15 @@ def build_cockpit_router(
             )
         except _cloud_advisor.CloudAdvisorError as exc:
             byok_secret_error = exc.message if can_manage else ""
+        membership_view = _expert_membership.resolve_expert_membership_view(
+            tenant_id=viewer.tenant_id, cfg=cfg, promo=promo, config_dir=config_dir
+        )
         return {
             "eligible_for_cloud": viewer.role in cfg.allowed_roles and not viewer.read_only_token,
             "can_manage": can_manage,
             "cloud_enabled": cfg.cloud_enabled,
             "activated": bool(cfg.instance_id and cfg.activated_at),
+            "expert_membership": membership_view.to_public_dict(),
             "cockpit_build": expected_build,
             "tariffs": _cloud_advisor.resolve_live_tariffs(wallet, cfg),
             "billing_policy": billing_policy,
@@ -4140,6 +4699,9 @@ def build_cockpit_router(
             "byok_has_api_key": bool(byok_key),
             "byok_secret_error": byok_secret_error,
             "byok_allow_local_ollama": cfg.byok_allow_local_ollama,
+            # WO-60：智能工具查账对外按「生效态」呈现（BYOK 开启 + 已启用 + 已勾选明文外发知情同意）
+            "byok_harness_enabled": _harness_effectively_enabled(cfg, harness_cfg),
+            "byok_harness_consent_at": harness_cfg.consent_accepted_at,
             "promo": promo,
             "byok_providers": _cloud_advisor.ALLOWED_BYOK_PROVIDERS,
         }
@@ -4402,11 +4964,13 @@ def build_cockpit_router(
         if not is_cockpit_build_current(request.headers.get(COCKPIT_BUILD_HEADER)):
             raise build_stale_assets_http_exception()
         response.headers["Cache-Control"] = "no-store"
+        if body.enabled and body.harness_enabled and not body.harness_plaintext_consent:
+            raise HTTPException(400, _HARNESS_CONSENT_REQUIRED_MESSAGE)
         with rls_session(
             viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
         ) as session:
             try:
-                return _cloud_advisor.save_byok_config(
+                byok_res = _cloud_advisor.save_byok_config(
                     session,
                     tenant_id=viewer.tenant_id,
                     actor_user_id=viewer.user_id,
@@ -4420,8 +4984,10 @@ def build_cockpit_router(
                     allow_loopback_under_zero_egress=body.allow_loopback_under_zero_egress,
                     config_dir=config_dir,
                 )
+                harness_state = _sync_harness_after_byok(viewer, byok_res, body, config_dir)
             except _cloud_advisor.CloudAdvisorError as exc:
                 raise HTTPException(exc.status_code, exc.message) from None
+        return {**byok_res, **harness_state}
 
     @router.post("/api/workbench/advisor/cloud/byok-test")
     def api_advisor_cloud_byok_test(
@@ -4452,7 +5018,82 @@ def build_cockpit_router(
             config_dir=config_dir,
         )
 
+    @router.post("/api/workbench/advisor/membership/activate")
+    def api_advisor_membership_activate(
+        request: Request,
+        response: Response,
+        credentials: LocalCredentials,
+        body: ExpertMembershipActivateRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_write_allowed(request, viewer)
+        require_roles(viewer, frozenset({"boss", "admin"}), label="激活新经销专家订阅会员 MCP")
+        if viewer.auth_method != "session":
+            raise HTTPException(403, "仅限网页登录会话执行会员订阅激活")
+        if not is_cockpit_build_current(request.headers.get(COCKPIT_BUILD_HEADER)):
+            raise build_stale_assets_http_exception()
+        response.headers["Cache-Control"] = "no-store"
+        promo = _cloud_advisor.load_advisor_channel_promo(
+            tenant_id=viewer.tenant_id, config_dir=config_dir
+        )
+        eff_mcp_url = body.mcp_base_url.strip() or str(promo.get("cloud_base_url") or "")
+        try:
+            view = _expert_membership.activate_or_renew_expert_membership(
+                tenant_id=viewer.tenant_id,
+                actor_user_id=viewer.user_id,
+                subscription_code=body.subscription_code,
+                mcp_base_url=eff_mcp_url,
+                consent_accepted=body.consent_accepted,
+                config_dir=config_dir,
+            )
+        except _cloud_advisor.CloudAdvisorError as exc:
+            raise HTTPException(exc.status_code, exc.message) from None
+        return view.to_public_dict()
+
+    @router.post("/api/workbench/advisor/membership/toggle")
+    def api_advisor_membership_toggle(
+        request: Request,
+        response: Response,
+        credentials: LocalCredentials,
+        body: ExpertMembershipToggleRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_write_allowed(request, viewer)
+        require_roles(viewer, frozenset({"boss", "admin"}), label="切换新经销专家会员 MCP 挂载")
+        if viewer.auth_method != "session":
+            raise HTTPException(403, "仅限网页登录会话修改会员 MCP 设置")
+        if not is_cockpit_build_current(request.headers.get(COCKPIT_BUILD_HEADER)):
+            raise build_stale_assets_http_exception()
+        response.headers["Cache-Control"] = "no-store"
+        promo = _cloud_advisor.load_advisor_channel_promo(
+            tenant_id=viewer.tenant_id, config_dir=config_dir
+        )
+        with http_readonly_rls_session(
+            viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+        ) as session:
+            cfg = _cloud_advisor.load_cloud_advisor_config(session, viewer.tenant_id)
+        try:
+            view = _expert_membership.set_expert_membership_enabled(
+                tenant_id=viewer.tenant_id,
+                actor_user_id=viewer.user_id,
+                enabled=body.enabled,
+                cfg=cfg,
+                promo=promo,
+                config_dir=config_dir,
+            )
+        except _cloud_advisor.CloudAdvisorError as exc:
+            raise HTTPException(exc.status_code, exc.message) from None
+        return view.to_public_dict()
+
     register_target_profit_routes(
+        router,
+        local_identity=local_identity,
+        resolve_filters_fn=_resolve_from_query,
+    )
+
+    register_distill_routes(
         router,
         local_identity=local_identity,
         resolve_filters_fn=_resolve_from_query,

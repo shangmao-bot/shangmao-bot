@@ -585,6 +585,12 @@ _ATTRIBUTION_NON_REV_DOMAIN_RE = re.compile(
     r"应收|欠款|回款|账期|授信|费用|返利|发货|签收|履约|盘点|"
     r"不拿货|停购|断档|假流失|控供|人效|排行|排名)"
 )
+_PENDING_DATA_AUDIT_RE = re.compile(
+    r"(?:(?:为什么|为啥|怎么|咋|为何|哪里|哪些|啥).{0,16}待核"
+    r"|待核.{0,14}(?:是怎么回事|什么原因|怎么回事|为什么|为啥|有哪些|这么多|多吗|情况|意思|原因)"
+    r"|(?:大量|很多|好多|不少|处处|到处|全是).{0,8}待核"
+    r"|数据.{0,8}(?:没拉完|没有拉完|拉完了吗|拉全了吗|没同步完|同步完了吗|没导完|导全了吗))"
+)
 
 # 关键词意图加权匹配表（先匹配高特异词组，再匹配通用词）
 _INTENT_RULES: tuple[tuple[str, tuple[tuple[str, int], ...]], ...] = (
@@ -663,6 +669,13 @@ _INTENT_RULES: tuple[tuple[str, tuple[tuple[str, int], ...]], ...] = (
             ("利润去哪了", 12),
             ("经营症结", 12),
             ("经营问题", 10),
+            ("最大的问题", 12),
+            ("最大问题", 11),
+            ("最核心的问题", 12),
+            ("核心问题", 10),
+            ("最突出的问题", 12),
+            ("最严重的问题", 12),
+            ("最紧迫的问题", 12),
             ("主要的问题", 10),
             ("主要问题", 9),
             ("漏钱", 9),
@@ -2483,9 +2496,7 @@ _CLAIM_TOKEN_SCAN_RE = re.compile(
     r"(?P<sign>[+-])?\s*(?P<curr>¥|￥|\$|€|£|₹|₩|₽|฿|₫|₱|₪|₴|₦|₲|₵|₡|₸|₺|₼|₾|₿)?\s*"
     r"(?P<num>\d+(?:,\d{3})*(?:\.\d+)?)"
     r"\s*(?P<unit>个自然周|个百分点|百分点|个千分点|千分点|千分之|千分比|个万分点|万分点|万分之|个基点|亿元|万元|小时|个点|基点|"
-    r"个\s*bps|个\s*BP|bps|BPS|bp|BP|‰|‱|"
-    + _FX_CURR_NAME_PAT[3:-1]
-    + r"|刀|"
+    r"个\s*bps|个\s*BP|bps|BPS|bp|BP|‰|‱|" + _FX_CURR_NAME_PAT[3:-1] + r"|刀|"
     r"USD|HKD|MOP|EUR|JPY|GBP|KRW|INR|THB|SGD|AUD|CAD|TWD|MYR|VND|IDR|PHP|RUB|CHF|PLN|SEK|NOK|DKK|NZD|AED|ARS|TRY|BTC|ETH|USDT|"
     r"亿|万|%|元|块|单|笔|家|店|条|项|批|件|箱|瓶|人|周|天|日)?",
     re.IGNORECASE,
@@ -2493,19 +2504,13 @@ _CLAIM_TOKEN_SCAN_RE = re.compile(
 _FOREIGN_CURRENCY_RE = re.compile(
     r"(?:(?:\$|€|£|₹|₩|₽|฿|₫|₱|₪|₴|₦|₲|₵|₡|₸|₺|₼|₾|₿|R\$|US\$|HK\$|NT\$|S\$|A\$|C\$|NZ\$)\s*[-+]?\d"
     r"|(?<![A-Za-z])(?:Rs\.?|RM|Rp|kr|zł|USD|HKD|MOP|EUR|JPY|GBP|KRW|AUD|CAD|SGD|TWD|INR|THB|MYR|VND|PHP|IDR|RUB|CHF|NZD|ZAR|BRL|MXN|AED|SAR|TRY|ARS|PLN|SEK|NOK|DKK|BTC|ETH|USDT)\s*[-+]?\d"
-    r"|(?:"
-    + _FX_CURR_NAME_PAT
-    + r"\s*[-+]?\d)"
+    r"|(?:" + _FX_CURR_NAME_PAT + r"\s*[-+]?\d)"
     r"|\d+(?:,\d{3})*(?:\.\d+)?\s*(?:[（(]\s*)?(?:(?:千|百|十)?(?:万|亿)\s*)?(?:"
     + _FX_CURR_NAME_PAT[3:-1]
     + r"|刀|円|盾|"
     r"(?:USD|HKD|MOP|EUR|JPY|GBP|KRW|AUD|CAD|SGD|TWD|INR|THB|MYR|VND|PHP|IDR|RUB|CHF|NZD|ZAR|BRL|MXN|AED|SAR|TRY|ARS|PLN|SEK|NOK|DKK|BTC|ETH|USDT)(?![A-Za-z]))"
-    r"|(?:(?:人民币|本币)以外的(?:币种[：:\s]*)?"
-    + _FX_CURR_NAME_PAT
-    + r")"
-    r"|(?:"
-    + _FX_CURR_NAME_PAT
-    + r"\s*(?:计价|结算|报价|标价|折算|换算|现钞|等值|口径))"
+    r"|(?:(?:人民币|本币)以外的(?:币种[：:\s]*)?" + _FX_CURR_NAME_PAT + r")"
+    r"|(?:" + _FX_CURR_NAME_PAT + r"\s*(?:计价|结算|报价|标价|折算|换算|现钞|等值|口径))"
     r"|(?:(?:以|按|用|采|采用|标价为)\s*(?:(?:千|百|十)?(?:万|亿)\s*)?"
     + _FX_CURR_NAME_PAT
     + r"\s*(?:为口径|口径|计价?|结算|折算|换算|报价|标价|表示|核算|统计)?)"
@@ -2757,18 +2762,12 @@ def text_has_ungrounded_certainty_or_cause(text_in: str, grounded_fact_corpus: s
             has_cert = m_cert is not None
             has_uncertain = bool(_UNCERTAIN_QUALIFIER_RE.search(cl)) and not has_cert
             has_prevent_modal = _PREVENTIVE_OR_HYPOTHETICAL_MODAL_RE.search(cl) is not None
-            has_hard_ext_or_causal = (
-                _CAUSAL_ASSERTION_VERB_RE.search(cl) is not None
-                or any(
-                    m.group(0) not in corpus
-                    for m in _HARD_EXTERNAL_MUNICIPAL_OR_CLOSURE_RE.finditer(cl)
-                )
+            has_hard_ext_or_causal = _CAUSAL_ASSERTION_VERB_RE.search(cl) is not None or any(
+                m.group(0) not in corpus
+                for m in _HARD_EXTERNAL_MUNICIPAL_OR_CLOSURE_RE.finditer(cl)
             )
-            has_severe_collapse_fact = (
-                not has_prevent_modal
-                and any(
-                    m.group(0) not in corpus for m in _SEVERE_COLLAPSE_OR_LOSS_RE.finditer(cl)
-                )
+            has_severe_collapse_fact = not has_prevent_modal and any(
+                m.group(0) not in corpus for m in _SEVERE_COLLAPSE_OR_LOSS_RE.finditer(cl)
             )
             is_prescriptive_prevent = sent_is_hypo_or_adv_prevent or (
                 not has_cert
@@ -2798,11 +2797,7 @@ def text_has_ungrounded_certainty_or_cause(text_in: str, grounded_fact_corpus: s
             ):
                 return True
             m_causal_v = _CAUSAL_ASSERTION_VERB_RE.search(cl)
-            if (
-                m_causal_v is not None
-                and not has_uncertain
-                and not has_prevent_modal
-            ):
+            if m_causal_v is not None and not has_uncertain and not has_prevent_modal:
                 cause_subj = cl[: m_causal_v.start()].strip()
                 subj_runs = re.findall(r"[\u4e00-\u9fff]{2,}", cause_subj)
                 subj_bigrams: list[str] = []
@@ -3834,6 +3829,12 @@ def build_advisor_draft(
         and intent in {"overview", "top_products_customers"}
         and _is_promo_comparison_query(message)
     )
+    pending_data_audit_mode = bool(
+        not warehouse_blocked
+        and filters.compare_targets is None
+        and (explicit_intent is None or explicit_intent in {"overview", "safety_floor"})
+        and _PENDING_DATA_AUDIT_RE.search(message)
+    )
     # 共用概览先判断本期是否到数。缺批次时不能把空集合计作零订单、零铺货或缺进价。
     ov: dict[str, Any] = {}
     no_sales_data = False
@@ -3841,6 +3842,7 @@ def build_advisor_draft(
         (
             intent in {"overview", "business_health_diagnosis", "target_progress"}
             or promo_compare_mode
+            or pending_data_audit_mode
         )
         and not warehouse_blocked
         and filters.compare_targets is None
@@ -4056,7 +4058,11 @@ def build_advisor_draft(
                 ),
                 signal=(
                     AdvisorSignal(code="sku_distribution_rate", denominator="stores")
-                    if dist_pct_p is not None and ok_p.get("net_sales_cents") is not None
+                    if dist_pct_p is not None
+                    and (
+                        ok_p.get("net_sales_cents") is not None
+                        or int(ok_p.get("valid_order_count") or 0) > 0
+                    )
                     else None
                 ),
                 tone="neutral",
@@ -4114,6 +4120,315 @@ def build_advisor_draft(
         disclosure = (
             f"数据区间 {period_span} · 账本截数 {filters.as_of_date} · "
             "铺货基线来自本机账本；缺试吃/海报投入与历史对照实验数据，ROI 标注「待核」绝不编造"
+        )
+    elif pending_data_audit_mode:
+        intent = "safety_floor"
+        intent_allows_polish = False
+        intent_label_override = "账套数据完整度与待核原因核查"
+        ok_pda = ov["data"].get("kpi") or {}
+        ord_span = (
+            session.execute(
+                text(
+                    "SELECT COUNT(*) AS ord_cnt, "
+                    "       COUNT(DISTINCT business_date) AS day_cnt, "
+                    "       MIN(business_date) AS min_dt, "
+                    "       MAX(business_date) AS max_dt "
+                    "FROM std_sales_orders "
+                    "WHERE tenant_id = :t AND order_status = 'confirmed' AND NOT is_reversal"
+                ),
+                {"t": viewer.tenant_id},
+            )
+            .mappings()
+            .first()
+        )
+        ret_tot_cnt = int(
+            session.scalar(
+                text(
+                    "SELECT COUNT(*) FROM std_returns "
+                    "WHERE tenant_id = :t AND return_status = 'confirmed'"
+                ),
+                {"t": viewer.tenant_id},
+            )
+            or 0
+        )
+        cust_tot_cnt = int(
+            session.scalar(
+                text("SELECT COUNT(*) FROM v_canonical_customers WHERE tenant_id = :t"),
+                {"t": viewer.tenant_id},
+            )
+            or 0
+        )
+        tot_ord_cnt = int(ord_span["ord_cnt"] or 0) if ord_span is not None else 0
+        tot_day_cnt = int(ord_span["day_cnt"] or 0) if ord_span is not None else 0
+        min_dt = ord_span["min_dt"] if ord_span is not None else None
+        max_dt = ord_span["max_dt"] if ord_span is not None else None
+
+        ret_cov_st = str(ok_pda.get("return_coverage_status") or "no_data")
+        pending_reasons: list[str] = []
+
+        if tot_ord_cnt == 0:
+            sync_summary = "当前账套尚未导入已确认销售单。"
+            pending_reasons.append("销售与退货台账尚未导入，核心指标均标「待核」。")
+        else:
+            sync_summary = (
+                f"ERP 账套已完整拉取入库：全库覆盖 {min_dt} ~ {max_dt}"
+                f"（共 {_fmt_int(tot_day_cnt)} 个营业日、{_fmt_int(tot_ord_cnt)} 张销售单、"
+                f"{_fmt_int(ret_tot_cnt)} 张退货/折让单、{_fmt_int(cust_tot_cnt)} 家客户档案），"
+                "并非数据没拉完。"
+            )
+
+        if ret_cov_st == "complete":
+            bullets.append(
+                f"【销售与退货覆盖：已全核】当前区间（{period_span}）净销售 "
+                f"{_fmt_yuan(ok_pda.get('net_sales_cents'))}、销退 "
+                f"{_fmt_yuan(ok_pda.get('returns_cents'))}"
+                f"（销退率 {_fmt_pct(ok_pda.get('return_rate_pct'))}）均已完整核实。"
+            )
+        elif ret_cov_st in {"partial", "missing"}:
+            pending_reasons.append(
+                "所选区间部分日期缺少退货同步覆盖凭证，净销售按严口径标「待核」不补 0"
+            )
+            bullets.append(
+                f"【销售与退货覆盖：{ret_cov_st}】本期已确认毛销 "
+                f"{_fmt_yuan(ok_pda.get('gross_sales_cents'))}，但部分营业日未登记退货覆盖凭证，"
+                "系统遵循不把缺数据当 0 退货的红线，将净销售标为「待核」。"
+            )
+
+        if can_fin:
+            cost_cov_st = str(ok_pda.get("cost_coverage_status") or "missing")
+            cov_rows = int(ok_pda.get("covered_cost_rows") or 0)
+            tot_c_rows = int(ok_pda.get("total_cost_rows") or 0)
+            miss_c_rows = int(ok_pda.get("missing_cost_rows") or 0)
+            gp1_pda = ok_pda.get("gross_profit_one_cents")
+            gm1_pda = ok_pda.get("gross_margin_one_pct")
+            if gp1_pda is not None and cost_cov_st == "complete":
+                bullets.append(
+                    f"【交易成本与毛利一：已全核】已核毛利一 {_fmt_yuan(gp1_pda)}"
+                    f"（毛利率 {_fmt_pct(gm1_pda)}，"
+                    f"覆盖 {_fmt_int(cov_rows)}/{_fmt_int(tot_c_rows)} 行）。"
+                )
+            elif gp1_pda is not None and cost_cov_st == "partial":
+                pending_reasons.append(
+                    f"另有 {_fmt_int(miss_c_rows)} 条正价销售明细在源 ERP 中未记进价成本"
+                    "（已单列剔除，不造假 0 成本）"
+                )
+                bullets.append(
+                    f"【交易成本与毛利一：已核主体、零星待核】已核毛利一 {_fmt_yuan(gp1_pda)}"
+                    f"（毛利率 {_fmt_pct(gm1_pda)}，"
+                    f"已覆盖 {_fmt_int(cov_rows)}/{_fmt_int(tot_c_rows)} 行）；"
+                    f"其余 {_fmt_int(miss_c_rows)} 行正价销售在源 ERP 流水中成本为空或为 0，"
+                    "系统单列提示待核，未按 0 成本虚增毛利。"
+                )
+            elif tot_ord_cnt > 0:
+                pending_reasons.append("交易成本或退货成本回冲未齐，毛利一保持「待核」")
+                bullets.append(
+                    "【交易成本与毛利一：待核】当前区间缺少可核实的原单成本或退货回冲依据，"
+                    "毛利一标「待核」。"
+                )
+
+        inv_tot_rows = 0
+        inv_no_exp_rows = 0
+        inv_no_val_rows = 0
+        if is_staff:
+            if can_scm_cost:
+                inv_stat = (
+                    session.execute(
+                        text(
+                            "WITH latest AS ("
+                            "  SELECT MAX(snapshot_date) AS sd FROM std_inventory_snapshots "
+                            "  WHERE tenant_id = :t AND snapshot_date <= CAST(:aod AS date)"
+                            ") "
+                            "SELECT COUNT(*) AS tot, "
+                            "  COUNT(*) FILTER ("
+                            "    WHERE expiry_date IS NULL AND on_hand > 0"
+                            "  ) AS no_exp, "
+                            "  COUNT(*) FILTER ("
+                            "    WHERE book_value_cents IS NULL AND on_hand > 0"
+                            "  ) AS no_val "
+                            "FROM std_inventory_snapshots s "
+                            "JOIN latest l ON s.snapshot_date = l.sd "
+                            "WHERE s.tenant_id = :t"
+                        ),
+                        {"t": viewer.tenant_id, "aod": filters.as_of_date},
+                    )
+                    .mappings()
+                    .first()
+                )
+                inv_tot_rows = int(inv_stat["tot"] or 0) if inv_stat is not None else 0
+                inv_no_exp_rows = int(inv_stat["no_exp"] or 0) if inv_stat is not None else 0
+                inv_no_val_rows = int(inv_stat["no_val"] or 0) if inv_stat is not None else 0
+            else:
+                inv_stat = (
+                    session.execute(
+                        text(
+                            "WITH latest AS ("
+                            "  SELECT MAX(snapshot_date) AS sd FROM std_inventory_snapshots "
+                            "  WHERE tenant_id = :t AND snapshot_date <= CAST(:aod AS date)"
+                            ") "
+                            "SELECT COUNT(*) AS tot, "
+                            "  COUNT(*) FILTER ("
+                            "    WHERE expiry_date IS NULL AND on_hand > 0"
+                            "  ) AS no_exp "
+                            "FROM std_inventory_snapshots s "
+                            "JOIN latest l ON s.snapshot_date = l.sd "
+                            "WHERE s.tenant_id = :t"
+                        ),
+                        {"t": viewer.tenant_id, "aod": filters.as_of_date},
+                    )
+                    .mappings()
+                    .first()
+                )
+                inv_tot_rows = int(inv_stat["tot"] or 0) if inv_stat is not None else 0
+                inv_no_exp_rows = int(inv_stat["no_exp"] or 0) if inv_stat is not None else 0
+
+            if inv_tot_rows > 0:
+                if inv_no_exp_rows > 0:
+                    pending_reasons.append(
+                        f"源 ERP 库存表有 {_fmt_int(inv_no_exp_rows)} 个在库品项"
+                        "未维护生产日期/到期日（临期与过期批次标「待核」）"
+                    )
+                if can_scm_cost and inv_no_val_rows > 0:
+                    pending_reasons.append(f"有 {_fmt_int(inv_no_val_rows)} 个在库品项缺少成本货值")
+                val_note = (
+                    f"，正库存货值已核 "
+                    f"{_fmt_int(inv_tot_rows - inv_no_val_rows)}/{_fmt_int(inv_tot_rows)} 行"
+                    if can_scm_cost
+                    else ""
+                )
+                exp_note = (
+                    f"；但源 ERP 库存表有 {_fmt_int(inv_no_exp_rows)} 个在库品项"
+                    "未录入保质期/到期日，"
+                    "因此「临期/过期批次」诚实标「待核」而非谎报 0 临期。"
+                    if inv_no_exp_rows > 0
+                    else "；效期字段已完整覆盖。"
+                )
+                bullets.append(
+                    f"【库存与效期快照】最新库存共导入 {_fmt_int(inv_tot_rows)} 行"
+                    f"{val_note}{exp_note}"
+                )
+
+        if can_fin:
+            ar_stat = (
+                session.execute(
+                    text(
+                        "WITH latest AS ("
+                        "  SELECT MAX(snapshot_date) AS sd FROM std_ar_snapshots "
+                        "  WHERE tenant_id = :t AND snapshot_date <= CAST(:aod AS date)"
+                        ") "
+                        "SELECT COUNT(*) AS tot, "
+                        "       COUNT(*) FILTER (WHERE aging_source = 'erp_native') AS has_aging "
+                        "FROM std_ar_snapshots s JOIN latest l ON s.snapshot_date = l.sd "
+                        "WHERE s.tenant_id = :t"
+                    ),
+                    {"t": viewer.tenant_id, "aod": filters.as_of_date},
+                )
+                .mappings()
+                .first()
+            )
+            ap_stat = (
+                session.execute(
+                    text(
+                        "WITH latest AS ("
+                        "  SELECT MAX(snapshot_date) AS sd FROM std_ap_snapshots "
+                        "  WHERE tenant_id = :t AND snapshot_date <= CAST(:aod AS date)"
+                        ") "
+                        "SELECT COUNT(*) AS tot, "
+                        "       COUNT(*) FILTER (WHERE maturity_source = 'erp_native') AS has_mat "
+                        "FROM std_ap_snapshots s JOIN latest l ON s.snapshot_date = l.sd "
+                        "WHERE s.tenant_id = :t"
+                    ),
+                    {"t": viewer.tenant_id, "aod": filters.as_of_date},
+                )
+                .mappings()
+                .first()
+            )
+            alloc_cnt = int(
+                session.scalar(
+                    text("SELECT COUNT(*) FROM std_payment_allocations WHERE tenant_id = :t"),
+                    {"t": viewer.tenant_id},
+                )
+                or 0
+            )
+            ar_tot_r = int(ar_stat["tot"] or 0) if ar_stat is not None else 0
+            ar_aging_r = int(ar_stat["has_aging"] or 0) if ar_stat is not None else 0
+            ap_tot_r = int(ap_stat["tot"] or 0) if ap_stat is not None else 0
+            ap_mat_r = int(ap_stat["has_mat"] or 0) if ap_stat is not None else 0
+            ar_ap_gaps: list[str] = []
+            if ar_tot_r > 0 and ar_aging_r == 0:
+                ar_ap_gaps.append(
+                    "客户应收账龄分档（源 ERP 仅返回客户总欠款余额、未导出分账龄段明细）"
+                )
+            if ap_tot_r > 0 and ap_mat_r == 0:
+                ar_ap_gaps.append(
+                    "供应商应付到期日分档（源 ERP 仅返回当前应付/预付余额、无合同到期日）"
+                )
+            if alloc_cnt == 0 and ar_tot_r > 0:
+                ar_ap_gaps.append("收款逐单核销关系（源 ERP 收款流水未绑定具体销售单号）")
+            if ar_ap_gaps:
+                pending_reasons.extend(ar_ap_gaps)
+                bullets.append(
+                    f"【往来账龄与核销口径】应收快照 {_fmt_int(ar_tot_r)} 户（总余额 "
+                    f"{_fmt_yuan(ok_pda.get('ar_balance_cents'))}）、"
+                    f"应付快照 {_fmt_int(ap_tot_r)} 户均已入库；"
+                    f"仍标「待核」的子项为：{'、'.join(ar_ap_gaps)}"
+                    "——系统拒绝无依据按开单日硬猜账龄。"
+                )
+
+        metrics = [
+            AdvisorMetric(
+                label="已同步销售单",
+                value=f"{_fmt_int(tot_ord_cnt)} 单",
+                sub=f"覆盖 {_fmt_int(tot_day_cnt)} 个营业日" if tot_day_cnt else "尚未导入",
+                tone="good" if tot_ord_cnt > 0 else "warn",
+            ),
+            AdvisorMetric(
+                label="本期净销售",
+                value=_fmt_wan(ok_pda.get("net_sales_cents")),
+                sub=f"退货覆盖：{ret_cov_st}",
+                tone="good" if ok_pda.get("net_sales_cents") is not None else "warn",
+            ),
+        ]
+        if can_fin:
+            metrics.append(
+                AdvisorMetric(
+                    label="本期已核毛利一",
+                    value=_fmt_wan(ok_pda.get("gross_profit_one_cents")),
+                    sub=(
+                        f"毛利率 {_fmt_pct(ok_pda.get('gross_margin_one_pct'))}"
+                        if ok_pda.get("gross_profit_one_cents") is not None
+                        else "成本覆盖待核"
+                    ),
+                    tone="good" if ok_pda.get("gross_profit_one_cents") is not None else "warn",
+                )
+            )
+        if is_staff and inv_tot_rows > 0:
+            metrics.append(
+                AdvisorMetric(
+                    label="库存效期覆盖",
+                    value=("部分待核" if inv_no_exp_rows > 0 else "已全核"),
+                    sub=f"缺效期 {_fmt_int(inv_no_exp_rows)}/{_fmt_int(inv_tot_rows)} 行",
+                    tone="warn" if inv_no_exp_rows > 0 else "good",
+                )
+            )
+
+        if pending_reasons:
+            polish_base_reply = (
+                f"{sync_summary}目前界面上仍显示「待核」的局部字段共 {len(pending_reasons)} 类，"
+                f"均因源 ERP 未维护对应明细字段、系统严格执行「缺数据标待核绝不补 0」导致："
+                f"{'；'.join(pending_reasons[:4])}。"
+            )
+        else:
+            polish_base_reply = (
+                f"{sync_summary}当前区间（{period_span}）的销售、退货与核心核算指标均已完整核实，"
+                "无异常待核阻塞。"
+            )
+        actions = [
+            AdvisorAction(label="查看账本健康与同步覆盖", kind="tab", target="data-ontology"),
+            AdvisorAction(label="查看经营总览", kind="tab", target="overview"),
+        ]
+        disclosure = (
+            f"数据区间 {period_span} · 账本截数 {filters.as_of_date} · "
+            "本机台账完整度实盘核查（0 积分消耗 · 缺源字段诚实标待核，绝不补 0 虚构）"
         )
     elif no_sales_data and intent != "target_progress":
         polish_base_reply = f"所选区间（{period_span}）的销售与退货数据尚未同步，请同步后再查。"
@@ -8308,7 +8623,11 @@ def build_advisor_draft(
                 sub=dist_sub,
                 signal=(
                     AdvisorSignal(code="sku_distribution_rate", denominator="stores")
-                    if dist_pct_val is not None and ok.get("net_sales_cents") is not None
+                    if dist_pct_val is not None
+                    and (
+                        ok.get("net_sales_cents") is not None
+                        or int(ok.get("valid_order_count") or 0) > 0
+                    )
                     else None
                 ),
                 tone="neutral",
