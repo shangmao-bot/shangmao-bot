@@ -76,10 +76,12 @@ _SENTENCE_SPLIT_RE = re.compile(r"[。；？！\n;]+")
 _SUBCLAUSE_SPLIT_RE = re.compile(r"[，]+|,(?!\d)|(?=(?:但是|但|不过|却|然而|只是))")
 _CLAUSE_SPLIT_RE = re.compile(r"[。；？！\n，;]+|,(?!\d)")
 _PROHIBITION_CUE_RE = re.compile(r"(?:禁止|严禁|不得|不允许|不许|不可|杜绝|切勿|请勿|切忌|严防)")
+_POLICY_REMOVAL_SUFFIX_RE = re.compile(r"(?:禁令|红线|管控|限制|规定|规则)$")
 _NEGATED_ACTION_RE = re.compile(
     r"(?:暂不建议|并不建议|绝不建议|不建议|不推荐|不主张|不赞成|不允许|不批准|不同意|"
     r"禁止|严禁|不得|不许|不准|不可|不能|不宜|不要|别|请勿|切勿|切忌|切莫|莫要|勿|"
-    r"杜绝|停止|暂停|叫停|拒绝|绝不|决不|未获[^。；，,]{0,8}不得?)"
+    r"严格控制|严控|控制|限制|收紧|遏制|杜绝|清退|砍掉|叫停|停售|停止|取消|"
+    r"锁死|设限|封堵|刹住|淘汰|暂停|拒绝|绝不|决不|未获[^。；，,]{0,8}不得?)"
 )
 _DIRECT_AVOID_ACTION_RE = re.compile(r"(?<![为以])(?<!为了)(?<!以便)(?:避免|严防|防范|防止)")
 _POSITIVE_PROPOSAL_RE = re.compile(
@@ -89,6 +91,9 @@ _POSITIVE_PROPOSAL_RE = re.compile(
 )
 _NEG_MODIFIER_ONLY_RE = re.compile(
     r"^(?:给客户|对客户|为客户|向客户|替客户|门店|终端|客户|业务员|销售员|一线|团队|"
+    r"负毛利|毛利|倒挂|低价|亏本|赔本|破价|亏损|商品|品项|单品|价格|价盘|订单|"
+    r"赊销|挂账|赊欠|账期|信用期|回款期|付款期|结算期|授信|信用额度|赊销额度|"
+    r"垫资|垫款|代垫|临期|库存|滞销|问题|风险|"
     r"私自|擅自|违规|随意|自行|任何|继续|再|进一步|临时|额外|适当|直接|把|将|对|给|向|\s)*$"
 )
 _AUDIT_INQUIRY_RE = re.compile(
@@ -412,7 +417,10 @@ def detect_company_rule_action_conflicts(
                         continue
                     for m in prop_pat.finditer(cl):
                         prefix = cl[: m.start()]
-                        if _is_predicate_safely_negated(prefix):
+                        if (
+                            _is_predicate_safely_negated(prefix)
+                            and _POLICY_REMOVAL_SUFFIX_RE.search(cl) is None
+                        ):
                             continue
                         if _is_review_or_observation_clause(cl, m, fam_id):
                             continue
@@ -574,9 +582,33 @@ def inspect_advisor_output(
                 if isinstance(response.cloud_cta, dict)
                 else []
             )
+            claim_texts = [
+                seg
+                for clm in response.claims
+                for seg in (clm.text, *clm.preconditions)
+                if seg
+            ]
+            prov_claim_texts = (
+                [
+                    seg
+                    for clm in response.answer_provenance.claims
+                    for seg in (clm.text, *clm.preconditions)
+                    if seg
+                ]
+                if response.answer_provenance is not None
+                else []
+            )
+            plan_texts = (
+                [response.query_plan.clarification_question]
+                if response.query_plan is not None and response.query_plan.clarification_question
+                else []
+            )
             candidate_segments = [
                 response.reply,
                 *response.bullets,
+                *claim_texts,
+                *prov_claim_texts,
+                *plan_texts,
                 *(m.sub for m in response.metrics if m.sub),
                 *(s.label for s in response.suggestions),
                 *suggestion_prompts,

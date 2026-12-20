@@ -4,30 +4,36 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import json
 import logging
 import queue
 import re
 import secrets
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
 from pathlib import Path
+from threading import Condition
 from typing import Annotated, Any, Literal
 
+import anyio
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
+from starlette.types import Receive, Scope, Send
 
 from shangmao.api import advisor_harness as _advisor_harness
 from shangmao.api import advisor_router as _advisor_router
 from shangmao.api import cloud_advisor as _cloud_advisor
 from shangmao.api import expert_membership_mcp as _expert_membership
 from shangmao.api.advisor_knowledge import hydrate_advisor_knowledge
+from shangmao.api.advisor_request_context import _AdvisorRequestContext
 from shangmao.api.ai_advisor import (
     _GENERIC_STORE_STEM_RE,
     _GENERIC_STORE_TERMS,
@@ -197,6 +203,252 @@ _COMPARE_CUE_RE = re.compile(
 # 无同口径信号时的外发提示；Harness 接管本轮时会剥离该句（它确实会发起外部查账请求）
 _NO_SIGNAL_NO_EGRESS_NOTICE = " · 没有可供外部分析的同口径指标，保留本机结果，未发起外部请求。"
 _SSE_HEARTBEAT_SECONDS = 10.0
+_SSE_QUEUE_SIZE = 32
+_SSE_MAX_INTERMEDIATE_EVENTS = 32
+_ADVISOR_TURN_TTL_SECONDS = 120.0
+_ADVISOR_TURN_WAIT_SECONDS = 50.0
+_ADVISOR_TURN_RECORD_LIMIT = 512
+_ADVISOR_TURN_WAITER_LIMIT = 4
+_ADVISOR_TURN_WAITER_SLOTS = threading.BoundedSemaphore(_ADVISOR_TURN_WAITER_LIMIT)
+
+
+class _SseEventBuffer:
+    def __init__(
+        self, maxsize: int = _SSE_QUEUE_SIZE, intermediate_limit: int = _SSE_MAX_INTERMEDIATE_EVENTS
+    ) -> None:
+        if maxsize < 2:
+            raise ValueError("SSE buffer must hold a terminal event and its sentinel")
+        self._maxsize = maxsize
+        self._intermediate_limit = intermediate_limit
+        self._events: deque[dict[str, Any] | None] = deque()
+        self._condition = Condition()
+        self._intermediate_count = 0
+        self._finished = False
+
+    def put(self, event: dict[str, Any]) -> None:
+        if event.get("type") in {"final", "error"}:
+            raise ValueError("terminal events must use finish()")
+        with self._condition:
+            if self._finished or self._intermediate_count >= self._intermediate_limit:
+                return
+            self._intermediate_count += 1
+            if len(self._events) >= self._maxsize:
+                return
+            self._events.append(event)
+            self._condition.notify()
+
+    def finish(self, terminal: dict[str, Any]) -> None:
+        with self._condition:
+            if self._finished:
+                return
+            self._finished = True
+            drop_count = max(0, len(self._events) + 2 - self._maxsize)
+            for _ in range(drop_count):
+                intermediate_idx = next(
+                    (
+                        idx
+                        for idx, event in enumerate(self._events)
+                        if event is not None and event.get("type") not in {"final", "error"}
+                    ),
+                    None,
+                )
+                if intermediate_idx is None:
+                    raise RuntimeError("SSE buffer cannot evict enough intermediate events")
+                del self._events[intermediate_idx]
+            self._events.append(terminal)
+            self._events.append(None)
+            self._condition.notify_all()
+
+    def abort(self) -> None:
+        with self._condition:
+            if self._finished:
+                return
+            self._finished = True
+            self._events.clear()
+            self._events.append(None)
+            self._condition.notify_all()
+
+    def get(self, timeout: float) -> dict[str, Any] | None:
+        with self._condition:
+            if not self._condition.wait_for(lambda: bool(self._events), timeout=timeout):
+                raise queue.Empty
+            return self._events.popleft()
+
+
+class _AdvisorStreamingResponse(StreamingResponse):
+    def __init__(
+        self, content: Any, *, on_disconnect: Callable[[], None], **kwargs: Any
+    ) -> None:
+        super().__init__(content, **kwargs)
+        self._on_disconnect = on_disconnect
+
+    def _notify_disconnect(self) -> None:
+        with contextlib.suppress(Exception):
+            self._on_disconnect()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async with anyio.create_task_group() as task_group:
+
+            async def run_stream() -> None:
+                try:
+                    await self.stream_response(send)
+                except OSError:
+                    self._notify_disconnect()
+                finally:
+                    task_group.cancel_scope.cancel()
+
+            async def run_disconnect_listener() -> None:
+                await self.listen_for_disconnect(receive)
+                self._notify_disconnect()
+                task_group.cancel_scope.cancel()
+
+            task_group.start_soon(run_stream)
+            task_group.start_soon(run_disconnect_listener)
+
+
+@dataclass
+class _AdvisorTurnRecord:
+    fingerprint: str
+    created_at: float
+    role_context: tuple[str, str, bool, str] = ("", "", False, "")
+    build_current: bool = True
+    done: threading.Event = field(default_factory=threading.Event)
+    response: AdvisorChatResponse | None = None
+    error_status: int | None = None
+    error_message: str = ""
+    error_headers: dict[str, str] = field(default_factory=dict)
+
+
+_ADVISOR_TURN_LOCK = threading.Lock()
+_ADVISOR_TURN_RECORDS: dict[tuple[str, str, str], _AdvisorTurnRecord] = {}
+_TRANSIENT_RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
+
+
+def _claim_advisor_turn(
+    viewer: ViewerContext, request: Request, body: AdvisorChatRequest
+) -> tuple[_AdvisorTurnRecord | None, bool]:
+    request_id = body.request_id
+    if not request_id:
+        return None, True
+    canonical_body = body.model_dump(mode="json", exclude={"request_id"})
+    fingerprint = hashlib.sha256(
+        (
+            json.dumps(canonical_body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            + "?"
+            + request.url.query
+        ).encode("utf-8")
+    ).hexdigest()
+    role_ctx = (
+        str(viewer.role),
+        str(body.role_lens or ""),
+        bool(viewer.is_demo),
+        str(viewer.auth_method),
+    )
+    req_headers = getattr(request, "headers", None)
+    build_ok = (
+        True
+        if req_headers is None
+        else bool(is_cockpit_build_current(req_headers.get(COCKPIT_BUILD_HEADER)))
+    )
+    key = (viewer.tenant_id, viewer.user_id, request_id)
+    now = time.monotonic()
+    with _ADVISOR_TURN_LOCK:
+        stale = [
+            old_key
+            for old_key, record in _ADVISOR_TURN_RECORDS.items()
+            if record.done.is_set() and now - record.created_at > _ADVISOR_TURN_TTL_SECONDS
+        ]
+        for old_key in stale:
+            _ADVISOR_TURN_RECORDS.pop(old_key, None)
+        existing = _ADVISOR_TURN_RECORDS.get(key)
+        if existing is not None:
+            if existing.fingerprint != fingerprint:
+                raise HTTPException(409, "同一 request ID 不得用于不同提问或筛选条件")
+            if existing.role_context != ("", "", False, "") and existing.role_context != role_ctx:
+                raise HTTPException(
+                    409, "当前会话岗位或权限已变更，请使用新的 request ID 重新发起提问"
+                )
+            # 若前次为 429/502/503/504 临时失败或静态资源旧哈希降级且已刷新构建头，放行重新执行
+            if existing.done.is_set() and (
+                existing.error_status in _TRANSIENT_RETRYABLE_STATUSES
+                or (not existing.build_current and build_ok)
+            ):
+                _ADVISOR_TURN_RECORDS.pop(key, None)
+            else:
+                return existing, False
+        if len(_ADVISOR_TURN_RECORDS) >= _ADVISOR_TURN_RECORD_LIMIT:
+            completed = [key for key, item in _ADVISOR_TURN_RECORDS.items() if item.done.is_set()]
+            if not completed:
+                raise HTTPException(429, "进行中的参谋提问过多，请稍后重试")
+            oldest = min(completed, key=lambda k: _ADVISOR_TURN_RECORDS[k].created_at)
+            _ADVISOR_TURN_RECORDS.pop(oldest, None)
+        record = _AdvisorTurnRecord(
+            fingerprint=fingerprint,
+            created_at=now,
+            role_context=role_ctx,
+            build_current=build_ok,
+        )
+        _ADVISOR_TURN_RECORDS[key] = record
+        return record, True
+
+
+def _complete_advisor_turn(record: _AdvisorTurnRecord, result: AdvisorChatResponse) -> None:
+    record.response = result
+    record.done.set()
+
+
+def _fail_advisor_turn(
+    record: _AdvisorTurnRecord,
+    status: int,
+    message: str,
+    headers: Mapping[str, str] | None = None,
+) -> None:
+    record.error_status = status
+    record.error_message = message
+    record.error_headers = dict(headers or {})
+    record.done.set()
+
+
+def _await_advisor_turn(record: _AdvisorTurnRecord) -> AdvisorChatResponse:
+    if not record.done.wait(_ADVISOR_TURN_WAIT_SECONDS):
+        raise HTTPException(409, "相同提问仍在执行，请稍后使用同一 request ID 取回结果")
+    if record.error_status is not None:
+        raise HTTPException(
+            record.error_status, record.error_message, headers=record.error_headers
+        )
+    if record.response is None:
+        raise HTTPException(500, "参谋查询失败，请稍后重试")
+    return record.response
+
+
+def _acquire_advisor_turn_waiter() -> None:
+    if not _ADVISOR_TURN_WAITER_SLOTS.acquire(blocking=False):
+        raise HTTPException(
+            429,
+            "等待同一提问结果的请求过多，请稍后重试",
+            headers={"Retry-After": "1"},
+        )
+
+
+@contextlib.contextmanager
+def _advisor_turn_wait_scope() -> Iterator[None]:
+    _acquire_advisor_turn_waiter()
+    try:
+        yield
+    finally:
+        _ADVISOR_TURN_WAITER_SLOTS.release()
+
+
+def _advisor_turn_terminal_event(record: _AdvisorTurnRecord) -> dict[str, Any]:
+    try:
+        result = _await_advisor_turn(record)
+    except HTTPException as exc:
+        return {
+            "type": "error",
+            "status": exc.status_code,
+            "message": _http_detail_text(exc.detail),
+        }
+    return {"type": "final", "response": result.model_dump(mode="json")}
 
 
 def _http_detail_text(detail: Any) -> str:
@@ -2412,13 +2664,18 @@ def build_cockpit_router(
         event_sink: Callable[[dict[str, Any]], None] | None = None,
         allow_harness: bool = True,
         slot_preheld: bool = False,
+        request_context: _AdvisorRequestContext | None = None,
     ) -> AdvisorChatResponse:
         """参谋问答实现：同步 /chat 与流式 /chat/stream 共用同一条鉴权、限流与路由链路。
 
         - `event_sink`：非空时把 Harness 的 status / tool_start / tool_done 事件实时推给 SSE；
-        - `allow_harness`：流式入口在页面版本过期时置 False，绝不触发智能工具查账外发；
+        - `allow_harness`：是否允许 Pure Harness 候选；页面过期由 Pure 分支零外发提示刷新；
         - `slot_preheld`：流式入口已提前占用 advisor_request_slot（保证限流能返回真实 429）。
         """
+        request_context = request_context or _AdvisorRequestContext(
+            timeout_seconds=_advisor_harness.HARNESS_TOTAL_DEADLINE_SECONDS
+        )
+        request_context.check()
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         require_roles(viewer, ALL_ROLES, label="啄客AI 参谋问答")
         require_same_origin(request, require_csrf_header=True)
@@ -2448,6 +2705,245 @@ def build_cockpit_router(
         if _advisor_router.is_fictional_no_ledger_request(body.message):
             response.headers["Cache-Control"] = "no-store"
             return build_fictional_no_ledger_response(body.message, eff_viewer.role)
+
+        def _try_pure_harness_turn() -> AdvisorChatResponse | None:
+            channel = body.advisor_channel
+            harness_cfg = _advisor_harness.load_harness_settings(
+                eff_viewer.tenant_id, config_dir
+            )
+            utterance = _advisor_router.evaluate_utterance_channel_directives(body.message)
+            candidate = bool(
+                allow_harness
+                and harness_cfg.enabled
+                and harness_cfg.plaintext_consent
+                and channel in {"auto", "byok"}
+                and body.trigger_source != "user_confirmed"
+                and str(body.message or "").strip()
+                and not body.forbid_remote
+                and not utterance.forbid_remote
+                and not eff_viewer.is_demo
+                and not eff_viewer.read_only_token
+                and eff_viewer.auth_method == "session"
+                and not lens_switched
+                and eff_viewer.role != "sales"
+            )
+            if not candidate:
+                return None
+            pure_slot = (
+                contextlib.nullcontext()
+                if slot_preheld
+                else advisor_request_slot(eff_viewer.tenant_id, eff_viewer.user_id, client_ip)
+            )
+            def _load_pure_inputs() -> tuple[Any, CockpitFilters, Any] | None:
+                with rls_session(
+                    eff_viewer.tenant_id,
+                    eff_viewer.user_id,
+                    rls_role,
+                    engine=app_engine(),
+                    read_only=True,
+                    statement_timeout_ms=max(
+                        1,
+                        min(
+                            ADVISOR_STATEMENT_TIMEOUT_MS,
+                            int(request_context.remaining() * 1000),
+                        ),
+                    ),
+                ) as session:
+                    adv_cfg = _cloud_advisor.load_cloud_advisor_config(
+                        session, eff_viewer.tenant_id
+                    )
+                    preflight_ok, _preflight_code = (
+                        _advisor_harness.evaluate_harness_preflight(
+                            viewer=eff_viewer,
+                            authenticated_role=viewer.role,
+                            lens_switched=lens_switched,
+                            cfg=adv_cfg,
+                            harness_cfg=harness_cfg,
+                            config_dir=config_dir,
+                        )
+                    )
+                    if not preflight_ok:
+                        return None
+                    top_resolved = _resolve_from_query(session, eff_viewer, f)
+                    hydrated = hydrate_advisor_knowledge(
+                        session,
+                        tenant_id=eff_viewer.tenant_id,
+                        role=eff_viewer.role,
+                        intent="overview",
+                        as_of_date=date.fromisoformat(top_resolved.as_of_date),
+                        engine_mode="byok_harness",
+                    )
+                return adv_cfg, top_resolved, hydrated
+
+            with pure_slot:
+                loaded = request_context.run(_load_pure_inputs)
+                if loaded is None:
+                    return None
+                adv_cfg, top_resolved, hydrated = loaded
+                harness_scope = {
+                    key: value
+                    for key, value in {
+                        "period_start": top_resolved.period_start,
+                        "period_end": top_resolved.period_end,
+                        "as_of_date": top_resolved.as_of_date,
+                        "sku": top_resolved.sku,
+                        "category": top_resolved.category,
+                        "warehouse": top_resolved.warehouse,
+                        "dim_key": top_resolved.dim_key,
+                        "dim_node": top_resolved.dim_node,
+                    }.items()
+                    if value
+                }
+                pure_skeleton = AdvisorChatResponse(
+                    intent="harness_chat",
+                    intent_label="啄客AI 参谋",
+                    engine_mode="byok_harness",
+                    role=eff_viewer.role,
+                    role_label=_ROLE_LABELS.get(eff_viewer.role, ""),
+                    reply="",
+                    disclosure=f"账本有效截至 {top_resolved.as_of_date}",
+                    role_ontology_id=hydrated.ontology.role_id,
+                    role_title=hydrated.ontology.title,
+                    role_stance=hydrated.ontology.stance,
+                    role_boundaries=list(hydrated.ontology.mandate.forbidden_actions),
+                    route_decision="local_free",
+                )
+                object.__setattr__(
+                    pure_skeleton,
+                    "_authoritative_company_rules",
+                    tuple(hydrated.authoritative_company_rules),
+                )
+                raw_build = str(request.headers.get(COCKPIT_BUILD_HEADER) or "").strip()
+                if not is_cockpit_build_current(raw_build or None):
+                    expected_build = get_cockpit_build_hash()
+                    response.headers[COCKPIT_ASSETS_STALE_HEADER] = "1"
+                    response.headers[COCKPIT_BUILD_EXPECTED_HEADER] = expected_build
+                    response.headers["Cache-Control"] = "no-store"
+                    return pure_skeleton.model_copy(
+                        update={
+                            "reply": (
+                                "检测到当前浏览器缓存了旧版页面资源，请按 Ctrl+F5 "
+                                "（或 Cmd+Shift+R）刷新页面后继续对话。"
+                            ),
+                            "cloud_cta": {
+                                "kind": "client_assets_stale",
+                                "expected_build": expected_build,
+                                "message": "请刷新页面加载最新版参谋后再继续对话。",
+                            },
+                        }
+                    )
+                def _safe_pure_fallback(
+                    reason: str, trace: Any = (), executed: Any = ()
+                ) -> AdvisorChatResponse:
+                    try:
+                        request_context.check()
+                        return request_context.run(
+                            lambda: _advisor_harness._build_same_mode_safe_harness_response(
+                                pure_skeleton,
+                                reason,
+                                trace,
+                                executed,
+                                harness_scope,
+                                eff_viewer.role,
+                            )
+                        )
+                    except _advisor_harness._HarnessDeadline:
+                        return _advisor_harness._build_static_timeout_harness_response(
+                            pure_skeleton
+                        )
+
+                run_kwargs: dict[str, Any] = {
+                    "viewer": eff_viewer,
+                    "authenticated_role": viewer.role,
+                    "lens_switched": lens_switched,
+                    "cfg": adv_cfg,
+                    "harness_cfg": harness_cfg,
+                    "local_draft": pure_skeleton,
+                    "message": body.message,
+                    "chat_history": body.chat_history,
+                    "config_dir": config_dir,
+                    "toolset": _advisor_harness.build_harness_toolset(
+                        lambda: eff_viewer,
+                        config_dir=config_dir,
+                        engine=app_engine(),
+                        web_base_url=str(request.base_url).rstrip("/"),
+                        request_context=request_context,
+                    ),
+                    "scope_defaults": harness_scope,
+                    "request_context": request_context,
+                }
+                try:
+                    if event_sink is None:
+                        result = _advisor_harness.run_advisor_harness(**run_kwargs)
+                    else:
+                        streamed: AdvisorChatResponse | None = None
+                        for harness_ev in _advisor_harness.iter_advisor_harness_events(
+                            **run_kwargs
+                        ):
+                            if harness_ev.get("type") == "final":
+                                payload = harness_ev.get("response")
+                                if isinstance(payload, dict):
+                                    streamed = AdvisorChatResponse.model_validate(payload)
+                            else:
+                                with contextlib.suppress(Exception):
+                                    event_sink(harness_ev)
+                        if streamed is None:
+                            raise RuntimeError("harness_stream_without_final")
+                        result = streamed
+                except _advisor_harness._HarnessCancelled:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "Pure Harness 执行异常，返回同模式安全回复：%s", type(exc).__name__
+                    )
+                    reason = (
+                        str(exc)
+                        if "零外传" in str(exc) or "ZERO_EGRESS" in str(exc).upper()
+                        else "调用自配大模型失败"
+                    )
+                    result = _safe_pure_fallback(reason)
+                if not result.reply.strip():
+                    result = _safe_pure_fallback(
+                        result.disclosure or "智能工具查账未生效",
+                        result.tool_trace,
+                    )
+                response.headers["Cache-Control"] = "no-store"
+                return result.model_copy(update={"route_decision": "local_free"})
+
+        try:
+            pure_result = _try_pure_harness_turn()
+        except _advisor_harness._HarnessCancelled:
+            raise
+        except _advisor_harness._HarnessDeadline:
+            timeout_draft = AdvisorChatResponse(
+                intent="harness_chat",
+                intent_label="啄客AI 参谋",
+                engine_mode="byok_harness",
+                role=eff_viewer.role,
+                role_label=_ROLE_LABELS.get(eff_viewer.role, ""),
+                reply="",
+                disclosure="",
+                route_decision="local_free",
+            )
+            response.headers["Cache-Control"] = "no-store"
+            return _advisor_harness._build_static_timeout_harness_response(timeout_draft)
+        except AdvisorRateLimitError as exc:
+            raise HTTPException(
+                429,
+                str(exc),
+                headers={"Retry-After": str(exc.retry_after_seconds)},
+            ) from None
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except OperationalError as exc:
+            msg = str(exc).lower()
+            if "statement timeout" in msg or "canceling statement" in msg or "querycanceled" in msg:
+                raise HTTPException(504, "参谋查询超时，请缩小时间区间后重试") from None
+            raise
+        if pure_result is not None:
+            return pure_result
         req_now_ts = time.time()
         pre_turn_age_sec = _advisor_router.compute_turn_age_seconds(
             body.prev_turn_ts, now_ts=req_now_ts
@@ -4451,7 +4947,48 @@ def build_cockpit_router(
         body: AdvisorChatRequest,
         demo: int = 0,
     ) -> AdvisorChatResponse:
-        return _advisor_chat_impl(request, response, credentials, f, body, demo)
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, ALL_ROLES, label="啄客AI 参谋问答")
+        require_same_origin(request, require_csrf_header=True)
+        turn, owns_turn = _claim_advisor_turn(viewer, request, body)
+        if not owns_turn:
+            assert turn is not None
+            with _advisor_turn_wait_scope():
+                result = _await_advisor_turn(turn)
+            response.headers["Cache-Control"] = "no-store"
+            return result
+        try:
+            result = _advisor_chat_impl(request, response, credentials, f, body, demo)
+            if turn is not None:
+                _complete_advisor_turn(turn, result)
+        except HTTPException as exc:
+            if turn is not None:
+                _fail_advisor_turn(
+                    turn, exc.status_code, _http_detail_text(exc.detail), exc.headers
+                )
+            raise
+        except AdvisorRateLimitError as exc:
+            if turn is not None:
+                _fail_advisor_turn(
+                    turn,
+                    429,
+                    str(exc),
+                    {"Retry-After": str(exc.retry_after_seconds)},
+                )
+            raise
+        except Exception:
+            if turn is not None:
+                _fail_advisor_turn(turn, 500, "参谋查询失败，请稍后重试")
+            raise
+        finally:
+            if turn is not None and not turn.done.is_set():
+                if body.request_id:
+                    with _ADVISOR_TURN_LOCK:
+                        _ADVISOR_TURN_RECORDS.pop(
+                            (viewer.tenant_id, viewer.user_id, body.request_id), None
+                        )
+                _fail_advisor_turn(turn, 499, "参谋请求已中断")
+        return result
 
     @router.post("/api/workbench/advisor/chat/stream")
     def api_advisor_chat_stream(
@@ -4461,12 +4998,7 @@ def build_cockpit_router(
         body: AdvisorChatRequest,
         demo: int = 0,
     ) -> StreamingResponse:
-        """流式参谋问答（SSE）：与同步 /chat 共用同一实现与门禁。
-
-        鉴权、同源校验、并发槽/频控与页面版本判定都在响应开始前完成，失败返回真实 HTTP 状态码
-        （前端据此自动降级同步 /chat）；满足 Harness 条件时实时推 status / tool_start / tool_done，
-        否则直接执行原有同步问答，最后必推一条 final。
-        """
+        """流式参谋问答（SSE）：与同步 /chat 共用同一实现、门禁与 request ID 幂等记录。"""
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         require_roles(viewer, ALL_ROLES, label="啄客AI 参谋问答")
         require_same_origin(request, require_csrf_header=True)
@@ -4477,59 +5009,185 @@ def build_cockpit_router(
                 raise HTTPException(403, str(exc)) from None
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from None
+        turn, owns_turn = _claim_advisor_turn(viewer, request, body)
         client_ip = request.client.host if request.client else "unknown"
         build_current = bool(is_cockpit_build_current(request.headers.get(COCKPIT_BUILD_HEADER)))
-        slot = advisor_request_slot(viewer.tenant_id, viewer.user_id, client_ip)
-        try:
-            slot.__enter__()
-        except AdvisorRateLimitError as exc:
-            raise HTTPException(
-                429,
-                str(exc),
-                headers={"Retry-After": str(exc.retry_after_seconds)},
-            ) from None
+        stream_headers: dict[str, str] = {
+            "Cache-Control": "no-cache, no-store",
+            "X-Accel-Buffering": "no",
+        }
+        if not build_current:
+            expected_build = get_cockpit_build_hash()
+            stream_headers[COCKPIT_ASSETS_STALE_HEADER] = "1"
+            stream_headers[COCKPIT_BUILD_EXPECTED_HEADER] = expected_build
+        if not owns_turn:
+            assert turn is not None
+            if turn.done.is_set():
+                terminal = _advisor_turn_terminal_event(turn)
 
-        events: queue.Queue[dict[str, Any] | None] = queue.Queue()
+                def _completed_replay() -> Iterator[str]:
+                    yield _advisor_harness.format_sse_event(terminal)
+
+                return StreamingResponse(
+                    _completed_replay(), media_type="text/event-stream", headers=stream_headers
+                )
+            _acquire_advisor_turn_waiter()
+            waiter_cancelled = threading.Event()
+
+            def _waiting_replay() -> Iterator[str]:
+                deadline = time.monotonic() + _ADVISOR_TURN_WAIT_SECONDS
+                next_heartbeat = time.monotonic() + _SSE_HEARTBEAT_SECONDS
+                try:
+                    while not turn.done.is_set() and not waiter_cancelled.is_set():
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            yield _advisor_harness.format_sse_event(
+                                {
+                                    "type": "error",
+                                    "status": 409,
+                                    "message": (
+                                        "相同提问仍在执行，请稍后使用同一 request ID 取回结果"
+                                    ),
+                                }
+                            )
+                            return
+                        wait_seconds = min(
+                            0.1, remaining, max(0.001, next_heartbeat - time.monotonic())
+                        )
+                        if turn.done.wait(wait_seconds):
+                            break
+                        now = time.monotonic()
+                        if now >= next_heartbeat and not waiter_cancelled.is_set():
+                            yield ": keep-alive\n\n"
+                            next_heartbeat = now + _SSE_HEARTBEAT_SECONDS
+                    if not waiter_cancelled.is_set():
+                        yield _advisor_harness.format_sse_event(
+                            _advisor_turn_terminal_event(turn)
+                        )
+                finally:
+                    _ADVISOR_TURN_WAITER_SLOTS.release()
+
+            try:
+                replay_response = _AdvisorStreamingResponse(
+                    _waiting_replay(),
+                    media_type="text/event-stream",
+                    headers=stream_headers,
+                    on_disconnect=waiter_cancelled.set,
+                )
+            except BaseException:
+                _ADVISOR_TURN_WAITER_SLOTS.release()
+                raise
+            return replay_response
+        slot: Any = None
+        if owns_turn:
+            try:
+                slot = advisor_request_slot(viewer.tenant_id, viewer.user_id, client_ip)
+                slot.__enter__()
+            except AdvisorRateLimitError as exc:
+                if turn is not None:
+                    _fail_advisor_turn(
+                        turn, 429, str(exc), {"Retry-After": str(exc.retry_after_seconds)}
+                    )
+                raise HTTPException(
+                    429,
+                    str(exc),
+                    headers={"Retry-After": str(exc.retry_after_seconds)},
+                ) from None
+            except BaseException:
+                if turn is not None:
+                    _fail_advisor_turn(turn, 500, "参谋查询失败，请稍后重试")
+                raise
+
+        request_context = _AdvisorRequestContext(
+            timeout_seconds=_advisor_harness.HARNESS_TOTAL_DEADLINE_SECONDS
+        )
+        events = _SseEventBuffer()
 
         def _worker() -> None:
+            result: AdvisorChatResponse | None = None
+            failure: tuple[int, str, dict[str, str]] | None = None
+            terminal: dict[str, Any] | None = None
             try:
-                result = _advisor_chat_impl(
-                    request,
-                    Response(),
-                    credentials,
-                    f,
-                    body,
-                    demo,
-                    event_sink=events.put,
-                    allow_harness=build_current,
-                    slot_preheld=True,
-                )
-                events.put({"type": "final", "response": result.model_dump(mode="json")})
+                if owns_turn:
+                    result = _advisor_chat_impl(
+                        request,
+                        Response(),
+                        credentials,
+                        f,
+                        body,
+                        demo,
+                        event_sink=events.put,
+                        allow_harness=True,
+                        slot_preheld=True,
+                        request_context=request_context,
+                    )
+                else:
+                    assert turn is not None
+                    result = _await_advisor_turn(turn)
+                terminal = {"type": "final", "response": result.model_dump(mode="json")}
+            except _advisor_harness._HarnessCancelled:
+                failure = (499, "客户端已断开，本轮参谋查询已取消", {})
+                terminal = None
             except HTTPException as exc:
-                events.put(
-                    {
-                        "type": "error",
-                        "status": exc.status_code,
-                        "message": _http_detail_text(exc.detail),
-                    }
-                )
+                message = _http_detail_text(exc.detail)
+                failure = (exc.status_code, message, dict(exc.headers or {}))
+                terminal = {"type": "error", "status": exc.status_code, "message": message}
             except AdvisorRateLimitError as exc:
-                events.put({"type": "error", "status": 429, "message": str(exc)})
+                message = str(exc)
+                failure = (
+                    429,
+                    message,
+                    {"Retry-After": str(exc.retry_after_seconds)},
+                )
+                terminal = {"type": "error", "status": 429, "message": message}
             except PermissionError as exc:
-                events.put({"type": "error", "status": 403, "message": str(exc)})
+                message = str(exc)
+                failure = (403, message, {})
+                terminal = {"type": "error", "status": 403, "message": message}
             except Exception:
                 logger.warning("流式参谋问答异常，已通过 SSE error 事件告知前端", exc_info=True)
-                events.put({"type": "error", "status": 500, "message": "参谋查询失败，请稍后重试"})
+                message = "参谋查询失败，请稍后重试"
+                failure = (500, message, {})
+                terminal = {"type": "error", "status": 500, "message": message}
             finally:
-                events.put(None)
-                # 客户端中途断开也要等后台查询收尾后再释放并发槽，防止同一用户叠加请求
-                slot.__exit__(None, None, None)
+                try:
+                    if slot is not None:
+                        slot.__exit__(None, None, None)
+                finally:
+                    cancelled = request_context.cancelled.is_set()
+                    if owns_turn and turn is not None:
+                        if cancelled:
+                            _fail_advisor_turn(turn, 499, "客户端已断开，本轮参谋查询已取消")
+                        elif result is not None:
+                            _complete_advisor_turn(turn, result)
+                        else:
+                            error_status, error_message, error_headers = failure or (
+                                500,
+                                "参谋查询失败，请稍后重试",
+                                {},
+                            )
+                            _fail_advisor_turn(
+                                turn, error_status, error_message, error_headers
+                            )
+                    if cancelled:
+                        events.abort()
+                    else:
+                        events.finish(
+                            terminal
+                            or {
+                                "type": "error",
+                                "status": 500,
+                                "message": "参谋查询失败，请稍后重试",
+                            }
+                        )
 
-        # 并发槽已占用：Thread 创建/启动失败时工作协程不会执行上面的 finally，必须在此立即释放再上抛
         try:
             threading.Thread(target=_worker, name="advisor-chat-stream", daemon=True).start()
         except BaseException as exc:
-            slot.__exit__(type(exc), exc, exc.__traceback__)
+            if slot is not None:
+                slot.__exit__(type(exc), exc, exc.__traceback__)
+            if owns_turn and turn is not None:
+                _fail_advisor_turn(turn, 500, "参谋查询失败，请稍后重试")
             raise
 
         def _stream() -> Iterator[str]:
@@ -4543,15 +5201,12 @@ def build_cockpit_router(
                     break
                 yield _advisor_harness.format_sse_event(stream_ev)
 
-        stream_headers: dict[str, str] = {
-            "Cache-Control": "no-cache, no-store",
-            "X-Accel-Buffering": "no",
-        }
-        if not build_current:
-            expected_build = get_cockpit_build_hash()
-            stream_headers[COCKPIT_ASSETS_STALE_HEADER] = "1"
-            stream_headers[COCKPIT_BUILD_EXPECTED_HEADER] = expected_build
-        return StreamingResponse(_stream(), media_type="text/event-stream", headers=stream_headers)
+        return _AdvisorStreamingResponse(
+            _stream(),
+            media_type="text/event-stream",
+            headers=stream_headers,
+            on_disconnect=request_context.cancel,
+        )
 
     # ==========================================================================
     # 啄客AI 云端专家智囊团与客户自配模型（BYOK）专用接口（仅对话窗口登录态可见）
@@ -5038,6 +5693,10 @@ def build_cockpit_router(
             tenant_id=viewer.tenant_id, config_dir=config_dir
         )
         eff_mcp_url = body.mcp_base_url.strip() or str(promo.get("cloud_base_url") or "")
+        with http_readonly_rls_session(
+            viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
+        ) as session:
+            cfg = _cloud_advisor.load_cloud_advisor_config(session, viewer.tenant_id)
         try:
             view = _expert_membership.activate_or_renew_expert_membership(
                 tenant_id=viewer.tenant_id,
@@ -5046,6 +5705,8 @@ def build_cockpit_router(
                 mcp_base_url=eff_mcp_url,
                 consent_accepted=body.consent_accepted,
                 config_dir=config_dir,
+                cfg=cfg,
+                require_trusted_verify_host=True,
             )
         except _cloud_advisor.CloudAdvisorError as exc:
             raise HTTPException(exc.status_code, exc.message) from None

@@ -118,7 +118,7 @@ def create_shangmao_mcp_server(
     config_dir: Path | None = None,
     engine: Engine | None = None,
 ) -> MCPServer:
-    """构建商贸Bot 只读 MCPServer，注册 18 个确定性经营查询工具。
+    """构建商贸Bot 只读 MCPServer，注册 21 个确定性经营查询工具。
 
     鉴权铁律：
     - streamable-http 模式：每个 HTTP 请求均由 ShangmaoTokenVerifier 实时核验 Bearer Token；
@@ -389,7 +389,7 @@ def create_shangmao_mcp_server(
         store_key: str = "",
         as_of_date: str = "",
         canonical_sku: str = "",
-        credit_limit_cents: int | None = None,
+        scenario_credit_limit_yuan: float | None = None,
         business_posture: str = "unspecified",
         max_skills: int = 3,
     ) -> dict[str, Any]:
@@ -398,7 +398,7 @@ def create_shangmao_mcp_server(
             store_key=store_key,
             as_of_date=as_of_date,
             canonical_sku=canonical_sku,
-            credit_limit_cents=credit_limit_cents,
+            scenario_credit_limit_yuan=scenario_credit_limit_yuan,
             business_posture=business_posture,
             max_skills=max_skills,
         )
@@ -435,7 +435,7 @@ def create_shangmao_mcp_server(
 
     @server.tool(
         name="get_returns_analysis",
-        description="按商品与客户双维分析已确认退货、退货占比、折扣折让虚拟品和退货单据样本。",
+        description="按商品、客户与终端门店多维分析已确认退货、退货占比、折扣折让虚拟品和退货单据样本。",
     )
     @_surface_zero_egress
     def get_returns_analysis(
@@ -473,6 +473,7 @@ def create_shangmao_mcp_server(
         keyword: str = "",
         dim_node: str = "",
         top_n: int = 10,
+        entity_dim: str = "sku",
     ) -> dict[str, Any]:
         return toolset.get_profit_and_loss_ranking(
             period_start=period_start,
@@ -483,6 +484,55 @@ def create_shangmao_mcp_server(
             keyword=keyword,
             dim_node=dim_node,
             top_n=top_n,
+            entity_dim=entity_dim,
+        )
+
+    @server.tool(
+        name="get_distill_insights",
+        description=(
+            "商圈洞察：二批隔离、真实终端四象限、同行空白缺口与节雨排噪真掉单；"
+            "全集计数不受 limit 截断，sales 不可见。"
+        ),
+    )
+    @_surface_zero_egress
+    def get_distill_insights(
+        period_start: str = "",
+        period_end: str = "",
+        preset: str = "",
+        as_of_date: str = "",
+        focus: str = "all",
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        return toolset.get_distill_insights(
+            period_start=period_start,
+            period_end=period_end,
+            preset=preset,
+            as_of_date=as_of_date,
+            focus=focus,
+            limit=limit,
+        )
+
+    @server.tool(
+        name="get_target_and_rebate_progress",
+        description=(
+            "销售/进货目标达成、差额与厂投应收/申报/确认/实收及保本状态；"
+            "无目标或书面协议时诚实待核，全岗位按专属白名单返回。"
+        ),
+    )
+    @_surface_zero_egress
+    def get_target_and_rebate_progress(
+        period_start: str = "",
+        period_end: str = "",
+        preset: str = "",
+        as_of_date: str = "",
+        window_mode: Literal["mtd", "7d", "3d", "1d"] | None = None,
+    ) -> dict[str, Any]:
+        return toolset.get_target_and_rebate_progress(
+            period_start=period_start,
+            period_end=period_end,
+            preset=preset,
+            as_of_date=as_of_date,
+            window_mode=window_mode,
         )
 
     @server.tool(
@@ -569,6 +619,37 @@ def create_shangmao_mcp_server(
             period_start=period_start,
             period_end=period_end,
             as_of_date=as_of_date,
+        )
+
+    @server.tool(
+        name="get_roi_analysis",
+        description=(
+            "财务专属自费活动增量 ROI；复用活动/基期/T+N 确定性引擎，"
+            "泛财务或单品口径只返回范围与证据缺口。"
+        ),
+    )
+    @_surface_zero_egress
+    def get_roi_analysis(
+        analysis_scope: str = "general_financial",
+        campaign_id: str = "",
+        campaign_start: str = "",
+        campaign_end: str = "",
+        baseline_start: str = "",
+        baseline_end: str = "",
+        t_plus_days: int = 3,
+        product_ids: list[int] | None = None,
+        customer_ids: list[int] | None = None,
+    ) -> dict[str, Any]:
+        return toolset.get_roi_analysis(
+            analysis_scope=analysis_scope,
+            campaign_id=campaign_id,
+            campaign_start=campaign_start,
+            campaign_end=campaign_end,
+            baseline_start=baseline_start,
+            baseline_end=baseline_end,
+            t_plus_days=t_plus_days,
+            product_ids=product_ids,
+            customer_ids=customer_ids,
         )
 
     return server

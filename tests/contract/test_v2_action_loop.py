@@ -27,13 +27,27 @@ from shangmao.actions import (
 AS_OF = date(2026, 11, 20)
 
 
-def _seed_batch(session, tenant_id: str, suffix: str = "1") -> int:
+def _db_today_sh(session) -> date:
+    """读取 PostgreSQL 服务端 Asia/Shanghai 当日，与 0038/0039 核验触发器同源零时钟漂移。"""
+    val = session.scalar(text("SELECT (now() AT TIME ZONE 'Asia/Shanghai')::date"))
+    assert isinstance(val, date)
+    return val
+
+
+def _seed_batch(
+    session,
+    tenant_id: str,
+    suffix: str = "1",
+    *,
+    cutoff_date: date | None = None,
+) -> int:
+    eff_cutoff = f"{(cutoff_date or AS_OF).isoformat()}T00:00:00Z"
     bid = session.execute(
         text(
             "INSERT INTO sync_batches (tenant_id, data_cutoff_at, exporter_name, batch_hash)"
-            " VALUES (:t, '2026-11-20T00:00:00Z', 'test_exp', :h) RETURNING batch_id"
+            " VALUES (:t, CAST(:cutoff AS timestamptz), 'test_exp', :h) RETURNING batch_id"
         ),
-        {"t": tenant_id, "h": f"hash-{tenant_id}-{suffix}"},
+        {"t": tenant_id, "cutoff": eff_cutoff, "h": f"hash-{tenant_id}-{suffix}"},
     ).scalar()
     assert bid is not None
     return int(bid)
@@ -68,15 +82,29 @@ def _seed_customer_and_assignment(
 
 
 def _seed_payment(
-    session, tenant_id: str, batch_id: int, customer_id: int, doc_no: str
+    session,
+    tenant_id: str,
+    batch_id: int,
+    customer_id: int,
+    doc_no: str,
+    *,
+    biz_date: date | None = None,
 ) -> None:
+    eff_dt = (biz_date or AS_OF - timedelta(days=1)).isoformat()
     session.execute(
         text(
             "INSERT INTO std_payments"
             " (tenant_id, doc_no, business_date, posted_at, customer_id, amount_cents, batch_id)"
-            " VALUES (:t, :d, '2026-11-19', '2026-11-19T10:00:00Z', :cid, 500000, :b)"
+            " VALUES (:t, :d, CAST(:dt AS date), CAST(:ts AS timestamptz), :cid, 500000, :b)"
         ),
-        {"t": tenant_id, "d": doc_no, "cid": customer_id, "b": batch_id},
+        {
+            "t": tenant_id,
+            "d": doc_no,
+            "dt": eff_dt,
+            "ts": f"{eff_dt}T10:00:00Z",
+            "cid": customer_id,
+            "b": batch_id,
+        },
     )
 
 
@@ -95,10 +123,17 @@ def _seed_order(
             "INSERT INTO std_sales_orders"
             " (tenant_id, doc_no, business_date, posted_at, billing_customer_id,"
             "  delivery_store_id, is_reversal, batch_id)"
-            " VALUES (:t, :d, :dt, '2026-11-19T10:00:00Z', :cid, :cid, FALSE, :b)"
+            " VALUES (:t, :d, :dt, CAST(:ts AS timestamptz), :cid, :cid, FALSE, :b)"
             " RETURNING order_id"
         ),
-        {"t": tenant_id, "d": doc_no, "dt": biz_date, "cid": customer_id, "b": batch_id},
+        {
+            "t": tenant_id,
+            "d": doc_no,
+            "dt": biz_date,
+            "ts": f"{biz_date}T10:00:00Z",
+            "cid": customer_id,
+            "b": batch_id,
+        },
     ).scalar()
     assert oid is not None
     if product_id is not None:
@@ -181,9 +216,19 @@ class TestActionLoopAndThreeLevelVerification:
     def test_level_a_real_erp_verification_and_level_b_server_recompute(self, seed, as_role):
         t = seed.tenant_id
         with seed.session() as admin_s:
-            batch = _seed_batch(admin_s, t)
+            today_sh = _db_today_sh(admin_s)
+            pay_biz_dt = today_sh - timedelta(days=1)
+            pay_doc_no = f"PAY-{pay_biz_dt.strftime('%Y%m%d')}-01"
+            batch = _seed_batch(admin_s, t, cutoff_date=today_sh)
             c1 = _seed_customer_and_assignment(admin_s, t, name="测试门店甲", rep_user_id="rep-a")
-            _seed_payment(admin_s, t, batch, c1, "PAY-20261119-01")
+            _seed_payment(admin_s, t, batch, c1, pay_doc_no, biz_date=pay_biz_dt)
+            # 31 天前边界外旧单与行动创建前单据（锁死 30 天滑窗与创建日下界）
+            _seed_payment(
+                admin_s, t, batch, c1, "PAY-STALE-31D", biz_date=today_sh - timedelta(days=31)
+            )
+            _seed_payment(
+                admin_s, t, batch, c1, "PAY-BEFORE-ACT", biz_date=today_sh - timedelta(days=5)
+            )
             # 三年前旧单（Opus P1-2：不可用来冒充本期 A 级核验）
             admin_s.execute(
                 text(
@@ -204,7 +249,6 @@ class TestActionLoopAndThreeLevelVerification:
             ).scalar()
             assert sku09 is not None
             # 基期（today-27..today-14）1 单，观测期（today-13..today）2 单（绑定 SKU-09）
-            today_sh = datetime.now(ZoneInfo("Asia/Shanghai")).date()
             _seed_order(
                 admin_s, t, batch, c1, "SO-BASE-1",
                 (today_sh - timedelta(days=20)).isoformat(), product_id=int(sku09),
@@ -224,7 +268,7 @@ class TestActionLoopAndThreeLevelVerification:
             up = upsert_signal_event(
                 s,
                 t,
-                dedup_key="sf01:cust-101:2026-11",
+                dedup_key=f"sf01:cust-101:{today_sh.strftime('%Y-%m')}",
                 signal_code="sf_01",
                 entity_type="customer",
                 entity_id=str(c1),
@@ -241,10 +285,17 @@ class TestActionLoopAndThreeLevelVerification:
                 card_id="SC-07",
                 selected_option="opt_credit_hold_review",
                 owner_user_id="fin-1",
-                due_date=date(2026, 11, 22),
-                as_of_date=AS_OF,
+                due_date=today_sh + timedelta(days=2),
+                as_of_date=today_sh,
                 unlocked_capability_bits=set(),
             )
+            s.commit()
+        # 行动创建于 today_sh - 2d：昨日单据 pay_doc_no 合法，5 天前单据 PAY-BEFORE-ACT 必被拒
+        seed.backdate_action(
+            act_a.action_id,
+            f"{(today_sh - timedelta(days=2)).isoformat()}T00:00:00+08:00",
+        )
+        with as_role(t, "fin-1", "finance") as s:
             # 伪造不存在单号 -> 拒绝 level_a_erp_verified（Opus P1-2）
             with pytest.raises(ValueError, match="A 级核验失败"):
                 verify_and_close_action(
@@ -252,11 +303,11 @@ class TestActionLoopAndThreeLevelVerification:
                     t,
                     action_id=act_a.action_id,
                     closed_by="fin-1",
-                    as_of_date=AS_OF,
+                    as_of_date=today_sh,
                     evidence={
                         "erp_doc_nos": ["FAKE-PAY-999"],
                         "doc_type": "payment",
-                        "verified_at": "2026-11-20",
+                        "verified_at": today_sh.isoformat(),
                     },
                 )
             # 未来核验日期 -> 拒绝（Opus P1-2）
@@ -266,38 +317,39 @@ class TestActionLoopAndThreeLevelVerification:
                     t,
                     action_id=act_a.action_id,
                     closed_by="fin-1",
-                    as_of_date=AS_OF,
+                    as_of_date=today_sh,
                     evidence={
-                        "erp_doc_nos": ["PAY-20261119-01"],
+                        "erp_doc_nos": [pay_doc_no],
                         "doc_type": "payment",
-                        "verified_at": "2026-12-30",
+                        "verified_at": (today_sh + timedelta(days=10)).isoformat(),
                     },
                 )
-            # 三年前旧单号 -> 超出真实单据业务日期 30 天窗，拒绝（Opus P1-2）
-            with pytest.raises(ValueError, match="有效业务日期窗"):
-                verify_and_close_action(
-                    s,
-                    t,
-                    action_id=act_a.action_id,
-                    closed_by="fin-1",
-                    as_of_date=AS_OF,
-                    evidence={
-                        "erp_doc_nos": ["PAY-OLD-2023"],
-                        "doc_type": "payment",
-                        "verified_at": "2026-11-20",
-                    },
-                )
+            # 三年前旧单、31 天超窗单、早于行动创建日单 -> 均拒绝（Opus P1-2 / WO-54 W1-P2-4）
+            for invalid_doc in ("PAY-OLD-2023", "PAY-STALE-31D", "PAY-BEFORE-ACT"):
+                with pytest.raises(ValueError, match="有效业务日期窗"):
+                    verify_and_close_action(
+                        s,
+                        t,
+                        action_id=act_a.action_id,
+                        closed_by="fin-1",
+                        as_of_date=today_sh,
+                        evidence={
+                            "erp_doc_nos": [invalid_doc],
+                            "doc_type": "payment",
+                            "verified_at": today_sh.isoformat(),
+                        },
+                    )
             # 真实存在单号 -> 成功关闭并自动关闭原信号
             closed_a = verify_and_close_action(
                 s,
                 t,
                 action_id=act_a.action_id,
                 closed_by="fin-1",
-                as_of_date=AS_OF,
+                as_of_date=today_sh,
                 evidence={
-                    "erp_doc_nos": ["PAY-20261119-01"],
+                    "erp_doc_nos": [pay_doc_no],
                     "doc_type": "payment",
-                    "verified_at": "2026-11-20",
+                    "verified_at": today_sh.isoformat(),
                     "extra_forged_key": "must_be_stripped",
                 },
             )
@@ -310,7 +362,7 @@ class TestActionLoopAndThreeLevelVerification:
             up_again = upsert_signal_event(
                 s,
                 t,
-                dedup_key="sf01:cust-101:2026-11",
+                dedup_key=f"sf01:cust-101:{today_sh.strftime('%Y-%m')}",
                 signal_code="sf_01",
                 entity_type="customer",
                 entity_id=str(c1),
@@ -384,11 +436,14 @@ class TestActionLoopAndThreeLevelVerification:
     def test_opus_p0_cross_role_action_never_prematurely_closes_signal(self, seed, as_role):
         """Opus P0-2：ops 关闭自己名下行动时，scm 仍有开放行动，绝不得提前关闭原信号。"""
         t = seed.tenant_id
+        with seed.session() as admin_s:
+            today_sh = _db_today_sh(admin_s)
+        po_doc_no = f"PO-{today_sh.strftime('%Y%m%d')}-01"
         with as_role(t, "boss-1", "boss") as s:
             up = upsert_signal_event(
                 s,
                 t,
-                dedup_key="s1:sku-hot:2026-11",
+                dedup_key=f"s1:sku-hot:{today_sh.strftime('%Y-%m')}",
                 signal_code="S1",
                 entity_type="product",
                 entity_id="SKU-HOT",
@@ -404,8 +459,8 @@ class TestActionLoopAndThreeLevelVerification:
                 selected_option="opt_emergency_po",
                 owner_user_id="scm-1",
                 owner_role_override="scm",
-                due_date=date(2026, 11, 23),
-                as_of_date=AS_OF,
+                due_date=today_sh + timedelta(days=3),
+                as_of_date=today_sh,
                 unlocked_capability_bits={"net_sales_ready", "inventory_ready"},
             )
             a_ops = create_action_from_signal(
@@ -416,15 +471,15 @@ class TestActionLoopAndThreeLevelVerification:
                 selected_option="opt_temp_allocation_cap",
                 owner_user_id="ops-1",
                 owner_role_override="ops",
-                due_date=date(2026, 11, 23),
-                as_of_date=AS_OF,
+                due_date=today_sh + timedelta(days=3),
+                as_of_date=today_sh,
                 unlocked_capability_bits={"net_sales_ready", "inventory_ready"},
             )
             assert a_scm.action_id != a_ops.action_id
 
         # 造真实采购单及目标 SKU 明细行以供 A 级核验
         with seed.session() as admin_s:
-            batch = _seed_batch(admin_s, t, "po")
+            batch = _seed_batch(admin_s, t, "po", cutoff_date=today_sh)
             p_hot = admin_s.execute(
                 text(
                     "INSERT INTO std_products (tenant_id, sku, name, base_category)"
@@ -436,10 +491,16 @@ class TestActionLoopAndThreeLevelVerification:
                 text(
                     "INSERT INTO std_purchase_orders"
                     " (tenant_id, doc_no, business_date, posted_at, supplier_name, batch_id)"
-                    " VALUES (:t, 'PO-20261120-01', '2026-11-20',"
-                    "  '2026-11-20T09:00:00Z', '测试厂家', :b) RETURNING po_id"
+                    " VALUES (:t, :doc, CAST(:dt AS date),"
+                    "  CAST(:ts AS timestamptz), '测试厂家', :b) RETURNING po_id"
                 ),
-                {"t": t, "b": batch},
+                {
+                    "t": t,
+                    "doc": po_doc_no,
+                    "dt": today_sh.isoformat(),
+                    "ts": f"{today_sh.isoformat()}T09:00:00Z",
+                    "b": batch,
+                },
             ).scalar_one()
             admin_s.execute(
                 text(
@@ -459,11 +520,11 @@ class TestActionLoopAndThreeLevelVerification:
                 t,
                 action_id=a_ops.action_id,
                 closed_by="ops-1",
-                as_of_date=AS_OF,
+                as_of_date=today_sh,
                 evidence={
-                    "erp_doc_nos": ["PO-20261120-01"],
+                    "erp_doc_nos": [po_doc_no],
                     "doc_type": "purchase_order",
-                    "verified_at": "2026-11-20",
+                    "verified_at": today_sh.isoformat(),
                 },
             )
             assert res.signal_closed is False
@@ -634,15 +695,16 @@ class TestActionLoopAndThreeLevelVerification:
 
         # 6) 业务员可把自己的 C 级行动核验关闭（白名单剥离伪造 erp_doc_nos）
         with seed.session() as admin_s:
+            today_sh = _db_today_sh(admin_s)
             c_act_id = admin_s.execute(
                 text(
                     "INSERT INTO act_action_records"
                     " (tenant_id, signal_id, card_id, selected_option, owner_role,"
                     "  owner_user_id, status, verification_level, due_date)"
                     " VALUES (:t, :sid, 'SC-CUSTOM-C', 'opt_order_and_ar_check', 'sales',"
-                    "  'rep-a', 'open', 'C_owner_report', '2026-11-26') RETURNING action_id"
+                    "  'rep-a', 'open', 'C_owner_report', CAST(:due AS date)) RETURNING action_id"
                 ),
-                {"t": t, "sid": sig_id},
+                {"t": t, "sid": sig_id, "due": (today_sh + timedelta(days=6)).isoformat()},
             ).scalar()
             admin_s.commit()
 
@@ -652,7 +714,7 @@ class TestActionLoopAndThreeLevelVerification:
                 t,
                 action_id=int(c_act_id),
                 closed_by="rep-a",
-                as_of_date=AS_OF,
+                as_of_date=today_sh,
                 evidence={
                     "report_summary": "门店因装修停业一周，周五恢复进货",
                     "reported_by": "rep-a",
@@ -809,10 +871,13 @@ class TestFableCodexWO02SecurityHardening:
     def test_fable_p0_1_p0_2_p0_3_p1_5_p1_6_db_hardening(self, seed, as_role):
         t = seed.tenant_id
         with seed.session() as admin_s:
-            batch = _seed_batch(admin_s, t, "sec")
+            today_sh = _db_today_sh(admin_s)
+            due_str = (today_sh + timedelta(days=8)).isoformat()
+            b_created_ts = f"{(today_sh - timedelta(days=13)).isoformat()}T00:00:00+08:00"
+            batch = _seed_batch(admin_s, t, "sec", cutoff_date=today_sh)
             c_a = _seed_customer_and_assignment(admin_s, t, name="片区甲店", rep_user_id="rep-a")
             c_b = _seed_customer_and_assignment(admin_s, t, name="片区乙店", rep_user_id="rep-b")
-            _seed_payment(admin_s, t, batch, c_b, "PAY-OTHER-CUST")
+            _seed_payment(admin_s, t, batch, c_b, "PAY-OTHER-CUST", biz_date=today_sh)
             sig_fin = admin_s.execute(
                 text(
                     "INSERT INTO sig_signal_events"
@@ -839,9 +904,10 @@ class TestFableCodexWO02SecurityHardening:
                     " (tenant_id, signal_id, card_id, selected_option, owner_role,"
                     "  owner_user_id, billing_customer_id, status, verification_level, due_date)"
                     " VALUES (:t, :sid, 'SC-CUSTOM-A', 'opt_order_and_ar_check', 'sales',"
-                    "  'rep-a', :ca, 'open', 'A_direct_erp_doc', '2026-11-28') RETURNING action_id"
+                    "  'rep-a', :ca, 'open', 'A_direct_erp_doc', CAST(:due AS date))"
+                    " RETURNING action_id"
                 ),
-                {"t": t, "sid": sig_s5, "ca": c_a},
+                {"t": t, "sid": sig_s5, "ca": c_a, "due": due_str},
             ).scalar()
             a_sales_level_b = admin_s.execute(
                 text(
@@ -850,11 +916,17 @@ class TestFableCodexWO02SecurityHardening:
                     "  owner_user_id, billing_customer_id, status, verification_level,"
                     "  due_date, created_at)"
                     " VALUES (:t, :sid, 'SC-05', 'opt_rep_visit', 'sales',"
-                    "  'rep-a', :ca, 'open', 'B_indirect_observation', '2026-11-28',"
-                    "  '2026-11-07T00:00:00+08:00')"
+                    "  'rep-a', :ca, 'open', 'B_indirect_observation', CAST(:due AS date),"
+                    "  CAST(:created_ts AS timestamptz))"
                     " RETURNING action_id"
                 ),
-                {"t": t, "sid": sig_s5, "ca": c_a},
+                {
+                    "t": t,
+                    "sid": sig_s5,
+                    "ca": c_a,
+                    "due": due_str,
+                    "created_ts": b_created_ts,
+                },
             ).scalar()
             admin_s.execute(
                 text(
@@ -862,10 +934,15 @@ class TestFableCodexWO02SecurityHardening:
                     " (tenant_id, batch_id, domain, business_date, status)"
                     " SELECT :t, :b, 'sales_lines', d::date, 'complete'"
                     " FROM generate_series("
-                    "   DATE '2026-10-20', DATE '2026-11-25', INTERVAL '1 day'"
+                    "   CAST(:d0 AS date), CAST(:d1 AS date), INTERVAL '1 day'"
                     " ) AS d"
                 ),
-                {"t": t, "b": batch},
+                {
+                    "t": t,
+                    "b": batch,
+                    "d0": (today_sh - timedelta(days=30)).isoformat(),
+                    "d1": (today_sh + timedelta(days=5)).isoformat(),
+                },
             )
             admin_s.commit()
 
@@ -888,12 +965,13 @@ class TestFableCodexWO02SecurityHardening:
                 text(
                     "SELECT fn_sales_create_own_action("
                     " :t, :sid, 'SC-05', 'opt_rep_visit', 'B_indirect_observation',"
-                    " '2026-11-28', :other_bc)"
+                    " CAST(:due AS date), :other_bc)"
                 ),
-                {"t": t, "sid": sig_s5, "other_bc": c_b},
+                {"t": t, "sid": sig_s5, "due": due_str, "other_bc": c_b},
             )
 
         # 3) Fable P0-2 + P1-6：pg_temp 影子表与直调 fn_sales_update_own_action 伪造 -> DB 拦截
+        today_iso = today_sh.isoformat()
         with as_role(t, "rep-a", "sales") as s:
             s.execute(
                 text(
@@ -918,7 +996,8 @@ class TestFableCodexWO02SecurityHardening:
                             "aid": a_sales_level_a,
                             "ev": (
                                 f'{{"erp_doc_nos":["{fake_doc}"],"doc_type":"payment",'
-                                '"verified_at":"2026-11-20","confidence_tier":"level_a_erp_verified"}'
+                                f'"verified_at":"{today_iso}",'
+                                '"confidence_tier":"level_a_erp_verified"}'
                             ),
                         },
                     )
@@ -935,7 +1014,7 @@ class TestFableCodexWO02SecurityHardening:
                         "ev": (
                             '{"metric_key":"order_count","observation_window_days":14,'
                             '"baseline_value":0,"observed_value":88,'
-                            '"computed_by_server":true,"as_of_date":"2026-11-20",'
+                            f'"computed_by_server":true,"as_of_date":"{today_iso}",'
                             '"confidence_tier":"level_b_indirect_observation"}'
                         ),
                     },
@@ -951,11 +1030,11 @@ class TestFableCodexWO02SecurityHardening:
                 t,
                 action_id=int(a_sales_level_a),
                 closed_by="fin-1",
-                as_of_date=AS_OF,
+                as_of_date=today_sh,
                 evidence={
                     "erp_doc_nos": ["PAY-OTHER-CUST"],
                     "doc_type": "payment",
-                    "verified_at": "2026-11-20",
+                    "verified_at": today_iso,
                 },
             )
 
@@ -1180,11 +1259,13 @@ class TestFableCodexWO02SecurityHardening:
             admin_s.commit()
 
         # 1) Codex #1：smb_staff 直写 SQL 伪造不存在 ERP 单号 -> BEFORE UPDATE 触发器阻断
+        today_iso = today_sh.isoformat()
         with as_role(t, "fin-1", "finance") as s:
             act_fin_a = create_action_from_signal(
                 s, t, signal_id=int(sig_fin), card_id="SC-08",
                 selected_option="opt_match_unallocated", owner_user_id="fin-1",
-                due_date=date(2026, 11, 25), as_of_date=AS_OF, unlocked_capability_bits=set(),
+                due_date=today_sh + timedelta(days=5), as_of_date=today_sh,
+                unlocked_capability_bits=set(),
             )
             with pytest.raises(IntegrityError, match="Level A ERP document"), s.begin_nested():
                 s.execute(
@@ -1198,7 +1279,8 @@ class TestFableCodexWO02SecurityHardening:
                         "aid": act_fin_a.action_id,
                         "ev": (
                             '{"erp_doc_nos":["NONEXISTENT-999"],"doc_type":"payment",'
-                            '"verified_at":"2026-11-20","confidence_tier":"level_a_erp_verified"}'
+                            f'"verified_at":"{today_iso}",'
+                            '"confidence_tier":"level_a_erp_verified"}'
                         ),
                     },
                 )
@@ -1215,7 +1297,8 @@ class TestFableCodexWO02SecurityHardening:
                         "aid": act_fin_a.action_id,
                         "ev": (
                             '{"erp_doc_nos":[null],"doc_type":"sales_order",'
-                            '"verified_at":"2026-11-20","confidence_tier":"level_a_erp_verified"}'
+                            f'"verified_at":"{today_iso}",'
+                            '"confidence_tier":"level_a_erp_verified"}'
                         ),
                     },
                 )
@@ -1337,56 +1420,56 @@ class TestFableCodexWO02SecurityHardening:
                 # 双缺
                 (
                     '{"confidence_tier":"level_b_indirect_observation",'
-                    '"computed_by_server":true,"as_of_date":"2026-11-20",'
+                    f'"computed_by_server":true,"as_of_date":"{today_iso}",'
                     '"observation_window_days":7,"metric_key":"order_count"}'
                 ),
                 # 单缺 baseline_value
                 (
                     '{"confidence_tier":"level_b_indirect_observation",'
-                    '"computed_by_server":true,"as_of_date":"2026-11-20",'
+                    f'"computed_by_server":true,"as_of_date":"{today_iso}",'
                     '"observation_window_days":7,"metric_key":"order_count",'
                     '"observed_value":0}'
                 ),
                 # 单缺 observed_value
                 (
                     '{"confidence_tier":"level_b_indirect_observation",'
-                    '"computed_by_server":true,"as_of_date":"2026-11-20",'
+                    f'"computed_by_server":true,"as_of_date":"{today_iso}",'
                     '"observation_window_days":7,"metric_key":"order_count",'
                     '"baseline_value":0}'
                 ),
                 # JSON null baseline_value / observed_value / window / confidence_tier
                 (
                     '{"confidence_tier":"level_b_indirect_observation",'
-                    '"computed_by_server":true,"as_of_date":"2026-11-20",'
+                    f'"computed_by_server":true,"as_of_date":"{today_iso}",'
                     '"observation_window_days":7,"metric_key":"order_count",'
                     '"baseline_value":null,"observed_value":0}'
                 ),
                 (
                     '{"confidence_tier":"level_b_indirect_observation",'
-                    '"computed_by_server":true,"as_of_date":"2026-11-20",'
+                    f'"computed_by_server":true,"as_of_date":"{today_iso}",'
                     '"observation_window_days":7,"metric_key":"order_count",'
                     '"baseline_value":0,"observed_value":null}'
                 ),
                 (
                     '{"confidence_tier":"level_b_indirect_observation",'
-                    '"computed_by_server":true,"as_of_date":"2026-11-20",'
+                    f'"computed_by_server":true,"as_of_date":"{today_iso}",'
                     '"observation_window_days":null,"metric_key":"order_count",'
                     '"baseline_value":0,"observed_value":0}'
                 ),
                 # 缺 observation_window_days / 缺 confidence_tier / confidence_tier 为 null
                 (
                     '{"confidence_tier":"level_b_indirect_observation",'
-                    '"computed_by_server":true,"as_of_date":"2026-11-20",'
+                    f'"computed_by_server":true,"as_of_date":"{today_iso}",'
                     '"metric_key":"order_count","baseline_value":0,"observed_value":0}'
                 ),
                 (
-                    '{"computed_by_server":true,"as_of_date":"2026-11-20",'
+                    f'{{"computed_by_server":true,"as_of_date":"{today_iso}",'
                     '"observation_window_days":7,"metric_key":"order_count",'
                     '"baseline_value":0,"observed_value":0}'
                 ),
                 (
                     '{"confidence_tier":null,'
-                    '"computed_by_server":true,"as_of_date":"2026-11-20",'
+                    f'"computed_by_server":true,"as_of_date":"{today_iso}",'
                     '"observation_window_days":7,"metric_key":"order_count",'
                     '"baseline_value":0,"observed_value":0}'
                 ),
@@ -1405,3 +1488,105 @@ class TestFableCodexWO02SecurityHardening:
                 evidence={"metric_key": "return_count", "observation_window_days": 14},
             )
             assert closed_ok.action.verification_evidence["observed_value"] == 0.0
+
+    @pytest.mark.parametrize(
+        "anchor_today",
+        [
+            date(2026, 12, 20),  # 30 天前为 11-20（原跨月边界失火日）
+            date(2026, 12, 31),  # 年末边界
+            date(2027, 1, 1),    # 跨年首日（30 天前为上年 12-02）
+            date(2027, 3, 1),    # 跨平年 2 月首日（30 天前为 01-30）
+        ],
+    )
+    def test_level_a_dynamic_window_cross_day_month_year_determinism(
+        self, seed, as_role, anchor_today: date
+    ):
+        """跨日/跨月/跨年后同一相对夹具确定性回归：精确锁死 T-30 放行、T-31 拒绝与创建日锚点。"""
+        from shangmao.actions.loop import _verify_level_a_docs_in_db
+
+        t = seed.tenant_id
+        tag = anchor_today.strftime("%Y%m%d")
+        with seed.session() as admin_s:
+            batch = _seed_batch(admin_s, t, f"roll-{tag}", cutoff_date=anchor_today)
+            c1 = _seed_customer_and_assignment(
+                admin_s, t, name=f"跨期测试店-{tag}", rep_user_id="rep-a"
+            )
+            _seed_payment(
+                admin_s, t, batch, c1, f"PAY-T30-{tag}", biz_date=anchor_today - timedelta(days=30)
+            )
+            _seed_payment(
+                admin_s, t, batch, c1, f"PAY-T31-{tag}", biz_date=anchor_today - timedelta(days=31)
+            )
+            _seed_payment(
+                admin_s, t, batch, c1, f"PAY-T05-{tag}", biz_date=anchor_today - timedelta(days=5)
+            )
+            _seed_payment(
+                admin_s, t, batch, c1, f"PAY-T01-{tag}", biz_date=anchor_today - timedelta(days=1)
+            )
+            admin_s.commit()
+
+        created_30d = datetime.combine(
+            anchor_today - timedelta(days=30),
+            datetime.min.time(),
+            tzinfo=ZoneInfo("Asia/Shanghai"),
+        )
+        created_2d = datetime.combine(
+            anchor_today - timedelta(days=2),
+            datetime.min.time(),
+            tzinfo=ZoneInfo("Asia/Shanghai"),
+        )
+        with as_role(t, "fin-1", "finance") as s:
+            # 恰好第 30 天内单据放行，第 31 天单据拒绝
+            ok_30 = _verify_level_a_docs_in_db(
+                s,
+                t,
+                "payment",
+                [f"PAY-T30-{tag}"],
+                as_of_date=anchor_today,
+                entity_type="customer",
+                entity_id=str(c1),
+                action_created_at=created_30d,
+                signal_code="sf_01",
+                server_today=anchor_today,
+            )
+            assert ok_30["verified_count"] == 1
+            with pytest.raises(ValueError, match="有效业务日期窗"):
+                _verify_level_a_docs_in_db(
+                    s,
+                    t,
+                    "payment",
+                    [f"PAY-T31-{tag}"],
+                    as_of_date=anchor_today,
+                    entity_type="customer",
+                    entity_id=str(c1),
+                    action_created_at=created_30d,
+                    signal_code="sf_01",
+                    server_today=anchor_today,
+                )
+            # 行动创建于 T-2 时，T-5 单据即使在 30 天内也必须拒绝，T-1 单据放行
+            with pytest.raises(ValueError, match="有效业务日期窗"):
+                _verify_level_a_docs_in_db(
+                    s,
+                    t,
+                    "payment",
+                    [f"PAY-T05-{tag}"],
+                    as_of_date=anchor_today,
+                    entity_type="customer",
+                    entity_id=str(c1),
+                    action_created_at=created_2d,
+                    signal_code="sf_01",
+                    server_today=anchor_today,
+                )
+            ok_1 = _verify_level_a_docs_in_db(
+                s,
+                t,
+                "payment",
+                [f"PAY-T01-{tag}"],
+                as_of_date=anchor_today,
+                entity_type="customer",
+                entity_id=str(c1),
+                action_created_at=created_2d,
+                signal_code="sf_01",
+                server_today=anchor_today,
+            )
+            assert ok_1["verified_count"] == 1

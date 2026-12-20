@@ -1,4 +1,4 @@
-"""WO-60 Track A：18 工具注册、参数/权限与三态输出的轻量单测。"""
+"""WO-60/63：21 工具注册、参数/权限与三态输出的轻量单测。"""
 
 from __future__ import annotations
 
@@ -34,6 +34,9 @@ _NEW_TOOLS = {
     "get_sales_rep_performance",
     "compare_periods_or_entities",
     "get_data_completeness_audit",
+    "get_distill_insights",
+    "get_target_and_rebate_progress",
+    "get_roi_analysis",
 }
 _ALL_TOOLS = set(ALL_MCP_TOOL_NAMES)
 
@@ -75,7 +78,7 @@ def _allow_egress(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(tools_module, "is_zero_egress_locked", lambda *_args: (False, ""))
 
 
-def test_server_registers_exact_18_read_only_tools() -> None:
+def test_server_registers_exact_21_read_only_tools() -> None:
     server = create_shangmao_mcp_server(stdio_token="not-used-for-list", enable_http_auth=False)
     listed = asyncio.run(server.list_tools())
     assert {tool.name for tool in listed} == _ALL_TOOLS
@@ -110,7 +113,9 @@ def test_new_tool_enum_validation_happens_before_db(
 
 
 @pytest.mark.parametrize("role", ["ops", "sales"])
-@pytest.mark.parametrize("method", ["get_profit_and_loss_ranking", "get_ar_and_fee_summary"])
+@pytest.mark.parametrize(
+    "method", ["get_profit_and_loss_ranking", "get_ar_and_fee_summary", "get_roi_analysis"]
+)
 def test_finance_tools_hard_deny_non_finance_before_db(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -144,6 +149,9 @@ def test_all_new_tools_zero_egress_block_before_db(
         ("get_sales_rep_performance", {}),
         ("compare_periods_or_entities", {"mode": "period_mom"}),
         ("get_data_completeness_audit", {}),
+        ("get_distill_insights", {}),
+        ("get_target_and_rebate_progress", {}),
+        ("get_roi_analysis", {"analysis_scope": "general_financial"}),
     ]
     for method, kwargs in calls:
         with pytest.raises(ZeroEgressBlockedError, match=r"^ZERO_EGRESS_BLOCKED"):

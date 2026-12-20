@@ -106,6 +106,7 @@ class _FakeToolset:
             "data": {
                 "summary": {
                     "returns_cents": 37427660,
+                    "net_sales_cents": 100000000,
                     "return_rate_pct": 12.5,
                     "return_doc_count": 7,
                 },
@@ -147,6 +148,45 @@ def _parse_sse(text: str) -> list[tuple[str, dict[str, Any]]]:
     return frames
 
 
+def _automatic_plan(queue: list[Any]) -> dict[str, Any]:
+    if queue and isinstance(queue[0], dict):
+        choices = queue[0].get("choices")
+        message = choices[0].get("message", {}) if isinstance(choices, list) and choices else {}
+        content = str(message.get("content") or "").strip()
+        if content and not any(char.isdigit() for char in content):
+            return {
+                "metric": "conversation",
+                "entity_dim": "company",
+                "period": dict(QPARAMS),
+                "scope": {},
+                "evidence_required": [],
+                "relevant_tools": [],
+                "clarification_question": "",
+            }
+    tool_names: list[str] = []
+    for reply in queue:
+        if not isinstance(reply, dict):
+            continue
+        choices = reply.get("choices")
+        message = choices[0].get("message", {}) if isinstance(choices, list) and choices else {}
+        for call in message.get("tool_calls") or []:
+            name = str(call.get("function", {}).get("name") or "")
+            if (
+                name in advisor_harness.ALL_TOOL_SPECS
+                or name in advisor_harness.EXPERT_MCP_TOOL_SPECS
+            ) and name not in tool_names:
+                tool_names.append(name)
+    return {
+        "metric": "roi" if "get_roi_analysis" in tool_names else "net_sales",
+        "entity_dim": "company",
+        "period": dict(QPARAMS),
+        "scope": {},
+        "evidence_required": ["ledger_fact"],
+        "relevant_tools": tool_names,
+        "clarification_question": "",
+    }
+
+
 def _install_harness_driver(
     monkeypatch: pytest.MonkeyPatch,
     replies: list[Any],
@@ -159,6 +199,22 @@ def _install_harness_driver(
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request)
+        body = json.loads(request.content or b"{}")
+        if body.get("response_format") == {"type": "json_object"}:
+            first_text = ""
+            if queue and isinstance(queue[0], dict):
+                choices = queue[0].get("choices")
+                if isinstance(choices, list) and choices:
+                    first_text = str(choices[0].get("message", {}).get("content") or "")
+            if not ('"metric"' in first_text or "relevant_tools" in first_text):
+                plan_queue = queue
+                if queue and callable(queue[0]):
+                    preview = queue[0](request)
+                    if isinstance(preview, dict):
+                        plan_queue = [preview]
+                return httpx.Response(
+                    200, json=_text_round(json.dumps(_automatic_plan(plan_queue)))
+                )
         # 可调用项（按请求内容生成回复的「诚实模型」）常驻，不被消费
         if queue and callable(queue[0]):
             nxt: Any = queue[0]
@@ -502,7 +558,7 @@ def test_chat_routes_to_harness_when_enabled_and_streams_tool_progress(
         assert data["reply"] == "本期净销售额 ¥11,987.90，共 37 单。"
         assert [t["tool"] for t in data["tool_trace"]] == ["get_company_overview"]
         assert data["tool_trace"][0]["ok"] is True
-        assert {m["label"] for m in data["metrics"]} >= {"净销售额", "订单量"}
+        assert data["metrics"] == []
         assert "自有大模型智能工具查账（deepseek-chat" in data["disclosure"]
         assert harness_calls["run"] == 1 and harness_calls["iter"] == 0
         assert legacy["byok"] == 0
@@ -560,7 +616,7 @@ def test_chat_routes_to_harness_when_enabled_and_streams_tool_progress(
         assert audit_data["engine_mode"] == "byok_harness", audit_data
         assert "get_data_completeness_audit" in ts.names
         assert [t["tool"] for t in audit_data["tool_trace"]] == ["get_data_completeness_audit"]
-        assert len(seen) == before + 2, "盘点类提问外发给自配模型并完成一轮工具调用"
+        assert len(seen) == before + 3, "盘点类提问先规划，再完成一轮工具调用"
         assert harness_calls == {"run": 2, "iter": 1}
         assert legacy["byok"] == 0
 
@@ -667,7 +723,7 @@ def test_chat_stream_gates_auth_build_lens_ratelimit_and_identity(
             ok = cli.post(STREAM_PATH, params=QPARAMS, headers=hdrs, json=msg)
             assert ok.status_code == 200, ok.text
             kinds = [name for name, _ in _parse_sse(ok.text)]
-            assert kinds == ["status", "tool_start", "tool_done", "final"], ok.text
+            assert kinds == ["status", "query_plan", "tool_start", "tool_done", "final"], ok.text
         assert harness_calls == {"run": 0, "iter": 2}
         assert len(ts.calls) == 2
 
@@ -724,14 +780,20 @@ def test_harness_real_toolset_runs_under_rls_and_echoes_grounded_numbers(
         )
         assert resp.status_code == 200, resp.text
         frames = _parse_sse(resp.text)
-        assert [name for name, _ in frames] == ["status", "tool_start", "tool_done", "final"]
+        assert [name for name, _ in frames] == [
+            "status",
+            "query_plan",
+            "tool_start",
+            "tool_done",
+            "final",
+        ]
         final = frames[-1][1]["response"]
         assert final["engine_mode"] == "byok_harness"
         assert final["reply"] == f"本期净销售额 ¥{expected / 100:,.2f}。"
         assert final["tool_trace"][0]["tool"] == "get_company_overview"
         assert final["tool_trace"][0]["ok"] is True
         assert final["tool_trace"][0]["args"]["period_start"] == QPARAMS["period_start"]
-        assert any(m["value"] == "¥900.00" for m in final["metrics"])
+        assert final["metrics"] == []
 
 
 # ==============================================================================
@@ -1208,10 +1270,7 @@ def test_harness_clarification_turn_falls_back_to_clarification_when_preflight_f
 def test_harness_clarification_turn_still_enforces_company_rules(
     admin_engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """澄清兜底轮次跳过了 build_advisor_draft，但公司红线必须照样约束 Harness 输出。
-
-    同时验证 P1-8：复核/事实观察精确豁免，真正的低价放货建议仍被拦截。
-    """
+    """Pure Harness 水化公司红线，违规建议先纠错，复核/事实观察保持精确豁免。"""
     monkeypatch.delenv("SMB_ZERO_EGRESS", raising=False)
     tid = f"t_harness_rule_{uuid.uuid4().hex[:8]}"
     info = _seed_channel_tenant(admin_engine, tid, cloud_enabled=False, byok_enabled=True)
@@ -1235,9 +1294,10 @@ def test_harness_clarification_turn_still_enforces_company_rules(
     _install_harness_driver(
         monkeypatch,
         [
-            # 1) 真正的低价放货建议：澄清兜底轮次也必须被公司规则拦截并回落澄清文案
+            # 1) 真正的低价放货建议：先进入红线纠错，再保留同模式工具事实
             _tool_round(_tool_call("c1", "get_returns_analysis", {"group_by": "customer"})),
             _text_round("建议低于成本放货清库存。"),
+            _text_round("建议复核定价与成本口径，严守公司低价红线。"),
             # 2) 复核 / 事实观察不是行动建议：精确豁免，Harness 结论正常交付
             _tool_round(_tool_call("c2", "get_returns_analysis", {"group_by": "customer"})),
             _text_round("发现低于成本销售，建议复核定价与成本口径。"),
@@ -1253,13 +1313,13 @@ def test_harness_clarification_turn_still_enforces_company_rules(
         )
         assert blocked.status_code == 200, blocked.text
         body = blocked.json()
-        assert body["engine_mode"] == "deterministic", body
-        assert body["intent_label"] == "请确认查询条件"
-        assert body["reply"] == CLARIFY_REPLY
+        assert body["engine_mode"] == "byok_harness", body
+        assert body["intent"] == "harness_chat"
+        assert body["reply"] == "建议复核定价与成本口径，严守公司低价红线。"
         assert "低于成本放货" not in body["reply"] and not any(
             "低于成本放货" in b for b in body["bullets"]
         )
-        assert "未通过公司规则与账本证据复核" in body["disclosure"]
+        assert "智能工具查账" in body["disclosure"]
 
         ai_advisor.reset_advisor_rate_limits()
         allowed = cli.post(

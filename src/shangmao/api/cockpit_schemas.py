@@ -13,6 +13,7 @@ from pydantic import (
     PrivateAttr,
     SerializerFunctionWrapHandler,
     model_serializer,
+    model_validator,
 )
 
 
@@ -335,12 +336,16 @@ class AdvisorToolTraceItem(BaseModel):
     duration_ms: int = Field(default=0, ge=0)
     args: dict[str, Any] = Field(default_factory=dict)
     summary: str = Field(default="", max_length=120)
+    error_code: str = Field(default="", max_length=80)
 
 
 class AdvisorChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     message: str = Field(min_length=1, max_length=600)
+    request_id: str | None = Field(
+        default=None, min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$"
+    )
     chat_history: list[AdvisorChatHistoryItem] = Field(default_factory=list, max_length=12)
     intent: str | None = Field(default=None, max_length=40)
     demo_role_focus: Literal["boss", "ops", "finance", "scm", "sales"] | None = None
@@ -372,6 +377,216 @@ class AdvisorChatRequest(BaseModel):
     forbid_polish: bool = False
 
 
+class AdvisorEvidenceRef(BaseModel):
+    """结构化 claim 的证据引用；空元数据表示由文本语境与唯一投影共同约束。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _from_json_path(cls, value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        tool, separator, path = value.partition(":")
+        if separator and path.startswith("$"):
+            return {"tool": tool, "json_path": path}
+        return {"tool": "", "json_path": value}
+
+    tool: str = Field(default="", max_length=80)
+    json_path: str = Field(min_length=1, max_length=512)
+    metric_key: str = Field(default="", max_length=160)
+    tenant_id: str = Field(default="", max_length=64)
+    role: str = Field(default="", max_length=32)
+    user_id: str = Field(default="", max_length=120)
+    entity_dim: str = Field(default="", max_length=40)
+    entity_key: str = Field(default="", max_length=256)
+    period_start: str = Field(default="", max_length=40)
+    period_end: str = Field(default="", max_length=40)
+    as_of: str = Field(default="", max_length=40)
+    data_epoch: str = Field(default="", max_length=128)
+    unit: str = Field(default="", max_length=32)
+    evidence_domain: Literal[
+        "", "ledger_fact", "knowledge_reference", "derived_scenario", "hypothesis"
+    ] = ""
+
+
+class AdvisorExemptionCheck(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["verified", "pending", "not_applicable", "rejected"]
+    evidence_refs: list[AdvisorEvidenceRef] = Field(default_factory=list, max_length=4)
+
+
+class AdvisorClaim(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    text: str = Field(min_length=1, max_length=800)
+    evidence_refs: list[AdvisorEvidenceRef] = Field(default_factory=list, max_length=12)
+    claim_kind: Literal["fact", "derived_scenario", "hypothesis", "recommendation"]
+    preconditions: list[str] = Field(default_factory=list, max_length=12)
+    exemption_checks: dict[str, AdvisorExemptionCheck] = Field(
+        default_factory=dict, max_length=5
+    )
+
+
+class AdvisorProvenanceEvidenceRef(BaseModel):
+    """可公开展示的证据定位，不包含身份、参数值或原始工具载荷。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tool: str = Field(default="", max_length=80)
+    json_path: str = Field(min_length=1, max_length=512)
+    metric_key: str = Field(default="", max_length=160)
+    evidence_domain: Literal[
+        "", "ledger_fact", "knowledge_reference", "derived_scenario", "hypothesis"
+    ] = ""
+    card_id: str = Field(default="", max_length=160)
+    source_ref: str = Field(default="", max_length=256)
+    license_ref: str = Field(default="", max_length=160)
+
+
+class AdvisorProvenanceExemptionCheck(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["verified", "pending", "not_applicable", "rejected"]
+    evidence_refs: list[AdvisorProvenanceEvidenceRef] = Field(default_factory=list, max_length=4)
+
+
+class AdvisorClaimProvenance(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    claim_index: int = Field(ge=0)
+    text: str = Field(default="", max_length=32 * 1024)
+    content_class: Literal[
+        "ledger_fact", "knowledge_reference", "derived_scenario", "hypothesis", "optional_action"
+    ]
+    evidence_refs: list[AdvisorProvenanceEvidenceRef] = Field(default_factory=list, max_length=24)
+    preconditions: list[str] = Field(default_factory=list, max_length=12)
+    exemption_checks: dict[str, AdvisorProvenanceExemptionCheck] = Field(
+        default_factory=dict, max_length=5
+    )
+
+
+class AdvisorToolProvenance(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    tool: str = Field(min_length=1, max_length=80)
+    execution_status: Literal["succeeded", "failed"]
+    execution_count: int = Field(default=0, ge=0)
+    source: str = Field(default="local_deterministic_tool", max_length=80)
+    knowledge_source: str = Field(default="", max_length=160)
+    knowledge_version: str = Field(default="", max_length=160)
+    fallback_reason: str = Field(default="", max_length=80)
+    error_code: str = Field(default="", max_length=80)
+    evidence_refs: list[AdvisorProvenanceEvidenceRef] = Field(default_factory=list, max_length=24)
+    used_in_final_answer: bool | Literal["unknown"] = "unknown"
+    adoption_basis: Literal[
+        "final_claim_refs",
+        "natural_text_evidence_match",
+        "not_adopted",
+        "adoption_unconfirmed",
+        "not_executed",
+    ] = "adoption_unconfirmed"
+    unused_reason: str = Field(default="", max_length=80)
+
+
+class AdvisorKnowledgeCardProvenance(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    card_id: str = Field(min_length=1, max_length=160)
+    tool: str = Field(default="query_advisor_knowledge", max_length=80)
+    source: str = Field(default="", max_length=80)
+    knowledge_source: str = Field(default="", max_length=256)
+    knowledge_version: str = Field(default="", max_length=160)
+    updated_at: str = Field(default="", max_length=40)
+    valid_until: str = Field(default="", max_length=40)
+    fallback_reason: str = Field(default="", max_length=80)
+    evidence_refs: list[AdvisorProvenanceEvidenceRef] = Field(default_factory=list, max_length=8)
+    used_in_final_answer: bool | Literal["unknown"] = "unknown"
+    adoption_basis: Literal[
+        "final_claim_refs",
+        "natural_text_evidence_match",
+        "not_adopted",
+        "adoption_unconfirmed",
+        "not_executed",
+    ] = "adoption_unconfirmed"
+    unused_reason: str = Field(default="", max_length=80)
+
+
+class AdvisorExpertProvenance(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mounted: bool = False
+    executed: bool = False
+    used_in_final_answer: bool | Literal["unknown"] = False
+    validation_status: Literal["passed", "failed", "not_run"] = "not_run"
+    source: str = Field(default="not_executed", max_length=80)
+    fallback_reasons: list[str] = Field(default_factory=list, max_length=8)
+
+
+class AdvisorKnowledgeStatusProvenance(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    mounted: bool = False
+    executed: bool = False
+    used_in_final_answer: bool | Literal["unknown"] = False
+    validation_status: Literal["passed", "failed", "not_run"] = "not_run"
+
+
+class AdvisorValidationProvenance(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    numbers: Literal["passed", "failed", "not_run"] = "not_run"
+    role: Literal["passed", "failed", "not_run"] = "not_run"
+    company_rules: Literal["passed", "failed", "not_run"] = "not_run"
+    sources: Literal["passed", "failed", "not_run"] = "not_run"
+
+
+class AdvisorAnswerProvenance(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    execution_status: Literal[
+        "no_tools_executed", "tools_executed", "tools_failed", "blocked"
+    ]
+    final_disposition: Literal["answered", "fallback", "clarification_required", "blocked"]
+    reason_codes: list[str] = Field(default_factory=list, max_length=12)
+    validation: AdvisorValidationProvenance = Field(
+        default_factory=AdvisorValidationProvenance
+    )
+    expert: AdvisorExpertProvenance = Field(default_factory=AdvisorExpertProvenance)
+    knowledge: AdvisorKnowledgeStatusProvenance = Field(
+        default_factory=AdvisorKnowledgeStatusProvenance
+    )
+    tools: list[AdvisorToolProvenance] = Field(default_factory=list, max_length=32)
+    knowledge_cards: list[AdvisorKnowledgeCardProvenance] = Field(
+        default_factory=list, max_length=16
+    )
+    claims: list[AdvisorClaimProvenance] = Field(default_factory=list, max_length=64)
+
+
+class AdvisorQueryPlan(BaseModel):
+    """模型规划、服务端白名单复核后的本轮轻量查询计划。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    metric: str = Field(min_length=1, max_length=60, pattern=r"^[a-z][a-z0-9_]*$")
+    entity_dim: Literal[
+        "company",
+        "store",
+        "customer",
+        "product",
+        "sales_rep",
+        "region",
+        "mixed",
+        "unknown",
+    ]
+    period: dict[str, str] = Field(default_factory=dict)
+    scope: dict[str, Any] = Field(default_factory=dict)
+    evidence_required: list[str] = Field(default_factory=list, max_length=8)
+    relevant_tools: list[str] = Field(default_factory=list, max_length=8)
+    clarification_question: str = Field(default="", max_length=240)
+
+
 class AdvisorChatResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -392,9 +607,12 @@ class AdvisorChatResponse(BaseModel):
     reply: str
     metrics: list[AdvisorMetric] = Field(default_factory=list)
     bullets: list[str] = Field(default_factory=list)
+    claims: list[AdvisorClaim] = Field(default_factory=list, max_length=24)
     doc_refs: list[AdvisorDocRef] = Field(default_factory=list)
     actions: list[AdvisorAction] = Field(default_factory=list)
     tool_trace: list[AdvisorToolTraceItem] = Field(default_factory=list)
+    query_plan: AdvisorQueryPlan | None = None
+    answer_provenance: AdvisorAnswerProvenance | None = None
     suggestions: list[AdvisorSuggestion] = Field(default_factory=list)
     disclosure: str = ""
     diagnosis_snapshot_id: str | None = None
@@ -479,7 +697,7 @@ class CloudAdvisorByokTestRequest(BaseModel):
 class ExpertMembershipActivateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    subscription_code: str = Field(min_length=8, max_length=512)
+    subscription_code: str = Field(min_length=8, max_length=2048)
     mcp_base_url: str = Field(default="", max_length=256)
     consent_accepted: bool = False
 

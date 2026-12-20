@@ -94,6 +94,11 @@ _KNOWN_CARD_KEYS: frozenset[str] = frozenset(
         "effect_size",
         "evidence_level",
         "failure_conditions",
+        "version",
+        "updated_at",
+        "topics",
+        "industries",
+        "scopes",
     }
 )
 _FORBIDDEN_OVERRIDE_KEYS: tuple[str, ...] = (
@@ -103,6 +108,7 @@ _FORBIDDEN_OVERRIDE_KEYS: tuple[str, ...] = (
 )
 
 _ITEM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{2,63}$")
+_KNOWLEDGE_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 _LICENSE_REF_RE = re.compile(r"^(?:XJX-LIC|LIC|AUTH)-[A-Za-z0-9][A-Za-z0-9_.-]{2,63}$")
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -810,6 +816,34 @@ def _validate_card_instance_invariants(card: InsightCard) -> None:
         forbidden_terms=(),
         violations=violations,
     )
+    if not isinstance(card.version, str) or len(card.version) > 40:
+        violations.append(
+            InsightCardViolation(iid, "version", "invalid_version", "版本须为短字符串")
+        )
+    if card.updated_at is not None and (
+        isinstance(card.updated_at, datetime)
+        or not isinstance(card.updated_at, date)
+        or card.updated_at > card.review_by_date
+    ):
+        violations.append(
+            InsightCardViolation(
+                iid, "updated_at", "invalid_updated_at", "更新时间须为不晚于复审期的精确日期"
+            )
+        )
+    for field_name, values in (
+        ("topics", card.topics),
+        ("industries", card.industries),
+        ("scopes", card.scopes),
+    ):
+        if not isinstance(values, tuple) or any(
+            not isinstance(value, str) or not _KNOWLEDGE_CODE_RE.fullmatch(value)
+            for value in values
+        ):
+            violations.append(
+                InsightCardViolation(
+                    iid, field_name, f"invalid_{field_name}", "受控知识分类码格式非法"
+                )
+            )
     if violations:
         raise InsightCardValidationError(violations)
 
@@ -838,6 +872,11 @@ class InsightCard:
     effect_size: str | None = None
     evidence_level: str | None = None
     failure_conditions: tuple[str, ...] = ()
+    version: str = ""
+    updated_at: date | None = None
+    topics: tuple[str, ...] = ()
+    industries: tuple[str, ...] = ()
+    scopes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _validate_card_instance_invariants(self)
@@ -871,6 +910,17 @@ class InsightCard:
             payload["evidence_level"] = self.evidence_level
         if self.failure_conditions:
             payload["failure_conditions"] = list(self.failure_conditions)
+        if self.version:
+            payload["version"] = self.version
+        if self.updated_at is not None:
+            payload["updated_at"] = self.updated_at.isoformat()
+        for key, values in (
+            ("topics", self.topics),
+            ("industries", self.industries),
+            ("scopes", self.scopes),
+        ):
+            if values:
+                payload[key] = list(values)
         return payload
 
 
@@ -1453,6 +1503,48 @@ def validate_insight_card_dict(
             violations=violations,
         )
 
+    version = ""
+    if raw.get("version") is not None:
+        version = _require_non_empty_str(
+            raw.get("version"),
+            item_id=item_id,
+            field="version",
+            rule="invalid_version",
+            max_len=40,
+            violations=violations,
+        )
+    updated_at: date | None = None
+    if raw.get("updated_at") is not None:
+        updated_at = _parse_iso_date_strict(raw.get("updated_at"))
+        if updated_at is None or (review_by is not None and updated_at > review_by):
+            violations.append(
+                InsightCardViolation(
+                    item_id,
+                    "updated_at",
+                    "invalid_updated_at",
+                    "更新时间须为不晚于复审期的 YYYY-MM-DD",
+                )
+            )
+    controlled_lists: dict[str, tuple[str, ...]] = {}
+    for field_name in ("topics", "industries", "scopes"):
+        values: tuple[str, ...] = ()
+        if raw.get(field_name) is not None:
+            values = _require_str_list(
+                raw.get(field_name),
+                item_id=item_id,
+                field=field_name,
+                rule=f"invalid_{field_name}",
+                max_item_len=64,
+                violations=violations,
+            )
+            if any(not _KNOWLEDGE_CODE_RE.fullmatch(value) for value in values):
+                violations.append(
+                    InsightCardViolation(
+                        item_id, field_name, f"invalid_{field_name}", "受控知识分类码格式非法"
+                    )
+                )
+        controlled_lists[field_name] = values
+
     prose_fields: dict[str, str] = {
         "title": title,
         "framing_hypothesis": framing_hypothesis,
@@ -1521,6 +1613,11 @@ def validate_insight_card_dict(
         effect_size=effect_size,
         evidence_level=evidence_level,
         failure_conditions=failure_conditions,
+        version=version,
+        updated_at=updated_at,
+        topics=controlled_lists["topics"],
+        industries=controlled_lists["industries"],
+        scopes=controlled_lists["scopes"],
     )
 
 

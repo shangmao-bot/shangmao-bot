@@ -29,7 +29,7 @@ from tests.contract.test_v21_wo07_board_pack_hotfix_contract import (
 pytestmark = pytest.mark.contract
 _CSRF = {"X-SMB-CSRF": "1"}
 
-_EXPECTED_18_TOOLS = ALL_MCP_TOOL_NAMES
+_EXPECTED_21_TOOLS = ALL_MCP_TOOL_NAMES
 
 
 def _seed_wo10_business_data(admin_engine: Engine, tid: str) -> None:
@@ -293,11 +293,11 @@ def test_mcp_tool_parity_role_isolation_hotfix_board_and_instant_revoke(
         )
         assert r_inst.status_code == 200, r_inst.text
 
-        # 3. 校验 MCPServer 注册的全部 18 个工具清单与参数安全（严禁含 password/secret/token 参数）
+        # 3. 校验 MCPServer 注册的全部 21 个工具清单与参数安全（严禁含 password/secret/token 参数）
         boss_mcp = create_shangmao_mcp_server(stdio_token=boss_raw_token, enable_http_auth=False)
         listed_tools = asyncio.run(boss_mcp.list_tools())
         tool_names = {t.name for t in listed_tools}
-        assert tool_names == set(_EXPECTED_18_TOOLS)
+        assert tool_names == set(_EXPECTED_21_TOOLS)
         for t in listed_tools:
             props = (t.input_schema or {}).get("properties") or {}
             for pname in props:

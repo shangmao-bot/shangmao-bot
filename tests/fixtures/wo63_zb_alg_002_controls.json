@@ -1,0 +1,21 @@
+{
+  "source_card_id": "zb_alg_002",
+  "control_source": "主控实际调用 kb_fmcg_calc 的返回摘要",
+  "new_sku_hurdle": {
+    "operator": "kb_fmcg_calc(new_sku_hurdle)",
+    "input": {
+      "old_sku_monthly_gross_profit": "1200",
+      "new_sku_unit_gross_profit": "8"
+    },
+    "hurdle_exact": "150.00",
+    "hurdle_ceil": 150
+  },
+  "store_breakeven": {
+    "operator": "kb_fmcg_calc(store_breakeven)",
+    "input": {
+      "monthly_service_cost": "180",
+      "gross_margin_rate": "0.12"
+    },
+    "breakeven": "1500.00"
+  }
+}

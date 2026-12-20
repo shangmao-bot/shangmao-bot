@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -23,6 +24,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from shangmao.api.cockpit_schemas import AdvisorKnowledgeItem
+from shangmao.auth.viewer import ViewerContext
 from shangmao.knowledge.judgment_kb import (
     AUTHORITY_LABELS,
     DOMAIN_LABELS,
@@ -37,7 +39,13 @@ from shangmao.knowledge.v2_insight_cards import (
     merge_insight_card_libraries,
     retrieve_insight_cards,
 )
-from shangmao.roles.ontology import RoleOntology, get_role_ontology, normalize_role_id
+from shangmao.roles.ontology import (
+    ROLE_FORBIDDEN_TEXT_PATTERNS,
+    RoleOntology,
+    get_role_ontology,
+    normalize_for_forbidden_scan,
+    normalize_role_id,
+)
 
 _INTENT_SIGNAL_CODES: dict[str, tuple[str, ...]] = {
     "overview": ("action_loop", "sf_01", "demand_smoothing_and_reorder"),
@@ -132,7 +140,9 @@ def _load_bundled_insight_library_cached(
     libs: list[InsightCardLibrary] = []
     for path in sorted(cards_dir.glob("*.yaml")):
         try:
-            libs.append(load_insight_card_library(path, as_of_date=eff_date))
+            libs.append(
+                load_insight_card_library(path, as_of_date=eff_date, allow_expired=True)
+            )
         except InsightCardValidationError:
             continue
     if not libs:
@@ -142,14 +152,21 @@ def _load_bundled_insight_library_cached(
     try:
         return merge_insight_card_libraries(libs, library_name="advisor_bundled_licensed_insights")
     except InsightCardValidationError:
-        return libs[0]
+        return None
 
 
 def _text_safe_for_role(text_val: str, role_id: str) -> bool:
-    pat = _ROLE_LEAK_RE.get(role_id)
-    if pat is None or not text_val:
+    if not text_val:
         return True
-    return pat.search(text_val) is None
+    normalized = normalize_for_forbidden_scan(text_val)
+    pat = _ROLE_LEAK_RE.get(role_id)
+    if pat is not None and (pat.search(text_val) is not None or pat.search(normalized) is not None):
+        return False
+    role_pat = ROLE_FORBIDDEN_TEXT_PATTERNS.get(role_id)
+    return not (
+        role_pat is not None
+        and (role_pat.search(text_val) is not None or role_pat.search(normalized) is not None)
+    )
 
 
 def _resolve_store_customer_id(
@@ -508,6 +525,224 @@ def _query_scoped_verifiable_exceptions(
         object.__setattr__(item_obj, "_scoped_as_of_date", as_of_date)
         out.append(item_obj)
     return out
+
+
+KNOWLEDGE_TOPICS: frozenset[str] = frozenset(
+    {
+        "general",
+        "credit_and_receivables",
+        "inventory_and_expiry",
+        "rebate_and_fees",
+        "promotion_and_pricing",
+        "store_churn",
+        "demand_and_reorder",
+        "assortment",
+    }
+)
+KNOWLEDGE_INDUSTRIES: frozenset[str] = frozenset(
+    {
+        "fmcg",
+        "beverage",
+        "personal_care",
+        "snacks",
+        "grain_oil",
+        "dairy",
+        "alcohol",
+        "mixed_fmcg",
+    }
+)
+KNOWLEDGE_SCOPES: frozenset[str] = frozenset(
+    {"company", "store", "sku", "category", "brand", "channel", "warehouse"}
+)
+KNOWLEDGE_SIGNAL_CODES: frozenset[str] = frozenset(
+    {
+        "sf_01",
+        "sf_03",
+        "sf_05",
+        "sf_06",
+        "safety_floor",
+        "fee_double_count",
+        "promo_roi",
+        "wave1_finance",
+        "waterfall_mix",
+        "gross_margin_waterfall",
+        "action_loop",
+        "master_dirty",
+        "demand_smoothing_and_reorder",
+        "store_churn_diagnostics",
+        "sellable_not_sold_whitespace",
+        "apparent_churn_hidden_blocker",
+    }
+)
+_TOPIC_SIGNAL_CODES: dict[str, tuple[str, ...]] = {
+    "general": (
+        "action_loop",
+        "sf_01",
+        "sf_03",
+        "wave1_finance",
+        "demand_smoothing_and_reorder",
+        "store_churn_diagnostics",
+    ),
+    "credit_and_receivables": ("sf_01", "safety_floor"),
+    "inventory_and_expiry": ("sf_03", "master_dirty"),
+    "rebate_and_fees": ("fee_double_count", "wave1_finance"),
+    "promotion_and_pricing": ("promo_roi", "wave1_finance"),
+    "store_churn": ("store_churn_diagnostics", "action_loop", "sf_06"),
+    "demand_and_reorder": ("demand_smoothing_and_reorder", "action_loop"),
+    "assortment": ("demand_smoothing_and_reorder", "action_loop"),
+}
+
+
+def _no_applicable_knowledge(reason: str, as_of_date: date) -> dict[str, Any]:
+    return {
+        "tool": "query_advisor_knowledge",
+        "status": "no_applicable_knowledge",
+        "reason": reason,
+        "evidence_domain": "knowledge_reference",
+        "as_of_date": as_of_date.isoformat(),
+        "cards": [],
+        "evidence_refs": [],
+    }
+
+
+def query_advisor_knowledge(
+    *,
+    viewer: ViewerContext,
+    topic: str = "general",
+    industry: str = "fmcg",
+    signal_codes: Sequence[str] = (),
+    scope: str = "company",
+    as_of_date: date | None = None,
+    library: InsightCardLibrary | None = None,
+) -> dict[str, Any]:
+    """按受控分类检索授权框架；身份只取服务端 viewer，失败不补通用内容。"""
+    effective_date = as_of_date or date.today()
+    role_id = normalize_role_id(viewer.role)
+    clean_topic = str(topic or "general").strip()
+    clean_industry = str(industry or "fmcg").strip()
+    clean_scope = str(scope or "company").strip()
+    if (
+        clean_topic not in KNOWLEDGE_TOPICS
+        or clean_industry not in KNOWLEDGE_INDUSTRIES
+        or clean_scope not in KNOWLEDGE_SCOPES
+    ):
+        return _no_applicable_knowledge("invalid_controlled_query", effective_date)
+    requested_signals = tuple(dict.fromkeys(str(code).strip() for code in signal_codes if code))
+    if any(code not in KNOWLEDGE_SIGNAL_CODES for code in requested_signals):
+        return _no_applicable_knowledge("invalid_signal_code", effective_date)
+    ontology = get_role_ontology(role_id)
+    role_signals = frozenset(ontology.insight_signal_codes)
+    if any(code not in role_signals for code in requested_signals):
+        return _no_applicable_knowledge("unauthorized_signal", effective_date)
+    signals = requested_signals or tuple(
+        code for code in _TOPIC_SIGNAL_CODES.get(clean_topic, ()) if code in role_signals
+    )
+    if not signals:
+        return _no_applicable_knowledge("no_authorized_signal", effective_date)
+    card_library = library or _load_bundled_insight_library_cached(
+        str(_insight_cards_dir()), effective_date.isoformat()
+    )
+    if card_library is None:
+        return _no_applicable_knowledge("library_unavailable", effective_date)
+
+    eligible = tuple(
+        card
+        for card in card_library.cards
+        if card.version
+        and card.updated_at is not None
+        and clean_industry in card.industries
+        and clean_scope in card.scopes
+        and (clean_topic == "general" or clean_topic in card.topics)
+    )
+    if not eligible:
+        return _no_applicable_knowledge("out_of_scope", effective_date)
+    filtered_library = InsightCardLibrary(
+        schema_version=card_library.schema_version,
+        library_name=card_library.library_name,
+        cards=eligible,
+        library_sha256=card_library.library_sha256,
+    )
+    selected: list[Any] = []
+    seen_ids: set[str] = set()
+    for signal in signals:
+        bundle = retrieve_insight_cards(
+            filtered_library,
+            signal_code=signal,
+            role=role_id,
+            as_of_date=effective_date,
+            max_cards=2,
+        )
+        for card in bundle.cards:
+            if card.item_id in seen_ids:
+                continue
+            safe_text = " ".join(
+                [
+                    card.title,
+                    card.framing_hypothesis,
+                    *card.applicable_conditions,
+                    *card.verifiable_metric_signals,
+                    *card.counter_examples,
+                    card.source_scope or "",
+                ]
+            )
+            if not _text_safe_for_role(safe_text, role_id):
+                continue
+            seen_ids.add(card.item_id)
+            selected.append(card)
+            if len(selected) >= 2:
+                break
+        if len(selected) >= 2:
+            break
+    if not selected:
+        return _no_applicable_knowledge("no_applicable_knowledge", effective_date)
+
+    cards: list[dict[str, Any]] = []
+    evidence_refs: list[dict[str, str]] = []
+    for index, card in enumerate(selected):
+        cards.append(
+            {
+                "card_id": card.item_id,
+                "title": card.title,
+                "analysis_framework": {
+                    "hypothesis": card.framing_hypothesis,
+                    "applicable_conditions": list(card.applicable_conditions),
+                    "verifiable_metric_signals": list(card.verifiable_metric_signals),
+                },
+                "counter_examples": list(card.counter_examples),
+                "source": {
+                    "source_kind": card.source_kind,
+                    "source_ref": card.source_ref,
+                    "source_scope": card.source_scope or "授权行业参考框架，非本公司实绩",
+                },
+                "license": {
+                    "license_ref": card.license_ref,
+                    "licensor": card.license_entry.licensor,
+                },
+                "version": card.version,
+                "updated_at": card.updated_at.isoformat(),
+                "valid_until": min(
+                    card.review_by_date, card.license_entry.valid_until
+                ).isoformat(),
+            }
+        )
+        evidence_refs.append(
+            {
+                "tool": "query_advisor_knowledge",
+                "json_path": f"$.cards[{index}].source.source_ref",
+                "card_id": card.item_id,
+                "source_ref": card.source_ref,
+                "license_ref": card.license_ref,
+                "evidence_domain": "knowledge_reference",
+            }
+        )
+    return {
+        "tool": "query_advisor_knowledge",
+        "status": "ok",
+        "evidence_domain": "knowledge_reference",
+        "as_of_date": effective_date.isoformat(),
+        "cards": cards,
+        "evidence_refs": evidence_refs,
+    }
 
 
 def hydrate_advisor_knowledge(

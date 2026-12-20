@@ -63,6 +63,11 @@ cards:
       - "客户签收送货单原件"
       - "财务收款回单与对账确认函"
       - "有效期内合同账期协议"
+    version: "2.1.0"
+    updated_at: "2026-01-01"
+    topics: ["general", "credit_and_receivables"]
+    industries: ["fmcg", "beverage", "personal_care", "snacks", "grain_oil", "dairy", "alcohol", "mixed_fmcg"]
+    scopes: ["company", "store", "channel"]
     maintainer: "v2_knowledge_governance"
     review_by_date: "2027-07-31"
 
@@ -97,6 +102,11 @@ cards:
       - "仓库实物盘点表"
       - "近期采购入库单与销售出库单"
       - "商品单位换算主数据核对表"
+    version: "2.1.0"
+    updated_at: "2026-01-01"
+    topics: ["general", "inventory_and_expiry"]
+    industries: ["fmcg", "beverage", "personal_care", "snacks", "grain_oil", "dairy", "alcohol", "mixed_fmcg"]
+    scopes: ["company", "sku", "warehouse", "category"]
     maintainer: "v2_knowledge_governance"
     review_by_date: "2027-08-31"
 
@@ -127,6 +137,11 @@ cards:
       - "厂家盖章返利与搭赠确认函"
       - "采购入库发票与折让明细单"
       - "财务凭证与费用台账核对表"
+    version: "2.1.0"
+    updated_at: "2026-01-01"
+    topics: ["general", "rebate_and_fees"]
+    industries: ["fmcg", "beverage", "personal_care", "snacks", "grain_oil", "dairy", "alcohol", "mixed_fmcg"]
+    scopes: ["company", "brand", "sku", "channel"]
     maintainer: "v2_knowledge_governance"
     review_by_date: "2027-09-30"
 
@@ -158,6 +173,11 @@ cards:
       - "活动费用核销单与门店陈列照片"
       - "基期与活动期已确认销售及退货明细"
       - "财务签认的活动投入归集台账"
+    version: "2.1.0"
+    updated_at: "2026-01-01"
+    topics: ["general", "promotion_and_pricing"]
+    industries: ["fmcg", "beverage", "personal_care", "snacks", "grain_oil", "dairy", "alcohol", "mixed_fmcg"]
+    scopes: ["company", "store", "sku", "brand", "channel"]
     maintainer: "v2_knowledge_governance"
     review_by_date: "2027-10-31"
 
@@ -171,6 +191,7 @@ cards:
     signal_codes:
       - "waterfall_mix"
       - "gross_margin_waterfall"
+      - "wave1_finance"
     allowed_roles:
       - "boss"
       - "finance"
@@ -188,6 +209,11 @@ cards:
       - "基期与本期已确认销售及退货清单"
       - "有效进价核对台账与缺成本隔离清单"
       - "红冲原单关联核对记录"
+    version: "2.1.0"
+    updated_at: "2026-01-01"
+    topics: ["general", "promotion_and_pricing", "rebate_and_fees"]
+    industries: ["fmcg", "beverage", "personal_care", "snacks", "grain_oil", "dairy", "alcohol", "mixed_fmcg"]
+    scopes: ["company", "sku", "category", "brand", "channel"]
     maintainer: "v2_knowledge_governance"
     review_by_date: "2027-11-30"
 
@@ -221,5 +247,10 @@ cards:
       - "门店近期历史订单与退货记录"
       - "业务员现场拜访与货架拍照回执"
       - "门店当前授信与对账状态记录"
+    version: "2.1.0"
+    updated_at: "2026-01-01"
+    topics: ["general", "store_churn", "demand_and_reorder"]
+    industries: ["fmcg", "beverage", "personal_care", "snacks", "grain_oil", "dairy", "alcohol", "mixed_fmcg"]
+    scopes: ["company", "store", "channel"]
     maintainer: "v2_knowledge_governance"
     review_by_date: "2027-12-31"

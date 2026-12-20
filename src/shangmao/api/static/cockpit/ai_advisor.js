@@ -1338,6 +1338,374 @@
       return traceItems.length;
     }
 
+    function provenanceReasonText(code) {
+      const labels = {
+        ungrounded_number: "数字未通过账本核对",
+        ungrounded_claim_number: "数字未通过账本核对",
+        cn_quantity: "中文数量表述未通过账本核对",
+        false_zero: "缺失数据不得补零",
+        false_all_clear: "存在活跃风险或待核项，已拦截无风险表述",
+        invalid_evidence_path: "证据路径未通过校验",
+        ambiguous_evidence_ref: "证据引用存在歧义",
+        missing_evidence_refs: "缺少结构化证据引用",
+        duplicate_evidence_ref: "证据引用重复",
+        duplicate_field_evidence_ref: "现场证据引用重复",
+        invalid_claims_contract: "结构化结论格式未通过校验",
+        cross_domain: "证据类型与结论不匹配",
+        cross_entity: "证据对象与结论不匹配",
+        cross_period: "证据账期与结论不匹配",
+        cross_metric: "证据指标与结论不匹配",
+        cross_unit: "证据单位与结论不匹配",
+        cross_role: "证据岗位视角不匹配",
+        cross_tenant: "证据租户边界不匹配",
+        cross_user: "证据用户边界不匹配",
+        cross_epoch: "证据版本批次不匹配",
+        causal_overclaim: "因果判断缺少现场证据",
+        causal_claim_requires_field_evidence: "因果结论缺少现场确认证据",
+        causal_claim_requires_hypothesis: "因果推断须按待验证假设表述",
+        high_impact_preconditions: "高影响建议缺少证据或前置条件",
+        high_impact_claim_kind: "高影响动作须归入可选行动建议",
+        missing_high_impact_preconditions: "高影响动作缺少红线或前置条件核验",
+        missing_bundle_margin_scenario: "组合销售缺少确定性组合毛利测算",
+        missing_sku_clearance_exemption: "单品清退缺少五项豁免核验",
+        missing_sku_clearance_evidence: "单品清退缺少独立豁免账本证据",
+        role_forbidden: "岗位口径未通过复核",
+        company_rule_conflict: "公司红线未通过复核",
+        output_safety_rejected: "输出未通过岗位口径与公司规则复检",
+        remote_unavailable: "远端专家暂不可用，已使用本地算子",
+        invalid_response: "远端专家返回未通过校验，已使用本地算子",
+        response_timeout: "自配模型响应超时",
+        tools_unavailable: "查账工具暂不可用",
+        tool_unavailable: "查账工具当前不可用",
+        tool_failed: "查账工具执行失败",
+        invalid_arguments: "工具参数未通过契约校验",
+        insufficient_data: "本轮前置账本证据不足",
+        insufficient_cost_evidence: "自费投入或费用凭证证据不足",
+        insufficient_benefit_evidence: "增量收益或成本证据不足",
+        duplicate_call: "同参数工具调用已去重复用",
+        empty_harness_result: "自配模型未返回有效结论",
+        invalid_query_plan: "查询计划未通过安全校验",
+        harness_fallback: "已回退同模式查账摘要",
+        permission_denied: "当前岗位无权执行",
+        call_budget_exceeded: "本轮工具调用已达上限",
+        zero_egress_blocked: "零外传模式已拦截",
+        adoption_unconfirmed: "最终采用情况待确认",
+        unconfigured: "配置待核",
+      };
+      const key = String(code || "");
+      if (!key || key === "none") return "";
+      return labels[key] || "待核";
+    }
+
+    function provenanceAdoptionText(value) {
+      return value === true ? "已采用" : value === false ? "未采用" : "采用待确认";
+    }
+
+    function provenanceUnusedReasonText(code, subject) {
+      const key = String(code || "");
+      if (!key) return "";
+      if (key === "not_referenced_by_final_claims") return `${subject}结果未被最终回答引用`;
+      if (key === "adoption_unconfirmed") return `${subject}结果采用情况待确认`;
+      if (key === "tool_execution_failed") return `${subject}未成功执行，结果未采用`;
+      if (key === "no_applicable_knowledge") return `${subject}暂无适用知识`;
+      return provenanceReasonText(key);
+    }
+
+    function provenanceSourceText(item) {
+      const source = String((item && item.source) || "");
+      const fallback = String((item && item.fallback_reason) || "");
+      if (source === "remote_expert_mcp") return "远端专家";
+      if (source === "local_expert_operator") {
+        return `本地算子${fallback && fallback !== "none" ? " · 已降级" : ""}`;
+      }
+      if (source === "mixed") return "远端专家 + 本地算子";
+      if (source === "not_executed") return "来源未执行";
+      if (source === "local_knowledge_library") return "本机知识库";
+      if (source === "local_deterministic_tool") return "本机只读工具";
+      return "来源待核";
+    }
+
+    function harnessValidationState(validation) {
+      const value = validation && typeof validation === "object" ? validation : {};
+      const keys = ["numbers", "role", "company_rules", "sources"];
+      if (keys.some((key) => value[key] === "failed")) return "failed";
+      return keys.every((key) => value[key] === "passed") ? "passed" : "incomplete";
+    }
+
+    function harnessProvenanceBadge(data) {
+      const p = data && data.answer_provenance;
+      if (!p || typeof p !== "object") return "自有大模型 · 工具查账";
+      const noTools = p.execution_status === "no_tools_executed";
+      const validationState = harnessValidationState(p.validation);
+      if (p.final_disposition === "blocked") {
+        return noTools ? "自有大模型 · 本轮未查账 · 安全终止" : "自有大模型 · 安全终止";
+      }
+      if (validationState === "failed") {
+        return noTools
+          ? "自有大模型 · 本轮未查账 · 复核未通过"
+          : "自有大模型 · 查账兜底 · 复核未通过";
+      }
+      if (p.execution_status === "tools_failed" || p.execution_status === "blocked") {
+        return "自有大模型 · 查账未完成";
+      }
+      if (p.final_disposition === "fallback") {
+        return noTools
+          ? "自有大模型 · 本轮未查账 · 业务降级"
+          : "自有大模型 · 查账兜底 · 业务降级";
+      }
+      if (noTools) return "自有大模型 · 本轮未查账";
+      if (validationState !== "passed") return "自有大模型 · 已查账 · 校验未完成";
+      return "自有大模型 · 已查账 · 校验通过";
+    }
+
+    function appendExpertProvenanceStatus(hostNode, provenance) {
+      const expert = provenance && provenance.expert;
+      if (!expert || (!expert.mounted && !expert.executed)) return;
+      const statusText =
+        `专家：${expert.mounted ? "已挂载" : "未挂载"} · ` +
+        `${expert.executed ? "已执行" : "未执行"} · ` +
+        `${provenanceAdoptionText(expert.used_in_final_answer)} · ` +
+        `${expert.validation_status === "passed" ? "校验通过" : expert.validation_status === "failed" ? "校验未通过" : "未校验"}`;
+      const tools = Array.isArray(provenance.tools) ? provenance.tools : [];
+      const expertTool =
+        expert.source === "mixed"
+          ? null
+          : tools.find((item) => item && String(item.tool || "").indexOf("expert_mcp_") === 0);
+      const sourceText = expert.executed
+        ? provenanceSourceText(expertTool || { source: expert.source })
+        : "来源未执行";
+      const notes = [];
+      const fallbacks = Array.isArray(expert.fallback_reasons) ? expert.fallback_reasons : [];
+      fallbacks.forEach((code) => {
+        const label = provenanceReasonText(code);
+        if (label && notes.indexOf(label) < 0) notes.push(label);
+      });
+      if (expert.executed && expert.used_in_final_answer === false) {
+        notes.push("专家结果未被最终回答引用");
+      } else if (expert.executed && expert.used_in_final_answer !== true) {
+        notes.push("专家结果采用情况待确认");
+      }
+      hostNode.appendChild(
+        el(
+          "div",
+          "zk-b-mcp-pill zk-provenance-expert",
+          [statusText, sourceText, ...notes].filter(Boolean).join(" · "),
+        ),
+      );
+    }
+
+    function appendProvenanceRefs(hostNode, refs) {
+      const seen = new Set();
+      (Array.isArray(refs) ? refs : []).forEach((ref) => {
+        if (!ref || !ref.json_path) return;
+        const key = `${ref.tool || ""}:${ref.json_path}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        const sourceMeta = [ref.card_id, ref.source_ref, ref.license_ref].filter(Boolean).join(" · ");
+        hostNode.appendChild(
+          el(
+            "div",
+            "zk-trace-args",
+            `证据：${ref.tool || "工具待核"} · ${ref.json_path}${sourceMeta ? ` · ${sourceMeta}` : ""}`,
+          ),
+        );
+      });
+    }
+
+    function appendProvenanceDetails(hostNode, data) {
+      const p = data && data.answer_provenance;
+      if (!p || typeof p !== "object") return;
+      const box = document.createElement("details");
+      box.className = "zk-trace-box zk-provenance-box";
+      const summary = document.createElement("summary");
+      summary.className = "zk-trace-summary";
+      summary.appendChild(el("span", "zk-trace-title", "结论 → 证据 → 工具/知识来源"));
+      summary.appendChild(el("span", "zk-trace-meta", "点击展开"));
+      box.appendChild(summary);
+
+      const executionText =
+        p.execution_status === "no_tools_executed"
+          ? "本轮未查账"
+          : p.execution_status === "tools_failed"
+            ? "本轮查账未成功"
+            : p.execution_status === "blocked"
+              ? "本轮已安全终止"
+              : "本轮已执行查账";
+      box.appendChild(el("div", "zk-trace-sum", executionText));
+      const validationState = harnessValidationState(p.validation);
+      const validationText =
+        validationState === "failed"
+          ? "最终校验未通过"
+          : validationState === "passed"
+            ? "最终校验通过"
+            : "最终校验未完成";
+      box.appendChild(el("div", "zk-trace-sum", validationText));
+      (Array.isArray(p.reason_codes) ? p.reason_codes : []).forEach((code) => {
+        const reasonLabel = provenanceReasonText(code);
+        if (reasonLabel) box.appendChild(el("div", "zk-trace-sum", reasonLabel));
+      });
+      if (p.knowledge && typeof p.knowledge === "object" && p.knowledge.executed) {
+        const kVal =
+          p.knowledge.validation_status === "passed"
+            ? "校验通过"
+            : p.knowledge.validation_status === "failed"
+              ? "校验未通过"
+              : "未校验";
+        box.appendChild(
+          el(
+            "div",
+            "zk-trace-sum",
+            `受控知识库：已执行 · ${provenanceAdoptionText(p.knowledge.used_in_final_answer)} · ${kVal}`,
+          ),
+        );
+      }
+
+      const plan = data.query_plan && typeof data.query_plan === "object" ? data.query_plan : null;
+      if (plan) {
+        const metricLabels = {
+          actions: "今日要办",
+          comparison: "期间与对象对比",
+          comprehensive_health: "综合经营体检",
+          conversation: "经营对话",
+          custom_board: "自定义看板",
+          data_completeness: "数据完整度",
+          distill: "商圈与卖进洞察",
+          expiry: "库存效期预警",
+          fee: "期间费用",
+          gross_margin: "毛利率",
+          gross_profit: "毛利盈亏",
+          growth_diagnosis: "四层增长诊断",
+          inventory: "库存货值",
+          knowledge: "受控行业知识",
+          net_sales: "净销售额",
+          returns: "退货",
+          roi: "投入产出",
+          sales_rep_performance: "业务员业绩",
+          target_rebate: "目标与厂投进度",
+          working_capital: "资金占用与账龄",
+        };
+        const entityLabels = {
+          company: "全公司",
+          store: "门店",
+          customer: "客户",
+          product: "商品",
+          sales_rep: "业务员",
+          region: "区域",
+          mixed: "多类对象",
+          unknown: "待澄清对象",
+        };
+        const metric = metricLabels[plan.metric] || "经营指标待核";
+        const entity = entityLabels[plan.entity_dim] || "对象待核";
+        const period = plan.period && typeof plan.period === "object" ? plan.period : {};
+        const dateText = (value) => (/^\d{4}-\d{2}-\d{2}$/.test(String(value || "")) ? String(value) : "");
+        const start = dateText(period.period_start);
+        const end = dateText(period.period_end);
+        const periodText = start && end ? ` · ${start} 至 ${end}` : "";
+        box.appendChild(el("div", "zk-trace-sum", `查询计划：${metric} · ${entity}${periodText}`));
+      }
+
+      const groups = [
+        ["ledger_fact", "已核事实"],
+        ["knowledge_reference", "知识参考"],
+        ["derived_scenario", "派生情景"],
+        ["hypothesis", "待验证假设"],
+        ["optional_action", "可选行动"],
+      ];
+      const claims = Array.isArray(p.claims) ? p.claims : [];
+      const exemptionLabels = {
+        brand_required: "品牌必配",
+        key_account_required: "重点客户指定",
+        category_completeness: "品类完整",
+        new_sku_under_90_days: "新品上市时长",
+        new_sku_age: "新品上市时长",
+        no_substitute: "无替代品",
+      };
+      const exemptionStatusLabels = {
+        verified: "已核",
+        pending: "待核",
+        not_applicable: "不适用",
+        rejected: "未通过",
+      };
+      groups.forEach(([kind, label]) => {
+        const items = claims.filter((claim) => claim && claim.content_class === kind);
+        if (!items.length) return;
+        const group = el("div", "zk-trace-item");
+        group.appendChild(el("div", "zk-trace-step", label));
+        items.forEach((claim) => {
+          group.appendChild(el("div", "zk-trace-sum", claim.text || "内容待核"));
+          appendProvenanceRefs(group, claim.evidence_refs);
+          const preconditions = Array.isArray(claim.preconditions) ? claim.preconditions : [];
+          if (preconditions.length) {
+            group.appendChild(el("div", "zk-trace-args", `前置条件：${preconditions.join("；")}`));
+          }
+          const checks = claim.exemption_checks && typeof claim.exemption_checks === "object"
+            ? claim.exemption_checks
+            : {};
+          Object.keys(checks).forEach((key) => {
+            const check = checks[key] || {};
+            const checkLabel = exemptionLabels[key] || "豁免核验";
+            const statusLabel = exemptionStatusLabels[check.status] || "待核";
+            group.appendChild(el("div", "zk-trace-args", `${checkLabel}：${statusLabel}`));
+            appendProvenanceRefs(group, check.evidence_refs);
+          });
+        });
+        box.appendChild(group);
+      });
+
+      const tools = Array.isArray(p.tools) ? p.tools : [];
+      const cards = Array.isArray(p.knowledge_cards) ? p.knowledge_cards : [];
+      if (tools.length || cards.length) {
+        const sources = el("div", "zk-trace-item");
+        sources.appendChild(el("div", "zk-trace-step", "工具/知识来源"));
+        tools.forEach((tool) => {
+          if (!tool || !tool.tool) return;
+          const execution = tool.execution_status === "succeeded" ? "执行成功" : "执行失败";
+          const adoption = provenanceAdoptionText(tool.used_in_final_answer);
+          const source = provenanceSourceText(tool);
+          const version = tool.knowledge_version ? ` · ${tool.knowledge_version}` : "";
+          const reasonCode = tool.execution_status === "succeeded" ? tool.fallback_reason : tool.error_code;
+          const reason = provenanceReasonText(reasonCode);
+          const unusedReason =
+            tool.used_in_final_answer !== true
+              ? provenanceUnusedReasonText(tool.unused_reason, "工具")
+              : "";
+          const reasonText = [...new Set([reason, unusedReason].filter(Boolean))].join(" · ");
+          sources.appendChild(
+            el(
+              "div",
+              "zk-trace-sum",
+              `${tool.tool} · ${execution} · ${adoption} · ${source}${version}${reasonText ? ` · ${reasonText}` : ""}`,
+            ),
+          );
+          appendProvenanceRefs(sources, tool.evidence_refs);
+        });
+        const cardSourceLabels = {
+          wx_original: "新经销原创授权",
+          ar_card: "实战智囊卡",
+          nc_licensed_ppt: "内参授权课件",
+        };
+        cards.forEach((card) => {
+          if (!card || !card.card_id) return;
+          const source = cardSourceLabels[card.source] || card.source || "来源待核";
+          const version = card.knowledge_version || "版本待核";
+          const unusedReason =
+            card.used_in_final_answer !== true
+              ? provenanceUnusedReasonText(card.unused_reason, "知识卡")
+              : "";
+          sources.appendChild(
+            el(
+              "div",
+              "zk-trace-sum",
+              `知识卡 ${card.card_id} · ${source} · ${version} · ${provenanceAdoptionText(card.used_in_final_answer)}${unusedReason ? ` · ${unusedReason}` : ""}`,
+            ),
+          );
+          appendProvenanceRefs(sources, card.evidence_refs);
+        });
+        box.appendChild(sources);
+      }
+      hostNode.appendChild(box);
+    }
+
     function renderBotBubbleContents(bubble, data, cardOrigin, row) {
       bubble.replaceChildren();
 
@@ -1345,16 +1713,21 @@
       if (data && data.engine_mode === "byok_harness") {
         bubble.classList.add("is-conv-bubble");
         const localHost = el("div", "zk-card-local zk-bubble-conv");
+        const provenance =
+          data.answer_provenance && typeof data.answer_provenance === "object"
+            ? data.answer_provenance
+            : null;
         const meta = el("div", "zk-b-meta");
         meta.appendChild(el("span", "zk-b-name", "啄客AI 参谋"));
-        const engBadgeNode = el("span", "zk-b-eng zk-eng-byok", "自有大模型 · 工具查账");
+        const engBadgeNode = el("span", "zk-b-eng zk-eng-byok", harnessProvenanceBadge(data));
         meta.appendChild(engBadgeNode);
         const rawTrace = Array.isArray(data.tool_trace) ? data.tool_trace : [];
         const usedExpertMcp = Boolean(
-          (data.intent_label && String(data.intent_label).indexOf("专家会员") >= 0) ||
-            rawTrace.some(
-              (t) => t && String(t.tool || "").indexOf("expert_mcp_") === 0 && t.ok !== false,
-            ),
+          !provenance &&
+            ((data.intent_label && String(data.intent_label).indexOf("专家会员") >= 0) ||
+              rawTrace.some(
+                (t) => t && String(t.tool || "").indexOf("expert_mcp_") === 0 && t.ok !== false,
+              )),
         );
         if (usedExpertMcp) {
           meta.appendChild(el("span", "zk-b-mcp-pill", "新经销专家会员 MCP"));
@@ -1362,6 +1735,7 @@
         const tsConv = nowTimeLabel();
         if (tsConv) meta.appendChild(el("span", "zk-b-time", tsConv));
         localHost.appendChild(meta);
+        if (provenance) appendExpertProvenanceStatus(localHost, provenance);
 
         const convBody = el("div", "zk-conv-body");
         const rawLines = String(data.reply || "")
@@ -1456,8 +1830,9 @@
           localHost.appendChild(kbBox);
         }
 
-        const traceCount = appendTraceDetails(localHost, rawTrace);
-        if (data.disclosure && (traceCount > 0 || conflictRules.length > 0)) {
+        if (provenance) appendProvenanceDetails(localHost, data);
+        appendTraceDetails(localHost, rawTrace);
+        if (data.disclosure) {
           localHost.appendChild(el("div", "zk-b-disc zk-conv-disc", data.disclosure));
         }
 
@@ -2326,7 +2701,7 @@
               el(
                 "div",
                 "zk-mcp-card-exp",
-                "本机 18 个账本查账工具永久免费；开通专家会员后，对话自动挂载新经销远端专家 MCP 工具集，按期订阅、不限次调用、无单次扣分。",
+                "本机 21 个账本查账工具永久免费；开通专家会员后，对话自动挂载新经销远端专家 MCP 工具集，按期订阅、不限次调用、无单次扣分。",
               ),
             );
           }
@@ -2719,7 +3094,7 @@
               "p",
               "zk-cmodal-p",
               mcpMode
-                ? "连接您自己的大模型密钥（推荐 DeepSeek deepseek-chat 或本机 Ollama），即可免费不限次多轮对话并调用本机 18 个只读查账工具；开通专家会员后还会自动挂载新经销专家 MCP 工具集。"
+                ? "连接您自己的大模型密钥（推荐 DeepSeek deepseek-chat 或本机 Ollama），即可免费不限次多轮对话并调用本机 21 个只读查账工具；开通专家会员后还会自动挂载新经销专家 MCP 工具集。"
                 : "接入您自己的大模型不消耗专家额度，仅用于分析您自己的账本趋势，不包含新经销行业知识库、专家智囊库与闭源诊断技能。",
             ),
           );
@@ -3699,13 +4074,24 @@
       return picked.slice(-HARNESS_HISTORY_MAX_ITEMS);
     }
 
-    function shouldUseHarnessStream(effChannel, forbidRemote, forbidPaid) {
+    function isPureHarnessActive() {
       return Boolean(
-        cloudStatus &&
+        !isDemoMode() &&
+          !isOfflineStandalone() &&
+          cloudStatus &&
           cloudStatus.byok_harness_enabled &&
-          (effChannel === "auto" || effChannel === "byok") &&
-          !forbidRemote &&
-          !forbidPaid,
+          !isRestrictedLensActive() &&
+          getActiveLensRole() !== "sales",
+      );
+    }
+
+    function shouldUseHarnessStream(reqBody) {
+      if (!isPureHarnessActive() || !reqBody) return false;
+      const channel = reqBody.advisor_channel || "auto";
+      return Boolean(
+        (channel === "auto" || channel === "byok") &&
+          reqBody.trigger_source !== "user_confirmed" &&
+          reqBody.forbid_remote !== true,
       );
     }
 
@@ -3779,9 +4165,8 @@
       };
     }
 
-    // 流式结果状态：final 正常拿到 final；fallback 仅限「尚未收到任何 SSE 事件」就不支持流式（可安全改走同步）；
-    // cancelled（登出/切角色/被新请求覆盖）、timeout、http_error（含 429）一律不得重放同步 /chat，
-    // 已收到部分事件后的中断与流内 error 事件直接抛错由调用方如实提示
+    // 流式结果状态：final 正常拿到 final；fallback 仅限明确 404/405/501；
+    // cancelled、timeout、网络异常、heartbeat 后断连、响应丢失与 http_error 一律不得重放同步 /chat。
     const HARNESS_STREAM_FINAL = "final";
     const HARNESS_STREAM_FALLBACK = "fallback";
     const HARNESS_STREAM_CANCELLED = "cancelled";
@@ -3791,6 +4176,23 @@
     const HARNESS_STREAM_FALLBACK_STATUSES = [404, 405, 501];
     const HARNESS_STREAM_STALE_WATCH_MS = 400;
     const HARNESS_STREAM_TIMEOUT_MESSAGE = "智能工具查账超时，请稍后重试或缩小问题范围";
+
+    function createAdvisorRequestId() {
+      let raw = "";
+      try {
+        if (global.crypto && typeof global.crypto.randomUUID === "function") {
+          raw = global.crypto.randomUUID();
+        }
+      } catch (_e) {
+        raw = "";
+      }
+      if (!raw) {
+        raw = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random()
+          .toString(36)
+          .slice(2)}`;
+      }
+      return `turn_${String(raw).replace(/[^A-Za-z0-9_-]/g, "")}`.slice(0, 64);
+    }
 
     function readStreamHttpMessage(resp) {
       const status = resp && resp.status ? Number(resp.status) : 0;
@@ -3824,9 +4226,12 @@
     }
 
     async function consumeHarnessChatStream(url, payload, progress, isStale) {
-      // 逐行解析 SSE（event: / data:），返回明确状态对象；调用方只在 fallback 且会话仍有效时才改走同步 /chat
+      // 逐行解析 SSE（event: / data:）；只有明确 404/405/501 才返回 fallback
       if (typeof global.fetch !== "function") {
-        return { status: HARNESS_STREAM_FALLBACK, reason: "fetch_unavailable" };
+        return {
+          status: HARNESS_STREAM_HTTP_ERROR,
+          message: "当前浏览器无法发起流式查询，请刷新或更换浏览器后重试",
+        };
       }
       const api = getApi();
       const headers = { "Content-Type": "application/json", "X-SMB-CSRF": "1" };
@@ -3871,7 +4276,6 @@
           : null;
       const fetchOpts = { method: "POST", headers, credentials: "same-origin", body: JSON.stringify(payload) };
       if (ctrl) fetchOpts.signal = ctrl.signal;
-      let sawEvent = false;
       let finalData = null;
       let streamError = "";
       const cancelReader = () => {
@@ -3919,7 +4323,6 @@
         }
         if (!evt || typeof evt !== "object") return;
         const type = String(evt.type || eventName || "");
-        sawEvent = true;
         if (type === "status") {
           progress.setStatus(evt.message || "正在查账…");
         } else if (type === "tool_start") {
@@ -3935,7 +4338,7 @@
       try {
         const resp = await fetch(streamUrl, fetchOpts);
         if (!resp) {
-          return settle({ status: HARNESS_STREAM_FALLBACK, reason: "no_response" });
+          throw new Error("连接中断，未取得完整结果，请稍后重试");
         }
         if (!resp.ok || !resp.body || typeof resp.body.getReader !== "function") {
           if (!resp.ok && HARNESS_STREAM_FALLBACK_STATUSES.indexOf(resp.status) >= 0) {
@@ -3949,7 +4352,11 @@
               message: harnessHttpErrorMessage(resp.status, rawMsg),
             });
           }
-          return settle({ status: HARNESS_STREAM_FALLBACK, reason: "stream_unreadable" });
+          return settle({
+            status: HARNESS_STREAM_HTTP_ERROR,
+            httpStatus: resp.status,
+            message: "流式响应不可读取，请稍后使用同一提问重试",
+          });
         }
         // 与 api.js 同源：流式响应同样要响应页面版本过期头，交由统一防循环刷新逻辑处理
         if (
@@ -4005,12 +4412,7 @@
           return settle({ status: HARNESS_STREAM_TIMEOUT, message: HARNESS_STREAM_TIMEOUT_MESSAGE });
         }
         settle(null);
-        if (err && err.fromStream) throw err;
-        if (!sawEvent) {
-          // 连响应头都没拿到（连接失败 / 不支持流式）：服务端未确认受理，可安全改走同步通道
-          return { status: HARNESS_STREAM_FALLBACK, reason: "network_error" };
-        }
-        // 已收到部分 SSE 事件后中断：请求已被受理，严禁自动重放，直接如实报错
+        // 任意网络失败都可能发生在服务端受理之后，严禁自动再次 POST
         throw err;
       } finally {
         if (timer) clearTimeout(timer);
@@ -4086,6 +4488,7 @@
                 : {};
         const payload = {
           message: String(cta.original_message || ""),
+          request_id: createAdvisorRequestId(),
           allow_llm_polish: false,
           advisor_channel: chosenTier === "expert" ? "cloud_expert" : "cloud_standard",
           trigger_source: "user_confirmed",
@@ -4220,12 +4623,17 @@
             ? { ...(ctx.getFilters() || {}) }
             : {};
         const curTextDir = detectTextLocalOrFreeDirective(text);
+        const rawSelChannel = selectedChannel || "auto";
+        const pureHarnessTurn = Boolean(
+          isPureHarnessActive() && (rawSelChannel === "auto" || rawSelChannel === "byok"),
+        );
         const cardClickLocal = Boolean(
           isExplicitCardClick && sourceOrigin && sourceOrigin.channel === "local",
         );
         const originForbidsRemote = Boolean(
           curTextDir.forbidRemote ||
-            (!unlocks.unlockRemote &&
+            (!pureHarnessTurn &&
+              !unlocks.unlockRemote &&
               (cardClickLocal || (inheritedOrigin && inheritedOrigin.forbidRemote))),
         );
         const originForbidsPaid = Boolean(
@@ -4239,29 +4647,29 @@
               inheritedOrigin &&
               inheritedOrigin.forbidPolish),
         );
-        const rawSelChannel = selectedChannel || "auto";
         const effChannel = originForbidsRemote
           ? "local"
-          : originForbidsPaid &&
+          : !pureHarnessTurn &&
+              originForbidsPaid &&
               (rawSelChannel === "cloud_expert" || rawSelChannel === "cloud_standard")
             ? "auto"
             : rawSelChannel;
         const payload = {
           message: text,
+          request_id: createAdvisorRequestId(),
           allow_llm_polish:
             effChannel !== "local" &&
             !originForbidsRemote &&
-            !originForbidsPaid &&
-            !originForbidsPolish,
+            (pureHarnessTurn || (!originForbidsPaid && !originForbidsPolish)),
           advisor_channel: effChannel,
         };
         if (isExplicitCardClick) payload.origin_source = "card";
         if (explicitIntent) payload.intent = explicitIntent;
         if (followupFocus) payload.followup_focus = String(followupFocus);
         if (originForbidsRemote) payload.forbid_remote = true;
-        if (originForbidsPaid) payload.forbid_paid = true;
-        if (originForbidsPolish) payload.forbid_polish = true;
-        if (inheritedOrigin) {
+        if (!pureHarnessTurn && originForbidsPaid) payload.forbid_paid = true;
+        if (!pureHarnessTurn && originForbidsPolish) payload.forbid_polish = true;
+        if (inheritedOrigin && !pureHarnessTurn) {
           payload.prev_intent = inheritedOrigin.intent;
           payload.prev_turn_ts = inheritedOrigin.turnTs;
           if (inheritedOrigin.queryScope) {
@@ -4297,13 +4705,8 @@
           payload.role_lens = selectedRoleLens;
         }
         const qs = buildQueryString(filters);
-        // WO-60：Harness 已启用且通道允许远端时走 SSE 流式；
-        // 仅「尚未收到任何 SSE 事件就不支持流式」且会话/角色/当前请求均未变时才回落同步 /chat
-        const useHarnessStream = shouldUseHarnessStream(
-          effChannel,
-          originForbidsRemote,
-          originForbidsPaid,
-        );
+        // Pure Harness 只受显式禁外发与通道门禁约束；仅明确 404/405/501 可回落同步 /chat
+        const useHarnessStream = shouldUseHarnessStream(payload);
         const myLensKey = getCurrentLensKey();
         const turnStale = () =>
           isLoggingOut ||
@@ -4349,7 +4752,7 @@
               throw streamFailure;
             }
           } else {
-            syncFallback = true;
+            throw new Error("无法初始化流式查询进度，请刷新页面后重试");
           }
         }
         if (turnCancelled) {

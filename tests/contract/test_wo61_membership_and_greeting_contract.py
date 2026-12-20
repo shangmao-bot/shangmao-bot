@@ -13,7 +13,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from fastapi.testclient import TestClient
 
-from shangmao.api import ai_advisor
+from shangmao.api import advisor_harness, ai_advisor
 from shangmao.api.app import create_app
 from shangmao.api.cockpit_assets import COCKPIT_BUILD_HEADER, get_cockpit_build_hash
 from tests.contract.test_wo60_advisor_harness_contract import (
@@ -38,12 +38,19 @@ def _headers() -> dict[str, str]:
     return {"X-SMB-CSRF": "1", COCKPIT_BUILD_HEADER: get_cockpit_build_hash()}
 
 
-def _signed_sub_code(priv: Ed25519PrivateKey, key_id: str, expires_at: str) -> str:
+def _signed_sub_code(
+    priv: Ed25519PrivateKey, key_id: str, expires_at: str, tenant_id: str
+) -> str:
     payload = json.dumps(
         {
             "plan_label": "新经销快消专家智囊年度订阅会员",
             "subscription_id": "sub_contract_wo61",
+            "product_scope": "expert_membership_mcp",
+            "not_before": "2026-01-01T00:00:00+08:00",
             "expires_at": expires_at,
+            "tenant_id": tenant_id,
+            "instance_id": "inst_zk1_01",
+            "ticket_type": "legacy_migration",
         },
         ensure_ascii=False,
         separators=(",", ":"),
@@ -95,6 +102,7 @@ def test_greeting_routes_to_pure_harness_and_membership_mcp_endpoints(
                 "- 建议立即核查头部退货客户属于压货冲退还是临期换货。"
             ),
         ],
+        keep_real_toolset=True,
     )
 
     app = create_app(config_dir=tmp_path)
@@ -102,7 +110,9 @@ def test_greeting_routes_to_pure_harness_and_membership_mcp_endpoints(
     with TestClient(app) as cli:
         # 1) 非管理员（finance）无权激活专家订阅会员
         _login(cli, hdrs, info["finance_username"], info["password"])
-        ticket = _signed_sub_code(priv, "wo61-contract-key", "2028-12-31T23:59:59+08:00")
+        ticket = _signed_sub_code(
+            priv, "wo61-contract-key", "2028-12-31T23:59:59+08:00", tid
+        )
         fin_act = cli.post(
             "/api/workbench/advisor/membership/activate",
             headers=hdrs,
@@ -176,11 +186,18 @@ def test_greeting_routes_to_pure_harness_and_membership_mcp_endpoints(
         ]
         assert diag_json["suggestions"] == []
 
-        # 核验发给模型的 tools 清单包含 21 个工具（18 本机 + 3 专家会员 MCP）
-        last_tools_req = json.loads(seen_requests[-3].content)
-        tool_names = [t["function"]["name"] for t in last_tools_req["tools"]]
-        assert len(tool_names) == 21
-        assert "expert_mcp_channel_diagnosis" in tool_names
+        # 会员目录为 22 本机 + 3 专家；本轮只下发计划内的退货与专家工具
+        assert len(advisor_harness.ALL_TOOL_SPECS) == 22
+        assert len(advisor_harness.EXPERT_MCP_TOOL_SPECS) == 3
+        tool_requests = [
+            json.loads(request.content)
+            for request in seen_requests
+            if '"tools"' in request.content.decode("utf-8")
+        ]
+        tool_names = [
+            tool["function"]["name"] for tool in tool_requests[-1]["tools"]
+        ]
+        assert set(tool_names) == {"get_returns_analysis", "expert_mcp_channel_diagnosis"}
 
         # 5) 老板暂停挂载专家会员 MCP 后，mcp_mounted 立即变为 False
         tog_off = cli.post(

@@ -82,12 +82,20 @@ def _make_signed_ticket(
     expires_at: str,
     plan_label: str = "新经销快消专家智囊年度订阅会员",
     subscription_id: str = "sub_wo61_001",
+    tenant_id: str | None = TID,
+    instance_id: str | None = None,
+    ticket_type: str = "subscription",
 ) -> str:
     payload_bytes = json.dumps(
         {
             "plan_label": plan_label,
             "subscription_id": subscription_id,
+            "product_scope": "expert_membership_mcp",
+            "not_before": "2026-01-01T00:00:00+08:00",
             "expires_at": expires_at,
+            "tenant_id": tenant_id,
+            "instance_id": instance_id,
+            "ticket_type": ticket_type,
         },
         ensure_ascii=False,
         separators=(",", ":"),
@@ -183,12 +191,12 @@ def test_ed25519_membership_activation_expiry_toggle_and_private_perms(
     assert expired_view.days_remaining == 0
 
 
-def test_remote_membership_verify_legacy_compat_and_zero_egress(
+def test_remote_membership_verify_legacy_requires_migration_and_zero_egress(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv("SMB_ZERO_EGRESS", raising=False)
 
-    # 1) 旧版已激活设备平滑识别为有效期内订阅会员（零积分计费）
+    # 1) 旧实例不再自动获赠会员，必须另取显式签名迁移票
     legacy_cfg = _make_cfg(instance_id="inst_demo_001", activated_at="2026-12-08T10:00:00+08:00")
     compat_view = M.resolve_expert_membership_view(
         tenant_id=TID,
@@ -196,9 +204,9 @@ def test_remote_membership_verify_legacy_compat_and_zero_egress(
         config_dir=tmp_path,
         now_dt=datetime(2026, 12, 19, 12, 0, 0, tzinfo=SH_TZ),
     )
-    assert compat_view.status == "active"
-    assert compat_view.mcp_mounted is True
-    assert compat_view.expires_date == "2027-12-08"
+    assert compat_view.status == "inactive"
+    assert compat_view.mcp_mounted is False
+    assert compat_view.status_reason == "signed_migration_required"
 
     # 2) 在线订阅中心校验（MockTransport，零真实出网）
     seen_verify: list[dict[str, Any]] = []
@@ -312,11 +320,14 @@ def test_expert_mcp_zero_pii_sanitization_role_boundaries_and_calculators(
         membership=active_view,
         tool_name="expert_mcp_store_breakeven_and_sku_btkq",
         raw_args={
-            "visit_delivery_cost_yuan": 45.0,
-            "monthly_visits": 4,
             "gross_margin_pct": 12.0,
-            "new_sku_unit_gross_profit_yuan": 8.0,
-            "new_sku_entry_cost_yuan": 120.0,
+            "scenario_input": {
+                "visit_delivery_cost_yuan": 45.0,
+                "monthly_visits": 4,
+                "old_sku_monthly_gross_profit": 120.0,
+                "new_sku_unit_gross_profit_yuan": 8.0,
+                "new_sku_entry_cost_yuan": 120.0,
+            },
         },
         config_dir=tmp_path,
     )
@@ -377,7 +388,14 @@ def test_pure_harness_mounts_expert_mcp_and_eliminates_legacy_card_pollution(
         def get_company_overview(self, **_kw: Any) -> dict[str, Any]:
             return {
                 "tool": "get_company_overview",
+                "tenant_id": TID,
+                "role": "boss",
                 "data": {
+                    "period": {
+                        "period_start": "2026-12-01",
+                        "period_end": "2027-01-01",
+                        "as_of_date": "2026-12-18",
+                    },
                     "kpi": {
                         "net_sales_cents": 225270000,
                         "returns_cents": 67320000,
@@ -402,15 +420,64 @@ def test_pure_harness_mounts_expert_mcp_and_eliminates_legacy_card_pollution(
     )
     hcfg = H.HarnessSettings(enabled=True, plaintext_consent=True, tenant_id=TID)
     active_cfg = _make_cfg(instance_id="inst_demo_001", activated_at="2026-12-08T10:00:00+08:00")
+    active_membership = M.ExpertMembershipView(
+        status="active",
+        enabled=True,
+        mcp_mounted=True,
+        plan_label="合成专家会员",
+        subscription_id="sub_wo61_mounted",
+        code_masked="签名票已核验",
+        mcp_base_url="",
+        activated_at="2026-12-19T10:00:00+08:00",
+        expires_at="2027-12-19T23:59:59+08:00",
+        expires_date="2027-12-19",
+        days_remaining=365,
+        consent_accepted=True,
+        zero_egress_locked=False,
+        tools=list(M.EXPERT_MCP_CATALOG),
+        activation_source="legacy_migration",
+        status_reason="active",
+    )
+    monkeypatch.setattr(
+        H, "resolve_expert_membership_view", lambda **_kwargs: active_membership
+    )
 
     seen_bodies: list[dict[str, Any]] = []
+
+    def planned(metric: str, tools: list[str]) -> dict[str, Any]:
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "metric": metric,
+                                "entity_dim": "company",
+                                "period": {
+                                    "period_start": "2026-12-01",
+                                    "period_end": "2027-01-01",
+                                    "as_of_date": "2026-12-18",
+                                },
+                                "scope": {},
+                                "evidence_required": ["ledger_fact"] if tools else [],
+                                "relevant_tools": tools,
+                                "clarification_question": "",
+                            }
+                        )
+                    }
+                }
+            ]
+        }
+
     replies = [
+        planned("conversation", []),
         # 第 1 轮：打招呼「你好」，零工具自然回复，绝不混入 polluted_draft 的旧卡指标与旧卡标题
         {
             "choices": [
                 {"message": {"content": "你好！我是你的快消经营参谋，随时帮你查账或做渠道诊断。"}}
             ]
         },
+        planned("net_sales", ["get_company_overview", "expert_mcp_channel_diagnosis"]),
         # 第 2 轮：联合调用本机账本 + 专家会员 MCP
         {
             "choices": [
@@ -487,10 +554,9 @@ def test_pure_harness_mounts_expert_mcp_and_eliminates_legacy_card_pollution(
     assert greet_res.actions == [], "零工具寒暄轮绝不继承旧卡固定跳转按钮"
     assert greet_res.suggestions == [], "绝不附带旧卡固定继续追问按钮"
 
-    # 验证会员有效期内自动挂载了 18 + 3 = 21 个工具
-    mounted_names = [t["function"]["name"] for t in seen_bodies[0]["tools"]]
-    assert len(mounted_names) == 21
-    assert set(H.EXPERT_MCP_TOOL_SPECS).issubset(set(mounted_names))
+    # 会员目录为 22 本机 + 3 专家；每轮实际只下发 query_plan 选择的工具
+    assert len(H._allowed_tools_for_role("boss")) == 22
+    assert len(H.EXPERT_MCP_TOOL_SPECS) == 3
 
     # 轮次 2：本机查账 + 新经销专家会员 MCP 联合诊断
     diag_res = H.run_advisor_harness(
@@ -507,7 +573,17 @@ def test_pure_harness_mounts_expert_mcp_and_eliminates_legacy_card_pollution(
         ],
         config_dir=tmp_path,
         toolset=_Toolset(),
+        scope_defaults={
+            "period_start": "2026-12-01",
+            "period_end": "2027-01-01",
+            "as_of_date": "2026-12-18",
+        },
     )
+    tool_requests = [body for body in seen_bodies if "tools" in body]
+    assert len(tool_requests) == 2
+    for request in tool_requests:
+        mounted_names = [t["function"]["name"] for t in request["tools"]]
+        assert set(mounted_names) == {"get_company_overview", "expert_mcp_channel_diagnosis"}
     assert diag_res.engine_mode == "byok_harness"
     assert diag_res.intent_label == "AI 参谋 · 专家会员 MCP"
     assert [t.tool for t in diag_res.tool_trace] == [

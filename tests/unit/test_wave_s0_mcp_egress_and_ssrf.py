@@ -1,7 +1,7 @@
 """Wave S0 任务组 B 回归：MCP 零外传 Fail-Closed 门禁（B1）与云端大脑地址防 SSRF/明文传输（B2）。
 
 B1：SMB_ZERO_EGRESS 全局开关、customers/ 与 tenants/ 两套租户目录的 pure_on_premise 锁、
-锁文件损坏/缺失/篡改一律 Fail-Closed、MCP 18 个工具在打开数据库前统一拦截且绝不泄露经营数据与金额、
+锁文件损坏/缺失/篡改一律 Fail-Closed、MCP 21 个工具在打开数据库前统一拦截且绝不泄露经营数据与金额、
 未锁定租户正常放行，以及经 create_shangmao_mcp_server 协议层（streamable-http + Bearer）的拦截验证。
 B2：validate_cloud_base_url 生产默认强校验（https、禁凭据、禁查询串、禁本机/内网/云元数据、
 禁非标准 IP 写法、DNS 解析 Fail-Closed）、测试模式显式放行，以及激活接口、客户端、落库三处接入。
@@ -63,7 +63,7 @@ _BLOCK_PREFIX = "ZERO_EGRESS_BLOCKED: 企业已启用零外传/纯本地模板�
 _RPC_HEADERS = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
 _CSRF = {"X-SMB-CSRF": "1"}
 
-# MCP 18 个工具及其合法最小入参：全部用合法入参，确保拦截发生在工具函数体而非参数校验层
+# MCP 21 个工具及其合法最小入参：全部用合法入参，确保拦截发生在工具函数体而非参数校验层
 _TOOLS: dict[str, dict[str, Any]] = {
     "get_company_overview": {"period_start": "2026-06-01", "period_end": "2026-07-01"},
     "get_weekly_trend": {"period_start": "2026-06-01", "period_end": "2026-07-01"},
@@ -96,6 +96,15 @@ _TOOLS: dict[str, dict[str, Any]] = {
         "period_start": "2026-06-01",
         "period_end": "2026-07-01",
     },
+    "get_distill_insights": {
+        "period_start": "2026-06-01",
+        "period_end": "2026-07-01",
+    },
+    "get_target_and_rebate_progress": {
+        "period_start": "2026-06-01",
+        "period_end": "2026-07-01",
+    },
+    "get_roi_analysis": {"analysis_scope": "general_financial"},
 }
 # 合成经营数据里的店名、品名与金额，任何拦截输出中都不得出现
 _SECRET_MARKERS = (
@@ -424,7 +433,7 @@ def test_b1_default_config_dir_used_when_not_passed(
     assert is_zero_egress_locked(_TENANT)[0] is True
 
 
-# ── B1：MCP 工具集 18 个工具在打开数据库前统一拦截 ────────────────────────────
+# ── B1：MCP 工具集 21 个工具在打开数据库前统一拦截 ────────────────────────────
 
 
 def test_b1_regression_enumerates_every_public_toolset_method() -> None:
@@ -450,7 +459,7 @@ def test_b1_authentication_precedes_zero_egress_gate(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("trigger", sorted(_LOCK_TRIGGERS))
-def test_b1_all_18_tools_blocked_before_touching_db(
+def test_b1_all_21_tools_blocked_before_touching_db(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     forbid_db: list[str],
@@ -1090,7 +1099,7 @@ def test_b1_real_token_mcp_tools_blocked_when_locked_and_pass_when_unlocked(
         _write_lock(tmp_path, "customers", tid, _MASKED_EGRESS)
         _assert_overview_works()
 
-        # 各类锁定场景：18 个工具全部拦截，且一次数据库会话都没有打开
+        # 各类锁定场景：21 个工具全部拦截，且一次数据库会话都没有打开
         for trigger in sorted(_LOCK_TRIGGERS):
             _reset_locks(tmp_path, monkeypatch)
             _LOCK_TRIGGERS[trigger](monkeypatch, tmp_path, tid)

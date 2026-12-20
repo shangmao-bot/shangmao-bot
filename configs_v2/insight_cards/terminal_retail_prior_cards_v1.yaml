@@ -74,6 +74,11 @@ cards:
       - "门店处于明显季节切换期或大促压货后的库存消化期"
       - "历史销售台账存在大段缺采集断档或整批清库结构断点"
       - "跨行业转向长周期低频大宗流通批发生意"
+    version: "2.1.0"
+    updated_at: "2026-01-01"
+    topics: ["general", "demand_and_reorder"]
+    industries: ["fmcg", "beverage", "personal_care", "snacks", "grain_oil", "dairy", "alcohol", "mixed_fmcg"]
+    scopes: ["company", "store", "sku"]
     maintainer: "v2_knowledge_governance"
     review_by_date: "2027-06-30"
 
@@ -115,6 +120,11 @@ cards:
       - "下游客户以周配或月配批发为主，进货日受车线排期而非终端客流决定"
       - "门店业态主数据尚未清洗归类导致错把异业态混作同组"
       - "法定长假调休改变常规工作日与周末客流结构"
+    version: "2.1.0"
+    updated_at: "2026-01-01"
+    topics: ["general", "demand_and_reorder"]
+    industries: ["fmcg", "beverage", "personal_care", "snacks", "grain_oil", "dairy", "alcohol", "mixed_fmcg"]
+    scopes: ["company", "store", "channel"]
     maintainer: "v2_knowledge_governance"
     review_by_date: "2027-06-30"
 
@@ -156,6 +166,11 @@ cards:
       - "缺乏同类型参照门店，强行混入异业态门店拉偏选品基准"
       - "未排除总部统一强配导致的新老店铺货重合偏差"
       - "目标门店缺冷柜或受渠道专供限制而不可售"
+    version: "2.1.0"
+    updated_at: "2026-01-01"
+    topics: ["general", "assortment", "demand_and_reorder"]
+    industries: ["fmcg", "beverage", "personal_care", "snacks", "grain_oil", "dairy", "alcohol", "mixed_fmcg"]
+    scopes: ["company", "store", "sku", "category"]
     maintainer: "v2_knowledge_governance"
     review_by_date: "2027-06-30"
 
@@ -196,6 +211,11 @@ cards:
       - "合作客户由小面积便利店升级为大面积商超或连锁仓配体系"
       - "厂家启动核心主力规格切换且附带清晰陈列核销协议"
       - "门店老板主动提出特定品类补缺采购需求"
+    version: "2.1.0"
+    updated_at: "2026-01-01"
+    topics: ["general", "assortment", "credit_and_receivables"]
+    industries: ["fmcg", "beverage", "personal_care", "snacks", "grain_oil", "dairy", "alcohol", "mixed_fmcg"]
+    scopes: ["company", "store", "sku", "channel"]
     maintainer: "v2_knowledge_governance"
     review_by_date: "2027-06-30"
 
@@ -237,6 +257,11 @@ cards:
       - "缺少足够历史补货记录导致无法估计门店个体补货间隔"
       - "未区分正常季节性停售与真实竞品切货流失"
       - "业务方尚未明确误报打扰与漏报失客的相对权重"
+    version: "2.1.0"
+    updated_at: "2026-01-01"
+    topics: ["general", "store_churn"]
+    industries: ["fmcg", "beverage", "personal_care", "snacks", "grain_oil", "dairy", "alcohol", "mixed_fmcg"]
+    scopes: ["company", "store", "channel"]
     maintainer: "v2_knowledge_governance"
     review_by_date: "2027-06-30"
 
@@ -276,5 +301,10 @@ cards:
     failure_conditions:
       - "所有商品均已完成财务有效进价核定且门店已进入成熟稳定复购期"
       - "品牌专营高端礼盒场景天然以高单价低频成交为主"
+    version: "2.1.0"
+    updated_at: "2026-01-01"
+    topics: ["general", "assortment", "promotion_and_pricing"]
+    industries: ["fmcg", "beverage", "personal_care", "snacks", "grain_oil", "dairy", "alcohol", "mixed_fmcg"]
+    scopes: ["company", "store", "sku", "category"]
     maintainer: "v2_knowledge_governance"
     review_by_date: "2027-06-30"

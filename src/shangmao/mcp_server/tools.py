@@ -1,7 +1,7 @@
 """商贸Bot 只读 MCP 工具集（V21-WO-10 + 四层增长元思考，WorkBuddy / Claude / Cursor 直连）。
 
 安全与确定性红线：
-1. 全部 18 个工具强制在令牌绑定员工的 `rls_session(..., read_only=True)` 只读事务内执行；
+1. 全部 21 个工具强制在令牌绑定员工的 `rls_session(..., read_only=True)` 只读事务内执行；
 2. 模型永不算账：复用驾驶舱确定性查询与权威 SQL 口径；
    网页同源工具保持输出一致，新增查询明确披露范围与待核项；
 3. 严禁任何工具接收 password / secret / token 参数；
@@ -14,10 +14,10 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import fields, is_dataclass, replace
 from datetime import date, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
@@ -60,12 +60,16 @@ from shangmao.diagnosis import (
     classify_query_and_select_skills,
     run_meta_thinking_diagnosis_from_db,
 )
+from shangmao.distill.health_gate import run_distill_health_gate
+from shangmao.distill.quadrant_and_gaps import compute_distill_insights
+from shangmao.finance.v2_wave1 import evaluate_self_funded_campaign_roi
 from shangmao.finance.working_capital import query_working_capital_report
 from shangmao.inventory.expiry_clearance_estimator import evaluate_expiry_clearance
 from shangmao.modules.compiler import execute_module_spec
 from shangmao.modules.store import ModuleNotFoundError, get_module_by_slug, list_visible_modules
-from shangmao.money import round_cents_decimal
+from shangmao.money import round_cents_decimal, scenario_yuan_to_cents
 from shangmao.ontology.concepts import stock_health_alerts
+from shangmao.ontology.primitives import customer_dim_join_sql
 from shangmao.reconcile.cost_evidence import COSTED_SALES_LINES_SQL, EFF_SALES_UNIT_COST_SQL
 from shangmao.reconcile.master_dirty_checks import (
     MASTER_DIRTY_CHECKS,
@@ -83,6 +87,8 @@ from shangmao.semantic.gross_margin_waterfall import (
     compute_gross_margin_waterfall_db,
     render_waterfall_summary,
 )
+from shangmao.targets.models import classify_target_period
+from shangmao.targets.service import query_target_profit_overview
 from shangmao.v2_runtime import (
     V2RuntimeContext,
     resolve_tenant_v2_runtime,
@@ -109,8 +115,24 @@ ALL_MCP_TOOL_NAMES: tuple[str, ...] = (
     "get_sales_rep_performance",
     "compare_periods_or_entities",
     "get_data_completeness_audit",
+    "get_distill_insights",
+    "get_target_and_rebate_progress",
+    "get_roi_analysis",
 )
-_DATA_ONLY_ENVELOPE_TOOLS = frozenset(ALL_MCP_TOOL_NAMES[-7:])
+_DATA_ONLY_ENVELOPE_TOOLS = frozenset(
+    {
+        "search_entities",
+        "get_returns_analysis",
+        "get_profit_and_loss_ranking",
+        "get_ar_and_fee_summary",
+        "get_sales_rep_performance",
+        "compare_periods_or_entities",
+        "get_data_completeness_audit",
+        "get_distill_insights",
+        "get_target_and_rebate_progress",
+        "get_roi_analysis",
+    }
+)
 _METHODOLOGY_KEYS = frozenset({"check_cost_level", "lowest_cost_check", "cost_level"})
 
 _MCP_STATEMENT_TIMEOUT_MS = 10_000
@@ -127,6 +149,54 @@ _CALIBER_NOTICE = (
     "金额统一为整数分（*_cents）；缺失或未接入数据返回 null（NULL ≠ 0，严禁模型自行推算或补零）。"
 )
 ZERO_EGRESS_BLOCKED_CODE = "ZERO_EGRESS_BLOCKED"
+_ROI_ANALYSIS_SCOPES = frozenset({"general_financial", "self_funded_campaign", "sku"})
+_ROI_FORMULA_ID = "self_funded_campaign_incremental_gp_roi_v1"
+_ROI_FORMULA_TEXT = (
+    "活动增量 ROI(%) = 毛利增量（T+N 复盘期毛利一 − 基期日均毛利一 × 复盘天数）"
+    "÷ 自费净投入 × 100"
+)
+_ROI_SCOPE_NOTE = (
+    "仅支持 self_funded_campaign 活动增量口径；费销比、净销与毛利率不等于 ROI，"
+    "前后期对照也不单独证明活动因果。"
+)
+_ROI_MISSING_EVIDENCE: dict[str, tuple[str, str]] = {
+    "not_computable_missing_baseline": (
+        "insufficient_benefit_evidence",
+        "基期无有效订单明细，活动增量收益待核。",
+    ),
+    "not_computable_empty_window": (
+        "insufficient_benefit_evidence",
+        "活动期、基期或 T+N 复盘期无有效订单明细，活动增量收益待核。",
+    ),
+    "not_computable_missing_cost": (
+        "insufficient_benefit_evidence",
+        "缺有效成本或存在 0 成本占位，活动增量收益待核，绝不按 0 补齐。",
+    ),
+    "not_computable_post_review_reversal": (
+        "insufficient_benefit_evidence",
+        "发现跨期或跨窗口红冲，活动增量收益待核。",
+    ),
+    "not_computable_missing_campaign_fees": (
+        "insufficient_cost_evidence",
+        "缺少活动 ID 绑定的自担费用，自费净投入待核。",
+    ),
+    "not_computable_nonpositive_net_investment": (
+        "insufficient_cost_evidence",
+        "自费净投入不大于 0，活动投入与确认补偿待核。",
+    ),
+    "not_computable_unverified_fees": (
+        "insufficient_cost_evidence",
+        "费用凭证失衡或补偿冲突，费用凭证与自费净投入待核。",
+    ),
+    "not_computable_missing_scope": (
+        "scope_mismatch",
+        "活动商品与客户范围均缺失，不能用全公司同期变化评价活动投产。",
+    ),
+    "not_computable_overlapping_baseline": (
+        "scope_mismatch",
+        "活动期或复盘期与基期时间重叠，前后范围不一致。",
+    ),
+}
 _ZERO_EGRESS_BLOCKED_MESSAGE = (
     f"{ZERO_EGRESS_BLOCKED_CODE}: 企业已启用零外传/纯本地模板模式，MCP 禁止输出经营数据与金额"
 )
@@ -272,6 +342,329 @@ def _gp1_agg_select_sql(alias: str = "", *, round_int: bool = False) -> str:
         f"COALESCE(SUM(CASE WHEN {p}kind IN ('sale', 'gift_sale') "
         f"AND {p}missing_cost_flag = 1 THEN 1 ELSE 0 END), 0) AS missing_sale_cost_rows"
     )
+
+
+def _pnl_population_summary(
+    rows: list[dict[str, Any]],
+    *,
+    entity_dim: str,
+    return_coverage_complete: bool,
+    isolated_wholesale_count: int | None = None,
+) -> dict[str, Any]:
+    evaluated = [row for row in rows if row.get("gross_profit_one_cents") is not None]
+    losses = [row for row in evaluated if int(row["gross_profit_one_cents"]) < 0]
+    return {
+        "entity_dim": entity_dim,
+        "total_active_entities": len(rows),
+        "cost_verified_entities": len(evaluated),
+        "loss_making_count": len(losses),
+        "loss_making_total_gp1_cents": sum(
+            int(row["gross_profit_one_cents"]) for row in losses
+        ),
+        "profitable_count": sum(
+            1 for row in evaluated if int(row["gross_profit_one_cents"]) > 0
+        ),
+        "breakeven_zero_count": sum(
+            1 for row in evaluated if int(row["gross_profit_one_cents"]) == 0
+        ),
+        "pending_cost_only_count": sum(
+            1
+            for row in rows
+            if int(row.get("covered_cost_rows") or 0) == 0
+            and int(row.get("missing_cost_rows") or 0) > 0
+        ),
+        "partial_cost_count": sum(
+            1
+            for row in rows
+            if int(row.get("covered_cost_rows") or 0) > 0
+            and int(row.get("missing_cost_rows") or 0) > 0
+        ),
+        "pending_return_coverage_count": 0 if return_coverage_complete else len(rows),
+        "isolated_wholesale_count": isolated_wholesale_count,
+    }
+
+
+def _sort_entity_pnl_items(items: list[dict[str, Any]], sort_by: str) -> None:
+    def identity(item: dict[str, Any]) -> str:
+        return str(
+            item.get("store_name")
+            or item.get("customer_name")
+            or item.get("region_name")
+            or item.get("sku")
+            or ""
+        )
+
+    if sort_by == "lowest_margin_pct":
+        items.sort(
+            key=lambda item: (
+                item["gross_margin_one_pct"] is None,
+                float(item["gross_margin_one_pct"] or 0),
+                identity(item),
+            )
+        )
+    elif sort_by == "highest_profit_cents":
+        items.sort(
+            key=lambda item: (
+                item["gross_profit_one_cents"] is None,
+                -int(item["gross_profit_one_cents"] or 0),
+                identity(item),
+            )
+        )
+    else:
+        items.sort(
+            key=lambda item: (
+                item["gross_profit_one_cents"] is None,
+                int(item["gross_profit_one_cents"] or 0),
+                identity(item),
+            )
+        )
+
+
+def _query_entity_pnl_data(
+    session: Session,
+    viewer: ViewerContext,
+    filters: CockpitFilters,
+    *,
+    entity_dim: str,
+    sort_by: str,
+    keyword: str,
+    dim_node: str,
+    top_n: int,
+) -> dict[str, Any]:
+    if sort_by == "inversion_alerts":
+        raise ValueError("inversion_alerts 仅支持 entity_dim='sku'")
+    cte, params = _filtered_sales_base_sql(viewer, filters, include_cost=True)
+    line_table = "filtered_lines"
+    if dim_node:
+        cte = _route_scoped_cte(cte)
+        line_table = "scoped_lines"
+    clean_keyword = keyword.strip()
+    params.update(
+        {
+            "kw": clean_keyword,
+            "kw_like": _ilike_contains(clean_keyword),
+            "route_name": dim_node or None,
+        }
+    )
+    region_join = ""
+    region_select = "CAST(NULL AS text) AS region_name"
+    region_group = ""
+    role_filter = ""
+    if entity_dim == "region":
+        role_filter = "AND c.customer_role = 'terminal'"
+        region_group = ", region_name"
+        if filters.dim_key:
+            dim_date = (
+                "fl.bdate"
+                if filters.dimension_as_of == "event_date"
+                else "CAST(:as_of AS date)"
+            )
+            region_join = customer_dim_join_sql(
+                dim_date, "fl.store_id", alias="pnl_dim", dim_param=":pnl_dim"
+            )
+            region_select = (
+                "COALESCE(pnl_dim.name, NULLIF(TRIM(fl.route_name), ''), '未绑定线路')"
+                " AS region_name"
+            )
+            params["pnl_dim"] = filters.dim_key
+        else:
+            region_select = "COALESCE(NULLIF(TRIM(fl.route_name), ''), '未填区域') AS region_name"
+        keyword_sql = "AND (CAST(:kw AS text) = '' OR COALESCE("
+        keyword_sql += (
+            "pnl_dim.name, NULLIF(TRIM(fl.route_name), ''), '未绑定线路')"
+            if filters.dim_key
+            else "NULLIF(TRIM(fl.route_name), ''), '未填区域')"
+        )
+        keyword_sql += " ILIKE :kw_like ESCAPE '\\')"
+    else:
+        keyword_sql = "AND (CAST(:kw AS text) = '' OR c.name ILIKE :kw_like ESCAPE '\\')"
+    rows_raw = (
+        _execute_profit_query(
+            session,
+            text(
+                f"""
+                {cte},
+                entity_agg AS (
+                    SELECT c.customer_id, c.name AS customer_name, c.customer_role,
+                           {region_select},
+                           COALESCE(SUM(fl.gross_sale_amount), 0) AS gross_dec,
+                           COALESCE(SUM(fl.return_amount), 0) AS return_dec,
+                           COALESCE(SUM(fl.net_amount), 0) AS net_dec,
+                           COUNT(DISTINCT CASE WHEN fl.kind = 'sale' AND NOT fl.is_reversal
+                                               THEN fl.doc_no END) AS order_count,
+                           {_gp1_agg_select_sql("fl")}
+                    FROM {line_table} fl
+                    JOIN std_customers c
+                      ON c.tenant_id = :t AND c.customer_id = fl.store_id
+                    {region_join}
+                    WHERE 1 = 1 {role_filter} {keyword_sql}
+                    GROUP BY c.customer_id, c.name, c.customer_role {region_group}
+                )
+                SELECT * FROM entity_agg WHERE order_count > 0
+                """
+            ),
+            params,
+        )
+        .mappings()
+        .all()
+    )
+    rows: list[dict[str, Any]] = [dict(row) for row in rows_raw]
+    isolated_wholesale_count: int | None = None
+    if entity_dim == "store":
+        isolated_wholesale_count = sum(
+            1 for row in rows if row["customer_role"] == "sub_distributor"
+        )
+        rows = [row for row in rows if row["customer_role"] == "terminal"]
+    if entity_dim == "region":
+        grouped: dict[str, dict[str, Any]] = {}
+        decimal_keys = (
+            "gross_dec",
+            "return_dec",
+            "net_dec",
+            "gp1_dec",
+            "covered_sales_dec",
+            "missing_cost_rev_dec",
+            "confirmed_cost_dec",
+            "unreversed_return_dec",
+        )
+        count_keys = (
+            "covered_cost_rows",
+            "missing_cost_rows",
+            "covered_return_rows",
+            "unreversed_return_rows",
+            "missing_sale_cost_rows",
+            "order_count",
+        )
+        for row in rows:
+            name = str(row["region_name"])
+            target = grouped.setdefault(
+                name,
+                {
+                    "region_name": name,
+                    "customer_role": "terminal",
+                    **{key: Decimal(0) for key in decimal_keys},
+                    **dict.fromkeys(count_keys, 0),
+                },
+            )
+            for key in decimal_keys:
+                target[key] += Decimal(str(row.get(key) or 0))
+            for key in count_keys:
+                target[key] += int(row.get(key) or 0)
+        rows = list(grouped.values())
+
+    ret_cov = return_coverage_for_period(
+        session, viewer.tenant_id, filters.period_start, filters.period_end
+    )
+    has_unallocated_header = False
+    if filters.sku or filters.category:
+        has_unallocated_header, _, _ = _unallocated_header_return_scope(
+            session, viewer, filters
+        )
+    ret_complete = bool(ret_cov["complete"]) and not has_unallocated_header
+    route_matched = bool(rows) if dim_node else True
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        covered = int(row["covered_cost_rows"] or 0)
+        missing = int(row["missing_cost_rows"] or 0)
+        gp1 = round_cents_decimal(Decimal(str(row["gp1_dec"] or 0)))
+        covered_sales = round_cents_decimal(Decimal(str(row["covered_sales_dec"] or 0)))
+        can_evaluate = ret_complete and route_matched and covered > 0
+        gross = round_cents_decimal(Decimal(str(row["gross_dec"] or 0)))
+        returns = round_cents_decimal(Decimal(str(row["return_dec"] or 0)))
+        net = round_cents_decimal(Decimal(str(row["net_dec"] or 0)))
+        item: dict[str, Any] = {
+            "gross_sales_cents": gross,
+            "returns_cents": returns if ret_complete else None,
+            "net_sales_cents": net if ret_complete and route_matched else None,
+            "covered_sales_cents": covered_sales,
+            "gross_profit_one_cents": gp1 if can_evaluate else None,
+            "gross_margin_one_pct": (
+                safe_ratio_pct(gp1, covered_sales) if can_evaluate else None
+            ),
+            "return_rate_pct": safe_ratio_pct(returns, gross) if ret_complete else None,
+            "covered_cost_rows": covered,
+            "missing_cost_rows": missing,
+            "cost_coverage_status": (
+                "unverified_returns"
+                if not ret_complete
+                else "pending"
+                if covered == 0
+                else "partial"
+                if missing > 0
+                else "verified"
+            ),
+        }
+        if entity_dim == "region":
+            item["region_name"] = str(row["region_name"])
+        else:
+            cust_role = str(row["customer_role"])
+            item.update(
+                {
+                    "customer_id": int(row["customer_id"]),
+                    "store_key": str(row["customer_id"]),
+                    "customer_name": str(row["customer_name"]),
+                    "customer_type": cust_role,
+                }
+            )
+            if cust_role == "terminal":
+                item["store_name"] = str(row["customer_name"])
+        items.append(item)
+    _sort_entity_pnl_items(items, sort_by)
+    evaluated_gp = [
+        int(item["gross_profit_one_cents"])
+        for item in items
+        if item["gross_profit_one_cents"] is not None
+    ]
+    summary_gp = sum(evaluated_gp) if evaluated_gp else None
+    covered_sales_total = sum(int(item["covered_sales_cents"]) for item in items)
+    data: dict[str, Any] = {
+        "period": _period_payload(filters),
+        "scope": {
+            "dim_node": dim_node or None,
+            "route_filter_applied": bool(dim_node),
+            "matched": route_matched if dim_node else None,
+        },
+        "summary": {
+            "net_sales_cents": (
+                sum(int(item["net_sales_cents"]) for item in items)
+                if ret_complete and route_matched
+                else None
+            ),
+            "gross_profit_one_cents": summary_gp,
+            "gross_margin_one_pct": (
+                safe_ratio_pct(summary_gp, covered_sales_total)
+                if summary_gp is not None
+                else None
+            ),
+            "covered_cost_rows": sum(int(item["covered_cost_rows"]) for item in items),
+            "total_cost_rows": sum(
+                int(item["covered_cost_rows"]) + int(item["missing_cost_rows"])
+                for item in items
+            ),
+            "missing_cost_rows": sum(int(item["missing_cost_rows"]) for item in items),
+            "cost_coverage_status": (
+                "unverified_returns"
+                if not ret_complete
+                else "none"
+                if not items
+                else "partial"
+                if any(int(item["missing_cost_rows"]) > 0 for item in items)
+                else "complete"
+            ),
+        },
+        "population_summary": _pnl_population_summary(
+            items,
+            entity_dim=entity_dim,
+            return_coverage_complete=ret_complete and route_matched,
+            isolated_wholesale_count=isolated_wholesale_count,
+        ),
+        "items": items[:top_n],
+        "inversion_items": [],
+        "sample_doc_refs": [],
+    }
+    if not route_matched:
+        data["disclosure"] = _DIM_NODE_NO_MATCH_DISCLOSURE
+    return data
 
 
 def _ilike_contains(value: str) -> str:
@@ -572,7 +965,7 @@ def _wrap_envelope(
 
 
 class ShangmaoMcpToolset:
-    """商贸Bot 确定性只读 MCP 18 个工具实现（零 LLM 算账、全 RLS 只读事务）。"""
+    """商贸Bot 确定性只读 MCP 21 个工具实现（零 LLM 算账、全 RLS 只读事务）。"""
 
     def __init__(
         self,
@@ -581,17 +974,28 @@ class ShangmaoMcpToolset:
         config_dir: Path | None = None,
         engine: Engine | None = None,
         default_web_base_url: str = "http://127.0.0.1:8000",
+        request_context: Any = None,
     ) -> None:
         self._viewer_resolver = viewer_resolver
         self._config_root = config_directory(config_dir)
         self._engine = engine
         self._default_web_base_url = default_web_base_url.rstrip("/")
+        self._request_context = request_context
+
+    def _statement_timeout_ms(self) -> int:
+        if self._request_context is None:
+            return _MCP_STATEMENT_TIMEOUT_MS
+        self._request_context.check()
+        remaining_ms = max(1, int(self._request_context.remaining() * 1000))
+        return min(_MCP_STATEMENT_TIMEOUT_MS, remaining_ms)
 
     def _eng(self) -> Engine:
         return self._engine if self._engine is not None else app_engine()
 
     def _resolve_viewer(self) -> ViewerContext:
-        """全部工具统一经此取得访问者：身份解析后立即执行零外传门禁，确保 18 个工具无遗漏。"""
+        """全部工具统一经此取得访问者：身份解析后立即执行零外传门禁，确保 21 个工具无遗漏。"""
+        if self._request_context is not None:
+            self._request_context.check()
         viewer = self._viewer_resolver()
         self._assert_zero_egress_allowed(viewer)
         return viewer
@@ -624,7 +1028,7 @@ class ShangmaoMcpToolset:
             viewer.role,
             engine=self._eng(),
             read_only=True,
-            statement_timeout_ms=_MCP_STATEMENT_TIMEOUT_MS,
+            statement_timeout_ms=self._statement_timeout_ms(),
         ) as session:
             filters = _resolve_cockpit_filters(
                 session,
@@ -664,7 +1068,7 @@ class ShangmaoMcpToolset:
             viewer.role,
             engine=self._eng(),
             read_only=True,
-            statement_timeout_ms=_MCP_STATEMENT_TIMEOUT_MS,
+            statement_timeout_ms=self._statement_timeout_ms(),
         ) as session:
             filters = _resolve_cockpit_filters(
                 session,
@@ -702,7 +1106,7 @@ class ShangmaoMcpToolset:
             viewer.role,
             engine=self._eng(),
             read_only=True,
-            statement_timeout_ms=_MCP_STATEMENT_TIMEOUT_MS,
+            statement_timeout_ms=self._statement_timeout_ms(),
         ) as session:
             runtime = _load_runtime(self._config_root, viewer.tenant_id)
             dim = (split_dimension or "").strip() or (
@@ -750,7 +1154,7 @@ class ShangmaoMcpToolset:
             viewer.role,
             engine=self._eng(),
             read_only=True,
-            statement_timeout_ms=_MCP_STATEMENT_TIMEOUT_MS,
+            statement_timeout_ms=self._statement_timeout_ms(),
         ) as session:
             filters = _resolve_cockpit_filters(
                 session,
@@ -851,7 +1255,7 @@ class ShangmaoMcpToolset:
             viewer.role,
             engine=self._eng(),
             read_only=True,
-            statement_timeout_ms=_MCP_STATEMENT_TIMEOUT_MS,
+            statement_timeout_ms=self._statement_timeout_ms(),
         ) as session:
             concept = stock_health_alerts(session, viewer.tenant_id, as_of_date=eff_day)
             expiry_coverage = _latest_inventory_coverage(
@@ -975,7 +1379,7 @@ class ShangmaoMcpToolset:
             viewer.role,
             engine=self._eng(),
             read_only=True,
-            statement_timeout_ms=_MCP_STATEMENT_TIMEOUT_MS,
+            statement_timeout_ms=self._statement_timeout_ms(),
         ) as session:
             raw_sf = evaluate_safety_floor(session, viewer.tenant_id, as_of_date=eff_day)
             sf_report = sanitize_safety_floor_for_role(raw_sf, viewer.role)
@@ -1047,7 +1451,7 @@ class ShangmaoMcpToolset:
             viewer.role,
             engine=self._eng(),
             read_only=True,
-            statement_timeout_ms=_MCP_STATEMENT_TIMEOUT_MS,
+            statement_timeout_ms=self._statement_timeout_ms(),
         ) as session:
             runtime = _load_runtime(self._config_root, viewer.tenant_id)
             if runtime is not None:
@@ -1093,7 +1497,7 @@ class ShangmaoMcpToolset:
             viewer.role,
             engine=self._eng(),
             read_only=True,
-            statement_timeout_ms=_MCP_STATEMENT_TIMEOUT_MS,
+            statement_timeout_ms=self._statement_timeout_ms(),
         ) as session:
             if not clean_slug:
                 mods = list_visible_modules(session, viewer)
@@ -1232,6 +1636,7 @@ class ShangmaoMcpToolset:
         store_key: str = "",
         as_of_date: str = "",
         canonical_sku: str = "",
+        scenario_credit_limit_yuan: Decimal | int | float | str | None = None,
         credit_limit_cents: int | None = None,
         business_posture: str = "unspecified",
         max_skills: int = 3,
@@ -1257,6 +1662,16 @@ class ShangmaoMcpToolset:
         diag_role = viewer.role if viewer.role in FINANCE_ROLES else "sales"
         clean_store = (store_key or "").strip()
         clean_sku = (canonical_sku or "").strip() or None
+        scenario_cents: int | None = None
+        scenario_input: dict[str, Any] = {}
+        if scenario_credit_limit_yuan is not None:
+            scenario_cents = scenario_yuan_to_cents(scenario_credit_limit_yuan)
+            if viewer.role in FINANCE_ROLES:
+                scenario_input = {
+                    "credit_limit_yuan": str(Decimal(str(scenario_credit_limit_yuan))),
+                    "credit_limit_cents": scenario_cents,
+                    "assumption": "user_supplied_scenario",
+                }
 
         with rls_session(
             viewer.tenant_id,
@@ -1264,7 +1679,7 @@ class ShangmaoMcpToolset:
             viewer.role,
             engine=self._eng(),
             read_only=True,
-            statement_timeout_ms=_MCP_STATEMENT_TIMEOUT_MS,
+            statement_timeout_ms=self._statement_timeout_ms(),
         ) as session:
             eff_aod = parsed_aod
             if eff_aod is None:
@@ -1280,18 +1695,67 @@ class ShangmaoMcpToolset:
 
             resolved_ck: str | None = clean_store or None
             if resolved_ck:
-                # 支持按店名直接匹配可见门店
-                by_name = session.execute(
-                    text(
-                        "SELECT canonical_key FROM v_canonical_customers"
-                        " WHERE tenant_id = :t"
-                        "   AND (canonical_key = :k OR external_code = :k OR name = :k)"
-                        " LIMIT 1"
-                    ),
-                    {"t": viewer.tenant_id, "k": resolved_ck},
-                ).scalar()
-                if by_name is not None:
-                    resolved_ck = str(by_name)
+                requested_store = resolved_ck
+                candidate_rows = (
+                    session.execute(
+                        text(
+                            "SELECT canonical_key, external_code, name"
+                            " FROM v_canonical_customers"
+                            " WHERE tenant_id = :t AND canonical_key = :k"
+                            " GROUP BY canonical_key, external_code, name"
+                            " ORDER BY canonical_key, external_code LIMIT 20"
+                        ),
+                        {"t": viewer.tenant_id, "k": requested_store},
+                    )
+                    .mappings()
+                    .all()
+                )
+                if not candidate_rows:
+                    candidate_rows = (
+                        session.execute(
+                            text(
+                                "SELECT canonical_key, external_code, name"
+                                " FROM v_canonical_customers"
+                                " WHERE tenant_id = :t"
+                                "   AND (external_code = :k OR name = :k)"
+                                " GROUP BY canonical_key, external_code, name"
+                                " ORDER BY canonical_key, external_code LIMIT 20"
+                            ),
+                            {"t": viewer.tenant_id, "k": requested_store},
+                        )
+                        .mappings()
+                        .all()
+                    )
+                candidates_by_key: dict[str, dict[str, Any]] = {}
+                for row in candidate_rows:
+                    key = str(row["canonical_key"])
+                    candidates_by_key.setdefault(
+                        key,
+                        {
+                            "store_key": key,
+                            "external_code": str(row["external_code"] or ""),
+                            "name": str(row["name"] or ""),
+                        },
+                    )
+                candidates = list(candidates_by_key.values())
+                if len(candidates) == 1:
+                    resolved_ck = str(candidates[0]["store_key"])
+                elif candidates:
+                    clarification_payload = {
+                        "mode": "clarification_required",
+                        "as_of_date": eff_aod.isoformat(),
+                        "candidates": candidates,
+                        "hint": "同名门店有多个候选，请澄清并选择候选 store_key 后重试。",
+                    }
+                    safe_c = _strip_forbidden_keys_for_role(
+                        _json_safe(clarification_payload),
+                        viewer.role,
+                        preserve_methodology_fields=True,
+                    )
+                    _assert_role_clean(
+                        safe_c, viewer.role, tool_name="run_growth_meta_diagnosis"
+                    )
+                    return _wrap_envelope("run_growth_meta_diagnosis", viewer, safe_c)
             else:
                 # 未传 store_key 时优先尝试从 query 里命中可见门店，否则给路由计划与可选样本店
                 vrows = (
@@ -1338,6 +1802,8 @@ class ShangmaoMcpToolset:
                             "请传入 store_key（可用上述可见门店编码或店名）以执行单店全链取证。"
                         ),
                     }
+                    if scenario_input:
+                        payload["scenario_input"] = scenario_input
                     safe_p = _strip_forbidden_keys_for_role(
                         _json_safe(payload), viewer.role, preserve_methodology_fields=True
                     )
@@ -1357,12 +1823,20 @@ class ShangmaoMcpToolset:
                     "routing_plan": plan.to_dict(),
                     "hint": "当前账号可见范围内暂无门店档案，无法执行单店账表取证。",
                 }
+                if scenario_input:
+                    empty_p["scenario_input"] = scenario_input
+                    empty_p["credit_limit_source"] = "user_supplied_scenario"
                 safe_e = _strip_forbidden_keys_for_role(
                     _json_safe(empty_p), viewer.role, preserve_methodology_fields=True
                 )
                 _assert_role_clean(safe_e, viewer.role, tool_name="run_growth_meta_diagnosis")
                 return _wrap_envelope("run_growth_meta_diagnosis", viewer, safe_e)
 
+            eff_credit_limit_cents = (
+                (credit_limit_cents if credit_limit_cents is not None else scenario_cents)
+                if viewer.role in FINANCE_ROLES
+                else None
+            )
             meta_res = run_meta_thinking_diagnosis_from_db(
                 session,
                 viewer.tenant_id,
@@ -1372,12 +1846,17 @@ class ShangmaoMcpToolset:
                 role=diag_role,
                 case_id=f"MCP-META-{resolved_ck[-16:]}",
                 canonical_sku=clean_sku,
-                credit_limit_cents=credit_limit_cents if viewer.role in FINANCE_ROLES else None,
+                credit_limit_cents=eff_credit_limit_cents,
                 business_posture=posture,
                 max_skills=max_skills,
             )
+            meta_payload = _json_safe(meta_res.to_dict())
+            if scenario_input and isinstance(meta_payload, dict):
+                meta_payload["scenario_input"] = scenario_input
+                if credit_limit_cents is None:
+                    meta_payload["credit_limit_source"] = "user_supplied_scenario"
             data = _strip_forbidden_keys_for_role(
-                _json_safe(meta_res.to_dict()), viewer.role, preserve_methodology_fields=True
+                meta_payload, viewer.role, preserve_methodology_fields=True
             )
             _assert_role_clean(data, viewer.role, tool_name="run_growth_meta_diagnosis")
         return _wrap_envelope("run_growth_meta_diagnosis", viewer, data)
@@ -1407,7 +1886,7 @@ class ShangmaoMcpToolset:
             viewer.role,
             engine=self._eng(),
             read_only=True,
-            statement_timeout_ms=_MCP_STATEMENT_TIMEOUT_MS,
+            statement_timeout_ms=self._statement_timeout_ms(),
         ) as session:
             rep = query_working_capital_report(
                 session,
@@ -1452,7 +1931,7 @@ class ShangmaoMcpToolset:
             viewer.role,
             engine=self._eng(),
             read_only=True,
-            statement_timeout_ms=_MCP_STATEMENT_TIMEOUT_MS,
+            statement_timeout_ms=self._statement_timeout_ms(),
         ) as session:
             params = {"t": viewer.tenant_id, "q": _ilike_contains(clean_q), "lim": row_limit}
             product_rows: list[dict[str, Any]] = []
@@ -1621,8 +2100,8 @@ class ShangmaoMcpToolset:
     ) -> dict[str, Any]:
         viewer = self._resolve_viewer()
         norm_group = (group_by or "product").strip()
-        if norm_group not in {"product", "customer", "both"}:
-            raise ValueError("group_by 仅支持 product / customer / both")
+        if norm_group not in {"product", "customer", "store", "both"}:
+            raise ValueError("group_by 仅支持 product / customer / store / both")
         row_limit = max(1, min(100, int(top_n)))
         clean_keyword = (keyword or "").strip()
         clean_dim_node = (dim_node or "").strip()
@@ -1632,7 +2111,7 @@ class ShangmaoMcpToolset:
             viewer.role,
             engine=self._eng(),
             read_only=True,
-            statement_timeout_ms=_MCP_STATEMENT_TIMEOUT_MS,
+            statement_timeout_ms=self._statement_timeout_ms(),
         ) as session:
             filters = _resolve_cockpit_filters(
                 session,
@@ -1743,6 +2222,62 @@ class ShangmaoMcpToolset:
                 .mappings()
                 .all()
             )
+            store_rows: list[Any] = []
+            store_total_count = 0
+            if norm_group in {"store", "both"}:
+                store_keyword_sql = (
+                    " AND (CAST(:kw AS text) = '' OR fl.product_name ILIKE :kw_like ESCAPE '\\')"
+                )
+                store_rows = list(
+                    session.execute(
+                        text(
+                            f"""
+                            {cte}
+                            SELECT vc.canonical_key AS store_key,
+                                   COALESCE(MAX(vc.name), vc.canonical_key) AS store_name,
+                                   COALESCE(SUM(fl.return_amount), 0) AS return_dec,
+                                   COUNT(DISTINCT CASE
+                                       WHEN NOT fl.is_reversal THEN fl.doc_no
+                                   END) AS return_doc_count
+                            FROM {line_table} fl
+                            JOIN v_canonical_customers vc
+                              ON vc.tenant_id = :t AND vc.customer_id = fl.store_id
+                            WHERE fl.kind IN ('return', 'return_header', 'gift_return')
+                              AND fl.store_id IS NOT NULL
+                              AND vc.customer_role = 'terminal'
+                              {store_keyword_sql}
+                            GROUP BY vc.canonical_key
+                            HAVING COALESCE(SUM(fl.return_amount), 0) > 0
+                            ORDER BY return_dec DESC, store_key LIMIT :lim
+                            """
+                        ),
+                        params,
+                    )
+                    .mappings()
+                    .all()
+                )
+                store_total_count = int(
+                    session.execute(
+                        text(
+                            f"""
+                            {cte}
+                            SELECT COUNT(*) FROM (
+                                SELECT vc.canonical_key
+                                FROM {line_table} fl
+                                JOIN v_canonical_customers vc
+                                  ON vc.tenant_id = :t AND vc.customer_id = fl.store_id
+                                WHERE fl.kind IN ('return', 'return_header', 'gift_return')
+                                  AND fl.store_id IS NOT NULL
+                                  AND vc.customer_role = 'terminal'
+                                  {store_keyword_sql}
+                                GROUP BY vc.canonical_key
+                                HAVING COALESCE(SUM(fl.return_amount), 0) > 0
+                            ) active_return_stores
+                            """
+                        ),
+                        params,
+                    ).scalar_one()
+                )
             doc_rows = (
                 session.execute(
                     text(
@@ -1781,7 +2316,7 @@ class ShangmaoMcpToolset:
         def share(value: int) -> float | None:
             return safe_ratio_pct(value, returns_cents) if coverage_complete else None
 
-        data = {
+        data: dict[str, Any] = {
             "period": _period_payload(filters),
             "scope": {
                 "dim_node": clean_dim_node or None,
@@ -1845,6 +2380,33 @@ class ShangmaoMcpToolset:
                 }
                 for row in customer_rows
             ],
+            **(
+                {
+                    "top_return_stores": (
+                        [
+                            {
+                                "store_key": str(row["store_key"]),
+                                "store_name": str(row["store_name"] or ""),
+                                "returns_cents": (
+                                    amount := round_cents_decimal(
+                                        Decimal(str(row["return_dec"] or 0))
+                                    )
+                                ),
+                                "return_share_pct": share(amount),
+                                "return_doc_count": int(row["return_doc_count"] or 0),
+                            }
+                            for row in store_rows
+                        ]
+                        if coverage_complete and route_matched
+                        else []
+                    ),
+                    "top_return_stores_total_count": (
+                        store_total_count if coverage_complete and route_matched else None
+                    ),
+                }
+                if norm_group in {"store", "both"}
+                else {}
+            ),
             "sample_return_doc_refs": [
                 {
                     "label": str(row["doc_no"]),
@@ -1854,6 +2416,8 @@ class ShangmaoMcpToolset:
                 for row in doc_rows
             ],
         }
+        if norm_group in {"store", "both"}:
+            data["store_returns"] = data["top_return_stores"]
         if not route_matched:
             data["disclosure"] = _DIM_NODE_NO_MATCH_DISCLOSURE
         safe_data = _strip_forbidden_keys_for_role(data, viewer.role)
@@ -1872,10 +2436,14 @@ class ShangmaoMcpToolset:
         keyword: str = "",
         dim_node: str = "",
         top_n: int = 10,
+        entity_dim: str = "sku",
     ) -> dict[str, Any]:
         viewer = self._resolve_viewer()
         if viewer.role not in FINANCE_ROLES:
             raise PermissionError("403: 仅老板、财务或管理员可查询毛利亏损与价格倒挂排行")
+        norm_entity_dim = (entity_dim or "sku").strip()
+        if norm_entity_dim not in {"sku", "store", "customer_all", "region"}:
+            raise ValueError("entity_dim 仅支持 sku / store / customer_all / region")
         norm_sort = (sort_by or "lowest_margin_pct").strip()
         valid_sorts = {
             "lowest_margin_pct",
@@ -1894,7 +2462,7 @@ class ShangmaoMcpToolset:
             viewer.role,
             engine=self._eng(),
             read_only=True,
-            statement_timeout_ms=_MCP_STATEMENT_TIMEOUT_MS,
+            statement_timeout_ms=self._statement_timeout_ms(),
         ) as session:
             filters = _resolve_cockpit_filters(
                 session,
@@ -1904,6 +2472,19 @@ class ShangmaoMcpToolset:
                 preset=preset,
                 as_of_date=as_of_date,
             )
+            if norm_entity_dim != "sku":
+                data = _query_entity_pnl_data(
+                    session,
+                    viewer,
+                    filters,
+                    entity_dim=norm_entity_dim,
+                    sort_by=norm_sort,
+                    keyword=clean_keyword,
+                    dim_node=clean_dim_node,
+                    top_n=row_limit,
+                )
+                _assert_role_clean(data, viewer.role, tool_name="get_profit_and_loss_ranking")
+                return _wrap_envelope("get_profit_and_loss_ranking", viewer, data)
             cte, params = _filtered_sales_base_sql(viewer, filters, include_cost=True)
             line_table = "filtered_lines"
             if clean_dim_node:
@@ -2018,12 +2599,17 @@ class ShangmaoMcpToolset:
                                    OR o.route_name = CAST(:dnode AS text))
                         )
                         SELECT sku, product_name, doc_no, business_date::text AS business_date,
-                               CAST(ROUND(unit_price) AS BIGINT) AS unit_price_cents,
-                               CAST(ROUND(unit_cost) AS BIGINT) AS unit_cost_cents,
-                               CAST(ROUND((unit_cost - unit_price) * base_qty) AS BIGINT)
+                               COUNT(*) AS source_line_count,
+                               CAST(SUM(base_qty) AS BIGINT) AS base_qty,
+                               CAST(ROUND(SUM(unit_price * base_qty) / SUM(base_qty)) AS BIGINT)
+                                 AS unit_price_cents,
+                               CAST(ROUND(SUM(unit_cost * base_qty) / SUM(base_qty)) AS BIGINT)
+                                 AS unit_cost_cents,
+                               CAST(ROUND(SUM((unit_cost - unit_price) * base_qty)) AS BIGINT)
                                  AS loss_cents
                         FROM inversion_base
                         WHERE unit_cost IS NOT NULL AND unit_price < unit_cost
+                        GROUP BY sku, product_name, doc_no, business_date
                         ORDER BY loss_cents DESC, doc_no, sku LIMIT :lim
                         """
                     ),
@@ -2125,6 +2711,16 @@ class ShangmaoMcpToolset:
         )
         unattributed_lines = int(total["unattributed_return_lines"] or 0)
         attribution_status = "partial_route_attribution" if unattributed_lines > 0 else "complete"
+        inversion_items = [
+            {
+                **dict(row),
+                "inversion_key": f"{row['sku']}|{row['doc_no']}",
+                "unit_inversion_gap_cents": max(
+                    0, int(row["unit_cost_cents"]) - int(row["unit_price_cents"])
+                ),
+            }
+            for row in inversion_rows
+        ]
         data = {
             "period": _period_payload(filters),
             "scope": {
@@ -2154,8 +2750,26 @@ class ShangmaoMcpToolset:
                 "unattributed_return_lines": unattributed_lines,
                 "attribution_status": attribution_status,
             },
+            "population_summary": _pnl_population_summary(
+                [
+                    {
+                        "covered_cost_rows": int(row["covered_cost_rows"] or 0),
+                        "missing_cost_rows": int(row["missing_cost_rows"] or 0),
+                        "gross_profit_one_cents": (
+                            round_cents_decimal(Decimal(str(row["gp1_dec"] or 0)))
+                            if ret_complete
+                            and route_matched
+                            and int(row["covered_cost_rows"] or 0) > 0
+                            else None
+                        ),
+                    }
+                    for row in rows
+                ],
+                entity_dim="sku",
+                return_coverage_complete=ret_complete and route_matched,
+            ),
             "items": items[:row_limit],
-            "inversion_items": [dict(row) for row in inversion_rows],
+            "inversion_items": inversion_items,
             "sample_doc_refs": [
                 {
                     "label": str(row["doc_no"]),
@@ -2190,7 +2804,7 @@ class ShangmaoMcpToolset:
             viewer.role,
             engine=self._eng(),
             read_only=True,
-            statement_timeout_ms=_MCP_STATEMENT_TIMEOUT_MS,
+            statement_timeout_ms=self._statement_timeout_ms(),
         ) as session:
             filters = _resolve_cockpit_filters(
                 session,
@@ -2324,7 +2938,7 @@ class ShangmaoMcpToolset:
             note_parts.append("收款核销未全覆盖或金额未完全勾稽，核销覆盖待核")
         fee_data = expenses_env.get("data") or {}
         fee_kpi = fee_data.get("kpi") or {}
-        data = {
+        data: dict[str, Any] = {
             "period": _period_payload(filters),
             "ar_summary": {
                 "ar_balance_cents": ar_balance,
@@ -2347,6 +2961,161 @@ class ShangmaoMcpToolset:
         _assert_role_clean(data, viewer.role, tool_name="get_ar_and_fee_summary")
         return _wrap_envelope("get_ar_and_fee_summary", viewer, data)
 
+    def get_roi_analysis(
+        self,
+        *,
+        analysis_scope: str = "general_financial",
+        campaign_id: str = "",
+        campaign_start: str = "",
+        campaign_end: str = "",
+        baseline_start: str = "",
+        baseline_end: str = "",
+        t_plus_days: int = 3,
+        product_ids: list[int] | None = None,
+        customer_ids: list[int] | None = None,
+    ) -> dict[str, Any]:
+        viewer = self._resolve_viewer()
+        if viewer.role not in FINANCE_ROLES:
+            raise PermissionError("403: 仅老板、财务或管理员可查询 ROI 分析")
+        norm_scope = (analysis_scope or "general_financial").strip()
+        if norm_scope not in _ROI_ANALYSIS_SCOPES:
+            raise ValueError("analysis_scope 仅支持 general_financial / self_funded_campaign / sku")
+        if norm_scope != "self_funded_campaign":
+            unsupported: dict[str, Any] = {
+                "roi_status": "scope_mismatch",
+                "engine_status": "unsupported_roi_scope",
+                "roi_pct": None,
+                "benefit_cents": None,
+                "investment_cents": None,
+                "formula_id": _ROI_FORMULA_ID,
+                "formula_text": _ROI_FORMULA_TEXT,
+                "period": {},
+                "entity_dim": norm_scope,
+                "entity_key": "",
+                "missing_evidence": [
+                    "当前仅支持自费活动增量 ROI；请提供活动 ID、活动期、基期、T+N 与商品/客户范围。"
+                ],
+                "scope_note": _ROI_SCOPE_NOTE,
+                "disclosures": ["泛财务或单品 ROI 缺少可归属增量收益证据，未用其他指标冒充 ROI。"],
+            }
+            return _wrap_envelope("get_roi_analysis", viewer, unsupported)
+
+        clean_campaign = campaign_id.strip()
+        if not clean_campaign:
+            raise ValueError("self_funded_campaign 必须提供 campaign_id")
+        try:
+            campaign_from = date.fromisoformat(campaign_start)
+            campaign_to = date.fromisoformat(campaign_end)
+            baseline_from = date.fromisoformat(baseline_start)
+            baseline_to = date.fromisoformat(baseline_end)
+        except ValueError:
+            raise ValueError("活动期与基期起止日均须为 YYYY-MM-DD") from None
+        if campaign_from > campaign_to or baseline_from > baseline_to:
+            raise ValueError("活动期与基期的起始日不得晚于结束日")
+        if (
+            isinstance(t_plus_days, bool)
+            or not isinstance(t_plus_days, int)
+            or not 1 <= t_plus_days <= 365
+        ):
+            raise ValueError("t_plus_days 必须是 1~365 天的整数")
+
+        with rls_session(
+            viewer.tenant_id,
+            viewer.user_id,
+            viewer.role,
+            engine=self._eng(),
+            read_only=True,
+            statement_timeout_ms=self._statement_timeout_ms(),
+        ) as session:
+            report = evaluate_self_funded_campaign_roi(
+                session,
+                viewer.tenant_id,
+                campaign_id=clean_campaign,
+                campaign_period=(campaign_from.isoformat(), campaign_to.isoformat()),
+                baseline_period=(baseline_from.isoformat(), baseline_to.isoformat()),
+                t_plus_days=t_plus_days,
+                product_ids=product_ids,
+                customer_ids=customer_ids,
+            )
+        roi_status, missing = _ROI_MISSING_EVIDENCE.get(
+            report.health_status,
+            ("insufficient_benefit_evidence", "活动增量收益或投入证据不足，ROI 待核。"),
+        )
+        engine_status = report.health_status
+        if report.roi is not None:
+            roi_status, missing = "ok", ""
+            if engine_status == "unconfigured_threshold":
+                engine_status = "ready"
+        roi_pct: Decimal | None = None
+        if report.roi is not None:
+            with localcontext() as ctx:
+                ctx.prec = 34
+                roi_pct = report.roi * Decimal("100")
+        invalid_benefit_statuses = {
+            "not_computable_missing_baseline",
+            "not_computable_empty_window",
+            "not_computable_missing_cost",
+            "not_computable_post_review_reversal",
+            "not_computable_missing_scope",
+            "not_computable_overlapping_baseline",
+        }
+        invalid_investment_statuses = {
+            "not_computable_missing_campaign_fees",
+            "not_computable_unverified_fees",
+            "not_computable_missing_scope",
+            "not_computable_overlapping_baseline",
+        }
+        benefit_cents = (
+            None
+            if report.health_status in invalid_benefit_statuses
+            else report.review_uplift_gross_profit_cents
+        )
+        investment_cents = (
+            None
+            if report.health_status in invalid_investment_statuses
+            else report.self_funded_net_investment_cents
+        )
+        disclosures = [
+            line
+            for line in report.disclosures
+            if not (
+                report.health_status == "not_computable_missing_campaign_fees"
+                and "自费净投入 =" in line
+                and "= 0 分" in line
+            )
+        ]
+        data = {
+            "roi_status": roi_status,
+            "engine_status": engine_status,
+            "roi_pct": roi_pct,
+            "benefit_cents": benefit_cents,
+            "investment_cents": investment_cents,
+            "formula_id": _ROI_FORMULA_ID,
+            "formula_text": _ROI_FORMULA_TEXT,
+            "period": {
+                "campaign_start": report.campaign.start_date.isoformat(),
+                "campaign_end": report.campaign.end_date.isoformat(),
+                "baseline_start": report.baseline.start_date.isoformat(),
+                "baseline_end": report.baseline.end_date.isoformat(),
+                "review_start": report.review.start_date.isoformat(),
+                "review_end": report.review.end_date.isoformat(),
+                "t_plus_days": report.t_plus_days,
+            },
+            "entity_dim": "campaign",
+            "entity_key": report.campaign_id,
+            "scope": {
+                "analysis_scope": norm_scope,
+                "product_ids": list(product_ids) if product_ids is not None else None,
+                "customer_ids": list(customer_ids) if customer_ids is not None else None,
+            },
+            "missing_evidence": [missing] if missing else [],
+            "scope_note": _ROI_SCOPE_NOTE,
+            "disclosures": disclosures,
+        }
+        safe_data = _strip_forbidden_keys_for_role(_json_safe(data), viewer.role)
+        _assert_role_clean(safe_data, viewer.role, tool_name="get_roi_analysis")
+        return _wrap_envelope("get_roi_analysis", viewer, safe_data)
+
     # ── 工具 16：业务员人效（复用驾驶舱归属/开单人口径）────────────────────────
     def get_sales_rep_performance(
         self,
@@ -2367,7 +3136,7 @@ class ShangmaoMcpToolset:
             viewer.role,
             engine=self._eng(),
             read_only=True,
-            statement_timeout_ms=_MCP_STATEMENT_TIMEOUT_MS,
+            statement_timeout_ms=self._statement_timeout_ms(),
         ) as session:
             filters = _resolve_cockpit_filters(
                 session,
@@ -2447,7 +3216,7 @@ class ShangmaoMcpToolset:
             }
         else:
             raw_team.update({"scope": "team", "team_ranking_visible": ranking_available})
-        data = {
+        data: dict[str, Any] = {
             "period": _period_payload(filters),
             "scope": "self" if viewer.role == "sales" else "team",
             "team_summary": raw_team,
@@ -2622,7 +3391,7 @@ class ShangmaoMcpToolset:
             viewer.role,
             engine=self._eng(),
             read_only=True,
-            statement_timeout_ms=_MCP_STATEMENT_TIMEOUT_MS,
+            statement_timeout_ms=self._statement_timeout_ms(),
         ) as session:
             current = _resolve_cockpit_filters(
                 session,
@@ -2846,7 +3615,7 @@ class ShangmaoMcpToolset:
             viewer.role,
             engine=self._eng(),
             read_only=True,
-            statement_timeout_ms=_MCP_STATEMENT_TIMEOUT_MS,
+            statement_timeout_ms=self._statement_timeout_ms(),
         ) as session:
             filters = _resolve_cockpit_filters(
                 session,
@@ -3056,6 +3825,216 @@ class ShangmaoMcpToolset:
         safe_data = _strip_forbidden_keys_for_role(data, viewer.role)
         _assert_role_clean(safe_data, viewer.role, tool_name="get_data_completeness_audit")
         return _wrap_envelope("get_data_completeness_audit", viewer, safe_data)
+
+    def get_distill_insights(
+        self,
+        *,
+        period_start: str = "",
+        period_end: str = "",
+        preset: str = "",
+        as_of_date: str = "",
+        focus: str = "all",
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        viewer = self._resolve_viewer()
+        if viewer.role not in STAFF_ROLE_SET or viewer.role == "sales":
+            raise PermissionError("403: 商圈洞察仅向老板、运营、财务、管理员与供应链岗位开放")
+        valid_focus = {
+            "all",
+            "wholesale_isolation",
+            "peer_gaps",
+            "true_churn",
+            "loss_isolated_skus",
+        }
+        norm_focus = (focus or "all").strip()
+        if norm_focus not in valid_focus:
+            raise ValueError(f"focus 仅支持 {sorted(valid_focus)}")
+        row_limit = max(1, min(100, int(limit)))
+        with rls_session(
+            viewer.tenant_id,
+            viewer.user_id,
+            viewer.role,
+            engine=self._eng(),
+            read_only=True,
+            statement_timeout_ms=self._statement_timeout_ms(),
+        ) as session:
+            filters = _resolve_cockpit_filters(
+                session,
+                viewer,
+                period_start=period_start,
+                period_end=period_end,
+                preset=preset,
+                as_of_date=as_of_date,
+            )
+            ps = date.fromisoformat(filters.period_start)
+            pe = date.fromisoformat(filters.period_end)
+            as_of = date.fromisoformat(filters.as_of_date)
+            insights = compute_distill_insights(
+                session,
+                viewer,
+                period_start=ps,
+                period_end=pe,
+                as_of_date=as_of,
+            )
+            health = run_distill_health_gate(
+                session,
+                viewer.tenant_id,
+                period_start=ps,
+                period_end=pe,
+                include_financial=viewer.role in FINANCE_ROLES,
+            )
+        health_payload = health.to_dict(
+            include_financial=viewer.role in FINANCE_ROLES
+        )
+        health_checks = health_payload.get("checks")
+        customer_metrics: dict[str, Any] = {}
+        if isinstance(health_checks, list):
+            for check in health_checks:
+                if isinstance(check, dict) and check.get("check_code") == "customer_peer_groups":
+                    metrics = check.get("metrics")
+                    if isinstance(metrics, dict):
+                        customer_metrics = metrics
+                    break
+        all_quadrants = [
+            dict(row) for row in insights.get("quadrants", []) if isinstance(row, Mapping)
+        ]
+        all_gaps = [
+            dict(row) for row in insights.get("peer_gaps", []) if isinstance(row, Mapping)
+        ]
+        all_triage = [
+            dict(row) for row in insights.get("store_triage", []) if isinstance(row, Mapping)
+        ]
+        loss_isolated = [row for row in all_quadrants if row.get("quadrant") == "loss_isolated"]
+        unverified = [row for row in all_quadrants if row.get("quadrant") == "unverified_cost"]
+        true_churn = [row for row in all_triage if row.get("triage_kind") == "true_churn"]
+        selected_quadrants = (
+            loss_isolated
+            if norm_focus == "loss_isolated_skus"
+            else all_quadrants
+            if norm_focus == "all"
+            else []
+        )
+        selected_gaps = all_gaps if norm_focus in {"all", "peer_gaps"} else []
+        selected_triage = (
+            true_churn
+            if norm_focus == "true_churn"
+            else all_triage
+            if norm_focus == "all"
+            else []
+        )
+        data: dict[str, Any] = {
+            "period": _period_payload(filters),
+            "focus": norm_focus,
+            "cost_trust_tier": insights.get("cost_trust_tier"),
+            "health_gate": health_payload,
+            "wholesale_isolation": {
+                "nonterminal_customer_count": int(
+                    customer_metrics.get("nonterminal_customer_count") or 0
+                ),
+                "sub_distributor_count": int(
+                    customer_metrics.get("sub_distributor_count") or 0
+                ),
+                "chain_hq_count": int(customer_metrics.get("chain_hq_count") or 0),
+            },
+            "population_summary": {
+                "quadrant_total_count": len(all_quadrants),
+                "peer_gap_total_count": len(all_gaps),
+                "store_triage_total_count": len(all_triage),
+                "true_churn_total_count": len(true_churn),
+                "muted_noise_total_count": sum(
+                    1 for row in all_triage if row.get("triage_kind") == "muted_noise"
+                ),
+                "loss_isolated_sku_count": len(loss_isolated),
+                "unverified_cost_sku_count": len(unverified),
+                "sub_distributor_count": int(
+                    customer_metrics.get("sub_distributor_count") or 0
+                ),
+            },
+            "quadrants": selected_quadrants[:row_limit],
+            "peer_gaps": selected_gaps[:row_limit],
+            "store_triage": selected_triage[:row_limit],
+            "returned_counts": {
+                "quadrants": min(len(selected_quadrants), row_limit),
+                "peer_gaps": min(len(selected_gaps), row_limit),
+                "store_triage": min(len(selected_triage), row_limit),
+            },
+            "truncated": any(
+                len(rows) > row_limit
+                for rows in (selected_quadrants, selected_gaps, selected_triage)
+            ),
+        }
+        safe_data = _strip_forbidden_keys_for_role(data, viewer.role)
+        _assert_role_clean(safe_data, viewer.role, tool_name="get_distill_insights")
+        return _wrap_envelope("get_distill_insights", viewer, safe_data)
+
+    def get_target_and_rebate_progress(
+        self,
+        *,
+        period_start: str = "",
+        period_end: str = "",
+        preset: str = "",
+        as_of_date: str = "",
+        window_mode: Literal["mtd", "7d", "3d", "1d"] | None = None,
+    ) -> dict[str, Any]:
+        viewer = self._resolve_viewer()
+        if window_mode is not None and window_mode not in {"mtd", "7d", "3d", "1d"}:
+            raise ValueError("window_mode 仅支持 mtd / 7d / 3d / 1d")
+        with rls_session(
+            viewer.tenant_id,
+            viewer.user_id,
+            viewer.role,
+            engine=self._eng(),
+            read_only=True,
+            statement_timeout_ms=self._statement_timeout_ms(),
+        ) as session:
+            filters = _resolve_cockpit_filters(
+                session,
+                viewer,
+                period_start=period_start,
+                period_end=period_end,
+                preset=preset,
+                as_of_date=as_of_date,
+            )
+            period = classify_target_period(
+                period_start=filters.period_start,
+                period_end=filters.period_end,
+                as_of_date=filters.as_of_date,
+                window_mode=window_mode,
+            )
+            result = query_target_profit_overview(session, viewer, period)
+        target_payload = result.model_dump(mode="json")
+        target_keys = (
+            "target_amount_cents",
+            "net_sales_target_amount_cents",
+            "net_sales_target_cents",
+        )
+        configured = False
+        for container_key in ("brands", "team_goals", "goals"):
+            rows = target_payload.get(container_key)
+            if isinstance(rows, list) and any(
+                isinstance(row, Mapping)
+                and any(row.get(target_key) is not None for target_key in target_keys)
+                for row in rows
+            ):
+                configured = True
+                break
+        data = {
+            "status": "configured" if configured else "unconfigured",
+            "period": {
+                "period_start": period.period_start,
+                "period_end": period.period_end,
+                "as_of_date": period.as_of_date,
+                "anchor_period": period.anchor_period,
+                "window_type": period.window_type,
+                "window_mode": period.window_mode,
+            },
+            "target_profit": target_payload,
+        }
+        safe_data = _strip_forbidden_keys_for_role(data, viewer.role)
+        _assert_role_clean(
+            safe_data, viewer.role, tool_name="get_target_and_rebate_progress"
+        )
+        return _wrap_envelope("get_target_and_rebate_progress", viewer, safe_data)
 
 
 __all__ = ["ZERO_EGRESS_BLOCKED_CODE", "ShangmaoMcpToolset", "ZeroEgressBlockedError"]
