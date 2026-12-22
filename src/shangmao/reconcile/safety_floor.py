@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session
 
 from shangmao.money import round_cents_decimal
 from shangmao.reconcile.cost_evidence import COSTED_SALES_LINES_SQL
+from shangmao.reconcile.snapshots import balance_snapshot, snapshot_filter
 
 
 def _fmt_yuan(cents: int) -> str:
@@ -217,10 +218,17 @@ def _check_sf01(
     disclosures: list[str],
     row_counter: list[int],
 ) -> None:
+    try:
+        with session.begin_nested():
+            snapshot = balance_snapshot(session, tenant_id, as_of_date)
+        if snapshot.current is None or snapshot.stale:
+            disclosures.append(f"sf_01 {snapshot.note()}，账款风险待核")
+    except SQLAlchemyError:
+        disclosures.append("sf_01 无法核实应收范围，账款风险待核")
     # 双 LEFT JOIN 客户与结算主体：无论门店档案或父主体悬空/RLS不可见，应收余额绝不丢行（Opus P1-1）
     rows = _query(
         session,
-        """
+        f"""
 SELECT COALESCE(c.billing_customer_id, la.customer_id) AS entity_id,
        e.name AS entity_name,
        e.payment_term_days,
@@ -230,8 +238,9 @@ SELECT COALESCE(c.billing_customer_id, la.customer_id) AS entity_id,
        BOOL_OR(c.customer_id IS NULL OR e.customer_id IS NULL) AS dangling_entity
 FROM (
     SELECT DISTINCT ON (customer_id) customer_id, balance_cents
-    FROM std_ar_snapshots
-    WHERE tenant_id = :t AND snapshot_date <= :as_of
+    FROM std_ar_snapshots ar
+    WHERE tenant_id = :t AND ar.snapshot_date <= :as_of
+              AND {snapshot_filter(session, "ar", "ar", as_of_date)}
     ORDER BY customer_id, snapshot_date DESC, snapshot_id DESC
 ) la
 LEFT JOIN std_customers c
@@ -578,7 +587,7 @@ def _check_sf03(
 ) -> None:
     rows = _query(
         session,
-        """
+        f"""
 SELECT DISTINCT ON (s.warehouse_id, s.product_id)
        s.snapshot_id, s.on_hand, s.warehouse_id, s.product_id,
        w.name AS warehouse_name, p.sku
@@ -586,6 +595,7 @@ FROM std_inventory_snapshots s
 LEFT JOIN std_warehouses w ON w.warehouse_id = s.warehouse_id AND w.tenant_id = :t
 LEFT JOIN std_products p ON p.product_id = s.product_id AND p.tenant_id = :t
 WHERE s.tenant_id = :t AND s.snapshot_date <= :as_of
+  AND {snapshot_filter(session, "inventory", "s", as_of_date)}
 ORDER BY s.warehouse_id, s.product_id, s.snapshot_date DESC, s.snapshot_id DESC
 """,
         {"t": tenant_id, "as_of": as_of_date},
@@ -1030,11 +1040,12 @@ ORDER BY COUNT(*) DESC, COALESCE(p.sku, 'product#' || l.product_id::text) ASC
     # 按 (warehouse_id, product_id) 取截至 as_of 的最新快照，防止已出清/替换的旧效期批次复活告警
     expiry_rows = _query(
         session,
-        """
+        f"""
 WITH latest_snap AS (
     SELECT warehouse_id, product_id, MAX(snapshot_date) AS max_date
-    FROM std_inventory_snapshots
+    FROM std_inventory_snapshots inv
     WHERE tenant_id = :t AND snapshot_date <= :as_of
+      AND {snapshot_filter(session, "inventory", "inv", as_of_date)}
     GROUP BY warehouse_id, product_id
 )
 SELECT s.snapshot_id, s.on_hand, s.expiry_date, s.warehouse_id, s.product_id,

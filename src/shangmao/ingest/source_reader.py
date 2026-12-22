@@ -26,7 +26,11 @@ from shangmao.ingest.date_utils import (
     normalize_optional_date_str,
     normalize_posted_at_str,
 )
-from shangmao.ingest.standard_package import REQUIRED_COLUMNS, StandardPackage
+from shangmao.ingest.standard_package import (
+    CUSTOMER_CODE_COLUMNS,
+    REQUIRED_COLUMNS,
+    StandardPackage,
+)
 
 _SCI_CODE_RE = re.compile(r"^\d+(?:\.\d+)?[eE][+-]?\d+$")
 _SUMMARY_LABEL_RE = re.compile(
@@ -36,7 +40,9 @@ _SUMMARY_LABEL_RE = re.compile(
 _NUMERIC_SUMMARY_CELL_RE = re.compile(r"^[+-]?[¥￥$]?\(?[\d,]+(?:\.\d+)?\)?$")
 _REQUIRED_DATE_KEYS = frozenset({"business_date", "snapshot_date", "valid_from"})
 _OPTIONAL_DATE_KEYS = frozenset({"expiry_date", "batch_expiry_date", "valid_to"})
-_CODE_GUARD_KEYS = frozenset({"sku", "external_code", "barcode"})
+_CODE_GUARD_KEYS = frozenset(
+    {"sku", "external_code", "barcode", "customer_code", "delivery_store_code"}
+)
 _POSTED_AT_TABLES = frozenset({"sales_orders", "returns", "deliveries", "payments"})
 # 原单佐证字段只保留中科订货量、实发量与签收量，其他扩展列须显式映射。
 _SALES_EVIDENCE = frozenset({"demandNum", "totalNum", "signQty"})
@@ -131,13 +137,23 @@ OPTIONAL_COLUMNS = {
         "line_no", "order_doc_no", "order_line_no", "line_trade_qty", "signed_base_qty",
     },
     "payments": {"posted_at"},
-    "inventory_snapshots": {"allocated", "available", "expiry_date"},
+    "inventory_snapshots": {
+        "allocated", "available", "expiry_date", "snapshot_scope",
+        "snapshot_complete", "page_count", "has_more",
+    },
+    "ar_snapshots": {"snapshot_scope", "snapshot_complete", "page_count", "has_more"},
+    "ap_snapshots": {
+        "snapshot_scope", "supplier_code", "snapshot_complete", "page_count", "has_more",
+    },
     "purchase_orders": {"is_reversal"},
     "purchase_order_lines": {"line_no"},
     "inventory_moves": {"from_warehouse", "to_warehouse"},
     "fee_items": {"sku", "settlement_doc_no", "benefit_ref"},
     "bank_receipts": {"settlement_doc_no"},
 }
+
+for _table, _fields in CUSTOMER_CODE_COLUMNS.items():
+    OPTIONAL_COLUMNS.setdefault(_table, set()).update(_fields)
 
 
 def load_mapping(path: Path) -> SourceMapping:

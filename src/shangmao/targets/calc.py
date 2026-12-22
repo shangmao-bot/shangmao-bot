@@ -5,9 +5,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal
 
 from shangmao.money import round_cents_decimal
 from shangmao.targets.models import (
@@ -68,36 +68,45 @@ def compute_margin_gap_and_surplus(
     return required_gp1, margin_gap, front_surplus
 
 
+@dataclass(frozen=True)
+class PaceMetrics:
+    completion_pct: int | None = None
+    remaining_cents: int | None = None
+    required_daily_cents: int | None = None
+    pace_hint: PaceHint = "unavailable"
+    achieved: bool = False
+
+    def __iter__(self) -> Iterator[int | PaceHint | None]:
+        """保留原四项解包，达标只读 achieved，不能从百分比倒推。"""
+        yield self.completion_pct
+        yield self.remaining_cents
+        yield self.required_daily_cents
+        yield self.pace_hint
+
+
 def compute_pace_metrics(
     *,
     actual_cents: int | None,
     target_cents: int | None,
     remaining_days: int,
     recent_7d_daily_cents: int | None,
-) -> tuple[int | None, int | None, int | None, PaceHint]:
-    """返回 (completion_pct, remaining_cents, required_daily_cents, pace_hint)。"""
-    if actual_cents is None or target_cents is None or target_cents <= 0:
-        return None, None, None, "unavailable"
-    pct = int(
-        (Decimal(actual_cents) * Decimal(100) / Decimal(target_cents)).quantize(
-            Decimal("1"), rounding=ROUND_HALF_UP
-        )
-    )
+) -> PaceMetrics:
+    """按整数分比较。无正目标或实绩未知不判达标，真实零实绩参与计算。"""
+    if type(actual_cents) is not int or type(target_cents) is not int or target_cents <= 0:
+        return PaceMetrics()
+    achieved = actual_cents >= target_cents
+    pct = actual_cents * 100 // target_cents
     remaining = max(0, target_cents - actual_cents)
     if remaining_days <= 0:
-        return pct, remaining, None, "normal"
-    req_daily = int(
-        (Decimal(remaining) / Decimal(remaining_days)).quantize(
-            Decimal("1"), rounding=ROUND_CEILING
-        )
+        return PaceMetrics(pct, remaining, None, "normal" if achieved else "missed", achieved)
+    req_daily = (remaining + remaining_days - 1) // remaining_days
+    accelerate = (
+        recent_7d_daily_cents is not None and recent_7d_daily_cents > 0
+        and req_daily * 4 >= recent_7d_daily_cents * 5
     )
-    if remaining == 0:
-        return pct, 0, 0, "normal"
-    if recent_7d_daily_cents is not None and recent_7d_daily_cents > 0:
-        ratio = Decimal(req_daily) / Decimal(recent_7d_daily_cents)
-        if ratio >= Decimal("1.25"):
-            return pct, remaining, req_daily, "need_speedup"
-    return pct, remaining, req_daily, "normal"
+    return PaceMetrics(
+        pct, remaining, req_daily, "need_speedup" if accelerate else "normal", achieved
+    )
 
 
 @dataclass(frozen=True)

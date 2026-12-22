@@ -74,6 +74,7 @@ from shangmao.diagnosis import (
     export_v3_feedback_pack_db,
     list_registered_skills,
     load_candidate_algorithm_proposals,
+    load_local_diag_client,
     parse_identity_registry,
     preview_v3_feedback_pack_db,
     record_diagnosis_snapshot_db,
@@ -190,9 +191,9 @@ class JudgmentRuleUpsertRequest(BaseModel):
         "verified_pattern",
         "industry_framing",
     ] = "company_rule"
-    scope_type: Literal[
-        "company", "category", "brand", "sku", "customer", "channel", "route"
-    ] = "company"
+    scope_type: Literal["company", "category", "brand", "sku", "customer", "channel", "route"] = (
+        "company"
+    )
     scope_value: str = Field(default="*", min_length=1, max_length=120)
     target_intents: list[str] = Field(default_factory=list)
     params: dict[str, Any] = Field(default_factory=dict)
@@ -304,6 +305,8 @@ def _safety_alert_sort_key(alert: SafetyFloorAlert) -> tuple[int, int, int, str,
     neg_amt = -(alert.amount_cents) if alert.amount_cents is not None else 0
     first_doc = alert.evidence_docs[0] if alert.evidence_docs else ""
     return (sev_rank, has_amt, neg_amt, alert.invariant_id, first_doc)
+
+
 _SALES_MD_SENSITIVE_RE = re.compile(
     "|".join(re.escape(frag) for frag in SENSITIVE_SALES_KEY_FRAGMENTS)
     + r"|成本|毛利|返利|出网|补贴|费用",
@@ -420,12 +423,15 @@ class MechanismDiagnosisRequest(_StrictModel):
     window_end: date
     terminal_observations: dict[str, list[dict[str, Any]]] | None = None
     extra_identity_registry: dict[str, list[dict[str, Any]]] | None = None
-    terminal_data_authenticity: Literal[
-        "simulated",
-        "erp_only_partial",
-        "erp_plus_terminal_live",
-        "desensitized_historical_case",
-    ] | None = None
+    terminal_data_authenticity: (
+        Literal[
+            "simulated",
+            "erp_only_partial",
+            "erp_plus_terminal_live",
+            "desensitized_historical_case",
+        ]
+        | None
+    ) = None
 
 
 class GrowthDiagnosisRequest(_StrictModel):
@@ -558,9 +564,7 @@ def _is_sensitive_key(key: Any) -> bool:
 def _strip_sensitive_keys(payload: Any) -> Any:
     """递归移除 sales 禁止出现的敏感键（与 contains_sensitive_sales_keys 同一判定口径）。"""
     if isinstance(payload, dict):
-        return {
-            k: _strip_sensitive_keys(v) for k, v in payload.items() if not _is_sensitive_key(k)
-        }
+        return {k: _strip_sensitive_keys(v) for k, v in payload.items() if not _is_sensitive_key(k)}
     if isinstance(payload, list):
         return [_strip_sensitive_keys(v) for v in payload]
     return payload
@@ -649,9 +653,7 @@ def _load_runtime(root: Path, tenant_id: str) -> V2RuntimeContext | None:
     if tenant_dir is None:
         return None
     try:
-        return load_v2_runtime_context(
-            tenant_dir, allowed_root=root, expected_tenant_id=tenant_id
-        )
+        return load_v2_runtime_context(tenant_dir, allowed_root=root, expected_tenant_id=tenant_id)
     except (ValueError, TypeError):
         raise HTTPException(500, "V2.0 参数锁文件校验失败，拒绝静默降级") from None
 
@@ -678,9 +680,7 @@ def _compiled_from_lock(lock_doc: Mapping[str, Any]) -> CompiledConfig:
             if isinstance(val, Mapping):
                 entries[str(key)] = dict(val)
     bits_raw = lock_doc.get("capability_bits")
-    bits = (
-        {str(k): str(v) for k, v in bits_raw.items()} if isinstance(bits_raw, Mapping) else {}
-    )
+    bits = {str(k): str(v) for k, v in bits_raw.items()} if isinstance(bits_raw, Mapping) else {}
     sf_raw = lock_doc.get("safety_floor_enabled")
     safety_ids = (
         tuple(str(x) for x in sf_raw) if isinstance(sf_raw, (list, tuple)) else SAFETY_FLOOR_IDS
@@ -990,6 +990,7 @@ def build_v2_router(
         campaign_period: str = Query(min_length=1),
         baseline_period: str = Query(min_length=1),
         t_plus_days: int = 3,
+        as_of_date: date | None = None,
         product_ids: Annotated[list[int] | None, Query()] = None,
         customer_ids: Annotated[list[int] | None, Query()] = None,
     ) -> dict[str, Any]:
@@ -1010,12 +1011,21 @@ def build_v2_router(
                     campaign_period=campaign_period,
                     baseline_period=baseline_period,
                     t_plus_days=t_plus_days,
+                    as_of_date=as_of_date,
                     product_ids=product_ids,
                     customer_ids=customer_ids,
                 )
         except (PermissionError, ValueError, InvalidOperation) as exc:
             _raise_http(exc)
-        return dict(_json_safe(report))
+        payload = dict(_json_safe(report))
+        payload["roi_status"] = report.roi_status
+        payload["roi_pct"] = _json_safe(report.roi_pct)
+        payload["missing_evidence"] = report.missing_evidence
+        if report.benefit_cents is None:
+            payload["review_uplift_gross_profit_cents"] = None
+            payload["review_uplift_net_sales_cents"] = None
+        payload["self_funded_net_investment_cents"] = report.investment_cents
+        return payload
 
     @router.get("/api/v2/health/safety-floor")
     def api_safety_floor(
@@ -1283,9 +1293,7 @@ def build_v2_router(
             ) as session:
                 _lock_readonly_tx(session)
                 runtime = _load_runtime(config_root, viewer.tenant_id)
-                default_gap = (
-                    runtime.rebate_tier_alert_gap_ratio if runtime is not None else None
-                )
+                default_gap = runtime.rebate_tier_alert_gap_ratio if runtime is not None else None
                 protocols: list[BrandRebateProtocol] = []
                 for p in body.protocols:
                     steps = tuple(
@@ -1395,9 +1403,7 @@ def build_v2_router(
                 engine=app_engine(),
             ) as session:
                 _lock_readonly_tx(session)
-                report = evaluate_shadow_run_acceptance_db(
-                    session, viewer.tenant_id, period=period
-                )
+                report = evaluate_shadow_run_acceptance_db(session, viewer.tenant_id, period=period)
         except (PermissionError, ValueError, InvalidOperation) as exc:
             _raise_http(exc)
         return dict(_json_safe(report))
@@ -1437,9 +1443,7 @@ def build_v2_router(
                     else None
                 ),
                 allowed_signoff_owners=(
-                    frozenset(body.allowed_signoff_owners)
-                    if body.allowed_signoff_owners
-                    else None
+                    frozenset(body.allowed_signoff_owners) if body.allowed_signoff_owners else None
                 ),
                 as_of_date=eff_day,
             )
@@ -1480,6 +1484,30 @@ def build_v2_router(
             "read_only": True,
             "auto_writeback_allowed": False,
             "skills": [s.to_summary_dict() for s in specs],
+        }
+
+    @router.get("/api/v2/diagnosis/local-model-status")
+    def api_diagnosis_local_model_status(
+        request: Request,
+        credentials: LocalCredentials,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, ALL_ROLES, label="查询本机端侧增长诊断模型状态")
+        _cli, bundle, reason = load_local_diag_client(config_dir)
+        active = bool(bundle is not None and bundle.tabular_json_path is not None)
+        return {
+            "read_only": True,
+            "zero_cloud_egress": True,
+            "execution_mode": "in_process_pure_local_zero_cloud",
+            "installed": bundle is not None,
+            "active_in_process": active,
+            "model_id": bundle.model_id if bundle is not None else None,
+            "model_version": bundle.model_version if bundle is not None else None,
+            "bundle_format": bundle.bundle_format if bundle is not None else None,
+            "deployment_scope": bundle.deployment_scope if bundle is not None else None,
+            "fallback_mode": "deterministic_rules_100pct",
+            "fallback_reason": reason,
         }
 
     @router.post("/api/v2/diagnosis/mechanism")
@@ -1588,6 +1616,7 @@ def build_v2_router(
                         lookback_days=body.lookback_days,
                         credit_limit_cents=body.credit_limit_cents,
                         business_posture=body.business_posture,
+                        config_dir=config_dir,
                     )
                 elif body.skill_id == "sales_org_incentive_supply_diag":
                     aod = body.as_of_date or _today_shanghai()
@@ -1684,6 +1713,7 @@ def build_v2_router(
                     credit_limit_cents=body.credit_limit_cents,
                     business_posture=body.business_posture,
                     max_skills=body.max_skills,
+                    config_dir=config_dir,
                 )
         except (PermissionError, ValueError, LookupError, InvalidOperation) as exc:
             _raise_http(exc)
@@ -1772,7 +1802,6 @@ def build_v2_router(
         gate_preview = evaluate_promotion_gate(
             pack,
             backtest_report=bt_bridge,
-            regression_passed=True,
         )
         payload = report.to_dict()
         payload["flywheel_backtest_bridge"] = bt_bridge.to_dict()
@@ -1854,9 +1883,7 @@ def build_v2_router(
                 engine=app_engine(),
             ) as session:
                 _lock_readonly_tx(session)
-                return build_boss_evolution_card_db(
-                    session, viewer.tenant_id, role=viewer.role
-                )
+                return build_boss_evolution_card_db(session, viewer.tenant_id, role=viewer.role)
         except (PermissionError, ValueError, LookupError) as exc:
             _raise_http(exc)
 
@@ -2174,9 +2201,7 @@ def build_v2_router(
                 engine=app_engine(),
             ) as session:
                 _lock_readonly_tx(session)
-                revs = list_judgment_revisions(
-                    session, viewer.tenant_id, rule_code, viewer.role
-                )
+                revs = list_judgment_revisions(session, viewer.tenant_id, rule_code, viewer.role)
         except (PermissionError, ValueError, LookupError) as exc:
             _raise_http(exc)
         response.headers["Cache-Control"] = "no-store"
@@ -2342,9 +2367,7 @@ def build_v2_router(
             with rls_session(
                 viewer.tenant_id, viewer.user_id, viewer.role, engine=app_engine()
             ) as session:
-                stored = revoke_process_exception(
-                    session, viewer, exception_id, reason=body.reason
-                )
+                stored = revoke_process_exception(session, viewer, exception_id, reason=body.reason)
         except (PermissionError, ValueError, LookupError, IntegrityError) as exc:
             _raise_http(exc)
         response.headers["Cache-Control"] = "no-store"

@@ -78,6 +78,23 @@ def test_campaign_scope_voucher_and_claim_extensions(seed, as_role, tmp_path, mo
                 _seed_order_line(db, t, rev, pid, qty, 1000, 600)
             if day == "2026-12-01":
                 _seed_order_line(db, t, oid, other, 100, 1000, 600)
+        db.execute(
+            text(
+                "UPDATE sync_batches SET data_cutoff_at = '2026-12-01T23:59:59+08:00'"
+                " WHERE tenant_id = :t AND batch_id = :b"
+            ),
+            {"t": t, "b": batch},
+        )
+        db.execute(
+            text(
+                "INSERT INTO sync_batch_coverage"
+                " (tenant_id, batch_id, domain, business_date, status, reason)"
+                " SELECT :t, :b, d, day::date, 'complete', 'campaign test full coverage'"
+                " FROM (VALUES ('sales_lines'), ('returns')) AS domains(d)"
+                " CROSS JOIN generate_series(DATE '2026-10-01', DATE '2026-12-01', '1 day') AS day"
+            ),
+            {"t": t, "b": batch},
+        )
         db.commit()
     init_instance(tmp_path / "instance")
     with _client_for(t, "fin", "finance", tmp_path / "instance", monkeypatch) as client:
@@ -104,6 +121,23 @@ def test_campaign_scope_voucher_and_claim_extensions(seed, as_role, tmp_path, mo
             "/api/workbench/target-profit/fee-claims", headers=_csrf_headers("fin"), json=claim
         )
         assert resp.status_code == 200 and resp.json()["entry_id"] > 0
+        pending = client.get(path, headers=_basic("fin"), params=args)
+        assert pending.json()["self_funded_advanced_cents"] == 1000
+        assert pending.json()["roi"] is None
+        with as_role(t, "fin", "finance") as fin_s:
+            upsert_v2_fee_entry(
+                fin_s,
+                t,
+                "2026-11",
+                "甲厂",
+                "线上申报",
+                advanced_cents=1000,
+                campaign_id="WEB",
+                voucher_no="V-WEB-1",
+                voucher_amount_cents=1000,
+                evidence_status="complete",
+                unique_offset_target="platform_or_promo_expense",
+            )
         linked = client.get(path, headers=_basic("fin"), params=args)
         assert linked.json()["self_funded_advanced_cents"] == 1000
         assert Decimal(linked.json()["roi"]) == 0
@@ -125,6 +159,21 @@ def test_campaign_scope_voucher_and_claim_extensions(seed, as_role, tmp_path, mo
         upsert_fee_claim(s, viewer, claim)
         with pytest.raises(ValueError, match="未覆盖"):
             upsert_fee_claim(s, viewer, claim)
+        unverified_scoped = evaluate_self_funded_campaign_roi(s, t, **args, product_ids=[pid])
+        assert unverified_scoped.roi is None
+        upsert_v2_fee_entry(
+            s,
+            t,
+            "2026-11",
+            "甲厂",
+            "端架",
+            advanced_cents=1000,
+            campaign_id="CAM",
+            voucher_no="V-CAM-1",
+            voucher_amount_cents=1000,
+            evidence_status="complete",
+            unique_offset_target="platform_or_promo_expense",
+        )
         whole = evaluate_self_funded_campaign_roi(s, t, **args)
         scoped = evaluate_self_funded_campaign_roi(s, t, **args, product_ids=[pid])
         assert whole.roi is None and whole.review_uplift_gross_profit_cents == 40000
@@ -402,6 +451,23 @@ def test_rebate_tier_excludes_gift_refund_and_future_reversal(seed, as_role):
                 " VALUES (:t,:r,:p,'件',1,1000,'件',1,TRUE)"
             ),
             {"t": t, "r": rid, "p": pid},
+        )
+        db.execute(
+            text(
+                "UPDATE sync_batches SET data_cutoff_at = '2026-11-30T23:59:59+08:00'"
+                " WHERE tenant_id = :t AND batch_id = :b"
+            ),
+            {"t": t, "b": batch},
+        )
+        db.execute(
+            text(
+                "INSERT INTO sync_batch_coverage"
+                " (tenant_id, batch_id, domain, business_date, status, reason)"
+                " SELECT :t, :b, d, day::date, 'complete', 'rebate full Nov coverage'"
+                " FROM (VALUES ('sales_lines'), ('returns')) AS domains(d)"
+                " CROSS JOIN generate_series(DATE '2026-11-01', DATE '2026-11-30', '1 day') AS day"
+            ),
+            {"t": t, "b": batch},
         )
         db.commit()
     proto = BrandRebateProtocol(

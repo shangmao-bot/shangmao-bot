@@ -154,10 +154,10 @@ def _seed_s6_finance_ledger(db: Any, tid: str) -> dict[str, Any]:
     db.execute(
         text(
             "INSERT INTO std_ar_snapshots"
-            " (tenant_id, snapshot_date, customer_id, balance_cents)"
+            " (tenant_id, snapshot_date, customer_id, balance_cents, snapshot_scope)"
             " VALUES"
-            " (:t, '2026-09-30', :sa, 200000),"
-            " (:t, '2026-09-30', :hq, 250000)"
+            " (:t, '2026-09-30', :sa, 200000, 'full'),"
+            " (:t, '2026-09-30', :hq, 250000, 'full')"
         ),
         {"t": tid, "sa": c_sa, "hq": c_hq},
     )

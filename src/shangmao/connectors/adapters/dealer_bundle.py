@@ -27,6 +27,7 @@ from typing import Any
 
 from shangmao.connectors.adapters._common import (
     _normalize_po_status,
+    declared_snapshot_scope,
     extract_ap_snapshot_dict,
     extract_ar_aging_extras,
 )
@@ -466,6 +467,9 @@ def build_standard_package_from_dealer_bundle(
     export_date_range: tuple[str, str] | None = None,
 ) -> BundleConvertResult:
     """将抓取器产出的标准三表目录转换为可直接入库的 StandardPackage。"""
+    # 中科直导与抓取器是同一已登记来源，避免同一系统的别名拆出第二套客户。
+    if source_system == "zksr_b2b":
+        source_system = "zhongke-b2b"
     sales_path = bundle_dir / "sales.csv"
     inv_path = bundle_dir / "inventory.csv"
     stores_path = bundle_dir / "stores.csv"
@@ -568,8 +572,8 @@ def build_standard_package_from_dealer_bundle(
     delivery_doc_by_key: dict[tuple[str, str, str], str] = {}
     delivery_split_seq_by_order: dict[str, int] = {}
     delivery_lines: list[dict[str, Any]] = []
-    seen_assign_keys: set[tuple[str, str]] = set()
-    raw_assignments: list[tuple[str, str]] = []
+    seen_assign_keys: set[tuple[str, str, str]] = set()
+    raw_assignments: list[tuple[str, str, str]] = []
     line_seq_by_order: dict[str, int] = {}
     line_seq_by_return: dict[str, int] = {}
     erp_return_costs_by_doc: dict[str, dict[str, int]] = {}
@@ -590,10 +594,10 @@ def build_standard_package_from_dealer_bundle(
             }
         return wh_name
 
-    def _record_master_assignments(cust_name: str, raw_reps: str) -> None:
+    def _record_master_assignments(cust_name: str, code: str, raw_reps: str) -> None:
         """仅处理 stores.csv 客户主档中的名义专属业务员（严禁混入 sales.csv 开单人）。"""
         for rep in clean_rep_tokens(raw_reps):
-            key = (cust_name, rep)
+            key = (cust_name, code, rep)
             if key not in seen_assign_keys:
                 seen_assign_keys.add(key)
                 raw_assignments.append(key)
@@ -668,7 +672,11 @@ def build_standard_package_from_dealer_bundle(
             aliases: list[str] = []
             if display_name in used_display_names:
                 # 同名异码客户绝不默默合并：加编码尾缀区分并保留原名别名，交由卡 1 显式确认合并
-                display_name = f"{raw_name} ({clean_code})"
+                display_name = f"{raw_name}（{clean_code}）"
+                suffix = 1
+                while display_name in used_display_names:
+                    suffix += 1
+                    display_name = f"{raw_name}（{clean_code}/{suffix}）"
                 aliases = [raw_name]
             used_display_names.add(display_name)
             ckey = (clean_code, raw_name)
@@ -687,6 +695,9 @@ def build_standard_package_from_dealer_bundle(
 
         # 缺失 external_code：若同原名已有唯一已编码主档客户则复用，否则按 name_fallback 建档
         matched_keys = customer_keys_by_raw_name.get(raw_name) or []
+        if len(matched_keys) > 1:
+            # 保留歧义给统一的客户解析器处理，不新增一个虚假的缺码客户。
+            return raw_name
         if len(matched_keys) == 1:
             existing = customers_by_key[matched_keys[0]]
             if not existing.get("route_name") and route:
@@ -706,7 +717,7 @@ def build_standard_package_from_dealer_bundle(
 
         display_name = raw_name
         if display_name in used_display_names:
-            display_name = f"{raw_name} (缺码)"
+            display_name = f"{raw_name}（缺码）"
         used_display_names.add(display_name)
         fb_code = f"CUST-{hashlib.sha1(raw_name.encode('utf-8')).hexdigest()[:10]}"
         customers_by_key[fb_key] = {
@@ -762,7 +773,9 @@ def build_standard_package_from_dealer_bundle(
             route=route,
             erp_category_raw=r.get("store_type") or "",
         )
-        _record_master_assignments(c_name, r.get("salesperson") or r.get("salesman_name") or "")
+        _record_master_assignments(
+            c_name, code, r.get("salesperson") or r.get("salesman_name") or ""
+        )
 
     # 2. 销售明细（自动拆单头 + 明细行 + 显式退货行 + 负金额调账）
     skipped_bad_sales = 0
@@ -1039,6 +1052,7 @@ def build_standard_package_from_dealer_bundle(
                     "doc_no": r_doc,
                     "business_date": biz_date,
                     "customer_name": cust_name,
+                    **({"customer_code": cust_code} if cust_code else {}),
                     "return_status": "confirmed",
                 }
             else:
@@ -1142,8 +1156,14 @@ def build_standard_package_from_dealer_bundle(
                     "business_date": biz_date,
                     "posted_at": posted_iso_order,
                     "customer_name": cust_name,
+                    **({"customer_code": cust_code} if cust_code else {}),
                     "route_name": route_name,
                     "order_status": row_status,
+                    **{
+                        field: r[field].strip()
+                        for field in ("delivery_store_name", "delivery_store_code")
+                        if r.get(field)
+                    },
                 }
                 if order_salesman_ref:
                     order_hdr["salesman_ref"] = order_salesman_ref
@@ -1276,6 +1296,7 @@ def build_standard_package_from_dealer_bundle(
                     "doc_no": r_doc,
                     "business_date": biz_date,
                     "customer_name": cust_name,
+                    **({"customer_code": cust_code} if cust_code else {}),
                     "return_status": ret_status,
                 }
             else:
@@ -1394,10 +1415,12 @@ def build_standard_package_from_dealer_bundle(
     fallback_day = None
     inv_agg: dict[tuple[str, str, str], dict[str, Any]] = {}
     malformed_inv_rows: list[str] = []
+    skipped_inv = False
     for inv_idx, r in enumerate(inv_rows, start=1):
         sku_code = _clean_code(r.get("sku_id"))
         sku_name = (r.get("sku_name") or "").strip()
         if not sku_code and not sku_name:
+            skipped_inv = True
             continue
         qty, qty_bad = _parse_decimal_checked(r.get("quantity"))
         unit_cost_raw, uc_bad = _parse_decimal_checked(r.get("unit_cost"))
@@ -1408,6 +1431,7 @@ def build_standard_package_from_dealer_bundle(
             malformed_inv_rows.append(f"第{inv_idx}行({sku_code or sku_name})")
             continue
         if qty is None:
+            skipped_inv = True
             continue
 
         row_cost_src: str | None = None
@@ -1457,10 +1481,12 @@ def build_standard_package_from_dealer_bundle(
         exp_date = _parse_date(r.get("expiry_date"))
 
         key = (snap_date, wh_name, sku)
+        inv_scope = declared_snapshot_scope(r)
         cur = inv_agg.get(key)
         if cur is None:
             inv_agg[key] = {
                 "snapshot_date": snap_date,
+                "snapshot_scope": inv_scope,
                 "warehouse_name": wh_name,
                 "sku": sku,
                 "on_hand_dec": qty,
@@ -1476,6 +1502,8 @@ def build_standard_package_from_dealer_bundle(
                 "cost_sources": {row_cost_src} if row_cost_src else set(),
             }
         else:
+            if cur["snapshot_scope"] != inv_scope:
+                cur["snapshot_scope"] = "unknown"
             cur["on_hand_dec"] = cur["on_hand_dec"] + qty
             if avail_dec is None or cur["available_missing"]:
                 cur["available_missing"] = True
@@ -1579,6 +1607,7 @@ def build_standard_package_from_dealer_bundle(
             )
         snap_row: dict[str, Any] = {
             "snapshot_date": item["snapshot_date"],
+            "snapshot_scope": "unknown" if skipped_inv else item["snapshot_scope"],
             "warehouse_name": item["warehouse_name"],
             "sku": item["sku"],
             "on_hand": _fmt_qty(item["on_hand_dec"]),
@@ -1605,8 +1634,9 @@ def build_standard_package_from_dealer_bundle(
         inventory_snapshots.append(snap_row)
 
     # 3b. 客户应收快照（receivables.csv → std_ar_snapshots，含可选原生账龄/逾期）
-    ar_agg: dict[tuple[str, str], dict[str, Any]] = {}
+    ar_agg: dict[tuple[str, str, str], dict[str, Any]] = {}
     malformed_ar_rows: list[str] = []
+    skipped_ar = False
     for ar_idx, r in enumerate(receivable_rows, start=1):
         bal, bal_bad = _parse_decimal_checked(r.get("balance"))
         if bal_bad:
@@ -1615,10 +1645,12 @@ def build_standard_package_from_dealer_bundle(
             )
             continue
         if bal is None:
+            skipped_ar = True
             continue
         code = _clean_code(r.get("store_id"))
         name = (r.get("store_name") or "").strip()
         if not code and not name:
+            skipped_ar = True
             continue
         extras, row_scope, bad_extras = extract_ar_aging_extras(r)
         if bad_extras:
@@ -1629,7 +1661,7 @@ def build_standard_package_from_dealer_bundle(
         snap_d = _parse_date(r.get("snapshot_date"))
         if not snap_d:
             snap_d = fallback_day = default_snap_date
-        ar_key = (snap_d, c_name)
+        ar_key = (snap_d, c_name, code)
         slot = ar_agg.get(ar_key)
         if slot is None:
             ar_agg[ar_key] = {
@@ -1637,12 +1669,12 @@ def build_standard_package_from_dealer_bundle(
                 "extras": dict(extras),
                 "has_aging": bool(extras),
                 "aging_mixed": False,
-                "scope": row_scope or "full",
+                "scope": row_scope or "unknown",
             }
         else:
             slot["balance"] += bal
-            if row_scope == "partial":
-                slot["scope"] = "partial"
+            if slot["scope"] != row_scope:
+                slot["scope"] = "unknown"
             if bool(extras) != bool(slot["has_aging"]):
                 slot["aging_mixed"] = True
             for ek, ev in extras.items():
@@ -1654,12 +1686,13 @@ def build_standard_package_from_dealer_bundle(
         )
 
     ar_snapshots: list[dict[str, Any]] = []
-    for (sd, c_name), slot in ar_agg.items():
+    for (sd, c_name, code), slot in ar_agg.items():
         ar_item: dict[str, Any] = {
             "snapshot_date": sd,
             "customer_name": c_name,
+            **({"customer_code": code} if code else {}),
             "balance": _fmt_yuan(slot["balance"]),
-            "snapshot_scope": slot["scope"],
+            "snapshot_scope": "unknown" if skipped_ar else slot["scope"],
         }
         if slot["aging_mixed"]:
             ar_item["aging_source"] = "conflict"
@@ -1671,6 +1704,7 @@ def build_standard_package_from_dealer_bundle(
     # 3b2. 供应商应付/预付快照（payables.csv → std_ap_snapshots）
     ap_snapshots: list[dict[str, Any]] = []
     malformed_ap_rows: list[str] = []
+    skipped_ap = False
     seen_ap_keys: set[tuple[str, str]] = set()
     for ap_idx, r in enumerate(payable_rows, start=1):
         ap_rec, ap_errs = extract_ap_snapshot_dict(r, default_snapshot_date=default_snap_date)
@@ -1678,6 +1712,7 @@ def build_standard_package_from_dealer_bundle(
             malformed_ap_rows.append(f"第{ap_idx}行({', '.join(ap_errs[:3])})")
             continue
         if ap_rec is None:
+            skipped_ap = True
             continue
         ap_k = (
             str(ap_rec["snapshot_date"]),
@@ -1688,6 +1723,9 @@ def build_standard_package_from_dealer_bundle(
             continue
         seen_ap_keys.add(ap_k)
         ap_snapshots.append(ap_rec)
+    if skipped_ap:
+        for ap in ap_snapshots:
+            ap["snapshot_scope"] = "unknown"
     if malformed_ap_rows:
         raise ValueError(
             f"payables.csv 存在 {len(malformed_ap_rows)} 行非法应付金额或重复行"
@@ -1768,13 +1806,15 @@ def build_standard_package_from_dealer_bundle(
             # 资金流水上的 salesman_name 不污染 stores 主档归属 std_assignments
 
             # 客户与资金账户均使用纯内容哈希入键，彻底消除行序依赖与客户串账风险
-            cust_tag = hashlib.sha1(c_name.encode("utf-8")).hexdigest()[:6]
+            cust_tag = hashlib.sha1((c_code or c_name).encode("utf-8")).hexdigest()[:6]
             if acct_name:
                 acct_tag = hashlib.sha1(acct_name.encode("utf-8")).hexdigest()[:6]
                 pay_doc = f"{raw_doc}#{cust_tag}@{acct_tag}"
             else:
                 pay_doc = f"{raw_doc}#{cust_tag}"
 
+            old_tag = hashlib.sha1(c_name.encode("utf-8")).hexdigest()[:6]
+            prior_doc = f"{raw_doc}#{old_tag}" + (f"@{acct_tag}" if acct_name else "")
             cur_pay = payments_agg.get(pay_doc)
             if cur_pay is None:
                 payments_agg[pay_doc] = {
@@ -1782,9 +1822,13 @@ def build_standard_package_from_dealer_bundle(
                     "business_date": biz_date,
                     "posted_at": posted_iso,
                     "customer_name": c_name,
+                    "customer_code": c_code,
+                    "prior_doc": prior_doc,
                     "amount_dec": inc,
                 }
             else:
+                if cur_pay["customer_code"] != c_code:
+                    raise ValueError(f"收款单 {raw_doc} 客户编码冲突")
                 cur_pay["amount_dec"] = cur_pay["amount_dec"] + inc
                 if posted_iso < str(cur_pay["posted_at"]):
                     cur_pay["posted_at"] = posted_iso
@@ -1823,6 +1867,9 @@ def build_standard_package_from_dealer_bundle(
             "business_date": item["business_date"],
             "posted_at": item["posted_at"],
             "customer_name": item["customer_name"],
+            **({"customer_code": item["customer_code"]} if item["customer_code"] else {}),
+            **({"previous_doc_no": item["prior_doc"]}
+               if item["prior_doc"] != item["doc_no"] else {}),
             "amount": _fmt_yuan(item["amount_dec"]),
         }
         for _, item in sorted(payments_agg.items())
@@ -2166,13 +2213,14 @@ def build_standard_package_from_dealer_bundle(
     assignments: list[dict[str, Any]] = [
         {
             "customer_name": c_name,
+            **({"customer_code": code} if code else {}),
             "rep_user_id": rep,
             "product_line_id": "ALL",
             "valid_from": assign_valid_from,
             "assignment_source": "erp_master",
             "provenance": "stores_master",
         }
-        for c_name, rep in raw_assignments
+        for c_name, code, rep in raw_assignments
     ]
 
     # 4. 组装 StandardPackage 表与逐营业日覆盖度/待核披露

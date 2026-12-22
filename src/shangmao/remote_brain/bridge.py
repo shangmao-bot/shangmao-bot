@@ -24,6 +24,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from shangmao.reconcile.cost_evidence import COSTED_SALES_LINES_SQL
+from shangmao.reconcile.snapshots import balance_snapshot, effective_on
 from shangmao.remote_brain.anonymizer import (
     RemoteBrainEgressError,
     RemoteBrainResponseError,
@@ -144,7 +145,7 @@ def _compute_ar_overdue_bucket(
               ON e.tenant_id = c.tenant_id
              AND e.customer_id = COALESCE(c.billing_customer_id, c.customer_id)
             WHERE a.tenant_id = :tid
-              AND a.snapshot_date <= :as_of
+              AND {effective_on("a",":as_of")}
               {cid_filter}
             ORDER BY a.customer_id, a.snapshot_date DESC, a.snapshot_id DESC
             """
@@ -153,7 +154,9 @@ def _compute_ar_overdue_bucket(
     ).all()
     debtors = []
     max_overdue_days = 0
-    has_unknown = False
+    has_unknown = (
+        customer_id is None and balance_snapshot(session, tenant_id, as_of).current is None
+    )
     for row in ar_rows:
         cid, sdate, bal, term, ov_src, ov1, ov2, ov3, ovu = row
         bal_i = int(bal or 0)

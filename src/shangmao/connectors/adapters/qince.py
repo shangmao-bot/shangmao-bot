@@ -27,6 +27,9 @@ from shangmao.connectors.adapters._common import (
     _fmt_qty,
     _fmt_yuan,
     _merge_whitelisted_columns,
+    add_customer,
+    customer_key,
+    customer_rows,
 )
 from shangmao.connectors.manifest import ConnectorManifest
 from shangmao.ingest.date_utils import normalize_date_str
@@ -358,6 +361,7 @@ def load_qince_package(
         doc_no = _pick(str_rec, ("订单号", "doc_no", "orderNo"))
         raw_bdate = _pick(str_rec, ("订单日期", "下单时间", "business_date"))
         cname = _pick(str_rec, ("客户名称", "客户", "customer_name"))
+        code = _pick(str_rec, ("客户编码", "客户编号", "customer_code", "customerId"))
         if not doc_no or not raw_bdate or not cname:
             continue
         try:
@@ -381,7 +385,7 @@ def load_qince_package(
         amt_dec, amt_bad = parse_optional_decimal(amt if amt != "" else None)
         amt_norm = _fmt_yuan(amt_dec) if amt_dec is not None else amt
         order_status = "pending_confirmation" if is_pending else "header_only"
-        order_sig = (bdate, cname, amt_norm, order_status)
+        order_sig = (bdate, customer_key(code, cname), amt_norm, order_status)
         if doc_no in existing_order_sigs:
             if existing_order_sigs[doc_no] != order_sig:
                 dup_order_conflicts.append(doc_no)
@@ -399,9 +403,7 @@ def load_qince_package(
             seen_tab_order_docs.add(doc_no)
 
         dates_seen.add(bdate)
-        customers.setdefault(
-            cname, {"external_code": cname, "name": cname, "customer_role": "terminal"}
-        )
+        add_customer(customers, cname, code)
         src_note = (
             f"直营订单单头快照（{raw_status}·不计入已确认销售）"
             if is_pending
@@ -412,6 +414,7 @@ def load_qince_package(
             "business_date": bdate,
             "posted_at": f"{bdate}T18:00:00+08:00",
             "customer_name": cname,
+            **({"customer_code": code} if code else {}),
             "order_status": order_status,
             "header_amount_source": src_note,
         }
@@ -1078,7 +1081,7 @@ def load_qince_package(
 
     tables: dict[str, list[dict[str, Any]]] = {}
     if customers:
-        tables["customers"] = list(customers.values())
+        tables["customers"] = customer_rows(customers)
     if warehouses:
         tables["warehouses"] = list(warehouses.values())
     if sales_orders:

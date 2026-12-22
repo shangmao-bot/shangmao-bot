@@ -15,10 +15,11 @@
 from __future__ import annotations
 
 import base64
+import calendar
 import json
 import sys
 import uuid
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm import Session
 
 from shangmao.actions.loop import (
     create_action_from_signal,
@@ -52,6 +54,7 @@ from shangmao.inventory.expiry_clearance_estimator import (
     build_expiry_clearance_grade_a_evidence,
     evaluate_expiry_clearance,
 )
+from shangmao.reconcile.freeze import freeze_period
 from shangmao.sandbox_whatif.engine import WhatIfLevers, run_historical_whatif_sandbox
 from shangmao.sandbox_whatif.guard import SANDBOX_MANDATORY_BANNER
 from shangmao.scheduler.jobs import (
@@ -470,28 +473,68 @@ def test_v2_wo05_to_wo08_full_pg_rls_and_api_contract(
                 ),
                 {"t": tenant, "o": so_sh, "p1": ids["p1"]},
             )
+        sh_start = date(sh_today.year, sh_today.month, 1)
+        sh_last = date(
+            sh_today.year, sh_today.month, calendar.monthrange(sh_today.year, sh_today.month)[1]
+        )
+        sh_end = sh_last + timedelta(days=1)
+        sh_cutoff = f"{sh_last.isoformat()}T23:59:59+08:00"
+        sh_cov_batch = int(
             conn.execute(
                 text(
-                    "INSERT INTO metric_frozen_snapshots "
-                    "(tenant_id, metric_name, period, value_cents, cutoff_at) "
-                    "VALUES (:t, 'net_sales_cents', :p, 46000, now())"
+                    "INSERT INTO sync_batches"
+                    " (tenant_id, data_cutoff_at, exporter_name, batch_hash)"
+                    " VALUES (:t, CAST(:cut AS timestamptz), 'lakala_synth', :h)"
+                    " RETURNING batch_id"
                 ),
-                {"t": tenant, "p": sh_period},
-            )
-            conn.execute(
-                text(
-                    "INSERT INTO fde_effort_logs (tenant_id, work_date, kind, minutes, note) "
-                    "VALUES (:t, :d1, 'onboarding', 25, '首轮探针与问卷'),"
-                    "(:t, :d2, 'onboarding', 28, '参数锁校验'),"
-                    "(:t, :d3, 'weekly_maintenance', 20, '周例行核查')"
-                ),
-                {
-                    "t": tenant,
-                    "d1": date(sh_today.year, sh_today.month, 1),
-                    "d2": date(sh_today.year, sh_today.month, 2),
-                    "d3": date(sh_today.year, sh_today.month, 3),
-                },
-            )
+                {"t": tenant, "cut": sh_cutoff, "h": f"cov-{sh_period}-{tenant}"},
+            ).scalar_one()
+        )
+        conn.execute(
+            text(
+                "INSERT INTO sync_batch_coverage"
+                " (tenant_id, batch_id, domain, business_date, status, reason)"
+                " SELECT :t, :b, d, day::date, 'complete', 'shadow full month coverage'"
+                " FROM (VALUES ('sales_lines'), ('returns')) AS domains(d)"
+                " CROSS JOIN generate_series(CAST(:s AS date), CAST(:e AS date), '1 day') AS day"
+            ),
+            {"t": tenant, "b": sh_cov_batch, "s": sh_start.isoformat(), "e": sh_last.isoformat()},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO fde_effort_logs (tenant_id, work_date, kind, minutes, note) "
+                "VALUES (:t, :d1, 'onboarding', 25, '首轮探针与问卷'),"
+                "(:t, :d2, 'onboarding', 28, '参数锁校验'),"
+                "(:t, :d3, 'weekly_maintenance', 20, '周例行核查')"
+            ),
+            {
+                "t": tenant,
+                "d1": date(sh_today.year, sh_today.month, 1),
+                "d2": date(sh_today.year, sh_today.month, 2),
+                "d3": date(sh_today.year, sh_today.month, 3),
+            },
+        )
+    sh_expected_ns = 46_000 if sh_period != "2026-11" else 2_046_000
+    with Session(owner_engine()) as own_s, own_s.begin():
+        freeze_period(
+            own_s,
+            tenant,
+            "net_sales",
+            sh_period,
+            sh_start.isoformat(),
+            sh_end.isoformat(),
+            sh_cutoff,
+            reported_net_sales_cents=sh_expected_ns,
+        )
+        freeze_period(
+            own_s,
+            tenant,
+            "gross_profit_one",
+            sh_period,
+            sh_start.isoformat(),
+            sh_end.isoformat(),
+            sh_cutoff,
+        )
     sh_close_as_of = sh_today if sh_period != "2026-11" else _AS_OF
     sh_close_since = sh_today if sh_period != "2026-11" else date(2026, 11, 1)
     sh_close_doc = "SO-SH-CLEAR" if sh_period != "2026-11" else "SO-NOV-01"
@@ -1149,20 +1192,49 @@ def test_v2_round2_audit_regressions_pg(admin_engine: Any) -> None:
         # 3) Gate 1：仅含 changed_doc_refs（退货重算差异，changed_doc_ids 为空）应判已解释！
         conn.execute(
             text(
-                "INSERT INTO metric_frozen_snapshots "
-                "(tenant_id, metric_name, period, value_cents, cutoff_at) "
-                "VALUES (:t, 'net_sales_cents', '2026-11', 20000, '2026-11-30T23:00:00+08:00')"
+                "UPDATE sync_batches SET data_cutoff_at = '2026-11-30T23:59:59+08:00'"
+                " WHERE tenant_id = :t AND batch_id = :b"
             ),
-            {"t": tenant},
+            {"t": tenant, "b": batch_id},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO sync_batch_coverage"
+                " (tenant_id, batch_id, domain, business_date, status, reason)"
+                " SELECT :t, :b, d, day::date, 'complete', 'r2 full Nov coverage'"
+                " FROM (VALUES ('sales_lines'), ('returns')) AS domains(d)"
+                " CROSS JOIN generate_series(DATE '2026-11-01', DATE '2026-11-30', '1 day') AS day"
+            ),
+            {"t": tenant, "b": batch_id},
         )
         conn.execute(
             text(
                 "INSERT INTO metric_recalc_diffs "
                 "(tenant_id, metric_name, period, old_value_cents, new_value_cents, "
                 " changed_doc_ids, changed_doc_refs) "
-                "VALUES (:t, 'net_sales_cents', '2026-11', 20000, 19000, '{}', ARRAY['RET-1'])"
+                "VALUES (:t, 'net_sales', '2026-11', 20000, 19000, '{}', ARRAY['RET-1'])"
             ),
             {"t": tenant},
+        )
+    with Session(owner_engine()) as own_s, own_s.begin():
+        freeze_period(
+            own_s,
+            tenant,
+            "net_sales",
+            "2026-11",
+            "2026-11-01",
+            "2026-12-01",
+            "2026-11-30T23:59:59+08:00",
+            reported_net_sales_cents=20_000,
+        )
+        freeze_period(
+            own_s,
+            tenant,
+            "gross_profit_one",
+            "2026-11",
+            "2026-11-01",
+            "2026-12-01",
+            "2026-11-30T23:59:59+08:00",
         )
 
     with rls_session(tenant, "u-fin", "finance", engine=eng) as s:

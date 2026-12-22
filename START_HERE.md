@@ -28,7 +28,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-local.ps1 
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-local.ps1 -Action Start -WebPort 8000
 ```
 
-- 首次安装会同步锁定依赖、初始化本机 PostgreSQL、核对迁移头、体检并验证连接器，最后正常停库。旧实例请先备份并按升级指南处理。日常只在独立的桌面终端运行 `Start`，避免任务宿主退出时回收进程。脚本会启动数据库并另开看板窗口，等 `/readyz` 就绪后在原生浏览器打开看板。新版内置数据库会脱离启动终端。命令成功返回后可以关闭启动终端，请保留新开的看板服务窗口。若数据库由旧版本启动，需先正常停库再用新版启动，已运行的进程不会自动切换。
+- 首次安装会同步锁定依赖、初始化本机 PostgreSQL、核对迁移头、体检并验证连接器，正常停库后自动在桌面生成带啄客 Logo 的本地看板快捷方式（纯文本 `.url` + `.ico`，零 COM，不想要可加 `-NoShortcut`）。旧实例请先备份并按升级指南处理。日常只在独立的桌面终端运行 `Start`，避免任务宿主退出时回收进程。脚本会启动数据库并另开看板窗口，等 `/readyz` 就绪后同步更新桌面快捷方式并在原生浏览器打开看板。新版内置数据库会脱离启动终端。命令成功返回后可以关闭启动终端，请保留新开的看板服务窗口。若数据库由旧版本启动，需先正常停库再用新版启动，已运行的进程不会自动切换。
 - 单机默认目录为 `$HOME\.shangmao`。第二个实例的每条 `windows-local.ps1` 命令都加同一 `-ConfigDir "$HOME\ZK-Test"`，另选空闲数据库端口和网页端口。脚本的实例选择只在该进程生效。另开终端导入、查账或停库时，仍需使用同一实例，例如 `uv run smb --config-dir "$HOME\ZK-Test" db status --json`。若仅做离线回放，启动时加 `-Offline`，关闭云端参谋外发和定时推送。加 `-NoOpen` 可只验就绪，不建号、不开网页。
 - WorkBuddy 超时后先确认原命令已经结束，再用下方 `Status` 检查。仅在首次安装已建库、尚未完成初始化时，用 `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\windows-local.ps1 -Action Resume` 续装，仍指定原来的实例目录。它会复用配置和端口，验证数据库连接后继续迁移和自检。安装结束后按上述步骤启动。若已有实例的数据库退出，请核查数据库日志，在对应看板窗口按 Ctrl+C，再到桌面 PowerShell 运行 `Start`。若只有网页端口占用，先确认监听程序。若提示迁移不一致，核对目录和备份，再对该实例执行 `smb db upgrade`。请勿删除数据库文件。
 - 需要停机时先在对应看板窗口按 **Ctrl+C**，等网页端口释放后执行 `Stop`。脚本保留数据，不注册自启动。
@@ -107,7 +107,7 @@ uv run smb serve --lan --port 8000
 ```
 
 在浏览器可按需打开全套零外链本地工作台（已打通统一顶栏导航，单机默认运行 `uv run smb open-cockpit --port 8000` 免填 `/setup` 直达 `/cockpit`，登录后电脑默认直达 `/cockpit`、手机自动进 `/m`，手机直接访问 `/` 亦自动跳转 `/m`，需要多账号时亦可从 `/setup` 建号）：
-- `uv run smb open-cockpit --port 8000` — 一键免填 `/setup` 自动创建 `0600` 本机老板账号并通过 60 秒仅本机回环一次性票据在系统原生浏览器直达 `/cockpit`
+- `uv run smb open-cockpit --port 8000` — 一键免填 `/setup` 自动创建 `0600` 本机老板账号、在桌面自动生成带啄客 Logo 的本地联网看板快捷方式（可通过 `--no-shortcut` 跳过，也可单独运行 `uv run smb create-shortcut --port 8000` 随时重建或改配局域网地址），并通过 60 秒仅本机回环一次性票据在系统原生浏览器直达 `/cockpit`
 - `http://127.0.0.1:8000/setup` — 可选：手动开箱初始化首位老板/管理员账号（`boss`/`admin`），随后在驾驶舱右上角「👥 账号与权限」中为财务/运营/供应链/业务员开号分权、配置企微/飞书/钉钉群早晚报
 - `http://127.0.0.1:8000/login` — 员工账号登录页（支持防爆破锁定与安全会话 Cookie）
 - `http://127.0.0.1:8000/cockpit?demo=1` — PC 11 大视角经营驾驶舱（离线 ECharts 6.1.0、内置「啄客AI 参谋」参谋鸟对话机器人、积木/AI 自定义模块、「看板更新」免重启签名热更新、「AI工作台」只读密钥、「手机扫码」60 秒免密授权）

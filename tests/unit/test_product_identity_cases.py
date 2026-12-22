@@ -552,15 +552,27 @@ def test_customer_rename_no_split_and_quarantine_replay_frozen_disclosure(
                     "sales_order_lines": [
                         {
                             "doc_no": "S-1",
+                            "line_no": "1",
                             "sku": "TEA-01",
                             "trade_unit": "瓶",
-                            "trade_qty": "10",
+                            "trade_qty": "5",
                             "trade_unit_price": "3.00",
                             "base_unit": "瓶",
-                            "base_qty": "10",
+                            "base_qty": "5",
                         },
                         {
                             "doc_no": "S-2",
+                            "line_no": "1",
+                            "sku": "TEA-01",
+                            "trade_unit": "瓶",
+                            "trade_qty": "5",
+                            "trade_unit_price": "3.00",
+                            "base_unit": "瓶",
+                            "base_qty": "5",
+                        },
+                        {
+                            "doc_no": "S-2",
+                            "line_no": "2",
                             "sku": "UNKNOWN-X",
                             "trade_unit": "箱",
                             "trade_qty": "2",
@@ -609,7 +621,28 @@ def test_customer_rename_no_split_and_quarantine_replay_frozen_disclosure(
         assert cust_rows[0][0] == "兴旺便利店"
         assert "兴旺小店" in cust_rows[0][1]
 
-        # 冻结 2026-11（30.00 元）
+        # 补足 2026-11 整月逐日覆盖后冻结（30.00 元）
+        cov_batch = int(
+            s.execute(
+                text(
+                    "INSERT INTO sync_batches"
+                    " (tenant_id, data_cutoff_at, exporter_name, batch_hash)"
+                    " VALUES (:t, '2026-11-30T23:59:59+08:00', 'erp-a', :h)"
+                    " RETURNING batch_id"
+                ),
+                {"t": t, "h": f"cov-nov-{t}"},
+            ).scalar_one()
+        )
+        s.execute(
+            text(
+                "INSERT INTO sync_batch_coverage"
+                " (tenant_id, batch_id, domain, business_date, status, reason)"
+                " SELECT :t, :b, d, day::date, 'complete', 'full Nov coverage'"
+                " FROM (VALUES ('sales_lines'), ('returns')) AS domains(d)"
+                " CROSS JOIN generate_series(DATE '2026-11-01', DATE '2026-11-30', '1 day') AS day"
+            ),
+            {"t": t, "b": cov_batch},
+        )
         freeze_period(
             s, t, "net_sales", "2026-11", "2026-11-01", "2026-12-01", "2026-11-30T23:59:59+08:00"
         )

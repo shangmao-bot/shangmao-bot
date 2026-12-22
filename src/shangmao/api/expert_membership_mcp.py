@@ -22,12 +22,14 @@ import logging
 import math
 import os
 import re
+import secrets
 import stat
 import tempfile
 import time
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, Literal
@@ -50,6 +52,7 @@ from shangmao.api.advisor_request_context import (
 from shangmao.api.cloud_advisor import (
     CloudAdvisorConfigRow,
     CloudAdvisorError,
+    _ed25519_key_path,
     _egress_lock_status,
     _make_pinned_client,
     _validate_tenant_id,
@@ -62,20 +65,38 @@ from shangmao.auth.viewer import (
     contains_sensitive_keys,
 )
 from shangmao.instance_env import trusted_instance_dir
+from shangmao.remote_brain.client import (
+    ensure_local_ed25519_keypair,
+    sign_canonical_request,
+)
 from shangmao.roles.ontology import ROLE_FORBIDDEN_TEXT_PATTERNS, normalize_for_forbidden_scan
-from shangmao.updater.trust import SignatureVerificationError, verify_ed25519_signature
+from shangmao.updater.trust import (
+    SignatureVerificationError,
+    canonical_json_bytes,
+    verify_ed25519_signature,
+)
 
 logger = logging.getLogger("shangmao.expert_membership_mcp")
 
 _SHANGMAO_TZ = ZoneInfo("Asia/Shanghai")
 _MEMBERSHIP_FILE_MAX_BYTES = 8192
 _SUB_CODE_RE = re.compile(r"^[A-Za-z0-9._\-]{8,2048}$")
-# 防止自由文本意外混入手机号、身份证、单号或实名后缀
+# 防止自由文本意外混入手机号、身份证、单号或实名后缀（不区分大小写，配合 NFKC 与去分隔符扫描）
 _PII_GUARD_RE = re.compile(
-    r"(?:1[3-9]\d{9})|(?:\d{15,18}[0-9Xx]?)|(?:(?:XSFH|TH|RET-|SO-|PO-|PAY-)[A-Za-z0-9\-]{4,})"
+    r"(?:(?<!\d)1[3-9]\d{9}(?!\d))|(?:(?<!\d)\d{15,18}[0-9Xx]?(?!\d))"
+    r"|(?:(?<![A-Za-z0-9])(?:XSFH|XSDD|TH|RET-|SO-|PO-|PAY-)[A-Za-z0-9\-]{4,})"
+    r"|(?:[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})",
+    re.IGNORECASE,
 )
+_ZERO_WIDTH_RE = re.compile(r"[\u00ad\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
+_DIGIT_SEP_RE = re.compile(r"(?<=\d)[\s\-_.\u2014]+(?=\d)")
+_SAFE_INSUFFICIENT_FIELD_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_SANITIZE_MAX_DEPTH = 8
+_CLOCK_ROLLBACK_TOLERANCE_SECONDS = 300
+_CLOCK_HWM_ADVANCE_WRITE_SECONDS = 60
+_CLOCK_HWM_FILE_PREFIX = "clock_hwm_"
 
-MembershipStatusLiteral = Literal["active", "expired", "inactive"]
+MembershipStatusLiteral = Literal["active", "expired", "inactive", "invalid"]
 
 EXPERT_MCP_CATALOG: tuple[dict[str, str], ...] = (
     {
@@ -123,6 +144,7 @@ class ExpertMembershipRecord:
     not_before: str = ""
     activation_source: str = ""
     bound_instance_id: str = ""
+    clock_hwm_at: str = ""
 
 
 @dataclass(frozen=True)
@@ -251,6 +273,7 @@ def load_expert_membership_record(
         not_before=str(data.get("not_before") or "")[:40],
         activation_source=str(data.get("activation_source") or "")[:40],
         bound_instance_id=str(data.get("bound_instance_id") or "")[:120],
+        clock_hwm_at=str(data.get("clock_hwm_at") or "")[:40],
     )
     if not re.fullmatch(r"[0-9a-f]{64}", record.ticket_fingerprint) or (
         record.activation_source not in {"subscription", "legacy_migration", "remote_whitelist"}
@@ -294,11 +317,45 @@ def resolve_expert_membership_view(
     promo: Mapping[str, Any] | None = None,
     config_dir: Path | None = None,
     now_dt: datetime | None = None,
+    _update_clock_hwm: bool = True,
+    _already_locked: bool = False,
 ) -> ExpertMembershipView:
     """汇总显式订阅记录的生效状态；旧实例必须另行提供签名迁移权益。"""
-    now_val = now_dt or datetime.now(_SHANGMAO_TZ)
+    now_val = _normalize_aware_dt(now_dt or datetime.now(_SHANGMAO_TZ))
     zero_locked = bool(_egress_lock_status(tenant_id, config_dir).locked)
     rec = load_expert_membership_record(tenant_id, config_dir)
+
+    # 先校验实例绑定失配，保证跨实例复制记录优先返回显式 subscription_instance_mismatch
+    instance_mismatch_reason = ""
+    if rec is not None and cfg is not None:
+        cfg_inst = str(cfg.instance_id or "")
+        if rec.bound_instance_id and rec.bound_instance_id != cfg_inst:
+            instance_mismatch_reason = "subscription_instance_mismatch"
+        elif (
+            not rec.bound_instance_id
+            and rec.activation_source == "legacy_migration"
+            and cfg_inst
+        ):
+            instance_mismatch_reason = "signed_migration_required"
+
+    if not instance_mismatch_reason:
+        try:
+            _enforce_clock_hwm(
+                tenant_id,
+                config_dir,
+                now_val,
+                rec=rec,
+                update=rec is not None and _update_clock_hwm,
+                already_locked=_already_locked,
+            )
+        except _ClockStateError as exc:
+            return _clock_rollback_view(
+                rec=rec,
+                cfg=cfg,
+                promo=promo,
+                zero_locked=zero_locked,
+                status_reason=exc.reason,
+            )
 
     if rec is None or not rec.expires_at or not rec.consent_accepted:
         return ExpertMembershipView(
@@ -416,7 +473,13 @@ def _verify_signed_subscription_ticket(ticket: str) -> dict[str, Any] | None:
     except Exception as exc:
         raise CloudAdvisorError("invalid_subscription_code", "会员订阅码编码损坏", 400) from exc
     try:
-        verify_ed25519_signature(payload_bytes, sig_std_b64, key_id=key_id)
+        verify_ed25519_signature(
+            payload_bytes,
+            sig_std_b64,
+            key_id=key_id,
+            purpose="membership_ticket",
+            allow_extra_env=False,
+        )
     except SignatureVerificationError as exc:
         raise CloudAdvisorError("invalid_subscription_sig", str(exc), 400) from exc
     try:
@@ -481,6 +544,8 @@ def _trusted_membership_verify_hosts(
     cfg: CloudAdvisorConfigRow | None,
     config_dir: Path | None,
     extra_hosts: Sequence[str] = (),
+    *,
+    allow_promo_network: bool = True,
 ) -> frozenset[str]:
     hosts: set[str] = set()
     for raw_host in extra_hosts:
@@ -491,19 +556,20 @@ def _trusted_membership_verify_hosts(
         parsed_cfg = urlsplit(str(cfg.cloud_base_url).strip())
         if parsed_cfg.hostname:
             hosts.add(parsed_cfg.hostname.lower())
-    with contextlib.suppress(Exception):
-        promo = load_advisor_channel_promo(tenant_id=tenant_id, config_dir=config_dir)
-        promo_base = str(promo.get("cloud_base_url") or "").strip()
-        if promo_base:
-            parsed_promo = urlsplit(promo_base)
-            if parsed_promo.hostname:
-                hosts.add(parsed_promo.hostname.lower())
-        allowed = promo.get("allowed_hosts")
-        if isinstance(allowed, (list, tuple, set, frozenset)):
-            for item in allowed:
-                h = str(item or "").strip().lower()
-                if h:
-                    hosts.add(h)
+    if allow_promo_network:
+        with contextlib.suppress(Exception):
+            promo = load_advisor_channel_promo(tenant_id=tenant_id, config_dir=config_dir)
+            promo_base = str(promo.get("cloud_base_url") or "").strip()
+            if promo_base:
+                parsed_promo = urlsplit(promo_base)
+                if parsed_promo.hostname:
+                    hosts.add(parsed_promo.hostname.lower())
+            allowed = promo.get("allowed_hosts")
+            if isinstance(allowed, (list, tuple, set, frozenset)):
+                for item in allowed:
+                    h = str(item or "").strip().lower()
+                    if h:
+                        hosts.add(h)
     return frozenset(hosts)
 
 
@@ -537,6 +603,241 @@ def _read_redemption(path: Path) -> dict[str, Any] | None:
     except (OSError, ValueError):
         return None
     return payload if isinstance(payload, dict) else None
+
+
+class _ClockStateError(Exception):
+    """本机单调时钟高水位文件缺失受损或检测到时钟回拨（Fail-Closed）。"""
+
+    def __init__(self, reason: str, message: str = "") -> None:
+        self.reason = reason
+        super().__init__(message or reason)
+
+
+def _normalize_aware_dt(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=_SHANGMAO_TZ)
+    return value
+
+
+def _clock_hwm_path(tenant_id: str, config_dir: Path | None) -> Path:
+    tenant_hash = hashlib.sha256(f"tenant:{tenant_id}".encode()).hexdigest()[:24]
+    return _redemption_dir(tenant_id, config_dir) / f"{_CLOCK_HWM_FILE_PREFIX}{tenant_hash}.json"
+
+
+def _read_clock_hwm(path: Path, *, expected_tenant_id: str) -> datetime | None:
+    """读取租户级高水位 UTC 时间；符号链接/权属异常/损坏/跨租户篡改一律抛错 Fail-Closed。"""
+    if path.parent.is_symlink() or path.is_symlink():
+        raise _ClockStateError("clock_state_unavailable", "clock_hwm_unsafe_path")
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise _ClockStateError("clock_state_unavailable", "clock_hwm_stat_failed") from exc
+    if (
+        not stat.S_ISREG(st.st_mode)
+        or st.st_size <= 0
+        or st.st_size > _MEMBERSHIP_FILE_MAX_BYTES
+    ):
+        raise _ClockStateError("clock_state_unavailable", "clock_hwm_invalid_file")
+    if os.name != "nt" and (st.st_uid != os.getuid() or (st.st_mode & 0o077) != 0):
+        raise _ClockStateError("clock_state_unavailable", "clock_hwm_unsafe_perms")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise _ClockStateError("clock_state_unavailable", "clock_hwm_corrupt") from exc
+    if not isinstance(data, dict):
+        raise _ClockStateError("clock_state_unavailable", "clock_hwm_corrupt")
+    if str(data.get("tenant_id") or "") != str(expected_tenant_id):
+        raise _ClockStateError("clock_state_unavailable", "clock_hwm_tenant_mismatch")
+    raw_ts = data.get("high_water_utc")
+    if not isinstance(raw_ts, str) or not raw_ts.strip():
+        raise _ClockStateError("clock_state_unavailable", "clock_hwm_corrupt")
+    try:
+        parsed = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise _ClockStateError("clock_state_unavailable", "clock_hwm_corrupt") from exc
+    if parsed.tzinfo is None:
+        raise _ClockStateError("clock_state_unavailable", "clock_hwm_corrupt")
+    return parsed.astimezone(timezone.utc)
+
+
+def _write_clock_hwm(tenant_id: str, path: Path, now_utc: datetime) -> None:
+    """原子临时文件 + fsync + os.replace 写入 0o600 租户级高水位时钟；拒绝符号链接。"""
+    if path.parent.is_symlink() or path.is_symlink():
+        raise _ClockStateError("clock_state_unavailable", "clock_hwm_unsafe_path")
+    parent = path.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        with contextlib.suppress(OSError):
+            os.chmod(parent, 0o700)
+    payload = {
+        "version": 1,
+        "tenant_id": tenant_id,
+        "high_water_utc": now_utc.astimezone(timezone.utc).isoformat(),
+    }
+    raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=".clock_hwm_", suffix=".tmp", dir=str(parent))
+    try:
+        if os.name != "nt":
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if path.is_symlink():
+            raise _ClockStateError("clock_state_unavailable", "clock_hwm_unsafe_path")
+        for attempt in range(5):
+            try:
+                os.replace(tmp_name, path)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt >= 4:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
+def _sync_record_clock_hwm(
+    tenant_id: str, config_dir: Path | None, hwm_utc: datetime
+) -> None:
+    """在已持租户锁前提下，将会员记录内冗余高水位原子推进（防删单文件绕过）。"""
+    path = _membership_file_path(tenant_id, config_dir)
+    if not path.is_file() or path.is_symlink():
+        return
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    if not isinstance(data, dict) or str(data.get("tenant_id") or "") != str(tenant_id):
+        return
+    data["clock_hwm_at"] = hwm_utc.astimezone(timezone.utc).isoformat()
+    _atomic_write_private_json(path, data)
+
+
+def _enforce_clock_hwm(
+    tenant_id: str,
+    config_dir: Path | None,
+    now_val: datetime,
+    *,
+    rec: ExpertMembershipRecord | None = None,
+    update: bool,
+    already_locked: bool = False,
+) -> datetime:
+    """租户锁内校验系统时钟未回拨；双份高水位防删除绕过，正常前进时原子单调推进。"""
+    now_utc = _normalize_aware_dt(now_val).astimezone(timezone.utc)
+    path = _clock_hwm_path(tenant_id, config_dir)
+    # N-2：无会员记录且只读探测且高水位文件不存在时，避免创建目录或争抢排他锁产生写副作用
+    if rec is None and not update and not path.exists() and not path.is_symlink():
+        if path.parent.is_symlink():
+            raise _ClockStateError("clock_state_unavailable", "clock_hwm_unsafe_path")
+        return now_utc
+    lock_handle: Any = None
+    try:
+        if not already_locked:
+            lock_handle = _tenant_membership_lock(tenant_id, config_dir)
+        file_hwm = _read_clock_hwm(path, expected_tenant_id=tenant_id)
+
+        rec_hwm_utc: datetime | None = None
+        seed_candidates: list[datetime] = []
+        if rec is not None:
+            if rec.clock_hwm_at:
+                parsed_rec_hwm = _parse_iso_dt(rec.clock_hwm_at)
+                if parsed_rec_hwm is None:
+                    raise _ClockStateError("clock_state_unavailable", "record_clock_hwm_corrupt")
+                rec_hwm_utc = parsed_rec_hwm.astimezone(timezone.utc)
+                seed_candidates.append(rec_hwm_utc)
+                # 会员记录已有高水位但独立高水位文件被删除：按篡改/删除 Fail-Closed，绝不重置！
+                if file_hwm is None:
+                    raise _ClockStateError(
+                        "clock_state_unavailable", "clock_hwm_missing_for_active_record"
+                    )
+            for raw_dt in (rec.activated_at, rec.not_before):
+                parsed_seed = _parse_iso_dt(raw_dt)
+                if parsed_seed is not None:
+                    seed_candidates.append(parsed_seed.astimezone(timezone.utc))
+
+        hwm_candidates: list[datetime] = list(seed_candidates)
+        if file_hwm is not None:
+            hwm_candidates.append(file_hwm)
+        effective_hwm = max(hwm_candidates) if hwm_candidates else None
+
+        if effective_hwm is not None and now_utc < effective_hwm - timedelta(
+            seconds=_CLOCK_ROLLBACK_TOLERANCE_SECONDS
+        ):
+            raise _ClockStateError("clock_rollback", "clock_rollback")
+
+        next_hwm = max(effective_hwm, now_utc) if effective_hwm is not None else now_utc
+        if update:
+            need_file_write = (
+                file_hwm is None
+                or next_hwm > file_hwm + timedelta(seconds=_CLOCK_HWM_ADVANCE_WRITE_SECONDS)
+            )
+            if need_file_write:
+                try:
+                    _write_clock_hwm(tenant_id, path, next_hwm)
+                except _ClockStateError:
+                    raise
+                except Exception as exc:
+                    raise _ClockStateError(
+                        "clock_state_unavailable", "clock_hwm_write_failed"
+                    ) from exc
+            need_rec_write = rec is not None and (
+                rec_hwm_utc is None
+                or next_hwm > rec_hwm_utc + timedelta(seconds=_CLOCK_HWM_ADVANCE_WRITE_SECONDS)
+            )
+            if need_rec_write:
+                try:
+                    _sync_record_clock_hwm(tenant_id, config_dir, next_hwm)
+                except Exception as exc:
+                    raise _ClockStateError(
+                        "clock_state_unavailable", "record_clock_hwm_write_failed"
+                    ) from exc
+        return next_hwm
+    except _ClockStateError:
+        raise
+    except Exception as exc:
+        raise _ClockStateError("clock_state_unavailable", "clock_hwm_unavailable") from exc
+    finally:
+        if lock_handle is not None:
+            with contextlib.suppress(Exception):
+                lock_handle.close()
+
+
+def _clock_rollback_view(
+    *,
+    rec: ExpertMembershipRecord | None,
+    cfg: CloudAdvisorConfigRow | None,
+    promo: Mapping[str, Any] | None,
+    zero_locked: bool,
+    status_reason: str = "clock_rollback",
+) -> ExpertMembershipView:
+    exp_dt = _parse_iso_dt(rec.expires_at) if rec else None
+    return ExpertMembershipView(
+        status="invalid",
+        enabled=False,
+        mcp_mounted=False,
+        plan_label=(rec.plan_label if rec and rec.plan_label else "新经销快消专家智囊订阅会员"),
+        subscription_id=rec.subscription_id if rec else "",
+        code_masked=rec.code_masked if rec else "",
+        mcp_base_url=str(
+            (rec.mcp_base_url if rec else "")
+            or (cfg.cloud_base_url if cfg else "")
+            or ((promo or {}).get("cloud_base_url") or "")
+        ),
+        activated_at=rec.activated_at if rec else "",
+        expires_at=rec.expires_at if rec else "",
+        expires_date=exp_dt.astimezone(_SHANGMAO_TZ).date().isoformat() if exp_dt else "",
+        days_remaining=None,
+        consent_accepted=bool(rec.consent_accepted) if rec else False,
+        zero_egress_locked=zero_locked,
+        tools=list(EXPERT_MCP_CATALOG),
+        activation_source=rec.activation_source if rec else "",
+        status_reason=status_reason or "clock_rollback",
+    )
 
 
 @dataclass
@@ -746,17 +1047,34 @@ def activate_or_renew_expert_membership(
             403,
         )
 
-    now_val = now_dt or datetime.now(_SHANGMAO_TZ)
+    now_val = _normalize_aware_dt(now_dt or datetime.now(_SHANGMAO_TZ))
     signed_info = _verify_signed_subscription_ticket(code)
     clean_base = str(mcp_base_url or "").strip().rstrip("/")
     fingerprint = _ticket_fingerprint(code, signed_info)
     tenant_lock = _tenant_membership_lock(tid, config_dir, request_context=request_context)
     try:
+        existing_rec = load_expert_membership_record(tid, config_dir)
+        try:
+            checked_hwm_utc = _enforce_clock_hwm(
+                tid,
+                config_dir,
+                now_val,
+                rec=existing_rec,
+                update=False,
+                already_locked=True,
+            )
+        except _ClockStateError as exc:
+            msg = (
+                "检测到本机系统时钟回拨，会员票据已暂停，请校准系统时间后重试"
+                if exc.reason == "clock_rollback"
+                else "本机单调时钟状态异常或缺失，会员票据已按安全策略暂停"
+            )
+            raise CloudAdvisorError(exc.reason, msg, 400) from None
         legacy_activation = bool(
             cfg is not None
             and cfg.instance_id
             and cfg.activated_at
-            and load_expert_membership_record(tid, config_dir) is None
+            and existing_rec is None
         )
         claimed = False
         redemption_guard: _RedemptionGuard | None = None
@@ -801,7 +1119,11 @@ def activate_or_renew_expert_membership(
             if redemption_guard.record is not None:
                 redemption_guard.close()
                 return resolve_expert_membership_view(
-                    tenant_id=tid, cfg=cfg, config_dir=config_dir, now_dt=now_val
+                    tenant_id=tid,
+                    cfg=cfg,
+                    config_dir=config_dir,
+                    now_dt=now_val,
+                    _already_locked=True,
                 )
             claimed = True
             try:
@@ -986,7 +1308,11 @@ def activate_or_renew_expert_membership(
             if redemption_guard.record is not None:
                 redemption_guard.close()
                 return resolve_expert_membership_view(
-                    tenant_id=tid, cfg=cfg, config_dir=config_dir, now_dt=now_val
+                    tenant_id=tid,
+                    cfg=cfg,
+                    config_dir=config_dir,
+                    now_dt=now_val,
+                    _already_locked=True,
                 )
             claimed = True
 
@@ -1006,9 +1332,30 @@ def activate_or_renew_expert_membership(
             "ticket_fingerprint": fingerprint,
             "activation_source": activation_source,
             "bound_instance_id": bound_instance_id,
+            "clock_hwm_at": checked_hwm_utc.astimezone(timezone.utc).isoformat(),
         }
         try:
+            final_hwm_utc = _enforce_clock_hwm(
+                tid,
+                config_dir,
+                now_val,
+                rec=existing_rec,
+                update=True,
+                already_locked=True,
+            )
+            record_payload["clock_hwm_at"] = final_hwm_utc.astimezone(timezone.utc).isoformat()
             _atomic_write_private_json(_membership_file_path(tid, config_dir), record_payload)
+        except _ClockStateError as exc:
+            if claimed:
+                _discard_subscription_redemption(tid, fingerprint, config_dir)
+            if redemption_guard is not None:
+                redemption_guard.close()
+            msg = (
+                "检测到本机系统时钟回拨，会员票据已暂停，请校准系统时间后重试"
+                if exc.reason == "clock_rollback"
+                else "本机单调时钟状态异常或缺失，会员票据已按安全策略暂停"
+            )
+            raise CloudAdvisorError(exc.reason, msg, 400) from None
         except BaseException:
             if claimed:
                 _discard_subscription_redemption(tid, fingerprint, config_dir)
@@ -1018,7 +1365,11 @@ def activate_or_renew_expert_membership(
         if redemption_guard is not None:
             redemption_guard.close()
         return resolve_expert_membership_view(
-            tenant_id=tid, cfg=cfg, config_dir=config_dir, now_dt=now_val
+            tenant_id=tid,
+            cfg=cfg,
+            config_dir=config_dir,
+            now_dt=now_val,
+            _already_locked=True,
         )
     finally:
         with contextlib.suppress(Exception):
@@ -1034,14 +1385,29 @@ def set_expert_membership_enabled(
     promo: Mapping[str, Any] | None = None,
     config_dir: Path | None = None,
     request_context: _AdvisorRequestContext | None = None,
+    now_dt: datetime | None = None,
 ) -> ExpertMembershipView:
     """开启或暂停挂载专家会员 MCP 工具（保留已有订阅有效期，加租户锁防并发丢票）。"""
     tid = _validate_tenant_id(tenant_id)
     tenant_lock = _tenant_membership_lock(tid, config_dir, request_context=request_context)
     try:
         cur_view = resolve_expert_membership_view(
-            tenant_id=tid, cfg=cfg, promo=promo, config_dir=config_dir
+            tenant_id=tid,
+            cfg=cfg,
+            promo=promo,
+            config_dir=config_dir,
+            now_dt=now_dt,
+            _update_clock_hwm=False,
+            _already_locked=True,
         )
+        if cur_view.status == "invalid":
+            reason = cur_view.status_reason or "clock_rollback"
+            msg = (
+                "检测到本机系统时钟回拨，会员票据已暂停，请校准系统时间后重试"
+                if reason == "clock_rollback"
+                else "本机单调时钟状态异常或缺失，会员票据已按安全策略暂停"
+            )
+            raise CloudAdvisorError(reason, msg, 400)
         if cur_view.status == "inactive":
             raise CloudAdvisorError(
                 "membership_inactive", "尚未开通专家订阅会员，请先输入会员订阅码激活", 400
@@ -1067,10 +1433,17 @@ def set_expert_membership_enabled(
             "ticket_fingerprint": rec.ticket_fingerprint if rec is not None else "",
             "activation_source": cur_view.activation_source,
             "bound_instance_id": rec.bound_instance_id if rec is not None else "",
+            "clock_hwm_at": rec.clock_hwm_at if rec is not None else "",
         }
         _atomic_write_private_json(_membership_file_path(tid, config_dir), payload)
         return resolve_expert_membership_view(
-            tenant_id=tid, cfg=cfg, promo=promo, config_dir=config_dir
+            tenant_id=tid,
+            cfg=cfg,
+            promo=promo,
+            config_dir=config_dir,
+            now_dt=now_dt,
+            _update_clock_hwm=False,
+            _already_locked=True,
         )
     finally:
         with contextlib.suppress(Exception):
@@ -1900,6 +2273,7 @@ def _local_expert_result(
     result["knowledge_source"] = "新经销专家知识库本地确定性镜像"
     result["knowledge_version"] = knowledge_version
     result["fallback_reason"] = fallback_reason
+    result["advisory_trust_level"] = "deterministic_local"
     result["evidence_refs"] = _derived_evidence_refs(clean_args.get("derived_from"))
     insufficient = clean_args.get("insufficient_fields")
     if isinstance(insufficient, list) and insufficient:
@@ -1908,13 +2282,134 @@ def _local_expert_result(
     return project_expert_payload_for_role(tool_name, result, role=role)
 
 
+_ALLOWED_DERIVED_METRIC_KEYS: frozenset[str] = frozenset(
+    {*_METRIC_SOURCES.keys(), "ar_to_monthly_sales_ratio"}
+)
+_DERIVED_PROVENANCE_SCALAR_KEYS: frozenset[str] = frozenset(
+    {"tool", "json_path", "value", "metric_key", "window", "formula"}
+)
+_DERIVED_PROVENANCE_MAX_DEPTH = 2
+
+
+def _has_pii_pattern(text: str) -> bool:
+    """NFKC 归一化 + 零宽字符清理 + 数字分隔符折叠后执行不区分大小写 PII 检测。"""
+    norm = _ZERO_WIDTH_RE.sub("", unicodedata.normalize("NFKC", text))
+    if _PII_GUARD_RE.search(norm):
+        return True
+    collapsed = _DIGIT_SEP_RE.sub("", norm)
+    return bool(_PII_GUARD_RE.search(collapsed))
+
+
+def _scan_expert_pii_recursive(node: Any, *, depth: int = 0) -> None:
+    """深度受限递归扫描任意层级参数（dict key/value、list/tuple/set、大整数与非有限浮点）。"""
+    if depth > _SANITIZE_MAX_DEPTH:
+        raise ValueError("专家 MCP 参数嵌套层级过深，已按零隐私外发原则拦截")
+    if isinstance(node, Mapping):
+        for key, value in node.items():
+            key_text = key if isinstance(key, str) else str(key)
+            if _has_pii_pattern(key_text):
+                raise ValueError(
+                    "专家 MCP 参数检测到疑似敏感单号或联系方式，已按零隐私外发原则拦截"
+                )
+            _scan_expert_pii_recursive(value, depth=depth + 1)
+        return
+    if isinstance(node, (list, tuple, set, frozenset)):
+        for item in node:
+            _scan_expert_pii_recursive(item, depth=depth + 1)
+        return
+    if isinstance(node, str):
+        if _has_pii_pattern(node):
+            raise ValueError(
+                "专家 MCP 参数检测到疑似敏感单号或联系方式，已按零隐私外发原则拦截"
+            )
+        return
+    if isinstance(node, bool):
+        return
+    if isinstance(node, int):
+        if abs(node) >= 10**10:
+            raise ValueError(
+                "专家 MCP 参数检测到疑似手机号或证件号长度整数，已按零隐私外发原则拦截"
+            )
+        return
+    if isinstance(node, float):
+        if not math.isfinite(node):
+            raise ValueError("专家 MCP 参数包含非有限数值（NaN/Inf），已拦截")
+        if abs(node) >= 10**10:
+            raise ValueError(
+                "专家 MCP 参数检测到疑似手机号或证件号长度浮点数值，已按零隐私外发原则拦截"
+            )
+        return
+    if isinstance(node, (bytes, bytearray)):
+        try:
+            text = bytes(node).decode("utf-8", errors="ignore")
+        except Exception:
+            return
+        if _has_pii_pattern(text):
+            raise ValueError(
+                "专家 MCP 参数检测到疑似敏感单号或联系方式，已按零隐私外发原则拦截"
+            )
+
+
+def _sanitize_insufficient_fields(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        cleaned = item.strip()
+        if _SAFE_INSUFFICIENT_FIELD_RE.fullmatch(cleaned):
+            out.append(cleaned)
+        if len(out) >= 8:
+            break
+    return out
+
+
+def _sanitize_provenance_node(node: Any, *, depth: int = 0) -> dict[str, Any]:
+    if not isinstance(node, Mapping) or depth > _DERIVED_PROVENANCE_MAX_DEPTH:
+        return {}
+    cleaned: dict[str, Any] = {}
+    for key, value in node.items():
+        if not isinstance(key, str):
+            continue
+        if key == "denominator" and depth < _DERIVED_PROVENANCE_MAX_DEPTH:
+            nested = _sanitize_provenance_node(value, depth=depth + 1)
+            if nested:
+                cleaned["denominator"] = nested
+            continue
+        if key not in _DERIVED_PROVENANCE_SCALAR_KEYS:
+            continue
+        if isinstance(value, (Mapping, list, tuple, set, frozenset)):
+            continue
+        if isinstance(value, float) and (not math.isfinite(value) or abs(value) >= 10**10):
+            continue
+        if isinstance(value, int) and not isinstance(value, bool) and abs(value) >= 10**10:
+            continue
+        if value is None or isinstance(value, (str, int, float, bool)):
+            cleaned[key] = value
+    return cleaned
+
+
+def _sanitize_derived_from(raw: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(raw, Mapping):
+        return {}
+    cleaned: dict[str, dict[str, Any]] = {}
+    for metric, ref in raw.items():
+        if not isinstance(metric, str) or metric not in _ALLOWED_DERIVED_METRIC_KEYS:
+            continue
+        if not isinstance(ref, Mapping):
+            continue
+        node = _sanitize_provenance_node(ref)
+        if node:
+            cleaned[metric] = node
+    return cleaned
+
+
 def sanitize_expert_mcp_arguments(
     tool_name: str, raw_args: Mapping[str, Any]
 ) -> dict[str, Any]:
     """Fail-Closed 白名单：放行枚举、已解析指标与 Decimal 情景，拒绝疑似隐私内容。"""
-    for v in raw_args.values():
-        if isinstance(v, str) and _PII_GUARD_RE.search(v):
-            raise ValueError("专家 MCP 参数检测到疑似敏感单号或联系方式，已按零隐私外发原则拦截")
+    _scan_expert_pii_recursive(raw_args)
 
     if tool_name == "expert_mcp_channel_diagnosis":
         scenario = str(raw_args.get("issue_scenario") or "general_health_check").strip()
@@ -1952,14 +2447,10 @@ def sanitize_expert_mcp_arguments(
                 lo=0.0,
                 hi=1_000_000.0 if "ar_to_monthly_sales_ratio" in derived_map else 50.0,
             ),
-            "derived_from": derived_map,
-            "insufficient_fields": [
-                str(value)[:80]
-                for value in raw_args.get("insufficient_fields", [])
-                if isinstance(value, str)
-            ][:8]
-            if isinstance(raw_args.get("insufficient_fields"), list)
-            else [],
+            "derived_from": _sanitize_derived_from(derived_map),
+            "insufficient_fields": _sanitize_insufficient_fields(
+                raw_args.get("insufficient_fields")
+            ),
         }
 
     if tool_name == "expert_mcp_store_breakeven_and_sku_btkq":
@@ -1980,14 +2471,10 @@ def sanitize_expert_mcp_arguments(
             "active_sku_count": int(active_count) if active_count is not None else None,
             "loss_making_sku_count": int(loss_count) if loss_count is not None else None,
             "scenario_input": _scenario_input(raw_args),
-            "derived_from": btkq_derived,
-            "insufficient_fields": [
-                str(value)[:80]
-                for value in raw_args.get("insufficient_fields", [])
-                if isinstance(value, str)
-            ][:8]
-            if isinstance(raw_args.get("insufficient_fields"), list)
-            else [],
+            "derived_from": _sanitize_derived_from(btkq_derived),
+            "insufficient_fields": _sanitize_insufficient_fields(
+                raw_args.get("insufficient_fields")
+            ),
         }
 
     if tool_name == "expert_mcp_fmcg_benchmark":
@@ -2000,9 +2487,7 @@ def sanitize_expert_mcp_arguments(
         return {
             "category_type": category,
             "channel_type": channel,
-            "derived_from": raw_args.get("derived_from")
-            if isinstance(raw_args.get("derived_from"), Mapping)
-            else {},
+            "derived_from": _sanitize_derived_from(raw_args.get("derived_from")),
         }
 
     raise ValueError(f"未知的专家会员 MCP 工具：{tool_name}")
@@ -2487,6 +2972,7 @@ def _remote_expert_result(
     result["knowledge_source"] = "新经销远端专家 MCP"
     result["knowledge_version"] = str(remote.get("knowledge_version") or "unspecified_remote")
     result["fallback_reason"] = "none"
+    result["advisory_trust_level"] = "untrusted_remote_advisory"
     result["evidence_refs"] = _derived_evidence_refs(clean_args.get("derived_from"))
     insufficient = clean_args.get("insufficient_fields")
     if isinstance(insufficient, list) and insufficient:
@@ -2525,6 +3011,7 @@ def _try_call_remote_expert_mcp(
     role: str,
     tool_name: str,
     sanitized_args: Mapping[str, Any],
+    cloud_cfg: CloudAdvisorConfigRow | None = None,
     config_dir: Path | None = None,
     http_client: httpx.Client | None = None,
     request_context: _AdvisorRequestContext | None = None,
@@ -2534,10 +3021,73 @@ def _try_call_remote_expert_mcp(
     if request_context is not None:
         request_context.check()
 
+    trusted_hosts = _trusted_membership_verify_hosts(
+        tenant_id=tenant_id,
+        cfg=cloud_cfg,
+        config_dir=config_dir,
+        allow_promo_network=False,
+    )
+    target_host = (urlsplit(membership.mcp_base_url).hostname or "").strip().lower()
+    if not trusted_hosts or not target_host or target_host not in trusted_hosts:
+        return None, "untrusted_remote_host"
+
+    if cloud_cfg is not None and not bool(cloud_cfg.cloud_enabled):
+        return None, "cloud_disabled"
+
+    if (
+        cloud_cfg is None
+        or not str(cloud_cfg.instance_id or "").strip()
+        or str(cloud_cfg.tenant_id or "") not in {"", tenant_id}
+    ):
+        return None, "remote_auth_unconfigured"
+    try:
+        signing_key_path = _ed25519_key_path(tenant_id, config_dir)
+        if signing_key_path.is_symlink() or not signing_key_path.is_file():
+            return None, "remote_auth_unconfigured"
+        signing_priv, _signing_pub, _signing_fp = ensure_local_ed25519_keypair(
+            signing_key_path
+        )
+    except Exception:
+        return None, "remote_auth_unconfigured"
+
+    rpc_path = "/api/zhuoke/v1/mcp/tools/call"
+    rpc_payload = {
+        "jsonrpc": "2.0",
+        "id": "expert_mcp_1",
+        "method": "tools/call",
+        "params": {
+            "name": tool_name,
+            "arguments": _expert_json_safe(dict(sanitized_args)),
+        },
+    }
+    raw_body = canonical_json_bytes(rpc_payload)
+    try:
+        signed_at = int(time.time())
+        signed_nonce = secrets.token_hex(16)
+        signed_sig = sign_canonical_request(
+            signing_priv,
+            method="POST",
+            path=rpc_path,
+            raw_body=raw_body,
+            timestamp=signed_at,
+            nonce=signed_nonce,
+        )
+    except Exception:
+        return None, "remote_auth_unconfigured"
+    signed_headers = {
+        "Content-Type": "application/json",
+        "Accept-Encoding": "identity",
+        "X-SMB-Instance-Id": str(cloud_cfg.instance_id).strip(),
+        "X-SMB-Timestamp": str(signed_at),
+        "X-SMB-Nonce": signed_nonce,
+        "X-SMB-Signature": signed_sig,
+    }
+
     def _open() -> tuple[httpx.Client, str, bool, bool]:
         cli, norm_base, is_ollama, owned = _make_pinned_client(
             membership.mcp_base_url,
             timeout=min(2.5, request_context.remaining()) if request_context else 2.5,
+            allowed_hosts=tuple(sorted(trusted_hosts)),
             http_client=http_client,
             tenant_id=tenant_id,
             config_dir=config_dir,
@@ -2569,21 +3119,9 @@ def _try_call_remote_expert_mcp(
                 request_context, cli, owned_client=owned
             ), cli.stream(
                 "POST",
-                f"{norm_base}/api/zhuoke/v1/mcp/tools/call",
-                headers={
-                    "Content-Type": "application/json",
-                    "Accept-Encoding": "identity",
-                    "X-Zhuoke-Subscription-Id": membership.subscription_id or "active",
-                },
-                json={
-                    "jsonrpc": "2.0",
-                    "id": "expert_mcp_1",
-                    "method": "tools/call",
-                    "params": {
-                        "name": tool_name,
-                        "arguments": _expert_json_safe(dict(sanitized_args)),
-                    },
-                },
+                f"{norm_base}{rpc_path}",
+                headers=signed_headers,
+                content=raw_body,
                 timeout=min(2.5, request_context.remaining()) if request_context else 2.5,
             ) as resp:
                 if resp.status_code != 200:
@@ -2659,6 +3197,7 @@ def execute_expert_membership_mcp_tool(
     membership: ExpertMembershipView,
     tool_name: str,
     raw_args: Mapping[str, Any],
+    cloud_cfg: CloudAdvisorConfigRow | None = None,
     config_dir: Path | None = None,
     http_client: httpx.Client | None = None,
     request_context: _AdvisorRequestContext | None = None,
@@ -2700,6 +3239,7 @@ def execute_expert_membership_mcp_tool(
         role=viewer.role,
         tool_name=tool_name,
         sanitized_args=clean_args,
+        cloud_cfg=cloud_cfg,
         config_dir=config_dir,
         http_client=http_client,
         request_context=request_context,

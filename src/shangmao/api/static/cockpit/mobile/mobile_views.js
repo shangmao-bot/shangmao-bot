@@ -568,8 +568,8 @@
     if (k.ar_balance_cents !== undefined) {
       kpiItems.push({
         label: "最新应收余额",
-        value: UI().fmtYuan(k.ar_balance_cents),
-        sub: `快照日 ${k.ar_snapshot_date || "—"}`,
+        value: k.ar_balance_cents == null ? "待核" : UI().fmtYuan(k.ar_balance_cents),
+        sub: k.ar_scope_note || `快照日 ${k.ar_snapshot_date || "—"}`,
         stripe: "o",
       });
     }
@@ -1787,8 +1787,8 @@
         b.ar_ready
           ? {
               label: "最新应收余额",
-              value: UI().fmtYuan(k.ar_balance_cents),
-              sub: `快照 ${k.ar_snapshot_date || "—"}${b.payments_ready ? ` · 收款 ${UI().fmtWan(k.payment_total_cents)}` : ""}`,
+              value: k.ar_balance_cents == null ? "待核" : UI().fmtYuan(k.ar_balance_cents),
+              sub: `${k.ar_scope_note || k.ar_snapshot_date || "—"}${b.payments_ready ? ` · 收款 ${UI().fmtWan(k.payment_total_cents)}` : ""}`,
               stripe: "o",
             }
           : { label: "应收余额", value: "待开通", sub: "导入客户应收账款表后开通", stripe: "n" },

@@ -150,6 +150,9 @@ class RepAntiGamingSummary(_Serializable):
     anti_gaming_downgraded: bool = False
     manual_weight: float = 1.0
     verification_mode: str = "manual_plus_erp"
+    other_product_clue_count: int = 0
+    unknown_pack_count: int = 0
+    unscoped_stock_plenty_count: int = 0
 
 
 __all__ = [

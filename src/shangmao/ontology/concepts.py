@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 
 from shangmao.db.session import STAFF_ROLES
 from shangmao.ontology.registry import load_core_ontology
+from shangmao.reconcile.snapshots import inventory_rows_sql
 
 
 def period_label(start: str, end: str) -> str:
@@ -720,30 +721,12 @@ def stock_health_alerts(
     near_exp_days = int(params.get("near_expiry_days", 30))
     win_start = as_of - timedelta(days=avg_win - 1)
 
-    has_lots_col = bool(
-        session.scalar(
-            text(
-                "SELECT has_column_privilege("
-                "  current_user, 'std_inventory_snapshots', 'expiry_lots', 'SELECT'"
-                ")"
-            )
-        )
-    )
-    lots_expr = "s.expiry_lots" if has_lots_col else "NULL::jsonb AS expiry_lots"
+    inventory = inventory_rows_sql(session, as_of)
     snaps = (
         session.execute(
             text(
                 f"""
-                WITH latest AS (
-                    SELECT DISTINCT ON (s.warehouse_id, s.product_id)
-                           s.warehouse_id, s.product_id, s.snapshot_date,
-                           s.on_hand, s.available, s.expiry_date,
-                           {lots_expr}
-                    FROM std_inventory_snapshots s
-                    WHERE s.tenant_id = :t AND s.snapshot_date <= :d
-                    ORDER BY s.warehouse_id, s.product_id,
-                             s.snapshot_date DESC, s.snapshot_id DESC
-                )
+                WITH latest AS ({inventory})
                 SELECT w.name AS warehouse_name, p.sku, p.name AS product_name,
                        p.base_category,
                        l.snapshot_date, l.on_hand, l.available, l.expiry_date,
@@ -751,11 +734,11 @@ def stock_health_alerts(
                 FROM latest l
                 JOIN std_warehouses w ON w.warehouse_id = l.warehouse_id
                 JOIN std_products p ON p.product_id = l.product_id
-                WHERE w.is_sellable
+                WHERE w.is_sellable AND w.warehouse_type <> 'damaged'
                 ORDER BY p.sku, w.name
                 """
             ),
-            {"t": tenant_id, "d": as_of},
+            {"t": tenant_id, "as_of": as_of},
         )
         .mappings()
         .all()

@@ -15,14 +15,17 @@ from typing import Any, Literal
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from shangmao.ingest.customer_identity import (
+    CustomerDirectory,
+    _resolve_customer_for_doc,
+    has_delivery_customer,
+)
 from shangmao.ingest.source_reader import Pack
 from shangmao.ingest.tabular_importer import (
-    _customer_id,
     _insert_delivery_line,
     _insert_return_line,
     _insert_sales_order_line,
     _product_id,
-    _resolve_customer_for_doc,
     _upsert_delivery_header,
     _upsert_return_header,
     _upsert_sales_order_header,
@@ -104,7 +107,8 @@ def replay_quarantine(
     summary = ReplaySummary()
     touched_periods: set[str] = set()
     touched_batch_ids: set[int] = set()
-    cust_cache: dict[str, int] = {}
+    directory = CustomerDirectory(session, tenant_id)
+    pending_headers: set[tuple[int, str, str]] = set()
     prod_cache: dict[str, int] = {}
 
     for item in rows:
@@ -118,14 +122,13 @@ def replay_quarantine(
         bdate_str: str | None = None
 
         if table == "sales_orders":
-            cid = _resolve_customer_for_doc(session, tenant_id, src, r["customer_name"], cust_cache)
+            cid = _resolve_customer_for_doc(directory, src, r).customer_id
             if cid is not None:
                 ds_id = None
-                if r.get("delivery_store_name"):
-                    ds_id = _resolve_customer_for_doc(
-                        session, tenant_id, src, r["delivery_store_name"], cust_cache
-                    )
+                if has_delivery_customer(r):
+                    ds_id = _resolve_customer_for_doc(directory, src, r, delivery=True).customer_id
                     if ds_id is None:
+                        pending_headers.add((batch_id, table, str(r["doc_no"])))
                         summary.still_pending_count += 1
                         continue
                 _upsert_sales_order_header(session, tenant_id, src, batch_id, r, cid, ds_id)
@@ -133,7 +136,7 @@ def replay_quarantine(
                 resolved_ok = True
 
         elif table == "returns":
-            cid = _resolve_customer_for_doc(session, tenant_id, src, r["customer_name"], cust_cache)
+            cid = _resolve_customer_for_doc(directory, src, r).customer_id
             if cid is not None:
                 _upsert_return_header(session, tenant_id, src, batch_id, r, cid)
                 bdate_str = str(r["business_date"])[:10]
@@ -158,12 +161,15 @@ def replay_quarantine(
                 resolved_ok = True
 
         elif table == "sales_order_lines":
+            if (batch_id, "sales_orders", str(r["doc_no"])) in pending_headers:
+                summary.still_pending_count += 1
+                continue
             hdr = session.execute(
                 text(
                     "SELECT order_id, business_date FROM std_sales_orders"
-                    " WHERE tenant_id = :t AND doc_no = :dn"
+                    " WHERE tenant_id = :t AND doc_no = :dn AND source_system = :src"
                 ),
-                {"t": tenant_id, "dn": str(r["doc_no"])},
+                {"t": tenant_id, "dn": str(r["doc_no"]), "src": src},
             ).first()
             if hdr is not None:
                 oid, bdate_obj = int(hdr[0]), hdr[1]
@@ -191,12 +197,15 @@ def replay_quarantine(
                         resolved_ok = True
 
         elif table == "return_lines":
+            if (batch_id, "returns", str(r["doc_no"])) in pending_headers:
+                summary.still_pending_count += 1
+                continue
             hdr = session.execute(
                 text(
                     "SELECT return_id, business_date FROM std_returns"
-                    " WHERE tenant_id = :t AND doc_no = :dn"
+                    " WHERE tenant_id = :t AND doc_no = :dn AND source_system = :src"
                 ),
-                {"t": tenant_id, "dn": str(r["doc_no"])},
+                {"t": tenant_id, "dn": str(r["doc_no"]), "src": src},
             ).first()
             if hdr is not None:
                 rid, bdate_obj = int(hdr[0]), hdr[1]
@@ -277,6 +286,8 @@ def replay_quarantine(
             if bdate_str:
                 touched_periods.add(bdate_str[:7])
         else:
+            if table in ("sales_orders", "returns"):
+                pending_headers.add((batch_id, table, str(r["doc_no"])))
             summary.still_pending_count += 1
 
     # 基于数据库真实状态刷新受影响批次的对账回执
@@ -310,6 +321,8 @@ def replay_quarantine(
 
 # 保留给外部显式调用的便捷函数
 def resolve_customer_id_for_replay(
-    session: Session, tenant_id: str, source_system: str, name: str
+    session: Session, tenant_id: str, source_system: str, name: str,
+    customer_code: str | None = None,
 ) -> int | None:
-    return _customer_id(session, tenant_id, name, {}, allow_missing=True)
+    directory = CustomerDirectory(session, tenant_id)
+    return directory.resolve(source_system, name, customer_code).customer_id

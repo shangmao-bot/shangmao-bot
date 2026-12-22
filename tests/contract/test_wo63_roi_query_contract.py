@@ -21,6 +21,7 @@ from tests.contract.test_wo60_mcp_tools_rls_contract import (
     _seed_wo60,
     _toolset,
 )
+from tests.fixtures.roi_coverage import cover_roi_windows
 
 pytestmark = pytest.mark.contract
 
@@ -61,6 +62,9 @@ def _seed_roi_world(seed: Any, as_role: Any, *, with_fees: bool = True) -> dict[
                 advanced_cents=1_500,
                 confirmed_comp_cents=500,
                 campaign_id=_CAMPAIGN,
+                voucher_no="V-WO63-T6",
+                voucher_amount_cents=500,
+                evidence_status="complete",
                 unique_offset_target="platform_or_promo_expense",
             )
     return {
@@ -91,6 +95,8 @@ def test_roi_complete_evidence_matches_independent_sql_python_control(
 ) -> None:
     world = _seed_roi_world(seed, as_role)
     tenant_id = world["tenant_id"]
+    with seed.session() as session, session.begin():
+        cover_roi_windows(session, tenant_id, world["batch_id"])
     result = _toolset(tenant_id, "boss", tmp_path).get_roi_analysis(**_roi_args(world))
     data = result["data"]
 

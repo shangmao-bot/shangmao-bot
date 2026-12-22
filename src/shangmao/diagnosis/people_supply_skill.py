@@ -46,6 +46,7 @@ from shangmao.diagnosis.skill_spec import (
     DEFAULT_DIAGNOSIS_SKILLS_DIR,
     load_skill_spec,
 )
+from shangmao.reconcile.snapshots import customer_ar
 
 _SPEC_PATH = DEFAULT_DIAGNOSIS_SKILLS_DIR / "sales_org_incentive_supply_diag_v1.yaml"
 
@@ -1037,16 +1038,7 @@ def diagnose_people_supply_from_db(
             {"t": tenant_id, "cids": cids},
         ).all()
     ]
-    ar_on_hq = bool(
-        hq_ids
-        and session.execute(
-            text(
-                "SELECT EXISTS(SELECT 1 FROM std_ar_snapshots"
-                " WHERE tenant_id = :t AND customer_id = ANY(:hqs) AND snapshot_date <= :aod)"
-            ),
-            {"t": tenant_id, "hqs": hq_ids, "aod": as_of_date},
-        ).scalar()
-    )
+    ar_on_hq = customer_ar(session, tenant_id, hq_ids, as_of_date) is not None
     if ar_on_hq:
         group_ids = [
             int(x)
@@ -1099,24 +1091,7 @@ def diagnose_people_supply_from_db(
         )
     else:
         ar_scope_ids = list(cids)
-    ar_row = (
-        session.execute(
-            text(
-                """
-                SELECT snapshot_date, SUM(balance_cents) AS bal
-                FROM std_ar_snapshots
-                WHERE tenant_id = :t
-                  AND customer_id = ANY(:acids)
-                  AND snapshot_date <= :aod
-                GROUP BY snapshot_date
-                ORDER BY snapshot_date DESC LIMIT 1
-                """
-            ),
-            {"t": tenant_id, "acids": ar_scope_ids, "aod": as_of_date},
-        )
-        .mappings()
-        .first()
-    )
+    ar_row = customer_ar(session, tenant_id, ar_scope_ids, as_of_date)
     ar_bal: int | None = int(ar_row["bal"]) if ar_row is not None else None
     if ar_row is not None:
         ar_hint = "（按结算总部合并口径，月均销售已同步按同结算组核算）" if ar_on_hq else ""

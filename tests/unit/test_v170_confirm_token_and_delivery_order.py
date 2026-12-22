@@ -192,6 +192,8 @@ def test_v170_aad_v2_strict_4_step_delivery_restart_recovery_and_25h_sweep(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """验证 AAD v2 防篡改、严格 4 步顺序（①解密→②落库→③ACK→④擦私钥）、重启恢复与 25h 孤儿清扫。"""
+    # 本用例使用 httpx.MockTransport 校验交付顺序，不受外层沙箱 SMB_ZERO_EGRESS 干扰
+    monkeypatch.delenv("SMB_ZERO_EGRESS", raising=False)
     viewer = _boss_viewer()
     draft = _draft()
     cfg = cloud_advisor.CloudAdvisorConfigRow(
@@ -461,6 +463,8 @@ def test_v170_route_guard_missing_confirm_token_tariff_409_team_busy_and_cap_dow
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """路由层契约：缺凭证 0 云调用、409 改价弹新确认条、429 同事占专家给两选一、封顶转确认条。"""
+    # 本用例使用内存 TestClient 与 monkeypatch 校验确认条路由守卫，不受外层沙箱 SMB_ZERO_EGRESS 干扰
+    monkeypatch.delenv("SMB_ZERO_EGRESS", raising=False)
     app = create_app()
     client = TestClient(app)
     viewer = _boss_viewer()

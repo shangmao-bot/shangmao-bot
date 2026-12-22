@@ -405,6 +405,15 @@
     return `<div class="kpi ${esc(tone)}${extraCls}"${clickAttrs}><div class="kpi-top"><div class="lbl"><span class="kpi-dot"></span>${esc(label)}</div>${badgeHtml}</div><div class="val ${esc(valCls || "")}"${titleAttr}>${valInner}</div>${sub ? `<div class="sub" title="${esc(sub)}">${esc(sub)}</div>` : ""}</div>`;
   }
 
+  function arKpiBox(k, paymentHint = "") {
+    const sub = (k.ar_scope_note || `快照日 ${k.ar_snapshot_date || "—"}`) + paymentHint;
+    const options = { badgeText: k.ar_balance_cents == null ? "待核" : "应收敞口", badgeCls: "p-o" };
+    if (k.ar_balance_cents == null) {
+      return kpiBox("最新应收余额", "待核", sub, "", "o", options);
+    }
+    return moneyKpiBox("最新应收余额", k.ar_balance_cents, sub, "", "o", options);
+  }
+
   function moneyKpiBox(label, cents, sub, valCls, stripeCls, opt) {
     const cm = compactMoneyParts(cents);
     const rawValHtml = cm.unit
@@ -1440,6 +1449,7 @@
       const hasFeeRate = Boolean(feeS && feeS.fee_rate_pct != null);
       const feeRate = hasFeeRate ? Number(feeS.fee_rate_pct) : null;
       const hasAr = k.ar_balance_cents != null;
+      const arPending = !hasAr && k.ar_latest_date && k.ar_scope_note;
       const feeTone = feeRate == null ? "#94a3b8" : feeRate <= 10 ? "#1f9d55" : feeRate <= 15 ? "#2f6fde" : "#e8780c";
       cards.push({
         tab: hasFeeRate ? "expenses-roi" : "finance",
@@ -1448,15 +1458,15 @@
           ? { text: feeRate <= 10 ? "费率健康" : feeRate <= 15 ? "费率受控" : "费率偏高", cls: feeRate <= 10 ? "p-g" : feeRate <= 15 ? "p-b" : "p-o" }
           : hasAr
             ? { text: "应收已接", cls: "p-b" }
-            : { text: "待接入", cls: "p-n" },
-        valueText: hasFeeRate ? `${feeRate.toFixed(1)}%` : hasAr ? C.fmtWan(k.ar_balance_cents) : "待接入",
+            : { text: arPending ? "待核" : "待接入", cls: "p-n" },
+        valueText: hasFeeRate ? `${feeRate.toFixed(1)}%` : hasAr ? C.fmtWan(k.ar_balance_cents) : arPending ? "待核" : "待接入",
         pct: hasFeeRate ? Math.max(8, Math.min(100, 100 - feeRate * 3.5)) : hasAr ? 68 : 0,
         color: hasFeeRate ? feeTone : hasAr ? "#2f6fde" : "#94a3b8",
         rule: hasFeeRate
-          ? `期间费用 ${C.fmtWan(feeS.total_fee_cents)}` + (hasAr ? ` · 应收 ${C.fmtWan(k.ar_balance_cents)}` : "")
+          ? `期间费用 ${C.fmtWan(feeS.total_fee_cents)}` + (hasAr ? ` · 应收 ${C.fmtWan(k.ar_balance_cents)}` : arPending ? ` · ${arPending}` : "")
           : hasAr
             ? `最新应收余额 ${C.fmtYuan(k.ar_balance_cents)}`
-            : "导入费用单与应收表后解锁",
+            : arPending || "导入费用单与应收表后解锁",
       });
     }
 
@@ -1693,10 +1703,7 @@
       }));
     }
     if (showDemoFin && k.ar_balance_cents !== undefined) {
-      kpiCards.push(moneyKpiBox("最新应收余额", k.ar_balance_cents, `快照日 ${k.ar_snapshot_date || "—"}`, "", "o", {
-        badgeText: "应收敞口",
-        badgeCls: "p-o",
-      }));
+      kpiCards.push(arKpiBox(k));
     }
 
     const topList = d.route_distribution || [];
@@ -2320,6 +2327,7 @@
         ? `<button type="button" class="ar-btn primary" data-ar-ask="${esc(`请对门店「${a.entity_name}」做四层增长排查，判断是假流失、压货消化还是业务员高应收主动控供？`)}">参谋深度排查</button>`
         : "";
     const gd = a.growth_diagnosis && typeof a.growth_diagnosis === "object" ? a.growth_diagnosis : null;
+    const v31 = gd && gd.local_model_v3_1 && typeof gd.local_model_v3_1 === "object" ? gd.local_model_v3_1 : null;
     const diagHtml = gd
       ? `
         <div class="ar-diag">
@@ -2327,9 +2335,11 @@
             <span class="ar-diag-tag">${esc(gd.problem_label || "四层排噪与机制初判")}</span>
             <span class="pill ${gd.noise_detected ? "p-o" : "p-g"}">${gd.noise_detected ? "检出大盘/噪声需复核" : "基线平稳"}</span>
             ${gd.policy_version ? `<span class="ar-diag-ver">规则 v${esc(gd.policy_version)}</span>` : ""}
+            ${v31 && v31.source === "local_model" ? `<span class="pill p-b">本地模型 V3.1 · ${esc(v31.verdict_label_zh || v31.label || "")}</span>` : ""}
           </div>
           <div class="ar-diag-main"><b>初判结论：</b>${esc(gd.primary_conclusion || "待核")}</div>
           <div class="ar-diag-row"><span><b>竞争解释：</b>${esc(gd.strongest_alternative || "—")}</span><span><b>优先验证：</b>${esc(gd.priority_action || "—")}</span></div>
+          ${v31 && v31.source === "local_model" && v31.diagnosis_reason ? `<div class="ar-diag-blind"><b>本地 V3.1 分诊依据：</b>${esc(v31.diagnosis_reason)}</div>` : ""}
           ${gd.dual_path_summary ? `<div class="ar-diag-dual"><div><b>保现金防守：</b>${esc(gd.dual_path_summary.defense || "")}</div><div><b>抢增长进攻：</b>${esc(gd.dual_path_summary.offense || "")}</div></div>` : ""}
           ${gd.blindspot_hint ? `<div class="ar-diag-blind"><b>缺失盲区：</b>${esc(gd.blindspot_hint)}</div>` : ""}
         </div>
@@ -4185,7 +4195,7 @@
         ${moneyKpiBox("净销售额", k.net_sales_cents, `退前 ${fmtMoneyText(k.gross_sales_cents)} · 退货 ${fmtMoneyText(k.returns_cents)}`, "", "b", { badgeText: "净销口径", badgeCls: "p-b" })}
         ${gp1Card}
         ${gp2Card}
-        ${b.ar_ready ? moneyKpiBox("最新应收余额", k.ar_balance_cents, `快照 ${k.ar_snapshot_date || "—"}` + (b.payments_ready ? ` · 收款 ${fmtMoneyText(k.payment_total_cents)}` : ""), "", "o", { badgeText: "应收敞口", badgeCls: "p-o" }) : kpiBox("应收余额", "未接入", "待补客户应收表", "", "n", { badgeText: "未接入", badgeCls: "p-n" })}
+        ${b.ar_ready ? arKpiBox(k, b.payments_ready ? ` · 收款 ${fmtMoneyText(k.payment_total_cents)}` : "") : kpiBox("应收余额", "未接入", "待补客户应收表", "", "n", { badgeText: "未接入", badgeCls: "p-n" })}
         ${wcCard}
       </div>
       ${sec("02", "应收账龄分档、应付到期节奏与经营资金占用", "只做真实归属 · 四分量守恒对齐")}

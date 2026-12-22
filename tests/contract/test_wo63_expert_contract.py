@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -9,8 +11,10 @@ from typing import Any
 
 import httpx
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from shangmao.api import advisor_harness as H
+from shangmao.api import cloud_advisor as CA
 from shangmao.api import expert_membership_mcp as M
 from shangmao.auth.viewer import contains_sensitive_keys
 from tests.unit.test_wo60_advisor_harness_unit import (
@@ -316,6 +320,35 @@ def _rpc(content: dict[str, Any] | None = None) -> dict[str, Any]:
     }
 
 
+def _remote_cloud_cfg(tmp_path: Path, tenant_id: str) -> tuple[CA.CloudAdvisorConfigRow, str]:
+    _priv, pub_b64, _fp = CA.ensure_local_ed25519_keypair(
+        CA._ed25519_key_path(tenant_id, tmp_path)
+    )
+    cfg = CA.CloudAdvisorConfigRow(
+        tenant_id=tenant_id,
+        cloud_enabled=True,
+        cloud_base_url="https://expert-mcp.example.com",
+        instance_id="inst_wo63_contract",
+    )
+    return cfg, pub_b64
+
+
+def _assert_signed_remote_request(request: httpx.Request, pub_b64: str) -> None:
+    instance_id = request.headers.get("X-SMB-Instance-Id")
+    timestamp = request.headers.get("X-SMB-Timestamp")
+    nonce = request.headers.get("X-SMB-Nonce")
+    signature = request.headers.get("X-SMB-Signature")
+    assert instance_id == "inst_wo63_contract"
+    assert timestamp and nonce and signature
+    assert "X-Zhuoke-Subscription-Id" not in request.headers
+    assert request.headers.get("X-Zhuoke-Subscription-Id") is None
+    body_sha = hashlib.sha256(request.content).hexdigest()
+    message = f"{timestamp}\nPOST\n/api/zhuoke/v1/mcp/tools/call\n{body_sha}\n{nonce}".encode()
+    Ed25519PublicKey.from_public_bytes(base64.b64decode(pub_b64)).verify(
+        base64.b64decode(signature), message
+    )
+
+
 def _execute_remote(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -325,25 +358,29 @@ def _execute_remote(
     raw_args: dict[str, Any] | None = None,
     tool_name: str = "expert_mcp_channel_diagnosis",
 ) -> dict[str, Any]:
-    def _handler(_request: httpx.Request) -> httpx.Response:
+    viewer = _viewer(role)
+    cloud_cfg, pub_b64 = _remote_cloud_cfg(tmp_path, viewer.tenant_id)
+    seen_requests: list[httpx.Request] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        _assert_signed_remote_request(request, pub_b64)
+        seen_requests.append(request)
         return response
 
     client = httpx.Client(transport=httpx.MockTransport(_handler))
-    monkeypatch.setattr(
-        M,
-        "_make_pinned_client",
-        lambda base, **_kwargs: (client, base.rstrip("/"), False, False),
-    )
-    return M.execute_expert_membership_mcp_tool(
-        viewer=_viewer(role),
+    result = M.execute_expert_membership_mcp_tool(
+        viewer=viewer,
         membership=replace(
             _membership(), mcp_base_url="https://expert-mcp.example.com"
         ),
         tool_name=tool_name,
         raw_args=_REMOTE_ARGS if raw_args is None else raw_args,
+        cloud_cfg=cloud_cfg,
         config_dir=tmp_path,
         http_client=client,
     )
+    assert len(seen_requests) == 1
+    return result
 
 
 def test_remote_structured_content_and_json_text_have_auditable_source(
@@ -463,27 +500,30 @@ def test_invalid_remote_payload_falls_back_without_entering_model_or_evidence(
 def test_remote_network_failure_has_distinct_fallback_reason(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    viewer = _viewer()
+    cloud_cfg, pub_b64 = _remote_cloud_cfg(tmp_path, viewer.tenant_id)
+    seen_requests: list[httpx.Request] = []
+
     def _handler(request: httpx.Request) -> httpx.Response:
+        _assert_signed_remote_request(request, pub_b64)
+        seen_requests.append(request)
         raise httpx.ConnectError("synthetic offline", request=request)
 
     client = httpx.Client(transport=httpx.MockTransport(_handler))
-    monkeypatch.setattr(
-        M,
-        "_make_pinned_client",
-        lambda base, **_kwargs: (client, base.rstrip("/"), False, False),
-    )
     result = M.execute_expert_membership_mcp_tool(
-        viewer=_viewer(),
+        viewer=viewer,
         membership=replace(
             _membership(), mcp_base_url="https://expert-mcp.example.com"
         ),
         tool_name="expert_mcp_channel_diagnosis",
         raw_args=_REMOTE_ARGS,
+        cloud_cfg=cloud_cfg,
         config_dir=tmp_path,
         http_client=client,
     )
     assert result["source"] == "local_expert_operator"
     assert result["fallback_reason"] == "remote_unavailable"
+    assert len(seen_requests) == 1
 
 
 @pytest.mark.parametrize("role", ["ops", "scm"])

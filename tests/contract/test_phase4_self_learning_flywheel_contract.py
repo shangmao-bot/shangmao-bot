@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import sys
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -181,6 +181,16 @@ def _seed_phase4_tenant(seed: Any) -> str:
                     "sales_orders": orders,
                     "sales_order_lines": [_line(o["doc_no"]) for o in orders],
                 },
+                coverage=[
+                    {
+                        "domain": domain,
+                        "business_date": (date(2026, 5, 20) + timedelta(days=offset)).isoformat(),
+                        "status": "complete",
+                        "reason": "phase4 full learning window coverage",
+                    }
+                    for domain in ("sales_lines", "returns")
+                    for offset in range((date(2026, 11, 30) - date(2026, 5, 20)).days + 1)
+                ],
             ),
         )
         create_user_account(

@@ -1,7 +1,7 @@
 <!-- ZHUOKE_AI_PUBLIC_CLAUDE_ENTRYPOINT -->
 # 啄客AI · Claude Code / WorkBuddy / AI 助手快速入口（CLAUDE.md）
 
-本仓库为「啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.7.14）」，已内置 **11 套 ERP 只读抓取器**（`fetchers/` + `smb fetch`，含 6 家一键就绪、3 家首次抓会话、2 家实验性）。
+本仓库为「啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.7.15）」，已内置 **11 套 ERP 只读抓取器**（`fetchers/` + `smb fetch`，含 6 家一键就绪、3 家首次抓会话、2 家实验性）。
 
 ## 能力边界与防卡死熔断铁律（必先遵守）
 
@@ -19,7 +19,7 @@
 2. **询问 ERP 并按分级熔断自动拉数入库**：
    - 运行 `uv run smb fetch list` 确认 11 套内置抓取器成熟度分级（遇到未知 ERP 或需扩展板块先查 [docs/erp-fetch-playbook.md](docs/erp-fetch-playbook.md) 与 [fetchers/zhoupu/API_SPEC.md](fetchers/zhoupu/API_SPEC.md)，严格引入 `fetchers/_shared/readonly_guard.py` 并先跑 `--dry-run`）；
    - **带滑块系统（如舟谱）**：① 首选零 F12 运行 `uv run smb fetch run zhoupu --tenant default --days 30 --manual`（`v1.6.4` 默认拉起独立非无痕 Edge/Chrome 窗口 + CDP 自动取 14 天牌拉数，无需按 F12）；② 一旦遇阻，**立即单次熔断切电脑原生正常浏览器**请老板亲登并复制 `Copy as cURL` / `copy(document.cookie)` / `authorization` 经 `--token-stdin` 导入；③ 不想碰 F12 则直接走 `smb connectors` 导表入库；
-   - **无滑块直连系统（拉卡拉/中科/助航/好帮你）**：请老板在本地终端交互无回显输入（`uv run smb fetch run <系统> --tenant default --days 30`）；点亮看板后再按需 `--days 90` 补历史，并直接运行 `uv run smb open-cockpit --port 8000` 免填 `/setup` 在系统原生浏览器直达 `/cockpit`。
+   - **无滑块直连系统（拉卡拉/中科/助航/好帮你）**：请老板在本地终端交互无回显输入（`uv run smb fetch run <系统> --tenant default --days 30`）；点亮看板后再按需 `--days 90` 补历史，并直接运行 `uv run smb open-cockpit --port 8000` 免填 `/setup` 在系统原生浏览器直达 `/cockpit`，同时自动在桌面生成带啄客 Logo 的本地看板网页快捷方式（如需单独重建或改端口可运行 `uv run smb create-shortcut --port <端口>`，不自动生成可加 `--no-shortcut`）。
 3. **守住底线**：内置只读守卫绝不碰生产 ERP 写库；不在仓库写 `.env`、不把明文密码写进聊天/命令行/shell 历史/日志；严禁大模型自行算账（缺证标「待核」`NULL ≠ 0`）；故障反馈前必跑 `scripts/check_public_surface.py`。
 
 ## 四层增长思考范式与双层自优化飞轮（数据入库后的经营洞察规范）

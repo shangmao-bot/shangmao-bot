@@ -119,8 +119,7 @@ def _run_v2_cmd(args: argparse.Namespace, folder: Path, parser: argparse.Argumen
             if prev_tenant != args.tenant:
                 parser.exit(
                     2,
-                    f"既有锁文件租户 {prev_tenant!r} 与目标租户 {args.tenant!r} 不匹配，"
-                    "拒绝覆盖\n",
+                    f"既有锁文件租户 {prev_tenant!r} 与目标租户 {args.tenant!r} 不匹配，拒绝覆盖\n",
                 )
             discovered_prev_locks.append(loaded_prev)
             seen_lock_dirs.add(out_dir.resolve())
@@ -537,6 +536,7 @@ def _run_v2_cmd(args: argparse.Namespace, folder: Path, parser: argparse.Argumen
                 ),
             )
         if args.json:
+
             def _enc(obj: Any) -> Any:
                 if isinstance(obj, (_Dec, date)):
                     return str(obj)
@@ -592,6 +592,7 @@ def _run_v2_cmd(args: argparse.Namespace, folder: Path, parser: argparse.Argumen
                 ),
             )
         if args.json:
+
             def _enc2(obj: Any) -> Any:
                 if isinstance(obj, (_Dec, date)):
                     return str(obj)
@@ -611,9 +612,7 @@ def _run_v2_cmd(args: argparse.Namespace, folder: Path, parser: argparse.Argumen
         from shangmao.eval_v2.blind_ab_and_shadow import evaluate_shadow_run_acceptance_db
 
         with rls_session(args.tenant, args.user, args.role, engine=app_engine()) as session:
-            s_rep = evaluate_shadow_run_acceptance_db(
-                session, args.tenant, period=args.period
-            )
+            s_rep = evaluate_shadow_run_acceptance_db(session, args.tenant, period=args.period)
         if args.json:
             print(json.dumps(asdict(s_rep), ensure_ascii=False, indent=2))
         else:
@@ -647,12 +646,10 @@ def _run_v2_cmd(args: argparse.Namespace, folder: Path, parser: argparse.Argumen
             )
             for p in pairs_raw
         ]
-        created_dt = _parse_cli_date(args.created_date) or datetime.now(
-            ZoneInfo("Asia/Shanghai")
-        ).date()
-        pack = build_blind_ab_pack(
-            args.pack_id, src_pairs, seed=args.seed, created_date=created_dt
+        created_dt = (
+            _parse_cli_date(args.created_date) or datetime.now(ZoneInfo("Asia/Shanghai")).date()
         )
+        pack = build_blind_ab_pack(args.pack_id, src_pairs, seed=args.seed, created_date=created_dt)
         if not args.ratings_file:
             out_obj = {
                 "pack_id": pack.pack_id,
@@ -687,6 +684,7 @@ def _run_v2_cmd(args: argparse.Namespace, folder: Path, parser: argparse.Argumen
         ]
         ab_rep = evaluate_blind_ab(pack, ratings)
         if args.json:
+
             def _enc3(obj: Any) -> Any:
                 if isinstance(obj, (_Dec, date)):
                     return str(obj)
@@ -818,11 +816,7 @@ def _run_v2_cmd(args: argparse.Namespace, folder: Path, parser: argparse.Argumen
         else:
             print(f"已注册 {len(specs)} 个可复用增长机制诊断技能（全只读、零自动写回）：")
             for s in specs:
-                erp_tag = (
-                    "ERP现成可用"
-                    if "erp_ready" in s.status
-                    else "需补终端POS/菜单快照"
-                )
+                erp_tag = "ERP现成可用" if "erp_ready" in s.status else "需补终端POS/菜单快照"
                 chain_str = " → ".join(st.label for st in s.shortest_business_chain)
                 print(f"  - {s.skill_id} (v{s.version}) [{erp_tag}]  {s.title}")
                 print(f"      目标决策：{s.target_decision}")
@@ -883,6 +877,7 @@ def _run_v2_cmd(args: argparse.Namespace, folder: Path, parser: argparse.Argumen
                 elif skill_alias == "apparent_churn_hidden_blocker":
                     aod = _parse_cli_date(args.as_of) if args.as_of else date.today()
                     assert aod is not None
+                    raw_cli_cfg = getattr(args, "config_dir", None)
                     rep = diagnose_hidden_churn_from_db(
                         session,
                         args.tenant,
@@ -893,6 +888,7 @@ def _run_v2_cmd(args: argparse.Namespace, folder: Path, parser: argparse.Argumen
                         lookback_days=int(args.lookback_days),
                         credit_limit_cents=args.credit_limit_cents,
                         business_posture=args.posture,
+                        config_dir=Path(raw_cli_cfg) if raw_cli_cfg is not None else None,
                     )
                 elif skill_alias == "sales_org_incentive_supply_diag":
                     aod = _parse_cli_date(args.as_of) if args.as_of else date.today()
@@ -908,12 +904,7 @@ def _run_v2_cmd(args: argparse.Namespace, folder: Path, parser: argparse.Argumen
                         business_posture=args.posture,
                     )
                 else:
-                    if not (
-                        args.baseline_start
-                        and args.baseline_end
-                        and args.start
-                        and args.end
-                    ):
+                    if not (args.baseline_start and args.baseline_end and args.start and args.end):
                         parser.exit(
                             2,
                             "credit-stuffing 技能必填 --baseline-start/--baseline-end/"
@@ -1022,7 +1013,7 @@ def _run_v2_cmd(args: argparse.Namespace, folder: Path, parser: argparse.Argumen
                 f"候选命中率={bt['candidate_metrics']['fault_precision']}）"
             )
             print(
-                f"  四道门禁结果：{gt['promotion_status']}（当前生效版本={gt['active_version']}，"
+                f"  提案预检结果：{gt['promotion_status']}（当前生效版本={gt['active_version']}，"
                 f"回滚锚点={gt['rollback_to_version']}）"
             )
             for reason in gt["reasons"]:
@@ -1064,7 +1055,11 @@ def _run_v2_cmd(args: argparse.Namespace, folder: Path, parser: argparse.Argumen
             )
             print(
                 f"  回测赛马：{out['backtest_runs_count']} 场 | "
-                f"新生成待老板签认提案：{out['new_proposals_count']} 项"
+                f"新增提案 {out['new_proposals_count']} 项，"
+                f"其中待签认 {out['new_pending_count']} 项"
+            )
+            print(
+                "未运行自动化回归套件。预测回测不能证明经营改善。"
             )
         return 0
 
@@ -1084,6 +1079,9 @@ def _run_v2_cmd(args: argparse.Namespace, folder: Path, parser: argparse.Argumen
             print(json.dumps(card, ensure_ascii=False, indent=2))
         else:
             print(card["headline"])
+            print(card["regression_disclosure"])
+            for p in card["blocked_proposals"]:
+                print(f"  - [{p['proposal_id']}] 暂停签认，{p['approval_issue']}")
             for p in card["pending_proposals"]:
                 print(f"  - [{p['proposal_id']}] ({p['status']}) {p['title']}")
                 print(f"    {p['plain_summary']}")
@@ -1108,6 +1106,8 @@ def _run_v2_cmd(args: argparse.Namespace, folder: Path, parser: argparse.Argumen
             parser.exit(2, f"签认提案失败：{exc}\n")
         if args.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif res["proposal_kind"] == "new_tool_incubation":
+            print(f"已确认孵化材料 {res['proposal_id']}，尚未启用新工具或策略。")
         else:
             print(
                 f"已签认晋级：{res['proposal_id']} -> 生效版本 {res['active_version']}"
@@ -1178,9 +1178,7 @@ def _run_v2_cmd(args: argparse.Namespace, folder: Path, parser: argparse.Argumen
             if args.export:
                 if not args.preview_sha256:
                     parser.exit(2, "正式导出必须传入 --preview-sha256 预览哈希确认\n")
-                with rls_session(
-                    args.tenant, args.user, args.role, engine=app_engine()
-                ) as session:
+                with rls_session(args.tenant, args.user, args.role, engine=app_engine()) as session:
                     out = export_v3_feedback_pack_db(
                         session,
                         args.tenant,
@@ -1235,9 +1233,7 @@ def _run_v2_cmd(args: argparse.Namespace, folder: Path, parser: argparse.Argumen
                     f"候选={prop_item.proposed_default} / "
                     f"灰度={prop_item.shadow_toggle})"
                 )
-            print(
-                f"  已淘汰/暂缓防呆项：{len(prop_reg.rejected_or_deferred_guardrails)} 条"
-            )
+            print(f"  已淘汰/暂缓防呆项：{len(prop_reg.rejected_or_deferred_guardrails)} 条")
         return 0
 
     if cmd == "rolling-backtest":
@@ -1288,7 +1284,7 @@ def _run_v2_cmd(args: argparse.Namespace, folder: Path, parser: argparse.Argumen
             min_samples=args.min_samples,
         )
         gate_preview = evaluate_promotion_gate(
-            rb_pack, backtest_report=bt_bridge, regression_passed=True
+            rb_pack, backtest_report=bt_bridge
         )
         rb_out = rb_report.to_dict()
         rb_out["flywheel_backtest_bridge"] = bt_bridge.to_dict()
@@ -1304,7 +1300,10 @@ def _run_v2_cmd(args: argparse.Namespace, folder: Path, parser: argparse.Argumen
                     f"跨店胜出={strat.store_win_ratio} | "
                     f"估算毛利(分)={strat.estimated_gross_profit_cents}"
                 )
-            print(f"  四门禁预检：{gate_preview.promotion_status}")
+            print(
+                f"  提案预检：{gate_preview.promotion_status}，"
+                "未运行自动化回归套件，经营改善未验证"
+            )
         return 0
 
     parser.exit(2, f"未知 v2 子命令: {cmd}\n")

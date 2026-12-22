@@ -30,6 +30,7 @@ from shangmao.api.cockpit_schemas import (
 )
 from shangmao.auth.viewer import ViewerContext
 from shangmao.security.egress import EgressLockStatus
+from shangmao.updater import trust as updater_trust
 
 pytestmark = pytest.mark.unit
 
@@ -114,9 +115,17 @@ def test_ed25519_membership_activation_expiry_toggle_and_private_perms(
     pub_b64 = base64.b64encode(
         priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
     ).decode("ascii")
-    monkeypatch.setenv("SMB_EXTRA_TRUSTED_PUBKEY", f"wo61-sub-key:{pub_b64}")
+    monkeypatch.setitem(
+        updater_trust.OFFICIAL_TRUSTED_PUBKEYS,
+        updater_trust.OFFICIAL_MEMBERSHIP_KEY_ID,
+        pub_b64,
+    )
 
-    ticket = _make_signed_ticket(priv, "wo61-sub-key", expires_at="2028-12-31T23:59:59+08:00")
+    ticket = _make_signed_ticket(
+        priv,
+        updater_trust.OFFICIAL_MEMBERSHIP_KEY_ID,
+        expires_at="2028-12-31T23:59:59+08:00",
+    )
 
     # 1) 未勾选脱敏知情同意必须拦截
     with pytest.raises(CloudAdvisorError) as exc_consent:

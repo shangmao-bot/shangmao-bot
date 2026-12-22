@@ -13,6 +13,7 @@ import httpx
 import pytest
 
 from shangmao.api import advisor_harness as H
+from shangmao.api import cloud_advisor as CA
 from shangmao.api import cockpit_routes
 from shangmao.api import expert_membership_mcp as expert_mcp
 from tests.unit.test_wo60_advisor_harness_unit import (
@@ -381,8 +382,17 @@ def test_corrective_rewrite_uses_original_deadline() -> None:
 
 
 def test_remote_expert_http_honors_context_and_is_interrupted(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    viewer = make_viewer()
+    CA.ensure_local_ed25519_keypair(CA._ed25519_key_path(viewer.tenant_id, tmp_path))
+    cloud_cfg = CA.CloudAdvisorConfigRow(
+        tenant_id=viewer.tenant_id,
+        cloud_enabled=True,
+        cloud_base_url="https://expert.invalid",
+        instance_id="inst_wo63_cancel",
+    )
     transport = _BlockingTransport()
     client = httpx.Client(transport=transport)
     monkeypatch.setattr(
@@ -394,10 +404,12 @@ def test_remote_expert_http_honors_context_and_is_interrupted(
     try:
         with pytest.raises(H._HarnessDeadline):
             expert_mcp.execute_expert_membership_mcp_tool(
-                viewer=make_viewer(),
+                viewer=viewer,
                 membership=_active_membership(),
                 tool_name="expert_mcp_channel_diagnosis",
                 raw_args={"issue_scenario": "general_health_check"},
+                cloud_cfg=cloud_cfg,
+                config_dir=tmp_path,
                 request_context=_context(0.15),
             )
         assert transport.entered.is_set()

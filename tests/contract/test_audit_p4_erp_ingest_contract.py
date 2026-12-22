@@ -118,11 +118,13 @@ def test_ing01_reimport_pending_upgrade_line_update_append_and_freeze(
         },
         coverage=[
             {
-                "domain": "returns",
-                "business_date": "2026-01-05",
+                "domain": domain,
+                "business_date": f"2026-01-{day:02d}",
                 "status": "complete",
                 "reason": "verified",
             }
+            for domain in ("sales_lines", "returns")
+            for day in range(1, 32)
         ],
     )
     with seed.session() as s, s.begin():
@@ -163,7 +165,7 @@ def test_ing01_reimport_pending_upgrade_line_update_append_and_freeze(
             "net_sales",
             "2026-01",
             "2026-01-01",
-            "2026-01-31",
+            "2026-02-01",
             "2026-01-31T23:59:59+08:00",
         )
     pkg3 = _make_pkg(

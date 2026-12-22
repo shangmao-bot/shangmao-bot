@@ -19,9 +19,10 @@ import calendar
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -31,6 +32,7 @@ from shangmao.reconcile.cost_evidence import (
     COSTED_SALES_LINES_SQL,
     over_returned_source_lines_sql,
 )
+from shangmao.reconcile.metrics import return_coverage_for_period
 
 _EVIDENCE_STATUSES: tuple[str, ...] = ("pending", "complete", "expired")
 _LIFECYCLE_STATES: tuple[str, ...] = ("declared", "accrued", "reconciled", "settled")
@@ -128,6 +130,9 @@ def _resolve_period_window(spec: str | tuple[str, str]) -> tuple[date, date]:
             raise ValueError(f"期间起止倒置: {spec}")
         return start, end
     clean = _require_text(spec, "period")
+    if ".." in clean:
+        left, right = clean.split("..", 1)
+        return _resolve_period_window((left, right))
     if _MONTH_RE.fullmatch(clean):
         year, month = int(clean[:4]), int(clean[5:7])
         return date(year, month, 1), date(year, month, calendar.monthrange(year, month)[1])
@@ -1122,6 +1127,54 @@ class WindowStats:
     daily_avg_gross_profit_cents: Decimal
 
 
+_ROI_MISSING_EVIDENCE: dict[str, tuple[str, str]] = {
+    "not_computable_incomplete_coverage": (
+        "insufficient_benefit_evidence",
+        "销售或售后逐日覆盖未完整核实，增量收益待核。",
+    ),
+    "not_computable_review_not_due": (
+        "insufficient_benefit_evidence",
+        "复盘截止日未到，增量收益待核。",
+    ),
+    "not_computable_missing_baseline": (
+        "insufficient_benefit_evidence",
+        "基期无有效订单明细，活动增量收益待核。",
+    ),
+    "not_computable_empty_window": (
+        "insufficient_benefit_evidence",
+        "活动期、基期或 T+N 复盘期无有效订单明细，活动增量收益待核。",
+    ),
+    "not_computable_missing_cost": (
+        "insufficient_benefit_evidence",
+        "缺有效成本或存在 0 成本占位，活动增量收益待核，绝不按 0 补齐。",
+    ),
+    "not_computable_post_review_reversal": (
+        "insufficient_benefit_evidence",
+        "发现跨期或跨窗口红冲，活动增量收益待核。",
+    ),
+    "not_computable_missing_campaign_fees": (
+        "insufficient_cost_evidence",
+        "缺少活动 ID 绑定的自担费用，自费净投入待核。",
+    ),
+    "not_computable_nonpositive_net_investment": (
+        "insufficient_cost_evidence",
+        "自费净投入不大于 0，活动投入与确认补偿待核。",
+    ),
+    "not_computable_unverified_fees": (
+        "insufficient_cost_evidence",
+        "费用凭证缺失、未核、过期、失衡或补偿冲突，自费净投入待核。",
+    ),
+    "not_computable_missing_scope": (
+        "scope_mismatch",
+        "活动商品与客户范围均缺失，不能用全公司同期变化评价活动投产。",
+    ),
+    "not_computable_overlapping_baseline": (
+        "scope_mismatch",
+        "活动期或复盘期与基期时间重叠，前后范围不一致。",
+    ),
+}
+
+
 @dataclass(frozen=True)
 class CampaignROIReport:
     """自费活动 ROI 报告：严禁季节系数，共同 KA 全口径隔离，缺成本/0 成本/空基期/跨期红冲必锁定。"""
@@ -1153,6 +1206,55 @@ class CampaignROIReport:
     roi_health_line: Decimal | None
     health_status: str
     disclosures: tuple[str, ...]
+    coverage_gaps: tuple[str, ...] = ()
+    as_of_date: date | None = None
+    investment_verified: bool = True
+
+    @property
+    def roi_status(self) -> str:
+        if self.roi is not None:
+            return "ok"
+        return _ROI_MISSING_EVIDENCE.get(
+            self.health_status, ("insufficient_benefit_evidence", "")
+        )[0]
+
+    @property
+    def missing_evidence(self) -> list[str]:
+        if self.roi is not None:
+            return []
+        reason = _ROI_MISSING_EVIDENCE.get(
+            self.health_status, ("", "活动增量收益或投入证据不足，ROI 待核。")
+        )[1]
+        reasons = [reason, *self.coverage_gaps]
+        if not self.investment_verified and self.roi_status != "insufficient_cost_evidence":
+            reasons.append("活动自费投入凭证待核。")
+        return reasons
+
+    @property
+    def benefit_cents(self) -> int | None:
+        if self.coverage_gaps or self.roi_status in {
+            "insufficient_benefit_evidence", "scope_mismatch"
+        }:
+            return None
+        return self.review_uplift_gross_profit_cents
+
+    @property
+    def investment_cents(self) -> int | None:
+        if not self.investment_verified or self.roi_status == "scope_mismatch":
+            return None
+        if self.health_status in {
+            "not_computable_missing_campaign_fees", "not_computable_unverified_fees"
+        }:
+            return None
+        return self.self_funded_net_investment_cents
+
+    @property
+    def roi_pct(self) -> Decimal | None:
+        if self.roi is None:
+            return None
+        with localcontext() as ctx:
+            ctx.prec = 34
+            return self.roi * Decimal(100)
 
 
 def _validate_optional_int_ids(ids: Sequence[int] | None, name: str) -> tuple[int, ...] | None:
@@ -1342,7 +1444,7 @@ def _window_stats(
             "   AS amt"
             " FROM std_returns r"
             " WHERE r.tenant_id = :t AND COALESCE(r.is_reversal, FALSE) = FALSE"
-            "   AND r.return_status <> 'rejected'"
+            "   AND r.return_status = 'confirmed'"
             "   AND r.business_date BETWEEN :d1 AND :d2"
             "   AND NOT EXISTS (SELECT 1 FROM std_return_lines rl"
             "                    WHERE rl.return_id = r.return_id"
@@ -1394,6 +1496,41 @@ def _window_stats(
     )
 
 
+def _roi_coverage_gaps(
+    session: Session, tenant: str, window: WindowStats, label: str,
+) -> list[str]:
+    """三窗为闭区间。没有订单的日期也要有两个域的逐日同步证明。"""
+    first, last = window.start_date, window.end_date
+    coverage = return_coverage_for_period(
+        session, tenant, first.isoformat(), (last + timedelta(days=1)).isoformat()
+    )
+    rows = session.execute(
+        text("""
+            SELECT DISTINCT ON (domain, business_date) domain, business_date, status
+            FROM sync_batch_coverage
+            WHERE tenant_id=:t AND domain IN ('sales_lines','returns')
+              AND business_date BETWEEN :first AND :last
+            ORDER BY domain, business_date, coverage_id DESC
+        """),
+        {"t": tenant, "first": first, "last": last},
+    )
+    complete = {(domain, day) for domain, day, status in rows if status == "complete"}
+    gaps = []
+    for key, name in (("sales_lines", "销售"), ("returns", "售后")):
+        missing = [
+            str(day)
+            for day in (first + timedelta(days=n) for n in range(window.days))
+            if (key, day) not in complete
+        ]
+        if missing:
+            gaps.append(f"{label}{name}覆盖待核（{key}）{'、'.join(missing)}")
+    if not coverage["complete"] and (
+        not gaps or any("退单" in reason for reason in coverage["reasons"])
+    ):
+        gaps.append(f"{label}售后待核，{coverage['note']}")
+    return gaps
+
+
 def evaluate_self_funded_campaign_roi(
     session: Session,
     tenant_id: str,
@@ -1405,6 +1542,7 @@ def evaluate_self_funded_campaign_roi(
     t_plus_days: int = 3,
     product_ids: Sequence[int] | None = None,
     customer_ids: Sequence[int] | None = None,
+    as_of_date: date | None = None,
 ) -> CampaignROIReport:
     """自费活动 ROI：T+N 复盘期对比基期日均，确定性 Decimal，零季节系数，缺基期/0成本必锁定。"""
     t_id, _role, _user = _require_rls_context(session, tenant_id)
@@ -1419,7 +1557,13 @@ def evaluate_self_funded_campaign_roi(
 
     campaign_start, campaign_end = _resolve_period_window(campaign_period)
     baseline_start, baseline_end = _resolve_period_window(baseline_period)
+    if t_plus_days > 365 or campaign_end >= date.max - timedelta(days=t_plus_days):
+        raise ValueError("T+N 复盘期须在有效日历范围内，且不超过 365 天")
+    if baseline_end == date.max:
+        raise ValueError("基期右端超出有效日历范围")
     review_start = campaign_end + timedelta(days=1)
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    cutoff = min(as_of_date or today, today)
     review_end = campaign_end + timedelta(days=t_plus_days)
 
     campaign_stats = _window_stats(
@@ -1435,6 +1579,17 @@ def evaluate_self_funded_campaign_roi(
         product_ids=clean_pids, customer_ids=clean_cids,
     )
 
+    baseline_gaps = _roi_coverage_gaps(session, t_id, baseline_stats, "基期")
+    campaign_gaps = _roi_coverage_gaps(session, t_id, campaign_stats, "活动期")
+    review_gaps = _roi_coverage_gaps(session, t_id, review_stats, "复盘期")
+    gaps = [
+        *baseline_gaps,
+        *campaign_gaps,
+        *review_gaps,
+    ]
+    if review_end > cutoff:
+        gaps.insert(0, f"截至 {cutoff} 尚未到复盘截止日 {review_end}，收益待核。")
+
     # 跨期红冲侦测：基期/活动期/复盘期任一对窗口出现原单与红冲跨窗错配均锁定
     # （含活动/基期原单在复盘期冲回、早于基期原单在基期/活动/复盘期冲回，Opus P1）
     rev_params: dict[str, Any] = {
@@ -1445,6 +1600,7 @@ def evaluate_self_funded_campaign_roi(
         "ce": campaign_end,
         "rs": review_start,
         "re": review_end,
+        "cutoff": cutoff,
     }
     rev_extra = ""
     if clean_pids is not None:
@@ -1474,7 +1630,7 @@ def evaluate_self_funded_campaign_roi(
             "   AND orig.tenant_id = rev.tenant_id"
             " LEFT JOIN std_sales_order_lines rl ON rl.order_id = rev.order_id"
             "   AND rl.tenant_id = rev.tenant_id"
-            " WHERE rev.tenant_id = :t AND rev.is_reversal = TRUE"
+            " WHERE rev.tenant_id = :t AND rev.is_reversal = TRUE AND rev.business_date <= :cutoff"
             "   AND rev.order_status = 'confirmed'"
             "   AND ("
             "     (orig.order_id IS NOT NULL AND orig.order_status = 'confirmed'"
@@ -1506,6 +1662,19 @@ def evaluate_self_funded_campaign_roi(
     comp_total, advanced_total, _, invalid_rows, null_shared_cnt, fee_count = safe_fee_totals(
         session, t_id, campaign_id=cid
     )
+    # 凭证守恒只检查已有分摊，不证明每一笔自费行都已完成审核。
+    pending_fees = session.scalar(
+        text("""
+            SELECT COUNT(*) FROM fin_fee_ledger
+            WHERE tenant_id=:t AND campaign_id=:c AND is_shared_ka_fee IS NOT TRUE
+              AND (evidence_status IS DISTINCT FROM 'complete'
+                   OR NULLIF(BTRIM(voucher_no), '') IS NULL
+                   OR COALESCE(voucher_amount_cents, 0) <= 0
+              )
+        """),
+        {"t": t_id, "c": cid},
+    )
+    investment_verified = bool(fee_count and not invalid_rows and not pending_fees)
     net_investment = advanced_total - comp_total
 
     # 共同 KA 费用四元组全量披露（垫付 + 确认补偿 + 成本冲减 + 行数，Opus P1）
@@ -1547,10 +1716,23 @@ def evaluate_self_funded_campaign_roi(
         + review_stats.zero_cost_line_count
     )
 
+    campaign_zero_verified = (
+        (campaign_stats.order_count == 0 or campaign_stats.line_count == 0)
+        and not campaign_gaps
+    )
     empty_windows = [
         w
-        for w in (campaign_stats, baseline_stats, review_stats)
-        if w.order_count == 0 or w.line_count == 0
+        for w, w_gaps in (
+            (campaign_stats, campaign_gaps),
+            (baseline_stats, baseline_gaps),
+            (review_stats, review_gaps),
+        )
+        if (w.order_count == 0 or w.line_count == 0)
+        and (
+            w is baseline_stats
+            or (w is campaign_stats and bool(w_gaps))
+            or (w is review_stats and bool(w_gaps) and review_end <= cutoff)
+        )
     ]
     baseline_empty = baseline_stats.order_count == 0 or baseline_stats.line_count == 0
     campaign_baseline_overlap = campaign_start <= baseline_end and campaign_end >= baseline_start
@@ -1567,14 +1749,18 @@ def evaluate_self_funded_campaign_roi(
         health_status = "not_computable_post_review_reversal"
     elif campaign_baseline_overlap or review_baseline_overlap:
         health_status = "not_computable_overlapping_baseline"
-    elif invalid_rows:
-        health_status = "not_computable_unverified_fees"
     elif not fee_count:
         health_status = "not_computable_missing_campaign_fees"
     elif clean_pids is None and clean_cids is None:
         health_status = "not_computable_missing_scope"
+    elif not investment_verified:
+        health_status = "not_computable_unverified_fees"
     elif net_investment <= 0:
         health_status = "not_computable_nonpositive_net_investment"
+    elif review_end > cutoff:
+        health_status = "not_computable_review_not_due"
+    elif gaps:
+        health_status = "not_computable_incomplete_coverage"
     else:
         # 使用精确 Decimal 增量计算 ROI，避免提前取整误差（Opus P2-7 + localcontext Fable P2-10）
         with localcontext() as ctx:
@@ -1591,7 +1777,9 @@ def evaluate_self_funded_campaign_roi(
         "严禁主观季节系数：seasonal_factor_applied=False，恒不施加任何季节调整",
         f"is_shared_ka_fee=True 的 {shared_fee_lines} 行共同 KA 费用（垫付 {shared_fee_cents} 分、"
         f"补偿 {shared_comp_cents} 分、冲减 {shared_offset_cents} 分）完全隔离进披露桶，绝不硬摊",
-        f"自费净投入 = 非共享行垫付 {advanced_total} − 确认补偿 {comp_total} = {net_investment} 分",
+        (f"自费净投入 = 非共享行垫付 {advanced_total} − 确认补偿 {comp_total} = {net_investment} 分"
+         if investment_verified else "自费净投入待核，暂不核定活动投产。"),
+        *gaps,
         f"T+{t_plus_days} 复盘期 {review_start} ~ {review_end} 对比基期日均表现",
     ]
     if clean_pids is None and clean_cids is None:
@@ -1601,6 +1789,8 @@ def evaluate_self_funded_campaign_roi(
             f"活动范围限定：product_ids={clean_pids}, customer_ids={clean_cids}"
             "（已扣同窗红冲与同窗退货）"
         )
+    if pending_fees:
+        disclosures.append(f"{pending_fees} 行自担费用待核、过期或缺有效凭证，ROI 待核。")
     if not fee_count:
         disclosures.append("未找到该活动绑定的自担费用，请核对申报时填写的活动 ID。")
     if invalid_rows:
@@ -1615,6 +1805,10 @@ def evaluate_self_funded_campaign_roi(
         disclosures.append(
             f"窗口 {w.label}（{w.start_date}~{w.end_date}，{w.days} 天）无有效订单明细，"
             "ROI 已锁定绝不假算"
+        )
+    if campaign_zero_verified:
+        disclosures.append(
+            f"活动期（{campaign_start}~{campaign_end}）经逐日覆盖证实无有效订单（真实零销售）"
         )
     if missing_total > 0:
         affected = (
@@ -1662,6 +1856,9 @@ def evaluate_self_funded_campaign_roi(
         unallocated_shared_ka_offset_cents=shared_offset_cents,
         shared_ka_fee_line_count=shared_fee_lines,
         null_shared_flag_line_count=null_shared_cnt,
+        coverage_gaps=tuple(gaps),
+        as_of_date=cutoff,
+        investment_verified=investment_verified,
         review_uplift_net_sales_cents=uplift_net,
         review_uplift_gross_profit_cents=uplift_gp,
         roi=roi,

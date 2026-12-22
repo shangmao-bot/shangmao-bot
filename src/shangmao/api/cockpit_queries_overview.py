@@ -54,6 +54,7 @@ from shangmao.ontology.concepts import (
 )
 from shangmao.ontology.primitives import ambiguous_sales_line_count, run_primitive
 from shangmao.reconcile.metrics import fee_fetch_failed_for_period
+from shangmao.reconcile.snapshots import balance_snapshot, inventory_rows_sql
 from shangmao.targets.models import classify_target_period, month_bounds_for_date
 from shangmao.targets.service import query_overview_target_banner
 
@@ -327,23 +328,19 @@ def _query_partial_scope_overview(
     disc: Disclosure,
 ) -> TabEnvelope:
     """最小单表起步模式总览（纯库存 / 发货单 / 月报 / 云收银），按所选期间过滤带日期表。"""
+    inventory = inventory_rows_sql(session, date.fromisoformat(filters.as_of_date))
     snap_rows = (
         session.execute(
             text(
-                "WITH latest AS ("
-                "  SELECT DISTINCT ON (s.warehouse_id, s.product_id)"
-                "         s.snapshot_date::text AS snapshot_date,"
-                "         w.name AS warehouse_name,"
-                "         p.sku, p.name AS product_name,"
-                "         s.on_hand, s.allocated, s.available"
-                "  FROM std_inventory_snapshots s"
-                "  JOIN std_warehouses w ON w.warehouse_id = s.warehouse_id"
-                "  JOIN std_products p ON p.product_id = s.product_id"
-                "  WHERE s.tenant_id = :t"
-                "  ORDER BY s.warehouse_id, s.product_id, s.snapshot_date DESC"
-                ") SELECT * FROM latest ORDER BY warehouse_name, sku LIMIT 100"
+                f"WITH latest AS ({inventory}) "
+                "SELECT s.snapshot_date::text AS snapshot_date, w.name AS warehouse_name,"
+                " p.sku, p.name AS product_name, s.on_hand, s.allocated, s.available"
+                " FROM latest s"
+                " JOIN std_warehouses w ON w.warehouse_id = s.warehouse_id"
+                " JOIN std_products p ON p.product_id = s.product_id"
+                " ORDER BY warehouse_name, sku LIMIT 100"
             ),
-            {"t": viewer.tenant_id},
+            {"t": viewer.tenant_id, "as_of": filters.as_of_date},
         )
         .mappings()
         .all()
@@ -767,11 +764,11 @@ def query_overview(
         kpi["gross_profit_two_cents"] = gp2
         kpi["cost_offset_cents"] = offset
     if has_ar:
-        from shangmao.reconcile.metrics import ar_balance_cents
 
-        ar_cents, ar_date = ar_balance_cents(session, viewer.tenant_id, filters.as_of_date)
-        kpi["ar_balance_cents"] = ar_cents if ar_date is not None else None
-        kpi["ar_snapshot_date"] = ar_date
+        edition = balance_snapshot(session, viewer.tenant_id, filters.as_of_date)
+        kpi.update(edition.fields())
+        kpi["ar_balance_cents"] = edition.current
+        kpi["ar_snapshot_date"] = kpi["ar_latest_date"]
 
     # 维度/线路分布，缺维度时降级为 TOP 终端门店分布
     eff_dim = filters.dim_key

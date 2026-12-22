@@ -18,7 +18,7 @@ import math
 import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
@@ -26,6 +26,12 @@ from typing import Any
 from sqlalchemy import TextClause, text
 from sqlalchemy.orm import Session
 
+from shangmao.ingest.customer_identity import (
+    CustomerDirectory,
+    _resolve_customer_for_doc,
+    has_delivery_customer,
+    normalize_code,
+)
 from shangmao.ingest.date_utils import (
     has_time_component,
     normalize_date_str,
@@ -33,6 +39,7 @@ from shangmao.ingest.date_utils import (
     normalize_posted_at_str,
 )
 from shangmao.ingest.redaction import sanitize_payload
+from shangmao.ingest.snapshot_editions import InvalidSnapshot, SnapshotEditions
 from shangmao.ingest.source_reader import Pack
 from shangmao.ingest.standard_package import REQUIRED_COLUMNS, StandardPackage, validate_package
 from shangmao.ontology.keys import customer_natural_key, doc_key
@@ -460,7 +467,9 @@ def measure_batch_db_rows(
                 "WITH cur_raw AS MATERIALIZED ("
                 "    SELECT DISTINCT"
                 "        CAST(payload->>'snapshot_date' AS date) AS snapshot_date,"
-                "        payload->>'customer_name' AS customer_name"
+                "        payload->>'customer_name' AS customer_name,"
+                "        NULLIF(btrim(payload->>'customer_code'), '') AS code,"
+                "        payload->>'_package_source' AS src"
                 "    FROM raw_documents"
                 "    WHERE tenant_id = :t AND batch_id = :b"
                 "      AND doc_type = 'ar_snapshots'"
@@ -468,7 +477,9 @@ def measure_batch_db_rows(
                 "prev_raw AS MATERIALIZED ("
                 "    SELECT DISTINCT"
                 "        CAST(payload->>'snapshot_date' AS date) AS snapshot_date,"
-                "        payload->>'customer_name' AS customer_name"
+                "        payload->>'customer_name' AS customer_name,"
+                "        NULLIF(btrim(payload->>'customer_code'), '') AS code,"
+                "        payload->>'_package_source' AS src"
                 "    FROM raw_documents"
                 "    WHERE tenant_id = :t AND batch_id < :b"
                 "      AND doc_type = 'ar_snapshots'"
@@ -479,10 +490,14 @@ def measure_batch_db_rows(
                 "   ON c.customer_id = s.customer_id AND c.tenant_id = s.tenant_id"
                 " JOIN cur_raw r"
                 "   ON s.snapshot_date = r.snapshot_date"
-                "  AND c.name = r.customer_name"
+                "  AND ((r.code IS NOT NULL AND c.external_code = r.code"
+                "        AND c.source_system = r.src AND c.key_quality='external_code')"
+                "       OR (r.code IS NULL AND c.name = r.customer_name))"
                 " LEFT JOIN prev_raw prev"
                 "   ON prev.snapshot_date = r.snapshot_date"
-                "  AND prev.customer_name = r.customer_name"
+                "  AND ((prev.code IS NOT NULL AND prev.code = c.external_code"
+                "        AND prev.src = c.source_system)"
+                "       OR (prev.code IS NULL AND prev.customer_name = c.name))"
                 " WHERE s.tenant_id = :t"
                 "   AND prev.customer_name IS NULL"
             )
@@ -748,6 +763,63 @@ def _detect_backfill_diffs(
     return diffs
 
 
+def _declared_coverage(
+    pkg: StandardPackage, session: Session | None
+) -> list[dict[str, Any]]:
+    """保留逐日包，显式区间按 [period_start, period_end) 展开。空表不推断休市。"""
+    if not any("period_start" in c or "period_end" in c for c in pkg.coverage):
+        return list(pkg.coverage)
+    from datetime import date
+    from zoneinfo import ZoneInfo
+
+    try:
+        cutoff = datetime.fromisoformat(pkg.data_cutoff_at)
+    except ValueError as exc:
+        raise ImportRejected("区间 coverage 需要有效截数时间") from exc
+    local = ZoneInfo("Asia/Shanghai")
+    cutoff_day = (cutoff if cutoff.tzinfo is None else cutoff.astimezone(local)).date()
+    result: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for c in pkg.coverage:
+        domain, status = str(c.get("domain", "")), str(c.get("status", ""))
+        if "period_start" not in c and "period_end" not in c:
+            rows = [c]
+        else:
+            if "business_date" in c or domain not in ("sales_lines", "returns"):
+                raise ImportRejected("区间 coverage 只能声明销售或退货域，且不可混入单日")
+            start = date.fromisoformat(_to_date_str(c.get("period_start"), "coverage 起日"))
+            end = date.fromisoformat(_to_date_str(c.get("period_end"), "coverage 止日"))
+            reason = str(c.get("reason") or "").strip()
+            if end <= start or end - timedelta(days=1) > cutoff_day or not reason:
+                raise ImportRejected("coverage 区间须非空、不晚于截数日，并有来源依据")
+            if status not in ("complete", "no_trade", "closed", "missing", "unknown"):
+                raise ImportRejected("不支持的区间 coverage 状态")
+            if status in ("no_trade", "closed"):
+                table = "sales_orders" if domain == "sales_lines" else "returns"
+                if any(
+                    str(start) <= _to_date_str(r["business_date"]) < str(end)
+                    for r in pkg.tables.get(table, [])
+                ) or (session is not None and session.scalar(text(
+                    f"SELECT 1 FROM std_{table} WHERE tenant_id=:t"
+                    " AND business_date>=:ps AND business_date<:pe LIMIT 1"
+                ), {"t": pkg.tenant_id, "ps": start, "pe": end})):
+                    raise ImportRejected(f"{domain} 休市或无交易声明与已有单据冲突")
+                reason = f"{status} {reason}"
+                status = "complete"
+            rows = [
+                {"domain": domain, "business_date": str(start + timedelta(days=i)),
+                 "status": status, "reason": reason}
+                for i in range((end - start).days)
+            ]
+        for row in rows:
+            key = domain, _to_date_str(row.get("business_date"), "coverage 日期")
+            if key in seen:
+                raise ImportRejected(f"同批 coverage 日期重叠 {key}")
+            seen.add(key)
+            result.append(row)
+    return result
+
+
 def precheck_package(
     pkg: StandardPackage,
     *,
@@ -756,6 +828,7 @@ def precheck_package(
 ) -> None:
     """导入与 --dry-run 共用的只读契约预检：校验必填列、同批重复单据头与数值合法性。"""
     validate_package(pkg)
+    _declared_coverage(pkg, session)
 
     # 预检同批重复单据头（Fail-Closed：防止 ON CONFLICT DO NOTHING 触发误跳过明细）
     for hdr_tbl in (
@@ -805,7 +878,7 @@ def precheck_package(
             ):
                 if bkey in row and row[bkey] is not None:
                     _parse_bool(row[bkey], f"{tbl_name}.{bkey}")
-            for ckey in ("sku", "external_code", "barcode"):
+            for ckey in ("sku", "external_code", "barcode", "customer_code", "delivery_store_code"):
                 raw_code = row.get(ckey)
                 if raw_code not in (None, "") and _SCI_CODE_RE.match(str(raw_code).strip()):
                     raise ImportRejected(
@@ -1320,6 +1393,122 @@ def _has_unapplied_confirmed_updates(
     return False
 
 
+def _mapped_quantity_replay(session: Session, pkg: StandardPackage) -> StandardPackage:
+    """旧映射重导仅新增订货量时，沿用原批来源，不因映射换名创建第二套客户。
+
+    限定为没有单头编码的老映射。移除新增列后必须逐表与同一批的原始摘要完全相等，
+    且每行新增量均有原 demandNum 佐证。普通跨来源同码、增单或改价均不满足。
+    """
+    lines = pkg.tables.get("sales_order_lines", [])
+    if pkg.exporter_name != "mapped-files" or not lines or pkg.extra_raw_docs:
+        return pkg
+    if any(
+        row.get("customer_code") or row.get("delivery_store_code")
+        for table in pkg.tables.values() for row in table
+    ) or any(
+        not row.get("demandNum") or row.get("ordered_base_qty") != row["demandNum"]
+        for row in lines
+    ):
+        return pkg
+    prior_lines = [{k: v for k, v in r.items() if k != "ordered_base_qty"} for r in lines]
+    payload = {
+        "tables": {**pkg.tables, "sales_order_lines": prior_lines},
+        "coverage": pkg.coverage,
+        "extra_raw_docs": [],
+    }
+    digest = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    sources = session.execute(
+        text("""
+            SELECT o.source_system, count(*) FROM sync_batches b
+            JOIN std_sales_orders o USING (tenant_id, batch_id)
+            WHERE b.tenant_id=:t AND b.exporter_name='mapped-files' AND b.batch_hash=:h
+              AND o.order_status='confirmed'
+            GROUP BY o.source_system
+        """),
+        {"t": pkg.tenant_id, "h": digest},
+    ).all()
+    if len(sources) == 1 and sources[0][1] == len(pkg.tables.get("sales_orders", [])):
+        return replace(pkg, source_system=sources[0][0])
+    return pkg
+
+
+def _legacy_assignment_replay(session: Session, pkg: StandardPackage) -> StandardPackage:
+    """0028 过渡库的无来源主档重导。仅在原归属和编码共同唯一时沿用旧来源。"""
+    customers = pkg.tables.get("customers", [])
+    assignments = pkg.tables.get("assignments", [])
+    if (
+        (pkg.source_system or "default") != "default"
+        or not assignments
+        or not customers
+        or any(rows for k, rows in pkg.tables.items() if k not in {"customers", "assignments"})
+        or not session.scalar(text("SELECT has_table_privilege('alembic_version','SELECT')"))
+        or session.scalar(text("SELECT version_num FROM alembic_version"))
+        != "0028_ontology_rls_perf_bridge"
+    ):
+        return pkg
+    codes = {str(r["name"]).strip(): normalize_code(r.get("external_code")) for r in customers}
+    if len(codes) != len(customers) or not all(codes.values()):
+        return pkg
+    sources: set[str] = set()
+    seen: set[str] = set()
+    for r in assignments:
+        name = str(r["customer_name"]).strip()
+        code = codes.get(name)
+        if not code or r.get("assignment_source") != "erp_master":
+            return pkg
+        if normalize_code(r.get("customer_code")) not in ("", code):
+            return pkg
+        matches = session.scalars(
+            text("""
+                SELECT c.source_system FROM std_customers c
+                JOIN std_assignments a USING(tenant_id,customer_id)
+                WHERE c.tenant_id=:t AND c.external_code=:code AND c.name=:name
+                  AND c.key_quality='external_code' AND a.assignment_source='legacy_unknown'
+                  AND a.valid_to IS NULL AND a.valid_from=CAST(:start AS date)
+                  AND a.rep_user_id=:rep AND a.product_line_id=:pl
+            """),
+            {"t": pkg.tenant_id, "code": code, "name": name, "start": r["valid_from"],
+             "rep": r["rep_user_id"], "pl": r.get("product_line_id") or "ALL"},
+        ).all()
+        if len(matches) != 1:
+            return pkg
+        sources.add(matches[0])
+        seen.add(name)
+    if len(sources) == 1 and seen == set(codes):
+        return replace(pkg, source_system=next(iter(sources)))
+    return pkg
+
+
+def _reuse_receipt_numbers(session: Session, pkg: StandardPackage) -> StandardPackage:
+    """三表适配器由名称摘要改为编码摘要，重叠导出时保留已存在的旧单号并复核客户。"""
+    if pkg.exporter_name != f"auto_fetch:{pkg.source_system}":
+        return pkg
+    keys = {
+        r["doc_no"]: r["previous_doc_no"] for r in pkg.tables.get("payments", [])
+        if r.get("previous_doc_no")
+    }
+    if not keys:
+        return pkg
+    previous = set(session.scalars(
+        text("SELECT doc_no FROM std_payments WHERE tenant_id=:t AND source_system=:src"
+             " AND doc_no = ANY(:keys)"),
+        {"t": pkg.tenant_id, "src": pkg.source_system, "keys": list(keys.values())},
+    ))
+    if not previous:
+        return pkg
+    tables = pkg.tables.copy()
+    for name in ("payments", "bank_receipts"):
+        if name in tables:
+            tables[name] = [
+                {**row, "doc_no": keys[row["doc_no"]]}
+                if keys.get(row["doc_no"]) in previous else row
+                for row in tables[name]
+            ]
+    return replace(pkg, tables=tables)
+
+
 def import_package(
     session: Session,
     pkg: StandardPackage,
@@ -1334,6 +1523,9 @@ def import_package(
     全部入库行数由 PostgreSQL 实测 COUNT(*) 得出，严禁 raw - pending 倒推。
     """
     precheck_package(pkg, session=session)
+    pkg = _legacy_assignment_replay(session, pkg)
+    pkg = _mapped_quantity_replay(session, pkg)
+    pkg = _reuse_receipt_numbers(session, pkg)
 
     batch_hash = pkg.batch_hash
     existing = session.execute(
@@ -1532,6 +1724,11 @@ def import_package(
             raw_rows_to_store = (
                 _assign_ordinal_if_missing(rows) if table in _BACKFILL_LINE_TABLES else rows
             )
+            if table in {"ar_snapshots", "assignments"}:
+                raw_rows_to_store = [
+                    {**r, "_package_source": pkg.source_system or "default"}
+                    for r in raw_rows_to_store
+                ]
             if has_prior_raw and rows and key_field in rows[0]:
                 summary.backfill_diffs.extend(
                     _detect_backfill_diffs(
@@ -1551,7 +1748,7 @@ def import_package(
         if pkg.extra_raw_docs:
             _raw_insert_many(session, pkg.tenant_id, batch_id, list(pkg.extra_raw_docs))
 
-        effective_coverage = list(pkg.coverage)
+        effective_coverage = _declared_coverage(pkg, session)
         if not effective_coverage and "returns" in pkg.tables:
             cov_dates = sorted(
                 {
@@ -1609,15 +1806,18 @@ def import_package(
                 },
             )
 
-        _map_to_std(
-            session,
-            pkg,
-            batch_id,
-            summary,
-            quarantine_unresolved=quarantine_unresolved,
-            fallback_catalog=fallback_catalog,
-            allow_confirmed_update=allow_confirmed_update,
-        )
+        try:
+            _map_to_std(
+                session,
+                pkg,
+                batch_id,
+                summary,
+                quarantine_unresolved=quarantine_unresolved,
+                fallback_catalog=fallback_catalog,
+                allow_confirmed_update=allow_confirmed_update,
+            )
+        except InvalidSnapshot as exc:
+            raise ImportRejected(str(exc)) from exc
         pending_dates = [
             c["business_date"] for c in effective_coverage if c.get("check_return_cost")
         ]
@@ -1659,63 +1859,13 @@ def import_package(
     return summary
 
 
-def _customer_id(
-    session: Session,
-    tenant: str,
-    name: str,
-    cache: dict[str, int],
-    *,
-    allow_missing: bool = False,
-) -> int | None:
-    if name not in cache:
-        cid = session.execute(
-            text("SELECT customer_id FROM std_customers WHERE tenant_id = :t AND name = :n"),
-            {"t": tenant, "n": name},
-        ).scalar()
-        if cid is None:
-            if allow_missing:
-                return None
-            raise ImportRejected(f"单据引用了包内不存在的客户: {name}")
-        cache[name] = int(cid)
-    return cache[name]
-
-
-def _resolve_customer_for_doc(
-    session: Session,
-    tenant: str,
-    source_system: str,
-    name: str,
-    cache: dict[str, int],
-) -> int | None:
-    cid = _customer_id(session, tenant, name, cache, allow_missing=True)
-    if cid is not None:
-        return cid
-    # 尝试通过已确认的公司级客户别名或 std_customers.aliases 解析
-    hits = (
-        session.execute(
-            text(
-                "SELECT DISTINCT v.customer_id FROM v_canonical_customers v"
-                " WHERE v.tenant_id = :t"
-                "   AND (:n = ANY(v.aliases)"
-                "        OR EXISTS ("
-                "            SELECT 1 FROM ont_entity_aliases a"
-                "            WHERE a.tenant_id = :t AND a.entity_type = 'customer'"
-                "              AND a.scope = 'company' AND a.status = 'confirmed'"
-                "              AND a.alias_text = :n"
-                "              AND (a.entity_key = v.natural_key OR a.entity_key = v.canonical_key)"
-                "        ))"
-                " LIMIT 2"
-            ),
-            {"t": tenant, "n": name},
-        )
-        .scalars()
-        .all()
-    )
-    if len(hits) == 1:
-        cache[name] = int(hits[0])
-        return int(hits[0])
-    _ = source_system
-    return None
+def _required_customer(
+    directory: CustomerDirectory, source: str, row: dict[str, Any], kind: str
+) -> int:
+    match = _resolve_customer_for_doc(directory, source, row)
+    if match.customer_id is None:
+        raise ImportRejected(f"{kind}引用了不存在的客户或非唯一客户。{match.detail()}")
+    return match.customer_id
 
 
 def _product_id(
@@ -1792,7 +1942,7 @@ def _upsert_customer_record(
     r: dict[str, Any],
     batch_seen_ext_codes: set[str] | None = None,
 ) -> bool:
-    ext = (str(r.get("external_code") or "")).strip()
+    ext = normalize_code(r.get("external_code"))
     name = str(r["name"]).strip()
     explicit_kq = str(r.get("key_quality") or "").strip()
     erp_category_raw = str(r.get("erp_category_raw") or "").strip()[:64] or None
@@ -1867,21 +2017,23 @@ def _upsert_customer_record(
             return category_changed
 
     insert_name = name
+    aliases = list(r.get("aliases") or [])
     if ext and key_quality == "external_code":
-        name_conflict = session.execute(
-            text("SELECT external_code FROM std_customers WHERE tenant_id = :t AND name = :n"),
-            {"t": tenant, "n": name},
-        ).first()
-        if name_conflict is not None and str(name_conflict[0] or "").strip() != ext:
-            cand_name = f"{name}（{ext}）"
-            if (
-                session.execute(
-                    text("SELECT 1 FROM std_customers WHERE tenant_id = :t AND name = :n LIMIT 1"),
-                    {"t": tenant, "n": cand_name},
-                ).first()
-                is None
-            ):
-                insert_name = cand_name
+        # 仅为兼容租户内展示名唯一约束。不同来源可使用相同编码。
+        suffix = 0
+        while session.scalar(
+            text("SELECT 1 FROM std_customers WHERE tenant_id = :t AND name = :n"),
+            {"t": tenant, "n": insert_name},
+        ):
+            if name not in aliases:
+                aliases.append(name)
+            suffix += 1
+            if suffix == 1:
+                insert_name = f"{name}（{ext}）"
+            elif suffix == 2:
+                insert_name = f"{name}（{source_system}/{ext}）"
+            else:
+                insert_name = f"{name}（{source_system}/{ext}/{suffix}）"
 
     hc = (
         _parse_bool(r["has_cooler"], "customers.has_cooler")
@@ -1914,7 +2066,7 @@ def _upsert_customer_record(
             "ec": ext or None,
             "n": insert_name,
             "r": r["customer_role"],
-            "al": list(r.get("aliases") or []),
+            "al": aliases,
             "hc": hc,
             "hf": hf,
             "pt": r.get("payment_term_days"),
@@ -1922,6 +2074,8 @@ def _upsert_customer_record(
             "ecr": erp_category_raw,
         },
     ).scalar()
+    if inserted_cid is None and key_quality == "external_code":
+        raise ImportRejected(f"客户展示名并发冲突，请重试。{source_system}/{ext}")
     return inserted_cid is not None
 
 
@@ -1987,13 +2141,18 @@ def _upsert_sales_order_header(
         return int(oid), False, True, False, False
     existing_row = session.execute(
         text(
-            "SELECT order_id, header_order_amount_cents, order_status, business_date"
+            "SELECT order_id, header_order_amount_cents, order_status, business_date,"
+            "        source_system, billing_customer_id, delivery_store_id"
             " FROM std_sales_orders WHERE tenant_id = :t AND doc_no = :d"
         ),
         {"t": tenant, "d": r["doc_no"]},
     ).first()
     if existing_row is None:
         raise RuntimeError(f"订单回查失败: {r['doc_no']}")
+    if existing_row[4:6] != (source_system, billing_customer_id) or (
+        delivery_store_id is not None and existing_row[6] != delivery_store_id
+    ):
+        raise ImportRejected(f"订单 {r['doc_no']} 客户或来源冲突，原单待核")
     existing_oid = int(existing_row[0])
     old_status = str(existing_row[2])
     was_unconfirmed = old_status in ("pending_confirmation", "header_only")
@@ -2260,6 +2419,8 @@ def _upsert_return_header(
     ).first()
     if existing_row is None:
         raise RuntimeError(f"退货单回查失败: {r['doc_no']}")
+    if existing_row[4:6] != (source_system, customer_id):
+        raise ImportRejected(f"退货单 {r['doc_no']} 客户或来源冲突，原单待核")
     existing_rid = int(existing_row[0])
     if has_kind_column and "return_kind" in r and str(existing_row[6]) != return_kind:
         session.execute(
@@ -2737,7 +2898,7 @@ def _map_to_std(
     """标准包 -> std_* 映射。"""
     t = pkg.tenant_id
     src = pkg.source_system or "default"
-    cust_cache: dict[str, int] = {}
+    directory = CustomerDirectory(session, t)
     prod_cache: dict[str, int] = {}
 
     def _record_skip(tbl: str) -> None:
@@ -2832,9 +2993,7 @@ def _map_to_std(
         )
         _record_non_reconciled("warehouses", int(getattr(res_w, "rowcount", 0) or 0) > 0)
     for r in pkg.tables.get("assignments", []):
-        cid = _customer_id(session, t, r["customer_name"], cust_cache)
-        if cid is None:
-            raise ImportRejected(f"业务员归属引用了不存在的客户: {r['customer_name']}")
+        cid = _required_customer(directory, src, r, "业务员归属")
         rep_uid = str(r["rep_user_id"]).strip()
         pl_id = str(r.get("product_line_id") or "ALL").strip() or "ALL"
         raw_src = r.get("assignment_source")
@@ -2901,40 +3060,37 @@ def _map_to_std(
 
     for idx, r in enumerate(pkg.tables.get("sales_orders", [])):
         dn = str(r["doc_no"])
-        if quarantine_unresolved:
-            bc = _resolve_customer_for_doc(session, t, src, r["customer_name"], cust_cache)
-            ds = (
-                _resolve_customer_for_doc(session, t, src, r["delivery_store_name"], cust_cache)
-                if r.get("delivery_store_name")
-                else None
+        customer = _resolve_customer_for_doc(directory, src, r)
+        delivery = (
+            _resolve_customer_for_doc(directory, src, r, delivery=True)
+            if has_delivery_customer(r)
+            else None
+        )
+        bc = customer.customer_id
+        ds = delivery.customer_id if delivery else None
+        if bc is None or (delivery and ds is None):
+            problems = [customer.detail()] if bc is None else []
+            if delivery and ds is None:
+                problems.append("送达门店" + delivery.detail())
+            detail = f"订单 {dn} " + "。".join(problems)
+            if not quarantine_unresolved:
+                raise ImportRejected(detail)
+            quarantined_orders.add(dn)
+            _quarantine_row(
+                session,
+                tenant_id=t,
+                batch_id=batch_id,
+                source_system=src,
+                table_name="sales_orders",
+                natural_doc_key=doc_key("sales_order", src, dn),
+                row_index=idx,
+                reason_code="UNKNOWN_CUSTOMER",
+                reason_detail=detail,
+                raw_payload=r,
+                affected_amount_cents=None,
+                summary=summary,
             )
-            missing_ds = bool(r.get("delivery_store_name")) and ds is None
-            if bc is None or missing_ds:
-                quarantined_orders.add(dn)
-                _quarantine_row(
-                    session,
-                    tenant_id=t,
-                    batch_id=batch_id,
-                    source_system=src,
-                    table_name="sales_orders",
-                    natural_doc_key=doc_key("sales_order", src, dn),
-                    row_index=idx,
-                    reason_code="UNKNOWN_CUSTOMER",
-                    reason_detail=f"订单 {dn} 客户未建档: {r['customer_name']}",
-                    raw_payload=r,
-                    affected_amount_cents=None,
-                    summary=summary,
-                )
-                continue
-        else:
-            bc = _customer_id(session, t, r["customer_name"], cust_cache)
-            ds = (
-                _customer_id(session, t, r["delivery_store_name"], cust_cache)
-                if r.get("delivery_store_name")
-                else None
-            )
-        if bc is None:
-            raise ImportRejected(f"订单 {dn} 缺少有效客户 ID")
+            continue
         oid, existed, mutable_lines, upgraded, hdr_updated = _upsert_sales_order_header(
             session,
             t,
@@ -3371,31 +3527,29 @@ def _map_to_std(
         incoming_return_lines.setdefault(str(ret_line["doc_no"]), []).append(ret_line)
     for idx, r in enumerate(pkg.tables.get("returns", [])):
         dn = str(r["doc_no"])
-        if quarantine_unresolved:
-            cid = _resolve_customer_for_doc(session, t, src, r["customer_name"], cust_cache)
-            if cid is None:
-                quarantined_returns.add(dn)
-                _quarantine_row(
-                    session,
-                    tenant_id=t,
-                    batch_id=batch_id,
-                    source_system=src,
-                    table_name="returns",
-                    natural_doc_key=doc_key("return", src, dn),
-                    row_index=idx,
-                    reason_code="UNKNOWN_CUSTOMER",
-                    reason_detail=f"退货单 {dn} 客户未建档: {r['customer_name']}",
-                    raw_payload=r,
-                    affected_amount_cents=None,
-                    summary=summary,
-                )
-                continue
-        else:
-            cid = _customer_id(session, t, r["customer_name"], cust_cache)
-        if cid is None:
-            raise ImportRejected(f"退货单 {dn} 缺少有效客户 ID")
+        customer = _resolve_customer_for_doc(directory, src, r)
+        if customer.customer_id is None:
+            detail = f"退货单 {dn} {customer.detail()}"
+            if not quarantine_unresolved:
+                raise ImportRejected(detail)
+            quarantined_returns.add(dn)
+            _quarantine_row(
+                session,
+                tenant_id=t,
+                batch_id=batch_id,
+                source_system=src,
+                table_name="returns",
+                natural_doc_key=doc_key("return", src, dn),
+                row_index=idx,
+                reason_code="UNKNOWN_CUSTOMER",
+                reason_detail=detail,
+                raw_payload=r,
+                affected_amount_cents=None,
+                summary=summary,
+            )
+            continue
         rid, skipped = _upsert_return_header(
-            session, t, src, batch_id, r, cid, incoming_return_lines.get(dn, [])
+            session, t, src, batch_id, r, customer.customer_id, incoming_return_lines.get(dn, [])
         )
         if skipped:
             _record_skip("returns")
@@ -3536,9 +3690,7 @@ def _map_to_std(
     )
 
     for r in pkg.tables.get("payments", []):
-        cid = _customer_id(session, t, r["customer_name"], cust_cache)
-        if cid is None:
-            raise ImportRejected(f"收款单 {r['doc_no']} 缺少有效客户 ID")
+        cid = _required_customer(directory, src, r, "收款单")
         p_bd = _to_date_str(r["business_date"], "payments.business_date")
         p_pa = _row_posted_at(r, p_bd)
         pay_id = session.execute(
@@ -3562,6 +3714,13 @@ def _map_to_std(
             },
         ).scalar()
         if pay_id is None:
+            stored = session.execute(
+                text("SELECT source_system, customer_id FROM std_payments"
+                     " WHERE tenant_id=:t AND doc_no=:doc"),
+                {"t": t, "doc": r["doc_no"]},
+            ).one()
+            if tuple(stored) != (src, cid):
+                raise ImportRejected(f"收款单 {r['doc_no']} 客户或来源冲突，原单待核")
             _record_skip("payments")
     payment_ids = {
         str(dn): int(pid)
@@ -3728,6 +3887,7 @@ def _map_to_std(
         repaired=repaired_deliveries,
     )
 
+    editions = SnapshotEditions(session, pkg, batch_id)
     wh_cache: dict[str, int] = {}
 
     def _warehouse_id(name: str) -> int:
@@ -3763,6 +3923,9 @@ def _map_to_std(
         pid = _product_id(session, t, r["sku"], prod_cache)
         if pid is None:
             raise ImportRejected(f"库存快照引用了不存在的商品: {r['sku']}")
+        inv_day = _to_date_str(r["snapshot_date"], "inventory_snapshots.snapshot_date")
+        warehouse_id = _warehouse_id(r["warehouse_name"])
+        inv_scope = editions.add("inventory", inv_day, r, f"{warehouse_id}/{pid}", None)
         av_raw = r.get("available")
         av_val: Decimal | None = (
             parse_qty(av_raw, "available") if av_raw not in (None, "") else None
@@ -3790,6 +3953,9 @@ def _map_to_std(
             snap_conflict_clause = (
                 " ON CONFLICT (tenant_id, snapshot_date, warehouse_id, product_id)"
                 " DO UPDATE SET on_hand = EXCLUDED.on_hand, allocated = EXCLUDED.allocated,"
+                " batch_id=EXCLUDED.batch_id, source_system=EXCLUDED.source_system,"
+                " cutoff_at=EXCLUDED.cutoff_at, snapshot_scope=EXCLUDED.snapshot_scope,"
+                " legacy_scope=false,"
                 "               available = EXCLUDED.available,"
                 f" expiry_date = CASE WHEN {keep_expiry} THEN old.expiry_date"
                 "                    ELSE EXCLUDED.expiry_date END,"
@@ -3812,6 +3978,8 @@ def _map_to_std(
                 f"   WHEN {keep_cost} THEN old.cost_source"
                 f"   WHEN {incoming_no_cost} THEN 'missing'"
                 "   ELSE NULL END"
+                " WHERE (EXCLUDED.cutoff_at, EXCLUDED.batch_id) >= "
+                "       (old.cutoff_at, COALESCE(old.batch_id,0))"
                 " RETURNING (xmax = 0) AS inserted"
             )
         was_inserted = session.execute(
@@ -3819,14 +3987,19 @@ def _map_to_std(
                 "INSERT INTO std_inventory_snapshots AS old"
                 " (tenant_id, snapshot_date, warehouse_id, product_id,"
                 "  on_hand, allocated, available, expiry_date, expiry_lots,"
-                "  book_value_cents, unit_cost_cents, cost_source)"
+                "  book_value_cents, unit_cost_cents, cost_source,"
+                "  batch_id, source_system, cutoff_at, snapshot_scope)"
                 " VALUES (:t, :sd, :w, :p, :oh, :al, :av, :exp, CAST(:lots AS jsonb),"
-                "         :bv, :uc, :cs)" + snap_conflict_clause
+                "         :bv, :uc, :cs, :b, :src, :cut, :scope)" + snap_conflict_clause
             ),
             {
                 "t": t,
-                "sd": _to_date_str(r["snapshot_date"], "inventory_snapshots.snapshot_date"),
-                "w": _warehouse_id(r["warehouse_name"]),
+                "sd": inv_day,
+                "w": warehouse_id,
+                "b": batch_id,
+                "src": src,
+                "cut": pkg.data_cutoff_at,
+                "scope": inv_scope,
                 "p": pid,
                 "oh": parse_qty(r["on_hand"], "on_hand"),
                 "al": parse_qty(r["allocated"], "allocated")
@@ -3889,27 +4062,11 @@ def _map_to_std(
             raise ImportRejected(f"{label} 不允许为负数: {raw!r}")
         return val
 
-    ar_batch_scopes: dict[str, set[str]] = {}
     for r in pkg.tables.get("ar_snapshots", []):
-        sd_key = _to_date_str(r["snapshot_date"], "ar_snapshots.snapshot_date")
-        sc_val = str(r.get("snapshot_scope") or "full").strip().lower() or "full"
-        if sc_val not in ("full", "partial"):
-            raise ImportRejected(f"ar_snapshots.snapshot_scope 非法: {sc_val!r}")
-        ar_batch_scopes.setdefault(sd_key, set()).add(sc_val)
-    for sd_key, sc_set in ar_batch_scopes.items():
-        if len(sc_set) > 1:
-            raise ImportRejected(
-                f"ar_snapshots 在同一快照日 {sd_key} 混用了 full 与 partial，请拆分或统一覆盖范围"
-            )
-
-    for r in pkg.tables.get("ar_snapshots", []):
-        cid = _customer_id(session, t, r["customer_name"], cust_cache)
-        if cid is None:
-            raise ImportRejected(f"应收快照引用了不存在的客户: {r['customer_name']}")
+        cid = _required_customer(directory, src, r, "应收快照")
         ar_bal = parse_cents(r["balance"], "balance")
-        ar_scope = str(r.get("snapshot_scope") or "full").strip().lower() or "full"
-        if ar_scope not in ("full", "partial"):
-            raise ImportRejected(f"ar_snapshots.snapshot_scope 非法: {ar_scope!r}")
+        ar_day = _to_date_str(r["snapshot_date"], "ar_snapshots.snapshot_date")
+        ar_scope = editions.add("ar", ar_day, r, str(cid), ar_bal)
         b0 = _opt_nonneg_cents(r, "bucket_0_30", "ar_snapshots.bucket_0_30")
         b1 = _opt_nonneg_cents(r, "bucket_31_60", "ar_snapshots.bucket_31_60")
         b2 = _opt_nonneg_cents(r, "bucket_61_90", "ar_snapshots.bucket_61_90")
@@ -3964,19 +4121,23 @@ def _map_to_std(
                 else:
                     overdue_src = "erp_native"
 
+        editions.overdue[ar_day, str(cid)] = sum(v or 0 for v in (ov1, ov2, ov3))
         ar_inserted = session.execute(
             text(
-                "INSERT INTO std_ar_snapshots"
+                "INSERT INTO std_ar_snapshots AS old"
                 " (tenant_id, snapshot_date, customer_id, balance_cents, snapshot_scope,"
                 "  bucket_0_30_cents, bucket_31_60_cents, bucket_61_90_cents,"
                 "  bucket_91_plus_cents, bucket_unknown_cents, credit_balance_cents,"
                 "  overdue_1_30_cents, overdue_31_60_cents, overdue_61_plus_cents,"
-                "  overdue_unknown_cents, aging_source, overdue_source)"
+                "  overdue_unknown_cents, aging_source, overdue_source, batch_id,"
+                "  source_system, cutoff_at)"
                 " VALUES (:t, :sd, :c, :bal, :scope,"
                 "         :b0, :b1, :b2, :b3, :bu, :cred,"
-                "         :ov1, :ov2, :ov3, :ovu, :asrc, :osrc)"
+                "         :ov1, :ov2, :ov3, :ovu, :asrc, :osrc, :b, :src, :cut)"
                 " ON CONFLICT (tenant_id, snapshot_date, customer_id)"
                 " DO UPDATE SET balance_cents = EXCLUDED.balance_cents,"
+                "               batch_id=EXCLUDED.batch_id,source_system=EXCLUDED.source_system,"
+                "               cutoff_at=EXCLUDED.cutoff_at,legacy_scope=false,"
                 "               snapshot_scope = EXCLUDED.snapshot_scope,"
                 "               bucket_0_30_cents = EXCLUDED.bucket_0_30_cents,"
                 "               bucket_31_60_cents = EXCLUDED.bucket_31_60_cents,"
@@ -3991,11 +4152,16 @@ def _map_to_std(
                 "               aging_source = EXCLUDED.aging_source,"
                 "               overdue_source = EXCLUDED.overdue_source,"
                 "               synced_at = now()"
+                " WHERE (EXCLUDED.cutoff_at, EXCLUDED.batch_id) >="
+                "       (old.cutoff_at, COALESCE(old.batch_id,0))"
                 " RETURNING (xmax = 0) AS inserted"
             ),
             {
                 "t": t,
-                "sd": _to_date_str(r["snapshot_date"], "ar_snapshots.snapshot_date"),
+                "sd": ar_day,
+                "b": batch_id,
+                "src": src,
+                "cut": pkg.data_cutoff_at,
                 "c": cid,
                 "bal": ar_bal,
                 "scope": ar_scope,
@@ -4016,19 +4182,6 @@ def _map_to_std(
         if not ar_inserted:
             _record_skip("ar_snapshots")
 
-    ap_batch_scopes: dict[str, set[str]] = {}
-    for r in pkg.tables.get("ap_snapshots", []):
-        sd_key = _to_date_str(r["snapshot_date"], "ap_snapshots.snapshot_date")
-        sc_val = str(r.get("snapshot_scope") or "full").strip().lower() or "full"
-        if sc_val not in ("full", "partial"):
-            raise ImportRejected(f"ap_snapshots.snapshot_scope 非法: {sc_val!r}")
-        ap_batch_scopes.setdefault(sd_key, set()).add(sc_val)
-    for sd_key, sc_set in ap_batch_scopes.items():
-        if len(sc_set) > 1:
-            raise ImportRejected(
-                f"ap_snapshots 在同一快照日 {sd_key} 混用了 full 与 partial，请拆分或统一覆盖范围"
-            )
-
     for r in pkg.tables.get("ap_snapshots", []):
         sup_name = str(r.get("supplier_name") or "").strip()
         if not sup_name:
@@ -4039,10 +4192,9 @@ def _map_to_std(
             if sup_code_raw
             else f"SUP-{hashlib.sha1(sup_name.encode('utf-8')).hexdigest()[:12]}"
         )
-        ap_scope = str(r.get("snapshot_scope") or "full").strip().lower() or "full"
-        if ap_scope not in ("full", "partial"):
-            raise ImportRejected(f"ap_snapshots.snapshot_scope 非法: {ap_scope!r}")
         ap_bal = parse_cents(r["balance"], "ap_snapshots.balance")
+        ap_day = _to_date_str(r["snapshot_date"], "ap_snapshots.snapshot_date")
+        ap_scope = editions.add("ap", ap_day, r, sup_code, ap_bal)
         pay_raw = _opt_nonneg_cents(r, "payable", "ap_snapshots.payable")
         pre_raw = _opt_nonneg_cents(r, "prepayment", "ap_snapshots.prepayment")
         gross_conflict = False
@@ -4092,16 +4244,18 @@ def _map_to_std(
         brand_code = str(r.get("brand_code") or "").strip() or None
         ap_inserted = session.execute(
             text(
-                "INSERT INTO std_ap_snapshots"
+                "INSERT INTO std_ap_snapshots AS old"
                 " (tenant_id, snapshot_date, snapshot_scope, supplier_code, supplier_name,"
                 "  party_key, brand_code, balance_cents, payable_cents, prepayment_cents,"
                 "  overdue_cents, due_7d_cents, due_30d_cents, due_later_cents,"
-                "  due_unknown_cents, maturity_source, batch_id)"
+                "  due_unknown_cents, maturity_source, batch_id, source_system, cutoff_at)"
                 " VALUES (:t, :sd, :scope, :scode, :sname,"
                 "         :pkey, :brand, :bal, :pay, :pre,"
-                "         :dov, :d7, :d30, :dlater, :dunk, :msrc, :b)"
+                "         :dov, :d7, :d30, :dlater, :dunk, :msrc, :b, :src, :cut)"
                 " ON CONFLICT (tenant_id, snapshot_date, supplier_code)"
                 " DO UPDATE SET snapshot_scope = EXCLUDED.snapshot_scope,"
+                "               source_system=EXCLUDED.source_system,"
+                "               cutoff_at=EXCLUDED.cutoff_at,legacy_scope=false,"
                 "               supplier_name = EXCLUDED.supplier_name,"
                 "               party_key = EXCLUDED.party_key,"
                 "               brand_code = EXCLUDED.brand_code,"
@@ -4116,11 +4270,15 @@ def _map_to_std(
                 "               maturity_source = EXCLUDED.maturity_source,"
                 "               batch_id = EXCLUDED.batch_id,"
                 "               synced_at = now()"
+                " WHERE (EXCLUDED.cutoff_at, EXCLUDED.batch_id) >="
+                "       (old.cutoff_at, COALESCE(old.batch_id,0))"
                 " RETURNING (xmax = 0) AS inserted"
             ),
             {
                 "t": t,
-                "sd": _to_date_str(r["snapshot_date"], "ap_snapshots.snapshot_date"),
+                "sd": ap_day,
+                "src": src,
+                "cut": pkg.data_cutoff_at,
                 "scope": ap_scope,
                 "scode": sup_code,
                 "sname": sup_name,
@@ -4140,6 +4298,8 @@ def _map_to_std(
         ).scalar()
         if not ap_inserted:
             _record_skip("ap_snapshots")
+
+    editions.publish()
 
     purchases: dict[str, int] = {}
     old_purchases: set[str] = set()

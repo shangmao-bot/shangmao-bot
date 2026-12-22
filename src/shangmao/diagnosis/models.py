@@ -508,16 +508,12 @@ _POSTURE_REFERENCE_NOTES: dict[BusinessPosture, str] = {
     "unspecified": (
         "未预设当季经营姿态，防守与进攻双路径等权重呈现，请老板结合现金水位与市场目标拍板。"
     ),
-    "balanced": (
-        "当前经营姿态为「均衡（balanced）」：参考在封顶敞口内兼顾回款安全与旺季保位。"
-    ),
+    "balanced": ("当前经营姿态为「均衡（balanced）」：参考在封顶敞口内兼顾回款安全与旺季保位。"),
     "defensive": (
-        "当前经营姿态为「防守保现金（defensive）」："
-        "参考偏向防守路径，仍保留进攻路径供例外拍板。"
+        "当前经营姿态为「防守保现金（defensive）」：参考偏向防守路径，仍保留进攻路径供例外拍板。"
     ),
     "offensive": (
-        "当前经营姿态为「进攻抢增长（offensive）」："
-        "参考偏向受控进攻路径，仍须死守止损红线。"
+        "当前经营姿态为「进攻抢增长（offensive）」：参考偏向受控进攻路径，仍须死守止损红线。"
     ),
 }
 
@@ -657,6 +653,7 @@ class DiagnosisReport:
     risk_growth_dual_path: RiskGrowthDualPath | None = None
     six_dimensions_covered: tuple[str, ...] = ()
     missing_data_blindspots: tuple[str, ...] = ()
+    local_model_diagnosis: dict[str, Any] | None = None
     llm_narrative: str | None = None
     llm_narrative_fallback_reason: str | None = None
     read_only: Literal[True] = True
@@ -803,9 +800,7 @@ class DiagnosisReport:
             "case_evidence": {
                 "items": [e.to_dict() for e in self.case_evidence],
                 "unmapped_records": [u.to_dict() for u in self.unmapped_records],
-                "retrieved_mechanism_cases": [
-                    c.to_dict() for c in self.retrieved_mechanism_cases
-                ],
+                "retrieved_mechanism_cases": [c.to_dict() for c in self.retrieved_mechanism_cases],
             },
             "strongest_alternative": self.strongest_alternative.to_dict(),
             "competing_hypotheses": [h.to_dict() for h in self.competing_hypotheses],
@@ -821,6 +816,9 @@ class DiagnosisReport:
             ),
             "six_dimensions_covered": list(self.six_dimensions_covered),
             "missing_data_blindspots": list(self.missing_data_blindspots),
+            "local_model_diagnosis": (
+                dict(self.local_model_diagnosis) if self.local_model_diagnosis else None
+            ),
             "verified_summary_text": self.render_verified_summary_text(),
             "llm_narrative": self.llm_narrative,
             "llm_narrative_fallback_reason": self.llm_narrative_fallback_reason,

@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -40,6 +41,7 @@ from shangmao.diagnosis.flywheel import (
     FeedbackRecord,
     OutcomeStatus,
     TimeSplitBacktestItem,
+    ToolIncubationProposal,
     _scrub_blindspot_text,
     build_snapshot_from_report,
     evaluate_promotion_gate,
@@ -47,8 +49,20 @@ from shangmao.diagnosis.flywheel import (
     synthesize_candidate_learning,
     synthesize_tool_incubation_proposals,
 )
+from shangmao.diagnosis.learning_evidence import (
+    CASES,
+    EVALUATION_VERSION,
+    THRESHOLD,
+    LearningRun,
+    fingerprint,
+    latest_run,
+    learning_windows,
+    ledger_version,
+    lock_learning,
+)
 from shangmao.diagnosis.models import DiagnosisReport
 from shangmao.eval_v2.fluff_lint import lint_media_fluff
+from shangmao.reconcile.snapshots import balance_snapshot, customer_ar
 
 FLYWHEEL_STAFF_ROLES: frozenset[str] = frozenset({"boss", "admin", "finance", "ops"})
 BOSS_APPROVAL_ROLES: frozenset[str] = frozenset({"boss", "admin"})
@@ -89,6 +103,23 @@ def _bump_minor_version(ver: str) -> str:
     if not m:
         return "1.1.0"
     return f"{int(m.group(1))}.{int(m.group(2)) + 1}.0"
+
+
+def _next_policy_version(session: Session, tenant_id: str, skill: str, base: str) -> str:
+    """回滚只改变生效版本。已签认的版本号和原始提案关联永不复用。"""
+    used = set(
+        session.scalars(
+            text(
+                "SELECT version FROM diag_skill_policy_versions"
+                " WHERE tenant_id=:t AND skill_id=:skill"
+            ),
+            {"t": tenant_id, "skill": skill},
+        )
+    )
+    target = _bump_minor_version(base)
+    while target in used:
+        target = _bump_minor_version(target)
+    return target
 
 
 def _clamp_decimal(raw: Any, *, default: Decimal, lo: Decimal, hi: Decimal) -> Decimal:
@@ -617,25 +648,13 @@ def backfill_diagnosis_outcomes_db(
             "latest_ar_balance_cents"
         )
         if base_ar_raw is not None:
-            ar_row = (
-                session.execute(
-                    text(
-                        """
-                        SELECT snapshot_date, SUM(balance_cents) AS bal
-                        FROM std_ar_snapshots
-                        WHERE tenant_id = :t
-                          AND customer_id = ANY(:cids)
-                          AND snapshot_date > :d0 AND snapshot_date <= :d1
-                        GROUP BY snapshot_date
-                        ORDER BY snapshot_date DESC LIMIT 1
-                        """
-                    ),
-                    {"t": tenant_id, "cids": cids, "d0": outcome_start, "d1": win_end},
-                )
-                .mappings()
-                .first()
-            )
-            if ar_row is not None and int(ar_row["bal"]) < int(base_ar_raw):
+            ar_row = customer_ar(session, tenant_id, cids, win_end)
+            if (
+                ar_row is not None
+                and ar_row["snapshot_date"] > outcome_start
+                and balance_snapshot(session, tenant_id, win_end).current is not None
+                and int(ar_row["bal"]) < int(base_ar_raw)
+            ):
                 ar_dropped = True
                 ar_snap_date = ar_row["snapshot_date"]
 
@@ -875,7 +894,7 @@ def _run_erp_threshold_horse_race_db(
       距末单天数；
     - 用 (cutoff_date, cutoff_date + horizon_days] 的真实未来订单验证：被标为“超期停购”的门店
       是否真的持续未下单（真阳性）还是很快自然复购（误报）；
-    - 同场对比基线倍数（当前已生效值，默认 1.5）与候选网格 [1.5, 1.8, 2.0, 2.2]。
+    - 同场对比基线倍数（当前已生效值，默认 1.5）与候选网格 [1.3, 1.5, 1.8, 2.0, 2.2]。
     """
     outcome_end = cutoff_date + timedelta(days=max(7, int(horizon_days)))
     lookback_start = cutoff_date - timedelta(days=180)
@@ -889,6 +908,7 @@ def _run_erp_threshold_horse_race_db(
         hi=Decimal("2.5"),
     )
 
+    windows = learning_windows(session, tenant_id, lookback_start, cutoff_date, outcome_end)
     # 1) 严格 cutoff_date 及之前的门店订单日期序列（CTE 预聚合替代相关子查询）
     hist_rows = (
         session.execute(
@@ -992,10 +1012,16 @@ def _run_erp_threshold_horse_race_db(
         .all()
     )
 
-    # 筛选具备 >= 3 笔历史有效单的活跃老店
+    # 间隔按不同交易日计算。未核观察窗没有停购标签，也不参加阈值筛选。
+    insufficient_history = 0
+    unknown = 0
     eval_samples: list[tuple[str, Decimal, int, bool]] = []
     for ck, dates in by_store.items():
         if len(dates) < 3:
+            insufficient_history += 1
+            continue
+        if not windows["covered"]:
+            unknown += 1
             continue
         gaps = sorted((dates[i] - dates[i - 1]).days for i in range(1, len(dates)))
         mid = len(gaps) // 2
@@ -1010,8 +1036,22 @@ def _run_erp_threshold_horse_race_db(
         actually_stalled = ck not in post_set
         eval_samples.append((ck, med_gap, days_since, actually_stalled))
 
-    if len(eval_samples) < min_stores:
+    observations = {
+        "windows": windows,
+        "min_stores": min_stores,
+        "observed_stores": len(by_store),
+        "excluded_stores": insufficient_history + unknown,
+        "exclusions": {
+            "fewer_than_three_sale_dates": insufficient_history,
+            "incomplete_window": unknown,
+        },
+        "stalled_stores": sum(1 for *_, stalled in eval_samples if stalled),
+        "repurchased_stores": sum(1 for *_, stalled in eval_samples if not stalled),
+    }
+    if not eval_samples or len(eval_samples) < min_stores:
+        why = "，".join(windows["exclusion_reasons"])
         return {
+            **observations,
             "skill_id": "apparent_churn_hidden_blocker",
             "baseline_version": active_policy.version,
             "baseline_multiplier": str(base_mult),
@@ -1022,7 +1062,8 @@ def _run_erp_threshold_horse_race_db(
             "winner_multiplier": None,
             "scoreboard": [],
             "reason": (
-                f"可评估老店仅 {len(eval_samples)} 家"
+                (why + "。" if why else "")
+                + f"排除 {insufficient_history + unknown} 家，可评估老店仅 {len(eval_samples)} 家"
                 f"（低于最小门槛 {min_stores} 家），拒绝假通过。"
             ),
         }
@@ -1095,6 +1136,7 @@ def _run_erp_threshold_horse_race_db(
     best = winners[0] if winners else None
 
     return {
+        **observations,
         "skill_id": "apparent_churn_hidden_blocker",
         "baseline_version": active_policy.version,
         "baseline_multiplier": str(base_mult),
@@ -1102,6 +1144,7 @@ def _run_erp_threshold_horse_race_db(
         "outcome_end": outcome_end.isoformat(),
         "evaluated_stores": len(eval_samples),
         "gate_status": "passed" if best is not None else "failed",
+        "action_comparison": "not_comparable",
         "winner_multiplier": best["multiplier"] if best is not None else None,
         "baseline_score": base_score,
         "winner_score": best,
@@ -1110,9 +1153,10 @@ def _run_erp_threshold_horse_race_db(
             f"历史时间切分回测 {len(eval_samples)} 家老店：候选倍数 {best['multiplier']} "
             f"（F1={best['f1']}，误报率={best['false_positive_rate']}）优于当前基线 "
             f"{base_mult}（F1={base_score['f1']}，误报率={base_score['false_positive_rate']}）。"
+            "预测口径不退化，经营改善未验证。"
             if best is not None
             else f"历史时间切分回测 {len(eval_samples)} 家老店：当前基线倍数 {base_mult} "
-            "已是最优或无候选严格跑赢，建议保持现状。"
+            "没有候选严格跑赢，建议保持现状。经营改善未验证。"
         ),
     }
 
@@ -1146,7 +1190,6 @@ def _persist_backtest_run(
                 :cut, :tb, :gs, :ec,
                 CAST(:mj AS jsonb), CAST(:cpj AS jsonb), :da
             )
-            ON CONFLICT (tenant_id, run_id) DO NOTHING
             """
         ),
         {
@@ -1219,6 +1262,339 @@ def _persist_learning_proposal(
     return res is not None
 
 
+def _threshold_run(
+    session: Session,
+    tenant_id: str,
+    as_of: date,
+    horizon: int,
+    minimum: int,
+) -> LearningRun:
+    cut = as_of - timedelta(days=max(7, horizon))
+    start = cut - timedelta(days=180)
+    version = ledger_version(session, tenant_id, start, as_of)
+    race = _run_erp_threshold_horse_race_db(
+        session, tenant_id, cutoff_date=cut, horizon_days=horizon, min_stores=minimum
+    )
+    skill = str(race["skill_id"])
+    current = load_active_skill_policy_db(session, tenant_id, skill)
+    if version != ledger_version(session, tenant_id, start, as_of):
+        raise ValueError("回测期间单据或覆盖已变更，请重新计算")
+    base = current.version
+    target = _next_policy_version(session, tenant_id, skill, base)
+    winner = race["winner_multiplier"]
+    status = None
+    title = summary = ""
+    gates: dict[str, Any] = {}
+    payload: dict[str, Any] = {}
+    if race["gate_status"] == "passed" and winner is not None:
+        title = f"老店假流失超期倍数调优 {race['baseline_multiplier']} → {winner}"
+        old, new = race["baseline_score"], race["winner_score"]
+        summary = (
+            f"历史回测 {race['evaluated_stores']} 家，排除 {race['excluded_stores']} 家。"
+            f"F1 从 {old['f1']} 变为 {new['f1']}，误报率从 {old['false_positive_rate']} "
+            f"变为 {new['false_positive_rate']}。仅比较预测，经营改善未验证。"
+            f"签认后生效，可回滚至 {base}。"
+        )
+        payload = {
+            "params": {"overdue_gap_multiplier": winner},
+            "previous_params": {"overdue_gap_multiplier": race["baseline_multiplier"]},
+            "backtest_summary": race,
+        }
+        improved = (
+            race["evaluated_stores"] >= minimum
+            and Decimal(new["f1"]) >= Decimal(old["f1"])
+            and Decimal(new["false_positive_rate"]) <= Decimal(old["false_positive_rate"])
+        )
+        bounded = Decimal("1.2") <= Decimal(winner) <= Decimal("2.5") and Decimal(
+            new["recall"]
+        ) >= Decimal(old["recall"]) - Decimal("0.05")
+        clean = not contains_sensitive_sales_keys(payload)
+        gates = {
+            "gate_1_time_split_backtest": improved,
+            "gate_2_param_bounds_and_recall_guard": bounded,
+            "gate_3_safety_and_desensitized": clean,
+            "gate_4_human_signoff_pending": True,
+            "regression_status": "not_run",
+        }
+        status = "pending_human_promotion" if improved and bounded and clean else "rejected"
+    return LearningRun(
+        THRESHOLD,
+        skill,
+        base,
+        target,
+        cut,
+        as_of,
+        minimum,
+        version,
+        {**race, "baseline_params_version": fingerprint(current.params)},
+        payload,
+        gates,
+        title,
+        summary,
+        status,
+    )
+
+
+def _case_input_version(
+    session: Session,
+    tenant_id: str,
+    skill: str,
+    day: date,
+    snapshots: list[DiagnosisSnapshot],
+    feedbacks: list[FeedbackRecord],
+    dates: dict[str, date | None],
+) -> str:
+    relevant = [s for s in snapshots if s.skill_id == skill]
+    ids = {s.snapshot_id for s in relevant}
+    start = min((s.as_of_date for s in relevant), default=day)
+    return fingerprint(
+        [
+            ledger_version(session, tenant_id, start, day),
+            [s.to_dict() for s in relevant],
+            [(f.to_dict(), dates.get(f.feedback_id)) for f in feedbacks if f.snapshot_id in ids],
+        ]
+    )
+
+
+def _case_run(
+    session: Session,
+    tenant_id: str,
+    sid: str,
+    as_of_date: date,
+    min_feedback_samples: int,
+    snapshots: list[DiagnosisSnapshot],
+    feedbacks: list[FeedbackRecord],
+    outcome_dates: dict[str, date | None],
+) -> LearningRun:
+    sk_snaps = [s for s in snapshots if s.skill_id == sid]
+    keys = {s.snapshot_id for s in sk_snaps}
+    sk_fbs = [fb for fb in feedbacks if fb.snapshot_id in keys]
+    evaluated_fbs = [fb for fb in sk_fbs if fb.outcome_status != "pending"]
+    active_pol = load_active_skill_policy_db(session, tenant_id, sid)
+    next_ver = _next_policy_version(session, tenant_id, sid, active_pol.version)
+    pair_snaps = {s.snapshot_id: s for s in sk_snaps}
+    # 严格选择使 observation_date <= cutoff < outcome_date 成立的切分日
+    valid_pairs: list[tuple[DiagnosisSnapshot, FeedbackRecord, date]] = []
+    for fb in evaluated_fbs:
+        sp = pair_snaps.get(fb.snapshot_id)
+        od = outcome_dates.get(fb.feedback_id)
+        if (
+            sp is not None
+            and od is not None
+            and od > sp.as_of_date
+            and sp.as_of_date <= as_of_date
+            and od <= as_of_date
+        ):
+            valid_pairs.append((sp, fb, od))
+
+    # 因果滚动时间切分（Walk-Forward）：全部满足 observation_date < outcome_date 的样本均参与，
+    # 仅允许引用早于当条 observation_date 的历史改判经验（严防跨样本/未来信息泄露）
+    fb_cutoff = max((sp.as_of_date for sp, _fb, _od in valid_pairs), default=as_of_date)
+    eligible_pairs = list(valid_pairs)
+
+    eligible_fbs = [fb for _sp, fb, _od in eligible_pairs]
+    # 严格因果前向验证（Walk-Forward）：仅使用严格早于观测日且非同快照的改判经验，杜绝自泄露
+    reclass_history: list[tuple[date, str, str, str, str]] = [
+        (
+            fb.recorded_date,
+            fb.feedback_id,
+            sp.snapshot_id,
+            sp.predicted_fault_stage,
+            fb.actual_fault_stage,
+        )
+        for sp, fb, _od in valid_pairs
+        if fb.decision == "reclassified" and fb.actual_fault_stage
+    ]
+    reclass_map: dict[str, str] = {}
+    bt_items: list[TimeSplitBacktestItem] = []
+    for sp, fb, od in eligible_pairs:
+        # 采纳或复购不证明诊断原因正确。只有独立改判或有实据的误报才有真值。
+        gt_stage = None
+        if fb.decision == "reclassified":
+            gt_stage = fb.actual_fault_stage
+        elif fb.outcome_status == "false_positive" and fb.verified_doc_ref:
+            gt_stage = "none_detected"
+        gt_should_act = (
+            None if not gt_stage else gt_stage not in {"none_detected", "pending_verification"}
+        )
+        base_acted = sp.predicted_action_kind != "hold_no_action"
+        prior_remap = next(
+            (
+                act_st
+                for rec_d, fid_prev, sid_prev, pred_st, act_st in reclass_history
+                if rec_d < sp.as_of_date
+                and sid_prev != sp.snapshot_id
+                and fid_prev != fb.feedback_id
+                and pred_st == sp.predicted_fault_stage
+            ),
+            None,
+        )
+        if prior_remap is not None:
+            cand_stage = prior_remap
+            cand_acted = cand_stage not in {"none_detected", "pending_verification"}
+            reclass_map[sp.predicted_fault_stage] = prior_remap
+        else:
+            cand_stage = sp.predicted_fault_stage
+            cand_acted = base_acted
+        adopted = fb.decision == "adopted" and base_acted
+        measured = (
+            adopted and bool(fb.verified_doc_ref) and fb.outcome_status in {"improved", "no_change"}
+        )
+        bt_items.append(
+            TimeSplitBacktestItem(
+                item_id=fb.feedback_id,
+                observation_date=sp.as_of_date,
+                outcome_date=od,
+                ground_truth_fault_stage=gt_stage,
+                ground_truth_should_act=gt_should_act,
+                baseline_fault_stage=sp.predicted_fault_stage,
+                baseline_acted=base_acted,
+                candidate_fault_stage=cand_stage,
+                candidate_acted=cand_acted,
+                baseline_action_taken=adopted,
+                baseline_outcome_improved=fb.outcome_status == "improved" if measured else None,
+                candidate_action_taken=False,
+                candidate_outcome_improved=None,
+            )
+        )
+
+    bt_rep = run_time_split_backtest(
+        sid,
+        bt_items,
+        cutoff_date=fb_cutoff,
+        min_samples=min_feedback_samples,
+        data_authenticity=sk_snaps[0].data_authenticity if sk_snaps else "simulated",
+        rolling_walk_forward=True,
+        as_of_date=as_of_date,
+    )
+
+    pack = synthesize_candidate_learning(
+        sk_snaps,
+        eligible_fbs,
+        skill_id=sid,
+        source_version=active_pol.version,
+        target_version=next_ver,
+    )
+    gate = evaluate_promotion_gate(pack, backtest_report=bt_rep)
+    payload = {
+        "params": {
+            "candidate_case_count": len(pack.candidate_cases),
+            "learned_stage_remaps": reclass_map,
+        },
+        "learning_pack": pack.to_dict(),
+    }
+    status = None
+    if pack.candidate_cases or bt_rep.gate_status != "insufficient_data":
+        status = (
+            "pending_human_promotion"
+            if gate.promotion_status == "ready_for_human_approval"
+            else "blocked_insufficient_data"
+        )
+    version = _case_input_version(
+        session, tenant_id, sid, as_of_date, sk_snaps, sk_fbs, outcome_dates
+    )
+    return LearningRun(
+        CASES,
+        sid,
+        active_pol.version,
+        next_ver,
+        fb_cutoff,
+        as_of_date,
+        min_feedback_samples,
+        version,
+        {**bt_rep.to_dict(), "baseline_params_version": fingerprint(active_pol.params)},
+        payload,
+        gate.to_dict(),
+        f"{sid} 经验反例学习包（{active_pol.version} → {next_ver}）",
+        f"预测回测有效样本 {bt_rep.sample_count} 条，提炼 {len(pack.candidate_cases)} 条脱敏案例。"
+        "经营改善未验证。案例只供提出假设，不覆写账本数字。",
+        status,
+    )
+
+
+def _record_run(
+    session: Session, tenant_id: str, draft: LearningRun, triggered_by: str, role: str
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """只追加回测记录。同样的证据重用上一版，失败和待核也保留替代关系。"""
+    current = latest_run(session, tenant_id, draft.skill, draft.kind)
+    historical = bool(
+        current and current["metrics_json"]["evidence"]["as_of_date"] > str(draft.as_of)
+    )
+    prev = (
+        latest_run(session, tenant_id, draft.skill, draft.kind, until=draft.as_of)
+        if historical
+        else current
+    )
+    evidence = draft.evidence(tenant_id)
+    if prev and prev["metrics_json"]["evidence"] == evidence:
+        return {"run_id": prev["run_id"], **prev["metrics_json"]}, None
+    old = prev["run_id"] if prev else None
+    run_id, pid = draft.keys(tenant_id, old)
+    report = {**draft.metrics, "evidence": evidence, "supersedes_run_id": old}
+    _persist_backtest_run(
+        session,
+        tenant_id,
+        run_id=run_id,
+        skill_id=draft.skill,
+        baseline_version=draft.baseline,
+        candidate_version=draft.candidate,
+        cutoff_date=draft.cutoff,
+        triggered_by=triggered_by,
+        gate_status=draft.metrics["gate_status"],
+        evaluated_count=draft.count,
+        metrics=report,
+        candidate_params=draft.payload.get("params", {}),
+        data_authenticity=draft.metrics.get("data_authenticity", "erp_plus_terminal_live"),
+    )
+    result = {"run_id": run_id, **report}
+    if historical:
+        return result, None
+    # 运营和财务无权 UPDATE 提案。签认卡和审批始终以最新回测和实时证据为准，
+    # 不依赖是否能更新旧状态。已签认、已驳回和已回滚的历史决议一律不改。
+    if role in BOSS_APPROVAL_ROLES:
+        session.execute(
+            text("""
+            UPDATE diag_learning_proposals SET status='blocked_insufficient_data',
+                decision_note=:reason,updated_at=now()
+            WHERE tenant_id=:t AND skill_id=:skill AND proposal_kind=:kind
+              AND status='pending_human_promotion'
+        """),
+            {
+                "t": tenant_id,
+                "skill": draft.skill,
+                "kind": draft.kind,
+                "reason": f"回测已替代，原提案失效。当前版本 {run_id}",
+            },
+        )
+    if not draft.status:
+        return result, None
+    inserted = _persist_learning_proposal(
+        session,
+        tenant_id,
+        proposal_id=pid,
+        proposal_kind=draft.kind,
+        skill_id=draft.skill,
+        source_version=draft.baseline,
+        target_version=draft.candidate,
+        title=draft.title,
+        plain_summary=draft.summary,
+        backtest_run_id=run_id,
+        payload=draft.payload,
+        gate_results=draft.gates,
+        status=draft.status,
+    )
+    if not inserted:
+        raise ValueError("新提案编号已占用，回测本轮未入账")
+    return result, {
+        "proposal_id": pid,
+        "proposal_kind": draft.kind,
+        "skill_id": draft.skill,
+        "status": draft.status,
+        "auto_applied": False,
+        "backtest_run_id": run_id,
+    }
+
+
 def run_flywheel_learning_cycle_db(
     session: Session,
     tenant_id: str,
@@ -1235,10 +1611,39 @@ def run_flywheel_learning_cycle_db(
     if role not in FLYWHEEL_STAFF_ROLES:
         raise PermissionError(f"403: 岗位 {role} 无权运行自学习回测飞轮")
 
+    lock_learning(session, tenant_id)
+    with session.begin_nested():
+        return _run_flywheel_learning_cycle_db(
+            session,
+            tenant_id,
+            as_of_date=as_of_date,
+            role=role,
+            triggered_by=triggered_by,
+            min_feedback_samples=min_feedback_samples,
+            min_erp_stores=min_erp_stores,
+            min_incubation_cluster=min_incubation_cluster,
+            erp_horizon_days=erp_horizon_days,
+        )
+
+
+def _run_flywheel_learning_cycle_db(
+    session: Session,
+    tenant_id: str,
+    *,
+    as_of_date: date,
+    role: str = "boss",
+    triggered_by: str = "manual",
+    min_feedback_samples: int = 3,
+    min_erp_stores: int = 4,
+    min_incubation_cluster: int = 3,
+    erp_horizon_days: int = 14,
+) -> dict[str, Any]:
+    """执行完整持续自学习飞轮：实绩回填 → 时间切分回测赛马 → 提案生成（零自动改生产）。"""
+    if role not in FLYWHEEL_STAFF_ROLES:
+        raise PermissionError(f"403: 岗位 {role} 无权运行自学习回测飞轮")
+
     # 1) 客观实绩回填
-    backfill = backfill_diagnosis_outcomes_db(
-        session, tenant_id, as_of_date=as_of_date, role=role
-    )
+    backfill = backfill_diagnosis_outcomes_db(session, tenant_id, as_of_date=as_of_date, role=role)
 
     # 2) 加载全部持久化快照与三态反馈
     snapshots, feedbacks, outcome_dates = _load_persisted_snapshots_and_feedbacks(
@@ -1247,302 +1652,47 @@ def run_flywheel_learning_cycle_db(
     created_proposals: list[dict[str, Any]] = []
     backtest_runs: list[dict[str, Any]] = []
 
-    # 3) 内环 A：真实 ERP 历史时间切分阈值赛马（假流失超期倍数校准）
-    erp_cutoff = as_of_date - timedelta(days=max(7, int(erp_horizon_days)))
-    erp_race = _run_erp_threshold_horse_race_db(
-        session,
-        tenant_id,
-        cutoff_date=erp_cutoff,
-        horizon_days=erp_horizon_days,
-        min_stores=min_erp_stores,
+    # 3) 阈值与案例各有独立的版本链。没有剩余样本也必须使旧版失效。
+    if min_feedback_samples < 1 or min_erp_stores < 1:
+        raise ValueError("回测最小样本数必须为正")
+    drafts = [_threshold_run(session, tenant_id, as_of_date, erp_horizon_days, min_erp_stores)]
+    observed = {fb.snapshot_id for fb in feedbacks if fb.outcome_status != "pending"}
+    case_skills = {s.skill_id for s in snapshots if s.snapshot_id in observed}
+    case_skills.update(
+        session.scalars(
+            text("""
+        SELECT DISTINCT skill_id FROM diag_backtest_runs
+        WHERE tenant_id=:t AND metrics_json->'evidence'->>'kind'='candidate_case_pack'
+          AND metrics_json->'evidence'->>'as_of_date'<=:day
+    """),
+            {"t": tenant_id, "day": str(as_of_date)},
+        )
     )
-    erp_base_ver = str(erp_race["baseline_version"])
-    erp_cand_ver = _bump_minor_version(erp_base_ver)
-    erp_run_id = f"BT-ERP-CHURN-{erp_cutoff.isoformat()}-{erp_base_ver}"
-    cand_params = (
-        {"overdue_gap_multiplier": erp_race["winner_multiplier"]}
-        if erp_race["winner_multiplier"] is not None
-        else {}
-    )
-    _persist_backtest_run(
-        session,
-        tenant_id,
-        run_id=erp_run_id,
-        skill_id="apparent_churn_hidden_blocker",
-        baseline_version=erp_base_ver,
-        candidate_version=erp_cand_ver,
-        cutoff_date=erp_cutoff,
-        triggered_by=triggered_by,
-        gate_status=str(erp_race["gate_status"]),
-        evaluated_count=int(erp_race["evaluated_stores"]),
-        metrics=erp_race,
-        candidate_params=cand_params,
-    )
-    backtest_runs.append({"run_id": erp_run_id, **erp_race})
-
-    if erp_race["gate_status"] == "passed" and erp_race["winner_multiplier"] is not None:
-        prop_id = f"PROP-THRESH-CHURN-{erp_cutoff.isoformat()}-{erp_cand_ver}"
-        title = (
-            f"老店假流失超期倍数调优：{erp_race['baseline_multiplier']} → "
-            f"{erp_race['winner_multiplier']}"
-        )
-        plain = (
-            f"在 {erp_race['evaluated_stores']} 家真实历史老店的时间切分盲测中，"
-            f"将超期倍数从 {erp_race['baseline_multiplier']} 调为 {erp_race['winner_multiplier']} "
-            f"后，F1 由 {erp_race['baseline_score']['f1']} 提至 {erp_race['winner_score']['f1']}，"
-            f"误报率由 {erp_race['baseline_score']['false_positive_rate']} 变为 "
-            f"{erp_race['winner_score']['false_positive_rate']}。"
-            f"签认后生效，支持一键回滚至 {erp_base_ver}。"
-        )
-        win_mult_d = Decimal(str(erp_race["winner_multiplier"]))
-        base_score = erp_race["baseline_score"]
-        win_score = erp_race["winner_score"]
-        gate_1_ok = (
-            erp_race["gate_status"] == "passed"
-            and int(erp_race["evaluated_stores"]) >= int(min_erp_stores)
-            and float(win_score["f1"]) >= float(base_score["f1"])
-            and float(win_score["false_positive_rate"])
-            <= float(base_score["false_positive_rate"])
-        )
-        gate_2_ok = (
-            Decimal("1.2") <= win_mult_d <= Decimal("2.5")
-            and float(win_score["recall"]) >= float(base_score["recall"]) - 0.05
-        )
-        proposal_payload = {
-            "params": {"overdue_gap_multiplier": erp_race["winner_multiplier"]},
-            "previous_params": {"overdue_gap_multiplier": erp_race["baseline_multiplier"]},
-            "backtest_summary": erp_race,
-        }
-        gate_3_ok = not contains_sensitive_sales_keys(proposal_payload)
-        gate_info = {
-            "gate_1_time_split_backtest": gate_1_ok,
-            "gate_2_regression_zero_break": gate_2_ok,
-            "gate_3_safety_and_desensitized": gate_3_ok,
-            "gate_4_human_signoff_pending": True,
-        }
-        prop_status = (
-            "pending_human_promotion"
-            if (gate_1_ok and gate_2_ok and gate_3_ok)
-            else "rejected"
-        )
-        inserted = _persist_learning_proposal(
-            session,
-            tenant_id,
-            proposal_id=prop_id,
-            proposal_kind="threshold_tuning",
-            skill_id="apparent_churn_hidden_blocker",
-            source_version=erp_base_ver,
-            target_version=erp_cand_ver,
-            title=title,
-            plain_summary=plain,
-            backtest_run_id=erp_run_id,
-            payload=proposal_payload,
-            gate_results=gate_info,
-            status=prop_status,
-        )
-        if inserted:
-            created_proposals.append(
-                {
-                    "proposal_id": prop_id,
-                    "proposal_kind": "threshold_tuning",
-                    "skill_id": "apparent_churn_hidden_blocker",
-                    "status": prop_status,
-                    "auto_applied": False,
-                }
-            )
-
-    # 4) 内环 B：按技能执行「一线反馈 + T+7/14/30 实绩」时间切分回测与错题案例包提炼
-    snaps_by_skill: dict[str, list[DiagnosisSnapshot]] = {}
-    for s in snapshots:
-        snaps_by_skill.setdefault(s.skill_id, []).append(s)
-    snap_skill_map = {s.snapshot_id: s.skill_id for s in snapshots}
-
-    for sid, sk_snaps in sorted(snaps_by_skill.items()):
-        sk_fbs = [fb for fb in feedbacks if snap_skill_map.get(fb.snapshot_id) == sid]
-        evaluated_fbs = [
-            fb
-            for fb in sk_fbs
-            if fb.outcome_status != "pending" and outcome_dates.get(fb.feedback_id) is not None
-        ]
-        if not evaluated_fbs:
-            continue
-        active_pol = load_active_skill_policy_db(session, tenant_id, sid)
-        next_ver = _bump_minor_version(active_pol.version)
-
-        pair_snaps = {s.snapshot_id: s for s in sk_snaps}
-        # 严格选择使 observation_date <= cutoff < outcome_date 成立的切分日
-        valid_pairs: list[tuple[DiagnosisSnapshot, FeedbackRecord, date]] = []
-        for fb in evaluated_fbs:
-            sp = pair_snaps.get(fb.snapshot_id)
-            od = outcome_dates.get(fb.feedback_id)
-            if (
-                sp is not None
-                and od is not None
-                and od > sp.as_of_date
-                and sp.as_of_date <= as_of_date
-                and od <= as_of_date
-            ):
-                valid_pairs.append((sp, fb, od))
-        if not valid_pairs:
-            continue
-
-        # 因果滚动时间切分（Walk-Forward）：全部满足 observation_date < outcome_date 的样本均参与，
-        # 仅允许引用早于当条 observation_date 的历史改判经验（严防跨样本/未来信息泄露）
-        fb_cutoff = min(max(sp.as_of_date for sp, _fb, _od in valid_pairs), as_of_date)
-        eligible_pairs = list(valid_pairs)
-
-        eligible_fbs = [fb for _sp, fb, _od in eligible_pairs]
-        # 严格因果前向验证（Walk-Forward）：仅使用严格早于观测日且非同快照的改判经验，杜绝自泄露
-        reclass_history: list[tuple[date, str, str, str, str]] = [
-            (
-                fb.recorded_date,
-                fb.feedback_id,
-                sp.snapshot_id,
-                sp.predicted_fault_stage,
-                fb.actual_fault_stage,
-            )
-            for sp, fb, _od in valid_pairs
-            if fb.decision == "reclassified" and fb.actual_fault_stage
-        ]
-        reclass_map: dict[str, str] = {}
-        bt_items: list[TimeSplitBacktestItem] = []
-        for sp, fb, od in eligible_pairs:
-            gt_stage = (
-                fb.actual_fault_stage
-                if (fb.decision == "reclassified" and fb.actual_fault_stage)
-                else (
-                    "none_detected"
-                    if fb.outcome_status == "false_positive"
-                    else sp.predicted_fault_stage
-                )
-            )
-            gt_should_act = gt_stage not in {"none_detected", "pending_verification"}
-            base_acted = sp.predicted_action_kind != "hold_no_action"
-            prior_remap = next(
-                (
-                    act_st
-                    for rec_d, fid_prev, sid_prev, pred_st, act_st in reclass_history
-                    if rec_d < sp.as_of_date
-                    and sid_prev != sp.snapshot_id
-                    and fid_prev != fb.feedback_id
-                    and pred_st == sp.predicted_fault_stage
-                ),
-                None,
-            )
-            if prior_remap is not None:
-                cand_stage = prior_remap
-                cand_acted = cand_stage not in {"none_detected", "pending_verification"}
-                cand_improved = cand_stage == gt_stage
-                reclass_map[sp.predicted_fault_stage] = prior_remap
-            else:
-                cand_stage = sp.predicted_fault_stage
-                cand_acted = base_acted
-                cand_improved = fb.outcome_status == "improved"
-            bt_items.append(
-                TimeSplitBacktestItem(
-                    item_id=fb.feedback_id,
-                    observation_date=sp.as_of_date,
-                    outcome_date=od,
-                    ground_truth_fault_stage=gt_stage,
-                    ground_truth_should_act=gt_should_act,
-                    baseline_fault_stage=sp.predicted_fault_stage,
-                    baseline_acted=base_acted,
-                    candidate_fault_stage=cand_stage,
-                    candidate_acted=cand_acted,
-                    candidate_outcome_improved=cand_improved,
-                )
-            )
-
-        bt_rep = run_time_split_backtest(
-            sid,
-            bt_items,
-            cutoff_date=fb_cutoff,
-            min_samples=min_feedback_samples,
-            data_authenticity=sk_snaps[0].data_authenticity,
-            rolling_walk_forward=True,
-        )
-        bt_run_id = f"BT-FB-{sid[:18]}-{fb_cutoff.isoformat()}-{active_pol.version}"
-        _persist_backtest_run(
-            session,
-            tenant_id,
-            run_id=bt_run_id,
-            skill_id=sid,
-            baseline_version=active_pol.version,
-            candidate_version=next_ver,
-            cutoff_date=fb_cutoff,
-            triggered_by=triggered_by,
-            gate_status=bt_rep.gate_status,
-            evaluated_count=bt_rep.sample_count,
-            metrics=bt_rep.to_dict(),
-            candidate_params={"learned_stage_remaps": reclass_map},
-            data_authenticity=bt_rep.data_authenticity,
-        )
-        backtest_runs.append({"run_id": bt_run_id, **bt_rep.to_dict()})
-
-        pack = synthesize_candidate_learning(
-            sk_snaps,
-            eligible_fbs,
-            skill_id=sid,
-            source_version=active_pol.version,
-            target_version=next_ver,
-        )
-        gate_res = evaluate_promotion_gate(
-            pack,
-            backtest_report=bt_rep,
-            regression_passed=True,
-            approved_by=None,
-        )
-        if pack.candidate_cases or bt_rep.gate_status != "insufficient_data":
-            p_status = (
-                "pending_human_promotion"
-                if gate_res.promotion_status == "ready_for_human_approval"
-                else "blocked_insufficient_data"
-            )
-            prop_id = f"PROP-CASE-{sid[:16]}-{fb_cutoff.isoformat()}-{next_ver}"
-            plain_msg = (
-                f"技能 {sid} 汇总 {bt_rep.sample_count} 条实绩验证反馈，沉淀 "
-                f"{len(pack.candidate_cases)} 条脱敏真案/反例"
-                "（hypothesis_only，绝不覆写账本数字）；"
-                f"回测状态={bt_rep.gate_status}，当前状态={p_status}。"
-            )
-            inserted = _persist_learning_proposal(
+    for sid in sorted(case_skills):
+        drafts.append(
+            _case_run(
                 session,
                 tenant_id,
-                proposal_id=prop_id,
-                proposal_kind="candidate_case_pack",
-                skill_id=sid,
-                source_version=active_pol.version,
-                target_version=next_ver,
-                title=f"{sid} 经验反例学习包（{active_pol.version} → {next_ver}）",
-                plain_summary=plain_msg,
-                backtest_run_id=bt_run_id,
-                payload={
-                    "params": {
-                        "candidate_case_count": len(pack.candidate_cases),
-                        "learned_stage_remaps": reclass_map,
-                    },
-                    "learning_pack": pack.to_dict(),
-                },
-                gate_results=gate_res.to_dict(),
-                status=p_status,
+                sid,
+                as_of_date,
+                min_feedback_samples,
+                snapshots,
+                feedbacks,
+                outcome_dates,
             )
-            if inserted:
-                created_proposals.append(
-                    {
-                        "proposal_id": prop_id,
-                        "proposal_kind": "candidate_case_pack",
-                        "skill_id": sid,
-                        "status": p_status,
-                        "auto_applied": False,
-                    }
-                )
+        )
+    for draft in drafts:
+        report, proposal = _record_run(session, tenant_id, draft, triggered_by, role)
+        backtest_runs.append(report)
+        if proposal:
+            created_proposals.append(proposal)
 
     # 5) 外环：高频未覆盖新盲区（支持中文短语 + 英文代号）自动起草新工具孵化提案
     incubs = synthesize_tool_incubation_proposals(
         snapshots, feedbacks, min_cluster_feedbacks=min_incubation_cluster
     )
     for inc in incubs:
-        prop_id = f"PROP-INCUB-{inc.tool_id}-{inc.supporting_feedback_count}"
+        prop_id = _incubation_id(inc)
         inserted = _persist_learning_proposal(
             session,
             tenant_id,
@@ -1562,6 +1712,9 @@ def run_flywheel_learning_cycle_db(
                 "hygiene_ok": inc.hygiene_ok,
                 "hygiene_issues": list(inc.hygiene_issues),
                 "requires_kb_backtest_and_signoff": True,
+                "evaluation_version": EVALUATION_VERSION,
+                "as_of_date": str(as_of_date),
+                "minimum": max(2, min_incubation_cluster),
             },
             status="pending_human_promotion",
         )
@@ -1585,8 +1738,176 @@ def run_flywheel_learning_cycle_db(
         "backtest_runs_count": len(backtest_runs),
         "backtest_runs": backtest_runs,
         "new_proposals_count": len(created_proposals),
+        "new_pending_count": sum(
+            p["status"] == "pending_human_promotion" for p in created_proposals
+        ),
         "new_proposals": created_proposals,
     }
+
+
+def _incubation_id(inc: ToolIncubationProposal) -> str:
+    revision = fingerprint([EVALUATION_VERSION, inc.to_dict()])[:24]
+    return f"PROP-INCUB-{inc.tool_id[:78]}-{revision}"
+
+
+def _approval_issue(session: Session, tenant_id: str, prop: Mapping[str, Any]) -> str | None:
+    """列表和签认共用只读判定。存档通过、旧键、孤立布尔值均不能代替本次重算。"""
+    kind = str(prop["proposal_kind"])
+    gates = prop["gate_results_json"] or {}
+    if kind == "new_tool_incubation":
+        if gates.get("evaluation_version") != EVALUATION_VERSION:
+            return "历史提案暂停签认，请重新核实孵化材料"
+        if gates.get("hygiene_ok") is not True or gates.get("hygiene_issues"):
+            return "孵化材料门禁未通过"
+        # 工具只确认已观察到的改判材料，没有本地策略回测。用最近一次观察
+        # 截止日核对整个反馈组，不能凭静态检查批准已撤销或被替换的材料。
+        latest_day = session.scalar(
+            text(
+                "SELECT max(gate_results_json->>'as_of_date') FROM diag_learning_proposals"
+                " WHERE tenant_id=:t AND skill_id=:skill AND proposal_kind='new_tool_incubation'"
+            ),
+            {"t": tenant_id, "skill": prop["skill_id"]},
+        )
+        try:
+            day = date.fromisoformat(max(gates["as_of_date"], latest_day))
+            minimum = int(gates["minimum"])
+            if minimum < 2:
+                return "孵化材料的最少反馈数无效"
+        except (KeyError, TypeError, ValueError):
+            return "孵化材料缺少观察截止日或样本门槛，暂停签认"
+        snaps, feedbacks, _ = _load_persisted_snapshots_and_feedbacks(
+            session, tenant_id, as_of_date=day
+        )
+        for inc in synthesize_tool_incubation_proposals(
+            snaps, feedbacks, min_cluster_feedbacks=minimum
+        ):
+            if (
+                inc.tool_id == prop["skill_id"]
+                and inc.hygiene_ok
+                and _incubation_id(inc) == prop["proposal_id"]
+                and prop["payload_json"]
+                == {"kb_incubation_payload": inc.to_kb_payload(), "proposal": inc.to_dict()}
+            ):
+                return None
+        return "孵化依据中的一线反馈已变更，原提案失效，请重新运行"
+    rid = prop["backtest_run_id"]
+    if not rid:
+        return "历史提案缺少关联回测版本，已暂停签认"
+    skill = str(prop["skill_id"])
+    saved = latest_run(session, tenant_id, skill, kind)
+    if not saved or saved["run_id"] != rid:
+        return "关联回测缺少版本证据或已被替代，原提案失效"
+    if saved["gate_status"] != "passed":
+        return "当前回测未通过，提案失效"
+    metrics = saved["metrics_json"]
+    evidence = metrics["evidence"]
+    if evidence.get("evaluation_version") != EVALUATION_VERSION:
+        return "历史回测口径已变更，请重新运行"
+    try:
+        day = date.fromisoformat(evidence["as_of_date"])
+        minimum = int(evidence["minimum"])
+        if minimum < 1:
+            return "回测样本门槛无效"
+        if kind == THRESHOLD:
+            draft = _threshold_run(
+                session, tenant_id, day, (day - saved["cutoff_date"]).days, minimum
+            )
+        elif kind == CASES:
+            draft = _case_run(
+                session,
+                tenant_id,
+                skill,
+                day,
+                minimum,
+                *_load_persisted_snapshots_and_feedbacks(session, tenant_id, as_of_date=day),
+            )
+        else:
+            return "未知回测类型"
+    except (ValueError, TypeError, KeyError, OverflowError):
+        return "当前回测证据不完整或发生变化，请重算"
+    previous = metrics.get("supersedes_run_id")
+    if (
+        draft.status != "pending_human_promotion"
+        or draft.metrics["gate_status"] != "passed"
+        or draft.skill != skill
+        or draft.cutoff != saved["cutoff_date"]
+        or draft.baseline != saved["baseline_version"]
+        or draft.baseline != prop["source_version"]
+        or draft.candidate != saved["candidate_version"]
+        or draft.candidate != prop["target_version"]
+        or draft.count != saved["evaluated_count"]
+        or metrics
+        != {**draft.metrics, "evidence": draft.evidence(tenant_id), "supersedes_run_id": previous}
+        or draft.payload.get("params") != saved["candidate_params_json"]
+        or draft.payload != prop["payload_json"]
+        or draft.gates != gates
+        or draft.keys(tenant_id, previous) != (rid, prop["proposal_id"])
+    ):
+        return "当前回测单据、覆盖、候选或评价结果已变化，原提案失效，请重新运行"
+    return None
+
+
+def _display_proposal(prop: Mapping[str, Any], issue: str | None) -> dict[str, Any]:
+    gates = dict(prop["gate_results_json"] or {})
+    legacy = "gate_2_regression_zero_break" in gates or (
+        "gate_regression_ok" in gates and "regression_status" not in gates
+    )
+    if legacy:
+        # 只还原实际做过的检查，不把旧版常量显示成通过。
+        if "gate_2_regression_zero_break" in gates:
+            gates["gate_2_param_bounds_and_recall_guard"] = gates.pop(
+                "gate_2_regression_zero_break"
+            )
+        gates["gate_regression_ok"] = None
+        gates["regression_status"] = "legacy_unverified"
+        gates.pop("reasons", None)
+    status = str(prop["status"])
+    return {
+        "proposal_id": str(prop["proposal_id"]),
+        "proposal_kind": str(prop["proposal_kind"]),
+        "skill_id": str(prop["skill_id"]),
+        "source_version": str(prop["source_version"]),
+        "target_version": str(prop["target_version"]),
+        "title": str(prop["title"]),
+        "plain_summary": "旧版提案的回归结果未核实。" if legacy else str(prop["plain_summary"]),
+        "backtest_run_id": prop["backtest_run_id"],
+        "gate_results": gates,
+        "payload": dict(prop["payload_json"] or {}),
+        "recorded_status": status,
+        "status": "blocked_insufficient_data" if issue else status,
+        "approval_issue": issue,
+        "auto_applied": bool(prop["auto_applied"]),
+        "created_at": prop["created_at"].isoformat(),
+    }
+
+
+def _applied_review(session: Session, tenant_id: str, policy: Mapping[str, Any]) -> str | None:
+    """已签认策略只列示影响，不因回测更新改写、停用或回滚。"""
+    if not policy["promoted_from_proposal_id"]:
+        return None
+    evidence = policy["run_evidence"] or {}
+    if evidence.get("evaluation_version") != EVALUATION_VERSION:
+        return "原签认缺少当前口径的回测版本，请人工复核。"
+    try:
+        day = date.fromisoformat(evidence["as_of_date"])
+        if evidence["kind"] == THRESHOLD:
+            start = policy["cutoff_date"] - timedelta(days=180)
+            current = ledger_version(session, tenant_id, start, day)
+        elif evidence["kind"] == CASES:
+            current = _case_input_version(
+                session,
+                tenant_id,
+                policy["skill_id"],
+                day,
+                *_load_persisted_snapshots_and_feedbacks(session, tenant_id, as_of_date=day),
+            )
+        else:
+            return "原签认的回测类型待核。"
+    except (ValueError, TypeError, KeyError, OverflowError):
+        return "原签认的回测版本待核。"
+    if current != evidence.get("input_version"):
+        return "签认所据的历史单据、覆盖或反馈有变动，需复核已启用版本。"
+    return None
 
 
 def build_boss_evolution_card_db(
@@ -1605,12 +1926,11 @@ def build_boss_evolution_card_db(
                 """
                 SELECT proposal_id, proposal_kind, skill_id, source_version, target_version,
                        title, plain_summary, backtest_run_id, payload_json, gate_results_json,
-                       status, auto_applied, created_at
+                       status, auto_applied, created_at, decision_note
                 FROM diag_learning_proposals
                 WHERE tenant_id = :t
                   AND status IN ('pending_human_promotion', 'blocked_insufficient_data')
-                ORDER BY created_at DESC, id DESC
-                LIMIT 20
+                ORDER BY (status='pending_human_promotion') DESC, id DESC
                 """
             ),
             {"t": tenant_id},
@@ -1622,11 +1942,16 @@ def build_boss_evolution_card_db(
         session.execute(
             text(
                 """
-                SELECT skill_id, version, params_json, promoted_from_proposal_id,
-                       rollback_to_version, approved_by, approved_at
-                FROM diag_skill_policy_versions
-                WHERE tenant_id = :t AND is_active = TRUE
-                ORDER BY skill_id ASC
+                SELECT a.skill_id, a.version, a.params_json, a.promoted_from_proposal_id,
+                       a.rollback_to_version, a.approved_by, a.approved_at,
+                       p.backtest_run_id, r.cutoff_date, r.metrics_json->'evidence' AS run_evidence
+                FROM diag_skill_policy_versions a
+                LEFT JOIN diag_learning_proposals p ON p.tenant_id=a.tenant_id
+                  AND p.proposal_id=a.promoted_from_proposal_id AND p.skill_id=a.skill_id
+                LEFT JOIN diag_backtest_runs r ON r.tenant_id=a.tenant_id
+                  AND r.skill_id=a.skill_id AND r.run_id=p.backtest_run_id
+                WHERE a.tenant_id=:t AND a.is_active
+                ORDER BY a.skill_id
                 """
             ),
             {"t": tenant_id},
@@ -1640,7 +1965,13 @@ def build_boss_evolution_card_db(
                 """
                 SELECT run_id, skill_id, baseline_version, candidate_version,
                        cutoff_date, triggered_by, gate_status, evaluated_count,
-                       metrics_json, created_at
+                       metrics_json, created_at,
+                       CASE WHEN metrics_json->'evidence'->>'kind' IS NOT NULL THEN
+                         row_number() OVER (
+                           PARTITION BY skill_id, metrics_json->'evidence'->>'kind'
+                           ORDER BY metrics_json->'evidence'->>'as_of_date' DESC NULLS LAST, id DESC
+                         ) = 1
+                       END AS latest_version
                 FROM diag_backtest_runs
                 WHERE tenant_id = :t
                 ORDER BY created_at DESC, id DESC
@@ -1676,51 +2007,35 @@ def build_boss_evolution_card_db(
         .one()
     )
 
-    ready_cnt = sum(1 for p in pending if p["status"] == "pending_human_promotion")
-    blocked_cnt = sum(1 for p in pending if p["status"] == "blocked_insufficient_data")
+    ready: list[dict[str, Any]] = []
+    blocked: list[dict[str, Any]] = []
+    for p in pending:
+        issue: str | None
+        if p["status"] == "blocked_insufficient_data":
+            issue = str(p["decision_note"] or "回测样本或签认证据不足")
+        else:
+            issue = _approval_issue(session, tenant_id, dict(p))
+        (blocked if issue else ready).append(_display_proposal(dict(p), issue))
     headline = (
-        f"有 {ready_cnt} 项已过时间切分回测的进化提案待你签认"
-        f"（另有 {blocked_cnt} 项因样本不足自动拦截，绝不自动改生产）。"
-        if ready_cnt > 0
-        else (
-            f"当前暂无待签认升级提案（{blocked_cnt} 项样本不足已自动拦截），"
-            "现有诊断规则保持稳态运行。"
-        )
+        f"待人工签认 {len(ready)} 项，证据不足或已失效 {len(blocked)} 项。系统不会自动启用提案。"
     )
-
     return {
         "headline": headline,
         "can_approve": role in BOSS_APPROVAL_ROLES,
         "auto_applied": False,
         "feedback_stats": {k: int(v or 0) for k, v in fb_stats.items()},
-        "pending_proposals": [
-            {
-                "proposal_id": str(p["proposal_id"]),
-                "proposal_kind": str(p["proposal_kind"]),
-                "skill_id": str(p["skill_id"]),
-                "source_version": str(p["source_version"]),
-                "target_version": str(p["target_version"]),
-                "title": str(p["title"]),
-                "plain_summary": str(p["plain_summary"]),
-                "backtest_run_id": p["backtest_run_id"],
-                "gate_results": dict(p["gate_results_json"] or {}),
-                "payload": dict(p["payload_json"] or {}),
-                "status": str(p["status"]),
-                "auto_applied": bool(p["auto_applied"]),
-                "created_at": (
-                    p["created_at"].isoformat()
-                    if isinstance(p["created_at"], datetime)
-                    else str(p["created_at"])
-                ),
-            }
-            for p in pending
-        ],
+        "pending_proposals": ready,
+        "blocked_proposals": blocked[:20],
+        "blocked_count": len(blocked),
+        "regression_disclosure": "未运行自动化回归套件，无独立回归通过证据。",
         "active_policies": [
             {
                 "skill_id": str(a["skill_id"]),
                 "version": str(a["version"]),
                 "params": dict(a["params_json"] or {}),
                 "promoted_from_proposal_id": a["promoted_from_proposal_id"],
+                "backtest_run_id": a["backtest_run_id"],
+                "review_note": _applied_review(session, tenant_id, dict(a)),
                 "rollback_to_version": a["rollback_to_version"],
                 "approved_by": str(a["approved_by"]),
                 "approved_at": (
@@ -1741,7 +2056,26 @@ def build_boss_evolution_card_db(
                 "triggered_by": str(r["triggered_by"]),
                 "gate_status": str(r["gate_status"]),
                 "evaluated_count": int(r["evaluated_count"]),
-                "summary": str((r["metrics_json"] or {}).get("reason") or ""),
+                "summary": str(
+                    r["metrics_json"].get("reason")
+                    or "；".join(r["metrics_json"].get("reasons") or [])
+                )
+                if r["metrics_json"].get("evidence")
+                else "历史回测缺少数据版本，不能据此签认。",
+                "is_latest_version": r["latest_version"],
+                "supersedes_run_id": r["metrics_json"].get("supersedes_run_id"),
+                "evidence": r["metrics_json"].get("evidence"),
+                "excluded_stores": r["metrics_json"].get("excluded_stores"),
+                "exclusions": r["metrics_json"].get("exclusions"),
+                "action_comparison": r["metrics_json"].get("action_comparison", "not_comparable"),
+                "unknown_truth_count": r["metrics_json"].get("unknown_truth_count"),
+                "baseline_metrics": r["metrics_json"].get("baseline_metrics")
+                if r["metrics_json"].get("evidence")
+                else None,
+                "candidate_metrics": r["metrics_json"].get("candidate_metrics")
+                if r["metrics_json"].get("evidence")
+                else None,
+                "windows": r["metrics_json"].get("windows"),
             }
             for r in runs
         ],
@@ -1749,6 +2083,33 @@ def build_boss_evolution_card_db(
 
 
 def approve_learning_proposal_db(
+    session: Session,
+    tenant_id: str,
+    proposal_id: str,
+    *,
+    approved_by: str,
+    role: str,
+    decision_note: str = "",
+) -> dict[str, Any]:
+    """老板一键签认升级提案：强制校核待审状态，原子切换生效策略并写入一键回滚锚点。"""
+    if role not in BOSS_APPROVAL_ROLES:
+        raise PermissionError(f"403: 仅老板/管理员可签认升级提案（当前岗位：{role}）")
+    if not approved_by.strip():
+        raise ValueError("必须填写明确的签认人标识 approved_by")
+
+    lock_learning(session, tenant_id)
+    with session.begin_nested():
+        return _approve_learning_proposal_db(
+            session,
+            tenant_id,
+            proposal_id,
+            approved_by=approved_by,
+            role=role,
+            decision_note=decision_note,
+        )
+
+
+def _approve_learning_proposal_db(
     session: Session,
     tenant_id: str,
     proposal_id: str,
@@ -1772,7 +2133,7 @@ def approve_learning_proposal_db(
                        gate_results_json, status
                 FROM diag_learning_proposals
                 WHERE tenant_id = :t AND proposal_id = :pid
-                LIMIT 1
+                LIMIT 1 FOR UPDATE
                 """
             ),
             {"t": tenant_id, "pid": proposal_id},
@@ -1785,7 +2146,7 @@ def approve_learning_proposal_db(
     if prop["status"] != "pending_human_promotion":
         raise ValueError(
             f"提案 {proposal_id} 当前状态为 {prop['status']}，"
-            "仅 pending_human_promotion 允许签认升级"
+            "提案已失效或不在待签认集合，仅 pending_human_promotion 允许签认升级"
         )
 
     # 审批时二次独立复核四道门禁（防绕过回测、清空 gate_results_json 或人工改库直接晋级）
@@ -1812,7 +2173,10 @@ def approve_learning_proposal_db(
     if prop_kind in ("threshold_tuning", "candidate_case_pack"):
         trio_a = (
             gate_results.get("gate_backtest_ok") is True
-            and gate_results.get("gate_regression_ok") is True
+            and (
+                gate_results.get("regression_status") == "not_run"
+                or gate_results.get("gate_regression_ok") is True
+            )
             and gate_results.get("gate_hygiene_ok") is True
         )
         trio_b = (
@@ -1820,18 +2184,20 @@ def approve_learning_proposal_db(
                 gate_results.get("gate_1_time_split_backtest") is True
                 or gate_results.get("gate_1_sample_and_improvement") is True
             )
-            and gate_results.get("gate_2_regression_zero_break") is True
+            and (
+                gate_results.get("gate_2_param_bounds_and_recall_guard") is True
+                or gate_results.get("gate_2_regression_zero_break") is True
+            )
             and gate_results.get("gate_3_safety_and_desensitized") is True
         )
         if not (trio_a or trio_b):
             raise ValueError(
                 f"提案 {proposal_id} 缺少必填自动化门禁通过证明"
-                "（须同时满足回测/零回归/脱敏三道门禁为 True），拒绝签认"
+                "（须有回测、候选检查和脱敏记录），拒绝签认"
             )
     elif prop_kind == "new_tool_incubation":
         hyg_ok = (
-            gate_results.get("hygiene_ok") is True
-            or gate_results.get("gate_hygiene_ok") is True
+            gate_results.get("hygiene_ok") is True or gate_results.get("gate_hygiene_ok") is True
         )
         if not hyg_ok or bool(gate_results.get("hygiene_issues")):
             raise ValueError(f"提案 {proposal_id} 缺少脱敏与合规门禁通过证明，拒绝签认")
@@ -1869,9 +2235,10 @@ def approve_learning_proposal_db(
             )
         rollback_anchor = prev.version
         if target_ver == rollback_anchor:
-            raise ValueError(
-                f"非法目标版本号：target_version ({target_ver}) 不得与回滚锚点相同"
-            )
+            raise ValueError(f"非法目标版本号：target_version ({target_ver}) 不得与回滚锚点相同")
+        issue = _approval_issue(session, tenant_id, dict(prop))
+        if issue:
+            raise ValueError(issue)
         # 若此前尚未留存基线版本记录，先补记一条非激活的基线版本方便一键回滚还原原参数
         session.execute(
             text(
@@ -1902,7 +2269,7 @@ def approve_learning_proposal_db(
             {"t": tenant_id, "sid": skill_id},
         )
         merged_params = {**prev.params, **new_params}
-        session.execute(
+        created = session.scalar(
             text(
                 """
                 INSERT INTO diag_skill_policy_versions (
@@ -1913,14 +2280,8 @@ def approve_learning_proposal_db(
                     :t, :sid, :ver, TRUE, CAST(:pj AS jsonb),
                     :pid, :rb, :aby
                 )
-                ON CONFLICT (tenant_id, skill_id, version) DO UPDATE SET
-                    is_active = TRUE,
-                    params_json = EXCLUDED.params_json,
-                    promoted_from_proposal_id = EXCLUDED.promoted_from_proposal_id,
-                    rollback_to_version = EXCLUDED.rollback_to_version,
-                    approved_by = EXCLUDED.approved_by,
-                    approved_at = now(),
-                    deactivated_at = NULL
+                ON CONFLICT (tenant_id, skill_id, version) DO NOTHING
+                RETURNING 1
                 """
             ),
             {
@@ -1933,8 +2294,16 @@ def approve_learning_proposal_db(
                 "aby": approved_by.strip(),
             },
         )
+        if created is None:
+            raise ValueError("候选版本号已被签认，需重新回测")
 
+    else:
+        issue = _approval_issue(session, tenant_id, dict(prop))
+        if issue:
+            raise ValueError(issue)
     gate_results["gate_human_signoff_ok"] = True
+    if "gate_4_human_signoff_pending" in gate_results:
+        gate_results["gate_4_human_signoff_pending"] = False
     session.execute(
         text(
             """
@@ -1954,17 +2323,19 @@ def approve_learning_proposal_db(
             "pid": proposal_id,
             "aby": approved_by.strip(),
             "note": decision_note.strip()[:300],
-            "rb": rollback_anchor,
+            "rb": None if prop_kind == "new_tool_incubation" else rollback_anchor,
             "gj": json.dumps(gate_results, ensure_ascii=False),
         },
     )
+    activated = prop_kind != "new_tool_incubation"
     return {
         "proposal_id": proposal_id,
         "proposal_kind": str(prop["proposal_kind"]),
         "skill_id": skill_id,
-        "status": "promoted_with_rollback_anchor",
-        "active_version": target_ver,
-        "rollback_to_version": rollback_anchor,
+        "status": "promoted_with_rollback_anchor" if activated else "incubation_confirmed",
+        "policy_activated": activated,
+        "active_version": target_ver if activated else None,
+        "rollback_to_version": rollback_anchor if activated else None,
         "approved_by": approved_by.strip(),
     }
 
@@ -1982,6 +2353,7 @@ def reject_learning_proposal_db(
     if role not in BOSS_APPROVAL_ROLES:
         raise PermissionError(f"403: 仅老板/管理员可驳回进化提案（当前岗位：{role}）")
 
+    lock_learning(session, tenant_id)
     res = session.execute(
         text(
             """
@@ -2022,6 +2394,7 @@ def rollback_skill_policy_db(
     if role not in BOSS_APPROVAL_ROLES:
         raise PermissionError(f"403: 仅老板/管理员可执行策略回滚（当前岗位：{role}）")
 
+    lock_learning(session, tenant_id)
     cur = (
         session.execute(
             text(

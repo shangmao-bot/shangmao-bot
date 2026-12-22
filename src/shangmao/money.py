@@ -11,6 +11,20 @@ def round_cents_decimal(value: Decimal | int | str) -> int:
     return int(dec.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
+class CumulativeCents:
+    """按调用方的稳定顺序累计精确金额，分项只取相邻两次取整值之差。"""
+
+    def __init__(self) -> None:
+        self.exact = Decimal(0)
+        self.cents = 0
+
+    def add(self, amount: Decimal) -> int:
+        previous = self.cents
+        self.exact += amount
+        self.cents = round_cents_decimal(self.exact)
+        return self.cents - previous
+
+
 def scenario_yuan_to_cents(value: Decimal | int | float | str) -> int:
     if isinstance(value, bool):
         raise ValueError("情景授信金额无效")

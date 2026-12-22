@@ -144,9 +144,9 @@
       const metaLine = el(
         "div",
         "sub",
-        ar.snapshot_date
+        ar.ar_scope_note || (ar.snapshot_date
           ? `锚定快照日：${ar.snapshot_date}（${ar.snapshot_scope === "full" ? "全量快照" : "局部快照"} · ${ar.row_count || 0} 户）`
-          : "尚未导入客户应收快照",
+          : "尚未导入客户应收快照"),
       );
       metaLine.style.marginBottom = "8px";
       bodyHost.appendChild(metaLine);
@@ -178,6 +178,7 @@
             "sub",
             ar.balance_status === "missing"
               ? "未接入客户应收表，应收余额与账龄均为待核。"
+              : ar.balance_status !== "ready" ? "全司应收和账龄待核，请补齐全量快照。"
               : `应收净余额已核（${fmtMoney(ar.ar_net_balance_cents, fmtYuan)}），自然账龄当前为「待核」（缺失 ${ar.pending_aging_row_count || 0} 户，冲突 ${ar.conflict_aging_row_count || 0} 户），严禁无核销强行倒推。`,
           );
           bodyHost.appendChild(note);
@@ -236,6 +237,7 @@
       return makeCard("应付账款到期节奏与预付款", meta, nodes);
     }
 
+    if (ap.ap_scope_note) nodes.push(el("p", "sub", ap.ap_scope_note));
     const summaryLine = el("div", "");
     summaryLine.style.display = "flex";
     summaryLine.style.flexWrap = "wrap";
@@ -270,7 +272,7 @@
         el(
           "p",
           "sub",
-          `应付往来净额已核（${fmtMoney(ap.ap_net_balance_cents, fmtYuan)}），到期分档当前待核（缺失 ${ap.pending_maturity_row_count || 0} 家，冲突 ${ap.conflict_maturity_row_count || 0} 家）。`,
+          ap.balance_status !== "ready" ? "全司应付和到期节奏待核，请补齐全量快照。" : `应付往来净额已核（${fmtMoney(ap.ap_net_balance_cents, fmtYuan)}），到期分档当前待核（缺失 ${ap.pending_maturity_row_count || 0} 家，冲突 ${ap.conflict_maturity_row_count || 0} 家）。`,
         ),
       );
     }

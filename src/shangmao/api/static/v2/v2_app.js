@@ -531,6 +531,8 @@
       not_computable_unverified_fees: "费用凭证待核",
       not_computable_nonpositive_net_investment: "无正向自费净投入",
       not_computable_missing_baseline: "缺少基期订单",
+      not_computable_incomplete_coverage: "销售或售后覆盖待核",
+      not_computable_review_not_due: "复盘截止日未到",
       not_computable_missing_cost: "成本待核",
       not_computable_empty_window: "窗口无有效订单",
       not_computable_post_review_reversal: "存在跨期红冲",
@@ -542,7 +544,7 @@
     const hsCls = hs === "healthy" ? "p-g" : hs.startsWith("not_computable") ? "p-r" : "p-o";
     const kpis = [
       ["健康状态", pill(label, hsCls)],
-      ["ROI", r.roi == null ? "锁定" : escHtml(String(r.roi))],
+      ["ROI", r.roi_pct == null ? "待核" : escHtml(String(r.roi_pct)) + "%"],
       ["自费净投入（元）", escHtml(fmtCents(r.self_funded_net_investment_cents))],
       ["复盘期毛利增量（元）", escHtml(fmtCents(r.review_uplift_gross_profit_cents))],
       ["复盘期净销售增量（元）", escHtml(fmtCents(r.review_uplift_net_sales_cents))],
@@ -577,12 +579,18 @@
 
   function renderRebateTiers(r) {
     const list = r.ranked_results || [];
+    function referenceRange(x) {
+      if (x.status !== "pending_verification") return "";
+      const endpoint = c => c == null ? "未知" : escHtml(fmtCents(c)) + " 元";
+      const span = pair => Array.isArray(pair) ? pair.map(endpoint).join(" 至 ") : "未知";
+      return `<div class="v2-note">已入账商品净额 ${endpoint(x.known_sales_cents)}。保守至乐观参考区间<br>净销 ${span(x.sales_range_cents)}<br>返利 ${span(x.rebate_range_cents)}</div>`;
+    }
     const chartBox = list.length ? `<div class="v2-chart-card"><h4>多品牌资金统筹排序：每万元占压资金换取返利（元，应计未到账）</h4><div id="ch-rebate-rank" class="v2-chart"></div></div>` : "";
     const rows = list.map((x) =>
-      `<tr><td>${x.capital_efficiency_rank != null ? pill("#" + x.capital_efficiency_rank, "p-g") : "—"}</td><td class="l"><b>${escHtml(x.brand)}</b><div class="v2-note">${escHtml(x.tier_mode)} · ${x.reference_only ? "厂家口径仅参考" : escHtml(x.protocol_basis)}</div></td><td>${pill(x.status, sevCls(x.status))}</td><td>${escHtml(fmtCents(x.achieved_cents))}</td><td>${escHtml(fmtCents(x.gap_cents))}</td><td>${escHtml(fmtCents(x.rebate_delta_cents))}</td><td>${escHtml(fmtCents(x.local_absorbable_cents))}${x.anti_stuffing_cap_breached ? " " + pill("超防窜货上限", "p-r") : ""}</td><td><b>${x.rebate_per_10k_capital != null ? escHtml(x.rebate_per_10k_capital) : "—"}</b></td><td class="l">${escHtml(x.recommendation)}</td></tr>`
+      `<tr><td>${x.capital_efficiency_rank != null ? pill("#" + x.capital_efficiency_rank, "p-g") : "—"}</td><td class="l"><b>${escHtml(x.brand)}</b><div class="v2-note">${escHtml(x.tier_mode)} · ${x.protocol_basis === "erp_net_sales" ? "净销仅参考" : x.reference_only ? "厂家口径仅参考" : escHtml(x.protocol_basis)}</div></td><td>${x.status === "pending_verification" ? pill("待核", "p-o") : x.status === "reference_only_sales_basis" ? pill("净销参考", "p-b") : pill(x.status, sevCls(x.status))}</td><td>${x.status === "pending_verification" ? "待核" : escHtml(fmtCents(x.achieved_cents))}</td><td>${escHtml(fmtCents(x.gap_cents))}</td><td>${escHtml(fmtCents(x.rebate_delta_cents))}</td><td>${escHtml(fmtCents(x.local_absorbable_cents))}${x.anti_stuffing_cap_breached ? " " + pill("超防窜货上限", "p-r") : ""}</td><td><b>${x.rebate_per_10k_capital != null ? escHtml(x.rebate_per_10k_capital) : "—"}</b></td><td class="l">${escHtml(x.recommendation)}${referenceRange(x)}</td></tr>`
     ).join("");
     const tbl = rows
-      ? `<div class="tw"><table><thead><tr><th>统筹排序</th><th class="l">品牌/口径</th><th>状态</th><th>已达标(元)</th><th>坎级缺口(元)</th><th>新增应计返利(元)</th><th>本区可消化上限(元)</th><th>每万元换返利(元)</th><th class="l">三本账结论</th></tr></thead><tbody>${rows}</tbody></table></div>`
+      ? `<div class="tw"><table><thead><tr><th>统筹排序</th><th class="l">品牌/口径</th><th>状态</th><th>协议口径金额(元)</th><th>坎级缺口(元)</th><th>新增应计返利(元)</th><th>本区可消化上限(元)</th><th>每万元换返利(元)</th><th class="l">三本账结论</th></tr></thead><tbody>${rows}</tbody></table></div>`
       : `<div class="miss-box"><h4>未提交有效协议</h4></div>`;
     const detailBlocks = list.map((x) => {
       const cands = x.eligible_candidates || [];

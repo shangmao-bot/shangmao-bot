@@ -26,12 +26,13 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from shangmao.db.session import STAFF_ROLES
+from shangmao.reconcile.snapshots import balance_snapshot, effective_on
 
 PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
 REP_SPLIT_RE = re.compile(r"[,，、;；/|]+")
 PLACEHOLDER_REP_RE = re.compile(r"^(?:无|暂无|待分配|空|none|null|-+|—+)$", re.IGNORECASE)
 _SURROUND_PUNCT = " \t\r\n()（）[]【】:：·'\"`"
-_DISAMBIG_SUFFIX_RE = re.compile(r"\s*\([^()]+\)\s*$")
+_DISAMBIG_SUFFIX_RE = re.compile(r"\s*(?:\([^()]+\)|（[^（）]+）)\s*$")
 _INTERNAL_CUST_RE = re.compile(r"散客|测试|内部|样品|自用|员工|临时户|现金客|零散")
 
 MIN_DRIFT_ORDERS = 4
@@ -1031,13 +1032,8 @@ def probe_objective_baseline_facts(
             lifecycle["dormant_over_60d"] += 1
 
     # 可选应收快照：仅出客观应收 Top 与超期仍发货清单（绝不虚构 DSO 数字）
-    latest_ar_date = session.scalar(
-        text(
-            "SELECT MAX(snapshot_date) FROM std_ar_snapshots"
-            " WHERE tenant_id = :t AND snapshot_date <= :as_of"
-        ),
-        {"t": tenant_id, "as_of": as_of},
-    )
+    ar_meta = balance_snapshot(session, tenant_id, as_of)
+    latest_ar_date = ar_meta.day
     ar_top: list[dict[str, Any]] = []
     overdue_still_shipping: list[dict[str, Any]] = []
     overdue_pending: list[dict[str, Any]] = []
@@ -1073,23 +1069,26 @@ def probe_objective_baseline_facts(
                 "  FROM valid_last_orders GROUP BY cid"
                 ")"
                 " SELECT c.customer_id, c.name, a.balance_cents, c.payment_term_days,"
-                "        clo.last_order_date"
-                " FROM std_ar_snapshots a"
+                "        clo.last_order_date,a.snapshot_date"
+                " FROM (SELECT DISTINCT ON (customer_id) * FROM std_ar_snapshots old_ar"
+                f" WHERE tenant_id=:t AND {effective_on('old_ar', ':as_of')}"
+                " ORDER BY customer_id, snapshot_date DESC, snapshot_id DESC) a"
                 " JOIN std_customers c"
                 "   ON c.tenant_id = a.tenant_id AND c.customer_id = a.customer_id"
                 " LEFT JOIN cust_last_order clo ON clo.cid = c.customer_id"
-                " WHERE a.tenant_id = :t AND a.snapshot_date = :sd AND a.balance_cents > 0"
+                " WHERE a.tenant_id = :t AND a.balance_cents > 0"
                 " ORDER BY a.balance_cents DESC, c.customer_id"
                 " LIMIT 10"
             ),
             {"t": tenant_id, "sd": latest_ar_date, "as_of": as_of},
         ).all()
-        for cid_raw, cname, bal, term_days, last_od in ar_rows:
+        for cid_raw, cname, bal, term_days, last_od, observed_day in ar_rows:
             cid = int(cid_raw)
             item = {
                 "customer_id": cid,
                 "customer_name": str(cname),
                 "ar_balance_cents": int(bal or 0),
+                "snapshot_date": observed_day.isoformat(),
                 "payment_term_days": int(term_days) if term_days is not None else None,
                 "last_order_date": last_od.isoformat() if isinstance(last_od, date) else None,
             }
@@ -1111,6 +1110,14 @@ def probe_objective_baseline_facts(
                         "  WHERE a2.tenant_id = :t AND a2.customer_id = :cid"
                         "    AND a2.snapshot_date <= :cut AND a2.snapshot_date < :sd"
                         "    AND a2.balance_cents > 0"
+                        "    AND (a2.retired_on IS NULL OR a2.retired_on > a2.snapshot_date)"
+                        "    AND NOT EXISTS (SELECT 1 FROM snapshot_editions se"
+                        "    WHERE se.tenant_id=:t AND se.domain='ar' AND se.snapshot_scope='full'"
+                        "        AND se.source_system=a2.source_system"
+                        "        AND se.snapshot_date>a2.snapshot_date AND se.snapshot_date<=:sd"
+                        "        AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(se.members) m"
+                        "                         WHERE m->>'key'=CAST(:cid AS text)"
+                        "                           AND CAST(m->>'balance_cents' AS bigint)>0))"
                         "    AND NOT EXISTS ("
                         "      SELECT 1 FROM std_ar_snapshots a3"
                         "      WHERE a3.tenant_id = :t AND a3.customer_id = :cid"
@@ -1193,6 +1200,7 @@ def probe_objective_baseline_facts(
         "ar_snapshot_date": (
             latest_ar_date.isoformat() if isinstance(latest_ar_date, date) else None
         ),
+        "ar_scope_note": ar_meta.note(),
         "ar_top_customers": ar_top,
         "overdue_still_shipping": overdue_still_shipping[:5],
         "overdue_still_shipping_pending": overdue_pending[:5],
@@ -1221,6 +1229,7 @@ def build_l1_onboarding_cards(
         folded["overdue_still_shipping"] = []
         folded["overdue_still_shipping_pending"] = []
         folded["ar_snapshot_date"] = None
+        folded.pop("ar_scope_note", None)
 
     active_exc_rows = session.execute(
         text(

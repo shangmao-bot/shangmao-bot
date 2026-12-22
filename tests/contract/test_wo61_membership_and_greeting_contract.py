@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from shangmao.api import advisor_harness, ai_advisor
 from shangmao.api.app import create_app
 from shangmao.api.cockpit_assets import COCKPIT_BUILD_HEADER, get_cockpit_build_hash
+from shangmao.updater import trust as updater_trust
 from tests.contract.test_wo60_advisor_harness_contract import (
     CHAT_PATH,
     QPARAMS,
@@ -71,7 +72,11 @@ def test_greeting_routes_to_pure_harness_and_membership_mcp_endpoints(
     pub_b64 = base64.b64encode(
         priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
     ).decode("ascii")
-    monkeypatch.setenv("SMB_EXTRA_TRUSTED_PUBKEY", f"wo61-contract-key:{pub_b64}")
+    monkeypatch.setitem(
+        updater_trust.OFFICIAL_TRUSTED_PUBKEYS,
+        updater_trust.OFFICIAL_MEMBERSHIP_KEY_ID,
+        pub_b64,
+    )
 
     tid = f"t_wo61_{uuid.uuid4().hex[:8]}"
     info = _seed_channel_tenant(admin_engine, tid, cloud_enabled=False, byok_enabled=True)
@@ -111,7 +116,10 @@ def test_greeting_routes_to_pure_harness_and_membership_mcp_endpoints(
         # 1) 非管理员（finance）无权激活专家订阅会员
         _login(cli, hdrs, info["finance_username"], info["password"])
         ticket = _signed_sub_code(
-            priv, "wo61-contract-key", "2028-12-31T23:59:59+08:00", tid
+            priv,
+            updater_trust.OFFICIAL_MEMBERSHIP_KEY_ID,
+            "2028-12-31T23:59:59+08:00",
+            tid,
         )
         fin_act = cli.post(
             "/api/workbench/advisor/membership/activate",

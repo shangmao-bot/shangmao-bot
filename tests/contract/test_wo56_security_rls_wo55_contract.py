@@ -443,6 +443,7 @@ def test_wo55_six_integrity_fixes_contract(admin_engine, as_role, seed) -> None:
         inv_rows=[
             {
                 "snapshot_date": "2026-12-15",
+                "snapshot_scope": "full",
                 "warehouse_name": "一号主仓",
                 "sku": "SKU-YOG",
                 "on_hand": "20",
@@ -454,6 +455,7 @@ def test_wo55_six_integrity_fixes_contract(admin_engine, as_role, seed) -> None:
             },
             {
                 "snapshot_date": "2026-12-15",
+                "snapshot_scope": "full",
                 "warehouse_name": "一号主仓",
                 "sku": "SKU-SOD",
                 "on_hand": "5",
@@ -467,6 +469,7 @@ def test_wo55_six_integrity_fixes_contract(admin_engine, as_role, seed) -> None:
         ar_rows=[
             {
                 "snapshot_date": "2026-12-15",
+                "snapshot_scope": "full",
                 "customer_name": "东区好店",
                 "balance": "1500.00",
                 "bucket_0_30": "1500.00",
@@ -482,6 +485,7 @@ def test_wo55_six_integrity_fixes_contract(admin_engine, as_role, seed) -> None:
             },
             {
                 "snapshot_date": "2026-12-15",
+                "snapshot_scope": "full",
                 "customer_name": "西区大客户",
                 "balance": "2800.00",
                 "bucket_0_30": "2800.00",
@@ -499,6 +503,7 @@ def test_wo55_six_integrity_fixes_contract(admin_engine, as_role, seed) -> None:
         ap_rows=[
             {
                 "snapshot_date": "2026-12-15",
+                "snapshot_scope": "full",
                 "supplier_code": "SUP-1",
                 "supplier_name": "星河饮品",
                 "balance": "1000.00",

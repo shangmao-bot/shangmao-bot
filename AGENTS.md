@@ -1,7 +1,7 @@
 <!-- ZHUOKE_AI_PUBLIC_AGENTS_ENTRYPOINT -->
 # 啄客AI（商贸Bot）· 面向用户侧 AI 助手的执行入口（AGENTS.md）
 
-欢迎接手「啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.7.14）」开源仓库。
+欢迎接手「啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.7.15）」开源仓库。
 
 ## 0. 能力边界与防卡死熔断铁律（执行前必读）
 
@@ -31,7 +31,7 @@
        - **首次抓会话后自动拉（3 家）**：益分销（`yifenxiao`）、用友 T+（`yonyou-tplus`）、用友好业财（`yongyou-haoyecai`）；
        - **实验性（2 家，推荐 `smb connectors` 导表）**：勤策 SFA（`qince`）、来肯蜂翅（`laiken-fengchi`）。
      - **带滑块系统（如舟谱）**：① **首选零 F12**：运行 `uv run smb fetch run zhoupu --tenant default --days 30 --manual` 拉起独立非无痕原生 Edge/Chrome 窗口（专用目录，绝不扫日常 Cookie），老板亲登+拖滑块后本机 CDP 自动取 14 天令牌并拉数入库（无需按 F12）；② 一旦报 `BROWSER_CDP_UNAVAILABLE`/`WEBVIEW_BLANK_SCREEN`/`WEBVIEW_MSHTML_FALLBACK` 或风控受阻，**立即熔断不再重复弹窗**，改用 `Start-Process` / `open` 唤起电脑原生正常浏览器请老板亲登并复制 `Copy as cURL` / `copy(document.cookie)` / `authorization` 之一，经 `--token-stdin` 导入拉数；③ 不想碰 F12 则直接导 `.xlsx`/`.csv` 走 `smb connectors`。
-     - **免填表打开看板**：`smb serve` 启动且 `/readyz` 返回 200 后，直接运行 `uv run smb open-cockpit --port 8000` 自动初始化本机老板账号并在原生浏览器打开 `/cockpit`。
+     - **免填表打开看板并生成桌面快捷方式**：`smb serve` 启动且 `/readyz` 返回 200 后，直接运行 `uv run smb open-cockpit --port 8000` 自动初始化本机老板账号、在桌面自动生成带啄客 Logo 的本地联网看板快捷方式（macOS 为带啄客自定义图标的 `啄客AI看板.html`，Windows 为零 COM 的 `啄客AI看板.url` 绑定啄客 `.ico` 指向智能本地入口 `.html`；单独生成或改端口/局域网地址可运行 `uv run smb create-shortcut --port <端口>`）并在原生浏览器打开 `/cockpit`。安装收尾时向老板说明桌面快捷方式位置，方便日后直接双击访问。
      - **无滑块直连系统（拉卡拉/中科/助航）**：引导老板在本地终端交互无回显输入（`uv run smb fetch run <系统> --tenant default --days 30`），密码绝不进聊天框。
      - **未知新 ERP**：先读 [docs/erp-fetch-playbook.md](docs/erp-fetch-playbook.md) 与 [fetchers/zhoupu/API_SPEC.md](fetchers/zhoupu/API_SPEC.md)，严格引入 `readonly_guard.py` 并先 `--dry-run`。
 - 接入 WorkBuddy / Claude / Cursor 只读查数 MCP 时，阅读 [docs/workbuddy-mcp-guide.md](docs/workbuddy-mcp-guide.md)。

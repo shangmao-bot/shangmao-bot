@@ -17,6 +17,7 @@ from shangmao.ingest.redaction import filter_whitelisted as _filter_whitelisted_
 from shangmao.ingest.redaction import is_pii_key as _is_pii_key
 from shangmao.ingest.redaction import merge_whitelisted as _merge_whitelisted_columns
 from shangmao.ingest.redaction import sanitize_payload as _sanitize_raw_payload
+from shangmao.ingest.standard_package import snapshot_page_complete
 
 __all__ = [
     "_filter_whitelisted_row",
@@ -36,6 +37,33 @@ _DATE_RANGE_RE = re.compile(
     r"\s*(?:至|到|~|～|—|–|\.{2})\s*"
     r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:\s+(\d{2}:\d{2}(?::\d{2})?))?\s*$"
 )
+
+
+def customer_key(code: str, name: str) -> str:
+    """仅用于适配器内归并。缺码的名称键不能覆盖真实编码。"""
+    return f"code:{code.strip()}" if code.strip() else f"name:{name.strip()}"
+
+
+def add_customer(customers: dict[str, dict[str, Any]], name: str, code: str) -> str:
+    key = customer_key(code, name)
+    customers.setdefault(
+        key,
+        {
+            "external_code": code.strip() or name,
+            "name": name,
+            "customer_role": "terminal",
+            **({} if code.strip() else {"key_quality": "name_fallback"}),
+        },
+    )
+    return key
+
+
+def customer_rows(customers: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    # 同批有实名编码时，只有名字的旁表不新增影子主档。归属由导入器在完整主档上决定。
+    coded = {r["name"] for k, r in customers.items() if k.startswith("code:")}
+    return [
+        r for k, r in customers.items() if k.startswith("code:") or r["name"] not in coded
+    ]
 
 
 def _cents_to_yuan_str(val: Any) -> str:
@@ -448,6 +476,13 @@ def _pick_first_present(row: dict[str, Any], aliases: tuple[str, ...]) -> Any:
     return None
 
 
+def declared_snapshot_scope(row: dict[str, Any]) -> str:
+    scope = str(
+        _pick_first_present(row, ("snapshot_scope", "快照范围", "覆盖范围")) or ""
+    ).strip().lower()
+    return scope if scope in ("full", "partial") and snapshot_page_complete(row) else "unknown"
+
+
 def _clean_currency_raw(raw: Any) -> Any:
     if isinstance(raw, str):
         return raw.strip().lstrip("¥￥").strip()
@@ -472,11 +507,7 @@ def extract_ar_aging_extras(
             bad_fields.append(f"{field_name}<0({raw!r})")
             continue
         parsed[field_name] = dec
-    scope_raw = str(
-        _pick_first_present(row, ("snapshot_scope", "快照范围", "覆盖范围")) or ""
-    ).strip().lower()
-    scope = scope_raw if scope_raw in ("full", "partial") else None
-    return parsed, scope, bad_fields
+    return parsed, declared_snapshot_scope(row), bad_fields
 
 
 def extract_ap_snapshot_dict(
@@ -533,11 +564,7 @@ def extract_ap_snapshot_dict(
     party_raw = str(_pick_first_present(row, ("party_key",)) or "").strip()
     if party_raw:
         out["party_key"] = party_raw
-    scope_raw = str(
-        _pick_first_present(row, ("snapshot_scope", "快照范围", "覆盖范围")) or ""
-    ).strip().lower()
-    if scope_raw in ("full", "partial"):
-        out["snapshot_scope"] = scope_raw
+    out["snapshot_scope"] = declared_snapshot_scope(row)
 
     for field_name, aliases in _AP_OPTIONAL_MONEY_ALIASES:
         raw = _pick_first_present(row, aliases)

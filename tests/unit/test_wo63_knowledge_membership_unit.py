@@ -26,6 +26,7 @@ from shangmao.api.cloud_advisor import CloudAdvisorConfigRow, CloudAdvisorError
 from shangmao.api.cockpit_schemas import AdvisorClaim
 from shangmao.auth.viewer import ViewerContext
 from shangmao.knowledge.v2_insight_cards import build_insight_card_library
+from shangmao.updater import trust as updater_trust
 
 pytestmark = pytest.mark.unit
 
@@ -75,7 +76,7 @@ def _signed_ticket(
     signature = private_key.sign(payload_bytes)
     payload_b64 = base64.urlsafe_b64encode(payload_bytes).decode().rstrip("=")
     sig_b64 = base64.urlsafe_b64encode(signature).decode().rstrip("=")
-    return f"zkm1.wo63-task5-key.{payload_b64}.{sig_b64}"
+    return f"zkm1.{updater_trust.OFFICIAL_MEMBERSHIP_KEY_ID}.{payload_b64}.{sig_b64}"
 
 
 @pytest.fixture
@@ -83,9 +84,10 @@ def signing_key(monkeypatch: pytest.MonkeyPatch) -> Ed25519PrivateKey:
     monkeypatch.delenv("SMB_ZERO_EGRESS", raising=False)
     private_key = Ed25519PrivateKey.generate()
     public_key = private_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
-    monkeypatch.setenv(
-        "SMB_EXTRA_TRUSTED_PUBKEY",
-        "wo63-task5-key:" + base64.b64encode(public_key).decode(),
+    monkeypatch.setitem(
+        updater_trust.OFFICIAL_TRUSTED_PUBKEYS,
+        updater_trust.OFFICIAL_MEMBERSHIP_KEY_ID,
+        base64.b64encode(public_key).decode(),
     )
     return private_key
 

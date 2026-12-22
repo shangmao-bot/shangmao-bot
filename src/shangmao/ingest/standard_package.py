@@ -48,10 +48,20 @@ REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
     "policies": ("name", "valid_from", "valid_to"),
 }
 
+# 可选的稳定标识。客户主档使用 external_code，交易与归属表沿用同一来源编码。
+# 未传编码的旧包仍可按唯一名称匹配，编码文本保留前导零。
+CUSTOMER_CODE_COLUMNS: dict[str, tuple[str, ...]] = {
+    "sales_orders": ("customer_code", "delivery_store_code"),
+    "returns": ("customer_code",),
+    "payments": ("customer_code",),
+    "ar_snapshots": ("customer_code",),
+    "assignments": ("customer_code",),
+}
+
 CUSTOMER_ROLES = ("terminal", "sub_distributor", "chain_hq", "walk_in_pool")
 WAREHOUSE_TYPES = ("main", "van", "damaged", "virtual")
 PO_STATUSES = ("confirmed", "draft", "pending", "cancelled")
-SNAPSHOT_SCOPES = ("full", "partial")
+SNAPSHOT_SCOPES = ("full", "partial", "unknown")
 
 
 class PackageContractError(ValueError):
@@ -66,8 +76,24 @@ class StandardPackage:
     exporter_name: str
     tables: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     source_system: str = "default"
+    # 逐日 business_date 或显式 [period_start, period_end)，后者需 reason 来源依据。
+    # sales_lines / returns 独立声明，no_trade（无交易）及 closed（休市）保留原由。
     coverage: list[dict[str, Any]] = field(default_factory=list)
     extra_raw_docs: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+
+
+def snapshot_page_complete(row: dict[str, Any]) -> bool:
+    """未声明范围由调用方另判。分页、终页及截数证据不完整时禁止触发全量替换。"""
+    complete = str(row.get("snapshot_complete", "")).strip().lower()
+    more = str(row.get("has_more", "false")).strip().lower()
+    pages = str(row.get("page_count") or "").strip()
+    if more not in ("false", "0", "no", "") or row.get("snapshot_date_source") == "mtime_fallback":
+        return False
+    if complete and complete not in ("true", "1", "yes"):
+        return False
+    return pages in ("", "1") or (
+        pages.isdecimal() and int(pages)>1 and complete in ("true", "1", "yes")
+    )
 
 
 def validate_package(pkg: StandardPackage) -> None:
@@ -84,6 +110,10 @@ def validate_package(pkg: StandardPackage) -> None:
             missing = [c for c in required if c not in row or row[c] in (None, "")]
             if missing:
                 raise PackageContractError(f"{table}[{i}] 缺必需列: {missing}")
+            for column in CUSTOMER_CODE_COLUMNS.get(table, ()):
+                value = row.get(column)
+                if value is not None and type(value) not in (str, int):
+                    raise PackageContractError(f"{table}[{i}] 非法 {column}，请使用文本或整数")
             if table == "customers" and row["customer_role"] not in CUSTOMER_ROLES:
                 raise PackageContractError(f"customers[{i}] 非法 customer_role")
             if table == "warehouses" and row["warehouse_type"] not in WAREHOUSE_TYPES:
@@ -94,9 +124,9 @@ def validate_package(pkg: StandardPackage) -> None:
                     raise PackageContractError(
                         f"purchase_orders[{i}] 非法 po_status: {row['po_status']!r}"
                     )
-            if table in ("ar_snapshots", "ap_snapshots") and row.get("snapshot_scope") not in (
-                None,
-                "",
+            if (
+                table in ("ar_snapshots", "ap_snapshots", "inventory_snapshots")
+                and row.get("snapshot_scope") not in (None, "")
             ):
                 sc = str(row["snapshot_scope"]).strip().lower()
                 if sc not in SNAPSHOT_SCOPES:

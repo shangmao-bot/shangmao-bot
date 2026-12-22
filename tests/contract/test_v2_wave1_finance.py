@@ -17,6 +17,7 @@ from shangmao.finance.v2_wave1 import (
     evaluate_self_funded_campaign_roi,
     upsert_v2_fee_entry,
 )
+from tests.fixtures.roi_coverage import cover_roi_windows
 
 
 def _seed_sales_world(session, tenant_id: str, suffix: str = "1") -> tuple[int, int, int, int]:
@@ -516,6 +517,7 @@ class TestSelfFundedCampaignROIAndRLS:
                 qty=8,
                 unit_price_cents=1000,
             )
+            cover_roi_windows(admin_s, t, bid)
             admin_s.commit()
 
         with as_role(t, "fin-1", "finance") as s:
@@ -529,6 +531,9 @@ class TestSelfFundedCampaignROIAndRLS:
                 advanced_cents=1500,
                 confirmed_comp_cents=500,
                 campaign_id="CAMP-11",
+                voucher_no="V-CAMP-11",
+                voucher_amount_cents=500,
+                evidence_status="complete",
                 unique_offset_target="platform_or_promo_expense",
             )
             # 共同 KA 费用：垫付 9000、补偿 1000 -> 必须 100% 隔离进披露桶，绝不摊进 ROI
@@ -853,12 +858,14 @@ class TestSelfFundedCampaignROIAndRLS:
                 ),
                 {"t": t, "rid": ret_id, "pid": p_ok},
             )
+            cover_roi_windows(admin_s, t, bid)
             admin_s.commit()
 
         with as_role(t, "fin-1", "finance") as s:
             upsert_v2_fee_entry(
                 s, t, "2026-11", "活动自费", "陈列费",
                 advanced_cents=1000, confirmed_comp_cents=0, campaign_id="CAMP-F",
+                voucher_no="V-CAMP-F", voucher_amount_cents=1000, evidence_status="complete",
                 unique_offset_target="platform_or_promo_expense",
             )
             upsert_v2_fee_entry(

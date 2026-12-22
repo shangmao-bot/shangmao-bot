@@ -33,6 +33,7 @@ from shangmao.reconcile.metrics import return_coverage_for_period
 from shangmao.semantic.gross_margin_waterfall import evaluate_line_revenue_and_cost
 from shangmao.targets.calc import (
     FeeLedgerRowInput,
+    PaceMetrics,
     compute_margin_gap_and_surplus,
     compute_pace_metrics,
     compute_rate_bps,
@@ -119,6 +120,7 @@ _SALES_LINES_CONFIRMED_SQL = text(
     WITH over_ret_lines AS MATERIALIZED {_OVER_RET_SALES_CTE}
     SELECT l.product_id,
            p.sku,
+           p.name AS product_name,
            p.base_category,
            l.trade_qty,
            l.base_qty,
@@ -149,6 +151,7 @@ _RETURN_LINES_CONFIRMED_SQL = text(
     WITH over_ret_lines AS MATERIALIZED {_OVER_RET_SALES_CTE}
     SELECT rl.product_id,
            p.sku,
+           p.name AS product_name,
            p.base_category,
            rl.trade_qty,
            rl.base_qty,
@@ -782,18 +785,83 @@ def _compute_prior_3m_ref_bps(
     return ref_map
 
 
+def _top_reference_products(totals: dict[int, Decimal]) -> list[int]:
+    """本人缺品和管理全盘均按当期销售额选前五，平额按商品 ID 固定次序。"""
+    return sorted(totals, key=lambda pid: (-totals[pid], pid))[:5]
+
+
+class _BestsellerRisks:
+    """只在管理全盘收集各业务员必铺参照和全公司畅销品的成本风险。"""
+
+    def __init__(self, session: Session, tenant: str, locked: set[int]) -> None:
+        self.locked = locked
+        self.reps: dict[int, set[str]] = defaultdict(set)
+        for rep in session.execute(
+            _ACTIVE_REP_CUSTOMERS_SQL, {"t": tenant, "rep_filter": None}
+        ).mappings():
+            self.reps[int(rep["customer_id"])].add(str(rep["rep_user_id"]))
+        self.totals: dict[str | None, dict[int, Decimal]] = defaultdict(
+            lambda: defaultdict(Decimal)
+        )
+        self.gp: dict[tuple[str | None, int], Decimal] = defaultdict(Decimal)
+        self.pending: set[tuple[str | None, int]] = set()
+        self.names: dict[int, str] = {}
+
+    def record(
+        self,
+        *,
+        pid: int,
+        store: int | None,
+        name: str,
+        ranking_sales: Decimal | None,
+        signed_gp: Decimal | None,
+    ) -> None:
+        if ranking_sales is not None:
+            self.names[pid] = name
+        scopes: list[str | None] = [None]
+        if store is not None:
+            scopes.extend(self.reps.get(store, ()))
+        for scope in scopes:
+            if ranking_sales is not None:
+                self.totals[scope][pid] += ranking_sales
+            if signed_gp is None:
+                self.pending.add((scope, pid))
+            else:
+                self.gp[scope, pid] += signed_gp
+
+    def messages(self, returns_unknown: bool) -> list[str]:
+        messages = []
+        for scope in sorted(self.totals, key=lambda value: value or ""):
+            for pid in _top_reference_products(self.totals[scope]):
+                if (scope, pid) in self.pending or pid in self.locked:
+                    label = "成本待核"
+                elif returns_unknown:
+                    label = "售后待核，盈亏未定"
+                elif self.gp[scope, pid] < 0:
+                    label = "负毛利"
+                else:
+                    continue
+                messages.append(
+                    f"{scope or '全公司'}销售额前五的「{self.names[pid]}」{label}，"
+                    "请确认是否为引流品。"
+                )
+        return messages
+
+
 def _evaluate_brand_sales_and_margin(
     session: Session,
     tenant_id: str,
     period: TargetPeriodSpec,
     prod_brand: dict[int, tuple[str, str, BrandSource, str]],
-) -> tuple[dict[str, dict[str, Any]], int, dict[int, set[int]], int]:
+    *,
+    include_risks: bool,
+) -> tuple[dict[str, dict[str, Any]], int, _BestsellerRisks | None, int]:
     """使用共用瀑布逐行纯函数核算各品牌净销、毛利一、赠品成本、缺成本与近期流速。
 
     返回:
     - brand_acc: brand_key -> 确定性累计字典
     - neg_margin_line_count: 短窗口可信正成本单笔负毛利行数（仅管理财务使用）
-    - store_by_brand_pid: 用于开单门店计数
+    - risks: 管理端畅销品风险（非管理岗位不收集）
     - ordered_store_cnt: 区间有效开单门店总数
     """
     params = {"t": tenant_id, "ps": period.target_start, "pe": period.effective_fact_end}
@@ -803,6 +871,7 @@ def _evaluate_brand_sales_and_margin(
         int(x) for x in session.execute(_BRAND_REVERSAL_LOCK_SQL, params).scalars().all()
     }
 
+    risks = _BestsellerRisks(session, tenant_id, locked_pids) if include_risks else None
     as_of_d = date.fromisoformat(period.as_of_date)
     w7_start = as_of_d - timedelta(days=6)
     w30_start = as_of_d - timedelta(days=29)
@@ -867,6 +936,15 @@ def _evaluate_brand_sales_and_margin(
                 line_cost_cents=r["line_cost_cents"],
                 prod_cost_cents=None,
             )
+            if risks is not None:
+                ranked = sign > 0 and not r["is_reversal"] and not r["is_free_gift"]
+                risks.record(
+                    pid=pid, store=sid, name=str(r["product_name"] or r["sku"]),
+                    ranking_sales=ev.line_sales if ranked else None,
+                    signed_gp=(
+                        row_sign * (ev.line_sales - ev.line_cost) if ev.status == "valid" else None
+                    ),
+                )
             if ev.status == "invalid":
                 acc["invalid_cnt"] += 1
                 continue
@@ -939,7 +1017,7 @@ def _evaluate_brand_sales_and_margin(
         bk, sid = key
         if (brand_store_sales_net[key] > 0 or brand_store_qty_net[key] > 0) and bk in brand_acc:
             brand_acc[bk]["store_ids"].add(sid)
-    return brand_acc, neg_margin_lines, {}, len(ordered_stores)
+    return brand_acc, neg_margin_lines, risks, len(ordered_stores)
 
 
 def _load_purchase_by_brand(
@@ -1187,10 +1265,7 @@ def _query_sales_gap_stores_0029(
             pid_names[pid] = str(r["prod_name"] or f"SKU-{pid}")
 
     # 取该业务员当期最畅销前 5 个品作为必铺参照
-    top_pids = [
-        pid
-        for pid, _ in sorted(pid_totals.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
-    ]
+    top_pids = _top_reference_products(pid_totals)
     if not top_pids:
         return []
 
@@ -1272,9 +1347,9 @@ def query_sales_my_targets(
             )
             act_d = store_map.get((target_rep, bk), 0)
             if rep_unavailable:
-                pct, rem, req_d, pace = None, None, None, "unavailable"
+                progress = PaceMetrics()
             else:
-                pct, rem, req_d, pace = compute_pace_metrics(
+                progress = compute_pace_metrics(
                     actual_cents=act_c,
                     target_cents=tgt_c,
                     remaining_days=period.remaining_days,
@@ -1286,10 +1361,11 @@ def query_sales_my_targets(
                     brand_display=bdisp_map.get(bk, bk),
                     net_sales_target_cents=tgt_c,
                     actual_net_sales_cents=act_c,
-                    completion_pct=pct,
-                    remaining_cents=rem,
-                    required_daily_cents=req_d,
-                    pace_hint=pace,
+                    completion_pct=progress.completion_pct,
+                    achieved=progress.achieved,
+                    remaining_cents=progress.remaining_cents,
+                    required_daily_cents=progress.required_daily_cents,
+                    pace_hint=progress.pace_hint,
                     target_dist_stores=tgt_d,
                     actual_dist_stores=act_d,
                 )
@@ -1307,6 +1383,7 @@ def query_sales_my_targets(
                     else None
                 ),
                 completion_pct=None,
+                achieved=False,
                 remaining_cents=None,
                 required_daily_cents=None,
                 pace_hint="unavailable",
@@ -1381,9 +1458,9 @@ def _build_team_and_unallocated(
         act_c = net_map.get((rid, bk), 0) if not rep_unavailable else None
         act_d = store_map.get((rid, bk), 0)
         if rep_unavailable:
-            pct, rem, req_d, pace = None, None, None, "unavailable"
+            progress = PaceMetrics()
         else:
-            pct, rem, req_d, pace = compute_pace_metrics(
+            progress = compute_pace_metrics(
                 actual_cents=act_c,
                 target_cents=tgt_c,
                 remaining_days=period.remaining_days,
@@ -1396,10 +1473,11 @@ def _build_team_and_unallocated(
                 version_no=int(g["version_no"]),
                 net_sales_target_cents=tgt_c,
                 actual_net_sales_cents=act_c,
-                completion_pct=pct,
-                remaining_cents=rem,
-                required_daily_cents=req_d,
-                pace_hint=pace,
+                completion_pct=progress.completion_pct,
+                achieved=progress.achieved,
+                remaining_cents=progress.remaining_cents,
+                required_daily_cents=progress.required_daily_cents,
+                pace_hint=progress.pace_hint,
                 target_dist_stores=tgt_d,
                 actual_dist_stores=act_d,
             )
@@ -1448,8 +1526,9 @@ def query_target_profit_overview(
 
     prod_brand = _load_product_brand_map(session, viewer.tenant_id, period.as_of_date)
     known_brands = {meta[0] for meta in prod_brand.values()}
-    brand_acc, neg_margin_lines, _, ordered_store_cnt = _evaluate_brand_sales_and_margin(
-        session, viewer.tenant_id, period, prod_brand
+    brand_acc, neg_margin_lines, risks, ordered_store_cnt = _evaluate_brand_sales_and_margin(
+        session, viewer.tenant_id, period, prod_brand,
+        include_risks=is_finance and viewer.role in FINANCE_ROLES,
     )
     hdr_only_cents = int(
         session.scalar(
@@ -1591,10 +1670,10 @@ def query_target_profit_overview(
                 or (basis == "net_sales" and (hdr_returns or ret_incomplete))
             ):
                 act_basis: int | None = None
-                pct, rem, req_d, pace = None, None, None, "unavailable"
+                progress = PaceMetrics()
             elif basis == "confirmed_purchase":
                 act_basis = po_by_brand.get(bk, 0)
-                pct, rem, req_d, pace = compute_pace_metrics(
+                progress = compute_pace_metrics(
                     actual_cents=act_basis,
                     target_cents=tgt_amt,
                     remaining_days=period.remaining_days,
@@ -1602,7 +1681,7 @@ def query_target_profit_overview(
                 )
             else:
                 act_basis = net_c
-                pct, rem, req_d, pace = compute_pace_metrics(
+                progress = compute_pace_metrics(
                     actual_cents=act_basis,
                     target_cents=tgt_amt,
                     remaining_days=period.remaining_days,
@@ -1615,9 +1694,11 @@ def query_target_profit_overview(
                 nf_code, nf_lbl = "unallocated_returns", "退货归属待核"
             elif inv_d is not None and inv_d >= 35:
                 nf_code, nf_lbl = "high_inventory", f"库存可卖 {inv_d} 天"
-            elif pace == "need_speedup":
+            elif progress.pace_hint == "missed":
+                nf_code, nf_lbl = "missed", "本月目标未达"
+            elif progress.pace_hint == "need_speedup":
                 nf_code, nf_lbl = "need_speedup", "进度需提速"
-            elif pl_opt is None:
+            elif pl_opt is None or progress.pace_hint == "unavailable":
                 nf_code, nf_lbl = "no_target", "未设目标"
             else:
                 nf_code, nf_lbl = "normal", "进度正常"
@@ -1642,10 +1723,13 @@ def query_target_profit_overview(
                             )
                             else None
                         ),
-                        net_sales_remaining_cents=rem if is_ns else None,
-                        net_sales_required_daily_cents=req_d if is_ns else None,
-                        completion_pct=pct,
-                        pace_hint=pace,
+                        net_sales_remaining_cents=progress.remaining_cents if is_ns else None,
+                        net_sales_required_daily_cents=(
+                            progress.required_daily_cents if is_ns else None
+                        ),
+                        completion_pct=progress.completion_pct,
+                        achieved=progress.achieved,
+                        pace_hint=progress.pace_hint,
                         inventory_days=inv_d,
                         non_finance_risk_code=nf_code,
                         non_finance_risk_label=nf_lbl,
@@ -1663,10 +1747,11 @@ def query_target_profit_overview(
                         target_basis=basis,
                         target_amount_cents=tgt_amt,
                         actual_basis_cents=act_basis,
-                        completion_pct=pct,
-                        remaining_cents=rem,
-                        required_daily_cents=req_d,
-                        pace_hint=pace,
+                        completion_pct=progress.completion_pct,
+                        achieved=progress.achieved,
+                        remaining_cents=progress.remaining_cents,
+                        required_daily_cents=progress.required_daily_cents,
+                        pace_hint=progress.pace_hint,
                         net_sales_cents=None if (hdr_returns or ret_incomplete) else net_c,
                         inventory_days=inv_d,
                         non_finance_risk_code=nf_code,
@@ -1767,10 +1852,10 @@ def query_target_profit_overview(
             or (basis == "net_sales" and (hdr_returns or ret_incomplete))
         ):
             act_basis = None
-            pct, rem, req_d, pace = None, None, None, "unavailable"
+            progress = PaceMetrics()
         elif basis == "confirmed_purchase":
             act_basis = po_by_brand.get(bk, 0)
-            pct, rem, req_d, pace = compute_pace_metrics(
+            progress = compute_pace_metrics(
                 actual_cents=act_basis,
                 target_cents=tgt_amt,
                 remaining_days=period.remaining_days,
@@ -1778,7 +1863,7 @@ def query_target_profit_overview(
             )
         else:
             act_basis = net_c
-            pct, rem, req_d, pace = compute_pace_metrics(
+            progress = compute_pace_metrics(
                 actual_cents=act_basis,
                 target_cents=tgt_amt,
                 remaining_days=period.remaining_days,
@@ -1893,10 +1978,16 @@ def query_target_profit_overview(
             rk_code, rk_lbl = "unalloc_cp", "厂投待绑品牌"
         elif inv_d is not None and inv_d >= 35:
             rk_code, rk_lbl = "high_inventory", f"库存可卖 {inv_d} 天"
-        elif pace == "need_speedup":
+        elif progress.pace_hint == "missed":
+            rk_code, rk_lbl = "missed", "本月目标未达"
+        elif progress.pace_hint == "need_speedup":
             rk_code, rk_lbl = "need_speedup", "进度需提速"
-        else:
+        elif progress.achieved:
             rk_code, rk_lbl = "clean", "健康达成"
+        elif progress.pace_hint == "unavailable":
+            rk_code, rk_lbl = "no_target", "目标或实绩待核"
+        else:
+            rk_code, rk_lbl = "in_progress", "目标进行中"
 
         fin_rows.append(
             FinanceBrandRowOut(
@@ -1910,10 +2001,11 @@ def query_target_profit_overview(
                 target_basis=basis,
                 target_amount_cents=tgt_amt,
                 actual_basis_cents=act_basis,
-                completion_pct=pct,
-                remaining_cents=rem,
-                required_daily_cents=req_d,
-                pace_hint=pace,
+                completion_pct=progress.completion_pct,
+                achieved=progress.achieved,
+                remaining_cents=progress.remaining_cents,
+                required_daily_cents=progress.required_daily_cents,
+                pace_hint=progress.pace_hint,
                 net_sales_cents=None if (hdr_returns or ret_incomplete) else net_c,
                 covered_net_sales_cents=(
                     cov_c if ((cov_c > 0 or zero_net_complete) and not ret_incomplete) else None
@@ -1982,26 +2074,25 @@ def query_target_profit_overview(
     pending_reb_total = sum(br.pending_rebate_cents or 0 for br in rebate_hold_rows)
 
     # 分账汇总（进货与净销严禁合并！）
-    ns_target_sum = sum(
-        br.target_amount_cents or 0
-        for br in fin_rows
-        if br.target_basis == "net_sales" and br.target_amount_cents
-    )
-    ns_actual_sum = sum(
-        br.actual_basis_cents or 0
-        for br in fin_rows
-        if br.target_basis == "net_sales" and br.actual_basis_cents is not None
-    )
-    po_target_sum = sum(
-        br.target_amount_cents or 0
-        for br in fin_rows
-        if br.target_basis == "confirmed_purchase" and br.target_amount_cents
-    )
-    po_actual_sum = sum(
-        br.actual_basis_cents or 0
-        for br in fin_rows
-        if br.target_basis == "confirmed_purchase" and br.actual_basis_cents is not None
-    )
+    def aggregate_progress(basis: str) -> tuple[int | None, int | None, PaceMetrics]:
+        rows = [
+            br for br in fin_rows
+            if br.target_basis == basis and (br.target_amount_cents or 0) > 0
+        ]
+        target = sum(br.target_amount_cents or 0 for br in rows) or None
+        actual = (
+            sum(br.actual_basis_cents or 0 for br in rows)
+            if rows and all(br.actual_basis_cents is not None for br in rows)
+            and period.window_type != "cross_month"
+            else None
+        )
+        return target, actual, compute_pace_metrics(
+            actual_cents=actual, target_cents=target, remaining_days=period.remaining_days,
+            recent_7d_daily_cents=None,
+        )
+
+    ns_target_sum, ns_actual_sum, ns_progress = aggregate_progress("net_sales")
+    po_target_sum, po_actual_sum, po_progress = aggregate_progress("confirmed_purchase")
 
     # 品类热力卡片汇总
     cat_agg: dict[str, dict[str, int]] = {}
@@ -2034,6 +2125,7 @@ def query_target_profit_overview(
     )
 
     return FinanceTargetProfitData(
+        bestseller_risks=risks.messages(ret_incomplete or bool(hdr_returns)) if risks else [],
         anchor_period=period.anchor_period,
         window_type=period.window_type,
         remaining_days=period.remaining_days,
@@ -2062,33 +2154,14 @@ def query_target_profit_overview(
                 if not hdr_returns and not ret_incomplete
                 else None
             ),
-            "net_sales_target_cents": ns_target_sum if ns_target_sum > 0 else None,
-            "net_sales_actual_cents": ns_actual_sum
-            if ns_target_sum > 0 and not hdr_returns and not ret_incomplete
-            else None,
-            "net_sales_completion_pct": (
-                int(
-                    (Decimal(ns_actual_sum) * Decimal(100) / Decimal(ns_target_sum)).quantize(
-                        Decimal("1"), rounding=ROUND_HALF_UP
-                    )
-                )
-                if ns_target_sum > 0
-                and not hdr_returns
-                and not ret_incomplete
-                and period.window_type != "cross_month"
-                else None
-            ),
-            "purchase_target_cents": po_target_sum if po_target_sum > 0 else None,
-            "purchase_actual_cents": po_actual_sum if po_target_sum > 0 else None,
-            "purchase_completion_pct": (
-                int(
-                    (Decimal(po_actual_sum) * Decimal(100) / Decimal(po_target_sum)).quantize(
-                        Decimal("1"), rounding=ROUND_HALF_UP
-                    )
-                )
-                if po_target_sum > 0 and period.window_type != "cross_month"
-                else None
-            ),
+            "net_sales_target_cents": ns_target_sum,
+            "net_sales_actual_cents": ns_actual_sum,
+            "net_sales_completion_pct": ns_progress.completion_pct,
+            "net_sales_achieved": ns_progress.achieved,
+            "purchase_target_cents": po_target_sum,
+            "purchase_actual_cents": po_actual_sum,
+            "purchase_completion_pct": po_progress.completion_pct,
+            "purchase_achieved": po_progress.achieved,
             "total_margin_gap_cents": (
                 None
                 if (is_short or period.window_type == "cross_month" or not std_brand_cnt)

@@ -19,7 +19,7 @@ _MAX_MONEY_CENTS = 10**14
 _MAX_COUNT = 10**7
 
 WindowMode = Literal["mtd", "7d", "3d", "1d"]
-PaceHint = Literal["normal", "need_speedup", "unavailable"]
+PaceHint = Literal["normal", "need_speedup", "missed", "unavailable"]
 RebateStatus = Literal[
     "ready", "none", "offset_target_unverified", "unallocated_counterparty", "cross_month"
 ]
@@ -382,7 +382,8 @@ class TeamRepProgressOut(BaseModel):
     completion_pct: int | None
     remaining_cents: int | None
     required_daily_cents: int | None
-    pace_hint: Literal["normal", "need_speedup", "unavailable"]
+    pace_hint: PaceHint
+    achieved: bool = False
     target_dist_stores: int | None
     actual_dist_stores: int
 
@@ -415,7 +416,8 @@ class FinanceBrandRowOut(BaseModel):
     completion_pct: int | None
     remaining_cents: int | None
     required_daily_cents: int | None
-    pace_hint: Literal["normal", "need_speedup", "unavailable"]
+    pace_hint: PaceHint
+    achieved: bool = False
     net_sales_cents: int | None
     covered_net_sales_cents: int | None
     missing_cost_sales_cents: int
@@ -470,13 +472,14 @@ class FinanceTargetProfitData(BaseModel):
     unattributed_header_only_cents: int
     unattributed_return_cents: int | None
     unattributed_return_count: int
-    kpi: dict[str, int | float | str | None]
+    kpi: dict[str, int | float | str | bool | None]
     category_cards: list[dict[str, int | str | None]]
     brands: list[FinanceBrandRowOut]
     team_goals: list[TeamRepProgressOut]
     unallocated_by_brand: list[UnallocatedBrandGapOut]
     orphaned_brand_keys: list[OrphanBrandKeyOut]
     preview_rep_options: list[str]
+    bestseller_risks: list[str] = Field(default_factory=list)
     caliber_notes: dict[str, str]
 
 
@@ -496,7 +499,8 @@ class ScmBrandRowOut(BaseModel):
     completion_pct: int | None
     remaining_cents: int | None
     required_daily_cents: int | None
-    pace_hint: Literal["normal", "need_speedup", "unavailable"]
+    pace_hint: PaceHint
+    achieved: bool = False
     net_sales_cents: int | None
     inventory_days: int | None
     non_finance_risk_code: str
@@ -540,7 +544,8 @@ class OpsBrandRowOut(BaseModel):
     net_sales_remaining_cents: int | None
     net_sales_required_daily_cents: int | None
     completion_pct: int | None
-    pace_hint: Literal["normal", "need_speedup", "unavailable"]
+    pace_hint: PaceHint
+    achieved: bool = False
     inventory_days: int | None
     non_finance_risk_code: str
     non_finance_risk_label: str
@@ -587,7 +592,8 @@ class SalesMyGoalRowOut(BaseModel):
     completion_pct: int | None
     remaining_cents: int | None
     required_daily_cents: int | None
-    pace_hint: Literal["normal", "need_speedup", "unavailable"]
+    pace_hint: PaceHint
+    achieved: bool = False
     target_dist_stores: int | None
     actual_dist_stores: int
 

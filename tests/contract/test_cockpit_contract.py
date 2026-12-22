@@ -442,6 +442,7 @@ def test_wo28b_l2_l3_views_permissions_and_reconcile(
                     "ar_snapshots": [
                         {
                             "snapshot_date": "2026-10-31",
+                            "snapshot_scope": "full",
                             "customer_name": "东线门店甲",
                             "balance": "100.00",
                         }

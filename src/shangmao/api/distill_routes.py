@@ -74,6 +74,8 @@ from shangmao.auth.viewer import (
 from shangmao.db.engine import app_engine
 from shangmao.db.session import http_readonly_rls_session, rls_session
 from shangmao.ontology.concepts import _same_session_disclosure
+from shangmao.reconcile.cost_evidence import COSTED_SALES_LINES_SQL, terminal_goods_returns_sql
+from shangmao.reconcile.snapshots import OVERDUE_CUSTOMERS_SQL
 from shangmao.targets.models import shanghai_today
 
 logger = logging.getLogger(__name__)
@@ -1175,6 +1177,12 @@ def _normalize_anti_gaming(raw: Any) -> dict[str, Any]:
                     "muted_ratio_pct": ratio,
                     "downgraded": bool(downgraded),
                     "verified_28d_count": _as_int(_pick(row, _AG_VERIFIED_A)),
+                    "contradicted_stock_plenty_count": _as_int(
+                        row.get("contradicted_stock_plenty_count")
+                    ),
+                    "other_product_clue_count": _as_int(row.get("other_product_clue_count")),
+                    "unscoped_stock_plenty_count": _as_int(row.get("unscoped_stock_plenty_count")),
+                    "unknown_pack_count": _as_int(row.get("unknown_pack_count")),
                 },
             }
         )
@@ -1373,58 +1381,42 @@ def empty_visit_cards_payload(
 # 路由内置只读兜底（窗口 B 的 compute_recommendation_exclusions 未就位时使用）：
 # 口径与引擎 `_is_recommendable` / `_overdue_customers` 对齐，只输出整数 ID，不带任何金额。
 _FALLBACK_EXCLUDED_PRODUCTS_SQL = text(
-    "WITH sales AS ("
-    " SELECT l.product_id,"
-    "  COUNT(*) AS line_cnt,"
-    "  COUNT(*) FILTER (WHERE l.cost_amount_cents IS NOT NULL"
-    "                    OR l.unit_cost_cents IS NOT NULL) AS costed_line_cnt,"
-    "  COALESCE(SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)"
-    "             * l.trade_qty * l.trade_unit_price_cents), 0) AS sales_cents,"
-    "  COALESCE(SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END) * l.trade_qty), 0) AS trade_qty,"
-    "  COALESCE(SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END) * l.base_qty), 0) AS base_qty,"
-    "  COALESCE(SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END) * ("
-    "      COALESCE(NULLIF(l.cost_amount_cents, 0),"
-    "               l.base_qty * NULLIF(l.unit_cost_cents, 0)))), 0) AS cost_cents"
-    " FROM std_sales_orders o"
-    " JOIN std_sales_order_lines l ON l.order_id = o.order_id"
-    " JOIN std_customers c ON c.customer_id = o.billing_customer_id"
-    " WHERE o.tenant_id = :t AND o.order_status = 'confirmed'"
-    "   AND o.business_date >= :ps AND o.business_date <= :pe"
-    "   AND c.customer_role = 'terminal' AND NOT l.is_free_gift"
-    " GROUP BY l.product_id"
-    "), ret AS ("
-    " SELECT rl.product_id,"
-    "  COALESCE(SUM((CASE WHEN r.is_reversal THEN -1 ELSE 1 END)"
-    "             * rl.trade_qty * rl.trade_unit_price_cents), 0) AS return_cents,"
-    "  COALESCE(SUM((CASE WHEN r.is_reversal THEN -1 ELSE 1 END) * rl.trade_qty), 0)"
-    "    AS return_trade_qty,"
-    "  COALESCE(SUM((CASE WHEN r.is_reversal THEN -1 ELSE 1 END) * rl.base_qty), 0)"
-    "    AS return_base_qty"
-    " FROM std_returns r"
-    " JOIN std_return_lines rl ON rl.return_id = r.return_id"
-    " WHERE r.tenant_id = :t AND r.return_status = 'confirmed'"
-    "   AND r.return_kind = 'goods_return'"
-    "   AND r.business_date >= :ps AND r.business_date <= :pe"
-    " GROUP BY rl.product_id"
-    ")"
-    " SELECT s.product_id FROM sales s LEFT JOIN ret r ON r.product_id = s.product_id"
-    " WHERE s.costed_line_cnt < s.line_cnt"
-    "    OR (s.sales_cents - COALESCE(r.return_cents, 0))"
-    "       - (s.cost_cents - COALESCE(r.return_base_qty, 0)"
-    "          * CASE WHEN s.base_qty > 0 THEN s.cost_cents / s.base_qty ELSE 0 END) <= 0"
-    "    OR (COALESCE(r.return_trade_qty, 0) > 0"
-    "        AND COALESCE(r.return_trade_qty, 0) * 100.0"
-    "            / (s.trade_qty + COALESCE(r.return_trade_qty, 0)) > :toxic)"
+    f"""
+    WITH sales AS (
+        SELECT l.product_id,
+               COUNT(*) AS line_cnt,
+               COUNT(*) FILTER (
+                   WHERE NULLIF(l.cost_amount_cents, 0) > 0
+                      OR (NULLIF(l.cost_amount_cents, 0) IS NULL
+                          AND l.base_qty > 0 AND NULLIF(l.unit_cost_cents, 0) > 0)
+               ) AS costed_line_cnt,
+               SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
+                   * l.trade_qty * l.trade_unit_price_cents) AS sales_cents,
+               SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
+                   * l.trade_qty) AS trade_qty,
+               SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
+                   * COALESCE(NULLIF(l.cost_amount_cents, 0),
+                              l.base_qty * NULLIF(l.unit_cost_cents, 0))) AS cost_cents
+        FROM std_sales_orders o
+        JOIN {COSTED_SALES_LINES_SQL} l ON l.order_id=o.order_id AND l.tenant_id=o.tenant_id
+        JOIN std_customers c ON c.customer_id=o.billing_customer_id AND c.tenant_id=o.tenant_id
+        WHERE o.tenant_id=:t AND o.order_status = 'confirmed'
+          AND o.business_date BETWEEN :ps AND :pe
+          AND c.customer_role = 'terminal' AND NOT l.is_free_gift
+        GROUP BY l.product_id
+    ), ret AS ({terminal_goods_returns_sql()})
+    SELECT s.product_id FROM sales s LEFT JOIN ret r ON r.product_id=s.product_id
+    WHERE s.costed_line_cnt < s.line_cnt OR r.missing_return_cost_rows > 0
+       OR ROUND(s.sales_cents - COALESCE(r.return_cents,0)
+                - s.cost_cents + COALESCE(r.return_cost_cents,0)) <= 0
+       OR s.trade_qty <= 0 OR r.return_trade_qty * 100 > s.trade_qty * :toxic
+    UNION
+    SELECT r.product_id FROM ret r
+    WHERE NOT EXISTS (SELECT 1 FROM sales s WHERE s.product_id=r.product_id)
+        AND (r.missing_return_cost_rows > 0 OR r.return_trade_qty > 0)
+    """
 )
-_FALLBACK_BLOCKED_CUSTOMERS_SQL = text(
-    "SELECT ar.customer_id FROM std_ar_snapshots ar"
-    " WHERE ar.tenant_id = :t"
-    "   AND ar.snapshot_date = ("
-    "       SELECT MAX(s2.snapshot_date) FROM std_ar_snapshots s2 WHERE s2.tenant_id = :t"
-    "   )"
-    "   AND COALESCE(ar.overdue_1_30_cents, 0) + COALESCE(ar.overdue_31_60_cents, 0)"
-    "       + COALESCE(ar.overdue_61_plus_cents, 0) > 0"
-)
+_FALLBACK_BLOCKED_CUSTOMERS_SQL = OVERDUE_CUSTOMERS_SQL
 
 
 def _lock_ids(values: Iterable[Any]) -> frozenset[int]:
@@ -1434,7 +1426,7 @@ def _lock_ids(values: Iterable[Any]) -> frozenset[int]:
 
 
 def _fallback_recommendation_exclusions(
-    session: Session, tenant_id: str, *, period_start: date, period_end: date
+    session: Session, tenant_id: str, *, period_start: date, period_end: date, as_of_date: date
 ) -> tuple[frozenset[int], frozenset[int]]:
     """路由内置兜底锁集：近窗内净毛利不为正、缺成本行或真实退货超阈值的商品，与逾期欠款门店。"""
     product_rows = (
@@ -1451,7 +1443,9 @@ def _fallback_recommendation_exclusions(
         .all()
     )
     customer_rows = (
-        session.execute(_FALLBACK_BLOCKED_CUSTOMERS_SQL, {"t": tenant_id}).mappings().all()
+        session.execute(_FALLBACK_BLOCKED_CUSTOMERS_SQL, {"t": tenant_id, "as_of": as_of_date})
+        .mappings()
+        .all()
     )
     return (
         _lock_ids(row.get("product_id") for row in product_rows),
@@ -1470,7 +1464,8 @@ def _call_exclusions(
 ) -> tuple[frozenset[int], frozenset[int]]:
     if fn_excl is None:
         return _fallback_recommendation_exclusions(
-            session, tenant_id, period_start=period_start, period_end=period_end
+            session, tenant_id, period_start=period_start, period_end=period_end,
+            as_of_date=as_of_date,
         )
     raw = fn_excl(
         session,
@@ -1803,6 +1798,7 @@ def build_distill_insights(
     period_start: date,
     period_end: date,
     as_of_date: date,
+    live_feedback: bool = False,
 ) -> dict[str, Any]:
     """在调用方给定的 RLS 会话内组装商圈洞察载荷（引擎缺失或失败时逐项降级，绝不填 0 冒充）。"""
     include_financial = viewer.role in COST_VISIBLE_ROLES
@@ -1911,11 +1907,12 @@ def build_distill_insights(
     else:
         try:
             with _engine_savepoint(session):
-                # 截数日不早于上海今天：业务员今天刚提交的进店反馈，在默认账期视图下立即可见
+                # 只有默认滚动看板取当日反馈。显式回看必须与请求截点一致。
+                feedback_day = shanghai_today() if live_feedback else as_of_date
                 summaries = fn_ag(
                     session,
                     viewer.tenant_id,
-                    as_of_date=max(as_of_date, shanghai_today()),
+                    as_of_date=feedback_day,
                 )
         except _ENGINE_ERRORS as exc:
             logger.warning(
@@ -1928,6 +1925,7 @@ def build_distill_insights(
             anti_gaming = _normalize_anti_gaming(
                 [_to_plain_dict(item, False) for item in items]
             )
+            anti_gaming["as_of_date"] = feedback_day.isoformat()
             engine_state["anti_gaming"] = "ready"
 
     configs: list[dict[str, Any]] = []
@@ -2134,6 +2132,32 @@ def register_distill_routes(
             period_start = date.fromisoformat(filters.period_start)
             period_end = date.fromisoformat(filters.period_end)
             as_of = date.fromisoformat(filters.as_of_date)
+            # 滚动视图的销售日可能早于最新欠款日。让账期与禁推锁共用同一可见截点。
+            # 明确的业务区间或历史截点一律按传入日期回看。
+            if (
+                eff_role in COST_VISIBLE_ROLES
+                and f.get("preset")
+                and not f.get("period_start")
+                and not f.get("period_end")
+                and not f.get("as_of_date")
+            ):
+                latest = session.execute(
+                    text("SELECT MAX(snapshot_date) AS day FROM std_ar_snapshots "
+                         "WHERE tenant_id=:t AND snapshot_date<=:today"),
+                    {"t": viewer.tenant_id, "today": shanghai_today()},
+                ).mappings().first()
+                latest_day = latest.get("day") if latest else None
+                if isinstance(latest_day, date) and latest_day > as_of:
+                    shift = latest_day - as_of
+                    period_start += shift
+                    period_end += shift
+                    as_of = latest_day
+                    filters = replace(
+                        filters,
+                        period_start=period_start.isoformat(),
+                        period_end=period_end.isoformat(),
+                        as_of_date=as_of.isoformat(),
+                    )
             if period_start >= period_end or not (period_start <= as_of < period_end):
                 raise HTTPException(422, "统计区间非法：止日须晚于起日且截数日落在区间内")
             if period_end - period_start > timedelta(days=_MAX_ANALYSIS_DAYS):
@@ -2147,6 +2171,9 @@ def register_distill_routes(
                     period_start=period_start,
                     period_end=period_end,
                     as_of_date=as_of,
+                    live_feedback=not any(
+                        f.get(key) for key in ("as_of_date", "period_start", "period_end")
+                    ),
                 )
             except PermissionError as exc:
                 raise HTTPException(403, str(exc)) from None

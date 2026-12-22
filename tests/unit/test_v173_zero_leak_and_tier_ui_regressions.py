@@ -16,6 +16,7 @@ import re
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -208,8 +209,12 @@ def test_p02_legacy_stored_poll_response_is_sanitized() -> None:
     assert not _FORBIDDEN_SCORE_RE.search(cleaned["disclosure"]), cleaned["disclosure"]
 
 
-def test_p01_fallback_cap_and_stale_messages_have_zero_score_numbers() -> None:
+def test_p01_fallback_cap_and_stale_messages_have_zero_score_numbers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """P0-1：限额、失败退回提示、旧版页面 409 提示均不得出现逐次积分数字或扣分字样。"""
+    # 本用例使用内存夹具校验降级与封顶提示文案，不受外层沙箱 SMB_ZERO_EGRESS 干扰
+    monkeypatch.delenv("SMB_ZERO_EGRESS", raising=False)
     ctx, _ = _make_ctx()
     for chg in (0, 20, 50):
         hint = cloud_advisor._build_charge_fallback_hint(ctx, chg)

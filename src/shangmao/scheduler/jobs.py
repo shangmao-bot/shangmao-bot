@@ -127,18 +127,31 @@ def create_scheduler(
     }
     if evening_fallback is not None:
         scheduler.add_job(
-            evening_fallback, "cron", hour=evening_hour, minute=17,
-            id="evening_fallback", **cron_opts,
+            evening_fallback,
+            "cron",
+            hour=evening_hour,
+            minute=17,
+            id="evening_fallback",
+            **cron_opts,
         )
     if v2_patrol is not None:
         scheduler.add_job(
-            v2_patrol, "cron", hour=v2_patrol_hour, minute=V2_PATROL_MINUTE,
-            id=V2_PATROL_JOB_ID, **cron_opts,
+            v2_patrol,
+            "cron",
+            hour=v2_patrol_hour,
+            minute=V2_PATROL_MINUTE,
+            id=V2_PATROL_JOB_ID,
+            **cron_opts,
         )
     if v2_weekly_brief is not None:
         scheduler.add_job(
-            v2_weekly_brief, "cron", day_of_week="mon", hour=8, minute=30,
-            id=V2_WEEKLY_BRIEF_JOB_ID, **cron_opts,
+            v2_weekly_brief,
+            "cron",
+            day_of_week="mon",
+            hour=8,
+            minute=30,
+            id=V2_WEEKLY_BRIEF_JOB_ID,
+            **cron_opts,
         )
     if v2_weekly_flywheel is not None:
         scheduler.add_job(
@@ -152,8 +165,13 @@ def create_scheduler(
         )
     if v2_monthly_review is not None:
         scheduler.add_job(
-            v2_monthly_review, "cron", day=1, hour=9, minute=0,
-            id=V2_MONTHLY_REVIEW_JOB_ID, **cron_opts,
+            v2_monthly_review,
+            "cron",
+            day=1,
+            hour=9,
+            minute=0,
+            id=V2_MONTHLY_REVIEW_JOB_ID,
+            **cron_opts,
         )
     if im_morning_webhooks is not None:
         scheduler.add_job(
@@ -328,6 +346,7 @@ def _run_growth_risk_patrol(
     *,
     max_signals: int = MAX_GROWTH_PATROL_SIGNALS,
     max_scan_stores: int = MAX_GROWTH_PATROL_SCAN_STORES,
+    config_dir: Path | None = None,
 ) -> tuple[list[int], list[dict[str, Any]], list[str]]:
     """阶段 4C：把四层增长思考（主动控供 / 赊销压货 / 老店假流失）接入每日 08:15 自动巡检。
 
@@ -526,9 +545,12 @@ def _run_growth_risk_patrol(
                                         "sf_02" if c_stage == "cash_collection_match" else "S4"
                                     ),
                                     "evidence_docs": [
-                                        e.record_id for e in c_rep.case_evidence
+                                        e.record_id
+                                        for e in c_rep.case_evidence
                                         if e.evidence_id == "EV-CS-CUR" and e.record_id
-                                    ] if c_stage == "cash_collection_match" else [],
+                                    ]
+                                    if c_stage == "cash_collection_match"
+                                    else [],
                                     "severity": "high",
                                     "title": (
                                         f"【日巡检·赊销压货】「{store_nm}」"
@@ -560,10 +582,17 @@ def _run_growth_risk_patrol(
                             store_canonical_key=store_ck,
                             as_of_date=as_of_date,
                             role=role_val,
+                            config_dir=config_dir,
                         )
                     if h_rep.current_judgment.status == "supported":
                         h_stage = h_rep.current_judgment.fault_stage
                         is_ar_lock = h_stage == "ar_lock_check"
+                        v3_meta = h_rep.local_model_diagnosis
+                        v3_note = (
+                            f"｜本地V3.1：{v3_meta.get('verdict_label_zh') or v3_meta.get('label')}"
+                            if isinstance(v3_meta, dict) and v3_meta.get("source") == "local_model"
+                            else ""
+                        )
                         candidates.append(
                             (
                                 3,
@@ -582,9 +611,10 @@ def _run_growth_risk_patrol(
                                     "detail": (
                                         f"初判：{h_rep.current_judgment.headline}；"
                                         f"另一解释：{h_rep.strongest_alternative.label}；"
-                                        f"优先验证：{h_rep.priority_action.label}"
+                                        f"优先验证：{h_rep.priority_action.label}{v3_note}"
                                     ),
                                     "fault_stage": h_stage,
+                                    "model_binding": h_rep.model_binding,
                                 },
                                 h_rep,
                             )
@@ -643,6 +673,8 @@ def _run_growth_risk_patrol(
                     "store_canonical_key": meta["store_ck"],
                     "store_name": meta["store_name"],
                     "fault_stage": meta["fault_stage"],
+                    "model_binding": rep_obj.model_binding,
+                    "detail": meta["detail"],
                     "snapshot_id": snap["snapshot_id"],
                 }
             )
@@ -666,6 +698,7 @@ def run_v2_daily_patrol(
     recipients_by_role: Mapping[str, Sequence[str]] | None = None,
     daily_push_cap: int = MAX_DAILY_PUSH_CAP,
     engine: Engine | None = None,
+    config_dir: Path | None = None,
 ) -> dict[str, Any]:
     """V2.0 单事务体检落信号入口（禁止提交前另开连接推送，推送请走 run_v2_daily_patrol_cycle）。"""
     if recipients_by_role or im is not None:
@@ -680,7 +713,7 @@ def run_v2_daily_patrol(
         session, tenant, as_of_date, safety_report.alerts
     )
     growth_sig_ids, growth_findings, growth_disclosures = _run_growth_risk_patrol(
-        session, tenant, as_of_date
+        session, tenant, as_of_date, config_dir=config_dir
     )
     all_upserted_ids = [*upserted_ids, *growth_sig_ids]
     session.flush()
@@ -690,9 +723,7 @@ def run_v2_daily_patrol(
         "tenant_id": tenant,
         "as_of_date": as_of_date.isoformat(),
         "safety_alert_count": len(safety_report.alerts),
-        "safety_critical_count": sum(
-            1 for a in safety_report.alerts if a.severity == "critical"
-        ),
+        "safety_critical_count": sum(1 for a in safety_report.alerts if a.severity == "critical"),
         "growth_patrol_alert_count": len(growth_findings),
         "growth_patrol_findings": growth_findings,
         "capped_alert_count": sum(capped_by_inv.values()),
@@ -723,6 +754,7 @@ def run_v2_daily_patrol_cycle(
     recipients_by_role: Mapping[str, Sequence[str]] | None = None,
     daily_push_cap: int = MAX_DAILY_PUSH_CAP,
     engine: Engine | None = None,
+    config_dir: Path | None = None,
 ) -> dict[str, Any]:
     """两阶段事务日巡检：Tx1 提交信号落库，Tx2 按各自 RLS 会话推送，确保新信号立即可见。"""
     if patrol_role not in ("boss", "finance", "admin"):
@@ -740,6 +772,7 @@ def run_v2_daily_patrol_cycle(
             recipients_by_role=None,
             daily_push_cap=daily_push_cap,
             engine=eng,
+            config_dir=config_dir,
         )
     # Tx2：此时新信号已提交，按每个接收人独立 RLS 视角读取并推送
     cap = _clamp_push_cap(daily_push_cap)
@@ -1025,9 +1058,7 @@ def run_im_webhook_briefs_cycle(
         }
 
     eng = engine if engine is not None else app_engine()
-    fallback_base_url = (
-        default_cockpit_base_url or os.getenv("SMB_PUBLIC_BASE_URL") or ""
-    ).strip()
+    fallback_base_url = (default_cockpit_base_url or os.getenv("SMB_PUBLIC_BASE_URL") or "").strip()
 
     def _sub_due_now(sub: Any) -> bool:
         if not respect_subscription_schedule or rk not in {"morning", "evening"}:

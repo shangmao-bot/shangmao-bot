@@ -602,6 +602,7 @@ def run_primitive(
                               CAST(:as_of AS date) IS NULL
                               OR s.snapshot_date <= CAST(:as_of AS date)
                           )
+                          AND (s.retired_on IS NULL OR s.retired_on > CAST(:as_of AS date))
                         ORDER BY s.warehouse_id, s.product_id,
                                  s.snapshot_date DESC, s.snapshot_id DESC
                     )

@@ -28,6 +28,7 @@ from sqlalchemy.orm import Session
 
 from shangmao.auth.viewer import FINANCE_ROLES
 from shangmao.money import round_cents_decimal
+from shangmao.reconcile.snapshots import snapshot_filter
 
 RECENT_DAYS = 90
 _HOUSE_ACCOUNT_ROLES: frozenset[str] = frozenset({"chain_hq", "hq", "direct", "house_account"})
@@ -277,9 +278,10 @@ def _load_db_snapshot(
         "policies": """
             SELECT policy_id, name, valid_from, valid_to FROM std_policies WHERE tenant_id = :t
         """,
-        "ar_snapshots": """
+        "ar_snapshots": f"""
             SELECT DISTINCT ON (customer_id) customer_id, balance_cents, snapshot_date
-            FROM std_ar_snapshots WHERE tenant_id = :t AND snapshot_date <= :as_of
+            FROM std_ar_snapshots ar WHERE tenant_id = :t AND ar.snapshot_date <= :as_of
+              AND {snapshot_filter(session, "ar", "ar", as_of_date)}
             ORDER BY customer_id, snapshot_date DESC, snapshot_id DESC
         """,
     }

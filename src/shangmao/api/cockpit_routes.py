@@ -276,9 +276,7 @@ class _SseEventBuffer:
 
 
 class _AdvisorStreamingResponse(StreamingResponse):
-    def __init__(
-        self, content: Any, *, on_disconnect: Callable[[], None], **kwargs: Any
-    ) -> None:
+    def __init__(self, content: Any, *, on_disconnect: Callable[[], None], **kwargs: Any) -> None:
         super().__init__(content, **kwargs)
         self._on_disconnect = on_disconnect
 
@@ -413,9 +411,7 @@ def _await_advisor_turn(record: _AdvisorTurnRecord) -> AdvisorChatResponse:
     if not record.done.wait(_ADVISOR_TURN_WAIT_SECONDS):
         raise HTTPException(409, "相同提问仍在执行，请稍后使用同一 request ID 取回结果")
     if record.error_status is not None:
-        raise HTTPException(
-            record.error_status, record.error_message, headers=record.error_headers
-        )
+        raise HTTPException(record.error_status, record.error_message, headers=record.error_headers)
     if record.response is None:
         raise HTTPException(500, "参谋查询失败，请稍后重试")
     return record.response
@@ -2360,7 +2356,10 @@ def build_cockpit_router(
             engine=app_engine(),
         ) as session:
             return query_alert_radar(
-                session, eff_viewer, _resolve_from_query(session, eff_viewer, f)
+                session,
+                eff_viewer,
+                _resolve_from_query(session, eff_viewer, f),
+                config_dir=config_dir,
             )
 
     @router.post("/api/workbench/alerts/action")
@@ -2390,6 +2389,7 @@ def build_cockpit_router(
                     suppress_days=body.suppress_days,
                     as_of_date=body.as_of_date,
                     reclassify_stage=body.reclassify_stage,
+                    config_dir=config_dir,
                 )
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from None
@@ -2708,9 +2708,7 @@ def build_cockpit_router(
 
         def _try_pure_harness_turn() -> AdvisorChatResponse | None:
             channel = body.advisor_channel
-            harness_cfg = _advisor_harness.load_harness_settings(
-                eff_viewer.tenant_id, config_dir
-            )
+            harness_cfg = _advisor_harness.load_harness_settings(eff_viewer.tenant_id, config_dir)
             utterance = _advisor_router.evaluate_utterance_channel_directives(body.message)
             candidate = bool(
                 allow_harness
@@ -2734,6 +2732,7 @@ def build_cockpit_router(
                 if slot_preheld
                 else advisor_request_slot(eff_viewer.tenant_id, eff_viewer.user_id, client_ip)
             )
+
             def _load_pure_inputs() -> tuple[Any, CockpitFilters, Any] | None:
                 with rls_session(
                     eff_viewer.tenant_id,
@@ -2752,15 +2751,13 @@ def build_cockpit_router(
                     adv_cfg = _cloud_advisor.load_cloud_advisor_config(
                         session, eff_viewer.tenant_id
                     )
-                    preflight_ok, _preflight_code = (
-                        _advisor_harness.evaluate_harness_preflight(
-                            viewer=eff_viewer,
-                            authenticated_role=viewer.role,
-                            lens_switched=lens_switched,
-                            cfg=adv_cfg,
-                            harness_cfg=harness_cfg,
-                            config_dir=config_dir,
-                        )
+                    preflight_ok, _preflight_code = _advisor_harness.evaluate_harness_preflight(
+                        viewer=eff_viewer,
+                        authenticated_role=viewer.role,
+                        lens_switched=lens_switched,
+                        cfg=adv_cfg,
+                        harness_cfg=harness_cfg,
+                        config_dir=config_dir,
                     )
                     if not preflight_ok:
                         return None
@@ -2832,6 +2829,7 @@ def build_cockpit_router(
                             },
                         }
                     )
+
                 def _safe_pure_fallback(
                     reason: str, trace: Any = (), executed: Any = ()
                 ) -> AdvisorChatResponse:
@@ -5061,9 +5059,7 @@ def build_cockpit_router(
                             yield ": keep-alive\n\n"
                             next_heartbeat = now + _SSE_HEARTBEAT_SECONDS
                     if not waiter_cancelled.is_set():
-                        yield _advisor_harness.format_sse_event(
-                            _advisor_turn_terminal_event(turn)
-                        )
+                        yield _advisor_harness.format_sse_event(_advisor_turn_terminal_event(turn))
                 finally:
                     _ADVISOR_TURN_WAITER_SLOTS.release()
 
@@ -5166,9 +5162,7 @@ def build_cockpit_router(
                                 "参谋查询失败，请稍后重试",
                                 {},
                             )
-                            _fail_advisor_turn(
-                                turn, error_status, error_message, error_headers
-                            )
+                            _fail_advisor_turn(turn, error_status, error_message, error_headers)
                     if cancelled:
                         events.abort()
                     else:

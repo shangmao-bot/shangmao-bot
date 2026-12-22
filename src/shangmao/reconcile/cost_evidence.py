@@ -38,6 +38,44 @@ COSTED_SALES_LINES_SQL = f"""(
     FROM std_sales_order_lines l
 )"""
 
+
+def terminal_goods_returns_sql(*, has_return_kind: bool = True) -> str:
+    """终端商品实退（闭区间），洞察与手机兜底共用同一份原行成本与红冲符号。"""
+    kind = "AND r.return_kind = 'goods_return'" if has_return_kind else ""
+    return f"""
+        WITH over_ret AS MATERIALIZED {over_returned_source_lines_sql(inclusive_end=True)},
+        detail AS (
+            SELECT rl.product_id, rl.trade_qty, rl.base_qty,
+                   CASE WHEN r.is_reversal THEN -1 ELSE 1 END AS sign,
+                   CASE WHEN rl.is_free_gift OR sol.is_free_gift THEN 0
+                        ELSE rl.trade_qty * rl.trade_unit_price_cents END AS amount,
+                   CASE
+                     WHEN rl.base_qty = 0 AND rl.trade_qty = 0 THEN 0
+                     WHEN orig.order_status = 'confirmed' AND sol.base_qty > 0
+                          AND rl.source_line_id NOT IN (SELECT source_line_id FROM over_ret)
+                          AND {EFF_RET_UNIT_COST_SQL} > 0
+                     THEN {EFF_RET_LINE_COST_SQL}
+                   END AS return_cost
+            FROM std_returns r
+            JOIN std_return_lines rl ON rl.return_id=r.return_id AND rl.tenant_id=r.tenant_id
+            JOIN std_customers c ON c.tenant_id=r.tenant_id AND c.customer_id=r.customer_id
+            LEFT JOIN {COSTED_SALES_LINES_SQL} sol
+              ON sol.line_id=rl.source_line_id AND sol.tenant_id=r.tenant_id
+             AND sol.product_id=rl.product_id
+            LEFT JOIN std_sales_orders orig
+              ON orig.tenant_id=r.tenant_id AND orig.order_id=sol.order_id
+            WHERE r.tenant_id=:t AND r.return_status = 'confirmed'
+              AND c.customer_role = 'terminal' {kind}
+              AND r.business_date BETWEEN :ps AND :pe
+        )
+        SELECT product_id, SUM(sign * amount) AS return_cents,
+               SUM(sign * trade_qty) AS return_trade_qty,
+               SUM(sign * base_qty) AS return_base_qty,
+               SUM(sign * return_cost) AS return_cost_cents,
+               COUNT(*) FILTER (WHERE return_cost IS NULL) AS missing_return_cost_rows
+        FROM detail GROUP BY product_id
+    """
+
 EFF_SALES_UNIT_COST_SQL = (
     "(CASE WHEN NULLIF(l.cost_amount_cents, 0) IS NOT NULL AND l.base_qty > 0"
     " THEN l.cost_amount_cents::numeric / l.base_qty"

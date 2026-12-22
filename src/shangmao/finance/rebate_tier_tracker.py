@@ -26,6 +26,8 @@ from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal, InvalidOperation, localc
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from shangmao.reconcile.calendar_evidence import calendar_evidence
+from shangmao.reconcile.return_headers import unallocated_header_returns
 from shangmao.targets.calc import resolve_brand_identity
 
 _FINANCE_ROLES: frozenset[str] = frozenset({"boss", "finance", "admin"})
@@ -190,13 +192,13 @@ class RebateTierThreeLedgerResult:
     protocol_basis: str
     written_protocol_ref: str | None
     # 第一本账：返利增量账
-    achieved_cents: int
-    current_tier_rate: Decimal
+    achieved_cents: int | None
+    current_tier_rate: Decimal | None
     next_tier_threshold_cents: int | None
     next_tier_rate: Decimal | None
-    gap_cents: int
+    gap_cents: int | None
     gap_ratio: Decimal | None
-    current_accrued_rebate_cents: int
+    current_accrued_rebate_cents: int | None
     target_accrued_rebate_cents: int | None
     rebate_delta_cents: int | None
     # 第二本账：周转与临期风险账
@@ -212,6 +214,10 @@ class RebateTierThreeLedgerResult:
     capital_efficiency_rank: int | None
     recommendation: str
     disclosures: tuple[str, ...]
+    known_sales_cents: int | None = None
+    sales_range_cents: tuple[int | None, int] | None = None
+    rebate_range_cents: tuple[int, int] | None = None
+    unallocated_return_docs: tuple[str, ...] = ()
 
 
 def _compute_rebate_for_volume(
@@ -381,13 +387,21 @@ def evaluate_brand_rebate_tier(
 
     curr_rebate, curr_rate = _compute_rebate_for_volume(achieved, sorted_tiers, protocol.tier_mode)
     next_step = next((s for s in sorted_tiers if achieved < s.threshold_cents), None)
+    sales_msg = (
+        "本协议按净销售额（erp_net_sales）测算，仅供参考。进货不增加销售额，"
+        "须结合下游终端动销评估，禁止以补货凑单冲坎"
+    )
     if next_step is None:
-        msg = "已达到书面协议最高返利档位，无需额外凑单"
+        sales_basis = protocol.protocol_basis == "erp_net_sales"
+        msg = (
+            f"净销参考值达到最高档门槛，实际以对账为准。{sales_msg}"
+            if sales_basis else "已达到书面协议最高返利档位，无需额外凑单"
+        )
         return RebateTierThreeLedgerResult(
             brand=protocol.brand,
             period=protocol.period,
             enabled=True,
-            status="achieved_top_tier",
+            status="reference_only_sales_basis" if sales_basis else "achieved_top_tier",
             reference_only=ref_only,
             accrued_only=True,
             tier_mode=protocol.tier_mode,
@@ -434,10 +448,6 @@ def evaluate_brand_rebate_tier(
 
     # 销售口径协议：单纯向厂方补货压库不产生销售额，绝不把采购额误计作达成增量！
     if protocol.protocol_basis == "erp_net_sales":
-        sales_msg = (
-            "本协议按净销售额（erp_net_sales）核算返利，单纯向厂方进货压库不增加销售额，"
-            "须结合下游终端动销促销方案评估，禁止以补货凑单冲坎"
-        )
         disclosures.append(sales_msg)
         return RebateTierThreeLedgerResult(
             brand=protocol.brand,
@@ -679,6 +689,56 @@ def rank_multi_brand_rebate_tiers(
     return tuple(ranked)
 
 
+def _sales_reference(
+    session: Session, tenant: str, protocol: BrandRebateProtocol,
+    as_of: date, known: int, result: RebateTierThreeLedgerResult,
+) -> RebateTierThreeLedgerResult:
+    """在已入账商品销售基础上比较两端，不把单头强摊，更不把未同步当零。"""
+    if protocol.valid_from is None or protocol.valid_to is None:
+        return result
+    start = str(protocol.valid_from)
+    end = str(min(protocol.valid_to, as_of) + timedelta(days=1))
+    calendar = calendar_evidence(session, tenant, start, end)
+    headers = unallocated_header_returns(session, tenant, start, end, str(as_of))
+    if not calendar.issues and not headers:
+        return replace(result, known_sales_cents=known)
+    tiers = sorted(protocol.tiers, key=lambda step: step.threshold_cents)
+    low: int | None = None
+    high = known
+    if not calendar.issues and all(row.cents is not None for row in headers):
+        low = known - sum(max(0, row.cents or 0) for row in headers)
+        high -= sum(min(0, row.cents or 0) for row in headers)
+    # 售后整段未知时，缺乏可证的净销下界。按已入账销售，返利最低为零。
+    lower = _compute_rebate_for_volume(low or 0, tiers, protocol.tier_mode)[0]
+    upper = _compute_rebate_for_volume(high, tiers, protocol.tier_mode)[0]
+    docs = tuple(h.doc_no for h in headers)
+    msg = "品牌净销待核。请先核对销售、售后覆盖和退货归属。"
+    note = (
+        "只按已入账商品交易列示保守至乐观参考区间，"
+        "未覆盖日期的交易未知，区间不作结算或采购依据。"
+        if low is None else
+        "按待分配退货全部归入至全部不归入本品牌列参考区间，不作结算或采购依据。"
+    )
+    # 即使不再扣任何退货也够不到首档时，旧只读进度字段可保留已记商品金额。
+    # 存在单头归属歧义、可能触档或没有正向实绩时，仅列情景区间，绝不报已达值。
+    recorded_progress = known if not headers and 0 < known < tiers[0].threshold_cents else None
+    if recorded_progress is not None:
+        note += "首档以下的进度金额只代表已入账商品交易，售后尚未核平。"
+    return replace(
+        result, enabled=False, status="pending_verification", reference_only=True,
+        achieved_cents=recorded_progress, current_tier_rate=None,
+        current_accrued_rebate_cents=None,
+        next_tier_rate=None, next_tier_threshold_cents=None, gap_cents=None, gap_ratio=None,
+        target_accrued_rebate_cents=None, rebate_delta_cents=None,
+        known_sales_cents=known, sales_range_cents=(low, high),
+        rebate_range_cents=(lower, upper), unallocated_return_docs=docs,
+        recommendation=msg,
+        disclosures=(
+            msg, note, *calendar.issues, *(f"退货待归属 {h.day} {h.doc_no}" for h in headers)
+        ),
+    )
+
+
 def evaluate_brand_rebate_tiers_db(
     session: Session,
     tenant_id: str,
@@ -833,6 +893,7 @@ FROM (
     FROM std_inventory_snapshots s
     JOIN std_warehouses w ON w.warehouse_id = s.warehouse_id AND w.tenant_id = :t
     WHERE s.tenant_id = :t AND s.snapshot_date <= :as_of
+      AND (s.retired_on IS NULL OR s.retired_on > :as_of)
       AND w.is_sellable AND w.warehouse_type <> 'damaged'
     ORDER BY s.warehouse_id, s.product_id, s.snapshot_date DESC, s.snapshot_id DESC
 ) latest
@@ -1147,6 +1208,8 @@ GROUP BY product_id
                 capital_efficiency_rank=None,
                 recommendation=lock_msg,
             )
+        elif res.enabled and proto.protocol_basis == "erp_net_sales":
+            res = _sales_reference(session, t_id, proto, as_of_date, achieved, res)
         results.append(
             replace(
                 res,

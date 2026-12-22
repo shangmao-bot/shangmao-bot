@@ -20,6 +20,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from shangmao.auth.viewer import FINANCE_ROLES
+from shangmao.reconcile.snapshots import balance_snapshot, inventory_rows_sql
 
 _VALID_UNIT_DIMS = frozenset({"store", "rep", "product", "channel", "unit"})
 
@@ -35,48 +36,6 @@ def _require_finance_role(role: str) -> None:
         raise PermissionError(f"角色 {role!r} 无权访问应付账款与经营资金占用核算")
 
 
-def _select_latest_snapshot_date(
-    session: Session,
-    table: str,
-    tenant_id: str,
-    as_of: date,
-) -> tuple[date | None, str | None]:
-    """优先取 <= as_of 最新含 full 的快照日，否则退回最新 partial 快照日；同日混用返回 mixed。"""
-    full_dt = session.scalar(
-        text(
-            f"SELECT MAX(snapshot_date) FROM {table}"
-            " WHERE tenant_id = :t AND snapshot_date <= :as_of"
-            "   AND snapshot_scope = 'full'"
-        ),
-        {"t": tenant_id, "as_of": as_of},
-    )
-    snap_dt = full_dt
-    if snap_dt is None:
-        snap_dt = session.scalar(
-            text(
-                f"SELECT MAX(snapshot_date) FROM {table}"
-                " WHERE tenant_id = :t AND snapshot_date <= :as_of"
-            ),
-            {"t": tenant_id, "as_of": as_of},
-        )
-    if snap_dt is None:
-        return None, None
-    scopes = {
-        str(s or "full").strip().lower()
-        for s in session.scalars(
-            text(
-                f"SELECT DISTINCT snapshot_scope FROM {table}"
-                " WHERE tenant_id = :t AND snapshot_date = :sd"
-            ),
-            {"t": tenant_id, "sd": snap_dt},
-        ).all()
-    }
-    if len(scopes) > 1:
-        return snap_dt, "mixed"
-    only_scope = next(iter(scopes), "partial")
-    return snap_dt, ("full" if only_scope == "full" else "partial")
-
-
 def compute_ar_aging(
     session: Session,
     tenant_id: str,
@@ -87,11 +46,11 @@ def compute_ar_aging(
     """确定性核算公司应收净额、自然账龄四档（含未知档与贷方预收）与合同逾期分档。"""
     _require_finance_role(role)
     as_of = _parse_as_of(as_of_date)
-    snap_dt, snap_scope = _select_latest_snapshot_date(
-        session, "std_ar_snapshots", tenant_id, as_of
-    )
+    edition = balance_snapshot(session, tenant_id, as_of, "ar")
+    snap_dt, snap_scope = edition.day, edition.label
     if snap_dt is None:
         return {
+            **edition.fields("ar"),
             "snapshot_date": None,
             "snapshot_scope": None,
             "balance_status": "missing",
@@ -113,10 +72,8 @@ def compute_ar_aging(
             "disclosures": ["尚未导入客户应收快照表，应收余额与账龄保持待核"],
         }
 
-    scope_clause = "" if snap_scope == "mixed" else "AND a.snapshot_scope = :scope"
+    scope_clause = "AND (a.retired_on IS NULL OR a.retired_on > :sd)"
     query_params: dict[str, Any] = {"t": tenant_id, "sd": snap_dt}
-    if snap_scope != "mixed":
-        query_params["scope"] = snap_scope
     rows = (
         session.execute(
             text(
@@ -224,12 +181,12 @@ def compute_ar_aging(
     balance_status = "ready" if snap_scope == "full" else "partial_scope"
     if snap_scope == "mixed":
         disclosures.append(
-            f"截至 {snap_dt.isoformat()} 同一快照日同时存在 full 与 partial 应收记录，"
-            "已全量纳入避免静默遗漏，但公司应收总盘按局部范围（partial_scope）标待核"
+            f"截至 {snap_dt.isoformat()} 同一快照日同时存在 full 与 partial 或未知范围的应收记录，"
+            "仅列同日已知成员小计，但公司应收总盘按局部范围（partial_scope）标待核"
         )
     elif snap_scope != "full":
         disclosures.append(
-            f"截至 {snap_dt.isoformat()} 仅有局部范围（partial）应收快照，公司应收总盘不完整"
+            f"截至 {snap_dt.isoformat()} 应收快照范围为 {snap_scope}，公司应收总盘待核"
         )
 
     if row_cnt == 0:
@@ -296,14 +253,19 @@ def compute_ar_aging(
             f"合同逾期存在 {ov_pending_cnt} 户缺失、{ov_conflict_cnt} 户冲突，全盘逾期标待核"
         )
 
+    if edition.stale or edition.current is None:
+        disclosures.append(edition.note("ar"))
     return {
+        **edition.fields("ar"),
         "snapshot_date": snap_dt.isoformat(),
         "snapshot_scope": snap_scope,
         "balance_status": balance_status,
         "aging_status": aging_status,
         "overdue_status": overdue_status,
         "row_count": row_cnt,
-        "ar_net_balance_cents": ar_net,
+        # 旧合同保留同日混合范围的成员小计。公司余额只读 ar_current_cents。
+        "ar_net_balance_cents": ar_net if edition.mixed else edition.current,
+        "ar_known_subtotal_cents": ar_net,
         "ar_gross_debit_cents": ar_gross_debit,
         "ar_credit_balance_cents": cred if aging_status == "ready" else ar_neg_bal_abs,
         "natural_aging": aging_payload if aging_status == "ready" else None,
@@ -329,11 +291,11 @@ def compute_ap_maturity(
     """确定性核算供应商应付、预付独立毛额与滚动五档到期节奏（仅 boss/finance/admin）。"""
     _require_finance_role(role)
     as_of = _parse_as_of(as_of_date)
-    snap_dt, snap_scope = _select_latest_snapshot_date(
-        session, "std_ap_snapshots", tenant_id, as_of
-    )
+    edition = balance_snapshot(session, tenant_id, as_of, "ap")
+    snap_dt, snap_scope = edition.day, edition.label
     if snap_dt is None:
         return {
+            **edition.fields("ap"),
             "snapshot_date": None,
             "snapshot_scope": None,
             "balance_status": "missing",
@@ -354,10 +316,8 @@ def compute_ap_maturity(
             "disclosures": ["尚未导入供应商应付快照表，应付到期与净经营资金占用保持待核"],
         }
 
-    ap_scope_clause = "" if snap_scope == "mixed" else "AND snapshot_scope = :scope"
+    ap_scope_clause = "AND (retired_on IS NULL OR retired_on > :sd)"
     ap_params: dict[str, Any] = {"t": tenant_id, "sd": snap_dt}
-    if snap_scope != "mixed":
-        ap_params["scope"] = snap_scope
     rows = (
         session.execute(
             text(
@@ -493,12 +453,12 @@ def compute_ap_maturity(
     balance_status = "ready" if snap_scope == "full" else "partial_scope"
     if snap_scope == "mixed":
         disclosures.append(
-            f"截至 {snap_dt.isoformat()} 同一快照日同时存在 full 与 partial 应付记录，"
-            "已全量纳入避免静默遗漏，但公司应付总盘按局部范围（partial_scope）标待核"
+            f"截至 {snap_dt.isoformat()} 同一快照日同时存在 full 与 partial 或未知范围的应付记录，"
+            "仅列同日已知成员小计，但公司应付总盘按局部范围（partial_scope）标待核"
         )
     elif snap_scope != "full":
         disclosures.append(
-            f"截至 {snap_dt.isoformat()} 仅有局部范围（partial）应付快照，公司应付总盘不完整"
+            f"截至 {snap_dt.isoformat()} 应付快照范围为 {snap_scope}，公司应付总盘待核"
         )
 
     if row_cnt == 0:
@@ -553,14 +513,18 @@ def compute_ap_maturity(
     sev_rank = {"critical": 0, "high": 1, "warn": 2}
     alerts.sort(key=lambda x: (sev_rank.get(x["severity"], 9), -(x["amount_cents"] or 0)))
 
+    if edition.stale or edition.current is None:
+        disclosures.append(edition.note("ap"))
     return {
+        **edition.fields("ap"),
         "snapshot_date": snap_dt.isoformat(),
         "snapshot_scope": snap_scope,
         "balance_status": balance_status,
         "gross_status": gross_status,
         "maturity_status": maturity_status,
         "row_count": row_cnt,
-        "ap_net_balance_cents": ap_net,
+        "ap_net_balance_cents": edition.current,
+        "ap_known_subtotal_cents": ap_net,
         "payable_total_cents": pay_sum if gross_status == "ready" else None,
         "prepayment_total_cents": pre_sum if gross_status == "ready" else None,
         "verified_payable_subtotal_cents": pay_sum if gross_ok_cnt > 0 else None,
@@ -611,11 +575,13 @@ def compute_inventory_capital(
             "disclosures": ["尚未导入仓库库存快照表，库存占资与经营资金占用保持待核"],
         }
 
+    inventory = inventory_rows_sql(session, as_of, include_cost=True)
     rows = (
         session.execute(
             text(
-                """
-                SELECT s.product_id,
+                f"""
+                WITH latest AS ({inventory})
+                SELECT s.product_id, s.snapshot_date, s.snapshot_scope,
                        p.sku,
                        p.name AS product_name,
                        p.base_category,
@@ -628,17 +594,16 @@ def compute_inventory_capital(
                        s.expiry_date,
                        s.book_value_cents,
                        s.cost_source
-                FROM std_inventory_snapshots s
+                FROM latest s
                 JOIN std_products p
                   ON p.product_id = s.product_id AND p.tenant_id = s.tenant_id
                 JOIN std_warehouses w
                   ON w.warehouse_id = s.warehouse_id AND w.tenant_id = s.tenant_id
                 WHERE s.tenant_id = :t
-                  AND s.snapshot_date = :sd
                 ORDER BY COALESCE(s.book_value_cents, 0) DESC, p.sku ASC, w.name ASC
                 """
             ),
-            {"t": tenant_id, "sd": snap_dt},
+            {"t": tenant_id, "as_of": as_of},
         )
         .mappings()
         .all()
@@ -730,7 +695,12 @@ def compute_inventory_capital(
             "严禁按档案进价或 0 补算，公司完整库存占资标待核"
         )
 
-    if unverified_rows == 0 and neg_rows == 0:
+    full = bool(rows) and all(
+        r["snapshot_scope"] == "full" and r["snapshot_date"] == snap_dt for r in rows
+    )
+    if not full:
+        disclosures.append("按仓品截至查询日的最近有效快照列示已核小计，全仓覆盖待核")
+    if full and unverified_rows == 0 and neg_rows == 0:
         inv_status = "ready"
         inv_total: int | None = verified_total
     elif verified_total > 0:
@@ -742,6 +712,7 @@ def compute_inventory_capital(
 
     return {
         "snapshot_date": snap_dt.isoformat(),
+        "inventory_scope": "full" if full else "unknown",
         "inventory_status": inv_status,
         "inventory_total_cents": inv_total,
         "verified_inventory_subtotal_cents": (
@@ -775,10 +746,8 @@ def _build_ar_unit_breakdowns(
     # Z-P1-02 / Z-P1-08：归属与维度绑定统一按 min(as_of, ar_snap_date) 观测，
     # 业务员限定 0029 白名单，维度按 canonical_key（兼容旧键）并含 valid_to 当日
     eff_obs = min(as_of, ar_snap_date)
-    ar_scope_clause = "" if ar_snap_scope == "mixed" else "AND a.snapshot_scope = :scope"
+    ar_scope_clause = "AND (a.retired_on IS NULL OR a.retired_on > :sd)"
     ar_params: dict[str, Any] = {"t": tenant_id, "sd": ar_snap_date, "eff_obs": eff_obs}
-    if ar_snap_scope != "mixed":
-        ar_params["scope"] = ar_snap_scope
 
     # 1) 查每客户快照行及客户主档（含结算主体归并 + 观测日生效唯一业务员判定）
     ar_rows = (
@@ -1101,8 +1070,8 @@ def query_working_capital_report(
     # 公司级经营资金占用（含预付完整口径）
     inv_total = inv["inventory_total_cents"]
     inv_sub = inv["verified_inventory_subtotal_cents"]
-    ar_net = ar["ar_net_balance_cents"]
-    ap_net = ap["ap_net_balance_cents"]
+    ar_net = ar["ar_current_cents"]
+    ap_net = ap["ap_current_cents"]
     pay_tot = ap["payable_total_cents"]
     pre_tot = ap["prepayment_total_cents"]
 

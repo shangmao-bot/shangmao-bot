@@ -557,6 +557,8 @@ _METRIC_ALIASES: dict[str, tuple[str, ...]] = {
     "valid_cost_bucket_count": ("有效成本桶", "成本桶"),
     "cost_verified_entities": (
         "已核成本主体",
+        "盈亏已核主体",
+        "成本已核主体",
         "成本已核商品",
         "成本已核单品",
         "成本已核门店",
@@ -1097,6 +1099,9 @@ _METRIC_ALIASES: dict[str, tuple[str, ...]] = {
         "收支相抵",
         "打平",
     ),
+    "pending_count": ("盈亏待核合计", "待核主体总数", "待核主体"),
+    "pending_return_coverage_count": ("售后待核", "售后覆盖待核", "退货覆盖待核"),
+    "verified_partial_gp1": ("已核部分毛利", "已核部分毛利一"),
     "pending_cost_only_count": (
         "缺进货成本",
         "缺采购成本",

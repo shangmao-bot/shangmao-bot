@@ -256,6 +256,7 @@ def verify_catalog_manifest(
         catalog.signature,
         key_id=catalog.key_id,
         extra_pubkeys=extra_pubkeys,
+        purpose="board_pack",
     )
     return catalog
 
@@ -360,6 +361,7 @@ def extract_verified_pack_zip(
             manifest_sig,
             key_id=manifest.key_id,
             extra_pubkeys=extra_pubkeys,
+            purpose="board_pack",
         )
     except SignatureVerificationError:
         raise

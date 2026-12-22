@@ -73,9 +73,9 @@
 
 ---
 
-## 第三步：支持的 9 个确定性只读工具
+## 第三步：支持的 21 个确定性只读工具
 
-连接成功后，您可以直接用自然语言提问，AI 工作台会自动按需调用以下确定性工具：
+此处列的是直连 MCP 的 21 项工具。本机 AI 参谋有 22 项本机工具，启用专家会员后另有 3 项专家工具。三者范围不同，实际可用项还取决于岗位与接入配置。
 
 | 工具名 | 用途说明 | 岗位权限范围 |
 |---|---|---|
@@ -88,6 +88,18 @@
 | `get_today_actions` | 本人岗位今日要办与待核验闭环动作 | 全岗（本人岗位视角） |
 | `list_and_query_custom_boards` | 列出并查询全部自定义看板与**热更新看板包**数据 | 全岗（自动隐藏无权查看的含成本看板） |
 | `get_cockpit_links` | 返回对应 PC 驾驶舱、手机版 `/m` 与 V2 工作台直达链接 | 全岗（仅返回本岗位允许视角） |
+| `run_growth_meta_diagnosis` | 经营增长诊断 | 按岗位和可见范围返回 |
+| `get_working_capital_and_aging` | 应收账龄、应付节奏与资金占用 | 老板、财务、管理员 |
+| `search_entities` | 查找客户和商品 | 按岗位可见范围 |
+| `get_returns_analysis` | 销退分析 | 按岗位可见范围 |
+| `get_profit_and_loss_ranking` | 盈亏与倒挂排行 | 老板、财务、管理员 |
+| `get_ar_and_fee_summary` | 应收和费用 | 老板、财务、管理员 |
+| `get_sales_rep_performance` | 业务员表现 | 业务员仅本人，其他按岗位 |
+| `compare_periods_or_entities` | 时段或主体对照 | 按岗位可见范围 |
+| `get_data_completeness_audit` | 数据接入完整程度 | 按岗位可见范围 |
+| `get_distill_insights` | 商圈经营洞察 | 管理及职能岗位，不含业务员 |
+| `get_target_and_rebate_progress` | 目标进度与返利 | 按岗位可见范围 |
+| `get_roi_analysis` | 活动投产分析 | 老板、财务、管理员 |
 
 ---
 

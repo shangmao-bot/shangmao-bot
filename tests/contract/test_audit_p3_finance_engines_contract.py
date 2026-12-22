@@ -247,8 +247,9 @@ def test_bl01_bl02_bl03_bl17_bl18_gp_freeze_and_reconcile_calibers(seed, as_role
         s.execute(
             text(
                 "INSERT INTO std_ar_snapshots"
-                " (tenant_id, snapshot_date, customer_id, balance_cents)"
-                " VALUES (:t, '2026-09-30', :hq, 18000), (:t, '2026-10-15', :hq, 999000)"
+                " (tenant_id, snapshot_date, customer_id, balance_cents, snapshot_scope)"
+                " VALUES (:t, '2026-09-30', :hq, 18000, 'full'),"
+                " (:t, '2026-10-15', :hq, 999000, 'full')"
             ),
             {"t": t, "hq": hq},
         )

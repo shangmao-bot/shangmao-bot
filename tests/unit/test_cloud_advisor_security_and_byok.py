@@ -72,7 +72,11 @@ def _make_draft(intent: str = "overview") -> AdvisorChatResponse:
 # ==============================================================================
 
 
-def test_mcp_zero_import_of_cloud_advisor_and_strict_6_condition_gate() -> None:
+def test_mcp_zero_import_of_cloud_advisor_and_strict_6_condition_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 本用例使用内存夹具校验 6 项资格门禁，不受外层沙箱 SMB_ZERO_EGRESS 干扰
+    monkeypatch.delenv("SMB_ZERO_EGRESS", raising=False)
     mcp_dir = _REPO_ROOT / "src" / "shangmao" / "mcp"
     for py_file in mcp_dir.rglob("*.py"):
         tree = ast.parse(py_file.read_text(encoding="utf-8"))
@@ -160,7 +164,11 @@ def test_mcp_zero_import_of_cloud_advisor_and_strict_6_condition_gate() -> None:
 # ==============================================================================
 
 
-def test_ssrf_defense_matrix_dns_rebinding_redirect_and_ollama_fingerprint() -> None:
+def test_ssrf_defense_matrix_dns_rebinding_redirect_and_ollama_fingerprint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 本用例使用内存夹具校验 SSRF 与 DNS Rebinding 防护，不受外层沙箱 SMB_ZERO_EGRESS 干扰
+    monkeypatch.delenv("SMB_ZERO_EGRESS", raising=False)
     blocked_urls = [
         ("http://169.254.169.254/latest/meta-data", False),
         ("https://169.254.169.254", False),

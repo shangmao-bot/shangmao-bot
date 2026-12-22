@@ -1,7 +1,7 @@
-# 啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.7.14）
+# 啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.7.15）
 
 > **一份文档，两位读者；Windows 与苹果 Mac 电脑通用**：
-> - **给经销商老板 / 经办人**：花 2 分钟看完「第一部分」。想先看效果，请从 GitHub Release 单独下载并打开 **`zhuoke-ai-v1.7.14-offline-demo.html`**。离线问答只回放预设样例。想接自己公司 ERP 真正用起来，**只需把仓库地址交给你的 AI 助手，告诉它你用的 ERP 系统，全程零聊天密码、免按 F12、免填管理员表单——在弹出的独立原生浏览器窗口里亲自登一下滑块，AI 就能免 Docker 全自动装好、把数据拉进本地并直接打开老板看板**。
+> - **给经销商老板 / 经办人**：花 2 分钟看完「第一部分」。想先看效果，请从 GitHub Release 单独下载并打开 **`zhuoke-ai-v1.7.15-offline-demo.html`**。离线问答只回放预设样例。想接自己公司 ERP 真正用起来，**只需把仓库地址交给你的 AI 助手，告诉它你用的 ERP 系统，全程零聊天密码、免按 F12、免填管理员表单——在弹出的独立原生浏览器窗口里亲自登一下滑块，AI 就能免 Docker 全自动装好、把数据拉进本地并直接打开老板看板**。
 > - **给 AI 助手（WorkBuddy / DeepSeek / Claude Code / Cursor / Codex / Antigravity 等）**：请**先读「第二部分 · 0. 能力边界与防卡死熔断铁律」**，再按确定性 5 步状态机推进——`v1.6.4` 起 `--manual` 默认拉起**独立非无痕原生 Edge/Chrome 窗口 + 本机回环 CDP 自动取牌**（0 次 F12、0 扫描日常浏览器 Cookie），**单机自用默认运行 `uv run smb open-cockpit --port 8000` 免填 `/setup` 表单直达看板**，全程非交互 CLI 执行（禁 `wsl.exe` / COM / 临时 ConPTY 探测）。
 
 ---
@@ -12,7 +12,7 @@
 
 | 你现在想干什么 | 怎么做（Windows 和苹果 Mac 电脑都一样） | 需要装软件或看懂技术吗？ |
 |---|---|---|
-| **① 先看效果、体验全部看板与预警** | 直接打开国内高速镜像站 **[https://xinjingxiao.com/zhuoke/](https://xinjingxiao.com/zhuoke/)** 点「在线打开演示」，或从 GitHub Release 下载 **`zhuoke-ai-v1.7.14-offline-demo.html`**，用浏览器直接打开就能点！ | **完全不用！** 离线单文件，不依赖任何人电脑的 IP，零真实公司名，内置「啄客AI 参谋鸟」对话机器人、UI 2.0 浅/深双主题、11 大视角 + 5 类预警雷达 + 电子小票全可交互体验。 |
+| **① 先看效果、体验全部看板与预警** | 直接打开国内高速镜像站 **[https://xinjingxiao.com/zhuoke/](https://xinjingxiao.com/zhuoke/)** 点「在线打开演示」，或从 GitHub Release 下载 **`zhuoke-ai-v1.7.15-offline-demo.html`**，用浏览器直接打开就能点！ | **完全不用！** 离线单文件，不依赖任何人电脑的 IP，零真实公司名，内置「啄客AI 参谋鸟」对话机器人、UI 2.0 浅/深双主题、11 大视角 + 5 类预警雷达 + 电子小票全可交互体验。 |
 | **② 接入自己公司的 ERP 真正用起来** | 把仓库地址或本文件夹交给你的 AI 助手，告诉它你用的 ERP（内置 11 套只读抓取器：舟谱/拉卡拉/中科 B2B/助航/好帮你/管家婆 A8 一键就绪；益分销/用友 T+/好业财首次抓会话；勤策/来肯蜂翅实验性或走导表）即可（国内打不开 GitHub 时 AI 会自动走官方国内镜像站 `https://xinjingxiao.com/zhuoke/` 下载）。 | **不用懂代码、不用装 Docker Desktop、不用按 F12 复制令牌、不用填管理员注册表，也不用把密码发进聊天窗！** AI 会自动内置拉起便携本地 PostgreSQL 16 数据库（Windows 仅约 22.5 MB），并弹开一个独立的原生正常浏览器窗口由你亲手登录+拖滑块（互不干扰日常浏览器），登完瞬间自动拿牌拉近 30 天真实数据，然后直接为你打开本地老板看板！ |
 
 > **大白话提醒关于 `http://127.0.0.1:8000`**：装好后 AI 给你的 `127.0.0.1` 网址是**只运行在你自己这台电脑里的专属地址**——别人从外面打不开它，这正是为什么你的进价、毛利和客户名单 100% 不会外泄！请用电脑自带的 Edge / Chrome / Safari 浏览器打开它（AI 助手自带的小预览窗可能会显示空白，切到正常浏览器就能打开）。
@@ -40,7 +40,7 @@
 1. **第一步**：打开你电脑上的 AI 助手（WorkBuddy / Cursor / Claude Code / Codex / Antigravity 等），新建或选定任意空文件夹作为工作目录。
 2. **第二步**：直接把官方仓库地址（`https://github.com/shangmao-bot/shangmao-bot` 或国内镜像 `https://xinjingxiao.com/zhuoke/`）发给它，说一句：
    > 请拉取这个仓库到本地并完整阅读《啄客AI_项目说明与AI自动部署指南.md》，帮我免 Docker 自动装好本地环境，并按只读零密码方式接入我们公司的 ERP 数据打开本机看板。
-3. **第三步**：AI 装完免 Docker 本地库并启动 `127.0.0.1:8000` 服务后，会问你用的是哪家 ERP，然后在你电脑上弹开一个**独立的原生正常 Edge/Chrome 窗口**，你只需亲自登录并随手拖过滑块——**不用按 F12、不用复制任何令牌，也不用再去填 `/setup` 管理员密码**，AI 会自动拉取近 30 天真实数据并直接在你的浏览器里点亮老板看板（日后要给财务/业务员开号时，再在看板右上角设定密码即可）！
+3. **第三步**：AI 装完免 Docker 本地库并启动 `127.0.0.1:8000` 服务后，会问你用的是哪家 ERP，然后在你电脑上弹开一个**独立的原生正常 Edge/Chrome 窗口**，你只需亲自登录并随手拖过滑块——**不用按 F12、不用复制任何令牌，也不用再去填 `/setup` 管理员密码**，AI 会自动拉取近 30 天真实数据、在你的电脑桌面自动生成一个**带啄客 Logo 的本地看板快捷方式（`啄客AI看板`）**并直接在浏览器里点亮老板看板！以后每次看数，**直接双击桌面上的啄客图标**即可联网访问本机看板（服务未启动时页面还会自动提示一键启动并自动重连；日后要给财务/业务员开号时，再在看板右上角设定密码即可）！
 
 ### 5. 日常怎么刷新、热更新和自动找开发者修 Bug？
 
@@ -179,12 +179,14 @@
   - 接入真实企业前**务必清除演示环境变量**再起服：
     - Windows 已使用上面的 `Start` 命令时会自动清除本次启动继承的演示变量，无需重复启动。
     - macOS / Linux：`unset SMB_DEMO_MODE && uv run smb serve --host 127.0.0.1 --port 8000`
-  - **用 `smb open-cockpit` 在原生浏览器免填表打开（先调 `GET /readyz` 确认 `200`）**：
+  - **用 `smb open-cockpit` 在原生浏览器免填表打开，并自动在桌面生成带啄客 Logo 的网页快捷方式（先调 `GET /readyz` 确认 `200`）**：
     ```sh
-    # 自动创建本机老板账号（0600 落盘）并通过 60s 仅本机回环一次性票据直接跳进 /cockpit
+    # 自动创建本机老板账号（0600 落盘）、在桌面生成带啄客 Logo 的本地看板快捷方式，并通过 60s 仅本机回环一次性票据直达 /cockpit
     uv run smb open-cockpit --port 8000
+    # 若需单独重新生成、修改端口/局域网地址或自定义桌面目录（零 COM、零凭据，macOS 生成带啄客图标的 .html，Windows 生成绑定啄客 .ico 图标的 .url 指向本地智能入口 .html）：
+    uv run smb create-shortcut --port 8000
     ```
-    （仅当老板明确要配置多员工账号或自行设密码时，才打开 `http://127.0.0.1:8000/setup`。）
+    （仅当老板明确要配置多员工账号或自行设密码时，才打开 `http://127.0.0.1:8000/setup`；如明确不需要桌面快捷方式，可追加 `--no-shortcut` 或设 `SMB_AUTO_SHORTCUT=0`。）
 
   <details>
   <summary>可选高级服务器模式（仅已有 Docker/PG 服务器时参考，老板电脑跳过）</summary>
@@ -227,11 +229,11 @@
        - macOS：`pbpaste | uv run smb fetch run zhoupu --tenant default --days 30 --token-stdin`
    - **③ 三级熔断（老板不想操作 F12 或连续遇阻时）**：请老板从 ERP 导出 `.xlsx` / `.csv` 放入工作区，运行 `uv run smb connectors`（`zhoupu-erp` / `lakala-yunzhanggui` / `qince-sfa` / `generic-l1-erp`）完成 `configure` -> `--dry-run` -> 导入，0 登录点亮看板。
 4. **无滑块直连系统（拉卡拉 / 中科 / 助航 / 好帮你）**：请老板在本地交互终端无回显输入账号密码（`uv run smb fetch run <系统> --tenant default --days 30`），不经过聊天框；好帮你等私有部署系统补传 `--host <系统地址>`。
-5. **免填表单直达看板并大白话汇报**：核对 `/readyz` == `ready`、`--dry-run` 或入库行数、覆盖日期及待核项后，运行 `uv run smb open-cockpit --port 8000` 自动初始化本机老板账号并在系统原生浏览器直达 `/cockpit`（无需让老板填 `/setup`）。
+5. **免填表单直达看板、生成桌面快捷方式并大白话汇报**：核对 `/readyz` == `ready`、`--dry-run` 或入库行数、覆盖日期及待核项后，运行 `uv run smb open-cockpit --port 8000` 自动初始化本机老板账号、在电脑桌面自动生成带啄客 Logo 的本地看板快捷方式（若端口不是 8000 请传实际端口，也可单独运行 `uv run smb create-shortcut --port <端口>`），并在系统原生浏览器直达 `/cockpit`（无需让老板填 `/setup`）。汇报时明确告知老板桌面已生成「啄客AI看板」快捷方式，日后直接双击即可进入本地看板。
 
 #### Step 4：跨平台安全热更新协议（Hot-Update Loop）
 
-**v1.7.14 升级提示**　从 v1.7.13 升级**无新增数据库迁移**（维持 44 个迁移，唯一单头 `0042_wo58_distill_lean_foundation`；若从 v1.7.12 或更早版本升级请执行 `uv run smb db upgrade`），全面升级 Pure Harness 纯净多轮查账参谋（扩展至 22 个本机确定性只读查账工具 + 3 个专家订阅会员 MCP 工具）、落地字段级四域证据链核验引擎与回答溯源面板、加固专家入参服务端实证提取与会员订阅安全验签、补齐自费活动增量 ROI 严格三态与终端门店退货排行二批隔离，并支持流式请求统一截止时间与断连即时取消。旧库无交易凭据的舟谱成本继续标为待核。请先读[舟谱历史账升级](START_HERE.md#舟谱历史账升级)，只在独立空库核对补证包。
+**v1.7.15 升级提示**　从 v1.7.14 或更早版本升级**包含 3 项新增数据库迁移**（`0043_action_net_sales`、`0043b_action_document_counts`、`0044_snapshot_editions`，共 47 个迁移，唯一单头 `0044_snapshot_editions`），启动数据库后请务必执行 `uv run smb db upgrade`。本版落地全链路经营可信度深度加固（来源客户编码/送达店/业务员归属隔离、库存快照有效版本与老库恢复/多来源隔离、红冲净销与 B 级单据计数同步核验、ROI 活动期真实零与未到期边界、拜访卡同店同日多商品去重、返利与盈亏分组取整守恒）、端侧轻量三层增长诊断引擎全链路接通与会员安全加固（公仓零权重，缺包自动静默回退确定性规则），并新增一键生成带啄客 Logo 的桌面本地看板快捷方式（`smb open-cockpit` 自动创建，亦可运行 `smb create-shortcut`）。旧库无交易凭据的舟谱成本继续标为待核。请先读[舟谱历史账升级](START_HERE.md#舟谱历史账升级)，只在独立空库核对补证包。
 
 **跨版本升级**　从 v1.7.4 或更早版本升级需执行 0036 和 0037 等迁移。写入作废单或批次信息后，旧约束可能阻止回退，降级也会删除批次列。恢复旧版本需要配套的升级前备份，并核对后续新增记录。
 
@@ -251,9 +253,9 @@
      CURRENT_TAG=$(git describe --tags --exact-match 2>/dev/null || git rev-parse --short HEAD)
      ```
 2. **备份旧实例。** 在原配置目录下对应的实例运行 `uv run smb db status --json`，核对 `data_dir` 与端口。内置数据库先执行 `uv run smb db stop`，再确认已停止。将完整数据目录和对应实例配置备份到源码目录以外、仅本人可访问的位置。按现有备份流程验证可恢复性。任何一步失败都应先停止升级。外置数据库请使用对应的数据库备份流程。
-3. **同步新版并核对数据库。** 以下以 Git 安装、目标 v1.7.14 为例。ZIP 安装请将新版解压到新目录，跳过第一行。逐条执行，任何一条失败都应停止。继续使用原实例目录和原数据库端口。外置数据库跳过内置库启动命令。
+3. **同步新版并核对数据库。** 以下以 Git 安装、目标 v1.7.15 为例。ZIP 安装请将新版解压到新目录，跳过第一行。逐条执行，任何一条失败都应停止。继续使用原实例目录和原数据库端口。外置数据库跳过内置库启动命令。
    ```sh
-   git checkout v1.7.14
+   git checkout v1.7.15
    uv sync --locked
    uv run smb db start
    uv run smb db upgrade
@@ -269,4 +271,4 @@
    ```sh
    uv run python scripts/check_public_surface.py ./.tmp_feedback
    ```
-3. 展示脱敏摘要请老板确认后，使用 `gh issue create --repo shangmao-bot/shangmao-bot --label "bug,ai-auto-feedback" --title "[v1.7.14 自动反馈] <一句话报错摘要>" --body-file ./.tmp_feedback/feedback.md` 提交，或保存为 `待提交开发者故障单_已脱敏.md` 附 Issue 链接请老板粘贴提交。
+3. 展示脱敏摘要请老板确认后，使用 `gh issue create --repo shangmao-bot/shangmao-bot --label "bug,ai-auto-feedback" --title "[v1.7.15 自动反馈] <一句话报错摘要>" --body-file ./.tmp_feedback/feedback.md` 提交，或保存为 `待提交开发者故障单_已脱敏.md` 附 Issue 链接请老板粘贴提交。

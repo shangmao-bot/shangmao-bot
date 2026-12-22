@@ -7,7 +7,7 @@
   期间按 business_date 归属。
 - 毛利一 = 净销售额 − Σ(行 base_qty × unit_cost_cents)（缺成本行记 NULL 并单列披露，
   不得按 0 估算）。
-- 应收余额 = std_ar_snapshots 最近快照日余额合计。
+- 应收余额仅使用截至查询日最新的明确全量有效批次。
 - 库存金额 = Σ(on_hand × unit_cost_cents)（缺成本品同样单列披露）。
 """
 
@@ -20,6 +20,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from shangmao.money import CumulativeCents
 from shangmao.reconcile.cost_evidence import (
     COSTED_SALES_LINES_SQL,
     over_returned_source_lines_sql,
@@ -49,15 +50,16 @@ def fee_fetch_failed_for_period(
 
 
 def return_coverage_for_period(
-    session: Session, tenant: str, period_start: str, period_end: str
+    session: Session, tenant: str, period_start: str, period_end: str,
+    *, require_calendar: bool = False,
 ) -> dict[str, Any]:
-    """检查期间内各业务日售后/退货覆盖是否完整；缺任意日覆盖或存在待核退单即返回 complete=False。"""
+    """complete 表示交易日到齐。月结等场景再要求两域逐自然日都可比。"""
     ro_key = session.info.get("_smb_ro_cache_key")
     cache_bucket: dict[Any, dict[str, Any]] | None = None
     cache_k: Any = None
     if ro_key is not None:
         cache_bucket = session.info.setdefault("_smb_ro_ret_cov", {})
-        cache_k = (ro_key, tenant, str(period_start), str(period_end))
+        cache_k = (ro_key, tenant, str(period_start), str(period_end), require_calendar)
         if cache_k in cache_bucket:
             cached = dict(cache_bucket[cache_k])
             for list_k in ("missing_dates", "covered_dates", "reasons"):
@@ -251,7 +253,12 @@ def return_coverage_for_period(
         "status": "complete",
         "missing_dates": [],
         "covered_dates": covered_dates,
-        "comparable": (sales_complete if tenant_tracks_sales_lines else len(sales_dates) == days),
+        # 正式月结的自然日要求独立于既有经营归因的交易日可比口径。
+        "comparable": (
+            days > 0 and sales_complete and len(covered_dates) == days
+            if require_calendar else
+            (sales_complete if tenant_tracks_sales_lines else len(sales_dates) == days)
+        ),
         "reasons": [],
         "note": "",
     })
@@ -329,13 +336,9 @@ def net_sales_by_customer(
            "cutoff": cutoff_at})
     # 拆零销售可能产生不足一分的金额。按稳定顺序累计取整，门店合计等于期间取整额。
     result = {}
-    total = Decimal(0)
-    previous_cents = 0
+    running = CumulativeCents()
     for area, amount in rows:
-        total += amount
-        cents = int(total.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-        result[area] = cents - previous_cents
-        previous_cents = cents
+        result[area] = running.add(amount)
     if cache_bucket is not None and cache_k is not None:
         cache_bucket[cache_k] = dict(result)
     return result
@@ -500,23 +503,12 @@ FROM gp_rows
 
 def ar_balance_cents(
     session: Session, tenant: str, as_of: str | None = None
-) -> tuple[int, str | None]:
-    """应收余额。as_of 给定时取该日（含）之前最近快照，可重做历史日结。"""
-    row = session.execute(
-        text(
-            """
-SELECT CAST(COALESCE(SUM(balance_cents), 0) AS BIGINT), MAX(snapshot_date)
-FROM std_ar_snapshots s
-WHERE tenant_id = :t
-  AND snapshot_date = (SELECT MAX(snapshot_date) FROM std_ar_snapshots
-                       WHERE tenant_id = :t
-                       AND (CAST(:as_of AS date) IS NULL
-                            OR snapshot_date <= CAST(:as_of AS date)))
-"""
-        ),
-        {"t": tenant, "as_of": as_of},
-    ).one()
-    return int(row[0] or 0), (str(row[1]) if row[1] else None)
+) -> tuple[int | None, str | None]:
+    """返回可核实的全司余额和最近一次快照日，缺少完整证据时金额留空。"""
+    from shangmao.reconcile.snapshots import balance_snapshot
+
+    edition = balance_snapshot(session, tenant, as_of)
+    return edition.current, str(edition.day) if edition.day else None
 
 
 def inventory_value_cents(
@@ -533,6 +525,7 @@ WITH latest AS (
     FROM std_inventory_snapshots
     WHERE tenant_id = :t
       AND (CAST(:as_of AS date) IS NULL OR snapshot_date <= CAST(:as_of AS date))
+      AND (retired_on IS NULL OR retired_on > CAST(:as_of AS date))
     ORDER BY warehouse_id, product_id, snapshot_date DESC, snapshot_id DESC
 )
 SELECT CAST(ROUND(COALESCE(SUM(

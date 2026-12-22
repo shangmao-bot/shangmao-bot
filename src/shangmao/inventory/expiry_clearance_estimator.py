@@ -27,6 +27,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from shangmao.reconcile.cost_evidence import snapshot_effective_unit_cost_sql
+from shangmao.reconcile.snapshots import inventory_rows_sql
 
 _FINANCE_COST_ROLES: frozenset[str] = frozenset({"boss", "finance", "admin"})
 _ALLOWED_ROLES: frozenset[str] = frozenset({"boss", "finance", "admin", "ops", "scm"})
@@ -555,18 +556,11 @@ def evaluate_expiry_clearance(
     # 成本口径复用 0038 快照证据：missing/conflict 一律 NULL，无批次优先账面总值/快照单价，
     # 仅 cost_source IS NULL 才兼容回退产品主档单价；有批次优先批次单价。
     snap_cost_sql = snapshot_effective_unit_cost_sql("s", "p", "lot")
+    inventory = inventory_rows_sql(session, as_of_date, include_cost=True)
     inv_rows = session.execute(
         text(
             f"""
-WITH latest AS (
-    SELECT DISTINCT ON (warehouse_id, product_id)
-           snapshot_id, snapshot_date, warehouse_id, product_id,
-           on_hand, available, expiry_date, expiry_lots,
-           book_value_cents, unit_cost_cents, cost_source
-    FROM std_inventory_snapshots
-    WHERE tenant_id = :t AND snapshot_date <= :as_of
-    ORDER BY warehouse_id, product_id, snapshot_date DESC, snapshot_id DESC
-)
+WITH latest AS ({inventory})
 SELECT s.snapshot_id, s.warehouse_id, s.product_id,
        CASE WHEN s.expiry_lots IS NULL THEN s.on_hand ELSE COALESCE(lot.on_hand, lot.qty) END,
        CASE WHEN s.expiry_lots IS NULL THEN s.expiry_date ELSE lot.expiry_date END,

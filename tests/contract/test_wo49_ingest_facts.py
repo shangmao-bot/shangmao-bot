@@ -120,6 +120,27 @@ def test_explicit_cancel_restore_replay_and_frozen_month(seed, as_role, tmp_path
     assert _import(seed, tmp_path, allow_confirmed_update=True).skipped_as_duplicate
     assert _kpi(seed, as_role)["net_sales_cents"] == 20000
     with seed.session() as s, s.begin():
+        cov_batch = int(
+            s.execute(
+                text(
+                    "INSERT INTO sync_batches"
+                    " (tenant_id, data_cutoff_at, exporter_name, batch_hash)"
+                    " VALUES (:t, '2026-11-30T23:59:59+08:00', 'zhoupu', :h)"
+                    " RETURNING batch_id"
+                ),
+                {"t": seed.tenant_id, "h": f"cov-nov-{seed.tenant_id}"},
+            ).scalar_one()
+        )
+        s.execute(
+            text(
+                "INSERT INTO sync_batch_coverage"
+                " (tenant_id, batch_id, domain, business_date, status, reason)"
+                " SELECT :t, :b, d, day::date, 'complete', 'full Nov coverage'"
+                " FROM (VALUES ('sales_lines'), ('returns')) AS domains(d)"
+                " CROSS JOIN generate_series(DATE '2026-11-01', DATE '2026-11-30', '1 day') AS day"
+            ),
+            {"t": seed.tenant_id, "b": cov_batch},
+        )
         assert (
             freeze_period(
                 s,

@@ -33,6 +33,8 @@ from shangmao.distill.contracts import (
 )
 from shangmao.distill.health_gate import run_distill_health_gate
 from shangmao.money import round_cents_decimal
+from shangmao.reconcile.cost_evidence import COSTED_SALES_LINES_SQL, terminal_goods_returns_sql
+from shangmao.reconcile.snapshots import overdue_customers
 
 _HIGH_MARGIN_PCT = Decimal("10")
 _HIGH_COVERAGE_PCT = Decimal("60")
@@ -66,12 +68,6 @@ def _has_column(session: Session, table_name: str, column_name: str) -> bool:
             {"t": table_name, "c": column_name},
         )
     )
-
-
-def _to_int_cents(value: Any) -> int:
-    if value is None:
-        return 0
-    return round_cents_decimal(Decimal(str(value)))
 
 
 def _pct(numer: Decimal, denom: Decimal) -> float:
@@ -173,12 +169,12 @@ def _product_sales(
             text(
                 "SELECT l.product_id,"
                 " COUNT(*) FILTER ("
-                "   WHERE l.trade_qty > 0 AND ROUND(l.trade_qty * l.trade_unit_price_cents) > 0"
+                "   WHERE l.trade_qty > 0 AND l.trade_qty * l.trade_unit_price_cents > 0"
                 " ) AS paid_line_cnt,"
                 " COUNT(*) FILTER ("
-                "   WHERE l.trade_qty > 0 AND ROUND(l.trade_qty * l.trade_unit_price_cents) > 0"
+                "   WHERE l.trade_qty > 0 AND l.trade_qty * l.trade_unit_price_cents > 0"
                 "     AND COALESCE(NULLIF(l.cost_amount_cents, 0),"
-                "                  ROUND(l.base_qty * NULLIF(l.unit_cost_cents, 0))) > 0"
+                "                  l.base_qty * NULLIF(l.unit_cost_cents, 0)) > 0"
                 " ) AS costed_paid_line_cnt,"
                 " COALESCE(SUM((CASE WHEN o.is_reversal THEN -1 ELSE 1 END)"
                 "   * l.trade_qty * l.trade_unit_price_cents), 0) AS sales_cents,"
@@ -193,7 +189,8 @@ def _product_sales(
                 " COUNT(DISTINCT o.order_id) AS order_cnt,"
                 " COUNT(DISTINCT o.billing_customer_id) AS customer_cnt"
                 " FROM std_sales_orders o"
-                " JOIN std_sales_order_lines l ON l.order_id = o.order_id"
+                f" JOIN {COSTED_SALES_LINES_SQL} l"
+                "   ON l.order_id = o.order_id AND l.tenant_id = o.tenant_id"
                 " JOIN std_customers c ON c.customer_id = o.billing_customer_id"
                 " WHERE o.tenant_id = :t AND o.order_status = 'confirmed'"
                 "   AND o.business_date >= :ps AND o.business_date <= :pe"
@@ -219,32 +216,10 @@ def _goods_returns(
     period_end: date,
     has_return_kind: bool,
 ) -> dict[int, dict[str, Any]]:
-    kind_cond = "AND r.return_kind = 'goods_return'" if has_return_kind else ""
     rows = (
         session.execute(
-            text(
-                "SELECT rl.product_id,"
-                " COALESCE(SUM((CASE WHEN r.is_reversal THEN -1 ELSE 1 END)"
-                "   * rl.trade_qty * rl.trade_unit_price_cents), 0) AS return_cents,"
-                " COALESCE(SUM((CASE WHEN r.is_reversal THEN -1 ELSE 1 END)"
-                "   * rl.trade_qty), 0) AS return_trade_qty,"
-                " COALESCE(SUM((CASE WHEN r.is_reversal THEN -1 ELSE 1 END)"
-                "   * rl.base_qty), 0) AS return_base_qty"
-                " FROM std_returns r"
-                " JOIN std_return_lines rl ON rl.return_id = r.return_id"
-                " JOIN std_customers c ON c.tenant_id = r.tenant_id"
-                "   AND c.customer_id = r.customer_id"
-                " WHERE r.tenant_id = :t AND r.return_status = 'confirmed'"
-                f" {kind_cond}"
-                " AND c.customer_role = 'terminal' AND NOT r.is_reversal"
-                " AND r.business_date >= :ps AND r.business_date <= :pe"
-                " GROUP BY rl.product_id"
-            ),
-            {
-                "t": tenant_id,
-                "ps": period_start,
-                "pe": period_end,
-            },
+            text(terminal_goods_returns_sql(has_return_kind=has_return_kind)),
+            {"t": tenant_id, "ps": period_start, "pe": period_end},
         )
         .mappings()
         .all()
@@ -393,27 +368,8 @@ def _store_purchase_dates(
     return out
 
 
-def _overdue_customers(session: Session, tenant_id: str) -> set[int]:
-    rows = (
-        session.execute(
-            text(
-                "SELECT ar.customer_id,"
-                " COALESCE(ar.overdue_1_30_cents, 0)"
-                " + COALESCE(ar.overdue_31_60_cents, 0)"
-                " + COALESCE(ar.overdue_61_plus_cents, 0) AS overdue_cents"
-                " FROM std_ar_snapshots ar"
-                " WHERE ar.tenant_id = :t"
-                "   AND ar.snapshot_date = ("
-                "       SELECT MAX(s2.snapshot_date) FROM std_ar_snapshots s2"
-                "       WHERE s2.tenant_id = :t"
-                "   )"
-            ),
-            {"t": tenant_id},
-        )
-        .mappings()
-        .all()
-    )
-    return {int(r["customer_id"]) for r in rows if _to_int_cents(r["overdue_cents"]) > 0}
+def _overdue_customers(session: Session, tenant_id: str, as_of_date: date) -> set[int]:
+    return overdue_customers(session, tenant_id, as_of_date)
 
 
 def _median_interval(dates: list[date]) -> int | None:
@@ -423,31 +379,27 @@ def _median_interval(dates: list[date]) -> int | None:
     return max(round(statistics.median(gaps)), 1)
 
 
-def _sku_cost_verified(srow: dict[str, Any], cost_enabled: bool) -> bool:
-    if not cost_enabled:
-        return False
+def _sku_cost_verified(srow: dict[str, Any]) -> bool:
     paid = int(srow["paid_line_cnt"] or 0)
     costed = int(srow["costed_paid_line_cnt"] or 0)
     return paid > 0 and costed == paid
 
 
-def _net_margin_cents(srow: dict[str, Any], rrow: dict[str, Any]) -> int:
-    sales_cents = _to_int_cents(srow["sales_cents"])
-    return_cents = _to_int_cents(rrow.get("return_cents", 0))
-    cost_cents = _to_int_cents(srow["cost_cents"])
-    base_qty = Decimal(str(srow["base_qty"] or 0))
-    return_base_qty = Decimal(str(rrow.get("return_base_qty", 0) or 0))
-    unit_cost = cost_cents / base_qty if base_qty > 0 else Decimal("0")
-    net_cost_cents = cost_cents - return_base_qty * unit_cost
+def _net_margin_cents(srow: dict[str, Any], rrow: dict[str, Any]) -> int | None:
+    if rrow.get("missing_return_cost_rows") or not _sku_cost_verified(srow):
+        return None
     return round_cents_decimal(
-        Decimal(str(sales_cents - return_cents)) - Decimal(str(net_cost_cents))
+        Decimal(srow["sales_cents"])
+        - Decimal(rrow.get("return_cents") or 0)
+        - Decimal(srow["cost_cents"])
+        + Decimal(rrow.get("return_cost_cents") or 0)
     )
 
 
 def _true_return_rate_pct(srow: dict[str, Any], rrow: dict[str, Any]) -> float:
     trade_qty = Decimal(str(srow["trade_qty"] or 0))
     return_trade_qty = Decimal(str(rrow.get("return_trade_qty", 0) or 0))
-    return _pct(return_trade_qty, trade_qty + return_trade_qty)
+    return _pct(return_trade_qty, trade_qty) if trade_qty > 0 else 0.0
 
 
 def _excluded_product_ids(
@@ -455,16 +407,22 @@ def _excluded_product_ids(
     returns: dict[int, dict[str, Any]],
     cost_enabled: bool,
 ) -> frozenset[int]:
-    excluded: set[int] = set()
+    excluded = {
+        pid
+        for pid, row in returns.items()
+        if pid not in sales and (row.get("missing_return_cost_rows") or row["return_trade_qty"] > 0)
+    }
     for pid, srow in sales.items():
         rrow = returns.get(pid, {})
-        if cost_enabled and not _sku_cost_verified(srow, cost_enabled):
+        # 即使全局毛利轴已停用，也逐品核对，不让全局降级放行亏损品。
+        margin = _net_margin_cents(srow, rrow)
+        # 禁推与是否向当前岗位显示毛利分开。缺原行、零成本不能默认为盈利。
+        if margin is None or margin <= 0:
             excluded.add(pid)
             continue
-        if cost_enabled and _net_margin_cents(srow, rrow) <= 0:
-            excluded.add(pid)
-            continue
-        if _true_return_rate_pct(srow, rrow) > float(_TOXIC_RETURN_RATE_PCT):
+        qty = Decimal(srow["trade_qty"] or 0)
+        returned = Decimal(rrow.get("return_trade_qty") or 0)
+        if qty <= 0 or returned * 100 > qty * _TOXIC_RETURN_RATE_PCT:
             excluded.add(pid)
     return frozenset(excluded)
 
@@ -479,7 +437,7 @@ def compute_recommendation_exclusions(
 ) -> tuple[frozenset[int], frozenset[int]]:
     """返回 `(excluded_product_ids, blocked_customer_ids)`（纯整数集合，零金额/毛利数值）。
 
-    - `excluded_product_ids`：① 缺成本/零成本付费行（cost_enabled 时）或净毛利 `<= 0`
+    - `excluded_product_ids`：① 缺成本/零成本付费行、退货缺原行或净毛利 `<= 0`
       的亏损单品；② 终端口径真实退货率 `> 25%` 的高退货毒药单品（成本禁用也一律锁入）。
     - `blocked_customer_ids`：存在逾期应收的门店 ID（仅当前会话具备应收读取权限时查询，
       否则安全返回空集，绝不触发 0041 AR RESTRICTIVE 报错）。
@@ -499,31 +457,50 @@ def compute_recommendation_exclusions(
 
     has_return_kind = _has_column(session, "std_returns", "return_kind")
     sales = _product_sales(session, tenant_id, period_start, period_end)
-    returns = _goods_returns(
-        session, tenant_id, period_start, period_end, has_return_kind
+    returns = _goods_returns(session, tenant_id, period_start, period_end, has_return_kind)
+    excluded = _window_exclusions(
+        session,
+        tenant_id,
+        period_start,
+        period_end,
+        sales,
+        returns,
+        cost_enabled,
+        has_return_kind,
     )
+    role = session.scalar(text("SELECT current_setting('app.role', true)"))
+    blocked = (
+        frozenset(_overdue_customers(session, tenant_id, as_of_date))
+        if role in COST_VISIBLE_ROLES
+        else frozenset()
+    )
+    return excluded, blocked
+
+
+def _window_exclusions(
+    session: Session,
+    tenant_id: str,
+    period_start: date,
+    period_end: date,
+    sales: dict[int, dict[str, Any]],
+    returns: dict[int, dict[str, Any]],
+    cost_enabled: bool,
+    has_return_kind: bool,
+) -> frozenset[int]:
     excluded = set(_excluded_product_ids(sales, returns, cost_enabled))
 
     # 双窗口并集硬锁：滚动窗口 > 30 天时，再取近 30 天窗口核算单品成本完备性与净
     # 毛利，把「总账仍正毛利、近 30 天已由盈转亏/缺成本/高退货」的单品一并并入
     # 禁推池，防止手机端误推近期转亏品。
     if (period_end - period_start).days > 30:
-        recent_start = max(period_start, as_of_date - timedelta(days=30))
+        recent_start = period_end - timedelta(days=30)
         recent_sales = _product_sales(session, tenant_id, recent_start, period_end)
         recent_returns = _goods_returns(
             session, tenant_id, recent_start, period_end, has_return_kind
         )
-        excluded |= set(
-            _excluded_product_ids(recent_sales, recent_returns, cost_enabled)
-        )
+        excluded |= set(_excluded_product_ids(recent_sales, recent_returns, cost_enabled))
 
-    role = session.scalar(text("SELECT current_setting('app.role', true)"))
-    blocked = (
-        frozenset(_overdue_customers(session, tenant_id))
-        if role in COST_VISIBLE_ROLES
-        else frozenset()
-    )
-    return (frozenset(excluded), blocked)
+    return frozenset(excluded)
 
 
 def _nonfinancial_quadrant(coverage_pct: float, repurchase_pct: float) -> str:
@@ -587,7 +564,9 @@ def compute_distill_insights(
     store_product_days = _store_product_days(session, tenant_id, period_start, period_end)
     store_product_qty = _store_product_qty(session, tenant_id, period_start, period_end)
 
-    excluded_products = _excluded_product_ids(sales, returns, cost_enabled)
+    excluded_products = _window_exclusions(
+        session, tenant_id, period_start, period_end, sales, returns, cost_enabled, has_return_kind,
+    )
 
     # ---- 四象限：财务岗按净毛利分档，非财务岗纯箱数铺市/复购分档 ----
     quadrants: list[dict[str, Any]] = []
@@ -609,7 +588,6 @@ def compute_distill_insights(
         )
         repurchase_pct = _pct(Decimal(repurchase_cust), Decimal(cust_cnt))
 
-        sku_verified = _sku_cost_verified(srow, cost_enabled)
         excluded = pid in excluded_products
 
         common: dict[str, Any] = {
@@ -629,17 +607,16 @@ def compute_distill_insights(
         }
 
         if include_financial:
-            net_sales_cents = _to_int_cents(srow["sales_cents"]) - _to_int_cents(
-                rrow.get("return_cents", 0)
+            net_sales_cents = round_cents_decimal(
+                Decimal(srow["sales_cents"]) - Decimal(rrow.get("return_cents") or 0)
             )
-            if not sku_verified:
+            net_margin_cents = _net_margin_cents(srow, rrow) if cost_enabled else None
+            if net_margin_cents is None:
                 quadrant = "unverified_cost"
-                net_margin_cents = None
                 net_margin_pct = None
                 gross_profit_cents = None
                 gross_margin = None
             else:
-                net_margin_cents = _net_margin_cents(srow, rrow)
                 net_margin_pct = _pct(
                     Decimal(net_margin_cents), Decimal(net_sales_cents)
                 )
@@ -682,10 +659,13 @@ def compute_distill_insights(
         for pid in recommendable:
             nm = _net_margin_cents(sales[pid], returns.get(pid, {}))
             qty = Decimal(str(sales[pid]["trade_qty"] or 0))
-            unit_margin[pid] = Decimal(nm) / qty if qty > 0 else Decimal("0")
+            if nm is not None and cost_enabled:
+                unit_margin[pid] = Decimal(nm) / qty if qty > 0 else Decimal("0")
 
     # ---- Leave-One-Out 同商圈 × 同业态缺口测算 ----
-    overdue: set[int] = _overdue_customers(session, tenant_id) if include_financial else set()
+    overdue: set[int] = (
+        _overdue_customers(session, tenant_id, as_of_date) if include_financial else set()
+    )
     peer_gaps: list[dict[str, Any]] = []
     gap_by_cid: dict[int, dict[str, Any]] = {}
     for cid, prof in profiles.items():
@@ -737,11 +717,11 @@ def compute_distill_insights(
             )
             boxes = float(total_boxes.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
         gp: int | None = None
-        if include_financial and gap_items and not blocked:
+        if include_financial and cost_enabled and gap_items and not blocked:
             total_gp = sum(
                 (
                     _peer_avg_qty(g["product_id"], peers, store_product_qty)
-                    * unit_margin.get(g["product_id"], Decimal("0"))
+                    * unit_margin[g["product_id"]]
                     for g in gap_items
                 ),
                 Decimal("0"),

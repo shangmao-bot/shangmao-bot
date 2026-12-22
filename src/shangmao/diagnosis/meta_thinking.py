@@ -15,6 +15,7 @@ import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from statistics import median
 from typing import Any
 
@@ -230,8 +231,12 @@ _OBJECT_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
 
 _CONFLICT_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:超授信|高应收|欠款|账期|赊销).{0,20}(?:冲量|放货|旺季|增长|要货|供货)"),
-    re.compile(r"(?:旺季|冲量|抢份额|返利坎级|价格战).{0,20}(?:保现金|控风险|控费|压货|现金流|回款)"),
-    re.compile(r"(?:保现金|控风险|守价).{0,14}(?:还是|vs|VS|与|或).{0,14}(?:放货|抢增长|冲量|抢份额|压货)"),
+    re.compile(
+        r"(?:旺季|冲量|抢份额|返利坎级|价格战).{0,20}(?:保现金|控风险|控费|压货|现金流|回款)"
+    ),
+    re.compile(
+        r"(?:保现金|控风险|守价).{0,14}(?:还是|vs|VS|与|或).{0,14}(?:放货|抢增长|冲量|抢份额|压货)"
+    ),
 )
 
 
@@ -499,9 +504,7 @@ def evaluate_erp_noise_filter(
         {"t": tenant_id, "ck": _ck},
     ).scalar()
     area_keys = [str(_ck)] + [
-        str(x)
-        for x in (target_natural_keys or [])
-        if x and str(x) != str(_ck)
+        str(x) for x in (target_natural_keys or []) if x and str(x) != str(_ck)
     ]
     target_role_raw = session.execute(
         text(
@@ -540,13 +543,12 @@ def evaluate_erp_noise_filter(
     ro_key = session.info.get("_smb_ro_cache_key")
     if ro_key is not None:
         peers_cache = session.info.setdefault("_smb_ro_noise_peers", {})
-        peers_k = (
-            ro_key, tenant_id, peer_base_start, peer_cur_start, as_of_date, target_role
-        )
+        peers_k = (ro_key, tenant_id, peer_base_start, peer_cur_start, as_of_date, target_role)
         if peers_k not in peers_cache:
-            peer_rows = session.execute(
-                text(
-                    """
+            peer_rows = (
+                session.execute(
+                    text(
+                        """
                     WITH rev_order AS (
                         SELECT rv.original_doc_id,
                                COALESCE(
@@ -615,12 +617,18 @@ def evaluate_erp_noise_filter(
                            ) AS areas
                     FROM store_orders so
                     """
-                ),
-                {
-                    "t": tenant_id, "b0": peer_base_start, "c0": peer_cur_start,
-                    "aod": as_of_date, "target_role": target_role,
-                },
-            ).mappings().all()
+                    ),
+                    {
+                        "t": tenant_id,
+                        "b0": peer_base_start,
+                        "c0": peer_cur_start,
+                        "aod": as_of_date,
+                        "target_role": target_role,
+                    },
+                )
+                .mappings()
+                .all()
+            )
             peers_cache[peers_k] = [
                 (
                     str(r["canonical_key"]),
@@ -642,9 +650,10 @@ def evaluate_erp_noise_filter(
             peer_base_orders += b_n
             peer_cur_orders += n_n
     else:
-        peer_row = session.execute(
-            text(
-                """
+        peer_row = (
+            session.execute(
+                text(
+                    """
                 WITH rev_order AS (
                     SELECT rv.original_doc_id,
                            COALESCE(
@@ -709,12 +718,20 @@ def evaluate_erp_noise_filter(
                        SUM(now_n) AS cur_orders
                 FROM peers WHERE before_n > 0
                 """
-            ),
-            {
-                "t": tenant_id, "ck": _ck, "b0": peer_base_start, "c0": peer_cur_start,
-                "aod": as_of_date, "area": peer_area_key, "target_role": target_role,
-            },
-        ).mappings().one()
+                ),
+                {
+                    "t": tenant_id,
+                    "ck": _ck,
+                    "b0": peer_base_start,
+                    "c0": peer_cur_start,
+                    "aod": as_of_date,
+                    "area": peer_area_key,
+                    "target_role": target_role,
+                },
+            )
+            .mappings()
+            .one()
+        )
         peer_base_stores = int(peer_row["base_stores"] or 0)
         peer_base_orders = int(peer_row["base_orders"] or 0)
         peer_cur_orders = int(peer_row["cur_orders"] or 0)
@@ -767,8 +784,7 @@ def evaluate_erp_noise_filter(
 
     if not peer_scope_is_region:
         external_missing_list.append(
-            "该店缺少观察日有效的片区档案，以上大盘对照仅为可见范围参考，"
-            "不能据此做单店归因。"
+            "该店缺少观察日有效的片区档案，以上大盘对照仅为可见范围参考，不能据此做单店归因。"
         )
 
     if not peer_checked:
@@ -851,6 +867,7 @@ def run_meta_thinking_diagnosis_from_db(
     business_posture: BusinessPosture = "unspecified",
     max_skills: int = 3,
     as_known_at: datetime | None = None,
+    config_dir: Path | None = None,
 ) -> MetaThinkingDiagnosisResult:
     """统一元思考只读编排入口：FORCE RLS + 排噪 + 动态执行 1~3 个技能 + 汇总盲区与双路径。"""
     _assert_pg_readonly_transaction(session)
@@ -882,8 +899,7 @@ def run_meta_thinking_diagnosis_from_db(
             {
                 "skill_id": sid,
                 "reason": (
-                    f"当前岗位（{role}）无权调用财务/组织审计技能 {sid}，"
-                    "已按最小权限隔离跳过。"
+                    f"当前岗位（{role}）无权调用财务/组织审计技能 {sid}，已按最小权限隔离跳过。"
                 ),
             }
         )
@@ -908,8 +924,7 @@ def run_meta_thinking_diagnosis_from_db(
                     {
                         "skill_id": sid,
                         "reason": (
-                            "未指定 canonical_sku，跳过单品可卖未卖空白排查"
-                            "（绝不瞎猜目标规格）。"
+                            "未指定 canonical_sku，跳过单品可卖未卖空白排查（绝不瞎猜目标规格）。"
                         ),
                     }
                 )
@@ -941,6 +956,7 @@ def run_meta_thinking_diagnosis_from_db(
                 lookback_days=lookback_days,
                 credit_limit_cents=credit_limit_cents,
                 business_posture=business_posture,
+                config_dir=config_dir,
             )
             raw_reports.append(rep)
         elif sid == "sales_org_incentive_supply_diag":

@@ -16,11 +16,17 @@ pytestmark = pytest.mark.unit
 NOV = ("2026-11-01", "2026-12-01")
 
 
-def _import(seed, tables: dict, batch_hash: str) -> None:
+def _import(
+    seed,
+    tables: dict,
+    batch_hash: str,
+    *,
+    cutoff_at: str = "2026-11-24T23:59:59+08:00",
+) -> None:
     pkg = StandardPackage(
         tenant_id=seed.tenant_id,
         batch_hash=batch_hash,
-        data_cutoff_at="2026-11-24T23:59:59+08:00",
+        data_cutoff_at=cutoff_at,
         exporter_name="test",
         tables=tables,
     )
@@ -46,6 +52,7 @@ class TestFirstReconciliation:
     def test_three_numbers_tie_out(self, seed):
         tables = _basic_tables("100.00")
         tables["ar_snapshots"] = [{"snapshot_date": "2026-11-24",
+                                   "snapshot_scope": "full",
                                    "customer_name": "对账客户", "balance": "100.00"}]
         _import(seed, tables, "h-rec-1")
         with seed.session() as s:
@@ -105,10 +112,35 @@ class TestQualityMatrix:
             assert any(i.code == "tail_zero_cost" for i in tolerable)
 
 
+def _cover_november(session, tenant_id: str, tag: str) -> None:
+    bid = int(
+        session.execute(
+            text(
+                "INSERT INTO sync_batches"
+                " (tenant_id, data_cutoff_at, exporter_name, batch_hash)"
+                " VALUES (:t, '2026-11-30T23:59:59+08:00', 'test', :h)"
+                " RETURNING batch_id"
+            ),
+            {"t": tenant_id, "h": f"cov-nov-{tag}-{tenant_id}"},
+        ).scalar_one()
+    )
+    session.execute(
+        text(
+            "INSERT INTO sync_batch_coverage"
+            " (tenant_id, batch_id, domain, business_date, status, reason)"
+            " SELECT :t, :b, d, day::date, 'complete', 'full Nov coverage'"
+            " FROM (VALUES ('sales_lines'), ('returns')) AS domains(d)"
+            " CROSS JOIN generate_series(DATE '2026-11-01', DATE '2026-11-30', '1 day') AS day"
+        ),
+        {"t": tenant_id, "b": bid},
+    )
+
+
 class TestFreezeAndDisclosure:
     def test_freeze_then_unchanged_recalc_is_silent(self, seed):
         _import(seed, _basic_tables("100.00"), "h-f-1")
         with seed.session() as s:
+            _cover_november(s, seed.tenant_id, "silent")
             v = freeze_period(s, seed.tenant_id, "net_sales", "2026-11", *NOV,
                               "2026-11-30T23:59:59+08:00")
             assert v == 100_00
@@ -120,6 +152,7 @@ class TestFreezeAndDisclosure:
         tables = _basic_tables("100.00")
         _import(seed, tables, "h-f-2")
         with seed.session() as s:
+            _cover_november(s, seed.tenant_id, "rev")
             freeze_period(s, seed.tenant_id, "net_sales", "2026-11", *NOV,
                           "2026-11-30T23:59:59+08:00")
             s.commit()
@@ -130,7 +163,7 @@ class TestFreezeAndDisclosure:
         reversal["sales_order_lines"] = [{"doc_no": "S-1R", "sku": "A", "trade_unit": "箱",
                                           "trade_qty": "1", "trade_unit_price": "100.00",
                                           "base_unit": "瓶", "base_qty": "12"}]
-        _import(seed, reversal, "h-f-3")
+        _import(seed, reversal, "h-f-3", cutoff_at="2026-11-30T23:59:59+08:00")
         with seed.session() as s:
             disclosure = recalc_and_disclose(s, seed.tenant_id, "net_sales", "2026-11", *NOV)
             assert disclosure is not None

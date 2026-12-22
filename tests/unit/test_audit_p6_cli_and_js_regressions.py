@@ -414,8 +414,16 @@ def test_p6_e2e10_living_docs_consistency() -> None:
     export_script = (REPO_ROOT / "scripts/export_standalone_demo_html.py").read_text(
         encoding="utf-8"
     )
-    assert "11 大经营驾驶舱视角" in export_script
-    assert "10 大经营驾驶舱视角" not in export_script
+    assert "12 大经营驾驶舱视角" in export_script
+    assert "11 大经营驾驶舱视角" not in export_script
+    assert "distill_insights.css" in export_script
+    assert "distill_insights.js" in export_script
+    assert "/api/workbench/distill-insights" in export_script
+    assert "/api/workbench/distill-visit-cards" in export_script
+    assert "WorkBuddy / Qoder" in export_script
+    assert "https://xinjingxiao.com/zhuoke/" in export_script
+    assert "https://github.com/shangmao-bot/shangmao-bot" in export_script
+    assert "管家婆" not in export_script
 
     demo_src = (REPO_ROOT / "src/shangmao/demo.py").read_text(encoding="utf-8")
     assert "11 个驾驶舱视角" in demo_src

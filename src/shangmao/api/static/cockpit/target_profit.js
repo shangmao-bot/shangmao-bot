@@ -240,6 +240,7 @@
       offset_unverified: "is-warn",
       unalloc_cp: "is-warn",
       need_speedup: "is-warn",
+      missed: "is-danger",
       high_inventory: "is-warn",
       missing_cost: "",
       no_standard: "",
@@ -250,17 +251,25 @@
     return el("span", `tp-chip ${clsMap[code] || ""}`, label || "—");
   }
 
-  function makeProgressNode(pct, paceHint) {
+  function progressText(pct, achieved, target) {
+    if (pct != null) return pct >= 100 && achieved !== true ? "待核" : `${pct}%`;
+    if (target == null) return "未设目标";
+    return target <= 0 ? "目标无效" : "实绩待核";
+  }
+
+  function makeProgressNode(row) {
+    const { completion_pct: pct, pace_hint: paceHint, achieved } = row;
+    const target = row.net_sales_target_cents ?? row.target_amount_cents ?? row.net_sales_target_amount_cents;
     const box = el("span");
-    if (pct == null) {
-      box.appendChild(el("span", "tp-muted", "未设目标"));
+    if (pct == null || (pct >= 100 && achieved !== true)) {
+      box.appendChild(el("span", "tp-muted", progressText(pct, achieved, target)));
       return box;
     }
     const bar = el("span", "tp-prog-bar");
     const fillCls =
-      pct >= 100
+      achieved === true
         ? "is-ok"
-        : paceHint === "need_speedup"
+        : paceHint === "need_speedup" || paceHint === "missed"
           ? "is-danger"
           : pct >= 70
             ? ""
@@ -808,7 +817,7 @@
         const kv = el("div", "tp-kv-grid");
         [
           ["考核口径", br.target_basis === "confirmed_purchase" ? "厂家进货" : br.target_basis === "net_sales" ? "净销出货" : "未设目标"],
-          ["完成率", br.completion_pct != null ? `${br.completion_pct}%` : "未设目标"],
+          ["完成率", progressText(br.completion_pct, br.achieved, br.target_amount_cents ?? br.net_sales_target_amount_cents)],
           ["库存可销", br.inventory_days != null ? `${br.inventory_days} 天` : "待核"],
           ["状态", br.non_finance_risk_label || "—"],
         ].forEach(([k, v]) => {
@@ -847,7 +856,7 @@
             el(
               "span",
               "tp-kv-v",
-              `${fmtWan(tg.actual_net_sales_cents)} / ${fmtWan(tg.net_sales_target_cents)} (${tg.completion_pct != null ? `${tg.completion_pct}%` : "—"})`,
+              `${fmtYuan(tg.actual_net_sales_cents)} / ${fmtYuan(tg.net_sales_target_cents)} (${progressText(tg.completion_pct, tg.achieved, tg.net_sales_target_cents)})`,
             ),
           );
           tSec.appendChild(row);
@@ -880,21 +889,23 @@
       const card = el("div", "tp-goal-card");
       const hd = el("div", "tp-sec-hd");
       hd.appendChild(el("span", "", g.brand_display || g.brand_key));
-      if (g.pace_hint === "need_speedup") {
-        hd.appendChild(el("span", "tp-chip is-danger", "需提速"));
-      } else if (g.completion_pct != null && g.completion_pct >= 100) {
+      if (g.achieved === true) {
         hd.appendChild(el("span", "tp-chip is-ok", "已达标"));
+      } else if (g.pace_hint === "missed") {
+        hd.appendChild(el("span", "tp-chip is-danger", "未达标"));
+      } else if (g.pace_hint === "need_speedup") {
+        hd.appendChild(el("span", "tp-chip is-danger", "需提速"));
       }
       card.appendChild(hd);
 
-      card.appendChild(makeProgressNode(g.completion_pct, g.pace_hint));
+      card.appendChild(makeProgressNode(g));
 
       const kv = el("div", "tp-kv-grid");
       [
-        ["已完成净销", fmtWan(g.actual_net_sales_cents)],
-        ["当月目标", fmtWan(g.net_sales_target_cents)],
-        ["还差多少", fmtWan(g.remaining_cents)],
-        ["余期日均需做", g.required_daily_cents != null ? fmtWan(g.required_daily_cents) : "—"],
+        ["已完成净销", fmtYuan(g.actual_net_sales_cents)],
+        ["当月目标", fmtYuan(g.net_sales_target_cents)],
+        ["还差多少", fmtYuan(g.remaining_cents)],
+        ["余期日均需做", g.required_daily_cents != null ? fmtYuan(g.required_daily_cents) : "—"],
         [
           "开单铺货门店",
           g.target_dist_stores != null
@@ -996,10 +1007,10 @@
         r.appendChild(el("td", "", tg.rep_user_id));
         r.appendChild(el("td", "", prettyBrandScope(tg.brand_key, brandNameMap)));
         const progTd = document.createElement("td");
-        progTd.appendChild(makeProgressNode(tg.completion_pct, tg.pace_hint));
+        progTd.appendChild(makeProgressNode(tg));
         r.appendChild(progTd);
-        r.appendChild(el("td", "is-num", fmtWan(tg.actual_net_sales_cents)));
-        r.appendChild(el("td", "is-num", fmtWan(tg.net_sales_target_cents)));
+        r.appendChild(el("td", "is-num", fmtYuan(tg.actual_net_sales_cents)));
+        r.appendChild(el("td", "is-num", fmtYuan(tg.net_sales_target_cents)));
         r.appendChild(
           el(
             "td",
@@ -1009,7 +1020,7 @@
               : String(tg.actual_dist_stores),
           ),
         );
-        r.appendChild(el("td", "is-num", tg.required_daily_cents != null ? fmtWan(tg.required_daily_cents) : "—"));
+        r.appendChild(el("td", "is-num", tg.required_daily_cents != null ? fmtYuan(tg.required_daily_cents) : "—"));
         tbody.appendChild(r);
       });
       tbl.appendChild(tbody);
@@ -1117,6 +1128,12 @@
 
     toolbar.appendChild(tRight);
     wrap.appendChild(toolbar);
+    if (isFin && Array.isArray(d.bestseller_risks) && d.bestseller_risks.length) {
+      const panel = el("details", "tp-notice");
+      panel.appendChild(el("summary", "", "必铺参照含负毛利或待核畅销品，请确认是否为引流品"));
+      d.bestseller_risks.forEach((msg) => panel.appendChild(el("div", "", msg)));
+      wrap.appendChild(panel);
+    }
 
     if (uiState.windowMode === "7d") {
       const recent = d.kpi && d.kpi.recent_7d_sales_cents;
@@ -1169,22 +1186,22 @@
       kGrid.appendChild(
         makeKpiCard(
           "净销任务进度",
-          k.net_sales_completion_pct != null ? `${k.net_sales_completion_pct}%` : d.unattributed_return_count ? "待核" : "未设",
+          progressText(k.net_sales_completion_pct, k.net_sales_achieved, k.net_sales_target_cents),
           k.net_sales_target_cents != null
-            ? `${fmtWan(k.net_sales_actual_cents)} / ${fmtWan(k.net_sales_target_cents)}`
+            ? `${fmtYuan(k.net_sales_actual_cents)} / ${fmtYuan(k.net_sales_target_cents)}`
             : "点击右上角登记净销目标",
-          k.net_sales_completion_pct != null && k.net_sales_completion_pct >= 100 ? "is-ok" : "",
+          k.net_sales_achieved === true ? "is-ok" : "",
           "net_sales_kpi",
         ),
       );
       kGrid.appendChild(
         makeKpiCard(
           "厂家进货进度",
-          k.purchase_completion_pct != null ? `${k.purchase_completion_pct}%` : "未设",
+          progressText(k.purchase_completion_pct, k.purchase_achieved, k.purchase_target_cents),
           k.purchase_target_cents != null
-            ? `${fmtWan(k.purchase_actual_cents)} / ${fmtWan(k.purchase_target_cents)}`
+            ? `${fmtYuan(k.purchase_actual_cents)} / ${fmtYuan(k.purchase_target_cents)}`
             : "仅汇总进货考核品牌",
-          "",
+          k.purchase_achieved === true ? "is-ok" : "",
           "purchase_kpi",
         ),
       );
@@ -1432,7 +1449,7 @@
         tr.appendChild(bTd);
 
         const pTd = document.createElement("td");
-        pTd.appendChild(makeProgressNode(r.completion_pct, r.pace_hint));
+        pTd.appendChild(makeProgressNode(r));
         tr.appendChild(pTd);
 
         if (isFin) {
@@ -1465,7 +1482,7 @@
             gapTd.textContent = fmtWan(r.margin_gap_cents);
           } else if (r.margin_gap_cents === 0) {
             gapTd.classList.add("tp-num-pos");
-            gapTd.textContent = "已达标";
+            gapTd.textContent = "毛利达标";
           } else {
             gapTd.appendChild(el("span", "tp-muted", "—"));
           }

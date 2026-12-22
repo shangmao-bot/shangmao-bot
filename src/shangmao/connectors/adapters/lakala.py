@@ -32,6 +32,10 @@ from shangmao.connectors.adapters._common import (
     _iter_jsonl_dicts,
     _open_csv_stream_with_meta,
     _round_cents,
+    add_customer,
+    customer_key,
+    customer_rows,
+    declared_snapshot_scope,
     parse_conv_factor_checked,
 )
 from shangmao.connectors.adapters._lakala_parsers import (
@@ -649,8 +653,8 @@ def load_lakala_package(
                     )
                     continue
                 posted_at = _normalize_posted_at(ctime, bdate)
-                cust_id = str(order.get("customerId") or doc_no)
-                cust_name = str(order.get("customerName") or cust_id)
+                cust_id = str(order.get("customerId") or order.get("customerCode") or "").strip()
+                cust_name = str(order.get("customerName") or cust_id or doc_no).strip()
                 raw_items = [
                     dict(it) for it in (order.get("salesOrderItems") or []) if isinstance(it, dict)
                 ]
@@ -668,7 +672,7 @@ def load_lakala_package(
                 order_sig = (
                     shop_id,
                     bdate,
-                    cust_name,
+                    customer_key(cust_id, cust_name),
                     str(order.get("actualTotalPrice")),
                     items_sig,
                 )
@@ -681,13 +685,10 @@ def load_lakala_package(
                 seen_order_sigs[doc_no] = order_sig
 
                 order_dates.add(bdate)
-                customers.setdefault(
-                    cust_name,
-                    {"external_code": cust_id, "name": cust_name, "customer_role": "terminal"},
-                )
+                add_customer(customers, cust_name, cust_id)
                 o_route = (
                     str(order.get("areaName") or order.get("blockName") or "").strip()
-                    or store_area_map.get(cust_name)
+                    or store_area_map.get(customer_key(cust_id, cust_name))
                     or None
                 )
                 so_hdr: dict[str, Any] = {
@@ -695,6 +696,7 @@ def load_lakala_package(
                     "business_date": bdate,
                     "posted_at": posted_at,
                     "customer_name": cust_name,
+                    **({"customer_code": cust_id} if cust_id else {}),
                     "shopId": shop_id,
                     "orderExternalId": str(order.get("id") or ""),
                     "actualTotalPrice_cents": (
@@ -925,6 +927,7 @@ def load_lakala_package(
                                 "business_date": ret_date,
                                 "posted_at": posted_at,
                                 "customer_name": cust_name,
+                                **({"customer_code": cust_id} if cust_id else {}),
                             },
                         )
                         return_lines.append(
@@ -996,8 +999,10 @@ def load_lakala_package(
                 line_seq_by_order[doc_no] = line_seq
                 line_no = (row.get("order_line_id") or "").strip() or f"{doc_no}-{line_seq}"
                 sku = (row.get("sku_code") or row.get("sku_id") or row.get("sku") or "").strip()
-                cust_id = (row.get("store_id") or doc_no).strip()
-                cust_name = (row.get("store_name") or row.get("customer_name") or cust_id).strip()
+                cust_id = (row.get("store_id") or row.get("customer_code") or "").strip()
+                cust_name = (
+                    row.get("store_name") or row.get("customer_name") or cust_id or doc_no
+                ).strip()
 
                 if _is_cancelled_order(row.get("order_status_code")):
                     cancelled_order_ids.add(doc_no)
@@ -1069,6 +1074,13 @@ def load_lakala_package(
                     control_sales_valid = False
                     continue
 
+                prior_header = sales_orders.get(doc_no)
+                if prior_header is not None and (
+                    prior_header.get("customer_code", "") != cust_id
+                    or prior_header.get("customer_name") != cust_name
+                ):
+                    dup_order_conflicts.append(f"{doc_no}/{line_no} 客户冲突")
+                    continue
                 ikey = (str(row.get("shop_id") or ""), doc_no, line_no)
                 isig = (sku, str(qty_dec), str(net_dec), str(ref_qty), str(ref_amt))
                 if ikey in seen_item_sigs:
@@ -1080,10 +1092,7 @@ def load_lakala_package(
                 seen_item_sigs[ikey] = isig
 
                 order_dates.add(bdate)
-                customers.setdefault(
-                    cust_name,
-                    {"external_code": cust_id, "name": cust_name, "customer_role": "terminal"},
-                )
+                add_customer(customers, cust_name, cust_id)
                 sku_name = (row.get("sku_name") or sku).strip()
                 cat = (row.get("category") or "").strip() or "未分类"
                 if sku not in products:
@@ -1096,7 +1105,9 @@ def load_lakala_package(
                     bdate,
                 )
                 o_route = (
-                    (row.get("area_name") or "").strip() or store_area_map.get(cust_name) or None
+                    (row.get("area_name") or "").strip()
+                    or store_area_map.get(customer_key(cust_id, cust_name))
+                    or None
                 )
                 if doc_no not in sales_orders:
                     so_hdr = {
@@ -1104,6 +1115,7 @@ def load_lakala_package(
                         "business_date": bdate,
                         "posted_at": posted_at,
                         "customer_name": cust_name,
+                        **({"customer_code": cust_id} if cust_id else {}),
                     }
                     if o_route:
                         so_hdr["route_name"] = o_route
@@ -1227,6 +1239,7 @@ def load_lakala_package(
                             "business_date": ret_date,
                             "posted_at": posted_at,
                             "customer_name": cust_name,
+                            **({"customer_code": cust_id} if cust_id else {}),
                         },
                     )
                     return_lines.append(
@@ -1289,8 +1302,10 @@ def load_lakala_package(
                         continue
 
                     posted_at = _normalize_posted_at(ctime, bdate)
-                    cust_id = str(order.get("customerId") or doc_no).strip()
-                    cust_name = str(order.get("customerName") or cust_id).strip()
+                    cust_id = str(
+                        order.get("customerId") or order.get("customerCode") or ""
+                    ).strip()
+                    cust_name = str(order.get("customerName") or cust_id or doc_no).strip()
                     items_sig = tuple(
                         (
                             str(it.get("id") or f"{doc_no}-{i}"),
@@ -1305,7 +1320,7 @@ def load_lakala_package(
                     order_sig = (
                         shop_id,
                         bdate,
-                        cust_name,
+                        customer_key(cust_id, cust_name),
                         str(order.get("actualTotalPrice")),
                         items_sig,
                     )
@@ -1318,13 +1333,10 @@ def load_lakala_package(
                     seen_order_sigs[doc_no] = order_sig
 
                     order_dates.add(bdate)
-                    customers.setdefault(
-                        cust_name,
-                        {"external_code": cust_id, "name": cust_name, "customer_role": "terminal"},
-                    )
+                    add_customer(customers, cust_name, cust_id)
                     o_route = (
                         str(order.get("areaName") or order.get("blockName") or "").strip()
-                        or store_area_map.get(cust_name)
+                        or store_area_map.get(customer_key(cust_id, cust_name))
                         or None
                     )
                     so_hdr = {
@@ -1332,6 +1344,7 @@ def load_lakala_package(
                         "business_date": bdate,
                         "posted_at": posted_at,
                         "customer_name": cust_name,
+                        **({"customer_code": cust_id} if cust_id else {}),
                         "shopId": shop_id,
                     }
                     if o_route:
@@ -1522,6 +1535,7 @@ def load_lakala_package(
                                     "business_date": ret_date,
                                     "posted_at": posted_at,
                                     "customer_name": cust_name,
+                                    **({"customer_code": cust_id} if cust_id else {}),
                                 },
                             )
                             return_lines.append(
@@ -1605,8 +1619,11 @@ def load_lakala_package(
     inv_agg: dict[tuple[str, str, str], dict[str, Any]] = {}
     default_sales_max_date = max(order_dates) if order_dates else None
 
+    inv_incomplete = False
+
     def _accumulate_inv_lot(
         *,
+        scope: str,
         snap_date: str,
         wh_name: str,
         sku: str,
@@ -1679,6 +1696,7 @@ def load_lakala_package(
         bucket = inv_agg.get(k)
         if bucket is None:
             bucket = {
+                "snapshot_scope": scope,
                 "on_hand": Decimal(0),
                 "sellable_on_hand": Decimal(0),
                 "available": Decimal(0),
@@ -1697,6 +1715,8 @@ def load_lakala_package(
                 "has_missing_lot_val": False,
             }
             inv_agg[k] = bucket
+        elif bucket["snapshot_scope"] != scope:
+            bucket["snapshot_scope"] = "unknown"
         bucket["on_hand"] += qty
         bucket["lot_count"] += 1
         if occupied is not None:
@@ -1852,9 +1872,11 @@ def load_lakala_package(
                 sku = (irec.get("sku_code") or irec.get("sku_id") or "").strip()
                 wh_name = (irec.get("warehouse") or "").strip() or "默认仓"
                 if not sku:
+                    inv_incomplete = True
                     continue
                 qty_dec, qty_bad = parse_optional_decimal(irec.get("quantity"))
                 if qty_bad or qty_dec is None:
+                    inv_incomplete = True
                     continue
                 usable_dec, usable_bad = parse_optional_decimal(irec.get("usable_quantity"))
                 occ_dec, occ_bad = parse_optional_decimal(irec.get("occupied_quantity"))
@@ -1874,6 +1896,7 @@ def load_lakala_package(
                     or file_fallback_date
                 )
                 _accumulate_inv_lot(
+                    scope=declared_snapshot_scope(irec),
                     snap_date=snap_date,
                     wh_name=wh_name,
                     sku=sku,
@@ -1909,9 +1932,11 @@ def load_lakala_package(
                         irec.get("warehouseName") or irec.get("warehouseCode") or "默认仓"
                     ).strip()
                     if not sku:
+                        inv_incomplete = True
                         continue
                     qty_dec, qty_bad = parse_optional_decimal(irec.get("qty"))
                     if qty_bad or qty_dec is None:
+                        inv_incomplete = True
                         continue
                     usable_dec, usable_bad = parse_optional_decimal(irec.get("usableQty"))
                     usable_v = None if usable_bad else usable_dec
@@ -1941,6 +1966,7 @@ def load_lakala_package(
                         raw_exp = irec.get("x14")
                         jsonl_x14_is_prod = _parse_expiration_days(raw_exp_days) is not None
                     _accumulate_inv_lot(
+                        scope=declared_snapshot_scope(irec),
                         snap_date=file_fallback_date,
                         wh_name=wh_name,
                         sku=sku,
@@ -1989,6 +2015,7 @@ def load_lakala_package(
         has_sellable = bucket["sellable_on_hand"] > Decimal(0) or bucket["expired_lot_count"] == 0
         snap_row: dict[str, Any] = {
             "snapshot_date": snap_date,
+            "snapshot_scope": "unknown" if inv_incomplete else bucket["snapshot_scope"],
             "warehouse_name": wh_name,
             "sku": sku,
             "on_hand": _fmt_qty(bucket["on_hand"]),
@@ -2243,7 +2270,7 @@ def load_lakala_package(
 
     tables: dict[str, list[dict[str, Any]]] = {}
     if customers:
-        tables["customers"] = list(customers.values())
+        tables["customers"] = customer_rows(customers)
     if assignments:
         tables["assignments"] = assignments
     if products:

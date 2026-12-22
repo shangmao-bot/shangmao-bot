@@ -58,10 +58,10 @@ from shangmao.reconcile.business_facts import (
     settlement_evidence,
 )
 from shangmao.reconcile.metrics import (
-    ar_balance_cents,
     fee_fetch_failed_for_period,
     return_coverage_for_period,
 )
+from shangmao.reconcile.snapshots import inventory_rows_sql
 
 
 def _settlement_rows_with_links(
@@ -235,12 +235,9 @@ def query_finance(session: Session, viewer: ViewerContext, filters: CockpitFilte
         }
     else:
         wc_report = {**wc_report, "scope_applied": True, "scope_note": ""}
-    ar_cents: int | None = wc_report["ar_aging"]["ar_net_balance_cents"]
-    ar_date: str | None = wc_report["ar_aging"]["snapshot_date"]
-    if ar_date is None and has_ar:
-        ar_cents, ar_date = ar_balance_cents(session, viewer.tenant_id, filters.as_of_date)
-        if ar_date is None:
-            ar_cents = None
+    ar_edition = wc_report["ar_aging"]
+    ar_cents: int | None = ar_edition["ar_current_cents"]
+    ar_date: str | None = ar_edition["snapshot_date"]
 
     # 损益瀑布桥（严格按实算 SQL 汇总拆桶，并保持累计桥连贯；全缺成本或退货缺覆盖时不画假 0.00 柱）
     waterfall: list[dict[str, Any]] = [
@@ -559,6 +556,7 @@ def query_finance(session: Session, viewer: ViewerContext, filters: CockpitFilte
                     " JOIN std_customers c ON c.customer_id = a.customer_id"
                     " WHERE a.tenant_id = :t"
                     "   AND a.snapshot_date = CAST(:ar_date AS date)"
+                    "   AND (a.retired_on IS NULL OR a.retired_on > CAST(:ar_date AS date))"
                     " ORDER BY a.balance_cents DESC LIMIT 20"
                 ),
                 {"t": viewer.tenant_id, "ar_date": ar_date},
@@ -660,6 +658,7 @@ def query_finance(session: Session, viewer: ViewerContext, filters: CockpitFilte
                 "advanced_cents": adv_cents if (has_ledger and gp2_applicable) else None,
                 "gross_profit_two_cents": gp2 if (has_ledger and gp2_applicable) else None,
                 "cost_offset_cents": offset_cents if (has_ledger and gp2_applicable) else None,
+                **{k: v for k, v in ar_edition.items() if k.startswith("ar_")},
                 "ar_balance_cents": ar_cents,
                 "ar_snapshot_date": ar_date,
                 "payment_total_cents": payment_total_cents if has_payments else None,
@@ -783,6 +782,9 @@ def query_procurement(
     )
 
     if has_snap:
+        inventory = inventory_rows_sql(
+            session, date.fromisoformat(filters.as_of_date), include_cost=can_cost
+        )
         raw_latest_snap = session.scalar(
             text(
                 "SELECT MAX(snapshot_date)::text FROM std_inventory_snapshots"
@@ -796,16 +798,8 @@ def query_procurement(
             scope_snapshot_rows = int(
                 session.scalar(
                     text(
-                        """
-                        WITH latest AS (
-                            SELECT DISTINCT ON (s.warehouse_id, s.product_id)
-                                   s.warehouse_id, s.product_id
-                            FROM std_inventory_snapshots s
-                            WHERE s.tenant_id = :t
-                              AND s.snapshot_date <= CAST(:as_of AS date)
-                            ORDER BY s.warehouse_id, s.product_id,
-                                     s.snapshot_date DESC, s.snapshot_id DESC
-                        )
+                        f"""
+                        WITH latest AS ({inventory})
                         SELECT COUNT(*)
                         FROM latest l
                         JOIN std_warehouses w ON w.warehouse_id = l.warehouse_id
@@ -910,17 +904,8 @@ def query_procurement(
             snap_cost_rows = (
                 session.execute(
                     text(
-                        """
-                        WITH latest AS (
-                            SELECT DISTINCT ON (s.warehouse_id, s.product_id)
-                                   s.warehouse_id, s.product_id, s.on_hand,
-                                   s.book_value_cents, s.unit_cost_cents, s.cost_source
-                            FROM std_inventory_snapshots s
-                            WHERE s.tenant_id = :t
-                              AND s.snapshot_date <= CAST(:as_of AS date)
-                            ORDER BY s.warehouse_id, s.product_id,
-                                     s.snapshot_date DESC, s.snapshot_id DESC
-                        )
+                        f"""
+                        WITH latest AS ({inventory})
                         SELECT w.name AS warehouse_name,
                                p.sku,
                                l.on_hand,
@@ -958,7 +943,7 @@ def query_procurement(
                         FROM latest l
                         JOIN std_warehouses w ON w.warehouse_id = l.warehouse_id
                         JOIN std_products p ON p.product_id = l.product_id
-                        WHERE w.is_sellable
+                        WHERE w.is_sellable AND w.warehouse_type <> 'damaged'
                           AND (CAST(:wh AS text) IS NULL OR w.name = CAST(:wh AS text))
                           AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
                           AND (CAST(:cat AS text) IS NULL

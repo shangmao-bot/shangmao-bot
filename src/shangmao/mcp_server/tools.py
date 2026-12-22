@@ -17,7 +17,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import fields, is_dataclass, replace
 from datetime import date, datetime, timedelta
-from decimal import Decimal, localcontext
+from decimal import Decimal
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal
@@ -64,10 +64,11 @@ from shangmao.distill.health_gate import run_distill_health_gate
 from shangmao.distill.quadrant_and_gaps import compute_distill_insights
 from shangmao.finance.v2_wave1 import evaluate_self_funded_campaign_roi
 from shangmao.finance.working_capital import query_working_capital_report
+from shangmao.inventory.coverage import inventory_coverage
 from shangmao.inventory.expiry_clearance_estimator import evaluate_expiry_clearance
 from shangmao.modules.compiler import execute_module_spec
 from shangmao.modules.store import ModuleNotFoundError, get_module_by_slug, list_visible_modules
-from shangmao.money import round_cents_decimal, scenario_yuan_to_cents
+from shangmao.money import CumulativeCents, round_cents_decimal, scenario_yuan_to_cents
 from shangmao.ontology.concepts import stock_health_alerts
 from shangmao.ontology.primitives import customer_dim_join_sql
 from shangmao.reconcile.cost_evidence import COSTED_SALES_LINES_SQL, EFF_SALES_UNIT_COST_SQL
@@ -82,6 +83,7 @@ from shangmao.reconcile.safety_floor import (
     SafetyFloorAlert,
     evaluate_safety_floor,
 )
+from shangmao.reconcile.snapshots import balance_quality, balance_snapshot
 from shangmao.remote_brain.client import is_zero_egress_locked
 from shangmao.semantic.gross_margin_waterfall import (
     compute_gross_margin_waterfall_db,
@@ -152,51 +154,12 @@ ZERO_EGRESS_BLOCKED_CODE = "ZERO_EGRESS_BLOCKED"
 _ROI_ANALYSIS_SCOPES = frozenset({"general_financial", "self_funded_campaign", "sku"})
 _ROI_FORMULA_ID = "self_funded_campaign_incremental_gp_roi_v1"
 _ROI_FORMULA_TEXT = (
-    "活动增量 ROI(%) = 毛利增量（T+N 复盘期毛利一 − 基期日均毛利一 × 复盘天数）"
-    "÷ 自费净投入 × 100"
+    "活动增量 ROI(%) = 毛利增量（T+N 复盘期毛利一 − 基期日均毛利一 × 复盘天数）÷ 自费净投入 × 100"
 )
 _ROI_SCOPE_NOTE = (
     "仅支持 self_funded_campaign 活动增量口径；费销比、净销与毛利率不等于 ROI，"
     "前后期对照也不单独证明活动因果。"
 )
-_ROI_MISSING_EVIDENCE: dict[str, tuple[str, str]] = {
-    "not_computable_missing_baseline": (
-        "insufficient_benefit_evidence",
-        "基期无有效订单明细，活动增量收益待核。",
-    ),
-    "not_computable_empty_window": (
-        "insufficient_benefit_evidence",
-        "活动期、基期或 T+N 复盘期无有效订单明细，活动增量收益待核。",
-    ),
-    "not_computable_missing_cost": (
-        "insufficient_benefit_evidence",
-        "缺有效成本或存在 0 成本占位，活动增量收益待核，绝不按 0 补齐。",
-    ),
-    "not_computable_post_review_reversal": (
-        "insufficient_benefit_evidence",
-        "发现跨期或跨窗口红冲，活动增量收益待核。",
-    ),
-    "not_computable_missing_campaign_fees": (
-        "insufficient_cost_evidence",
-        "缺少活动 ID 绑定的自担费用，自费净投入待核。",
-    ),
-    "not_computable_nonpositive_net_investment": (
-        "insufficient_cost_evidence",
-        "自费净投入不大于 0，活动投入与确认补偿待核。",
-    ),
-    "not_computable_unverified_fees": (
-        "insufficient_cost_evidence",
-        "费用凭证失衡或补偿冲突，费用凭证与自费净投入待核。",
-    ),
-    "not_computable_missing_scope": (
-        "scope_mismatch",
-        "活动商品与客户范围均缺失，不能用全公司同期变化评价活动投产。",
-    ),
-    "not_computable_overlapping_baseline": (
-        "scope_mismatch",
-        "活动期或复盘期与基期时间重叠，前后范围不一致。",
-    ),
-}
 _ZERO_EGRESS_BLOCKED_MESSAGE = (
     f"{ZERO_EGRESS_BLOCKED_CODE}: 企业已启用零外传/纯本地模板模式，MCP 禁止输出经营数据与金额"
 )
@@ -344,6 +307,114 @@ def _gp1_agg_select_sql(alias: str = "", *, round_int: bool = False) -> str:
     )
 
 
+def _pnl_items(
+    rows: list[dict[str, Any]],
+    entity_dim: str,
+    returns_known: bool,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """以全量稳定键分摊分位差，展示排序、翻页不能改变主体金额。"""
+    key = {"sku": "sku", "region": "region_name"}.get(entity_dim, "customer_id")
+    amounts = {
+        name: CumulativeCents()
+        for name in (
+            "gross_dec",
+            "return_dec",
+            "net_dec",
+            "gp1_dec",
+            "covered_sales_dec",
+            "missing_cost_rev_dec",
+        )
+    }
+    items = []
+    for row in sorted(rows, key=lambda entry: entry[key]):
+        values = {
+            name: running.add(Decimal(str(row[name] or 0))) for name, running in amounts.items()
+        }
+        covered = int(row["covered_cost_rows"] or 0)
+        missing = int(row["missing_cost_rows"] or 0)
+        partial = returns_known and covered > 0 and missing > 0
+        verified = returns_known and covered > 0 and not missing
+        gp1, covered_sales = values["gp1_dec"], values["covered_sales_dec"]
+        gross, returns = values["gross_dec"], values["return_dec"]
+        item: dict[str, Any] = {
+            "gross_sales_cents": gross,
+            "returns_cents": returns if returns_known else None,
+            "net_sales_cents": values["net_dec"] if returns_known else None,
+            "covered_sales_cents": covered_sales if returns_known else None,
+            "gross_profit_one_cents": gp1 if verified else None,
+            "gross_margin_one_pct": safe_ratio_pct(gp1, covered_sales) if verified else None,
+            "return_rate_pct": safe_ratio_pct(returns, gross) if returns_known else None,
+            "covered_cost_rows": covered,
+            "missing_cost_rows": missing,
+            "missing_cost_revenue_cents": (
+                values["missing_cost_rev_dec"] if returns_known else None
+            ),
+            "verified_partial_gp1_cents": gp1 if partial else None,
+            "cost_coverage_status": (
+                "unverified_returns"
+                if not returns_known
+                else "pending"
+                if not covered
+                else "partial"
+                if partial
+                else "verified"
+            ),
+        }
+        if entity_dim == "sku":
+            item.update(sku=str(row["sku"]), product_name=str(row["product_name"] or ""))
+        elif entity_dim == "region":
+            item["region_name"] = str(row["region_name"])
+        else:
+            item.update(
+                customer_id=int(row["customer_id"]),
+                store_key=str(row["customer_id"]),
+                customer_name=str(row["customer_name"]),
+                customer_type=str(row["customer_role"]),
+            )
+            if row["customer_role"] == "terminal":
+                item["store_name"] = str(row["customer_name"])
+        items.append(item)
+    return items, {
+        **{name: running.exact for name, running in amounts.items()},
+        "covered_cost_rows": sum(item["covered_cost_rows"] for item in items),
+        "missing_cost_rows": sum(item["missing_cost_rows"] for item in items),
+    }
+
+
+def _pnl_totals(
+    total: Mapping[str, Any],
+    returns_known: bool,
+    all_evaluable: bool,
+) -> dict[str, Any]:
+    """缺证据时只列有依据的部分毛利，禁止把局部盈利当作全局盈利。"""
+    covered = int(total["covered_cost_rows"] or 0)
+    missing = int(total["missing_cost_rows"] or 0)
+    gp1 = round_cents_decimal(total["gp1_dec"] or 0)
+    covered_sales = round_cents_decimal(total["covered_sales_dec"] or 0)
+    verified = returns_known and all_evaluable and covered > 0 and not missing
+    return {
+        "net_sales_cents": round_cents_decimal(total["net_dec"] or 0) if returns_known else None,
+        "gross_profit_one_cents": gp1 if verified else None,
+        "gross_margin_one_pct": safe_ratio_pct(gp1, covered_sales) if verified else None,
+        "covered_cost_rows": covered,
+        "missing_cost_rows": missing,
+        "total_cost_rows": covered + missing,
+        "cost_coverage_status": (
+            "unverified_returns"
+            if not returns_known
+            else "none"
+            if not covered
+            else "complete"
+            if verified
+            else "partial"
+        ),
+        "missing_cost_revenue_cents": (
+            round_cents_decimal(total["missing_cost_rev_dec"] or 0) if returns_known else None
+        ),
+        "verified_partial_gp1_cents": gp1 if returns_known and covered and not verified else None,
+    }
+
+
 def _pnl_population_summary(
     rows: list[dict[str, Any]],
     *,
@@ -351,33 +422,33 @@ def _pnl_population_summary(
     return_coverage_complete: bool,
     isolated_wholesale_count: int | None = None,
 ) -> dict[str, Any]:
-    evaluated = [row for row in rows if row.get("gross_profit_one_cents") is not None]
+    evaluated = [
+        row
+        for row in rows
+        if return_coverage_complete
+        and row.get("gross_profit_one_cents") is not None
+        and row["covered_cost_rows"] > 0
+        and row["missing_cost_rows"] == 0
+    ]
     losses = [row for row in evaluated if int(row["gross_profit_one_cents"]) < 0]
     return {
         "entity_dim": entity_dim,
         "total_active_entities": len(rows),
         "cost_verified_entities": len(evaluated),
         "loss_making_count": len(losses),
-        "loss_making_total_gp1_cents": sum(
-            int(row["gross_profit_one_cents"]) for row in losses
-        ),
-        "profitable_count": sum(
-            1 for row in evaluated if int(row["gross_profit_one_cents"]) > 0
-        ),
+        "loss_making_total_gp1_cents": sum(int(row["gross_profit_one_cents"]) for row in losses),
+        "profitable_count": sum(1 for row in evaluated if int(row["gross_profit_one_cents"]) > 0),
         "breakeven_zero_count": sum(
             1 for row in evaluated if int(row["gross_profit_one_cents"]) == 0
         ),
+        "pending_count": len(rows) - len(evaluated),
         "pending_cost_only_count": sum(
-            1
-            for row in rows
-            if int(row.get("covered_cost_rows") or 0) == 0
-            and int(row.get("missing_cost_rows") or 0) > 0
+            1 for row in rows if return_coverage_complete and not row["covered_cost_rows"]
         ),
         "partial_cost_count": sum(
             1
             for row in rows
-            if int(row.get("covered_cost_rows") or 0) > 0
-            and int(row.get("missing_cost_rows") or 0) > 0
+            if return_coverage_complete and row["covered_cost_rows"] and row["missing_cost_rows"]
         ),
         "pending_return_coverage_count": 0 if return_coverage_complete else len(rows),
         "isolated_wholesale_count": isolated_wholesale_count,
@@ -430,6 +501,7 @@ def _query_entity_pnl_data(
     keyword: str,
     dim_node: str,
     top_n: int,
+    offset: int,
 ) -> dict[str, Any]:
     if sort_by == "inversion_alerts":
         raise ValueError("inversion_alerts 仅支持 entity_dim='sku'")
@@ -455,9 +527,7 @@ def _query_entity_pnl_data(
         region_group = ", region_name"
         if filters.dim_key:
             dim_date = (
-                "fl.bdate"
-                if filters.dimension_as_of == "event_date"
-                else "CAST(:as_of AS date)"
+                "fl.bdate" if filters.dimension_as_of == "event_date" else "CAST(:as_of AS date)"
             )
             region_join = customer_dim_join_sql(
                 dim_date, "fl.store_id", alias="pnl_dim", dim_param=":pnl_dim"
@@ -557,66 +627,11 @@ def _query_entity_pnl_data(
     )
     has_unallocated_header = False
     if filters.sku or filters.category:
-        has_unallocated_header, _, _ = _unallocated_header_return_scope(
-            session, viewer, filters
-        )
+        has_unallocated_header, _, _ = _unallocated_header_return_scope(session, viewer, filters)
     ret_complete = bool(ret_cov["complete"]) and not has_unallocated_header
     route_matched = bool(rows) if dim_node else True
-    items: list[dict[str, Any]] = []
-    for row in rows:
-        covered = int(row["covered_cost_rows"] or 0)
-        missing = int(row["missing_cost_rows"] or 0)
-        gp1 = round_cents_decimal(Decimal(str(row["gp1_dec"] or 0)))
-        covered_sales = round_cents_decimal(Decimal(str(row["covered_sales_dec"] or 0)))
-        can_evaluate = ret_complete and route_matched and covered > 0
-        gross = round_cents_decimal(Decimal(str(row["gross_dec"] or 0)))
-        returns = round_cents_decimal(Decimal(str(row["return_dec"] or 0)))
-        net = round_cents_decimal(Decimal(str(row["net_dec"] or 0)))
-        item: dict[str, Any] = {
-            "gross_sales_cents": gross,
-            "returns_cents": returns if ret_complete else None,
-            "net_sales_cents": net if ret_complete and route_matched else None,
-            "covered_sales_cents": covered_sales,
-            "gross_profit_one_cents": gp1 if can_evaluate else None,
-            "gross_margin_one_pct": (
-                safe_ratio_pct(gp1, covered_sales) if can_evaluate else None
-            ),
-            "return_rate_pct": safe_ratio_pct(returns, gross) if ret_complete else None,
-            "covered_cost_rows": covered,
-            "missing_cost_rows": missing,
-            "cost_coverage_status": (
-                "unverified_returns"
-                if not ret_complete
-                else "pending"
-                if covered == 0
-                else "partial"
-                if missing > 0
-                else "verified"
-            ),
-        }
-        if entity_dim == "region":
-            item["region_name"] = str(row["region_name"])
-        else:
-            cust_role = str(row["customer_role"])
-            item.update(
-                {
-                    "customer_id": int(row["customer_id"]),
-                    "store_key": str(row["customer_id"]),
-                    "customer_name": str(row["customer_name"]),
-                    "customer_type": cust_role,
-                }
-            )
-            if cust_role == "terminal":
-                item["store_name"] = str(row["customer_name"])
-        items.append(item)
+    items, total = _pnl_items(rows, entity_dim, ret_complete and route_matched)
     _sort_entity_pnl_items(items, sort_by)
-    evaluated_gp = [
-        int(item["gross_profit_one_cents"])
-        for item in items
-        if item["gross_profit_one_cents"] is not None
-    ]
-    summary_gp = sum(evaluated_gp) if evaluated_gp else None
-    covered_sales_total = sum(int(item["covered_sales_cents"]) for item in items)
     data: dict[str, Any] = {
         "period": _period_payload(filters),
         "scope": {
@@ -624,41 +639,16 @@ def _query_entity_pnl_data(
             "route_filter_applied": bool(dim_node),
             "matched": route_matched if dim_node else None,
         },
-        "summary": {
-            "net_sales_cents": (
-                sum(int(item["net_sales_cents"]) for item in items)
-                if ret_complete and route_matched
-                else None
-            ),
-            "gross_profit_one_cents": summary_gp,
-            "gross_margin_one_pct": (
-                safe_ratio_pct(summary_gp, covered_sales_total)
-                if summary_gp is not None
-                else None
-            ),
-            "covered_cost_rows": sum(int(item["covered_cost_rows"]) for item in items),
-            "total_cost_rows": sum(
-                int(item["covered_cost_rows"]) + int(item["missing_cost_rows"])
-                for item in items
-            ),
-            "missing_cost_rows": sum(int(item["missing_cost_rows"]) for item in items),
-            "cost_coverage_status": (
-                "unverified_returns"
-                if not ret_complete
-                else "none"
-                if not items
-                else "partial"
-                if any(int(item["missing_cost_rows"]) > 0 for item in items)
-                else "complete"
-            ),
-        },
+        "summary": _pnl_totals(
+            total, ret_complete and route_matched, all(i["covered_cost_rows"] for i in items)
+        ),
         "population_summary": _pnl_population_summary(
             items,
             entity_dim=entity_dim,
             return_coverage_complete=ret_complete and route_matched,
             isolated_wholesale_count=isolated_wholesale_count,
         ),
-        "items": items[:top_n],
+        "items": items[offset : offset + top_n],
         "inversion_items": [],
         "sample_doc_refs": [],
     }
@@ -799,88 +789,7 @@ def _latest_inventory_coverage(
     *,
     include_cost: bool,
 ) -> dict[str, Any]:
-    missing_cost_sql = (
-        "COUNT(*) FILTER (WHERE s.on_hand > 0 AND (s.cost_source IN ('missing', 'conflict') "
-        "OR (COALESCE(s.book_value_cents, 0) <= 0 "
-        "AND COALESCE(s.unit_cost_cents, 0) <= 0)))"
-        if include_cost
-        else "CAST(NULL AS BIGINT)"
-    )
-    row = (
-        session.execute(
-            text(
-                f"""
-                WITH latest_day AS (
-                    SELECT MAX(snapshot_date) AS snapshot_date
-                    FROM std_inventory_snapshots
-                    WHERE tenant_id = :t AND snapshot_date <= :as_of
-                )
-                SELECT COUNT(*) AS total_rows,
-                       COUNT(*) FILTER (WHERE s.on_hand > 0) AS in_stock_rows,
-                       COUNT(*) FILTER (WHERE s.on_hand <= 0) AS zero_or_neg_stock_rows,
-                       COUNT(*) FILTER (
-                           WHERE s.on_hand > 0
-                             AND (NOT w.is_sellable OR w.warehouse_type = 'damaged')
-                       ) AS unsellable_in_stock_rows,
-                       COUNT(*) FILTER (
-                           WHERE s.on_hand > 0 AND s.expiry_date IS NULL
-                       ) AS missing_expiry_rows,
-                       COUNT(*) FILTER (
-                           WHERE s.on_hand > 0 AND s.expiry_date IS NULL
-                             AND w.is_sellable AND w.warehouse_type <> 'damaged'
-                       ) AS sellable_in_stock_missing_rows,
-                       ARRAY_AGG(DISTINCT s.snapshot_date ORDER BY s.snapshot_date)
-                         AS snapshot_dates,
-                       {missing_cost_sql} AS missing_cost_rows
-                FROM std_inventory_snapshots s
-                JOIN latest_day ld ON ld.snapshot_date = s.snapshot_date
-                JOIN std_warehouses w
-                  ON w.tenant_id = s.tenant_id AND w.warehouse_id = s.warehouse_id
-                WHERE s.tenant_id = :t
-                """
-            ),
-            {"t": tenant_id, "as_of": as_of},
-        )
-        .mappings()
-        .one()
-    )
-    total = int(row["total_rows"] or 0)
-    in_stock = int(row["in_stock_rows"] or 0)
-    zero_or_neg = int(row["zero_or_neg_stock_rows"] or 0)
-    missing = int(row["missing_expiry_rows"] or 0)
-    covered = in_stock - missing
-    status = (
-        "complete" if in_stock > 0 and missing == 0 else ("partial" if covered > 0 else "missing")
-    )
-    note = (
-        f"最新库存共 {in_stock} 个在库品项（总记录 {total} 行，含 {zero_or_neg} 行零/负库存），"
-        f"其中 {missing} 个在库品项未在源 ERP 维护效期，临期/过期状态待核，严禁报 0 批。"
-        if missing > 0
-        else (
-            f"最新库存共 {in_stock} 个在库品项（总记录 {total} 行，含 {zero_or_neg} 行零/负库存），"
-            "全部在库品项均已维护源 ERP 效期。"
-            if total > 0
-            else "无库存快照，效期覆盖待核。"
-        )
-    )
-    result: dict[str, Any] = {
-        "total_rows": total,
-        "in_stock_rows": in_stock,
-        "zero_or_neg_stock_rows": zero_or_neg,
-        "unsellable_in_stock_rows": int(row["unsellable_in_stock_rows"] or 0),
-        "missing_expiry_rows": missing,
-        "sellable_in_stock_missing_rows": int(row["sellable_in_stock_missing_rows"] or 0),
-        "covered_rows": covered,
-        "snapshot_dates": [str(value) for value in (row["snapshot_dates"] or [])],
-        "snapshot_scope": (
-            "与网页参谋一致：全仓不晚于截数日的统一最新快照日；效期缺口仅统计 on_hand > 0"
-        ),
-        "status": status,
-        "note": note,
-    }
-    if include_cost:
-        result["missing_cost_rows"] = int(row["missing_cost_rows"] or 0)
-    return result
+    return inventory_coverage(session, tenant_id, as_of, include_cost=include_cost)
 
 
 def _resolve_cockpit_filters(
@@ -975,12 +884,15 @@ class ShangmaoMcpToolset:
         engine: Engine | None = None,
         default_web_base_url: str = "http://127.0.0.1:8000",
         request_context: Any = None,
+        query_scope: Mapping[str, str] | None = None,
     ) -> None:
         self._viewer_resolver = viewer_resolver
+        self._explicit_config_dir = config_dir
         self._config_root = config_directory(config_dir)
         self._engine = engine
         self._default_web_base_url = default_web_base_url.rstrip("/")
         self._request_context = request_context
+        self._query_scope = query_scope
 
     def _statement_timeout_ms(self) -> int:
         if self._request_context is None:
@@ -1752,9 +1664,7 @@ class ShangmaoMcpToolset:
                         viewer.role,
                         preserve_methodology_fields=True,
                     )
-                    _assert_role_clean(
-                        safe_c, viewer.role, tool_name="run_growth_meta_diagnosis"
-                    )
+                    _assert_role_clean(safe_c, viewer.role, tool_name="run_growth_meta_diagnosis")
                     return _wrap_envelope("run_growth_meta_diagnosis", viewer, safe_c)
             else:
                 # 未传 store_key 时优先尝试从 query 里命中可见门店，否则给路由计划与可选样本店
@@ -1849,8 +1759,17 @@ class ShangmaoMcpToolset:
                 credit_limit_cents=eff_credit_limit_cents,
                 business_posture=posture,
                 max_skills=max_skills,
+                config_dir=self._explicit_config_dir,
             )
             meta_payload = _json_safe(meta_res.to_dict())
+            if isinstance(meta_payload, dict):
+                v3_hit: dict[str, Any] | None = None
+                for er in meta_payload.get("executed_reports") or []:
+                    if isinstance(er, dict) and isinstance(er.get("local_model_diagnosis"), dict):
+                        v3_hit = dict(er["local_model_diagnosis"])
+                        break
+                if v3_hit is not None:
+                    meta_payload["local_diag_engine"] = v3_hit
             if scenario_input and isinstance(meta_payload, dict):
                 meta_payload["scenario_input"] = scenario_input
                 if credit_limit_cents is None:
@@ -2438,9 +2357,32 @@ class ShangmaoMcpToolset:
         top_n: int = 10,
         entity_dim: str = "sku",
     ) -> dict[str, Any]:
+        """协议保留原参数，以全量榜单首页作为工具结果。"""
+        return self._profit_and_loss_page(
+            period_start=period_start, period_end=period_end, preset=preset,
+            as_of_date=as_of_date, sort_by=sort_by, keyword=keyword, dim_node=dim_node,
+            top_n=top_n, entity_dim=entity_dim, offset=0,
+        )
+
+    def _profit_and_loss_page(
+        self,
+        *,
+        period_start: str = "",
+        period_end: str = "",
+        preset: str = "",
+        as_of_date: str = "",
+        sort_by: str = "lowest_margin_pct",
+        keyword: str = "",
+        dim_node: str = "",
+        top_n: int = 10,
+        entity_dim: str = "sku",
+        offset: int = 0,
+    ) -> dict[str, Any]:
         viewer = self._resolve_viewer()
         if viewer.role not in FINANCE_ROLES:
             raise PermissionError("403: 仅老板、财务或管理员可查询毛利亏损与价格倒挂排行")
+        if type(offset) is not int or offset < 0:
+            raise ValueError("offset 必须是非负整数")
         norm_entity_dim = (entity_dim or "sku").strip()
         if norm_entity_dim not in {"sku", "store", "customer_all", "region"}:
             raise ValueError("entity_dim 仅支持 sku / store / customer_all / region")
@@ -2482,6 +2424,7 @@ class ShangmaoMcpToolset:
                     keyword=clean_keyword,
                     dim_node=clean_dim_node,
                     top_n=row_limit,
+                    offset=offset,
                 )
                 _assert_role_clean(data, viewer.role, tool_name="get_profit_and_loss_ranking")
                 return _wrap_envelope("get_profit_and_loss_ranking", viewer, data)
@@ -2563,16 +2506,33 @@ class ShangmaoMcpToolset:
                 "kw": clean_keyword,
                 "kw_like": _ilike_contains(clean_keyword),
                 "dnode": clean_dim_node or None,
-                "lim": row_limit,
+                "start_row": offset,
+                "end_row": offset + row_limit,
             }
-            inversion_rows = (
+            ranked_alerts = (
                 _execute_profit_query(
                     session,
                     text(
                         f"""
-                        WITH inversion_base AS (
+                        WITH reversals AS (
+                            SELECT rv.original_doc_id, rl.product_id,
+                                   src.line_id AS target_line,
+                                   SUM(rl.base_qty) FILTER (WHERE NOT rl.is_free_gift) AS qty
+                            FROM std_sales_orders rv
+                            LEFT JOIN std_sales_order_lines rl
+                              ON rl.tenant_id = rv.tenant_id AND rl.order_id = rv.order_id
+                            LEFT JOIN std_sales_order_lines src
+                              ON src.tenant_id = rv.tenant_id AND src.order_id = rv.original_doc_id
+                             AND src.line_id = rl.source_line_id AND src.product_id = rl.product_id
+                            WHERE rv.tenant_id = :t AND rv.is_reversal
+                              AND rv.order_status = 'confirmed'
+                              AND rv.business_date < CAST(:pe AS date)
+                            GROUP BY rv.original_doc_id, rl.product_id, src.line_id
+                        ), original_lines AS (
                             SELECT p.sku, p.name AS product_name, o.doc_no, o.business_date,
-                                   l.base_qty,
+                                   l.order_id, l.product_id, l.line_id,
+                                   GREATEST(0, l.base_qty - COALESCE(linked.qty, 0)) AS remaining,
+                                   COALESCE(unlinked.qty, 0) AS unlinked_qty,
                                    (l.trade_qty * l.trade_unit_price_cents)
                                      / NULLIF(l.base_qty, 0) AS unit_price,
                                    {EFF_SALES_UNIT_COST_SQL} AS unit_cost
@@ -2581,15 +2541,18 @@ class ShangmaoMcpToolset:
                               ON l.tenant_id = o.tenant_id AND l.order_id = o.order_id
                             JOIN std_products p
                               ON p.tenant_id = o.tenant_id AND p.product_id = l.product_id
+                            LEFT JOIN reversals linked
+                              ON linked.original_doc_id = o.order_id
+                             AND linked.target_line = l.line_id
+                            LEFT JOIN reversals unlinked
+                              ON unlinked.original_doc_id = o.order_id
+                             AND unlinked.product_id = l.product_id
+                             AND unlinked.target_line IS NULL
                             WHERE o.tenant_id = :t
                               AND o.order_status = 'confirmed' AND NOT o.is_reversal
                               AND NOT EXISTS (
-                                  SELECT 1 FROM std_sales_orders reversal
-                                  WHERE reversal.tenant_id = o.tenant_id
-                                    AND reversal.original_doc_id = o.order_id
-                                    AND reversal.order_status = 'confirmed'
-                                    AND reversal.is_reversal
-                                    AND reversal.business_date < CAST(:pe AS date)
+                                  SELECT 1 FROM reversals h
+                                  WHERE h.original_doc_id = o.order_id AND h.product_id IS NULL
                               )
                               AND o.business_date >= CAST(:ps AS date)
                               AND o.business_date < CAST(:pe AS date)
@@ -2597,7 +2560,14 @@ class ShangmaoMcpToolset:
                               AND (CAST(:kw AS text) = '' OR p.name ILIKE :kw_like ESCAPE '\\')
                               AND (CAST(:dnode AS text) IS NULL
                                    OR o.route_name = CAST(:dnode AS text))
-                        )
+                        ), inversion_base AS (
+                            -- 无原行引用的红冲按原单同品行序抵扣，每份数量只扣一次。
+                            SELECT *, LEAST(remaining, GREATEST(0,
+                                SUM(remaining) OVER (
+                                    PARTITION BY order_id, product_id ORDER BY line_id
+                                ) - unlinked_qty)) AS base_qty
+                            FROM original_lines
+                        ), by_doc AS (
                         SELECT sku, product_name, doc_no, business_date::text AS business_date,
                                COUNT(*) AS source_line_count,
                                CAST(SUM(base_qty) AS BIGINT) AS base_qty,
@@ -2608,9 +2578,17 @@ class ShangmaoMcpToolset:
                                CAST(ROUND(SUM((unit_cost - unit_price) * base_qty)) AS BIGINT)
                                  AS loss_cents
                         FROM inversion_base
-                        WHERE unit_cost IS NOT NULL AND unit_price < unit_cost
+                        WHERE base_qty > 0 AND unit_cost IS NOT NULL AND unit_price < unit_cost
                         GROUP BY sku, product_name, doc_no, business_date
-                        ORDER BY loss_cents DESC, doc_no, sku LIMIT :lim
+                        ), ranked AS (
+                            SELECT *, ROW_NUMBER() OVER (
+                                ORDER BY loss_cents DESC, doc_no, sku, business_date
+                            ) AS rn FROM by_doc
+                        )
+                        SELECT * FROM ranked
+                        WHERE rn IN (SELECT MIN(rn) FROM ranked GROUP BY sku)
+                           OR (rn > :start_row AND rn <= :end_row)
+                        ORDER BY rn
                         """
                     ),
                     inversion_params,
@@ -2626,28 +2604,15 @@ class ShangmaoMcpToolset:
                 has_unallocated_header, _, _ = _unallocated_header_return_scope(
                     session, viewer, filters
                 )
-        items: list[dict[str, Any]] = []
-        for row in rows:
-            covered = int(row["covered_cost_rows"] or 0)
-            missing = int(row["missing_cost_rows"] or 0)
-            gp1 = round_cents_decimal(Decimal(str(row["gp1_dec"] or 0)))
-            covered_sales = round_cents_decimal(Decimal(str(row["covered_sales_dec"] or 0)))
-            has_verified_cost = covered > 0
-            items.append(
-                {
-                    "sku": str(row["sku"]),
-                    "product_name": str(row["product_name"] or ""),
-                    "gross_sales_cents": round_cents_decimal(Decimal(str(row["gross_dec"] or 0))),
-                    "returns_cents": round_cents_decimal(Decimal(str(row["return_dec"] or 0))),
-                    "net_sales_cents": round_cents_decimal(Decimal(str(row["net_dec"] or 0))),
-                    "gross_profit_one_cents": gp1 if has_verified_cost else None,
-                    "gross_margin_one_pct": (
-                        safe_ratio_pct(gp1, covered_sales) if has_verified_cost else None
-                    ),
-                    "missing_cost_rows": missing,
-                }
-            )
-        inversion_skus = {str(row["sku"]) for row in inversion_rows}
+        route_matched = bool(total["route_matched"])
+        ret_complete = bool(ret_cov["complete"]) and not has_unallocated_header
+        items, _ = _pnl_items([dict(row) for row in rows], "sku", ret_complete and route_matched)
+        # 商品排序用全量倒挂集合，单据明细本身按页输出。
+        inversion_skus = {str(row["sku"]) for row in ranked_alerts}
+        inversion_rows = [
+            {k: v for k, v in row.items() if k != "rn"}
+            for row in ranked_alerts if offset < row["rn"] <= offset + row_limit
+        ]
         if norm_sort == "lowest_margin_pct":
             items.sort(
                 key=lambda item: (
@@ -2681,20 +2646,6 @@ class ShangmaoMcpToolset:
                     item["sku"],
                 )
             )
-        route_matched = bool(total["route_matched"])
-        ret_complete = bool(ret_cov["complete"]) and not has_unallocated_header
-        covered_rows = int(total["covered_cost_rows"] or 0)
-        missing_rows = int(total["missing_cost_rows"] or 0)
-        total_rows = covered_rows + missing_rows
-        covered_sales_total = round_cents_decimal(Decimal(str(total["covered_sales_dec"] or 0)))
-        gp1_total = round_cents_decimal(Decimal(str(total["gp1_dec"] or 0)))
-        can_report_gp = route_matched and ret_complete and covered_rows > 0
-        if not ret_complete and total_rows > 0 and covered_rows > 0:
-            cost_status = "unverified_returns"
-        elif total_rows == 0 or covered_rows == 0:
-            cost_status = "none"
-        else:
-            cost_status = "partial" if missing_rows > 0 else "complete"
         covered_return_rows = int(total["covered_return_rows"] or 0)
         unreversed_return_rows = int(total["unreversed_return_rows"] or 0)
         returns_total = round_cents_decimal(Decimal(str(total["return_dec"] or 0)))
@@ -2732,43 +2683,21 @@ class ShangmaoMcpToolset:
                 "attribution_status": attribution_status,
             },
             "summary": {
-                "net_sales_cents": (
-                    round_cents_decimal(Decimal(str(total["net_dec"] or 0)))
-                    if ret_complete and route_matched
-                    else None
+                **_pnl_totals(
+                    total, ret_complete and route_matched,
+                    all(i["covered_cost_rows"] for i in items),
                 ),
-                "gross_profit_one_cents": gp1_total if can_report_gp else None,
-                "gross_margin_one_pct": (
-                    safe_ratio_pct(gp1_total, covered_sales_total) if can_report_gp else None
-                ),
-                "covered_cost_rows": covered_rows,
-                "total_cost_rows": total_rows,
-                "missing_cost_rows": missing_rows,
-                "cost_coverage_status": cost_status,
                 "return_reversal_status": reversal_status,
                 "unattributed_returns_cents": unattributed_returns,
                 "unattributed_return_lines": unattributed_lines,
                 "attribution_status": attribution_status,
             },
             "population_summary": _pnl_population_summary(
-                [
-                    {
-                        "covered_cost_rows": int(row["covered_cost_rows"] or 0),
-                        "missing_cost_rows": int(row["missing_cost_rows"] or 0),
-                        "gross_profit_one_cents": (
-                            round_cents_decimal(Decimal(str(row["gp1_dec"] or 0)))
-                            if ret_complete
-                            and route_matched
-                            and int(row["covered_cost_rows"] or 0) > 0
-                            else None
-                        ),
-                    }
-                    for row in rows
-                ],
+                items,
                 entity_dim="sku",
                 return_coverage_complete=ret_complete and route_matched,
             ),
-            "items": items[:row_limit],
+            "items": items[offset : offset + row_limit],
             "inversion_items": inversion_items,
             "sample_doc_refs": [
                 {
@@ -2815,16 +2744,12 @@ class ShangmaoMcpToolset:
                 as_of_date=as_of_date,
             )
             expenses_env = query_expenses_roi(session, viewer, filters).model_dump(mode="json")
+            ar_edition = balance_snapshot(session, viewer.tenant_id, filters.as_of_date)
             ar_rows = [
                 dict(row)
                 for row in session.execute(
                     text(
                         """
-                        WITH latest_day AS (
-                            SELECT MAX(snapshot_date) AS snapshot_date
-                            FROM std_ar_snapshots
-                            WHERE tenant_id = :t AND snapshot_date <= CAST(:as_of AS date)
-                        )
                         SELECT s.snapshot_date::text AS snapshot_date, s.customer_id,
                                s.balance_cents, s.snapshot_scope,
                                s.bucket_0_30_cents, s.bucket_31_60_cents,
@@ -2832,13 +2757,13 @@ class ShangmaoMcpToolset:
                                s.bucket_unknown_cents,
                                vc.canonical_key, vc.name AS customer_name
                         FROM std_ar_snapshots s
-                        JOIN latest_day ld ON ld.snapshot_date = s.snapshot_date
                         LEFT JOIN v_canonical_customers vc
                           ON vc.tenant_id = s.tenant_id AND vc.customer_id = s.customer_id
-                        WHERE s.tenant_id = :t
+                        WHERE s.tenant_id = :t AND s.snapshot_date=:sd
+                          AND (s.retired_on IS NULL OR s.retired_on > :sd)
                         """
                     ),
-                    {"t": viewer.tenant_id, "as_of": filters.as_of_date},
+                    {"t": viewer.tenant_id, "sd": ar_edition.day},
                 ).mappings()
             ]
             allocation = (
@@ -2924,13 +2849,14 @@ class ShangmaoMcpToolset:
             and covered_count == payment_count
             and reconciled_count == payment_count
         )
-        all_full = bool(ar_rows) and all(row["snapshot_scope"] == "full" for row in ar_rows)
-        ar_balance = sum(int(row["balance_cents"] or 0) for row in ar_rows) if all_full else None
+        all_full = ar_edition.current is not None
+        ar_balance = ar_edition.current
+        aging_complete = all_full and aging_complete
         snapshot_date = str(ar_rows[0]["snapshot_date"]) if ar_rows else None
-        note_parts = []
+        note_parts = [ar_edition.note()] if ar_edition.stale or not all_full else []
         if not ar_rows:
             note_parts.append("截至截数日无应收快照，应收总额待核")
-        if ar_rows and not all_full:
+        if ar_rows and ar_edition.scope == "partial":
             note_parts.append("最新应收快照含 partial 范围，合计不按全司余额披露")
         if not aging_complete:
             note_parts.append("账龄 bucket 未完整接入，账龄覆盖待核")
@@ -2941,6 +2867,7 @@ class ShangmaoMcpToolset:
         data: dict[str, Any] = {
             "period": _period_payload(filters),
             "ar_summary": {
+                **ar_edition.fields(),
                 "ar_balance_cents": ar_balance,
                 "snapshot_date": snapshot_date,
                 "customer_count": len(grouped),
@@ -3000,6 +2927,8 @@ class ShangmaoMcpToolset:
             }
             return _wrap_envelope("get_roi_analysis", viewer, unsupported)
 
+        # 复盘截止日来自本次查询上下文。独立 MCP 请求默认用上海当日。
+        as_of_date = (self._query_scope or {}).get("as_of_date")
         clean_campaign = campaign_id.strip()
         if not clean_campaign:
             raise ValueError("self_funded_campaign 必须提供 campaign_id")
@@ -3034,47 +2963,13 @@ class ShangmaoMcpToolset:
                 campaign_period=(campaign_from.isoformat(), campaign_to.isoformat()),
                 baseline_period=(baseline_from.isoformat(), baseline_to.isoformat()),
                 t_plus_days=t_plus_days,
+                as_of_date=date.fromisoformat(as_of_date) if as_of_date else None,
                 product_ids=product_ids,
                 customer_ids=customer_ids,
             )
-        roi_status, missing = _ROI_MISSING_EVIDENCE.get(
-            report.health_status,
-            ("insufficient_benefit_evidence", "活动增量收益或投入证据不足，ROI 待核。"),
-        )
         engine_status = report.health_status
-        if report.roi is not None:
-            roi_status, missing = "ok", ""
-            if engine_status == "unconfigured_threshold":
-                engine_status = "ready"
-        roi_pct: Decimal | None = None
-        if report.roi is not None:
-            with localcontext() as ctx:
-                ctx.prec = 34
-                roi_pct = report.roi * Decimal("100")
-        invalid_benefit_statuses = {
-            "not_computable_missing_baseline",
-            "not_computable_empty_window",
-            "not_computable_missing_cost",
-            "not_computable_post_review_reversal",
-            "not_computable_missing_scope",
-            "not_computable_overlapping_baseline",
-        }
-        invalid_investment_statuses = {
-            "not_computable_missing_campaign_fees",
-            "not_computable_unverified_fees",
-            "not_computable_missing_scope",
-            "not_computable_overlapping_baseline",
-        }
-        benefit_cents = (
-            None
-            if report.health_status in invalid_benefit_statuses
-            else report.review_uplift_gross_profit_cents
-        )
-        investment_cents = (
-            None
-            if report.health_status in invalid_investment_statuses
-            else report.self_funded_net_investment_cents
-        )
+        if report.roi is not None and engine_status == "unconfigured_threshold":
+            engine_status = "ready"
         disclosures = [
             line
             for line in report.disclosures
@@ -3085,11 +2980,11 @@ class ShangmaoMcpToolset:
             )
         ]
         data = {
-            "roi_status": roi_status,
+            "roi_status": report.roi_status,
             "engine_status": engine_status,
-            "roi_pct": roi_pct,
-            "benefit_cents": benefit_cents,
-            "investment_cents": investment_cents,
+            "roi_pct": report.roi_pct,
+            "benefit_cents": report.benefit_cents,
+            "investment_cents": report.investment_cents,
             "formula_id": _ROI_FORMULA_ID,
             "formula_text": _ROI_FORMULA_TEXT,
             "period": {
@@ -3108,7 +3003,8 @@ class ShangmaoMcpToolset:
                 "product_ids": list(product_ids) if product_ids is not None else None,
                 "customer_ids": list(customer_ids) if customer_ids is not None else None,
             },
-            "missing_evidence": [missing] if missing else [],
+            "missing_evidence": report.missing_evidence,
+            "as_of_date": report.as_of_date,
             "scope_note": _ROI_SCOPE_NOTE,
             "disclosures": disclosures,
         }
@@ -3674,33 +3570,8 @@ class ShangmaoMcpToolset:
             )
             ar_ap: dict[str, Any] = {}
             if is_finance:
-                ar_row = (
-                    session.execute(
-                        text(
-                            """
-                            WITH latest_day AS (
-                                SELECT MAX(snapshot_date) AS snapshot_date
-                                FROM std_ar_snapshots
-                                WHERE tenant_id = :t AND snapshot_date <= CAST(:as_of AS date)
-                            )
-                            SELECT COUNT(*) AS row_count,
-                                   BOOL_AND(
-                                       s.bucket_0_30_cents IS NOT NULL
-                                       AND s.bucket_31_60_cents IS NOT NULL
-                                       AND s.bucket_61_90_cents IS NOT NULL
-                                       AND s.bucket_91_plus_cents IS NOT NULL
-                                       AND s.bucket_unknown_cents IS NOT NULL
-                                   ) AS aging_complete,
-                                   BOOL_AND(s.snapshot_scope = 'full') AS full_scope
-                            FROM std_ar_snapshots s
-                            JOIN latest_day ld ON ld.snapshot_date = s.snapshot_date
-                            WHERE s.tenant_id = :t
-                            """
-                        ),
-                        {"t": viewer.tenant_id, "as_of": filters.as_of_date},
-                    )
-                    .mappings()
-                    .one()
+                ar_meta, ar_row = balance_quality(
+                    session, viewer.tenant_id, filters.as_of_date, "ar"
                 )
                 allocation_row = (
                     session.execute(
@@ -3719,45 +3590,20 @@ class ShangmaoMcpToolset:
                     .mappings()
                     .one()
                 )
-                ap_row = (
-                    session.execute(
-                        text(
-                            """
-                            WITH latest_day AS (
-                                SELECT MAX(snapshot_date) AS snapshot_date
-                                FROM std_ap_snapshots
-                                WHERE tenant_id = :t AND snapshot_date <= CAST(:as_of AS date)
-                            )
-                            SELECT COUNT(*) AS row_count,
-                                   BOOL_AND(
-                                       s.maturity_source = 'erp_native'
-                                       AND s.overdue_cents IS NOT NULL
-                                       AND s.due_7d_cents IS NOT NULL
-                                       AND s.due_30d_cents IS NOT NULL
-                                       AND s.due_later_cents IS NOT NULL
-                                       AND s.due_unknown_cents IS NOT NULL
-                                   ) AS maturity_complete
-                            FROM std_ap_snapshots s
-                            JOIN latest_day ld ON ld.snapshot_date = s.snapshot_date
-                            WHERE s.tenant_id = :t
-                            """
-                        ),
-                        {"t": viewer.tenant_id, "as_of": filters.as_of_date},
-                    )
-                    .mappings()
-                    .one()
+                ap_meta, ap_row = balance_quality(
+                    session, viewer.tenant_id, filters.as_of_date, "ap"
                 )
                 payment_count = int(allocation_row["payment_count"] or 0)
                 allocated_count = int(allocation_row["allocated_count"] or 0)
                 ar_ap = {
                     "ar_aging_coverage_status": (
                         "complete"
-                        if int(ar_row["row_count"] or 0) > 0 and ar_row["aging_complete"]
+                        if ar_row["complete"]
                         else "pending"
                     ),
                     "ar_snapshot_scope_status": (
                         "complete"
-                        if int(ar_row["row_count"] or 0) > 0 and ar_row["full_scope"]
+                        if ar_meta.current is not None
                         else "pending"
                     ),
                     "payment_allocation_coverage_status": (
@@ -3767,7 +3613,7 @@ class ShangmaoMcpToolset:
                     ),
                     "ap_maturity_coverage_status": (
                         "complete"
-                        if int(ap_row["row_count"] or 0) > 0 and ap_row["maturity_complete"]
+                        if ap_row["complete"]
                         else "pending"
                     ),
                 }
@@ -3781,7 +3627,7 @@ class ShangmaoMcpToolset:
                 f"本期成本覆盖为 {period_summary.get('cost_coverage_status')}，"
                 f"缺成本 {int(period_summary.get('missing_cost_rows') or 0)} 行，未按 0 估算"
             )
-        if int(inventory["missing_expiry_rows"] or 0) > 0:
+        if not inventory["scope_complete"] or int(inventory["missing_expiry_rows"] or 0) > 0:
             pending_reasons.append(str(inventory["note"]))
         if int(inventory["total_rows"] or 0) == 0:
             pending_reasons.append("无最新有效库存快照，库存效期与成本覆盖待核")
@@ -3820,6 +3666,8 @@ class ShangmaoMcpToolset:
             "period_coverage": period_coverage,
             "inventory_expiry_coverage": inventory,
             "ar_ap_coverage": ar_ap,
+            **({"snapshot_details": {**ar_meta.fields(), **ap_meta.fields("ap")}}
+               if is_finance else {}),
             "pending_reasons": pending_reasons,
         }
         safe_data = _strip_forbidden_keys_for_role(data, viewer.role)
@@ -3883,9 +3731,7 @@ class ShangmaoMcpToolset:
                 period_end=pe,
                 include_financial=viewer.role in FINANCE_ROLES,
             )
-        health_payload = health.to_dict(
-            include_financial=viewer.role in FINANCE_ROLES
-        )
+        health_payload = health.to_dict(include_financial=viewer.role in FINANCE_ROLES)
         health_checks = health_payload.get("checks")
         customer_metrics: dict[str, Any] = {}
         if isinstance(health_checks, list):
@@ -3898,9 +3744,7 @@ class ShangmaoMcpToolset:
         all_quadrants = [
             dict(row) for row in insights.get("quadrants", []) if isinstance(row, Mapping)
         ]
-        all_gaps = [
-            dict(row) for row in insights.get("peer_gaps", []) if isinstance(row, Mapping)
-        ]
+        all_gaps = [dict(row) for row in insights.get("peer_gaps", []) if isinstance(row, Mapping)]
         all_triage = [
             dict(row) for row in insights.get("store_triage", []) if isinstance(row, Mapping)
         ]
@@ -3916,11 +3760,7 @@ class ShangmaoMcpToolset:
         )
         selected_gaps = all_gaps if norm_focus in {"all", "peer_gaps"} else []
         selected_triage = (
-            true_churn
-            if norm_focus == "true_churn"
-            else all_triage
-            if norm_focus == "all"
-            else []
+            true_churn if norm_focus == "true_churn" else all_triage if norm_focus == "all" else []
         )
         data: dict[str, Any] = {
             "period": _period_payload(filters),
@@ -3931,9 +3771,7 @@ class ShangmaoMcpToolset:
                 "nonterminal_customer_count": int(
                     customer_metrics.get("nonterminal_customer_count") or 0
                 ),
-                "sub_distributor_count": int(
-                    customer_metrics.get("sub_distributor_count") or 0
-                ),
+                "sub_distributor_count": int(customer_metrics.get("sub_distributor_count") or 0),
                 "chain_hq_count": int(customer_metrics.get("chain_hq_count") or 0),
             },
             "population_summary": {
@@ -3946,9 +3784,7 @@ class ShangmaoMcpToolset:
                 ),
                 "loss_isolated_sku_count": len(loss_isolated),
                 "unverified_cost_sku_count": len(unverified),
-                "sub_distributor_count": int(
-                    customer_metrics.get("sub_distributor_count") or 0
-                ),
+                "sub_distributor_count": int(customer_metrics.get("sub_distributor_count") or 0),
             },
             "quadrants": selected_quadrants[:row_limit],
             "peer_gaps": selected_gaps[:row_limit],
@@ -4031,9 +3867,7 @@ class ShangmaoMcpToolset:
             "target_profit": target_payload,
         }
         safe_data = _strip_forbidden_keys_for_role(data, viewer.role)
-        _assert_role_clean(
-            safe_data, viewer.role, tool_name="get_target_and_rebate_progress"
-        )
+        _assert_role_clean(safe_data, viewer.role, tool_name="get_target_and_rebate_progress")
         return _wrap_envelope("get_target_and_rebate_progress", viewer, safe_data)
 
 

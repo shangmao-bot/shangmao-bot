@@ -84,6 +84,7 @@ from shangmao.diagnosis import (
     run_meta_thinking_diagnosis_from_db,
 )
 from shangmao.finance.working_capital import query_working_capital_report
+from shangmao.inventory.coverage import inventory_coverage
 from shangmao.inventory.expiry_clearance_estimator import evaluate_expiry_clearance
 from shangmao.llm.gateway import GatewayError, LLMGateway
 from shangmao.llm.verifier import verify_text
@@ -99,6 +100,7 @@ from shangmao.ontology.concepts import period_label as _period_label
 from shangmao.ontology.concepts import stock_health_alerts
 from shangmao.reconcile.master_dirty_checks import scan_master_dirty_db
 from shangmao.reconcile.safety_floor import evaluate_safety_floor
+from shangmao.reconcile.snapshots import balance_quality, inventory_rows_sql
 from shangmao.security.egress import (
     PLATFORM_IMMUTABLE_LLM_DENY,
     DataEgressGuard,
@@ -4230,57 +4232,15 @@ def build_advisor_draft(
         inv_no_exp_rows = 0
         inv_no_val_rows = 0
         if is_staff:
-            if can_scm_cost:
-                inv_stat = (
-                    session.execute(
-                        text(
-                            "WITH latest AS ("
-                            "  SELECT MAX(snapshot_date) AS sd FROM std_inventory_snapshots "
-                            "  WHERE tenant_id = :t AND snapshot_date <= CAST(:aod AS date)"
-                            ") "
-                            "SELECT COUNT(*) AS tot, "
-                            "  COUNT(*) FILTER ("
-                            "    WHERE expiry_date IS NULL AND on_hand > 0"
-                            "  ) AS no_exp, "
-                            "  COUNT(*) FILTER ("
-                            "    WHERE book_value_cents IS NULL AND on_hand > 0"
-                            "  ) AS no_val "
-                            "FROM std_inventory_snapshots s "
-                            "JOIN latest l ON s.snapshot_date = l.sd "
-                            "WHERE s.tenant_id = :t"
-                        ),
-                        {"t": viewer.tenant_id, "aod": filters.as_of_date},
-                    )
-                    .mappings()
-                    .first()
-                )
-                inv_tot_rows = int(inv_stat["tot"] or 0) if inv_stat is not None else 0
-                inv_no_exp_rows = int(inv_stat["no_exp"] or 0) if inv_stat is not None else 0
-                inv_no_val_rows = int(inv_stat["no_val"] or 0) if inv_stat is not None else 0
-            else:
-                inv_stat = (
-                    session.execute(
-                        text(
-                            "WITH latest AS ("
-                            "  SELECT MAX(snapshot_date) AS sd FROM std_inventory_snapshots "
-                            "  WHERE tenant_id = :t AND snapshot_date <= CAST(:aod AS date)"
-                            ") "
-                            "SELECT COUNT(*) AS tot, "
-                            "  COUNT(*) FILTER ("
-                            "    WHERE expiry_date IS NULL AND on_hand > 0"
-                            "  ) AS no_exp "
-                            "FROM std_inventory_snapshots s "
-                            "JOIN latest l ON s.snapshot_date = l.sd "
-                            "WHERE s.tenant_id = :t"
-                        ),
-                        {"t": viewer.tenant_id, "aod": filters.as_of_date},
-                    )
-                    .mappings()
-                    .first()
-                )
-                inv_tot_rows = int(inv_stat["tot"] or 0) if inv_stat is not None else 0
-                inv_no_exp_rows = int(inv_stat["no_exp"] or 0) if inv_stat is not None else 0
-
+            inv_coverage = inventory_coverage(
+                session, viewer.tenant_id, date.fromisoformat(filters.as_of_date),
+                include_cost=can_scm_cost,
+            )
+            inv_tot_rows = inv_coverage["in_stock_rows"]
+            inv_no_exp_rows = inv_coverage["missing_expiry_rows"]
+            inv_no_val_rows = inv_coverage.get("missing_cost_rows", 0)
+            if not inv_coverage["scope_complete"]:
+                pending_reasons.append(inv_coverage["snapshot_scope"])
             if inv_tot_rows > 0:
                 if inv_no_exp_rows > 0:
                     pending_reasons.append(
@@ -4300,7 +4260,7 @@ def build_advisor_draft(
                     "未录入保质期/到期日，"
                     "因此「临期/过期批次」诚实标「待核」而非谎报 0 临期。"
                     if inv_no_exp_rows > 0
-                    else "；效期字段已完整覆盖。"
+                    else "，已见正库存仓品均有可核实效期。"
                 )
                 bullets.append(
                     f"【库存与效期快照】最新库存共导入 {_fmt_int(inv_tot_rows)} 行"
@@ -4308,39 +4268,11 @@ def build_advisor_draft(
                 )
 
         if can_fin:
-            ar_stat = (
-                session.execute(
-                    text(
-                        "WITH latest AS ("
-                        "  SELECT MAX(snapshot_date) AS sd FROM std_ar_snapshots "
-                        "  WHERE tenant_id = :t AND snapshot_date <= CAST(:aod AS date)"
-                        ") "
-                        "SELECT COUNT(*) AS tot, "
-                        "       COUNT(*) FILTER (WHERE aging_source = 'erp_native') AS has_aging "
-                        "FROM std_ar_snapshots s JOIN latest l ON s.snapshot_date = l.sd "
-                        "WHERE s.tenant_id = :t"
-                    ),
-                    {"t": viewer.tenant_id, "aod": filters.as_of_date},
-                )
-                .mappings()
-                .first()
+            ar_edition, ar_stat = balance_quality(
+                session, viewer.tenant_id, filters.as_of_date, "ar"
             )
-            ap_stat = (
-                session.execute(
-                    text(
-                        "WITH latest AS ("
-                        "  SELECT MAX(snapshot_date) AS sd FROM std_ap_snapshots "
-                        "  WHERE tenant_id = :t AND snapshot_date <= CAST(:aod AS date)"
-                        ") "
-                        "SELECT COUNT(*) AS tot, "
-                        "       COUNT(*) FILTER (WHERE maturity_source = 'erp_native') AS has_mat "
-                        "FROM std_ap_snapshots s JOIN latest l ON s.snapshot_date = l.sd "
-                        "WHERE s.tenant_id = :t"
-                    ),
-                    {"t": viewer.tenant_id, "aod": filters.as_of_date},
-                )
-                .mappings()
-                .first()
+            ap_edition, ap_stat = balance_quality(
+                session, viewer.tenant_id, filters.as_of_date, "ap"
             )
             alloc_cnt = int(
                 session.scalar(
@@ -4349,16 +4281,18 @@ def build_advisor_draft(
                 )
                 or 0
             )
-            ar_tot_r = int(ar_stat["tot"] or 0) if ar_stat is not None else 0
-            ar_aging_r = int(ar_stat["has_aging"] or 0) if ar_stat is not None else 0
-            ap_tot_r = int(ap_stat["tot"] or 0) if ap_stat is not None else 0
-            ap_mat_r = int(ap_stat["has_mat"] or 0) if ap_stat is not None else 0
+            ar_tot_r, ar_aging_r = ar_stat["total"], ar_stat["native"]
+            ap_tot_r, ap_mat_r = ap_stat["total"], ap_stat["native"]
             ar_ap_gaps: list[str] = []
-            if ar_tot_r > 0 and ar_aging_r == 0:
+            if ar_edition.current is None:
+                ar_ap_gaps.append(ar_edition.note())
+            if ap_edition.current is None:
+                ar_ap_gaps.append(ap_edition.note("ap"))
+            if ar_tot_r > ar_aging_r:
                 ar_ap_gaps.append(
                     "客户应收账龄分档（源 ERP 仅返回客户总欠款余额、未导出分账龄段明细）"
                 )
-            if ap_tot_r > 0 and ap_mat_r == 0:
+            if ap_tot_r > ap_mat_r:
                 ar_ap_gaps.append(
                     "供应商应付到期日分档（源 ERP 仅返回当前应付/预付余额、无合同到期日）"
                 )
@@ -6004,12 +5938,15 @@ def build_advisor_draft(
                     and it.get("stock_status") != "expired_dead_stock"
                 ]
                 if (filters.warehouse or filters.sku or filters.category) and not filtered_s:
+                    inventory_sql = inventory_rows_sql(
+                        session, date.fromisoformat(filters.as_of_date)
+                    )
                     has_any_scope_snap = bool(
                         session.scalar(
                             text(
-                                """
+                                f"""
                                 SELECT 1
-                                FROM std_inventory_snapshots s
+                                FROM ({inventory_sql}) s
                                 JOIN std_warehouses w ON w.warehouse_id = s.warehouse_id
                                 JOIN std_products p ON p.product_id = s.product_id
                                 WHERE s.tenant_id = :t
@@ -6819,8 +6756,8 @@ def build_advisor_draft(
                 else "待核"
             )
             ar_net_txt = (
-                _fmt_yuan(ar["ar_net_balance_cents"])
-                if ar["ar_net_balance_cents"] is not None
+                _fmt_yuan(ar.get("ar_current_cents"))
+                if ar.get("ar_current_cents") is not None
                 else "待核"
             )
             ar_91_txt = (

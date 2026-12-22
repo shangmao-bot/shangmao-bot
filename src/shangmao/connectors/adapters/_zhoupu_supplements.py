@@ -22,6 +22,7 @@ from shangmao.connectors.adapters._common import (
     _fmt_yuan,
     _normalize_po_status,
     _parse_qty_with_unit,
+    add_customer,
     extract_ap_snapshot_dict,
     extract_ar_aging_extras,
 )
@@ -227,12 +228,14 @@ def load_zhoupu_supplemental_tables(
 
     # 客户应收款汇总表（含可选原生账龄列） -> std_ar_snapshots
     seen_ar_keys: set[tuple[str, str]] = set()
+    ar_incomplete = False
     ar_total_yuan = Decimal(0)
     for arf in ar_tab_files:
         ar_res = load_tabular_with_meta(
             arf, expected_header_sets=_AR_HEADER_SETS, file_role="舟谱应收款汇总表"
         )
         if ar_res.blocking_error:
+            ar_incomplete = True
             warnings.append(
                 f"应收款汇总表 {arf.name} 未能识别表头，已忽略：{ar_res.blocking_error}"
             )
@@ -252,6 +255,7 @@ def load_zhoupu_supplemental_tables(
             or _extract_date_from_filename(arf)
         )
         if not ar_snap_date:
+            ar_incomplete = True
             ar_snap_date = (
                 datetime.fromtimestamp(arf.stat().st_mtime, tz=timezone.utc).date().isoformat()
             )
@@ -264,6 +268,7 @@ def load_zhoupu_supplemental_tables(
             c_name = str(_pick_zp_opt(arec, ("结算单位", "客户名称", "客户")) or "").strip()
             bal_raw = _pick_zp_opt(arec, ("期末余额", "应收余额", "当前应收"))
             if not c_name or bal_raw is None:
+                ar_incomplete = True
                 continue
             bal_dec, bal_bad = parse_optional_decimal(bal_raw.lstrip("¥￥").strip())
             if bal_bad or bal_dec is None:
@@ -274,30 +279,34 @@ def load_zhoupu_supplemental_tables(
                 ar_bad_rows += 1
                 continue
             c_code = str(
-                _pick_zp_opt(arec, ("客户编码", "结算单位编码")) or c_name
+                _pick_zp_opt(arec, ("客户唯一序号", "客户编码", "结算单位编码")) or ""
             ).strip()
-            customers.setdefault(
-                c_name,
-                {"external_code": c_code, "name": c_name, "customer_role": "terminal"},
-            )
-            ak = (ar_snap_date, c_name)
+            c_code = re.sub(r"^(\d+)\.0+$", r"\1", c_code)
+            store_key = add_customer(customers, c_name, c_code)
+            ak = (ar_snap_date, store_key)
             if ak in seen_ar_keys:
+                ar_incomplete = True
                 continue
             seen_ar_keys.add(ak)
             ar_entry: dict[str, Any] = {
                 "snapshot_date": ar_snap_date,
                 "customer_name": c_name,
+                **({"customer_code": c_code} if c_code else {}),
                 "balance": _fmt_yuan(bal_dec),
-                "snapshot_scope": row_scope or "full",
+                "snapshot_scope": row_scope or "unknown",
             }
             for ek, ev in extras.items():
                 ar_entry[ek] = _fmt_yuan(ev)
             ar_snapshots.append(ar_entry)
             ar_total_yuan += bal_dec
         if ar_bad_rows:
+            ar_incomplete = True
             warnings.append(
                 f"应收款汇总表 {arf.name} 有 {ar_bad_rows} 行非法余额/账龄格式已跳过，请核对原表"
             )
+    if ar_incomplete:
+        for ar in ar_snapshots:
+            ar["snapshot_scope"] = "unknown"
     if ar_snapshots:
         diagnostics.append(
             {
@@ -313,12 +322,14 @@ def load_zhoupu_supplemental_tables(
     # 供应商应付款汇总/到期表 -> std_ap_snapshots（可选）
     if ap_snapshots is not None and ap_tab_files:
         seen_ap_keys: set[tuple[str, str]] = set()
+        ap_incomplete = False
         ap_total_yuan = Decimal(0)
         for apf in ap_tab_files:
             ap_res = load_tabular_with_meta(
                 apf, expected_header_sets=_AP_HEADER_SETS, file_role="舟谱应付款汇总表"
             )
             if ap_res.blocking_error:
+                ap_incomplete = True
                 warnings.append(
                     f"应付款汇总表 {apf.name} 未能识别表头，已忽略：{ap_res.blocking_error}"
                 )
@@ -337,6 +348,7 @@ def load_zhoupu_supplemental_tables(
                 ap_res.preamble_rows
             ) or _extract_date_from_filename(apf)
             if not ap_snap_date:
+                ap_incomplete = True
                 warnings.append(
                     f"应付款汇总表 {apf.name} 缺少明确财务截止日期"
                     "（抬头/文件名/日期列），已拒收防错期"
@@ -351,21 +363,27 @@ def load_zhoupu_supplemental_tables(
                     ap_bad_rows.extend(ap_errs[:2])
                     continue
                 if ap_item is None:
+                    ap_incomplete = True
                     continue
                 ap_k = (
                     str(ap_item["snapshot_date"]),
                     str(ap_item.get("supplier_code") or ap_item["supplier_name"]),
                 )
                 if ap_k in seen_ap_keys:
+                    ap_incomplete = True
                     continue
                 seen_ap_keys.add(ap_k)
                 ap_snapshots.append(ap_item)
                 ap_total_yuan += Decimal(str(ap_item["balance"]))
             if ap_bad_rows:
+                ap_incomplete = True
                 warnings.append(
                     f"应付款汇总表 {apf.name} 存在 {len(ap_bad_rows)} 处非法金额格式"
                     f"（{', '.join(ap_bad_rows[:3])}），已隔离未计入"
                 )
+        if ap_incomplete:
+            for ap in ap_snapshots:
+                ap["snapshot_scope"] = "unknown"
         if ap_snapshots:
             diagnostics.append(
                 {
@@ -644,12 +662,9 @@ def load_zhoupu_supplemental_tables(
             c_status = str(_pick_zp_opt(crec, ("门店状态", "状态")) or "").strip()
             if any(tok in c_status for tok in ("停用", "禁用", "删除", "作废")):
                 continue
-            raw_c_code = str(_pick_zp_opt(crec, ("客户唯一序号", "客户编码")) or c_name).strip()
+            raw_c_code = str(_pick_zp_opt(crec, ("客户唯一序号", "客户编码")) or "").strip()
             c_code = re.sub(r"^(\d+)\.0+$", r"\1", raw_c_code)
-            customers.setdefault(
-                c_name,
-                {"external_code": c_code, "name": c_name, "customer_role": "terminal"},
-            )
+            store_key = add_customer(customers, c_name, c_code)
             raw_reps = str(_pick_zp_opt(crec, ("专属员工", "专属业务员", "业务员")) or "").strip()
             if not raw_reps:
                 continue
@@ -657,13 +672,14 @@ def load_zhoupu_supplemental_tables(
                 rep = rep_tok.strip()
                 if not rep or rep in ("无", "-", "—"):
                     continue
-                ak = (c_name, rep)
+                ak = (store_key, rep)
                 if ak in seen_assign_keys:
                     continue
                 seen_assign_keys.add(ak)
                 assignments.append(
                     {
                         "customer_name": c_name,
+                        **({"customer_code": c_code} if c_code else {}),
                         "rep_user_id": rep,
                         "product_line_id": "ALL",
                         "valid_from": assign_valid_from_default,
@@ -866,15 +882,17 @@ def load_zhoupu_supplemental_tables(
             c_cust = str(_pick_zp_opt(crec, ("结算单位", "客户名称", "客户")) or "").strip()
             if c_type in ("收款单", "预收款单") and c_cust and c_doc not in seen_payment_docs:
                 seen_payment_docs.add(c_doc)
-                customers.setdefault(
-                    c_cust,
-                    {"external_code": c_cust, "name": c_cust, "customer_role": "terminal"},
-                )
+                payment_code = str(
+                    _pick_zp_opt(crec, ("客户唯一序号", "客户编码", "结算单位编码")) or ""
+                ).strip()
+                payment_code = re.sub(r"^(\d+)\.0+$", r"\1", payment_code)
+                add_customer(customers, c_cust, payment_code)
                 payments.append(
                     {
                         "doc_no": c_doc,
                         "business_date": c_bdate,
                         "customer_name": c_cust,
+                        **({"customer_code": payment_code} if payment_code else {}),
                         "amount": _fmt_yuan(in_dec),
                     }
                 )

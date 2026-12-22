@@ -78,8 +78,9 @@ def test_v137_dealer_bundle_eight_csv_pg_roundtrip_and_cockpit_unlock(
     )
     _write_csv(
         tmp_path / "receivables.csv",
-        ["snapshot_date", "store_id", "store_name", "balance", "salesman_name", "area_name"],
-        [["2026-12-03", "C100", "华联测试超市", "1580.50", "王业务", "东区"]],
+        ["snapshot_date", "store_id", "store_name", "balance", "salesman_name", "area_name",
+         "snapshot_scope"],
+        [["2026-12-03", "C100", "华联测试超市", "1580.50", "王业务", "东区", "full"]],
     )
     _write_csv(
         tmp_path / "payments.csv",

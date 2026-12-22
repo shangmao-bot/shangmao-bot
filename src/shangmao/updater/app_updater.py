@@ -231,6 +231,7 @@ def verify_releases_manifest(
         manifest.signature,
         key_id=manifest.key_id,
         extra_pubkeys=extra_pubkeys,
+        purpose="board_pack",
     )
     return manifest, signer
 

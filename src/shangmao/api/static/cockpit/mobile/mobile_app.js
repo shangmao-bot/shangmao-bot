@@ -655,6 +655,22 @@
 
   function renderMobileTargetProfitFallback(main, env) {
     const ui = UI();
+    function showProgress(card, row, name) {
+      const target = row.net_sales_target_cents ?? row.target_amount_cents ?? row.net_sales_target_amount_cents;
+      const pct = row.completion_pct;
+      const achieved = row.achieved === true;
+      const pending = pct == null || (pct >= 100 && !achieved);
+      const label = !pending ? `完成 ${pct}%`
+        : pct != null ? "待核" : target == null ? "未设目标" : target <= 0 ? "目标无效" : "实绩待核";
+      card.appendChild(ui.el("div", "m-card-title", `${name} · ${label}`));
+      if (pending) return;
+      const gap = row.remaining_cents ?? row.net_sales_remaining_cents;
+      const suffix = gap > 0 ? ` · 还差 ${ui.fmtYuan(gap)}` : "";
+      const missed = row.pace_hint === "missed";
+      const desc = missed ? "未达标" : row.pace_hint === "need_speedup" ? "需提速" : "进行中";
+      card.appendChild(ui.el("span", achieved ? "m-pill p-g" : missed ? "m-pill p-r" : "m-pill p-o",
+        achieved ? "已达标" : desc + suffix));
+    }
     const wrap = ui.el("div", "m-stack");
     const d = (env && env.data) || {};
     if (!env || !env.availability || env.availability.status === "locked") {
@@ -673,7 +689,7 @@
       }
       goals.forEach((g) => {
         const c = ui.el("div", "m-card");
-        c.appendChild(ui.el("div", "m-card-title", `${g.brand_display || g.brand_key} · 完成 ${g.completion_pct != null ? `${g.completion_pct}%` : "未设目标"}`));
+        showProgress(c, g, g.brand_display || g.brand_key);
         c.appendChild(ui.el("div", "m-sub", `净销 ${ui.fmtYuan(g.actual_net_sales_cents)} / 目标 ${ui.fmtYuan(g.net_sales_target_cents)} · 开单 ${g.actual_dist_stores} 家`));
         wrap.appendChild(c);
       });
@@ -695,7 +711,7 @@
       }
       brands.slice(0, 12).forEach((b) => {
         const bc = ui.el("div", "m-card");
-        bc.appendChild(ui.el("div", "m-card-title", `${b.brand_display} · ${b.completion_pct != null ? `${b.completion_pct}%` : "未设目标"}`));
+        showProgress(bc, b, b.brand_display);
         const info = b.risk_label || b.non_finance_risk_label || "";
         bc.appendChild(ui.el("div", "m-sub", `${b.category_label} · ${info}`));
         wrap.appendChild(bc);

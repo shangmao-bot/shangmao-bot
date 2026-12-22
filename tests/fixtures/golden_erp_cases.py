@@ -176,6 +176,7 @@ CASE_08_ONE_PAYMENT_MULTI_ORDER = {
             {"payment_doc_no": "P-108", "order_doc_no": "S-108b", "amount": "180.00"},
         ],
         "ar_snapshots": [{"snapshot_date": "2026-11-24", "customer_name": "回款客户",
+                          "snapshot_scope": "full",
                           "balance": "0.00"}],
     },
     "expect_allocation_sum_cents": 300_00,  # 手算：120 + 180 = 300.00 = 收款额

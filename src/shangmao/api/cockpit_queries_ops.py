@@ -46,6 +46,7 @@ from shangmao.ontology.concepts import (
 )
 from shangmao.ontology.primitives import customer_dim_join_sql
 from shangmao.reconcile.metrics import return_coverage_for_period
+from shangmao.reconcile.snapshots import overdue_customers
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Tab 2: Weekly (周度看板)
@@ -633,30 +634,7 @@ def query_operations(
     # ── 逾期应收风险集合（仅 COST_VISIBLE_ROLES 分支查询 std_ar_snapshots，规避 0041 RLS）──
     overdue_cids: set[int] | None = None
     if can_cost and table_has_rows(session, viewer, "std_ar_snapshots"):
-        ar_rows = (
-            session.execute(
-                text(
-                    """
-                    SELECT ar.customer_id
-                    FROM std_ar_snapshots ar
-                    WHERE ar.tenant_id = :t
-                      AND ar.snapshot_date = (
-                          SELECT MAX(s2.snapshot_date) FROM std_ar_snapshots s2
-                          WHERE s2.tenant_id = :t AND s2.snapshot_date <= CAST(:as_of AS date)
-                      )
-                      AND (
-                          COALESCE(ar.overdue_1_30_cents, 0)
-                          + COALESCE(ar.overdue_31_60_cents, 0)
-                          + COALESCE(ar.overdue_61_plus_cents, 0)
-                      ) > 0
-                    """
-                ),
-                {"t": viewer.tenant_id, "as_of": filters.as_of_date},
-            )
-            .scalars()
-            .all()
-        )
-        overdue_cids = {int(cid) for cid in ar_rows if cid is not None}
+        overdue_cids = overdue_customers(session, viewer.tenant_id, filters.as_of_date)
 
     # ── 区域 / 线路绩效产出对比（终端口径，round_decimal_buckets 守恒取整）──
     region_rows_out: list[dict[str, Any]] = []

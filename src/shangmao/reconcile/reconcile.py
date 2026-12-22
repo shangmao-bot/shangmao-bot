@@ -15,20 +15,33 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from shangmao.reconcile import metrics
+from shangmao.reconcile.calendar_evidence import calendar_evidence
+from shangmao.reconcile.snapshots import balance_snapshot, inventory_rows_sql
 
 
 @dataclass
 class MetricCheck:
     name: str
-    computed_cents: int
+    computed_cents: int | None
     reported_cents: int
+    evidence_issues: tuple[str, ...] = ()
+
+    @property
+    def evidence_complete(self) -> bool:
+        return not self.evidence_issues and self.computed_cents is not None
+
+    @property
+    def can_sign_off(self) -> bool:
+        return self.matched and self.evidence_complete
 
     @property
     def matched(self) -> bool:
         return self.computed_cents == self.reported_cents
 
     @property
-    def diff_cents(self) -> int:
+    def diff_cents(self) -> int | None:
+        if self.computed_cents is None:
+            return None
         return self.computed_cents - self.reported_cents
 
 
@@ -41,9 +54,24 @@ class ReconcileReport:
     missing_cost_lines: int = 0
     missing_cost_skus: int = 0
 
+    internal_gross_profit_one_cents: int | None = None
+
+    @property
+    def numeric_match(self) -> bool:
+        return len(self.checks) == 3 and all(c.matched for c in self.checks)
+
+    @property
+    def evidence_complete(self) -> bool:
+        return len(self.checks) == 3 and all(c.evidence_complete for c in self.checks)
+
+    @property
+    def can_sign_off(self) -> bool:
+        return self.numeric_match and self.evidence_complete
+
     @property
     def all_matched(self) -> bool:
-        return all(c.matched for c in self.checks)
+        """兼容旧报表的数值比较，不作签收依据。签收须读取 can_sign_off。"""
+        return self.numeric_match
 
 
 def run_reconciliation(
@@ -57,24 +85,44 @@ def run_reconciliation(
     reported_ar_cents: int,
 ) -> ReconcileReport:
     """第一道对账：三数对平。报表数由调用方（财务口径）提供，不由模型估。"""
-    as_of_day = (date.fromisoformat(period_end) - timedelta(days=1)).isoformat()
+    if any(type(n) is not int for n in (
+        reported_net_sales_cents, reported_inventory_cents, reported_ar_cents
+    )):
+        raise ValueError("三个独立报表数必须是整数分")
+    sales = calendar_evidence(session, tenant, period_start, period_end)
+    day = date.fromisoformat(period_end) - timedelta(days=1)
+    as_of_day = day.isoformat()
     gp, missing_lines, _missing_rev = metrics.gross_profit_one_cents(
         session, tenant, period_start, period_end)
     inv, missing_skus = metrics.inventory_value_cents(session, tenant, as_of=as_of_day)
-    ar, _snap_date = metrics.ar_balance_cents(session, tenant, as_of=as_of_day)
+    ar = balance_snapshot(session, tenant, day)
+    ar_issues = () if ar.current is not None and ar.day == day else (
+        f"{as_of_day} 应收缺当日全量快照（最近日期 {ar.day}，范围 {ar.label}）",
+    )
+    inv_issues = []
+    complete_stock = session.scalar(
+        text(f"""
+            SELECT bool_and(snapshot_date=:as_of AND snapshot_scope='full')
+            FROM ({inventory_rows_sql(session, day)}) latest
+        """), {"t": tenant, "as_of": day},
+    )
+    if not complete_stock:
+        inv_issues.append(f"{as_of_day} 库存缺当日全量快照")
+    if missing_skus:
+        inv_issues.append(f"库存成本缺失 {missing_skus} 项")
     report = ReconcileReport(
         tenant_id=tenant,
         period_start=period_start,
         period_end=period_end,
         missing_cost_lines=missing_lines,
         missing_cost_skus=missing_skus,
+        internal_gross_profit_one_cents=gp,
     )
     report.checks = [
         MetricCheck("net_sales", metrics.net_sales_cents(session, tenant, period_start, period_end),
-                    reported_net_sales_cents),
-        MetricCheck("inventory_value", inv, reported_inventory_cents),
-        MetricCheck("ar_balance", ar, reported_ar_cents),
-        MetricCheck("gross_profit_one", gp, gp),  # 计算留痕：毛利一内部一致性
+                    reported_net_sales_cents, sales.issues),
+        MetricCheck("inventory_value", inv, reported_inventory_cents, tuple(inv_issues)),
+        MetricCheck("ar_balance", ar.current, reported_ar_cents, ar_issues),
     ]
     return report
 

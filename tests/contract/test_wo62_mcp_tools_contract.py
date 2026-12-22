@@ -167,8 +167,11 @@ def test_region_dimension_uses_stable_customer_aggregation(
     assert result["population_summary"]["total_active_entities"] == 2
     assert {row["region_name"] for row in result["items"]} == {"东线", "西线"}
     assert result["population_summary"]["loss_making_count"] == 0
-    assert result["population_summary"]["profitable_count"] == 1
+    assert result["population_summary"]["profitable_count"] == 0
     assert result["population_summary"]["breakeven_zero_count"] == 1
+    assert result["population_summary"]["partial_cost_count"] == 1
+    assert result["population_summary"]["pending_cost_only_count"] == 0
+    assert result["population_summary"]["pending_count"] == 1
 
 
 def test_distill_insights_returns_health_gaps_and_role_safe_counts(

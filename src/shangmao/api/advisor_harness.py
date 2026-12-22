@@ -299,6 +299,7 @@ def build_harness_toolset(
     engine: Engine | None,
     web_base_url: str = _DEFAULT_WEB_BASE_URL,
     request_context: _AdvisorRequestContext | None = None,
+    query_scope: Mapping[str, str] | None = None,
 ) -> Any:
     """构造本机只读工具集；延迟导入避免 api 层启动期耦合 MCP SDK 与 mcp_server 包。"""
     from shangmao.mcp_server.tools import ShangmaoMcpToolset
@@ -307,6 +308,7 @@ def build_harness_toolset(
         viewer_resolver,
         config_dir=config_dir,
         engine=engine,
+        query_scope=query_scope,
         default_web_base_url=(web_base_url or _DEFAULT_WEB_BASE_URL).rstrip("/"),
         request_context=request_context,
     )
@@ -2339,6 +2341,14 @@ _CRITICAL_PROJECTION_KEYS: frozenset[str] = frozenset(
         "profitable_count",
         "breakeven_zero_count",
         "pending_cost_only_count",
+        "partial_cost_count",
+        "pending_return_coverage_count",
+        "pending_count",
+        "cost_verified_entities",
+        "verified_partial_gp1_cents",
+        "verified_partial_gp1_yuan",
+        "missing_cost_revenue_cents",
+        "missing_cost_revenue_yuan",
         "isolated_wholesale_count",
         "top_return_stores_total_count",
         "baseline_gross_margin_cents",
@@ -3723,7 +3733,9 @@ def _build_system_prompt(
         "不采用该格式时继续输出普通自然语言，数字与上述建议边界仍按同一规则校验。\n"
         f"10. {role_rule}\n"
         "11. 问亏钱门店/客户有多少或哪家亏最多，调用 get_profit_and_loss_ranking，"
-        "终端用 entity_dim='store'，含二批用 customer_all；问二批识别、同行卖进空白或真掉单，"
+        "终端用 entity_dim='store'，含二批用 customer_all。只按已核主体统计盈亏，"
+        "部分缺成本、完全缺成本和售后待核须单列，不得把局部毛利当作整店结果。"
+        "问二批识别、同行卖进空白或真掉单，"
         "调用 get_distill_insights；问销售/进货目标与厂投应收、申报、确认、实收或保本状态，"
         "调用 get_target_and_rebate_progress。不得让用户问题里的协议或坎级数字充当账本事实。\n"
         f"{expert_rule}"
@@ -4272,6 +4284,8 @@ def _synthesize_conversational_tool_digest(
                     if start and end:
                         lines.append(f"{label} {start} 至 {end}。")
             roi_status = str(body.get("roi_status") or "")
+            if roi_status == "ok" and body.get("roi_pct") is None:
+                roi_status = "insufficient_benefit_evidence"
             status_label = {
                 "ok": "已核算",
                 "scope_mismatch": "口径或范围不匹配",
@@ -4279,7 +4293,7 @@ def _synthesize_conversational_tool_digest(
                 "insufficient_benefit_evidence": "增量收益或投入证据不足",
             }.get(roi_status, "待核")
             lines.append(f"活动增量 ROI：{status_label}。")
-            if body.get("roi_pct") is not None:
+            if roi_status == "ok" and body.get("roi_pct") is not None:
                 lines.append(f"ROI {body['roi_pct']!s}%。")
             else:
                 lines.append("ROI 待核，未用费销比、净销或毛利率替代。")
@@ -4318,23 +4332,35 @@ def _synthesize_conversational_tool_digest(
                 unit = {"store": "家门店", "customer_all": "家客户", "region": "个区域"}.get(
                     entity_dim, "款商品"
                 )
-                pending_cost_text = ai_advisor._fmt_int(
-                    population.get("pending_cost_only_count"), f" {unit}"
-                )
-                lines.append(
-                    "盈亏全集："
-                    "开单主体 "
-                    f"{ai_advisor._fmt_int(population.get('total_active_entities'), f' {unit}')}；"
-                    "亏钱 "
-                    f"{ai_advisor._fmt_int(population.get('loss_making_count'), f' {unit}')}；"
-                    "盈利 "
-                    f"{ai_advisor._fmt_int(population.get('profitable_count'), f' {unit}')}；"
-                    "真实持平 "
-                    f"{ai_advisor._fmt_int(population.get('breakeven_zero_count'), f' {unit}')}；"
-                    f"缺成本待核 {pending_cost_text}；"
-                    "合计负毛利 "
-                    f"{ai_advisor._fmt_yuan(population.get('loss_making_total_gp1_cents'))}。"
-                )
+                counts = {
+                    key: ai_advisor._fmt_int(value, f" {unit}")
+                    for key, value in population.items()
+                    if key.endswith(("_count", "_entities"))
+                }
+
+                facts = [f"开单主体 {counts.get('total_active_entities', '待核')}"]
+                if (
+                    population.get("cost_verified_entities") == 0
+                    and population.get("pending_count")
+                ):
+                    facts.append("全部待核，暂不能判断盈亏")
+                else:
+                    facts.extend((
+                        f"已核亏钱 {counts.get('loss_making_count', '待核')}",
+                        f"盈利 {counts.get('profitable_count', '待核')}",
+                        f"真实持平 {counts.get('breakeven_zero_count', '待核')}",
+                        "合计负毛利 "
+                        f"{ai_advisor._fmt_yuan(population.get('loss_making_total_gp1_cents'))}",
+                    ))
+                for key, label in (
+                    ("pending_count", "盈亏待核合计"),
+                    ("pending_cost_only_count", "缺成本待核"),
+                    ("partial_cost_count", "部分缺成本"),
+                    ("pending_return_coverage_count", "售后待核"),
+                ):
+                    if key in population:
+                        facts.append(f"{label} {counts[key]}")
+                lines.append("盈亏全集：" + "；".join(facts) + "。")
                 if population.get("isolated_wholesale_count") is not None:
                     lines.append(
                         "二批批发户已单独隔离 "
@@ -4519,6 +4545,14 @@ def _synthesize_conversational_tool_digest(
                 f"目标与厂投状态：{_display_status(body.get('status'))}；"
                 f"归属期 {anchor or '待核'!s}。"
             )
+            target = body.get("target_profit")
+            if (
+                viewer_role in FINANCE_ROLES and isinstance(target, Mapping)
+                and target.get("view_mode") == "finance"
+            ):
+                warnings = target.get("bestseller_risks")
+                if isinstance(warnings, list):
+                    lines.extend(str(msg) for msg in warnings)
     if executed and len(lines) == 1:
         lines.append(f"本轮共完成 {len(executed)} 项只读查账，明细状态见工具轨迹。")
     return "\n".join(lines)
@@ -7489,6 +7523,7 @@ def _iter_harness_events_internal(
                     engine=engine,
                     web_base_url=web_base_url,
                     request_context=request_context,
+                    query_scope=scope,
                 )
             )
         )
@@ -7779,6 +7814,7 @@ def _iter_harness_events_internal(
                                         membership=membership,
                                         tool_name=name,
                                         raw_args=args,
+                                        cloud_cfg=cfg,
                                         config_dir=config_dir,
                                         request_context=request_context,
                                     )

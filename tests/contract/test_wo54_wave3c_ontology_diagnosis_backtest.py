@@ -25,6 +25,7 @@ from shangmao.diagnosis.flywheel_store import (
     approve_learning_proposal_db,
     backfill_diagnosis_outcomes_db,
     export_desensitized_kb_sync_pack_db,
+    run_flywheel_learning_cycle_db,
     submit_diagnosis_feedback_db,
 )
 from shangmao.diagnosis.growth_skills import (
@@ -1277,16 +1278,17 @@ def test_w6_11_candidate_case_pack_approval_not_deadlocked(
 ) -> None:
     t = seed.tenant_id
     with as_role(t, "boss-1", "boss") as s:
+        # 1) 缺回测版本证据的历史孤立案例包提案必须按 P1-03 暂停签认，绝不直接放行
         _persist_learning_proposal(
             s,
             t,
-            proposal_id="PROP-CASE-W6-11",
+            proposal_id="PROP-CASE-W6-11-LEGACY",
             proposal_kind="candidate_case_pack",
             skill_id="stocked_not_selling",
             source_version="1.0.0",
             target_version="1.1.0",
-            title="案例包签认",
-            plain_summary="案例包签认",
+            title="历史无回测案例包",
+            plain_summary="历史无回测案例包",
             backtest_run_id=None,
             payload={"params": {"candidate_case_count": 1}},
             gate_results={
@@ -1298,20 +1300,83 @@ def test_w6_11_candidate_case_pack_approval_not_deadlocked(
             },
             status="pending_human_promotion",
         )
+        with pytest.raises(ValueError, match=r"暂停签认|回测"):
+            approve_learning_proposal_db(
+                s, t, "PROP-CASE-W6-11-LEGACY", approved_by="boss-1", role="boss"
+            )
+
+    # 2) 具备当前口径回测与已复核反馈证据的真实案例包：gate_human_signoff_ok=False 不应死锁
+    with seed.session() as db:
+        for i in range(5):
+            obs_day = date(2026, 9, 1) + timedelta(days=i * 8)
+            snap_id = f"SNAP-W611-{i}"
+            fb_id = f"FB-W611-{i}"
+            db.execute(
+                text(
+                    "INSERT INTO diag_snapshots"
+                    " (tenant_id, snapshot_id, skill_id, skill_version, case_id,"
+                    "  store_canonical_key, observation_date, fault_stage,"
+                    "  recommended_action, judgment_status, evidence_fingerprint,"
+                    "  data_authenticity)"
+                    " VALUES (:t, :snap, 'stocked_not_selling', '1.0.0', :snap, :snap,"
+                    "  :day, 'ar_lock', 'collect', 'actionable', repeat('b', 64), 'simulated')"
+                ),
+                {"t": t, "snap": snap_id, "day": obs_day},
+            )
+            db.execute(
+                text(
+                    "INSERT INTO diag_feedbacks"
+                    " (tenant_id, feedback_id, snapshot_id, actor_id, actor_role,"
+                    "  feedback_date, decision, actual_fault_stage, actual_reason,"
+                    "  outcome_status, outcome_date, outcome_horizon_days,"
+                    "  outcome_evidence_ref)"
+                    " VALUES (:t, :fb, :snap, 'ops-1', 'ops', :day, 'reclassified',"
+                    "  'stock_out', '合成复核', 'no_change', :end_day, 7, :fb)"
+                ),
+                {
+                    "t": t,
+                    "fb": fb_id,
+                    "snap": snap_id,
+                    "day": obs_day,
+                    "end_day": obs_day + timedelta(days=7),
+                },
+            )
+        db.commit()
+
+    with as_role(t, "boss-1", "boss") as s:
+        cycle = run_flywheel_learning_cycle_db(
+            s, t, role="boss", as_of_date=date(2026, 12, 14)
+        )
+        case_prop = next(
+            p
+            for p in cycle["new_proposals"]
+            if p["proposal_kind"] == "candidate_case_pack"
+            and p["skill_id"] == "stocked_not_selling"
+        )
+        prop_id = str(case_prop["proposal_id"])
+        before_gate = s.scalar(
+            text(
+                "SELECT gate_results_json FROM diag_learning_proposals"
+                " WHERE tenant_id = :t AND proposal_id = :pid"
+            ),
+            {"t": t, "pid": prop_id},
+        )
+        assert before_gate["gate_human_signoff_ok"] is False
+
         res = approve_learning_proposal_db(
-            s, t, "PROP-CASE-W6-11", approved_by="boss-1", role="boss"
+            s, t, prop_id, approved_by="boss-1", role="boss"
         )
         assert res["status"] == "promoted_with_rollback_anchor"
         gate_json = s.scalar(
             text(
                 "SELECT gate_results_json FROM diag_learning_proposals"
-                " WHERE tenant_id = :t AND proposal_id = 'PROP-CASE-W6-11'"
+                " WHERE tenant_id = :t AND proposal_id = :pid"
             ),
-            {"t": t},
+            {"t": t, "pid": prop_id},
         )
         assert gate_json["gate_human_signoff_ok"] is True
 
-        # 自动化门禁失败仍必须拒绝
+        # 3) 自动化门禁失败仍必须拒绝
         _persist_learning_proposal(
             s,
             t,

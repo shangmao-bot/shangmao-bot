@@ -28,6 +28,7 @@ WITH latest_snap AS (
     JOIN std_warehouses w ON w.warehouse_id = s.warehouse_id AND w.tenant_id = s.tenant_id
     WHERE s.tenant_id = :t AND w.is_sellable
       AND s.snapshot_date <= CAST(:d AS date)
+      AND (s.retired_on IS NULL OR s.retired_on > CAST(:d AS date))
     ORDER BY s.warehouse_id, s.product_id, s.snapshot_date DESC, s.snapshot_id DESC
 ), snap AS (
     SELECT product_id, SUM(on_hand) AS on_hand, SUM(allocated) AS allocated

@@ -18,6 +18,8 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from shangmao.reconcile.snapshots import customer_ar, inventory_rows_sql
+
 
 class Conclusion(str, Enum):
     INSUFFICIENT_EVIDENCE = "INSUFFICIENT_EVIDENCE"
@@ -79,33 +81,27 @@ class BudgetExceeded(RuntimeError):
 def _prefetch(session: Session, tenant: str, req: MeetingRequest) -> FactsBundle:
     facts = FactsBundle()
     if req.sku is not None:
+        inventory = inventory_rows_sql(session, req.today)
         row = session.execute(
             text(
+                f"WITH latest AS ({inventory}) "
                 "SELECT SUM(s.available), COUNT(*),"
                 "       COUNT(*) FILTER (WHERE s.available IS NULL)"
-                " FROM std_inventory_snapshots s"
+                " FROM latest s"
                 " JOIN std_products p ON p.product_id = s.product_id"
                 " JOIN std_warehouses w ON w.warehouse_id = s.warehouse_id"
                 " WHERE s.tenant_id = :t AND p.sku = :sku AND w.is_sellable"
-                "   AND s.snapshot_date = (SELECT MAX(snapshot_date) FROM std_inventory_snapshots"
-                "                          WHERE tenant_id = :t)"
+                "   AND w.warehouse_type <> 'damaged'"
             ),
-            {"t": tenant, "sku": req.sku},
+            {"t": tenant, "sku": req.sku, "as_of": req.today},
         ).first()
         if row is None or int(row[1] or 0) == 0 or int(row[2] or 0) > 0 or row[0] is None:
             facts.stock_available = None
         else:
             facts.stock_available = Decimal(str(row[0]))
     if req.customer_id is not None:
-        row = session.execute(
-            text(
-                "SELECT balance_cents FROM std_ar_snapshots"
-                " WHERE tenant_id = :t AND customer_id = :c"
-                " ORDER BY snapshot_date DESC LIMIT 1"
-            ),
-            {"t": tenant, "c": req.customer_id},
-        ).scalar()
-        facts.ar_balance_cents = int(row) if row is not None else None
+        ar = customer_ar(session, tenant, [req.customer_id], req.today)
+        facts.ar_balance_cents = int(ar["bal"]) if ar is not None else None
     if req.policy_id is not None:
         row = session.execute(
             text(

@@ -13,7 +13,7 @@ import base64
 import hashlib
 import json
 import os
-from typing import Any
+from typing import Any, Literal
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -29,10 +29,24 @@ from cryptography.hazmat.primitives.serialization import (
 
 # 官方默认发布公钥（32 字节原始 Ed25519 公钥的 Base64 编码；私钥绝不入库）
 OFFICIAL_DEFAULT_KEY_ID = "official-v21-2026"
+# 官方专家会员订阅票据专用验签公钥（仅公开验签公钥，私钥离线冷存绝不入库）
+OFFICIAL_MEMBERSHIP_KEY_ID = "zkm-member-2026"
 OFFICIAL_TRUSTED_PUBKEYS: dict[str, str] = {
     OFFICIAL_DEFAULT_KEY_ID: "XCIPhLRmKVq0mF0OXZkzgzA7OQ0PK99V/fIQVbv3H2k=",
     # 新经销云端专家智囊团渠道清单验签公钥（仅公开验签公钥，私钥离线保管）
     "xjx-ext-bundle-2026": "uKqYfVdRgXeYOM5JfmAxVXs5ryNIXG804Wrb2DZWWmg=",
+    OFFICIAL_MEMBERSHIP_KEY_ID: "w1szyLiU8USql5EBb2LTKSbuSE1EH3Gg1M6a/F5dzRc=",
+}
+
+KeyPurpose = Literal[
+    "board_pack", "channel_manifest", "membership_ticket", "cognition_bundle"
+]
+
+# 内置官方公钥的用途白名单：不同信任根按用途物理隔离，避免跨用途混签/越权验签
+OFFICIAL_KEY_PURPOSES: dict[str, frozenset[str]] = {
+    OFFICIAL_DEFAULT_KEY_ID: frozenset({"board_pack", "channel_manifest"}),
+    "xjx-ext-bundle-2026": frozenset({"cognition_bundle", "channel_manifest"}),
+    OFFICIAL_MEMBERSHIP_KEY_ID: frozenset({"membership_ticket"}),
 }
 
 
@@ -99,30 +113,58 @@ def parse_extra_trusted_pubkeys(raw_env: str | None = None) -> dict[str, str]:
     return out
 
 
+def _official_keys_for_purpose(purpose: KeyPurpose | None) -> dict[str, str]:
+    if purpose is None:
+        # 显式白名单：默认用途仅放行非会员类官方公钥，防敏感根外溢
+        default_purposes = frozenset({"board_pack", "channel_manifest", "cognition_bundle"})
+        return {
+            kid: b64
+            for kid, b64 in OFFICIAL_TRUSTED_PUBKEYS.items()
+            if OFFICIAL_KEY_PURPOSES.get(kid, frozenset()) & default_purposes
+        }
+    return {
+        kid: b64
+        for kid, b64 in OFFICIAL_TRUSTED_PUBKEYS.items()
+        if purpose in OFFICIAL_KEY_PURPOSES.get(kid, frozenset())
+    }
+
+
 def resolve_trusted_pubkeys(
     extra_pubkeys: dict[str, str] | None = None,
+    *,
+    purpose: KeyPurpose | None = None,
+    allow_extra_env: bool = True,
 ) -> dict[str, str]:
-    """合并内置官方公钥、SMB_EXTRA_TRUSTED_PUBKEY 与外部源公钥（严禁覆写官方内置 key_id）。"""
-    merged = dict(OFFICIAL_TRUSTED_PUBKEYS)
-    for kid, b64 in parse_extra_trusted_pubkeys().items():
-        if kid in OFFICIAL_TRUSTED_PUBKEYS and b64.strip() != OFFICIAL_TRUSTED_PUBKEYS[kid]:
-            raise SignatureVerificationError(
-                f"禁止通过环境变量覆写官方内置签名公钥标识：{kid}"
-            )
-        merged[kid] = b64.strip()
+    """按用途解析受信任公钥（物理隔离，严禁覆写官方内置 key_id）。
+
+    铁律：`purpose == "membership_ticket"` 时强制忽略 `SMB_EXTRA_TRUSTED_PUBKEY` 与
+    `extra_pubkeys`，只返回官方会员票据专用公钥，彻底封堵自签 `zkm1` 票据。
+    """
+    merged = _official_keys_for_purpose(purpose)
+    if purpose == "membership_ticket":
+        return merged
+    if allow_extra_env:
+        for kid, b64 in parse_extra_trusted_pubkeys().items():
+            if kid in OFFICIAL_TRUSTED_PUBKEYS:
+                if b64.strip() != OFFICIAL_TRUSTED_PUBKEYS[kid]:
+                    raise SignatureVerificationError(
+                        f"禁止通过环境变量覆写官方内置签名公钥标识：{kid}"
+                    )
+                # 不得借同值登记绕过用途隔离，把非本用途官方公钥重新放回信任集合
+                continue
+            merged[kid] = b64.strip()
     if extra_pubkeys:
         for kid, b64 in extra_pubkeys.items():
             cleaned_kid = (kid or "").strip()
             if cleaned_kid and b64:
                 cleaned_b64 = b64.strip()
                 _decode_raw_key(cleaned_b64, expected_len=32, label=f"源公钥({cleaned_kid})")
-                if (
-                    cleaned_kid in OFFICIAL_TRUSTED_PUBKEYS
-                    and cleaned_b64 != OFFICIAL_TRUSTED_PUBKEYS[cleaned_kid]
-                ):
-                    raise SignatureVerificationError(
-                        f"禁止通过外部更新源覆写官方内置签名公钥标识：{cleaned_kid}"
-                    )
+                if cleaned_kid in OFFICIAL_TRUSTED_PUBKEYS:
+                    if cleaned_b64 != OFFICIAL_TRUSTED_PUBKEYS[cleaned_kid]:
+                        raise SignatureVerificationError(
+                            f"禁止通过外部更新源覆写官方内置签名公钥标识：{cleaned_kid}"
+                        )
+                    continue
                 merged[cleaned_kid] = cleaned_b64
     return merged
 
@@ -133,12 +175,16 @@ def verify_ed25519_signature(
     *,
     key_id: str,
     extra_pubkeys: dict[str, str] | None = None,
+    purpose: KeyPurpose | None = None,
+    allow_extra_env: bool = True,
 ) -> str:
     """校验 payload_bytes 的 Ed25519 签名；验签通过返回命中公钥 ID，失败一律抛异常。"""
     cleaned_kid = (key_id or "").strip()
     if not cleaned_kid:
         raise SignatureVerificationError("缺少签名公钥标识（key_id）")
-    trusted = resolve_trusted_pubkeys(extra_pubkeys)
+    trusted = resolve_trusted_pubkeys(
+        extra_pubkeys, purpose=purpose, allow_extra_env=allow_extra_env
+    )
     pub_b64 = trusted.get(cleaned_kid)
     if not pub_b64:
         raise SignatureVerificationError(

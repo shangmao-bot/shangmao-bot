@@ -549,6 +549,7 @@ def build_demo_package() -> StandardPackage:
         inventory_snapshots.append(
             {
                 "snapshot_date": DEMO_AS_OF.isoformat(),
+                "snapshot_scope": "full",
                 "warehouse_name": wh,
                 "sku": sku,
                 "on_hand": str(on_hand),
@@ -1223,7 +1224,16 @@ def seed_demo(session: Session) -> int:
                 {"t": DEMO_TENANT},
             )
         )
-        if not has_demo_ap or not has_demo_ar_aging:
+        # 老演示库升级后，不能把未声明范围的旧记录直接认定为全量。
+        # 仅在显式重建演示租户时，从合成原包重新导入三个快照域。
+        full_domains = session.scalar(
+            text(
+                "SELECT COUNT(DISTINCT domain) FROM snapshot_editions"
+                " WHERE tenant_id=:t AND snapshot_date=:day AND snapshot_scope='full'"
+            ),
+            {"t": DEMO_TENANT, "day": DEMO_AS_OF},
+        )
+        if not has_demo_ap or not has_demo_ar_aging or full_domains != 3:
             heal_idx = int(
                 session.scalar(
                     text("SELECT COUNT(*) FROM sync_batches WHERE tenant_id = :t"),
@@ -1236,7 +1246,9 @@ def seed_demo(session: Session) -> int:
                 batch_hash=f"{DEMO_BATCH_HASH}-wo55-heal-{heal_idx}",
                 data_cutoff_at=package.data_cutoff_at,
                 exporter_name=package.exporter_name,
+                source_system=package.source_system,
                 tables={
+                    "inventory_snapshots": list(package.tables.get("inventory_snapshots") or []),
                     "ar_snapshots": list(package.tables.get("ar_snapshots") or []),
                     "ap_snapshots": list(package.tables.get("ap_snapshots") or []),
                 },

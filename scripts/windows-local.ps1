@@ -5,7 +5,8 @@ param(
     [ValidateRange(1,65535)][int]$PgPort = 5433,
     [ValidateRange(1,65535)][int]$WebPort = 8000,
     [switch]$Offline,
-    [switch]$NoOpen
+    [switch]$NoOpen,
+    [switch]$NoShortcut
 )
 
 $ErrorActionPreference = 'Stop'
@@ -107,6 +108,13 @@ if ($installing) {
     Invoke-ZhuokeCli connectors validate --all
     # 让常驻进程由桌面会话启动，避免安装任务退出时强制回收数据库进程。
     Invoke-ZhuokeCli db stop
+    if (-not $NoShortcut) {
+        try {
+            Invoke-ZhuokeCli create-shortcut --port $WebPort
+        } catch {
+            Write-Host "WARN  未能自动创建桌面快捷方式（可稍后运行 uv run smb create-shortcut --port $WebPort）：$($_.Exception.Message)"
+        }
+    }
     Write-Host '安装完成，已正常停库。请在桌面 PowerShell 用 -Action Start 启动。'
     return
 }
@@ -126,7 +134,21 @@ do {
     }
     if ($response.status -eq 'ready') {
         Write-Host "PASS  $url 已就绪"
-        if ($Action -eq 'Start' -and -not $NoOpen) { Invoke-ZhuokeCli open-cockpit --port $WebPort }
+        if ($Action -eq 'Start') {
+            if (-not $NoOpen) {
+                if ($NoShortcut) {
+                    Invoke-ZhuokeCli open-cockpit --port $WebPort --no-shortcut
+                } else {
+                    Invoke-ZhuokeCli open-cockpit --port $WebPort
+                }
+            } elseif (-not $NoShortcut) {
+                try {
+                    Invoke-ZhuokeCli create-shortcut --port $WebPort
+                } catch {
+                    Write-Host "WARN  未能更新桌面快捷方式：$($_.Exception.Message)"
+                }
+            }
+        }
         return
     }
     if ($Action -eq 'Status' -or $server.HasExited) { break }

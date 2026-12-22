@@ -2,12 +2,16 @@
 
 原理：
 1. 在内存中启动真实的 FastAPI 应用连接合成演示租户（smb-synthetic-demo）；
-2. 完整抓取 11 大经营驾驶舱视角、统一经营预警雷达、经营波动归因、可点击中文原单电子小票、
+2. 完整抓取 12 大经营驾驶舱视角（含「目标与毛利」及其品牌下钻/短窗视图、
+   「商圈与卖进」与「一店三卡」预览）、统一经营预警雷达、经营波动归因、可点击中文原单电子小票、
    多时间窗口（默认有数月 / 近30天 / 近90天 / 全部区间）、V2 业财闭环快照，
-   以及按「岗位(boss/finance/ops/scm) × 时间区间 × 13类意图」直接由服务端确定性 SQL 引擎
+   按「岗位(boss/finance/ops/scm) × 时间区间」抓取的角色隔离接口快照，
+   以及按「岗位(boss/finance/ops/scm) × 时间区间 × 16类意图」直接由服务端确定性 SQL 引擎
    预计算的「啄客AI 参谋」单源真相矩阵（彻底杜绝离线岗位越权泄露与口径不一致）；
-3. 内联离线 ECharts、啄客AI 参谋鸟矢量 SVG、UI 2.0 深浅双主题样式与脚本，加上纯内存 fetch 适配层，
-   输出单个 HTML 文件：Windows / macOS 双击即开，零服务器、零本机 IP、零外网 CDN、零真实公司名。
+3. 内联离线 ECharts、啄客AI 参谋鸟矢量 SVG、UI 2.0 深浅双主题样式与脚本
+   （含商圈与卖进样式及纯 DOM 组件），加上纯内存 fetch 适配层，
+   输出单个 HTML 文件：Windows / macOS 双击即开，零服务器、零本机 IP、
+   零外网 CDN、零真实公司名。
 """
 
 from __future__ import annotations
@@ -20,16 +24,19 @@ import re
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
+from shangmao import __version__ as APP_VERSION
 from shangmao.api.ai_advisor import reset_advisor_rate_limits
 from shangmao.api.app import create_app
 from shangmao.api.legal import render_agpl_footer_html
+from shangmao.auth.viewer import contains_sensitive_keys, contains_sensitive_sales_keys
 from shangmao.db.engine import owner_engine
 from shangmao.demo import seed_demo
+from shangmao.targets.models import shanghai_today
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC_COCKPIT = ROOT / "src" / "shangmao" / "api" / "static" / "cockpit"
@@ -47,6 +54,7 @@ _DEMO_ADVISOR_INTENTS: tuple[tuple[str, str], ...] = (
     ("top_products_customers", "最近哪些商品最好卖，哪些重点老店停购了需要回访？"),
     ("inventory_expiry", "仓库里有哪些快过期卖不完的货和过期死货需要处理？"),
     ("expenses", "现在客户欠款、回款和费用花了多少？"),
+    ("target_progress", "这个月销售目标完成了多少，离目标还差多少？"),
     ("working_capital", "现在经营资金占了多少钱，应收账龄和应付到期怎么分布？"),
     ("safety_floor", "帮我查一下资金风险和账本数据有没有错漏。"),
     ("efficiency", "业务员团队最近业绩和开单率排行怎么样？"),
@@ -94,6 +102,10 @@ _SHIM_TEMPLATE = """/* 啄客AI UI 2.0 离线演示适配层（零服务器、�
   const OFFLINE_V2 = __V2_JSON__;
   const OFFLINE_ALERTS_BY_ROLE = __ALERTS_BY_ROLE_JSON__;
   const OFFLINE_V2_TODOS_BY_ROLE = __V2_TODOS_BY_ROLE_JSON__;
+  const OFFLINE_ROLE_API = __ROLE_API_JSON__;
+  const OFFLINE_DISTILL_VISIT_CARDS = __DISTILL_VISIT_CARDS_JSON__;
+  const OFFLINE_TP_MODES = __TP_MODES_JSON__;
+  const OFFLINE_TP_BRANDS = __TP_BRANDS_JSON__;
   const OFFLINE_ADVISOR = __ADVISOR_JSON__;
   const LOGO_URI = __LOGO_JSON__;
   const AVATAR_URI = __AVATAR_JSON__;
@@ -260,9 +272,9 @@ _SHIM_TEMPLATE = """/* 啄客AI UI 2.0 离线演示适配层（零服务器、�
   function classifyOfflineIntent(msg, explicitIntent) {
     const valid = [
       "overview", "alerts", "margin_waterfall", "attribution", "today_actions",
-      "top_products_customers", "inventory_expiry", "expenses", "working_capital",
-      "safety_floor", "efficiency", "fulfillment", "weekly", "growth_meta_diagnosis",
-      "help",
+      "top_products_customers", "inventory_expiry", "expenses", "target_progress",
+      "working_capital", "safety_floor", "efficiency", "fulfillment", "weekly",
+      "growth_meta_diagnosis", "help",
     ];
     if (explicitIntent && valid.indexOf(String(explicitIntent).toLowerCase()) >= 0) {
       return String(explicitIntent).toLowerCase();
@@ -303,6 +315,10 @@ _SHIM_TEMPLATE = """/* 啄客AI UI 2.0 离线演示适配层（零服务器、�
         ["临期清库", 8], ["快过期", 9], ["卖不完", 7], ["过期死货", 8], ["临期", 7],
         ["死货", 7], ["过期", 6], ["效期", 6], ["库存", 6], ["积压", 6],
         ["缺货", 6], ["断货", 6], ["清库", 6], ["采购", 5], ["补货", 5], ["仓库", 4],
+      ]],
+      ["target_progress", [
+        ["销售目标", 11], ["目标达成", 11], ["达成率", 10], ["目标进度", 10],
+        ["目标完成", 10], ["离目标", 10], ["完成率", 8], ["目标", 6],
       ]],
       ["working_capital", [
         ["经营资金占用", 12], ["资金占用", 11], ["占了多少钱", 10], ["占压", 9],
@@ -513,6 +529,17 @@ _SHIM_TEMPLATE = """/* 啄客AI UI 2.0 离线演示适配层（零服务器、�
       return handleAlertAction(bodyObj);
     }
 
+    if (
+      method === "POST" &&
+      (path === "/api/workbench/distill-context-config" ||
+        path === "/api/workbench/distill-visit-cards/feedback" ||
+        path === "/api/workbench/target-profit/plans" ||
+        path === "/api/workbench/target-profit/rep-goals" ||
+        path === "/api/workbench/target-profit/decisions")
+    ) {
+      return jsonResp({ detail: "离线演示模式仅支持只读体验，本机部署后可保存修改" }, 403);
+    }
+
     if (path === "/api/workbench/alerts") {
       const reqRole = String(qs.get("demo_role_focus") || currentDemoRole());
       const bucket = resolvePeriodBucket(qs);
@@ -525,6 +552,27 @@ _SHIM_TEMPLATE = """/* 啄客AI UI 2.0 离线演示适配层（零服务器、�
         ? OFFLINE_V2_TODOS_BY_ROLE[reqRole]
         : (OFFLINE_V2.today_actions || { items: [] });
       return jsonResp(roleTodos);
+    }
+
+    if (path === "/api/workbench/distill-visit-cards") {
+      const vc = OFFLINE_DISTILL_VISIT_CARDS || {};
+      const meta = vc.meta || {
+        as_of_date: vc.as_of_date || "",
+        availability: { status: "ready", missing_tables: [], unlock_hint: "" },
+        stores: [],
+      };
+      const byId = vc.stores_by_id || {};
+      const cid = qs.get("customer_id");
+      if (cid != null && cid !== "") {
+        const one = Object.prototype.hasOwnProperty.call(byId, cid) ? byId[cid] : null;
+        return jsonResp(Object.assign({}, meta, {
+          customer_id: Number(cid) || null,
+          stores: one ? [one] : [],
+        }));
+      }
+      const order = Array.isArray(vc.store_order) ? vc.store_order : Object.keys(byId);
+      const stores = order.map(function (k) { return byId[k]; }).filter(Boolean);
+      return jsonResp(Object.assign({}, meta, { customer_id: null, stores: stores }));
     }
 
     if (path === "/api/workbench/detail-link") {
@@ -548,14 +596,93 @@ _SHIM_TEMPLATE = """/* 啄客AI UI 2.0 离线演示适配层（零服务器、�
       });
     }
 
-    const bucket = resolvePeriodBucket(qs);
-    const pMap = bucket !== "default" ? OFFLINE_PERIODS[bucket] : null;
-    if (pMap && Object.prototype.hasOwnProperty.call(pMap, path)) {
-      return jsonResp(pMap[path]);
+    const reqRole = String(qs.get("demo_role_focus") || currentDemoRole());
+    if (
+      (reqRole === "ops" || reqRole === "scm") &&
+      (path === "/api/workbench/finance" || path === "/api/workbench/expenses-roi")
+    ) {
+      return jsonResp({ detail: "当前演示岗位无权查看该模块" }, 403);
+    }
+    if (reqRole === "sales" && path === "/api/workbench/distill-insights") {
+      return jsonResp({ detail: "业务员角色禁止访问商圈与卖进" }, 403);
     }
 
-    if (Object.prototype.hasOwnProperty.call(OFFLINE_API, path)) {
-      return jsonResp(OFFLINE_API[path]);
+    function materializeRolePayload(val, reqRole, getRef) {
+      let obj = val;
+      if (val && typeof val === "object" && typeof val.__ref__ === "string") {
+        obj = getRef(val.__ref__);
+      }
+      if (!obj || typeof obj !== "object") return obj;
+      const cloned = Object.assign({}, obj);
+      if (obj.meta && typeof obj.meta === "object" && "role" in obj.meta) {
+        cloned.meta = Object.assign({}, obj.meta, { role: reqRole });
+      }
+      if (obj.data && typeof obj.data === "object" && "role" in obj.data) {
+        cloned.data = Object.assign({}, obj.data, { role: reqRole });
+      }
+      return cloned;
+    }
+
+    const bucket = resolvePeriodBucket(qs);
+    const wm = String(qs.get("window_mode") || "");
+    const brandPrefix = "/api/workbench/target-profit/brands/";
+    if (path.indexOf(brandPrefix) === 0) {
+      let brandKey = path.slice(brandPrefix.length);
+      try { brandKey = decodeURIComponent(brandKey); } catch (_e) {}
+      const pickBrand = function (roleKey, modeKey) {
+        const rm = OFFLINE_TP_BRANDS[roleKey] || {};
+        const mm = rm[modeKey] || {};
+        return Object.prototype.hasOwnProperty.call(mm, brandKey) ? mm[brandKey] : null;
+      };
+      const rawBr =
+        pickBrand(reqRole, wm) ||
+        pickBrand(reqRole, "") ||
+        (reqRole === "boss" ? pickBrand("boss", "") : null);
+      if (rawBr) {
+        const brPayload = materializeRolePayload(rawBr, reqRole, function (refRole) {
+          return pickBrand(refRole, wm) || pickBrand(refRole, "");
+        });
+        if (brPayload) return jsonResp(brPayload);
+      }
+      return jsonResp({ detail: "离线演示快照缺少对应品牌明细" }, 404);
+    }
+
+    if (path === "/api/workbench/target-profit" && wm) {
+      const rm = OFFLINE_TP_MODES[reqRole] || {};
+      const bm = rm[bucket] || {};
+      if (Object.prototype.hasOwnProperty.call(bm, wm)) {
+        const tpModePayload = materializeRolePayload(bm[wm], reqRole, function (refRole) {
+          const rrm = OFFLINE_TP_MODES[refRole] || {};
+          const rbm = rrm[bucket] || {};
+          return Object.prototype.hasOwnProperty.call(rbm, wm) ? rbm[wm] : null;
+        });
+        if (tpModePayload) return jsonResp(tpModePayload);
+      }
+    }
+
+    const resolveEndpoint = function (roleKey) {
+      const rMap = OFFLINE_ROLE_API[roleKey] || null;
+      const rBucket = rMap && rMap[bucket] ? rMap[bucket] : null;
+      if (rBucket && Object.prototype.hasOwnProperty.call(rBucket, path)) {
+        return rBucket[path];
+      }
+      const pMap = bucket !== "default" ? OFFLINE_PERIODS[bucket] : null;
+      if (pMap && Object.prototype.hasOwnProperty.call(pMap, path)) {
+        return pMap[path];
+      }
+      const rDef = rMap && rMap.default ? rMap.default : null;
+      if (rDef && Object.prototype.hasOwnProperty.call(rDef, path)) {
+        return rDef[path];
+      }
+      if (Object.prototype.hasOwnProperty.call(OFFLINE_API, path)) {
+        return OFFLINE_API[path];
+      }
+      return null;
+    };
+
+    const rawHit = resolveEndpoint(reqRole);
+    if (rawHit !== null) {
+      return jsonResp(materializeRolePayload(rawHit, reqRole, resolveEndpoint));
     }
 
     return jsonResp({ detail: "离线演示模式未启用后台接口：" + path }, 200);
@@ -642,17 +769,28 @@ _SHIM_TEMPLATE = """/* 啄客AI UI 2.0 离线演示适配层（零服务器、�
         + esc(fmtW(valCents)) + '</div></div>';
     }
 
+    const wfBase = String(wf.baseline_period || "2026-08");
+    const wfCur = String(wf.current_period || "2026-09");
+    const shortMonth = function (raw) {
+      const m = /^(\\d{4})-(\\d{2})/.exec(String(raw || ""));
+      return m ? Number(m[2]) + "月" : String(raw || "");
+    };
+    const wfBaseShort = shortMonth(wfBase);
+    const wfCurMonth = shortMonth(wfCur);
+    const wfRangeLabel = esc(wfBase) + ' → ' + esc(wfCur);
+    const wfCurLabel = "本期毛利（" + wfCurMonth + "）";
     const finSection = canFin
-      ? '<h4 style="margin:16px 0 8px">2. 三因子毛利瀑布（自然月 2026-08 → 2026-09）</h4>'
+      ? '<h4 style="margin:16px 0 8px">2. 三因子毛利瀑布（自然月 ' + wfRangeLabel + '）</h4>'
         + '<div class="grid g2" style="margin-bottom:10px">'
-        + miniKpi("b", "基期毛利（8月）", wf.baseline_gross_margin_cents, "")
-        + miniKpi("b", "本期毛利（9月）", wf.current_gross_margin_cents, "")
+        + miniKpi("b", "基期毛利（" + wfBaseShort + "）", wf.baseline_gross_margin_cents, "")
+        + miniKpi("b", wfCurLabel, wf.current_gross_margin_cents, "")
         + miniKpi("g", "销量规模因子", wf.scale_effect_cents, "pos")
         + miniKpi("b", "结构变动因子", wf.mix_effect_cents, "")
         + miniKpi("r", "毛利率变动因子", wf.margin_rate_effect_cents, "neg")
         + '</div>'
         + '<div class="card"><p style="line-height:1.85;font-size:13px;color:var(--ink)">'
-        + '• <b>9 月价格倒挂扫描</b>：检出 <b>' + esc(inv.l1_inverted_count || 0)
+        + '• <b>' + esc(wfCurMonth.replace("月", " 月")) + '价格倒挂扫描</b>：检出 <b>'
+        + esc(inv.l1_inverted_count || 0)
         + '</b> 条成交价低于进价的订单行，累计直接倒挂亏损 <b class="neg">'
         + esc(fmtY(inv.l1_total_loss_cents)) + '</b>。<br>'
         + '• <b>短保临期库存</b>：在库临期批次 <b>'
@@ -682,17 +820,28 @@ _SHIM_TEMPLATE = """/* 啄客AI UI 2.0 离线演示适配层（零服务器、�
     return '<div class="verdict"><div class="verdict-body">'
       + '<div class="lb">离线零依赖独立演示版 · UI 2.0</div>'
       + '<div class="tx">当前打开的是纯离线单文件演示版（零公司名、零外网 CDN、无需服务器），'
-      + '全部 11 个视角、多时间窗口、深浅双主题、预警处置与中文电子小票均可自由体验。</div>'
+      + '全部 12 个视角（含「目标与毛利」「商圈与卖进」与「一店三卡」）、多时间窗口、深浅主题、'
+      + '预警处置、岗位视角隔离与中文电子小票均可自由体验。</div>'
       + '</div></div>'
       + '<div class="card" style="line-height:1.85;font-size:13px">'
-      + '<h4 style="margin-bottom:8px;color:var(--brand2)">如何安装到自己电脑并接入自家 ERP</h4>'
-      + '<p>如需接入自己公司的舟谱 / 拉卡拉 / 勤策 / 管家婆 / 金蝶导表，'
-      + '启用数据库行级权限多员工分权与手机扫码：</p>'
+      + '<h4 style="margin-bottom:8px;color:var(--brand2)">'
+      + '如何用 WorkBuddy / Qoder 部署到自己电脑</h4>'
+      + '<p>无需手动配置环境或提前找文件。打开 <b>WorkBuddy</b> 或 <b>Qoder</b>，'
+      + '按下面 3 步就能启动并启用多员工分权与手机扫码：</p>'
       + '<ol style="padding-left:20px;margin-top:8px">'
-      + '<li>保持本文件夹内的 <code>啄客AI_项目说明与AI自动部署指南.md</code> 完整；</li>'
-      + '<li>把本文件夹放到你的 Windows 或 Mac 电脑任意位置（把 ERP 导表也放进去）；</li>'
-      + '<li>用 WorkBuddy / Cursor / Claude Code / Codex 打开本文件夹，'
-      + '让 AI 阅读该说明即可全自动拉取官方代码、初始化数据库并启动。</li>'
+      + '<li>把下面任一官方网址发给 AI（国内网络推荐高速入口）：<br>'
+      + '• 国内高速入口：<a href="https://xinjingxiao.com/zhuoke/" target="_blank" '
+      + 'rel="noopener noreferrer"><code>https://xinjingxiao.com/zhuoke/</code></a><br>'
+      + '• GitHub 仓库：<a href="https://github.com/shangmao-bot/shangmao-bot" '
+      + 'target="_blank" rel="noopener noreferrer">'
+      + '<code>https://github.com/shangmao-bot/shangmao-bot</code></a><br>'
+      + '• 自动部署说明：<a href="https://xinjingxiao.com/zhuoke/latest/guide-zh.md" '
+      + 'target="_blank" rel="noopener noreferrer">'
+      + '<code>https://xinjingxiao.com/zhuoke/latest/guide-zh.md</code></a>'
+      + '</li>'
+      + '<li>对 AI 说：「请打开这个网址，按说明把啄客AI 部署到我的电脑上并启动」；</li>'
+      + '<li>部署完成后，直接告诉 AI 你公司正在用什么系统或要导入哪些表格，'
+      + '让 AI 引导你按只读方式完成接入。</li>'
       + '</ol>'
       + '<div class="rc-note-box" style="margin-top:12px"><b>权限说明：</b>'
       + '离线演示左下角可切换「老板 / 运营 / 财务 / 仓配」岗位焦点体验；'
@@ -717,7 +866,7 @@ _SHIM_TEMPLATE = """/* 啄客AI UI 2.0 离线演示适配层（零服务器、�
     if (demoBtn) {
       demoBtn.classList.remove("hidden");
       demoBtn.addEventListener("click", function () {
-        openOfflineDrawer("离线演示说明 · 本机部署与接入自家 ERP", renderInstallTipHtml());
+        openOfflineDrawer("离线演示说明 · 用 WorkBuddy / Qoder 部署", renderInstallTipHtml());
       });
     }
 
@@ -728,7 +877,7 @@ _SHIM_TEMPLATE = """/* 啄客AI UI 2.0 离线演示适配层（零服务器、�
       if (link.id === "btn-mobile-qr") {
         ev.preventDefault();
         ev.stopImmediatePropagation();
-        openOfflineDrawer("如何接入自己公司 ERP 与手机扫码", renderInstallTipHtml());
+        openOfflineDrawer("部署与手机扫码说明", renderInstallTipHtml());
         return;
       }
       const href = link.getAttribute("href") || "";
@@ -746,7 +895,7 @@ _SHIM_TEMPLATE = """/* 啄客AI UI 2.0 离线演示适配层（零服务器、�
       ) {
         ev.preventDefault();
         ev.stopImmediatePropagation();
-        openOfflineDrawer("离线演示说明 · 本机完整安装方法", renderInstallTipHtml());
+        openOfflineDrawer("离线演示说明 · 用 WorkBuddy / Qoder 部署", renderInstallTipHtml());
       } else if (href.includes("/cockpit")) {
         ev.preventDefault();
         const ovBtn = document.querySelector('#ck-nav button[data-tab="overview"]');
@@ -766,6 +915,10 @@ def _build_offline_shim_js(
     v2_bundle: dict[str, Any],
     alerts_by_role: dict[str, Any],
     v2_todos_by_role: dict[str, Any],
+    role_api_snapshots: dict[str, Any],
+    distill_visit_cards: dict[str, Any],
+    tp_modes: dict[str, Any],
+    tp_brands: dict[str, Any],
     advisor_matrix: dict[str, Any],
     logo_data_uri: str,
     avatar_data_uri: str,
@@ -778,6 +931,10 @@ def _build_offline_shim_js(
         .replace("__V2_JSON__", _safe_json_for_script(v2_bundle))
         .replace("__ALERTS_BY_ROLE_JSON__", _safe_json_for_script(alerts_by_role))
         .replace("__V2_TODOS_BY_ROLE_JSON__", _safe_json_for_script(v2_todos_by_role))
+        .replace("__ROLE_API_JSON__", _safe_json_for_script(role_api_snapshots))
+        .replace("__DISTILL_VISIT_CARDS_JSON__", _safe_json_for_script(distill_visit_cards))
+        .replace("__TP_MODES_JSON__", _safe_json_for_script(tp_modes))
+        .replace("__TP_BRANDS_JSON__", _safe_json_for_script(tp_brands))
         .replace("__ADVISOR_JSON__", _safe_json_for_script(advisor_matrix))
         .replace("__LOGO_JSON__", json.dumps(logo_data_uri))
         .replace("__AVATAR_JSON__", json.dumps(avatar_data_uri))
@@ -788,6 +945,24 @@ def _build_offline_shim_js(
 def _enable_offline_alert_actions(payload: dict[str, Any]) -> None:
     if isinstance(payload, dict) and "active_alerts" in payload:
         payload["can_action"] = True
+
+
+def _normalize_role_for_dedup(obj: Any) -> Any:
+    """比较跨岗位载荷时仅归一化顶层 meta.role 与 data.role，避免无意义整表复制。"""
+    if not isinstance(obj, dict):
+        return obj
+    out = dict(obj)
+    meta = out.get("meta")
+    if isinstance(meta, dict) and "role" in meta:
+        m2 = dict(meta)
+        m2["role"] = "__ROLE__"
+        out["meta"] = m2
+    data = out.get("data")
+    if isinstance(data, dict) and "role" in data:
+        d2 = dict(data)
+        d2["role"] = "__ROLE__"
+        out["data"] = d2
+    return out
 
 
 def export_standalone_demo_html(output_path: Path) -> dict[str, Any]:
@@ -803,6 +978,10 @@ def export_standalone_demo_html(output_path: Path) -> dict[str, Any]:
     period_snapshots: dict[str, Any] = {}
     alerts_by_role: dict[str, dict[str, Any]] = {}
     v2_todos_by_role: dict[str, Any] = {}
+    role_api_snapshots: dict[str, dict[str, dict[str, Any]]] = {}
+    distill_visit_cards: dict[str, Any] = {}
+    tp_modes: dict[str, dict[str, dict[str, Any]]] = {}
+    tp_brands: dict[str, dict[str, dict[str, Any]]] = {}
     advisor_matrix: dict[str, dict[str, dict[str, Any]]] = {}
     doc_refs: set[str] = {"sales_order:DEMO-001"}
 
@@ -815,6 +994,7 @@ def export_standalone_demo_html(output_path: Path) -> dict[str, Any]:
         "/api/workbench/weekly",
         "/api/workbench/operations",
         "/api/workbench/products",
+        "/api/workbench/distill-insights",
         "/api/workbench/efficiency",
         "/api/workbench/finance",
         "/api/workbench/procurement",
@@ -833,6 +1013,7 @@ def export_standalone_demo_html(output_path: Path) -> dict[str, Any]:
         "/api/workbench/weekly",
         "/api/workbench/operations",
         "/api/workbench/products",
+        "/api/workbench/distill-insights",
         "/api/workbench/efficiency",
         "/api/workbench/finance",
         "/api/workbench/procurement",
@@ -840,6 +1021,22 @@ def export_standalone_demo_html(output_path: Path) -> dict[str, Any]:
         "/api/workbench/expenses-roi",
         "/api/workbench/attribution",
     ]
+
+    role_aware_endpoints = [
+        "/api/workbench/overview",
+        "/api/workbench/target-profit",
+        "/api/workbench/weekly",
+        "/api/workbench/operations",
+        "/api/workbench/products",
+        "/api/workbench/distill-insights",
+        "/api/workbench/efficiency",
+        "/api/workbench/data-ontology",
+        "/api/workbench/procurement",
+        "/api/workbench/fulfillment",
+        "/api/workbench/attribution",
+    ]
+
+    tp_window_modes: tuple[str, ...] = ("mtd", "7d", "3d", "1d")
 
     receipts: dict[str, Any] = {}
     v2_bundle: dict[str, Any] = {}
@@ -890,15 +1087,135 @@ def export_standalone_demo_html(output_path: Path) -> dict[str, Any]:
                     _collect_doc_refs(pl, doc_refs)
             period_snapshots[bucket_key] = bucket_map
 
-        # 单源真相：按「4岗位 × 4时间区间」抓取角色隔离预警雷达、今日要办与 13 意图参谋矩阵
+        # 单源真相：按「4岗位 × 4时间区间」抓取角色隔离视图、预警雷达、今日要办与 16 意图参谋矩阵
         all_advisor_buckets: list[tuple[str, str]] = [("default", "demo=1"), *period_queries]
+        boss_tp_default = api_snapshots.get("/api/workbench/target-profit") or {}
+        tp_brand_keys = [
+            str(b["brand_key"])
+            for b in ((boss_tp_default.get("data") or {}).get("brands") or [])
+            if isinstance(b, dict) and b.get("brand_key")
+        ]
+        # 一店三卡与演示账期尾日对齐（不晚于上海业务今天），避免跨月展示陈旧停购天数
+        vc_as_of = shanghai_today()
+        if isinstance(date_range, list) and len(date_range) == 2:
+            vc_as_of = min(date.fromisoformat(str(date_range[1])), vc_as_of)
+        r_vc = client.get(
+            f"/api/workbench/distill-visit-cards?demo=1&as_of_date={vc_as_of.isoformat()}"
+        )
+        if r_vc.status_code != 200:
+            raise RuntimeError(f"导出一店三卡失败：HTTP {r_vc.status_code}")
+        vc_raw = r_vc.json()
+        vc_leaks = contains_sensitive_sales_keys(vc_raw)
+        if vc_leaks:
+            raise RuntimeError(f"离线一店三卡存在敏感键泄露：{vc_leaks[:5]}")
+        stores_by_id: dict[str, dict[str, Any]] = {}
+        store_order: list[str] = []
+        for st in vc_raw.get("stores") or []:
+            if isinstance(st, dict) and st.get("customer_id") is not None:
+                cid_s = str(st["customer_id"])
+                stores_by_id[cid_s] = st
+                store_order.append(cid_s)
+        vc_meta = {k: v for k, v in vc_raw.items() if k not in {"stores", "customer_id"}}
+        distill_visit_cards = {
+            "as_of_date": str(vc_raw.get("as_of_date") or vc_as_of.isoformat()),
+            "meta": vc_meta,
+            "store_order": store_order,
+            "stores_by_id": stores_by_id,
+        }
+
+        role_norm_cache: dict[tuple[str, str], dict[str, Any]] = {}
+        tp_mode_norm_cache: dict[tuple[str, str], dict[str, Any]] = {}
+        tp_brand_norm_cache: dict[tuple[str, str], dict[str, Any]] = {}
         for role_key in _DEMO_ADVISOR_ROLES:
             role_alert_buckets: dict[str, Any] = {}
             role_buckets: dict[str, dict[str, Any]] = {}
+            role_api_buckets: dict[str, dict[str, Any]] = {}
+            role_tp_mode_buckets: dict[str, dict[str, Any]] = {}
+            role_tp_brand_modes: dict[str, dict[str, Any]] = {}
             r_ta = client.get(f"/api/v2/today-actions?demo=1&demo_role_focus={role_key}")
             if r_ta.status_code == 200:
                 v2_todos_by_role[role_key] = r_ta.json()
             for bucket_key, qstr in all_advisor_buckets:
+                if role_key != "boss":
+                    bucket_diffs: dict[str, Any] = {}
+                    for ep in role_aware_endpoints:
+                        if ep == "/api/workbench/data-ontology" and bucket_key != "default":
+                            continue
+                        boss_ref = (
+                            api_snapshots.get(ep)
+                            if bucket_key == "default"
+                            else (period_snapshots.get(bucket_key) or {}).get(ep)
+                        )
+                        r_ep = client.get(f"{ep}?{qstr}&demo_role_focus={role_key}")
+                        if r_ep.status_code != 200:
+                            raise RuntimeError(
+                                f"导出岗位隔离视图失败：role={role_key} bucket={bucket_key} "
+                                f"ep={ep} -> HTTP {r_ep.status_code}"
+                            )
+                        ep_pl = r_ep.json()
+                        ep_leaks = contains_sensitive_keys(ep_pl, role_key)
+                        if ep_leaks:
+                            raise RuntimeError(
+                                f"离线岗位快照敏感键泄露：role={role_key} bucket={bucket_key} "
+                                f"ep={ep} -> {ep_leaks[:5]}"
+                            )
+                        ep_norm = _normalize_role_for_dedup(ep_pl)
+                        if ep_norm == _normalize_role_for_dedup(boss_ref):
+                            bucket_diffs[ep] = {"__ref__": "boss"}
+                        else:
+                            seen_refs = role_norm_cache.setdefault((bucket_key, ep), {})
+                            ep_sig = json.dumps(ep_norm, ensure_ascii=False, sort_keys=True)
+                            if ep_sig in seen_refs:
+                                bucket_diffs[ep] = {"__ref__": seen_refs[ep_sig]}
+                            else:
+                                seen_refs[ep_sig] = role_key
+                                bucket_diffs[ep] = ep_pl
+                                _collect_doc_refs(ep_pl, doc_refs)
+                    if bucket_diffs:
+                        role_api_buckets[bucket_key] = bucket_diffs
+
+                base_tp_ref = (
+                    api_snapshots.get("/api/workbench/target-profit")
+                    if bucket_key == "default"
+                    else (period_snapshots.get(bucket_key) or {}).get(
+                        "/api/workbench/target-profit"
+                    )
+                )
+                role_tp_entry = (role_api_buckets.get(bucket_key) or {}).get(
+                    "/api/workbench/target-profit"
+                )
+                if isinstance(role_tp_entry, dict) and "__ref__" in role_tp_entry:
+                    role_tp_ref = base_tp_ref if role_tp_entry["__ref__"] == "boss" else None
+                else:
+                    role_tp_ref = role_tp_entry or base_tp_ref
+                role_tp_norm = _normalize_role_for_dedup(role_tp_ref)
+                mode_map: dict[str, Any] = {}
+                for wm in tp_window_modes:
+                    r_tm = client.get(
+                        f"/api/workbench/target-profit?{qstr}&demo_role_focus={role_key}"
+                        f"&window_mode={wm}"
+                    )
+                    if r_tm.status_code != 200:
+                        continue
+                    tm_pl = r_tm.json()
+                    tm_leaks = contains_sensitive_keys(tm_pl, role_key)
+                    if tm_leaks:
+                        raise RuntimeError(
+                            f"离线目标短窗敏感键泄露：role={role_key} bucket={bucket_key} "
+                            f"mode={wm} -> {tm_leaks[:5]}"
+                        )
+                    tm_norm = _normalize_role_for_dedup(tm_pl)
+                    if role_tp_norm is None or tm_norm != role_tp_norm:
+                        seen_tm = tp_mode_norm_cache.setdefault((bucket_key, wm), {})
+                        tm_sig = json.dumps(tm_norm, ensure_ascii=False, sort_keys=True)
+                        if tm_sig in seen_tm:
+                            mode_map[wm] = {"__ref__": seen_tm[tm_sig]}
+                        else:
+                            seen_tm[tm_sig] = role_key
+                            mode_map[wm] = tm_pl
+                if mode_map:
+                    role_tp_mode_buckets[bucket_key] = mode_map
+
                 r_al = client.get(f"/api/workbench/alerts?{qstr}&demo_role_focus={role_key}")
                 if r_al.status_code == 200:
                     al_pl = r_al.json()
@@ -932,6 +1249,46 @@ def export_standalone_demo_html(output_path: Path) -> dict[str, Any]:
                     intent_map[intent_key] = ans
                     _collect_doc_refs(ans, doc_refs)
                 role_buckets[bucket_key] = intent_map
+
+            for wm in ("", *tp_window_modes):
+                wm_q = f"&window_mode={wm}" if wm else ""
+                brand_map: dict[str, Any] = {}
+                for bkey in tp_brand_keys:
+                    r_br = client.get(
+                        f"/api/workbench/target-profit/brands/{quote(bkey, safe='')}"
+                        f"?demo=1&demo_role_focus={role_key}{wm_q}"
+                    )
+                    if r_br.status_code != 200:
+                        continue
+                    br_pl = r_br.json()
+                    br_leaks = contains_sensitive_keys(br_pl, role_key)
+                    if br_leaks:
+                        raise RuntimeError(
+                            f"离线品牌下钻敏感键泄露：role={role_key} brand={bkey} "
+                            f"mode={wm} -> {br_leaks[:5]}"
+                        )
+                    br_norm = _normalize_role_for_dedup(br_pl)
+                    role_base_br = (role_tp_brand_modes.get("") or {}).get(bkey)
+                    if not wm or (
+                        not (isinstance(role_base_br, dict) and "__ref__" in role_base_br)
+                        and br_norm != _normalize_role_for_dedup(role_base_br)
+                    ) or (isinstance(role_base_br, dict) and "__ref__" in role_base_br):
+                        seen_br = tp_brand_norm_cache.setdefault((wm, bkey), {})
+                        br_sig = json.dumps(br_norm, ensure_ascii=False, sort_keys=True)
+                        if br_sig in seen_br:
+                            brand_map[bkey] = {"__ref__": seen_br[br_sig]}
+                        else:
+                            seen_br[br_sig] = role_key
+                            brand_map[bkey] = br_pl
+                if brand_map:
+                    role_tp_brand_modes[wm] = brand_map
+
+            if role_api_buckets:
+                role_api_snapshots[role_key] = role_api_buckets
+            if role_tp_mode_buckets:
+                tp_modes[role_key] = role_tp_mode_buckets
+            if role_tp_brand_modes:
+                tp_brands[role_key] = role_tp_brand_modes
             alerts_by_role[role_key] = role_alert_buckets
             advisor_matrix[role_key] = role_buckets
 
@@ -953,14 +1310,21 @@ def export_standalone_demo_html(output_path: Path) -> dict[str, Any]:
             if rec.status_code == 200:
                 receipts[ref] = rec.json()
 
+        wf_base = "2026-08"
+        wf_cur = "2026-09"
+        if isinstance(date_range, list) and len(date_range) == 2:
+            d_end = date.fromisoformat(str(date_range[1]))
+            wf_cur = d_end.strftime("%Y-%m")
+            prev_month_end = d_end.replace(day=1) - timedelta(days=1)
+            wf_base = prev_month_end.strftime("%Y-%m")
         wf_ep = (
             "/api/v2/gross-margin-waterfall"
-            "?baseline_period=2026-08&current_period=2026-09&demo=1"
+            f"?baseline_period={wf_base}&current_period={wf_cur}&demo=1"
         )
         v2_queries = {
             "today_actions": "/api/v2/today-actions?demo=1",
             "waterfall": wf_ep,
-            "inversion": "/api/v2/finance/inversion-wave2?period=2026-09&demo=1",
+            "inversion": f"/api/v2/finance/inversion-wave2?period={wf_cur}&demo=1",
             "expiry": "/api/v2/health/expiry-clearance?demo=1",
             "safety_floor": "/api/v2/health/safety-floor?demo=1",
             "master_dirty": "/api/v2/health/master-dirty?demo=1",
@@ -992,6 +1356,7 @@ def export_standalone_demo_html(output_path: Path) -> dict[str, Any]:
 
     css_cockpit = (STATIC_COCKPIT / "cockpit.css").read_text(encoding="utf-8")
     css_target_profit = (STATIC_COCKPIT / "target_profit.css").read_text(encoding="utf-8")
+    css_distill = (STATIC_COCKPIT / "distill_insights.css").read_text(encoding="utf-8")
     css_advisor = (STATIC_COCKPIT / "ai_advisor.css").read_text(encoding="utf-8")
     css_nav = (STATIC_COCKPIT / "unified_nav.css").read_text(encoding="utf-8")
     js_echarts = _esc_script_tag((STATIC_COCKPIT / "echarts.min.js").read_text(encoding="utf-8"))
@@ -1003,6 +1368,7 @@ def export_standalone_demo_html(output_path: Path) -> dict[str, Any]:
         "ai_advisor.js",
         "target_profit.js",
         "working_capital.js",
+        "distill_insights.js",
         "app.js",
         "unified_nav.js",
     ]
@@ -1019,6 +1385,10 @@ def export_standalone_demo_html(output_path: Path) -> dict[str, Any]:
         v2_bundle=v2_bundle,
         alerts_by_role=alerts_by_role,
         v2_todos_by_role=v2_todos_by_role,
+        role_api_snapshots=role_api_snapshots,
+        distill_visit_cards=distill_visit_cards,
+        tp_modes=tp_modes,
+        tp_brands=tp_brands,
         advisor_matrix=advisor_matrix,
         logo_data_uri=logo_data_uri,
         avatar_data_uri=avatar_data_uri,
@@ -1037,6 +1407,9 @@ def export_standalone_demo_html(output_path: Path) -> dict[str, Any]:
     inlined_js_str = "\n".join(inlined_js_blocks).replace(
         "数字直接查本机账本 · 缺数直说“待核”", "离线演示 · 回放预设样例，不查询本机账本"
     )
+    all_css = "\n".join(
+        (css_cockpit, css_target_profit, css_distill, css_advisor, css_nav)
+    )
     final_html = (
         "<!doctype html>\n"
         '<html lang="zh-CN" data-theme="light">\n'
@@ -1045,7 +1418,7 @@ def export_standalone_demo_html(output_path: Path) -> dict[str, Any]:
         '  <meta name="viewport" content="width=device-width,initial-scale=1">\n'
         "  <title>啄客AI · 经营驾驶舱（离线全功能演示版）</title>\n"
         f'  <link rel="icon" type="image/svg+xml" href="{favicon_data_uri}">\n'
-        f"  <style>\n{css_cockpit}\n{css_target_profit}\n{css_advisor}\n{css_nav}\n  </style>\n"
+        f"  <style>\n{all_css}\n  </style>\n"
         "</head>\n"
         "<body>\n"
         f"{body_html}\n"
@@ -1068,6 +1441,11 @@ def export_standalone_demo_html(output_path: Path) -> dict[str, Any]:
             for intents in rb.values()
         ),
         "captured_receipts": len(receipts),
+        "captured_visit_stores": len(distill_visit_cards.get("stores_by_id") or {}),
+        "captured_tp_brands": len(tp_brand_keys),
+        "captured_role_overrides": sum(
+            len(eps) for rb in role_api_snapshots.values() for eps in rb.values()
+        ),
         "v2_today_actions": len((v2_bundle.get("today_actions") or {}).get("items", [])),
     }
 
@@ -1078,7 +1456,7 @@ def main() -> None:
         "output",
         type=Path,
         nargs="?",
-        default=Path("zhuoke-ai-v1.7.14-offline-demo.html"),
+        default=Path(f"zhuoke-ai-v{APP_VERSION}-offline-demo.html"),
         help="输出的离线单文件演示 HTML 路径",
     )
     args = parser.parse_args()
@@ -1087,6 +1465,9 @@ def main() -> None:
         f"已导出离线单文件演示 HTML：{stats['output_path']} "
         f"({stats['size_bytes'] / 1024:.1f} KB, 接口 {stats['captured_endpoints']} 个, "
         f"快捷时间快照 {stats['captured_periods']} 套, "
+        f"岗位隔离覆写 {stats['captured_role_overrides']} 项, "
+        f"一店三卡 {stats['captured_visit_stores']} 家, "
+        f"品牌下钻 {stats['captured_tp_brands']} 个, "
         f"参谋单源矩阵 {stats['captured_advisor_cells']} 格, "
         f"可点原单回单 {stats['captured_receipts']} 张, V2 今日要办 {stats['v2_today_actions']} 项)"
     )

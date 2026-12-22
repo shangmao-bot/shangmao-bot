@@ -17,6 +17,7 @@ import re
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
+from pathlib import Path
 from statistics import median
 from typing import Any
 
@@ -25,6 +26,11 @@ from sqlalchemy.orm import Session
 
 from shangmao.auth.viewer import STAFF_ROLE_SET
 from shangmao.diagnosis.chain_evidence import _assert_pg_readonly_transaction
+from shangmao.diagnosis.local_diag_model import (
+    LocalDiagLabelResult,
+    load_local_diag_client,
+    verdict_label_zh_for_role,
+)
 from shangmao.diagnosis.models import (
     AlignedMetrics,
     BusinessChainStage,
@@ -48,6 +54,7 @@ from shangmao.diagnosis.skill_spec import (
     load_skill_spec,
 )
 from shangmao.money import round_cents_decimal
+from shangmao.reconcile.snapshots import customer_ar, snapshot_filter
 
 
 def _fmt_dec(val: Decimal | None) -> str:
@@ -402,11 +409,7 @@ def diagnose_sellable_not_sold_whitespace(
                 ),
             ),
         )
-    elif (
-        wh_state == "pass"
-        and fit_state == "pass"
-        and gap_state == "fail"
-    ):
+    elif wh_state == "pass" and fit_state == "pass" and gap_state == "fail":
         fault_stage = "peer_proven_gap"
         judgment = CurrentJudgment(
             status="supported",
@@ -613,8 +616,7 @@ def diagnose_sellable_not_sold_whitespace(
         next_verification_and_flip_conditions=next_plan,
         aligned_metrics=aligned_metrics,
         disclosures=(
-            "本技能直接复用现有 ERP 订单、库存与应收表执行只读诊断，"
-            "绝不自动下单、调价或联系客户。",
+            "本技能直接复用现有 ERP 订单、库存与应收表执行只读诊断，绝不自动下单、调价或联系客户。",
             *inp.extra_disclosures,
         ),
         extra_verifier_facts=extra_facts,
@@ -645,6 +647,7 @@ class HiddenChurnCaseInput:
     evidence_items: tuple[EvidenceItem, ...] = ()
     data_authenticity: DataAuthenticity = "erp_plus_terminal_live"
     extra_disclosures: tuple[str, ...] = ()
+    local_model_result: LocalDiagLabelResult | None = None
 
 
 def diagnose_apparent_churn_hidden_blocker(
@@ -656,9 +659,7 @@ def diagnose_apparent_churn_hidden_blocker(
     skill_version_override: str | None = None,
 ) -> DiagnosisReport:
     """区分活跃老门店超期停购背后的四大隐性机制：欠款锁单 / 退货客诉 / 压货消化 / 真流失。"""
-    spec = load_skill_spec(
-        DEFAULT_DIAGNOSIS_SKILLS_DIR / "apparent_churn_hidden_blocker_v1.yaml"
-    )
+    spec = load_skill_spec(DEFAULT_DIAGNOSIS_SKILLS_DIR / "apparent_churn_hidden_blocker_v1.yaml")
     g = inp.grain
     is_sales = role == "sales"
     hide_fin_amounts = role not in {"boss", "finance", "admin"}
@@ -687,9 +688,26 @@ def diagnose_apparent_churn_hidden_blocker(
         inp.last_order_vs_median_ratio is not None
         and inp.last_order_vs_median_ratio >= Decimal("2.0")
     )
+    v3 = inp.local_model_result
+    v3_active = v3 is not None and v3.source == "local_model"
+    v3_shadow = v3 is not None and v3.source == "local_model_shadow"
+    v3_post_stocking = bool(
+        v3_active and v3 is not None and v3.label == "FALSE_CHURN_POST_STOCKING"
+    )
+    v3_early_drift_pre_overdue = bool(
+        enough_history
+        and not is_overdue
+        and not ar_blocked
+        and not return_blocked
+        and v3_active
+        and v3 is not None
+        and v3.label == "EARLY_DRIFT_WARNING"
+    )
 
     gap_state: ChainStageState = (
-        "unknown_pending" if not enough_history else ("fail" if is_overdue else "pass")
+        "unknown_pending"
+        if not enough_history
+        else ("fail" if is_overdue else ("weak" if v3_early_drift_pre_overdue else "pass"))
     )
     ar_state: ChainStageState = (
         "fail"
@@ -709,7 +727,11 @@ def diagnose_apparent_churn_hidden_blocker(
         if inp.recent_return_count is None
         else ("fail" if return_blocked else "pass")
     )
-    dig_state: ChainStageState = "fail" if overstock_digest else "pass"
+    dig_state: ChainStageState = (
+        "fail"
+        if overstock_digest
+        else ("weak" if (v3_post_stocking and not ar_blocked and not return_blocked) else "pass")
+    )
 
     chain = (
         BusinessChainStage(
@@ -767,7 +789,19 @@ def diagnose_apparent_churn_hidden_blocker(
                     "（高库存消化期）"
                 )
                 if overstock_digest
-                else "上单规模与常规节奏一致"
+                else (
+                    (
+                        f"上单规模为平时中位的 {_fmt_dec(inp.last_order_vs_median_ratio)} 倍"
+                        "（本地 V3.1 识别为备货消化期）"
+                    )
+                    if (
+                        v3_post_stocking
+                        and inp.last_order_vs_median_ratio is not None
+                        and not ar_blocked
+                        and not return_blocked
+                    )
+                    else "上单规模与常规节奏一致"
+                )
             ),
         ),
     )
@@ -833,64 +867,199 @@ def diagnose_apparent_churn_hidden_blocker(
             ),
         )
     elif not is_overdue:
-        fault_stage = "none_detected"
-        judgment = CurrentJudgment(
-            "hold_no_action",
-            fault_stage,
-            "门店仍在自身正常复购周期内，建议「先不处理」",
-            (
-                f"{g.store_display_name}距上次下单 {inp.days_since_last_order} 天，"
-                f"未超出自身中位间隔 {_fmt_dec(inp.median_gap_days)} 天的警戒倍数，无需催单。"
-            ),
-            False,
-        )
-        hypotheses = (
-            CompetingHypothesis(
-                "H-CHURN-NORMAL",
-                "处于正常补货间隔内",
-                "none_detected",
-                "hold_no_action",
-                "尚在门店自身采购节奏内，无断单证据。",
-                "下个常规周期内自动产生新订单。",
-                "超过自身复购周期警戒线仍未下单。",
-                "按常规周期静默观察。",
-                "low",
-                is_primary=True,
-            ),
-            CompetingHypothesis(
-                "H-CHURN-EARLY-WARN",
-                "早期减速苗头（证据尚不足）",
-                "reorder_gap_signal",
-                "rep_follow_up_churn",
-                "若旺季间隔拉长可能是客流减弱前兆。",
-                "连续多个周期间隔拉长。",
-                "本次如期复购。",
-                "等跨越周期警戒线再触发回访。",
-                "low",
-            ),
-        )
-        priority_action = PriorityAction(
-            "hold_no_action",
-            "先不处理",
-            "ops",
-            "low",
-            True,
-            "门店未超出自身复购节奏，暂不催单或额外让利，按常规周期监控即可。",
-            "克制打扰正常节奏老客户，把精力留给真正断档的重点门店。",
-        )
-        next_plan = NextVerificationPlan(
-            "常规周期监控，超复购警戒线再自动触发排查。",
-            "ops",
-            "low",
-            (),
-            (
-                FlipCondition(
-                    "距上次下单天数超过中位复购间隔警戒倍数",
-                    "复购断档待分诊",
-                    "自动联动应收、退货与压货核查",
+        if v3_early_drift_pre_overdue:
+            fault_stage = "reorder_gap_signal"
+            judgment = CurrentJudgment(
+                "supported",
+                fault_stage,
+                "属于「早期复购衰减预警」：本地 V3.1 识别到补货频次或近期斜率走弱，建议优先顺访",
+                (
+                    f"{g.store_display_name}距上次下单 {inp.days_since_last_order} 天"
+                    f"（自身中位间隔 {_fmt_dec(inp.median_gap_days)} 天），"
+                    "虽未越硬超期线，但本地 V3.1 多城分位模型识别到早期衰减信号，"
+                    "建议顺访核查排面与主品补货。"
                 ),
-            ),
-        )
+                False,
+            )
+            hypotheses = (
+                CompetingHypothesis(
+                    "H-CHURN-V31-EARLY-DRIFT",
+                    "核心主品断采或竞品分流前兆（早期衰减）",
+                    "reorder_gap_signal",
+                    "rep_follow_up_churn",
+                    "在彻底停购前往往先出现单量走弱或补货间隔拉长。",
+                    "顺访发现部分常购主品缺排面或被竞品试铺挤占。",
+                    "店主确认仅为短期自然季节波动，主品排面完好。",
+                    "业务员顺访对照近期拿货清单排查断采主品缺口。",
+                    "low",
+                    is_primary=True,
+                ),
+                CompetingHypothesis(
+                    "H-CHURN-NORMAL",
+                    "处于正常补货节奏波动内",
+                    "none_detected",
+                    "hold_no_action",
+                    "短期单量回落可能系终端自然波动。",
+                    "下个常规周期内自动恢复正常订单规模。",
+                    "跨越复购警戒线后持续停采。",
+                    "电话或顺路轻回访即可区分，不盲目给特价。",
+                    "low",
+                ),
+            )
+            priority_action = PriorityAction(
+                "rep_follow_up_churn",
+                "安排归属业务员顺访排查主品排面与补货缺口（不盲目让利）",
+                "sales",
+                "low",
+                False,
+                (
+                    f"请归属业务员顺访{g.store_display_name}，核对常购主品是否缺货或被竞品分流，"
+                    "避免等到彻底停采后再被动挽回。"
+                ),
+                "本地 V3.1 提前捕获早期衰减信号，顺访纠偏投入远低于事后流失挽回。",
+            )
+            next_plan = NextVerificationPlan(
+                "业务员顺访核对常购主品在架余量与竞品动态。",
+                "sales",
+                "low",
+                ("核实常购主品排面与店主近期补货计划",),
+                (
+                    FlipCondition(
+                        "门店排面正常且下个常规周期如期补货",
+                        "正常补货节奏波动",
+                        "恢复常规周期监控并转入先不处理",
+                    ),
+                ),
+            )
+        elif v3_post_stocking and not ar_blocked and not return_blocked:
+            fault_stage = "overstock_digest_check"
+            ratio_clause = (
+                f"前次有效单规模为平时中位的 {_fmt_dec(inp.last_order_vs_median_ratio)} 倍，"
+                if inp.last_order_vs_median_ratio is not None
+                else ""
+            )
+            judgment = CurrentJudgment(
+                "hold_no_action",
+                fault_stage,
+                (
+                    "属于「假流失（大单备货消化期）」："
+                    "本地 V3.1 判定仍在消化前期库存，建议「先不处理」"
+                ),
+                (
+                    f"{g.store_display_name}距上次下单 {inp.days_since_last_order} 天，"
+                    f"{ratio_clause}本地 V3.1 判定属于备货后正常库存消化期，暂不催单或降价。"
+                ),
+                False,
+            )
+            hypotheses = (
+                CompetingHypothesis(
+                    "H-CHURN-OVERSTOCK-DIGEST",
+                    "前次备货尚在正常库存消化期",
+                    "overstock_digest_check",
+                    "hold_no_action",
+                    "阶段性大单进货会自然拉长下次补货间隔。",
+                    "消化期末自动恢复补货，且期间无退货投诉。",
+                    "门店出现积压滞销或临期风险。",
+                    "暂不催新单，临近消化期末轻回访核对货架余量。",
+                    "low",
+                    is_primary=True,
+                ),
+                CompetingHypothesis(
+                    "H-CHURN-EARLY-WARN",
+                    "备货后终端动销偏慢",
+                    "reorder_gap_signal",
+                    "rep_follow_up_churn",
+                    "若备货规格终端走货慢，可能拉长消化周期。",
+                    "巡店发现货架余货仍较多。",
+                    "门店库存已平稳消化过半。",
+                    "顺访关注余货效期，帮销而非硬压新单。",
+                    "low",
+                ),
+            )
+            priority_action = PriorityAction(
+                "hold_no_action",
+                "先不处理（暂不催单降价，待备货消化期末复查余货）",
+                "ops",
+                "low",
+                True,
+                (
+                    f"本地 V3.1 判定{g.store_display_name}处于前期备货消化期，"
+                    "先不催单也不给特价；待消化周期尾声再核查余量。"
+                ),
+                "识别备货消化期能避免误判流失与无效让利。",
+            )
+            next_plan = NextVerificationPlan(
+                "延后至预估消化期尾声轻回访门店库存余量。",
+                "sales",
+                "low",
+                ("核实前次备货余量消化进度与效期安全",),
+                (
+                    FlipCondition(
+                        "超过预估消化期仍未复购且库存积压不动",
+                        "压货滞销风险",
+                        "转入帮销或陈列排查，停止继续压单",
+                    ),
+                ),
+            )
+        else:
+            fault_stage = "none_detected"
+            judgment = CurrentJudgment(
+                "hold_no_action",
+                fault_stage,
+                "门店仍在自身正常复购周期内，建议「先不处理」",
+                (
+                    f"{g.store_display_name}距上次下单 {inp.days_since_last_order} 天，"
+                    f"未超出自身中位间隔 {_fmt_dec(inp.median_gap_days)} 天的警戒倍数，无需催单。"
+                ),
+                False,
+            )
+            hypotheses = (
+                CompetingHypothesis(
+                    "H-CHURN-NORMAL",
+                    "处于正常补货间隔内",
+                    "none_detected",
+                    "hold_no_action",
+                    "尚在门店自身采购节奏内，无断单证据。",
+                    "下个常规周期内自动产生新订单。",
+                    "超过自身复购周期警戒线仍未下单。",
+                    "按常规周期静默观察。",
+                    "low",
+                    is_primary=True,
+                ),
+                CompetingHypothesis(
+                    "H-CHURN-EARLY-WARN",
+                    "早期减速苗头（证据尚不足）",
+                    "reorder_gap_signal",
+                    "rep_follow_up_churn",
+                    "若旺季间隔拉长可能是客流减弱前兆。",
+                    "连续多个周期间隔拉长。",
+                    "本次如期复购。",
+                    "等跨越周期警戒线再触发回访。",
+                    "low",
+                ),
+            )
+            priority_action = PriorityAction(
+                "hold_no_action",
+                "先不处理",
+                "ops",
+                "low",
+                True,
+                "门店未超出自身复购节奏，暂不催单或额外让利，按常规周期监控即可。",
+                "克制打扰正常节奏老客户，把精力留给真正断档的重点门店。",
+            )
+            next_plan = NextVerificationPlan(
+                "常规周期监控，超复购警戒线再自动触发排查。",
+                "ops",
+                "low",
+                (),
+                (
+                    FlipCondition(
+                        "距上次下单天数超过中位复购间隔警戒倍数",
+                        "复购断档待分诊",
+                        "自动联动应收、退货与压货核查",
+                    ),
+                ),
+            )
     elif ar_blocked:
         fault_stage = "ar_lock_check"
         judgment = CurrentJudgment(
@@ -1010,15 +1179,28 @@ def diagnose_apparent_churn_hidden_blocker(
                 ),
             ),
         )
-    elif overstock_digest:
+    elif v3_post_stocking or (
+        overstock_digest
+        and not (v3_active and v3 is not None and v3.label == "TRUE_CHURN_HIGH_RISK")
+    ):
         fault_stage = "overstock_digest_check"
+        digest_headline = (
+            "属于「假流失（大单备货消化期）」：本地 V3.1 判定仍在消化前期库存，建议「先不处理」"
+            if v3_post_stocking
+            else "属于「假流失（前期压货消化期）」：上单进货显著放大，建议「先不处理」勿盲目降价"
+        )
+        ratio_txt = (
+            f"但前次有效单规模为平时中位的 {_fmt_dec(inp.last_order_vs_median_ratio)} 倍，"
+            if inp.last_order_vs_median_ratio is not None
+            else "但前期进货批量偏大，"
+        )
         judgment = CurrentJudgment(
             "hold_no_action",
             fault_stage,
-            "属于「假流失（前期压货消化期）」：上单进货显著放大，建议「先不处理」勿盲目降价",
+            digest_headline,
             (
                 f"{g.store_display_name}虽已 {inp.days_since_last_order} 天未下单，"
-                f"但前次有效单规模为平时中位的 {_fmt_dec(inp.last_order_vs_median_ratio)} 倍，"
+                f"{ratio_txt}"
                 "门店大概率仍在消化前次大单库存；暂不催单或降价，改为关注动销消化与临期风险。"
             ),
             False,
@@ -1074,66 +1256,165 @@ def diagnose_apparent_churn_hidden_blocker(
             ),
         )
     else:
-        fault_stage = "reorder_gap_signal"
-        judgment = CurrentJudgment(
-            "supported",
-            fault_stage,
-            "复购已超期，停购原因待核，建议优先回访",
-            (
-                f"{g.store_display_name}距上次下单已 {inp.days_since_last_order} 天"
-                f"（自身中位间隔 {_fmt_dec(inp.median_gap_days)} 天），"
-                "先核对授信、应收和售后记录，再回访确认停购原因。"
-            ),
-            False,
-        )
-        hypotheses = (
-            CompetingHypothesis(
-                "H-CHURN-COMPETITOR-TAKEOVER",
-                "竞品切货或外渠低价分流（真实流失）",
-                "reorder_gap_signal",
-                "rep_follow_up_churn",
-                "复购超期只表明节奏改变，客户是否更换供货商还需现场确认。",
-                "现场回访看到竞品占满原排面，或店主反馈竞品给了搭赠/低价。",
-                "门店因装修歇业、更换采购或季节停业暂未订货。",
-                "归属业务员优先电话或巡店回访并登记停购真实原因。",
-                "low",
-                is_primary=True,
-            ),
-            CompetingHypothesis(
-                "H-CHURN-STORE-PAUSE",
-                "门店装修歇业或更换采购负责人",
-                "none_detected",
+        if (
+            v3_active
+            and v3 is not None
+            and v3.label == "ACTIVE_HEALTHY"
+            and inp.median_gap_days is not None
+            and inp.days_since_last_order is not None
+            and Decimal(inp.days_since_last_order) < (inp.median_gap_days * Decimal("2.0"))
+        ):
+            fault_stage = "none_detected"
+            judgment = CurrentJudgment(
                 "hold_no_action",
-                "外部经营停摆导致自然停购，无需盲目让利。",
-                "核实门店暂停营业或处于交接过渡期。",
-                "门店正常营业且正常从竞品进货。",
-                "电话或路过核实即可低成本区分。",
-                "low",
-            ),
-        )
-        priority_action = PriorityAction(
-            "rep_follow_up_churn",
-            "安排归属业务员尽快回访核实停购真因（不先承诺特价）",
-            "sales",
-            "low",
-            False,
-            f"请归属业务员优先回访{g.store_display_name}，核清是竞品切货、价格不满还是停业装修，"
-            "带回现场证据后再决定是否需要政策支持。",
-            "先排除内部阻断再派人回访，确保业务员跑店精准且不瞎让利。",
-        )
-        next_plan = NextVerificationPlan(
-            "业务员低成本电话或巡店回访并回填停购真实原因。",
-            "sales",
-            "low",
-            ("核实门店是否在营、货架是否被竞品替代",),
-            (
-                FlipCondition(
-                    "门店装修停业或自然淡季闭店",
-                    "非流失自然停购",
-                    "记录状态并转入先不处理",
+                fault_stage,
+                "本地 V3.1 判定门店整体补货基线平稳，建议「先不处理」继续观察",
+                (
+                    f"{g.store_display_name}距上次下单 {inp.days_since_last_order} 天"
+                    f"（自身中位间隔 {_fmt_dec(inp.median_gap_days)} 天），"
+                    "本地 V3.1 多城分位模型评估停采风险低于警戒线，暂不盲目催单。"
                 ),
-            ),
-        )
+                False,
+            )
+            hypotheses = (
+                CompetingHypothesis(
+                    "H-CHURN-V31-HEALTHY",
+                    "补货基线平稳的轻度节拍波动",
+                    "none_detected",
+                    "hold_no_action",
+                    "高频活跃门店偶发轻度间隔波动，无需过度打扰。",
+                    "近期内自然恢复常规下单。",
+                    "静默时长继续越过硬超期警戒线。",
+                    "维持常规拜访节拍观察。",
+                    "low",
+                    is_primary=True,
+                ),
+                CompetingHypothesis(
+                    "H-CHURN-EARLY-WARN",
+                    "潜在竞品试铺分流苗头",
+                    "reorder_gap_signal",
+                    "rep_follow_up_churn",
+                    "若后续继续不补货需排查外部竞品切货。",
+                    "跨越硬超期线后仍未复购。",
+                    "如期恢复常规订单。",
+                    "常规路线顺访观察排面。",
+                    "low",
+                ),
+            )
+            priority_action = PriorityAction(
+                "hold_no_action",
+                "先不处理（维持常规拜访节拍观察）",
+                "ops",
+                "low",
+                True,
+                f"本地 V3.1 评估{g.store_display_name}整体复购基线平稳，暂不额外催单或让利。",
+                "过滤轻度节拍抖动误报，把一线拜访精力集中在高危真流失门店。",
+            )
+            next_plan = NextVerificationPlan(
+                "按常规路线节拍观察，继续超期则自动升级上门排查。",
+                "ops",
+                "low",
+                (),
+                (
+                    FlipCondition(
+                        "静默间隔继续拉长越过硬超期线",
+                        "高危停购待回访",
+                        "安排归属业务员上门核查排面与竞品动态",
+                    ),
+                ),
+            )
+        else:
+            fault_stage = "reorder_gap_signal"
+            if v3_active and v3 is not None and v3.label == "TRUE_CHURN_HIGH_RISK":
+                ov_headline = (
+                    "属于「高危真流失预警」："
+                    "本地 V3.1 判定停采流失概率显著偏高，建议尽快上门核查竞品"
+                )
+                ov_summary = (
+                    f"{g.store_display_name}距上次下单已 {inp.days_since_last_order} 天"
+                    f"（自身中位间隔 {_fmt_dec(inp.median_gap_days)} 天），"
+                    "本地 V3.1 多城分位模型判定停采风险高企，请尽快上门核查排面与竞品切货情况。"
+                )
+            elif v3_active and v3 is not None and v3.label == "EARLY_DRIFT_WARNING":
+                ov_headline = (
+                    "属于「复购超期衰减预警」：本地 V3.1 判定存在断采走弱风险，建议顺访核查品项缺口"
+                )
+                ov_summary = (
+                    f"{g.store_display_name}距上次下单已 {inp.days_since_last_order} 天"
+                    f"（自身中位间隔 {_fmt_dec(inp.median_gap_days)} 天），"
+                    "本地 V3.1 判定处于衰减预警区间，建议优先电话或顺访核查主品断采与在营状态。"
+                )
+            elif v3_active and v3 is not None and v3.label == "ACTIVE_HEALTHY":
+                ov_headline = (
+                    "复购已超期（本地 V3.1 评估历史基线较稳），建议轻回访确认在营与补货计划"
+                )
+                ov_summary = (
+                    f"{g.store_display_name}距上次下单已 {inp.days_since_last_order} 天"
+                    f"（自身中位间隔 {_fmt_dec(inp.median_gap_days)} 天），"
+                    "虽已越过复购警戒线但历史补货基本面较稳，建议电话或顺访确认是否在营与补货安排。"
+                )
+            else:
+                ov_headline = "复购已超期，停购原因待核，建议优先回访"
+                ov_summary = (
+                    f"{g.store_display_name}距上次下单已 {inp.days_since_last_order} 天"
+                    f"（自身中位间隔 {_fmt_dec(inp.median_gap_days)} 天），"
+                    "先核对授信、应收和售后记录，再回访确认停购原因。"
+                )
+            judgment = CurrentJudgment(
+                "supported",
+                fault_stage,
+                ov_headline,
+                ov_summary,
+                False,
+            )
+            hypotheses = (
+                CompetingHypothesis(
+                    "H-CHURN-COMPETITOR-TAKEOVER",
+                    "竞品切货或外渠低价分流（真实流失）",
+                    "reorder_gap_signal",
+                    "rep_follow_up_churn",
+                    "复购超期只表明节奏改变，客户是否更换供货商还需现场确认。",
+                    "现场回访看到竞品占满原排面，或店主反馈竞品给了搭赠/低价。",
+                    "门店因装修歇业、更换采购或季节停业暂未订货。",
+                    "归属业务员优先电话或巡店回访并登记停购真实原因。",
+                    "low",
+                    is_primary=True,
+                ),
+                CompetingHypothesis(
+                    "H-CHURN-STORE-PAUSE",
+                    "门店装修歇业或更换采购负责人",
+                    "none_detected",
+                    "hold_no_action",
+                    "外部经营停摆导致自然停购，无需盲目让利。",
+                    "核实门店暂停营业或处于交接过渡期。",
+                    "门店正常营业且正常从竞品进货。",
+                    "电话或路过核实即可低成本区分。",
+                    "low",
+                ),
+            )
+            priority_action = PriorityAction(
+                "rep_follow_up_churn",
+                "安排归属业务员尽快回访核实停购真因（不先承诺特价）",
+                "sales",
+                "low",
+                False,
+                f"请归属业务员优先回访{g.store_display_name}，核清是竞品切货、价格不满还是停业装修，"
+                "带回现场证据后再决定是否需要政策支持。",
+                "先排除内部阻断再派人回访，确保业务员跑店精准且不瞎让利。",
+            )
+            next_plan = NextVerificationPlan(
+                "业务员低成本电话或巡店回访并回填停购真实原因。",
+                "sales",
+                "low",
+                ("核实门店是否在营、货架是否被竞品替代",),
+                (
+                    FlipCondition(
+                        "门店装修停业或自然淡季闭店",
+                        "非流失自然停购",
+                        "记录状态并转入先不处理",
+                    ),
+                ),
+            )
 
     extra_facts: dict[str, Any] = {
         "historical_purchase_count": inp.historical_order_count,
@@ -1177,6 +1458,27 @@ def diagnose_apparent_churn_hidden_blocker(
     if inp.ar_balance_cents is None:
         churn_blindspots.append("缺最新应收快照，未能核实是否存在超授信锁单")
 
+    local_model_payload: dict[str, Any] | None = None
+    eff_model_binding = "none_deterministic_default"
+    if (v3_active or v3_shadow) and v3 is not None:
+        ver_str = v3.model_version or "v3.1.0"
+        eff_model_binding = (
+            f"local_diag_v3_1:{ver_str}" if v3_active else f"local_diag_v3_1_shadow:{ver_str}"
+        )
+        local_model_payload = {
+            "engine": "zhuoke-diag-v3.1-hybrid",
+            "mode": "in_process_pure_local_zero_cloud",
+            "source": v3.source,
+            "model_version": ver_str,
+            "label": v3.label,
+            "verdict_label_zh": verdict_label_zh_for_role(v3.label, viewer_role=role),
+            "recommended_action": v3.recommended_action,
+            "reason_codes": list(v3.reason_codes),
+            "diagnosis_reason": v3.diagnosis_reason,
+            "lowest_cost_check": v3.lowest_cost_check,
+            "latency_ms": round(float(v3.latency_ms), 3),
+        }
+
     rep = DiagnosisReport(
         skill_id=spec.skill_id,
         skill_version=skill_version_override or spec.version,
@@ -1187,7 +1489,7 @@ def diagnose_apparent_churn_hidden_blocker(
         mechanism_signature=sig,
         data_authenticity=inp.data_authenticity,
         is_business_acceptance=False,
-        model_binding="none_deterministic_default",
+        model_binding=eff_model_binding,
         current_judgment=judgment,
         case_evidence=inp.evidence_items,
         unmapped_records=(),
@@ -1199,12 +1501,18 @@ def diagnose_apparent_churn_hidden_blocker(
         aligned_metrics=AlignedMetrics(),
         disclosures=(
             "本技能跨表联动订单、应收、退货与历史单量，严格只读且不自动锁单、调价或联系客户。",
+            *(
+                ("已启用本机进程内 V3.1 三层轻量诊断引擎（零云端外传，纯本地推理）。",)
+                if v3_active
+                else ()
+            ),
             *inp.extra_disclosures,
         ),
         extra_verifier_facts=extra_facts,
         risk_growth_dual_path=churn_dual,
         six_dimensions_covered=("客", "人", "财"),
         missing_data_blindspots=tuple(churn_blindspots),
+        local_model_diagnosis=local_model_payload,
     )
     return rep
 
@@ -1279,9 +1587,7 @@ def diagnose_credit_fueled_growth_or_stuffing(
         "unknown_pending" if growth_ratio is None else ("pass" if is_surge else "weak")
     )
     cash_state: ChainStageState = (
-        "unknown_pending"
-        if collection_ratio is None
-        else ("fail" if low_collection else "pass")
+        "unknown_pending" if collection_ratio is None else ("fail" if low_collection else "pass")
     )
     ret_state: ChainStageState = (
         "unknown_pending" if return_ratio is None else ("fail" if high_return else "pass")
@@ -1505,8 +1811,11 @@ def diagnose_credit_fueled_growth_or_stuffing(
         judgment = CurrentJudgment(
             "supported",
             fault_stage,
-            ("放量伴随退货或组合异常，先查终端消化" if is_surge
-             else "未触发放量条件，仍需核对退货或商品集中度"),
+            (
+                "放量伴随退货或组合异常，先查终端消化"
+                if is_surge
+                else "未触发放量条件，仍需核对退货或商品集中度"
+            ),
             (
                 (
                     f"{g.store_display_name}本期销售伴随退货或组合异常，相关金额按岗位隐藏；"
@@ -1766,7 +2075,7 @@ def _resolve_visible_store_db(
 
 
 def _resolve_billing_scope_ids_db(
-    session: Session, tenant_id: str, cids: list[int]
+    session: Session, tenant_id: str, cids: list[int], as_of: date
 ) -> tuple[list[int], list[int], bool]:
     """解析门店所属结算总部与同组门店口径，确保收款/应收与销售/退货在同一主体粒度对比。"""
     if not cids:
@@ -1796,12 +2105,11 @@ def _resolve_billing_scope_ids_db(
         session.execute(
             text(
                 "SELECT EXISTS(SELECT 1 FROM std_payments"
-                " WHERE tenant_id = :t AND customer_id = ANY(:hqs))"
-                " OR EXISTS(SELECT 1 FROM std_ar_snapshots"
-                " WHERE tenant_id = :t AND customer_id = ANY(:hqs))"
+                " WHERE tenant_id = :t AND customer_id = ANY(:hqs) AND business_date<=:as_of)"
             ),
-            {"t": tenant_id, "hqs": hq_ids},
+            {"t": tenant_id, "hqs": hq_ids, "as_of": as_of},
         ).scalar()
+        or customer_ar(session, tenant_id, hq_ids, as_of) is not None
     )
     if not hq_has_settlement:
         return list(cids), list(cids), False
@@ -1867,10 +2175,12 @@ def diagnose_whitespace_from_db(
     ev_list: list[EvidenceItem] = []
 
     # 1) 最新可售仓库存（必须在内层过滤 is_sellable=TRUE 后再按仓库取最新快照，防残次仓遮蔽主仓）
+    stock_day = window_end - timedelta(days=1)
+    stock_visible = snapshot_filter(session, "inventory", "s", stock_day)
     inv_row = (
         session.execute(
             text(
-                """
+                f"""
                 WITH latest_sellable AS (
                     SELECT DISTINCT ON (s.warehouse_id)
                            s.snapshot_date,
@@ -1882,6 +2192,7 @@ def diagnose_whitespace_from_db(
                       AND s.product_id = :pid
                       AND w.is_sellable = TRUE
                       AND s.snapshot_date < :d_end
+                      AND {stock_visible}
                     ORDER BY s.warehouse_id, s.snapshot_date DESC, s.snapshot_id DESC
                 )
                 SELECT MAX(snapshot_date) AS snap_date,
@@ -1891,7 +2202,7 @@ def diagnose_whitespace_from_db(
                 FROM latest_sellable
                 """
             ),
-            {"t": tenant_id, "pid": pid, "d_end": window_end},
+            {"t": tenant_id, "pid": pid, "d_end": window_end, "as_of": stock_day},
         )
         .mappings()
         .first()
@@ -2103,23 +2414,7 @@ def diagnose_whitespace_from_db(
     )
 
     # 4) 最新应收快照
-    ar_row = (
-        session.execute(
-            text(
-                """
-                SELECT snapshot_date, SUM(balance_cents) AS bal
-                FROM std_ar_snapshots
-                WHERE tenant_id = :t AND customer_id = ANY(:cids)
-                  AND snapshot_date < :d_end
-                GROUP BY snapshot_date
-                ORDER BY snapshot_date DESC LIMIT 1
-                """
-            ),
-            {"t": tenant_id, "cids": cids, "d_end": window_end},
-        )
-        .mappings()
-        .first()
-    )
+    ar_row = customer_ar(session, tenant_id, cids, window_end - timedelta(days=1))
     ar_bal: int | None = int(ar_row["bal"]) if ar_row is not None else None
     if ar_row is not None:
         ev_list.append(
@@ -2200,6 +2495,7 @@ def diagnose_hidden_churn_from_db(
     lookback_days: int = 180,
     credit_limit_cents: int | None = None,
     business_posture: BusinessPosture = "unspecified",
+    config_dir: Path | None = None,
 ) -> DiagnosisReport:
     """复用现有 PostgreSQL 表执行「门店假流失隐性阻断」只读诊断。"""
     _assert_pg_readonly_transaction(session)
@@ -2276,6 +2572,7 @@ def diagnose_hidden_churn_from_db(
         )
     order_count = len(ord_rows)
     med_gap: Decimal | None = None
+    avg_gap_float: float | None = None
     days_since: int | None = None
     last_ratio: Decimal | None = None
     if ord_rows:
@@ -2288,6 +2585,7 @@ def diagnose_hidden_churn_from_db(
             ]
             if gaps:
                 med_gap = Decimal(str(median(gaps))).quantize(Decimal("0.1"))
+                avg_gap_float = float(sum(gaps)) / float(len(gaps))
         last_row = ord_rows[-1]
         days_since = (as_of_date - last_row["business_date"]).days
         ev_list.append(
@@ -2309,23 +2607,7 @@ def diagnose_hidden_churn_from_db(
                     Decimal("0.01")
                 )
 
-    ar_row = (
-        session.execute(
-            text(
-                """
-                SELECT snapshot_date, SUM(balance_cents) AS bal
-                FROM std_ar_snapshots
-                WHERE tenant_id = :t AND customer_id = ANY(:cids)
-                  AND snapshot_date <= :aod
-                GROUP BY snapshot_date
-                ORDER BY snapshot_date DESC LIMIT 1
-                """
-            ),
-            {"t": tenant_id, "cids": cids, "aod": as_of_date},
-        )
-        .mappings()
-        .first()
-    )
+    ar_row = customer_ar(session, tenant_id, cids, as_of_date)
     ar_bal = int(ar_row["bal"]) if ar_row is not None else None
     if ar_row is not None:
         ev_list.append(
@@ -2429,9 +2711,10 @@ def diagnose_hidden_churn_from_db(
             "已按 0 下限截断并单列待核，请财务核对退货红冲价差。"
         )
     ret_cnt = (
-        len(ret_rows) if ret_rows or _returns_covered(
-            session, tenant_id, ret_start, as_of_date + timedelta(days=1)
-        ) else None
+        len(ret_rows)
+        if ret_rows
+        or _returns_covered(session, tenant_id, ret_start, as_of_date + timedelta(days=1))
+        else None
     )
     ret_cents = (
         sum(round_cents_decimal(Decimal(str(r["ret_cents"]))) for r in ret_rows)
@@ -2465,15 +2748,72 @@ def diagnose_hidden_churn_from_db(
     )
     from shangmao.diagnosis.flywheel_store import _clamp_decimal, load_active_skill_policy_db
 
-    active_pol = load_active_skill_policy_db(
-        session, tenant_id, "apparent_churn_hidden_blocker"
-    )
+    active_pol = load_active_skill_policy_db(session, tenant_id, "apparent_churn_hidden_blocker")
     eff_mult = _clamp_decimal(
         active_pol.params.get("overdue_gap_multiplier"),
         default=Decimal("1.5"),
         lo=Decimal("1.2"),
         hi=Decimal("2.5"),
     )
+
+    v3_result: LocalDiagLabelResult | None = None
+    if (
+        order_count >= 3
+        and med_gap is not None
+        and med_gap > Decimal("0")
+        and days_since is not None
+    ):
+        diag_cli, diag_bundle, _ = load_local_diag_client(config_dir)
+        if diag_bundle is not None:
+            t0_start = as_of_date - timedelta(days=60)
+            t0_mid = as_of_date - timedelta(days=30)
+            t0_rows = [r for r in ord_rows if r["business_date"] >= t0_start]
+            span_days = max(60, (as_of_date - hist_start).days)
+            t0_freq = (
+                len(t0_rows)
+                if len(t0_rows) >= 2
+                else max(2, round(float(order_count) * 60.0 / float(span_days)))
+            )
+            eff_avg_gap = avg_gap_float if avg_gap_float and avg_gap_float > 0 else float(med_gap)
+            silence_ratio = float(days_since) / max(1.0, eff_avg_gap)
+            if len(t0_rows) >= 2:
+                h1_c = sum(int(r["order_cents"]) for r in t0_rows if r["business_date"] < t0_mid)
+                h2_c = sum(int(r["order_cents"]) for r in t0_rows if r["business_date"] >= t0_mid)
+            else:
+                first_d = ord_rows[0]["business_date"]
+                mid_d = first_d + timedelta(days=max(1, (as_of_date - first_d).days // 2))
+                h1_c = sum(int(r["order_cents"]) for r in ord_rows if r["business_date"] < mid_d)
+                h2_c = sum(int(r["order_cents"]) for r in ord_rows if r["business_date"] >= mid_d)
+            h2_vs_h1 = min(5.0, float(h2_c) / float(h1_c)) if h1_c > 0 else None
+            sales_45d = sum(
+                int(r["order_cents"]) for r in ord_rows if r["business_date"] >= ret_start
+            )
+            sales_win = sales_45d if sales_45d > 0 else sum(int(r["order_cents"]) for r in ord_rows)
+            ret_ratio: float | None = None
+            if ret_cnt is not None:
+                if ret_cnt == 0:
+                    ret_ratio = 0.0
+                elif ret_cents is not None and sales_win > 0:
+                    ret_ratio = min(5.0, float(ret_cents) / float(sales_win))
+            v3_features: dict[str, Any] = {
+                "t0_order_freq": t0_freq,
+                "avg_reorder_interval_days": round(eff_avg_gap, 4),
+                "days_since_last_order": days_since,
+                "silence_to_interval_ratio": round(silence_ratio, 4),
+                "last_order_to_median_ratio": (
+                    float(last_ratio) if last_ratio is not None else None
+                ),
+                "return_to_sales_ratio": (round(ret_ratio, 4) if ret_ratio is not None else None),
+                "t0_second_half_vs_first_half_trend": (
+                    round(h2_vs_h1, 4) if h2_vs_h1 is not None else None
+                ),
+            }
+            v3_result = diag_cli.diagnose_one(
+                "store_churn_diag",
+                v3_features,
+                viewer_role=role,
+            )
+
     return diagnose_apparent_churn_hidden_blocker(
         HiddenChurnCaseInput(
             case_id=case_id,
@@ -2489,6 +2829,7 @@ def diagnose_hidden_churn_from_db(
             evidence_items=tuple(ev_list),
             data_authenticity="erp_plus_terminal_live",
             extra_disclosures=tuple(churn_extra_discs),
+            local_model_result=v3_result,
         ),
         role=role,
         business_posture=business_posture,
@@ -2521,7 +2862,7 @@ def diagnose_credit_stuffing_from_db(
     )
     ev_list: list[EvidenceItem] = []
     sales_scope_ids, pay_scope_ids, uses_hq_settlement = _resolve_billing_scope_ids_db(
-        session, tenant_id, cids
+        session, tenant_id, cids, current_end - timedelta(days=1)
     )
     hq_hint = "（按结算总部及关联门店合并口径）" if uses_hq_settlement else ""
 
@@ -2708,23 +3049,7 @@ def diagnose_credit_stuffing_from_db(
             )
         )
 
-    ar_row = (
-        session.execute(
-            text(
-                """
-                SELECT snapshot_date, SUM(balance_cents) AS bal
-                FROM std_ar_snapshots
-                WHERE tenant_id = :t AND customer_id = ANY(:pcids)
-                  AND snapshot_date < :d1
-                GROUP BY snapshot_date
-                ORDER BY snapshot_date DESC LIMIT 1
-                """
-            ),
-            {"t": tenant_id, "pcids": pay_scope_ids, "d1": current_end},
-        )
-        .mappings()
-        .first()
-    )
+    ar_row = customer_ar(session, tenant_id, pay_scope_ids, current_end - timedelta(days=1))
     ar_bal: int | None = int(ar_row["bal"]) if ar_row is not None else None
     if ar_row is not None:
         ev_list.append(
@@ -2775,9 +3100,9 @@ def diagnose_credit_stuffing_from_db(
     )
     ret_cents = (
         round_cents_decimal(Decimal(str(ret_row["ret_amt"])))
-        if not ret_row["missing_amount"] and (
-            ret_row["doc_no"] or _returns_covered(session, tenant_id, current_start, current_end)
-        ) else None
+        if not ret_row["missing_amount"]
+        and (ret_row["doc_no"] or _returns_covered(session, tenant_id, current_start, current_end))
+        else None
     )
     if ret_row["doc_no"] and ret_row["bdate"]:
         ev_list.append(
@@ -2799,7 +3124,8 @@ def diagnose_credit_stuffing_from_db(
 
     top_share = (
         (Decimal(top_cents) / Decimal(cur_cents)).quantize(Decimal("0.0001"))
-        if cur_cents > 0 else None
+        if cur_cents > 0
+        else None
     )
 
     grain = CaseGrain(

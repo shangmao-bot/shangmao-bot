@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from shangmao.api import advisor_harness as H
 from shangmao.api import advisor_request_context as R
+from shangmao.api import cloud_advisor as CA
 from shangmao.api import expert_membership_mcp as M
 from shangmao.api.cloud_advisor import CloudAdvisorError
 from shangmao.api.cockpit_schemas import AdvisorChatResponse, AdvisorClaim
@@ -742,12 +743,20 @@ def test_final_08_remote_stream_stops_at_64kib_without_registering_content(
         lambda *_args, **_kwargs: pytest.fail("超限内容不得进入专家结果校验或注册"),
     )
     membership = replace(_membership(), mcp_base_url="https://expert.invalid")
+    CA.ensure_local_ed25519_keypair(CA._ed25519_key_path(EXPERT_TID, tmp_path))
+    cloud_cfg = CA.CloudAdvisorConfigRow(
+        tenant_id=EXPERT_TID,
+        cloud_enabled=True,
+        cloud_base_url="https://expert.invalid",
+        instance_id="inst_final08",
+    )
     result, reason = M._try_call_remote_expert_mcp(
         membership=membership,
         tenant_id=EXPERT_TID,
         role="boss",
         tool_name="expert_mcp_fmcg_benchmark",
         sanitized_args={},
+        cloud_cfg=cloud_cfg,
         config_dir=tmp_path,
         http_client=client,
     )

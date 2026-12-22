@@ -35,6 +35,7 @@ from shangmao.reconcile.cost_evidence import (
     over_returned_source_lines_sql,
 )
 from shangmao.reconcile.metrics import net_sales_cents, return_coverage_for_period
+from shangmao.reconcile.return_headers import unallocated_header_returns
 from shangmao.security.signed_link import sign_detail_link
 
 # smb_sales 允许 SELECT 的表集合；其余表在 sales 路径直接视为不可见，严禁触碰
@@ -1019,44 +1020,13 @@ def _unallocated_header_return_scope(
     dim_join_r, dim_where_r = _dim_filter_join_and_where(
         filters, "r.customer_id", "r.business_date"
     )
-    rows = (
-        session.execute(
-            text(
-                f"""
-            SELECT DISTINCT
-                   r.business_date::text AS bdate,
-                   to_char(date_trunc('week', r.business_date)::date, 'IYYY-"W"IW') AS wlabel
-            FROM std_returns r
-            {dim_join_r}
-            WHERE r.tenant_id = :t
-              AND r.business_date >= CAST(:ps AS date)
-              AND r.business_date < CAST(:pe AS date)
-              AND r.return_status = 'confirmed'
-              AND r.header_return_amount_cents IS NOT NULL
-              AND r.header_return_amount_cents <> 0
-              AND NOT EXISTS (
-                  SELECT 1 FROM std_return_lines rl WHERE rl.return_id = r.return_id
-              )
-              {dim_where_r}
-              {_sales_cust_scope_sql(viewer, "r.customer_id")}
-            """
-            ),
-            {
-                "t": viewer.tenant_id,
-                "ps": filters.period_start,
-                "pe": filters.period_end,
-                "as_of": filters.as_of_date,
-                "dk": filters.dim_key,
-                "dnode": filters.dim_node,
-                "skey": filters.store_key,
-            },
-        )
-        .mappings()
-        .all()
+    rows = unallocated_header_returns(
+        session, viewer.tenant_id, filters.period_start, filters.period_end, filters.as_of_date,
+        join_sql=dim_join_r,
+        filter_sql=dim_where_r + _sales_cust_scope_sql(viewer, "r.customer_id"),
+        filters={"dk": filters.dim_key, "dnode": filters.dim_node, "skey": filters.store_key},
     )
-    dates_s = {str(r["bdate"]) for r in rows}
-    weeks_s = {str(r["wlabel"]) for r in rows}
-    return bool(rows), dates_s, weeks_s
+    return bool(rows), {r.day for r in rows}, {r.week for r in rows}
 
 
 def _pending_order_totals(

@@ -23,6 +23,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 from typing import Any, Literal
 
 from sqlalchemy import Engine, text
@@ -118,15 +119,11 @@ def _readonly_diag_session(
         yield ro_sess
 
 
-def _load_radar_drop_policy(
-    session: Session, tenant_id: str
-) -> tuple[float, str, bool]:
+def _load_radar_drop_policy(session: Session, tenant_id: str) -> tuple[float, str, bool]:
     """读取老板在自学习进化卡签认生效的假流失超期倍数（未校准过时维持原 2.0× 基线）。"""
     try:
         with session.begin_nested():
-            pol = load_active_skill_policy_db(
-                session, tenant_id, "apparent_churn_hidden_blocker"
-            )
+            pol = load_active_skill_policy_db(session, tenant_id, "apparent_churn_hidden_blocker")
     except (SQLAlchemyError, ValueError, PermissionError):
         return float(_RADAR_DEFAULT_DROP_MULTIPLIER), "1.0.0", False
 
@@ -167,6 +164,7 @@ def _enrich_drop_alerts_with_growth_diagnosis(
     *,
     can_cost: bool,
     max_stores: int = _RADAR_MAX_ENRICH_STORES,
+    config_dir: Path | None = None,
 ) -> None:
     """为排名前 N 的核心大户掉单预警附加四层增长思考初判（严守只读事务与岗位隔离）。"""
     targets = [
@@ -179,9 +177,7 @@ def _enrich_drop_alerts_with_growth_diagnosis(
 
     diag_role = viewer.role if can_cost else "sales"
     try:
-        with _readonly_diag_session(
-            session, viewer.tenant_id, viewer.user_id, viewer.role
-        ) as ro_s:
+        with _readonly_diag_session(session, viewer.tenant_id, viewer.user_id, viewer.role) as ro_s:
             for item in targets:
                 store_ck = str(item["entity_key"])
                 try:
@@ -198,6 +194,7 @@ def _enrich_drop_alerts_with_growth_diagnosis(
                         store_canonical_key=store_ck,
                         as_of_date=as_of,
                         role=diag_role,
+                        config_dir=config_dir,
                     )
                     churn_view = render_report_for_role(churn_rep, diag_role)
 
@@ -262,15 +259,29 @@ def _enrich_drop_alerts_with_growth_diagnosis(
                                 break
                         dual_summary = None
 
+                    local_v31_raw = churn_view.get("local_model_diagnosis")
+                    local_v31 = dict(local_v31_raw) if isinstance(local_v31_raw, dict) else None
+                    if not can_cost and local_v31 is not None:
+                        for lv in (
+                            str(local_v31.get("verdict_label_zh") or ""),
+                            str(local_v31.get("diagnosis_reason") or ""),
+                            str(local_v31.get("lowest_cost_check") or ""),
+                        ):
+                            if _NON_FINANCE_DIAG_LEAK_RE.search(lv):
+                                local_v31 = None
+                                break
+
                     item["growth_diagnosis"] = {
-                        "problem_label": (
-                            "AI 深度交叉排查" if can_cost else "老店停购原因初判"
-                        ),
+                        "problem_label": ("AI 深度交叉排查" if can_cost else "老店停购原因初判"),
                         "noise_detected": bool(noise.noise_detected),
                         "noise_note": noise_note,
                         "peer_trend_summary": peer_note or None,
                         "primary_skill": str(primary_view["skill_id"]),
                         "policy_version": str(primary_view["skill_version"]),
+                        "model_binding": str(
+                            churn_view.get("model_binding") or "none_deterministic_default"
+                        ),
+                        "local_model_v3_1": local_v31,
                         "judgment_status": str(primary_view["current_judgment"]["status"]),
                         "primary_conclusion": headline,
                         "strongest_alternative": alt_lbl,
@@ -393,9 +404,10 @@ def _detect_core_customer_drops(
         if can_cost
         else ""
     )
-    rows = session.execute(
-        text(
-            f"""
+    rows = (
+        session.execute(
+            text(
+                f"""
             WITH header_rev_ids AS MATERIALIZED (
                 SELECT DISTINCT rev0.original_doc_id
                 FROM std_sales_orders rev0
@@ -520,9 +532,12 @@ def _detect_core_customer_drops(
             LEFT JOIN gap_stats gs ON gs.canonical_key = cs.canonical_key
             WHERE cs.total_sales_dec > 0
             """
-        ),
-        {"t": viewer.tenant_id, "hs": hist_start, "as_of": as_of},
-    ).mappings().all()
+            ),
+            {"t": viewer.tenant_id, "hs": hist_start, "as_of": as_of},
+        )
+        .mappings()
+        .all()
+    )
 
     if not rows:
         return [], {
@@ -732,9 +747,10 @@ def _detect_near_expiry_unsellable(
     win_start = as_of - timedelta(days=29)
     snap_cost_expr = snapshot_effective_unit_cost_sql("ls", "p", "lot")
     cost_col = f", {snap_cost_expr} AS unit_cost_cents" if can_scm_cost else ""
-    rows = session.execute(
-        text(
-            f"""
+    rows = (
+        session.execute(
+            text(
+                f"""
             WITH latest_snap AS (
                 SELECT DISTINCT ON (s.warehouse_id, s.product_id)
                        s.warehouse_id, s.product_id, s.snapshot_date,
@@ -743,6 +759,7 @@ def _detect_near_expiry_unsellable(
                 FROM std_inventory_snapshots s
                 WHERE s.tenant_id = :t
                   AND s.snapshot_date <= :as_of
+                  AND (s.retired_on IS NULL OR s.retired_on > :as_of)
                 ORDER BY s.warehouse_id, s.product_id, s.snapshot_date DESC
             ),
             lots AS (
@@ -785,9 +802,12 @@ def _detect_near_expiry_unsellable(
             FROM cand c
             LEFT JOIN vel v ON v.product_id = c.product_id
             """
-        ),
-        {"t": viewer.tenant_id, "as_of": as_of, "horizon": horizon_date, "ws": win_start},
-    ).mappings().all()
+            ),
+            {"t": viewer.tenant_id, "as_of": as_of, "horizon": horizon_date, "ws": win_start},
+        )
+        .mappings()
+        .all()
+    )
 
     alerts: list[dict[str, Any]] = []
     skipped_fast_movers = 0
@@ -835,9 +855,7 @@ def _detect_near_expiry_unsellable(
             if daily_vel > 0
             else "近 30 天动销为 0（滞销状态）"
         )
-        loss_tail = (
-            f"，潜在报损货值约 {_fmt_yuan_zh(impact_c)}" if impact_c is not None else ""
-        )
+        loss_tail = f"，潜在报损货值约 {_fmt_yuan_zh(impact_c)}" if impact_c is not None else ""
         alerts.append(
             {
                 "alert_key": f"near_expiry:{wh}:{sku}",
@@ -864,8 +882,7 @@ def _detect_near_expiry_unsellable(
                     f"（占库存 {unsellable_ratio * 100:.0f}%{loss_tail}）。"
                 ),
                 "suggested_action": (
-                    "建议立即启动特价搭赠、捆绑清货或优先调拨给高频大店消化，"
-                    "避免过期后全额报损。"
+                    "建议立即启动特价搭赠、捆绑清货或优先调拨给高频大店消化，避免过期后全额报损。"
                 ),
                 "doc_no": None,
                 "detail_url": None,
@@ -904,9 +921,10 @@ def _detect_price_inversion_and_margin_bleed(
     prior_start = ps - timedelta(days=period_days)
 
     # 3A: 真实价格倒挂（成交额 < 进价成本额；期间内已确认红冲按行负向冲抵）
-    inv_rows = session.execute(
-        text(
-            f"""
+    inv_rows = (
+        session.execute(
+            text(
+                f"""
             WITH per_order AS (
                 SELECT p.sku, p.name AS product_name, p.base_category,
                        CASE WHEN o.is_reversal THEN o.original_doc_id ELSE o.order_id END AS oid,
@@ -952,9 +970,12 @@ def _detect_price_inversion_and_margin_bleed(
             ORDER BY loss_dec DESC
             LIMIT 25
             """
-        ),
-        {"t": viewer.tenant_id, "ps": ps, "pe": pe},
-    ).mappings().all()
+            ),
+            {"t": viewer.tenant_id, "ps": ps, "pe": pe},
+        )
+        .mappings()
+        .all()
+    )
 
     alerts: list[dict[str, Any]] = []
     seen_skus: set[str] = set()
@@ -1013,9 +1034,10 @@ def _detect_price_inversion_and_margin_bleed(
         )
 
     # 3B: 核心品毛利率环比骤降（单次扫描条件聚合，避免冷库未 ANALYZE 时双 CTE 重复扫表超时）
-    drop_rows = session.execute(
-        text(
-            f"""
+    drop_rows = (
+        session.execute(
+            text(
+                f"""
             SELECT p.sku,
                    p.name AS product_name,
                    p.base_category,
@@ -1054,9 +1076,12 @@ def _detect_price_inversion_and_margin_bleed(
                        * l.trade_qty * l.trade_unit_price_cents)
                        FILTER (WHERE o.business_date < :ps), 0) >= 100000
             """
-        ),
-        {"t": viewer.tenant_id, "ps": ps, "pe": pe, "prior_s": prior_start},
-    ).mappings().all()
+            ),
+            {"t": viewer.tenant_id, "ps": ps, "pe": pe, "prior_s": prior_start},
+        )
+        .mappings()
+        .all()
+    )
 
     margin_drop_cnt = 0
     for r in drop_rows:
@@ -1160,9 +1185,7 @@ def _detect_expired_dead_stock(
     by_wh: dict[str, dict[str, Any]] = {}
     lakala_wh_skus: set[tuple[str, str]] = set()
     for pl, cutoff_d in rows:
-        if not dead_lot_applies_as_of(
-            pl, cutoff_d, as_of_str, has_snap_as_of=has_snap_as_of
-        ):
+        if not dead_lot_applies_as_of(pl, cutoff_d, as_of_str, has_snap_as_of=has_snap_as_of):
             continue
         wh = str(pl.get("warehouse_name") or "默认仓")
         sku_str = str(pl.get("sku") or "")
@@ -1194,9 +1217,7 @@ def _detect_expired_dead_stock(
     # 补充标准库存快照的已过期批次（按 (仓, SKU) 细粒度去重，避免同仓新过期 SKU 漏报）
     if as_of is not None:
         snap_cost_expr = snapshot_effective_unit_cost_sql("l", "p", "lot")
-        cost_col = (
-            snap_cost_expr if can_scm_cost else "CAST(NULL AS BIGINT)"
-        )
+        cost_col = snap_cost_expr if can_scm_cost else "CAST(NULL AS BIGINT)"
         std_expired = session.execute(
             text(
                 f"""
@@ -1208,6 +1229,7 @@ def _detect_expired_dead_stock(
                     FROM std_inventory_snapshots s
                     WHERE s.tenant_id = :t
                       AND s.snapshot_date <= CAST(:as_of AS date)
+                      AND (s.retired_on IS NULL OR s.retired_on > CAST(:as_of AS date))
                     ORDER BY s.warehouse_id, s.product_id,
                              s.snapshot_date DESC, s.snapshot_id DESC
                 )
@@ -1324,9 +1346,10 @@ def _detect_rep_anomalies(
     period_days = max(1, (pe - ps).days)
     prior_start = ps - timedelta(days=period_days)
 
-    store_rows = session.execute(
-        text(
-            """
+    store_rows = (
+        session.execute(
+            text(
+                """
             WITH active_assign AS MATERIALIZED (
                 SELECT DISTINCT a.rep_user_id, a.customer_id
                 FROM std_assignments a
@@ -1440,15 +1463,18 @@ def _detect_rep_anomalies(
             LEFT JOIN cur_store cs ON cs.store_id = aa.customer_id
             WHERE COALESCE(ps.net_sales, 0) <> 0 OR COALESCE(cs.net_sales, 0) <> 0
             """
-        ),
-        {
-            "t": viewer.tenant_id,
-            "ps": ps,
-            "pe": pe,
-            "prior_s": prior_start,
-            "as_of": as_of_d,
-        },
-    ).mappings().all()
+            ),
+            {
+                "t": viewer.tenant_id,
+                "ps": ps,
+                "pe": pe,
+                "prior_s": prior_start,
+                "as_of": as_of_d,
+            },
+        )
+        .mappings()
+        .all()
+    )
 
     if not store_rows:
         return [], {"team_median_sales_cents": None}
@@ -1559,9 +1585,7 @@ def _detect_rep_anomalies(
     return top_alerts, {
         "team_median_sales_cents": team_med,
         "deduped_sales_drop_cents": deduped_drop_c,
-        "rep_store_map": {
-            rep_id: set(rep_acc[rep_id]["store_ids"]) for rep_id in top_reps
-        },
+        "rep_store_map": {rep_id: set(rep_acc[rep_id]["store_ids"]) for rep_id in top_reps},
         "store_prev_map": store_prev_map,
         "store_cur_map": store_cur_map,
     }
@@ -1587,13 +1611,12 @@ def _impact_basis_of(alert: dict[str, Any]) -> str:
     return _IMPACT_BASIS_BY_CATEGORY.get(cat, cat)
 
 
-def _has_sales_sync_coverage(
-    session: Session, tenant_id: str, filters: CockpitFilters
-) -> bool:
+def _has_sales_sync_coverage(session: Session, tenant_id: str, filters: CockpitFilters) -> bool:
     """有逐日同步记录时须整期完整，缺日不能推断零销量。旧接入无覆盖记录时才以本期确认订单兜底。"""
-    return bool(session.scalar(
-        text(
-            """
+    return bool(
+        session.scalar(
+            text(
+                """
             WITH coverage AS (
                 SELECT DISTINCT ON (business_date) business_date, status
                 FROM sync_batch_coverage
@@ -1608,9 +1631,10 @@ def _has_sales_sync_coverage(
                 AND business_date >= :ps AND business_date < :pe
             ) END FROM coverage
             """
-        ),
-        {"t": tenant_id, "ps": filters.period_start, "pe": filters.period_end},
-    ))
+            ),
+            {"t": tenant_id, "ps": filters.period_start, "pe": filters.period_end},
+        )
+    )
 
 
 def query_alert_radar(
@@ -1619,6 +1643,7 @@ def query_alert_radar(
     filters: CockpitFilters,
     *,
     categories: frozenset[str] | None = None,
+    config_dir: Path | None = None,
 ) -> dict[str, Any]:
     """计算全量或按类目裁剪的数据自适应经营预警雷达（自动合入处置状态与特例白名单）。"""
     as_of = date.fromisoformat(filters.as_of_date)
@@ -1751,7 +1776,7 @@ def query_alert_radar(
 
     # 阶段 4C：对高危核心大户掉单预警自动叠加四层排噪 + 假流失/主动控供初判（严守只读与岗位隔离）
     _enrich_drop_alerts_with_growth_diagnosis(
-        session, viewer, as_of, active_alerts, can_cost=can_cost
+        session, viewer, as_of, active_alerts, can_cost=can_cost, config_dir=config_dir
     )
 
     rep_store_map_meta = rep_meta.pop("rep_store_map", None)
@@ -1775,9 +1800,7 @@ def query_alert_radar(
                     0,
                     round_cents_decimal(
                         sum((store_prev_meta.get(s, Decimal(0)) for s in union_stores), Decimal(0))
-                        - sum(
-                            (store_cur_meta.get(s, Decimal(0)) for s in union_stores), Decimal(0)
-                        )
+                        - sum((store_cur_meta.get(s, Decimal(0)) for s in union_stores), Decimal(0))
                     ),
                 )
         return sum(int(a["impact_cents"] or 0) for a in rep_items)
@@ -1801,7 +1824,8 @@ def query_alert_radar(
             "impact_cents": (
                 cat_impact
                 if len({_impact_basis_of(a) for a in cat_items if a["impact_cents"] is not None})
-                == 1 else None
+                == 1
+                else None
             ),
         }
 
@@ -1912,7 +1936,8 @@ def query_alert_radar(
     if expiry_participated:
         method_parts.append(
             "临期按批次到期日与近 30 天日均流速测算滞留量"
-            if sales_sync_covered else "本期销售覆盖不足，暂停估算临期滞留量"
+            if sales_sync_covered
+            else "本期销售覆盖不足，暂停估算临期滞留量"
         )
     if can_cost and _want("price_inversion_margin_bleed"):
         method_parts.append("倒挂按本期已核成本和对应红冲计算，毛利率与前期比较")
@@ -1921,7 +1946,8 @@ def query_alert_radar(
     if is_staff and _want("rep_performance_anomaly"):
         method_parts.append(
             "人效按团队中位与前期基线比较"
-            if sales_sync_covered else "本期销售覆盖不足，暂不判断人效"
+            if sales_sync_covered
+            else "本期销售覆盖不足，暂不判断人效"
         )
     coverage_notes = []
     if not sales_sync_covered and (
@@ -1930,7 +1956,8 @@ def query_alert_radar(
         coverage_notes.append("本期销售覆盖不足，依赖完整销售的预警待核")
     if is_staff and (expiry_participated or _want("expired_dead_stock_writeoff")):
         # 只检查每个可售仓品的最新证据。不可把缺批次的实物库存当成全部临期或零风险。
-        incomplete = session.scalar(text("""
+        incomplete = session.scalar(
+            text("""
             WITH latest AS (
                 SELECT DISTINCT ON (s.warehouse_id, s.product_id)
                     s.on_hand, s.expiry_date, s.expiry_lots
@@ -1938,6 +1965,8 @@ def query_alert_radar(
                 JOIN std_warehouses w ON w.warehouse_id = s.warehouse_id
                     AND w.tenant_id = s.tenant_id
                 WHERE s.tenant_id = :t AND s.snapshot_date <= :day AND w.is_sellable
+                  AND w.warehouse_type <> 'damaged'
+                  AND (s.retired_on IS NULL OR s.retired_on > :day)
                 ORDER BY s.warehouse_id, s.product_id, s.snapshot_date DESC, s.snapshot_id DESC
             )
             SELECT EXISTS (
@@ -1948,7 +1977,9 @@ def query_alert_radar(
                     ELSE lot.expiry_date IS NULL OR lot.on_hand IS NULL
                       OR (lot.expiry_date >= :day AND lot.available IS NULL) END
             )
-        """), {"t": viewer.tenant_id, "day": as_of})
+        """),
+            {"t": viewer.tenant_id, "day": as_of},
+        )
         if incomplete:
             coverage_notes.append("部分库存缺效期或批次数量，相关数量与货值待核")
     summary_out["coverage_note"] = "；".join(coverage_notes)
@@ -1986,6 +2017,7 @@ def execute_alert_action(
     suppress_days: int = 30,
     as_of_date: date | None = None,
     reclassify_stage: str = "",
+    config_dir: Path | None = None,
 ) -> dict[str, Any]:
     """执行预警闭环处置动作（写入 FORCE RLS 参数/属性表并留审计日志）。"""
     clean_key = alert_key.strip()
@@ -2172,6 +2204,7 @@ def execute_alert_action(
                         store_canonical_key=store_ck,
                         as_of_date=obs_d,
                         role=diag_role,
+                        config_dir=config_dir,
                     )
                 with session.begin_nested():
                     snap_meta = record_diagnosis_snapshot_db(

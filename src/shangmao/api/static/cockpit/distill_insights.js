@@ -67,7 +67,7 @@
     },
     anti_gaming: {
       title: "什么是防「秒点余货还多」消音锁？",
-      body: "同一业务员当日点「余货还多 / 先跳过」达 3 次且占比 60% 以上，或点完后 7 天内门店实际产生已确认付费订单，系统自动把该员的手点权重归零，改以近 28 天已确认付费进货单为准。业务员端不弹处罚提示，老板端的原停购预警完整保留。",
+      body: "当日反馈至少 3 次且「余货还多 / 先跳过」占比达到 60%，或反馈余货还多后 7 天内同店同品出现可比的付费净采购，系统对手动反馈降权。异品采购、未指定商品和包装待核仅供复核。业务员端不弹处罚提示，老板端的原停购预警完整保留。",
     },
     weather_lock: {
       title: "气候定级与气温加权",
@@ -902,6 +902,7 @@
     const reps = (ag.reps || []).map((item) => item && item._ui).filter(Boolean);
     const downgraded = reps.filter((u) => u.downgraded).length;
     const summary = el("div", "ds-ag-summary");
+    if (ag.as_of_date) summary.appendChild(el("span", "", `截至 ${ag.as_of_date}`));
     summary.appendChild(el("span", "", `${reps.length} 名业务员已纳入监控`));
     summary.appendChild(el("span", "", `${downgraded} 人已降权，改按 ${ag.fallback_window_days || 28} 天实单兜底`));
     wrap.appendChild(summary);
@@ -924,6 +925,14 @@
       const muted = fmtInt(u.muted_count);
       const total = fmtInt(u.total_count);
       meter.appendChild(el("span", "ds-ag-meta", `消音 ${muted} / ${total} 次 · ${fmtPct(ratio)}`));
+      if (u.contradicted_stock_plenty_count != null) {
+        meter.appendChild(el("span", "ds-ag-meta", `同店同品反证 ${fmtInt(u.contradicted_stock_plenty_count)} 次`));
+      }
+      const clues = [
+        ["异品采购", u.other_product_clue_count], ["包装待核", u.unknown_pack_count],
+        ["未指定商品", u.unscoped_stock_plenty_count],
+      ].filter(([, count]) => count > 0).map(([name, count]) => `${name} ${fmtInt(count)} 次`);
+      if (clues.length) meter.appendChild(el("span", "ds-ag-meta", `仅供复核 · ${clues.join(" / ")}`));
       row.appendChild(meter);
       row.appendChild(
         u.downgraded

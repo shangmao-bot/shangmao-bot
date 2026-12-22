@@ -33,6 +33,10 @@ from shangmao.connectors.adapters._common import (
     _fmt_yuan,
     _merge_whitelisted_columns,
     _norm_dec_sig,
+    add_customer,
+    customer_key,
+    customer_rows,
+    declared_snapshot_scope,
 )
 from shangmao.connectors.adapters._zhoupu_parsers import (
     _PRODUCT_MASTER_HEADER_SETS,
@@ -917,11 +921,12 @@ def load_zhoupu_package(
         posted_at = normalize_posted_at_str(submit_raw, bdate, default_time="10:00:00")
         cust_code = str(
             rec.get("consumerId")
+            or rec.get("客户唯一序号")
             or rec.get("客户编码")
-            or rec.get("客户名称")
-            or rec.get("客户")
+            or rec.get("customer_code")
             or ""
         ).strip()
+        cust_code = re.sub(r"^(\d+)\.0+$", r"\1", cust_code)
         cust_name = str(
             rec.get("consumerName") or rec.get("客户名称") or rec.get("客户") or cust_code
         ).strip()
@@ -1003,7 +1008,7 @@ def load_zhoupu_package(
         )
         content_sig = (
             bdate,
-            cust_name,
+            customer_key(cust_code, cust_name),
             order_status,
             _norm_dec_sig(qty_for_sig),
             _norm_dec_sig(unit_price_dec, money=True),
@@ -1263,6 +1268,7 @@ def load_zhoupu_package(
                     "business_date": bdate,
                     "posted_at": posted_at,
                     "customer_name": cust_name,
+                    **({"customer_code": cust_code} if cust_code else {}),
                     "source_status": str(entry.get("state_text") or ""),
                 }
             continue
@@ -1281,6 +1287,7 @@ def load_zhoupu_package(
                 "sku": sku,
                 "business_date": bdate,
                 "customer_name": cust_name,
+                **({"customer_code": cust_code} if cust_code else {}),
                 "settlement_no": settlement_no,
                 "amount": amb_amt,
                 "reason": (
@@ -1293,6 +1300,7 @@ def load_zhoupu_package(
                 if (
                     str(prev_hdr.get("business_date") or "") != bdate
                     or str(prev_hdr.get("customer_name") or "") != cust_name
+                    or str(prev_hdr.get("customer_code") or "") != cust_code
                 ):
                     header_conflict_rows.append(
                         f"{doc_no}: {prev_hdr.get('business_date')}/{prev_hdr.get('customer_name')}"
@@ -1302,14 +1310,7 @@ def load_zhoupu_package(
             ambiguous_lines.append(amb_item)
             if bdate:
                 ambiguous_dates.add(bdate)
-            customers.setdefault(
-                cust_name,
-                {
-                    "external_code": cust_code or cust_name,
-                    "name": cust_name,
-                    "customer_role": "terminal",
-                },
-            )
+            add_customer(customers, cust_name, cust_code)
             products.setdefault(
                 sku,
                 {"sku": sku, "name": goods_name, "base_category": base_cat},
@@ -1321,6 +1322,7 @@ def load_zhoupu_package(
                     "business_date": bdate,
                     "posted_at": posted_at,
                     "customer_name": cust_name,
+                    **({"customer_code": cust_code} if cust_code else {}),
                     "order_status": "pending_confirmation",
                     "header_order_amount": None,
                     "header_amount_source": "同单同品多行/跨格式歧义缺行号，整组待核",
@@ -1339,14 +1341,7 @@ def load_zhoupu_package(
                 cross_format_dedup_skipped += 1
             continue
 
-        customers.setdefault(
-            cust_name,
-            {
-                "external_code": cust_code or cust_name,
-                "name": cust_name,
-                "customer_role": "terminal",
-            },
-        )
+        add_customer(customers, cust_name, cust_code)
         products.setdefault(
             sku,
             {
@@ -1451,6 +1446,7 @@ def load_zhoupu_package(
                 if (
                     str(prev_ret.get("business_date") or "") != bdate
                     or str(prev_ret.get("customer_name") or "") != cust_name
+                    or str(prev_ret.get("customer_code") or "") != cust_code
                 ):
                     header_conflict_rows.append(
                         f"{ret_doc_no}: {prev_ret.get('business_date')}/"
@@ -1464,6 +1460,7 @@ def load_zhoupu_package(
                     "business_date": bdate,
                     "posted_at": posted_at,
                     "customer_name": cust_name,
+                    **({"customer_code": cust_code} if cust_code else {}),
                     "return_status": "confirmed",
                 },
             )
@@ -1504,6 +1501,7 @@ def load_zhoupu_package(
                     "business_date": bdate,
                     "posted_at": posted_at,
                     "customer_name": cust_name,
+                    **({"customer_code": cust_code} if cust_code else {}),
                     "return_status": "pending_confirmation",
                 },
             )
@@ -1530,6 +1528,7 @@ def load_zhoupu_package(
                 "business_date": bdate,
                 "posted_at": posted_at,
                 "customer_name": cust_name,
+                **({"customer_code": cust_code} if cust_code else {}),
                 "order_status": order_status,
                 **({"route_name": route_val} if route_val else {}),
                 **({"salesman_ref": salesman_val} if salesman_val else {}),
@@ -1551,6 +1550,7 @@ def load_zhoupu_package(
             if (
                 str(prev_hdr.get("business_date") or "") != bdate
                 or str(prev_hdr.get("customer_name") or "") != cust_name
+                or str(prev_hdr.get("customer_code") or "") != cust_code
             ):
                 header_conflict_rows.append(
                     f"{doc_no}: {prev_hdr.get('business_date')}/{prev_hdr.get('customer_name')}"
@@ -1823,6 +1823,7 @@ def load_zhoupu_package(
                     if (
                         str(prev_ret.get("business_date") or "") != bdate
                         or str(prev_ret.get("customer_name") or "") != cust_name
+                        or str(prev_ret.get("customer_code") or "") != cust_code
                     ):
                         header_conflict_rows.append(
                             f"{ret_doc_no}: {prev_ret.get('business_date')}/"
@@ -1840,6 +1841,7 @@ def load_zhoupu_package(
                         "business_date": bdate,
                         "posted_at": posted_at,
                         "customer_name": cust_name,
+                        **({"customer_code": cust_code} if cust_code else {}),
                         "return_status": "confirmed",
                     },
                 )
@@ -1874,6 +1876,7 @@ def load_zhoupu_package(
                     "business_date": _vinfo["business_date"],
                     "posted_at": _vinfo["posted_at"],
                     "customer_name": _vinfo["customer_name"],
+                    "customer_code": _vinfo.get("customer_code"),
                     "source_system": manifest.system_code,
                     "source_status": _vinfo["source_status"] or "voided",
                 },
@@ -1887,6 +1890,7 @@ def load_zhoupu_package(
                     "business_date": _vinfo["business_date"],
                     "posted_at": _vinfo["posted_at"],
                     "customer_name": _vinfo["customer_name"],
+                    "customer_code": _vinfo.get("customer_code"),
                     "order_status": "voided",
                     "source_status": _vinfo["source_status"] or "voided",
                 },
@@ -2168,6 +2172,10 @@ def load_zhoupu_package(
                 rrec, ("原订单号", "关联订单号", "来源订单号", "orderId", "order_doc_no")
             )
             cname, _ = _pick_zp(rrec, ("客户", "客户名称", "customer_name"))
+            return_code, _ = _pick_zp(
+                rrec, ("客户唯一序号", "客户编码", "customer_code", "consumerId")
+            )
+            return_code = re.sub(r"^(\d+)\.0+$", r"\1", return_code)
             status_text, _ = _pick_zp(rrec, ("状态", "单据状态", "审核状态", "结款状态"))
             settled_str, settled_col = _pick_zp(rrec, ("已结款", "实退金额", "退货金额"))
             inbound_str, inbound_col = _pick_zp(rrec, ("入库金额", "签收金额", "订单金额"))
@@ -2290,14 +2298,13 @@ def load_zhoupu_package(
                     has_unattributed_pending_return = True
 
             if cname:
-                customers.setdefault(
-                    cname, {"external_code": cname, "name": cname, "customer_role": "terminal"}
-                )
+                add_customer(customers, cname, return_code)
             if dn and bdate and cname:
                 returns_hdr[dn] = {
                     "doc_no": dn,
                     "business_date": bdate,
                     "customer_name": cname,
+                    **({"customer_code": return_code} if return_code else {}),
                     "header_return_amount": _fmt_yuan(amt_dec) if amt_dec is not None else None,
                     "header_amount_source": (
                         f"访销退单单头（{status_text or '状态未知'}·{amt_col or '无金额列'}）"
@@ -2425,6 +2432,7 @@ def load_zhoupu_package(
     missing_phys_stock_cnt = 0
     missing_phys_stock_details: list[str] = []
     malformed_stock_rows = 0
+    stock_incomplete = False
     for jf in stock_json_files:
         sdata, serr = load_json_dict(jf, file_role="舟谱库存查询")
         if serr or sdata is None:
@@ -2463,6 +2471,8 @@ def load_zhoupu_package(
                 package=None, pre_errors=[err_msg], source_diagnostics=diagnostics
             )
         srecs = [dict(r) for r in (raw_srecs or []) if isinstance(r, dict)]
+        if len(srecs) != len(raw_srecs or []):
+            stock_incomplete = True
         files_read_meta.append(
             {
                 "file": jf.name,
@@ -2483,6 +2493,7 @@ def load_zhoupu_package(
             sku = str(srec.get("goodsId") or srec.get("商品编码") or "").strip()
             wh_name = str(srec.get("warehouseName") or srec.get("仓库") or "").strip()
             if not sku:
+                stock_incomplete = True
                 continue
             if not wh_name:
                 extra_raw_docs.append(
@@ -2523,6 +2534,7 @@ def load_zhoupu_package(
             elif avail_dec == 0:
                 zero_avail_cnt += 1
             json_snap: dict[str, Any] = {
+                "snapshot_scope": declared_snapshot_scope({**sdata, **srec}),
                 "snapshot_date": snap_date,
                 "warehouse_name": wh_name,
                 "sku": sku,
@@ -2596,6 +2608,7 @@ def load_zhoupu_package(
                 used_mtime_fallback = True
                 row_mtime_fallback = True
             if not sku:
+                stock_incomplete = True
                 continue
             if not wh_name:
                 extra_raw_docs.append(
@@ -2696,6 +2709,7 @@ def load_zhoupu_package(
                     acc[0] += sc_dec
                     acc[1] += phys_dec
             tab_snap: dict[str, Any] = {
+                "snapshot_scope": declared_snapshot_scope(srec),
                 "snapshot_date": snap_date,
                 "warehouse_name": wh_name,
                 "sku": sku,
@@ -2718,6 +2732,10 @@ def load_zhoupu_package(
                 f"已使用文件修改时间 {file_mtime_date}（Asia/Shanghai）作为快照日期兜底"
             )
 
+    if (stock_incomplete or unwh_stock_cnt or multiunit_pending_stock_cnt
+            or missing_phys_stock_cnt or malformed_stock_rows):
+        for snap in inventory_snapshots:
+            snap["snapshot_scope"] = "unknown"
     if inventory_snapshots or unwh_stock_cnt or multiunit_pending_stock_cnt:
         notes_s = []
         if unwh_stock_cnt:
@@ -2900,7 +2918,7 @@ def load_zhoupu_package(
 
     tables: dict[str, list[dict[str, Any]]] = {}
     if customers:
-        tables["customers"] = list(customers.values())
+        tables["customers"] = customer_rows(customers)
     if assignments:
         tables["assignments"] = assignments
     if products:

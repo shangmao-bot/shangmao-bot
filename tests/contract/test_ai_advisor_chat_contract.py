@@ -703,9 +703,102 @@ def test_standalone_demo_html_advisor_matrix_role_isolation_and_period_sync(
     monkeypatch.setenv("SMB_ZERO_EGRESS", "1")
     out_file = tmp_path / "offline_demo_verify.html"
     stats = export_standalone_demo_html(out_file)
-    assert stats["captured_advisor_cells"] == 4 * 4 * 15
+    assert stats["captured_advisor_cells"] == 4 * 4 * 16
+    assert stats["captured_visit_stores"] >= 1
+    assert stats["captured_tp_brands"] >= 1
+    assert stats["captured_role_overrides"] >= 1
 
     html_src = out_file.read_text(encoding="utf-8")
+    assert ".ds-wrap" in html_src, "离线 HTML 必须内联 distill_insights.css"
+    assert "global.SMBDistillInsights =" in html_src, "离线 HTML 必须内联 distill_insights.js"
+    assert "/api/workbench/distill-insights" in html_src
+    assert "/api/workbench/distill-visit-cards" in html_src
+    m_vc = re.search(
+        r"const OFFLINE_DISTILL_VISIT_CARDS = (\{.*?\});\n  const OFFLINE_TP_MODES =",
+        html_src,
+        re.S,
+    )
+    assert m_vc is not None, "离线 HTML 必须内嵌一店三卡快照"
+    from shangmao.auth.viewer import contains_sensitive_keys, contains_sensitive_sales_keys
+
+    vc_obj = json.loads(m_vc.group(1).replace(r"<\/", "</"))
+    assert contains_sensitive_sales_keys(vc_obj) == []
+    m_api = re.search(
+        r"const OFFLINE_API = (\{.*?\});\n  const OFFLINE_PERIODS =",
+        html_src,
+        re.S,
+    )
+    m_periods = re.search(
+        r"const OFFLINE_PERIODS = (\{.*?\});\n  const OFFLINE_RECEIPTS =",
+        html_src,
+        re.S,
+    )
+    assert m_api is not None and m_periods is not None
+    base_api = json.loads(m_api.group(1).replace(r"<\/", "</"))
+    periods_obj = json.loads(m_periods.group(1).replace(r"<\/", "</"))
+    m_role_api = re.search(
+        r"const OFFLINE_ROLE_API = (\{.*?\});\n  const OFFLINE_DISTILL_VISIT_CARDS =",
+        html_src,
+        re.S,
+    )
+    assert m_role_api is not None, "离线 HTML 必须内嵌岗位隔离接口快照"
+    role_api = json.loads(m_role_api.group(1).replace(r"<\/", "</"))
+
+    def _deref_ep(val: Any, bucket_k: str, ep_name: str) -> Any:
+        if isinstance(val, dict) and "__ref__" in val:
+            ref_r = str(val["__ref__"])
+            if ref_r == "boss":
+                if bucket_k != "default" and ep_name in (periods_obj.get(bucket_k) or {}):
+                    return periods_obj[bucket_k][ep_name]
+                return base_api[ep_name]
+            return _deref_ep(role_api[ref_r][bucket_k][ep_name], bucket_k, ep_name)
+        return val
+
+    for role_k in ("ops", "scm"):
+        assert role_k in role_api
+        ds_def = _deref_ep(
+            role_api[role_k]["default"]["/api/workbench/distill-insights"],
+            "default",
+            "/api/workbench/distill-insights",
+        )
+        assert ds_def["data"]["metric_basis"] == "carton"
+        for bucket_k, ep_map in role_api[role_k].items():
+            for ep_name, ep_pl in ep_map.items():
+                resolved = _deref_ep(ep_pl, bucket_k, ep_name)
+                assert contains_sensitive_keys(resolved, role_k) == [], (
+                    f"离线 {role_k}/{bucket_k}/{ep_name} 含敏感键泄露"
+                )
+    m_tp_modes = re.search(
+        r"const OFFLINE_TP_MODES = (\{.*?\});\n  const OFFLINE_TP_BRANDS =",
+        html_src,
+        re.S,
+    )
+    m_tp_brands = re.search(
+        r"const OFFLINE_TP_BRANDS = (\{.*?\});\n  const OFFLINE_ADVISOR =",
+        html_src,
+        re.S,
+    )
+    assert m_tp_modes is not None and m_tp_brands is not None
+    tp_modes_obj = json.loads(m_tp_modes.group(1).replace(r"<\/", "</"))
+    tp_brands_obj = json.loads(m_tp_brands.group(1).replace(r"<\/", "</"))
+
+    def _deref_nested(table: dict[str, Any], val: Any, k1: str, k2: str) -> Any:
+        if isinstance(val, dict) and "__ref__" in val:
+            return _deref_nested(table, table[str(val["__ref__"])][k1][k2], k1, k2)
+        return val
+
+    for role_k in ("ops", "scm"):
+        for bk, mm in (tp_modes_obj.get(role_k) or {}).items():
+            for wm, pl in mm.items():
+                resolved_tm = _deref_nested(tp_modes_obj, pl, bk, wm)
+                assert contains_sensitive_keys(resolved_tm, role_k) == []
+        for wm, bm in (tp_brands_obj.get(role_k) or {}).items():
+            for bkey, pl in bm.items():
+                assert (
+                    contains_sensitive_keys(_deref_nested(tp_brands_obj, pl, wm, bkey), role_k)
+                    == []
+                )
+        assert role_k in tp_brands_obj and "" in tp_brands_obj[role_k]
     m = re.search(r"const OFFLINE_ADVISOR = (\{.*?\});\n  const LOGO_URI =", html_src, re.S)
     assert m is not None, "离线 HTML 必须内嵌单源预计算 OFFLINE_ADVISOR 矩阵"
     matrix = json.loads(m.group(1).replace(r"<\/", "</"))
@@ -731,6 +824,9 @@ def test_standalone_demo_html_advisor_matrix_role_isolation_and_period_sync(
         assert matrix["scm"][bucket]["working_capital"]["engine_mode"] == "permission_denied"
         assert matrix["boss"][bucket]["working_capital"]["engine_mode"] == "offline_demo"
         assert matrix["finance"][bucket]["working_capital"]["engine_mode"] == "offline_demo"
+        assert matrix["boss"][bucket]["target_progress"]["engine_mode"] == "offline_demo"
+        assert matrix["ops"][bucket]["target_progress"]["engine_mode"] == "offline_demo"
+        assert matrix["scm"][bucket]["target_progress"]["engine_mode"] == "offline_demo"
 
     # 切换 30d 与 all 区间时，overview 与 attribution 返回真实不同区间数据
     assert matrix["boss"]["30d"]["overview"]["reply"] != matrix["boss"]["all"]["overview"]["reply"]

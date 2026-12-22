@@ -429,8 +429,12 @@ def test_ca06_ca18_al10_byok_resilience_ollama_freeform_and_disclosure(
     assert "一户一策" in out_oll.reply
 
 
-def test_ca07_ca20_ca25_activate_redeem_tariff_and_error_mapping(tmp_path: Path) -> None:
+def test_ca07_ca20_ca25_activate_redeem_tariff_and_error_mapping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """CA-07/20/25: 归一化激活码、5xx/坏JSON 均转 502、tariffs 含 cfg 持久化价目。"""
+    # 本用例使用 httpx.MockTransport 校验激活码与错误映射，不受外层沙箱 SMB_ZERO_EGRESS 干扰
+    monkeypatch.delenv("SMB_ZERO_EGRESS", raising=False)
 
     class _StubSess:
         def execute(self, *_a: Any, **_kw: Any) -> None:
@@ -493,8 +497,12 @@ def test_ca07_ca20_ca25_activate_redeem_tariff_and_error_mapping(tmp_path: Path)
     assert cloud_advisor.resolve_live_tariffs(None, cfg) == {"standard": 35, "expert": 90}
 
 
-def test_ca13_ca22_ca24_remote_brain_anonymizer_templates_and_client(tmp_path: Path) -> None:
+def test_ca13_ca22_ca24_remote_brain_anonymizer_templates_and_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """CA-13/22/24: 英文/数字店名放行、中文枚举替换、异步早退与原子建钥。"""
+    # 本用例使用 httpx.MockTransport 校验匿名映射与客户端异常分支，不受外层沙箱 SMB_ZERO_EGRESS 干扰
+    monkeypatch.delenv("SMB_ZERO_EGRESS", raising=False)
     anon = SessionAnonMap()
     risky_names = ["water", "mini", "store", "1.0", "60", "2026", "ab", "S_"]
     sids = [anon.register_store(i, nm) for i, nm in enumerate(risky_names, start=1)]
@@ -1236,6 +1244,8 @@ def test_p2_r3_key_chmod_and_byok_test_error_guard(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """R3 P2: keypair 读路径收紧 0600 权限，test_byok_connection 非预期异常不 500。"""
+    # 本用例使用 monkeypatch 模拟 BYOK 异常分支，不受外层沙箱 SMB_ZERO_EGRESS 干扰
+    monkeypatch.delenv("SMB_ZERO_EGRESS", raising=False)
     kpath = tmp_path / "rb_loose.key"
     _, pub1, _ = ensure_local_ed25519_keypair(kpath)
     if os.name != "nt":

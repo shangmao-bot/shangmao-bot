@@ -11,6 +11,7 @@ from pathlib import Path
 from shangmao.cli_cmds import (
     _requirement_applies,
     _run_connectors_cmd,
+    _run_create_shortcut_cmd,
     _run_db_cmd,
     _run_fetch_cmd,
     _run_geo_cmd,
@@ -53,6 +54,7 @@ def main() -> int:
         "v2",
         "users",
         "open-cockpit",
+        "create-shortcut",
         "update",
         "mcp-serve",
         "geo",
@@ -836,15 +838,74 @@ def main() -> int:
                 "--no-open", action="store_true", help="仅生成一次性直达链接，不自动拉起浏览器"
             )
             command.add_argument(
+                "--no-shortcut",
+                action="store_true",
+                help="跳过自动在桌面生成带啄客 Logo 的本地看板网页快捷方式",
+            )
+            command.add_argument(
+                "--shortcut-dir",
+                type=Path,
+                default=None,
+                help="可选：覆盖桌面快捷方式保存目录（默认自动定位系统桌面）",
+            )
+            command.add_argument(
+                "--shortcut-name",
+                default="啄客AI看板",
+                help="可选：桌面快捷方式名称（默认 啄客AI看板）",
+            )
+            command.add_argument(
                 "--skip-health-check",
                 action="store_true",
                 help="跳过本地 /readyz 就绪检查直接生成直达链接（仅限脚本测试使用）",
+            )
+            command.add_argument("--json", action="store_true")
+        if name == "create-shortcut":
+            command.add_argument(
+                "--host",
+                default="127.0.0.1",
+                help="本地看板主机地址（默认 127.0.0.1，局域网协同可填局域网 IP）",
+            )
+            command.add_argument(
+                "--port", type=int, default=8000, help="本地看板服务端口（默认 8000）"
+            )
+            command.add_argument(
+                "--path", default="/cockpit", help="看板入口路径（默认 /cockpit，可选 /v2、/m）"
+            )
+            command.add_argument(
+                "--url",
+                default=None,
+                help="可选：直接指定完整 http(s) 看板地址（覆盖 --host/--port/--path）",
+            )
+            command.add_argument(
+                "--name", default="啄客AI看板", help="桌面快捷方式名称（默认 啄客AI看板）"
+            )
+            command.add_argument(
+                "--output-dir",
+                type=Path,
+                default=None,
+                help="可选：指定保存目录（默认自动定位本机系统桌面）",
+            )
+            command.add_argument(
+                "--format",
+                choices=("auto", "html", "url", "desktop"),
+                default="auto",
+                help=(
+                    "快捷方式格式（默认 auto：macOS/Linux 生成 .html，"
+                    "Windows 生成带啄客图标的 .url）"
+                ),
+            )
+            command.add_argument(
+                "--no-icon",
+                action="store_true",
+                help="不写入系统桌面自定义图标（仅保留网页标签页啄客 Logo）",
             )
             command.add_argument("--json", action="store_true")
 
     args = parser.parse_args()
     if args.command == "setup-security":
         return _run_setup_security_cmd(args, parser)
+    if args.command == "create-shortcut":
+        return _run_create_shortcut_cmd(args, parser)
 
     from shangmao.instance_env import (
         RuntimeEnvError,

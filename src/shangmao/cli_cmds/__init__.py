@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from shangmao.cli_cmds.admin_ops import (
     _requirement_applies,
+    _run_create_shortcut_cmd,
     _run_open_cockpit_cmd,
     _run_update_cmd,
     _run_users_cmd,
@@ -31,6 +32,7 @@ __all__ = [
     "_UvicornSigRedactFilter",
     "_requirement_applies",
     "_run_connectors_cmd",
+    "_run_create_shortcut_cmd",
     "_run_db_cmd",
     "_run_fetch_cmd",
     "_run_geo_cmd",

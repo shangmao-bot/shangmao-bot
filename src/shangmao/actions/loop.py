@@ -35,6 +35,7 @@ from shangmao.actions.cards import (
     expand_capability_bits,
     load_strategy_cards,
 )
+from shangmao.reconcile.reversal_sql import active_document_sql
 
 VALID_ENTITY_TYPES: frozenset[str] = frozenset(
     {"customer", "product", "warehouse", "order", "policy", "campaign", "ledger", "tenant"}
@@ -1212,28 +1213,16 @@ def _compute_level_b_metric_from_db(
             f"B 级观测拒绝降级到全租户口径：entity_type={entity_type!r} 缺少可绑定实体标识"
         )
 
+    extra_params.setdefault("sku", None)
     confirmed_order_filter = (
-        " WHERE o.tenant_id = :t AND o.order_status = 'confirmed'"
-        "   AND COALESCE(o.is_reversal, FALSE) = FALSE"
-        "   AND o.business_date BETWEEN :d1 AND :d2"
-        "   AND NOT EXISTS ("
-        "       SELECT 1 FROM public.std_sales_orders rv"
-        "        WHERE rv.tenant_id = o.tenant_id AND rv.is_reversal = TRUE"
-        "          AND rv.order_status = 'confirmed' AND rv.original_doc_id = o.order_id"
-        "          AND rv.business_date BETWEEN :d1 AND :d2"
-        "   )"
+        " WHERE o.tenant_id = :t AND o.order_status = 'confirmed' AND NOT o.is_reversal"
+        " AND o.business_date BETWEEN :d1 AND :d2"
+        + active_document_sql(returns=False, first=":d1", last=":d2", sku=":sku")
     )
     active_return_filter = (
-        " WHERE r.tenant_id = :t AND r.return_status = 'confirmed'"
-        "   AND COALESCE(r.is_reversal, FALSE) = FALSE"
-        "   AND r.business_date BETWEEN :d1 AND :d2"
-        "   AND NOT EXISTS ("
-        "       SELECT 1 FROM public.std_returns rrv"
-        "        WHERE rrv.tenant_id = r.tenant_id AND rrv.is_reversal = TRUE"
-        "          AND rrv.return_status = 'confirmed'"
-        "          AND rrv.original_doc_id = r.return_id"
-        "          AND rrv.business_date BETWEEN :d1 AND :d2"
-        "   )"
+        " WHERE r.tenant_id = :t AND r.return_status = 'confirmed' AND NOT r.is_reversal"
+        " AND r.business_date BETWEEN :d1 AND :d2"
+        + active_document_sql(returns=True, first=":d1", last=":d2", sku=":sku")
     )
 
     if metric_key == "active_store_count":
@@ -1253,7 +1242,7 @@ def _compute_level_b_metric_from_db(
             "             JOIN public.std_products sp ON sp.product_id = rl.product_id"
             "            WHERE rl.return_id = r.return_id AND sp.tenant_id = :t"
             "              AND sp.sku = :sku)"
-            if "sku" in extra_params
+            if extra_params.get("sku")
             else ""
         )
         stmt = (
@@ -1271,7 +1260,7 @@ def _compute_level_b_metric_from_db(
         for d1, d2 in ((base_start, base_end), (obs_start, obs_end))
     )
     if base_val is None or obs_val is None:
-        raise ValueError("B 级核验发现未拆明细退货，无法确定实际净销，请先核对退货。")
+        raise ValueError("B 级核验发现未拆明细退货或跨期无明细冲销，无法确定实际净销。")
     base_val, obs_val = int(base_val), int(obs_val)
     return base_val, obs_val, scope_meta
 

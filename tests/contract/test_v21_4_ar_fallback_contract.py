@@ -61,6 +61,7 @@ def test_future_ar_snapshot_is_hidden_until_as_of_date(
             "ar_snapshots": [
                 {
                     "snapshot_date": "2026-12-01",
+                    "snapshot_scope": "full",
                     "customer_name": "合成应收客户甲",
                     "balance": "888.00",
                 }

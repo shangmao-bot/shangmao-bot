@@ -20,6 +20,7 @@ from shangmao.connectors.adapters._common import (
     _iter_jsonl_dicts,
     _open_csv_stream_with_meta,
     _split_reps,
+    add_customer,
     extract_ap_snapshot_dict,
     extract_ar_aging_extras,
 )
@@ -95,17 +96,14 @@ def load_lakala_stores_and_reps(
                 s_name = (srec.get("store_name") or "").strip()
                 if not s_name:
                     continue
-                s_code = (srec.get("store_id") or srec.get("customer_code") or s_name).strip()
-                customers.setdefault(
-                    s_name,
-                    {"external_code": s_code, "name": s_name, "customer_role": "terminal"},
-                )
+                s_code = (srec.get("store_id") or srec.get("customer_code") or "").strip()
+                store_key = add_customer(customers, s_name, s_code)
                 stores_loaded_cnt += 1
                 s_area = (srec.get("area") or "").strip()
-                if s_area and s_name not in store_area_map:
-                    store_area_map[s_name] = s_area
+                if s_area and store_key not in store_area_map:
+                    store_area_map[store_key] = s_area
                 for rep in _split_reps(srec.get("salesperson")):
-                    rep_links_from_stores.append((s_name, rep))
+                    rep_links_from_stores.append((store_key, rep))
     elif store_mode == "jsonl":
         for sf in active_store_files:
             row_cnt = 0
@@ -117,18 +115,15 @@ def load_lakala_stores_and_reps(
                     s_name = str(srec.get("name") or "").strip()
                     if not s_name:
                         continue
-                    s_code = str(srec.get("id") or srec.get("code") or s_name).strip()
-                    customers.setdefault(
-                        s_name,
-                        {"external_code": s_code, "name": s_name, "customer_role": "terminal"},
-                    )
+                    s_code = str(srec.get("id") or srec.get("code") or "").strip()
+                    store_key = add_customer(customers, s_name, s_code)
                     stores_loaded_cnt += 1
                     s_area = str(srec.get("areaName") or srec.get("blockName") or "").strip()
-                    if s_area and s_name not in store_area_map:
-                        store_area_map[s_name] = s_area
+                    if s_area and store_key not in store_area_map:
+                        store_area_map[store_key] = s_area
                     for field_key in ("staffName1", "staffName2"):
                         for rep in _split_reps(srec.get(field_key)):
-                            rep_links_from_stores.append((s_name, rep))
+                            rep_links_from_stores.append((store_key, rep))
             except (OSError, ValueError, json.JSONDecodeError) as exc:
                 err_msg = f"拉卡拉门店 JSONL {sf.name} 解析失败: {exc}"
                 diagnostics.append(
@@ -279,16 +274,18 @@ def load_lakala_promotions_and_assignments(
     # 仅消费门店主档归属（rep_links_from_stores）并显式标注 erp_master；
     # 严禁将销售订单开单人混入 std_assignments（开单人改走 sales_orders.salesman_ref -> 伴生表）
     seen_assign: set[tuple[str, str]] = set()
-    for cust_name, rep in rep_links_from_stores:
-        if cust_name not in customers:
-            continue
-        ak = (cust_name, rep)
+    for store_key, rep in rep_links_from_stores:
+        customer = customers[store_key]
+        cust_name = customer["name"]
+        code = "" if customer.get("key_quality") == "name_fallback" else customer["external_code"]
+        ak = (store_key, rep)
         if ak in seen_assign:
             continue
         seen_assign.add(ak)
         assignments.append(
             {
                 "customer_name": cust_name,
+                **({"customer_code": code} if code else {}),
                 "rep_user_id": rep,
                 "product_line_id": "ALL",
                 "valid_from": assign_valid_from,
@@ -457,6 +454,7 @@ def load_lakala_ar_ap_snapshots(
     from decimal import Decimal
 
     seen_ar: set[tuple[str, str]] = set()
+    ar_incomplete = False
     for arf in ar_files:
         res = load_tabular_with_meta(
             arf, expected_header_sets=_STD_AR_CSV_HEADER_SETS, file_role="拉卡拉应收账龄表"
@@ -500,6 +498,7 @@ def load_lakala_ar_ap_snapshots(
                 )
             )
             if not c_name or bal_raw in (None, ""):
+                ar_incomplete = True
                 continue
             bal_dec, bal_bad = parse_optional_decimal(str(bal_raw).strip().lstrip("¥￥"))
             if bal_bad or bal_dec is None:
@@ -517,13 +516,10 @@ def load_lakala_ar_ap_snapshots(
                 bad_ar.append(f"第{idx}行({', '.join(bad_ex[:2])})")
                 continue
             c_code = str(
-                rec.get("store_id") or rec.get("customer_code") or rec.get("客户编码") or c_name
+                rec.get("store_id") or rec.get("customer_code") or rec.get("客户编码") or ""
             ).strip()
-            customers.setdefault(
-                c_name,
-                {"external_code": c_code, "name": c_name, "customer_role": "terminal"},
-            )
-            ak = (snap_d, c_name)
+            store_key = add_customer(customers, c_name, c_code)
+            ak = (snap_d, store_key)
             if ak in seen_ar:
                 bad_ar.append(f"第{idx}行(同日重复客户:{c_name})")
                 continue
@@ -531,8 +527,9 @@ def load_lakala_ar_ap_snapshots(
             item: dict[str, Any] = {
                 "snapshot_date": snap_d,
                 "customer_name": c_name,
+                **({"customer_code": c_code} if c_code else {}),
                 "balance": _fmt_yuan(bal_dec),
-                "snapshot_scope": row_scope or "full",
+                "snapshot_scope": row_scope or "unknown",
             }
             for ek, ev in extras.items():
                 item[ek] = _fmt_yuan(ev)
@@ -549,6 +546,7 @@ def load_lakala_ar_ap_snapshots(
 
     seen_ap: set[tuple[str, str]] = set()
     ap_total = Decimal(0)
+    ap_incomplete = False
     for apf in ap_files:
         res = load_tabular_with_meta(
             apf, expected_header_sets=_STD_AP_CSV_HEADER_SETS, file_role="拉卡拉应付到期表"
@@ -580,6 +578,7 @@ def load_lakala_ar_ap_snapshots(
                 bad_ap.extend(f"第{idx}行({e})" for e in ap_errs[:2])
                 continue
             if ap_item is None:
+                ap_incomplete = True
                 continue
             ap_k = (
                 str(ap_item["snapshot_date"]),
@@ -601,6 +600,12 @@ def load_lakala_ar_ap_snapshots(
                 source_diagnostics=diagnostics,
             )
 
+    if ar_incomplete:
+        for ar in ar_snapshots:
+            ar["snapshot_scope"] = "unknown"
+    if ap_incomplete:
+        for ap in ap_snapshots:
+            ap["snapshot_scope"] = "unknown"
     if ar_snapshots:
         diagnostics.append(
             {

@@ -20,16 +20,16 @@
 
   const STATUS_META = {
     pending_human_promotion: { text: "待老板拍板", cls: "evo-badge-warn" },
-    blocked_insufficient_data: { text: "样本不足已拦截", cls: "evo-badge-neutral" },
+    blocked_insufficient_data: { text: "暂停签认", cls: "evo-badge-neutral" },
     promoted_with_rollback_anchor: { text: "已签认生效", cls: "evo-badge-good" },
     rejected: { text: "已驳回", cls: "evo-badge-neutral" },
     rolled_back: { text: "已回滚", cls: "evo-badge-bad" },
   };
 
   const GATE_META = {
-    passed: { text: "通过回测", cls: "evo-badge-good" },
+    passed: { text: "预测回测通过", cls: "evo-badge-good" },
     failed: { text: "未跑赢基线", cls: "evo-badge-neutral" },
-    insufficient_data: { text: "样本不足", cls: "evo-badge-warn" },
+    insufficient_data: { text: "证据不足", cls: "evo-badge-warn" },
   };
 
   const PARAM_LABELS = {
@@ -132,11 +132,11 @@
     const dict = [
       ["hypothesis_only", "仅作排查线索"],
       ["pending_human_promotion", "待老板拍板"],
-      ["blocked_insufficient_data", "样本不足已拦截"],
+      ["blocked_insufficient_data", "证据不足或已失效"],
       ["promoted_with_rollback_anchor", "已签认生效"],
       ["回测状态=passed", "回测状态：通过"],
       ["回测状态=failed", "回测状态：未跑赢基线"],
-      ["回测状态=insufficient_data", "回测状态：样本不足"],
+      ["回测状态=insufficient_data", "回测证据不足"],
       ["当前状态=", "当前状态："],
     ];
     dict.forEach(([k, v]) => {
@@ -155,14 +155,18 @@
     const items = [];
 
     if (prop.proposal_kind === "threshold_tuning") {
-      const winner = gr.winner_score || {};
-      const base = gr.baseline_score || {};
-      if (gr.evaluated_stores != null) {
-        items.push(`历史时间切分样本：共评估 ${gr.evaluated_stores} 家活跃老店（零未来泄露）。`);
+      const bt = payload.backtest_summary || gr;
+      const winner = bt.winner_score || {};
+      const base = bt.baseline_score || {};
+      if (bt.evaluated_stores != null) {
+        const excluded = bt.excluded_stores != null ? `，排除 ${bt.excluded_stores} 家` : "";
+        items.push(`历史回测纳入 ${bt.evaluated_stores} 家老店${excluded}。`);
       }
+      const bounds = gr.gate_2_param_bounds_and_recall_guard ?? gr.gate_2_regression_zero_break;
+      items.push("参数范围和召回率检查" + (bounds === true ? "通过。" : "未获通过证明。"));
       if (base.multiplier && winner.multiplier) {
         items.push(
-          `参数赛马结果：假流失超期倍数由 ${base.multiplier} 调至 ${winner.multiplier}，综合准确率指标 F1 由 ${base.f1} 提升至 ${winner.f1}，误报率由 ${base.false_positive_rate} 降至 ${winner.false_positive_rate}。`,
+          `参数赛马结果：假流失超期倍数由 ${base.multiplier} 调至 ${winner.multiplier}，F1 由 ${base.f1} 变为 ${winner.f1}，误报率由 ${base.false_positive_rate} 变为 ${winner.false_positive_rate}。`,
         );
       }
       if (payload.params) {
@@ -176,6 +180,7 @@
       );
       items.push("跨端同步保护：签认后仅标记就绪，须另经知识库母库回测门禁才会正式上架。");
     } else if (prop.proposal_kind === "candidate_case_pack") {
+      if (Array.isArray(gr.reasons)) items.push(...gr.reasons);
       if (gr.reason) items.push(`回测门禁说明：${gr.reason}`);
       if (gr.backtest_gate_status) {
         const gm = GATE_META[gr.backtest_gate_status] || { text: gr.backtest_gate_status };
@@ -186,8 +191,9 @@
       }
     }
 
+    if (prop.backtest_run_id) items.push("关联回测 " + prop.backtest_run_id);
     items.push(
-      `安全底线：系统绝不自动改生产，签认升级后将自动锁定回滚锚点（v${prop.source_version}），随时可一键回滚。`,
+      `提案编号 ${prop.proposal_id}，来源版本 v${prop.source_version}。系统不会自动启用提案。`,
     );
     return items;
   }
@@ -238,9 +244,10 @@
         const bfCount = Number(bf.updated_count || 0);
         const btCount = Number((res && res.backtest_runs_count) || 0);
         const propCount = Number((res && res.new_proposals_count) || 0);
+        const pendingCount = Number((res && res.new_pending_count) || 0);
         await load();
         showBanner(
-          `本轮回测赛马已完成：回填实绩 ${bfCount} 条，运行历史回测 ${btCount} 轮，新生成待审提案 ${propCount} 项（均未自动生效，待老板拍板）。`,
+          `本轮回测赛马已完成：回填实绩 ${bfCount} 条，运行历史回测 ${btCount} 轮，新增提案 ${propCount} 项，其中待签认 ${pendingCount} 项。`,
           "ok",
         );
       } catch (err) {
@@ -267,7 +274,9 @@
         );
         await load();
         showBanner(
-          `已签认升级「${skillLabel(res.skill_id)}」至 v${res.active_version}，同时保留一键回滚锚点（v${res.rollback_to_version}）。`,
+          res.proposal_kind === "new_tool_incubation"
+            ? "已确认孵化材料，尚未启用新工具或策略。"
+            : `已签认升级「${skillLabel(res.skill_id)}」至 v${res.active_version}，可回滚至 v${res.rollback_to_version}。`,
           "ok",
         );
       } catch (err) {
@@ -387,7 +396,7 @@
     }
 
     function buildProposalCard(prop, canApprove, demo) {
-      const isReady = prop.status === "pending_human_promotion";
+      const isReady = prop.status === "pending_human_promotion" && !prop.approval_issue;
       const card = el("article", `evo-prop-card ${isReady ? "is-ready" : "is-blocked"}`);
       card.setAttribute("data-proposal-id", prop.proposal_id || "");
 
@@ -407,12 +416,24 @@
       card.appendChild(el("h4", "evo-prop-title", humanizeText(prop.title || "诊断策略优化提案")));
       card.appendChild(el("p", "evo-prop-summary", humanizeText(prop.plain_summary || "")));
 
+      if (prop.approval_issue) {
+        card.appendChild(el("p", "evo-prop-summary", prop.approval_issue));
+      }
+      const incubation = prop.proposal_kind === "new_tool_incubation";
+      if (incubation) {
+        card.appendChild(el("p", "evo-prop-summary", "本次只确认孵化材料。尚未运行自动化回归，签认不会启用工具。"));
+      } else {
+        const legacy = prop.gate_results?.regression_status === "legacy_unverified";
+        const note = legacy ? "历史记录缺少独立回归证明，暂停签认。" :
+          "本次未运行自动化回归套件，无独立回归通过证据。";
+        card.appendChild(el("p", "evo-prop-summary", note + "经营改善未验证。"));
+      }
       const details = el("details", "evo-details");
-      details.appendChild(el("summary", "", "查看回测依据与四道安全门禁"));
+      details.appendChild(el("summary", "", "查看回测依据与签认条件"));
       const ul = el("ul", "evo-gate-list");
       buildGateItems(prop).forEach((line) => {
         const li = el("li", "evo-gate-item");
-        li.appendChild(makeSvgIcon("check"));
+        // 这里也包含缺证据和未执行的检查，逐条按原意展示。
         li.appendChild(el("span", "", line));
         ul.appendChild(li);
       });
@@ -439,7 +460,8 @@
           noteInp.placeholder = "签认备注（可选，如：复核无误同意升级）";
           foot.appendChild(noteInp);
 
-          const approveBtn = el("button", "evo-btn evo-btn-primary evo-btn-sm", "同意升级并生效");
+          const approveBtn = el("button", "evo-btn evo-btn-primary evo-btn-sm",
+            incubation ? "确认孵化材料" : "同意升级并生效");
           approveBtn.type = "button";
           approveBtn.addEventListener("click", () => {
             handleApprove(prop.proposal_id, noteInp.value.trim());
@@ -521,6 +543,8 @@
 
         const tdApp = el("td");
         tdApp.appendChild(el("div", "evo-cell-main", pol.approved_by || "系统基线"));
+        if (pol.backtest_run_id) tdApp.appendChild(el("div", "evo-cell-sub", "依据 " + pol.backtest_run_id));
+        if (pol.review_note) tdApp.appendChild(el("div", "evo-cell-sub", pol.review_note));
         tdApp.appendChild(el("div", "evo-cell-sub", fmtDateTime(pol.approved_at)));
         tr.appendChild(tdApp);
 
@@ -620,7 +644,17 @@
 
         const tdGate = el("td");
         const gm = GATE_META[run.gate_status] || { text: run.gate_status || "—", cls: "evo-badge-neutral" };
-        tdGate.appendChild(el("span", `evo-badge ${gm.cls}`, gm.text));
+        if (run.is_latest_version === true) {
+          tdGate.appendChild(el("span", `evo-badge ${gm.cls}`, gm.text));
+        } else {
+          const label = run.is_latest_version === false ? "已被替代" : "历史版本待核";
+          tdGate.appendChild(el("span", "evo-badge evo-badge-neutral", label + "（原结论为" + gm.text + "）"));
+        }
+        const trace = el("details", "evo-details");
+        trace.appendChild(el("summary", "", "核对回测编号"));
+        trace.appendChild(el("div", "", run.run_id || "历史编号不详"));
+        if (run.supersedes_run_id) trace.appendChild(el("div", "", "上一版 " + run.supersedes_run_id));
+        tdGate.appendChild(trace);
         tr.appendChild(tdGate);
 
         tr.appendChild(el("td", "", humanizeText(run.summary || "—")));
@@ -644,7 +678,8 @@
       const runs = Array.isArray(card && card.recent_backtest_runs) ? card.recent_backtest_runs : [];
 
       const readyCount = proposals.filter((p) => p.status === "pending_human_promotion").length;
-      const blockedCount = proposals.filter((p) => p.status === "blocked_insufficient_data").length;
+      const paused = Array.isArray(card?.blocked_proposals) ? card.blocked_proposals : [];
+      const blockedCount = Number(card?.blocked_count ?? paused.length);
 
       bannerEl = el("div", "evo-banner hidden");
       bannerEl.setAttribute("role", "status");
@@ -672,7 +707,9 @@
         el(
           "p",
           "evo-subline",
-          "所有规则参数调整都必须先在历史账本上做严格时间切分赛马，再经老板显式签认才生效，并自带一键回滚锚点。",
+          "只比较预测表现，经营改善未验证。" +
+            (card?.regression_disclosure || "无独立自动化回归证据。") +
+            "规则调整须人工签认。",
         ),
       );
       hero.appendChild(heroMain);
@@ -740,7 +777,7 @@
         {
           lbl: "待老板拍板提案",
           val: String(readyCount),
-          sub: blockedCount > 0 ? `另有 ${blockedCount} 项样本不足已拦截` : "全部须人工签认后生效",
+          sub: blockedCount > 0 ? `另有 ${blockedCount} 项暂停签认` : "全部须人工签认后生效",
           accent: readyCount > 0,
         },
       ];
@@ -778,6 +815,12 @@
         const list = el("div", "evo-prop-list");
         proposals.forEach((p) => list.appendChild(buildProposalCard(p, canApprove, demo)));
         propSec.appendChild(list);
+      }
+      if (paused.length) {
+        const archived = el("details", "evo-details");
+        archived.appendChild(el("summary", "", `暂停签认 ${blockedCount} 项，显示最近 ${paused.length} 项`));
+        paused.forEach((p) => archived.appendChild(buildProposalCard(p, false, demo)));
+        propSec.appendChild(archived);
       }
       root.appendChild(propSec);
 

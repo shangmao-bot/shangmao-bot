@@ -29,6 +29,7 @@ from shangmao.auth.viewer import (
 )
 from shangmao.distill.calendar_noise import evaluate_store_noise_grace
 from shangmao.distill.contracts import FEEDBACK_CODES
+from shangmao.distill.feedback_evidence import purchase_evidence
 from shangmao.distill.quadrant_and_gaps import compute_recommendation_exclusions
 
 CARD_KINDS = ("store_churn", "peer_gap", "routine_replenish")
@@ -533,7 +534,7 @@ def compute_rep_anti_gaming_summary(
     session: Session, tenant_id: str, *, as_of_date: date
 ) -> list[dict[str, Any]]:
     """管理端防瞎点消音摘要：当日 `>=3` 次且消音占比 `>=60%`，或近 14 天点完
-    `stock_plenty` 后 7 天内该门店出现已确认付费销售单（证伪消音）→ 标记降权。"""
+    `stock_plenty` 后 7 天内同店同品存在可比付费净采购，标记降权。"""
     if not _table_exists(session, "distill_visit_card_feedbacks"):
         return []
 
@@ -541,7 +542,7 @@ def compute_rep_anti_gaming_summary(
     feedback_rows = (
         session.execute(
             text(
-                "SELECT feedback_id, rep_user_id, customer_id, card_kind,"
+                "SELECT feedback_id, rep_user_id, customer_id, product_id, card_kind,"
                 "       feedback_code, business_date"
                 " FROM distill_visit_card_feedbacks"
                 " WHERE tenant_id = :t AND business_date >= :since AND business_date <= :asof"
@@ -552,42 +553,24 @@ def compute_rep_anti_gaming_summary(
         .all()
     )
 
-    falsified_reps = {
-        r["rep_user_id"]
-        for r in session.execute(
-            text(
-                "SELECT DISTINCT f.rep_user_id FROM distill_visit_card_feedbacks f"
-                " WHERE f.tenant_id = :t AND f.feedback_code = 'stock_plenty'"
-                "   AND f.business_date >= :since AND f.business_date <= :asof"
-                "   AND EXISTS ("
-                "       SELECT 1 FROM std_sales_orders o"
-                "       WHERE o.tenant_id = f.tenant_id"
-                "         AND o.billing_customer_id = f.customer_id"
-                "         AND o.order_status = 'confirmed'"
-                "         AND NOT o.is_reversal"
-                "         AND o.business_date > f.business_date"
-                f"         AND o.business_date <= f.business_date + {_FALSIFY_WINDOW_DAYS}"
-                "         AND EXISTS ("
-                "           SELECT 1 FROM std_sales_order_lines l"
-                "           WHERE l.tenant_id = o.tenant_id AND l.order_id = o.order_id"
-                "             AND NOT l.is_free_gift"
-                "             AND l.trade_qty * l.trade_unit_price_cents > 0"
-                "         )"
-                "   )"
-            ),
-            {"t": tenant_id, "since": since, "asof": as_of_date},
-        )
-        .mappings()
-        .all()
-    }
-
-    # 幂等去重：按 (rep_user_id, customer_id, card_kind, business_date) 取最新一条反馈
+    # 幂等去重：按 (rep_user_id, customer_id, product_id, card_kind, business_date) 取最新一条，
+    # 避免同店同日同卡不同商品的反馈互相覆盖、抹掉真实同品采购反证。
     latest: dict[tuple[Any, ...], dict[str, Any]] = {}
     for r in feedback_rows:
-        key = (r["rep_user_id"], r["customer_id"], r["card_kind"], r["business_date"])
+        key = (
+            r["rep_user_id"],
+            r["customer_id"],
+            r["product_id"],
+            r["card_kind"],
+            r["business_date"],
+        )
         if key not in latest or r["feedback_id"] > latest[key]["feedback_id"]:
             latest[key] = dict(r)
 
+    evidence = purchase_evidence(
+        session, tenant_id, as_of_date, _FALSIFY_WINDOW_DAYS,
+        [r["feedback_id"] for r in latest.values() if r["feedback_code"] == "stock_plenty"],
+    )
     by_rep: dict[str, dict[str, Any]] = {}
     for row in latest.values():
         rep = row["rep_user_id"]
@@ -597,9 +580,15 @@ def compute_rep_anti_gaming_summary(
                 "rep_user_id": rep,
                 "day_count": 0,
                 "suppress_count": 0,
-                "falsified": rep in falsified_reps,
+                "same": 0, "other": 0, "unscoped": 0, "unknown_pack": 0,
             },
         )
+        if row["feedback_code"] == "stock_plenty":
+            same, other, unknown = evidence.get(row["feedback_id"], (False, False, False))
+            bucket["same"] += int(same)
+            bucket["other"] += int(other)
+            bucket["unknown_pack"] += int(unknown)
+            bucket["unscoped"] += int(row["product_id"] is None)
         if row["business_date"] == as_of_date:
             bucket["day_count"] += 1
             if row["feedback_code"] in _SUPPRESS_CODES:
@@ -616,7 +605,7 @@ def compute_rep_anti_gaming_summary(
             if day_count > 0
             else Decimal("0")
         )
-        falsified = bool(bucket["falsified"])
+        falsified = bool(bucket["same"])
         downgraded = falsified or (
             day_count >= _ANTI_GAMING_MIN_COUNT and ratio >= _ANTI_GAMING_SUPPRESS_RATIO
         )
@@ -628,7 +617,10 @@ def compute_rep_anti_gaming_summary(
                 "total_feedback_count": day_count,
                 "muted_feedback_count": suppress_count,
                 "muted_feedback_ratio": float(ratio),
-                "contradicted_stock_plenty_count": int(falsified),
+                "contradicted_stock_plenty_count": bucket["same"],
+                "other_product_clue_count": bucket["other"],
+                "unknown_pack_count": bucket["unknown_pack"],
+                "unscoped_stock_plenty_count": bucket["unscoped"],
                 "anti_gaming_downgraded": downgraded,
                 # 既有键（保持全部既有单测兼容）
                 "day_count": day_count,

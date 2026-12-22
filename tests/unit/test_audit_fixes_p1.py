@@ -142,11 +142,36 @@ class TestCase08CrossBatchAllocation:
             assert rows == [120_00, 180_00]
 
 
+def _cover_november(session, tenant_id: str, tag: str) -> None:
+    bid = int(
+        session.execute(
+            text(
+                "INSERT INTO sync_batches"
+                " (tenant_id, data_cutoff_at, exporter_name, batch_hash)"
+                " VALUES (:t, '2026-11-30T23:59:59+08:00', 'audit', :h)"
+                " RETURNING batch_id"
+            ),
+            {"t": tenant_id, "h": f"cov-nov-{tag}-{tenant_id}"},
+        ).scalar_one()
+    )
+    session.execute(
+        text(
+            "INSERT INTO sync_batch_coverage"
+            " (tenant_id, batch_id, domain, business_date, status, reason)"
+            " SELECT :t, :b, d, day::date, 'complete', 'full Nov coverage'"
+            " FROM (VALUES ('sales_lines'), ('returns')) AS domains(d)"
+            " CROSS JOIN generate_series(DATE '2026-11-01', DATE '2026-11-30', '1 day') AS day"
+        ),
+        {"t": tenant_id, "b": bid},
+    )
+
+
 class TestCase09MissingCost:
     def test_gp1_excludes_missing_cost_line(self, seed):
         case09_tables = {**deepcopy(G.CASE_09_MISSING_COST_DEGRADE["tables"]), "returns": []}
         _import(seed, case09_tables, "aud-09")
         with seed.session() as s:
+            _cover_november(s, seed.tenant_id, "case09")
             assert metrics.net_sales_cents(s, seed.tenant_id,
                                            "2026-11-01", "2026-12-01") == 200_00
             gp1, missing, missing_rev = metrics.gross_profit_one_cents(
@@ -157,15 +182,18 @@ class TestCase09MissingCost:
             frozen = s.execute(text(
                 "SELECT value_cents, cost_coverage FROM metric_frozen_snapshots"
                 " WHERE tenant_id = :t"), {"t": seed.tenant_id}).one()
-            assert frozen == (
-                0,
-                {
-                    "missing_cost_lines": 1,
-                    "excluded_revenue_cents": 200_00,
-                    "covered_cost_lines": 0,
-                    "all_cost_missing": True,
-                },
-            )
+            assert frozen[0] == 0
+            cov = dict(frozen[1])
+            period_cov = cov.pop("period_coverage")
+            assert cov == {
+                "missing_cost_lines": 1,
+                "excluded_revenue_cents": 200_00,
+                "covered_cost_lines": 0,
+                "all_cost_missing": True,
+            }
+            assert period_cov["start"] == "2026-11-01"
+            assert period_cov["end"] == "2026-12-01"
+            assert len(period_cov["coverage_ids"]) == 60
 
 
 class TestCaseBackfillAndFreeze:
@@ -196,6 +224,7 @@ class TestCaseBackfillAndFreeze:
             s.commit()
         assert any("S-9" in d for d in summary.backfill_diffs)  # 识别出原单差异
         with seed.session() as s:
+            _cover_november(s, seed.tenant_id, "backfill")
             # 标准层不静默改：仍为 500，差异待人核
             assert metrics.net_sales_cents(s, seed.tenant_id,
                                            "2026-11-01", "2026-12-01") == 500_00

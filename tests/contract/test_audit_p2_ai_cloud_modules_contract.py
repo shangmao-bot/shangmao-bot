@@ -155,8 +155,8 @@ def _seed_bleed_and_churn_tenant(admin_engine, tid: str, as_of: date) -> tuple[i
         s.execute(
             text(
                 "INSERT INTO std_ar_snapshots"
-                " (tenant_id, snapshot_date, customer_id, balance_cents)"
-                " VALUES (:t, :sd, :cid, 88000)"
+                " (tenant_id, snapshot_date, customer_id, balance_cents, snapshot_scope)"
+                " VALUES (:t, :sd, :cid, 88000, 'full')"
             ),
             {"t": tid, "sd": as_of, "cid": cid},
         )

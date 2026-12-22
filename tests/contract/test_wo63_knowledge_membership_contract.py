@@ -17,6 +17,7 @@ from shangmao.api import advisor_harness as H
 from shangmao.api import advisor_knowledge as K
 from shangmao.api.app import create_app
 from shangmao.api.cockpit_assets import COCKPIT_BUILD_HEADER, get_cockpit_build_hash
+from shangmao.updater import trust as updater_trust
 from tests.contract.test_wo60_advisor_harness_contract import STATUS_PATH, _login
 from tests.contract.test_zk1_channel import _seed_channel_tenant
 from tests.unit.test_wo60_advisor_harness_unit import (
@@ -70,7 +71,7 @@ def _ticket(
     signature = private_key.sign(payload_bytes)
     payload_b64 = base64.urlsafe_b64encode(payload_bytes).decode().rstrip("=")
     sig_b64 = base64.urlsafe_b64encode(signature).decode().rstrip("=")
-    return f"zkm1.wo63-task5-contract.{payload_b64}.{sig_b64}"
+    return f"zkm1.{updater_trust.OFFICIAL_MEMBERSHIP_KEY_ID}.{payload_b64}.{sig_b64}"
 
 
 def test_legacy_migration_uses_server_side_instance_binding(
@@ -79,9 +80,10 @@ def test_legacy_migration_uses_server_side_instance_binding(
     monkeypatch.delenv("SMB_ZERO_EGRESS", raising=False)
     private_key = Ed25519PrivateKey.generate()
     public_key = private_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
-    monkeypatch.setenv(
-        "SMB_EXTRA_TRUSTED_PUBKEY",
-        "wo63-task5-contract:" + base64.b64encode(public_key).decode(),
+    monkeypatch.setitem(
+        updater_trust.OFFICIAL_TRUSTED_PUBKEYS,
+        updater_trust.OFFICIAL_MEMBERSHIP_KEY_ID,
+        base64.b64encode(public_key).decode(),
     )
     tid = f"t_wo63_task5_{uuid.uuid4().hex[:8]}"
     info = _seed_channel_tenant(admin_engine, tid, cloud_enabled=True, byok_enabled=True)

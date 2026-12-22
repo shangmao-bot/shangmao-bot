@@ -614,6 +614,31 @@ def _run_open_cockpit_cmd(args: argparse.Namespace, parser: argparse.ArgumentPar
         parser.exit(2, f"生成本机驾驶舱直达入口失败：{exc}\n")
 
     enter_url = f"http://{host}:{port}/local-enter?t={quote(ticket.raw_token, safe='')}"
+
+    shortcut_payload: dict[str, Any] | None = None
+    shortcut_warning: str | None = None
+    from shangmao.desktop_shortcut import (
+        DEFAULT_SHORTCUT_NAME,
+        create_cockpit_shortcut,
+        should_auto_create_shortcut,
+    )
+
+    no_shortcut = bool(getattr(args, "no_shortcut", False))
+    shortcut_dir = getattr(args, "shortcut_dir", None)
+    shortcut_name = str(getattr(args, "shortcut_name", DEFAULT_SHORTCUT_NAME) or "")
+    if should_auto_create_shortcut(no_shortcut=no_shortcut, explicit_output_dir=shortcut_dir):
+        try:
+            sc_res = create_cockpit_shortcut(
+                host=host,
+                port=port,
+                name=shortcut_name or DEFAULT_SHORTCUT_NAME,
+                output_dir=shortcut_dir,
+                config_dir=runtime_dir,
+            )
+            shortcut_payload = sc_res.to_public_dict()
+        except Exception as exc:
+            shortcut_warning = f"自动生成桌面快捷方式失败（不影响本次打开看板）：{exc}"
+
     browser_opened = False
     if not bool(getattr(args, "no_open", False)):
         if sys.platform == "win32" and hasattr(os, "startfile"):
@@ -637,6 +662,8 @@ def _run_open_cockpit_cmd(args: argparse.Namespace, parser: argparse.ArgumentPar
         "expires_at": ticket.expires_at.isoformat(),
         "browser_opened": browser_opened,
         "enter_url": enter_url,
+        "shortcut": shortcut_payload,
+        "shortcut_warning": shortcut_warning,
     }
     if getattr(args, "json", False):
         print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -649,12 +676,58 @@ def _run_open_cockpit_cmd(args: argparse.Namespace, parser: argparse.ArgumentPar
         print(f"PASS  {action}（tenant={payload['tenant_id']}, user={payload['username']}）")
         if payload["credentials_file"]:
             print(f"      凭据备份（仅本机 0600 可读）：{payload['credentials_file']}")
+        if shortcut_payload is not None:
+            print(f"      已生成桌面快捷方式（啄客 Logo）：{shortcut_payload['shortcut_path']}")
+            if shortcut_payload["shortcut_path"] != shortcut_payload["launcher_html_path"]:
+                print(f"      本地智能入口网页：{shortcut_payload['launcher_html_path']}")
+            if not shortcut_payload["icon_applied"]:
+                print(f"      图标提示：{shortcut_payload['icon_note']}")
+        elif shortcut_warning:
+            print(f"      提示：{shortcut_warning}")
         if getattr(args, "no_open", False):
             print(f"      直达链接（{payload['ttl_seconds']} 秒内有效，用完即作废）：{enter_url}")
         elif browser_opened:
             print("      已请求系统原生浏览器打开看板。")
         else:
             parser.exit(2, "未能打开浏览器，请检查默认浏览器后重新运行 smb open-cockpit。\n")
+    return 0
+
+
+def _run_create_shortcut_cmd(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    """在桌面（或指定目录）生成带啄客 Logo 的本地联网看板快捷方式。"""
+    from shangmao.desktop_shortcut import (
+        DEFAULT_COCKPIT_ROUTE,
+        DEFAULT_SHORTCUT_NAME,
+        ShortcutError,
+        create_cockpit_shortcut,
+    )
+
+    try:
+        res = create_cockpit_shortcut(
+            host=str(getattr(args, "host", "127.0.0.1") or "127.0.0.1"),
+            port=int(getattr(args, "port", 8000)),
+            route=str(getattr(args, "path", DEFAULT_COCKPIT_ROUTE) or DEFAULT_COCKPIT_ROUTE),
+            target_url=getattr(args, "url", None),
+            name=str(getattr(args, "name", DEFAULT_SHORTCUT_NAME) or DEFAULT_SHORTCUT_NAME),
+            output_dir=getattr(args, "output_dir", None),
+            config_dir=getattr(args, "config_dir", None),
+            shortcut_format=str(getattr(args, "format", "auto") or "auto"),
+            apply_icon=not bool(getattr(args, "no_icon", False)),
+        )
+    except (ShortcutError, OSError, ValueError) as exc:
+        parser.exit(2, f"生成桌面快捷方式失败：{exc}\n")
+
+    payload = res.to_public_dict()
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"PASS  已生成啄客AI 看板快捷方式：{res.shortcut_path}")
+        if res.shortcut_path != res.launcher_html_path:
+            print(f"      本地智能入口网页：{res.launcher_html_path}")
+        print(f"      连接地址：{res.target_url}")
+        print(f"      图标状态：{res.icon_note}")
+        if not res.used_desktop and getattr(args, "output_dir", None) is None:
+            print("      提示：未检测到系统桌面目录，已保存至实例 shortcuts 目录。")
     return 0
 
 

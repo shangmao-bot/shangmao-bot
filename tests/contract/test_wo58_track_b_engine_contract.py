@@ -94,16 +94,26 @@ def _order(
 
 def _line(
     db: Session, tid: str, oid: int, pid: int, qty: int, price: int, cost: int
-) -> None:
-    db.execute(
-        text(
-            "INSERT INTO std_sales_order_lines (tenant_id, order_id, product_id,"
-            " trade_unit, trade_qty, trade_unit_price_cents, base_unit, base_qty,"
-            " unit_cost_cents, cost_amount_cents, is_free_gift)"
-            " VALUES (:t, :oid, :pid, '箱', :qty, :price, '箱', :qty, :cost, :cost_amt, FALSE)"
-        ),
-        {"t": tid, "oid": oid, "pid": pid, "qty": qty, "price": price, "cost": cost,
-         "cost_amt": cost * qty},
+) -> int:
+    return int(
+        db.scalar(
+            text(
+                "INSERT INTO std_sales_order_lines (tenant_id, order_id, product_id,"
+                " trade_unit, trade_qty, trade_unit_price_cents, base_unit, base_qty,"
+                " unit_cost_cents, cost_amount_cents, is_free_gift)"
+                " VALUES (:t, :oid, :pid, '箱', :qty, :price, '箱', :qty, :cost, :cost_amt, FALSE)"
+                " RETURNING line_id"
+            ),
+            {
+                "t": tid,
+                "oid": oid,
+                "pid": pid,
+                "qty": qty,
+                "price": price,
+                "cost": cost,
+                "cost_amt": cost * qty,
+            },
+        )
     )
 
 
@@ -121,14 +131,23 @@ def _return(db: Session, tid: str, bid: int, cid: int, d: str, kind: str, doc: s
     )
 
 
-def _return_line(db: Session, tid: str, rid: int, pid: int, qty: int, price: int) -> None:
+def _return_line(
+    db: Session,
+    tid: str,
+    rid: int,
+    pid: int,
+    qty: int,
+    price: int,
+    *,
+    source_line_id: int | None = None,
+) -> None:
     db.execute(
         text(
             "INSERT INTO std_return_lines (tenant_id, return_id, product_id, trade_unit,"
-            " trade_qty, trade_unit_price_cents, base_unit, base_qty)"
-            " VALUES (:t, :rid, :pid, '箱', :qty, :price, '箱', :qty)"
+            " trade_qty, trade_unit_price_cents, base_unit, base_qty, source_line_id)"
+            " VALUES (:t, :rid, :pid, '箱', :qty, :price, '箱', :qty, :src_lid)"
         ),
-        {"t": tid, "rid": rid, "pid": pid, "qty": qty, "price": price},
+        {"t": tid, "rid": rid, "pid": pid, "qty": qty, "price": price, "src_lid": source_line_id},
     )
 
 
@@ -149,11 +168,11 @@ def test_return_kind_rebate_discount_not_counted_as_goods_return(admin_engine, a
         bid = _batch(db, tid)
         pid = _product(db, tid, "冰红茶", 500)
         cid = _customer(db, tid, "城东便利店", "便利店")
-        oid = _order(db, tid, bid, cid, "2026-10-05", _ROUTE, "SO-1")
-        _line(db, tid, oid, pid, 10, 1000, 500)
-        rid1 = _return(db, tid, bid, cid, "2026-11-01", "goods_return", "RT-1")
-        _return_line(db, tid, rid1, pid, 2, 1000)
-        rid2 = _return(db, tid, bid, cid, "2026-11-02", "rebate_discount", "RT-2")
+        oid = _order(db, tid, bid, cid, "2026-11-01", _ROUTE, "SO-1")
+        sale_lid = _line(db, tid, oid, pid, 10, 1000, 500)
+        rid1 = _return(db, tid, bid, cid, "2026-11-05", "goods_return", "RT-1")
+        _return_line(db, tid, rid1, pid, 2, 1000, source_line_id=sale_lid)
+        rid2 = _return(db, tid, bid, cid, "2026-11-06", "rebate_discount", "RT-2")
         _return_line(db, tid, rid2, pid, 50, 1000)
         db.commit()
 

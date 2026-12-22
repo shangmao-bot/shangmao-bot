@@ -24,7 +24,7 @@ import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
@@ -33,6 +33,8 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from shangmao.finance.v2_wave1 import audit_voucher_conservation
+from shangmao.reconcile.calendar_evidence import calendar_evidence
+from shangmao.reconcile.metrics import gross_profit_one_cents, net_sales_cents
 
 if TYPE_CHECKING:
     from shangmao.eval_v2.toggle_and_holdout import LocalHoldoutEvalReport
@@ -548,12 +550,86 @@ def _percentile_nearest_rank(values: Sequence[int], pct: int) -> int:
     return ordered[idx]
 
 
+def _month_gate(
+    session: Session, tenant: str, period: str, start: date, last: date,
+    reported_net_sales_cents: int | None,
+) -> ShadowRunGateItem:
+    """检查同月同截点的原始冻结凭据。后补覆盖不能追认旧局部冻结。"""
+    params = {"t": tenant, "p": period}
+    frozen = {
+        row.metric_name: row for row in session.execute(text("""
+            SELECT metric_name,value_cents,cutoff_at,cost_coverage FROM metric_frozen_snapshots
+            WHERE tenant_id=:t AND period=:p AND metric_name IN ('net_sales','gross_profit_one')
+        """), params)
+    }
+    issues: list[str] = []
+    failures: list[str] = []
+    ps, pe = str(start), str(last + timedelta(days=1))
+    cal = calendar_evidence(session, tenant, ps, pe)
+    issues.extend(cal.issues)
+    if len({r.cutoff_at for r in frozen.values()}) > 1:
+        issues.append("两项冻结的截数时间不一致")
+    for metric in ("net_sales", "gross_profit_one"):
+        row = frozen.get(metric)
+        if row is None:
+            issues.append(f"缺冻结指标 {metric}")
+            continue
+        meta = row.cost_coverage if isinstance(row.cost_coverage, dict) else {}
+        if cal.issues or meta.get("period_coverage") != cal.proof():
+            issues.append(f"{metric} 冻结时整月覆盖未证实或版本已变化")
+            continue
+        if metric == "gross_profit_one":
+            gp, missing, _ = gross_profit_one_cents(session, tenant, ps, pe)
+            if missing or meta.get("missing_cost_lines") != 0:
+                issues.append("毛利一存在待核成本")
+            if row.value_cents != gp:
+                issues.append("毛利一与当前账套不一致，须披露重算")
+        else:
+            if reported_net_sales_cents is not None:
+                if type(reported_net_sales_cents) is not int:
+                    raise ValueError("独立净销控制数须为整数分")
+                delta = row.value_cents - reported_net_sales_cents
+                if delta:
+                    failures.append(f"独立净销差异 {delta} 分")
+            elif meta.get("independent_match") is not True:
+                issues.append("缺进场独立净销控制数")
+            if row.value_cents != net_sales_cents(session, tenant, ps, pe):
+                issues.append("净销与当前账套不一致，须披露重算")
+    unexplained = session.execute(text("""
+        SELECT diff_id,metric_name,new_value_cents-old_value_cents AS delta
+        FROM metric_recalc_diffs WHERE tenant_id=:t AND period=:p
+          AND old_value_cents<>new_value_cents
+          AND COALESCE(array_length(changed_doc_ids,1),0)=0
+          AND COALESCE(array_length(changed_doc_refs,1),0)=0 ORDER BY diff_id
+    """), params).all()
+    failures.extend(
+        f"未解释差异 #{d.diff_id} {d.metric_name} {d.delta} 分" for d in unexplained
+    )
+    vouchers = audit_voucher_conservation(session, tenant, period=period)
+    if not vouchers.audited_voucher_count:
+        issues.append("缺当期凭证")
+    failures.extend(
+        f"凭证 {v.voucher_no} 不平，差额 {v.delta_cents} 分" for v in vouchers.imbalanced_vouchers
+    )
+    failures.extend(f"凭证 {v.voucher_no} 待核" for v in vouchers.indeterminate_vouchers)
+    return ShadowRunGateItem(
+        gate_id="gate_01_reconcile_and_voucher",
+        title="完整月对平与凭据守恒",
+        status="failed" if failures else "insufficient_data" if issues else "passed",
+        observed=(f"当期必需冻结指标 {len(frozen)}/2，凭证 {vouchers.audited_voucher_count} 张，"
+                  f"未解释差异 {len(unexplained)} 条"),
+        threshold="整月双指标同版、独立净销核平、凭证至少一张且全部平衡、无未解释差异",
+        detail="，".join(failures + issues) or "当期双指标与独立净销核对完成，凭证全平",
+    )
+
+
 def evaluate_shadow_run_acceptance_db(
     session: Session,
     tenant_id: str,
     *,
     period: str,
     blind_ab_report: BlindABEvaluationReport | None = None,
+    reported_net_sales_cents: int | None = None,
 ) -> ShadowRunAcceptanceReport:
     """从真实 PG 账套汇总 V2-WO-05 全量影子运行验收指标（绝不在空库上假通过）。"""
     t_id, _role, _user = _require_rls_admin(session, tenant_id)
@@ -568,84 +644,7 @@ def evaluate_shadow_run_acceptance_db(
     disclosures: list[str] = []
 
     # 门禁 1：完整月财务冻结对平与凭证守恒（未解释差异=0 且 凭证不平/待核=0）
-    frozen_cnt = int(
-        session.execute(
-            text(
-                "SELECT COUNT(*) FROM metric_frozen_snapshots "
-                "WHERE tenant_id = :t AND period = :p"
-            ),
-            {"t": t_id, "p": period},
-        ).scalar()
-        or 0
-    )
-    unexplained_diffs = int(
-        session.execute(
-            text(
-                "SELECT COUNT(*) FROM metric_recalc_diffs "
-                "WHERE tenant_id = :t AND period = :p "
-                "  AND old_value_cents <> new_value_cents "
-                "  AND COALESCE(array_length(changed_doc_ids, 1), 0) = 0 "
-                "  AND COALESCE(array_length(changed_doc_refs, 1), 0) = 0"
-            ),
-            {"t": t_id, "p": period},
-        ).scalar()
-        or 0
-    )
-    voucher_rep = audit_voucher_conservation(session, t_id, period=period)
-    imbal_cnt = len(voucher_rep.imbalanced_vouchers)
-    indet_cnt = len(voucher_rep.indeterminate_vouchers)
-    if frozen_cnt == 0:
-        gates.append(
-            ShadowRunGateItem(
-                gate_id="gate_01_reconcile_and_voucher",
-                title="完整月对平与凭据守恒",
-                status="insufficient_data",
-                observed=(
-                    f"本期冻结快照 0 条，当期带凭证台账 {voucher_rep.audited_voucher_count} 张"
-                ),
-                threshold="当期冻结快照 >=1 且 当期凭证 >=1 且 未解释差异=0 且 不平/待核=0",
-                detail="本期尚未形成月结冻结快照，严禁凭历史凭证或空库假放行",
-            )
-        )
-    elif unexplained_diffs > 0 or imbal_cnt > 0 or indet_cnt > 0:
-        gates.append(
-            ShadowRunGateItem(
-                gate_id="gate_01_reconcile_and_voucher",
-                title="完整月对平与凭据守恒",
-                status="failed",
-                observed=(
-                    f"未解释差异 {unexplained_diffs} 条，当期凭证不平 {imbal_cnt} 张，"
-                    f"待核 {indet_cnt} 张"
-                ),
-                threshold="均为 0",
-                detail="存在未解释月结差异或凭证守恒异常，拒绝放行",
-            )
-        )
-    elif voucher_rep.audited_voucher_count == 0:
-        gates.append(
-            ShadowRunGateItem(
-                gate_id="gate_01_reconcile_and_voucher",
-                title="完整月对平与凭据守恒",
-                status="insufficient_data",
-                observed=f"当期冻结快照 {frozen_cnt} 条，但当期带凭证费用台账 0 张",
-                threshold="当期冻结快照 >=1 且 当期凭证 >=1 且 未解释差异=0 且 不平/待核=0",
-                detail="本期无可供守恒核验的凭证记录，拒绝空凭证假放行",
-            )
-        )
-    else:
-        gates.append(
-            ShadowRunGateItem(
-                gate_id="gate_01_reconcile_and_voucher",
-                title="完整月对平与凭据守恒",
-                status="passed",
-                observed=(
-                    f"当期冻结快照 {frozen_cnt} 条，"
-                    f"当期凭证 {voucher_rep.audited_voucher_count} 张全平，未解释差异 0"
-                ),
-                threshold="当期冻结快照 >=1 且 当期凭证 >=1 且 未解释差异=0 且 不平/待核=0",
-                detail="月结重算差异均可追溯原单，当期凭证分摊守恒零异常",
-            )
-        )
+    gates.append(_month_gate(session, t_id, period, start_dt, end_dt, reported_net_sales_cents))
 
     # 门禁 2 & 3：严格按历史月结截止日（:e，Asia/Shanghai）冻结分子分母，
     # 并纳入上期遗留未关闭积压（due_date < :s 且进入本期时尚未关闭），防跨月事后回填虚高

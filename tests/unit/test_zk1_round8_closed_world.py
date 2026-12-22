@@ -8,6 +8,8 @@ from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from shangmao.api import advisor_router, ai_advisor, cloud_advisor, output_verifier
 from shangmao.api.cockpit_schemas import AdvisorChatResponse, AdvisorMetric, AdvisorSignal
 from shangmao.eval_v2.engine import deterministic_reference_responder, generate_eval_suite
@@ -163,7 +165,11 @@ process.stdout.write(JSON.stringify(out));
         ) == exp_u, (ok_u, got_v)
 
 
-def test_zk1_r8_true_closed_world_currency_passive_causal_unitless_stored_and_cleanroom() -> None:
+def test_zk1_r8_true_closed_world_currency_passive_causal_unitless_stored_and_cleanroom(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 本用例使用内存 _Spy 校验闭世界润色边界，不受外层沙箱 SMB_ZERO_EGRESS 干扰
+    monkeypatch.delenv("SMB_ZERO_EGRESS", raising=False)
     """DS-R7-1/M2 + R7-03..10 + OPUS-RL3：真闭合币种、被动因果、无单位缓存与洁净室。"""
     world_currencies = (
         "南非兰特",

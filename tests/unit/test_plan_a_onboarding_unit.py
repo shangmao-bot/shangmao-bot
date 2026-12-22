@@ -171,6 +171,8 @@ def test_config_port_conflict_and_password_url_encoding(
 
 
 def test_http_fetch_fakeip_and_proxy_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 本用例使用 MockTransport 校验代理重定向与 SSRF 策略，不受外层沙箱 SMB_ZERO_EGRESS 干扰
+    monkeypatch.delenv("SMB_ZERO_EGRESS", raising=False)
     # 1) 非 443 端口一律拒绝
     with pytest.raises(UnsafeSourceUrlError, match="443"):
         validate_https_source_url("https://github.com:8443/shangmao-bot/shangmao-bot")
@@ -380,6 +382,9 @@ def test_app_updater_pip_missing_stops_before_migration(
 
     import httpx
 
+    # 本用例使用 MockTransport 校验缺 pip 时停在迁移前，不受外层沙箱 SMB_ZERO_EGRESS 干扰
+    monkeypatch.delenv("SMB_ZERO_EGRESS", raising=False)
+
     priv, pub = generate_ed25519_keypair()
     wheel_bytes = b"PK\x03\x04wheel-missing-pip"
     wheel_url = "https://releases.shangmao-demo.example/shangmao_bot-2.9.0-py3-none-any.whl"
@@ -521,14 +526,67 @@ def test_preflight_script_json_output() -> None:
     reason="仅在含内部发版打包脚本的研发仓运行",
 )
 def test_public_tree_preflight_public_agents_and_release_bundle(tmp_path: Path) -> None:
-    from scripts.build_public_tree import PUBLIC_AGENTS_MARKER
+    import shutil
+
+    from scripts.build_public_tree import (
+        PUBLIC_AGENTS_MARKER,
+        PUBLIC_DIRS,
+        PUBLIC_FILES,
+        ROOT_MAPPINGS,
+    )
     from scripts.build_public_tree import build as build_public_tree
     from scripts.build_release_manifests import build_release_bundle
     from scripts.check_public_surface import check as check_public_surface
 
     # 1) 验证 build_public_tree 产出公开版 AGENTS.md / CLAUDE.md / preflight 且零敏感泄露
     out_tree = tmp_path / "pub_tree"
-    build_public_tree(out_tree, allow_dirty=True, repo_root=REPO_ROOT)
+    source_repo = REPO_ROOT
+    if not (REPO_ROOT / ".git").exists():
+        # 在无 .git 的隔离导出快照（如 AIQA 沙箱）中，基于当前公开面文件构建临时隔离 git 索引
+        snap_repo = tmp_path / "snap_repo"
+        snap_repo.mkdir()
+        skip_names = {
+            ".git",
+            ".venv",
+            "__pycache__",
+            ".mypy_cache",
+            ".pytest_cache",
+            ".ruff_cache",
+            "private",
+            "token_cache",
+            "snapshots",
+        }
+
+        def _ignore(_src: str, names: list[str]) -> set[str]:
+            return {
+                n
+                for n in names
+                if n in skip_names
+                or n == ".env"
+                or n.startswith(".env.")
+                or n.endswith(".pyc")
+            }
+
+        for dname in PUBLIC_DIRS:
+            src_dir = REPO_ROOT / dname
+            if src_dir.is_dir():
+                shutil.copytree(src_dir, snap_repo / dname, symlinks=False, ignore=_ignore)
+        for rel in (*PUBLIC_FILES, *ROOT_MAPPINGS.keys(), "AGENTS.md"):
+            src_f = REPO_ROOT / rel
+            if src_f.is_file():
+                dst_f = snap_repo / rel
+                dst_f.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_f, dst_f)
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"}
+        }
+        subprocess.run(["git", "init", "-q"], cwd=snap_repo, env=clean_env, check=True)
+        subprocess.run(["git", "add", "-A"], cwd=snap_repo, env=clean_env, check=True)
+        source_repo = snap_repo
+
+    build_public_tree(out_tree, allow_dirty=True, repo_root=source_repo)
     for req in (
         "AGENTS.md",
         "CLAUDE.md",

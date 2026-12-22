@@ -119,6 +119,8 @@ def test_v166_old_cached_js_zero_credit_chat_graded_409_and_paid_job_exempt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """旧缓存 JS 缺/错版本头时：聊天降本机 0 分、写接口 409、只读与取已付费结果永不 409。"""
+    # 本用例使用内存 TestClient 与 monkeypatch 校验旧缓存降级路由，不受外层沙箱 SMB_ZERO_EGRESS 干扰
+    monkeypatch.delenv("SMB_ZERO_EGRESS", raising=False)
     app = create_app()
     client = TestClient(app)
     viewer = _boss_viewer()
@@ -318,8 +320,12 @@ def test_v166_old_cached_js_zero_credit_chat_graded_409_and_paid_job_exempt(
     assert r_poll.json()["status"] == "ready"
 
 
-def test_v166_resolve_live_tariffs_and_dynamic_daily_cap() -> None:
+def test_v166_resolve_live_tariffs_and_dynamic_daily_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """支持按阶段热调扣分单价，且非法值安全回退默认单价。"""
+    # 本用例使用内存夹具校验动态单价与日上限逻辑，不受外层沙箱 SMB_ZERO_EGRESS 干扰
+    monkeypatch.delenv("SMB_ZERO_EGRESS", raising=False)
     assert cloud_advisor.resolve_live_tariffs(None) == {"standard": 20, "expert": 50}
     assert cloud_advisor.resolve_live_tariffs({"tariff": {"standard": 10, "expert": 30}}) == {
         "standard": 10,

@@ -4,7 +4,7 @@
 1. 严格时间切分防未来泄露：历史回测强校验 observation_date <= cutoff_date < outcome_date；
 2. 缺样本不假通过：回测样本不足 min_samples 一律返回 gate_status='insufficient_data'；
 3. 零自动写回生产：AI 仅产出 status='pending_human_promotion' 的候选案例与阈值提案，
-   必须通过四道硬门禁 + 人工显式签认（approved_by）并留存 rollback_to_version 才可晋级；
+   回测与学习包检查之外，须披露未执行回归测试，并经人工签认和留存回滚锚点才可晋级；
 4. 候选案例强制脱敏、usage='hypothesis_only'、is_fact_override=False，绝不覆盖账本数字。
 """
 
@@ -441,13 +441,17 @@ class TimeSplitBacktestItem:
     item_id: str
     observation_date: date
     outcome_date: date
-    ground_truth_fault_stage: str
-    ground_truth_should_act: bool
+    ground_truth_fault_stage: str | None
+    ground_truth_should_act: bool | None
     baseline_fault_stage: str
     baseline_acted: bool
     candidate_fault_stage: str
     candidate_acted: bool
-    candidate_outcome_improved: bool
+    candidate_outcome_improved: bool | None = None
+    baseline_outcome_improved: bool | None = None
+    # 原有调用的 acted 指示已经行动。回测影子策略时显式区分建议和实际执行。
+    baseline_action_taken: bool | None = None
+    candidate_action_taken: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -457,10 +461,18 @@ class PolicyBacktestMetrics:
     false_positive_rate: Decimal | None
     restraint_accuracy: Decimal | None
     action_effectiveness: Decimal | None
+    acted_count: int = 0
+    observed_outcome_count: int = 0
+    improved_count: int = 0
+    effect_denominator: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "total_samples": self.total_samples,
+            "acted_count": self.acted_count,
+            "observed_outcome_count": self.observed_outcome_count,
+            "improved_count": self.improved_count,
+            "effect_denominator": self.effect_denominator,
             "fault_precision": (
                 str(self.fault_precision) if self.fault_precision is not None else None
             ),
@@ -494,6 +506,10 @@ class TimeSplitBacktestReport:
     regime_break_detected: bool = False
     candidate_strategy_id: str | None = None
     baseline_strategy_id: str | None = None
+    action_comparison: str = "not_comparable"
+    require_action_effectiveness: bool = False
+    unknown_truth_count: int = 0
+    pending_outcome_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -501,6 +517,10 @@ class TimeSplitBacktestReport:
             "cutoff_date": self.cutoff_date.isoformat(),
             "min_samples": self.min_samples,
             "sample_count": self.sample_count,
+            "action_comparison": self.action_comparison,
+            "require_action_effectiveness": self.require_action_effectiveness,
+            "unknown_truth_count": self.unknown_truth_count,
+            "pending_outcome_count": self.pending_outcome_count,
             "gate_status": self.gate_status,
             "baseline_metrics": self.baseline_metrics.to_dict(),
             "candidate_metrics": self.candidate_metrics.to_dict(),
@@ -528,8 +548,11 @@ def run_time_split_backtest(
     metric_scope: MetricScope = "item",
     regime_break_detected: bool = False,
     rolling_walk_forward: bool = False,
+    as_of_date: date | None = None,
+    require_action_effectiveness: bool = False,
 ) -> TimeSplitBacktestReport:
     """严格时间切分历史滚动回测：与 eval_v2.rolling_backtest 共用时间边界与断点熔断内核。"""
+
     def _eval_it(it: TimeSplitBacktestItem) -> None:
         if rolling_walk_forward:
             if it.observation_date > cutoff_date:
@@ -554,18 +577,46 @@ def run_time_split_backtest(
     for it in items:
         _eval_it(it)
 
-    n = len(items)
+    due = [it for it in items if as_of_date is None or it.outcome_date <= as_of_date]
+    labelled = [
+        it
+        for it in due
+        if it.ground_truth_fault_stage not in (None, "", "pending_verification")
+        and it.ground_truth_should_act is not None
+    ]
+    n = len(labelled)
+    pending = len(items) - len(due)
+    unknown = len(due) - n
+    # 预测动作、实际执行与结果证据分别计数。两侧须是同一批样本，不能用各自
+    # 有记录的子集相除。未行动、未到期和无结果都不能自动算未改善。
+    acted = [0, 0]
+    known = [0, 0]
+    improved = [0, 0]
+    paired = 0
+    for it in due:
+        both = True
+        for side, (predicted, taken, result) in enumerate(
+            (
+                (it.baseline_acted, it.baseline_action_taken, it.baseline_outcome_improved),
+                (it.candidate_acted, it.candidate_action_taken, it.candidate_outcome_improved),
+            )
+        ):
+            if not (predicted if taken is None else taken):
+                both = False
+                continue
+            acted[side] += 1
+            if not isinstance(result, bool):
+                both = False
+                continue
+            known[side] += 1
+            improved[side] += int(result)
+        paired += int(both)
+    comparable = paired > 0 and paired == acted[0] == acted[1] and pending == 0
+    comparison = "comparable" if comparable else "not_comparable"
 
     def _compute(is_candidate: bool) -> PolicyBacktestMetrics:
-        if n == 0:
-            return PolicyBacktestMetrics(0, None, None, None, None)
-        fault_hits = 0
-        no_act_total = 0
-        false_pos = 0
-        restraint_hits = 0
-        acted_total = 0
-        improved_hits = 0
-        for it in items:
+        fault_hits = no_act_total = false_pos = restraint_hits = 0
+        for it in labelled:
             pred_stage = it.candidate_fault_stage if is_candidate else it.baseline_fault_stage
             pred_act = it.candidate_acted if is_candidate else it.baseline_acted
             if pred_stage == it.ground_truth_fault_stage:
@@ -576,58 +627,32 @@ def run_time_split_backtest(
                     false_pos += 1
                 else:
                     restraint_hits += 1
-            if pred_act:
-                acted_total += 1
-                if (is_candidate and it.candidate_outcome_improved) or (
-                    not is_candidate and pred_stage == it.ground_truth_fault_stage
-                ):
-                    improved_hits += 1
+        side = int(is_candidate)
         return PolicyBacktestMetrics(
             total_samples=n,
             fault_precision=_ratio(fault_hits, n),
             false_positive_rate=_ratio(false_pos, no_act_total),
             restraint_accuracy=_ratio(restraint_hits, no_act_total),
-            action_effectiveness=_ratio(improved_hits, acted_total),
+            action_effectiveness=_ratio(improved[side], paired) if comparable else None,
+            acted_count=acted[side],
+            observed_outcome_count=known[side],
+            improved_count=improved[side],
+            effect_denominator=paired if comparable else 0,
         )
 
     base_m = _compute(False)
     cand_m = _compute(True)
     reasons: list[str] = []
-    if n < min_samples:
+    if unknown:
+        reasons.append(f"{unknown} 条无独立故障真值，已排除出预测评分")
+    if pending:
+        reasons.append(f"{pending} 条结果未到期，暂不计分")
+    if not comparable:
+        reasons.append("缺少同窗、同样本的双侧行动结果，行动效果不可比")
+    if n < min_samples or not n:
         reasons.append(f"有效时间切分样本仅 {n} 条，低于最小门槛 {min_samples} 条，拒绝假通过")
-        return TimeSplitBacktestReport(
-            skill_id=skill_id,
-            cutoff_date=cutoff_date,
-            min_samples=min_samples,
-            sample_count=n,
-            gate_status="insufficient_data",
-            baseline_metrics=base_m,
-            candidate_metrics=cand_m,
-            reasons=tuple(reasons),
-            data_authenticity=data_authenticity,
-            embargo_days=embargo_days,
-            min_horizon_days=min_horizon_days,
-            metric_scope=metric_scope,
-            regime_break_detected=regime_break_detected,
-        )
-
     if regime_break_detected:
         reasons.append("评估窗内检测到结构断点（regime_break），阻断晋级并标记 insufficient_data")
-        return TimeSplitBacktestReport(
-            skill_id=skill_id,
-            cutoff_date=cutoff_date,
-            min_samples=min_samples,
-            sample_count=n,
-            gate_status="insufficient_data",
-            baseline_metrics=base_m,
-            candidate_metrics=cand_m,
-            reasons=tuple(reasons),
-            data_authenticity=data_authenticity,
-            embargo_days=embargo_days,
-            min_horizon_days=min_horizon_days,
-            metric_scope=metric_scope,
-            regime_break_detected=True,
-        )
 
     passed = True
     if (
@@ -651,15 +676,29 @@ def run_time_split_backtest(
     ):
         passed = False
         reasons.append("候选版克制准确率低于基线版（退化拦截）")
-    if passed:
-        reasons.append("候选版在留出时间窗上全面不退化于基线版")
+    insufficient = n < min_samples or n == 0 or regime_break_detected
+    if require_action_effectiveness and not comparable:
+        insufficient = True
+        reasons.append("本轮要求验证行动效果，证据不足不能晋级")
+    if comparable and improved[1] < improved[0]:
+        reasons.append("同窗同样本下候选版实际改善数低于基线")
+        if require_action_effectiveness:
+            passed = False
+    if passed and not insufficient:
+        reasons.append(
+            "预测口径和同窗行动改善率均不退化，尚未验证经营因果关系"
+            if require_action_effectiveness
+            else "预测口径不退化，经营改善未验证"
+        )
+    elif not require_action_effectiveness:
+        reasons.append("本轮仅评估预测，经营改善未验证")
 
     return TimeSplitBacktestReport(
         skill_id=skill_id,
         cutoff_date=cutoff_date,
         min_samples=min_samples,
         sample_count=n,
-        gate_status="passed" if passed else "failed",
+        gate_status="insufficient_data" if insufficient else "passed" if passed else "failed",
         baseline_metrics=base_m,
         candidate_metrics=cand_m,
         reasons=tuple(reasons),
@@ -667,7 +706,11 @@ def run_time_split_backtest(
         embargo_days=embargo_days,
         min_horizon_days=min_horizon_days,
         metric_scope=metric_scope,
-        regime_break_detected=False,
+        regime_break_detected=regime_break_detected,
+        action_comparison=comparison,
+        require_action_effectiveness=require_action_effectiveness,
+        unknown_truth_count=unknown,
+        pending_outcome_count=pending,
     )
 
 
@@ -852,13 +895,13 @@ def synthesize_candidate_learning(
 
 @dataclass(frozen=True)
 class PromotionGateResult:
-    """步骤 5：四道硬门禁与人工签认晋级审计结果（附回滚锚点）。"""
+    """步骤 5：预测回测、学习包检查及人工签认，单列独立回归证据状态。"""
 
     pack_id: str
     skill_id: str
     promotion_status: PromotionStatus
     gate_backtest_ok: bool
-    gate_regression_ok: bool
+    gate_regression_ok: bool | None
     gate_hygiene_ok: bool
     gate_human_signoff_ok: bool
     approved_by: str | None
@@ -866,9 +909,11 @@ class PromotionGateResult:
     rollback_to_version: str
     active_version: str
     reasons: tuple[str, ...]
+    regression_status: str = "not_run"
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "regression_status": self.regression_status,
             "pack_id": self.pack_id,
             "skill_id": self.skill_id,
             "promotion_status": self.promotion_status,
@@ -888,14 +933,25 @@ def evaluate_promotion_gate(
     pack: CandidateLearningPack,
     *,
     backtest_report: TimeSplitBacktestReport,
-    regression_passed: bool,
+    regression_passed: bool | None = None,
     approved_by: str | None = None,
     approval_reason: str = "",
 ) -> PromotionGateResult:
-    """四道硬门禁：回测不退化 + 回归零破坏 + 安全零违规 + 人工显式签认。"""
-    reasons: list[str] = []
+    """旧调用方可报告失败。孤立布尔值不构成与候选绑定的回归证据。"""
     g_bt = backtest_report.gate_status == "passed"
-    g_reg = bool(regression_passed)
+    g_reg = False if regression_passed is False else None
+    regression_status = (
+        "reported_failure"
+        if g_reg is False
+        else "reported_unverified"
+        if regression_passed is True
+        else "not_run"
+    )
+    reasons = [
+        "本次未运行自动化回归套件，无独立回归通过证据。"
+        if regression_passed is None
+        else "外部回归声明未经独立核验。"
+    ]
     g_hyg = (
         pack.hygiene_ok
         and pack.auto_applied is False
@@ -923,15 +979,16 @@ def evaluate_promotion_gate(
             pack.source_version,
             pack.source_version,
             tuple(reasons),
+            regression_status,
         )
     if not g_bt:
         reasons.append("门禁 1 拒绝：候选版在时间切分回测中出现指标退化")
-    if not g_reg:
-        reasons.append("门禁 2 拒绝：既有回归测试集存在破坏")
+    if g_reg is False:
+        reasons.append("外部回归报告失败，拒绝晋级")
     if not g_hyg:
         reasons.append("门禁 3 拒绝：候选学习包未通过安全/防覆写/脱敏检查")
 
-    if not (g_bt and g_reg and g_hyg):
+    if not g_bt or g_reg is False or not g_hyg:
         return PromotionGateResult(
             pack.pack_id,
             pack.skill_id,
@@ -945,16 +1002,17 @@ def evaluate_promotion_gate(
             pack.source_version,
             pack.source_version,
             tuple(reasons),
+            regression_status,
         )
 
     if not g_human:
-        reasons.append("前三道自动化门禁全绿，等待老板或负责人显式签认后晋级（绝不自动改生产）")
+        reasons.append("仅预测回测和学习包检查通过，仍须负责人复核并签认，不自动生效")
         return PromotionGateResult(
             pack.pack_id,
             pack.skill_id,
             "ready_for_human_approval",
             True,
-            True,
+            g_reg,
             True,
             False,
             None,
@@ -962,10 +1020,11 @@ def evaluate_promotion_gate(
             pack.source_version,
             pack.source_version,
             tuple(reasons),
+            regression_status,
         )
 
     reasons.append(
-        f"四道硬门禁全过并由 {clean_approver} 显式签认晋级至 {pack.target_version}，"
+        f"预测回测和学习包检查通过，由 {clean_approver} 显式签认晋级至 {pack.target_version}，"
         f"保留一键回滚锚点 {pack.source_version}"
     )
     return PromotionGateResult(
@@ -973,7 +1032,7 @@ def evaluate_promotion_gate(
         pack.skill_id,
         "promoted_with_rollback_anchor",
         True,
-        True,
+        g_reg,
         True,
         True,
         clean_approver,
@@ -981,6 +1040,7 @@ def evaluate_promotion_gate(
         pack.source_version,
         pack.target_version,
         tuple(reasons),
+        regression_status,
     )
 
 
@@ -1115,9 +1175,7 @@ def run_flywheel_demo() -> dict[str, Any]:
         min_samples=5,
         data_authenticity="simulated",
     )
-    gate_before_signoff = evaluate_promotion_gate(
-        pack, backtest_report=bt, regression_passed=True
-    )
+    gate_before_signoff = evaluate_promotion_gate(pack, backtest_report=bt)
     # 演示外环：当连续 3 条脱敏一线改判指向既有技能未覆盖的新盲区时，自动起草锁审孵化提案
     incubation_fbs = (
         *fbs,
@@ -1428,9 +1486,7 @@ def build_backtest_report_from_erp_rolling(
     """桥接器：将 FB-WO-02 ERP 历史滚动回测结果转为标准 TimeSplitBacktestReport 直连四门禁。"""
     base_sid = baseline_strategy_id or erp_report.baseline_strategy_id
     cand_sid = (
-        candidate_strategy_id
-        or erp_report.recommended_shadow_strategy_id
-        or "ewma_hl7_shadow"
+        candidate_strategy_id or erp_report.recommended_shadow_strategy_id or "ewma_hl7_shadow"
     )
     base_s = erp_report.strategy_by_id(base_sid)
     cand_s = erp_report.strategy_by_id(cand_sid)
@@ -1441,8 +1497,10 @@ def build_backtest_report_from_erp_rolling(
         "simulated": "simulated",
     }
     mapped_auth: DataAuthenticity = auth_map.get(erp_report.data_authenticity, "simulated")
-    cutoff = erp_report.folds[-1].cutoff_date if erp_report.folds else (
-        erp_report.history_end or date.today()
+    cutoff = (
+        erp_report.folds[-1].cutoff_date
+        if erp_report.folds
+        else (erp_report.history_end or date.today())
     )
     n = erp_report.active_pair_observations
 
@@ -1455,12 +1513,12 @@ def build_backtest_report_from_erp_rolling(
             fault_precision=s.topk_hit_rate,
             false_positive_rate=s.wmape,
             restraint_accuracy=s.topk_coverage_rate,
-            action_effectiveness=s.topk_hit_rate,
+            action_effectiveness=None,
         )
 
     base_m = _to_policy_metrics(base_s)
     cand_m = _to_policy_metrics(cand_s)
-    reasons: list[str] = list(erp_report.reasons)
+    reasons: list[str] = [*erp_report.reasons, "ERP 滚动回测只比较预测表现，经营改善未验证"]
 
     gate_status: BacktestGateStatus
     if (

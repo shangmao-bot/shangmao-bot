@@ -246,6 +246,7 @@ def test_wo55_financial_truth_three_state_conservation_and_idempotency(
         ar_rows=[
             {
                 "snapshot_date": "2026-10-14",
+                "snapshot_scope": "full",
                 "customer_name": "已结清老店",
                 "balance": "500.00",
                 "bucket_0_30": "500.00",
@@ -263,6 +264,7 @@ def test_wo55_financial_truth_three_state_conservation_and_idempotency(
         inv_rows=[
             {
                 "snapshot_date": "2026-10-15",
+                "snapshot_scope": "full",
                 "warehouse_name": "一号主仓",
                 "sku": "SKU-A",
                 "on_hand": "100",
@@ -274,6 +276,7 @@ def test_wo55_financial_truth_three_state_conservation_and_idempotency(
             },
             {
                 "snapshot_date": "2026-10-15",
+                "snapshot_scope": "full",
                 "warehouse_name": "残次隔离仓",
                 "sku": "SKU-B",
                 "on_hand": "10",
@@ -285,6 +288,7 @@ def test_wo55_financial_truth_three_state_conservation_and_idempotency(
             },
             {
                 "snapshot_date": "2026-10-15",
+                "snapshot_scope": "full",
                 "warehouse_name": "虚拟在途仓",
                 "sku": "SKU-A",
                 "on_hand": "50",
@@ -297,6 +301,7 @@ def test_wo55_financial_truth_three_state_conservation_and_idempotency(
         ar_rows=[
             {
                 "snapshot_date": "2026-10-15",
+                "snapshot_scope": "full",
                 "customer_name": "单责超市",
                 "balance": "3000.00",
                 "bucket_0_30": "1500.00",
@@ -312,6 +317,7 @@ def test_wo55_financial_truth_three_state_conservation_and_idempotency(
             },
             {
                 "snapshot_date": "2026-10-15",
+                "snapshot_scope": "full",
                 "customer_name": "共享大卖场",
                 "balance": "2000.00",
                 "bucket_0_30": "2200.00",
@@ -327,6 +333,7 @@ def test_wo55_financial_truth_three_state_conservation_and_idempotency(
             },
             {
                 "snapshot_date": "2026-10-15",
+                "snapshot_scope": "full",
                 "customer_name": "无归属散店",
                 "balance": "1000.00",
                 "bucket_0_30": "1000.00",
@@ -345,6 +352,7 @@ def test_wo55_financial_truth_three_state_conservation_and_idempotency(
             {
                 # 同一供应商既有应付 10000 又有预付 2000 -> 净额 8000，五档之和必须等于 10000
                 "snapshot_date": "2026-10-15",
+                "snapshot_scope": "full",
                 "supplier_code": "SUP-MIX",
                 "supplier_name": "星河饮品",
                 "brand_code": "饮料",
