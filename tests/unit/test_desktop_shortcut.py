@@ -434,11 +434,13 @@ def test_windows_local_script_and_workbuddy_guides_wire_shortcut() -> None:
     assert "create-shortcut --port $WebPort" in ps_text
     assert "[switch]$NoShortcut" in ps_text
 
+    # 发布构建会将两份公开入口从 docs/ 映射到包根目录。
+    internal_tree = (ROOT / "scripts/build_public_tree.py").is_file()
     for rel in (
         "啄客AI_项目说明与AI自动部署指南.md",
         "START_HERE.md",
-        "docs/public-agents.md",
-        "docs/public-claude.md",
+        "docs/public-agents.md" if internal_tree else "AGENTS.md",
+        "docs/public-claude.md" if internal_tree else "CLAUDE.md",
     ):
         txt = (ROOT / rel).read_text(encoding="utf-8")
         assert "create-shortcut" in txt, rel

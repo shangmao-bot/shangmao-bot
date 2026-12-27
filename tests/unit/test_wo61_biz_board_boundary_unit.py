@@ -39,7 +39,9 @@ def _node() -> str:
 
 def _run_node(script: str) -> dict[str, object]:
     proc = subprocess.run(
-        [_node(), "-e", script],
+        # VM 脚本内嵌完整前端资源，使用标准输入避免 Linux 单参数长度限制。
+        [_node(), "-"],
+        input=script,
         capture_output=True,
         text=True,
         check=False,
