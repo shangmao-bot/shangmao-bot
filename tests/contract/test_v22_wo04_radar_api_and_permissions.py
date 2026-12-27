@@ -125,7 +125,7 @@ def test_radar_html_zero_cdn_csp_and_5_role_permission_matrix(
     html_resp = boss_cli.get("/radar")
     assert html_resp.status_code == 200
     assert "http://" not in html_resp.text and "https://cdn" not in html_resp.text
-    assert "AGPL-3.0" in html_resp.text
+    assert "MITNC-1.0" in html_resp.text
     assert "/static/radar/radar.js" in html_resp.text
     assert "script-src 'self'" in html_resp.headers.get("content-security-policy", "")
 

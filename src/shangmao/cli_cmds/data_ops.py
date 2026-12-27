@@ -1407,6 +1407,7 @@ def _run_mapping_or_import_cmd(
                         selected_tables=args.table,
                         source_system=args.source_system,
                         session=None,
+                        instance_dir=folder,
                         allow_confirmed_update=allow_confirmed_update,
                     )
                 else:
@@ -1420,6 +1421,7 @@ def _run_mapping_or_import_cmd(
                             selected_tables=args.table,
                             source_system=args.source_system,
                             session=session,
+                            instance_dir=folder,
                             allow_confirmed_update=allow_confirmed_update,
                         )
                 if not res.report.allows_business_conclusions():
@@ -1480,6 +1482,7 @@ def _run_mapping_or_import_cmd(
                 quarantine_unresolved=args.quarantine_unresolved,
                 fallback_catalog=mapping.catalog if args.quarantine_unresolved else None,
                 allow_confirmed_update=allow_confirmed_update,
+                config_dir=folder,
             )
         print(
             json.dumps(

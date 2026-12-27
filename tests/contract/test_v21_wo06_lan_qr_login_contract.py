@@ -67,7 +67,7 @@ def test_qr_login_page_and_mobile_qr_offline_svg_end_to_end(
     # 2) /qr-login 落地页零外链、strict CSP、no-referrer、AGPL 页脚
     qr_page = boss_client.get("/qr-login", headers=lan_hdr)
     assert qr_page.status_code == 200
-    assert "AGPL-3.0-only" in qr_page.text
+    assert "MITNC-1.0" in qr_page.text
     assert qr_page.headers.get("referrer-policy") == "no-referrer"
     assert "no-store" in qr_page.headers.get("cache-control", "")
     assert "script-src 'self'" in qr_page.headers.get("content-security-policy", "")

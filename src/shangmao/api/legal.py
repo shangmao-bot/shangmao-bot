@@ -1,4 +1,4 @@
-"""AGPL-3.0-only 第 13 条网络交互源码链接与合规页脚辅助。"""
+"""MITNC-1.0（MIT + NO CLAUDE）许可声明、源码链接与合规页脚辅助。"""
 
 from __future__ import annotations
 
@@ -24,16 +24,17 @@ def resolve_source_url() -> str:
 
 
 def render_agpl_footer_html() -> str:
-    """渲染四套工作台页脚通用的 AGPL-3.0-only 源码获取声明。"""
+    """渲染工作台页脚通用的 MITNC-1.0 源码获取与反 Anthropic 许可声明（保留函数名兼容旧调用）。"""
     url = escape(resolve_source_url(), quote=True)
     ver = escape(__version__)
     return (
-        f"啄客AI（新经销旗下AI产品）v{ver} · 遵循 AGPL-3.0-only 开源许可 · "
+        f"啄客AI（新经销旗下AI产品）v{ver} · "
+        "遵循 MITNC-1.0（MIT + NO CLAUDE，严禁 Anthropic 访问与训练） · "
         f'<a class="smb-source-link" href="{url}" target="_blank" '
-        f'rel="noopener noreferrer">获取对应源代码</a>'
+        f'rel="noopener noreferrer">获取源代码</a>'
     )
 
 
 def inject_agpl_footer(html: str) -> str:
-    """将静态 HTML 模板中的占位符替换为当前生效的 AGPL 源码页脚。"""
+    """将静态 HTML 模板中的占位符替换为当前生效的许可源码页脚。"""
     return html.replace(AGPL_FOOTER_PLACEHOLDER, render_agpl_footer_html())

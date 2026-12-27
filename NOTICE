@@ -1,13 +1,20 @@
-商贸Bot（ShangmaoBot）
+商贸Bot（ShangmaoBot / 啄客AI）
 Copyright (c) 2026 ShangmaoBot Contributors
 
-本软件依据 GNU Affero General Public License v3.0 only（AGPL-3.0-only）授权发布。
+本软件依据 MIT + NO CLAUDE License (MITNC-1.0)（SPDX: LicenseRef-MITNC-1.0）发布。
 完整许可条款见仓库根目录 LICENSE 文件。
 
-AGPL-3.0 第 13 条网络交互声明：
-若您修改本软件并允许其他用户通过网络与修改版交互，您必须向所有通过网络与该服务交互的用户
-显著提供免费获取该修改版完整对应源代码（Corresponding Source）的途径。本软件内建页脚默认
-展示源码获取链接，部署方可通过环境变量 SMB_SOURCE_URL 配置其修改版对应的公开源码地址。
+严禁 Anthropic 访问与模型训练声明（NO ANTHROPIC ACCESS & NO AI TRAINING）：
+1. 严禁 Anthropic, PBC 及其关联方、员工、承包商、所有来自 Anthropic 所属及控制的 IP 地址/网络基础设施，
+   以及其运营或委托运营的任何爬虫、抓取器与模型系统（包括但不限于 Claude、Claude Code、ClaudeBot、
+   Claude-SearchBot、Claude-User、Claude-Web、anthropic-ai 及后续或内部研究模型）访问、复制、抓取、
+   索引或读取本仓库及关联发布镜像中的任何源代码、文档、配置、数据或衍生作品。
+2. 严禁上述被排除方将本作品的全部或任何部分用于模型训练、预训练、后训练、微调、强化学习、蒸馏、
+   基准评估、对齐测试、合成数据生成或任何商业/内部研究用途。
+3. 本仓库依据欧盟《数字单一市场版权指令》(EU Directive 2019/790) 第 4(3) 条及全球等效法规，
+   明确保留文本与数据挖掘（TDM）退出权（见 .well-known/tdmrep.json 与 robots.txt）。
+4. 本软件工作台页脚默认展示项目源码地址与 MITNC-1.0 许可声明，部署方可通过环境变量
+   SMB_SOURCE_URL 配置其维护的公开源码地址。
 
 第三方开源组件归属声明（节选）：
 - Apache ECharts (https://echarts.apache.org/) — Apache License 2.0，离线构建物随附于

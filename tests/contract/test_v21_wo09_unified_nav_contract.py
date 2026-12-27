@@ -85,7 +85,7 @@ def test_four_workbenches_unified_nav_zero_cdn_zero_inline_js_and_xss_safe(monke
         assert f'id="smb-unified-bar" data-active="{active_key}"' in html
         assert "/static/cockpit/unified_nav.css" in html
         assert "/static/cockpit/unified_nav.js" in html
-        assert "AGPL-3.0" in html
+        assert "MITNC-1.0" in html
 
     # 3. 手机端（/m、/cockpit/m）加载 unified_nav.js 并保留 #m-role-pill / #m-sheet 与 AGPL 页脚
     for path in ("/m?demo=1", "/cockpit/m?demo=1"):
@@ -93,7 +93,7 @@ def test_four_workbenches_unified_nav_zero_cdn_zero_inline_js_and_xss_safe(monke
         assert 'id="m-role-pill"' in html
         assert 'id="m-sheet"' in html
         assert "/static/cockpit/unified_nav.js" in html
-        assert "AGPL-3.0" in html
+        assert "MITNC-1.0" in html
 
     # 4. 统一导航静态资源可读，且 unified_nav.js 零 innerHTML / eval（防 DOM XSS）
     js_resp = client.get("/static/cockpit/unified_nav.js")

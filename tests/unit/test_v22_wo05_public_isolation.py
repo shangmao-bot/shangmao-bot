@@ -1,4 +1,4 @@
-"""V22-WO-05 单元测试：开源/闭源物理隔离、冻结契约一致与 /radar AGPL 合规。"""
+"""V22-WO-05 单元测试：开源/闭源物理隔离、冻结契约一致与 /radar 许可页脚合规。"""
 
 from __future__ import annotations
 
@@ -103,7 +103,7 @@ def test_radar_page_agpl_footer_and_zero_inline_script_or_innerhtml() -> None:
     with TestClient(app) as client:
         resp = client.get("/radar")
     assert resp.status_code == 200
-    assert "AGPL-3.0-only" in resp.text
+    assert "MITNC-1.0" in resp.text
     assert "<!--AGPL_FOOTER-->" not in resp.text
     assert "no-store" in resp.headers.get("cache-control", "")
     assert "script-src 'self'" in resp.headers.get("content-security-policy", "")

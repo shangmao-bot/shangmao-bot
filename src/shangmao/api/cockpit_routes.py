@@ -133,6 +133,7 @@ from shangmao.api.distill_routes import (
     register_distill_routes,
 )
 from shangmao.api.legal import inject_agpl_footer
+from shangmao.api.order_routes import register_order_routes
 from shangmao.api.output_verifier import finalize_advisor_response_for_delivery
 from shangmao.api.target_profit_routes import register_target_profit_routes
 from shangmao.db.engine import app_engine
@@ -5741,6 +5742,8 @@ def build_cockpit_router(
         except _cloud_advisor.CloudAdvisorError as exc:
             raise HTTPException(exc.status_code, exc.message) from None
         return view.to_public_dict()
+
+    register_order_routes(router, config_dir=config_dir, local_identity=local_identity)
 
     register_target_profit_routes(
         router,

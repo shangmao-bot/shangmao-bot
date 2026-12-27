@@ -23,9 +23,8 @@ import secrets
 import struct
 import time
 import uuid
-from datetime import datetime, timedelta
+from datetime import date, timedelta
 from typing import Any
-from zoneinfo import ZoneInfo
 
 import pytest
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -45,10 +44,8 @@ from shangmao.sandbox_whatif.engine import WhatIfLevers, run_historical_whatif_s
 pytestmark = pytest.mark.contract
 
 
-def _seed_b2_b4_tenant(db: Session, tenant_id: str) -> dict[str, Any]:
+def _seed_b2_b4_tenant(db: Session, tenant_id: str, *, eff_day: date) -> dict[str, Any]:
     """构建覆盖 B2/B4 全场景的真实账套（单月 + 近30天 + 返利台账 + 银行回单）。"""
-    today_sh = datetime.now(ZoneInfo("Asia/Shanghai")).date()
-    eff_day = today_sh - timedelta(days=1) if today_sh.day >= 3 else today_sh
     month_start = eff_day.replace(day=1)
     prior_day = month_start - timedelta(days=5)
     ym_cur = f"{eff_day.year:04d}-{eff_day.month:02d}"
@@ -266,7 +263,8 @@ def test_b2_all_questions_q02_q06_q07_q08_q09_q10_q11_q12_and_b4_activation(
     tid = f"t-wo57-b2-{uuid.uuid4().hex[:8]}"
 
     with Session(admin_engine) as db:
-        seeded = _seed_b2_b4_tenant(db, tid)
+        # 按账本截数日而非运行日构造跨月窗口。11 月 26 日的 500 元正好在首日。
+        seeded = _seed_b2_b4_tenant(db, tid, eff_day=date(2026, 12, 25))
         ym_cur = seeded["ym_cur"]
 
         app = create_app(config_dir=tmp_path)
@@ -283,6 +281,8 @@ def test_b2_all_questions_q02_q06_q07_q08_q09_q10_q11_q12_and_b4_activation(
         d1 = r1.json()
         q_scope_30 = d1["query_scope"]
         assert q_scope_30 is not None
+        assert q_scope_30["period_start"] == "2026-11-26"
+        assert q_scope_30["period_end"] == "2026-12-26"
         assert "¥2,000.00" in d1["reply"]
 
         r2 = boss_client.post(
@@ -491,6 +491,54 @@ def test_b2_all_questions_q02_q06_q07_q08_q09_q10_q11_q12_and_b4_activation(
         )
         assert r_act.status_code == 400
         assert "未预置" in r_act.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    ("cutoff", "start", "end"),
+    [
+        (date(2026, 12, 26), "2026-11-27", "2026-12-27"),
+        (date(2026, 12, 27), "2026-11-28", "2026-12-28"),
+    ],
+)
+def test_b2_rolling_window_excludes_previous_sale(
+    admin_engine: Engine, tmp_path: Any, cutoff: date, start: str, end: str
+) -> None:
+    """复现月底的两个截数日。上月旧单在窗口外，首问和追问均须排除它。"""
+    tid = f"t-wo57-month-end-{uuid.uuid4().hex[:8]}"
+    with Session(admin_engine) as db:
+        seeded = _seed_b2_b4_tenant(db, tid, eff_day=cutoff)
+        assert seeded["prior_day"] == date(2026, 11, 26)
+        with TestClient(create_app(config_dir=tmp_path)) as client:
+            headers = _login_user(client, db, tid, "boss-b2", "boss")
+            first = client.post(
+                "/api/workbench/advisor/chat",
+                json={"message": "最近30天卖了多少钱？", "advisor_channel": "local"},
+                headers=headers,
+            )
+            assert first.status_code == 200, first.text
+            answer = first.json()
+            scope = answer["query_scope"]
+            assert scope["period_start"] == start
+            assert scope["period_end"] == end
+            assert "¥1,500.00" in answer["reply"]
+            followup = client.post(
+                "/api/workbench/advisor/chat",
+                json={
+                    "message": "销售总额、销退、净额是怎么算的，数据从哪来？",
+                    "advisor_channel": "local",
+                    "prev_intent": answer["intent"],
+                    "prev_turn_ts": int(time.time()),
+                    "prev_scope": scope,
+                },
+                headers=headers,
+            )
+            assert followup.status_code == 200, followup.text
+            detail = followup.json()
+            assert detail["query_scope"]["period_start"] == start
+            assert detail["query_scope"]["period_end"] == end
+            assert "¥1,600.00" in detail["reply"]
+            assert "¥100.00" in detail["reply"]
+            assert "¥1,500.00" in detail["reply"]
 
 
 def test_b4_wecom_corp_id_passthrough_and_whatif_zero_line_confirmed_lock(

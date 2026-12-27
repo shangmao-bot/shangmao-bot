@@ -21,6 +21,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import TextClause, text
@@ -1516,6 +1517,7 @@ def import_package(
     quarantine_unresolved: bool = False,
     fallback_catalog: dict[str, dict[str, Pack]] | None = None,
     allow_confirmed_update: bool = False,
+    config_dir: Path | None = None,
 ) -> ImportSummary:
     """导入一个标准包。数字不可信 -> ImportRejected；归属待核可走挂起区。
 
@@ -1815,6 +1817,7 @@ def import_package(
                 quarantine_unresolved=quarantine_unresolved,
                 fallback_catalog=fallback_catalog,
                 allow_confirmed_update=allow_confirmed_update,
+                config_dir=config_dir,
             )
         except InvalidSnapshot as exc:
             raise ImportRejected(str(exc)) from exc
@@ -2894,6 +2897,7 @@ def _map_to_std(
     quarantine_unresolved: bool = False,
     fallback_catalog: dict[str, dict[str, Pack]] | None = None,
     allow_confirmed_update: bool = False,
+    config_dir: Path | None = None,
 ) -> None:
     """标准包 -> std_* 映射。"""
     t = pkg.tenant_id
@@ -2920,43 +2924,163 @@ def _map_to_std(
         cust_changed = _upsert_customer_record(session, t, src, r, batch_seen_ext_codes)
         _record_non_reconciled("customers", cust_changed)
 
-    for r in pkg.tables.get("products", []):
+    from shangmao.ontology.gtin_catalog import (
+        lookup_gtin_batch,
+        merge_gtin_attr_tags,
+        normalize_gtin,
+    )
+
+    raw_products = list(pkg.tables.get("products", []))
+    sku_to_unique_base_gtin: dict[str, str] = {}
+    ambiguous_pack_skus: set[str] = set()
+    if fallback_catalog:
+        for units_map in fallback_catalog.values():
+            for pack_item in units_map.values():
+                if pack_item.units_per_trade != Decimal("1"):
+                    continue
+                p_sku = str(pack_item.sku or "").strip()
+                p_gtin = normalize_gtin(pack_item.barcode)
+                if not p_sku or p_gtin is None or p_sku in ambiguous_pack_skus:
+                    continue
+                prev = sku_to_unique_base_gtin.get(p_sku)
+                if prev is not None and prev != p_gtin:
+                    sku_to_unique_base_gtin.pop(p_sku, None)
+                    ambiguous_pack_skus.add(p_sku)
+                else:
+                    sku_to_unique_base_gtin[p_sku] = p_gtin
+
+    product_candidate_gtins: dict[int, str] = {}
+    for idx_p, prod_row in enumerate(raw_products):
+        sku_str = str(prod_row.get("sku") or "").strip()
+        cand_gtin = (
+            normalize_gtin(prod_row.get("barcode"))
+            or normalize_gtin(prod_row.get("gtin"))
+            or normalize_gtin(sku_str)
+            or sku_to_unique_base_gtin.get(sku_str)
+        )
+        if cand_gtin is not None:
+            product_candidate_gtins[idx_p] = cand_gtin
+
+    gtin_lookup_map = (
+        lookup_gtin_batch(
+            list(product_candidate_gtins.values()),
+            config_dir=config_dir,
+        )
+        if product_candidate_gtins
+        else {}
+    )
+
+    existing_prod_tags: dict[str, list[str]] = {}
+    incoming_skus = list(
+        dict.fromkeys(str(r["sku"]) for r in raw_products if r.get("sku") is not None)
+    )
+    if incoming_skus:
+        for ex_sku, ex_tags in session.execute(
+            text(
+                "SELECT sku, attr_tags FROM std_products"
+                " WHERE tenant_id = :t AND sku = ANY(:skus)"
+            ),
+            {"t": t, "skus": incoming_skus},
+        ).all():
+            existing_prod_tags[str(ex_sku)] = list(ex_tags or [])
+
+    for idx_p, r in enumerate(raw_products):
+        sku_s = str(r["sku"])
+        raw_n = str(r["name"])
+        raw_bc = str(r["base_category"])
+        cand_g = product_candidate_gtins.get(idx_p)
+        lookup_res = gtin_lookup_map.get(cand_g) if cand_g is not None else None
+        rec = (
+            lookup_res.record
+            if (lookup_res is not None and lookup_res.status == "matched")
+            else None
+        )
+        gtin_n = rec.canonical_name.strip() if rec is not None else ""
+        gtin_bc = rec.standard_category if rec is not None else ""
+        ins_n = (
+            raw_n
+            if (raw_n != "" and raw_n != sku_s)
+            else (gtin_n if gtin_n != "" else raw_n)
+        )
+        ins_bc = (
+            raw_bc
+            if raw_bc not in ("", "未分类", "日配饮品", "日配商品", "日配食品")
+            else (gtin_bc if gtin_bc != "" else raw_bc)
+        )
+        merged_tags = merge_gtin_attr_tags(
+            existing_prod_tags.get(sku_s, ()),
+            list(r.get("attr_tags") or []),
+            lookup_res,
+        )
+        existing_prod_tags[sku_s] = merged_tags
+
         p_touched = session.execute(
             text(
                 "INSERT INTO std_products"
                 " (tenant_id, sku, name, base_category, channel_scope, attr_tags, unit_cost_cents)"
-                " VALUES (:t, :sku, :n, :bc, :cs, :tags, :cost)"
+                " VALUES (:t, :sku, :ins_n, :ins_bc, :cs, :tags, :cost)"
                 " ON CONFLICT (tenant_id, sku) DO UPDATE"
-                " SET name = CASE WHEN EXCLUDED.name <> '' AND EXCLUDED.name <> std_products.sku"
-                "                 THEN EXCLUDED.name ELSE std_products.name END,"
+                " SET name = CASE"
+                "         WHEN CAST(:raw_n AS text) <> ''"
+                "              AND CAST(:raw_n AS text) <> std_products.sku"
+                "              THEN CAST(:raw_n AS text)"
+                "         WHEN (std_products.name = '' OR std_products.name = std_products.sku)"
+                "              AND CAST(:gtin_n AS text) <> ''"
+                "              THEN CAST(:gtin_n AS text)"
+                "         ELSE std_products.name END,"
                 "     base_category = CASE"
-                "         WHEN EXCLUDED.base_category NOT IN"
+                "         WHEN CAST(:raw_bc AS text) NOT IN"
                 "              ('', '未分类', '日配饮品', '日配商品', '日配食品')"
-                "              THEN EXCLUDED.base_category"
+                "              THEN CAST(:raw_bc AS text)"
+                "         WHEN std_products.base_category IN"
+                "              ('', '未分类', '日配饮品', '日配商品', '日配食品')"
+                "              AND CAST(:gtin_bc AS text) <> ''"
+                "              THEN CAST(:gtin_bc AS text)"
                 "         WHEN std_products.base_category IN ('', '未分类')"
-                "              AND EXCLUDED.base_category <> ''"
-                "              THEN EXCLUDED.base_category"
+                "              AND CAST(:raw_bc AS text) <> ''"
+                "              THEN CAST(:raw_bc AS text)"
                 "         ELSE std_products.base_category END,"
+                "     attr_tags = EXCLUDED.attr_tags,"
                 "     unit_cost_cents = COALESCE(EXCLUDED.unit_cost_cents,"
                 "                                std_products.unit_cost_cents)"
                 " WHERE (EXCLUDED.unit_cost_cents IS NOT NULL AND"
                 "        std_products.unit_cost_cents IS DISTINCT FROM EXCLUDED.unit_cost_cents)"
-                "    OR (EXCLUDED.name <> '' AND EXCLUDED.name <> std_products.sku"
-                "        AND std_products.name IS DISTINCT FROM EXCLUDED.name)"
-                "    OR ((EXCLUDED.base_category NOT IN"
-                "         ('', '未分类', '日配饮品', '日配商品', '日配食品')"
-                "         OR (std_products.base_category IN ('', '未分类')"
-                "             AND EXCLUDED.base_category <> ''))"
-                "        AND std_products.base_category IS DISTINCT FROM EXCLUDED.base_category)"
+                "    OR (CASE"
+                "            WHEN CAST(:raw_n AS text) <> ''"
+                "                 AND CAST(:raw_n AS text) <> std_products.sku"
+                "                 THEN CAST(:raw_n AS text)"
+                "            WHEN (std_products.name = '' OR std_products.name = std_products.sku)"
+                "                 AND CAST(:gtin_n AS text) <> ''"
+                "                 THEN CAST(:gtin_n AS text)"
+                "            ELSE std_products.name END"
+                "        IS DISTINCT FROM std_products.name)"
+                "    OR (CASE"
+                "            WHEN CAST(:raw_bc AS text) NOT IN"
+                "                 ('', '未分类', '日配饮品', '日配商品', '日配食品')"
+                "                 THEN CAST(:raw_bc AS text)"
+                "            WHEN std_products.base_category IN"
+                "                 ('', '未分类', '日配饮品', '日配商品', '日配食品')"
+                "                 AND CAST(:gtin_bc AS text) <> ''"
+                "                 THEN CAST(:gtin_bc AS text)"
+                "            WHEN std_products.base_category IN ('', '未分类')"
+                "                 AND CAST(:raw_bc AS text) <> ''"
+                "                 THEN CAST(:raw_bc AS text)"
+                "            ELSE std_products.base_category END"
+                "        IS DISTINCT FROM std_products.base_category)"
+                "    OR (std_products.attr_tags IS DISTINCT FROM EXCLUDED.attr_tags)"
                 " RETURNING product_id"
             ),
             {
                 "t": t,
-                "sku": r["sku"],
-                "n": r["name"],
-                "bc": r["base_category"],
+                "sku": sku_s,
+                "ins_n": ins_n,
+                "ins_bc": ins_bc,
+                "raw_n": raw_n,
+                "raw_bc": raw_bc,
+                "gtin_n": gtin_n,
+                "gtin_bc": gtin_bc,
                 "cs": r.get("channel_scope", "ALL"),
-                "tags": list(r.get("attr_tags") or []),
+                "tags": merged_tags,
                 "cost": (
                     parse_cents(r["unit_cost"], "unit_cost")
                     if r.get("unit_cost") is not None

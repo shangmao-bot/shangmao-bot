@@ -61,7 +61,7 @@ class Settings(BaseSettings):
     link_secret_env: str = "SMB_LINK_SECRET"
     link_ttl_seconds: int = 900
 
-    # AGPL-3.0 第 13 条：工作台页脚展示的对应源代码地址，可通过 SMB_SOURCE_URL 覆盖。
+    # MITNC-1.0 许可声明：工作台页脚展示的公开源代码地址，可通过 SMB_SOURCE_URL 覆盖。
     source_url: str = "https://github.com/shangmao-bot/shangmao-bot"
 
     @model_validator(mode="after")

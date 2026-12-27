@@ -1,0 +1,39 @@
+name: No-Claude Guard
+
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [opened, synchronize, edited, reopened]
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  no-claude-check:
+    name: Verify MITNC-1.0 & No-Claude Policy
+    # 公开仓强制执行 PR/Push 校验；私仓仅在手动触发时将公开护盾映射到 Runner 工作区后校验。
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.repository.visibility == 'public' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Prepare public shield layout when invoked manually in private repo
+        if: ${{ hashFiles('docs/public-claude-settings.json') != '' && hashFiles('.claude/settings.json') == '' }}
+        run: |
+          mkdir -p .claude
+          cp docs/public-claude-settings.json .claude/settings.json
+          cp docs/public-claudeignore .claudeignore
+          cp docs/public-claude.md CLAUDE.md
+
+      - name: Run No-Claude Guard (MITNC-1.0 Strict Mode)
+        uses: no-claude/guard@v1
+        with:
+          mode: block
+          require-shield: 'true'
+          require-mitnc: 'true'
+          block-mcp: 'true'

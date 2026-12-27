@@ -1510,6 +1510,45 @@ def build_v2_router(
             "fallback_reason": reason,
         }
 
+    @router.get("/api/v2/catalog/gtin-status")
+    def api_catalog_gtin_status(
+        request: Request,
+        credentials: LocalCredentials,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        from shangmao.ontology.gtin_catalog import inspect_gtin_catalog
+
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, ALL_ROLES, label="查询本机快消69码标品词典状态")
+        return inspect_gtin_catalog(config_dir).to_public_dict()
+
+    @router.get("/api/v2/catalog/gtin-search")
+    def api_catalog_gtin_search(
+        request: Request,
+        credentials: LocalCredentials,
+        q: str = Query(default="", max_length=120),
+        limit: int = Query(default=10, ge=1, le=50),
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        from shangmao.ontology.gtin_catalog import search_gtin_catalog
+
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, ALL_ROLES, label="检索本机快消69码标品词典")
+        return search_gtin_catalog(q, limit=limit, config_dir=config_dir)
+
+    @router.get("/api/v2/catalog/gtin/{gtin}")
+    def api_catalog_gtin_lookup(
+        gtin: str,
+        request: Request,
+        credentials: LocalCredentials,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        from shangmao.ontology.gtin_catalog import lookup_gtin
+
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, ALL_ROLES, label="按条码查询本机快消69码标品词典")
+        return lookup_gtin(gtin, config_dir).to_dict()
+
     @router.post("/api/v2/diagnosis/mechanism")
     def api_diagnosis_mechanism(
         request: Request,

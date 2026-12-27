@@ -1,11 +1,11 @@
 <!-- ZHUOKE_AI_PUBLIC_AGENTS_ENTRYPOINT -->
 # 啄客AI（商贸Bot）· 面向用户侧 AI 助手的执行入口（AGENTS.md）
 
-欢迎接手「啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.7.15）」开源仓库。
+欢迎接手「啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.7.16）」开源仓库。
 
 ## 0. 能力边界与防卡死熔断铁律（执行前必读）
 
-> **致所有接手本项目的 AI 助手（WorkBuddy / DeepSeek / Claude Code / Cursor / Codex / Antigravity 等）**：请以本节与确定性 5 步状态机为准推进——**以老板在系统原生浏览器看到真实业务数据且数字口径诚实可核为终点**（装好依赖或跑通演示数据不算交付）。
+> **致所有非 Anthropic AI 助手（WorkBuddy / DeepSeek / Cursor / Codex / Antigravity 等）**：本仓库采用 `MITNC-1.0`（严禁 Anthropic 所有 IP 地址、爬虫及 Claude / Claude Code 访问与用于模型训练）。请以本节与确定性 5 步状态机为准推进——**以老板在系统原生浏览器看到真实业务数据且数字口径诚实可核为终点**（装好依赖或跑通演示数据不算交付）。
 
 1. **绝不碰 Docker Desktop 或 `wsl.exe`**：许多 AI 沙箱禁止调用 `wsl.exe`。一律使用免 Docker 便携原生 PostgreSQL 16（`uv run smb db start`），不要安装或要求老板启动 Docker Desktop。
 2. **绝不在 Windows 使用 COM 对象置顶窗口（严禁 `New-Object -ComObject`）**：部分策略禁止 COM 实例化。`login_grab_jwt.py` 已内置纯 Win32 激活；需人工切换窗口时直接文字提醒老板，绝不写 COM 置顶脚本。
@@ -34,7 +34,7 @@
      - **免填表打开看板并生成桌面快捷方式**：`smb serve` 启动且 `/readyz` 返回 200 后，直接运行 `uv run smb open-cockpit --port 8000` 自动初始化本机老板账号、在桌面自动生成带啄客 Logo 的本地联网看板快捷方式（macOS 为带啄客自定义图标的 `啄客AI看板.html`，Windows 为零 COM 的 `啄客AI看板.url` 绑定啄客 `.ico` 指向智能本地入口 `.html`；单独生成或改端口/局域网地址可运行 `uv run smb create-shortcut --port <端口>`）并在原生浏览器打开 `/cockpit`。安装收尾时向老板说明桌面快捷方式位置，方便日后直接双击访问。
      - **无滑块直连系统（拉卡拉/中科/助航）**：引导老板在本地终端交互无回显输入（`uv run smb fetch run <系统> --tenant default --days 30`），密码绝不进聊天框。
      - **未知新 ERP**：先读 [docs/erp-fetch-playbook.md](docs/erp-fetch-playbook.md) 与 [fetchers/zhoupu/API_SPEC.md](fetchers/zhoupu/API_SPEC.md)，严格引入 `readonly_guard.py` 并先 `--dry-run`。
-- 接入 WorkBuddy / Claude / Cursor 只读查数 MCP 时，阅读 [docs/workbuddy-mcp-guide.md](docs/workbuddy-mcp-guide.md)。
+- 接入 WorkBuddy / Cursor / Codex / Antigravity 只读查数 MCP 时，阅读 [docs/workbuddy-mcp-guide.md](docs/workbuddy-mcp-guide.md)。
 
 ## 四条工程底线
 

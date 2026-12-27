@@ -816,24 +816,26 @@ def test_p01_p02_same_day_order_reopen_kpi_and_window_coverage(seed, as_role) ->
 
     with as_role(t, "boss-1", "boss") as s:
         # 用新盘点单直接核销 act_a；关闭后若信号重开（open），月度 A 级关闭率绝不能算通过
+        # SC-OLD 在 01:00，库存异常在 04:00。新盘点的单头与明细均须晚于异常。
+        new_count_at = t04 + timedelta(hours=1)
         with seed.session() as db2:
             db2.execute(
                 text(
                     "INSERT INTO std_stock_counts"
                     " (tenant_id, doc_no, business_date, batch_id,"
                     "  warehouse_name, posted_at, synced_at)"
-                    " VALUES (:t, 'SC-NEW', :d, :b, '主仓', now(), now())"
+                    " VALUES (:t, 'SC-NEW', :d, :b, '主仓', :count_at, :count_at)"
                 ),
-                {"t": t, "d": today, "b": bid},
+                {"t": t, "d": today, "b": bid, "count_at": new_count_at},
             )
             db2.execute(
                 text(
                     "INSERT INTO std_stock_count_lines"
                     " (tenant_id, doc_no, business_date, batch_id,"
                     "  line_no, sku, counted_qty, posted_at)"
-                    " VALUES (:t, 'SC-NEW', :d, :b, '1', 'SKU-A', 4, now())"
+                    " VALUES (:t, 'SC-NEW', :d, :b, '1', 'SKU-A', 4, :count_at)"
                 ),
-                {"t": t, "d": today, "b": bid},
+                {"t": t, "d": today, "b": bid, "count_at": new_count_at},
             )
             db2.commit()
         verify_and_close_action(

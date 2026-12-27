@@ -3094,8 +3094,8 @@
               "p",
               "zk-cmodal-p",
               mcpMode
-                ? "连接您自己的大模型密钥（推荐 DeepSeek deepseek-chat 或本机 Ollama），即可免费不限次多轮对话并调用本机 21 个只读查账工具；开通专家会员后还会自动挂载新经销专家 MCP 工具集。"
-                : "接入您自己的大模型不消耗专家额度，仅用于分析您自己的账本趋势，不包含新经销行业知识库、专家智囊库与闭源诊断技能。",
+                ? "接入 DeepSeek 或本机 Ollama 后可进行多轮对话。启用智能工具查账需另行授权。专家会员还可使用新经销专家 MCP 工具集。"
+                : "接入您自己的大模型不消耗专家额度，可用于分析您自己的账本趋势，不包含新经销行业知识库、专家智囊库与闭源诊断技能。",
             ),
           );
           if (!canManage) {
@@ -3134,7 +3134,7 @@
           bModel.className = "zk-fb-input";
           bModel.type = "text";
           bModel.value = status.byok_model || (providers[provSel.value] ? providers[provSel.value].default_model : "");
-          bModel.placeholder = "模型名称（如 deepseek-chat / qwen-plus）";
+          bModel.placeholder = "模型名称（如 deepseek-flash / qwen-plus）";
           bodyHost.appendChild(bModel);
 
           const bKey = document.createElement("input");
@@ -3142,6 +3142,13 @@
           bKey.type = "password";
           bKey.placeholder = status.byok_has_api_key ? "已保存密钥（留空保持不变）" : "输入您的 API Key（仅加密落盘本机 0600 文件）";
           bodyHost.appendChild(bKey);
+          bodyHost.appendChild(
+            el(
+              "p",
+              "zk-cmodal-p",
+              "测试连接会发送一次测试请求。云端接口按供应商规则计费。DeepSeek 旧模型名可改为 deepseek-flash。整批订单分析请在「数据健康」中另选 Flash 或 Pro，逐批确认费用。",
+            ),
+          );
 
           const ollLbl = el("label", "zk-cmodal-check");
           const ollCb = document.createElement("input");

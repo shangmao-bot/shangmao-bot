@@ -139,6 +139,7 @@ def test_mcp_cockpit_links_inherits_port_and_filters_proxy_ips(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
     """MCP get_cockpit_links 继承真实端口且过滤 198.18.* 与 169.254.* 虚拟地址。"""
+    monkeypatch.delenv("SMB_ZERO_EGRESS", raising=False)
     monkeypatch.setattr(
         "shangmao.mcp_server.tools.detect_lan_ipv4_addresses",
         lambda: ["198.18.0.1", "169.254.12.3", "192.168.1.88"],

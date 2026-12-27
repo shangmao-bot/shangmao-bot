@@ -1306,5 +1306,71 @@ def _run_v2_cmd(args: argparse.Namespace, folder: Path, parser: argparse.Argumen
             )
         return 0
 
+    if cmd == "gtin-catalog":
+        from shangmao.ontology.gtin_catalog import (
+            inspect_gtin_catalog,
+            lookup_gtin,
+            search_gtin_catalog,
+        )
+
+        raw_cfg_arg = getattr(args, "config_dir", None)
+        eff_folder = Path(raw_cfg_arg) if raw_cfg_arg else folder
+        explicit_cat = Path(args.catalog_path) if args.catalog_path else None
+        if args.gtin:
+            res = lookup_gtin(args.gtin, eff_folder, catalog_path=explicit_cat).to_dict()
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            elif res["status"] == "matched" and res["record"]:
+                rec = res["record"]
+                print(
+                    f"MATCH {rec['gtin']}: {rec['canonical_name']} | "
+                    f"品牌={rec['brand'] or '-'} | 类目={rec['standard_category']} | "
+                    f"层级={rec['pack_level']}"
+                )
+            elif res["status"] == "conflict" and res["conflict"]:
+                cf = res["conflict"]
+                print(
+                    f"CONFLICT {cf['gtin']}: {cf['conflict_type']} "
+                    f"(候选 {cf['candidate_count']} 项，主品名={cf['dominant_name']})"
+                )
+            else:
+                print(
+                    f"{str(res['status']).upper()} {res['gtin']}"
+                    + (f" ({res['fallback_reason']})" if res.get("fallback_reason") else "")
+                )
+            return 0
+
+        if args.search:
+            sres = search_gtin_catalog(
+                args.search,
+                limit=args.limit,
+                config_dir=eff_folder,
+                catalog_path=explicit_cat,
+            )
+            if args.json:
+                print(json.dumps(sres, ensure_ascii=False, indent=2))
+            else:
+                items = sres.get("items") or []
+                print(f"检索 {args.search!r}: 命中 {len(items)} 条")
+                for item in items:
+                    print(
+                        f"  - {item['gtin']} | {item['canonical_name']} | "
+                        f"{item['standard_category']} | {item['pack_level']}"
+                    )
+            return 0
+
+        st = inspect_gtin_catalog(eff_folder, catalog_path=explicit_cat)
+        if args.json:
+            print(json.dumps(st.to_public_dict(), ensure_ascii=False, indent=2))
+        elif st.installed:
+            print(
+                f"快消69码标品词典已就绪 ({st.schema_version}): "
+                f"洁净标品 {st.master_count} 条 | SPU簇 {st.spu_cluster_count} 个 | "
+                f"别名 {st.alias_count} 条 | 冲突隔离 {st.conflict_count} 条"
+            )
+        else:
+            print(f"快消69码标品词典未挂载（原因：{st.fallback_reason}，已静默回退原样主数据）")
+        return 0
+
     parser.exit(2, f"未知 v2 子命令: {cmd}\n")
     return 2

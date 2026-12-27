@@ -724,6 +724,13 @@ def main() -> int:
             p_rb.add_argument("--role", default="boss")
             p_rb.add_argument("--user", default="cli-boss")
             p_rb.add_argument("--json", action="store_true")
+
+            p_gc = v2_sub.add_parser("gtin-catalog")
+            p_gc.add_argument("--gtin", default=None, help="按 69 码精确查询标品主数据")
+            p_gc.add_argument("--search", default=None, help="按标准品名、别名或品牌检索标品")
+            p_gc.add_argument("--limit", type=int, default=10)
+            p_gc.add_argument("--catalog-path", default=None)
+            p_gc.add_argument("--json", action="store_true")
         if name == "users":
             u_sub = command.add_subparsers(dest="users_command", required=True)
 

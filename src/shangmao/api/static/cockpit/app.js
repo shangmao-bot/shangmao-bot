@@ -3821,6 +3821,191 @@
     return `<div class="tw" style="margin:10px 0"><table><thead><tr>${cols.map((c) => `<th>${esc(c)}</th>`).join("")}</tr></thead><tbody>${rowsHtml}</tbody></table></div><p class="sub">注：演示保护已自动脱敏客户名与金额明细，共命中 ${list.length} 条样本。</p>`;
   }
 
+  const orderModels = {
+    "deepseek-flash": "DeepSeek Flash",
+    "deepseek-v4-pro": "DeepSeek Pro",
+  };
+
+  function renderOrderPanel() {
+    const boot = state.boot;
+    if (isDemoContext() || !boot || boot.read_only_token || !["boss", "admin"].includes(boot.role)) return "";
+    return card("整批订单分析", `
+      <div id="oa-panel">
+        <div class="tbl-bar">
+          <button id="oa-open" type="button" class="btn-ghost btn-sm">选择订单批次</button>
+          <span>复核导入时的全部订单，忽略看板筛选。仅在本页显示结果，不改账、不写回 ERP。</span>
+        </div>
+        <div id="oa-choices" hidden>
+          <div class="mb-add-row">
+            <label class="mb-field">导入批次<select id="oa-batch" autocomplete="off"></select></label>
+            <label class="mb-field">DeepSeek 模型<select id="oa-model" autocomplete="off">
+              <option value="">请选择模型</option>
+              <option value="deepseek-flash">DeepSeek Flash · 自费</option>
+              <option value="deepseek-v4-pro">DeepSeek Pro · 自费</option>
+            </select></label>
+            <button id="oa-preview" type="button" class="btn-primary btn-sm">预览本批范围与费用</button>
+          </div>
+        </div>
+        <div id="oa-status" class="sub" role="status"></div>
+        <div id="oa-detail"></div>
+      </div>`, "可选 · 自有 DeepSeek 账号逐批付费");
+  }
+
+  function renderOrderResults(box, data) {
+    const usage = data.usage || {};
+    const partial = data.analyzed < data.items;
+    const usageText = usage.requests != null
+      ? ` · 已请求 ${esc(usage.requests)} 次` : "";
+    box.innerHTML = `
+      <div class="dh-box">
+        <div class="dh-box-t">批次 #${esc(data.batch_id)} · ${esc(orderModels[data.model])} · ${esc(data.orders)} 单
+          · 已分析 ${esc(data.analyzed)} / ${esc(data.items)} 项 · 待复核 ${esc(data.review)} 项${usageText}</div>
+        <div class="sub">${partial ? "本批可能已产生费用，用量不完整，请先核实 DeepSeek 账单。" : "实际费用以 DeepSeek 账单为准。"}重新预览并确认付费会再次计费。</div>
+      </div>
+      <div class="tbl-bar">
+        <input id="oa-filter" type="search" placeholder="搜索单号、分类或原因" aria-label="搜索单号、分类或原因">
+        <label><input id="oa-review" type="checkbox"> 只看待复核</label>
+        <button id="oa-prev" type="button" class="btn-ghost btn-sm">上一页</button>
+        <span id="oa-page" role="status"></span>
+        <button id="oa-next" type="button" class="btn-ghost btn-sm">下一页</button>
+      </div>
+      <div class="tw"><table><thead><tr><th>单号</th><th>行</th><th>建议分类</th><th>模型标记</th><th>复核</th><th class="l">原因</th></tr></thead><tbody id="oa-rows"></tbody></table></div>`;
+    const search = box.querySelector("#oa-filter");
+    const review = box.querySelector("#oa-review");
+    const prev = box.querySelector("#oa-prev");
+    const next = box.querySelector("#oa-next");
+    const size = 25;
+    let page = 0;
+    let rows = data.results;
+    function draw() {
+      const pages = Math.max(1, Math.ceil(rows.length / size));
+      prev.disabled = page === 0;
+      next.disabled = page + 1 >= pages;
+      box.querySelector("#oa-page").textContent = `${rows.length} 项 · 第 ${page + 1} / ${pages} 页`;
+      box.querySelector("#oa-rows").innerHTML = rows.slice(page * size, (page + 1) * size).map((r) =>
+        `<tr><td>${esc(r.doc_no)}</td><td>${esc(r.line)}</td><td>${esc(r.kind)}</td><td>${esc(r.flag)}</td>
+         <td>${r.review ? '<span class="pill p-o">待复核</span>' : "—"}</td>
+         <td class="l">${esc(r.reasons.join("、") || "—")}</td></tr>`).join("") || '<tr><td colspan="6">没有匹配项</td></tr>';
+    }
+    function filter() {
+      const term = search.value.trim().toLowerCase();
+      rows = data.results.filter((r) => (!review.checked || r.review) &&
+        (!term || [r.doc_no, r.kind, r.flag, ...r.reasons].join(" ").toLowerCase().includes(term)));
+      page = 0;
+      draw();
+    }
+    search.addEventListener("input", filter);
+    review.addEventListener("change", filter);
+    prev.addEventListener("click", () => { page--; draw(); });
+    next.addEventListener("click", () => { page++; draw(); });
+    draw();
+  }
+
+  function mountOrderPanel() {
+    const panel = $("oa-panel");
+    if (!panel) return;
+    const base = "/api/workbench/order-analysis/";
+    const open = panel.querySelector("#oa-open");
+    const batch = panel.querySelector("#oa-batch");
+    const model = panel.querySelector("#oa-model");
+    const preview = panel.querySelector("#oa-preview");
+    const status = panel.querySelector("#oa-status");
+    const box = panel.querySelector("#oa-detail");
+    let options;
+    function select() {
+      box.textContent = "";
+      const valid = Object.prototype.hasOwnProperty.call(orderModels, model.value);
+      status.textContent = options.cloud_error || (valid
+        ? "使用本企业的 DeepSeek 密钥。预览不外发，逐批确认后才提交。"
+        : "请选择模型。预览不外发，也不收费。");
+      preview.disabled = !!options.cloud_error || !batch.value || !valid;
+    }
+    function lock(busy) {
+      batch.disabled = model.disabled = preview.disabled = busy;
+    }
+    open.addEventListener("click", async () => {
+      open.disabled = true;
+      status.textContent = "正在读取本机批次…";
+      try {
+        options = await API.get(base + "batches");
+        if (!options.batches.length) {
+          status.textContent = "本机暂无包含订单的导入批次。";
+          open.disabled = false;
+          return;
+        }
+        batch.innerHTML = '<option value="">请选择批次</option>' + options.batches.map((b) =>
+          `<option value="${esc(b.batch_id)}">#${esc(b.batch_id)} · ${esc(b.cutoff)} · ${esc(b.orders)} 单 / ${esc(b.lines)} 行</option>`).join("");
+        model.value = "";
+        open.remove();
+        panel.querySelector("#oa-choices").hidden = false;
+        select();
+      } catch (err) {
+        status.textContent = err.message;
+        open.disabled = false;
+      }
+    });
+    batch.addEventListener("change", select);
+    model.addEventListener("change", select);
+    preview.addEventListener("click", async () => {
+      if (preview.disabled) return;
+      const choice = { batch_id: Number(batch.value), model: model.value };
+      box.textContent = "";
+      status.textContent = "正在本机核对批次…";
+      lock(true);
+      try {
+        const p = await API.post(base + "preview", choice);
+        if (p.model !== choice.model || p.batch_id !== choice.batch_id || !p.confirmation ||
+            !p.disclosure || !p.estimated_cny || !p.requests || !p.price_note) {
+          throw new Error("预览信息不完整，请重新选择批次。");
+        }
+        status.textContent = "";
+        box.innerHTML = `
+          <div class="dh-box">
+            <div class="dh-box-t">批次 #${esc(p.batch_id)} · ${esc(orderModels[p.model])} · ${esc(p.orders)} 单 / ${esc(p.lines)} 行 · 共 ${esc(p.items)} 项</div>
+            <p>${esc(p.disclosure)}</p>
+            <p><b>预计 ¥${esc(p.estimated_cny)} · ${esc(p.requests)} 次请求</b> · ${esc(p.price_note)}</p>
+            <p>同一批次重新预览并确认后会再次计费。</p>
+            <label><input id="oa-consent" type="checkbox" autocomplete="off"> 我同意将本批上述数据发给 DeepSeek，并承担本次 API 费用</label>
+            <div class="wb-inline-bar">
+              <button id="oa-cancel" type="button" class="btn-ghost btn-sm">取消</button>
+              <button id="oa-run" type="button" class="btn-primary btn-sm" disabled>确认付费并分析本批</button>
+            </div>
+          </div>`;
+        const run = box.querySelector("#oa-run");
+        const consent = box.querySelector("#oa-consent");
+        consent.addEventListener("change", () => { run.disabled = !consent.checked; });
+        box.querySelector("#oa-cancel").addEventListener("click", select);
+        run.addEventListener("click", async () => {
+          if (run.disabled || !run.isConnected || !consent.checked ||
+              p.model !== model.value || p.batch_id !== Number(batch.value)) return;
+          run.disabled = true;
+          lock(true);
+          box.textContent = "";
+          status.textContent = "正在分析全部订单，请保留当前页面，勿重复提交。";
+          try {
+            // 大批次预留逐块请求时间，浏览器定时器上限为有符号 32 位。
+            const workMs = p.requests * 90000;
+            const timeoutMs = Math.min(2147483647, Math.max(3600000, workMs + 180000));
+            const result = await API.post(base + "run", {
+              ...choice, confirmation: p.confirmation, confirm_payment: true,
+            }, undefined, { timeoutMs });
+            status.textContent = "";
+            renderOrderResults(box, result);
+          } catch (err) {
+            const reason = err.status ? err.message : "未收到完整结果。";
+            status.textContent = `${reason} 本批可能已产生费用，用量可能不完整，请先核实 DeepSeek 账单。`;
+          } finally {
+            lock(false);
+          }
+        });
+      } catch (err) {
+        status.textContent = err.message;
+      } finally {
+        lock(false);
+      }
+    });
+  }
+
   function renderDataOntology(env) {
     if (env.availability.status === "locked") return missBox("数据健康", env.availability);
     const d = env.data;
@@ -3990,6 +4175,7 @@
         ${kpiBox("缺进价成本商品", `${k.missing_cost_skus} 品`, `缺效期批次 ${k.missing_expiry_snapshots} 条 · 绝不按 0 估算`, "", k.missing_cost_skus > 0 ? "y" : "g")}
         ${kpiBox("已开通经营视角", `${activeTabCnt} / ${tabs.length}`, d.lint && d.lint.ok ? "账目核对校验正常" : `发现 ${k.lint_errors_count || 0} 项配置提醒`, d.lint && d.lint.ok ? "pos" : "warn", d.lint && d.lint.ok ? "g" : "o")}
       </div>
+      ${renderOrderPanel()}
       ${sec("02", "业务报表接入进度与数据体检中心")}
       <div class="grid g12">
         ${card(`ERP 业务报表接入状态（已生效 ${connectedBiz.length} 张）`, bizListHtml, optionalBiz.length ? `另有 ${optionalBiz.length} 张可选扩展折叠在下方` : "全部业务报表已接入")}
@@ -4012,6 +4198,7 @@
   }
 
   async function mountDataOntology() {
+    mountOrderPanel();
     const replayBtn = $("btn-replay-q");
     if (replayBtn) {
       replayBtn.addEventListener("click", async () => {

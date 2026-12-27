@@ -109,7 +109,7 @@ def test_setup_login_pages_zero_external_links_and_strict_csp(admin_engine, seed
         for path in ("/setup", "/login", "/cockpit"):
             r = client.get(path)
             assert r.status_code == 200, path
-            assert "AGPL-3.0-only" in r.text
+            assert "MITNC-1.0" in r.text
             assert "<!--SMB_AGPL_FOOTER-->" not in r.text
             assert "script-src 'self'" in r.headers.get("content-security-policy", "")
             # 无外部脚本或外部样式链接

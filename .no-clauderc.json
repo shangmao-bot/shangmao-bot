@@ -1,0 +1,7 @@
+{
+  "blockMcpConfig": true,
+  "extraPatterns": [
+    "Co-Authored-By:\\s*Anthropic",
+    "Signed-off-by:.*@anthropic\\.com"
+  ]
+}

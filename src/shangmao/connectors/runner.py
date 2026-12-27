@@ -406,6 +406,7 @@ def _finalize_import(
     session: Session | None,
     skipped_subtotals: dict[str, int],
     allow_confirmed_update: bool = False,
+    config_dir: Path | None = None,
 ) -> ConnectorRunResult:
     if dry_run or not report.allows_business_conclusions() or pkg is None:
         return ConnectorRunResult(
@@ -425,6 +426,7 @@ def _finalize_import(
                 quarantine_unresolved=quarantine_unresolved,
                 fallback_catalog=fallback_catalog if quarantine_unresolved else None,
                 allow_confirmed_update=allow_confirmed_update,
+                config_dir=config_dir,
             )
     except (ImportRejected, PackageContractError) as exc:
         report.blocking_errors.append(f"标准包导入阻断: {exc}")
@@ -787,6 +789,7 @@ def run_file_import_connector(
         session=session,
         skipped_subtotals=skipped,
         allow_confirmed_update=allow_confirmed_update,
+        config_dir=instance_dir,
     )
 
 

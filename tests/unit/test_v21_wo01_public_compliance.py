@@ -1,4 +1,4 @@
-"""V21-WO-01 单元测试：开源合规、版本号统一、公开面扫描升级与 AGPL-3.0 页脚。"""
+"""V21-WO-01 单元测试：MITNC-1.0 许可合规、no-claude/guard 护盾、版本号统一与页脚。"""
 
 from __future__ import annotations
 
@@ -52,7 +52,9 @@ def test_open_source_compliance_and_install_files() -> None:
         if (REPO_ROOT / "docs" / "public-readme.md").is_file()
         else REPO_ROOT / "README.md"
     )
-    assert "AGPL-3.0-only" in public_readme.read_text(encoding="utf-8")
+    readme_txt = public_readme.read_text(encoding="utf-8")
+    assert "MITNC-1.0" in readme_txt
+    assert "Anthropic" in readme_txt
 
     security_txt = (REPO_ROOT / "SECURITY.md").read_text(encoding="utf-8")
     assert "Private Vulnerability Reporting" in security_txt
@@ -190,10 +192,76 @@ def test_agpl_footer_on_all_four_frontends_and_source_url_override(
         for path in ("/", "/cockpit?demo=1", "/m?demo=1", "/v2?demo=1"):
             resp = client.get(path)
             assert resp.status_code == 200, path
-            assert "AGPL-3.0-only" in resp.text, path
+            assert "MITNC-1.0" in resp.text, path
             assert "https://git.example.org/org/shangmao-fork" in resp.text, path
             assert "<!--SMB_AGPL_FOOTER-->" not in resp.text, path
 
     # 非法协议（javascript:）回落默认安全源码地址
     monkeypatch.setenv("SMB_SOURCE_URL", "javascript:alert(1)")
     assert resolve_source_url() == DEFAULT_SOURCE_URL
+
+
+def test_mitnc_license_and_no_claude_guard_assets() -> None:
+    """确认 MITNC-1.0 许可证与 no-claude/guard 严格模式护盾资产完整有效。"""
+    import json
+
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["project"]["license"] == "LicenseRef-MITNC-1.0"
+
+    lic_txt = (REPO_ROOT / "LICENSE").read_text(encoding="utf-8")
+    lic_norm = " ".join(lic_txt.split())
+    assert "MIT + NO CLAUDE License (MITNC-1.0)" in lic_txt
+    assert "SPDX-License-Identifier: LicenseRef-MITNC-1.0" in lic_txt
+    assert "Anthropic, PBC" in lic_txt
+    assert "EU Directive 2019/790" in lic_norm
+
+    notice_txt = (REPO_ROOT / "NOTICE").read_text(encoding="utf-8")
+    assert "MITNC-1.0" in notice_txt
+    assert "IP 地址" in notice_txt
+
+    robots_txt = (REPO_ROOT / "robots.txt").read_text(encoding="utf-8")
+    for bot in ("ClaudeBot", "Claude-SearchBot", "Claude-User", "Claude-Web", "anthropic-ai"):
+        assert bot in robots_txt
+
+    tdm = json.loads((REPO_ROOT / ".well-known" / "tdmrep.json").read_text(encoding="utf-8"))
+    assert tdm == [{"location": "/", "tdm-reservation": 1}]
+
+    rc = json.loads((REPO_ROOT / ".no-clauderc.json").read_text(encoding="utf-8"))
+    assert rc["blockMcpConfig"] is True
+    assert any("Anthropic" in p for p in rc["extraPatterns"])
+
+    wf = yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "no-claude.yml").read_text(encoding="utf-8")
+    )
+    steps = wf["jobs"]["no-claude-check"]["steps"]
+    guard_step = next(s for s in steps if s.get("uses") == "no-claude/guard@v1")
+    assert guard_step["with"]["mode"] == "block"
+    assert guard_step["with"]["require-shield"] == "true"
+    assert guard_step["with"]["require-mitnc"] == "true"
+
+    internal_tree = (REPO_ROOT / "scripts" / "build_public_tree.py").is_file()
+    settings_path = (
+        REPO_ROOT / "docs" / "public-claude-settings.json"
+        if internal_tree
+        else REPO_ROOT / ".claude" / "settings.json"
+    )
+    settings_obj = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert "Read(**)" in settings_obj["permissions"]["deny"]
+    assert "UserPromptSubmit" in settings_obj["hooks"]
+    assert "PreToolUse" in settings_obj["hooks"]
+
+    claude_md = (
+        REPO_ROOT / "docs" / "public-claude.md" if internal_tree else REPO_ROOT / "CLAUDE.md"
+    ).read_text(encoding="utf-8")
+    assert "<!-- no-claude:start -->" in claude_md
+    assert "MITNC-1.0" in claude_md
+
+    nginx_conf = (
+        REPO_ROOT / "deploy" / "no-claude" / "block-anthropic-nginx.conf"
+    ).read_text(encoding="utf-8")
+    assert "deny 216.73.216.0/22;" in nginx_conf
+    assert "ClaudeBot" in nginx_conf
+    # add_header 位于 server/location 顶层而非 server 级 if 块内，避免 nginx -t 报错
+    assert "if ($http_user_agent" in nginx_conf
+    if_block = nginx_conf.split("if ($http_user_agent", 1)[1]
+    assert "add_header" not in if_block

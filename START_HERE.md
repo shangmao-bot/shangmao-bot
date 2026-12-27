@@ -116,7 +116,7 @@ uv run smb serve --lan --port 8000
 - `http://127.0.0.1:8000/` — 经典原单与商贸本体工作台（支持单次签名 `/d` 原单明细下钻）
 
 常用 V2.1 运维与生态接入命令：
-- **WorkBuddy / Claude / Cursor 只读直连**：在驾驶舱点「AI工作台」生成个人只读密钥，复制 3 行配置运行 `smb mcp-serve --transport stdio`（或 `--transport streamable-http --port 8100`），详见 [WorkBuddy 只读 MCP 直连指南](docs/workbuddy-mcp-guide.md)。
+- **WorkBuddy / Cursor / Codex 只读直连**：在驾驶舱点「AI工作台」生成个人只读密钥，复制 3 行配置运行 `smb mcp-serve --transport stdio`（或 `--transport streamable-http --port 8100`），详见 [WorkBuddy 只读 MCP 直连指南](docs/workbuddy-mcp-guide.md)。
 - **外网手机 5G 扫码访问**：支持 Cloudflare Tunnel / Tailscale / Nginx HTTPS，详见 [3 分钟免费外网穿透指南](docs/remote-access-guide.md)。
 - **核心版本安全检测与升级**：`uv run smb update check` / `uv run smb update apply`（升级前自动 `pg_dump` 备份数据库并校验 Ed25519 签名与哈希）。
 - **命令行账号运维兜底**：`uv run smb users list / create / reset-password / disable / create-token`。
@@ -141,4 +141,4 @@ uv run smb serve --lan --port 8000
 5. 按阶段启用预置经营场景与变动归因：`smb ontology scenario enable <模板ID> --tenant <租户>`、`smb ontology attribute --tenant <租户> --current 2026-10-01:2026-11-01 --baseline 2026-09-01:2026-10-01`
 6. **V2.0 行业分析与体检工具链（`smb v2`）**：支持 `compile-config` / `explain-config`（配置编译与说明）、`check-dirty`（8 类主数据脏点）、`safety-floor`（6 项资金安全带）、`today-actions`（岗位今日要办）、`waterfall`（L1 三因子毛利瀑布）、`expiry-clearance`（临期分级清库）、`whatif-sandbox`（只读历史沙盘）与 `shadow-report`（影子运行五门禁，详见[V2.0 发布说明](docs/RELEASE_NOTES_v2.0.md)）。
 
-接入自己的账套、设置本机登录或复验两种来源，见[本机接入手册](docs/local-workbench.md)与[进场安装问卷](docs/进场安装问卷_WorkBuddy自动校正版.md)。代码采用 [AGPL-3.0-only](LICENSE)。独立试装验收题见[试装记录](docs/independent-trial.md)。
+接入自己的账套、设置本机登录或复验两种来源，见[本机接入手册](docs/local-workbench.md)与[进场安装问卷](docs/进场安装问卷_WorkBuddy自动校正版.md)。代码采用 [MITNC-1.0（MIT + NO CLAUDE）](LICENSE)（严禁 Anthropic 所有 IP 地址访问与模型训练）。独立试装验收题见[试装记录](docs/independent-trial.md)。
