@@ -1389,6 +1389,11 @@
         permission_denied: "当前岗位无权执行",
         call_budget_exceeded: "本轮工具调用已达上限",
         zero_egress_blocked: "零外传模式已拦截",
+        ledger_first_required: "需先查本机账本再调用专家诊断",
+        revoked_card_masked: "已撤回知识卡引用已移除并遮蔽数值",
+        invalid_citation_masked: "无效证据引用已移除并遮蔽数值",
+        ungrounded_number_masked: "未核对数值已原位替换为待核",
+        false_zero_clause_pending: "缺口字段零值表述已改写为待核",
         adoption_unconfirmed: "最终采用情况待确认",
         unconfigured: "配置待核",
       };
@@ -1703,7 +1708,154 @@
         });
         box.appendChild(sources);
       }
+
+      const evPack = Array.isArray(p.evidence_pack) ? p.evidence_pack : [];
+      if (evPack.length) {
+        const kindLabels = {
+          ledger_fact: "账本证据",
+          company_rule: "公司红线",
+          knowledge_card: "授权知识卡",
+          expert_benchmark: "专家对标（非实绩）",
+          derived_scenario: "派生测算",
+        };
+        const compLabels = {
+          verified: "已核",
+          partial: "部分待核",
+          pending: "待核",
+          unavailable: "不可用",
+        };
+        const statusLabels = {
+          revoked: "已撤回",
+          superseded: "已替代",
+          archived: "已归档",
+        };
+        const packSec = el("div", "zk-trace-item zk-ev-pack");
+        packSec.appendChild(el("div", "zk-trace-step", `确定性证据包（${evPack.length} 条）`));
+        evPack.forEach((rec) => {
+          if (!rec || !rec.evidence_id) return;
+          const card = el("div", "zk-ev-card");
+          const head = el("div", "zk-ev-head");
+          head.appendChild(el("span", "zk-ev-id", rec.evidence_id));
+          head.appendChild(el("span", "zk-ev-kind", kindLabels[rec.kind] || "证据"));
+          const compTxt = compLabels[rec.completeness] || "";
+          if (compTxt) {
+            head.appendChild(
+              el(
+                "span",
+                `zk-ev-badge${rec.completeness === "pending" || rec.completeness === "partial" ? " is-pending" : ""}`,
+                compTxt,
+              ),
+            );
+          }
+          if (rec.status && rec.status !== "active" && statusLabels[rec.status]) {
+            head.appendChild(el("span", "zk-ev-badge is-revoked", statusLabels[rec.status]));
+          }
+          if (rec.citation_restricted) {
+            head.appendChild(el("span", "zk-ev-badge is-restricted", "仅内部参考 · 勿外传"));
+          }
+          card.appendChild(head);
+          if (rec.summary) {
+            card.appendChild(el("div", "zk-trace-sum", rec.summary));
+          }
+          const metaParts = [
+            rec.source_tool ? `工具：${rec.source_tool}` : "",
+            rec.period ? `期间：${rec.period}` : "",
+            rec.version ? `版本：${rec.version}` : "",
+            Array.isArray(rec.lineage) && rec.lineage.length
+              ? `血缘：${rec.lineage.join(" + ")}`
+              : "",
+            rec.source_ref ? `来源：${rec.source_ref}` : "",
+          ].filter(Boolean);
+          if (metaParts.length) {
+            card.appendChild(el("div", "zk-trace-args", metaParts.join(" · ")));
+          }
+          if (rec.pending_reason) {
+            card.appendChild(el("div", "zk-trace-args", `待核说明：${rec.pending_reason}`));
+          }
+          const kvs = Array.isArray(rec.key_values) ? rec.key_values : [];
+          if (kvs.length) {
+            const kvRow = el("div", "zk-ev-kvs");
+            kvs.slice(0, 8).forEach((kv) => {
+              if (!kv) return;
+              const valTxt =
+                kv.completeness !== "verified" || kv.value === null || kv.value === undefined
+                  ? `待核${kv.pending_reason ? `（${kv.pending_reason}）` : ""}`
+                  : Array.isArray(kv.display_forms) && kv.display_forms.length
+                    ? kv.display_forms[0]
+                    : String(kv.value);
+              kvRow.appendChild(
+                el(
+                  "span",
+                  `zk-ev-kv${kv.completeness !== "verified" ? " is-pending" : ""}`,
+                  `${kv.metric_label || kv.metric_key}：${valTxt}`,
+                ),
+              );
+            });
+            card.appendChild(kvRow);
+          }
+          packSec.appendChild(card);
+        });
+        box.appendChild(packSec);
+      }
+
       hostNode.appendChild(box);
+    }
+
+    function appendNumericHighlightedLine(targetNode, lineText, lineStart, spans) {
+      const text = String(lineText || "");
+      const validSpans = (Array.isArray(spans) ? spans : [])
+        .filter(
+          (sp) =>
+            sp &&
+            typeof sp.start === "number" &&
+            typeof sp.end === "number" &&
+            sp.end > sp.start &&
+            sp.start >= lineStart &&
+            sp.end <= lineStart + text.length,
+        )
+        .sort((a, b) => a.start - b.start);
+      if (!validSpans.length) {
+        targetNode.textContent = keepNegTogether(text);
+        return;
+      }
+      const clsMap = {
+        verified: "is-verified",
+        value_only_match: "is-value-only",
+        unbound_value: "is-unbound",
+        masked: "is-masked",
+        knowledge_ref: "is-ref",
+        expert_ref: "is-ref",
+        rule_ref: "is-ref",
+      };
+      const makeTextNode = (txt) =>
+        typeof document.createTextNode === "function"
+          ? document.createTextNode(txt)
+          : el("span", "", txt);
+      let cursor = 0;
+      validSpans.forEach((sp) => {
+        const rs = sp.start - lineStart;
+        const re = sp.end - lineStart;
+        if (rs < cursor) return;
+        const sliceText = text.slice(rs, re);
+        if (sp.text && sliceText !== sp.text) return;
+        if (rs > cursor) {
+          targetNode.appendChild(makeTextNode(keepNegTogether(text.slice(cursor, rs))));
+        }
+        const spEl = el(
+          "span",
+          `zk-num-span ${clsMap[sp.status] || "is-unbound"}`,
+          sliceText,
+        );
+        const tip = [sp.evidence_id ? `[${sp.evidence_id}]` : "", sp.note || ""]
+          .filter(Boolean)
+          .join(" ");
+        if (tip) spEl.title = tip;
+        targetNode.appendChild(spEl);
+        cursor = re;
+      });
+      if (cursor < text.length) {
+        targetNode.appendChild(makeTextNode(keepNegTogether(text.slice(cursor))));
+      }
     }
 
     function renderBotBubbleContents(bubble, data, cardOrigin, row) {
@@ -1738,25 +1890,51 @@
         if (provenance) appendExpertProvenanceStatus(localHost, provenance);
 
         const convBody = el("div", "zk-conv-body");
-        const rawLines = String(data.reply || "")
-          .split(/\r?\n+/)
-          .map((ln) => String(ln || "").trim())
-          .filter(Boolean);
+        const replyStr = String(data.reply || "");
+        const numericSpans =
+          provenance && Array.isArray(provenance.numeric_spans) ? provenance.numeric_spans : [];
+        const lineRanges = [];
+        let scanPos = 0;
+        while (scanPos < replyStr.length) {
+          const nlIdx = replyStr.indexOf("\n", scanPos);
+          const endPos = nlIdx < 0 ? replyStr.length : nlIdx;
+          const rawPiece = replyStr.slice(scanPos, endPos);
+          const trimmed = rawPiece.trim();
+          if (trimmed) {
+            const leadWs = rawPiece.indexOf(trimmed);
+            lineRanges.push({ raw: trimmed, start: scanPos + (leadWs >= 0 ? leadWs : 0) });
+          }
+          if (nlIdx < 0) break;
+          scanPos = nlIdx + 1;
+        }
         let activeUl = null;
-        if (rawLines.length) {
-          rawLines.forEach((rawLn) => {
+        if (lineRanges.length) {
+          lineRanges.forEach(({ raw: rawLn, start: lnStart }) => {
             const isBulletLn = /^(?:[*•]\s+|-(?!\s*[\d¥￥])\s+)/.test(rawLn);
             const cleaned = cleanPlainLine(rawLn);
             if (!cleaned) return;
+            const useSpans = numericSpans.length && cleaned === rawLn;
             if (isBulletLn) {
               if (!activeUl) {
                 activeUl = el("ul", "zk-b-list zk-conv-list");
                 convBody.appendChild(activeUl);
               }
-              activeUl.appendChild(el("li", "", keepNegTogether(cleaned)));
+              const li = el("li", "");
+              if (useSpans) {
+                appendNumericHighlightedLine(li, cleaned, lnStart, numericSpans);
+              } else {
+                li.textContent = keepNegTogether(cleaned);
+              }
+              activeUl.appendChild(li);
             } else {
               activeUl = null;
-              convBody.appendChild(el("p", "zk-b-text zk-conv-p", keepNegTogether(cleaned)));
+              const pNode = el("p", "zk-b-text zk-conv-p");
+              if (useSpans) {
+                appendNumericHighlightedLine(pNode, cleaned, lnStart, numericSpans);
+              } else {
+                pNode.textContent = keepNegTogether(cleaned);
+              }
+              convBody.appendChild(pNode);
             }
           });
         } else {
@@ -1772,6 +1950,61 @@
           if (!activeUl && ul.children.length) convBody.appendChild(ul);
         }
         localHost.appendChild(convBody);
+
+        const advisoryNotes =
+          provenance && Array.isArray(provenance.advisory_notes) ? provenance.advisory_notes : [];
+        if (advisoryNotes.length) {
+          const advBox = el("div", "zk-advisory-box");
+          advisoryNotes.forEach((note) => {
+            if (!note || !note.message) return;
+            const rowEl = el(
+              "div",
+              `zk-advisory-item${note.severity === "warning" ? " is-warn" : " is-info"}`,
+            );
+            rowEl.appendChild(
+              el(
+                "span",
+                "zk-advisory-tag",
+                note.severity === "warning" ? "核查提示" : "参考清单",
+              ),
+            );
+            rowEl.appendChild(el("span", "zk-advisory-msg", keepNegTogether(note.message)));
+            advBox.appendChild(rowEl);
+          });
+          if (advBox.children.length) localHost.appendChild(advBox);
+        }
+
+        const redlineNotices =
+          provenance && Array.isArray(provenance.applicable_redlines)
+            ? provenance.applicable_redlines
+            : [];
+        if (redlineNotices.length) {
+          const redBox = el("div", "zk-kb-box zk-redline-box");
+          redlineNotices.forEach((rn) => {
+            if (!rn || !rn.title) return;
+            const itemEl = el("div", "zk-kb-item is-conflict");
+            const itemTop = el("div", "zk-kb-item-top");
+            const badgeTxt = `${rn.evidence_id || "R"} · ${rn.authority_level === "safety_floor" ? "资金安全带" : "公司红线提醒"}`;
+            itemTop.appendChild(el("span", "zk-kb-badge is-conflict", badgeTxt));
+            const titleTxt = rn.rule_version ? `${rn.title}（v${rn.rule_version}）` : rn.title;
+            itemTop.appendChild(el("span", "zk-kb-item-title", titleTxt));
+            itemEl.appendChild(itemTop);
+            if (rn.summary) {
+              itemEl.appendChild(el("div", "zk-kb-item-sum", keepNegTogether(rn.summary)));
+            }
+            if (rn.stripped_actions_count > 0) {
+              itemEl.appendChild(
+                el(
+                  "div",
+                  "zk-trace-args",
+                  `已按公司红线自动移除 ${rn.stripped_actions_count} 项冲突可执行动作`,
+                ),
+              );
+            }
+            redBox.appendChild(itemEl);
+          });
+          if (redBox.children.length) localHost.appendChild(redBox);
+        }
 
         const docRefs = Array.isArray(data.doc_refs) ? data.doc_refs : [];
         if (docRefs.length) {

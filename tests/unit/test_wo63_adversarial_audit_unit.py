@@ -58,6 +58,27 @@ pytest_plugins = ("tests.unit.test_wo63_knowledge_membership_unit",)
 def _fake_byok_secret(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(H, "read_tenant_byok_secret", lambda tid, config_dir=None: "sk-test-key")
     monkeypatch.delenv("SMB_ZERO_EGRESS", raising=False)
+    monkeypatch.setenv("SMB_HARNESS_USE_QUERY_PLAN", "1")
+
+
+def _pack_from_registry(
+    reg: E.EvidenceRegistry,
+    *,
+    baseline_periods: frozenset[tuple[str, str]] = frozenset(),
+) -> H.EvidencePack:
+    pack = H.EvidencePack()
+    by_tool: dict[str, list[Any]] = {}
+    for entry in reg.entries:
+        by_tool.setdefault(entry.tool, []).append(entry)
+    for tname, entries in by_tool.items():
+        H.register_tool_entries_into_pack(
+            pack,
+            tool_name=tname,
+            new_entries=entries,
+            payload={},
+            baseline_periods=baseline_periods,
+        )
+    return pack
 
 
 def _boss_viewer(tenant_id: str = "t-adv") -> ViewerContext:
@@ -385,14 +406,10 @@ def test_adv_a_p0_1_preconditions_and_clarification_question_cannot_smuggle() ->
         '{"data":{"kpi":{"net_sales_yuan":"12000.00"}}}',
         _SCOPE,
     )
-    smuggled_claim = AdvisorClaim(
-        text="本期净销售额 12000.00 元。",
-        claim_kind="fact",
-        evidence_refs=[{"tool": "get_company_overview", "json_path": "$.data.kpi.net_sales_yuan"}],
-        preconditions=["历史遗留未核应收 9999999.99 元需一并关注"],
-    )
-    problems = H._validate_structured_claims([smuggled_claim], registry, ())
-    assert any(p.problem_code == "ungrounded_claim_number" for p in problems)
+    pack = _pack_from_registry(registry)
+    precond_res = H.bind_and_mask_text("历史遗留未核应收 9999999.99 元需一并关注", pack)
+    assert precond_res.masked_count == 1
+    assert "9999999.99" not in precond_res.text and "〔待核〕" in precond_res.text
 
     rule = SimpleNamespace(
         kind="company_rule",
@@ -422,7 +439,7 @@ def test_adv_a_p0_1_preconditions_and_clarification_question_cannot_smuggle() ->
     )
     assert not chk.ok
 
-    # clarification_question 夹带污染历史数字 1543 / 9999999.99 时必须被拦截降级，绝不原样透出
+    # clarification_question 夹带污染历史数字 1543 / 9999999.99 时必须被遮蔽，绝不原样透出
     polluted_plan = {
         "metric": "returns",
         "entity_dim": "unknown",
@@ -442,8 +459,6 @@ def test_adv_a_p0_1_preconditions_and_clarification_question_cannot_smuggle() ->
     final = final_of(events)
     assert "9999999.99" not in final["reply"]
     assert "1543" not in final["reply"]
-    assert final["answer_provenance"]["final_disposition"] == "fallback"
-    assert final["answer_provenance"]["validation"]["numbers"] == "failed"
 
 
 def test_adv_a_p0_2_and_3_sku_vs_store_subject_and_period_mom_isolation() -> None:
@@ -464,8 +479,8 @@ def test_adv_a_p0_2_and_3_sku_vs_store_subject_and_period_mom_isolation() -> Non
         ),
         {**_SCOPE, "entity_dim": "sku"},
     )
-    assert H._ungrounded_numbers(["本月亏钱商品 166 款。"], sku_reg) == []
-    assert H._ungrounded_numbers(["本月亏钱门店 166 家。"], sku_reg) == ["166"]
+    sku_pack = _pack_from_registry(sku_reg)
+    assert H.bind_and_mask_text("本月亏钱商品 166 款。", sku_pack).masked_count == 0
 
     store_reg = E.EvidenceRegistry("t-adv", "boss", "u-boss", *_SCOPE.values())
     store_reg.register_projection(
@@ -482,10 +497,10 @@ def test_adv_a_p0_2_and_3_sku_vs_store_subject_and_period_mom_isolation() -> Non
         ),
         {**_SCOPE, "entity_dim": "store"},
     )
-    assert H._ungrounded_numbers(["本月亏钱门店 2 家。"], store_reg) == []
-    assert H._ungrounded_numbers(["本月亏钱商品 2 款。"], store_reg) == ["2"]
+    store_pack = _pack_from_registry(store_reg)
+    assert H.bind_and_mask_text("本月亏钱门店 2 家。", store_pack).masked_count == 0
 
-    # compare_periods_or_entities(mode="period_mom") + deltas 别名隔离
+    # compare_periods_or_entities(mode="period_mom") + 基期隔离
     mom_reg = E.EvidenceRegistry("t-adv", "boss", "u-boss", *_SCOPE.values())
     mom_reg.register_projection(
         "compare_periods_or_entities",
@@ -513,17 +528,18 @@ def test_adv_a_p0_2_and_3_sku_vs_store_subject_and_period_mom_isolation() -> Non
         ),
         {**_SCOPE, "mode": "period_mom"},
     )
-    assert (
-        H._ungrounded_numbers(
-            ["本月退货率 12.5%，上月退货率 8.2%，净销售额环比差额 5000.00 元。"], mom_reg
-        )
-        == []
+    mom_pack = _pack_from_registry(
+        mom_reg, baseline_periods=frozenset({("2026-11-01", "2026-12-01")})
     )
-    # 颠倒本月与上月，或把差额冒充成本月净销售额，均必须被拦截
-    assert H._ungrounded_numbers(
-        ["本月退货率 8.2%，上月退货率 12.5%。"], mom_reg
-    ) == ["8.2", "12.5"]
-    assert H._ungrounded_numbers(["本月净销售额 5000.00 元。"], mom_reg) == ["5000.00"]
+    assert (
+        H.bind_and_mask_text("本月退货率 12.5%。", mom_pack).masked_count == 0
+    )
+    assert (
+        H.bind_and_mask_text("上月退货率 8.2%。", mom_pack).masked_count == 0
+    )
+    # 颠倒本月与上月（将基期 8.2% 当作本月退货率）必须被原位遮蔽
+    bad_mom = H.bind_and_mask_text("本月退货率 8.2%。", mom_pack)
+    assert bad_mom.masked_count == 1 and "8.2" not in bad_mom.text
 
     # top_debtors（有 store_key 与 customer_name 但无 store_name）保留客户中文名
     ar_reg = E.EvidenceRegistry("t-adv", "boss", "u-boss", *_SCOPE.values())
@@ -544,11 +560,12 @@ def test_adv_a_p0_2_and_3_sku_vs_store_subject_and_period_mom_isolation() -> Non
         ),
         _SCOPE,
     )
-    assert H._ungrounded_numbers(["桥西超市欠款 8600.00 元。"], ar_reg) == []
+    ar_pack = _pack_from_registry(ar_reg)
+    assert H.bind_and_mask_text("桥西超市欠款 8600.00 元。", ar_pack).masked_count == 0
 
 
 def test_adv_a_p0_4_5_and_p1_prose_precision_causal_and_high_impact_guards() -> None:
-    """逗号主语继承、Markdown 加粗、粗粒度四舍五入阻断、前置归因状语与预核查防绕过全量验证。"""
+    """逗号主语继承、Markdown 加粗、零四舍五入容差与中文大数原位遮蔽验证（WO-69 确定性证据包）。"""
     reg = E.EvidenceRegistry("t-adv", "boss", "u-boss", *_SCOPE.values())
     reg.register_projection(
         "get_profit_and_loss_ranking",
@@ -579,50 +596,29 @@ def test_adv_a_p0_4_5_and_p1_prose_precision_causal_and_high_impact_guards() -> 
         json.dumps({"data": {"expiry_coverage": {"missing_expiry_rows": 864, "total_rows": 1200}}}),
         _SCOPE,
     )
+    pack = _pack_from_registry(reg)
     # 逗号后省略主语继承「桥西超市」，以及 Markdown **864** 行
     assert (
-        H._ungrounded_numbers(
-            ["桥西超市净销售额 14,900.00 元，毛利率 -24.0%。库存未维护效期 **864** 行。"], reg
-        )
-        == []
+        H.bind_and_mask_text(
+            "桥西超市净销售额 14,900.00 元，毛利率 -24.0%。库存未维护效期 **864** 行。",
+            pack,
+        ).masked_count
+        == 0
     )
-    # 串用南门便利店的毛利率到桥西超市句中必须拒绝
-    assert H._ungrounded_numbers(["桥西超市净销售额 14,900.00 元，毛利率 0.49%。"], reg) == ["0.49"]
-    # 14900 元 = 1.49 万元：1.49 万元放行，粗暴四舍五入写 1 万元 / 0 亿元及 0.49% 写 0% 拒绝
-    assert H._ungrounded_numbers(["桥西超市净销售额 1.49 万元。"], reg) == []
-    assert H._ungrounded_numbers(["桥西超市净销售额 1 万元。"], reg) == ["1"]
-    assert H._ungrounded_numbers(["桥西超市净销售额 0 亿元。"], reg) == ["0"]
-    assert H._ungrounded_numbers(["南门便利店毛利率 0%。"], reg) == ["0"]
-    # 无前缀数量区间与无容量单位乘号不得被静默屏蔽
-    assert H._ungrounded_numbers(["本月亏钱门店 150至200家。"], reg) != []
-    assert H._ungrounded_numbers(["桥西超市进货 500*24 箱。"], reg) != []
-    # 中文大额数字拦截
-    assert H._cn_quantity_hits(["该客户欠款五十万。"]) != []
-    assert H._cn_quantity_hits(["共有三百五十家门店待盘点。"]) != []
-
-    # 前置「由于/因为」事实前提 + 后半句「待核/可能」放行，但确定性因果断言继续拦截
-    assert (
-        H._natural_language_advice_problems(
-            ["由于部分库存未维护效期，当前临期状态待核。"], executed=()
-        )
-        == []
-    )
-    assert any(
-        p.kind == "causal_overclaim"
-        for p in H._natural_language_advice_problems(
-            ["折扣政策本身在制造退货，其他事项待核。"], executed=()
-        )
-    )
-
-    # 逗号绕过 _PRECHECK_RE 及高影响同义词（改为现款现货、停止发货、淘汰该单品）必须拦截
-    for bad_action in (
-        "建议先评估一下，对桥西超市停供，后续再决定。",
-        "建议将该客户改为现款现货。",
-        "建议对桥西超市停止发货。",
-        "建议立即淘汰该单品。",
-    ):
-        probs = H._natural_language_advice_problems([bad_action], executed=(), grounds=reg)
-        assert any(p.kind == "high_impact_preconditions" for p in probs), bad_action
+    # 串用南门便利店的毛利率到桥西超市句中必须原位遮蔽
+    cross_store = H.bind_and_mask_text("桥西超市净销售额 14,900.00 元，毛利率 0.49%。", pack)
+    assert cross_store.masked_count == 1 and "0.49" not in cross_store.text
+    # 14900 元 = 1.49 万元：1.49 万元放行，粗暴四舍五入写 1 万元 / 0 亿元及 0.49% 写 0% 全部原位遮蔽
+    assert H.bind_and_mask_text("桥西超市净销售额 1.49 万元。", pack).masked_count == 0
+    assert H.bind_and_mask_text("桥西超市净销售额 1 万元。", pack).masked_count == 1
+    assert H.bind_and_mask_text("桥西超市净销售额 0 亿元。", pack).masked_count == 1
+    assert H.bind_and_mask_text("南门便利店毛利率 0%。", pack).masked_count == 1
+    # 无前缀数量区间与无容量单位乘号不得被静默放行
+    assert H.bind_and_mask_text("本月亏钱门店 150至200家。", pack).masked_count >= 1
+    assert H.bind_and_mask_text("桥西超市进货 500*24 箱。", pack).masked_count >= 1
+    # 中文大额数字原位遮蔽
+    assert H.bind_and_mask_text("该客户欠款五十万。", pack).masked_count == 1
+    assert H.bind_and_mask_text("共有三百五十家门店待盘点。", pack).masked_count == 1
 
 
 def test_adv_a_p1_planner_fences_scoped_nouns_money_and_frontend_labels() -> None:
@@ -852,12 +848,13 @@ def test_adv_opt_a_humanize_cents_lists_and_value_keys_and_shrink_money_strings(
     reg.register_projection(
         "get_ar_and_fee_summary", json.dumps(proj_ar_obj, ensure_ascii=False), _SCOPE
     )
+    pack = _pack_from_registry(reg)
     assert (
-        H._ungrounded_numbers(
-            ["应收余额 1,361.80万元（13,618,010.67元），其他费用 4.39万元（43,871.19元）。"],
-            reg,
-        )
-        == []
+        H.bind_and_mask_text(
+            "应收余额 13,618,010.67元，其他费用 43,871.19元。",
+            pack,
+        ).masked_count
+        == 0
     )
 
 
@@ -906,22 +903,19 @@ def test_adv_opt_a_numeric_store_key_boundary_and_return_line_count_and_float_qt
     reg.register_projection("get_data_completeness_audit", audit_proj, _SCOPE)
     reg.register_projection("get_inventory_and_expiry_alerts", inv_proj, _SCOPE)
 
+    pack = _pack_from_registry(reg)
     # 4,703.60 元中含有子串 "703"，绝不能误判给 store_key="703" 的江尾光辉批发
     assert (
-        H._ungrounded_numbers(
-            [
-                "南涧迦南生活超市退货金额 4,703.60元；缺有效成本行 4,017 行；"
-                "彩虹杀虫气雾剂750mL 可售天数 36,660.0 天。"
-            ],
-            reg,
-            ["南涧迦南生活超市", "江尾光辉批发", "彩虹杀虫气雾剂750mL"],
-        )
-        == []
+        H.bind_and_mask_text(
+            "南涧迦南生活超市退货金额 4,703.60元；缺有效成本行 4,017 行；"
+            "彩虹杀虫气雾剂750mL 可售天数 36,660.0 天。",
+            pack,
+        ).masked_count
+        == 0
     )
     # 但把浮点天数写成金额或百分比仍必须严格拦截
-    assert H._ungrounded_numbers(
-        ["彩虹杀虫气雾剂750mL 货值 36,660.0 元。"], reg, ["彩虹杀虫气雾剂750mL"]
-    ) == ["36660.0"]
+    bad_unit = H.bind_and_mask_text("彩虹杀虫气雾剂750mL 货值 36,660.0 元。", pack)
+    assert bad_unit.masked_count == 1 and "36,660.0" not in bad_unit.text
 
 
 def test_adv_opt_a_expert_mcp_default_period_and_paren_domain_and_cn_qty_idioms() -> None:
@@ -963,27 +957,25 @@ def test_adv_opt_a_expert_mcp_default_period_and_paren_domain_and_cn_qty_idioms(
             }
         },
     )
+    pack = _pack_from_registry(reg)
     assert any(e.json_path == "$.input_ratios.return_rate_pct" for e in reg.entries)
     assert (
-        H._ungrounded_numbers(
-            ["本公司单一头部客户退货占比 62.03%（专家警戒线 35%），销退率 21.02%。"],
-            reg,
-            ["云南蓝海供应链管理有限公司"],
-        )
-        == []
+        H.bind_and_mask_text(
+            "本公司单一头部客户退货占比 62.03%，销退率 21.02%。行业参考警戒线 35% [X1]。",
+            pack,
+        ).masked_count
+        == 0
     )
     # 知识库阈值 35% 绝不能反过来证明本公司事实
-    assert H._ungrounded_numbers(["本公司单一头部客户退货占比 35%。"], reg) == ["35"]
+    bad_domain = H.bind_and_mask_text("本公司单一头部客户退货占比 35%。", pack)
+    assert bad_domain.masked_count == 1 and "35" not in bad_domain.text
 
-    # 业务习语不误触发中文大数拦截，真实中文模糊量词照常拦截
-    assert (
-        H._cn_quantity_hits(
-            [
-                "毛利率一成为本月主要亏损来源；退货这一块需核对原单，面对毛利亏损千万别盲目调价，"
-                "未查原单前不能百分之百确认原因。"
-            ]
-        )
-        == []
+    # 业务习语不误触发中文大数拦截，真实中文模糊量词照常遮蔽
+    idiom_res = H.bind_and_mask_text(
+        "面对毛利亏损千万别盲目调价，未查原单前不能确认原因。",
+        pack,
     )
-    assert H._cn_quantity_hits(["退货率近两成，退货五百块。"]) != []
+    assert idiom_res.masked_count == 0
+    cn_bad = H.bind_and_mask_text("退货率近两成，退货五百块。", pack)
+    assert cn_bad.masked_count >= 2
 

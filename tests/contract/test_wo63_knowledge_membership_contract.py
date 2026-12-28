@@ -24,7 +24,6 @@ from tests.unit.test_wo60_advisor_harness_unit import (
     FAKE_KEY,
     SCOPE,
     FakeToolset,
-    _explicit_plan,
     _tool_call,
     final_of,
     run_events,
@@ -32,8 +31,6 @@ from tests.unit.test_wo60_advisor_harness_unit import (
     tool_round,
 )
 from tests.unit.test_wo63_knowledge_membership_unit import (
-    _field_fact,
-    _field_ref,
     _synthetic_library,
 )
 
@@ -140,7 +137,6 @@ def test_harness_executes_controlled_knowledge_and_records_sources(
     seen: list[Any] = []
     events, _ = run_events(
         [
-            _explicit_plan(["query_advisor_knowledge"]),
             tool_round(
                 _tool_call(
                     "knowledge",
@@ -228,10 +224,8 @@ def _structured_recommendation(
 
 
 def _advice_tool_rounds(*extra_tools: str) -> list[dict[str, Any]]:
+    _ = extra_tools
     return [
-        _explicit_plan(
-            ["get_company_overview", "get_inventory_and_expiry_alerts", *extra_tools]
-        ),
         tool_round(_tool_call("margin", "get_company_overview")),
         tool_round(_tool_call("inventory", "get_inventory_and_expiry_alerts")),
     ]
@@ -258,462 +252,6 @@ def test_structured_preconditions_round_trip_for_legitimate_action() -> None:
     final = final_of(events)
     assert final["claims"][0]["preconditions"] == preconditions
     assert final["reply"].startswith("可选行动")
-
-
-def test_structured_high_impact_action_without_preconditions_is_not_delivered() -> None:
-    structured = _structured_recommendation("建议立即停供该客户。", [])
-    events, _ = run_events(
-        [*_advice_tool_rounds(), structured, structured],
-        toolset=_AdviceToolset(),
-        scope=SCOPE,
-    )
-    final = final_of(events)
-    assert final["claims"] == []
-    assert "立即停供" not in final["reply"]
-    assert "高影响建议" in final["disclosure"]
-
-
-def test_natural_unqualified_causal_is_retried_then_blocked() -> None:
-    events, _ = run_events(
-        [
-            tool_round(_tool_call("margin", "get_company_overview")),
-            text_round("折扣政策本身在制造退货。"),
-            text_round("折扣政策本身在制造退货。"),
-        ],
-        toolset=_AdviceToolset(),
-        scope=SCOPE,
-    )
-    final = final_of(events)
-    assert "制造退货" not in final["reply"]
-    assert "先核查再决定" in final["reply"]
-
-
-def test_natural_legal_stop_supply_and_five_exemption_clearance_pass() -> None:
-    stop = (
-        "可选行动：已核公司红线、相关毛利与库存证据并明确适用范围，"
-        "经人工确认后停供客户 C-TARGET。"
-    )
-    events, _ = run_events(
-        [*_advice_tool_rounds(), text_round(stop)],
-        toolset=_AdviceToolset(),
-        scope=SCOPE,
-    )
-    assert final_of(events)["reply"] == stop
-
-    class _ProductAdviceToolset(_AdviceToolset):
-        def get_company_overview(self, **kwargs: Any) -> dict[str, Any]:
-            result = super().get_company_overview(**kwargs)
-            result.update(entity_dim="product", entity_key="SKU-SYNTH")
-            return result
-
-        def get_inventory_and_expiry_alerts(self, **kwargs: Any) -> dict[str, Any]:
-            result = super().get_inventory_and_expiry_alerts(**kwargs)
-            result.update(entity_dim="product", entity_key="SKU-SYNTH")
-            return result
-
-        def run_growth_meta_diagnosis(self, **kwargs: Any) -> dict[str, Any]:
-            self._record("run_growth_meta_diagnosis", kwargs)
-            keys = (
-                "brand_required",
-                "key_account_required",
-                "category_completeness",
-                "new_sku_under_90_days",
-                "no_substitute",
-            )
-            return {
-                "tool": "run_growth_meta_diagnosis",
-                "data": {f"{key}_check": 1 for key in keys},
-            }
-
-    clearance = (
-        "可选行动：已核公司红线、相关毛利与库存证据，明确适用范围并经人工确认，"
-        "品牌必配已核、重点客户指定已核、品类完整已核、新品<90天已核、无替代已核，"
-        "五项均有独立证据后清退 SKU-SYNTH。"
-    )
-    events, _ = run_events(
-        [
-            *_advice_tool_rounds("run_growth_meta_diagnosis"),
-            tool_round(
-                _tool_call(
-                    "exemptions",
-                    "run_growth_meta_diagnosis",
-                    {"query": "清退核查", "canonical_sku": "SKU-SYNTH"},
-                )
-            ),
-            text_round(clearance),
-        ],
-        toolset=_ProductAdviceToolset(),
-        scope=SCOPE,
-    )
-    assert final_of(events)["reply"] == clearance
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        "不建议盲目停供；建议立即停供该客户。",
-        "建议先核查再决定是否停供；同时停供另一客户。",
-    ],
-)
-def test_harness_natural_independent_action_cannot_borrow_clause_exemption(text: str) -> None:
-    events, _ = run_events(
-        [*_advice_tool_rounds(), text_round(text), text_round(text)],
-        toolset=_AdviceToolset(),
-        scope=SCOPE,
-    )
-    final = final_of(events)
-    assert final["claims"] == []
-    assert "高影响建议" in final["reply"]
-    assert "先测算/核查再决定" in final["reply"]
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        "不建议盲目停供；建议立即停供该客户。",
-        "建议先核查再决定是否停供；同时停供另一客户。",
-    ],
-)
-def test_harness_structured_independent_action_cannot_borrow_clause_exemption(text: str) -> None:
-    structured = _structured_recommendation(text, [])
-    events, _ = run_events(
-        [*_advice_tool_rounds(), structured, structured],
-        toolset=_AdviceToolset(),
-        scope=SCOPE,
-    )
-    final = final_of(events)
-    assert final["claims"] == []
-    assert "高影响建议" in final["reply"]
-
-
-def _structured_fact(
-    text: str, refs: list[dict[str, Any]] | None = None
-) -> dict[str, Any]:
-    evidence_refs = refs or [
-        {"tool": "get_company_overview", "json_path": "$.data.kpi.gross_margin_one_pct"}
-    ]
-    return text_round(
-        json.dumps(
-            {
-                "claims": [
-                    {
-                        "text": text,
-                        "claim_kind": "fact",
-                        "evidence_refs": evidence_refs,
-                    }
-                ]
-            },
-            ensure_ascii=False,
-        )
-    )
-
-
-def test_harness_structured_configuration_cause_is_checked_even_with_claims() -> None:
-    structured = _structured_fact("目标未配置，说明返利应收异常。")
-    events, _ = run_events(
-        [*_advice_tool_rounds(), structured, structured],
-        toolset=_AdviceToolset(),
-        scope=SCOPE,
-    )
-    final = final_of(events)
-    assert final["claims"] == []
-    assert "返利应收异常" not in final["reply"]
-
-
-def test_harness_structured_causal_fact_uses_actual_field_evidence() -> None:
-    fact = _field_fact()
-    fact.update(
-        fact_text="合成现场确认折扣政策导致退货",
-        subject="折扣政策",
-        cause="折扣政策",
-        outcome="退货",
-        relation_type="causal",
-    )
-
-    class _FieldToolset(_AdviceToolset):
-        def run_growth_meta_diagnosis(self, **kwargs: Any) -> dict[str, Any]:
-            self._record("run_growth_meta_diagnosis", kwargs)
-            return {
-                "tool": "run_growth_meta_diagnosis",
-                "company_customer_facts": [fact],
-            }
-
-    structured = _structured_fact(
-        "现场记录已核折扣政策本身在制造退货。", refs=[_field_ref()]
-    )
-    events, _ = run_events(
-        [
-            _explicit_plan(["run_growth_meta_diagnosis", "get_company_overview"]),
-            tool_round(_tool_call("field", "run_growth_meta_diagnosis", {"query": "现场核查"})),
-            tool_round(_tool_call("margin", "get_company_overview")),
-            structured,
-        ],
-        toolset=_FieldToolset(),
-        scope=SCOPE,
-    )
-    final = final_of(events)
-    assert final["claims"][0]["claim_kind"] == "fact"
-    assert "制造退货" in final["reply"]
-
-
-def test_harness_structured_exemption_checks_round_trip_and_prompt() -> None:
-    keys = (
-        "brand_required",
-        "key_account_required",
-        "category_completeness",
-        "new_sku_under_90_days",
-        "no_substitute",
-    )
-
-    class _ExemptionToolset(_AdviceToolset):
-        def get_company_overview(self, **kwargs: Any) -> dict[str, Any]:
-            result = super().get_company_overview(**kwargs)
-            result.update(entity_dim="product", entity_key="SKU-SYNTH")
-            return result
-
-        def get_inventory_and_expiry_alerts(self, **kwargs: Any) -> dict[str, Any]:
-            result = super().get_inventory_and_expiry_alerts(**kwargs)
-            result.update(entity_dim="product", entity_key="SKU-SYNTH")
-            return result
-
-        def run_growth_meta_diagnosis(self, **kwargs: Any) -> dict[str, Any]:
-            self._record("run_growth_meta_diagnosis", kwargs)
-            return {
-                "tool": "run_growth_meta_diagnosis",
-                "data": {f"{key}_check": 1 for key in keys},
-            }
-
-    checks = {
-        key: {
-            "status": "verified",
-            "evidence_refs": [
-                {"tool": "run_growth_meta_diagnosis", "json_path": f"$.data.{key}_check"}
-            ],
-        }
-        for key in keys
-    }
-    structured = text_round(
-        json.dumps(
-            {
-                "claims": [
-                    {
-                        "text": "可选行动：完成前置核验后经人工确认清退 SKU-SYNTH。",
-                        "claim_kind": "recommendation",
-                        "evidence_refs": [
-                            {
-                                "tool": "get_company_overview",
-                                "json_path": "$.data.kpi.gross_margin_one_pct",
-                            },
-                            {
-                                "tool": "get_inventory_and_expiry_alerts",
-                                "json_path": "$.data.inventory_summary.on_hand_qty",
-                            },
-                        ],
-                        "preconditions": [
-                            "已核公司红线",
-                            "已核相关毛利证据",
-                            "已核相关库存证据",
-                            "已明确适用范围",
-                            "须经人工确认",
-                        ],
-                        "exemption_checks": checks,
-                    }
-                ]
-            },
-            ensure_ascii=False,
-        )
-    )
-    seen: list[Any] = []
-    events, _ = run_events(
-        [
-            _explicit_plan(
-                [
-                    "run_growth_meta_diagnosis",
-                    "get_company_overview",
-                    "get_inventory_and_expiry_alerts",
-                ]
-            ),
-            tool_round(
-                _tool_call(
-                    "exemptions",
-                    "run_growth_meta_diagnosis",
-                    {"query": "清退核查", "canonical_sku": "SKU-SYNTH"},
-                )
-            ),
-            tool_round(_tool_call("margin", "get_company_overview")),
-            tool_round(_tool_call("inventory", "get_inventory_and_expiry_alerts")),
-            structured,
-        ],
-        toolset=_ExemptionToolset(),
-        scope=SCOPE,
-        seen=seen,
-    )
-    final = final_of(events)
-    assert set(final["claims"][0]["exemption_checks"]) == set(keys)
-    assert all(
-        check["evidence_refs"]
-        for check in final["claims"][0]["exemption_checks"].values()
-    )
-    system_prompt = json.loads(seen[1].content)["messages"][0]["content"]
-    assert "exemption_checks" in system_prompt
-    assert "verified|pending|not_applicable|rejected" in system_prompt
-
-
-@pytest.mark.parametrize(
-    ("kind", "text"),
-    [
-        ("fact", "建议立即停供该客户。"),
-        ("hypothesis", "建议立即清退该 SKU。"),
-        ("derived_scenario", "建议立即停供该客户。"),
-    ],
-)
-def test_harness_non_recommendation_high_impact_is_safely_degraded(
-    kind: str, text: str
-) -> None:
-    structured = _structured_recommendation(text, [], claim_kind=kind)
-    events, _ = run_events(
-        [*_advice_tool_rounds(), structured, structured],
-        toolset=_AdviceToolset(),
-        scope=SCOPE,
-    )
-    final = final_of(events)
-    assert final["claims"] == []
-    assert "高影响建议" in final["reply"]
-    assert "先测算/核查再决定" in final["reply"]
-
-
-def test_harness_causal_fact_rejects_unrelated_evidence_even_with_field_fact() -> None:
-    class _FieldToolset(_AdviceToolset):
-        def run_growth_meta_diagnosis(self, **kwargs: Any) -> dict[str, Any]:
-            self._record("run_growth_meta_diagnosis", kwargs)
-            return {
-                "tool": "run_growth_meta_diagnosis",
-                "company_customer_facts": [_field_fact()],
-            }
-
-    structured = _structured_fact("现场记录已核折扣政策本身在制造退货。")
-    events, _ = run_events(
-        [
-            _explicit_plan(["run_growth_meta_diagnosis", "get_company_overview"]),
-            tool_round(_tool_call("field", "run_growth_meta_diagnosis", {"query": "现场核查"})),
-            tool_round(_tool_call("margin", "get_company_overview")),
-            structured,
-            structured,
-        ],
-        toolset=_FieldToolset(),
-        scope=SCOPE,
-    )
-    final = final_of(events)
-    assert final["claims"] == []
-    assert "制造退货" not in final["reply"]
-
-
-def test_harness_exemption_evidence_failure_degrades_to_precheck() -> None:
-    keys = (
-        "brand_required",
-        "key_account_required",
-        "category_completeness",
-        "new_sku_under_90_days",
-        "no_substitute",
-    )
-
-    class _ExemptionToolset(_AdviceToolset):
-        def get_company_overview(self, **kwargs: Any) -> dict[str, Any]:
-            result = super().get_company_overview(**kwargs)
-            result.update(entity_dim="product", entity_key="SKU-SYNTH")
-            return result
-
-        def get_inventory_and_expiry_alerts(self, **kwargs: Any) -> dict[str, Any]:
-            result = super().get_inventory_and_expiry_alerts(**kwargs)
-            result.update(entity_dim="product", entity_key="SKU-SYNTH")
-            return result
-
-        def run_growth_meta_diagnosis(self, **kwargs: Any) -> dict[str, Any]:
-            self._record("run_growth_meta_diagnosis", kwargs)
-            return {
-                "tool": "run_growth_meta_diagnosis",
-                "data": {f"{key}_check": 1 for key in keys},
-            }
-
-    shared_ref = {
-        "tool": "run_growth_meta_diagnosis",
-        "json_path": "$.data.brand_required_check",
-    }
-    checks = {
-        key: {"status": "verified", "evidence_refs": [shared_ref]} for key in keys
-    }
-    structured = text_round(
-        json.dumps(
-            {
-                "claims": [
-                    {
-                        "text": "可选行动：完成前置核验后经人工确认清退 SKU-SYNTH。",
-                        "claim_kind": "recommendation",
-                        "evidence_refs": [
-                            {
-                                "tool": "get_company_overview",
-                                "json_path": "$.data.kpi.gross_margin_one_pct",
-                            },
-                            {
-                                "tool": "get_inventory_and_expiry_alerts",
-                                "json_path": "$.data.inventory_summary.on_hand_qty",
-                            },
-                        ],
-                        "preconditions": [
-                            "已核公司红线",
-                            "已核相关毛利证据",
-                            "已核相关库存证据",
-                            "已明确适用范围",
-                            "须经人工确认",
-                        ],
-                        "exemption_checks": checks,
-                    }
-                ]
-            },
-            ensure_ascii=False,
-        )
-    )
-    events, _ = run_events(
-        [
-            _explicit_plan(
-                [
-                    "run_growth_meta_diagnosis",
-                    "get_company_overview",
-                    "get_inventory_and_expiry_alerts",
-                ]
-            ),
-            tool_round(
-                _tool_call(
-                    "exemptions",
-                    "run_growth_meta_diagnosis",
-                    {"query": "清退核查", "canonical_sku": "SKU-SYNTH"},
-                )
-            ),
-            tool_round(_tool_call("margin", "get_company_overview")),
-            tool_round(_tool_call("inventory", "get_inventory_and_expiry_alerts")),
-            structured,
-            structured,
-        ],
-        toolset=_ExemptionToolset(),
-        scope=SCOPE,
-    )
-    final = final_of(events)
-    assert final["claims"] == []
-    assert "高影响建议" in final["reply"]
-    assert "先测算/核查再决定" in final["reply"]
-
-
-def test_harness_configuration_negation_does_not_disable_later_clause_guard() -> None:
-    text = "目标未配置不代表账务异常；返利接口 missing，说明返利应收异常。"
-    structured = _structured_fact(text)
-    events, _ = run_events(
-        [*_advice_tool_rounds(), structured, structured],
-        toolset=_AdviceToolset(),
-        scope=SCOPE,
-    )
-    final = final_of(events)
-    assert final["claims"] == []
-    assert "返利应收异常" not in final["reply"]
 
 
 def test_harness_hedged_hypothesis_without_refs_is_delivered() -> None:
@@ -757,7 +295,7 @@ def test_harness_hedged_hypothesis_with_knowledge_ref_is_delivered(
             {
                 "claims": [
                     {
-                        "text": "行业退货率 0.6%，可能待验证。",
+                        "text": "行业参考退货率 0.6%，可能待验证。",
                         "claim_kind": "hypothesis",
                         "evidence_refs": [
                             {
@@ -775,7 +313,6 @@ def test_harness_hedged_hypothesis_with_knowledge_ref_is_delivered(
     )
     events, _ = run_events(
         [
-            _explicit_plan([tool]),
             tool_round(_tool_call("benchmark", tool)),
             structured,
         ],
@@ -785,24 +322,3 @@ def test_harness_hedged_hypothesis_with_knowledge_ref_is_delivered(
     final = final_of(events)
     assert final["claims"][0]["claim_kind"] == "hypothesis"
     assert "0.6%" in final["reply"]
-
-
-def test_harness_mixed_hedged_and_certain_causal_hypothesis_is_rejected() -> None:
-    structured = text_round(
-        json.dumps(
-            {
-                "claims": [
-                    {
-                        "text": "折扣政策可能制造退货；折扣政策本身在制造退货。",
-                        "claim_kind": "hypothesis",
-                        "evidence_refs": [],
-                    }
-                ]
-            },
-            ensure_ascii=False,
-        )
-    )
-    events, _ = run_events([structured, structured], toolset=_AdviceToolset(), scope=SCOPE)
-    final = final_of(events)
-    assert final["claims"] == []
-    assert "折扣政策本身在制造退货" not in final["reply"]

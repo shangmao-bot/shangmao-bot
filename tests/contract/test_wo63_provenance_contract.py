@@ -96,13 +96,13 @@ def test_sync_sse_and_json_round_trip_preserve_full_evidence_contract(
     sse_response = frames[0][1]["response"]
     sync_response = synced.json()
     assert sse_response == sync_response
-    assert len(seen) == 3
+    assert len(seen) == 2
 
     provenance = sync_response["answer_provenance"]
     assert provenance["execution_status"] == "tools_executed"
     assert provenance["tools"][0]["used_in_final_answer"] is True
     assert provenance["tools"][0]["adoption_basis"] == "final_claim_refs"
-    assert sync_response["query_plan"]["relevant_tools"] == ["get_company_overview"]
+    assert sync_response["query_plan"] is None
     assert sync_response["claims"][1]["preconditions"] == ["先核对本期退货证据"]
     assert sync_response["claims"][1]["exemption_checks"]["brand_required"][
         "evidence_refs"
@@ -154,7 +154,7 @@ def test_long_multiline_natural_answer_survives_sync_sse_and_json_round_trip(
     assert frames[0][1]["response"] == sync_response
     assert sync_response["reply"] == long_reply
     assert sync_response["bullets"] == []
-    assert len(seen) == 2
+    assert len(seen) == 1
     provenance = sync_response["answer_provenance"]
     assert provenance["final_disposition"] == "answered"
     assert len(provenance["claims"]) == 1

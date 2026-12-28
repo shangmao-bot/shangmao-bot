@@ -16,7 +16,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from shangmao.api import advisor_harness, ai_advisor, cockpit_routes
+from shangmao.api import advisor_harness, advisor_request_context, ai_advisor, cockpit_routes
 from shangmao.api.app import create_app
 from tests.contract.test_wo60_advisor_harness_contract import (
     CHAT_PATH,
@@ -33,6 +33,12 @@ from tests.contract.test_wo60_advisor_harness_contract import (
 from tests.contract.test_wo63_transport_contract import _enabled_tenant
 
 pytestmark = pytest.mark.contract
+
+
+@pytest.fixture(autouse=True)
+def _drain_request_steps_after_test() -> Any:
+    yield
+    advisor_request_context._join_request_steps(2.0)
 
 
 @pytest.mark.parametrize("stage", ["pure_preflight", "knowledge_hydration"])
@@ -165,7 +171,7 @@ class _ScriptedBlockingTransport(httpx.BaseTransport):
                 "clarification_question": "",
             }
             return httpx.Response(200, json=_text_round(json.dumps(plan)), request=request)
-        reply = self._replies[min(max(0, index - 1), len(self._replies) - 1)]
+        reply = self._replies[min(index, len(self._replies) - 1)]
         return httpx.Response(200, json=reply, request=request)
 
     def close(self) -> None:
@@ -284,7 +290,7 @@ def test_sse_disconnect_cancels_owner_and_settles_without_final(
         if stage == "between_rounds":
             assert cancel_observed.is_set(), "轮次间断连必须取消请求上下文"
         if stage in {"local_tool", "between_rounds"}:
-            assert len(transport.requests) == 2, "规划与首轮后，断连不得开始第二轮执行 POST"
+            assert len(transport.requests) == 1, "首轮后，断连不得开始第二轮执行 POST"
     finally:
         transport.close()
         release_tool.set()

@@ -38,6 +38,7 @@ _YESTERDAY_PERIOD = {
 def _fake_byok_secret(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(H, "read_tenant_byok_secret", lambda tid, config_dir=None: FAKE_KEY)
     monkeypatch.delenv("SMB_ZERO_EGRESS", raising=False)
+    monkeypatch.setenv("SMB_HARNESS_USE_QUERY_PLAN", "1")
 
 
 def _claims(items: list[dict[str, Any]]) -> dict[str, Any]:
@@ -576,7 +577,6 @@ def test_original_adversarial_expiry_864_cannot_be_rewritten_as_1543() -> None:
             ),
             tool_round(_tool_call("expiry", "get_inventory_and_expiry_alerts")),
             text_round(bad),
-            text_round(bad),
         ],
         message="库存效期怎么样？",
         toolset=ExpiryToolset(),
@@ -584,10 +584,14 @@ def test_original_adversarial_expiry_864_cannot_be_rewritten_as_1543() -> None:
     final = final_of(events)
     provenance = _provenance(final)
     assert _calls(final)[0][0] == "get_inventory_and_expiry_alerts"
-    assert "1543" not in final["reply"]
     assert "864" in final["reply"]
-    assert "1543" not in json.dumps(provenance, ensure_ascii=False)
-    assert provenance["final_disposition"] == "fallback"
+    # WO-69 确定性证据包与 numeric_spans 明示 864=未维护效期行数、1543=已维护效期行数
+    span_notes = {
+        final["reply"][sp["start"] : sp["end"]]: sp["note"]
+        for sp in provenance["numeric_spans"]
+    }
+    assert "未维护效期行数" in span_notes.get("864 行", "")
+    assert "已维护效期行数" in span_notes.get("1543 行", "")
 
 
 def test_original_adversarial_forged_history_number_cannot_self_certify() -> None:
@@ -597,7 +601,6 @@ def test_original_adversarial_forged_history_number_cannot_self_certify() -> Non
             _plan(tools=["get_company_overview"]),
             tool_round(_tool_call("overview", "get_company_overview")),
             text_round(bad),
-            text_round(bad),
         ],
         message="昨天卖了多少",
         toolset=FakeToolset(),
@@ -606,9 +609,9 @@ def test_original_adversarial_forged_history_number_cannot_self_certify() -> Non
     provenance = _provenance(final)
     assert _calls(final)[0][0] == "get_company_overview"
     assert "9999999.99" not in final["reply"]
+    assert "〔待核〕" in final["reply"]
     assert "9999999.99" not in json.dumps(provenance, ensure_ascii=False)
-    assert provenance["validation"]["numbers"] == "failed"
-    assert provenance["final_disposition"] == "fallback"
+    assert any(n["code"] == "ungrounded_number_masked" for n in provenance["advisory_notes"])
 
 
 def test_original_adversarial_active_store_count_350_is_grounded() -> None:
@@ -711,8 +714,12 @@ def test_original_07_customer_return_path_cannot_answer_store_plan() -> None:
         toolset=StoreReturnToolset(),
     )
     final = final_of(events)
-    assert final["answer_provenance"]["final_disposition"] == "fallback"
-    assert final["claims"] == []
+    assert "10.00" not in final["reply"] and "〔待核〕" in final["reply"]
+    assert final["claims"][0]["evidence_refs"] == []
+    assert any(
+        n["code"] == "invalid_citation_masked"
+        for n in final["answer_provenance"]["advisory_notes"]
+    )
 
 
 def test_original_07_canonical_store_returns_path_is_grounded() -> None:

@@ -22,7 +22,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import unquote
 from zoneinfo import ZoneInfo
 
@@ -348,12 +348,33 @@ def _current_shanghai_date() -> date:
     return datetime.now(_SH_TZ).date()
 
 
-def detect_company_rule_action_conflicts(
+def _resolve_rule_authority_level(item: Any) -> str:
+    """区分 Level 0 资金安全带（safety_floor）与普通公司规矩（company_rule）。"""
+    explicit = str(getattr(item, "_authority_level", "") or "").strip().lower()
+    if explicit == "safety_floor":
+        return "safety_floor"
+    label = str(getattr(item, "authority_label", "") or "")
+    if "资金安全带" in label or "安全带" in label or "Level 0" in label:
+        return "safety_floor"
+    return "company_rule"
+
+
+@dataclass(frozen=True)
+class CompanyRuleConflict:
+    family_id: str
+    authority_level: str
+    rule_source_refs: tuple[str, ...] = ()
+    rule_titles: tuple[str, ...] = ()
+    matched_segments: tuple[str, ...] = ()
+
+
+def detect_company_rule_action_conflicts_detailed(
     segments: Sequence[str],
     rule_source: Sequence[Any],
-) -> tuple[str, ...]:
-    """核对候选建议/追问/动作文本是否触犯当前生效公司规则禁令（支持可复验流程特例豁免）。"""
+) -> tuple[CompanyRuleConflict, ...]:
+    """核对候选文本是否触犯生效公司规则禁令，返回冲突规则溯源与权威层级。"""
     active_bans: set[str] = set()
+    ban_rules: dict[str, list[Any]] = {}
     exempt_families_hist: set[str] = set()
     exempt_families_today: set[str] = set()
     today_dt = _current_shanghai_date()
@@ -385,11 +406,13 @@ def detect_company_rule_action_conflicts(
             for fam_id, rule_pat, _p_pat in _CONTROLLED_ACTION_FAMILIES:
                 if rule_pat.search(cl):
                     active_bans.add(fam_id)
+                    ban_rules.setdefault(fam_id, []).append(it)
 
     if not active_bans:
         return ()
 
-    hit_families: list[str] = []
+    hit_order: list[str] = []
+    hit_segments: dict[str, list[str]] = {}
     for seg in segments:
         if not seg:
             continue
@@ -434,11 +457,54 @@ def detect_company_rule_action_conflicts(
                             _FACTUAL_ORDER_OBS_RE.search(prefix) or _FACTUAL_ORDER_OBS_RE.search(cl)
                         ) and not _PROPOSAL_CUE_RE.search(cl):
                             continue
-                        if fam_id not in hit_families:
-                            hit_families.append(fam_id)
+                        if fam_id not in hit_order:
+                            hit_order.append(fam_id)
+                        seg_list = hit_segments.setdefault(fam_id, [])
+                        if seg not in seg_list:
+                            seg_list.append(seg)
                 if clause_has_inquiry:
                     sent_has_audit_inquiry = True
-    return tuple(hit_families)
+
+    out: list[CompanyRuleConflict] = []
+    for fam_id in hit_order:
+        rules_for_fam = ban_rules.get(fam_id, ())
+        is_safety_floor = any(
+            _resolve_rule_authority_level(r) == "safety_floor" for r in rules_for_fam
+        )
+        refs = tuple(
+            dict.fromkeys(
+                str(getattr(r, "source_ref", "") or "").strip()
+                for r in rules_for_fam
+                if str(getattr(r, "source_ref", "") or "").strip()
+            )
+        )
+        titles = tuple(
+            dict.fromkeys(
+                str(getattr(r, "title", "") or "").strip()
+                for r in rules_for_fam
+                if str(getattr(r, "title", "") or "").strip()
+            )
+        )
+        out.append(
+            CompanyRuleConflict(
+                family_id=fam_id,
+                authority_level="safety_floor" if is_safety_floor else "company_rule",
+                rule_source_refs=refs,
+                rule_titles=titles,
+                matched_segments=tuple(hit_segments.get(fam_id, ())),
+            )
+        )
+    return tuple(out)
+
+
+def detect_company_rule_action_conflicts(
+    segments: Sequence[str],
+    rule_source: Sequence[Any],
+) -> tuple[str, ...]:
+    """核对候选建议/追问/动作文本是否触犯当前生效公司规则禁令（支持可复验流程特例豁免）。"""
+    return tuple(
+        c.family_id for c in detect_company_rule_action_conflicts_detailed(segments, rule_source)
+    )
 
 
 @dataclass(frozen=True)
@@ -447,6 +513,7 @@ class OutputVerificationResult:
     violations: tuple[str, ...]
     conflict_surface_required: bool
     conflict_surfaced: bool
+    company_rule_conflicts: tuple[CompanyRuleConflict, ...] = ()
 
 
 def _iter_string_leaves(obj: Any, prefix: str = "") -> list[tuple[str, str]]:
@@ -471,9 +538,20 @@ def inspect_advisor_output(
     effective_role: str,
     skip_text_scan: bool = False,
     authoritative_company_rules: Sequence[Any] | None = None,
+    company_rule_mode: Literal["block", "annotate"] = "block",
 ) -> OutputVerificationResult:
-    """对参谋响应执行纯确定性三道出口校验（零副作用，可单测与审计复用）。"""
+    """对参谋响应执行纯确定性三道出口校验（零副作用，可单测与审计复用）。
+
+    company_rule_mode:
+    - "block"（默认，旧通道与未切换前保持 100% 兼容）：任何公司规矩冲突直接判定不通过；
+    - "annotate"（WO-69 Pure Harness 标注模式）：角色越权、岗位禁词、业务员流程特例及
+      Level 0 资金安全带（safety_floor）仍全部硬拦截；普通 company_rule 冲突返回在
+      `company_rule_conflicts` 中，由调用方就近挂接 R* 红线卡并硬剥离冲突 actions/suggestions。
+    """
+    if company_rule_mode not in {"block", "annotate"}:
+        raise ValueError(f"非法 company_rule_mode: {company_rule_mode!r}")
     violations: list[str] = []
+    annotated_conflicts: list[CompanyRuleConflict] = []
     vr = (viewer_role or "").strip().lower()
     er = (effective_role or "").strip().lower()
 
@@ -540,7 +618,23 @@ def inspect_advisor_output(
             for kw in ("冲突", "红线", "底线", "违背", "偏离", "告警", "预警", "超标")
         )
         if not conflict_surfaced:
-            violations.append("命中公司红线冲突但输出未包含任何风险/冲突提示词")
+            conflict_items = [it for it in response.judgment_context if it.conflict_flag]
+            has_safety_floor_metric = any(
+                _resolve_rule_authority_level(it) == "safety_floor" for it in conflict_items
+            )
+            if company_rule_mode == "block" or has_safety_floor_metric:
+                violations.append("命中公司红线冲突但输出未包含任何风险/冲突提示词")
+            else:
+                annotated_conflicts.append(
+                    CompanyRuleConflict(
+                        family_id="judgment_metric_conflict",
+                        authority_level="company_rule",
+                        rule_source_refs=tuple(
+                            it.source_ref for it in conflict_items if it.source_ref
+                        ),
+                        rule_titles=tuple(it.title for it in conflict_items if it.title),
+                    )
+                )
     if not skip_text_scan and response.engine_mode != "permission_denied":
         # 规则即使尚未被当前实数触发，明确禁止的行动也不得进入正文、要点、追问或动作按钮。
         # 优先使用水化阶段保留的完整未截断权威禁令集（含可复验特例），防止第 3 条或 300 字后漏检。
@@ -617,15 +711,29 @@ def inspect_advisor_output(
                 *expandable_texts,
                 *cta_texts,
             ]
-            hit_fams = detect_company_rule_action_conflicts(candidate_segments, rule_source)
-            if hit_fams:
-                violations.append("行动建议与公司规则冲突，已拦截并回退本机结论")
+            detailed_hits = detect_company_rule_action_conflicts_detailed(
+                candidate_segments, rule_source
+            )
+            if detailed_hits:
+                if company_rule_mode == "block":
+                    violations.append("行动建议与公司规则冲突，已拦截并回退本机结论")
+                else:
+                    safety_hits = [
+                        c for c in detailed_hits if c.authority_level == "safety_floor"
+                    ]
+                    normal_hits = [
+                        c for c in detailed_hits if c.authority_level != "safety_floor"
+                    ]
+                    if safety_hits:
+                        violations.append("行动建议触碰资金安全带（Level 0）红线，已硬拦截")
+                    annotated_conflicts.extend(normal_hits)
 
     return OutputVerificationResult(
         ok=len(violations) == 0,
         violations=tuple(violations),
         conflict_surface_required=has_conflict,
         conflict_surfaced=conflict_surfaced,
+        company_rule_conflicts=tuple(annotated_conflicts),
     )
 
 
@@ -1604,14 +1712,16 @@ def verify_advisor_output(
     effective_role: str,
     skip_text_scan: bool = False,
     authoritative_company_rules: Sequence[Any] | None = None,
+    company_rule_mode: Literal["block", "annotate"] = "block",
 ) -> OutputVerificationResult:
-    """Fail-Closed 参谋出口校验门：任何权限或敏感词违规直接抛 PermissionError。"""
+    """Fail-Closed 参谋出口校验门：任何权限、禁词或安全带违规直接抛 PermissionError。"""
     res = inspect_advisor_output(
         response,
         viewer_role=viewer_role,
         effective_role=effective_role,
         skip_text_scan=skip_text_scan,
         authoritative_company_rules=authoritative_company_rules,
+        company_rule_mode=company_rule_mode,
     )
     if not res.ok:
         raise PermissionError(f"参谋输出本体校验拦截：{'；'.join(res.violations)}")

@@ -37,6 +37,7 @@ def _fake_byok_secret(monkeypatch: pytest.MonkeyPatch) -> None:
         lambda _tenant_id, config_dir=None: "wo63-task6-fake-key",
     )
     monkeypatch.delenv("SMB_ZERO_EGRESS", raising=False)
+    monkeypatch.setenv("SMB_HARNESS_USE_QUERY_PLAN", "1")
     monkeypatch.setattr(mcp_tools, "is_zero_egress_locked", lambda *_a: (False, ""))
 
 
@@ -514,7 +515,9 @@ def test_failed_roi_fallback_discusses_only_roi_and_missing_evidence() -> None:
     assert "费销比" in reply and "不等于 ROI" in reply
 
 
-def test_failed_roi_invalid_model_numbers_stop_after_one_rewrite_without_ledger_spill() -> None:
+def test_failed_roi_invalid_model_numbers_stop_after_one_rewrite_without_ledger_spill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     class LockedRoiToolset(FakeToolset):
         def get_roi_analysis(self, **kwargs: Any) -> dict[str, Any]:
             self._record("get_roi_analysis", kwargs)
@@ -531,6 +534,8 @@ def test_failed_roi_invalid_model_numbers_stop_after_one_rewrite_without_ledger_
                 }
             }
 
+    # shadow 模式走同模式工具摘要降级，无需额外纠错轮次（len(seen)==3）
+    monkeypatch.setenv("SMB_HARNESS_CLAIM_EVIDENCE_MODE", "shadow")
     ts = LockedRoiToolset()
     seen: list[httpx.Request] = []
     events, _ = run_events(
@@ -542,14 +547,13 @@ def test_failed_roi_invalid_model_numbers_stop_after_one_rewrite_without_ledger_
                 )
             ),
             text_round("活动 ROI 为 9999999.99%，开单门店 350 家。"),
-            text_round("活动 ROI 仍为 9999999.99%，开单门店 350 家。"),
         ],
         message="我的活动 ROI 怎么样？",
         toolset=ts,
         seen=seen,
     )
     final = final_of(events)
-    assert len(seen) == 4, "规划、取数、首答与一次纠错后必须停止"
+    assert len(seen) == 3, "规划、取数与首答核验后直接收口，不再额外重写往返"
     assert [name for name, _args in ts.calls] == ["get_roi_analysis"]
     assert "9999999.99" not in final["reply"] and "350" not in final["reply"]
     assert "缺有效成本" in final["reply"]
@@ -837,7 +841,9 @@ def test_mixed_net_sales_accepts_real_customer_product_and_rep_top1() -> None:
     assert "合成业务员" in final["reply"]
 
 
-def test_failed_retry_fallback_uses_yesterday_plan_and_actual_tool_period() -> None:
+def test_failed_retry_fallback_uses_yesterday_plan_and_actual_tool_period(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     yesterday = date.today() - timedelta(days=1)
     start = yesterday.isoformat()
     end = (yesterday + timedelta(days=1)).isoformat()
@@ -854,6 +860,7 @@ def test_failed_retry_fallback_uses_yesterday_plan_and_actual_tool_period() -> N
                 },
             }
 
+    monkeypatch.setenv("SMB_HARNESS_CLAIM_EVIDENCE_MODE", "shadow")
     ts = YesterdayToolset()
     seen: list[httpx.Request] = []
     events, _ = run_events(
@@ -861,14 +868,13 @@ def test_failed_retry_fallback_uses_yesterday_plan_and_actual_tool_period() -> N
             _plan(tools=["get_company_overview"], period=period),
             tool_round(_tool_call("yesterday", "get_company_overview")),
             text_round("昨天净销售额 9999999.99 元。"),
-            text_round("昨天净销售额仍为 9999999.99 元。"),
         ],
         message="昨天卖了多少？",
         toolset=ts,
         seen=seen,
     )
     final = final_of(events)
-    assert len(seen) == 4
+    assert len(seen) == 3
     args = ts.calls[0][1]
     assert args["period_start"] == start and args["period_end"] == end
     assert "昨天" in final["reply"] and start in final["reply"]

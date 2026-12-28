@@ -616,7 +616,7 @@ def test_chat_routes_to_harness_when_enabled_and_streams_tool_progress(
         assert audit_data["engine_mode"] == "byok_harness", audit_data
         assert "get_data_completeness_audit" in ts.names
         assert [t["tool"] for t in audit_data["tool_trace"]] == ["get_data_completeness_audit"]
-        assert len(seen) == before + 3, "盘点类提问先规划，再完成一轮工具调用"
+        assert len(seen) == before + 2, "盘点类提问直接完成一轮工具调用（无冗余 query_plan）"
         assert harness_calls == {"run": 2, "iter": 1}
         assert legacy["byok"] == 0
 
@@ -723,7 +723,7 @@ def test_chat_stream_gates_auth_build_lens_ratelimit_and_identity(
             ok = cli.post(STREAM_PATH, params=QPARAMS, headers=hdrs, json=msg)
             assert ok.status_code == 200, ok.text
             kinds = [name for name, _ in _parse_sse(ok.text)]
-            assert kinds == ["status", "query_plan", "tool_start", "tool_done", "final"], ok.text
+            assert kinds == ["status", "tool_start", "tool_done", "final"], ok.text
         assert harness_calls == {"run": 0, "iter": 2}
         assert len(ts.calls) == 2
 
@@ -782,7 +782,6 @@ def test_harness_real_toolset_runs_under_rls_and_echoes_grounded_numbers(
         frames = _parse_sse(resp.text)
         assert [name for name, _ in frames] == [
             "status",
-            "query_plan",
             "tool_start",
             "tool_done",
             "final",
@@ -1294,11 +1293,10 @@ def test_harness_clarification_turn_still_enforces_company_rules(
     _install_harness_driver(
         monkeypatch,
         [
-            # 1) 真正的低价放货建议：先进入红线纠错，再保留同模式工具事实
+            # 1) 低价放货建议：WO-69 保留回答并附带 R* 公司红线提醒卡、剥离冲突可执行动作
             _tool_round(_tool_call("c1", "get_returns_analysis", {"group_by": "customer"})),
             _text_round("建议低于成本放货清库存。"),
-            _text_round("建议复核定价与成本口径，严守公司低价红线。"),
-            # 2) 复核 / 事实观察不是行动建议：精确豁免，Harness 结论正常交付
+            # 2) 复核 / 事实观察不是行动建议：无红线冲突，Harness 结论正常交付
             _tool_round(_tool_call("c2", "get_returns_analysis", {"group_by": "customer"})),
             _text_round("发现低于成本销售，建议复核定价与成本口径。"),
         ],
@@ -1315,10 +1313,11 @@ def test_harness_clarification_turn_still_enforces_company_rules(
         body = blocked.json()
         assert body["engine_mode"] == "byok_harness", body
         assert body["intent"] == "harness_chat"
-        assert body["reply"] == "建议复核定价与成本口径，严守公司低价红线。"
-        assert "低于成本放货" not in body["reply"] and not any(
-            "低于成本放货" in b for b in body["bullets"]
-        )
+        redlines = body["answer_provenance"]["applicable_redlines"]
+        assert any(
+            r["rule_code"] == "WO60-BELOW-COST" and "低价红线" in r["title"]
+            for r in redlines
+        ), redlines
         assert "智能工具查账" in body["disclosure"]
 
         ai_advisor.reset_advisor_rate_limits()
@@ -1330,4 +1329,5 @@ def test_harness_clarification_turn_still_enforces_company_rules(
         assert body["engine_mode"] == "byok_harness", body
         assert body["intent_label"] == "智能工具查账"
         assert body["reply"] == "发现低于成本销售，建议复核定价与成本口径。"
+        assert body["answer_provenance"]["applicable_redlines"] == []
         assert harness_calls == {"run": 2, "iter": 0}

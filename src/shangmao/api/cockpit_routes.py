@@ -32,8 +32,13 @@ from shangmao.api import advisor_harness as _advisor_harness
 from shangmao.api import advisor_router as _advisor_router
 from shangmao.api import cloud_advisor as _cloud_advisor
 from shangmao.api import expert_membership_mcp as _expert_membership
-from shangmao.api.advisor_knowledge import hydrate_advisor_knowledge
-from shangmao.api.advisor_request_context import _AdvisorRequestContext
+from shangmao.api.advisor_knowledge import (
+    hydrate_advisor_knowledge,
+    load_tenant_revoked_cards,
+    restore_knowledge_card,
+    revoke_knowledge_card,
+)
+from shangmao.api.advisor_request_context import _AdvisorRequestContext, _RequestDeadline
 from shangmao.api.ai_advisor import (
     _GENERIC_STORE_STEM_RE,
     _GENERIC_STORE_TERMS,
@@ -120,6 +125,7 @@ from shangmao.api.cockpit_schemas import (
     DetailLinkResponse,
     ExpertMembershipActivateRequest,
     ExpertMembershipToggleRequest,
+    KnowledgeCardRevokeRequest,
     PreviewRuleRequest,
     ReplayQuarantineRequest,
     RevokeRuleRequest,
@@ -211,6 +217,21 @@ _ADVISOR_TURN_WAIT_SECONDS = 50.0
 _ADVISOR_TURN_RECORD_LIMIT = 512
 _ADVISOR_TURN_WAITER_LIMIT = 4
 _ADVISOR_TURN_WAITER_SLOTS = threading.BoundedSemaphore(_ADVISOR_TURN_WAITER_LIMIT)
+
+
+def _compute_positive_statement_timeout_ms(
+    request_context: _AdvisorRequestContext,
+    cap_ms: int,
+) -> int:
+    """将请求剩余预算转为严格正值的 PostgreSQL statement_timeout（毫秒）。
+
+    PostgreSQL 中 `statement_timeout = 0` 表示永不超时；一旦剩余预算不足 1ms，
+    必须在发起任何 SQL 之前立即抛出 `_RequestDeadline`。
+    """
+    rem_ms = int(request_context.remaining() * 1000)
+    if rem_ms <= 0:
+        raise _RequestDeadline
+    return min(cap_ms, rem_ms)
 
 
 class _SseEventBuffer:
@@ -2679,7 +2700,16 @@ def build_cockpit_router(
             timeout_seconds=_advisor_harness.HARNESS_TOTAL_DEADLINE_SECONDS
         )
         request_context.check()
-        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        cached_viewer_state = getattr(getattr(request, "state", None), "_smb_resolved_viewer", None)
+        if (
+            isinstance(cached_viewer_state, tuple)
+            and len(cached_viewer_state) == 2
+            and isinstance(cached_viewer_state[0], ViewerContext)
+            and cached_viewer_state[1] == demo
+        ):
+            viewer = cached_viewer_state[0]
+        else:
+            viewer = resolve_viewer(request, demo, credentials, local_identity)
         require_roles(viewer, ALL_ROLES, label="啄客AI 参谋问答")
         require_same_origin(request, require_csrf_header=True)
         # 演示模式下允许通过 role_lens 或 demo_role_focus 切换体验岗位；
@@ -2736,20 +2766,17 @@ def build_cockpit_router(
                 else advisor_request_slot(eff_viewer.tenant_id, eff_viewer.user_id, client_ip)
             )
 
-            def _load_pure_inputs() -> tuple[Any, CockpitFilters, Any] | None:
+            def _load_pure_inputs() -> tuple[Any, CockpitFilters, Any, Any, str] | None:
+                timeout_ms = _compute_positive_statement_timeout_ms(
+                    request_context, ADVISOR_STATEMENT_TIMEOUT_MS
+                )
                 with rls_session(
                     eff_viewer.tenant_id,
                     eff_viewer.user_id,
                     rls_role,
                     engine=app_engine(),
                     read_only=True,
-                    statement_timeout_ms=max(
-                        1,
-                        min(
-                            ADVISOR_STATEMENT_TIMEOUT_MS,
-                            int(request_context.remaining() * 1000),
-                        ),
-                    ),
+                    statement_timeout_ms=timeout_ms,
                 ) as session:
                     adv_cfg = _cloud_advisor.load_cloud_advisor_config(
                         session, eff_viewer.tenant_id
@@ -2764,6 +2791,16 @@ def build_cockpit_router(
                     )
                     if not preflight_ok:
                         return None
+                    preflight_req_id = str(body.request_id or id(request))
+                    preflight_token = _advisor_harness._issue_preflight_token(
+                        request_id=preflight_req_id,
+                        viewer=eff_viewer,
+                        authenticated_role=viewer.role,
+                        lens_switched=lens_switched,
+                        cfg=adv_cfg,
+                        harness_cfg=harness_cfg,
+                        config_dir=config_dir,
+                    )
                     top_resolved = _resolve_from_query(session, eff_viewer, f)
                     hydrated = hydrate_advisor_knowledge(
                         session,
@@ -2772,14 +2809,15 @@ def build_cockpit_router(
                         intent="overview",
                         as_of_date=date.fromisoformat(top_resolved.as_of_date),
                         engine_mode="byok_harness",
+                        config_dir=config_dir,
                     )
-                return adv_cfg, top_resolved, hydrated
+                return adv_cfg, top_resolved, hydrated, preflight_token, preflight_req_id
 
             with pure_slot:
                 loaded = request_context.run(_load_pure_inputs)
                 if loaded is None:
                     return None
-                adv_cfg, top_resolved, hydrated = loaded
+                adv_cfg, top_resolved, hydrated, preflight_token, preflight_req_id = loaded
                 harness_scope = {
                     key: value
                     for key, value in {
@@ -2872,6 +2910,8 @@ def build_cockpit_router(
                     ),
                     "scope_defaults": harness_scope,
                     "request_context": request_context,
+                    "_preflight_token": preflight_token,
+                    "_preflight_request_id": preflight_req_id,
                 }
                 try:
                     if event_sink is None:
@@ -2941,6 +2981,19 @@ def build_cockpit_router(
         except OperationalError as exc:
             msg = str(exc).lower()
             if "statement timeout" in msg or "canceling statement" in msg or "querycanceled" in msg:
+                if request_context.remaining() <= 0:
+                    timeout_draft = AdvisorChatResponse(
+                        intent="harness_chat",
+                        intent_label="啄客AI 参谋",
+                        engine_mode="byok_harness",
+                        role=eff_viewer.role,
+                        role_label=_ROLE_LABELS.get(eff_viewer.role, ""),
+                        reply="",
+                        disclosure="",
+                        route_decision="local_free",
+                    )
+                    response.headers["Cache-Control"] = "no-store"
+                    return _advisor_harness._build_static_timeout_harness_response(timeout_draft)
                 raise HTTPException(504, "参谋查询超时，请缩小时间区间后重试") from None
             raise
         if pure_result is not None:
@@ -3074,13 +3127,19 @@ def build_cockpit_router(
         harness_scope: dict[str, str] = {}
         try:
             with slot_scope:
+                try:
+                    legacy_timeout_ms = _compute_positive_statement_timeout_ms(
+                        request_context, ADVISOR_STATEMENT_TIMEOUT_MS
+                    )
+                except _RequestDeadline:
+                    raise HTTPException(504, "参谋查询超时，请缩小时间区间后重试") from None
                 with rls_session(
                     eff_viewer.tenant_id,
                     eff_viewer.user_id,
                     rls_role,
                     engine=app_engine(),
                     read_only=True,
-                    statement_timeout_ms=ADVISOR_STATEMENT_TIMEOUT_MS,
+                    statement_timeout_ms=legacy_timeout_ms,
                 ) as session:
                     top_resolved = _resolve_from_query(session, eff_viewer, f)
                     top_orig_filters = {
@@ -4949,6 +5008,7 @@ def build_cockpit_router(
         demo: int = 0,
     ) -> AdvisorChatResponse:
         viewer = resolve_viewer(request, demo, credentials, local_identity)
+        request.state._smb_resolved_viewer = (viewer, demo)
         require_roles(viewer, ALL_ROLES, label="啄客AI 参谋问答")
         require_same_origin(request, require_csrf_header=True)
         turn, owns_turn = _claim_advisor_turn(viewer, request, body)
@@ -4958,10 +5018,25 @@ def build_cockpit_router(
                 result = _await_advisor_turn(turn)
             response.headers["Cache-Control"] = "no-store"
             return result
+        request_context = _AdvisorRequestContext(
+            timeout_seconds=_advisor_harness.HARNESS_TOTAL_DEADLINE_SECONDS
+        )
         try:
-            result = _advisor_chat_impl(request, response, credentials, f, body, demo)
+            result = _advisor_chat_impl(
+                request,
+                response,
+                credentials,
+                f,
+                body,
+                demo,
+                request_context=request_context,
+            )
             if turn is not None:
                 _complete_advisor_turn(turn, result)
+        except _RequestDeadline:
+            if turn is not None:
+                _fail_advisor_turn(turn, 504, "参谋查询超时，请缩小时间区间后重试")
+            raise HTTPException(504, "参谋查询超时，请缩小时间区间后重试") from None
         except HTTPException as exc:
             if turn is not None:
                 _fail_advisor_turn(
@@ -5001,6 +5076,7 @@ def build_cockpit_router(
     ) -> StreamingResponse:
         """流式参谋问答（SSE）：与同步 /chat 共用同一实现、门禁与 request ID 幂等记录。"""
         viewer = resolve_viewer(request, demo, credentials, local_identity)
+        request.state._smb_resolved_viewer = (viewer, demo)
         require_roles(viewer, ALL_ROLES, label="啄客AI 参谋问答")
         require_same_origin(request, require_csrf_header=True)
         if not viewer.is_demo and body.role_lens:
@@ -5127,6 +5203,10 @@ def build_cockpit_router(
             except _advisor_harness._HarnessCancelled:
                 failure = (499, "客户端已断开，本轮参谋查询已取消", {})
                 terminal = None
+            except _RequestDeadline:
+                message = "参谋查询超时，请缩小时间区间后重试"
+                failure = (504, message, {})
+                terminal = {"type": "error", "status": 504, "message": message}
             except HTTPException as exc:
                 message = _http_detail_text(exc.detail)
                 failure = (exc.status_code, message, dict(exc.headers or {}))
@@ -5744,6 +5824,85 @@ def build_cockpit_router(
         except _cloud_advisor.CloudAdvisorError as exc:
             raise HTTPException(exc.status_code, exc.message) from None
         return view.to_public_dict()
+
+    @router.get("/api/workbench/knowledge/revocations")
+    def api_list_knowledge_revocations(
+        request: Request,
+        credentials: LocalCredentials,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, frozenset({"boss", "admin"}), label="知识卡本地撤回管理")
+        require_not_demo(viewer, label="知识卡本地撤回管理")
+        state = load_tenant_revoked_cards(viewer.tenant_id, config_dir)
+        return {
+            "corrupted": state.corrupted,
+            "fail_closed_block_all": state.fail_closed_block_all,
+            "warning": state.warning,
+            "items": [
+                {
+                    "card_id": e.card_id,
+                    "reason": e.reason,
+                    "revoked_by": e.revoked_by,
+                    "revoked_at": e.revoked_at,
+                }
+                for e in sorted(state.revoked_cards.values(), key=lambda x: x.card_id)
+            ],
+        }
+
+    @router.post("/api/workbench/knowledge/revocations")
+    def api_revoke_knowledge_card(
+        request: Request,
+        credentials: LocalCredentials,
+        body: KnowledgeCardRevokeRequest,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, frozenset({"boss", "admin"}), label="知识卡本地撤回管理")
+        require_not_demo(viewer, label="知识卡本地撤回管理")
+        require_write_allowed(request, viewer)
+        require_same_origin(request, require_csrf_header=True)
+        try:
+            entry = revoke_knowledge_card(
+                viewer=viewer,
+                card_id=body.card_id,
+                reason=body.reason,
+                config_dir=config_dir,
+            )
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        return {
+            "card_id": entry.card_id,
+            "reason": entry.reason,
+            "revoked_by": entry.revoked_by,
+            "revoked_at": entry.revoked_at,
+        }
+
+    @router.delete("/api/workbench/knowledge/revocations/{card_id}")
+    def api_restore_knowledge_card(
+        card_id: str,
+        request: Request,
+        credentials: LocalCredentials,
+        demo: int = 0,
+    ) -> dict[str, Any]:
+        viewer = resolve_viewer(request, demo, credentials, local_identity)
+        require_roles(viewer, frozenset({"boss", "admin"}), label="知识卡本地撤回管理")
+        require_not_demo(viewer, label="知识卡本地撤回管理")
+        require_write_allowed(request, viewer)
+        require_same_origin(request, require_csrf_header=True)
+        try:
+            restored = restore_knowledge_card(
+                viewer=viewer,
+                card_id=card_id,
+                config_dir=config_dir,
+            )
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        return {"card_id": card_id, "restored": restored}
 
     register_order_routes(router, config_dir=config_dir, local_identity=local_identity)
 

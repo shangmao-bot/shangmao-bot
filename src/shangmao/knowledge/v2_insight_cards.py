@@ -67,8 +67,11 @@ VALID_ROLES: frozenset[str] = frozenset({"boss", "finance", "ops", "scm", "sales
 MAX_CARDS_PER_RESPONSE = 2
 MAX_YAML_BYTES = 1_048_576  # 1 MiB 防超大文件/YAML 炸弹
 
+ALLOWED_CARD_STATUSES: frozenset[str] = frozenset(
+    {"active", "archived", "revoked", "superseded"}
+)
 _KNOWN_LIBRARY_KEYS: frozenset[str] = frozenset(
-    {"schema_version", "library_name", "license_registry", "cards"}
+    {"schema_version", "library_name", "license_registry", "cards", "revoked_card_ids"}
 )
 _KNOWN_CARD_KEYS: frozenset[str] = frozenset(
     {
@@ -99,6 +102,10 @@ _KNOWN_CARD_KEYS: frozenset[str] = frozenset(
         "topics",
         "industries",
         "scopes",
+        # WO-69 可选卡片生命周期与撤回治理字段（向后兼容旧卡，默认 active）
+        "status",
+        "revoked_reason",
+        "superseded_by",
     }
 )
 _FORBIDDEN_OVERRIDE_KEYS: tuple[str, ...] = (
@@ -844,6 +851,70 @@ def _validate_card_instance_invariants(card: InsightCard) -> None:
                     iid, field_name, f"invalid_{field_name}", "受控知识分类码格式非法"
                 )
             )
+    if not isinstance(card.status, str) or card.status not in ALLOWED_CARD_STATUSES:
+        violations.append(
+            InsightCardViolation(
+                iid,
+                "status",
+                "invalid_status",
+                f"status={card.status!r} 不在允许清单 {sorted(ALLOWED_CARD_STATUSES)} 内",
+            )
+        )
+    if not isinstance(card.revoked_reason, str) or len(card.revoked_reason) > 200:
+        violations.append(
+            InsightCardViolation(
+                iid,
+                "revoked_reason",
+                "invalid_revoked_reason",
+                "revoked_reason 须为不超过 200 字符的字符串",
+            )
+        )
+    elif card.revoked_reason:
+        _check_pii_and_origin_on_field(
+            iid,
+            "revoked_reason",
+            card.revoked_reason,
+            forbidden_terms=(),
+            violations=violations,
+        )
+    if not isinstance(card.superseded_by, str):
+        violations.append(
+            InsightCardViolation(
+                iid, "superseded_by", "invalid_superseded_by", "superseded_by 须为字符串"
+            )
+        )
+    elif card.superseded_by:
+        if not _ITEM_ID_RE.fullmatch(card.superseded_by):
+            violations.append(
+                InsightCardViolation(
+                    iid,
+                    "superseded_by",
+                    "invalid_superseded_by",
+                    "superseded_by 须为合法卡片 item_id",
+                )
+            )
+        elif isinstance(card.item_id, str) and (
+            card.superseded_by.casefold() == card.item_id.casefold()
+        ):
+            violations.append(
+                InsightCardViolation(
+                    iid,
+                    "superseded_by",
+                    "superseded_self_cycle",
+                    "superseded_by 不得指向卡片自身",
+                )
+            )
+    if card.status == "superseded" and not (
+        isinstance(card.superseded_by, str) and card.superseded_by.strip()
+    ):
+        violations.append(
+            InsightCardViolation(
+                iid,
+                "superseded_by",
+                "missing_superseded_by",
+                "status='superseded' 时必须声明有效的 superseded_by 继任卡片 ID",
+            )
+        )
     if violations:
         raise InsightCardValidationError(violations)
 
@@ -877,9 +948,23 @@ class InsightCard:
     topics: tuple[str, ...] = ()
     industries: tuple[str, ...] = ()
     scopes: tuple[str, ...] = ()
+    status: str = "active"
+    revoked_reason: str = ""
+    superseded_by: str = ""
 
     def __post_init__(self) -> None:
         _validate_card_instance_invariants(self)
+
+    @property
+    def content_sha256(self) -> str:
+        """基于规范化字典计算的不可变卡片内容指纹（用于版本固化与事后核查）。"""
+        canonical_bytes = json.dumps(
+            self.to_canonical_dict(),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(canonical_bytes).hexdigest()
 
     def to_canonical_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -921,7 +1006,42 @@ class InsightCard:
         ):
             if values:
                 payload[key] = list(values)
+        if self.status != "active":
+            payload["status"] = self.status
+        if self.revoked_reason:
+            payload["revoked_reason"] = self.revoked_reason
+        if self.superseded_by:
+            payload["superseded_by"] = self.superseded_by
         return payload
+
+
+def _validate_superseded_chains(cards: Sequence[InsightCard]) -> None:
+    """检测卡片库中 superseded_by 链是否存在环（fail-closed）。"""
+    by_id = {c.item_id.casefold(): c for c in cards}
+    violations: list[InsightCardViolation] = []
+    for card in cards:
+        if not card.superseded_by:
+            continue
+        visited: set[str] = {card.item_id.casefold()}
+        cur_target = card.superseded_by.casefold()
+        while cur_target:
+            if cur_target in visited:
+                violations.append(
+                    InsightCardViolation(
+                        card.item_id,
+                        "superseded_by",
+                        "superseded_cycle",
+                        f"卡片 {card.item_id} 的 superseded_by 链路存在环（命中 {cur_target}）",
+                    )
+                )
+                break
+            visited.add(cur_target)
+            nxt = by_id.get(cur_target)
+            if nxt is None or not nxt.superseded_by:
+                break
+            cur_target = nxt.superseded_by.casefold()
+    if violations:
+        raise InsightCardValidationError(violations)
 
 
 @dataclass(frozen=True)
@@ -930,6 +1050,7 @@ class InsightCardLibrary:
     library_name: str
     cards: tuple[InsightCard, ...]
     library_sha256: str
+    revoked_card_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.cards:
@@ -952,6 +1073,19 @@ class InsightCardLibrary:
                     ]
                 )
             seen.add(key)
+        _validate_superseded_chains(self.cards)
+        for rid in self.revoked_card_ids:
+            if not isinstance(rid, str) or not _ITEM_ID_RE.fullmatch(rid):
+                raise InsightCardValidationError(
+                    [
+                        InsightCardViolation(
+                            "<library>",
+                            "revoked_card_ids",
+                            "invalid_revoked_card_id",
+                            f"revoked_card_ids 含非法卡片 ID {rid!r}",
+                        )
+                    ]
+                )
 
 
 @dataclass(frozen=True)
@@ -995,6 +1129,8 @@ class RetrievedInsightBundle:
                 raise ValueError(f"洞见卡 {c.item_id} 未授权给角色 {self.role}")
             if c.review_by_date < self.as_of_date:
                 raise ValueError(f"洞见卡 {c.item_id} 已过期，禁止进入召回束")
+            if c.status != "active":
+                raise ValueError(f"洞见卡 {c.item_id} 状态为 {c.status!r}，禁止进入召回束")
 
 
 def _require_non_empty_str(
@@ -1545,6 +1681,78 @@ def validate_insight_card_dict(
                 )
         controlled_lists[field_name] = values
 
+    status = "active"
+    if raw.get("status") is not None:
+        raw_status = raw.get("status")
+        if not isinstance(raw_status, str) or raw_status.strip() not in ALLOWED_CARD_STATUSES:
+            violations.append(
+                InsightCardViolation(
+                    item_id,
+                    "status",
+                    "invalid_status",
+                    f"status={raw_status!r} 不在允许清单 {sorted(ALLOWED_CARD_STATUSES)} 内",
+                )
+            )
+        else:
+            status = raw_status.strip()
+
+    revoked_reason = ""
+    if raw.get("revoked_reason") is not None:
+        revoked_reason = _require_non_empty_str(
+            raw.get("revoked_reason"),
+            item_id=item_id,
+            field="revoked_reason",
+            rule="invalid_revoked_reason",
+            max_len=200,
+            violations=violations,
+        )
+        if revoked_reason:
+            _check_pii_and_origin_on_field(
+                item_id,
+                "revoked_reason",
+                revoked_reason,
+                forbidden_terms=forbidden_terms,
+                violations=violations,
+            )
+
+    superseded_by = ""
+    if raw.get("superseded_by") is not None:
+        superseded_by = _require_non_empty_str(
+            raw.get("superseded_by"),
+            item_id=item_id,
+            field="superseded_by",
+            rule="invalid_superseded_by",
+            max_len=64,
+            violations=violations,
+        )
+        if superseded_by and not _ITEM_ID_RE.fullmatch(superseded_by):
+            violations.append(
+                InsightCardViolation(
+                    item_id,
+                    "superseded_by",
+                    "invalid_superseded_by",
+                    "superseded_by 须为合法卡片 item_id",
+                )
+            )
+        elif superseded_by and superseded_by.casefold() == item_id.casefold():
+            violations.append(
+                InsightCardViolation(
+                    item_id,
+                    "superseded_by",
+                    "superseded_self_cycle",
+                    "superseded_by 不得指向卡片自身",
+                )
+            )
+    if status == "superseded" and not superseded_by:
+        violations.append(
+            InsightCardViolation(
+                item_id,
+                "superseded_by",
+                "missing_superseded_by",
+                "status='superseded' 时必须声明有效的 superseded_by 继任卡片 ID",
+            )
+        )
+
     prose_fields: dict[str, str] = {
         "title": title,
         "framing_hypothesis": framing_hypothesis,
@@ -1618,6 +1826,9 @@ def validate_insight_card_dict(
         topics=controlled_lists["topics"],
         industries=controlled_lists["industries"],
         scopes=controlled_lists["scopes"],
+        status=status,
+        revoked_reason=revoked_reason,
+        superseded_by=superseded_by,
     )
 
 
@@ -1711,25 +1922,56 @@ def build_insight_card_library(
         seen_ids.add(norm_id)
         cards.append(card)
 
+    raw_revoked_ids = raw_doc.get("revoked_card_ids")
+    revoked_card_ids: list[str] = []
+    if raw_revoked_ids is not None:
+        if isinstance(raw_revoked_ids, (str, bytes)) or not isinstance(raw_revoked_ids, Sequence):
+            all_violations.append(
+                InsightCardViolation(
+                    "<library>",
+                    "revoked_card_ids",
+                    "invalid_revoked_card_ids",
+                    "revoked_card_ids 必须为字符串列表",
+                )
+            )
+        else:
+            for idx, raw_rid in enumerate(raw_revoked_ids):
+                rid = raw_rid.strip() if isinstance(raw_rid, str) else ""
+                if not rid or not _ITEM_ID_RE.fullmatch(rid):
+                    all_violations.append(
+                        InsightCardViolation(
+                            "<library>",
+                            f"revoked_card_ids[{idx}]",
+                            "invalid_revoked_card_id",
+                            f"revoked_card_ids[{idx}]={raw_rid!r} 非法",
+                        )
+                    )
+                elif rid not in revoked_card_ids:
+                    revoked_card_ids.append(rid)
+
     if all_violations:
         raise InsightCardValidationError(all_violations)
 
     sorted_cards = tuple(sorted(cards, key=lambda c: c.item_id))
-    canonical_bytes = json.dumps(
-        {
-            "schema_version": schema_version,
-            "library_name": library_name,
-            "allow_expired": allow_expired,
-            "license_registry": {
-                k: {
-                    "source_kind": v.source_kind,
-                    "licensor": v.licensor,
-                    "valid_until": v.valid_until.isoformat(),
-                }
-                for k, v in sorted(registry.items())
-            },
-            "cards": [c.to_canonical_dict() for c in sorted_cards],
+    _validate_superseded_chains(sorted_cards)
+    canonical_doc: dict[str, Any] = {
+        "schema_version": schema_version,
+        "library_name": library_name,
+        "allow_expired": allow_expired,
+        "license_registry": {
+            k: {
+                "source_kind": v.source_kind,
+                "licensor": v.licensor,
+                "valid_until": v.valid_until.isoformat(),
+            }
+            for k, v in sorted(registry.items())
         },
+        "cards": [c.to_canonical_dict() for c in sorted_cards],
+    }
+    if revoked_card_ids:
+        canonical_doc["revoked_card_ids"] = sorted(revoked_card_ids)
+    canonical_bytes = json.dumps(
+        canonical_doc,
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
@@ -1740,6 +1982,7 @@ def build_insight_card_library(
         library_name=library_name,
         cards=sorted_cards,
         library_sha256=digest,
+        revoked_card_ids=tuple(sorted(revoked_card_ids)),
     )
 
 
@@ -1804,6 +2047,45 @@ def load_insight_card_library(
     )
 
 
+def resolve_active_successor_card(
+    library: InsightCardLibrary,
+    card_id: str,
+    *,
+    role: str,
+    as_of_date: date,
+    revoked_card_ids: Collection[str] = (),
+) -> InsightCard | None:
+    """安全解析 superseded_by 继任链：环检测 + 全套授权/角色/有效期/未撤回门禁（fail-closed）。"""
+    if role not in VALID_ROLES:
+        return None
+    by_id = {c.item_id.casefold(): c for c in library.cards}
+    revoked_fold = {r.casefold() for r in library.revoked_card_ids} | {
+        str(r).strip().casefold() for r in revoked_card_ids if str(r).strip()
+    }
+    cur = by_id.get(str(card_id or "").strip().casefold())
+    if cur is None:
+        return None
+    visited: set[str] = {cur.item_id.casefold()}
+    while cur.status == "superseded":
+        nxt_key = cur.superseded_by.casefold()
+        if not nxt_key or nxt_key in visited:
+            return None
+        visited.add(nxt_key)
+        nxt = by_id.get(nxt_key)
+        if nxt is None:
+            return None
+        cur = nxt
+    if cur.status != "active":
+        return None
+    if cur.item_id.casefold() in revoked_fold:
+        return None
+    if role not in cur.allowed_roles:
+        return None
+    if cur.review_by_date < as_of_date or cur.license_entry.valid_until < as_of_date:
+        return None
+    return cur
+
+
 def retrieve_insight_cards(
     library: InsightCardLibrary,
     *,
@@ -1811,8 +2093,9 @@ def retrieve_insight_cards(
     role: str,
     as_of_date: date,
     max_cards: int = MAX_CARDS_PER_RESPONSE,
+    revoked_card_ids: Collection[str] = (),
 ) -> RetrievedInsightBundle:
-    """按信号、岗位与有效期确定性召回授权洞见卡（过期必跳过、上限硬锁 MAX_CARDS_PER_RESPONSE）。"""
+    """按信号、岗位与有效期确定性召回授权洞见卡（过期/非活跃/已撤回必跳过）。"""
     if not isinstance(signal_code, str) or not signal_code.strip():
         raise ValueError("signal_code 必须为非空字符串")
     if role not in VALID_ROLES:
@@ -1824,10 +2107,15 @@ def retrieve_insight_cards(
 
     sig = signal_code.strip()
     cap = min(max_cards, MAX_CARDS_PER_RESPONSE)
+    revoked_fold = {r.casefold() for r in library.revoked_card_ids} | {
+        str(r).strip().casefold() for r in revoked_card_ids if str(r).strip()
+    }
     matched: list[InsightCard] = []
     expired_skipped = 0
 
     for card in library.cards:
+        if card.status != "active" or card.item_id.casefold() in revoked_fold:
+            continue
         if sig not in card.signal_codes or role not in card.allowed_roles:
             continue
         if card.review_by_date < as_of_date or card.license_entry.valid_until < as_of_date:
@@ -1869,7 +2157,11 @@ def merge_insight_card_libraries(
         )
     all_cards: list[InsightCard] = []
     seen: set[str] = set()
+    merged_revoked: list[str] = []
     for lib in libraries:
+        for rid in lib.revoked_card_ids:
+            if rid not in merged_revoked:
+                merged_revoked.append(rid)
         for card in lib.cards:
             key = card.item_id.casefold()
             if key in seen:
@@ -1886,12 +2178,16 @@ def merge_insight_card_libraries(
             seen.add(key)
             all_cards.append(card)
     sorted_cards = tuple(sorted(all_cards, key=lambda c: c.item_id))
+    _validate_superseded_chains(sorted_cards)
+    merged_doc: dict[str, Any] = {
+        "schema_version": libraries[0].schema_version,
+        "library_name": library_name,
+        "cards": [c.to_canonical_dict() for c in sorted_cards],
+    }
+    if merged_revoked:
+        merged_doc["revoked_card_ids"] = sorted(merged_revoked)
     canonical_bytes = json.dumps(
-        {
-            "schema_version": libraries[0].schema_version,
-            "library_name": library_name,
-            "cards": [c.to_canonical_dict() for c in sorted_cards],
-        },
+        merged_doc,
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
@@ -1902,6 +2198,7 @@ def merge_insight_card_libraries(
         library_name=library_name,
         cards=sorted_cards,
         library_sha256=digest,
+        revoked_card_ids=tuple(sorted(merged_revoked)),
     )
 
 

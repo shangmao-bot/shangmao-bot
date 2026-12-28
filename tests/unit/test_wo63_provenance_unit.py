@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -12,13 +13,13 @@ from typing import Any
 import pytest
 
 from shangmao.api import advisor_harness as H
+from shangmao.api import advisor_knowledge as AK
 from shangmao.api.cockpit_schemas import AdvisorChatResponse
 from tests.unit.test_wo60_advisor_harness_unit import (
     _FRONTEND_JS,
     COCKPIT_STATIC,
     FAKE_KEY,
     FakeToolset,
-    _explicit_plan,
     _tool_call,
     final_of,
     make_cfg,
@@ -182,7 +183,6 @@ def test_remote_fallback_preserves_source_version_and_real_expert_adoption(
     )
     events, _ = run_events(
         [
-            _explicit_plan([tool]),
             tool_round(
                 _tool_call(
                     "expert",
@@ -210,6 +210,19 @@ def test_remote_fallback_preserves_source_version_and_real_expert_adoption(
 def test_knowledge_card_source_version_and_final_ref_are_provenanced(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # 终检撤回复核对不在随包卡库中的未知卡片 fail-closed，测试需同步挂接匹配合成卡库
+    synth_lib = SimpleNamespace(
+        revoked_card_ids=(),
+        cards=(
+            SimpleNamespace(
+                item_id="XJX-SYNTH-REBATE",
+                status="active",
+                review_by_date=date(2099, 12, 31),
+                license_entry=SimpleNamespace(valid_until=date(2099, 12, 31)),
+            ),
+        ),
+    )
+    monkeypatch.setattr(AK, "_load_bundled_insight_library_cached", lambda *_args: synth_lib)
     monkeypatch.setattr(
         H,
         "query_advisor_knowledge",
@@ -265,7 +278,6 @@ def test_knowledge_card_source_version_and_final_ref_are_provenanced(
     )
     events, _ = run_events(
         [
-            _explicit_plan(["query_advisor_knowledge"]),
             tool_round(_tool_call("knowledge", "query_advisor_knowledge")),
             claim,
         ]
@@ -310,29 +322,54 @@ def test_tool_failure_has_safe_error_code_and_no_false_adoption() -> None:
     assert _provenance(final)["final_disposition"] == "fallback"
 
 
-def test_number_validation_failure_records_final_fallback_and_safe_reason() -> None:
+def test_number_validation_failure_records_final_fallback_and_safe_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     bad = text_round("本期净销售额 ¥999.00。")
+    # WO-69 enforce 模式：原位遮蔽未核数字，绝不回显 999.00
     events, _ = run_events(
-        [tool_round(_tool_call("overview", "get_company_overview")), bad, bad]
+        [tool_round(_tool_call("overview", "get_company_overview")), bad]
     )
-    provenance = _provenance(final_of(events))
-    assert provenance["validation"]["numbers"] == "failed"
-    assert provenance["final_disposition"] == "fallback"
-    assert "ungrounded_number" in provenance["reason_codes"]
+    final = final_of(events)
+    assert "999.00" not in final["reply"] and "〔待核〕" in final["reply"]
+    provenance = _provenance(final)
+    assert any(n["code"] == "ungrounded_number_masked" for n in provenance["advisory_notes"])
+    # shadow 回退模式：记录 numbers=failed 与 fallback
+    monkeypatch.setenv("SMB_HARNESS_CLAIM_EVIDENCE_MODE", "shadow")
+    events_s, _ = run_events(
+        [tool_round(_tool_call("overview", "get_company_overview")), bad]
+    )
+    prov_s = _provenance(final_of(events_s))
+    assert prov_s["validation"]["numbers"] == "failed"
+    assert prov_s["final_disposition"] == "fallback"
+    assert "ungrounded_number" in prov_s["reason_codes"]
 
 
-def test_source_validation_failure_records_invalid_ref_without_raw_detail() -> None:
+def test_source_validation_failure_records_invalid_ref_without_raw_detail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     bad = _structured_claim(
         "本期退货率 12.5%。",
         [{"tool": "get_company_overview", "json_path": "$.data.kpi.not_real"}],
     )
+    # WO-69 enforce 模式：移除无效路径、遮蔽该句数值，不泄漏伪路径
     events, _ = run_events(
-        [tool_round(_tool_call("overview", "get_company_overview")), bad, bad]
+        [tool_round(_tool_call("overview", "get_company_overview")), bad]
     )
-    provenance = _provenance(final_of(events))
-    assert provenance["validation"]["sources"] == "failed"
-    assert "invalid_evidence_path" in provenance["reason_codes"]
+    final = final_of(events)
+    assert "12.5" not in final["reply"] and "〔待核〕" in final["reply"]
+    provenance = _provenance(final)
+    assert any(n["code"] == "invalid_citation_masked" for n in provenance["advisory_notes"])
     assert "$.data.kpi.not_real" not in json.dumps(provenance, ensure_ascii=False)
+    # shadow 回退模式：记录 sources=failed + invalid_evidence_path
+    monkeypatch.setenv("SMB_HARNESS_CLAIM_EVIDENCE_MODE", "shadow")
+    events_s, _ = run_events(
+        [tool_round(_tool_call("overview", "get_company_overview")), bad]
+    )
+    prov_s = _provenance(final_of(events_s))
+    assert prov_s["validation"]["sources"] == "failed"
+    assert "invalid_evidence_path" in prov_s["reason_codes"]
+    assert "$.data.kpi.not_real" not in json.dumps(prov_s, ensure_ascii=False)
 
 
 def test_role_validation_failure_is_structured_and_not_exposed_as_raw_stack() -> None:
@@ -341,9 +378,7 @@ def test_role_validation_failure_is_structured_and_not_exposed_as_raw_stack() ->
     bad = text_round("毛利率待核。")
     events, _ = run_events(
         [
-            _explicit_plan(["get_company_overview"]),
             tool_round(_tool_call("overview", "get_company_overview")),
-            bad,
             bad,
         ],
         viewer=viewer,
@@ -362,16 +397,33 @@ def test_company_rule_failure_records_safe_final_disposition() -> None:
         kind="company_rule",
         title="低价红线",
         summary="严禁低于成本销售，不得低于成本放货。",
+        source_ref="rule:below_cost_sale",
     )
     object.__setattr__(draft, "_authoritative_company_rules", (rule,))
     bad = text_round("建议低于成本放货。")
+    # 普通公司红线在 WO-69 下保留分析并在 applicable_redlines 挂出 R* 提醒卡
     events, _ = run_events(
-        [tool_round(_tool_call("overview", "get_company_overview")), bad, bad], draft=draft
+        [tool_round(_tool_call("overview", "get_company_overview")), bad], draft=draft
     )
     provenance = _provenance(final_of(events))
-    assert provenance["validation"]["company_rules"] == "failed"
-    assert "company_rule_conflict" in provenance["reason_codes"]
-    assert provenance["final_disposition"] == "fallback"
+    assert any(r["title"] == "低价红线" for r in provenance["applicable_redlines"])
+    # Level 0 safety_floor 红线仍硬阻断
+    sf_rule = SimpleNamespace(
+        kind="company_rule",
+        title="安全带低价红线",
+        summary="严禁低于成本销售，不得低于成本放货。",
+        source_ref="rule:sf_below_cost",
+        _authority_level="safety_floor",
+    )
+    draft_sf = make_draft()
+    object.__setattr__(draft_sf, "_authoritative_company_rules", (sf_rule,))
+    events_sf, _ = run_events(
+        [tool_round(_tool_call("overview", "get_company_overview")), bad], draft=draft_sf
+    )
+    prov_sf = _provenance(final_of(events_sf))
+    assert prov_sf["validation"]["company_rules"] == "failed"
+    assert "company_rule_conflict" in prov_sf["reason_codes"]
+    assert prov_sf["final_disposition"] == "fallback"
 
 
 def test_static_timeout_fallback_has_provenance() -> None:

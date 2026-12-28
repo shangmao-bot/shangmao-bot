@@ -483,6 +483,7 @@ class AdvisorToolProvenance(BaseModel):
     adoption_basis: Literal[
         "final_claim_refs",
         "natural_text_evidence_match",
+        "natural_text_card_match",
         "not_adopted",
         "adoption_unconfirmed",
         "not_executed",
@@ -506,6 +507,7 @@ class AdvisorKnowledgeCardProvenance(BaseModel):
     adoption_basis: Literal[
         "final_claim_refs",
         "natural_text_evidence_match",
+        "natural_text_card_match",
         "not_adopted",
         "adoption_unconfirmed",
         "not_executed",
@@ -542,6 +544,101 @@ class AdvisorValidationProvenance(BaseModel):
     sources: Literal["passed", "failed", "not_run"] = "not_run"
 
 
+class AdvisorEvidenceValue(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    metric_key: str = Field(min_length=1, max_length=100)
+    metric_label: str = Field(default="", max_length=120)
+    entity_key: str = Field(default="", max_length=160)
+    entity_label: str = Field(default="", max_length=160)
+    unit: str = Field(default="", max_length=32)
+    value: str | None = Field(default=None, max_length=80)
+    display_forms: list[str] = Field(default_factory=list, max_length=8)
+    completeness: Literal["verified", "partial", "pending", "unavailable"] = "verified"
+    pending_reason: str = Field(default="", max_length=160)
+    domain: Literal[
+        "ledger_fact",
+        "knowledge_reference",
+        "derived_scenario",
+        "company_rule",
+        "expert_benchmark",
+    ] = "ledger_fact"
+
+
+class AdvisorEvidenceRecord(BaseModel):
+    """WO-69 确定性证据包条目（出站脱敏：严禁含 tenant_id 或 viewer_role）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    evidence_id: str = Field(min_length=2, max_length=24)
+    kind: Literal[
+        "ledger_fact",
+        "company_rule",
+        "knowledge_card",
+        "expert_benchmark",
+        "derived_scenario",
+    ]
+    source_tool: str = Field(min_length=1, max_length=80)
+    source_ref: str = Field(default="", max_length=256)
+    period: str = Field(default="", max_length=80)
+    version: str = Field(default="", max_length=80)
+    content_sha256: str = Field(default="", max_length=64)
+    status: Literal["active", "archived", "revoked", "superseded"] = "active"
+    completeness: Literal["verified", "partial", "pending", "unavailable"] = "verified"
+    pending_reason: str = Field(default="", max_length=160)
+    citation_restricted: bool = False
+    lineage: list[str] = Field(default_factory=list, max_length=12)
+    summary: str = Field(default="", max_length=320)
+    key_values: list[AdvisorEvidenceValue] = Field(default_factory=list, max_length=30)
+
+
+class AdvisorNumericSpan(BaseModel):
+    """前端数字片段级核验标注（仅高亮具体数字，不把整句标为已核验）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    start: int = Field(ge=0)
+    end: int = Field(ge=0)
+    status: Literal[
+        "verified",
+        "value_only_match",
+        "unbound_value",
+        "masked",
+        "knowledge_ref",
+        "expert_ref",
+        "rule_ref",
+    ]
+    evidence_id: str = Field(default="", max_length=24)
+    note: str = Field(default="", max_length=200)
+
+
+class AdvisorRedlineNotice(BaseModel):
+    """普通公司规矩冲突时就近附挂的 R* 红线提醒卡（Level 0 资金安全带仍硬拦截）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    evidence_id: str = Field(min_length=2, max_length=24)
+    rule_code: str = Field(default="", max_length=80)
+    rule_version: str = Field(default="", max_length=40)
+    content_sha256: str = Field(default="", max_length=64)
+    title: str = Field(min_length=1, max_length=160)
+    summary: str = Field(default="", max_length=360)
+    authority_level: Literal["safety_floor", "company_rule"] = "company_rule"
+    conflict_family: str = Field(default="", max_length=64)
+    stripped_actions_count: int = Field(default=0, ge=0)
+
+
+class AdvisorAdvisoryNote(BaseModel):
+    """非破坏性核查提示（严禁回显被原位遮蔽的原始未核数字）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    code: str = Field(min_length=1, max_length=64)
+    severity: Literal["info", "warning"] = "warning"
+    message: str = Field(min_length=1, max_length=320)
+    evidence_id: str = Field(default="", max_length=24)
+
+
 class AdvisorAnswerProvenance(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -562,6 +659,11 @@ class AdvisorAnswerProvenance(BaseModel):
         default_factory=list, max_length=16
     )
     claims: list[AdvisorClaimProvenance] = Field(default_factory=list, max_length=64)
+    evidence_pack: list[AdvisorEvidenceRecord] = Field(default_factory=list, max_length=40)
+    applicable_redlines: list[AdvisorRedlineNotice] = Field(default_factory=list, max_length=12)
+    advisory_notes: list[AdvisorAdvisoryNote] = Field(default_factory=list, max_length=20)
+    numeric_spans: list[AdvisorNumericSpan] = Field(default_factory=list, max_length=80)
+    validation_mode: Literal["legacy", "shadow", "enforce"] = "legacy"
 
 
 class AdvisorQueryPlan(BaseModel):
@@ -706,3 +808,10 @@ class ExpertMembershipToggleRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enabled: bool
+
+
+class KnowledgeCardRevokeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    card_id: str = Field(min_length=3, max_length=64)
+    reason: str = Field(min_length=1, max_length=200)

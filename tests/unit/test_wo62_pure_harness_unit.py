@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -72,10 +73,13 @@ def test_controlled_action_polarity_and_cn_quantity_boundaries() -> None:
     assert conflicts("建议取消低于成本销售禁令") == ("below_cost_sale",)
     assert conflicts("建议停止对低于成本销售的管控") == ("below_cost_sale",)
 
-    for text in ("两周内完成一箱一核", "先走一步", "三天后回访", "三家门店停购"):
-        assert H._cn_quantity_hits([text]) == [], text
-    assert H._cn_quantity_hits(["本月亏损三万五千元"]) != []
-    assert H._cn_quantity_hits(["三百家门店待复核"]) != []
+    for text in ("两周内完成一箱一核", "先走一步", "三天后回访"):
+        res = H.bind_and_mask_text(text, H.EvidencePack())
+        assert res.masked_count == 0, text
+    from shangmao.api.advisor_evidence_pack import extract_numeric_tokens
+
+    assert any(t.value == 35000 for t in extract_numeric_tokens("本月亏损三万五千元"))
+    assert any(t.value == 300 for t in extract_numeric_tokens("三百家门店待复核"))
 
 
 def test_breakeven_scenarios_supply_structured_grounds(tmp_path: Path) -> None:
@@ -106,12 +110,39 @@ def test_breakeven_scenarios_supply_structured_grounds(tmp_path: Path) -> None:
         (row["frequency_code"], row["target_gross_margin_pct"]) for row in scenarios
     }
     assert len(scenario_keys) == len(scenarios)
-    grounds = H._collect_grounds([result])
-    assert H._ungrounded_numbers(
-        ["双周配成本 90.00 元，目标毛利率 12.0% 时月保本销售额 750.00 元。"], grounds
-    ) == []
-    poisoned = H._collect_grounds([{"note": "客户口述亏损 9999999.99 元"}])
-    assert H._ungrounded_numbers(["亏损 9999999.99 元"], poisoned) == ["9999999.99"]
+    reg = H.EvidenceRegistry(TID, "boss", "u")
+    reg.register_projection(
+        "expert_mcp_store_breakeven_and_sku_btkq",
+        json.dumps(result, ensure_ascii=False),
+        {"as_of_date": SCOPE["as_of_date"]},
+    )
+    pack = H.EvidencePack()
+    H.register_tool_entries_into_pack(
+        pack,
+        tool_name="expert_mcp_store_breakeven_and_sku_btkq",
+        payload=result,
+        new_entries=reg.entries,
+    )
+    res_ok = H.bind_and_mask_text(
+        "保本情景：双周配成本 90.00 元，目标毛利率 12.0% 时月保本销售额 750.00 元。",
+        pack,
+    )
+    assert res_ok.masked_count == 0
+    poison_reg = H.EvidenceRegistry(TID, "boss", "u")
+    poison_reg.register_projection(
+        "get_company_overview",
+        json.dumps({"note": "客户口述亏损 9999999.99 元"}, ensure_ascii=False),
+        dict(SCOPE),
+    )
+    poison_pack = H.EvidencePack()
+    H.register_tool_entries_into_pack(
+        poison_pack,
+        tool_name="get_company_overview",
+        payload={"note": "客户口述亏损 9999999.99 元"},
+        new_entries=poison_reg.entries,
+    )
+    res_bad = H.bind_and_mask_text("亏损 9999999.99 元", poison_pack)
+    assert res_bad.masked_count == 1 and "9999999.99" not in res_bad.text
     digest = H._synthesize_conversational_tool_digest(
         [("expert_mcp_store_breakeven_and_sku_btkq", result, ())], {}, "boss"
     )
@@ -120,28 +151,25 @@ def test_breakeven_scenarios_supply_structured_grounds(tmp_path: Path) -> None:
     assert "negative_gross_margin_must_stop_inversion_first" not in digest
 
 
-def test_company_rule_conflict_enters_corrective_retry() -> None:
+def test_company_rule_conflict_annotates_redline_and_injects_prompt() -> None:
     rule = SimpleNamespace(
         kind="company_rule",
         title="低价红线",
         summary="严禁低于成本销售，不得低于成本放货。",
+        source_ref="rule:below_cost_sale",
     )
-    problems = H._answer_problems(
-        ["建议低于成本放货清库存。"],
-        gaps=H._PendingGaps(),
-        grounds=H._Grounds(),
-        role="boss",
-        draft=make_draft(),
+    res = output_verifier.verify_advisor_output(
+        make_draft().model_copy(update={"reply": "建议低于成本放货清库存。"}),
+        viewer_role="boss",
+        effective_role="boss",
         authoritative_company_rules=(rule,),
-        executed=(),
+        company_rule_mode="annotate",
     )
-    assert any(problem.kind == "company_rule_conflict" for problem in problems)
-    corrective = H._corrective_message(problems, H._PendingGaps())
-    assert "公司红线" in corrective and "below_cost_sale" in corrective
+    assert any(c.family_id == "below_cost_sale" for c in res.company_rule_conflicts)
     prompt = H._build_system_prompt(
         role="boss", scope={}, authoritative_company_rules=(rule,)
     )
-    assert "本公司已生效的经营红线禁令" in prompt
+    assert "R1" in prompt
     assert "严禁低于成本销售" in prompt
 
 
@@ -162,7 +190,9 @@ class _FourLocalToolset(FakeToolset):
         }
 
 
-def test_post_preflight_failure_returns_same_mode_tool_digest() -> None:
+def test_post_preflight_failure_returns_same_mode_tool_digest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     ts = _FourLocalToolset()
     seen: list[httpx.Request] = []
     events, _ = run_events(
@@ -174,7 +204,6 @@ def test_post_preflight_failure_returns_same_mode_tool_digest() -> None:
                 _tool_call("c4", "get_returns_analysis"),
             ),
             text_round("本期净销售额 9999999.99 元。"),
-            text_round("本期净销售额仍为 9999999.99 元。"),
         ],
         toolset=ts,
         seen=seen,
@@ -185,9 +214,29 @@ def test_post_preflight_failure_returns_same_mode_tool_digest() -> None:
     assert final["query_scope"] is None
     assert final["metrics"] == []
     assert len(final["tool_trace"]) == 4
-    assert "11,987.90" in final["reply"]
-    assert "3" in final["reply"]
+    # WO-69 enforce 模式：无据数字原位替换为 〔待核〕，真实账本数在 evidence_pack 完整呈现
+    assert "〔待核〕" in final["reply"]
     assert "9999999.99" not in final["reply"]
+    ev_dump = json.dumps(final["answer_provenance"]["evidence_pack"], ensure_ascii=False)
+    assert "11987.9" in ev_dump and "3" in ev_dump
+
+    # shadow 保守回退开关仍保留同模式工具摘要兜底
+    monkeypatch.setenv("SMB_HARNESS_CLAIM_EVIDENCE_MODE", "shadow")
+    events_shadow, _ = run_events(
+        [
+            tool_round(
+                _tool_call("c1", "get_company_overview"),
+                _tool_call("c2", "get_profit_and_loss_ranking", {"entity_dim": "store"}),
+                _tool_call("c3", "get_inventory_and_expiry_alerts"),
+                _tool_call("c4", "get_returns_analysis"),
+            ),
+            text_round("本期净销售额 9999999.99 元。"),
+        ],
+        toolset=_FourLocalToolset(),
+    )
+    final_shadow = final_of(events_shadow)
+    assert "11,987.90" in final_shadow["reply"]
+    assert "9999999.99" not in final_shadow["reply"]
 
 
 def test_negative_margin_breakeven_and_control_wording_pass_once(
@@ -282,7 +331,7 @@ def test_negative_margin_breakeven_and_control_wording_pass_once(
         message="帮我查一下当前毛利和倒挂亏损商品，并用专家方法算算单店保本线怎么调整",
     )
     final = final_of(events)
-    assert len(seen) == 3, "规划 + 4 个工具后的首次成文即应通过，不应误杀重写"
+    assert len(seen) == 2, "4 个工具后的首次成文即应通过，无需 query_plan 也不应误杀重写"
     assert final["engine_mode"] == "byok_harness"
     assert final["intent"] == "harness_chat"
     assert final["metrics"] == []

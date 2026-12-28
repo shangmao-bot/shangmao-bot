@@ -7,10 +7,14 @@ from decimal import Decimal
 import pytest
 from sqlalchemy import text
 
+from shangmao.api.advisor_evidence_pack import (
+    EvidencePack,
+    bind_and_mask_text,
+    register_tool_entries_into_pack,
+)
 from shangmao.api.advisor_harness import (
     EvidenceRegistry,
     _synthesize_conversational_tool_digest,
-    _ungrounded_numbers,
 )
 from shangmao.api.distill_routes import (
     _fallback_recommendation_exclusions,
@@ -331,6 +335,7 @@ def test_fractional_returns_and_reversals(seed, as_role, tmp_path, qty, rev, ret
 
 def test_population_evidence_is_specific():
     registry = EvidenceRegistry("synthetic", "boss", "manager")
+    pack = EvidencePack()
     pop = {
         "entity_dim": "store",
         "partial_cost_count": 3,
@@ -338,20 +343,31 @@ def test_population_evidence_is_specific():
         "pending_cost_only_count": 1,
         "pending_count": 12,
     }
+    payload = {"data": {"population_summary": pop}}
+    prev_len = len(registry.entries)
     registry.register_projection(
         "get_profit_and_loss_ranking",
-        json.dumps({"data": {"population_summary": pop}}),
+        json.dumps(payload),
         {**NOV, "entity_dim": "store"},
+    )
+    register_tool_entries_into_pack(
+        pack,
+        tool_name="get_profit_and_loss_ranking",
+        payload=payload,
+        new_entries=registry.entries[prev_len:],
     )
     for field, phrase in [
         ("partial_cost_count", "部分缺成本 3 家门店"),
         ("pending_return_coverage_count", "售后待核 8 家门店"),
         ("pending_count", "盈亏待核合计 12 家门店"),
     ]:
-        entries = []
-        assert _ungrounded_numbers([phrase], registry, matched_entries=entries) == []
-        assert any(e.json_path.endswith(field) for e in entries)
-    assert _ungrounded_numbers(["售后待核 3 家门店"], registry) == ["3"]
+        res = bind_and_mask_text(phrase, pack)
+        assert res.masked_count == 0, phrase
+        assert any(path.endswith(field) for _eid, path, _mk in res.matched_values)
+    # 明确引用证据包中不存在的数值必须被原位遮蔽（不再依赖脆弱中文别名表猜字段）
+    bad_res = bind_and_mask_text("售后待核 99 家门店", pack)
+    assert bad_res.masked_count == 1
+    assert "99" not in bad_res.text and "〔待核〕" in bad_res.text
 
 
 def test_mixed_region_and_store_partition(seed, tmp_path):

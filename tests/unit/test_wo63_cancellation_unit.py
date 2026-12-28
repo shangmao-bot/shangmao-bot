@@ -277,7 +277,7 @@ def test_blocked_local_tool_times_out_without_starting_next_model_round() -> Non
         events = _run_with_context(client, _context(0.15), toolset=toolset)
         assert tool_entered.is_set()
         assert time.monotonic() - started < 1.0
-        assert len(seen) == 2, "deadline 后不得再发模型请求"
+        assert len(seen) == 1, "deadline 后不得再发模型请求"
         assert "超时" in final_of(events)["disclosure"]
     finally:
         release_tool.set()
@@ -310,8 +310,8 @@ def test_blocked_remote_expert_tool_times_out_without_fallback_or_next_round(
         tool_round(
             _tool_call(
                 "blocked_expert",
-                "expert_mcp_channel_diagnosis",
-                {"issue_scenario": "general_health_check"},
+                "expert_mcp_fmcg_benchmark",
+                {"category_type": "beverage", "channel_type": "traditional_gt"},
             )
         )
     ]
@@ -341,7 +341,7 @@ def test_blocked_remote_expert_tool_times_out_without_fallback_or_next_round(
         events = _run_with_context(client, _context(0.15))
         assert expert_entered.is_set()
         assert time.monotonic() - started < 1.0
-        assert len(seen) == 2
+        assert len(seen) == 1
         assert "超时" in final_of(events)["disclosure"]
     finally:
         release_expert.set()
@@ -351,10 +351,9 @@ def test_blocked_remote_expert_tool_times_out_without_fallback_or_next_round(
 def test_corrective_rewrite_uses_original_deadline() -> None:
     replies: list[Any] = [
         tool_round(_tool_call("ground", "get_company_overview")),
-        text_round("本期净销售额 ¥999.00，共 37 单。"),
     ]
-    rewrite_entered = threading.Event()
-    release_rewrite = threading.Event()
+    next_round_entered = threading.Event()
+    release_next_round = threading.Event()
     seen: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -364,20 +363,20 @@ def test_corrective_rewrite_uses_original_deadline() -> None:
             return planned
         if replies:
             return httpx.Response(200, json=replies.pop(0), request=request)
-        rewrite_entered.set()
-        release_rewrite.wait(2.0)
+        next_round_entered.set()
+        release_next_round.wait(2.0)
         return httpx.Response(200, json=text_round("不应完成"), request=request)
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
     started = time.monotonic()
     try:
         events = _run_with_context(client, _context(0.2))
-        assert rewrite_entered.is_set()
+        assert next_round_entered.is_set()
         assert time.monotonic() - started < 1.0
-        assert len(seen) == 4
+        assert len(seen) == 2
         assert "超时" in final_of(events)["disclosure"]
     finally:
-        release_rewrite.set()
+        release_next_round.set()
         client.close()
 
 

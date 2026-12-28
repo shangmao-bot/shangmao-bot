@@ -21,7 +21,6 @@ from tests.unit.test_wo60_advisor_harness_unit import (
     FAKE_KEY,
     SCOPE,
     FakeToolset,
-    _explicit_plan,
     _tool_call,
     final_of,
     run_events,
@@ -149,15 +148,6 @@ def test_harness_replaces_model_ratio_with_server_truth_before_expert_call(
     toolset = _ExpertEvidenceToolset(complete_month=True)
     events, _ = run_events(
         [
-            _explicit_plan(
-                [
-                    "get_company_overview",
-                    "get_returns_analysis",
-                    "get_ar_and_fee_summary",
-                    tool,
-                ],
-                period=toolset.scope,
-            ),
             tool_round(_tool_call("overview", "get_company_overview")),
             tool_round(_tool_call("returns", "get_returns_analysis")),
             tool_round(_tool_call("ar", "get_ar_and_fee_summary")),
@@ -197,15 +187,6 @@ def test_harness_does_not_execute_expert_when_month_ratio_is_unavailable(
     toolset = _ExpertEvidenceToolset(include_ar=False, complete_month=True)
     events, _ = run_events(
         [
-            _explicit_plan(
-                [
-                    "get_company_overview",
-                    "get_returns_analysis",
-                    "get_ar_and_fee_summary",
-                    tool,
-                ],
-                period=toolset.scope,
-            ),
             tool_round(_tool_call("overview", "get_company_overview")),
             tool_round(_tool_call("returns", "get_returns_analysis")),
             tool_round(_tool_call("ar", "get_ar_and_fee_summary")),
@@ -229,7 +210,6 @@ def test_growth_model_credit_limit_cannot_override_server_evidence() -> None:
     toolset = _ExpertEvidenceToolset()
     events, _ = run_events(
         [
-            _explicit_plan(["get_working_capital_and_aging", "run_growth_meta_diagnosis"]),
             tool_round(_tool_call("capital", "get_working_capital_and_aging")),
             tool_round(
                 _tool_call(
@@ -259,9 +239,6 @@ def test_growth_credit_evidence_cannot_cross_as_of_period() -> None:
     toolset = _ExpertEvidenceToolset()
     events, _ = run_events(
         [
-            _explicit_plan(
-                ["get_working_capital_and_aging", "run_growth_meta_diagnosis"], period={}
-            ),
             tool_round(_tool_call("capital", "get_working_capital_and_aging")),
             tool_round(
                 _tool_call(

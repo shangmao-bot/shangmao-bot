@@ -18,7 +18,6 @@ from tests.unit.test_wo60_advisor_harness_unit import (
     FAKE_KEY,
     SCOPE,
     FakeToolset,
-    _explicit_plan,
     _tool_call,
     final_of,
     make_cfg,
@@ -121,9 +120,9 @@ def test_single_response_with_mass_tool_calls_returns_one_aggregate_error() -> N
         message="你好",
     )
 
-    assert len(seen) == 2, "规划后单轮调用数超限，不得再向异常服务发送放大的对话体"
+    assert len(seen) == 1, "单轮调用数超限，不得再向异常服务发送放大的对话体"
     assert ts.calls == [], "单轮调用数超限必须零工具执行"
-    assert [event["type"] for event in events] == ["status", "query_plan", "final"]
+    assert [event["type"] for event in events] == ["status", "final"]
     final = final_of(events)
     assert "单轮工具调用" in final["disclosure"] and "上限" in final["disclosure"]
     assert final["tool_trace"] == []
@@ -144,7 +143,6 @@ def test_legacy_four_round_loop_has_bounded_trace_and_request_bodies() -> None:
 
     events, _ = run_events(
         [
-            _explicit_plan(["get_company_overview"], period={}),
             tool_round(*all_calls[:8]),
             tool_round(*all_calls[8:11]),
             tool_round(*all_calls[11:14]),
@@ -155,7 +153,7 @@ def test_legacy_four_round_loop_has_bounded_trace_and_request_bodies() -> None:
         seen=seen,
     )
 
-    assert len(seen) == 6
+    assert len(seen) == 5
     assert len(ts.calls) == 8
     final = final_of(events)
     assert len(final["tool_trace"]) == 12

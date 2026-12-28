@@ -627,9 +627,35 @@ def test_credit_scenario_and_knowledge_thresholds_keep_evidence_domains() -> Non
         by_path["$.reference_thresholds.healthy_return_rate_max_pct"].evidence_domain
         == "knowledge_reference"
     )
-    assert H._ungrounded_numbers(["本公司实际授信上限 500.00 元。"], registry) == []
-    assert H._ungrounded_numbers(["行业健康退货率上限 4.5%。"], registry) == []
-    assert H._ungrounded_numbers(["本公司实际退货率 4.5%。"], registry) == ["4.5"]
+    pack = H.EvidencePack()
+    H.register_tool_entries_into_pack(
+        pack,
+        tool_name="run_growth_meta_diagnosis",
+        payload={
+            "data": {"credit_limit_cents": 50_000},
+            "scenario_input": {"credit_limit_cents": 12_345},
+        },
+        new_entries=[e for e in registry.entries if e.tool == "run_growth_meta_diagnosis"],
+    )
+    H.register_tool_entries_into_pack(
+        pack,
+        tool_name="expert_mcp_fmcg_benchmark",
+        payload={"reference_thresholds": {"healthy_return_rate_max_pct": 4.5}},
+        new_entries=[e for e in registry.entries if e.tool == "expert_mcp_fmcg_benchmark"],
+    )
+    scenario_rec = next(r for r in pack.records if r.kind == "derived_scenario")
+    assert scenario_rec.evidence_id.startswith("X")
+    bench_rec = next(r for r in pack.records if r.source_tool == "expert_mcp_fmcg_benchmark")
+    assert bench_rec.evidence_id.startswith("X")
+    assert H.bind_and_mask_text("本公司实际授信上限 500.00 元。", pack).masked_count == 0
+    assert (
+        H.bind_and_mask_text(
+            f"行业参考健康退货率上限 4.5% [{bench_rec.evidence_id}]。", pack
+        ).masked_count
+        == 0
+    )
+    bad_claim = H.bind_and_mask_text("本公司实际退货率 4.5%。", pack)
+    assert bad_claim.masked_count == 1 and "4.5" not in bad_claim.text
 
 
 def _domain_args(derived_from: dict[str, Any]) -> dict[str, Any]:

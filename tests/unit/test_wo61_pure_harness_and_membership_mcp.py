@@ -479,14 +479,12 @@ def test_pure_harness_mounts_expert_mcp_and_eliminates_legacy_card_pollution(
         }
 
     replies = [
-        planned("conversation", []),
         # 第 1 轮：打招呼「你好」，零工具自然回复，绝不混入 polluted_draft 的旧卡指标与旧卡标题
         {
             "choices": [
                 {"message": {"content": "你好！我是你的快消经营参谋，随时帮你查账或做渠道诊断。"}}
             ]
         },
-        planned("net_sales", ["get_company_overview", "expert_mcp_channel_diagnosis"]),
         # 第 2 轮：联合调用本机账本 + 专家会员 MCP
         {
             "choices": [
@@ -589,10 +587,10 @@ def test_pure_harness_mounts_expert_mcp_and_eliminates_legacy_card_pollution(
         },
     )
     tool_requests = [body for body in seen_bodies if "tools" in body]
-    assert len(tool_requests) == 2
+    assert len(tool_requests) == 3
     for request in tool_requests:
-        mounted_names = [t["function"]["name"] for t in request["tools"]]
-        assert set(mounted_names) == {"get_company_overview", "expert_mcp_channel_diagnosis"}
+        mounted_names = {t["function"]["name"] for t in request["tools"]}
+        assert {"get_company_overview", "expert_mcp_channel_diagnosis"} <= mounted_names
     assert diag_res.engine_mode == "byok_harness"
     assert diag_res.intent_label == "AI 参谋 · 专家会员 MCP"
     assert [t.tool for t in diag_res.tool_trace] == [

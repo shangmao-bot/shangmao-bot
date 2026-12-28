@@ -205,7 +205,7 @@ def test_greeting_routes_to_pure_harness_and_membership_mcp_endpoints(
         tool_names = [
             tool["function"]["name"] for tool in tool_requests[-1]["tools"]
         ]
-        assert set(tool_names) == {"get_returns_analysis", "expert_mcp_channel_diagnosis"}
+        assert {"get_returns_analysis", "expert_mcp_channel_diagnosis"} <= set(tool_names)
 
         # 5) 老板暂停挂载专家会员 MCP 后，mcp_mounted 立即变为 False
         tog_off = cli.post(

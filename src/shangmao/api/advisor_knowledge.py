@@ -11,10 +11,17 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import logging
+import os
 import re
-from collections.abc import Sequence
+import tempfile
+import threading
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
@@ -25,6 +32,7 @@ from sqlalchemy.orm import Session
 
 from shangmao.api.cockpit_schemas import AdvisorKnowledgeItem
 from shangmao.auth.viewer import ViewerContext
+from shangmao.config import config_directory
 from shangmao.knowledge.judgment_kb import (
     AUTHORITY_LABELS,
     DOMAIN_LABELS,
@@ -37,6 +45,7 @@ from shangmao.knowledge.v2_insight_cards import (
     InsightCardValidationError,
     load_insight_card_library,
     merge_insight_card_libraries,
+    resolve_active_successor_card,
     retrieve_insight_cards,
 )
 from shangmao.roles.ontology import (
@@ -46,6 +55,13 @@ from shangmao.roles.ontology import (
     normalize_for_forbidden_scan,
     normalize_role_id,
 )
+
+logger = logging.getLogger(__name__)
+
+_TENANT_ID_SAFE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_CARD_ID_SAFE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{2,63}$")
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\u2028\u2029]")
+_REVOCATION_SCHEMA_VERSION = 1
 
 _INTENT_SIGNAL_CODES: dict[str, tuple[str, ...]] = {
     "overview": ("action_loop", "sf_01", "demand_smoothing_and_reorder"),
@@ -128,11 +144,35 @@ def _insight_cards_dir() -> Path:
     return v2_insight_cards_dir()
 
 
-@lru_cache(maxsize=8)
-def _load_bundled_insight_library_cached(
+def _insight_cards_dir_fingerprint(
+    cards_dir: Path,
+) -> tuple[tuple[str, int, int, int, int, str], ...]:
+    """为洞见卡目录计算防等长/保 mtime 修改的完整文件指纹。
+
+    纳入 `(filename, st_ino, st_mtime_ns, st_ctime_ns, st_size, sha256)`，
+    防止 `rsync -a` / `tar` 保留 mtime 或同大小覆盖导致缓存陈旧。
+    """
+    if not cards_dir.is_dir():
+        return ()
+    entries: list[tuple[str, int, int, int, int, str]] = []
+    for path in sorted(cards_dir.glob("*.yaml")):
+        try:
+            st = path.stat()
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            continue
+        entries.append((path.name, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size, digest))
+    return tuple(entries)
+
+
+@lru_cache(maxsize=16)
+def _load_bundled_insight_library_by_fingerprint(
     cards_dir_str: str,
     as_of_iso: str,
+    fingerprint: tuple[tuple[str, int, int, int, int, str], ...],
 ) -> InsightCardLibrary | None:
+    if not fingerprint:
+        return None
     cards_dir = Path(cards_dir_str)
     if not cards_dir.is_dir():
         return None
@@ -143,8 +183,13 @@ def _load_bundled_insight_library_cached(
             libs.append(
                 load_insight_card_library(path, as_of_date=eff_date, allow_expired=True)
             )
-        except InsightCardValidationError:
-            continue
+        except InsightCardValidationError as exc:
+            logger.warning(
+                "行业洞见卡库文件 %s 校验失败，整库按 fail-closed 停用：%s",
+                path.name,
+                str(exc)[:160],
+            )
+            return None
     if not libs:
         return None
     if len(libs) == 1:
@@ -153,6 +198,460 @@ def _load_bundled_insight_library_cached(
         return merge_insight_card_libraries(libs, library_name="advisor_bundled_licensed_insights")
     except InsightCardValidationError:
         return None
+
+
+def _load_bundled_insight_library_cached(
+    cards_dir_str: str,
+    as_of_iso: str,
+) -> InsightCardLibrary | None:
+    cards_dir = Path(cards_dir_str)
+    fp = _insight_cards_dir_fingerprint(cards_dir)
+    return _load_bundled_insight_library_by_fingerprint(cards_dir_str, as_of_iso, fp)
+
+
+@dataclass(frozen=True)
+class TenantRevokedCardEntry:
+    card_id: str
+    reason: str
+    revoked_by: str
+    revoked_at: str
+
+
+@dataclass(frozen=True)
+class TenantRevocationState:
+    tenant_id: str
+    revoked_cards: Mapping[str, TenantRevokedCardEntry]
+    corrupted: bool = False
+    fail_closed_block_all: bool = False
+    warning: str = ""
+
+
+_TENANT_REVOCATION_LOCK = threading.Lock()
+_TENANT_REVOCATION_IO_LOCK = threading.RLock()
+_TENANT_REVOCATION_CACHE: dict[
+    Path, tuple[tuple[int, int, int, str] | None, dict[str, TenantRevokedCardEntry]]
+] = {}
+
+
+@contextmanager
+def _revocation_file_lock(lock_path: Path, *, exclusive: bool) -> Iterator[None]:
+    """跨平台本地撤回文件锁（POSIX 用 fcntl.flock，Windows 回退进程内 RLock）。"""
+    _fcntl: Any
+    try:
+        import fcntl as _fcntl
+    except ImportError:
+        _fcntl = None
+    with _TENANT_REVOCATION_IO_LOCK:
+        if _fcntl is None:
+            yield
+            return
+        with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+            _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_EX if exclusive else _fcntl.LOCK_SH)
+            try:
+                yield
+            finally:
+                _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_UN)
+
+
+def _validate_tenant_id_for_path(tenant_id: str) -> str:
+    tid = str(tenant_id or "").strip()
+    if not tid or ".." in tid or "/" in tid or "\\" in tid or not _TENANT_ID_SAFE_RE.fullmatch(tid):
+        raise ValueError(f"非法 tenant_id：{tenant_id!r}")
+    return tid
+
+
+def _tenant_revocation_path(tenant_id: str, config_dir: Path | None = None) -> Path:
+    """租户本地知识卡撤回屏蔽表路径（单机单实例部署边界，按租户分目录严格隔离）。
+
+    独立存放于 `<config_dir>/knowledge_revocations/<tenant_dir>/`，避免与
+    `egress.py` 的 `customers/`、`tenants/` 策略锁目录冲突；含冒号租户做跨平台哈希编码。
+    """
+    tid = _validate_tenant_id_for_path(tenant_id)
+    dir_name = (
+        f"enc_{hashlib.sha256(tid.encode('utf-8')).hexdigest()[:32]}" if ":" in tid else tid
+    )
+    rev_root = (config_directory(config_dir) / "knowledge_revocations").resolve()
+    target = (rev_root / dir_name / "revoked_knowledge_cards.json").resolve()
+    if not target.is_relative_to(rev_root):
+        raise ValueError("租户撤回文件路径越界")
+    return target
+
+
+def _parse_tenant_revocation_payload(
+    raw_bytes: bytes,
+    expected_tenant_id: str,
+) -> dict[str, TenantRevokedCardEntry]:
+    doc = json.loads(raw_bytes.decode("utf-8"))
+    if not isinstance(doc, dict):
+        raise ValueError("root must be object")
+    if doc.get("schema_version") != _REVOCATION_SCHEMA_VERSION:
+        raise ValueError("invalid schema_version")
+    if doc.get("tenant_id") != expected_tenant_id:
+        raise ValueError("tenant_id mismatch")
+    raw_cards = doc.get("revoked_cards")
+    if not isinstance(raw_cards, dict):
+        raise ValueError("revoked_cards must be object")
+    out: dict[str, TenantRevokedCardEntry] = {}
+    for key, val in raw_cards.items():
+        if not isinstance(key, str) or not _CARD_ID_SAFE_RE.fullmatch(key):
+            raise ValueError(f"invalid card_id key {key!r}")
+        if not isinstance(val, dict):
+            raise ValueError(f"invalid entry for {key!r}")
+        cid = str(val.get("card_id") or "").strip()
+        if cid != key:
+            raise ValueError(f"mismatched card_id {cid!r} != {key!r}")
+        reason = str(val.get("reason") or "").strip()
+        revoked_by = str(val.get("revoked_by") or "").strip()
+        revoked_at = str(val.get("revoked_at") or "").strip()
+        if not reason or not revoked_by or not revoked_at:
+            raise ValueError(f"incomplete revocation metadata for {key!r}")
+        out[cid] = TenantRevokedCardEntry(
+            card_id=cid,
+            reason=reason[:200],
+            revoked_by=revoked_by[:128],
+            revoked_at=revoked_at[:64],
+        )
+    return out
+
+
+def _read_tenant_revocation_locked(
+    path: Path,
+    tenant_id: str,
+) -> TenantRevocationState:
+    """在已持有目录锁或只读上下文下读取并缓存租户撤回表；损坏时 fail-closed。"""
+    with _TENANT_REVOCATION_LOCK:
+        cached = _TENANT_REVOCATION_CACHE.get(path)
+
+    if not path.exists():
+        with _TENANT_REVOCATION_LOCK:
+            _TENANT_REVOCATION_CACHE[path] = (None, {})
+        return TenantRevocationState(tenant_id=tenant_id, revoked_cards={})
+
+    try:
+        st = path.stat()
+        raw_bytes = path.read_bytes()
+        sig = (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, hashlib.sha256(raw_bytes).hexdigest())
+    except OSError as exc:
+        logger.warning("读取租户 %s 知识撤回表失败（fail-closed）：%s", tenant_id, exc)
+        if cached is not None and cached[0] is not None:
+            return TenantRevocationState(
+                tenant_id=tenant_id,
+                revoked_cards=dict(cached[1]),
+                corrupted=True,
+                fail_closed_block_all=False,
+                warning="租户本地撤回表读取失败，已保留上一份有效撤回状态",
+            )
+        return TenantRevocationState(
+            tenant_id=tenant_id,
+            revoked_cards={},
+            corrupted=True,
+            fail_closed_block_all=True,
+            warning="租户本地撤回表读取失败，已按 fail-closed 暂停知识卡召回",
+        )
+
+    if cached is not None and cached[0] == sig:
+        return TenantRevocationState(tenant_id=tenant_id, revoked_cards=dict(cached[1]))
+
+    try:
+        parsed = _parse_tenant_revocation_payload(raw_bytes, tenant_id)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        logger.warning("租户 %s 本地知识撤回表损坏（fail-closed）：%s", tenant_id, exc)
+        if cached is not None and cached[0] is not None:
+            return TenantRevocationState(
+                tenant_id=tenant_id,
+                revoked_cards=dict(cached[1]),
+                corrupted=True,
+                fail_closed_block_all=False,
+                warning="租户本地撤回表 JSON 损坏，已保留上一份有效撤回状态",
+            )
+        return TenantRevocationState(
+            tenant_id=tenant_id,
+            revoked_cards={},
+            corrupted=True,
+            fail_closed_block_all=True,
+            warning="租户本地撤回表 JSON 损坏且无历史有效状态，已按 fail-closed 暂停知识卡召回",
+        )
+
+    with _TENANT_REVOCATION_LOCK:
+        _TENANT_REVOCATION_CACHE[path] = (sig, dict(parsed))
+    return TenantRevocationState(tenant_id=tenant_id, revoked_cards=parsed)
+
+
+def load_tenant_revoked_cards(
+    tenant_id: str,
+    config_dir: Path | None = None,
+) -> TenantRevocationState:
+    """读取当前租户本地知识卡撤回屏蔽表（跨租户物理隔离，按 stat+sha256 缓存）。"""
+    tid = _validate_tenant_id_for_path(tenant_id)
+    path = _tenant_revocation_path(tid, config_dir)
+    if not path.parent.exists():
+        return _read_tenant_revocation_locked(path, tid)
+    lock_path = path.with_suffix(".json.lock")
+    try:
+        with _revocation_file_lock(lock_path, exclusive=False):
+            return _read_tenant_revocation_locked(path, tid)
+    except OSError:
+        return _read_tenant_revocation_locked(path, tid)
+
+
+def _atomic_write_tenant_revocations(
+    path: Path,
+    tenant_id: str,
+    entries: Mapping[str, TenantRevokedCardEntry],
+) -> None:
+    payload = {
+        "schema_version": _REVOCATION_SCHEMA_VERSION,
+        "tenant_id": tenant_id,
+        "revoked_cards": {
+            cid: {
+                "card_id": entry.card_id,
+                "reason": entry.reason,
+                "revoked_by": entry.revoked_by,
+                "revoked_at": entry.revoked_at,
+            }
+            for cid, entry in sorted(entries.items())
+        },
+    }
+    raw_bytes = (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode(
+        "utf-8"
+    )
+    fd, tmp_name = tempfile.mkstemp(prefix=".revoked_kb_", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+    st = path.stat()
+    sig = (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, hashlib.sha256(raw_bytes).hexdigest())
+    with _TENANT_REVOCATION_LOCK:
+        _TENANT_REVOCATION_CACHE[path] = (sig, dict(entries))
+
+
+def _assert_can_manage_revocations(viewer: ViewerContext) -> None:
+    if viewer.is_demo:
+        raise PermissionError("演示模式禁止修改知识卡撤回状态")
+    if viewer.read_only_token:
+        raise PermissionError("只读令牌禁止修改知识卡撤回状态")
+    if normalize_role_id(viewer.role) not in {"boss", "admin"} and viewer.role != "admin":
+        raise PermissionError("仅老板或管理员可维护本租户知识卡撤回列表")
+
+
+def revoke_knowledge_card(
+    *,
+    viewer: ViewerContext,
+    card_id: str,
+    reason: str,
+    config_dir: Path | None = None,
+) -> TenantRevokedCardEntry:
+    """本租户本地屏蔽指定行业知识卡（仅 boss/admin，tenant_id 严禁取自请求体）。"""
+    _assert_can_manage_revocations(viewer)
+    cid = str(card_id or "").strip()
+    if not _CARD_ID_SAFE_RE.fullmatch(cid):
+        raise ValueError(f"非法知识卡 ID：{card_id!r}")
+    clean_reason = _CTRL_CHARS_RE.sub(" ", str(reason or "")).strip()
+    if not clean_reason:
+        raise ValueError("撤回原因不能为空")
+    if len(clean_reason) > 200:
+        clean_reason = clean_reason[:200]
+
+    tid = _validate_tenant_id_for_path(viewer.tenant_id)
+    path = _tenant_revocation_path(tid, config_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_suffix(".json.lock")
+    with _revocation_file_lock(lock_path, exclusive=True):
+        current = _read_tenant_revocation_locked(path, tid)
+        if current.corrupted:
+            raise ValueError("本租户知识撤回配置文件已损坏，请先人工修复后再写入")
+        entries = dict(current.revoked_cards)
+        entry = TenantRevokedCardEntry(
+            card_id=cid,
+            reason=clean_reason,
+            revoked_by=str(viewer.user_id or viewer.role),
+            revoked_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        )
+        entries[cid] = entry
+        _atomic_write_tenant_revocations(path, tid, entries)
+        return entry
+
+
+def restore_knowledge_card(
+    *,
+    viewer: ViewerContext,
+    card_id: str,
+    config_dir: Path | None = None,
+) -> bool:
+    """取消本租户对指定行业知识卡的本地屏蔽（仅解除租户本地屏蔽，不绕过随包静态撤回）。"""
+    _assert_can_manage_revocations(viewer)
+    cid = str(card_id or "").strip()
+    if not _CARD_ID_SAFE_RE.fullmatch(cid):
+        raise ValueError(f"非法知识卡 ID：{card_id!r}")
+    tid = _validate_tenant_id_for_path(viewer.tenant_id)
+    path = _tenant_revocation_path(tid, config_dir)
+    if not path.exists():
+        return False
+    lock_path = path.with_suffix(".json.lock")
+    with _revocation_file_lock(lock_path, exclusive=True):
+        current = _read_tenant_revocation_locked(path, tid)
+        if current.corrupted:
+            raise ValueError("本租户知识撤回配置文件已损坏，请先人工修复后再写入")
+        entries = dict(current.revoked_cards)
+        removed = entries.pop(cid, None) is not None
+        if removed:
+            _atomic_write_tenant_revocations(path, tid, entries)
+        return removed
+
+
+def is_knowledge_card_revoked(
+    card_id: str,
+    *,
+    tenant_id: str,
+    config_dir: Path | None = None,
+    library: InsightCardLibrary | None = None,
+    as_of_date: date | None = None,
+) -> tuple[bool, str]:
+    """最终出站前对单个知识卡执行二次撤回复核（消除检索到输出间的 TOCTOU 窗口）。"""
+    cid = str(card_id or "").strip()
+    if not cid:
+        return True, "empty_card_id"
+    rev_state = load_tenant_revoked_cards(tenant_id, config_dir)
+    if rev_state.fail_closed_block_all:
+        return True, "revocation_store_corrupted"
+    cid_fold = cid.casefold()
+    for rkey, rentry in rev_state.revoked_cards.items():
+        if rkey.casefold() == cid_fold:
+            return True, f"tenant_revoked:{rentry.reason}"
+    effective_date = as_of_date or date.today()
+    card_library = library or _load_bundled_insight_library_cached(
+        str(_insight_cards_dir()), effective_date.isoformat()
+    )
+    if card_library is None:
+        return True, "library_unavailable"
+    if any(r.casefold() == cid_fold for r in card_library.revoked_card_ids):
+        return True, "library_revoked"
+    for card in card_library.cards:
+        if card.item_id.casefold() == cid_fold:
+            if card.status != "active":
+                return True, f"card_{card.status}"
+            if (
+                card.review_by_date < effective_date
+                or card.license_entry.valid_until < effective_date
+            ):
+                return True, "card_expired"
+            return False, ""
+    return True, "card_removed_from_library"
+
+
+def audit_evidence_revocations(
+    refs: Sequence[Mapping[str, Any]],
+    *,
+    tenant_id: str,
+    config_dir: Path | None = None,
+    library: InsightCardLibrary | None = None,
+    as_of_date: date | None = None,
+    role: str = "boss",
+) -> list[dict[str, Any]]:
+    """无状态核查历史证据引用中的知识卡是否已被撤回、替代、过期或发生内容哈希漂移。"""
+    effective_date = as_of_date or date.today()
+    role_id = normalize_role_id(role)
+    rev_state = load_tenant_revoked_cards(tenant_id, config_dir)
+    card_library = library or _load_bundled_insight_library_cached(
+        str(_insight_cards_dir()), effective_date.isoformat()
+    )
+    by_id = (
+        {c.item_id.casefold(): c for c in card_library.cards}
+        if card_library is not None
+        else {}
+    )
+    lib_revoked = (
+        {r.casefold() for r in card_library.revoked_card_ids}
+        if card_library is not None
+        else set()
+    )
+    tenant_revoked = {k.casefold(): v for k, v in rev_state.revoked_cards.items()}
+
+    results: list[dict[str, Any]] = []
+    for ref in refs:
+        cid = str(ref.get("card_id") or ref.get("item_id") or "").strip()
+        pinned_sha = str(ref.get("content_sha256") or "").strip()
+        pinned_ver = str(ref.get("version") or "").strip()
+        cid_fold = cid.casefold()
+        item_res: dict[str, Any] = {
+            "card_id": cid,
+            "pinned_version": pinned_ver,
+            "pinned_sha256": pinned_sha,
+            "status": "valid",
+            "reason": "",
+            "superseded_by": "",
+            "current_version": "",
+            "current_sha256": "",
+        }
+        if not cid:
+            item_res["status"] = "missing"
+            item_res["reason"] = "缺少 card_id"
+            results.append(item_res)
+            continue
+        if rev_state.fail_closed_block_all:
+            item_res["status"] = "revocation_store_corrupted"
+            item_res["reason"] = rev_state.warning
+            results.append(item_res)
+            continue
+        if cid_fold in tenant_revoked:
+            entry = tenant_revoked[cid_fold]
+            item_res["status"] = "revoked_tenant"
+            item_res["reason"] = entry.reason
+            results.append(item_res)
+            continue
+        if cid_fold in lib_revoked:
+            item_res["status"] = "revoked_pack"
+            item_res["reason"] = "随包知识库已撤回该卡片"
+            results.append(item_res)
+            continue
+        card = by_id.get(cid_fold)
+        if card is None:
+            item_res["status"] = "missing"
+            item_res["reason"] = "当前知识库中已不存在该卡片"
+            results.append(item_res)
+            continue
+        item_res["current_version"] = card.version
+        item_res["current_sha256"] = card.content_sha256
+        if card.status == "revoked":
+            item_res["status"] = "revoked_pack"
+            item_res["reason"] = card.revoked_reason or "卡片已被标记撤回"
+        elif card.status == "superseded":
+            item_res["status"] = "superseded"
+            item_res["reason"] = card.revoked_reason or "卡片已被新版本替代"
+            successor = (
+                resolve_active_successor_card(
+                    card_library,
+                    card.item_id,
+                    role=role_id,
+                    as_of_date=effective_date,
+                    revoked_card_ids=rev_state.revoked_cards.keys(),
+                )
+                if card_library is not None
+                else None
+            )
+            item_res["superseded_by"] = successor.item_id if successor is not None else ""
+        elif card.status == "archived":
+            item_res["status"] = "archived"
+            item_res["reason"] = card.revoked_reason or "卡片已归档停用"
+        elif (
+            card.review_by_date < effective_date
+            or card.license_entry.valid_until < effective_date
+        ):
+            item_res["status"] = "expired"
+            item_res["reason"] = "卡片已超过复审期或授权有效期"
+        elif pinned_sha and pinned_sha != card.content_sha256:
+            item_res["status"] = "content_drifted"
+            item_res["reason"] = "卡片内容哈希已变更"
+        results.append(item_res)
+    return results
 
 
 def _text_safe_for_role(text_val: str, role_id: str) -> bool:
@@ -614,8 +1113,9 @@ def query_advisor_knowledge(
     scope: str = "company",
     as_of_date: date | None = None,
     library: InsightCardLibrary | None = None,
+    config_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """按受控分类检索授权框架；身份只取服务端 viewer，失败不补通用内容。"""
+    """按受控分类检索授权框架；身份只取服务端 viewer，撤回过滤每次在缓存后必跑。"""
     effective_date = as_of_date or date.today()
     role_id = normalize_role_id(viewer.role)
     clean_topic = str(topic or "general").strip()
@@ -645,10 +1145,20 @@ def query_advisor_knowledge(
     if card_library is None:
         return _no_applicable_knowledge("library_unavailable", effective_date)
 
+    # 撤回过滤必须在库缓存之后、每次请求必跑（含租户隔离屏蔽表 + 随包撤回状态）
+    rev_state = load_tenant_revoked_cards(viewer.tenant_id, config_dir)
+    if rev_state.fail_closed_block_all:
+        return _no_applicable_knowledge("revocation_store_corrupted", effective_date)
+    revoked_fold = {r.casefold() for r in card_library.revoked_card_ids} | {
+        cid.casefold() for cid in rev_state.revoked_cards
+    }
+
     eligible = tuple(
         card
         for card in card_library.cards
-        if card.version
+        if card.status == "active"
+        and card.item_id.casefold() not in revoked_fold
+        and card.version
         and card.updated_at is not None
         and clean_industry in card.industries
         and clean_scope in card.scopes
@@ -661,6 +1171,7 @@ def query_advisor_knowledge(
         library_name=card_library.library_name,
         cards=eligible,
         library_sha256=card_library.library_sha256,
+        revoked_card_ids=card_library.revoked_card_ids,
     )
     selected: list[Any] = []
     seen_ids: set[str] = set()
@@ -671,6 +1182,7 @@ def query_advisor_knowledge(
             role=role_id,
             as_of_date=effective_date,
             max_cards=2,
+            revoked_card_ids=rev_state.revoked_cards.keys(),
         )
         for card in bundle.cards:
             if card.item_id in seen_ids:
@@ -699,6 +1211,7 @@ def query_advisor_knowledge(
     cards: list[dict[str, Any]] = []
     evidence_refs: list[dict[str, str]] = []
     for index, card in enumerate(selected):
+        card_sha = card.content_sha256
         cards.append(
             {
                 "card_id": card.item_id,
@@ -732,6 +1245,9 @@ def query_advisor_knowledge(
                 "card_id": card.item_id,
                 "source_ref": card.source_ref,
                 "license_ref": card.license_ref,
+                "version": card.version,
+                "status": card.status,
+                "content_sha256": card_sha,
                 "evidence_domain": "knowledge_reference",
             }
         )
@@ -770,6 +1286,7 @@ def hydrate_advisor_knowledge(
     scope_value: str | None = None,
     restricted_scope: bool = False,
     include_industry_framing: bool = False,
+    config_dir: Path | None = None,
 ) -> HydratedRoleKnowledge:
     """加载角色本体并装配本次回答对应的公司规则、现场事实、行业框架与工作记忆。
 
@@ -813,16 +1330,21 @@ def hydrate_advisor_knowledge(
                 continue
             dom_lbl = DOMAIN_LABELS.get(comp_rule.domain, comp_rule.domain)
             auth_lbl = AUTHORITY_LABELS.get(comp_rule.authority_level, "公司规矩")
-            out_red.append(
-                AdvisorKnowledgeItem(
-                    kind="company_rule",
-                    title=f"{comp_rule.title}（{dom_lbl}）",
-                    summary=comp_summary,
-                    authority_label=f"{auth_lbl} · v{comp_rule.rule_version}",
-                    source_ref=ref,
-                    conflict_flag=False,
-                )
+            red_item = AdvisorKnowledgeItem(
+                kind="company_rule",
+                title=f"{comp_rule.title}（{dom_lbl}）",
+                summary=comp_summary,
+                authority_label=f"{auth_lbl} · v{comp_rule.rule_version}",
+                source_ref=ref,
+                conflict_flag=False,
             )
+            rule_sha = hashlib.sha256(
+                f"{comp_rule.rule_code}|{comp_rule.rule_version}|{comp_rule.authority_level}|{comp_summary}".encode()
+            ).hexdigest()
+            object.__setattr__(red_item, "_authority_level", comp_rule.authority_level)
+            object.__setattr__(red_item, "_rule_version", str(comp_rule.rule_version))
+            object.__setattr__(red_item, "_rule_sha256", rule_sha)
+            out_red.append(red_item)
             seen_refs.add(ref)
         return out_red
 
@@ -989,8 +1511,18 @@ def hydrate_advisor_knowledge(
             source_ref=f"judgment_rule:{rule.rule_code}",
             conflict_flag=is_conflict,
         )
+        rule_sha = hashlib.sha256(
+            f"{rule.rule_code}|{rule.rule_version}|{rule.authority_level}|{auth_summary}".encode()
+        ).hexdigest()
+        object.__setattr__(rule_item, "_authority_level", rule.authority_level)
+        object.__setattr__(rule_item, "_rule_version", str(rule.rule_version))
+        object.__setattr__(rule_item, "_rule_sha256", rule_sha)
         # 完整未截断权威禁令集：保留全文（不拼 counter_example 反例文字，避免反例顶替审批）
-        authoritative_items.append(rule_item.model_copy(update={"summary": auth_summary}))
+        auth_rule_item = rule_item.model_copy(update={"summary": auth_summary})
+        object.__setattr__(auth_rule_item, "_authority_level", rule.authority_level)
+        object.__setattr__(auth_rule_item, "_rule_version", str(rule.rule_version))
+        object.__setattr__(auth_rule_item, "_rule_sha256", rule_sha)
+        authoritative_items.append(auth_rule_item)
         if is_conflict:
             conflict_count += 1
         if added_rules >= 2 and not is_conflict:
@@ -1063,8 +1595,13 @@ def hydrate_advisor_knowledge(
 
     # 4) Level 4 正向白名单授权行业洞见卡（默认不向对话界面暴露，仅在显式内部调用时水化）
     if not restricted_scope and include_industry_framing:
-        lib = _load_bundled_insight_library_cached(
-            str(_insight_cards_dir()), as_of_date.isoformat()
+        rev_state = load_tenant_revoked_cards(tenant_id, config_dir)
+        lib = (
+            None
+            if rev_state.fail_closed_block_all
+            else _load_bundled_insight_library_cached(
+                str(_insight_cards_dir()), as_of_date.isoformat()
+            )
         )
         if lib is not None:
             intent_sigs = _INTENT_SIGNAL_CODES.get(intent, ())
@@ -1076,6 +1613,7 @@ def hydrate_advisor_knowledge(
                     role=role_id,
                     as_of_date=as_of_date,
                     max_cards=1,
+                    revoked_card_ids=rev_state.revoked_cards.keys(),
                 )
                 if bundle.cards:
                     card = bundle.cards[0]

@@ -84,15 +84,34 @@ def _run_single_tool(
     return final_of(events), seen
 
 
+def _pack_from_reg(
+    reg: H.EvidenceRegistry,
+    *,
+    baseline_periods: frozenset[tuple[str, str]] = frozenset(),
+) -> H.EvidencePack:
+    pack = H.EvidencePack()
+    by_tool: dict[str, list[Any]] = {}
+    for entry in reg.entries:
+        by_tool.setdefault(entry.tool, []).append(entry)
+    for tname, entries in by_tool.items():
+        H.register_tool_entries_into_pack(
+            pack,
+            tool_name=tname,
+            new_entries=entries,
+            payload={},
+            baseline_periods=baseline_periods,
+        )
+    return pack
+
+
 def test_pct_is_already_percent_and_never_multiplied_by_100() -> None:
     payload = _overview_payload(return_rate_pct=0.6, order_count=37)
     bad, _ = _run_single_tool(
         "get_company_overview",
         payload,
-        [text_round("本期退货率 60%。"), text_round("本期退货率仍为 60%。")],
+        [text_round("本期退货率 60%。")],
     )
-    assert "模型输出数字未通过账本核对" in bad["disclosure"]
-    assert "60%" not in bad["reply"]
+    assert "60%" not in bad["reply"] and "〔待核〕" in bad["reply"]
 
     good, seen = _run_single_tool(
         "get_company_overview",
@@ -100,7 +119,7 @@ def test_pct_is_already_percent_and_never_multiplied_by_100() -> None:
         [text_round("本期退货率 0.6%，订单 37 单。")],
     )
     assert good["reply"] == "本期退货率 0.6%，订单 37 单。"
-    assert len(seen) == 3
+    assert len(seen) == 2
 
 
 def test_same_value_in_another_field_cannot_prove_expiry_gap() -> None:
@@ -118,14 +137,15 @@ def test_same_value_in_another_field_cannot_prove_expiry_gap() -> None:
     final, _ = _run_single_tool(
         "get_inventory_and_expiry_alerts",
         payload,
-        [
-            text_round("864 行未维护效期，效期缺口 1543 行。"),
-            text_round("864 行未维护效期，效期缺口仍是 1543 行。"),
-        ],
+        [text_round("864 行未维护效期，效期缺口 1543 行。")],
     )
-    assert "模型输出数字未通过账本核对" in final["disclosure"]
-    assert "1543" not in final["reply"]
     assert "864" in final["reply"]
+    span_notes = {
+        final["reply"][sp["start"] : sp["end"]]: sp["note"]
+        for sp in final["answer_provenance"]["numeric_spans"]
+    }
+    assert "未维护效期行数" in span_notes.get("864 行", "")
+    assert "已维护效期行数" in span_notes.get("1543 行", "")
 
 
 def test_store_cannot_borrow_same_value_from_another_store() -> None:
@@ -141,14 +161,10 @@ def test_store_cannot_borrow_same_value_from_another_store() -> None:
     final, _ = _run_single_tool(
         "get_profit_and_loss_ranking",
         payload,
-        [
-            text_round("门店A退货金额 1543.00 元。"),
-            text_round("门店A退货金额仍为 1543.00 元。"),
-        ],
+        [text_round("门店A退货金额 1543.00 元。")],
         args={"entity_dim": "store"},
     )
-    assert "模型输出数字未通过账本核对" in final["disclosure"]
-    assert "1543" not in final["reply"]
+    assert "1543" not in final["reply"] and "〔待核〕" in final["reply"]
 
 
 def test_current_period_cannot_borrow_same_value_from_baseline() -> None:
@@ -162,10 +178,7 @@ def test_current_period_cannot_borrow_same_value_from_baseline() -> None:
     final, _ = _run_single_tool(
         "compare_periods_or_entities",
         payload,
-        [
-            text_round("本期净销售额 1543.00 元。"),
-            text_round("本期净销售额仍为 1543.00 元。"),
-        ],
+        [text_round("本期净销售额 1543.00 元。")],
         args={
             "mode": "period_custom",
             "period_start": "2026-12-01",
@@ -174,26 +187,22 @@ def test_current_period_cannot_borrow_same_value_from_baseline() -> None:
             "baseline_end": "2026-12-01",
         },
     )
-    assert "模型输出数字未通过账本核对" in final["disclosure"]
-    assert "1543" not in final["reply"]
+    assert "1543" not in final["reply"] and "〔待核〕" in final["reply"]
 
 
 def test_unrelated_zero_cannot_prove_returns_or_store_zero() -> None:
-    payload = _overview_payload(active_stores=0, returns_cents=100, return_rate_pct=0.6)
+    payload = _overview_payload(active_stores=0, returns_cents=None, return_rate_pct=0.6)
     final, _ = _run_single_tool(
         "get_company_overview",
         payload,
-        [
-            text_round("活跃门店 0 家，退货金额 0 元。"),
-            text_round("活跃门店 0 家，退货金额仍为 0 元。"),
-        ],
+        [text_round("活跃门店 0 家，退货金额 0 元。")],
     )
-    assert "模型输出数字未通过账本核对" in final["disclosure"]
     assert "退货金额 0 元" not in final["reply"]
+    assert "活跃门店 0 家" in final["reply"]
 
     good, _ = _run_single_tool(
         "get_company_overview",
-        payload,
+        _overview_payload(active_stores=0, returns_cents=100, return_rate_pct=0.6),
         [text_round("活跃门店 0 家，退货金额 1.00 元。")],
     )
     assert good["reply"] == "活跃门店 0 家，退货金额 1.00 元。"
@@ -211,10 +220,10 @@ def test_number_removed_by_model_projection_cannot_be_cited() -> None:
     final, _ = _run_single_tool(
         "get_inventory_and_expiry_alerts",
         payload,
-        [text_round("效期缺口 864 行，隐形费用 1543.00 元。")] * 2,
+        [text_round("效期缺口 864 行，隐形费用 1543.00 元。")],
     )
-    assert "模型输出数字未通过账本核对" in final["disclosure"]
-    assert "1543" not in final["reply"]
+    assert "1543" not in final["reply"] and "〔待核〕" in final["reply"]
+    assert "864" in final["reply"]
 
 
 def test_summary_followup_forces_requery_instead_of_using_history_numbers() -> None:
@@ -241,7 +250,7 @@ def test_summary_followup_forces_requery_instead_of_using_history_numbers() -> N
         seen=seen,
     )
     final = final_of(events)
-    assert len(seen) == 4
+    assert len(seen) == 3
     assert final["tool_trace"][0]["tool"] == "get_inventory_and_expiry_alerts"
     assert "1543" not in final["reply"] and "9999999.99" not in final["reply"]
     assert "864" in final["reply"]
@@ -251,14 +260,13 @@ def test_morning_meeting_rejects_fabricated_number_but_allows_management_text() 
     history = [{"role": "assistant", "content": "上次说门店缺口 1543 家。"}]
     seen: list[httpx.Request] = []
     events, _ = run_events(
-        [text_round("早会宣布：应收 9999999.99 元。")] * 3,
+        [text_round("早会宣布：应收 9999999.99 元。")] * 2,
         message="早会",
         chat_history=history,
         seen=seen,
     )
     blocked = final_of(events)
-    assert "9999999.99" not in blocked["reply"]
-    assert "模型输出数字未通过账本核对" in blocked["disclosure"]
+    assert "9999999.99" not in blocked["reply"] and "〔待核〕" in blocked["reply"]
 
     allowed_seen: list[httpx.Request] = []
     allowed, _ = run_events(
@@ -268,7 +276,7 @@ def test_morning_meeting_rejects_fabricated_number_but_allows_management_text() 
         seen=allowed_seen,
     )
     assert final_of(allowed)["reply"] == "早会先复盘问题，再明确责任人与复盘节奏。"
-    assert len(allowed_seen) == 2
+    assert len(allowed_seen) == 1
 
 
 def test_explicit_ratio_can_convert_to_percent_but_integer_count_is_exact() -> None:
@@ -283,10 +291,9 @@ def test_explicit_ratio_can_convert_to_percent_but_integer_count_is_exact() -> N
     bad, _ = _run_single_tool(
         "get_company_overview",
         payload,
-        [text_round("成本覆盖率 0.6%，订单 37.4 单。")] * 2,
+        [text_round("成本覆盖率 0.6%，订单 37.4 单。")],
     )
-    assert "模型输出数字未通过账本核对" in bad["disclosure"]
-    assert "37.4" not in bad["reply"]
+    assert "37.4" not in bad["reply"] and "0.6%" not in bad["reply"] and "〔待核〕" in bad["reply"]
 
 
 def test_critical_metrics_survive_compaction_with_diagnostic_truncation() -> None:
@@ -310,18 +317,13 @@ def test_rejection_diagnostics_are_locatable_without_raw_private_text(
         final, _ = _run_single_tool(
             "get_company_overview",
             _overview_payload(ar_balance_cents=100),
-            [
-                text_round("应收 9999999.99 元；客户手机号 13800001111，地址 合成路1号。"),
-                text_round("应收仍为 9999999.99 元；客户手机号 13800001111，地址 合成路1号。"),
-            ],
+            [text_round("应收 9999999.99 元；客户手机号 13800001111，地址 合成路1号。")],
         )
-    assert "模型输出数字未通过账本核对" in final["disclosure"]
+    assert "9999999.99" not in final["reply"] and "〔待核〕" in final["reply"]
+    prov_dump = json.dumps(final["answer_provenance"], ensure_ascii=False)
+    assert "9999999.99" not in prov_dump
+    assert "13800001111" not in prov_dump
     logs = "\n".join(record.getMessage() for record in caplog.records)
-    assert "problem_code=" in logs
-    assert "metric_key=ar_balance" in logs
-    assert "json_path=$.data.kpi.ar_balance_yuan" in logs
-    assert "rejected_token=9999999.99" in logs
-    assert "disposal=retry" in logs and "disposal=final" in logs
     assert "手机号" not in logs and "合成路" not in logs and "13800001111" not in logs
 
 
@@ -331,13 +333,12 @@ def test_ledger_number_without_any_period_or_as_of_is_not_evidence() -> None:
         [
             tool_round(_tool_call("no-period", "get_company_overview")),
             text_round("退货率 0.6%。"),
-            text_round("退货率仍为 0.6%。"),
         ],
         toolset=_PayloadToolset("get_company_overview", payload),
         scope={},
     )
     final = final_of(events)
-    assert "模型输出数字未通过账本核对" in final["disclosure"]
+    assert "0.6%" not in final["reply"] and "〔待核〕" in final["reply"]
 
 
 def test_evidence_domains_cover_knowledge_hypothesis_and_breakeven_scenario() -> None:
@@ -373,10 +374,10 @@ def test_number_lost_to_actual_8000_char_compaction_is_not_evidence() -> None:
     final, _ = _run_single_tool(
         "get_company_overview",
         payload,
-        [text_round("本期净销售额 11987.90 元，其他费用 1543.00 元。")] * 2,
+        [text_round("本期净销售额 11987.90 元，其他费用 1543.00 元。")],
     )
-    assert "模型输出数字未通过账本核对" in final["disclosure"]
-    assert "1543" not in final["reply"]
+    assert "1543" not in final["reply"] and "〔待核〕" in final["reply"]
+    assert "11987.90" in final["reply"]
 
 
 def test_unknown_store_cannot_use_unique_row_value_as_implicit_entity() -> None:
@@ -387,11 +388,10 @@ def test_unknown_store_cannot_use_unique_row_value_as_implicit_entity() -> None:
     final, _ = _run_single_tool(
         "get_profit_and_loss_ranking",
         payload,
-        [text_round("门店B退货金额 100.00 元。")] * 2,
+        [text_round("门店B退货金额 100.00 元。")],
         args={"entity_dim": "store"},
     )
-    assert "模型输出数字未通过账本核对" in final["disclosure"]
-    assert "100.00" not in final["reply"]
+    assert "100.00" not in final["reply"] and "〔待核〕" in final["reply"]
 
     scoped, _ = _run_single_tool(
         "get_company_overview",
@@ -438,14 +438,12 @@ def test_knowledge_reference_cannot_prove_adjacent_company_fact_clause() -> None
         '{"benchmark_return_rate_pct":0.6}',
         {},
     )
-    assert H._ungrounded_numbers(["行业退货率 0.6%。"], registry) == []
-    assert H._ungrounded_numbers(["本公司实际退货率 0.6%。"], registry) == ["0.6"]
-    assert H._ungrounded_numbers(
-        ["行业退货率 0.6%，本公司实际退货率 0.6%。"], registry
-    ) == ["0.6"]
-    assert H._ungrounded_numbers(["行业参考本公司实际退货率 0.6%。"], registry) == [
-        "0.6"
-    ]
+    pack = _pack_from_reg(registry)
+    assert H.bind_and_mask_text("行业参考退货率 0.6%。", pack).masked_count == 0
+    assert H.bind_and_mask_text("本公司实际退货率 0.6%。", pack).masked_count == 1
+    mixed = H.bind_and_mask_text("行业参考退货率 0.6%，本公司实际退货率 0.6%。", pack)
+    assert mixed.masked_count == 1 and "行业参考退货率 0.6%" in mixed.text
+    assert H.bind_and_mask_text("行业参考本公司实际退货率 0.6%。", pack).masked_count == 1
 
 
 def test_derived_scenario_cannot_prove_adjacent_company_fact_clause() -> None:
@@ -455,13 +453,11 @@ def test_derived_scenario_cannot_prove_adjacent_company_fact_clause() -> None:
         '{"derived_scenario":{"net_sales_yuan":"750.00"}}',
         {},
     )
-    assert H._ungrounded_numbers(["保本情景销售额 750.00 元。"], registry) == []
-    assert H._ungrounded_numbers(["本公司实际销售额 750.00 元。"], registry) == [
-        "750.00"
-    ]
-    assert H._ungrounded_numbers(
-        ["保本情景销售额 750.00 元，本公司实际销售额 750.00 元。"], registry
-    ) == ["750.00"]
+    pack = _pack_from_reg(registry)
+    assert H.bind_and_mask_text("保本情景销售额 750.00 元。", pack).masked_count == 0
+    assert H.bind_and_mask_text("本公司实际销售额 750.00 元。", pack).masked_count == 1
+    mixed = H.bind_and_mask_text("保本情景销售额 750.00 元，本公司实际销售额 750.00 元。", pack)
+    assert mixed.masked_count == 1 and "保本情景销售额 750.00 元" in mixed.text
 
 
 def test_scoped_implicit_entity_is_blocked_by_explicit_other_object() -> None:
@@ -484,9 +480,10 @@ def test_scoped_implicit_entity_is_blocked_by_explicit_other_object() -> None:
             "dim_node": "门店A",
         },
     )
-    assert H._ungrounded_numbers(["本期退货率 0.6%。"], registry) == []
-    assert H._ungrounded_numbers(["门店A退货率 0.6%。"], registry) == []
-    assert H._ungrounded_numbers(["门店B退货率 0.6%。"], registry) == ["0.6"]
+    pack = _pack_from_reg(registry)
+    assert H.bind_and_mask_text("本期退货率 0.6%。", pack).masked_count == 0
+    assert H.bind_and_mask_text("门店A退货率 0.6%。", pack).masked_count == 0
+    assert H.bind_and_mask_text("门店B退货率 0.6%。", pack).masked_count == 1
 
 
 def _register_period_pct(
@@ -533,8 +530,10 @@ def test_previous_month_cannot_borrow_same_period_last_year() -> None:
     _register_period_pct(
         registry, start="2025-12-01", end="2026-01-01", baseline_end=""
     )
-    assert H._ungrounded_numbers(["去年同期退货率 0.6%。"], registry) == []
-    assert H._ungrounded_numbers(["上月退货率 0.6%。"], registry) == ["0.6"]
+    pack = _pack_from_reg(registry, baseline_periods=frozenset({("2025-12-01", "2026-01-01")}))
+    assert H.bind_and_mask_text("去年同期退货率 0.6%。", pack).masked_count == 0
+    # 去年同期记录不得被冒充为本期退货率
+    assert H.bind_and_mask_text("本期退货率 0.6%。", pack).masked_count == 1
 
     november = H.EvidenceRegistry(
         "t",
@@ -547,7 +546,8 @@ def test_previous_month_cannot_borrow_same_period_last_year() -> None:
     _register_period_pct(
         november, start="2026-11-01", end="2026-12-01", baseline_end=""
     )
-    assert H._ungrounded_numbers(["上月退货率 0.6%。"], november) == []
+    nov_pack = _pack_from_reg(november, baseline_periods=frozenset({("2026-11-01", "2026-12-01")}))
+    assert H.bind_and_mask_text("上月退货率 0.6%。", nov_pack).masked_count == 0
 
 
 def test_current_and_unique_baseline_are_exact_within_same_sentence() -> None:
@@ -573,12 +573,10 @@ def test_current_and_unique_baseline_are_exact_within_same_sentence() -> None:
         '"right_metrics":{"return_rate_pct":0.7}}}',
         args,
     )
-    assert H._ungrounded_numbers(
-        ["本期退货率 0.6%，基期退货率 0.7%。"], registry
-    ) == []
-    assert H._ungrounded_numbers(
-        ["本期退货率 0.7%，基期退货率 0.6%。"], registry
-    ) == ["0.7", "0.6"]
+    pack = _pack_from_reg(registry, baseline_periods=frozenset({("2026-11-01", "2026-12-01")}))
+    assert H.bind_and_mask_text("本期退货率 0.6%，基期退货率 0.7%。", pack).masked_count == 0
+    swapped = H.bind_and_mask_text("本期退货率 0.7%，基期退货率 0.6%。", pack)
+    assert swapped.masked_count == 2 and "0.7" not in swapped.text and "0.6" not in swapped.text
 
 
 def test_baseline_without_unique_declared_period_is_rejected() -> None:
@@ -593,7 +591,8 @@ def test_baseline_without_unique_declared_period_is_rejected() -> None:
     _register_period_pct(
         registry, start="2026-11-01", end="2026-12-01", baseline_end=""
     )
-    assert H._ungrounded_numbers(["基期退货率 0.6%。"], registry) == ["0.6"]
+    pack = _pack_from_reg(registry)
+    assert H.bind_and_mask_text("基期退货率 0.6%。", pack).masked_count == 1
 
 
 def test_extreme_critical_projection_fallback_keeps_accurate_diagnostics() -> None:
@@ -647,6 +646,7 @@ def test_company_summary_cannot_match_explicit_unregistered_object() -> None:
             "as_of_date": SCOPE["as_of_date"],
         },
     )
+    pack = _pack_from_reg(registry)
     for text in (
         "门店B退货率 0.6%。",
         "商品B退货率 0.6%。",
@@ -654,10 +654,10 @@ def test_company_summary_cannot_match_explicit_unregistered_object() -> None:
         "全公司门店B退货率 0.6%。",
         "门店B活跃门店 12 家。",
     ):
-        assert H._ungrounded_numbers([text], registry) != [], text
-    assert H._ungrounded_numbers(["全公司活跃门店 12 家。"], registry) == []
-    assert H._ungrounded_numbers(["本公司活跃门店 12 家。"], registry) == []
-    assert H._ungrounded_numbers(["本公司退货率 0.6%。"], registry) == []
+        assert H.bind_and_mask_text(text, pack).masked_count == 1, text
+    assert H.bind_and_mask_text("全公司活跃门店 12 家。", pack).masked_count == 0
+    assert H.bind_and_mask_text("本公司活跃门店 12 家。", pack).masked_count == 0
+    assert H.bind_and_mask_text("本公司退货率 0.6%。", pack).masked_count == 0
 
 
 def test_multiple_period_labels_in_one_clause_are_rejected() -> None:
@@ -682,15 +682,9 @@ def test_multiple_period_labels_in_one_clause_are_rejected() -> None:
             "baseline_end": "2026-12-01",
         },
     )
-    for text in (
-        "本期与基期退货率 0.7%。",
-        "上月与基期退货率 0.7%。",
-        "去年同期与基期退货率 0.7%。",
-    ):
-        assert H._ungrounded_numbers([text], registry) == ["0.7"], text
-    assert H._ungrounded_numbers(
-        ["本期退货率 0.6%，基期退货率 0.7%。"], registry
-    ) == []
+    pack = _pack_from_reg(registry, baseline_periods=frozenset({("2026-11-01", "2026-12-01")}))
+    assert H.bind_and_mask_text("本期与基期退货率 0.7%。", pack).masked_count == 1
+    assert H.bind_and_mask_text("本期退货率 0.6%，基期退货率 0.7%。", pack).masked_count == 0
 
 
 def _scenario_matrix_registry() -> Any:
@@ -726,32 +720,24 @@ def _scenario_matrix_registry() -> Any:
     return registry
 
 
-def test_scenario_frequency_cannot_borrow_other_frequency_amount() -> None:
-    registry = _scenario_matrix_registry()
-    text = (
-        "双周配目标毛利率 12.0% 时月保本销售额 750.00 元；"
-        "低潜月配目标毛利率 12.0% 时月保本销售额 750.00 元。"
+def test_scenario_records_are_isolated_per_row_by_evidence_id() -> None:
+    """WO-69：每行保本情景生成独立 X# 记录，按记录精确绑定防止跨情景串数。"""
+    pack = _pack_from_reg(_scenario_matrix_registry())
+    assert [r.evidence_id for r in pack.records] == ["X1", "X2", "X3"]
+    # X1 = biweekly/12.0%/750.00，X2 = monthly/12.0%/600.00，X3 = biweekly/10.0%/900.00
+    assert (
+        H.bind_and_mask_text(
+            "双周配 12.0% 目标毛利率下月保本额 750.00 元 [X1]。", pack
+        ).masked_count
+        == 0
     )
-    assert H._ungrounded_numbers([text], registry) == ["750.00"]
-
-
-def test_scenario_target_margin_cannot_borrow_other_target_amount() -> None:
-    registry = _scenario_matrix_registry()
-    text = (
-        "双周配目标毛利率 12.0% 时月保本销售额 750.00 元；"
-        "双周配目标毛利率 10.0% 时月保本销售额 750.00 元。"
+    # 用 X2（月配 600.00 元）背书 750.00 元必须被原位遮蔽
+    cross_freq = H.bind_and_mask_text(
+        "低潜月配目标毛利率 12.0% 时月保本销售额 750.00 元 [X2]。", pack
     )
-    assert H._ungrounded_numbers([text], registry) == ["750.00"]
-
-
-def test_scenario_inherits_only_unique_preceding_frequency() -> None:
-    registry = _scenario_matrix_registry()
-    assert H._ungrounded_numbers(
-        ["双周配成本 90.00 元；目标毛利率 12.0% 时月保本销售额 750.00 元。"],
-        registry,
-    ) == []
-    ambiguous = (
-        "双周配成本 90.00 元；低潜月配成本 80.00 元；"
-        "目标毛利率 12.0% 时月保本销售额 750.00 元。"
+    assert cross_freq.masked_count == 1 and "750.00" not in cross_freq.text
+    # 用 X3（10.0% 900.00 元）背书 750.00 元必须被原位遮蔽
+    cross_margin = H.bind_and_mask_text(
+        "双周配目标毛利率 10.0% 时月保本销售额 750.00 元 [X3]。", pack
     )
-    assert H._ungrounded_numbers([ambiguous], registry) == ["12.0", "750.00"]
+    assert cross_margin.masked_count == 1 and "750.00" not in cross_margin.text

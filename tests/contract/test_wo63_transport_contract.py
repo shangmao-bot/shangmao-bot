@@ -212,7 +212,7 @@ def test_same_request_id_sync_then_stream_executes_harness_once(
     assert [name for name, _payload in frames] == ["final"]
     assert frames[0][1]["response"] == synced.json()
     assert calls == {"run": 1, "iter": 0}
-    assert len(seen) == 3
+    assert len(seen) == 2
 
 
 @pytest.mark.parametrize("conflict_kind", ["message", "filters"])
@@ -252,7 +252,7 @@ def test_same_request_id_with_different_payload_or_filters_returns_409(
     assert conflict.status_code == 409, conflict.text
     assert "request ID" in conflict.json()["detail"]
     assert calls == {"run": 1, "iter": 0}
-    assert len(seen) == 3
+    assert len(seen) == 2
 
 
 def test_same_request_id_stream_inflight_then_sync_waits_for_same_result(
@@ -316,14 +316,13 @@ def test_same_request_id_stream_inflight_then_sync_waits_for_same_result(
     frames = _parse_sse(results["stream"].text)
     assert [name for name, _payload in frames] == [
         "status",
-        "query_plan",
         "tool_start",
         "tool_done",
         "final",
     ]
     assert frames[-1][1]["response"] == results["sync"].json()
     assert calls == {"run": 0, "iter": 1}
-    assert len(seen) == 3
+    assert len(seen) == 2
     assert ts.names == ["get_company_overview"]
 
 
@@ -406,7 +405,7 @@ def test_duplicate_inflight_streams_have_one_worker_and_bounded_waiters(
     assert all(response.headers.get("retry-after") for response in duplicate_responses[-2:])
     assert len(execution_workers) == 1, "重复 SSE 不得创建等待 worker；完成后重放也应零 worker"
     assert calls == {"run": 0, "iter": 1}
-    assert len(seen) == 3
+    assert len(seen) == 2
     assert ts.names == ["get_company_overview"]
     assert len(streamed_bodies) == 6
     for body in streamed_bodies:
