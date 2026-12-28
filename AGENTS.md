@@ -1,7 +1,7 @@
 <!-- ZHUOKE_AI_PUBLIC_AGENTS_ENTRYPOINT -->
 # 啄客AI（商贸Bot）· 面向用户侧 AI 助手的执行入口（AGENTS.md）
 
-欢迎接手「啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.7.16）」开源仓库。
+欢迎接手「啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.7.17）」开源仓库。
 
 ## 0. 能力边界与防卡死熔断铁律（执行前必读）
 
@@ -22,6 +22,8 @@
 6. **升级或重启前先停旧 `smb serve` 后台进程**，并在同一工作目录操作，避免旧进程退出产生 `exit 127` 误报。
 
 ## 唯一权威装机与一键接入流程
+
+**双汇云商例外**　只按[只读月结说明](docs/双汇云商只读月结.md)在已授权、已登录的窗口采集。`shys` 仅允许 `--dry-run` 预检和内存试算，无一键登录、定时同步或正式入库。不要套用下方自动入库流程。
 
 - 请**优先完整阅读**仓库根目录的 **[《啄客AI_项目说明与AI自动部署指南.md》](啄客AI_项目说明与AI自动部署指南.md)**，严格按「第二部分 · 确定性 5 步状态机」执行：
   1. **拉代码 + 免 Docker 自动装机**：检出最新 `v1.*` 标签（国内直连慢时走 `https://xinjingxiao.com/zhuoke/latest/zhuoke-ai-latest.zip` 并核 SHA-256），跑前置体检（`scripts/preflight.sh` / `scripts/preflight.ps1`），**不碰 Docker**。Windows 用 [单机安装与启动](START_HERE.md) 的 `scripts/windows-local.ps1`，先 Install，再 Start；超时先 Status。其他系统执行 `uv sync` → `uv run smb setup-security --pg-port <空闲端口> --skip-db-alter` → `uv run smb db start --pg-port <空闲端口>` → `uv run smb setup-security --pg-port <空闲端口>` → `uv run smb db upgrade` → `uv run smb init`（从 `v1.4.0`/`v1.4.1` 升级先跑 `scripts/reconcile_alembic_public_v14.py --apply`）。

@@ -51,7 +51,7 @@ from shangmao.api.ai_advisor import (
     match_advisor_stores,
     maybe_polish_advisor_reply,
 )
-from shangmao.api.alert_radar import execute_alert_action, query_alert_radar
+from shangmao.api.alert_radar import execute_alert_action, query_alert_radar, query_gift_margin
 from shangmao.api.auth_routes import is_mobile_user_agent
 from shangmao.api.cockpit_assets import (
     COCKPIT_ASSETS_STALE_HEADER,
@@ -2338,6 +2338,7 @@ def build_cockpit_router(
         credentials: LocalCredentials,
         f: FilterDep,
         demo: int = 0,
+        gift_margin_page: int | None = Query(default=None, ge=1, le=1_000_000),
         demo_role_focus: Literal["boss", "finance", "ops", "scm", "sales"] | None = Query(
             default=None
         ),
@@ -2356,12 +2357,13 @@ def build_cockpit_router(
             eff_viewer.role,
             engine=app_engine(),
         ) as session:
-            return query_alert_radar(
-                session,
-                eff_viewer,
-                _resolve_from_query(session, eff_viewer, f),
-                config_dir=config_dir,
-            )
+            filters = _resolve_from_query(session, eff_viewer, f)
+            radar = query_alert_radar(session, eff_viewer, filters, config_dir=config_dir)
+            if gift_margin_page is not None:
+                gift = query_gift_margin(session, eff_viewer, filters, page=gift_margin_page)
+                if gift is not None:
+                    radar["gift_margin"] = gift
+            return radar
 
     @router.post("/api/workbench/alerts/action")
     def api_alert_radar_action(

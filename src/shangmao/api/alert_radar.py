@@ -38,6 +38,7 @@ from shangmao.api.cockpit_auth import (
 )
 from shangmao.api.cockpit_queries import (
     CockpitFilters,
+    _dim_filter_join_and_where,
     is_likely_internal_account,
     load_alert_excluded_customer_keys,
     make_detail_issuer_url,
@@ -62,6 +63,8 @@ from shangmao.ontology.threshold_resolver import (
 )
 from shangmao.reconcile.cost_evidence import (
     COSTED_SALES_LINES_SQL,
+    EFF_SALES_LINE_COST_SQL,
+    over_returned_source_lines_sql,
     snapshot_effective_unit_cost_sql,
 )
 from shangmao.telemetry.pilot_metrics import log_event
@@ -901,6 +904,124 @@ def _detect_near_expiry_unsellable(
     return alerts[:30], {
         "evaluated_batches": len(rows),
         "filtered_fast_movers": skipped_fast_movers,
+    }
+
+
+def query_gift_margin(
+    session: Session, viewer: ViewerContext, filters: CockpitFilters, *, page: int
+) -> dict[str, Any] | None:
+    """仅雷达页展示的整单含赠毛利，不进入倒挂损失、处置或推送。"""
+    if viewer.role not in COST_VISIBLE_ROLES or filters.warehouse:
+        # 销售行没有仓库归属，不能把全公司数据当成单仓结果。
+        return None
+    page_size = 50
+    dim_join, dim_where = _dim_filter_join_and_where(
+        filters, "COALESCE(o.delivery_store_id, o.billing_customer_id)", "o.business_date"
+    )
+    # dealer_bundle 的 auto_fetch 批次按零价推断赠品，无法区分陈列和兑奖。
+    # 单据有任何未核成本、未标用途的零价行、已确认红冲，整张不参加。
+    # SKU 和品类只选单，不能先裁掉同单其他行再计算整单毛利。
+    rows = (
+        session.execute(
+            text(f"""
+        WITH over_ret AS MATERIALIZED {over_returned_source_lines_sql()},
+        lines AS (
+            SELECT o.order_id, o.doc_no, o.business_date,
+                   COALESCE(o.delivery_store_id, o.billing_customer_id) AS customer_id,
+                   l.is_free_gift, l.trade_qty * l.trade_unit_price_cents AS amount,
+                   CASE WHEN l.trade_qty > 0 AND l.base_qty > 0
+                             AND l.cost_amount_cents IS DISTINCT FROM 0
+                             AND l.line_id NOT IN (SELECT source_line_id FROM over_ret)
+                        THEN {EFF_SALES_LINE_COST_SQL} END AS cost,
+                   (CAST(:sku AS text) IS NULL OR p.sku = :sku)
+                     AND (CAST(:cat AS text) IS NULL OR p.base_category = :cat) AS in_scope
+            FROM std_sales_orders o
+            JOIN sync_batches b ON b.batch_id=o.batch_id AND b.tenant_id=o.tenant_id
+            JOIN {COSTED_SALES_LINES_SQL} l ON l.order_id=o.order_id AND l.tenant_id=o.tenant_id
+            JOIN std_products p ON p.product_id=l.product_id AND p.tenant_id=o.tenant_id
+            {dim_join}
+            WHERE o.tenant_id=:t AND o.business_date>=:ps AND o.business_date<:pe
+              AND o.order_status='confirmed' AND NOT o.is_reversal
+              AND NOT starts_with(b.exporter_name, 'auto_fetch:')
+              {dim_where}
+              AND NOT EXISTS (
+                  SELECT 1 FROM std_sales_orders rev
+                  WHERE rev.tenant_id=o.tenant_id AND rev.original_doc_id=o.order_id
+                    AND rev.is_reversal AND rev.order_status='confirmed' AND rev.business_date<:pe
+              )
+        ), orders AS (
+            SELECT order_id, doc_no, business_date, customer_id,
+                   ROUND(SUM(amount))::bigint AS sales_cents,
+                   ROUND(SUM(cost) FILTER (WHERE NOT is_free_gift))::bigint AS paid_cost_cents,
+                   ROUND(SUM(cost) FILTER (WHERE is_free_gift))::bigint AS gift_cost_cents
+            FROM lines
+            GROUP BY order_id, doc_no, business_date, customer_id
+            HAVING BOOL_OR(in_scope) AND BOOL_OR(is_free_gift) AND BOOL_OR(NOT is_free_gift)
+               AND BOOL_AND((cost > 0 AND CASE WHEN is_free_gift THEN amount=0
+                                               ELSE amount>=cost END) IS TRUE)
+        ), hits AS MATERIALIZED (
+            SELECT *, sales_cents - paid_cost_cents - gift_cost_cents AS margin_cents
+            FROM orders
+            WHERE sales_cents >= paid_cost_cents AND sales_cents < paid_cost_cents + gift_cost_cents
+        ), totals AS (
+            SELECT COUNT(*) AS order_count, COUNT(DISTINCT customer_id) AS customer_count,
+                   SUM(sales_cents - paid_cost_cents) AS paid_margin_cents,
+                   SUM(gift_cost_cents) AS total_gift, SUM(margin_cents) AS total_margin
+            FROM hits
+        )
+        SELECT t.*, h.*, c.name AS customer_name
+        FROM totals t LEFT JOIN (
+            SELECT * FROM hits ORDER BY margin_cents, business_date, doc_no
+            LIMIT :limit OFFSET :offset
+        ) h ON TRUE
+        LEFT JOIN std_customers c ON c.tenant_id=:t AND c.customer_id=h.customer_id
+        WHERE t.order_count > 0
+        ORDER BY h.margin_cents, h.business_date, h.doc_no
+        """),
+            {
+                "t": viewer.tenant_id,
+                "ps": filters.period_start,
+                "pe": filters.period_end,
+                "dk": filters.dim_key,
+                "dnode": filters.dim_node,
+                "as_of": filters.as_of_date,
+                "skey": filters.store_key,
+                "sku": filters.sku,
+                "cat": filters.category,
+                "limit": page_size,
+                "offset": (page - 1) * page_size,
+            },
+        )
+        .mappings()
+        .all()
+    )
+    if not rows:
+        return None
+    total = rows[0]
+    return {
+        "order_count": total["order_count"],
+        "customer_count": total["customer_count"],
+        "paid_margin_cents": int(total["paid_margin_cents"]),
+        "gift_cost_cents": int(total["total_gift"]),
+        "margin_cents": int(total["total_margin"]),
+        "page": page,
+        "page_size": page_size,
+        "orders": [
+            {
+                "doc_no": r["doc_no"],
+                "business_date": r["business_date"].isoformat(),
+                "customer_name": r["customer_name"],
+                "sales_cents": r["sales_cents"],
+                "paid_cost_cents": r["paid_cost_cents"],
+                "gift_cost_cents": r["gift_cost_cents"],
+                "margin_cents": r["margin_cents"],
+                "detail_url": make_detail_issuer_url(
+                    f"sales_order:{r['doc_no']}", is_demo=viewer.is_demo
+                ),
+            }
+            for r in rows
+            if r["doc_no"] is not None
+        ],
     }
 
 

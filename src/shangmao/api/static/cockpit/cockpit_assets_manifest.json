@@ -1,5 +1,5 @@
 {
-  "build_hash": "b22a5686475c6aa8",
+  "build_hash": "ea9b850edc144575",
   "files": {
     "../radar/radar.css": "34c0ff9a1a6b7a04",
     "../radar/radar.js": "7ec3f2c9a3c1f7c3",
@@ -13,7 +13,7 @@
     "ai_advisor.js": "210fce5c4fa8d097",
     "ai_workbench.js": "8c213ddbc4ff095c",
     "api.js": "2886d91478b0332e",
-    "app.js": "230373112dc124ef",
+    "app.js": "6762987925fdf726",
     "charts.js": "7cf805341d96eb58",
     "cockpit.css": "1a6e053c86f116f0",
     "distill_insights.css": "ee8a6779490e2f9d",
@@ -38,5 +38,5 @@
     "working_capital.js": "3f551fc2bdbc868c"
   },
   "schema_version": "1",
-  "version": "1.7.16"
+  "version": "1.7.17"
 }

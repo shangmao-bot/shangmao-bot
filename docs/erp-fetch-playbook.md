@@ -5,6 +5,7 @@
 >
 > - **舟谱云管家（Zhoupu ERP）11 个已验证只读接口与字段逐行规范**：见 [`fetchers/zhoupu/API_SPEC.md`](../fetchers/zhoupu/API_SPEC.md)
 > - **好帮你 D 系列（奋德 ERP）只读接口与取数规范**：见 [`fetchers/haobangni/API_SPEC.md`](../fetchers/haobangni/API_SPEC.md)
+> - **双汇云商**另用[只读月结工具](双汇云商只读月结.md)。登录后按授权读取报表，离线预检和内存试算均不入库。不适用下方一键接入流程。
 > - **11 套内置抓取器成熟度分级与命令速查**：见 [`fetchers/README.md`](../fetchers/README.md)
 
 ---

@@ -305,6 +305,10 @@ def main() -> int:
             )
             p_fimp.add_argument("--dry-run", action="store_true")
             p_fimp.add_argument(
+                "--trial-code",
+                help="仅限双汇 shys --dry-run。用本月核对时的试算码查看销退，不连接数据库。",
+            )
+            p_fimp.add_argument(
                 "--evidence-out",
                 type=Path,
                 help=(
@@ -909,6 +913,14 @@ def main() -> int:
             command.add_argument("--json", action="store_true")
 
     args = parser.parse_args()
+    if args.command == "fetch" and args.fetch_action == "import-bundle":
+        # 离线文件在实例配置加载之前处理。双汇没有登录、抓取或正式入库注册。
+        if args.system.strip().lower() in {"shys", "shuanghui", "双汇", "双汇云商"}:
+            from shangmao.connectors.shys_preview import run_preview
+
+            return run_preview(args)
+        if args.trial_code is not None:
+            parser.exit(2, "--trial-code 仅供双汇离线预检。\n")
     if args.command == "setup-security":
         return _run_setup_security_cmd(args, parser)
     if args.command == "create-shortcut":

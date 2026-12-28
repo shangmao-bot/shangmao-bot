@@ -2665,6 +2665,32 @@
     }
   }
 
+  function giftMarginHtml(gift) {
+    const rows = gift.orders.map((r) => `<tr>
+      <td>${esc(r.business_date)}</td><td>${docLinkHtml(r.doc_no, r.detail_url, "sales_order")}</td>
+      ${clipCell(r.customer_name || "名称待核")}<td>${C.fmtYuan(r.sales_cents)}</td>
+      <td>${C.fmtYuan(r.paid_cost_cents)}</td><td>${C.fmtYuan(r.gift_cost_cents)}</td>
+      <td class="neg">${C.fmtYuan(r.margin_cents)}</td></tr>`).join("");
+    const pages = Math.ceil(gift.order_count / gift.page_size);
+    const pager = pages > 1 || gift.page > 1 ? `<div class="ar-badges" style="justify-content:flex-end;margin-top:10px">
+      <button type="button" class="ar-btn" data-gift-page="${gift.page - 1}" ${gift.page <= 1 ? "disabled" : ""}>上一页</button>
+      <span class="sub">${esc(gift.page)} / ${pages}</span>
+      <button type="button" class="ar-btn" data-gift-page="${gift.page + 1}" ${gift.page >= pages ? "disabled" : ""}>下一页</button></div>` : "";
+    return `<details class="ar-card" id="ar-gift-margin">
+      <summary class="ar-card-top" style="cursor:pointer;align-items:center">
+        <span class="pill p-b">整单毛利</span>
+        <span style="flex:1 1 340px"><b class="ar-title">${esc(gift.order_count)} 张单，售价都不低于成本，算上赠品后毛利为负</b>
+        <span class="sub" style="display:block;margin-top:4px">${esc(gift.customer_count)} 户客户 · 所售商品毛利 ${C.fmtYuan(gift.paid_margin_cents)} − 赠品成本 ${C.fmtYuan(gift.gift_cost_cents)}</span></span>
+        <span class="ar-impact"><span class="ar-impact-lbl">含赠商品毛利</span><br><b class="ar-impact-val">${C.fmtYuan(gift.margin_cents)}</b></span>
+        <span class="ar-btn primary">查看原单</span>
+      </summary>
+      <p class="sub">按整张销售单核算，仅含有价货和明确标记的赠品。退货另计，未抵厂家补贴，未扣配送等费用。赠品成本已计入毛利。</p>
+      <div class="tw" style="max-height:48vh"><table class="sticky-col">
+      <thead><tr><th>日期</th><th>原单号</th><th>客户</th><th>销售额</th><th>所售商品成本</th><th>赠品成本</th><th>含赠毛利</th></tr></thead>
+      <tbody>${rows}</tbody></table></div>${pager}
+    </details>`;
+  }
+
   function renderAlertRadarPage(data) {
     const sum = data.summary || {};
     const th = data.thresholds_derived || {};
@@ -2674,6 +2700,9 @@
     const active = data.active_alerts || [];
     const handled = data.handled_alerts || [];
     const showingHandled = state.alertRadarView === "handled";
+    const gift = canSeeFinanceUi() && data.gift_margin;
+    const showGift = gift && !showingHandled &&
+      ["all", "price_inversion_margin_bleed"].includes(state.alertRadarCategory);
     const pool = showingHandled ? handled : active;
     const filtered =
       !showingHandled && state.alertRadarCategory !== "all"
@@ -2696,8 +2725,11 @@
       `<button type="button" class="caf-card${!showingHandled && state.alertRadarCategory === "all" ? " on" : ""}" data-ar-cat="all"><span class="caf-k">全部待处置预警</span><span class="caf-v">${active.length} 项</span><span class="caf-s">按类别查看分项</span></button>`,
       ...cats.map((c) => {
         const imp = c.impact_cents;
+        const onlyGift = gift && c.key === "price_inversion_margin_bleed" && !c.count;
+        const count = onlyGift ? `${esc(gift.order_count)} 张单` : `${esc(c.count)} 项`;
+        const hint = onlyGift ? "含赠毛利为负" : "点击查看明细";
         const toneCls = c.count >= 4 ? "c-red" : c.count >= 2 ? "c-org" : "c-yel";
-        return `<button type="button" class="caf-card ${toneCls}${!showingHandled && state.alertRadarCategory === c.key ? " on" : ""}" data-ar-cat="${esc(c.key)}"><span class="caf-k">${esc(c.label)}</span><span class="caf-v">${c.count} 项</span><span class="caf-s">${imp > 0 ? `涉及 ${esc(fmtMoneyText(imp))}` : "点击查看明细"}</span></button>`;
+        return `<button type="button" class="caf-card ${toneCls}${!showingHandled && state.alertRadarCategory === c.key ? " on" : ""}" data-ar-cat="${esc(c.key)}"><span class="caf-k">${esc(c.label)}</span><span class="caf-v">${count}</span><span class="caf-s">${imp > 0 ? `涉及 ${esc(fmtMoneyText(imp))}` : hint}</span></button>`;
       }),
       `<button type="button" class="caf-card c-grn${showingHandled ? " on" : ""}" data-ar-view="handled"><span class="caf-k">已处理 / 已忽略</span><span class="caf-v">${handled.length} 项</span><span class="caf-s">可随时撤销恢复</span></button>`,
     ].join("");
@@ -2707,8 +2739,8 @@
       : "";
 
     const canAct = Boolean(data.can_action || global.__SMB_OFFLINE_STANDALONE__);
-    const listHtml = filtered.length
-      ? `<div class="ar-list">${filtered.map((a) => renderAlertCardHtml(a, canAct, showingHandled)).join("")}</div>`
+    const listHtml = filtered.length || showGift
+      ? `<div class="ar-list">${showGift ? giftMarginHtml(gift) : ""}${filtered.map((a) => renderAlertCardHtml(a, canAct, showingHandled)).join("")}</div>`
       : `<div class="card" style="text-align:center;padding:28px;color:var(--sub)">${showingHandled ? "暂无已处理或已忽略的预警记录。" : "✅ 当前分类下暂无需要处理的异常预警。"}</div>`;
 
     return `
@@ -2740,6 +2772,9 @@
         mountAlertRadarPage(data);
       });
     }
+    main.querySelectorAll("button[data-gift-page]").forEach((btn) => {
+      btn.addEventListener("click", () => loadActiveTab(Number(btn.dataset.giftPage)));
+    });
     const allPool = [...(data.active_alerts || []), ...(data.handled_alerts || [])];
     bindAlertRadarActions(main, allPool, () => loadActiveTab());
   }
@@ -4790,7 +4825,7 @@
   let detailLinkInFlight = false;
   let tabRequestSeq = 0;
 
-  async function loadActiveTab() {
+  async function loadActiveTab(giftPage = null) {
     const tab = state.activeTab;
     const seq = ++tabRequestSeq;
     overviewAlertSeq += 1;
@@ -4865,7 +4900,9 @@
         return;
       }
       if (tab === "alerts") {
-        const radarData = await API.get("/api/workbench/alerts", demoRoleParams(state.filters));
+        const params = demoRoleParams(state.filters);
+        if (canSeeFinanceUi()) params.gift_margin_page = giftPage || 1;
+        const radarData = await API.get("/api/workbench/alerts", params);
         if (seq !== tabRequestSeq || state.activeTab !== tab) return;
         state.alertRadarData = radarData;
         updateAlertRadarNavBadge((radarData.summary && radarData.summary.active_count) || 0);
@@ -4877,6 +4914,10 @@
         });
         main.innerHTML = renderAlertRadarPage(radarData);
         mountAlertRadarPage(radarData);
+        if (giftPage && $("ar-gift-margin")) {
+          $("ar-gift-margin").open = true;
+          $("ar-gift-margin").scrollIntoView({ block: "nearest" });
+        }
         return;
       }
       if (tab === "target-profit" && global.SMBTargetProfit) {

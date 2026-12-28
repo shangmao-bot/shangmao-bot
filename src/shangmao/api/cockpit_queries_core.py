@@ -706,9 +706,15 @@ def _filtered_sales_base_sql(
     )
     miss_expr_o = f"(CASE WHEN {cost_expr_o} IS NULL THEN 1 ELSE 0 END)" if include_cost else "0"
     miss_expr_r = f"(CASE WHEN {cost_expr_r} IS NULL THEN 1 ELSE 0 END)" if include_cost else "0"
+    # PG16 在行级权限下可能为每条销退反复扫描整段销售行。用原行主键回查，
+    # OFFSET 0 防止子查询被拉平，保留无来源的行供 ERP 成本兜底。
     sol_join = (
-        f"\n        LEFT JOIN {COSTED_SALES_LINES_SQL} sol"
-        "\n          ON sol.line_id = l.source_line_id AND sol.tenant_id = r.tenant_id"
+        "\n        LEFT JOIN LATERAL ("
+        "\n            SELECT src.base_qty, src.cost_amount_cents, src.unit_cost_cents"
+        f"\n            FROM {COSTED_SALES_LINES_SQL} src"
+        "\n            WHERE src.line_id = l.source_line_id AND src.tenant_id = r.tenant_id"
+        "\n            OFFSET 0"
+        "\n        ) sol ON TRUE"
         "\n        LEFT JOIN erp_ret_costs erc"
         "\n          ON erc.doc_no = r.doc_no AND erc.line_no = COALESCE(l.source_line_no, '')"
         if include_cost
