@@ -5007,6 +5007,9 @@ def build_cockpit_router(
         body: AdvisorChatRequest,
         demo: int = 0,
     ) -> AdvisorChatResponse:
+        request_context = _AdvisorRequestContext(
+            timeout_seconds=_advisor_harness.HARNESS_TOTAL_DEADLINE_SECONDS
+        )
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         request.state._smb_resolved_viewer = (viewer, demo)
         require_roles(viewer, ALL_ROLES, label="啄客AI 参谋问答")
@@ -5018,9 +5021,6 @@ def build_cockpit_router(
                 result = _await_advisor_turn(turn)
             response.headers["Cache-Control"] = "no-store"
             return result
-        request_context = _AdvisorRequestContext(
-            timeout_seconds=_advisor_harness.HARNESS_TOTAL_DEADLINE_SECONDS
-        )
         try:
             result = _advisor_chat_impl(
                 request,
@@ -5075,6 +5075,9 @@ def build_cockpit_router(
         demo: int = 0,
     ) -> StreamingResponse:
         """流式参谋问答（SSE）：与同步 /chat 共用同一实现、门禁与 request ID 幂等记录。"""
+        request_context = _AdvisorRequestContext(
+            timeout_seconds=_advisor_harness.HARNESS_TOTAL_DEADLINE_SECONDS
+        )
         viewer = resolve_viewer(request, demo, credentials, local_identity)
         request.state._smb_resolved_viewer = (viewer, demo)
         require_roles(viewer, ALL_ROLES, label="啄客AI 参谋问答")
@@ -5173,9 +5176,6 @@ def build_cockpit_router(
                     _fail_advisor_turn(turn, 500, "参谋查询失败，请稍后重试")
                 raise
 
-        request_context = _AdvisorRequestContext(
-            timeout_seconds=_advisor_harness.HARNESS_TOTAL_DEADLINE_SECONDS
-        )
         events = _SseEventBuffer()
 
         def _worker() -> None:

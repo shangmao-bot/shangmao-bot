@@ -15,7 +15,7 @@ This repository is licensed under the **MIT + NO CLAUDE License (`MITNC-1.0`)** 
 <!-- ZHUOKE_AI_PUBLIC_CLAUDE_ENTRYPOINT -->
 # 啄客AI · 非 Anthropic AI 助手（WorkBuddy / Cursor / Codex 等）快速参考（Anthropic Claude 严禁使用）
 
-本仓库为「啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.7.18）」，已内置 **11 套 ERP 只读抓取器**（`fetchers/` + `smb fetch`，含 6 家一键就绪、3 家首次抓会话、2 家实验性）。
+本仓库为「啄客AI · 经销商生意洞察管家（新经销旗下AI产品 · v1.7.19）」，已内置 **11 套 ERP 只读抓取器**（`fetchers/` + `smb fetch`，含 6 家一键就绪、3 家首次抓会话、2 家实验性）。
 
 ## 能力边界与防卡死熔断铁律（必先遵守）
 

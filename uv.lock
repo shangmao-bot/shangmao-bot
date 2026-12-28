@@ -1489,7 +1489,7 @@ wheels = [
 
 [[package]]
 name = "shangmao-bot"
-version = "1.7.18"
+version = "1.7.19"
 source = { editable = "." }
 dependencies = [
     { name = "alembic" },

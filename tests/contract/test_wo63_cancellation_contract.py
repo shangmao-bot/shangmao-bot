@@ -50,7 +50,8 @@ def test_pure_entry_stages_share_request_absolute_deadline(
 ) -> None:
     _tid, info = _enabled_tenant(admin_engine, tmp_path, monkeypatch, f"deadline_{stage}")
     _ts, seen = _install_harness_driver(monkeypatch, [])
-    monkeypatch.setattr(advisor_harness, "HARNESS_TOTAL_DEADLINE_SECONDS", 0.12)
+    monkeypatch.setattr(advisor_harness, "HARNESS_TOTAL_DEADLINE_SECONDS", 0.30)
+    release_stage = threading.Event()
     if stage == "pure_preflight":
         real_stage = advisor_harness.evaluate_harness_preflight
         target = advisor_harness
@@ -61,27 +62,30 @@ def test_pure_entry_stages_share_request_absolute_deadline(
         target_name = "hydrate_advisor_knowledge"
 
     def slow_stage(*args: Any, **kwargs: Any) -> Any:
-        time.sleep(0.6)
+        release_stage.wait(2.5)
         return real_stage(*args, **kwargs)
 
     monkeypatch.setattr(target, target_name, slow_stage)
     app = create_app(config_dir=tmp_path)
     hdrs = _headers()
-    with TestClient(app) as cli:
-        _login(cli, hdrs, info["boss_username"], info["password"])
-        started = time.monotonic()
-        response = cli.post(
-            CHAT_PATH,
-            params=QPARAMS,
-            headers=hdrs,
-            json={"message": "你好", "advisor_channel": "byok"},
-        )
-        elapsed = time.monotonic() - started
+    try:
+        with TestClient(app) as cli:
+            _login(cli, hdrs, info["boss_username"], info["password"])
+            started = time.monotonic()
+            response = cli.post(
+                CHAT_PATH,
+                params=QPARAMS,
+                headers=hdrs,
+                json={"message": "你好", "advisor_channel": "byok"},
+            )
+            elapsed = time.monotonic() - started
 
-    assert response.status_code == 200, response.text
-    assert elapsed < 0.5
-    assert "超时" in response.json()["disclosure"]
-    assert seen == []
+        assert response.status_code == 200, response.text
+        assert elapsed < 1.0
+        assert "超时" in response.json()["disclosure"]
+        assert seen == []
+    finally:
+        release_stage.set()
 
 
 def _disconnect_asgi_during_stage(
@@ -469,7 +473,7 @@ def test_sync_and_sse_have_identical_terminal_response(
     replies = [_tool_round(_tool_call("parity", "get_company_overview")), _text_round(reply)]
     _ts, _unused_seen = _install_harness_driver(monkeypatch, replies)
     if mode == "slow_drip_timeout":
-        monkeypatch.setattr(advisor_harness, "HARNESS_TOTAL_DEADLINE_SECONDS", 0.12)
+        monkeypatch.setattr(advisor_harness, "HARNESS_TOTAL_DEADLINE_SECONDS", 0.30)
 
     def pinned_factory(*_args: Any, **_kwargs: Any) -> tuple[Any, str, bool, bool]:
         round_replies = list(replies)
@@ -535,12 +539,13 @@ def test_every_verify_block_deadline_uses_static_response_without_reentry(
 ) -> None:
     tid, info = _enabled_tenant(admin_engine, tmp_path, monkeypatch, f"verify_{entry}_{stage}")
     _ts, _seen = _install_harness_driver(monkeypatch, [_text_round("你好。")])
-    monkeypatch.setattr(advisor_harness, "HARNESS_TOTAL_DEADLINE_SECONDS", 0.15)
+    monkeypatch.setattr(advisor_harness, "HARNESS_TOTAL_DEADLINE_SECONDS", 0.35)
+    release_block = threading.Event()
     if stage == "pure_preflight":
         real_preflight = advisor_harness.evaluate_harness_preflight
 
         def slow_preflight(*args: Any, **kwargs: Any) -> Any:
-            time.sleep(0.6)
+            release_block.wait(2.5)
             return real_preflight(*args, **kwargs)
 
         monkeypatch.setattr(advisor_harness, "evaluate_harness_preflight", slow_preflight)
@@ -550,7 +555,7 @@ def test_every_verify_block_deadline_uses_static_response_without_reentry(
     def blocked_every_verify(*args: Any, **kwargs: Any) -> Any:
         nonlocal verify_calls
         verify_calls += 1
-        time.sleep(0.6)
+        release_block.wait(2.5)
         return real_verify(*args, **kwargs)
 
     monkeypatch.setattr(advisor_harness, "verify_advisor_output", blocked_every_verify)
@@ -569,33 +574,82 @@ def test_every_verify_block_deadline_uses_static_response_without_reentry(
     request_id = f"turn_{uuid.uuid4().hex}"
     payload = {"message": "你好", "advisor_channel": "byok", "request_id": request_id}
     ai_advisor.reset_advisor_rate_limits()
+    try:
+        with TestClient(app) as cli:
+            _login(cli, hdrs, info["boss_username"], info["password"])
+            started = time.monotonic()
+            if entry == "sync":
+                response = cli.post(CHAT_PATH, params=QPARAMS, headers=hdrs, json=payload)
+                elapsed = time.monotonic() - started
+                assert response.status_code == 200, response.text
+                body = response.json()
+            else:
+                response = cli.post(STREAM_PATH, params=QPARAMS, headers=hdrs, json=payload)
+                elapsed = time.monotonic() - started
+                assert response.status_code == 200, response.text
+                frames = _parse_sse(response.text)
+                assert frames[-1][0] == "final"
+                body = frames[-1][1]["response"]
+
+        assert elapsed < 1.0
+        assert verify_calls == (1 if stage == "main_validation" else 0)
+        assert body["reply"] == "本轮未能完成对话：连接自有大模型超时，请稍后重试或缩小问题范围。"
+        assert (
+            body["disclosure"] == "智能工具查账未生效（自配模型响应超时），已按安全策略终止本轮处理"
+        )
+        assert body["tool_trace"] == []
+        record = cockpit_routes._ADVISOR_TURN_RECORDS[(tid, info["boss_user_id"], request_id)]
+        assert record.done.is_set()
+        assert record.error_status is None
+        assert record.response is not None
+        assert record.response.model_dump(mode="json") == body
+        assert all(not worker.is_alive() for worker in workers)
+        assert ai_advisor._ACTIVE_TOTAL == 0
+    finally:
+        release_block.set()
+
+
+@pytest.mark.parametrize("entry", ["sync", "sse"])
+def test_advisor_deadline_clock_starts_before_resolve_viewer(
+    admin_engine: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+) -> None:
+    """总时限从路由入口即开始计时，resolve_viewer 耗时计入总预算而不叠加上限。"""
+    _tid, info = _enabled_tenant(admin_engine, tmp_path, monkeypatch, f"auth_budget_{entry}")
+    _ts, seen = _install_harness_driver(monkeypatch, [_text_round("不应调用模型")])
+    monkeypatch.setattr(advisor_harness, "HARNESS_TOTAL_DEADLINE_SECONDS", 0.12)
+    real_resolve = cockpit_routes.resolve_viewer
+    slow_next_auth = False
+
+    def delayed_resolve(*args: Any, **kwargs: Any) -> Any:
+        if slow_next_auth:
+            time.sleep(0.18)
+        return real_resolve(*args, **kwargs)
+
+    monkeypatch.setattr(cockpit_routes, "resolve_viewer", delayed_resolve)
+    app = create_app(config_dir=tmp_path)
+    hdrs = _headers()
+    payload = {
+        "message": "你好",
+        "advisor_channel": "byok",
+        "request_id": f"turn_{uuid.uuid4().hex}",
+    }
+    ai_advisor.reset_advisor_rate_limits()
     with TestClient(app) as cli:
         _login(cli, hdrs, info["boss_username"], info["password"])
-        started = time.monotonic()
+        slow_next_auth = True
         if entry == "sync":
             response = cli.post(CHAT_PATH, params=QPARAMS, headers=hdrs, json=payload)
-            elapsed = time.monotonic() - started
-            assert response.status_code == 200, response.text
-            body = response.json()
+            assert response.status_code == 504, response.text
         else:
             response = cli.post(STREAM_PATH, params=QPARAMS, headers=hdrs, json=payload)
-            elapsed = time.monotonic() - started
             assert response.status_code == 200, response.text
             frames = _parse_sse(response.text)
-            assert frames[-1][0] == "final"
-            body = frames[-1][1]["response"]
-
-    assert elapsed < 0.5
-    assert verify_calls == (1 if stage == "main_validation" else 0)
-    assert body["reply"] == "本轮未能完成对话：连接自有大模型超时，请稍后重试或缩小问题范围。"
-    assert body["disclosure"] == "智能工具查账未生效（自配模型响应超时），已按安全策略终止本轮处理"
-    assert body["tool_trace"] == []
-    record = cockpit_routes._ADVISOR_TURN_RECORDS[(tid, info["boss_user_id"], request_id)]
-    assert record.done.is_set()
-    assert record.error_status is None
-    assert record.response is not None
-    assert record.response.model_dump(mode="json") == body
-    assert all(not worker.is_alive() for worker in workers)
+            assert frames[-1][0] == "error"
+            assert frames[-1][1]["status"] == 504
+    assert seen == []
     assert ai_advisor._ACTIVE_TOTAL == 0
 
 
