@@ -22,8 +22,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from shangmao.api.cockpit_auth import ViewerContext, contains_sensitive_keys
-from shangmao.api.cockpit_schemas import AvailabilityBlock, TabEnvelope
+from shangmao.auth.viewer import ViewerContext, contains_sensitive_keys
 from shangmao.modules.envelope_cache import EnvelopeCache, SourceTab
 from shangmao.modules.sensitivity import (
     ScopeSemantics,
@@ -58,6 +57,7 @@ from shangmao.modules.spec import (
     WidgetPayload,
     WidgetType,
 )
+from shangmao.schemas.cockpit import AvailabilityBlock, TabEnvelope
 
 # ── 纯投影型白名单参数模型（全部 extra="forbid"，不改变聚合口径）──
 
@@ -561,7 +561,7 @@ def _proj_stores_daily_heatmap(
     rows_out = [
         HeatmapRowOut(
             name=str(r.get("name") or ""),
-            values=list((r.get("values_cents") or [])),
+            values=list(r.get("values_cents") or []),
         )
         for r in rows_src
     ]
@@ -775,7 +775,7 @@ def _proj_products_sku_heatmap(
         rows_out = [
             HeatmapRowOut(
                 name=str(r.get("name") or r.get("sku") or ""),
-                values=list((r.get("values_cents") or [])),
+                values=list(r.get("values_cents") or []),
             )
             for r in list(trend_hm.get("rows") or [])[: params.limit]
         ]
@@ -793,7 +793,7 @@ def _proj_products_sku_heatmap(
     rows_out = [
         HeatmapRowOut(
             name=str(r.get("name") or ""),
-            values=list((r.get("values_cents") or [])),
+            values=list(r.get("values_cents") or []),
         )
         for r in list(env.data.get("heatmap_rows") or [])[: params.limit]
     ]

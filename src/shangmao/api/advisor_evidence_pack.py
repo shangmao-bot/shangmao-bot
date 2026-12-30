@@ -734,6 +734,7 @@ class InternalEvidenceRecord:
     citation_restricted: bool = False
     lineage: tuple[str, ...] = ()
     summary: str = ""
+    as_of: str = ""
     card_id: str = ""
     rule_code: str = ""
     authority_level: str = ""
@@ -1533,6 +1534,54 @@ def _decimal_exact_match(
     )
 
 
+_LEDGER_METRIC_CONFLICT_RULES: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
+    ("net_sales", re.compile(r"net_sales|净销"), re.compile(r"净销")),
+    ("gross_sales", re.compile(r"gross_sales|毛销|含税销售"), re.compile(r"毛销|含税销售")),
+    (
+        "gross_profit",
+        re.compile(r"gross_profit|gross_margin|gp[12]|毛利"),
+        re.compile(r"毛利"),
+    ),
+    ("returns", re.compile(r"return|退货"), re.compile(r"退货")),
+    ("ar", re.compile(r"(?:^|_)ar_|overdue|receivable|应收|欠款"), re.compile(r"应收|欠款|账龄")),
+    (
+        "fee",
+        re.compile(r"(?:^|_)fee|expense|期间总费用|费销比|费用率"),
+        re.compile(r"总费用|期间费用|费销比|费用率|费用额"),
+    ),
+    (
+        "inventory",
+        re.compile(r"inventory|expiry|expired|库存|效期|临期|过期"),
+        re.compile(r"库存|效期|临期|过期"),
+    ),
+)
+def _clause_conflicts_with_kv_metric(kv: InternalEvidenceValue, clause_text: str) -> bool:
+    if kv.domain != "ledger_fact" or not clause_text or "diff" in kv.metric_key.lower():
+        return False
+    if kv.metric_label and kv.metric_label in clause_text:
+        return False
+    hay = f"{kv.metric_key} {kv.metric_label}".lower()
+    own_fams = {fam for fam, key_re, _ in _LEDGER_METRIC_CONFLICT_RULES if key_re.search(hay)}
+    if not own_fams:
+        return False
+    mentioned = {
+        fam for fam, _, cue_re in _LEDGER_METRIC_CONFLICT_RULES if cue_re.search(clause_text)
+    }
+    return bool(mentioned and own_fams.isdisjoint(mentioned))
+
+
+def _clause_names_conflicting_entity(
+    entity_label: str,
+    clause_text: str,
+    known_entities: frozenset[str],
+) -> bool:
+    if not entity_label or entity_label == "全公司" or not clause_text:
+        return False
+    if entity_label in clause_text:
+        return False
+    return any(other != entity_label and other in clause_text for other in known_entities)
+
+
 def _match_in_records(
     tok: NumericToken,
     records: Sequence[InternalEvidenceRecord],
@@ -1540,6 +1589,7 @@ def _match_in_records(
     *,
     allowed_domains: frozenset[str],
     clause_text: str = "",
+    known_entities: frozenset[str] = frozenset(),
 ) -> tuple[InternalEvidenceRecord, InternalEvidenceValue, bool] | None:
     """在指定记录集合中寻找严格精确匹配，并返回 (record, value, has_label_anchor)。"""
     best: tuple[InternalEvidenceRecord, InternalEvidenceValue, bool] | None = None
@@ -1551,10 +1601,29 @@ def _match_in_records(
                 continue
             if not _decimal_exact_match(tok, kv, sentence_text, clause_text=clause_text):
                 continue
+            if _clause_conflicts_with_kv_metric(kv, clause_text):
+                continue
+            if (
+                not rec.is_arithmetic_derived
+                and kv.domain == "ledger_fact"
+                and _clause_names_conflicting_entity(
+                    kv.entity_label, clause_text, known_entities
+                )
+            ):
+                continue
             if rec.is_arithmetic_derived:
                 has_anchor = bool(kv.metric_label and kv.metric_label in sentence_text)
             elif kv.entity_label and kv.entity_label != "全公司" and kv.domain == "ledger_fact":
-                has_anchor = bool(kv.entity_label in sentence_text)
+                anchor_scope = clause_text or sentence_text
+                has_anchor = bool(
+                    kv.entity_label in anchor_scope
+                    or (
+                        kv.entity_label in sentence_text
+                        and not _clause_names_conflicting_entity(
+                            kv.entity_label, clause_text, known_entities
+                        )
+                    )
+                )
             else:
                 has_anchor = bool(kv.metric_label and kv.metric_label in sentence_text)
             if has_anchor:
@@ -1707,8 +1776,94 @@ def _covered_year_months(period_str: str) -> set[tuple[int, int]]:
     return set()
 
 
+_EXPLICIT_CN_DAY_RANGE_RE = re.compile(
+    r"(?<!\d)(?:(?P<y1>\d{4})年)?(?P<m1>1[0-2]|0?[1-9])月(?P<d1>[12]\d|3[01]|0?[1-9])[日号]?"
+    r"\s*(?:至|到|[-~～—–])\s*"
+    r"(?:(?:(?P<y2>\d{4})年)?(?P<m2>1[0-2]|0?[1-9])月)?(?P<d2>[12]\d|3[01]|0?[1-9])[日号]"
+)
+_EXPLICIT_ISO_DAY_RANGE_RE = re.compile(
+    r"(?<!\d)(?P<y1>\d{4})-(?P<m1>1[0-2]|0[1-9])-(?P<d1>[12]\d|3[01]|0[1-9])"
+    r"\s*(?:至|到|[~～—–])\s*"
+    r"(?P<y2>\d{4})-(?P<m2>1[0-2]|0[1-9])-(?P<d2>[12]\d|3[01]|0[1-9])(?!\d)"
+)
+_EXPLICIT_SINGLE_DAY_RE = re.compile(
+    r"(?<!截至)(?<!截止)(?<!至)(?<!到)(?<!\d)(?:(?P<y>\d{4})[-/年])?"
+    r"(?P<m>1[0-2]|0?[1-9])月(?P<d>[12]\d|3[01]|0?[1-9])[日号]"
+    r"|(?<!截至)(?<!截止)(?<!至)(?<!到)(?<!\d)"
+    r"(?P<iso_y>\d{4})-(?P<iso_m>1[0-2]|0[1-9])-(?P<iso_d>[12]\d|3[01]|0[1-9])(?![\d-])"
+)
+_SINGLE_DAY_WORD_RE = re.compile(r"(?:单日|当日|当天|今天|今日|昨天|昨日)")
+_FLOW_METRIC_CUE_RE = re.compile(r"(?:净销|毛销|销售额|营业额|毛利|退货|订单|开单|销量)")
+_EXPLICIT_SUB_WAREHOUSE_RE = re.compile(
+    r"(?:[东西南北中甲乙丙丁一二三四五六七八九十1-9A-Za-z]|主|副|次|外|冷|干|常温|生鲜|临期)仓(?![库位储])"
+)
+
+
+def _record_period_bounds(period_str: str) -> tuple[date, date] | None:
+    p = str(period_str or "").strip()
+    if ".." not in p:
+        return None
+    try:
+        ps_s, pe_s = p.split("..", 1)
+        d_start = date.fromisoformat(ps_s.strip()[:10])
+        d_end = date.fromisoformat(pe_s.strip()[:10])
+        d_end_incl = d_end - timedelta(days=1) if d_end > d_start else d_start
+        return d_start, d_end_incl
+    except ValueError:
+        return None
+
+
+def _parse_iso_day(raw: str) -> date | None:
+    s = str(raw or "").strip()[:10]
+    if not s:
+        return None
+    try:
+        return date.fromisoformat(s)
+    except ValueError:
+        return None
+
+
 def _record_matches_explicit_period(rec: InternalEvidenceRecord, scope_text: str) -> bool:
-    """子句显式指明月份时（如 '12月'），必须与记录覆盖期间一致，严禁跨月借数。"""
+    """子句显式指明月份、日段/单日或分仓时，必须与记录覆盖期间及范围一致，严禁跨月或以月代日、以全盘代单仓。"""
+    if scope_text:
+        wh_hits = _EXPLICIT_SUB_WAREHOUSE_RE.findall(scope_text)
+        if wh_hits:
+            rec_scope_hay = (
+                f"{rec.summary} {' '.join(kv.entity_label for kv in rec.key_values)}"
+            )
+            if not any(wh in rec_scope_hay for wh in wh_hits):
+                return False
+
+    bounds = _record_period_bounds(rec.period)
+    if bounds is not None and scope_text:
+        d_start, d_end_incl = bounds
+        as_of_d = _parse_iso_day(rec.as_of)
+        valid_ends = {(d_end_incl.month, d_end_incl.day)}
+        if as_of_d is not None:
+            valid_ends.add((as_of_d.month, as_of_d.day))
+        range_spans: list[tuple[int, int]] = []
+        for pat in (_EXPLICIT_CN_DAY_RANGE_RE, _EXPLICIT_ISO_DAY_RANGE_RE):
+            for rm in pat.finditer(scope_text):
+                m1, d1 = int(rm.group("m1")), int(rm.group("d1"))
+                m2 = int(rm.group("m2")) if rm.group("m2") else m1
+                d2 = int(rm.group("d2"))
+                range_spans.append((rm.start(), rm.end()))
+                if (m1, d1) != (d_start.month, d_start.day) or (m2, d2) not in valid_ends:
+                    return False
+        if d_start != d_end_incl and _FLOW_METRIC_CUE_RE.search(scope_text):
+            for dm in _EXPLICIT_SINGLE_DAY_RE.finditer(scope_text):
+                if any(rs <= dm.start() and dm.end() <= re_ for rs, re_ in range_spans):
+                    continue
+                prefix = scope_text[max(0, dm.start() - 4) : dm.start()]
+                suffix = scope_text[dm.end() : dm.end() + 2]
+                if any(k in prefix for k in ("截至", "截止", "至", "到")) or suffix.startswith(
+                    "起"
+                ):
+                    continue
+                return False
+            if _SINGLE_DAY_WORD_RE.search(scope_text):
+                return False
+
     mentioned_months = _extract_explicit_months(scope_text)
     if not mentioned_months:
         return True
@@ -1803,6 +1958,13 @@ def bind_and_mask_text(
         for r in pack.records
         if r.kind == "ledger_fact" and r.status == "active" and not r.is_arithmetic_derived
     ]
+    all_pack_entities = frozenset(
+        kv.entity_label
+        for r in pack.records
+        if r.status == "active"
+        for kv in r.key_values
+        if kv.entity_label and kv.entity_label != "全公司" and len(kv.entity_label) >= 2
+    )
     known_refs = frozenset(pack.known_source_refs)
 
     out_parts: list[str] = []
@@ -1906,10 +2068,10 @@ def bind_and_mask_text(
                 has_unmatched_number = True
                 continue
 
-            # 若本句同时含 [L#] 与 [K#]/[X#]/[R#]，优先按当前子句内的标签判定（子句仍硬隔离）
+            # 若当前分句自带标签（含同句多处 [L#] 或混排），严格按本分句标签隔离
             tok_l_recs = valid_l_recs
             tok_ref_recs = valid_ref_recs
-            if valid_l_recs and valid_ref_recs:
+            if tag_orig_records:
                 cl_end = clause_start + len(clause_txt)
                 cl_l = [
                     r
@@ -1926,7 +2088,8 @@ def bind_and_mask_text(
                     tok_ref_recs = cl_ref
                 elif cl_l:
                     tok_l_recs = cl_l
-                    tok_ref_recs = []
+                    if not cl_ref:
+                        tok_ref_recs = []
 
             # 2) 句/子句带 [L#] -> 仅在所引 ledger_fact 记录内精确匹配
             if tok_l_recs:
@@ -1939,6 +2102,7 @@ def bind_and_mask_text(
                     sent,
                     allowed_domains=frozenset({"ledger_fact"}),
                     clause_text=clause_txt,
+                    known_entities=all_pack_entities,
                 )
                 if hit is not None:
                     h_rec, h_kv, has_anchor = hit
@@ -2112,6 +2276,7 @@ def bind_and_mask_text(
                 sent,
                 allowed_domains=frozenset({"ledger_fact"}),
                 clause_text=clause_txt,
+                known_entities=all_pack_entities,
             )
             if hit is not None:
                 h_rec, h_kv, _ = hit
@@ -2551,6 +2716,7 @@ def register_tool_entries_into_pack(
                 source_tool=tool_name,
                 source_ref=f"{tool_name}:{row_pfx}",
                 period=_format_period(ps, pe, entries[0].as_of),
+                as_of=str(entries[0].as_of or "")[:10],
                 is_baseline_period=is_baseline,
                 completeness="verified",
                 summary=summary[:320],

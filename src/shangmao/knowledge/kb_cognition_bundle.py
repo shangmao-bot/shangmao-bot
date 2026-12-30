@@ -23,7 +23,7 @@ import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from typing import Any
 
 from cryptography.exceptions import InvalidSignature
@@ -96,8 +96,8 @@ def _parse_utc_iso(raw: Any) -> datetime | None:
     except ValueError:
         return None
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 def _parse_str_list(raw: Any) -> list[str]:
@@ -192,9 +192,9 @@ def verify_cognition_bundle_signature(
     if expires_dt is None:
         raise CognitionBundleError("签名包缺少合法的 expires_at 截止时间")
     now_utc = (
-        as_of_utc.astimezone(timezone.utc)
+        as_of_utc.astimezone(UTC)
         if as_of_utc is not None
-        else datetime.now(timezone.utc)
+        else datetime.now(UTC)
     )
     if expires_dt < now_utc:
         raise CognitionBundleError(f"签名包已过期（expires_at={expires_at_raw}）")
@@ -449,7 +449,7 @@ def query_verified_cognition_framing(
     if exp_dt is None:
         raise CognitionBundleError(f"签名包缺少合法有效期（expires_at={verified_lib.expires_at}）")
     if as_of_utc is not None:
-        if exp_dt < as_of_utc.astimezone(timezone.utc):
+        if exp_dt < as_of_utc.astimezone(UTC):
             raise CognitionBundleError(
                 f"签名包已超过有效期（expires_at={verified_lib.expires_at}）"
             )

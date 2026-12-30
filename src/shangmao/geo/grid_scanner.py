@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from sqlalchemy import text
@@ -118,7 +118,7 @@ def estimate_polygon_scan_max_calls(
     pages = max(1, int(max_pages_per_leaf))
     internal_nodes = sum(4**d for d in range(depth))
     leaf_calls = (4**depth) * pages
-    return internal_nodes + leaf_calls
+    return int(internal_nodes + leaf_calls)
 
 
 @dataclass(frozen=True)
@@ -214,7 +214,7 @@ def upsert_grid_prior(
     *,
     observed_at: datetime | None = None,
 ) -> None:
-    now = observed_at or datetime.now(timezone.utc)
+    now = observed_at or datetime.now(UTC)
     expires = now + timedelta(days=_GRID_PRIOR_TTL_DAYS)
     session.execute(
         text(

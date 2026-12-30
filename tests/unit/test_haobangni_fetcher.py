@@ -34,7 +34,8 @@ pytestmark = pytest.mark.unit
 
 def _load_hbn_module(mod_name: str = "_test_haobangni_mod") -> Any:
     spec = importlib.util.spec_from_file_location(mod_name, str(FETCHER_PATH))
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = mod
     spec.loader.exec_module(mod)
@@ -906,12 +907,12 @@ def test_haobangni_readonly_guard_and_ssrf_blocking() -> None:
     assert spec.system_id == "haobangni"
     assert spec.allow_http_host is True
     assert validate_erp_host(spec, "http://erp.example.com:8001/") == "http://erp.example.com:8001"
-    for bad in (
-        "file:///etc/passwd",
-        "javascript:alert(1)",
-        "http://169.254.169.254/latest/meta-data",
+    for bad, pattern in (
+        ("file:///etc/passwd", "非法 ERP 地址协议"),
+        ("javascript:alert(1)", "非法 ERP 地址协议"),
+        ("http://169.254.169.254/latest/meta-data", "安全拦截"),
     ):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=pattern):
             validate_erp_host(spec, bad)
 
     cfg = _build_ephemeral_config(
@@ -948,7 +949,8 @@ def test_haobangni_full_8_table_fetch_refresh_pii_redaction_and_precheck(tmp_pat
             end_date="2026-12-12",
             dry_run=True,
         )
-        assert dry_res["ok"] is True and dry_res["dry_run"] is True
+        assert dry_res["ok"] is True
+        assert dry_res["dry_run"] is True
         assert not (out_dir / "sales.csv").exists()
 
         # 2) 正式拉取（触发一次 -15001 自动 refreshToken 并完成全 8 表落盘）
@@ -1015,7 +1017,8 @@ def test_haobangni_full_8_table_fetch_refresh_pii_redaction_and_precheck(tmp_pat
         assert ap_rows[0]["balance"] == "800.00"
         assert ap_rows[0]["payable"] == "1000.00"
         assert ap_rows[0]["prepayment"] == "200.00"
-        assert ap_rows[0]["due_7d"] == "" and ap_rows[0]["overdue"] == ""
+        assert ap_rows[0]["due_7d"] == ""
+        assert ap_rows[0]["overdue"] == ""
 
         # 6) 无损转译为 StandardPackage 并通过 precheck_package
         converted = build_standard_package_from_dealer_bundle(
@@ -1089,7 +1092,9 @@ def test_beijing_today_and_console_stream_safety() -> None:
 
     mod = _load_hbn_module("_test_hbn_tz_console")
     today_iso = mod._beijing_today_iso()
-    assert len(today_iso) == 10 and today_iso[4] == "-" and today_iso[7] == "-"
+    assert len(today_iso) == 10
+    assert today_iso[4] == "-"
+    assert today_iso[7] == "-"
 
     # 模拟 Windows 英文 CP1252 终端输出中文与箭头符号时不崩溃
     buf = io.BytesIO()

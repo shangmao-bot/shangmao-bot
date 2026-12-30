@@ -86,17 +86,21 @@ def test_windows_scripts_compatible_with_workbuddy_and_powershell_51() -> None:
     preflight = (ROOT / "scripts/preflight.ps1").read_text(encoding="utf-8")
     for code in (launcher, preflight):
         assert code.startswith("\ufeff"), "PowerShell 5.1 中文脚本需保留 UTF-8 BOM"
-        assert "&&" not in code and "Remove-Item" not in code
+        assert "&&" not in code
+        assert "Remove-Item" not in code
     for name in ("PYTHONPATH", "PYTHONHOME", "SMB_DATABASE_URL", "SMB_MIGRATION_DATABASE_URL"):
         assert launcher.index(f"$env:{name} = $null") < launcher.index("uv sync --locked")
     assert launcher.index("db current --json") < launcher.index("Start-Process")
     assert "$revision.up_to_date" in launcher
-    assert "'Install','Resume'" in launcher and "$installing -and $installed" in launcher
-    assert "db status --json" in launcher and "$db.data_dir" in launcher
+    assert "'Install','Resume'" in launcher
+    assert "$installing -and $installed" in launcher
+    assert "db status --json" in launcher
+    assert "$db.data_dir" in launcher
     assert launcher.index("connectors validate --all") < launcher.rindex("Invoke-ZhuokeCli db stop")
     assert "-Action Resume" in preflight
     assert "/readyz" in launcher
-    assert "-Action Install" in preflight and "-Action Start" in preflight
+    assert "-Action Install" in preflight
+    assert "-Action Start" in preflight
 
 
 def test_pg_ctl_start_is_independent_of_windows_console(

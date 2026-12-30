@@ -34,6 +34,12 @@ from shangmao.reconcile.cost_evidence import (
     COSTED_SALES_LINES_SQL,
     over_returned_source_lines_sql,
 )
+from shangmao.reconcile.daily_rollup import (
+    can_use_daily_product_rollup,
+    can_use_daily_rollup,
+    tenant_has_legacy_zhoupu_batches,
+    tenant_has_linked_return_lines,
+)
 from shangmao.reconcile.metrics import net_sales_cents, return_coverage_for_period
 from shangmao.reconcile.return_headers import unallocated_header_returns
 from shangmao.security.signed_link import sign_detail_link
@@ -661,6 +667,7 @@ def _filtered_sales_base_sql(
     filters: CockpitFilters,
     *,
     include_cost: bool = False,
+    session: Session | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """构造单事实域（销售订单 + 销退单含已确认单头退单，含赠品成本，红冲反向）过滤 CTE。"""
     dim_join_o, dim_where_o = _dim_filter_join_and_where(
@@ -669,37 +676,70 @@ def _filtered_sales_base_sql(
     dim_join_r, dim_where_r = _dim_filter_join_and_where(
         filters, "r.customer_id", "r.business_date"
     )
-    sales_lines = COSTED_SALES_LINES_SQL if include_cost else "std_sales_order_lines"
+    has_legacy_zp = (
+        tenant_has_legacy_zhoupu_batches(session, viewer.tenant_id)
+        if (include_cost and session is not None)
+        else True
+    )
+    has_linked_ret = (
+        tenant_has_linked_return_lines(session, viewer.tenant_id)
+        if (include_cost and session is not None)
+        else True
+    )
+    sales_lines = (
+        COSTED_SALES_LINES_SQL if (include_cost and has_legacy_zp) else "std_sales_order_lines"
+    )
+    over_ret_guard_o = (
+        " WHEN l.line_id IN (SELECT source_line_id FROM over_ret_lines) THEN NULL"
+        if has_linked_ret
+        else ""
+    )
+    over_ret_guard_r = (
+        " WHEN l.source_line_id IN (SELECT source_line_id FROM over_ret_lines) THEN NULL"
+        if has_linked_ret
+        else ""
+    )
     eff_o_cost = (
-        "(CASE WHEN l.line_id IN (SELECT source_line_id FROM over_ret_lines) THEN NULL"
+        f"(CASE{over_ret_guard_o}"
         " WHEN NULLIF(l.cost_amount_cents, 0) IS NOT NULL AND l.base_qty > 0"
         " THEN l.cost_amount_cents::numeric / l.base_qty"
         " ELSE NULLIF(l.unit_cost_cents, 0) END)"
     )
     eff_o_total_cost = (
-        "COALESCE(NULLIF(l.cost_amount_cents, 0), l.base_qty * NULLIF(l.unit_cost_cents, 0))"
+        "ROUND(COALESCE(NULLIF(l.cost_amount_cents, 0)::numeric,"
+        " l.base_qty * NULLIF(l.unit_cost_cents, 0)::numeric), 6)"
     )
     cost_expr_o = (
         "(CASE WHEN l.base_qty = 0 AND NOT l.is_free_gift THEN 0"
+        " WHEN l.cost_state IN ('suspicious_placeholder', 'missing') THEN NULL"
         " WHEN l.is_free_gift AND l.cost_amount_cents = 0 THEN 0"
+        " WHEN l.cost_state IN ('known_sub_cent', 'confirmed_zero') THEN 0"
         f" WHEN {eff_o_cost} > 0"
         f" THEN (CASE WHEN o.is_reversal THEN -1 ELSE 1 END) * ({eff_o_total_cost})"
         " ELSE NULL END)"
         if include_cost
         else "CAST(NULL AS numeric)"
     )
-    eff_r_cost = (
-        "(CASE WHEN l.source_line_id IN (SELECT source_line_id FROM over_ret_lines) THEN NULL"
+    # 先乘后除再 ROUND(..., 6)，与日汇总表 NUMERIC(24,6) 严格分厘同源（消除 101/6*3 差 1 分）
+    eff_r_line_cost = (
+        f"(CASE{over_ret_guard_r}"
         " WHEN NULLIF(sol.cost_amount_cents, 0) IS NOT NULL AND sol.base_qty > 0"
-        " THEN sol.cost_amount_cents::numeric / sol.base_qty"
-        " ELSE NULLIF(sol.unit_cost_cents, 0) END)"
+        " THEN ROUND((l.base_qty * sol.cost_amount_cents::numeric) / sol.base_qty, 6)"
+        " WHEN NULLIF(sol.unit_cost_cents, 0) > 0"
+        " THEN ROUND(l.base_qty * sol.unit_cost_cents::numeric, 6)"
+        " ELSE NULL END)"
     )
+    # WO-72 Wave 3: 直接读取类型化列 l.erp_cost_amount_cents，彻底消除查询路径扫描 raw_documents
     cost_expr_r = (
         "(CASE WHEN l.base_qty = 0 AND (l.trade_qty = 0 OR l.received_base_qty = 0) THEN 0"
-        f" WHEN {eff_r_cost} > 0"
-        f" THEN (CASE WHEN r.is_reversal THEN 1 ELSE -1 END) * l.base_qty * {eff_r_cost}"
-        " WHEN erc.cost_cents IS NOT NULL"
-        " THEN (CASE WHEN r.is_reversal THEN 1 ELSE -1 END) * erc.cost_cents"
+        + (
+            f" WHEN {eff_r_line_cost} > 0"
+            f" THEN (CASE WHEN r.is_reversal THEN 1 ELSE -1 END) * {eff_r_line_cost}"
+            if has_linked_ret
+            else ""
+        )
+        + " WHEN l.erp_cost_amount_cents IS NOT NULL"
+        " THEN (CASE WHEN r.is_reversal THEN 1 ELSE -1 END) * l.erp_cost_amount_cents::numeric"
         " ELSE NULL END)"
         if include_cost
         else "CAST(NULL AS numeric)"
@@ -711,13 +751,11 @@ def _filtered_sales_base_sql(
     sol_join = (
         "\n        LEFT JOIN LATERAL ("
         "\n            SELECT src.base_qty, src.cost_amount_cents, src.unit_cost_cents"
-        f"\n            FROM {COSTED_SALES_LINES_SQL} src"
+        f"\n            FROM {sales_lines} src"
         "\n            WHERE src.line_id = l.source_line_id AND src.tenant_id = r.tenant_id"
         "\n            OFFSET 0"
         "\n        ) sol ON TRUE"
-        "\n        LEFT JOIN erp_ret_costs erc"
-        "\n          ON erc.doc_no = r.doc_no AND erc.line_no = COALESCE(l.source_line_no, '')"
-        if include_cost
+        if (include_cost and has_linked_ret)
         else ""
     )
 
@@ -821,18 +859,8 @@ def _filtered_sales_base_sql(
           {_sales_cust_scope_sql(viewer, "r.customer_id")}"""
 
     over_cte = (
-        f"over_ret_lines AS MATERIALIZED {over_returned_source_lines_sql(pe_param=':pe')},\n"
-        "    erp_ret_costs AS MATERIALIZED (\n"
-        "        SELECT DISTINCT ON (d.payload->>'doc_no', kv.key)\n"
-        "               d.payload->>'doc_no' AS doc_no,\n"
-        "               kv.key AS line_no,\n"
-        "               (kv.value)::numeric AS cost_cents\n"
-        "        FROM raw_documents d\n"
-        "        CROSS JOIN LATERAL jsonb_each_text(COALESCE(d.payload->'lines', '{}'::jsonb)) kv\n"
-        "        WHERE d.tenant_id = :t AND d.doc_type = 'erp_return_cost'\n"
-        "        ORDER BY d.payload->>'doc_no', kv.key, d.id DESC\n"
-        "    ),\n    "
-        if include_cost
+        f"over_ret_lines AS MATERIALIZED {over_returned_source_lines_sql(pe_param=':pe')},\n    "
+        if (include_cost and has_linked_ret)
         else ""
     )
     sql = f"""
@@ -1121,32 +1149,145 @@ def _compute_period_summary(
                 )
             return cached
 
-    cte, params = _filtered_sales_base_sql(viewer, filters, include_cost=include_cost)
-    gp_cols_sql = f", {gp1_agg_select_sql()}" if include_cost else ""
-    row = (
-        session.execute(
-            text(
-                f"""
-            {cte}
-            SELECT
-                COALESCE(SUM(gross_sale_amount), 0) AS gross_sales_dec,
-                COALESCE(SUM(return_amount), 0) AS return_dec,
-                COALESCE(SUM(net_amount), 0) AS net_dec,
-                COUNT(DISTINCT CASE WHEN kind = 'sale' AND NOT is_reversal THEN doc_no END)
-                  AS valid_order_count,
-                COUNT(DISTINCT CASE WHEN kind = 'sale' AND NOT is_reversal THEN store_id END)
-                  AS active_store_count,
-                COUNT(DISTINCT CASE WHEN kind = 'sale' AND NOT is_reversal THEN sku END)
-                  AS active_sku_count
-                {gp_cols_sql}
-            FROM filtered_lines
-            """
-            ),
-            params,
-        )
-        .mappings()
-        .one()
+    use_rollup = can_use_daily_rollup(
+        session,
+        viewer.tenant_id,
+        include_cost=include_cost,
+        has_product_filter=bool(filters.sku or filters.category),
     )
+    if use_rollup:
+        dim_join_ru, dim_where_ru = _dim_filter_join_and_where(
+            filters, "ru.customer_id", "ru.business_date"
+        )
+        ru_cost_cols = (
+            ", COALESCE(SUM(ru.gp1_dec), 0) AS gp1_dec"
+            ", COALESCE(SUM(ru.covered_cost_rows), 0) AS covered_cost_rows"
+            ", COALESCE(SUM(ru.missing_cost_rows), 0) AS missing_cost_rows"
+            ", COALESCE(SUM(ru.missing_cost_rev_dec), 0) AS missing_cost_rev_dec"
+            ", COALESCE(SUM(ru.covered_sales_dec), 0) AS covered_sales_dec"
+            ", COALESCE(SUM(ru.confirmed_cost_dec), 0) AS confirmed_cost_dec"
+            ", COALESCE(SUM(ru.covered_return_rows), 0) AS covered_return_rows"
+            ", COALESCE(SUM(ru.unreversed_return_rows), 0) AS unreversed_return_rows"
+            ", COALESCE(SUM(ru.unreversed_return_dec), 0) AS unreversed_return_dec"
+            ", COALESCE(SUM(ru.missing_sale_cost_rows), 0) AS missing_sale_cost_rows"
+            if include_cost
+            else ""
+        )
+        ru_params: dict[str, Any] = {
+            "t": viewer.tenant_id,
+            "ps": filters.period_start,
+            "pe": filters.period_end,
+            "as_of": filters.as_of_date,
+            "dk": filters.dim_key,
+            "dnode": filters.dim_node,
+            "skey": filters.store_key,
+        }
+        ru_row = (
+            session.execute(
+                text(
+                    f"""
+                    SELECT
+                        COALESCE(SUM(ru.gross_sales_dec), 0) AS gross_sales_dec,
+                        COALESCE(SUM(ru.return_amount_dec), 0) AS return_dec,
+                        COALESCE(SUM(ru.net_sales_dec), 0) AS net_dec,
+                        COALESCE(SUM(ru.sale_order_count), 0) AS valid_order_count,
+                        COUNT(DISTINCT CASE WHEN ru.sale_order_count > 0
+                                            THEN ru.customer_id END) AS active_store_count
+                        {ru_cost_cols}
+                    FROM rpt_daily_store_sales ru
+                    {dim_join_ru}
+                    WHERE ru.tenant_id = :t
+                      AND ru.business_date >= CAST(:ps AS date)
+                      AND ru.business_date < CAST(:pe AS date)
+                      {dim_where_ru}
+                      {_sales_cust_scope_sql(viewer, "ru.customer_id")}
+                    """
+                ),
+                ru_params,
+            )
+            .mappings()
+            .one()
+        )
+        # 去重类指标（动销 SKU 数）绝不跨日相加；无客户/节点过滤的员工查询可直查商品日表
+        if can_use_daily_product_rollup(
+            session,
+            viewer.tenant_id,
+            is_staff=viewer.role in STAFF_ROLE_SET,
+            include_cost=False,
+            has_customer_scope_filter=bool(filters.dim_node or filters.store_key),
+        ):
+            active_sku_cnt = int(
+                session.scalar(
+                    text(
+                        "SELECT COUNT(DISTINCT product_id)"
+                        " FROM rpt_daily_product_sales"
+                        " WHERE tenant_id = :t"
+                        "   AND business_date >= CAST(:ps AS date)"
+                        "   AND business_date < CAST(:pe AS date)"
+                        "   AND has_valid_sale"
+                    ),
+                    {"t": viewer.tenant_id, "ps": filters.period_start, "pe": filters.period_end},
+                )
+                or 0
+            )
+        else:
+            dim_join_o, dim_where_o = _dim_filter_join_and_where(
+                filters, "COALESCE(o.delivery_store_id, o.billing_customer_id)", "o.business_date"
+            )
+            active_sku_cnt = int(
+                session.scalar(
+                    text(
+                        f"""
+                        SELECT COUNT(DISTINCT l.product_id)
+                        FROM std_sales_orders o
+                        JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                        {dim_join_o}
+                        WHERE o.tenant_id = :t
+                          AND o.business_date >= CAST(:ps AS date)
+                          AND o.business_date < CAST(:pe AS date)
+                          AND o.order_status IN ('confirmed', 'header_only')
+                          AND NOT o.is_reversal
+                          AND NOT l.is_free_gift
+                          {dim_where_o}
+                          {_sales_cust_scope_sql(
+                              viewer, "COALESCE(o.delivery_store_id, o.billing_customer_id)"
+                          )}
+                        """
+                    ),
+                    ru_params,
+                )
+                or 0
+            )
+        row: Any = {**dict(ru_row), "active_sku_count": active_sku_cnt}
+    else:
+        cte, params = _filtered_sales_base_sql(
+            viewer, filters, include_cost=include_cost, session=session
+        )
+        gp_cols_sql = f", {gp1_agg_select_sql()}" if include_cost else ""
+        row = (
+            session.execute(
+                text(
+                    f"""
+                {cte}
+                SELECT
+                    COALESCE(SUM(gross_sale_amount), 0) AS gross_sales_dec,
+                    COALESCE(SUM(return_amount), 0) AS return_dec,
+                    COALESCE(SUM(net_amount), 0) AS net_dec,
+                    COUNT(DISTINCT CASE WHEN kind = 'sale' AND NOT is_reversal THEN doc_no END)
+                      AS valid_order_count,
+                    COUNT(DISTINCT CASE WHEN kind = 'sale' AND NOT is_reversal THEN store_id END)
+                      AS active_store_count,
+                    COUNT(DISTINCT CASE WHEN kind = 'sale' AND NOT is_reversal THEN sku END)
+                      AS active_sku_count
+                    {gp_cols_sql}
+                FROM filtered_lines
+                """
+                ),
+                params,
+            )
+            .mappings()
+            .one()
+        )
 
     ret_cov = return_coverage_for_period(
         session, viewer.tenant_id, filters.period_start, filters.period_end

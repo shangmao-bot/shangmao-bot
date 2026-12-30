@@ -959,7 +959,8 @@ async function flush() {{
     assert out["h15Rendered108"] is True
     assert out["h15Polled109"] is True
 
-    assert "280" in str(out["h16aBalanceText"]) and "300" not in str(out["h16aBalanceText"])
+    assert "280" in str(out["h16aBalanceText"])
+    assert "300" not in str(out["h16aBalanceText"])
     assert "380" in str(out["h16bBalanceText"])
 
     assert out["h17FoundExpertBtn"] is True

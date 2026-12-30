@@ -279,12 +279,12 @@ def test_preview_and_export_requires_matching_hash_and_writes_audit(
         preview_sha256=pv_sha,
         explicit_items=[_sample_item()],
     )
-    expected_eid = f"kbexp_{hashlib.sha256(f't1|{pv_sha}'.encode('utf-8')).hexdigest()[:20]}"
+    expected_eid = f"kbexp_{hashlib.sha256(f't1|{pv_sha}'.encode()).hexdigest()[:20]}"
     assert res["pack_sha256"] == pv_sha
     assert res["export_id"] == expected_eid
     assert res["idempotent_replay"] is False
     # P1-1: 不同租户对相同内容生成不同 export_id
-    other_eid = f"kbexp_{hashlib.sha256(f't2|{pv_sha}'.encode('utf-8')).hexdigest()[:20]}"
+    other_eid = f"kbexp_{hashlib.sha256(f't2|{pv_sha}'.encode()).hexdigest()[:20]}"
     assert expected_eid != other_eid
 
     # P1-2: explicit_items=None 时同 preview_sha256 重试走幂等重放

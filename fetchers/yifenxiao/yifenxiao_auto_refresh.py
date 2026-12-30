@@ -3,31 +3,31 @@
 
 from __future__ import annotations
 
-
-import sys as _smb_sys
-from pathlib import Path as _smb_Path
-_smb_shared = _smb_Path(__file__).resolve().parent.parent / '_shared'
-if _smb_shared.is_dir() and str(_smb_shared) not in _smb_sys.path:
-    _smb_sys.path.insert(0, str(_smb_shared))
-
 import argparse
 import base64
 import csv
 import json
 import os
 import sys
+import sys as _smb_sys
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any, TypeVar
 from urllib import parse, request
+
+T = TypeVar("T")
+
+_smb_shared = Path(__file__).resolve().parent.parent / '_shared'
+if _smb_shared.is_dir() and str(_smb_shared) not in _smb_sys.path:
+    _smb_sys.path.insert(0, str(_smb_shared))
 
 # 日志轮转 + config 安全读写（同目录 vendored 公共件）
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from config_io import rotate_if_needed
-from fetch_kit import clean_erp_number, urlopen_with_retry
-from readonly_guard import assert_readonly_request, validate_http_url
-
+from config_io import rotate_if_needed  # noqa: E402
+from fetch_kit import clean_erp_number, urlopen_with_retry  # noqa: E402
+from readonly_guard import assert_readonly_request, validate_http_url  # noqa: E402
 
 DATA_DIR = Path(os.environ.get("DEALER_DATA_DIR", "~/.dealer-data")).expanduser()
 RAW_DIR = DATA_DIR / "raw" / "yifenxiao"
@@ -44,23 +44,33 @@ SALES_COLUMNS = [
     "deliver_id", "deliver_name", "business_attr", "business_attr_name", "area_id", "area_name",
     "store_group", "store_grade", "settle_method", "bill_from", "dept_name", "order_note",
     "contact_name", "contact_tel", "submit_time", "approve_time", "stock_time", "sign_time",
-    "settle_time", "complete_time", "return_amount", "return_quantity", "sign_diff_amount", "sign_diff_quantity",
+    "settle_time", "complete_time", "return_amount", "return_quantity", "sign_diff_amount",
+    "sign_diff_quantity",
 ]
 INVENTORY_COLUMNS = [
     "sku_id", "sku_name", "category", "brand", "quantity", "unit_cost", "total_value",
     "expiry_date", "last_sale_date", "avg_daily_sales", "days_of_stock", "warehouse",
     "stocktake_at",
 ]
-STORES_COLUMNS = ["store_id", "store_name", "area", "store_type", "tier", "salesperson", "monthly_target"]
-KEY_FIELDS = {
-    "sales": ["order_id", "order_date", "store_id", "store_name", "sku_id", "sku_name", "quantity", "amount"],
+STORES_COLUMNS = [
+    "store_id", "store_name", "area", "store_type", "tier", "salesperson", "monthly_target",
+]
+KEY_FIELDS: dict[str, list[str]] = {
+    "sales": [
+        "order_id", "order_date", "store_id", "store_name", "sku_id", "sku_name",
+        "quantity", "amount",
+    ],
     "inventory": ["sku_id", "sku_name", "quantity", "total_value"],
     "stores": ["store_id", "store_name"],
 }
 CONTRACT_VERSION = "dealer-erp-contract.v1"
 BLOCKED_LLM_SCOPES = ["data_governance_only"]
-WARN_LLM_SCOPES = ["data_governance", "limited_sales_inventory_advice", "confidence_labeled_advice"]
-PASS_LLM_SCOPES = ["sales_analysis", "inventory_analysis", "store_analysis", "confidence_labeled_advice"]
+WARN_LLM_SCOPES = [
+    "data_governance", "limited_sales_inventory_advice", "confidence_labeled_advice",
+]
+PASS_LLM_SCOPES = [
+    "sales_analysis", "inventory_analysis", "store_analysis", "confidence_labeled_advice",
+]
 
 
 @dataclass
@@ -92,10 +102,10 @@ def log(msg: str) -> None:
     print(msg, flush=True)
 
 
-def load_config(path: Path) -> dict:
+def load_config(path: Path) -> dict[str, Any]:
     if not path.exists():
         raise RuntimeError(f"找不到配置文件: {path}")
-    cfg = json.loads(path.read_text(encoding="utf-8"))
+    cfg: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
     if cfg.get("data_source") not in (None, "yifenxiao"):
         raise RuntimeError(f"data_source 必须是 yifenxiao, 当前是: {cfg.get('data_source')}")
     node = cfg.get("yifenxiao") or {}
@@ -104,26 +114,27 @@ def load_config(path: Path) -> dict:
     return cfg
 
 
-def decode_jwt_payload(authorization: str) -> dict:
+def decode_jwt_payload(authorization: str) -> dict[str, Any]:
     token = (authorization or "").replace("Bearer ", "", 1).strip()
     parts = token.split(".")
     if len(parts) < 2:
         return {}
     payload = parts[1] + "=" * ((4 - len(parts[1]) % 4) % 4)
     try:
-        return json.loads(base64.urlsafe_b64decode(payload.encode("utf-8")))
+        decoded = json.loads(base64.urlsafe_b64decode(payload.encode("utf-8")))
     except Exception:
         return {}
+    return decoded if isinstance(decoded, dict) else {}
 
 
-def token_expiry_cst(payload: dict) -> str:
+def token_expiry_cst(payload: dict[str, Any]) -> str:
     exp = payload.get("exp")
     if not exp:
         return ""
     return datetime.fromtimestamp(int(exp), CST).isoformat(timespec="seconds")
 
 
-def validate_token(payload: dict) -> None:
+def validate_token(payload: dict[str, Any]) -> None:
     exp = payload.get("exp")
     if not exp:
         return
@@ -131,7 +142,7 @@ def validate_token(payload: dict) -> None:
         raise RuntimeError(f"益分销 token 已过期: {token_expiry_cst(payload)}")
 
 
-def cookie_header(cookies: list[dict]) -> str:
+def cookie_header(cookies: list[dict[str, Any]]) -> str:
     parts = []
     for item in cookies or []:
         name = item.get("name")
@@ -141,11 +152,11 @@ def cookie_header(cookies: list[dict]) -> str:
     return "; ".join(parts)
 
 
-def build_headers(cfg: dict) -> dict:
+def build_headers(cfg: dict[str, Any]) -> dict[str, Any]:
     node = cfg["yifenxiao"]
     session = node.get("session") or {}
-    headers = dict(node.get("default_headers") or {})
-    authorization = headers.get("authorization") or session.get("authorization")
+    headers: dict[str, Any] = dict(node.get("default_headers") or {})
+    authorization: Any = headers.get("authorization") or session.get("authorization")
     if not authorization:
         ss = session.get("session_storage") or {}
         authorization = ss.get("token") or ss.get("WMP_token")
@@ -155,7 +166,11 @@ def build_headers(cfg: dict) -> dict:
     headers.update({
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
         "Accept": "application/json, text/plain, */*",
-        "Referer": node.get("portal_url") or cfg.get("_meta", {}).get("portal_url") or "https://kdsa1.wilmar.cn/",
+        "Referer": (
+            node.get("portal_url")
+            or cfg.get("_meta", {}).get("portal_url")
+            or "https://kdsa1.wilmar.cn/"
+        ),
         "dms-platform": headers.get("dms-platform") or "web-kds",
         "accept-language": headers.get("accept-language") or "c=zh-CN|uic=zh-CN",
         "x-requested-with": headers.get("x-requested-with") or "XMLHttpRequest",
@@ -168,7 +183,7 @@ def build_headers(cfg: dict) -> dict:
     return headers
 
 
-def api_base(cfg: dict) -> str:
+def api_base(cfg: dict[str, Any]) -> str:
     base = (
         cfg.get("yifenxiao", {}).get("api_base")
         or cfg.get("_meta", {}).get("api_base")
@@ -178,11 +193,11 @@ def api_base(cfg: dict) -> str:
     return base
 
 
-def company_id(cfg: dict) -> str:
+def company_id(cfg: dict[str, Any]) -> str:
     return str((cfg.get("yifenxiao", {}).get("identity") or {}).get("company_id") or "")
 
 
-def business_line_id(cfg: dict) -> str:
+def business_line_id(cfg: dict[str, Any]) -> str:
     lines = cfg.get("yifenxiao", {}).get("business_lines") or []
     if lines and isinstance(lines[0], dict):
         return str(lines[0].get("Id") or "")
@@ -202,7 +217,13 @@ def to_jsonable_text(raw: bytes) -> str:
     return raw.decode("utf-8", errors="ignore")
 
 
-def http_json(method: str, url: str, headers: dict, body=None, timeout: int = 60):
+def http_json(
+    method: str,
+    url: str,
+    headers: dict[str, Any],
+    body: Any = None,
+    timeout: int = 60,
+) -> tuple[int, Any]:
     assert_readonly_request(url, method, allowed_hosts=("wilmar.cn",), allow_http=False)
     data = None
     req_headers = dict(headers)
@@ -228,10 +249,12 @@ def page_url(path: str, page_size: int, page_num: int) -> str:
     page_num_key = next((k for k in q if k.lower() == "pagenum"), "pagenum")
     q[page_size_key] = [str(page_size)]
     q[page_num_key] = [str(page_num)]
-    return parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, parse.urlencode(q, doseq=True), parsed.fragment))
+    return parse.urlunsplit(
+        (parsed.scheme, parsed.netloc, parsed.path, parse.urlencode(q, doseq=True), parsed.fragment)
+    )
 
 
-def page_body(body: dict, page_size: int, page_num: int) -> dict:
+def page_body(body: dict[str, Any], page_size: int, page_num: int) -> dict[str, Any]:
     out = dict(body or {})
     if "PageSize" in out or "PageNum" in out:
         out["PageSize"] = page_size
@@ -242,7 +265,7 @@ def page_body(body: dict, page_size: int, page_num: int) -> dict:
     return out
 
 
-def get_items(payload):
+def get_items(payload: Any) -> list[Any]:
     if isinstance(payload, list):
         return payload
     if not isinstance(payload, dict):
@@ -254,12 +277,14 @@ def get_items(payload):
     return []
 
 
-def write_json(path: Path, payload) -> None:
+def write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def write_csv(path: Path, rows: list[dict], *, default_columns: list[str] | None = None) -> None:
+def write_csv(
+    path: Path, rows: list[dict[str, Any]], *, default_columns: list[str] | None = None
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     columns = list(default_columns or [])
     for row in rows:
@@ -273,10 +298,10 @@ def write_csv(path: Path, rows: list[dict], *, default_columns: list[str] | None
             writer.writerow(row)
 
 
-def flatten(row: dict) -> dict:
-    out = {}
+def flatten(row: dict[str, Any]) -> dict[str, str]:
+    out: dict[str, str] = {}
 
-    def walk(prefix: str, value):
+    def walk(prefix: str, value: Any) -> None:
         if isinstance(value, dict):
             for k, v in value.items():
                 walk(f"{prefix}.{k}" if prefix else str(k), v)
@@ -289,7 +314,7 @@ def flatten(row: dict) -> dict:
     return out
 
 
-def first(flat: dict, *keys: str) -> str:
+def first(flat: dict[str, str], *keys: str) -> str:
     for key in keys:
         value = flat.get(key)
         if value not in (None, ""):
@@ -297,7 +322,7 @@ def first(flat: dict, *keys: str) -> str:
     return ""
 
 
-def fmt_num(value) -> str:
+def fmt_num(value: Any) -> str:
     if value in (None, ""):
         return ""
     num = clean_erp_number(value, default=None)
@@ -308,14 +333,16 @@ def fmt_num(value) -> str:
     return str(round(num, 6))
 
 
-def normalize_sales(rows: list[dict]) -> list[dict]:
-    out = []
+def normalize_sales(rows: list[Any]) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
     for row in rows:
         flat = flatten(row)
         out.append({
             "order_id": first(flat, "BillNo", "BillId", "Id", "OrderNo", "Code"),
             "order_date": first(flat, "BillDate", "DoBillDate", "OrderDate", "CreateTime")[:10],
-            "store_id": first(flat, "CustId", "CustomerId", "CustCode", "CustomerCode", "DistributorId"),
+            "store_id": first(
+                flat, "CustId", "CustomerId", "CustCode", "CustomerCode", "DistributorId"
+            ),
             "store_name": first(flat, "CustName", "CustomerName", "DistributorName", "BranchName"),
             "sku_id": first(flat, "ProdId", "ProductId", "ProdCode", "ProductCode", "MaterialCode"),
             "sku_name": first(flat, "ProdName", "ProductName", "MaterialName", "ProductFullName"),
@@ -359,35 +386,47 @@ def normalize_sales(rows: list[dict]) -> list[dict]:
     return out
 
 
-def normalize_inventory(rows: list[dict]) -> list[dict]:
-    out = []
+def normalize_inventory(rows: list[Any]) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
     for row in rows:
         flat = flatten(row)
         out.append({
-            "sku_id": first(flat, "ProdId", "ProductId", "ProdCode", "ProductCode", "MaterialCode", "Id"),
-            "sku_name": first(flat, "ProdName", "ProductName", "MaterialName", "ProductFullName", "Name"),
+            "sku_id": first(
+                flat, "ProdId", "ProductId", "ProdCode", "ProductCode", "MaterialCode", "Id"
+            ),
+            "sku_name": first(
+                flat, "ProdName", "ProductName", "MaterialName", "ProductFullName", "Name"
+            ),
             "category": first(flat, "ProdLineName", "CategoryName", "KindName"),
             "brand": first(flat, "BrandName", "ProductBrandName"),
-            "quantity": fmt_num(first(flat, "Quantity", "Qty", "MinUnitQty", "UnitTruchQty", "RealityTruchQty")),
+            "quantity": fmt_num(
+                first(flat, "Quantity", "Qty", "MinUnitQty", "UnitTruchQty", "RealityTruchQty")
+            ),
             "unit_cost": fmt_num(first(flat, "CurrentTruchCost", "CostPrice", "TruchPrice")),
             "total_value": fmt_num(first(flat, "Amount", "CostAmount", "CurrentTruchCostAmount")),
             "expiry_date": first(flat, "ExpDate", "ExpireDate")[:10],
             "last_sale_date": "",
             "avg_daily_sales": "",
             "days_of_stock": "",
-            "warehouse": first(flat, "WarehouseName", "WareHouseName", "Warehouse", "BranchName"),
-            "stocktake_at": first(flat, "DoBillDate", "BillDate", "StocktakeAt", "BusinessDate", "CreateTime")[:10],
+            "warehouse": first(
+                flat, "WarehouseName", "WareHouseName", "Warehouse", "BranchName"
+            ),
+            "stocktake_at": first(
+                flat, "DoBillDate", "BillDate", "StocktakeAt", "BusinessDate", "CreateTime"
+            )[:10],
         })
     return out
 
 
-def normalize_stores(rows: list[dict]) -> list[dict]:
-    out = []
+def normalize_stores(rows: list[Any]) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
     for row in rows:
         flat = flatten(row)
         out.append({
             "store_id": first(flat, "Id", "CustomerId", "CustId", "DistributorId", "Code"),
-            "store_name": first(flat, "Name", "CustomerName", "CustName", "DistributorName", "BranchName"),
+            "store_name": first(
+                flat, "Name", "CustomerName", "CustName", "DistributorName", "BranchName"
+            ),
             "area": first(flat, "RegionName", "AreaName", "OrgName"),
             "store_type": first(flat, "CustTypeName", "CustomerTypeName", "ChannelTypeName"),
             "tier": first(flat, "GradeName", "LevelName"),
@@ -397,7 +436,9 @@ def normalize_stores(rows: list[dict]) -> list[dict]:
     return out
 
 
-def body_for(kind: str, cfg: dict, start_date: str, end_date: str) -> dict | None:
+def body_for(
+    kind: str, cfg: dict[str, Any], start_date: str, end_date: str
+) -> dict[str, Any] | None:
     line_id = business_line_id(cfg)
     if kind == "business_line_type":
         return {"BussLineId": line_id, "Type": 1}
@@ -464,47 +505,228 @@ def body_for(kind: str, cfg: dict, start_date: str, end_date: str) -> dict | Non
     return None
 
 
-def build_specs(cfg: dict) -> list[ApiSpec]:
+def build_specs(cfg: dict[str, Any]) -> list[ApiSpec]:
     cid = company_id(cfg)
     return [
-        ApiSpec("permissions_mainmenus", "GET", "/api/sso/permissions/mainmenus", required=True),
+        ApiSpec(
+            "permissions_mainmenus", "GET", "/api/sso/permissions/mainmenus", required=True
+        ),
         ApiSpec("identity_profile", "GET", "/api/sso/identity/profile", required=True),
-        ApiSpec("business_lines", "GET", "/api/basedata/businessline/getuserbusinesslines", required=True),
+        ApiSpec(
+            "business_lines",
+            "GET",
+            "/api/basedata/businessline/getuserbusinesslines",
+            required=True,
+        ),
         ApiSpec("navigation", "GET", "/api/basedata/navigation"),
-        ApiSpec("company", "GET", f"/api/basedata/company/{cid}" if cid else "/api/basedata/company/0"),
-        ApiSpec("home_customer_statistic", "POST", "/api/analysis/customerstatistic/_search", "home", "business_line_type"),
-        ApiSpec("home_sedo_statistic", "POST", "/api/analysis/sedostatistic/_search", "home", "business_line_type"),
-        ApiSpec("home_sedo_day_statistic", "POST", "/api/analysis/sedodaystatistic/_search", "home", "business_line"),
-        ApiSpec("distributor_contracts", "POST", "/api/basedata/distributorcontract/lookup?pagesize=200&pagenum=1", "stores", "valid_lookup", True),
-        ApiSpec("distributors", "POST", "/api/basedata/distributor/lookup?pagesize=200&pagenum=1", "stores", "valid_lookup", True),
-        ApiSpec("branches", "POST", "/api/basedata/branch/lookup?pagesize=200&pagenum=1", "stores", "valid_lookup", True),
-        ApiSpec("customers", "POST", "/api/basedata/customers/lookup?pagesize=200&pagenum=1", "stores", "empty", True),
-        ApiSpec("warehouses", "POST", "/api/basedata/warehouses/lookup?pagesize=200&pagenum=1", "raw", "empty", True),
-        ApiSpec("employees", "POST", "/api/basedata/employees/lookup?pagesize=200&pagenum=1", "raw", "empty", True),
-        ApiSpec("products", "POST", "/api/basedata/product/_search/attribute?pagesize=200&pagenum=1", "inventory", "product_attribute", True),
-        ApiSpec("product_lines", "POST", "/api/basedata/productline/lookup?pagesize=200&pagenum=1", "raw", "empty", True),
-        ApiSpec("suppliers", "POST", "/api/basedata/supplier/lookup?pagesize=200&pagenum=1", "raw", "empty", True),
-        ApiSpec("businessline_lookup", "POST", "/api/basedata/businessline/lookup?pagesize=200&pagenum=1", "raw", "empty", True),
-        ApiSpec("saleorg_lookup", "POST", "/api/basedata/saleorg/lookup?Pagesize=200&Pagenum=1", "raw", "empty", True),
-        ApiSpec("customer_channel_types", "POST", "/api/basedata/customerchanneltype/lookup?pagesize=200&pagenum=1", "raw", "empty", True),
-        ApiSpec("customer_types", "POST", "/api/basedata/customertype/lookup?pagesize=200&pagenum=1", "raw", "empty", True),
-        ApiSpec("customer_defined_types", "POST", "/api/basedata/customerdefinedtype/lookup?pagesize=200&pagenum=1", "raw", "empty", True),
-        ApiSpec("sale_order_detail", "POST", "/api/analysis/saleordertable/detail/search?pageSize=200&pageNum=1", "sales", "sale_order_detail", True, 200, 500, True),
-        ApiSpec("sale_order_exec_detail", "POST", "/api/analysis/saleordertable/execdetail/search?pageSize=200&pageNum=1", "sales", "sale_order_detail", True, 200, 500),
-        ApiSpec("transregion_sale_orders", "POST", "/api/sale/transregionsaleorder/pc/_search", "sales", "transregion_sale", True, 200, 500),
-        ApiSpec("purchase_order_detail", "POST", "/api/purchase/order/table/detail?PageSize=200&PageNum=1", "raw", "purchase_order_detail", True, 200, 500),
-        ApiSpec("inventory_stock_balance_log", "POST", "/api/inventory/icstockballog/_search?pagesize=200&pagenum=1", "inventory", "stock_balance", True, 200, 500, True),
+        ApiSpec(
+            "company",
+            "GET",
+            f"/api/basedata/company/{cid}" if cid else "/api/basedata/company/0",
+        ),
+        ApiSpec(
+            "home_customer_statistic",
+            "POST",
+            "/api/analysis/customerstatistic/_search",
+            "home",
+            "business_line_type",
+        ),
+        ApiSpec(
+            "home_sedo_statistic",
+            "POST",
+            "/api/analysis/sedostatistic/_search",
+            "home",
+            "business_line_type",
+        ),
+        ApiSpec(
+            "home_sedo_day_statistic",
+            "POST",
+            "/api/analysis/sedodaystatistic/_search",
+            "home",
+            "business_line",
+        ),
+        ApiSpec(
+            "distributor_contracts",
+            "POST",
+            "/api/basedata/distributorcontract/lookup?pagesize=200&pagenum=1",
+            "stores",
+            "valid_lookup",
+            True,
+        ),
+        ApiSpec(
+            "distributors",
+            "POST",
+            "/api/basedata/distributor/lookup?pagesize=200&pagenum=1",
+            "stores",
+            "valid_lookup",
+            True,
+        ),
+        ApiSpec(
+            "branches",
+            "POST",
+            "/api/basedata/branch/lookup?pagesize=200&pagenum=1",
+            "stores",
+            "valid_lookup",
+            True,
+        ),
+        ApiSpec(
+            "customers",
+            "POST",
+            "/api/basedata/customers/lookup?pagesize=200&pagenum=1",
+            "stores",
+            "empty",
+            True,
+        ),
+        ApiSpec(
+            "warehouses",
+            "POST",
+            "/api/basedata/warehouses/lookup?pagesize=200&pagenum=1",
+            "raw",
+            "empty",
+            True,
+        ),
+        ApiSpec(
+            "employees",
+            "POST",
+            "/api/basedata/employees/lookup?pagesize=200&pagenum=1",
+            "raw",
+            "empty",
+            True,
+        ),
+        ApiSpec(
+            "products",
+            "POST",
+            "/api/basedata/product/_search/attribute?pagesize=200&pagenum=1",
+            "inventory",
+            "product_attribute",
+            True,
+        ),
+        ApiSpec(
+            "product_lines",
+            "POST",
+            "/api/basedata/productline/lookup?pagesize=200&pagenum=1",
+            "raw",
+            "empty",
+            True,
+        ),
+        ApiSpec(
+            "suppliers",
+            "POST",
+            "/api/basedata/supplier/lookup?pagesize=200&pagenum=1",
+            "raw",
+            "empty",
+            True,
+        ),
+        ApiSpec(
+            "businessline_lookup",
+            "POST",
+            "/api/basedata/businessline/lookup?pagesize=200&pagenum=1",
+            "raw",
+            "empty",
+            True,
+        ),
+        ApiSpec(
+            "saleorg_lookup",
+            "POST",
+            "/api/basedata/saleorg/lookup?Pagesize=200&Pagenum=1",
+            "raw",
+            "empty",
+            True,
+        ),
+        ApiSpec(
+            "customer_channel_types",
+            "POST",
+            "/api/basedata/customerchanneltype/lookup?pagesize=200&pagenum=1",
+            "raw",
+            "empty",
+            True,
+        ),
+        ApiSpec(
+            "customer_types",
+            "POST",
+            "/api/basedata/customertype/lookup?pagesize=200&pagenum=1",
+            "raw",
+            "empty",
+            True,
+        ),
+        ApiSpec(
+            "customer_defined_types",
+            "POST",
+            "/api/basedata/customerdefinedtype/lookup?pagesize=200&pagenum=1",
+            "raw",
+            "empty",
+            True,
+        ),
+        ApiSpec(
+            "sale_order_detail",
+            "POST",
+            "/api/analysis/saleordertable/detail/search?pageSize=200&pageNum=1",
+            "sales",
+            "sale_order_detail",
+            True,
+            200,
+            500,
+            True,
+        ),
+        ApiSpec(
+            "sale_order_exec_detail",
+            "POST",
+            "/api/analysis/saleordertable/execdetail/search?pageSize=200&pageNum=1",
+            "sales",
+            "sale_order_detail",
+            True,
+            200,
+            500,
+        ),
+        ApiSpec(
+            "transregion_sale_orders",
+            "POST",
+            "/api/sale/transregionsaleorder/pc/_search",
+            "sales",
+            "transregion_sale",
+            True,
+            200,
+            500,
+        ),
+        ApiSpec(
+            "purchase_order_detail",
+            "POST",
+            "/api/purchase/order/table/detail?PageSize=200&PageNum=1",
+            "raw",
+            "purchase_order_detail",
+            True,
+            200,
+            500,
+        ),
+        ApiSpec(
+            "inventory_stock_balance_log",
+            "POST",
+            "/api/inventory/icstockballog/_search?pagesize=200&pagenum=1",
+            "inventory",
+            "stock_balance",
+            True,
+            200,
+            500,
+            True,
+        ),
     ]
 
 
-def fetch_spec(cfg: dict, headers: dict, spec: ApiSpec, start_date: str, end_date: str, dry_run: bool) -> dict:
+def fetch_spec(
+    cfg: dict[str, Any],
+    headers: dict[str, Any],
+    spec: ApiSpec,
+    start_date: str,
+    end_date: str,
+    dry_run: bool,
+) -> dict[str, Any]:
     base = api_base(cfg)
     body = body_for(spec.body_kind, cfg, start_date, end_date)
-    pages = []
-    all_items = []
+    pages: list[dict[str, Any]] = []
+    all_items: list[Any] = []
     page_limit = 1 if dry_run and spec.paged else spec.max_pages
-    failures = []
-    seen_page_keys = set()
+    failures: list[str] = []
+    seen_page_keys: set[str] = set()
 
     for page_num in range(1, page_limit + 1):
         path = spec.path
@@ -523,10 +745,13 @@ def fetch_spec(cfg: dict, headers: dict, spec: ApiSpec, start_date: str, end_dat
                     failures.append(str(exc))
                 time.sleep(attempt)
         items = get_items(payload)
-        if isinstance(payload, dict):
-            page_record = {"page": page_num, "status": status, "count": len(items), "total_count": payload.get("TotalCount")}
-        else:
-            page_record = {"page": page_num, "status": status, "count": len(items), "total_count": ""}
+        total_count: Any = payload.get("TotalCount") if isinstance(payload, dict) else ""
+        page_record = {
+            "page": page_num,
+            "status": status,
+            "count": len(items),
+            "total_count": total_count,
+        }
         pages.append(page_record)
 
         if page_num == 1:
@@ -562,9 +787,9 @@ def fetch_spec(cfg: dict, headers: dict, spec: ApiSpec, start_date: str, end_dat
     return full_payload
 
 
-def dedupe(rows: list[dict]) -> list[dict]:
-    out = []
-    seen = set()
+def dedupe(rows: list[T]) -> list[T]:
+    out: list[T] = []
+    seen: set[str] = set()
     for row in rows:
         key = json.dumps(row, ensure_ascii=False, sort_keys=True)
         if key in seen:
@@ -574,8 +799,9 @@ def dedupe(rows: list[dict]) -> list[dict]:
     return out
 
 
-def build_standard_rows(results: dict) -> dict[str, list[dict]]:
-    # 销售以 sale_order_detail 为权威主表；仅当订单未在主表出现时才从执行明细/跨区订单补充，绝不拼接翻倍
+def build_standard_rows(results: dict[str, Any]) -> dict[str, list[dict[str, str]]]:
+    # 销售以 sale_order_detail 为权威主表；仅当订单未在主表出现时才从执行明细/跨区订单补充，
+    # 绝不拼接翻倍
     primary_sales = normalize_sales(list(results.get("sale_order_detail", {}).get("items") or []))
     seen_order_ids = {r.get("order_id", "") for r in primary_sales if r.get("order_id")}
     merged_sales = list(primary_sales)
@@ -595,12 +821,14 @@ def build_standard_rows(results: dict) -> dict[str, list[dict]]:
                 new_oids.add(oid)
         seen_order_ids.update(new_oids)
 
-    # 严禁将库存结存流水与商品主档目录混拼成库存快照：优先使用库存结存，且按 (warehouse, sku_id) 仅保留最新营业日快照
+    # 严禁将库存结存流水与商品主档目录混拼成库存快照：优先使用库存结存，
+    # 且按 (warehouse, sku_id) 仅保留最新营业日快照
     stock_log_items = list(results.get("inventory_stock_balance_log", {}).get("items") or [])
+    inventory: list[dict[str, str]]
     if stock_log_items:
         norm_inv = normalize_inventory(stock_log_items)
-        latest_by_key: dict[tuple[str, str], tuple[str, list[dict]]] = {}
-        passthrough_inv: list[dict] = []
+        latest_by_key: dict[tuple[str, str], tuple[str, list[dict[str, str]]]] = {}
+        passthrough_inv: list[dict[str, str]] = []
         for row in norm_inv:
             sku_id = str(row.get("sku_id") or "").strip()
             wh = str(row.get("warehouse") or "").strip()
@@ -629,7 +857,7 @@ def build_standard_rows(results: dict) -> dict[str, list[dict]]:
         inventory_raw = list(results.get("products", {}).get("items") or [])
         inventory = dedupe(normalize_inventory(inventory_raw))
 
-    stores_raw = []
+    stores_raw: list[Any] = []
     for name in ("customers", "distributors", "branches", "distributor_contracts"):
         stores_raw.extend(results.get(name, {}).get("items") or [])
 
@@ -638,7 +866,9 @@ def build_standard_rows(results: dict) -> dict[str, list[dict]]:
     return {"sales": sales, "inventory": inventory, "stores": stores}
 
 
-def key_field_non_empty(rows_by_kind: dict[str, list[dict]]) -> dict[str, dict[str, int]]:
+def key_field_non_empty(
+    rows_by_kind: dict[str, list[dict[str, str]]],
+) -> dict[str, dict[str, int]]:
     return {
         kind: {
             field: sum(1 for row in rows_by_kind.get(kind, []) if str(row.get(field, "")).strip())
@@ -648,10 +878,16 @@ def key_field_non_empty(rows_by_kind: dict[str, list[dict]]) -> dict[str, dict[s
     }
 
 
-def build_contract_check(rows_by_kind: dict[str, list[dict]], results: dict, dry_run: bool) -> dict:
-    blocking_errors = []
-    warnings = []
-    standard_rows = {kind: len(rows_by_kind.get(kind, [])) for kind in ("sales", "inventory", "stores")}
+def build_contract_check(
+    rows_by_kind: dict[str, list[dict[str, str]]],
+    results: dict[str, Any],
+    dry_run: bool,
+) -> dict[str, Any]:
+    blocking_errors: list[str] = []
+    warnings: list[str] = []
+    standard_rows = {
+        kind: len(rows_by_kind.get(kind, [])) for kind in ("sales", "inventory", "stores")
+    }
     field_coverage = key_field_non_empty(rows_by_kind)
     raw_counts = {
         name: len(result.get("items") or [])
@@ -668,9 +904,13 @@ def build_contract_check(rows_by_kind: dict[str, list[dict]], results: dict, dry
             elif filled < count:
                 warnings.append(f"{kind}.{field} 覆盖不完整: {filled}/{count}")
 
+    probe_cfg: dict[str, Any] = {"yifenxiao": {"identity": {"company_id": ""}}}
     required_failures = [
         name for name, result in results.items()
-        if next((spec.required for spec in build_specs({"yifenxiao": {"identity": {"company_id": ""}}}) if spec.name == name), False)
+        if next(
+            (spec.required for spec in build_specs(probe_cfg) if spec.name == name),
+            False,
+        )
         and not any(page.get("status") == 200 for page in result.get("pages") or [])
     ]
     if required_failures:
@@ -695,9 +935,16 @@ def build_contract_check(rows_by_kind: dict[str, list[dict]], results: dict, dry
         "warnings": sorted(set(warnings)),
         "field_coverage": field_coverage,
         "counting_basis": {
-            "standard_rows.sales": "益分销 sales.csv 来自销售订单明细、执行明细和跨区销售订单接口；未覆盖退货/作废/冲销时不得称为完整净销售",
-            "standard_rows.inventory": "inventory.csv 来自库存流水和商品接口；商品主数据只作为库存候选，不代表盘点确认",
-            "standard_rows.stores": "stores.csv 来自客户、经销商、分公司和合同 lookup；联系人和电话不进入标准输出",
+            "standard_rows.sales": (
+                "益分销 sales.csv 来自销售订单明细、执行明细和跨区销售订单接口；"
+                "未覆盖退货/作废/冲销时不得称为完整净销售"
+            ),
+            "standard_rows.inventory": (
+                "inventory.csv 来自库存流水和商品接口；商品主数据只作为库存候选，不代表盘点确认"
+            ),
+            "standard_rows.stores": (
+                "stores.csv 来自客户、经销商、分公司和合同 lookup；联系人和电话不进入标准输出"
+            ),
             "raw_counts": raw_counts,
             "standard_rows": standard_rows,
         },
@@ -705,8 +952,12 @@ def build_contract_check(rows_by_kind: dict[str, list[dict]], results: dict, dry
     }
 
 
-def write_standard_tables(rows_by_kind: dict[str, list[dict]], dry_run: bool) -> dict:
-    counts = {kind: len(rows_by_kind.get(kind, [])) for kind in ("sales", "inventory", "stores")}
+def write_standard_tables(
+    rows_by_kind: dict[str, list[dict[str, str]]], dry_run: bool
+) -> dict[str, int]:
+    counts = {
+        kind: len(rows_by_kind.get(kind, [])) for kind in ("sales", "inventory", "stores")
+    }
     if dry_run:
         return counts
     write_csv(DATA_DIR / "sales.csv", rows_by_kind["sales"], default_columns=SALES_COLUMNS)
@@ -724,7 +975,9 @@ def main() -> None:
     parser.add_argument("--end-date", default=datetime.now(CST).strftime("%Y-%m-%d"))
     parser.add_argument("--fetch-days", type=int, default=0)
     parser.add_argument("--full-year", action="store_true", help="从当年 1 月 1 日抓到 end-date")
-    parser.add_argument("--dry-run", action="store_true", help="只抓每个分页接口第一页，不写标准 CSV")
+    parser.add_argument(
+        "--dry-run", action="store_true", help="只抓每个分页接口第一页，不写标准 CSV"
+    )
     args = parser.parse_args()
 
     ensure_dirs()
@@ -743,7 +996,7 @@ def main() -> None:
     log("=" * 50)
     log(f"益分销抓取开始: {start_date} ~ {end_date}")
 
-    results = {}
+    results: dict[str, dict[str, Any]] = {}
     for spec in specs:
         log(f"  {spec.name}: 开始")
         result = fetch_spec(cfg, headers, spec, start_date, end_date, args.dry_run)
@@ -761,14 +1014,19 @@ def main() -> None:
     rows_by_kind = build_standard_rows(results)
     counts = write_standard_tables(rows_by_kind, args.dry_run)
     contract_check = build_contract_check(rows_by_kind, results, args.dry_run)
-    summary = {
+    yifenxiao_node = cfg.get("yifenxiao", {}) or {}
+    session_node = yifenxiao_node.get("session") or {}
+    jwt_payload: Any = session_node.get("jwt_payload") or decode_jwt_payload(
+        str(headers.get("Authorization") or "")
+    )
+    summary: dict[str, Any] = {
         "time_cst": datetime.now(CST).isoformat(timespec="seconds"),
         "dry_run": args.dry_run,
         "start_date": start_date,
         "end_date": end_date,
         "company": (cfg.get("yifenxiao", {}).get("identity") or {}).get("company_name"),
         "account": (cfg.get("yifenxiao", {}).get("identity") or {}).get("user_name"),
-        "jwt_expiry_cst": token_expiry_cst((cfg.get("yifenxiao", {}).get("session") or {}).get("jwt_payload") or decode_jwt_payload(headers.get("Authorization", ""))),
+        "jwt_expiry_cst": token_expiry_cst(jwt_payload),
         "contract_version": contract_check["contract_version"],
         "contract_status": contract_check["contract_status"],
         "blocking_errors": contract_check["blocking_errors"],
@@ -800,7 +1058,10 @@ def main() -> None:
     write_json(REPORTS_DIR / "yifenxiao_api_summary.json", summary)
     write_json(REPORTS_DIR / "yifenxiao_contract_check.json", contract_check)
     LAST_REFRESH_FILE.write_text(datetime.now(CST).isoformat(timespec="seconds"), encoding="utf-8")
-    log(f"✓ 标准表 rows: sales={counts['sales']} inventory={counts['inventory']} stores={counts['stores']}")
+    log(
+        f"✓ 标准表 rows: sales={counts['sales']} "
+        f"inventory={counts['inventory']} stores={counts['stores']}"
+    )
     log(f"✓ 摘要: {REPORTS_DIR / 'yifenxiao_api_summary.json'}")
 
 

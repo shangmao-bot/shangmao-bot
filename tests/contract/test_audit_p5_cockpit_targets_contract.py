@@ -200,7 +200,8 @@ def test_p5_target_profit_models_routes_and_service_regressions(
         )
         assert bad_date.status_code == 422
         assert "extra_forbidden" not in bad_date.text
-        assert "due_date" in bad_date.text and any(
+        assert "due_date" in bad_date.text
+        assert any(
             kw in bad_date.text.lower() for kw in ("out of range", "date", "invalid", "day")
         )
 

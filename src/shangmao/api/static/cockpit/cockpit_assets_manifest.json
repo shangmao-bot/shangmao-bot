@@ -1,20 +1,20 @@
 {
-  "build_hash": "984ef89180dc47b9",
+  "build_hash": "f29476fbeb47dcf3",
   "files": {
     "../radar/radar.css": "34c0ff9a1a6b7a04",
     "../radar/radar.js": "7ec3f2c9a3c1f7c3",
-    "../v2/v2_app.js": "aae0d0ed6f43a26c",
+    "../v2/v2_app.js": "e7b1980cd7f9ad41",
     "../v2/v2_evolution.css": "c2cbe22ea418c60b",
     "../v2/v2_evolution.js": "a23172aeb15d9ea1",
     "../v2/v2_judgment_kb.js": "4ec1a134f19b9c19",
     "../v2/v2_ontology_cards.js": "49d816d388207097",
-    "admin_users.js": "c044e1e4a8cad35a",
+    "admin_users.js": "590b87be551444cd",
     "ai_advisor.css": "c91575a891dc03db",
     "ai_advisor.js": "eaa77376b689af6b",
     "ai_workbench.js": "8c213ddbc4ff095c",
     "api.js": "2886d91478b0332e",
     "app.js": "6762987925fdf726",
-    "charts.js": "7cf805341d96eb58",
+    "charts.js": "83e7c1b787baeabe",
     "cockpit.css": "1a6e053c86f116f0",
     "distill_insights.css": "ee8a6779490e2f9d",
     "distill_insights.js": "5e48f46bf95a5529",
@@ -26,7 +26,7 @@
     "mobile/mobile_ui.js": "509a3ebf93bb7565",
     "mobile/mobile_views.js": "08dbbdc6abf0a0b7",
     "mobile/mobile_visit_cards.js": "f409a57d248d0c91",
-    "mobile_qr.js": "aa415bd47760be1a",
+    "mobile_qr.js": "85e8019fac31e838",
     "module_builder.js": "035337caa9b56a2f",
     "module_renderer.js": "6bf56db7390076c7",
     "target_profit.css": "4697c276fc0fcab2",
@@ -38,5 +38,5 @@
     "working_capital.js": "3f551fc2bdbc868c"
   },
   "schema_version": "1",
-  "version": "1.7.19"
+  "version": "1.7.21"
 }

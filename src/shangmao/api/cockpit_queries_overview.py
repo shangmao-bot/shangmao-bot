@@ -21,6 +21,7 @@ from shangmao.api.cockpit_queries_core import (
     _compute_delivery_timeliness,
     _compute_period_summary,
     _date_in_period,
+    _dim_filter_join_and_where,
     _disclosure_out,
     _filtered_sales_base_sql,
     _has_header_only_orders,
@@ -53,6 +54,7 @@ from shangmao.ontology.concepts import (
     store_lifecycle,
 )
 from shangmao.ontology.primitives import ambiguous_sales_line_count, run_primitive
+from shangmao.reconcile.daily_rollup import can_use_daily_rollup
 from shangmao.reconcile.metrics import fee_fetch_failed_for_period
 from shangmao.reconcile.snapshots import balance_snapshot, inventory_rows_sql
 from shangmao.targets.models import classify_target_period, month_bounds_for_date
@@ -819,40 +821,99 @@ def query_overview(
         if prim.disclosure:
             disc = prim.disclosure
     else:
-        cte, params = _filtered_sales_base_sql(viewer, filters, include_cost=False)
+        use_ru_dist = can_use_daily_rollup(
+            session,
+            viewer.tenant_id,
+            include_cost=False,
+            has_product_filter=bool(filters.sku or filters.category),
+        )
         if _has_order_route_names(session, viewer):
             dist_mode = "order_route"
-            rrows = session.execute(
-                text(
-                    f"""
-                    {cte},
-                    {_STORE_LATEST_ROUTE_CTE},
-                    fl_store_agg AS MATERIALIZED (
-                        SELECT fl.store_id,
-                               fl.route_name,
-                               COUNT(DISTINCT CASE WHEN fl.kind = 'sale' THEN fl.doc_no END)
-                                 AS order_cnt,
-                               SUM(fl.net_amount) AS net_dec
-                        FROM filtered_lines fl
-                        GROUP BY fl.store_id, fl.route_name
-                    )
-                    SELECT COALESCE(
-                               a.route_name,
-                               sr.route_name,
-                               '未填区域'
-                           ) AS route_label,
-                           SUM(a.order_cnt) AS order_cnt,
-                           SUM(a.net_dec) AS net_dec
-                    FROM fl_store_agg a
-                    LEFT JOIN store_latest_route sr
-                      ON a.route_name IS NULL AND sr.store_id = a.store_id
-                    GROUP BY route_label
-                    ORDER BY net_dec DESC
-                    LIMIT 12
-                    """
-                ),
-                params,
-            ).mappings().all()
+            if use_ru_dist:
+                dim_join_ru, dim_where_ru = _dim_filter_join_and_where(
+                    filters, "ru.customer_id", "ru.business_date"
+                )
+                ru_params = {
+                    "t": viewer.tenant_id,
+                    "ps": filters.period_start,
+                    "pe": filters.period_end,
+                    "as_of": filters.as_of_date,
+                    "dk": filters.dim_key,
+                    "dnode": filters.dim_node,
+                    "skey": filters.store_key,
+                }
+                rrows = session.execute(
+                    text(
+                        f"""
+                        WITH {_STORE_LATEST_ROUTE_CTE},
+                        fl_store_agg AS MATERIALIZED (
+                            SELECT ru.customer_id AS store_id,
+                                   NULLIF(ru.route_name_key, '') AS route_name,
+                                   SUM(ru.sale_order_count) AS order_cnt,
+                                   SUM(ru.net_sales_dec) AS net_dec
+                            FROM rpt_daily_store_sales ru
+                            {dim_join_ru}
+                            WHERE ru.tenant_id = :t
+                              AND ru.business_date >= CAST(:ps AS date)
+                              AND ru.business_date < CAST(:pe AS date)
+                              AND ru.has_non_gift_line
+                              {dim_where_ru}
+                              {_sales_cust_scope_sql(viewer, "ru.customer_id")}
+                            GROUP BY ru.customer_id, NULLIF(ru.route_name_key, '')
+                        )
+                        SELECT COALESCE(
+                                   a.route_name,
+                                   sr.route_name,
+                                   '未填区域'
+                               ) AS route_label,
+                               SUM(a.order_cnt) AS order_cnt,
+                               SUM(a.net_dec) AS net_dec
+                        FROM fl_store_agg a
+                        LEFT JOIN store_latest_route sr
+                          ON a.route_name IS NULL AND sr.store_id = a.store_id
+                        GROUP BY route_label
+                        ORDER BY net_dec DESC
+                        LIMIT 12
+                        """
+                    ),
+                    ru_params,
+                ).mappings().all()
+            else:
+                cte, params = _filtered_sales_base_sql(
+                    viewer, filters, include_cost=False, session=session
+                )
+                rrows = session.execute(
+                    text(
+                        f"""
+                        {cte},
+                        {_STORE_LATEST_ROUTE_CTE},
+                        fl_store_agg AS MATERIALIZED (
+                            SELECT fl.store_id,
+                                   fl.route_name,
+                                   COUNT(DISTINCT CASE WHEN fl.kind = 'sale' AND NOT fl.is_reversal
+                                                       THEN fl.doc_no END)
+                                     AS order_cnt,
+                                   SUM(fl.net_amount) AS net_dec
+                            FROM filtered_lines fl
+                            GROUP BY fl.store_id, fl.route_name
+                        )
+                        SELECT COALESCE(
+                                   a.route_name,
+                                   sr.route_name,
+                                   '未填区域'
+                               ) AS route_label,
+                               SUM(a.order_cnt) AS order_cnt,
+                               SUM(a.net_dec) AS net_dec
+                        FROM fl_store_agg a
+                        LEFT JOIN store_latest_route sr
+                          ON a.route_name IS NULL AND sr.store_id = a.store_id
+                        GROUP BY route_label
+                        ORDER BY net_dec DESC
+                        LIMIT 12
+                        """
+                    ),
+                    params,
+                ).mappings().all()
             route_dist = [
                 {
                     "code": str(r["route_label"]),
@@ -864,22 +925,62 @@ def query_overview(
             ]
         else:
             dist_mode = "top_stores"
-            srows = session.execute(
-                text(
-                    f"""
-                    {cte}
-                    SELECT c.name AS store_name,
-                           COUNT(DISTINCT CASE WHEN kind = 'sale' THEN doc_no END) AS order_cnt,
-                           SUM(net_amount) AS net_dec
-                    FROM filtered_lines fl
-                    JOIN std_customers c ON c.customer_id = fl.store_id
-                    GROUP BY c.customer_id, c.name
-                    ORDER BY net_dec DESC
-                    LIMIT 12
-                    """
-                ),
-                params,
-            ).mappings().all()
+            if use_ru_dist:
+                dim_join_ru, dim_where_ru = _dim_filter_join_and_where(
+                    filters, "ru.customer_id", "ru.business_date"
+                )
+                ru_params = {
+                    "t": viewer.tenant_id,
+                    "ps": filters.period_start,
+                    "pe": filters.period_end,
+                    "as_of": filters.as_of_date,
+                    "dk": filters.dim_key,
+                    "dnode": filters.dim_node,
+                    "skey": filters.store_key,
+                }
+                srows = session.execute(
+                    text(
+                        f"""
+                        SELECT c.name AS store_name,
+                               SUM(ru.sale_order_count) AS order_cnt,
+                               SUM(ru.net_sales_dec) AS net_dec
+                        FROM rpt_daily_store_sales ru
+                        JOIN std_customers c ON c.customer_id = ru.customer_id
+                        {dim_join_ru}
+                        WHERE ru.tenant_id = :t
+                          AND ru.business_date >= CAST(:ps AS date)
+                          AND ru.business_date < CAST(:pe AS date)
+                          AND ru.has_non_gift_line
+                          {dim_where_ru}
+                          {_sales_cust_scope_sql(viewer, "ru.customer_id")}
+                        GROUP BY c.customer_id, c.name
+                        ORDER BY net_dec DESC
+                        LIMIT 12
+                        """
+                    ),
+                    ru_params,
+                ).mappings().all()
+            else:
+                cte, params = _filtered_sales_base_sql(
+                    viewer, filters, include_cost=False, session=session
+                )
+                srows = session.execute(
+                    text(
+                        f"""
+                        {cte}
+                        SELECT c.name AS store_name,
+                               COUNT(DISTINCT CASE WHEN kind = 'sale' AND NOT is_reversal
+                                                   THEN doc_no END) AS order_cnt,
+                               SUM(net_amount) AS net_dec
+                        FROM filtered_lines fl
+                        JOIN std_customers c ON c.customer_id = fl.store_id
+                        GROUP BY c.customer_id, c.name
+                        ORDER BY net_dec DESC
+                        LIMIT 12
+                        """
+                    ),
+                    params,
+                ).mappings().all()
             route_dist = [
                 {
                     "code": str(r["store_name"]),
@@ -904,6 +1005,7 @@ def query_overview(
         filters.as_of_date,
         dim_key=eff_dim,
         dim_node_code=filters.dim_node,
+        summary_only=True,
     )
     dist_sku = distribution_and_active_skus(
         session,

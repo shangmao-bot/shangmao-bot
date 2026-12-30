@@ -33,7 +33,6 @@ from shangmao.api.cockpit_auth import (
     resolve_viewer,
 )
 from shangmao.api.cockpit_queries import CockpitFilters
-from shangmao.api.cockpit_schemas import ModuleCapabilities, ModuleDescriptor
 from shangmao.db.engine import app_engine
 from shangmao.db.session import rls_session
 from shangmao.modules.compiler import (
@@ -70,6 +69,7 @@ from shangmao.modules.store import (
     rollback_module,
     update_module_spec,
 )
+from shangmao.schemas.cockpit import ModuleCapabilities, ModuleDescriptor
 
 LocalCredentials = Annotated[HTTPBasicCredentials | None, Depends(HTTPBasic(auto_error=False))]
 _STATEMENT_TIMEOUT_MS = 10_000

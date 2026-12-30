@@ -263,7 +263,8 @@ def test_dealer_bundle_identity_hygiene_and_l1_three_cards_roundtrip(
 
     # 验证同名异码客户未合并
     c_codes = {c["external_code"] for c in pkg.tables["customers"]}
-    assert "S001" in c_codes and "S002" in c_codes
+    assert "S001" in c_codes
+    assert "S002" in c_codes
     # 验证 sales.csv 里的 "内勤小王" / "新人小赵" / "0231" 绝未污染 assignments
     assign_reps = {a["rep_user_id"] for a in pkg.tables["assignments"]}
     assert "内勤小王" not in assign_reps

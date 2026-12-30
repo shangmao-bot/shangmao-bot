@@ -285,7 +285,10 @@
     function showFlash(kind, msg) {
       const box = document.getElementById("qr-flash");
       if (!box) return;
-      box.innerHTML = `<div class="mb-banner ${kind === "err" ? "mb-err" : "mb-ok"}">${esc(msg)}</div>`;
+      const banner = document.createElement("div");
+      banner.className = "mb-banner " + (kind === "err" ? "mb-err" : "mb-ok");
+      banner.textContent = String(msg == null ? "" : msg);
+      box.replaceChildren(banner);
     }
 
     async function doIssue(mode) {

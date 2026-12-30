@@ -125,7 +125,8 @@ def test_legacy_cost_cannot_trigger_inversion_or_confirm_margin(seed, as_role, t
     with as_role(t, "boss", "boss") as s:
         viewer = ViewerContext(t, "boss", "boss", False)
         report = scan_three_level_inversions_db(s, t, period="2026-11")
-        assert report.missing_cost_line_count == 1 and report.l1_inverted_count == 0
+        assert report.missing_cost_line_count == 1
+        assert report.l1_inverted_count == 0
         for limit in (1000, 100000):
             issues = run_quality_checks(s, t, top_sales_limit_cents=limit)
             assert any("成本待核" in issue.detail for issue in issues)
@@ -138,7 +139,8 @@ def test_legacy_cost_cannot_trigger_inversion_or_confirm_margin(seed, as_role, t
             s, viewer, PERIOD, message="净销售额是多少？", config_dir=tmp_path,
             allow_llm_polish=False,
         )
-        assert "毛利待核" in draft.reply and "已核毛利" not in draft.reply
+        assert "毛利待核" in draft.reply
+        assert "已核毛利" not in draft.reply
     with as_role(t, "rep", "sales") as s:
         kpi = query_overview(s, ViewerContext(t, "rep", "sales", False), PERIOD).data["kpi"]
         assert kpi["gross_sales_cents"] == 10000
@@ -161,8 +163,10 @@ def test_legacy_gift_and_new_missing_cost_cannot_use_catalog(seed, as_role):
     with as_role(t, "boss", "boss") as s:
         kpi = query_overview(s, ViewerContext(t, "boss", "boss", False), PERIOD).data["kpi"]
         assert kpi["net_sales_cents"] == 20000
-        assert kpi["gross_profit_one_cents"] is None and kpi["missing_cost_rows"] == 3
+        assert kpi["gross_profit_one_cents"] is None
+        assert kpi["missing_cost_rows"] == 3
         sandbox = run_historical_whatif_sandbox(s, t, period="2026-11", levers=WhatIfLevers())
-        assert sandbox.missing_cost_line_count == 3 and not sandbox.computable
+        assert sandbox.missing_cost_line_count == 3
+        assert not sandbox.computable
         backtest = run_erp_rolling_backtest_db(s, t, data_authenticity="simulated")
         assert backtest.cost_missing_ratio == 1

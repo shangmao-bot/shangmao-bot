@@ -85,7 +85,8 @@ def test_open_source_compliance_and_install_files() -> None:
 
     ci = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text("utf-8"))
     py_versions = ci["jobs"]["verify"]["strategy"]["matrix"]["python-version"]
-    assert "3.11" in py_versions and "3.13" in py_versions
+    assert "3.11" in py_versions
+    assert "3.13" in py_versions
 
 
 def test_check_public_surface_expanded_rules_and_local_tooling_ignore(tmp_path: Path) -> None:

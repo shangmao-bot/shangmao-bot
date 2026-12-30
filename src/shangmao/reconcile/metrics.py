@@ -25,6 +25,7 @@ from shangmao.reconcile.cost_evidence import (
     COSTED_SALES_LINES_SQL,
     over_returned_source_lines_sql,
 )
+from shangmao.reconcile.daily_rollup import can_use_daily_rollup
 
 
 def fee_fetch_failed_for_period(
@@ -114,24 +115,43 @@ def return_coverage_for_period(
             {"t": tenant, "ps": period_start, "pe": period_end},
         ).all()
     ]
-    sales_dates = [
-        str(d)
-        for d in session.scalars(
-            text(
-                """
-                SELECT DISTINCT o.business_date::text
-                FROM std_sales_orders o
-                JOIN std_sales_order_lines l ON l.order_id = o.order_id
-                WHERE o.tenant_id = :t
-                  AND o.order_status IN ('confirmed', 'header_only')
-                  AND o.business_date >= CAST(:ps AS date)
-                  AND o.business_date < CAST(:pe AS date)
-                ORDER BY 1
-                """
-            ),
-            {"t": tenant, "ps": period_start, "pe": period_end},
-        ).all()
-    ]
+    if can_use_daily_rollup(session, tenant, include_cost=False, has_product_filter=False):
+        sales_dates = [
+            str(d)
+            for d in session.scalars(
+                text(
+                    """
+                    SELECT DISTINCT business_date::text
+                    FROM rpt_daily_store_sales
+                    WHERE tenant_id = :t
+                      AND has_sales_line
+                      AND business_date >= CAST(:ps AS date)
+                      AND business_date < CAST(:pe AS date)
+                    ORDER BY 1
+                    """
+                ),
+                {"t": tenant, "ps": period_start, "pe": period_end},
+            ).all()
+        ]
+    else:
+        sales_dates = [
+            str(d)
+            for d in session.scalars(
+                text(
+                    """
+                    SELECT DISTINCT o.business_date::text
+                    FROM std_sales_orders o
+                    JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                    WHERE o.tenant_id = :t
+                      AND o.order_status IN ('confirmed', 'header_only')
+                      AND o.business_date >= CAST(:ps AS date)
+                      AND o.business_date < CAST(:pe AS date)
+                    ORDER BY 1
+                    """
+                ),
+                {"t": tenant, "ps": period_start, "pe": period_end},
+            ).all()
+        ]
     # 已启用 sales_lines 逐日覆盖的租户按全销售日严格闭环（含整期缺行/部分断日均拦截）；
     # 尚未接入 sales_lines 域的旧单域包或单表连接器保留退货主表校验，避免误伤毛销显示。
     sales_coverage = session.execute(
@@ -286,7 +306,31 @@ def net_sales_by_customer(
         if cache_k in cache_bucket:
             return dict(cache_bucket[cache_k])
 
-    rows = session.execute(text("""
+    if (
+        customer_roles is None
+        and cutoff_at is None
+        and can_use_daily_rollup(
+            session, tenant, include_cost=False, has_product_filter=False
+        )
+    ):
+        rows = session.execute(
+            text(
+                """
+                SELECT area.name, SUM(ru.net_sales_dec)
+                FROM rpt_daily_store_sales ru
+                JOIN std_customers area ON area.customer_id = ru.customer_id
+                WHERE ru.tenant_id = :t
+                  AND ru.business_date >= CAST(:start AS date)
+                  AND ru.business_date < CAST(:end AS date)
+                  AND ru.has_non_gift_line
+                GROUP BY area.customer_id, area.name
+                ORDER BY area.customer_id
+                """
+            ),
+            {"t": tenant, "start": start, "end": end},
+        )
+    else:
+        rows = session.execute(text("""
         SELECT area.name, SUM(m.amount)
         FROM (
             SELECT COALESCE(o.delivery_store_id,o.billing_customer_id) AS area_id,
@@ -376,15 +420,16 @@ gp_rows AS (
         (CASE WHEN o.is_reversal THEN -1 ELSE 1 END) AS sgn,
         (CASE WHEN COALESCE(l.is_free_gift, FALSE) THEN 0
               ELSE l.trade_qty * l.trade_unit_price_cents END) AS rev_unit,
-        l.base_qty,
         CASE
             WHEN l.line_id IN (SELECT source_line_id FROM over_ret_lines) THEN NULL
+            WHEN l.cost_state IN ('suspicious_placeholder', 'missing') THEN NULL
+            WHEN l.cost_state IN ('known_sub_cent', 'confirmed_zero') THEN 0
             WHEN NULLIF(l.cost_amount_cents, 0) IS NOT NULL AND l.base_qty > 0
-            THEN l.cost_amount_cents::numeric / l.base_qty
+            THEN ROUND(l.cost_amount_cents::numeric, 6)
             WHEN NULLIF(l.unit_cost_cents, 0) > 0
-            THEN NULLIF(l.unit_cost_cents, 0)
+            THEN ROUND(l.base_qty * l.unit_cost_cents::numeric, 6)
             ELSE NULL
-        END AS eff_cost
+        END AS eff_line_cost
     FROM {COSTED_SALES_LINES_SQL} l
     JOIN std_sales_orders o ON o.order_id = l.order_id
     WHERE o.tenant_id = :t AND o.business_date >= :ps AND o.business_date < :pe
@@ -395,16 +440,15 @@ gp_rows AS (
         (CASE WHEN r.is_reversal THEN 1 ELSE -1 END) AS sgn,
         (CASE WHEN COALESCE(rl.is_free_gift, FALSE) THEN 0
               ELSE rl.trade_qty * rl.trade_unit_price_cents END) AS rev_unit,
-        rl.base_qty,
         CASE
             WHEN rl.base_qty = 0 AND rl.trade_qty = 0 THEN 0
             WHEN rl.source_line_id IN (SELECT source_line_id FROM over_ret_lines) THEN NULL
             WHEN NULLIF(sol.cost_amount_cents, 0) IS NOT NULL AND sol.base_qty > 0
-            THEN sol.cost_amount_cents::numeric / sol.base_qty
+            THEN ROUND((rl.base_qty * sol.cost_amount_cents::numeric) / sol.base_qty, 6)
             WHEN NULLIF(sol.unit_cost_cents, 0) > 0
-            THEN NULLIF(sol.unit_cost_cents, 0)
+            THEN ROUND(rl.base_qty * sol.unit_cost_cents::numeric, 6)
             ELSE NULL
-        END AS eff_cost
+        END AS eff_line_cost
     FROM std_return_lines rl
     JOIN std_returns r ON r.return_id = rl.return_id
     LEFT JOIN {COSTED_SALES_LINES_SQL} sol
@@ -416,8 +460,7 @@ gp_rows AS (
     SELECT
         (CASE WHEN r.is_reversal THEN 1 ELSE -1 END) AS sgn,
         r.header_return_amount_cents AS rev_unit,
-        0 AS base_qty,
-        CAST(NULL AS BIGINT) AS eff_cost
+        CAST(NULL AS numeric) AS eff_line_cost
     FROM std_returns r
     WHERE r.tenant_id = :t AND r.business_date >= :ps AND r.business_date < :pe
       AND r.return_status = 'confirmed'
@@ -427,12 +470,12 @@ gp_rows AS (
 )
 SELECT
   COALESCE(SUM(
-    CASE WHEN eff_cost IS NULL THEN 0
-         ELSE sgn * (rev_unit - base_qty * eff_cost) END
+    CASE WHEN eff_line_cost IS NULL THEN 0
+         ELSE sgn * (rev_unit - eff_line_cost) END
   ), 0) AS gp1_dec,
-  COALESCE(SUM(CASE WHEN eff_cost IS NULL THEN 1 ELSE 0 END), 0) AS miss_cnt,
+  COALESCE(SUM(CASE WHEN eff_line_cost IS NULL THEN 1 ELSE 0 END), 0) AS miss_cnt,
   COALESCE(SUM(
-    CASE WHEN eff_cost IS NULL THEN sgn * rev_unit ELSE 0 END
+    CASE WHEN eff_line_cost IS NULL THEN sgn * rev_unit ELSE 0 END
   ), 0) AS miss_rev_dec
 FROM gp_rows
 """
@@ -531,7 +574,9 @@ WITH latest AS (
 SELECT CAST(ROUND(COALESCE(SUM(
            CASE
                WHEN l.cost_source IN ('missing', 'conflict') THEN 0
-               WHEN l.book_value_cents IS NOT NULL AND (l.book_value_cents > 0 OR l.on_hand = 0)
+               WHEN l.book_value_cents IS NOT NULL
+                AND (l.book_value_cents > 0 OR l.on_hand = 0
+                     OR (l.on_hand < 0 AND l.book_value_cents < 0))
                THEN l.book_value_cents::numeric
                WHEN NULLIF(l.unit_cost_cents, 0) > 0 THEN l.on_hand * l.unit_cost_cents
                WHEN l.cost_source IS NULL AND NULLIF(p.unit_cost_cents, 0) > 0
@@ -540,8 +585,10 @@ SELECT CAST(ROUND(COALESCE(SUM(
            END
        ), 0)) AS BIGINT),
        COALESCE(SUM(CASE WHEN l.on_hand <> 0 AND (
-           l.cost_source IN ('missing', 'conflict')
-           OR ((l.book_value_cents IS NULL OR l.book_value_cents <= 0)
+           l.cost_source IN ('missing', 'conflict', 'partial_lots_sum')
+           OR ((l.book_value_cents IS NULL
+                OR (l.book_value_cents <= 0
+                    AND NOT (l.on_hand < 0 AND l.book_value_cents < 0)))
                AND NULLIF(l.unit_cost_cents, 0) IS NULL
                AND (l.cost_source IS NOT NULL OR NULLIF(p.unit_cost_cents, 0) IS NULL))
        ) THEN 1 ELSE 0 END), 0)

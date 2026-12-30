@@ -455,7 +455,8 @@ def test_wo49_k06_adopted_window_lower_bound_and_same_row_evidence(
     # 日历已过两周但没有同步覆盖时，缺单不等于没有改善。
     with rls_session(t, "boss-1", "boss", engine=app_engine) as wr:
         gap = backfill_diagnosis_outcomes_db(wr, t, as_of_date=date(2026, 10, 15), role="boss")
-    assert gap["updated_count"] == 0 and gap["still_pending_count"] == 2
+    assert gap["updated_count"] == 0
+    assert gap["still_pending_count"] == 2
     with seed.session() as s, s.begin():
         s.execute(
             text(

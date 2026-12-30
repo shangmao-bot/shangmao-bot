@@ -152,7 +152,8 @@ def test_zk1_r3_a24_to_a30_b1_directives_sticky_scope_mvcc_budget_and_persistent
             "客户应收余额偏高怎么催收？",
         ):
             d_ok = evaluate_utterance_channel_directives(ok_msg)
-            assert not d_ok.forbid_remote and not d_ok.forbid_paid, ok_msg
+            assert not d_ok.forbid_remote, ok_msg
+            assert not d_ok.forbid_paid, ok_msg
 
         # 2) A26a–e：5 秒内多轮连续追问（换店、全公司、问为什么、展开说说）全程保持禁令
         from shangmao.api import ai_advisor as _ai
@@ -419,7 +420,8 @@ def test_zk1_r3_b22_to_b25_c23_to_c27_d18_to_d23_h12_h13_ledger_scopes_and_pagin
                 "prev_turn_ts": now_f - 599.2,
             },
         ).json()
-        assert "200.00" in r_ok_599["reply"] and "1,000.00" not in r_ok_599["reply"]
+        assert "200.00" in r_ok_599["reply"]
+        assert "1,000.00" not in r_ok_599["reply"]
 
         for stale_age in (600.9, 602.0):
             r_stale = cli.post(
@@ -477,7 +479,8 @@ def test_zk1_r3_b22_to_b25_c23_to_c27_d18_to_d23_h12_h13_ledger_scopes_and_pagin
             ).json()
             assert r_shift["query_scope"]["store_key"] == sl_key, shift_q
             assert str(r_shift["query_scope"]["period_start"]) == "2026-07-01", shift_q
-            assert "900.00" not in r_shift["reply"] and "200.00" not in r_shift["reply"], shift_q
+            assert "900.00" not in r_shift["reply"], shift_q
+            assert "200.00" not in r_shift["reply"], shift_q
 
         # B24：“不如从前 / 赶不上上一个月”均路由 attribution 并做前提纠偏（300 vs 200 实际增长）
         _ai.reset_advisor_rate_limits()
@@ -491,7 +494,8 @@ def test_zk1_r3_b22_to_b25_c23_to_c27_d18_to_d23_h12_h13_ledger_scopes_and_pagin
                 json={"message": cmp_q, "advisor_channel": "local", "allow_llm_polish": False},
             ).json()
             assert r_b24["intent"] == "attribution", cmp_q
-            assert "300.00" in r_b24["reply"] and "200.00" in r_b24["reply"], cmp_q
+            assert "300.00" in r_b24["reply"], cmp_q
+            assert "200.00" in r_b24["reply"], cmp_q
 
         # B25：省略 current 仅传与默认本期 9 月重叠的 baseline -> 422（绝不抛 500）
         for bs, be in (("2026-09-15", "2026-09-21"), ("2026-08-01", "2026-09-10")):
@@ -559,7 +563,8 @@ def test_zk1_r3_b22_to_b25_c23_to_c27_d18_to_d23_h12_h13_ledger_scopes_and_pagin
             "cj_new_1",
             "cj_new_0",
         ]
-        assert p1["has_more"] is True and p1["next_cursor"]
+        assert p1["has_more"] is True
+        assert p1["next_cursor"]
         p2 = cli.get(
             "/api/workbench/advisor/cloud/jobs-recent",
             params={"cursor": p1["next_cursor"]},
@@ -683,7 +688,8 @@ def test_zk1_r3_b22_to_b25_c23_to_c27_d18_to_d23_h12_h13_ledger_scopes_and_pagin
             },
         ).json()
         assert r_c26c["intent"] == "efficiency"
-        assert "4,000.00" in r_c26c["reply"] and "15,000.00" not in r_c26c["reply"]
+        assert "4,000.00" in r_c26c["reply"]
+        assert "15,000.00" not in r_c26c["reply"]
 
     # ── Part 4: 库存租户验证 D18–D21 & 应收毛利租户验证 D22–D23 ──
     local_pwd = secrets.token_urlsafe(18)
@@ -737,7 +743,8 @@ def test_zk1_r3_b22_to_b25_c23_to_c27_d18_to_d23_h12_h13_ledger_scopes_and_pagin
             [lot1, {"batch_no": "B2", "expiry_date": "2026-10-14", "available": "8"}]
         )
         blob_d18 = res_d18["reply"] + " " + " ".join(res_d18["bullets"])
-        assert "18" in blob_d18 and "待核" in blob_d18, blob_d18
+        assert "18" in blob_d18, blob_d18
+        assert "待核" in blob_d18, blob_d18
 
     # D19：qty=17 + 9 = 26 -> 一致映射并披露 qty 口径核对一致
     res_d19 = _ask_oj_batches(
@@ -747,7 +754,8 @@ def test_zk1_r3_b22_to_b25_c23_to_c27_d18_to_d23_h12_h13_ledger_scopes_and_pagin
         ]
     )
     blob_d19 = res_d19["reply"] + " " + " ".join(res_d19["bullets"])
-    assert "17" in blob_d19 and "qty" in blob_d19, blob_d19
+    assert "17" in blob_d19, blob_d19
+    assert "qty" in blob_d19, blob_d19
 
     # D20（31 + 4 > 26）与 D21（qty=26 + 6 = 32 > 26）：总分超整行 -> 冻结“报损核销”建议并提示对账！
     for conflict_lots in (
@@ -785,7 +793,11 @@ def test_zk1_r3_b22_to_b25_c23_to_c27_d18_to_d23_h12_h13_ledger_scopes_and_pagin
                 params={**TOP_SEP, "local": 1},
                 json={"message": ar_q, "advisor_channel": "local", "allow_llm_polish": False},
             ).json()
-            assert "4,500.00" not in r_ar["reply"] and "2,500.00" not in r_ar["reply"], (
+            assert "4,500.00" not in r_ar["reply"], (
+                ar_q,
+                r_ar["reply"],
+            )
+            assert "2,500.00" not in r_ar["reply"], (
                 ar_q,
                 r_ar["reply"],
             )
@@ -1099,11 +1111,8 @@ def test_zk1_r3_f11_to_f19_g12_to_g16_all_channels_six_surfaces_cold_recovery_an
         m_list, d_list = _run_six_surfaces(bad_phrase)
         assert m_list == ["deterministic"] * 6, (bad_phrase, m_list)
         for idx, d_txt in enumerate(d_list):
-            assert banned_tok not in d_txt and quote(banned_tok, safe="") not in d_txt, (
-                bad_phrase,
-                idx,
-                d_txt,
-            )
+            assert banned_tok not in d_txt, (bad_phrase, idx, d_txt)
+            assert quote(banned_tok, safe="") not in d_txt, (bad_phrase, idx, d_txt)
 
     # G14：受理后新增超长红线，清空 _JOB_CACHE 从 .ctx.json 恢复，拦截“不再营业”与“延长账期”
     cfg_g14 = cloud_advisor.CloudAdvisorConfigRow(
@@ -1213,7 +1222,8 @@ def test_zk1_r3_f11_to_f19_g12_to_g16_all_channels_six_surfaces_cold_recovery_an
         assert res_14["credits_charged"] == 50
         assert res_14["response"]["engine_mode"] == "deterministic"
         dump_14 = json.dumps(res_14["response"], ensure_ascii=False, default=str)
-        assert "不再营业" not in dump_14 and "延长赊销账期" not in dump_14
+        assert "不再营业" not in dump_14
+        assert "延长赊销账期" not in dump_14
 
         # G15a–e：实测缓存与已持久化 ready 任务重取，均降级剥离错误句，正例与禁令提醒保持 V！
         for idx, (g15_sent, exp_mode, bad_tok) in enumerate(

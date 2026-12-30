@@ -44,26 +44,70 @@ def customer_key(code: str, name: str) -> str:
     return f"code:{code.strip()}" if code.strip() else f"name:{name.strip()}"
 
 
-def add_customer(customers: dict[str, dict[str, Any]], name: str, code: str) -> str:
-    key = customer_key(code, name)
-    customers.setdefault(
-        key,
-        {
-            "external_code": code.strip() or name,
-            "name": name,
+def add_customer(
+    customers: dict[str, dict[str, Any]],
+    name: str,
+    code: str,
+    *,
+    prefer_name: bool = False,
+) -> str:
+    """按编码归并客户主档：收集同码全部历史别名，并保证主档名与记录行序无关。"""
+    clean_code = code.strip()
+    clean_name = name.strip() or clean_code
+    key = customer_key(clean_code, clean_name)
+    existing = customers.get(key)
+    if existing is None:
+        customers[key] = {
+            "external_code": clean_code or clean_name,
+            "name": clean_name,
             "customer_role": "terminal",
-            **({} if code.strip() else {"key_quality": "name_fallback"}),
-        },
-    )
+            "aliases": [],
+            "_master_named": bool(prefer_name),
+            **({} if clean_code else {"key_quality": "name_fallback"}),
+        }
+        return key
+    cur_name = str(existing.get("name") or "")
+    cur_master = bool(existing.get("_master_named"))
+    if prefer_name and clean_name and not cur_master:
+        existing["_master_named"] = True
+    if clean_name and clean_name != cur_name:
+        aliases: list[str] = list(existing.get("aliases") or [])
+        if prefer_name and not cur_master:
+            # 主档名（如 stores.csv）优先于流水名；原流水名保留进历史别名
+            if cur_name and cur_name not in aliases:
+                aliases.append(cur_name)
+            existing["name"] = clean_name
+        elif prefer_name == cur_master:
+            # 同等级多次出现不同名称时按字典序确定性定主名，彻底消除 CSV 行序依赖
+            all_names = sorted({cur_name, clean_name, *aliases} - {""})
+            existing["name"] = all_names[0]
+            aliases = all_names[1:]
+        else:
+            if clean_name not in aliases:
+                aliases.append(clean_name)
+        existing["aliases"] = sorted(
+            {a for a in aliases if a and a != existing["name"]}
+        )
     return key
 
 
 def customer_rows(customers: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
-    # 同批有实名编码时，只有名字的旁表不新增影子主档。归属由导入器在完整主档上决定。
-    coded = {r["name"] for k, r in customers.items() if k.startswith("code:")}
-    return [
-        r for k, r in customers.items() if k.startswith("code:") or r["name"] not in coded
-    ]
+    # 同批有实名编码时，只有名字的旁表不新增影子主档（含匹配到已编码主档的历史别名）。
+    coded_names: set[str] = set()
+    for k, r in customers.items():
+        if k.startswith("code:"):
+            coded_names.add(str(r["name"]))
+            for al in r.get("aliases") or ():
+                if al:
+                    coded_names.add(str(al))
+    out: list[dict[str, Any]] = []
+    for k, r in customers.items():
+        if k.startswith("code:") or r["name"] not in coded_names:
+            row = {rk: rv for rk, rv in r.items() if rk != "_master_named"}
+            if not row.get("aliases"):
+                row.pop("aliases", None)
+            out.append(row)
+    return out
 
 
 def _cents_to_yuan_str(val: Any) -> str:
@@ -420,11 +464,6 @@ def parse_conv_factor_checked(raw: Any) -> tuple[Decimal, bool]:
                 return val_d, False
             return Decimal(1), True
     return Decimal(1), True
-
-
-def _parse_conv_factor(raw: Any) -> Decimal:
-    factor, _bad = parse_conv_factor_checked(raw)
-    return factor
 
 
 def _split_reps(raw: Any) -> list[str]:

@@ -28,7 +28,8 @@ class TestNoteReceipt:
     def test_receipt_is_one_line_with_corrections(self):
         r = build_note_receipt(1, "桥西店")
         assert "桥西店" in r.text
-        assert "改XX店" in r.text and "撤回" in r.text
+        assert "改XX店" in r.text
+        assert "撤回" in r.text
         assert "\n" not in r.text  # 1 行回执
 
     def test_receipt_without_store_marks_unassigned(self):

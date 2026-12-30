@@ -9,11 +9,7 @@
 """
 
 
-import sys as _smb_sys
-from pathlib import Path as _smb_Path
-_smb_shared = _smb_Path(__file__).resolve().parent.parent / '_shared'
-if _smb_shared.is_dir() and str(_smb_shared) not in _smb_sys.path:
-    _smb_sys.path.insert(0, str(_smb_shared))
+from __future__ import annotations
 
 import argparse
 import csv
@@ -21,16 +17,22 @@ import json
 import math
 import os
 import re
+import sys as _smb_sys
 import time
 from datetime import datetime, timedelta
 from http.cookiejar import CookieJar
+from pathlib import Path as _smb_Path
+from typing import Any
 from urllib import parse, request
 from xml.etree import ElementTree as ET
 
-from fetch_kit import clean_erp_number, page_fingerprint_sha256, urlopen_with_retry
-from metric_contract import build_core_fact_support, build_metric_support
-from readonly_guard import validate_http_url
+_smb_shared = _smb_Path(__file__).resolve().parent.parent / '_shared'
+if _smb_shared.is_dir() and str(_smb_shared) not in _smb_sys.path:
+    _smb_sys.path.insert(0, str(_smb_shared))
 
+from fetch_kit import clean_erp_number, page_fingerprint_sha256, urlopen_with_retry  # noqa: E402
+from metric_contract import build_core_fact_support, build_metric_support  # noqa: E402
+from readonly_guard import validate_http_url  # noqa: E402
 
 DATA_DIR = os.path.expanduser(os.environ.get("DEALER_DATA_DIR", "~/.dealer-data"))
 RAW_DIR = os.path.join(DATA_DIR, "raw")
@@ -38,7 +40,7 @@ REPORTS_DIR = os.path.join(DATA_DIR, "reports")
 CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
 LAST_REFRESH_FILE = os.path.join(DATA_DIR, ".last_refresh")
 LOG_FILE = os.path.join(REPORTS_DIR, "zhuhang_refresh.log")
-_PAGINATION_WARNINGS = []
+_PAGINATION_WARNINGS: list[str] = []
 
 DEFAULT_BASE_URL = ""
 
@@ -71,23 +73,30 @@ STORES_COLUMNS = [
     "tier", "salesperson", "monthly_target",
 ]
 KEY_FIELDS = {
-    "sales": ["order_id", "order_date", "store_id", "store_name", "sku_id", "sku_name", "quantity", "amount"],
+    "sales": [
+        "order_id", "order_date", "store_id", "store_name", "sku_id", "sku_name",
+        "quantity", "amount",
+    ],
     "inventory": ["sku_id", "sku_name", "quantity", "total_value"],
     "stores": ["store_id", "store_name"],
 }
 CONTRACT_VERSION = "dealer-erp-contract.v1"
 BLOCKED_LLM_SCOPES = ["data_governance_only"]
-WARN_LLM_SCOPES = ["data_governance", "limited_sales_inventory_advice", "confidence_labeled_advice"]
-PASS_LLM_SCOPES = ["sales_analysis", "inventory_analysis", "store_analysis", "confidence_labeled_advice"]
+WARN_LLM_SCOPES = [
+    "data_governance", "limited_sales_inventory_advice", "confidence_labeled_advice",
+]
+PASS_LLM_SCOPES = [
+    "sales_analysis", "inventory_analysis", "store_analysis", "confidence_labeled_advice",
+]
 
 
-def ensure_dirs():
+def ensure_dirs() -> None:
     os.makedirs(DATA_DIR, exist_ok=True)
     os.makedirs(RAW_DIR, exist_ok=True)
     os.makedirs(REPORTS_DIR, exist_ok=True)
 
 
-def log(msg):
+def log(msg: str) -> None:
     ensure_dirs()
     line = f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
     with open(LOG_FILE, "a", encoding="utf-8") as f:
@@ -95,12 +104,12 @@ def log(msg):
     print(msg)
 
 
-def safe_float(value):
+def safe_float(value: Any) -> float:
     parsed = clean_erp_number(value, default=0.0)
     return 0.0 if parsed is None else parsed
 
 
-def fmt_num(value, digits=4):
+def fmt_num(value: Any, digits: int = 4) -> str:
     num = clean_erp_number(value, default=None)
     if num is None:
         return ""
@@ -112,18 +121,18 @@ def fmt_num(value, digits=4):
     return str(rounded)
 
 
-def to_ymd(value):
+def to_ymd(value: Any) -> str:
     if not value:
         return ""
     text = str(value).strip().replace("/", "-")
     return text[:10]
 
 
-def date_back(days):
+def date_back(days: int) -> str:
     return (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
 
 
-def load_config(path=CONFIG_FILE):
+def load_config(path: str = CONFIG_FILE) -> dict[str, Any]:
     if not os.path.exists(path):
         raise RuntimeError(f"找不到配置文件: {path}")
     with open(path, "r", encoding="utf-8") as f:
@@ -133,11 +142,11 @@ def load_config(path=CONFIG_FILE):
     erp = cfg.get("zhuhang_erp") or {}
     if not erp.get("username") or not erp.get("password"):
         raise RuntimeError("配置缺少 zhuhang_erp.username / zhuhang_erp.password")
-    return cfg
+    return dict(cfg)
 
 
 class ZhuhangClient:
-    def __init__(self, base_url, username, password):
+    def __init__(self, base_url: str, username: str, password: str) -> None:
         self.base_url = (base_url or DEFAULT_BASE_URL).rstrip("/")
         self.username = username
         self.password = password
@@ -145,7 +154,7 @@ class ZhuhangClient:
         self.opener = request.build_opener(request.HTTPCookieProcessor(self.cookie_jar))
 
     @staticmethod
-    def _decode(raw):
+    def _decode(raw: bytes) -> str:
         for enc in ("utf-8", "gb18030"):
             try:
                 return raw.decode(enc)
@@ -153,7 +162,7 @@ class ZhuhangClient:
                 continue
         return raw.decode("utf-8", errors="ignore")
 
-    def post(self, path, data, timeout=45):
+    def post(self, path: str, data: dict[str, str], timeout: int = 45) -> str:
         url = path if path.startswith("http") else f"{self.base_url}{path}"
         body = parse.urlencode(data).encode("utf-8")
         req = request.Request(
@@ -171,7 +180,7 @@ class ZhuhangClient:
         )
         return self._decode(raw)
 
-    def get(self, path, timeout=45):
+    def get(self, path: str, timeout: int = 45) -> str:
         url = path if path.startswith("http") else f"{self.base_url}{path}"
         req = request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         _status, _headers, raw = urlopen_with_retry(
@@ -179,7 +188,7 @@ class ZhuhangClient:
         )
         return self._decode(raw)
 
-    def login(self):
+    def login(self) -> None:
         self.post(
             "/checklogin.aspx?ajl=1",
             {
@@ -200,10 +209,10 @@ class ZhuhangClient:
         log("✓ 助航 ERP 登录成功")
 
 
-def parse_prefix(text):
+def parse_prefix(text: str) -> dict[str, int]:
     before_xml = text.split("<?xml", 1)[0]
     parts = [p for p in before_xml.split("∏") if p != ""]
-    nums = []
+    nums: list[int] = []
     for part in parts[:4]:
         try:
             nums.append(int(part))
@@ -219,7 +228,7 @@ def parse_prefix(text):
     }
 
 
-def extract_xml_rows(text, last_detailsplit=False):
+def extract_xml_rows(text: str, last_detailsplit: bool = False) -> list[dict[str, str]]:
     source = text
     if last_detailsplit and "detailsplit∏" in source:
         source = source.split("detailsplit∏")[-1]
@@ -233,11 +242,17 @@ def extract_xml_rows(text, last_detailsplit=False):
     return [dict(row.attrib) for row in root.findall(".//row")]
 
 
-def fetch_paged(client, path, base_data, name, max_pages=500):
+def fetch_paged(
+    client: ZhuhangClient,
+    path: str,
+    base_data: dict[str, str],
+    name: str,
+    max_pages: int = 500,
+) -> list[dict[str, str]]:
     all_rows = []
-    seen_fps = set()
-    total = None
-    page_size = None
+    seen_fps: set[str] = set()
+    total: int | None = None
+    page_size: int | None = None
     page = 1
     while page <= max_pages:
         payload = dict(base_data)
@@ -267,14 +282,19 @@ def fetch_paged(client, path, base_data, name, max_pages=500):
         time.sleep(0.1)
     else:
         if page > max_pages and total and len(all_rows) < total:
-            warn_msg = f"{name} 达到安全翻页上限 {max_pages} 页，可能未抓全（已抓 {len(all_rows)}/{total}）"
+            warn_msg = (
+                f"{name} 达到安全翻页上限 {max_pages} 页，"
+                f"可能未抓全（已抓 {len(all_rows)}/{total}）"
+            )
             _PAGINATION_WARNINGS.append(warn_msg)
             log(f"  ⚠️ {warn_msg}")
     log(f"  {name}: 已抓 {len(all_rows)} 行")
     return all_rows
 
 
-def fetch_sales_rows(client, start_date, end_date):
+def fetch_sales_rows(
+    client: ZhuhangClient, start_date: str, end_date: str,
+) -> list[dict[str, str]]:
     return fetch_paged(
         client,
         "/WebForm/xxzx/zdycx_ck.aspx?reportid=530005",
@@ -294,7 +314,7 @@ def fetch_sales_rows(client, start_date, end_date):
     )
 
 
-def fetch_inventory_rows(client):
+def fetch_inventory_rows(client: ZhuhangClient) -> list[dict[str, str]]:
     return fetch_paged(
         client,
         "/WebForm/CKGL/KCCX.aspx",
@@ -318,7 +338,7 @@ def fetch_inventory_rows(client):
     )
 
 
-def fetch_store_rows(client):
+def fetch_store_rows(client: ZhuhangClient) -> list[dict[str, str]]:
     return fetch_paged(
         client,
         "/webform/public/searchbill.aspx?mbmc=WLDWZL006",
@@ -347,7 +367,7 @@ def fetch_store_rows(client):
     )
 
 
-def build_brand_index(inventory_rows):
+def build_brand_index(inventory_rows: list[dict[str, str]]) -> dict[str, str]:
     brand_by_sku = {}
     for row in inventory_rows:
         sku = row.get("hpbh") or row.get("k_hpbm") or ""
@@ -357,7 +377,7 @@ def build_brand_index(inventory_rows):
     return brand_by_sku
 
 
-def _opt_num(raw, digits=None):
+def _opt_num(raw: Any, digits: int | None = None) -> str:
     """三态保留：缺值或不可解析文本返回空串（待核），显式 0 保留为 '0'，严禁把缺失成本捏造为 0。"""
     if raw in (None, ""):
         return ""
@@ -370,7 +390,9 @@ def _opt_num(raw, digits=None):
     return fmt_num(parsed, digits) if digits is not None else fmt_num(parsed)
 
 
-def transform_sales(rows, inventory_rows):
+def transform_sales(
+    rows: list[dict[str, str]], inventory_rows: list[dict[str, str]],
+) -> list[dict[str, Any]]:
     brand_by_sku = build_brand_index(inventory_rows)
     out = []
     for row in rows:
@@ -423,7 +445,7 @@ def transform_sales(rows, inventory_rows):
     return out
 
 
-def transform_inventory(rows):
+def transform_inventory(rows: list[dict[str, str]]) -> list[dict[str, str]]:
     out = []
     for row in rows:
         raw_qty = row.get("kcsl")
@@ -451,7 +473,7 @@ def transform_inventory(rows):
     return out
 
 
-def transform_stores(rows):
+def transform_stores(rows: list[dict[str, str]]) -> list[dict[str, str]]:
     out = []
     seen = set()
     for row in rows:
@@ -475,7 +497,7 @@ def transform_stores(rows):
     return out
 
 
-def redact_store_raw(rows):
+def redact_store_raw(rows: list[dict[str, str]]) -> list[dict[str, str]]:
     """客户资料原始响应里可能带地址、电话；落 raw 前先清掉。"""
     pii_markers = ("SHDZ", "DWDZ", "LXR", "SHDH", "PHONE", "TEL", "LXDH", "SJHM")
     redacted = []
@@ -488,7 +510,7 @@ def redact_store_raw(rows):
     return redacted
 
 
-def write_csv(path, columns, rows):
+def write_csv(path: str, columns: list[str], rows: list[dict[str, Any]]) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8-sig", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=columns, extrasaction="ignore")
@@ -496,15 +518,19 @@ def write_csv(path, columns, rows):
         writer.writerows(rows)
 
 
-def write_raw(name, rows):
+def write_raw(name: str, rows: list[Any]) -> None:
     path = os.path.join(RAW_DIR, name)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(rows, f, ensure_ascii=False, indent=2)
 
 
-def key_field_non_empty(rows_by_kind):
+def key_field_non_empty(
+    rows_by_kind: dict[str, list[dict[str, Any]]],
+) -> dict[str, dict[str, int]]:
     out = {}
-    columns_by_kind = {"sales": SALES_COLUMNS, "inventory": INVENTORY_COLUMNS, "stores": STORES_COLUMNS}
+    columns_by_kind = {
+        "sales": SALES_COLUMNS, "inventory": INVENTORY_COLUMNS, "stores": STORES_COLUMNS,
+    }
     for kind, fields in columns_by_kind.items():
         rows = rows_by_kind.get(kind, [])
         out[kind] = {
@@ -514,10 +540,14 @@ def key_field_non_empty(rows_by_kind):
     return out
 
 
-def build_contract_check(rows_by_kind, raw_counts, dry_run):
+def build_contract_check(
+    rows_by_kind: dict[str, list[dict[str, Any]]], raw_counts: dict[str, int], dry_run: bool,
+) -> dict[str, Any]:
     blocking_errors = []
     warnings = []
-    standard_rows = {kind: len(rows_by_kind.get(kind, [])) for kind in ("sales", "inventory", "stores")}
+    standard_rows = {
+        kind: len(rows_by_kind.get(kind, [])) for kind in ("sales", "inventory", "stores")
+    }
     field_coverage = key_field_non_empty(rows_by_kind)
 
     for kind, count in standard_rows.items():
@@ -567,9 +597,17 @@ def build_contract_check(rows_by_kind, raw_counts, dry_run):
         "fact_support": fact_support,
         "metric_support": metric_support,
         "counting_basis": {
-            "standard_rows.sales": "助航 sales.csv 来自毛利明细表；金额和毛利沿用源表业务口径，缺退货/红冲口径时不得称为完整净销售",
-            "standard_rows.inventory": "inventory.csv 来自商品库存查询；库存是系统账面库存，未确认盘点前不得声称库存平衡准确",
-            "standard_rows.stores": "stores.csv 来自客户商资料；地址、联系人、电话在 raw 落地前脱敏",
+            "standard_rows.sales": (
+                "助航 sales.csv 来自毛利明细表；金额和毛利沿用源表业务口径，"
+                "缺退货/红冲口径时不得称为完整净销售"
+            ),
+            "standard_rows.inventory": (
+                "inventory.csv 来自商品库存查询；库存是系统账面库存，"
+                "未确认盘点前不得声称库存平衡准确"
+            ),
+            "standard_rows.stores": (
+                "stores.csv 来自客户商资料；地址、联系人、电话在 raw 落地前脱敏"
+            ),
             "raw.sales": raw_counts.get("sales", 0),
             "raw.inventory": raw_counts.get("inventory", 0),
             "raw.stores": raw_counts.get("stores", 0),
@@ -578,11 +616,21 @@ def build_contract_check(rows_by_kind, raw_counts, dry_run):
     }
 
 
-def write_contract_reports(rows_by_kind, raw_counts, dry_run, start_date, end_date):
+def write_contract_reports(
+    rows_by_kind: dict[str, list[dict[str, Any]]],
+    raw_counts: dict[str, int],
+    dry_run: bool,
+    start_date: str,
+    end_date: str,
+) -> dict[str, Any]:
     contract_check = build_contract_check(rows_by_kind, raw_counts, dry_run)
-    summary = {
+    summary: dict[str, Any] = {
         "time": datetime.now().isoformat(),
-        "status": "missing_business_data" if contract_check["contract_status"] == "blocked" else ("dry_run" if dry_run else "success"),
+        "status": (
+            "missing_business_data"
+            if contract_check["contract_status"] == "blocked"
+            else ("dry_run" if dry_run else "success")
+        ),
         "data_source": "zhuhang_erp",
         "start_date": start_date,
         "end_date": end_date,
@@ -598,17 +646,25 @@ def write_contract_reports(rows_by_kind, raw_counts, dry_run, start_date, end_da
         "llm_allowed_scopes": contract_check["llm_allowed_scopes"],
         "contract_check": contract_check,
         "raw_rows": raw_counts,
-        "standard_rows": {kind: len(rows_by_kind.get(kind, [])) for kind in ("sales", "inventory", "stores")},
-        "export_counts": {"sales": 0, "inventory": 0, "stores": 0} if dry_run else {kind: len(rows_by_kind.get(kind, [])) for kind in ("sales", "inventory", "stores")},
+        "standard_rows": {
+            kind: len(rows_by_kind.get(kind, [])) for kind in ("sales", "inventory", "stores")
+        },
+        "export_counts": {"sales": 0, "inventory": 0, "stores": 0}
+        if dry_run
+        else {
+            kind: len(rows_by_kind.get(kind, [])) for kind in ("sales", "inventory", "stores")
+        },
     }
-    with open(os.path.join(REPORTS_DIR, "zhuhang_refresh_summary.json"), "w", encoding="utf-8") as f:
+    with open(
+        os.path.join(REPORTS_DIR, "zhuhang_refresh_summary.json"), "w", encoding="utf-8"
+    ) as f:
         json.dump(summary, f, ensure_ascii=False, indent=2)
     with open(os.path.join(REPORTS_DIR, "zhuhang_contract_check.json"), "w", encoding="utf-8") as f:
         json.dump(contract_check, f, ensure_ascii=False, indent=2)
     return summary
 
 
-def main():
+def main() -> int:
     global DATA_DIR, RAW_DIR, REPORTS_DIR, CONFIG_FILE, LAST_REFRESH_FILE, LOG_FILE
     _PAGINATION_WARNINGS.clear()
     parser = argparse.ArgumentParser(description="助航 ERP 数据自动刷新")
@@ -633,7 +689,9 @@ def main():
     erp = cfg["zhuhang_erp"]
     base_url = (erp.get("base_url") or DEFAULT_BASE_URL).strip()
     if not base_url:
-        raise RuntimeError("配置缺少 zhuhang_erp.base_url（请通过 --host 或 SMB_ERP_HOST 指定助航 ERP 地址）")
+        raise RuntimeError(
+            "配置缺少 zhuhang_erp.base_url（请通过 --host 或 SMB_ERP_HOST 指定助航 ERP 地址）"
+        )
     validate_http_url(base_url, allow_http=True)
     days = args.days or int(cfg.get("fetch_days", 30))
     end_date = args.end_date or datetime.now().strftime("%Y-%m-%d")
@@ -656,12 +714,19 @@ def main():
     sales_rows = transform_sales(sales_raw, inventory_raw)
     inventory_rows = transform_inventory(inventory_raw)
     store_rows = transform_stores(stores_raw)
-    rows_by_kind = {"sales": sales_rows, "inventory": inventory_rows, "stores": store_rows}
-    raw_counts = {"sales": len(sales_raw), "inventory": len(inventory_raw), "stores": len(stores_raw)}
+    rows_by_kind: dict[str, list[dict[str, Any]]] = {
+        "sales": sales_rows, "inventory": inventory_rows, "stores": store_rows,
+    }
+    raw_counts = {
+        "sales": len(sales_raw), "inventory": len(inventory_raw), "stores": len(stores_raw),
+    }
     summary = write_contract_reports(rows_by_kind, raw_counts, args.dry_run, start_date, end_date)
 
     if args.dry_run:
-        log(f"DRY-RUN: sales={len(sales_rows)} inventory={len(inventory_rows)} stores={len(store_rows)}")
+        log(
+            f"DRY-RUN: sales={len(sales_rows)} inventory={len(inventory_rows)} "
+            f"stores={len(store_rows)}"
+        )
         log(f"DRY-RUN: contract_status={summary['contract_status']}")
         return 0
 

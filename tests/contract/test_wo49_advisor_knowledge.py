@@ -368,7 +368,8 @@ def test_k10_facts_scoped_by_store_as_of_and_sku(admin_engine, as_role, seed) ->
         # 3) 截数放宽到 9 月 -> 两条按确认时间倒序。
         both = _fact_items(s, t, as_of=date(2026, 9, 30), store_id=str(cid_east))
         assert len(both) == 2
-        assert "9月巡店" in both[0].summary and "8月巡店" in both[1].summary
+        assert "9月巡店" in both[0].summary
+        assert "8月巡店" in both[1].summary
 
         # 4) 相关 SKU 收窄：SKU-COLA 命中 8 月条目，其余 SKU 记录剔除。
         cola = _fact_items(s, t, as_of=date(2026, 9, 30), store_id=str(cid_east), sku_id="SKU-COLA")

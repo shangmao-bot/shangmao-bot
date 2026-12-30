@@ -196,7 +196,8 @@ def test_stage2_end_to_end_rules_scenarios_workbench_and_roles(
         rc["rule_spec"] for rc in ddata["rule_candidates"] if rc["link_type"] == "SETTLES_DOCUMENT"
     )
     pvproc = _cli(cfg, "ontology", "preview-rule", json.dumps(rule_spec), "--tenant", t, "--json")
-    assert pvproc.returncode == 0 and json.loads(pvproc.stdout)["matched_count"] == 1
+    assert pvproc.returncode == 0
+    assert json.loads(pvproc.stdout)["matched_count"] == 1
     crproc = _cli(
         cfg,
         "ontology",
@@ -236,7 +237,8 @@ def test_stage2_end_to_end_rules_scenarios_workbench_and_roles(
 
     # 3. 兼容旧页面 inventory / settlement + 本体覆盖度地图 + 4 个新 L2/L3 预置场景均可渲染
     home_html = client.get("/", headers=hdr).text
-    assert "/?page=_ontology" in home_html and "本体覆盖度地图" in home_html
+    assert "/?page=_ontology" in home_html
+    assert "本体覆盖度地图" in home_html
     cov_resp = client.get("/?page=_ontology", headers=hdr)
     assert cov_resp.status_code == 200
     assert "本体覆盖度与数据摘要" in cov_resp.text
@@ -255,9 +257,11 @@ def test_stage2_end_to_end_rules_scenarios_workbench_and_roles(
         assert resp.status_code == 200, page
 
     st_html = client.get("/?page=settlement_trace", headers=hdr).text
-    assert "20000" in st_html and "1500" in st_html
+    assert "20000" in st_html
+    assert "1500" in st_html
     ml_html = client.get("/?page=brand_margin_ledger", headers=hdr).text
-    assert "青禾厂家" in ml_html and "已冲减成本=300分" in ml_html
+    assert "青禾厂家" in ml_html
+    assert "已冲减成本=300分" in ml_html
 
     # 4. /d 签名原单下钻单次使用（200 -> 410）
     links = re.findall(r"/d\?doc=evidence(?:%3A|:)[^'\"]+", st_html)
@@ -379,7 +383,8 @@ def test_wo26_trial_generator_mapping_dir_and_weak_model_cli(seed, tmp_path: Pat
         == 0
     )
     rep = _cli(cfg, "ontology", "replay-quarantine", "--tenant", t)
-    assert rep.returncode == 0 and '"resolved": 6' in rep.stdout
+    assert rep.returncode == 0
+    assert '"resolved": 6' in rep.stdout
 
     # 4. discover 给出 suggested_rule_id；缺 --evidence 必拒；省去 rule_id 自动沿用建议 ID
     dlinks = json.loads(

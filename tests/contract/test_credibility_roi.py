@@ -142,11 +142,17 @@ def test_single_day_gap_all_windows(seed, as_role, tmp_path, monkeypatch, domain
     assert report.health_status == "not_computable_incomplete_coverage"
     assert any(day in line for line in report.disclosures)
     data, reply = _tool(w, tmp_path)
-    assert data["roi_status"] != "ok" and data["roi_pct"] is None
-    assert data["benefit_cents"] is None and data["investment_cents"] == 1000
-    assert day in reply and "待核" in reply and "已核算" not in reply and "0%" not in reply
+    assert data["roi_status"] != "ok"
+    assert data["roi_pct"] is None
+    assert data["benefit_cents"] is None
+    assert data["investment_cents"] == 1000
+    assert day in reply
+    assert "待核" in reply
+    assert "已核算" not in reply
+    assert "0%" not in reply
     route = _http(w, tmp_path, monkeypatch, "2026-11-08")
-    assert route["health_status"] == report.health_status and route["roi"] is None
+    assert route["health_status"] == report.health_status
+    assert route["roi"] is None
     assert route["roi_pct"] is None
 
 
@@ -157,10 +163,14 @@ def test_pending_fees_do_not_close(seed, as_role, tmp_path, monkeypatch, case):
     assert report.roi is None
     assert report.health_status == "not_computable_unverified_fees"
     data, reply = _tool(w, tmp_path)
-    assert data["roi_status"] == "insufficient_cost_evidence" and data["investment_cents"] is None
-    assert data["roi_pct"] is None and "待核" in reply and "已核算" not in reply
+    assert data["roi_status"] == "insufficient_cost_evidence"
+    assert data["investment_cents"] is None
+    assert data["roi_pct"] is None
+    assert "待核" in reply
+    assert "已核算" not in reply
     route = _http(w, tmp_path, monkeypatch, "2026-11-08")
-    assert route["health_status"] == report.health_status and route["roi_pct"] is None
+    assert route["health_status"] == report.health_status
+    assert route["roi_pct"] is None
 
 
 def test_covered_zero_review_is_real(seed, as_role, tmp_path):
@@ -168,25 +178,32 @@ def test_covered_zero_review_is_real(seed, as_role, tmp_path):
     report = _direct(w, as_role)
     assert report.roi == Decimal("-1.2")
     assert (
-        report.review.gross_profit_cents == 0 and report.review_uplift_gross_profit_cents == -1200
+        report.review.gross_profit_cents == 0
+    )
+    assert (
+        report.review_uplift_gross_profit_cents == -1200
     )
     data, reply = _tool(w, tmp_path)
-    assert Decimal(data["roi_pct"]) == -120 and "已核算" in reply
+    assert Decimal(data["roi_pct"]) == -120
+    assert "已核算" in reply
 
 
 def test_pending_return_header_not_a_confirmed_deduction(seed, as_role, tmp_path):
     w = _world(seed, as_role, gap="pending")
     report = _direct(w, as_role)
     assert report.health_status == "not_computable_incomplete_coverage"
-    assert report.review.missing_cost_line_count == 0 and report.review.net_sales_cents == 8000
+    assert report.review.missing_cost_line_count == 0
+    assert report.review.net_sales_cents == 8000
     data, reply = _tool(w, tmp_path)
-    assert data["roi_pct"] is None and "2026-11-08" in reply
+    assert data["roi_pct"] is None
+    assert "2026-11-08" in reply
 
 
 def test_uncovered_full_return_still_pending(seed, as_role, tmp_path):
     w = _world(seed, as_role, gap="all", ret=8)
     data, reply = _tool(w, tmp_path)
-    assert data["roi_pct"] is None and "已核算" not in reply
+    assert data["roi_pct"] is None
+    assert "已核算" not in reply
 
 
 @pytest.mark.parametrize(("ret", "pct"), [(0, 200), (8, -120), (3, 80), (5, 0)])
@@ -200,7 +217,9 @@ def test_covered_roi_control_whole_chain(seed, as_role, tmp_path, monkeypatch, r
     assert report.self_funded_net_investment_cents == 1000 == data["investment_cents"]
     assert report.roi == Decimal(route["roi"]) == Decimal(uplift) / 1000
     assert Decimal(data["roi_pct"]) == pct == Decimal(route["roi_pct"])
-    assert data["roi_status"] == "ok" and not data["missing_evidence"] and "已核算" in reply
+    assert data["roi_status"] == "ok"
+    assert not data["missing_evidence"]
+    assert "已核算" in reply
 
 
 @pytest.mark.parametrize(
@@ -223,19 +242,25 @@ def test_other_blockers_whole_chain(
     route = _http(w, tmp_path, monkeypatch, asof)
     assert route["roi_status"] == data["roi_status"] == report.roi_status
     assert route["missing_evidence"] == data["missing_evidence"] == report.missing_evidence
-    assert report.roi is None and route["roi"] is None and route["roi_pct"] is None
+    assert report.roi is None
+    assert route["roi"] is None
+    assert route["roi_pct"] is None
     assert (
         route["health_status"]
         == data["engine_status"]
         == report.health_status
         == f"not_computable_{status}"
     )
-    assert data["roi_status"] != "ok" and data["roi_pct"] is None
-    assert "待核" in reply and "已核算" not in reply and "0%" not in reply
+    assert data["roi_status"] != "ok"
+    assert data["roi_pct"] is None
+    assert "待核" in reply
+    assert "已核算" not in reply
+    assert "0%" not in reply
     if gap == "reverse":
         assert _direct(w, as_role, "2026-11-08").roi == Decimal("2")
     if gap == "all":
-        assert data["benefit_cents"] is None and data["investment_cents"] == 1000
+        assert data["benefit_cents"] is None
+        assert data["investment_cents"] == 1000
 
 
 def test_missing_scope_even_with_fees_and_full_coverage(seed, as_role, tmp_path):
@@ -243,7 +268,8 @@ def test_missing_scope_even_with_fees_and_full_coverage(seed, as_role, tmp_path)
     args = _roi_args(w)
     del args["product_ids"], args["customer_ids"]
     d = _toolset(w["tenant_id"], "boss", tmp_path).get_roi_analysis(**args)["data"]
-    assert d["roi_status"] == "scope_mismatch" and d["roi_pct"] is None
+    assert d["roi_status"] == "scope_mismatch"
+    assert d["roi_pct"] is None
 
 
 @pytest.mark.parametrize(("status", "pct"), [("ok", None), ("insufficient_benefit_evidence", 0)])
@@ -251,7 +277,9 @@ def test_contradictory_status_cannot_claim_calculated(status, pct):
     digest = _synthesize_conversational_tool_digest(
         [("get_roi_analysis", {"data": {"roi_status": status, "roi_pct": pct}}, ())], {}, "boss"
     )
-    assert "待核" in digest and "已核算" not in digest and "0%" not in digest
+    assert "待核" in digest
+    assert "已核算" not in digest
+    assert "0%" not in digest
 
 
 @pytest.mark.parametrize("review_zero", [False, True])
@@ -285,11 +313,13 @@ def test_uncovered_campaign_zero_still_locks(seed, as_role):
         )
         s.commit()
     locked = _direct(w, as_role, "2026-11-08")
-    assert locked.roi is None and locked.health_status == "not_computable_empty_window"
+    assert locked.roi is None
+    assert locked.health_status == "not_computable_empty_window"
 
 
 def test_not_due_review_zero_reports_not_due(seed, as_role):
     """复盘期未到期且无订单报 review_not_due，而非误报 empty_window。"""
     w = _world(seed, as_role, gap=("returns", "2026-11-08"), zero=True)
     not_due = _direct(w, as_role, "2026-11-05")
-    assert not_due.roi is None and not_due.health_status == "not_computable_review_not_due"
+    assert not_due.roi is None
+    assert not_due.health_status == "not_computable_review_not_due"

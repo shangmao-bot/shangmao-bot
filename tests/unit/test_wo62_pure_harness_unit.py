@@ -142,11 +142,13 @@ def test_breakeven_scenarios_supply_structured_grounds(tmp_path: Path) -> None:
         new_entries=poison_reg.entries,
     )
     res_bad = H.bind_and_mask_text("亏损 9999999.99 元", poison_pack)
-    assert res_bad.masked_count == 1 and "9999999.99" not in res_bad.text
+    assert res_bad.masked_count == 1
+    assert "9999999.99" not in res_bad.text
     digest = H._synthesize_conversational_tool_digest(
         [("expert_mcp_store_breakeven_and_sku_btkq", result, ())], {}, "boss"
     )
-    assert "双周配" in digest and "biweekly" not in digest
+    assert "双周配" in digest
+    assert "biweekly" not in digest
     assert "先止住负毛利倒挂" in digest
     assert "negative_gross_margin_must_stop_inversion_first" not in digest
 
@@ -218,7 +220,8 @@ def test_post_preflight_failure_returns_same_mode_tool_digest(
     assert "〔待核〕" in final["reply"]
     assert "9999999.99" not in final["reply"]
     ev_dump = json.dumps(final["answer_provenance"]["evidence_pack"], ensure_ascii=False)
-    assert "11987.9" in ev_dump and "3" in ev_dump
+    assert "11987.9" in ev_dump
+    assert "3" in ev_dump
 
     # shadow 保守回退开关仍保留同模式工具摘要兜底
     monkeypatch.setenv("SMB_HARNESS_CLAIM_EVIDENCE_MODE", "shadow")

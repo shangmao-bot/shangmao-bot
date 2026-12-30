@@ -23,7 +23,8 @@ def test_0033_privileges_and_force_rls_exact(admin_engine) -> None:
                 ),
                 {"tbl": tbl},
             ).one()
-            assert bool(row[0]) is True and bool(row[1]) is True
+            assert bool(row[0]) is True
+            assert bool(row[1]) is True
 
             # smb_app 保持 NOINHERIT 零直授
             assert not s.scalar(

@@ -299,7 +299,8 @@ def test_lot_conflict_discloses_risk_without_counting_all_stock(seed, as_role, t
         },
     )
     result = _import(seed, tmp_path)
-    assert result.ok and any("超过结存" in warning for warning in result.warnings)
+    assert result.ok
+    assert any("超过结存" in warning for warning in result.warnings)
     with as_role(seed.tenant_id, "boss-1", "boss") as s:
         report = evaluate_expiry_clearance(s, seed.tenant_id, as_of_date=date(2026, 11, 30))
         assert not report.sellable_near_expiry
@@ -327,7 +328,8 @@ def test_purchase_status_descriptions(seed, tmp_path):
         dict(po, doc_no="P3", po_status="上报中"),
     )
     result = _import(seed, tmp_path)
-    assert result.ok and "上报中" in "".join(result.warnings)
+    assert result.ok
+    assert "上报中" in "".join(result.warnings)
     with seed.session() as s:
         assert s.execute(
             text(
@@ -412,7 +414,8 @@ def test_generic_coverage_privacy_and_settlement(
         signoff = render_finance_signoff_markdown(result.report.to_dict())
         assert ("可供财务签收" in signoff) is full_controls
         if expected_cents and not full_controls:
-            assert "禁止整批签收" in signoff and "销售已核 / 退货待核 / 净销待核" in signoff
+            assert "禁止整批签收" in signoff
+            assert "销售已核 / 退货待核 / 净销待核" in signoff
         assert s.scalar(
             text("SELECT payload FROM raw_documents WHERE tenant_id=:t AND doc_type='customers'"),
             {"t": seed.tenant_id},

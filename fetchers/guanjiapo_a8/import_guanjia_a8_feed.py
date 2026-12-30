@@ -2,13 +2,6 @@
 """管家婆 A8 内网数据包归一化导入器（支持 --dry-run，防 Zip 炸弹与符号链接穿越）。"""
 from __future__ import annotations
 
-import sys as _smb_sys
-from pathlib import Path as _smb_Path
-
-_smb_shared = _smb_Path(__file__).resolve().parent.parent / "_shared"
-if _smb_shared.is_dir() and str(_smb_shared) not in _smb_sys.path:
-    _smb_sys.path.insert(0, str(_smb_shared))
-
 import argparse
 import csv
 import json
@@ -21,7 +14,11 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 
-from readonly_guard import write_secure_json
+_smb_shared = Path(__file__).resolve().parent.parent / "_shared"
+if _smb_shared.is_dir() and str(_smb_shared) not in sys.path:
+    sys.path.insert(0, str(_smb_shared))
+
+from readonly_guard import write_secure_json  # noqa: E402
 
 DATA_DIR = Path(os.environ.get("DEALER_DATA_DIR", "~/.dealer-data")).expanduser()
 RAW_DIR = DATA_DIR / "raw" / "guanjia_a8"
@@ -43,7 +40,10 @@ def find_feed_root(root: Path) -> Path:
         if all((path / name).is_file() for name in REQUIRED_FILES):
             candidates.append(path)
     if not candidates:
-        fail("没有找到 sales.csv / inventory.csv / stores.csv，请确认传入的是有效的管家婆 A8 数据包（.zip 或已解压目录）")
+        fail(
+            "没有找到 sales.csv / inventory.csv / stores.csv，"
+            "请确认传入的是有效的管家婆 A8 数据包（.zip 或已解压目录）"
+        )
     candidates.sort(key=lambda item: (item / "manifest.json").exists(), reverse=True)
     return candidates[0]
 
@@ -88,9 +88,8 @@ def safe_extract_zip(archive: zipfile.ZipFile, target_dir: Path) -> None:
                     break
                 total_written += len(chunk)
                 if total_written > MAX_ZIP_UNCOMPRESSED_BYTES:
-                    fail(
-                        f"安全拦截：zip 解压总大小超过 {MAX_ZIP_UNCOMPRESSED_BYTES // (1024 * 1024)}MB 上限"
-                    )
+                    limit_mb = MAX_ZIP_UNCOMPRESSED_BYTES // (1024 * 1024)
+                    fail(f"安全拦截：zip 解压总大小超过 {limit_mb}MB 上限")
                 dst.write(chunk)
 
 
@@ -187,10 +186,14 @@ def import_feed(source: Path, *, out_dir: Path | None = None, dry_run: bool = Fa
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="导入管家婆 A8 数据包（支持 --dry-run 与安全解压校验）")
+    parser = argparse.ArgumentParser(
+        description="导入管家婆 A8 数据包（支持 --dry-run 与安全解压校验）"
+    )
     parser.add_argument("--file", required=True, help="管家婆 A8 数据包 .zip 或已解压目录")
     parser.add_argument("--out-dir", default="", help="输出目录（默认读 DEALER_DATA_DIR）")
-    parser.add_argument("--dry-run", action="store_true", help="仅校验数据包结构与安全规则，不写入目录")
+    parser.add_argument(
+        "--dry-run", action="store_true", help="仅校验数据包结构与安全规则，不写入目录"
+    )
     args = parser.parse_args()
     out_dir = Path(args.out_dir).expanduser() if args.out_dir else None
     import_feed(Path(args.file).expanduser(), out_dir=out_dir, dry_run=args.dry_run)

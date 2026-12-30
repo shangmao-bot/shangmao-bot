@@ -221,7 +221,8 @@ def test_phase4c_alert_radar_im_brief_and_daily_patrol_integration(
         r_ops = query_alert_radar(s, ops, flt)
         assert contains_sensitive_keys(r_ops, "ops") == []
         ops_drops = [a for a in r_ops["active_alerts"] if a["category"] == "core_customer_drop"]
-        assert ops_drops and ops_drops[0]["growth_diagnosis"]["dual_path_summary"] is None
+        assert ops_drops
+        assert ops_drops[0]["growth_diagnosis"]["dual_path_summary"] is None
 
         brief_sales = build_group_brief(
             s,

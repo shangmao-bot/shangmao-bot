@@ -50,7 +50,9 @@ def _ask(client, question, **filters):
     return res.json()
 
 
-@pytest.mark.parametrize("days,start,amount", [(7, "2026-11-30", 120), (30, "2026-11-07", 150)])
+@pytest.mark.parametrize(
+    ("days", "start", "amount"), [(7, "2026-11-30", 120), (30, "2026-11-07", 150)]
+)
 def test_partial_month_question_matches_preset_and_ui(ledger, days, start, amount):
     from datetime import date, datetime
     from zoneinfo import ZoneInfo

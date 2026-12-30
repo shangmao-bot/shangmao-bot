@@ -349,7 +349,8 @@ def test_lakala_duplicate_header_blocked_and_partial_fulfillment_and_missing_cos
         r2 = run_file_import_connector(mpath, source_dir=b2_dir, tenant_id=t, session=s)
         assert r2.report.contract_status == "passed"
         r_dup = run_file_import_connector(mpath, source_dir=b1_dir, tenant_id=t, session=s)
-        assert r_dup.import_summary is not None and r_dup.import_summary.skipped_as_duplicate
+        assert r_dup.import_summary is not None
+        assert r_dup.import_summary.skipped_as_duplicate
 
     client = TestClient(create_app(config_dir=cfg, local_identity=(t, "boss-lk", "boss")))
     hdr = _auth("boss-lk", "lk-pass")

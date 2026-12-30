@@ -19,7 +19,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -107,7 +107,7 @@ class SyntheticLocalErpSource:
             raise ValueError("账号与密码不能为空")
         if ttl_seconds <= 0:
             raise ValueError("ttl_seconds 必须大于 0")
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         expires = now + timedelta(seconds=ttl_seconds)
         token = f"{_TOKEN_PREFIX}{secrets.token_hex(16)}"
         return TokenRecord(
@@ -338,7 +338,7 @@ class LocalDemoReadonlyClient:
         return StandardPackage(
             tenant_id=tenant_id,
             batch_hash=digest,
-            data_cutoff_at=datetime.now(timezone.utc).isoformat(),
+            data_cutoff_at=datetime.now(UTC).isoformat(),
             exporter_name=self.connector_id,
             tables=tables,
             source_system=self.connector_id,

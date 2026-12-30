@@ -325,7 +325,7 @@ def assert_sales_team_safe(
     rendered_payload: dict[str, Any],
 ) -> None:
     """对业务团队群（sales_team）推送执行二次扫雷：严禁任何成本/毛利/财务账泄露。"""
-    from shangmao.api.cockpit_auth import contains_sensitive_keys
+    from shangmao.auth.viewer import contains_sensitive_keys
 
     key_hits = sorted(
         set(
@@ -367,8 +367,8 @@ def build_group_brief(
     cockpit_base_url: str = "",
 ) -> GroupBriefContent:
     """在确定性只读数据库查询上构建高管群（executive）或业务群（sales_team）早晚报。"""
-    from shangmao.api.cockpit_auth import ViewerContext
     from shangmao.api.cockpit_queries import query_overview, resolve_filters
+    from shangmao.auth.viewer import ViewerContext
 
     base = (cockpit_base_url or os.getenv("SMB_PUBLIC_BASE_URL") or "").strip().rstrip("/")
     pc_url = f"{base}/cockpit" if base else ""

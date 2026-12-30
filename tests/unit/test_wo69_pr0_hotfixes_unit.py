@@ -246,9 +246,11 @@ def test_expert_mcp_blocked_before_ledger_tool_in_harness(
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content or b"{}")
-        for msg in body.get("messages") or []:
-            if msg.get("role") == "tool":
-                seen_tool_messages.append(str(msg.get("content") or ""))
+        seen_tool_messages.extend(
+            str(msg.get("content") or "")
+            for msg in body.get("messages") or []
+            if msg.get("role") == "tool"
+        )
         nxt = replies.pop(0) if replies else {"choices": [{"message": {"content": "完成"}}]}
         return httpx.Response(200, json=nxt, request=request)
 

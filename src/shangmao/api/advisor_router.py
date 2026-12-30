@@ -73,8 +73,11 @@ _DIALECT_AND_TYPO_MAP: tuple[tuple[str, str], ...] = (
     ("掉单", "客户流失"),
     ("停购", "客户流失"),
     ("不拿货", "客户流失"),
+    ("没拿货", "客户流失"),
     ("不进货", "客户流失"),
+    ("没进货", "客户流失"),
     ("不订货", "客户流失"),
+    ("没订货", "客户流失"),
     ("拿货", "采购进货"),
     ("进货", "采购进货"),
     ("订货", "采购进货"),
@@ -1126,12 +1129,19 @@ def _strip_polite_affixes(raw: str) -> tuple[str, bool]:
     return s, has_q
 
 
+_DIALECT_LOOKUP: dict[str, str] = dict(_DIALECT_AND_TYPO_MAP)
+_DIALECT_ONE_PASS_RE = re.compile(
+    "|".join(
+        re.escape(src)
+        for src, _ in sorted(_DIALECT_AND_TYPO_MAP, key=lambda pair: len(pair[0]), reverse=True)
+    )
+)
+
+
 def _normalize_dialect(text: str) -> str:
-    out = text
-    for src, dst in _DIALECT_AND_TYPO_MAP:
-        if src in out:
-            out = out.replace(src, dst)
-    return out
+    if not text:
+        return text
+    return _DIALECT_ONE_PASS_RE.sub(lambda m: _DIALECT_LOOKUP[m.group(0)], text)
 
 
 def _clause_forbids_remote_or_paid(clause: str) -> tuple[bool, bool, bool]:

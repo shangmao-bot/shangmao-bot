@@ -1,7 +1,9 @@
 """新经销生意参谋 — 输出格式化工具"""
 
+from typing import Any
 
-def fmt_money(val, prefix="¥"):
+
+def fmt_money(val: Any, prefix: str = "¥") -> str:
     """格式化金额：¥1,234,567.89"""
     try:
         v = float(val)
@@ -12,7 +14,7 @@ def fmt_money(val, prefix="¥"):
     return f"{prefix}{v:,.2f}"
 
 
-def fmt_pct(val, decimal=1):
+def fmt_pct(val: Any, decimal: int = 1) -> str:
     """格式化百分比：20.5%"""
     try:
         v = float(val)
@@ -21,7 +23,7 @@ def fmt_pct(val, decimal=1):
     return f"{v:.{decimal}f}%"
 
 
-def fmt_number(val, decimal=0):
+def fmt_number(val: Any, decimal: int = 0) -> str:
     """格式化数字：1,234"""
     try:
         v = float(val)
@@ -32,7 +34,7 @@ def fmt_number(val, decimal=0):
     return f"{v:,.{decimal}f}"
 
 
-def fmt_days(val):
+def fmt_days(val: Any) -> str:
     """格式化天数"""
     try:
         v = float(val)
@@ -41,7 +43,7 @@ def fmt_days(val):
     return f"{v:.0f}天"
 
 
-def trend_arrow(current, previous):
+def trend_arrow(current: Any, previous: Any) -> str:
     """趋势箭头"""
     try:
         c, p = float(current), float(previous)
@@ -54,7 +56,7 @@ def trend_arrow(current, previous):
     return "→"
 
 
-def trend_emoji(current, previous, higher_is_better=True):
+def trend_emoji(current: Any, previous: Any, higher_is_better: bool = True) -> str:
     """趋势表情：涨了好/坏"""
     try:
         c, p = float(current), float(previous)
@@ -67,7 +69,9 @@ def trend_emoji(current, previous, higher_is_better=True):
     return "➡️"
 
 
-def make_table(headers, rows, col_widths=None):
+def make_table(
+    headers: list[Any], rows: list[list[Any]], col_widths: list[int] | None = None
+) -> str:
     """生成文本表格
 
     Args:
@@ -90,13 +94,15 @@ def make_table(headers, rows, col_widths=None):
                     max_w = max(max_w, w)
             col_widths.append(min(max_w + 2, 30))
 
-    def pad_cell(text, width):
-        text = str(text)
-        cn_count = sum(1 for c in text if ord(c) > 127)
-        return text + " " * max(0, width - len(text) - cn_count)
+    def pad_cell(text: Any, width: int) -> str:
+        s = str(text)
+        cn_count = sum(1 for c in s if ord(c) > 127)
+        return s + " " * max(0, width - len(s) - cn_count)
 
     # 表头
-    header_line = "│ " + " │ ".join(pad_cell(h, col_widths[i]) for i, h in enumerate(headers)) + " │"
+    header_line = "│ " + " │ ".join(
+        pad_cell(h, col_widths[i]) for i, h in enumerate(headers)
+    ) + " │"
     sep = "├─" + "─┼─".join("─" * w for w in col_widths) + "─┤"
     top = "┌─" + "─┬─".join("─" * w for w in col_widths) + "─┐"
     bottom = "└─" + "─┴─".join("─" * w for w in col_widths) + "─┘"
@@ -113,7 +119,7 @@ def make_table(headers, rows, col_widths=None):
     return "\n".join(lines)
 
 
-def make_bar(label, value, max_value, width=30):
+def make_bar(label: str, value: Any, max_value: Any, width: int = 30) -> str:
     """生成文本进度条"""
     try:
         ratio = float(value) / float(max_value) if float(max_value) > 0 else 0
@@ -125,6 +131,6 @@ def make_bar(label, value, max_value, width=30):
     return f"{label} [{bar}] {fmt_pct(ratio * 100)}"
 
 
-def section_header(title, width=50):
+def section_header(title: str, width: int = 50) -> str:
     """生成章节标题"""
     return f"\n{'━' * width}\n  {title}\n{'━' * width}"

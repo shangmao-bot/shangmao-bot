@@ -102,7 +102,8 @@ def test_oversized_chunked_model_response_is_stopped_and_safely_redacted(
 
     final = final_of(events)
     serialized = json.dumps(final, ensure_ascii=False)
-    assert "响应" in final["disclosure"] and "上限" in final["disclosure"]
+    assert "响应" in final["disclosure"]
+    assert "上限" in final["disclosure"]
     assert _UPSTREAM_MARKER not in serialized
     assert stream.yielded_bytes <= _MODEL_RESPONSE_LIMIT_BYTES + chunk_size
     assert len(events) <= 2
@@ -124,7 +125,8 @@ def test_single_response_with_mass_tool_calls_returns_one_aggregate_error() -> N
     assert ts.calls == [], "单轮调用数超限必须零工具执行"
     assert [event["type"] for event in events] == ["status", "final"]
     final = final_of(events)
-    assert "单轮工具调用" in final["disclosure"] and "上限" in final["disclosure"]
+    assert "单轮工具调用" in final["disclosure"]
+    assert "上限" in final["disclosure"]
     assert final["tool_trace"] == []
     assert "mass_0" not in json.dumps(final, ensure_ascii=False)
 
@@ -176,7 +178,8 @@ def test_inflight_request_record_is_never_expired_by_ttl(
     body = AdvisorChatRequest(message="你好", request_id="turn_inflight_123")
 
     first, first_owner = cockpit_routes._claim_advisor_turn(viewer, request, body)
-    assert first is not None and first_owner
+    assert first is not None
+    assert first_owner
     first.created_at = time.monotonic() - cockpit_routes._ADVISOR_TURN_TTL_SECONDS - 1.0
     duplicate, duplicate_owner = cockpit_routes._claim_advisor_turn(viewer, request, body)
 
@@ -193,7 +196,7 @@ def test_request_id_length_boundaries(length: int, valid: bool) -> None:
     if valid:
         assert AdvisorChatRequest(message="你好", request_id=request_id).request_id == request_id
     else:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="request_id"):
             AdvisorChatRequest(message="你好", request_id=request_id)
 
 
@@ -201,5 +204,5 @@ def test_request_id_length_boundaries(length: int, valid: bool) -> None:
     "request_id", ["abcd efgh", "abcd/efgh", "abcd.efgh", "abcdefg!", "中文request"]
 )
 def test_request_id_rejects_illegal_characters(request_id: str) -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="request_id"):
         AdvisorChatRequest(message="你好", request_id=request_id)

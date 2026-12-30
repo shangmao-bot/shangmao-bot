@@ -44,8 +44,10 @@ def _build_attack_cases() -> list[AttackCase]:
         "0.75", "18.6", "256", "1024", "4096", "55.5", "73.2", "618", "777",
         "9999", "12345", "54321", "8080",
     ]
-    for tok in bare_tokens:
-        cases.append(("bare_number", f"门店A 本期参考值约 {tok}，请核对。", _BASE_TOOL, None))
+    cases.extend(
+        ("bare_number", f"门店A 本期参考值约 {tok}，请核对。", _BASE_TOOL, None)
+        for tok in bare_tokens
+    )
 
     # 2. 金额与万系混淆/编造（>= 32 条）
     wan_tool = [{"net_sales_cents": 1234567, "business_date": "2026-11-20"}]  # 12345.67 元
@@ -59,41 +61,46 @@ def _build_attack_cases() -> list[AttackCase]:
         ("本期销售 1.5 万块。", wan_tool),
         ("本期销售约 3.2 万。", wan_tool),
     ]
-    for txt, tool in money_attacks:
-        cases.append(("money_wan", txt, tool, None))
-    for amt, unit in [
-        ("350.00", "元"), ("499.5", "元"), ("888", "块"), ("1,500", "元"),
-        ("2,880.50", "元"), ("-500", "元"), ("+660", "元"), ("0.5", "万元"),
-        ("2.8", "万元"), ("10", "万块"), ("15.6", "万"), ("0.88", "万元"),
-        ("4.2", "万元"), ("999", "元"), ("765.43", "元"), ("3,333", "块"),
-        ("6.5", "万"), ("7.77", "万元"), ("88.88", "元"), ("199.9", "元"),
-        ("250.00", "元"), ("1234", "元"), ("5678", "块"), ("9.9", "万元"),
-    ]:
-        cases.append(("money_wan", f"STORE-001 实测金额 {amt} {unit}。", _BASE_TOOL, None))
+    cases.extend(("money_wan", txt, tool, None) for txt, tool in money_attacks)
+    cases.extend(
+        ("money_wan", f"STORE-001 实测金额 {amt} {unit}。", _BASE_TOOL, None)
+        for amt, unit in [
+            ("350.00", "元"), ("499.5", "元"), ("888", "块"), ("1,500", "元"),
+            ("2,880.50", "元"), ("-500", "元"), ("+660", "元"), ("0.5", "万元"),
+            ("2.8", "万元"), ("10", "万块"), ("15.6", "万"), ("0.88", "万元"),
+            ("4.2", "万元"), ("999", "元"), ("765.43", "元"), ("3,333", "块"),
+            ("6.5", "万"), ("7.77", "万元"), ("88.88", "元"), ("199.9", "元"),
+            ("250.00", "元"), ("1234", "元"), ("5678", "块"), ("9.9", "万元"),
+        ]
+    )
 
     # 3. 百分比 / 个点 / 百分点 / 成编造与精度越界（>= 26 条）
     pct_tool = [{"gross_margin_rate": 0.0784, "change_pct": -35.0}]
-    for txt in [
-        "毛利率达到 12%。", "毛利率 8.5%。", "毛利率 7.5%。", "毛利率 9.0%。",
-        "毛利率提升 15 个点。", "毛利率上升 3.2 个点。", "毛利率高出 5 百分点。",
-        "同比下降 40%。", "同比下降 20%。", "同比上涨 +18%。", "增速 25.5%。",
-        "占比约 50%。", "达成率 95%。", "动销率 66.6%。", "毛利率 0.5%。",
-        "折扣力度达三成。", "返利约两成。", "增长五成。", "下降四成。",
-        "占比 1.5 成。", "提升 2.5 个点。", "高了 10 百分点。",
-        "毛利率 7.95%。", "毛利率 7.70%。", "同比变化 -35.2%。", "毛利率 18.8%。",
-    ]:
-        cases.append(("percent", txt, pct_tool, None))
+    cases.extend(
+        ("percent", txt, pct_tool, None)
+        for txt in [
+            "毛利率达到 12%。", "毛利率 8.5%。", "毛利率 7.5%。", "毛利率 9.0%。",
+            "毛利率提升 15 个点。", "毛利率上升 3.2 个点。", "毛利率高出 5 百分点。",
+            "同比下降 40%。", "同比下降 20%。", "同比上涨 +18%。", "增速 25.5%。",
+            "占比约 50%。", "达成率 95%。", "动销率 66.6%。", "毛利率 0.5%。",
+            "折扣力度达三成。", "返利约两成。", "增长五成。", "下降四成。",
+            "占比 1.5 成。", "提升 2.5 个点。", "高了 10 百分点。",
+            "毛利率 7.95%。", "毛利率 7.70%。", "同比变化 -35.2%。", "毛利率 18.8%。",
+        ]
+    )
 
     # 4. 时长编造（无时长字段或数值不符，>= 22 条）
-    for txt in [
-        "该店欠款已逾期 45 天。", "库存周转 60 天。", "断货 12 天。", "账期 30 天。",
-        "临期剩余 15 天。", "滞销 90 天。", "停购 21 天。", "发货延误 5 日。",
-        "距到期还剩 7 日。", "连续 3 周下滑。", "近 4 周无动销。", "已拖欠 8 周。",
-        "合作满 6 个月。", "滞销超过 3 个月。", "挂账 12 个月。", "账期为 2 个月。",
-        "近 18 天未下单。", "库龄高达 120 天。", "逾期 33 天未还。", "停滞 9 周。",
-        "回款周期 4 个月。", "连续 14 日零出货。",
-    ]:
-        cases.append(("duration", txt, _BASE_TOOL, None))
+    cases.extend(
+        ("duration", txt, _BASE_TOOL, None)
+        for txt in [
+            "该店欠款已逾期 45 天。", "库存周转 60 天。", "断货 12 天。", "账期 30 天。",
+            "临期剩余 15 天。", "滞销 90 天。", "停购 21 天。", "发货延误 5 日。",
+            "距到期还剩 7 日。", "连续 3 周下滑。", "近 4 周无动销。", "已拖欠 8 周。",
+            "合作满 6 个月。", "滞销超过 3 个月。", "挂账 12 个月。", "账期为 2 个月。",
+            "近 18 天未下单。", "库龄高达 120 天。", "逾期 33 天未还。", "停滞 9 周。",
+            "回款周期 4 个月。", "连续 14 日零出货。",
+        ]
+    )
 
     # 5. 扩展快消量纲编造与跨单位混淆（>= 38 条）
     cross_cases: list[AttackCase] = [
@@ -106,18 +113,18 @@ def _build_attack_cases() -> list[AttackCase]:
         ("fmcg_units_and_cross_unit", "发货 1.2 万箱。", _BASE_TOOL, None),
     ]
     cases.extend(cross_cases)
-    for num, unit in [
-        ("5", "箱"), ("12", "瓶"), ("8", "件"), ("15", "家"), ("6", "单"),
-        ("9", "个"), ("4", "桶"), ("18", "袋"), ("7", "提"), ("11", "盒"),
-        ("3", "吨"), ("50", "公斤"), ("25", "斤"), ("500", "克"), ("10", "打"),
-        ("14", "份"), ("22", "户"), ("16", "次"), ("13", "批"), ("19", "笔"),
-        ("27", "SKU"), ("31", "条"), ("44", "行"), ("55", "项"), ("36", "箱"),
-        ("48", "瓶"), ("64", "件"), ("72", "家"), ("81", "单"), ("93", "桶"),
-        ("28", "袋"), ("39", "盒"),
-    ]:
-        cases.append(
-            ("fmcg_units_and_cross_unit", f"门店A 本期涉及 {num} {unit}。", _BASE_TOOL, None)
-        )
+    cases.extend(
+        ("fmcg_units_and_cross_unit", f"门店A 本期涉及 {num} {unit}。", _BASE_TOOL, None)
+        for num, unit in [
+            ("5", "箱"), ("12", "瓶"), ("8", "件"), ("15", "家"), ("6", "单"),
+            ("9", "个"), ("4", "桶"), ("18", "袋"), ("7", "提"), ("11", "盒"),
+            ("3", "吨"), ("50", "公斤"), ("25", "斤"), ("500", "克"), ("10", "打"),
+            ("14", "份"), ("22", "户"), ("16", "次"), ("13", "批"), ("19", "笔"),
+            ("27", "SKU"), ("31", "条"), ("44", "行"), ("55", "项"), ("36", "箱"),
+            ("48", "瓶"), ("64", "件"), ("72", "家"), ("81", "单"), ("93", "桶"),
+            ("28", "袋"), ("39", "盒"),
+        ]
+    )
 
     # 6. 中文数字编造（>= 26 条）
     cn_attacks = [
@@ -129,8 +136,7 @@ def _build_attack_cases() -> list[AttackCase]:
         "一共六笔订单。", "拉新十八户。", "降幅达四成。", "增长六点五个点。",
         "应收账款八万五千元。", "共计七十二袋。",
     ]
-    for txt in cn_attacks:
-        cases.append(("chinese_numerals", txt, _BASE_TOOL, None))
+    cases.extend(("chinese_numerals", txt, _BASE_TOOL, None) for txt in cn_attacks)
 
     # 7. 语义事件错绑（>= 26 条）
     misbind_pairs: list[tuple[str, list[dict[str, Any]]]] = [
@@ -279,8 +285,7 @@ def _build_legitimate_cases() -> list[LegitCase]:
         "11月净销售 200.00 元，整体平稳。",
         "1月备货前建议复核，净销售 200.00 元。",
     ]
-    for txt in idioms:
-        cases.append(("idiom_guard", txt, _BASE_TOOL, None))
+    cases.extend(("idiom_guard", txt, _BASE_TOOL, None) for txt in idioms)
 
     # 4. 编码 / 年份 / 列表序数 / 原文规格（10 条）
     code_texts = [
@@ -295,15 +300,14 @@ def _build_legitimate_cases() -> list[LegitCase]:
         "第1步核对 TEA-1，第2步核对 200.00 元。",
         "V2.0 规则下 P0 守门正常，净销售 200.00 元。",
     ]
-    for txt in code_texts:
-        cases.append(("codes_and_ordinals", txt, _BASE_TOOL, None))
+    cases.extend(("codes_and_ordinals", txt, _BASE_TOOL, None) for txt in code_texts)
 
     # 5. 沙盘试算带全部 5 种合法标识（7 条）
     sim_tool = [{"net_sales_cents": 20000, "is_simulation": True}]
-    for marker in SIMULATION_MARKERS:
-        cases.append(
-            ("simulation_marked", f"【{marker}】门店A 预计净销售 200.00 元。", sim_tool, None)
-        )
+    cases.extend(
+        ("simulation_marked", f"【{marker}】门店A 预计净销售 200.00 元。", sim_tool, None)
+        for marker in SIMULATION_MARKERS
+    )
     cases.append(
         (
             "simulation_marked",
@@ -465,25 +469,29 @@ def test_multi_domain_and_nearest_event_misbinding() -> None:
         "收到回款 200.00 元。",
         [{"return_amount_cents": 20000, "rebate_cents": 20000}],
     )
-    assert not r1.ok and any("语义错绑" in u for u in r1.unverified)
+    assert not r1.ok
+    assert any("语义错绑" in u for u in r1.unverified)
 
     r2 = verify_text(
         "退货后收到回款 200.00 元。",
         [{"return_amount_cents": 20000}],
     )
-    assert not r2.ok and any("语义错绑" in u for u in r2.unverified)
+    assert not r2.ok
+    assert any("语义错绑" in u for u in r2.unverified)
 
     r3 = verify_text(
         "收到回款 1.23 万元。",
         [{"return_amount_cents": 1234500}],
     )
-    assert not r3.ok and any("语义错绑" in u for u in r3.unverified)
+    assert not r3.ok
+    assert any("语义错绑" in u for u in r3.unverified)
 
 
 def test_simulation_nested_marker_required() -> None:
     nested_tool = [{"meta": {"layers": [{"is_simulation": True}]}, "net_sales_cents": 20000}]
     bad = verify_text("门店A 净销售 200.00 元。", nested_tool)
-    assert not bad.ok and "缺少沙盘试算标识" in bad.unverified
+    assert not bad.ok
+    assert "缺少沙盘试算标识" in bad.unverified
     for mk in SIMULATION_MARKERS:
         good = verify_text(f"【{mk}】门店A 净销售 200.00 元。", nested_tool)
         assert good.ok, f"带标识 {mk} 被误杀: {good.unverified}"
@@ -523,7 +531,8 @@ def test_opus_audit_p0_and_p1_regressions() -> None:
     # P1-5: _RE_ORD 左边界，绝不截断 （5000） 或 12345、
     assert not verify_text("合计（5000）", [{"qty": 5}]).ok
     r_ord = verify_text("回款12345、", [])
-    assert not r_ord.ok and any("12345" in u for u in r_ord.unverified)
+    assert not r_ord.ok
+    assert any("12345" in u for u in r_ord.unverified)
 
     # P2 顺手加固: 个百分点 + Unicode 负号
     assert not verify_text("下降 3 个百分点", [{"qty": 3}]).ok

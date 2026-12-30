@@ -22,7 +22,8 @@ pytestmark = pytest.mark.unit
 
 def _assert_valid_qr_structure(matrix: list[list[bool]]) -> None:
     size = len(matrix)
-    assert size >= 21 and (size - 17) % 4 == 0
+    assert size >= 21
+    assert (size - 17) % 4 == 0
     assert all(len(row) == size for row in matrix)
 
     # 校验三个角的 7x7 定位图形核心特征（外框全黑、内 3x3 中心全黑）
@@ -73,11 +74,12 @@ def test_offline_qr_svg_across_versions_and_zero_external_links() -> None:
         assert svg.endswith("</svg>")
         assert "<path d=" in svg
         svg_without_ns = svg.replace('xmlns="http://www.w3.org/2000/svg"', "")
-        assert "http://" not in svg_without_ns and "https://" not in svg_without_ns
+        assert "http://" not in svg_without_ns
+        assert "https://" not in svg_without_ns
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="不能为空"):
         encode_qr_matrix("")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="内容过长"):
         encode_qr_matrix("x" * 400)
 
 
@@ -90,30 +92,34 @@ def test_public_base_url_validation_and_persistence(
     assert validate_public_base_url("https://Bot.Example.COM/") == "https://bot.example.com"
     assert validate_public_base_url("https://bot.example.com:8443/") == "https://bot.example.com:8443"
 
-    for bad in (
-        "http://bot.example.com",
-        "https://localhost:8000",
-        "https://127.0.0.1:8000",
-        "https://192.168.1.20",
-        "https://10.0.0.5",
-        "https://bot.example.com/subpath",
-        "https://bot.example.com?x=1",
-        "https://user:pass@bot.example.com",
+    for bad, msg in (
+        ("http://bot.example.com", "必须使用 https://"),
+        ("https://localhost:8000", "本机回环或 .local"),
+        ("https://127.0.0.1:8000", "本机回环或 .local"),
+        ("https://192.168.1.20", "内网、CGNAT 或保留 IP"),
+        ("https://10.0.0.5", "内网、CGNAT 或保留 IP"),
+        ("https://bot.example.com/subpath", "不要带子路径"),
+        ("https://bot.example.com?x=1", "不要包含查询参数"),
+        ("https://user:pass@bot.example.com", "格式不合法"),
     ):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=msg):
             validate_public_base_url(bad)
 
     cfg0 = load_remote_access_config(tmp_path)
-    assert cfg0.public_base_url == "" and cfg0.source == "unset"
+    assert cfg0.public_base_url == ""
+    assert cfg0.source == "unset"
 
     cfg1 = save_remote_access_config("https://shop.example.org/", config_dir=tmp_path)
-    assert cfg1.public_base_url == "https://shop.example.org" and cfg1.source == "saved"
+    assert cfg1.public_base_url == "https://shop.example.org"
+    assert cfg1.source == "saved"
 
     hosts = build_lan_allowed_hosts(config_dir=tmp_path)
-    assert "127.0.0.1" in hosts and "shop.example.org" in hosts
+    assert "127.0.0.1" in hosts
+    assert "shop.example.org" in hosts
 
     cfg2 = save_remote_access_config("", config_dir=tmp_path)
-    assert cfg2.public_base_url == "" and cfg2.source == "unset"
+    assert cfg2.public_base_url == ""
+    assert cfg2.source == "unset"
 
 
 def test_remote_connectivity_check_blocks_ssrf_to_private_or_metadata_ips(

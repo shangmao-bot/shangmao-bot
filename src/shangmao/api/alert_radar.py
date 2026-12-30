@@ -21,7 +21,7 @@ import re
 import statistics
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
@@ -342,7 +342,7 @@ def _detect_core_customer_drops(
     hist_start = as_of - timedelta(days=180)
     sales_lines = COSTED_SALES_LINES_SQL if can_cost else "std_sales_order_lines"
     orig_sku_cost_cte = (
-        """,
+        f""",
             orig_sku_cost AS MATERIALIZED (
                 SELECT p.order_id,
                        l.product_id,
@@ -353,13 +353,13 @@ def _detect_core_customer_drops(
                            )
                        ) / NULLIF(SUM(l.base_qty), 0) AS orig_unit_cost
                 FROM prim p
-                JOIN {sl} l ON l.order_id = p.order_id
+                JOIN {sales_lines} l ON l.order_id = p.order_id
                 WHERE NOT l.is_free_gift
                   AND COALESCE(
                       NULLIF(l.cost_amount_cents, 0), NULLIF(l.unit_cost_cents, 0)
                   ) > 0
                 GROUP BY p.order_id, l.product_id
-            )""".format(sl=sales_lines)
+            )"""
         if can_cost
         else ""
     )
@@ -2145,7 +2145,7 @@ def execute_alert_action(
     if not clean_key or len(clean_key) > 180:
         raise ValueError("alert_key 不能为空且长度不得超过 180 字符")
 
-    now_iso = datetime.now(timezone.utc).isoformat()
+    now_iso = datetime.now(UTC).isoformat()
     if action == "reopen":
         session.execute(
             text(

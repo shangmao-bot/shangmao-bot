@@ -70,7 +70,8 @@ def test_login_rate_limiter_dual_dimension_and_proxy_ip(
         rl.record_failure(client_ip="192.168.1.50", username=f"u{idx}", now=100.0 + idx)
 
     dec_ip = rl.check(client_ip="192.168.1.50", username="fresh", now=120.0, check_db=False)
-    assert not dec_ip.allowed and dec_ip.retry_after_seconds > 0
+    assert not dec_ip.allowed
+    assert dec_ip.retry_after_seconds > 0
 
     # 默认 IP 阈值与账号阈值解耦：单账号 5 次失败只锁该账号，不误伤同 NAT 同事
     monkeypatch.delenv("SMB_LOGIN_MAX_IP_FAILURES", raising=False)

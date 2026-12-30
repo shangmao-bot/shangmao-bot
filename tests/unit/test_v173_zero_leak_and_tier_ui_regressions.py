@@ -62,9 +62,9 @@ def _encrypt_envelope(
     if is_v2:
         aad = (
             f"zhuoke-v2:{ctx.cloud_job_id}:{ctx.principal_id}:{actual_tier}:{settled_credits}"
-        ).encode("utf-8")
+        ).encode()
     else:
-        aad = f"zhuoke-v1:{ctx.cloud_job_id}".encode("utf-8")
+        aad = f"zhuoke-v1:{ctx.cloud_job_id}".encode()
     ct = AESGCM(key).encrypt(nonce, json.dumps(clear_obj, ensure_ascii=False).encode("utf-8"), aad)
     env: dict[str, Any] = {
         "alg": "X25519-HKDF-SHA256-AES256GCM",
@@ -255,5 +255,6 @@ def test_p01_fallback_cap_and_stale_messages_have_zero_score_numbers(
         tariff_standard=20,
         tariff_expert=50,
     )
-    assert ok is False and code == "daily_cap_exceeded"
+    assert ok is False
+    assert code == "daily_cap_exceeded"
     assert not _FORBIDDEN_SCORE_RE.search(msg), f"daily_cap_exceeded 泄露积分数字: {msg}"

@@ -78,8 +78,10 @@ def test_advisor_scope_and_signals_match_ledger(seed, monkeypatch) -> None:
         assert not ask("10月净销售是多少")["metrics"]
         assert not ask("2026-10-01净销售是多少")["metrics"]
         article = ask("临期库存怎么处理？请查新经销公司知识库，给出文章及出处。")
-        assert "没有检索" in article["reply"] and "出处" in article["reply"]
-        assert not article["metrics"] and not article["judgment_context"]
+        assert "没有检索" in article["reply"]
+        assert "出处" in article["reply"]
+        assert not article["metrics"]
+        assert not article["judgment_context"]
         for prompt in ("10月份的净销售额是多少", "10月为什么不赚钱"):
             missing = ask(prompt, filters={
                 "period_start": "2026-10-01", "period_end": "2026-11-01",
@@ -100,7 +102,8 @@ def test_advisor_scope_and_signals_match_ledger(seed, monkeypatch) -> None:
         assert named["metrics"] == manual["metrics"]
         assert "待处理风险" not in named["reply"]
         assert all("预警" not in row["label"] for row in named["metrics"])
-        assert not named["actions"] and not named["doc_refs"]
+        assert not named["actions"]
+        assert not named["doc_refs"]
         assert not named["judgment_context"]
         assert not any("风险" in row["label"] for row in named["suggestions"])
         prior = ask("那上个月呢", named)
@@ -109,7 +112,8 @@ def test_advisor_scope_and_signals_match_ledger(seed, monkeypatch) -> None:
         assert named["query_scope"]["category"] == "乳品"
         assert ask("继续", named)["metrics"] == manual["metrics"]
         unsupported = ask("9 月哪家门店退货金额最多？")
-        assert "暂不支持" in unsupported["reply"] and not unsupported["metrics"]
+        assert "暂不支持" in unsupported["reply"]
+        assert not unsupported["metrics"]
 
         ai_advisor.reset_advisor_rate_limits()
         # K09 / K10：不靠前端声明授权，旧客户端没有上下文就先澄清。
@@ -122,9 +126,11 @@ def test_advisor_scope_and_signals_match_ledger(seed, monkeypatch) -> None:
         assert "请补充" in ask("继续", first, previous_scope=False)["reply"]
         stock = ask("为什么缺货", first)
         assert stock["intent"] == "inventory_expiry"
-        assert "盛华连锁超市" in stock["reply"] and "仓库库存" in stock["reply"]
+        assert "盛华连锁超市" in stock["reply"]
+        assert "仓库库存" in stock["reply"]
         assert stock["query_scope"] == first["query_scope"]
-        assert not stock["metrics"] and not stock["judgment_context"]
+        assert not stock["metrics"]
+        assert not stock["judgment_context"]
         assert ask("为什么不赚钱", first)["intent"] == "business_health_diagnosis"
         first["query_scope"]["store_key"] = "not-a-real-store"
         assert "没有可见门店" in ask("继续", first)["reply"]
@@ -146,5 +152,7 @@ def test_advisor_scope_and_signals_match_ledger(seed, monkeypatch) -> None:
                     viewer_role="boss", mode=mode,
                 )
                 assert packet["business_posture"] == "unknown"
-                assert not packet["signal_facts"] and not facts and not entities
+                assert not packet["signal_facts"]
+                assert not facts
+                assert not entities
     ai_advisor.reset_advisor_rate_limits()

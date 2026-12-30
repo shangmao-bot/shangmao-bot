@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -97,7 +97,7 @@ def load_lakala_stores_and_reps(
                 if not s_name:
                     continue
                 s_code = (srec.get("store_id") or srec.get("customer_code") or "").strip()
-                store_key = add_customer(customers, s_name, s_code)
+                store_key = add_customer(customers, s_name, s_code, prefer_name=True)
                 stores_loaded_cnt += 1
                 s_area = (srec.get("area") or "").strip()
                 if s_area and store_key not in store_area_map:
@@ -116,7 +116,7 @@ def load_lakala_stores_and_reps(
                     if not s_name:
                         continue
                     s_code = str(srec.get("id") or srec.get("code") or "").strip()
-                    store_key = add_customer(customers, s_name, s_code)
+                    store_key = add_customer(customers, s_name, s_code, prefer_name=True)
                     stores_loaded_cnt += 1
                     s_area = str(srec.get("areaName") or srec.get("blockName") or "").strip()
                     if s_area and store_key not in store_area_map:
@@ -269,7 +269,7 @@ def load_lakala_promotions_and_assignments(
     assign_valid_from = (
         all_dates_for_assign[0]
         if all_dates_for_assign
-        else datetime.now(timezone.utc).date().isoformat()
+        else datetime.now(UTC).date().isoformat()
     )
     # 仅消费门店主档归属（rep_links_from_stores）并显式标注 erp_master；
     # 严禁将销售订单开单人混入 std_assignments（开单人改走 sales_orders.salesman_ref -> 伴生表）

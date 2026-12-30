@@ -96,7 +96,7 @@ def _baiyu_package(tenant: str) -> tuple[StandardPackage, dict[str, int]]:
     return pkg, {"net_cents": hand_net}
 
 
-@pytest.fixture()
+@pytest.fixture
 def qinghe(seed):
     pkg, expect = _qinghe_package(seed.tenant_id)
     with seed.session() as s:
@@ -122,7 +122,7 @@ def qinghe(seed):
     return seed.tenant_id, expect
 
 
-@pytest.fixture()
+@pytest.fixture
 def baiyu(seed):
     pkg, expect = _baiyu_package(seed.tenant_id)
     with seed.session() as s:
@@ -142,7 +142,8 @@ class TestQingheB2B:
                 reported_inventory_cents=0, reported_ar_cents=0,
             )
             net = next(c for c in report.checks if c.name == "net_sales")
-            assert net.matched and net.computed_cents == expect["net_cents"]
+            assert net.matched
+            assert net.computed_cents == expect["net_cents"]
 
     def test_region_trend_and_lead_ranking(self, qinghe, as_role):
         """片区趋势 GROUP BY 环比；防退化加权排序、降级线索不混排。"""
@@ -177,7 +178,8 @@ class TestQingheB2B:
             cnt_b = s.execute(text("SELECT count(*) FROM std_sales_orders")).scalar()
         with as_role(tenant, "boss-1", "boss") as s:
             cnt_all = s.execute(text("SELECT count(*) FROM std_sales_orders")).scalar()
-        assert cnt_a > 0 and cnt_b > 0
+        assert cnt_a > 0
+        assert cnt_b > 0
         assert cnt_a + cnt_b == cnt_all  # 两人加起来正好是全量，互不重叠
 
 

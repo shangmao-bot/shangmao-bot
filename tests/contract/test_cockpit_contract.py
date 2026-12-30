@@ -269,9 +269,11 @@ def test_wo28a_role_rls_penetration_and_metrics_consistency(
     oh = _auth("ops-1", "ck-pass")
     ops_boot = ops_client.get("/api/workbench/bootstrap", headers=oh).json()
     ops_tab_ids = {x["id"] for x in ops_boot["tabs"]}
-    assert "finance" not in ops_tab_ids and "expenses-roi" not in ops_tab_ids
+    assert "finance" not in ops_tab_ids
+    assert "expenses-roi" not in ops_tab_ids
     # ops 可见页签 9 -> 10（含 WO-58「商圈洞察」）
-    assert len(ops_boot["tabs"]) == 10 and "distill-insights" in ops_tab_ids
+    assert len(ops_boot["tabs"]) == 10
+    assert "distill-insights" in ops_tab_ids
     ops_ef = ops_client.get("/api/workbench/efficiency", headers=oh).json()
     assert "team_gross_profit_one_cents" not in ops_ef["data"]["team_kpi"]
     assert all("gross_profit_one_cents" not in r for r in ops_ef["data"]["rep_rows"])
@@ -520,9 +522,11 @@ def test_wo28b_l2_l3_views_permissions_and_reconcile(
     ful_sku = fin_client.get("/api/workbench/fulfillment?sku=SKU-A", headers=fh).json()
     assert ful_sku["data"]["kpi"]["ordered_base_qty"] == exp_ord == 36.0
     assert ful_sku["data"]["kpi"]["evidenced_shipped_base_qty"] == exp_ev_shp == 24.0
-    assert exp_shp is None and ful_sku["data"]["kpi"]["shipped_base_qty"] is None
+    assert exp_shp is None
+    assert ful_sku["data"]["kpi"]["shipped_base_qty"] is None
     assert ful_sku["data"]["kpi"]["signed_base_qty"] is None
-    assert exp_net is None and ful_sku["data"]["kpi"]["net_shipped_base_qty"] is None
+    assert exp_net is None
+    assert ful_sku["data"]["kpi"]["net_shipped_base_qty"] is None
     assert [u["doc_no"] for u in ful_sku["data"]["uncovered_orders"]] == ["SO-02"]
     assert ful["data"]["count_differences"][0]["difference"] == float(exp_cd[0]["difference"])
 

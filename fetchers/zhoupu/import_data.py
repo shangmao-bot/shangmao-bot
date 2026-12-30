@@ -1,15 +1,11 @@
 #!/usr/bin/env python3
 """数据导入脚本 — 解析 Excel/CSV 并标准化为统一格式"""
 
-
-import sys as _smb_sys
-from pathlib import Path as _smb_Path
-_smb_shared = _smb_Path(__file__).resolve().parent.parent / '_shared'
-if _smb_shared.is_dir() and str(_smb_shared) not in _smb_sys.path:
-    _smb_sys.path.insert(0, str(_smb_shared))
+from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import csv
 import hashlib
 import json
@@ -19,39 +15,67 @@ import re
 import shutil
 import ssl
 import sys
+import sys as _smb_sys
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from http.client import HTTPException
+from pathlib import Path as _smb_Path
+from typing import Any, Callable, Iterable, Sequence, cast
 from urllib import error, parse, request
+
+_smb_shared = _smb_Path(__file__).resolve().parent.parent / "_shared"
+if _smb_shared.is_dir() and str(_smb_shared) not in _smb_sys.path:
+    _smb_sys.path.insert(0, str(_smb_shared))
 
 _SSL_CTX = ssl.create_default_context()
 
 # 定位共享常量目录
 SKILL_DIR = os.path.dirname(os.path.abspath(__file__))
 
-from constants import (
-    DATA_DIR, RAW_DIR, CONFIG_FILE,
-    SALES_CSV, INVENTORY_CSV, STORES_CSV,
-    RECEIVABLES_CSV, PAYMENTS_CSV, PURCHASES_CSV, FEES_CSV, INVENTORY_MOVES_CSV,
-    SALES_COLUMNS, INVENTORY_COLUMNS, STORES_COLUMNS,
-    RECEIVABLES_COLUMNS, PAYMENTS_COLUMNS, PURCHASES_COLUMNS, FEES_COLUMNS,
-    INVENTORY_MOVES_COLUMNS,
+from constants import (  # noqa: E402
     COLUMN_ALIASES,
+    CONFIG_FILE,
+    DATA_DIR,
+    FEES_COLUMNS,
+    FEES_CSV,
+    INVENTORY_COLUMNS,
+    INVENTORY_CSV,
+    INVENTORY_MOVES_COLUMNS,
+    INVENTORY_MOVES_CSV,
+    PAYMENTS_COLUMNS,
+    PAYMENTS_CSV,
+    PURCHASES_COLUMNS,
+    PURCHASES_CSV,
+    RAW_DIR,
+    RECEIVABLES_COLUMNS,
+    RECEIVABLES_CSV,
+    SALES_COLUMNS,
+    SALES_CSV,
+    STORES_COLUMNS,
+    STORES_CSV,
 )
-from data_loader import ensure_dirs, save_csv, safe_float
-from readonly_guard import assert_readonly_request, redact_secrets, validate_http_url, write_secure_json
-
+from data_loader import ensure_dirs, safe_float, save_csv  # noqa: E402
+from readonly_guard import (  # noqa: E402
+    assert_readonly_request,
+    redact_secrets,
+    validate_http_url,
+    write_secure_json,
+)
 
 INVENTORY_COLUMNS = [*INVENTORY_COLUMNS, "expiry_lots"]
 SALES_COLUMNS = [
-    *SALES_COLUMNS, "source_base_qty", "source_base_unit", "source_cost_amount", "source_cost_price"
+    *SALES_COLUMNS,
+    "source_base_qty",
+    "source_base_unit",
+    "source_cost_amount",
+    "source_cost_price",
 ]
 
 DEFAULT_ZHOUPU_HOST = "https://portal.zhoupudata.com"
 
 
-def normalize_jwt(token):
+def normalize_jwt(token: str | None) -> str:
     """统一清理 Bearer 前缀。"""
     raw = (token or "").strip()
     if raw.lower().startswith("bearer "):
@@ -59,7 +83,7 @@ def normalize_jwt(token):
     return raw
 
 
-def is_placeholder_jwt(token):
+def is_placeholder_jwt(token: str | None) -> bool:
     """识别安装包里的占位 JWT。"""
     raw = normalize_jwt(token)
     if not raw:
@@ -69,7 +93,7 @@ def is_placeholder_jwt(token):
     return any(part.upper() == "PLACEHOLDER" for part in raw.split("."))
 
 
-def decode_jwt_payload(token):
+def decode_jwt_payload(token: str | None) -> dict[str, Any]:
     """解码 JWT payload（不验签，仅用于读取 cid/uid 等信息）"""
     token = normalize_jwt(token)
     if not token or "." not in token:
@@ -81,19 +105,20 @@ def decode_jwt_payload(token):
     payload += "=" * (-len(payload) % 4)
     try:
         raw = base64.urlsafe_b64decode(payload.encode("utf-8"))
-        return json.loads(raw.decode("utf-8"))
+        obj = json.loads(raw.decode("utf-8"))
     except Exception:
         return {}
+    return obj if isinstance(obj, dict) else {}
 
 
-def pick_first(d, keys, default=""):
+def pick_first(d: Any, keys: Sequence[str], default: Any = "") -> Any:
     """按候选字段顺序取值，支持大小写忽略"""
     if not isinstance(d, dict):
         return default
     for key in keys:
         if key in d and d[key] not in (None, ""):
             return d[key]
-    lower_map = {str(k).lower(): k for k in d.keys()}
+    lower_map = {str(k).lower(): k for k in d}
     for key in keys:
         src = lower_map.get(str(key).lower())
         if src is not None and d[src] not in (None, ""):
@@ -101,7 +126,7 @@ def pick_first(d, keys, default=""):
     return default
 
 
-def to_ymd(value):
+def to_ymd(value: Any) -> str:
     """将日期时间值转为 YYYY-MM-DD"""
     if value in (None, ""):
         return ""
@@ -137,22 +162,22 @@ def to_ymd(value):
     return text
 
 
-def write_csv_with_header(filepath, rows, fieldnames):
+def write_csv_with_header(
+    filepath: str | os.PathLike[str],
+    rows: Iterable[dict[str, Any]],
+    fieldnames: Sequence[str],
+) -> None:
     """即使 rows 为空也写表头，并通过原子临时文件落 0600 权限（防 0644 竞争窗口与符号链接写入）。"""
     import secrets as _secrets
 
     parent = os.path.dirname(os.path.abspath(filepath))
     os.makedirs(parent, exist_ok=True)
-    try:
+    with contextlib.suppress(OSError):
         os.chmod(parent, 0o700)
-    except OSError:
-        pass
     if os.path.islink(filepath):
         raise RuntimeError(f"安全拦截：拒绝向符号链接写入数据文件 {filepath}")
 
-    tmp_path = os.path.join(
-        parent, f".{os.path.basename(filepath)}.{_secrets.token_hex(6)}.tmp"
-    )
+    tmp_path = os.path.join(parent, f".{os.path.basename(filepath)}.{_secrets.token_hex(6)}.tmp")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
@@ -164,10 +189,8 @@ def write_csv_with_header(filepath, rows, fieldnames):
             if rows:
                 writer.writerows(rows)
             f.flush()
-        try:
+        with contextlib.suppress(OSError):
             os.chmod(tmp_path, 0o600)
-        except OSError:
-            pass
         os.replace(tmp_path, filepath)
     except Exception:
         try:
@@ -178,7 +201,7 @@ def write_csv_with_header(filepath, rows, fieldnames):
         raise
 
 
-def load_existing_config():
+def load_existing_config() -> dict[str, Any]:
     """读取现有配置，避免导入后把 JWT 等运行配置覆盖掉。"""
     if not os.path.exists(CONFIG_FILE):
         return {}
@@ -193,17 +216,26 @@ def load_existing_config():
 class ZhoupuClient:
     """舟谱 API 客户端（JWT 鉴权）"""
 
-    def __init__(self, jwt_token, cid=None, uid=None, host=DEFAULT_ZHOUPU_HOST, env_a=""):
+    def __init__(
+        self,
+        jwt_token: str | None,
+        cid: str | None = None,
+        uid: str | None = None,
+        host: str = DEFAULT_ZHOUPU_HOST,
+        env_a: str = "",
+    ) -> None:
         self.jwt_token = normalize_jwt(jwt_token)
         if is_placeholder_jwt(self.jwt_token):
-            raise RuntimeError("当前配置里的舟谱 JWT 还是占位值，请先运行：uv run smb fetch login zhoupu")
+            raise RuntimeError(
+                "当前配置里的舟谱 JWT 还是占位值，请先运行：uv run smb fetch login zhoupu"
+            )
         validate_http_url(host, allowed_hosts=("zhoupudata.com",), allow_http=False)
         self.host = host.rstrip("/")
         self.cid = cid
         self.uid = uid
         self.env_a = env_a
 
-    def _headers(self):
+    def _headers(self) -> dict[str, str]:
         headers = {
             "Authorization": f"Bearer {self.jwt_token}",
             "Content-Type": "application/json;charset=UTF-8",
@@ -226,15 +258,15 @@ class ZhoupuClient:
 
     def request_json(
         self,
-        method,
-        path,
-        data=None,
-        params=None,
+        method: str,
+        path: str,
+        data: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
         *,
-        max_retries=5,
-        base_backoff=1.5,
-        sleep_fn=time.sleep,
-    ):
+        max_retries: int = 5,
+        base_backoff: float = 1.5,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> tuple[dict[str, Any], int]:
         """发送只读 HTTP 请求并返回 JSON，对 429/502/503/504 及瞬时断链自动指数退避重试。"""
         url = path if path.startswith("http") else f"{self.host}{path}"
         if params:
@@ -282,11 +314,14 @@ class ZhoupuClient:
                 except Exception:
                     retry_after = None
                 if status in self._RETRYABLE_STATUSES and attempt < attempts:
-                    delay = retry_after if retry_after is not None else min(
-                        25.0, base_backoff * (2 ** (attempt - 1))
+                    delay = (
+                        retry_after
+                        if retry_after is not None
+                        else min(25.0, base_backoff * (2 ** (attempt - 1)))
                     )
                     print(
-                        f"  ⏳ 舟谱接口瞬时限流/繁忙（HTTP {status}），{delay:.1f}s 后自动重试（第 {attempt}/{attempts - 1} 次）...",
+                        f"  ⏳ 舟谱接口瞬时限流/繁忙（HTTP {status}），{delay:.1f}s 后自动重试"
+                        f"（第 {attempt}/{attempts - 1} 次）...",
                         file=sys.stderr,
                         flush=True,
                     )
@@ -297,7 +332,8 @@ class ZhoupuClient:
                 if attempt < attempts:
                     delay = min(25.0, base_backoff * (2 ** (attempt - 1)))
                     print(
-                        f"  ⏳ 舟谱网络瞬时抖动（{type(e).__name__}），{delay:.1f}s 后自动重试（第 {attempt}/{attempts - 1} 次）...",
+                        f"  ⏳ 舟谱网络瞬时抖动（{type(e).__name__}），{delay:.1f}s 后自动重试"
+                        f"（第 {attempt}/{attempts - 1} 次）...",
                         file=sys.stderr,
                         flush=True,
                     )
@@ -307,11 +343,14 @@ class ZhoupuClient:
 
             if status in self._RETRYABLE_STATUSES:
                 if attempt < attempts:
-                    delay = retry_after if retry_after is not None else min(
-                        25.0, base_backoff * (2 ** (attempt - 1))
+                    delay = (
+                        retry_after
+                        if retry_after is not None
+                        else min(25.0, base_backoff * (2 ** (attempt - 1)))
                     )
                     print(
-                        f"  ⏳ 舟谱接口瞬时繁忙（HTTP {status}），{delay:.1f}s 后自动重试（第 {attempt}/{attempts - 1} 次）...",
+                        f"  ⏳ 舟谱接口瞬时繁忙（HTTP {status}），{delay:.1f}s 后自动重试"
+                        f"（第 {attempt}/{attempts - 1} 次）...",
                         file=sys.stderr,
                         flush=True,
                     )
@@ -331,7 +370,7 @@ class ZhoupuClient:
         raise RuntimeError(f"舟谱接口多次重试仍失败: {last_err or url}")
 
     @staticmethod
-    def extract_records(resp):
+    def extract_records(resp: Any) -> tuple[list[Any], int]:
         """从常见分页结构中提取 records 和 total"""
         if not isinstance(resp, dict):
             return [], 0
@@ -346,7 +385,7 @@ class ZhoupuClient:
         if not isinstance(container, dict):
             return [], 0
 
-        records = []
+        records: list[Any] = []
         for key in ("records", "rows", "list", "items"):
             if isinstance(container.get(key), list):
                 records = container.get(key) or []
@@ -368,7 +407,7 @@ class ZhoupuClient:
         return records, total
 
     @staticmethod
-    def _extract_server_page_size(resp):
+    def _extract_server_page_size(resp: Any) -> int:
         """提取服务端响应中显式回传的分页大小（用于识别服务端页长上限钳制）。"""
         if not isinstance(resp, dict):
             return 0
@@ -386,14 +425,20 @@ class ZhoupuClient:
             return 0
         return sz if sz > 0 else 0
 
-    def fetch_paged(self, path, base_payload, page_size=200, name="接口"):
+    def fetch_paged(
+        self,
+        path: str,
+        base_payload: dict[str, Any] | None,
+        page_size: int = 200,
+        name: str = "接口",
+    ) -> list[Any]:
         """分页拉全量 records（默认每页 200 条，防服务端页长钳制与整页 SHA-256 重复熔断）"""
-        all_records = []
+        all_records: list[Any] = []
         page = 1
         req_page_size = max(1, int(page_size or 200))
         effective_page_size = req_page_size
         observed_total = 0
-        last_signature = None
+        last_signature: str | None = None
 
         while page <= 500:
             payload = dict(base_payload or {})
@@ -402,7 +447,7 @@ class ZhoupuClient:
             payload["pageSize"] = req_page_size
             payload["size"] = req_page_size
 
-            resp = {}
+            resp: dict[str, Any] = {}
             status = 0
             for page_try in range(1, 4):
                 resp, status = self.request_json("POST", path, data=payload)
@@ -416,7 +461,8 @@ class ZhoupuClient:
                 if is_transient_code and page_try < 3:
                     wait_s = 2.0 * page_try
                     print(
-                        f"  ⏳ {name} 第 {page} 页服务端瞬时异常（code={code}），{wait_s:.1f}s 后重试（第 {page_try}/2 次）...",
+                        f"  ⏳ {name} 第 {page} 页服务端瞬时异常（code={code}），"
+                        f"{wait_s:.1f}s 后重试（第 {page_try}/2 次）...",
                         file=sys.stderr,
                         flush=True,
                     )
@@ -432,7 +478,11 @@ class ZhoupuClient:
             server_sz = self._extract_server_page_size(resp)
             if 0 < server_sz < effective_page_size:
                 effective_page_size = server_sz
-            elif page == 1 and observed_total > len(records) and 0 < len(records) < effective_page_size:
+            elif (
+                page == 1
+                and observed_total > len(records)
+                and 0 < len(records) < effective_page_size
+            ):
                 effective_page_size = len(records)
 
             print(f"  {name} 第{page}页: {len(records)} 条", flush=True)
@@ -444,7 +494,8 @@ class ZhoupuClient:
             ):
                 total_txt = f" / 共 {observed_total} 条" if observed_total else ""
                 print(
-                    f"[舟谱抓取] {name} 第 {page} 页（本段已拉 {len(all_records) + len(records)} 条{total_txt}）",
+                    f"[舟谱抓取] {name} 第 {page} 页（本段已拉 {len(all_records) + len(records)} 条"
+                    f"{total_txt}）",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -480,7 +531,8 @@ class ZhoupuClient:
 
         if observed_total > 0 and len(all_records) < observed_total:
             print(
-                f"  ⚠️ 警告：{name} 已收 {len(all_records)}/{observed_total} 条，少于服务端声明总数，请复核是否发生截断",
+                f"  ⚠️ 警告：{name} 已收 {len(all_records)}/{observed_total} 条，"
+                "少于服务端声明总数，请复核是否发生截断",
                 file=sys.stderr,
                 flush=True,
             )
@@ -488,10 +540,12 @@ class ZhoupuClient:
         return all_records
 
 
-def build_goods_index(goods_records):
+def build_goods_index(
+    goods_records: Iterable[Any],
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
     """构建商品索引，补全 category/brand/基本单位成本（绝不把箱/包装进价混作基本单位成本）"""
-    by_id = {}
-    by_name = {}
+    by_id: dict[str, dict[str, Any]] = {}
+    by_name: dict[str, dict[str, Any]] = {}
     for g in goods_records:
         gid = pick_first(g, ("goodsId", "id", "skuId", "articleNumber", "barcode"), "")
         name = pick_first(g, ("goodsName", "name", "skuName"), "")
@@ -512,7 +566,7 @@ def build_goods_index(goods_records):
             if bc_bad:
                 raise ValueError(f"商品档案进价格式非法: {raw_base_cost!r}")
             base_cost = float(parsed_bc) if parsed_bc is not None else 0.0
-        item = {
+        item: dict[str, Any] = {
             "sku_id": str(gid) if gid not in (None, "") else "",
             "sku_name": str(name) if name not in (None, "") else "",
             "category": str(pick_first(g, ("goodsTypeName", "categoryName", "category"), "") or ""),
@@ -527,7 +581,7 @@ def build_goods_index(goods_records):
     return by_id, by_name
 
 
-def _clean_number_strict(val):
+def _clean_number_strict(val: Any) -> tuple[float | None, bool]:
     """严格数值清洗，返回 (float_or_none, is_invalid)。严禁把 '待结算' 等非数字文本静默清零。"""
     if val in (None, ""):
         return None, False
@@ -549,13 +603,13 @@ def _clean_number_strict(val):
     return (parsed, False) if math.isfinite(parsed) else (None, True)
 
 
-def _clean_number(val):
+def _clean_number(val: Any) -> float:
     """清洗舟谱数值字段：去逗号、去单位文字、去百分号，并完整保留科学计数法指数。"""
     num, _bad = _clean_number_strict(val)
     return num if num is not None else 0
 
 
-def pick_number(d, keys, default=0, skip_zero=False):
+def pick_number(d: Any, keys: Sequence[str], default: float = 0, skip_zero: bool = False) -> float:
     """按候选字段顺序取数值；skip_zero=True 时跳过 0，继续找后备字段。"""
     for key in keys:
         raw = pick_first(d, (key,), None)
@@ -570,7 +624,7 @@ def pick_number(d, keys, default=0, skip_zero=False):
     return default
 
 
-def _pick_first_raw(d, keys):
+def _pick_first_raw(d: Any, keys: Sequence[str]) -> Any:
     for key in keys:
         raw = pick_first(d, (key,), None)
         if raw not in (None, ""):
@@ -578,37 +632,67 @@ def _pick_first_raw(d, keys):
     return None
 
 
-def normalize_sales_rows(sales_records, goods_index_by_id, goods_index_by_name, default_date):
+def normalize_sales_rows(
+    sales_records: Iterable[Any],
+    goods_index_by_id: dict[str, dict[str, Any]],
+    goods_index_by_name: dict[str, dict[str, Any]],
+    default_date: str,
+) -> list[dict[str, Any]]:
     """舟谱销售记录 -> 标准 sales.csv
 
     数据源已从 /toliman/report/sales/summary（按 SKU 聚合）切换为
     /toliman/report/sales/detail（订单×SKU 明细）。后者每条记录是一行订单明细，
     含真实订单号、业务员、配送员、促销/常规标记、6 个时间节点、退货、签收差异等。
     """
-    rows = []
+    rows: list[dict[str, Any]] = []
     for idx, src in enumerate(sales_records, 1):
-        row = {k: "" for k in SALES_COLUMNS}
+        row = dict.fromkeys(SALES_COLUMNS, "")
 
-        row["order_id"] = str(
-            pick_first(
-                src,
-                ("orderId", "orderNo", "billNo", "saleOrderNo", "salesOrderNo", "documentId", "id"),
-                "",
+        row["order_id"] = (
+            str(
+                pick_first(
+                    src,
+                    (
+                        "orderId",
+                        "orderNo",
+                        "billNo",
+                        "saleOrderNo",
+                        "salesOrderNo",
+                        "documentId",
+                        "id",
+                    ),
+                    "",
+                )
             )
-        ) or f"ZP-{idx}"
+            or f"ZP-{idx}"
+        )
         row["origin_order_no"] = str(pick_first(src, ("originStr", "originNo", "outerOrderNo"), ""))
         # originStr 是本单业务号，不能把它当成退货关联的销售单号。
         row["line_no"] = str(pick_first(src, ("line_no", "lineNo")))
         row["order_doc_no"] = str(pick_first(src, ("order_doc_no", "originalSalesOrderNo")))
         row["order_line_no"] = str(pick_first(src, ("order_line_no", "originalSalesOrderLineNo")))
-        row["order_date"] = to_ymd(
-            pick_first(
-                src,
-                ("orderDate", "workDate", "billDate", "saleDate", "submitTime", "submitTimeFrom", "createTime", "date"),
-                default_date,
+        row["order_date"] = (
+            to_ymd(
+                pick_first(
+                    src,
+                    (
+                        "orderDate",
+                        "workDate",
+                        "billDate",
+                        "saleDate",
+                        "submitTime",
+                        "submitTimeFrom",
+                        "createTime",
+                        "date",
+                    ),
+                    default_date,
+                )
             )
-        ) or default_date
-        row["store_id"] = str(pick_first(src, ("consumerId", "customerId", "storeId", "buyerId"), ""))
+            or default_date
+        )
+        row["store_id"] = str(
+            pick_first(src, ("consumerId", "customerId", "storeId", "buyerId"), "")
+        )
         row["store_name"] = str(
             pick_first(src, ("consumerName", "customerName", "storeName", "buyerName"), "")
         )
@@ -641,11 +725,24 @@ def normalize_sales_rows(sales_records, goods_index_by_id, goods_index_by_name, 
         ).lower()
         fin_amount_raw = pick_number(src, ("financeSalesAmount",), 0, skip_zero=True)
         plan_amount_raw = pick_number(src, ("salesPlanAmount", "planAmount"), 0, skip_zero=True)
-        if any(tok in raw_state_txt for tok in ("作废", "已取消", "取消", "关闭", "驳回", "cancel", "void")):
+        if any(
+            tok in raw_state_txt
+            for tok in ("作废", "已取消", "取消", "关闭", "驳回", "cancel", "void")
+        ):
             order_status = "cancelled"
         elif any(
             tok in raw_state_txt
-            for tok in ("待审", "待审核", "待财务", "待确认", "草稿", "未审", "未确认", "pending", "draft")
+            for tok in (
+                "待审",
+                "待审核",
+                "待财务",
+                "待确认",
+                "草稿",
+                "未审",
+                "未确认",
+                "pending",
+                "draft",
+            )
         ) or (fin_amount_raw == 0 and plan_amount_raw != 0):
             order_status = "pending"
         else:
@@ -654,21 +751,29 @@ def normalize_sales_rows(sales_records, goods_index_by_id, goods_index_by_name, 
 
         # detail 端点字段名跟 summary 略有差别，做并集兼容；严格保持基本单位口径一致。
         qty_keys = (
-            "financeSalesBaseQuantity", "financeSalesQuantity",
-            "salesPlanBaseQuantity", "salesPlanQuantity",
-            "planBaseQuantity", "planQuantity",
-            "saleNum", "quantity", "qty", "num",
+            "financeSalesBaseQuantity",
+            "financeSalesQuantity",
+            "salesPlanBaseQuantity",
+            "salesPlanQuantity",
+            "planBaseQuantity",
+            "planQuantity",
+            "saleNum",
+            "quantity",
+            "qty",
+            "num",
         )
         raw_qty = _pick_first_raw(src, qty_keys)
         raw_qty_present = raw_qty is not None
         qty_parsed, qty_bad = _clean_number_strict(raw_qty)
         qty = qty_parsed if qty_parsed is not None else 0.0
         base_qty_present = pick_first(src, ("financeSalesBaseQuantity",), None) is not None
-        trade_qty_only = not base_qty_present and pick_first(
-            src, ("financeSalesQuantity",), None
-        ) is not None
-        price_keys = ("salePrice", "unitPrice", "price") if trade_qty_only else (
-            "baseSalesPrice", "salePrice", "unitPrice", "price"
+        trade_qty_only = (
+            not base_qty_present and pick_first(src, ("financeSalesQuantity",), None) is not None
+        )
+        price_keys = (
+            ("salePrice", "unitPrice", "price")
+            if trade_qty_only
+            else ("baseSalesPrice", "salePrice", "unitPrice", "price")
         )
         raw_price = _pick_first_raw(src, price_keys)
         raw_price_present = raw_price is not None
@@ -676,8 +781,11 @@ def normalize_sales_rows(sales_records, goods_index_by_id, goods_index_by_name, 
         unit_price = price_parsed if price_parsed is not None else 0.0
         amount_keys = (
             "financeSalesAmount",
-            "salesPlanAmount", "planAmount",
-            "saleAmount", "amount", "totalAmount",
+            "salesPlanAmount",
+            "planAmount",
+            "saleAmount",
+            "amount",
+            "totalAmount",
         )
         raw_amount = _pick_first_raw(src, amount_keys)
         raw_amount_present = raw_amount is not None
@@ -709,27 +817,20 @@ def normalize_sales_rows(sales_records, goods_index_by_id, goods_index_by_name, 
         if qty_bad:
             row["quantity"] = str(raw_qty).strip()
         else:
-            row["quantity"] = (
-                str(round(qty, 4))
-                if qty
-                else ("0" if raw_qty_present else "")
-            )
-        # 严守显式 0（如免费赠品 0 元）与缺失 None 及非法文本区分：非法原串透传给下游 Fail-Closed 拒收
+            row["quantity"] = str(round(qty, 4)) if qty else ("0" if raw_qty_present else "")
+        # 严守显式 0（如免费赠品 0 元）与缺失 None 及非法文本区分：
+        # 非法原串透传给下游 Fail-Closed 拒收
         if price_bad:
             row["unit_price"] = str(raw_price).strip()
         else:
             row["unit_price"] = (
-                str(round(unit_price, 4))
-                if unit_price
-                else ("0.00" if raw_price_present else "")
+                str(round(unit_price, 4)) if unit_price else ("0.00" if raw_price_present else "")
             )
         if amount_bad:
             row["amount"] = str(raw_amount).strip()
         else:
             row["amount"] = (
-                str(round(amount, 2))
-                if amount
-                else ("0.00" if raw_amount_present else "")
+                str(round(amount, 2)) if amount else ("0.00" if raw_amount_present else "")
             )
         # 单独保留交易凭据的原始精度，标准金额、数量和补全列不能替代来源值。
         raw_cost = pick_first(src, ("baseCostPrice",), None)
@@ -804,7 +905,8 @@ def normalize_sales_rows(sales_records, goods_index_by_id, goods_index_by_name, 
             row[col] = str(val).replace("T", " ").strip() if val not in (None, "") else ""
 
         # —— 退货 / 签收差异 ——
-        # 实测舟谱 /toliman/report/sales/detail 端点逐行携带 financeReturnAmount / financeReturnBaseQuantity，
+        # 实测舟谱 /toliman/report/sales/detail 端点逐行携带
+        # financeReturnAmount / financeReturnBaseQuantity，
         # 未发生退货的行其 JSON 值为 ""（空串）或 null（None）；
         # 仅在本函数（舟谱 API JSON 专用）且源记录显式包含该键时规范为 "0.00"/"0"，
         # 若源接口根本不含退货键（如无退货列的汇总接口）则保持空串（严守 NULL ≠ 0）。
@@ -815,7 +917,7 @@ def normalize_sales_rows(sales_records, goods_index_by_id, goods_index_by_name, 
             row["return_amount"] = (
                 str(raw_ret_amt).strip()
                 if ret_amt_bad
-                else str(round(float(ret_amt_num), 2))
+                else str(round(float(cast(Any, ret_amt_num)), 2))
             )
         elif has_ret_amt_key:
             row["return_amount"] = "0.00"
@@ -823,15 +925,13 @@ def normalize_sales_rows(sales_records, goods_index_by_id, goods_index_by_name, 
             row["return_amount"] = ""
 
         raw_ret_qty = pick_first(src, ("financeReturnBaseQuantity", "returnQuantity"), None)
-        has_ret_qty_key = (
-            ("financeReturnBaseQuantity" in src) or ("returnQuantity" in src)
-        )
+        has_ret_qty_key = ("financeReturnBaseQuantity" in src) or ("returnQuantity" in src)
         if raw_ret_qty not in ("", None):
             ret_qty_num, ret_qty_bad = _clean_number_strict(raw_ret_qty)
             row["return_quantity"] = (
                 str(raw_ret_qty).strip()
                 if ret_qty_bad
-                else str(round(float(ret_qty_num), 4))
+                else str(round(float(cast(Any, ret_qty_num)), 4))
             )
         elif has_ret_qty_key:
             row["return_quantity"] = "0"
@@ -863,14 +963,19 @@ def normalize_sales_rows(sales_records, goods_index_by_id, goods_index_by_name, 
     return auto_fill_computed(rows, "sales")
 
 
-def build_batch_expiry_index(batch_records):
+_BatchExpiryIndex = dict[tuple[str, str], list[dict[str, Any]]]
+
+
+def build_batch_expiry_index(
+    batch_records: Iterable[Any] | None,
+) -> tuple[_BatchExpiryIndex, _BatchExpiryIndex]:
     """从舟谱批次实时库存 (/toliman/stock/report/query-realtime-stock-batch) 保留批次效期和数量。
 
     仅统计实物库存 > 0 的在库批次，按 (warehouseId, goodsId) 与 (warehouseName, goodsId)
     双键匹配主库存。单列最早效期用于预警，批次明细用于清库测算。
     """
-    by_wh_id = {}
-    by_wh_name = {}
+    by_wh_id: _BatchExpiryIndex = {}
+    by_wh_name: _BatchExpiryIndex = {}
     for rec in batch_records or []:
         raw_qty = pick_first(
             rec,
@@ -886,7 +991,9 @@ def build_batch_expiry_index(batch_records):
             raise ValueError(f"批次库存数量格式非法: {raw_eff_qty!r}")
         if eff_qty_num is None or eff_qty_num <= 0:
             continue
-        exp = to_ymd(pick_first(rec, ("expiredDate", "expiryDate", "expireDate", "shelfLifeDate"), ""))
+        exp = to_ymd(
+            pick_first(rec, ("expiredDate", "expiryDate", "expireDate", "shelfLifeDate"), "")
+        )
         if not exp or len(exp) < 10:
             continue
         gid = str(pick_first(rec, ("goodsId", "skuId", "productId"), "")).strip()
@@ -894,7 +1001,7 @@ def build_batch_expiry_index(batch_records):
             continue
         wh_id = str(pick_first(rec, ("warehouseId",), "")).strip()
         wh_name = str(pick_first(rec, ("warehouseName", "warehouse"), "")).strip()
-        lot = {
+        lot: dict[str, Any] = {
             "expiry_date": exp,
             "on_hand": str(raw_qty) if raw_qty not in (None, "") else None,
             "available": available,
@@ -907,12 +1014,12 @@ def build_batch_expiry_index(batch_records):
 
 
 def normalize_inventory_rows(
-    inv_records,
-    goods_index_by_id,
-    goods_index_by_name,
-    batch_expiry_by_id=None,
-    batch_expiry_by_name=None,
-):
+    inv_records: Iterable[Any],
+    goods_index_by_id: dict[str, dict[str, Any]],
+    goods_index_by_name: dict[str, dict[str, Any]],
+    batch_expiry_by_id: dict[tuple[str, str], list[dict[str, Any]]] | None = None,
+    batch_expiry_by_name: dict[tuple[str, str], list[dict[str, Any]]] | None = None,
+) -> list[dict[str, Any]]:
     """舟谱库存记录 -> 标准 inventory.csv
     真实API: /toliman/stock/report/query-realtime-stock-search
              + /toliman/stock/report/query-realtime-stock-batch（合并最早效期）
@@ -921,15 +1028,17 @@ def normalize_inventory_rows(
     """
     exp_by_id = batch_expiry_by_id or {}
     exp_by_name = batch_expiry_by_name or {}
-    rows = []
+    rows: list[dict[str, Any]] = []
     for src in inv_records:
-        row = {k: "" for k in INVENTORY_COLUMNS}
+        row = dict.fromkeys(INVENTORY_COLUMNS, "")
         row["sku_id"] = str(
             pick_first(src, ("goodsId", "skuId", "productId", "articleNumber", "barcode"), "")
         )
         row["sku_name"] = str(pick_first(src, ("goodsName", "skuName", "name", "productName"), ""))
         row["category"] = str(
-            pick_first(src, ("categoryName", "typeNameLevel", "goodsTypeName", "category", "typeName"), "")
+            pick_first(
+                src, ("categoryName", "typeNameLevel", "goodsTypeName", "category", "typeName"), ""
+            )
         )
         row["brand"] = str(pick_first(src, ("brandName", "brand"), ""))
 
@@ -938,7 +1047,15 @@ def normalize_inventory_rows(
         # 且绝不把 availableQuantity 混作实物 quantity
         raw_qty = pick_first(
             src,
-            ("physicalQuantity", "physicalAllBaseQuantity", "stockQty", "stockNum", "quantity", "qty", "num"),
+            (
+                "physicalQuantity",
+                "physicalAllBaseQuantity",
+                "stockQty",
+                "stockNum",
+                "quantity",
+                "qty",
+                "num",
+            ),
             None,
         )
         qty_present = raw_qty not in (None, "")
@@ -953,7 +1070,8 @@ def normalize_inventory_rows(
         avail_parsed, avail_bad = _clean_number_strict(raw_avail)
         avail_qty = avail_parsed if avail_parsed is not None else 0.0
 
-        # 仅取移动平均基本单位成本（绝不把 pkgCostPrice 整箱成本或 baseReferenceCostPrice 参考成本混作记账成本！）
+        # 仅取移动平均基本单位成本（绝不把 pkgCostPrice 整箱成本或 baseReferenceCostPrice
+        # 参考成本混作记账成本！）
         raw_unit_cost = pick_first(
             src,
             ("baseCostPrice", "unitCost", "costPrice", "purchasePrice", "basePurchase"),
@@ -961,10 +1079,18 @@ def normalize_inventory_rows(
         )
         uc_parsed, uc_bad = _clean_number_strict(raw_unit_cost)
         unit_cost = uc_parsed if uc_parsed is not None else 0.0
-        # physicalCostAmount=实物库存移动平均成本总额（严禁混用 physicalReferenceCostAmount 参考成本总额）
+        # physicalCostAmount=实物库存移动平均成本总额
+        # （严禁混用 physicalReferenceCostAmount 参考成本总额）
         raw_total_value = pick_first(
             src,
-            ("physicalCostAmount", "availableCostAmount", "stockAmount", "totalValue", "stockValue", "amount"),
+            (
+                "physicalCostAmount",
+                "availableCostAmount",
+                "stockAmount",
+                "totalValue",
+                "stockValue",
+                "amount",
+            ),
             None,
         )
         tv_parsed, tv_bad = _clean_number_strict(raw_total_value)
@@ -995,9 +1121,7 @@ def normalize_inventory_rows(
             total_value = qty * unit_cost
 
         row["quantity"] = (
-            str(raw_qty).strip()
-            if qty_bad
-            else (str(round(qty, 4)) if qty_present else "")
+            str(raw_qty).strip() if qty_bad else (str(round(qty, 4)) if qty_present else "")
         )
         row["available_quantity"] = (
             str(raw_avail).strip()
@@ -1030,7 +1154,9 @@ def normalize_inventory_rows(
                 "",
             )
         ).strip()
-        exp_val = to_ymd(pick_first(src, ("expiredDate", "expiryDate", "expireDate", "shelfLifeDate"), ""))
+        exp_val = to_ymd(
+            pick_first(src, ("expiredDate", "expiryDate", "expireDate", "shelfLifeDate"), "")
+        )
         lots = exp_by_id.get((wh_id, row["sku_id"])) or exp_by_name.get((wh_name, row["sku_id"]))
         if lots:
             exp_val = min(lot["expiry_date"] for lot in lots)
@@ -1041,29 +1167,38 @@ def normalize_inventory_rows(
         row["last_sale_date"] = to_ymd(
             pick_first(src, ("lastSaleDate", "latestSaleDate", "lastOutDate"), "")
         )
-        row["avg_daily_sales"] = str(
-            safe_float(pick_first(src, ("avgDailySales", "avgDailySale", "dailySales"), 0))
-        ) if pick_first(src, ("avgDailySales", "avgDailySale", "dailySales"), "") not in ("", None) else ""
-        row["days_of_stock"] = str(
-            safe_float(pick_first(src, ("daysOfStock", "stockDays", "availableDays"), 0))
-        ) if pick_first(src, ("daysOfStock", "stockDays", "availableDays"), "") not in ("", None) else ""
+        row["avg_daily_sales"] = (
+            str(safe_float(pick_first(src, ("avgDailySales", "avgDailySale", "dailySales"), 0)))
+            if pick_first(src, ("avgDailySales", "avgDailySale", "dailySales"), "")
+            not in ("", None)
+            else ""
+        )
+        row["days_of_stock"] = (
+            str(safe_float(pick_first(src, ("daysOfStock", "stockDays", "availableDays"), 0)))
+            if pick_first(src, ("daysOfStock", "stockDays", "availableDays"), "") not in ("", None)
+            else ""
+        )
         row["warehouse"] = wh_name
         rows.append(row)
     return rows
 
 
-def normalize_receivables_rows(ar_records, snapshot_date):
+def normalize_receivables_rows(
+    ar_records: Iterable[Any] | None, snapshot_date: str
+) -> list[dict[str, Any]]:
     """舟谱客户应收汇总 (/toliman/funds/receipt-note-summary) -> 标准 receivables.csv"""
-    rows = []
+    rows: list[dict[str, Any]] = []
     for src in ar_records or []:
-        store_id = str(pick_first(src, ("settlerId", "traderId", "settlerCode", "traderCode"), "")).strip()
+        store_id = str(
+            pick_first(src, ("settlerId", "traderId", "settlerCode", "traderCode"), "")
+        ).strip()
         store_name = str(pick_first(src, ("settlerName", "traderName"), "")).strip()
         if not store_id and not store_name:
             continue
         raw_left = pick_first(src, ("leftAmount",), None)
         if raw_left in (None, ""):
             continue
-        row = {k: "" for k in RECEIVABLES_COLUMNS}
+        row = dict.fromkeys(RECEIVABLES_COLUMNS, "")
         row["snapshot_date"] = snapshot_date
         row["store_id"] = store_id
         row["store_name"] = store_name
@@ -1084,19 +1219,21 @@ def normalize_receivables_rows(ar_records, snapshot_date):
         days_raw = pick_first(src, ("daysSinceLastSale",), None)
         if days_raw not in (None, ""):
             try:
-                row["days_since_last_sale"] = str(int(round(_clean_number(days_raw))))
+                row["days_since_last_sale"] = str(round(_clean_number(days_raw)))
             except Exception:
                 row["days_since_last_sale"] = ""
-        row["salesman_name"] = str(pick_first(src, ("salesmanName", "traderManagerName"), "")).strip()
+        row["salesman_name"] = str(
+            pick_first(src, ("salesmanName", "traderManagerName"), "")
+        ).strip()
         row["area_name"] = str(pick_first(src, ("areaName",), "")).strip()
         rows.append(row)
     return rows
 
 
-def normalize_payments_rows(inout_records):
+def normalize_payments_rows(inout_records: Iterable[Any] | None) -> list[dict[str, Any]]:
     """舟谱资金收支明细 (/saas/pro/account/list-account-in-out-detail) -> 标准 payments.csv"""
-    rows = []
-    seen_ids = set()
+    rows: list[dict[str, Any]] = []
+    seen_ids: set[tuple[str, ...]] = set()
     for _idx, src in enumerate(inout_records or [], 1):
         bill_type = str(pick_first(src, ("billType",), "")).strip().upper()
         if bill_type == "INIT":
@@ -1112,7 +1249,17 @@ def normalize_payments_rows(inout_records):
         raw_exp_s = str(pick_first(src, ("expenditure",), "") or "").strip()
         raw_fee_s = str(pick_first(src, ("feeAmount",), "") or "").strip()
         rel_str = str(pick_first(src, ("relatedBillStr",), "")).strip()
-        dedup_key = (bill_id, bill_str, bill_type, acct_id, str(work_raw), raw_inc_s, raw_exp_s, raw_fee_s, rel_str)
+        dedup_key = (
+            bill_id,
+            bill_str,
+            bill_type,
+            acct_id,
+            str(work_raw),
+            raw_inc_s,
+            raw_exp_s,
+            raw_fee_s,
+            rel_str,
+        )
         if bill_id and dedup_key in seen_ids:
             continue
         seen_ids.add(dedup_key)
@@ -1127,11 +1274,15 @@ def normalize_payments_rows(inout_records):
                 "utf-8"
             )
         ).hexdigest()[:12]
-        doc_no = bill_str or (f"ZP-ACCT-{bill_id}" if bill_id else f"ZP-ACCT-{biz_date}-{stable_fallback_hash}")
-        row = {k: "" for k in PAYMENTS_COLUMNS}
+        doc_no = bill_str or (
+            f"ZP-ACCT-{bill_id}" if bill_id else f"ZP-ACCT-{biz_date}-{stable_fallback_hash}"
+        )
+        row = dict.fromkeys(PAYMENTS_COLUMNS, "")
         row["doc_no"] = doc_no
         row["business_date"] = biz_date
-        row["posted_at"] = str(work_raw).replace("T", " ").strip() if work_raw not in (None, "") else ""
+        row["posted_at"] = (
+            str(work_raw).replace("T", " ").strip() if work_raw not in (None, "") else ""
+        )
         row["bill_type"] = bill_type
         row["trader_type"] = str(pick_first(src, ("traderType",), "")).strip().upper()
         row["trader_id"] = trader_id_s
@@ -1159,13 +1310,17 @@ def normalize_payments_rows(inout_records):
     return rows
 
 
-def normalize_purchases_rows(records_by_date, goods_index_by_id, goods_index_by_name):
+def normalize_purchases_rows(
+    records_by_date: Iterable[tuple[str, dict[str, Any]]] | None,
+    goods_index_by_id: dict[str, dict[str, Any]],
+    goods_index_by_name: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
     """舟谱采购汇总（按日精确聚合） -> 标准 purchases.csv
 
     严格仅采信已财务确认/入库口径（financePurchase* / purchase*），
     绝不把未审核的 planPurchase* 计划量冒充已确认采购入库；若仅含未审计划量则标 pending。
     """
-    rows = []
+    rows: list[dict[str, Any]] = []
     for biz_date, rec in records_by_date or []:
         sku_id = str(pick_first(rec, ("goodsId", "skuId", "barcode"), "")).strip()
         sku_name = str(pick_first(rec, ("goodsName", "skuName"), "")).strip()
@@ -1178,7 +1333,9 @@ def normalize_purchases_rows(records_by_date, goods_index_by_id, goods_index_by_
         ).lower()
         if any(tok in raw_state for tok in ("cancel", "void", "作废", "取消", "驳回")):
             po_status = "cancelled"
-        elif any(tok in raw_state for tok in ("un_approved", "pending", "draft", "待审", "未审", "草稿")):
+        elif any(
+            tok in raw_state for tok in ("un_approved", "pending", "draft", "待审", "未审", "草稿")
+        ):
             po_status = "pending"
         else:
             po_status = "confirmed"
@@ -1211,7 +1368,7 @@ def normalize_purchases_rows(records_by_date, goods_index_by_id, goods_index_by_
         warehouse = str(pick_first(rec, ("warehouseName", "warehouse"), "")).strip() or "全仓汇总"
         doc_hash = hashlib.sha1(f"{supplier_name}|{warehouse}".encode("utf-8")).hexdigest()[:8]
 
-        row = {k: "" for k in PURCHASES_COLUMNS}
+        row = dict.fromkeys(PURCHASES_COLUMNS, "")
         row["doc_no"] = f"ZP-PO-{biz_date}-{doc_hash}"
         row["business_date"] = biz_date
         row["supplier_id"] = supplier_id
@@ -1232,9 +1389,7 @@ def normalize_purchases_rows(records_by_date, goods_index_by_id, goods_index_by_
         row["quantity"] = (
             str(raw_po_qty).strip() if qty_bad else (str(round(qty, 4)) if qty else "")
         )
-        row["amount"] = (
-            str(raw_po_amt).strip() if amt_bad else (f"{amt:.2f}" if amt else "")
-        )
+        row["amount"] = str(raw_po_amt).strip() if amt_bad else (f"{amt:.2f}" if amt else "")
         row["return_quantity"] = (
             str(raw_po_rqty).strip() if ret_qty_bad else (str(round(ret_qty, 4)) if ret_qty else "")
         )
@@ -1246,33 +1401,39 @@ def normalize_purchases_rows(records_by_date, goods_index_by_id, goods_index_by_
     return rows
 
 
-def _parse_fee_amount(rec):
-    amount = safe_float(pick_first(rec, ("amount",)), default=None)
+def _parse_fee_amount(rec: Any) -> float:
+    amount: float | None = cast(Any, safe_float)(pick_first(rec, ("amount",)), default=None)
     if amount is None:
         raise _FeeFetchError("费用金额缺失或格式无效")
     return amount
 
 
-def normalize_fees_rows(records_by_date):
+def normalize_fees_rows(
+    records_by_date: Iterable[tuple[str, dict[str, Any]]] | None,
+) -> list[dict[str, Any]]:
     """舟谱支出分类汇总 (/saas/pro/report/expenditure/category-summary) -> 标准 fees.csv"""
-    rows = []
+    rows: list[dict[str, Any]] = []
     for _idx, (biz_date, rec) in enumerate(records_by_date or [], 1):
         amt = rec["_fee_amount"] if "_fee_amount" in rec else _parse_fee_amount(rec)
         if amt == 0:
             continue
         bill_type_name = str(pick_first(rec, ("billTypeName",), "")).strip()
-        bill_type_id = str(pick_first(rec, ("billTypeId",), "")).strip() or hashlib.sha1(
-            (bill_type_name or "default").encode("utf-8")
-        ).hexdigest()[:8]
+        bill_type_id = (
+            str(pick_first(rec, ("billTypeId",), "")).strip()
+            or hashlib.sha1((bill_type_name or "default").encode("utf-8")).hexdigest()[:8]
+        )
         subject_id = str(pick_first(rec, ("costSubjectTypeId",), "")).strip()
         charge_type = (
             str(pick_first(rec, ("costSubjectTypeName",), "")).strip()
             or bill_type_name
             or "经营费用"
         )
-        line_no = subject_id or hashlib.sha1(f"{bill_type_name}|{charge_type}".encode("utf-8")).hexdigest()[:8]
+        line_no = (
+            subject_id
+            or hashlib.sha1(f"{bill_type_name}|{charge_type}".encode("utf-8")).hexdigest()[:8]
+        )
 
-        row = {k: "" for k in FEES_COLUMNS}
+        row = dict.fromkeys(FEES_COLUMNS, "")
         row["doc_no"] = f"ZP-FEE-{biz_date}-{bill_type_id}"
         row["line_no"] = line_no
         row["business_date"] = biz_date
@@ -1293,10 +1454,14 @@ def normalize_fees_rows(records_by_date):
     return rows
 
 
-def normalize_inventory_moves_rows(records_by_date, goods_index_by_id, goods_index_by_name):
+def normalize_inventory_moves_rows(
+    records_by_date: Iterable[tuple[str, dict[str, Any]]] | None,
+    goods_index_by_id: dict[str, dict[str, Any]],
+    goods_index_by_name: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
     """舟谱盘盈盘亏调整汇总 (/toliman/stock/adjust/report/summary) -> 标准 inventory_moves.csv"""
-    rows = []
-    seen_doc_line = set()
+    rows: list[dict[str, Any]] = []
+    seen_doc_line: set[tuple[str, str]] = set()
     for _idx, (biz_date, rec) in enumerate(records_by_date or [], 1):
         sku_id = str(pick_first(rec, ("goodsId", "skuId", "barcode"), "")).strip()
         sku_name = str(pick_first(rec, ("goodsName", "skuName"), "")).strip()
@@ -1336,7 +1501,7 @@ def normalize_inventory_moves_rows(records_by_date, goods_index_by_id, goods_ind
         raw_mv_cost = pick_first(rec, ("adjustCostTotal",), None)
         mv_cost_num, mv_cost_bad = _clean_number_strict(raw_mv_cost)
         cost_amt = abs(mv_cost_num or 0)
-        row = {k: "" for k in INVENTORY_MOVES_COLUMNS}
+        row = dict.fromkeys(INVENTORY_MOVES_COLUMNS, "")
         row["doc_no"] = doc_no
         row["line_no"] = line_no
         row["business_date"] = biz_date
@@ -1365,13 +1530,13 @@ def normalize_inventory_moves_rows(records_by_date, goods_index_by_id, goods_ind
     return rows
 
 
-def _iter_single_dates(start_date, end_date):
+def _iter_single_dates(start_date: str, end_date: str) -> list[str]:
     try:
         d1 = datetime.strptime(start_date[:10], "%Y-%m-%d").date()
         d2 = datetime.strptime(end_date[:10], "%Y-%m-%d").date()
     except Exception:
         return [start_date[:10]] if start_date else []
-    out = []
+    out: list[str] = []
     cur = d1
     while cur <= d2:
         out.append(cur.isoformat())
@@ -1379,9 +1544,11 @@ def _iter_single_dates(start_date, end_date):
     return out
 
 
-def _fetch_zhoupu_purchases_by_date(client, start_date, end_date, page_size=200):
+def _fetch_zhoupu_purchases_by_date(
+    client: ZhoupuClient, start_date: str, end_date: str, page_size: int = 200
+) -> list[tuple[str, dict[str, Any]]]:
     """先用采购单列表锁定有单日期，再逐日拉取采购汇总，实现 100% 精确日期与跨批幂等。"""
-    active_dates = []
+    active_dates: list[str] = []
     try:
         bills = client.fetch_paged(
             "/saas/pro/web/purchase-order-bill/bill-list",
@@ -1431,7 +1598,15 @@ def _fetch_zhoupu_purchases_by_date(client, start_date, end_date, page_size=200)
         probe_resp, _ = client.request_json(
             "POST",
             "/toliman/report/purchase/summary-new",
-            data={**base_ps, "submitTimeFrom": start_date, "submitTimeTo": end_date, "current": 1, "pageNum": 1, "pageSize": 1, "size": 1},
+            data={
+                **base_ps,
+                "submitTimeFrom": start_date,
+                "submitTimeTo": end_date,
+                "current": 1,
+                "pageNum": 1,
+                "pageSize": 1,
+                "size": 1,
+            },
         )
         probe_recs, probe_tot = client.extract_records(probe_resp)
         if not probe_recs and not probe_tot:
@@ -1440,13 +1615,21 @@ def _fetch_zhoupu_purchases_by_date(client, start_date, end_date, page_size=200)
             wp, _ = client.request_json(
                 "POST",
                 "/toliman/report/purchase/summary-new",
-                data={**base_ps, "submitTimeFrom": w_s, "submitTimeTo": w_e, "current": 1, "pageNum": 1, "pageSize": 1, "size": 1},
+                data={
+                    **base_ps,
+                    "submitTimeFrom": w_s,
+                    "submitTimeTo": w_e,
+                    "current": 1,
+                    "pageNum": 1,
+                    "pageSize": 1,
+                    "size": 1,
+                },
             )
             wr, wt = client.extract_records(wp)
             if wr or wt:
                 active_dates.extend(_iter_single_dates(w_s, w_e))
 
-    out = []
+    out: list[tuple[str, dict[str, Any]]] = []
     for d in active_dates:
         day_recs = client.fetch_paged(
             "/toliman/report/purchase/summary-new",
@@ -1463,20 +1646,22 @@ class _FeeFetchError(RuntimeError):
     """可写入抓取摘要的费用失败类型，不含响应正文、请求地址或业务金额。"""
 
 
-def _fetch_zhoupu_fees_by_date(client, start_date, end_date):
+def _fetch_zhoupu_fees_by_date(
+    client: ZhoupuClient, start_date: str, end_date: str
+) -> list[tuple[str, dict[str, Any]]]:
     """使用全分页 + 金额守恒稀疏二分拉取舟谱支出分类汇总，精确归属发生日期并杜绝截断或边界丢数。"""
     d_start = datetime.strptime(start_date[:10], "%Y-%m-%d").date()
     d_end = datetime.strptime(end_date[:10], "%Y-%m-%d").date()
     if d_end < d_start:
         raise _FeeFetchError("费用查询日期范围错误")
 
-    def _query_range(a, b):
-        all_rows = []
+    def _query_range(a: date, b: date) -> list[dict[str, Any]]:
+        all_rows: list[dict[str, Any]] = []
         page = 1
         page_size = 200
         effective_page_size = page_size
         observed_total = 0
-        last_sig = None
+        last_sig: str | None = None
         while page <= 50:
             resp, status = client.request_json(
                 "GET",
@@ -1501,12 +1686,14 @@ def _fetch_zhoupu_fees_by_date(client, start_date, end_date):
             container = pick_first(resp, ("data", "obj", "result"), None)
             if not isinstance(container, list) and not (
                 isinstance(container, dict)
-                and any(isinstance(container.get(k), list) for k in ("records", "rows", "list", "items"))
+                and any(
+                    isinstance(container.get(k), list) for k in ("records", "rows", "list", "items")
+                )
             ):
                 raise _FeeFetchError("费用响应缺少明细列表")
             recs, raw_total = client.extract_records(resp)
             page_total = 0
-            if raw_total not in (None, ""):
+            if cast(Any, raw_total) not in (None, ""):
                 try:
                     page_total = int(str(raw_total).replace(",", "").strip())
                 except Exception:
@@ -1524,7 +1711,8 @@ def _fetch_zhoupu_fees_by_date(client, start_date, end_date):
             all_rows.extend(recs)
             # 若服务端对 size=200 做上限钳制：
             # - 已知 total 时：首轮短页校准 effective_page_size，绝不提前短页退出；
-            # - 未知 total（observed_total == 0）时：绝不凭短页提前 break，必须翻到空页或重复页才止步
+            # - 未知 total（observed_total == 0）时：绝不凭短页提前 break，
+            #   必须翻到空页或重复页才止步
             if observed_total > 0:
                 if page == 1 and 0 < len(recs) < page_size and observed_total > len(recs):
                     effective_page_size = len(recs)
@@ -1537,17 +1725,19 @@ def _fetch_zhoupu_fees_by_date(client, start_date, end_date):
             raise _FeeFetchError("费用分类汇总触达 50 页上限")
         if observed_total and len(all_rows) < observed_total:
             raise _FeeFetchError("费用分类汇总未拉全")
-        rows = []
+        rows: list[dict[str, Any]] = []
         for r in all_rows:
             amount = _parse_fee_amount(r)
             if amount != 0:
                 rows.append({**r, "_fee_amount": amount})
         return rows
 
-    def _sum_amt(items):
-        return sum(r["_fee_amount"] for r in items)
+    def _sum_amt(items: list[dict[str, Any]]) -> float:
+        return float(sum(float(r["_fee_amount"]) for r in items))
 
-    def _bisect(a, b, preloaded=None):
+    def _bisect(
+        a: date, b: date, preloaded: list[dict[str, Any]] | None = None
+    ) -> list[tuple[str, dict[str, Any]]]:
         rows = preloaded if preloaded is not None else _query_range(a, b)
         if not rows:
             return []
@@ -1570,7 +1760,9 @@ def _fetch_zhoupu_fees_by_date(client, start_date, end_date):
     return _bisect(d_start, d_end, preloaded=top)
 
 
-def _fetch_zhoupu_inventory_moves_by_date(client, start_date, end_date, page_size=200):
+def _fetch_zhoupu_inventory_moves_by_date(
+    client: ZhoupuClient, start_date: str, end_date: str, page_size: int = 200
+) -> list[tuple[str, dict[str, Any]]]:
     """按周跳过空窗、逐日拉取舟谱盘盈盘亏汇总，精确归属调整日期并保障跨批幂等。"""
     base_adj = {
         "dimList": ["goods", "warehouse"],
@@ -1593,7 +1785,15 @@ def _fetch_zhoupu_inventory_moves_by_date(client, start_date, end_date, page_siz
     probe_resp, _ = client.request_json(
         "POST",
         "/toliman/stock/adjust/report/summary",
-        data={**base_adj, "operateTimeFrom": start_date, "operateTimeTo": end_date, "current": 1, "pageNum": 1, "pageSize": 1, "size": 1},
+        data={
+            **base_adj,
+            "operateTimeFrom": start_date,
+            "operateTimeTo": end_date,
+            "current": 1,
+            "pageNum": 1,
+            "pageSize": 1,
+            "size": 1,
+        },
     )
     probe_recs, probe_tot = client.extract_records(probe_resp)
     if not probe_recs and not probe_tot:
@@ -1608,13 +1808,21 @@ def _fetch_zhoupu_inventory_moves_by_date(client, start_date, end_date, page_siz
             wp, _ = client.request_json(
                 "POST",
                 "/toliman/stock/adjust/report/summary",
-                data={**base_adj, "operateTimeFrom": w_s, "operateTimeTo": w_e, "current": 1, "pageNum": 1, "pageSize": 1, "size": 1},
+                data={
+                    **base_adj,
+                    "operateTimeFrom": w_s,
+                    "operateTimeTo": w_e,
+                    "current": 1,
+                    "pageNum": 1,
+                    "pageSize": 1,
+                    "size": 1,
+                },
             )
             wr, wt = client.extract_records(wp)
             if wr or wt:
                 active_days.extend(_iter_single_dates(w_s, w_e))
 
-    out = []
+    out: list[tuple[str, dict[str, Any]]] = []
     for d in active_days:
         day_recs = client.fetch_paged(
             "/toliman/stock/adjust/report/summary",
@@ -1627,12 +1835,24 @@ def _fetch_zhoupu_inventory_moves_by_date(client, start_date, end_date, page_siz
     return out
 
 
-def derive_store_rows(store_records, sales_rows, inv_records):
+def derive_store_rows(
+    store_records: Iterable[Any],
+    sales_rows: Iterable[dict[str, Any]],
+    inv_records: Iterable[Any],
+) -> list[dict[str, Any]]:
     """优先使用门店接口；没有时从销售/库存数据反推门店列表"""
-    result = []
-    seen = set()
+    result: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
 
-    def add_row(store_id, store_name, area="", store_type="", tier="", salesperson="", monthly_target=""):
+    def add_row(
+        store_id: Any,
+        store_name: Any,
+        area: Any = "",
+        store_type: Any = "",
+        tier: Any = "",
+        salesperson: Any = "",
+        monthly_target: Any = "",
+    ) -> None:
         key = (str(store_id).strip(), str(store_name).strip())
         if key in seen:
             return
@@ -1656,9 +1876,21 @@ def derive_store_rows(store_records, sales_rows, inv_records):
             pick_first(src, ("id", "consumerId", "customerId", "storeId"), ""),
             pick_first(src, ("name", "consumerName", "customerName", "storeName"), ""),
             pick_first(src, ("areaName", "regionName", "area"), ""),
-            pick_first(src, ("groupName", "storeType", "consumerType", "customerType", "channelName"), ""),
+            pick_first(
+                src, ("groupName", "storeType", "consumerType", "customerType", "channelName"), ""
+            ),
             pick_first(src, ("gradeName", "tier", "levelName"), ""),
-            pick_first(src, ("consumerManagerName", "serviceStaffName", "salesmanName", "managerName", "workOperName"), ""),
+            pick_first(
+                src,
+                (
+                    "consumerManagerName",
+                    "serviceStaffName",
+                    "salesmanName",
+                    "managerName",
+                    "workOperName",
+                ),
+                "",
+            ),
             pick_first(src, ("monthlyTarget", "monthTarget", "targetAmount"), ""),
         )
 
@@ -1676,14 +1908,14 @@ def derive_store_rows(store_records, sales_rows, inv_records):
     return result
 
 
-def _mask_id(val):
+def _mask_id(val: Any) -> str:
     s = str(val or "").strip()
     if len(s) <= 4:
         return "***"
     return f"{s[:2]}***{s[-2:]}"
 
 
-def _iter_date_chunks(start_date, end_date, chunk_days=7):
+def _iter_date_chunks(start_date: str, end_date: str, chunk_days: int = 7) -> list[tuple[str, str]]:
     """将跨度较长的销售明细按 <=7 天切段，避免深分页超时及 500 页截断上限。"""
     try:
         d_start = datetime.strptime(start_date[:10], "%Y-%m-%d").date()
@@ -1692,7 +1924,7 @@ def _iter_date_chunks(start_date, end_date, chunk_days=7):
         return [(start_date, end_date)]
     if d_end < d_start or (d_end - d_start).days + 1 <= chunk_days:
         return [(d_start.isoformat(), d_end.isoformat())]
-    chunks = []
+    chunks: list[tuple[str, str]] = []
     cur = d_start
     step = max(1, int(chunk_days))
     while cur <= d_end:
@@ -1702,7 +1934,16 @@ def _iter_date_chunks(start_date, end_date, chunk_days=7):
     return chunks
 
 
-def import_from_zhoupu(jwt_token, cid=None, uid=None, host=DEFAULT_ZHOUPU_HOST, start_date="", end_date="", page_size=200, env_a=""):
+def import_from_zhoupu(
+    jwt_token: str | None,
+    cid: Any = None,
+    uid: Any = None,
+    host: str = DEFAULT_ZHOUPU_HOST,
+    start_date: str = "",
+    end_date: str = "",
+    page_size: int = 200,
+    env_a: str = "",
+) -> None:
     """舟谱模式：直接拉取 API 并生成标准 CSV"""
     ensure_dirs()
     today = datetime.now().strftime("%Y-%m-%d")
@@ -1721,12 +1962,7 @@ def import_from_zhoupu(jwt_token, cid=None, uid=None, host=DEFAULT_ZHOUPU_HOST, 
             or jwt_info.get("orgId")
         )
     if uid in (None, ""):
-        uid = (
-            jwt_info.get("uid")
-            or jwt_info.get("userId")
-            or jwt_info.get("id")
-            or 1
-        )
+        uid = jwt_info.get("uid") or jwt_info.get("userId") or jwt_info.get("id") or 1
 
     if cid in (None, ""):
         print("❌ 未识别到 cid，请补充参数：--cid 你的企业ID")
@@ -1747,7 +1983,7 @@ def import_from_zhoupu(jwt_token, cid=None, uid=None, host=DEFAULT_ZHOUPU_HOST, 
     )
 
     date_chunks = _iter_date_chunks(start_date, end_date, chunk_days=7)
-    sales_records = []
+    sales_records: list[Any] = []
     for idx, (seg_start, seg_end) in enumerate(date_chunks, 1):
         seg_label = (
             f"销售明细({seg_start}~{seg_end}, {idx}/{len(date_chunks)})"
@@ -1800,7 +2036,8 @@ def import_from_zhoupu(jwt_token, cid=None, uid=None, host=DEFAULT_ZHOUPU_HOST, 
     )
 
     # 批次实时库存（提取最早效期合并到主库存，保持主库存移动平均成本 100% 不漂移）
-    batch_expiry_by_id, batch_expiry_by_name = {}, {}
+    batch_expiry_by_id: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    batch_expiry_by_name: dict[tuple[str, str], list[dict[str, Any]]] = {}
     try:
         batch_records = client.fetch_paged(
             "/toliman/stock/report/query-realtime-stock-batch",
@@ -1830,7 +2067,7 @@ def import_from_zhoupu(jwt_token, cid=None, uid=None, host=DEFAULT_ZHOUPU_HOST, 
         )
 
     # 客户档案：已确认真实 API 为 /redcoast/store-query/search
-    store_records = []
+    store_records: list[Any] = []
     try:
         store_records = client.fetch_paged(
             "/redcoast/store-query/search",
@@ -1853,22 +2090,23 @@ def import_from_zhoupu(jwt_token, cid=None, uid=None, host=DEFAULT_ZHOUPU_HOST, 
     )
     store_rows = derive_store_rows(store_records, sales_rows, inventory_records)
 
-    # 扩展只读财务/采购/仓配模块（按账号权限优雅降级：单个模块无权时记录结构化告警透传 summary.json，不影响核心三表）
-    module_warnings = []
+    # 扩展只读财务/采购/仓配模块（按账号权限优雅降级：
+    # 单个模块无权时记录结构化告警透传 summary.json，不影响核心三表）
+    module_warnings: list[str] = []
     module_warnings_path = os.path.join(DATA_DIR, ".module_warnings.json")
-    _secrets_for_redact = [jwt_token, normalize_jwt(jwt_token)]
+    _secrets_for_redact = [s for s in (jwt_token, normalize_jwt(jwt_token)) if s]
 
-    def _safe_err(exc):
+    def _safe_err(exc: BaseException) -> str:
         return redact_secrets(f"{type(exc).__name__}: {exc}", _secrets_for_redact)[:180]
 
-    def _unlink_if_exists(path_str):
+    def _unlink_if_exists(path_str: str) -> None:
         try:
             if os.path.exists(path_str):
                 os.remove(path_str)
         except OSError:
             pass
 
-    receivables_rows = []
+    receivables_rows: list[dict[str, Any]] = []
     try:
         ar_records = client.fetch_paged(
             "/toliman/funds/receipt-note-summary",
@@ -1891,13 +2129,16 @@ def import_from_zhoupu(jwt_token, cid=None, uid=None, host=DEFAULT_ZHOUPU_HOST, 
         write_csv_with_header(RECEIVABLES_CSV, receivables_rows, RECEIVABLES_COLUMNS)
     except Exception as e:
         _unlink_if_exists(RECEIVABLES_CSV)
-        msg = f"receivables_fetch_failed: 客户应收快照接口跳过（{_safe_err(e)}），财务应收区块保持待核"
+        msg = (
+            f"receivables_fetch_failed: 客户应收快照接口跳过（{_safe_err(e)}），"
+            "财务应收区块保持待核"
+        )
         module_warnings.append(msg)
         print(f"  ⚠️ {msg}", file=sys.stderr, flush=True)
 
-    payments_rows = []
+    payments_rows: list[dict[str, Any]] = []
     try:
-        inout_records = []
+        inout_records: list[Any] = []
         for idx, (seg_start, seg_end) in enumerate(date_chunks, 1):
             seg_label = (
                 f"资金收支明细({seg_start}~{seg_end}, {idx}/{len(date_chunks)})"
@@ -1927,11 +2168,14 @@ def import_from_zhoupu(jwt_token, cid=None, uid=None, host=DEFAULT_ZHOUPU_HOST, 
         write_csv_with_header(PAYMENTS_CSV, payments_rows, PAYMENTS_COLUMNS)
     except Exception as e:
         _unlink_if_exists(PAYMENTS_CSV)
-        msg = f"payments_fetch_failed: 资金收支明细接口跳过（{_safe_err(e)}），回款与银行到账区块保持待核"
+        msg = (
+            f"payments_fetch_failed: 资金收支明细接口跳过（{_safe_err(e)}），"
+            "回款与银行到账区块保持待核"
+        )
         module_warnings.append(msg)
         print(f"  ⚠️ {msg}", file=sys.stderr, flush=True)
 
-    purchases_rows = []
+    purchases_rows: list[dict[str, Any]] = []
     try:
         purch_by_date = _fetch_zhoupu_purchases_by_date(
             client, start_date, end_date, page_size=page_size
@@ -1944,9 +2188,9 @@ def import_from_zhoupu(jwt_token, cid=None, uid=None, host=DEFAULT_ZHOUPU_HOST, 
         module_warnings.append(msg)
         print(f"  ⚠️ {msg}", file=sys.stderr, flush=True)
 
+    fees_rows: list[dict[str, Any]] | None = None
     try:
-        fees_by_date = _fetch_zhoupu_fees_by_date(client, start_date, end_date)
-        fees_rows = normalize_fees_rows(fees_by_date)
+        fees_rows = normalize_fees_rows(_fetch_zhoupu_fees_by_date(client, start_date, end_date))
         write_csv_with_header(FEES_CSV, fees_rows, FEES_COLUMNS)
     except Exception as e:
         _unlink_if_exists(FEES_CSV)
@@ -1956,7 +2200,7 @@ def import_from_zhoupu(jwt_token, cid=None, uid=None, host=DEFAULT_ZHOUPU_HOST, 
         module_warnings.append(msg)
         print(f"  ⚠️ {msg}", file=sys.stderr, flush=True)
 
-    moves_rows = []
+    moves_rows: list[dict[str, Any]] = []
     try:
         moves_by_date = _fetch_zhoupu_inventory_moves_by_date(
             client, start_date, end_date, page_size=page_size
@@ -1965,7 +2209,10 @@ def import_from_zhoupu(jwt_token, cid=None, uid=None, host=DEFAULT_ZHOUPU_HOST, 
         write_csv_with_header(INVENTORY_MOVES_CSV, moves_rows, INVENTORY_MOVES_COLUMNS)
     except Exception as e:
         _unlink_if_exists(INVENTORY_MOVES_CSV)
-        msg = f"inventory_moves_fetch_failed: 库存盘点调整接口跳过（{_safe_err(e)}），盘盈盘亏区块保持待核"
+        msg = (
+            f"inventory_moves_fetch_failed: 库存盘点调整接口跳过（{_safe_err(e)}），"
+            "盘盈盘亏区块保持待核"
+        )
         module_warnings.append(msg)
         print(f"  ⚠️ {msg}", file=sys.stderr, flush=True)
 
@@ -1978,7 +2225,8 @@ def import_from_zhoupu(jwt_token, cid=None, uid=None, host=DEFAULT_ZHOUPU_HOST, 
     # 只写表头，让下游看板将库存总额与临期指标严格标为「待核」。
     if not inventory_rows:
         print(
-            "  ⚠️ 实时库存接口未返回库存行（可能无库存权限或筛选为空）；已保持空表标「待核」，绝不补 0",
+            "  ⚠️ 实时库存接口未返回库存行（可能无库存权限或筛选为空）；"
+            "已保持空表标「待核」，绝不补 0",
             file=sys.stderr,
             flush=True,
         )
@@ -2017,7 +2265,7 @@ def import_from_zhoupu(jwt_token, cid=None, uid=None, host=DEFAULT_ZHOUPU_HOST, 
     print_data_summary()
 
 
-def detect_file_type(filepath):
+def detect_file_type(filepath: str | os.PathLike[str]) -> str | None:
     """检测文件类型"""
     ext = os.path.splitext(filepath)[1].lower()
     if ext in (".xlsx",):
@@ -2030,7 +2278,7 @@ def detect_file_type(filepath):
         return None
 
 
-def read_excel(filepath):
+def read_excel(filepath: str | os.PathLike[str]) -> list[dict[str, Any]]:
     """读取 Excel 文件"""
     ext = os.path.splitext(filepath)[1].lower()
     if ext == ".xls":
@@ -2054,12 +2302,12 @@ def read_excel(filepath):
     if not rows:
         return []
 
-    headers = [str(h).strip() if h else f"列{i+1}" for i, h in enumerate(rows[0])]
-    data = []
+    headers = [str(h).strip() if h else f"列{i + 1}" for i, h in enumerate(rows[0])]
+    data: list[dict[str, Any]] = []
     for row in rows[1:]:
         if all(v is None for v in row):
             continue
-        record = {}
+        record: dict[str, Any] = {}
         for i, h in enumerate(headers):
             val = row[i] if i < len(row) else None
             record[h] = str(val).strip() if val is not None else ""
@@ -2067,7 +2315,7 @@ def read_excel(filepath):
     return data
 
 
-def read_csv_file(filepath):
+def read_csv_file(filepath: str | os.PathLike[str]) -> list[dict[str, Any]]:
     """读取 CSV 文件"""
     encodings = ["utf-8-sig", "utf-8", "gbk", "gb2312", "gb18030", "latin1"]
     decode_success = False
@@ -2077,10 +2325,7 @@ def read_csv_file(filepath):
                 # 检测分隔符
                 sample = f.read(4096)
                 f.seek(0)
-                if "\t" in sample and "," not in sample:
-                    delimiter = "\t"
-                else:
-                    delimiter = ","
+                delimiter = "\t" if "\t" in sample and "," not in sample else ","
                 reader = csv.DictReader(f, delimiter=delimiter)
                 data = list(reader)
                 decode_success = True
@@ -2099,13 +2344,15 @@ def read_csv_file(filepath):
     sys.exit(1)
 
 
-def map_columns(data, target_columns):
+def map_columns(
+    data: list[dict[str, Any]], target_columns: Sequence[str]
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
     """智能列名映射"""
     if not data:
         return data, {}
 
     source_cols = list(data[0].keys())
-    mapping = {}
+    mapping: dict[str, str] = {}
     pii_skip_columns = {"contact_name", "contact_tel"}
 
     for target in target_columns:
@@ -2134,10 +2381,21 @@ def map_columns(data, target_columns):
 
         # 金额、售价和数量不能用子串互认，例如 amount 不能当成 cost_amount。
         if not found and target not in {
-            "line_no", "order_doc_no", "order_line_no",
-            "source_base_qty", "source_base_unit", "source_cost_amount", "source_cost_price",
-            "quantity", "unit_price", "amount", "cost_price", "cost_amount",
-            "gross_profit", "return_quantity", "return_amount",
+            "line_no",
+            "order_doc_no",
+            "order_line_no",
+            "source_base_qty",
+            "source_base_unit",
+            "source_cost_amount",
+            "source_cost_price",
+            "quantity",
+            "unit_price",
+            "amount",
+            "cost_price",
+            "cost_amount",
+            "gross_profit",
+            "return_quantity",
+            "return_amount",
         }:
             # 模糊匹配（包含关键词）
             for src in source_cols:
@@ -2147,9 +2405,9 @@ def map_columns(data, target_columns):
                     break
 
     # 应用映射
-    mapped_data = []
+    mapped_data: list[dict[str, Any]] = []
     for row in data:
-        new_row = {}
+        new_row: dict[str, Any] = {}
         for target in target_columns:
             source = mapping.get(target)
             if source and source in row:
@@ -2161,7 +2419,7 @@ def map_columns(data, target_columns):
     return mapped_data, mapping
 
 
-def auto_fill_computed(data, data_type):
+def auto_fill_computed(data: list[dict[str, Any]], data_type: str) -> list[dict[str, Any]]:
     """自动填充可计算的字段"""
     for row in data:
         if data_type == "sales":
@@ -2181,7 +2439,13 @@ def auto_fill_computed(data, data_type):
             if row.get("gross_profit") in (None, "") and row.get("amount") not in (None, ""):
                 amt_num, amt_bad = _clean_number_strict(row.get("amount"))
                 cost_amt_num, cost_amt_bad = _clean_number_strict(row.get("cost_amount"))
-                if not amt_bad and not cost_amt_bad and amt_num is not None and cost_amt_num and cost_amt_num > 0:
+                if (
+                    not amt_bad
+                    and not cost_amt_bad
+                    and amt_num is not None
+                    and cost_amt_num
+                    and cost_amt_num > 0
+                ):
                     profit = Decimal(str(amt_num)) - Decimal(str(cost_amt_num))
                     row["gross_profit"] = str(profit.quantize(Decimal("0.01"), ROUND_HALF_UP))
 
@@ -2195,10 +2459,10 @@ def auto_fill_computed(data, data_type):
     return data
 
 
-def validate_data(data, data_type):
+def validate_data(data: list[dict[str, Any]], data_type: str) -> tuple[list[str], list[str]]:
     """数据校验"""
-    errors = []
-    warnings = []
+    errors: list[str] = []
+    warnings: list[str] = []
 
     if not data:
         errors.append("文件中没有数据行")
@@ -2209,12 +2473,12 @@ def validate_data(data, data_type):
         for i, row in enumerate(data):
             for field in required:
                 if not row.get(field):
-                    errors.append(f"第{i+2}行: 缺少必需字段 [{field}]")
+                    errors.append(f"第{i + 2}行: 缺少必需字段 [{field}]")
                     if len(errors) > 10:
                         errors.append("...（错误过多，仅显示前10条）")
                         return errors, warnings
             if not row.get("order_date"):
-                warnings.append(f"第{i+2}行: 缺少日期，将使用今天的日期")
+                warnings.append(f"第{i + 2}行: 缺少日期，将使用今天的日期")
                 row["order_date"] = datetime.now().strftime("%Y-%m-%d")
 
     elif data_type == "inventory":
@@ -2222,14 +2486,14 @@ def validate_data(data, data_type):
         for i, row in enumerate(data):
             for field in required:
                 if not row.get(field):
-                    errors.append(f"第{i+2}行: 缺少必需字段 [{field}]")
+                    errors.append(f"第{i + 2}行: 缺少必需字段 [{field}]")
                     if len(errors) > 10:
                         return errors, warnings
 
     return errors, warnings
 
 
-def import_file(filepath, data_type):
+def import_file(filepath: str, data_type: str) -> None:
     """导入用户数据文件"""
     ensure_dirs()
 
@@ -2243,6 +2507,7 @@ def import_file(filepath, data_type):
 
     # 读取文件
     file_type = detect_file_type(filepath)
+    data: list[dict[str, Any]] = []
     if file_type == "excel":
         data = read_excel(filepath)
     elif file_type == "excel_legacy":
@@ -2302,7 +2567,7 @@ def import_file(filepath, data_type):
     print_data_summary()
 
 
-def print_data_summary():
+def print_data_summary() -> None:
     """打印已导入数据概要"""
     print("\n📊 已导入数据概要:")
 
@@ -2310,7 +2575,7 @@ def print_data_summary():
         with open(SALES_CSV, "r", encoding="utf-8-sig") as f:
             reader = csv.DictReader(f)
             rows = list(reader)
-            dates = sorted(set(r.get("order_date", "") for r in rows if r.get("order_date")))
+            dates = sorted({r.get("order_date", "") for r in rows if r.get("order_date")})
             total_amount = sum(safe_float(r.get("amount", 0)) for r in rows)
             print(f"  • 销售数据: {len(rows)} 条", end="")
             if dates:
@@ -2335,7 +2600,7 @@ def print_data_summary():
         print("  • 门店数据: 未导入")
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="新经销生意参谋数据导入助手")
     parser.add_argument(
         "--source",
@@ -2358,7 +2623,9 @@ def main():
     if args.source == "zhoupu":
         if not args.jwt:
             print("❌ 舟谱模式必须传 --jwt")
-            print("   示例：python3 import_data.py --source zhoupu --jwt '你的token' --cid 99999999")
+            print(
+                "   示例：python3 import_data.py --source zhoupu --jwt '你的token' --cid 99999999"
+            )
             sys.exit(1)
         if is_placeholder_jwt(args.jwt):
             print("❌ 当前 JWT 还是占位值，不能访问舟谱。")
@@ -2386,7 +2653,10 @@ def main():
         import_file(args.file, args.type)
     else:
         print("用法:")
-        print("  舟谱自动拉数:  python3 import_data.py --source zhoupu --jwt '你的token' --cid 99999999")
+        print(
+            "  舟谱自动拉数:  python3 import_data.py --source zhoupu "
+            "--jwt '你的token' --cid 99999999"
+        )
         print("  导入销售数据:  python3 import_data.py --type sales --file 你的文件.xlsx")
         print("  导入库存数据:  python3 import_data.py --type inventory --file 你的文件.xlsx")
         print("  导入门店数据:  python3 import_data.py --type stores --file 你的文件.csv")

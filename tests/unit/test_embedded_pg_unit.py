@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -69,7 +70,8 @@ def test_detect_platform_key_and_catalog_integrity() -> None:
         primary, fallback = spec.download_urls
         assert primary.startswith("https://maven.aliyun.com/repository/public/")
         assert fallback.startswith("https://repo1.maven.org/maven2/")
-        assert PG_VERSION in primary and PG_VERSION in fallback
+        assert PG_VERSION in primary
+        assert PG_VERSION in fallback
 
 
 def test_unpack_verified_jar_checks_sha256_and_blocks_traversal(tmp_path: Path) -> None:
@@ -193,15 +195,21 @@ def test_doctor_no_longer_fails_on_docker_and_preflight_zero_docker(
     ):
         assert artifact in sh_txt
 
-    if shutil.which("bash"):
+    bash = shutil.which("bash")
+    if bash:
+        script = (REPO_ROOT / "scripts" / "preflight.sh").as_posix()
+        if os.path.normcase(bash) == os.path.normcase(
+            os.path.join(os.environ.get("SYSTEMROOT", r"C:\Windows"), "System32", "bash.exe")
+        ):
+            script = f"/mnt/{script[0].lower()}/{script[3:]}"
         res = subprocess.run(
-            ["bash", str(REPO_ROOT / "scripts" / "preflight.sh")],
+            ["bash", script],
             cwd=REPO_ROOT,
             capture_output=True,
             text=True,
             check=False,
         )
-        assert res.returncode == 0, res.stderr
+        assert res.returncode == 0, (res.stdout, res.stderr)
         data: dict[str, Any] = json.loads(res.stdout)
         assert data["database_modes"]["docker_required"] is False
         assert data["database_modes"]["recommended"] == "embedded_pg16"

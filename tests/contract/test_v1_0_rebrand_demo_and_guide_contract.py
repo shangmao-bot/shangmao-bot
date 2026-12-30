@@ -32,7 +32,8 @@ def test_v1_brand_logo_and_dual_reader_guide_surface() -> None:
     guide_txt = guide.read_text(encoding="utf-8")
     assert "第一部分：给经销商老板" in guide_txt
     assert "第二部分：给 AI 助手看" in guide_txt
-    assert "Windows" in guide_txt and "PowerShell" in guide_txt
+    assert "Windows" in guide_txt
+    assert "PowerShell" in guide_txt
     assert "https://github.com/shangmao-bot/shangmao-bot.git" in guide_txt
     assert "shangmao-bot/shangmao-bot" in guide_txt
     assert "热更新" in guide_txt
@@ -54,7 +55,8 @@ def test_v1_brand_logo_and_dual_reader_guide_surface() -> None:
         "docs/assets/logo-banner.svg",
     ):
         svg_txt = (REPO_ROOT / asset).read_text(encoding="utf-8")
-        assert "<svg" in svg_txt and "</svg>" in svg_txt
+        assert "<svg" in svg_txt
+        assert "</svg>" in svg_txt
 
     app = create_app()
     with TestClient(app) as client:
@@ -126,15 +128,19 @@ def test_v1_rich_anonymized_demo_lights_up_all_tabs_alerts_and_waterfall(
 
         # 校验首页 6 板块体检、仓配时效实数、机会门店、盘点差异、冻结快照与 8/8 场景全亮
         ov = client.get("/api/workbench/overview?demo=1").json()["data"]
-        assert ov["fulfillment_summary"] and ov["fulfillment_summary"]["delivery_count"] > 0
-        assert ov["fee_summary"] and ov["fee_summary"]["total_fee_cents"] > 0
+        assert ov["fulfillment_summary"]
+        assert ov["fulfillment_summary"]["delivery_count"] > 0
+        assert ov["fee_summary"]
+        assert ov["fee_summary"]["total_fee_cents"] > 0
         assert ov["stock_summary"]["expired_dead_stock_lots"] >= 3
 
         op = client.get("/api/workbench/operations?demo=1").json()["data"]
         fc = op["fulfillment_card"]
         assert fc["available"] is True
-        assert fc["delivery_count"] > 0 and fc["same_day_rate_pct"] is not None
-        assert len(fc["delay_buckets"]) == 4 and len(fc["warehouse_breakdown"]) >= 2
+        assert fc["delivery_count"] > 0
+        assert fc["same_day_rate_pct"] is not None
+        assert len(fc["delay_buckets"]) == 4
+        assert len(fc["warehouse_breakdown"]) >= 2
 
         pr = client.get("/api/workbench/products?demo=1").json()["data"]
         assert len(pr["opportunity_stores"]) >= 4

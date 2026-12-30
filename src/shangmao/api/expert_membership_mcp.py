@@ -29,7 +29,7 @@ import time
 import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, Literal
@@ -301,13 +301,6 @@ def _parse_iso_dt(raw: str) -> datetime | None:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=_SHANGMAO_TZ)
     return dt
-
-
-def _mask_code(code: str) -> str:
-    clean = str(code or "").strip()
-    if len(clean) <= 6:
-        return "****"
-    return f"{clean[:4]}****{clean[-4:]}"
 
 
 def resolve_expert_membership_view(
@@ -659,7 +652,7 @@ def _read_clock_hwm(path: Path, *, expected_tenant_id: str) -> datetime | None:
         raise _ClockStateError("clock_state_unavailable", "clock_hwm_corrupt") from exc
     if parsed.tzinfo is None:
         raise _ClockStateError("clock_state_unavailable", "clock_hwm_corrupt")
-    return parsed.astimezone(timezone.utc)
+    return parsed.astimezone(UTC)
 
 
 def _write_clock_hwm(tenant_id: str, path: Path, now_utc: datetime) -> None:
@@ -674,7 +667,7 @@ def _write_clock_hwm(tenant_id: str, path: Path, now_utc: datetime) -> None:
     payload = {
         "version": 1,
         "tenant_id": tenant_id,
-        "high_water_utc": now_utc.astimezone(timezone.utc).isoformat(),
+        "high_water_utc": now_utc.astimezone(UTC).isoformat(),
     }
     raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     fd, tmp_name = tempfile.mkstemp(prefix=".clock_hwm_", suffix=".tmp", dir=str(parent))
@@ -714,7 +707,7 @@ def _sync_record_clock_hwm(
         return
     if not isinstance(data, dict) or str(data.get("tenant_id") or "") != str(tenant_id):
         return
-    data["clock_hwm_at"] = hwm_utc.astimezone(timezone.utc).isoformat()
+    data["clock_hwm_at"] = hwm_utc.astimezone(UTC).isoformat()
     _atomic_write_private_json(path, data)
 
 
@@ -728,7 +721,7 @@ def _enforce_clock_hwm(
     already_locked: bool = False,
 ) -> datetime:
     """租户锁内校验系统时钟未回拨；双份高水位防删除绕过，正常前进时原子单调推进。"""
-    now_utc = _normalize_aware_dt(now_val).astimezone(timezone.utc)
+    now_utc = _normalize_aware_dt(now_val).astimezone(UTC)
     path = _clock_hwm_path(tenant_id, config_dir)
     # N-2：无会员记录且只读探测且高水位文件不存在时，避免创建目录或争抢排他锁产生写副作用
     if rec is None and not update and not path.exists() and not path.is_symlink():
@@ -748,7 +741,7 @@ def _enforce_clock_hwm(
                 parsed_rec_hwm = _parse_iso_dt(rec.clock_hwm_at)
                 if parsed_rec_hwm is None:
                     raise _ClockStateError("clock_state_unavailable", "record_clock_hwm_corrupt")
-                rec_hwm_utc = parsed_rec_hwm.astimezone(timezone.utc)
+                rec_hwm_utc = parsed_rec_hwm.astimezone(UTC)
                 seed_candidates.append(rec_hwm_utc)
                 # 会员记录已有高水位但独立高水位文件被删除：按篡改/删除 Fail-Closed，绝不重置！
                 if file_hwm is None:
@@ -758,7 +751,7 @@ def _enforce_clock_hwm(
             for raw_dt in (rec.activated_at, rec.not_before):
                 parsed_seed = _parse_iso_dt(raw_dt)
                 if parsed_seed is not None:
-                    seed_candidates.append(parsed_seed.astimezone(timezone.utc))
+                    seed_candidates.append(parsed_seed.astimezone(UTC))
 
         hwm_candidates: list[datetime] = list(seed_candidates)
         if file_hwm is not None:
@@ -1332,7 +1325,7 @@ def activate_or_renew_expert_membership(
             "ticket_fingerprint": fingerprint,
             "activation_source": activation_source,
             "bound_instance_id": bound_instance_id,
-            "clock_hwm_at": checked_hwm_utc.astimezone(timezone.utc).isoformat(),
+            "clock_hwm_at": checked_hwm_utc.astimezone(UTC).isoformat(),
         }
         try:
             final_hwm_utc = _enforce_clock_hwm(
@@ -1343,7 +1336,7 @@ def activate_or_renew_expert_membership(
                 update=True,
                 already_locked=True,
             )
-            record_payload["clock_hwm_at"] = final_hwm_utc.astimezone(timezone.utc).isoformat()
+            record_payload["clock_hwm_at"] = final_hwm_utc.astimezone(UTC).isoformat()
             _atomic_write_private_json(_membership_file_path(tid, config_dir), record_payload)
         except _ClockStateError as exc:
             if claimed:
@@ -2513,9 +2506,8 @@ def _expert_key_forbidden(key: Any, role: str) -> bool:
         or "gross_profit" in lowered
         or "receivable" in lowered
         or "credit_limit" in lowered
-        or lowered.startswith("ar_")
+        or lowered.startswith(("ar_", "fee_"))
         or "_ar_" in lowered
-        or lowered.startswith("fee_")
     )
 
 
@@ -2640,12 +2632,6 @@ def _remote_fields(
 def _remote_string_list(value: Any, path: str) -> None:
     if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
         raise ValueError(f"{path} must be a string array")
-
-
-def _remote_numeric_fields(value: Mapping[str, Any], path: str) -> None:
-    for key, raw in value.items():
-        if raw is not None and _decimal_value(raw) is None:
-            raise ValueError(f"{path}.{key} must be numeric or null")
 
 
 _CHANNEL_TOP = frozenset(

@@ -121,7 +121,9 @@ def test_lint_03_same_layer_conflict_blocks_and_names_sources() -> None:
     with pytest.raises(ConfigLintError) as exc_info:
         compile_config("t-demo", cands)
     v3 = [v for v in exc_info.value.violations if v.rule_id == "lint_03_same_layer_conflict"]
-    assert v3 and "q04_a" in v3[0].message and "q04_b" in v3[0].message
+    assert v3
+    assert "q04_a" in v3[0].message
+    assert "q04_b" in v3[0].message
 
 
 def test_lint_04_safety_regression_blocks_all_vectors() -> None:

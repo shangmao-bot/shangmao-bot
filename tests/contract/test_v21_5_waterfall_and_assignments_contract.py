@@ -139,7 +139,8 @@ def test_zhoupu_v215_adjustments_3tier_assignments_and_v2_waterfall(
     # 调差负金额行拆入 return_lines (amount_only, base_qty=0)，销售行零负单价
     assert all(float(ln["trade_unit_price"]) >= 0 for ln in t["sales_order_lines"])
     adj_rets = [r for r in t["return_lines"] if r.get("refund_kind") == "amount_only"]
-    assert len(adj_rets) == 1 and adj_rets[0]["trade_unit_price"] == "20.00"
+    assert len(adj_rets) == 1
+    assert adj_rets[0]["trade_unit_price"] == "20.00"
 
     with Session(admin_engine) as s, s.begin():
         import_package(s, res.package)
@@ -164,7 +165,8 @@ def test_zhoupu_v215_adjustments_3tier_assignments_and_v2_waterfall(
 
         assert net_sales_cents(rs, tid, "2026-10-01", "2026-10-02") == 27000
         assert net_sales_cents(rs, tid, "2026-11-01", "2026-11-02") == 33200
-    assert not wf.computable and wf.status == "locked_insufficient_cost_coverage"
+    assert not wf.computable
+    assert wf.status == "locked_insufficient_cost_coverage"
     assert wf.invalid_line_count == 0
     assert wf.excluded_missing_cost_disclosure.baseline_excluded_sales_cents == 3000
     assert wf.excluded_missing_cost_disclosure.current_excluded_sales_cents == 3200

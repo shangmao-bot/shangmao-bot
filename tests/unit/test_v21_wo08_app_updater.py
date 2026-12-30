@@ -147,7 +147,8 @@ def test_apply_app_update_backup_first_hash_check_and_rollback_hints(tmp_path: P
         current_version="2.1.0",
         runner=_never_run,
     )
-    assert dry_rep.ok is True and dry_rep.status == "dry_run_verified"
+    assert dry_rep.ok is True
+    assert dry_rep.status == "dry_run_verified"
     assert called == []
 
     # 3) 备份失败 -> 立即中止，绝不继续执行 pip / alembic
@@ -165,7 +166,8 @@ def test_apply_app_update_backup_first_hash_check_and_rollback_hints(tmp_path: P
             current_version="2.1.0",
             runner=_fail_backup,
         )
-    assert len(called) == 1 and "pg_dump" in " ".join(called[0])
+    assert len(called) == 1
+    assert "pg_dump" in " ".join(called[0])
 
     # 4) 完整升级链路：pg_dump -> pip install --no-deps -> alembic upgrade head -> smb doctor
     called.clear()
@@ -183,8 +185,10 @@ def test_apply_app_update_backup_first_hash_check_and_rollback_hints(tmp_path: P
         current_version="2.1.0",
         runner=_ok_runner,
     )
-    assert ok_rep.ok is True and ok_rep.status == "upgraded"
-    assert ok_rep.backup is not None and ok_rep.backup.backup_path.is_file()
+    assert ok_rep.ok is True
+    assert ok_rep.status == "upgraded"
+    assert ok_rep.backup is not None
+    assert ok_rep.backup.backup_path.is_file()
     assert len(called) == 4
     assert "pg_dump" in " ".join(called[0])
     assert "--no-deps" in called[1]
@@ -206,7 +210,8 @@ def test_apply_app_update_backup_first_hash_check_and_rollback_hints(tmp_path: P
         current_version="2.1.0",
         runner=_fail_alembic,
     )
-    assert fail_rep.ok is False and fail_rep.status == "failed"
+    assert fail_rep.ok is False
+    assert fail_rep.status == "failed"
     assert fail_rep.backup is not None
     assert any("pg_restore" in h for h in fail_rep.rollback_hints)
     clear_cached_app_update()

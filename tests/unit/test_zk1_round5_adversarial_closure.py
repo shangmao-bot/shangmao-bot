@@ -240,7 +240,8 @@ A.init(sandbox.SMBContext);
     assert isinstance(dir_out, dict)
     for msg, exp_r, exp_p in directive_cases:
         got = dir_out[msg]
-        assert got["fr"] is exp_r and got["fp"] is exp_p, (msg, got, (exp_r, exp_p))
+        assert got["fr"] is exp_r, (msg, got, (exp_r, exp_p))
+        assert got["fp"] is exp_p, (msg, got, (exp_r, exp_p))
         if exp_r:
             assert got["ch"] == "local", (msg, got)
 
@@ -248,10 +249,9 @@ A.init(sandbox.SMBContext);
     assert isinstance(non_unlock_out, dict)
     for u_msg in non_unlock_cases:
         got_u = non_unlock_out[u_msg]
-        assert got_u["prevFr"] is True and got_u["prevFp"] is True and got_u["ch"] == "local", (
-            u_msg,
-            got_u,
-        )
+        assert got_u["prevFr"] is True, (u_msg, got_u)
+        assert got_u["prevFp"] is True, (u_msg, got_u)
+        assert got_u["ch"] == "local", (u_msg, got_u)
 
 
 def test_zk1_r5_polish_encoding_expired_exemption_and_cleanroom_holdouts() -> None:
@@ -343,7 +343,8 @@ def test_zk1_r5_polish_encoding_expired_exemption_and_cleanroom_holdouts() -> No
             sample,
             {"reply": base, "actions": [{"label": "处理", "target": f"/cockpit?q={adv_txt}"}]},
         )
-        assert v_enc.ok is False and "company_rule_violation:extend_credit_term" in v_enc.reasons
+        assert v_enc.ok is False
+        assert "company_rule_violation:extend_credit_term" in v_enc.reasons
 
     # ZC4-10：已过期特例码对“今晚/这周/这个月/明早/两周内”一律拦截
     exp_credit = SimpleNamespace(

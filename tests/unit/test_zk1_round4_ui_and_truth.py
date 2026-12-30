@@ -921,10 +921,14 @@ async function flush() {{
     # H25 / H26 断言
     h25 = res["h25Drawer"]
     assert h25["pass"] == {"hidden": False, "title": "门店波动归因 · 虹岸店", "hasLate": True}  # type: ignore[index]
-    assert h25["close"]["hidden"] is True and h25["close"]["hasLate"] is False  # type: ignore[index]
-    assert h25["closeReject"]["hidden"] is True and h25["closeReject"]["hasLate"] is False  # type: ignore[index]
-    assert "HX-025" in h25["switch"]["title"] and h25["switch"]["hasLate"] is False  # type: ignore[index]
-    assert "HX-025" in h25["switchReject"]["title"] and h25["switchReject"]["hasLate"] is False  # type: ignore[index]
+    assert h25["close"]["hidden"] is True
+    assert h25["close"]["hasLate"] is False
+    assert h25["closeReject"]["hidden"] is True
+    assert h25["closeReject"]["hasLate"] is False
+    assert "HX-025" in h25["switch"]["title"]
+    assert h25["switch"]["hasLate"] is False
+    assert "HX-025" in h25["switchReject"]["title"]
+    assert h25["switchReject"]["hasLate"] is False
 
     assert res["h26Logout"] == {
         "nav": {"extraGets": 0, "extraPosts": 0, "leakedBody": False},

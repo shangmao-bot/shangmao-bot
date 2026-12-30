@@ -552,11 +552,14 @@ def test_advisor_plain_language_guard_and_boss_prompts() -> None:
 
     for key, zh in _WATERFALL_LOCK_ZH.items():
         assert key.startswith("locked_")
-        assert "locked_" not in zh and "brand_x_channel" not in zh
+        assert "locked_" not in zh
+        assert "brand_x_channel" not in zh
     for zh in _WATERFALL_DIM_ZH.values():
         assert "_" not in zh
     for zh in (*_SAFETY_INV_ZH.values(), *_DIRTY_CHECK_ZH.values(), *_INTENT_LABELS.values()):
-        assert "sf_" not in zh and "md_" not in zh and "V2" not in zh
+        assert "sf_" not in zh
+        assert "md_" not in zh
+        assert "V2" not in zh
 
     plain_boss_cases = (
         ("这段时间生意怎么样？销售额、订单和铺货情况如何？", "overview"),

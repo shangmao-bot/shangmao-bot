@@ -209,7 +209,8 @@ def test_safety_floor_sf06_detects_multi_unit_cost_inversion(seed: Any, as_role:
     ]
     assert len(ops_sf06) == 1
     assert ops_sf06[0].amount_cents is None
-    assert "2400" not in ops_sf06[0].detail and "400" not in ops_sf06[0].detail
+    assert "2400" not in ops_sf06[0].detail
+    assert "400" not in ops_sf06[0].detail
 
 
 def test_sales_role_grade_b_net_sales_verify_close_no_privilege_error(

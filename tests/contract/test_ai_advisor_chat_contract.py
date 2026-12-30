@@ -99,10 +99,9 @@ def _flatten_response_text(ans: dict[str, Any]) -> str:
     parts: list[str] = [str(ans.get("reply") or ""), *(str(b) for b in ans.get("bullets") or [])]
     for m in ans.get("metrics") or []:
         parts.extend(
-            [str(m.get("label") or ""), str(m.get("value") or ""), str(m.get("sub") or "")]
+            str(m.get(k) or "") for k in ("label", "value", "sub")
         )
-    for d in ans.get("doc_refs") or []:
-        parts.append(str(d.get("label") or ""))
+    parts.extend(str(d.get("label") or "") for d in ans.get("doc_refs") or [])
     return "\n".join(parts)
 
 
@@ -134,7 +133,8 @@ def test_advisor_chat_demo_mode_all_intents_and_role_focus(
             r_svg = client.get(brand_path)
             assert r_svg.status_code == 200, brand_path
             assert "image/svg+xml" in r_svg.headers.get("content-type", "")
-            assert "<svg" in r_svg.text and "</svg>" in r_svg.text
+            assert "<svg" in r_svg.text
+            assert "</svg>" in r_svg.text
 
         for page_path in ("/cockpit?demo=1", "/m?demo=1", "/v2?demo=1"):
             r_page = client.get(page_path)
@@ -558,7 +558,8 @@ def test_advisor_e2e_outbound_redaction_lock_enforcement_and_bearer_token(
             ).scalar()
             or ""
         )
-        assert sample_cust and sample_prod
+        assert sample_cust
+        assert sample_prod
         u = create_user_account(
             s,
             tenant_id=DEMO_TENANT,
@@ -733,7 +734,8 @@ def test_standalone_demo_html_advisor_matrix_role_isolation_and_period_sync(
         html_src,
         re.S,
     )
-    assert m_api is not None and m_periods is not None
+    assert m_api is not None
+    assert m_periods is not None
     base_api = json.loads(m_api.group(1).replace(r"<\/", "</"))
     periods_obj = json.loads(m_periods.group(1).replace(r"<\/", "</"))
     m_role_api = re.search(
@@ -778,7 +780,8 @@ def test_standalone_demo_html_advisor_matrix_role_isolation_and_period_sync(
         html_src,
         re.S,
     )
-    assert m_tp_modes is not None and m_tp_brands is not None
+    assert m_tp_modes is not None
+    assert m_tp_brands is not None
     tp_modes_obj = json.loads(m_tp_modes.group(1).replace(r"<\/", "</"))
     tp_brands_obj = json.loads(m_tp_brands.group(1).replace(r"<\/", "</"))
 
@@ -798,7 +801,8 @@ def test_standalone_demo_html_advisor_matrix_role_isolation_and_period_sync(
                     contains_sensitive_keys(_deref_nested(tp_brands_obj, pl, wm, bkey), role_k)
                     == []
                 )
-        assert role_k in tp_brands_obj and "" in tp_brands_obj[role_k]
+        assert role_k in tp_brands_obj
+        assert "" in tp_brands_obj[role_k]
     m = re.search(r"const OFFLINE_ADVISOR = (\{.*?\});\n  const LOGO_URI =", html_src, re.S)
     assert m is not None, "离线 HTML 必须内嵌单源预计算 OFFLINE_ADVISOR 矩阵"
     matrix = json.loads(m.group(1).replace(r"<\/", "</"))
@@ -869,9 +873,8 @@ def test_standalone_demo_html_advisor_matrix_role_isolation_and_period_sync(
         "/static/brand/logo-avatar-light.svg",
         "/static/brand/logo-avatar-dark.svg",
     ):
-        assert req_k in brand_map and brand_map[req_k].startswith(
-            "data:image/svg+xml;base64,"
-        )
+        assert req_k in brand_map
+        assert brand_map[req_k].startswith("data:image/svg+xml;base64,")
 
 
 def test_deploy_guide_uses_smb_setup_security_runtime_env_and_no_repo_dotenv() -> None:

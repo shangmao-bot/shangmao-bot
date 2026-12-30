@@ -346,7 +346,8 @@ def test_byok_and_status_endpoints_require_consent_and_sync_harness_state(
         )
         assert refused.status_code == 400
         assert refused.json()["detail"] == CONSENT_MSG
-        assert saved == [] and not harness_file.exists()
+        assert saved == []
+        assert not harness_file.exists()
 
         # 2) 显式勾选知情同意后开启：回传生效态，0o600 落盘，status 同步
         enabled = cli.post(
@@ -361,12 +362,14 @@ def test_byok_and_status_endpoints_require_consent_and_sync_harness_state(
         )
         assert enabled.status_code == 200, enabled.text
         body = enabled.json()
-        assert body["byok_enabled"] is True and body["byok_harness_enabled"] is True
+        assert body["byok_enabled"] is True
+        assert body["byok_harness_enabled"] is True
         assert body["byok_harness_consent_at"].startswith("20")
         assert harness_file.is_file()
         assert stat.S_IMODE(harness_file.stat().st_mode) == 0o600
         disk = json.loads(harness_file.read_text(encoding="utf-8"))
-        assert disk["tenant_id"] == tid and disk["enabled"] is True
+        assert disk["tenant_id"] == tid
+        assert disk["enabled"] is True
         assert disk["plaintext_consent"] is True
         assert disk["accepted_by"] == info["boss_user_id"]
         status_on = cli.get(STATUS_PATH, headers=hdrs).json()
@@ -560,7 +563,8 @@ def test_chat_routes_to_harness_when_enabled_and_streams_tool_progress(
         assert data["tool_trace"][0]["ok"] is True
         assert data["metrics"] == []
         assert "自有大模型智能工具查账（deepseek-chat" in data["disclosure"]
-        assert harness_calls["run"] == 1 and harness_calls["iter"] == 0
+        assert harness_calls["run"] == 1
+        assert harness_calls["iter"] == 0
         assert legacy["byok"] == 0
         first = json.loads(seen[0].content)
         roles = [m["role"] for m in first["messages"]]
@@ -583,7 +587,8 @@ def test_chat_routes_to_harness_when_enabled_and_streams_tool_progress(
         assert stream.headers["content-type"].startswith("text/event-stream")
         frames = _parse_sse(stream.text)
         kinds = [name for name, _ in frames]
-        assert kinds[0] == "status" and kinds[-1] == "final"
+        assert kinds[0] == "status"
+        assert kinds[-1] == "final"
         assert kinds.index("tool_start") < kinds.index("tool_done") < kinds.index("final")
         by_name = {name: payload for name, payload in frames if name != "final"}
         assert "正在" in by_name["status"]["message"]
@@ -664,7 +669,8 @@ def test_chat_stream_gates_auth_build_lens_ratelimit_and_identity(
         assert stale.status_code == 200, stale.text
         assert stale.headers[COCKPIT_ASSETS_STALE_HEADER] == "1"
         assert [name for name, _ in _parse_sse(stale.text)] == ["final"]
-        assert seen == [] and harness_calls == {"run": 0, "iter": 0}
+        assert seen == []
+        assert harness_calls == {"run": 0, "iter": 0}
 
         # 只读 API 令牌：用不带 smb_session Cookie 的独立客户端仅传 Bearer，
         # 身份门禁在前，Harness 零调用
@@ -679,7 +685,8 @@ def test_chat_stream_gates_auth_build_lens_ratelimit_and_identity(
         assert ro.status_code == 200, ro.text
         assert [name for name, _ in _parse_sse(ro.text)] == ["final"]
         ro_final = _parse_sse(ro.text)[0][1]["response"]
-        assert ro_final["engine_mode"] == "deterministic" and ro_final["tool_trace"] == []
+        assert ro_final["engine_mode"] == "deterministic"
+        assert ro_final["tool_trace"] == []
         assert "智能工具查账" not in ro_final["disclosure"]
         ai_advisor.reset_advisor_rate_limits()
         ro_chat = token_cli.post(CHAT_PATH, params=QPARAMS, json=msg, headers=token_headers)
@@ -693,7 +700,8 @@ def test_chat_stream_gates_auth_build_lens_ratelimit_and_identity(
         sales = cli.post(STREAM_PATH, params=QPARAMS, headers=hdrs, json=msg)
         assert sales.status_code == 200, sales.text
         assert [name for name, _ in _parse_sse(sales.text)] == ["final"]
-        assert seen == [] and harness_calls == {"run": 0, "iter": 0}
+        assert seen == []
+        assert harness_calls == {"run": 0, "iter": 0}
 
         # 切换视角预演（老板切到销售视角）：Harness 不接管
         _login(cli, hdrs, info["boss_username"], info["password"])
@@ -706,7 +714,8 @@ def test_chat_stream_gates_auth_build_lens_ratelimit_and_identity(
         )
         assert lens.status_code == 200, lens.text
         assert [name for name, _ in _parse_sse(lens.text)] == ["final"]
-        assert seen == [] and harness_calls == {"run": 0, "iter": 0}
+        assert seen == []
+        assert harness_calls == {"run": 0, "iter": 0}
         assert ts.calls == []
 
         # 用户并发槽被占用：流式入口返回真实 429 + Retry-After
@@ -928,7 +937,8 @@ def test_stale_build_blocks_system_gateway_polish_with_unified_stale_response(
         assert stale.status_code == 200, stale.text
         body = stale.json()
         assert body["engine_mode"] == "deterministic"
-        assert body["cloud_cta"] and body["cloud_cta"]["kind"] == "client_assets_stale"
+        assert body["cloud_cta"]
+        assert body["cloud_cta"]["kind"] == "client_assets_stale"
         assert body["cloud_cta"]["expected_build"] == get_cockpit_build_hash()
         assert stale.headers[COCKPIT_ASSETS_STALE_HEADER] == "1"
         assert stale.headers[COCKPIT_BUILD_EXPECTED_HEADER] == get_cockpit_build_hash()
@@ -984,7 +994,8 @@ def test_stream_thread_start_failure_releases_concurrency_slot(
         assert (tid, info["boss_user_id"]) not in ai_advisor._ACTIVE_USERS
         assert ai_advisor._ACTIVE_TOTAL == 0
         assert forbid == {"run": 0, "iter": 0, "toolset": 0}
-        assert counts["cloud_submit"] == 0 and counts["byok"] == 0, "线程启动失败前后都不得外发"
+        assert counts["cloud_submit"] == 0, "线程启动失败前后都不得外发"
+        assert counts["byok"] == 0, "线程启动失败前后都不得外发"
 
 
 # ==============================================================================
@@ -1260,9 +1271,11 @@ def test_harness_clarification_turn_falls_back_to_clarification_when_preflight_f
             assert body["engine_mode"] == "deterministic"
             assert body["intent_label"] == "请确认查询条件"
             assert body["route_decision"] == "local_free"
-            assert body["tool_trace"] == [] and body["cloud_cta"] is None
+            assert body["tool_trace"] == []
+            assert body["cloud_cta"] is None
         assert len(seen) == seen_before, "未通过门禁时绝不能外发给自配模型"
-        assert counts["cloud_submit"] == 0 and counts["byok"] == 0
+        assert counts["cloud_submit"] == 0
+        assert counts["byok"] == 0
         assert counts["issue_confirm"] == 0
 
 

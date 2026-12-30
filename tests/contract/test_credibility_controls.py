@@ -73,8 +73,10 @@ def test_rebate_crossing_unresolved_threshold(seed, as_role, has_header):
             r.achieved_cents,
             r.current_accrued_rebate_cents,
         )
-        assert r.reference_only and r.current_accrued_rebate_cents is None
-        assert r.achieved_cents is None and "已达" not in r.recommendation
+        assert r.reference_only
+        assert r.current_accrued_rebate_cents is None
+        assert r.achieved_cents is None
+        assert "已达" not in r.recommendation
         if has_header:
             assert r.sales_range_cents == (6000, 10000)
             assert r.rebate_range_cents == (0, 500)
@@ -129,7 +131,9 @@ def test_99500_is_still_short():
     )
     pct, gap, _, hint = pace
     assert pct == 99, (pct, gap, hint)
-    assert gap == 50000 and hint == "missed" and not pace.achieved
+    assert gap == 50000
+    assert hint == "missed"
+    assert not pace.achieved
 
 
 @pytest.mark.parametrize(
@@ -166,7 +170,8 @@ def test_rebate_ownership_and_cutoff(seed, as_role, case):
     if case in ("detail", "other"):
         with as_role(t, "fin", "finance") as s:
             pending = _rebate(s, t)
-            assert pending.unallocated_return_docs == ("RET",) and not pending.enabled
+            assert pending.unallocated_return_docs == ("RET",)
+            assert not pending.enabled
         with seed.session() as s:
             s.execute(
                 text("""INSERT INTO std_return_lines
@@ -181,14 +186,17 @@ def test_rebate_ownership_and_cutoff(seed, as_role, case):
     with as_role(t, "fin", "finance") as s:
         if case == "purchase":
             result = _rebate(s, t, "erp_net_purchase")
-            assert not result.reference_only and result.achieved_cents == 0
+            assert not result.reference_only
+            assert result.achieved_cents == 0
             assert result.sales_range_cents is None
         elif case == "later":
             assert _rebate(s, t).sales_range_cents == (6000, 10000)
         else:
             r = _rebate(s, t)
-            assert r.reference_only and r.status == "reference_only_sales_basis"
-            assert not r.eligible_candidates and "无需" not in r.recommendation
+            assert r.reference_only
+            assert r.status == "reference_only_sales_basis"
+            assert not r.eligible_candidates
+            assert "无需" not in r.recommendation
             expected = {"detail": 6000, "threshold": 9000}.get(case, 10000)
             assert r.achieved_cents == expected
             assert r.current_accrued_rebate_cents == (expected // 20 if expected >= 9000 else 0)
@@ -388,9 +396,12 @@ def test_rebate_reference_stays_unconfirmed_below_at_and_over_first_step(seed, a
         s.commit()
     with as_role(t, "fin", "finance") as s:
         r = _rebate(s, t)
-        assert r.status == "pending_verification" and not r.enabled and r.reference_only
+        assert r.status == "pending_verification"
+        assert not r.enabled
+        assert r.reference_only
         assert r.known_sales_cents == amount
-        assert r.current_accrued_rebate_cents is None and r.gap_cents is None
+        assert r.current_accrued_rebate_cents is None
+        assert r.gap_cents is None
         assert r.sales_range_cents == (None, amount)
         assert r.rebate_range_cents == (0, 0 if amount < 9000 else 450)
         assert "最高档" not in "".join(r.disclosures)

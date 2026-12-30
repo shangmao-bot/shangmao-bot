@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any
@@ -2952,7 +2952,7 @@ def load_zhoupu_package(
     if purchase_order_lines:
         tables["purchase_order_lines"] = purchase_order_lines
 
-    cutoff_at = datetime.now(timezone.utc).isoformat()
+    cutoff_at = datetime.now(UTC).isoformat()
     official_ctrl = source_meta.get("official_control_total")
     missing_ret_dates = sorted(
         bd for bd in dates_missing_explicit_ret if not _is_standalone_date_covered(bd)

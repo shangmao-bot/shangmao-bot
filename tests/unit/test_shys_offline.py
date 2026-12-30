@@ -143,8 +143,10 @@ def invoke(monkeypatch, capsys):
         result = json.loads(cp.out)
         assert not cp.err
         assert result["ok"] is (rc == 0)
-        assert not result["release"] and not result["database_written"]
-        assert result["final_profit"] is None and result["confirmed_support"] is None
+        assert not result["release"]
+        assert not result["database_written"]
+        assert result["final_profit"] is None
+        assert result["confirmed_support"] is None
         assert result["bank_receipts"] is None
         if rc:
             assert result["trial_cents"] is None
@@ -161,18 +163,22 @@ def test_precheck_then_isolated_trial_and_repeat(pack, invoke, monkeypatch):
     calls = []
 
     def check(pkg, **kwargs):
-        assert not kwargs.get("session") and pkg.tenant_id == "shys-trial"
+        assert not kwargs.get("session")
+        assert pkg.tenant_id == "shys-trial"
         calls.append(len(pkg.tables["return_lines"]))
         original(pkg, **kwargs)
 
     monkeypatch.setattr(tabular_importer, "precheck_package", check)
     rc, first = invoke(directory, "--dry-run")
-    assert rc == 0 and first["stage"] == "precheck" and first["trial_cents"] is None
+    assert rc == 0
+    assert first["stage"] == "precheck"
+    assert first["trial_cents"] is None
     assert code not in json.dumps(first)
     assert (first["source_rows"], first["rows"], first["name_review_rows"]) == (7, 5, 1)
     args = ["--dry-run", "--trial-code", code]
     rc, trial = invoke(directory, *args, system="双汇云商")
-    assert rc == 0 and trial["stage"] == "isolated_trial"
+    assert rc == 0
+    assert trial["stage"] == "isolated_trial"
     assert trial["trial_cents"] == {
         "outbound": 10201,
         "returned": 1000,
@@ -180,12 +186,18 @@ def test_precheck_then_isolated_trial_and_repeat(pack, invoke, monkeypatch):
         "line_cost": 5602,
         "line_gross": 3599,
     }
-    assert trial["paid_zero_cost_rows"] == 1 and trial["unlinked_returns"] == 2
-    assert trial["gift_rows"] == 2 and trial["period"] == "2024-02"
+    assert trial["paid_zero_cost_rows"] == 1
+    assert trial["unlinked_returns"] == 2
+    assert trial["gift_rows"] == 2
+    assert trial["period"] == "2024-02"
     assert invoke(directory, *args) == (0, trial)
     assert calls == [2, 2, 2]
     rc, msg = invoke(directory, *args, system="双汇", raw=True)
-    assert rc == 0 and "92.01" in msg and "35.99" in msg and "未写库" in msg and "待核" in msg
+    assert rc == 0
+    assert "92.01" in msg
+    assert "35.99" in msg
+    assert "未写库" in msg
+    assert "待核" in msg
     assert {f.name: f.read_bytes() for f in directory.iterdir()} == before
 
 
@@ -207,18 +219,19 @@ def test_closed_by_default(pack, invoke, opts):
     directory, _, __, write = pack
     write()
     assert invoke(directory, *opts)[0] == 2
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=r"未识别的 ERP 系统"):
         auto_fetch.resolve_fetcher_spec("shys")
 
 
 def test_no_trial_on_other_erp(pack, invoke):
     folder, _, __, write = pack
     rc, msg = invoke(folder, "--dry-run", "--trial-code", write(), system="zhoupu", raw=True)
-    assert rc == 2 and "双汇" in msg
+    assert rc == 2
+    assert "双汇" in msg
 
 
 @pytest.mark.parametrize(
-    "field,value",
+    ("field", "value"),
     [
         ("effective_only", False),
         ("effective_only", 1),
@@ -242,7 +255,7 @@ def test_malformed_or_wrong_scope_rejected(pack, invoke, field, value):
 
 
 @pytest.mark.parametrize(
-    "field,value",
+    ("field", "value"),
     [
         ("source_red", "Y"),
         ("source_reversed", "是"),

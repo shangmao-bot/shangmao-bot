@@ -139,12 +139,15 @@ def test_roi_reuses_existing_engine_and_projects_decimal_control(
     assert data["benefit_cents"] == 2_000
     assert data["investment_cents"] == 1_000
     assert data["formula_id"] == "self_funded_campaign_incremental_gp_roi_v1"
-    assert "毛利增量" in data["formula_text"] and "自费净投入" in data["formula_text"]
-    assert data["entity_dim"] == "campaign" and data["entity_key"] == "CAMP-ROI"
+    assert "毛利增量" in data["formula_text"]
+    assert "自费净投入" in data["formula_text"]
+    assert data["entity_dim"] == "campaign"
+    assert data["entity_key"] == "CAMP-ROI"
     assert data["period"]["review_start"] == "2026-11-06"
     assert data["period"]["review_end"] == "2026-11-08"
     assert data["missing_evidence"] == []
-    assert "费销比" in data["scope_note"] and "不等于 ROI" in data["scope_note"]
+    assert "费销比" in data["scope_note"]
+    assert "不等于 ROI" in data["scope_note"]
     assert data["disclosures"] == ["合成引擎披露"]
 
 
@@ -161,10 +164,12 @@ def test_unsupported_roi_scope_fails_closed_without_db(
     data = _roi_toolset(tmp_path).get_roi_analysis(analysis_scope=analysis_scope)["data"]
     assert data["roi_status"] == "scope_mismatch"
     assert data["roi_pct"] is None
-    assert data["benefit_cents"] is None and data["investment_cents"] is None
+    assert data["benefit_cents"] is None
+    assert data["investment_cents"] is None
     assert data["missing_evidence"]
     assert "self_funded_campaign" in data["scope_note"]
-    assert "费销比" in data["scope_note"] and "不等于 ROI" in data["scope_note"]
+    assert "费销比" in data["scope_note"]
+    assert "不等于 ROI" in data["scope_note"]
     assert "fee_sales_ratio_pct" not in data
 
 
@@ -250,7 +255,7 @@ def test_same_name_store_returns_candidates_and_canonical_key_executes(
                 return self.value[0]["canonical_key"] if self.value else None
             return self.value
 
-        def mappings(self) -> "FakeResult":
+        def mappings(self) -> FakeResult:
             return self
 
         def all(self) -> Any:
@@ -509,10 +514,13 @@ def test_failed_roi_fallback_discusses_only_roi_and_missing_evidence() -> None:
         "boss",
         query_plan=plan,
     )
-    assert "成本" in reply and "ROI" in reply
-    assert "9,999,999.00" not in reply and "350" not in reply
+    assert "成本" in reply
+    assert "ROI" in reply
+    assert "9,999,999.00" not in reply
+    assert "350" not in reply
     assert "经营总览" not in reply
-    assert "费销比" in reply and "不等于 ROI" in reply
+    assert "费销比" in reply
+    assert "不等于 ROI" in reply
 
 
 def test_failed_roi_invalid_model_numbers_stop_after_one_rewrite_without_ledger_spill(
@@ -555,7 +563,8 @@ def test_failed_roi_invalid_model_numbers_stop_after_one_rewrite_without_ledger_
     final = final_of(events)
     assert len(seen) == 3, "规划、取数与首答核验后直接收口，不再额外重写往返"
     assert [name for name, _args in ts.calls] == ["get_roi_analysis"]
-    assert "9999999.99" not in final["reply"] and "350" not in final["reply"]
+    assert "9999999.99" not in final["reply"]
+    assert "350" not in final["reply"]
     assert "缺有效成本" in final["reply"]
     assert "不等于 ROI" in final["reply"]
     assert "not_computable_missing_cost" not in final["reply"]
@@ -638,7 +647,8 @@ def test_fallback_localizes_internal_codes_and_explains_extreme_ratio() -> None:
         {},
         "boss",
     )
-    assert "未配置" in target and "unconfigured" not in target
+    assert "未配置" in target
+    assert "unconfigured" not in target
     pnl = {
         "data": {
             "items": [
@@ -656,7 +666,9 @@ def test_fallback_localizes_internal_codes_and_explains_extreme_ratio() -> None:
         [("get_profit_and_loss_ranking", pnl, ())], {}, "boss"
     )
     assert "-1200.0%" in reply
-    assert "分子" in reply and "分母" in reply and "部分覆盖" in reply
+    assert "分子" in reply
+    assert "分母" in reply
+    assert "部分覆盖" in reply
     assert "结合分母核查" in reply
 
 
@@ -876,10 +888,13 @@ def test_failed_retry_fallback_uses_yesterday_plan_and_actual_tool_period(
     final = final_of(events)
     assert len(seen) == 3
     args = ts.calls[0][1]
-    assert args["period_start"] == start and args["period_end"] == end
-    assert "昨天" in final["reply"] and start in final["reply"]
+    assert args["period_start"] == start
+    assert args["period_end"] == end
+    assert "昨天" in final["reply"]
+    assert start in final["reply"]
     assert "1,234.56" in final["reply"]
-    assert "2026-12-01" not in final["reply"] and "2026-12-31" not in final["reply"]
+    assert "2026-12-01" not in final["reply"]
+    assert "2026-12-31" not in final["reply"]
     assert "9999999.99" not in final["reply"]
 
 
@@ -922,7 +937,8 @@ def test_explicit_customer_and_product_question_allows_exact_double_scope() -> N
     )
     final = final_of(events)
     assert [name for name, _args in ts.calls] == ["get_top_products_and_customers"]
-    assert "合成客户" in final["reply"] and "合成商品" in final["reply"]
+    assert "合成客户" in final["reply"]
+    assert "合成商品" in final["reply"]
 
 
 def test_yesterday_correct_amount_passes_with_evidence_period_synced(

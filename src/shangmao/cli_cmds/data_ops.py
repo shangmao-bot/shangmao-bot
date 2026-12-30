@@ -845,7 +845,7 @@ def _run_fetch_cmd(args: argparse.Namespace, folder: Path, parser: argparse.Argu
         def _read_stdin_text() -> str:
             buf = getattr(sys.stdin, "buffer", None)
             if buf is not None:
-                raw_bytes = buf.read()
+                raw_bytes = bytes(buf.read())
                 for enc in ("utf-8-sig", "gb18030"):
                     try:
                         return raw_bytes.decode(enc)

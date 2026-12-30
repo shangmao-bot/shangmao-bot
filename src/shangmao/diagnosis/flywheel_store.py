@@ -136,16 +136,6 @@ def _clamp_decimal(raw: Any, *, default: Decimal, lo: Decimal, hi: Decimal) -> D
     return val
 
 
-def _clamp_int(raw: Any, *, default: int, lo: int, hi: int) -> int:
-    if raw is None or isinstance(raw, bool):
-        return default
-    try:
-        val = int(raw)
-    except (TypeError, ValueError):
-        return default
-    return max(lo, min(hi, val))
-
-
 def load_active_skill_policy_db(
     session: Session,
     tenant_id: str,

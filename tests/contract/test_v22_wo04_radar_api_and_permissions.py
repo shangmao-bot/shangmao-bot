@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -26,7 +26,7 @@ def _seed_radar_tenant(admin_engine, tenant_id: str) -> dict[str, int]:
                 ),
                 {
                     "tid": tenant_id,
-                    "cut": datetime(2026, 11, 30, 18, 0, tzinfo=timezone.utc),
+                    "cut": datetime(2026, 11, 30, 18, 0, tzinfo=UTC),
                     "bh": f"radar-{tenant_id}",
                 },
             ).scalar_one()
@@ -89,7 +89,7 @@ def _seed_radar_tenant(admin_engine, tenant_id: str) -> dict[str, int]:
                             "tid": tenant_id,
                             "doc": f"{prefix}-{idx}-{tenant_id}",
                             "bd": bd,
-                            "pa": datetime(bd.year, bd.month, bd.day, 9, 0, tzinfo=timezone.utc),
+                            "pa": datetime(bd.year, bd.month, bd.day, 9, 0, tzinfo=UTC),
                             "cid": cid,
                             "bid": bid,
                         },
@@ -124,7 +124,8 @@ def test_radar_html_zero_cdn_csp_and_5_role_permission_matrix(
 
     html_resp = boss_cli.get("/radar")
     assert html_resp.status_code == 200
-    assert "http://" not in html_resp.text and "https://cdn" not in html_resp.text
+    assert "http://" not in html_resp.text
+    assert "https://cdn" not in html_resp.text
     assert "MITNC-1.0" in html_resp.text
     assert "/static/radar/radar.js" in html_resp.text
     assert "script-src 'self'" in html_resp.headers.get("content-security-policy", "")

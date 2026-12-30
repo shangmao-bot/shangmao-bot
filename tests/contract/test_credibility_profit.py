@@ -367,7 +367,8 @@ def test_population_evidence_is_specific():
     # 明确引用证据包中不存在的数值必须被原位遮蔽（不再依赖脆弱中文别名表猜字段）
     bad_res = bind_and_mask_text("售后待核 99 家门店", pack)
     assert bad_res.masked_count == 1
-    assert "99" not in bad_res.text and "〔待核〕" in bad_res.text
+    assert "99" not in bad_res.text
+    assert "〔待核〕" in bad_res.text
 
 
 def test_mixed_region_and_store_partition(seed, tmp_path):
@@ -475,7 +476,8 @@ def test_top_five_and_finance_only_risks(seed, as_role, tmp_path):
             s, ViewerContext(t, "rep_a", "sales", False), _rep_period()
         )
         row = next(g for g in rep.gap_stores if g.canonical_key == f"cust:{c2}")
-        assert row.missing_a_count == 5 and row.missing_a_names == ["标准商品", "商品2", "商品3"]
+        assert row.missing_a_count == 5
+        assert row.missing_a_names == ["标准商品", "商品2", "商品3"]
     payload = _toolset(t, "boss", tmp_path).get_target_and_rebate_progress(
         **NOV, as_of_date="2026-11-30"
     )

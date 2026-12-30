@@ -299,7 +299,8 @@ def test_original_04_advice_states_expert_inputs_expiry_and_precheck(
     )
     final = final_of(events)
     provenance = _provenance(final)
-    assert captured and captured[0]["return_rate_pct"] == 12.5
+    assert captured
+    assert captured[0]["return_rate_pct"] == 12.5
     assert [claim["claim_kind"] for claim in final["claims"]] == [
         "fact",
         "hypothesis",
@@ -402,9 +403,11 @@ def test_original_05_roi_failure_marks_pending_with_fee_ratio_and_gap() -> None:
         "get_roi_analysis",
         "get_ar_and_fee_summary",
     ]
-    assert "待核" in final["reply"] and "8.5%" in final["reply"]
+    assert "待核" in final["reply"]
+    assert "8.5%" in final["reply"]
     assert "缺有效成本" in final["reply"]
-    assert "净销售额" not in final["reply"] and "350" not in final["reply"]
+    assert "净销售额" not in final["reply"]
+    assert "350" not in final["reply"]
     assert final["claims"][0]["evidence_refs"][0]["metric_key"] == "fee_sales_ratio_pct"
     assert provenance["final_disposition"] == "answered"
 
@@ -481,7 +484,8 @@ def test_original_06_loss_stores_use_store_population_not_sku_count() -> None:
     provenance = _provenance(final)
     assert final["query_plan"]["entity_dim"] == "store"
     assert _calls(final)[0][1]["entity_dim"] == "store"
-    assert "2 家" in final["reply"] and "合成亏损店B" in final["reply"]
+    assert "2 家" in final["reply"]
+    assert "合成亏损店B" in final["reply"]
     assert "款商品" not in final["reply"]
     assert final["claims"][0]["evidence_refs"][0]["metric_key"] == "loss_making_count"
     assert provenance["final_disposition"] == "answered"
@@ -546,7 +550,8 @@ def test_original_07_store_return_ranking_is_not_customer_or_region_ranking() ->
     provenance = _provenance(final)
     assert final["query_plan"]["entity_dim"] == "store"
     assert _calls(final)[0][1]["group_by"] == "store"
-    assert "桥西超市" in final["reply"] and "10.00 元" in final["reply"]
+    assert "桥西超市" in final["reply"]
+    assert "10.00 元" in final["reply"]
     assert "区域" not in final["reply"]
     assert final["claims"][0]["evidence_refs"][1]["entity_dim"] == "store"
     assert provenance["final_disposition"] == "answered"
@@ -714,7 +719,8 @@ def test_original_07_customer_return_path_cannot_answer_store_plan() -> None:
         toolset=StoreReturnToolset(),
     )
     final = final_of(events)
-    assert "10.00" not in final["reply"] and "〔待核〕" in final["reply"]
+    assert "10.00" not in final["reply"]
+    assert "〔待核〕" in final["reply"]
     assert final["claims"][0]["evidence_refs"] == []
     assert any(
         n["code"] == "invalid_citation_masked"

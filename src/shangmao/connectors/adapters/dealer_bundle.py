@@ -20,7 +20,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -311,7 +311,7 @@ def _normalize_order_status(raw: str) -> str:
     return "confirmed"
 
 
-def _read_csv_rows(path: Path) -> list[dict[str, str]]:
+def _read_csv_rows(path: Path, *, key_salt: str = "") -> list[dict[str, str]]:
     if not path.is_file():
         return []
     raw_bytes = path.read_bytes()
@@ -324,19 +324,42 @@ def _read_csv_rows(path: Path) -> list[dict[str, str]]:
             continue
     if text is None:
         text = raw_bytes.decode("utf-8", errors="replace")
-    from shangmao.ingest.redaction import is_pii_key, redact_pii_text
+    from shangmao.ingest.redaction import (
+        STRUCTURED_KEY_COLUMNS,
+        is_pii_key,
+        redact_pii_text,
+        redact_structured_key,
+    )
 
     reader = csv.DictReader(text.splitlines())
+    raw_fields = reader.fieldnames or []
+    # WO-72: 表头 PII / 主键列分类在循环外只算一次，避免 50 万+行 CSV 重复计算千万次
+    col_specs: list[tuple[str, str, bool]] = []
+    for raw_k in raw_fields:
+        if raw_k is None:
+            continue
+        ks = str(raw_k).strip()
+        if is_pii_key(ks):
+            continue
+        col_specs.append((raw_k, ks, ks.lower() in STRUCTURED_KEY_COLUMNS))
     rows: list[dict[str, str]] = []
     for row in reader:
         if not row:
             continue
-        cleaned = {
-            str(k).strip(): redact_pii_text(str(v or "").strip())
-            for k, v in row.items()
-            if k is not None and not is_pii_key(str(k).strip())
-        }
-        if any(cleaned.values()):
+        cleaned: dict[str, str] = {}
+        has_val = False
+        for raw_k, ks, is_struct_key in col_specs:
+            raw_v = row.get(raw_k)
+            vs = str(raw_v or "").strip() if raw_v else ""
+            if not vs:
+                cleaned[ks] = ""
+                continue
+            has_val = True
+            if is_struct_key:
+                cleaned[ks] = redact_structured_key(vs, salt=key_salt)
+            else:
+                cleaned[ks] = redact_pii_text(vs)
+        if has_val:
             rows.append(cleaned)
     return rows
 
@@ -525,15 +548,18 @@ def build_standard_package_from_dealer_bundle(
                 )
             warnings.append(f"已显式放行 blocked 契约产物（{src_name}）：{detail}")
 
-    sales_rows = _read_csv_rows(sales_path)
-    inv_rows = _read_csv_rows(inv_path)
-    store_rows = _read_csv_rows(stores_path)
-    receivable_rows = _read_csv_rows(receivables_path)
-    payable_rows = _read_csv_rows(payables_path)
-    payment_rows = _read_csv_rows(payments_path)
-    purchase_rows = _read_csv_rows(purchases_path)
-    fee_rows = _read_csv_rows(fees_path)
-    move_rows = _read_csv_rows(moves_path)
+    from shangmao.ingest.redaction import load_or_create_redaction_secret
+
+    key_salt = f"{load_or_create_redaction_secret()}:{tenant_id}:{source_system}"
+    sales_rows = _read_csv_rows(sales_path, key_salt=key_salt)
+    inv_rows = _read_csv_rows(inv_path, key_salt=key_salt)
+    store_rows = _read_csv_rows(stores_path, key_salt=key_salt)
+    receivable_rows = _read_csv_rows(receivables_path, key_salt=key_salt)
+    payable_rows = _read_csv_rows(payables_path, key_salt=key_salt)
+    payment_rows = _read_csv_rows(payments_path, key_salt=key_salt)
+    purchase_rows = _read_csv_rows(purchases_path, key_salt=key_salt)
+    fee_rows = _read_csv_rows(fees_path, key_salt=key_salt)
+    move_rows = _read_csv_rows(moves_path, key_salt=key_salt)
 
     if any(w.startswith("fees_fetch_failed") for w in warnings):
         disclosures.append("费用抓取失败，经营费用和费销比待核，银行手续费不能代表全部费用")
@@ -1104,6 +1130,7 @@ def build_standard_package_from_dealer_bundle(
                     ret_verified_cost_cents = int(
                         (ret_ca_dec * Decimal(100)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
                     )
+                    neg_ret_row["erp_cost_amount_cents"] = ret_verified_cost_cents
                     erp_return_costs_by_doc.setdefault(r_doc, {})[str(neg_ret_row["line_no"])] = (
                         ret_verified_cost_cents
                     )
@@ -1440,19 +1467,21 @@ def build_standard_package_from_dealer_bundle(
         row_cost_missing = False
         row_cost_conflict = False
         has_uc = unit_cost_raw is not None and unit_cost_raw > 0
-        has_tv = total_val_raw is not None and total_val_raw > 0
-        if has_uc and has_tv and qty > 0:
+        has_tv = total_val_raw is not None and (
+            total_val_raw > 0 or (qty < 0 and total_val_raw < 0)
+        )
+        if has_uc and has_tv and qty != 0:
             assert unit_cost_raw is not None and total_val_raw is not None
             if abs((qty * unit_cost_raw) - total_val_raw) > Decimal("0.015"):
                 row_cost_conflict = True
             else:
                 row_book_val = total_val_raw
-                row_unit_cost = total_val_raw / qty
+                row_unit_cost = abs(total_val_raw / qty)
                 row_cost_src = "snapshot_total"
         elif has_tv:
             assert total_val_raw is not None
             row_book_val = total_val_raw
-            row_unit_cost = (total_val_raw / qty) if qty > 0 else unit_cost_raw
+            row_unit_cost = abs(total_val_raw / qty) if qty != 0 else unit_cost_raw
             row_cost_src = "snapshot_total"
         elif has_uc:
             assert unit_cost_raw is not None
@@ -1497,6 +1526,11 @@ def build_standard_package_from_dealer_bundle(
                 "book_value_dec": (
                     None if (row_cost_missing or row_cost_conflict) else row_book_val
                 ),
+                "has_priced_lot": (
+                    not row_cost_missing
+                    and not row_cost_conflict
+                    and row_book_val is not None
+                ),
                 "cost_missing": row_cost_missing,
                 "cost_conflict": row_cost_conflict,
                 "cost_sources": {row_cost_src} if row_cost_src else set(),
@@ -1515,11 +1549,12 @@ def build_standard_package_from_dealer_bundle(
             if row_cost_conflict:
                 cur["cost_conflict"] = True
                 cur["book_value_dec"] = None
+                cur["has_priced_lot"] = False
             elif row_cost_missing:
                 cur["cost_missing"] = True
-                cur["book_value_dec"] = None
-            elif not cur["cost_conflict"] and not cur["cost_missing"] and row_book_val is not None:
+            elif not cur["cost_conflict"] and row_book_val is not None:
                 cur["book_value_dec"] = (cur["book_value_dec"] or Decimal("0")) + row_book_val
+                cur["has_priced_lot"] = True
                 if row_cost_src:
                     cur["cost_sources"].add(row_cost_src)
         unit_cents = (
@@ -1615,12 +1650,18 @@ def build_standard_package_from_dealer_bundle(
         }
         if item["cost_conflict"]:
             snap_row["cost_source"] = "conflict"
+        elif item["cost_missing"] and item["has_priced_lot"] and item["book_value_dec"] is not None:
+            # 同仓同品混有已核价与缺价批次时，保留已知货值并标 partial_lots_sum
+            snap_row["book_value"] = _fmt_yuan(item["book_value_dec"])
+            snap_row["cost_source"] = "partial_lots_sum"
         elif item["cost_missing"]:
             snap_row["cost_source"] = "missing"
         elif item["book_value_dec"] is not None:
             snap_row["book_value"] = _fmt_yuan(item["book_value_dec"])
-            if item["on_hand_dec"] > 0:
-                snap_row["unit_cost"] = _fmt_price(item["book_value_dec"] / item["on_hand_dec"])
+            if item["on_hand_dec"] != 0:
+                snap_row["unit_cost"] = _fmt_price(
+                    abs(item["book_value_dec"] / item["on_hand_dec"])
+                )
             srcs = item["cost_sources"]
             snap_row["cost_source"] = (
                 "lots_sum"
@@ -2016,7 +2057,7 @@ def build_standard_package_from_dealer_bundle(
             None,
             p_unit,
         )
-        l_hash = hashlib.sha1(f"{p_doc}|{p_sku}|{p_unit}".encode("utf-8")).hexdigest()[:10]
+        l_hash = hashlib.sha1(f"{p_doc}|{p_sku}|{p_unit}".encode()).hexdigest()[:10]
         po_lines.append(
             {
                 "doc_no": p_doc,
@@ -2409,7 +2450,7 @@ def build_standard_package_from_dealer_bundle(
     pkg = StandardPackage(
         tenant_id=tenant_id,
         batch_hash=_compute_bundle_hash(source_system, existing_csvs, fallback_day),
-        data_cutoff_at=datetime.now(timezone.utc).isoformat(),
+        data_cutoff_at=datetime.now(UTC).isoformat(),
         exporter_name=f"auto_fetch:{source_system}",
         tables=tables,
         source_system=source_system,

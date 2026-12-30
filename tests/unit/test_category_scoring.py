@@ -34,16 +34,18 @@ class TestDegradationGuardrail:
     def test_single_signal_degrades(self):
         r = score_lead({"availability": 0.95, "exclusivity": None,
                         "expiry": None, "facility": None}, W)
-        assert r.degraded and r.score is None
+        assert r.degraded
+        assert r.score is None
         assert r.single_signal == ("availability", 0.95)
 
     def test_all_missing_degrades(self):
         r = score_lead({"availability": None, "exclusivity": None,
                         "expiry": None, "facility": None}, W)
-        assert r.degraded and r.single_signal is None
+        assert r.degraded
+        assert r.single_signal is None
 
     def test_unknown_signal_rejected(self):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="未知信号分项"):
             score_lead({"mood": 1.0}, W)
 
     def test_degraded_not_mixed_in_ranking(self):
@@ -66,6 +68,8 @@ class TestDegradationGuardrail:
         """审计场景：可售为 0 即便其他分项满分，也不得参与排序。"""
         r = score_lead({"availability": 0.0, "exclusivity": 1.0,
                         "expiry": 1.0, "facility": 1.0}, W)
-        assert r.excluded and r.score is None
+        assert r.excluded
+        assert r.score is None
         ranked, _degraded, excluded = rank_leads([("不可售店品", r)])
-        assert ranked == [] and excluded == ["不可售店品"]
+        assert ranked == []
+        assert excluded == ["不可售店品"]

@@ -6,7 +6,7 @@ import csv
 import json
 import runpy
 import secrets
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -108,7 +108,16 @@ def _proc_kpi(s, t: str, period=("2026-11-01", "2026-12-01", "2026-11-30")):
     ).data
 
 
-@pytest.mark.parametrize("n_exp,raw_avail", [(0, 10), (1, 10), (8, 10), (8, 2), (8, 0)])
+@pytest.mark.parametrize(
+    ("n_exp", "raw_avail"),
+    [
+        (0, 10),
+        (1, 10),
+        (8, 10),
+        (8, 2),
+        (8, 0),
+    ],
+)
 def test_x01_mixed_lot_sellable_qty_and_stockout_consistent(
     seed, as_role, tmp_path: Path, n_exp: int, raw_avail: int
 ) -> None:
@@ -185,12 +194,14 @@ def test_x08_and_x04_over_cumulative_over_return_withholds_excess_cost(
             gp1, miss_cnt, _ = gross_profit_one_cents(
                 s, seed.tenant_id, "2026-12-05", "2026-12-06"
             )
-            assert gp1 == 0 and miss_cnt == len([n for n in qty if n])
+            assert gp1 == 0
+            assert miss_cnt == len([n for n in qty if n])
             # 历史 11 月仍可正常核算（不被 12 月未来退货回溯破坏）
             nov_gp1, nov_miss, _ = gross_profit_one_cents(
                 s, seed.tenant_id, "2026-11-01", "2026-12-01"
             )
-            assert nov_gp1 == 4000 and nov_miss == 0
+            assert nov_gp1 == 4000
+            assert nov_miss == 0
 
             # X04_over 恢复：追加一条已确认的退货红冲，使累计净退货回落到 <= 10 时自动恢复成本与毛利
             rev_excess = sum(qty) - 10
@@ -465,7 +476,7 @@ def test_r2_advisor_followups_company_reset_unknown_and_cross_line_sales(
             if prev:
                 body["prev_intent"] = prev["intent"]
                 body["prev_scope"] = prev["query_scope"]
-                body["prev_turn_ts"] = int(datetime.now(timezone.utc).timestamp())
+                body["prev_turn_ts"] = int(datetime.now(UTC).timestamp())
             resp = client.post(
                 "/api/workbench/advisor/chat",
                 params={
@@ -508,8 +519,10 @@ def test_r2_advisor_followups_company_reset_unknown_and_cross_line_sales(
         ai_advisor.reset_advisor_rate_limits()
         u1 = ask("西桥超市的净销售额是多少？")
         u2 = ask("商品白桃乌龙的毛利是多少？")
-        assert not u1.get("metrics") and "西桥超市" in u1["reply"]
-        assert not u2.get("metrics") and "白桃乌龙" in u2["reply"]
+        assert not u1.get("metrics")
+        assert "西桥超市" in u1["reply"]
+        assert not u2.get("metrics")
+        assert "白桃乌龙" in u2["reply"]
 
     # X27 大小写不敏感 SKU + X32 跨线业务员问他人门店拒答
     t = seed.tenant_id
@@ -1145,7 +1158,7 @@ def test_p03_p07_p08_p10_radar_growth_backtest_and_scm_isolation(
     # R3/H02: 未来 12-15 的 50 库存绝不能掩盖 12-14 的负缺口 -1
     with as_role(t, "scm-1", "scm") as s:
         gaps = detect_stock_commit_gaps(s, t, str(day))
-        assert [str(g.gap) for g in gaps] == ["-1.000"]
+        assert [g.gap for g in gaps] == [Decimal("-1")]
 
     # P-10: 加入 12-14 当日待审红冲不影响，确认红冲后缺口消除；加入 12-15 红冲不影响 12-14 雷达
     with seed.session() as db:
@@ -1184,7 +1197,7 @@ def test_p03_p07_p08_p10_radar_growth_backtest_and_scm_isolation(
             )
         db.commit()
     with as_role(t, "scm-1", "scm") as s:
-        assert [str(g.gap) for g in detect_stock_commit_gaps(s, t, str(day))] == ["-1.000"]
+        assert [g.gap for g in detect_stock_commit_gaps(s, t, str(day))] == [Decimal("-1")]
     with rls_session(t, "boss-1", "boss", engine=app_engine, read_only=True) as s:
         assert len(compute_local_restock_due(s, t, day)) == 0
         assert len(compute_local_churn_alerts(s, t, day)) == 0

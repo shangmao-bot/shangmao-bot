@@ -41,7 +41,8 @@ def test_trial_reference_binds_the_accepted_account_and_month(tmp_path, monkeypa
         )
         code = hashlib.sha256(raw).hexdigest()[:24]
         output = capsys.readouterr().out
-        assert scope not in output and scope.encode() not in raw
+        assert scope not in output
+        assert scope.encode() not in raw
         assert f"{demo.MONTH} 本机试算码 --trial-code {code}" in output
         refs.append(code)
     assert refs[0] == refs[1] != refs[2]
@@ -57,5 +58,6 @@ def test_unfiltered_ledger_does_not_get_a_trial_reference(tmp_path, monkeypatch,
     )
     rec.main()
     note = json.loads((out / demo.MONTH / "summary.json").read_bytes())
-    assert "control_cents" not in note and "sales_sha256" not in note
+    assert "control_cents" not in note
+    assert "sales_sha256" not in note
     assert "--trial-code" not in capsys.readouterr().out

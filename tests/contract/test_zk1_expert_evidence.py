@@ -48,7 +48,7 @@ def _encrypt_v2_cloud_reply(
         algorithm=hashes.SHA256(), length=32, salt=None, info=cloud_advisor.HKDF_INFO
     ).derive(srv_priv.exchange(c_pub))
     nonce = os.urandom(12)
-    aad = f"zhuoke-v2:{job_id}:{principal_id}:{tier}:{settled_credits}".encode("utf-8")
+    aad = f"zhuoke-v2:{job_id}:{principal_id}:{tier}:{settled_credits}".encode()
     ct = AESGCM(key).encrypt(
         nonce,
         json.dumps(clear_obj, ensure_ascii=False).encode("utf-8"),

@@ -1,13 +1,6 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-
-import sys as _smb_sys
-from pathlib import Path as _smb_Path
-_smb_shared = _smb_Path(__file__).resolve().parent.parent / '_shared'
-if _smb_shared.is_dir() and str(_smb_shared) not in _smb_sys.path:
-    _smb_sys.path.insert(0, str(_smb_shared))
-
 import argparse
 import csv
 import hashlib
@@ -16,14 +9,18 @@ import json
 import os
 import subprocess
 import sys
+import sys as _smb_sys
 import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from readonly_guard import validate_http_url
+_smb_shared = Path(__file__).resolve().parent.parent / '_shared'
+if _smb_shared.is_dir() and str(_smb_shared) not in _smb_sys.path:
+    _smb_sys.path.insert(0, str(_smb_shared))
 
+from readonly_guard import validate_http_url  # noqa: E402
 
 CST = ZoneInfo("Asia/Shanghai")
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -52,7 +49,10 @@ def reexec_in_runtime_venv() -> None:
         return
     runtime_python = Path(explicit).expanduser()
     if runtime_python.is_file() and Path(sys.executable).resolve() != runtime_python.resolve():
-        os.execv(str(runtime_python), [str(runtime_python), str(Path(__file__).resolve()), *sys.argv[1:]])
+        os.execv(
+            str(runtime_python),
+            [str(runtime_python), str(Path(__file__).resolve()), *sys.argv[1:]],
+        )
 
 
 def atomic_write_bytes(path: Path, content: bytes) -> tuple[bool, str]:
@@ -60,7 +60,9 @@ def atomic_write_bytes(path: Path, content: bytes) -> tuple[bool, str]:
     digest = hashlib.sha256(content).hexdigest()
     if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == digest:
         return False, digest
-    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as handle:
+    with tempfile.NamedTemporaryFile(
+        dir=path.parent, prefix=f".{path.name}.", delete=False
+    ) as handle:
         handle.write(content)
         handle.flush()
         os.fsync(handle.fileno())
@@ -70,15 +72,21 @@ def atomic_write_bytes(path: Path, content: bytes) -> tuple[bool, str]:
 
 
 def atomic_write_json(path: Path, value: Any) -> tuple[bool, str]:
-    content = (json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    content = (json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode(
+        "utf-8"
+    )
     return atomic_write_bytes(path, content)
 
 
-def atomic_write_csv(path: Path, fieldnames: list[str], rows: list[dict[str, Any]]) -> tuple[bool, str]:
+def atomic_write_csv(
+    path: Path, fieldnames: list[str], rows: list[dict[str, Any]]
+) -> tuple[bool, str]:
     from io import StringIO
 
     buffer = StringIO(newline="")
-    writer = csv.DictWriter(buffer, fieldnames=fieldnames, extrasaction="ignore", lineterminator="\n")
+    writer = csv.DictWriter(
+        buffer, fieldnames=fieldnames, extrasaction="ignore", lineterminator="\n"
+    )
     writer.writeheader()
     writer.writerows(rows)
     return atomic_write_bytes(path, buffer.getvalue().encode("utf-8-sig"))
@@ -101,7 +109,7 @@ def load_config(path: Path, *, allow_placeholders: bool = False) -> dict[str, An
             missing.append(field)
     if missing:
         raise RuntimeError("勤策配置缺少: " + ", ".join(missing))
-    return config
+    return dict(config)
 
 
 def connector_env(config: dict[str, Any]) -> dict[str, str]:
@@ -131,7 +139,9 @@ def parse_agent_json(stdout: str) -> dict[str, Any]:
     return value
 
 
-def run_agent(args: list[str], config: dict[str, Any], timeout: int = 360) -> tuple[int, dict[str, Any]]:
+def run_agent(
+    args: list[str], config: dict[str, Any], timeout: int = 360
+) -> tuple[int, dict[str, Any]]:
     process = subprocess.run(
         [sys.executable, str(SCRIPT_DIR / "qince_agent.py"), *args],
         env=connector_env(config),
@@ -156,7 +166,10 @@ def read_workbook(path: Path) -> tuple[list[str], list[list[Any]]]:
         import xlrd
 
         sheet = xlrd.open_workbook(path).sheet_by_index(0)
-        rows = [[sheet.cell_value(row, col) for col in range(sheet.ncols)] for row in range(sheet.nrows)]
+        rows = [
+            [sheet.cell_value(row, col) for col in range(sheet.ncols)]
+            for row in range(sheet.nrows)
+        ]
     else:
         raise RuntimeError(f"不支持的报表格式: {path.suffix}")
     if not rows:
@@ -175,11 +188,13 @@ def cell(row: list[Any], indexes: dict[str, int], name: str) -> str:
     return str(row[index]).strip()
 
 
-EXPORT_SPECS = {
+EXPORT_SPECS: dict[str, dict[str, Any]] = {
     "monthly-customer-product": {
         "scope": "shipment_summary",
         "filename": "customer_product_monthly",
-        "required": ["客户编码", "客户名称", "商品编码", "商品名称", "发货主品数量", "发货金额"],
+        "required": [
+            "客户编码", "客户名称", "商品编码", "商品名称", "发货主品数量", "发货金额",
+        ],
         "fields": [
             "period", "customer_id", "customer_name", "sku_id", "sku_name",
             "main_quantity", "shipment_amount", "gift_quantity", "gift_amount",
@@ -211,7 +226,9 @@ EXPORT_SPECS = {
 }
 
 
-def _bridge_qince_to_root_bundle(period: str, standard_rows: list[dict[str, Any]], data_root: Path) -> None:
+def _bridge_qince_to_root_bundle(
+    period: str, standard_rows: list[dict[str, Any]], data_root: Path
+) -> None:
     """将勤策月度客户×商品发货汇总桥接至根目录标准三表（绝不伪造库存/退货/成本）。"""
     sales_fields = [
         "period", "store_id", "store_name",
@@ -219,8 +236,13 @@ def _bridge_qince_to_root_bundle(period: str, standard_rows: list[dict[str, Any]
         "quantity", "unit_price", "cost_price", "amount",
         "cost_amount", "gross_profit", "source_system", "data_confidence",
     ]
-    stores_fields = ["store_id", "store_name", "area", "store_type", "tier", "salesperson", "monthly_target"]
-    inv_fields = ["sku_id", "sku_name", "category", "brand", "quantity", "unit_cost", "total_value", "warehouse"]
+    stores_fields = [
+        "store_id", "store_name", "area", "store_type", "tier", "salesperson", "monthly_target",
+    ]
+    inv_fields = [
+        "sku_id", "sku_name", "category", "brand",
+        "quantity", "unit_cost", "total_value", "warehouse",
+    ]
     sales_out: list[dict[str, Any]] = []
     stores_seen: dict[str, dict[str, Any]] = {}
     for r in standard_rows:
@@ -264,7 +286,9 @@ def _bridge_qince_to_root_bundle(period: str, standard_rows: list[dict[str, Any]
     atomic_write_csv(data_root / "inventory.csv", inv_fields, [])
 
 
-def standardize_export(task: str, period: str, payload: dict[str, Any], data_root: Path) -> dict[str, Any]:
+def standardize_export(
+    task: str, period: str, payload: dict[str, Any], data_root: Path
+) -> dict[str, Any]:
     spec = EXPORT_SPECS[task]
     source = Path(str(payload.get("local_file") or ""))
     if not source.is_file():
@@ -302,7 +326,9 @@ def standardize_export(task: str, period: str, payload: dict[str, Any], data_roo
     }
 
 
-def standardize_orders(requested_date: str, payload: dict[str, Any], data_root: Path) -> dict[str, Any]:
+def standardize_orders(
+    requested_date: str, payload: dict[str, Any], data_root: Path
+) -> dict[str, Any]:
     if not payload.get("complete"):
         raise RuntimeError("直营订单页面快照不完整")
     headers = [str(value) for value in payload.get("headers") or []]
@@ -328,7 +354,9 @@ def standardize_orders(requested_date: str, payload: dict[str, Any], data_root: 
     }
 
 
-def standardize_team_daily(requested_date: str, payload: dict[str, Any], data_root: Path) -> dict[str, Any]:
+def standardize_team_daily(
+    requested_date: str, payload: dict[str, Any], data_root: Path
+) -> dict[str, Any]:
     daily = payload.get("daily") or {}
     visits = payload.get("visits") or {}
     validation = payload.get("validation") or {}
@@ -346,9 +374,13 @@ def standardize_team_daily(requested_date: str, payload: dict[str, Any], data_ro
     daily_target = data_root / "standard" / "qince" / f"team_daily-{requested_date}.json"
     daily_changed, daily_hash = atomic_write_json(daily_target, standard)
     visit_rows = visits.get("rows") or []
-    visit_fields = sorted({str(key) for row in visit_rows if isinstance(row, dict) for key in row})
+    visit_fields = sorted(
+        {str(key) for row in visit_rows if isinstance(row, dict) for key in row}
+    )
     visit_target = data_root / "standard" / "qince" / f"visits-{requested_date}.csv"
-    visit_changed, visit_hash = atomic_write_csv(visit_target, visit_fields or ["visitor", "temp_number"], visit_rows)
+    visit_changed, visit_hash = atomic_write_csv(
+        visit_target, visit_fields or ["visitor", "temp_number"], visit_rows
+    )
     return {
         "scope": "field_execution",
         "path": str(daily_target),
@@ -358,25 +390,33 @@ def standardize_team_daily(requested_date: str, payload: dict[str, Any], data_ro
         "visits_sha256": visit_hash,
         "source_rows": len(daily.get("formal_reports") or []) + len(visit_rows),
         "standardized_rows": len(daily.get("selected_reports") or []) + len(visit_rows),
-        "required_fields": ["daily.roster", "daily.selected_reports", "visits.rows", "validation"],
+        "required_fields": [
+            "daily.roster", "daily.selected_reports", "visits.rows", "validation",
+        ],
         "available_fields": ["daily", "visits", "validation"],
         "missing_fields": [],
     }
 
 
-def contract_report(task: str, payload: dict[str, Any], standard: dict[str, Any] | None, error: str = "") -> dict[str, Any]:
+def contract_report(
+    task: str,
+    payload: dict[str, Any],
+    standard: dict[str, Any] | None,
+    error: str = "",
+) -> dict[str, Any]:
     blocked = payload.get("status") == "blocked" or bool(error)
     scopes = [standard["scope"]] if standard and not blocked else []
     warnings = list(payload.get("warnings") or [])
     if error:
         warnings.append(error)
+    blocking_error = error or str(payload.get("error") or "勤策抓取失败")
     return {
         "schema_version": "1.0",
         "source_system": "qince_sfa",
         "task": task,
         "generated_at": datetime.now(CST).isoformat(timespec="seconds"),
         "contract_status": "blocked" if blocked else "warn_limited",
-        "blocking_errors": [error or str(payload.get("error") or "勤策抓取失败")] if blocked else [],
+        "blocking_errors": [blocking_error] if blocked else [],
         "field_coverage": {
             "required": (standard or {}).get("required_fields", []),
             "available": (standard or {}).get("available_fields", []),
@@ -410,7 +450,12 @@ def doctor(args: argparse.Namespace) -> int:
             code, payload = run_agent(["doctor"], config, timeout=120)
             ready = code == 0 and bool(payload.get("ready"))
             browser = (payload.get("checks") or {}).get("browser", {}).get("chromium", False)
-        output = {"status": "success" if ready else "blocked", "ready": ready, "modules": modules, "browser": browser}
+        output = {
+            "status": "success" if ready else "blocked",
+            "ready": ready,
+            "modules": modules,
+            "browser": browser,
+        }
     except RuntimeError as exc:
         output = {"status": "blocked", "ready": False, "error": str(exc)}
     print(json.dumps(output, ensure_ascii=False, indent=2))
@@ -420,9 +465,10 @@ def doctor(args: argparse.Namespace) -> int:
 def discover(args: argparse.Namespace) -> int:
     try:
         config = load_config(args.config)
-        code, payload = run_agent(["discover", "--output-root", str(args.data_root)], config)
+        result = run_agent(["discover", "--output-root", str(args.data_root)], config)
     except (RuntimeError, subprocess.TimeoutExpired) as exc:
-        code, payload = 1, {"status": "blocked", "error": str(exc)}
+        result = (1, {"status": "blocked", "error": str(exc)})
+    code, payload = result
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 0 if code == 0 and payload.get("status") == "success" else 1
 
@@ -430,20 +476,26 @@ def discover(args: argparse.Namespace) -> int:
 def refresh(args: argparse.Namespace) -> int:
     try:
         config = load_config(args.config)
-        requested_date = args.date or (datetime.now(CST).date() - timedelta(days=1)).isoformat()
+        requested_date = (
+            args.date or (datetime.now(CST).date() - timedelta(days=1)).isoformat()
+        )
         period = args.month or requested_date[:7]
         agent_args = {
             "daily": ["daily", "--date", requested_date],
             "orders": ["orders", "--date", requested_date],
             "team-daily-evidence": ["team-daily-evidence", "--date", requested_date],
-            "monthly-customer-product": ["pull", "--profile", "monthly-customer-product", "--period", period],
-            "monthly-employee": ["pull", "--profile", "monthly-employee", "--period", period],
+            "monthly-customer-product": [
+                "pull", "--profile", "monthly-customer-product", "--period", period,
+            ],
+            "monthly-employee": [
+                "pull", "--profile", "monthly-employee", "--period", period,
+            ],
         }[args.task]
         department = str(config["qince_sfa"].get("department_prefix") or "").strip()
         if args.task == "monthly-employee" and department:
             agent_args.extend(["--filter", f"业务员部门={department.lstrip('/')}"])
         agent_args.extend(["--output-root", str(args.data_root)])
-        code, payload = run_agent(agent_args, config)
+        _, payload = run_agent(agent_args, config)
         standard = None
         standard_error = ""
         if payload.get("status") in {"success", "warning"}:
@@ -459,8 +511,14 @@ def refresh(args: argparse.Namespace) -> int:
         report = contract_report(args.task, payload, standard, standard_error)
         report_path = args.data_root / "reports" / "qince_contract_check.json"
         changed, digest = atomic_write_json(report_path, report)
-        batch_id = str(payload.get("batch_id") or payload.get("query_id") or datetime.now(CST).strftime("%Y%m%d-%H%M%S"))
-        atomic_write_json(args.data_root / "reports" / "qince" / "batches" / f"{batch_id}.json", report)
+        batch_id = str(
+            payload.get("batch_id")
+            or payload.get("query_id")
+            or datetime.now(CST).strftime("%Y%m%d-%H%M%S")
+        )
+        atomic_write_json(
+            args.data_root / "reports" / "qince" / "batches" / f"{batch_id}.json", report
+        )
         output = {
             "status": payload.get("status"),
             "task": args.task,
@@ -502,7 +560,13 @@ def build_parser() -> argparse.ArgumentParser:
     refresh_parser.add_argument(
         "--task",
         default="monthly-customer-product",
-        choices=["daily", "orders", "team-daily-evidence", "monthly-customer-product", "monthly-employee"],
+        choices=[
+            "daily",
+            "orders",
+            "team-daily-evidence",
+            "monthly-customer-product",
+            "monthly-employee",
+        ],
     )
     refresh_parser.add_argument("--date")
     refresh_parser.add_argument("--month")
@@ -516,7 +580,7 @@ def main() -> int:
     args.config = args.config.expanduser().resolve()
     if hasattr(args, "data_root"):
         args.data_root = args.data_root.expanduser().resolve()
-    return args.func(args)
+    return int(args.func(args))
 
 
 if __name__ == "__main__":

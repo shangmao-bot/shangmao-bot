@@ -74,7 +74,7 @@ def _seed_two_lines(session, tenant: str) -> dict[str, int]:
     return {"batch": batch, **custs}
 
 
-@pytest.fixture()
+@pytest.fixture
 def seeded_tenant(seed):
     with seed.session() as s:
         ids = _seed_two_lines(s, seed.tenant_id)

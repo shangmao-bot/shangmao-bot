@@ -3,25 +3,24 @@
 
 from __future__ import annotations
 
-import sys as _smb_sys
-from pathlib import Path as _smb_Path
-
-_smb_shared = _smb_Path(__file__).resolve().parent.parent / "_shared"
-if _smb_shared.is_dir() and str(_smb_shared) not in _smb_sys.path:
-    _smb_sys.path.insert(0, str(_smb_shared))
-
 import argparse
 import base64
+import contextlib
 import json
 import os
 import shutil
 import subprocess
 import sys
+import sys as _smb_sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from readonly_guard import (
+_smb_shared = Path(__file__).resolve().parent.parent / "_shared"
+if _smb_shared.is_dir() and str(_smb_shared) not in _smb_sys.path:
+    _smb_sys.path.insert(0, str(_smb_shared))
+
+from readonly_guard import (  # noqa: E402
     is_readonly_request,
     redact_secrets,
     validate_http_url,
@@ -76,7 +75,7 @@ def collect_session(
     business_wait_sec: int,
     headed: bool,
 ) -> dict[str, Any]:
-    from playwright.sync_api import sync_playwright  # type: ignore[import-not-found]
+    from playwright.sync_api import sync_playwright
 
     result: dict[str, Any] = {
         "ok": False,
@@ -145,10 +144,8 @@ def collect_session(
 
             checks = page.locator('input[type="checkbox"]')
             for i in range(checks.count()):
-                try:
+                with contextlib.suppress(Exception):
                     checks.nth(i).check(timeout=1000)
-                except Exception:
-                    pass
 
             login_btn = page.locator('button:has-text("登录"), button:has-text("登 录")').first
             if login_btn.count():
@@ -160,10 +157,8 @@ def collect_session(
                 "https://kdsa1.wilmar.cn/#/purchase/order/OrderDetailReport",
                 "https://kdsa1.wilmar.cn/#/InventoryReport/InventoryAccountDetail",
             ):
-                try:
+                with contextlib.suppress(Exception):
                     page.goto(nav_url, wait_until="domcontentloaded", timeout=60000)
-                except Exception:
-                    pass
                 page.wait_for_timeout(5000)
             if business_wait_sec > 0:
                 page.wait_for_timeout(business_wait_sec * 1000)
@@ -171,26 +166,28 @@ def collect_session(
             result["finalUrl"] = page.url
             result["title"] = page.title()
             result["cookies"] = list(context.cookies())
-            try:
+            with contextlib.suppress(Exception):
                 result["storage"] = page.evaluate(
                     """() => {
                         const ls = {}, ss = {};
-                        for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); ls[k] = localStorage.getItem(k); }
-                        for (let i = 0; i < sessionStorage.length; i++) { const k = sessionStorage.key(i); ss[k] = sessionStorage.getItem(k); }
+                        for (let i = 0; i < localStorage.length; i++) {
+                            const k = localStorage.key(i);
+                            ls[k] = localStorage.getItem(k);
+                        }
+                        for (let i = 0; i < sessionStorage.length; i++) {
+                            const k = sessionStorage.key(i);
+                            ss[k] = sessionStorage.getItem(k);
+                        }
                         return { ls, ss };
                     }"""
                 )
-            except Exception:
-                pass
             ss = (result.get("storage") or {}).get("ss") or {}
             result["apiHits"] = api_hits
             result["ok"] = bool(ss.get("token") or ss.get("WMP_token"))
             return result
         finally:
-            try:
+            with contextlib.suppress(Exception):
                 browser.close()
-            except Exception:
-                pass
 
 
 def render_config(company: str, account: str, result: dict[str, Any]) -> dict[str, Any]:
@@ -337,7 +334,7 @@ def main() -> int:
     validate_http_url(args.login_url, allowed_hosts=("wilmar.cn",), allow_http=False)
 
     try:
-        import playwright  # noqa: F401  # type: ignore[import-not-found]
+        __import__("playwright")
     except Exception:
         if os.environ.get("SMB_PW_BOOTSTRAPPED") == "1":
             print("❌ Playwright 启动失败，请确认本机已安装 Chrome/Edge", file=sys.stderr)
@@ -353,7 +350,10 @@ def main() -> int:
         return 2
 
     if not result.get("ok"):
-        print("❌ 未捕获到益分销有效 token（未写入配置），请加 --headed 完成验证后重试", file=sys.stderr)
+        print(
+            "❌ 未捕获到益分销有效 token（未写入配置），请加 --headed 完成验证后重试",
+            file=sys.stderr,
+        )
         return 1
 
     config = render_config(args.company, args.account, result)

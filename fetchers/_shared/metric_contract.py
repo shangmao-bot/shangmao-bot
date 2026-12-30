@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from copy import deepcopy
 from datetime import date, datetime, timezone
-
+from typing import Any
 
 SUPPORTED = "supported"
 WARNING = "warning"
@@ -110,7 +111,7 @@ def contract_gate_status(
 def value_is_available(value: object) -> bool:
     if value is None:
         return False
-    if isinstance(value, bool) or isinstance(value, (dict, list, tuple, set, frozenset, bytes, bytearray)):
+    if isinstance(value, (bool, dict, list, tuple, set, frozenset, bytes, bytearray)):
         return False
     if isinstance(value, str):
         return value.strip().lower() not in MISSING_VALUE_TOKENS
@@ -124,7 +125,7 @@ def parse_date_value(value: object) -> datetime | None:
         return value
     if isinstance(value, date):
         return datetime.combine(value, datetime.min.time())
-    if isinstance(value, bool) or isinstance(value, (dict, list, tuple, set, frozenset, bytes, bytearray)):
+    if isinstance(value, (bool, dict, list, tuple, set, frozenset, bytes, bytearray)):
         return None
     if isinstance(value, (int, float)):
         if not math.isfinite(float(value)):
@@ -171,10 +172,12 @@ def finite_number(value: object) -> float | None:
     if isinstance(value, bool) or not value_is_available(value):
         return None
     try:
-        normalized = value
         if isinstance(value, str):
-            normalized = value.replace(",", "").replace("¥", "").replace("￥", "").strip()
-        parsed = float(normalized)
+            parsed = float(value.replace(",", "").replace("¥", "").replace("￥", "").strip())
+        elif isinstance(value, (int, float)):
+            parsed = float(value)
+        else:
+            return None
     except (TypeError, ValueError):
         return None
     return parsed if math.isfinite(parsed) else None
@@ -195,7 +198,7 @@ class MetricGate:
         boundary: str = "",
         missing_facts: list[str] | None = None,
         missing_fields: list[str] | None = None,
-        evidence: dict | None = None,
+        evidence: dict[str, Any] | None = None,
     ) -> None:
         self.status = normalize_support_status(status)
         self.numeric_allowed = self.status in {SUPPORTED, WARNING}
@@ -206,7 +209,7 @@ class MetricGate:
         self.missing_fields = list(missing_fields or [])
         self.evidence = deepcopy(evidence) if isinstance(evidence, dict) else {}
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         return {
             "status": self.status,
             "numeric_allowed": self.numeric_allowed,
@@ -220,25 +223,29 @@ class MetricGate:
 
     @classmethod
     def from_item(cls, item: object) -> "MetricGate":
-        if isinstance(item, cls):
-            return cls(**{
-                "status": item.status,
-                "reason_codes": item.reason_codes,
-                "boundary": item.boundary,
-                "missing_facts": item.missing_facts,
-                "missing_fields": item.missing_fields,
-                "evidence": item.evidence,
-            })
+        if isinstance(item, MetricGate):
+            return cls(
+                item.status,
+                reason_codes=item.reason_codes,
+                boundary=item.boundary,
+                missing_facts=item.missing_facts,
+                missing_fields=item.missing_fields,
+                evidence=item.evidence,
+            )
         if not isinstance(item, dict):
             return cls(UNSUPPORTED, reason_codes=["missing_metric_support"])
         return cls(
             item.get("status"),
-            reason_codes=item.get("reason_codes") if isinstance(item.get("reason_codes"), list) else [],
+            reason_codes=_list_or_empty(item.get("reason_codes")),
             boundary=str(item.get("boundary") or ""),
-            missing_facts=item.get("missing_facts") if isinstance(item.get("missing_facts"), list) else [],
-            missing_fields=item.get("missing_fields") if isinstance(item.get("missing_fields"), list) else [],
+            missing_facts=_list_or_empty(item.get("missing_facts")),
+            missing_fields=_list_or_empty(item.get("missing_fields")),
             evidence=item.get("evidence") if isinstance(item.get("evidence"), dict) else {},
         )
+
+
+def _list_or_empty(value: object) -> list[Any]:
+    return value if isinstance(value, list) else []
 
 
 def support_item(
@@ -250,11 +257,11 @@ def support_item(
     source_tables: list[str] | None = None,
     missing_policy: str = "",
     boundary: str = "",
-    evidence: dict | None = None,
+    evidence: dict[str, Any] | None = None,
     reason_codes: list[str] | None = None,
     missing_facts: list[str] | None = None,
     missing_fields: list[str] | None = None,
-) -> dict:
+) -> dict[str, Any]:
     normalized_status = normalize_support_status(status)
     required_fact_list = list(required_facts or [])
     required_field_list = list(required_fields or [])
@@ -288,8 +295,8 @@ def support_item(
     return item
 
 
-def normalize_fact_support(fact_support: dict | None) -> dict:
-    out = {}
+def normalize_fact_support(fact_support: dict[str, Any] | None) -> dict[str, Any]:
+    out: dict[str, Any] = {}
     for name, item in (fact_support or {}).items():
         if not isinstance(item, dict):
             continue
@@ -305,10 +312,12 @@ def restrictive_status(*statuses: object) -> str:
     normalized = [normalize_support_status(status) for status in statuses]
     if not normalized:
         return UNSUPPORTED
-    return max(normalized, key=STATUS_PRIORITY.get)
+    return max(normalized, key=lambda status: STATUS_PRIORITY[status])
 
 
-def restrictive_merge_support(local_support: dict | None, upstream_support: dict | None) -> dict:
+def restrictive_merge_support(
+    local_support: dict[str, Any] | None, upstream_support: dict[str, Any] | None
+) -> dict[str, Any]:
     """以本地契约元数据为权威，上游状态只能保持或收紧。"""
     local = normalize_fact_support(local_support)
     upstream = normalize_fact_support(upstream_support)
@@ -337,14 +346,19 @@ def restrictive_merge_support(local_support: dict | None, upstream_support: dict
                 for code in (upstream_item.get("reason_codes") or [])
                 if str(code).strip()
             )
-            upstream_boundary = str(upstream_item.get("boundary") or upstream_item.get("reason") or "").strip()
+            upstream_raw_boundary = upstream_item.get("boundary") or upstream_item.get("reason")
+            upstream_boundary = str(upstream_raw_boundary or "").strip()
             if upstream_boundary:
                 boundaries = [str(item.get("boundary") or "").strip(), upstream_boundary]
                 item["boundary"] = "；".join(dict.fromkeys(value for value in boundaries if value))
         item["reason_codes"] = sorted(set(reason_codes))
         if item["status"] in {BLOCKED, UNSUPPORTED}:
-            item["missing_facts"] = list(item.get("missing_facts") or item.get("required_facts") or [])
-            item["missing_fields"] = list(item.get("missing_fields") or item.get("required_fields") or [])
+            item["missing_facts"] = _list_or_empty(
+                item.get("missing_facts") or item.get("required_facts")
+            )
+            item["missing_fields"] = _list_or_empty(
+                item.get("missing_fields") or item.get("required_fields")
+            )
         gate = MetricGate.from_item(item)
         item.update(gate.to_dict())
         evidence = deepcopy(item.get("evidence")) if isinstance(item.get("evidence"), dict) else {}
@@ -355,12 +369,12 @@ def restrictive_merge_support(local_support: dict | None, upstream_support: dict
 
 
 def restrict_support_by_contract(
-    support: dict | None,
+    support: dict[str, Any] | None,
     *,
     contract_status: object = "pass",
     blocking_errors: object = None,
     llm_allowed_scopes: object = None,
-) -> dict:
+) -> dict[str, Any]:
     gate_status = contract_gate_status(
         contract_status,
         blocking_errors=blocking_errors,
@@ -395,29 +409,35 @@ def restrict_support_by_contract(
 
 def _as_int(value: object) -> int:
     try:
-        return int(value or 0)
+        if isinstance(value, (int, float)):
+            return int(value or 0)
+        if isinstance(value, str):
+            return int(value or 0)
     except (TypeError, ValueError):
-        return 0
+        pass
+    return 0
 
 
-def _table_rows(row_counts: dict | None, table: str) -> int:
+def _table_rows(row_counts: dict[str, Any] | None, table: str) -> int:
     return _as_int((row_counts or {}).get(table))
 
 
-def _filled(field_coverage: dict, table: str, field: str) -> int:
+def _filled(field_coverage: dict[str, Any], table: str, field: str) -> int:
     return _as_int(((field_coverage or {}).get(table) or {}).get(field))
 
 
-def _has_any(field_coverage: dict, table: str, fields: list[str]) -> bool:
+def _has_any(field_coverage: dict[str, Any], table: str, fields: list[str]) -> bool:
     return any(_filled(field_coverage, table, field) > 0 for field in fields)
 
 
-def _has_required_groups(field_coverage: dict, table: str, groups: list[list[str]]) -> bool:
+def _has_required_groups(
+    field_coverage: dict[str, Any], table: str, groups: list[list[str]]
+) -> bool:
     return all(_has_any(field_coverage, table, group) for group in groups)
 
 
 def _row_has_group(
-    row: dict,
+    row: dict[str, Any],
     fields: list[str],
     numeric_fields: set[str],
     date_fields: set[str] | None = None,
@@ -435,7 +455,7 @@ def _row_has_group(
 
 
 def _rows_have_groups(
-    rows: list[dict],
+    rows: list[dict[str, Any]],
     groups: list[list[str]],
     *,
     numeric_fields: set[str] | None = None,
@@ -449,10 +469,10 @@ def _rows_have_groups(
     )
 
 
-def _coverage_evidence(total_rows: int, valid_rows: int, **extra: object) -> dict:
+def _coverage_evidence(total_rows: int, valid_rows: int, **extra: object) -> dict[str, Any]:
     total = max(int(total_rows), 0)
     valid = min(max(int(valid_rows), 0), total)
-    evidence = {
+    evidence: dict[str, Any] = {
         "total_rows": total,
         "valid_rows": valid,
         "coverage": round(valid / total, 6) if total else 0.0,
@@ -477,22 +497,22 @@ def _coverage_status(
     return WARNING
 
 
-def _partial_coverage_boundary(evidence: dict, label: str) -> str:
+def _partial_coverage_boundary(evidence: dict[str, Any], label: str) -> str:
     if evidence.get("total_rows", 0) > evidence.get("valid_rows", 0) > 0:
         return (
-            f"{label}仅 {evidence['valid_rows']}/{evidence['total_rows']} 行通过字段、类型和口径校验；"
-            "只能输出受限结果，不得作完整确定性结论。"
+            f"{label}仅 {evidence['valid_rows']}/{evidence['total_rows']} "
+            "行通过字段、类型和口径校验；只能输出受限结果，不得作完整确定性结论。"
         )
     return ""
 
 
 def _group_coverage(
-    field_coverage: dict,
-    row_counts: dict | None,
+    field_coverage: dict[str, Any],
+    row_counts: dict[str, Any] | None,
     table: str,
     groups: list[list[str]],
     *,
-    rows_by_table: dict[str, list[dict]] | None,
+    rows_by_table: dict[str, list[dict[str, Any]]] | None,
     numeric_fields: set[str] | None = None,
     date_fields: set[str] | None = None,
 ) -> tuple[int, int]:
@@ -508,14 +528,17 @@ def _group_coverage(
     total = _table_rows(row_counts, table)
     if total <= 0:
         return total, 0
-    group_counts = [max((_filled(field_coverage, table, field) for field in group), default=0) for group in groups]
+    group_counts = [
+        max((_filled(field_coverage, table, field) for field in group), default=0)
+        for group in groups
+    ]
     return total, min(group_counts, default=0)
 
 
 def _predicate_coverage(
-    rows: list[dict] | None,
+    rows: list[dict[str, Any]] | None,
     total_rows: int,
-    predicate,
+    predicate: Callable[[dict[str, Any]], bool],
     fallback_valid_rows: int,
 ) -> tuple[int, int]:
     if rows is not None:
@@ -524,14 +547,14 @@ def _predicate_coverage(
 
 
 def _fact_status(
-    field_coverage: dict,
-    row_counts: dict | None,
+    field_coverage: dict[str, Any],
+    row_counts: dict[str, Any] | None,
     table: str,
     groups: list[list[str]],
     *,
     blocked: bool,
     missing_status: str,
-    rows_by_table: dict[str, list[dict]] | None,
+    rows_by_table: dict[str, list[dict[str, Any]]] | None,
     numeric_fields: set[str] | None = None,
 ) -> str:
     if blocked:
@@ -540,16 +563,18 @@ def _fact_status(
         return missing_status
     rows = (rows_by_table or {}).get(table)
     if rows is not None:
-        return SUPPORTED if _rows_have_groups(rows, groups, numeric_fields=numeric_fields) else missing_status
-    return SUPPORTED if _has_required_groups(field_coverage, table, groups) else missing_status
+        has_groups = _rows_have_groups(rows, groups, numeric_fields=numeric_fields)
+    else:
+        has_groups = _has_required_groups(field_coverage, table, groups)
+    return SUPPORTED if has_groups else missing_status
 
 
-def _existing_status(facts: dict, fact: str) -> str:
+def _existing_status(facts: dict[str, Any], fact: str) -> str:
     item = facts.get(fact)
     return normalize_support_status(item.get("status") if isinstance(item, dict) else None)
 
 
-def _first_existing_boundary(facts: dict, *names: str) -> str:
+def _first_existing_boundary(facts: dict[str, Any], *names: str) -> str:
     for name in names:
         item = facts.get(name)
         if isinstance(item, dict) and item.get("boundary"):
@@ -557,25 +582,27 @@ def _first_existing_boundary(facts: dict, *names: str) -> str:
     return ""
 
 
-def _merge_local_facts(local: dict, upstream: dict) -> dict:
-    result = {name: deepcopy(item) for name, item in upstream.items() if name not in local}
+def _merge_local_facts(local: dict[str, Any], upstream: dict[str, Any]) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        name: deepcopy(item) for name, item in upstream.items() if name not in local
+    }
     same_name_upstream = {name: item for name, item in upstream.items() if name in local}
     result.update(restrictive_merge_support(local, same_name_upstream))
     return result
 
 
 def build_core_fact_support(
-    field_coverage: dict,
-    row_counts: dict | None = None,
+    field_coverage: dict[str, Any],
+    row_counts: dict[str, Any] | None = None,
     *,
     contract_status: str = "pass",
-    existing_fact_support: dict | None = None,
+    existing_fact_support: dict[str, Any] | None = None,
     source_system: str = "",
-    rows_by_table: dict[str, list[dict]] | None = None,
+    rows_by_table: dict[str, list[dict[str, Any]]] | None = None,
     return_policy_confirmed: bool = False,
     blocking_errors: object = None,
     llm_allowed_scopes: object = None,
-) -> dict:
+) -> dict[str, Any]:
     upstream = normalize_fact_support(existing_fact_support)
     global_contract_status = contract_gate_status(
         contract_status,
@@ -663,7 +690,8 @@ def build_core_fact_support(
         value_is_available(row.get("return_source")) for row in (sales_rows or [])
     )
     return_nonzero_confirmed = any(
-        (value := finite_number(row.get(field))) is not None and not math.isclose(value, 0.0, abs_tol=1e-12)
+        (value := finite_number(row.get(field))) is not None
+        and not math.isclose(value, 0.0, abs_tol=1e-12)
         for row in (sales_rows or [])
         for field in ("return_amount", "return_quantity")
     )
@@ -671,7 +699,7 @@ def build_core_fact_support(
         return_policy_confirmed or return_source_confirmed or return_nonzero_confirmed
     )
 
-    def return_row_valid(row: dict) -> bool:
+    def return_row_valid(row: dict[str, Any]) -> bool:
         if value_is_available(row.get("return_source")):
             return True
         values = [finite_number(row.get(field)) for field in ("return_amount", "return_quantity")]
@@ -743,7 +771,10 @@ def build_core_fact_support(
         inventory_total, inventory_valid, blocked=contract_blocked, missing_status=BLOCKED
     )
     inventory_value_status = _coverage_status(
-        inventory_value_total, inventory_value_valid, blocked=contract_blocked, missing_status=UNSUPPORTED
+        inventory_value_total,
+        inventory_value_valid,
+        blocked=contract_blocked,
+        missing_status=UNSUPPORTED,
     )
     stores_status = _coverage_status(
         stores_total, stores_valid, blocked=contract_blocked, missing_status=BLOCKED
@@ -762,22 +793,25 @@ def build_core_fact_support(
     )
 
     coverage = {
-        "sales_detail": _coverage_evidence(sales_detail_total, sales_detail_valid, source_system=source_system),
-        "sales_amount_basis": _coverage_evidence(sales_amount_total, sales_amount_valid, source_system=source_system),
-        "sales_cost_basis": _coverage_evidence(sales_cost_total, sales_cost_valid, source_system=source_system),
-        "time_grain_basis": _coverage_evidence(time_total, time_valid, source_system=source_system),
-        "inventory_snapshot": _coverage_evidence(inventory_total, inventory_valid, source_system=source_system),
-        "inventory_value_basis": _coverage_evidence(
-            inventory_value_total, inventory_value_valid, source_system=source_system
-        ),
-        "stores_master": _coverage_evidence(stores_total, stores_valid, source_system=source_system),
-        "returns": _coverage_evidence(return_total, return_valid, source_system=source_system),
-        "gross_profit_basis": _coverage_evidence(gross_total, gross_valid, source_system=source_system),
-        "stocktake": _coverage_evidence(stocktake_total, stocktake_valid, source_system=source_system),
-        "sign_diff_basis": _coverage_evidence(sign_total, sign_valid, source_system=source_system),
+        name: _coverage_evidence(total, valid, source_system=source_system)
+        for name, (total, valid) in (
+            ("sales_detail", (sales_detail_total, sales_detail_valid)),
+            ("sales_amount_basis", (sales_amount_total, sales_amount_valid)),
+            ("sales_cost_basis", (sales_cost_total, sales_cost_valid)),
+            ("time_grain_basis", (time_total, time_valid)),
+            ("inventory_snapshot", (inventory_total, inventory_valid)),
+            ("inventory_value_basis", (inventory_value_total, inventory_value_valid)),
+            ("stores_master", (stores_total, stores_valid)),
+            ("returns", (return_total, return_valid)),
+            ("gross_profit_basis", (gross_total, gross_valid)),
+            ("stocktake", (stocktake_total, stocktake_valid)),
+            ("sign_diff_basis", (sign_total, sign_valid)),
+        )
     }
 
-    def aggregate_nonzero(rows: list[dict] | None, value_getter) -> bool | None:
+    def aggregate_nonzero(
+        rows: list[dict[str, Any]] | None, value_getter: Callable[[dict[str, Any]], float | None]
+    ) -> bool | None:
         if rows is None:
             return None
         values = [value for row in rows if (value := value_getter(row)) is not None]
@@ -845,7 +879,10 @@ def build_core_fact_support(
         }
     if stocktake_status == SUPPORTED and not stocktake_as_of_valid:
         stocktake_status = WARNING
-    if _existing_status(upstream, "estimated_margin_current_cost") == WARNING and gross_status == SUPPORTED:
+    if (
+        _existing_status(upstream, "estimated_margin_current_cost") == WARNING
+        and gross_status == SUPPORTED
+    ):
         gross_status = WARNING
 
     def boundary_for(fact: str, label: str, *defaults: str) -> str:
@@ -855,10 +892,12 @@ def build_core_fact_support(
             values.append(partial)
         return "；".join(dict.fromkeys(values))
 
-    local = {
+    local: dict[str, Any] = {
         "sales_detail": support_item(
             sales_detail_status,
-            "销售明细结构全部可用" if sales_detail_status == SUPPORTED else "销售日期、SKU 或数量结构不完整",
+            "销售明细结构全部可用"
+            if sales_detail_status == SUPPORTED
+            else "销售日期、SKU 或数量结构不完整",
             required_fields=["sales.order_date", "sales.sku_id|sku_name", "sales.quantity"],
             source_tables=["sales.csv"],
             missing_policy="blocked",
@@ -867,7 +906,9 @@ def build_core_fact_support(
         ),
         "sales_amount_basis": support_item(
             sales_amount_status,
-            "销售金额全部有可用数值" if sales_amount_status == SUPPORTED else "销售金额存在缺失或不可用行",
+            "销售金额全部有可用数值"
+            if sales_amount_status == SUPPORTED
+            else "销售金额存在缺失或不可用行",
             required_fields=["sales.amount"],
             source_tables=["sales.csv"],
             missing_policy="blocked",
@@ -887,7 +928,9 @@ def build_core_fact_support(
         ),
         "time_grain_basis": support_item(
             time_status,
-            "订单日期可形成分析时间窗口" if time_status in {SUPPORTED, WARNING} else "订单日期无法形成可验证分析窗口",
+            "订单日期可形成分析时间窗口"
+            if time_status in {SUPPORTED, WARNING}
+            else "订单日期无法形成可验证分析窗口",
             required_fields=["sales.order_date"],
             source_tables=["sales.csv"],
             missing_policy="blocked",
@@ -896,7 +939,9 @@ def build_core_fact_support(
         ),
         "inventory_snapshot": support_item(
             inventory_status,
-            "库存快照结构全部可用" if inventory_status == SUPPORTED else "库存 SKU、数量或金额结构不完整",
+            "库存快照结构全部可用"
+            if inventory_status == SUPPORTED
+            else "库存 SKU、数量或金额结构不完整",
             required_fields=["inventory.sku_id|sku_name", "inventory.quantity|total_value"],
             source_tables=["inventory.csv"],
             missing_policy="blocked",
@@ -938,7 +983,9 @@ def build_core_fact_support(
         ),
         "gross_profit_basis": support_item(
             gross_status,
-            "显式毛利可用，或同行销售额与成本均可用" if gross_status in {SUPPORTED, WARNING} else "毛利字段缺失，且无同行金额与成本",
+            "显式毛利可用，或同行销售额与成本均可用"
+            if gross_status in {SUPPORTED, WARNING}
+            else "毛利字段缺失，且无同行金额与成本",
             required_fields=["sales.gross_profit|sales.amount+sales.cost_amount"],
             source_tables=["sales.csv"],
             missing_policy="unsupported",
@@ -964,7 +1011,9 @@ def build_core_fact_support(
         ),
         "sign_diff_basis": support_item(
             sign_status,
-            "签收差异绝对金额全部可用" if sign_status == SUPPORTED else "签收差异金额存在缺失或不可用行",
+            "签收差异绝对金额全部可用"
+            if sign_status == SUPPORTED
+            else "签收差异金额存在缺失或不可用行",
             required_fields=["sales.sign_diff_amount"],
             source_tables=["sales.csv"],
             missing_policy="unsupported",
@@ -975,7 +1024,9 @@ def build_core_fact_support(
 
     debt_status = _existing_status(upstream, "b2b_debt_orders")
     local["receivables_ledger"] = support_item(
-        WARNING if debt_status == WARNING and not contract_blocked else (BLOCKED if contract_blocked else UNSUPPORTED),
+        WARNING
+        if debt_status == WARNING and not contract_blocked
+        else (BLOCKED if contract_blocked else UNSUPPORTED),
         "B2B 欠款只能做有限应收线索" if debt_status == WARNING else "未接入可验证的应收台账",
         required_facts=["receivables"],
         source_tables=["receivables.csv", "receivables.json", "debt_details.csv"],
@@ -1042,7 +1093,9 @@ def build_core_fact_support(
     )
     price_status = _existing_status(upstream, "b2b_price_policy")
     local["price_policies"] = support_item(
-        WARNING if price_status == WARNING and not contract_blocked else (BLOCKED if contract_blocked else UNSUPPORTED),
+        WARNING
+        if price_status == WARNING and not contract_blocked
+        else (BLOCKED if contract_blocked else UNSUPPORTED),
         "已有系统价目表线索" if price_status == WARNING else "未接入价盘、审批价或活动价事实",
         required_facts=["price_policies"],
         source_tables=["price_policies.csv"],
@@ -1058,23 +1111,24 @@ def build_core_fact_support(
     )
 
 
-def _status_of(facts: dict, fact: str) -> str:
+def _status_of(facts: dict[str, Any], fact: str) -> str:
     item = facts.get(fact)
     return normalize_support_status(item.get("status") if isinstance(item, dict) else None)
 
 
 def _combine(statuses: list[str], *, unsupported_on_missing: bool = True) -> str:
-    del unsupported_on_missing  # compatibility: fail-closed order no longer promotes unsupported to warning
+    # compatibility: fail-closed order never promotes unsupported to warning
+    del unsupported_on_missing
     return restrictive_status(statuses)
 
 
 def build_metric_support(
-    fact_support: dict,
+    fact_support: dict[str, Any] | None,
     *,
     contract_status: str = "pass",
     blocking_errors: object = None,
     llm_allowed_scopes: object = None,
-) -> dict:
+) -> dict[str, Any]:
     facts = normalize_fact_support(fact_support)
     global_contract_status = contract_gate_status(
         contract_status,
@@ -1141,19 +1195,88 @@ def build_metric_support(
         "manufacturer_fee_alert": manufacturer_fee,
     }
 
-    definitions = {
-        "sales_amount": ("sales_amount_basis", ["sales.amount"], ["sales.csv"], "销售额依赖可用金额事实"),
-        "net_sales": (["sales_amount_basis", "returns"], ["sales.amount", "sales.return_amount|return_quantity|return_source"], ["sales.csv"], "净销依赖销售金额和退货/红冲事实"),
-        "gross_profit": ("gross_profit_basis", ["sales.gross_profit|sales.amount+sales.cost_amount"], ["sales.csv"], "毛利依赖显式毛利或同行金额与成本"),
-        "net_profit": (["gross_profit_basis", "fee_rebate_policy"], [], ["sales.csv", "fee_rebates"], "净利依赖毛利及费用返利事实"),
-        "inventory_turnover": (["sales_cost_basis", "inventory_value_basis", "stocktake", "time_grain_basis"], [], ["sales.csv", "inventory.csv"], "库存周转依赖销售成本、库存金额、盘点和分析时间窗口"),
-        "gmroi": (["gross_profit_basis", "inventory_value_basis", "stocktake", "time_grain_basis"], [], ["sales.csv", "inventory.csv"], "GMROI 依赖毛利、库存金额、盘点和分析时间窗口"),
-        "receivable_alert": ("receivables_ledger", [], ["receivables.csv", "receivables.json"], "应收预警依赖应收台账"),
-        "collection_rate": (["receivables_ledger", "collection_facts"], [], ["receivables.csv", "collections.csv"], "回款率同时依赖应收分母和真实回款"),
-        "cash_conversion_cycle": (["sales_amount_basis", "sales_cost_basis", "time_grain_basis", "inventory_value_basis", "stocktake", "receivables_ledger", "collection_facts", "payables_ledger"], [], ["sales.csv", "inventory.csv", "receivables.csv", "collections.csv", "payables.csv"], "完整现金转换周期依赖销售、成本、时间窗口、库存金额、盘点、应收、回款和应付"),
-        "morning_brief": (["sales_amount_basis", "inventory_snapshot"], [], ["sales.csv", "inventory.csv"], "早会简报至少依赖销售金额和库存"),
-        "sign_diff_amount": ("sign_diff_basis", ["sales.sign_diff_amount"], ["sales.csv"], "签收差异绝对额依赖差异金额事实"),
-        "sign_diff_rate": (["sign_diff_basis", "sales_amount_basis"], ["sales.sign_diff_amount", "sales.amount"], ["sales.csv"], "签收差异率还需要销售额分母"),
+    definitions: dict[str, tuple[str | list[str], list[str], list[str], str]] = {
+        "sales_amount": (
+            "sales_amount_basis",
+            ["sales.amount"],
+            ["sales.csv"],
+            "销售额依赖可用金额事实",
+        ),
+        "net_sales": (
+            ["sales_amount_basis", "returns"],
+            ["sales.amount", "sales.return_amount|return_quantity|return_source"],
+            ["sales.csv"],
+            "净销依赖销售金额和退货/红冲事实",
+        ),
+        "gross_profit": (
+            "gross_profit_basis",
+            ["sales.gross_profit|sales.amount+sales.cost_amount"],
+            ["sales.csv"],
+            "毛利依赖显式毛利或同行金额与成本",
+        ),
+        "net_profit": (
+            ["gross_profit_basis", "fee_rebate_policy"],
+            [],
+            ["sales.csv", "fee_rebates"],
+            "净利依赖毛利及费用返利事实",
+        ),
+        "inventory_turnover": (
+            ["sales_cost_basis", "inventory_value_basis", "stocktake", "time_grain_basis"],
+            [],
+            ["sales.csv", "inventory.csv"],
+            "库存周转依赖销售成本、库存金额、盘点和分析时间窗口",
+        ),
+        "gmroi": (
+            ["gross_profit_basis", "inventory_value_basis", "stocktake", "time_grain_basis"],
+            [],
+            ["sales.csv", "inventory.csv"],
+            "GMROI 依赖毛利、库存金额、盘点和分析时间窗口",
+        ),
+        "receivable_alert": (
+            "receivables_ledger",
+            [],
+            ["receivables.csv", "receivables.json"],
+            "应收预警依赖应收台账",
+        ),
+        "collection_rate": (
+            ["receivables_ledger", "collection_facts"],
+            [],
+            ["receivables.csv", "collections.csv"],
+            "回款率同时依赖应收分母和真实回款",
+        ),
+        "cash_conversion_cycle": (
+            [
+                "sales_amount_basis",
+                "sales_cost_basis",
+                "time_grain_basis",
+                "inventory_value_basis",
+                "stocktake",
+                "receivables_ledger",
+                "collection_facts",
+                "payables_ledger",
+            ],
+            [],
+            ["sales.csv", "inventory.csv", "receivables.csv", "collections.csv", "payables.csv"],
+            "完整现金转换周期依赖销售、成本、时间窗口、库存金额、盘点、应收、回款和应付",
+        ),
+        "morning_brief": (
+            ["sales_amount_basis", "inventory_snapshot"],
+            [],
+            ["sales.csv", "inventory.csv"],
+            "早会简报至少依赖销售金额和库存",
+        ),
+        "sign_diff_amount": (
+            "sign_diff_basis",
+            ["sales.sign_diff_amount"],
+            ["sales.csv"],
+            "签收差异绝对额依赖差异金额事实",
+        ),
+        "sign_diff_rate": (
+            ["sign_diff_basis", "sales_amount_basis"],
+            ["sales.sign_diff_amount", "sales.amount"],
+            ["sales.csv"],
+            "签收差异率还需要销售额分母",
+        ),
         "big_ledger_result": (
             "big_ledger_snapshot",
             [],
@@ -1185,12 +1308,14 @@ def build_metric_support(
         "as_of_window",
     )
 
-    result = {}
+    result: dict[str, Any] = {}
     for metric in KNOWN_METRICS:
         required, fields, tables, reason = definitions[metric]
         required_facts = [required] if isinstance(required, str) else list(required)
         status = statuses[metric]
-        missing_facts = [fact for fact in required_facts if _status_of(facts, fact) in {BLOCKED, UNSUPPORTED}]
+        missing_facts = [
+            fact for fact in required_facts if _status_of(facts, fact) in {BLOCKED, UNSUPPORTED}
+        ]
         reason_codes = []
         if missing_facts:
             policy_status = normalize_support_status(METRIC_MISSING_POLICIES[metric])
@@ -1199,15 +1324,15 @@ def build_metric_support(
                 reason_codes.append(f"missing_policy_{policy_status}")
             status = tightened_status
 
-        fact_evidence = {}
+        fact_evidence: dict[str, Any] = {}
         coverage_values = []
-        analysis_window = None
+        analysis_window: dict[str, Any] | None = None
         for fact in required_facts:
             raw_item = facts.get(fact)
             item = raw_item if isinstance(raw_item, dict) else {}
             raw_ev = item.get("evidence")
             source_evidence = raw_ev if isinstance(raw_ev, dict) else {}
-            summary = {
+            summary: dict[str, Any] = {
                 key: deepcopy(source_evidence[key])
                 for key in evidence_fields
                 if key in source_evidence
@@ -1220,7 +1345,7 @@ def build_metric_support(
                 analysis_window = deepcopy(summary["analysis_window"])
 
         guard_facts = denominator_requirements.get(metric, [])
-        guard_details = {
+        guard_details: dict[str, dict[str, Any]] = {
             fact: {
                 "status": _status_of(facts, fact),
                 "nonzero": fact_evidence.get(fact, {}).get("denominator_nonzero"),
@@ -1255,7 +1380,7 @@ def build_metric_support(
                 contract_boundary = "ERP 数据契约状态异常或不受支持，不得视为已验证。"
 
         contract_applicable = metric not in ERP_CONTRACT_INDEPENDENT_METRICS
-        metric_evidence = {
+        metric_evidence: dict[str, Any] = {
             "facts": fact_evidence,
             "coverage": min(coverage_values) if coverage_values else None,
             "analysis_window": analysis_window,
@@ -1280,7 +1405,9 @@ def build_metric_support(
         elif metric == "net_profit":
             boundary = "费用、返利、扣点缺失时不输出净利。"
         elif metric == "gross_profit":
-            boundary = _first_existing_boundary(facts, "gross_profit_basis", "estimated_margin_current_cost")
+            boundary = _first_existing_boundary(
+                facts, "gross_profit_basis", "estimated_margin_current_cost"
+            )
         elif metric == "big_ledger_result":
             boundary = "；".join(
                 dict.fromkeys(
@@ -1306,9 +1433,11 @@ def build_metric_support(
         if status == WARNING:
             warning_contexts = []
             for fact in required_facts:
-                item = facts.get(fact)
-                if isinstance(item, dict) and _status_of(facts, fact) == WARNING:
-                    context = str(item.get("boundary") or item.get("reason") or "").strip()
+                fact_item = facts.get(fact)
+                if isinstance(fact_item, dict) and _status_of(facts, fact) == WARNING:
+                    context = str(
+                        fact_item.get("boundary") or fact_item.get("reason") or ""
+                    ).strip()
                     if context:
                         warning_contexts.append(context)
             if warning_contexts:
@@ -1337,8 +1466,8 @@ def build_metric_support(
     return result
 
 
-def bucket_metric_support(metric_support: dict | None) -> dict:
-    buckets = {
+def bucket_metric_support(metric_support: dict[str, Any] | None) -> dict[str, list[str]]:
+    buckets: dict[str, list[str]] = {
         "metrics_supported": [],
         "metrics_warning": [],
         "metrics_blocked": [],

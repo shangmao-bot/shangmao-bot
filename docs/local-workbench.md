@@ -65,3 +65,4 @@ catalog:
 - **L1 核心视角（导入销存店三表即点亮）**：总览（`overview`）、周度看板（`weekly`）、运营（门店&线路 `operations`）、商品（铺货&动销 `products`）、业务员人效（`efficiency`，需 `std_assignments` 且对共管门店严格去重）、数据接入与本体（`data-ontology`，含轻交互挂起回放、规则预演/确认/撤销与 SKU 波动归因）。
 - **L2 / L3 进阶视角（按数据就绪度渐进解锁，缺表呈「等待数据接入」降级卡）**：采购与库存健康（`procurement`）、仓配履约与盘点（`fulfillment`）、财务（毛利一/二、冻结差异与应收 `finance`）、费用与投产（`expenses-roi`）。
 - **岗位权限与数据库层隔离**：全部 `/api/workbench/*` 请求均在调用者 PostgreSQL `rls_session`（`FORCE ROW LEVEL SECURITY`）内执行；`finance` 与 `expenses-roi` 仅 `boss / finance / admin` 可见；`sales`（业务员）仅可见本人片区内的总览、周度、运营、商品与本人人效，绝不暴露任何成本、毛利、全公司挂起金额或他人业绩；所有单据下钻均走 `/d` 短时单次签名鉴权链接。
+- **结构化脱敏密钥持久化与独立备份**：含手机号/证件号样式的业务键经库外 256-bit 密钥（`<SHANGMAO_HOME>/pii_redaction_secret.key`，权限 `0600`，或通过环境变量 `SMB_PII_REDACTION_SECRET` 注入）做不可逆 HMAC 替换。容器或跨机部署时务必持久化挂载 `<SHANGMAO_HOME>`（或固定注入该环境变量），并将该密钥文件与 PostgreSQL 数据库**分开备份**——丢失或更换密钥会导致重导含脱敏业务键的历史单据无法匹配原单号。

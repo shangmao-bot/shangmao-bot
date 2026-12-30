@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 
 import pytest
 from fastapi.testclient import TestClient
@@ -48,7 +48,7 @@ def test_ar_f1_advisor_scope_sku_store_year_and_anaphoric_followup(
             if prev:
                 body["prev_intent"] = prev["intent"]
                 body["prev_scope"] = prev["query_scope"]
-                body["prev_turn_ts"] = int(datetime.now(timezone.utc).timestamp())
+                body["prev_turn_ts"] = int(datetime.now(UTC).timestamp())
             resp = client.post(
                 "/api/workbench/advisor/chat",
                 params={
@@ -91,17 +91,21 @@ def test_ar_f1_advisor_scope_sku_store_year_and_anaphoric_followup(
         #    覆盖 a) local；b) explicit intent；c) 直调 build_advisor_draft（boss/sales）
         ai_advisor.reset_advisor_rate_limits()
         exp_store = ask("城东青禾便利店费用是多少")
-        assert "暂不支持" in exp_store["reply"] and not exp_store.get("metrics")
+        assert "暂不支持" in exp_store["reply"]
+        assert not exp_store.get("metrics")
         assert "【门店" not in exp_store["reply"]
         alert_store = ask("城东青禾便利店有什么预警")
-        assert "暂不支持" in alert_store["reply"] and not alert_store.get("metrics")
+        assert "暂不支持" in alert_store["reply"]
+        assert not alert_store.get("metrics")
         assert "【门店" not in alert_store["reply"]
 
         explicit_exp = ask("城东青禾便利店费用是多少", channel="auto", intent="expenses")
-        assert "暂不支持" in explicit_exp["reply"] and not explicit_exp.get("metrics")
+        assert "暂不支持" in explicit_exp["reply"]
+        assert not explicit_exp.get("metrics")
         assert "【门店" not in explicit_exp["reply"]
         explicit_alt = ask("城东青禾便利店有什么预警", channel="auto", intent="alerts")
-        assert "暂不支持" in explicit_alt["reply"] and not explicit_alt.get("metrics")
+        assert "暂不支持" in explicit_alt["reply"]
+        assert not explicit_alt.get("metrics")
         assert "【门店" not in explicit_alt["reply"]
 
         store_ck = str(store_rep["query_scope"]["store_key"])
@@ -281,7 +285,8 @@ def test_ar_f3_f4_f5_p09_p10_im_brief_window_keys_safety_header_and_scm(seed, as
         # P-09: 共存确认单与仅单头订单时，晚报明确披露单头订货单及金额
         ev_sum = build_evening_summary(s, t, date(2026, 11, 20), cutoff_at="2026-11-20 20:00")
         ev_txt = format_evening_text(ev_sum)
-        assert "1 单直营订货单头" in ev_txt and "88.00" in ev_txt
+        assert "1 单直营订货单头" in ev_txt
+        assert "88.00" in ev_txt
 
         # AR-F3/F4/F5: build_group_brief 按 report_date 取 7 天，高管简报带正确毛利与安全带披露
         brief = build_group_brief(

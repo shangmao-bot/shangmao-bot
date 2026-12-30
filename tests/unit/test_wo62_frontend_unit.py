@@ -141,7 +141,8 @@ def test_frontend_paid_polish_two_turns_have_clean_payload_and_no_kpi_grid() -> 
         "__JS_PATH__", json.dumps(str(COCKPIT_STATIC / "ai_advisor.js"))
     ).replace("__MODE__", json.dumps("on"))
     out = _run_node(script)
-    assert out["fetchCount"] == 2 and out["postCount"] == 0, out
+    assert out["fetchCount"] == 2, out
+    assert out["postCount"] == 0, out
     for body in (out["firstBody"], out["secondBody"]):
         assert body is not None
         assert "prev_scope" not in body

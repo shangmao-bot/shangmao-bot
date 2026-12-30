@@ -48,10 +48,13 @@ def test_p6_e2e14_port_conflict_and_db_unavailable_cli_ux() -> None:
         busy_port = int(occupied.getsockname()[1])
         msg = _check_port_available("127.0.0.1", busy_port)
         assert msg is not None
-        assert str(busy_port) in msg and "占用" in msg
+        assert str(busy_port) in msg
+        assert "占用" in msg
 
     env = dict(os.environ)
     env["SMB_PG_PORT"] = "59999"
+    # 某些 Windows 网络栈对已拒绝端口不回 RST，psycopg 非阻塞连接会无限挂起；限住连接等待
+    env["PGCONNECT_TIMEOUT"] = "3"
     env.pop("SMB_DATABASE_URL", None)
     env.pop("SMB_MIGRATION_DATABASE_URL", None)
     proc = subprocess.run(
@@ -135,7 +138,8 @@ def test_p6_js_syntax_static_guards_and_format_detail() -> None:
     assert "must_change_password" in nav_src
     assert "/cockpit?desktop=1" in nav_src
     # 禁止 unified_nav 与手机端脚本中出现不带 desktop=1 的电脑端驾驶舱切换链接
-    assert '"/cockpit#' not in nav_src and "`/cockpit#" not in nav_src
+    assert '"/cockpit#' not in nav_src
+    assert "`/cockpit#" not in nav_src
     from shangmao.auth.passwords import MIN_PASSWORD_LENGTH
 
     assert f"至少 {MIN_PASSWORD_LENGTH} 位且同时包含字母和数字" in nav_src

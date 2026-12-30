@@ -288,7 +288,8 @@ def test_p01_p02_p06_level_ab_verification_and_v2_full_todos(seed, as_role) -> N
             daily_push_cap=3,
             unlocked_capability_bits={"net_sales_ready", "terminal_baseline"},
         )
-        assert len(capped.items) == 3 and capped.total_count >= 4
+        assert len(capped.items) == 3
+        assert capped.total_count >= 4
         full = get_role_home_today_todos(
             s,
             t,
@@ -298,9 +299,12 @@ def test_p01_p02_p06_level_ab_verification_and_v2_full_todos(seed, as_role) -> N
             include_all=True,
             unlocked_capability_bits={"net_sales_ready", "terminal_baseline"},
         )
-        assert len(full.items) == full.total_count >= 4
+        assert len(full.items) == full.total_count
+        assert full.total_count >= 4
         act_items = [it for it in full.items if it.item_kind == "action"]
-        assert act_items and act_items[0].status and act_items[0].selected_option
+        assert act_items
+        assert act_items[0].status
+        assert act_items[0].selected_option
 
 
 def test_p03_p04_p05_radar_confirmed_empty_batch_and_idempotent_adopt(
@@ -433,7 +437,8 @@ def test_p03_p04_p05_radar_confirmed_empty_batch_and_idempotent_adopt(
         headers=csrf,
         json={"kind": "churn", "title": "首次原标题", "detail": "首次细节", "customer_id": cust},
     )
-    assert r1.status_code == 200 and r1.json()["reused"] is False
+    assert r1.status_code == 200
+    assert r1.json()["reused"] is False
     r2 = cli.post(
         "/api/workbench/radar/adopt-to-v2",
         auth=auth,

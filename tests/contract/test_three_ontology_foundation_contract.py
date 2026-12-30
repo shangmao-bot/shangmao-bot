@@ -66,7 +66,8 @@ def test_five_new_tables_privileges_and_force_rls_matrix(admin_engine) -> None:
                 ),
                 {"tbl": tbl},
             ).one()
-            assert rls_row[0] is True and rls_row[1] is True, f"{tbl} 缺少 FORCE RLS"
+            assert rls_row[0] is True, f"{tbl} 缺少 FORCE RLS"
+            assert rls_row[1] is True, f"{tbl} 缺少 FORCE RLS"
 
             quals = s.scalars(
                 text(

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any
@@ -102,7 +102,7 @@ def load_zhoupu_supplemental_tables(
     expiry_enriched_snapshots = 0
     expiry_groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for exf in expiry_tab_files:
-        ex_date_fb = datetime.fromtimestamp(exf.stat().st_mtime, tz=timezone.utc).date().isoformat()
+        ex_date_fb = datetime.fromtimestamp(exf.stat().st_mtime, tz=UTC).date().isoformat()
         ex_res = load_tabular_with_meta(
             exf, expected_header_sets=_EXPIRY_HEADER_SETS, file_role="舟谱临期库存明细"
         )
@@ -257,7 +257,7 @@ def load_zhoupu_supplemental_tables(
         if not ar_snap_date:
             ar_incomplete = True
             ar_snap_date = (
-                datetime.fromtimestamp(arf.stat().st_mtime, tz=timezone.utc).date().isoformat()
+                datetime.fromtimestamp(arf.stat().st_mtime, tz=UTC).date().isoformat()
             )
             warnings.append(
                 f"应收款汇总表 {arf.name} 缺少抬头/文件名截止日期，"
@@ -634,7 +634,7 @@ def load_zhoupu_supplemental_tables(
     assign_valid_from_default = (
         min(confirmed_dates)
         if confirmed_dates
-        else datetime.now(timezone.utc).date().isoformat()
+        else datetime.now(UTC).date().isoformat()
     )
     for cmf in customer_master_files:
         cm_res = load_tabular_with_meta(
@@ -707,7 +707,7 @@ def load_zhoupu_supplemental_tables(
     fallback_period_date = (
         max(confirmed_dates)
         if confirmed_dates
-        else datetime.now(timezone.utc).date().isoformat()
+        else datetime.now(UTC).date().isoformat()
     )
     for plf in profit_loss_tab_files:
         pl_res = load_tabular_with_meta(

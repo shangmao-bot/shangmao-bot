@@ -981,7 +981,8 @@ class TestSemanticInsightAndCliWiring:
 
         rc, out = _run_cli(["v2", "validate-cards", "--as-of", _AS_OF.isoformat()])
         assert rc == 0
-        assert "策略卡 12" in out and "洞见卡 6" in out
+        assert "策略卡 12" in out
+        assert "洞见卡 6" in out
 
         answers_yaml = tmp_path / "answers.yaml"
         answers_yaml.write_text(
@@ -1589,7 +1590,8 @@ class TestV2RealScaleHardening:
             ids1, f1, _, _ = _persist_safety_alerts(
                 s, t, _AS_OF, [_mk_sf04("RET-A", 1_000_000), _mk_sf04("RET-B", 2_000_000)]
             )
-            assert f1 == [] and len(ids1) == 2
+            assert f1 == []
+            assert len(ids1) == 2
             rows1 = dict(
                 s.execute(
                     text(
@@ -1603,7 +1605,8 @@ class TestV2RealScaleHardening:
             ids2, f2, _, _ = _persist_safety_alerts(
                 s, t, _AS_OF, [_mk_sf04("RET-A", 3_000_000), _mk_sf04("RET-B", 2_000_000)]
             )
-            assert f2 == [] and len(ids2) == 2
+            assert f2 == []
+            assert len(ids2) == 2
             rows2 = dict(
                 s.execute(
                     text(

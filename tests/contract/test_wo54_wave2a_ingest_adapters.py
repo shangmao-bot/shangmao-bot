@@ -5,7 +5,7 @@ from __future__ import annotations
 import csv
 import json
 import os
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -155,7 +155,8 @@ def test_w2_01_zhoupu_qince_never_pass_through_unmapped_pii(tmp_path: Path) -> N
     assert not (set(zp_line) & forbidden_keys)
     assert not (set(zp_res.package.tables["sales_orders"][0]) & forbidden_keys)
     raw_stock = [p for dt, p in zp_res.package.extra_raw_docs if dt == "zhoupu_inventory_raw"]
-    assert raw_stock and raw_stock[0]["商品编码"] == "SKU-1"
+    assert raw_stock
+    assert raw_stock[0]["商品编码"] == "SKU-1"
     assert not (set(raw_stock[0]) & forbidden_keys)
 
     qc_dir = tmp_path / "qc_pii"
@@ -619,7 +620,9 @@ def test_w2_04_inventory_snapshot_cost_guard_on_qty_change(seed: Any) -> None:
             {"t": t},
         ).one()
         assert Decimal(str(row[0])) == Decimal("10")
-        assert row[1] == 9000 and row[2] == 900 and row[3] == "snapshot_total"
+        assert row[1] == 9000
+        assert row[2] == 900
+        assert row[3] == "snapshot_total"
 
     with seed.session() as session, session.begin():
         # 数量变化且新快照未提供成本：必须清空旧货值与单位成本并标 missing
@@ -648,7 +651,9 @@ def test_w2_04_inventory_snapshot_cost_guard_on_qty_change(seed: Any) -> None:
             {"t": t},
         ).one()
         assert Decimal(str(row[0])) == Decimal("5")
-        assert row[1] is None and row[2] is None and row[3] == "missing"
+        assert row[1] is None
+        assert row[2] is None
+        assert row[3] == "missing"
 
     with seed.session() as session, session.begin():
         import_package(session, _inv_pkg("w2-04-4", [base_row]))
@@ -668,7 +673,9 @@ def test_w2_04_inventory_snapshot_cost_guard_on_qty_change(seed: Any) -> None:
             ),
             {"t": t},
         ).one()
-        assert row[0] is None and row[1] is None and row[2] == "missing"
+        assert row[0] is None
+        assert row[1] is None
+        assert row[2] == "missing"
 
     with seed.session() as session, session.begin():
         # 此前为 missing，重导补回新 book_value 且未显式声明 cost_source 时，
@@ -691,7 +698,9 @@ def test_w2_04_inventory_snapshot_cost_guard_on_qty_change(seed: Any) -> None:
             ),
             {"t": t},
         ).one()
-        assert row[0] == 8000 and row[1] is None and row[2] is None
+        assert row[0] == 8000
+        assert row[1] is None
+        assert row[2] is None
 
 
 # ── W2-05：舟谱库存缺日期不得借用销售日期 ──────────────────────────────────
@@ -741,7 +750,7 @@ def test_w2_05_zhoupu_inventory_snapshot_date_priority_and_disclosure(tmp_path: 
     d_mtime = tmp_path / "zp_snap_mtime"
     stock_path = d_mtime / "库存查询.csv"
     _write_csv(stock_path, stock_headers, [["青茶", "SKU-1", "主仓", 5, 0, 5]])
-    ts = datetime(2026, 10, 31, 16, 30, tzinfo=timezone.utc).timestamp()
+    ts = datetime(2026, 10, 31, 16, 30, tzinfo=UTC).timestamp()
     os.utime(stock_path, (ts, ts))
     res_mtime = load_zhoupu_package(d_mtime, tenant_id="t-w2-05-mtime", manifest=manifest)
     assert res_mtime.package is not None, res_mtime.pre_errors
@@ -1352,7 +1361,8 @@ def test_p2_w2a_3_4_redaction_precision_value_mask_and_shared_adapters() -> None
         }
     )
     assert lk["warehouse_area"] == "华东仓"
-    assert "bank_account" not in lk and "openid" not in lk
+    assert "bank_account" not in lk
+    assert "openid" not in lk
     assert "13912345678" not in lk["goodsName"]
 
 
@@ -1457,8 +1467,8 @@ def test_p2_w2a_6_7_precheck_fk_scale_dup_and_runner_operational_error(
     from sqlalchemy.exc import OperationalError
 
     t = seed.tenant_id
-    # 1) NUMERIC(14,3) 超 3 位小数直接拒收
-    with pytest.raises(ImportRejected, match="3 位"):
+    # 1) NUMERIC(18,6) 超 6 位小数直接拒收（WO-71 从 3 位扩展至 6 位以兼容云掌柜 4 位退货件数）
+    with pytest.raises(ImportRejected, match="6 位"):
         precheck_package(
             _package(
                 t,
@@ -1473,12 +1483,12 @@ def test_p2_w2a_6_7_precheck_fk_scale_dup_and_runner_operational_error(
                             "source_doc_no": "MV-DEC",
                             "move_kind": "opening",
                             "sku": "SKU-1",
-                            "base_qty": "1.0005",
+                            "base_qty": "1.0000005",
                             "to_warehouse": "主仓",
                         }
                     ],
                 },
-                hash_="p2-dec4",
+                hash_="p2-dec7",
             )
         )
 

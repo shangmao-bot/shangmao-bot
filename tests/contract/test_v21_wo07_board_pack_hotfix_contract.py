@@ -333,8 +333,10 @@ def test_board_pack_end_to_end_hot_install_isolation_upgrade_rollback_uninstall(
             source_id="official",
             http_client=mock_client_v1,
         )
-        assert r1.action == "install" and len(r1.module_slugs) == 1
-        assert r2.action == "install" and len(r2.module_slugs) == 2
+        assert r1.action == "install"
+        assert len(r1.module_slugs) == 1
+        assert r2.action == "install"
+        assert len(r2.module_slugs) == 2
 
     expiry_slug = r1.module_slugs[0]
     radar_slug, margin_slug = r2.module_slugs[0], r2.module_slugs[1]
@@ -342,8 +344,10 @@ def test_board_pack_end_to_end_hot_install_isolation_upgrade_rollback_uninstall(
     # 3) 免重启立即生效 + 严格岗位权限隔离验证
     boss_boot = boss_http.get("/api/workbench/bootstrap").json()
     boss_slugs = {m["slug"]: m["title"] for m in boss_boot["custom_modules"]}
-    assert expiry_slug in boss_slugs and boss_slugs[expiry_slug] == "临期与滞销专项监控"
-    assert radar_slug in boss_slugs and margin_slug in boss_slugs
+    assert expiry_slug in boss_slugs
+    assert boss_slugs[expiry_slug] == "临期与滞销专项监控"
+    assert radar_slug in boss_slugs
+    assert margin_slug in boss_slugs
     assert boss_http.get(f"/api/workbench/modules/{expiry_slug}").status_code == 200
     assert boss_http.get(f"/api/workbench/modules/{margin_slug}").status_code == 200
 
@@ -406,7 +410,8 @@ def test_board_pack_end_to_end_hot_install_isolation_upgrade_rollback_uninstall(
             source_id="official",
             http_client=mock_client_v11,
         )
-        assert up.action == "upgrade" and up.version == "1.1.0"
+        assert up.action == "upgrade"
+        assert up.version == "1.1.0"
         assert up.module_slugs == [expiry_slug]
 
     boss_boot_up = boss_http.get("/api/workbench/bootstrap").json()
@@ -416,7 +421,8 @@ def test_board_pack_end_to_end_hot_install_isolation_upgrade_rollback_uninstall(
     # 一键回滚到 v1.0.0
     with as_role(t, boss_u, "boss") as s:
         rb = rollback_pack(s, boss_viewer, "expiry-slow-moving-monitor")
-        assert rb.action == "rollback" and rb.version == "1.0.0"
+        assert rb.action == "rollback"
+        assert rb.version == "1.0.0"
         installed_list = list_installed_packs(s, boss_viewer)
         exp_rec = next(p for p in installed_list if p["pack_id"] == "expiry-slow-moving-monitor")
         assert exp_rec["current_version"] == "1.0.0"

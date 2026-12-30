@@ -316,7 +316,9 @@ def _assert_signed_remote_request(request: httpx.Request, pub_b64: str) -> None:
     nonce = request.headers.get("X-SMB-Nonce")
     signature = request.headers.get("X-SMB-Signature")
     assert instance_id == "inst_wo63_contract"
-    assert timestamp and nonce and signature
+    assert timestamp
+    assert nonce
+    assert signature
     assert "X-Zhuoke-Subscription-Id" not in request.headers
     assert request.headers.get("X-Zhuoke-Subscription-Id") is None
     body_sha = hashlib.sha256(request.content).hexdigest()

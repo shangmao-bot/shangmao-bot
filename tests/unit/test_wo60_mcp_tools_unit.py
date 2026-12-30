@@ -89,12 +89,16 @@ def test_server_registers_exact_21_read_only_tools() -> None:
 
 
 @pytest.mark.parametrize(
-    ("method", "kwargs"),
+    ("method", "kwargs", "message"),
     [
-        ("search_entities", {"query": "王老吉", "entity_types": ["employee"]}),
-        ("get_returns_analysis", {"group_by": "warehouse"}),
-        ("get_profit_and_loss_ranking", {"sort_by": "highest_revenue"}),
-        ("compare_periods_or_entities", {"mode": "sales_rep"}),
+        (
+            "search_entities",
+            {"query": "王老吉", "entity_types": ["employee"]},
+            "entity_types 含非法枚举",
+        ),
+        ("get_returns_analysis", {"group_by": "warehouse"}, "group_by 仅支持"),
+        ("get_profit_and_loss_ranking", {"sort_by": "highest_revenue"}, "sort_by 仅支持"),
+        ("compare_periods_or_entities", {"mode": "sales_rep"}, "mode 仅支持"),
     ],
 )
 def test_new_tool_enum_validation_happens_before_db(
@@ -102,13 +106,14 @@ def test_new_tool_enum_validation_happens_before_db(
     monkeypatch: pytest.MonkeyPatch,
     method: str,
     kwargs: dict[str, Any],
+    message: str,
 ) -> None:
     monkeypatch.setattr(
         tools_module,
         "rls_session",
         lambda *_args, **_kwargs: pytest.fail("非法枚举不得打开数据库"),
     )
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=message):
         getattr(_toolset(tmp_path), method)(**kwargs)
 
 

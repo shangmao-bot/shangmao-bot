@@ -97,7 +97,8 @@ def test_0040_migration_upgrade_downgrade_reupgrade(admin_engine) -> None:
                 " FROM pg_class WHERE relname = 'std_ap_snapshots'"
             )
         ).one()
-        assert bool(rls_row[0]) is True and bool(rls_row[1]) is True
+        assert bool(rls_row[0]) is True
+        assert bool(rls_row[1]) is True
         assert not s.scalar(
             text("SELECT has_table_privilege('smb_sales', 'std_ap_snapshots', 'SELECT')")
         )
@@ -443,17 +444,14 @@ def test_wo55_financial_truth_three_state_conservation_and_idempotency(
 
     # 8) DB CHECK 强守门：违反 payable - prepayment = balance 直接被 PG 拒绝
     with Session(admin_engine) as sa:
+        bad_insert = text(
+            "INSERT INTO std_ap_snapshots"
+            " (tenant_id, snapshot_date, supplier_code, supplier_name,"
+            "  balance_cents, payable_cents, prepayment_cents, maturity_source)"
+            " VALUES (:t, '2026-10-16', 'BAD-1', '冲突供应商', 500, 1000, 200, 'missing')"
+        )
         with pytest.raises(IntegrityError):
-            sa.execute(
-                text(
-                    "INSERT INTO std_ap_snapshots"
-                    " (tenant_id, snapshot_date, supplier_code, supplier_name,"
-                    "  balance_cents, payable_cents, prepayment_cents, maturity_source)"
-                    " VALUES (:t, '2026-10-16', 'BAD-1', '冲突供应商', 500, 1000, 200, 'missing')"
-                ),
-                {"t": t},
-            )
-            sa.commit()
+            sa.execute(bad_insert, {"t": t})
         sa.rollback()
 
 

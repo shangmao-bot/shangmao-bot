@@ -24,29 +24,16 @@ pytestmark = pytest.mark.unit
 _ALLOWED_LEGACY_API_IMPORTS: frozenset[tuple[str, str]] = frozenset(
     {
         ("im/webhooks.py", "shangmao.api.alert_radar"),
-        ("im/webhooks.py", "shangmao.api.cockpit_auth"),
         ("im/webhooks.py", "shangmao.api.cockpit_queries"),
-        ("mcp_server/tools.py", "shangmao.api.cockpit_auth"),
         ("mcp_server/tools.py", "shangmao.api.cockpit_queries"),
         ("mcp_server/tools.py", "shangmao.api.cockpit_queries_l23"),
-        ("modules/catalog.py", "shangmao.api.cockpit_auth"),
-        ("modules/catalog.py", "shangmao.api.cockpit_schemas"),
-        ("modules/compiler.py", "shangmao.api.cockpit_auth"),
         ("modules/compiler.py", "shangmao.api.cockpit_queries"),
-        ("modules/compiler.py", "shangmao.api.cockpit_schemas"),
-        ("modules/composer.py", "shangmao.api.cockpit_auth"),
         ("modules/composer.py", "shangmao.api.cockpit_queries"),
-        ("modules/composer.py", "shangmao.api.cockpit_schemas"),
-        ("modules/envelope_cache.py", "shangmao.api.cockpit_auth"),
         ("modules/envelope_cache.py", "shangmao.api.cockpit_queries"),
         ("modules/envelope_cache.py", "shangmao.api.cockpit_queries_l23"),
-        ("modules/envelope_cache.py", "shangmao.api.cockpit_schemas"),
         ("modules/routes.py", "shangmao.api.cockpit_auth"),
         ("modules/routes.py", "shangmao.api.cockpit_queries"),
-        ("modules/routes.py", "shangmao.api.cockpit_schemas"),
-        ("modules/spec.py", "shangmao.api.cockpit_schemas"),
         ("ontology/action_registry.py", "shangmao.api.alert_radar"),
-        ("ontology/action_registry.py", "shangmao.api.cockpit_auth"),
         ("ontology/action_registry.py", "shangmao.api.cockpit_queries"),
     }
 )
@@ -79,8 +66,8 @@ def test_no_new_reverse_imports_into_shangmao_api() -> None:
         "或将共享逻辑下沉出 api/）：\n"
         + "\n".join(f"  - {src} -> {dst}" for src, dst in new_violations)
     )
-    # 已彻底解耦的 diagnosis / updater / cli_cmds(非 runtime_ops) 不允许反向依赖 shangmao.api
-    for forbidden_pkg in ("diagnosis/", "updater/", "cli_cmds/"):
+    # 已彻底解耦的 diagnosis / updater / cli_cmds / schemas 不允许反向依赖 shangmao.api
+    for forbidden_pkg in ("diagnosis/", "updater/", "cli_cmds/", "schemas/"):
         assert not any(src.startswith(forbidden_pkg) for src, _ in actual)
 
     # cli_cmds 子包严禁反向导入 shangmao.cli（防止命令行层出现循环依赖）

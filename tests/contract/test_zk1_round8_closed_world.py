@@ -490,4 +490,5 @@ def test_zk1_r8_dual_slot_skepticism_passive_causal_and_pg_cache_unitless(
                 cloud_content_epoch="ep_r8",
                 data_import_epoch="imp_r8",
             )
-            assert hit is not None and hit[0].engine_mode == "deterministic", (bad_rep, hit)
+            assert hit is not None, (bad_rep, hit)
+            assert hit[0].engine_mode == "deterministic", (bad_rep, hit)

@@ -501,8 +501,10 @@ def test_five_roles_bootstrap_role_isolation_writes_and_preview_parity(
     # 6) 老总览轻摘要：仅 boss/finance 可见，ops/sales 不含 overview_target_banner
     ov_boss = boss_cli.get(f"/api/workbench/overview?{q}", headers=_basic("u_boss"))
     ov_ops = ops_cli.get(f"/api/workbench/overview?{q}", headers=_basic("u_ops"))
-    assert ov_boss.status_code == 200 and "overview_target_banner" in ov_boss.json()["data"]
-    assert ov_ops.status_code == 200 and "overview_target_banner" not in ov_ops.json()["data"]
+    assert ov_boss.status_code == 200
+    assert "overview_target_banner" in ov_boss.json()["data"]
+    assert ov_ops.status_code == 200
+    assert "overview_target_banner" not in ov_ops.json()["data"]
 
 
 def test_seed_demo_twice_idempotent_and_demo_roles(
@@ -545,7 +547,8 @@ def test_seed_demo_twice_idempotent_and_demo_roles(
     assert b1 == b2
     cnt2 = _demo_counts()
     assert cnt1 == cnt2
-    assert cnt1[0] >= 4 and cnt1[1] >= 4
+    assert cnt1[0] >= 4
+    assert cnt1[1] >= 4
 
     monkeypatch.setenv("SMB_DEMO_MODE", "1")
     cfg = tmp_path / "inst_demo"

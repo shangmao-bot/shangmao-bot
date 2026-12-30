@@ -56,7 +56,8 @@ def test_brand_icons_png_and_ico_structure() -> None:
         )
         dim = 256 if w == 0 else w
         assert h == w
-        assert planes == 1 and bpp == 32
+        assert planes == 1
+        assert bpp == 32
         payload = ico[offset : offset + size]
         assert payload[:8] == b"\x89PNG\r\n\x1a\n"
         seen_dims.append(dim)
@@ -108,7 +109,10 @@ def test_sanitize_shortcut_name() -> None:
     assert sanitize_shortcut_name("啄客AI看板.url") == "啄客AI看板"
     assert sanitize_shortcut_name("CON") == DEFAULT_SHORTCUT_NAME
     cleaned = sanitize_shortcut_name("../财务:看板*?2026..")
-    assert "/" not in cleaned and "\\" not in cleaned and ".." not in cleaned and ":" not in cleaned
+    assert "/" not in cleaned
+    assert "\\" not in cleaned
+    assert ".." not in cleaned
+    assert ":" not in cleaned
 
 
 def test_render_launcher_html_embeds_logo_and_escapes_script() -> None:
@@ -133,7 +137,8 @@ def test_render_launcher_html_embeds_logo_and_escapes_script() -> None:
         for u in re.findall(r"https?://[^\s\"'<>]+", doc)
         if u != "http://www.w3.org/2000/svg"
     ]
-    assert external_urls and all(u.startswith("http://127.0.0.1:8012") for u in external_urls)
+    assert external_urls
+    assert all(u.startswith("http://127.0.0.1:8012") for u in external_urls)
 
 
 def test_create_shortcut_windows_url_zero_com_and_ico(tmp_path: Path) -> None:
@@ -287,12 +292,14 @@ def test_create_shortcut_host_platform_real_output(tmp_path: Path) -> None:
     elif sys.platform == "win32":
         assert res.shortcut_format == "url"
         assert res.icon_applied is True
-        assert res.icon_path is not None and res.icon_path.is_file()
+        assert res.icon_path is not None
+        assert res.icon_path.is_file()
         shortcut_txt = res.shortcut_path.read_text(encoding="utf-8", errors="ignore")
         assert "[InternetShortcut]" in shortcut_txt
     else:
         assert res.shortcut_format == "html"
-        assert res.icon_path is not None and res.icon_path.is_file()
+        assert res.icon_path is not None
+        assert res.icon_path.is_file()
 
 
 def test_create_shortcut_linux_html_and_desktop(tmp_path: Path) -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -141,8 +142,10 @@ def _build_frozen_zero_false_deduct_queries() -> list[tuple[str, str, str, float
         "角色视角切换按钮不见了",
         "帮我看看电脑环境自检怎么跑",
     ]
-    for q in support_queries:
-        cases.append(("software_support", q, "help" if "ERP" in q else "overview", None, ""))
+    cases.extend(
+        ("software_support", q, "help" if "ERP" in q else "overview", None, "")
+        for q in support_queries
+    )
 
     # 2) 短追问（60 条，<=8字含追问词且在 10 分钟内，绝不自动扣分）
     short_followups = [
@@ -273,8 +276,7 @@ def _build_frozen_zero_false_deduct_queries() -> list[tuple[str, str, str, float
         "夫妻店",
         "跑业务的",
     ]
-    for q in dialect_free_queries:
-        cases.append(("dialect_typo_free", q, "overview", None, ""))
+    cases.extend(("dialect_typo_free", q, "overview", None, "") for q in dialect_free_queries)
 
     # 4) 纯查数 / 名单 / 闲聊 / 测试 / 礼貌空句 / 明确不要分析（420 条）
     chitchat_and_polite_empty = [
@@ -369,8 +371,7 @@ def _build_frozen_zero_false_deduct_queries() -> list[tuple[str, str, str, float
         "！！！",
         "~~~",
     ]
-    for q in chitchat_and_polite_empty:
-        cases.append(("chitchat_empty", q, "overview", None, ""))
+    cases.extend(("chitchat_empty", q, "overview", None, "") for q in chitchat_and_polite_empty)
 
     # 纯查数矩阵：16 个指标 × 15 种纯查数/名单/汇总问法 = 240 条
     fact_metrics = [
@@ -408,9 +409,11 @@ def _build_frozen_zero_false_deduct_queries() -> list[tuple[str, str, str, float
         "市区北区{m}多少",
         "大超渠道{m}数据",
     ]
-    for m in fact_metrics:
-        for tpl in fact_templates:
-            cases.append(("pure_fact_lookup", tpl.format(m=m), "overview", None, ""))
+    cases.extend(
+        ("pure_fact_lookup", tpl.format(m=m), "overview", None, "")
+        for m in fact_metrics
+        for tpl in fact_templates
+    )
 
     # 整句明确拒绝云端/拒绝分析 + 客户/人名/名单纯查 + 未识别/日常口语（90 条）
     extra_free = [
@@ -505,8 +508,7 @@ def _build_frozen_zero_false_deduct_queries() -> list[tuple[str, str, str, float
         "本月新增客户名单",
         "连续三月零动销SKU清单",
     ]
-    for q in extra_free:
-        cases.append(("pure_fact_or_negation", q, "overview", None, ""))
+    cases.extend(("pure_fact_or_negation", q, "overview", None, "") for q in extra_free)
 
     return cases
 
@@ -598,8 +600,7 @@ def _build_frozen_high_value_recall_queries() -> list[tuple[str, str]]:
         "我们公司目前最核心的增长瓶颈在哪里，给我一套落地方案",
         "结合库存、毛利和应收三张账，诊断我们现在最危险的经营风险",
     ]
-    for q in complex_queries:
-        queries.append((q, "confirm_expert"))
+    queries.extend((q, "confirm_expert") for q in complex_queries)
 
     # B) 85 条标准日常经营建议（应命中 auto_standard 或 confirm_expert，绝不漏为 local_free）
     standard_advisory_queries = [
@@ -689,8 +690,7 @@ def _build_frozen_high_value_recall_queries() -> list[tuple[str, str]]:
         "最近采购进货节奏要不要放缓一点，给个判断",
         "如何让业务员在催收欠款的同时稳住客户继续拿货",
     ]
-    for q in standard_advisory_queries:
-        queries.append((q, "any_paid"))
+    queries.extend((q, "any_paid") for q in standard_advisory_queries)
 
     return queries
 
@@ -1070,7 +1070,11 @@ def test_v170_frontend_confirmation_bar_and_auto_default_in_node() -> None:
     """
     res = subprocess.run(
         [node, "-e", script],
-        env={"PATH": str(Path(node).parent), "ADV_JS": str(_STATIC_COCKPIT / "ai_advisor.js")},
+        env={
+            **os.environ,
+            "PATH": str(Path(node).parent),
+            "ADV_JS": str(_STATIC_COCKPIT / "ai_advisor.js"),
+        },
         capture_output=True,
         text=True,
     )

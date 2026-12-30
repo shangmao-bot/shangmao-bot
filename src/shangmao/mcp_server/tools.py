@@ -28,15 +28,6 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from shangmao.actions.loop import MAX_DAILY_PUSH_CAP, get_role_home_today_todos
-from shangmao.api.cockpit_auth import (
-    FINANCE_ROLES,
-    ROLE_FORBIDDEN_KEY_FRAGMENTS,
-    SENSITIVE_SALES_KEY_FRAGMENTS,
-    STAFF_ROLE_SET,
-    TAB_ROLES,
-    ViewerContext,
-    contains_sensitive_keys,
-)
 from shangmao.api.cockpit_queries import (
     CockpitFilters,
     _compute_period_summary,
@@ -52,6 +43,15 @@ from shangmao.api.cockpit_queries import (
 )
 from shangmao.api.cockpit_queries_l23 import query_expenses_roi, query_procurement
 from shangmao.auth.network_info import detect_lan_ipv4_addresses, load_remote_access_config
+from shangmao.auth.viewer import (
+    FINANCE_ROLES,
+    ROLE_FORBIDDEN_KEY_FRAGMENTS,
+    SENSITIVE_SALES_KEY_FRAGMENTS,
+    STAFF_ROLE_SET,
+    TAB_ROLES,
+    ViewerContext,
+    contains_sensitive_keys,
+)
 from shangmao.config import config_directory
 from shangmao.db.engine import app_engine
 from shangmao.db.session import rls_session
@@ -934,6 +934,8 @@ class ShangmaoMcpToolset:
     ) -> dict[str, Any]:
         viewer = self._resolve_viewer()
         self._assert_zero_egress_allowed(viewer)
+        if warehouse.strip():
+            raise ValueError("销售订单不按仓库记账，经营全貌不支持按仓库（warehouse）拆分筛选")
         with rls_session(
             viewer.tenant_id,
             viewer.user_id,
@@ -974,6 +976,8 @@ class ShangmaoMcpToolset:
     ) -> dict[str, Any]:
         viewer = self._resolve_viewer()
         self._assert_zero_egress_allowed(viewer)
+        if warehouse.strip():
+            raise ValueError("销售订单不按仓库记账，周度经营趋势不支持按仓库（warehouse）拆分筛选")
         with rls_session(
             viewer.tenant_id,
             viewer.user_id,
@@ -1060,6 +1064,10 @@ class ShangmaoMcpToolset:
     ) -> dict[str, Any]:
         viewer = self._resolve_viewer()
         self._assert_zero_egress_allowed(viewer)
+        if warehouse.strip():
+            raise ValueError(
+                "销售订单不按仓库记账，畅滞销与客户排行不支持按仓库（warehouse）拆分筛选"
+            )
         with rls_session(
             viewer.tenant_id,
             viewer.user_id,
@@ -3171,7 +3179,8 @@ class ShangmaoMcpToolset:
                 text(
                     f"""
                     {cte}
-                    SELECT COALESCE(SUM(fl.gross_sale_amount), 0) AS gross_dec,
+                    SELECT COUNT(*) AS tx_line_count,
+                           COALESCE(SUM(fl.gross_sale_amount), 0) AS gross_dec,
                            COALESCE(SUM(fl.return_amount), 0) AS return_dec,
                            COALESCE(SUM(fl.net_amount), 0) AS net_dec,
                            COUNT(DISTINCT CASE WHEN fl.kind = 'sale' AND NOT fl.is_reversal
@@ -3217,6 +3226,7 @@ class ShangmaoMcpToolset:
             "order_count": int(row["order_count"] or 0),
             "active_stores": int(row["active_stores"] or 0),
             "active_skus": int(row["active_skus"] or 0),
+            "_tx_line_count": int(row["tx_line_count"] or 0),
             "return_coverage_status": (
                 "partial_route_attribution"
                 if attribution_status != "complete"
@@ -3257,6 +3267,43 @@ class ShangmaoMcpToolset:
                 }
             )
         return metrics
+
+    @staticmethod
+    def _resolve_store_key_for_compare(
+        session: Session, tenant_id: str, raw_store: str
+    ) -> tuple[str, bool]:
+        req = raw_store.strip()
+        if not req or not hasattr(session, "execute"):
+            return req, False
+        rows = (
+            session.execute(
+                text(
+                    "SELECT DISTINCT canonical_key FROM v_canonical_customers"
+                    " WHERE tenant_id = :t AND canonical_key = :k LIMIT 5"
+                ),
+                {"t": tenant_id, "k": req},
+            )
+            .scalars()
+            .all()
+        )
+        if not rows:
+            rows = (
+                session.execute(
+                    text(
+                        "SELECT DISTINCT canonical_key FROM v_canonical_customers"
+                        " WHERE tenant_id = :t AND (external_code = :k OR name = :k) LIMIT 5"
+                    ),
+                    {"t": tenant_id, "k": req},
+                )
+                .scalars()
+                .all()
+            )
+        keys = [str(k) for k in rows if k]
+        if len(keys) == 1:
+            return keys[0], False
+        if len(keys) > 1:
+            return "__AMBIGUOUS_STORE__", True
+        return req, False
 
     # ── 工具 17：期间环比/自定义与区域、品牌、品类、门店对比 ───────────────────
     def compare_periods_or_entities(
@@ -3300,6 +3347,7 @@ class ShangmaoMcpToolset:
                 "所有期间均采用左闭右开区间 [period_start, period_end)：含起日、不含止日。"
             ]
             right_mtd_metrics: dict[str, Any] | None = None
+            mom_comparable = True
             if norm_mode == "period_mom":
                 baseline_ps, baseline_pe = _previous_month_bounds(current)
                 baseline = replace(
@@ -3320,12 +3368,23 @@ class ShangmaoMcpToolset:
                     else current_ps.replace(month=current_ps.month + 1, day=1)
                 )
                 is_full_month = current_ps.day == 1 and current_pe == next_month
-                if not is_full_month and current_ps.day != 1:
+                if is_full_month:
+                    cur_days = (current_pe - current_ps).days
+                    base_days = (
+                        date.fromisoformat(baseline_pe) - date.fromisoformat(baseline_ps)
+                    ).days
+                    if cur_days != base_days:
+                        notes.append(
+                            f"两完整自然月天数不同（本期 {cur_days} 天，上月 {base_days} 天），"
+                            "按完整自然月合计对比。"
+                        )
+                elif current_ps.day != 1:
+                    mom_comparable = False
                     notes.append(
                         "本期不是月初起算且并非完整自然月；上月整月仅供参照，"
-                        "不自动生成跨月同天数 MTD，避免伪造同口径环比。"
+                        "不自动生成环比增减幅，请改用 period_custom 指定等长基期。"
                     )
-                if not is_full_month and current_ps.day == 1:
+                else:
                     elapsed_days = (current_pe - current_ps).days
                     mtd_start = date.fromisoformat(baseline_ps)
                     mtd_end = mtd_start + timedelta(days=elapsed_days)
@@ -3340,6 +3399,12 @@ class ShangmaoMcpToolset:
                         notes.append(
                             "本期未满整月：除上月整月外，right_mtd_metrics 提供上月同天数 MTD；"
                             "deltas 按同天数 MTD 计算，避免把半月与整月直接相比。"
+                        )
+                    else:
+                        mom_comparable = False
+                        notes.append(
+                            "上月总天数不足以构造等长月初至今（MTD）区间；上月整月仅供参照，"
+                            "不自动生成环比增减幅，请改用 period_custom 指定对比区间。"
                         )
             elif norm_mode == "period_custom":
                 if not baseline_start.strip() or not baseline_end.strip():
@@ -3373,8 +3438,24 @@ class ShangmaoMcpToolset:
                     left_filters = replace(current, category=left_value)
                     right_filters = replace(current, category=right_value)
                 elif norm_mode == "store":
-                    left_filters = replace(current, store_key=left_value)
-                    right_filters = replace(current, store_key=right_value)
+                    left_ck, left_amb = self._resolve_store_key_for_compare(
+                        session, viewer.tenant_id, left_value
+                    )
+                    right_ck, right_amb = self._resolve_store_key_for_compare(
+                        session, viewer.tenant_id, right_value
+                    )
+                    if left_amb:
+                        notes.append(
+                            f"左侧门店“{left_value}”存在多个同名候选，"
+                            "请改传唯一 store_key 后重试。"
+                        )
+                    if right_amb:
+                        notes.append(
+                            f"右侧门店“{right_value}”存在多个同名候选，"
+                            "请改传唯一 store_key 后重试。"
+                        )
+                    left_filters = replace(current, store_key=left_ck)
+                    right_filters = replace(current, store_key=right_ck)
                 else:
                     left_keyword = left_value
                     right_keyword = right_value
@@ -3410,11 +3491,23 @@ class ShangmaoMcpToolset:
                             "无法归属具体线路的退货未计入各线路，各线路之和不等于全公司总计。"
                         )
         entity_mode = norm_mode in {"region", "brand_keyword", "category", "store"}
+        left_tx_rows = int(left_metrics.pop("_tx_line_count", 0) or 0)
+        right_tx_rows = int(right_metrics.pop("_tx_line_count", 0) or 0)
+        if right_mtd_metrics is not None:
+            right_mtd_metrics.pop("_tx_line_count", None)
         left_matched = not entity_mode or bool(
-            int(left_metrics["order_count"]) > 0 or int(left_metrics["active_skus"]) > 0
+            left_tx_rows > 0
+            or int(left_metrics["order_count"]) > 0
+            or int(left_metrics["active_skus"]) > 0
+            or left_metrics.get("returns_cents") not in (None, 0)
+            or left_metrics.get("gross_sales_cents") not in (None, 0)
         )
         right_matched = not entity_mode or bool(
-            int(right_metrics["order_count"]) > 0 or int(right_metrics["active_skus"]) > 0
+            right_tx_rows > 0
+            or int(right_metrics["order_count"]) > 0
+            or int(right_metrics["active_skus"]) > 0
+            or right_metrics.get("returns_cents") not in (None, 0)
+            or right_metrics.get("gross_sales_cents") not in (None, 0)
         )
         if entity_mode:
             amount_keys = (
@@ -3432,15 +3525,16 @@ class ShangmaoMcpToolset:
                         if key in metrics:
                             metrics[key] = None
         delta_right = right_mtd_metrics if right_mtd_metrics is not None else right_metrics
-        left_net = left_metrics.get("net_sales_cents")
-        right_net = delta_right.get("net_sales_cents")
+        can_compute_deltas = not (norm_mode == "period_mom" and not mom_comparable)
+        left_net = left_metrics.get("net_sales_cents") if can_compute_deltas else None
+        right_net = delta_right.get("net_sales_cents") if can_compute_deltas else None
         net_diff = (
             int(left_net) - int(right_net)
             if left_net is not None and right_net is not None
             else None
         )
-        left_rate = left_metrics.get("return_rate_pct")
-        right_rate = delta_right.get("return_rate_pct")
+        left_rate = left_metrics.get("return_rate_pct") if can_compute_deltas else None
+        right_rate = delta_right.get("return_rate_pct") if can_compute_deltas else None
         deltas: dict[str, Any] = {
             "net_sales_diff_cents": net_diff,
             "net_sales_pct": safe_ratio_pct(net_diff, int(right_net))
@@ -3453,18 +3547,18 @@ class ShangmaoMcpToolset:
             ),
             "order_count_diff": (
                 int(left_metrics["order_count"]) - int(delta_right["order_count"])
-                if left_matched and right_matched
+                if can_compute_deltas and left_matched and right_matched
                 else None
             ),
             "active_stores_diff": (
                 int(left_metrics["active_stores"]) - int(delta_right["active_stores"])
-                if left_matched and right_matched
+                if can_compute_deltas and left_matched and right_matched
                 else None
             ),
         }
         if viewer.role in FINANCE_ROLES:
-            left_gp = left_metrics.get("gross_profit_one_cents")
-            right_gp = delta_right.get("gross_profit_one_cents")
+            left_gp = left_metrics.get("gross_profit_one_cents") if can_compute_deltas else None
+            right_gp = delta_right.get("gross_profit_one_cents") if can_compute_deltas else None
             deltas["gross_profit_one_diff_cents"] = (
                 int(left_gp) - int(right_gp)
                 if left_gp is not None and right_gp is not None

@@ -256,7 +256,7 @@ def test_tenant_revocation_isolation_permissions_corruption_and_audit(tmp_path: 
         AK.revoke_knowledge_card(
             viewer=sales_a, card_id="XJX-ISO-01", reason="无权操作", config_dir=tmp_path
         )
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="非法 tenant_id"):
         AK.load_tenant_revoked_cards("../escape", config_dir=tmp_path)
 
     # 租户 A 撤回后仅影响租户 A，租户 B 仍可正常检索

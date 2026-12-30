@@ -221,7 +221,9 @@ def test_zk1_r2_a01_a23_and_holdout_channel_prohibitions_budget_and_disconnect(
         real_pre_exp_tok = pre_cta.get("expert_confirm_token")
         real_pre_msg_id = pre_cta.get("confirm_message_id")
         real_pre_orig_q = pre_cta.get("original_message")
-        assert real_pre_exp_tok and real_pre_msg_id and real_pre_orig_q
+        assert real_pre_exp_tok
+        assert real_pre_msg_id
+        assert real_pre_orig_q
 
         # 紧接着发生 20 分自动标准档在途预占（手工已结 50 + 自动在途 20 = 70，仅剩 40 分）
         with rls_session(tid_b, info_b["boss_user_id"], "boss", engine=app_engine) as s:
@@ -427,19 +429,24 @@ def test_zk1_r2_b01_b20_clock_store_real_chip_protocol_and_attribution_bounds(
 
         # B01–B07 + 留出追问
         b01 = _ask("那本月呢", first)
-        assert b01["query_scope"]["store_key"] == "cust:zk1-erp:C-SL" and "¥300.00" in b01["reply"]
+        assert b01["query_scope"]["store_key"] == "cust:zk1-erp:C-SL"
+        assert "¥300.00" in b01["reply"]
         b02 = _ask("那今天呢", first)
-        assert b02["query_scope"]["store_key"] == "cust:zk1-erp:C-SL" and "¥0.00" in b02["reply"]
+        assert b02["query_scope"]["store_key"] == "cust:zk1-erp:C-SL"
+        assert "¥0.00" in b02["reply"]
         b03 = _ask("上个月呢", first)
-        assert b03["query_scope"]["store_key"] == "cust:zk1-erp:C-SL" and "¥200.00" in b03["reply"]
+        assert b03["query_scope"]["store_key"] == "cust:zk1-erp:C-SL"
+        assert "¥200.00" in b03["reply"]
         b04 = _ask("再往前一个月", first)
         assert b04["query_scope"]["store_key"] == "cust:zk1-erp:C-SL"
         assert b04["query_scope"]["period_start"] == "2026-07-01"
         assert "尚未同步" in b04["reply"]
         b05 = _ask("那9月呢", first)
-        assert b05["query_scope"]["store_key"] == "cust:zk1-erp:C-SL" and "¥300.00" in b05["reply"]
+        assert b05["query_scope"]["store_key"] == "cust:zk1-erp:C-SL"
+        assert "¥300.00" in b05["reply"]
         b06 = _ask("那本月的净销售额呢？", first)
-        assert b06["query_scope"]["store_key"] == "cust:zk1-erp:C-SL" and "¥300.00" in b06["reply"]
+        assert b06["query_scope"]["store_key"] == "cust:zk1-erp:C-SL"
+        assert "¥300.00" in b06["reply"]
         b07 = _ask("再往前推一个月呢？", first)
         assert b07["query_scope"]["store_key"] == "cust:zk1-erp:C-SL"
         assert b07["query_scope"]["period_start"] == "2026-07-01"
@@ -450,7 +457,9 @@ def test_zk1_r2_b01_b20_clock_store_real_chip_protocol_and_attribution_bounds(
         b_hold_cur = _ask("那当月的营业额是多少？", first)
         assert (
             b_hold_cur["query_scope"]["store_key"] == "cust:zk1-erp:C-SL"
-            and "¥300.00" in b_hold_cur["reply"]
+        )
+        assert (
+            "¥300.00" in b_hold_cur["reply"]
         )
 
         # B08–B10 + 留出口语归因与反向纠偏
@@ -464,15 +473,18 @@ def test_zk1_r2_b01_b20_clock_store_real_chip_protocol_and_attribution_bounds(
             d_attr = _ask(drop_q)
             assert d_attr["intent"] == "attribution", drop_q
             assert "并未下跌" in d_attr["reply"], drop_q
-            assert "¥300.00" in d_attr["reply"] and "¥200.00" in d_attr["reply"], drop_q
+            assert "¥300.00" in d_attr["reply"], drop_q
+            assert "¥200.00" in d_attr["reply"], drop_q
 
         card_sl = _ask("松林超市的生意为啥下滑了呀？")
         card_sa = _ask("水岸超市生意怎么掉了？")
-        assert card_sa["intent"] == "attribution" and "少卖了 ¥200.00" in card_sa["reply"]
+        assert card_sa["intent"] == "attribution"
+        assert "少卖了 ¥200.00" in card_sa["reply"]
 
         # B12 手输 + B13/B14 真实 suggestions 芯片协议回放（原样携带 chip.intent="overview"！）
         b12 = _ask("那上个月呢", card_sl)
-        assert b12["query_scope"]["store_key"] == "cust:zk1-erp:C-SL" and "¥200.00" in b12["reply"]
+        assert b12["query_scope"]["store_key"] == "cust:zk1-erp:C-SL"
+        assert "¥200.00" in b12["reply"]
 
         chips_by_label = {s["label"]: s for s in card_sl["suggestions"]}
         assert "同范围查上个月" in chips_by_label
@@ -512,7 +524,8 @@ def test_zk1_r2_b01_b20_clock_store_real_chip_protocol_and_attribution_bounds(
             params={**top_local, "store_key": "cust:zk1-erp:C-SL"},
         )
         assert r_b11.status_code == 200
-        assert r_b11.json()["current_cents"] == 30000 and r_b11.json()["baseline_cents"] == 20000
+        assert r_b11.json()["current_cents"] == 30000
+        assert r_b11.json()["baseline_cents"] == 20000
 
         r_b18 = cli.get(
             "/api/workbench/attribution",
@@ -527,7 +540,8 @@ def test_zk1_r2_b01_b20_clock_store_real_chip_protocol_and_attribution_bounds(
         )
         assert r_b18.status_code == 200
         d_b18 = r_b18.json()
-        assert d_b18["current_cents"] == 0 and d_b18["baseline_cents"] == 20000
+        assert d_b18["current_cents"] == 0
+        assert d_b18["baseline_cents"] == 20000
         doc_nos_b18 = [x["doc_no"] for x in d_b18["scope_order_links"]]
         assert "SO-SL-09" not in doc_nos_b18
         assert "SO-SL-08" in doc_nos_b18
@@ -624,7 +638,8 @@ def test_zk1_r2_c01_c22_scope_reset_unknown_entities_and_rep_ranking(
         ):
             d_u = _ask(fup_unk, c01)
             assert "未在当前账本中找到" in d_u["reply"], fup_unk
-            assert "1,111" not in d_u["reply"] and "7,777" not in d_u["reply"], fup_unk
+            assert "1,111" not in d_u["reply"], fup_unk
+            assert "7,777" not in d_u["reply"], fup_unk
 
         # C08–C12 + 留出独立未知商品/未知门店提问：绝不退回整店 7,777、单品全盘 2,222 或全公司 8,888
         for solo_unk in (
@@ -703,14 +718,18 @@ def test_zk1_r2_c01_c22_scope_reset_unknown_entities_and_rep_ranking(
             )
 
         c15 = _ask_eff("王伟强这位业务员业绩排第几？")
-        assert "第 3 名" in c15["reply"] and "¥3,000.00" in c15["reply"]
+        assert "第 3 名" in c15["reply"]
+        assert "¥3,000.00" in c15["reply"]
 
         c16 = _ask_eff("王伟这位业务员业绩排第几？")
-        assert "第 1 名" in c16["reply"] and "¥5,000.00" in c16["reply"]
+        assert "第 1 名" in c16["reply"]
+        assert "¥5,000.00" in c16["reply"]
 
         c17 = _ask_eff("张伟这位业务员业绩排第几？")
-        assert "rep_zw_north" in c17["reply"] and "rep_zw_south" in c17["reply"]
-        assert "¥4,000.00" not in c17["reply"] and "¥2,000.00" not in c17["reply"]
+        assert "rep_zw_north" in c17["reply"]
+        assert "rep_zw_south" in c17["reply"]
+        assert "¥4,000.00" not in c17["reply"]
+        assert "¥2,000.00" not in c17["reply"]
 
         # C18：倒数第二名必须是第 4 名张伟（rep_zw_south，¥2,000.00），绝不能点名末位李乙！
         c18 = _ask_eff("业务员净销倒数第二名是谁？")
@@ -720,7 +739,8 @@ def test_zk1_r2_c01_c22_scope_reset_unknown_entities_and_rep_ranking(
 
         # 留出：倒数第三名是第 3 名王伟强（¥3,000.00）
         c18_hold = _ask_eff("业务员净销倒数第三名是谁？")
-        assert "王伟强" in c18_hold["reply"] and "¥3,000.00" in c18_hold["reply"]
+        assert "王伟强" in c18_hold["reply"]
+        assert "¥3,000.00" in c18_hold["reply"]
 
         # C19 & C20 + 留出：非净销指标（订单数、铺货率、回款金额、客单价、毛利额）一律拒排！
         for unsupported_q in (
@@ -738,7 +758,8 @@ def test_zk1_r2_c01_c22_scope_reset_unknown_entities_and_rep_ranking(
         # C21：按净销排名第二名，不得误把“按净销”当人名，且应答出第 2 名张伟（¥4,000.00）
         c21 = _ask_eff("业务员按净销排名谁是第二名？")
         assert "未在当前账套业务员名单中找到「按净销」" not in c21["reply"]
-        assert "张伟" in c21["reply"] and "¥4,000.00" in c21["reply"]
+        assert "张伟" in c21["reply"]
+        assert "¥4,000.00" in c21["reply"]
 
     # C22：一线销售本人视角查询名次只回本人汇总，零他人信息泄露
     with TestClient(
@@ -809,7 +830,8 @@ def test_zk1_r2_d01_d17_inventory_lots_ar_and_dual_metric_gp1(
 
     # D01 & D02：缺快照明确报尚未导入/未同步/待核，绝不按 0 推算
     r_d01 = _run_inv_case(None)
-    assert ("尚未导入" in r_d01 or "未同步" in r_d01 or "未查到" in r_d01) and "待核" in r_d01
+    assert ("尚未导入" in r_d01 or "未同步" in r_d01 or "未查到" in r_d01)
+    assert "待核" in r_d01
     r_d02 = _run_inv_case(
         [{"expiry_date": "2026-10-08", "on_hand": 26}],
         question="清润绿茶临期还有几批？",
@@ -829,7 +851,8 @@ def test_zk1_r2_d01_d17_inventory_lots_ar_and_dual_metric_gp1(
     )
     assert "快过期风险 1 项" in r_d05
     assert "可售临期批次 1 批" in r_d05
-    assert "20" in r_d05 and "已过期死货 1 批" in r_d05
+    assert "20" in r_d05
+    assert "已过期死货 1 批" in r_d05
 
     # D06：9/12 × ?（过期缺量） + 10/8 × 20（可售临期） -> 过期批次不得静默变 0 批，且不建议整行报损
     r_d06 = _run_inv_case(
@@ -843,7 +866,9 @@ def test_zk1_r2_d01_d17_inventory_lots_ar_and_dual_metric_gp1(
     r_d07 = _run_inv_case(
         [{"expiry_date": "2026-10-08", "on_hand": 6}, {"expiry_date": "2026-10-12", "on_hand": 20}]
     )
-    assert "快过期风险 1 项" in r_d07 and "2 批" in r_d07 and "26" in r_d07
+    assert "快过期风险 1 项" in r_d07
+    assert "2 批" in r_d07
+    assert "26" in r_d07
 
     # D08：10/8 × ?（仅给 available=26，缺 on_hand）-> 不冒用 26，也不报“1 项（0 批）”
     r_d08 = _run_inv_case([{"expiry_date": "2026-10-08", "available": 26}])
@@ -872,7 +897,8 @@ def test_zk1_r2_d01_d17_inventory_lots_ar_and_dual_metric_gp1(
             return r.json()
 
         d09 = _ask_f("松林超市毛利率多少？")
-        assert "20.0%" in d09["reply"] and "180.00" in d09["reply"]
+        assert "20.0%" in d09["reply"]
+        assert "180.00" in d09["reply"]
 
         # D14 + 留出：未知单品问应收余额，必须澄清未知商品，严禁返回全盘 4,500 或宏达/水岸欠款名单！
         for unk_ar_q in (
@@ -1262,7 +1288,8 @@ def test_zk1_r2_f01_f10_g01_g11_h04_h05_cloud_byok_rules_cache_and_recovery(
             assert hit_t is not None
             assert hit_t[0].engine_mode == "deterministic", bad_reply
             assert hit_t[0].cloud_cache_hit is False
-            assert "停业" not in hit_t[0].reply and "790.00" not in hit_t[0].reply
+            assert "停业" not in hit_t[0].reply
+            assert "790.00" not in hit_t[0].reply
             assert "¥300.00" in hit_t[0].reply
 
     # G05 + H04 + H05：等待期新增红线清内存取回、已 ACK 可发现、过期行禁 ready、降级视角隔离

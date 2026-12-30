@@ -10,7 +10,7 @@ import logging
 import math
 import re
 import warnings
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal
@@ -460,7 +460,7 @@ def read_package(
     return StandardPackage(
         tenant,
         digest.hexdigest(),
-        datetime.now(timezone.utc).isoformat(),
+        datetime.now(UTC).isoformat(),
         "mapped-files",
         tables,
         source_system=source_system,

@@ -413,7 +413,8 @@ def test_primitives_exact_parity_and_dimension_history(seed, as_role, tmp_path: 
         assert gp1_prim.extra_metrics["missing_cost_revenue_cents"] == m_miss_rev == 0
 
         gp2, offset = gross_profit_two_cents(rs, t, "2026-10", int(gp1_prim.total or 0))
-        assert gp2 == 22500 and offset == 800
+        assert gp2 == 22500
+        assert offset == 800
 
         # 库存金额
         inv_prim = run_primitive(rs, t, "inventory_value_cents")
@@ -454,8 +455,10 @@ def test_primitives_exact_parity_and_dimension_history(seed, as_role, tmp_path: 
         # settlement_evidence 通过唯一载体视图汇总拆核回单与规则费用，不重复计数
         se = business_facts.settlement_evidence(rs, "")
         by_doc = {r["doc_no"]: r for r in se}
-        assert by_doc["ST-1"]["fees"] == 1000 and by_doc["ST-1"]["bank"] == 60000
-        assert by_doc["ST-2"]["fees"] == 800 and by_doc["ST-2"]["bank"] == 40000
+        assert by_doc["ST-1"]["fees"] == 1000
+        assert by_doc["ST-1"]["bank"] == 60000
+        assert by_doc["ST-2"]["fees"] == 800
+        assert by_doc["ST-2"]["bank"] == 40000
 
 
 def test_product_fact_attribution_rls_and_verifier(seed, as_role) -> None:
@@ -635,7 +638,8 @@ def test_product_fact_attribution_rls_and_verifier(seed, as_role) -> None:
             s, t, ("2026-10-01", "2026-11-01"), ("2026-09-01", "2026-10-01"), sku="TEA-1"
         )
         assert rep_res.conclusion == Conclusion.PENDING_DECISION
-        assert rep_res.current_cents == 20000 and rep_res.baseline_cents == 50000
+        assert rep_res.current_cents == 20000
+        assert rep_res.baseline_cents == 50000
         assert len(rep_res.verified_facts) == 1
         assert rep_res.verified_facts[0]["customer_name"] == "A区小店"
         assert rep_res.verified_facts[0]["order_docs"] == ["S-10"]

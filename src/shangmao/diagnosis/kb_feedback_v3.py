@@ -171,7 +171,7 @@ def make_salted_ref(prefix: str, instance_secret: str, canonical_key: str) -> st
     secret = instance_secret.strip()
     if len(secret) < 16:
         raise ValueError("instance_secret 长度不足 16 位")
-    msg = f"{prefix}:{canonical_key.strip()}".encode("utf-8")
+    msg = f"{prefix}:{canonical_key.strip()}".encode()
     digest = hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
     return f"{prefix}{digest[:12]}"
 
@@ -640,7 +640,7 @@ def export_v3_feedback_pack_db(
     pack = preview["pack"]
     proposal_ids = list(preview["proposal_ids"])
     export_id = (
-        f"kbexp_{hashlib.sha256(f'{tenant_id}|{actual_sha}'.encode('utf-8')).hexdigest()[:20]}"
+        f"kbexp_{hashlib.sha256(f'{tenant_id}|{actual_sha}'.encode()).hexdigest()[:20]}"
     )
 
     try:

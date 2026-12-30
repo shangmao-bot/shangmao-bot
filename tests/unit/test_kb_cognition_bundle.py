@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from typing import Any
 
 import pytest
@@ -97,23 +97,26 @@ def _sample_items() -> list[dict[str, Any]]:
 
 def test_cognition_bundle_opt_in_and_zero_egress_fail_closed() -> None:
     ok_default, reason_default = check_remote_cognition_egress_allowed({})
-    assert ok_default is False and reason_default == "kb_feedback_opt_in_disabled"
+    assert ok_default is False
+    assert reason_default == "kb_feedback_opt_in_disabled"
 
     ok_zero, reason_zero = check_remote_cognition_egress_allowed(
         {"SMB_ZERO_EGRESS": "1", "SMB_KB_FEEDBACK_ENABLED": "1"}
     )
-    assert ok_zero is False and reason_zero == "zero_egress_enabled"
+    assert ok_zero is False
+    assert reason_zero == "zero_egress_enabled"
 
     ok_on, reason_on = check_remote_cognition_egress_allowed(
         {"SMB_ZERO_EGRESS": "0", "SMB_KB_FEEDBACK_ENABLED": "1"}
     )
-    assert ok_on is True and reason_on == "ok"
+    assert ok_on is True
+    assert reason_on == "ok"
 
 
 def test_verified_cognition_bundle_loads_and_isolates_sales_role() -> None:
     priv, pub_b64 = _make_keypair()
     bundle = _sign_bundle(priv, _sample_items())
-    as_of_dt = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+    as_of_dt = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
 
     verified_lib = load_verified_cognition_bundle(
         bundle,
@@ -161,7 +164,7 @@ def test_tampered_wrong_key_expired_and_dirty_cards_fail_closed() -> None:
     priv, pub_b64 = _make_keypair()
     _, other_pub_b64 = _make_keypair()
     bundle = _sign_bundle(priv, _sample_items())
-    as_of_dt = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+    as_of_dt = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
 
     # 1) 换错公钥 -> 拒载
     with pytest.raises(CognitionBundleError, match="签名验证失败"):
@@ -199,7 +202,7 @@ def test_tampered_wrong_key_expired_and_dirty_cards_fail_closed() -> None:
 
 def test_p1_6_json_string_tags_sales_isolation_anti_rollback_and_query_expiry() -> None:
     priv, pub_b64 = _make_keypair()
-    as_of_dt = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+    as_of_dt = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
 
     # 1) 标题和命题看似中性，但 strategy_domains_json 为 JSON 字符串且含“进价倒挂/费销比”，
     #    必须对 sales 角色严格隔离
@@ -244,7 +247,8 @@ def test_p1_6_json_string_tags_sales_isolation_anti_rollback_and_query_expiry() 
     sales_b, sales_txt = query_verified_cognition_framing(
         vlib, signal_code="sf_06", role="sales", as_of_date=date(2026, 12, 7)
     )
-    assert len(sales_b.cards) == 0 and sales_txt == ""
+    assert len(sales_b.cards) == 0
+    assert sales_txt == ""
     boss_b, _ = query_verified_cognition_framing(
         vlib, signal_code="sf_06", role="boss", as_of_date=date(2026, 12, 7)
     )
@@ -260,7 +264,7 @@ def test_p1_6_json_string_tags_sales_isolation_anti_rollback_and_query_expiry() 
 def test_fmcg_domain_terms_whitelist_preserves_ungrounded_quantity_blocking() -> None:
     """快消行话（二批/二批商/一批商/一盘货/一户一策）放行，但真实无出处数量仍严拦。"""
     priv, pub_b64 = _make_keypair()
-    as_of_dt = datetime(2026, 12, 7, 12, 0, tzinfo=timezone.utc)
+    as_of_dt = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
 
     fmcg_item = {
         "projection_version": EXPECTED_PROJECTION_VERSION,

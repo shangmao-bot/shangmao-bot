@@ -32,7 +32,7 @@ def _sig(ts: str, nonce: str, encrypt: str) -> str:
     return hashlib.sha1("".join(sorted([TOKEN, ts, nonce, encrypt])).encode()).hexdigest()
 
 
-@pytest.fixture()
+@pytest.fixture
 def im_seed(seed, monkeypatch):
     monkeypatch.setenv("SMB_WECOM_TOKEN", TOKEN)
     monkeypatch.setenv("SMB_LINK_SECRET", "test-link-secret-32bytes-long-enough")
@@ -136,7 +136,8 @@ class TestOfflineWorkday:
         r = _post(client, "m-001", "WQ-A", "桥西店说想再补两箱奶")
         assert r.status_code == 200
         assert "桥西店" in r.json()["reply"]
-        assert len(adapter.sent) == 1 and "已记到 桥西店" in adapter.sent[0]["text"]
+        assert len(adapter.sent) == 1
+        assert "已记到 桥西店" in adapter.sent[0]["text"]
         # 2. 重复投递 -> 幂等，不再发回执
         r2 = _post(client, "m-001", "WQ-A", "桥西店说想再补两箱奶")
         assert r2.status_code == 200
@@ -171,7 +172,8 @@ class TestOfflineWorkday:
         # 归属业务员可见
         client.cookies.set("test_session", "session-a")
         r = client.get("/d", params=params)
-        assert r.status_code == 200 and r.json()["detail"]["doc_no"] == "S-217"
+        assert r.status_code == 200
+        assert r.json()["detail"]["doc_no"] == "S-217"
         # 未绑定/越权用户不可见（rep-x 无归属 -> 404）
         assert client.get("/d", params=params).status_code == 410
         client.cookies.set("test_session", "session-x")
@@ -210,7 +212,8 @@ class TestAnswerPipeline:
                 gateway=FakeGateway("这个月净销售额大概 888.00 元。"),  # 编造数字
             )
             assert ans.source == "template"  # 校验不过 -> 回落模板
-            assert "200.00 元" in ans.text and "888" not in ans.text
+            assert "200.00 元" in ans.text
+            assert "888" not in ans.text
             assert ans.text.endswith("[全公司 | 净销售额 | 2026-11 | 截数 2026-11-25 08:00]")
 
     def test_verifier_accepts_date_objects(self):

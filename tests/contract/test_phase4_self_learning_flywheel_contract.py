@@ -217,25 +217,22 @@ def test_phase4_closed_loop_backtest_promotion_rollback_and_rls(
 
     # 1) 数据库级 CHECK 约束锁死 auto_applied = FALSE（即便超管直写也拒收）
     with Session(admin_engine) as adm_s:
-        with pytest.raises(IntegrityError):
-            adm_s.execute(
-                text(
-                    """
-                    INSERT INTO diag_learning_proposals (
-                        tenant_id, proposal_id, proposal_kind, skill_id,
-                        source_version, target_version, title, plain_summary,
-                        auto_applied
-                    )
-                    VALUES (
-                        :t, 'PROP-BAD-AUTO', 'threshold_tuning',
-                        'apparent_churn_hidden_blocker',
-                        '1.0.0', '1.1.0', '越权自动应用', '测试', TRUE
-                    )
-                    """
-                ),
-                {"t": t},
+        bad_auto_sql = text(
+            """
+            INSERT INTO diag_learning_proposals (
+                tenant_id, proposal_id, proposal_kind, skill_id,
+                source_version, target_version, title, plain_summary,
+                auto_applied
             )
-            adm_s.commit()
+            VALUES (
+                :t, 'PROP-BAD-AUTO', 'threshold_tuning',
+                'apparent_churn_hidden_blocker',
+                '1.0.0', '1.1.0', '越权自动应用', '测试', TRUE
+            )
+            """
+        )
+        with pytest.raises(IntegrityError):
+            adm_s.execute(bad_auto_sql, {"t": t})
         adm_s.rollback()
 
     boss_c = TestClient(create_app(local_identity=(t, "boss-1", "boss")))

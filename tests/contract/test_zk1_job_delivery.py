@@ -180,7 +180,8 @@ def test_zk1_12_t13_t20_out_of_order_refresh_recovery_idempotency_rls_and_zero_e
     h2 = hashlib.sha256(tok2.encode("utf-8")).hexdigest()
     ctx1 = cloud_advisor._JOB_CACHE.get(tid, boss.user_id, h1)
     ctx2 = cloud_advisor._JOB_CACHE.get(tid, boss.user_id, h2)
-    assert ctx1 is not None and ctx2 is not None
+    assert ctx1 is not None
+    assert ctx2 is not None
 
     # 模拟页面刷新：前端丢失原始 tok1 / tok2，且后端进程内存缓存清空，仅保留数据库 + 0600 临时上下文
     cloud_advisor._JOB_CACHE.remove(tid, boss.user_id, h1)
@@ -212,11 +213,14 @@ def test_zk1_12_t13_t20_out_of_order_refresh_recovery_idempotency_rls_and_zero_e
             s, viewer=boss, cfg=cfg, config_dir=tmp_path
         )
         items_by_id = {it["cloud_job_id"]: it for it in recent["items"]}
-        assert "cj_12_1" in items_by_id and "cj_12_2" in items_by_id
+        assert "cj_12_1" in items_by_id
+        assert "cj_12_2" in items_by_id
         rec_tok_1 = items_by_id["cj_12_1"]["recovery_token"]
         rec_tok_2 = items_by_id["cj_12_2"]["recovery_token"]
-        assert rec_tok_1.startswith("zkrec.") and tok1 not in rec_tok_1
-        assert rec_tok_2.startswith("zkrec.") and tok2 not in rec_tok_2
+        assert rec_tok_1.startswith("zkrec.")
+        assert tok1 not in rec_tok_1
+        assert rec_tok_2.startswith("zkrec.")
+        assert tok2 not in rec_tok_2
         assert items_by_id["cj_12_1"]["local_draft"]["reply"] == "任务一本机草稿"
 
         # 3) 跨用户盗用 boss 的恢复句柄必须被拒绝
@@ -528,7 +532,8 @@ def test_zk1_16_t07_t08_t13_midflight_rule_restore_ready_refetch_and_settled_fal
         h2 = hashlib.sha256(tok2.encode("utf-8")).hexdigest()
         ctx1_orig = cloud_advisor._JOB_CACHE.get(tid, boss.user_id, h1)
         ctx2_orig = cloud_advisor._JOB_CACHE.get(tid, boss.user_id, h2)
-        assert ctx1_orig is not None and ctx2_orig is not None
+        assert ctx1_orig is not None
+        assert ctx2_orig is not None
         pub1 = ctx1_orig.packet["client_x25519_pubkey_b64"]
         pub2 = ctx2_orig.packet["client_x25519_pubkey_b64"]
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -69,6 +69,7 @@ def load_lakala_package(
     tenant_id: str,
     manifest: ConnectorManifest,
     instance_dir: Path | None = None,
+    snapshot_date_fallback: str | None = None,
 ) -> AdapterResult:
     auth_ok, diagnostics, pre_errors, source_meta = read_source_auth_status(source_dir)
     confirm_meta = read_connector_confirmation(instance_dir, manifest.connector_id)
@@ -352,7 +353,7 @@ def load_lakala_package(
             }
         )
 
-    cutoff_at = datetime.now(timezone.utc).isoformat()
+    cutoff_at = datetime.now(UTC).isoformat()
     official_ctrl = source_meta.get("official_control_total")
 
     has_sales_source = bool(b2b_order_files or std_sales_csv_files or jsonl_sales_files)
@@ -1180,21 +1181,36 @@ def load_lakala_package(
                 if not is_gift or has_csv_cost:
                     sales_lines_by_date[bdate] = sales_lines_by_date.get(bdate, 0) + 1
                 if has_csv_cost and raw_base_cost is not None:
-                    sol_row["unit_cost"] = _fmt_price_preserve(raw_base_cost)
-                    if csv_cost_amount_dec is not None:
-                        sol_row["cost_amount"] = _fmt_yuan(csv_cost_amount_dec)
-                    sales_cost_rows_loaded += 1
-                    cost_lines_by_date[bdate] = cost_lines_by_date.get(bdate, 0) + 1
-                    prev_c, prev_q = sales_sku_cost_acc.get(sku, (Decimal(0), Decimal(0)))
                     line_cost_total = (
                         csv_cost_amount_dec
                         if csv_cost_amount_dec is not None
                         else raw_base_cost * base_qty
                     )
-                    sales_sku_cost_acc[sku] = (
-                        prev_c + line_cost_total,
-                        prev_q + base_qty,
-                    )
+                    rounded_line_cents = _round_cents(line_cost_total * Decimal(100))
+                    if rounded_line_cents >= 1:
+                        sol_row["unit_cost"] = _fmt_price_preserve(raw_base_cost)
+                        if csv_cost_amount_dec is not None:
+                            sol_row["cost_amount"] = _fmt_yuan(csv_cost_amount_dec)
+                        sol_row["cost_state"] = "known_positive"
+                        sales_cost_rows_loaded += 1
+                        cost_lines_by_date[bdate] = cost_lines_by_date.get(bdate, 0) + 1
+                        prev_c, prev_q = sales_sku_cost_acc.get(sku, (Decimal(0), Decimal(0)))
+                        sales_sku_cost_acc[sku] = (
+                            prev_c + line_cost_total,
+                            prev_q + base_qty,
+                        )
+                    elif not is_gift and pre_return_yuan >= Decimal("1.00"):
+                        # 整行成本不足半分却对应 >=1 元实付（毛利率 >99.5%），极可能是 ERP 占位，
+                        # 按五态 cost_state 隔离为 suspicious_placeholder，绝不写入已核毛利。
+                        sol_row["cost_state"] = "suspicious_placeholder"
+                    else:
+                        sol_row["unit_cost"] = _fmt_price_preserve(raw_base_cost)
+                        sol_row["cost_amount"] = "0.00"
+                        sol_row["cost_state"] = "known_sub_cent"
+                        sales_cost_rows_loaded += 1
+                        cost_lines_by_date[bdate] = cost_lines_by_date.get(bdate, 0) + 1
+                else:
+                    sol_row["cost_state"] = "missing"
                 sales_order_lines.append(sol_row)
                 control_sales_cents += _round_cents(pre_return_yuan * Decimal(100))
 
@@ -1712,6 +1728,7 @@ def load_lakala_package(
                 "lot_count": 0,
                 "book_value_yuan": Decimal(0),
                 "book_value_qty": Decimal(0),
+                "has_priced_lot": False,
                 "has_missing_lot_val": False,
             }
             inv_agg[k] = bucket
@@ -1772,10 +1789,14 @@ def load_lakala_package(
                 if prev_exp is None or exp_date < prev_exp:
                     bucket["sellable_min_expiry"] = exp_date
 
-        if lot_value_yuan is not None and lot_value_yuan >= Decimal(0):
+        if lot_value_yuan is not None and (
+            lot_value_yuan >= Decimal(0)
+            or (qty < Decimal(0) and lot_value_yuan < Decimal(0))
+        ):
             bucket["book_value_yuan"] += lot_value_yuan
-            if qty > Decimal(0):
+            if qty != Decimal(0):
                 bucket["book_value_qty"] += qty
+                bucket["has_priced_lot"] = True
         elif qty != Decimal(0):
             bucket["has_missing_lot_val"] = True
         if lot_value_yuan is not None and lot_value_yuan > Decimal(0) and qty > Decimal(0):
@@ -1813,12 +1834,25 @@ def load_lakala_package(
                 return AdapterResult(
                     package=None, pre_errors=[err_msg], source_diagnostics=diagnostics
                 )
-            file_fallback_date = (
-                _extract_date_from_filename(ivf)
-                or default_sales_max_date
-                or datetime.fromtimestamp(ivf.stat().st_mtime, tz=timezone.utc).date().isoformat()
-            )
+            filename_date = _extract_date_from_filename(ivf)
+            explicit_fallback = _normalize_lakala_date(snapshot_date_fallback)
+            inferred_sales_fallback = False
+            if filename_date:
+                file_fallback_date = filename_date
+            elif explicit_fallback:
+                file_fallback_date = explicit_fallback
+            elif default_sales_max_date:
+                file_fallback_date = default_sales_max_date
+                inferred_sales_fallback = True
+            else:
+                file_fallback_date = (
+                    datetime.fromtimestamp(ivf.stat().st_mtime, tz=UTC)
+                    .date()
+                    .isoformat()
+                )
+                inferred_sales_fallback = True
             csv_rows = list(i_iter)
+            inferred_date_rows = 0
             # 自动检测拉卡拉导出中把 WMS 生产日期(x14)误标到 expiry_date 列的情形：
             # 若 production_date 为空/'0' 且存在保质期天数(expiration_days>0)，
             # 且 >=85% 的 expiry_date 早于或等于快照日（<5% 在快照日 30 天以后），
@@ -1883,20 +1917,29 @@ def load_lakala_package(
                 tv_dec, tv_bad = parse_optional_decimal(irec.get("total_value"))
                 uc_dec, uc_bad = parse_optional_decimal(irec.get("unit_cost"))
                 lot_val: Decimal | None = None
-                if not tv_bad and tv_dec is not None and tv_dec > Decimal(0):
+                if not tv_bad and tv_dec is not None and (
+                    tv_dec > Decimal(0) or (qty_dec < Decimal(0) and tv_dec < Decimal(0))
+                ):
                     lot_val = tv_dec
-                elif not uc_bad and uc_dec is not None and uc_dec > Decimal(0) and qty_dec > 0:
+                elif not uc_bad and uc_dec is not None and uc_dec > Decimal(0) and qty_dec != 0:
                     lot_val = uc_dec * qty_dec
-                snap_date = (
-                    _normalize_lakala_date(
-                        irec.get("stocktake_at")
-                        or irec.get("snapshot_date")
-                        or irec.get("快照日期")
-                    )
-                    or file_fallback_date
+                row_explicit_snap = _normalize_lakala_date(
+                    irec.get("stocktake_at")
+                    or irec.get("snapshot_date")
+                    or irec.get("快照日期")
                 )
+                if row_explicit_snap:
+                    snap_date = row_explicit_snap
+                    row_scope = declared_snapshot_scope(irec)
+                else:
+                    snap_date = file_fallback_date
+                    if inferred_sales_fallback:
+                        inferred_date_rows += 1
+                        row_scope = "unknown"
+                    else:
+                        row_scope = declared_snapshot_scope(irec)
                 _accumulate_inv_lot(
-                    scope=declared_snapshot_scope(irec),
+                    scope=row_scope,
                     snap_date=snap_date,
                     wh_name=wh_name,
                     sku=sku,
@@ -1916,13 +1959,26 @@ def load_lakala_package(
                     batch_no=str(irec.get("batch_no") or ""),
                     treat_expiry_col_as_prod=csv_expiry_is_prod,
                 )
+            if inferred_date_rows > 0:
+                diagnostics.append(
+                    {
+                        "source": f"标准化库存CSV({ivf.name})",
+                        "status": "warning",
+                        "detail": (
+                            f"{ivf.name} 有 {inferred_date_rows} 行未填盘点日且无文件名/回执日期，"
+                            f"已兼容落位至 {file_fallback_date} 并标 snapshot_scope=unknown"
+                            "（禁止冒充实盘历史快照）"
+                        ),
+                    }
+                )
     elif inv_mode == "jsonl":
         for ivf in active_inv_files:
             row_cnt = 0
             file_fallback_date = (
                 _extract_date_from_filename(ivf)
+                or _normalize_lakala_date(snapshot_date_fallback)
                 or default_sales_max_date
-                or datetime.fromtimestamp(ivf.stat().st_mtime, tz=timezone.utc).date().isoformat()
+                or datetime.fromtimestamp(ivf.stat().st_mtime, tz=UTC).date().isoformat()
             )
             try:
                 for _, irec in _iter_jsonl_dicts(ivf):
@@ -2022,14 +2078,19 @@ def load_lakala_package(
             "allocated": _fmt_qty(bucket["allocated"]) if bucket["has_allocated"] else "0",
             "lot_count": bucket["lot_count"],
         }
-        if not bucket["has_missing_lot_val"] and bucket["book_value_qty"] > Decimal(0):
+        if not bucket["has_missing_lot_val"] and bucket["has_priced_lot"]:
             snap_row["book_value"] = f"{bucket['book_value_yuan']:.2f}"
             snap_row["unit_cost"] = (
-                f"{(bucket['book_value_yuan'] / bucket['on_hand']):.2f}"
-                if bucket["on_hand"] > Decimal(0)
+                f"{abs(bucket['book_value_yuan'] / bucket['on_hand']):.2f}"
+                if bucket["on_hand"] != Decimal(0)
                 else None
             )
             snap_row["cost_source"] = "snapshot_total"
+        elif bucket["has_missing_lot_val"] and bucket["has_priced_lot"]:
+            # 仓品内既有已核价批次又有缺价批次时，保留已核批次货值并标 partial_lots_sum，
+            # 不整组抹空已知货值（ZK-D/C-INV），同时在缺价 SKU 披露中计入。
+            snap_row["book_value"] = f"{bucket['book_value_yuan']:.2f}"
+            snap_row["cost_source"] = "partial_lots_sum"
         elif bucket["has_missing_lot_val"] and bucket["on_hand"] != Decimal(0):
             snap_row["cost_source"] = "missing"
         if has_sellable:

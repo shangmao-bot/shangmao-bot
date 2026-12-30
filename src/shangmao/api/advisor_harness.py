@@ -463,7 +463,9 @@ def _scope_props() -> dict[str, Any]:
     return {
         "dim_key": _str_param("维度键（如 area / brand / channel），留空为全公司"),
         "dim_node": _str_param("维度节点编码或名称，需与 dim_key 配套"),
-        "warehouse": _str_param("仓库名称，留空为全部仓库"),
+        "warehouse": _str_param(
+            "仓库名称（仅自定义库存看板可用；销售订单不按仓库记账，查销售切勿传入）"
+        ),
         "category": _str_param("品类筛选，留空为全部品类"),
         "sku": _str_param("单品 SKU 编码筛选，留空为全部单品"),
     }
@@ -808,8 +810,10 @@ ALL_TOOL_SPECS: dict[str, ToolSpec] = {
                 "对比模式",
                 enum=_COMPARE_MODES,
             ),
-            "left": _str_param("左侧对象名称（region/brand_keyword/category/store 模式必填）"),
-            "right": _str_param("右侧对象名称（同上）"),
+            "left": _str_param(
+                "左侧对象（store 模式优先传 search_entities 的 store_key，也可传唯一门店编码/名称）"
+            ),
+            "right": _str_param("右侧对象（同上）"),
             **_period_only_props(),
             "baseline_start": _str_param("自定义对比基期起始日 YYYY-MM-DD"),
             "baseline_end": _str_param("自定义对比基期结束日 YYYY-MM-DD（不含当天）"),
@@ -1774,8 +1778,58 @@ _INVALID_ARG_HINTS: dict[str, str] = {
     ),
     "invalid_argument:period_order": "period_start 必须早于 period_end",
     "invalid_argument:baseline_order": "baseline_start 必须早于 baseline_end",
+    "unsupported_argument:warehouse": (
+        "该工具不支持按仓库（warehouse）拆分筛选；"
+        "严禁把全公司汇总当作单仓数据作答，请明确说明不支持单仓口径"
+    ),
+    "unsupported_argument:store_key": (
+        "该工具不支持按单门店（store_key）筛选，请改用支持门店的工具或说明限制"
+    ),
+    "unsupported_argument:sku": "该工具不支持按单品（sku）筛选，请改用支持单品的工具或说明限制",
+    "unsupported_argument:category": (
+        "该工具不支持按品类（category）筛选，请改用支持品类的工具或说明限制"
+    ),
+    "unsupported_argument:dim_node": (
+        "该工具不支持按维度节点（dim_node）筛选，请改用支持该维度的工具或说明限制"
+    ),
 }
 _COMPARE_ENTITY_MODES: frozenset[str] = frozenset({"region", "brand_keyword", "category", "store"})
+_WAREHOUSE_UNSUPPORTED_SALES_TOOLS: frozenset[str] = frozenset(
+    {"get_company_overview", "get_weekly_trend", "get_top_products_and_customers"}
+)
+_STRICT_SCOPE_ARG_KEYS: tuple[str, ...] = (
+    "warehouse",
+    "store_key",
+    "sku",
+    "category",
+    "dim_node",
+)
+_UNGROUNDED_COMPANY_SUBJECT_RE = re.compile(
+    r"(?:本月|上月|本期|上期|本周|今天|昨天|今年|本司|我司|本公司|公司实际|咱们)"
+)
+_UNGROUNDED_COMPANY_VERDICT_RE = re.compile(
+    r"(?:明显|大幅|有所|出现)?(?:下滑|下跌|下降|增长|上涨|回升|萎缩)|"
+    r"毛利(?:额|率)?为(?:正|负|零)|处于(?:盈利|亏损)|整单亏损|"
+    r"(?:门店|客户)流失导致|主要(?:由|由于|受|因).*?(?:导致|造成|引起)|排(?:第一|倒数)"
+)
+_METHODOLOGY_OR_PENDING_EXEMPT_RE = re.compile(
+    r"(?:可以先|建议先|通常可以|一般可|如何|怎么|待核|尚未查|需先核|需要查询|如果|假设|若)"
+)
+
+
+def _has_ungrounded_company_verdict(text: str) -> bool:
+    s = str(text or "").strip()
+    if not s or s.endswith(("？", "?")):
+        return False
+    for sent_m in re.finditer(r"[^。！？!\?\n]+", s):
+        seg = sent_m.group(0).strip()
+        if not seg or _METHODOLOGY_OR_PENDING_EXEMPT_RE.search(seg):
+            continue
+        if _UNGROUNDED_COMPANY_SUBJECT_RE.search(seg) and _UNGROUNDED_COMPANY_VERDICT_RE.search(
+            seg
+        ):
+            return True
+    return False
 
 
 def _check_conditional_args(tool: str, args: Mapping[str, Any]) -> str:
@@ -1783,6 +1837,8 @@ def _check_conditional_args(tool: str, args: Mapping[str, Any]) -> str:
 
     缺项时返回 invalid_argument:* 让模型自纠，而不是带着残缺参数去查库。
     """
+    if tool in _WAREHOUSE_UNSUPPORTED_SALES_TOOLS and str(args.get("warehouse") or "").strip():
+        return "unsupported_argument:warehouse"
     if tool != "compare_periods_or_entities":
         return ""
     mode = str(args.get("mode") or "")
@@ -1810,6 +1866,11 @@ def _sanitize_tool_args(
     """仅保留契约声明的参数；缺失/留空的区间与范围参数沿用当前驾驶舱筛选。"""
     if not isinstance(raw_args, dict):
         return {}, "arguments_not_object"
+    for narrow_key in _STRICT_SCOPE_ARG_KEYS:
+        if narrow_key not in spec.kinds and raw_args.get(narrow_key) not in (None, ""):
+            if isinstance(raw_args[narrow_key], str) and not raw_args[narrow_key].strip():
+                continue
+            return {}, f"unsupported_argument:{narrow_key}"
     out: dict[str, Any] = {}
     for key, kind in spec.kinds.items():
         val: Any = None
@@ -3454,6 +3515,11 @@ def _invalid_args_message(arg_err: str) -> str:
         return "arguments 必须是 JSON 对象，请修正后重试"
     if arg_err.startswith("missing_required:"):
         return f"缺少必填参数 {arg_err.split(':', 1)[1][:40]}，请补齐后重试"
+    if arg_err.startswith("unsupported_argument:"):
+        hint = _INVALID_ARG_HINTS.get(arg_err)
+        if hint:
+            return hint
+        return f"该工具不支持范围参数 {arg_err.split(':', 1)[1][:40]}，严禁静默放大查询范围"
     if arg_err.startswith("invalid_argument:"):
         hint = _INVALID_ARG_HINTS.get(arg_err)
         if hint:
@@ -5167,14 +5233,6 @@ def _executed_calls_have_active_risk(executed: Sequence[_ExecutedCall]) -> bool:
     return any(walk(payload) for _tool, payload, _narrowing in executed)
 
 
-def _hits_role_forbidden(segments: Sequence[str], *, role: str) -> bool:
-    """与 output_verifier 同源的岗位禁词扫雷（原文 + 去空白归一），先于出口门拦截并给重写机会。"""
-    pat = ROLE_FORBIDDEN_TEXT_PATTERNS.get(role)
-    if pat is None:
-        return False
-    return any(pat.search(seg) or pat.search(normalize_for_forbidden_scan(seg)) for seg in segments)
-
-
 def _has_net_sales_top1_row(rows: Any, name_keys: Sequence[str]) -> bool:
     if not isinstance(rows, list) or not rows or not isinstance(rows[0], Mapping):
         return False
@@ -6363,21 +6421,24 @@ def _iter_harness_events_internal(
                 and request_context.remaining() > 0
             ):
                 round0_ungrounded = bind_and_mask_text(content, evidence_pack).masked_count > 0
+                round0_verdict_ungrounded = (
+                    not evidence_pack.has_ledger_facts and _has_ungrounded_company_verdict(content)
+                )
                 round0_missing_ev = (
                     _missing_plan_evidence(query_plan, tool_evidence, evidence)
                     if query_plan is not None
                     else []
                 )
-                if round0_ungrounded or round0_missing_ev:
+                if round0_ungrounded or round0_verdict_ungrounded or round0_missing_ev:
                     state["rounds"] += 1
-                    if not round0_ungrounded:
+                    if not (round0_ungrounded or round0_verdict_ungrounded):
                         final_text = content
                         reprompted_for_missing_ev = True
                     msgs.append({"role": "assistant", "content": content[:1500]})
                     reprompt_note = (
-                        "你本轮尚未调用任何查账工具，却引用了数字。"
-                        "请立即调用对应只读查账工具重新核实最新账本数据后再作答。"
-                        if round0_ungrounded
+                        "你本轮尚未调用任何查账工具，却给出了本企业数字或涨跌/盈亏/流失结论。"
+                        "请立即调用对应只读查账工具核实最新账本数据后再作答；若缺数据请明确标待核。"
+                        if (round0_ungrounded or round0_verdict_ungrounded)
                         else (
                             "本轮查询计划要求必须先调用只读查账工具取得最新证据（"
                             + "、".join(round0_missing_ev)
@@ -6628,6 +6689,13 @@ def _iter_harness_events_internal(
             reply, evidence_pack, false_zero_clause_reason=_false_zero_clause_reason
         )
         reply = reply_mask.text
+        if not evidence_pack.has_ledger_facts and _has_ungrounded_company_verdict(reply):
+            reply = (
+                "当前尚未取到可核对的账本证据，涉及本企业本期的涨跌方向、盈亏正负及原因归属均待核。"
+            )
+            bullets = [
+                b for b in bullets if not _has_ungrounded_company_verdict(b)
+            ]
         final_numeric_spans.extend(reply_mask.spans)
         _collect_mask_meta(reply_mask)
 

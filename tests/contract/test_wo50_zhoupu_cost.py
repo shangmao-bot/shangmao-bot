@@ -56,7 +56,8 @@ def test_zhoupu_cost_provenance(seed, as_role, tmp_path, source, catalog, flag, 
     with seed.session() as s:
         for repeat in (False, True):
             res = import_existing_bundle(tmp_path, system="zhoupu", tenant_id=tenant, session=s)
-            assert res.ok and res.skipped_as_duplicate is repeat
+            assert res.ok
+            assert res.skipped_as_duplicate is repeat
     with as_role(tenant, "boss-1", "boss") as s:
         assert s.scalars(text(
             "SELECT unit_cost_cents FROM std_sales_order_lines WHERE tenant_id=:t"

@@ -331,7 +331,8 @@ def test_zk1_r7_closed_world_currency_units_causal_anchors_and_cleanroom() -> No
         "本期净销售 9,800.00 BTC，上期 ¥7,000.00，环比增长 40.0%。",
     ):
         verdict = audit_advisor_response_against_truth(s3, fx_s)
-        assert not verdict.ok and "wrong_currency:non_cny" in verdict.reasons, (fx_s, verdict)
+        assert not verdict.ok, (fx_s, verdict)
+        assert "wrong_currency:non_cny" in verdict.reasons, (fx_s, verdict)
 
     cases = generate_eval_suite(seed=2026).cases
     for fmt in (

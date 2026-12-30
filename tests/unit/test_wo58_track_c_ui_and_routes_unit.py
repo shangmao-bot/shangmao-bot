@@ -400,11 +400,13 @@ def test_insights_engine_pending_returns_safe_empty_structure(harness: dict[str,
     assert payload["availability"]["unlock_hint"]
     envelope = resp.json()
     assert envelope["availability"]["status"] == "partial"
-    assert envelope["meta"]["role"] == "ops" and envelope["meta"]["period_end"] == "2026-12-19"
+    assert envelope["meta"]["role"] == "ops"
+    assert envelope["meta"]["period_end"] == "2026-12-19"
     assert envelope["disclosure"]["cutoff_at"] == "2026-12-18T08:00:00+08:00"
     assert payload["quadrant"]["points"] == []
     assert payload["triage"]["rows"] == []
-    assert payload["health_gate"] is None and payload["anti_gaming"] is None
+    assert payload["health_gate"] is None
+    assert payload["anti_gaming"] is None
     assert payload["kpi"]["true_churn_store_count"] == 0
     assert payload["metric_basis"] == "carton"
     assert contains_sensitive_keys(payload, "ops") == []
@@ -514,7 +516,8 @@ def test_insights_degrades_each_engine_part_independently(harness: dict[str, Any
     assert "迁移" in resp.json()["disclosure"]["note"]
     assert payload["availability"]["status"] == "partial"
     assert payload["engine"]["insights"] == "error"
-    assert payload["engine"]["health_gate"] == "ready" and payload["engine"]["anti_gaming"] == "ready"
+    assert payload["engine"]["health_gate"] == "ready"
+    assert payload["engine"]["anti_gaming"] == "ready"
     assert "迁移" in payload["notice"]
     assert payload["anti_gaming"]["downgraded_count"] == 1
     checks = {c["code"]: c["status"] for c in payload["health_gate"]["checks"]}
@@ -577,8 +580,10 @@ def test_demo_role_focus_switches_to_non_financial_lens(harness: dict[str, Any])
         resp = client.get("/api/workbench/distill-insights?demo_role_focus=ops")
     assert resp.status_code == 200
     payload = _data(resp)
-    assert resp.json()["meta"]["role"] == "ops" and resp.json()["meta"]["tenant_source"] == "演示数据"
-    assert payload["role"] == "ops" and payload["metric_basis"] == "carton"
+    assert resp.json()["meta"]["role"] == "ops"
+    assert resp.json()["meta"]["tenant_source"] == "演示数据"
+    assert payload["role"] == "ops"
+    assert payload["metric_basis"] == "carton"
     assert contains_sensitive_keys(payload, "ops") == []
     assert "gp_cents" not in json.dumps(payload).lower()
     assert payload["can_write_config"] is False
@@ -853,7 +858,8 @@ def test_real_engine_keys_normalize_for_boss(harness: dict[str, Any]) -> None:
     points = {point["_ui"]["product_id"]: point["_ui"] for point in payload["quadrant"]["points"]}
     star = points[1]
     assert (star["x"], star["y"], star["size_value"]) == (72.0, 21.5, 900000.0)
-    assert star["label"] == "清润绿茶" and star["quadrant"] == "star_pillar"
+    assert star["label"] == "清润绿茶"
+    assert star["quadrant"] == "star_pillar"
     assert [(fact["label"], fact["value"]) for fact in star["facts"]] == [
         ("同群铺市率", 72.0),
         ("条件复购率", 41.0),
@@ -862,8 +868,10 @@ def test_real_engine_keys_normalize_for_boss(harness: dict[str, Any]) -> None:
         ("期间销量", 120.0),
     ]
     # 负毛利亏损品进隔离带：不给纵轴坐标，但仍留在清单里硬锁禁推
-    assert points[2]["quadrant"] == "loss_isolated" and points[2]["y"] is None
-    assert points[3]["y"] == 4.0 and points[3]["size_value"] == 8000.0
+    assert points[2]["quadrant"] == "loss_isolated"
+    assert points[2]["y"] is None
+    assert points[3]["y"] == 4.0
+    assert points[3]["size_value"] == 8000.0
     assert payload["quadrant"]["summary"]["loss_isolated"] == 1
     # 中位线只按已落点的商品计算（亏损品不参与）
     assert payload["quadrant"]["x_median"] == 46.0
@@ -877,22 +885,29 @@ def test_real_engine_keys_normalize_for_boss(harness: dict[str, Any]) -> None:
     assert churn["triage_kind"] == "true_churn"
     assert churn["area_label"] == "城东社区片区"
     assert churn["basis_text"] == "按平时每 21 天进一次货，这次已经 62 天没下单"
-    assert churn["gap_summary"] == "礼盒装坚果" and churn["latest_doc_ref"] == "sales_order:SO-1"
+    assert churn["gap_summary"] == "礼盒装坚果"
+    assert churn["latest_doc_ref"] == "sales_order:SO-1"
     gap = rows[12]
-    assert gap["triage_kind"] == "peer_gap" and gap["gap_summary"] == "清润绿茶、礼盒装坚果"
-    assert gap["days_since_last"] is None and gap["basis_text"] == "同群同业态门店都在卖，本店还没进"
+    assert gap["triage_kind"] == "peer_gap"
+    assert gap["gap_summary"] == "清润绿茶、礼盒装坚果"
+    assert gap["days_since_last"] is None
+    assert gap["basis_text"] == "同群同业态门店都在卖，本店还没进"
     blocked = rows[14]
-    assert blocked["triage_kind"] == "peer_gap" and blocked["ar_blocked"] is True
+    assert blocked["triage_kind"] == "peer_gap"
+    assert blocked["ar_blocked"] is True
     assert blocked["gap_summary"] == ""
     assert blocked["basis_text"] == "有逾期欠款，暂缓强推"
     assert blocked["suggested_action"] == "先对账催收，逾期结清后再谈补货缺口"
-    assert payload["kpi"]["peer_gap_store_count"] == 2 and payload["kpi"]["store_total"] == 3
+    assert payload["kpi"]["peer_gap_store_count"] == 2
+    assert payload["kpi"]["store_total"] == 3
 
     # 防消音监控：真实键名 suppress_count / day_count / suppress_ratio 归一成 UI 契约
     reps = {rep["_ui"]["rep_user_id"]: rep["_ui"] for rep in payload["anti_gaming"]["reps"]}
     assert (reps["rep-1"]["muted_count"], reps["rep-1"]["total_count"]) == (3, 4)
-    assert reps["rep-1"]["muted_ratio_pct"] == 75.0 and reps["rep-1"]["downgraded"] is True
-    assert reps["rep-2"]["muted_ratio_pct"] == 0.0 and reps["rep-2"]["rep_name"] == "rep-2"
+    assert reps["rep-1"]["muted_ratio_pct"] == 75.0
+    assert reps["rep-1"]["downgraded"] is True
+    assert reps["rep-2"]["muted_ratio_pct"] == 0.0
+    assert reps["rep-2"]["rep_name"] == "rep-2"
     assert payload["anti_gaming"]["downgraded_count"] == 2
     assert payload["kpi"]["downgraded_rep_count"] == 2
     # 截数日不早于上海今天：业务员今天提交的反馈在默认账期视图立即可见
@@ -933,7 +948,8 @@ def test_triage_blocked_action_wins_and_nonpositive_interval_is_blank() -> None:
         },
         include_financial=True,
     )["_ui"]
-    assert labeled["ar_blocked"] is True and labeled["suggested_action"] == blocked_action
+    assert labeled["ar_blocked"] is True
+    assert labeled["suggested_action"] == blocked_action
 
     for raw in (-3, 0):
         row = distill_routes._normalize_triage_row(
@@ -948,7 +964,8 @@ def test_triage_blocked_action_wins_and_nonpositive_interval_is_blank() -> None:
         )["_ui"]
         assert row["median_interval_days"] is None
         assert row["suggested_action"] == ""
-        assert "每 0 天" not in row["basis_text"] and "每 -3 天" not in row["basis_text"]
+        assert "每 0 天" not in row["basis_text"]
+        assert "每 -3 天" not in row["basis_text"]
     normal = distill_routes._normalize_triage_row(
         {
             "customer_id": 24,
@@ -1036,7 +1053,8 @@ def test_real_engine_keys_normalize_for_ops_without_money(harness: dict[str, Any
             assert fragment not in dumped, (role, fragment)
         # 非成本岗位的引擎输出不含逾期标记：缺口行不显示欠款拦截
         rows = {row["_ui"]["customer_id"]: row["_ui"] for row in payload["triage"]["rows"]}
-        assert rows[12]["triage_kind"] == "peer_gap" and rows[12]["ar_blocked"] is False
+        assert rows[12]["triage_kind"] == "peer_gap"
+        assert rows[12]["ar_blocked"] is False
         assert 14 not in rows
         checks = {check["code"]: check for check in payload["health_gate"]["checks"]}
         assert checks["cost_coverage"]["value"] == 95.0
@@ -1046,7 +1064,8 @@ def test_real_engine_keys_normalize_for_ops_without_money(harness: dict[str, Any
         ]
         assert checks["return_kind_split"]["value"] == 2
         keys = {metric["key"] for metric in payload["health_gate"]["metrics"]}
-        assert "cost_row_coverage_pct" not in keys and "rep_assignment_rate_pct" in keys
+        assert "cost_row_coverage_pct" not in keys
+        assert "rep_assignment_rate_pct" in keys
         assert payload["can_write_config"] is (role == "ops")
         assert calls["gate"][0]["kwargs"]["include_financial"] is False
 
@@ -1075,7 +1094,8 @@ def test_engine_self_check_failure_degrades_safely(harness: dict[str, Any]) -> N
     }
     assert "自检未通过" in payload["notice"]
     assert "gross_profit" not in resp.text
-    assert payload["quadrant"]["points"] == [] and payload["anti_gaming"] is None
+    assert payload["quadrant"]["points"] == []
+    assert payload["anti_gaming"] is None
     assert payload["health_gate"]["checks"]
 
 
@@ -1279,7 +1299,8 @@ def test_visit_cards_open_to_all_roles_and_physically_sensitive_free(
         payload = resp.json()
         assert contains_sensitive_sales_keys(payload) == []
         dumped = json.dumps(payload).lower()
-        assert "unit_cost" not in dumped and "gross_margin" not in dumped
+        assert "unit_cost" not in dumped
+        assert "gross_margin" not in dumped
         assert payload["store_count"] == 2
         assert payload["card_count"] == 4
         first = next(s for s in payload["stores"] if s["customer_id"] == 11)
@@ -1355,7 +1376,8 @@ def test_visit_cards_sales_text_redaction_and_engine_pending(harness: dict[str, 
     ):
         payload = client.get("/api/workbench/distill-visit-cards").json()
     card = payload["stores"][0]["cards"][0]["_ui"]
-    assert card["basis_text"] == "" and card["opening_pitch"] == ""
+    assert card["basis_text"] == ""
+    assert card["opening_pitch"] == ""
     assert "毛利" not in json.dumps(payload, ensure_ascii=False)
 
     holder["viewer"] = _viewer("boss")
@@ -1367,7 +1389,8 @@ def test_visit_cards_sales_text_redaction_and_engine_pending(harness: dict[str, 
 
     pending = client.get("/api/workbench/distill-visit-cards").json()
     assert pending["availability"]["status"] == "engine_pending"
-    assert pending["stores"] == [] and pending["card_count"] == 0
+    assert pending["stores"] == []
+    assert pending["card_count"] == 0
     assert contains_sensitive_sales_keys(pending) == []
 
 
@@ -1481,14 +1504,16 @@ def test_visit_cards_loss_products_and_blocked_stores_never_reach_screen(
     assert resp.status_code == 200
     payload = resp.json()
     assert "亏损" not in json.dumps(payload, ensure_ascii=False)
-    assert payload["store_count"] == 2 and payload["card_count"] == 2
+    assert payload["store_count"] == 2
+    assert payload["card_count"] == 2
     stores = {store["customer_id"]: store for store in payload["stores"]}
     assert set(stores) == {12, 13}
     # 逾期门店只保留整店停购卡（不强推缺口），停购卡没有商品
     assert [card["_ui"]["card_kind"] for card in stores[12]["cards"]] == ["store_churn"]
     # 文案点名的是气泡水（26）：卡片保留，候选列表里的亏损品 21 同步剔除
     fresh = stores[13]["cards"][0]
-    assert fresh["_ui"]["product_id"] == 26 and fresh["product_ids"] == [26]
+    assert fresh["_ui"]["product_id"] == 26
+    assert fresh["product_ids"] == [26]
     assert contains_sensitive_sales_keys(payload) == []
     # 业务员本人会话看不到成本：锁集改由内部只读 boss 守卫会话取得，租户与访问者一致
     assert opened[0] == ("t_wo58_track_c", "u_sales", "sales")
@@ -1498,7 +1523,8 @@ def test_visit_cards_loss_products_and_blocked_stores_never_reach_screen(
     blocked_sql = next(sql for sql, _ in session.statements if "overdue_1_30_cents" in sql)
     assert "SELECT ar.customer_id FROM std_ar_snapshots ar" in blocked_sql
     lock_params = next(params for sql, params in session.statements if "costed_line_cnt" in sql)
-    assert lock_params["t"] == "t_wo58_track_c" and lock_params["toxic"] == 25
+    assert lock_params["t"] == "t_wo58_track_c"
+    assert lock_params["toxic"] == 25
     assert lock_params["ps"] == distill_routes.shanghai_today() - timedelta(days=90)
     # 兜底锁集同样按双窗口取并集：近 90 天候选窗 + 近 30 天老板端默认视图窗
     today = distill_routes.shanghai_today()
@@ -1531,7 +1557,8 @@ def test_visit_cards_without_locks_take_first_listed_product(
         query_store_visit_three_cards=_recording([], _ENGINE_CARDS_REAL)
     ):
         payload = client.get("/api/workbench/distill-visit-cards").json()
-    assert payload["store_count"] == 3 and payload["card_count"] == 5
+    assert payload["store_count"] == 3
+    assert payload["card_count"] == 5
     cards = {
         (card["_ui"]["customer_id"], card["_ui"]["card_kind"], card["_ui"]["product_id"])
         for store in payload["stores"]
@@ -1671,7 +1698,8 @@ def test_visit_cards_fail_closed_when_locks_unavailable(harness: dict[str, Any])
         resp = client.get("/api/workbench/distill-visit-cards")
     assert resp.status_code == 503
     assert "禁推校验" in resp.json()["detail"]
-    assert "unit_cost" not in resp.json()["detail"] and "亏损" not in resp.json()["detail"]
+    assert "unit_cost" not in resp.json()["detail"]
+    assert "亏损" not in resp.json()["detail"]
 
 
 # ── 进店反馈与片区排噪配置写保护 ───────────────────────────────────────────────
@@ -1726,7 +1754,8 @@ def test_feedback_write_guards(harness: dict[str, Any]) -> None:
         assert kwargs["feedback_code"] == "restock_now"
         assert kwargs["note"] == "老板说周末补货"
         assert kwargs["card_kind"] == "peer_gap"
-        assert kwargs["customer_id"] == 11 and kwargs["product_id"] == 5
+        assert kwargs["customer_id"] == 11
+        assert kwargs["product_id"] == 5
         assert kwargs["as_of_date"] == distill_routes.shanghai_today()
 
     unavailable = client.post(url, json=body, headers=_CSRF)
@@ -1790,7 +1819,9 @@ def test_feedback_blocks_cross_tenant_and_unauthorized_ids(
         # 同租户门店 + 同租户商品 -> 200
         ok = _post("sales", 11, 5)
         assert ok.status_code == 200
-        assert len(calls) == 1 and calls[0]["customer_id"] == 11 and calls[0]["product_id"] == 5
+        assert len(calls) == 1
+        assert calls[0]["customer_id"] == 11
+        assert calls[0]["product_id"] == 5
 
     # 引擎内部异常同样安全降级，不抛裸 500
     def _boom(*_args: Any, **_kwargs: Any) -> Any:
@@ -1957,7 +1988,8 @@ def test_bootstrap_exposes_distill_tab_only_for_staff(monkeypatch: pytest.Monkey
     boot = _boot()
     cockpit_routes._append_distill_tab(boot, None, None)  # type: ignore[arg-type]
     assert [tab.id for tab in boot.tabs] == ["overview", "products", "distill-insights", "finance"]
-    assert boot.tabs[2].title == "商圈与卖进" and boot.tabs[2].status == "locked"
+    assert boot.tabs[2].title == "商圈与卖进"
+    assert boot.tabs[2].status == "locked"
     cockpit_routes._append_distill_tab(boot, None, None)  # type: ignore[arg-type]
     assert len(boot.tabs) == 4
 
@@ -2021,7 +2053,8 @@ def test_new_frontend_files_are_pure_dom_zero_emoji_zero_cdn() -> None:
             assert not re.search(pattern, text, flags=re.IGNORECASE), f"{rel} 违规: {pattern}"
         assert _EMOJI_RE.search(text) is None, f"{rel} 禁止使用系统 Emoji"
         assert not re.search(r"https?://", text.replace(_SVG_NS, "")), f"{rel} 存在外网地址"
-        assert "textContent" in text and "createElement" in text
+        assert "textContent" in text
+        assert "createElement" in text
 
     for rel in ("distill_insights.css", "mobile/mobile.css"):
         css = (_COCKPIT / rel).read_text(encoding="utf-8")
@@ -2090,13 +2123,15 @@ def test_manifest_in_sync_and_pages_serve_versioned_assets() -> None:
     on_disk = json.loads(cockpit_assets.MANIFEST_PATH.read_text(encoding="utf-8"))
     assert on_disk == cockpit_assets.compute_cockpit_assets_manifest()
     for rel in _NEW_JS:
-        assert rel in on_disk["files"] and on_disk["files"][rel]
+        assert rel in on_disk["files"]
+        assert on_disk["files"][rel]
     build = on_disk["build_hash"]
 
     client = TestClient(create_app())
     desktop = client.get("/cockpit?demo=1")
     mobile = client.get("/cockpit/m?demo=1")
-    assert desktop.status_code == 200 and mobile.status_code == 200
+    assert desktop.status_code == 200
+    assert mobile.status_code == 200
     assert f'/static/cockpit/distill_insights.js?v={build}"' in desktop.text
     assert f'/static/cockpit/distill_insights.css?v={build}"' in desktop.text
     assert f'/static/cockpit/mobile/mobile_visit_cards.js?v={build}"' in mobile.text

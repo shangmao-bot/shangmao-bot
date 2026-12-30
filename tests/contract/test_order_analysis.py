@@ -101,8 +101,10 @@ def test_every_order_line_and_every_incomplete_order(admin_engine):
     ]
     assert _line_amount_cents(mixed_rows()[1][1]) == 3038
     sent = json.dumps([r.cloud_task for r in batch.items], ensure_ascii=False)
-    assert "3038" not in sent and "收货" in sent
-    assert "金额POSITIVE" in sent and "数量POSITIVE" in sent
+    assert "3038" not in sent
+    assert "收货" in sent
+    assert "金额POSITIVE" in sent
+    assert "数量POSITIVE" in sent
     assert all(not any(c.isnumeric() for c in r.cloud_task["text"]) for r in batch.items)
     assert all(s not in sent for s in ("合成", "S-19", "真实编码", "泄露", "无关", "孤行", "总店"))
     assert {r.party_index for r in batch.items} == {None, 0, 1}
@@ -173,9 +175,11 @@ def _preview(w, model, batch=None):
     p = w.c.post(URL + "preview", json=spec)
     assert p.status_code == 200, p.text[:90]
     data = p.json()
-    assert data["model"] == model and data["batch_id"] == spec["batch_id"]
+    assert data["model"] == model
+    assert data["batch_id"] == spec["batch_id"]
     assert "no-store" in p.headers["cache-control"]
-    assert data["requests"] > 0 and float(data["estimated_cny"]) > 0
+    assert data["requests"] > 0
+    assert float(data["estimated_cny"]) > 0
     return {**spec, "confirmation": data["confirmation"], "confirm_payment": True}
 
 
@@ -184,7 +188,8 @@ def test_disabled_or_unconfigured_never_sends(work, monkeypatch):
     for offline in ("0", "1"):
         monkeypatch.setenv("SMB_ZERO_EGRESS", offline)
         listing = w.c.get(URL + "batches").json()
-        assert listing["cloud_error"] and "local_error" not in listing
+        assert listing["cloud_error"]
+        assert "local_error" not in listing
         assert {b["batch_id"] for b in listing["batches"]} == {w.bid, w.other}
         for model in ("deepseek-flash", "deepseek-v4-pro"):
             spec = {"model": model, "batch_id": w.bid}
@@ -222,8 +227,11 @@ def test_failed_analysis_never_retries_or_discloses(paid, monkeypatch):
     run = _preview(w, "deepseek-flash")
     assert not w.calls
     r = w.c.post(URL + "run", json=run)
-    assert r.status_code == 200 and w.calls == [4] and "不得公开" not in r.text
-    assert r.json()["review"] == r.json()["items"] == 4 and not r.json()["analyzed"]
+    assert r.status_code == 200
+    assert w.calls == [4]
+    assert "不得公开" not in r.text
+    assert r.json()["review"] == r.json()["items"] == 4
+    assert not r.json()["analyzed"]
     assert w.c.post(URL + "run", json=run).status_code == 409
     assert w.calls == [4]
 
@@ -286,7 +294,8 @@ def test_per_batch_explicit_consent_race_and_no_order_writes(paid, admin_engine)
     data = next(r.json() for r in responses if r.status_code == 200)
     assert data["items"] == data["analyzed"] == len(data["results"]) == 4
     assert data["usage"]["prompt_tokens"] == 30
-    assert len(w.calls) == 1 and "松林" not in json.dumps(w.calls, ensure_ascii=False)
+    assert len(w.calls) == 1
+    assert "松林" not in json.dumps(w.calls, ensure_ascii=False)
     assert run(spec).status_code == 409
     assert run(_preview(w, "deepseek-v4-pro", w.other)).json()["items"] == 8
     assert [r["model"] for r in w.calls] == ["deepseek-flash", "deepseek-v4-pro"]
@@ -345,8 +354,10 @@ def test_never_send_reversible_prices_or_other_order_values(paid, admin_engine, 
     tasks = [row for body in w.calls for row in json.loads(body["messages"][1]["content"])]
     assert len(tasks) == 8
     assert all(not any(c.isnumeric() for c in r["text"]) for r in tasks)
-    assert "数量POSITIVE" in tasks[3]["text"] and "金额POSITIVE" in tasks[4]["text"]
-    assert "金额ZERO" in tasks[1]["text"] and "金额MISSING" in tasks[-2]["text"]
+    assert "数量POSITIVE" in tasks[3]["text"]
+    assert "金额POSITIVE" in tasks[4]["text"]
+    assert "金额ZERO" in tasks[1]["text"]
+    assert "金额MISSING" in tasks[-2]["text"]
     assert [t["text"].split("，")[-2:] for t in tasks] == [
         ["数量POSITIVE", "金额POSITIVE"],
         ["数量POSITIVE", "金额ZERO"],

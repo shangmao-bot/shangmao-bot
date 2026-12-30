@@ -164,7 +164,8 @@ def test_qr_login_page_and_mobile_qr_offline_svg_end_to_end(
     rev_qr_id = issue_rev.json()["qr_id"]
     rev_token = parse_qs(urlparse(issue_rev.json()["login_url"]).query)["t"][0]
     rev_r = boss_client.post(f"/api/auth/qr/{rev_qr_id}/revoke", headers={**lan_hdr, **_CSRF})
-    assert rev_r.status_code == 200 and rev_r.json()["revoked"] is True
+    assert rev_r.status_code == 200
+    assert rev_r.json()["revoked"] is True
     assert (
         TestClient(app)
         .post("/api/auth/qr/redeem", headers={**lan_hdr, **_CSRF}, json={"token": rev_token})
@@ -241,7 +242,8 @@ def test_qr_login_page_and_mobile_qr_offline_svg_end_to_end(
         headers={"Host": "bot.company-demo.example", **_CSRF},
         json={"token": s_tok},
     )
-    assert s_red.status_code == 200 and s_red.json()["user"]["role"] == "sales"
+    assert s_red.status_code == 200
+    assert s_red.json()["user"]["role"] == "sales"
     pub_hdr = {"Host": "bot.company-demo.example"}
     assert sales_mob.get("/api/workbench/finance", headers=pub_hdr).status_code == 403
 

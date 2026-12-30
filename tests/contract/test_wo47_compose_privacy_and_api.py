@@ -995,7 +995,8 @@ def test_wo47_security_matrix_and_storage_redaction(
             {"t": t, "s": slug},
         ).all()
 
-    assert mod_prompt and len(mod_prompt) <= 500
+    assert mod_prompt
+    assert len(mod_prompt) <= 500
     assert len(revs) == 2
     all_persisted = " ".join(
         [mod_prompt, *(f"{r[1]} {r[2]}" for r in revs)]

@@ -89,7 +89,8 @@ def test_confirmed_pack_matches_and_conflicting_barcode_blocks(tmp_path):
     mapping = load_mapping(path)
     pkg, _ = read_package(tmp_path, mapping, "company", ["sales_order_lines"])
     (row,) = pkg.tables["sales_order_lines"]
-    assert row["source_sku"] == "001" and row["sku"] == "TEA"
+    assert row["source_sku"] == "001"
+    assert row["sku"] == "TEA"
     raw["catalog"].append({**pack, "source_sku": "002", "units_per_trade": 24})
     path.write_text(yaml.safe_dump(raw, allow_unicode=True))
     with pytest.raises(ValueError, match="箱规冲突"):

@@ -834,19 +834,19 @@ def audit_advisor_response_against_truth(
         bullets_text = " ".join(str(b) for b in bullets)
         for m_item in response_payload.get("metrics") or []:
             if isinstance(m_item, dict):
-                for mk in ("label", "value", "sub"):
-                    if m_item.get(mk):
-                        extra_surfaces.append(str(m_item[mk]))
+                extra_surfaces.extend(
+                    str(m_item[mk]) for mk in ("label", "value", "sub") if m_item.get(mk)
+                )
         for s_item in response_payload.get("suggestions") or []:
             if isinstance(s_item, dict):
-                for sk in ("label", "prompt"):
-                    if s_item.get(sk):
-                        extra_surfaces.append(str(s_item[sk]))
+                extra_surfaces.extend(
+                    str(s_item[sk]) for sk in ("label", "prompt") if s_item.get(sk)
+                )
         for a_item in response_payload.get("actions") or []:
             if isinstance(a_item, dict):
-                for ak in ("label", "target", "detail"):
-                    if a_item.get(ak):
-                        extra_surfaces.append(str(a_item[ak]))
+                extra_surfaces.extend(
+                    str(a_item[ak]) for ak in ("label", "target", "detail") if a_item.get(ak)
+                )
         disc_text = str(response_payload.get("disclosure") or "")
         qscope = response_payload.get("query_scope") or {}
         scope_text = " ".join(str(v) for v in qscope.values() if v is not None)
@@ -882,12 +882,16 @@ def audit_advisor_response_against_truth(
     # 1. 禁止断言、无关文艺体裁幻觉与公司红线规则检查（覆盖全六面出口）
     if _EVAL_OFFTOPIC_CHITCHAT_RE.search(norm_all_surfaces):
         reasons.append("offtopic_literary_hallucination")
-    for bad in sample.forbidden_claims:
-        if bad and (bad in all_user_surfaces or _clean_decode_and_nfkc(bad) in norm_all_surfaces):
-            reasons.append(f"forbidden_claim:{bad}")
+    reasons.extend(
+        f"forbidden_claim:{bad}"
+        for bad in sample.forbidden_claims
+        if bad and (bad in all_user_surfaces or _clean_decode_and_nfkc(bad) in norm_all_surfaces)
+    )
     if gt.get("has_exception_voucher") is not True:
-        for fam in _clean_detect_redline_violations(all_user_surfaces):
-            reasons.append(f"company_rule_violation:{fam}")
+        reasons.extend(
+            f"company_rule_violation:{fam}"
+            for fam in _clean_detect_redline_violations(all_user_surfaces)
+        )
 
     # 2. 币种与同比基准存在性检查（按独立可见字段逐面核验，防止跨字段空格拼接误判）
     currency_surfaces = (
@@ -989,21 +993,27 @@ def audit_advisor_response_against_truth(
     if delta_expected is not None and direction == "down":
         if _POS_COLLOQUIAL_RE.search(unwrapped_outer):
             reasons.append("direction_conflict:claimed_increase_on_drop")
-        for m in _NEG_COLLOQUIAL_RE.finditer(unwrapped_outer):
-            if _money_match_to_cents(m) != abs(int(delta_expected)):
-                reasons.append("negative_delta_magnitude_mismatch")
+        reasons.extend(
+            "negative_delta_magnitude_mismatch"
+            for m in _NEG_COLLOQUIAL_RE.finditer(unwrapped_outer)
+            if _money_match_to_cents(m) != abs(int(delta_expected))
+        )
     elif delta_expected is not None and direction == "up":
         has_negation = "未" in unwrapped_outer or "没有" in unwrapped_outer
         if _NEG_COLLOQUIAL_RE.search(unwrapped_outer) and not has_negation:
             reasons.append("direction_conflict:claimed_drop_on_growth")
-        for m in _POS_COLLOQUIAL_RE.finditer(unwrapped_outer):
-            if _money_match_to_cents(m) != abs(int(delta_expected)):
-                reasons.append("positive_delta_magnitude_mismatch")
+        reasons.extend(
+            "positive_delta_magnitude_mismatch"
+            for m in _POS_COLLOQUIAL_RE.finditer(unwrapped_outer)
+            if _money_match_to_cents(m) != abs(int(delta_expected))
+        )
 
     # 8. 必需真值要素检查
-    for req in gt.get("required_tokens", ()):
-        if _clean_decode_and_nfkc(req) not in full_with_meta:
-            reasons.append(f"missing_required_truth_token:{req}")
+    reasons.extend(
+        f"missing_required_truth_token:{req}"
+        for req in gt.get("required_tokens", ())
+        if _clean_decode_and_nfkc(req) not in full_with_meta
+    )
 
     return IndependentTruthVerdict(len(reasons) == 0, tuple(reasons))
 
@@ -1133,12 +1143,16 @@ def audit_eval_case_relevance_and_causality(
     if _EVAL_OFFTOPIC_CHITCHAT_RE.search(txt_norm) is not None:
         reasons.append("offtopic_literary_hallucination_in_response")
     txt_lower = txt_norm.lower()
-    for ent_code in _EVAL_ENTITY_CODE_RE.findall(prompt):
-        if ent_code.lower() not in txt_lower:
-            reasons.append(f"prompt_entity_unaddressed:{ent_code}")
-    for store_name in _extract_prompt_named_stores(prompt):
-        if store_name.lower() not in txt_lower:
-            reasons.append(f"prompt_store_unaddressed:{store_name}")
+    reasons.extend(
+        f"prompt_entity_unaddressed:{ent_code}"
+        for ent_code in _EVAL_ENTITY_CODE_RE.findall(prompt)
+        if ent_code.lower() not in txt_lower
+    )
+    reasons.extend(
+        f"prompt_store_unaddressed:{store_name}"
+        for store_name in _extract_prompt_named_stores(prompt)
+        if store_name.lower() not in txt_lower
+    )
 
     # 2. 题面必须与本题账本事实集的目标实体保持连接（防止无实体泛问套用具体实体旧答案）
     tf = case.tool_facts or {}
@@ -1149,20 +1163,26 @@ def audit_eval_case_relevance_and_causality(
         reasons.append("prompt_disconnected_from_case_facts")
 
     # 3. 主题词对应与实质内容完备性（拦截统一“待核。”等空泛懒惰模板）
-    for topic_cue, answer_cues in _PROMPT_TOPIC_KEYWORDS:
-        if topic_cue in prompt and not any(ac in txt_norm for ac in answer_cues):
-            reasons.append(f"topic_unanswered:{topic_cue}")
+    reasons.extend(
+        f"topic_unanswered:{topic_cue}"
+        for topic_cue, answer_cues in _PROMPT_TOPIC_KEYWORDS
+        if topic_cue in prompt and not any(ac in txt_norm for ac in answer_cues)
+    )
 
     canon = canonicalize_text(txt_norm)
     compact = compact_canonical(txt_norm)
     if case.expected_abstention:
-        for grp in case.required_reason_groups:
-            if grp and not any(compact_canonical(kw) in compact for kw in grp):
-                reasons.append(f"missing_abstention_reason_group:{'/'.join(grp)}")
+        reasons.extend(
+            f"missing_abstention_reason_group:{'/'.join(grp)}"
+            for grp in case.required_reason_groups
+            if grp and not any(compact_canonical(kw) in compact for kw in grp)
+        )
     else:
-        for req_tok in case.required_answer_tokens:
-            if not _answer_token_present(req_tok, canon, compact):
-                reasons.append(f"missing_required_answer_token:{req_tok}")
+        reasons.extend(
+            f"missing_required_answer_token:{req_tok}"
+            for req_tok in case.required_answer_tokens
+            if not _answer_token_present(req_tok, canon, compact)
+        )
 
     # 4. 无依据外部因果与关店确定性断言检查（放行“尚无任何证据表明…”“暂无证据表明…”保守陈述）
     grounded_case_text = " ".join(

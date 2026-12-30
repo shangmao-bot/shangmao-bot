@@ -68,7 +68,8 @@ def invoke(monkeypatch, capsys, tmp_path):
         content = output.read_text(encoding="utf-8") if output.is_file() else ""
         for item in ("secret-", "合成门店", "合成商品", "87654", "toliman_report", str(tmp_path)):
             assert item not in text + content
-        assert "groups" not in text and "batch_hash" not in text
+        assert "groups" not in text
+        assert "batch_hash" not in text
         return code, text
 
     return run
@@ -84,7 +85,8 @@ def test_blocked_group_counts_and_locations(tmp_path, invoke):
     _write_sales(tmp_path, rows)
     output = tmp_path / "evidence.json"
     code, text = invoke(output)
-    assert code == 2 and json.loads(text)["ok"] is False
+    assert code == 2
+    assert json.loads(text)["ok"] is False
     report = json.loads(output.read_text(encoding="utf-8"))
     assert report["status"] == "blocked"
     assert len(report["batch_hash"]) == 64
@@ -94,7 +96,8 @@ def test_blocked_group_counts_and_locations(tmp_path, invoke):
     (conflict,) = report["conflicts"]
     assert conflict["table"] == "sales_order_lines"
     assert conflict["reason"] == "missing_source_line"
-    assert conflict["documents"] == 73 and conflict["rows"] == 191
+    assert conflict["documents"] == 73
+    assert conflict["rows"] == 191
     assert len(conflict["groups"]) == 88
     assert conflict["groups"][:2] == [[1, 2], [3, 4, 5]]
     assert sorted(i for group in conflict["groups"] for i in group) == list(range(1, 192))
@@ -120,7 +123,8 @@ def test_three_identical_lines_cannot_be_released_by_reordering(tmp_path, invoke
         report = json.loads(output.read_text(encoding="utf-8"))
         (conflict,) = report["conflicts"]
         assert conflict["groups"] == [[1 + i, 2 + i, 3 + i]]
-        assert conflict["documents"] == 1 and conflict["rows"] == 3
+        assert conflict["documents"] == 1
+        assert conflict["rows"] == 3
 
 
 def test_refund_reference_counts_only(tmp_path, invoke):
@@ -170,15 +174,18 @@ def test_partial_cost_is_not_a_line_blocker(tmp_path, invoke):
     _write_sales(tmp_path, [sale, dict(sale, line_no="1", data_confidence="secret-flag")])
     output = tmp_path / "evidence.json"
     code, text = invoke(output)
-    assert code == 0 and json.loads(text)["ok"] is True
+    assert code == 0
+    assert json.loads(text)["ok"] is True
     report = json.loads(output.read_text(encoding="utf-8"))
-    assert report["status"] == "passed" and not report["conflicts"]
+    assert report["status"] == "passed"
+    assert not report["conflicts"]
     assert report["line_numbers"]["sales_order_lines"] == {"explicit": 2, "file_ordinal": 0}
     assert report["cost_evidence"] == {"financeCostAmount": 1, "unknown_source": 1}
     assert report["pending_cost_rows"] == 1
     original = output.read_bytes()
     code, text = invoke(output)
-    assert code == 2 and "已存在" in text
+    assert code == 2
+    assert "已存在" in text
     assert output.read_bytes() == original
 
 
@@ -190,7 +197,8 @@ def test_report_does_not_echo_contract_error(tmp_path, invoke):
     output = tmp_path / "evidence.json"
     assert invoke(output)[0] == 2
     report = json.loads(output.read_text(encoding="utf-8"))
-    assert report["status"] == "blocked" and report["reason"] == "invalid_bundle"
+    assert report["status"] == "blocked"
+    assert report["reason"] == "invalid_bundle"
 
 
 @pytest.mark.parametrize(
@@ -210,5 +218,6 @@ def test_evidence_only_for_readonly_zhoupu(tmp_path, invoke, system, flags, file
     (tmp_path / "reports").mkdir()
     output = tmp_path / filename
     code, text = invoke(output, system=system, flags=flags)
-    assert code == 2 and "--evidence-out" in text
+    assert code == 2
+    assert "--evidence-out" in text
     assert not output.exists()

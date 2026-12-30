@@ -62,7 +62,8 @@ def test_two_local_pages_and_evidence(business, as_role, seed, tmp_path, monkeyp
             3000,
             72000,
         )
-        assert settlement["fee_docs"] == ["F1"] and settlement["bank_docs"] == ["B1"]
+        assert settlement["fee_docs"] == ["F1"]
+        assert settlement["bank_docs"] == ["B1"]
     folder = tmp_path / "instance"
     init_instance(folder)
     monkeypatch.setenv("SMB_LOCAL_PASSWORD", "test-password")
@@ -74,18 +75,26 @@ def test_two_local_pages_and_evidence(business, as_role, seed, tmp_path, monkeyp
     html = client.get("/?page=inventory&selector=0007", auth=auth).text
     assert "S1" in client.get("/?route=城东线", auth=auth).text
     assert "sales_order%3AS1" not in client.get("/?route=城西线", auth=auth).text
-    assert "PR1" in html and "T1" in html and "库存差异" in html
+    assert "PR1" in html
+    assert "T1" in html
+    assert "库存差异" in html
     assert "PR1" not in client.get("/?page=inventory&selector=absent", auth=auth).text
     custom = folder / "pages/settlement.yaml"
     custom.write_text("title: 乙公司结算台账\nview: settlements\n")
     init_instance(folder)
     html = client.get("/?page=settlement&selector=PAYOUT1", auth=auth).text
-    assert "乙公司结算台账" in html and "72000" in html and "缺成本商品 1 项" in html
-    assert "未分配到商品" in html and "F1" in html
+    assert "乙公司结算台账" in html
+    assert "72000" in html
+    assert "缺成本商品 1 项" in html
+    assert "未分配到商品" in html
+    assert "F1" in html
     with seed.session() as s, s.begin():
         s.execute(text("DELETE FROM std_bank_receipts WHERE tenant_id=:t"), {"t": business})
     html = client.get("/?page=settlement&selector=PAYOUT1", auth=auth).text
-    assert "72000" not in html and "待核" in html and "75000" in html and "3000" in html
+    assert "72000" not in html
+    assert "待核" in html
+    assert "75000" in html
+    assert "3000" in html
 
 
 def test_rebate_applied_to_payable_only_once(seed):

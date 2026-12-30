@@ -39,7 +39,7 @@ def migration_engine(admin_engine):
                     assert db.scalar(text("SELECT current_database()")) == name
                     assert (
                         db.scalar(text("SELECT version_num FROM alembic_version"))
-                        == "0044_snapshot_editions"
+                        == "0046_wo72_wave3_return_cost_and_daily_rollup"
                     )
                 yield engine
         finally:
@@ -425,7 +425,8 @@ def test_0044_legacy_upgrade_recovers_after_new_full_and_keeps_multisource_isola
             import_package(s, lkl_partial)
         with rls_session(t, "boss-1", "boss", engine=app_eng, read_only=True) as s:
             ar_mix = balance_snapshot(s, t, date(2026, 11, 30), "ar")
-            assert ar_mix.current is None and ar_mix.scope == "partial"
+            assert ar_mix.current is None
+            assert ar_mix.scope == "partial"
 
         lkl_full = StandardPackage(
             tenant_id=t,
@@ -454,4 +455,112 @@ def test_0044_legacy_upgrade_recovers_after_new_full_and_keeps_multisource_isola
             assert customer_ar(s, t, [c1], date(2026, 11, 30))["bal"] == 10000
     finally:
         app_eng.dispose()
+        command.upgrade(cfg, "head")
+
+
+def test_0045_reversible_and_cost_state_hidden_from_sales(migration_engine):
+    """WO-71 0045 可逆，且 std_sales_order_lines.cost_state 绝不授权给 smb_sales。"""
+    admin_engine = migration_engine
+    cfg = _config()
+    try:
+        command.downgrade(cfg, "0044_snapshot_editions")
+        with admin_engine.connect() as db:
+            assert (
+                db.scalar(text("SELECT version_num FROM alembic_version"))
+                == "0044_snapshot_editions"
+            )
+            assert "cost_state" not in _columns(db, "std_sales_order_lines")
+            assert db.scalar(text("SELECT to_regclass('v_link_fulfillment')")) is not None
+        command.upgrade(cfg, "0045_wo71_qty_precision_and_cost_state")
+        with admin_engine.connect() as db:
+            assert (
+                db.scalar(text("SELECT version_num FROM alembic_version"))
+                == "0045_wo71_qty_precision_and_cost_state"
+            )
+            # cost_state 是成本状态字段，绝不授予 smb_sales SELECT
+            assert "cost_state" not in _columns(db, "std_sales_order_lines")
+            assert (
+                tuple(
+                    db.execute(
+                        text(
+                            "SELECT numeric_precision, numeric_scale"
+                            " FROM information_schema.columns"
+                            " WHERE table_schema='public' AND table_name='std_return_lines'"
+                            "   AND column_name='trade_qty'"
+                        )
+                    ).one()
+                )
+                == (18, 6)
+            )
+            assert db.scalar(text("SELECT to_regclass('v_link_fulfillment')")) is not None
+    finally:
+        command.upgrade(cfg, "head")
+
+
+def test_0046_reversible_and_rollup_sales_isolation(migration_engine):
+    """WO-72 0046 可逆；std_return_lines.erp_cost_amount_cents 与日汇总成本列绝不授权 smb_sales。"""
+    admin_engine = migration_engine
+    cfg = _config()
+    try:
+        command.downgrade(cfg, "0045_wo71_qty_precision_and_cost_state")
+        with admin_engine.connect() as db:
+            assert (
+                db.scalar(text("SELECT version_num FROM alembic_version"))
+                == "0045_wo71_qty_precision_and_cost_state"
+            )
+            assert db.scalar(text("SELECT to_regclass('rpt_daily_product_sales')")) is None
+            assert db.scalar(text("SELECT to_regclass('rpt_daily_store_sales')")) is None
+            assert db.scalar(text("SELECT to_regclass('rpt_rollup_dirty_marks')")) is None
+            assert db.scalar(text("SELECT to_regclass('rpt_rollup_state')")) is None
+        command.upgrade(cfg, "0046_wo72_wave3_return_cost_and_daily_rollup")
+        with admin_engine.connect() as db:
+            assert (
+                db.scalar(text("SELECT version_num FROM alembic_version"))
+                == "0046_wo72_wave3_return_cost_and_daily_rollup"
+            )
+            assert "erp_cost_amount_cents" not in _columns(db, "std_return_lines")
+            # 商品日汇总表跨全司聚合，严禁向 smb_sales 授予任何列权限
+            assert _columns(db, "rpt_daily_product_sales") == set()
+            sales_rollup_cols = _columns(db, "rpt_daily_store_sales")
+            assert {
+                "tenant_id",
+                "business_date",
+                "customer_id",
+                "route_name_key",
+                "gross_sales_dec",
+                "return_amount_dec",
+                "net_sales_dec",
+                "sale_order_count",
+            }.issubset(sales_rollup_cols)
+            for forbidden in (
+                "gp1_dec",
+                "covered_sales_dec",
+                "confirmed_cost_dec",
+                "missing_cost_rev_dec",
+                "covered_cost_rows",
+                "missing_cost_rows",
+            ):
+                assert forbidden not in sales_rollup_cols
+            for tbl in (
+                "rpt_daily_store_sales",
+                "rpt_daily_product_sales",
+                "rpt_rollup_dirty_marks",
+                "rpt_rollup_state",
+            ):
+                assert db.scalar(
+                    text(
+                        "SELECT relforcerowsecurity AND relrowsecurity"
+                        " FROM pg_class WHERE oid = to_regclass(:t)"
+                    ),
+                    {"t": tbl},
+                )
+            # 确认 0046 头部 std_sales_orders 仍保留 UNIQUE (tenant_id, doc_no) 约束（关闭 P1-8）
+            uniq_defs = db.scalars(
+                text(
+                    "SELECT pg_get_constraintdef(oid) FROM pg_constraint"
+                    " WHERE conrelid = 'public.std_sales_orders'::regclass AND contype = 'u'"
+                )
+            ).all()
+            assert any("UNIQUE (tenant_id, doc_no)" in str(u) for u in uniq_defs)
+    finally:
         command.upgrade(cfg, "head")

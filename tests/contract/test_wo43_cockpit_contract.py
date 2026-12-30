@@ -232,7 +232,8 @@ def test_wo43_readonly_route_and_order_taker_derivation_with_zero_db_writes(
     r_proc_all = boss_client.get("/api/workbench/procurement", params=q, headers=bh)
     assert r_proc_all.status_code == 200
     k_all = r_proc_all.json()["data"]["kpi"]
-    assert k_all["stockout_risk"] == 1 and k_all["overstock_risk"] == 1
+    assert k_all["stockout_risk"] == 1
+    assert k_all["overstock_risk"] == 1
 
     r_proc_wh1 = boss_client.get(
         "/api/workbench/procurement",
@@ -255,4 +256,5 @@ def test_wo43_readonly_route_and_order_taker_derivation_with_zero_db_writes(
         cnt_d = s.scalar(
             text("SELECT COUNT(*) FROM ont_dimension_nodes WHERE tenant_id = :t"), {"t": t}
         )
-        assert cnt_a == 0 and cnt_d == 0
+        assert cnt_a == 0
+        assert cnt_d == 0

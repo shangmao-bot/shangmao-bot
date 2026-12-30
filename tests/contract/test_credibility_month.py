@@ -53,13 +53,11 @@ def test_two_trading_days_cannot_freeze_a_month(seed):
     with seed.session() as s:
         _two_days(s, t)
         cov = return_coverage_for_period(s, t, **NOV)
-        assert cov["complete"] and not cov["comparable"]
-        try:
-            value = freeze_period(s, t, "net_sales", MONTH, cutoff_at=CUTOFF, **NOV)
-        except ValueError as exc:
-            assert "2026-11-03" in str(exc) and "sales_lines" in str(exc)
-        else:
-            raise AssertionError(f"仅两天却冻结整月 {value} 分")
+        assert cov["complete"]
+        assert not cov["comparable"]
+        with pytest.raises(ValueError, match="2026-11-03") as exc_info:
+            freeze_period(s, t, "net_sales", MONTH, cutoff_at=CUTOFF, **NOV)
+        assert "sales_lines" in str(exc_info.value)
 
 
 def test_legacy_partial_freeze_and_balanced_voucher(seed, as_role):
@@ -85,7 +83,9 @@ def test_empty_zeros_do_not_mean_signed_off(seed):
         r = run_reconciliation(s, seed.tenant_id, **NOV, **ZERO)
         assert not r.all_matched, r
         assert len(r.checks) == 3, r.checks
-        assert not r.numeric_match and not r.evidence_complete and not r.can_sign_off
+        assert not r.numeric_match
+        assert not r.evidence_complete
+        assert not r.can_sign_off
         assert r.internal_gross_profit_one_cents == 0
 
 
@@ -177,7 +177,8 @@ def test_month_gate_controls(seed, as_role, case):
         if case in ("ok", "check_again"):
             assert g.status == "passed", g
             mismatch = _gate(s, t, reported_net_sales_cents=2999)
-            assert mismatch.status == "failed" and "1 分" in mismatch.detail
+            assert mismatch.status == "failed"
+            assert "1 分" in mismatch.detail
         elif case in ("diff", "imbalance"):
             assert g.status == "failed", g
             assert ("net_sales 1 分" if case == "diff" else "C1") in g.detail
@@ -302,17 +303,20 @@ def test_external_checks_are_independent(seed, as_role, case):
         if case in fields:
             args[fields[case]] = 1
         r = run_reconciliation(s, t, **NOV, **args)
-        assert len(r.checks) == 3 and r.internal_gross_profit_one_cents == 0
+        assert len(r.checks) == 3
+        assert r.internal_gross_profit_one_cents == 0
         assert r.can_sign_off == (case == "zero"), r
         assert r.evidence_complete == (case == "zero" or case in fields), r
         if case in fields:
             assert [(c.name, c.diff_cents) for c in r.checks if not c.matched] == [(case, -1)]
         elif case == "zero":
-            assert r.numeric_match and r.all_matched
+            assert r.numeric_match
+            assert r.all_matched
         else:
             assert sum(not c.can_sign_off for c in r.checks) == 1, r
             if case == "cost":
-                assert r.missing_cost_skus == 1 and not r.checks[1].evidence_complete
+                assert r.missing_cost_skus == 1
+                assert not r.checks[1].evidence_complete
 
 
 @pytest.mark.parametrize("cutoff", ["2026-11-30T23:59:59+08:00", "2026-12-01T00:00:00Z"])
@@ -352,7 +356,8 @@ def test_post_close_return_needs_disclosure_and_new_control(seed, as_role):
         for metric, old, new in [("net_sales", 3000, 2000), ("gross_profit_one", 1200, 800)]:
             change = recalc_and_disclose(s, t, metric, MONTH, **NOV)
             assert (change.old_value_cents, change.new_value_cents) == (old, new)
-            assert change.changed_doc_refs == ["return:RETURN-NOV"] and change.disclosed
+            assert change.changed_doc_refs == ["return:RETURN-NOV"]
+            assert change.disclosed
             assert recalc_and_disclose(s, t, metric, MONTH, **NOV) is None
         s.commit()
     with as_role(t, "boss", "boss") as s:
@@ -397,10 +402,13 @@ def test_missing_cost_kept_in_frozen_trace_but_no_acceptance(seed, as_role):
             WHERE tenant_id=:t AND metric_name='gross_profit_one'"""),
             {"t": t},
         )
-        assert meta["missing_cost_lines"] == 1 and meta["all_cost_missing"] is True
-        assert meta["excluded_revenue_cents"] == 2000 and meta["covered_cost_lines"] == 0
+        assert meta["missing_cost_lines"] == 1
+        assert meta["all_cost_missing"] is True
+        assert meta["excluded_revenue_cents"] == 2000
+        assert meta["covered_cost_lines"] == 0
         s.commit()
     with as_role(t, "fin", "finance") as s:
         _voucher(s, t)
         g = _gate(s, t)
-        assert g.status == "insufficient_data" and "毛利一" in g.detail
+        assert g.status == "insufficient_data"
+        assert "毛利一" in g.detail

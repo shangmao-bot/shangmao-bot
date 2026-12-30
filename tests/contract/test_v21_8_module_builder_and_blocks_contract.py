@@ -137,7 +137,8 @@ def test_v218_new_blocks_rbac_and_zero_false_pending(
             cache, DATASET_CATALOG["fulfillment.inventory_moves"], "data_table", {"limit": 10}
         )
         assert mv_avail.status == "ready"
-        assert mv_tbl.kind == "data_table" and len(mv_tbl.rows) == 2
+        assert mv_tbl.kind == "data_table"
+        assert len(mv_tbl.rows) == 2
         assert mv_raw["rows"][0]["product_display"] == "合成大豆油5L"
 
         _, _, mv_kpi, mv_k_avail = project_dataset(
@@ -163,12 +164,14 @@ def test_v218_new_blocks_rbac_and_zero_false_pending(
         _, _, ar_hbar, ar_avail = project_dataset(
             cache, DATASET_CATALOG["finance.ar_top_balances"], "hbar", {"limit": 10}
         )
-        assert ar_avail.status == "ready" and len(ar_hbar.rows) == 1
+        assert ar_avail.status == "ready"
+        assert len(ar_hbar.rows) == 1
 
         _, _, gap_pl, gap_avail = project_dataset(
             cache, DATASET_CATALOG["fulfillment.gap_funnel"], "kpi_strip", {}
         )
-        assert gap_avail.status == "locked" and gap_pl.kind == "locked"
+        assert gap_avail.status == "locked"
+        assert gap_pl.kind == "locked"
 
     # 2. ops 可读库存盈亏积木且零敏感键泄露，但严禁读取费用回单积木；sales 均禁止
     with rls_session(tid, "ops-1", "ops", engine=app_engine) as s:
@@ -202,6 +205,7 @@ def test_v218_frontend_builder_scroll_and_unauth_redirect_guard() -> None:
     mr_src = (static_dir / "module_renderer.js").read_text(encoding="utf-8")
     app_src = (static_dir / "app.js").read_text(encoding="utf-8")
 
-    assert "scrollToPreview" in mb_src and "scrollIntoView" in mb_src
+    assert "scrollToPreview" in mb_src
+    assert "scrollIntoView" in mb_src
     assert "部分口径待核" not in mr_src
     assert "redirectToLoginIfUnauth" in app_src

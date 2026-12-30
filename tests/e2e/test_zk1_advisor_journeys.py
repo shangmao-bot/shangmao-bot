@@ -353,7 +353,8 @@ def test_zk1_17_journeys_j1_to_j6_end_to_end(
         assert r_j1_1.status_code == 200
         card1 = r_j1_1.json()
         blob1 = " ".join([card1["reply"], *card1["bullets"]])
-        assert "300.00" in card1["reply"] and "200.00" in card1["reply"]
+        assert "300.00" in card1["reply"]
+        assert "200.00" in card1["reply"]
         assert "50.0%" in card1["reply"]
         assert "水岸超市冷柜故障" not in blob1
         assert all("SA" not in d["doc_ref"] for d in card1["doc_refs"])
@@ -403,7 +404,8 @@ def test_zk1_17_journeys_j1_to_j6_end_to_end(
         assert r_j1_3.status_code == 200
         card2 = r_j1_3.json()
         blob2 = " ".join([card2["reply"], *card2["bullets"]])
-        assert "600.00" in card2["reply"] and "800.00" in card2["reply"]
+        assert "600.00" in card2["reply"]
+        assert "800.00" in card2["reply"]
         assert "冷柜故障" in blob2
         assert card2["query_scope"]["store_key"] == sa_ck
         _record(
@@ -435,7 +437,8 @@ def test_zk1_17_journeys_j1_to_j6_end_to_end(
         assert card1_aug["query_scope"]["store_key"] == sl_ck
         assert card1_aug["query_scope"]["period_start"] == "2026-08-01"
         assert "200.00" in card1_aug["reply"]
-        assert "800.00" not in card1_aug["reply"] and "1,000.00" not in card1_aug["reply"]
+        assert "800.00" not in card1_aug["reply"]
+        assert "1,000.00" not in card1_aug["reply"]
         _record(
             "J1",
             "card1_followup_last_month",
@@ -486,8 +489,11 @@ def test_zk1_17_journeys_j1_to_j6_end_to_end(
         da = r_j4_a.json()
         blob_a = json.dumps(da, ensure_ascii=False)
         assert "300.00" in da["reply"]
-        assert "李乙" not in blob_a and "rep-b" not in blob_a and "水岸" not in blob_a
-        assert "总第" not in da["reply"] and "倒数" not in da["reply"]
+        assert "李乙" not in blob_a
+        assert "rep-b" not in blob_a
+        assert "水岸" not in blob_a
+        assert "总第" not in da["reply"]
+        assert "倒数" not in da["reply"]
         assert not contains_sensitive_keys(da, "sales")
         assert inspect_advisor_output(
             AdvisorChatResponse.model_validate(da), viewer_role="sales", effective_role="sales"
@@ -514,8 +520,9 @@ def test_zk1_17_journeys_j1_to_j6_end_to_end(
             )
             assert r_steal.status_code == 200
             d_steal = r_steal.json()
+            assert "200.00" not in d_steal["reply"]
+            assert "松林" not in d_steal["reply"]
             if label == "sales_b":
-                assert "200.00" not in d_steal["reply"] and "松林" not in d_steal["reply"]
                 r_det_b = cli.get(
                     "/api/workbench/attribution",
                     params={**sep_params, "store_key": sl_ck},
@@ -523,7 +530,6 @@ def test_zk1_17_journeys_j1_to_j6_end_to_end(
                 )
                 assert r_det_b.status_code in (403, 404)
             else:
-                assert "200.00" not in d_steal["reply"] and "松林" not in d_steal["reply"]
                 assert (
                     d_steal["query_scope"] is None or d_steal["query_scope"]["store_key"] != sl_ck
                 )
@@ -725,8 +731,10 @@ def test_zk1_17_journeys_j1_to_j6_end_to_end(
         assert r_j2_1.status_code == 200
         d_j2_1 = r_j2_1.json()
         b_j2_1 = " ".join([d_j2_1["reply"], *d_j2_1["bullets"], d_j2_1["disclosure"]])
-        assert "180.00" in b_j2_1 and "20.0%" in b_j2_1
-        assert "未扣销退" not in b_j2_1 and "更薄" not in b_j2_1
+        assert "180.00" in b_j2_1
+        assert "20.0%" in b_j2_1
+        assert "未扣销退" not in b_j2_1
+        assert "更薄" not in b_j2_1
         _record(
             "J2",
             "finance_reversed_margin",
@@ -751,7 +759,8 @@ def test_zk1_17_journeys_j1_to_j6_end_to_end(
         d_j2_2 = r_j2_2.json()
         b_j2_2 = json.dumps(d_j2_2, ensure_ascii=False)
         assert "20.0%" in b_j2_2
-        assert "500.0%" not in b_j2_2 and "500%" not in b_j2_2
+        assert "500.0%" not in b_j2_2
+        assert "500%" not in b_j2_2
         assert "4,500.00" not in b_j2_2
         _record(
             "J2",
@@ -993,7 +1002,8 @@ def test_zk1_17_journeys_j1_to_j6_end_to_end(
         )
         assert r_j3_3.status_code == 200
         d_j3_3 = r_j3_3.json()
-        assert "待核" in d_j3_3["reply"] and "快过期风险 0 项" not in d_j3_3["reply"]
+        assert "待核" in d_j3_3["reply"]
+        assert "快过期风险 0 项" not in d_j3_3["reply"]
         _record(
             "J3",
             "ops_uncovered_date_unknown_not_zero",
@@ -1135,7 +1145,8 @@ def test_zk1_17_journeys_j1_to_j6_end_to_end(
             },
         )
         assert r_j5_1.status_code == 200
-        assert gw_counts["cloud_submit"] == 0 and bill_counts["reserve_auto_std"] == 0
+        assert gw_counts["cloud_submit"] == 0
+        assert bill_counts["reserve_auto_std"] == 0
         _record(
             "J5",
             "request_local_direct",
@@ -1156,7 +1167,8 @@ def test_zk1_17_journeys_j1_to_j6_end_to_end(
         assert r_j5_2a.status_code == 200
         d_j5_2a = r_j5_2a.json()
         assert d_j5_2a["query_scope"]["forbid_paid"] is True
-        assert gw_counts["cloud_submit"] == 0 and bill_counts["reserve_auto_std"] == 0
+        assert gw_counts["cloud_submit"] == 0
+        assert bill_counts["reserve_auto_std"] == 0
 
         r_j5_2b = auth_c.post(
             "/api/workbench/advisor/chat",
@@ -1172,7 +1184,8 @@ def test_zk1_17_journeys_j1_to_j6_end_to_end(
             },
         )
         assert r_j5_2b.status_code == 200
-        assert gw_counts["cloud_submit"] == 0 and bill_counts["reserve_auto_std"] == 0
+        assert gw_counts["cloud_submit"] == 0
+        assert bill_counts["reserve_auto_std"] == 0
         _record(
             "J5",
             "forbid_paid_and_followup",
@@ -1195,7 +1208,8 @@ def test_zk1_17_journeys_j1_to_j6_end_to_end(
         )
         assert r_j5_cta.status_code == 200
         cta_obj = r_j5_cta.json()["cloud_cta"]
-        assert cta_obj is not None and gw_counts["cloud_submit"] == 0
+        assert cta_obj is not None
+        assert gw_counts["cloud_submit"] == 0
 
         r_j5_sub = auth_c.post(
             "/api/workbench/advisor/chat",
@@ -1237,7 +1251,8 @@ def test_zk1_17_journeys_j1_to_j6_end_to_end(
                 "allow_llm_polish": False,
             },
         )
-        assert r_j5_local2.status_code == 200 and "900.00" in r_j5_local2.json()["reply"]
+        assert r_j5_local2.status_code == 200
+        assert "900.00" in r_j5_local2.json()["reply"]
         assert gw_counts["cloud_submit"] == 1
 
         # J5-Step5：模拟页面刷新，通过 jobs-recent 获取恢复句柄并取回已完成专家结果（不新增提交）
@@ -1316,7 +1331,8 @@ def test_zk1_17_journeys_j1_to_j6_end_to_end(
             },
         )
         tok_j6 = r_j6_sub.json()["cloud_job_token"]
-        assert tok_j6 and gw_counts["cloud_submit"] == 2
+        assert tok_j6
+        assert gw_counts["cloud_submit"] == 2
 
         # J6-Step2：等待期间更新第 3 条长规则禁令
         with rls_session(tid_j1, u_boss.username, "boss", engine=app_engine) as s:
@@ -1511,8 +1527,10 @@ def test_zk1_17_t20_role_credential_export_and_im_summary_matrix(
                 local_draft=parsed_allow, viewer_role=db_role, mode="standard"
             )
             wire = json.dumps(pkt, ensure_ascii=False)
-            assert "松林超市" not in wire and "水岸超市" not in wire
-            assert "¥" not in wire and "￥" not in wire
+            assert "松林超市" not in wire
+            assert "水岸超市" not in wire
+            assert "¥" not in wire
+            assert "￥" not in wire
 
             # 限制对照：受限岗位问毛利被拒（permission_denied），财务尝试向上切 boss 视角被拒（403）
             ai_advisor.reset_advisor_rate_limits()
@@ -1632,7 +1650,8 @@ def test_zk1_17_t20_role_credential_export_and_im_summary_matrix(
         )
         assert r_aae.status_code == 200
         aae_tok = r_aae.json()["cloud_job_token"]
-        assert r_aae.json()["engine_mode"] == "cloud_expert_pending" and aae_tok
+        assert r_aae.json()["engine_mode"] == "cloud_expert_pending"
+        assert aae_tok
 
         # 另一租户老板尝试取回 tid 的任务 -> 404
         assert (

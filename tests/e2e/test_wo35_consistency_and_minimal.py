@@ -184,7 +184,8 @@ def test_anyang_all_surfaces_consistent_and_two_day_mixed_batch(
             cutoff_at="2026-10-12 21:00",
         )
         assert "待核" in ans.text
-        assert "2026-10-05" in ans.text and "2026-10-12" in ans.text
+        assert "2026-10-05" in ans.text
+        assert "2026-10-12" in ans.text
         assert "68.00" in ans.text
 
     # 驾驶舱 4 个视角统一验证

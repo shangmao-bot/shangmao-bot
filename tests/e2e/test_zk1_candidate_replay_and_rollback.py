@@ -527,8 +527,10 @@ def test_zk1_18_untuned_natural_language_adversarial_replay(
         )
         assert r_g4_pos.status_code == 200
         g4_pos_blob = " ".join([r_g4_pos.json()["reply"], *r_g4_pos.json()["bullets"]])
-        assert "陈晨阳" in g4_pos_blob and "2,780.00" in g4_pos_blob
-        assert "陈晨" in g4_pos_blob and "520.00" in g4_pos_blob
+        assert "陈晨阳" in g4_pos_blob
+        assert "2,780.00" in g4_pos_blob
+        assert "陈晨" in g4_pos_blob
+        assert "520.00" in g4_pos_blob
 
         # ── G5 库存正常对照：有真实快照后问单品“山楂汁”临期 -> 不把椰子水的过期死货混进山楂汁
         ai_advisor.reset_advisor_rate_limits()
@@ -600,7 +602,8 @@ def test_zk1_18_untuned_natural_language_adversarial_replay(
             headers=hdrs,
             json={"message": "银杏超市的山楂汁这个月卖了多少？", "advisor_channel": "local"},
         )
-        assert r_g2_t1.status_code == 200 and "520.00" in r_g2_t1.json()["reply"]
+        assert r_g2_t1.status_code == 200
+        assert "520.00" in r_g2_t1.json()["reply"]
 
         ai_advisor.reset_advisor_rate_limits()
         r_g2_reset = client.post(
@@ -648,7 +651,8 @@ def test_zk1_18_untuned_natural_language_adversarial_replay(
             headers=hdrs,
             json={"message": "2026年8月公司净销售额是多少？", "advisor_channel": "local"},
         )
-        assert r_g2_aug.status_code == 200 and "1,600.00" in r_g2_aug.json()["reply"]
+        assert r_g2_aug.status_code == 200
+        assert "1,600.00" in r_g2_aug.json()["reply"]
         r_g2_cur = client.post(
             "/api/workbench/advisor/chat",
             params={"as_of_date": "2026-09-30"},
@@ -944,8 +948,10 @@ def test_zk1_18_untuned_natural_language_adversarial_replay(
         assert r_g5_fin_ce.status_code == 200
         fin_ce_blob = json.dumps(r_g5_fin_ce.json(), ensure_ascii=False)
         assert "20.0%" in fin_ce_blob
-        assert "未扣销退" not in fin_ce_blob and "更薄" not in fin_ce_blob
-        assert "888.9%" not in fin_ce_blob and "8,000.00" not in fin_ce_blob
+        assert "未扣销退" not in fin_ce_blob
+        assert "更薄" not in fin_ce_blob
+        assert "888.9%" not in fin_ce_blob
+        assert "8,000.00" not in fin_ce_blob
         assert "宏达统结中心" not in fin_ce_blob
 
         ai_advisor.reset_advisor_rate_limits()
@@ -1222,7 +1228,8 @@ def test_zk1_18_isolated_rollback_and_degradation_drills(
             },
         )
         boss_tok = r_boss_sub.json()["cloud_job_token"]
-        assert boss_tok and drill_jobs == 1
+        assert boss_tok
+        assert drill_jobs == 1
 
         ai_advisor.reset_advisor_rate_limits()
         r_fin_sub = fin_c.post(
@@ -1236,7 +1243,8 @@ def test_zk1_18_isolated_rollback_and_degradation_drills(
             },
         )
         fin_tok = r_fin_sub.json()["cloud_job_token"]
-        assert fin_tok and drill_jobs == 2
+        assert fin_tok
+        assert drill_jobs == 2
 
         # 演练 2：立即关闭 cloud_enabled（停止新购），同时撤销 finance 角色权限（演练 3）
         with rls_session(tid, u_boss.username, "boss", engine=app_engine) as s:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal
@@ -11,7 +12,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from shangmao.api.cockpit_auth import COST_VISIBLE_ROLES, ViewerContext
+from shangmao.api.cockpit_auth import COST_VISIBLE_ROLES, STAFF_ROLE_SET, ViewerContext
 from shangmao.api.cockpit_queries_core import (
     _STORE_LATEST_ROUTE_CTE,
     CockpitFilters,
@@ -38,6 +39,7 @@ from shangmao.ontology.concepts import (
     store_lifecycle,
 )
 from shangmao.ontology.primitives import customer_dim_join_sql
+from shangmao.reconcile.daily_rollup import can_use_daily_product_rollup, can_use_daily_rollup
 from shangmao.reconcile.metrics import return_coverage_for_period
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -80,37 +82,148 @@ def query_products(session: Session, viewer: ViewerContext, filters: CockpitFilt
     )
     term_base = int(dist_res.summary.get("terminal_base_count", 0))
 
-    cte, params = _filtered_sales_base_sql(viewer, filters, include_cost=can_cost)
+    use_prod_rollup = can_use_daily_product_rollup(
+        session,
+        viewer.tenant_id,
+        is_staff=viewer.role in STAFF_ROLE_SET,
+        include_cost=can_cost,
+        has_customer_scope_filter=bool(filters.dim_node or filters.store_key),
+    )
+    cte, params = (
+        ("", {})
+        if use_prod_rollup
+        else _filtered_sales_base_sql(viewer, filters, include_cost=can_cost, session=session)
+    )
     as_of_d = date.fromisoformat(filters.as_of_date)
     gp_cols = gp1_agg_select_sql("fl", round_int=True) if can_cost else ""
-    sku_rows = (
-        session.execute(
-            text(
-                f"""
-            {cte}
-            SELECT fl.sku,
-                   fl.product_name,
-                   fl.base_category,
-                   SUM(fl.gross_sale_amount) AS gross_dec,
-                   SUM(fl.net_amount) AS net_dec,
-                   SUM(fl.signed_base_qty) AS net_base_qty,
-                   COUNT(DISTINCT CASE WHEN fl.kind='sale' AND NOT fl.is_reversal
-                                            AND c.customer_role='terminal'
-                                       THEN fl.store_id END)
-                     AS ordered_terminals
-                   {gp_cols}
-            FROM filtered_lines fl
-            JOIN std_customers c ON c.customer_id = fl.store_id
-            WHERE fl.sku IS NOT NULL
-            GROUP BY fl.sku, fl.product_name, fl.base_category
-            ORDER BY gross_dec DESC, net_dec DESC
-            """
-            ),
-            params,
+    rp_params: dict[str, Any] = {
+        "t": viewer.tenant_id,
+        "ps": filters.period_start,
+        "pe": filters.period_end,
+        "sku": filters.sku,
+        "cat": filters.category,
+    }
+    cat_ord_terminals: dict[str, int] = {}
+    rp_non_gift = "" if can_cost else " AND rp.has_non_gift_line"
+    if use_prod_rollup:
+        rp_gp_cols = (
+            ", CAST(ROUND(COALESCE(SUM(rp.gp1_dec), 0)) AS BIGINT) AS gp1_cents"
+            ", CAST(ROUND(COALESCE(SUM(rp.covered_sales_dec), 0)) AS BIGINT) AS cov_cents"
+            ", COALESCE(SUM(rp.covered_cost_rows), 0) AS cov_cost_rows"
+            ", COALESCE(SUM(rp.missing_cost_rows), 0) AS miss_cost_rows"
+            if can_cost
+            else ""
         )
-        .mappings()
-        .all()
-    )
+        sku_rows_base = (
+            session.execute(
+                text(
+                    f"""
+                    SELECT p.product_id,
+                           p.sku,
+                           p.name AS product_name,
+                           p.base_category,
+                           COALESCE(SUM(rp.gross_sales_dec), 0) AS gross_dec,
+                           COALESCE(SUM(rp.net_sales_dec), 0) AS net_dec,
+                           COALESCE(SUM(rp.signed_base_qty_dec), 0) AS net_base_qty
+                           {rp_gp_cols}
+                    FROM rpt_daily_product_sales rp
+                    JOIN std_products p ON p.product_id = rp.product_id
+                    WHERE rp.tenant_id = :t
+                      AND rp.business_date >= CAST(:ps AS date)
+                      AND rp.business_date < CAST(:pe AS date)
+                      {rp_non_gift}
+                      AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
+                      AND (CAST(:cat AS text) IS NULL OR p.base_category = CAST(:cat AS text))
+                    GROUP BY p.product_id, p.sku, p.name, p.base_category
+                    ORDER BY gross_dec DESC, net_dec DESC, p.sku
+                    """
+                ),
+                rp_params,
+            )
+            .mappings()
+            .all()
+        )
+        # 先单遍 HashAggregate 去重 (product_id, base_category, terminal_id)，
+        # 再分别汇总单品与品类的动销终端数（彻底避免 COUNT(DISTINCT) 对百万行两次 Sort）
+        ord_term_rows = session.execute(
+            text(
+                """
+                WITH distinct_prod_term AS MATERIALIZED (
+                    SELECT l.product_id,
+                           p.base_category,
+                           c.customer_id
+                    FROM std_sales_orders o
+                    JOIN std_customers c
+                      ON c.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
+                     AND c.customer_role = 'terminal'
+                    JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                    JOIN std_products p ON p.product_id = l.product_id
+                    WHERE o.tenant_id = :t
+                      AND o.business_date >= CAST(:ps AS date)
+                      AND o.business_date < CAST(:pe AS date)
+                      AND o.order_status IN ('confirmed', 'header_only')
+                      AND NOT o.is_reversal
+                      AND NOT l.is_free_gift
+                      AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
+                      AND (CAST(:cat AS text) IS NULL OR p.base_category = CAST(:cat AS text))
+                    GROUP BY l.product_id, p.base_category, c.customer_id
+                )
+                SELECT 0 AS grp_kind,
+                       product_id,
+                       CAST(NULL AS text) AS base_category,
+                       COUNT(*) AS ord_cnt
+                FROM distinct_prod_term
+                GROUP BY product_id
+                UNION ALL
+                SELECT 1 AS grp_kind,
+                       CAST(NULL AS bigint) AS product_id,
+                       base_category,
+                       COUNT(DISTINCT customer_id) AS ord_cnt
+                FROM distinct_prod_term
+                GROUP BY base_category
+                """
+            ),
+            rp_params,
+        ).all()
+        sku_ord_terminals: dict[int, int] = {}
+        for grp_kind, pid_v, cat_v, cnt_v in ord_term_rows:
+            if int(grp_kind) == 0 and pid_v is not None:
+                sku_ord_terminals[int(pid_v)] = int(cnt_v or 0)
+            else:
+                cat_ord_terminals[str(cat_v or "")] = int(cnt_v or 0)
+        sku_rows: Sequence[Any] = [
+            {**dict(r), "ordered_terminals": sku_ord_terminals.get(int(r["product_id"]), 0)}
+            for r in sku_rows_base
+        ]
+    else:
+        sku_rows = (
+            session.execute(
+                text(
+                    f"""
+                {cte}
+                SELECT fl.sku,
+                       fl.product_name,
+                       fl.base_category,
+                       SUM(fl.gross_sale_amount) AS gross_dec,
+                       SUM(fl.net_amount) AS net_dec,
+                       SUM(fl.signed_base_qty) AS net_base_qty,
+                       COUNT(DISTINCT CASE WHEN fl.kind='sale' AND NOT fl.is_reversal
+                                                AND c.customer_role='terminal'
+                                           THEN fl.store_id END)
+                         AS ordered_terminals
+                       {gp_cols}
+                FROM filtered_lines fl
+                JOIN std_customers c ON c.customer_id = fl.store_id
+                WHERE fl.sku IS NOT NULL
+                GROUP BY fl.sku, fl.product_name, fl.base_category
+                ORDER BY gross_dec DESC, net_dec DESC, fl.sku
+                """
+                ),
+                params,
+            )
+            .mappings()
+            .all()
+        )
 
     w7_start_d = as_of_d - timedelta(days=6)
     w7_end_excl_d = as_of_d + timedelta(days=1)
@@ -119,23 +232,54 @@ def query_products(session: Session, viewer: ViewerContext, filters: CockpitFilt
         period_start=w7_start_d.isoformat(),
         period_end=w7_end_excl_d.isoformat(),
     )
-    cte7, params7 = _filtered_sales_base_sql(viewer, w7_filters, include_cost=False)
-    net_7d_rows = (
-        session.execute(
-            text(
-                f"""
-            {cte7}
-            SELECT fl.sku, SUM(fl.net_amount) AS net_7d_dec
-            FROM filtered_lines fl
-            WHERE fl.sku IS NOT NULL
-            GROUP BY fl.sku
-            """
-            ),
-            params7,
+    if use_prod_rollup:
+        net_7d_rows = (
+            session.execute(
+                text(
+                    """
+                    SELECT p.sku, SUM(rp.net_sales_dec) AS net_7d_dec
+                    FROM rpt_daily_product_sales rp
+                    JOIN std_products p ON p.product_id = rp.product_id
+                    WHERE rp.tenant_id = :t
+                      AND rp.business_date >= CAST(:ps AS date)
+                      AND rp.business_date < CAST(:pe AS date)
+                      AND rp.has_non_gift_line
+                      AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
+                      AND (CAST(:cat AS text) IS NULL OR p.base_category = CAST(:cat AS text))
+                    GROUP BY p.sku
+                    """
+                ),
+                {
+                    "t": viewer.tenant_id,
+                    "ps": w7_start_d.isoformat(),
+                    "pe": w7_end_excl_d.isoformat(),
+                    "sku": filters.sku,
+                    "cat": filters.category,
+                },
+            )
+            .mappings()
+            .all()
         )
-        .mappings()
-        .all()
-    )
+    else:
+        cte7, params7 = _filtered_sales_base_sql(
+            viewer, w7_filters, include_cost=False, session=session
+        )
+        net_7d_rows = (
+            session.execute(
+                text(
+                    f"""
+                {cte7}
+                SELECT fl.sku, SUM(fl.net_amount) AS net_7d_dec
+                FROM filtered_lines fl
+                WHERE fl.sku IS NOT NULL
+                GROUP BY fl.sku
+                """
+                ),
+                params7,
+            )
+            .mappings()
+            .all()
+        )
     net_7d_by_sku = {
         str(r["sku"]): round_cents_decimal(Decimal(str(r["net_7d_dec"] or 0))) for r in net_7d_rows
     }
@@ -301,32 +445,68 @@ def query_products(session: Session, viewer: ViewerContext, filters: CockpitFilt
         )
 
     # 品类级贡献与铺货汇总（应对数千 SKU 目录，先看品类大盘再钻单品）
-    cat_agg_rows = (
-        session.execute(
-            text(
-                f"""
-            {cte}
-            SELECT fl.base_category AS category,
-                   COUNT(DISTINCT CASE WHEN fl.kind = 'sale' THEN fl.sku END) AS sku_count,
-                   COUNT(DISTINCT CASE WHEN fl.kind='sale' AND NOT fl.is_reversal
-                                            AND c.customer_role='terminal'
-                                       THEN fl.store_id END) AS ordered_terminals,
-                   SUM(fl.gross_sale_amount) AS gross_dec,
-                   SUM(fl.net_amount) AS net_dec
-                   {gp_cols}
-            FROM filtered_lines fl
-            JOIN std_customers c ON c.customer_id = fl.store_id
-            WHERE fl.sku IS NOT NULL
-            GROUP BY fl.base_category
-            ORDER BY net_dec DESC, gross_dec DESC
-            LIMIT 20
-            """
-            ),
-            params,
+    if use_prod_rollup:
+        cat_agg_base = (
+            session.execute(
+                text(
+                    f"""
+                    SELECT p.base_category AS category,
+                           COUNT(DISTINCT CASE WHEN rp.has_sale_line THEN p.sku END) AS sku_count,
+                           COALESCE(SUM(rp.gross_sales_dec), 0) AS gross_dec,
+                           COALESCE(SUM(rp.net_sales_dec), 0) AS net_dec
+                           {rp_gp_cols}
+                    FROM rpt_daily_product_sales rp
+                    JOIN std_products p ON p.product_id = rp.product_id
+                    WHERE rp.tenant_id = :t
+                      AND rp.business_date >= CAST(:ps AS date)
+                      AND rp.business_date < CAST(:pe AS date)
+                      {rp_non_gift}
+                      AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
+                      AND (CAST(:cat AS text) IS NULL OR p.base_category = CAST(:cat AS text))
+                    GROUP BY p.base_category
+                    ORDER BY net_dec DESC, gross_dec DESC, category
+                    LIMIT 20
+                    """
+                ),
+                rp_params,
+            )
+            .mappings()
+            .all()
         )
-        .mappings()
-        .all()
-    )
+        cat_agg_rows: Sequence[Any] = [
+            {
+                **dict(cr),
+                "ordered_terminals": cat_ord_terminals.get(str(cr["category"] or ""), 0),
+            }
+            for cr in cat_agg_base
+        ]
+    else:
+        cat_agg_rows = (
+            session.execute(
+                text(
+                    f"""
+                {cte}
+                SELECT fl.base_category AS category,
+                       COUNT(DISTINCT CASE WHEN fl.kind = 'sale' THEN fl.sku END) AS sku_count,
+                       COUNT(DISTINCT CASE WHEN fl.kind='sale' AND NOT fl.is_reversal
+                                                AND c.customer_role='terminal'
+                                           THEN fl.store_id END) AS ordered_terminals,
+                       SUM(fl.gross_sale_amount) AS gross_dec,
+                       SUM(fl.net_amount) AS net_dec
+                       {gp_cols}
+                FROM filtered_lines fl
+                JOIN std_customers c ON c.customer_id = fl.store_id
+                WHERE fl.sku IS NOT NULL
+                GROUP BY fl.base_category
+                ORDER BY net_dec DESC, gross_dec DESC, category
+                LIMIT 20
+                """
+                ),
+                params,
+            )
+            .mappings()
+            .all()
+        )
     category_summary: list[dict[str, Any]] = []
     for cr in cat_agg_rows:
         c_net = round_cents_decimal(Decimal(str(cr["net_dec"] or 0))) if sku_net_ok else None
@@ -363,37 +543,85 @@ def query_products(session: Session, viewer: ViewerContext, filters: CockpitFilt
     trend_skus = [x["sku"] for x in sku_items if int(x["gross_sales_cents"] or 0) > 0][:12]
     if not trend_skus:
         trend_skus = [x["sku"] for x in sku_items[:12]]
-    trend_dates_raw = [
-        str(r[0])
-        for r in session.execute(
-            text(
-                f"""
-                {cte}
-                SELECT DISTINCT fl.bdate::text AS d
-                FROM filtered_lines fl
-                WHERE fl.sku IS NOT NULL
-                ORDER BY d DESC
-                LIMIT 14
-                """
-            ),
-            params,
-        ).all()
-    ]
+    if use_prod_rollup:
+        trend_dates_raw = [
+            str(r[0])
+            for r in session.execute(
+                text(
+                    f"""
+                    SELECT DISTINCT rp.business_date::text AS d
+                    FROM rpt_daily_product_sales rp
+                    JOIN std_products p ON p.product_id = rp.product_id
+                    WHERE rp.tenant_id = :t
+                      AND rp.business_date >= CAST(:ps AS date)
+                      AND rp.business_date < CAST(:pe AS date)
+                      {rp_non_gift}
+                      AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
+                      AND (CAST(:cat AS text) IS NULL OR p.base_category = CAST(:cat AS text))
+                    ORDER BY d DESC
+                    LIMIT 14
+                    """
+                ),
+                rp_params,
+            ).all()
+        ]
+    else:
+        trend_dates_raw = [
+            str(r[0])
+            for r in session.execute(
+                text(
+                    f"""
+                    {cte}
+                    SELECT DISTINCT fl.bdate::text AS d
+                    FROM filtered_lines fl
+                    WHERE fl.sku IS NOT NULL
+                    ORDER BY d DESC
+                    LIMIT 14
+                    """
+                ),
+                params,
+            ).all()
+        ]
     trend_dates = list(reversed(trend_dates_raw))
     sku_trend_rows: list[dict[str, Any]] = []
     if trend_skus and trend_dates:
-        st_raw = session.execute(
-            text(
-                f"""
-                {cte}
-                SELECT fl.sku, fl.bdate::text AS d, SUM(fl.net_amount) AS net_dec
-                FROM filtered_lines fl
-                WHERE fl.sku = ANY(:tsk) AND fl.bdate::text = ANY(:tds)
-                GROUP BY fl.sku, d
-                """
-            ),
-            {**params, "tsk": trend_skus, "tds": trend_dates},
-        ).all()
+        if use_prod_rollup:
+            st_raw = session.execute(
+                text(
+                    f"""
+                    SELECT p.sku, rp.business_date::text AS d, SUM(rp.net_sales_dec) AS net_dec
+                    FROM rpt_daily_product_sales rp
+                    JOIN std_products p ON p.product_id = rp.product_id
+                    WHERE rp.tenant_id = :t
+                      AND rp.business_date >= CAST(:tstart AS date)
+                      AND rp.business_date < CAST(:pe AS date)
+                      {rp_non_gift}
+                      AND p.sku = ANY(:tsk)
+                      AND rp.business_date::text = ANY(:tds)
+                    GROUP BY p.sku, d
+                    """
+                ),
+                {
+                    "t": viewer.tenant_id,
+                    "tstart": trend_dates[0],
+                    "pe": filters.period_end,
+                    "tsk": trend_skus,
+                    "tds": trend_dates,
+                },
+            ).all()
+        else:
+            st_raw = session.execute(
+                text(
+                    f"""
+                    {cte}
+                    SELECT fl.sku, fl.bdate::text AS d, SUM(fl.net_amount) AS net_dec
+                    FROM filtered_lines fl
+                    WHERE fl.sku = ANY(:tsk) AND fl.bdate::text = ANY(:tds)
+                    GROUP BY fl.sku, d
+                    """
+                ),
+                {**params, "tsk": trend_skus, "tds": trend_dates},
+            ).all()
         st_map: dict[str, dict[str, int]] = {}
         for sk, dt_s, ndec in st_raw:
             st_map.setdefault(str(sk), {})[str(dt_s)] = round_cents_decimal(Decimal(str(ndec or 0)))
@@ -433,10 +661,15 @@ def query_products(session: Session, viewer: ViewerContext, filters: CockpitFilt
         pr_dim_date = (
             "fl.bdate" if filters.dimension_as_of == "event_date" else "CAST(:as_of AS date)"
         )
+        heat_cte, heat_params = (
+            _filtered_sales_base_sql(viewer, filters, include_cost=False, session=session)
+            if use_prod_rollup
+            else (cte, params)
+        )
         heat_rows_raw = session.execute(
             text(
                 f"""
-                {cte}
+                {heat_cte}
                 SELECT COALESCE(mn.name, '未绑定') AS row_name,
                        fl.sku AS col_name,
                        SUM(fl.net_amount) AS net_dec
@@ -447,30 +680,18 @@ def query_products(session: Session, viewer: ViewerContext, filters: CockpitFilt
                 ORDER BY row_name, net_dec DESC
                 """
             ),
-            {**params, "pdk": eff_pdim},
+            {**heat_params, "pdk": eff_pdim},
         ).all()
     else:
         heatmap_mode = "category"
         heat_rows_raw = []
 
-    cat_heat_rows = session.execute(
-        text(
-            f"""
-            {cte}
-            SELECT fl.base_category AS row_name,
-                   fl.sku AS col_name,
-                   SUM(fl.net_amount) AS net_dec
-            FROM filtered_lines fl
-            WHERE fl.sku IS NOT NULL
-            GROUP BY fl.base_category, fl.sku
-            ORDER BY fl.base_category, net_dec DESC
-            """
-        ),
-        params,
-    ).all()
+    # WO-72: 品类×SKU 净销热力直接复用全量 sku_rows，免除重复扫描数百万行
     cat_map: dict[str, dict[str, int]] = {}
-    for cname, sk, ndec in cat_heat_rows:
-        cat_map.setdefault(str(cname), {})[str(sk)] = round_cents_decimal(Decimal(str(ndec or 0)))
+    for sr_cat in sku_rows:
+        cat_map.setdefault(str(sr_cat["base_category"]), {})[str(sr_cat["sku"])] = (
+            round_cents_decimal(Decimal(str(sr_cat["net_dec"] or 0)))
+        )
     category_sku_heatmap = [
         {
             "name": cname,
@@ -530,32 +751,65 @@ def query_products(session: Session, viewer: ViewerContext, filters: CockpitFilt
     opp_raw = [dict(x) for x in dist_res.items[:50]]
     opp_keys = [str(x.get("canonical_key") or "") for x in opp_raw if x.get("canonical_key")]
     if opp_keys:
-        opp_hist = session.execute(
-            text(
-                """
-                SELECT v.canonical_key,
-                       MAX(o.business_date)::text AS last_order_date,
-                       COALESCE(SUM(l.trade_qty * l.trade_unit_price_cents), 0) AS hist_sales_dec
-                FROM std_sales_orders o
-                JOIN std_sales_order_lines l ON l.order_id = o.order_id
-                JOIN v_canonical_customers v
-                  ON v.tenant_id = o.tenant_id
-                 AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
-                WHERE o.tenant_id = :t
-                  AND o.order_status = 'confirmed'
-                  AND NOT o.is_reversal
-                  AND NOT EXISTS (
-                      SELECT 1 FROM std_sales_orders rv
-                       WHERE rv.tenant_id = o.tenant_id AND rv.is_reversal = TRUE
-                         AND rv.order_status = 'confirmed' AND rv.original_doc_id = o.order_id
-                  )
-                  AND NOT l.is_free_gift
-                  AND v.canonical_key = ANY(CAST(:keys AS text[]))
-                GROUP BY v.canonical_key
-                """
-            ),
-            {"t": viewer.tenant_id, "keys": opp_keys},
-        ).all()
+        use_opp_ru = can_use_daily_rollup(
+            session, viewer.tenant_id, include_cost=False, has_product_filter=False
+        ) and not bool(
+            session.scalar(
+                text(
+                    "SELECT 1 FROM std_sales_orders"
+                    " WHERE tenant_id = :t"
+                    "   AND (is_reversal = TRUE OR order_status = 'header_only')"
+                    " LIMIT 1"
+                ),
+                {"t": viewer.tenant_id},
+            )
+        )
+        if use_opp_ru:
+            opp_hist = session.execute(
+                text(
+                    """
+                    SELECT v.canonical_key,
+                           MAX(ru.business_date)::text AS last_order_date,
+                           COALESCE(SUM(ru.gross_sales_dec), 0) AS hist_sales_dec
+                    FROM rpt_daily_store_sales ru
+                    JOIN v_canonical_customers v
+                      ON v.tenant_id = ru.tenant_id AND v.customer_id = ru.customer_id
+                    WHERE ru.tenant_id = :t
+                      AND ru.sale_order_count > 0
+                      AND v.canonical_key = ANY(CAST(:keys AS text[]))
+                    GROUP BY v.canonical_key
+                    """
+                ),
+                {"t": viewer.tenant_id, "keys": opp_keys},
+            ).all()
+        else:
+            opp_hist = session.execute(
+                text(
+                    """
+                    SELECT v.canonical_key,
+                           MAX(o.business_date)::text AS last_order_date,
+                           COALESCE(SUM(l.trade_qty * l.trade_unit_price_cents), 0)
+                             AS hist_sales_dec
+                    FROM std_sales_orders o
+                    JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                    JOIN v_canonical_customers v
+                      ON v.tenant_id = o.tenant_id
+                     AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
+                    WHERE o.tenant_id = :t
+                      AND o.order_status = 'confirmed'
+                      AND NOT o.is_reversal
+                      AND NOT EXISTS (
+                          SELECT 1 FROM std_sales_orders rv
+                           WHERE rv.tenant_id = o.tenant_id AND rv.is_reversal = TRUE
+                             AND rv.order_status = 'confirmed' AND rv.original_doc_id = o.order_id
+                      )
+                      AND NOT l.is_free_gift
+                      AND v.canonical_key = ANY(CAST(:keys AS text[]))
+                    GROUP BY v.canonical_key
+                    """
+                ),
+                {"t": viewer.tenant_id, "keys": opp_keys},
+            ).all()
         opp_hist_map = {
             str(r[0]): (
                 str(r[1]) if r[1] else None,
@@ -589,51 +843,176 @@ def query_products(session: Session, viewer: ViewerContext, filters: CockpitFilt
     if top_a_specs:
         top_a_codes = [s[0] for s in top_a_specs]
         top_a_name_map = dict(top_a_specs)
-        store_sku_rows = (
-            session.execute(
-                text(
-                    f"""
-                {cte},
-                {_STORE_LATEST_ROUTE_CTE},
-                canon_terminals AS MATERIALIZED (
-                    SELECT customer_id, canonical_key, name
-                    FROM v_canonical_customers
-                    WHERE tenant_id = :t AND customer_role = 'terminal'
-                ),
-                fl_store_sku AS MATERIALIZED (
-                    SELECT fl.store_id,
-                           fl.sku,
-                           MAX(fl.route_name) AS route_name,
-                           SUM(fl.gross_sale_amount) AS gross_dec
-                    FROM filtered_lines fl
-                    WHERE fl.kind = 'sale' AND NOT fl.is_reversal
-                    GROUP BY fl.store_id, fl.sku
+        # WO-72: 无商品过滤且无红冲单且日汇总干净时，先从 rpt_daily_store_sales 锁定 Top 60 终端店，
+        # 再仅对这 60 家店查在售 SKU 集合，避免扫描全部 255 万行！
+        use_gap_fast = (
+            use_prod_rollup
+            and not filters.sku
+            and not filters.category
+            and not bool(
+                session.scalar(
+                    text(
+                        "SELECT 1 FROM std_sales_orders"
+                        " WHERE tenant_id = :t AND is_reversal = TRUE"
+                        "   AND order_status IN ('confirmed', 'header_only')"
+                        "   AND business_date >= CAST(:ps AS date)"
+                        "   AND business_date < CAST(:pe AS date)"
+                        " LIMIT 1"
+                    ),
+                    {"t": viewer.tenant_id, "ps": filters.period_start, "pe": filters.period_end},
                 )
-                SELECT v.canonical_key,
-                       MIN(v.name) AS customer_name,
-                       COALESCE(
-                           MAX(sr.route_name),
-                           MAX(s.route_name),
-                           '未分配区域'
-                       ) AS route_label,
-                       SUM(s.gross_dec) AS period_gross_dec,
-                       COUNT(DISTINCT s.sku) AS active_sku_cnt,
-                       ARRAY_AGG(DISTINCT s.sku) FILTER (
-                           WHERE s.sku = ANY(:top_a_codes)
-                       ) AS bought_skus
-                FROM fl_store_sku s
-                JOIN canon_terminals v ON v.customer_id = s.store_id
-                LEFT JOIN store_latest_route sr ON sr.store_id = s.store_id
-                GROUP BY v.canonical_key
-                ORDER BY period_gross_dec DESC
-                LIMIT 60
-                """
-                ),
-                {**params, "top_a_codes": top_a_codes},
             )
-            .mappings()
-            .all()
         )
+        if use_gap_fast:
+            top60_rows = (
+                session.execute(
+                    text(
+                        f"""
+                        WITH {_STORE_LATEST_ROUTE_CTE},
+                        canon_terminals AS MATERIALIZED (
+                            SELECT customer_id, canonical_key, name
+                            FROM v_canonical_customers
+                            WHERE tenant_id = :t AND customer_role = 'terminal'
+                        ),
+                        ru_store AS (
+                            SELECT ru.customer_id AS store_id,
+                                   MAX(NULLIF(ru.route_name_key, '')) AS route_name,
+                                   SUM(ru.gross_sales_dec) AS gross_dec
+                            FROM rpt_daily_store_sales ru
+                            WHERE ru.tenant_id = :t
+                              AND ru.business_date >= CAST(:ps AS date)
+                              AND ru.business_date < CAST(:pe AS date)
+                              AND ru.sale_order_count > 0
+                            GROUP BY ru.customer_id
+                        )
+                        SELECT v.canonical_key,
+                               MIN(v.name) AS customer_name,
+                               COALESCE(
+                                   MAX(sr.route_name),
+                                   MAX(s.route_name),
+                                   '未分配区域'
+                               ) AS route_label,
+                               SUM(s.gross_dec) AS period_gross_dec,
+                               ARRAY_AGG(DISTINCT v.customer_id) AS cids
+                        FROM ru_store s
+                        JOIN canon_terminals v ON v.customer_id = s.store_id
+                        LEFT JOIN store_latest_route sr ON sr.store_id = s.store_id
+                        GROUP BY v.canonical_key
+                        ORDER BY period_gross_dec DESC
+                        LIMIT 60
+                        """
+                    ),
+                    {
+                        "t": viewer.tenant_id,
+                        "ps": filters.period_start,
+                        "pe": filters.period_end,
+                        "as_of": filters.as_of_date,
+                    },
+                )
+                .mappings()
+                .all()
+            )
+            top60_cids = [int(cid) for r in top60_rows for cid in (r["cids"] or [])]
+            cid_to_ckey = {
+                int(cid): str(r["canonical_key"])
+                for r in top60_rows
+                for cid in (r["cids"] or [])
+            }
+            sku_by_ckey: dict[str, tuple[int, list[str]]] = {}
+            if top60_cids:
+                gap_sku_rows = session.execute(
+                    text(
+                        """
+                        SELECT COALESCE(o.delivery_store_id, o.billing_customer_id) AS cid,
+                               p.sku
+                        FROM std_sales_orders o
+                        JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                        JOIN std_products p ON p.product_id = l.product_id
+                        WHERE o.tenant_id = :t
+                          AND o.business_date >= CAST(:ps AS date)
+                          AND o.business_date < CAST(:pe AS date)
+                          AND o.order_status IN ('confirmed', 'header_only')
+                          AND NOT o.is_reversal
+                          AND NOT l.is_free_gift
+                          AND COALESCE(o.delivery_store_id, o.billing_customer_id)
+                              = ANY(CAST(:cids AS bigint[]))
+                        GROUP BY 1, 2
+                        """
+                    ),
+                    {
+                        "t": viewer.tenant_id,
+                        "ps": filters.period_start,
+                        "pe": filters.period_end,
+                        "cids": top60_cids,
+                    },
+                ).all()
+                top_a_set = set(top_a_codes)
+                skus_per_ckey: dict[str, set[str]] = {}
+                for cid_v, sk_v in gap_sku_rows:
+                    ck_m = cid_to_ckey.get(int(cid_v))
+                    if ck_m is not None:
+                        skus_per_ckey.setdefault(ck_m, set()).add(str(sk_v))
+                for ck_m, sk_set in skus_per_ckey.items():
+                    sku_by_ckey[ck_m] = (len(sk_set), sorted(sk_set & top_a_set))
+            store_sku_rows: Sequence[Any] = [
+                {
+                    **dict(r),
+                    "active_sku_cnt": sku_by_ckey.get(str(r["canonical_key"]), (0, []))[0],
+                    "bought_skus": sku_by_ckey.get(str(r["canonical_key"]), (0, []))[1],
+                }
+                for r in top60_rows
+            ]
+        else:
+            gap_cte, gap_params = (
+                _filtered_sales_base_sql(viewer, filters, include_cost=False, session=session)
+                if use_prod_rollup
+                else (cte, params)
+            )
+            store_sku_rows = (
+                session.execute(
+                    text(
+                        f"""
+                    {gap_cte},
+                    {_STORE_LATEST_ROUTE_CTE},
+                    canon_terminals AS MATERIALIZED (
+                        SELECT customer_id, canonical_key, name
+                        FROM v_canonical_customers
+                        WHERE tenant_id = :t AND customer_role = 'terminal'
+                    ),
+                    fl_store_sku AS MATERIALIZED (
+                        SELECT fl.store_id,
+                               fl.sku,
+                               MAX(fl.route_name) AS route_name,
+                               SUM(fl.gross_sale_amount) AS gross_dec
+                        FROM filtered_lines fl
+                        WHERE fl.kind = 'sale' AND NOT fl.is_reversal
+                        GROUP BY fl.store_id, fl.sku
+                    )
+                    SELECT v.canonical_key,
+                           MIN(v.name) AS customer_name,
+                           COALESCE(
+                               MAX(sr.route_name),
+                               MAX(s.route_name),
+                               '未分配区域'
+                           ) AS route_label,
+                           SUM(s.gross_dec) AS period_gross_dec,
+                           COUNT(DISTINCT s.sku) AS active_sku_cnt,
+                           ARRAY_AGG(DISTINCT s.sku) FILTER (
+                               WHERE s.sku = ANY(:top_a_codes)
+                           ) AS bought_skus
+                    FROM fl_store_sku s
+                    JOIN canon_terminals v ON v.customer_id = s.store_id
+                    LEFT JOIN store_latest_route sr ON sr.store_id = s.store_id
+                    GROUP BY v.canonical_key
+                    ORDER BY period_gross_dec DESC
+                    LIMIT 60
+                    """
+                    ),
+                    {**gap_params, "top_a_codes": top_a_codes},
+                )
+                .mappings()
+                .all()
+            )
         for r in store_sku_rows:
             bought_set = {str(s) for s in (r["bought_skus"] or [])}
             missing_codes = [c for c in top_a_codes if c not in bought_set]
@@ -713,7 +1092,9 @@ def query_efficiency(
     if not l1_ok or not has_assign:
         if l1_ok and not has_assign and _has_raw_order_salesperson(session, viewer):
             can_cost = viewer.role in COST_VISIBLE_ROLES
-            cte, params = _filtered_sales_base_sql(viewer, filters, include_cost=can_cost)
+            cte, params = _filtered_sales_base_sql(
+        viewer, filters, include_cost=can_cost, session=session
+    )
             gp_sql = gp1_agg_select_sql("fl", round_int=True) if can_cost else ""
             ot_rows = (
                 session.execute(
@@ -886,7 +1267,9 @@ def query_efficiency(
             note=disc.note,
         )
 
-    cte, params = _filtered_sales_base_sql(viewer, filters, include_cost=can_cost)
+    cte, params = _filtered_sales_base_sql(
+        viewer, filters, include_cost=can_cost, session=session
+    )
     gp_sql = gp1_agg_select_sql("fl", round_int=True) if can_cost else ""
     rep_sales_rows = (
         session.execute(

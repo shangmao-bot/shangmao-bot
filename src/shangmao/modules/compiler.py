@@ -17,9 +17,8 @@ from typing import Any
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
-from shangmao.api.cockpit_auth import ViewerContext
 from shangmao.api.cockpit_queries import CockpitFilters, _disclosure_out, _meta, table_has_rows
-from shangmao.api.cockpit_schemas import AvailabilityBlock, DisclosureOut
+from shangmao.auth.viewer import ViewerContext
 from shangmao.modules.catalog import DATASET_CATALOG, DatasetSpec, get_dataset, project_dataset
 from shangmao.modules.envelope_cache import EnvelopeCache
 from shangmao.modules.sensitivity import (
@@ -38,6 +37,7 @@ from shangmao.modules.spec import (
     WidgetSpec,
 )
 from shangmao.ontology.concepts import _same_session_disclosure
+from shangmao.schemas.cockpit import AvailabilityBlock, DisclosureOut
 
 
 @dataclass(frozen=True)

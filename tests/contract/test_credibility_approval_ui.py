@@ -71,12 +71,16 @@ def test_card_dom(seed, as_role):
             input=json.dumps(card),
         )
         ui = json.loads(out.stdout)
-        assert "读取受限" not in ui["text"] and "经营改善未验证" in ui["text"]
-        assert "未运行自动化回归" in ui["text"] and "全面不退化" not in ui["text"]
+        assert "读取受限" not in ui["text"]
+        assert "经营改善未验证" in ui["text"]
+        assert "未运行自动化回归" in ui["text"]
+        assert "全面不退化" not in ui["text"]
         if replaced:
             assert (
                 "已被替代" in ui["text"]
-                and "上一版 " + initial["backtest_runs"][0]["run_id"] in ui["text"]
+            )
+            assert (
+                "上一版 " + initial["backtest_runs"][0]["run_id"] in ui["text"]
             )
         return ui["cards"]
 
@@ -85,15 +89,20 @@ def test_card_dom(seed, as_role):
         items = render(role)
         assert initial["backtest_runs"][0]["run_id"] in items[pid]
         assert "参数范围和召回率检查通过" in items[pid]
-        assert "经营改善未验证" in items[pid] and "经营改善未验证" in items[case]
-        assert "未运行自动化回归套件" in items[pid] and "未运行自动化回归套件" in items[case]
+        assert "经营改善未验证" in items[pid]
+        assert "经营改善未验证" in items[case]
+        assert "未运行自动化回归套件" in items[pid]
+        assert "未运行自动化回归套件" in items[case]
         assert (approve in items[pid]) == (role in ("boss", "admin"))
-        assert "签认不会启用工具" in items[incubation] and approve not in items[incubation]
+        assert "签认不会启用工具" in items[incubation]
+        assert approve not in items[incubation]
     _post(seed, w)
     with as_role(t, "boss", "boss") as s:
         rerun = _cycle(s, t)
         assert rerun["backtest_runs"][0]["gate_status"] == "failed"
     after = render("boss", replaced=True)
 
-    assert "暂停签认" in after[pid] and approve not in after[pid]
-    assert "暂停签认" in after[case] and approve not in after[case]
+    assert "暂停签认" in after[pid]
+    assert approve not in after[pid]
+    assert "暂停签认" in after[case]
+    assert approve not in after[case]

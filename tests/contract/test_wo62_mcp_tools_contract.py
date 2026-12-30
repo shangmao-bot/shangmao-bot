@@ -187,7 +187,8 @@ def test_distill_insights_returns_health_gaps_and_role_safe_counts(
     assert result["population_summary"]["unverified_cost_sku_count"] == 1
     assert result["population_summary"]["loss_isolated_sku_count"] == 0
     assert len(result["quadrants"]) <= 5
-    assert "peer_gaps" in result and "store_triage" in result
+    assert "peer_gaps" in result
+    assert "store_triage" in result
 
     wholesale = boss.get_distill_insights(
         **_PERIOD, focus="wholesale_isolation", limit=5

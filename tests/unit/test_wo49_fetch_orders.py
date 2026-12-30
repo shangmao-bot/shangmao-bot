@@ -18,7 +18,8 @@ def _load_mod(name: str, rel_path: str) -> Any:
         sys.path.insert(0, str(SHARED_DIR))
     target = REPO_ROOT / rel_path
     spec = importlib.util.spec_from_file_location(name, target)
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules[name] = mod
     spec.loader.exec_module(mod)
@@ -77,7 +78,8 @@ def test_fetch_orders_short_pages_total3_success(monkeypatch: pytest.MonkeyPatch
     assert [r["orderNo"] for r in rows] == ["A", "B", "C"]
     assert saved == ["orders.csv", "order_items.csv"]
     assert len(calls) == 2, "达到声明总数后不得再翻页"
-    assert calls[0]["body"]["pageNo"] == 1 and calls[1]["body"]["pageNo"] == 2
+    assert calls[0]["body"]["pageNo"] == 1
+    assert calls[1]["body"]["pageNo"] == 2
     assert calls[0]["body"]["dateType"] == 1
     assert len(calls[0]["body"]["startTime"]) == 10
     assert len(calls[0]["body"]["endTime"]) == 10
@@ -152,5 +154,6 @@ def test_inventory_source_dates_never_come_from_replay_clock() -> None:
         [{"spuId": "P", "stock": 12, "snapshotDate": "2026-11-03"}],
         [{"skuId": "K", "stock": 12}],
     )
-    assert rows[0]["stocktake_at"] == "" and rows[0]["data_confidence"] == "partial"
+    assert rows[0]["stocktake_at"] == ""
+    assert rows[0]["data_confidence"] == "partial"
     assert rows[1]["stocktake_at"] == "2026-11-03"

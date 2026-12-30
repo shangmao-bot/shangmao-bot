@@ -86,7 +86,8 @@ def test_r1_amap_quota_lock_msvcrt_and_fail_closed(
             cli.geocode("北京市")
 
     # 校验确实走到了 msvcrt 的加锁(2)与解锁(0)
-    assert (2, 1) in calls and (0, 1) in calls
+    assert (2, 1) in calls
+    assert (0, 1) in calls
 
     monkeypatch.setattr(amap_client, "_msvcrt", None)
     with pytest.raises(amap_client.AmapQuotaExceededError):
@@ -94,7 +95,7 @@ def test_r1_amap_quota_lock_msvcrt_and_fail_closed(
 
 
 @pytest.mark.parametrize(
-    "mode,expected_unit,expected_total",
+    ("mode", "expected_unit", "expected_total"),
     [
         ("normal", "9.0", "90.0"),
         ("no_price", "", ""),

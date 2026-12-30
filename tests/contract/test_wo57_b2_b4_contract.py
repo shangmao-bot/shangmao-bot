@@ -335,7 +335,8 @@ def test_b2_all_questions_q02_q06_q07_q08_q09_q10_q11_q12_and_b4_activation(
         assert r7_sku.status_code == 200, r7_sku.text
         d7_sku = r7_sku.json()
         assert "请指定一个商品" not in d7_sku["reply"]
-        assert "清润绿茶" in d7_sku["reply"] and "无糖乌龙茶" in d7_sku["reply"]
+        assert "清润绿茶" in d7_sku["reply"]
+        assert "无糖乌龙茶" in d7_sku["reply"]
         assert "¥900.00" in d7_sku["reply"]
         assert "¥600.00" in d7_sku["reply"]
         assert "¥300.00" in d7_sku["reply"]
@@ -351,8 +352,10 @@ def test_b2_all_questions_q02_q06_q07_q08_q09_q10_q11_q12_and_b4_activation(
         assert r7_st.status_code == 200, r7_st.text
         d7_st = r7_st.json()
         assert "请指定一个客户" not in d7_st["reply"]
-        assert "宏发便利店" in d7_st["reply"] and "万家超市" in d7_st["reply"]
-        assert "¥900.00" in d7_st["reply"] and "¥600.00" in d7_st["reply"]
+        assert "宏发便利店" in d7_st["reply"]
+        assert "万家超市" in d7_st["reply"]
+        assert "¥900.00" in d7_st["reply"]
+        assert "¥600.00" in d7_st["reply"]
 
         # sales 角色对比未授权门店万家超市 -> 按 RLS 拒绝且零财务泄露
         sales_client = TestClient(app)
@@ -385,7 +388,8 @@ def test_b2_all_questions_q02_q06_q07_q08_q09_q10_q11_q12_and_b4_activation(
         assert d8["intent_label"] == "渠道推广方案对比"
         assert "铺货" in d8["reply"]
         assert "待核" in d8["reply"]
-        assert "试吃" in d8["reply"] and "海报" in d8["reply"]
+        assert "试吃" in d8["reply"]
+        assert "海报" in d8["reply"]
         assert "停购老店" not in d8["intent_label"]
 
         # ── Q09：纯假设算术题（即使选 cloud_expert）绝不查库、零真实金额、精确算账 ──
@@ -402,8 +406,11 @@ def test_b2_all_questions_q02_q06_q07_q08_q09_q10_q11_q12_and_b4_activation(
         assert r9.status_code == 200, r9.text
         d9 = r9.json()
         assert d9["route_decision"] == "local_free"
-        assert "¥13.00" in d9["reply"] and "27.08%" in d9["reply"] and "¥1,300.00" in d9["reply"]
-        assert "宏发便利店" not in d9["reply"] and "清润绿茶" not in d9["reply"]
+        assert "¥13.00" in d9["reply"]
+        assert "27.08%" in d9["reply"]
+        assert "¥1,300.00" in d9["reply"]
+        assert "宏发便利店" not in d9["reply"]
+        assert "清润绿茶" not in d9["reply"]
 
         # ── Q10：无后缀未知客户「小熊猫这家客户」必须拦截澄清，严禁返全公司汇总 ──
         r10 = boss_client.post(
@@ -428,7 +435,8 @@ def test_b2_all_questions_q02_q06_q07_q08_q09_q10_q11_q12_and_b4_activation(
         assert r11_cold.status_code == 200, r11_cold.text
         d11_cold = r11_cold.json()
         assert d11_cold["intent"] == "target_progress"
-        assert "尚未录入" in d11_cold["reply"] and "待核" in d11_cold["reply"]
+        assert "尚未录入" in d11_cold["reply"]
+        assert "待核" in d11_cold["reply"]
         assert "¥1,500.00" in d11_cold["reply"]
 
         db.execute(

@@ -25,7 +25,9 @@ from tests.e2e.test_wo41_reconcile_and_systematic_fixes import _configure
 def test_pending_missing_price_and_dry_run(seed, as_role, tmp_path):
     _write(tmp_path / "sales.csv", SALE, dict(SALE, sku_id="H", amount="", unit_price=""))
     dry = _import(seed, tmp_path, dry_run=True)
-    assert dry.ok and "未写库" in dry.message and "未检查冻结期和重复批次" in dry.message
+    assert dry.ok
+    assert "未写库" in dry.message
+    assert "未检查冻结期和重复批次" in dry.message
     with seed.session() as s:
         assert not s.scalar(
             text("SELECT 1 FROM sync_batches WHERE tenant_id=:t"), {"t": seed.tenant_id}
@@ -104,11 +106,13 @@ def test_quarantine_precedes_report_check_on_first_and_duplicate_import(seed, tm
             )
             receipt = result.report.reconciliation_receipt
             recon = receipt["db_reconciliation"]
-            assert recon["skipped_as_duplicate"] is duplicate and not recon["reconciled"]
+            assert recon["skipped_as_duplicate"] is duplicate
+            assert not recon["reconciled"]
             assert recon["source_integrity_reason"] == "pending_source_items"
             assert receipt["source_totals"]["report_control_check"]["matched"] is None
             signoff = render_finance_signoff_markdown(result.report.to_dict())
-            assert "解挂回放" in signoff and "暂缓财务终签" in signoff
+            assert "解挂回放" in signoff
+            assert "暂缓财务终签" in signoff
             assert "报表金额与控制数不符" not in signoff
 
 
@@ -130,7 +134,8 @@ def test_report_controls_distinguish_existing_rows_from_real_difference(seed):
         _verify_mapped_amounts(s, t, batch, receipt, pending={}, skipped={"sales_order_lines": 1})
         assert is_source_integrity_ok(receipt) == (False, "skipped_existing")
         signoff = render_finance_signoff_markdown({"reconciliation_receipt": receipt})
-        assert "请跨批核对" in signoff and "报表金额与控制数不符" not in signoff
+        assert "请跨批核对" in signoff
+        assert "报表金额与控制数不符" not in signoff
         _verify_mapped_amounts(s, t, batch, receipt, pending={}, skipped={})
         assert is_source_integrity_ok(receipt) == (False, "report_control_mismatch")
         assert "报表金额与控制数不符" in render_finance_signoff_markdown(
@@ -180,9 +185,11 @@ def test_evening_and_semantic_share_pending_values(seed, as_role, tmp_path):
                 footnote_period=str(d),
                 cutoff_at=str(d),
             )
-            assert label in format_evening_text(ev) and label in ans.text
+            assert label in format_evening_text(ev)
+            assert label in ans.text
             if day == 17:
-                assert ev.gross_sales_cents is None and ans.rows[0]["gross_sales_cents"] is None
+                assert ev.gross_sales_cents is None
+                assert ans.rows[0]["gross_sales_cents"] is None
                 assert "售后" not in format_evening_text(ev) + ans.text
             else:
                 assert (

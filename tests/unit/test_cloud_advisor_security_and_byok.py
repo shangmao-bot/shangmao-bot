@@ -134,7 +134,8 @@ def test_mcp_zero_import_of_cloud_advisor_and_strict_6_condition_gate(
             daily_used=used,
             intent=intent,
         )
-        assert not ok and code == expected_code
+        assert not ok
+        assert code == expected_code
 
     # 老板显式开启 waiver 后允许脱敏比例信号通过
     cfg_waived = cloud_advisor.CloudAdvisorConfigRow(
@@ -156,7 +157,8 @@ def test_mcp_zero_import_of_cloud_advisor_and_strict_6_condition_gate(
         daily_used=0,
         intent="margin_waterfall",
     )
-    assert ok_w and code_w == "ok"
+    assert ok_w
+    assert code_w == "ok"
 
 
 # ==============================================================================
@@ -220,10 +222,18 @@ def test_ssrf_defense_matrix_dns_rebinding_redirect_and_ollama_fingerprint(
     )
     assert (
         norm_tun == "https://advisor.example.com"
-        and pin_tun == "198.18.0.70"
-        and host_tun == "advisor.example.com"
-        and port_tun == 443
-        and not is_oll_tun
+    )
+    assert (
+        pin_tun == "198.18.0.70"
+    )
+    assert (
+        host_tun == "advisor.example.com"
+    )
+    assert (
+        port_tun == 443
+    )
+    assert (
+        not is_oll_tun
     )
 
     # 允许本机透明代理双栈 Fake-IP（IPv4 RFC 2544 + IPv6 RFC 5180 2001:2::/48），
@@ -291,10 +301,14 @@ def test_ssrf_defense_matrix_dns_rebinding_redirect_and_ollama_fingerprint(
     )
     assert (
         norm_oll == "http://127.0.0.1:11434"
-        and pin_oll == "127.0.0.1"
-        and port_oll == 11434
-        and is_oll
     )
+    assert (
+        pin_oll == "127.0.0.1"
+    )
+    assert (
+        port_oll == 11434
+    )
+    assert is_oll
 
     # SafePinnedHttpTransport 拦截 302 重定向跳转
     mock_302 = httpx.MockTransport(
@@ -324,7 +338,8 @@ def test_ssrf_defense_matrix_dns_rebinding_redirect_and_ollama_fingerprint(
         allow_local_ollama=True,
         http_client=fake_non_ollama,
     )
-    assert res_bad["ok"] is False and "do-not-echo" not in res_bad["message"]
+    assert res_bad["ok"] is False
+    assert "do-not-echo" not in res_bad["message"]
 
     good_ollama = httpx.Client(
         transport=httpx.MockTransport(
@@ -354,7 +369,8 @@ def test_per_tenant_byok_secret_isolation_and_permissions(tmp_path: Path) -> Non
     fp_b = cloud_advisor.write_tenant_byok_secret(
         "tenant_beta", api_key="sk-test-beta-99998888", config_dir=tmp_path
     )
-    assert fp_a == "****2222" and fp_b == "****8888"
+    assert fp_a == "****2222"
+    assert fp_b == "****8888"
     assert (
         cloud_advisor.read_tenant_byok_secret("tenant_alpha", config_dir=tmp_path)
         == "sk-test-alpha-11112222"
@@ -368,9 +384,16 @@ def test_per_tenant_byok_secret_isolation_and_permissions(tmp_path: Path) -> Non
 
     # 权限必须严格 0o600
     f_a = tmp_path / "byok" / "tenant_alpha.json"
-    assert (stat.S_IMODE(os.lstat(f_a).st_mode) & 0o077) == 0
+    if os.name != "nt":
+        assert (stat.S_IMODE(os.lstat(f_a).st_mode) & 0o077) == 0
 
-    # 符号链接拦截
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink 专项")
+def test_per_tenant_byok_secret_rejects_symlink(tmp_path: Path) -> None:
+    cloud_advisor.write_tenant_byok_secret(
+        "tenant_alpha", api_key="sk-test-alpha-11112222", config_dir=tmp_path
+    )
+    f_a = tmp_path / "byok" / "tenant_alpha.json"
     sym = tmp_path / "byok" / "tenant_evil.json"
     sym.symlink_to(f_a)
     with pytest.raises(cloud_advisor.CloudAdvisorError):
@@ -420,7 +443,8 @@ def test_independent_signed_channel_manifest_and_offline_qr() -> None:
         manifest_url="https://advisor.example.org/advisor-channel-manifest.json",
         http_client=broken_http,
     )
-    assert fb["verified"] is False and fb["initial_free_credits"] == 2000
+    assert fb["verified"] is False
+    assert fb["initial_free_credits"] == 2000
 
 
 # ==============================================================================
@@ -434,7 +458,9 @@ def test_signal_packet_zero_leak_x25519_decrypt_and_local_defense_fallback() -> 
         local_draft=draft, viewer_role="boss", mode="expert"
     )
     wire = json.dumps(packet, ensure_ascii=False)
-    assert "¥" not in wire and "128.40" not in wire and "某连锁超市A店" not in wire
+    assert "¥" not in wire
+    assert "128.40" not in wire
+    assert "某连锁超市A店" not in wire
     assert len(packet["signal_facts"]) == 2
     assert packet["signal_facts"][0]["direction"] == "down"
 
@@ -450,7 +476,7 @@ def test_signal_packet_zero_leak_x25519_decrypt_and_local_defense_fallback() -> 
         ct = AESGCM(key).encrypt(
             nonce,
             json.dumps(clear_obj, ensure_ascii=False).encode("utf-8"),
-            f"zhuoke-v1:{job_id}".encode("utf-8"),
+            f"zhuoke-v1:{job_id}".encode(),
         )
         return {
             "ephemeral_server_pubkey_b64": base64.b64encode(
@@ -513,7 +539,8 @@ def test_signal_packet_zero_leak_x25519_decrypt_and_local_defense_fallback() -> 
         balance_credits=1950,
     )
     assert resp.engine_mode == "cloud_expert_verified"
-    assert "¥128.40万" in resp.reply and "某连锁超市A店" in resp.reply
+    assert "¥128.40万" in resp.reply
+    assert "某连锁超市A店" in resp.reply
     assert any("不超过30天" in b for b in resp.bullets)
 
     # 本地纵深复检（R4 P2-B）：若云端解密结果出现裸数字，优雅回退本机确定性草稿
@@ -525,7 +552,8 @@ def test_signal_packet_zero_leak_x25519_decrypt_and_local_defense_fallback() -> 
         credits_charged=50,
         balance_credits=1950,
     )
-    assert fb_resp.engine_mode == "deterministic" and "88%" not in fb_resp.reply
+    assert fb_resp.engine_mode == "deterministic"
+    assert "88%" not in fb_resp.reply
 
 
 def test_infer_direction_prefers_signed_delta_over_unsigned_rate() -> None:

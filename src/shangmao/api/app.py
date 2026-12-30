@@ -10,7 +10,7 @@ import logging
 import os
 from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from decimal import Decimal
 from html import escape
 from pathlib import Path
@@ -861,7 +861,7 @@ def create_app(
                 msg_id=message.msg_id,
                 from_user=message.from_user,
                 text=message.text,
-                timestamp=datetime.now(timezone.utc).isoformat(),
+                timestamp=datetime.now(UTC).isoformat(),
             )
             cmd_res = handle_v2_command(s, msg, user_id=user, role=role)
             if cmd_res is None:

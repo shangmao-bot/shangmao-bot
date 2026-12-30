@@ -90,7 +90,8 @@ def test_wo55_extract_ar_and_ap_fail_closed_and_exact_decimal() -> None:
         },
         default_snapshot_date="2026-10-15",
     )
-    assert not ap_errs and ap_ok is not None
+    assert not ap_errs
+    assert ap_ok is not None
     assert ap_ok["balance"] == "80000.00"
     assert ap_ok["payable"] == "100000.00"
     assert ap_ok["prepayment"] == "20000.00"

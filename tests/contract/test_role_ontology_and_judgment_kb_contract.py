@@ -168,18 +168,15 @@ def test_judgment_kb_force_rls_and_db_invariants(admin_engine: Engine, as_role, 
 
     # 5) 超级用户也无法绕过数据库 CHECK 约束把 sales 写进 fin_cost 规则
     with Session(admin_engine) as s:
+        bad_stmt = text(
+            "INSERT INTO kb_company_judgment_rules"
+            " (tenant_id, rule_code, domain, title, rule_statement,"
+            "  visibility_tier, allowed_roles, signed_off_by, signed_off_role)"
+            " VALUES (:t, 'BAD-CHECK', 'boss_redline', '坏规则', '违反库层约束',"
+            "  'fin_cost', ARRAY['boss', 'sales']::TEXT[], 'boss', 'boss')"
+        )
         with pytest.raises(IntegrityError):
-            s.execute(
-                text(
-                    "INSERT INTO kb_company_judgment_rules"
-                    " (tenant_id, rule_code, domain, title, rule_statement,"
-                    "  visibility_tier, allowed_roles, signed_off_by, signed_off_role)"
-                    " VALUES (:t, 'BAD-CHECK', 'boss_redline', '坏规则', '违反库层约束',"
-                    "  'fin_cost', ARRAY['boss', 'sales']::TEXT[], 'boss', 'boss')"
-                ),
-                {"t": tenant_a},
-            )
-            s.commit()
+            s.execute(bad_stmt, {"t": tenant_a})
         s.rollback()
 
     # 6) 完整生命周期：更新 v2 -> 归档 v3 -> 查历史 -> 一键回滚至 v1 (v4)
@@ -201,7 +198,8 @@ def test_judgment_kb_force_rls_and_db_invariants(admin_engine: Engine, as_role, 
         v3 = archive_judgment_rule(
             sa, tenant_a, "PUB-FOCUS", actor_user_id="boss-a", actor_role="boss", reason="暂下架"
         )
-        assert v3.status == "archived" and v3.rule_version == 3
+        assert v3.status == "archived"
+        assert v3.rule_version == 3
         v4 = rollback_judgment_rule(
             sa,
             tenant_a,
@@ -211,7 +209,8 @@ def test_judgment_kb_force_rls_and_db_invariants(admin_engine: Engine, as_role, 
             actor_role="boss",
             reason="恢复初版",
         )
-        assert v4.status == "active" and v4.rule_version == 4
+        assert v4.status == "active"
+        assert v4.rule_version == 4
         assert v4.title == "公开阶段重心"
         revs = list_judgment_revisions(sa, tenant_a, "PUB-FOCUS", "boss")
         assert [(r.rule_version, r.action) for r in revs] == [

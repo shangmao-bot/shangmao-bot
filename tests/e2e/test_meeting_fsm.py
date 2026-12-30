@@ -20,7 +20,7 @@ pytestmark = pytest.mark.e2e
 TODAY = date(2026, 11, 25)
 
 
-@pytest.fixture()
+@pytest.fixture
 def fsm_seed(seed):
     tenant = seed.tenant_id
     with seed.session() as s:

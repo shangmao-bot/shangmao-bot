@@ -460,7 +460,8 @@ def test_v2_ontology_cards_frontend_pure_dom_syntax_and_anti_surveillance() -> N
         assert forbidden not in src, f"前端模块禁止使用 {forbidden}"
     assert _EMOJI_RE.search(src) is None, "前端模块禁止使用 Emoji"
     assert 'role === "sales"' in src, "前端模块必须硬阻断 sales 角色渲染三本体确认卡"
-    assert "归属待对齐" in src and "历史特例白名单确认" in src
+    assert "归属待对齐" in src
+    assert "历史特例白名单确认" in src
 
     # 用 node --check 验真 JS 语法无误
     for rel in (

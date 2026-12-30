@@ -24,7 +24,8 @@ def test_instance_priority_and_upgrade(monkeypatch, tmp_path):
     page = tenant / "pages/inventory.yaml"
     page.write_text("独立页面")
     init_instance(tenant)
-    assert custom.read_text() == "独立字段" and page.read_text() == "独立页面"
+    assert custom.read_text() == "独立字段"
+    assert page.read_text() == "独立页面"
     assert (tenant / "manifest.json").is_file()
 
 

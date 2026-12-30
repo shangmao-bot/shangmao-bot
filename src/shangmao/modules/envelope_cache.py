@@ -15,7 +15,6 @@ from typing import Literal
 
 from sqlalchemy.orm import Session
 
-from shangmao.api.cockpit_auth import TAB_ROLES, ViewerContext
 from shangmao.api.cockpit_queries import (
     CockpitFilters,
     query_efficiency,
@@ -29,7 +28,8 @@ from shangmao.api.cockpit_queries_l23 import (
     query_fulfillment,
     query_procurement,
 )
-from shangmao.api.cockpit_schemas import TabEnvelope
+from shangmao.auth.viewer import TAB_ROLES, ViewerContext
+from shangmao.schemas.cockpit import TabEnvelope
 
 SourceTab = Literal[
     "overview",

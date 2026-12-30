@@ -69,7 +69,7 @@ def _seed(session, tenant: str) -> dict[str, int]:
     return ids
 
 
-@pytest.fixture()
+@pytest.fixture
 def seeded(seed):
     with seed.session() as s:
         ids = _seed(s, seed.tenant_id)
@@ -97,13 +97,15 @@ class TestResolver:
         tenant, ids = seeded
         with as_role(tenant, "boss-1", "boss") as s:
             r = resolve_customer(s, tenant, "江岸餐饮桥西店")
-            assert isinstance(r, Resolved) and r.customer_id == ids["江岸餐饮桥西店"]
+            assert isinstance(r, Resolved)
+            assert r.customer_id == ids["江岸餐饮桥西店"]
 
     def test_alias_resolves(self, as_role, seeded):
         tenant, ids = seeded
         with as_role(tenant, "boss-1", "boss") as s:
             r = resolve_customer(s, tenant, "桥西那家")
-            assert isinstance(r, Resolved) and r.via == "alias"
+            assert isinstance(r, Resolved)
+            assert r.via == "alias"
             assert r.customer_id == ids["江岸餐饮桥西店"]
 
     def test_ambiguous_forces_reask(self, as_role, seeded, fuzzy_env):
@@ -113,13 +115,15 @@ class TestResolver:
                 _make_trgm_blind(s)
             # "江岸" 是总部精确别名 -> 保留直接认定，不反问
             r1 = resolve_customer(s, tenant, "江岸")
-            assert isinstance(r1, Resolved) and r1.customer_id == ids["江岸餐饮总部"]
+            assert isinstance(r1, Resolved)
+            assert r1.customer_id == ids["江岸餐饮总部"]
             # 真正的歧义：两家店都以"江岸餐饮"开头，
             # 不能因总部短别名"江岸"被"江岸餐饮"包含就按短别名直接认总部
             r2 = resolve_customer(s, tenant, "江岸餐饮")
             assert isinstance(r2, Ambiguous)
             names = [n for _, n, _ in r2.candidates]
-            assert "江岸餐饮总部" in names and "江岸餐饮桥西店" in names
+            assert "江岸餐饮总部" in names
+            assert "江岸餐饮桥西店" in names
 
     def test_full_name_in_sentence_beats_short_alias(self, as_role, seeded, fuzzy_env):
         """完整句中含完整店名 -> 优先认定该店，不因短别名同时出现而反问或认错店。"""
@@ -128,7 +132,8 @@ class TestResolver:
             if fuzzy_env == "trgm_blind":
                 _make_trgm_blind(s)
             r = resolve_customer(s, tenant, "帮我查江岸餐饮桥西店的对账单")
-            assert isinstance(r, Resolved) and r.customer_id == ids["江岸餐饮桥西店"]
+            assert isinstance(r, Resolved)
+            assert r.customer_id == ids["江岸餐饮桥西店"]
 
     def test_too_short_partial_never_pins_store(self, as_role, seeded, fuzzy_env):
         """过短口述（单字）不得凭别名包含/店名前缀直接认定任何门店。"""
@@ -169,7 +174,7 @@ class TestRegistryQueries:
 
     def test_extra_params_rejected(self, as_role, seeded):
         tenant, _ = seeded
-        with as_role(tenant, "boss-1", "boss") as s, pytest.raises(ValueError):
+        with as_role(tenant, "boss-1", "boss") as s, pytest.raises(ValueError, match="不接受参数"):
             run_query(s, "recent_orders",
                       {"customer_id": 1, "limit": 5, "sql_tail": "; DROP TABLE std_customers"})
 
@@ -202,15 +207,18 @@ class TestVerifier:
 
     def test_fabricated_money_blocked(self):
         out = verify_text("这单大概 350.00 元。", self.TOOL)
-        assert not out.ok and any("金额" in u for u in out.unverified)
+        assert not out.ok
+        assert any("金额" in u for u in out.unverified)
 
     def test_fabricated_qty_blocked(self):
         out = verify_text("客户订了 5 箱。", self.TOOL)
-        assert not out.ok and any("数量" in u for u in out.unverified)
+        assert not out.ok
+        assert any("数量" in u for u in out.unverified)
 
     def test_fabricated_date_blocked(self):
         out = verify_text("这笔是 11月25日 的订单。", self.TOOL)
-        assert not out.ok and any("日期" in u for u in out.unverified)
+        assert not out.ok
+        assert any("日期" in u for u in out.unverified)
 
     def test_cn_date_form_matches_source(self):
         out = verify_text("下单日是 11月20日。", self.TOOL)
@@ -223,5 +231,5 @@ class TestFootnote:
         assert fn == "[江岸餐饮桥西店 | 净销售额 | 2026-11 | 截数 2026-11-24 18:00]"
 
     def test_missing_part_rejected(self):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="口径回显缺 口径"):
             caliber_footnote("江岸", "", "2026-11", "2026-11-24")

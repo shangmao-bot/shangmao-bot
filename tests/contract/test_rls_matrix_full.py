@@ -28,7 +28,7 @@ TABLES_SCOPED = [
 ]
 
 
-@pytest.fixture()
+@pytest.fixture
 def two_lines(seed):
     """两客户（A/B 线）、各一条订单+退货+出库+收款+应收，归属两名业务员。"""
     t = seed.tenant_id
@@ -180,7 +180,8 @@ class TestPersonalKbAndConfirmation:
                              idempotency_key="memo-1")
             assert rec.record_id > 0
             own = list_own_records(s, t, "rep-a")
-            assert len(own) == 1 and "周五提醒" in own[0]["content_text"]
+            assert len(own) == 1
+            assert "周五提醒" in own[0]["content_text"]
 
     def test_colleague_cannot_see_pending_or_rejected_excerpts(self, as_role, seed):
         """同事在确认前和拒绝后看不到摘录；确认后只看到授权事实。"""

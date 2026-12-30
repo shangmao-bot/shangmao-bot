@@ -205,7 +205,9 @@ def test_three_layer_poi_deduplication_and_chain_detection() -> None:
         {"id": "B000EXACT1", "name": "完全改名了", "location": "118.1001,31.2001"},
         existing,
     )
-    assert d1 is not None and d1.status == "matched_existing" and d1.matched_customer_id == 101
+    assert d1 is not None
+    assert d1.status == "matched_existing"
+    assert d1.matched_customer_id == 101
 
     # Layer 1b: phone match within 150m
     d2 = match_poi_against_customers(
@@ -217,20 +219,25 @@ def test_three_layer_poi_deduplication_and_chain_detection() -> None:
         },
         existing,
     )
-    assert d2 is not None and d2.status == "matched_existing" and d2.matched_customer_id == 101
+    assert d2 is not None
+    assert d2.status == "matched_existing"
+    assert d2.matched_customer_id == 101
 
     # Layer 2: name similarity < 80m auto-matches; > 300m NEVER auto-merges
     d3 = match_poi_against_customers(
         {"id": "B000NEW2", "name": "星辰烟酒商行", "location": "118.1052,31.2001"},
         existing,
     )
-    assert d3 is not None and d3.status == "matched_existing" and d3.matched_customer_id == 102
+    assert d3 is not None
+    assert d3.status == "matched_existing"
+    assert d3.matched_customer_id == 102
 
     d4_far = match_poi_against_customers(
         {"id": "B000FAR", "name": "星辰烟酒商行", "location": "118.1120,31.2000"},
         existing,
     )
-    assert d4_far is not None and d4_far.status == "blank_prospect"
+    assert d4_far is not None
+    assert d4_far.status == "blank_prospect"
 
     # Layer 3: blank prospect detects chain central buy + bucketed distance + nearby peers
     d5_chain = match_poi_against_customers(

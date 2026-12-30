@@ -15,7 +15,7 @@ import contextlib
 import logging
 from collections import defaultdict
 from collections.abc import Callable
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -457,7 +457,7 @@ def build_anonymized_outlet_scoring_payload(
         {"tid": tenant_id},
     ).all()
     grids_out: list[dict[str, Any]] = []
-    now_utc = datetime.now(timezone.utc)
+    now_utc = datetime.now(UTC)
     for gkey, fb, cb, obs_at in grid_rows:
         age_days = max(0, (now_utc - obs_at).days) if obs_at is not None else 0
         age_band = (

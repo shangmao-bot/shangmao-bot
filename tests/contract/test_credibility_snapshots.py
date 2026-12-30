@@ -229,7 +229,8 @@ def test_interrupted_cannot_retire_or_release_overdue(seed, as_role, flags):
     with as_role(t, "boss", "boss") as s:
         ar = query_working_capital_report(s, t, AS_OF, role="boss")["ar_aging"]
         assert ar["ar_latest_scope"] == "unknown"
-        assert ar["ar_partial_cents"] == 100 and ar["ar_current_cents"] is None
+        assert ar["ar_partial_cents"] == 100
+        assert ar["ar_current_cents"] is None
         assert ar["ar_last_full_cents"] == 1000000
         assert overdue_customers(s, t, AS_OF) == {cid}
         assert _fallback_recommendation_exclusions(
@@ -296,8 +297,10 @@ def test_inventory_zero_multi_lot_future_damaged_and_replacement(seed, as_role, 
     _post(seed, _inv(t, 4, "2026-12-01", [("SKU-B", 5, {"snapshot_scope": "full"})]))
     api = _toolset(t, "boss", tmp_path)
     early = api.get_inventory_and_expiry_alerts(as_of_date="2026-11-28")["expiry_coverage"]
-    assert early["in_stock_rows"] == 3 and early["missing_expiry_rows"] == 2
-    assert early["sellable_in_stock_rows"] == 2 and early["sellable_in_stock_missing_rows"] == 1
+    assert early["in_stock_rows"] == 3
+    assert early["missing_expiry_rows"] == 2
+    assert early["sellable_in_stock_rows"] == 2
+    assert early["sellable_in_stock_missing_rows"] == 1
     assert {r["sku"] for r in early["missing_items"] if r["sellable"]} == {"SKU-A"}
     latest = api.get_inventory_and_expiry_alerts(as_of_date=day)["expiry_coverage"]
     assert latest["zero_or_neg_stock_rows"] == 1

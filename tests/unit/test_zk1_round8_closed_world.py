@@ -405,7 +405,8 @@ def test_zk1_r8_true_closed_world_currency_passive_causal_unitless_stored_and_cl
         "本期净销售约九万八千美元，上期 ¥7,000.00，环比增长 40.0%。",
     ):
         verdict = audit_advisor_response_against_truth(s3, fx_s)
-        assert not verdict.ok and "wrong_currency:non_cny" in verdict.reasons, (fx_s, verdict)
+        assert not verdict.ok, (fx_s, verdict)
+        assert "wrong_currency:non_cny" in verdict.reasons, (fx_s, verdict)
 
     cases = generate_eval_suite(seed=2026).cases
     for tail in (

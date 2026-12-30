@@ -158,7 +158,8 @@ def test_offline_helpers_safe_title_exclusions_visibility_and_hints() -> None:
     """P1-1 / P1-2 / P1-3 / P2-9 单元测试。"""
     # P1-2：引号内含危险字符或全空白时自动清洗或回退默认标题
     t1 = _derive_offline_title("做个《<b>门店</b>》看板 热销", ["products.pareto_abc"])
-    assert "<" not in t1 and ">" not in t1
+    assert "<" not in t1
+    assert ">" not in t1
     t2 = _derive_offline_title('做个"   "看板 热销', ["products.pareto_abc"])
     assert t2 == "热销商品与铺货动销专题"
 
@@ -205,9 +206,9 @@ def test_extract_json_object_valid(raw: str, expected: dict[str, Any]) -> None:
 
 
 def test_extract_json_object_rejects_non_json() -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="未返回合法 JSON 对象"):
         _extract_json_object("这里根本没有 JSON")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="未返回合法 JSON 对象"):
         _extract_json_object("[1, 2, 3]")
 
 

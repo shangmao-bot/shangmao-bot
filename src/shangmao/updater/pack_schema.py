@@ -274,7 +274,7 @@ class VerifiedBoardPack:
 
 
 def _is_safe_zip_member_name(name: str) -> bool:
-    if not name or name.startswith("/") or name.startswith("\\") or "\\" in name:
+    if not name or name.startswith(("/", "\\")) or "\\" in name:
         return False
     if "\x00" in name:
         return False

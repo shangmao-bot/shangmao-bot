@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -356,7 +357,8 @@ def test_v166_resolve_live_tariffs_and_dynamic_daily_cap(
         intent="overview",
         tariff_expert=25,
     )
-    assert ok_low and code_low == "ok"
+    assert ok_low
+    assert code_low == "ok"
 
 
 def test_v166_frontend_js_wechat_x5_anti_loop_and_dynamic_tariffs_in_node() -> None:
@@ -652,6 +654,7 @@ def test_v166_frontend_js_wechat_x5_anti_loop_and_dynamic_tariffs_in_node() -> N
             "PATH": str(Path(node).parent),
             "API_JS": str(_STATIC_COCKPIT / "api.js"),
             "ADV_JS": str(_STATIC_COCKPIT / "ai_advisor.js"),
+            "SYSTEMROOT": os.environ.get("SYSTEMROOT", r"C:\Windows"),
         },
         capture_output=True,
         text=True,

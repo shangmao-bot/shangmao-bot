@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from sqlalchemy import text
 
 from shangmao.actions.loop import (
@@ -142,8 +143,10 @@ def test_e2e01_discovery_fns_exclude_demo_and_synthetic_demo(app_engine, admin_e
         sole = conn.execute(
             text("SELECT candidate_count, sole_tenant_id FROM fn_setup_detect_sole_data_tenant()")
         ).one()
-    assert "demo" not in wh_tenants and "smb-synthetic-demo" not in wh_tenants
-    assert "demo" not in fw_tenants and "smb-synthetic-demo" not in fw_tenants
+    assert "demo" not in wh_tenants
+    assert "smb-synthetic-demo" not in wh_tenants
+    assert "demo" not in fw_tenants
+    assert "smb-synthetic-demo" not in fw_tenants
     assert sole[1] not in ("demo", "smb-synthetic-demo")
 
 
@@ -308,7 +311,8 @@ def test_bl01_bl02_bl03_bl17_bl18_gp_freeze_and_reconcile_calibers(seed, as_role
         boss_ctx = ViewerContext(tenant_id=t, user_id="boss-1", role="boss", is_demo=False)
         summ = _compute_period_summary(rs, boss_ctx, flt_9)
         assert m_gp1 == prim_gp1.total == summ["gross_profit_one_cents"] == 4000
-        assert miss_cnt == 2 and miss_rev == 8000
+        assert miss_cnt == 2
+        assert miss_rev == 8000
 
         # P1-1：周度看板与门店运营看板 GP1 与全盘口径（4000）严格一致；品类 SKU 数与业务视角相同
         wk_env = query_weekly(rs, boss_ctx, flt_9)
@@ -521,7 +525,8 @@ def test_bl04_bl06_bl24_action_loop_db_trigger_and_verify_gates(seed, as_role) -
             )
         )
         assert fn_src is not None
-        assert "Asia/Shanghai" in fn_src and "CURRENT_DATE" not in fn_src
+        assert "Asia/Shanghai" in fn_src
+        assert "CURRENT_DATE" not in fn_src
 
         # BL-04 Level B："必须改善"正反例（1->1 停滞被 Python 与 DB 触发器同时拒；1->2 通过）
         cust_b = s.execute(
@@ -680,7 +685,8 @@ def test_bl08_bl09_bl21_scheduler_patrol_dedup_and_im_accept(
             s, t, role="boss", user_id="boss-sched", as_of_date=date(2026, 11, 21)
         )
         sig_items = [x for x in home.items if x.item_kind == "signal"]
-        assert sig_items and "顺发超市" in sig_items[0].title
+        assert sig_items
+        assert "顺发超市" in sig_items[0].title
         out = handle_v2_command(
             s,
             InboundMessage(
@@ -692,7 +698,8 @@ def test_bl08_bl09_bl21_scheduler_patrol_dedup_and_im_accept(
             role="boss",
             as_of_date=date(2026, 11, 21),
         )
-        assert out is not None and "已认领并生成行动 #" in out.receipt_text
+        assert out is not None
+        assert "已认领并生成行动 #" in out.receipt_text
 
     # BL-08：订阅 custom morning_time=10:30 在 08:30 跳过，到 10:35 发送；同日二次触发幂等不重发
     sent_calls: list[str] = []
@@ -705,7 +712,8 @@ def test_bl08_bl09_bl21_scheduler_patrol_dedup_and_im_accept(
             http_client=hc, now_sh=datetime(2026, 11, 21, 8, 30, tzinfo=ZoneInfo("Asia/Shanghai")),
             respect_subscription_schedule=True,
         )
-        assert early["sent_count"] == 0 and early["skipped_not_due_count"] == 1
+        assert early["sent_count"] == 0
+        assert early["skipped_not_due_count"] == 1
         due = run_im_webhook_briefs_cycle(
             t, report_kind="morning", report_date=date(2026, 11, 21),
             http_client=hc, now_sh=datetime(2026, 11, 21, 10, 35, tzinfo=ZoneInfo("Asia/Shanghai")),
@@ -717,7 +725,8 @@ def test_bl08_bl09_bl21_scheduler_patrol_dedup_and_im_accept(
             http_client=hc, now_sh=datetime(2026, 11, 21, 10, 40, tzinfo=ZoneInfo("Asia/Shanghai")),
             respect_subscription_schedule=True,
         )
-        assert dup["sent_count"] == 0 and dup["skipped_idempotent_count"] == 1
+        assert dup["sent_count"] == 0
+        assert dup["skipped_idempotent_count"] == 1
         assert len(sent_calls) == 1
 
     # BL-08 补充：午后新建早报订阅当日不补发；失败订阅当日只记一次失败不每 5 分钟重试风暴
@@ -749,14 +758,16 @@ def test_bl08_bl09_bl21_scheduler_patrol_dedup_and_im_accept(
             now_sh=datetime(2026, 11, 22, 15, 5, tzinfo=ZoneInfo("Asia/Shanghai")),
             respect_subscription_schedule=True, max_retries=1, backoff_seconds=0.0,
         )
-        assert r_pm["skipped_not_due_count"] == 1 and r_pm["failed_count"] == 1
+        assert r_pm["skipped_not_due_count"] == 1
+        assert r_pm["failed_count"] == 1
         r_pm2 = run_im_webhook_briefs_cycle(
             t, report_kind="morning", report_date=date(2026, 11, 22),
             http_client=fail_hc,
             now_sh=datetime(2026, 11, 22, 15, 10, tzinfo=ZoneInfo("Asia/Shanghai")),
             respect_subscription_schedule=True, max_retries=1, backoff_seconds=0.0,
         )
-        assert r_pm2["failed_count"] == 0 and r_pm2["skipped_idempotent_count"] == 1
+        assert r_pm2["failed_count"] == 0
+        assert r_pm2["skipped_idempotent_count"] == 1
 
     # P1-4：增长类信号 closed 后复发可重开；处于 suppressed 有效期时尊重抑制窗
     with as_role(t, "boss-sched", "boss") as s:
@@ -1135,7 +1146,8 @@ def test_bl10_bl11_growth_skills_and_flywheel_walk_forward(seed, as_role) -> Non
             {"t": t, "sid": str(snap_saved["snapshot_id"])},
         )
         assert isinstance(bmj, dict)
-        assert "period_payment_cents" in bmj and "period_return_cents" in bmj
+        assert "period_payment_cents" in bmj
+        assert "period_return_cents" in bmj
 
         for idx, (obs_d, out_d) in enumerate(
             [
@@ -1445,7 +1457,8 @@ def test_bl12_bl13_bl14_bl15_bl16_bl19_bl22_bl23_bl24_regressions(seed, as_role)
 
         # BL-14：跨月凭证带 period='2026-09' 仍判 balanced=1；pending 期后红冲不锁活动 ROI
         vrep = audit_voucher_conservation(rs, t, period="2026-09")
-        assert len(vrep.balanced_vouchers) == 1 and len(vrep.imbalanced_vouchers) == 0
+        assert len(vrep.balanced_vouchers) == 1
+        assert len(vrep.imbalanced_vouchers) == 0
         roi = evaluate_self_funded_campaign_roi(
             rs, t, campaign_id="C1",
             campaign_period=("2026-09-01", "2026-09-30"),
@@ -1503,7 +1516,7 @@ def test_bl12_bl13_bl14_bl15_bl16_bl19_bl22_bl23_bl24_regressions(seed, as_role)
         assert p_row is None or (p_row.get("order_count") == 0 and p_row.get("status") != "active")
 
         # BL-24②：supplier_party 非法正则拒绝
-        with pytest.raises(ValueError):
+        with pytest.raises(ValidationError, match="rule_name"):
             preview_rule(
                 rs,
                 RuleSpec(
@@ -1537,7 +1550,8 @@ def test_bl12_bl13_bl14_bl15_bl16_bl19_bl22_bl23_bl24_regressions(seed, as_role)
             ),
             user_id="rep-1",
         )
-        assert n1.record_id != n2.record_id and "已改记到" not in n2.receipt_text
+        assert n1.record_id != n2.record_id
+        assert "已改记到" not in n2.receipt_text
         for idx_np, phrase in enumerate(("改为明天送", "改到下周三", "改善陈列后动销好")):
             n_extra = handle_note_message(
                 rep_s,

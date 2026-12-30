@@ -243,7 +243,8 @@ def test_zk1_08_t10_inventory_unknown_vs_zero_sku_batch_isolation_and_roles(
         r_true_zero = _chat(boss_c, "boss-1", "仓库里有哪些快过期的货？")
         blob_tz = " ".join([r_true_zero["reply"], *r_true_zero["bullets"]])
         assert "快过期风险 0 项" in r_true_zero["reply"]
-        assert "采购" in blob_tz and ("尚未导入" in blob_tz or "未导入" in blob_tz)
+        assert "采购" in blob_tz
+        assert ("尚未导入" in blob_tz or "未导入" in blob_tz)
 
         # 3) S5 商品隔离 + 多批次聚合 + 异仓/过期品/残次隔离仓各自口径
         with seed.session() as db, db.begin():
@@ -337,8 +338,10 @@ def test_zk1_08_t10_inventory_unknown_vs_zero_sku_batch_isolation_and_roles(
                 *[f"{m['label']}:{m['value']}:{m['sub']}" for m in r_juice_wh1["metrics"]],
             ]
         )
-        assert "2 批" in j1_blob and "30" in j1_blob, j1_blob
-        assert "二号分仓" not in j1_blob and "纯牛奶" not in j1_blob, j1_blob
+        assert "2 批" in j1_blob, j1_blob
+        assert "30" in j1_blob, j1_blob
+        assert "二号分仓" not in j1_blob, j1_blob
+        assert "纯牛奶" not in j1_blob, j1_blob
 
         # 问鲜橙果汁（全仓）：主仓 2 批(30) + 分仓 1 批(5) = 3 批、合计 35
         r_juice_all = _chat(boss_c, "boss-1", "鲜橙果汁有哪些快过期的临期库存？")
@@ -349,7 +352,8 @@ def test_zk1_08_t10_inventory_unknown_vs_zero_sku_batch_isolation_and_roles(
                 *[f"{m['label']}:{m['value']}:{m['sub']}" for m in r_juice_all["metrics"]],
             ]
         )
-        assert "3 批" in ja_blob and "35" in ja_blob, ja_blob
+        assert "3 批" in ja_blob, ja_blob
+        assert "35" in ja_blob, ja_blob
 
         # 问纯牛奶（仅已过期死货 1 批）：不混入“可售临期批次”或输出“剩 -20 天”
         r_milk = _chat(boss_c, "boss-1", "纯牛奶的临期和过期库存情况怎么样？")
@@ -366,7 +370,8 @@ def test_zk1_08_t10_inventory_unknown_vs_zero_sku_batch_isolation_and_roles(
 
         # 4) 未支持的单店库存粒度：问“松林超市有多少快过期的库存？”须说明仓库维度不支持门店拆分
         r_store_inv = _chat(boss_c, "boss-1", "松林超市有多少快过期的临期库存？")
-        assert "仓库" in r_store_inv["reply"] and (
+        assert "仓库" in r_store_inv["reply"], r_store_inv["reply"]
+        assert (
             "不支持" in r_store_inv["reply"] or "待核" in r_store_inv["reply"]
         ), r_store_inv["reply"]
         assert "鲜橙果汁" not in " ".join([r_store_inv["reply"], *r_store_inv["bullets"]])
@@ -380,18 +385,23 @@ def test_zk1_08_t10_inventory_unknown_vs_zero_sku_batch_isolation_and_roles(
                 *[f"{m['label']}:{m['value']}:{m['sub']}" for m in r_health["metrics"]],
             ]
         )
-        assert "临期 2 项" in h_blob and "死货 1 批" in h_blob, h_blob
+        assert "临期 2 项" in h_blob, h_blob
+        assert "死货 1 批" in h_blob, h_blob
 
     # 6) 角色成本字段硬隔离：ops 与 sales 查临期库存绝不返回成本金额、在库估值或利润推断
     with TestClient(create_app(local_identity=(tid, "ops-1", "ops"))) as ops_c:
         r_ops = _chat(ops_c, "ops-1", "鲜橙果汁有哪些快过期的临期库存？")
         ops_blob = json.dumps(r_ops, ensure_ascii=False)
-        assert "账面成本" not in ops_blob and "在库总估值" not in ops_blob
-        assert "450.00" not in ops_blob and "525.00" not in ops_blob
+        assert "账面成本" not in ops_blob
+        assert "在库总估值" not in ops_blob
+        assert "450.00" not in ops_blob
+        assert "525.00" not in ops_blob
         assert "3 批" in ops_blob
 
     with TestClient(create_app(local_identity=(tid, "rep-a", "sales"))) as sales_c:
         r_sales = _chat(sales_c, "rep-a", "清润绿茶可卖库存怎么样？")
         sales_blob = json.dumps(r_sales, ensure_ascii=False)
-        assert "鲜橙果汁" not in sales_blob and "纯牛奶" not in sales_blob
-        assert "成本" not in sales_blob and "400.00" not in sales_blob
+        assert "鲜橙果汁" not in sales_blob
+        assert "纯牛奶" not in sales_blob
+        assert "成本" not in sales_blob
+        assert "400.00" not in sales_blob

@@ -8,7 +8,7 @@ import argparse
 import io
 import json
 from contextlib import redirect_stdout
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -58,7 +58,8 @@ def test_ar_f2_global_zero_egress_lock_blocks_amap_client(
         "tenant_id: t-egress\ncloud_llm: false\n", encoding="utf-8"
     )
     locked, reason = is_zero_egress_locked("t-egress", tmp_path)
-    assert locked and "零外传" in reason
+    assert locked
+    assert "零外传" in reason
     cli = AmapClient(tenant_id="t-egress", config_dir=tmp_path)
     with pytest.raises(AmapZeroEgressBlockedError):
         cli.geocode("合成测试路1号")
@@ -77,7 +78,8 @@ def test_ar_f6_ar_f7_polygon_estimate_persistent_quota_and_null_coords(
         used_this_month=400,
     )
     assert est.estimated_calls == 9 + 2133
-    assert est.used_this_month == 400 and est.remaining_monthly_cap == 2100
+    assert est.used_this_month == 400
+    assert est.remaining_monthly_cap == 2100
     assert est.fits_monthly_cap is False  # 400 + 2142 = 2542 > 2500
 
     qfile = tmp_path / "amap_quota.json"
@@ -201,8 +203,8 @@ def test_ar_f9_telemetry_purge_cycle_and_scheduler_registration(seed, admin_engi
             ),
             {
                 "t": t,
-                "old": datetime.now(timezone.utc) - timedelta(days=120),
-                "recent": datetime.now(timezone.utc) - timedelta(days=2),
+                "old": datetime.now(UTC) - timedelta(days=120),
+                "recent": datetime.now(UTC) - timedelta(days=2),
             },
         )
         db.commit()
@@ -211,7 +213,8 @@ def test_ar_f9_telemetry_purge_cycle_and_scheduler_registration(seed, admin_engi
     assert any(job.id == TELEMETRY_PURGE_JOB_ID for job in sched.get_jobs())
 
     res = run_telemetry_purge_cycle(engine=admin_engine)
-    assert res["error_count"] == 0 and res["deleted_count"] >= 1
+    assert res["error_count"] == 0
+    assert res["deleted_count"] >= 1
     with seed.session() as db:
         names = list(
             db.scalars(
@@ -234,7 +237,8 @@ def test_ui01_to_ui03_static_asset_guards_and_contrast_fixes() -> None:
     assert "无法加载「${esc(tabLabel)}」" in app_js
 
     radar_js = (_STATIC_DIR / "radar" / "radar.js").read_text(encoding="utf-8")
-    assert ".innerHTML" not in radar_js and "eval(" not in radar_js
+    assert ".innerHTML" not in radar_js
+    assert "eval(" not in radar_js
     assert "res.reused" in radar_js
     assert "只读/演示模式" in radar_js
     assert "TIER_LABELS[it.action_tier]" in radar_js
@@ -326,13 +330,15 @@ def test_perf_readonly_memoization_query_counts_and_tenant_isolation(
             cov1 = return_coverage_for_period(s1, t1, "2026-11-01", "2026-12-01")
             n_after_cov = len(sql_log)
             cov2 = return_coverage_for_period(s1, t1, "2026-11-01", "2026-12-01")
-            assert cov1 == cov2 and len(sql_log) == n_after_cov
+            assert cov1 == cov2
+            assert len(sql_log) == n_after_cov
 
             sum1 = _compute_period_summary(s1, v1, flt)
             n_after_sum = len(sql_log)
             sum2 = _compute_period_summary(s1, v1, flt)
             assert sum1["gross_sales_cents"] == 10000
-            assert sum2["gross_sales_cents"] == 10000 and len(sql_log) == n_after_sum
+            assert sum2["gross_sales_cents"] == 10000
+            assert len(sql_log) == n_after_sum
 
             ck1 = str(
                 s1.scalar(

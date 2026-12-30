@@ -38,7 +38,8 @@ def _import_fetcher(rel_path: str, mod_name: str):
     import importlib.util
 
     spec = importlib.util.spec_from_file_location(mod_name, REPO_ROOT / rel_path)
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = mod
     spec.loader.exec_module(mod)
@@ -723,7 +724,8 @@ def test_ing12_ing13_ing14_ing21_adapters(tmp_path: Path) -> None:
         db_ok, tenant_id="t-db", source_system="zksr_b2b"
     )
     sol0 = res_db.package.tables["sales_order_lines"][0]
-    assert sol0["trade_qty"] == "1" and sol0["trade_unit_price"] == "300.00"
+    assert sol0["trade_qty"] == "1"
+    assert sol0["trade_unit_price"] == "300.00"
     assert sol0["base_qty"] == "2400"
     hdr0 = {o["doc_no"]: o for o in res_db.package.tables["sales_orders"]}["DB-1"]
     assert hdr0["posted_at"] == "2026-01-05T09:15:00+08:00"
@@ -1000,12 +1002,24 @@ def test_ing18_and_ing22_autofetch_and_contract_guidance(tmp_path: Path, monkeyp
             import_to_db=False,
         )
         assert r.ok is True
-    assert "--start-date" in captured_cmds[0] and "2026-01-01" in captured_cmds[0]
-    assert "--start-date" in captured_cmds[1] and "2026-01-01" in captured_cmds[1]
+    assert "--start-date" in captured_cmds[0]
+    assert "2026-01-01" in captured_cmds[0]
+    assert "--start-date" in captured_cmds[1]
+    assert "2026-01-01" in captured_cmds[1]
 
-    # 并发锁已占用时，第二次调用直接返回 stage='lock'
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="auto_fetch 并发锁依赖 fcntl，仅 Unix 可用"
+)
+def test_ing18_autofetch_lock_is_held_by_other_task(tmp_path: Path, monkeypatch) -> None:
+    """并发锁已占用时，第二次调用直接返回 stage='lock'。"""
     import fcntl
 
+    from shangmao.connectors import auto_fetch as af_mod
+
+    monkeypatch.setattr(
+        af_mod, "_run_fetcher_with_progress", lambda *a, **k: (0, "ok", "")
+    )
     lock_dir = tmp_path / "locked_dir"
     lock_dir.mkdir(parents=True, exist_ok=True)
     with (lock_dir / ".fetch.lock").open("w+") as fh:
@@ -1019,5 +1033,6 @@ def test_ing18_and_ing22_autofetch_and_contract_guidance(tmp_path: Path, monkeyp
             dry_run=True,
             import_to_db=False,
         )
-        assert r_busy.ok is False and r_busy.stage == "lock"
+        assert r_busy.ok is False
+        assert r_busy.stage == "lock"
         fcntl.flock(fh.fileno(), fcntl.LOCK_UN)

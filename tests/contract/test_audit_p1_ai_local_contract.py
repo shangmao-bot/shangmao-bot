@@ -148,7 +148,8 @@ def test_p1_ai_local_full_chain_contract(
         for msg in ("这段时间生意怎么样", "今天先办哪几件事", "老店为什么不拿货了"):
             ans = _ask(sales_cn_c, {"message": msg})
             blob = f"{ans['reply']} {' '.join(ans['bullets'])}"
-            assert "毛利" not in blob and "单位成本" not in blob
+            assert "毛利" not in blob
+            assert "单位成本" not in blob
 
         # 2) 0 管辖门店业务员查老店停购不崩 500
         ans_empty_diag = _ask(sales_empty_c, {"message": "老店为什么不拿货了"})

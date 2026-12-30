@@ -23,7 +23,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -289,7 +289,7 @@ def check_app_update(
         requires_migration=latest.requires_migration,
         git_tag=latest.git_tag,
         signer_key_id=signer,
-        checked_at=datetime.now(timezone.utc).isoformat(),
+        checked_at=datetime.now(UTC).isoformat(),
     )
     if update_cache:
         global _CACHED_CHECK
@@ -436,7 +436,7 @@ def backup_database_with_pg_dump(
     if os.name != "nt":
         with contextlib.suppress(OSError):
             os.chmod(backup_dir, 0o700)
-    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     out_file = backup_dir / f"shangmao_{db_name}_{ts}.dump"
 
     env = dict(os.environ)

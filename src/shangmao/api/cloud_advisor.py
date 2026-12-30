@@ -85,7 +85,7 @@ logger = logging.getLogger("shangmao.cloud_advisor")
 ADVISOR_DELIVERY_TTL_SECONDS = 86_400
 ORPHAN_EPHEMERAL_KEY_MAX_AGE_SECONDS = 25 * 3600
 CONFIRM_TOKEN_TTL_SECONDS = 600
-CACHE_RENDER_SCHEMA_VER = "v1.7.19"
+CACHE_RENDER_SCHEMA_VER = "v1.7.21"
 _LEGACY_SCORE_DISC_RE = re.compile(
     r"(?:·\s*)?(?:本次实扣\s*\d+\s*积分(?:\s*·\s*剩余\s*\d+\s*积分)?|"
     r"0\s*(?:积分|扣分)|实扣\s*\d+\s*分)"
@@ -910,11 +910,11 @@ def _verify_signal_slot_clause(
     # 整段跨标点（逗号/问号/括号/指代词/主语评述）方向否定与传闻模态预检
     if slot or all_refs:
         prose_dir_probe = prose
-        for _rev_d, rev_phrases in _REVERSAL_OPPOSITE_MAP.items():
+        for rev_phrases in _REVERSAL_OPPOSITE_MAP.values():
             for rp in rev_phrases:
                 if rp in prose_dir_probe:
                     prose_dir_probe = prose_dir_probe.replace(rp, "")
-        for _d_name, d_pat in _DIRECTION_PATTERNS.items():
+        for d_pat in _DIRECTION_PATTERNS.values():
             for dm_full in d_pat.finditer(prose_dir_probe):
                 neg_win_full = _PLACEHOLDER_RE.sub(
                     "", prose_dir_probe[max(0, dm_full.start() - 24) : dm_full.start()]
@@ -1028,7 +1028,7 @@ def _verify_signal_slot_clause(
                 for sn in specific_slot_names
                 if len(ai_advisor._STORE_SUFFIX_RE.sub("", sn).strip()) >= 2
             }
-            for _et, ename in local_entity_map.items():
+            for ename in local_entity_map.values():
                 en_s = str(ename or "").strip()
                 if len(en_s) < 2 or en_s in {"全盘", "全公司", "公司", "整体"}:
                     continue
@@ -1617,9 +1617,7 @@ def validate_and_pin_endpoint(
     if not host:
         raise CloudAdvisorError("missing_host", "接口地址缺少主机名", 400)
     if (
-        host in {"localhost", "localhost.localdomain"}
-        or host.endswith(".local")
-        or host.endswith(".internal")
+        host in {"localhost", "localhost.localdomain"} or host.endswith((".local", ".internal"))
     ):
         raise CloudAdvisorError("forbidden_internal_host", "禁止访问本机或内网域名", 403)
     port = parsed.port or 443
@@ -1738,9 +1736,7 @@ def _validate_url_structure_no_dns(
     if not host:
         raise CloudAdvisorError("missing_host", "接口地址缺少主机名", 400)
     if (
-        host in {"localhost", "localhost.localdomain"}
-        or host.endswith(".local")
-        or host.endswith(".internal")
+        host in {"localhost", "localhost.localdomain"} or host.endswith((".local", ".internal"))
     ):
         raise CloudAdvisorError("forbidden_internal_host", "禁止访问本机或内网域名", 403)
     port = parsed.port or 443
@@ -2580,7 +2576,7 @@ def _load_byok_master_key(
 
 
 def _byok_aad(tenant_id: str) -> bytes:
-    return f"byok-v2:{tenant_id}".encode("utf-8")
+    return f"byok-v2:{tenant_id}".encode()
 
 
 def write_tenant_byok_secret(
@@ -3149,7 +3145,7 @@ def _extract_session_engine(session: Any) -> Engine | None:
 
 
 def _ambiguous_submit_sig(signal_hash: str, mode: str) -> str:
-    return hashlib.sha256(f"{signal_hash}|{mode}".encode("utf-8")).hexdigest()[:24]
+    return hashlib.sha256(f"{signal_hash}|{mode}".encode()).hexdigest()[:24]
 
 
 def record_ambiguous_cloud_submit(
@@ -3218,8 +3214,7 @@ def get_pending_ambiguous_cloud_submit(
                 },
             )
             if isinstance(db_cjid, str) and (
-                db_cjid.startswith(f"unknown:{amb_sig}:")
-                or db_cjid.startswith(f"submitting:{amb_sig}:")
+                db_cjid.startswith((f"unknown:{amb_sig}:", f"submitting:{amb_sig}:"))
             ):
                 found_req_id = db_cjid.split(":", 2)[2] or "pending"
                 record_ambiguous_cloud_submit(
@@ -4310,7 +4305,7 @@ def _format_clean_local_fact(metric: AdvisorMetric) -> str:
 
 def _opaque_owner_user_id(tenant_id: str, user_id: str) -> str:
     """将公司内部 user_id 单向哈希为不含 PII 的租户内用户标识，用于云端跨用户隔离。"""
-    digest = hashlib.sha256(f"{tenant_id}\x1f{user_id}".encode("utf-8")).hexdigest()[:24]
+    digest = hashlib.sha256(f"{tenant_id}\x1f{user_id}".encode()).hexdigest()[:24]
     return f"u_{digest}"
 
 
@@ -4561,7 +4556,7 @@ def activate_cloud_advisor(
     priv, pub_b64, fp = ensure_local_ed25519_keypair(_ed25519_key_path(tenant_id, config_dir))
     c_hash = hashlib.sha256(norm_code.encode("utf-8")).hexdigest()
     ts = str(int(time.time()))
-    proof_msg = f"{ts}\nACTIVATE\n{c_hash}\n{pub_b64}".encode("utf-8")
+    proof_msg = f"{ts}\nACTIVATE\n{c_hash}\n{pub_b64}".encode()
     proof_sig_b64 = base64.b64encode(priv.sign(proof_msg)).decode("ascii")
 
     client, norm_base, _, owned = _make_pinned_client(
@@ -5325,12 +5320,10 @@ def _decrypt_and_assemble_reply(
                 raise CloudAdvisorError("invalid_envelope_credits", "云端信封积分字段异常", 502)
             env_credits = int(raw_sc)
             aad = (
-                f"zhuoke-v2:{ctx.cloud_job_id}:{ctx.principal_id}:{env_tier}:{env_credits}".encode(
-                    "utf-8"
-                )
+                f"zhuoke-v2:{ctx.cloud_job_id}:{ctx.principal_id}:{env_tier}:{env_credits}".encode()
             )
         else:
-            aad = f"zhuoke-v1:{ctx.cloud_job_id}".encode("utf-8")
+            aad = f"zhuoke-v1:{ctx.cloud_job_id}".encode()
         clear = json.loads(AESGCM(aes_key).decrypt(nonce, ct, aad).decode("utf-8"))
     except (CloudAdvisorError, InvalidTag):
         raise

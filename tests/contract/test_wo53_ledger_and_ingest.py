@@ -338,7 +338,8 @@ def test_f01_f02_f04_partial_expiry_snapshot_valuation_and_confirmed_orders(seed
     with as_role(t, "fin-1", "finance") as s:
         s.execute(text("SET TRANSACTION READ ONLY"))
         val, missing_skus = inventory_value_cents(s, t, "2026-11-30")
-        assert val == 14000 and missing_skus == 0
+        assert val == 14000
+        assert missing_skus == 0
         alerts = stock_health_alerts(s, t, "2026-11-30")
         by_sku = {it["sku"]: it for it in alerts.items}
         assert by_sku["SKU-EXP"]["has_partial_expiry"] is True
@@ -464,7 +465,8 @@ def test_f03_f06_path2_and_f08_return_coverage_and_all_missing_frozen_display(
     with as_role(t, "fin-1", "finance") as s2:
         s2.execute(text("SET TRANSACTION READ ONLY"))
         cov_p2 = return_coverage_for_period(s2, t, "2026-11-01", "2026-12-01")
-        assert not cov_p2["complete"] and "2026-11-30" in cov_p2["missing_dates"]
+        assert not cov_p2["complete"]
+        assert "2026-11-30" in cov_p2["missing_dates"]
         assert any("销售明细" in r for r in cov_p2["reasons"])
 
     # F08: 全量缺成本月份即使冻结，cost_coverage 标记 all_cost_missing，财报不报 GP1=0
@@ -791,13 +793,15 @@ def test_batch1b_zhoupu_f05_f06_fetchers_f07_subcent_f10_reject_and_f11_diff_fro
         {},
         {},
     )
-    assert len(po_rows) == 1 and po_rows[0]["quantity"] == "待核"
+    assert len(po_rows) == 1
+    assert po_rows[0]["quantity"] == "待核"
     mv_rows = _ZP["normalize_inventory_moves_rows"](
         [("2026-11-10", {"goodsId": "S1", "goodsName": "茶", "baseQuantity": "待核"})],
         {},
         {},
     )
-    assert len(mv_rows) == 1 and mv_rows[0]["quantity"] == "待核"
+    assert len(mv_rows) == 1
+    assert mv_rows[0]["quantity"] == "待核"
     sale_rows = _ZP["normalize_sales_rows"](
         [
             {

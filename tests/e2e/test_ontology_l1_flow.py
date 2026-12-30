@@ -190,24 +190,29 @@ def test_l1_three_tables_onboarding_to_workbench_drilldown(
     boss_auth = ("boss-1", "test-pw")
     resp = boss_client.get("/?page=route_weekly", auth=boss_auth)
     assert resp.status_code == 200
-    assert "线路净销售额" in resp.text and "城东线" in resp.text and "城西线" in resp.text
+    assert "线路净销售额" in resp.text
+    assert "城东线" in resp.text
+    assert "城西线" in resp.text
     assert "首次配置溯及历史" in resp.text
 
     # 筛选城东线（在场景卡片部分精确排除顺丰小超）
     filtered = boss_client.get("/?page=route_weekly&selector=城东线", auth=boss_auth).text
     scenario_section = filtered.split("<caption>终端门店状态与末单下钻</caption>")[1]
-    assert "兴旺便利店" in scenario_section and "顺丰小超" not in scenario_section
+    assert "兴旺便利店" in scenario_section
+    assert "顺丰小超" not in scenario_section
 
     # 点击末单号 SO-101 签名链接下钻，第二次点击失效 (410)
     links = re.findall(r"href='(/d\?doc=sales_order%3ASO-101[^']+)'", scenario_section)
     assert len(links) == 1
     d1 = boss_client.get(links[0].replace("&amp;", "&"), auth=boss_auth)
-    assert d1.status_code == 200 and d1.json()["detail"]["doc_no"] == "SO-101"
+    assert d1.status_code == 200
+    assert d1.json()["detail"]["doc_no"] == "SO-101"
     d2 = boss_client.get(links[0].replace("&amp;", "&"), auth=boss_auth)
     assert d2.status_code == 410
 
     # 业务员角色进入工作台：只能看到城东线的兴旺便利店，整页均看不到城西线顺丰小超
     rep_client = TestClient(create_app(config_dir=inst, local_identity=(t, "rep-east", "sales")))
     rep_html = rep_client.get("/?page=route_weekly", auth=("rep-east", "test-pw")).text
-    assert "兴旺便利店" in rep_html and "顺丰小超" not in rep_html
+    assert "兴旺便利店" in rep_html
+    assert "顺丰小超" not in rep_html
     assert "全局挂起金额仅管理岗可见" in rep_html

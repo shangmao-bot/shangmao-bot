@@ -111,9 +111,11 @@ def test_scheduler_default_off_advisory_lock_rls_discovery_and_idempotency(
         rt2 = SchedulerRuntime(enabled=True, engine=app_engine(), advisory_lock_key=lock_key)
         try:
             assert rt1.start() is True
-            assert rt1.running is True and rt1.lock_held is True
+            assert rt1.running is True
+            assert rt1.lock_held is True
             assert rt2.start() is False
-            assert rt2.running is False and rt2.lock_held is False
+            assert rt2.running is False
+            assert rt2.lock_held is False
         finally:
             rt2.shutdown()
             rt1.shutdown()
@@ -191,8 +193,10 @@ def test_scheduler_default_off_advisory_lock_rls_discovery_and_idempotency(
                 http_client=hc,
                 backoff_seconds=0.0,
             )
-        assert c1["sent_count"] == 1 and c1["skipped_idempotent_count"] == 0
-        assert c2["sent_count"] == 0 and c2["skipped_idempotent_count"] == 1
+        assert c1["sent_count"] == 1
+        assert c1["skipped_idempotent_count"] == 0
+        assert c2["sent_count"] == 0
+        assert c2["skipped_idempotent_count"] == 1
         assert len(sent_urls) == 1
 
         # 6) /api/admin/scheduler/status 权限矩阵（仅 boss/admin 可见，且不含 webhook URL）
@@ -200,7 +204,9 @@ def test_scheduler_default_off_advisory_lock_rls_discovery_and_idempotency(
         st_resp = boss_c.get("/api/admin/scheduler/status")
         assert st_resp.status_code == 200
         st_body = st_resp.json()
-        assert "running" in st_body and "lock_held" in st_body and "next_runs" in st_body
+        assert "running" in st_body
+        assert "lock_held" in st_body
+        assert "next_runs" in st_body
         assert "schedsecret999" not in json.dumps(st_body, ensure_ascii=False)
     finally:
         _cleanup_tenant(admin_engine, tid)
@@ -266,7 +272,8 @@ def test_setup_remote_blocked_no_status_enum_and_sole_tenant_auto_align(
             },
         )
         assert r_multi.status_code == 409
-        assert t1 not in r_multi.text and t2 not in r_multi.text
+        assert t1 not in r_multi.text
+        assert t2 not in r_multi.text
 
         # 4) 仅剩唯一非 demo 数据租户 t1 时，传 default 自动对齐到 t1
         _cleanup_tenant(admin_engine, t2)

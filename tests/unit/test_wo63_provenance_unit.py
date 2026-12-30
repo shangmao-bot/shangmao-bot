@@ -201,7 +201,8 @@ def test_remote_fallback_preserves_source_version_and_real_expert_adoption(
     assert expert_tool["knowledge_version"] == "kb-synth-v1"
     assert expert_tool["fallback_reason"] == "remote_unavailable"
     assert expert_tool["used_in_final_answer"] is True
-    assert expert["mounted"] is True and expert["executed"] is True
+    assert expert["mounted"] is True
+    assert expert["executed"] is True
     assert expert["used_in_final_answer"] is True
     assert expert["validation_status"] == "passed"
     assert expert["source"] == "local_expert_operator"
@@ -292,7 +293,8 @@ def test_knowledge_card_source_version_and_final_ref_are_provenanced(
     assert cards[0]["knowledge_version"] == "2026.1"
     assert cards[0]["used_in_final_answer"] is True
     knowledge = _provenance(final)["knowledge"]
-    assert knowledge["mounted"] is True and knowledge["executed"] is True
+    assert knowledge["mounted"] is True
+    assert knowledge["executed"] is True
     assert knowledge["used_in_final_answer"] is True
     assert knowledge["validation_status"] == "passed"
     assert _provenance(final)["claims"][0]["content_class"] == "knowledge_reference"
@@ -331,7 +333,8 @@ def test_number_validation_failure_records_final_fallback_and_safe_reason(
         [tool_round(_tool_call("overview", "get_company_overview")), bad]
     )
     final = final_of(events)
-    assert "999.00" not in final["reply"] and "〔待核〕" in final["reply"]
+    assert "999.00" not in final["reply"]
+    assert "〔待核〕" in final["reply"]
     provenance = _provenance(final)
     assert any(n["code"] == "ungrounded_number_masked" for n in provenance["advisory_notes"])
     # shadow 回退模式：记录 numbers=failed 与 fallback
@@ -357,7 +360,8 @@ def test_source_validation_failure_records_invalid_ref_without_raw_detail(
         [tool_round(_tool_call("overview", "get_company_overview")), bad]
     )
     final = final_of(events)
-    assert "12.5" not in final["reply"] and "〔待核〕" in final["reply"]
+    assert "12.5" not in final["reply"]
+    assert "〔待核〕" in final["reply"]
     provenance = _provenance(final)
     assert any(n["code"] == "invalid_citation_masked" for n in provenance["advisory_notes"])
     assert "$.data.kpi.not_real" not in json.dumps(provenance, ensure_ascii=False)

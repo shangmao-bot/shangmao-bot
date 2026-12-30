@@ -73,7 +73,8 @@ def test_reconcile_alembic_public_v14_loads_instance_env(monkeypatch: pytest.Mon
     """桥接脚本解析迁移连接串前必须先调用 load_instance_runtime_env()。"""
     script_path = REPO_ROOT / "scripts" / "reconcile_alembic_public_v14.py"
     spec = importlib.util.spec_from_file_location("reconcile_v14_mod", script_path)
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules["reconcile_v14_mod"] = mod
     try:

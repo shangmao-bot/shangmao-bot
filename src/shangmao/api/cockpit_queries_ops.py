@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any
@@ -21,6 +22,7 @@ from shangmao.api.cockpit_queries_core import (
     _build_week_matrix,
     _compute_delivery_timeliness,
     _compute_period_summary,
+    _dim_filter_join_and_where,
     _disclosure_out,
     _filtered_sales_base_sql,
     _has_order_route_names,
@@ -45,6 +47,7 @@ from shangmao.ontology.concepts import (
     store_lifecycle,
 )
 from shangmao.ontology.primitives import customer_dim_join_sql
+from shangmao.reconcile.daily_rollup import can_use_daily_product_rollup, can_use_daily_rollup
 from shangmao.reconcile.metrics import return_coverage_for_period
 from shangmao.reconcile.snapshots import overdue_customers
 
@@ -79,32 +82,152 @@ def query_weekly(
         )
 
     can_cost = viewer.role in COST_VISIBLE_ROLES
-    cte, params = _filtered_sales_base_sql(viewer, filters, include_cost=can_cost)
-    wrows = session.execute(
-        text(
-            f"""
-            {cte}
-            SELECT to_char(date_trunc('week', bdate)::date, 'IYYY-"W"IW') AS week_label,
-                   date_trunc('week', bdate)::date AS iso_week_start,
-                   MIN(bdate) AS first_date,
-                   MAX(bdate) AS last_date,
-                   COALESCE(SUM(gross_sale_amount), 0) AS gross_dec,
-                   COALESCE(SUM(return_amount), 0) AS ret_dec,
-                   COALESCE(SUM(net_amount), 0) AS net_dec,
-                   COUNT(DISTINCT CASE WHEN kind = 'sale' AND NOT is_reversal THEN doc_no END)
-                     AS order_count,
-                   COUNT(DISTINCT CASE WHEN kind = 'sale' AND NOT is_reversal THEN store_id END)
-                     AS store_count,
-                   COUNT(DISTINCT CASE WHEN kind = 'sale' AND NOT is_reversal THEN sku END)
-                     AS sku_count
-                   {gp1_agg_select_sql(round_int=True) if can_cost else ""}
-            FROM filtered_lines
-            GROUP BY week_label, iso_week_start
-            ORDER BY iso_week_start
-            """
-        ),
-        params,
-    ).mappings().all()
+    use_ru_weekly = can_use_daily_rollup(
+        session,
+        viewer.tenant_id,
+        include_cost=can_cost,
+        has_product_filter=bool(filters.sku or filters.category),
+    )
+    ru_non_gift_w = "" if can_cost else " AND ru.has_non_gift_line"
+    if use_ru_weekly:
+        dim_join_ru, dim_where_ru = _dim_filter_join_and_where(
+            filters, "ru.customer_id", "ru.business_date"
+        )
+        ru_gp_sql = (
+            ", CAST(ROUND(COALESCE(SUM(ru.gp1_dec), 0)) AS BIGINT) AS gp1_cents"
+            ", CAST(ROUND(COALESCE(SUM(ru.covered_sales_dec), 0)) AS BIGINT) AS cov_cents"
+            ", COALESCE(SUM(ru.covered_cost_rows), 0) AS cov_cost_rows"
+            ", COALESCE(SUM(ru.missing_cost_rows), 0) AS miss_cost_rows"
+            if can_cost
+            else ""
+        )
+        ru_params = {
+            "t": viewer.tenant_id,
+            "ps": filters.period_start,
+            "pe": filters.period_end,
+            "as_of": filters.as_of_date,
+            "dk": filters.dim_key,
+            "dnode": filters.dim_node,
+            "skey": filters.store_key,
+        }
+        wrows_base = session.execute(
+            text(
+                f"""
+                SELECT to_char(date_trunc('week', ru.business_date)::date, 'IYYY-"W"IW')
+                         AS week_label,
+                       date_trunc('week', ru.business_date)::date AS iso_week_start,
+                       MIN(ru.business_date) AS first_date,
+                       MAX(ru.business_date) AS last_date,
+                       COALESCE(SUM(ru.gross_sales_dec), 0) AS gross_dec,
+                       COALESCE(SUM(ru.return_amount_dec), 0) AS ret_dec,
+                       COALESCE(SUM(ru.net_sales_dec), 0) AS net_dec,
+                       COALESCE(SUM(ru.sale_order_count), 0) AS order_count,
+                       COUNT(DISTINCT CASE WHEN ru.sale_order_count > 0
+                                           THEN ru.customer_id END) AS store_count
+                       {ru_gp_sql}
+                FROM rpt_daily_store_sales ru
+                {dim_join_ru}
+                WHERE ru.tenant_id = :t
+                  AND ru.business_date >= CAST(:ps AS date)
+                  AND ru.business_date < CAST(:pe AS date)
+                  {ru_non_gift_w}
+                  {dim_where_ru}
+                  {_sales_cust_scope_sql(viewer, "ru.customer_id")}
+                GROUP BY week_label, iso_week_start
+                ORDER BY iso_week_start
+                """
+            ),
+            ru_params,
+        ).mappings().all()
+        use_prod_ru_weekly = can_use_daily_product_rollup(
+            session,
+            viewer.tenant_id,
+            is_staff=viewer.role in STAFF_ROLE_SET,
+            include_cost=False,
+            has_customer_scope_filter=bool(filters.dim_node or filters.store_key),
+        )
+        if use_prod_ru_weekly:
+            sku_by_week = {
+                str(r[0]): int(r[1] or 0)
+                for r in session.execute(
+                    text(
+                        """
+                        SELECT to_char(date_trunc('week', business_date)::date, 'IYYY-"W"IW'),
+                               COUNT(DISTINCT product_id)
+                        FROM rpt_daily_product_sales
+                        WHERE tenant_id = :t
+                          AND business_date >= CAST(:ps AS date)
+                          AND business_date < CAST(:pe AS date)
+                          AND has_valid_sale
+                        GROUP BY 1
+                        """
+                    ),
+                    {"t": viewer.tenant_id, "ps": filters.period_start, "pe": filters.period_end},
+                ).all()
+            }
+        else:
+            dim_join_o, dim_where_o = _dim_filter_join_and_where(
+                filters, "COALESCE(o.delivery_store_id, o.billing_customer_id)", "o.business_date"
+            )
+            sku_by_week = {
+                str(r[0]): int(r[1] or 0)
+                for r in session.execute(
+                    text(
+                        f"""
+                        SELECT to_char(date_trunc('week', o.business_date)::date, 'IYYY-"W"IW'),
+                               COUNT(DISTINCT l.product_id)
+                        FROM std_sales_orders o
+                        JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                        {dim_join_o}
+                        WHERE o.tenant_id = :t
+                          AND o.business_date >= CAST(:ps AS date)
+                          AND o.business_date < CAST(:pe AS date)
+                          AND o.order_status IN ('confirmed', 'header_only')
+                          AND NOT o.is_reversal
+                          AND NOT l.is_free_gift
+                          {dim_where_o}
+                          {_sales_cust_scope_sql(
+                              viewer, "COALESCE(o.delivery_store_id, o.billing_customer_id)"
+                          )}
+                        GROUP BY 1
+                        """
+                    ),
+                    ru_params,
+                ).all()
+            }
+        wrows: Sequence[Any] = [
+            {**dict(r), "sku_count": sku_by_week.get(str(r["week_label"]), 0)}
+            for r in wrows_base
+        ]
+    else:
+        cte, params = _filtered_sales_base_sql(
+            viewer, filters, include_cost=can_cost, session=session
+        )
+        wrows = session.execute(
+            text(
+                f"""
+                {cte}
+                SELECT to_char(date_trunc('week', bdate)::date, 'IYYY-"W"IW') AS week_label,
+                       date_trunc('week', bdate)::date AS iso_week_start,
+                       MIN(bdate) AS first_date,
+                       MAX(bdate) AS last_date,
+                       COALESCE(SUM(gross_sale_amount), 0) AS gross_dec,
+                       COALESCE(SUM(return_amount), 0) AS ret_dec,
+                       COALESCE(SUM(net_amount), 0) AS net_dec,
+                       COUNT(DISTINCT CASE WHEN kind = 'sale' AND NOT is_reversal THEN doc_no END)
+                         AS order_count,
+                       COUNT(DISTINCT CASE WHEN kind = 'sale' AND NOT is_reversal THEN store_id END)
+                         AS store_count,
+                       COUNT(DISTINCT CASE WHEN kind = 'sale' AND NOT is_reversal THEN sku END)
+                         AS sku_count
+                       {gp1_agg_select_sql(round_int=True) if can_cost else ""}
+                FROM filtered_lines
+                GROUP BY week_label, iso_week_start
+                ORDER BY iso_week_start
+                """
+            ),
+            params,
+        ).mappings().all()
 
     ps_d = date.fromisoformat(filters.period_start)
     pe_d = date.fromisoformat(filters.period_end)
@@ -209,72 +332,167 @@ def query_weekly(
     )
     if has_dim:
         matrix_mode = "dimension"
-        dim_clause = customer_dim_join_sql(
-            dim_date_expr, "fl.store_id", alias="mn", dim_param=":mdk"
-        )
-        mrows = session.execute(
-            text(
-                f"""
-                {cte}
-                SELECT COALESCE(mn.name, '未绑定线路') AS row_name,
-                       to_char(date_trunc('week', fl.bdate)::date, 'IYYY-"W"IW') AS week_label,
-                       SUM(fl.net_amount) AS net_dec
-                FROM filtered_lines fl
-                {dim_clause}
-                GROUP BY row_name, week_label
-                ORDER BY row_name, week_label
-                """
-            ),
-            {**params, "mdk": eff_dim},
-        ).all()
-    elif _has_order_route_names(session, viewer):
-        matrix_mode = "order_route"
-        mrows = session.execute(
-            text(
-                f"""
-                {cte},
-                {_STORE_LATEST_ROUTE_CTE},
-                fl_week_agg AS MATERIALIZED (
-                    SELECT fl.store_id,
-                           fl.route_name,
+        if use_ru_weekly:
+            ru_dim_date = (
+                "ru.business_date"
+                if filters.dimension_as_of == "event_date"
+                else "CAST(:as_of AS date)"
+            )
+            dim_clause = customer_dim_join_sql(
+                ru_dim_date, "ru.customer_id", alias="mn", dim_param=":mdk"
+            )
+            mrows = session.execute(
+                text(
+                    f"""
+                    SELECT COALESCE(mn.name, '未绑定线路') AS row_name,
+                           to_char(date_trunc('week', ru.business_date)::date, 'IYYY-"W"IW')
+                             AS week_label,
+                           SUM(ru.net_sales_dec) AS net_dec
+                    FROM rpt_daily_store_sales ru
+                    {dim_join_ru}
+                    {dim_clause}
+                    WHERE ru.tenant_id = :t
+                      AND ru.business_date >= CAST(:ps AS date)
+                      AND ru.business_date < CAST(:pe AS date)
+                      {ru_non_gift_w}
+                      {dim_where_ru}
+                      {_sales_cust_scope_sql(viewer, "ru.customer_id")}
+                    GROUP BY row_name, week_label
+                    ORDER BY row_name, week_label
+                    """
+                ),
+                {**ru_params, "mdk": eff_dim},
+            ).all()
+        else:
+            dim_clause = customer_dim_join_sql(
+                dim_date_expr, "fl.store_id", alias="mn", dim_param=":mdk"
+            )
+            mrows = session.execute(
+                text(
+                    f"""
+                    {cte}
+                    SELECT COALESCE(mn.name, '未绑定线路') AS row_name,
                            to_char(date_trunc('week', fl.bdate)::date, 'IYYY-"W"IW') AS week_label,
                            SUM(fl.net_amount) AS net_dec
                     FROM filtered_lines fl
-                    GROUP BY fl.store_id, fl.route_name, week_label
-                )
-                SELECT COALESCE(
-                           a.route_name,
-                           sr.route_name,
-                           '未填区域'
-                       ) AS row_name,
-                       a.week_label,
-                       SUM(a.net_dec) AS net_dec
-                FROM fl_week_agg a
-                LEFT JOIN store_latest_route sr
-                  ON a.route_name IS NULL AND sr.store_id = a.store_id
-                GROUP BY row_name, a.week_label
-                ORDER BY row_name, a.week_label
-                """
-            ),
-            params,
-        ).all()
+                    {dim_clause}
+                    GROUP BY row_name, week_label
+                    ORDER BY row_name, week_label
+                    """
+                ),
+                {**params, "mdk": eff_dim},
+            ).all()
+    elif _has_order_route_names(session, viewer):
+        matrix_mode = "order_route"
+        if use_ru_weekly:
+            mrows = session.execute(
+                text(
+                    f"""
+                    WITH {_STORE_LATEST_ROUTE_CTE},
+                    fl_week_agg AS MATERIALIZED (
+                        SELECT ru.customer_id AS store_id,
+                               NULLIF(ru.route_name_key, '') AS route_name,
+                               to_char(date_trunc('week', ru.business_date)::date, 'IYYY-"W"IW')
+                                 AS week_label,
+                               SUM(ru.net_sales_dec) AS net_dec
+                        FROM rpt_daily_store_sales ru
+                        {dim_join_ru}
+                        WHERE ru.tenant_id = :t
+                          AND ru.business_date >= CAST(:ps AS date)
+                          AND ru.business_date < CAST(:pe AS date)
+                          {ru_non_gift_w}
+                          {dim_where_ru}
+                          {_sales_cust_scope_sql(viewer, "ru.customer_id")}
+                        GROUP BY ru.customer_id, NULLIF(ru.route_name_key, ''), week_label
+                    )
+                    SELECT COALESCE(
+                               a.route_name,
+                               sr.route_name,
+                               '未填区域'
+                           ) AS row_name,
+                           a.week_label,
+                           SUM(a.net_dec) AS net_dec
+                    FROM fl_week_agg a
+                    LEFT JOIN store_latest_route sr
+                      ON a.route_name IS NULL AND sr.store_id = a.store_id
+                    GROUP BY row_name, a.week_label
+                    ORDER BY row_name, a.week_label
+                    """
+                ),
+                ru_params,
+            ).all()
+        else:
+            mrows = session.execute(
+                text(
+                    f"""
+                    {cte},
+                    {_STORE_LATEST_ROUTE_CTE},
+                    fl_week_agg AS MATERIALIZED (
+                        SELECT fl.store_id,
+                               fl.route_name,
+                               to_char(date_trunc('week', fl.bdate)::date, 'IYYY-"W"IW')
+                                 AS week_label,
+                               SUM(fl.net_amount) AS net_dec
+                        FROM filtered_lines fl
+                        GROUP BY fl.store_id, fl.route_name, week_label
+                    )
+                    SELECT COALESCE(
+                               a.route_name,
+                               sr.route_name,
+                               '未填区域'
+                           ) AS row_name,
+                           a.week_label,
+                           SUM(a.net_dec) AS net_dec
+                    FROM fl_week_agg a
+                    LEFT JOIN store_latest_route sr
+                      ON a.route_name IS NULL AND sr.store_id = a.store_id
+                    GROUP BY row_name, a.week_label
+                    ORDER BY row_name, a.week_label
+                    """
+                ),
+                params,
+            ).all()
     else:
         matrix_mode = "top_stores"
-        mrows = session.execute(
-            text(
-                f"""
-                {cte}
-                SELECT c.name AS row_name,
-                       to_char(date_trunc('week', fl.bdate)::date, 'IYYY-"W"IW') AS week_label,
-                       SUM(fl.net_amount) AS net_dec
-                FROM filtered_lines fl
-                JOIN std_customers c ON c.customer_id = fl.store_id
-                GROUP BY c.name, week_label
-                ORDER BY c.name, week_label
-                """
-            ),
-            params,
-        ).all()
+        if use_ru_weekly:
+            mrows = session.execute(
+                text(
+                    f"""
+                    SELECT c.name AS row_name,
+                           to_char(date_trunc('week', ru.business_date)::date, 'IYYY-"W"IW')
+                             AS week_label,
+                           SUM(ru.net_sales_dec) AS net_dec
+                    FROM rpt_daily_store_sales ru
+                    JOIN std_customers c ON c.customer_id = ru.customer_id
+                    {dim_join_ru}
+                    WHERE ru.tenant_id = :t
+                      AND ru.business_date >= CAST(:ps AS date)
+                      AND ru.business_date < CAST(:pe AS date)
+                      {ru_non_gift_w}
+                      {dim_where_ru}
+                      {_sales_cust_scope_sql(viewer, "ru.customer_id")}
+                    GROUP BY c.name, week_label
+                    ORDER BY c.name, week_label
+                    """
+                ),
+                ru_params,
+            ).all()
+        else:
+            mrows = session.execute(
+                text(
+                    f"""
+                    {cte}
+                    SELECT c.name AS row_name,
+                           to_char(date_trunc('week', fl.bdate)::date, 'IYYY-"W"IW') AS week_label,
+                           SUM(fl.net_amount) AS net_dec
+                    FROM filtered_lines fl
+                    JOIN std_customers c ON c.customer_id = fl.store_id
+                    GROUP BY c.name, week_label
+                    ORDER BY c.name, week_label
+                    """
+                ),
+                params,
+            ).all()
 
     w_days = {w["week_label"]: int(w["days_in_week"]) for w in weeks}
     missing_week_labels = {
@@ -284,22 +502,63 @@ def query_weekly(
         mrows, week_labels, limit=15, week_days=w_days, missing_weeks=missing_week_labels
     )
 
-    # 商品 × 自然周动销矩阵（优先展示商品名称，避免 13 位条码占满行首）
-    srows = session.execute(
-        text(
-            f"""
-            {cte}
-            SELECT COALESCE(NULLIF(TRIM(fl.product_name), ''), fl.sku) AS row_name,
-                   to_char(date_trunc('week', fl.bdate)::date, 'IYYY-"W"IW') AS week_label,
-                   SUM(fl.net_amount) AS net_dec
-            FROM filtered_lines fl
-            WHERE fl.sku IS NOT NULL
-            GROUP BY row_name, week_label
-            ORDER BY row_name, week_label
-            """
-        ),
-        params,
-    ).all()
+    # 商品 × 自然周动销矩阵（优先展示商品名称，避免 13 位条码占满行首；纯净销走商品日汇总表）
+    if can_use_daily_product_rollup(
+        session,
+        viewer.tenant_id,
+        is_staff=viewer.role in STAFF_ROLE_SET,
+        include_cost=False,
+        has_customer_scope_filter=bool(filters.dim_node or filters.store_key),
+    ):
+        rp_non_gift_w = "" if can_cost else " AND rp.has_non_gift_line"
+        srows = session.execute(
+            text(
+                f"""
+                SELECT COALESCE(NULLIF(TRIM(p.name), ''), p.sku) AS row_name,
+                       to_char(date_trunc('week', rp.business_date)::date, 'IYYY-"W"IW')
+                         AS week_label,
+                       SUM(rp.net_sales_dec) AS net_dec
+                FROM rpt_daily_product_sales rp
+                JOIN std_products p ON p.product_id = rp.product_id
+                WHERE rp.tenant_id = :t
+                  AND rp.business_date >= CAST(:ps AS date)
+                  AND rp.business_date < CAST(:pe AS date)
+                  {rp_non_gift_w}
+                  AND (CAST(:sku AS text) IS NULL OR p.sku = CAST(:sku AS text))
+                  AND (CAST(:cat AS text) IS NULL OR p.base_category = CAST(:cat AS text))
+                GROUP BY row_name, week_label
+                ORDER BY row_name, week_label
+                """
+            ),
+            {
+                "t": viewer.tenant_id,
+                "ps": filters.period_start,
+                "pe": filters.period_end,
+                "sku": filters.sku,
+                "cat": filters.category,
+            },
+        ).all()
+    else:
+        s_cte, s_params = (
+            _filtered_sales_base_sql(viewer, filters, include_cost=False, session=session)
+            if use_ru_weekly
+            else (cte, params)
+        )
+        srows = session.execute(
+            text(
+                f"""
+                {s_cte}
+                SELECT COALESCE(NULLIF(TRIM(fl.product_name), ''), fl.sku) AS row_name,
+                       to_char(date_trunc('week', fl.bdate)::date, 'IYYY-"W"IW') AS week_label,
+                       SUM(fl.net_amount) AS net_dec
+                FROM filtered_lines fl
+                WHERE fl.sku IS NOT NULL
+                GROUP BY row_name, week_label
+                ORDER BY row_name, week_label
+                """
+            ),
+            s_params,
+        ).all()
     sku_missing_weeks = set(missing_week_labels)
     if has_unalloc_hdr:
         sku_missing_weeks |= unalloc_hdr_weeks
@@ -377,9 +636,29 @@ def query_operations(
         filters.as_of_date,
         dim_key=filters.dim_key,
         dim_node_code=filters.dim_node,
+        max_alert_items=50,
     )
 
-    cte, params = _filtered_sales_base_sql(viewer, filters, include_cost=can_cost)
+    use_rollup = can_use_daily_rollup(
+        session,
+        viewer.tenant_id,
+        include_cost=can_cost,
+        has_product_filter=bool(filters.sku or filters.category),
+    )
+    cte, params = (
+        ("", {})
+        if use_rollup
+        else _filtered_sales_base_sql(viewer, filters, include_cost=can_cost, session=session)
+    )
+    ru_params: dict[str, Any] = {
+        "t": viewer.tenant_id,
+        "ps": filters.period_start,
+        "pe": filters.period_end,
+        "as_of": filters.as_of_date,
+        "dk": filters.dim_key,
+        "dnode": filters.dim_node,
+        "skey": filters.store_key,
+    }
 
     # 区域模式三级探测（复用于 store_rows、region_performance、daily_heatmap）
     eff_dim = filters.dim_key or "route"
@@ -400,14 +679,25 @@ def query_operations(
     # 门店四象限与绩效产出明细（先按终端门店聚合锁死每店 1 行，再关联区域名，
     # 彻底杜绝 allow_multi_bind 共管多节点 JOIN 翻倍）
     gp_sql = gp1_agg_select_sql("fl", round_int=True) if can_cost else ""
+    gp_dec_extra = (
+        ", COALESCE(SUM(CASE WHEN fl.kind IN ('sale', 'return', 'gift_sale', 'gift_return')"
+        " AND fl.missing_cost_flag = 0 THEN fl.net_amount - fl.cost_amount ELSE 0 END), 0)"
+        " AS gp1_dec"
+        ", COALESCE(SUM(CASE WHEN fl.kind IN ('sale', 'return', 'gift_sale', 'gift_return')"
+        " AND fl.missing_cost_flag = 0 THEN fl.net_amount ELSE 0 END), 0) AS cov_dec"
+        if can_cost
+        else ""
+    )
     gp_outer_select = (
-        ", sa.gp1_cents, sa.cov_cents, sa.cov_cost_rows, sa.miss_cost_rows" if can_cost else ""
+        ", sa.gp1_cents, sa.cov_cents, sa.gp1_dec, sa.cov_dec,"
+        " sa.cov_cost_rows, sa.miss_cost_rows"
+        if can_cost
+        else ""
     )
     if has_dim:
         store_dim_join = customer_dim_join_sql(
             "CAST(:as_of AS date)", "sa.customer_id", alias="smn", dim_param=":sdk"
         )
-        store_cte_sql = cte
         store_region_select = (
             "COALESCE(STRING_AGG(DISTINCT smn.name, ' / ' ORDER BY smn.name), '未绑定线路')"
             " AS region_name,"
@@ -418,14 +708,13 @@ def query_operations(
             " GROUP BY sa.customer_id, sa.store_name, sa.gross_dec, sa.ret_dec, sa.net_dec,"
             " sa.order_count, sa.active_skus, sa.last_order_date, sa.last_doc_no"
             + (
-                ", sa.gp1_cents, sa.cov_cents, sa.cov_cost_rows, sa.miss_cost_rows"
+                ", sa.gp1_cents, sa.cov_cents, sa.gp1_dec, sa.cov_dec,"
+                " sa.cov_cost_rows, sa.miss_cost_rows"
                 if can_cost
                 else ""
             )
         )
-        store_params = {**params, "sdk": eff_dim}
     elif has_order_route:
-        store_cte_sql = f"{cte}, {_STORE_LATEST_ROUTE_CTE}"
         store_region_select = (
             "COALESCE(sa.latest_fl_route, sr_rt.route_name, '未填区域') AS region_name,"
             " ARRAY[COALESCE(sa.latest_fl_route, sr_rt.route_name, '未填区域')]::text[]"
@@ -435,105 +724,188 @@ def query_operations(
             " LEFT JOIN store_latest_route sr_rt ON sr_rt.store_id = sa.customer_id"
         )
         store_outer_group = ""
-        store_params = params
     else:
-        store_cte_sql = cte
         store_region_select = "'—'::text AS region_name, ARRAY[]::text[] AS region_names"
         store_outer_join = ""
         store_outer_group = ""
-        store_params = params
 
-    store_rows = session.execute(
-        text(
-            f"""
-            {store_cte_sql},
-            store_agg AS MATERIALIZED (
-                SELECT c.customer_id,
-                       c.name AS store_name,
-                       COALESCE(SUM(fl.gross_sale_amount), 0) AS gross_dec,
-                       COALESCE(SUM(fl.return_amount), 0) AS ret_dec,
-                       COALESCE(SUM(fl.net_amount), 0) AS net_dec,
-                       COUNT(DISTINCT CASE WHEN fl.kind = 'sale' AND NOT fl.is_reversal
-                                           THEN fl.doc_no END) AS order_count,
-                       COUNT(DISTINCT CASE WHEN fl.kind = 'sale' AND NOT fl.is_reversal
-                                           THEN fl.sku END) AS active_skus,
-                       MAX(CASE WHEN fl.kind = 'sale' AND NOT fl.is_reversal
-                                THEN fl.bdate END) AS last_order_date,
-                       (ARRAY_AGG(fl.doc_no ORDER BY fl.bdate DESC, fl.doc_id DESC)
-                        FILTER (WHERE fl.kind = 'sale' AND NOT fl.is_reversal))[1] AS last_doc_no,
-                       (ARRAY_AGG(fl.route_name ORDER BY fl.bdate DESC, fl.doc_id DESC)
-                        FILTER (WHERE fl.route_name IS NOT NULL))[1] AS latest_fl_route
-                       {gp_sql}
-                FROM filtered_lines fl
-                JOIN std_customers c ON c.customer_id = fl.store_id
-                WHERE c.customer_role = 'terminal'
-                GROUP BY c.customer_id, c.name
-            )
-            SELECT sa.customer_id,
-                   sa.store_name,
-                   {store_region_select},
-                   sa.gross_dec,
-                   sa.ret_dec,
-                   sa.net_dec,
-                   sa.order_count,
-                   sa.active_skus,
-                   sa.last_order_date,
-                   sa.last_doc_no
-                   {gp_outer_select}
-            FROM store_agg sa
-            {store_outer_join}
-            {store_outer_group}
-            ORDER BY sa.net_dec DESC
-            """
-        ),
-        store_params,
-    ).mappings().all()
+    if use_rollup:
+        dim_join_ru, dim_where_ru = _dim_filter_join_and_where(
+            filters, "ru.customer_id", "ru.business_date"
+        )
+        ru_gp_store_sql = (
+            ", COALESCE(SUM(ru.gp1_dec), 0) AS gp1_dec"
+            ", COALESCE(SUM(ru.covered_sales_dec), 0) AS cov_dec"
+            ", CAST(ROUND(COALESCE(SUM(ru.gp1_dec), 0)) AS BIGINT) AS gp1_cents"
+            ", CAST(ROUND(COALESCE(SUM(ru.covered_sales_dec), 0)) AS BIGINT) AS cov_cents"
+            ", COALESCE(SUM(ru.covered_cost_rows), 0) AS cov_cost_rows"
+            ", COALESCE(SUM(ru.missing_cost_rows), 0) AS miss_cost_rows"
+            if can_cost
+            else ""
+        )
+        ru_prefix = f"WITH {_STORE_LATEST_ROUTE_CTE}, " if has_order_route else "WITH "
+        store_params = {**ru_params, "sdk": eff_dim} if has_dim else ru_params
+        raw_store_rows = session.execute(
+            text(
+                f"""
+                {ru_prefix}store_agg AS MATERIALIZED (
+                    SELECT c.customer_id,
+                           c.name AS store_name,
+                           COALESCE(SUM(ru.gross_sales_dec), 0) AS gross_dec,
+                           COALESCE(SUM(ru.return_amount_dec), 0) AS ret_dec,
+                           COALESCE(SUM(ru.net_sales_dec), 0) AS net_dec,
+                           COALESCE(SUM(ru.sale_order_count), 0) AS order_count,
+                           0 AS active_skus,
+                           MAX(CASE WHEN ru.sale_order_count > 0
+                                    THEN ru.business_date END) AS last_order_date,
+                           (ARRAY_AGG(ru.last_sale_doc_no
+                                      ORDER BY ru.business_date DESC,
+                                               ru.last_sale_doc_id DESC)
+                            FILTER (WHERE ru.last_sale_doc_no IS NOT NULL))[1] AS last_doc_no,
+                           (ARRAY_AGG(NULLIF(ru.route_name_key, '')
+                                      ORDER BY ru.business_date DESC,
+                                               ru.last_sale_doc_id DESC NULLS LAST)
+                            FILTER (WHERE ru.route_name_key <> ''))[1] AS latest_fl_route
+                           {ru_gp_store_sql}
+                    FROM rpt_daily_store_sales ru
+                    JOIN std_customers c ON c.customer_id = ru.customer_id
+                    {dim_join_ru}
+                    WHERE ru.tenant_id = :t
+                      AND ru.business_date >= CAST(:ps AS date)
+                      AND ru.business_date < CAST(:pe AS date)
+                      {"" if can_cost else "AND ru.has_non_gift_line"}
+                      AND c.customer_role = 'terminal'
+                      {dim_where_ru}
+                      {_sales_cust_scope_sql(viewer, "ru.customer_id")}
+                    GROUP BY c.customer_id, c.name
+                )
+                SELECT sa.customer_id,
+                       sa.store_name,
+                       {store_region_select},
+                       sa.gross_dec,
+                       sa.ret_dec,
+                       sa.net_dec,
+                       sa.order_count,
+                       sa.active_skus,
+                       sa.last_order_date,
+                       sa.last_doc_no
+                       {gp_outer_select}
+                FROM store_agg sa
+                {store_outer_join}
+                {store_outer_group}
+                ORDER BY sa.net_dec DESC
+                """
+            ),
+            store_params,
+        ).mappings().all()
+        # 去重 SKU 数单独走轻量无成本/无退货扫描，严禁跨日累加
+        dim_join_o, dim_where_o = _dim_filter_join_and_where(
+            filters, "COALESCE(o.delivery_store_id, o.billing_customer_id)", "o.business_date"
+        )
+        sku_by_store = {
+            int(r[0]): int(r[1] or 0)
+            for r in session.execute(
+                text(
+                    f"""
+                    SELECT c.customer_id, COUNT(DISTINCT l.product_id)
+                    FROM std_sales_orders o
+                    JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                    JOIN std_customers c
+                      ON c.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
+                    {dim_join_o}
+                    WHERE o.tenant_id = :t
+                      AND o.business_date >= CAST(:ps AS date)
+                      AND o.business_date < CAST(:pe AS date)
+                      AND o.order_status IN ('confirmed', 'header_only')
+                      AND NOT o.is_reversal
+                      AND NOT l.is_free_gift
+                      AND c.customer_role = 'terminal'
+                      {dim_where_o}
+                      {_sales_cust_scope_sql(viewer, "c.customer_id")}
+                    GROUP BY c.customer_id
+                    """
+                ),
+                ru_params,
+            ).all()
+        }
+        store_rows: Sequence[Any] = [
+            {**dict(sr), "active_skus": sku_by_store.get(int(sr["customer_id"]), 0)}
+            for sr in raw_store_rows
+        ]
+    else:
+        store_cte_sql = f"{cte}, {_STORE_LATEST_ROUTE_CTE}" if has_order_route else cte
+        store_params = {**params, "sdk": eff_dim} if has_dim else params
+        store_rows = session.execute(
+            text(
+                f"""
+                {store_cte_sql},
+                store_agg AS MATERIALIZED (
+                    SELECT c.customer_id,
+                           c.name AS store_name,
+                           COALESCE(SUM(fl.gross_sale_amount), 0) AS gross_dec,
+                           COALESCE(SUM(fl.return_amount), 0) AS ret_dec,
+                           COALESCE(SUM(fl.net_amount), 0) AS net_dec,
+                           COUNT(DISTINCT CASE WHEN fl.kind = 'sale' AND NOT fl.is_reversal
+                                               THEN fl.doc_no END) AS order_count,
+                           COUNT(DISTINCT CASE WHEN fl.kind = 'sale' AND NOT fl.is_reversal
+                                               THEN fl.sku END) AS active_skus,
+                           MAX(CASE WHEN fl.kind = 'sale' AND NOT fl.is_reversal
+                                    THEN fl.bdate END) AS last_order_date,
+                           (ARRAY_AGG(fl.doc_no ORDER BY fl.bdate DESC, fl.doc_id DESC)
+                            FILTER (WHERE fl.kind = 'sale' AND NOT fl.is_reversal))[1]
+                             AS last_doc_no,
+                           (ARRAY_AGG(fl.route_name ORDER BY fl.bdate DESC, fl.doc_id DESC)
+                            FILTER (WHERE fl.route_name IS NOT NULL))[1] AS latest_fl_route
+                           {gp_sql}
+                           {gp_dec_extra}
+                    FROM filtered_lines fl
+                    JOIN std_customers c ON c.customer_id = fl.store_id
+                    WHERE c.customer_role = 'terminal'
+                    GROUP BY c.customer_id, c.name
+                )
+                SELECT sa.customer_id,
+                       sa.store_name,
+                       {store_region_select},
+                       sa.gross_dec,
+                       sa.ret_dec,
+                       sa.net_dec,
+                       sa.order_count,
+                       sa.active_skus,
+                       sa.last_order_date,
+                       sa.last_doc_no
+                       {gp_outer_select}
+                FROM store_agg sa
+                {store_outer_join}
+                {store_outer_group}
+                ORDER BY sa.net_dec DESC
+                """
+            ),
+            store_params,
+        ).mappings().all()
 
-    # 终端口径总体绩效汇总（同源 filtered_lines，与下方区域表/门店表分厘一致）
-    term_tot = session.execute(
-        text(
-            f"""
-            {cte}
-            SELECT COALESCE(SUM(fl.gross_sale_amount), 0) AS gross_dec,
-                   COALESCE(SUM(fl.return_amount), 0) AS ret_dec,
-                   COALESCE(SUM(fl.net_amount), 0) AS net_dec,
-                   COUNT(DISTINCT CASE WHEN fl.kind = 'sale' AND NOT fl.is_reversal
-                                       THEN fl.doc_no END) AS terminal_order_count
-                   {gp_sql}
-            FROM filtered_lines fl
-            JOIN std_customers c ON c.customer_id = fl.store_id
-            WHERE c.customer_role = 'terminal'
-            """
-        ),
-        params,
-    ).mappings().one()
-
-    # 全量终端开单与单品依赖统计（严禁加 LIMIT，防止 >100 家门店时开单率被截断失真）
-    agg_counts = session.execute(
-        text(
-            f"""
-            {cte},
-            per_store AS (
-                SELECT c.customer_id,
-                       COUNT(DISTINCT CASE WHEN fl.kind = 'sale' AND NOT fl.is_reversal
-                                           THEN fl.doc_no END) AS order_count,
-                       COUNT(DISTINCT CASE WHEN fl.kind = 'sale' AND NOT fl.is_reversal
-                                           THEN fl.sku END) AS active_skus
-                FROM filtered_lines fl
-                JOIN std_customers c ON c.customer_id = fl.store_id
-                WHERE c.customer_role = 'terminal'
-                GROUP BY c.customer_id
-            )
-            SELECT COUNT(*) FILTER (WHERE order_count > 0) AS ordered_terminal_count,
-                   COUNT(*) FILTER (WHERE order_count > 0 AND active_skus = 1)
-                     AS single_sku_store_count
-            FROM per_store
-            """
-        ),
-        params,
-    ).mappings().one()
-    ordered_cnt = int(agg_counts["ordered_terminal_count"] or 0)
-    single_sku_stores = int(agg_counts["single_sku_store_count"] or 0)
+    # WO-72 Wave 3: 终端口径总体绩效与单品依赖直接由每店 1 行的 store_rows 精确聚合，
+    # 数学上与二次/三次扫描 filtered_lines 完全等价（单号唯一归属单店），直接砍掉 2 轮全表扫描！
+    term_tot: dict[str, Any] = {
+        "gross_dec": sum((Decimal(str(sr["gross_dec"] or 0)) for sr in store_rows), Decimal(0)),
+        "ret_dec": sum((Decimal(str(sr["ret_dec"] or 0)) for sr in store_rows), Decimal(0)),
+        "net_dec": sum((Decimal(str(sr["net_dec"] or 0)) for sr in store_rows), Decimal(0)),
+        "terminal_order_count": sum(int(sr["order_count"] or 0) for sr in store_rows),
+    }
+    if can_cost:
+        term_tot["gp1_cents"] = round_cents_decimal(
+            sum((Decimal(str(sr["gp1_dec"] or 0)) for sr in store_rows), Decimal(0))
+        )
+        term_tot["cov_cents"] = round_cents_decimal(
+            sum((Decimal(str(sr["cov_dec"] or 0)) for sr in store_rows), Decimal(0))
+        )
+        term_tot["cov_cost_rows"] = sum(int(sr["cov_cost_rows"] or 0) for sr in store_rows)
+        term_tot["miss_cost_rows"] = sum(int(sr["miss_cost_rows"] or 0) for sr in store_rows)
+    ordered_cnt = sum(1 for sr in store_rows if int(sr["order_count"] or 0) > 0)
+    single_sku_stores = sum(
+        1
+        for sr in store_rows
+        if int(sr["order_count"] or 0) > 0 and int(sr["active_skus"] or 0) == 1
+    )
 
     ret_cov = return_coverage_for_period(
         session, viewer.tenant_id, filters.period_start, filters.period_end
@@ -638,35 +1010,128 @@ def query_operations(
 
     # ── 区域 / 线路绩效产出对比（终端口径，round_decimal_buckets 守恒取整）──
     region_rows_out: list[dict[str, Any]] = []
+    ru_gp_reg_sql = (
+        ", CAST(ROUND(COALESCE(SUM(ru.gp1_dec), 0)) AS BIGINT) AS gp1_cents"
+        ", CAST(ROUND(COALESCE(SUM(ru.covered_sales_dec), 0)) AS BIGINT) AS cov_cents"
+        ", COALESCE(SUM(ru.covered_cost_rows), 0) AS cov_cost_rows"
+        ", COALESCE(SUM(ru.missing_cost_rows), 0) AS miss_cost_rows"
+        if can_cost
+        else ""
+    )
     if has_dim:
         reg_mode = "dimension"
-        reg_join_sql = customer_dim_join_sql(
-            dim_date_expr, "fl.store_id", alias="mn", dim_param=":rdk"
-        )
-        reg_raw = session.execute(
-            text(
-                f"""
-                {cte}
-                SELECT COALESCE(mn.name, '未绑定线路') AS region_name,
-                       COALESCE(SUM(fl.gross_sale_amount), 0) AS gross_dec,
-                       COALESCE(SUM(fl.return_amount), 0) AS ret_dec,
-                       COALESCE(SUM(fl.net_amount), 0) AS net_dec,
-                       COUNT(DISTINCT CASE WHEN fl.kind = 'sale' AND NOT fl.is_reversal
-                                           THEN fl.store_id END) AS ordered_terminals,
-                       COUNT(DISTINCT CASE WHEN fl.kind = 'sale' AND NOT fl.is_reversal
-                                           THEN fl.doc_no END) AS order_count,
-                       COUNT(DISTINCT CASE WHEN fl.kind = 'sale' AND NOT fl.is_reversal
-                                           THEN fl.sku END) AS active_skus
-                       {gp_sql}
-                FROM filtered_lines fl
-                JOIN std_customers c ON c.customer_id = fl.store_id
-                {reg_join_sql}
-                WHERE c.customer_role = 'terminal'
-                GROUP BY region_name
-                """
-            ),
-            {**params, "rdk": eff_dim},
-        ).mappings().all()
+        if use_rollup:
+            dim_join_ru_r, dim_where_ru_r = _dim_filter_join_and_where(
+                filters, "ru.customer_id", "ru.business_date"
+            )
+            ru_dim_date_expr = (
+                "ru.business_date"
+                if filters.dimension_as_of == "event_date"
+                else "CAST(:as_of AS date)"
+            )
+            reg_join_sql = customer_dim_join_sql(
+                ru_dim_date_expr, "ru.customer_id", alias="mn", dim_param=":rdk"
+            )
+            reg_base = session.execute(
+                text(
+                    f"""
+                    SELECT COALESCE(mn.name, '未绑定线路') AS region_name,
+                           COALESCE(SUM(ru.gross_sales_dec), 0) AS gross_dec,
+                           COALESCE(SUM(ru.return_amount_dec), 0) AS ret_dec,
+                           COALESCE(SUM(ru.net_sales_dec), 0) AS net_dec,
+                           COUNT(DISTINCT CASE WHEN ru.sale_order_count > 0
+                                               THEN ru.customer_id END) AS ordered_terminals,
+                           COALESCE(SUM(ru.sale_order_count), 0) AS order_count
+                           {ru_gp_reg_sql}
+                    FROM rpt_daily_store_sales ru
+                    JOIN std_customers c ON c.customer_id = ru.customer_id
+                    {dim_join_ru_r}
+                    {reg_join_sql}
+                    WHERE ru.tenant_id = :t
+                      AND ru.business_date >= CAST(:ps AS date)
+                      AND ru.business_date < CAST(:pe AS date)
+                      {"" if can_cost else "AND ru.has_non_gift_line"}
+                      AND c.customer_role = 'terminal'
+                      {dim_where_ru_r}
+                      {_sales_cust_scope_sql(viewer, "ru.customer_id")}
+                    GROUP BY region_name
+                    """
+                ),
+                {**ru_params, "rdk": eff_dim},
+            ).mappings().all()
+            o_dim_date_expr = (
+                "o.business_date"
+                if filters.dimension_as_of == "event_date"
+                else "CAST(:as_of AS date)"
+            )
+            dim_join_o_r, dim_where_o_r = _dim_filter_join_and_where(
+                filters, "COALESCE(o.delivery_store_id, o.billing_customer_id)", "o.business_date"
+            )
+            o_reg_join = customer_dim_join_sql(
+                o_dim_date_expr,
+                "COALESCE(o.delivery_store_id, o.billing_customer_id)",
+                alias="mn",
+                dim_param=":rdk",
+            )
+            reg_skus = {
+                str(r[0]): int(r[1] or 0)
+                for r in session.execute(
+                    text(
+                        f"""
+                        SELECT COALESCE(mn.name, '未绑定线路'), COUNT(DISTINCT l.product_id)
+                        FROM std_sales_orders o
+                        JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                        JOIN std_customers c
+                          ON c.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
+                        {dim_join_o_r}
+                        {o_reg_join}
+                        WHERE o.tenant_id = :t
+                          AND o.business_date >= CAST(:ps AS date)
+                          AND o.business_date < CAST(:pe AS date)
+                          AND o.order_status IN ('confirmed', 'header_only')
+                          AND NOT o.is_reversal
+                          AND NOT l.is_free_gift
+                          AND c.customer_role = 'terminal'
+                          {dim_where_o_r}
+                          {_sales_cust_scope_sql(viewer, "c.customer_id")}
+                        GROUP BY 1
+                        """
+                    ),
+                    {**ru_params, "rdk": eff_dim},
+                ).all()
+            }
+            reg_raw: Sequence[Any] = [
+                {**dict(r), "active_skus": reg_skus.get(str(r["region_name"]), 0)}
+                for r in reg_base
+            ]
+        else:
+            reg_join_sql = customer_dim_join_sql(
+                dim_date_expr, "fl.store_id", alias="mn", dim_param=":rdk"
+            )
+            reg_raw = session.execute(
+                text(
+                    f"""
+                    {cte}
+                    SELECT COALESCE(mn.name, '未绑定线路') AS region_name,
+                           COALESCE(SUM(fl.gross_sale_amount), 0) AS gross_dec,
+                           COALESCE(SUM(fl.return_amount), 0) AS ret_dec,
+                           COALESCE(SUM(fl.net_amount), 0) AS net_dec,
+                           COUNT(DISTINCT CASE WHEN fl.kind = 'sale' AND NOT fl.is_reversal
+                                               THEN fl.store_id END) AS ordered_terminals,
+                           COUNT(DISTINCT CASE WHEN fl.kind = 'sale' AND NOT fl.is_reversal
+                                               THEN fl.doc_no END) AS order_count,
+                           COUNT(DISTINCT CASE WHEN fl.kind = 'sale' AND NOT fl.is_reversal
+                                               THEN fl.sku END) AS active_skus
+                           {gp_sql}
+                    FROM filtered_lines fl
+                    JOIN std_customers c ON c.customer_id = fl.store_id
+                    {reg_join_sql}
+                    WHERE c.customer_role = 'terminal'
+                    GROUP BY region_name
+                    """
+                ),
+                {**params, "rdk": eff_dim},
+            ).mappings().all()
 
         tot_dim_join = customer_dim_join_sql(
             "CAST(:as_of AS date)", "c.customer_id", alias="mn", dim_param=":rdk"
@@ -702,32 +1167,105 @@ def query_operations(
         }
     elif has_order_route:
         reg_mode = "order_route"
-        reg_raw = session.execute(
-            text(
-                f"""
-                {cte},
-                {_STORE_LATEST_ROUTE_CTE}
-                SELECT COALESCE(fl.route_name, sr.route_name, '未填区域') AS region_name,
-                       COALESCE(SUM(fl.gross_sale_amount), 0) AS gross_dec,
-                       COALESCE(SUM(fl.return_amount), 0) AS ret_dec,
-                       COALESCE(SUM(fl.net_amount), 0) AS net_dec,
-                       COUNT(DISTINCT CASE WHEN fl.kind = 'sale' AND NOT fl.is_reversal
-                                           THEN fl.store_id END) AS ordered_terminals,
-                       COUNT(DISTINCT CASE WHEN fl.kind = 'sale' AND NOT fl.is_reversal
-                                           THEN fl.doc_no END) AS order_count,
-                       COUNT(DISTINCT CASE WHEN fl.kind = 'sale' AND NOT fl.is_reversal
-                                           THEN fl.sku END) AS active_skus
-                       {gp_sql}
-                FROM filtered_lines fl
-                JOIN std_customers c ON c.customer_id = fl.store_id
-                LEFT JOIN store_latest_route sr
-                  ON fl.route_name IS NULL AND sr.store_id = fl.store_id
-                WHERE c.customer_role = 'terminal'
-                GROUP BY region_name
-                """
-            ),
-            params,
-        ).mappings().all()
+        if use_rollup:
+            dim_join_ru_r, dim_where_ru_r = _dim_filter_join_and_where(
+                filters, "ru.customer_id", "ru.business_date"
+            )
+            reg_base = session.execute(
+                text(
+                    f"""
+                    WITH {_STORE_LATEST_ROUTE_CTE}
+                    SELECT COALESCE(NULLIF(ru.route_name_key, ''), sr.route_name, '未填区域')
+                             AS region_name,
+                           COALESCE(SUM(ru.gross_sales_dec), 0) AS gross_dec,
+                           COALESCE(SUM(ru.return_amount_dec), 0) AS ret_dec,
+                           COALESCE(SUM(ru.net_sales_dec), 0) AS net_dec,
+                           COUNT(DISTINCT CASE WHEN ru.sale_order_count > 0
+                                               THEN ru.customer_id END) AS ordered_terminals,
+                           COALESCE(SUM(ru.sale_order_count), 0) AS order_count
+                           {ru_gp_reg_sql}
+                    FROM rpt_daily_store_sales ru
+                    JOIN std_customers c ON c.customer_id = ru.customer_id
+                    {dim_join_ru_r}
+                    LEFT JOIN store_latest_route sr
+                      ON ru.route_name_key = '' AND sr.store_id = ru.customer_id
+                    WHERE ru.tenant_id = :t
+                      AND ru.business_date >= CAST(:ps AS date)
+                      AND ru.business_date < CAST(:pe AS date)
+                      {"" if can_cost else "AND ru.has_non_gift_line"}
+                      AND c.customer_role = 'terminal'
+                      {dim_where_ru_r}
+                      {_sales_cust_scope_sql(viewer, "ru.customer_id")}
+                    GROUP BY region_name
+                    """
+                ),
+                ru_params,
+            ).mappings().all()
+            dim_join_o_r, dim_where_o_r = _dim_filter_join_and_where(
+                filters, "COALESCE(o.delivery_store_id, o.billing_customer_id)", "o.business_date"
+            )
+            reg_skus = {
+                str(r[0]): int(r[1] or 0)
+                for r in session.execute(
+                    text(
+                        f"""
+                        WITH {_STORE_LATEST_ROUTE_CTE}
+                        SELECT COALESCE(NULLIF(TRIM(o.route_name), ''), sr.route_name, '未填区域'),
+                               COUNT(DISTINCT l.product_id)
+                        FROM std_sales_orders o
+                        JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                        JOIN std_customers c
+                          ON c.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
+                        {dim_join_o_r}
+                        LEFT JOIN store_latest_route sr
+                          ON NULLIF(TRIM(o.route_name), '') IS NULL
+                         AND sr.store_id = c.customer_id
+                        WHERE o.tenant_id = :t
+                          AND o.business_date >= CAST(:ps AS date)
+                          AND o.business_date < CAST(:pe AS date)
+                          AND o.order_status IN ('confirmed', 'header_only')
+                          AND NOT o.is_reversal
+                          AND NOT l.is_free_gift
+                          AND c.customer_role = 'terminal'
+                          {dim_where_o_r}
+                          {_sales_cust_scope_sql(viewer, "c.customer_id")}
+                        GROUP BY 1
+                        """
+                    ),
+                    ru_params,
+                ).all()
+            }
+            reg_raw = [
+                {**dict(r), "active_skus": reg_skus.get(str(r["region_name"]), 0)}
+                for r in reg_base
+            ]
+        else:
+            reg_raw = session.execute(
+                text(
+                    f"""
+                    {cte},
+                    {_STORE_LATEST_ROUTE_CTE}
+                    SELECT COALESCE(fl.route_name, sr.route_name, '未填区域') AS region_name,
+                           COALESCE(SUM(fl.gross_sale_amount), 0) AS gross_dec,
+                           COALESCE(SUM(fl.return_amount), 0) AS ret_dec,
+                           COALESCE(SUM(fl.net_amount), 0) AS net_dec,
+                           COUNT(DISTINCT CASE WHEN fl.kind = 'sale' AND NOT fl.is_reversal
+                                               THEN fl.store_id END) AS ordered_terminals,
+                           COUNT(DISTINCT CASE WHEN fl.kind = 'sale' AND NOT fl.is_reversal
+                                               THEN fl.doc_no END) AS order_count,
+                           COUNT(DISTINCT CASE WHEN fl.kind = 'sale' AND NOT fl.is_reversal
+                                               THEN fl.sku END) AS active_skus
+                           {gp_sql}
+                    FROM filtered_lines fl
+                    JOIN std_customers c ON c.customer_id = fl.store_id
+                    LEFT JOIN store_latest_route sr
+                      ON fl.route_name IS NULL AND sr.store_id = fl.store_id
+                    WHERE c.customer_role = 'terminal'
+                    GROUP BY region_name
+                    """
+                ),
+                params,
+            ).mappings().all()
         total_terminals_map = None
     else:
         reg_mode = "unassigned"
@@ -902,24 +1440,52 @@ def query_operations(
     }
 
     # 每日下单节奏（按日校验售后覆盖：有显式零退货日保留 net_sales_cents，缺售后日严格置 None）
-    daily_rows = session.execute(
-        text(
-            f"""
-            {cte}
-            SELECT bdate::text AS day,
-                   SUM(gross_sale_amount) AS gross_dec,
-                   SUM(net_amount) AS net_dec,
-                   COUNT(DISTINCT CASE WHEN kind='sale' AND NOT is_reversal
-                                       THEN store_id END) AS store_cnt,
-                   COUNT(DISTINCT CASE WHEN kind='sale' AND NOT is_reversal
-                                       THEN doc_no END) AS order_cnt
-            FROM filtered_lines
-            GROUP BY bdate
-            ORDER BY bdate
-            """
-        ),
-        params,
-    ).mappings().all()
+    if use_rollup:
+        dim_join_ru_d, dim_where_ru_d = _dim_filter_join_and_where(
+            filters, "ru.customer_id", "ru.business_date"
+        )
+        daily_rows = session.execute(
+            text(
+                f"""
+                SELECT ru.business_date::text AS day,
+                       SUM(ru.gross_sales_dec) AS gross_dec,
+                       SUM(ru.net_sales_dec) AS net_dec,
+                       COUNT(DISTINCT CASE WHEN ru.sale_order_count > 0
+                                           THEN ru.customer_id END) AS store_cnt,
+                       SUM(ru.sale_order_count) AS order_cnt
+                FROM rpt_daily_store_sales ru
+                {dim_join_ru_d}
+                WHERE ru.tenant_id = :t
+                  AND ru.business_date >= CAST(:ps AS date)
+                  AND ru.business_date < CAST(:pe AS date)
+                  {"" if can_cost else "AND ru.has_non_gift_line"}
+                  {dim_where_ru_d}
+                  {_sales_cust_scope_sql(viewer, "ru.customer_id")}
+                GROUP BY ru.business_date
+                ORDER BY ru.business_date
+                """
+            ),
+            ru_params,
+        ).mappings().all()
+    else:
+        daily_rows = session.execute(
+            text(
+                f"""
+                {cte}
+                SELECT bdate::text AS day,
+                       SUM(gross_sale_amount) AS gross_dec,
+                       SUM(net_amount) AS net_dec,
+                       COUNT(DISTINCT CASE WHEN kind='sale' AND NOT is_reversal
+                                           THEN store_id END) AS store_cnt,
+                       COUNT(DISTINCT CASE WHEN kind='sale' AND NOT is_reversal
+                                           THEN doc_no END) AS order_cnt
+                FROM filtered_lines
+                GROUP BY bdate
+                ORDER BY bdate
+                """
+            ),
+            params,
+        ).mappings().all()
     daily_series = []
     for dr in daily_rows:
         day_s = str(dr["day"])
@@ -937,37 +1503,98 @@ def query_operations(
             }
         )
 
-    # 近 14 日 × 线路（降级为 TOP 门店）日销热力图
+    # 近 14 日 × 线路（降级为 TOP 门店）日销热力图（WO-72: 下推近 14 日起点至 SQL，不再扫全年！）
     recent_days: list[str] = [str(d["date"]) for d in daily_series[-14:]]
     daily_heatmap_rows: list[dict[str, Any]] = []
     heatmap_mode = "top_stores"
     if recent_days:
-        if has_dim:
-            heatmap_mode = "dimension"
-            op_dim_date = (
-                "fl.bdate" if filters.dimension_as_of == "event_date" else "CAST(:as_of AS date)"
+        recent_start = recent_days[0]
+        if use_rollup:
+            dim_join_ru_h, dim_where_ru_h = _dim_filter_join_and_where(
+                filters, "ru.customer_id", "ru.business_date"
             )
-            h_sql = (
-                f"{cte}"
-                " SELECT COALESCE(mn.name, '未绑定线路') AS row_name,"
-                "        fl.bdate::text AS day, SUM(fl.net_amount) AS net_dec"
-                " FROM filtered_lines fl"
-                " JOIN std_customers c ON c.customer_id = fl.store_id"
-                + customer_dim_join_sql(op_dim_date, "fl.store_id", alias="mn", dim_param=":hdk")
-                + " WHERE c.customer_role = 'terminal'"
-                " GROUP BY row_name, fl.bdate"
-            )
-            h_rows = session.execute(text(h_sql), {**params, "hdk": eff_dim}).all()
+            ru_h_params = {**ru_params, "ps_h": recent_start}
+            if has_dim:
+                heatmap_mode = "dimension"
+                op_dim_date = (
+                    "ru.business_date"
+                    if filters.dimension_as_of == "event_date"
+                    else "CAST(:as_of AS date)"
+                )
+                h_sql = (
+                    " SELECT COALESCE(mn.name, '未绑定线路') AS row_name,"
+                    "        ru.business_date::text AS day, SUM(ru.net_sales_dec) AS net_dec"
+                    " FROM rpt_daily_store_sales ru"
+                    " JOIN std_customers c ON c.customer_id = ru.customer_id"
+                    f" {dim_join_ru_h}"
+                    + customer_dim_join_sql(
+                        op_dim_date, "ru.customer_id", alias="mn", dim_param=":hdk"
+                    )
+                    + " WHERE ru.tenant_id = :t"
+                    "   AND ru.business_date >= CAST(:ps_h AS date)"
+                    "   AND ru.business_date < CAST(:pe AS date)"
+                    "   AND ru.has_non_gift_line"
+                    "   AND c.customer_role = 'terminal'"
+                    f" {dim_where_ru_h}"
+                    f" {_sales_cust_scope_sql(viewer, 'ru.customer_id')}"
+                    " GROUP BY row_name, ru.business_date"
+                )
+                h_rows = session.execute(text(h_sql), {**ru_h_params, "hdk": eff_dim}).all()
+            else:
+                h_sql = (
+                    " SELECT c.name AS row_name, ru.business_date::text AS day,"
+                    "        SUM(ru.net_sales_dec) AS net_dec"
+                    " FROM rpt_daily_store_sales ru"
+                    " JOIN std_customers c ON c.customer_id = ru.customer_id"
+                    f" {dim_join_ru_h}"
+                    " WHERE ru.tenant_id = :t"
+                    "   AND ru.business_date >= CAST(:ps_h AS date)"
+                    "   AND ru.business_date < CAST(:pe AS date)"
+                    "   AND ru.has_non_gift_line"
+                    "   AND c.customer_role = 'terminal'"
+                    f" {dim_where_ru_h}"
+                    f" {_sales_cust_scope_sql(viewer, 'ru.customer_id')}"
+                    " GROUP BY c.name, ru.business_date"
+                )
+                h_rows = session.execute(text(h_sql), ru_h_params).all()
         else:
-            h_sql = (
-                f"{cte}"
-                " SELECT c.name AS row_name, fl.bdate::text AS day, SUM(fl.net_amount) AS net_dec"
-                " FROM filtered_lines fl"
-                " JOIN std_customers c ON c.customer_id = fl.store_id"
-                " WHERE c.customer_role = 'terminal'"
-                " GROUP BY c.name, fl.bdate"
+            from dataclasses import replace as _dc_replace
+
+            h_filters = _dc_replace(filters, period_start=recent_start)
+            h_cte, h_params = _filtered_sales_base_sql(
+                viewer, h_filters, include_cost=False, session=session
             )
-            h_rows = session.execute(text(h_sql), params).all()
+            if has_dim:
+                heatmap_mode = "dimension"
+                op_dim_date = (
+                    "fl.bdate"
+                    if filters.dimension_as_of == "event_date"
+                    else "CAST(:as_of AS date)"
+                )
+                h_sql = (
+                    f"{h_cte}"
+                    " SELECT COALESCE(mn.name, '未绑定线路') AS row_name,"
+                    "        fl.bdate::text AS day, SUM(fl.net_amount) AS net_dec"
+                    " FROM filtered_lines fl"
+                    " JOIN std_customers c ON c.customer_id = fl.store_id"
+                    + customer_dim_join_sql(
+                        op_dim_date, "fl.store_id", alias="mn", dim_param=":hdk"
+                    )
+                    + " WHERE c.customer_role = 'terminal'"
+                    " GROUP BY row_name, fl.bdate"
+                )
+                h_rows = session.execute(text(h_sql), {**h_params, "hdk": eff_dim}).all()
+            else:
+                h_sql = (
+                    f"{h_cte}"
+                    " SELECT c.name AS row_name, fl.bdate::text AS day,"
+                    "        SUM(fl.net_amount) AS net_dec"
+                    " FROM filtered_lines fl"
+                    " JOIN std_customers c ON c.customer_id = fl.store_id"
+                    " WHERE c.customer_role = 'terminal'"
+                    " GROUP BY c.name, fl.bdate"
+                )
+                h_rows = session.execute(text(h_sql), h_params).all()
 
         by_row_day: dict[str, dict[str, int]] = {}
         row_totals: dict[str, int] = {}

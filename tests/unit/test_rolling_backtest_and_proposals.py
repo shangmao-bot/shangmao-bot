@@ -210,8 +210,12 @@ def test_recency_smoothing_beats_ma28_on_recent_regime_shift() -> None:
     ma28 = rep.strategy_by_id("ma28_baseline")
     ma14 = rep.strategy_by_id("ma14_baseline")
     ewma = rep.strategy_by_id("ewma_hl7_shadow")
-    assert ma28 is not None and ma14 is not None and ewma is not None
-    assert ma28.wmape is not None and ma14.wmape is not None and ewma.wmape is not None
+    assert ma28 is not None
+    assert ma14 is not None
+    assert ewma is not None
+    assert ma28.wmape is not None
+    assert ma14.wmape is not None
+    assert ewma.wmape is not None
     assert ma14.wmape < ma28.wmape
     assert ewma.wmape < ma28.wmape
     assert ma14.store_win_ratio == "3/3"
@@ -248,8 +252,10 @@ def test_weekend_archetype_multiplier_flips_direction_between_store_types() -> N
     assert rep.gate_status == "passed"
     ma14 = rep.strategy_by_id("ma14_baseline")
     wknd = rep.strategy_by_id("weekend_archetype_adjusted_shadow")
-    assert ma14 is not None and wknd is not None
-    assert ma14.wmape is not None and wknd.wmape is not None
+    assert ma14 is not None
+    assert wknd is not None
+    assert ma14.wmape is not None
+    assert wknd.wmape is not None
     assert wknd.wmape < ma14.wmape
     assert wknd.store_win_ratio == "3/3"
 
@@ -456,7 +462,8 @@ def test_channel_hot_counts_non_selling_peers_as_zero_and_portfolio_scope() -> N
     )
     rep_item = run_erp_rolling_backtest("tenant-peer", obs, metric_scope="item")
     ch_hot = rep_item.strategy_by_id("channel_hot_rank_baseline")
-    assert ch_hot is not None and ch_hot.wmape is not None
+    assert ch_hot is not None
+    assert ch_hot.wmape is not None
     # 对 ST-1 的 SKU-RARE 预测精确等于真实值 3/天（若错误地只算卖家会预测 6/天，误差翻倍）
     assert ch_hot.per_store_wmape["ST-1"] == "0.0000"
 

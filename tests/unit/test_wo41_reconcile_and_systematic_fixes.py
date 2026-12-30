@@ -47,7 +47,8 @@ def test_wo41_excess_pagination_blocked_across_all_three_vendors(tmp_path: Path)
     zp_manifest = load_manifest(REPO_ROOT / "configs/connectors/zhoupu-erp/manifest.yaml")
     zp_res = load_zhoupu_package(zp_dir, tenant_id="t-zp-exc", manifest=zp_manifest)
     assert zp_res.package is None
-    assert zp_res.pre_errors and "超额阻断" in zp_res.pre_errors[0]
+    assert zp_res.pre_errors
+    assert "超额阻断" in zp_res.pre_errors[0]
     assert zp_res.reconciliation_receipt["source_totals"]["integrity_status"] == "count_mismatch"
     assert zp_res.reconciliation_receipt["coverage_and_gaps"]["page_count_reconciled"] == "excess"
     report = evaluate_contract(
@@ -59,7 +60,8 @@ def test_wo41_excess_pagination_blocked_across_all_three_vendors(tmp_path: Path)
         reconciliation_receipt=zp_res.reconciliation_receipt,
     )
     md = render_finance_signoff_markdown(report.to_dict())
-    assert "已阻断" in md and "已核平" not in md
+    assert "已阻断" in md
+    assert "已核平" not in md
 
     # 2. 拉卡拉：声明 1 单，实读 2 单
     lkl_dir = tmp_path / "lkl"
@@ -161,7 +163,8 @@ def test_wo41_zhoupu_three_state_return_control_total_and_signoff(tmp_path: Path
     assert res_five.reconciliation_receipt["source_totals"]["control_return_amount_yuan"] == "9.00"
     ret_lines = res_five.package.tables["return_lines"]
     amt_only = [ln for ln in ret_lines if ln.get("refund_kind") == "amount_only"]
-    assert len(amt_only) == 1 and amt_only[0]["base_qty"] == "0"
+    assert len(amt_only) == 1
+    assert amt_only[0]["base_qty"] == "0"
 
     # B. 明确零销退
     d_zero = tmp_path / "zero"
@@ -295,7 +298,8 @@ def test_wo41_cross_format_json_plus_csv_dedup_no_false_missing_gap(tmp_path: Pa
     )
     qc_conflict = load_qince_package(qc_dir, tenant_id="t-qc-conf", manifest=qc_manifest)
     assert qc_conflict.package is None
-    assert qc_conflict.pre_errors and "冲突" in qc_conflict.pre_errors[0]
+    assert qc_conflict.pre_errors
+    assert "冲突" in qc_conflict.pre_errors[0]
 
 
 def test_wo41_dry_run_precheck_and_pick_num_safety() -> None:
@@ -374,7 +378,8 @@ def test_wo41_unattributed_pending_return_and_string_total_and_qince_amt_norm(
             },
         }
     )
-    assert "未核平" in md_ret and "已核平" not in md_ret
+    assert "未核平" in md_ret
+    assert "已核平" not in md_ret
     assert "待核（缺售后资料或存在待核退单）" in md_ret
 
     # 2. total 为字符串 "2" 且缺第 2 页、仍超额 4 条 -> 仍须超额阻断

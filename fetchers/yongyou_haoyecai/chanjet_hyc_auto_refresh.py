@@ -7,25 +7,27 @@
 3) 默认先支持会话验证 + 原始数据留存,避免盲写业务映射
 """
 
-
-import sys as _smb_sys
-from pathlib import Path as _smb_Path
-_smb_shared = _smb_Path(__file__).resolve().parent.parent / '_shared'
-if _smb_shared.is_dir() and str(_smb_shared) not in _smb_sys.path:
-    _smb_sys.path.insert(0, str(_smb_shared))
+from __future__ import annotations
 
 import argparse
 import csv
 import json
 import os
 import re
+import sys as _smb_sys
 from datetime import datetime
 from pathlib import Path
+from pathlib import Path as _smb_Path
+from typing import Any
 from urllib import request
 
-from fetch_kit import urlopen_with_retry
-from metric_contract import build_core_fact_support, build_metric_support
-from readonly_guard import assert_readonly_request
+_smb_shared = _smb_Path(__file__).resolve().parent.parent / '_shared'
+if _smb_shared.is_dir() and str(_smb_shared) not in _smb_sys.path:
+    _smb_sys.path.insert(0, str(_smb_shared))
+
+from fetch_kit import urlopen_with_retry  # noqa: E402
+from metric_contract import build_core_fact_support, build_metric_support  # noqa: E402
+from readonly_guard import assert_readonly_request  # noqa: E402
 
 DATA_DIR = Path(os.environ.get("DEALER_DATA_DIR", "~/.dealer-data")).expanduser()
 RAW_DIR = DATA_DIR / "raw"
@@ -60,24 +62,31 @@ STORES_COLUMNS = [
     "store_id", "store_name", "area", "store_type",
     "tier", "salesperson", "monthly_target",
 ]
-KEY_FIELDS = {
-    "sales": ["order_id", "order_date", "store_id", "store_name", "sku_id", "sku_name", "quantity", "amount"],
+KEY_FIELDS: dict[str, list[str]] = {
+    "sales": [
+        "order_id", "order_date", "store_id", "store_name",
+        "sku_id", "sku_name", "quantity", "amount",
+    ],
     "inventory": ["sku_id", "sku_name", "quantity", "total_value"],
     "stores": ["store_id", "store_name"],
 }
 CONTRACT_VERSION = "dealer-erp-contract.v1"
 BLOCKED_LLM_SCOPES = ["data_governance_only"]
-WARN_LLM_SCOPES = ["data_governance", "limited_sales_inventory_advice", "confidence_labeled_advice"]
-PASS_LLM_SCOPES = ["sales_analysis", "inventory_analysis", "store_analysis", "confidence_labeled_advice"]
+WARN_LLM_SCOPES = [
+    "data_governance", "limited_sales_inventory_advice", "confidence_labeled_advice",
+]
+PASS_LLM_SCOPES = [
+    "sales_analysis", "inventory_analysis", "store_analysis", "confidence_labeled_advice",
+]
 
 
-def ensure_dirs():
+def ensure_dirs() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     RAW_DIR.mkdir(parents=True, exist_ok=True)
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def log(msg: str):
+def log(msg: str) -> None:
     ensure_dirs()
     line = f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
     with open(LOG_FILE, "a", encoding="utf-8") as f:
@@ -85,7 +94,7 @@ def log(msg: str):
     print(msg, flush=True)
 
 
-def load_config(path: Path):
+def load_config(path: Path) -> dict[str, Any]:
     if not path.exists():
         raise RuntimeError(f"找不到配置文件: {path}")
     with open(path, "r", encoding="utf-8") as f:
@@ -95,10 +104,10 @@ def load_config(path: Path):
     node = cfg.get("chanjet_hyc") or {}
     if not node.get("app_home"):
         raise RuntimeError("配置缺少 chanjet_hyc.app_home")
-    return cfg
+    return dict(cfg)
 
 
-def make_cookie_header(cookie_map: dict) -> str:
+def make_cookie_header(cookie_map: dict[str, Any]) -> str:
     parts = []
     for k, v in (cookie_map or {}).items():
         if not k:
@@ -110,7 +119,9 @@ def make_cookie_header(cookie_map: dict) -> str:
     return "; ".join(parts)
 
 
-def http_json(url: str, method: str, headers: dict, body: str = "", timeout: int = 45):
+def http_json(
+    url: str, method: str, headers: dict[str, str], body: str = "", timeout: float = 45
+) -> tuple[int, Any]:
     assert_readonly_request(url, method, allowed_hosts=("chanjet.com",), allow_http=False)
     data = body.encode("utf-8") if body else None
     req_headers = dict(headers)
@@ -128,7 +139,7 @@ def http_json(url: str, method: str, headers: dict, body: str = "", timeout: int
     return code, payload
 
 
-def get_by_path(data, path: str):
+def get_by_path(data: Any, path: str) -> Any:
     if not path:
         return data
     cur = data
@@ -153,10 +164,10 @@ def get_by_path(data, path: str):
     return cur
 
 
-def flatten_record(rec: dict):
-    out = {}
+def flatten_record(rec: dict[str, Any]) -> dict[str, str]:
+    out: dict[str, str] = {}
 
-    def walk(prefix, value):
+    def walk(prefix: str, value: Any) -> None:
         if isinstance(value, dict):
             for k, v in value.items():
                 walk(f"{prefix}.{k}" if prefix else str(k), v)
@@ -169,13 +180,13 @@ def flatten_record(rec: dict):
     return out
 
 
-def write_json(path: Path, payload):
+def write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
 
 
-def write_csv(path: Path, columns, rows):
+def write_csv(path: Path, columns: list[str], rows: list[dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8-sig", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=columns, extrasaction="ignore")
@@ -183,35 +194,55 @@ def write_csv(path: Path, columns, rows):
         writer.writerows(rows)
 
 
-def first_value(flat: dict, *keys: str) -> str:
+def first_value(flat: dict[str, Any], *keys: str) -> str:
     for key in keys:
         value = flat.get(key)
         if value not in (None, ""):
-            return value
+            return str(value)
     return ""
 
 
-def infer_kind_from_payload(item: dict, payload) -> str:
+def infer_kind_from_payload(item: dict[str, Any], payload: Any) -> str:
     if item.get("kind") and item.get("kind") != "unknown":
-        return item["kind"]
+        return str(item["kind"])
     extract = item.get("extract") or {}
-    rows = pick_rows_for_export(payload, extract.get("record_path", ""))
-    keys = []
+    rows = pick_rows_for_export(payload, str(extract.get("record_path") or ""))
+    keys: list[Any] = []
     if rows and isinstance(rows[0], dict):
         keys = list(rows[0].keys())
-    hay = " ".join([item.get("url", ""), extract.get("record_path", "")] + [str(k) for k in keys]).lower()
+    hay = " ".join(
+        [str(item.get("url") or ""), str(extract.get("record_path") or "")] + [str(k) for k in keys]
+    ).lower()
     scores = {
-        "sales": sum(x in hay for x in ("sale", "sales", "order", "voucher", "bill", "amount", "gross", "销售", "订单", "销货", "出库", "毛利")),
-        "inventory": sum(x in hay for x in ("stock", "warehouse", "onhand", "quantityonhand", "existingquantity", "库存", "仓库", "现存")),
-        "stores": sum(x in hay for x in ("customer", "consumer", "client", "partner", "store", "member", "客户", "门店", "往来", "会员")),
+        "sales": sum(
+            x in hay
+            for x in (
+                "sale", "sales", "order", "voucher", "bill", "amount", "gross",
+                "销售", "订单", "销货", "出库", "毛利",
+            )
+        ),
+        "inventory": sum(
+            x in hay
+            for x in (
+                "stock", "warehouse", "onhand", "quantityonhand", "existingquantity",
+                "库存", "仓库", "现存",
+            )
+        ),
+        "stores": sum(
+            x in hay
+            for x in (
+                "customer", "consumer", "client", "partner", "store", "member",
+                "客户", "门店", "往来", "会员",
+            )
+        ),
     }
     kind, score = max(scores.items(), key=lambda x: x[1])
     return kind if score else "unknown"
 
 
-def dedupe_rows(rows: list[dict]) -> list[dict]:
-    out = []
-    seen = set()
+def dedupe_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
     for row in rows:
         key = json.dumps(row, ensure_ascii=False, sort_keys=True)
         if key in seen:
@@ -221,29 +252,40 @@ def dedupe_rows(rows: list[dict]) -> list[dict]:
     return out
 
 
-def pick_rows_for_export(raw_payload, record_path: str):
+def pick_rows_for_export(raw_payload: Any, record_path: str) -> list[Any]:
     node = get_by_path(raw_payload, record_path) if record_path else raw_payload
     if isinstance(node, list):
         return node
     if isinstance(node, dict):
         for k in ("list", "rows", "records", "items", "data"):
-            if isinstance(node.get(k), list):
-                return node[k]
+            val = node.get(k)
+            if isinstance(val, list):
+                return list(val)
     return []
 
 
-def to_sales_rows(rows):
-    out = []
+def to_sales_rows(rows: list[Any]) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
     for r in rows:
         if not isinstance(r, dict):
             continue
         flat = flatten_record(r)
         out.append({
-            "order_id": first_value(flat, "id", "orderId", "billNo", "billCode", "voucherCode", "code"),
-            "order_date": first_value(flat, "date", "orderDate", "billDate", "voucherDate", "createTime"),
-            "store_id": first_value(flat, "storeId", "customerId", "partnerId", "customerCode"),
-            "store_name": first_value(flat, "storeName", "customerName", "partnerName", "customer.name"),
-            "sku_id": first_value(flat, "skuId", "productId", "inventoryId", "goodsId", "productCode"),
+            "order_id": first_value(
+                flat, "id", "orderId", "billNo", "billCode", "voucherCode", "code"
+            ),
+            "order_date": first_value(
+                flat, "date", "orderDate", "billDate", "voucherDate", "createTime"
+            ),
+            "store_id": first_value(
+                flat, "storeId", "customerId", "partnerId", "customerCode"
+            ),
+            "store_name": first_value(
+                flat, "storeName", "customerName", "partnerName", "customer.name"
+            ),
+            "sku_id": first_value(
+                flat, "skuId", "productId", "inventoryId", "goodsId", "productCode"
+            ),
             "sku_name": first_value(flat, "skuName", "productName", "inventoryName", "goodsName"),
             "category": first_value(flat, "category", "categoryName", "productCategoryName"),
             "brand": first_value(flat, "brand", "brandName"),
@@ -286,15 +328,19 @@ def to_sales_rows(rows):
     return out
 
 
-def to_inventory_rows(rows):
-    out = []
+def to_inventory_rows(rows: list[Any]) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
     for r in rows:
         if not isinstance(r, dict):
             continue
         flat = flatten_record(r)
         out.append({
-            "sku_id": first_value(flat, "skuId", "productId", "inventoryId", "goodsId", "code", "id"),
-            "sku_name": first_value(flat, "skuName", "productName", "inventoryName", "goodsName", "name"),
+            "sku_id": first_value(
+                flat, "skuId", "productId", "inventoryId", "goodsId", "code", "id"
+            ),
+            "sku_name": first_value(
+                flat, "skuName", "productName", "inventoryName", "goodsName", "name"
+            ),
             "category": first_value(flat, "category", "categoryName", "productCategoryName"),
             "brand": first_value(flat, "brand", "brandName"),
             "quantity": first_value(flat, "quantity", "stockQty", "availableQty", "onHandQty"),
@@ -309,9 +355,9 @@ def to_inventory_rows(rows):
     return out
 
 
-def to_store_rows(rows):
-    out = []
-    seen = set()
+def to_store_rows(rows: list[Any]) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
     for r in rows:
         if not isinstance(r, dict):
             continue
@@ -334,7 +380,9 @@ def to_store_rows(rows):
     return out
 
 
-def resolve_endpoint(candidates: list, endpoint_name_or_url: str):
+def resolve_endpoint(
+    candidates: list[dict[str, Any]], endpoint_name_or_url: str
+) -> dict[str, Any] | None:
     if not endpoint_name_or_url:
         return None
     if endpoint_name_or_url.startswith("http://") or endpoint_name_or_url.startswith("https://"):
@@ -345,8 +393,10 @@ def resolve_endpoint(candidates: list, endpoint_name_or_url: str):
     return None
 
 
-def collect_business_rows(node: dict, candidates: list[dict], pulled: dict):
-    grouped = {"sales": [], "inventory": [], "stores": []}
+def collect_business_rows(
+    node: dict[str, Any], candidates: list[dict[str, Any]], pulled: dict[str, dict[str, Any]]
+) -> dict[str, list[Any]]:
+    grouped: dict[str, list[Any]] = {"sales": [], "inventory": [], "stores": []}
     exports = node.get("exports") or {}
     by_name = {item.get("name"): item for item in candidates}
 
@@ -354,14 +404,18 @@ def collect_business_rows(node: dict, candidates: list[dict], pulled: dict):
         conf = exports.get(kind) or {}
         source_name = conf.get("endpoint") or conf.get("source_api")
         if conf.get("enabled") and source_name in pulled:
-            item = by_name.get(source_name, {})
-            record_path = conf.get("record_path") or (item.get("extract") or {}).get("record_path", "")
-            grouped[kind].extend(pick_rows_for_export(pulled[source_name]["payload"], record_path))
+            item = by_name.get(source_name) or {}
+            record_path = conf.get("record_path") or (item.get("extract") or {}).get(
+                "record_path", ""
+            )
+            grouped[kind].extend(
+                pick_rows_for_export(pulled[source_name]["payload"], record_path)
+            )
 
     return grouped
 
 
-def normalize_standard_rows(grouped: dict) -> dict:
+def normalize_standard_rows(grouped: dict[str, list[Any]]) -> dict[str, list[dict[str, str]]]:
     return {
         "sales": dedupe_rows(to_sales_rows(grouped.get("sales", []))),
         "inventory": dedupe_rows(to_inventory_rows(grouped.get("inventory", []))),
@@ -369,9 +423,13 @@ def normalize_standard_rows(grouped: dict) -> dict:
     }
 
 
-def key_field_non_empty(rows_by_kind: dict) -> dict:
-    out = {}
-    columns_by_kind = {"sales": SALES_COLUMNS, "inventory": INVENTORY_COLUMNS, "stores": STORES_COLUMNS}
+def key_field_non_empty(rows_by_kind: dict[str, list[dict[str, Any]]]) -> dict[str, dict[str, int]]:
+    out: dict[str, dict[str, int]] = {}
+    columns_by_kind: dict[str, list[str]] = {
+        "sales": SALES_COLUMNS,
+        "inventory": INVENTORY_COLUMNS,
+        "stores": STORES_COLUMNS,
+    }
     for kind, fields in columns_by_kind.items():
         rows = rows_by_kind.get(kind, [])
         out[kind] = {
@@ -381,10 +439,16 @@ def key_field_non_empty(rows_by_kind: dict) -> dict:
     return out
 
 
-def build_contract_check(rows_by_kind: dict, business_rows: dict, dry_run: bool) -> dict:
-    blocking_errors = []
-    warnings = []
-    standard_rows = {kind: len(rows_by_kind.get(kind, [])) for kind in ("sales", "inventory", "stores")}
+def build_contract_check(
+    rows_by_kind: dict[str, list[dict[str, Any]]],
+    business_rows: dict[str, int],
+    dry_run: bool,
+) -> dict[str, Any]:
+    blocking_errors: list[str] = []
+    warnings: list[str] = []
+    standard_rows = {
+        kind: len(rows_by_kind.get(kind, [])) for kind in ("sales", "inventory", "stores")
+    }
     field_coverage = key_field_non_empty(rows_by_kind)
 
     for kind, count in standard_rows.items():
@@ -428,8 +492,14 @@ def build_contract_check(rows_by_kind: dict, business_rows: dict, dry_run: bool)
         "fact_support": fact_support,
         "metric_support": metric_support,
         "counting_basis": {
-            "standard_rows.sales": "好业财 sales.csv 来自配置 exports.sales 指向的候选接口；未配置或记录为空时不得输出经营结论",
-            "standard_rows.inventory": "inventory.csv 来自 exports.inventory 指向的库存候选接口；未确认盘点前不得声称库存平衡准确",
+            "standard_rows.sales": (
+                "好业财 sales.csv 来自配置 exports.sales 指向的候选接口；"
+                "未配置或记录为空时不得输出经营结论"
+            ),
+            "standard_rows.inventory": (
+                "inventory.csv 来自 exports.inventory 指向的库存候选接口；"
+                "未确认盘点前不得声称库存平衡准确"
+            ),
             "standard_rows.stores": "stores.csv 来自 exports.stores 指向的客户/门店候选接口",
             "business_rows": business_rows,
         },
@@ -437,8 +507,10 @@ def build_contract_check(rows_by_kind: dict, business_rows: dict, dry_run: bool)
     }
 
 
-def write_standard_csvs(rows_by_kind: dict, dry_run: bool) -> dict:
-    counts = {"sales": 0, "inventory": 0, "stores": 0}
+def write_standard_csvs(
+    rows_by_kind: dict[str, list[dict[str, Any]]], dry_run: bool
+) -> dict[str, int]:
+    counts: dict[str, int] = {"sales": 0, "inventory": 0, "stores": 0}
     if dry_run:
         return counts
     write_csv(DATA_DIR / "sales.csv", SALES_COLUMNS, rows_by_kind.get("sales", []))
@@ -451,7 +523,7 @@ def write_standard_csvs(rows_by_kind: dict, dry_run: bool) -> dict:
     }
 
 
-def main():
+def main() -> int:
     global DATA_DIR, RAW_DIR, REPORTS_DIR, CONFIG_FILE, LAST_REFRESH_FILE, LOG_FILE
     parser = argparse.ArgumentParser(description="畅捷通好业财自动刷新")
     parser.add_argument("--config", default=str(CONFIG_FILE))
@@ -474,32 +546,43 @@ def main():
     cookies = ((node.get("session") or {}).get("cookies") or {})
     cookie_header = make_cookie_header(cookies)
     if not cookie_header:
-        raise RuntimeError("配置里没有 session.cookies，请先在本机执行 smb fetch login yongyou-haoyecai 捕获登录态")
+        raise RuntimeError(
+            "配置里没有 session.cookies，请先在本机执行 smb fetch login yongyou-haoyecai 捕获登录态"
+        )
 
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+    headers: dict[str, str] = {
+        "User-Agent": (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+        ),
         "Accept": "application/json, text/plain, */*",
         "Referer": node.get("referer") or node.get("app_home") or "https://hyc.chanjet.com/",
         "Cookie": cookie_header,
     }
 
     candidates = (node.get("api_discovery") or {}).get("candidates") or []
-    enabled_candidates = [x for x in candidates if x.get("enabled", True)]
+    enabled_candidates: list[dict[str, Any]] = [
+        x for x in candidates if x.get("enabled", True)
+    ]
     if not enabled_candidates:
         raise RuntimeError("api_discovery.candidates 为空")
 
     log("=" * 50)
     log("畅捷通好业财会话抓取开始")
 
-    pulled = {}
-    status_by_kind = {"sales": 0, "inventory": 0, "stores": 0, "products": 0, "staff": 0, "unknown": 0}
+    pulled: dict[str, dict[str, Any]] = {}
+    status_by_kind: dict[str, int] = {
+        "sales": 0, "inventory": 0, "stores": 0, "products": 0, "staff": 0, "unknown": 0,
+    }
     for item in enabled_candidates:
         name = item.get("name") or f"api_{len(pulled)+1}"
         url = item.get("url")
         method = item.get("method", "GET")
         if not url:
             continue
-        code, payload = http_json(url=url, method=method, headers=headers, body=item.get("body", ""))
+        code, payload = http_json(
+            url=url, method=method, headers=headers, body=item.get("body", "")
+        )
         kind = infer_kind_from_payload(item, payload)
         if code == 200:
             status_by_kind[kind] = status_by_kind.get(kind, 0) + 1
@@ -525,9 +608,11 @@ def main():
     missing = [k for k in ("sales", "inventory", "stores") if business_rows.get(k, 0) == 0]
     export_counts = write_standard_csvs(standard_rows, args.dry_run or bool(missing))
     contract_check = build_contract_check(standard_rows, business_rows, args.dry_run)
-    summary = {
+    summary: dict[str, Any] = {
         "time": datetime.now().isoformat(),
-        "status": "missing_business_data" if missing else ("dry_run" if args.dry_run else "success"),
+        "status": (
+            "missing_business_data" if missing else ("dry_run" if args.dry_run else "success")
+        ),
         "data_source": "chanjet_hyc",
         "contract_version": contract_check["contract_version"],
         "contract_status": contract_check["contract_status"],
@@ -553,15 +638,28 @@ def main():
 
     if args.dry_run:
         log(f"DRY-RUN: 成功接口 {len(ok_200)}/{len(pulled)}")
-        log(f"DRY-RUN: 业务样本 sales={business_rows['sales']} inventory={business_rows['inventory']} stores={business_rows['stores']}")
+        log(
+            f"DRY-RUN: 业务样本 sales={business_rows['sales']} "
+            f"inventory={business_rows['inventory']} stores={business_rows['stores']}"
+        )
         if missing:
-            log(f"! 还缺业务数据: {', '.join(missing)}；请在本机重新执行 smb fetch login yongyou-haoyecai 并进入对应菜单")
-        LAST_REFRESH_FILE.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+            log(
+                f"! 还缺业务数据: {', '.join(missing)}；"
+                "请在本机重新执行 smb fetch login yongyou-haoyecai 并进入对应菜单"
+            )
+        LAST_REFRESH_FILE.write_text(
+            json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
         return 0
 
-    LAST_REFRESH_FILE.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    LAST_REFRESH_FILE.write_text(
+        json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
     if missing:
-        log(f"! 缺少业务数据: {', '.join(missing)}；未写标准 CSV，请在本机重新执行 smb fetch login yongyou-haoyecai 并进入对应菜单")
+        log(
+            f"! 缺少业务数据: {', '.join(missing)}；未写标准 CSV，"
+            "请在本机重新执行 smb fetch login yongyou-haoyecai 并进入对应菜单"
+        )
         return 1
     log(f"✓ raw 接口成功: {len(ok_200)}")
     log(f"✓ sales.csv: {export_counts['sales']} 行")

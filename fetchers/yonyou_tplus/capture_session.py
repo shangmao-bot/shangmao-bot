@@ -8,23 +8,31 @@
 4. exports 选接口时优先选 GetReportData / ReportApi / GetGridData 这类典型业务接口
 """
 
+from __future__ import annotations
 
+import argparse
+import asyncio
+import contextlib
+import json
+import re
+import sys
 import sys as _smb_sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from pathlib import Path as _smb_Path
+from typing import Any
+from urllib.parse import urlparse
+
 _smb_shared = _smb_Path(__file__).resolve().parent.parent / '_shared'
 if _smb_shared.is_dir() and str(_smb_shared) not in _smb_sys.path:
     _smb_sys.path.insert(0, str(_smb_shared))
 
-import argparse
-import asyncio
-import json
-import re
-import sys
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
-from urllib.parse import urlparse
-
-from readonly_guard import is_readonly_request, redact_secrets, validate_http_url, write_secure_json
+from readonly_guard import (  # noqa: E402
+    is_readonly_request,
+    redact_secrets,
+    validate_http_url,
+    write_secure_json,
+)
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 OUT_BASE = SCRIPT_DIR.parent / "token_cache"
@@ -34,16 +42,66 @@ DEFAULT_APP_HOME = ""
 #   kind_hint: 此菜单期望抓到的业务类别(用于命中校验)
 #   is_report : 是否需要点"查询"按钮(报表类 True,档案列表类 False,列表页自动加载)
 AUTO_NAV_TARGETS = [
-    ("往来单位档案",       "BAPView/BaseInfoList.aspx?sysId=aa&mId=aa1003&pId=baseInfoList&SourceType=FromMenu", "stores",    False),
-    ("现存量查询",         "BAPView/ReportWithSimpleSearch.aspx?ReportName=ST_CurrentStockRpt",                  "inventory", True),
-    ("销售出库单明细表",   "BAPView/ReportWithSimpleSearch.aspx?ReportName=ST_SaleDispatchDetailRpt",            "sales",     True),
-    ("销售出库单统计表",   "BAPView/ReportWithSimpleSearch.aspx?ReportName=ST_SaleDispatchSumRpt",               "sales",     True),
-    ("销售订单明细表",     "BAPView/ReportWithSimpleSearch.aspx?ReportName=SA_SaleOrderDetailRpt",               "sales",     True),
-    ("业务员毛利分析",     "BAPView/ReportWithSimpleSearch.aspx?ReportName=SA_GrossProfitAnalysisRpt",           "sales",     True),
-    ("采购入库单明细表",   "BAPView/ReportWithSimpleSearch.aspx?ReportName=ST_PurchaseReceiveDetailRpt",         "purchase",  True),
-    ("应收明细账",         "BAPView/ReportWithSimpleSearch.aspx?ReportName=ARAP_ReceiveAccountDetailRpt",        "receivable",True),
-    ("应收账龄分析",       "BAPView/ReportWithSimpleSearch.aspx?ReportName=ARAP_ReceiveAgeAnalysisSumRpt",       "receivable",True),
-    ("存货档案",           "BAPView/BaseInfoList.aspx?sysId=aa&mId=aa1002&pId=baseInfoList&SourceType=FromMenu", "products",  False),
+    (
+        "往来单位档案",
+        "BAPView/BaseInfoList.aspx?sysId=aa&mId=aa1003&pId=baseInfoList&SourceType=FromMenu",
+        "stores",
+        False,
+    ),
+    (
+        "现存量查询",
+        "BAPView/ReportWithSimpleSearch.aspx?ReportName=ST_CurrentStockRpt",
+        "inventory",
+        True,
+    ),
+    (
+        "销售出库单明细表",
+        "BAPView/ReportWithSimpleSearch.aspx?ReportName=ST_SaleDispatchDetailRpt",
+        "sales",
+        True,
+    ),
+    (
+        "销售出库单统计表",
+        "BAPView/ReportWithSimpleSearch.aspx?ReportName=ST_SaleDispatchSumRpt",
+        "sales",
+        True,
+    ),
+    (
+        "销售订单明细表",
+        "BAPView/ReportWithSimpleSearch.aspx?ReportName=SA_SaleOrderDetailRpt",
+        "sales",
+        True,
+    ),
+    (
+        "业务员毛利分析",
+        "BAPView/ReportWithSimpleSearch.aspx?ReportName=SA_GrossProfitAnalysisRpt",
+        "sales",
+        True,
+    ),
+    (
+        "采购入库单明细表",
+        "BAPView/ReportWithSimpleSearch.aspx?ReportName=ST_PurchaseReceiveDetailRpt",
+        "purchase",
+        True,
+    ),
+    (
+        "应收明细账",
+        "BAPView/ReportWithSimpleSearch.aspx?ReportName=ARAP_ReceiveAccountDetailRpt",
+        "receivable",
+        True,
+    ),
+    (
+        "应收账龄分析",
+        "BAPView/ReportWithSimpleSearch.aspx?ReportName=ARAP_ReceiveAgeAnalysisSumRpt",
+        "receivable",
+        True,
+    ),
+    (
+        "存货档案",
+        "BAPView/BaseInfoList.aspx?sysId=aa&mId=aa1002&pId=baseInfoList&SourceType=FromMenu",
+        "products",
+        False,
+    ),
 ]
 
 # 排除关键词:命中即视为"辅助接口",不进入候选
@@ -91,8 +149,8 @@ def same_site(url: str, base_url: str) -> bool:
     return urlparse(url).netloc == urlparse(base_url).netloc
 
 
-def pick_cookie_map(cookies: list[dict]) -> dict:
-    keep = {}
+def pick_cookie_map(cookies: list[dict[str, Any]]) -> dict[str, str]:
+    keep: dict[str, str] = {}
     for c in cookies:
         name = c.get("name")
         value = c.get("value")
@@ -101,7 +159,9 @@ def pick_cookie_map(cookies: list[dict]) -> dict:
     return keep
 
 
-def find_record_sample(payload, prefix: str = "", depth: int = 0):
+def find_record_sample(
+    payload: Any, prefix: str = "", depth: int = 0
+) -> tuple[str, int, list[str]]:
     if depth > 5:
         return "", 0, []
     if isinstance(payload, list):
@@ -152,10 +212,24 @@ def infer_kind(url: str, keys: list[str], record_path: str, referer: str = "") -
     # 2) 兜底再用关键词
     hay = " ".join([url, record_path] + [str(k) for k in keys]).lower()
     scores = {
-        "sales":      sum(x in hay for x in ("saledispatch", "saleorder", "grossprofit", "销售", "出库", "毛利")),
-        "inventory":  sum(x in hay for x in ("currentstock", "stockrpt", "warehouse", "onhand", "existingquantity", "库存", "现存")),
-        "stores":     sum(x in hay for x in ("partnerlist", "customer", "client", "partner", "客户", "门店", "往来")),
-        "products":   sum(x in hay for x in ("inventoryclass", "product", "sku", "barcode", "商品", "存货")),
+        "sales": sum(
+            x in hay for x in ("saledispatch", "saleorder", "grossprofit", "销售", "出库", "毛利")
+        ),
+        "inventory": sum(
+            x in hay
+            for x in (
+                "currentstock", "stockrpt", "warehouse", "onhand", "existingquantity",
+                "库存", "现存",
+            )
+        ),
+        "stores": sum(
+            x in hay
+            for x in ("partnerlist", "customer", "client", "partner", "客户", "门店", "往来")
+        ),
+        "products": sum(
+            x in hay
+            for x in ("inventoryclass", "product", "sku", "barcode", "商品", "存货")
+        ),
         "purchase":   sum(x in hay for x in ("purchasereceive", "purchaserpt", "采购", "入库")),
         "receivable": sum(x in hay for x in ("receiveaccount", "receiveage", "应收", "账龄")),
     }
@@ -180,9 +254,11 @@ def business_score(url: str) -> int:
     return s
 
 
-def select_api_candidates(api_hits: list[dict], app_home: str) -> list[dict]:
-    candidates = []
-    seen = set()
+def select_api_candidates(
+    api_hits: list[dict[str, Any]], app_home: str
+) -> list[dict[str, Any]]:
+    candidates: list[dict[str, Any]] = []
+    seen: set[tuple[Any, ...]] = set()
     for hit in api_hits:
         url = hit.get("url") or ""
         status = hit.get("status")
@@ -231,17 +307,22 @@ def select_api_candidates(api_hits: list[dict], app_home: str) -> list[dict]:
     return candidates[:100]
 
 
-def build_exports(candidates: list[dict]) -> dict:
-    exports = {}
+def build_exports(candidates: list[dict[str, Any]]) -> dict[str, Any]:
+    exports: dict[str, Any] = {}
     for kind in ("sales", "inventory", "stores", "products", "purchase", "receivable"):
         # 选有数据 + business_score 高 + 是 POST(报表通常 POST) 的接口
-        pool = [x for x in candidates
-                if x.get("kind") == kind
-                and (x.get("sample_count") or 0) > 0
-                and (x.get("business_score") or 0) > 0]
+        pool = [
+            x
+            for x in candidates
+            if x.get("kind") == kind
+            and (x.get("sample_count") or 0) > 0
+            and (x.get("business_score") or 0) > 0
+        ]
         if not pool:
             # 兜底:只要 kind 命中即可
-            pool = [x for x in candidates if x.get("kind") == kind and (x.get("sample_count") or 0) > 0]
+            pool = [
+                x for x in candidates if x.get("kind") == kind and (x.get("sample_count") or 0) > 0
+            ]
         match = pool[0] if pool else None
         exports[kind] = {
             "enabled": bool(match),
@@ -256,7 +337,7 @@ def build_exports(candidates: list[dict]) -> dict:
     return exports
 
 
-async def click_query_in_page(target_page, label: str, log: list) -> bool:
+async def click_query_in_page(target_page: Any, label: str, log: list[str]) -> bool:
     """递归穿透 target_page 及其所有 iframe,找'查询/搜索'按钮点击。"""
     selectors = [
         'button:has-text("查询")',
@@ -273,13 +354,11 @@ async def click_query_in_page(target_page, label: str, log: list) -> bool:
         '[onclick*="query" i]',
     ]
     # 先试主页面
-    contexts = [("main", target_page)]
+    contexts: list[tuple[str, Any]] = [("main", target_page)]
     # 加上所有 frame(递归)
-    try:
+    with contextlib.suppress(Exception):
         for fr in target_page.frames:
             contexts.append((fr.url[-50:], fr))
-    except Exception:
-        pass
 
     for ctx_name, ctx in contexts:
         for sel in selectors:
@@ -300,11 +379,14 @@ async def click_query_in_page(target_page, label: str, log: list) -> bool:
 
 async def collect_session(phone: str, password: str, app_home: str, wait_sec: int,
                           business_wait_sec: int, headed: bool, auto_nav: bool,
-                          per_report_wait: int) -> dict:
+                          per_report_wait: int) -> dict[str, Any]:
     try:
         from playwright.async_api import async_playwright
     except Exception:
-        print("❌ 缺少 python playwright。先执行: python3 -m pip install --user playwright && python3 -m playwright install chromium")
+        print(
+            "❌ 缺少 python playwright。先执行: "
+            "python3 -m pip install --user playwright && python3 -m playwright install chromium"
+        )
         sys.exit(1)
 
     parsed = urlparse(app_home)
@@ -314,7 +396,7 @@ async def collect_session(phone: str, password: str, app_home: str, wait_sec: in
         browser = None
         for channel in ("chrome", "msedge", None):
             try:
-                kwargs = {"headless": not headed}
+                kwargs: dict[str, Any] = {"headless": not headed}
                 if channel is not None:
                     kwargs["channel"] = channel
                 browser = await p.chromium.launch(**kwargs)
@@ -325,12 +407,15 @@ async def collect_session(phone: str, password: str, app_home: str, wait_sec: in
             raise RuntimeError("无法启动本机 Chrome/Edge 浏览器")
         context = await browser.new_context(
             viewport={"width": 1365, "height": 900},
-            user_agent="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+            user_agent=(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+            ),
         )
         page = await context.new_page()
-        api_hits = []
+        api_hits: list[dict[str, Any]] = []
 
-        async def on_response(resp):
+        async def on_response(resp: Any) -> None:
             try:
                 req = resp.request
                 if req.resource_type not in ("xhr", "fetch") or len(api_hits) >= 1200:
@@ -338,21 +423,17 @@ async def collect_session(phone: str, password: str, app_home: str, wait_sec: in
                 ct = (resp.headers.get("content-type") or "").lower()
                 # 取 referer(用于精确分类)
                 referer = ""
-                try:
+                with contextlib.suppress(Exception):
                     referer = (req.headers or {}).get("referer", "") or ""
-                except Exception:
-                    pass
                 # 也参考 frame URL
                 frame_url = ""
-                try:
+                with contextlib.suppress(Exception):
                     fr = req.frame
                     if fr:
                         frame_url = fr.url
-                except Exception:
-                    pass
                 ctx_url = referer or frame_url
 
-                item = {
+                item: dict[str, Any] = {
                     "url": resp.url,
                     "method": req.method,
                     "status": resp.status,
@@ -369,12 +450,18 @@ async def collect_session(phone: str, password: str, app_home: str, wait_sec: in
                     text = await resp.text()
                     try:
                         obj = json.loads(text)
-                        item["keys"] = list(obj.keys())[:30] if isinstance(obj, dict) else ["__array__", str(len(obj))]
+                        item["keys"] = (
+                            list(obj.keys())[:30]
+                            if isinstance(obj, dict)
+                            else ["__array__", str(len(obj))]
+                        )
                         record_path, sample_count, sample_keys = find_record_sample(obj)
                         item["record_path"] = record_path
                         item["sample_count"] = sample_count
                         item["sample_keys"] = sample_keys
-                        item["kind"] = infer_kind(item["url"], item["keys"] + sample_keys, record_path, ctx_url)
+                        item["kind"] = infer_kind(
+                            item["url"], item["keys"] + sample_keys, record_path, ctx_url
+                        )
                     except Exception:
                         pass
                 api_hits.append(item)
@@ -387,10 +474,20 @@ async def collect_session(phone: str, password: str, app_home: str, wait_sec: in
 
         # ---- 登录 ----
         user_selectors = [
-            'input[placeholder*="手机号"]', 'input[placeholder*="手机"]', 'input[placeholder*="账号"]',
-            'input[placeholder*="用户名"]', 'input[name*="user" i]', 'input[name*="account" i]', 'input[type="text"]',
+            'input[placeholder*="手机号"]',
+            'input[placeholder*="手机"]',
+            'input[placeholder*="账号"]',
+            'input[placeholder*="用户名"]',
+            'input[name*="user" i]',
+            'input[name*="account" i]',
+            'input[type="text"]',
         ]
-        pass_selectors = ['input[placeholder*="密码"]', 'input[type="password"]', 'input[name*="pass" i]', 'input[name*="pwd" i]']
+        pass_selectors = [
+            'input[placeholder*="密码"]',
+            'input[type="password"]',
+            'input[name*="pass" i]',
+            'input[name*="pwd" i]',
+        ]
 
         for selector in user_selectors:
             loc = page.locator(selector).first
@@ -410,7 +507,13 @@ async def collect_session(phone: str, password: str, app_home: str, wait_sec: in
                     pass
 
         clicked = False
-        for selector in ['button:has-text("登录")', 'a:has-text("登录")', 'input[type="button"][value="登录"]', 'input[type="submit"]', 'button']:
+        for selector in [
+            'button:has-text("登录")',
+            'a:has-text("登录")',
+            'input[type="button"][value="登录"]',
+            'input[type="submit"]',
+            'button',
+        ]:
             loc = page.locator(selector).first
             if await loc.count():
                 try:
@@ -432,7 +535,7 @@ async def collect_session(phone: str, password: str, app_home: str, wait_sec: in
             await page.goto(app_home, wait_until="domcontentloaded", timeout=60000)
             await page.wait_for_timeout(8000)
 
-        nav_log = []
+        nav_log: list[str] = []
         if auto_nav and "portal.html" in page.url:
             print(f"🤖 自动巡航 {len(AUTO_NAV_TARGETS)} 个业务菜单(每个菜单单独开 tab,自动点查询)")
             for label, path, kind_hint, is_report in AUTO_NAV_TARGETS:
@@ -443,11 +546,15 @@ async def collect_session(phone: str, password: str, app_home: str, wait_sec: in
                     # T+ 的 portal 不会去清这个 tab 的内容
                     sub_page = await context.new_page()
                     try:
-                        await sub_page.goto(target_url, wait_until="domcontentloaded", timeout=45000)
+                        await sub_page.goto(
+                            target_url, wait_until="domcontentloaded", timeout=45000
+                        )
                     except Exception as e:
                         print(f"     {label} 加载超时,继续等: {e}")
                     # 等报表外壳 + 内层 iframe 加载完
-                    await sub_page.wait_for_timeout(per_report_wait * 1000 if not is_report else 4000)
+                    await sub_page.wait_for_timeout(
+                        per_report_wait * 1000 if not is_report else 4000
+                    )
 
                     if is_report:
                         # 多试几次点查询(可能加载慢)
@@ -463,10 +570,8 @@ async def collect_session(phone: str, password: str, app_home: str, wait_sec: in
                         await sub_page.wait_for_timeout(max(3000, per_report_wait * 1000))
 
                     # 关闭 tab 释放资源(不要保留太多 tab)
-                    try:
+                    with contextlib.suppress(Exception):
                         await sub_page.close()
-                    except Exception:
-                        pass
                 except Exception as e:
                     print(f"     {label} 整体失败: {e}")
 
@@ -481,8 +586,12 @@ async def collect_session(phone: str, password: str, app_home: str, wait_sec: in
         cookies = await context.cookies()
         storage = await page.evaluate("""() => {
             const ls = {}; const ss = {};
-            for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); ls[k] = localStorage.getItem(k); }
-            for (let i = 0; i < sessionStorage.length; i++) { const k = sessionStorage.key(i); ss[k] = sessionStorage.getItem(k); }
+            for (let i = 0; i < localStorage.length; i++) {
+                const k = localStorage.key(i); ls[k] = localStorage.getItem(k);
+            }
+            for (let i = 0; i < sessionStorage.length; i++) {
+                const k = sessionStorage.key(i); ss[k] = sessionStorage.getItem(k);
+            }
             return {ls, ss};
         }""")
         title = await page.title()
@@ -490,7 +599,10 @@ async def collect_session(phone: str, password: str, app_home: str, wait_sec: in
         await browser.close()
 
     cookie_names = {c.get("name") for c in cookies}
-    ok = bool({"ASP.NET_SessionId", "CID", "CIC"} & cookie_names) and "portal.html" in final_url
+    ok = (
+        bool({"ASP.NET_SessionId", "CID", "CIC"} & cookie_names)
+        and "portal.html" in final_url
+    )
     return {
         "ok": ok,
         "final_url": final_url,
@@ -501,7 +613,9 @@ async def collect_session(phone: str, password: str, app_home: str, wait_sec: in
     }
 
 
-def render_config(company: str, phone: str, app_home: str, result: dict) -> dict:
+def render_config(
+    company: str, phone: str, app_home: str, result: dict[str, Any]
+) -> dict[str, Any]:
     candidates = select_api_candidates(result.get("api_hits") or [], app_home)
     expire_iso = (datetime.now(timezone.utc) + timedelta(hours=12)).isoformat()
     return {
@@ -529,7 +643,9 @@ def render_config(company: str, phone: str, app_home: str, result: dict) -> dict
             "api_discovery": {
                 "final_url": result.get("final_url", ""),
                 "title": result.get("title", ""),
-                "capture_note": "业务接口需登录后进入销售/库存/客户/商品菜单触发;Plan B 已自动点击查询按钮",
+                "capture_note": (
+                    "业务接口需登录后进入销售/库存/客户/商品菜单触发;Plan B 已自动点击查询按钮"
+                ),
                 "candidates": candidates,
             },
             "exports": build_exports(candidates),
@@ -537,8 +653,12 @@ def render_config(company: str, phone: str, app_home: str, result: dict) -> dict
     }
 
 
-def main():
-    parser = argparse.ArgumentParser(description="本机自助 用友畅捷通 T+ 会话抓取 (Plan B): 账号密码 -> chanjet_tplus_config.json")
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description=(
+            "本机自助 用友畅捷通 T+ 会话抓取 (Plan B): 账号密码 -> chanjet_tplus_config.json"
+        )
+    )
     parser.add_argument("--company", required=True, help="客户公司名")
     parser.add_argument("--phone", required=True, help="登录账号")
     import os as _os
@@ -548,12 +668,20 @@ def main():
         default=_os.environ.get("SMB_ERP_PASSWORD", ""),
         help="登录密码（建议经 SMB_ERP_PASSWORD 环境变量传入）",
     )
-    parser.add_argument("--app-home", default=DEFAULT_APP_HOME, help=f"T+ 首页(默认 {DEFAULT_APP_HOME})")
+    parser.add_argument(
+        "--app-home", default=DEFAULT_APP_HOME, help=f"T+ 首页(默认 {DEFAULT_APP_HOME})"
+    )
     parser.add_argument("--wait", type=int, default=18, help="登录后等待秒数(默认18)")
-    parser.add_argument("--per-report-wait", type=int, default=8, help="每个报表/列表点击查询后等待秒数(默认8)")
-    parser.add_argument("--business-wait", type=int, default=0, help="auto-nav 跑完后,再留给人工补点的秒数(默认0)")
+    parser.add_argument(
+        "--per-report-wait", type=int, default=8, help="每个报表/列表点击查询后等待秒数(默认8)"
+    )
+    parser.add_argument(
+        "--business-wait", type=int, default=0, help="auto-nav 跑完后,再留给人工补点的秒数(默认0)"
+    )
     parser.add_argument("--headed", action="store_true", help="显示浏览器窗口,遇到验证码时使用")
-    parser.add_argument("--no-auto-nav", action="store_true", help="关闭 auto-nav,只靠 business-wait 期间人工点菜单")
+    parser.add_argument(
+        "--no-auto-nav", action="store_true", help="关闭 auto-nav,只靠 business-wait 期间人工点菜单"
+    )
     parser.add_argument("--out", default="", help="自定义输出路径")
     args = parser.parse_args()
 
@@ -572,16 +700,27 @@ def main():
             args.per_report_wait,
         ))
     except Exception as exc:
-        print(f"❌ 捕获用友 T+ 登录态失败: {redact_secrets(str(exc), [args.password])}", file=sys.stderr)
+        print(
+            f"❌ 捕获用友 T+ 登录态失败: {redact_secrets(str(exc), [args.password])}",
+            file=sys.stderr,
+        )
         sys.exit(2)
 
     if not result.get("ok"):
-        print("❌ 未检测到有效的用友 T+ 登录态（未写入配置文件），请确认账号密码或加 --headed 完成验证后重试", file=sys.stderr)
+        print(
+            "❌ 未检测到有效的用友 T+ 登录态（未写入配置文件），"
+            "请确认账号密码或加 --headed 完成验证后重试",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
     config = render_config(args.company, args.phone, args.app_home, result)
 
-    out_path = Path(args.out) if args.out else OUT_BASE / safe_dirname(args.company) / "chanjet_tplus_config.json"
+    out_path = (
+        Path(args.out)
+        if args.out
+        else OUT_BASE / safe_dirname(args.company) / "chanjet_tplus_config.json"
+    )
     write_secure_json(out_path, config)
 
     candidates = config["chanjet_tplus"]["api_discovery"]["candidates"]
@@ -595,7 +734,8 @@ def main():
         conf = config["chanjet_tplus"]["exports"][kind]
         flag = "✅" if conf.get("enabled") else "❌"
         sc = conf.get("sample_count", 0)
-        print(f"   {flag} {kind:11s} sample_count={sc:>5} url={conf.get('url','')[-90:] if conf.get('url') else '(未识别)'}")
+        url_tail = conf.get("url", "")[-90:] if conf.get("url") else "(未识别)"
+        print(f"   {flag} {kind:11s} sample_count={sc:>5} url={url_tail}")
 
 
 if __name__ == "__main__":

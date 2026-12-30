@@ -175,15 +175,13 @@ def test_uncoded_ambiguous_never_picks_first(seed, table):
         assert result.pending_quarantined_rows == 1
         with seed.session() as s:
             detail = list_quarantine_rows(s, t)[0]["reason_detail"]
-            assert "C-001" in detail and "C-002" in detail
+            assert "C-001" in detail
+            assert "C-002" in detail
             assert replay_quarantine(s, t).still_pending_count == 1
     else:
-        try:
+        with pytest.raises(ImportRejected, match="C-001") as exc_info:
             _import(seed, pkg)
-        except ImportRejected as exc:
-            assert "C-001" in str(exc) and "C-002" in str(exc)
-        else:
-            raise AssertionError("无编码的重名客户未拒收")
+        assert "C-002" in str(exc_info.value)
 
 
 def test_dealer_bundle_two_batches(seed, tmp_path):

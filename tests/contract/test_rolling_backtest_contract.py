@@ -189,8 +189,10 @@ def test_rolling_backtest_pg_rls_readonly_guard_and_roles(
     assert rep.gate_status == "passed"
     ewma = rep.strategy_by_id("ewma_hl7_shadow")
     ma28 = rep.strategy_by_id("ma28_baseline")
-    assert ewma is not None and ma28 is not None
-    assert ewma.wmape is not None and ma28.wmape is not None
+    assert ewma is not None
+    assert ma28 is not None
+    assert ewma.wmape is not None
+    assert ma28.wmape is not None
     assert ewma.wmape <= ma28.wmape
 
 

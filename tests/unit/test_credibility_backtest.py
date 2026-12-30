@@ -43,7 +43,8 @@ def test_hit_is_not_improvement():
     )
     assert r.candidate_metrics.action_effectiveness is None
     assert r.to_dict()["action_comparison"] == "not_comparable"
-    assert r.gate_status == "passed" and "经营改善未验证" in "".join(r.reasons)
+    assert r.gate_status == "passed"
+    assert "经营改善未验证" in "".join(r.reasons)
 
 
 def test_demo_does_not_claim_independent_suite():
@@ -54,24 +55,26 @@ def test_demo_does_not_claim_independent_suite():
 
 def test_no_hard_coded_passing_result_in_application():
     root = Path(__file__).resolve().parents[2] / "src" / "shangmao"
-    constants = []
+    constants: list[tuple[str, int]] = []
     for p in sorted(root.rglob("*.py")):
         code = p.read_text(encoding="utf-8")
         if "regression_passed" not in code:
             continue
-        for node in ast.walk(ast.parse(code)):
+        constants.extend(
+            (p.name, node.lineno)
+            for node in ast.walk(ast.parse(code))
             if (
                 isinstance(node, ast.keyword)
                 and node.arg == "regression_passed"
                 and isinstance(node.value, ast.Constant)
                 and node.value.value is True
-            ):
-                constants.append((p.name, node.lineno))
+            )
+        )
     assert constants == []
 
 
 @pytest.mark.parametrize(
-    "baseline,candidate", [(True, True), (False, False), (True, False), (False, True)]
+    ("baseline", "candidate"), [(True, True), (False, False), (True, False), (False, True)]
 )
 @pytest.mark.parametrize("required", [False, True])
 def test_same_denom_and_observed_effects(baseline, candidate, required):
@@ -150,7 +153,8 @@ def test_incomplete_pairs_never_create_an_effect_rate(cause, required):
     assert (r.pending_outcome_count, r.sample_count) == (pending, 5 - pending)
     assert r.gate_status == ("insufficient_data" if required or pending else "passed")
     for m in (r.baseline_metrics, r.candidate_metrics):
-        assert m.action_effectiveness is None and m.effect_denominator == 0
+        assert m.action_effectiveness is None
+        assert m.effect_denominator == 0
         assert 0 <= m.improved_count <= m.observed_outcome_count <= m.acted_count <= 5 - pending
     if cause == "one_missing":
         assert r.candidate_metrics.observed_outcome_count == 4
@@ -188,8 +192,10 @@ def test_rolling_strategy_accuracy_never_becomes_action_effectiveness():
     assert report.action_comparison == "not_comparable"
     assert "经营改善未验证" in "".join(report.reasons)
     for side in (report.baseline_metrics, report.candidate_metrics):
-        assert side.fault_precision is not None and side.action_effectiveness is None
-        assert not side.acted_count and not side.effect_denominator
+        assert side.fault_precision is not None
+        assert side.action_effectiveness is None
+        assert not side.acted_count
+        assert not side.effect_denominator
     pack = build_candidate_learning_pack_from_proposals(load_candidate_algorithm_proposals())
     for legacy in (None, False, True):
         result = evaluate_promotion_gate(pack, backtest_report=report, regression_passed=legacy)
@@ -198,7 +204,8 @@ def test_rolling_strategy_accuracy_never_becomes_action_effectiveness():
             result.regression_status
             == {None: "not_run", False: "reported_failure", True: "reported_unverified"}[legacy]
         )
-        assert not result.gate_human_signoff_ok and result.active_version == pack.source_version
+        assert not result.gate_human_signoff_ok
+        assert result.active_version == pack.source_version
         assert result.promotion_status == (
             "rejected" if legacy is False else "ready_for_human_approval"
         )

@@ -55,7 +55,8 @@ def _load_fetcher_module(rel_path: str, module_name: str) -> Any:
     if parent_dir not in sys.path:
         sys.path.insert(0, parent_dir)
     spec = importlib.util.spec_from_file_location(module_name, target)
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = mod
     spec.loader.exec_module(mod)
@@ -117,7 +118,8 @@ def test_uvicorn_log_filter_redacts_both_sig_and_t_tokens() -> None:
     rendered = rec.getMessage()
     assert "smb_qr_secret123" not in rendered
     assert "hmac_secret456" not in rendered
-    assert "t=[REDACTED]" in rendered and "sig=[REDACTED]" in rendered
+    assert "t=[REDACTED]" in rendered
+    assert "sig=[REDACTED]" in rendered
 
 
 def test_ssrf_and_readonly_guard_block_nat64_cgnat_and_encoding_bypasses() -> None:
@@ -320,8 +322,10 @@ def test_verified_ready_fetchers_golden_characterization_snapshots() -> None:
         ],
         [],
     )
-    assert zh_sales[0]["cost_amount"] == "" and zh_sales[0]["gross_profit"] == ""
-    assert zh_sales[1]["cost_amount"] == "0" and zh_sales[1]["gross_profit"] == "10"
+    assert zh_sales[0]["cost_amount"] == ""
+    assert zh_sales[0]["gross_profit"] == ""
+    assert zh_sales[1]["cost_amount"] == "0"
+    assert zh_sales[1]["gross_profit"] == "10"
 
     # (3) 拉卡拉：缺 totalCost 不捏造 0 成本/100%毛利；无 paging.total 正常续翻页
     lkl = _load_fetcher_module("fetchers/lakala/lakala_auto_refresh.py", "_test_lakala")
@@ -345,7 +349,8 @@ def test_verified_ready_fetchers_golden_characterization_snapshots() -> None:
         ]
     )
     assert lkl_sales[0]["amount"] == "100"
-    assert lkl_sales[0]["cost_amount"] == "" and lkl_sales[0]["gross_profit"] == ""
+    assert lkl_sales[0]["cost_amount"] == ""
+    assert lkl_sales[0]["gross_profit"] == ""
 
     class _FakeLakalaClient:
         def __init__(self) -> None:
@@ -363,7 +368,9 @@ def test_verified_ready_fetchers_golden_characterization_snapshots() -> None:
     fake_cli = _FakeLakalaClient()
     collected: list[dict[str, Any]] = []
     meta = lkl.stream_pages(fake_cli, "/api/test", {}, "测试分页", 2, collected.extend)
-    assert fake_cli.pages_called == [0, 1] and len(collected) == 3 and meta["fetched"] == 3
+    assert fake_cli.pages_called == [0, 1]
+    assert len(collected) == 3
+    assert meta["fetched"] == 3
 
     # (4) 易分销：有库存结存时不把商品主档重复混拼进 inventory
     yfx = _load_fetcher_module("fetchers/yifenxiao/yifenxiao_auto_refresh.py", "_test_yifenxiao")
@@ -462,7 +469,8 @@ def test_warehouse_classification_and_adapter_golden_snapshots(tmp_path: Path) -
     assert wh_by_name["残次退货仓"]["is_sellable"] is False
     zp_canon = json.dumps(zp_res.package.tables, sort_keys=True, ensure_ascii=False)
     zp_sha = hashlib.sha256(zp_canon.encode("utf-8")).hexdigest()
-    assert len(zp_sha) == 64 and zp_res.package.tables["sales_orders"][0]["doc_no"] == "SO-G01"
+    assert len(zp_sha) == 64
+    assert zp_res.package.tables["sales_orders"][0]["doc_no"] == "SO-G01"
 
     # 拉卡拉适配器黄金快照（脱敏合成样例，含残次仓识别）
     lkl_dir = tmp_path / "lkl_golden"

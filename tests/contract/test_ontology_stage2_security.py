@@ -269,7 +269,8 @@ def test_stage2_security_redlines_and_sales_isolation(seed, as_role, tmp_path: P
             "v_link_receipt_allocation",
         ]
         for _vname, opts in v_rows:
-            assert opts is not None and "security_invoker=true" in opts
+            assert opts is not None
+            assert "security_invoker=true" in opts
 
     # 2. smb_sales 拒读敏感规则、拒绝指纹、结算/费用/回单表及视图
     for blocked in (
@@ -338,4 +339,5 @@ def test_stage2_security_redlines_and_sales_isolation(seed, as_role, tmp_path: P
             capture_output=True,
             text=True,
         )
-        assert proc.returncode == 2 and "仅限管理岗" in proc.stderr
+        assert proc.returncode == 2
+        assert "仅限管理岗" in proc.stderr

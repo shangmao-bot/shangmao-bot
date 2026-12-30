@@ -375,7 +375,9 @@ def query_finance(session: Session, viewer: ViewerContext, filters: CockpitFilte
             )
     elif eff_dim == "route" and not orders_without_lines:
         ret_complete = summary.get("return_coverage_status") == "complete"
-        cte_f, params_f = _filtered_sales_base_sql(viewer, filters, include_cost=True)
+        cte_f, params_f = _filtered_sales_base_sql(
+            viewer, filters, include_cost=True, session=session
+        )
         ord_route_rows = (
             session.execute(
                 text(
@@ -912,7 +914,11 @@ def query_procurement(
                                CASE
                                    WHEN l.cost_source IN ('missing', 'conflict') THEN NULL
                                    WHEN l.book_value_cents IS NOT NULL
-                                        AND (l.book_value_cents > 0 OR l.on_hand = 0)
+                                        AND (
+                                            l.book_value_cents > 0
+                                            OR l.on_hand = 0
+                                            OR (l.on_hand < 0 AND l.book_value_cents < 0)
+                                        )
                                    THEN l.book_value_cents::numeric
                                    WHEN NULLIF(l.unit_cost_cents, 0) > 0
                                    THEN l.on_hand * l.unit_cost_cents
@@ -921,11 +927,15 @@ def query_procurement(
                                    ELSE NULL
                                END AS resolved_val_cents,
                                CASE
-                                   WHEN l.cost_source IN ('missing', 'conflict') THEN NULL
+                                   WHEN l.cost_source IN ('missing', 'conflict', 'partial_lots_sum')
+                                   THEN NULL
                                    WHEN NULLIF(l.unit_cost_cents, 0) > 0
                                    THEN l.unit_cost_cents::numeric
-                                   WHEN l.book_value_cents IS NOT NULL AND l.book_value_cents > 0
-                                        AND l.on_hand > 0
+                                   WHEN l.book_value_cents IS NOT NULL
+                                        AND (
+                                            (l.book_value_cents > 0 AND l.on_hand > 0)
+                                            OR (l.book_value_cents < 0 AND l.on_hand < 0)
+                                        )
                                    THEN l.book_value_cents::numeric / l.on_hand
                                    WHEN l.cost_source IS NULL AND NULLIF(p.unit_cost_cents, 0) > 0
                                    THEN p.unit_cost_cents::numeric
@@ -933,8 +943,11 @@ def query_procurement(
                                END AS resolved_unit_cost_cents,
                                CASE
                                    WHEN l.on_hand <> 0 AND (
-                                       l.cost_source IN ('missing', 'conflict')
-                                       OR ((l.book_value_cents IS NULL OR l.book_value_cents <= 0)
+                                       l.cost_source IN ('missing', 'conflict', 'partial_lots_sum')
+                                       OR ((l.book_value_cents IS NULL
+                                            OR (l.book_value_cents <= 0
+                                                AND NOT (l.on_hand < 0
+                                                         AND l.book_value_cents < 0)))
                                            AND NULLIF(l.unit_cost_cents, 0) IS NULL
                                            AND (l.cost_source IS NOT NULL
                                                 OR NULLIF(p.unit_cost_cents, 0) IS NULL))
@@ -963,11 +976,12 @@ def query_procurement(
             )
             total_snap_rows = len(snap_cost_rows)
             miss_cost_skus = sum(int(r["is_missing_cost"] or 0) for r in snap_cost_rows)
-            covered_cost_skus = sum(
+            # WO-71: partial_lots_sum 既计入 miss_cost_skus 披露缺价批次，又保留已核批次货值，
+            # 因此 inv_val 门禁判断是否存在任意非零库存行已解析出货值（而非要求全部批次齐全）。
+            valued_cost_skus = sum(
                 1
                 for r in snap_cost_rows
-                if int(r["is_missing_cost"] or 0) == 0
-                and Decimal(str(r["on_hand"] or 0)) != 0
+                if Decimal(str(r["on_hand"] or 0)) != 0
                 and r["resolved_val_cents"] is not None
             )
             raw_val_dec = sum(
@@ -980,7 +994,7 @@ def query_procurement(
             )
             inv_val = (
                 None
-                if (total_snap_rows == 0 or (covered_cost_skus == 0 and miss_cost_skus > 0))
+                if (total_snap_rows == 0 or (valued_cost_skus == 0 and miss_cost_skus > 0))
                 else round_cents_decimal(raw_val_dec)
             )
             snap_cost_by_pair: dict[tuple[str, str], tuple[Decimal, Decimal | None]] = {
@@ -1492,7 +1506,11 @@ def query_procurement(
 
     proc_data: dict[str, Any] = {
         "kpi": kpi,
-        "blocks": {"stock_ready": has_snap, "po_ready": has_po},
+        "blocks": {
+            "stock_ready": has_snap_as_of,
+            "stock_table_present": has_snap,
+            "po_ready": has_po,
+        },
         "warehouse_distribution": warehouse_dist,
         "sku_chart": sku_chart_rows,
         "stock_items": stock_items[:100],
@@ -1504,13 +1522,20 @@ def query_procurement(
         hits = contains_sensitive_keys(proc_data, viewer.role)
         if hits:
             raise RuntimeError(f"采购视图权限守卫拦截敏感字段（{viewer.role}）：{hits}")
+    stock_hint = (
+        "⚪ 当前截数日尚无库存快照（库内仅有更晚日期快照）"
+        if (has_snap and not has_snap_as_of)
+        else ""
+    )
+    po_hint = "" if has_po else "⚪ 等待采购单据接入（std_purchase_orders）"
+    combined_hint = "；".join(h for h in (stock_hint, po_hint) if h)
     return TabEnvelope(
         tab="procurement",
         meta=_meta(viewer, filters),
         availability=AvailabilityBlock(
-            status="ready" if not missing_tables else "partial",
+            status="ready" if (not missing_tables and has_snap_as_of) else "partial",
             missing_tables=missing_tables,
-            unlock_hint="" if has_po else "⚪ 等待采购单据接入（std_purchase_orders）",
+            unlock_hint=combined_hint,
         ),
         data=proc_data,
         disclosure=_disclosure_out(disc, viewer),
@@ -2271,7 +2296,9 @@ def query_fulfillment(
     )
     return_rate_ranking: list[dict[str, Any]] = []
     if ret_cov_ful["complete"]:
-        ret_cte, ret_params = _filtered_sales_base_sql(viewer, filters, include_cost=False)
+        ret_cte, ret_params = _filtered_sales_base_sql(
+            viewer, filters, include_cost=False, session=session
+        )
         has_rdim = bool(
             session.scalar(
                 text(
@@ -2505,7 +2532,9 @@ def query_expenses_roi(
             fee_mix.append({"label": str(mr["charge_type"]), "value": amt})
 
         # 按 SKU 汇总净销售额，用于计算单品费销比
-        sales_cte, sales_params = _filtered_sales_base_sql(viewer, filters, include_cost=False)
+        sales_cte, sales_params = _filtered_sales_base_sql(
+            viewer, filters, include_cost=False, session=session
+        )
         sku_sales_raw = (
             session.execute(
                 text(

@@ -30,6 +30,10 @@ COSTED_SALES_LINES_SQL = f"""(
            CASE WHEN l.order_id NOT IN (
                SELECT order_id FROM std_sales_orders
                WHERE batch_id IN ({LEGACY_ZHOUPU_BATCHES_SQL})
+           ) THEN l.cost_state END AS cost_state,
+           CASE WHEN l.order_id NOT IN (
+               SELECT order_id FROM std_sales_orders
+               WHERE batch_id IN ({LEGACY_ZHOUPU_BATCHES_SQL})
            ) THEN l.unit_cost_cents END AS unit_cost_cents,
            CASE WHEN l.order_id NOT IN (
                SELECT order_id FROM std_sales_orders
@@ -97,7 +101,9 @@ EFF_RET_LINE_COST_SQL = (
 SNAPSHOT_INV_VAL_SQL = (
     "(CASE"
     " WHEN l.cost_source IN ('missing', 'conflict') THEN NULL"
-    " WHEN l.book_value_cents IS NOT NULL AND (l.book_value_cents > 0 OR l.on_hand = 0)"
+    " WHEN l.book_value_cents IS NOT NULL"
+    "  AND (l.book_value_cents > 0 OR l.on_hand = 0"
+    "       OR (l.on_hand < 0 AND l.book_value_cents < 0))"
     " THEN l.book_value_cents::numeric"
     " WHEN NULLIF(l.unit_cost_cents, 0) > 0 THEN l.on_hand * l.unit_cost_cents"
     " WHEN l.cost_source IS NULL AND NULLIF(p.unit_cost_cents, 0) > 0"
@@ -106,8 +112,9 @@ SNAPSHOT_INV_VAL_SQL = (
 )
 SNAPSHOT_COST_MISSING_SQL = (
     "(l.on_hand <> 0 AND ("
-    " l.cost_source IN ('missing', 'conflict')"
-    " OR ((l.book_value_cents IS NULL OR l.book_value_cents <= 0)"
+    " l.cost_source IN ('missing', 'conflict', 'partial_lots_sum')"
+    " OR ((l.book_value_cents IS NULL"
+    "      OR (l.book_value_cents <= 0 AND NOT (l.on_hand < 0 AND l.book_value_cents < 0)))"
     "     AND NULLIF(l.unit_cost_cents, 0) IS NULL"
     "     AND (l.cost_source IS NOT NULL OR NULLIF(p.unit_cost_cents, 0) IS NULL))"
     "))"
@@ -138,6 +145,7 @@ def snapshot_effective_unit_cost_sql(
     p = _assert_sql_alias(prod_alias, name="prod_alias")
     snap_fallback = (
         "(CASE"
+        f" WHEN {s}.cost_source = 'partial_lots_sum' THEN NULL"
         f" WHEN {s}.book_value_cents IS NOT NULL AND {s}.book_value_cents > 0"
         f" AND {s}.on_hand > 0"
         f" THEN {s}.book_value_cents::numeric / {s}.on_hand"

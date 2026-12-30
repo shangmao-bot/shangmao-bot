@@ -194,7 +194,8 @@ def test_attack_2_chinese_numerals_fullwidth_rounding_and_signed_match() -> None
     ok_wan = EP.bind_and_mask_text(
         f"城东超市净销售额 12.35 万元 [{store_a.evidence_id}]。", pack
     )
-    assert ok_wan.masked_count == 0 and "12.35 万元" in ok_wan.text
+    assert ok_wan.masked_count == 0
+    assert "12.35 万元" in ok_wan.text
     round_res = EP.bind_and_mask_text(
         f"城东超市净销售额约 12 万元 [{store_a.evidence_id}]，"
         f"另估 123457 元 [{store_a.evidence_id}]。",

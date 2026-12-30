@@ -49,6 +49,21 @@
     return out;
   }
 
+  function h(tag, attrs, ...children) {
+    const el = document.createElement(tag);
+    Object.entries(attrs || {}).forEach(([k, v]) => {
+      if (v == null || v === false) return;
+      if (k === "class") el.className = String(v);
+      else if (k === "text") el.textContent = String(v);
+      else el.setAttribute(k, v === true ? "" : String(v));
+    });
+    children.flat(2).forEach((c) => {
+      if (c == null || c === false) return;
+      el.appendChild(typeof c === "string" ? document.createTextNode(c) : c);
+    });
+    return el;
+  }
+
   function fmtTime(iso) {
     if (!iso) return "—";
     try {
@@ -367,10 +382,10 @@
       bindDrawerEvents();
     }
 
-    function openInlineActionBox(html, onBind) {
+    function openInlineActionBox(node, onBind) {
       const box = document.getElementById("adm-action-box");
       if (!box) return;
-      box.innerHTML = html;
+      box.replaceChildren(node);
       if (typeof onBind === "function") onBind(box);
     }
 
@@ -559,40 +574,43 @@
           const pk = Number(btn.getAttribute("data-adm-edit"));
           const user = usersCache.find((u) => Number(u.user_pk) === pk);
           if (!user) return;
-          const opts = Object.keys(ROLE_DESCS)
-            .map(
-              (r) =>
-                `<option value="${r}" ${r === user.role ? "selected" : ""}>${esc(ROLE_DESCS[r])}</option>`,
-            )
-            .join("");
-          const repList = repsCache.map((rep) => `<option value="${esc(rep)}"></option>`).join("");
+          const opts = Object.keys(ROLE_DESCS).map((r) =>
+            h("option", { value: r, selected: r === user.role }, ROLE_DESCS[r]),
+          );
+          const repList = repsCache.map((rep) => h("option", { value: rep }));
           openInlineActionBox(
-            `
-            <form id="adm-edit-form" class="mb-card">
-              <div class="mb-card-hd">
-                <h4 class="mb-sec-hd">修改账号 @${esc(user.username)}</h4>
-                <button type="button" class="btn-mini" id="adm-box-cancel">取消</button>
-              </div>
-              <div class="mb-form-grid">
-                <label class="mb-field">员工姓名
-                  <input id="adm-e-name" type="text" value="${esc(user.display_name)}" required>
-                </label>
-                <label class="mb-field">绑定业务员（业务员岗位填写，留空清除）
-                  <input id="adm-e-rep" type="text" list="adm-e-reps" value="${esc(user.sales_rep_id || "")}">
-                  <datalist id="adm-e-reps">${repList}</datalist>
-                </label>
-                <label class="mb-field mb-span-2">岗位权限
-                  <select id="adm-e-role">${opts}</select>
-                </label>
-              </div>
-              <div class="mb-actions">
-                <button type="submit" class="btn-primary">保存修改（岗位变动将自动重登）</button>
-              </div>
-            </form>
-            `,
+            h(
+              "form",
+              { id: "adm-edit-form", class: "mb-card" },
+              h(
+                "div",
+                { class: "mb-card-hd" },
+                h("h4", { class: "mb-sec-hd", text: `修改账号 @${user.username}` }),
+                h("button", { type: "button", class: "btn-mini", id: "adm-box-cancel" }, "取消"),
+              ),
+              h(
+                "div",
+                { class: "mb-form-grid" },
+                h(
+                  "label",
+                  { class: "mb-field" },
+                  "员工姓名",
+                  h("input", { id: "adm-e-name", type: "text", value: user.display_name, required: true }),
+                ),
+                h(
+                  "label",
+                  { class: "mb-field" },
+                  "绑定业务员（业务员岗位填写，留空清除）",
+                  h("input", { id: "adm-e-rep", type: "text", list: "adm-e-reps", value: user.sales_rep_id || "" }),
+                  h("datalist", { id: "adm-e-reps" }, repList),
+                ),
+                h("label", { class: "mb-field mb-span-2" }, "岗位权限", h("select", { id: "adm-e-role" }, opts)),
+              ),
+              h("div", { class: "mb-actions" }, h("button", { type: "submit", class: "btn-primary" }, "保存修改（岗位变动将自动重登）")),
+            ),
             (box) => {
               const cancel = box.querySelector("#adm-box-cancel");
-              if (cancel) cancel.addEventListener("click", () => { box.innerHTML = ""; });
+              if (cancel) cancel.addEventListener("click", () => { box.replaceChildren(); });
               const form = box.querySelector("#adm-edit-form");
               if (form) {
                 form.addEventListener("submit", async (ev) => {
@@ -623,22 +641,26 @@
           const user = usersCache.find((u) => Number(u.user_pk) === pk);
           if (!user) return;
           openInlineActionBox(
-            `
-            <form id="adm-reset-form" class="mb-card">
-              <div class="mb-card-hd">
-                <h4 class="mb-sec-hd">重置 @${esc(user.username)} 密码（旧会话将立即失效）</h4>
-                <button type="button" class="btn-mini" id="adm-box-cancel">取消</button>
-              </div>
-              <div class="adm-pw-row">
-                <input id="adm-r-pw" type="text" required value="${esc(genStrongPassword())}">
-                <button type="button" class="btn-mini" id="adm-r-gen">换一个</button>
-                <button type="submit" class="btn-primary">确认重置</button>
-              </div>
-            </form>
-            `,
+            h(
+              "form",
+              { id: "adm-reset-form", class: "mb-card" },
+              h(
+                "div",
+                { class: "mb-card-hd" },
+                h("h4", { class: "mb-sec-hd", text: `重置 @${user.username} 密码（旧会话将立即失效）` }),
+                h("button", { type: "button", class: "btn-mini", id: "adm-box-cancel" }, "取消"),
+              ),
+              h(
+                "div",
+                { class: "adm-pw-row" },
+                h("input", { id: "adm-r-pw", type: "text", required: true, value: genStrongPassword() }),
+                h("button", { type: "button", class: "btn-mini", id: "adm-r-gen" }, "换一个"),
+                h("button", { type: "submit", class: "btn-primary" }, "确认重置"),
+              ),
+            ),
             (box) => {
               const cancel = box.querySelector("#adm-box-cancel");
-              if (cancel) cancel.addEventListener("click", () => { box.innerHTML = ""; });
+              if (cancel) cancel.addEventListener("click", () => { box.replaceChildren(); });
               const gen = box.querySelector("#adm-r-gen");
               if (gen) gen.addEventListener("click", () => { box.querySelector("#adm-r-pw").value = genStrongPassword(); });
               const form = box.querySelector("#adm-reset-form");
@@ -690,19 +712,21 @@
               ttl_days: 90,
             });
             openInlineActionBox(
-              `
-              <div class="mb-card">
-                <div class="mb-card-hd">
-                  <h4 class="mb-sec-hd">已为 @${esc(user.username)} 签发只读 API 令牌（仅展示这一次）</h4>
-                  <button type="button" class="btn-mini" id="adm-box-cancel">关闭</button>
-                </div>
-                <p class="mb-hint">该令牌严格按该账号岗位权限只读查数，禁止写操作，可用于 WorkBuddy MCP 接入：</p>
-                <pre>${esc(res.token)}</pre>
-              </div>
-              `,
+              h(
+                "div",
+                { class: "mb-card" },
+                h(
+                  "div",
+                  { class: "mb-card-hd" },
+                  h("h4", { class: "mb-sec-hd", text: `已为 @${user.username} 签发只读 API 令牌（仅展示这一次）` }),
+                  h("button", { type: "button", class: "btn-mini", id: "adm-box-cancel" }, "关闭"),
+                ),
+                h("p", { class: "mb-hint", text: "该令牌严格按该账号岗位权限只读查数，禁止写操作，可用于 WorkBuddy MCP 接入：" }),
+                h("pre", { text: res.token }),
+              ),
               (box) => {
                 const cancel = box.querySelector("#adm-box-cancel");
-                if (cancel) cancel.addEventListener("click", () => { box.innerHTML = ""; });
+                if (cancel) cancel.addEventListener("click", () => { box.replaceChildren(); });
               },
             );
           } catch (err) {

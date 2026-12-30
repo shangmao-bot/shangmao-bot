@@ -202,7 +202,8 @@ def test_webhook_admin_api_test_delivery_retry_sensitive_block_and_scheduler(
             headers=_CSRF,
             json={"report_date": "2026-06-15"},
         )
-        assert r_t_wc.status_code == 200 and r_t_wc.json()["ok"] is True
+        assert r_t_wc.status_code == 200
+        assert r_t_wc.json()["ok"] is True
         assert r_t_wc.json()["outcome"]["attempts"] == 1
         assert "毛利一" in json.dumps(r_t_wc.json()["brief_preview"], ensure_ascii=False)
 
@@ -211,20 +212,24 @@ def test_webhook_admin_api_test_delivery_retry_sensitive_block_and_scheduler(
             headers=_CSRF,
             json={"report_date": "2026-06-15"},
         )
-        assert r_t_fs.status_code == 200 and r_t_fs.json()["ok"] is True
+        assert r_t_fs.status_code == 200
+        assert r_t_fs.json()["ok"] is True
         fs_preview_str = json.dumps(r_t_fs.json()["brief_preview"], ensure_ascii=False)
-        assert "毛利" not in fs_preview_str and "成本" not in fs_preview_str
+        assert "毛利" not in fs_preview_str
+        assert "成本" not in fs_preview_str
 
         r_t_dt = boss_c.post(
             f"/api/admin/webhooks/{dt_id}/test",
             headers=_CSRF,
             json={"report_date": "2026-06-15"},
         )
-        assert r_t_dt.status_code == 200 and r_t_dt.json()["ok"] is True
+        assert r_t_dt.status_code == 200
+        assert r_t_dt.json()["ok"] is True
         assert r_t_dt.json()["outcome"]["attempts"] == 3
         dt_sent_urls = [u for u, _ in captured_requests if "oapi.dingtalk.com" in u]
         assert len(dt_sent_urls) == 3
-        assert "timestamp=" in dt_sent_urls[-1] and "sign=" in dt_sent_urls[-1]
+        assert "timestamp=" in dt_sent_urls[-1]
+        assert "sign=" in dt_sent_urls[-1]
 
         # 5. 若业务群载荷误混入敏感词 -> 二次扫雷硬拦截、0 次外发、写 blocked_sensitive 日志
         req_count_before = len(captured_requests)

@@ -209,8 +209,10 @@ def test_session_cookie_sales_rls_and_instant_revocation(
 
         home = client.get("/")
         assert home.status_code == 200
-        assert "SO-A1" in home.text and "桥东超市" in home.text
-        assert "SO-B1" not in home.text and "桥西便利" not in home.text
+        assert "SO-A1" in home.text
+        assert "桥东超市" in home.text
+        assert "SO-B1" not in home.text
+        assert "桥西便利" not in home.text
 
         fin_denied = client.get("/api/workbench/finance")
         assert fin_denied.status_code == 403
@@ -218,7 +220,8 @@ def test_session_cookie_sales_rls_and_instant_revocation(
         # 老板携带 Session Cookie：可见全公司订单与财务视角
         client.cookies.set(SESSION_COOKIE_NAME, boss_login.raw_token)
         boss_home = client.get("/")
-        assert "SO-A1" in boss_home.text and "SO-B1" in boss_home.text
+        assert "SO-A1" in boss_home.text
+        assert "SO-B1" in boss_home.text
         assert client.get("/api/workbench/finance").status_code == 200
 
         # 管理员停用业务员账号 -> 业务员旧会话秒失效（401）
@@ -457,7 +460,8 @@ def test_bootstrap_initial_admin_and_cli_users_commands(
     )
     assert r_create.returncode == 0, r_create.stderr + r_create.stdout
     created = json.loads(r_create.stdout)
-    assert created["username"] == "fin_cli" and created["role"] == "finance"
+    assert created["username"] == "fin_cli"
+    assert created["role"] == "finance"
 
     r_list = subprocess.run(
         [sys.executable, "-m", "shangmao.cli", "users", "list", "--tenant", t, "--json"],
@@ -515,7 +519,8 @@ def test_bootstrap_initial_admin_and_cli_users_commands(
     )
     assert r_tok.returncode == 0, r_tok.stderr
     tok_out = json.loads(r_tok.stdout)
-    assert tok_out["token"].startswith("smb_pat_") and tok_out["read_only"] is True
+    assert tok_out["token"].startswith("smb_pat_")
+    assert tok_out["read_only"] is True
 
     r_dis = subprocess.run(
         [

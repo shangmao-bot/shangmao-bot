@@ -728,7 +728,8 @@ def test_v2110_lakala_standardized_csv_e2e_zero_pending_and_v2_waterfall(
             baseline_period=("2026-09-29", "2026-09-30"),
             current_period=("2026-10-01", "2026-10-02"),
         )
-        assert not wf.computable and wf.status == "locked_zero_price_missing_cost"
+        assert not wf.computable
+        assert wf.status == "locked_zero_price_missing_cost"
         assert wf.excluded_missing_cost_disclosure.zero_price_missing_cost_line_count == 1
         assert wf.current_sales_cents == 31500
         assert wf.baseline_sales_cents == 34000

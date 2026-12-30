@@ -249,7 +249,7 @@ def test_wo69_frontend_js_has_zero_innerhtml_and_emoji_span_guard() -> None:
     js_src = (COCKPIT_STATIC / "ai_advisor.js").read_text(encoding="utf-8")
     for idx, line in enumerate(js_src.splitlines(), start=1):
         stripped = line.strip()
-        if stripped.startswith("//") or stripped.startswith("/*") or stripped.startswith("*"):
+        if stripped.startswith(("//", "/*", "*")):
             continue
         assert "innerHTML" not in line, f"禁止 innerHTML：ai_advisor.js:{idx}"
 

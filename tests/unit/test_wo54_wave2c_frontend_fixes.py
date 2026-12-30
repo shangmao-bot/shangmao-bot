@@ -1082,6 +1082,10 @@ const sandbox = {
     state.todayAsOf = rep.as_of_date;
     return 'RENDER:' + rep.marker;
   },
+  mount: (el, content) => {
+    el.innerHTML = typeof content === 'string' ? content : (content && content.textContent) || '';
+  },
+  missBox: (title, text) => ({ textContent: title + ':' + (text || '') }),
   get: (_path, _params) => new Promise((resolve, reject) => pending.push({ resolve, reject })),
   state,
   __out: null,
@@ -1142,7 +1146,8 @@ def test_wo54_w8_09_mobile_more_order_includes_target_profit() -> None:
     mobile_views_src = _src(COCKPIT / "mobile" / "mobile_views.js")
     more_subviews_match = re.search(r"const MORE_SUBVIEWS = new Set\(\[(.*?)\]\);", mobile_app_src, re.S)
     more_order_match = re.search(r"const moreOrder = \[(.*?)\];", mobile_views_src)
-    assert more_subviews_match and more_order_match
+    assert more_subviews_match
+    assert more_order_match
     subviews = re.findall(r'"([^"]+)"', more_subviews_match.group(1))
     order = re.findall(r'"([^"]+)"', more_order_match.group(1))
     assert "target-profit" in order

@@ -18,7 +18,7 @@ import json
 import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -1367,7 +1367,7 @@ def transition_action_status(
 
     is_terminal = new_status in ("rejected", "expired")
     closed_ts = (
-        datetime.combine(as_of_date, datetime.min.time(), tzinfo=timezone.utc)
+        datetime.combine(as_of_date, datetime.min.time(), tzinfo=UTC)
         if new_status == "expired" and as_of_date is not None
         else None
     )

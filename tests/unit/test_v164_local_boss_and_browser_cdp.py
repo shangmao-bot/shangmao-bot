@@ -9,7 +9,7 @@ import os
 import stat
 import subprocess
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -38,7 +38,8 @@ def _make_jwt(exp_ts: int, cid: str = "90001") -> str:
 
 def _load_mod(name: str, path: Path) -> Any:
     spec = importlib.util.spec_from_file_location(name, str(path))
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules[name] = mod
     spec.loader.exec_module(mod)
@@ -175,7 +176,7 @@ def test_native_browser_cdp_ssrf_guard_and_cookie_polling(tmp_path: Path) -> Non
     with pytest.raises(ValueError, match="回环"):
         cdp_mod._CdpWebSocket("ws://evil.example.com:9222/devtools/page/1")
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     expired_jwt = _make_jwt(int((now - timedelta(hours=2)).timestamp()))
     valid_jwt = _make_jwt(int((now + timedelta(days=7)).timestamp()))
 
@@ -417,7 +418,7 @@ def test_ensure_local_boss_account_and_open_cockpit_host_guard(
         )
 
     class _FakeRow:
-        def mappings(self) -> "_FakeRow":
+        def mappings(self) -> _FakeRow:
             return self
 
         def first(self) -> dict[str, Any]:
@@ -430,7 +431,7 @@ def test_ensure_local_boss_account_and_open_cockpit_host_guard(
             }
 
     class _FakeSess:
-        def __enter__(self) -> "_FakeSess":
+        def __enter__(self) -> _FakeSess:
             return self
 
         def __exit__(self, *_a: object) -> None:

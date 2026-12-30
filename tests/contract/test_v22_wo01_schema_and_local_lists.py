@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from sqlalchemy import text
@@ -35,7 +35,7 @@ def _seed_v22_orders(admin_engine, tenant_id: str) -> dict[str, int]:
                 ),
                 {
                     "tid": tenant_id,
-                    "cut": datetime(2026, 11, 30, 18, 0, tzinfo=timezone.utc),
+                    "cut": datetime(2026, 11, 30, 18, 0, tzinfo=UTC),
                     "bh": f"v22-wo01-{tenant_id}",
                 },
             ).scalar_one()
@@ -102,7 +102,7 @@ def _seed_v22_orders(admin_engine, tenant_id: str) -> dict[str, int]:
                         "doc": doc_no,
                         "bd": bdate,
                         "pa": datetime(
-                            bdate.year, bdate.month, bdate.day, 10, 0, tzinfo=timezone.utc
+                            bdate.year, bdate.month, bdate.day, 10, 0, tzinfo=UTC
                         ),
                         "cid": cid,
                         "bid": batch_id,

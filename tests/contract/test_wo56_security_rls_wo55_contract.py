@@ -635,7 +635,6 @@ def test_wo55_six_integrity_fixes_contract(admin_engine, as_role, seed) -> None:
                 ),
                 {"t": t, "cid": cid_e1},
             )
-            sa.commit()
         sa.rollback()
 
     # Z-P2-03: 同批混用 full/partial 被导入器拒收；跨批同日混用时不漏客户且标 partial_scope
@@ -657,9 +656,8 @@ def test_wo55_six_integrity_fixes_contract(admin_engine, as_role, seed) -> None:
             },
         ],
     )
-    with Session(admin_engine) as sa, pytest.raises(ImportRejected, match="混用了 full 与 partial"):
+    with pytest.raises(ImportRejected, match="混用了 full 与 partial"), Session(admin_engine) as sa:
         import_package(sa, mixed_batch_pkg)
-        sa.rollback()
 
     # 模拟两批分别写入同日 full + partial
     pkg_f = _make_pkg(
@@ -784,7 +782,8 @@ def test_zp1_09_zp1_13_zp1_14_zp1_15_pg_contract(
         r1, sum1 = sanitize_prompt_texts(s, boss, ["进价是金丝雀绝密特供牛奶32.8"])
         assert "金丝雀绝密特供牛奶" not in r1[0]
         assert "32.8" not in r1[0]
-        assert sum1.entities_masked >= 1 and sum1.patterns_masked >= 1
+        assert sum1.entities_masked >= 1
+        assert sum1.patterns_masked >= 1
 
         r2, sum2 = sanitize_prompt_texts(s, boss, ["进价是", "32.8"])
         assert "32.8" not in r2[1]
@@ -793,7 +792,8 @@ def test_zp1_09_zp1_13_zp1_14_zp1_15_pg_contract(
         r3, sum3 = sanitize_prompt_texts(s, boss, ["进价是", "金丝雀绝密特供牛奶", "32.8"])
         assert "金丝雀绝密特供牛奶" not in r3[1]
         assert "32.8" not in r3[2]
-        assert sum3.entities_masked >= 1 and sum3.patterns_masked >= 1
+        assert sum3.entities_masked >= 1
+        assert sum3.patterns_masked >= 1
 
         # 2) Z-P1-14: cat:饮品与饮品同口径；ont:QINGRUN命中；未命中标 brand_not_found
         p_cat = BrandRebateProtocol(
@@ -888,9 +888,11 @@ def test_zp1_09_zp1_13_zp1_14_zp1_15_pg_contract(
             ),
             {"did": outcome.delivery_id},
         )
-        assert raw_db_err is not None and "feishutoken99999" not in str(raw_db_err)
+        assert raw_db_err is not None
+        assert "feishutoken99999" not in str(raw_db_err)
         logs = list_webhook_delivery_logs(s, tenant_id=t, limit=10)
-        assert logs and "feishutoken99999" not in logs[0]["error_message"]
+        assert logs
+        assert "feishutoken99999" not in logs[0]["error_message"]
 
         # 4) Z-P1-15: save_remote_brain_config 遵循 SMB_ADVISOR_ALLOWED_HOSTS 与 key_file_ref 边界
         monkeypatch.delenv("SMB_REMOTE_BRAIN_ALLOWED_HOSTS", raising=False)

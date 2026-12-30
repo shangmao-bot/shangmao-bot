@@ -50,7 +50,10 @@ def _seed_sales_world(session, tenant_id: str, suffix: str = "1") -> tuple[int, 
         ),
         {"t": tenant_id, "s": f"SKU-ZERO-{suffix}"},
     ).scalar()
-    assert bid and cid and p_ok and p_zero
+    assert bid
+    assert cid
+    assert p_ok
+    assert p_zero
     return int(bid), int(cid), int(p_ok), int(p_zero)
 
 
@@ -573,7 +576,8 @@ class TestSelfFundedCampaignROIAndRLS:
                 baseline_period=("2026-10-01", "2026-10-10"),
                 roi_health_line=Decimal("1.5"),
             )
-            assert whole.roi is None and whole.health_status == "not_computable_missing_scope"
+            assert whole.roi is None
+            assert whole.health_status == "not_computable_missing_scope"
             assert whole.review_uplift_gross_profit_cents == 2000
 
             # 未配置健康线 -> unconfigured_threshold；健康线 3.0 -> below_health_line
@@ -748,7 +752,8 @@ class TestSelfFundedCampaignROIAndRLS:
             )
             assert eid_v12 > 0
             gp2, off = gross_profit_two_cents(s, t1, "2026-11", gross_profit_one_cents=10_000)
-            assert gp2 == 11_500 and off == 300
+            assert gp2 == 11_500
+            assert off == 300
 
         with as_role(t2, "fin-2", "finance") as s2:
             upsert_v2_fee_entry(

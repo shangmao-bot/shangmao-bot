@@ -516,4 +516,5 @@ def test_zk1_r7_dual_slot_cross_punct_refutation_and_pg_cache_token_subject(
                 cloud_content_epoch="ep_r7",
                 data_import_epoch="imp_r7",
             )
-            assert hit is not None and hit[0].engine_mode == "deterministic", (bad_rep, hit)
+            assert hit is not None, (bad_rep, hit)
+            assert hit[0].engine_mode == "deterministic", (bad_rep, hit)

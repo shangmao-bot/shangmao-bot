@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import gzip
 import json
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -196,7 +196,7 @@ def test_zero_egress_env_and_unreachable_cloud_degrade_cleanly(
                 ),
                 {
                     "tid": tid,
-                    "cut": datetime(2026, 11, 30, 18, 0, tzinfo=timezone.utc),
+                    "cut": datetime(2026, 11, 30, 18, 0, tzinfo=UTC),
                     "bh": f"wo03-{tid}",
                 },
             ).scalar_one()
@@ -234,7 +234,7 @@ def test_zero_egress_env_and_unreachable_cloud_degrade_cleanly(
                         "tid": tid,
                         "doc": f"SO-{idx}-{tid}",
                         "bd": bd,
-                        "pa": datetime(bd.year, bd.month, bd.day, 10, 0, tzinfo=timezone.utc),
+                        "pa": datetime(bd.year, bd.month, bd.day, 10, 0, tzinfo=UTC),
                         "cid": cid,
                         "bid": bid,
                     },

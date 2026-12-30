@@ -131,11 +131,14 @@ def test_expiry_classification_ratio_primary_and_days_fallback() -> None:
 
     # 90 天短保，剩 75 天 -> 占比 83.33%，且 > 60 天 -> 健康
     t3, b3, _ = classify_batch_expiry(remaining_days=75, shelf_life_days=90, rule=rule)
-    assert t3 is None and b3 == "healthy"
+    assert t3 is None
+    assert b3 == "healthy"
 
     # 缺保质期总天数，剩 40 天 -> 绝对天数后备 tier_45d
     t4, b4, r4 = classify_batch_expiry(remaining_days=40, shelf_life_days=None, rule=rule)
-    assert t4 == "tier_45d" and b4 == "absolute_days_fallback" and r4 is None
+    assert t4 == "tier_45d"
+    assert b4 == "absolute_days_fallback"
+    assert r4 is None
 
     # 已过期
     t5, _, _ = classify_batch_expiry(remaining_days=0, shelf_life_days=180, rule=rule)
@@ -196,7 +199,8 @@ def test_rebate_tier_cliff_vs_marginal_anti_stuffing_and_multi_brand_ranking() -
     assert res_a.gap_cents == 10_000_000
     assert res_a.rebate_delta_cents == 2_200_000
     assert res_a.rebate_per_10k_capital == Decimal("2200.00")
-    assert len(res_a.excluded_skus) == 1 and res_a.excluded_skus[0]["sku"] == "SKU-EXP"
+    assert len(res_a.excluded_skus) == 1
+    assert res_a.excluded_skus[0]["sku"] == "SKU-EXP"
 
     # 品牌 B：每万元换 3500 元，应排在品牌 A 前面
     proto_b = BrandRebateProtocol(
@@ -274,10 +278,13 @@ def test_three_level_inversion_anti_double_count_and_breakeven() -> None:
         review_threshold=Decimal("0.04"),
     )
     assert r.breakeven_rebate_rate == Decimal("0.0500")
-    assert r.l1_margin_cents == -500 and r.l1_inverted is True
+    assert r.l1_margin_cents == -500
+    assert r.l1_inverted is True
     assert r.exceeds_review_threshold is True  # 5% >= 4%
-    assert r.l2_margin_cents == -1500 and r.l2_inverted is True
-    assert r.l3_margin_cents == -1000 and r.l3_inverted is True
+    assert r.l2_margin_cents == -1500
+    assert r.l2_inverted is True
+    assert r.l3_margin_cents == -1000
+    assert r.l3_inverted is True
 
     # 补贴已冲进净价开票账面成本时，L3 绝不重复加回补贴
     r_net = evaluate_three_level_inversion(
@@ -328,7 +335,8 @@ def test_krippendorff_alpha_and_blind_ab_gate_order() -> None:
     pack = build_blind_ab_pack("PACK-1", pairs, seed=2026, created_date=date(2026, 11, 20))
     # 确认 rater_items 零模型标签泄露
     for item in pack.rater_items:
-        assert "base-m" not in item.left_response and "cand-m" not in item.right_response
+        assert "base-m" not in item.left_response
+        assert "cand-m" not in item.right_response
     key_map = {k.pair_id: k for k in pack.key_entries}
 
     def _side_choice(pid: str, want: str) -> str:
@@ -481,7 +489,8 @@ def test_audit_regressions_rebate_and_sandbox_precision() -> None:
     r_bad = evaluate_brand_rebate_tier(
         bad_proto, achieved_cents=400_000, as_of_date=date(2026, 11, 20)
     )
-    assert r_bad.enabled is False and r_bad.status == "disabled_invalid_protocol"
+    assert r_bad.enabled is False
+    assert r_bad.status == "disabled_invalid_protocol"
 
     # 2) 缺库存/缺效期/负库存候选一律剔除（Codex P1 #6）
     good_proto = BrandRebateProtocol(
@@ -523,7 +532,8 @@ def test_audit_regressions_rebate_and_sandbox_precision() -> None:
         missing_cost_line_count=2,
         missing_cost_sales_ratio=None,
     )
-    assert r_fc.computable is False and r_fc.status == "locked_missing_cost"
+    assert r_fc.computable is False
+    assert r_fc.status == "locked_missing_cost"
 
     # 4) 沙盘超大金额纯 Decimal 渲染零精度漂移（Codex P2 #19）
     r_big = run_whatif_simulation_pure(
@@ -633,18 +643,18 @@ def test_v2_runtime_wave2_malformed_lock_fail_closed() -> None:
         )
 
     # 3) 畸形 inventory.expiry_tier_rule（ratio 越界 / 空对象 / 未知字段 / 逆序天数）-> ValueError
-    for bad_rule in (
-        {"remaining_ratio_threshold": "1.5"},
-        {},
-        {"garbage": "x"},
-        {"days_tiers": [90, 30, 7]},
+    for bad_rule, err_pattern in (
+        ({"remaining_ratio_threshold": "1.5"}, r"remaining_ratio_threshold"),
+        ({}, r"expiry_tier_rule 不能为空对象"),
+        ({"garbage": "x"}, r"expiry_tier_rule 含未识别字段"),
+        ({"days_tiers": [90, 30, 7]}, r"days_tiers 必须为严格递增"),
     ):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=err_pattern):
             V2RuntimeContext.from_lock_doc(
-                {
-                    **base_lock,
-                    "effective_entries": {
-                        "inventory.expiry_tier_rule": {
+            {
+                **base_lock,
+                "effective_entries": {
+                    "inventory.expiry_tier_rule": {
                             "effective_value": bad_rule,
                             "layer": "L2_customer_finance_signoff",
                         }
@@ -653,7 +663,7 @@ def test_v2_runtime_wave2_malformed_lock_fail_closed() -> None:
             )
 
     # 4) 畸形信封（非 dict 或拼错 effective_valeu）+ NaN 回收率 -> ValueError（Codex R2 P1 #7）
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=r"inversion_review_threshold 锁条目结构非法"):
         V2RuntimeContext.from_lock_doc(
             {
                 **base_lock,
@@ -662,7 +672,7 @@ def test_v2_runtime_wave2_malformed_lock_fail_closed() -> None:
                 },
             }
         )
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=r"必须为含 effective_value 键的映射对象"):
         V2RuntimeContext.from_lock_doc(
             {
                 **base_lock,
@@ -671,7 +681,7 @@ def test_v2_runtime_wave2_malformed_lock_fail_closed() -> None:
                 },
             }
         )
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=r"回收率 'tier_30d'=NaN 必须位于"):
         V2RuntimeContext.from_lock_doc(
             {
                 **base_lock,
@@ -866,7 +876,8 @@ def test_round2_audit_regressions_unit() -> None:
     t_abs, b_abs, _ = classify_batch_expiry(
         remaining_days=100, shelf_life_days=365, rule=rt_abs.expiry_tier_rule
     )
-    assert t_abs is None and b_abs == "healthy"
+    assert t_abs is None
+    assert b_abs == "healthy"
 
     # bigmodel 作为 model_id + vendor="other" 仍归为智谱，不能冒充独立非智谱提升
     rep_bm = evaluate_cross_model_holdout_gate(

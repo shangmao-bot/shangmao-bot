@@ -67,7 +67,7 @@ def _card(s, t):
 
 
 @pytest.mark.parametrize(
-    "first,last",
+    ("first", "last"),
     [
         ("2026-10-01", "2026-11-30"),
         (HISTORY, "2026-11-30"),
@@ -86,8 +86,10 @@ def test_absence_is_not_churn(seed, as_role, first, last):
             row["winner_multiplier"],
             row.get("winner_score"),
         )
-        assert row["evaluated_stores"] == 0 and row["excluded_stores"] == 5
-        assert row["scoreboard"] == [] and not _thresh(result["new_proposals"])
+        assert row["evaluated_stores"] == 0
+        assert row["excluded_stores"] == 5
+        assert row["scoreboard"] == []
+        assert not _thresh(result["new_proposals"])
         assert not _thresh(_card(s, t)["pending_proposals"])
 
 
@@ -98,13 +100,15 @@ def test_correction_cannot_approve_old_winner(seed, as_role, rerun):
     with as_role(t, "boss", "boss") as s:
         r = _cycle(s, t)
         old = r["backtest_runs"][0]
-        assert old["gate_status"] == "passed" and old["winner_multiplier"] == "1.3"
+        assert old["gate_status"] == "passed"
+        assert old["winner_multiplier"] == "1.3"
         pid = _thresh(r["new_proposals"])[0]["proposal_id"]
     _post(seed, w)
     with as_role(t, "boss", "boss") as s:
         if rerun:
             new = _cycle(s, t)["backtest_runs"][0]
-            assert new["gate_status"] == "failed" and new["winner_multiplier"] is None
+            assert new["gate_status"] == "failed"
+            assert new["winner_multiplier"] is None
             actual = s.execute(
                 text(
                     "SELECT run_id,gate_status FROM diag_backtest_runs"
@@ -114,12 +118,8 @@ def test_correction_cannot_approve_old_winner(seed, as_role, rerun):
             ).all()
             assert actual == [(old["run_id"], "passed"), (new["run_id"], "failed")], actual
             assert new["run_id"] != old["run_id"]
-        try:
+        with pytest.raises(ValueError, match=r"回测|失效"):
             _approve(s, t, pid)
-        except ValueError as exc:
-            assert "回测" in str(exc) or "失效" in str(exc)
-        else:
-            raise AssertionError("补录五家复购后，旧阈值仍能获准")
         card = _card(s, t)
         assert card["active_policies"] == []
         assert not _thresh(card["pending_proposals"])
@@ -134,7 +134,8 @@ def test_parameter_bounds_are_not_regression(seed, as_role):
         g = p["gate_results"]
         assert "gate_2_regression_zero_break" not in g, g
         assert g["gate_2_param_bounds_and_recall_guard"] is True
-        assert g["regression_status"] == "not_run" and g.get("gate_regression_ok") is None
+        assert g["regression_status"] == "not_run"
+        assert g.get("gate_regression_ok") is None
 
 
 def _feedback_history(seed, *, verified=True, n=5, improved=False):
@@ -189,7 +190,8 @@ def test_feedback_stage_and_effect_need_independent_truth(seed, as_role, verifie
 
 
 @pytest.mark.parametrize(
-    "post,repurchased", [(None, 0), ("2026-12-01", 5), ("2026-12-14", 5), ("2026-12-15", 0)]
+    ("post", "repurchased"),
+    [(None, 0), ("2026-12-01", 5), ("2026-12-14", 5), ("2026-12-15", 0)],
 )
 def test_observed_labels_and_boundary(seed, as_role, post, repurchased):
     t = seed.tenant_id
@@ -202,18 +204,21 @@ def test_observed_labels_and_boundary(seed, as_role, post, repurchased):
         assert a["windows"]["covered"]
         assert a["windows"]["outcome_start"] == "2026-12-01"
         assert a["windows"]["outcome_end"] == str(END)
-        assert a["evaluated_stores"] == 5 and a["excluded_stores"] == 0
-        assert a["stalled_stores"] == 5 - repurchased and a["repurchased_stores"] == repurchased
-        assert (
-            a["baseline_score"]["fn"] == 5 - repurchased
-            and a["baseline_score"]["tn"] == repurchased
-        )
+        assert a["evaluated_stores"] == 5
+        assert a["excluded_stores"] == 0
+        assert a["stalled_stores"] == 5 - repurchased
+        assert a["repurchased_stores"] == repurchased
+        assert a["baseline_score"]["fn"] == 5 - repurchased
+        assert a["baseline_score"]["tn"] == repurchased
         if repurchased:
-            assert a["gate_status"] == "failed" and a["winner_multiplier"] is None
+            assert a["gate_status"] == "failed"
+            assert a["winner_multiplier"] is None
             assert not _thresh(r["new_proposals"])
         else:
-            assert a["gate_status"] == "passed" and a["winner_score"]["tp"] == 5
-            assert a["winner_score"]["f1"] == "1.0000" and a["winner_multiplier"] == "1.3"
+            assert a["gate_status"] == "passed"
+            assert a["winner_score"]["tp"] == 5
+            assert a["winner_score"]["f1"] == "1.0000"
+            assert a["winner_multiplier"] == "1.3"
 
 
 @pytest.mark.parametrize("domain", ["sales_lines", "returns"])
@@ -231,7 +236,8 @@ def test_one_missing_day_has_no_label(seed, as_role, domain, day):
         s.commit()
     with as_role(t, "ops", "ops") as s:
         r = _cycle(s, t, role="ops")["backtest_runs"][0]
-        assert r["gate_status"] == "insufficient_data" and r["evaluated_stores"] == 0
+        assert r["gate_status"] == "insufficient_data"
+        assert r["evaluated_stores"] == 0
         assert r["exclusions"]["incomplete_window"] == 5
         assert r["stalled_stores"] == r["repurchased_stores"] == 0
         key = "history_issues" if day <= str(CUT) else "outcome_issues"
@@ -268,14 +274,18 @@ def test_scope_evidence_and_minimum(seed, as_role, cause):
     with as_role(t, "boss", "boss") as s:
         r = _cycle(s, t)["backtest_runs"][0]
         if cause == "min_stores":
-            assert r["gate_status"] == "insufficient_data" and r["evaluated_stores"] == 3
+            assert r["gate_status"] == "insufficient_data"
+            assert r["evaluated_stores"] == 3
             assert r["excluded_stores"] == 0
         elif cause == "short_history":
-            assert r["evaluated_stores"] == len(stores) == 5 and r["gate_status"] == "passed"
+            assert r["evaluated_stores"] == len(stores) == 5
+            assert r["gate_status"] == "passed"
             assert r["exclusions"]["fewer_than_three_sale_dates"] == 1
         else:
-            assert r["windows"]["exclusion_reasons"] and r["excluded_stores"] == 5
-            assert r["gate_status"] == "insufficient_data" and not r["scoreboard"]
+            assert r["windows"]["exclusion_reasons"]
+            assert r["excluded_stores"] == 5
+            assert r["gate_status"] == "insufficient_data"
+            assert not r["scoreboard"]
 
 
 def _declare(seed, b, status):
@@ -322,7 +332,8 @@ def test_pending_has_one_head_per_evidence_chain(seed, as_role, role):
         assert s.scalar(text("SELECT count(*) FROM diag_backtest_runs")) == 4
         assert s.scalar(text("SELECT count(*) FROM diag_learning_proposals")) == 3
         rows = _card(s, t)["pending_proposals"]
-        assert len(rows) == 1 and rows[0]["backtest_run_id"] == heads[-1]
+        assert len(rows) == 1
+        assert rows[0]["backtest_run_id"] == heads[-1]
         assert _approve(s, t, rows[0]["proposal_id"])["active_version"] == "1.1.0"
         assert _card(s, t)["pending_proposals"] == []
         assert _card(s, t)["active_policies"][0]["params"]["overdue_gap_multiplier"] == "1.3"
@@ -455,7 +466,8 @@ def test_two_connections_serialize_approval_and_recalculation(seed, as_role, fir
             while not s.scalar(
                 text("SELECT pg_backend_pid() = ANY(pg_blocking_pids(:pid))"), {"pid": waiter}
             ):
-                assert monotonic() < end and not future.done()
+                assert monotonic() < end
+                assert not future.done()
                 sleep(0.01)
         assert future.result(timeout=5) == ("1.1.0" if first == "approval" else "blocked")
     with as_role(t, "boss", "boss") as s:
@@ -536,7 +548,9 @@ def test_verified_case_requires_live_feedback_and_manual_approval(seed, as_role)
         ]
         assert len(cases) == 1
         p = cases[0]
-        assert p["proposal_id"] == pid and not card["active_policies"] and not p["auto_applied"]
+        assert p["proposal_id"] == pid
+        assert not card["active_policies"]
+        assert not p["auto_applied"]
         assert p["gate_results"]["gate_regression_ok"] is None
         assert p["gate_results"]["gate_human_signoff_ok"] is False
         assert "未运行自动化回归" in card["regression_disclosure"]
@@ -546,7 +560,8 @@ def test_verified_case_requires_live_feedback_and_manual_approval(seed, as_role)
             text("SELECT gate_results_json FROM diag_learning_proposals WHERE proposal_id=:pid"),
             {"pid": pid},
         )
-        assert gates["gate_human_signoff_ok"] and gates["gate_regression_ok"] is None
+        assert gates["gate_human_signoff_ok"]
+        assert gates["gate_regression_ok"] is None
         assert (
             rollback_skill_policy_db(s, t, SKILL, actor_id="boss", role="boss")["restored_version"]
             == "1.0.0"
@@ -606,11 +621,13 @@ def test_approval_api_replays_current_outcome(seed, tmp_path, monkeypatch, corre
         assert created.status_code == 200
         result = created.json()
         pid = result["new_proposals"][0]["proposal_id"]
-        assert len(result["backtest_runs"]) == 1 and not result["auto_applied"]
+        assert len(result["backtest_runs"]) == 1
+        assert not result["auto_applied"]
         approval = f"{api}proposals/{pid}/approve"
         assert ops.post(approval, headers=_csrf_headers("ops"), json={}).status_code == 403
         again = ops.post(api + "flywheel/run-cycle", headers=_csrf_headers("ops"), json=body)
-        assert again.status_code == 200 and again.json()["new_proposals_count"] == 0
+        assert again.status_code == 200
+        assert again.json()["new_proposals_count"] == 0
         assert again.json()["backtest_runs"] == result["backtest_runs"]
     with _client_for(t, "boss", "boss", root, monkeypatch) as boss:
 
@@ -631,7 +648,8 @@ def test_approval_api_replays_current_outcome(seed, tmp_path, monkeypatch, corre
             approval, headers=_csrf_headers("boss"), json={"decision_note": "合成复验"}
         )
         if corrected:
-            assert answer.status_code == 422 and "失效" in answer.json()["detail"]
+            assert answer.status_code == 422
+            assert "失效" in answer.json()["detail"]
             assert not card()["active_policies"]
             rerun = boss.post(api + "flywheel/run-cycle", headers=_csrf_headers("boss"), json=body)
             assert rerun.json()["backtest_runs"][0]["gate_status"] == "failed"
@@ -646,7 +664,8 @@ def test_approval_api_replays_current_outcome(seed, tmp_path, monkeypatch, corre
                 headers=_csrf_headers("boss"),
                 json={"reason": "合成撤回"},
             )
-            assert undo.status_code == 200 and undo.json()["restored_version"] == "1.0.0"
+            assert undo.status_code == 200
+            assert undo.json()["restored_version"] == "1.0.0"
     with _client_for(t, "rep", "sales", root, monkeypatch) as rep:
         assert rep.get(api + "evolution-card", headers=_basic("rep")).status_code == 403
         assert rep.post(approval, headers=_csrf_headers("rep"), json={}).status_code == 403
@@ -664,9 +683,8 @@ def test_signed_decision_only_flagged_not_auto_reverted(seed, as_role, kind):
         pid = item["proposal_id"]
         _approve(s, t, pid)
         before = _card(s, t)["active_policies"][0]
-        assert (
-            before["review_note"] is None and before["backtest_run_id"] == item["backtest_run_id"]
-        )
+        assert before["review_note"] is None
+        assert before["backtest_run_id"] == item["backtest_run_id"]
     _declare(seed, b, "unknown")
     with as_role(t, "boss", "boss") as s:
         after = _card(s, t)["active_policies"][0]
@@ -711,7 +729,8 @@ def test_complete_six_store_history_promotes_and_rolls_back(seed, as_role):
     with as_role(t, "ops", "ops") as s:
         result = run_flywheel_learning_cycle_db(s, t, role="ops", as_of_date=end)
         race = result["backtest_runs"][0]
-        assert race["evaluated_stores"] == 6 and race["excluded_stores"] == 0
+        assert race["evaluated_stores"] == 6
+        assert race["excluded_stores"] == 0
         assert (race["stalled_stores"], race["repurchased_stores"]) == (2, 4)
         assert race["winner_multiplier"] == "1.8"
         for score, fp, f1 in [
@@ -767,7 +786,8 @@ def test_new_evidence_after_rollback_keeps_earlier_decision(seed, as_role, secon
         assert [row.version for row in rows] == ["1.0.0", "1.1.0", "1.2.0"]
         assert rows[1] == saved
         assert rows[2].promoted_from_proposal_id == new["proposal_id"]
-        assert second["active_version"] == "1.2.0" and second["rollback_to_version"] == "1.0.0"
+        assert second["active_version"] == "1.2.0"
+        assert second["rollback_to_version"] == "1.0.0"
         assert (
             rollback_skill_policy_db(s, t, SKILL, actor_id="boss", role="boss")["restored_version"]
             == "1.0.0"
@@ -805,7 +825,8 @@ def test_incubation_material_requires_live_feedback_and_never_enables_policy(
                 _approve(s, t, pid)
         else:
             res = _approve(s, t, pid)
-            assert res["active_version"] is None and res["rollback_to_version"] is None
+            assert res["active_version"] is None
+            assert res["rollback_to_version"] is None
             assert res["policy_activated"] is False
         assert not _card(s, t)["active_policies"]
 
@@ -818,11 +839,13 @@ def test_feedback_only_observes_the_adopted_side(seed, as_role, improved):
     with as_role(t, "finance", "finance") as s:
         r = _cycle(s, t, "finance")
         row = next(x for x in r["backtest_runs"] if x["run_id"].startswith("BT-FB-"))
-        assert row["unknown_truth_count"] == 5 and row["sample_count"] == 0
+        assert row["unknown_truth_count"] == 5
+        assert row["sample_count"] == 0
         assert row["gate_status"] == "insufficient_data"
         for side, expected in [("baseline_metrics", 5), ("candidate_metrics", 0)]:
             m = row[side]
             assert m["acted_count"] == m["observed_outcome_count"] == expected
             assert m["improved_count"] == expected * int(improved)
-            assert m["effect_denominator"] == 0 and m["action_effectiveness"] is None
+            assert m["effect_denominator"] == 0
+            assert m["action_effectiveness"] is None
         assert not _card(s, t)["pending_proposals"]

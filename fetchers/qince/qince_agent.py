@@ -1,13 +1,6 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-
-import sys as _smb_sys
-from pathlib import Path as _smb_Path
-_smb_shared = _smb_Path(__file__).resolve().parent.parent / '_shared'
-if _smb_shared.is_dir() and str(_smb_shared) not in _smb_sys.path:
-    _smb_sys.path.insert(0, str(_smb_shared))
-
 import argparse
 import getpass
 import hashlib
@@ -16,6 +9,7 @@ import os
 import re
 import subprocess
 import sys
+import sys as _smb_sys
 import time
 import uuid
 import warnings as warning_control
@@ -23,16 +17,22 @@ from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, unquote, urlparse
 from zoneinfo import ZoneInfo
+
+_smb_shared = Path(__file__).resolve().parent.parent / '_shared'
+if _smb_shared.is_dir() and str(_smb_shared) not in _smb_sys.path:
+    _smb_sys.path.insert(0, str(_smb_shared))
 
 QINCE_URL = os.environ.get("QINCE_BASE_URL", "https://cloud.qince.com/")
 KEYCHAIN_SERVICE = "connector-qince"
 SCRIPT_PATH = Path(__file__).resolve()
 SKILL_ROOT = SCRIPT_PATH.parents[1] if SCRIPT_PATH.parent.name == "scripts" else SCRIPT_PATH.parent
 CATALOG_PATH = SKILL_ROOT / "references" / "report-catalog.json"
-DEFAULT_TOP_MENUS = ["报表中心", "客户管理", "订单管理", "外勤管理", "营销费用", "数字营销", "日常办公", "系统管理"]
+DEFAULT_TOP_MENUS = [
+    "报表中心", "客户管理", "订单管理", "外勤管理", "营销费用", "数字营销", "日常办公", "系统管理",
+]
 CST = ZoneInfo("Asia/Shanghai")
 EXPORT_RESPONSE_PATH = re.compile(r"/export[A-Za-z0-9_-]*\.do$", re.IGNORECASE)
 EXPORT_FILENAME = re.compile(r"(.+?\.(?:xlsx?|csv|zip))(?=\s|$)", re.IGNORECASE)
@@ -106,7 +106,8 @@ def json_print(value: Any) -> None:
 
 
 def read_catalog() -> dict[str, Any]:
-    return json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
+    data = json.loads(CATALOG_PATH.read_text(encoding="utf-8"))
+    return dict(data) if isinstance(data, dict) else {}
 
 
 def keychain_read(account: str) -> str | None:
@@ -124,7 +125,11 @@ def credentials() -> tuple[str, str, str]:
     tenant = os.environ.get("QINCE_TENANT") or keychain_read("tenant")
     username = os.environ.get("QINCE_USERNAME") or keychain_read("username")
     password = os.environ.get("QINCE_PASSWORD") or keychain_read("password")
-    missing = [name for name, value in (("tenant", tenant), ("username", username), ("password", password)) if not value]
+    missing = [
+        name
+        for name, value in (("tenant", tenant), ("username", username), ("password", password))
+        if not value
+    ]
     if missing:
         raise AgentError(f"勤策凭据缺失: {', '.join(missing)}；请先运行 configure-keychain")
     assert tenant is not None and username is not None and password is not None
@@ -173,7 +178,9 @@ def resolve_daily_period(value: str | None, current: datetime | None = None) -> 
         raise AgentError(f"日报日期必须是 YYYY-MM-DD 或 yesterday: {value}") from exc
 
 
-def resolve_team_daily_window(value: str, current: datetime | None = None) -> tuple[datetime, datetime]:
+def resolve_team_daily_window(
+    value: str, current: datetime | None = None
+) -> tuple[datetime, datetime]:
     business_date = date.fromisoformat(resolve_daily_period(value, current))
     start = datetime.combine(business_date, datetime.min.time(), CST).replace(hour=18)
     return start, start + timedelta(hours=14)
@@ -194,7 +201,9 @@ def in_half_open_window(value: str, start: datetime, end: datetime) -> bool:
     return start <= moment < end
 
 
-def latest_report_per_employee(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, int]]:
+def latest_report_per_employee(
+    rows: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
     latest: dict[str, dict[str, Any]] = {}
     counts: dict[str, int] = {}
     for row in rows:
@@ -207,8 +216,13 @@ def latest_report_per_employee(rows: list[dict[str, Any]]) -> tuple[list[dict[st
             str(latest[employee_id].get("publish_time"))
         ):
             latest[employee_id] = row
-    duplicate_counts = {employee_id: count for employee_id, count in counts.items() if count > 1}
-    return sorted(latest.values(), key=lambda row: str(row.get("publish_time") or "")), duplicate_counts
+    duplicate_counts = {
+        employee_id: count for employee_id, count in counts.items() if count > 1
+    }
+    return (
+        sorted(latest.values(), key=lambda row: str(row.get("publish_time") or "")),
+        duplicate_counts,
+    )
 
 
 def parse_order_count(body_text: str, pattern: str = r"共\s*(\d+)\s*条数据") -> int:
@@ -218,8 +232,10 @@ def parse_order_count(body_text: str, pattern: str = r"共\s*(\d+)\s*条数据")
     return int(match.group(1))
 
 
-def is_export_response(response) -> bool:
-    return response.request.method == "POST" and bool(EXPORT_RESPONSE_PATH.search(urlparse(response.url).path))
+def is_export_response(response: Any) -> bool:
+    return response.request.method == "POST" and bool(
+        EXPORT_RESPONSE_PATH.search(urlparse(response.url).path)
+    )
 
 
 def extract_export_filename(row_text: str, href: str) -> str:
@@ -264,14 +280,19 @@ def validate_workbook(path: Path) -> tuple[int | None, list[str], list[str], lis
         if not book.nsheets:
             raise AgentError("导出文件没有工作表")
         sheet = book.sheet_by_index(0)
-        rows = [[sheet.cell_value(row, col) for col in range(sheet.ncols)] for row in range(sheet.nrows)]
+        rows = [
+            [sheet.cell_value(row, col) for col in range(sheet.ncols)]
+            for row in range(sheet.nrows)
+        ]
     else:
         try:
             import openpyxl
         except ImportError:
             return None, [], [], ["openpyxl 未安装，文件已下载但未做表格结构校验"]
         with warning_control.catch_warnings():
-            warning_control.filterwarnings("ignore", message="Workbook contains no default style", category=UserWarning)
+            warning_control.filterwarnings(
+                "ignore", message="Workbook contains no default style", category=UserWarning
+            )
             book = openpyxl.load_workbook(path, read_only=True, data_only=True)
         if not book.sheetnames:
             raise AgentError("导出文件没有工作表")
@@ -336,7 +357,9 @@ def find_reusable_batch(root: Path, request: dict[str, Any]) -> BatchResult | No
             continue
         local_file = Path(payload.get("local_file") or "")
         expected_hash = payload.get("sha256")
-        if not local_file.is_file() or not expected_hash or sha256_file(local_file) != expected_hash:
+        if not local_file.is_file():
+            continue
+        if not expected_hash or sha256_file(local_file) != expected_hash:
             continue
         fields = BatchResult.__dataclass_fields__
         result = BatchResult(**{key: value for key, value in payload.items() if key in fields})
@@ -346,15 +369,17 @@ def find_reusable_batch(root: Path, request: dict[str, Any]) -> BatchResult | No
     return None
 
 
-def require_playwright():
+def require_playwright() -> Any:
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
-        raise AgentError("缺少 playwright，请在 WorkBuddy 使用的 python3 环境安装 playwright") from exc
+        raise AgentError(
+            "缺少 playwright，请在 WorkBuddy 使用的 python3 环境安装 playwright"
+        ) from exc
     return sync_playwright
 
 
-def login(page, tenant: str, username: str, password: str) -> None:
+def login(page: Any, tenant: str, username: str, password: str) -> None:
     page.goto(QINCE_URL, wait_until="domcontentloaded", timeout=60_000)
     tenant_input = page.get_by_placeholder("企业账号", exact=True)
     try:
@@ -374,7 +399,7 @@ def login(page, tenant: str, username: str, password: str) -> None:
     dismiss_overlays(page)
 
 
-def dismiss_overlays(page) -> None:
+def dismiss_overlays(page: Any) -> None:
     try:
         close_image = page.get_by_role("img", name="close").first
         if close_image.is_visible(timeout=1_000):
@@ -384,7 +409,7 @@ def dismiss_overlays(page) -> None:
     dismiss_version_dialog(page)
 
 
-def dismiss_version_dialog(page) -> None:
+def dismiss_version_dialog(page: Any) -> None:
     try:
         known = page.get_by_role("dialog").get_by_text("我知道了", exact=True)
         if known.is_visible(timeout=1_000):
@@ -393,7 +418,7 @@ def dismiss_version_dialog(page) -> None:
         pass
 
 
-def click_exact(page, text: str, timeout: int = 15_000) -> None:
+def click_exact(page: Any, text: str, timeout: int = 15_000) -> None:
     locator = page.get_by_text(text, exact=True)
     if locator.count() == 0:
         raise AgentError(f"页面未找到菜单或页签: {text}")
@@ -405,7 +430,7 @@ def click_exact(page, text: str, timeout: int = 15_000) -> None:
         locator.first.click(timeout=timeout)
 
 
-def dismiss_known_frame_dialogs(frame) -> bool:
+def dismiss_known_frame_dialogs(frame: Any) -> bool:
     dismissed = False
     buttons = frame.get_by_role("button", name="我知道了", exact=True)
     for index in range(buttons.count()):
@@ -419,7 +444,7 @@ def dismiss_known_frame_dialogs(frame) -> bool:
     return dismissed
 
 
-def set_datetime_input(target, value: str, frame=None) -> None:
+def set_datetime_input(target: Any, value: str, frame: Any = None) -> None:
     if target.input_value().strip() == value:
         return
     try:
@@ -433,8 +458,10 @@ def set_datetime_input(target, value: str, frame=None) -> None:
     target.press("Enter")
 
 
-def extract_table_snapshot(frame, required_header: str = "订单号") -> tuple[list[str], list[list[str]]]:
-    table = None
+def extract_table_snapshot(
+    frame: Any, required_header: str = "订单号"
+) -> tuple[list[str], list[list[str]]]:
+    table: Any = None
     headers: list[str] = []
     tables = frame.locator("table")
     for index in range(tables.count()):
@@ -512,7 +539,9 @@ def query_direct_orders(*, requested_date: str, root: Path, headed: bool) -> Pag
             result.complete = result.returned_rows == result.source_rows
             if not result.complete:
                 result.status = "warning"
-                result.warnings.append(f"页面共 {result.source_rows} 条，当前快照仅保存 {result.returned_rows} 条")
+                result.warnings.append(
+                    f"页面共 {result.source_rows} 条，当前快照仅保存 {result.returned_rows} 条"
+                )
             else:
                 result.status = "success"
             result.completed_at = iso_now()
@@ -526,16 +555,18 @@ def query_direct_orders(*, requested_date: str, root: Path, headed: bool) -> Pag
     return result
 
 
-def capture_response(page, path_fragment: str, action):
+def capture_response(page: Any, path_fragment: str, action: Callable[[], None]) -> Any:
     with page.expect_response(
-        lambda response: path_fragment in urlparse(response.url).path and response.request.method == "POST",
+        lambda response: (
+            path_fragment in urlparse(response.url).path and response.request.method == "POST"
+        ),
         timeout=30_000,
     ) as response_info:
         action()
     return response_info.value
 
 
-def request_post_payload(response) -> dict[str, Any]:
+def request_post_payload(response: Any) -> dict[str, Any]:
     try:
         payload = dict(response.request.post_data_json or {})
     except Exception:
@@ -545,7 +576,7 @@ def request_post_payload(response) -> dict[str, Any]:
     return payload
 
 
-def replay_post_json(context, response, updates: dict[str, Any]) -> Any:
+def replay_post_json(context: Any, response: Any, updates: dict[str, Any]) -> Any:
     payload = request_post_payload(response)
     payload.update(updates)
     headers = {
@@ -604,7 +635,9 @@ def normalize_report(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def fetch_blog_pages(context, response, *, blog_type: str, stop_before: datetime) -> list[dict[str, Any]]:
+def fetch_blog_pages(
+    context: Any, response: Any, *, blog_type: str, stop_before: datetime
+) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     latest_time = ""
     for page_number in range(1, 101):
@@ -631,7 +664,9 @@ def fetch_blog_pages(context, response, *, blog_type: str, stop_before: datetime
     return rows
 
 
-def query_team_daily_evidence(*, requested_date: str, root: Path, headed: bool) -> TeamDailyEvidenceResult:
+def query_team_daily_evidence(
+    *, requested_date: str, root: Path, headed: bool
+) -> TeamDailyEvidenceResult:
     start, end = resolve_team_daily_window(requested_date)
     query_id = f"team-daily-{now_cst():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}"
     result = TeamDailyEvidenceResult(
@@ -663,7 +698,11 @@ def query_team_daily_evidence(*, requested_date: str, root: Path, headed: bool) 
 
             click_exact(page, "报表中心")
             click_exact(page, "日常工作分析")
-            stats_response = capture_response(page, "/getBlogStatisticsInDept.do", lambda: click_exact(page, "日报报表"))
+            stats_response = capture_response(
+                page,
+                "/getBlogStatisticsInDept.do",
+                lambda: click_exact(page, "日报报表"),
+            )
             stats_request = {
                 "empName": "",
                 "blogType": "1",
@@ -674,20 +713,32 @@ def query_team_daily_evidence(*, requested_date: str, root: Path, headed: bool) 
                 "order": "",
             }
             department_stats = replay_post_json(context, stats_response, stats_request)
-            employee_url = stats_response.url.replace("getBlogStatisticsInDept.do", "getBlogStatistics.do")
+            employee_url = stats_response.url.replace(
+                "getBlogStatisticsInDept.do", "getBlogStatistics.do"
+            )
             employee_response = SimpleNamespace(
                 url=employee_url,
-                request=SimpleNamespace(headers=stats_response.request.headers, post_data_json=stats_response.request.post_data_json),
+                request=SimpleNamespace(
+                    headers=stats_response.request.headers,
+                    post_data_json=stats_response.request.post_data_json,
+                ),
             )
-            employee_stats = replay_post_json(context, employee_response, {**stats_request, "page": 1, "rows": 500})
+            employee_stats = replay_post_json(
+                context, employee_response, {**stats_request, "page": 1, "rows": 500}
+            )
             roster = nested_rows(employee_stats)
             department_prefix = os.environ.get("QINCE_DEPARTMENT_PREFIX", "").strip()
             if department_prefix:
-                normalized_prefix = department_prefix if department_prefix.startswith("/") else f"/{department_prefix}"
+                if department_prefix.startswith("/"):
+                    normalized_prefix = department_prefix
+                else:
+                    normalized_prefix = f"/{department_prefix}"
                 roster = [
                     row
                     for row in roster
-                    if str(row.get("full_names") or row.get("dept_full_name") or "").startswith(normalized_prefix)
+                    if str(
+                        row.get("full_names") or row.get("dept_full_name") or ""
+                    ).startswith(normalized_prefix)
                 ]
             roster_ids = {str(row.get("id") or row.get("emp_id") or "") for row in roster}
             clean_roster = [
@@ -713,8 +764,12 @@ def query_team_daily_evidence(*, requested_date: str, root: Path, headed: bool) 
             daily_items = page.get_by_text("日报", exact=True)
             if daily_items.count() < 2:
                 raise AgentError("日常办公中未展开日报子菜单")
-            blog_response = capture_response(page, "/getBlogListInfo.do", lambda: daily_items.last.click())
-            all_daily_rows = fetch_blog_pages(context, blog_response, blog_type="1", stop_before=start)
+            blog_response = capture_response(
+                page, "/getBlogListInfo.do", lambda: daily_items.last.click()
+            )
+            all_daily_rows = fetch_blog_pages(
+                context, blog_response, blog_type="1", stop_before=start
+            )
             formal_reports = [
                 normalize_report(row)
                 for row in all_daily_rows
@@ -726,7 +781,9 @@ def query_team_daily_evidence(*, requested_date: str, root: Path, headed: bool) 
 
             click_exact(page, "报表中心")
             click_exact(page, "外勤分析")
-            visit_response = capture_response(page, "/task/getGridData.do", lambda: click_exact(page, "拜访报表"))
+            visit_response = capture_response(
+                page, "/task/getGridData.do", lambda: click_exact(page, "拜访报表")
+            )
             original_visit_request = request_post_payload(visit_response)
             visit_payload = replay_post_json(
                 context,
@@ -742,7 +799,11 @@ def query_team_daily_evidence(*, requested_date: str, root: Path, headed: bool) 
             )
             visit_rows = nested_rows(visit_payload)
             clean_visit_rows = [
-                {key: value for key, value in row.items() if key not in {"emp_code", "mobile", "phone"}}
+                {
+                    key: value
+                    for key, value in row.items()
+                    if key not in {"emp_code", "mobile", "phone"}
+                }
                 for row in visit_rows
             ]
 
@@ -760,8 +821,12 @@ def query_team_daily_evidence(*, requested_date: str, root: Path, headed: bool) 
             }
             result.visits = {
                 "rows": clean_visit_rows,
-                "source_total": visit_payload.get("total") if isinstance(visit_payload, dict) else None,
-                "footer": visit_payload.get("footer") if isinstance(visit_payload, dict) else None,
+                "source_total": (
+                    visit_payload.get("total") if isinstance(visit_payload, dict) else None
+                ),
+                "footer": (
+                    visit_payload.get("footer") if isinstance(visit_payload, dict) else None
+                ),
             }
             stats_submitted = sum(int(row.get("blog_num") or 0) > 0 for row in roster)
             result.validation = {
@@ -772,12 +837,15 @@ def query_team_daily_evidence(*, requested_date: str, root: Path, headed: bool) 
                 "visit_request_fields": {
                     key: value
                     for key, value in original_visit_request.items()
-                    if "time" in key.lower() or "date" in key.lower() or key in {"page", "rows", "visitorIds", "taskType"}
+                    if "time" in key.lower()
+                    or "date" in key.lower()
+                    or key in {"page", "rows", "visitorIds", "taskType"}
                 },
             }
             if not result.validation["daily_employee_count_match"]:
                 result.warnings.append(
-                    f"日报统计接口为 {stats_submitted} 人，正文列表为 {len(selected_reports)} 人，需人工核对可见性"
+                    f"日报统计接口为 {stats_submitted} 人，"
+                    f"正文列表为 {len(selected_reports)} 人，需人工核对可见性"
                 )
             if now_cst() < end:
                 result.warnings.append("当前尚未到日报窗口截止时间08:00，结果为暂定")
@@ -793,7 +861,7 @@ def query_team_daily_evidence(*, requested_date: str, root: Path, headed: bool) 
     return result
 
 
-def navigate_report(page, top_menu: str, tree_path: list[str], tab: str | None):
+def navigate_report(page: Any, top_menu: str, tree_path: list[str], tab: str | None) -> Any:
     click_exact(page, top_menu)
     page.wait_for_timeout(300)
     for item in tree_path:
@@ -818,10 +886,12 @@ def navigate_report(page, top_menu: str, tree_path: list[str], tab: str | None):
     return page.frame_locator(f'iframe[title="{chosen_title}"]')
 
 
-def set_period(frame, period: str | None) -> None:
+def set_period(frame: Any, period: str | None) -> None:
     if not period:
         return
-    candidates = frame.locator('input[placeholder*="日期"], input[placeholder*="月份"], input[placeholder*="时间"]')
+    candidates = frame.locator(
+        'input[placeholder*="日期"], input[placeholder*="月份"], input[placeholder*="时间"]'
+    )
     if candidates.count() == 0:
         raise AgentError("报表没有可识别的日期或月份输入框")
     target = candidates.first
@@ -836,7 +906,7 @@ def set_period(frame, period: str | None) -> None:
         target.press("Tab")
 
 
-def apply_filters(frame, filters: dict[str, str]) -> None:
+def apply_filters(frame: Any, filters: dict[str, str]) -> None:
     for name, value in filters.items():
         combo = frame.get_by_role("combobox", name=re.compile(re.escape(name)))
         if combo.count() == 0:
@@ -854,7 +924,7 @@ def apply_filters(frame, filters: dict[str, str]) -> None:
         confirm.click()
 
 
-def wait_for_report(frame) -> None:
+def wait_for_report(frame: Any) -> None:
     deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
         body = frame.locator("body").inner_text(timeout=10_000)
@@ -864,7 +934,7 @@ def wait_for_report(frame) -> None:
     raise AgentError("等待报表数据超时")
 
 
-def open_task_queue(page):
+def open_task_queue(page: Any) -> Any:
     icon = page.locator(".wq-main-nav-icon.animate")
     if icon.count() == 0:
         raise AgentError("导出已提交，但未找到任务队列入口")
@@ -874,7 +944,7 @@ def open_task_queue(page):
     return dialog
 
 
-def wait_for_download_link(dialog, filename_hint: str | None) -> tuple[str, str]:
+def wait_for_download_link(dialog: Any, filename_hint: str | None) -> tuple[str, str]:
     deadline = time.monotonic() + 120
     while time.monotonic() < deadline:
         rows = dialog.get_by_role("row")
@@ -991,7 +1061,11 @@ def export_report(
 def discover(root: Path, headed: bool) -> dict[str, Any]:
     sync_playwright = require_playwright()
     tenant, username, password = credentials()
-    discovered: dict[str, Any] = {"status": "success", "captured_at": iso_now(), "sections": {}}
+    discovered: dict[str, Any] = {
+        "status": "success",
+        "captured_at": iso_now(),
+        "sections": {},
+    }
     with sync_playwright() as runtime:
         browser = runtime.chromium.launch(headless=not headed)
         context = browser.new_context(locale="zh-CN")
@@ -1003,7 +1077,11 @@ def discover(root: Path, headed: bool) -> dict[str, Any]:
                 page.wait_for_timeout(400)
                 tree = page.locator('[role="tree"]')
                 text = tree.inner_text(timeout=3_000) if tree.count() else ""
-                items = [line.strip() for line in text.splitlines() if line.strip() and line.strip() != "for screen reader"]
+                items = [
+                    line.strip()
+                    for line in text.splitlines()
+                    if line.strip() and line.strip() != "for screen reader"
+                ]
                 discovered["sections"][menu] = list(dict.fromkeys(items))
             except Exception as exc:
                 discovered["sections"][menu] = {"status": "blocked", "error": str(exc)}
@@ -1028,7 +1106,9 @@ def doctor() -> dict[str, Any]:
         "browser": {"chromium": False},
     }
     for account in ("tenant", "username", "password"):
-        checks["credentials"][account] = bool(os.environ.get(f"QINCE_{account.upper()}") or keychain_read(account))
+        checks["credentials"][account] = bool(
+            os.environ.get(f"QINCE_{account.upper()}") or keychain_read(account)
+        )
     for module in ("playwright", "requests", "xlrd", "openpyxl"):
         try:
             __import__(module)
@@ -1080,7 +1160,9 @@ def build_parser() -> argparse.ArgumentParser:
     orders.add_argument("--date", default="yesterday", help="YYYY-MM-DD 或 yesterday")
     orders.add_argument("--output-root")
     orders.add_argument("--headed", action="store_true")
-    team_daily = sub.add_parser("team-daily-evidence", help="查询团队拜访和固定18:00至次日08:00日报证据")
+    team_daily = sub.add_parser(
+        "team-daily-evidence", help="查询团队拜访和固定18:00至次日08:00日报证据"
+    )
     team_daily.add_argument("--date", default="yesterday", help="业务日 YYYY-MM-DD 或 yesterday")
     team_daily.add_argument("--output-root")
     team_daily.add_argument("--headed", action="store_true")
@@ -1107,7 +1189,11 @@ def main() -> int:
             return 0
         if args.command == "configure-keychain":
             configure_keychain(args.tenant, args.username)
-            json_print({"status": "success", "service": KEYCHAIN_SERVICE, "accounts": ["tenant", "username", "password"]})
+            json_print({
+                "status": "success",
+                "service": KEYCHAIN_SERVICE,
+                "accounts": ["tenant", "username", "password"],
+            })
             return 0
         if args.command == "discover":
             json_print(discover(output_root(args.output_root), args.headed))
@@ -1167,25 +1253,25 @@ def main() -> int:
                 return 0
             return 2 if result.status == "warning" else 1
         if args.command == "orders":
-            result = query_direct_orders(
+            query_result = query_direct_orders(
                 requested_date=resolve_daily_period(args.date),
                 root=output_root(args.output_root),
                 headed=args.headed,
             )
-            json_print(asdict(result))
-            if result.status == "success":
+            json_print(asdict(query_result))
+            if query_result.status == "success":
                 return 0
-            return 2 if result.status == "warning" else 1
+            return 2 if query_result.status == "warning" else 1
         if args.command == "team-daily-evidence":
-            result = query_team_daily_evidence(
+            evidence_result = query_team_daily_evidence(
                 requested_date=resolve_daily_period(args.date),
                 root=output_root(args.output_root),
                 headed=args.headed,
             )
-            json_print(asdict(result))
-            if result.status == "success":
+            json_print(asdict(evidence_result))
+            if evidence_result.status == "success":
                 return 0
-            return 2 if result.status == "warning" else 1
+            return 2 if evidence_result.status == "warning" else 1
         if args.command == "export":
             result = export_report(
                 top_menu=args.top_menu,

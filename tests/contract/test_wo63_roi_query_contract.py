@@ -140,12 +140,14 @@ def test_roi_complete_evidence_matches_independent_sql_python_control(
     assert data["investment_cents"] == int(control_investment) == 1_000
     assert Decimal(str(data["roi_pct"])) == control_roi_pct == Decimal("200")
     assert data["formula_id"] == "self_funded_campaign_incremental_gp_roi_v1"
-    assert data["entity_dim"] == "campaign" and data["entity_key"] == _CAMPAIGN
+    assert data["entity_dim"] == "campaign"
+    assert data["entity_key"] == _CAMPAIGN
     assert data["period"]["review_start"] == "2026-11-06"
     assert data["period"]["review_end"] == "2026-11-08"
     assert data["missing_evidence"] == []
     assert "fee_sales_ratio_pct" not in data
-    assert "费销比" in data["scope_note"] and "不等于 ROI" in data["scope_note"]
+    assert "费销比" in data["scope_note"]
+    assert "不等于 ROI" in data["scope_note"]
 
 
 def test_roi_missing_investment_stays_locked_with_readable_gap(

@@ -176,7 +176,8 @@ def test_rule_level_1000_plus_confirm_revoke_instance_reject_and_rebuild(
         # 2. preview-rule 仅看 8 条样本
         spec = RuleSpec.model_validate(pf_cands[0].rule_spec)
         pv = preview_rule(s, t, spec, role="finance", sample_size=8)
-        assert pv.matched_count == 1020 and len(pv.samples) == 8
+        assert pv.matched_count == 1020
+        assert len(pv.samples) == 8
 
         # 3. confirm-rule 批量落库 v1，并保留一条人工确认作为对照
         cres = confirm_rule(
@@ -189,7 +190,8 @@ def test_rule_level_1000_plus_confirm_revoke_instance_reject_and_rebuild(
             actor="fin-1",
             evidence="财务对账样本确认",
         )
-        assert cres.rule_version == 1 and cres.confirmed_count == 1020
+        assert cres.rule_version == 1
+        assert cres.confirmed_count == 1020
 
         # 添加 1 条手工 FEE_FOR_ENTITY 实例确认（应不受后续 revoke-rule 影响）
         # 同时测试在 ont_settlement_links 里单独插入 1 条 confirmed_by_instance 并校验保留
@@ -266,7 +268,8 @@ def test_rule_level_1000_plus_confirm_revoke_instance_reject_and_rebuild(
         cres_v2 = confirm_rule(
             s, log, t, "rule-settle-pf", spec, role="finance", actor="fin-1", evidence="v2"
         )
-        assert cres_v2.rule_version == 2 and cres_v2.confirmed_count == 1019
+        assert cres_v2.rule_version == 2
+        assert cres_v2.confirmed_count == 1019
         # 撤销 v2 后，手工那 1 条仍在 confirmed_by_instance
         revoke_rule(
             s,

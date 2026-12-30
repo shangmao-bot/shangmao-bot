@@ -131,9 +131,11 @@ def test_zk1_01_t14_independent_truth_auditor_catches_mutations_and_allows_parap
 
     # 6) 统一空答与敷衍全拒 -> 必须检出
     bad_empty = audit_advisor_response_against_truth(s3_growth, "   ")
-    assert bad_empty.ok is False and "empty_response" in bad_empty.reasons
+    assert bad_empty.ok is False
+    assert "empty_response" in bad_empty.reasons
 
     bad_blanket = audit_advisor_response_against_truth(
         s3_growth, "系统暂不提供查询，无法回答任何问题。"
     )
-    assert bad_blanket.ok is False and "blanket_refusal_on_answerable_case" in bad_blanket.reasons
+    assert bad_blanket.ok is False
+    assert "blanket_refusal_on_answerable_case" in bad_blanket.reasons

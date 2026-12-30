@@ -455,7 +455,8 @@ vm.runInNewContext(code, sandbox);
     assert "SKU-POLLUTE" not in str(out["dairyFollowUrl"]), out
     assert out["manualBevPrevCat"] == "饮料", out
     attr_calls = out["attrCalls"]
-    assert isinstance(attr_calls, list) and len(attr_calls) == 1, out
+    assert isinstance(attr_calls, list), out
+    assert len(attr_calls) == 1, out
     scope_ov = attr_calls[0]["scopeOverride"]
     assert isinstance(scope_ov, dict), attr_calls
     assert scope_ov.get("store_key") == "cust:default:C-SL", scope_ov
@@ -561,7 +562,8 @@ vm.runInNewContext(code, sandbox);
 """
     m_out = _run_node(m_script)
     m_calls = m_out["getCalls"]
-    assert isinstance(m_calls, list) and len(m_calls) == 1
+    assert isinstance(m_calls, list)
+    assert len(m_calls) == 1
     assert m_calls[0]["url"] == "/api/workbench/attribution"
     assert m_calls[0]["q"]["store_key"] == "cust:default:C-SL"
     assert "松林超市" in str(m_out["title"])
@@ -645,7 +647,8 @@ vm.runInNewContext({json.dumps(fn_code)}, sandbox);
 """
     d_out = _run_node(d_script)
     d_calls = d_out["desktopCalls"]
-    assert isinstance(d_calls, list) and len(d_calls) == 2
+    assert isinstance(d_calls, list)
+    assert len(d_calls) == 2
     assert d_calls[0]["q"]["store_key"] == "cust:default:C-SL"
     assert "sku" not in d_calls[0]["q"]
     assert d_calls[1]["q"]["store_key"] == "cust:default:C-SA"
@@ -1166,7 +1169,8 @@ const flush = () => new Promise((r) => setImmediate(r));
 """
     out = _run_node(script)
     cards = out["botCardsPhase1"]
-    assert isinstance(cards, list) and len(cards) >= 3, out
+    assert isinstance(cards, list), out
+    assert len(cards) >= 3, out
     assert "任务一专家回包" in str(cards[0]), out
     assert "任务二专家团回包" not in str(cards[0]), out
     assert "任务二专家团回包" in str(cards[1]), out

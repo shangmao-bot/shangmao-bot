@@ -119,7 +119,8 @@ def test_invalid_structured_evidence_ref_is_retried_then_rejected(
     payload = _overview_payload(return_rate_pct=0.6, order_count=37)
     final = _run_structured(payload, _structured("本期退货率 0.6%。", _ref(**ref_override)))
     # WO-69：无效/跨字段/跨期/跨单位/跨租户证据引用一律不得背书 0.6%，原位遮蔽为 〔待核〕
-    assert "0.6" not in final["reply"] and "〔待核〕" in final["reply"], case
+    assert "0.6" not in final["reply"], case
+    assert "〔待核〕" in final["reply"], case
     if case != "cross_metric":
         assert final["claims"][0]["evidence_refs"] == [], case
 
@@ -148,7 +149,8 @@ def test_cross_entity_ref_cannot_use_same_value_from_other_store() -> None:
         tool="get_profit_and_loss_ranking",
         args={"entity_dim": "store"},
     )
-    assert "1543" not in final["reply"] and "〔待核〕" in final["reply"]
+    assert "1543" not in final["reply"]
+    assert "〔待核〕" in final["reply"]
     assert final["claims"][0]["evidence_refs"] == []
 
 
@@ -223,7 +225,8 @@ def test_derived_scenario_domain_cannot_support_ledger_fact_claim(
         toolset=_PayloadToolset(expert_tool, {}),
     )
     final = final_of(events)
-    assert "750.00" not in final["reply"] and "〔待核〕" in final["reply"]
+    assert "750.00" not in final["reply"]
+    assert "〔待核〕" in final["reply"]
     assert final["claims"][0]["evidence_refs"] == []
 
 
@@ -256,7 +259,8 @@ def test_duplicate_evidence_ref_is_explicitly_rejected() -> None:
         _overview_payload(return_rate_pct=0.6),
         _structured("本期退货率 0.6%。", [ref, dict(ref)]),
     )
-    assert "0.6" not in final["reply"] and "〔待核〕" in final["reply"]
+    assert "0.6" not in final["reply"]
+    assert "〔待核〕" in final["reply"]
     assert any(
         n["code"] == "invalid_citation_masked"
         for n in final["answer_provenance"]["advisory_notes"]
@@ -286,11 +290,13 @@ def test_claim_validation_keeps_resolved_entry_across_same_path_periods() -> Non
         evidence_domain="derived_scenario",
     )
     entry, _rej = registry.resolve_reference(ref)
-    assert entry is not None and entry.period_start == "2026-11-01"
+    assert entry is not None
+    assert entry.period_start == "2026-11-01"
     pack = H.EvidencePack()
     H.register_tool_entries_into_pack(pack, tool_name=tool, new_entries=[entry], payload={})
     res = H.bind_and_mask_text("保本情景销售额 0.70 元。", pack)
-    assert res.masked_count == 1 and "0.70" not in res.text
+    assert res.masked_count == 1
+    assert "0.70" not in res.text
 
 
 def test_claim_validation_keeps_scoped_entry_across_same_path_objects() -> None:
@@ -321,12 +327,14 @@ def test_claim_validation_keeps_scoped_entry_across_same_path_objects() -> None:
         evidence_domain="derived_scenario",
     )
     entry, _rej = registry.resolve_reference(ref)
-    assert entry is not None and entry.entity_key == "门店A"
+    assert entry is not None
+    assert entry.entity_key == "门店A"
     pack = H.EvidencePack()
     H.register_tool_entries_into_pack(pack, tool_name=tool, new_entries=[entry], payload={})
     assert H.bind_and_mask_text("保本情景销售额 0.60 元。", pack).masked_count == 0
     bad = H.bind_and_mask_text("保本情景销售额 0.70 元。", pack)
-    assert bad.masked_count == 1 and "0.70" not in bad.text
+    assert bad.masked_count == 1
+    assert "0.70" not in bad.text
 
 
 def test_structured_claim_privacy_tokens_are_redacted_in_all_logs(
@@ -337,9 +345,11 @@ def test_structured_claim_privacy_tokens_are_redacted_in_all_logs(
             _overview_payload(return_rate_pct=0.6),
             _structured("客户手机号 13800001111，地址 合成路1号。", _ref()),
         )
-    assert "13800001111" not in final["reply"] and "〔待核〕" in final["reply"]
+    assert "13800001111" not in final["reply"]
+    assert "〔待核〕" in final["reply"]
     prov_dump = json.dumps(final["answer_provenance"], ensure_ascii=False)
     assert "13800001111" not in prov_dump
     logs = "\n".join(record.getMessage() for record in caplog.records)
     assert "13800001111" not in logs
-    assert "手机号" not in logs and "合成路" not in logs
+    assert "手机号" not in logs
+    assert "合成路" not in logs

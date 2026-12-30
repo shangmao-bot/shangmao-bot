@@ -3,35 +3,36 @@
 
 from __future__ import annotations
 
-
-import sys as _smb_sys
-from pathlib import Path as _smb_Path
-_smb_shared = _smb_Path(__file__).resolve().parent.parent / '_shared'
-if _smb_shared.is_dir() and str(_smb_shared) not in _smb_sys.path:
-    _smb_sys.path.insert(0, str(_smb_shared))
-
 import argparse
 import base64
+import contextlib
 import csv
 import json
 import os
 import ssl
 import sys
+import sys as _smb_sys
 import time
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
+from pathlib import Path as _smb_Path
+from typing import Any
 from urllib import error, parse, request
 
-from fetch_kit import (
+_smb_shared = _smb_Path(__file__).resolve().parent.parent / '_shared'
+if _smb_shared.is_dir() and str(_smb_shared) not in _smb_sys.path:
+    _smb_sys.path.insert(0, str(_smb_shared))
+
+from fetch_kit import (  # noqa: E402
     DEFAULT_MAX_PAGES,
     RETRYABLE_HTTP_STATUSES,
     clean_erp_number,
     page_fingerprint_sha256,
     urlopen_with_retry,
 )
-from metric_contract import build_core_fact_support, build_metric_support
-from readonly_guard import validate_http_url
-
+from metric_contract import build_core_fact_support, build_metric_support  # noqa: E402
+from readonly_guard import validate_http_url  # noqa: E402
 
 DATA_DIR = Path(os.environ.get("DEALER_DATA_DIR", "~/.dealer-data")).expanduser()
 CONFIG_FILE = DATA_DIR / "config.json"
@@ -53,7 +54,8 @@ SALES_COLUMNS = [
     "deliver_id", "deliver_name", "business_attr", "business_attr_name", "area_id", "area_name",
     "store_group", "store_grade", "settle_method", "bill_from", "dept_name", "order_note",
     "contact_name", "contact_tel", "submit_time", "approve_time", "stock_time", "sign_time",
-    "settle_time", "complete_time", "return_amount", "return_quantity", "sign_diff_amount", "sign_diff_quantity",
+    "settle_time", "complete_time", "return_amount", "return_quantity", "sign_diff_amount",
+    "sign_diff_quantity",
     "source_system", "source_table", "account_set", "return_source", "data_confidence",
     "order_status_code", "unit_conversion", "sku_code", "sale_unit",
     "line_refund_amount", "line_refund_quantity", "display_amount", "net_amount", "shop_id",
@@ -70,7 +72,10 @@ STORES_COLUMNS = [
     "customer_code", "status",
 ]
 KEY_FIELDS = {
-    "sales": ["order_id", "order_date", "store_id", "store_name", "sku_id", "sku_name", "quantity", "amount"],
+    "sales": [
+        "order_id", "order_date", "store_id", "store_name",
+        "sku_id", "sku_name", "quantity", "amount",
+    ],
     "inventory": ["sku_id", "sku_name", "quantity", "total_value"],
     "stores": ["store_id", "store_name", "area"],
 }
@@ -108,7 +113,7 @@ def log(message: str) -> None:
     print(message, flush=True)
 
 
-def load_config(path: Path) -> dict:
+def load_config(path: Path) -> dict[str, Any]:
     if not path.exists():
         raise RuntimeError(f"找不到配置文件: {path}")
     cfg = json.loads(path.read_text(encoding="utf-8"))
@@ -121,10 +126,10 @@ def load_config(path: Path) -> dict:
         raise RuntimeError("配置缺少 lakala.username 或 lakala.access_token")
     if node.get("username") and not node.get("password") and not node.get("access_token"):
         raise RuntimeError("配置缺少 lakala.password")
-    return cfg
+    return dict(cfg)
 
 
-def json_dump(path: Path, data) -> None:
+def json_dump(path: Path, data: Any) -> None:
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
@@ -138,7 +143,7 @@ class RawTableWriter:
         self._seen: set[str] = set()
         self.count = 0
 
-    def write_rows(self, rows: list[dict]) -> None:
+    def write_rows(self, rows: list[dict[str, Any]]) -> None:
         for row in rows:
             for key in (row.keys() if isinstance(row, dict) else ["value"]):
                 if key not in self._seen:
@@ -190,7 +195,7 @@ class StandardTableWriter:
         self.columns = columns
         self.key_fields = key_fields
         self.count = 0
-        self.coverage = {field: 0 for field in columns}
+        self.coverage = dict.fromkeys(columns, 0)
         self._tmp_path = (
             path.parent / f".{path.name}.{os.getpid()}.tmp" if enabled else None
         )
@@ -207,7 +212,7 @@ class StandardTableWriter:
         if self._writer:
             self._writer.writeheader()
 
-    def write_rows(self, rows: list[dict]) -> None:
+    def write_rows(self, rows: list[dict[str, Any]]) -> None:
         if not rows:
             return
         self.count += len(rows)
@@ -215,7 +220,7 @@ class StandardTableWriter:
             for field in self.columns:
                 if safe_str(row.get(field)).strip():
                     self.coverage[field] += 1
-        if self._writer:
+        if self._writer is not None and self._file is not None:
             self._writer.writerows(rows)
             self._file.flush()
 
@@ -227,31 +232,29 @@ class StandardTableWriter:
             if commit:
                 os.replace(self._tmp_path, self.path)
             else:
-                try:
+                with contextlib.suppress(OSError):
                     self._tmp_path.unlink()
-                except OSError:
-                    pass
 
 
-def safe_str(value) -> str:
+def safe_str(value: Any) -> str:
     if value is None:
         return ""
     return str(value).replace("\r", " ").replace("\n", " ").strip()
 
 
-def safe_float(value) -> float:
+def safe_float(value: Any) -> float:
     parsed = clean_erp_number(value, default=0.0)
     return 0.0 if parsed is None else parsed
 
 
-def money_yuan(value) -> str:
+def money_yuan(value: Any) -> str:
     if value in (None, ""):
         return ""
     amount = safe_float(value) / 100
     return f"{amount:.4f}".rstrip("0").rstrip(".")
 
 
-def fmt_num(value) -> str:
+def fmt_num(value: Any) -> str:
     if value in (None, ""):
         return ""
     number = safe_float(value)
@@ -260,20 +263,20 @@ def fmt_num(value) -> str:
     return f"{number:.4f}".rstrip("0").rstrip(".")
 
 
-def first_value(data: dict, *keys: str):
+def first_value(data: dict[str, Any], *keys: str) -> Any:
     for key in keys:
         if key in data and data[key] not in (None, ""):
             return data[key]
     return ""
 
 
-def named_value(value, *keys: str) -> str:
+def named_value(value: Any, *keys: str) -> str:
     if isinstance(value, dict):
         return safe_str(first_value(value, *keys))
     return safe_str(value)
 
 
-def unit_conversion_text(item: dict) -> str:
+def unit_conversion_text(item: dict[str, Any]) -> str:
     parts = []
     base_unit = safe_str(item.get("unit"))
     previous_unit = base_unit
@@ -308,7 +311,9 @@ def read_tlv(buf: bytes, idx: int) -> tuple[int, bytes, int]:
 
 
 def parse_public_key() -> tuple[int, int]:
-    body = PUBLIC_KEY.replace("-----BEGIN PUBLIC KEY-----", "").replace("-----END PUBLIC KEY-----", "")
+    body = PUBLIC_KEY.replace("-----BEGIN PUBLIC KEY-----", "").replace(
+        "-----END PUBLIC KEY-----", ""
+    )
     der = base64.b64decode("".join(body.split()))
     tag, seq, _ = read_tlv(der, 0)
     if tag != 0x30:
@@ -346,17 +351,18 @@ def rsa_encrypt_password(username: str, password: str) -> str:
     return base64.b64encode(encrypted).decode("ascii")
 
 
-def decode_jwt_payload(token: str) -> dict:
+def decode_jwt_payload(token: str) -> dict[str, Any]:
     try:
         part = token.split(".")[1]
         part += "=" * (-len(part) % 4)
-        return json.loads(base64.urlsafe_b64decode(part.encode()).decode("utf-8"))
+        parsed = json.loads(base64.urlsafe_b64decode(part.encode()).decode("utf-8"))
+        return dict(parsed) if isinstance(parsed, dict) else {}
     except Exception:
         return {}
 
 
 class LakalaClient:
-    def __init__(self, node: dict):
+    def __init__(self, node: dict[str, Any]):
         self.portal_url = (node.get("portal_url") or "https://xls.lakala.com").rstrip("/")
         self.api_base = (node.get("api_base") or f"{self.portal_url}/oms").rstrip("/")
         self.username = node.get("username") or ""
@@ -365,7 +371,7 @@ class LakalaClient:
         self.refresh_token = node.get("refresh_token") or ""
         self.token_expires_at = node.get("token_expires_at") or ""
 
-    def login(self) -> dict:
+    def login(self) -> dict[str, Any]:
         if not self.username or not self.password:
             if self.access_token:
                 return {"access_token": self.access_token, "token_type": "Bearer"}
@@ -382,7 +388,7 @@ class LakalaClient:
         self.refresh_token = data.get("refresh_token") or self.refresh_token
         return data
 
-    def _post_form(self, url: str, payload: dict) -> dict:
+    def _post_form(self, url: str, payload: dict[str, Any]) -> dict[str, Any]:
         body = parse.urlencode(payload).encode("utf-8")
         req = request.Request(
             url,
@@ -395,12 +401,15 @@ class LakalaClient:
                 "Referer": f"{self.portal_url}/admin/index-lkl.html",
             },
         )
-        return self._read_json(req, 30)
+        data = self._read_json(req, 30)
+        return dict(data) if isinstance(data, dict) else {}
 
-    def get_json(self, path: str, params: dict, timeout: int = 45):
+    def get_json(self, path: str, params: dict[str, Any], timeout: int = 45) -> Any:
         if not self.access_token:
             self.login()
-        query = parse.urlencode({k: v for k, v in params.items() if v not in (None, "")}, doseq=True)
+        query = parse.urlencode(
+            {k: v for k, v in params.items() if v not in (None, "")}, doseq=True
+        )
         url = path if path.startswith("http") else f"{self.api_base}{path}"
         if query:
             url += ("&" if "?" in url else "?") + query
@@ -416,10 +425,12 @@ class LakalaClient:
         except Exception as exc:
             raise RuntimeError(f"接口返回不是 JSON: {text[:300]}") from exc
 
-    def get_bytes(self, path: str, params: dict, timeout: int = 180) -> bytes:
+    def get_bytes(self, path: str, params: dict[str, Any], timeout: int = 180) -> bytes:
         if not self.access_token:
             self.login()
-        query = parse.urlencode({k: v for k, v in params.items() if v not in (None, "")}, doseq=True)
+        query = parse.urlencode(
+            {k: v for k, v in params.items() if v not in (None, "")}, doseq=True
+        )
         url = path if path.startswith("http") else f"{self.api_base}{path}"
         if query:
             url += ("&" if "?" in url else "?") + query
@@ -485,7 +496,7 @@ class LakalaClient:
         except Exception as exc:
             raise RuntimeError(f"请求失败: {exc}") from exc
 
-    def _read_json(self, req: request.Request, timeout: int):
+    def _read_json(self, req: request.Request, timeout: int) -> Any:
         raw = self._read_response_bytes(req, timeout)
         text = raw.decode("utf-8", errors="ignore")
         try:
@@ -494,11 +505,14 @@ class LakalaClient:
             raise RuntimeError(f"接口返回不是 JSON: {text[:300]}") from exc
 
 
-def payload_rows(payload) -> tuple[list[dict], dict]:
+def payload_rows(payload: Any) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     if isinstance(payload, list):
         return payload, {"total": len(payload), "fetched": len(payload), "payload_type": "list"}
     if not isinstance(payload, dict):
-        return [{"value": payload}], {"total": 1, "fetched": 1, "payload_type": type(payload).__name__}
+        return (
+            [{"value": payload}],
+            {"total": 1, "fetched": 1, "payload_type": type(payload).__name__},
+        )
     for key in ("set", "data", "value"):
         rows = payload.get(key)
         if isinstance(rows, list):
@@ -513,12 +527,12 @@ def payload_rows(payload) -> tuple[list[dict], dict]:
 def stream_pages(
     client: LakalaClient,
     path: str,
-    params: dict,
+    params: dict[str, Any],
     label: str,
     page_size: int,
-    on_rows,
+    on_rows: Callable[[list[dict[str, Any]]], None],
     max_pages: int = 0,
-) -> dict:
+) -> dict[str, Any]:
     fetched = 0
     page = 0
     total: int | None = None
@@ -529,7 +543,12 @@ def stream_pages(
     truncate_reason = ""
     while True:
         page_params = dict(params)
-        page_params.update({"pageSize": page_size, "pageNumber": page, "pageIndex": page, "_": int(time.time() * 1000)})
+        page_params.update({
+            "pageSize": page_size,
+            "pageNumber": page,
+            "pageIndex": page,
+            "_": int(time.time() * 1000),
+        })
         payload = client.get_json(path, page_params)
         page_rows, page_meta = payload_rows(payload)
         if page == 0:
@@ -570,12 +589,16 @@ def stream_pages(
     }
 
 
-def discover_context(client: LakalaClient, node: dict, token_payload: dict) -> dict:
-    context: dict[str, list[dict] | dict] = {}
+def discover_context(
+    client: LakalaClient, node: dict[str, Any], token_payload: dict[str, Any]
+) -> dict[str, list[dict[str, Any]] | dict[str, Any]]:
+    context: dict[str, list[dict[str, Any]] | dict[str, Any]] = {}
     user_id = node.get("user_id") or token_payload.get("sub") or ""
     if user_id:
         try:
-            user_info = client.get_json("/api/aggregate/user/user-info", {"userId": user_id}, timeout=20)
+            user_info = client.get_json(
+                "/api/aggregate/user/user-info", {"userId": user_id}, timeout=20
+            )
             if isinstance(user_info, dict):
                 context["user_info"] = user_info
                 node.setdefault("user_id", user_id)
@@ -586,17 +609,27 @@ def discover_context(client: LakalaClient, node: dict, token_payload: dict) -> d
         except Exception as exc:
             log(f"  ⚠ 用户上下文抓取失败: {exc}")
         try:
-            shops_payload = client.get_json("/api/shop/shop-view/shop-owner/get-shops-by-user", {"userId": user_id}, timeout=20)
+            shops_payload = client.get_json(
+                "/api/shop/shop-view/shop-owner/get-shops-by-user", {"userId": user_id}, timeout=20
+            )
             shops, _ = payload_rows(shops_payload)
             context["user_shops"] = shops
             if shops and not node.get("shop_ids"):
                 node["shop_ids"] = [safe_str(item.get("id")) for item in shops if item.get("id")]
             if shops and not node.get("shop_names"):
-                node["shop_names"] = [safe_str(item.get("name")) for item in shops if item.get("name")]
+                node["shop_names"] = [
+                    safe_str(item.get("name")) for item in shops if item.get("name")
+                ]
             if shops and not node.get("warehouse_ids"):
-                node["warehouse_ids"] = [safe_str(item.get("warehouseId")) for item in shops if item.get("warehouseId")]
+                node["warehouse_ids"] = [
+                    safe_str(item.get("warehouseId")) for item in shops if item.get("warehouseId")
+                ]
             if shops and not node.get("warehouse_names"):
-                node["warehouse_names"] = [safe_str(item.get("warehouseName")) for item in shops if item.get("warehouseName")]
+                node["warehouse_names"] = [
+                    safe_str(item.get("warehouseName"))
+                    for item in shops
+                    if item.get("warehouseName")
+                ]
         except Exception as exc:
             log(f"  ⚠ 用户店铺抓取失败: {exc}")
     if not node.get("area_id"):
@@ -612,13 +645,17 @@ def sales_date_window(days: int) -> tuple[str, str]:
     return start.strftime("%Y-%m-%d 00:00:00"), end.strftime("%Y-%m-%d 23:59:59")
 
 
-def page_size_for(node: dict, dry_run: bool, table: str) -> int:
+def page_size_for(node: dict[str, Any], dry_run: bool, table: str) -> int:
     configured = int(node.get("page_size") or OTHER_PAGE_SIZE_CAP)
-    cap = DRY_RUN_PAGE_SIZE_CAP if dry_run else (SALES_PAGE_SIZE_CAP if table == "sales" else OTHER_PAGE_SIZE_CAP)
+    cap = DRY_RUN_PAGE_SIZE_CAP if dry_run else (
+        SALES_PAGE_SIZE_CAP if table == "sales" else OTHER_PAGE_SIZE_CAP
+    )
     return max(1, min(configured, cap))
 
 
-def write_small_raw_table(dirs: dict[str, Path], stamp: str, key: str, rows: list[dict]) -> tuple[int, Path, Path]:
+def write_small_raw_table(
+    dirs: dict[str, Path], stamp: str, key: str, rows: list[dict[str, Any]]
+) -> tuple[int, Path, Path]:
     writer = RawTableWriter(dirs["raw"], key, stamp)
     try:
         writer.write_rows(rows)
@@ -634,15 +671,15 @@ def stream_raw_table(
     key: str,
     label: str,
     path: str,
-    params: dict,
+    params: dict[str, Any],
     page_size: int,
     max_pages: int,
     standard_writer: StandardTableWriter | None = None,
-    normalizer=None,
-) -> tuple[int, Path, Path, dict]:
+    normalizer: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
+) -> tuple[int, Path, Path, dict[str, Any]]:
     writer = RawTableWriter(dirs["raw"], key, stamp)
 
-    def on_rows(rows: list[dict]) -> None:
+    def on_rows(rows: list[dict[str, Any]]) -> None:
         writer.write_rows(rows)
         if standard_writer and normalizer:
             standard_writer.write_rows(normalizer(rows))
@@ -654,7 +691,7 @@ def stream_raw_table(
     return writer.count, writer.json_path, writer.csv_path, meta
 
 
-def extra_table_specs(area_id: str) -> list[tuple[str, str, str, dict]]:
+def extra_table_specs(area_id: str) -> list[tuple[str, str, str, dict[str, Any]]]:
     return [
         ("categories", "商品品类", "/api/tproduct/category/list", {"areaId": area_id}),
         ("brands", "品牌", "/api/tproduct/brand/list", {"areaId": area_id}),
@@ -679,7 +716,9 @@ def csv_text_and_rows(data: bytes) -> tuple[str, int]:
     return text, max(len(rows) - 1, 0)
 
 
-def export_sales_summary(client: LakalaClient, node: dict, data_dir: Path) -> tuple[int, Path]:
+def export_sales_summary(
+    client: LakalaClient, node: dict[str, Any], data_dir: Path
+) -> tuple[int, Path]:
     params = {
         "pageSize": int(node.get("sales_summary_page_size") or 20000),
         "pageNumber": 0,
@@ -693,7 +732,7 @@ def export_sales_summary(client: LakalaClient, node: dict, data_dir: Path) -> tu
     return count, path
 
 
-def normalize_sales(orders: list[dict]) -> list[dict]:
+def normalize_sales(orders: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out = []
     for order in orders:
         items = order.get("salesOrderItems") or [{}]
@@ -729,17 +768,25 @@ def normalize_sales(orders: list[dict]) -> list[dict]:
                     if (amount is not None and cost_amount is not None)
                     else ""
                 ),
-                "display_unit_price": money_yuan(first_value(item, "unitPrice", "orgPrice", "price")),
+                "display_unit_price": money_yuan(
+                    first_value(item, "unitPrice", "orgPrice", "price")
+                ),
                 "display_amount": money_yuan(first_value(item, "totalPrice", "orgAmount")),
-                "net_unit_price": money_yuan(first_value(item, "actualUnitPrice", "payAmount", "unitPrice")),
-                "net_amount": money_yuan(first_value(item, "actualTotalPrice", "payAmount", "totalPrice")),
+                "net_unit_price": money_yuan(
+                    first_value(item, "actualUnitPrice", "payAmount", "unitPrice")
+                ),
+                "net_amount": money_yuan(
+                    first_value(item, "actualTotalPrice", "payAmount", "totalPrice")
+                ),
                 "discount_amount": money_yuan(item.get("totalDiscount")),
                 "line_refund_amount": money_yuan(item.get("refundAmount")),
                 "line_refund_quantity": fmt_num(item.get("refundedQuantity")),
                 "order_product_amount": money_yuan(order.get("productTotalPrice")),
                 "order_net_amount": money_yuan(order.get("actualTotalPrice")),
                 "order_discount_amount": money_yuan(order.get("totalDiscount")),
-                "order_refund_amount": money_yuan(first_value(order, "refundAmount", "actualRefundAmount")),
+                "order_refund_amount": money_yuan(
+                    first_value(order, "refundAmount", "actualRefundAmount")
+                ),
                 "order_paid_amount": money_yuan(order.get("payAmount")),
                 "order_status_code": order.get("orderStatus"),
                 "payment_channel_code": order.get("paymentChannel"),
@@ -789,7 +836,7 @@ def normalize_sales(orders: list[dict]) -> list[dict]:
     return out
 
 
-def _parse_ymd(raw) -> str:
+def _parse_ymd(raw: Any) -> str:
     text = safe_str(raw)
     if not text or text.lower() in ("0", "0.0", "00000000", "0000-00-00", "none", "null", "-", "—"):
         return ""
@@ -814,20 +861,25 @@ def _parse_ymd(raw) -> str:
     return cand
 
 
-def normalize_inventory(rows: list[dict]) -> list[dict]:
+def normalize_inventory(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out = []
     for item in rows:
         qty = safe_float(item.get("qty"))
         total = safe_float(item.get("amount"))
-        raw_prod = first_value(item, "displayProductionDate", "productionDate", "productionSn") or item.get("x14")
+        raw_prod = (
+            first_value(item, "displayProductionDate", "productionDate", "productionSn")
+            or item.get("x14")
+        )
         prod_iso = _parse_ymd(raw_prod)
         raw_prod_clean = safe_str(raw_prod)
         if raw_prod_clean.lower() in ("0", "0.0", "00000000", "0000-00-00", "none", "null"):
             raw_prod_clean = ""
         exp_days_raw = item.get("expirationDays")
-        exp_days_num = clean_erp_number(exp_days_raw, default=None) if exp_days_raw not in (None, "") else None
+        exp_days_num = (
+            clean_erp_number(exp_days_raw, default=None) if exp_days_raw not in (None, "") else None
+        )
         exp_days_int = (
-            int(round(exp_days_num))
+            round(exp_days_num)
             if exp_days_num is not None and 1 <= exp_days_num <= 3650
             else None
         )
@@ -835,7 +887,9 @@ def normalize_inventory(rows: list[dict]) -> list[dict]:
         if explicit_exp:
             expiry_date = explicit_exp
         elif prod_iso and exp_days_int is not None:
-            expiry_date = (datetime.strptime(prod_iso, "%Y-%m-%d") + timedelta(days=exp_days_int)).strftime("%Y-%m-%d")
+            expiry_date = (
+                datetime.strptime(prod_iso, "%Y-%m-%d") + timedelta(days=exp_days_int)
+            ).strftime("%Y-%m-%d")
         else:
             expiry_date = ""
         row = {
@@ -858,7 +912,9 @@ def normalize_inventory(rows: list[dict]) -> list[dict]:
             "avg_daily_sales": "",
             "days_of_stock": "",
             "warehouse": first_value(item, "warehouseName", "warehouseCode"),
-            "warehouse_area": named_value(first_value(item, "wareField", "wareFieldCode"), "name", "code", "id"),
+            "warehouse_area": named_value(
+                first_value(item, "wareField", "wareFieldCode"), "name", "code", "id"
+            ),
             "warehouse_position": first_value(item, "warePositionCode", "recommendPositionCode"),
             "supplier_name": item.get("supplierName"),
             "ware_owner_name": item.get("wareOwnerName"),
@@ -872,7 +928,7 @@ def normalize_inventory(rows: list[dict]) -> list[dict]:
     return out
 
 
-def normalize_stores(rows: list[dict]) -> list[dict]:
+def normalize_stores(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out = []
     for item in rows:
         detail = (item.get("customerDetails") or [{}])[0] or {}
@@ -902,11 +958,13 @@ def normalize_stores(rows: list[dict]) -> list[dict]:
     return out
 
 
-def field_coverage(rows: list[dict], fields: list[str]) -> dict[str, int]:
+def field_coverage(rows: list[dict[str, Any]], fields: list[str]) -> dict[str, int]:
     return {field: sum(1 for row in rows if safe_str(row.get(field)).strip()) for field in fields}
 
 
-def row_count_summary(raw_counts: dict[str, int], standard_counts: dict[str, int], meta: dict) -> dict:
+def row_count_summary(
+    raw_counts: dict[str, int], standard_counts: dict[str, int], meta: dict[str, Any]
+) -> dict[str, Any]:
     sales_order_headers = int(raw_counts.get("sales_orders") or 0)
     sales_line_items = int(standard_counts.get("sales") or 0)
     raw_fetched = sum(int(value or 0) for value in raw_counts.values())
@@ -924,12 +982,18 @@ def row_count_summary(raw_counts: dict[str, int], standard_counts: dict[str, int
         "sales_line_item_rows": sales_line_items,
         "inventory_raw_rows": int(raw_counts.get("inventory") or 0),
         "stores_raw_rows": int(raw_counts.get("stores") or 0),
-        "sales_expansion_ratio": round(sales_line_items / sales_order_headers, 4) if sales_order_headers else 0,
+        "sales_expansion_ratio": (
+            round(sales_line_items / sales_order_headers, 4) if sales_order_headers else 0
+        ),
         "counting_basis": {
             "raw_rows": "拉卡拉接口原始表行数；sales_orders 是销售订单头",
-            "standard_rows.sales": "标准 sales.csv 是销售订单商品明细，一张订单会按 salesOrderItems 展开成多行",
+            "standard_rows.sales": (
+                "标准 sales.csv 是销售订单商品明细，一张订单会按 salesOrderItems 展开成多行"
+            ),
             "business_raw_total_rows": "本次实际落盘的原始业务表合计行数",
-            "business_raw_expected_rows": "接口返回的预计原始业务表总行数；dry-run 或限页运行时会大于已落盘行数",
+            "business_raw_expected_rows": (
+                "接口返回的预计原始业务表总行数；dry-run 或限页运行时会大于已落盘行数"
+            ),
         },
     }
 
@@ -938,10 +1002,10 @@ def build_contract_check(
     raw_counts: dict[str, int],
     standard_counts: dict[str, int],
     field_coverage_by_table: dict[str, dict[str, int]],
-    counting_basis: dict,
+    counting_basis: dict[str, Any],
     dry_run: bool,
-    meta: dict | None = None,
-) -> dict:
+    meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     blocking_errors: list[str] = []
     warnings: list[str] = []
     required_raw = {"sales": "sales_orders", "inventory": "inventory", "stores": "stores"}
@@ -955,7 +1019,8 @@ def build_contract_check(
         table_meta = (meta or {}).get(table) or {}
         if not dry_run and table_meta.get("truncated"):
             blocking_errors.append(
-                f"{table} 分页未拉全或触发熔断（{table_meta.get('truncate_reason') or 'truncated'}）："
+                f"{table} 分页未拉全或触发熔断（"
+                f"{table_meta.get('truncate_reason') or 'truncated'}）："
                 f"已抓 {table_meta.get('fetched')}/{table_meta.get('total')}"
             )
         coverage = field_coverage_by_table.get(table) or {}
@@ -1010,12 +1075,15 @@ def build_contract_check(
 def build_report(
     raw_counts: dict[str, int],
     standard_writers: dict[str, StandardTableWriter],
-    meta: dict,
+    meta: dict[str, Any],
     dry_run: bool,
-    token_payload: dict,
-) -> dict:
+    token_payload: dict[str, Any],
+) -> dict[str, Any]:
     standard_counts = {key: writer.count for key, writer in standard_writers.items()}
-    field_coverage = {key: dict(getattr(writer, "coverage", {}) or {}) for key, writer in standard_writers.items()}
+    field_coverage = {
+        key: dict(getattr(writer, "coverage", {}) or {})
+        for key, writer in standard_writers.items()
+    }
     counting_basis = row_count_summary(raw_counts, standard_counts, meta)
     contract_check = build_contract_check(
         raw_counts,
@@ -1062,7 +1130,7 @@ def run(
     *,
     start_date: str | None = None,
     end_date: str | None = None,
-) -> dict:
+) -> dict[str, Any]:
     cfg = load_config(config_path)
     node = cfg["lakala"]
     portal_url = str(node.get("portal_url") or "https://xls.lakala.com").strip()
@@ -1079,7 +1147,7 @@ def run(
     raw_csv_files = {}
     official_counts: dict[str, int] = {}
     official_files = {}
-    meta: dict[str, dict] = {}
+    meta: dict[str, dict[str, Any]] = {}
     context = discover_context(client, node, token_payload)
     for key, value in context.items():
         rows = value if isinstance(value, list) else [value]
@@ -1090,9 +1158,15 @@ def run(
         meta[key] = {"total": count, "fetched": count, "source": "context"}
 
     standard_writers = {
-        "sales": StandardTableWriter(data_dir / "sales.csv", SALES_COLUMNS, KEY_FIELDS["sales"], not dry_run),
-        "inventory": StandardTableWriter(data_dir / "inventory.csv", INVENTORY_COLUMNS, KEY_FIELDS["inventory"], not dry_run),
-        "stores": StandardTableWriter(data_dir / "stores.csv", STORES_COLUMNS, KEY_FIELDS["stores"], not dry_run),
+        "sales": StandardTableWriter(
+            data_dir / "sales.csv", SALES_COLUMNS, KEY_FIELDS["sales"], not dry_run
+        ),
+        "inventory": StandardTableWriter(
+            data_dir / "inventory.csv", INVENTORY_COLUMNS, KEY_FIELDS["inventory"], not dry_run
+        ),
+        "stores": StandardTableWriter(
+            data_dir / "stores.csv", STORES_COLUMNS, KEY_FIELDS["stores"], not dry_run
+        ),
     }
     succeeded = False
     try:
@@ -1100,7 +1174,9 @@ def run(
         other_page_size = page_size_for(node, dry_run, "other")
         log(f"  分页大小: 销售 {sales_page_size} / 其他 {other_page_size}")
 
-        win_start, win_end = sales_date_window(int(node.get("fetch_days") or cfg.get("fetch_days") or 30))
+        win_start, win_end = sales_date_window(
+            int(node.get("fetch_days") or cfg.get("fetch_days") or 30)
+        )
         if start_date:
             win_start = f"{start_date[:10]} 00:00:00"
         if end_date:
@@ -1189,10 +1265,10 @@ def run(
 
         if not dry_run:
             try:
-                count, path = export_sales_summary(client, node, data_dir)
-                official_counts["sales_summary"] = count
-                official_files["sales_summary"] = path
-                log(f"  销售综合报表: 已导出 {count} 行")
+                summary_count, summary_path = export_sales_summary(client, node, data_dir)
+                official_counts["sales_summary"] = summary_count
+                official_files["sales_summary"] = summary_path
+                log(f"  销售综合报表: 已导出 {summary_count} 行")
             except Exception as exc:
                 official_counts["sales_summary"] = 0
                 log(f"  ⚠ 销售综合报表导出失败，已跳过: {exc}")
@@ -1214,7 +1290,8 @@ def run(
     report["contract_check_file"] = str(contract_path)
     counts = report["row_count_summary"]
     raw_label = (
-        f"原始业务表预计 {counts['business_raw_expected_rows']} 行，已落盘 {counts['business_raw_fetched_rows']} 行"
+        f"原始业务表预计 {counts['business_raw_expected_rows']} 行，"
+        f"已落盘 {counts['business_raw_fetched_rows']} 行"
         if counts["business_raw_expected_rows"] != counts["business_raw_fetched_rows"]
         else f"原始业务表合计 {counts['business_raw_fetched_rows']} 行"
     )
@@ -1230,18 +1307,24 @@ def run(
     if dry_run:
         log("dry-run 完成：已验证登录和三类接口，未写标准 CSV")
     else:
-        (data_dir / ".last_refresh").write_text(now_cst().isoformat(timespec="seconds"), encoding="utf-8")
+        (data_dir / ".last_refresh").write_text(
+            now_cst().isoformat(timespec="seconds"), encoding="utf-8"
+        )
         log(f"✓ 标准 CSV 已写入: {data_dir}")
     return report
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="拉卡拉云掌柜自动抓取")
-    parser.add_argument("--config", default=str(CONFIG_FILE), help="配置文件路径，默认 ~/.dealer-data/config.json")
+    parser.add_argument(
+        "--config", default=str(CONFIG_FILE), help="配置文件路径，默认 ~/.dealer-data/config.json"
+    )
     parser.add_argument("--data-dir", default=str(DATA_DIR), help="输出目录，默认 ~/.dealer-data")
     parser.add_argument("--start-date", default="", help="抓取开始日期（YYYY-MM-DD）")
     parser.add_argument("--end-date", default="", help="抓取结束日期（YYYY-MM-DD）")
-    parser.add_argument("--dry-run", action="store_true", help="只抓每类第一页并写报告，不写标准 CSV")
+    parser.add_argument(
+        "--dry-run", action="store_true", help="只抓每类第一页并写报告，不写标准 CSV"
+    )
     args = parser.parse_args(argv)
 
     try:

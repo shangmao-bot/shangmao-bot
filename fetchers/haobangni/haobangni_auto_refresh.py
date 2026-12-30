@@ -11,18 +11,23 @@
 
 严格只读与安全边界：
 - 仅调用固定的认证接口（`/api/auth/login`、`/api/auth/refresh`）与经只读守卫放行的报表/查询接口；
-- 每次业务请求均经过 `assert_readonly_request()` 校验（禁 PUT/PATCH/DELETE 与写操作关键词、禁云元数据 IP）；
+- 每次业务请求均经过 `assert_readonly_request()` 校验
+  （禁 PUT/PATCH/DELETE 与写操作关键词、禁云元数据 IP）；
 - 明文密码仅驻内存（前端同等 SHA-1 摘要提交），绝不落盘、绝不写入命令行参数或日志；
 - 严格跳过客户联系人、联系电话、地址、银行账号、税号等个人隐私（PII）字段；
 - 核心 3 表（`sales.csv`、`inventory.csv`、`stores.csv`）与 6 张扩展表
-  （`receivables.csv`、`payables.csv`、`payments.csv`、`purchases.csv`、`fees.csv`、`inventory_moves.csv`）
-  按 9 表标准契约原子写入，支持客户自然账龄/合同逾期与供应商到期节奏精确对齐（严守分分守恒、绝不臆造 0 元桶）、
-  长历史超页/超时自适应二分切段（7天→3天→1天）与 `--resume` 断点续拉；扩展模块单点权限缺失时优雅降级且清理过期旧表。
+  （`receivables.csv`、`payables.csv`、`payments.csv`、`purchases.csv`、`fees.csv`、
+  `inventory_moves.csv`）
+  按 9 表标准契约原子写入，支持客户自然账龄/合同逾期与供应商到期节奏精确对齐
+  （严守分分守恒、绝不臆造 0 元桶）、
+  长历史超页/超时自适应二分切段（7天→3天→1天）与 `--resume` 断点续拉；
+  扩展模块单点权限缺失时优雅降级且清理过期旧表。
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import getpass
 import hashlib
@@ -34,6 +39,7 @@ import socket
 import ssl
 import sys
 import time
+from collections.abc import Callable, Iterable
 from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
@@ -153,11 +159,13 @@ except ImportError:
         "quantity", "cost_amount", "reason",
     ]
 
-    class ReadOnlyGuardError(RuntimeError):  # type: ignore[no-redef]
+    class _FallbackReadOnlyGuardError(RuntimeError):
         pass
 
-    def validate_http_url(  # type: ignore[misc]
-        url: str, *, allowed_hosts: Any = None, allow_http: bool = False
+    globals()["ReadOnlyGuardError"] = _FallbackReadOnlyGuardError
+
+    def validate_http_url(
+        url: str, *, allowed_hosts: Iterable[str] | None = None, allow_http: bool = False
     ) -> str:
         raw = (url or "").strip()
         parsed = parse.urlparse(raw)
@@ -172,8 +180,12 @@ except ImportError:
                 raise ReadOnlyGuardError(f"安全拦截：目标主机 {host} 不在白名单内")
         return raw
 
-    def assert_readonly_request(  # type: ignore[misc]
-        url: str, method: str = "GET", *, allowed_hosts: Any = None, allow_http: bool = False
+    def assert_readonly_request(
+        url: str,
+        method: str = "GET",
+        *,
+        allowed_hosts: Iterable[str] | None = None,
+        allow_http: bool = False,
     ) -> None:
         validate_http_url(url, allowed_hosts=allowed_hosts, allow_http=allow_http)
         verb = (method or "GET").strip().upper()
@@ -184,7 +196,7 @@ except ImportError:
             if bad in low_path:
                 raise ReadOnlyGuardError(f"只读守卫拦截写路径关键词 {bad}")
 
-    def redact_secrets(text: str, secrets_list: Any) -> str:  # type: ignore[misc]
+    def redact_secrets(text: str, secrets_list: Iterable[str]) -> str:
         out = str(text or "")
         for s in secrets_list or ():
             val = str(s or "")
@@ -192,7 +204,7 @@ except ImportError:
                 out = out.replace(val, "***REDACTED***")
         return out
 
-    def write_secure_json(path: Any, payload: Any) -> None:  # type: ignore[misc]
+    def write_secure_json(path: str | Path, payload: Any) -> None:
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
@@ -203,13 +215,11 @@ except ImportError:
                 handle.write(data)
             os.replace(tmp, target)
         except Exception:
-            try:
+            with contextlib.suppress(OSError):
                 tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
             raise
 
-    def atomic_write_csv(  # type: ignore[misc]
+    def atomic_write_csv(
         path: Any, fieldnames: list[str], rows: list[dict[str, Any]], *, encoding: str = "utf-8-sig"
     ) -> None:
         target = Path(path)
@@ -223,13 +233,11 @@ except ImportError:
                     writer.writerow({col: row.get(col, "") for col in fieldnames})
             os.replace(tmp, target)
         except Exception:
-            try:
+            with contextlib.suppress(OSError):
                 tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
             raise
 
-    def clean_erp_number(val: Any, *, default: float | None = 0.0) -> float | None:  # type: ignore[misc]
+    def clean_erp_number(val: Any, *, default: float | None = 0.0) -> float | None:
         if val is None or isinstance(val, bool):
             return default
         if isinstance(val, (int, float)):
@@ -243,7 +251,7 @@ except ImportError:
         except ValueError:
             return default
 
-    def iter_date_chunks(  # type: ignore[misc]
+    def iter_date_chunks(
         start_date: str, end_date: str, *, chunk_days: int = 7
     ) -> list[tuple[str, str]]:
         d1 = date.fromisoformat(start_date[:10])
@@ -259,31 +267,41 @@ except ImportError:
             cur = seg + timedelta(days=1)
         return chunks
 
-    def page_fingerprint_sha256(records: Any) -> str:  # type: ignore[misc]
+    def page_fingerprint_sha256(records: Any) -> str:
         raw = json.dumps(records, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()
 
-    def record_module_warning(  # type: ignore[misc]
+    def record_module_warning(
         warnings_list: list[str],
         code: str,
         message: str,
         *,
         exc: Exception | None = None,
-        secrets: Any = (),
+        secrets: Iterable[str] = (),
     ) -> str:
-        suffix = f"（{redact_secrets(f'{type(exc).__name__}: {exc}', secrets)[:120]}）" if exc else ""
+        suffix = (
+            f"（{redact_secrets(f'{type(exc).__name__}: {exc}', secrets)[:120]}）"
+            if exc
+            else ""
+        )
         entry = redact_secrets(f"{code}: {message}{suffix}", secrets)[:200]
         warnings_list.append(entry)
         return entry
 
-    def urlopen_with_retry(  # type: ignore[misc]
+    def urlopen_with_retry(
         req: request.Request,
         *,
         timeout: float = 45.0,
         context: ssl.SSLContext | None = None,
+        opener: Any = None,
         max_retries: int = 3,
+        base_backoff: float = 1.5,
+        max_backoff: float = 25.0,
+        max_read_bytes: int | None = None,
+        retryable_statuses: Iterable[int] = (429, 500, 502, 503, 504),
         raise_for_http_error: bool = False,
-        **kwargs: Any,
+        sleep_fn: Callable[[float], Any] | None = None,
+        on_retry: Callable[[int, int, str, float], Any] | None = None,
     ) -> tuple[int, dict[str, str], bytes]:
         last_err: Exception | None = None
         for attempt in range(1, max_retries + 2):
@@ -305,10 +323,27 @@ except ImportError:
                 raise
         raise RuntimeError(f"HTTP 请求失败: {last_err}")
 
-    def build_core_fact_support(*args: Any, **kwargs: Any) -> dict[str, Any]:  # type: ignore[misc]
+    def build_core_fact_support(
+        field_coverage: dict[str, Any],
+        row_counts: dict[str, Any] | None = None,
+        *,
+        contract_status: str = "pass",
+        existing_fact_support: dict[str, Any] | None = None,
+        source_system: str = "",
+        rows_by_table: dict[str, list[dict[str, Any]]] | None = None,
+        return_policy_confirmed: bool = False,
+        blocking_errors: object = None,
+        llm_allowed_scopes: object = None,
+    ) -> dict[str, Any]:
         return {}
 
-    def build_metric_support(*args: Any, **kwargs: Any) -> dict[str, Any]:  # type: ignore[misc]
+    def build_metric_support(
+        fact_support: dict[str, Any] | None,
+        *,
+        contract_status: str = "pass",
+        blocking_errors: object = None,
+        llm_allowed_scopes: object = None,
+    ) -> dict[str, Any]:
         return {}
 
 
@@ -374,21 +409,19 @@ def _beijing_today_iso() -> str:
 
 
 def _configure_console_streams() -> None:
-    """防止 Windows GBK/CP1252 控制台在未设 PYTHONUTF8=1 时输出中文或箭头符号抛 UnicodeEncodeError。"""
+    """防止 Windows GBK/CP1252 控制台在未设 PYTHONUTF8=1 时输出中文或箭头符号抛错。"""
     for stream in (sys.stdout, sys.stderr):
         reconf = getattr(stream, "reconfigure", None)
         if callable(reconf):
-            try:
+            with contextlib.suppress(Exception):
                 reconf(errors="replace")
-            except Exception:
-                pass
 
 
 def _read_stdin_text() -> str:
     """兼容 Windows 无 PYTHONUTF8 时 PowerShell UTF-8 BOM 或 GB18030 管道读取 stdin。"""
     buf = getattr(sys.stdin, "buffer", None)
     if buf is not None:
-        raw_bytes = buf.read()
+        raw_bytes = bytes(buf.read())
         for enc in ("utf-8-sig", "gb18030"):
             try:
                 return raw_bytes.decode(enc)
@@ -398,14 +431,27 @@ def _read_stdin_text() -> str:
     return sys.stdin.read().lstrip("\ufeff")
 
 KEY_FIELDS: dict[str, list[str]] = {
-    "sales": ["order_id", "order_date", "store_id", "store_name", "sku_id", "sku_name", "quantity", "amount"],
+    "sales": [
+        "order_id",
+        "order_date",
+        "store_id",
+        "store_name",
+        "sku_id",
+        "sku_name",
+        "quantity",
+        "amount",
+    ],
     "inventory": ["sku_id", "sku_name", "quantity", "total_value"],
     "stores": ["store_id", "store_name"],
 }
 
 BLOCKED_LLM_SCOPES = ["data_governance_only"]
-WARN_LLM_SCOPES = ["data_governance", "limited_sales_inventory_advice", "confidence_labeled_advice"]
-PASS_LLM_SCOPES = ["sales_analysis", "inventory_analysis", "store_analysis", "confidence_labeled_advice"]
+WARN_LLM_SCOPES = [
+    "data_governance", "limited_sales_inventory_advice", "confidence_labeled_advice",
+]
+PASS_LLM_SCOPES = [
+    "sales_analysis", "inventory_analysis", "store_analysis", "confidence_labeled_advice",
+]
 
 
 # ---------------------------------------------------------------------------
@@ -718,7 +764,11 @@ class HaoBangNiClient:
                     req, timeout=20.0, context=self._ssl_ctx, max_retries=1
                 )
                 resp = json.loads(raw.decode("utf-8", errors="replace"))
-                if isinstance(resp, dict) and resp.get("flag") and isinstance(resp.get("data"), dict):
+                if (
+                    isinstance(resp, dict)
+                    and resp.get("flag")
+                    and isinstance(resp.get("data"), dict)
+                ):
                     new_tok = _clean_text(resp["data"].get("token"))
                     new_rt = _clean_text(resp["data"].get("refreshToken"))
                     if new_tok:
@@ -855,13 +905,13 @@ class HaoBangNiClient:
             if isinstance(data.get("summary"), dict) and not summary:
                 summary = data["summary"]
             raw_list = data.get("list")
-            batch = [r for r in raw_list if isinstance(r, dict)] if isinstance(raw_list, list) else []
+            batch = (
+                [r for r in raw_list if isinstance(r, dict)] if isinstance(raw_list, list) else []
+            )
             raw_total = data.get("total")
             if raw_total is not None:
-                try:
+                with contextlib.suppress(TypeError, ValueError):
                     declared_total = max(declared_total, int(raw_total))
-                except (TypeError, ValueError):
-                    pass
             if not batch:
                 break
             fp = page_fingerprint_sha256(batch)
@@ -883,19 +933,23 @@ class HaoBangNiClient:
                 break
             if declared_total > 0 and len(rows) >= declared_total:
                 break
-            # 若首页实际吐出条数小于请求 page_size 且仍有后续页，记录真实页长；若未超总量且不足页长则已到尾页
+            # 若首页实际吐出条数小于请求 page_size 且仍有后续页，记录真实页长；
+            # 若未超总量且不足页长则已到尾页
             if page_no == 1 and len(batch) < eff_size and declared_total > len(batch):
                 eff_size = len(batch)
             elif len(batch) < eff_size and declared_total <= 0:
                 break
         else:
-            if declared_total > len(rows) or (declared_total <= 0 and len(rows) >= eff_max_pages * eff_size):
+            over_declared = declared_total > len(rows)
+            hit_cap = declared_total <= 0 and len(rows) >= eff_max_pages * eff_size
+            if over_declared or hit_cap:
                 truncated = True
                 if warnings_list is not None:
                     record_module_warning(
                         warnings_list,
                         "pagination_truncated",
-                        f"{path} 达到最大页数上限 {eff_max_pages}（已拉 {len(rows)}/{declared_total}），请缩短日期窗口",
+                        f"{path} 达到最大页数上限 {eff_max_pages}"
+                        f"（已拉 {len(rows)}/{declared_total}），请缩短日期窗口",
                         secrets=self.secret_values(),
                     )
 
@@ -940,10 +994,13 @@ class HaoBangNiClient:
     ) -> tuple[list[dict[str, Any]], int]:
         """按日期分片拉取并在超页截断/翻页循环/瞬态超时时自动二分切段（7天→3天→1天）。
 
-        保证长历史窗口（90天/365天/730天）不会因单周爆量而被静默截断，同时可选支持 `--resume` 断点续拉。
+        保证长历史窗口（90天/365天/730天）不会因单周爆量而被静默截断，
+        同时可选支持 `--resume` 断点续拉。
         返回 `(all_rows, bisection_count)`。
         """
-        initial_chunks = list(iter_date_chunks(start_date, end_date, chunk_days=max(1, int(chunk_days))))
+        initial_chunks = iter_date_chunks(
+            start_date, end_date, chunk_days=max(1, int(chunk_days))
+        )
         pending: list[tuple[str, str]] = list(reversed(initial_chunks))
         all_rows: list[dict[str, Any]] = []
         bisections = 0
@@ -1110,11 +1167,9 @@ def _is_subtotal_row(row: dict[str, Any], *, required_code_key: str) -> bool:
     gcode = _clean_code(row.get(required_code_key))
     if not bdate or not gcode:
         return True
-    if not _clean_text(row.get("id")) and not _clean_text(
+    return not _clean_text(row.get("id")) and not _clean_text(
         row.get("salesFlowBillType") or row.get("billType")
-    ):
-        return True
-    return False
+    )
 
 
 def transform_stores(raw_customers: list[dict[str, Any]]) -> list[dict[str, str]]:
@@ -1214,8 +1269,14 @@ def transform_inventory(
         if qty is None:
             continue
         avail = _to_dec(r.get("usableNum"))
-        cost_price = _to_dec(r.get("costPrice") if r.get("costPrice") not in (None, "") else r.get("costTaxPrice"))
-        cost_amount = _to_dec(r.get("costAmount") if r.get("costAmount") not in (None, "") else r.get("costTaxAmount"))
+        raw_cost_price = r.get("costPrice")
+        cost_price = _to_dec(
+            raw_cost_price if raw_cost_price not in (None, "") else r.get("costTaxPrice")
+        )
+        raw_cost_amount = r.get("costAmount")
+        cost_amount = _to_dec(
+            raw_cost_amount if raw_cost_amount not in (None, "") else r.get("costTaxAmount")
+        )
 
         # 严格校验单价 × 数量 与库存总额 1 分钱守恒；如源单价四舍五入产生 >0.015 偏差，
         # 仅保留精确 total_value 让下游精确反推 total_value / qty，杜绝 cost_conflict！
@@ -1408,7 +1469,9 @@ def transform_sales(
             out_cost_amount = "0.00"
             out_cost_price = "0.00"
         elif is_return:
-            ret_ca: Decimal | None = abs(cost_amount) if (cost_amount is not None and cost_amount != 0) else None
+            ret_ca: Decimal | None = (
+                abs(cost_amount) if (cost_amount is not None and cost_amount != 0) else None
+            )
             if ret_ca is None and tax_amount is not None and profit_amount is not None:
                 derived_ret = (tax_amount - profit_amount).quantize(
                     Decimal("0.01"), rounding=ROUND_HALF_UP
@@ -1417,9 +1480,14 @@ def transform_sales(
                     ret_ca = abs(derived_ret)
             if ret_ca is not None and (ret_ca > 0 or (tax_amount is not None and tax_amount == 0)):
                 out_cost_amount = _fmt_yuan(ret_ca)
-                if cost_price is not None and cost_price > 0 and qty is not None and abs(qty) > 0:
-                    if abs(_to_cents(abs(qty) * cost_price) - _to_cents(ret_ca)) <= 1:
-                        out_cost_price = _fmt_price(cost_price)
+                if (
+                    cost_price is not None
+                    and cost_price > 0
+                    and qty is not None
+                    and abs(qty) > 0
+                    and abs(_to_cents(abs(qty) * cost_price) - _to_cents(ret_ca)) <= 1
+                ):
+                    out_cost_price = _fmt_price(cost_price)
 
         # 三态铁律：salesFlowReport 全量覆盖当日发货/退货/折扣，所有进入正向分支的行均标 0.00/0
         ret_amt_col = "" if is_negative_flow else "0.00"
@@ -1428,6 +1496,7 @@ def transform_sales(
         category = _clean_text(r.get("goodsCategoryName")) or gmeta.get("category", "")
         brand = _clean_text(r.get("brandName")) or gmeta.get("brand", "")
         is_promo = _clean_text(r.get("isPromotion"))
+        is_promo_row = is_promo in {"1", "true", "True"}
 
         out.append(
             {
@@ -1440,11 +1509,17 @@ def transform_sales(
                 "category": category,
                 "brand": brand,
                 "quantity": _fmt_qty(qty) if qty is not None else "",
-                "unit_price": _fmt_price(tax_price) if (tax_price is not None and not is_discount) else "",
+                "unit_price": (
+                    _fmt_price(tax_price) if (tax_price is not None and not is_discount) else ""
+                ),
                 "cost_price": out_cost_price,
                 "amount": _fmt_yuan(tax_amount) if tax_amount is not None else "",
                 "cost_amount": out_cost_amount,
-                "gross_profit": _fmt_yuan(profit_amount) if (profit_amount is not None and not is_discount) else "",
+                "gross_profit": (
+                    _fmt_yuan(profit_amount)
+                    if (profit_amount is not None and not is_discount)
+                    else ""
+                ),
                 "delivery_cost": "",
                 "promotion_cost": "",
                 "origin_order_no": doc_no,
@@ -1452,8 +1527,9 @@ def transform_sales(
                 "salesman_name": _clean_text(r.get("salesUserName")),
                 "deliver_id": "",
                 "deliver_name": "",
-                "business_attr": "CX" if is_promo in {"1", "true", "True"} else "SX",
-                "business_attr_name": _clean_text(r.get("salesTypeName")) or ("促销" if is_promo in {"1", "true", "True"} else "常规"),
+                "business_attr": "CX" if is_promo_row else "SX",
+                "business_attr_name": _clean_text(r.get("salesTypeName"))
+                or ("促销" if is_promo_row else "常规"),
                 "area_id": _clean_code(r.get("salesAreaId")),
                 "area_name": _clean_text(r.get("salesAreaName")),
                 "warehouse": _clean_text(r.get("storageName")),
@@ -1490,7 +1566,8 @@ def transform_sales(
 
     if header_disambiguated > 0 and warnings_list is not None:
         warnings_list.append(
-            f"sales_header_disambiguated: {header_disambiguated} 行同单号跨日期/客户已自动加后缀隔离"
+            f"sales_header_disambiguated: {header_disambiguated} "
+            "行同单号跨日期/客户已自动加后缀隔离"
         )
     stats = {
         "rows_out": len(out),
@@ -1646,7 +1723,9 @@ def _extract_ar_from_bills(
         if bill_ymd:
             age_days = (snap_dt - date.fromisoformat(bill_ymd)).days
         else:
-            age_days = _parse_int_opt(_ci_get(bill, "agingDays", "arDays", "accountDays", "billDays"))
+            age_days = _parse_int_opt(
+                _ci_get(bill, "agingDays", "arDays", "accountDays", "billDays")
+            )
 
         if age_days is None or age_days < 0:
             bu += amt_c
@@ -1882,8 +1961,10 @@ def _extract_ar_from_analysis(
         }
 
     # 2) 合同逾期对齐：
-    #    - 若显式核实 overdueamount == 0 且 (normal == receivable 或 receivable == 0)，则 4 档精确 0.00；
-    #    - 若 overdueamount > 0，仅在存在精确无跨档逾期子桶（1-30/31-60/61+）且总和等于 overdueamount 时落盘；
+    #    - 若显式核实 overdueamount == 0 且 (normal == receivable 或 receivable == 0)，
+    #      则 4 档精确 0.00；
+    #    - 若 overdueamount > 0，仅在存在精确无跨档逾期子桶（1-30/31-60/61+）
+    #      且总和等于 overdueamount 时落盘；
     #      否则留空（overdue_source='missing'），绝不填 0.00 误导逾期总额为 0！
     max_allowed = max(bal_cents, 0) + (
         _to_cents(Decimal(aging_out["credit_balance"])) if aging_out is not None else 0
@@ -1898,7 +1979,7 @@ def _extract_ar_from_analysis(
                 or (rec_c == 0)
                 or (bal_cents <= 0)
             )
-            if verified_zero and 0 <= max_allowed:
+            if verified_zero and max_allowed >= 0:
                 overdue_out = {
                     "overdue_1_30": "0.00",
                     "overdue_31_60": "0.00",
@@ -2108,17 +2189,24 @@ def transform_payables(
     """supplierPayableReport + supplierPayableDueReport (+ 可选逐单到期) → 标准 payables.csv。
 
     严格遵守 std_ap_snapshots 守恒约束：
-    - `balance` = 净应付（`apReport.payableAmount` = 应付金额减余额，正=净欠供应商，负=净预付）；
+    - `balance` = 净应付（`apReport.payableAmount` = 应付金额减余额，正=净欠供应商，
+      负=净预付）；
     - 仅当 `apDue.payableAmount >= 0`、`apReport.balance >= 0` 且
-      `cents(payable) - cents(prepayment) == cents(balance)` 严格相等时才同时写入 `payable` 与 `prepayment`；
-    - 到期节奏五档仅在以下两种严格可证明情形写入（否则全部留空，maturity_source='missing'，绝不臆造 0 元到期桶）：
+      `cents(payable) - cents(prepayment) == cents(balance)` 严格相等时
+      才同时写入 `payable` 与 `prepayment`；
+    - 到期节奏五档仅在以下两种严格可证明情形写入
+      （否则全部留空，maturity_source='missing'，绝不臆造 0 元到期桶）：
       1) 逐单应付明细每笔正余额均有明确到期日，且五档之和分分等于 `payable`；
-      2) `apDue` 显式核实 `normalAmount == 0` 且 `overDueAmount == payable`（含全额已超期或纯预付零应付场景）。
+      2) `apDue` 显式核实 `normalAmount == 0` 且 `overDueAmount == payable`
+      （含全额已超期或纯预付零应付场景）。
     """
     snap_dt = date.fromisoformat(snapshot_date[:10])
     due_by_code: dict[str, dict[str, Any]] = {}
     for d in raw_ap_due:
-        key = _clean_code(d.get("supplierCode") or d.get("supplierId")) or _clean_text(d.get("supplierName"))
+        key = (
+            _clean_code(d.get("supplierCode") or d.get("supplierId"))
+            or _clean_text(d.get("supplierName"))
+        )
         if key:
             due_by_code[key] = d
 
@@ -2238,7 +2326,8 @@ def transform_payments(raw_collections: list[dict[str, Any]]) -> list[dict[str, 
         acct_name = _clean_text(r.get("bankName") or r.get("collectionTypeName"))
         posted_at = _clean_text(r.get("auditTime") or r.get("createTime")) or f"{bdate} 18:00:00"
         if not doc_no:
-            doc_no = f"PAY-{bdate}-{_sha1_hex(f'{bdate}|{cust_code}|{cust_name}|{acct_name}|{amt}')[:10]}"
+            digest = _sha1_hex(f"{bdate}|{cust_code}|{cust_name}|{acct_name}|{amt}")
+            doc_no = f"PAY-{bdate}-{digest[:10]}"
 
         out.append(
             {
@@ -2267,7 +2356,8 @@ def transform_purchases(
     *,
     goods_index: dict[str, dict[str, str]],
 ) -> list[dict[str, str]]:
-    """purchaseArrivalFlowReport → 标准 purchases.csv（进货单 + 采购退货验收单，剔除小计与期初）。"""
+    """purchaseArrivalFlowReport → 标准 purchases.csv
+    （进货单 + 采购退货验收单，剔除小计与期初）。"""
     out: list[dict[str, str]] = []
     seen_ids: set[str] = set()
     for r in raw_purchases:
@@ -2589,10 +2679,8 @@ def build_summary_report(
 def _remove_stale_csv(out_dir: Path, filename: str) -> None:
     target = out_dir / filename
     if target.is_file():
-        try:
+        with contextlib.suppress(OSError):
             target.unlink()
-        except OSError:
-            pass
 
 
 def run_fetch(
@@ -2624,11 +2712,21 @@ def run_fetch(
         # 只读连通性预检：对三大核心接口各探 1 行，零落盘
         probe_counts: dict[str, int] = {}
         for label, path, body in (
-            ("sales_flow", SALES_FLOW_PATH, {"startDate": start_date, "endDate": end_date, "page": 1, "rows": 1}),
+            (
+                "sales_flow",
+                SALES_FLOW_PATH,
+                {"startDate": start_date, "endDate": end_date, "page": 1, "rows": 1},
+            ),
             (
                 "inventory",
                 STOCK_STATS_PATH,
-                {"groupCols": [], "goodsStatusList": ["0", "1", "2"], "isSave": 0, "page": 1, "rows": 1},
+                {
+                    "groupCols": [],
+                    "goodsStatusList": ["0", "1", "2"],
+                    "isSave": 0,
+                    "page": 1,
+                    "rows": 1,
+                },
             ),
             ("stores", CUSTOMER_INFO_PATH, {"page": 1, "rows": 1}),
         ):
@@ -2738,7 +2836,9 @@ def run_fetch(
     # 4. 销售明细/退货/折扣（核心表 sales.csv，按日期自适应二分防截断/超时）
     chunks_count = len(iter_date_chunks(start_date, end_date, chunk_days=eff_chunk_days))
     print(
-        f"[好帮你] 4/9 正在按 {eff_chunk_days} 天切段拉取销售流水（{start_date} ~ {end_date}，初始 {chunks_count} 段，支持超页自适应二分）→ sales.csv ...",
+        f"[好帮你] 4/9 正在按 {eff_chunk_days} 天切段拉取销售流水"
+        f"（{start_date} ~ {end_date}，初始 {chunks_count} 段，支持超页自适应二分）"
+        "→ sales.csv ...",
         file=sys.stderr,
     )
     raw_sales_all, sales_bisections = client.fetch_date_range_adaptive(
@@ -2766,19 +2866,28 @@ def run_fetch(
     try:
         sr_resp = client.post_json(
             SALES_REPORT_PATH,
-            {"startDate": start_date, "endDate": end_date, "groupCols": [], "page": 1, "rows": 1},
+            {
+                "startDate": start_date,
+                "endDate": end_date,
+                "groupCols": [],
+                "page": 1,
+                "rows": 1,
+            },
         )
         sr_sum = (sr_resp.get("data") or {}).get("summary") or {}
         official_sales = _to_dec(sr_sum.get("salesAmount"))
         fetched_sales = _to_dec(sales_stats["net_amount"])
         if official_sales is not None and official_sales != 0 and fetched_sales is not None:
             ratio = float(
-                (fetched_sales / official_sales).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
+                (fetched_sales / official_sales).quantize(
+                    Decimal("0.000001"), rounding=ROUND_HALF_UP
+                )
             )
             reconciliation["sales_vs_official_ratio"] = ratio
             if abs(ratio - 1.0) > 0.01:
                 warnings_list.append(
-                    f"sales_reconciliation_drift: 销售流水净额与官方销售汇总比值={ratio:.4f}，请与财务核对"
+                    f"sales_reconciliation_drift: 销售流水净额与官方销售汇总比值={ratio:.4f}，"
+                    "请与财务核对"
                 )
     except Exception as exc:
         record_module_warning(
@@ -2797,7 +2906,10 @@ def run_fetch(
     extra_counts: dict[str, int] = {}
     if not skip_extended:
         # 5. 客户应收快照 + 可选账龄/逾期明细 → receivables.csv
-        print("[好帮你] 5/9 正在拉取客户应收快照与账龄/逾期明细 → receivables.csv ...", file=sys.stderr)
+        print(
+            "[好帮你] 5/9 正在拉取客户应收快照与账龄/逾期明细 → receivables.csv ...",
+            file=sys.stderr,
+        )
         try:
             raw_ar, _, _ = client.fetch_all_pages(
                 AR_REPORT_PATH,
@@ -2939,7 +3051,10 @@ def run_fetch(
             )
 
         # 7. 客户收款与采购流水 → payments.csv & purchases.csv
-        print("[好帮你] 7/9 正在拉取客户收款与采购进货流水 → payments.csv / purchases.csv ...", file=sys.stderr)
+        print(
+            "[好帮你] 7/9 正在拉取客户收款与采购进货流水 → payments.csv / purchases.csv ...",
+            file=sys.stderr,
+        )
         try:
             raw_col_all, col_bisections = client.fetch_date_range_adaptive(
                 COLLECTION_ORDERS_PATH,
@@ -3148,19 +3263,30 @@ def _load_runtime_creds(args: argparse.Namespace) -> tuple[str, str, str, str, i
                 fetch_days = int(days_in)
 
     if not base_url:
-        raise ValueError("缺少好帮你系统地址（请通过 --host、SMB_ERP_HOST、--config 或交互输入提供）")
+        raise ValueError(
+            "缺少好帮你系统地址（请通过 --host、SMB_ERP_HOST、--config 或交互输入提供）"
+        )
     if not username or not password:
-        raise ValueError("缺少好帮你登录账号或密码（请通过终端无回显交互、--creds-stdin 或 --config 提供）")
+        raise ValueError(
+            "缺少好帮你登录账号或密码（请通过终端无回显交互、--creds-stdin 或 --config 提供）"
+        )
     return base_url, username, password, device_id, max(1, fetch_days)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="好帮你 D 系列（浙江奋德 ERP）只读自动拉数脚本（产出标准 9 表 CSV + summary.json）"
+        description="好帮你 D 系列（浙江奋德 ERP）只读自动拉数脚本"
+        "（产出标准 9 表 CSV + summary.json）"
     )
-    parser.add_argument("--config", default="", help="临时或本地 JSON 配置文件路径（含 haobangni 节）")
-    parser.add_argument("--host", default="", help="好帮你系统根地址（如 http://xxx:8001 或 https://xxx）")
-    parser.add_argument("--account", default="", help="好帮你登录账号（明文密码绝不接受命令行参数）")
+    parser.add_argument(
+        "--config", default="", help="临时或本地 JSON 配置文件路径（含 haobangni 节）"
+    )
+    parser.add_argument(
+        "--host", default="", help="好帮你系统根地址（如 http://xxx:8001 或 https://xxx）"
+    )
+    parser.add_argument(
+        "--account", default="", help="好帮你登录账号（明文密码绝不接受命令行参数）"
+    )
     parser.add_argument("--creds-stdin", action="store_true", help="从 stdin 读取 JSON 凭据对象")
     parser.add_argument("--interactive", action="store_true", help="强制开启终端交互引导输入")
     parser.add_argument(
@@ -3171,12 +3297,34 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--days", type=int, default=None, help="拉取最近 N 天数据（默认 30）")
     parser.add_argument("--start-date", default="", help="开始日期 YYYY-MM-DD（优先于 --days）")
     parser.add_argument("--end-date", default="", help="结束日期 YYYY-MM-DD（默认今日）")
-    parser.add_argument("--dry-run", action="store_true", help="仅做登录与核心三表只读连通性预检，不落盘")
-    parser.add_argument("--skip-extended", action="store_true", help="仅拉取核心三表（跳过应收/应付/回款/采购/费用/盘盈盘亏）")
-    parser.add_argument("--chunk-days", type=int, default=DATE_CHUNK_DAYS, help="日期分片初始天数（默认 7；超页/超时时自动二分至 3天→1天）")
-    parser.add_argument("--max-pages", type=int, default=DEFAULT_MAX_PAGES, help="单分片最大翻页上限（默认 500，触达且可拆分时自动二分）")
-    parser.add_argument("--resume", action="store_true", help="启用断点续拉（长历史窗口中断后重跑复用已完成分片，完成后自动清理缓存）")
-    parser.add_argument("--timeout", type=float, default=45.0, help="单次 HTTP 请求超时秒数（默认 45）")
+    parser.add_argument(
+        "--dry-run", action="store_true", help="仅做登录与核心三表只读连通性预检，不落盘"
+    )
+    parser.add_argument(
+        "--skip-extended",
+        action="store_true",
+        help="仅拉取核心三表（跳过应收/应付/回款/采购/费用/盘盈盘亏）",
+    )
+    parser.add_argument(
+        "--chunk-days",
+        type=int,
+        default=DATE_CHUNK_DAYS,
+        help="日期分片初始天数（默认 7；超页/超时时自动二分至 3天→1天）",
+    )
+    parser.add_argument(
+        "--max-pages",
+        type=int,
+        default=DEFAULT_MAX_PAGES,
+        help="单分片最大翻页上限（默认 500，触达且可拆分时自动二分）",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="启用断点续拉（长历史窗口中断后重跑复用已完成分片，完成后自动清理缓存）",
+    )
+    parser.add_argument(
+        "--timeout", type=float, default=45.0, help="单次 HTTP 请求超时秒数（默认 45）"
+    )
     return parser
 
 
@@ -3219,7 +3367,17 @@ def main(argv: list[str] | None = None) -> int:
             max_pages=max(1, int(args.max_pages)),
             resume=bool(args.resume),
         )
-        print(json.dumps({"ok": True, "system_id": SOURCE_SYSTEM, "out_dir": str(out_dir), "summary": result}, ensure_ascii=False))
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "system_id": SOURCE_SYSTEM,
+                    "out_dir": str(out_dir),
+                    "summary": result,
+                },
+                ensure_ascii=False,
+            )
+        )
         return 0
     except (ValueError, FileNotFoundError, ReadOnlyGuardError, RuntimeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

@@ -50,7 +50,13 @@ def test_unavailable_target(target):
         actual_cents=100, target_cents=target, remaining_days=2, recent_7d_daily_cents=100
     )
     assert (
-        not result.achieved and result.completion_pct is None and result.pace_hint == "unavailable"
+        not result.achieved
+    )
+    assert (
+        result.completion_pct is None
+    )
+    assert (
+        result.pace_hint == "unavailable"
     )
 
 
@@ -76,6 +82,7 @@ vm.createContext(api);
 vm.runInContext(section(tp,'el','fmtBps')+section(tp,'progressText','makeKpiCard')
  +section(tp,'buildSalesView','prettyBrandScope')
  +section(m,'renderMobileTargetProfitFallback','applyTheme')
+ +section(finance,'clearEl','applyServerDemoMode')
  +section(finance,'fmtCents','disclosuresHtml')+section(finance,'renderRebateTiers','drawRebateChart'),api);
 api.UI=()=>({el:node,fmtYuan:api.fmtYuan});
 const controls=JSON.parse(fs.readFileSync(0,'utf8')).map(g=>{
@@ -85,9 +92,11 @@ const controls=JSON.parse(fs.readFileSync(0,'utf8')).map(g=>{
   api.renderMobileTargetProfitFallback(mgmt,{availability:{status:'ready'},data:{brands:[g]}});
   return [pc,mobile,mgmt].map(n=>({text:view(n).join(" "),classes:style(n)}));
 });
-const rebate=api.renderRebateTiers({ranked_results:[{brand:"饮品",protocol_basis:'erp_net_sales',
+const rebateNode=api.renderRebateTiers({ranked_results:[{
+  brand:"饮品",protocol_basis:'erp_net_sales',
   reference_only:true,status:'pending_verification',known_sales_cents:10000,
   sales_range_cents:[6000,10000],rebate_range_cents:[0,500],recommendation:"待核"}]});
+const rebate=typeof rebateNode==='string'?rebateNode:view(rebateNode).join(" ");
 console.log(JSON.stringify({controls,rebate}));
 """
 
@@ -127,7 +136,8 @@ def test_recorded_components():
                 i in (3, 4)
             )
             if i in (0, 1, 2, 5):
-                assert "未达标" in rendered and "100%" not in rendered
+                assert "未达标" in rendered
+                assert "100%" not in rendered
                 assert ("501.00", "500.00", "0.01", "", "", "100,000.00")[i] in rendered
             if i >= 6:
                 assert ["实绩待核", "目标无效", "未设目标"][i - 6] in rendered

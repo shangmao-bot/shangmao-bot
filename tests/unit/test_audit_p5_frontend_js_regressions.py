@@ -38,9 +38,12 @@ def test_p5_target_profit_js_ime_and_modal_regressions() -> None:
         encoding="utf-8"
     )
     assert "tp-brand-table-host" in src
-    assert "compositionstart" in src and "compositionend" in src and "isComposing" in src
+    assert "compositionstart" in src
+    assert "compositionend" in src
+    assert "isComposing" in src
     assert "renderBrandTableArea" in src
-    assert "fee_counterparty" in src and "std_source" in src
+    assert "fee_counterparty" in src
+    assert "std_source" in src
 
     node_script = r"""
 const fs = require("fs");

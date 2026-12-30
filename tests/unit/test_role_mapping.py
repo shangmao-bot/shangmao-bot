@@ -23,5 +23,5 @@ def test_sales_maps_to_restricted_db_role() -> None:
     "role", ["", "Boss", "SALES", "root", "superuser", "smb_staff", "owner", "销售"]
 )
 def test_unknown_roles_are_rejected(role: str) -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="未知业务角色"):
         db_role_for(role)

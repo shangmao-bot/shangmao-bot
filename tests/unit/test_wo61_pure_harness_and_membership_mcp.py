@@ -178,7 +178,9 @@ def test_ed25519_membership_activation_expiry_toggle_and_private_perms(
         enabled=False,
         config_dir=tmp_path,
     )
-    assert paused.status == "active" and paused.enabled is False and paused.mcp_mounted is False
+    assert paused.status == "active"
+    assert paused.enabled is False
+    assert paused.mcp_mounted is False
     assert paused.expires_date == "2028-12-31"
 
     resumed = M.set_expert_membership_enabled(
@@ -187,7 +189,8 @@ def test_ed25519_membership_activation_expiry_toggle_and_private_perms(
         enabled=True,
         config_dir=tmp_path,
     )
-    assert resumed.status == "active" and resumed.mcp_mounted is True
+    assert resumed.status == "active"
+    assert resumed.mcp_mounted is True
 
     # 5) 超过到期日自动判为 expired 且不再挂载专家 MCP
     expired_view = M.resolve_expert_membership_view(
@@ -248,7 +251,8 @@ def test_remote_membership_verify_legacy_requires_migration_and_zero_egress(
     assert seen_verify == [
         {"subscription_code": "XJX-SUB-2026-ABCD-8899", "client_mode": "membership_mcp_v1"}
     ]
-    assert remote_view.status == "active" and remote_view.mcp_mounted is True
+    assert remote_view.status == "active"
+    assert remote_view.mcp_mounted is True
     assert remote_view.expires_date == "2027-11-30"
 
     # 3) SMB_ZERO_EGRESS 开启时立即禁用专家会员 MCP 并阻断激活
@@ -310,8 +314,10 @@ def test_expert_mcp_zero_pii_sanitization_role_boundaries_and_calculators(
             "address": "建设路88号",
         },
     )
-    assert "customer_name" not in cleaned and "address" not in cleaned
-    assert cleaned["return_rate_pct"] == 23.0 and cleaned["gross_margin_pct"] == -2.0
+    assert "customer_name" not in cleaned
+    assert "address" not in cleaned
+    assert cleaned["return_rate_pct"] == 23.0
+    assert cleaned["gross_margin_pct"] == -2.0
 
     # 3) 三大专家 MCP 工具执行与角色隔离
     diag = M.execute_expert_membership_mcp_tool(

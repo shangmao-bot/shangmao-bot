@@ -655,7 +655,8 @@ def test_credit_scenario_and_knowledge_thresholds_keep_evidence_domains() -> Non
         == 0
     )
     bad_claim = H.bind_and_mask_text("本公司实际退货率 4.5%。", pack)
-    assert bad_claim.masked_count == 1 and "4.5" not in bad_claim.text
+    assert bad_claim.masked_count == 1
+    assert "4.5" not in bad_claim.text
 
 
 def _domain_args(derived_from: dict[str, Any]) -> dict[str, Any]:
@@ -775,7 +776,7 @@ def test_scenario_numbers_are_decimal_and_json_safe(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("visits", ["4.5", 0, 32, "abc", True])
 def test_scenario_monthly_visits_must_be_bounded_integer(visits: Any) -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="monthly_visits"):
         M.sanitize_expert_mcp_arguments(
             "expert_mcp_store_breakeven_and_sku_btkq",
             {"scenario_input": {"monthly_visits": visits}},
@@ -784,7 +785,7 @@ def test_scenario_monthly_visits_must_be_bounded_integer(visits: Any) -> None:
 
 @pytest.mark.parametrize("cost", ["abc", 0, -1, 5001, True])
 def test_scenario_cost_rejects_invalid_or_out_of_range_values(cost: Any) -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="visit_delivery_cost_yuan"):
         M.sanitize_expert_mcp_arguments(
             "expert_mcp_store_breakeven_and_sku_btkq",
             {"scenario_input": {"visit_delivery_cost_yuan": cost}},

@@ -306,7 +306,8 @@ def test_clock_rollback_blocks_view_and_activation_while_tolerance_allows(
     priv, _pub = _install_membership_key(monkeypatch)
     ticket = _make_ticket(priv, OFFICIAL_MEMBERSHIP_KEY_ID)
     view = _activate(ticket, tmp_path)
-    assert view.status == "active" and view.mcp_mounted is True
+    assert view.status == "active"
+    assert view.mcp_mounted is True
 
     hwm_path = M._clock_hwm_path(TID, tmp_path)
     assert hwm_path.is_file()
@@ -319,7 +320,8 @@ def test_clock_rollback_blocks_view_and_activation_while_tolerance_allows(
         config_dir=tmp_path,
         now_dt=NOW - timedelta(seconds=300),
     )
-    assert within.status == "active" and within.mcp_mounted is True
+    assert within.status == "active"
+    assert within.mcp_mounted is True
 
     # 回拨超过 300s：离线票据立刻失效（Fail-Closed），且开关切换同步拒绝
     rolled = M.resolve_expert_membership_view(
@@ -550,6 +552,9 @@ def test_remote_call_signs_ed25519_request_and_marks_untrusted_advisory(
     _priv, pub_b64, _fp = CA.ensure_local_ed25519_keypair(
         CA._ed25519_key_path(TID, tmp_path)
     )
+    key_path = CA._ed25519_key_path(TID, tmp_path)
+    assert key_path.is_file()
+    assert CA.ensure_local_ed25519_keypair(key_path)[1] == pub_b64
     seen_requests: list[httpx.Request] = []
 
     def _handler(request: httpx.Request) -> httpx.Response:

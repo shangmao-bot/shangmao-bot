@@ -227,7 +227,8 @@ def test_full_chain_connector_to_cockpit_and_rls(seed, monkeypatch, tmp_path: Pa
         headers={**hdr, "X-SMB-CSRF": "1"},
         json={"rule_spec": cand["rule_spec"], "sample_size": 5},
     )
-    assert pv.status_code == 200 and pv.json()["matched_count"] == 1
+    assert pv.status_code == 200
+    assert pv.json()["matched_count"] == 1
     cr = fin_client.post(
         "/api/workbench/ontology/confirm-rule",
         headers={**hdr, "X-SMB-CSRF": "1"},
@@ -237,7 +238,8 @@ def test_full_chain_connector_to_cockpit_and_rls(seed, monkeypatch, tmp_path: Pa
             "evidence": "财务确认CK前缀关联",
         },
     )
-    assert cr.status_code == 200 and cr.json()["confirmed_count"] == 1
+    assert cr.status_code == 200
+    assert cr.json()["confirmed_count"] == 1
 
     # 解挂生效后净销售额精确为 10000 + 12000 = 22000 分，且 /d 单次链接有效、二次 410
     ov = fin_client.get(

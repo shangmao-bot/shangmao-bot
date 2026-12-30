@@ -20,7 +20,7 @@
 from __future__ import annotations
 
 import subprocess
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -417,9 +417,9 @@ def test_bitemporal_as_known_at_prevents_future_knowledge_leakage(
         s.commit()
 
     biz_day = date(2026, 3, 10)
-    known_mar10 = datetime(2026, 3, 10, 23, 59, 59, tzinfo=timezone.utc)
-    known_mar21 = datetime(2026, 3, 21, 12, 0, 0, tzinfo=timezone.utc)
-    known_mar26 = datetime(2026, 3, 26, 12, 0, 0, tzinfo=timezone.utc)
+    known_mar10 = datetime(2026, 3, 10, 23, 59, 59, tzinfo=UTC)
+    known_mar21 = datetime(2026, 3, 21, 12, 0, 0, tzinfo=UTC)
+    known_mar26 = datetime(2026, 3, 26, 12, 0, 0, tzinfo=UTC)
 
     with as_role(t, "boss-1", "boss") as s:
         # 1) 站在 3 月 10 日认知视角：
@@ -616,7 +616,8 @@ def test_claude_r1_p0_and_p1_regression_locks(admin_engine, as_role, tmp_path: P
         imp1 = import_jsonl_events_to_pg(s, t, jpath)
         assert imp1["imported"] == 1
         imp2 = import_jsonl_events_to_pg(s, t, jpath)
-        assert imp2["imported"] == 0 and imp2["skipped_existing"] == 1
+        assert imp2["imported"] == 0
+        assert imp2["skipped_existing"] == 1
         s.commit()
 
         # P0-4: export-events 目标已存在时拒绝静默覆盖
@@ -827,7 +828,10 @@ def test_plan_a_launch_blockers_rls_timeout_preview_and_v14_bridge(
             )
             or 0
         )
-        assert pol_cnt == 12, f"期望 12 条 SETOF 策略（含 0039 std_customers），实际 {pol_cnt}"
+        assert pol_cnt == 13, (
+            f"期望 13 条 SETOF 策略（含 0039 std_customers 与 0046 rpt_daily_store_sales），"
+            f"实际 {pol_cnt}"
+        )
 
         owner_rows = s.execute(
             text(
@@ -846,7 +850,8 @@ def test_plan_a_launch_blockers_rls_timeout_preview_and_v14_bridge(
     # 2) 0029 迁移门禁在非 SUPERUSER / 非 BYPASSRLS 账号下必须 fail-loud 阻断
     mig_0029_path = repo_root / "migrations" / "versions" / "0029_sales_rls_source_cutover.py"
     spec_0029 = importlib.util.spec_from_file_location("_test_mig_0029", mig_0029_path)
-    assert spec_0029 is not None and spec_0029.loader is not None
+    assert spec_0029 is not None
+    assert spec_0029.loader is not None
     mod_0029 = importlib.util.module_from_spec(spec_0029)
     spec_0029.loader.exec_module(mod_0029)
     with admin_engine.connect() as conn:
@@ -946,7 +951,8 @@ def test_plan_a_launch_blockers_rls_timeout_preview_and_v14_bridge(
 
     bridge_path = repo_root / "scripts" / "reconcile_alembic_public_v14.py"
     spec_br = importlib.util.spec_from_file_location("_test_bridge_v14", bridge_path)
-    assert spec_br is not None and spec_br.loader is not None
+    assert spec_br is not None
+    assert spec_br.loader is not None
     mod_br = importlib.util.module_from_spec(spec_br)
     sys.modules[spec_br.name] = mod_br
     spec_br.loader.exec_module(mod_br)
@@ -991,7 +997,8 @@ def test_plan_a_launch_blockers_rls_timeout_preview_and_v14_bridge(
     bpt_path = repo_root / "scripts" / "build_public_tree.py"
     if bpt_path.is_file():
         spec_bpt = importlib.util.spec_from_file_location("_test_bpt", bpt_path)
-        assert spec_bpt is not None and spec_bpt.loader is not None
+        assert spec_bpt is not None
+        assert spec_bpt.loader is not None
         mod_bpt = importlib.util.module_from_spec(spec_bpt)
         spec_bpt.loader.exec_module(mod_bpt)
 
@@ -1158,7 +1165,7 @@ def test_real_alembic_0026_legacy_self_heal_and_main_0027_upgrade_path(
                     or 0
                 )
                 assert fn_cnt == 6
-                assert pol_cnt == 12
+                assert pol_cnt == 13
         finally:
             tmp_eng.dispose()
     finally:

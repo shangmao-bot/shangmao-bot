@@ -217,7 +217,10 @@ def test_runner_hot_cache_and_env_resolution_isolation(
     _TABULAR_RUNNER_CACHE.clear()
     c1, b1, r1 = load_local_diag_client(None)
     c2, b2, r2 = load_local_diag_client(None)
-    assert r1 is None and r2 is None and b1 is not None and b2 is not None
+    assert r1 is None
+    assert r2 is None
+    assert b1 is not None
+    assert b2 is not None
     assert c1._tabular_runner is not None
     assert c1._tabular_runner is c2._tabular_runner
 

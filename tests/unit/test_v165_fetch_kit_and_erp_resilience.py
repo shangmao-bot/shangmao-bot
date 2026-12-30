@@ -24,7 +24,8 @@ def _load_mod(name: str, rel_path: str) -> Any:
         sys.path.insert(0, str(SHARED_DIR))
     target = REPO_ROOT / rel_path
     spec = importlib.util.spec_from_file_location(name, target)
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules[name] = mod
     spec.loader.exec_module(mod)
@@ -97,7 +98,8 @@ def test_fetch_kit_retry_and_cleaning_contracts(monkeypatch: pytest.MonkeyPatch)
         request.Request("https://erp.example/api"),
         max_retries=2,
     )
-    assert status == 200 and raw == b'{"ok":true}'
+    assert status == 200
+    assert raw == b'{"ok":true}'
     assert sleeps == [2.0]
 
     # 2) 503 then URLError then 200
@@ -118,7 +120,8 @@ def test_fetch_kit_retry_and_cleaning_contracts(monkeypatch: pytest.MonkeyPatch)
         max_retries=3,
         base_backoff=0.5,
     )
-    assert status2 == 200 and raw2 == b"ok"
+    assert status2 == 200
+    assert raw2 == b"ok"
     assert sleeps == [0.5, 1.0]
 
     # 3) Non-retryable 404 returns immediately without sleeping
@@ -133,7 +136,9 @@ def test_fetch_kit_retry_and_cleaning_contracts(monkeypatch: pytest.MonkeyPatch)
         request.Request("https://erp.example/x"),
         raise_for_http_error=False,
     )
-    assert s404 == 404 and b404 == b"missing" and sleeps == []
+    assert s404 == 404
+    assert b404 == b"missing"
+    assert sleeps == []
     with pytest.raises(error.HTTPError):
         fetch_kit.urlopen_with_retry(
             request.Request("https://erp.example/x"),
@@ -162,7 +167,8 @@ def test_fetch_kit_retry_and_cleaning_contracts(monkeypatch: pytest.MonkeyPatch)
     ]
     fp1 = fetch_kit.page_fingerprint_sha256([{"b": 2, "a": 1}])
     fp2 = fetch_kit.page_fingerprint_sha256([{"a": 1, "b": 2}])
-    assert fp1 == fp2 and len(fp1) == 64
+    assert fp1 == fp2
+    assert len(fp1) == 64
 
     warns: list[str] = []
     entry = fetch_kit.record_module_warning(
@@ -196,19 +202,25 @@ def test_all_seven_erp_fetchers_retry_and_clean_numbers(monkeypatch: pytest.Monk
     hyc = _load_mod("_t_hyc", "fetchers/yongyou_haoyecai/chanjet_hyc_auto_refresh.py")
     cnt = _run_after_one_transient(503, b'{"code":0,"data":[1]}')
     code, body = hyc.http_json("https://h.chanjet.com/report/query", "GET", {})
-    assert code == 200 and body == {"code": 0, "data": [1]} and cnt() == 2
+    assert code == 200
+    assert body == {"code": 0, "data": [1]}
+    assert cnt() == 2
 
     # 2) 用友 T+
     tplus = _load_mod("_t_tplus", "fetchers/yonyou_tplus/chanjet_tplus_auto_refresh.py")
     cnt = _run_after_one_transient(429, b'{"data":{"rows":[{"id":9}]}}')
     code, body = tplus.http_call("https://tplus.chanjet.com/tplusapi/list/query", "POST", {}, "{}")
-    assert code == 200 and body == {"data": {"rows": [{"id": 9}]}} and cnt() == 2
+    assert code == 200
+    assert body == {"data": {"rows": [{"id": 9}]}}
+    assert cnt() == 2
 
     # 3) 益分销
     yfx = _load_mod("_t_yfx", "fetchers/yifenxiao/yifenxiao_auto_refresh.py")
     cnt = _run_after_one_transient(502, b'{"items":[{"id":1}]}')
     code, body = yfx.http_json("GET", "https://erp.wilmar.cn/api/report/list", {})
-    assert code == 200 and body == {"items": [{"id": 1}]} and cnt() == 2
+    assert code == 200
+    assert body == {"items": [{"id": 1}]}
+    assert cnt() == 2
     assert yfx.fmt_num("16,587袋") == "16587"
 
     # 4) 来肯蜂翅
@@ -219,7 +231,8 @@ def test_all_seven_erp_fetchers_retry_and_clean_numbers(monkeypatch: pytest.Monk
         {},
         timeout=10,
     )
-    assert resp_fc["status"] == 200 and json.loads(resp_fc["body"])["rows"] == [{"ok": 1}]
+    assert resp_fc["status"] == 200
+    assert json.loads(resp_fc["body"])["rows"] == [{"ok": 1}]
     assert cnt() == 2
 
     # 5) 拉卡拉云掌柜
@@ -235,13 +248,15 @@ def test_all_seven_erp_fetchers_retry_and_clean_numbers(monkeypatch: pytest.Monk
         }
     )
     res_lkl = cli_lkl.get_json("/report/sales", {})
-    assert res_lkl == {"set": [{"id": 11}]} and cnt() == 2
+    assert res_lkl == {"set": [{"id": 11}]}
+    assert cnt() == 2
 
     # 6) 中科商软 B2B
     zksr = _load_mod("_t_zksr", "fetchers/zhongke_b2b/zksr_auto_refresh.py")
     cnt = _run_after_one_transient(503, b'{"code":0,"data":{"list":[{"x":1}]}}')
     res_zksr = zksr.api_request("https://b2badmin.zksr.cn/prod-api/report/list", "tok")
-    assert res_zksr == {"code": 0, "data": {"list": [{"x": 1}]}} and cnt() == 2
+    assert res_zksr == {"code": 0, "data": {"list": [{"x": 1}]}}
+    assert cnt() == 2
     assert zksr.number_value({"qty": "1,200箱"}, "qty") == pytest.approx(1200.0)
     monkeypatch.setattr(request, "urlopen", lambda *_a, **_kw: _FakeResponse(b"[]", status=200))
     assert zksr.login("u", "p") is None  # non-dict guard
@@ -257,10 +272,11 @@ def test_all_seven_erp_fetchers_retry_and_clean_numbers(monkeypatch: pytest.Monk
         zh_calls += 1
         if zh_calls == 1:
             raise _http_err("https://erp.zhuhang.example/report", 503, b"wait")
-        return _FakeResponse('{"ok":true}'.encode("utf-8"), status=200)
+        return _FakeResponse(b'{"ok":true}', status=200)
 
     monkeypatch.setattr(cli_zh.opener, "open", _fake_zh_open)
-    assert cli_zh.get("/report") == '{"ok":true}' and zh_calls == 2
+    assert cli_zh.get("/report") == '{"ok":true}'
+    assert zh_calls == 2
 
 
 def test_fetchers_ruff_static_gate_passes() -> None:

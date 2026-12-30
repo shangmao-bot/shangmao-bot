@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -65,6 +66,20 @@ def _make_fake_bundle(
     return bdir
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink 专项")
+def test_bundle_gguf_symlink_forbidden(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("SMB_LOCAL_DIAG_MODEL_DIR", raising=False)
+    sym_root = tmp_path / "symlink_test"
+    bdir = _make_fake_bundle(sym_root)
+    real = bdir / "model-q4_k_m.gguf"
+    moved = tmp_path / "outside.gguf"
+    real.rename(moved)
+    real.symlink_to(moved)
+    assert resolve_local_diag_bundle(sym_root)[1] == "gguf_symlink_forbidden"
+
+
 def test_bundle_validation_and_malformed_manifest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -74,7 +89,8 @@ def test_bundle_validation_and_malformed_manifest(
     _make_fake_bundle(tmp_path)
     bundle, reason = resolve_local_diag_bundle(tmp_path, verify_sha256=True)
     assert reason is None
-    assert bundle is not None and bundle.quantization == "q4_k_m"
+    assert bundle is not None
+    assert bundle.quantization == "q4_k_m"
 
     # Prompt SHA mismatch rejected
     drift_dir = tmp_path / "drift"
@@ -101,15 +117,6 @@ def test_bundle_validation_and_malformed_manifest(
     _make_fake_bundle(bad_m, bad_magic=True)
     assert resolve_local_diag_bundle(bad_m)[1] == "gguf_magic_invalid"
 
-    # Symlink GGUF forbidden
-    sym_root = tmp_path / "symlink_test"
-    bdir = _make_fake_bundle(sym_root)
-    real = bdir / "model-q4_k_m.gguf"
-    moved = tmp_path / "outside.gguf"
-    real.rename(moved)
-    real.symlink_to(moved)
-    assert resolve_local_diag_bundle(sym_root)[1] == "gguf_symlink_forbidden"
-
     # Disabling SHA check rejected outside dev env
     assert resolve_local_diag_bundle(tmp_path, verify_sha256=False)[1] == (
         "sha256_verification_required"
@@ -124,7 +131,9 @@ def test_bundle_validation_and_malformed_manifest(
         "bundle_not_promoted_for_production",
     )
     sb, serr = resolve_local_diag_bundle(shadow_root, allow_shadow_rc=True)
-    assert serr is None and sb is not None and sb.deployment_scope == "shadow_rc_only"
+    assert serr is None
+    assert sb is not None
+    assert sb.deployment_scope == "shadow_rc_only"
     # Even if caller omits shadow_mode=True, passing bundle forces shadow_mode=True!
     forced_cli = LocalDiagModelClient("http://127.0.0.1:19999", bundle=sb, shadow_mode=False)
     assert forced_cli.shadow_mode is True
@@ -137,7 +146,7 @@ def test_non_loopback_and_path_urls_hard_blocked() -> None:
         "http://127.0.0.1:8080/evil",
         "http://127.0.0.1:8080?x=1",
     ):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="端侧诊断模型"):
             LocalDiagModelClient(bad)
 
 
@@ -454,6 +463,21 @@ def _make_fake_v31_hybrid_bundle(
     return bdir
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink 专项")
+def test_v3_1_hybrid_bundle_dir_symlink_forbidden(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("SMB_LOCAL_DIAG_MODEL_DIR", raising=False)
+    monkeypatch.delenv("SMB_LOCAL_DIAG_SHADOW", raising=False)
+    bdir = _make_fake_v31_hybrid_bundle(tmp_path / "ok_v31")
+    sym_bdir = tmp_path / "symlink_bundle_override"
+    sym_bdir.symlink_to(bdir)
+    assert resolve_local_diag_bundle(bundle_dir_override=sym_bdir) == (
+        None,
+        "bundle_dir_symlink_forbidden",
+    )
+
+
 def test_v3_1_hybrid_pure_json_bundle_zero_pickle_and_role_mask(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -478,18 +502,11 @@ def test_v3_1_hybrid_pure_json_bundle_zero_pickle_and_role_mask(
     ok_root = tmp_path / "ok_v31"
     bdir = _make_fake_v31_hybrid_bundle(ok_root)
     bundle, err = resolve_local_diag_bundle(ok_root)
-    assert err is None and bundle is not None
+    assert err is None
+    assert bundle is not None
     assert bundle.bundle_format == "zhuoke-diag-v3.1-hybrid"
     assert bundle.tabular_json_path is not None
     assert bundle.gguf_path is None
-
-    # Symlink bundle directory itself hard-blocked BEFORE .resolve()!
-    sym_bdir = tmp_path / "symlink_bundle_override"
-    sym_bdir.symlink_to(bdir)
-    assert resolve_local_diag_bundle(bundle_dir_override=sym_bdir) == (
-        None,
-        "bundle_dir_symlink_forbidden",
-    )
 
     # LocalLlamaServerRunner cleanly rejects gguf_path=None instead of AttributeError
     with pytest.raises(ValueError, match="no GGUF"):
@@ -593,7 +610,8 @@ def test_v3_1_hybrid_pure_json_bundle_zero_pickle_and_role_mask(
     bt_man["tabular_artifact"]["sha256"] = hashlib.sha256(bt_bytes).hexdigest()
     (bt_dir / "manifest.json").write_text(json.dumps(bt_man), encoding="utf-8")
     bt_bundle, bt_err = resolve_local_diag_bundle(bad_tree_root)
-    assert bt_err is None and bt_bundle is not None
+    assert bt_err is None
+    assert bt_bundle is not None
     with pytest.raises(ValueError, match="Out-of-bounds"):
         LocalDiagModelClient(None, bundle=bt_bundle)
 
@@ -637,13 +655,15 @@ def test_v3_1_hybrid_pure_json_bundle_zero_pickle_and_role_mask(
     cyc_man["tabular_artifact"]["sha256"] = hashlib.sha256(cyc_bytes).hexdigest()
     (cyc_dir / "manifest.json").write_text(json.dumps(cyc_man), encoding="utf-8")
     cyc_bundle, cyc_err = resolve_local_diag_bundle(cyc_root)
-    assert cyc_err is None and cyc_bundle is not None
+    assert cyc_err is None
+    assert cyc_bundle is not None
     with pytest.raises(ValueError, match="Cycle"):
         LocalDiagModelClient(None, bundle=cyc_bundle)
 
     # Zero-config factory `load_local_diag_client` loads V3.1 bundle or falls back cleanly
     auto_cli, auto_b, auto_err = load_local_diag_client(ok_root)
-    assert auto_err is None and auto_b is not None
+    assert auto_err is None
+    assert auto_b is not None
     assert (
         auto_cli.diagnose_one(
             "store_churn_diag",
@@ -653,7 +673,8 @@ def test_v3_1_hybrid_pure_json_bundle_zero_pickle_and_role_mask(
         == "local_model"
     )
     fb_cli, fb_b, fb_err = load_local_diag_client(tmp_path / "nonexistent_cfg")
-    assert fb_b is None and fb_err == "model_bundle_not_installed"
+    assert fb_b is None
+    assert fb_err == "model_bundle_not_installed"
     assert (
         fb_cli.diagnose_one(
             "store_churn_diag",

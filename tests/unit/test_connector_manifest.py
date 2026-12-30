@@ -256,11 +256,12 @@ def test_physical_isolation_no_extract_readonly_imports() -> None:
         tree = ast.parse(file_path.read_text(encoding="utf-8"), filename=str(file_path))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name == "extract_readonly" or alias.name.startswith(
-                        "extract_readonly."
-                    ):
-                        violations.append(f"{file_path}: import {alias.name}")
+                violations.extend(
+                    f"{file_path}: import {alias.name}"
+                    for alias in node.names
+                    if alias.name == "extract_readonly"
+                    or alias.name.startswith("extract_readonly.")
+                )
             elif (
                 isinstance(node, ast.ImportFrom)
                 and node.module

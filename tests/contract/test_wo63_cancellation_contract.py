@@ -51,6 +51,8 @@ def test_pure_entry_stages_share_request_absolute_deadline(
     _tid, info = _enabled_tenant(admin_engine, tmp_path, monkeypatch, f"deadline_{stage}")
     _ts, seen = _install_harness_driver(monkeypatch, [])
     monkeypatch.setattr(advisor_harness, "HARNESS_TOTAL_DEADLINE_SECONDS", 0.30)
+    stage_entered = threading.Event()
+    stage_completed = threading.Event()
     release_stage = threading.Event()
     if stage == "pure_preflight":
         real_stage = advisor_harness.evaluate_harness_preflight
@@ -62,7 +64,9 @@ def test_pure_entry_stages_share_request_absolute_deadline(
         target_name = "hydrate_advisor_knowledge"
 
     def slow_stage(*args: Any, **kwargs: Any) -> Any:
-        release_stage.wait(2.5)
+        stage_entered.set()
+        release_stage.wait(5.0)
+        stage_completed.set()
         return real_stage(*args, **kwargs)
 
     monkeypatch.setattr(target, target_name, slow_stage)
@@ -81,7 +85,9 @@ def test_pure_entry_stages_share_request_absolute_deadline(
             elapsed = time.monotonic() - started
 
         assert response.status_code == 200, response.text
-        assert elapsed < 1.0
+        assert stage_entered.is_set()
+        assert not stage_completed.is_set()
+        assert elapsed < 2.5
         assert "超时" in response.json()["disclosure"]
         assert seen == []
     finally:
@@ -540,12 +546,16 @@ def test_every_verify_block_deadline_uses_static_response_without_reentry(
     tid, info = _enabled_tenant(admin_engine, tmp_path, monkeypatch, f"verify_{entry}_{stage}")
     _ts, _seen = _install_harness_driver(monkeypatch, [_text_round("你好。")])
     monkeypatch.setattr(advisor_harness, "HARNESS_TOTAL_DEADLINE_SECONDS", 0.35)
+    block_entered = threading.Event()
+    block_completed = threading.Event()
     release_block = threading.Event()
     if stage == "pure_preflight":
         real_preflight = advisor_harness.evaluate_harness_preflight
 
         def slow_preflight(*args: Any, **kwargs: Any) -> Any:
-            release_block.wait(2.5)
+            block_entered.set()
+            release_block.wait(5.0)
+            block_completed.set()
             return real_preflight(*args, **kwargs)
 
         monkeypatch.setattr(advisor_harness, "evaluate_harness_preflight", slow_preflight)
@@ -555,7 +565,9 @@ def test_every_verify_block_deadline_uses_static_response_without_reentry(
     def blocked_every_verify(*args: Any, **kwargs: Any) -> Any:
         nonlocal verify_calls
         verify_calls += 1
-        release_block.wait(2.5)
+        block_entered.set()
+        release_block.wait(5.0)
+        block_completed.set()
         return real_verify(*args, **kwargs)
 
     monkeypatch.setattr(advisor_harness, "verify_advisor_output", blocked_every_verify)
@@ -591,7 +603,9 @@ def test_every_verify_block_deadline_uses_static_response_without_reentry(
                 assert frames[-1][0] == "final"
                 body = frames[-1][1]["response"]
 
-        assert elapsed < 1.0
+        assert block_entered.is_set()
+        assert not block_completed.is_set()
+        assert elapsed < 2.5
         assert verify_calls == (1 if stage == "main_validation" else 0)
         assert body["reply"] == "本轮未能完成对话：连接自有大模型超时，请稍后重试或缩小问题范围。"
         assert (

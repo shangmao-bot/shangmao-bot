@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -57,17 +57,17 @@ class TokenRecord(BaseModel):
         return self
 
     def is_expired(self, *, now: datetime | None = None) -> bool:
-        current = now or datetime.now(timezone.utc)
+        current = now or datetime.now(UTC)
         exp = datetime.fromisoformat(self.expires_at)
         if exp.tzinfo is None:
-            exp = exp.replace(tzinfo=timezone.utc)
+            exp = exp.replace(tzinfo=UTC)
         return current >= exp
 
     def remaining_seconds(self, *, now: datetime | None = None) -> int:
-        current = now or datetime.now(timezone.utc)
+        current = now or datetime.now(UTC)
         exp = datetime.fromisoformat(self.expires_at)
         if exp.tzinfo is None:
-            exp = exp.replace(tzinfo=timezone.utc)
+            exp = exp.replace(tzinfo=UTC)
         return max(0, int((exp - current).total_seconds()))
 
 

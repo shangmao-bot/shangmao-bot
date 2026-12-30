@@ -24,7 +24,7 @@ REP_QIAOXI = "rep-qiaoxi"
 REP_MATOU = "rep-matou"
 
 
-@pytest.fixture()
+@pytest.fixture
 def jiangan(seed):
     """造数：客户/商品/S-217(两行,第2行带J-17)/码头常规单 S-300/归属/出库与破损退货。"""
     tenant = seed.tenant_id
@@ -127,7 +127,8 @@ class TestJianganFullChain:
                 recorded_at="2026-11-21T18:05:00+08:00",
                 idempotency_key="memo-20261121-ja-002",
             )
-            assert not rec1.duplicated and not rec2.duplicated
+            assert not rec1.duplicated
+            assert not rec2.duplicated
             # 幂等：同一条录音重传不产生重复
             dup = add_record(
                 s, tenant, BOSS, source="badge_mcp",
@@ -136,7 +137,8 @@ class TestJianganFullChain:
                 recorded_at="2026-11-21T14:30:00+08:00",
                 idempotency_key="badge-20261121-ja-001",
             )
-            assert dup.duplicated and dup.record_id == rec1.record_id
+            assert dup.duplicated
+            assert dup.record_id == rec1.record_id
             own = list_own_records(s, tenant, BOSS)
             assert len(own) == 2
 
@@ -198,7 +200,8 @@ class TestJianganFullChain:
                 text("SELECT count(*) FROM kb_matter_order_links WHERE matter_id = :m"),
                 {"m": matter_ok},
             ).scalar()
-            assert cnt == 1 and again.confirmed == [line2]
+            assert cnt == 1
+            assert again.confirmed == [line2]
             # 确认没有挂到码头常规单 S-300
             linked = s.execute(
                 text("SELECT o.doc_no FROM kb_matter_order_links k"

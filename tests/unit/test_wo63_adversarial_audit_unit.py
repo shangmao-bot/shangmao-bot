@@ -409,7 +409,8 @@ def test_adv_a_p0_1_preconditions_and_clarification_question_cannot_smuggle() ->
     pack = _pack_from_registry(registry)
     precond_res = H.bind_and_mask_text("历史遗留未核应收 9999999.99 元需一并关注", pack)
     assert precond_res.masked_count == 1
-    assert "9999999.99" not in precond_res.text and "〔待核〕" in precond_res.text
+    assert "9999999.99" not in precond_res.text
+    assert "〔待核〕" in precond_res.text
 
     rule = SimpleNamespace(
         kind="company_rule",
@@ -539,7 +540,8 @@ def test_adv_a_p0_2_and_3_sku_vs_store_subject_and_period_mom_isolation() -> Non
     )
     # 颠倒本月与上月（将基期 8.2% 当作本月退货率）必须被原位遮蔽
     bad_mom = H.bind_and_mask_text("本月退货率 8.2%。", mom_pack)
-    assert bad_mom.masked_count == 1 and "8.2" not in bad_mom.text
+    assert bad_mom.masked_count == 1
+    assert "8.2" not in bad_mom.text
 
     # top_debtors（有 store_key 与 customer_name 但无 store_name）保留客户中文名
     ar_reg = E.EvidenceRegistry("t-adv", "boss", "u-boss", *_SCOPE.values())
@@ -607,7 +609,8 @@ def test_adv_a_p0_4_5_and_p1_prose_precision_causal_and_high_impact_guards() -> 
     )
     # 串用南门便利店的毛利率到桥西超市句中必须原位遮蔽
     cross_store = H.bind_and_mask_text("桥西超市净销售额 14,900.00 元，毛利率 0.49%。", pack)
-    assert cross_store.masked_count == 1 and "0.49" not in cross_store.text
+    assert cross_store.masked_count == 1
+    assert "0.49" not in cross_store.text
     # 14900 元 = 1.49 万元：1.49 万元放行，粗暴四舍五入写 1 万元 / 0 亿元及 0.49% 写 0% 全部原位遮蔽
     assert H.bind_and_mask_text("桥西超市净销售额 1.49 万元。", pack).masked_count == 0
     assert H.bind_and_mask_text("桥西超市净销售额 1 万元。", pack).masked_count == 1
@@ -651,7 +654,7 @@ def test_adv_a_p1_planner_fences_scoped_nouns_money_and_frontend_labels() -> Non
     assert H._is_explicit_comprehensive_health_request("全面经营体检？") is True
     assert H._is_explicit_comprehensive_health_request("结合专家分析一下本月生意？") is True
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="情景授信金额无效"):
         scenario_yuan_to_cents("invalid-decimal")
 
     # 前端 ai_advisor.js Node 渲染：新增原因码、20 类指标、mixed 专家源及知识卡来源无裸码
@@ -762,7 +765,8 @@ def test_adv_harness_secondary_tool_period_does_not_overwrite_default_period() -
     )
     final = final_of(events)
     assert final["answer_provenance"]["final_disposition"] == "answered"
-    assert "12.5%" in final["reply"] and "8.0%" in final["reply"]
+    assert "12.5%" in final["reply"]
+    assert "8.0%" in final["reply"]
 
 
 def test_adv_opt_a_query_plan_loose_optional_keys_and_clean_clarification_reasons() -> None:
@@ -915,7 +919,8 @@ def test_adv_opt_a_numeric_store_key_boundary_and_return_line_count_and_float_qt
     )
     # 但把浮点天数写成金额或百分比仍必须严格拦截
     bad_unit = H.bind_and_mask_text("彩虹杀虫气雾剂750mL 货值 36,660.0 元。", pack)
-    assert bad_unit.masked_count == 1 and "36,660.0" not in bad_unit.text
+    assert bad_unit.masked_count == 1
+    assert "36,660.0" not in bad_unit.text
 
 
 def test_adv_opt_a_expert_mcp_default_period_and_paren_domain_and_cn_qty_idioms() -> None:
@@ -968,7 +973,8 @@ def test_adv_opt_a_expert_mcp_default_period_and_paren_domain_and_cn_qty_idioms(
     )
     # 知识库阈值 35% 绝不能反过来证明本公司事实
     bad_domain = H.bind_and_mask_text("本公司单一头部客户退货占比 35%。", pack)
-    assert bad_domain.masked_count == 1 and "35" not in bad_domain.text
+    assert bad_domain.masked_count == 1
+    assert "35" not in bad_domain.text
 
     # 业务习语不误触发中文大数拦截，真实中文模糊量词照常遮蔽
     idiom_res = H.bind_and_mask_text(

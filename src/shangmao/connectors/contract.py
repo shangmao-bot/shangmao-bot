@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -90,7 +90,7 @@ def evaluate_contract(
     """评估连接器产出数据包，生成标准契约报告（Fail-Closed）。"""
     blocking_errors = list(pre_errors or [])
     report_warnings = list(warnings or [])
-    now_iso = datetime.now(timezone.utc).isoformat()
+    now_iso = datetime.now(UTC).isoformat()
 
     amount_units_by_table = {
         out.table: out.amount_unit for out in manifest.outputs if out.amount_unit != "none"

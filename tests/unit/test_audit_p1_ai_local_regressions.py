@@ -403,8 +403,10 @@ def test_frontend_js_ime_seq_timeout_and_markdown_clean() -> None:
     assert "waivCb.checked = !nextChecked" in adv_js
     assert "cloudModalEl.isConnected" in adv_js
     assert "AbortController" in api_js
-    assert "180000" in api_js and "60000" in api_js
-    assert "/export" in api_js and "/download" in api_js
+    assert "180000" in api_js
+    assert "60000" in api_js
+    assert "/export" in api_js
+    assert "/download" in api_js
     for js_txt in (adv_js, api_js):
         assert not re.search(
             r"\.(?:innerHTML|outerHTML)\b|insertAdjacentHTML|document\.write",

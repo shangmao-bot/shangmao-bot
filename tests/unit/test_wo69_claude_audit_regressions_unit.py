@@ -95,10 +95,12 @@ def test_structural_1_full_containment_exemption_and_safe_source_refs() -> None:
     assert "37" not in pack.known_source_refs
 
     r1 = EP.bind_and_mask_text("净销售额 1000 万元。", pack)
-    assert "1000" not in r1.text and r1.masked_count == 1
+    assert "1000" not in r1.text
+    assert r1.masked_count == 1
 
     r2 = EP.bind_and_mask_text("目前 37 家门店下单，活跃门店：37、下单终端：45、", pack)
-    assert "37" not in r2.text and "45" not in r2.text
+    assert "37" not in r2.text
+    assert "45" not in r2.text
 
     # 正常中文表达与步骤编号不误杀
     r_ok = EP.bind_and_mask_text(
@@ -167,7 +169,8 @@ def test_structural_2_sign_consistency_and_non_ledger_isolation() -> None:
         f"已核毛利一亏损 5.2 万元 [{l1.evidence_id}]。",
     ):
         res = EP.bind_and_mask_text(bad_sent, pack)
-        assert "5.2" not in res.text and res.masked_count == 1
+        assert "5.2" not in res.text
+        assert res.masked_count == 1
 
     k1 = pack.add_record(
         EP.InternalEvidenceRecord(
@@ -179,9 +182,11 @@ def test_structural_2_sign_consistency_and_non_ledger_isolation() -> None:
         )
     )
     bad_k = EP.bind_and_mask_text(f"本公司实际退货率 8% [{k1.evidence_id}]。", pack)
-    assert "8%" not in bad_k.text and bad_k.masked_count == 1
+    assert "8%" not in bad_k.text
+    assert bad_k.masked_count == 1
     ok_k = EP.bind_and_mask_text(f"行业参考退货率超过 8% 需排查 [{k1.evidence_id}]。", pack)
-    assert ok_k.masked_count == 0 and ok_k.spans[0].status == "knowledge_ref"
+    assert ok_k.masked_count == 0
+    assert ok_k.spans[0].status == "knowledge_ref"
 
 
 def test_structural_3_derived_scenario_gets_x_id_and_arithmetic_entity_isolation() -> None:
@@ -213,14 +218,17 @@ def test_structural_3_derived_scenario_gets_x_id_and_arithmetic_entity_isolation
     )
     l_recs = [r for r in pack.records if r.kind == "ledger_fact"]
     x_recs = [r for r in pack.records if r.kind == "derived_scenario"]
-    assert len(l_recs) == 1 and l_recs[0].evidence_id.startswith("L")
-    assert len(x_recs) == 1 and x_recs[0].evidence_id.startswith("X")
+    assert len(l_recs) == 1
+    assert l_recs[0].evidence_id.startswith("L")
+    assert len(x_recs) == 1
+    assert x_recs[0].evidence_id.startswith("X")
     assert (
         EP.bind_and_mask_text(f"授信额度 800 万元 [{l_recs[0].evidence_id}]。", pack).masked_count
         == 1
     )
     ok_x = EP.bind_and_mask_text(f"假设情景下授信额度 800 万元 [{x_recs[0].evidence_id}]。", pack)
-    assert ok_x.masked_count == 0 and ok_x.spans[0].status == "expert_ref"
+    assert ok_x.masked_count == 0
+    assert ok_x.spans[0].status == "expert_ref"
 
     # 跨店算术隔离与单位校验
     apack = EP.EvidencePack()
@@ -272,7 +280,8 @@ def test_structural_3_derived_scenario_gets_x_id_and_arithmetic_entity_isolation
         left={"evidence_id": a1.evidence_id, "metric_key": "net_sales_yuan"},
         right={"evidence_id": a2.evidence_id, "metric_key": "net_sales_yuan"},
     )
-    assert out["status"] == "ok" and out["value"] == "12000"
+    assert out["status"] == "ok"
+    assert out["value"] == "12000"
     l3_id = out["evidence_id"]
     assert apack.records_by_id[l3_id].key_values[0].entity_label != "门店A"
     assert EP.bind_and_mask_text(f"门店A本月净销售额 1.2 万元 [{l3_id}]。", apack).masked_count == 1
@@ -316,7 +325,8 @@ def test_structural_5_revocation_fail_closed_and_wire_redaction(
     rev, reason = AK.is_knowledge_card_revoked(
         "XJX-ANY-01", tenant_id="t1", config_dir=tmp_path, as_of_date=date(2026, 9, 1)
     )
-    assert rev is True and reason == "library_unavailable"
+    assert rev is True
+    assert reason == "library_unavailable"
 
     empty_lib = type("Lib", (), {"revoked_card_ids": (), "cards": ()})()
     rev2, reason2 = AK.is_knowledge_card_revoked(
@@ -326,7 +336,8 @@ def test_structural_5_revocation_fail_closed_and_wire_redaction(
         library=empty_lib,  # type: ignore[arg-type]
         as_of_date=date(2026, 9, 1),
     )
-    assert rev2 is True and reason2 == "card_removed_from_library"
+    assert rev2 is True
+    assert reason2 == "card_removed_from_library"
 
     bad_dir = tmp_path / "cards_corrupt"
     bad_dir.mkdir()
@@ -363,7 +374,8 @@ def test_structural_5_revocation_fail_closed_and_wire_redaction(
         )
     )
     wire = pack.to_wire_records(cited_ids=[rec.evidence_id])
-    assert "绝密旧口径" not in wire[0].summary and wire[0].key_values == []
+    assert "绝密旧口径" not in wire[0].summary
+    assert wire[0].key_values == []
 
 
 def test_structural_6_evidence_map_allowlist_preflight_colon_tenant_and_outbound_hygiene(
@@ -390,7 +402,8 @@ def test_structural_6_evidence_map_allowlist_preflight_colon_tenant_and_outbound
         if m.get("role") == "tool"
     ]
     tool_payload = json.loads(tool_msgs[0]["content"])
-    assert "_evidence_ids" in tool_payload and "_evidence_map" in tool_payload
+    assert "_evidence_ids" in tool_payload
+    assert "_evidence_map" in tool_payload
 
     assert not H._has_successful_ledger_tool([("get_cockpit_links", {"links": []}, {})])
     assert not H._has_successful_ledger_tool([("list_and_query_custom_boards", {"boards": []}, {})])
@@ -495,7 +508,9 @@ def test_structural_6_evidence_map_allowlist_preflight_colon_tenant_and_outbound
     )
     claim_final = final_of(claim_events)
     out_ref = claim_final["claims"][0]["evidence_refs"][0]
-    assert out_ref["tenant_id"] == "" and out_ref["user_id"] == "" and out_ref["role"] == ""
+    assert out_ref["tenant_id"] == ""
+    assert out_ref["user_id"] == ""
+    assert out_ref["role"] == ""
     s0 = claim_final["answer_provenance"]["numeric_spans"][0]
     assert claim_final["reply"][s0["start"] : s0["end"]] == "11,987.90 元"
 
@@ -530,4 +545,6 @@ def test_structural_6_evidence_map_allowlist_preflight_colon_tenant_and_outbound
         authoritative_company_rules=raw_rules,
         company_rule_records=r_recs,
     )
-    assert "[R1]" in sys_prompt and "退货红线" in sys_prompt and "[R2]" not in sys_prompt
+    assert "[R1]" in sys_prompt
+    assert "退货红线" in sys_prompt
+    assert "[R2]" not in sys_prompt

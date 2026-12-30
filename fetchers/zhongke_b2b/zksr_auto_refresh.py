@@ -9,26 +9,38 @@
 - 单接口失败不阻断后续接口（写 refresh.log 留存错误，主流程继续）
 """
 
+from __future__ import annotations
 
+import argparse
+import json
+import os
+import sys
 import sys as _smb_sys
+import time
+import traceback
+from collections.abc import Callable
+from datetime import datetime, timedelta
 from pathlib import Path as _smb_Path
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.request import Request
+
 _smb_shared = _smb_Path(__file__).resolve().parent.parent / '_shared'
 if _smb_shared.is_dir() and str(_smb_shared) not in _smb_sys.path:
     _smb_sys.path.insert(0, str(_smb_shared))
 
-import argparse
-import os
-import sys
-import json
-import time
-import traceback
-from datetime import datetime, timedelta
-from urllib.error import HTTPError, URLError
-from urllib.request import Request
-
-from fetch_kit import atomic_write_csv, clean_erp_number, page_fingerprint_sha256, urlopen_with_retry
-from metric_contract import build_core_fact_support, build_metric_support, normalize_support_status
-from readonly_guard import validate_http_url, write_secure_json
+from fetch_kit import (  # noqa: E402
+    atomic_write_csv,
+    clean_erp_number,
+    page_fingerprint_sha256,
+    urlopen_with_retry,
+)
+from metric_contract import (  # noqa: E402
+    build_core_fact_support,
+    build_metric_support,
+    normalize_support_status,
+)
+from readonly_guard import validate_http_url, write_secure_json  # noqa: E402
 
 # === 默认配置（优先读取 DEALER_DATA_DIR，绝不静默污染家目录） ===
 DATA_DIR = os.path.expanduser(os.environ.get("DEALER_DATA_DIR", "~/.dealer-data"))
@@ -38,6 +50,8 @@ DEFAULT_BASE_URL = "https://b2badmin.zksr.cn/prod-api"
 LOG_FILE = os.path.join(DATA_DIR, "refresh.log")
 TOKEN_FILE = os.path.join(DATA_DIR, ".token")
 LAST_REFRESH_FILE = os.path.join(DATA_DIR, ".last_refresh")
+
+Row = dict[str, Any]
 
 _BASE_URL = DEFAULT_BASE_URL
 _AUTH_CREDS: tuple[str, str] | None = None
@@ -52,7 +66,8 @@ SALES_COLUMNS = [
     "deliver_id", "deliver_name", "business_attr", "business_attr_name", "area_id", "area_name",
     "store_group", "store_grade", "settle_method", "bill_from", "dept_name", "order_note",
     "contact_name", "contact_tel", "submit_time", "approve_time", "stock_time", "sign_time",
-    "settle_time", "complete_time", "return_amount", "return_quantity", "sign_diff_amount", "sign_diff_quantity",
+    "settle_time", "complete_time", "return_amount", "return_quantity",
+    "sign_diff_amount", "sign_diff_quantity",
     "source_system", "source_table", "account_set", "return_source", "data_confidence",
 ]
 INVENTORY_COLUMNS = [
@@ -60,15 +75,22 @@ INVENTORY_COLUMNS = [
     "expiry_date", "last_sale_date", "avg_daily_sales", "days_of_stock", "warehouse",
     "stock_basis", "stocktake_at", "unit_basis", "data_confidence",
 ]
-STORES_COLUMNS = ["store_id", "store_name", "area", "store_type", "tier", "salesperson", "monthly_target"]
+STORES_COLUMNS = [
+    "store_id", "store_name", "area", "store_type", "tier", "salesperson", "monthly_target",
+]
 KEY_FIELDS = {
-    "sales": ["order_id", "order_date", "store_id", "store_name", "sku_id", "sku_name", "quantity", "amount"],
+    "sales": [
+        "order_id", "order_date", "store_id", "store_name",
+        "sku_id", "sku_name", "quantity", "amount",
+    ],
     "inventory": ["sku_id", "sku_name", "quantity", "total_value"],
     "stores": ["store_id", "store_name", "area"],
 }
 CONTRACT_VERSION = "dealer-erp-contract.v1"
 BLOCKED_LLM_SCOPES = ["data_governance_only"]
-WARN_LLM_SCOPES = ["data_governance", "limited_sales_inventory_advice", "confidence_labeled_advice"]
+WARN_LLM_SCOPES = [
+    "data_governance", "limited_sales_inventory_advice", "confidence_labeled_advice",
+]
 PASS_LLM_SCOPES = [
     "sales_analysis",
     "inventory_analysis",
@@ -82,7 +104,7 @@ PRICE_LEVEL_FIELDS = (
 )
 
 
-def log(msg, also_print=True):
+def log(msg: str, also_print: bool = True) -> None:
     line = f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
     os.makedirs(DATA_DIR, exist_ok=True)
     try:
@@ -94,15 +116,24 @@ def log(msg, also_print=True):
         print(msg)
 
 
-def load_config():
+def load_config() -> dict[str, Any]:
     if not os.path.exists(CONFIG_PATH):
         log(f"❌ 配置文件不存在: {CONFIG_PATH}")
         sys.exit(1)
     with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-        return json.load(f)
+        loaded = json.load(f)
+        return dict(loaded) if isinstance(loaded, dict) else {}
 
 
-def api_request(path, token, method="GET", body=None, timeout=30, *, _allow_reauth=True):
+def api_request(
+    path: str,
+    token: str,
+    method: str = "GET",
+    body: dict[str, Any] | None = None,
+    timeout: int = 30,
+    *,
+    _allow_reauth: bool = True,
+) -> Any:
     """统一请求封装。path 以 / 开头或不带，都会自动拼到 base_url 后面。"""
     global _CURRENT_TOKEN
     eff_token = _CURRENT_TOKEN if (token in _STALE_TOKENS and _CURRENT_TOKEN) else token
@@ -128,7 +159,9 @@ def api_request(path, token, method="GET", body=None, timeout=30, *, _allow_reau
             new_tok = login(_AUTH_CREDS[0], _AUTH_CREDS[1], _BASE_URL)
             if new_tok:
                 _CURRENT_TOKEN = new_tok
-                return api_request(path, new_tok, method=method, body=body, timeout=timeout, _allow_reauth=False)
+                return api_request(
+                    path, new_tok, method=method, body=body, timeout=timeout, _allow_reauth=False
+                )
         return parsed
     except HTTPError as e:
         if e.code == 401 and _allow_reauth and _AUTH_CREDS:
@@ -137,7 +170,9 @@ def api_request(path, token, method="GET", body=None, timeout=30, *, _allow_reau
             new_tok = login(_AUTH_CREDS[0], _AUTH_CREDS[1], _BASE_URL)
             if new_tok:
                 _CURRENT_TOKEN = new_tok
-                return api_request(path, new_tok, method=method, body=body, timeout=timeout, _allow_reauth=False)
+                return api_request(
+                    path, new_tok, method=method, body=body, timeout=timeout, _allow_reauth=False
+                )
         log(f"  ⚠️ HTTP {e.code} {method} {path}")
         return None
     except URLError as e:
@@ -148,12 +183,12 @@ def api_request(path, token, method="GET", body=None, timeout=30, *, _allow_reau
         return None
 
 
-def is_ok(result):
+def is_ok(result: Any) -> bool:
     """中科B2B：业务接口 code=0，认证接口 code=200，两者都算成功。"""
     return isinstance(result, dict) and result.get("code") in (0, 200)
 
 
-def login(username, password, base_url=DEFAULT_BASE_URL):
+def login(username: str, password: str, base_url: str = DEFAULT_BASE_URL) -> str | None:
     global _AUTH_CREDS, _CURRENT_TOKEN
     url = f"{base_url}/auth/login"
     body = json.dumps({"username": username, "password": password}).encode("utf-8")
@@ -189,17 +224,25 @@ def login(username, password, base_url=DEFAULT_BASE_URL):
     except Exception:
         pass
     _AUTH_CREDS = (username, password)
-    _CURRENT_TOKEN = token
-    return token
+    token_str = str(token) if token is not None else ""
+    _CURRENT_TOKEN = token_str
+    return token_str or None
 
 
-def fetch_pages(path, token, method="GET", body=None, page_size=200, max_pages=200):
+def fetch_pages(
+    path: str,
+    token: str,
+    method: str = "GET",
+    body: dict[str, Any] | None = None,
+    page_size: int = 200,
+    max_pages: int = 200,
+) -> list[Row]:
     """通用分页拉取。GET 把 pageNo/pageSize 拼到 URL，POST 写进 body。"""
-    items = []
+    items: list[Row] = []
     seen_fps: set[str] = set()
     is_orders = path == "/trade/order/getOperatorOrderPageListNew"
     order_ids: set[str] = set()
-    declared = None
+    declared: int | None = None
     page = 1
     while page <= max_pages:
         if method == "GET":
@@ -218,8 +261,12 @@ def fetch_pages(path, token, method="GET", body=None, page_size=200, max_pages=2
             raise RuntimeError(f"{path} 第 {page} 页拉取失败: {msg}")
 
         data = result.get("data") or {}
-        batch = data.get("list", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
-        total = data.get("total") if isinstance(data, dict) else None
+        if isinstance(data, dict):
+            batch = data.get("list", [])
+            total = data.get("total")
+        else:
+            batch = data if isinstance(data, list) else []
+            total = None
         if is_orders:
             if total is not None:
                 total = int(total)
@@ -265,7 +312,7 @@ def fetch_pages(path, token, method="GET", body=None, page_size=200, max_pages=2
     return items
 
 
-def save_csv(rows, filename, fields):
+def save_csv(rows: list[Row], filename: str, fields: list[str]) -> None:
     path = os.path.join(DATA_DIR, filename)
     if not rows:
         log(f"  ⚠️ {filename}: 无数据，跳过")
@@ -276,7 +323,7 @@ def save_csv(rows, filename, fields):
     log(f"  ✓ {filename}: {len(rows)} 条")
 
 
-def first_value(row, *keys):
+def first_value(row: Any, *keys: str) -> Any:
     if not isinstance(row, dict):
         return ""
     lowered = {str(k).lower(): v for k, v in row.items()}
@@ -289,24 +336,24 @@ def first_value(row, *keys):
     return ""
 
 
-def text_value(row, *keys):
+def text_value(row: Any, *keys: str) -> str:
     value = first_value(row, *keys)
     return "" if value in (None, "") else str(value)
 
 
-def number_value(row, *keys):
+def number_value(row: Any, *keys: str) -> float | None:
     value = first_value(row, *keys)
     return clean_erp_number(value, default=None)
 
 
-def format_number(value):
+def format_number(value: float | None) -> str:
     if value is None:
         return ""
     return f"{value:.2f}".rstrip("0").rstrip(".")
 
 
-def build_maps(rows, *keys):
-    out = {}
+def build_maps(rows: list[Row] | None, *keys: str) -> dict[str, Row]:
+    out: dict[str, Row] = {}
     for row in rows or []:
         for key in keys:
             value = text_value(row, key)
@@ -315,14 +362,23 @@ def build_maps(rows, *keys):
     return out
 
 
-def build_cost_maps(products, skus, price_policies):
+def build_cost_maps(
+    products: list[Row] | None,
+    skus: list[Row] | None,
+    price_policies: list[Row] | None,
+) -> tuple[dict[str, Row], dict[str, Row], dict[str, Row]]:
     product_map = build_maps(products, "spuId", "spuNo")
     sku_map = build_maps(skus, "skuId", "barcode", "spuId")
     price_map = build_maps(price_policies, "skuId", "barcode", "spuNo")
     return product_map, sku_map, price_map
 
 
-def current_cost_for_detail(detail, product_map, sku_map, price_map):
+def current_cost_for_detail(
+    detail: Row,
+    product_map: dict[str, Row],
+    sku_map: dict[str, Row],
+    price_map: dict[str, Row],
+) -> float | None:
     sku_key = text_value(detail, "skuId", "barcode")
     spu_key = text_value(detail, "spuId", "spuNo")
     sku = sku_map.get(sku_key) or sku_map.get(spu_key) or {}
@@ -335,9 +391,11 @@ def current_cost_for_detail(detail, product_map, sku_map, price_map):
     )
 
 
-def merge_return_rows(after_orders):
-    by_order = {}
-    orphans = []
+def merge_return_rows(
+    after_orders: list[Row] | None,
+) -> tuple[dict[str, dict[str, Any]], list[Row]]:
+    by_order: dict[str, dict[str, Any]] = {}
+    orphans: list[Row] = []
     for row in after_orders or []:
         order_no = text_value(row, "sourceOrderNo", "orderNo", "supplierOrderNo")
         amount = number_value(row, "returnAmt", "refundAmt", "returnAmount")
@@ -345,7 +403,9 @@ def merge_return_rows(after_orders):
         if not order_no:
             orphans.append(row)
             continue
-        item = by_order.setdefault(order_no, {"return_amount": 0.0, "return_quantity": 0.0, "rows": []})
+        item = by_order.setdefault(
+            order_no, {"return_amount": 0.0, "return_quantity": 0.0, "rows": []}
+        )
         if amount is not None:
             item["return_amount"] += amount
         if qty is not None:
@@ -354,14 +414,25 @@ def merge_return_rows(after_orders):
     return by_order, orphans
 
 
-def standard_sales_rows(orders, after_orders, branches, colonels, areas, products=None, skus=None, price_policies=None):
+def standard_sales_rows(
+    orders: list[Row] | None,
+    after_orders: list[Row] | None,
+    branches: list[Row] | None,
+    colonels: list[Row] | None,
+    areas: list[Row] | None,
+    products: list[Row] | None = None,
+    skus: list[Row] | None = None,
+    price_policies: list[Row] | None = None,
+) -> list[Row]:
     branch_map = build_maps(branches, "branchId", "branchNo")
     colonel_map = build_maps(colonels, "colonelId")
     area_map = build_maps(areas, "areaId")
-    product_map, sku_map, price_map = build_cost_maps(products or [], skus or [], price_policies or [])
+    product_map, sku_map, price_map = build_cost_maps(
+        products or [], skus or [], price_policies or []
+    )
     returns_by_order, orphan_returns = merge_return_rows(after_orders)
-    rows = []
-    matched_returns = set()
+    rows: list[Row] = []
+    matched_returns: set[str] = set()
 
     for order in orders or []:
         order_id = text_value(order, "orderNo", "orderId", "id")
@@ -371,7 +442,11 @@ def standard_sales_rows(orders, after_orders, branches, colonels, areas, product
         colonel = colonel_map.get(colonel_id, {})
         area_id = text_value(order, "areaId") or text_value(branch, "areaId")
         area = area_map.get(area_id, {})
-        ret = returns_by_order.get(order_id) or returns_by_order.get(text_value(order, "orderId")) or {}
+        ret = (
+            returns_by_order.get(order_id)
+            or returns_by_order.get(text_value(order, "orderId"))
+            or {}
+        )
         if ret:
             matched_returns.add(order_id)
 
@@ -386,45 +461,90 @@ def standard_sales_rows(orders, after_orders, branches, colonels, areas, product
             quantity = number_value(detail, "demandNum", "totalNum", "signQty", "orderUnitQty")
             amount = number_value(detail, "demandAmt", "saleTotalAmt", "totalAmt")
             if amount is None and len(details) == 1:
-                amount = number_value(order, "orderAmt", "payAmt", "payAmount", "actualAmt", "realAmt", "totalAmt", "totalAmount", "amount", "saleAmt", "saleTotalAmt", "subOrderAmt")
-            current_cost = current_cost_for_detail(detail, product_map, sku_map, price_map) if detail else None
-            cost_amount = quantity * current_cost if quantity is not None and current_cost is not None else None
-            gross_profit = amount - cost_amount if amount is not None and cost_amount is not None else None
+                amount = number_value(
+                    order, "orderAmt", "payAmt", "payAmount", "actualAmt", "realAmt",
+                    "totalAmt", "totalAmount", "amount", "saleAmt", "saleTotalAmt", "subOrderAmt",
+                )
+            current_cost = (
+                current_cost_for_detail(detail, product_map, sku_map, price_map) if detail else None
+            )
+            cost_amount = (
+                quantity * current_cost
+                if quantity is not None and current_cost is not None
+                else None
+            )
+            gross_profit = (
+                amount - cost_amount if amount is not None and cost_amount is not None else None
+            )
             detail_return_amount = text_value(detail, "afterReturnAmtAfter", "afterReturnAmt")
             detail_return_quantity = text_value(detail, "returnQty", "afterReturnQty")
             if detail_return_amount or detail_return_quantity:
                 order_has_detail_return = True
-            order_level_return_amount = format_number(ret.get("return_amount")) if idx == 0 and len(details) == 1 else ""
-            order_level_return_quantity = format_number(ret.get("return_quantity")) if idx == 0 and len(details) == 1 else ""
-            raw_amount_text = format_number(amount) or text_value(detail, "demandAmt", "saleTotalAmt", "totalAmt")
+            order_level_return_amount = (
+                format_number(ret.get("return_amount")) if idx == 0 and len(details) == 1 else ""
+            )
+            order_level_return_quantity = (
+                format_number(ret.get("return_quantity")) if idx == 0 and len(details) == 1 else ""
+            )
+            raw_amount_text = (
+                format_number(amount) or text_value(detail, "demandAmt", "saleTotalAmt", "totalAmt")
+            )
             if not raw_amount_text and len(details) == 1:
-                raw_amount_text = text_value(order, "orderAmt", "payAmt", "payAmount", "actualAmt", "realAmt", "totalAmt", "totalAmount", "amount", "saleAmt", "saleTotalAmt", "subOrderAmt")
+                raw_amount_text = text_value(
+                    order, "orderAmt", "payAmt", "payAmount", "actualAmt", "realAmt", "totalAmt",
+                    "totalAmount", "amount", "saleAmt", "saleTotalAmt", "subOrderAmt",
+                )
             rows.append({
                 "order_id": order_id or text_value(order, "orderId"),
-                "order_date": text_value(order, "payTime", "orderCreateTime", "createTime", "orderTime"),
+                "order_date": text_value(
+                    order, "payTime", "orderCreateTime", "createTime", "orderTime"
+                ),
                 "store_id": branch_id,
                 "store_name": text_value(order, "branchName") or text_value(branch, "branchName"),
-                "sku_id": text_value(detail, "skuId", "barcode", "spuId") or text_value(order, "skuId", "skuNo", "goodsId", "spuId", "skuCode", "barcode"),
-                "sku_name": text_value(detail, "spuName", "skuName", "goodsName", "productName") or text_value(order, "skuName", "goodsName", "spuName", "productName", "goodsTitle"),
+                "sku_id": (
+                    text_value(detail, "skuId", "barcode", "spuId")
+                    or text_value(order, "skuId", "skuNo", "goodsId", "spuId", "skuCode", "barcode")
+                ),
+                "sku_name": (
+                    text_value(detail, "spuName", "skuName", "goodsName", "productName")
+                    or text_value(
+                        order, "skuName", "goodsName", "spuName", "productName", "goodsTitle"
+                    )
+                ),
                 "category": text_value(order, "categoryName", "catgoryName", "categoryId"),
                 "brand": text_value(order, "brandName", "brandId"),
-                "quantity": text_value(detail, "demandNum", "totalNum", "signQty", "orderUnitQty") or (text_value(order, "orderQty", "goodsQty", "skuQty", "totalQty") if len(details) == 1 else ""),
+                "quantity": (
+                    text_value(detail, "demandNum", "totalNum", "signQty", "orderUnitQty")
+                    or (
+                        text_value(order, "orderQty", "goodsQty", "skuQty", "totalQty")
+                        if len(details) == 1
+                        else ""
+                    )
+                ),
                 "unit_price": text_value(detail, "price", "originalPrice", "minDemandPrice"),
                 "cost_price": format_number(current_cost),
                 "amount": raw_amount_text,
                 "cost_amount": format_number(cost_amount),
                 "gross_profit": format_number(gross_profit),
                 "delivery_cost": "",
-                "promotion_cost": text_value(detail, "discountAmt", "couponDiscountAmt", "activityDiscountAmt"),
+                "promotion_cost": text_value(
+                    detail, "discountAmt", "couponDiscountAmt", "activityDiscountAmt"
+                ),
                 "origin_order_no": text_value(order, "supplierOrderNo", "sourceOrderNo"),
                 "salesman_id": colonel_id,
-                "salesman_name": text_value(order, "colonelName") or text_value(colonel, "colonelName"),
+                "salesman_name": (
+                    text_value(order, "colonelName") or text_value(colonel, "colonelName")
+                ),
                 "deliver_id": "",
                 "deliver_name": "",
                 "business_attr": text_value(order, "platform"),
                 "business_attr_name": text_value(order, "platformName", "source"),
                 "area_id": area_id,
-                "area_name": text_value(order, "areaName") or text_value(colonel, "areaName") or text_value(area, "areaName"),
+                "area_name": (
+                    text_value(order, "areaName")
+                    or text_value(colonel, "areaName")
+                    or text_value(area, "areaName")
+                ),
                 "store_group": "",
                 "store_grade": "",
                 "settle_method": text_value(order, "payWay", "payWayName"),
@@ -447,8 +567,18 @@ def standard_sales_rows(orders, after_orders, branches, colonels, areas, product
                 "source_system": "zksr_b2b",
                 "source_table": "operator_order_details" if detail else "operator_orders",
                 "account_set": "",
-                "return_source": "order_detail" if detail_return_amount or detail_return_quantity else ("after_orders_order_level" if order_level_return_amount or order_level_return_quantity else "unavailable"),
-                "data_confidence": "current_cost_estimate" if cost_amount is not None else "partial",
+                "return_source": (
+                    "order_detail"
+                    if detail_return_amount or detail_return_quantity
+                    else (
+                        "after_orders_order_level"
+                        if order_level_return_amount or order_level_return_quantity
+                        else "unavailable"
+                    )
+                ),
+                "data_confidence": (
+                    "current_cost_estimate" if cost_amount is not None else "partial"
+                ),
             })
 
         if ret and len(details) > 1 and not order_has_detail_return:
@@ -457,9 +587,13 @@ def standard_sales_rows(orders, after_orders, branches, colonels, areas, product
             if rem_amt or rem_qty:
                 rows.append({
                     "order_id": order_id or text_value(order, "orderId"),
-                    "order_date": text_value(order, "payTime", "orderCreateTime", "createTime", "orderTime"),
+                    "order_date": text_value(
+                        order, "payTime", "orderCreateTime", "createTime", "orderTime"
+                    ),
                     "store_id": branch_id,
-                    "store_name": text_value(order, "branchName") or text_value(branch, "branchName"),
+                    "store_name": (
+                        text_value(order, "branchName") or text_value(branch, "branchName")
+                    ),
                     "sku_id": "",
                     "sku_name": "",
                     "category": text_value(order, "categoryName", "catgoryName", "categoryId"),
@@ -472,15 +606,24 @@ def standard_sales_rows(orders, after_orders, branches, colonels, areas, product
                     "gross_profit": "",
                     "delivery_cost": "",
                     "promotion_cost": "",
-                    "origin_order_no": text_value(order, "supplierOrderNo", "sourceOrderNo") or (order_id or text_value(order, "orderId")),
+                    "origin_order_no": (
+                        text_value(order, "supplierOrderNo", "sourceOrderNo")
+                        or (order_id or text_value(order, "orderId"))
+                    ),
                     "salesman_id": colonel_id,
-                    "salesman_name": text_value(order, "colonelName") or text_value(colonel, "colonelName"),
+                    "salesman_name": (
+                        text_value(order, "colonelName") or text_value(colonel, "colonelName")
+                    ),
                     "deliver_id": "",
                     "deliver_name": "",
                     "business_attr": text_value(order, "platform"),
                     "business_attr_name": "整单售后退货",
                     "area_id": area_id,
-                    "area_name": text_value(order, "areaName") or text_value(colonel, "areaName") or text_value(area, "areaName"),
+                    "area_name": (
+                        text_value(order, "areaName")
+                        or text_value(colonel, "areaName")
+                        or text_value(area, "areaName")
+                    ),
                     "store_group": "",
                     "store_grade": "",
                     "settle_method": text_value(order, "payWay", "payWayName"),
@@ -550,7 +693,9 @@ def standard_sales_rows(orders, after_orders, branches, colonels, areas, product
             "settle_time": "",
             "complete_time": text_value(after, "returnTime"),
             "return_amount": text_value(after, "returnAmt"),
-            "return_quantity": text_value(after, "returnQty", "returnQtyTotal", "returnSkuQtyTotal"),
+            "return_quantity": text_value(
+                after, "returnQty", "returnQtyTotal", "returnSkuQtyTotal"
+            ),
             "sign_diff_amount": "",
             "sign_diff_quantity": "",
             "source_system": "zksr_b2b",
@@ -563,11 +708,13 @@ def standard_sales_rows(orders, after_orders, branches, colonels, areas, product
     return rows
 
 
-def standard_inventory_rows(products, skus):
+def standard_inventory_rows(
+    products: list[Row] | None, skus: list[Row] | None
+) -> list[Row]:
     product_map = build_maps(products, "spuId", "spuNo")
-    rows = []
-    seen_skus = set()
-    seen_spus = set()
+    rows: list[Row] = []
+    seen_skus: set[str] = set()
+    seen_spus: set[str] = set()
     for sku in skus or []:
         spu_id = text_value(sku, "spuId")
         product = product_map.get(spu_id, {})
@@ -592,14 +739,18 @@ def standard_inventory_rows(products, skus):
             "brand": text_value(product, "brandName", "brandId"),
             "quantity": text_value(sku, "stock"),
             "unit_cost": cost_text,
-            "total_value": format_number(qty * cost) if qty is not None and cost is not None else "",
+            "total_value": (
+                format_number(qty * cost) if qty is not None and cost is not None else ""
+            ),
             "expiry_date": "",
             "last_sale_date": "",
             "avg_daily_sales": "",
             "days_of_stock": "",
             "warehouse": "",
             "stock_basis": "zksr_product_stock",
-            "stocktake_at": text_value(sku, "stocktake_at", "stocktakeAt", "stockDate", "snapshotDate"),
+            "stocktake_at": text_value(
+                sku, "stocktake_at", "stocktakeAt", "stockDate", "snapshotDate"
+            ),
             "unit_basis": "source_unit",
             "data_confidence": "partial",
         })
@@ -620,25 +771,31 @@ def standard_inventory_rows(products, skus):
             "brand": text_value(product, "brandName", "brandId"),
             "quantity": text_value(product, "stock"),
             "unit_cost": text_value(product, "costPrice"),
-            "total_value": format_number(qty * cost) if qty is not None and cost is not None else "",
+            "total_value": (
+                format_number(qty * cost) if qty is not None and cost is not None else ""
+            ),
             "expiry_date": "",
             "last_sale_date": "",
             "avg_daily_sales": "",
             "days_of_stock": "",
             "warehouse": "",
             "stock_basis": "zksr_product_stock",
-            "stocktake_at": text_value(product, "stocktake_at", "stocktakeAt", "stockDate", "snapshotDate"),
+            "stocktake_at": text_value(
+                product, "stocktake_at", "stocktakeAt", "stockDate", "snapshotDate"
+            ),
             "unit_basis": "source_unit",
             "data_confidence": "partial",
         })
     return rows
 
 
-def standard_store_rows(branches, colonels, areas):
+def standard_store_rows(
+    branches: list[Row] | None, colonels: list[Row] | None, areas: list[Row] | None
+) -> list[Row]:
     colonel_map = build_maps(colonels, "colonelId")
     area_map = build_maps(areas, "areaId")
-    rows = []
-    seen = set()
+    rows: list[Row] = []
+    seen: set[tuple[str, str]] = set()
     for branch in branches or []:
         store_id = text_value(branch, "branchId", "branchNo")
         store_name = text_value(branch, "branchName")
@@ -651,7 +808,11 @@ def standard_store_rows(branches, colonels, areas):
         rows.append({
             "store_id": store_id,
             "store_name": store_name,
-            "area": text_value(branch, "areaName") or text_value(colonel, "areaName") or text_value(area, "areaName"),
+            "area": (
+                text_value(branch, "areaName")
+                or text_value(colonel, "areaName")
+                or text_value(area, "areaName")
+            ),
             "store_type": text_value(branch, "channelName", "channelId"),
             "tier": text_value(branch, "branchLevel", "level", "auditState", "status"),
             "salesperson": text_value(colonel, "colonelName"),
@@ -660,9 +821,13 @@ def standard_store_rows(branches, colonels, areas):
     return rows
 
 
-def key_field_non_empty(rows_by_kind):
-    out = {}
-    columns_by_kind = {"sales": SALES_COLUMNS, "inventory": INVENTORY_COLUMNS, "stores": STORES_COLUMNS}
+def key_field_non_empty(rows_by_kind: dict[str, list[Row]]) -> dict[str, dict[str, int]]:
+    out: dict[str, dict[str, int]] = {}
+    columns_by_kind = {
+        "sales": SALES_COLUMNS,
+        "inventory": INVENTORY_COLUMNS,
+        "stores": STORES_COLUMNS,
+    }
     for kind, fields in columns_by_kind.items():
         rows = rows_by_kind.get(kind, [])
         out[kind] = {
@@ -672,17 +837,24 @@ def key_field_non_empty(rows_by_kind):
     return out
 
 
-def build_fact_support(raw, rows_by_kind):
+def build_fact_support(
+    raw: dict[str, Any], rows_by_kind: dict[str, list[Row]]
+) -> dict[str, Any]:
     debt_summary = raw.get("debt_summary") or []
     debt_details = raw.get("debt_details") or []
     price_policies = raw.get("price_policies") or []
     sales_rows = rows_by_kind.get("sales", [])
-    cost_rows = [row for row in sales_rows if text_value(row, "cost_amount") and text_value(row, "gross_profit")]
+    cost_rows = [
+        row for row in sales_rows
+        if text_value(row, "cost_amount") and text_value(row, "gross_profit")
+    ]
 
     return {
         "b2b_debt_orders": {
             "status": "warning" if debt_summary and debt_details else "unsupported",
-            "source_files": ["debt_summary.csv", "debt_details.csv"] if debt_summary and debt_details else [],
+            "source_files": (
+                ["debt_summary.csv", "debt_details.csv"] if debt_summary and debt_details else []
+            ),
             "source_objects": [
                 "/trade/order/getBranchDebtSummaryWithPagination",
                 "/trade/order/getDebtDetailsByBranchId",
@@ -695,13 +867,18 @@ def build_fact_support(raw, rows_by_kind):
             "source_files": ["price_policies.csv"] if price_policies else [],
             "source_objects": ["/product/price/list"],
             "rows": len(price_policies),
-            "boundary": "salePrice1..10/mid/large 为系统价格档位；未确认档位名称前不得直接称为保护价或审批价。",
+            "boundary": (
+                "salePrice1..10/mid/large 为系统价格档位；"
+                "未确认档位名称前不得直接称为保护价或审批价。"
+            ),
         },
         "estimated_margin_current_cost": {
             "status": "warning" if cost_rows else "unsupported",
             "source_files": ["sales.csv", "skus.csv", "products.csv"],
             "rows": len(cost_rows),
-            "boundary": "按当前 SKU/SPU 成本价估算毛利，不等同会计毛利、批次成本、费用后利润或净利。",
+            "boundary": (
+                "按当前 SKU/SPU 成本价估算毛利，不等同会计毛利、批次成本、费用后利润或净利。"
+            ),
         },
         "fee_rebate_policy": {
             "status": "unsupported",
@@ -713,11 +890,17 @@ def build_fact_support(raw, rows_by_kind):
     }
 
 
-def build_contract_check(rows_by_kind, dry_run, fact_support=None):
-    blocking_errors = []
-    warnings = []
+def build_contract_check(
+    rows_by_kind: dict[str, list[Row]],
+    dry_run: bool,
+    fact_support: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    blocking_errors: list[str] = []
+    warnings: list[str] = []
     fact_support = fact_support or {}
-    standard_rows = {kind: len(rows_by_kind.get(kind, [])) for kind in ("sales", "inventory", "stores")}
+    standard_rows = {
+        kind: len(rows_by_kind.get(kind, [])) for kind in ("sales", "inventory", "stores")
+    }
     field_coverage = key_field_non_empty(rows_by_kind)
 
     for kind, count in standard_rows.items():
@@ -772,18 +955,28 @@ def build_contract_check(rows_by_kind, dry_run, fact_support=None):
         "fact_support": fact_support,
         "metric_support": metric_support,
         "counting_basis": {
-            "standard_rows.sales": "中科 B2B sales.csv 应按可识别的订单/商品事实输出；缺 SKU 时阻断商品、品类和利润类分析",
+            "standard_rows.sales": (
+                "中科 B2B sales.csv 应按可识别的订单/商品事实输出；"
+                "缺 SKU 时阻断商品、品类和利润类分析"
+            ),
             "standard_rows.inventory": "inventory.csv 来自商品/SPU/SKU 库存字段",
             "standard_rows.stores": "stores.csv 来自门店、团长和区域字段",
-            "b2b_debt_orders": "欠款来自门店欠款汇总和门店欠款明细；使用 startDate/endDate，不复用订单 startTime/endTime",
-            "b2b_price_policy": "价目表来自 /product/price/list；价格档位含义需由客户或前端字典确认",
-            "estimated_margin_current_cost": "销售行毛利按当前 SKU/SPU 成本价估算；费用、返利、扣点仍不计入",
+            "b2b_debt_orders": (
+                "欠款来自门店欠款汇总和门店欠款明细；"
+                "使用 startDate/endDate，不复用订单 startTime/endTime"
+            ),
+            "b2b_price_policy": (
+                "价目表来自 /product/price/list；价格档位含义需由客户或前端字典确认"
+            ),
+            "estimated_margin_current_cost": (
+                "销售行毛利按当前 SKU/SPU 成本价估算；费用、返利、扣点仍不计入"
+            ),
         },
         "llm_allowed_scopes": sorted(set(scopes)),
     }
 
 
-def build_standard_rows(raw):
+def build_standard_rows(raw: dict[str, Any]) -> dict[str, list[Row]]:
     return {
         "sales": standard_sales_rows(
             raw.get("orders", []),
@@ -796,15 +989,21 @@ def build_standard_rows(raw):
             raw.get("price_policies", []),
         ),
         "inventory": standard_inventory_rows(raw.get("spu", []), raw.get("sku", [])),
-        "stores": standard_store_rows(raw.get("branches", []), raw.get("colonels", []), raw.get("areas", [])),
+        "stores": standard_store_rows(
+            raw.get("branches", []), raw.get("colonels", []), raw.get("areas", [])
+        ),
     }
 
 
-def write_standard_tables(rows_by_kind, dry_run, fact_support=None):
+def write_standard_tables(
+    rows_by_kind: dict[str, list[Row]],
+    dry_run: bool,
+    fact_support: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     standard_rows = {kind: len(rows) for kind, rows in rows_by_kind.items()}
     missing = [kind for kind, count in standard_rows.items() if count == 0]
     contract_check = build_contract_check(rows_by_kind, dry_run, fact_support)
-    summary = {
+    summary: dict[str, Any] = {
         "time": datetime.now().isoformat(),
         "dry_run": dry_run,
         "status": "missing_business_data" if missing else ("dry_run" if dry_run else "success"),
@@ -827,12 +1026,17 @@ def write_standard_tables(rows_by_kind, dry_run, fact_support=None):
     os.makedirs(REPORTS_DIR, exist_ok=True)
     with open(os.path.join(REPORTS_DIR, "zksr_standard_summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, ensure_ascii=False, indent=2)
-    with open(os.path.join(REPORTS_DIR, "zksr_b2b_contract_check.json"), "w", encoding="utf-8") as f:
+    with open(
+        os.path.join(REPORTS_DIR, "zksr_b2b_contract_check.json"), "w", encoding="utf-8"
+    ) as f:
         json.dump(contract_check, f, ensure_ascii=False, indent=2)
     with open(os.path.join(DATA_DIR, "summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, ensure_ascii=False, indent=2)
     if dry_run:
-        log(f"DRY-RUN: 标准样本 sales={standard_rows['sales']} inventory={standard_rows['inventory']} stores={standard_rows['stores']}")
+        log(
+            f"DRY-RUN: 标准样本 sales={standard_rows['sales']}"
+            f" inventory={standard_rows['inventory']} stores={standard_rows['stores']}"
+        )
         return summary
 
     save_csv(rows_by_kind["sales"], "sales.csv", SALES_COLUMNS)
@@ -841,17 +1045,24 @@ def write_standard_tables(rows_by_kind, dry_run, fact_support=None):
     summary["export_counts"] = dict(standard_rows)
     with open(os.path.join(REPORTS_DIR, "zksr_standard_summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, ensure_ascii=False, indent=2)
-    with open(os.path.join(REPORTS_DIR, "zksr_b2b_contract_check.json"), "w", encoding="utf-8") as f:
+    with open(
+        os.path.join(REPORTS_DIR, "zksr_b2b_contract_check.json"), "w", encoding="utf-8"
+    ) as f:
         json.dump(contract_check, f, ensure_ascii=False, indent=2)
     with open(os.path.join(DATA_DIR, "summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, ensure_ascii=False, indent=2)
     return summary
 
 
-def fetch_orders(token, days, *, start_date=None, end_date=None):
+def fetch_orders(
+    token: str, days: int, *, start_date: str | None = None, end_date: str | None = None
+) -> list[Row]:
     log("\n📦 拉取订单明细...")
     end = (end_date or "").strip()[:10] or datetime.now().strftime("%Y-%m-%d")
-    start = (start_date or "").strip()[:10] or (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    start = (
+        (start_date or "").strip()[:10]
+        or (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    )
     rows = fetch_pages(
         "/trade/order/getOperatorOrderPageListNew",
         token,
@@ -867,7 +1078,7 @@ def fetch_orders(token, days, *, start_date=None, end_date=None):
         "discountAmt", "couponDiscountAmt", "activityDiscountAmt", "afterReturnTotalAmt",
         "demandTotalNum", "deliveryState", "orderType", "platform", "source", "memo",
     ])
-    order_items = []
+    order_items: list[Row] = []
     for order in rows:
         details = order.get("supplierOrderDtlRespVOList")
         if not isinstance(details, list):
@@ -892,10 +1103,15 @@ def fetch_orders(token, days, *, start_date=None, end_date=None):
     return rows
 
 
-def fetch_after_orders(token, days, *, start_date=None, end_date=None):
+def fetch_after_orders(
+    token: str, days: int, *, start_date: str | None = None, end_date: str | None = None
+) -> list[Row]:
     log("\n🔄 拉取售后...")
     end = (end_date or "").strip()[:10] or datetime.now().strftime("%Y-%m-%d")
-    start = (start_date or "").strip()[:10] or (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    start = (
+        (start_date or "").strip()[:10]
+        or (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    )
     rows = fetch_pages(
         "/trade/after/list",
         token,
@@ -915,7 +1131,7 @@ def fetch_after_orders(token, days, *, start_date=None, end_date=None):
     return rows
 
 
-def fetch_spu(token):
+def fetch_spu(token: str) -> list[Row]:
     log("\n🏷️ 拉取商品SPU...")
     rows = fetch_pages("/product/spu/list", token, page_size=500)
     save_csv(rows, "products.csv", [
@@ -925,7 +1141,7 @@ def fetch_spu(token):
     return rows
 
 
-def fetch_sku(token):
+def fetch_sku(token: str) -> list[Row]:
     log("\n📋 拉取商品SKU...")
     rows = fetch_pages("/product/sku/list", token, page_size=500)
     save_csv(rows, "skus.csv", [
@@ -936,7 +1152,7 @@ def fetch_sku(token):
     return rows
 
 
-def fetch_price_policies(token):
+def fetch_price_policies(token: str) -> list[Row]:
     log("\n🏷️ 拉取 B2B 价目表...")
     rows = fetch_pages("/product/price/list", token, page_size=500)
     save_csv(rows, "price_policies.csv", [
@@ -948,11 +1164,16 @@ def fetch_price_policies(token):
     return rows
 
 
-def fetch_debt_orders(token, days, *, start_date=None, end_date=None):
+def fetch_debt_orders(
+    token: str, days: int, *, start_date: str | None = None, end_date: str | None = None
+) -> dict[str, list[Row]]:
     log("\n💳 拉取 B2B 欠款订单...")
     end = (end_date or "").strip()[:10] or datetime.now().strftime("%Y-%m-%d")
-    start = (start_date or "").strip()[:10] or (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
-    base_body = {"startDate": start, "endDate": end, "dateType": 1}
+    start = (
+        (start_date or "").strip()[:10]
+        or (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    )
+    base_body: dict[str, Any] = {"startDate": start, "endDate": end, "dateType": 1}
     summaries = fetch_pages(
         "/trade/order/getBranchDebtSummaryWithPagination",
         token,
@@ -966,7 +1187,7 @@ def fetch_debt_orders(token, days, *, start_date=None, end_date=None):
         "districtName", "streetName", "debtOrderCount", "totalDebtAmount",
     ])
 
-    details = []
+    details: list[Row] = []
     for row in summaries:
         branch_id = text_value(row, "branchId")
         if not branch_id:
@@ -999,7 +1220,7 @@ def fetch_debt_orders(token, days, *, start_date=None, end_date=None):
     return {"summary": summaries, "details": details}
 
 
-def fetch_branches(token):
+def fetch_branches(token: str) -> list[Row]:
     log("\n🏪 拉取门店...")
     rows = fetch_pages("/member/branch/getBranchDropdownPage", token, page_size=500)
     save_csv(rows, "branches.csv", [
@@ -1010,7 +1231,7 @@ def fetch_branches(token):
     return rows
 
 
-def fetch_colonels(token):
+def fetch_colonels(token: str) -> list[Row]:
     log("\n👥 拉取业务员...")
     rows = fetch_pages("/member/colonel/list?isPage=1", token)
     save_csv(rows, "colonels.csv", [
@@ -1021,7 +1242,7 @@ def fetch_colonels(token):
     return rows
 
 
-def fetch_suppliers(token):
+def fetch_suppliers(token: str) -> list[Row]:
     log("\n🏢 拉取供应商...")
     rows = fetch_pages("/system/supplier/getSupplierDropdown", token, page_size=500)
     save_csv(rows, "suppliers.csv", [
@@ -1031,10 +1252,10 @@ def fetch_suppliers(token):
     return rows
 
 
-def fetch_areas(token):
+def fetch_areas(token: str) -> list[Row]:
     log("\n🗺️ 拉取区域...")
     result = api_request("/system/area/getAreaList", token)
-    rows = (result or {}).get("data") if is_ok(result) else None
+    rows: Any = (result or {}).get("data") if is_ok(result) else None
     if not isinstance(rows, list):
         log("  ⚠️ 区域接口未返回 list，跳过")
         rows = []
@@ -1042,10 +1263,10 @@ def fetch_areas(token):
         "areaId", "pid", "areaName", "level", "sortNum",
         "status", "dcId", "localFlag",
     ])
-    return rows
+    return list(rows)
 
 
-def fetch_homepage_summary(token):
+def fetch_homepage_summary(token: str) -> dict[str, Any]:
     log("\n📊 拉取经营汇总（首页+TOP10）...")
     today = datetime.now().strftime("%Y-%m-%d")
     qs = f"?startDate={today}&endDate={today}"
@@ -1077,7 +1298,7 @@ def fetch_homepage_summary(token):
     return summary
 
 
-def main():
+def main() -> None:
     global CONFIG_PATH, _BASE_URL, DATA_DIR, REPORTS_DIR, LOG_FILE, TOKEN_FILE, LAST_REFRESH_FILE
     _PAGINATION_WARNINGS.clear()
 
@@ -1086,7 +1307,11 @@ def main():
     parser.add_argument("--out-dir", default=None, help="产物输出目录（默认读 DEALER_DATA_DIR）")
     parser.add_argument("--start-date", default="", help="抓取开始日期（YYYY-MM-DD）")
     parser.add_argument("--end-date", default="", help="抓取结束日期（YYYY-MM-DD）")
-    parser.add_argument("--dry-run", action="store_true", help="拉取业务数据并生成摘要,不写标准 sales/inventory/stores.csv")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="拉取业务数据并生成摘要,不写标准 sales/inventory/stores.csv",
+    )
     args = parser.parse_args()
     CONFIG_PATH = os.path.expanduser(args.config)
     if args.out_dir:
@@ -1127,21 +1352,28 @@ def main():
     days = int(config.get("fetch_days", 30))
     start_date = (args.start_date or "").strip()[:10] or None
     end_date = (args.end_date or "").strip()[:10] or None
-    failures = []
-    raw_results = {}
-    for name, fn in [
+    failures: list[str] = []
+    raw_results: dict[str, Any] = {}
+    tasks: list[tuple[str, Callable[[], Any]]] = [
         ("homepage_summary", lambda: fetch_homepage_summary(token)),
-        ("orders",           lambda: fetch_orders(token, days, start_date=start_date, end_date=end_date)),
-        ("after_orders",     lambda: fetch_after_orders(token, days, start_date=start_date, end_date=end_date)),
-        ("spu",              lambda: fetch_spu(token)),
-        ("sku",              lambda: fetch_sku(token)),
-        ("price_policies",   lambda: fetch_price_policies(token)),
-        ("debt_orders",      lambda: fetch_debt_orders(token, days, start_date=start_date, end_date=end_date)),
-        ("branches",         lambda: fetch_branches(token)),
-        ("colonels",         lambda: fetch_colonels(token)),
-        ("suppliers",        lambda: fetch_suppliers(token)),
-        ("areas",            lambda: fetch_areas(token)),
-    ]:
+        ("orders", lambda: fetch_orders(token, days, start_date=start_date, end_date=end_date)),
+        (
+            "after_orders",
+            lambda: fetch_after_orders(token, days, start_date=start_date, end_date=end_date),
+        ),
+        ("spu", lambda: fetch_spu(token)),
+        ("sku", lambda: fetch_sku(token)),
+        ("price_policies", lambda: fetch_price_policies(token)),
+        (
+            "debt_orders",
+            lambda: fetch_debt_orders(token, days, start_date=start_date, end_date=end_date),
+        ),
+        ("branches", lambda: fetch_branches(token)),
+        ("colonels", lambda: fetch_colonels(token)),
+        ("suppliers", lambda: fetch_suppliers(token)),
+        ("areas", lambda: fetch_areas(token)),
+    ]
+    for name, fn in tasks:
         try:
             raw_results[name] = fn()
         except Exception:
@@ -1149,7 +1381,8 @@ def main():
             raw_results[name] = []
             log(f"  ❌ {name} 异常:\n{traceback.format_exc()}", also_print=False)
 
-    debt_orders = raw_results.get("debt_orders") if isinstance(raw_results.get("debt_orders"), dict) else {}
+    raw_debt = raw_results.get("debt_orders")
+    debt_orders: dict[str, Any] = raw_debt if isinstance(raw_debt, dict) else {}
     raw_results["debt_summary"] = debt_orders.get("summary") or []
     raw_results["debt_details"] = debt_orders.get("details") or []
     rows_by_kind = build_standard_rows(raw_results)
@@ -1159,7 +1392,11 @@ def main():
     with open(LAST_REFRESH_FILE, "w", encoding="utf-8") as f:
         json.dump({
             "time": datetime.now().isoformat(),
-            "status": "success" if not failures and not standard_summary["missing_business_kinds"] else "partial",
+            "status": (
+                "success"
+                if not failures and not standard_summary["missing_business_kinds"]
+                else "partial"
+            ),
             "data_source": "zksr_b2b",
             "failures": failures,
             "fetch_days": days,

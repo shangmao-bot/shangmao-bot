@@ -30,9 +30,8 @@ def test_0031_tables_have_force_rls_and_zero_sales_privilege(admin_engine, app_e
                 ),
                 {"tbl": tbl},
             ).one()
-            assert bool(row[0]) is True and bool(row[1]) is True, (
-                f"{tbl} 必须开启 FORCE ROW LEVEL SECURITY"
-            )
+            assert bool(row[0]) is True, f"{tbl} 必须开启 ROW LEVEL SECURITY"
+            assert bool(row[1]) is True, f"{tbl} 必须开启 FORCE ROW LEVEL SECURITY"
 
     # smb_sales 角色在数据库层零权限（绝不允许读/写任何云端配置、任务或用量表）
     with rls_session("t_rls_a", "u_sales_1", "sales", engine=app_engine) as s_sales:
@@ -54,11 +53,13 @@ def test_0031_cross_tenant_and_cross_user_job_token_isolation(app_engine) -> Non
             per_user_daily_credit_cap=300,
         )
         cfg_a = cloud_advisor.load_cloud_advisor_config(s_a, "t_iso_a")
-        assert cfg_a.cloud_enabled is True and cfg_a.per_user_daily_credit_cap == 300
+        assert cfg_a.cloud_enabled is True
+        assert cfg_a.per_user_daily_credit_cap == 300
 
     with rls_session("t_iso_b", "u_boss_b", "boss", engine=app_engine) as s_b:
         cfg_cross = cloud_advisor.load_cloud_advisor_config(s_b, "t_iso_a")
-        assert cfg_cross.cloud_enabled is False and cfg_cross.per_user_daily_credit_cap == 200
+        assert cfg_cross.cloud_enabled is False
+        assert cfg_cross.per_user_daily_credit_cap == 200
 
     # 2) 非老板（finance）严禁改/写 sys_cloud_advisor_config（RLS UPDATE 0 行 + INSERT 抛异常）
     with rls_session("t_iso_a", "u_fin_a", "finance", engine=app_engine) as s_fin:

@@ -56,29 +56,37 @@ def test_zk1_14_t07_min_distribution_pct_and_max_ar_days_four_states_and_priorit
 
     # 1) min_distribution_pct：低于(<60)冲突、等于(60)合规、高于(75)合规、缺值(None)待核
     f_dist_low = evaluate_judgment_conflicts([dist_rule], distribution_pct=Decimal("45.0"))
-    assert len(f_dist_low) == 1 and f_dist_low[0].status == "conflict"
+    assert len(f_dist_low) == 1
+    assert f_dist_low[0].status == "conflict"
 
     f_dist_eq = evaluate_judgment_conflicts([dist_rule], distribution_pct=Decimal("60.0"))
-    assert len(f_dist_eq) == 1 and f_dist_eq[0].status == "compliant"
+    assert len(f_dist_eq) == 1
+    assert f_dist_eq[0].status == "compliant"
 
     f_dist_hi = evaluate_judgment_conflicts([dist_rule], distribution_pct=Decimal("75.0"))
-    assert len(f_dist_hi) == 1 and f_dist_hi[0].status == "compliant"
+    assert len(f_dist_hi) == 1
+    assert f_dist_hi[0].status == "compliant"
 
     f_dist_missing = evaluate_judgment_conflicts([dist_rule], distribution_pct=None)
-    assert len(f_dist_missing) == 1 and f_dist_missing[0].status == "pending_data"
+    assert len(f_dist_missing) == 1
+    assert f_dist_missing[0].status == "pending_data"
 
     # 2) max_ar_days：低于(15)合规、等于(30)合规、高于(45)冲突、缺值(None)待核
     f_ar_low = evaluate_judgment_conflicts([ar_rule], observed_ar_days=15)
-    assert len(f_ar_low) == 1 and f_ar_low[0].status == "compliant"
+    assert len(f_ar_low) == 1
+    assert f_ar_low[0].status == "compliant"
 
     f_ar_eq = evaluate_judgment_conflicts([ar_rule], observed_ar_days=30)
-    assert len(f_ar_eq) == 1 and f_ar_eq[0].status == "compliant"
+    assert len(f_ar_eq) == 1
+    assert f_ar_eq[0].status == "compliant"
 
     f_ar_hi = evaluate_judgment_conflicts([ar_rule], observed_ar_days=45)
-    assert len(f_ar_hi) == 1 and f_ar_hi[0].status == "conflict"
+    assert len(f_ar_hi) == 1
+    assert f_ar_hi[0].status == "conflict"
 
     f_ar_missing = evaluate_judgment_conflicts([ar_rule], observed_ar_days=None)
-    assert len(f_ar_missing) == 1 and f_ar_missing[0].status == "pending_data"
+    assert len(f_ar_missing) == 1
+    assert f_ar_missing[0].status == "pending_data"
 
     # 3) 合并优先级：同规则多项判据时 conflict > pending_data > compliant
     combo = _mk_rule("COMBO-14", {"min_distribution_pct": 60.0, "max_ar_days": 30})
@@ -87,13 +95,15 @@ def test_zk1_14_t07_min_distribution_pct_and_max_ar_days_four_states_and_priorit
             [combo], distribution_pct=Decimal("40.0"), observed_ar_days=None
         )
     )
-    assert len(merged_cp) == 1 and merged_cp[0].status == "conflict"
+    assert len(merged_cp) == 1
+    assert merged_cp[0].status == "conflict"
     merged_pc = consolidate_rule_findings(
         evaluate_judgment_conflicts(
             [combo], distribution_pct=Decimal("80.0"), observed_ar_days=None
         )
     )
-    assert len(merged_pc) == 1 and merged_pc[0].status == "pending_data"
+    assert len(merged_pc) == 1
+    assert merged_pc[0].status == "pending_data"
 
 
 def test_zk1_14_t07_long_rule_3rd_rule_synonym_inverted_actions_negation_and_exceptions() -> None:

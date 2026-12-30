@@ -29,7 +29,7 @@ import threading
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
@@ -477,7 +477,7 @@ def _decode_jwt_exp_iso(token: str) -> str:
     if isinstance(exp, (int, float)) and exp > 10_000_000_000:
         exp = exp / 1000
     if isinstance(exp, (int, float)) and exp > 0:
-        return datetime.fromtimestamp(exp, tz=timezone.utc).isoformat()
+        return datetime.fromtimestamp(exp, tz=UTC).isoformat()
     return ""
 
 
@@ -541,7 +541,14 @@ def _load_shared_token_parser() -> Callable[[str], dict[str, str]]:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     parser_fn = module.parse_zhoupu_token_input
-    return parser_fn
+    if not callable(parser_fn):
+        raise ImportError(f"共享令牌解析函数不可调用: {mod_path}")
+
+    def _wrapped(raw: str) -> dict[str, str]:
+        res = parser_fn(raw)
+        return dict(res) if isinstance(res, dict) else {}
+
+    return _wrapped
 
 
 def parse_token_stdin_payload(raw_text: str) -> dict[str, str]:
@@ -608,13 +615,13 @@ def _parse_expiry_dt(raw: str) -> datetime | None:
     try:
         dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
+            dt = dt.replace(tzinfo=UTC)
         return dt
     except ValueError:
         pass
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
         try:
-            return datetime.strptime(text[:19], fmt).replace(tzinfo=timezone.utc)
+            return datetime.strptime(text[:19], fmt).replace(tzinfo=UTC)
         except ValueError:
             continue
     return None
@@ -658,7 +665,7 @@ def _read_session_status(home_dir: Path, spec: FetcherSpec) -> dict[str, Any]:
     if expires_at_raw:
         exp_dt = _parse_expiry_dt(expires_at_raw)
         if exp_dt is not None:
-            delta = exp_dt - datetime.now(timezone.utc)
+            delta = exp_dt - datetime.now(UTC)
             rem_days = round(delta.total_seconds() / 86400.0, 1)
             return {
                 "has_session": True,
@@ -769,7 +776,7 @@ def login_fetcher(
                     ),
                 }
             exp_dt = _parse_expiry_dt(exp_iso)
-            if exp_dt is None or exp_dt <= datetime.now(timezone.utc):
+            if exp_dt is None or exp_dt <= datetime.now(UTC):
                 return {
                     "ok": False,
                     "system_id": spec.system_id,
@@ -789,7 +796,7 @@ def login_fetcher(
                 "_meta": {
                     "software": "舟谱云管家",
                     "jwt_expiry": exp_iso,
-                    "captured_at": datetime.now(timezone.utc).isoformat(),
+                    "captured_at": datetime.now(UTC).isoformat(),
                     "login_mode": "token-supplied",
                 },
                 "data_source": "zhoupu",
@@ -799,7 +806,7 @@ def login_fetcher(
                     "uid": uid_val or "1",
                     "jwt": clean_jwt,
                     "expires_at": exp_iso,
-                    "captured_at": datetime.now(timezone.utc).isoformat(),
+                    "captured_at": datetime.now(UTC).isoformat(),
                     "login_mode": "token-supplied",
                 },
             }
@@ -1739,10 +1746,20 @@ def _convert_bundle_for_spec(
                     ],
                 }
             )
+        contract_snap_date: str | None = None
+        for _src_name, summary_obj in loaded_contracts:
+            for key in ("inventory_snapshot_date", "snapshot_date", "generated_at", "exported_at"):
+                raw_d = str(summary_obj.get(key) or "").strip()
+                if len(raw_d) >= 10 and raw_d[4:5] == "-" and raw_d[7:8] == "-":
+                    contract_snap_date = raw_d[:10]
+                    break
+            if contract_snap_date:
+                break
         res = load_lakala_package(
             bundle_dir,
             tenant_id=tenant_id,
             manifest=manifest,
+            snapshot_date_fallback=contract_snap_date or snapshot_date_fallback,
         )
         if res.package is None:
             err_detail = "；".join(res.pre_errors) or "拉卡拉标准包转译失败"

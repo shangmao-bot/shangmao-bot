@@ -67,7 +67,8 @@ def fake(tmp_path, monkeypatch):
         return settings["key"]
 
     def handle(request):
-        assert request.method == "POST" and str(request.url) == _URL + "/chat/completions"
+        assert request.method == "POST"
+        assert str(request.url) == _URL + "/chat/completions"
         assert request.headers["Authorization"] == "Bearer " + settings["key"]
         body = json.loads(request.content)
         settings["requests"].append(body)
@@ -95,7 +96,8 @@ def fake(tmp_path, monkeypatch):
 
         def pin(base_url, **kwargs):
             settings["pins"].append(base_url)
-            assert kwargs["tenant_id"] == _TENANT and kwargs["config_dir"] == tmp_path
+            assert kwargs["tenant_id"] == _TENANT
+            assert kwargs["config_dir"] == tmp_path
             assert kwargs["allowed_hosts"] == ("api.deepseek.com",)
             return real_pin(base_url, http_client=client, **kwargs)
 
@@ -130,7 +132,8 @@ def test_order_preview_is_offline_and_matches_every_sent_chunk(fake, tmp_path, m
     ).quantize(Decimal("0.0001"), rounding=ROUND_CEILING)
     assert not fake["reads"]
     assert not order_deepseek.check_cloud(_TENANT, tmp_path, viewer=_VIEWER)
-    assert not fake["pins"] and not fake["requests"]
+    assert not fake["pins"]
+    assert not fake["requests"]
     rows, usage = _run(tmp_path, tasks, model)
     assert usage == {"requests": 3, "prompt_tokens": 300, "completion_tokens": 240}
     assert sorted(int(r["id"]) for r in rows) == list(range(len(tasks)))
@@ -139,9 +142,11 @@ def test_order_preview_is_offline_and_matches_every_sent_chunk(fake, tmp_path, m
     all_inputs = []
     assert sum(b["max_tokens"] for b in fake["requests"]) == quote["output_tokens"]
     for body in fake["requests"]:
-        assert body["model"] == model and body["thinking"] == {"type": "disabled"}
+        assert body["model"] == model
+        assert body["thinking"] == {"type": "disabled"}
         assert body["response_format"] == {"type": "json_object"}
-        assert _TENANT not in str(body) and fake["key"] not in str(body)
+        assert _TENANT not in str(body)
+        assert fake["key"] not in str(body)
         all_inputs.extend(json.loads(body["messages"][1]["content"]))
     assert all_inputs == tasks
 
@@ -178,7 +183,8 @@ def test_unavailable_or_non_deepseek_key_is_never_sent(fake, fields, tmp_path):
 )
 def test_web_viewer_checked_before_secret(fake, fields, tmp_path):
     assert not _run(tmp_path, _tasks(), viewer=replace(_VIEWER, **fields))[0]
-    assert not fake["pins"] and not fake["reads"]
+    assert not fake["pins"]
+    assert not fake["reads"]
 
 
 @pytest.mark.parametrize("bad", ["key", "lock", "tenant", "provider"])
@@ -195,7 +201,9 @@ def test_revoke_between_chunks_stops_before_next_request(fake, tmp_path, monkeyp
 
     fake["change"] = revoke
     rows, usage = _run(tmp_path, _tasks(65))
-    assert len(rows) == 32 and usage["requests"] == len(fake["pins"]) == 1
+    assert len(rows) == 32
+    assert usage["requests"] == 1
+    assert len(fake["pins"]) == 1
 
 
 @pytest.mark.parametrize("bad", ["blank", "length", "duplicate", "bool", "extra", "timeout"])
@@ -220,7 +228,9 @@ def test_invalid_output_or_timeout_never_retries_or_returns_raw_data(fake, tmp_p
 
     fake["change"] = corrupt
     rows, usage = _run(tmp_path, _tasks(65))
-    assert not rows and usage["requests"] == len(fake["requests"]) == 1
+    assert not rows
+    assert usage["requests"] == 1
+    assert len(fake["requests"]) == 1
     assert usage["prompt_tokens"] == (0 if bad == "timeout" else 100)
     assert fake["key"] not in caplog.text
 
@@ -234,9 +244,9 @@ def test_preflight_rejects_changed_key_unknown_model_or_extra_fields(fake, tmp_p
         (_FLASH, _tasks() * 2),
         (_PRO, [*_tasks(32), {**_tasks()[0], "id": "new", "price": 100}]),
     ]:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=r"请选择 DeepSeek|订单脱敏"):
             order_deepseek.quote(model, tasks)
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=r"请选择 DeepSeek|订单脱敏"):
             _run(tmp_path, tasks, model)
     assert not fake["pins"]
 
@@ -244,6 +254,7 @@ def test_preflight_rejects_changed_key_unknown_model_or_extra_fields(fake, tmp_p
 def test_reject_local_text_before_even_resolving_dns(fake, tmp_path):
     tasks = _tasks()
     tasks[0]["text"] = "我方向乙厂进货，甲品7箱，整行224763分"
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="订单脱敏字段或序号异常"):
         _run(tmp_path, tasks)
-    assert not fake["pins"] and not fake["requests"]
+    assert not fake["pins"]
+    assert not fake["requests"]

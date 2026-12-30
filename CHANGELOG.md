@@ -1,10 +1,26 @@
 # 更新日志（Changelog）
 
-> **版本编号说明（2026-12-28）**：现行版本语义为 **1.x**（最新 `v1.7.19`，2026-12-28）。
+> **版本编号说明（2026-12-30）**：现行版本语义为 **1.x**（最新 `v1.7.21`，2026-12-30）。
 > 仓库内同时存在 `v2.1.x` 系列 Tag（2026-12-01～12-02），那是**旧编号体系遗留**，不是"比 1.5.1 更新"。
 > 按版本排序请用日期：`git for-each-ref --sort=-creatordate refs/tags`。
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 约定记录「啄客AI」（原经销商AI参谋 / 商贸Bot）公开版的重要变更。
+
+## [1.7.21] - 2026-12-30
+
+> 注：`v1.7.20` 候选未正式对外发布，其全部变更（迁移 `0045` 跨年多客精度与五态成本治理、迁移 `0046` 百万行大账套 `FORCE RLS` 双日汇总秒级看板与并发防脏读、智能问数与对账边界闭环）均已合并纳入本版随 `v1.7.21` 一并交付。
+
+- **全仓前端纯 DOM 加固与零 `innerHTML` 棘轮**　将 `v2_app.js`、`charts.js`、`admin_users.js`、`mobile_qr.js` 4 个历史前端模块的 41 处 `.innerHTML` 彻底重构为纯 DOM API（含 SVG 命名空间与收据抽屉 `DOMParser` 白名单清洗），同步新增全仓 `.innerHTML` 棘轮门禁锁定 29/30 非三方前端文件永保 0 处 `.innerHTML`。
+- **11 套 ERP 只读抓取套件全量类型化、规范文档与边界缺陷修复**　全部 28 个抓取脚本通过严格类型检查与 `ruff` 零容忍门禁（`check_fetchers_gate.py`）；补齐全部 9 家缺失的 ERP `API_SPEC.md` 达到 11/11 全覆盖；同步修复拉卡拉日志计数变量错用、用友 T+ 直登非对象响应静默吞错、`record_path`/`url` 空值强转、舟谱依赖导入探测与配置损坏非对象 JSON 防护等边界问题。
+- **架构解耦、静态门禁升级与回归覆盖扩容**　将 55 个零依赖 Pydantic DTO 从 `api/cockpit_schemas.py` 下沉至 `schemas/cockpit.py`（保留 100% 兼容重导出，架构反向依赖白名单从 25 条压减至 12 条）；启用 `mypy warn_return_any = true` 与全测试集 `ruff PT` 规则（覆盖 `tests/`、`extract_readonly/tests/` 与离线测试）；新增 336 项离线单测与回归断言，不改动任何财务核算公式、SQL 或数据库权限口径。
+- **升级**　从现役公开版 `v1.7.19` 升级至 `v1.7.21` **包含 2 个新增数据库迁移**（随 `v1.7.20` 合并纳入：`0045_wo71_qty_precision_and_cost_state`、`0046_wo72_wave3_return_cost_and_daily_rollup`，共 49 个单头迁移；从 `v1.7.20` 升级则零新增迁移）。请先停服并验证备份可恢复，沿用原数据库和实例目录，执行 `uv run smb db upgrade` 确认迁移头为 `0046_wo72_wave3_return_cost_and_daily_rollup`；容器或跨机部署须持久化挂载 `<SHANGMAO_HOME>`（或固定注入 `SMB_PII_REDACTION_SECRET`）并与数据库分开备份；重启后强制刷新浏览器（Ctrl+F5 / Cmd+Shift+R）。
+
+## [1.7.20] - 2026-12-29（未正式发布，已并入 1.7.21）
+
+- **跨年多客精度与成本治理（迁移 `0045`）**　订单/退货/库存数量列扩展至 `NUMERIC(18,6)` 根治多位小数退货整包拒收；销售行引入五态 `cost_state`（`known_positive`/`known_sub_cent`/`confirmed_zero`/`missing`/`suspicious_placeholder`）严守成本列级隔离，隔离疑似占位成本同时保留合法低价品并拒收矛盾输入；库存快照支持 `partial_lots_sum` 保留已知批次货值且绝不稀释单价，负库存保留有符号负货值；含手机号/证件号样式的业务键改用库外 256-bit 随机密钥（`<SHANGMAO_HOME>/pii_redaction_secret.key`，权限 `0600`）原子落盘做不可逆 HMAC 替换。
+- **百万行大账套架构提速与并发防脏读（迁移 `0046`）**　退货成本直落 `std_return_lines.erp_cost_amount_cents`（严禁授予 `smb_sales`）彻底消除查询路径扫描 `raw_documents`；新增 `FORCE RLS` 普通日汇总表 `rpt_daily_store_sales`（业务员仅授非成本列 + 片区行隔离）与 `rpt_daily_product_sales`（仅限内部员工 `smb_staff`、对 `smb_sales` 零授权），配套按事务 `xid` 追加的脏标记表 `rpt_rollup_dirty_marks`、4 类语句级触发器（覆盖 `INSERT`/`UPDATE`/`DELETE`/`TRUNCATE`）、租户级咨询锁与 `SAVEPOINT` 刷新保护；同步优化门店生命周期、售后覆盖、纯 SQL 复购预警与一店三卡提炼，255 万行 365 天核心看板稳态响应全部压进 5 秒内并与实时 SQL 保持分厘一致。
+- **智能问数与对账边界闭环**　修复问数证据指标/日段/双店核验、单仓拦截、环比可比与纯退货保留边界，统一关联退货成本先乘后除再 `ROUND(..., 6)` 消除 1 分舍入差。
+- **升级**　从 v1.7.19 升级至 v1.7.20 **包含 2 个新增数据库迁移**（`0045_wo71_qty_precision_and_cost_state`、`0046_wo72_wave3_return_cost_and_daily_rollup`，共 49 个单头迁移）。请先停服并验证备份可恢复，沿用原数据库和实例目录，执行 `uv run smb db upgrade` 确认迁移头为 `0046_wo72_wave3_return_cost_and_daily_rollup`；容器或跨机部署须持久化挂载 `<SHANGMAO_HOME>`（或固定注入 `SMB_PII_REDACTION_SECRET`）并与数据库分开备份。
 
 ## [1.7.19] - 2026-12-28
 

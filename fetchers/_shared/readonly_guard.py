@@ -9,6 +9,7 @@ All ERP fetchers in `fetchers/` import these helpers to enforce:
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import json
 import os
@@ -259,10 +260,8 @@ def write_secure_json(path: str | Path, payload: Any) -> None:
     """Atomically write JSON with 0600 permissions and O_NOFOLLOW protection."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    try:
+    with contextlib.suppress(OSError):
         os.chmod(target.parent, 0o700)
-    except OSError:
-        pass
     if target.is_symlink():
         raise ReadOnlyGuardError(f"安全拦截：拒绝向符号链接写入凭据文件 {target}")
 
@@ -276,20 +275,14 @@ def write_secure_json(path: str | Path, payload: Any) -> None:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
             handle.flush()
-            try:
+            with contextlib.suppress(OSError):
                 os.fsync(handle.fileno())
-            except OSError:
-                pass
-        try:
+        with contextlib.suppress(OSError):
             os.chmod(tmp, 0o600)
-        except OSError:
-            pass
         os.replace(tmp, target)
     except Exception:
-        try:
+        with contextlib.suppress(OSError):
             tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
         raise
 
 

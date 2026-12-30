@@ -93,7 +93,8 @@ def test_manual_confidence_cannot_prove_cost(tmp_path):
             assert line["cost_evidence"] == "missing_evidence"
         else:
             assert line["unit_cost"] == "6.0000"
-            assert "cost_evidence" not in line and not pkg.extra_raw_docs
+            assert "cost_evidence" not in line
+            assert not pkg.extra_raw_docs
 
 
 @pytest.mark.parametrize("source", [

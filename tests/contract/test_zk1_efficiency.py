@@ -226,7 +226,8 @@ def test_zk1_07_t09_missing_return_cov_prefix_collision_permutation_tie_and_self
             blob_no_cov = " ".join([r_no_cov_worst["reply"], *r_no_cov_worst["bullets"]])
             assert "李乙" not in r_no_cov_worst["reply"], r_no_cov_worst["reply"]
             assert "并列" not in blob_no_cov, blob_no_cov
-            assert "倒数第 1" not in blob_no_cov and "总第" not in blob_no_cov, blob_no_cov
+            assert "倒数第 1" not in blob_no_cov, blob_no_cov
+            assert "总第" not in blob_no_cov, blob_no_cov
             assert "待核" in r_no_cov_worst["reply"], r_no_cov_worst["reply"]
 
         # 缺销退时点名王伟强：不能答成王伟，也不能给“总第 X 名”，但仍返回可用订单与管辖开单数
@@ -263,7 +264,8 @@ def test_zk1_07_t09_missing_return_cov_prefix_collision_permutation_tie_and_self
 
         # 明确末位：李乙 1,000.00（总第 5 名）
         r_worst = _chat(boss_c, "boss-1", "本月谁的业绩最差？")
-        assert "李乙" in r_worst["reply"] and "1,000.00" in r_worst["reply"]
+        assert "李乙" in r_worst["reply"]
+        assert "1,000.00" in r_worst["reply"]
         assert "总第 5 名" in r_worst["reply"]
 
         # 3) 调换 rep_rows 明细顺序，回答、金额与名次完全不变
@@ -292,8 +294,10 @@ def test_zk1_07_t09_missing_return_cov_prefix_collision_permutation_tie_and_self
         # 5) 同名不同人（张伟 -> rep_zw_north / south）：老板视角澄清，按 rep_user_id 精确返回
         r_homonym = _chat(boss_c, "boss-1", "张伟本月业绩怎么样？")
         assert "同名" in r_homonym["reply"]
-        assert "rep_zw_north" in r_homonym["reply"] and "rep_zw_south" in r_homonym["reply"]
-        assert "4,000.00" not in r_homonym["reply"] and "2,000.00" not in r_homonym["reply"]
+        assert "rep_zw_north" in r_homonym["reply"]
+        assert "rep_zw_south" in r_homonym["reply"]
+        assert "4,000.00" not in r_homonym["reply"]
+        assert "2,000.00" not in r_homonym["reply"]
 
         r_zw_south = _chat(boss_c, "boss-1", "rep_zw_south 本月业绩怎么样？")
         assert "2,000.00" in r_zw_south["reply"]
@@ -332,7 +336,8 @@ def test_zk1_07_t09_missing_return_cov_prefix_collision_permutation_tie_and_self
 
         r_tie_1 = _chat(boss_c, "boss-1", "本月谁的业绩最差？")
         assert "并列" in r_tie_1["reply"]
-        assert "李乙" in r_tie_1["reply"] and "rep_zw_south" in r_tie_1["reply"]
+        assert "李乙" in r_tie_1["reply"]
+        assert "rep_zw_south" in r_tie_1["reply"]
         assert "2,000.00" in r_tie_1["reply"]
 
         monkeypatch.setattr(ai_advisor, "query_efficiency", _permuted_qe)
@@ -354,9 +359,13 @@ def test_zk1_07_t09_missing_return_cov_prefix_collision_permutation_tie_and_self
                 ]
             )
             assert "4,000.00" in rs["reply"], (q_sales, rs["reply"])
-            assert "全团队" not in s_blob and "人均" not in s_blob, (q_sales, s_blob)
-            assert "总第" not in s_blob and "第 1 名" not in s_blob, (q_sales, s_blob)
-            assert "rep_zw_south" not in s_blob and "王伟" not in s_blob and "李乙" not in s_blob
+            assert "全团队" not in s_blob, (q_sales, s_blob)
+            assert "人均" not in s_blob, (q_sales, s_blob)
+            assert "总第" not in s_blob, (q_sales, s_blob)
+            assert "第 1 名" not in s_blob, (q_sales, s_blob)
+            assert "rep_zw_south" not in s_blob
+            assert "王伟" not in s_blob
+            assert "李乙" not in s_blob
 
     # 8) 锁定状态与开单人只读推导状态（order_taker_derived）：绝不虚构排名或报“0人成交”
     tid_locked = f"{seed.tenant_id}-zk107lock"
@@ -364,7 +373,8 @@ def test_zk1_07_t09_missing_return_cov_prefix_collision_permutation_tie_and_self
         rl = _chat(lock_c, "boss-1", "业务员团队业绩排名怎么样？")
         l_blob = " ".join([rl["reply"], *rl["bullets"]])
         assert "尚未导入" in rl["reply"] or "未导入" in rl["reply"] or "归属" in rl["reply"]
-        assert "第 1 名" not in l_blob and "0 位业务员产生有效业绩" not in l_blob
+        assert "第 1 名" not in l_blob
+        assert "0 位业务员产生有效业绩" not in l_blob
 
     tid_ot = f"{seed.tenant_id}-zk107ot"
     with seed.session() as db, db.begin():
@@ -426,4 +436,6 @@ def test_zk1_07_t09_missing_return_cov_prefix_collision_permutation_tie_and_self
         rot = _chat(ot_c, "boss-1", "本月谁的业绩最差？")
         ot_blob = " ".join([rot["reply"], *rot["bullets"]])
         assert "暂不按开单人" in rot["reply"] or "尚未导入正式" in rot["reply"]
-        assert "排在末位" not in ot_blob and "第 1 名" not in ot_blob and "总第" not in ot_blob
+        assert "排在末位" not in ot_blob
+        assert "第 1 名" not in ot_blob
+        assert "总第" not in ot_blob

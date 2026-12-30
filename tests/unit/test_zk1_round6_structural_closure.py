@@ -342,7 +342,8 @@ def test_zk1_r6_fx_inflected_causes_deep_encoding_and_cleanroom_closure() -> Non
             sample,
             {"reply": base, "actions": [{"label": "处理", "target": f"/cockpit?q={adv_txt}"}]},
         )
-        assert not v_enc.ok and "company_rule_violation:extend_credit_term" in v_enc.reasons
+        assert not v_enc.ok
+        assert "company_rule_violation:extend_credit_term" in v_enc.reasons
 
     # 历史快照绑定特例下“一天之内/三天之内”同样作为近期动作锚点拦截
     hist_exp = SimpleNamespace(

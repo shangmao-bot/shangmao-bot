@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -54,15 +54,12 @@ def test_0031_damaged_warehouse_db_constraint_and_importer_heal(
 
     # 1) DB CHECK 约束直接拦住 damaged + is_sellable=TRUE
     with seed.session() as s:
+        stmt = text(
+            "INSERT INTO std_warehouses (tenant_id, name, warehouse_type, is_sellable)"
+            " VALUES (:t, '非法可售残次仓', 'damaged', TRUE)"
+        )
         with pytest.raises(IntegrityError):
-            s.execute(
-                text(
-                    "INSERT INTO std_warehouses (tenant_id, name, warehouse_type, is_sellable)"
-                    " VALUES (:t, '非法可售残次仓', 'damaged', TRUE)"
-                ),
-                {"t": t},
-            )
-            s.flush()
+            s.execute(stmt, {"t": t})
         s.rollback()
 
     # 2) 先预埋历史误标 main/true 的同名仓，再经导入器以 damaged 导入 -> 必须自愈为 damaged/false
@@ -431,7 +428,7 @@ def test_ontology_event_idempotency_and_rebuild_fail_closed(
         tenant_id=t,
         event_type="UPSERT_PARTY",
         actor="boss-1",
-        occurred_at=datetime(2026, 11, 10, 12, 0, tzinfo=timezone.utc).isoformat(),
+        occurred_at=datetime(2026, 11, 10, 12, 0, tzinfo=UTC).isoformat(),
         evidence_ref="contract-test",
         payload={"party_kind": "supplier", "party_code": "SUP-01", "name": "示范饮品厂"},
     )

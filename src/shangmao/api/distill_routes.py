@@ -43,7 +43,7 @@ from copy import deepcopy
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-from typing import Annotated, Any, Literal, TypeVar
+from typing import Annotated, Any, Literal, TypeVar, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
@@ -318,7 +318,7 @@ def enforce_role_safe(payload: T, role: str) -> T:
     if leaks:
         logger.error("商圈洞察响应仍含岗位 %s 禁止的敏感键，已安全阻断", role)
         raise HTTPException(500, "响应敏感键自检未通过，已安全阻断，请联系管理员核查")
-    return cleaned
+    return cast(T, cleaned)
 
 
 def enforce_visit_cards_safe(payload: T, role: str) -> T:
@@ -332,7 +332,7 @@ def enforce_visit_cards_safe(payload: T, role: str) -> T:
     if leaks:
         logger.error("一店三卡响应仍含敏感键，已安全阻断")
         raise HTTPException(500, "响应敏感键自检未通过，已安全阻断，请联系管理员核查")
-    return cleaned
+    return cast(T, cleaned)
 
 
 def _redact_sensitive_text(node: Any) -> Any:
@@ -938,7 +938,7 @@ def _metric_allowed(key: str, fragments: Sequence[str], *, include_financial: bo
         return False
     if include_financial:
         return True
-    return not (lowered.endswith("_cents") or lowered.endswith("_amount") or "price" in lowered)
+    return not (lowered.endswith(("_cents", "_amount")) or "price" in lowered)
 
 
 def _sanitize_metrics(
@@ -1848,6 +1848,11 @@ def build_distill_insights(
         }
 
     notices: list[str] = []
+    # 路由与驾驶舱契约为左闭右开 [period_start, period_end)，底层洞察与体检为闭区间，
+    # 跨层边界减 1 天对齐，杜绝止日越界多算一天（ZK-EDGE）。
+    engine_period_end = (
+        period_end - timedelta(days=1) if period_end > period_start else period_end
+    )
     raw_insights: dict[str, Any] = {}
     fn_insights = resolve_distill_engine("compute_distill_insights")
     if fn_insights is None:
@@ -1859,7 +1864,7 @@ def build_distill_insights(
                     session,
                     viewer,
                     period_start=period_start,
-                    period_end=period_end,
+                    period_end=engine_period_end,
                     as_of_date=as_of_date,
                 )
         except _ENGINE_ERRORS as exc:
@@ -1884,7 +1889,7 @@ def build_distill_insights(
                     session,
                     viewer.tenant_id,
                     period_start=period_start,
-                    period_end=period_end,
+                    period_end=engine_period_end,
                     include_financial=include_financial,
                 )
         except _ENGINE_ERRORS as exc:

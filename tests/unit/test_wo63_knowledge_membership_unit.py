@@ -141,7 +141,8 @@ def test_legacy_instance_requires_explicit_signed_migration(
         cfg=legacy,
         config_dir=tmp_path,
     )
-    assert paused.status == "active" and paused.mcp_mounted is False
+    assert paused.status == "active"
+    assert paused.mcp_mounted is False
     resumed = M.set_expert_membership_enabled(
         tenant_id=TID,
         actor_user_id="u_boss",
@@ -593,7 +594,8 @@ def test_membership_view_enforces_not_before_expiry_and_pause(
         ),
         now_dt=now,
     )
-    assert view.status == "active" and view.mcp_mounted is True
+    assert view.status == "active"
+    assert view.mcp_mounted is True
     early = M.resolve_expert_membership_view(
         tenant_id=TID,
         config_dir=tmp_path,
@@ -606,7 +608,8 @@ def test_membership_view_enforces_not_before_expiry_and_pause(
     paused = M.set_expert_membership_enabled(
         tenant_id=TID, actor_user_id="u_boss", enabled=False, config_dir=tmp_path
     )
-    assert paused.status == "active" and paused.mcp_mounted is False
+    assert paused.status == "active"
+    assert paused.mcp_mounted is False
     at_expiry = M.resolve_expert_membership_view(
         tenant_id=TID, config_dir=tmp_path, now_dt=expires
     )
@@ -782,4 +785,6 @@ def test_hedged_hypothesis_with_knowledge_ref_keeps_numeric_evidence_check() -> 
     )
     assert H.bind_and_mask_text("行业参考退货率 0.6% [X1]，可能待验证。", pack).masked_count == 0
     bad = H.bind_and_mask_text("行业参考退货率 0.7% [X1]，可能待验证。", pack)
-    assert bad.masked_count == 1 and "0.7" not in bad.text and "〔待核〕" in bad.text
+    assert bad.masked_count == 1
+    assert "0.7" not in bad.text
+    assert "〔待核〕" in bad.text

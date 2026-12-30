@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import copy
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -373,7 +373,8 @@ class TestActionLoopAndThreeLevelVerification:
             )
             assert up_again.status == "open"
             assert up_again.was_reopened is True
-            assert up_again.disclosure and "强制重开" in up_again.disclosure
+            assert up_again.disclosure
+            assert "强制重开" in up_again.disclosure
 
             # 2) Level B: 服务端从真实表重算 order_count（1 -> 2），拒绝调用方伪造数字（Opus P1-2）
             up_b = upsert_signal_event(
@@ -767,7 +768,7 @@ class TestFiveRoleRLSAndTodayTodos:
                     s,
                     t,
                     signal_id=up_sf.signal_id,
-                    suppressed_until=datetime(2027, 1, 1, tzinfo=timezone.utc),
+                    suppressed_until=datetime(2027, 1, 1, tzinfo=UTC),
                 )
 
             up_s6 = upsert_signal_event(
@@ -785,7 +786,7 @@ class TestFiveRoleRLSAndTodayTodos:
                 s,
                 t,
                 signal_id=up_s6.signal_id,
-                suppressed_until=datetime(2099, 1, 1, tzinfo=timezone.utc),
+                suppressed_until=datetime(2099, 1, 1, tzinfo=UTC),
             )
             # 抑制期内重复 upsert 必须显式披露未自动重开（Opus P1-3）
             up_s6_hit = upsert_signal_event(
@@ -800,7 +801,8 @@ class TestFiveRoleRLSAndTodayTodos:
                 detail="铺货仍偏低",
             )
             assert up_s6_hit.status == "suppressed"
-            assert up_s6_hit.disclosure and "未自动重开" in up_s6_hit.disclosure
+            assert up_s6_hit.disclosure
+            assert "未自动重开" in up_s6_hit.disclosure
 
     def test_five_role_rls_and_today_todos_cap_three(self, seed, as_role):
         t1 = seed.tenant_id

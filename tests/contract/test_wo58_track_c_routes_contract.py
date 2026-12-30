@@ -350,7 +350,8 @@ def _assert_loss_product_absent(payload: dict[str, Any], loss_pid: int) -> None:
     for card in _cards(payload):
         ui = card["_ui"]
         assert ui["card_kind"] in {"store_churn", "peer_gap", "routine_replenish"}
-        assert ui["customer_id"] is not None and ui["customer_name"]
+        assert ui["customer_id"] is not None
+        assert ui["customer_name"]
 
 
 def _assert_product_absent(payload: dict[str, Any], pid: int, name: str) -> None:
@@ -375,7 +376,8 @@ def test_insights_boss_bubbles_loss_isolation_and_health(world: _World) -> None:
     assert envelope["meta"]["role"] == "boss"
     payload = envelope["data"]
     assert contains_sensitive_keys(envelope, "boss") == []
-    assert payload["metric_basis"] == "margin" and payload["include_financial"] is True
+    assert payload["metric_basis"] == "margin"
+    assert payload["include_financial"] is True
     assert payload["engine"] == {
         "insights": "ready",
         "health_gate": "ready",
@@ -388,11 +390,16 @@ def test_insights_boss_bubbles_loss_isolation_and_health(world: _World) -> None:
     for sku in ("SKU-PROFIT", "SKU-MILK", "SKU-THIN"):
         ui = points[world.products[sku]]
         assert ui["quadrant"] in {"star_pillar", "high_potential", "volume_traffic"}
-        assert ui["x"] is not None and ui["y"] is not None and ui["size_value"] is not None
-        assert ui["x"] > 0 and ui["y"] > 0 and ui["size_value"] > 0
+        assert ui["x"] is not None
+        assert ui["y"] is not None
+        assert ui["size_value"] is not None
+        assert ui["x"] > 0
+        assert ui["y"] > 0
+        assert ui["size_value"] > 0
     # 亏损果汁与近 15 天促销转亏的苏打水都落隔离带：不给纵轴坐标，但仍留在清单里硬锁禁推
     loss = points[world.products["SKU-LOSS"]]
-    assert loss["quadrant"] == "loss_isolated" and loss["y"] is None
+    assert loss["quadrant"] == "loss_isolated"
+    assert loss["y"] is None
     assert payload["quadrant"]["summary"]["loss_isolated"] == 2
     assert {fact["label"] for fact in points[world.products["SKU-PROFIT"]]["facts"]} >= {
         "同群铺市率",
@@ -411,8 +418,10 @@ def test_insights_boss_bubbles_loss_isolation_and_health(world: _World) -> None:
     }
     assert all(check["value"] is not None for check in checks)
     cost = next(check for check in checks if check["code"] == "cost_coverage")
-    assert cost["value"] == 100.0 and cost["value_kind"] == "pct"
-    assert cost["facts"] and all(fact["value"] is not None for fact in cost["facts"])
+    assert cost["value"] == 100.0
+    assert cost["value_kind"] == "pct"
+    assert cost["facts"]
+    assert all(fact["value"] is not None for fact in cost["facts"])
     assert payload["health_gate"]["metrics"]
     assert payload["health_gate"]["cost_trust_tier"] == "book_verified"
 
@@ -458,7 +467,8 @@ def test_insights_finance_matches_boss_and_ops_scm_leak_nothing(world: _World) -
     resp = world.get("finance", f"{_INSIGHTS_URL}?preset=30d")
     assert resp.status_code == 200
     finance = _data(resp)
-    assert finance["metric_basis"] == "margin" and finance["can_write_config"] is False
+    assert finance["metric_basis"] == "margin"
+    assert finance["can_write_config"] is False
 
     for role in ("ops", "scm"):
         resp = world.get(role, f"{_INSIGHTS_URL}?preset=30d")
@@ -578,7 +588,8 @@ def test_visit_cards_lock_recent_loss_flip_on_top_of_long_window(world: _World, 
     points = {
         point["_ui"]["product_id"]: point["_ui"] for point in _data(resp)["quadrant"]["points"]
     }
-    assert points[flip_pid]["quadrant"] == "loss_isolated" and points[flip_pid]["y"] is None
+    assert points[flip_pid]["quadrant"] == "loss_isolated"
+    assert points[flip_pid]["y"] is None
 
     # Track B R3 引擎对超过 30 天的窗口已内置并入近 30 天锁，路由层保留双窗口并集作纵深防御
     fn_excl = distill_routes.resolve_distill_engine("compute_recommendation_exclusions")

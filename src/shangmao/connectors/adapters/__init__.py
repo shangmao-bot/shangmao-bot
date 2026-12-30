@@ -13,7 +13,7 @@ import warnings
 import zipfile
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -1043,7 +1043,7 @@ def write_connector_confirmation(
     for k, v in updates.items():
         if v not in (None, ""):
             cur[k] = v
-    cur["updated_at"] = datetime.now(timezone.utc).isoformat()
+    cur["updated_at"] = datetime.now(UTC).isoformat()
     cfg.write_text(json.dumps(cur, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return cfg
 

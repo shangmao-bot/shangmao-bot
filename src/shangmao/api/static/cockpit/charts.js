@@ -260,9 +260,25 @@
     return opt;
   }
 
+  function setChildren(el, ...nodes) {
+    if (!el) return;
+    if (typeof el.replaceChildren === "function") {
+      el.replaceChildren(...nodes);
+      return;
+    }
+    if (typeof el.removeChild === "function") {
+      while (el.firstChild) el.removeChild(el.firstChild);
+    } else if (Array.isArray(el.children)) {
+      el.children.length = 0;
+    }
+    for (const n of nodes) {
+      if (n != null && typeof el.appendChild === "function") el.appendChild(n);
+    }
+  }
+
   function mountEChart(container, option, minHeight) {
     disposeChart(container);
-    container.innerHTML = "";
+    setChildren(container);
     if (minHeight && container.style) {
       container.style.height = typeof minHeight === "number" ? `${minHeight}px` : minHeight;
     }
@@ -309,9 +325,40 @@
     return tipEl;
   }
 
-  function showTip(evt, html) {
+  function tipB(text, color) {
+    const b = document.createElement("b");
+    b.textContent = String(text == null ? "" : text);
+    if (color) b.style.color = color;
+    return b;
+  }
+
+  function tipSpan(text, color) {
+    const s = document.createElement("span");
+    s.textContent = String(text == null ? "" : text);
+    if (color) s.style.color = color;
+    return s;
+  }
+
+  function tipBr() {
+    return document.createElement("br");
+  }
+
+  function tipText(text) {
+    const s = String(text == null ? "" : text);
+    if (typeof document.createTextNode === "function") return document.createTextNode(s);
+    const span = document.createElement("span");
+    span.textContent = s;
+    return span;
+  }
+
+  function tipNodes(content) {
+    const list = Array.isArray(content) ? content : [content];
+    return list.flat().filter(Boolean);
+  }
+
+  function showTip(evt, content) {
     const t = ensureTip();
-    t.innerHTML = html;
+    setChildren(t, ...tipNodes(content));
     t.style.display = "block";
     t.style.left = Math.min((global.innerWidth || 1280) - 290, evt.clientX + 14) + "px";
     t.style.top = Math.min((global.innerHeight || 800) - 110, evt.clientY + 14) + "px";
@@ -376,7 +423,7 @@
 
   function mountSvg(container, w, h) {
     disposeChart(container);
-    container.innerHTML = "";
+    setChildren(container);
     if (container.style) container.style.height = "";
     return svgEl(
       "svg",
@@ -392,12 +439,15 @@
   function emptyState(container, msg) {
     disposeChart(container);
     if (container && container.style) container.style.height = "";
-    container.innerHTML = `<div class="ch-empty">${escHtml(msg || "暂无可展示数据")}</div>`;
+    const empty = document.createElement("div");
+    empty.className = "ch-empty";
+    empty.textContent = msg || "暂无可展示数据";
+    setChildren(container, empty);
   }
 
-  function bindHover(el, htmlFn) {
+  function bindHover(el, tipFn) {
     el.style.cursor = "pointer";
-    el.addEventListener("mousemove", (e) => showTip(e, htmlFn()));
+    el.addEventListener("mousemove", (e) => showTip(e, tipFn()));
     el.addEventListener("mouseleave", hideTip);
   }
 
@@ -588,7 +638,7 @@
       if (isPending) {
         const txt = svgEl("text", { x: padL + 4, y: y + 17, "font-size": 12, "font-style": "italic", fill: T.mute }, svg);
         txt.textContent = "待核";
-        bindHover(txt, () => `<b>${escHtml(r.label)}</b><br>待核（缺依据）`);
+        bindHover(txt, () => [tipB(r.label), tipBr(), tipText("待核（缺依据）")]);
         return;
       }
       const val = Number(r.value);
@@ -598,7 +648,7 @@
       const valText = opts.formatValue ? opts.formatValue(val, r) : fmtYuan(val);
       const txt = svgEl("text", { x: padL + bw + 6, y: y + 17, "font-size": 11.5, fill: T.ink }, svg);
       txt.textContent = valText;
-      bindHover(rect, () => `<b>${escHtml(r.label)}</b><br>${escHtml(valText)}`);
+      bindHover(rect, () => [tipB(r.label), tipBr(), tipText(valText)]);
     });
   }
 
@@ -831,7 +881,12 @@
         pts.push({ x: cx, y: ly, label: r.label, bv, lv });
       }
       const bFmt = bv == null ? "待核" : (opts.formatBar ? opts.formatBar(bv) : fmtYuan(bv));
-      bindHover(rect, () => `<b>${escHtml(r.label)}</b><br>${escHtml(opts.barName || "柱")}：${escHtml(bFmt)}` + (lv != null ? `<br>${escHtml(opts.lineName || "线")}：${escHtml(lv)}` : ""));
+      bindHover(rect, () => [
+        tipB(r.label),
+        tipBr(),
+        tipText(`${opts.barName || "柱"}：${bFmt}`),
+        lv != null ? [tipBr(), tipText(`${opts.lineName || "线"}：${lv}`)] : [],
+      ]);
     });
 
     if (pts.length >= 2) {
@@ -840,7 +895,7 @@
     }
     pts.forEach((p) => {
       const c = svgEl("circle", { cx: p.x, cy: p.y, r: 3.8, fill: "#d97706", stroke: "#fff", "stroke-width": 1.2 }, svg);
-      bindHover(c, () => `<b>${escHtml(p.label)}</b><br>${escHtml(opts.lineName || "线")}：${escHtml(p.lv)}`);
+      bindHover(c, () => [tipB(p.label), tipBr(), tipText(`${opts.lineName || "线"}：${p.lv}`)]);
     });
   }
 
@@ -1125,7 +1180,7 @@
       const showBar = isSkewed || rows.length >= 8;
       if (showBar && typeof document !== "undefined" && typeof container.appendChild === "function") {
         disposeChart(container);
-        container.innerHTML = "";
+        setChildren(container);
         if (container.style) container.style.height = "auto";
         const bar = document.createElement("div");
         bar.className = "sc-bar";
@@ -1139,18 +1194,22 @@
               ["full", "数值视图"],
               ["rank", "排名分位(0~100)"],
             ];
-        bar.innerHTML =
-          `<div class="sc-seg">` +
-          modes
-            .map(
-              ([k, lbl]) =>
-                `<button type="button" class="sc-btn${k === defaultMode ? " on" : ""}" data-sc-mode="${k}">${lbl}</button>`,
-            )
-            .join("") +
-          `</div>` +
-          (isSkewed
-            ? `<span class="sc-hint">含 ${outlierCount} 个超大户/极值点，已自动聚焦主体区（滚轮可缩放）</span>`
-            : `<span class="sc-hint">中位线按全量样本计算，可切换排名分位对比</span>`);
+        const seg = document.createElement("div");
+        seg.className = "sc-seg";
+        modes.forEach(([k, lbl]) => {
+          const btn = document.createElement("button");
+          btn.setAttribute("type", "button");
+          btn.className = "sc-btn" + (k === defaultMode ? " on" : "");
+          btn.setAttribute("data-sc-mode", k);
+          btn.textContent = lbl;
+          seg.appendChild(btn);
+        });
+        const hint = document.createElement("span");
+        hint.className = "sc-hint";
+        hint.textContent = isSkewed
+          ? `含 ${outlierCount} 个超大户/极值点，已自动聚焦主体区（滚轮可缩放）`
+          : "中位线按全量样本计算，可切换排名分位对比";
+        setChildren(bar, seg, hint);
         const host = document.createElement("div");
         host.className = "sc-host";
         container.appendChild(bar);
@@ -1212,7 +1271,14 @@
       const c = svgEl("circle", { cx: px, cy: py, r: rad, fill: color, opacity: 0.78, stroke: "#fff", "stroke-width": 1.2 }, svg);
       const xvText = opts.formatX ? opts.formatX(r.x) : r.x;
       const yvText = opts.formatY ? opts.formatY(r.y) : r.y;
-      bindHover(c, () => `<b>${escHtml(r.fullLabel || r.label)}</b>（${escHtml(r.quadrant || "待核")}）<br>${escHtml(opts.xLabel || "X")}：${escHtml(xvText)}<br>${escHtml(opts.yLabel || "Y")}：${escHtml(yvText)}`);
+      bindHover(c, () => [
+        tipB(r.fullLabel || r.label),
+        tipText(`（${r.quadrant || "待核"}）`),
+        tipBr(),
+        tipText(`${opts.xLabel || "X"}：${xvText}`),
+        tipBr(),
+        tipText(`${opts.yLabel || "Y"}：${yvText}`),
+      ]);
     });
     const xl = svgEl("text", { x: padL + cw / 2, y: h - 8, "text-anchor": "middle", "font-size": 11, fill: "#475569" }, svg);
     xl.textContent = opts.xLabel || "";
@@ -1283,7 +1349,7 @@
     const extraFootH = showColTotals ? rowH + 8 : 0;
     const h = padT + rows.length * rowH + extraFootH + 16;
     disposeChart(container);
-    container.innerHTML = "";
+    setChildren(container);
     if (container.style) {
       container.style.height = "";
       const customMaxH = opts && opts.maxHeight ? String(opts.maxHeight) : "";
@@ -1329,7 +1395,7 @@
           };
       const t = svgEl("text", attrs, svg);
       t.textContent = clipVisual(String(c), needRotate ? 72 : cellW - 4);
-      bindHover(t, () => `<b>${escHtml(c)}</b>`);
+      bindHover(t, () => tipB(c));
     });
 
     if (showTotal) {
@@ -1357,14 +1423,12 @@
         svg,
       );
       rl.textContent = clipVisual(String(r.name || ""), padL - 16);
-      bindHover(
-        rl,
-        () =>
-          `<b>${escHtml(r.name)}</b>` +
-          (r.sku && String(r.sku) !== String(r.name)
-            ? `<br><span style="color:${T.mute}">商品条码：${escHtml(r.sku)}</span>`
-            : ""),
-      );
+      bindHover(rl, () => [
+        tipB(r.name),
+        r.sku && String(r.sku) !== String(r.name)
+          ? [tipBr(), tipSpan(`商品条码：${r.sku}`, T.mute)]
+          : [],
+      ]);
       let rowSum = 0;
       let hasAnyVal = false;
       (r.values_cents || []).forEach((v, j) => {
@@ -1400,7 +1464,11 @@
             svg,
           );
           txt.textContent = "待核";
-          const tipFn = () => `<b>${escHtml(r.name)} · ${escHtml(cols[j])}</b><br><span style="color:${T.mute}">待核（缺依据）</span>`;
+          const tipFn = () => [
+            tipB(`${r.name} · ${cols[j]}`),
+            tipBr(),
+            tipSpan("待核（缺依据）", T.mute),
+          ];
           bindHover(rect, tipFn);
           bindHover(txt, tipFn);
           return;
@@ -1449,8 +1517,11 @@
           svg,
         );
         txt.textContent = fmtShortYuan(nv);
-        const tipFn = () =>
-          `<b>${escHtml(r.name)} · ${escHtml(cols[j])}</b><br><b style="color:${nv === 0 ? T.mute : T.brand2}">${escHtml(fmtYuan(nv))}</b>`;
+        const tipFn = () => [
+          tipB(`${r.name} · ${cols[j]}`),
+          tipBr(),
+          tipB(fmtYuan(nv), nv === 0 ? T.mute : T.brand2),
+        ];
         bindHover(rect, tipFn);
         bindHover(txt, tipFn);
       });
@@ -1486,8 +1557,11 @@
           svg,
         );
         tTxt.textContent = totalVal != null ? fmtWan(totalVal) : "待核";
-        const totTip = () =>
-          `<b>${escHtml(r.name)} · 期间合计</b><br><b style="color:${T.brand2}">${escHtml(totalVal != null ? fmtYuan(totalVal) : "待核")}</b>`;
+        const totTip = () => [
+          tipB(`${r.name} · 期间合计`),
+          tipBr(),
+          tipB(totalVal != null ? fmtYuan(totalVal) : "待核", T.brand2),
+        ];
         bindHover(tRect, totTip);
         bindHover(tTxt, totTip);
       }
@@ -1524,7 +1598,11 @@
           svg,
         );
         rTxt.textContent = hasAny ? fmtWan(cSum) : "待核";
-        const tipFn = () => `<b>${escHtml(c)} · 合计</b><br><b style="color:${T.brand2}">${escHtml(hasAny ? fmtYuan(cSum) : "待核")}</b>`;
+        const tipFn = () => [
+          tipB(`${c} · 合计`),
+          tipBr(),
+          tipB(hasAny ? fmtYuan(cSum) : "待核", T.brand2),
+        ];
         bindHover(rBox, tipFn);
         bindHover(rTxt, tipFn);
       });
@@ -1539,7 +1617,7 @@
           svg,
         );
         gTxt.textContent = fmtWan(grandTot);
-        const gTip = () => `<b>全部合计</b><br><b style="color:${T.brand2}">${escHtml(fmtYuan(grandTot))}</b>`;
+        const gTip = () => [tipB("全部合计"), tipBr(), tipB(fmtYuan(grandTot), T.brand2)];
         bindHover(gBox, gTip);
         bindHover(gTxt, gTip);
       }
@@ -1635,7 +1713,11 @@
       const color = it.color || COLORS[idx % COLORS.length];
       const path = svgEl("path", { d, fill: color, stroke: "#fff", "stroke-width": 1.5 }, svg);
       const vFmt = opts.formatValue ? opts.formatValue(val) : val;
-      bindHover(path, () => `<b>${escHtml(it.label)}</b><br>${escHtml(vFmt)}（${((val / total) * 100).toFixed(1)}%）`);
+      bindHover(path, () => [
+        tipB(it.label),
+        tipBr(),
+        tipText(`${vFmt}（${((val / total) * 100).toFixed(1)}%）`),
+      ]);
       angle += slice;
 
       const ly = 26 + idx * 22;
@@ -1876,7 +1958,7 @@
         const rect = svgEl("rect", { x, y: yMid, width: bw, height: Math.max(16, yOf(0) - yMid), rx: 3, fill: "none", stroke: T.mute, "stroke-dasharray": "4,3" }, svg);
         const pt = svgEl("text", { x: x + bw / 2, y: yMid - 6, "text-anchor": "middle", "font-size": 11, fill: T.mute }, svg);
         pt.textContent = "待核";
-        bindHover(rect, () => `<b>${escHtml(b.label)}</b><br>待核（缺依据）`);
+        bindHover(rect, () => [tipB(b.label), tipBr(), tipText("待核（缺依据）")]);
         return;
       }
       const y1 = yOf(Math.max(b.start, b.end));
@@ -1884,7 +1966,7 @@
       const nv = Number(b.value || 0);
       const color = b.total ? T.brand : nv === 0 ? T.mute : nv > 0 ? T.grn : T.red;
       const rect = svgEl("rect", { x, y: y1, width: bw, height: Math.max(2, y2 - y1), rx: 3, fill: color }, svg);
-      bindHover(rect, () => `<b>${escHtml(b.label)}</b><br>${escHtml(fmtYuan(b.value))}`);
+      bindHover(rect, () => [tipB(b.label), tipBr(), tipText(fmtYuan(b.value))]);
     });
   }
 

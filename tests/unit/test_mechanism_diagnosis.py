@@ -167,13 +167,18 @@ def test_menu_not_orderable_prioritizes_ordering_entry_with_traceable_evidence()
     assert len(action_kinds) >= 2
     assert rep.strongest_alternative.leads_to_action_kind != rep.priority_action.action_kind
     for h in rep.competing_hypotheses:
-        assert h.expected_if_true and h.falsified_by and h.distinguishing_check
+        assert h.expected_if_true
+        assert h.falsified_by
+        assert h.distinguishing_check
 
     # 证据可回查到表、单号、日期、原始材料，且通过 Verifier 2.0 与零媒体废话
     assert len(rep.case_evidence) == 4
     assert len(rep.unmapped_records) == 0
     for ev in rep.case_evidence:
-        assert ev.source_table and ev.record_id and ev.business_date and ev.raw_material_ref
+        assert ev.source_table
+        assert ev.record_id
+        assert ev.business_date
+        assert ev.raw_material_ref
     assert [c.case_id for c in rep.retrieved_mechanism_cases] == ["MC-SNS-01"]
     assert all(c.is_fact_override is False for c in rep.retrieved_mechanism_cases)
 

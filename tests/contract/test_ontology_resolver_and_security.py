@@ -101,19 +101,24 @@ def test_unified_entity_resolver_and_ambiguous_prompt(seed, as_role, tmp_path: P
 
     with as_role(t, "boss-1", "boss") as s:
         r_cust = resolve_customer(s, t, "桥西老王店")
-        assert isinstance(r_cust, Resolved) and r_cust.name == "桥西便利店"
+        assert isinstance(r_cust, Resolved)
+        assert r_cust.name == "桥西便利店"
 
         # 两个 SKU 同叫 "青禾小绿瓶" -> 必须返回 AmbiguousEntity 强制反问
         amb = resolve_entity(s, t, "青禾小绿瓶")
-        assert isinstance(amb, AmbiguousEntity) and len(amb.candidates) == 2
+        assert isinstance(amb, AmbiguousEntity)
+        assert len(amb.candidates) == 2
 
         # 无条码组合装凭本地 SKU/品名正常查出；仓库、厂家唯一命中
         r_prod = resolve_entity(s, t, "COMBO-1")
-        assert isinstance(r_prod, ResolvedEntity) and r_prod.entity_type == "product"
+        assert isinstance(r_prod, ResolvedEntity)
+        assert r_prod.entity_type == "product"
         r_wh = resolve_entity(s, t, "城东分仓")
-        assert isinstance(r_wh, ResolvedEntity) and r_wh.entity_type == "warehouse"
+        assert isinstance(r_wh, ResolvedEntity)
+        assert r_wh.entity_type == "warehouse"
         r_party = resolve_entity(s, t, "青禾饮料厂")
-        assert isinstance(r_party, ResolvedEntity) and r_party.entity_type == "party"
+        assert isinstance(r_party, ResolvedEntity)
+        assert r_party.entity_type == "party"
 
 
 def test_sales_role_blocked_on_inspect_lint_and_isolated_in_concepts_disclosure(

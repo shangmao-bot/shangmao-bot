@@ -82,7 +82,8 @@ def test_zk1_06_t01_t04_single_store_attribution_isolation_and_api(
         assert "2026-09-01 ~ 2026-09-30" in r_sl["reply"]
         assert "2026-10-01" not in " ".join([r_sl["reply"], *r_sl["bullets"]])
         sl_doc_labels = [d["label"] for d in r_sl["doc_refs"]]
-        assert sl_doc_labels and all("SO-SL-" in lbl for lbl in sl_doc_labels), sl_doc_labels
+        assert sl_doc_labels, sl_doc_labels
+        assert all("SO-SL-" in lbl for lbl in sl_doc_labels), sl_doc_labels
         assert all("SO-SA-" not in lbl for lbl in sl_doc_labels), sl_doc_labels
 
         # 2) 水岸超市：800 -> 600（-200，-25%），含水岸冷柜现场事实与 SO-SA-09 原单
@@ -96,7 +97,8 @@ def test_zk1_06_t01_t04_single_store_attribution_isolation_and_api(
 
         # 3) 全公司：1,000 -> 900（-100，-10%）
         r_all = _chat(boss_c, "boss-1", "本月销售额为什么跌了？")
-        assert "900.00" in r_all["reply"] and "1,000.00" in r_all["reply"]
+        assert "900.00" in r_all["reply"]
+        assert "1,000.00" in r_all["reply"]
         assert "10.0%" in r_all["reply"]
 
         # 4) GET /api/workbench/attribution 单店明细与无效店键拦截
@@ -235,7 +237,8 @@ def test_zk1_06_t01_t04_single_store_attribution_isolation_and_api(
         assert "并未增长" in r_sa_wrong_up["reply"] or "没有增长" in r_sa_wrong_up["reply"], (
             r_sa_wrong_up["reply"]
         )
-        assert "650.00" in r_sa_wrong_up["reply"] and "800.00" in r_sa_wrong_up["reply"]
+        assert "650.00" in r_sa_wrong_up["reply"]
+        assert "800.00" in r_sa_wrong_up["reply"]
 
         # 松林 + 单品（山泉矿泉水）不受水岸表头销退污染，仍为 200 -> 300
         a_sl_sku = boss_c.get(
@@ -372,5 +375,7 @@ def test_zk1_06_t01_t04_single_store_attribution_isolation_and_api(
 
         r_cross_chat = _chat(sales_c, "rep-a", "水岸超市本月销售额为什么跌了？")
         cross_blob = " ".join([r_cross_chat["reply"], *r_cross_chat["bullets"]])
-        assert "650.00" not in cross_blob and "800.00" not in cross_blob
-        assert "冷柜故障" not in cross_blob and "门头施工" not in cross_blob
+        assert "650.00" not in cross_blob
+        assert "800.00" not in cross_blob
+        assert "冷柜故障" not in cross_blob
+        assert "门头施工" not in cross_blob

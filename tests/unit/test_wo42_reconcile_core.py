@@ -44,15 +44,18 @@ def _write_json(path: Path, obj: object) -> None:
 def test_wo42_official_control_total_deterministic_comparison() -> None:
     # 未提供 -> unverified
     r_none = evaluate_official_control_total(None, computed_sales_yuan="100.00")
-    assert r_none["status"] == "unverified" and r_none["matched"] is None
+    assert r_none["status"] == "unverified"
+    assert r_none["matched"] is None
 
     # 严格相等（容差 0.00） -> matched
     r_ok = evaluate_official_control_total("100.00", computed_sales_yuan="100.00")
-    assert r_ok["status"] == "matched" and r_ok["matched"] is True
+    assert r_ok["status"] == "matched"
+    assert r_ok["matched"] is True
 
     # 差 1 分 -> mismatch（绝不允许容差放行）
     r_1c = evaluate_official_control_total("100.01", computed_sales_yuan="100.00")
-    assert r_1c["status"] == "mismatch" and r_1c["matched"] is False
+    assert r_1c["status"] == "mismatch"
+    assert r_1c["matched"] is False
     assert r_1c["comparisons"][0]["diff_yuan"] == "-0.01"
 
     # 字典多指标比对：销售一致但退货差 1 分 -> mismatch
@@ -61,11 +64,13 @@ def test_wo42_official_control_total_deterministic_comparison() -> None:
         computed_sales_yuan="100.00",
         computed_return_yuan="5.00",
     )
-    assert r_dict_bad["status"] == "mismatch" and r_dict_bad["matched"] is False
+    assert r_dict_bad["status"] == "mismatch"
+    assert r_dict_bad["matched"] is False
 
     # 无系统实算控制数却给了官方数（如拉卡拉 POS-only）-> mismatch（绝不标 verified）
     r_no_comp = evaluate_official_control_total("100.00", computed_sales_yuan=None)
-    assert r_no_comp["status"] == "mismatch" and r_no_comp["matched"] is False
+    assert r_no_comp["status"] == "mismatch"
+    assert r_no_comp["matched"] is False
 
 
 def test_wo42_pagination_four_states_thousand_sep_and_unicode_safety(tmp_path: Path) -> None:
@@ -212,7 +217,8 @@ def test_wo42_three_vendor_semantic_matrix_missing_vs_zero_and_control_total(
         encoding="utf-8",
     )
     res_zp_div0 = load_zhoupu_package(zp_div0, tenant_id="t-zp-d0", manifest=zp_m)
-    assert res_zp_div0.package is None and res_zp_div0.pre_errors
+    assert res_zp_div0.package is None
+    assert res_zp_div0.pre_errors
 
     lk_zero = tmp_path / "lk_zero"
     _write_json(
@@ -447,7 +453,8 @@ def test_wo42_zhoupu_standalone_return_dedup_conflict_and_inline_overlap(tmp_pat
         encoding="utf-8",
     )
     r_conf = load_zhoupu_package(d_dup, tenant_id="t-rt-conf", manifest=zp_m)
-    assert r_conf.package is None and any("冲突" in e for e in r_conf.pre_errors)
+    assert r_conf.package is None
+    assert any("冲突" in e for e in r_conf.pre_errors)
 
     # 3) 行内退货 + 独立退单关联同一原订单号：金额一致去重不双计，金额冲突阻断
     d_ov = tmp_path / "ret_overlap"
@@ -494,7 +501,8 @@ def test_wo42_zhoupu_standalone_return_dedup_conflict_and_inline_overlap(tmp_pat
         encoding="utf-8",
     )
     r_ov_bad = load_zhoupu_package(d_ov, tenant_id="t-rt-ov-bad", manifest=zp_m)
-    assert r_ov_bad.package is None and any("冲突" in e for e in r_ov_bad.pre_errors)
+    assert r_ov_bad.package is None
+    assert any("冲突" in e for e in r_ov_bad.pre_errors)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -510,12 +518,14 @@ def test_wo42_corrupt_files_and_generic_duplicate_lines_and_three_state_helpers(
     bad_json_dir.mkdir()
     (bad_json_dir / "销售明细查询_第1页.json").write_text("{broken json", encoding="utf-8")
     r_bad_j = load_zhoupu_package(bad_json_dir, tenant_id="t-bad-j", manifest=zp_m)
-    assert r_bad_j.package is None and r_bad_j.pre_errors
+    assert r_bad_j.package is None
+    assert r_bad_j.pre_errors
 
     bad_xlsx = tmp_path / "broken.xlsx"
     bad_xlsx.write_bytes(b"not a valid zip xlsx payload")
     tab_res = load_tabular_with_meta(bad_xlsx, expected_header_sets=[("订单号", "客户")])
-    assert tab_res.status == "error" and tab_res.blocking_error
+    assert tab_res.status == "error"
+    assert tab_res.blocking_error
 
     # ING-19：parse_cents 与 parse_qty 均拒绝百分号 format（禁 '50%' 变 0.500）
     with pytest.raises(ImportRejected):
@@ -598,7 +608,8 @@ def test_wo42_corrupt_files_and_generic_duplicate_lines_and_three_state_helpers(
         "x",
         "y",
     )
-    assert xm == 150.0 and ym == 15.0
+    assert xm == 150.0
+    assert ym == 15.0
     assert {i["name"]: i["quadrant"] for i in q_items}["C"] == "待核"
 
     # DisclosureOut：管理岗保留 None，销售岗隐去敏感键
@@ -671,7 +682,8 @@ def test_wo42_audit_p1_fixes_integrity_mixed_pagination_and_adapters(tmp_path: P
         "ingestion_breakdown": {},
     }
     ok, reason = is_source_integrity_ok(legacy_receipt)
-    assert ok is False and reason == "source_unverified"
+    assert ok is False
+    assert reason == "source_unverified"
 
     # 2) JSON+CSV 混合包下 CSV 含额外记录时必须计入 actual_record_count 并触发 excess 阻断
     zp_m = load_manifest(REPO_ROOT / "configs/connectors/zhoupu-erp/manifest.yaml")
@@ -899,7 +911,8 @@ def test_wo42_audit_p1_fixes_integrity_mixed_pagination_and_adapters(tmp_path: P
         },
     )
     r_lkm = load_lakala_package(d_lk_miss, tenant_id="t-lkm", manifest=lk_m)
-    assert r_lkm.package is None and any("退款" in e for e in r_lkm.pre_errors)
+    assert r_lkm.package is None
+    assert any("退款" in e for e in r_lkm.pre_errors)
 
     # 7) 勤策交易单位!=基础单位且缺基础数量必须阻断；4位小数单价保留源精度且控制额逐行舍入一致
     qc_m = load_manifest(REPO_ROOT / "configs/connectors/qince-sfa/manifest.yaml")
@@ -915,7 +928,8 @@ def test_wo42_audit_p1_fixes_integrity_mixed_pagination_and_adapters(tmp_path: P
         encoding="utf-8",
     )
     r_qcu = load_qince_package(d_qc_u, tenant_id="t-qcu", manifest=qc_m)
-    assert r_qcu.package is None and any("缺" in e for e in r_qcu.pre_errors)
+    assert r_qcu.package is None
+    assert any("缺" in e for e in r_qcu.pre_errors)
 
     d_qc_p4 = tmp_path / "qc_p4"
     d_qc_p4.mkdir()
@@ -1076,7 +1090,8 @@ def test_wo42_workbuddy_feedback_receipt_signoff_and_unsigned_list_links(
     assert any(f["file"] == "sales_orders.csv" for f in rcpt["files_read"])
 
     md_dry = render_finance_signoff_markdown(res.report.to_dict())
-    assert "匿名演练账套" in md_dry and "mapped_file" not in md_dry
+    assert "匿名演练账套" in md_dry
+    assert "mapped_file" not in md_dry
     assert "2026-10-15 .. 2026-10-15" in md_dry
     assert "预检不可签收" in md_dry
     assert "财务复核人 / 经办人签字" not in md_dry
@@ -1128,7 +1143,8 @@ def test_wo42_workbuddy_feedback_receipt_signoff_and_unsigned_list_links(
     u_demo = make_detail_issuer_url("evidence:ST-01", is_demo=True)
     assert u_prod == "/api/workbench/detail-link?doc_ref=sales_order:Q-101"
     assert u_demo == "/api/workbench/detail-link?doc_ref=evidence:ST-01&demo=1"
-    assert "sig=" not in u_prod and "sig=" not in u_demo
+    assert "sig=" not in u_prod
+    assert "sig=" not in u_demo
 
 
 def _make_a1_dimension_xlsx(path: Path, sheet_name: str, rows: list[list[object]]) -> None:
@@ -1621,8 +1637,10 @@ def test_wo42_2_zhoupu_real_xlsx_dimension_a1_and_schema_compat(tmp_path: Path) 
         warnings=w_buf,
         diagnostics=d_buf,
     )
-    assert len(w_buf) == 1 and "连续空行超过 2000 行" in w_buf[0]
-    assert len(d_buf) == 1 and d_buf[0]["status"] == "warning"
+    assert len(w_buf) == 1
+    assert "连续空行超过 2000 行" in w_buf[0]
+    assert len(d_buf) == 1
+    assert d_buf[0]["status"] == "warning"
 
     # 4) 夹带筛选的伪标题/导出行、非法日期、单行无配对、多退单文件一洁一滤 -> 全拒认
     extra_rejects: list[tuple[str, list[list[object]]]] = [

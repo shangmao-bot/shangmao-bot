@@ -11,7 +11,7 @@ import stat
 import subprocess
 import sys
 import zipfile
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -56,7 +56,8 @@ def _make_fake_jwt(exp_ts: int, cid: str = "90001") -> str:
 
 def _load_module(name: str, path: Path) -> Any:
     spec = importlib.util.spec_from_file_location(name, str(path))
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules[name] = mod
     spec.loader.exec_module(mod)
@@ -137,7 +138,7 @@ def test_all_fetcher_entrypoints_help_smoke() -> None:
 
 
 def test_zhoupu_token_cache_0600_jwt_exp_decode_and_fail_closed(tmp_path: Path) -> None:
-    future_ts = int((datetime.now(timezone.utc) + timedelta(days=10)).timestamp())
+    future_ts = int((datetime.now(UTC) + timedelta(days=10)).timestamp())
     jwt_valid = _make_fake_jwt(future_ts)
 
     res = login_fetcher(
@@ -178,21 +179,21 @@ def test_zhoupu_token_cache_0600_jwt_exp_decode_and_fail_closed(tmp_path: Path) 
 def test_tenant_id_ssrf_and_lakala_config_guards() -> None:
     assert validate_tenant_id("tenant-01") == "tenant-01"
     for bad in ("", "../etc", "a/b", "a\\b", "-leading", "a..b"):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="非法租户代号"):
             validate_tenant_id(bad)
 
     zp_spec = resolve_fetcher_spec("zhoupu")
     assert validate_erp_host(zp_spec, "https://portal.zhoupudata.com/") == (
         "https://portal.zhoupudata.com"
     )
-    for bad_host in (
-        "file:///etc/passwd",
-        "javascript:alert(1)",
-        "http://169.254.169.254/latest/meta-data",
-        "https://evil.example.com",
-        "http://portal.zhoupudata.com",
+    for bad_host, pattern in (
+        ("file:///etc/passwd", "非法 ERP 地址协议"),
+        ("javascript:alert(1)", "非法 ERP 地址协议"),
+        ("http://169.254.169.254/latest/meta-data", "仅允许 HTTPS 地址"),
+        ("https://evil.example.com", "安全拦截"),
+        ("http://portal.zhoupudata.com", "仅允许 HTTPS 地址"),
     ):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=pattern):
             validate_erp_host(zp_spec, bad_host)
 
     # 拉卡拉 fetch_days 必须同时落到 lakala.fetch_days，避免 --days 90 静默退回 30 天
@@ -650,9 +651,11 @@ def test_zhoupu_token_stdin_parse_fail_closed_and_secure_write(tmp_path: Path) -
     # 1. 支持 JSON / Cookie 串 / URL 编码 Bearer / 原始 JWT 四种格式
     assert parse_token_stdin_payload(f"Bearer {valid_jwt}")["token"] == valid_jwt
     ck = parse_token_stdin_payload(f"foo=bar; authorization=Bearer%20{valid_jwt}; cid=112233")
-    assert ck["token"] == valid_jwt and ck["cid"] == "112233"
+    assert ck["token"] == valid_jwt
+    assert ck["cid"] == "112233"
     js = parse_token_stdin_payload(json.dumps({"jwt": valid_jwt, "cid": "998877"}))
-    assert js["token"] == valid_jwt and js["cid"] == "998877"
+    assert js["token"] == valid_jwt
+    assert js["cid"] == "998877"
 
     # 2. secret_values 同时覆盖原始 token 与去除 Bearer 后的 JWT
     creds_bearer = AutoFetchCredentials(token=f"Bearer {valid_jwt}")
@@ -885,7 +888,7 @@ def test_login_grab_jwt_webview_mshtml_and_blank_screen_fail_fast(
             def __init__(self) -> None:
                 self.cbs: list[Any] = []
 
-            def __iadd__(self, cb: Any) -> "_Event":
+            def __iadd__(self, cb: Any) -> _Event:
                 self.cbs.append(cb)
                 return self
 
@@ -956,7 +959,8 @@ def test_login_grab_jwt_webview_mshtml_and_blank_screen_fail_fast(
             blank_check_sec=0.25,
         )
         assert destroyed["count"] >= 1
-        assert start_calls and start_calls[0]["gui"] == "edgechromium"
+        assert start_calls
+        assert start_calls[0]["gui"] == "edgechromium"
         assert start_calls[0]["private_mode"] is False
         return res
 
@@ -1685,9 +1689,11 @@ def test_v137_zhoupu_five_modules_and_empty_string_returns_and_readonly_guard(
     gain = next(m for m in pkg.tables["inventory_moves"] if m["to_warehouse"] is not None)
     loss = next(m for m in pkg.tables["inventory_moves"] if m["from_warehouse"] is not None)
     assert gain["from_warehouse"] is None
-    assert gain["to_warehouse"] == "一号主仓" and gain["base_qty"] == "5"
+    assert gain["to_warehouse"] == "一号主仓"
+    assert gain["base_qty"] == "5"
     assert loss["to_warehouse"] is None
-    assert loss["from_warehouse"] == "一号主仓" and loss["base_qty"] == "3"
+    assert loss["from_warehouse"] == "一号主仓"
+    assert loss["base_qty"] == "3"
 
 
 def test_v138_zhoupu_default_page_size_200_and_server_clamp_safety(
@@ -1845,7 +1851,8 @@ def test_v141_auto_fetch_lakala_routes_to_dedicated_adapter(tmp_path: Path) -> N
     assert snap["expiry_date"] == "2027-02-28"
     # 隐私字段绝不进入客户表或额外原单
     for cust in pkg.tables["customers"]:
-        assert "staff_phone" not in cust and "address" not in cust
+        assert "staff_phone" not in cust
+        assert "address" not in cust
 
     # summary.json 为 blocked 时默认拦截
     (bundle / "summary.json").write_text(

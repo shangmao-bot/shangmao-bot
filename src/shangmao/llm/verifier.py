@@ -265,7 +265,11 @@ def _cn_dec(s: str) -> Decimal | None:
     base = _cn_int(head) if head else (0 if frac else None)
     if base is None or any(c not in _CN_D for c in frac):
         return None
-    return Decimal(base) + sum(Decimal(_CN_D[c]) / 10 ** (i + 1) for i, c in enumerate(frac))
+    frac_sum = sum(
+        (Decimal(_CN_D[c]) / Decimal(10 ** (i + 1)) for i, c in enumerate(frac)),
+        Decimal("0"),
+    )
+    return Decimal(base) + frac_sum
 
 
 def _pct_ok(v: Decimal, bucket: set[Decimal], *, allow_neg_abs: bool = False) -> bool:

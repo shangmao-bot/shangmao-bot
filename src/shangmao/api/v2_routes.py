@@ -16,7 +16,7 @@ import re
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import fields, is_dataclass, replace
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from enum import Enum
 from pathlib import Path
@@ -2495,7 +2495,7 @@ def build_v2_router(
         body: OntologyRejectCandidateRequest,
         demo: int = 0,
     ) -> dict[str, Any]:
-        from datetime import datetime, timezone
+        from datetime import datetime
 
         from shangmao.ontology.discovery_probes import ownership_drift_fingerprint
         from shangmao.ontology.event_log import OntologyEvent
@@ -2516,7 +2516,7 @@ def build_v2_router(
         ev = OntologyEvent(
             tenant_id=viewer.tenant_id,
             event_type="REJECT_CANDIDATE",
-            occurred_at=datetime.now(timezone.utc).isoformat(),
+            occurred_at=datetime.now(UTC).isoformat(),
             actor=viewer.user_id,
             evidence_ref=f"v2_reject:{viewer.role}",
             payload={

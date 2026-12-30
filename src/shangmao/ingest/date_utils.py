@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 import re
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -26,7 +26,7 @@ _FLEX_DT_RE = re.compile(
 
 def _parse_tz(tz_raw: str) -> timezone:
     if tz_raw == "Z":
-        return timezone.utc
+        return UTC
     compact = tz_raw.replace(":", "")
     sign = 1 if compact[0] == "+" else -1
     hh = int(compact[1:3])

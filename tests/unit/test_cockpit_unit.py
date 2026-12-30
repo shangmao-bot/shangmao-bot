@@ -48,7 +48,8 @@ def test_median_quadrant_classification() -> None:
         {"name": "D", "x": 10, "y": 1},
     ]
     out, xm, ym = median_quadrant(items, "x", "y")
-    assert xm == 55.0 and ym == 5.5
+    assert xm == 55.0
+    assert ym == 5.5
     by_name = {i["name"]: i["quadrant"] for i in out}
     assert by_name == {
         "A": "明星核心",
@@ -177,10 +178,22 @@ C.hbar(box1, {{ rows: [{{ label: xss, value: 1200 }}] }});
 const svg1 = box1.children[0];
 const rect1 = svg1.children.find((n) => n.tagName === 'rect');
 rect1.listeners.mousemove[0]({{ clientX: 10, clientY: 10 }});
+function collectText(n) {{
+  if (!n) return '';
+  return String(n.textContent || '') + (n.children || []).map(collectText).join('');
+}}
+function hasTag(n, tag) {{
+  if (!n) return false;
+  if (String(n.tagName || '').toLowerCase() === tag) return true;
+  return (n.children || []).some((c) => hasTag(c, tag));
+}}
 const tipNode = bodyChildren[0];
-const tipHtml = tipNode.innerHTML;
-if (tipHtml.includes('<img') || !tipHtml.includes('&lt;img')) {{
-  throw new Error('XSS not escaped in tooltip: ' + tipHtml);
+if (tipNode.innerHTML !== '') {{
+  throw new Error('tooltip must not use innerHTML: ' + tipNode.innerHTML);
+}}
+const tipTxt1 = collectText(tipNode);
+if (hasTag(tipNode, 'img') || !tipTxt1.includes(xss)) {{
+  throw new Error('XSS not isolated as textContent in tooltip: ' + tipTxt1);
 }}
 
 const box2 = makeNode('div');
@@ -213,8 +226,9 @@ const pendingCellText = svgHeat.children.find(
   (n) => n.tagName === 'text' && n.textContent === '待核',
 );
 pendingCellText.listeners.mousemove[0]({{ clientX: 12, clientY: 12 }});
-if (!tipNode.innerHTML.includes('待核') || tipNode.innerHTML.includes('¥0.00')) {{
-  throw new Error('heatmap pending tooltip wrong: ' + tipNode.innerHTML);
+const heatTipTxt = collectText(tipNode);
+if (tipNode.innerHTML !== '' || !heatTipTxt.includes('待核') || heatTipTxt.includes('¥0.00')) {{
+  throw new Error('heatmap pending tooltip wrong: ' + heatTipTxt);
 }}
 
 const boxLong = makeNode('div');
@@ -235,8 +249,9 @@ C.barLine(boxBarNull, {{
 }});
 const barNullRect = boxBarNull.children[0].children.find((n) => n.tagName === 'rect');
 barNullRect.listeners.mousemove[0]({{ clientX: 15, clientY: 15 }});
-if (!tipNode.innerHTML.includes('待核') || tipNode.innerHTML.includes('¥0.00')) {{
-  throw new Error('barLine null bar tooltip wrong: ' + tipNode.innerHTML);
+const barTipTxt = collectText(tipNode);
+if (tipNode.innerHTML !== '' || !barTipTxt.includes('待核') || barTipTxt.includes('¥0.00')) {{
+  throw new Error('barLine null bar tooltip wrong: ' + barTipTxt);
 }}
 
 // WO-39: 全图表三态（null->待核 vs 0->0）横向扫清测试
@@ -280,8 +295,9 @@ const boxScNull = makeNode('div');
 C.scatterQuadrant(boxScNull, {{
   rows: [{{ label: '缺净销商品', x: null, y: 100 }}],
 }});
-if (!boxScNull.innerHTML.includes('待核')) {{
-  throw new Error('scatterQuadrant null emptyText mismatch: ' + boxScNull.innerHTML);
+const boxScNullTxt = collectText(boxScNull);
+if (boxScNull.innerHTML !== '' || !boxScNullTxt.includes('待核')) {{
+  throw new Error('scatterQuadrant null emptyText mismatch: ' + boxScNullTxt);
 }}
 
 (async () => {{
@@ -336,8 +352,11 @@ def test_wo42_4_offline_echarts_hybrid_and_favicon() -> None:
         == "b66b25aeb4df84e33199dc21694014d336d222cbd9deb0e5a7c14bd6aa0d0fd0"
     )
     notices = (cockpit_dir / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8")
-    assert "Apache ECharts 6.1.0" in notices and "ZRender" in notices and "tslib" in notices
-    assert "Apache License" in notices and "Version 2.0" in notices
+    assert "Apache ECharts 6.1.0" in notices
+    assert "ZRender" in notices
+    assert "tslib" in notices
+    assert "Apache License" in notices
+    assert "Version 2.0" in notices
     assert "Redistribution and use in source and binary forms" in notices
     assert "Microsoft Corporation" in notices
 

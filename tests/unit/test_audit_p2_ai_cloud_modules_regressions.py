@@ -94,7 +94,7 @@ def _encrypt_reply_v1(pub_b64: str, clear_obj: dict[str, Any], job_id: str) -> d
     ct = AESGCM(key).encrypt(
         nonce,
         json.dumps(clear_obj, ensure_ascii=False).encode("utf-8"),
-        f"zhuoke-v1:{job_id}".encode("utf-8"),
+        f"zhuoke-v1:{job_id}".encode(),
     )
     return {
         "aad_version": "v1",
@@ -274,7 +274,8 @@ def test_ca04_zero_egress_env_variants_unified(
         monkeypatch.setenv("SMB_ZERO_EGRESS", val)
         assert ai_advisor._zero_egress_active() is True
         blocked, notice = composer._resolve_zero_egress_policy("t_z", config_dir=tmp_path)
-        assert blocked is True and notice
+        assert blocked is True
+        assert notice
         ctx = composer.PreparedComposeContext(
             prompt="看看销量",
             clarifications={},
@@ -460,7 +461,8 @@ def test_ca07_ca20_ca25_activate_redeem_tariff_and_error_mapping(
         config_dir=tmp_path,
         http_client=c_ok,
     )
-    assert res["activated"] is True and res["balance_credits"] == 0
+    assert res["activated"] is True
+    assert res["balance_credits"] == 0
     assert captured_body["activation_code"] == "XJXZK12345678ABCD"
 
     # 上游 502/HTML 对 activate 与 redeem 必须返回 502（绝不能误报 400 或崩 500）
@@ -583,8 +585,10 @@ def test_ca13_ca22_ca24_remote_brain_anonymizer_templates_and_client(
         out_of_stock_anon_skus=frozenset(),
     )
     zh_prospect = ok_resp["high_potential_prospects"][0]["reason_text"]
-    assert "C1_RESIDENTIAL" not in zh_prospect and "300_800m" not in zh_prospect
-    assert "成熟居住区" in zh_prospect and "300至800米" in zh_prospect
+    assert "C1_RESIDENTIAL" not in zh_prospect
+    assert "300_800m" not in zh_prospect
+    assert "成熟居住区" in zh_prospect
+    assert "300至800米" in zh_prospect
 
     with pytest.raises(RemoteBrainResponseError, match="枚举"):
         verify_and_render_outlet_response(
@@ -616,8 +620,10 @@ def test_ca13_ca22_ca24_remote_brain_anonymizer_templates_and_client(
     kpath = tmp_path / "rb_atomic.key"
     _, pub1, fp1 = ensure_local_ed25519_keypair(kpath)
     _, pub2, fp2 = ensure_local_ed25519_keypair(kpath)
-    assert pub1 == pub2 and fp1 == fp2
-    assert stat.S_IMODE(kpath.stat().st_mode) == 0o600
+    assert pub1 == pub2
+    assert fp1 == fp2
+    if os.name != "nt":
+        assert stat.S_IMODE(kpath.stat().st_mode) == 0o600
 
     polls = 0
 
@@ -644,11 +650,15 @@ def test_ca13_ca22_ca24_remote_brain_anonymizer_templates_and_client(
 def test_ca14_composer_chinese_negation_and_al23_focus_sig() -> None:
     """CA-14 & AL-23: 中文宾前否定解析 & 问题焦点签名区分涨跌与判断上下文。"""
     wt1, ds1, pos1 = composer._split_exclusions_and_positive_text("把热力图去掉")
-    assert "heatmap" in wt1 and "stores.daily_heatmap" in ds1 and pos1.strip() == ""
+    assert "heatmap" in wt1
+    assert "stores.daily_heatmap" in ds1
+    assert pos1.strip() == ""
 
     wt2, ds2, pos2 = composer._split_exclusions_and_positive_text("毛利瀑布不要，只要销售趋势")
-    assert "finance.margin_waterfall" in ds2 and "waterfall" in wt2
-    assert "销售趋势" in pos2 and "毛利" not in pos2
+    assert "finance.margin_waterfall" in ds2
+    assert "waterfall" in wt2
+    assert "销售趋势" in pos2
+    assert "毛利" not in pos2
 
     # AL-23
     sig_up = cloud_advisor.compute_question_focus_signature("为什么营收上涨了", "overview")
@@ -1108,7 +1118,8 @@ def test_p2_r2_metric_labelling_byok_think_strip_and_wallet_cache(tmp_path: Path
         http_client=httpx.Client(transport=httpx.MockTransport(_oll_think_handler)),
     )
     assert out_think.engine_mode == "byok_verified"
-    assert "<think>" not in out_think.reply and "500" not in out_think.reply
+    assert "<think>" not in out_think.reply
+    assert "500" not in out_think.reply
 
     # JSON bullets 含 dict 非法元素不得 stringify 放行
     def _oll_dict_bullet(req: httpx.Request) -> httpx.Response:
@@ -1214,18 +1225,23 @@ def test_p2_r2_remote_brain_outbound_keys_coords_and_malformed_diag() -> None:
 def test_p2_r2_composer_mixed_negation_preserves_positive_widgets() -> None:
     """R2 P1 #10: 要X不要Y 与 保留X去掉Y 绝不误删正向保留项。"""
     wt1, ds1, pos1 = composer._split_exclusions_and_positive_text("要销售趋势不要热力图")
-    assert "heatmap" in wt1 and "stores.daily_heatmap" in ds1
+    assert "heatmap" in wt1
+    assert "stores.daily_heatmap" in ds1
     assert "销售趋势" in pos1
 
     wt2, _ds2, pos2 = composer._split_exclusions_and_positive_text("保留毛利瀑布去掉热力图")
-    assert "heatmap" in wt2 and "waterfall" not in wt2
+    assert "heatmap" in wt2
+    assert "waterfall" not in wt2
     assert "毛利瀑布" in pos2
 
     wt3, _ds3, pos3 = composer._split_exclusions_and_positive_text(
         "不要展示热力图和散点图，只要销售趋势"
     )
-    assert "heatmap" in wt3 and "scatter_quadrant" in wt3
-    assert "销售趋势" in pos3 and "热力图" not in pos3 and "散点" not in pos3
+    assert "heatmap" in wt3
+    assert "scatter_quadrant" in wt3
+    assert "销售趋势" in pos3
+    assert "热力图" not in pos3
+    assert "散点" not in pos3
 
 
 def test_p2_r2_all_remote_brain_templates_pass_verifier() -> None:
@@ -1263,7 +1279,8 @@ def test_p2_r3_key_chmod_and_byok_test_error_guard(
     res = cloud_advisor.test_byok_connection(
         tenant_id="t_r3", base_url="https://api.deepseek.com/v1", model="deepseek-chat"
     )
-    assert res["ok"] is False and "失败" in res["message"]
+    assert res["ok"] is False
+    assert "失败" in res["message"]
 
     monkeypatch.setenv("SMB_REMOTE_BRAIN_POLL_TIMEOUT_SECONDS", "inf")
     cli_inf = RemoteBrainClient(tenant_id="t_inf", config_dir=tmp_path)
@@ -1505,7 +1522,9 @@ def test_p2_r5_prose_guard_ignorable_byok_and_composer_negation(tmp_path: Path) 
     )
     hint_no_res = cloud_advisor._build_charge_fallback_hint(ctx_no_res, 20)
     assert "已退还本机自动封顶占用" not in hint_no_res
-    assert "job_123n" in hint_no_res and "/" not in hint_no_res and ".." not in hint_no_res
+    assert "job_123n" in hint_no_res
+    assert "/" not in hint_no_res
+    assert ".." not in hint_no_res
 
     ctx_with_res = cloud_advisor._LocalJobContext(
         tenant_id="t_hint",
@@ -1593,10 +1612,12 @@ def test_p2_r5_prose_guard_ignorable_byok_and_composer_negation(tmp_path: Path) 
     # 6) Composer 否定跨度：空格分隔与双重否定不再反转意图
     for phrase in ("热力图不要 销售趋势留着", "热力图 不要 销售趋势留着"):
         ex1, _ex1_ds, pos1 = composer._split_exclusions_and_positive_text(phrase)
-        assert "heatmap" in ex1 and "trend_chart" not in ex1, phrase
+        assert "heatmap" in ex1, phrase
+        assert "trend_chart" not in ex1, phrase
         assert "销售趋势留着" in pos1, phrase
     ex2, _ex2_ds, pos2 = composer._split_exclusions_and_positive_text("不要去掉热力图")
-    assert "heatmap" not in ex2 and "热力图" in pos2
+    assert "heatmap" not in ex2
+    assert "热力图" in pos2
 
     # 7) R8 P1-1: citations_summary 挟带编造数字或畸形结构必须被 _local_defense_ok 拦退
     bad_cites_num = {
@@ -1682,7 +1703,8 @@ def test_p2_r5_prose_guard_ignorable_byok_and_composer_negation(tmp_path: Path) 
             balance_credits=950,
         )
         assert res_bm.engine_mode == "deterministic"
-        assert "500万" not in res_bm.reply and "STORE_A" not in res_bm.reply
+        assert "500万" not in res_bm.reply
+        assert "STORE_A" not in res_bm.reply
 
     valid_mc = {
         "actual_tier": "expert",
@@ -1763,7 +1785,8 @@ def test_wo49_local_reply_rechecks_claims_and_company_rules(case: str) -> None:
     assert out.judgment_context == draft.judgment_context
     if case == "safe":
         assert out.engine_mode == "cloud_expert_verified"
-        assert "先核对门店下单记录" in "".join(out.bullets) and "冲突" in out.disclosure
+        assert "先核对门店下单记录" in "".join(out.bullets)
+        assert "冲突" in out.disclosure
     else:
         assert out.engine_mode == "deterministic"
         assert out.reply == draft.reply

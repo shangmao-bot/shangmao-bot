@@ -433,4 +433,5 @@ def test_zk1_r9_dual_channel_hearsay_collapse_and_pg_cache_e2e(
                 cloud_content_epoch="ep_r9",
                 data_import_epoch="imp_r9",
             )
-            assert hit is not None and hit[0].engine_mode == "deterministic", (bad_rep, hit)
+            assert hit is not None, (bad_rep, hit)
+            assert hit[0].engine_mode == "deterministic", (bad_rep, hit)

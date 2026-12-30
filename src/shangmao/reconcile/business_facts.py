@@ -16,7 +16,7 @@ def ordered_base_qty(
     params: dict[str, Any] = {"sku": sku}
     if period:
         params["ps"], params["pe"] = period
-    return session.scalar(
+    val = session.scalar(
         text(f"""
         SELECT SUM(
             (CASE WHEN o.is_reversal THEN -1 ELSE 1 END)
@@ -29,6 +29,7 @@ def ordered_base_qty(
     """),
         params,
     )
+    return None if val is None else Decimal(str(val))
 
 
 def evidenced_shipped_base_qty(
@@ -39,7 +40,7 @@ def evidenced_shipped_base_qty(
     params: dict[str, Any] = {"sku": sku}
     if period:
         params["ps"], params["pe"] = period
-    return session.scalar(
+    val = session.scalar(
         text(f"""
         SELECT SUM((CASE WHEN d.is_reversal THEN -1 ELSE 1 END) * l.base_qty)
         FROM std_delivery_lines l JOIN std_deliveries d USING(delivery_id)
@@ -48,6 +49,7 @@ def evidenced_shipped_base_qty(
     """),
         params,
     )
+    return None if val is None else Decimal(str(val))
 
 
 def delivery_coverage_summary(
@@ -134,7 +136,7 @@ def signed_base_qty(
     params: dict[str, Any] = {"sku": sku}
     if period:
         params["ps"], params["pe"] = period
-    return session.scalar(
+    val = session.scalar(
         text(f"""
         SELECT CASE WHEN COUNT(l.signed_base_qty)=COUNT(*) THEN
           SUM((CASE WHEN d.is_reversal THEN -1 ELSE 1 END) * l.signed_base_qty) END
@@ -144,6 +146,7 @@ def signed_base_qty(
     """),
         params,
     )
+    return None if val is None else Decimal(str(val))
 
 
 def return_receipt_summary(

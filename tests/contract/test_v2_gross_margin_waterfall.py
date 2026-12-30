@@ -61,7 +61,11 @@ def _seed_waterfall_world(session, tenant_id: str, suffix: str = "1"):
         ),
         {"t": tenant_id, "s": f"SKU-MISS-{suffix}"},
     ).scalar()
-    assert bid and cid and p_a and p_b and p_missing
+    assert bid
+    assert cid
+    assert p_a
+    assert p_b
+    assert p_missing
     return int(bid), int(cid), int(p_a), int(p_b), int(p_missing)
 
 

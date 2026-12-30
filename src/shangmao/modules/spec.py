@@ -14,15 +14,15 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from shangmao.api.cockpit_schemas import (
+from shangmao.schemas.cockpit import (
     AvailabilityBlock,
     CockpitMeta,
     DisclosureOut,
 )
-from shangmao.api.cockpit_schemas import (
+from shangmao.schemas.cockpit import (
     ModuleCapabilities as ModuleCapabilities,
 )
-from shangmao.api.cockpit_schemas import (
+from shangmao.schemas.cockpit import (
     ModuleDescriptor as ModuleDescriptor,
 )
 

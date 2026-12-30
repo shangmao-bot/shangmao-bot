@@ -132,7 +132,6 @@ def test_im_user_bindings_no_using_true_and_multi_tenant_isolation(
                 ),
                 {"tb": tenant_b, "ext_def": f"def-{seed.tenant_id}"},
             )
-            s.commit()
         s.rollback()
 
     # 2) system_session（无 app.tenant_id）直查 im_user_bindings 得到 0 行（不再全表可读）

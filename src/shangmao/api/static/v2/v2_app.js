@@ -4,6 +4,99 @@
   const { escHtml, get, post, withDemo } = window.SMBAPI;
   let demoMode = Boolean(window.SMBAPI && window.SMBAPI.isDemoQuery);
 
+  function clearEl(el) {
+    if (typeof el.replaceChildren === "function") el.replaceChildren();
+    else while (el.firstChild) el.removeChild(el.firstChild);
+  }
+  function appendKids(el, kids) {
+    for (const k of kids.flat(Infinity)) {
+      if (k == null || k === false || k === true) continue;
+      if (typeof k === "string" || typeof k === "number") {
+        if (typeof document.createTextNode === "function") {
+          el.appendChild(document.createTextNode(String(k)));
+        } else {
+          const t = document.createElement("span");
+          t.textContent = String(k);
+          el.appendChild(t);
+        }
+      } else {
+        el.appendChild(k);
+      }
+    }
+  }
+  function h(tag, attrs, ...children) {
+    const el = document.createElement(tag);
+    if (attrs) {
+      Object.keys(attrs).forEach((k) => {
+        const v = attrs[k];
+        if (v == null || v === false) return;
+        if (k === "class") el.className = v;
+        else if (k === "style") Object.keys(v).forEach((p) => { el.style[p] = v[p]; });
+        else if (typeof el.setAttribute === "function") el.setAttribute(k, v === true ? "" : v);
+        else el[k] = v;
+      });
+    }
+    appendKids(el, children);
+    return el;
+  }
+  function frag(...children) {
+    const f = document.createDocumentFragment();
+    appendKids(f, children);
+    return f;
+  }
+  function mount(el, ...children) {
+    clearEl(el);
+    appendKids(el, children);
+  }
+  function txt(v) { return v == null ? "" : String(v); }
+  function missBox(title, text) {
+    return h("div", { class: "miss-box" }, h("h4", null, title), text ? h("p", null, text) : null);
+  }
+  function td(...children) { return h("td", null, children); }
+  function tdl(...children) { return h("td", { class: "l" }, children); }
+  function th(label) { return h("th", null, label); }
+  function thl(label) { return h("th", { class: "l" }, label); }
+  function table(headRow, bodyRows) {
+    return h("div", { class: "tw" }, h("table", null, h("thead", null, headRow), h("tbody", null, bodyRows)));
+  }
+  function joinKids(items, sep) {
+    const out = [];
+    items.forEach((it, i) => { if (i) out.push(sep); out.push(it); });
+    return out;
+  }
+  const BLOCKED_TAGS = new Set(["SCRIPT", "STYLE", "IFRAME", "OBJECT", "EMBED", "LINK", "META", "BASE", "FORM", "TEMPLATE"]);
+  const URL_ATTRS = new Set(["href", "src", "xlink:href", "action", "poster", "background"]);
+  function isSafeUrl(v) {
+    const s = String(v == null ? "" : v).trim().toLowerCase();
+    if (s.startsWith("data:image/")) return true;
+    return !/^(javascript|vbscript|data)\s*:/.test(s);
+  }
+  function sanitizeNode(node) {
+    if (node.nodeType === 3 || node.nodeType === 8) return true;
+    if (node.nodeType !== 1) return false;
+    if (BLOCKED_TAGS.has(String(node.tagName || "").toUpperCase())) return false;
+    Array.from(node.attributes || []).forEach((a) => {
+      const name = String(a.name || "").toLowerCase();
+      if (name.startsWith("on") || name === "srcdoc" || (URL_ATTRS.has(name) && !isSafeUrl(a.value))) {
+        node.removeAttribute(a.name);
+      }
+    });
+    Array.from(node.childNodes || []).forEach((c) => {
+      if (!sanitizeNode(c)) node.removeChild(c);
+    });
+    return true;
+  }
+  function nodesFromHtml(html) {
+    if (html == null || html === "") return [];
+    if (typeof DOMParser !== "function") return [h("p", null, String(html))];
+    const parsed = new DOMParser().parseFromString(String(html), "text/html");
+    const out = [];
+    Array.from(parsed.body.childNodes).forEach((c) => {
+      if (sanitizeNode(c)) out.push(c);
+    });
+    return out;
+  }
+
   function applyServerDemoMode(isDemo) {
     if (typeof isDemo !== "boolean") return;
     demoMode = isDemo;
@@ -180,7 +273,7 @@
   function pill(text, cls) {
     const safeCls = PILL_CLS_ALLOW.has(cls) ? cls : "p-n";
     const safeTxt = text == null || text === "" ? "—" : text;
-    return `<span class="pill ${safeCls}">${escHtml(safeTxt)}</span>`;
+    return h("span", { class: "pill " + safeCls }, safeTxt);
   }
   function sevCls(sev) {
     const s = String(sev || "").toLowerCase();
@@ -191,11 +284,11 @@
     return "p-n";
   }
   function disclosuresHtml(list) {
-    if (!list || !list.length) return "";
-    return `<details class="card v2-disc"><summary>口径披露（${list.length} 条）</summary><ul>${list.map((d) => `<li>${escHtml(d)}</li>`).join("")}</ul></details>`;
+    if (!list || !list.length) return null;
+    return h("details", { class: "card v2-disc" }, h("summary", null, `口径披露（${list.length} 条）`), h("ul", null, list.map((d) => h("li", null, txt(d)))));
   }
-  function kpiHtml(pairs, cols) {
-    return `<div class="grid ${cols || "g4"}">${pairs.map(([l, v]) => `<div class="kpi"><div class="lbl">${escHtml(l)}</div><div class="val">${v}</div></div>`).join("")}</div>`;
+  function kpiGrid(pairs, cols) {
+    return h("div", { class: "grid " + (cols || "g4") }, pairs.map(([l, v]) => h("div", { class: "kpi" }, h("div", { class: "lbl" }, l), h("div", { class: "val" }, v))));
   }
   function ym(d) { return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`; }
   function currMonth() { return ym(new Date()); }
@@ -242,13 +335,14 @@
   }
 
   function renderNav() {
-    nav.innerHTML = TABS.map((t) => {
+    clearEl(nav);
+    TABS.forEach((t) => {
       // Fail-Closed：身份未解析（state.role == null）时仅开放公开面板，绝不解锁受限面板
       const allowed = isTabAllowed(t.id);
       const cls = `${state.active === t.id ? "on" : ""} ${allowed ? "" : "locked"}`.trim();
-      const tag = allowed ? "" : ' <span class="lock-tag">无权限</span>';
-      return `<button type="button" data-tab="${escHtml(t.id)}" class="${cls}"${allowed ? "" : " disabled"}>${escHtml(t.label)}${tag}</button>`;
-    }).join("");
+      nav.appendChild(h("button", { type: "button", "data-tab": t.id, class: cls, disabled: !allowed },
+        t.label, allowed ? null : " ", allowed ? null : h("span", { class: "lock-tag" }, "无权限")));
+    });
   }
 
   function activate(id) {
@@ -288,60 +382,63 @@
       });
       if (mySeq !== todayReqSeq) return;
       body.className = "";
-      body.innerHTML = renderToday(rep);
+      mount(body, renderToday(rep));
     } catch (err) {
       if (mySeq !== todayReqSeq) return;
       if (redirectToLoginIfUnauth(err)) return;
       body.className = "";
-      body.innerHTML = `<div class="miss-box"><h4>今日要办读取受限</h4><p>${escHtml(errMsg(err))}</p></div>`;
+      mount(body, missBox("今日要办读取受限", errMsg(err)));
     }
   }
 
   function verifyCloseFormHtml(item, asOf) {
-    const id = escHtml(item.ref_id);
     const lvl = String(item.verification_level || "C_owner_report");
-    let fields = "";
+    const refId = txt(item.ref_id);
+    const fields = [];
     if (lvl === "A_direct_erp_doc") {
-      const defaultType = item.signal_code === "sf_03" ? "stock_count" : "sales_order";
-      const optsList = [
-        ["sales_order", "sales_order（销售/清库单）"],
-        ["payment", "payment（收款回单）"],
-        ["return_order", "return_order（退货单）"],
-        ["purchase_order", "purchase_order（采购补货单）"],
-        ["stock_count", "stock_count（库存盘点单）"],
-        ["inventory_move", "inventory_move（库存调拨单）"],
-        ["delivery", "delivery（配送出库单）"],
-        ["policy", "policy（有效政策）"],
-      ];
-      fields =
-        `<label>ERP 核验单号（逗号分隔）<input type="text" class="vc-docs" placeholder="如 PAY-2026-001"></label>` +
-        `<label>ERP 单据类型<select class="vc-dtype">` +
-          optsList.map(([val, lbl]) => `<option value="${escHtml(val)}"${val === defaultType ? " selected" : ""}>${escHtml(lbl)}</option>`).join("") +
-        `</select></label>` +
-        `<label>核验日期<input type="date" class="vc-vdate" value="${escHtml(asOf)}"></label>`;
       if (item.signal_code === "sf_02") {
-        fields = `<label>已完成核销的收款单号（逗号分隔）<input type="text" class="vc-docs" placeholder="如 PAY-2026-001"></label>` +
-          `<input class="vc-dtype" type="hidden" value="payment">` +
-          `<label>核验日期<input type="date" class="vc-vdate" value="${escHtml(asOf)}"></label>` +
-          `<span>请核对账期与原销售单。核销未完成时保留待办。</span>`;
+        fields.push(
+          h("label", null, "已完成核销的收款单号（逗号分隔）", h("input", { type: "text", class: "vc-docs", placeholder: "如 PAY-2026-001" })),
+          h("input", { class: "vc-dtype", type: "hidden", value: "payment" }),
+          h("label", null, "核验日期", h("input", { type: "date", class: "vc-vdate", value: asOf })),
+          h("span", null, "请核对账期与原销售单。核销未完成时保留待办。"),
+        );
+      } else {
+        const defaultType = item.signal_code === "sf_03" ? "stock_count" : "sales_order";
+        const optsList = [
+          ["sales_order", "sales_order（销售/清库单）"],
+          ["payment", "payment（收款回单）"],
+          ["return_order", "return_order（退货单）"],
+          ["purchase_order", "purchase_order（采购补货单）"],
+          ["stock_count", "stock_count（库存盘点单）"],
+          ["inventory_move", "inventory_move（库存调拨单）"],
+          ["delivery", "delivery（配送出库单）"],
+          ["policy", "policy（有效政策）"],
+        ];
+        fields.push(
+          h("label", null, "ERP 核验单号（逗号分隔）", h("input", { type: "text", class: "vc-docs", placeholder: "如 PAY-2026-001" })),
+          h("label", null, "ERP 单据类型", h("select", { class: "vc-dtype" },
+            optsList.map(([val, lbl]) => h("option", { value: val, selected: val === defaultType }, lbl)))),
+          h("label", null, "核验日期", h("input", { type: "date", class: "vc-vdate", value: asOf })),
+        );
       }
     } else if (lvl === "B_indirect_observation") {
-      fields =
-        `<label>服务端重算指标<select class="vc-mkey">` +
-          `<option value="net_sales_cents">net_sales_cents（净销售额）</option>` +
-          `<option value="active_store_count">active_store_count（活跃店数）</option>` +
-          `<option value="order_count">order_count（订单数）</option>` +
-          `<option value="return_count">return_count（退货单数）</option>` +
-        `</select></label>` +
-        `<label>观察天数（1~90，数值由服务端重算）<input type="number" min="1" max="90" step="1" class="vc-days" value="28"></label>`;
+      fields.push(
+        h("label", null, "服务端重算指标", h("select", { class: "vc-mkey" },
+          h("option", { value: "net_sales_cents" }, "net_sales_cents（净销售额）"),
+          h("option", { value: "active_store_count" }, "active_store_count（活跃店数）"),
+          h("option", { value: "order_count" }, "order_count（订单数）"),
+          h("option", { value: "return_count" }, "return_count（退货单数）"))),
+        h("label", null, "观察天数（1~90，数值由服务端重算）", h("input", { type: "number", min: "1", max: "90", step: "1", class: "vc-days", value: "28" })),
+      );
     } else {
-      fields =
-        `<label>执行回报摘要（≥4字）<input type="text" class="vc-sum" placeholder="如 已与厂家经理现场确认补签协议"></label>`;
+      fields.push(
+        h("label", null, "执行回报摘要（≥4字）", h("input", { type: "text", class: "vc-sum", placeholder: "如 已与厂家经理现场确认补签协议" })),
+      );
     }
-    return `<details class="v2-close-box"><summary>提交 ${escHtml(lvl)} 核验并结案</summary>` +
-      `<div class="v2-form" data-close-level="${escHtml(lvl)}" data-close-id="${id}">${fields}` +
-      `<button type="button" class="btn-primary btn-sm" data-act="verify-close" data-id="${id}">核验关闭</button>` +
-      `</div></details>`;
+    return h("details", { class: "v2-close-box" }, h("summary", null, `提交 ${lvl} 核验并结案`),
+      h("div", { class: "v2-form", "data-close-level": lvl, "data-close-id": refId }, fields,
+        h("button", { type: "button", class: "btn-primary btn-sm", "data-act": "verify-close", "data-id": refId }, "核验关闭")));
   }
 
   function renderToday(rep) {
@@ -350,78 +447,89 @@
     const items = rep.items || [];
     const totalCount = rep.total_count != null ? rep.total_count : (items.length + (rep.overflow_count || 0));
     const canCreate = ["boss", "finance", "ops", "scm", "admin"].includes(state.role) && !demoMode;
-    const head = `<div class="verdict"><div><strong>岗位 ${escHtml(rep.role)}</strong> · 截至 ${escHtml(rep.as_of_date)} · 展示 ${items.length}/${escHtml(totalCount)} 项` +
-      `${rep.overflow_count ? `（另有 ${escHtml(rep.overflow_count)} 项未展开）` : ""}` +
-      `${rep.v2_lock_applied ? " " + pill("V2.0 参数锁已生效", "p-b") : ""}` +
-      `${demoMode ? " " + pill("演示模式只读", "p-o") : ""}</div></div>`;
+    const head = h("div", { class: "verdict" }, h("div", null,
+      h("strong", null, `岗位 ${txt(rep.role)}`), ` · 截至 ${txt(rep.as_of_date)} · 展示 ${items.length}/${txt(totalCount)} 项`,
+      rep.overflow_count ? `（另有 ${rep.overflow_count} 项未展开）` : null,
+      rep.v2_lock_applied ? " " : null, rep.v2_lock_applied ? pill("V2.0 参数锁已生效", "p-b") : null,
+      demoMode ? " " : null, demoMode ? pill("演示模式只读", "p-o") : null));
     if (!items.length) {
-      return head + `<div class="miss-box"><h4>今日暂无待办行动</h4><p>当前岗位名下没有未关闭的行动，也没有待响应的开放信号。</p></div>` + disclosuresHtml(rep.disclosures);
+      return frag(head, missBox("今日暂无待办行动", "当前岗位名下没有未关闭的行动，也没有待响应的开放信号。"), disclosuresHtml(rep.disclosures));
     }
     const statusLabelMap = { open: "待接手", in_progress: "处理中", verified_closed: "已核验关闭", rejected: "已忽略", expired: "已过期" };
     const cards = items.map((item) => {
       const isAction = item.item_kind === "action";
-      const kindPill = isAction ? pill("行动 #" + item.ref_id, "p-b") : pill("信号 #" + item.ref_id, "p-n");
+      const refId = txt(item.ref_id);
+      const kindPill = isAction ? pill("行动 #" + refId, "p-b") : pill("信号 #" + refId, "p-n");
       const statusText = item.status ? (statusLabelMap[item.status] || item.status) : "";
-      const statusPill = statusText ? " " + pill(statusText, item.status === "in_progress" ? "p-o" : "p-n") : "";
-      const due = item.due_date ? `截止 ${escHtml(item.due_date)}` : "待建立行动";
-      const overdue = item.is_overdue ? " " + pill("已逾期", "p-r") : "";
-      const amount = item.amount_cents != null ? ` · 涉及金额 ${escHtml(fmtCents(item.amount_cents))} 元` : "";
-      const ownerMeta = item.owner_user_id ? ` · 责任人 ${escHtml(item.owner_role || "")}/${escHtml(item.owner_user_id)}` : "";
-      const optMeta = item.selected_option ? ` · 选定方案 ${escHtml(item.selected_option)}` : "";
+      const statusPill = statusText ? [" ", pill(statusText, item.status === "in_progress" ? "p-o" : "p-n")] : null;
+      const due = item.due_date ? `截止 ${item.due_date}` : "待建立行动";
+      const overdue = item.is_overdue ? [" ", pill("已逾期", "p-r")] : null;
+      const amount = item.amount_cents != null ? ` · 涉及金额 ${fmtCents(item.amount_cents)} 元` : "";
+      const ownerMeta = item.owner_user_id ? ` · 责任人 ${txt(item.owner_role)}/${txt(item.owner_user_id)}` : "";
+      const optMeta = item.selected_option ? ` · 选定方案 ${txt(item.selected_option)}` : "";
       const opts = item.candidate_options || [];
-      const optionsHtml = opts.length
-        ? `<details><summary>策略卡 ${escHtml(item.card_id || "")} 候选动作（${opts.length}）</summary><ul>${opts.map((o) => `<li><b>${escHtml(o.option_id)}</b> ${escHtml(o.label)}<div class="v2-note">取舍：${escHtml(o.tradeoff)}</div></li>`).join("")}</ul></details>`
-        : "";
-      let actionsHtml = "";
+      const optionsEl = opts.length
+        ? h("details", null, h("summary", null, `策略卡 ${txt(item.card_id)} 候选动作（${opts.length}）`),
+            h("ul", null, opts.map((o) => h("li", null, h("b", null, txt(o.option_id)), " ", txt(o.label),
+              h("div", { class: "v2-note" }, `取舍：${txt(o.tradeoff)}`)))))
+        : null;
+      let actionsEl = null;
       if (isAction && !demoMode) {
-        actionsHtml = `<div class="v2-actions">` +
-          `<button type="button" class="btn-primary btn-sm" data-act="ack" data-id="${escHtml(item.ref_id)}">确认接手</button>` +
-          `<input type="text" class="v2-reason" data-id="${escHtml(item.ref_id)}" placeholder="忽略原因（必填，至少 4 字）">` +
-          `<button type="button" class="btn-ghost btn-sm" data-act="ignore" data-id="${escHtml(item.ref_id)}">忽略</button>` +
-          `</div>` + verifyCloseFormHtml(item, rep.as_of_date);
+        actionsEl = h("div", { class: "v2-actions" },
+          h("button", { type: "button", class: "btn-primary btn-sm", "data-act": "ack", "data-id": refId }, "确认接手"),
+          h("input", { type: "text", class: "v2-reason", "data-id": refId, placeholder: "忽略原因（必填，至少 4 字）" }),
+          h("button", { type: "button", class: "btn-ghost btn-sm", "data-act": "ignore", "data-id": refId }, "忽略"),
+          verifyCloseFormHtml(item, rep.as_of_date));
       } else if (!isAction && canCreate && opts.length && item.card_id) {
-        actionsHtml = `<div class="v2-actions" data-card="${escHtml(item.card_id)}">` +
-          `<select class="v2-opt">${opts.map((o) => `<option value="${escHtml(o.option_id)}">${escHtml(o.label)}</option>`).join("")}</select>` +
-          `<input type="date" class="v2-due" value="${escHtml(defaultDue(rep.as_of_date))}">` +
-          `<input type="text" class="v2-owner" value="${escHtml(rep.user_id)}" title="责任人 user_id">` +
-          `<button type="button" class="btn-ghost btn-sm" data-act="create" data-id="${escHtml(item.ref_id)}">按策略卡创建行动</button>` +
-          `</div>`;
+        actionsEl = h("div", { class: "v2-actions", "data-card": item.card_id },
+          h("select", { class: "v2-opt" }, opts.map((o) => h("option", { value: o.option_id }, txt(o.label)))),
+          h("input", { type: "date", class: "v2-due", value: defaultDue(rep.as_of_date) }),
+          h("input", { type: "text", class: "v2-owner", value: rep.user_id, title: "责任人 user_id" }),
+          h("button", { type: "button", class: "btn-ghost btn-sm", "data-act": "create", "data-id": refId }, "按策略卡创建行动"));
       }
-      return `<div class="card todo-item"><div class="card-hd"><h3>${kindPill}${statusPill} ${pill(item.severity || "—", sevCls(item.severity))}${overdue} ${escHtml(item.title)}</h3><small>${escHtml(item.signal_code)}</small></div>` +
-        `<p>${escHtml(item.detail)}</p>` +
-        `<div class="card-foot">${due}${item.verification_level ? " · 核验级 " + escHtml(item.verification_level) : ""}${ownerMeta}${optMeta}${amount}</div>` +
-        `${optionsHtml}${actionsHtml}</div>`;
-    }).join("");
-    return head + `<div class="alert-list">${cards}</div>` + disclosuresHtml(rep.disclosures);
+      return h("div", { class: "card todo-item" },
+        h("div", { class: "card-hd" },
+          h("h3", null, kindPill, statusPill, " ", pill(item.severity || "—", sevCls(item.severity)), overdue, " ", txt(item.title)),
+          h("small", null, txt(item.signal_code))),
+        h("p", null, txt(item.detail)),
+        h("div", { class: "card-foot" }, due, item.verification_level ? ` · 核验级 ${item.verification_level}` : "", ownerMeta, optMeta, amount),
+        optionsEl, actionsEl);
+    });
+    return frag(head, h("div", { class: "alert-list" }, cards), disclosuresHtml(rep.disclosures));
   }
 
   // ---- Tab 2: L1 毛利瀑布 + ECharts 5 瀑布桥接图 ----
   function renderWaterfall(r) {
     const ok = r.computable === true;
     const kpis = [
-      ["基期净销售（元）", escHtml(fmtCents(r.baseline_sales_cents))],
-      ["当期净销售（元）", escHtml(fmtCents(r.current_sales_cents))],
-      ["毛利变动（元）", escHtml(fmtCents(r.delta_gross_margin_cents))],
-      ["规模效应（元）", escHtml(fmtCents(r.scale_effect_cents))],
-      ["结构效应（元）", escHtml(fmtCents(r.mix_effect_cents))],
-      ["毛利率效应（元）", escHtml(fmtCents(r.margin_rate_effect_cents))],
-      ["基期毛利率", escHtml(fmtPct(r.baseline_margin_rate))],
-      ["当期毛利率", escHtml(fmtPct(r.current_margin_rate))],
+      ["基期净销售（元）", fmtCents(r.baseline_sales_cents)],
+      ["当期净销售（元）", fmtCents(r.current_sales_cents)],
+      ["毛利变动（元）", fmtCents(r.delta_gross_margin_cents)],
+      ["规模效应（元）", fmtCents(r.scale_effect_cents)],
+      ["结构效应（元）", fmtCents(r.mix_effect_cents)],
+      ["毛利率效应（元）", fmtCents(r.margin_rate_effect_cents)],
+      ["基期毛利率", fmtPct(r.baseline_margin_rate)],
+      ["当期毛利率", fmtPct(r.current_margin_rate)],
     ];
-    const chartsHtml = ok
-      ? `<div class="v2-chart-grid">` +
-        `<div class="v2-chart-card"><h4>L1 三因子毛利变动桥接瀑布（元，精确守恒）</h4><div id="ch-wf-bridge" class="v2-chart"></div></div>` +
-        `<div class="v2-chart-card"><h4>主要切分桶毛利变动（元，Top 12）</h4><div id="ch-wf-buckets" class="v2-chart"></div></div>` +
-        `</div>`
-      : "";
+    const chartsEl = ok
+      ? h("div", { class: "v2-chart-grid" },
+          h("div", { class: "v2-chart-card" }, h("h4", null, "L1 三因子毛利变动桥接瀑布（元，精确守恒）"), h("div", { id: "ch-wf-bridge", class: "v2-chart" })),
+          h("div", { class: "v2-chart-card" }, h("h4", null, "主要切分桶毛利变动（元，Top 12）"), h("div", { id: "ch-wf-buckets", class: "v2-chart" })))
+      : null;
     const buckets = r.bucket_details || [];
-    const table = buckets.length
-      ? `<div class="tw"><table><thead><tr><th class="l">切分桶</th><th>基期销售（元）</th><th>当期销售（元）</th><th>基期毛利（元）</th><th>当期毛利（元）</th><th>毛利变动（元）</th></tr></thead><tbody>${buckets.map((b) => `<tr><td class="l">${escHtml(b.bucket_key)}</td><td>${escHtml(fmtCents(b.baseline_sales_cents))}</td><td>${escHtml(fmtCents(b.current_sales_cents))}</td><td>${escHtml(fmtCents(b.baseline_gross_margin_cents))}</td><td>${escHtml(fmtCents(b.current_gross_margin_cents))}</td><td>${escHtml(fmtCents(b.delta_gross_margin_cents))}</td></tr>`).join("")}</tbody></table></div>`
-      : "";
-    const meta = `维度 ${escHtml(r.split_dimension)} · 基期 ${escHtml(r.baseline_period)} · 当期 ${escHtml(r.current_period)} · 缺有效成本行 ${escHtml(r.missing_cost_line_count)} · 跨期红冲 ${escHtml(r.cross_period_reversal_count)} · 未关联红冲 ${escHtml(r.unlinked_reversal_count)} · 舍入调平 ${escHtml(r.rounding_adjustment_cents)} 分` +
-      (r.v2_lock_applied ? " · " + pill("V2.0 参数锁已生效", "p-b") : "");
-    return `<div class="verdict">${pill(r.status, ok ? "p-g" : "p-o")}<div>${escHtml(r.summary_text)}</div></div>` +
-      kpiHtml(kpis) + chartsHtml + `<div class="v2-note">${meta}</div>` + table + disclosuresHtml(r.disclosures);
+    const tableEl = buckets.length
+      ? table(
+          h("tr", null, thl("切分桶"), th("基期销售（元）"), th("当期销售（元）"), th("基期毛利（元）"), th("当期毛利（元）"), th("毛利变动（元）")),
+          buckets.map((b) => h("tr", null,
+            tdl(b.bucket_key), td(fmtCents(b.baseline_sales_cents)), td(fmtCents(b.current_sales_cents)),
+            td(fmtCents(b.baseline_gross_margin_cents)), td(fmtCents(b.current_gross_margin_cents)), td(fmtCents(b.delta_gross_margin_cents)))))
+      : null;
+    const meta = h("div", { class: "v2-note" },
+      `维度 ${txt(r.split_dimension)} · 基期 ${txt(r.baseline_period)} · 当期 ${txt(r.current_period)} · 缺有效成本行 ${txt(r.missing_cost_line_count)} · 跨期红冲 ${txt(r.cross_period_reversal_count)} · 未关联红冲 ${txt(r.unlinked_reversal_count)} · 舍入调平 ${txt(r.rounding_adjustment_cents)} 分`,
+      r.v2_lock_applied ? " · " : null, r.v2_lock_applied ? pill("V2.0 参数锁已生效", "p-b") : null);
+    return frag(
+      h("div", { class: "verdict" }, pill(r.status, ok ? "p-g" : "p-o"), h("div", null, txt(r.summary_text))),
+      kpiGrid(kpis), chartsEl, meta, tableEl, disclosuresHtml(r.disclosures));
   }
 
   function drawWaterfallCharts(r) {
@@ -493,34 +601,46 @@
     const imbalanced = v.imbalanced_vouchers || [];
     const indeterminate = v.indeterminate_vouchers || [];
     const kpis = [
-      ["审计凭证数", escHtml(v.audited_voucher_count)],
-      ["平衡", escHtml(balanced.length)],
-      ["异常", escHtml(imbalanced.length)],
-      ["待核可见性", escHtml(indeterminate.length)],
-      ["无凭证号行（跳过）", escHtml(v.skipped_no_voucher_row_count)],
+      ["审计凭证数", txt(v.audited_voucher_count)],
+      ["平衡", String(balanced.length)],
+      ["异常", String(imbalanced.length)],
+      ["待核可见性", String(indeterminate.length)],
+      ["无凭证号行（跳过）", txt(v.skipped_no_voucher_row_count)],
     ];
-    const rows = [...imbalanced, ...indeterminate, ...balanced].map((vc) =>
-      `<tr><td class="l">${escHtml(vc.voucher_no)}</td><td>${pill(vc.status, vc.status === "balanced" ? "p-g" : vc.status === "imbalanced" ? "p-r" : "p-o")}</td><td>${escHtml(fmtCents(vc.voucher_amount_cents))}</td><td>${escHtml(fmtCents(vc.allocated_total_cents))}</td><td>${escHtml(fmtCents(vc.delta_cents))}</td><td class="l">${escHtml((vc.anomaly_codes || []).join(", "))}</td></tr>`
-    ).join("");
-    const table = rows
-      ? `<div class="tw"><table><thead><tr><th class="l">凭证号</th><th>守恒状态</th><th>票面（元）</th><th>分摊合计（元）</th><th>差额（元）</th><th class="l">异常码</th></tr></thead><tbody>${rows}</tbody></table></div>`
-      : `<div class="miss-box"><h4>当前权限下无带凭证号的台账记录</h4><p>无凭证号记录不参与守恒校验，不视为已核平。</p></div>`;
-    let dcHtml = `<div class="v2-note">未填写毛利一（分），本次仅做凭据守恒校验。</div>`;
+    const allVouchers = [...imbalanced, ...indeterminate, ...balanced];
+    const tableEl = allVouchers.length
+      ? table(
+          h("tr", null, thl("凭证号"), th("守恒状态"), th("票面（元）"), th("分摊合计（元）"), th("差额（元）"), thl("异常码")),
+          allVouchers.map((vc) => h("tr", null,
+            tdl(vc.voucher_no),
+            td(pill(vc.status, vc.status === "balanced" ? "p-g" : vc.status === "imbalanced" ? "p-r" : "p-o")),
+            td(fmtCents(vc.voucher_amount_cents)), td(fmtCents(vc.allocated_total_cents)), td(fmtCents(vc.delta_cents)),
+            tdl((vc.anomaly_codes || []).join(", ")))))
+      : missBox("当前权限下无带凭证号的台账记录", "无凭证号记录不参与守恒校验，不视为已核平。");
+    let dcEl = h("div", { class: "v2-note" }, "未填写毛利一（分），本次仅做凭据守恒校验。");
     if (d) {
       const dk = [
-        ["期间", escHtml(d.period)],
-        ["违规行数", escHtml(d.violation_count)],
-        ["疑似双计（元）", escHtml(fmtCents(d.suspected_double_count_cents))],
-        ["raw 毛利二（元）", escHtml(fmtCents(d.raw_gross_profit_two_cents))],
-        ["safe 毛利二（元）", escHtml(fmtCents(d.safe_gross_profit_two_cents))],
+        ["期间", txt(d.period)],
+        ["违规行数", txt(d.violation_count)],
+        ["疑似双计（元）", fmtCents(d.suspected_double_count_cents)],
+        ["raw 毛利二（元）", fmtCents(d.raw_gross_profit_two_cents)],
+        ["safe 毛利二（元）", fmtCents(d.safe_gross_profit_two_cents)],
       ];
-      const vrs = (d.violations || []).map((x) =>
-        `<tr><td class="l">${escHtml(x.entry_id)}</td><td class="l">${escHtml(x.counterparty)}</td><td class="l">${escHtml(x.item_name)}</td><td class="l">${escHtml(x.rule_code)}</td><td>${escHtml(fmtCents(x.confirmed_comp_cents))}</td><td>${escHtml(fmtCents(x.cost_offset_cents))}</td><td class="l">${escHtml(x.detail)}</td></tr>`
-      ).join("");
-      dcHtml = `<div class="sec-title">防双算审计 <span class="tag">${d.empty_scope ? "本期无台账记录，不视为已核平" : "非共享台账"}</span></div>` + kpiHtml(dk, "g5") +
-        (vrs ? `<div class="tw"><table><thead><tr><th class="l">台账ID</th><th class="l">对方</th><th class="l">项目</th><th class="l">规则码</th><th>确认补偿（元）</th><th>成本冲减（元）</th><th class="l">说明</th></tr></thead><tbody>${vrs}</tbody></table></div>` : `<div class="miss-box"><h4>未发现补贴重复抵扣</h4><p>safe 毛利二与 raw 毛利二一致。</p></div>`);
+      const violations = d.violations || [];
+      dcEl = frag(
+        h("div", { class: "sec-title" }, "防双算审计 ", h("span", { class: "tag" }, d.empty_scope ? "本期无台账记录，不视为已核平" : "非共享台账")),
+        kpiGrid(dk, "g5"),
+        violations.length
+          ? table(
+              h("tr", null, thl("台账ID"), thl("对方"), thl("项目"), thl("规则码"), th("确认补偿（元）"), th("成本冲减（元）"), thl("说明")),
+              violations.map((x) => h("tr", null,
+                tdl(x.entry_id), tdl(x.counterparty), tdl(x.item_name), tdl(x.rule_code),
+                td(fmtCents(x.confirmed_comp_cents)), td(fmtCents(x.cost_offset_cents)), tdl(x.detail))))
+          : missBox("未发现补贴重复抵扣", "safe 毛利二与 raw 毛利二一致。"));
     }
-    return `<div class="sec-title">凭据守恒 <span class="tag">会话角色 ${escHtml(v.session_role)}</span></div>` + kpiHtml(kpis, "g5") + table + dcHtml + disclosuresHtml([...(v.disclosures || []), ...(d ? d.disclosures || [] : [])]);
+    return frag(
+      h("div", { class: "sec-title" }, "凭据守恒 ", h("span", { class: "tag" }, `会话角色 ${txt(v.session_role)}`)),
+      kpiGrid(kpis, "g5"), tableEl, dcEl, disclosuresHtml([...(v.disclosures || []), ...(d ? d.disclosures || [] : [])]));
   }
 
   function renderRoi(r) {
@@ -544,68 +664,93 @@
     const hsCls = hs === "healthy" ? "p-g" : hs.startsWith("not_computable") ? "p-r" : "p-o";
     const kpis = [
       ["健康状态", pill(label, hsCls)],
-      ["ROI", r.roi_pct == null ? "待核" : escHtml(String(r.roi_pct)) + "%"],
-      ["自费净投入（元）", escHtml(fmtCents(r.self_funded_net_investment_cents))],
-      ["复盘期毛利增量（元）", escHtml(fmtCents(r.review_uplift_gross_profit_cents))],
-      ["复盘期净销售增量（元）", escHtml(fmtCents(r.review_uplift_net_sales_cents))],
+      ["ROI", r.roi_pct == null ? "待核" : `${r.roi_pct}%`],
+      ["自费净投入（元）", fmtCents(r.self_funded_net_investment_cents)],
+      ["复盘期毛利增量（元）", fmtCents(r.review_uplift_gross_profit_cents)],
+      ["复盘期净销售增量（元）", fmtCents(r.review_uplift_net_sales_cents)],
     ];
-    const windows = [r.campaign, r.baseline, r.review].filter(Boolean).map((w) =>
-      `<tr><td class="l">${escHtml(w.label)}</td><td class="l">${escHtml(w.start_date)} ~ ${escHtml(w.end_date)}</td><td>${escHtml(w.days)}</td><td>${escHtml(w.order_count)}</td><td>${escHtml(fmtCents(w.net_sales_cents))}</td><td>${escHtml(fmtCents(w.gross_profit_cents))}</td><td>${escHtml(w.missing_cost_line_count)}</td></tr>`
-    ).join("");
-    return `<div class="verdict">${pill(label, hsCls)}<div>活动 ${escHtml(r.campaign_id)} · T+${escHtml(r.t_plus_days)} · 季节系数 ${r.seasonal_factor_applied ? "已施加" : "未施加（恒不施加）"}</div></div>` +
-      kpiHtml(kpis, "g5") +
-      `<div class="tw"><table><thead><tr><th class="l">窗口</th><th class="l">区间</th><th>天数</th><th>订单数</th><th>净销售（元）</th><th>毛利（元）</th><th>缺成本行</th></tr></thead><tbody>${windows}</tbody></table></div>` +
-      disclosuresHtml(r.disclosures);
+    const windows = [r.campaign, r.baseline, r.review].filter(Boolean);
+    return frag(
+      h("div", { class: "verdict" }, pill(label, hsCls),
+        h("div", null, `活动 ${txt(r.campaign_id)} · T+${txt(r.t_plus_days)} · 季节系数 ${r.seasonal_factor_applied ? "已施加" : "未施加（恒不施加）"}`)),
+      kpiGrid(kpis, "g5"),
+      table(
+        h("tr", null, thl("窗口"), thl("区间"), th("天数"), th("订单数"), th("净销售（元）"), th("毛利（元）"), th("缺成本行")),
+        windows.map((w) => h("tr", null,
+          tdl(w.label), tdl(`${txt(w.start_date)} ~ ${txt(w.end_date)}`), td(txt(w.days)), td(txt(w.order_count)),
+          td(fmtCents(w.net_sales_cents)), td(fmtCents(w.gross_profit_cents)), td(txt(w.missing_cost_line_count))))),
+      disclosuresHtml(r.disclosures));
   }
 
   function renderInversionWave2(r) {
     const kpis = [
-      ["扫描非赠品行", escHtml(r.scanned_line_count)],
-      ["L1 账面倒挂行", escHtml(r.l1_inverted_count)],
-      ["L1 倒挂亏损（元）", escHtml(fmtCents(r.l1_total_loss_cents))],
-      ["缺成本停算行", escHtml(r.missing_cost_line_count)],
-      ["超阈值需复核", escHtml(r.exceeds_threshold_count)],
+      ["扫描非赠品行", txt(r.scanned_line_count)],
+      ["L1 账面倒挂行", txt(r.l1_inverted_count)],
+      ["L1 倒挂亏损（元）", fmtCents(r.l1_total_loss_cents)],
+      ["缺成本停算行", txt(r.missing_cost_line_count)],
+      ["超阈值需复核", txt(r.exceeds_threshold_count)],
     ];
     const items = r.items || [];
     const truncNote = r.truncated
-      ? `<div class="v2-note" style="margin:6px 0">当前展示按单行亏损额降序前 ${escHtml(items.length)} 条（全月共 ${escHtml(r.l1_inverted_count)} 条）；上方汇总与亏损合计均为全月全量口径。</div>`
-      : "";
-    const unitNote = `<div class="v2-note" style="margin-bottom:6px">口径说明：单单位行按单价与单位成本计；多单位换算行（如箱/瓶）按整行收入与 base_qty × unit_cost 总成本对齐核算。</div>`;
+      ? h("div", { class: "v2-note", style: { margin: "6px 0" } }, `当前展示按单行亏损额降序前 ${items.length} 条（全月共 ${r.l1_inverted_count} 条）；上方汇总与亏损合计均为全月全量口径。`)
+      : null;
+    const unitNote = h("div", { class: "v2-note", style: { marginBottom: "6px" } }, "口径说明：单单位行按单价与单位成本计；多单位换算行（如箱/瓶）按整行收入与 base_qty × unit_cost 总成本对齐核算。");
     const tbl = items.length
-      ? `<div class="tw"><table><thead><tr><th class="l">单行引用</th><th class="l">SKU</th><th>售价/行收入(元)</th><th>账面成本(元)</th><th>L1差额(元)</th><th>票面保本返利率</th><th>超阈值</th></tr></thead><tbody>${items.map((x) => `<tr><td class="l">${escHtml(x.ref_id)}</td><td class="l">${escHtml(x.sku)}</td><td>${escHtml(fmtCents(x.sale_price_cents))}</td><td>${escHtml(fmtCents(x.book_cost_cents))}</td><td>${escHtml(fmtCents(x.l1_margin_cents))}</td><td>${escHtml(fmtPct(x.breakeven_rebate_rate))}</td><td>${x.exceeds_review_threshold === true ? pill("需复核", "p-r") : "—"}</td></tr>`).join("")}</tbody></table></div>`
-      : `<div class="miss-box"><h4>本期未检出已证 L1 账面倒挂</h4><p>请结合缺成本停算行数与披露判断覆盖度。</p></div>`;
-    return kpiHtml(kpis, "g5") + truncNote + (items.length ? unitNote : "") + tbl + disclosuresHtml(r.disclosures);
+      ? table(
+          h("tr", null, thl("单行引用"), thl("SKU"), th("售价/行收入(元)"), th("账面成本(元)"), th("L1差额(元)"), th("票面保本返利率"), th("超阈值")),
+          items.map((x) => h("tr", null,
+            tdl(x.ref_id), tdl(x.sku), td(fmtCents(x.sale_price_cents)), td(fmtCents(x.book_cost_cents)), td(fmtCents(x.l1_margin_cents)),
+            td(fmtPct(x.breakeven_rebate_rate)), td(x.exceeds_review_threshold === true ? pill("需复核", "p-r") : "—"))))
+      : missBox("本期未检出已证 L1 账面倒挂", "请结合缺成本停算行数与披露判断覆盖度。");
+    return frag(kpiGrid(kpis, "g5"), truncNote, items.length ? unitNote : null, tbl, disclosuresHtml(r.disclosures));
   }
 
   function renderRebateTiers(r) {
     const list = r.ranked_results || [];
     function referenceRange(x) {
-      if (x.status !== "pending_verification") return "";
-      const endpoint = c => c == null ? "未知" : escHtml(fmtCents(c)) + " 元";
-      const span = pair => Array.isArray(pair) ? pair.map(endpoint).join(" 至 ") : "未知";
-      return `<div class="v2-note">已入账商品净额 ${endpoint(x.known_sales_cents)}。保守至乐观参考区间<br>净销 ${span(x.sales_range_cents)}<br>返利 ${span(x.rebate_range_cents)}</div>`;
+      if (x.status !== "pending_verification") return null;
+      const endpoint = (c) => (c == null ? "未知" : `${fmtCents(c)} 元`);
+      const span = (pair) => (Array.isArray(pair) ? pair.map(endpoint).join(" 至 ") : "未知");
+      return h("div", { class: "v2-note" },
+        `已入账商品净额 ${endpoint(x.known_sales_cents)}。保守至乐观参考区间`, h("br"),
+        `净销 ${span(x.sales_range_cents)}`, h("br"),
+        `返利 ${span(x.rebate_range_cents)}`);
     }
-    const chartBox = list.length ? `<div class="v2-chart-card"><h4>多品牌资金统筹排序：每万元占压资金换取返利（元，应计未到账）</h4><div id="ch-rebate-rank" class="v2-chart"></div></div>` : "";
-    const rows = list.map((x) =>
-      `<tr><td>${x.capital_efficiency_rank != null ? pill("#" + x.capital_efficiency_rank, "p-g") : "—"}</td><td class="l"><b>${escHtml(x.brand)}</b><div class="v2-note">${escHtml(x.tier_mode)} · ${x.protocol_basis === "erp_net_sales" ? "净销仅参考" : x.reference_only ? "厂家口径仅参考" : escHtml(x.protocol_basis)}</div></td><td>${x.status === "pending_verification" ? pill("待核", "p-o") : x.status === "reference_only_sales_basis" ? pill("净销参考", "p-b") : pill(x.status, sevCls(x.status))}</td><td>${x.status === "pending_verification" ? "待核" : escHtml(fmtCents(x.achieved_cents))}</td><td>${escHtml(fmtCents(x.gap_cents))}</td><td>${escHtml(fmtCents(x.rebate_delta_cents))}</td><td>${escHtml(fmtCents(x.local_absorbable_cents))}${x.anti_stuffing_cap_breached ? " " + pill("超防窜货上限", "p-r") : ""}</td><td><b>${x.rebate_per_10k_capital != null ? escHtml(x.rebate_per_10k_capital) : "—"}</b></td><td class="l">${escHtml(x.recommendation)}${referenceRange(x)}</td></tr>`
-    ).join("");
-    const tbl = rows
-      ? `<div class="tw"><table><thead><tr><th>统筹排序</th><th class="l">品牌/口径</th><th>状态</th><th>协议口径金额(元)</th><th>坎级缺口(元)</th><th>新增应计返利(元)</th><th>本区可消化上限(元)</th><th>每万元换返利(元)</th><th class="l">三本账结论</th></tr></thead><tbody>${rows}</tbody></table></div>`
-      : `<div class="miss-box"><h4>未提交有效协议</h4></div>`;
+    const chartBox = list.length ? h("div", { class: "v2-chart-card" }, h("h4", null, "多品牌资金统筹排序：每万元占压资金换取返利（元，应计未到账）"), h("div", { id: "ch-rebate-rank", class: "v2-chart" })) : null;
+    const rows = list.map((x) => h("tr", null,
+      td(x.capital_efficiency_rank != null ? pill("#" + x.capital_efficiency_rank, "p-g") : "—"),
+      tdl(h("b", null, x.brand),
+        h("div", { class: "v2-note" }, txt(x.tier_mode), " · ",
+          x.protocol_basis === "erp_net_sales" ? "净销仅参考" : x.reference_only ? "厂家口径仅参考" : txt(x.protocol_basis))),
+      td(x.status === "pending_verification" ? pill("待核", "p-o") : x.status === "reference_only_sales_basis" ? pill("净销参考", "p-b") : pill(x.status, sevCls(x.status))),
+      td(x.status === "pending_verification" ? "待核" : fmtCents(x.achieved_cents)),
+      td(fmtCents(x.gap_cents)), td(fmtCents(x.rebate_delta_cents)),
+      td(fmtCents(x.local_absorbable_cents), x.anti_stuffing_cap_breached ? " " : null, x.anti_stuffing_cap_breached ? pill("超防窜货上限", "p-r") : null),
+      td(h("b", null, x.rebate_per_10k_capital != null ? x.rebate_per_10k_capital : "—")),
+      tdl(txt(x.recommendation), referenceRange(x))));
+    const tbl = list.length
+      ? table(
+          h("tr", null, th("统筹排序"), thl("品牌/口径"), th("状态"), th("协议口径金额(元)"), th("坎级缺口(元)"), th("新增应计返利(元)"), th("本区可消化上限(元)"), th("每万元换返利(元)"), thl("三本账结论")),
+          rows)
+      : missBox("未提交有效协议");
     const detailBlocks = list.map((x) => {
       const cands = x.eligible_candidates || [];
       const excls = x.excluded_skus || [];
       const discs = x.disclosures || [];
-      const candHtml = cands.length
-        ? `<div class="v2-note">合规快周转候选（${cands.length} 个 SKU）：${cands.map((c) => `${escHtml(c.sku)} 建议 ${escHtml(c.recommended_qty)}（${escHtml(fmtCents(c.recommended_amount_cents))} 元，预计周转 ${escHtml(c.projected_dos_days)} 天）`).join("；")}</div>`
-        : "";
-      const exclHtml = excls.length
-        ? `<div class="v2-note">剔除不参评 SKU（${excls.length} 个）：${excls.map((e) => `${escHtml(e.sku)}（${escHtml(e.reason)}）`).join("；")}</div>`
-        : "";
-      const discList = discs.length ? `<ul>${discs.map((d) => `<li>${escHtml(d)}</li>`).join("")}</ul>` : "";
-      return `<details class="card v2-disc"><summary>${escHtml(x.brand)}（${escHtml(x.protocol_basis)}）三本账明细与剔除披露（候选 ${cands.length} / 剔除 ${excls.length} / 披露 ${discs.length}）</summary>${candHtml}${exclHtml}${discList}</details>`;
-    }).join("");
-    return chartBox + tbl + detailBlocks;
+      const candEl = cands.length
+        ? h("div", { class: "v2-note" }, `合规快周转候选（${cands.length} 个 SKU）：`,
+            joinKids(cands.map((c) => `${txt(c.sku)} 建议 ${txt(c.recommended_qty)}（${fmtCents(c.recommended_amount_cents)} 元，预计周转 ${txt(c.projected_dos_days)} 天）`), "；"))
+        : null;
+      const exclEl = excls.length
+        ? h("div", { class: "v2-note" }, `剔除不参评 SKU（${excls.length} 个）：`,
+            joinKids(excls.map((e) => `${txt(e.sku)}（${txt(e.reason)}）`), "；"))
+        : null;
+      const discList = discs.length ? h("ul", null, discs.map((d) => h("li", null, txt(d)))) : null;
+      return h("details", { class: "card v2-disc" },
+        h("summary", null, `${txt(x.brand)}（${txt(x.protocol_basis)}）三本账明细与剔除披露（候选 ${cands.length} / 剔除 ${excls.length} / 披露 ${discs.length}）`),
+        candEl, exclEl, discList);
+    });
+    return frag(chartBox, tbl, detailBlocks);
   }
 
   function drawRebateChart(r) {
@@ -640,12 +785,12 @@
 
   function renderShadowAcceptance(r) {
     const gates = r.gates || [];
-    const rows = gates.map((g) =>
-      `<tr><td class="l"><b>${escHtml(g.title)}</b></td><td>${pill(g.status, sevCls(g.status))}</td><td class="l">${escHtml(g.observed)}</td><td class="l">${escHtml(g.threshold)}</td><td class="l">${escHtml(g.detail)}</td></tr>`
-    ).join("");
-    return `<div class="verdict">${pill(r.overall_status, sevCls(r.overall_status))}<div>验收期间 ${escHtml(r.period)} · 严格五级状态口径（数据不足绝不假放行）</div></div>` +
-      `<div class="tw"><table><thead><tr><th class="l">门禁项</th><th>状态</th><th class="l">实测值</th><th class="l">放行标准</th><th class="l">说明</th></tr></thead><tbody>${rows}</tbody></table></div>` +
-      disclosuresHtml(r.disclosures);
+    const rows = gates.map((g) => h("tr", null,
+      tdl(h("b", null, g.title)), td(pill(g.status, sevCls(g.status))), tdl(g.observed), tdl(g.threshold), tdl(g.detail)));
+    return frag(
+      h("div", { class: "verdict" }, pill(r.overall_status, sevCls(r.overall_status)), h("div", null, `验收期间 ${txt(r.period)} · 严格五级状态口径（数据不足绝不假放行）`)),
+      table(h("tr", null, thl("门禁项"), th("状态"), thl("实测值"), thl("放行标准"), thl("说明")), rows),
+      disclosuresHtml(r.disclosures));
   }
 
   // ---- Tab 4: 安全带 + 主数据 + 临期清库（含 3 张离线 ECharts 5 图表） ----
@@ -665,77 +810,118 @@
       });
       return found ? sum : (groups[prefix] || []).length;
     };
-    const renderAlertRow = (a) => `<div class="alert-item ${a.severity === "critical" ? "danger" : "warn"}"><div><div>${escHtml(a.detail)}</div>${a.missing_data_disclosure ? `<div class="v2-note warn">缺数据披露：${escHtml(a.missing_data_disclosure)}</div>` : ""}</div><div class="v2-note">${a.amount_cents != null ? escHtml(fmtCents(a.amount_cents)) + " 元" : ""}${a.billing_customer_id != null ? "<br>结算主体 #" + escHtml(a.billing_customer_id) : ""}${(a.evidence_docs || []).length ? "<br>凭据：" + escHtml(a.evidence_docs.join(", ")) : ""}</div></div>`;
+    const renderAlertRow = (a) => h("div", { class: "alert-item " + (a.severity === "critical" ? "danger" : "warn") },
+      h("div", null,
+        h("div", null, a.detail),
+        a.missing_data_disclosure ? h("div", { class: "v2-note warn" }, `缺数据披露：${a.missing_data_disclosure}`) : null),
+      h("div", { class: "v2-note" },
+        a.amount_cents != null ? `${fmtCents(a.amount_cents)} 元` : null,
+        a.billing_customer_id != null ? [h("br"), `结算主体 #${a.billing_customer_id}`] : null,
+        (a.evidence_docs || []).length ? [h("br"), "凭据：", a.evidence_docs.join(", ")] : null));
     const cards = Object.keys(INVARIANTS).map((code) => {
       const list = groups[code] || [];
       const fullCnt = totalForPrefix(code);
       const crit = list.filter((a) => a.severity === "critical").length;
       const countLabel = fullCnt > list.length ? `全量命中 ${fullCnt} 条（展示前 ${list.length} 条）` : (list.length ? `命中 ${list.length} 条（critical ${crit}）` : "本次 0 命中");
-      const head = `<div class="card-hd"><h3>${escHtml(code)} ${escHtml(INVARIANTS[code])}</h3><small>${escHtml(countLabel)}</small></div>`;
+      const head = h("div", { class: "card-hd" }, h("h3", null, `${code} ${INVARIANTS[code]}`), h("small", null, countLabel));
       let items = fullCnt > 0
-        ? `<div class="v2-note">全量命中 ${escHtml(fullCnt)} 条（不在当前展示窗口内，可切换上方筛选查看）</div>`
-        : `<div class="v2-note">本次 0 命中（不视为平安，请结合披露判断）</div>`;
+        ? h("div", { class: "v2-note" }, `全量命中 ${fullCnt} 条（不在当前展示窗口内，可切换上方筛选查看）`)
+        : h("div", { class: "v2-note" }, "本次 0 命中（不视为平安，请结合披露判断）");
       if (list.length) {
-        const headHtml = list.slice(0, 20).map(renderAlertRow).join("");
-        const restHtml = list.length > 20 ? `<details class="v2-disc"><summary>展开本页其余 ${list.length - 20} 条告警</summary><div class="alert-list">${list.slice(20).map(renderAlertRow).join("")}</div></details>` : "";
-        items = `<div class="alert-list">${headHtml}</div>${restHtml}`;
+        const restEl = list.length > 20
+          ? h("details", { class: "v2-disc" }, h("summary", null, `展开本页其余 ${list.length - 20} 条告警`), h("div", { class: "alert-list" }, list.slice(20).map(renderAlertRow)))
+          : null;
+        items = frag(h("div", { class: "alert-list" }, list.slice(0, 20).map(renderAlertRow)), restEl);
       }
-      return `<div class="card">${head}${items}</div>`;
-    }).join("");
-    const truncNote = r.truncated ? `<div class="v2-note" style="margin-bottom:8px">当前展示前 ${escHtml(alerts.length)} 条（筛选命中 ${escHtml(r.matching_alerts)} 条，全量 ${escHtml(totalAlerts)} 条）。</div>` : "";
-    return `<div class="sec-title">资金安全带 <span class="tag">截至 ${escHtml(r.as_of_date)} · 全量命中 ${escHtml(totalAlerts)} 条 · 不可关闭</span></div>` +
-      `<div class="v2-chart-grid"><div class="v2-chart-card"><h4>6 项不可降级安全带全量分布（条）</h4><div id="ch-sf-bar" class="v2-chart"></div></div>` +
-      `<div class="v2-chart-card"><h4>临期分级与残次仓隔离分布（批）</h4><div id="ch-exp-bar" class="v2-chart"></div></div></div>` +
-      truncNote + `<div class="grid g3">${cards}</div>` + disclosuresHtml(r.disclosures);
+      return h("div", { class: "card" }, head, items);
+    });
+    const truncNote = r.truncated
+      ? h("div", { class: "v2-note", style: { marginBottom: "8px" } }, `当前展示前 ${alerts.length} 条（筛选命中 ${r.matching_alerts} 条，全量 ${totalAlerts} 条）。`)
+      : null;
+    return frag(
+      h("div", { class: "sec-title" }, "资金安全带 ", h("span", { class: "tag" }, `截至 ${txt(r.as_of_date)} · 全量命中 ${txt(totalAlerts)} 条 · 不可关闭`)),
+      h("div", { class: "v2-chart-grid" },
+        h("div", { class: "v2-chart-card" }, h("h4", null, "6 项不可降级安全带全量分布（条）"), h("div", { id: "ch-sf-bar", class: "v2-chart" })),
+        h("div", { class: "v2-chart-card" }, h("h4", null, "临期分级与残次仓隔离分布（批）"), h("div", { id: "ch-exp-bar", class: "v2-chart" }))),
+      truncNote, h("div", { class: "grid g3" }, cards), disclosuresHtml(r.disclosures));
   }
 
   function renderExpiry(r) {
     const batches = r.sellable_near_expiry || [];
     const damaged = r.damaged_isolated_batches || [];
     const kpis = [
-      ["可售临期批次", escHtml(r.total_sellable_batches != null ? r.total_sellable_batches : batches.length)],
-      ["残次仓隔离批次", escHtml(damaged.length)],
-      ["已证账面货值(元)", escHtml(fmtCents(r.total_known_book_cost_cents))],
-      ["预计现金回收(元)", r.total_estimated_recovery_cents == null ? "锁定/隐藏" : escHtml(fmtCents(r.total_estimated_recovery_cents))],
-      ["缺效期/缺成本批次", `${escHtml(r.missing_expiry_batch_count)} / ${escHtml(r.missing_cost_batch_count)}`],
+      ["可售临期批次", txt(r.total_sellable_batches != null ? r.total_sellable_batches : batches.length)],
+      ["残次仓隔离批次", String(damaged.length)],
+      ["已证账面货值(元)", fmtCents(r.total_known_book_cost_cents)],
+      ["预计现金回收(元)", r.total_estimated_recovery_cents == null ? "锁定/隐藏" : fmtCents(r.total_estimated_recovery_cents)],
+      ["缺效期/缺成本批次", `${txt(r.missing_expiry_batch_count)} / ${txt(r.missing_cost_batch_count)}`],
     ];
     const truncNote = r.truncated
-      ? `<div class="v2-note" style="margin:6px 0">当前展示前 ${escHtml(batches.length)} 批（筛选命中 ${escHtml(r.matching_batches)} 批，全量可售临期 ${escHtml(r.total_sellable_batches)} 批）。</div>`
-      : "";
+      ? h("div", { class: "v2-note", style: { margin: "6px 0" } }, `当前展示前 ${batches.length} 批（筛选命中 ${r.matching_batches} 批，全量可售临期 ${r.total_sellable_batches} 批）。`)
+      : null;
     const rows = batches.map((b) => {
       const pcStatus = (b.policy_compliance && b.policy_compliance.policy_status) || "policy_unconfirmed";
-      return `<tr><td>${pill(TIER_LABELS[b.tier] || b.tier, sevCls(b.tier))}</td><td class="l"><b>${escHtml(b.sku)}</b><div class="v2-note">${escHtml(b.warehouse_name)} · ${escHtml(b.product_name)}</div></td><td>${escHtml(b.expiry_date)}<div class="v2-note">剩 ${escHtml(b.remaining_days)} 天${b.remaining_ratio != null ? " (" + fmtPct(b.remaining_ratio) + ")" : ""}</div></td><td>${escHtml(b.on_hand)}</td><td>${escHtml(fmtCents(b.book_cost_cents))}</td><td>${b.recovery_estimation_locked ? pill("回收测算锁定", "p-n") : escHtml(fmtCents(b.estimated_recovery_cents))}</td><td>${pill(pcStatus === "policy_verified" ? "政策已核" : "需确认品牌临期政策", sevCls(pcStatus))}</td><td class="l">${escHtml((b.suggested_actions || []).join("；"))}</td></tr>`;
-    }).join("");
-    const tbl = rows
-      ? `<div class="tw"><table><thead><tr><th>分档</th><th class="l">仓库/SKU</th><th>效期与剩余</th><th>库存量</th><th>账面货值(元)</th><th>预计回收(元)</th><th>品牌合规</th><th class="l">处置建议</th></tr></thead><tbody>${rows}</tbody></table></div>`
-      : `<div class="miss-box"><h4>当前筛选下无可售临期批次</h4><p>请结合残次仓隔离批次与缺效期披露核验完整度。</p></div>`;
-    const dmgHtml = damaged.length
-      ? `<details class="card v2-disc"><summary>残次仓物理隔离批次（${damaged.length} 批，严禁混入可售清库池）</summary><div class="tw"><table><thead><tr><th class="l">仓库/SKU</th><th>效期与剩余</th><th>库存量</th><th>账面货值(元)</th><th class="l">处置说明</th></tr></thead><tbody>${damaged.map((b) => `<tr><td class="l"><b>${escHtml(b.sku)}</b><div class="v2-note">${escHtml(b.warehouse_name)} · ${escHtml(b.product_name)}</div></td><td>${escHtml(b.expiry_date)}<div class="v2-note">剩 ${escHtml(b.remaining_days)} 天</div></td><td>${escHtml(b.on_hand)}</td><td>${escHtml(fmtCents(b.book_cost_cents))}</td><td class="l">${escHtml((b.suggested_actions || []).join("；"))}</td></tr>`).join("")}</tbody></table></div></details>`
-      : "";
-    return `<div class="sec-title v2-sub">临期分级与清库回收测算 <span class="tag">剩余保质期占比为主 + 绝对天数三档为辅 · 残次仓物理隔离</span></div>` +
-      kpiHtml(kpis, "g5") + truncNote + tbl + dmgHtml + disclosuresHtml(r.disclosures);
+      return h("tr", null,
+        td(pill(TIER_LABELS[b.tier] || b.tier, sevCls(b.tier))),
+        tdl(h("b", null, b.sku), h("div", { class: "v2-note" }, `${txt(b.warehouse_name)} · ${txt(b.product_name)}`)),
+        td(b.expiry_date, h("div", { class: "v2-note" }, `剩 ${txt(b.remaining_days)} 天`, b.remaining_ratio != null ? ` (${fmtPct(b.remaining_ratio)})` : null)),
+        td(b.on_hand), td(fmtCents(b.book_cost_cents)),
+        td(b.recovery_estimation_locked ? pill("回收测算锁定", "p-n") : fmtCents(b.estimated_recovery_cents)),
+        td(pill(pcStatus === "policy_verified" ? "政策已核" : "需确认品牌临期政策", sevCls(pcStatus))),
+        tdl((b.suggested_actions || []).join("；")));
+    });
+    const tbl = rows.length
+      ? table(
+          h("tr", null, th("分档"), thl("仓库/SKU"), th("效期与剩余"), th("库存量"), th("账面货值(元)"), th("预计回收(元)"), th("品牌合规"), thl("处置建议")),
+          rows)
+      : missBox("当前筛选下无可售临期批次", "请结合残次仓隔离批次与缺效期披露核验完整度。");
+    const dmgEl = damaged.length
+      ? h("details", { class: "card v2-disc" },
+          h("summary", null, `残次仓物理隔离批次（${damaged.length} 批，严禁混入可售清库池）`),
+          table(
+            h("tr", null, thl("仓库/SKU"), th("效期与剩余"), th("库存量"), th("账面货值(元)"), thl("处置说明")),
+            damaged.map((b) => h("tr", null,
+              tdl(h("b", null, b.sku), h("div", { class: "v2-note" }, `${txt(b.warehouse_name)} · ${txt(b.product_name)}`)),
+              td(b.expiry_date, h("div", { class: "v2-note" }, `剩 ${txt(b.remaining_days)} 天`)),
+              td(b.on_hand), td(fmtCents(b.book_cost_cents)), tdl((b.suggested_actions || []).join("；"))))))
+      : null;
+    return frag(
+      h("div", { class: "sec-title v2-sub" }, "临期分级与清库回收测算 ", h("span", { class: "tag" }, "剩余保质期占比为主 + 绝对天数三档为辅 · 残次仓物理隔离")),
+      kpiGrid(kpis, "g5"), truncNote, tbl, dmgEl, disclosuresHtml(r.disclosures));
   }
 
   function renderDirty(r) {
     const ranked = r.todo_ranked || [];
     const totalFindings = r.total_findings != null ? r.total_findings : (r.findings || []).length;
     const counts = r.counts_by_check || {};
-    const chipHtml = Object.keys(counts).length ? `<div class="v2-note" style="margin:6px 0 10px">${Object.entries(counts).map(([k, v]) => `${pill(k + ": " + v, "p-n")}`).join(" ")}</div>` : "";
-    const truncNote = r.truncated ? `<div class="v2-note" style="margin-bottom:8px">当前展示前 ${escHtml(ranked.length)} 条（筛选命中 ${escHtml(r.matching_findings)} 条，全量 ${escHtml(totalFindings)} 条）。</div>` : "";
+    const countEntries = Object.entries(counts);
+    const chipEl = countEntries.length
+      ? h("div", { class: "v2-note", style: { margin: "6px 0 10px" } }, joinKids(countEntries.map(([k, v]) => pill(`${k}: ${v}`, "p-n")), " "))
+      : null;
+    const truncNote = r.truncated
+      ? h("div", { class: "v2-note", style: { marginBottom: "8px" } }, `当前展示前 ${ranked.length} 条（筛选命中 ${r.matching_findings} 条，全量 ${totalFindings} 条）。`)
+      : null;
     const kpis = [
-      ["阻断级（BLOCKING）", escHtml(r.blocking_count)],
-      ["全量发现数", escHtml(totalFindings)],
+      ["阻断级（BLOCKING）", txt(r.blocking_count)],
+      ["全量发现数", txt(totalFindings)],
       ["数据完整", r.data_complete ? "是" : pill("否", "p-o")],
-      ["未确认检查", escHtml((r.unconfirmed_checks || []).length)],
+      ["未确认检查", txt((r.unconfirmed_checks || []).length)],
     ];
-    const chartBox = Object.keys(counts).length ? `<div class="v2-chart-card"><h4>主数据 8 类高频脏点全量分布（条）</h4><div id="ch-md-bar" class="v2-chart"></div></div>` : "";
+    const chartBox = countEntries.length ? h("div", { class: "v2-chart-card" }, h("h4", null, "主数据 8 类高频脏点全量分布（条）"), h("div", { id: "ch-md-bar", class: "v2-chart" })) : null;
     const emptyBox = totalFindings > 0
-      ? `<div class="miss-box"><h4>当前筛选条件下无命中脏点</h4><p>全量共发现 ${escHtml(totalFindings)} 条主数据脏点，请切换上方「主数据检查项筛选」查看其他类别。</p></div>`
-      : `<div class="miss-box"><h4>未发现主数据脏点</h4><p>请结合下方披露与「数据完整」判断结论是否可信。</p></div>`;
-    const table = ranked.length
-      ? `<div class="tw"><table><thead><tr><th class="l">优先级</th><th>级别</th><th class="l">检查项</th><th class="l">实体</th><th class="l">问题</th><th>涉及金额（元）</th><th class="l">建议动作</th></tr></thead><tbody>${ranked.map((f, i) => `<tr><td class="l">${i + 1}</td><td>${pill(f.severity, sevCls(f.severity))}</td><td class="l">${escHtml(f.check_id)}</td><td class="l">${escHtml(f.entity_type)}<div class="v2-note">${escHtml(f.entity_key)}</div></td><td class="l">${escHtml(f.detail)}</td><td>${escHtml(fmtCents(f.affected_amount_cents))}</td><td class="l">${escHtml(f.remediation_action)}</td></tr>`).join("")}</tbody></table></div>`
+      ? missBox("当前筛选条件下无命中脏点", `全量共发现 ${totalFindings} 条主数据脏点，请切换上方「主数据检查项筛选」查看其他类别。`)
+      : missBox("未发现主数据脏点", "请结合下方披露与「数据完整」判断结论是否可信。");
+    const tableEl = ranked.length
+      ? table(
+          h("tr", null, thl("优先级"), th("级别"), thl("检查项"), thl("实体"), thl("问题"), th("涉及金额（元）"), thl("建议动作")),
+          ranked.map((f, i) => h("tr", null,
+            tdl(String(i + 1)), td(pill(f.severity, sevCls(f.severity))), tdl(f.check_id),
+            tdl(f.entity_type, h("div", { class: "v2-note" }, f.entity_key)),
+            tdl(f.detail), td(fmtCents(f.affected_amount_cents)), tdl(f.remediation_action))))
       : emptyBox;
-    return `<div class="sec-title v2-sub">主数据体检 <span class="tag">8 类脏点 · 按价值排序待办</span></div>` + kpiHtml(kpis) + chartBox + chipHtml + truncNote + table + disclosuresHtml(r.disclosures);
+    return frag(
+      h("div", { class: "sec-title v2-sub" }, "主数据体检 ", h("span", { class: "tag" }, "8 类脏点 · 按价值排序待办")),
+      kpiGrid(kpis), chartBox, chipEl, truncNote, tableEl, disclosuresHtml(r.disclosures));
   }
 
   function drawHealthCharts(sfVal, expVal, mdVal) {
@@ -792,21 +978,29 @@
     const kpis = [
       ["试算状态", pill(r.status, sevCls(r.status))],
       ["Verifier 2.0", pill(r.verifier_ok ? "PASS（已验试算标识与全数字）" : "FAIL", r.verifier_ok ? "p-g" : "p-r")],
-      ["基期净销售（元）", escHtml(fmtCents(r.baseline_sales_cents))],
-      ["基期毛利（元）", escHtml(fmtCents(r.baseline_gross_margin_cents))],
+      ["基期净销售（元）", fmtCents(r.baseline_sales_cents)],
+      ["基期毛利（元）", fmtCents(r.baseline_gross_margin_cents)],
     ];
     const scs = r.scenarios || [];
     const chartBox = ok && scs.length
-      ? `<div class="v2-chart-card"><h4>三档情景敏感度矩阵：净销售与净毛利对比（元）</h4><div id="ch-sb-matrix" class="v2-chart"></div></div>`
-      : "";
+      ? h("div", { class: "v2-chart-card" }, h("h4", null, "三档情景敏感度矩阵：净销售与净毛利对比（元）"), h("div", { id: "ch-sb-matrix", class: "v2-chart" }))
+      : null;
     const tbl = scs.length
-      ? `<div class="tw"><table><thead><tr><th class="l">情景</th><th>销量弹性</th><th>试算净销售(元)</th><th>试算主品成本(元)</th><th>买赠成本(元)</th><th>额外促销(元)</th><th>提成变动(元)</th><th>试算净毛利(元)</th><th>较基期毛利变动(元)</th><th>试算毛利率</th></tr></thead><tbody>${scs.map((s) => `<tr><td class="l"><b>${escHtml(s.scenario_label)}</b></td><td>${(Number(s.volume_change_bps) / 100).toFixed(1)}%</td><td>${escHtml(fmtCents(s.simulated_sales_cents))}</td><td>${escHtml(fmtCents(s.simulated_cost_cents))}</td><td>${escHtml(fmtCents(s.simulated_gift_cost_cents))}</td><td>${escHtml(fmtCents(s.simulated_extra_promo_fee_cents))}</td><td>${escHtml(fmtCents(s.simulated_commission_delta_cents))}</td><td><b>${escHtml(fmtCents(s.simulated_net_margin_cents))}</b></td><td>${escHtml(fmtCents(s.delta_margin_vs_baseline_cents))}</td><td>${escHtml(fmtPct(s.simulated_margin_rate))}</td></tr>`).join("")}</tbody></table></div>`
-      : "";
+      ? table(
+          h("tr", null, thl("情景"), th("销量弹性"), th("试算净销售(元)"), th("试算主品成本(元)"), th("买赠成本(元)"), th("额外促销(元)"), th("提成变动(元)"), th("试算净毛利(元)"), th("较基期毛利变动(元)"), th("试算毛利率")),
+          scs.map((s) => h("tr", null,
+            tdl(h("b", null, s.scenario_label)),
+            td(`${(Number(s.volume_change_bps) / 100).toFixed(1)}%`),
+            td(fmtCents(s.simulated_sales_cents)), td(fmtCents(s.simulated_cost_cents)), td(fmtCents(s.simulated_gift_cost_cents)),
+            td(fmtCents(s.simulated_extra_promo_fee_cents)), td(fmtCents(s.simulated_commission_delta_cents)),
+            td(h("b", null, fmtCents(s.simulated_net_margin_cents))), td(fmtCents(s.delta_margin_vs_baseline_cents)), td(fmtPct(s.simulated_margin_rate)))))
+      : null;
     const banner = r.simulation_banner || "[沙盘试算｜未生效｜未写回系统]";
     const rawSummary = String(r.summary_text || "");
     const cleanSummary = rawSummary.startsWith(banner) ? rawSummary.slice(banner.length).trim() : rawSummary;
-    return `<div class="verdict">${pill(banner, "p-o")}<div>${escHtml(cleanSummary)}</div></div>` +
-      kpiHtml(kpis) + chartBox + tbl + disclosuresHtml(r.disclosures);
+    return frag(
+      h("div", { class: "verdict" }, pill(banner, "p-o"), h("div", null, cleanSummary)),
+      kpiGrid(kpis), chartBox, tbl, disclosuresHtml(r.disclosures));
   }
 
   function drawSandboxChart(r) {
@@ -830,8 +1024,10 @@
 
   // ---- Tab 6: 生效参数与 Config Lint 预演 ----
   function renderConfig(cfg) {
-    const head = `<div class="verdict">${pill(cfg.configured ? "V2.0 参数锁已生效" : "沿用 V1.2 默认口径", cfg.configured ? "p-b" : "p-n")}<div>当前岗位：${escHtml(cfg.role)}${cfg.config_hash ? " · 配置指纹：" + escHtml(String(cfg.config_hash).slice(0, 16)) : ""}</div></div>`;
-    return head + `<pre class="v2-pre">${escHtml(cfg.markdown)}</pre>`;
+    const head = h("div", { class: "verdict" },
+      pill(cfg.configured ? "V2.0 参数锁已生效" : "沿用 V1.2 默认口径", cfg.configured ? "p-b" : "p-n"),
+      h("div", null, `当前岗位：${txt(cfg.role)}`, cfg.config_hash ? ` · 配置指纹：${String(cfg.config_hash).slice(0, 16)}` : ""));
+    return frag(head, h("pre", { class: "v2-pre" }, cfg.markdown));
   }
 
   let configReqSeq = 0;
@@ -843,12 +1039,12 @@
       const cfg = await get("/api/v2/config/explanation");
       if (mySeq !== configReqSeq) return;
       body.className = "";
-      body.innerHTML = renderConfig(cfg);
+      body.replaceChildren(renderConfig(cfg));
     } catch (err) {
       if (mySeq !== configReqSeq) return;
       if (redirectToLoginIfUnauth(err)) return;
       body.className = "";
-      body.innerHTML = `<div class="miss-box"><h4>解释单读取受限</h4><p>${escHtml(errMsg(err))}</p></div>`;
+      body.replaceChildren(missBox("解释单读取受限", errMsg(err)));
     }
   }
 
@@ -865,12 +1061,12 @@
         split_dimension: $("wf-dim").value,
       });
       if (mySeq !== waterfallReqSeq) return;
-      body.className = ""; body.innerHTML = renderWaterfall(r);
+      body.className = ""; body.replaceChildren(renderWaterfall(r));
       drawWaterfallCharts(r);
     } catch (err) {
       if (mySeq !== waterfallReqSeq) return;
       if (redirectToLoginIfUnauth(err)) return;
-      body.className = ""; body.innerHTML = `<div class="miss-box"><h4>毛利瀑布读取受限</h4><p>${escHtml(errMsg(err))}</p></div>`;
+      body.className = ""; body.replaceChildren(missBox("毛利瀑布读取受限", errMsg(err)));
     }
   }
 
@@ -887,11 +1083,11 @@
         voucher_no: $("va-voucher").value.trim(),
       });
       if (mySeq !== voucherAuditReqSeq) return;
-      body.className = ""; body.innerHTML = renderVoucherAudit(r);
+      body.className = ""; body.replaceChildren(renderVoucherAudit(r));
     } catch (err) {
       if (mySeq !== voucherAuditReqSeq) return;
       if (redirectToLoginIfUnauth(err)) return;
-      body.className = ""; body.innerHTML = `<div class="miss-box"><h4>审计读取受限</h4><p>${escHtml(errMsg(err))}</p></div>`;
+      body.className = ""; body.replaceChildren(missBox("审计读取受限", errMsg(err)));
     }
   }
 
@@ -918,11 +1114,11 @@
       }
       const r = await get("/api/v2/finance/self-funded-roi?" + params.toString());
       if (mySeq !== roiReqSeq) return;
-      body.className = ""; body.innerHTML = renderRoi(r);
+      body.className = ""; body.replaceChildren(renderRoi(r));
     } catch (err) {
       if (mySeq !== roiReqSeq) return;
       if (redirectToLoginIfUnauth(err)) return;
-      body.className = ""; body.innerHTML = `<div class="miss-box"><h4>ROI 评估受限</h4><p>${escHtml(errMsg(err))}</p></div>`;
+      body.className = ""; body.replaceChildren(missBox("ROI 评估受限", errMsg(err)));
     }
   }
 
@@ -938,11 +1134,11 @@
         review_threshold: $("inv2-thresh").value.trim(),
       });
       if (mySeq !== inversionReqSeq) return;
-      body.className = ""; body.innerHTML = renderInversionWave2(r);
+      body.className = ""; body.replaceChildren(renderInversionWave2(r));
     } catch (err) {
       if (mySeq !== inversionReqSeq) return;
       if (redirectToLoginIfUnauth(err)) return;
-      body.className = ""; body.innerHTML = `<div class="miss-box"><h4>倒挂扫描受限</h4><p>${escHtml(errMsg(err))}</p></div>`;
+      body.className = ""; body.replaceChildren(missBox("倒挂扫描受限", errMsg(err)));
     }
   }
 
@@ -959,12 +1155,12 @@
         protocols,
       });
       if (mySeq !== rebateReqSeq) return;
-      body.className = ""; body.innerHTML = renderRebateTiers(r);
+      body.className = ""; body.replaceChildren(renderRebateTiers(r));
       drawRebateChart(r);
     } catch (err) {
       if (mySeq !== rebateReqSeq) return;
       if (redirectToLoginIfUnauth(err)) return;
-      body.className = ""; body.innerHTML = `<div class="miss-box"><h4>返利三本账测算失败</h4><p>${escHtml(errMsg(err))}</p></div>`;
+      body.className = ""; body.replaceChildren(missBox("返利三本账测算失败", errMsg(err)));
     }
   }
 
@@ -977,11 +1173,11 @@
     try {
       const r = await get("/api/v2/shadow-acceptance", { period: $("sh-period").value });
       if (mySeq !== shadowReqSeq) return;
-      body.className = ""; body.innerHTML = renderShadowAcceptance(r);
+      body.className = ""; body.replaceChildren(renderShadowAcceptance(r));
     } catch (err) {
       if (mySeq !== shadowReqSeq) return;
       if (redirectToLoginIfUnauth(err)) return;
-      body.className = ""; body.innerHTML = `<div class="miss-box"><h4>验收报告读取受限</h4><p>${escHtml(errMsg(err))}</p></div>`;
+      body.className = ""; body.replaceChildren(missBox("验收报告读取受限", errMsg(err)));
     }
   }
 
@@ -991,7 +1187,7 @@
     const sf = $("sf-body"), exp = $("exp-body"), md = $("md-body");
     const mySeq = ++healthReqSeq;
     sf.className = "loading-box"; sf.textContent = "正在运行资金安全带、临期清库与主数据体检…";
-    exp.innerHTML = ""; md.innerHTML = "";
+    clearEl(exp); clearEl(md);
     const [sfRes, expRes, mdRes] = await Promise.allSettled([
       get("/api/v2/health/safety-floor", { as_of_date: $("hf-asof").value, limit: $("hf-limit").value, invariant_id: $("hf-inv").value }),
       get("/api/v2/health/expiry-clearance", { as_of_date: $("hf-asof").value, limit: $("hf-limit").value, tier: $("hf-tier").value }),
@@ -1001,14 +1197,14 @@
     const safeRender = (el, res, fn, title) => {
       if (res.status !== "fulfilled") {
         if (redirectToLoginIfUnauth(res.reason)) return false;
-        el.innerHTML = `<div class="miss-box"><h4>${escHtml(title)}读取受限</h4><p>${escHtml(errMsg(res.reason))}</p></div>`;
+        el.replaceChildren(missBox(`${title}读取受限`, errMsg(res.reason)));
         return false;
       }
       try {
-        el.innerHTML = fn(res.value);
+        el.replaceChildren(fn(res.value));
         return true;
       } catch (err) {
-        el.innerHTML = `<div class="miss-box"><h4>${escHtml(title)}渲染异常</h4><p>${escHtml(errMsg(err))}</p></div>`;
+        el.replaceChildren(missBox(`${title}渲染异常`, errMsg(err)));
         return false;
       }
     };
@@ -1035,12 +1231,12 @@
         commission_delta_bps: Number($("sb-comm").value || 0),
       });
       if (mySeq !== sandboxReqSeq) return;
-      body.className = ""; body.innerHTML = renderSandbox(r);
+      body.className = ""; body.replaceChildren(renderSandbox(r));
       drawSandboxChart(r);
     } catch (err) {
       if (mySeq !== sandboxReqSeq) return;
       if (redirectToLoginIfUnauth(err)) return;
-      body.className = ""; body.innerHTML = `<div class="miss-box"><h4>历史沙盘试算受限</h4><p>${escHtml(errMsg(err))}</p></div>`;
+      body.className = ""; body.replaceChildren(missBox("历史沙盘试算受限", errMsg(err)));
     }
   }
 
@@ -1060,21 +1256,25 @@
         ? r.disclosures
         : (r.disclosure ? [r.disclosure] : []);
       const selfAttestBanner = r.self_attested_preview_only
-        ? `<div class="v2-note">自声明预演提示：${escHtml(discItems.join("；") || "仅用于只读预演，不代表已核签或已写盘生效。")}</div>`
+        ? h("div", { class: "v2-note" }, `自声明预演提示：${discItems.join("；") || "仅用于只读预演，不代表已核签或已写盘生效。"}`)
         : disclosuresHtml(discItems);
       if (r.valid) {
-        body.innerHTML = `<div class="verdict">${pill("PASS（只读预演通过，未写盘）", "p-g")}<div>配置指纹：${escHtml(String(r.config_hash || "").slice(0, 16))}</div></div>` +
-          selfAttestBanner +
-          `<pre class="v2-pre">${escHtml(r.explanation_markdown)}</pre>`;
+        body.replaceChildren(
+          h("div", { class: "verdict" }, pill("PASS（只读预演通过，未写盘）", "p-g"), h("div", null, `配置指纹：${String(r.config_hash || "").slice(0, 16)}`)),
+          selfAttestBanner,
+          h("pre", { class: "v2-pre" }, r.explanation_markdown));
       } else {
-        const rows = (r.violations || []).map((v) => `<tr><td class="l">${pill(v.rule_id, "p-r")}</td><td class="l">${escHtml(v.key)}</td><td class="l">${escHtml(v.message)}</td></tr>`).join("");
-        body.innerHTML = `<div class="verdict">${pill("BLOCKED（命中 Config Lint 阻断规则）", "p-r")}<div>共 ${(r.violations || []).length} 条违规，已阻止编译</div></div>` +
-          selfAttestBanner +
-          `<div class="tw"><table><thead><tr><th class="l">规则</th><th class="l">参数键</th><th class="l">阻断原因</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+        const violations = r.violations || [];
+        body.replaceChildren(
+          h("div", { class: "verdict" }, pill("BLOCKED（命中 Config Lint 阻断规则）", "p-r"), h("div", null, `共 ${violations.length} 条违规，已阻止编译`)),
+          selfAttestBanner,
+          table(
+            h("tr", null, thl("规则"), thl("参数键"), thl("阻断原因")),
+            violations.map((v) => h("tr", null, tdl(pill(v.rule_id, "p-r")), tdl(v.key), tdl(v.message)))));
       }
     } catch (err) {
       if (redirectToLoginIfUnauth(err)) return;
-      body.className = ""; body.innerHTML = `<div class="miss-box"><h4>预演请求失败</h4><p>${escHtml(errMsg(err))}</p></div>`;
+      body.className = ""; body.replaceChildren(missBox("预演请求失败", errMsg(err)));
     }
   }
 
@@ -1284,7 +1484,7 @@
       }
       if ($("cfg-body")) {
         $("cfg-body").className = "";
-        $("cfg-body").innerHTML = renderConfig(cfg);
+        $("cfg-body").replaceChildren(renderConfig(cfg));
       }
       if (["boss", "finance", "admin"].includes(cfg.role) && $("cfg-lint-card")) {
         $("cfg-lint-card").classList.remove("hidden");
@@ -1305,13 +1505,13 @@
         d.classList.add("hidden");
         d.setAttribute("aria-hidden", "true");
       };
-      const openV2Drawer = (title, html) => {
+      const openV2Drawer = (title, content) => {
         const d = $("v2-drawer");
         const t = $("v2-drawer-title");
         const b = $("v2-drawer-body");
         if (!d || !t || !b) return;
         t.textContent = title || "详情";
-        b.innerHTML = html || "";
+        mount(b, nodesFromHtml(content));
         d.classList.remove("hidden");
         d.setAttribute("aria-hidden", "false");
       };
@@ -1402,7 +1602,14 @@
       if ($("hd-identity")) $("hd-identity").textContent = "未登录或未就绪";
       showMsg(errMsg(err), "err");
       if (main) {
-        main.innerHTML = `<div class="v2-card"><h3>尚未登录或服务暂未就绪</h3><p>${escHtml(errMsg(err))}</p><p style="margin-top:12px;display:flex;gap:10px;flex-wrap:wrap"><a class="btn-primary" href="/login?next=/v2">前往员工账号登录</a><a class="btn-ghost" href="/setup">首次开箱初始化</a><a class="btn-ghost" href="/v2?demo=1">查看演示数据</a></p></div>`;
+        main.replaceChildren(
+          h("div", { class: "v2-card" },
+            h("h3", null, "尚未登录或服务暂未就绪"),
+            h("p", null, errMsg(err)),
+            h("p", { style: { marginTop: "12px", display: "flex", gap: "10px", flexWrap: "wrap" } },
+              h("a", { class: "btn-primary", href: "/login?next=/v2" }, "前往员工账号登录"),
+              h("a", { class: "btn-ghost", href: "/setup" }, "首次开箱初始化"),
+              h("a", { class: "btn-ghost", href: "/v2?demo=1" }, "查看演示数据"))));
       }
     }
   }

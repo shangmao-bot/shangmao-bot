@@ -152,7 +152,8 @@ def test_wo41_zhoupu_excess_order_blocks_db_and_inline_return_signoff(
     assert r_exc.report.contract_status == "blocked"
     assert int(cnt or 0) == 0
     md_exc = render_finance_signoff_markdown(r_exc.report.to_dict())
-    assert "已阻断" in md_exc and "已核平" not in md_exc
+    assert "已阻断" in md_exc
+    assert "已核平" not in md_exc
 
     # 2. 明细自带 5 元销退 -> 数据库 500 分 + 签收单 5.00
     src_ok = tmp_path / "zp_ok"
@@ -206,7 +207,8 @@ def test_wo41_zhoupu_excess_order_blocks_db_and_inline_return_signoff(
         ).scalar()
         assert int(ret_cents or 0) == 500
     md_ok = render_finance_signoff_markdown(r_ok.report.to_dict())
-    assert "退货 `5.00`" in md_ok and "已核平" in md_ok
+    assert "退货 `5.00`" in md_ok
+    assert "已核平" in md_ok
 
 
 def test_wo41_partial_scope_raw_inventory_non_numeric_and_missing_safe(seed, as_role) -> None:

@@ -120,7 +120,8 @@ def test_campaign_scope_voucher_and_claim_extensions(seed, as_role, tmp_path, mo
         resp = client.post(
             "/api/workbench/target-profit/fee-claims", headers=_csrf_headers("fin"), json=claim
         )
-        assert resp.status_code == 200 and resp.json()["entry_id"] > 0
+        assert resp.status_code == 200
+        assert resp.json()["entry_id"] > 0
         pending = client.get(path, headers=_basic("fin"), params=args)
         assert pending.json()["self_funded_advanced_cents"] == 1000
         assert pending.json()["roi"] is None
@@ -176,9 +177,11 @@ def test_campaign_scope_voucher_and_claim_extensions(seed, as_role, tmp_path, mo
         )
         whole = evaluate_self_funded_campaign_roi(s, t, **args)
         scoped = evaluate_self_funded_campaign_roi(s, t, **args, product_ids=[pid])
-        assert whole.roi is None and whole.review_uplift_gross_profit_cents == 40000
+        assert whole.roi is None
+        assert whole.review_uplift_gross_profit_cents == 40000
         assert scoped.self_funded_advanced_cents == 1000
-        assert scoped.roi == 0 and scoped.baseline.gross_profit_cents == 12400
+        assert scoped.roi == 0
+        assert scoped.baseline.gross_profit_cents == 12400
 
         upsert_v2_fee_entry(
             s,
@@ -217,7 +220,8 @@ def test_campaign_scope_voucher_and_claim_extensions(seed, as_role, tmp_path, mo
                 unique_offset_target="platform_or_promo_expense",
             )
         invalid = evaluate_self_funded_campaign_roi(s, t, **args, product_ids=[pid])
-        assert invalid.roi is None and invalid.health_status == "not_computable_unverified_fees"
+        assert invalid.roi is None
+        assert invalid.health_status == "not_computable_unverified_fees"
         assert invalid.self_funded_confirmed_comp_cents == 0
         assert invalid.self_funded_net_investment_cents == 1000
 
@@ -266,7 +270,8 @@ def test_payment_action_requires_original_reconciled_payment(seed, as_role):
             if a.invariant_id.startswith("sf_02")
         ]
         ids, failures, *_ = _persist_safety_alerts(s, t, day, alerts)
-        assert len(ids) == 1 and not failures
+        assert len(ids) == 1
+        assert not failures
         act = create_action_from_signal(
             s,
             t,
@@ -486,7 +491,9 @@ def test_rebate_tier_excludes_gift_refund_and_future_reversal(seed, as_role):
             )[0]
             assert (
                 result.achieved_cents == amount
-                and result.current_accrued_rebate_cents == amount // 20
+            )
+            assert (
+                result.current_accrued_rebate_cents == amount // 20
             )
 
 
@@ -649,7 +656,8 @@ def test_customer_patrol_payment_closes_only_after_allocation(seed, as_role, tmp
         db.commit()
     with as_role(t, "fin", "finance") as s:
         ids, rows, notes = _run_growth_risk_patrol(s, t, day)
-        assert rows and rows[0]["signal_code"] == "sf_02", notes
+        assert rows, notes
+        assert rows[0]["signal_code"] == "sf_02", notes
         kwargs = {
             "role": "finance",
             "user_id": "fin",
@@ -657,7 +665,8 @@ def test_customer_patrol_payment_closes_only_after_allocation(seed, as_role, tmp
             "unlocked_capability_bits": set(),
         }
         todo = get_role_home_today_todos(s, t, **kwargs).items[0]
-        assert todo.card_id == "SC-08" and todo.evidence_docs == ("SO-2",)
+        assert todo.card_id == "SC-08"
+        assert todo.evidence_docs == ("SO-2",)
         act = create_action_from_signal(
             s,
             t,
@@ -688,26 +697,53 @@ def test_customer_patrol_payment_closes_only_after_allocation(seed, as_role, tmp
         )
         assert resp.status_code == 200
         item = resp.json()["items"][0]
-        assert item["item_kind"] == "action" and item["signal_code"] == "sf_02"
+        assert item["item_kind"] == "action"
+        assert item["signal_code"] == "sf_02"
         assert item["verification_level"] == "A_direct_erp_doc"
         if shutil.which("node"):
             source = (Path(__file__).parents[2] / "src/shangmao/api/static/v2/v2_app.js").read_text(
                 encoding="utf-8"
             )
+            helpers = source[
+                source.index("function clearEl(") : source.index("function applyServerDemoMode(")
+            ]
             form = source[
                 source.index("function verifyCloseFormHtml(") : source.index(
                     "function renderToday("
                 )
             ]
-            script = (
+            dom_shim = (
                 "const escHtml = String;\n"
+                "const document = {\n"
+                "  createTextNode(t){ return {text: String(t)}; },\n"
+                "  createDocumentFragment(){ return {tag:'#f',attrs:{},children:[],"
+                "appendChild(c){this.children.push(c);return c;}}; },\n"
+                "  createElement(tag){ return {tag,attrs:{},style:{},children:[],"
+                "setAttribute(k,v){this.attrs[k]=String(v);},"
+                "appendChild(c){this.children.push(c);return c;}}; },\n"
+                "};\n"
+                "function toHtml(n){\n"
+                "  if(!n) return '';\n"
+                "  if('text' in n) return n.text;\n"
+                "  const a = Object.entries(n.attrs||{})"
+                ".map(([k,v])=>` ${k}=\"${v}\"`).join('');\n"
+                "  const c = (n.children||[]).map(toHtml).join('');\n"
+                "  return `<${n.tag}${a}>${c}</${n.tag}>`;\n"
+                "}\n"
+            )
+            script = (
+                dom_shim
+                + helpers
+                + "\n"
                 + form
-                + "\nconsole.log(verifyCloseFormHtml("
+                + "\nconsole.log(toHtml(verifyCloseFormHtml("
                 + json.dumps(item)
-                + ",'2026-11-20'));"
+                + ",'2026-11-20')));"
             )
             html = subprocess.check_output(["node", "-e", script], text=True)
-            assert 'type="hidden" value="payment"' in html and "sales_order" not in html
+            assert 'type="hidden"' in html
+            assert 'value="payment"' in html
+            assert "sales_order" not in html
     with as_role(t, "rep", "sales") as s:
         assert (
             s.scalar(text("SELECT COUNT(*) FROM sig_signal_events WHERE tenant_id=:t"), {"t": t})

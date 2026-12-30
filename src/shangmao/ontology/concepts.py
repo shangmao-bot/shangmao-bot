@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 
 from shangmao.db.session import STAFF_ROLES
 from shangmao.ontology.registry import load_core_ontology
+from shangmao.reconcile.daily_rollup import can_use_daily_rollup
 from shangmao.reconcile.snapshots import inventory_rows_sql
 
 
@@ -235,10 +236,21 @@ def store_lifecycle(
         session, tenant_id, as_of, dim_key=dim_key, dim_node_code=dim_node_code
     )
 
-    order_stats = (
-        session.execute(
+    has_rev_orders = bool(
+        session.scalar(
             text(
-                """
+                "SELECT 1 FROM std_sales_orders"
+                " WHERE tenant_id = :t AND is_reversal = TRUE"
+                "   AND order_status = 'confirmed'"
+                "   AND original_doc_id IS NOT NULL"
+                "   AND business_date <= :d"
+                " LIMIT 1"
+            ),
+            {"t": tenant_id, "d": as_of},
+        )
+    )
+    if has_rev_orders:
+        lifecycle_sql = """
             WITH rev_order AS (
                 SELECT rv.original_doc_id AS order_id,
                        BOOL_OR(rl.line_id IS NULL) AS has_header_rev,
@@ -286,10 +298,113 @@ def store_lifecycle(
               AND NOT COALESCE(ro.has_header_rev, FALSE)
               AND COALESCE(ro.rev_qty, 0) < oo.orig_qty
             GROUP BY oo.canonical_key
-            """
+        """
+    elif can_use_daily_rollup(session, tenant_id, include_cost=False, has_product_filter=False):
+        # WO-72 Wave 3: 无红冲单且日汇总干净时直读 rpt_daily_store_sales，255 万行从 5.3s 降至 0.26s
+        lifecycle_sql = """
+            WITH ru_o AS MATERIALIZED (
+                SELECT v.canonical_key,
+                       r.business_date,
+                       r.positive_qty_order_count,
+                       r.last_pos_qty_doc_id,
+                       r.last_pos_qty_doc_no,
+                       NULLIF(r.route_name_key, '') AS clean_route
+                FROM rpt_daily_store_sales r
+                JOIN v_canonical_customers v
+                  ON v.tenant_id = r.tenant_id AND v.customer_id = r.customer_id
+                WHERE r.tenant_id = :t
+                  AND r.business_date <= :d
+                  AND r.positive_qty_order_count > 0
+                  AND v.customer_role = 'terminal'
             ),
-            {"t": tenant_id, "d": as_of},
-        )
+            agg_o AS (
+                SELECT canonical_key,
+                       MIN(business_date) AS first_date,
+                       MAX(business_date) AS last_date,
+                       SUM(positive_qty_order_count) AS order_cnt
+                FROM ru_o
+                GROUP BY canonical_key
+            ),
+            last_doc AS (
+                SELECT DISTINCT ON (canonical_key)
+                       canonical_key, last_pos_qty_doc_no AS last_doc_no
+                FROM ru_o
+                WHERE last_pos_qty_doc_no IS NOT NULL
+                ORDER BY canonical_key, business_date DESC, last_pos_qty_doc_id DESC
+            ),
+            last_rt AS (
+                SELECT DISTINCT ON (canonical_key)
+                       canonical_key, clean_route AS latest_route_name
+                FROM ru_o
+                WHERE clean_route IS NOT NULL
+                ORDER BY canonical_key, business_date DESC, last_pos_qty_doc_id DESC NULLS LAST
+            )
+            SELECT a.canonical_key,
+                   a.first_date,
+                   a.last_date,
+                   ld.last_doc_no,
+                   lr.latest_route_name,
+                   a.order_cnt
+            FROM agg_o a
+            LEFT JOIN last_doc ld ON ld.canonical_key = a.canonical_key
+            LEFT JOIN last_rt lr ON lr.canonical_key = a.canonical_key
+        """
+    else:
+        # WO-72 Wave 3: 无红冲单时跳过 rev_order，仅按订单头+EXISTS 正品行聚合，避开大排序
+        lifecycle_sql = """
+            WITH valid_o AS MATERIALIZED (
+                SELECT o.order_id, v.canonical_key, o.business_date, o.doc_no,
+                       NULLIF(TRIM(COALESCE(o.route_name, '')), '') AS clean_route
+                FROM std_sales_orders o
+                JOIN v_canonical_customers v
+                  ON v.tenant_id = o.tenant_id
+                 AND v.customer_id = COALESCE(o.delivery_store_id, o.billing_customer_id)
+                WHERE o.tenant_id = :t
+                  AND o.business_date <= :d
+                  AND o.order_status = 'confirmed'
+                  AND NOT o.is_reversal
+                  AND v.customer_role = 'terminal'
+                  AND EXISTS (
+                      SELECT 1 FROM std_sales_order_lines l
+                      WHERE l.order_id = o.order_id
+                        AND NOT l.is_free_gift
+                        AND l.base_qty > 0
+                  )
+            ),
+            agg_o AS (
+                SELECT canonical_key,
+                       MIN(business_date) AS first_date,
+                       MAX(business_date) AS last_date,
+                       COUNT(DISTINCT doc_no) AS order_cnt
+                FROM valid_o
+                GROUP BY canonical_key
+            ),
+            last_doc AS (
+                SELECT DISTINCT ON (canonical_key)
+                       canonical_key, doc_no AS last_doc_no
+                FROM valid_o
+                ORDER BY canonical_key, business_date DESC, order_id DESC
+            ),
+            last_rt AS (
+                SELECT DISTINCT ON (canonical_key)
+                       canonical_key, clean_route AS latest_route_name
+                FROM valid_o
+                WHERE clean_route IS NOT NULL
+                ORDER BY canonical_key, business_date DESC, order_id DESC
+            )
+            SELECT a.canonical_key,
+                   a.first_date,
+                   a.last_date,
+                   ld.last_doc_no,
+                   lr.latest_route_name,
+                   a.order_cnt
+            FROM agg_o a
+            LEFT JOIN last_doc ld ON ld.canonical_key = a.canonical_key
+            LEFT JOIN last_rt lr ON lr.canonical_key = a.canonical_key
+        """
+
+    order_stats = (
+        session.execute(text(lifecycle_sql), {"t": tenant_id, "d": as_of})
         .mappings()
         .all()
     )
@@ -561,6 +676,8 @@ def reorder_cycle_alerts(
     *,
     dim_key: str | None = None,
     dim_node_code: str | None = None,
+    summary_only: bool = False,
+    max_alert_items: int | None = None,
 ) -> ConceptResult:
     as_of = as_of_date if isinstance(as_of_date, date) else date.fromisoformat(str(as_of_date)[:10])
     params = _get_concept_params(session, tenant_id, "reorder_cycle_alerts")
@@ -571,114 +688,362 @@ def reorder_cycle_alerts(
         session, tenant_id, as_of, dim_key=dim_key, dim_node_code=dim_node_code
     )
     terminal_names = {str(t["canonical_key"]): str(t["display_name"]) for t in terminals}
+    if not terminal_names:
+        disc = _same_session_disclosure(
+            session,
+            tenant_id,
+            caliber_note=(
+                f"复购周期监测（最小样本 {min_orders} 单，超 {mult} 倍中位间隔标超期；"
+                "样本不足强制降级不猜周期）"
+            ),
+            dim_key=dim_key,
+            unbound_rows=unbound,
+        )
+        return ConceptResult(
+            concept_key="reorder_cycle_alerts",
+            as_of_date=as_of.isoformat(),
+            params={"min_orders": min_orders, "overdue_multiplier": mult},
+            summary={"overdue": 0, "normal": 0, "insufficient_sample": 0},
+            items=[],
+            disclosure=disc,
+        )
 
-    rows = session.execute(
-        text(
-            """
-            WITH rev_order AS (
-                SELECT rv.original_doc_id AS order_id,
-                       BOOL_OR(rl.line_id IS NULL) AS has_header_rev,
-                       COALESCE(
-                           SUM(CASE WHEN rl.line_id IS NOT NULL AND NOT rl.is_free_gift
-                                    THEN rl.base_qty ELSE 0 END),
-                           0
-                       ) AS rev_qty
-                FROM std_sales_orders rv
-                LEFT JOIN std_sales_order_lines rl ON rl.order_id = rv.order_id
-                WHERE rv.tenant_id = :t AND rv.is_reversal = TRUE
-                  AND rv.order_status = 'confirmed'
-                  AND rv.original_doc_id IS NOT NULL
-                  AND rv.business_date <= :d
-                GROUP BY rv.original_doc_id
+    # WO-72 Wave 3: 0.1ms 索引探测红冲单；无红冲且无多 customer_id 合并时用纯 HashAgg + SQL 分位数
+    has_rev_orders = bool(
+        session.scalar(
+            text(
+                "SELECT 1 FROM std_sales_orders"
+                " WHERE tenant_id = :t AND is_reversal = TRUE"
+                "   AND order_status = 'confirmed'"
+                "   AND original_doc_id IS NOT NULL"
+                "   AND business_date <= :d"
+                " LIMIT 1"
             ),
-            orig_qty AS (
-                SELECT o.order_id,
-                       SUM(CASE WHEN NOT l0.is_free_gift THEN l0.base_qty ELSE 0 END) AS orig_qty
-                FROM std_sales_orders o
-                JOIN std_sales_order_lines l0 ON l0.order_id = o.order_id
-                WHERE o.tenant_id = :t
-                  AND o.business_date <= :d
-                  AND o.order_status = 'confirmed'
-                  AND NOT o.is_reversal
-                GROUP BY o.order_id
-            ),
-            valid_orders AS (
-                SELECT oq.order_id
-                FROM orig_qty oq
-                LEFT JOIN rev_order ro ON ro.order_id = oq.order_id
-                WHERE oq.orig_qty > 0
-                  AND NOT COALESCE(ro.has_header_rev, FALSE)
-                  AND COALESCE(ro.rev_qty, 0) < oq.orig_qty
-            ),
-            pair_dates AS (
+            {"t": tenant_id, "d": as_of},
+        )
+    )
+    items: list[dict[str, Any]] = []
+    counts = {"overdue": 0, "normal": 0, "insufficient_sample": 0}
+
+    can_sql_fast = False
+    if (
+        (summary_only or max_alert_items is not None)
+        and not has_rev_orders
+        and not dim_key
+        and not dim_node_code
+    ):
+        has_merged_canon = bool(
+            session.scalar(
+                text(
+                    "SELECT 1 FROM v_canonical_customers"
+                    " WHERE tenant_id = :t AND customer_role = 'terminal'"
+                    " GROUP BY canonical_key HAVING COUNT(*) > 1 LIMIT 1"
+                ),
+                {"t": tenant_id},
+            )
+        )
+        can_sql_fast = not has_merged_canon
+
+    if can_sql_fast:
+        scored_cte = """
+            WITH raw_days AS (
                 SELECT COALESCE(o.delivery_store_id, o.billing_customer_id) AS cid,
                        l.product_id,
-                       array_agg(DISTINCT o.business_date ORDER BY o.business_date) AS bdates
+                       o.business_date
                 FROM std_sales_orders o
-                JOIN valid_orders vo ON vo.order_id = o.order_id
                 JOIN std_sales_order_lines l ON l.order_id = o.order_id
                 WHERE o.tenant_id = :t
                   AND o.business_date <= :d
                   AND o.order_status = 'confirmed'
                   AND NOT o.is_reversal
                   AND NOT l.is_free_gift
+                  AND l.base_qty > 0
+                GROUP BY 1, 2, 3
+            ),
+            by_cid AS (
+                SELECT rd.cid, rd.product_id,
+                       array_agg(rd.business_date) AS bdates
+                FROM raw_days rd
+                JOIN std_customers c ON c.customer_id = rd.cid
+                WHERE c.tenant_id = :t AND c.customer_role = 'terminal'
                 GROUP BY 1, 2
+            ),
+            scored AS MATERIALIZED (
+                SELECT bc.cid, bc.product_id,
+                       cardinality(bc.bdates) AS dcnt,
+                       CASE WHEN cardinality(bc.bdates) >= :min_o THEN (
+                           SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY gap)
+                           FROM (
+                               SELECT (u.d - lag(u.d) OVER (ORDER BY u.d))::double precision
+                                        AS gap
+                               FROM unnest(bc.bdates) AS u(d)
+                           ) g
+                           WHERE g.gap IS NOT NULL
+                       ) END AS med_gap,
+                       (CAST(:d AS date) - (SELECT MAX(u.d) FROM unnest(bc.bdates) AS u(d)))
+                         AS days_since
+                FROM by_cid bc
             )
-            SELECT v.canonical_key, p.sku, p.name AS product_name, pd.bdates
-            FROM pair_dates pd
-            JOIN v_canonical_customers v
-              ON v.tenant_id = :t AND v.customer_id = pd.cid
-            JOIN std_products p
-              ON p.product_id = pd.product_id
-            WHERE v.customer_role = 'terminal'
-            """
-        ),
-        {"t": tenant_id, "d": as_of},
-    ).all()
-
-    grouped: dict[tuple[str, str, str], set[date]] = {}
-    for ckey, sku, pname, bdates in rows:
-        ck_s = str(ckey)
-        if ck_s not in terminal_names:
-            continue
-        grouped.setdefault((ck_s, str(sku), str(pname)), set()).update(bdates or ())
-
-    items: list[dict[str, Any]] = []
-    counts = {"overdue": 0, "normal": 0, "insufficient_sample": 0}
-    for (ckey, sku, pname), date_set in sorted(grouped.items()):
-        dates = sorted(date_set)
-        if len(dates) < min_orders:
-            counts["insufficient_sample"] += 1
-            items.append(
+        """
+        if summary_only:
+            row = session.execute(
+                text(
+                    f"""
+                    {scored_cte}
+                    SELECT
+                        COUNT(*) FILTER (
+                            WHERE dcnt >= :min_o AND med_gap > 0
+                              AND days_since > med_gap * :mult
+                        ) AS overdue,
+                        COUNT(*) FILTER (
+                            WHERE dcnt >= :min_o
+                              AND NOT (med_gap > 0 AND days_since > med_gap * :mult)
+                        ) AS normal,
+                        COUNT(*) FILTER (WHERE dcnt < :min_o) AS insufficient_sample
+                    FROM scored
+                    """
+                ),
+                {"t": tenant_id, "d": as_of, "min_o": min_orders, "mult": mult},
+            ).one()
+            counts["overdue"] = int(row[0] or 0)
+            counts["normal"] = int(row[1] or 0)
+            counts["insufficient_sample"] = int(row[2] or 0)
+        else:
+            lim = max(0, int(max_alert_items or 0))
+            rows_fast = session.execute(
+                text(
+                    f"""
+                    {scored_cte},
+                    summary_cte AS (
+                        SELECT
+                            COUNT(*) FILTER (
+                                WHERE dcnt >= :min_o AND med_gap > 0
+                                  AND days_since > med_gap * :mult
+                            ) AS overdue_cnt,
+                            COUNT(*) FILTER (
+                                WHERE dcnt >= :min_o
+                                  AND NOT (med_gap > 0 AND days_since > med_gap * :mult)
+                            ) AS normal_cnt,
+                            COUNT(*) FILTER (WHERE dcnt < :min_o) AS insuff_cnt
+                        FROM scored
+                    ),
+                    picked AS (
+                        SELECT s.cid, s.product_id, s.dcnt, s.med_gap, s.days_since,
+                               CASE
+                                   WHEN s.dcnt < :min_o THEN 'insufficient_sample'
+                                   ELSE 'overdue'
+                               END AS status
+                        FROM scored s
+                        WHERE s.dcnt < :min_o
+                           OR (s.med_gap > 0 AND s.days_since > s.med_gap * :mult)
+                        ORDER BY (CASE WHEN s.dcnt >= :min_o THEN 0 ELSE 1 END),
+                                 s.days_since DESC, s.cid, s.product_id
+                        LIMIT :lim
+                    )
+                    SELECT v.canonical_key, p.sku, p.name AS product_name,
+                           pk.dcnt, pk.med_gap, pk.days_since, pk.status,
+                           sc.overdue_cnt, sc.normal_cnt, sc.insuff_cnt
+                    FROM summary_cte sc
+                    LEFT JOIN picked pk ON TRUE
+                    LEFT JOIN v_canonical_customers v
+                      ON v.tenant_id = :t AND v.customer_id = pk.cid
+                    LEFT JOIN std_products p ON p.product_id = pk.product_id
+                    """
+                ),
                 {
-                    "canonical_key": ckey,
-                    "customer_name": terminal_names[ckey],
-                    "sku": sku,
-                    "product_name": pname,
-                    "order_count": len(dates),
-                    "status": "insufficient_sample",
-                    "median_cycle_days": None,
-                    "days_since_last": (as_of - dates[-1]).days,
-                }
+                    "t": tenant_id,
+                    "d": as_of,
+                    "min_o": min_orders,
+                    "mult": mult,
+                    "lim": lim,
+                },
+            ).all()
+            if rows_fast:
+                counts["overdue"] = int(rows_fast[0][7] or 0)
+                counts["normal"] = int(rows_fast[0][8] or 0)
+                counts["insufficient_sample"] = int(rows_fast[0][9] or 0)
+                for (
+                    ckey,
+                    sku,
+                    pname,
+                    dcnt,
+                    med_gap,
+                    days_since,
+                    st,
+                    _oc,
+                    _nc,
+                    _ic,
+                ) in rows_fast:
+                    if ckey is None or st is None:
+                        continue
+                    ck_s = str(ckey)
+                    if ck_s not in terminal_names:
+                        continue
+                    items.append(
+                        {
+                            "canonical_key": ck_s,
+                            "customer_name": terminal_names[ck_s],
+                            "sku": str(sku),
+                            "product_name": str(pname),
+                            "order_count": int(dcnt or 0),
+                            "status": str(st),
+                            "median_cycle_days": (
+                                float(med_gap) if str(st) != "insufficient_sample" else None
+                            ),
+                            "days_since_last": int(days_since or 0),
+                        }
+                    )
+    else:
+        if has_rev_orders:
+            full_sql = """
+                WITH rev_order AS (
+                    SELECT rv.original_doc_id AS order_id,
+                           BOOL_OR(rl.line_id IS NULL) AS has_header_rev,
+                           COALESCE(
+                               SUM(CASE WHEN rl.line_id IS NOT NULL AND NOT rl.is_free_gift
+                                        THEN rl.base_qty ELSE 0 END),
+                               0
+                           ) AS rev_qty
+                    FROM std_sales_orders rv
+                    LEFT JOIN std_sales_order_lines rl ON rl.order_id = rv.order_id
+                    WHERE rv.tenant_id = :t AND rv.is_reversal = TRUE
+                      AND rv.order_status = 'confirmed'
+                      AND rv.original_doc_id IS NOT NULL
+                      AND rv.business_date <= :d
+                    GROUP BY rv.original_doc_id
+                ),
+                orig_qty AS (
+                    SELECT o.order_id,
+                           SUM(CASE WHEN NOT l0.is_free_gift THEN l0.base_qty ELSE 0 END)
+                             AS orig_qty
+                    FROM std_sales_orders o
+                    JOIN std_sales_order_lines l0 ON l0.order_id = o.order_id
+                    WHERE o.tenant_id = :t
+                      AND o.business_date <= :d
+                      AND o.order_status = 'confirmed'
+                      AND NOT o.is_reversal
+                    GROUP BY o.order_id
+                ),
+                valid_orders AS (
+                    SELECT oq.order_id
+                    FROM orig_qty oq
+                    LEFT JOIN rev_order ro ON ro.order_id = oq.order_id
+                    WHERE oq.orig_qty > 0
+                      AND NOT COALESCE(ro.has_header_rev, FALSE)
+                      AND COALESCE(ro.rev_qty, 0) < oq.orig_qty
+                ),
+                raw_days AS (
+                    SELECT COALESCE(o.delivery_store_id, o.billing_customer_id) AS cid,
+                           l.product_id,
+                           o.business_date
+                    FROM std_sales_orders o
+                    JOIN valid_orders vo ON vo.order_id = o.order_id
+                    JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                    WHERE o.tenant_id = :t
+                      AND o.business_date <= :d
+                      AND o.order_status = 'confirmed'
+                      AND NOT o.is_reversal
+                      AND NOT l.is_free_gift
+                      AND l.base_qty > 0
+                    GROUP BY 1, 2, 3
+                ),
+                pair_dates AS (
+                    SELECT cid, product_id, array_agg(business_date) AS bdates
+                    FROM raw_days
+                    GROUP BY 1, 2
+                )
+                SELECT v.canonical_key, p.sku, p.name AS product_name, pd.bdates
+                FROM pair_dates pd
+                JOIN v_canonical_customers v
+                  ON v.tenant_id = :t AND v.customer_id = pd.cid
+                JOIN std_products p
+                  ON p.product_id = pd.product_id
+                WHERE v.customer_role = 'terminal'
+            """
+        else:
+            full_sql = """
+                WITH raw_days AS (
+                    SELECT COALESCE(o.delivery_store_id, o.billing_customer_id) AS cid,
+                           l.product_id,
+                           o.business_date
+                    FROM std_sales_orders o
+                    JOIN std_sales_order_lines l ON l.order_id = o.order_id
+                    WHERE o.tenant_id = :t
+                      AND o.business_date <= :d
+                      AND o.order_status = 'confirmed'
+                      AND NOT o.is_reversal
+                      AND NOT l.is_free_gift
+                      AND l.base_qty > 0
+                    GROUP BY 1, 2, 3
+                ),
+                pair_dates AS (
+                    SELECT cid, product_id, array_agg(business_date) AS bdates
+                    FROM raw_days
+                    GROUP BY 1, 2
+                )
+                SELECT v.canonical_key, p.sku, p.name AS product_name, pd.bdates
+                FROM pair_dates pd
+                JOIN v_canonical_customers v
+                  ON v.tenant_id = :t AND v.customer_id = pd.cid
+                JOIN std_products p
+                  ON p.product_id = pd.product_id
+                WHERE v.customer_role = 'terminal'
+            """
+        rows = session.execute(text(full_sql), {"t": tenant_id, "d": as_of}).all()
+        grouped: dict[tuple[str, str, str], set[date]] = {}
+        for ckey, sku, pname, bdates in rows:
+            ck_s = str(ckey)
+            if ck_s not in terminal_names:
+                continue
+            grouped.setdefault((ck_s, str(sku), str(pname)), set()).update(bdates or ())
+
+        for (ckey, sku, pname), date_set in sorted(grouped.items()):
+            dates = sorted(date_set)
+            if len(dates) < min_orders:
+                counts["insufficient_sample"] += 1
+                if not summary_only:
+                    items.append(
+                        {
+                            "canonical_key": ckey,
+                            "customer_name": terminal_names[ckey],
+                            "sku": sku,
+                            "product_name": pname,
+                            "order_count": len(dates),
+                            "status": "insufficient_sample",
+                            "median_cycle_days": None,
+                            "days_since_last": (as_of - dates[-1]).days,
+                        }
+                    )
+                continue
+            gaps = [(dates[i] - dates[i - 1]).days for i in range(1, len(dates))]
+            med = float(median(gaps))
+            days_since = (as_of - dates[-1]).days
+            status = "overdue" if med > 0 and days_since > med * mult else "normal"
+            counts[status] += 1
+            if not summary_only:
+                items.append(
+                    {
+                        "canonical_key": ckey,
+                        "customer_name": terminal_names[ckey],
+                        "sku": sku,
+                        "product_name": pname,
+                        "order_count": len(dates),
+                        "status": status,
+                        "median_cycle_days": med,
+                        "days_since_last": days_since,
+                    }
+                )
+        if max_alert_items is not None:
+            non_normal = [x for x in items if x["status"] != "normal"]
+            non_normal.sort(
+                key=lambda x: (
+                    0 if x["status"] == "overdue" else 1,
+                    -int(x["days_since_last"]),
+                    str(x["canonical_key"]),
+                    str(x["sku"]),
+                )
             )
-            continue
-        gaps = [(dates[i] - dates[i - 1]).days for i in range(1, len(dates))]
-        med = float(median(gaps))
-        days_since = (as_of - dates[-1]).days
-        status = "overdue" if med > 0 and days_since > med * mult else "normal"
-        counts[status] += 1
-        items.append(
-            {
-                "canonical_key": ckey,
-                "customer_name": terminal_names[ckey],
-                "sku": sku,
-                "product_name": pname,
-                "order_count": len(dates),
-                "status": status,
-                "median_cycle_days": med,
-                "days_since_last": days_since,
-            }
-        )
+            items = non_normal[:max_alert_items]
 
     disc = _same_session_disclosure(
         session,

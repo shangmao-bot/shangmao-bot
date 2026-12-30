@@ -176,8 +176,10 @@ def test_zhoupu_v217_fulfillment_expenses_cashflow_and_unlock(
         assert len(mv_rows) == 2
         assert all(r["bd"] == "2026-11-30" for r in mv_rows)
         assert mv_rows[0]["sku"] == "690000000101"
-        assert mv_rows[0]["to_warehouse"] == "全仓汇总" and mv_rows[0]["from_warehouse"] is None
-        assert mv_rows[1]["from_warehouse"] == "全仓汇总" and mv_rows[1]["to_warehouse"] is None
+        assert mv_rows[0]["to_warehouse"] == "全仓汇总"
+        assert mv_rows[0]["from_warehouse"] is None
+        assert mv_rows[1]["from_warehouse"] == "全仓汇总"
+        assert mv_rows[1]["to_warehouse"] is None
 
         fee_rows = (
             s.execute(

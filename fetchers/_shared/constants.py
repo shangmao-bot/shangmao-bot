@@ -154,16 +154,40 @@ COLUMN_ALIASES = {
         "商品名称", "货品名称", "产品名称", "品名", "商品全称", "SKU名称",
         "goodsName", "skuName", "productName", "name",
     ],
-    "category": ["品类", "分类", "商品分类", "类别", "商品类别", "一级分类", "categoryName", "goodsTypeName"],
+    "category": [
+        "品类", "分类", "商品分类", "类别", "商品类别", "一级分类",
+        "categoryName", "goodsTypeName",
+    ],
     "brand": ["品牌", "品牌名称", "brandName", "brand"],
-    "quantity": ["数量", "销售数量", "出库数量", "发货数量", "实发数量", "quantity", "qty", "saleNum", "stockNum", "stockQty"],
-    "unit_price": ["单价", "销售单价", "售价", "零售价", "出库单价", "unitPrice", "salePrice", "price", "retailPrice"],
-    "cost_price": ["成本价", "进价", "成本单价", "进货价", "采购价", "costPrice", "purchasePrice", "basePurchase", "pkgPurchase"],
-    "amount": ["金额", "销售金额", "销售额", "合计金额", "出库金额", "amount", "saleAmount", "totalAmount"],
-    "cost_amount": ["成本金额", "成本合计", "进货金额", "costAmount", "totalCost", "purchaseAmount"],
+    "quantity": [
+        "数量", "销售数量", "出库数量", "发货数量", "实发数量",
+        "quantity", "qty", "saleNum", "stockNum", "stockQty",
+    ],
+    "unit_price": [
+        "单价", "销售单价", "售价", "零售价", "出库单价",
+        "unitPrice", "salePrice", "price", "retailPrice",
+    ],
+    "cost_price": [
+        "成本价", "进价", "成本单价", "进货价", "采购价",
+        "costPrice", "purchasePrice", "basePurchase", "pkgPurchase",
+    ],
+    "amount": [
+        "金额", "销售金额", "销售额", "合计金额", "出库金额",
+        "amount", "saleAmount", "totalAmount",
+    ],
+    "cost_amount": [
+        "成本金额", "成本合计", "进货金额",
+        "costAmount", "totalCost", "purchaseAmount",
+    ],
     "gross_profit": ["毛利", "毛利额", "利润", "grossProfit", "profitAmount", "profit"],
-    "delivery_cost": ["配送费", "运费", "物流费", "配送成本", "deliveryCost", "freight", "logisticsCost"],
-    "promotion_cost": ["促销费", "促销费用", "折扣", "优惠", "promotionCost", "discountAmount", "couponAmount"],
+    "delivery_cost": [
+        "配送费", "运费", "物流费", "配送成本",
+        "deliveryCost", "freight", "logisticsCost",
+    ],
+    "promotion_cost": [
+        "促销费", "促销费用", "折扣", "优惠",
+        "promotionCost", "discountAmount", "couponAmount",
+    ],
     # —— v2.4 新字段别名（供 file 模式列名映射） ——
     "origin_order_no": ["原始单号", "业务单号", "外部单号", "originStr"],
     "line_no": ["本单行号", "行号", "lineNo"],
@@ -200,21 +224,51 @@ COLUMN_ALIASES = {
     "account_set": ["账套", "账套名称", "accountSet", "accountName"],
     "return_source": ["退货口径", "退货来源", "returnSource"],
     "data_confidence": ["数据置信度", "confidence", "dataConfidence"],
-    "unit_cost": ["库存单价", "库存成本", "成本价", "进价", "unitCost", "costPrice", "purchasePrice", "basePurchase"],
-    "total_value": ["库存金额", "库存总额", "库存成本合计", "totalValue", "stockAmount", "stockValue"],
-    "expiry_date": ["保质期至", "到期日期", "有效期至", "过期日期", "效期", "expiryDate", "expireDate", "shelfLifeDate"],
-    "last_sale_date": ["最后销售日期", "最近出库日期", "最近销售", "lastSaleDate", "latestSaleDate", "lastOutDate"],
-    "avg_daily_sales": ["日均销量", "日均出库", "avgDailySales", "avgDailySale", "dailySales"],
-    "days_of_stock": ["可售天数", "库存天数", "存货天数", "daysOfStock", "stockDays", "availableDays"],
-    "warehouse": ["仓库", "仓库名称", "存放仓库", "warehouseName", "consumerWarehouseName", "storehouseName"],
+    "unit_cost": [
+        "库存单价", "库存成本", "成本价", "进价",
+        "unitCost", "costPrice", "purchasePrice", "basePurchase",
+    ],
+    "total_value": [
+        "库存金额", "库存总额", "库存成本合计",
+        "totalValue", "stockAmount", "stockValue",
+    ],
+    "expiry_date": [
+        "保质期至", "到期日期", "有效期至", "过期日期", "效期",
+        "expiryDate", "expireDate", "shelfLifeDate",
+    ],
+    "last_sale_date": [
+        "最后销售日期", "最近出库日期", "最近销售",
+        "lastSaleDate", "latestSaleDate", "lastOutDate",
+    ],
+    "avg_daily_sales": [
+        "日均销量", "日均出库", "avgDailySales", "avgDailySale", "dailySales",
+    ],
+    "days_of_stock": [
+        "可售天数", "库存天数", "存货天数",
+        "daysOfStock", "stockDays", "availableDays",
+    ],
+    "warehouse": [
+        "仓库", "仓库名称", "存放仓库", "warehouseName",
+        "consumerWarehouseName", "storehouseName",
+    ],
     "stock_basis": ["库存口径", "库存来源", "stockBasis"],
     "stocktake_at": ["盘点时间", "盘点日期", "stocktakeAt", "stocktakeDate"],
     "unit_basis": ["单位口径", "计量单位口径", "unitBasis"],
     "area": ["区域", "片区", "地区", "areaName", "regionName"],
-    "store_type": ["门店类型", "客户类型", "渠道类型", "业态", "客户分组", "storeType", "consumerType", "customerType", "channelName", "groupName"],
+    "store_type": [
+        "门店类型", "客户类型", "渠道类型", "业态", "客户分组",
+        "storeType", "consumerType", "customerType", "channelName", "groupName",
+    ],
     "tier": ["等级", "客户等级", "门店等级", "级别", "tier", "levelName", "gradeName"],
-    "salesperson": ["业务员", "销售员", "负责人", "跟单人", "salesmanName", "managerName", "workOperName", "ownerName", "consumerManagerName", "serviceStaffName"],
-    "monthly_target": ["月目标", "目标金额", "月度目标", "monthlyTarget", "monthTarget", "targetAmount"],
+    "salesperson": [
+        "业务员", "销售员", "负责人", "跟单人",
+        "salesmanName", "managerName", "workOperName", "ownerName",
+        "consumerManagerName", "serviceStaffName",
+    ],
+    "monthly_target": [
+        "月目标", "目标金额", "月度目标",
+        "monthlyTarget", "monthTarget", "targetAmount",
+    ],
 }
 
 # 四象限分类名称
@@ -272,7 +326,9 @@ VALID_ROLES = ["boss", "ops", "sales", "warehouse", "finance"]
 
 # 客户画像(memory)与 OpenClaw 配置
 OPENCLAW_HOME = os.path.expanduser(os.environ.get("DEALER_OPENCLAW_HOME", "~/.openclaw"))
-WORKSPACE_DIR = os.path.expanduser(os.environ.get("DEALER_WORKSPACE", os.path.join(OPENCLAW_HOME, "workspace")))
+WORKSPACE_DIR = os.path.expanduser(
+    os.environ.get("DEALER_WORKSPACE", os.path.join(OPENCLAW_HOME, "workspace"))
+)
 MEMORY_DIR = os.path.join(WORKSPACE_DIR, "memory")
 PROFILE_FILE = os.path.join(MEMORY_DIR, "profile.md")
 OPENCLAW_CONFIG_FILE = os.path.join(OPENCLAW_HOME, "openclaw.json")

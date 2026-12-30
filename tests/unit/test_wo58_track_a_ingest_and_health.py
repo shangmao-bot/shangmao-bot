@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import csv
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -156,7 +156,7 @@ def test_distill_contracts_physically_remove_financial_keys() -> None:
             action_code="check_gap",
             basis_text="同群门店有进货记录",
             opening_pitch="最近这款周转怎么样？",
-            expires_at=datetime(2026, 12, 31, tzinfo=timezone.utc),
+            expires_at=datetime(2026, 12, 31, tzinfo=UTC),
         ),
         RepAntiGamingSummary(rep_user_id="rep-1", business_date=date(2026, 12, 1)),
     ]

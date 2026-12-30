@@ -21,7 +21,7 @@ from whitelist import (
 )
 
 
-@pytest.fixture()
+@pytest.fixture
 def guard() -> WhitelistGuard:
     return WhitelistGuard([WhitelistEntry("/api/report/list", "报表列表")])
 
@@ -70,15 +70,15 @@ class TestPathBlocking:
 
 class TestWhitelistRegistration:
     def test_write_keyword_entry_rejected_at_registration(self) -> None:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="写操作关键词"):
             WhitelistEntry("/api/order/create", "试图登记写端点")
 
     def test_non_read_verb_rejected(self) -> None:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="只读动词"):
             WhitelistEntry("/api/orders", "缺只读动词")
 
     def test_empty_whitelist_rejected(self) -> None:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="白名单不能为空"):
             WhitelistGuard([])
 
     def test_default_guard_is_read_only(self) -> None:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any
@@ -1100,7 +1100,7 @@ def load_qince_package(
     ]
     missing_dates_in_period = sorted(set(expected_dates) - dates_seen)
 
-    cutoff_at = datetime.now(timezone.utc).isoformat()
+    cutoff_at = datetime.now(UTC).isoformat()
     official_ctrl = source_meta.get("official_control_total")
     ctrl_sales_str = (
         _fmt_yuan(control_sales_lines_amt)

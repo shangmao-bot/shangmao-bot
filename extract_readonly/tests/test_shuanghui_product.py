@@ -34,9 +34,11 @@ def test_minimum_units_count_gift_and_return_but_neither_side_of_a_reversal(mont
     result = rec.analyse(batches)
     data = result["months"][0]["product_check"]
     assert data["products"] == data["with_sales"] == 1
-    assert data["name_changes"] == [] and data["name_rows"] == 0
+    assert data["name_changes"] == []
+    assert data["name_rows"] == 0
     assert data["cost_delta_abs"] == data["gross_delta_abs"] == 0
-    assert product["itemSaleQty"] == 60 and result["release"] is False
+    assert product["itemSaleQty"] == 60
+    assert result["release"] is False
     rec.bundle(tmp_path, batches, effective=True)
     assert json.loads((tmp_path / "summary.json").read_text())["name_review_rows"] == 0
 
@@ -107,17 +109,24 @@ def test_historical_names_are_local_only_and_do_not_rewrite_money(month, tmp_pat
     result = rec.analyse(batches)
     m = result["months"][0]
     data = m["product_check"]
-    assert data["name_rows"] == 3 and len(data["name_changes"]) == 1
+    assert data["name_rows"] == 3
+    assert len(data["name_changes"]) == 1
     diff = data["name_changes"][0]
-    assert diff["original"] == "样例原名" and diff["reported"] == "另一个品种"
-    assert diff["net_sales"] == 90 and diff["line_gross"] == 33
-    assert m["brand_reported"] == -8 and m["final_profit"] is None
+    assert diff["original"] == "样例原名"
+    assert diff["reported"] == "另一个品种"
+    assert diff["net_sales"] == 90
+    assert diff["line_gross"] == 33
+    assert m["brand_reported"] == -8
+    assert m["final_profit"] is None
     rec.bundle(tmp_path, batches, effective=True)
     for name in ("summary.json", "sales.csv"):
         text = (tmp_path / name).read_text(encoding="utf-8-sig")
-        assert "另一个品种" not in text and "样例原名" not in text and "SYNTH" not in text
+        assert "另一个品种" not in text
+        assert "样例原名" not in text
+        assert "SYNTH" not in text
     info = json.loads((tmp_path / "summary.json").read_text())
-    assert info["name_review_rows"] == 3 and any("品名" in w for w in info["warnings"])
+    assert info["name_review_rows"] == 3
+    assert any("品名" in w for w in info["warnings"])
 
 
 def test_report_cost_difference_is_visible_without_overwriting_sales(month):
@@ -125,7 +134,8 @@ def test_report_cost_difference_is_visible_without_overwriting_sales(month):
     product["itemSaleCost"] = Decimal("56.98")
     product["itemSaleProfitAmt"] = Decimal("33.02")
     view = rec.analyse(batches)["months"][0]
-    assert view["net_cost"] == 57 and view["line_gross"] == 33
+    assert view["net_cost"] == 57
+    assert view["line_gross"] == 33
     p = view["product_check"]
     assert p["cost_delta_count"] == p["gross_delta_count"] == 1
     assert p["cost_delta_abs"] == p["gross_delta_abs"] == Decimal("0.02")

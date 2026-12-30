@@ -75,7 +75,7 @@ def test_bl07_dingtalk_sign_no_double_url_encoding() -> None:
     expected_raw = base64.b64encode(
         hmac.new(
             secret.encode("utf-8"),
-            f"{ts_ms}\n{secret}".encode("utf-8"),
+            f"{ts_ms}\n{secret}".encode(),
             digestmod=hashlib.sha256,
         ).digest()
     ).decode("utf-8")
@@ -212,9 +212,9 @@ def test_bl21_render_today_todos_text_conditional_command_hints() -> None:
 
 def test_bl24_validate_safe_regex_blocks_invalid_and_redos() -> None:
     """BL-24②：非法正则与灾难回溯特征均抛出 ValueError 而非崩溃 PatternError。"""
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="语法错误"):
         validate_safe_regex("[unclosed")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="嵌套量词"):
         validate_safe_regex("(a+)+$")
 
 
@@ -223,7 +223,8 @@ def test_bl16_volatile_metric_regex_strips_currency_and_commas() -> None:
     s1 = _VOLATILE_METRIC_RE.sub("#", "应收累计 ¥1,234.56 超授信 200.00元")
     s2 = _VOLATILE_METRIC_RE.sub("#", "应收累计 ¥9,876.54 超授信 5,432.10元")
     assert s1 == s2
-    assert "¥" not in s1 and "," not in s1
+    assert "¥" not in s1
+    assert "," not in s1
 
 
 def test_bl19_extract_reassign_target_ignores_non_store_phrases() -> None:

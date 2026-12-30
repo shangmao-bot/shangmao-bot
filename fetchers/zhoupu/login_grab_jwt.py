@@ -3,12 +3,15 @@
 
 安全与体验约定：
 1. 支持三种零落盘授权方式（绝不绕过验证码、绝不伪造浏览器反爬标记、默认绝不启用无痕模式）：
-   - 电脑原生默认正常浏览器（推荐最稳，--open-system-browser 唤起系统 Edge/Chrome/Safari 正常窗口）+ --token-stdin：
-     严禁使用 AI 内置浏览器、无痕/隐私模式或 Playwright 过滑块；直接在日常浏览器正常窗口登录并手动拖滑块后，
-     经 stdin 一次性导入 authorization JWT（支持原始 JWT / Bearer / Cookie 串 / JSON）；
+   - 电脑原生默认正常浏览器（推荐最稳，--open-system-browser 唤起系统 Edge/Chrome/Safari
+     正常窗口）+ --token-stdin：
+     严禁使用 AI 内置浏览器、无痕/隐私模式或 Playwright 过滑块；直接在日常浏览器正常窗口登录并
+      手动拖滑块后，经 stdin 一次性导入 authorization JWT
+      （支持原始 JWT / Bearer / Cookie 串 / JSON）；
    - 系统原生桌面登录窗（--manual 或 --headed 在 macOS/Windows 下自动启用）：
      调用操作系统原生 WebView（macOS Apple WKWebView / Windows Edge WebView2），
-     程序不注入自动化控制、不改写指纹，默认 `private_mode=False` 使用独立非无痕目录运行（防止 Windows WebView2 InPrivate 无痕导致阿里云滑块失败），
+     程序不注入自动化控制、不改写指纹，默认 `private_mode=False` 使用独立非无痕目录运行
+     （防止 Windows WebView2 InPrivate 无痕导致阿里云滑块失败），
      由经办人亲自输入账号密码（或右上角扫码）并手动完成滑块/短信验证；
    - 自动填表模式：账号与密码仅通过 stdin JSON、环境变量或终端无回显输入传入，
      全程驻内存填表后立即丢弃，绝不进命令行参数（argv）、绝不落盘、绝不打印进异常日志。
@@ -19,17 +22,12 @@
 
 from __future__ import annotations
 
-import sys as _smb_sys
-from pathlib import Path as _smb_Path
-
-_smb_shared = _smb_Path(__file__).resolve().parent.parent / "_shared"
-if _smb_shared.is_dir() and str(_smb_shared) not in _smb_sys.path:
-    _smb_sys.path.insert(0, str(_smb_shared))
-
 import argparse
 import base64
+import contextlib
 import getpass
 import hashlib
+import importlib
 import inspect
 import json
 import os
@@ -37,18 +35,24 @@ import re
 import shutil
 import subprocess
 import sys
+import sys as _smb_sys
 import threading
 import time
 import webbrowser
 from datetime import datetime, timezone
 from http.cookies import SimpleCookie
 from pathlib import Path
+from pathlib import Path as _smb_Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from readonly_guard import redact_secrets, validate_http_url, write_secure_json
-from native_browser_cdp import launch_isolated_browser_and_poll_cookies
-from token_parser import normalize_jwt_token, parse_zhoupu_token_input
+_smb_shared = _smb_Path(__file__).resolve().parent.parent / "_shared"
+if _smb_shared.is_dir() and str(_smb_shared) not in _smb_sys.path:
+    _smb_sys.path.insert(0, str(_smb_shared))
+
+from native_browser_cdp import launch_isolated_browser_and_poll_cookies  # noqa: E402
+from readonly_guard import redact_secrets, validate_http_url, write_secure_json  # noqa: E402
+from token_parser import normalize_jwt_token, parse_zhoupu_token_input  # noqa: E402
 
 DEFAULT_HOST = "https://portal.zhoupudata.com"
 ALLOWED_ZHOUPU_HOSTS = ("zhoupudata.com",)
@@ -156,7 +160,10 @@ def infer_exp_iso(token: str) -> str:
 
 
 def parse_token_input(raw_text: str) -> dict[str, str]:
-    """解析 stdin 传入的令牌载荷（支持 JSON / Copy as cURL / PowerShell / fetch / 请求头 / Cookie 串 / 裸 JWT）。"""
+    """解析 stdin 传入的令牌载荷。
+
+    支持 JSON / Copy as cURL / PowerShell / fetch / 请求头 / Cookie 串 / 裸 JWT。
+    """
     parsed = parse_zhoupu_token_input(raw_text)
     if not parsed:
         return {}
@@ -169,7 +176,10 @@ def parse_token_input(raw_text: str) -> dict[str, str]:
 
 
 def _extract_auth_from_cookie_objects(cookie_objs: Any) -> tuple[str, str]:
-    """从 pywebview.get_cookies()（单个 SimpleCookie、SimpleCookie 列表或 dict 列表）提取 authorization 与 cid。"""
+    """从 pywebview.get_cookies() 提取 authorization 与 cid。
+
+    入参可为单个 SimpleCookie、SimpleCookie 列表或 dict 列表。
+    """
     auth_candidates: list[str] = []
     cid = ""
     if not cookie_objs:
@@ -243,17 +253,21 @@ def _resolve_isolated_profile_dir(
         root = Path(env_home).expanduser().resolve() if env_home else (Path.home() / ".shangmao")
         candidate = root.joinpath(*default_subpath)
     if os.name == "nt" and not str(candidate).isascii():
-        # 优先保留用户私有目录（若系统开启 8.3 短路径则取短路径），仅在必须回退 Public 时收紧 NTFS ACL
+        # 优先保留用户私有目录（若系统开启 8.3 短路径则取短路径），
+        # 仅在必须回退 Public 时收紧 NTFS ACL
         short_ok = False
         try:
             import ctypes
 
             candidate.mkdir(parents=True, exist_ok=True)
             buf = ctypes.create_unicode_buffer(1024)
-            n = ctypes.windll.kernel32.GetShortPathNameW(str(candidate), buf, len(buf))  # type: ignore[attr-defined]
-            if n and buf.value.isascii():
-                candidate = Path(buf.value)
-                short_ok = True
+            windll = getattr(ctypes, "windll", None)
+            if windll is not None:
+                get_short = windll.kernel32.GetShortPathNameW
+                n = get_short(str(candidate), buf, len(buf))
+                if n and buf.value.isascii():
+                    candidate = Path(buf.value)
+                    short_ok = True
         except Exception:
             short_ok = False
         if not short_ok:
@@ -262,10 +276,8 @@ def _resolve_isolated_profile_dir(
             candidate = pub / win_pub_sub / digest
     candidate.mkdir(parents=True, exist_ok=True)
     if os.name != "nt":
-        try:
+        with contextlib.suppress(OSError):
             os.chmod(candidate, 0o700)
-        except OSError:
-            pass
     else:
         try:
             username = (os.environ.get("USERNAME") or "").strip()
@@ -274,7 +286,13 @@ def _resolve_isolated_profile_dir(
             icacls = shutil.which("icacls")
             if icacls and principal:
                 subprocess.run(
-                    [icacls, str(candidate), "/inheritance:r", "/grant:r", f"{principal}:(OI)(CI)F"],
+                    [
+                        icacls,
+                        str(candidate),
+                        "/inheritance:r",
+                        "/grant:r",
+                        f"{principal}:(OI)(CI)F",
+                    ],
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     check=False,
@@ -362,11 +380,12 @@ def _login_via_native_webview(
     说明：
     - 使用操作系统原生桌面 WebView 供真人亲自登录，不注入自动化控制、不改写浏览器指纹；
     - 真人手动完成滑块/短信或扫码验证；
-    - 默认 `private_mode=False`（独立非无痕 storage_path）：Windows Edge WebView2 在 InPrivate 无痕下
-      极易被阿里云滑块判定高风险拦截，故禁用默认无痕，并仍通过 `initial_auth_norm` 快照与事后清理防范串号；
+    - 默认 `private_mode=False`（独立非无痕 storage_path）：Windows Edge WebView2 在 InPrivate
+      无痕下极易被阿里云滑块判定高风险拦截，故禁用默认无痕，
+      并仍通过 `initial_auth_norm` 快照与事后清理防范串号；
     - 内置 Windows 零 COM 置顶、IE (`mshtml`) 内核熔断及 20 秒白屏自检快退，绝不死等 10 分钟。
     """
-    import webview  # type: ignore[import-not-found]
+    import webview
 
     window_title = "啄客AI · 舟谱云管家登录（本地只读授权）"
     result: dict[str, Any] = {
@@ -387,8 +406,8 @@ def _login_via_native_webview(
         if sys.platform != "darwin":
             return
         try:
-            import AppKit  # type: ignore[import-not-found]
-            from PyObjCTools import AppHelper  # type: ignore[import-not-found]
+            import AppKit
+            from PyObjCTools import AppHelper
 
             AppHelper.callAfter(
                 lambda: AppKit.NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
@@ -403,7 +422,7 @@ def _login_via_native_webview(
         try:
             import ctypes
 
-            user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+            user32 = ctypes.windll.user32
             hwnd = user32.FindWindowW(None, title)
             if hwnd:
                 user32.ShowWindow(hwnd, 9)  # SW_RESTORE
@@ -412,18 +431,19 @@ def _login_via_native_webview(
             pass
 
     def _safe_destroy(win: Any) -> None:
-        try:
+        with contextlib.suppress(Exception):
             win.destroy()
-        except Exception:
-            pass
 
     def _is_page_rendered(win: Any) -> bool:
         try:
             raw = win.evaluate_js(
                 """(() => {
                     const rs = document.readyState || '';
-                    const txt = (document.body && document.body.innerText ? document.body.innerText : '').trim();
-                    const nodes = document.querySelectorAll('input, button, canvas, iframe, img, svg').length;
+                    const body = document.body;
+                    const txt = (body && body.innerText ? body.innerText : '').trim();
+                    const nodes = document.querySelectorAll(
+                        'input, button, canvas, iframe, img, svg'
+                    ).length;
                     return JSON.stringify({rs, len: txt.length, nodes});
                 })()"""
             )
@@ -437,7 +457,8 @@ def _login_via_native_webview(
             return False
 
     def _safe_clear_cookies(win: Any) -> None:
-        # 仅在 macOS Cocoa 主线程安全的 clear_cookies 上清理残留；Windows Edge WebView2 非 UI 线程避免直接调 COM。
+        # 仅在 macOS Cocoa 主线程安全的 clear_cookies 上清理残留；
+        # Windows Edge WebView2 非 UI 线程避免直接调 COM。
         if sys.platform == "darwin":
             try:
                 win.clear_cookies()
@@ -534,7 +555,8 @@ def _login_via_native_webview(
             result["fallback_hint"] = "open_system_browser_or_token_stdin"
             result["message"] = (
                 "本机未检测到 Edge WebView2 运行时（窗口退化为 IE mshtml 内核），已自动关闭窗口；"
-                "请改用原生 Edge/Chrome 正常窗口（--open-system-browser + --token-stdin）或导表入库。"
+                "请改用原生 Edge/Chrome 正常窗口（--open-system-browser + --token-stdin）"
+                "或导表入库。"
             )
             _safe_destroy(win)
             return
@@ -563,7 +585,8 @@ def _login_via_native_webview(
         if manual:
             print(
                 "[舟谱登录] 已打开系统原生桌面登录窗（零对话密码模式，程序不注入自动化控制），"
-                "请直接输入手机号密码（或点右上角扫码）并手动完成验证，登录成功后自动抓取 14 天令牌并继续...",
+                "请直接输入手机号密码（或点右上角扫码）并手动完成验证，"
+                "登录成功后自动抓取 14 天令牌并继续...",
                 file=sys.stderr,
                 flush=True,
             )
@@ -623,14 +646,19 @@ def _login_via_native_webview(
 
                 if not manual:
                     try:
-                        body = str(win.evaluate_js("document.body ? document.body.innerText : ''") or "")
+                        body = str(
+                            win.evaluate_js("document.body ? document.body.innerText : ''") or ""
+                        )
                     except Exception:
                         body = ""
-                    if any(k in body for k in ("滑块", "拖动", "验证码", "安全验证", "请完成验证")):
+                    if any(
+                        k in body for k in ("滑块", "拖动", "验证码", "安全验证", "请完成验证")
+                    ):
                         result["captcha_detected"] = True
                         if not prompted_captcha:
                             print(
-                                "[舟谱登录] 检测到滑块/短信验证码，请在系统原生登录窗内手动完成验证，通过后自动继续...",
+                                "[舟谱登录] 检测到滑块/短信验证码，"
+                                "请在系统原生登录窗内手动完成验证，通过后自动继续...",
                                 file=sys.stderr,
                                 flush=True,
                             )
@@ -710,11 +738,12 @@ def _login_via_python_playwright(
 ) -> dict[str, Any]:
     print(
         "[舟谱登录] WARN：Playwright / 无痕自动化上下文极易触发阿里云滑块失败；"
-        "遇到滑块请立即改用电脑原生正常浏览器（--open-system-browser + --token-stdin）或默认系统原生窗（--manual）。",
+        "遇到滑块请立即改用电脑原生正常浏览器（--open-system-browser + --token-stdin）"
+        "或默认系统原生窗（--manual）。",
         file=sys.stderr,
         flush=True,
     )
-    from playwright.sync_api import sync_playwright  # type: ignore[import-not-found]
+    from playwright.sync_api import sync_playwright
 
     result: dict[str, Any] = {
         "ok": False,
@@ -758,7 +787,8 @@ def _login_via_python_playwright(
 
             if manual:
                 print(
-                    "[舟谱登录] 已打开 Playwright 备用浏览器窗口，请完成登录（若滑块持续拒绝，请改用默认原生窗 --engine native 或 --token-stdin）...",
+                    "[舟谱登录] 已打开 Playwright 备用浏览器窗口，请完成登录"
+                    "（若滑块持续拒绝，请改用默认原生窗 --engine native 或 --token-stdin）...",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -808,14 +838,19 @@ def _login_via_python_playwright(
                     body = page.locator("body").inner_text(timeout=1000)
                 except Exception:
                     body = ""
-                if not manual and any(k in body for k in ("滑块", "拖动", "验证码", "安全验证", "请完成验证")):
+                if not manual and any(
+                    k in body for k in ("滑块", "拖动", "验证码", "安全验证", "请完成验证")
+                ):
                     result["captcha_detected"] = True
                     if not headed:
-                        result["message"] = "检测到舟谱滑块/短信验证码，请使用可见系统原生登录窗由人工手动完成验证"
+                        result["message"] = (
+                            "检测到舟谱滑块/短信验证码，请使用可见系统原生登录窗由人工手动完成验证"
+                        )
                         return result
                     if not prompted_captcha:
                         print(
-                            "[舟谱登录] 检测到滑块/短信验证码，请在弹出的浏览器窗口内手动完成验证，完成后将自动继续...",
+                            "[舟谱登录] 检测到滑块/短信验证码，"
+                            "请在弹出的浏览器窗口内手动完成验证，完成后将自动继续...",
                             file=sys.stderr,
                             flush=True,
                         )
@@ -835,10 +870,8 @@ def _login_via_python_playwright(
                 result["message"] = "等待登录超时（未捕获到 authorization cookie）"
             return result
         finally:
-            try:
+            with contextlib.suppress(Exception):
                 browser.close()
-            except Exception:
-                pass
 
 
 def _bootstrap_via_uv(
@@ -862,7 +895,8 @@ def _bootstrap_via_uv(
         )
     if package == "pywebview":
         print(
-            "[舟谱登录] 正在按需准备系统原生桌面登录窗组件（首次需联网拉取，自动调用系统 Safari/Edge WebView）...",
+            "[舟谱登录] 正在按需准备系统原生桌面登录窗组件"
+            "（首次需联网拉取，自动调用系统 Safari/Edge WebView）...",
             file=sys.stderr,
             flush=True,
         )
@@ -1028,7 +1062,11 @@ def login_and_grab_jwt(
             timeout_sec,
             profile_dir=storage_dir,
         )
-        if res.get("ok") or engine == "browser" or res.get("error_code") != "BROWSER_CDP_UNAVAILABLE":
+        if (
+            res.get("ok")
+            or engine == "browser"
+            or res.get("error_code") != "BROWSER_CDP_UNAVAILABLE"
+        ):
             return res
     if _prefer_native_webview(engine, headed=headed, manual=manual):
         return _login_via_native_webview(
@@ -1069,9 +1107,14 @@ def _read_credentials(args: argparse.Namespace) -> tuple[str, str, str]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="舟谱本机自助登录抓 14 天 JWT（优先系统原生 WebView 供真人登录，支持 --token-stdin 导入令牌）"
+        description=(
+            "舟谱本机自助登录抓 14 天 JWT"
+            "（优先系统原生 WebView 供真人登录，支持 --token-stdin 导入令牌）"
+        )
     )
-    parser.add_argument("--out", type=Path, required=True, help="令牌配置输出路径（原子 0600 权限）")
+    parser.add_argument(
+        "--out", type=Path, required=True, help="令牌配置输出路径（原子 0600 权限）"
+    )
     parser.add_argument("--host", default="", help=f"舟谱系统地址（默认 {DEFAULT_HOST}）")
     parser.add_argument("--cid", default="", help="可选：手动指定企业 CID")
     parser.add_argument("--uid", default="", help="可选：手动指定用户 UID")
@@ -1079,10 +1122,15 @@ def main(argv: list[str] | None = None) -> int:
         "--engine",
         choices=("auto", "browser", "native", "playwright"),
         default="auto",
-        help="登录窗口引擎：auto（--manual 优先独立原生 Edge/Chrome CDP，失败回退 WebView）、browser、native、playwright",
+        help=(
+            "登录窗口引擎：auto（--manual 优先独立原生 Edge/Chrome CDP，失败回退 WebView）、"
+            "browser、native、playwright"
+        ),
     )
     parser.add_argument("--headless", action="store_true", help="优先无头模式（仅 Playwright）")
-    parser.add_argument("--headed", action="store_true", help="显示可见登录窗口（推荐，便于滑块验证）")
+    parser.add_argument(
+        "--headed", action="store_true", help="显示可见登录窗口（推荐，便于滑块验证）"
+    )
     parser.add_argument(
         "--manual",
         action="store_true",
@@ -1091,12 +1139,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--token-stdin",
         action="store_true",
-        help="从标准输入导入在常用浏览器登录舟谱后复制的 authorization JWT（支持原始 JWT / Bearer / Cookie 串 / JSON）",
+        help=(
+            "从标准输入导入在常用浏览器登录舟谱后复制的 authorization JWT"
+            "（支持原始 JWT / Bearer / Cookie 串 / JSON）"
+        ),
     )
     parser.add_argument(
         "--open-system-browser",
         action="store_true",
-        help="直接唤起电脑原生默认非无痕浏览器（Edge/Chrome/Safari 正常窗口）打开舟谱登录页，配合 --token-stdin 导入令牌",
+        help=(
+            "直接唤起电脑原生默认非无痕浏览器（Edge/Chrome/Safari 正常窗口）打开舟谱登录页，"
+            "配合 --token-stdin 导入令牌"
+        ),
     )
     parser.add_argument(
         "--private-webview",
@@ -1124,7 +1178,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.token_stdin:
             raw_token_text = sys.stdin.read().lstrip("\ufeff")
             parsed = parse_token_input(raw_token_text)
-            host = (args.host or parsed.get("host") or os.environ.get("SMB_ERP_HOST") or DEFAULT_HOST).strip()
+            host = (
+                args.host
+                or parsed.get("host")
+                or os.environ.get("SMB_ERP_HOST")
+                or DEFAULT_HOST
+            ).strip()
             validate_http_url(host, allowed_hosts=ALLOWED_ZHOUPU_HOSTS, allow_http=False)
             jwt = normalize_jwt(parsed.get("jwt") or "")
             jwt_for_redact = jwt
@@ -1168,22 +1227,27 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 "[舟谱登录] 已请求电脑原生默认非无痕浏览器打开："
                 f"{login_url}（opened={opened}）。\n"
-                "请在正常浏览器窗口亲自登录并拖过滑块后，复制 DevTools/Cookie 中的 authorization 令牌，"
-                "再运行：\n"
-                "  Windows: Get-Clipboard | uv run smb fetch run zhoupu --tenant default --days 30 --token-stdin\n"
-                "  macOS:   pbpaste | uv run smb fetch run zhoupu --tenant default --days 30 --token-stdin",
+                "请在正常浏览器窗口亲自登录并拖过滑块后，"
+                "复制 DevTools/Cookie 中的 authorization 令牌，再运行：\n"
+                "  Windows: Get-Clipboard | uv run smb fetch run zhoupu"
+                " --tenant default --days 30 --token-stdin\n"
+                "  macOS:   pbpaste | uv run smb fetch run zhoupu"
+                " --tenant default --days 30 --token-stdin",
                 file=sys.stderr,
                 flush=True,
             )
-            result["message"] = "已唤起电脑原生默认正常浏览器，请在登录后通过 --token-stdin 导入 14 天令牌"
+            result["message"] = (
+                "已唤起电脑原生默认正常浏览器，请在登录后通过 --token-stdin 导入 14 天令牌"
+            )
             print("RESULT:" + json.dumps(result, ensure_ascii=False))
             return 0 if opened else 1
         if not args.manual and (not account or not password):
             raise RuntimeError(
-                "缺少舟谱登录手机号或密码（可通过 --manual 弹出系统原生窗口手输，或用 --token-stdin 导入常规浏览器令牌）"
+                "缺少舟谱登录手机号或密码"
+                "（可通过 --manual 弹出系统原生窗口手输，或用 --token-stdin 导入常规浏览器令牌）"
             )
 
-        headed = True if (args.manual or args.headed or not args.headless) else False
+        headed = bool(args.manual or args.headed or not args.headless)
         use_dedicated_browser = _prefer_dedicated_browser(
             args.engine, headed=headed, manual=bool(args.manual)
         )
@@ -1216,8 +1280,7 @@ def main(argv: list[str] | None = None) -> int:
         elif use_native:
             webview_available = False
             try:
-                import webview  # noqa: F401  # type: ignore[import-not-found]
-
+                importlib.import_module("webview")
                 webview_available = True
             except Exception:
                 webview_available = False
@@ -1250,15 +1313,16 @@ def main(argv: list[str] | None = None) -> int:
         else:
             py_pw_available = False
             try:
-                import playwright  # noqa: F401  # type: ignore[import-not-found]
-
+                importlib.import_module("playwright")
                 py_pw_available = True
             except Exception:
                 py_pw_available = False
 
             if not py_pw_available:
                 if os.environ.get("SMB_PW_BOOTSTRAPPED") == "1":
-                    raise RuntimeError("Playwright 驱动引导失败，请改用默认系统原生登录窗或 --token-stdin")
+                    raise RuntimeError(
+                        "Playwright 驱动引导失败，请改用默认系统原生登录窗或 --token-stdin"
+                    )
                 return _bootstrap_via_uv(
                     args,
                     package="playwright",
@@ -1347,7 +1411,9 @@ def main(argv: list[str] | None = None) -> int:
                 "uid": uid,
                 "expires_at": exp_iso,
                 "config_path": str(args.out),
-                "message": "舟谱登录成功，约 14 天只读令牌已原子写入本机 0600 缓存（明文密码未落盘）",
+                "message": (
+                    "舟谱登录成功，约 14 天只读令牌已原子写入本机 0600 缓存（明文密码未落盘）"
+                ),
             }
         )
         print("RESULT:" + json.dumps(result, ensure_ascii=False))

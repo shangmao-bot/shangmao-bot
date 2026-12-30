@@ -614,7 +614,11 @@ def run_primitive(
                                    CASE
                                        WHEN l.cost_source IN ('missing', 'conflict') THEN 0
                                        WHEN l.book_value_cents IS NOT NULL
-                                            AND (l.book_value_cents > 0 OR l.on_hand = 0)
+                                            AND (
+                                                l.book_value_cents > 0
+                                                OR l.on_hand = 0
+                                                OR (l.on_hand < 0 AND l.book_value_cents < 0)
+                                            )
                                        THEN l.book_value_cents::numeric
                                        WHEN NULLIF(l.unit_cost_cents, 0) > 0
                                        THEN l.on_hand * l.unit_cost_cents
@@ -626,8 +630,10 @@ def run_primitive(
                                ), 0)) AS BIGINT
                            ) AS inv_cents,
                            COALESCE(SUM(CASE WHEN l.on_hand <> 0 AND (
-                               l.cost_source IN ('missing', 'conflict')
-                               OR ((l.book_value_cents IS NULL OR l.book_value_cents <= 0)
+                               l.cost_source IN ('missing', 'conflict', 'partial_lots_sum')
+                               OR ((l.book_value_cents IS NULL
+                                    OR (l.book_value_cents <= 0
+                                        AND NOT (l.on_hand < 0 AND l.book_value_cents < 0)))
                                    AND NULLIF(l.unit_cost_cents, 0) IS NULL
                                    AND (l.cost_source IS NOT NULL
                                         OR NULLIF(p.unit_cost_cents, 0) IS NULL))

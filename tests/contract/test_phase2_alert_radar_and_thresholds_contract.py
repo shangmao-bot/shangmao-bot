@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from sqlalchemy import text
@@ -34,7 +34,7 @@ def test_batch_active_process_exceptions_exact_wildcard_and_sales_rls(
     """批量例外裁决同时支持精确主体、公司级通配、失效过滤，并在 smb_sales 下安全执行。"""
     t = seed.tenant_id
     ev_id = f"ev-p2-{uuid.uuid4().hex[:10]}"
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     today = date.today()
     valid_from = (today - timedelta(days=5)).isoformat()

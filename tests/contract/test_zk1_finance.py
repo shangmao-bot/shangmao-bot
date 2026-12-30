@@ -247,12 +247,15 @@ def test_zk1_09_t11_block_company_ar_in_scoped_views_while_keeping_company_finan
         r_store_bh = _chat(fin_c, "fin-1", "松林超市本月为什么不赚钱，帮我做个门店体检")
         store_blob = json.dumps(r_store_bh, ensure_ascii=False)
         assert "900.00" in store_blob
-        assert "500.0%" not in store_blob and "500%" not in store_blob, store_blob
-        assert "4,500.00" not in store_blob and "4500" not in store_blob, store_blob
+        assert "500.0%" not in store_blob, store_blob
+        assert "500%" not in store_blob, store_blob
+        assert "4,500.00" not in store_blob, store_blob
+        assert "4500" not in store_blob, store_blob
         assert "应收欠款占比" not in store_blob, store_blob
         assert "应收欠款占本期净销" not in store_blob, store_blob
         assert "重点欠款客户" not in store_blob, store_blob
-        assert "水岸超市" not in store_blob and "宏达连锁结算总部" not in store_blob, store_blob
+        assert "水岸超市" not in store_blob, store_blob
+        assert "宏达连锁结算总部" not in store_blob, store_blob
 
         pkt, _, _, _ = cloud_advisor.build_cloud_signal_bundle(
             local_draft=AdvisorChatResponse.model_validate(r_store_bh),
@@ -271,7 +274,8 @@ def test_zk1_09_t11_block_company_ar_in_scoped_views_while_keeping_company_finan
             extra_params={"sku": "GT-S6"},
         )
         sku_blob = json.dumps(r_sku_bh, ensure_ascii=False)
-        assert "应收欠款占比" not in sku_blob and "重点欠款客户" not in sku_blob, sku_blob
+        assert "应收欠款占比" not in sku_blob, sku_blob
+        assert "重点欠款客户" not in sku_blob, sku_blob
 
         # 单品费用/应收问答：不把全公司 4,500.00 冒充单品欠款
         r_sku_exp = _chat(fin_c, "fin-1", "清润绿茶现在应收欠款是多少？")
@@ -280,7 +284,8 @@ def test_zk1_09_t11_block_company_ar_in_scoped_views_while_keeping_company_finan
         # 2) 保留单店应收直接查询现有边界（集团结算/先付新单/缺映射时不声称单店精确欠款或逾期）
         r_store_ar = _chat(fin_c, "fin-1", "松林超市现在欠款和逾期多少？")
         assert "不支持按单个门店" in r_store_ar["reply"], r_store_ar["reply"]
-        assert "4,500.00" not in r_store_ar["reply"] and "2,500.00" not in r_store_ar["reply"]
+        assert "4,500.00" not in r_store_ar["reply"]
+        assert "2,500.00" not in r_store_ar["reply"]
 
         # 3) 历史截数（2026-08-31 早于 2026-09-30 应收快照）：全盘体检也不编造应收占比或逾期
         r_aug_bh = _chat(
@@ -299,7 +304,8 @@ def test_zk1_09_t11_block_company_ar_in_scoped_views_while_keeping_company_finan
         # 4) 财务查全公司原有同口径结果保持一致（全盘净销 3,000，全盘应收 4,500 -> 150.0%）
         r_co_bh_1 = _chat(fin_c, "fin-1", "给我诊断一下目前公司经营主要的问题出在哪里")
         co_blob_1 = json.dumps(r_co_bh_1, ensure_ascii=False)
-        assert "4,500.00" in co_blob_1 and "150.0%" in co_blob_1, co_blob_1
+        assert "4,500.00" in co_blob_1, co_blob_1
+        assert "150.0%" in co_blob_1, co_blob_1
         r_co_ar_1 = _chat(fin_c, "fin-1", "现在全公司客户应收欠款合计是多少？")
         assert "4,500.00" in r_co_ar_1["reply"], r_co_ar_1["reply"]
 
@@ -320,7 +326,8 @@ def test_zk1_09_t11_block_company_ar_in_scoped_views_while_keeping_company_finan
 
         r_co_bh_2 = _chat(fin_c, "fin-1", "给我诊断一下目前公司经营主要的问题出在哪里")
         co_blob_2 = json.dumps(r_co_bh_2, ensure_ascii=False)
-        assert "9,000.00" in co_blob_2 and "300.0%" in co_blob_2, co_blob_2
+        assert "9,000.00" in co_blob_2, co_blob_2
+        assert "300.0%" in co_blob_2, co_blob_2
 
 
 def test_zk1_10_t12_gp1_return_reversal_evidence_across_chat_health_and_edge_cases(
@@ -381,7 +388,9 @@ def test_zk1_10_t12_gp1_return_reversal_evidence_across_chat_health_and_edge_cas
         # 2) 零退货（水岸超市：毛销 2,100、销退 0、成本 1,680 -> 毛利一 420、毛利率 20.0%）
         r_zero_ret = _chat(fin_c, "fin-1", "水岸超市本月赚了多少毛利、毛利率怎么样？")
         z_blob = json.dumps(r_zero_ret, ensure_ascii=False)
-        assert "2,100.00" in z_blob and "420.00" in z_blob and "20.0%" in z_blob
+        assert "2,100.00" in z_blob
+        assert "420.00" in z_blob
+        assert "20.0%" in z_blob
 
         # 3) 1% 销退率阈值前后（0.8% 与 1.2% 已关联原单回冲）：均如实报已冲回毛利，不翻转报错
         tid_1pct = f"{seed.tenant_id}-zk110pct"
@@ -483,7 +492,9 @@ def test_zk1_10_t12_gp1_return_reversal_evidence_across_chat_health_and_edge_cas
         with TestClient(create_app(local_identity=(tid_1pct, "fin-1", "finance"))) as c_1p:
             r_08 = _chat(c_1p, "fin-1", "本月赚了多少毛利、毛利率怎么样？")
             b_08 = json.dumps(r_08, ensure_ascii=False)
-            assert "9,920.00" in b_08 and "1,984.00" in b_08 and "20.0%" in b_08
+            assert "9,920.00" in b_08
+            assert "1,984.00" in b_08
+            assert "20.0%" in b_08
             assert "未扣销退" not in b_08
 
             # 调至 1.2 箱 = 120.00 元（销退率 1.2% > 1%）：净销 9,880.00，毛利一 1,976.00（20.0%）
@@ -497,8 +508,11 @@ def test_zk1_10_t12_gp1_return_reversal_evidence_across_chat_health_and_edge_cas
                 )
             r_12 = _chat(c_1p, "fin-1", "本月赚了多少毛利、毛利率怎么样？")
             b_12 = json.dumps(r_12, ensure_ascii=False)
-            assert "9,880.00" in b_12 and "1,976.00" in b_12 and "20.0%" in b_12
-            assert "未扣销退" not in b_12 and "按退货前" not in b_12
+            assert "9,880.00" in b_12
+            assert "1,976.00" in b_12
+            assert "20.0%" in b_12
+            assert "未扣销退" not in b_12
+            assert "按退货前" not in b_12
 
             # 4) 部分缺成本（新增无成本品销售 500 元）：净销 10,380，分母 9,880，毛利一 1,976
             with seed.session() as db, db.begin():
@@ -522,8 +536,11 @@ def test_zk1_10_t12_gp1_return_reversal_evidence_across_chat_health_and_edge_cas
                 )
             r_part = _chat(c_1p, "fin-1", "本月赚了多少毛利、毛利率怎么样？")
             b_part = json.dumps(r_part, ensure_ascii=False)
-            assert "10,380.00" in b_part and "1,976.00" in b_part and "20.0%" in b_part
-            assert "500.00" in b_part and "未扣销退" not in b_part
+            assert "10,380.00" in b_part
+            assert "1,976.00" in b_part
+            assert "20.0%" in b_part
+            assert "500.00" in b_part
+            assert "未扣销退" not in b_part
 
             # 5) 销退缺原单关联（无 source_line_id 的退货 200 元）：须提示缺原单未回冲成本
             with seed.session() as db, db.begin():
@@ -551,7 +568,8 @@ def test_zk1_10_t12_gp1_return_reversal_evidence_across_chat_health_and_edge_cas
             r_unlink = _chat(c_1p, "fin-1", "本月赚了多少毛利、毛利率怎么样？")
             b_unlink = json.dumps(r_unlink, ensure_ascii=False)
             assert "10,180.00" in b_unlink
-            assert "200.00" in b_unlink and ("缺原单" in b_unlink or "未回冲" in b_unlink)
+            assert "200.00" in b_unlink
+            assert ("缺原单" in b_unlink or "未回冲" in b_unlink)
 
         # 6) 超额退货与红冲恢复（原单 10 箱，累计退 12 箱 > 10 箱转待核；红冲后恢复 180 / 20%）
         with seed.session() as db, db.begin():
@@ -628,5 +646,7 @@ def test_zk1_10_t12_gp1_return_reversal_evidence_across_chat_health_and_edge_cas
             )
         r_recovered = _chat(fin_c, "fin-1", "松林超市本月赚了多少毛利、毛利率怎么样？")
         rec_blob = json.dumps(r_recovered, ensure_ascii=False)
-        assert "900.00" in rec_blob and "180.00" in rec_blob and "20.0%" in rec_blob
+        assert "900.00" in rec_blob
+        assert "180.00" in rec_blob
+        assert "20.0%" in rec_blob
         assert "未扣销退" not in rec_blob

@@ -132,7 +132,8 @@ def test_gift_margin_scopes_and_roles(seed, get_radar):
     _load(seed)
     for role in ("finance", "admin", "boss"):
         gift = get_radar(role, gift_margin_page=1, sku="A")["gift_margin"]
-        assert gift["order_count"] == 1 and gift["margin_cents"] == -100
+        assert gift["order_count"] == 1
+        assert gift["margin_cents"] == -100
     assert "gift_margin" not in get_radar(gift_margin_page=1, category="C")
     assert "gift_margin" not in get_radar(gift_margin_page=1, tenant="another-tenant")
     for role in ("ops", "scm", "sales"):

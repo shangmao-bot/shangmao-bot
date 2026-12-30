@@ -368,7 +368,8 @@ def test_backup_file_mode_and_container_fallback(
     )
     assert res.method == "docker_compose_pg_dump"
     assert len(seen_cmds) == 2
-    assert "-p" in seen_cmds[1] and "dealer_custom_proj" in seen_cmds[1]
+    assert "-p" in seen_cmds[1]
+    assert "dealer_custom_proj" in seen_cmds[1]
     assert "-f" in seen_cmds[1]
     if os.name != "nt":
         assert stat.S_IMODE(res.backup_path.stat().st_mode) == 0o600
@@ -433,10 +434,12 @@ def test_app_updater_pip_missing_stops_before_migration(
         current_version="1.1.1",
         runner=_ok_backup_runner,
     )
-    assert rep.ok is False and rep.status == "failed"
+    assert rep.ok is False
+    assert rep.status == "failed"
     assert "缺少 pip" in rep.error
     # 仅执行了备份，绝未继续跑 alembic 迁移
-    assert len(called) == 1 and "pg_dump" in " ".join(called[0])
+    assert len(called) == 1
+    assert "pg_dump" in " ".join(called[0])
 
 
 def test_mcp_snippet_uv_and_no_secrets(tmp_path: Path) -> None:
@@ -514,7 +517,9 @@ def test_preflight_script_json_output() -> None:
         assert pf.returncode == 0, pf.stderr
         pf_data = json.loads(pf.stdout)
         assert pf_data["read_only_preflight"] is True
-        assert "tools" in pf_data and "ports" in pf_data and "network" in pf_data
+        assert "tools" in pf_data
+        assert "ports" in pf_data
+        assert "network" in pf_data
         assert str(Path.home()) not in pf.stdout
 
 
@@ -684,4 +689,5 @@ def test_doctor_requirement_marker_filter() -> None:
     assert name == "tzdata"
     assert applies is (sys.platform == "win32")
     name2, applies2 = _requirement_applies("fastapi>=0.115")
-    assert name2 == "fastapi" and applies2 is True
+    assert name2 == "fastapi"
+    assert applies2 is True

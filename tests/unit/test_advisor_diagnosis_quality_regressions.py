@@ -104,7 +104,7 @@ def _encrypt_v1(pub_b64: str, clear_obj: dict, job_id: str) -> dict[str, str]:
     ct = AESGCM(key).encrypt(
         nonce,
         json.dumps(clear_obj, ensure_ascii=False).encode("utf-8"),
-        f"zhuoke-v1:{job_id}".encode("utf-8"),
+        f"zhuoke-v1:{job_id}".encode(),
     )
     return {
         "ephemeral_server_pubkey_b64": base64.b64encode(
@@ -155,7 +155,9 @@ def test_signal_bundle_accuracy_negative_risk_posture_and_entity_slots() -> None
     # 严守零泄密红线：真名、金额、人民币符号绝不出网
     assert "华东碳酸饮料线" not in wire
     assert "城东大润发连锁店" not in wire
-    assert "52.18" not in wire and "¥" not in wire and "￥" not in wire
+    assert "52.18" not in wire
+    assert "¥" not in wire
+    assert "￥" not in wire
 
     assert packet["business_posture"] == "declining"
     assert packet["followup_focus"] == "sku_drilldown"

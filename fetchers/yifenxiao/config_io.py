@@ -9,18 +9,18 @@
 
 from __future__ import annotations
 
-
-import sys as _smb_sys
-from pathlib import Path as _smb_Path
-_smb_shared = _smb_Path(__file__).resolve().parent.parent / '_shared'
-if _smb_shared.is_dir() and str(_smb_shared) not in _smb_sys.path:
-    _smb_sys.path.insert(0, str(_smb_shared))
-
+import contextlib
 import json
 import os
 import shutil
+import sys as _smb_sys
 from datetime import datetime
 from pathlib import Path
+from typing import Any
+
+_smb_shared = Path(__file__).resolve().parent.parent / '_shared'
+if _smb_shared.is_dir() and str(_smb_shared) not in _smb_sys.path:
+    _smb_sys.path.insert(0, str(_smb_shared))
 
 # 日志轮转默认阈值
 DEFAULT_MAX_BYTES = 10 * 1024 * 1024  # 10MB
@@ -39,11 +39,9 @@ def atomic_write_text(path: str | Path, text: str, encoding: str = "utf-8") -> N
     with open(tmp, "w", encoding=encoding, newline="") as f:
         f.write(text)
         f.flush()
-        try:
+        # 某些文件系统（如网络盘）不支持 fsync，忽略而非崩
+        with contextlib.suppress(OSError):
             os.fsync(f.fileno())
-        except OSError:
-            # 某些文件系统（如网络盘）不支持 fsync，忽略而非崩
-            pass
     os.replace(tmp, path)
 
 
@@ -57,7 +55,7 @@ def backup_existing(path: str | Path, suffix_fmt: str = ".bak.%Y%m%d_%H%M%S") ->
     return str(bak)
 
 
-def load_json_safe(path: str | Path, on_corrupt: str = "fail") -> dict:
+def load_json_safe(path: str | Path, on_corrupt: str = "fail") -> dict[str, Any]:
     """安全读 JSON。
 
     - 文件不存在：返回 {}（用于首次新建场景）。
@@ -73,8 +71,11 @@ def load_json_safe(path: str | Path, on_corrupt: str = "fail") -> dict:
     if not path.exists():
         return {}
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            raise ValueError(f"期望 JSON 对象，实际为 {type(loaded).__name__}")
+        return dict(loaded)
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
         if on_corrupt == "empty":
             return {}
         bak = backup_existing(path, suffix_fmt=".corrupt.%Y%m%d_%H%M%S")
@@ -105,21 +106,15 @@ def rotate_if_needed(
     # 先删掉最旧的那份（腾出 .keep 的位置）
     oldest = path.with_name(f"{path.name}.{keep}")
     if oldest.exists():
-        try:
+        with contextlib.suppress(OSError):
             oldest.unlink()
-        except OSError:
-            pass
     # 从 keep-1 往前推：.{keep-1} → .{keep}，…，.1 → .2
     for i in range(keep - 1, 0, -1):
         src = path.with_name(f"{path.name}.{i}")
         if src.exists():
-            try:
+            with contextlib.suppress(OSError):
                 os.replace(src, path.with_name(f"{path.name}.{i + 1}"))
-            except OSError:
-                pass
     # 最后：原文件 → .1（此时 .1 位置已空）
-    try:
+    with contextlib.suppress(OSError):
         os.replace(path, path.with_name(f"{path.name}.1"))
-    except OSError:
-        pass
     return True

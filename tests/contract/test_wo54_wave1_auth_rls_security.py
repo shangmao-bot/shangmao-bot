@@ -443,7 +443,8 @@ def test_zero_egress_blocks_updater_http_network_probe_and_keeps_local_install(
     probe = check_remote_https_connectivity(
         "https://example.com", tenant_id="t-egress", config_dir=tmp_path
     )
-    assert probe["ok"] is False and "零外传" in probe["message"]
+    assert probe["ok"] is False
+    assert "零外传" in probe["message"]
 
     app = create_app(
         config_dir=tmp_path,
@@ -493,7 +494,8 @@ def test_zero_egress_tenant_lock_direct_dir_and_updater_block(
     probe = check_remote_https_connectivity(
         "https://bot.example.com", tenant_id=tid, config_dir=tmp_path
     )
-    assert probe["ok"] is False and "零外传" in probe["message"]
+    assert probe["ok"] is False
+    assert "零外传" in probe["message"]
     app = create_app(config_dir=tmp_path, local_identity=(tid, "boss-1", "boss"))
     headers = {**_CSRF, "Authorization": "Basic " + base64.b64encode(
         f"boss-1:{_LOCAL_PW}".encode()
@@ -694,7 +696,8 @@ def test_safety_floor_disclosures_are_sanitized_for_ops_and_scm() -> None:
     assert any("按岗位权限" in d for d in ops.disclosures)
     scm = sanitize_safety_floor_for_role(report, "scm")
     scm_text = " ".join(scm.disclosures)
-    assert "PAY-SECRET-1" not in scm_text and "6,000.00" not in scm_text
+    assert "PAY-SECRET-1" not in scm_text
+    assert "6,000.00" not in scm_text
     assert sanitize_safety_floor_for_role(report, "boss") is report
     with pytest.raises(PermissionError):
         sanitize_safety_floor_for_role(report, "sales")
@@ -726,11 +729,13 @@ def test_sanitize_today_actions_shared_rule_for_sales_ops_and_finance() -> None:
     sales = sanitize_today_actions_for_non_finance(payload, "sales")
     assert len(sales["items"]) == 1
     sales_item = sales["items"][0]
-    assert "amount_cents" not in sales_item and "unit_cost_cents" not in sales_item
+    assert "amount_cents" not in sales_item
+    assert "unit_cost_cents" not in sales_item
     assert sales_item["detail"] == SALES_SAFE_TODO_DETAIL
     assert "1000" not in sales_item["title"]
     ops = sanitize_today_actions_for_non_finance(payload, "ops")
-    assert len(ops["items"]) == 1 and "amount_cents" not in ops["items"][0]
+    assert len(ops["items"]) == 1
+    assert "amount_cents" not in ops["items"][0]
     assert "5000" not in ops["items"][0]["detail"]
     assert ops["items"][0]["detail"] != payload["items"][0]["detail"]
     boss = sanitize_today_actions_for_non_finance(payload, "boss")
@@ -780,7 +785,7 @@ def test_snapshot_effective_unit_cost_sql_semantics(admin_engine) -> None:
     assert "book_value_cents::numeric / s.on_hand" in expr
     assert "s.cost_source IS NULL" in expr
     assert "s.cost_source IN ('missing', 'conflict') THEN NULL" in lot_expr
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="必须是合法 SQL 别名标识符"):
         snapshot_effective_unit_cost_sql("s; drop", "p")
 
 
@@ -789,7 +794,8 @@ def test_resolve_tenant_v2_runtime_priority_and_path_fence(tmp_path: Path) -> No
     root = tmp_path
     _write_lock(root / tid, tid, cloud=True)
     ctx, used = resolve_tenant_v2_runtime(root, tid)
-    assert ctx is not None and used == root / tid
+    assert ctx is not None
+    assert used == root / tid
     assert ctx.is_pure_on_premise is False
 
     import shutil
@@ -797,21 +803,24 @@ def test_resolve_tenant_v2_runtime_priority_and_path_fence(tmp_path: Path) -> No
     shutil.rmtree(root / tid)
     _write_lock(root / "tenants" / tid, tid, cloud=True)
     ctx2, used2 = resolve_tenant_v2_runtime(root, tid)
-    assert ctx2 is not None and used2 == root / "tenants" / tid
+    assert ctx2 is not None
+    assert used2 == root / "tenants" / tid
 
     shutil.rmtree(root / "tenants" / tid)
     _write_lock(root / "customers" / tid, tid, cloud=True)
     ctx3, used3 = resolve_tenant_v2_runtime(root, tid)
-    assert ctx3 is not None and used3 == root / "customers" / tid
+    assert ctx3 is not None
+    assert used3 == root / "customers" / tid
 
     shutil.rmtree(root / "customers" / tid)
     _write_lock(root, tid, cloud=True)
     ctx4, used4 = resolve_tenant_v2_runtime(root, tid)
-    assert ctx4 is not None and used4 == root
+    assert ctx4 is not None
+    assert used4 == root
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="疑似路径穿越"):
         resolve_tenant_v2_runtime(root, "../evil")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="疑似路径穿越"):
         resolve_tenant_v2_runtime(root, "t/../../evil")
 
 
@@ -1625,7 +1634,8 @@ def test_p2_w1_6_unified_lock_priority_and_dotted_tenant_id(tmp_path: Path) -> N
     write_lock_file(c_remote, r_dir)
 
     rt, matched_dir = resolve_tenant_v2_runtime(tmp_path, tid)
-    assert rt is not None and rt.is_pure_on_premise is True
+    assert rt is not None
+    assert rt.is_pure_on_premise is True
     assert matched_dir == t_dir.resolve()
     assert check_zero_egress_status(tid, tmp_path).tenant_v2_locked is True
 

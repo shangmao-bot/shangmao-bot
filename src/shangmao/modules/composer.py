@@ -27,9 +27,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from shangmao.api.cockpit_auth import BOSS_ADMIN_ROLES, ViewerContext
 from shangmao.api.cockpit_queries import CockpitFilters
-from shangmao.api.cockpit_schemas import ModuleDescriptor
+from shangmao.auth.viewer import BOSS_ADMIN_ROLES, ViewerContext
 from shangmao.config import config_directory
 from shangmao.llm.gateway import GatewayError, LLMGateway
 from shangmao.modules.catalog import DATASET_CATALOG, list_datasets_for_role
@@ -57,6 +56,7 @@ from shangmao.modules.spec import (
     VisibilityScope,
 )
 from shangmao.remote_brain.client import _env_flag_enabled
+from shangmao.schemas.cockpit import ModuleDescriptor
 from shangmao.security.egress import (
     DataEgressGuard,
     EgressContext,

@@ -2481,7 +2481,7 @@ def _returns_covered(session: Session, tenant_id: str, start: date, end: date) -
         ),
         {"t": tenant_id, "d0": start, "d1": end},
     )
-    return covered == (end - start).days
+    return bool(covered == (end - start).days)
 
 
 def diagnose_hidden_churn_from_db(

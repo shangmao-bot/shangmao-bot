@@ -9,25 +9,25 @@
 
 from __future__ import annotations
 
-import sys as _smb_sys
-from pathlib import Path as _smb_Path
-
-_smb_shared = _smb_Path(__file__).resolve().parent.parent / "_shared"
-if _smb_shared.is_dir() and str(_smb_shared) not in _smb_sys.path:
-    _smb_sys.path.insert(0, str(_smb_shared))
-
 import argparse
 import http.cookiejar
 import json
 import os
 import ssl
 import sys
+import sys as _smb_sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from pathlib import Path as _smb_Path
+from typing import Any
 from urllib import error, parse, request
 from urllib.parse import parse_qs, urljoin, urlparse
 
-from readonly_guard import redact_secrets, write_secure_json
+_smb_shared = _smb_Path(__file__).resolve().parent.parent / "_shared"
+if _smb_shared.is_dir() and str(_smb_shared) not in _smb_sys.path:
+    _smb_sys.path.insert(0, str(_smb_shared))
+
+from readonly_guard import redact_secrets, write_secure_json  # noqa: E402
 
 PASSPORT_HOST = "https://www.fengchi360.com"
 LOGIN_URL = f"{PASSPORT_HOST}/account/Auth"
@@ -61,7 +61,7 @@ def safe_filename(name: str) -> str:
     return out or "dealer"
 
 
-def parse_dzurl(dzurl: str) -> dict:
+def parse_dzurl(dzurl: str) -> dict[str, Any]:
     if not dzurl:
         return {}
     abs_url = urljoin(PASSPORT_HOST, dzurl)
@@ -75,7 +75,7 @@ def parse_dzurl(dzurl: str) -> dict:
     }
 
 
-def fetch_fengchi_session(phone: str, password: str, login_type: int = 1) -> dict:
+def fetch_fengchi_session(phone: str, password: str, login_type: int = 1) -> dict[str, Any]:
     """纯标准库直连 POST /account/Auth 获取只读会话令牌。"""
     jar = http.cookiejar.CookieJar()
     opener = request.build_opener(
@@ -137,7 +137,7 @@ def fetch_fengchi_session(phone: str, password: str, login_type: int = 1) -> dic
         raise RuntimeError(f"登录失败：{msg} {hint}")
 
     cookies = []
-    key_cookies = {k: "" for k in KEY_COOKIE_NAMES}
+    key_cookies = dict.fromkeys(KEY_COOKIE_NAMES, "")
     for c in jar:
         cookies.append(
             {
@@ -174,7 +174,7 @@ def fetch_fengchi_session(phone: str, password: str, login_type: int = 1) -> dic
     }
 
 
-def build_config(result: dict, company_label: str) -> dict:
+def build_config(result: dict[str, Any], company_label: str) -> dict[str, Any]:
     cd = result.get("companydata") or {}
     dz = result.get("dzurl_parsed") or {}
     dz_params = dz.get("params") or {}

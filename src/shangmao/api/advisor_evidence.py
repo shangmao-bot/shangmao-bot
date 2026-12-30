@@ -272,7 +272,7 @@ def _collect_row_names(row: Mapping[str, Any], *extra: str) -> tuple[str, ...]:
                         if len(vs) >= 4 and vs not in variants:
                             variants.append(vs)
         expanded_variants = list(variants)
-        for v in list(variants):
+        for v in variants:
             if "*" in v:
                 expanded_variants.append(v.replace("*", "×"))
             if "×" in v:
@@ -871,7 +871,7 @@ class EvidenceRegistry:
                 for item in node:
                     if isinstance(item, Mapping) and item.get("sku") not in (None, ""):
                         sku_rows.setdefault(str(item["sku"]), []).append(item)
-                for _sku_key, rows_for_sku in sku_rows.items():
+                for rows_for_sku in sku_rows.values():
                     e_dim, e_key, e_names = _entity_from_row(rows_for_sku[0], f"{path}[0]")
                     if e_dim != "unknown":
                         cnt_val = Decimal(len(rows_for_sku))

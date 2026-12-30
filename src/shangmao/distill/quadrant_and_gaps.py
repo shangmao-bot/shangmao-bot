@@ -515,16 +515,6 @@ def _nonfinancial_quadrant(coverage_pct: float, repurchase_pct: float) -> str:
     return "volume_traffic"
 
 
-def _peer_avg_qty(
-    pid: int, peers: list[int], store_product_qty: dict[int, dict[int, Decimal]]
-) -> Decimal:
-    total = sum(
-        (store_product_qty.get(p, {}).get(pid, Decimal("0")) for p in peers),
-        Decimal("0"),
-    )
-    return total / Decimal(len(peers))
-
-
 def compute_distill_insights(
     session: Session,
     viewer: ViewerContext,
@@ -568,6 +558,13 @@ def compute_distill_insights(
         session, tenant_id, period_start, period_end, sales, returns, cost_enabled, has_return_kind,
     )
 
+    # 预聚合全盘单品复购门店数（O(已购店×品)，避免在单品循环中反复全扫所有门店）
+    global_repurchase_cust: dict[int, int] = {}
+    for pdict in store_product_days.values():
+        for p_id, p_days in pdict.items():
+            if p_days >= 2:
+                global_repurchase_cust[p_id] = global_repurchase_cust.get(p_id, 0) + 1
+
     # ---- 四象限：财务岗按净毛利分档，非财务岗纯箱数铺市/复购分档 ----
     quadrants: list[dict[str, Any]] = []
     for pid, srow in sales.items():
@@ -581,11 +578,7 @@ def compute_distill_insights(
 
         cust_cnt = int(srow["customer_cnt"])
         coverage_pct = _pct(Decimal(cust_cnt), Decimal(total_stores))
-        repurchase_cust = sum(
-            1
-            for _cid, pdict in store_product_days.items()
-            if pdict.get(pid, 0) >= 2
-        )
+        repurchase_cust = global_repurchase_cust.get(pid, 0)
         repurchase_pct = _pct(Decimal(repurchase_cust), Decimal(cust_cnt))
 
         excluded = pid in excluded_products
@@ -662,10 +655,72 @@ def compute_distill_insights(
             if nm is not None and cost_enabled:
                 unit_margin[pid] = Decimal(nm) / qty if qty > 0 else Decimal("0")
 
-    # ---- Leave-One-Out 同商圈 × 同业态缺口测算 ----
+    # ---- Leave-One-Out 同商圈 × 同业态缺口测算（按同群预聚合，复杂度 O(店×已购品)） ----
     overdue: set[int] = (
         _overdue_customers(session, tenant_id, as_of_date) if include_financial else set()
     )
+    cohorts: dict[tuple[str, str], list[int]] = {}
+    for cid, prof in profiles.items():
+        route = prof.get("route_name")
+        if not route:
+            continue
+        cohorts.setdefault((prof["category_group"], route), []).append(cid)
+
+    # 预聚合每个同群下每个可推荐商品的购买店数、复购店数与销量和：
+    # 对于「本店未购 pid」的 Leave-One-Out 场景，本店对同群该品计数与销量贡献恒为 0，
+    # 故 peers 集合上的 bought / repurchased / sum_qty 与全同群预聚合值逐位精确等价！
+    cohort_hot_candidates: dict[
+        tuple[str, str], list[tuple[int, dict[str, Any], Decimal]]
+    ] = {}
+    for ckey, cids in cohorts.items():
+        n_peers = len(cids) - 1
+        if n_peers <= 0:
+            continue
+        bought_cnt: dict[int, int] = {}
+        repurch_cnt: dict[int, int] = {}
+        qty_sum: dict[int, Decimal] = {}
+        for scid in cids:
+            pdays = store_product_days.get(scid)
+            if pdays:
+                for pid, days in pdays.items():
+                    if pid in recommendable and pid in meta:
+                        bought_cnt[pid] = bought_cnt.get(pid, 0) + 1
+                        if days >= 2:
+                            repurch_cnt[pid] = repurch_cnt.get(pid, 0) + 1
+            pqtys = store_product_qty.get(scid)
+            if pqtys:
+                for pid, qty_val in pqtys.items():
+                    if pid in recommendable and pid in meta:
+                        qty_sum[pid] = qty_sum.get(pid, Decimal("0")) + qty_val
+        n_peers_dec = Decimal(n_peers)
+        hot_list: list[tuple[int, dict[str, Any], Decimal]] = []
+        for pid, bought in bought_cnt.items():
+            coverage_pct = _pct(Decimal(bought), n_peers_dec)
+            if coverage_pct < float(_HIGH_COVERAGE_PCT):
+                continue
+            repurchased = repurch_cnt.get(pid, 0)
+            repurchase_pct = _pct(Decimal(repurchased), Decimal(bought))
+            avg_qty = qty_sum.get(pid, Decimal("0")) / n_peers_dec
+            hot_list.append(
+                (
+                    pid,
+                    {
+                        "product_id": pid,
+                        "name": meta[pid]["name"],
+                        "peer_coverage_pct": coverage_pct,
+                        "peer_repurchase_pct": repurchase_pct,
+                        "tier_label": (
+                            "高覆盖高复购" if repurchase_pct >= 40.0 else "同群热销待补"
+                        ),
+                    },
+                    avg_qty,
+                )
+            )
+        hot_list.sort(
+            key=lambda x: (-x[1]["peer_coverage_pct"], -x[1]["peer_repurchase_pct"])
+        )
+        cohort_hot_candidates[ckey] = hot_list
+
     peer_gaps: list[dict[str, Any]] = []
     gap_by_cid: dict[int, dict[str, Any]] = {}
     for cid, prof in profiles.items():
@@ -673,57 +728,28 @@ def compute_distill_insights(
         route = prof.get("route_name")
         if not route:
             continue
-        own_products = set(store_product_days.get(cid, {}).keys())
-        peers = [
-            p
-            for p, q in profiles.items()
-            if p != cid and q["category_group"] == group and q.get("route_name") == route
-        ]
-        if not peers:
+        ckey = (group, route)
+        cohort_hot = cohort_hot_candidates.get(ckey)
+        if cohort_hot is None:
             continue
+        own_products = store_product_days.get(cid, {})
         gap_items: list[dict[str, Any]] = []
-        for pid in recommendable - own_products:
-            if pid not in meta:
+        gap_avg_qtys: list[tuple[int, Decimal]] = []
+        for pid, item_tmpl, avg_qty in cohort_hot:
+            if pid in own_products:
                 continue
-            bought = sum(1 for p in peers if pid in store_product_days.get(p, {}))
-            repurchased = sum(
-                1
-                for p in peers
-                if store_product_days.get(p, {}).get(pid, 0) >= 2
-            )
-            coverage_pct = _pct(Decimal(bought), Decimal(len(peers)))
-            repurchase_pct = _pct(Decimal(repurchased), Decimal(bought))
-            if coverage_pct < float(_HIGH_COVERAGE_PCT):
-                continue
-            gap_items.append(
-                {
-                    "product_id": pid,
-                    "name": meta[pid]["name"],
-                    "peer_coverage_pct": coverage_pct,
-                    "peer_repurchase_pct": repurchase_pct,
-                    "tier_label": (
-                        "高覆盖高复购" if repurchase_pct >= 40.0 else "同群热销待补"
-                    ),
-                }
-            )
-        gap_items.sort(key=lambda g: (-g["peer_coverage_pct"], -g["peer_repurchase_pct"]))
+            gap_items.append(dict(item_tmpl))
+            gap_avg_qtys.append((pid, avg_qty))
         blocked = cid in overdue
         names = ", ".join(g["name"] for g in ([] if blocked else gap_items[:3]))
         boxes: float | None = None
         if gap_items and not blocked:
-            total_boxes = sum(
-                (_peer_avg_qty(g["product_id"], peers, store_product_qty) for g in gap_items),
-                Decimal("0"),
-            )
+            total_boxes = sum((q for _pid, q in gap_avg_qtys), Decimal("0"))
             boxes = float(total_boxes.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
         gp: int | None = None
         if include_financial and cost_enabled and gap_items and not blocked:
             total_gp = sum(
-                (
-                    _peer_avg_qty(g["product_id"], peers, store_product_qty)
-                    * unit_margin[g["product_id"]]
-                    for g in gap_items
-                ),
+                (q * unit_margin[pid] for pid, q in gap_avg_qtys),
                 Decimal("0"),
             )
             gp = round_cents_decimal(total_gp)

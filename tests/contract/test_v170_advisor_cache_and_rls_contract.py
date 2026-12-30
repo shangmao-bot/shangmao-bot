@@ -406,7 +406,8 @@ def test_0034_sync_batches_import_epoch_invalidates_cache(admin_engine, app_engi
 
     with rls_session(tid, uid, "boss", engine=app_engine) as s:
         ep1 = cloud_advisor.get_data_import_epoch(s, tid)
-        assert ep1 != ep0 and ep1.endswith(":1"), f"sync_batches 变更未触发 epoch 更新: {ep1}"
+        assert ep1 != ep0, f"sync_batches 变更未触发 epoch 更新: {ep1}"
+        assert ep1.endswith(":1"), f"epoch 版本号异常: {ep1}"
         assert (
             cloud_advisor.lookup_cloud_advisor_cache(
                 s,

@@ -23,14 +23,19 @@ def test_effective_previews_exclude_both_sides_but_preserve_the_raw_receipt(tmp_
     assert before == {p.name: p.read_bytes() for p in source.iterdir()}
     report = json.loads((out / "reconciliation.json").read_bytes(), parse_float=Decimal)
     totals = report["period_sum"]
-    assert totals["sales_count"] == 5 and totals["effective_rows"] == 3
+    assert totals["sales_count"] == 5
+    assert totals["effective_rows"] == 3
     assert Decimal(totals["effective_sales"]) == 100
     assert Decimal(totals["effective_returns"]) == 10
-    assert Decimal(totals["net_sales"]) == 90 and Decimal(totals["net_cost"]) == 57
-    assert totals["final_profit"] is None and report["release"] is False
+    assert Decimal(totals["net_sales"]) == 90
+    assert Decimal(totals["net_cost"]) == 57
+    assert totals["final_profit"] is None
+    assert report["release"] is False
     folder = out / demo.MONTH
     summary = json.loads((folder / "summary.json").read_bytes())
-    assert summary["effective_only"] and summary["source_rows"] == 5 and summary["rows"] == 3
+    assert summary["effective_only"]
+    assert summary["source_rows"] == 5
+    assert summary["rows"] == 3
     with (folder / "sales.csv").open(encoding="utf-8-sig", newline="") as f:
         lines = list(csv.DictReader(f))
     assert sorted(Decimal(x["amount"]) for x in lines) == [-10, 0, 100]
@@ -56,9 +61,11 @@ def test_reversing_a_return_is_not_a_new_sale():
     }
     result = rec.reversals([row("01"), original, reverse, row("29")])
     assert result["effective_rows"] == 2
-    assert result["effective_sales"] == 100 and result["effective_returns"] == 10
+    assert result["effective_sales"] == 100
+    assert result["effective_returns"] == 10
     foreign = rec.reversals([original, dict(reverse, customerCode="OTHER")])
-    assert foreign["effective_sales"] is None and foreign["effective_returns"] is None
+    assert foreign["effective_sales"] is None
+    assert foreign["effective_returns"] is None
 
 
 def test_unpaired_reversal_never_becomes_zero_or_a_valid_import(tmp_path):

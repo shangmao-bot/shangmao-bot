@@ -3,14 +3,9 @@
 
 from __future__ import annotations
 
-import sys as _smb_sys
-from pathlib import Path as _smb_Path
-
-_smb_shared = _smb_Path(__file__).resolve().parent.parent / "_shared"
-if _smb_shared.is_dir() and str(_smb_shared) not in _smb_sys.path:
-    _smb_sys.path.insert(0, str(_smb_shared))
-
 import argparse
+import contextlib
+import importlib
 import json
 import os
 import shutil
@@ -20,7 +15,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from readonly_guard import (
+_smb_shared = Path(__file__).resolve().parent.parent / "_shared"
+if _smb_shared.is_dir() and str(_smb_shared) not in sys.path:
+    sys.path.insert(0, str(_smb_shared))
+
+from readonly_guard import (  # noqa: E402
     is_readonly_request,
     redact_secrets,
     validate_http_url,
@@ -68,7 +67,7 @@ def collect_session(
     business_wait_sec: int,
     headed: bool,
 ) -> dict[str, Any]:
-    from playwright.sync_api import sync_playwright  # type: ignore[import-not-found]
+    from playwright.sync_api import sync_playwright
 
     result: dict[str, Any] = {
         "ok": False,
@@ -168,10 +167,8 @@ def collect_session(
                 pass_loc.fill(password)
                 cb = page.locator('input[type="checkbox"]').first
                 if cb.count():
-                    try:
+                    with contextlib.suppress(Exception):
                         cb.check(timeout=1500)
-                    except Exception:
-                        pass
                 btn = page.locator('button:has-text("登录"), button:has-text("登 录")').first
                 if btn.count():
                     btn.click()
@@ -181,14 +178,13 @@ def collect_session(
                 result["errors"].append("未识别到账号密码输入框")
 
             page.wait_for_timeout(max(1, wait_sec) * 1000)
-            try:
+            with contextlib.suppress(Exception):
                 page.goto(app_home, wait_until="domcontentloaded", timeout=60000)
-            except Exception:
-                pass
             page.wait_for_timeout(6000)
             if business_wait_sec > 0:
                 print(
-                    "[好业财登录] 请在浏览器窗口中依次点开销售、库存、客户菜单以捕获只读查询接口...",
+                    "[好业财登录] 请在浏览器窗口中依次点开销售、库存、客户菜单"
+                    "以捕获只读查询接口...",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -197,17 +193,19 @@ def collect_session(
             result["finalUrl"] = page.url
             result["title"] = page.title()
             result["cookies"] = list(context.cookies())
-            try:
+            with contextlib.suppress(Exception):
                 result["storage"] = page.evaluate(
                     """() => {
                         const ls = {}, ss = {};
-                        for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); ls[k] = localStorage.getItem(k); }
-                        for (let i = 0; i < sessionStorage.length; i++) { const k = sessionStorage.key(i); ss[k] = sessionStorage.getItem(k); }
+                        for (let i = 0; i < localStorage.length; i++) {
+                            const k = localStorage.key(i); ls[k] = localStorage.getItem(k);
+                        }
+                        for (let i = 0; i < sessionStorage.length; i++) {
+                            const k = sessionStorage.key(i); ss[k] = sessionStorage.getItem(k);
+                        }
                         return { ls, ss };
                     }"""
                 )
-            except Exception:
-                pass
             result["apiHits"] = api_hits[:300]
             cookie_names = {c.get("name") for c in result["cookies"]}
             has_session = bool({"SESSION", "ciarest", "CID"} & cookie_names)
@@ -218,10 +216,8 @@ def collect_session(
             result["ok"] = has_session or has_user_api
             return result
         finally:
-            try:
+            with contextlib.suppress(Exception):
                 browser.close()
-            except Exception:
-                pass
 
 
 def pick_cookie_map(cookies: list[dict[str, Any]]) -> dict[str, str]:
@@ -237,11 +233,41 @@ def pick_cookie_map(cookies: list[dict[str, Any]]) -> dict[str, str]:
 def infer_kind(url: str, keys: list[str], record_path: str) -> str:
     hay = " ".join([url, record_path] + [str(k) for k in keys]).lower()
     scores = {
-        "sales": sum(x in hay for x in ("sale", "sales", "order", "voucher", "bill", "amount", "gross", "销售", "订单", "销货", "出库", "毛利")),
-        "inventory": sum(x in hay for x in ("stock", "warehouse", "onhand", "quantityonhand", "existingquantity", "库存", "仓库", "现存")),
-        "stores": sum(x in hay for x in ("customer", "consumer", "client", "partner", "store", "member", "客户", "门店", "往来", "会员")),
-        "products": sum(x in hay for x in ("product", "goods", "sku", "barcode", "inventoryclass", "brand", "商品", "存货", "货品", "条码")),
-        "staff": sum(x in hay for x in ("staff", "employee", "person", "salesman", "operator", "user", "业务员", "员工", "人员")),
+        "sales": sum(
+            x in hay
+            for x in (
+                "sale", "sales", "order", "voucher", "bill", "amount", "gross",
+                "销售", "订单", "销货", "出库", "毛利",
+            )
+        ),
+        "inventory": sum(
+            x in hay
+            for x in (
+                "stock", "warehouse", "onhand", "quantityonhand", "existingquantity",
+                "库存", "仓库", "现存",
+            )
+        ),
+        "stores": sum(
+            x in hay
+            for x in (
+                "customer", "consumer", "client", "partner", "store", "member",
+                "客户", "门店", "往来", "会员",
+            )
+        ),
+        "products": sum(
+            x in hay
+            for x in (
+                "product", "goods", "sku", "barcode", "inventoryclass", "brand",
+                "商品", "存货", "货品", "条码",
+            )
+        ),
+        "staff": sum(
+            x in hay
+            for x in (
+                "staff", "employee", "person", "salesman", "operator", "user",
+                "业务员", "员工", "人员",
+            )
+        ),
     }
     kind, score = max(scores.items(), key=lambda x: x[1])
     return kind if score else "unknown"
@@ -255,7 +281,9 @@ def select_api_candidates(api_hits: list[dict[str, Any]]) -> list[dict[str, Any]
         method = str(hit.get("method") or "GET").upper()
         if hit.get("status") != 200 or "/gw/api/v1/" not in url:
             continue
-        ro_ok, _ = is_readonly_request(url, method, allowed_hosts=("chanjet.com",), allow_http=False)
+        ro_ok, _ = is_readonly_request(
+            url, method, allowed_hosts=("chanjet.com",), allow_http=False
+        )
         if not ro_ok:
             continue
         key = (method, url, str(hit.get("postData") or ""))
@@ -290,7 +318,11 @@ def build_exports(candidates: list[dict[str, Any]]) -> dict[str, Any]:
     exports: dict[str, Any] = {}
     for kind in ("sales", "inventory", "stores"):
         match = next(
-            (x for x in candidates if x.get("kind") == kind and int(x.get("sample_count") or 0) > 0),
+            (
+                x
+                for x in candidates
+                if x.get("kind") == kind and int(x.get("sample_count") or 0) > 0
+            ),
             None,
         )
         exports[kind] = {
@@ -422,7 +454,7 @@ def main() -> int:
     validate_http_url(args.app_home, allowed_hosts=("chanjet.com",), allow_http=False)
 
     try:
-        import playwright  # noqa: F401  # type: ignore[import-not-found]
+        importlib.import_module("playwright")
     except Exception:
         if os.environ.get("SMB_PW_BOOTSTRAPPED") == "1":
             print("❌ Playwright 启动失败，请确认本机已安装 Chrome/Edge", file=sys.stderr)
@@ -444,7 +476,10 @@ def main() -> int:
         return 2
 
     if not result.get("ok"):
-        print("❌ 未检测到有效好业财登录态（未写入配置），请加 --headed 完成验证后重试", file=sys.stderr)
+        print(
+            "❌ 未检测到有效好业财登录态（未写入配置），请加 --headed 完成验证后重试",
+            file=sys.stderr,
+        )
         return 1
 
     out_path = (

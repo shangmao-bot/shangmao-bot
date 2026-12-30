@@ -169,7 +169,8 @@ def test_final_02_signed_same_ticket_replay_cannot_follow_changed_instance(
     cfg_b = replace(_cfg(instance_id="inst-b"), activated_at="")
     ticket = _signed_ticket(signing_key, instance_id=None)
     first = _activate(ticket, tmp_path, cfg=cfg_a)
-    assert first.status == "active" and first.mcp_mounted is True
+    assert first.status == "active"
+    assert first.mcp_mounted is True
 
     with pytest.raises(CloudAdvisorError) as caught:
         _activate(ticket, tmp_path, cfg=cfg_b)
@@ -183,7 +184,8 @@ def test_final_02_signed_same_ticket_replay_cannot_follow_changed_instance(
     original = M.resolve_expert_membership_view(
         tenant_id=TID, cfg=cfg_a, config_dir=tmp_path, now_dt=NOW
     )
-    assert original.status == "active" and original.mcp_mounted is True
+    assert original.status == "active"
+    assert original.mcp_mounted is True
 
 
 def test_final_02_ticket_binding_is_checked_before_idempotent_return(
@@ -341,9 +343,11 @@ def test_final_04_roi_adapter_registers_campaign_review_and_pct(
     registered = registry.register_projection("get_roi_analysis", json.dumps(result), args)
     assert registered > 0
     roi = next(entry for entry in registry.entries if entry.metric_key == "roi_pct")
-    assert roi.entity_dim == "campaign" and roi.entity_key == "CAMP-ROI"
+    assert roi.entity_dim == "campaign"
+    assert roi.entity_key == "CAMP-ROI"
     assert roi.period == ("2026-11-06", "2026-11-08", "2026-11-08")
-    assert roi.unit == "percent" and roi.evidence_domain == "ledger_fact"
+    assert roi.unit == "percent"
+    assert roi.evidence_domain == "ledger_fact"
     investment = next(entry for entry in registry.entries if entry.metric_key == "investment_cents")
     assert investment.period == ("2026-11-01", "2026-11-05", "2026-11-08")
 
@@ -601,9 +605,11 @@ def test_final_08_remote_stream_stops_at_64kib_without_registering_content(
         config_dir=tmp_path,
         http_client=client,
     )
-    assert result is None and reason == "invalid_response"
+    assert result is None
+    assert reason == "invalid_response"
     assert consumed == [1, 2]
-    assert len(responses) == 1 and responses[0].is_closed
+    assert len(responses) == 1
+    assert responses[0].is_closed
     client.close()
 
 
@@ -830,7 +836,7 @@ def test_final_11_natural_segment_count_does_not_trigger_provenance_fallback(
 
 
 def test_final_11_structured_single_claim_keeps_800_character_limit() -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="at most 800 characters"):
         AdvisorClaim(text="超" * 801, claim_kind="hypothesis", evidence_refs=[])
 
 
@@ -973,7 +979,8 @@ def test_review2_04_cancel_after_slot_acquire_never_submits_side_effect(
         worker.join(1.0)
         assert not worker.is_alive()
         assert submit_calls == []
-        assert errors and isinstance(errors[0], (R._RequestCancelled, R._RequestDeadline))
+        assert errors
+        assert isinstance(errors[0], (R._RequestCancelled, R._RequestDeadline))
         for _ in range(R._REQUEST_STEP_MAX_TASKS):
             assert R._REQUEST_STEP_SLOTS.acquire(timeout=0.2)
             R._REQUEST_STEP_SLOTS.release()
@@ -1051,7 +1058,8 @@ def test_review3_02_cancel_between_second_check_and_submit_never_submits(
     assert not worker.is_alive()
     assert submit_calls == []
     assert real_calls == []
-    assert errors and isinstance(errors[0], R._RequestCancelled)
+    assert errors
+    assert isinstance(errors[0], R._RequestCancelled)
     _assert_step_resources_released()
 
 
@@ -1075,7 +1083,8 @@ def test_review3_02_cancel_after_submit_before_real_fn_never_executes(
     assert not worker.is_alive()
     assert submit_calls == ["submit"]
     assert real_calls == []
-    assert errors and isinstance(errors[0], R._RequestCancelled)
+    assert errors
+    assert isinstance(errors[0], R._RequestCancelled)
     _assert_step_resources_released()
 
 

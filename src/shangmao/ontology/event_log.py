@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
@@ -36,7 +36,7 @@ def _shanghai_date_from_iso(ts_str: str) -> str:
     try:
         dt = datetime.fromisoformat(raw)
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
+            dt = dt.replace(tzinfo=UTC)
         return dt.astimezone(_SHANGHAI_TZ).date().isoformat()
     except ValueError:
         return raw[:10]
@@ -82,7 +82,7 @@ class OntologyEvent(BaseModel):
     event_id: str = Field(default_factory=lambda: uuid.uuid4().hex)
     tenant_id: str = Field(min_length=1)
     event_type: EventType
-    occurred_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    occurred_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     actor: str = Field(min_length=1)
     evidence_ref: str = ""
     payload: dict[str, Any]

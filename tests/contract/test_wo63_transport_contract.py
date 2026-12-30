@@ -308,7 +308,8 @@ def test_same_request_id_stream_inflight_then_sync_waits_for_same_result(
             if sync_thread.is_alive() or sync_thread.ident is not None:
                 sync_thread.join(5.0)
 
-    assert not stream_thread.is_alive() and not sync_thread.is_alive()
+    assert not stream_thread.is_alive()
+    assert not sync_thread.is_alive()
     assert not isinstance(results["stream"], BaseException), results["stream"]
     assert not isinstance(results["sync"], BaseException), results["sync"]
     assert results["stream"].status_code == 200, results["stream"].text
@@ -376,20 +377,20 @@ def test_duplicate_inflight_streams_have_one_worker_and_bounded_waiters(
             assert owner.status_code == 200
             assert tool_entered.wait(2.0)
             try:
-                for _ in range(6):
-                    duplicate_responses.append(
-                        stack.enter_context(
-                            cli.stream(
-                                "POST", STREAM_PATH, params=QPARAMS, headers=hdrs, json=payload
-                            )
-                        )
+                duplicate_responses.extend(
+                    stack.enter_context(
+                        cli.stream("POST", STREAM_PATH, params=QPARAMS, headers=hdrs, json=payload)
                     )
+                    for _ in range(6)
+                )
             finally:
                 release_tool.set()
             streamed_bodies.append("".join(owner.iter_text()))
-            for response in duplicate_responses:
-                if response.status_code == 200:
-                    streamed_bodies.append("".join(response.iter_text()))
+            streamed_bodies.extend(
+                "".join(response.iter_text())
+                for response in duplicate_responses
+                if response.status_code == 200
+            )
             replayed = cli.post(STREAM_PATH, params=QPARAMS, headers=hdrs, json=payload)
             assert replayed.status_code == 200, replayed.text
             streamed_bodies.append(replayed.text)

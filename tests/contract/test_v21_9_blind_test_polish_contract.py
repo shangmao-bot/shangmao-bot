@@ -342,7 +342,8 @@ def test_v219_cwd_independent_migrations_users_list_default_and_openpyxl_quiet(
     cfg = build_alembic_config()
     assert Path(str(cfg.get_main_option("script_location"))).is_dir()
     head = get_head_revision()
-    assert head is not None and len(head) >= 4
+    assert head is not None
+    assert len(head) >= 4
 
     # 2) 子进程在仓库外跑 smb db current --json 与 smb users list --json（不带 --tenant）
     tid = f"t_v219_cli_{uuid4().hex[:6]}"

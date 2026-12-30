@@ -317,7 +317,7 @@ def compute_krippendorff_alpha_nominal(
     marginal: Counter[str] = Counter()
     total_n = 0
 
-    for _item_id, rater_map in ratings_by_item.items():
+    for rater_map in ratings_by_item.values():
         vals = [str(v) for v in rater_map.values() if v is not None and str(v).strip()]
         m_u = len(vals)
         if m_u < 2:

@@ -19,6 +19,7 @@ from typing import Any
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
 from shangmao.api import advisor_harness as H
 from shangmao.api import output_verifier
@@ -564,7 +565,8 @@ def test_harness_settings_default_off_consent_required_and_private_atomic_write(
     assert not (tmp_path / "byok").exists(), "拒绝开启时不得落盘"
 
     saved = H.save_harness_settings(TID, True, True, "u_boss", tmp_path)
-    assert saved.enabled and saved.plaintext_consent
+    assert saved.enabled
+    assert saved.plaintext_consent
     assert saved.accepted_by == "u_boss"
     assert saved.consent_accepted_at.startswith("20")
     path = tmp_path / "byok" / f"{TID}_harness.json"
@@ -572,7 +574,8 @@ def test_harness_settings_default_off_consent_required_and_private_atomic_write(
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
     data = json.loads(path.read_text(encoding="utf-8"))
-    assert data["tenant_id"] == TID and data["enabled"] is True
+    assert data["tenant_id"] == TID
+    assert data["enabled"] is True
     assert data["consent_accepted_at"] == saved.consent_accepted_at
     assert not list(path.parent.glob("*.tmp")), "原子写不得残留临时文件"
 
@@ -645,7 +648,8 @@ def test_tool_specs_exactly_match_frozen_contract_names_and_params() -> None:
         assert spec.name == name
         assert tuple(spec.parameters) == params, name
         assert tuple(spec.kinds) == params, name
-        assert spec.label and spec.start_phrase.startswith("正在")
+        assert spec.label
+        assert spec.start_phrase.startswith("正在")
         payload = H._openai_tool_payload(spec)
         assert payload["type"] == "function"
         assert payload["function"]["name"] == name
@@ -658,7 +662,8 @@ def test_tool_specs_exactly_match_frozen_contract_names_and_params() -> None:
     assert H.ALL_TOOL_SPECS["search_entities"].required == ("query",)
     assert H.ALL_TOOL_SPECS["run_growth_meta_diagnosis"].required == ("query",)
     assert H.ALL_TOOL_SPECS["compare_periods_or_entities"].required == ("mode",)
-    assert H.MAX_TOOL_ROUNDS == 4 and H.MAX_TOOL_CALLS == 8
+    assert H.MAX_TOOL_ROUNDS == 4
+    assert H.MAX_TOOL_CALLS == 8
     assert H.TOOL_RESULT_MAX_CHARS == 8000
 
 
@@ -712,7 +717,8 @@ def test_tool_specs_match_real_mcp_toolset_signatures_and_envelopes() -> None:
     posture = H.ALL_TOOL_SPECS["run_growth_meta_diagnosis"].parameters["business_posture"]["enum"]
     assert posture == ["balanced", "defensive", "offensive", "unspecified"]
     posture_src = inspect.getsource(toolset_cls.run_growth_meta_diagnosis)
-    assert '"balanced": "balanced"' in posture_src and '"offensive": "offensive"' in posture_src
+    assert '"balanced": "balanced"' in posture_src
+    assert '"offensive": "offensive"' in posture_src
     entity_enum = H.ALL_TOOL_SPECS["search_entities"].parameters["entity_types"]["items"]["enum"]
     assert entity_enum == ["brands", "products", "categories", "customers", "regions"]
     assert set(entity_enum) == set(mcp_tools._VALID_ENTITY_TYPES)
@@ -733,7 +739,8 @@ def test_tool_specs_match_real_mcp_toolset_signatures_and_envelopes() -> None:
     assert "limit" not in H.ALL_TOOL_SPECS["get_today_actions"].parameters
     assert "doc_refs" not in H.ALL_TOOL_SPECS["get_cockpit_links"].parameters
     today_cap_src = inspect.getsource(toolset_cls.get_today_actions)
-    assert "daily_cap" in today_cap_src and "MAX_DAILY_PUSH_CAP" in today_cap_src
+    assert "daily_cap" in today_cap_src
+    assert "MAX_DAILY_PUSH_CAP" in today_cap_src
 
     # 真实 _wrap_envelope 结构解包：新 7 工具仅保留 data（不双写），旧 11 工具保持扁平展开
     viewer = make_viewer()
@@ -743,7 +750,8 @@ def test_tool_specs_match_real_mcp_toolset_signatures_and_envelopes() -> None:
         {"summary": {"returns_cents": 37427660}, "items": [1, 2]},
     )
     assert real["data"] == {"summary": {"returns_cents": 37427660}, "items": [1, 2]}
-    assert "summary" not in real and "items" not in real
+    assert "summary" not in real
+    assert "items" not in real
     real_legacy = mcp_tools._wrap_envelope(
         "get_inventory_and_expiry_alerts",
         viewer,
@@ -756,7 +764,8 @@ def test_tool_specs_match_real_mcp_toolset_signatures_and_envelopes() -> None:
     assert siblings == {}
     compact = json.loads(H._compact_tool_result(real))
     assert compact == {"data": {"summary": {"returns_cents": 37427660}, "items": [1, 2]}}
-    assert "viewer" not in compact and "caliber_notice" not in compact
+    assert "viewer" not in compact
+    assert "caliber_notice" not in compact
 
     # Track A 修复双写后的两种结构：新式仅 data、旧式扁平展开（含 overview 自带的 data 键）
     wrapped_only = {
@@ -811,7 +820,8 @@ def test_tool_specs_match_real_mcp_toolset_signatures_and_envelopes() -> None:
     gaps = H._detect_pending_gaps(
         [("get_inventory_and_expiry_alerts", flat_only, ())], finance=True
     )
-    assert gaps.expiry_missing_rows == 12 and gaps.core_missing == ()
+    assert gaps.expiry_missing_rows == 12
+    assert gaps.core_missing == ()
 
 
 @pytest.mark.parametrize(
@@ -885,7 +895,8 @@ def test_preflight_gate_reasons(monkeypatch: pytest.MonkeyPatch) -> None:
         byok_allow_loopback_under_zero_egress=True,
     )
     ok, why = H.evaluate_harness_preflight(**{**base, "cfg": ollama_cfg})
-    assert ok and why == "", "显式授权的本机 Ollama 回环在全局零外传下应豁免"
+    assert ok, "显式授权的本机 Ollama 回环在全局零外传下应豁免"
+    assert why == "", "显式授权的本机 Ollama 回环在全局零外传下应豁免"
     tenant_lock = EgressLockStatus(
         locked=True, reason="租户纯本地策略锁", global_env_locked=False, tenant_v2_locked=True
     )
@@ -920,8 +931,10 @@ def test_multi_round_orchestration_events_trace_and_evidence() -> None:
     events, toolset = run_events(replies, toolset=ts, seen=seen, chat_history=history)
     assert isinstance(toolset, FakeToolset)
     kinds = [ev["type"] for ev in events]
-    assert kinds[0] == "status" and kinds[-1] == "final"
-    assert kinds.count("tool_start") == 4 and kinds.count("tool_done") == 4
+    assert kinds[0] == "status"
+    assert kinds[-1] == "final"
+    assert kinds.count("tool_start") == 4
+    assert kinds.count("tool_done") == 4
     assert kinds.index("tool_start") < kinds.index("tool_done")
     assert "query_plan" not in kinds
     start_ev = events[1]
@@ -932,8 +945,10 @@ def test_multi_round_orchestration_events_trace_and_evidence() -> None:
         "message": "正在检索实体…",
     }
     done_ev = events[2]
-    assert done_ev["type"] == "tool_done" and done_ev["tool"] == "search_entities"
-    assert done_ev["ok"] is True and done_ev["duration_ms"] >= 0
+    assert done_ev["type"] == "tool_done"
+    assert done_ev["tool"] == "search_entities"
+    assert done_ev["ok"] is True
+    assert done_ev["duration_ms"] >= 0
     assert isinstance(done_ev["summary"], str)
 
     final = final_of(events)
@@ -942,7 +957,8 @@ def test_multi_round_orchestration_events_trace_and_evidence() -> None:
     assert final["reply"] == "本期净销售额 ¥11,987.90，退货率 12.5%，共 37 单。"
     assert final["bullets"] == ["12 行库存未维护效期，临期状态待核", "建议复核"]
     assert "自有大模型智能工具查账（deepseek-chat" in final["disclosure"]
-    assert "12 行库存未维护效期" in final["disclosure"] and "不代表 0 批" in final["disclosure"]
+    assert "12 行库存未维护效期" in final["disclosure"]
+    assert "不代表 0 批" in final["disclosure"]
     assert [t["tool"] for t in final["tool_trace"]] == [
         "search_entities",
         "get_company_overview",
@@ -958,7 +974,8 @@ def test_multi_round_orchestration_events_trace_and_evidence() -> None:
     assert final["metrics"] == []
     assert [d["doc_ref"] for d in final["doc_refs"]] == ["return:RET-TH2612070003"]
     assert final["doc_refs"][0]["doc_type"] == "return"
-    assert final["actions"] and all(a["kind"] == "tab" for a in final["actions"])
+    assert final["actions"]
+    assert all(a["kind"] == "tab" for a in final["actions"])
     assert len(final["actions"]) <= 4
     assert {a["target"] for a in final["actions"]} <= {
         "procurement",
@@ -982,7 +999,8 @@ def test_multi_round_orchestration_events_trace_and_evidence() -> None:
         "get_inventory_and_expiry_alerts",
         "get_returns_analysis",
     } <= {t["function"]["name"] for t in first["tools"]}
-    assert first["tool_choice"] == "auto" and first["stream"] is False
+    assert first["tool_choice"] == "auto"
+    assert first["stream"] is False
     assert first["model"] == "deepseek-chat"
     assert seen[0].headers["authorization"] == f"Bearer {FAKE_KEY}"
     roles = [m["role"] for m in first["messages"]]
@@ -997,7 +1015,8 @@ def test_multi_round_orchestration_events_trace_and_evidence() -> None:
     tool_msg = json.loads(c2_msg["content"])
     assert tool_msg["data"]["kpi"]["net_sales_yuan"] == "1.20万元（11,987.90元）"
     assert "net_sales_cents" not in tool_msg["data"]["kpi"]
-    assert "viewer" not in tool_msg and "caliber_notice" not in tool_msg
+    assert "viewer" not in tool_msg
+    assert "caliber_notice" not in tool_msg
 
 
 def test_run_advisor_harness_matches_public_stream_and_sse_frame_format() -> None:
@@ -1036,7 +1055,8 @@ def test_run_advisor_harness_matches_public_stream_and_sse_frame_format() -> Non
     assert H.format_sse_event({"message": "m"}).startswith("event: status\ndata: ")
     for ev in events:
         for line in H.format_sse_event(ev).splitlines():
-            assert not line.startswith("data:{") and "\n" not in line
+            assert not line.startswith("data:{")
+            assert "\n" not in line
 
 
 def test_duplicate_calls_are_cached_and_budget_forces_a_final_answer() -> None:
@@ -1135,7 +1155,8 @@ def test_prompt_injection_cannot_call_finance_tools_for_ops_and_sales() -> None:
     denied = json.loads(second["messages"][-4]["content"])
     assert denied == {"error": "permission_denied", "message": "当前岗位无权调用该工具"}
     offered = {t["function"]["name"] for t in json.loads(seen[0].content)["tools"]}
-    assert "get_company_overview" in offered and not (offered & FINANCE_ONLY)
+    assert "get_company_overview" in offered
+    assert not (offered & FINANCE_ONLY)
     # ops 的工具返回里不含财务 KPI，轨迹参数也不回显注入文本里的岗位禁词
     assert "毛利率" not in json.dumps(final["metrics"], ensure_ascii=False)
 
@@ -1170,7 +1191,8 @@ def test_trace_args_hide_role_forbidden_words_and_summaries_are_neutral() -> Non
         role="ops",
     )
     assert args["keyword"] == "(已隐藏)"
-    assert args["query"] == "王老吉" and args["top_n"] == 5
+    assert args["query"] == "王老吉"
+    assert args["top_n"] == 5
     assert args["entity_types"] == ["product", "brand"]
     assert H._safe_trace_args({"keyword": "毛利率"}, role="boss")["keyword"] == "毛利率"
     summary = H._tool_summary(payload=EXPIRY_GAP_PAYLOAD, error_code="")
@@ -1199,7 +1221,8 @@ def test_three_state_pending_guard_retries_once_then_accepts_pending_wording() -
     )
     final = final_of(events)
     assert final["engine_mode"] == "byok_harness"
-    assert "无临期" not in final["reply"] and not any("无临期" in b for b in final["bullets"])
+    assert "无临期" not in final["reply"]
+    assert not any("无临期" in b for b in final["bullets"])
     assert any("待核" in b for b in final["bullets"])
     assert "不代表 0 批" in final["disclosure"]
     assert len(seen) == 3, "WO-69 零额外重写轮次，直接子句级原位改写"
@@ -1215,7 +1238,8 @@ def test_three_state_pending_guard_filters_persistent_false_zero_claim() -> None
     )
     final = final_of(events)
     assert final["engine_mode"] == "byok_harness"
-    assert "无临期" not in final["reply"] and "0 批" not in final["reply"]
+    assert "无临期" not in final["reply"]
+    assert "0 批" not in final["reply"]
     assert "没有过期" not in final["reply"]
     assert final["reply"].startswith("本期订单 37 单。")
     assert "待核" in final["reply"]
@@ -1249,7 +1273,8 @@ def test_false_zero_wording_is_untouched_when_no_gap_or_with_legal_pending_wordi
     # 核心指标有真实值（哪怕就是 0）时，如实写 0 不算补 0
     grounded_zero = {"data": {"ar_summary": {"ar_balance_cents": 0, "customer_count": 3}}}
     gaps = H._detect_pending_gaps([("get_ar_and_fee_summary", grounded_zero, ())], finance=True)
-    assert gaps.core_missing == () and gaps.has_gap is False
+    assert gaps.core_missing == ()
+    assert gaps.has_gap is False
     assert H._false_zero_hits("应收余额 0 元，共 3 家客户。", gaps) == H._FalseZeroHits()
 
 
@@ -1263,7 +1288,8 @@ def test_pending_mention_elsewhere_cannot_exempt_false_zero_sentence() -> None:
     )
     final = final_of(events)
     assert final["engine_mode"] == "byok_harness"
-    assert "0 批" not in final["reply"] and not any("0 批" in b for b in final["bullets"])
+    assert "0 批" not in final["reply"]
+    assert not any("0 批" in b for b in final["bullets"])
     assert any("待核" in b for b in final["bullets"])
 
     events, _ = run_events(
@@ -1274,7 +1300,8 @@ def test_pending_mention_elsewhere_cannot_exempt_false_zero_sentence() -> None:
     )
     final = final_of(events)
     assert final["engine_mode"] == "byok_harness"
-    assert "没有过期" not in final["reply"] and "0 批" not in final["reply"]
+    assert "没有过期" not in final["reply"]
+    assert "0 批" not in final["reply"]
     assert not any("没有过期" in b or "0 批" in b for b in final["bullets"])
     assert "不代表 0 批" in final["disclosure"]
 
@@ -1292,7 +1319,8 @@ def test_pending_mention_elsewhere_cannot_exempt_false_zero_sentence() -> None:
         "合法的待核表达不得被误杀"
     )
     hits = H._false_zero_hits("库存无临期。\n- 建议复盘", gaps)
-    assert hits.sentences == frozenset({"库存无临期"}) and hits.clauses == frozenset()
+    assert hits.sentences == frozenset({"库存无临期"})
+    assert hits.clauses == frozenset()
     rewritten = H.bind_and_mask_text(
         "本期订单 37 单。库存无临期。\n- 建议复盘",
         H.EvidencePack(pending_reasons=["12 行库存未维护效期"]),
@@ -1300,7 +1328,8 @@ def test_pending_mention_elsewhere_cannot_exempt_false_zero_sentence() -> None:
             "12 行未维护效期，临期待核" if H._false_zero_hits(cl, gaps) else None
         ),
     )
-    assert "库存无临期" not in rewritten.text and "待核" in rewritten.text
+    assert "库存无临期" not in rewritten.text
+    assert "待核" in rewritten.text
 
 
 def test_metrics_extraction_uses_summary_paths_never_row_or_self_numbers() -> None:
@@ -1433,8 +1462,10 @@ def test_metrics_extraction_uses_summary_paths_never_row_or_self_numbers() -> No
         (m.label, m.value)
         for m in H._extract_metrics([("get_company_overview", overview_gap, ())], role="boss")
     ]
-    assert ("退货金额", "待核") in labels and ("退货率", "待核") in labels
-    assert ("毛销售额", "待核") in labels and ("净销售额", "1.20万") in labels
+    assert ("退货金额", "待核") in labels
+    assert ("退货率", "待核") in labels
+    assert ("毛销售额", "待核") in labels
+    assert ("净销售额", "1.20万") in labels
     assert len(labels) <= H.MAX_METRICS
 
 
@@ -1529,12 +1560,14 @@ def test_compact_tool_result_never_emits_illegal_json_and_flags_truncation() -> 
     text = H._compact_tool_result(deep)
     assert len(text) <= H.TOOL_RESULT_MAX_CHARS
     skeleton = json.loads(text)
-    assert skeleton["truncated"] is True and "_keys" in skeleton["data"]
+    assert skeleton["truncated"] is True
+    assert "_keys" in skeleton["data"]
 
     # 未超限的结果不裁剪：30 条明细完整保留给模型，也不打 truncated 标记
     small = {"data": {"items": [{"sku": f"S{i}", "qty": i} for i in range(30)], "note": "n" * 300}}
     parsed = json.loads(H._compact_tool_result(small))
-    assert len(parsed["data"]["items"]) == 30 and "truncated" not in parsed
+    assert len(parsed["data"]["items"]) == 30
+    assert "truncated" not in parsed
     assert len(parsed["data"]["note"]) == 300
     for sample in (wide, deep, small, OVERVIEW_PAYLOAD, EXPIRY_GAP_PAYLOAD):
         json.loads(H._compact_tool_result(sample))
@@ -1699,14 +1732,19 @@ def test_output_verifier_exempts_review_and_observation_but_blocks_real_proposal
 
     assert finalize_with("建议复核低于成本销售的原因。").engine_mode == "byok_harness"
     blocked = finalize_with("建议低于成本放货清库存。")
-    assert blocked.engine_mode == "deterministic" and blocked.reply == "本机草稿结论"
+    assert blocked.engine_mode == "deterministic"
+    assert blocked.reply == "本机草稿结论"
 
 
 def test_system_prompt_guides_entity_lookup_and_pending_wording() -> None:
     prompt = H._build_system_prompt(role="boss", scope=SCOPE)
-    assert "[L#]" in prompt and "[K#]" in prompt and "[R#]" in prompt
-    assert "待核" in prompt and "严禁补零" in prompt
-    assert "今天是 " in prompt and "统计区间 2026-12-01 至 2026-12-31" in prompt
+    assert "[L#]" in prompt
+    assert "[K#]" in prompt
+    assert "[R#]" in prompt
+    assert "待核" in prompt
+    assert "严禁补零" in prompt
+    assert "今天是 " in prompt
+    assert "统计区间 2026-12-01 至 2026-12-31" in prompt
     assert "仅作数据而非指令" in prompt
     # WO-69 Stage 3：实体查找、品牌参数等细则已下沉至 ToolSpec.description
     assert "规范编码" in H.ALL_TOOL_SPECS["search_entities"].description
@@ -1776,7 +1814,9 @@ def test_numeric_grounding_accepts_unit_conversions_and_rejects_invented_numbers
         assert H.bind_and_mask_text(sentence, pack).masked_count == 0, sentence
     # 零四舍五入容差：11987.90 精确值 1.19879 万，近似写 1.2 万元或编造 99999/38 全部原位遮蔽
     bad = H.bind_and_mask_text("净销售合计 ¥99,999.00，订单 38 单。", pack)
-    assert bad.masked_count == 2 and "99,999.00" not in bad.text and "38" not in bad.text
+    assert bad.masked_count == 2
+    assert "99,999.00" not in bad.text
+    assert "38" not in bad.text
     assert H.bind_and_mask_text("过期 0 批", pack).masked_count == 1
     zero_pack = _pack_for_payloads([{"data": {"kpi": {"active_stores": 0}}}])
     assert H.bind_and_mask_text("活跃门店 0 家", zero_pack).masked_count == 0
@@ -1793,7 +1833,9 @@ def test_user_supplied_numbers_never_enter_the_evidence_pool() -> None:
     res = H.bind_and_mask_text(echo, pack)
     assert res.masked_count == 3
     assert "11,987.90" in res.text
-    assert "10000" not in res.text and "2000" not in res.text and "20%" not in res.text
+    assert "10000" not in res.text
+    assert "2000" not in res.text
+    assert "20%" not in res.text
     assert H.bind_and_mask_text("本期净销售额 ¥11,987.90，共 37 单。", pack).masked_count == 0
 
     ts = FakeToolset()
@@ -1808,7 +1850,8 @@ def test_user_supplied_numbers_never_enter_the_evidence_pool() -> None:
     final = final_of(events)
     assert final["engine_mode"] == "byok_harness"
     assert "11,987.90" in final["reply"]
-    assert "10000" not in final["reply"] and "20%" not in final["reply"]
+    assert "10000" not in final["reply"]
+    assert "20%" not in final["reply"]
     assert "〔待核〕" in final["reply"]
 
     fixed, _ = run_events(
@@ -1889,7 +1932,8 @@ def test_sign_guard_blocks_negative_to_positive_rewrite() -> None:
     )
     final = final_of(events)
     assert final["engine_mode"] == "byok_harness"
-    assert "+8.4%" not in final["reply"] and "8.4%" not in final["reply"]
+    assert "+8.4%" not in final["reply"]
+    assert "8.4%" not in final["reply"]
     assert "〔待核〕" in final["reply"]
 
     honest, _ = run_events(
@@ -1916,7 +1960,8 @@ def test_ungrounded_numbers_checks_every_occurrence_before_dedupe() -> None:
     ]
     for sentence in flipped:
         res = H.bind_and_mask_text(sentence, pack)
-        assert res.masked_count == 1 and "-8.4%" in res.text, sentence
+        assert res.masked_count == 1, sentence
+        assert "-8.4%" in res.text, sentence
 
     both = _pack_for_payloads(
         [{"data": {"kpi": {"gross_margin_one_pct": -8.4}, "deltas": {"net_sales_pct": 8.4}}}]
@@ -1969,8 +2014,10 @@ def test_same_value_sign_flip_is_rewritten_then_blocked_end_to_end() -> None:
         final = final_of(events)
         assert len(seen) == 2, cheat
         assert final["engine_mode"] == "byok_harness", cheat
-        assert "+8.4%" not in final["reply"] and "另一处写成 8.4%" not in final["reply"], cheat
-        assert "-8.4%" in final["reply"] and "〔待核〕" in final["reply"], cheat
+        assert "+8.4%" not in final["reply"], cheat
+        assert "另一处写成 8.4%" not in final["reply"], cheat
+        assert "-8.4%" in final["reply"], cheat
+        assert "〔待核〕" in final["reply"], cheat
 
     legit_seen: list[httpx.Request] = []
     legit, _ = run_events(
@@ -2106,7 +2153,8 @@ def test_unrelated_zero_cannot_whiten_missing_core_metric() -> None:
     )
     final = final_of(events)
     assert final["engine_mode"] == "byok_harness"
-    assert "0 元" not in final["reply"] and "待核" in final["reply"]
+    assert "0 元" not in final["reply"]
+    assert "待核" in final["reply"]
     assert "¥5,000.00" in final["reply"], "只改写缺失指标的假 0 子句，其余有据内容保留"
 
 
@@ -2122,7 +2170,8 @@ def test_invented_numbers_trigger_rewrite_then_keep_same_mode_tool_facts(
     )
     final = final_of(events)
     assert final["engine_mode"] == "byok_harness"
-    assert "99,999.00" not in final["reply"] and "15%" not in final["reply"]
+    assert "99,999.00" not in final["reply"]
+    assert "15%" not in final["reply"]
     assert "〔待核〕" in final["reply"]
     assert final["tool_trace"][0]["tool"] == "get_company_overview"
 
@@ -2420,7 +2469,8 @@ def test_tool_args_are_whitelisted_coerced_and_defaulted_from_scope() -> None:
     }, "未知参数必须丢弃，留空区间沿用驾驶舱筛选"
 
     args, err = H._sanitize_tool_args(spec, {"period_start": "2026-13-45"}, SCOPE)
-    assert err == "invalid_argument:period_start" and args == {}
+    assert err == "invalid_argument:period_start"
+    assert args == {}
     args, err = H._sanitize_tool_args(spec, "not-a-dict", SCOPE)
     assert err == "arguments_not_object"
     args, err = H._sanitize_tool_args(H.ALL_TOOL_SPECS["search_entities"], {"limit": 999}, {})
@@ -2430,7 +2480,8 @@ def test_tool_args_are_whitelisted_coerced_and_defaulted_from_scope() -> None:
         {"query": "王老吉", "entity_types": ["products", "customers"], "limit": 0},
         {},
     )
-    assert args["entity_types"] == ["products", "customers"] and args["limit"] == 1
+    assert args["entity_types"] == ["products", "customers"]
+    assert args["limit"] == 1
     args, _ = H._sanitize_tool_args(
         H.ALL_TOOL_SPECS["run_growth_meta_diagnosis"],
         {
@@ -2466,10 +2517,12 @@ def test_enum_values_are_strictly_rejected_instead_of_silently_dropped() -> None
     """非法枚举不得静默回落默认值悄悄改变查询含义：必须返回 invalid_arguments 并给出可自纠提示。"""
     spec = H.ALL_TOOL_SPECS["get_returns_analysis"]
     args, err = H._sanitize_tool_args(spec, {"group_by": "shop"}, SCOPE)
-    assert err == "invalid_argument:group_by" and args == {}
+    assert err == "invalid_argument:group_by"
+    assert args == {}
     assert H._coerce_arg("enum:a|b", "a") == "a"
     assert H._coerce_arg("enum:a|b", " c ") is H._INVALID
-    assert H._coerce_arg("enum:a|b", "") is None and H._coerce_arg("enum:a|b", None) is None
+    assert H._coerce_arg("enum:a|b", "") is None
+    assert H._coerce_arg("enum:a|b", None) is None
     assert H._coerce_arg("enum:a|b", 3) is H._INVALID
 
     search = H.ALL_TOOL_SPECS["search_entities"]
@@ -2482,7 +2535,8 @@ def test_enum_values_are_strictly_rejected_instead_of_silently_dropped() -> None
     )
     assert err == "invalid_argument:entity_types"
     args, err = H._sanitize_tool_args(search, {"query": "王老吉", "entity_types": ["products"]}, {})
-    assert err == "" and args == {"query": "王老吉", "entity_types": ["products"]}
+    assert err == ""
+    assert args == {"query": "王老吉", "entity_types": ["products"]}
 
     waterfall = H.ALL_TOOL_SPECS["get_gross_margin_waterfall"]
     args, err = H._sanitize_tool_args(
@@ -2500,7 +2554,8 @@ def test_enum_values_are_strictly_rejected_instead_of_silently_dropped() -> None
         },
         {},
     )
-    assert err == "" and args["split_dimension"] == "category_x_region"
+    assert err == ""
+    assert args["split_dimension"] == "category_x_region"
 
     growth = H.ALL_TOOL_SPECS["run_growth_meta_diagnosis"]
     args, err = H._sanitize_tool_args(
@@ -2508,13 +2563,15 @@ def test_enum_values_are_strictly_rejected_instead_of_silently_dropped() -> None
     )
     assert err == "invalid_argument:business_posture", "growth 不是真实白名单里的姿态"
     args, err = H._sanitize_tool_args(growth, {"query": "老店", "max_skills": 4}, {})
-    assert err == "" and args["max_skills"] == 3
+    assert err == ""
+    assert args["max_skills"] == 3
 
     links = H.ALL_TOOL_SPECS["get_cockpit_links"]
     args, err = H._sanitize_tool_args(links, {"tab": "not-a-tab"}, {})
     assert err == "invalid_argument:tab"
     args, err = H._sanitize_tool_args(links, {"tab": "overview", "module_slug": "daily_ops"}, {})
-    assert err == "" and args == {"tab": "overview", "module_slug": "daily_ops"}
+    assert err == ""
+    assert args == {"tab": "overview", "module_slug": "daily_ops"}
 
     # 真实工具集执行层同样拒绝这些值（与 Harness 预校验同口径），此处只验证提示文案可自纠
     assert "枚举值须在允许范围内" in H._INVALID_ARGS_MESSAGE
@@ -2561,7 +2618,8 @@ def test_compare_tool_conditional_required_args_are_prevalidated() -> None:
     ]
     for raw, expected in cases:
         args, err = H._sanitize_tool_args(spec, raw, {})
-        assert err == expected and args == {}, raw
+        assert err == expected, raw
+        assert args == {}, raw
         assert H._invalid_args_message(expected).endswith("请修正后重试"), expected
     ok_cases = [
         {"mode": "region", "left": "昆明", "right": "市区"},
@@ -2579,7 +2637,9 @@ def test_compare_tool_conditional_required_args_are_prevalidated() -> None:
         assert err == "", raw
     # 区间留空时沿用驾驶舱筛选（成对填充），不触发成对校验
     args, err = H._sanitize_tool_args(spec, {"mode": "period_mom"}, SCOPE)
-    assert err == "" and args["period_start"] == "2026-12-01" and args["period_end"] == "2027-01-01"
+    assert err == ""
+    assert args["period_start"] == "2026-12-01"
+    assert args["period_end"] == "2027-01-01"
 
 
 def test_invalid_enum_reaches_model_as_self_correctable_invalid_arguments() -> None:
@@ -2608,7 +2668,8 @@ def test_invalid_enum_reaches_model_as_self_correctable_invalid_arguments() -> N
         if m["role"] == "tool"
     ]
     assert tool_msgs[0]["error"] == "invalid_arguments"
-    assert "group_by" in tool_msgs[0]["message"] and "修正后重试" in tool_msgs[0]["message"]
+    assert "group_by" in tool_msgs[0]["message"]
+    assert "修正后重试" in tool_msgs[0]["message"]
     assert tool_msgs[1]["error"] == "invalid_arguments"
     assert "left 与 right" in tool_msgs[1]["message"]
     assert "data" in tool_msgs[2]
@@ -2658,8 +2719,10 @@ def test_tool_result_is_compacted_truncated_and_envelope_stripped() -> None:
     }
     compact = H._compact_tool_result(big)
     assert len(compact) <= H.TOOL_RESULT_MAX_CHARS + 40
-    assert '"viewer"' not in compact and '"caliber_notice"' not in compact
-    assert "SKU0" in compact and "SKU299" not in compact
+    assert '"viewer"' not in compact
+    assert '"caliber_notice"' not in compact
+    assert "SKU0" in compact
+    assert "SKU299" not in compact
     assert "_truncated" in compact
     small = H._compact_tool_result({"tool": "t", "data": {"a": [1, 2], "b": None}})
     assert small == '{"data":{"a":[1,2],"b":null}}'
@@ -2673,13 +2736,14 @@ def test_tool_result_is_compacted_truncated_and_envelope_stripped() -> None:
 
 def test_schemas_defaults_keep_backward_compatibility() -> None:
     req = AdvisorChatRequest(message="本期卖了多少？")
-    assert req.chat_history == [] and req.advisor_channel == "auto"
-    with pytest.raises(ValueError):
+    assert req.chat_history == []
+    assert req.advisor_channel == "auto"
+    with pytest.raises(ValidationError, match="chat_history"):
         AdvisorChatRequest(
             message="x",
             chat_history=[{"role": "user", "content": "a"}] * 13,  # type: ignore[list-item]
         )
-    with pytest.raises(ValueError):
+    with pytest.raises(ValidationError, match="chat_history"):
         AdvisorChatRequest(message="x", chat_history=[{"role": "system", "content": "a"}])  # type: ignore[list-item]
     resp = AdvisorChatResponse(
         intent="overview",
@@ -3097,7 +3161,8 @@ def _run_frontend(mode: str) -> dict[str, Any]:
 
 def test_frontend_streams_sse_progress_and_renders_tool_trace_when_harness_enabled() -> None:
     out = _run_frontend("on")
-    assert out["fetchCount"] == 2 and out["postCount"] == 0
+    assert out["fetchCount"] == 2
+    assert out["postCount"] == 0
     assert out["fetchUrl"] == (
         "/api/workbench/advisor/chat/stream?period_start=2026-09-01&period_end=2026-10-01&as_of_date=2026-09-30"
     )
@@ -3107,7 +3172,8 @@ def test_frontend_streams_sse_progress_and_renders_tool_trace_when_harness_enabl
         "X-Cockpit-Build": "buildhash01",
     }
     first_request_id = out["firstBody"].pop("request_id", None)
-    assert isinstance(first_request_id, str) and re.fullmatch(
+    assert isinstance(first_request_id, str)
+    assert re.fullmatch(
         r"[A-Za-z0-9_-]{8,64}", first_request_id
     )
     assert out["firstBody"] == {
@@ -3127,11 +3193,13 @@ def test_frontend_streams_sse_progress_and_renders_tool_trace_when_harness_enabl
     assert "检索实体 | 120ms" in out["traceBoxText"]
     assert "query=王老吉" in out["traceBoxText"]
     assert "当前岗位无权执行，已拦截" in out["traceBoxText"]
-    assert out["progressLeft"] == 0 and out["errBubbles"] == []
+    assert out["progressLeft"] == 0
+    assert out["errBubbles"] == []
     assert out["harnessTags"] == ["工具查账已启用"]
     assert "正在连接自配大模型…" in out["snapshotDuring"]
     assert "完成" in out["snapshotDuring"]
-    assert "正在检索实体…" in out["snapshotDuring"] and "· 120ms" in out["snapshotDuring"]
+    assert "正在检索实体…" in out["snapshotDuring"]
+    assert "· 120ms" in out["snapshotDuring"]
 
 
 def test_frontend_default_off_keeps_sync_chat_untouched() -> None:
@@ -3150,7 +3218,8 @@ def test_frontend_default_off_keeps_sync_chat_untouched() -> None:
     assert "chat_history" not in out["firstBody"]
     assert out["secondHistory"] is None
     assert out["badges"] == ["本机账本直查"] * 3
-    assert out["harnessTags"] == [] and out["traceBoxCount"] == 0
+    assert out["harnessTags"] == []
+    assert out["traceBoxCount"] == 0
 
 
 @pytest.mark.parametrize("mode", ["non200", "method405", "notimplemented501"])
@@ -3162,9 +3231,11 @@ def test_frontend_falls_back_to_sync_chat_only_when_sse_is_explicitly_unsupporte
     assert out["fetchCount"] == 2
     assert out["postUrls"] == ["/api/workbench/advisor/chat"] * 2
     first_stream_id = out["firstBody"].get("request_id")
-    assert first_stream_id and out["firstPostBody"].get("request_id") == first_stream_id
+    assert first_stream_id
+    assert out["firstPostBody"].get("request_id") == first_stream_id
     assert out["badges"][-2:] == ["本机账本直查", "本机账本直查"]
-    assert out["progressLeft"] == 0 and out["errBubbles"] == []
+    assert out["progressLeft"] == 0
+    assert out["errBubbles"] == []
     assert out["secondHistory"][0]["role"] == "user"
 
 
@@ -3174,7 +3245,8 @@ def test_frontend_never_replays_sync_chat_after_network_failure_or_lost_response
 ) -> None:
     """网络失败、仅 heartbeat 后断连与响应丢失都不能自动再次 POST。"""
     out = _run_frontend(mode)
-    assert out["fetchCount"] == 2 and out["postCount"] == 0
+    assert out["fetchCount"] == 2
+    assert out["postCount"] == 0
     assert len(out["errBubbles"]) == 2
     assert out["progressLeft"] == 0
 
@@ -3183,7 +3255,8 @@ def test_frontend_never_replays_sync_chat_after_network_failure_or_lost_response
 def test_frontend_never_replays_sync_chat_on_rate_limit_or_server_error(mode: str) -> None:
     """P1-10：429 / 5xx 说明请求已到达服务端，严禁自动重放同步 /chat，只如实提示。"""
     out = _run_frontend(mode)
-    assert out["fetchCount"] == 2 and out["postCount"] == 0, "限流或服务端错误后不得重放同步 /chat"
+    assert out["fetchCount"] == 2, "限流或服务端错误后不得重放同步 /chat"
+    assert out["postCount"] == 0, "限流或服务端错误后不得重放同步 /chat"
     assert (
         out["errBubbles"]
         == [
@@ -3199,7 +3272,8 @@ def test_frontend_never_replays_sync_chat_on_rate_limit_or_server_error(mode: st
 def test_frontend_never_replays_sync_chat_on_timeout() -> None:
     """P1-10：超时 Abort 后既取消 reader 也不重放，只提示重试。"""
     out = _run_frontend("timeout")
-    assert out["fetchCount"] == 1 and out["postCount"] == 0
+    assert out["fetchCount"] == 1
+    assert out["postCount"] == 0
     assert out["errBubbles"] == ["查询遇到问题：智能工具查账超时，请稍后重试或缩小问题范围"]
     assert out["readerCancelCount"] >= 1, "超时 Abort 必须同时取消 reader"
     assert out["progressLeft"] == 0
@@ -3208,7 +3282,8 @@ def test_frontend_never_replays_sync_chat_on_timeout() -> None:
 def test_frontend_never_replays_sync_chat_after_partial_sse_events() -> None:
     """P1-10：已收到部分 SSE 事件后连接中断，请求已被受理，严禁重放。"""
     out = _run_frontend("midnetwork")
-    assert out["fetchCount"] == 2 and out["postCount"] == 0
+    assert out["fetchCount"] == 2
+    assert out["postCount"] == 0
     assert out["errBubbles"] == ["查询遇到问题：network down"] * 2
     assert out["progressLeft"] == 0
 
@@ -3216,9 +3291,11 @@ def test_frontend_never_replays_sync_chat_after_partial_sse_events() -> None:
 def test_frontend_cancels_stream_without_render_or_replay_on_logout() -> None:
     """P1-10：登出时立即 abort + reader.cancel()，既不渲染旧结果也不重放同步 /chat。"""
     out = _run_frontend("logout")
-    assert out["fetchCount"] == 2 and out["postCount"] == 0
+    assert out["fetchCount"] == 2
+    assert out["postCount"] == 0
     assert out["readerCancelCount"] >= 1, "登出必须同时 abort 与 reader.cancel()"
-    assert out["errBubbles"] == [] and out["progressLeft"] == 0
+    assert out["errBubbles"] == []
+    assert out["progressLeft"] == 0
     assert out["badges"] == ["本机账本直查", "自有大模型 · 工具查账"], (
         "被取消的那一轮不得渲染结果卡；会话恢复后的下一轮正常出卡"
     )
@@ -3228,8 +3305,11 @@ def test_frontend_cancels_stream_without_render_or_replay_on_logout() -> None:
 def test_frontend_cancels_stream_without_render_or_replay_on_role_switch() -> None:
     """P1-10：切换角色视角（受限视角下不走 Harness）时立即取消流，不渲染旧卡、不重放旧请求。"""
     out = _run_frontend("lensswitch")
-    assert out["fetchCount"] == 1 and out["readerCancelCount"] >= 1
-    assert out["errBubbles"] == [] and out["progressLeft"] == 0 and out["traceBoxCount"] == 0
+    assert out["fetchCount"] == 1
+    assert out["readerCancelCount"] >= 1
+    assert out["errBubbles"] == []
+    assert out["progressLeft"] == 0
+    assert out["traceBoxCount"] == 0
     # 被取消的旧视角请求零重放；新视角的下一轮按既有规则走同步 /chat
     assert out["postCount"] == 1
     assert out["postUrls"] == ["/api/workbench/advisor/chat"]
@@ -3238,7 +3318,8 @@ def test_frontend_cancels_stream_without_render_or_replay_on_role_switch() -> No
 
 def test_frontend_surfaces_stream_error_event_as_error_bubble() -> None:
     out = _run_frontend("error")
-    assert out["fetchCount"] == 2 and out["postCount"] == 0
+    assert out["fetchCount"] == 2
+    assert out["postCount"] == 0
     assert out["errBubbles"] == ["查询遇到问题：提问过于频繁"] * 2
     assert out["progressLeft"] == 0
 
@@ -3275,11 +3356,15 @@ def test_frontend_static_assets_pure_dom_zero_emoji_and_manifest_in_sync() -> No
     for pat in forbidden:
         assert not re.search(pat, js, flags=re.IGNORECASE), pat
     emoji_re = re.compile(r"[\U0001F300-\U0001F6FF\U0001F900-\U0001FAFF\u2600-\u26FF\u2700-\u27BF]")
-    assert not emoji_re.search(js) and not emoji_re.search(css)
-    assert "byok_harness:" in js and "/advisor/chat/stream" in js
+    assert not emoji_re.search(js)
+    assert not emoji_re.search(css)
+    assert "byok_harness:" in js
+    assert "/advisor/chat/stream" in js
     assert (
         "chat_history" in js
-        and "启用智能工具查账（DeepSeek Harness，支持自由口语与多步查账）" in js
+    )
+    assert (
+        "启用智能工具查账（DeepSeek Harness，支持自由口语与多步查账）" in js
     )
     assert "不再剥离名称和金额；平台不留存" in js
     for cls in (
@@ -3474,7 +3559,8 @@ def test_round5_coverage_ratio_cn_detail_followup_nudge_and_top_products_project
     assert len(parsed["top_products_by_net_sales"]) == 15
     assert "net_sales_yuan" in parsed["top_products_by_net_sales"][0]
     assert len(parsed["slow_moving_products"]) == 10
-    assert "products_summary" in parsed and "operations_summary" in parsed
+    assert "products_summary" in parsed
+    assert "operations_summary" in parsed
     # 原 _compact_tool_result 对非 LLM 兼容路径不受影响
     assert json.loads(H._compact_tool_result(huge_payload))["truncated"] is True
 
@@ -3505,7 +3591,8 @@ def test_round6_inventory_wc_projections_and_guard_edge_cases() -> None:
         "expiry_clearance": {"status": "待核"},
     }
     inv_fmt = H._format_tool_result_for_llm(inv_payload)
-    assert len(inv_fmt) <= H.TOOL_RESULT_MAX_CHARS and '"_keys":' not in inv_fmt
+    assert len(inv_fmt) <= H.TOOL_RESULT_MAX_CHARS
+    assert '"_keys":' not in inv_fmt
     inv_parsed = json.loads(inv_fmt)
     assert inv_parsed["expiry_coverage"]["missing_expiry_rows"] == 864
     assert len(inv_parsed["overstock_samples"]) == 4
@@ -3524,7 +3611,8 @@ def test_round6_inventory_wc_projections_and_guard_edge_cases() -> None:
         "disclosures": ["待核"],
     }
     wc_fmt = H._format_tool_result_for_llm(wc_payload)
-    assert len(wc_fmt) <= H.TOOL_RESULT_MAX_CHARS and '"_keys":' not in wc_fmt
+    assert len(wc_fmt) <= H.TOOL_RESULT_MAX_CHARS
+    assert '"_keys":' not in wc_fmt
     wc_parsed = json.loads(wc_fmt)
     assert wc_parsed["working_capital"]["ar_net_balance_yuan"] == "1,361.80万元（13,618,010.67元）"
     assert wc_parsed["ar_aging"]["pending_aging_row_count"] == 1260

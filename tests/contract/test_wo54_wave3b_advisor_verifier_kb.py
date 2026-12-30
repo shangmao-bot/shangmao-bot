@@ -129,7 +129,8 @@ def test_w5_01_cloud_and_byok_all_entries_respect_v2_zero_egress_lock(
     tid = "tenant_wo54_lock"
     _write_pure_lock(tmp_path, tid)
     locked, reason = is_zero_egress_locked(tid, tmp_path)
-    assert locked and reason
+    assert locked
+    assert reason
 
     viewer = _viewer(tid)
     cfg = _cloud_cfg(tid)
@@ -150,7 +151,8 @@ def test_w5_01_cloud_and_byok_all_entries_respect_v2_zero_egress_lock(
         intent="overview",
         config_dir=tmp_path,
     )
-    assert not ok and code == "zero_egress"
+    assert not ok
+    assert code == "zero_egress"
 
     with pytest.raises(cloud_advisor.CloudAdvisorError) as exc_ep:
         cloud_advisor.validate_and_pin_endpoint(
@@ -231,14 +233,18 @@ def test_w5_01_cloud_and_byok_all_entries_respect_v2_zero_egress_lock(
         intent="overview",
         config_dir=tmp_path,
     )
-    assert ok_open and code_open == "ok"
+    assert ok_open
+    assert code_open == "ok"
     norm, pinned, host, port, is_oll = cloud_advisor.validate_and_pin_endpoint(
         "https://advisor.example.com",
         zero_egress=False,
         resolver=lambda _h, _p: [ip_address("93.184.216.34")],
     )
-    assert norm == "https://advisor.example.com" and pinned == "93.184.216.34"
-    assert host == "advisor.example.com" and port == 443 and not is_oll
+    assert norm == "https://advisor.example.com"
+    assert pinned == "93.184.216.34"
+    assert host == "advisor.example.com"
+    assert port == 443
+    assert not is_oll
 
 
 def test_w5_02_verifier_per_mille_multiple_code_and_polish_new_numbers() -> None:
@@ -507,7 +513,7 @@ def _encrypt_cloud_reply(
     ct = AESGCM(key).encrypt(
         nonce,
         json.dumps(clear_obj, ensure_ascii=False).encode("utf-8"),
-        f"zhuoke-v1:{job_id}".encode("utf-8"),
+        f"zhuoke-v1:{job_id}".encode(),
     )
     return {
         "ephemeral_server_pubkey_b64": base64.b64encode(
@@ -835,7 +841,8 @@ def test_w5_07_byok_secret_encrypted_at_rest_and_legacy_upgrade(tmp_path: Path) 
     assert set(envelope) == {"version", "alg", "tenant_id", "nonce_b64", "ct_b64"}
     assert len(base64.b64decode(envelope["nonce_b64"])) == 12
     master = tmp_path / "byok" / ".master.key"
-    assert master.exists() and stat.S_IMODE(os.stat(master).st_mode) == 0o600
+    assert master.exists()
+    assert stat.S_IMODE(os.stat(master).st_mode) == 0o600
     assert cloud_advisor.read_tenant_byok_secret(tid, config_dir=tmp_path) == key
 
     # 篡改认证密文必须 Fail-Closed
@@ -860,9 +867,11 @@ def test_w5_07_byok_secret_encrypted_at_rest_and_legacy_upgrade(tmp_path: Path) 
         == "sk-legacy-1111"
     )
     upgraded = legacy_path.read_text(encoding="utf-8")
-    assert "sk-legacy-1111" not in upgraded and '"api_key"' not in upgraded
+    assert "sk-legacy-1111" not in upgraded
+    assert '"api_key"' not in upgraded
     upgraded_obj = json.loads(upgraded)
-    assert upgraded_obj["version"] == 2 and upgraded_obj["tenant_id"] == legacy_tid
+    assert upgraded_obj["version"] == 2
+    assert upgraded_obj["tenant_id"] == legacy_tid
 
 
 def test_w5_08_frozen_contract_hash_enforced_at_runtime(
@@ -960,7 +969,8 @@ def test_p4_p1_14_15_root_lock_local_polish_and_ollama_dual_lock(
     # 2) 双锁叠加（SMB_ZERO_EGRESS=1 + 租户 pure_on_premise 锁）：绝不允许豁免本机 Ollama
     monkeypatch.setenv("SMB_ZERO_EGRESS", "1")
     st_both = check_zero_egress_status(tid, root_dir)
-    assert st_both.global_env_locked is True and st_both.tenant_v2_locked is True
+    assert st_both.global_env_locked is True
+    assert st_both.tenant_v2_locked is True
     with pytest.raises(cloud_advisor.CloudAdvisorError) as exc_oll:
         cloud_advisor.validate_and_pin_endpoint(
             "http://127.0.0.1:11434",
@@ -981,15 +991,19 @@ def test_p4_p1_14_15_root_lock_local_polish_and_ollama_dual_lock(
         tenant_id="tenant_p4_open",
         config_dir=open_dir,
     )
-    assert is_oll is True and norm_oll == "http://127.0.0.1:11434"
-    assert pinned_oll == "127.0.0.1" and port_oll == 11434
+    assert is_oll is True
+    assert norm_oll == "http://127.0.0.1:11434"
+    assert pinned_oll == "127.0.0.1"
+    assert port_oll == 11434
 
     # 3) P1-#15：_load_runtime_strict 对缺锁租户目录与损坏 YAML 均 Fail-Closed（与中央门禁一致）
     monkeypatch.delenv("SMB_ZERO_EGRESS", raising=False)
     missing_dir = tmp_path / "missing_lock_case"
     (missing_dir / "customers" / "tenant_missing").mkdir(parents=True)
     rt_m, blocked_m, notice_m = ai_advisor._load_runtime_strict(missing_dir, "tenant_missing")
-    assert rt_m is None and blocked_m is True and notice_m
+    assert rt_m is None
+    assert blocked_m is True
+    assert notice_m
 
     corrupt_dir = tmp_path / "corrupt_yaml_case"
     (corrupt_dir / "customers" / "tenant_bad_yaml").mkdir(parents=True)
@@ -997,7 +1011,9 @@ def test_p4_p1_14_15_root_lock_local_polish_and_ollama_dual_lock(
         "{{{broken: [yaml", encoding="utf-8"
     )
     rt_c, blocked_c, notice_c = ai_advisor._load_runtime_strict(corrupt_dir, "tenant_bad_yaml")
-    assert rt_c is None and blocked_c is True and notice_c
+    assert rt_c is None
+    assert blocked_c is True
+    assert notice_c
 
 
 def test_p4_p1_16_17_false_all_clear_directions_remote_masking_and_fan_liang_fan() -> None:
@@ -1272,7 +1288,8 @@ def test_p2_w3b_7_8_9_polish_ordinals_action_clauses_and_ephemeral_rules(
     )
     assert restored is not None
     restored_rules = getattr(restored.local_draft, "_authoritative_company_rules", None)
-    assert restored_rules is not None and len(restored_rules) == 1
+    assert restored_rules is not None
+    assert len(restored_rules) == 1
     assert "禁止延长赊销账期" in restored_rules[0].summary
 
     # 4) W3B-P2-8 实跑：BYOK 行动建议“建议增加拜访/铺货”放行，而虚假“本期销售大幅提升”必回退
@@ -1339,7 +1356,8 @@ def test_p2_w3b_10_11_byok_kdf_external_file_and_v1_downgrade_block(
     # 1) 非 32 字节口令走 PBKDF2（不再裸 sha256），且外置主密钥文件生效
     raw_sha = hashlib.sha256(b"my-passphrase").digest()
     kdf_key = cloud_advisor._derive_byok_master_key("my-passphrase")
-    assert len(kdf_key) == 32 and kdf_key != raw_sha
+    assert len(kdf_key) == 32
+    assert kdf_key != raw_sha
 
     ext_key_file = tmp_path / "external.master.key"
     ext_key_file.write_bytes(os.urandom(32))
@@ -1357,7 +1375,8 @@ def test_p2_w3b_10_11_byok_kdf_external_file_and_v1_downgrade_block(
     inst_dir2 = tmp_path / "inst2"
     cloud_advisor.write_tenant_byok_secret("t-seal", api_key="sk-real-9999", config_dir=inst_dir2)
     mk = inst_dir2 / "byok" / ".master.key"
-    assert mk.is_file() and mk.stat().st_size == 32
+    assert mk.is_file()
+    assert mk.stat().st_size == 32
     assert not list((inst_dir2 / "byok").glob("*.tmp"))
 
     secret_path = cloud_advisor._byok_secret_path("t-seal", inst_dir2)

@@ -176,7 +176,9 @@ class TestCase09MissingCost:
                                            "2026-11-01", "2026-12-01") == 200_00
             gp1, missing, missing_rev = metrics.gross_profit_one_cents(
                 s, seed.tenant_id, "2026-11-01", "2026-12-01")
-            assert gp1 == 0 and missing == 1 and missing_rev == 200_00
+            assert gp1 == 0
+            assert missing == 1
+            assert missing_rev == 200_00
             freeze_period(s, seed.tenant_id, "gross_profit_one", "2026-11",
                           "2026-11-01", "2026-12-01", "2026-11-30T23:59:59+08:00")
             frozen = s.execute(text(
@@ -259,7 +261,8 @@ class TestCaseBackfillAndFreeze:
             disc = recalc_and_disclose(s, seed.tenant_id, "net_sales", "2026-11",
                                        "2026-11-01", "2026-12-01")
             assert disc is not None
-            assert disc.old_value_cents == 500_00 and disc.new_value_cents == 0
+            assert disc.old_value_cents == 500_00
+            assert disc.new_value_cents == 0
             assert disc.changed_doc_refs == ["return:R-9"]
             assert s.scalar(text("SELECT changed_doc_refs FROM metric_recalc_diffs"
                                  " WHERE tenant_id = :t"), {"t": seed.tenant_id}) == ["return:R-9"]

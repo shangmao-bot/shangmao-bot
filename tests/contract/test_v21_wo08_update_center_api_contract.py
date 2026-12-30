@@ -214,13 +214,15 @@ def test_update_center_api_rbac_hot_install_offline_upgrade_and_rollback(
         headers=_CSRF,
         json={},
     )
-    assert rb.status_code == 200 and rb.json()["result"]["version"] == "1.0.0"
+    assert rb.status_code == 200
+    assert rb.json()["result"]["version"] == "1.0.0"
 
     un = boss_c.post(
         "/api/admin/updates/packs/expiry-slow-moving-monitor/uninstall",
         headers=_CSRF,
     )
-    assert un.status_code == 200 and un.json()["result"]["action"] == "uninstall"
+    assert un.status_code == 200
+    assert un.json()["result"]["action"] == "uninstall"
     boss_active_slugs = {
         m["slug"] for m in boss_c.get("/api/workbench/bootstrap").json()["custom_modules"]
     }

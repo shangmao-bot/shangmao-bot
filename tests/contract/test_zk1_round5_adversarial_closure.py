@@ -260,7 +260,8 @@ def test_zk1_r5_unknown_product_finance_variants_and_ranking_closure(
             ).json()
             assert rp["query_scope"] is None, (q_var, rp)
             assert "未在当前账本中找到商品" in rp["reply"], (q_var, rp["reply"])
-            assert "2,222.00" not in rp["reply"] and "6,666.00" not in rp["reply"], rp["reply"]
+            assert "2,222.00" not in rp["reply"], rp["reply"]
+            assert "6,666.00" not in rp["reply"], rp["reply"]
 
     # 3) ZC4-04 + DS-02：效率租户无“的/按”不支持指标与“业务员坪效排名”一律拒排且不误当人名
     tid_e = f"t_zk1_r5_eff_{uuid.uuid4().hex[:8]}"
@@ -289,10 +290,8 @@ def test_zk1_r5_unknown_product_finance_variants_and_ranking_closure(
             ).json()
             assert "仅按已核净销售额" in re_out["reply"], (q_rank, re_out["reply"])
             assert "未在当前账套业务员名单中找到" not in re_out["reply"], (q_rank, re_out["reply"])
-            assert "王伟" not in re_out["reply"] and "5,000.00" not in re_out["reply"], (
-                q_rank,
-                re_out["reply"],
-            )
+            assert "王伟" not in re_out["reply"], (q_rank, re_out["reply"])
+            assert "5,000.00" not in re_out["reply"], (q_rank, re_out["reply"])
 
 
 def test_zk1_r5_cloud_byok_slots_deep_encoding_cache_metrics_and_1350_pagination(

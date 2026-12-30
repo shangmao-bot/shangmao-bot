@@ -16,14 +16,14 @@ import hashlib
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from shangmao.api.cockpit_auth import ViewerContext
 from shangmao.api.cockpit_queries import CockpitFilters
+from shangmao.auth.viewer import ViewerContext
 from shangmao.ontology.discovery_probes import clean_single_rep_ref, detect_centralized_clerks
 from shangmao.ontology.event_log import OntologyEvent
 from shangmao.ontology.event_store import StoredOntologyEvent, append_and_apply_event
@@ -282,7 +282,7 @@ def _execute_grant_rep_scope(
     ev = OntologyEvent(
         tenant_id=viewer.tenant_id,
         event_type="GRANT_REP_SCOPE",
-        occurred_at=datetime.now(timezone.utc).isoformat(),
+        occurred_at=datetime.now(UTC).isoformat(),
         actor=viewer.user_id,
         evidence_ref=f"v2_card3:{reason}",
         payload={
@@ -481,7 +481,7 @@ def _execute_upsert_process_exception(
     ev = OntologyEvent(
         tenant_id=viewer.tenant_id,
         event_type="UPSERT_PROCESS_EXCEPTION",
-        occurred_at=datetime.now(timezone.utc).isoformat(),
+        occurred_at=datetime.now(UTC).isoformat(),
         actor=viewer.user_id,
         evidence_ref=f"v2_card2:{viewer.role}",
         payload={
@@ -606,7 +606,7 @@ def _execute_upsert_rep_alias(
     ev = OntologyEvent(
         tenant_id=viewer.tenant_id,
         event_type="UPSERT_ALIAS",
-        occurred_at=datetime.now(timezone.utc).isoformat(),
+        occurred_at=datetime.now(UTC).isoformat(),
         actor=viewer.user_id,
         evidence_ref=f"v2_card1:{reason}",
         payload={
@@ -742,7 +742,7 @@ def revoke_process_exception(
     ev = OntologyEvent(
         tenant_id=viewer.tenant_id,
         event_type="REVOKE_EXCEPTION",
-        occurred_at=datetime.now(timezone.utc).isoformat(),
+        occurred_at=datetime.now(UTC).isoformat(),
         actor=viewer.user_id,
         evidence_ref=f"v2_revoke_exc:{reason[:120]}",
         payload={"exception_id": eid, "reason": reason[:300]},
@@ -783,7 +783,7 @@ def revoke_rep_scope(
     ev = OntologyEvent(
         tenant_id=viewer.tenant_id,
         event_type="REVOKE_REP_SCOPE",
-        occurred_at=datetime.now(timezone.utc).isoformat(),
+        occurred_at=datetime.now(UTC).isoformat(),
         actor=viewer.user_id,
         evidence_ref=f"v2_revoke_scope:{reason[:120]}",
         payload=payload,

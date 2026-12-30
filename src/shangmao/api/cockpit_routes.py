@@ -3147,6 +3147,29 @@ def build_cockpit_router(
                         "period_end": top_resolved.period_end,
                         "as_of_date": top_resolved.as_of_date,
                     }
+                    # ZK-SALES-Q：业务员提问涉及财务/成本/应收/货值等敏感域时，鉴权必须绝对
+                    # 前置于实体/商品名澄清，防止把“进价/应收”等词送进商品名消歧或泄露候选词。
+                    if eff_viewer.role == "sales" and re.search(
+                        r"(?:毛利|毛利率|净利|利润|进价|进货价|成本价|采购成本|成本覆盖|"
+                        r"经营费用|费用率|厂家返利|厂投|应收账款|应收余额|应收账龄|"
+                        r"客户欠款|信用余额|信用额度|逾期明细|应付|资金占用|库存货值|"
+                        r"账面货值|采购金额)",
+                        str(body.message or ""),
+                    ):
+                        response.headers["Cache-Control"] = "no-store"
+                        return AdvisorChatResponse(
+                            intent=pre_turn.effective_intent,
+                            intent_label="岗位权限限制",
+                            role=eff_viewer.role,
+                            role_label=_ROLE_LABELS.get(eff_viewer.role, ""),
+                            reply=(
+                                f"当前岗位（{_ROLE_LABELS.get(eff_viewer.role, '业务员')}）无权查看"
+                                "进价、成本、毛利、费用、应收账龄或库存货值等财务敏感指标；"
+                                "如需核对请联系老板或财务账号查看。"
+                            ),
+                            engine_mode="permission_denied",
+                            route_decision="local_free",
+                        )
                     resolved, previous_store, clarification = _advisor_question_scope(
                         session, eff_viewer, top_resolved, body, pre_turn
                     )
@@ -3555,7 +3578,7 @@ def build_cockpit_router(
                                     f"{eff_viewer.role}|{viewer.role}|{int(lens_switched)}|"
                                     f"{resolved.period_start}|{resolved.period_end}|"
                                     f"{resolved.as_of_date}|{filters_sig}"
-                                ).encode("utf-8")
+                                ).encode()
                             ).hexdigest()[:32]
                             eff_followup_focus = _cloud_advisor.infer_followup_focus(
                                 body.message, body.followup_focus

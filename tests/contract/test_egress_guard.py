@@ -14,7 +14,7 @@ from shangmao.security.signed_link import sign_detail_link, verify_detail_link
 pytestmark = pytest.mark.contract
 
 
-@pytest.fixture()
+@pytest.fixture
 def guard() -> DataEgressGuard:
     policy = EgressPolicy.from_dict(
         {
@@ -76,7 +76,8 @@ class TestSignedLink:
     def test_sign_and_verify_roundtrip(self, monkeypatch):
         monkeypatch.setenv("SMB_LINK_SECRET", "test-secret-32bytes-long-enough!!")
         link = sign_detail_link("https://bot.local/d", "sales_order:S-217", ttl_seconds=60)
-        assert "sig=" in link and "exp=" in link
+        assert "sig=" in link
+        assert "exp=" in link
         # 从链接拆参数校验
         from urllib.parse import parse_qs, urlparse
 

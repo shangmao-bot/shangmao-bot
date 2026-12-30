@@ -111,7 +111,8 @@ def test_zp0_01_sanitize_master_dirty_for_role_matrix() -> None:
         for forbidden in ("近期销售", "应收", "42000", "88000", "1200~4800", "cents", "¥"):
             assert forbidden not in f.detail, f"ops detail 泄漏 {forbidden!r}: {f.detail}"
     for d in ops_rep.disclosures:
-        assert "88000" not in d and "¥880.00" not in d
+        assert "88000" not in d
+        assert "¥880.00" not in d
 
     # scm：同时剥离客户明细与全部财务金额
     scm_rep = sanitize_master_dirty_for_role(report, "scm")
@@ -224,17 +225,27 @@ def test_zp1_15_remote_brain_allowlist_and_key_path_containment(
     outside.write_bytes(b"k")
     link_inside = cfg / "keys" / "evil.key"
     link_inside.parent.mkdir(parents=True)
-    os.symlink(outside, link_inside)
 
     with pytest.raises(RemoteBrainUrlError, match="穿越"):
         validate_remote_brain_key_path(str(cfg / "keys" / ".." / "outside.key"), config_dir=cfg)
-    with pytest.raises(RemoteBrainUrlError, match="符号链接"):
-        validate_remote_brain_key_path(str(link_inside), config_dir=cfg)
     with pytest.raises(RemoteBrainUrlError, match="越界"):
         validate_remote_brain_key_path(str(outside), config_dir=cfg)
 
     valid_key = cfg / "keys" / "t1_remote_brain_ed25519.key"
     assert validate_remote_brain_key_path(str(valid_key), config_dir=cfg) == valid_key.resolve()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink 专项")
+def test_zp1_15_remote_brain_key_path_rejects_symlink(tmp_path: Path) -> None:
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    outside = tmp_path / "outside.key"
+    outside.write_bytes(b"k")
+    link_inside = cfg / "keys" / "evil.key"
+    link_inside.parent.mkdir(parents=True)
+    os.symlink(outside, link_inside)
+    with pytest.raises(RemoteBrainUrlError, match="符号链接"):
+        validate_remote_brain_key_path(str(link_inside), config_dir=cfg)
 
 
 def test_zp1_15_pinned_transport_pins_ip_sni_and_blocks_redirects() -> None:

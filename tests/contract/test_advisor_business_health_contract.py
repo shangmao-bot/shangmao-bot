@@ -60,7 +60,9 @@ def test_business_health_diagnosis_all_roles_rls_and_clean_signal_packet(
             local_draft=draft, viewer_role=role, mode="expert", protocol_version="2"
         )
         wire = json.dumps(pkt, ensure_ascii=False)
-        assert "¥" not in wire and "￥" not in wire and "毛利" not in wire
+        assert "¥" not in wire
+        assert "￥" not in wire
+        assert "毛利" not in wire
         assert pkt["business_posture"] != "stable"
         codes = [f["metric_code"] for f in pkt["signal_facts"]]
         assert "revenue_yoy" not in codes
@@ -70,7 +72,8 @@ def test_business_health_diagnosis_all_roles_rls_and_clean_signal_packet(
         # 公司级汇总不得绑定任一条分部或重点客户明细。
         assert not entity_map
         assert not any("entity_token" in fact for fact in pkt["signal_facts"])
-        assert "ar_overdue_ratio" not in codes and "expense_sales_ratio" not in codes
+        assert "ar_overdue_ratio" not in codes
+        assert "expense_sales_ratio" not in codes
         directions = {f["metric_code"]: f["direction"] for f in pkt["signal_facts"]}
         assert directions["gross_margin_rate"] == "down"
         assert directions["revenue_mom"] == "up"

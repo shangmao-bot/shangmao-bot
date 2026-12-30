@@ -19,7 +19,8 @@ pytestmark = pytest.mark.unit
 
 def _load_hbn_mod(mod_name: str = "_test_hbn_flow_regressions") -> Any:
     spec = importlib.util.spec_from_file_location(mod_name, str(FETCHER_PATH))
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = mod
     spec.loader.exec_module(mod)

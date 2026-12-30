@@ -40,9 +40,12 @@ def test_wo46_new_js_modules_strict_zero_innerhtml_and_xss_guard() -> None:
 
     # 闭环 Opus 5.5 R2 P1-1：锁死 scatterQuadrant 与 donut 对 charts.js 的参数名契约
     renderer_src = (_STATIC_DIR / "module_renderer.js").read_text(encoding="utf-8")
-    assert "xFormat:" not in renderer_src and "yFormat:" not in renderer_src
-    assert "formatX," in renderer_src and "formatY," in renderer_src
-    assert "fullLabel:" in renderer_src and "centerValue," in renderer_src
+    assert "xFormat:" not in renderer_src
+    assert "yFormat:" not in renderer_src
+    assert "formatX," in renderer_src
+    assert "formatY," in renderer_src
+    assert "fullLabel:" in renderer_src
+    assert "centerValue," in renderer_src
 
 
 def test_wo46_index_html_loads_scripts_in_order_and_zero_cdn() -> None:

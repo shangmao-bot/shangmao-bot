@@ -534,7 +534,8 @@ def test_ing07_ing08_ing12_ing19_db_invariants(seed, tmp_path: Path) -> None:
                 text("SELECT name FROM std_customers WHERE tenant_id = :t"), {"t": t}
             ).all()
         }
-        assert "同名超市" in names and "同名超市（C003）" in names
+        assert "同名超市" in names
+        assert "同名超市（C003）" in names
         pname, pcat = s.execute(
             text(
                 "SELECT name, base_category FROM std_products"
@@ -542,7 +543,8 @@ def test_ing07_ing08_ing12_ing19_db_invariants(seed, tmp_path: Path) -> None:
             ),
             {"t": t},
         ).one()
-        assert pname == "可乐升级版" and pcat == "碳酸饮料"
+        assert pname == "可乐升级版"
+        assert pcat == "碳酸饮料"
 
     # ING-19: 适配器兜底分类（日配饮品/日配商品/日配食品）不得覆盖已精修品名/品类
     pkg_fallback_cat = _make_pkg(
@@ -582,7 +584,8 @@ def test_ing02_lakala_fetcher_to_adapter_e2e_db(seed, tmp_path: Path) -> None:
     spec = importlib.util.spec_from_file_location(
         "lkl_e2e_ing02", REPO_ROOT / "fetchers/lakala/lakala_auto_refresh.py"
     )
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     lkl = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(lkl)
 
@@ -684,7 +687,8 @@ def test_ing02_lakala_fetcher_to_adapter_e2e_db(seed, tmp_path: Path) -> None:
                 text("SELECT name FROM std_customers WHERE tenant_id = :t"), {"t": seed.tenant_id}
             ).all()
         }
-        assert "正常门店" in custs and "已停用老店" not in custs
+        assert "正常门店" in custs
+        assert "已停用老店" not in custs
         bqty, exp = s.execute(
             text(
                 "SELECT (SELECT base_qty FROM std_sales_order_lines WHERE tenant_id = :t LIMIT 1),"

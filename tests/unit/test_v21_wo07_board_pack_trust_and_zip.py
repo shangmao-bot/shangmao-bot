@@ -179,8 +179,8 @@ def test_catalog_manifest_verification_version_compat_and_ssrf_guard(
     cat = verify_catalog_manifest(raw, extra_pubkeys={"cat-key": pub})
     assert cat.key_id == "cat-key"
 
+    tampered_cat = raw.replace(b"2026-12-01T00:00:00Z", b"2026-12-01T00:00:01Z")
     with pytest.raises(SignatureVerificationError):
-        tampered_cat = raw.replace(b"2026-12-01T00:00:00Z", b"2026-12-01T00:00:01Z")
         verify_catalog_manifest(tampered_cat, extra_pubkeys={"cat-key": pub})
 
     assert is_version_compatible("2.1.0", "2.1.0") is True

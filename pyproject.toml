@@ -1,6 +1,6 @@
 [project]
 name = "shangmao-bot"
-version = "1.7.19"
+version = "1.7.21"
 license = "LicenseRef-MITNC-1.0"
 license-files = ["LICENSE"]
 description = "啄客AI（新经销旗下AI产品）：经销商生意洞察管家，面向快消经销商的开源本地化经营预警雷达与业财决策工作台"
@@ -56,16 +56,22 @@ src = ["src", "tests", "probes", "extract_readonly"]
 extend-exclude = ["private", ".v2c", "99_*"]
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "B", "C4", "SIM", "RUF"]
+select = ["E", "F", "W", "I", "B", "C4", "SIM", "RUF", "PT"]
 # 本项目文档与注释以中文书写，全角标点（），"" 等是正常用法，
 # RUF001/002/003 的"易混淆 Unicode"提示对中文项目是噪音，予以关闭。
 ignore = ["RUF001", "RUF002", "RUF003"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/**" = ["PT"]
+"scripts/release_gate.py" = ["PT"]
+"probes/**" = ["PT"]
+"fetchers/**" = ["PT"]
 
 [tool.mypy]
 python_version = "3.11"
 mypy_path = "src"
 strict = true
-warn_return_any = false
+warn_return_any = true
 disallow_untyped_decorators = false
 plugins = ["pydantic.mypy"]
 

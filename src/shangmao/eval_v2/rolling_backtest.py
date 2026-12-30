@@ -916,7 +916,7 @@ def run_erp_rolling_backtest(
                     store_actual[sid][st] += act_st
 
             # Top-K 复购命中率、覆盖率与估算毛利（逐门店取前 K，再聚合）
-            for _st, st_pairs in pairs_by_store.items():
+            for st_pairs in pairs_by_store.values():
                 k_eff = min(top_k, len(st_pairs))
                 ranked_pred = sorted(
                     st_pairs,

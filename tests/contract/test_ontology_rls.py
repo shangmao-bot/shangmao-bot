@@ -26,7 +26,7 @@ from shangmao.ontology.keys import canonical_customer_key, customer_natural_key,
 pytestmark = pytest.mark.contract
 
 
-@pytest.fixture()
+@pytest.fixture
 def ont_two_lines(seed, tmp_path: Path):
     t = seed.tenant_id
     other_t = f"{t}-other"
@@ -231,7 +231,8 @@ def test_no_materialized_views_and_security_invoker_view(seed, ont_two_lines) ->
                 " WHERE n.nspname = 'public' AND c.relname = 'v_canonical_customers'"
             )
         )
-        assert opts is not None and "security_invoker=true" in opts
+        assert opts is not None
+        assert "security_invoker=true" in opts
 
 
 def test_quarantine_denied_for_sales_and_cross_tenant_isolated(as_role, ont_two_lines) -> None:

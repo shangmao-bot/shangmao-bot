@@ -417,7 +417,8 @@ def test_wo36_b3_zhoupu_ambiguous_lines_order_independent(
     assert outcomes[0]["qa_amb"] == 2
     assert "待核" in outcomes[0]["qa_text"]
     assert outcomes[0] == outcomes[1]
-    assert outcomes[1]["ov_gross"] is None and outcomes[2]["ov_gross"] is None
+    assert outcomes[1]["ov_gross"] is None
+    assert outcomes[2]["ov_gross"] is None
 
 
 def test_wo36_b4_qince_header_only_385_qa_and_evening_briefing(

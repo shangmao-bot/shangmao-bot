@@ -6,7 +6,7 @@ import base64
 import json
 import os
 import stat
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -53,7 +53,7 @@ def _enc_v1(pub_b64: str, clear_obj: dict[str, Any], job_id: str) -> dict[str, A
     ct = AESGCM(key).encrypt(
         nonce,
         json.dumps(clear_obj, ensure_ascii=False).encode("utf-8"),
-        f"zhuoke-v1:{job_id}".encode("utf-8"),
+        f"zhuoke-v1:{job_id}".encode(),
     )
     return {
         "aad_version": "v1",
@@ -76,7 +76,7 @@ def _seed_bleed_and_churn_tenant(admin_engine, tid: str, as_of: date) -> tuple[i
                 ),
                 {
                     "t": tid,
-                    "cut": datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc),
+                    "cut": datetime(2026, 11, 30, 12, 0, tzinfo=UTC),
                     "bh": f"b-{tid}",
                 },
             ).scalar_one()
@@ -130,7 +130,7 @@ def _seed_bleed_and_churn_tenant(admin_engine, tid: str, as_of: date) -> tuple[i
                         "t": tid,
                         "doc": f"SO-{days_ago}-{pid}",
                         "bd": bd,
-                        "pa": datetime(bd.year, bd.month, bd.day, 10, 0, tzinfo=timezone.utc),
+                        "pa": datetime(bd.year, bd.month, bd.day, 10, 0, tzinfo=UTC),
                         "cid": cid,
                         "bid": bid,
                     },
@@ -277,7 +277,7 @@ def test_ca01_ca12_ca19_bleed_stop_churn_and_degrade_on_pg16(
                 "t": tid,
                 "doc": f"RET-NULL-{tid}",
                 "bd": as_of - timedelta(days=10),
-                "pa": datetime(2026, 11, 20, 10, 0, tzinfo=timezone.utc),
+                "pa": datetime(2026, 11, 20, 10, 0, tzinfo=UTC),
                 "cid": cid,
                 "bid": bid_ret,
             },
@@ -579,7 +579,8 @@ def test_ca07_ca08_ca09_poll_refunds_and_daily_usage_on_pg16(app_engine, tmp_pat
             config_dir=tmp_path,
             http_client=tampered_poll,
         )
-        assert out4["status"] == "failed" and out4["error_code"] == "decrypt_failed"
+        assert out4["status"] == "failed"
+        assert out4["error_code"] == "decrypt_failed"
         assert (
             cloud_advisor.get_user_daily_usage_detail(s, tid, uid)["admin_auto_expert_credits_used"]
             == 0
@@ -738,7 +739,8 @@ def test_ca06_ca10_ca11_ca17_ca20_and_al23_routes_on_pg16(
             composer.SanitizationResult(redacted_text="加上毛利瀑布和应收"),
             "",
         )
-        assert out_cap.mode == "compose" and "8 张卡片上限" in out_cap.explanation
+        assert out_cap.mode == "compose"
+        assert "8 张卡片上限" in out_cap.explanation
 
         base_1 = ModuleSpec.model_validate(
             {
@@ -789,7 +791,8 @@ def test_ca06_ca10_ca11_ca17_ca20_and_al23_routes_on_pg16(
             composer.SanitizationResult(redacted_text="把热力图去掉"),
             "",
         )
-        assert out_empty.mode == "unsupported" and "至少需保留 1 张" in out_empty.explanation
+        assert out_empty.mode == "unsupported"
+        assert "至少需保留 1 张" in out_empty.explanation
 
     # 4) CA-11: 30 个活跃模块满额时 rollback 返回 400（而非 500）
     pub_spec = {

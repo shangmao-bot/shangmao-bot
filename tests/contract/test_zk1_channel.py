@@ -1000,7 +1000,7 @@ def test_zk1_03_t13_insufficient_rejected_timeout_unknown_and_settled_fallback(
             algorithm=hashes.SHA256(), length=32, salt=None, info=cloud_advisor.HKDF_INFO
         ).derive(srv_priv.exchange(client_pub))
         nonce = b"\x11" * 12
-        aad_v1 = f"zhuoke-v1:{ctx_job.cloud_job_id}".encode("utf-8")
+        aad_v1 = f"zhuoke-v1:{ctx_job.cloud_job_id}".encode()
         bad_clear = {
             "reply": {
                 "headline": "违规夹带裸数字 99999 元 {{F1}}",

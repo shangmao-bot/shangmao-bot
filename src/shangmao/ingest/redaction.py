@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import os
 import re
+import secrets
 import unicodedata
 from collections.abc import Iterable, Mapping
+from pathlib import Path
 from typing import Any
 
 # 常见繁体→简体归一表（覆盖港澳台/旧版 ERP 导出表头）
@@ -215,6 +220,107 @@ def redact_pii_text(value: str) -> str:
     s = _VAL_BANK_CARD_RE.sub("[BANK_REDACTED]", s)
     s = _VAL_PHONE_RE.sub("[PHONE_REDACTED]", s)
     s = _VAL_EMAIL_RE.sub("[EMAIL_REDACTED]", s)
+    return s
+
+
+# 结构化业务键列：避免不同 18 位单号/行号/客户码被压成同一占位符（防 ZK-B-01），
+# 若命中 PII 形态则改用租户加盐 HMAC 不可逆映射，既不落明文又保持唯一性与重号拦截。
+STRUCTURED_KEY_COLUMNS: frozenset[str] = frozenset(
+    {
+        "line_no",
+        "source_line_no",
+        "order_id",
+        "doc_no",
+        "source_order_id",
+        "source_doc_no",
+        "return_id",
+        "store_id",
+        "customer_id",
+        "customer_code",
+        "delivery_store_id",
+        "sku_id",
+        "sku_code",
+        "barcode",
+        "gtin",
+        "warehouse_id",
+        "batch_no",
+        "lot_no",
+        "payment_id",
+        "purchase_id",
+        "po_id",
+        "fee_id",
+        "move_id",
+        "receipt_id",
+        "settlement_doc_no",
+        "source_record_id",
+    }
+)
+
+
+_REDACTION_SECRET_CACHE: dict[str, str] = {}
+
+
+def load_or_create_redaction_secret() -> str:
+    """读取或原子发布库外 256-bit 本机脱敏密钥（0600），空文件直接报错拒绝退化。"""
+    env_secret = (os.environ.get("SMB_PII_REDACTION_SECRET") or "").strip()
+    if env_secret:
+        return env_secret
+    home_raw = (os.environ.get("SHANGMAO_HOME") or "").strip()
+    base_dir = Path(home_raw).expanduser() if home_raw else (Path.home() / ".shangmao")
+    key_path = base_dir / "pii_redaction_secret.key"
+    cache_k = str(key_path)
+    if cache_k in _REDACTION_SECRET_CACHE:
+        return _REDACTION_SECRET_CACHE[cache_k]
+    base_dir.mkdir(parents=True, exist_ok=True)
+    if key_path.exists():
+        sec = key_path.read_text(encoding="utf-8").strip()
+        if not sec:
+            raise RuntimeError(f"脱敏密钥文件为空或已损坏（拒绝回退临时密钥）: {key_path}")
+        _REDACTION_SECRET_CACHE[cache_k] = sec
+        return sec
+    generated = secrets.token_hex(32)
+    tmp_path = base_dir / f".pii_redaction_secret.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        try:
+            os.write(fd, (generated + "\n").encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            os.link(str(tmp_path), str(key_path))
+            sec = generated
+        except FileExistsError:
+            sec = key_path.read_text(encoding="utf-8").strip()
+            if not sec:
+                raise RuntimeError(
+                    f"脱敏密钥文件为空或已损坏（拒绝回退临时密钥）: {key_path}"
+                ) from None
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+    _REDACTION_SECRET_CACHE[cache_k] = sec
+    return sec
+
+
+def redact_structured_key(value: str, *, salt: str = "") -> str:
+    """对结构化键中疑似 PII 的片段做库外密钥加盐 HMAC 不可逆替换，保留原键区分度。"""
+    if not value or len(value) < 6:
+        return value
+    salt_bytes = (salt or f"{load_or_create_redaction_secret()}:shangmao-key-redact-v2").encode(
+        "utf-8"
+    )
+
+    def _hmac_token(tag: str, match: re.Match[str]) -> str:
+        digest = hmac.new(
+            salt_bytes, f"{tag}:{match.group(0)}".encode(), hashlib.sha256
+        ).hexdigest()[:16]
+        return f"[{tag}_HMAC_{digest}]"
+
+    s = _VAL_ID_CARD_RE.sub(lambda m: _hmac_token("ID", m), value)
+    s = _VAL_BANK_CARD_RE.sub(lambda m: _hmac_token("BANK", m), s)
+    s = _VAL_PHONE_RE.sub(lambda m: _hmac_token("PHONE", m), s)
+    s = _VAL_EMAIL_RE.sub(lambda m: _hmac_token("EMAIL", m), s)
     return s
 
 

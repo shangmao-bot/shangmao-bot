@@ -127,7 +127,8 @@ def test_v170_confirm_token_8_fields_ttl_bound_tamper_and_nonce_replay(tmp_path:
         req_id="req_1",
         now_epoch=now_ts + 10,
     )
-    assert not ok and reason == "invalid_signature"
+    assert not ok
+    assert reason == "invalid_signature"
 
     # 2) 超长有效期（exp > now + 600s）直接拒绝
     ok, reason = cloud_advisor.verify_and_consume_confirm_token(
@@ -137,7 +138,8 @@ def test_v170_confirm_token_8_fields_ttl_bound_tamper_and_nonce_replay(tmp_path:
         req_id="req_1",
         now_epoch=now_ts - 5,
     )
-    assert not ok and reason == "token_expired_or_ttl_exceeded"
+    assert not ok
+    assert reason == "token_expired_or_ttl_exceeded"
 
     # 3) 过期（now >= exp）直接拒绝
     ok, reason = cloud_advisor.verify_and_consume_confirm_token(
@@ -147,7 +149,8 @@ def test_v170_confirm_token_8_fields_ttl_bound_tamper_and_nonce_replay(tmp_path:
         req_id="req_1",
         now_epoch=now_ts + 600,
     )
-    assert not ok and reason == "token_expired_or_ttl_exceeded"
+    assert not ok
+    assert reason == "token_expired_or_ttl_exceeded"
 
     # 4) 换人 / 换档 / 版本变更 / 信号变更全部拒绝
     for override, exp_reason in [
@@ -166,7 +169,8 @@ def test_v170_confirm_token_8_fields_ttl_bound_tamper_and_nonce_replay(tmp_path:
             req_id="req_1",
             now_epoch=now_ts + 10,
         )
-        assert not ok and reason == exp_reason, f"期望 {exp_reason}，实际 {reason}"
+        assert not ok, f"期望 {exp_reason}，实际 {reason}"
+        assert reason == exp_reason, f"期望 {exp_reason}，实际 {reason}"
 
     # 5) 首次正确校验通过并核销 nonce；第二次重放同一凭证立即拒
     ok1, r1 = cloud_advisor.verify_and_consume_confirm_token(
@@ -176,7 +180,8 @@ def test_v170_confirm_token_8_fields_ttl_bound_tamper_and_nonce_replay(tmp_path:
         req_id="req_ok_1",
         now_epoch=now_ts + 10,
     )
-    assert ok1 and r1 == "ok"
+    assert ok1
+    assert r1 == "ok"
 
     ok2, r2 = cloud_advisor.verify_and_consume_confirm_token(
         sess,  # type: ignore[arg-type]
@@ -185,7 +190,8 @@ def test_v170_confirm_token_8_fields_ttl_bound_tamper_and_nonce_replay(tmp_path:
         req_id="req_ok_2",
         now_epoch=now_ts + 12,
     )
-    assert not ok2 and r2 == "nonce_replayed"
+    assert not ok2
+    assert r2 == "nonce_replayed"
 
 
 def test_v170_aad_v2_strict_4_step_delivery_restart_recovery_and_25h_sweep(
@@ -271,7 +277,7 @@ def test_v170_aad_v2_strict_4_step_delivery_restart_recovery_and_25h_sweep(
         aes_key = HKDF(
             algorithm=hashes.SHA256(), length=32, salt=None, info=cloud_advisor.HKDF_INFO
         ).derive(shared)
-        aad = f"zhuoke-v2:{job_id}:{principal_id}:{actual_tier}:{settled_credits}".encode("utf-8")
+        aad = f"zhuoke-v2:{job_id}:{principal_id}:{actual_tier}:{settled_credits}".encode()
         clear = {
             "actual_tier": actual_tier,
             "settled_credits": settled_credits,
@@ -392,7 +398,8 @@ def test_v170_aad_v2_strict_4_step_delivery_restart_recovery_and_25h_sweep(
     cloud_advisor._JOB_CACHE.clear()
     key_file = cloud_advisor._ephemeral_key_path(viewer.tenant_id, tok_hash, tmp_path)
     ctx_file = cloud_advisor._ephemeral_ctx_path(viewer.tenant_id, tok_hash, tmp_path)
-    assert key_file.is_file() and ctx_file.is_file()
+    assert key_file.is_file()
+    assert ctx_file.is_file()
 
     # 先验证 AAD v2 篡改外部 settled_credits 必然触发 AES-GCM 验签失败
     loaded_ctx = cloud_advisor._load_ephemeral_job_context(
@@ -428,7 +435,8 @@ def test_v170_aad_v2_strict_4_step_delivery_restart_recovery_and_25h_sweep(
     assert res["credits_charged"] == 15
     assert res["actual_tier"] == "standard"
     assert res["acked"] is True
-    assert not key_file.exists() and not ctx_file.exists(), "步骤 ④ 必须彻底擦除临时私钥与上下文"
+    assert not key_file.exists(), "步骤 ④ 必须彻底擦除临时私钥与上下文"
+    assert not ctx_file.exists(), "步骤 ④ 必须彻底擦除临时私钥与上下文"
 
     idx1 = events.index("step1_decrypt_verify")
     idx2 = events.index("step2_persist_plaintext")
@@ -445,7 +453,8 @@ def test_v170_aad_v2_strict_4_step_delivery_restart_recovery_and_25h_sweep(
         config_dir=tmp_path,
         http_client=mock_client,
     )
-    assert res2["status"] == "ready" and res2["credits_charged"] == 15
+    assert res2["status"] == "ready"
+    assert res2["credits_charged"] == 15
 
     # 验证 25h 孤儿私钥清扫
     orphan_hash = "a" * 64
@@ -455,7 +464,8 @@ def test_v170_aad_v2_strict_4_step_delivery_restart_recovery_and_25h_sweep(
     old_mtime = time.time() - (26 * 3600)
     os.utime(orphan_key, (old_mtime, old_mtime))
     swept = cloud_advisor.sweep_orphan_ephemeral_keys(viewer.tenant_id, config_dir=tmp_path)
-    assert swept == 1 and not orphan_key.exists()
+    assert swept == 1
+    assert not orphan_key.exists()
     mock_client.close()
 
 

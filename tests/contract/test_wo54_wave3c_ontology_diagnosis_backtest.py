@@ -509,7 +509,8 @@ def test_w6_02_dimension_single_bind_and_merge_dual_key(
             ),
             {"t": t, "cid": c2, "dk": "route"},
         ).all()
-        assert len(joined) == 1 and joined[0][0] == "R1"
+        assert len(joined) == 1
+        assert joined[0][0] == "R1"
 
         visible, _unbound = _visible_terminals(
             s, t, date(2026, 11, 1), dim_key="route"
@@ -820,7 +821,9 @@ def test_w6_05_ops_scm_hide_fin_amounts_in_growth_and_engine() -> None:
         role="ops",
     )
     txt = credit_ops.render_verified_summary_text()
-    assert "25000.00元" not in txt and "20000.00元" not in txt and "5000.00元" not in txt
+    assert "25000.00元" not in txt
+    assert "20000.00元" not in txt
+    assert "5000.00元" not in txt
     assert "current_sales_cents" not in credit_ops.extra_verifier_facts
     assert credit_ops.aligned_metrics.pos_sales_cents is None
 
@@ -912,7 +915,9 @@ def test_w6_14_match_record_rejects_missing_channel_when_required() -> None:
         window_end=date(2026, 11, 20),
         require_channel_match=True,
     )
-    assert ok is False and unm is not None and unm.reason == "missing_channel"
+    assert ok is False
+    assert unm is not None
+    assert unm.reason == "missing_channel"
     ok_ok, unm_ok = _match_record_to_grain(
         {**base, "channel": "catering_qr_menu"},
         grain,
@@ -921,7 +926,8 @@ def test_w6_14_match_record_rejects_missing_channel_when_required() -> None:
         window_end=date(2026, 11, 20),
         require_channel_match=True,
     )
-    assert ok_ok is True and unm_ok is None
+    assert ok_ok is True
+    assert unm_ok is None
     ok_mis, unm_mis = _match_record_to_grain(
         {**base, "channel": "other"},
         grain,
@@ -930,7 +936,8 @@ def test_w6_14_match_record_rejects_missing_channel_when_required() -> None:
         window_end=date(2026, 11, 20),
         require_channel_match=True,
     )
-    assert ok_mis is False and unm_mis is None
+    assert ok_mis is False
+    assert unm_mis is None
 
 
 # ── W6-07 ───────────────────────────────────────────────────────────────────

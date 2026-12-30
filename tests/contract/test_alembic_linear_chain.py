@@ -99,7 +99,8 @@ def test_reconcile_alembic_0026_script_dry_run_and_apply(admin_engine) -> None:
     spec = importlib.util.spec_from_file_location(
         "reconcile_alembic_0026", _REPO_ROOT / "scripts" / "reconcile_alembic_0026.py"
     )
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     import sys
 

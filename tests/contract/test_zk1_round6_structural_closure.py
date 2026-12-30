@@ -456,7 +456,8 @@ def test_zk1_r6_slot_negations_inflected_causes_and_closed_world_cache_subjects(
             cloud_content_epoch="ep_r6",
             data_import_epoch="imp_r6",
         )
-        assert hit_ok is not None and hit_ok[0].engine_mode == "cloud_expert_verified"
+        assert hit_ok is not None
+        assert hit_ok[0].engine_mode == "cloud_expert_verified"
 
         tampered_replies = [
             "水电费为 ¥300.00。",
@@ -514,4 +515,5 @@ def test_zk1_r6_slot_negations_inflected_causes_and_closed_world_cache_subjects(
                 cloud_content_epoch="ep_r6",
                 data_import_epoch="imp_r6",
             )
-            assert hit is not None and hit[0].engine_mode == "deterministic", (bad_rep, hit[0])
+            assert hit is not None, (bad_rep, hit)
+            assert hit[0].engine_mode == "deterministic", (bad_rep, hit[0])

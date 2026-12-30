@@ -137,7 +137,8 @@ def test_full_five_role_login_matrix_offboarding_and_brute_force(
     # 1) 开箱首次初始化（防 CSRF + 防并发/二次抢注）
     boss_client = TestClient(app)
     st0 = boss_client.get("/api/auth/status")
-    assert st0.status_code == 200 and st0.json()["needs_setup"] is True
+    assert st0.status_code == 200
+    assert st0.json()["needs_setup"] is True
 
     no_csrf = boss_client.post(
         "/api/auth/setup",
@@ -270,7 +271,8 @@ def test_full_five_role_login_matrix_offboarding_and_brute_force(
         headers=_CSRF,
         json={"is_active": False},
     )
-    assert dis.status_code == 200 and dis.json()["sessions_revoked"] is True
+    assert dis.status_code == 200
+    assert dis.json()["sessions_revoked"] is True
     assert sales_c.get("/api/workbench/overview").status_code == 401
     assert sales_c.get("/api/auth/me").status_code == 401
     relogin_dis = TestClient(app).post(
@@ -286,7 +288,8 @@ def test_full_five_role_login_matrix_offboarding_and_brute_force(
         headers=_CSRF,
         json={"new_password": "OpsResetPass2027!"},
     )
-    assert reset_r.status_code == 200 and reset_r.json()["revoked_sessions"] >= 1
+    assert reset_r.status_code == 200
+    assert reset_r.json()["revoked_sessions"] >= 1
     assert ops_c.get("/api/auth/me").status_code == 401
 
     ops_c1, _ = _login_client("ops1", "OpsResetPass2027!")
@@ -306,7 +309,8 @@ def test_full_five_role_login_matrix_offboarding_and_brute_force(
 
     # 强制下线 fin1
     kick = boss_client.post(f"/api/admin/users/{pks['fin1']}/revoke-sessions", headers=_CSRF)
-    assert kick.status_code == 200 and kick.json()["revoked_sessions"] >= 1
+    assert kick.status_code == 200
+    assert kick.json()["revoked_sessions"] >= 1
     assert fin_c.get("/api/auth/me").status_code == 401
 
     # 签发只读 API 令牌：可读接口 200，管理写接口 403

@@ -361,7 +361,8 @@ class TestSafetyFloor:
         assert credit[0].billing_customer_id == world["hq"]
         assert credit[0].amount_cents == 600_000
         overdue = [a for a in sf01 if "SO-A1" in a.evidence_docs]
-        assert overdue and "SO-A2" in overdue[0].evidence_docs
+        assert overdue
+        assert "SO-A2" in overdue[0].evidence_docs
         missing_term = [a for a in sf01 if a.missing_data_disclosure]
         assert missing_term, "缺账期绝不报平安"
         assert missing_term[0].missing_data_disclosure == "缺合同账期，待核账期"
@@ -369,31 +370,40 @@ class TestSafetyFloor:
         assert missing_term[0].amount_cents == 50_000
 
         sf02 = [a for a in alerts if a.invariant_id == "sf_02_payment_vs_ar_gap"]
-        assert sf02 and sf02[0].amount_cents == 20_000
-        assert "PAY-1" in sf02[0].evidence_docs and "SO-A1" in sf02[0].evidence_docs
+        assert sf02
+        assert sf02[0].amount_cents == 20_000
+        assert "PAY-1" in sf02[0].evidence_docs
+        assert "SO-A1" in sf02[0].evidence_docs
 
         sf03 = [a for a in alerts if a.invariant_id == "sf_03_large_negative_stock"]
-        assert sf03 and "主仓" in sf03[0].detail and "SKU-001" in sf03[0].detail
+        assert sf03
+        assert "主仓" in sf03[0].detail
+        assert "SKU-001" in sf03[0].detail
         assert sf03[0].missing_data_disclosure == "账面未盘点"
 
         sf04 = [a for a in alerts if a.invariant_id == "sf_04_large_return_or_reversal"]
         large = [a for a in sf04 if a.amount_cents == 300_000]
-        assert large and "RT-1" in large[0].evidence_docs
+        assert large
+        assert "RT-1" in large[0].evidence_docs
         cross_month = [a for a in sf04 if "跨月" in a.detail]
-        assert cross_month and "SO-R1" in cross_month[0].evidence_docs
+        assert cross_month
+        assert "SO-R1" in cross_month[0].evidence_docs
         assert any(d for d in report.disclosures if "SO-R2" in d and "original_doc_id" in d)
 
         sf05 = [a for a in alerts if a.invariant_id == "sf_05_expired_policy_in_use"]
-        assert sf05 and "SO-G1" in sf05[0].evidence_docs
+        assert sf05
+        assert "SO-G1" in sf05[0].evidence_docs
 
         sf06 = [
             a for a in alerts if a.invariant_id == "sf_06_verified_cost_inversion_and_near_expiry"
         ]
         inv = [a for a in sf06 if "倒挂" in a.detail]
         # 行成本 base_qty(12) × 200 − 行收入 trade_qty(10) × 100 = 1400 分
-        assert inv and inv[0].amount_cents == 1400
+        assert inv
+        assert inv[0].amount_cents == 1400
         near = [a for a in sf06 if "临期" in a.detail]
-        assert near and any("主仓" in a.detail and "SKU-002" in a.detail for a in near)
+        assert near
+        assert any("主仓" in a.detail and "SKU-002" in a.detail for a in near)
         assert all("残次仓" not in a.detail for a in near), "残次仓不得混入临期预警"
         assert any("SKU-003" in d and "缺成本" in d for d in report.disclosures)
         assert any("缺效期" in d for d in report.disclosures)
@@ -441,7 +451,8 @@ class TestSafetyFloor:
             a for a in report.alerts if a.invariant_id == "sf_01_ar_overdue_or_credit_breach"
         ]
         overdue = [a for a in sf01 if a.evidence_docs]
-        assert overdue and overdue[0].evidence_docs == ["SO-A1"]
+        assert overdue
+        assert overdue[0].evidence_docs == ["SO-A1"]
         assert any("sf_06" in d and "无法核验" in d for d in report.disclosures)
         assert any("盘点记录权限不可见" in (a.missing_data_disclosure or "") for a in report.alerts)
 
@@ -628,7 +639,8 @@ def _assert_dirty_world(report: Any) -> None:
     missing = ALL_DIRTY_CHECK_IDS - detected
     assert recall >= 0.95, f"8 类脏点检出率 {recall} 低于 0.95，缺失：{missing}"
     md05 = [f for f in report.findings if f.check_id == "md_05_terminated_rep_orphan_customer"]
-    assert md05 and md05[0].severity is DirtySeverity.BLOCKING
+    assert md05
+    assert md05[0].severity is DirtySeverity.BLOCKING
     assert report.blocking_count >= 1
     assert report.todo_ranked[0].check_id == "md_05_terminated_rep_orphan_customer"
     assert report.todo_ranked[0].severity is DirtySeverity.BLOCKING
@@ -797,7 +809,8 @@ class TestOpusPartBAuditRegressions:
         snap["sales_orders"][0]["is_reversal"] = "false"
         rep = scan_master_dirty_snapshot(snap, as_of_date=AS_OF)
         md05 = [f for f in rep.findings if f.check_id == "md_05_terminated_rep_orphan_customer"]
-        assert md05 and md05[0].severity is DirtySeverity.HIGH
+        assert md05
+        assert md05[0].severity is DirtySeverity.HIGH
         assert rep.blocking_count == 0
 
     def test_sf01_overdue_order_without_ar_snapshot_never_dropped(self, seed, as_role):

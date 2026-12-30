@@ -181,7 +181,7 @@ def test_signed_link_rejects_short_secret_and_legacy_nonceless_sig(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("SMB_LINK_SECRET", "short-key-under-32-bytes")
-    assert len("short-key-under-32-bytes".encode("utf-8")) < MIN_LINK_SECRET_BYTES
+    assert len(b"short-key-under-32-bytes") < MIN_LINK_SECRET_BYTES
     with pytest.raises(RuntimeError, match="长度不足"):
         sign_detail_link("/d", "sales_order:S-1")
     assert not verify_detail_link(
@@ -197,7 +197,7 @@ def test_signed_link_rejects_short_secret_and_legacy_nonceless_sig(
     exp = int(time.time()) + 60
     legacy_sig = hmac.new(
         STRONG_SECRET.encode("utf-8"),
-        f"sales_order:S-1|{exp}".encode("utf-8"),
+        f"sales_order:S-1|{exp}".encode(),
         hashlib.sha256,
     ).hexdigest()
     assert not verify_detail_link("sales_order:S-1", exp, legacy_sig)
@@ -222,7 +222,7 @@ def test_regex_redos_and_target_doc_type_validation() -> None:
         r"[unclosed",
     ]
     for bad in malicious_patterns:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="正则"):
             validate_safe_regex(bad)
 
     # SETTLES_DOCUMENT 传非法 target_doc_type 抛 ValueError 而非 KeyError

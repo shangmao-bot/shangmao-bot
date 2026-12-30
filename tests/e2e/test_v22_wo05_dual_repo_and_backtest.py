@@ -14,7 +14,7 @@ import socket
 import sqlite3
 import subprocess
 import time
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -97,7 +97,7 @@ def _seed_full_e2e_tenant(admin_engine, tenant_id: str, as_of: date) -> dict[str
                 ),
                 {
                     "tid": tenant_id,
-                    "cut": datetime(as_of.year, as_of.month, as_of.day, 18, 0, tzinfo=timezone.utc),
+                    "cut": datetime(as_of.year, as_of.month, as_of.day, 18, 0, tzinfo=UTC),
                     "bh": f"e2e-{tenant_id}",
                 },
             ).scalar_one()
@@ -205,7 +205,7 @@ def _seed_full_e2e_tenant(admin_engine, tenant_id: str, as_of: date) -> dict[str
                         "tid": tenant_id,
                         "doc": doc_no,
                         "bd": bd,
-                        "pa": datetime(bd.year, bd.month, bd.day, 10, 0, tzinfo=timezone.utc),
+                        "pa": datetime(bd.year, bd.month, bd.day, 10, 0, tzinfo=UTC),
                         "cid": cid,
                         "bid": bid,
                     },
@@ -273,7 +273,7 @@ def _seed_full_e2e_tenant(admin_engine, tenant_id: str, as_of: date) -> dict[str
                     "tid": tenant_id,
                     "doc": f"RET-{r_idx}-{tenant_id}",
                     "bd": rbd,
-                    "pa": datetime(rbd.year, rbd.month, rbd.day, 14, 0, tzinfo=timezone.utc),
+                    "pa": datetime(rbd.year, rbd.month, rbd.day, 14, 0, tzinfo=UTC),
                     "cid": stores["churn_vip"],
                     "bid": bid,
                 },
@@ -639,7 +639,7 @@ def test_temporal_holdout_backtest_no_future_leakage(admin_engine, seed) -> None
                 ),
                 {
                     "tid": tid,
-                    "cut": datetime(t_end.year, t_end.month, t_end.day, 18, 0, tzinfo=timezone.utc),
+                    "cut": datetime(t_end.year, t_end.month, t_end.day, 18, 0, tzinfo=UTC),
                     "bh": f"bt-{tid}",
                 },
             ).scalar_one()
@@ -706,7 +706,7 @@ def test_temporal_holdout_backtest_no_future_leakage(admin_engine, seed) -> None
                         "tid": tid,
                         "doc": doc,
                         "bd": bd,
-                        "pa": datetime(bd.year, bd.month, bd.day, 10, 0, tzinfo=timezone.utc),
+                        "pa": datetime(bd.year, bd.month, bd.day, 10, 0, tzinfo=UTC),
                         "cid": cid,
                         "bid": bid,
                     },

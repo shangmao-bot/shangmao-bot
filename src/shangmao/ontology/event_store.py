@@ -14,7 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -32,37 +32,37 @@ _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 def _canonical_utc_iso(ts: datetime | str) -> str:
     """将任意时区时间戳规范化为 UTC ISO-8601（消除 PG 时区差异导致的哈希链误报）。"""
     if isinstance(ts, datetime):
-        dt = ts if ts.tzinfo is not None else ts.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc).isoformat()
+        dt = ts if ts.tzinfo is not None else ts.replace(tzinfo=UTC)
+        return dt.astimezone(UTC).isoformat()
     raw = str(ts or "").strip()
     if raw.endswith("Z"):
         raw = raw[:-1] + "+00:00"
     try:
         dt = datetime.fromisoformat(raw)
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc).isoformat()
+            dt = dt.replace(tzinfo=UTC)
+        return dt.astimezone(UTC).isoformat()
     except ValueError:
         return raw
 
 
 def _shanghai_day(ts: datetime | str) -> date:
     if isinstance(ts, datetime):
-        dt = ts if ts.tzinfo is not None else ts.replace(tzinfo=timezone.utc)
+        dt = ts if ts.tzinfo is not None else ts.replace(tzinfo=UTC)
         return dt.astimezone(_SHANGHAI_TZ).date()
     raw = str(ts or "").strip()
     if raw.endswith("Z"):
         raw = raw[:-1] + "+00:00"
     dt = datetime.fromisoformat(raw)
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.replace(tzinfo=UTC)
     return dt.astimezone(_SHANGHAI_TZ).date()
 
 
 def _require_tz_aware(dt: datetime, name: str = "as_known_at") -> datetime:
     if dt.tzinfo is None or dt.utcoffset() is None:
         raise ValueError(f"{name} 必须为带时区的 datetime（严禁传入无时区 naive 时间）")
-    return dt.astimezone(timezone.utc)
+    return dt.astimezone(UTC)
 
 # rebuild 清空重放的本体投影表顺序（先子表/引用表，后主表）
 _PROJECTION_TABLES: tuple[str, ...] = (
@@ -600,7 +600,7 @@ def sync_role_ontologies_to_pg(
             {"t": tenant_id},
         ).all()
     }
-    ts = occurred_at or datetime.now(timezone.utc).isoformat()
+    ts = occurred_at or datetime.now(UTC).isoformat()
     emitted: list[StoredOntologyEvent] = []
     for role_id in sorted(specs.keys()):
         spec = specs[role_id]

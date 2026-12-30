@@ -372,6 +372,7 @@ def test_alembic_single_head_and_zero_duplicate_revisions() -> None:
                             f"{seen[val].name} 与 {py_file.name}"
                         )
                         seen[val] = py_file
-    assert "0014" in seen and "m45_cockpit_modules" in seen
+    assert "0014" in seen
+    assert "m45_cockpit_modules" in seen
     assert Sensitivity.PUBLIC in {Sensitivity.PUBLIC}
     assert ScopeSemantics.TENANT_GLOBAL.value == "tenant_global"

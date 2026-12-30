@@ -288,7 +288,8 @@ def test_zk1_r9_currency_slot_causal_and_stored_prose_contracts() -> None:
     v_fx = audit_advisor_response_against_truth(
         s3, "本期净销售 玖万捌仟美元，上期 ¥7,000.00，环比增长 40.0%。"
     )
-    assert not v_fx.ok and "wrong_currency:non_cny" in v_fx.reasons
+    assert not v_fx.ok
+    assert "wrong_currency:non_cny" in v_fx.reasons
 
     cases = generate_eval_suite(seed=2026).cases
     for tail in (

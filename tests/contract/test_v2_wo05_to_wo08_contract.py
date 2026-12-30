@@ -693,7 +693,7 @@ def test_v2_wo05_to_wo08_full_pg_rls_and_api_contract(
     v2_js = boss_client.get("/static/v2/v2_app.js")
     assert v2_js.status_code == 200
     assert 'nav.addEventListener("click"' in v2_js.text
-    assert 'data-act="verify-close"' in v2_js.text
+    assert '"data-act": "verify-close"' in v2_js.text
 
     # /api/v2/health/expiry-clearance
     r_ec_b = boss_client.get(
@@ -718,7 +718,8 @@ def test_v2_wo05_to_wo08_full_pg_rls_and_api_contract(
     r_inv = boss_client.get(
         "/api/v2/finance/inversion-wave2", params={"period": "2026-11"}, headers=hdr_b
     )
-    assert r_inv.status_code == 200 and r_inv.json()["l1_inverted_count"] == 1
+    assert r_inv.status_code == 200
+    assert r_inv.json()["l1_inverted_count"] == 1
     assert (
         boss_client.get(
             "/api/v2/finance/inversion-wave2",
@@ -779,7 +780,8 @@ def test_v2_wo05_to_wo08_full_pg_rls_and_api_contract(
 
     # /api/v2/shadow-acceptance
     r_sh = boss_client.get("/api/v2/shadow-acceptance", params={"period": "2026-11"}, headers=hdr_b)
-    assert r_sh.status_code == 200 and len(r_sh.json()["gates"]) == 5
+    assert r_sh.status_code == 200
+    assert len(r_sh.json()["gates"]) == 5
 
     # /api/v2/config/lint-preview（缺已登记凭据触发 lint_08；补齐凭据与签认人后编译预演通过）
     r_lp_unreg = boss_client.post(
@@ -798,7 +800,8 @@ def test_v2_wo05_to_wo08_full_pg_rls_and_api_contract(
         },
         headers=hdr_b_csrf,
     )
-    assert r_lp_unreg.status_code == 200 and r_lp_unreg.json()["valid"] is False
+    assert r_lp_unreg.status_code == 200
+    assert r_lp_unreg.json()["valid"] is False
     assert r_lp_unreg.json()["violations"][0]["rule_id"] == "lint_08_never_guess_populated"
 
     r_lp_ok = boss_client.post(
@@ -819,7 +822,8 @@ def test_v2_wo05_to_wo08_full_pg_rls_and_api_contract(
         },
         headers=hdr_b_csrf,
     )
-    assert r_lp_ok.status_code == 200 and r_lp_ok.json()["valid"] is True
+    assert r_lp_ok.status_code == 200
+    assert r_lp_ok.json()["valid"] is True
     r_lp_bad = boss_client.post(
         "/api/v2/config/lint-preview",
         json={
@@ -833,7 +837,8 @@ def test_v2_wo05_to_wo08_full_pg_rls_and_api_contract(
         },
         headers=hdr_b_csrf,
     )
-    assert r_lp_bad.status_code == 200 and r_lp_bad.json()["valid"] is False
+    assert r_lp_bad.status_code == 200
+    assert r_lp_bad.json()["valid"] is False
     assert r_lp_bad.json()["violations"][0]["rule_id"] == "lint_01_unregistered_key"
 
     # -------------------------------- 6) CLI 新子命令 smoke 验证

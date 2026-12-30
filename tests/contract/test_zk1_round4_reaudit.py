@@ -191,7 +191,8 @@ def test_zk1_r4_a31_to_a33_orthogonal_directives_unlocks_and_continuations(
             res_allow = _ask(f"{allow_pfx}，{std_q}", ch="auto")
             assert res_allow["query_scope"]["forbid_remote"] is False, allow_pfx
             assert res_allow["query_scope"]["forbid_paid"] is False, allow_pfx
-            assert counts["cloud_submit"] == 1 and counts["reserve_auto_std"] == 1, allow_pfx
+            assert counts["cloud_submit"] == 1, allow_pfx
+            assert counts["reserve_auto_std"] == 1, allow_pfx
 
         # 2) A32：双轴正交禁令、单轴解禁不串轴、否定/疑问句不误解禁、无前锁疑问句不误加锁
         dual = _ask(f"禁止上云，也禁止扣积分，{std_q}")
@@ -228,7 +229,8 @@ def test_zk1_r4_a31_to_a33_orthogonal_directives_unlocks_and_continuations(
         both_open = _ask(f"现在可以上云并允许扣积分，{std_q}", prev=dual)
         assert both_open["query_scope"]["forbid_remote"] is False
         assert both_open["query_scope"]["forbid_paid"] is False
-        assert counts["cloud_submit"] == 1 and counts["reserve_auto_std"] == 1
+        assert counts["cloud_submit"] == 1
+        assert counts["reserve_auto_std"] == 1
 
         # 无前锁状态询问“能否解除离线限制” -> 不得误判成新加离线锁
         unlocked_prev = {
@@ -354,7 +356,8 @@ def test_zk1_r4_a34_to_a36_two_process_presend_claim_fault_matrix_and_301s_manua
         res1 = fut1.result(timeout=15)
 
     sent_files = sorted(p.name for p in posts_dir.iterdir())
-    assert len(sent_files) == 1 and sent_files[0].startswith("w1_"), (
+    assert len(sent_files) == 1, f"并发双进程发生重复网关 POST: {sent_files}"
+    assert sent_files[0].startswith("w1_"), (
         f"并发双进程发生重复网关 POST: {sent_files}"
     )
     assert res1["mode"] == "cloud_expert_pending"
@@ -688,7 +691,8 @@ def test_zk1_r4_b26_to_b28_c28_to_c30_d24_scopes_card_recovery_ranking_and_unkno
                 rc_j = rc.json()
                 assert rc_j["intent_label"] == "请确认查询条件", (bad_ts, rc_j)
                 assert rc_j["query_scope"] is None, (bad_ts, rc_j)
-                assert "200.00" not in rc_j["reply"] and "300.00" not in rc_j["reply"], rc_j
+                assert "200.00" not in rc_j["reply"], rc_j
+                assert "300.00" not in rc_j["reply"], rc_j
 
         for stale_ts in (None, 0, -5, now_i + 5, now_i - 601):
             ai_advisor.reset_advisor_rate_limits()
@@ -757,7 +761,8 @@ def test_zk1_r4_b26_to_b28_c28_to_c30_d24_scopes_card_recovery_ranking_and_unkno
                 },
             ).json()
             assert r_chip["query_scope"]["period_start"] == "2026-08-01"
-            assert "200.00" in r_chip["reply"] and "尚未同步" not in r_chip["reply"]
+            assert "200.00" in r_chip["reply"]
+            assert "尚未同步" not in r_chip["reply"]
 
         # B27：门店比较句不吞基期、指代“仍是那家门店”保留单店、分店/未知店后缀一律先澄清
         ai_advisor.reset_advisor_rate_limits()
@@ -771,7 +776,8 @@ def test_zk1_r4_b26_to_b28_c28_to_c30_d24_scopes_card_recovery_ranking_and_unkno
             },
         ).json()
         assert r_cmp["intent"] == "attribution"
-        assert "300.00" in r_cmp["reply"] and "200.00" in r_cmp["reply"]
+        assert "300.00" in r_cmp["reply"]
+        assert "200.00" in r_cmp["reply"]
 
         r_anaph = cli1.post(
             "/api/workbench/advisor/chat",
@@ -900,14 +906,10 @@ def test_zk1_r4_b26_to_b28_c28_to_c30_d24_scopes_card_recovery_ranking_and_unkno
                 json={"message": unsup_q, "advisor_channel": "local", "allow_llm_polish": False},
             ).json()
             assert ru["intent"] == "efficiency", (unsup_q, ru)
-            assert "仅按已核净销售额" in ru["reply"] and "暂不" in ru["reply"], (
-                unsup_q,
-                ru["reply"],
-            )
-            assert "¥5,000.00" not in ru["reply"] and "王伟" not in ru["reply"], (
-                unsup_q,
-                ru["reply"],
-            )
+            assert "仅按已核净销售额" in ru["reply"], (unsup_q, ru["reply"])
+            assert "暂不" in ru["reply"], (unsup_q, ru["reply"])
+            assert "¥5,000.00" not in ru["reply"], (unsup_q, ru["reply"])
+            assert "王伟" not in ru["reply"], (unsup_q, ru["reply"])
 
         # 给李乙（C-LY，原 1,000.00）补 1,000.00 -> 2,000.00，形成并列 [5000,4000,3000,2000,2000]
         with Session(admin_engine) as db_tie, db_tie.begin():
@@ -1220,15 +1222,15 @@ def test_zk1_r4_d25_d26_all_16_inventory_lot_combinations_three_surface_parity(
             assert est.total_estimated_recovery_cents is None, (label, est)
             assert est.total_estimated_writeoff_loss_cents is None, (label, est)
             assert est.sellable_near_expiry == (), (label, est)
-            assert "对账冲突" in chat_blob and "请尽快报损核销" not in chat_blob, (
-                label,
-                chat_blob,
-            )
+            assert "对账冲突" in chat_blob, (label, chat_blob)
+            assert "请尽快报损核销" not in chat_blob, (label, chat_blob)
         elif expect_kind == "complete":
             assert dead_summary["value_status"] == "complete", (label, dead_summary)
             assert (
                 est.total_estimated_recovery_cents is not None
-                and est.total_estimated_recovery_cents > 0
+            )
+            assert (
+                est.total_estimated_recovery_cents > 0
             )
             assert est.total_estimated_writeoff_loss_cents is not None
             assert "快过期风险 1 项" in chat_blob, (label, chat_blob)
@@ -1237,10 +1239,8 @@ def test_zk1_r4_d25_d26_all_16_inventory_lot_combinations_three_surface_parity(
             assert "已过期死货 0 批" in chat_blob, (label, chat_blob)
         elif expect_kind == "missing_dead":
             assert dead_summary["value_status"] == "missing", (label, dead_summary)
-            assert "缺少批级在手数量" in chat_blob and "暂不估算报损数量" in chat_blob, (
-                label,
-                chat_blob,
-            )
+            assert "缺少批级在手数量" in chat_blob, (label, chat_blob)
+            assert "暂不估算报损数量" in chat_blob, (label, chat_blob)
         elif expect_kind == "partial_missing":
             assert dead_summary["value_status"] == "complete", (label, dead_summary)
             assert "不从可用量反推在手" in chat_blob, (label, chat_blob)
@@ -1942,7 +1942,8 @@ def test_zk1_r4_f20_to_f22_g17_to_g20_h20_slots_six_surfaces_cold_rules_exemptio
         assert [x["cloud_job_id"] for x in p1_5["items"]] == [
             f"cj_h20_{i:02d}" for i in range(30, 35)
         ]
-        assert p1_5["has_more"] is True and p1_5["next_cursor"]
+        assert p1_5["has_more"] is True
+        assert p1_5["next_cursor"]
 
         p2_5 = cli_h.get(
             "/api/workbench/advisor/cloud/jobs-recent",

@@ -19,7 +19,7 @@ import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -80,7 +80,7 @@ _INVENTORY_MOVE_KINDS = frozenset(
 BACKFILL_WINDOW_DAYS = 30
 _ANALYZE_BATCH_THRESHOLD = 50
 _ANALYZE_STD_TABLES_SQL = (
-    "ANALYZE std_sales_orders, std_sales_order_lines, std_products, std_customers, "
+    "ANALYZE raw_documents, std_sales_orders, std_sales_order_lines, std_products, std_customers, "
     "std_returns, std_return_lines, std_deliveries, std_delivery_lines, "
     "std_inventory_snapshots, std_ar_snapshots, std_ap_snapshots, std_payments, std_fee_items"
 )
@@ -121,7 +121,9 @@ _WO58_STD_COLUMNS = frozenset(
     {
         "std_customers.erp_category_raw",
         "std_sales_order_lines.is_promo_line",
+        "std_sales_order_lines.cost_state",
         "std_returns.return_kind",
+        "std_return_lines.erp_cost_amount_cents",
     }
 )
 
@@ -141,9 +143,11 @@ def _has_wo58_std_column(session: Session, qualified_name: str) -> bool:
                     " FROM information_schema.columns"
                     " WHERE table_schema = 'public'"
                     "   AND table_name IN"
-                    "       ('std_customers', 'std_sales_order_lines', 'std_returns')"
+                    "       ('std_customers', 'std_sales_order_lines',"
+                    "        'std_returns', 'std_return_lines')"
                     "   AND column_name IN"
-                    "       ('erp_category_raw', 'is_promo_line', 'return_kind')"
+                    "       ('erp_category_raw', 'is_promo_line', 'cost_state',"
+                    "        'return_kind', 'erp_cost_amount_cents')"
                 )
             )
         )
@@ -255,12 +259,14 @@ def parse_qty(value: Any, field_name: str = "qty") -> Decimal:
     dec = _to_decimal(value, field_name, allow_percent=False)
     norm = dec.normalize()
     exp = norm.as_tuple().exponent
-    if isinstance(exp, int) and exp < -3:
+    if isinstance(exp, int) and exp < -6:
         raise ImportRejected(
-            f"{field_name} 小数位超过数据库 NUMERIC(14,3) 上限 3 位: {value!r}，整包拒收"
+            f"{field_name} 小数位超过数据库 NUMERIC(18,6) 上限 6 位: {value!r}，整包拒收"
         )
-    if abs(dec) >= Decimal("100000000000"):
-        raise ImportRejected(f"{field_name} 数值超出数据库 NUMERIC(14,3) 上限: {value!r}，整包拒收")
+    if abs(dec) >= Decimal("1000000000000"):
+        raise ImportRejected(
+            f"{field_name} 数值超出数据库 NUMERIC(18,6) 上限: {value!r}，整包拒收"
+        )
     return dec
 
 
@@ -651,7 +657,7 @@ def _detect_backfill_diffs(
     incoming_keys = sorted({str(r.get(key_field, "")) for r in rows if str(r.get(key_field, ""))})
     if not incoming_keys:
         return diffs
-    cutoff = datetime.now(timezone.utc) - timedelta(days=BACKFILL_WINDOW_DAYS)
+    cutoff = datetime.now(UTC) - timedelta(days=BACKFILL_WINDOW_DAYS)
     latest_by_key: dict[str, dict[str, Any]] = {}
     chunk_size = 2000
     if table in _BACKFILL_LINE_TABLES and key_field == "doc_no":
@@ -959,6 +965,7 @@ def precheck_package(
             "snapshot_total",
             "snapshot_unit",
             "lots_sum",
+            "partial_lots_sum",
             "missing",
             "conflict",
         ):
@@ -1298,7 +1305,9 @@ def _has_unapplied_confirmed_updates(
         ).all()
     }
     has_promo_column = _has_wo58_std_column(session, "std_sales_order_lines.is_promo_line")
+    has_cstate_column = _has_wo58_std_column(session, "std_sales_order_lines.cost_state")
     promo_select = ", is_promo_line" if has_promo_column else ", FALSE"
+    cstate_select = ", cost_state" if has_cstate_column else ", NULL"
     for dn, rows_in_doc in lines_by_doc.items():
         hit = hdr_map.get(dn)
         if hit is None:
@@ -1311,6 +1320,7 @@ def _has_unapplied_confirmed_updates(
                 "       unit_cost_cents, is_free_gift, batch_expiry_date,"
                 "       source_line_no, line_key_kind, cost_amount_cents"
                 + promo_select
+                + cstate_select
                 + " FROM std_sales_order_lines"
                 + " WHERE tenant_id = :t AND order_id = :o ORDER BY line_id ASC"
             ),
@@ -1387,6 +1397,7 @@ def _has_unapplied_confirmed_updates(
                 and bool(matched[8]) == bool(new_p["gift"])
                 and db_exp == new_p["exp"]
                 and (not has_promo_column or bool(matched[13]) == bool(new_p["promo"]))
+                and (not has_cstate_column or matched[14] == new_p["cstate"])
             )
             if not same_core:
                 _assert_period_not_frozen(session, t, old_bd[:7], dn)
@@ -1845,6 +1856,37 @@ def import_package(
                 {"t": pkg.tenant_id, "b": batch_id, "dates": pending_dates},
             )
 
+        # 先刷新 PG 统计再做批次核对，避免空库首导走 4 层 Nested Loop 卡顿（ZK-E-IMPORT-SQL）
+        _maybe_analyze_ingested_tables(session, sum(len(rows) for rows in pkg.tables.values()))
+
+        # WO-72 Wave 3: 含销售/退货写入时在 SAVEPOINT 内刷新 RLS 普通日汇总表，失败不拖垮导入
+        if (
+            any(
+                pkg.tables.get(k)
+                for k in ("sales_orders", "sales_order_lines", "returns", "return_lines")
+            )
+            and session.scalar(text("SELECT to_regclass('public.rpt_daily_store_sales')"))
+            is not None
+        ):
+            from shangmao.reconcile.daily_rollup import refresh_daily_sales_rollup
+
+            try:
+                with session.begin_nested():
+                    refresh_daily_sales_rollup(session, pkg.tenant_id)
+                    session.execute(
+                        text(
+                            "ANALYZE public.rpt_daily_store_sales,"
+                            " public.rpt_daily_product_sales, public.rpt_rollup_state,"
+                            " public.rpt_rollup_dirty_marks"
+                        )
+                    )
+            except Exception:
+                logger.warning(
+                    "refresh_daily_sales_rollup 失败（已保留脏标记回退实时 SQL）: tenant=%s",
+                    pkg.tenant_id,
+                    exc_info=True,
+                )
+
         # 按 batch_id 对标准表实测 COUNT(*)，彻底废弃 raw - pending 倒推
         measured = measure_batch_db_rows(session, pkg.tenant_id, batch_id, tables=set(pkg.tables))
         summary.db_rows_per_table = dict(measured)
@@ -1858,7 +1900,6 @@ def import_package(
         summary.pending_quarantine_reasons = pending_reasons
         summary.pending_quarantined_rows_per_table = pending_by_table
 
-    _maybe_analyze_ingested_tables(session, sum(summary.db_rows_per_table.values()))
     return summary
 
 
@@ -1996,27 +2037,49 @@ def _upsert_customer_record(
                     ),
                     {"t": tenant, "n": name, "cid": cid},
                 ).first()
+                incoming_aliases = [
+                    str(a).strip() for a in (r.get("aliases") or ()) if str(a).strip()
+                ]
                 if name_taken is not None:
                     # 目标名称已被另一客户占用（跨月更名/同店多码），追加别名防唯一键冲突
-                    if name not in old_aliases:
-                        old_aliases.append(name)
+                    merged = list(old_aliases)
+                    for cand_al in (name, *incoming_aliases):
+                        if cand_al and cand_al != old_name and cand_al not in merged:
+                            merged.append(cand_al)
+                    if merged != old_aliases:
                         session.execute(
                             text("UPDATE std_customers SET aliases = :al WHERE customer_id = :cid"),
-                            {"al": old_aliases, "cid": cid},
+                            {"al": merged, "cid": cid},
                         )
                         return True
                     return category_changed
-                if old_name not in old_aliases:
-                    old_aliases.append(old_name)
+                merged = list(old_aliases)
+                for cand_al in (old_name, *incoming_aliases):
+                    if cand_al and cand_al != name and cand_al not in merged:
+                        merged.append(cand_al)
                 session.execute(
                     text(
                         "UPDATE std_customers"
                         " SET name = :n, aliases = :al, key_quality = 'external_code'"
                         " WHERE customer_id = :cid"
                     ),
-                    {"n": name, "al": old_aliases, "cid": cid},
+                    {"n": name, "al": merged, "cid": cid},
                 )
                 return True
+            incoming_aliases = [
+                str(a).strip() for a in (r.get("aliases") or ()) if str(a).strip()
+            ]
+            if incoming_aliases:
+                merged = list(old_aliases)
+                for cand_al in incoming_aliases:
+                    if cand_al and cand_al != old_name and cand_al not in merged:
+                        merged.append(cand_al)
+                if merged != old_aliases:
+                    session.execute(
+                        text("UPDATE std_customers SET aliases = :al WHERE customer_id = :cid"),
+                        {"al": merged, "cid": cid},
+                    )
+                    return True
             return category_changed
 
     insert_name = name
@@ -2246,6 +2309,16 @@ def _pack_subcent_price(
     return trade_unit, trade_qty, rounded_unit_cents
 
 
+_SALES_LINE_INSERT_STMT_WITH_COST_STATE = text(
+    "INSERT INTO std_sales_order_lines"
+    " (tenant_id, order_id, product_id, trade_unit, trade_qty,"
+    "  trade_unit_price_cents, base_unit, base_qty, ordered_base_qty,"
+    "  unit_cost_cents, cost_amount_cents, cost_state,"
+    "  is_free_gift, is_promo_line, gift_promo_id, batch_expiry_date,"
+    "  source_line_no, line_key_kind)"
+    " VALUES (:t, :o, :p, :tu, :tq, :tp, :bu, :bq, :obq, :cost, :camt, :cstate,"
+    "         :gift, :promo, :gp, :exp, :sln, :lkk)"
+)
 _SALES_LINE_INSERT_STMT = text(
     "INSERT INTO std_sales_order_lines"
     " (tenant_id, order_id, product_id, trade_unit, trade_qty,"
@@ -2268,6 +2341,8 @@ _LEGACY_SALES_LINE_INSERT_STMT = text(
 
 
 def _sales_line_insert_stmt(session: Session) -> TextClause:
+    if _has_wo58_std_column(session, "std_sales_order_lines.cost_state"):
+        return _SALES_LINE_INSERT_STMT_WITH_COST_STATE
     if _has_wo58_std_column(session, "std_sales_order_lines.is_promo_line"):
         return _SALES_LINE_INSERT_STMT
     return _LEGACY_SALES_LINE_INSERT_STMT
@@ -2306,6 +2381,37 @@ def _sales_order_line_params(
     )
     if ca_cents is None and uc_dec is not None and uc_dec > 0 and bq_val > 0:
         ca_cents = int((bq_val * uc_dec * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    is_gift = _parse_bool(r.get("is_free_gift"), "sales_order_lines.is_free_gift", default=False)
+    raw_cstate = str(r.get("cost_state") or "").strip()
+    valid_cstates = {
+        "known_positive",
+        "known_sub_cent",
+        "confirmed_zero",
+        "missing",
+        "suspicious_placeholder",
+    }
+    has_pos_cost = (ca_cents is not None and ca_cents > 0) or (
+        uc_cents is not None and uc_cents > 0
+    )
+    has_nonzero_cost = (ca_cents is not None and ca_cents != 0) or (
+        uc_cents is not None and uc_cents != 0
+    )
+    if raw_cstate:
+        if raw_cstate not in valid_cstates:
+            raise ValueError(f"非法的 cost_state: {raw_cstate!r}")
+        if raw_cstate in {"confirmed_zero", "known_sub_cent"} and has_nonzero_cost:
+            raise ValueError(f"cost_state={raw_cstate} 与非零成本金额/单价矛盾")
+        if raw_cstate == "known_positive" and not has_pos_cost:
+            raise ValueError("cost_state=known_positive 缺少正成本金额/单价")
+        if raw_cstate in {"suspicious_placeholder", "missing"} and has_pos_cost:
+            raise ValueError(f"cost_state={raw_cstate} 不得同时携带正成本金额/单价")
+        cstate = raw_cstate
+    elif has_pos_cost:
+        cstate = "known_positive"
+    elif is_gift and ca_cents == 0:
+        cstate = "confirmed_zero"
+    else:
+        cstate = "missing"
     return {
         "t": tenant,
         "o": order_id,
@@ -2318,7 +2424,8 @@ def _sales_order_line_params(
         "obq": ord_qty,
         "cost": uc_cents,
         "camt": ca_cents,
-        "gift": _parse_bool(r.get("is_free_gift"), "sales_order_lines.is_free_gift", default=False),
+        "cstate": cstate,
+        "gift": is_gift,
         "promo": _parse_bool(
             r.get("is_promo_line"), "sales_order_lines.is_promo_line", default=False
         ),
@@ -2528,6 +2635,7 @@ def _insert_return_line(
     *,
     quarantine_on_ambiguous: bool = False,
     mark_header_corrected: bool = False,
+    erp_cost_amount_cents: int | None = None,
 ) -> bool:
     gift = r.get("is_free_gift")
     source_order_id = None
@@ -2618,13 +2726,28 @@ def _insert_return_line(
         r["trade_unit_price"],
         settle_line=r.get("settlement_grain") == "line",
     )
+    raw_erp_cost = r.get("erp_cost_amount_cents")
+    resolved_erp_cost: int | None = None
+    if raw_erp_cost not in (None, ""):
+        resolved_erp_cost = int(
+            Decimal(str(raw_erp_cost)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        )
+    elif erp_cost_amount_cents is not None:
+        resolved_erp_cost = int(erp_cost_amount_cents)
+    has_erp_cost_col = _has_wo58_std_column(session, "std_return_lines.erp_cost_amount_cents")
+    erp_cost_col = ", erp_cost_amount_cents" if has_erp_cost_col else ""
+    erp_cost_val = ", :ec" if has_erp_cost_col else ""
     session.execute(
         text(
             "INSERT INTO std_return_lines"
             " (tenant_id, return_id, product_id, trade_unit, trade_qty,"
             "  trade_unit_price_cents, base_unit, base_qty, received_base_qty,"
-            "  source_order_id, source_line_id, is_free_gift, source_line_no, line_key_kind)"
-            " VALUES (:t, :rid, :p, :tu, :tq, :tp, :bu, :bq, :rbq, :so, :sl, :gift, :sln, :lkk)"
+            "  source_order_id, source_line_id, is_free_gift, source_line_no, line_key_kind"
+            + erp_cost_col
+            + ") VALUES (:t, :rid, :p, :tu, :tq, :tp, :bu, :bq, :rbq, :so, :sl,"
+            "  :gift, :sln, :lkk"
+            + erp_cost_val
+            + ")"
         ),
         {
             "t": tenant,
@@ -2641,6 +2764,7 @@ def _insert_return_line(
             "gift": _parse_bool(gift, "return_lines.is_free_gift", default=False),
             "sln": r.get("line_no"),
             "lkk": r.get("line_key_kind") or "explicit",
+            "ec": resolved_erp_cost,
         },
     )
     if mark_header_corrected:
@@ -3430,8 +3554,10 @@ def _map_to_std(
         new_p = _sales_order_line_params(t, oid_opt, pid, r)
         if dn in existing_order_policy:
             mutable_lines = existing_order_policy[dn]
+            has_cstate_column = _has_wo58_std_column(session, "std_sales_order_lines.cost_state")
             if oid_opt not in existing_sol_cache:
                 promo_select = ", is_promo_line" if has_promo_column else ", FALSE"
+                cstate_select = ", cost_state" if has_cstate_column else ", NULL"
                 existing_sol_cache[oid_opt] = session.execute(
                     text(
                         "SELECT line_id, product_id, trade_unit, trade_qty,"
@@ -3440,6 +3566,7 @@ def _map_to_std(
                         "       batch_expiry_date, source_line_no, line_key_kind,"
                         "       cost_amount_cents"
                         + promo_select
+                        + cstate_select
                         + " FROM std_sales_order_lines"
                         + " WHERE tenant_id = :t AND order_id = :o ORDER BY line_id ASC"
                     ),
@@ -3534,6 +3661,7 @@ def _map_to_std(
                 and bool(matched_row[9]) == bool(new_p["gift"])
                 and db_exp == new_p["exp"]
                 and (not has_promo_column or bool(matched_row[14]) == bool(new_p["promo"]))
+                and (not has_cstate_column or matched_row[15] == new_p["cstate"])
             )
             if same_core:
                 _record_skip("sales_order_lines")
@@ -3567,6 +3695,7 @@ def _map_to_std(
             elif mutable_lines:
                 _assert_period_not_frozen(session, t, bdate[:7], dn)
                 promo_update = ", is_promo_line = :promo" if has_promo_column else ""
+                cstate_update = ", cost_state = :cstate" if has_cstate_column else ""
                 session.execute(
                     text(
                         "UPDATE std_sales_order_lines"
@@ -3576,6 +3705,7 @@ def _map_to_std(
                         "     unit_cost_cents = :cost, cost_amount_cents = :camt,"
                         "     is_free_gift = :gift"
                         + promo_update
+                        + cstate_update
                         + ", batch_expiry_date = CAST(:exp AS date)"
                         " WHERE line_id = :lid AND tenant_id = :t"
                     ),
@@ -3700,9 +3830,56 @@ def _map_to_std(
         return_ids.setdefault(str(dn), int(rid))
         return_dates.setdefault(str(dn), str(bd)[:10])
 
+    erp_return_costs_map: dict[tuple[str, str], int] = {}
+    for kind, doc in pkg.extra_raw_docs:
+        if kind != "erp_return_cost" or not isinstance(doc, Mapping):
+            continue
+        rc_doc_no = str(doc.get("doc_no") or "").strip()
+        rc_lines = doc.get("lines")
+        if not rc_doc_no or not isinstance(rc_lines, Mapping):
+            continue
+        for ln_key, ln_val in rc_lines.items():
+            if ln_val in (None, ""):
+                continue
+            erp_return_costs_map[(rc_doc_no, str(ln_key))] = int(
+                Decimal(str(ln_val)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+            )
+
     for idx, r in enumerate(_assign_ordinal_if_missing(pkg.tables.get("return_lines", []))):
         dn = str(r["doc_no"])
         if dn in skipped_returns:
+            # WO-72: 原位重导（allow_confirmed_update）或补录时同步回填退货行 erp_cost_amount_cents
+            raw_ec = r.get("erp_cost_amount_cents")
+            new_ec: int | None = None
+            if raw_ec not in (None, ""):
+                new_ec = int(Decimal(str(raw_ec)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+            else:
+                new_ec = erp_return_costs_map.get((dn, str(r.get("line_no") or "")))
+            if (
+                new_ec is not None
+                and dn in return_ids
+                and _has_wo58_std_column(session, "std_return_lines.erp_cost_amount_cents")
+            ):
+                where_guard = (
+                    "erp_cost_amount_cents IS DISTINCT FROM :ec"
+                    if allow_confirmed_update
+                    else "erp_cost_amount_cents IS NULL"
+                )
+                session.execute(
+                    text(
+                        "UPDATE std_return_lines"
+                        " SET erp_cost_amount_cents = :ec"
+                        " WHERE tenant_id = :t AND return_id = :rid"
+                        "   AND COALESCE(source_line_no, '') = :sln"
+                        f"   AND {where_guard}"
+                    ),
+                    {
+                        "t": t,
+                        "rid": return_ids[dn],
+                        "sln": str(r.get("line_no") or ""),
+                        "ec": new_ec,
+                    },
+                )
             _record_skip("return_lines")
             continue
         if dn in quarantined_returns:
@@ -3783,6 +3960,7 @@ def _map_to_std(
             pid,
             r,
             quarantine_on_ambiguous=quarantine_unresolved,
+            erp_cost_amount_cents=erp_return_costs_map.get((dn, str(r.get("line_no") or ""))),
         )
         if not ok:
             _quarantine_row(

@@ -22,7 +22,8 @@ def test_signed_demo_link_requires_matching_identity(admin_engine, seed, monkeyp
     url = unescape(re.search(r"href='(/d\?[^']+)'", page)[1])
     assert client.get(url, auth=("reader", "local-test")).status_code == 404
     result = client.get(url)
-    assert result.status_code == 200 and result.json()["source"] == "演示数据"
+    assert result.status_code == 200
+    assert result.json()["source"] == "演示数据"
     assert client.get(url).status_code == 410
     monkeypatch.delenv("SMB_DEMO_MODE")
     assert client.get(sign_detail_link("/d", "sales_order:DEMO-001") + "&demo=1").status_code == 403

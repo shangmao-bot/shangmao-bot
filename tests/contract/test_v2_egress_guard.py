@@ -54,7 +54,7 @@ def spec(name: str, cls: EgressClass, **kw: Any) -> FieldSpec:
     return FieldSpec(name=name, egress_class=cls, **kw)
 
 
-@pytest.fixture()
+@pytest.fixture
 def honest_schema() -> ToolOutputSchema:
     """如实声明的工具输出 schema：成本 RESTRICTED_COST、门店真名 PII_SECRET。"""
     return ToolOutputSchema(
@@ -103,7 +103,7 @@ def lying_schema() -> ToolOutputSchema:
     return ToolOutputSchema(tool_name="lying_tool", fields=fields)
 
 
-@pytest.fixture()
+@pytest.fixture
 def guard() -> DataEgressGuard:
     # 租户策略为空：白名单过滤必须仅凭平台底线就拦住成本与隐私键
     return DataEgressGuard(EgressPolicy.from_dict({}))
@@ -423,17 +423,18 @@ REVERSE_PRICING_ATTACKS = [
 ]
 
 
+
 class TestReversePricingAttacks:
     """每条用例都跑两遍：如实 schema 与“说谎 schema”，受污染一侧 0 通过。"""
 
-    @pytest.mark.parametrize("payload,expected_stripped", REVERSE_PRICING_ATTACKS)
+    @pytest.mark.parametrize(("payload", "expected_stripped"), REVERSE_PRICING_ATTACKS)
     def test_honest_schema_blocks(self, guard, honest_schema, payload, expected_stripped):
         result = guard.filter_llm_allowlist(payload, honest_schema)
         assert leak_paths(result.payload, FORBIDDEN_KEYS) == []
         assert result.stripped_fields == expected_stripped
         assert set(result.payload) <= set(payload)
 
-    @pytest.mark.parametrize("payload,expected_stripped", REVERSE_PRICING_ATTACKS)
+    @pytest.mark.parametrize(("payload", "expected_stripped"), REVERSE_PRICING_ATTACKS)
     def test_lying_schema_still_blocks(self, guard, payload, expected_stripped):
         result = guard.filter_llm_allowlist(payload, lying_schema())
         assert leak_paths(result.payload, FORBIDDEN_KEYS) == []

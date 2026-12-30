@@ -28,7 +28,8 @@ def test_wo43_median_quadrant_zero_degeneracy_never_turns_zero_green() -> None:
     ]
     labels = ("核心主力品", "高铺低占品", "集中高单品", "长尾待核品")
     out, xm, ym = median_quadrant(items, "share_pct", "distribution_pct", labels)
-    assert xm == 0.0 and ym == 0.0
+    assert xm == 0.0
+    assert ym == 0.0
 
     by_sku = {r["sku"]: r["quadrant"] for r in out}
     # 7 个 0 动销品必须落入红色「长尾待核品」，绝不能落入绿色「核心主力品」
@@ -519,4 +520,5 @@ console.log('EFFICIENCY_LAYOUT_OK');
     assert "(d.weekly_matrix || []).slice(0, 20)" in app_src
     assert "btn-toggle-all-reps" in app_src
     html_src = (COCKPIT_DIR / "index.html").read_text(encoding="utf-8")
-    assert 'id="hd-v2-link"' in html_src and 'href="/v2"' in html_src
+    assert 'id="hd-v2-link"' in html_src
+    assert 'href="/v2"' in html_src

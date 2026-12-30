@@ -237,22 +237,26 @@ def test_w7_04_mcp_load_runtime_priority_paths(tmp_path: Path) -> None:
     tid = "t-wo54-w3d-priority"
     _write_lock(tmp_path / tid, tid)
     rt = mcp_tools._load_runtime(tmp_path, tid)
-    assert rt is not None and rt.tenant_id == tid
+    assert rt is not None
+    assert rt.tenant_id == tid
 
     shutil.rmtree(tmp_path / tid)
     _write_lock(tmp_path / "tenants" / tid, tid)
     rt2 = mcp_tools._load_runtime(tmp_path, tid)
-    assert rt2 is not None and rt2.tenant_id == tid
+    assert rt2 is not None
+    assert rt2.tenant_id == tid
 
     shutil.rmtree(tmp_path / "tenants" / tid)
     _write_lock(tmp_path / "customers" / tid, tid)
     rt3 = mcp_tools._load_runtime(tmp_path, tid)
-    assert rt3 is not None and rt3.tenant_id == tid
+    assert rt3 is not None
+    assert rt3.tenant_id == tid
 
     shutil.rmtree(tmp_path / "customers" / tid)
     _write_lock(tmp_path, tid)
     rt4 = mcp_tools._load_runtime(tmp_path, tid)
-    assert rt4 is not None and rt4.tenant_id == tid
+    assert rt4 is not None
+    assert rt4.tenant_id == tid
 
     (tmp_path / "effective_config.lock.yaml").unlink()
     assert mcp_tools._load_runtime(tmp_path, tid) is None
@@ -275,7 +279,8 @@ def test_w7_05_composer_zero_egress_central_fail_closed_and_yaml_error(
     blocked_missing, notice_missing = composer_mod._resolve_zero_egress_policy(
         "t-wo54-w3d", config_dir=tmp_path
     )
-    assert blocked_missing is True and notice_missing
+    assert blocked_missing is True
+    assert notice_missing
 
     # 租户锁损坏 YAML：不抛异常，Fail-Closed
     bad_dir = tmp_path / "tenants" / "t-wo54-bad"
@@ -284,7 +289,8 @@ def test_w7_05_composer_zero_egress_central_fail_closed_and_yaml_error(
     blocked_bad, notice_bad = composer_mod._resolve_zero_egress_policy(
         "t-wo54-bad", config_dir=tmp_path
     )
-    assert blocked_bad is True and "校验失败" in notice_bad
+    assert blocked_bad is True
+    assert "校验失败" in notice_bad
 
     # 根目录锁损坏 YAML：补充检查捕获 yaml.YAMLError，不抛 500
     root_bad = tmp_path / "root_bad"
@@ -293,7 +299,8 @@ def test_w7_05_composer_zero_egress_central_fail_closed_and_yaml_error(
     blocked_root, notice_root = composer_mod._resolve_zero_egress_policy(
         "t-wo54-root", config_dir=root_bad
     )
-    assert blocked_root is True and "校验失败" in notice_root
+    assert blocked_root is True
+    assert "校验失败" in notice_root
 
 
 # ── W7-06 / W7-08：自定义模块投影三态 NULL ≠ 0 与文案 ────────────────────────
@@ -698,12 +705,16 @@ def test_p4_p1_19_cross_field_split_pii_with_trailing_separators_and_4digit_id(
             s, viewer, ["请核对手机 138-", "1234", "5678 回款"]
         )
         out_dash = "\n".join(r_dash)
-        assert "138" not in out_dash and "1234" not in out_dash and "5678" not in out_dash
+        assert "138" not in out_dash
+        assert "1234" not in out_dash
+        assert "5678" not in out_dash
         assert "⟦TEL_SPLIT_" in out_dash
 
         r_sp, _ = san_mod.sanitize_prompt_texts(s, viewer, ["138 ", "1234", "5678"])
         out_sp = "\n".join(r_sp)
-        assert "138" not in out_sp and "1234" not in out_sp and "5678" not in out_sp
+        assert "138" not in out_sp
+        assert "1234" not in out_sp
+        assert "5678" not in out_sp
         assert "⟦TEL_SPLIT_" in out_sp
 
         r_id, _ = san_mod.sanitize_prompt_texts(
@@ -741,7 +752,9 @@ def test_p2_w3d_1_overlapping_cross_field_entities_deduplicated_single_placehold
         texts=["请核查华润", "万家超市近期动销"],
     )
     joined = "\n".join(redacted_list)
-    assert "华润" not in joined and "万家" not in joined and "超市" not in joined
+    assert "华润" not in joined
+    assert "万家" not in joined
+    assert "超市" not in joined
     assert "⟦ENT_SPLIT_1⟧" in redacted_list[0]
     assert "⟦ENT_SPLIT_1⟧" in redacted_list[1]
     assert "⟦ENT_SPLIT_2⟧" not in joined
@@ -758,7 +771,8 @@ def test_p2_w3d_2_pipe_and_multi_separator_id_phone_bank_redacted(
         viewer=_viewer(),
         texts=["核对身份 1101|0119|9001|0112|34X 完成"],
     )
-    assert "1101" not in single_id[0] and "34X" not in single_id[0]
+    assert "1101" not in single_id[0]
+    assert "34X" not in single_id[0]
     assert s_single.patterns_masked == 1
 
     cross_id, s_cross_id = san_mod.sanitize_prompt_texts(
@@ -767,7 +781,8 @@ def test_p2_w3d_2_pipe_and_multi_separator_id_phone_bank_redacted(
         texts=["1101|", "0119|", "9001|", "0112|", "34X"],
     )
     out_id = "\n".join(cross_id)
-    assert "1101" not in out_id and "34X" not in out_id
+    assert "1101" not in out_id
+    assert "34X" not in out_id
     assert "⟦ID_SPLIT_1⟧" in out_id
     assert "⟦ACCT_SPLIT_" not in out_id
     assert s_cross_id.patterns_masked == 1
@@ -778,7 +793,9 @@ def test_p2_w3d_2_pipe_and_multi_separator_id_phone_bank_redacted(
         texts=["联系 138--", "1234/", "5678 回款"],
     )
     out_phone = "\n".join(cross_phone)
-    assert "138" not in out_phone and "1234" not in out_phone and "5678" not in out_phone
+    assert "138" not in out_phone
+    assert "1234" not in out_phone
+    assert "5678" not in out_phone
     assert "⟦TEL_SPLIT_1⟧" in out_phone
     assert s_phone.patterns_masked == 1
 

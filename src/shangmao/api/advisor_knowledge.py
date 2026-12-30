@@ -21,7 +21,7 @@ import threading
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
@@ -473,7 +473,7 @@ def revoke_knowledge_card(
             card_id=cid,
             reason=clean_reason,
             revoked_by=str(viewer.user_id or viewer.role),
-            revoked_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            revoked_at=datetime.now(UTC).isoformat(timespec="seconds"),
         )
         entries[cid] = entry
         _atomic_write_tenant_revocations(path, tid, entries)

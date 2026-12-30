@@ -577,7 +577,8 @@ def test_wo61_multi_bind_dimension_never_doubles_store_revenue_or_gp1(
     assert c1_row["gross_profit_one_cents"] == 5200
     assert c1_row["order_count"] == 1
     assert set(c1_row["region_names"]) == {"城东线", "重点KA组"}
-    assert "城东线" in c1_row["region_name"] and "重点KA组" in c1_row["region_name"]
+    assert "城东线" in c1_row["region_name"]
+    assert "重点KA组" in c1_row["region_name"]
 
     quad_c1 = next(x for x in data["store_quadrant"]["items"] if x["store_name"] == "东线门店甲")
     assert quad_c1["net_sales_cents"] == 10000

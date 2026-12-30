@@ -382,4 +382,5 @@ def test_old_catalog_migration_and_conflict_guard(seed, tmp_path: Path) -> None:
         from shangmao.ingest.source_reader import load_mapping
 
         conflicts = check_catalog_conflicts(s, t, "erp-a", load_mapping(mapping_file).catalog)
-        assert len(conflicts) == 1 and "冲突" in conflicts[0]
+        assert len(conflicts) == 1
+        assert "冲突" in conflicts[0]

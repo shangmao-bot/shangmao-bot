@@ -13,7 +13,7 @@ import secrets
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from statistics import median
 from typing import Any, Literal
 
@@ -729,7 +729,7 @@ def dismiss_opportunity(
 ) -> int:
     """老板轻量屏蔽（“以后不看”），写入 opportunity_dismissals。"""
     expires_at = (
-        datetime.now(timezone.utc) + timedelta(days=pause_days)
+        datetime.now(UTC) + timedelta(days=pause_days)
         if pause_days is not None and pause_days > 0
         else None
     )
