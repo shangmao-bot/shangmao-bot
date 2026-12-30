@@ -38,7 +38,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 def _load_script(name: str) -> ModuleType:
     path = REPO_ROOT / "scripts" / name
-    assert path.is_file(), f"脚本不存在: {path}"
+    if not path.is_file():
+        pytest.skip(f"公开仓不含内部脚本: scripts/{name}")
     spec = importlib.util.spec_from_file_location(f"_smb_script_{path.stem}", path)
     assert spec is not None
     assert spec.loader is not None

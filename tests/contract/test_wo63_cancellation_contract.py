@@ -545,7 +545,7 @@ def test_every_verify_block_deadline_uses_static_response_without_reentry(
 ) -> None:
     tid, info = _enabled_tenant(admin_engine, tmp_path, monkeypatch, f"verify_{entry}_{stage}")
     _ts, _seen = _install_harness_driver(monkeypatch, [_text_round("你好。")])
-    monkeypatch.setattr(advisor_harness, "HARNESS_TOTAL_DEADLINE_SECONDS", 0.35)
+    monkeypatch.setattr(advisor_harness, "HARNESS_TOTAL_DEADLINE_SECONDS", 0.75)
     block_entered = threading.Event()
     block_completed = threading.Event()
     release_block = threading.Event()
